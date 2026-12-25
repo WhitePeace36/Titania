@@ -13704,3 +13704,9 @@ tests/test_bodycam_gdi_present_1440.c ^test_bodycam_gdi_present_1440\b
 src/ntdll_syscalls_ext.cpp           ^(test_h13_sib_pack4_1440|test_h13_sib_pack4_1440_eac)\b
 src/kernel32_vm.cpp                  ^(test_h13_sib_pack4_1440|test_h13_sib_pack4_1440_eac)\b
 tests/test_h13_sib_pack4_1440.c      ^(test_h13_sib_pack4_1440|test_h13_sib_pack4_1440_eac)\b
+# test_h13_final_mf_mar_1440: Hunt-13 final MF/marshal/VariantClear/COM pack (H13P-5, MARSHAL-UNWIND-1, H13V-SIB1, COMRT-PROBE-1)
+src/mfreader.cpp                     ^test_h13_final_mf_mar_1440\b
+src/marshal.cpp                      ^test_h13_final_mf_mar_1440\b
+src/oleaut32.cpp                     ^test_h13_final_mf_mar_1440\b
+src/com_runtime.cpp                  ^test_h13_final_mf_mar_1440\b
+tests/test_h13_final_mf_mar_1440.c   ^test_h13_final_mf_mar_1440\b

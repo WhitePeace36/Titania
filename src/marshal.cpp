@@ -1091,13 +1091,16 @@ class StdMarshal final : public tt::Com<StdMarshal, IMarshal_> {
     bool from_proxy_;
 public:
     explicit StdMarshal(tt::IUnknown *o, long apt_override = -1, bool from_proxy = false)
-        : object_(o), apt_override_(apt_override), from_proxy_(from_proxy)
+        : object_(nullptr), apt_override_(apt_override), from_proxy_(from_proxy)
     {
         if (!__atomic_load_n(&g_stdmarshal_vtbl, __ATOMIC_RELAXED))
             __atomic_store_n(&g_stdmarshal_vtbl, *(void *const *)static_cast<IMarshal_ *>(this), __ATOMIC_RELEASE);
-        if (o) o->AddRef();
+        if (o && tt_probe_com_slots(o, { 1 }, false)) {
+            { tt::AppCall app; o->AddRef(); }
+            object_ = o;
+        }
     }
-    ~StdMarshal() { if (object_) object_->Release(); }
+    ~StdMarshal() { if (object_) safe_release(object_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = qi(iid, out, { &IID_IMarshal_ });
@@ -1149,22 +1152,33 @@ public:
             return hr;
         }
         if (apt > 0 && apt == cur_apt) orpc::prepare_apartment();
+        if (!tt_probe_com_slots(src, { 0 })) return E_INVALIDARG;
         tt::IUnknown *itf = nullptr;
-        HRESULT hr = src->QueryInterface(iid, (void **)&itf);
-        if (hr < 0) return hr;
+        HRESULT hr;
+        { tt::AppCall app; hr = src->QueryInterface(iid, (void **)&itf); }
+        if (hr < 0 || !itf) return hr < 0 ? hr : E_NOINTERFACE;
+        tt::UnwindUndo itf_undo(itf, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
         tt::IUnknown *id = tt::com_identity(itf);
         /* Check IStdMarshalInfo for OBJREF_HANDLER */
         GUID handler_clsid{};
         bool has_handler = false;
         {
             IStdMarshalInfo_m *smi = nullptr;
-            if (src->QueryInterface(IID_IStdMarshalInfo_m, (void **)&smi) >= 0 && smi) {
-                GUID hclsid{};
-                if (smi->GetClassForHandler(ctx, pvctx, &hclsid) == S_OK && !(hclsid == GUID{})) {
-                    handler_clsid = hclsid;
-                    has_handler = true;
+            HRESULT shr;
+            { tt::AppCall app; shr = src->QueryInterface(IID_IStdMarshalInfo_m, (void **)&smi); }
+            if (shr >= 0 && smi) {
+                tt::UnwindUndo smi_undo(smi, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+                if (tt_probe_com_slots(smi, { 3 })) {
+                    GUID hclsid{};
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = smi->GetClassForHandler(ctx, pvctx, &hclsid); }
+                    if (ghr == S_OK && !(hclsid == GUID{})) {
+                        handler_clsid = hclsid;
+                        has_handler = true;
+                    }
                 }
-                smi->Release();
+                smi_undo.end();
+                safe_release(smi);
             }
         }
         /* Check custom PSClsid once per (stub, iid) if caller registered one before CoMarshalInterface */
@@ -1184,19 +1198,27 @@ public:
                     cgco_t cgco = (cgco_t)tt_builtin_lookup("ole32", "CoGetClassObject");
                     tt_marshal_ps::IPSFactoryBuffer_m *ps = nullptr;
                     if (cgco && cgco(&ps_clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, &IID_IPSFactoryBuffer_loc, (void **)&ps) >= 0 && ps) {
+                        tt::UnwindUndo ps_undo(ps, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
                         tt::IUnknown *stub = nullptr;
-                        HRESULT shr = ps->CreateStub(iid, id ? id : itf, (void **)&stub);
-                        ps->Release();
-                        if (stub) stub->Release();
-                        if (shr < 0) { itf->Release(); return shr; }
+                        HRESULT shr = E_INVALIDARG;
+                        if (tt_probe_com_slots(ps, { 4 })) {
+                            tt::AppCall app;
+                            shr = ps->CreateStub(iid, id ? id : itf, (void **)&stub);
+                        }
+                        ps_undo.end();
+                        safe_release(ps);
+                        if (stub) safe_release(stub);
+                        if (shr < 0) { itf_undo.end(); safe_release(itf); return shr; }
                     }
                 }
             }
         }
-        itf->Release();
+        itf_undo.end();
+        safe_release(itf);
         if (!id) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
         StubMgr *sm = stub_get_or_create(id, apt);
         if (!sm) return E_OUTOFMEMORY;
+        tt::UnwindUndo sm_undo(sm, [](void *p) { static_cast<StubMgr *>(p)->release_cpp(); });
         {
             tt::ScopedLock l(table_lock);
             bool has_ps = false;
@@ -1239,7 +1261,7 @@ public:
                 }
             }
         }
-        if (disc) { sm->release_cpp(); return CO_E_OBJNOTCONNECTED; }
+        if (disc) { sm_undo.end(); sm->release_cpp(); return CO_E_OBJNOTCONNECTED; }
         if (call_ec) invoke_extconn(ec_id, ec_vtbl, true, false);
         StdObjRefWire std_ref{};
         std_ref.flags = 0;
@@ -1275,6 +1297,7 @@ public:
             if (drop_strong) stub_release_strong(sm, true);
             else if (add_weak) stub_release_weak(sm);
         }
+        sm_undo.end();
         sm->release_cpp();
         return hr;
     }

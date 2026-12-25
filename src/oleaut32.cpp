@@ -412,19 +412,22 @@ static inline __attribute__((always_inline)) bool oa_vt_valid_inline(VARTYPE vt)
 }
 bool tt_oa_vt_valid(VARTYPE vt) { return oa_vt_valid_inline(vt); }
 
-static WINAPI __attribute__((noinline, noipa, cold)) void variant_clear_record_ms(VARIANT *v)
+static WINAPI __attribute__((noinline, noipa, cold)) void variant_clear_record_ms(IRecordInfo *ri, void *rec)
 {
-    if (IRecordInfo *ri = (IRecordInfo *)v->rec.pRecInfo) {
-        void *rec = v->rec.pvRecord;   /* the record RecordClear gets is the one to free */
-        if (tt_probe_com_iface(ri, 5, true)) {
-            tt::AppCall app;
-            ri->RecordClear(rec);
-        }
-        task_free(rec);
-        if (tt_probe_com_iface(ri, 3, true)) {
-            tt::AppCall app;
-            ri->Release();
-        }
+    tt::UnwindUndo ri_u(ri, [](void *p) {
+        if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((IRecordInfo *)p)->Release(); }
+    });
+    tt::UnwindUndo rec_u(rec, [](void *p) { task_free(p); });
+    if (tt_probe_com_iface(ri, 5, true)) {
+        tt::AppCall app;
+        ri->RecordClear(rec);
+    }
+    rec_u.end();
+    task_free(rec);
+    ri_u.end();
+    if (tt_probe_com_iface(ri, 3, true)) {
+        tt::AppCall app;
+        ri->Release();
     }
 }
 static WINAPI __attribute__((noinline, noipa, cold)) HRESULT variant_copy_record_ms(const VARIANT *src, VARIANT *out)
@@ -468,11 +471,15 @@ extern "C" WINAPI __attribute__((no_stack_protector)) HRESULT tt_VariantClear(VA
     if (!(vt & VT_BYREF)) {
         if (vt & VT_ARRAY) { if (v->parray) { HRESULT hr = variant_clear_array_ms(v->parray); if (hr < 0) return hr; } }
         else switch (vt) {
-        case VT_BSTR: if (v->bstrVal) variant_bstr_free_ms(v->bstrVal); break;
-        case VT_UNKNOWN: case VT_DISPATCH: if (v->punkVal) variant_unk_release_ms(v->punkVal); break;
-        case VT_RECORD:   /* the record's contents, then its memory (CoTaskMem, as VariantCopy and RecordCreate) */
-            variant_clear_record_ms(v);
-            break;
+        case VT_BSTR: { BSTR b = v->bstrVal; v->vt = VT_EMPTY; if (b) variant_bstr_free_ms(b); return S_OK; }
+        case VT_UNKNOWN: case VT_DISPATCH: { IUnknown *u = v->punkVal; v->vt = VT_EMPTY; if (u) variant_unk_release_ms(u); return S_OK; }
+        case VT_RECORD: {   /* the record's contents, then its memory (CoTaskMem, as VariantCopy and RecordCreate) */
+            void *rec = v->rec.pvRecord;
+            IRecordInfo *ri = (IRecordInfo *)v->rec.pRecInfo;
+            v->vt = VT_EMPTY;
+            if (ri) variant_clear_record_ms(ri, rec);
+            return S_OK;
+        }
         default: break;
         }
     }

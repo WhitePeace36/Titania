@@ -23,6 +23,7 @@
 #include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include <pthread.h>
 #include <errno.h>
@@ -417,6 +418,10 @@ public:
             s.av_index = (int)i; s.st = st; s.video = cp->codec_type == AVMEDIA_TYPE_VIDEO; s.selected = true;
             s.annexb.init(cp->codec_id, cp->extradata, cp->extradata_size);
             s.native = tt_av_native_type(st, &s.annexb);
+            if (!s.native) {
+                streams_.pop_back();
+                return E_OUTOFMEMORY;
+            }
             s.native->AddRef();
             s.current = s.native;
         }
@@ -836,13 +841,10 @@ public:
             HRESULT ahr;
             { tt::AppCall app; ahr = transform->QueryInterface(IID_IMFActivate, (void **)&act); }
             if (ahr >= 0 && act) {
-                if (tt_probe_com_iface(act, 34, true)) {
-                    { tt::AppCall app; hr = act->ActivateObject(IID_IMFTransform, (void **)&mft); }
-                    tt::com_release_safe(act);
-                } else {
-                    tt::com_release_safe(act);
-                    return E_INVALIDARG;
-                }
+                tt::CallRefs act_refs;
+                act_refs.hold(act, [](void *p) { tt::com_release_safe((IMFActivate_ *)p); });
+                if (!tt_probe_com_iface(act, 34, true)) return E_INVALIDARG;
+                { tt::AppCall app; hr = act->ActivateObject(IID_IMFTransform, (void **)&mft); }
             }
         }
         if (hr < 0 || !mft) return hr < 0 ? hr : E_NOINTERFACE;
@@ -883,7 +885,7 @@ public:
             cb2 = callback2_;
         }
         for (auto *t : old) t->drop();
-        if (cb2) cb2->OnTransformChange();
+        if (cb2) { tt::AppCall app; cb2->OnTransformChange(); }
         return S_OK;
     }
     HRESULT WINAPI GetTransformForStream(DWORD stream_index, DWORD transform_index, GUID *category, IMFTransform_ **transform) override
@@ -913,11 +915,13 @@ public:
             }
             is_video = s->video;
         }
+        tt::CallRefs refs;
+        refs.hold(ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
+        if (!tt_probe_com_slots(ref->ptr, { 1 }, false)) return E_INVALIDARG;
         if (category) *category = is_dec ? (is_video ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER)
                                          : (is_video ? MFT_CATEGORY_VIDEO_EFFECT : MFT_CATEGORY_AUDIO_EFFECT);
-        ref->ptr->AddRef();
+        { tt::AppCall app; ref->ptr->AddRef(); }
         *transform = ref->ptr;
-        ref->drop();
         return S_OK;
     }
 };
@@ -1342,7 +1346,7 @@ struct MtBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            tt::com_release_safe(p);
             delete this;
         }
     }
@@ -1356,7 +1360,7 @@ struct StreamBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            tt::com_release_safe(p);
             delete this;
         }
     }
@@ -1545,8 +1549,8 @@ public:
             if (s.current) s.current->unpin();
             if (s.dec_mft) s.dec_mft->drop();
             if (s.vp_mft) s.vp_mft->drop();
-            if (s.native) s.native->Release();
-            if (s.sd) s.sd->Release();
+            tt::com_release_safe(s.native);
+            tt::com_release_safe(s.sd);
         }
         tt::com_release_safe(callback_);
         tt::com_release_safe(d3d_mgr_);
@@ -1568,23 +1572,26 @@ public:
         bool want_shutdown = true;
         UINT32 dis = 0;
         if (attrs) {
-            tt::AppCall app;
-            if (attrs->GetUINT32(kDisconnectOnShutdown, &dis) >= 0 && dis) want_shutdown = false;
+            { tt::AppCall app; if (attrs->GetUINT32(kDisconnectOnShutdown, &dis) >= 0 && dis) want_shutdown = false; }
+            { tt::AppCall app; attrs->AddRef(); }
             attrs_ = attrs;
-            attrs_->AddRef();
             UINT32 vp = 0, adv = 0;
-            if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, &vp) >= 0 && vp) enable_vp_ = true;
-            if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, &adv) >= 0 && adv) enable_adv_vp_ = true;
-            attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IUnknown, (void **)&d3d_mgr_);
-            attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_);
+            { tt::AppCall app; if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, &vp) >= 0 && vp) enable_vp_ = true; }
+            { tt::AppCall app; if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, &adv) >= 0 && adv) enable_adv_vp_ = true; }
+            tt::IUnknown *dm = nullptr;
+            { tt::AppCall app; if (attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IUnknown, (void **)&dm) >= 0) d3d_mgr_ = dm; }
+            IMFSourceReaderCallback_ *cb = nullptr;
+            { tt::AppCall app; if (attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&cb) >= 0) callback_ = cb; }
         }
         if (callback_ && !tt_probe_com_iface(callback_, 6, true)) { tt::com_release_safe(callback_); callback_ = nullptr; }   /* not a callback: never called */
+        { tt::AppCall app; src->AddRef(); }
         source_ = src;
-        { tt::AppCall app; source_->AddRef(); }
+        IMFPresentationDescriptor_ *pd = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = source_->CreatePresentationDescriptor(&pd_); }
-        if (hr < 0 || !pd_) return hr < 0 ? hr : E_FAIL;
-        if (!tt_probe_com_iface(pd_, 35, true)) { tt::com_release_safe(pd_); pd_ = nullptr; return E_INVALIDARG; }
+        { tt::AppCall app; hr = source_->CreatePresentationDescriptor(&pd); }
+        if (hr < 0 || !pd) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_iface(pd, 35, true)) { tt::com_release_safe(pd); return E_INVALIDARG; }
+        pd_ = pd;
         DWORD count = 0;
         { tt::AppCall app; hr = pd_->GetStreamDescriptorCount(&count); }
         if (hr < 0) return hr;
@@ -1594,28 +1601,54 @@ public:
             HRESULT ghr;
             { tt::AppCall app; ghr = pd_->GetStreamDescriptorByIndex(i, &sel, &sd); }
             if (ghr < 0 || !sd) continue;
+            if (!tt_probe_com_slots(sd, { 33, 34 })) {
+                tt::com_release_safe(sd);
+                return E_INVALIDARG;
+            }
+            tt::CallRefs srefs;
+            srefs.hold(sd, [](void *p) { tt::com_release_safe((IMFStreamDescriptor_ *)p); });
             StreamInfo si;
             si.selected = sel;
             si.pd_index = i;
             si.sd = sd;
-            sd->GetStreamIdentifier(&si.id);
+            { tt::AppCall app; sd->GetStreamIdentifier(&si.id); }
             IMFMediaTypeHandler_ *mth = nullptr;
-            if (sd->GetMediaTypeHandler(&mth) >= 0 && mth) {
-                if (mth->GetCurrentMediaType(&si.native) < 0 || !si.native)
-                    mth->GetMediaTypeByIndex(0, &si.native);
-                mth->Release();
+            HRESULT mhr;
+            { tt::AppCall app; mhr = sd->GetMediaTypeHandler(&mth); }
+            if (mhr >= 0 && mth) {
+                tt::UnwindUndo mth_undo(mth, [](void *p) { tt::com_release_safe((IMFMediaTypeHandler_ *)p); });
+                if (!tt_probe_com_slots(mth, { 5, 7 })) {
+                    mth_undo.end();
+                    tt::com_release_safe(mth);
+                    return E_INVALIDARG;
+                }
+                HRESULT thr;
+                { tt::AppCall app; thr = mth->GetCurrentMediaType(&si.native); }
+                if (thr < 0 || !si.native) {
+                    si.native = nullptr;
+                    { tt::AppCall app; thr = mth->GetMediaTypeByIndex(0, &si.native); }
+                    if (thr < 0) si.native = nullptr;
+                }
+                if (si.native) srefs.hold(si.native, [](void *p) { tt::com_release_safe((IMFMediaType_ *)p); });
+                mth_undo.end();
+                tt::com_release_safe(mth);
             }
             if (si.native) {
+                if (!tt_probe_com_slots(si.native, { 10, 32 })) return E_INVALIDARG;
                 GUID maj = {};
-                if (si.native->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0) {
+                HRESULT ghr2;
+                { tt::AppCall app; ghr2 = si.native->GetGUID(MF_MT_MAJOR_TYPE, &maj); }
+                if (ghr2 >= 0) {
                     si.video = tt_guid_eq(maj, MFMediaType_Video);
                     si.audio = tt_guid_eq(maj, MFMediaType_Audio);
                 }
-                si.native->AddRef();
+                { tt::AppCall app; si.native->AddRef(); }
                 si.current = new (std::nothrow) MtBox(si.native);
-                if (!si.current) si.native->Release();
+                if (!si.current) { tt::com_release_safe(si.native); return E_OUTOFMEMORY; }
             }
             streams_.push_back(si);
+            if (si.native) srefs.give(si.native);
+            srefs.give(sd);
         }
         shutdown_src_ = want_shutdown;
         return S_OK;
@@ -2586,11 +2619,13 @@ public:
                 return MF_E_INVALIDINDEX;
             }
         }
+        tt::CallRefs refs;
+        refs.hold(ref, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFTransform_> *>(p)->drop(); });
+        if (!tt_probe_com_slots(ref->ptr, { 1 }, false)) return E_INVALIDARG;
         if (category) *category = is_vp ? MFT_CATEGORY_VIDEO_PROCESSOR
                                         : (is_video ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER);
-        ref->ptr->AddRef();
+        { tt::AppCall app; ref->ptr->AddRef(); }
         *transform = ref->ptr;
-        ref->drop();
         return S_OK;
     }
 };
@@ -2615,12 +2650,15 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromMediaSource(tt::IUnknown *sourc
         HRESULT hr;
         { tt::AppCall app; hr = source->QueryInterface(IID_IMFMediaSource, (void **)&ms); }
         if (hr < 0 || !ms) return E_INVALIDARG;
-        if (!tt_probe_com_iface(ms, 13, true)) { tt::com_release_safe(ms); return E_INVALIDARG; }
+        tt::CallRefs refs;
+        refs.hold(ms, [](void *p) { tt::com_release_safe((IMFMediaSource_ *)p); });
+        if (!tt_probe_com_iface(ms, 13, true)) return E_INVALIDARG;
         GenericSourceReader *r = new (std::nothrow) GenericSourceReader();
-        if (!r) { tt::com_release_safe(ms); return E_OUTOFMEMORY; }
+        if (!r) return E_OUTOFMEMORY;
+        refs.hold(r);
         hr = r->init(ms, attrs);
-        tt::com_release_safe(ms);
-        if (hr < 0) { r->Release(); return hr; }
+        if (hr < 0) return hr;
+        refs.give(r);
         *out = static_cast<IMFSourceReader_ *>(r);
         return S_OK;
     }

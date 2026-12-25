@@ -512,14 +512,25 @@ const char16_t *system_class_server(const GUID &c)
 struct DefaultHandlerFactory final : tt::Com<DefaultHandlerFactory, IClassFactory> {
     GUID clsid_;
     explicit DefaultHandlerFactory(const GUID &c) : clsid_(c) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        return qi(*piid, out, { &IID_IClassFactory });
+    }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID local_iid;
+        memcpy(&local_iid, piid, sizeof(local_iid));
         typedef HRESULT (WINAPI *f_t)(const GUID *, tt::IUnknown *, const GUID *, void **);
         f_t f = api<f_t>("ole32", "OleCreateDefaultHandler");
-        return f ? f(&clsid_, outer, &iid, out) : (HRESULT)0x80040111;
+        return f ? f(&clsid_, outer, &local_iid, out) : (HRESULT)0x80040111;
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
 };
