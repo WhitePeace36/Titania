@@ -996,11 +996,6 @@ static void rel_quiescent(int id, uint32_t *my_ep, bool from_wake)
     {
         tt::ScopedLock l(rel_lock);
         uint32_t mask = __atomic_load_n(&reactor_active_mask, __ATOMIC_ACQUIRE);
-        if (rel_active.empty() && !rel_incoming.empty()) {
-            rel_active.swap(rel_incoming);
-            rel_seen = 0;
-            rel_next_epoch();
-        }
         if (!rel_active.empty()) {
             uint32_t ep = __atomic_load_n(&rel_epoch, __ATOMIC_RELAXED);
             uint32_t bit = 1u << id;

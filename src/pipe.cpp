@@ -1068,7 +1068,7 @@ static inline void ds_vlock(dir_stream *ds)
             else if (now - dead_since >= 500000u /* 50 ms */) {
                 dead_since = now;
                 if (tid_is_dead((pid_t)otid)) {
-                    if (__atomic_compare_exchange_n(&ds->void_lock, &cur, my_tid | (cur & WR_LOCK_CONT), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                    if (__atomic_compare_exchange_n(&ds->void_lock, &cur, want | (cur & WR_LOCK_CONT), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
                         return;
                     continue;
                 }
@@ -2552,7 +2552,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
                         dead_since = now;
                         if (tid_is_dead((pid_t)otid)) {
                             tt_nosuspend_enter();
-                            bool stole = __atomic_compare_exchange_n(&ds->wr_lock, &cur, my_tid | (cur & WR_LOCK_CONT), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                            bool stole = __atomic_compare_exchange_n(&ds->wr_lock, &cur, want_tid | (cur & WR_LOCK_CONT), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
                             if (stole) ds_locked = true;
                             tt_nosuspend_leave();
                             if (stole) {
@@ -3834,17 +3834,33 @@ static bool xpw_try_read(tt_pipe *p, void *buf, DWORD n, DWORD *got, NTSTATUS *s
         bool ok = tt_poke_copy(buf, tmp, want);
         free(tmp);
         if (!ok) { close(fd); *st_out = (NTSTATUS)0xC0000005; *got = 0; return true; }
+        static const int xpw_pause_ms = [] {
+            const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TITANIA_TEST_XPW_READ_PAUSE_MS");
+            return h && !strcmp(h, "1") && d ? atoi(d) : 0;
+        }();
+        static uint32_t xpw_pause_used = 0;
+        if (__builtin_expect(xpw_pause_ms > 0, 0) && !__atomic_exchange_n(&xpw_pause_used, 1u, __ATOMIC_ACQ_REL)) {
+            struct timespec pts = { xpw_pause_ms / 1000, (long)(xpw_pause_ms % 1000) * 1000000L };
+            nanosleep(&pts, nullptr);
+        }
 
         guard(p->n);
+        struct stat st_fd = {}, st_cur = {};
+        bool same_inode = !fstat(fd, &st_fd) && !stat(sp.c_str(), &st_cur) &&
+                          st_fd.st_dev == st_cur.st_dev && st_fd.st_ino == st_cur.st_ino;
         struct flock fk2 = {};
         fk2.l_type = F_WRLCK; fk2.l_whence = SEEK_SET; fk2.l_start = 0; fk2.l_len = 1;
-        bool alive2 = !fcntl(fd, F_OFD_GETLK, &fk2) && fk2.l_type != F_UNLCK;
+        bool alive2 = same_inode && !fcntl(fd, F_OFD_GETLK, &fk2) && fk2.l_type != F_UNLCK;
         close(fd);
         uint32_t fl2 = __atomic_load_n(&sl->pw_flags, __ATOMIC_ACQUIRE);
         uint64_t g2 = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
         if (g2 != g || !(fl2 & 2u) || (((fl2 & 4u) != 0) != p->server)) {
             unguard(p->n);
             return false;
+        }
+        if (!same_inode) {
+            unguard(p->n);
+            continue;
         }
         if (!alive2) {
             xpw_clear(p, sl);

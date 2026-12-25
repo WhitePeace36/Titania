@@ -637,18 +637,69 @@ static DWORD WINAPI peer_instance_thread(LPVOID arg)
     return 0;
 }
 
+static int run_xpw_child(const char *pname, const char *ev_name)
+{
+    HANDLE cli = CreateFileA(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(cli != INVALID_HANDLE_VALUE, "H8LP-7 child: CreateFile gle=%lu", (unsigned long)GetLastError());
+    if (cli == INVALID_HANDLE_VALUE) return 1;
+
+    const DWORD big_sz = 4u * 1024u * 1024u;
+    BYTE *wbuf = (BYTE *)malloc(big_sz);
+    CHECK(wbuf != NULL, "H8LP-7 child: alloc 4 MiB");
+    if (wbuf) {
+        for (DWORD i = 0; i < big_sz; i++) wbuf[i] = (BYTE)((i * 37u + 13u) & 0xFFu);
+        OVERLAPPED ovw;
+        memset(&ovw, 0, sizeof(ovw));
+        ovw.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        DWORD wr = 0;
+        BOOL wok = WriteFile(cli, wbuf, big_sz, &wr, &ovw);
+        CHECK(!wok && GetLastError() == ERROR_IO_PENDING,
+              "H8LP-7 child: 4 MiB cross-proc write must pend (xpw), wok=%d gle=%lu",
+              wok, (unsigned long)GetLastError());
+        HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, ev_name);
+        if (ev) { SetEvent(ev); CloseHandle(ev); }
+        BOOL gok = GetOverlappedResult(cli, &ovw, &wr, TRUE);
+        CHECK(gok && wr == big_sz, "H8LP-7 child: writer completion gok=%d wr=%lu", gok, (unsigned long)wr);
+        CloseHandle(ovw.hEvent);
+        free(wbuf);
+    }
+    CloseHandle(cli);
+    return g_fails ? 1 : 0;
+}
+
 static void test_pipe_xpw_read_no_stall_h8lp7(void)
 {
     DWORD pid = GetCurrentProcessId();
-    char pname[96];
+    char pname[96], ev_name[96], exe[MAX_PATH], cmd[MAX_PATH + 256];
     sprintf(pname, "\\\\.\\pipe\\h8_xpw_%lu", (unsigned long)pid);
+    sprintf(ev_name, "Local\\h8_xpw_ev_%lu", (unsigned long)pid);
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    sprintf(cmd, "\"%s\" xpwchild %s %s", exe, pname, ev_name);
 
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, ev_name);
     HANDLE srv = CreateNamedPipeA(pname, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                                   PIPE_UNLIMITED_INSTANCES, 4096, 4096, 1000, NULL);
-    HANDLE cli = CreateFileA(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
-    CHECK(srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE, "H8LP-7: open xpw pipe");
-    if (srv == INVALID_HANDLE_VALUE || cli == INVALID_HANDLE_VALUE) return;
+    CHECK(srv != INVALID_HANDLE_VALUE && ev != NULL, "H8LP-7: create xpw pipe");
+    if (srv == INVALID_HANDLE_VALUE || !ev) return;
+
+    OVERLAPPED ovc;
+    memset(&ovc, 0, sizeof(ovc));
+    ovc.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    ConnectNamedPipe(srv, &ovc);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    BOOL pok_spawn = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(pok_spawn, "H8LP-7: spawn cross-process writer gle=%lu", (unsigned long)GetLastError());
+    if (!pok_spawn) { CloseHandle(ovc.hEvent); CloseHandle(srv); CloseHandle(ev); return; }
+
+    DWORD dummy = 0;
+    GetOverlappedResult(srv, &ovc, &dummy, TRUE);
+    CloseHandle(ovc.hEvent);
+    CHECK(WaitForSingleObject(ev, 3000) == WAIT_OBJECT_0, "H8LP-7: wait child xpw publish");
 
     const DWORD big_sz = 4u * 1024u * 1024u;
     BYTE *wbuf = (BYTE *)malloc(big_sz);
@@ -657,23 +708,14 @@ static void test_pipe_xpw_read_no_stall_h8lp7(void)
     if (wbuf && rbuf) {
         for (DWORD i = 0; i < big_sz; i++) wbuf[i] = (BYTE)((i * 37u + 13u) & 0xFFu);
 
-        OVERLAPPED ovw;
-        memset(&ovw, 0, sizeof(ovw));
-        ovw.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
-        DWORD wr = 0;
-        BOOL wok = WriteFile(cli, wbuf, big_sz, &wr, &ovw);
-        CHECK(!wok && GetLastError() == ERROR_IO_PENDING,
-              "H8LP-7: 4 MiB overlapped write should pend (xpw sidecar), wok=%d gle=%lu",
-              wok, (unsigned long)GetLastError());
-
-        /* PeekNamedPipe exercises xpw_peek off guard(p->n) */
+        /* PeekNamedPipe exercises cross-process xpw_peek off guard(p->n) */
         BYTE pbuf[64];
         DWORD pgot = 0, pavail = 0, pleft = 0;
         BOOL pok = PeekNamedPipe(srv, pbuf, sizeof(pbuf), &pgot, &pavail, &pleft);
         CHECK(pok && pavail == big_sz && pgot == sizeof(pbuf) && memcmp(pbuf, wbuf, sizeof(pbuf)) == 0,
               "H8LP-7: PeekNamedPipe pok=%d pgot=%lu pavail=%lu", pok, (unsigned long)pgot, (unsigned long)pavail);
 
-        /* Run concurrent instance create/close on same namespace during partial + full xpw reads */
+        /* Run concurrent instance create/close on same namespace during partial + full xpw_try_read */
         PeerInstCtx pctx;
         strcpy(pctx.pname, pname);
         pctx.done = 0;
@@ -695,19 +737,21 @@ static void test_pipe_xpw_read_no_stall_h8lp7(void)
               (unsigned long)rd2, (unsigned long)(big_sz - part1));
         CHECK(memcmp(rbuf, wbuf, big_sz) == 0, "H8LP-7: 4 MiB payload content mismatch");
 
-        BOOL gok = GetOverlappedResult(cli, &ovw, &wr, TRUE);
-        CHECK(gok && wr == big_sz, "H8LP-7: writer completion gok=%d wr=%lu", gok, (unsigned long)wr);
-
         WaitForSingleObject(pth, 3000);
         CHECK(pctx.done == 1, "H8LP-7: peer instance thread stalled");
         CloseHandle(pth);
         CloseHandle(ovr.hEvent);
-        CloseHandle(ovw.hEvent);
     }
+    WaitForSingleObject(pi.hProcess, 3000);
+    DWORD cexit = 99;
+    GetExitCodeProcess(pi.hProcess, &cexit);
+    CHECK(cexit == 0, "H8LP-7: cross-process writer exit=%lu", (unsigned long)cexit);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
     free(wbuf);
     free(rbuf);
-    CloseHandle(cli);
     CloseHandle(srv);
+    CloseHandle(ev);
 }
 
 /* -------------------------------------------------------------------------
@@ -888,10 +932,174 @@ static int run_cache_lock(void)
     return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * 8. H8LP-7 review pin: xpw_try_read sidecar-inode ABA (write #1 cancelled,
+ *    write #2 published at same path while reader is unlocked off guard(p->n))
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    HANDLE srv;
+    BYTE *rbuf;
+    DWORD len;
+    DWORD got;
+    BOOL ok;
+    DWORD gle;
+} XpwAbaReadCtx;
+
+static DWORD WINAPI xpw_aba_reader_thread(LPVOID arg)
+{
+    XpwAbaReadCtx *c = (XpwAbaReadCtx *)arg;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    c->ok = ReadFile(c->srv, c->rbuf, c->len, &c->got, &ov);
+    if (!c->ok && GetLastError() == ERROR_IO_PENDING)
+        c->ok = GetOverlappedResult(c->srv, &ov, &c->got, TRUE);
+    c->gle = c->ok ? 0 : GetLastError();
+    CloseHandle(ov.hEvent);
+    return 0;
+}
+
+static int run_xpw_aba_child(const char *pname, const char *ev_ready_name, const char *ev_go_name)
+{
+    HANDLE cli = CreateFileA(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(cli != INVALID_HANDLE_VALUE, "H8LP-7 ABA child: CreateFile gle=%lu", (unsigned long)GetLastError());
+    if (cli == INVALID_HANDLE_VALUE) return 1;
+
+    HANDLE ev_ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ev_ready_name);
+    HANDLE ev_go = OpenEventA(SYNCHRONIZE, FALSE, ev_go_name);
+    CHECK(ev_ready && ev_go, "H8LP-7 ABA child: open sync events");
+
+    const DWORD sz = 256u * 1024u;
+    BYTE *w1 = (BYTE *)malloc(sz);
+    BYTE *w2 = (BYTE *)malloc(sz);
+    memset(w1, 0x11, sz);
+    memset(w2, 0x22, sz);
+
+    /* Write #1 publishes cross-process sidecar inode I1 */
+    OVERLAPPED ov1;
+    memset(&ov1, 0, sizeof(ov1));
+    ov1.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    DWORD wr1 = 0;
+    BOOL wok1 = WriteFile(cli, w1, sz, &wr1, &ov1);
+    CHECK(!wok1 && GetLastError() == ERROR_IO_PENDING, "H8LP-7 ABA child: write #1 must pend (xpw)");
+    if (ev_ready) SetEvent(ev_ready);
+
+    /* Wait until parent reader is paused off guard(p->n) after reading I1 */
+    CHECK(WaitForSingleObject(ev_go, 3000) == WAIT_OBJECT_0, "H8LP-7 ABA child: wait ev_go");
+
+    /* Cancel write #1 (unlinks I1, clears pw_flags) and immediately publish write #2 (new inode I2 at same sp) */
+    CHECK(CancelIoEx(cli, &ov1), "H8LP-7 ABA child: CancelIoEx write #1 gle=%lu", (unsigned long)GetLastError());
+    BOOL g1 = GetOverlappedResult(cli, &ov1, &wr1, TRUE);
+    CHECK(!g1 && GetLastError() == ERROR_OPERATION_ABORTED, "H8LP-7 ABA child: write #1 cancelled gle=%lu", (unsigned long)GetLastError());
+
+    OVERLAPPED ov2;
+    memset(&ov2, 0, sizeof(ov2));
+    ov2.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    DWORD wr2 = 0;
+    BOOL wok2 = WriteFile(cli, w2, sz, &wr2, &ov2);
+    CHECK(!wok2 && GetLastError() == ERROR_IO_PENDING, "H8LP-7 ABA child: write #2 must pend (xpw)");
+
+    DWORD wwait = WaitForSingleObject(ov2.hEvent, 2000);
+    CHECK(wwait == WAIT_OBJECT_0, "H8LP-7 ABA child: write #2 completion timeout");
+    if (wwait == WAIT_OBJECT_0) {
+        BOOL g2 = GetOverlappedResult(cli, &ov2, &wr2, TRUE);
+        CHECK(g2 && wr2 == sz, "H8LP-7 ABA child: write #2 g2=%d wr2=%lu", g2, (unsigned long)wr2);
+    } else {
+        CancelIoEx(cli, &ov2);
+    }
+
+    CloseHandle(ov1.hEvent);
+    CloseHandle(ov2.hEvent);
+    if (ev_ready) CloseHandle(ev_ready);
+    if (ev_go) CloseHandle(ev_go);
+    CloseHandle(cli);
+    free(w1); free(w2);
+    return g_fails ? 1 : 0;
+}
+
+static int run_xpw_aba(void)
+{
+    DWORD pid = GetCurrentProcessId();
+    char pname[96], ev_ready_name[96], ev_go_name[96], exe[MAX_PATH], cmd[MAX_PATH + 320];
+    sprintf(pname, "\\\\.\\pipe\\h8_xpw_aba_%lu", (unsigned long)pid);
+    sprintf(ev_ready_name, "Local\\h8_aba_rdy_%lu", (unsigned long)pid);
+    sprintf(ev_go_name, "Local\\h8_aba_go_%lu", (unsigned long)pid);
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    sprintf(cmd, "\"%s\" xpwabachild %s %s %s", exe, pname, ev_ready_name, ev_go_name);
+
+    HANDLE ev_ready = CreateEventA(NULL, TRUE, FALSE, ev_ready_name);
+    HANDLE ev_go = CreateEventA(NULL, TRUE, FALSE, ev_go_name);
+    HANDLE srv = CreateNamedPipeA(pname, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                  PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                  1, 4096, 4096, 1000, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE && ev_ready && ev_go, "H8LP-7 ABA: create pipe & events");
+    if (srv == INVALID_HANDLE_VALUE || !ev_ready || !ev_go) return 1;
+
+    OVERLAPPED ovc;
+    memset(&ovc, 0, sizeof(ovc));
+    ovc.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    ConnectNamedPipe(srv, &ovc);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    BOOL spawned = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(spawned, "H8LP-7 ABA: spawn child gle=%lu", (unsigned long)GetLastError());
+    if (!spawned) { CloseHandle(ovc.hEvent); CloseHandle(srv); CloseHandle(ev_ready); CloseHandle(ev_go); return 1; }
+
+    DWORD dummy = 0;
+    GetOverlappedResult(srv, &ovc, &dummy, TRUE);
+    CloseHandle(ovc.hEvent);
+    CHECK(WaitForSingleObject(ev_ready, 3000) == WAIT_OBJECT_0, "H8LP-7 ABA: wait child write #1");
+
+    const DWORD sz = 256u * 1024u;
+    BYTE *w2 = (BYTE *)malloc(sz);
+    BYTE *rb = (BYTE *)calloc(1, sz);
+    memset(w2, 0x22, sz);
+
+    /* Reader opens I1, drops guard(p->n), reads I1, and pauses 150 ms via test hook */
+    XpwAbaReadCtx rctx = { srv, rb, sz, 0, FALSE, 0 };
+    HANDLE rth = CreateThread(NULL, 0, xpw_aba_reader_thread, &rctx, 0, NULL);
+    Sleep(40);
+    SetEvent(ev_go);
+
+    /* Reader must detect inode mismatch, NOT destroy I2, and deliver write #2 (0x22) intact */
+    DWORD wait_r = WaitForSingleObject(rth, 2000);
+    CHECK(wait_r == WAIT_OBJECT_0, "H8LP-7 ABA: reader hung (write #2 sidecar destroyed!) wait=%lu", (unsigned long)wait_r);
+    if (wait_r == WAIT_OBJECT_0) {
+        CHECK(rctx.ok && rctx.got == sz, "H8LP-7 ABA: reader ok=%d got=%lu gle=%lu",
+              rctx.ok, (unsigned long)rctx.got, (unsigned long)rctx.gle);
+        CHECK(memcmp(rb, w2, sz) == 0, "H8LP-7 ABA: reader got wrong data (first byte=0x%02x, expected 0x22)", rb[0]);
+    } else {
+        CancelIoEx(srv, NULL);
+        WaitForSingleObject(rth, 1000);
+    }
+
+    WaitForSingleObject(pi.hProcess, 3000);
+    DWORD cexit = 99;
+    GetExitCodeProcess(pi.hProcess, &cexit);
+    CHECK(cexit == 0, "H8LP-7 ABA: child exit=%lu", (unsigned long)cexit);
+
+    CloseHandle(rth);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(ev_ready);
+    CloseHandle(ev_go);
+    CloseHandle(srv);
+    free(w2); free(rb);
+    if (g_fails) return 1;
+    puts("TEST_H8_W3B_PIPE_WS2_NET_1440 XPWABA OK");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "cacheinit") == 0) return run_cache_init();
     if (argc > 1 && strcmp(argv[1], "cachelock") == 0) return run_cache_lock();
+    if (argc > 1 && strcmp(argv[1], "xpwaba") == 0) return run_xpw_aba();
+    if (argc > 3 && strcmp(argv[1], "xpwchild") == 0) return run_xpw_child(argv[2], argv[3]);
+    if (argc > 4 && strcmp(argv[1], "xpwabachild") == 0) return run_xpw_aba_child(argv[2], argv[3], argv[4]);
 
     WSADATA wsa;
     CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "WSAStartup failed");
