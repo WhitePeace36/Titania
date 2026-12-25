@@ -7,6 +7,7 @@
 #include "util/ascii.h"
 #include "util/east_asian_fonts.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/read_once.h"
 #include <sys/stat.h>
 #include <math.h>
@@ -128,15 +129,32 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontDownloadQueue }); }
     HRESULT WINAPI AddListener(IDWriteFontDownloadListener *listener, UINT32 *token) override
     {
-        if (!token) return E_INVALIDARG;
+        if (!token || !tt_mem_writable(token, sizeof *token)) return E_INVALIDARG;
         *token = 0;
         if (!listener) return E_INVALIDARG;
         listener->AddRef();
-        tt::ScopedLock g(lock);
-        UINT32 t = next_token++;
-        if (!t) t = next_token++;
-        listeners.push_back({ t, listener });
-        *token = t;
+        UINT32 t = 0;
+        {
+            tt::ScopedLock g(lock);
+            t = next_token++;
+            if (!t) t = next_token++;
+            listeners.push_back({ t, listener });
+        }
+        if (!tt_poke(token, t)) {
+            IDWriteFontDownloadListener *dropped = NULL;
+            {
+                tt::ScopedLock g(lock);
+                for (size_t i = listeners.size(); i > 0; i--) {
+                    if (listeners[i - 1].first == t) {
+                        dropped = listeners[i - 1].second;
+                        listeners.erase(listeners.begin() + (long)(i - 1));
+                        break;
+                    }
+                }
+            }
+            if (dropped) dropped->Release();
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI RemoveListener(UINT32 token) override

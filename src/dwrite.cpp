@@ -618,11 +618,11 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
             }
             if (existing) {
                 delete s;
-                *stream = existing;
+                if (!tt_poke(stream, static_cast<IDWriteFontFileStream *>(existing))) { existing->Release(); return E_INVALIDARG; }
                 return S_OK;
             }
         }
-        *stream = s;
+        if (!tt_poke(stream, static_cast<IDWriteFontFileStream *>(s))) { s->Release(); return E_INVALIDARG; }
         return S_OK;
     }
     /* the characters of a key's path: a key of the program may have no NUL */
@@ -3697,12 +3697,12 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     }
     HRESULT WINAPI GetSystemFontCollection(BOOL include_downloadable, DWRITE_FONT_FAMILY_MODEL_ family_model, IDWriteFontCollection3 **collection) override
     {
-        if (!collection) return E_INVALIDARG;
+        if (!collection || !tt_mem_writable(collection, sizeof *collection)) return E_INVALIDARG;
         *collection = NULL;
         IDWriteFontCollection2 *c2 = NULL;
         HRESULT hr = GetSystemFontCollection(include_downloadable, family_model, &c2);
         if (FAILED(hr) || !c2) return hr ? hr : E_FAIL;
-        *collection = static_cast<Collection *>(c2);
+        if (!tt_poke(collection, static_cast<IDWriteFontCollection3 *>(static_cast<Collection *>(c2)))) { c2->Release(); return E_INVALIDARG; }
         return S_OK;
     }
 

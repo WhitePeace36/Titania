@@ -94,6 +94,17 @@ static HRESULT STDMETHODCALLTYPE tk_num(IDWriteTextAnalysisSink *s, UINT32 pos, 
 { (void)s; (void)pos; (void)len; (void)sub; return S_OK; }
 static IDWriteTextAnalysisSinkVtbl tk_vtbl = { tk_qi, tk_ref, tk_ref, tk_script, tk_bp, tk_bidi, tk_num };
 
+/* ---- minimal IDWriteFontDownloadListener for H9G-9 FontDownloadQueue::AddListener ---- */
+static HRESULT STDMETHODCALLTYPE dl_qi(IDWriteFontDownloadListener *l, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDWriteFontDownloadListener)) { *o = l; return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE dl_ref(IDWriteFontDownloadListener *l) { (void)l; return 1; }
+static void STDMETHODCALLTYPE dl_done(IDWriteFontDownloadListener *l, IDWriteFontDownloadQueue *q, IUnknown *ctx, HRESULT hr)
+{ (void)l; (void)q; (void)ctx; (void)hr; }
+static IDWriteFontDownloadListenerVtbl dl_vtbl = { dl_qi, dl_ref, dl_ref, dl_done };
+
 static void wr_be16(BYTE *p, UINT16 v) { p[0] = (BYTE)(v >> 8); p[1] = (BYTE)v; }
 static void wr_be32(BYTE *p, UINT32 v) { p[0] = (BYTE)(v >> 24); p[1] = (BYTE)(v >> 16); p[2] = (BYTE)(v >> 8); p[3] = (BYTE)v; }
 
@@ -273,6 +284,24 @@ int main(void)
             IDWriteFontCollection2 *c2_ok = NULL;
             CHECK(IDWriteFactory6_GetSystemFontCollection(f6, FALSE, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, &c2_ok) == S_OK && c2_ok);
             if (c2_ok) IDWriteFontCollection2_Release(c2_ok);
+
+            CHECK(IDWriteFactory7_GetSystemFontCollection(f7, FALSE, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC,
+                (IDWriteFontCollection3 **)ro_page) == E_INVALIDARG);
+            IDWriteFontCollection3 *c3_ok = NULL;
+            CHECK(IDWriteFactory7_GetSystemFontCollection(f7, FALSE, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, &c3_ok) == S_OK && c3_ok);
+            if (c3_ok) IDWriteFontCollection3_Release(c3_ok);
+
+            /* FontDownloadQueue::AddListener with RO token must return E_INVALIDARG and NOT leak lock */
+            IDWriteFontDownloadQueue *dq = NULL;
+            CHECK(IDWriteFactory3_GetFontDownloadQueue(f3, &dq) == S_OK && dq);
+            if (dq) {
+                IDWriteFontDownloadListener dl = { &dl_vtbl };
+                CHECK(IDWriteFontDownloadQueue_AddListener(dq, &dl, (UINT32 *)ro_page) == E_INVALIDARG);
+                UINT32 tok = 0;
+                CHECK(IDWriteFontDownloadQueue_AddListener(dq, &dl, &tok) == S_OK && tok != 0);
+                if (tok) CHECK(IDWriteFontDownloadQueue_RemoveListener(dq, tok) == S_OK);
+                IDWriteFontDownloadQueue_Release(dq);
+            }
 
             /* Factory::get_cached_system_fontset via GetSystemFontSet (3/6/7) with RO out-pointer */
             CHECK(IDWriteFactory3_GetSystemFontSet(f3, (IDWriteFontSet **)ro_page) == E_INVALIDARG);

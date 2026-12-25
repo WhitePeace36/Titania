@@ -12581,4 +12581,5 @@ src/dwrite.cpp                       ^test_h9_w2c_dwrite_1440\b
 src/dwrite_text.cpp                  ^test_h9_w2c_dwrite_1440\b
 src/dwrite_analysis.cpp              ^test_h9_w2c_dwrite_1440\b
 src/dwrite_fallback.cpp              ^test_h9_w2c_dwrite_1440\b
+src/dwrite_fontset.cpp               ^test_h9_w2c_dwrite_1440\b
 tests/test_h9_w2c_dwrite_1440.c      ^test_h9_w2c_dwrite_1440\b
