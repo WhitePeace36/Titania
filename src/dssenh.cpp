@@ -20,7 +20,6 @@
 #include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
-#include <openssl/hmac.h>
 #include <openssl/param_build.h>
 #include <openssl/rand.h>
 #include <algorithm>
@@ -432,15 +431,15 @@ struct DssHash {
     bool is_hmac = false;
     bool finished = false;
     std::vector<BYTE> hmac_key;
-    std::vector<BYTE> hmac_buf;
+    EVP_MAC_CTX *mac_ctx = nullptr;
     EVP_MD_CTX *md_ctx = nullptr;
     std::vector<BYTE> digest;
 
     ~DssHash()
     {
+        if (mac_ctx) EVP_MAC_CTX_free(mac_ctx);
         if (md_ctx) EVP_MD_CTX_free(md_ctx);
         if (!hmac_key.empty()) explicit_bzero(hmac_key.data(), hmac_key.size());
-        if (!hmac_buf.empty()) explicit_bzero(hmac_buf.data(), hmac_buf.size());
         if (!digest.empty()) explicit_bzero(digest.data(), digest.size());
         pthread_mutex_destroy(&mtx);
     }
@@ -775,17 +774,48 @@ std::shared_ptr<DssKey> duplicate_key_obj(const DssKey &src)
     return dst;
 }
 
+bool ensure_hmac_ctx(DssHash &h)
+{
+    if (h.mac_ctx) return true;
+    const EVP_MD *md = get_evp_md(h.hmac_algid);
+    if (!md) return false;
+    EVP_MAC *mac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    if (!mac) return false;
+    h.mac_ctx = EVP_MAC_CTX_new(mac);
+    EVP_MAC_free(mac);
+    if (!h.mac_ctx) return false;
+    OSSL_PARAM params[2] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char *)EVP_MD_get0_name(md), 0),
+        OSSL_PARAM_construct_end()
+    };
+    static const unsigned char empty = 0;
+    const unsigned char *kp = h.hmac_key.empty() ? &empty : h.hmac_key.data();
+    if (EVP_MAC_init(h.mac_ctx, kp, h.hmac_key.size(), params) != 1) {
+        EVP_MAC_CTX_free(h.mac_ctx);
+        h.mac_ctx = nullptr;
+        ERR_clear_error();
+        return false;
+    }
+    return true;
+}
+
+bool hash_update(DssHash &h, const BYTE *data, size_t len)
+{
+    if (h.is_hmac) {
+        if (!ensure_hmac_ctx(h)) return false;
+        return len == 0 || EVP_MAC_update(h.mac_ctx, data, len) == 1;
+    }
+    return h.md_ctx && (len == 0 || EVP_DigestUpdate(h.md_ctx, data, len) == 1);
+}
+
 bool finalize_hash(DssHash &h)
 {
     if (h.finished) return true;
     if (h.is_hmac) {
-        const EVP_MD *md = get_evp_md(h.hmac_algid);
-        if (!md) return false;
-        unsigned int out_len = 0;
-        h.digest.resize((size_t)EVP_MD_size(md));
-        if (!HMAC(md, h.hmac_key.empty() ? nullptr : h.hmac_key.data(), (int)h.hmac_key.size(),
-                  h.hmac_buf.empty() ? nullptr : h.hmac_buf.data(), h.hmac_buf.size(),
-                  h.digest.data(), &out_len)) {
+        if (!ensure_hmac_ctx(h)) return false;
+        size_t out_len = 0;
+        h.digest.resize(EVP_MAX_MD_SIZE);
+        if (EVP_MAC_final(h.mac_ctx, h.digest.data(), &out_len, h.digest.size()) != 1) {
             ERR_clear_error();
             h.digest.clear();
             return false;
@@ -1657,10 +1687,7 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
             /* Optional hash before encryption (per CryptoAPI spec) */
             if (h) {
                 if (h->finished) return fail(NTE_BAD_HASH_STATE_);
-                if (in_len > 0) {
-                    if (h->is_hmac) h->hmac_buf.insert(h->hmac_buf.end(), in_buf.begin(), in_buf.end());
-                    else if (EVP_DigestUpdate(h->md_ctx, in_buf.data(), in_len) != 1) return fail_ossl(NTE_FAIL_);
-                }
+                if (in_len > 0 && !hash_update(*h, in_buf.data(), in_len)) return fail_ossl(NTE_FAIL_);
             }
 
             if (!k->enc_active) {
@@ -1823,16 +1850,20 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
         }
         total -= (DWORD)pad;
     }
+    /* Optional hash after decryption (hash host buffer before wiping) */
+    if (h && total > 0) {
+        if (h->finished) {
+            if (!out.empty()) explicit_bzero(out.data(), out.size());
+            return fail(NTE_BAD_HASH_STATE_);
+        }
+        if (!hash_update(*h, out.data(), total)) {
+            if (!out.empty()) explicit_bzero(out.data(), out.size());
+            return fail_ossl(NTE_FAIL_);
+        }
+    }
     if (total > 0) memcpy(pbData, out.data(), total);
     if (!out.empty()) explicit_bzero(out.data(), out.size());
     memcpy(pdwDataLen, &total, sizeof(DWORD));
-
-    /* Optional hash after decryption */
-    if (h && total > 0) {
-        if (h->finished) return fail(NTE_BAD_HASH_STATE_);
-        if (h->is_hmac) h->hmac_buf.insert(h->hmac_buf.end(), pbData, pbData + total);
-        else if (EVP_DigestUpdate(h->md_ctx, pbData, total) != 1) return fail_ossl(NTE_FAIL_);
-    }
     return TRUE;
 }
 
@@ -1907,8 +1938,11 @@ static WINAPI BOOL tt_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD *p
         dst->is_hmac = src->is_hmac;
         dst->finished = src->finished;
         dst->hmac_key = src->hmac_key;
-        dst->hmac_buf = src->hmac_buf;
         dst->digest = src->digest;
+        if (src->mac_ctx) {
+            dst->mac_ctx = EVP_MAC_CTX_dup(src->mac_ctx);
+            if (!dst->mac_ctx) return fail_ossl(NTE_FAIL_);
+        }
         if (src->md_ctx) {
             dst->md_ctx = EVP_MD_CTX_new();
             if (!dst->md_ctx || EVP_MD_CTX_copy_ex(dst->md_ctx, src->md_ctx) != 1)
@@ -1935,11 +1969,7 @@ static WINAPI BOOL tt_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE *p
     tt::CallLock hlk(&h->mtx);
     if (h->finished) return fail(NTE_BAD_HASH_STATE_);
     if (dwDataLen == 0) return TRUE;
-    if (h->is_hmac) {
-        h->hmac_buf.insert(h->hmac_buf.end(), pbData, pbData + dwDataLen);
-        return TRUE;
-    }
-    return EVP_DigestUpdate(h->md_ctx, pbData, dwDataLen) == 1 ? TRUE : fail_ossl(NTE_FAIL_);
+    return hash_update(*h, pbData, dwDataLen) ? TRUE : fail_ossl(NTE_FAIL_);
 }
 
 static WINAPI BOOL tt_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_PTR hKey, DWORD dwFlags)
@@ -1960,9 +1990,7 @@ static WINAPI BOOL tt_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_P
     std::vector<BYTE> data(k->raw_key.begin(), k->raw_key.begin() + eff_len);
     if (!(dwFlags & 1u /* CRYPT_LITTLE_ENDIAN */))
         std::reverse(data.begin(), data.end());
-    BOOL ok = TRUE;
-    if (h->is_hmac) h->hmac_buf.insert(h->hmac_buf.end(), data.begin(), data.end());
-    else ok = EVP_DigestUpdate(h->md_ctx, data.data(), data.size()) == 1 ? TRUE : fail_ossl(NTE_FAIL_);
+    BOOL ok = hash_update(*h, data.data(), data.size()) ? TRUE : fail_ossl(NTE_FAIL_);
     explicit_bzero(data.data(), data.size());
     return ok;
 }
@@ -2049,6 +2077,7 @@ static WINAPI BOOL tt_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
         memcpy(&hi, pbData, sizeof(hi));
         if (!get_evp_md(hi.HashAlgid)) return fail(NTE_BAD_ALGID_);
         tt::CallLock hlk(&h->mtx);
+        if (h->mac_ctx || h->finished) return fail(NTE_BAD_HASH_STATE_);
         h->hmac_algid = hi.HashAlgid;
         return TRUE;
     }

@@ -4601,7 +4601,7 @@ static WINAPI DWORD tt_DsGetDcNameA(LPCSTR computer, LPCSTR domain, void *domain
     if (!read_guest_astr(computer, comp, 256) || !read_guest_astr(domain, tmp, 256) ||
         !read_guest_astr(site, tmp, 256)) return ERROR_NOACCESS;
     if (!comp.empty()) {
-        std::u16string comp_w = tt_utf8_to_u16(comp);
+        std::u16string comp_w = tt_acp_to_u16(comp);
         DWORD err = 0;
         if (!is_local_server(reinterpret_cast<LPCWSTR>(comp_w.c_str()), &err)) {
             tt_set_last_error(53u /* ERROR_BAD_NETPATH */);
@@ -4634,7 +4634,7 @@ static WINAPI DWORD tt_DsGetSiteNameA(LPCSTR computer, LPSTR *site_name)
     std::string comp;
     if (!read_guest_astr(computer, comp, 256)) return ERROR_NOACCESS;
     if (!comp.empty()) {
-        std::u16string comp_w = tt_utf8_to_u16(comp);
+        std::u16string comp_w = tt_acp_to_u16(comp);
         DWORD err = 0;
         if (!is_local_server(reinterpret_cast<LPCWSTR>(comp_w.c_str()), &err)) {
             tt_set_last_error(53u /* ERROR_BAD_NETPATH */);
@@ -4674,7 +4674,7 @@ static WINAPI DWORD tt_DsEnumerateDomainTrustsA(LPSTR server, ULONG flags, void 
     std::string srv;
     if (!read_guest_astr(server, srv, 256)) return ERROR_NOACCESS;
     if (!srv.empty()) {
-        std::u16string srv_w = tt_utf8_to_u16(srv);
+        std::u16string srv_w = tt_acp_to_u16(srv);
         DWORD err = 0;
         if (!is_local_server(reinterpret_cast<LPCWSTR>(srv_w.c_str()), &err)) {
             tt_set_last_error(53u /* ERROR_BAD_NETPATH */);

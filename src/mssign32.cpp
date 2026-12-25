@@ -17,6 +17,7 @@
 #include "util/endian.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/str_conv.h"
 #include <atomic>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
@@ -981,6 +982,17 @@ static WINAPI BOOL tt_PvkPrivateKeySaveToMemory(
     return pvk_save_to_memory_impl(hCryptProv, dwKeySpec, hwndOwner, pwszKeyName, dwFlags, pbData, pcbData, true);
 }
 
+static std::vector<WCHAR> acp_to_wvec(const std::string &s)
+{
+    std::u16string u = tt_acp_to_u16(s);
+    std::vector<WCHAR> w(u.size() + 1, 0);
+    if (!u.empty()) {
+        memcpy(w.data(), u.data(), u.size() * sizeof(WCHAR));
+        explicit_bzero(&u[0], u.size() * sizeof(char16_t));
+    }
+    return w;
+}
+
 static WINAPI BOOL tt_PvkPrivateKeySaveToMemoryA(
     ULONG_PTR hCryptProv, DWORD dwKeySpec, HWND hwndOwner,
     const char *pszKeyName, DWORD dwFlags, BYTE *pbData, DWORD *pcbData)
@@ -988,7 +1000,7 @@ static WINAPI BOOL tt_PvkPrivateKeySaveToMemoryA(
     std::string s;
     if (pszKeyName && !read_safe_astr(pszKeyName, s)) return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> ws;
-    if (pszKeyName) ws = u2w(s);
+    if (pszKeyName) ws = acp_to_wvec(s);
     BOOL ok = tt_PvkPrivateKeySaveToMemory(hCryptProv, dwKeySpec, hwndOwner,
                                            pszKeyName ? ws.data() : nullptr, dwFlags, pbData, pcbData);
     if (!s.empty()) explicit_bzero(s.data(), s.size());
@@ -1021,7 +1033,7 @@ static WINAPI BOOL tt_PvkPrivateKeySaveA(
     std::string s;
     if (pszKeyName && !read_safe_astr(pszKeyName, s)) return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> ws;
-    if (pszKeyName) ws = u2w(s);
+    if (pszKeyName) ws = acp_to_wvec(s);
     BOOL ok = tt_PvkPrivateKeySave(hCryptProv, hFile, dwKeySpec, hwndOwner,
                                    pszKeyName ? ws.data() : nullptr, dwFlags);
     if (!s.empty()) explicit_bzero(s.data(), s.size());
@@ -1059,7 +1071,7 @@ static WINAPI BOOL tt_PvkPrivateKeyLoadFromMemoryA(
     std::string s;
     if (pszKeyName && !read_safe_astr(pszKeyName, s)) return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> ws;
-    if (pszKeyName) ws = u2w(s);
+    if (pszKeyName) ws = acp_to_wvec(s);
     BOOL ok = tt_PvkPrivateKeyLoadFromMemory(hCryptProv, pbData, cbData, hwndOwner,
                                              pszKeyName ? ws.data() : nullptr, dwFlags, pdwKeySpec);
     if (!s.empty()) explicit_bzero(s.data(), s.size());
@@ -1090,7 +1102,7 @@ static WINAPI BOOL tt_PvkPrivateKeyLoadA(
     std::string s;
     if (pszKeyName && !read_safe_astr(pszKeyName, s)) return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> ws;
-    if (pszKeyName) ws = u2w(s);
+    if (pszKeyName) ws = acp_to_wvec(s);
     BOOL ok = tt_PvkPrivateKeyLoad(hCryptProv, hFile, hwndOwner,
                                    pszKeyName ? ws.data() : nullptr, dwFlags, pdwKeySpec);
     if (!s.empty()) explicit_bzero(s.data(), s.size());
@@ -1155,8 +1167,8 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContextFromMemoryA(
     std::string aprov, akey;
     if (pszProvName && !read_safe_astr(pszProvName, aprov)) return fail(ERROR_INVALID_PARAMETER);
     if (pszKeyName && !read_safe_astr(pszKeyName, akey)) return fail(ERROR_INVALID_PARAMETER);
-    std::vector<WCHAR> wprov = pszProvName ? u2w(aprov) : std::vector<WCHAR>{};
-    std::vector<WCHAR> wkey  = pszKeyName  ? u2w(akey)  : std::vector<WCHAR>{};
+    std::vector<WCHAR> wprov = pszProvName ? acp_to_wvec(aprov) : std::vector<WCHAR>{};
+    std::vector<WCHAR> wkey  = pszKeyName  ? acp_to_wvec(akey)  : std::vector<WCHAR>{};
 
     WCHAR *wtmp = nullptr;
     BOOL ok = tt_PvkPrivateKeyAcquireContextFromMemory(
@@ -1167,7 +1179,7 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContextFromMemoryA(
     if (!ok) return FALSE;
 
     if (ppszTmpContainer && wtmp) {
-        std::string atmp = w2u(wtmp);
+        std::string atmp = tt_u16_to_acp(wtmp, tt_wcslen(wtmp));
         auto *out = (char *)alloc_tracked_local(atmp.size() + 1u);
         if (!out) {
             release_tmp_pvk_context(*phCryptProv, pszProvName ? wprov.data() : nullptr, dwProvType, wtmp);
@@ -1232,8 +1244,8 @@ static WINAPI BOOL tt_PvkPrivateKeyReleaseContextA(
     std::string aprov, atmp;
     if (pszProvName && !read_safe_astr(pszProvName, aprov)) return fail(ERROR_INVALID_PARAMETER);
     if (pszTmpContainer && !read_safe_astr(pszTmpContainer, atmp)) return fail(ERROR_INVALID_PARAMETER);
-    std::vector<WCHAR> wprov = pszProvName ? u2w(aprov) : std::vector<WCHAR>{};
-    std::vector<WCHAR> wtmp  = pszTmpContainer ? u2w(atmp) : std::vector<WCHAR>{};
+    std::vector<WCHAR> wprov = pszProvName ? acp_to_wvec(aprov) : std::vector<WCHAR>{};
+    std::vector<WCHAR> wtmp  = pszTmpContainer ? acp_to_wvec(atmp) : std::vector<WCHAR>{};
     release_tmp_pvk_context(hCryptProv, pszProvName ? wprov.data() : nullptr, dwProvType,
                             pszTmpContainer ? wtmp.data() : nullptr);
     free_tracked_local(pszTmpContainer);

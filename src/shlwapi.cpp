@@ -8,6 +8,7 @@
 #include "istream.h"
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/guest_array.h"
 #include "util/sized_read.h"
 #include "util/call_refs.h"
 #include "util/stream_copy.h"
@@ -688,16 +689,20 @@ struct Stream final : IStream_ {
     }
     /* a short read is S_FALSE on a SHCreateMemStream stream and S_OK on an HGLOBAL stream (Windows;
      * Wine's hglobalstream.c tests), which reads nothing once its handle is gone */
-    HRESULT WINAPI Read(void *b, ULONG n, ULONG *got) override
+    [[gnu::noinline]] HRESULT WINAPI Read(void *b, ULONG n, ULONG *got) override
     {
         if (got && !tt_mem_writable(got, sizeof(*got))) return (HRESULT)0x80030009;
         if (!b && n) {
-            tt::ScopedLock l(mb->m);
-            if (mb->is_hglobal) return E_INVALIDARG;   /* HGLOBAL stream leaves *pcbRead untouched (Win11 26100) */
-            if (got) *got = 0;
+            bool is_hg = false;
+            { tt::ScopedLock l(mb->m); is_hg = mb->is_hglobal; }
+            if (is_hg) return E_INVALIDARG;   /* HGLOBAL stream leaves *pcbRead untouched (Win11 26100) */
+            if (got && !tt_poke(got, (ULONG)0)) return (HRESULT)0x80030009;
             return (HRESULT)0x80030009;
         }
-        if (got) *got = 0;
+        if (got && !tt_poke(got, (ULONG)0)) return (HRESULT)0x80030009;
+        BYTE stack_tmp[4096];
+        BYTE *heap_tmp = nullptr;
+        BYTE *tmp = stack_tmp;
         ULONG r = 0;
         bool is_hg = false;
         {
@@ -709,27 +714,40 @@ struct Stream final : IStream_ {
                 r = (ULONG)(sz - pos < n ? sz - pos : n);
                 if (r) {
                     if (!tt_mem_writable(b, r)) { mb->unlock(p); return (HRESULT)0x80030009; }
-                    memcpy(b, p + pos, r);
+                    if (r > sizeof(stack_tmp)) {
+                        heap_tmp = (BYTE *)malloc(r);
+                        if (!heap_tmp) { mb->unlock(p); return E_OUTOFMEMORY; }
+                        tmp = heap_tmp;
+                    }
+                    memcpy(tmp, p + pos, r);
                     pos += r;
                 }
             }
             mb->unlock(p);
         }
-        if (got) *got = r;
+        if (r) {
+            bool copied = tt_poke_copy(b, tmp, r);
+            free(heap_tmp);
+            if (!copied) return (HRESULT)0x80030009;
+        }
+        if (got && !tt_poke(got, r)) return (HRESULT)0x80030009;
         return r == 0 && n > 0 && !is_hg ? S_FALSE : S_OK;
     }
     /* nothing is written for a zero-length write, but an HGLOBAL stream grows to a seek position past its end
      * (Win11 26100); a stream that cannot grow (no memory, HGLOBAL freed by its owner) is E_OUTOFMEMORY with
      * nothing written */
-    HRESULT WINAPI Write(const void *b, ULONG n, ULONG *put_) override
+    [[gnu::noinline]] HRESULT WINAPI Write(const void *b, ULONG n, ULONG *put_) override
     {
         if (put_ && !tt_mem_writable(put_, sizeof(*put_))) return (HRESULT)0x80030009;
-        if (put_) *put_ = 0;
+        if (put_ && !tt_poke(put_, (ULONG)0)) return (HRESULT)0x80030009;
         if (!n) {
             tt::ScopedLock l(mb->m);
             return mb->is_hglobal && pos > mb->len() && !mb->resize(pos) ? E_OUTOFMEMORY : S_OK;
         }
         if (!b || !tt_mem_readable(b, n)) return (HRESULT)0x80030009;   /* STG_E_INVALIDPOINTER */
+        tt::guest_array<BYTE, 4096> tmp(n);
+        if (!tmp.p) return E_OUTOFMEMORY;
+        if (!tmp.read(b, n)) return (HRESULT)0x80030009;
         bool is_hg = false;
         {
             tt::ScopedLock l(mb->m);
@@ -745,12 +763,12 @@ struct Stream final : IStream_ {
                 p = mb->lock(&sz);
                 if (!p || pos + n > sz) { mb->unlock(p); return E_OUTOFMEMORY; }
             }
-            memcpy(p + pos, b, n);
+            memcpy(p + pos, tmp.p, n);
             pos += n;
             mb->unlock(p);
         }
         if (is_hg) tt_set_last_error(0);
-        if (put_) *put_ = n;
+        if (put_ && !tt_poke(put_, n)) return (HRESULT)0x80030009;
         return S_OK;
     }
     uint64_t size() { tt::ScopedLock l(mb->m); return mb->len(); }
@@ -808,20 +826,30 @@ struct Stream final : IStream_ {
         if ((rd && !tt_mem_writable(rd, sizeof(*rd))) || (wr && !tt_mem_writable(wr, sizeof(*wr))))
             return (HRESULT)0x80030009;
         {
-            tt::ScopedLock l(mb->m);
-            if (mb->is_hglobal && (!n || pos >= mb->len())) {
-                if (rd) *rd = 0;
-                if (wr) *wr = 0;
-                return pos > mb->len() ? (HRESULT)0x80030019 : S_OK;   /* STG_E_SEEKERROR: past the end (Win11 26100) */
+            bool early = false, past_end = false;
+            {
+                tt::ScopedLock l(mb->m);
+                if (mb->is_hglobal && (!n || pos >= mb->len())) {
+                    early = true;
+                    past_end = pos > mb->len();
+                }
+            }
+            if (early) {
+                uint64_t zero = 0;
+                if (rd && !tt_poke_copy(rd, &zero, sizeof zero)) return (HRESULT)0x80030009;
+                if (wr && !tt_poke_copy(wr, &zero, sizeof zero)) return (HRESULT)0x80030009;
+                return past_end ? (HRESULT)0x80030019 : S_OK;   /* STG_E_SEEKERROR: past the end (Win11 26100) */
             }
         }
         if (!dst) return (HRESULT)0x80030009; /* STG_E_INVALIDPOINTER */
         if (dst == this) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
-            tt::ScopedLock l(mb->m);
-            n = std::min<uint64_t>(n, pos < mb->len() ? mb->len() - pos : 0);
-            pos += 2 * n;
-            if (rd) *rd = n;
-            if (wr) *wr = n;
+            {
+                tt::ScopedLock l(mb->m);
+                n = std::min<uint64_t>(n, pos < mb->len() ? mb->len() - pos : 0);
+                pos += 2 * n;
+            }
+            if (rd && !tt_poke_copy(rd, &n, sizeof n)) return (HRESULT)0x80030009;
+            if (wr && !tt_poke_copy(wr, &n, sizeof n)) return (HRESULT)0x80030009;
             return S_OK;
         }
         if (*(void **)dst == *(void **)static_cast<IStream_ *>(this)) {   /* one of ours on the same memory? A clone or a second one on the HGLOBAL */

@@ -18,6 +18,7 @@
 #include "util/idn.h"
 #include "util/endian.h"
 #include "util/filetime.h"
+#include "util/guest_array.h"
 #include "util/guest_raise.h"
 #include "util/tls_certs.h"
 #include "fingerprint.h"
@@ -4017,11 +4018,23 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
     if (!is_schannel(pkg)) return SEC_E_SECPKG_NOT_FOUND;
     if (!phContext || !tt_mem_writable(phContext, sizeof(SecHandle))) return SEC_E_INVALID_PARAMETER;
     if (!pPackedContext || !tt_mem_readable(pPackedContext, sizeof(SecBuffer))) return SEC_E_INVALID_TOKEN;
-    if (!pPackedContext->pvBuffer || pPackedContext->cbBuffer < sizeof(ExportedCtxHdr) ||
-        !tt_mem_readable(pPackedContext->pvBuffer, pPackedContext->cbBuffer))
+    SecBuffer sb = {};
+    if (!tt_peek_copy(&sb, pPackedContext, sizeof(sb))) return SEC_E_INVALID_TOKEN;
+    constexpr size_t MAX_EXPORTED_CTX = sizeof(ExportedCtxHdr) + 4096u + 65536u;
+    if (!sb.pvBuffer || sb.cbBuffer < sizeof(ExportedCtxHdr) || sb.cbBuffer > MAX_EXPORTED_CTX ||
+        !tt_mem_readable(sb.pvBuffer, sb.cbBuffer))
         return SEC_E_INVALID_TOKEN;
 
-    const uint8_t *blob = (const uint8_t *)pPackedContext->pvBuffer;
+    tt::guest_array<uint8_t, 512> copy(sb.cbBuffer);
+    if (!copy.p) return SEC_E_INSUFFICIENT_MEMORY;
+    struct WipeCopy {
+        uint8_t *p;
+        size_t n;
+        ~WipeCopy() { if (p && n) explicit_bzero(p, n); }
+    } wipe_copy{ copy.p, sb.cbBuffer };
+    if (!copy.read(sb.pvBuffer, sb.cbBuffer)) return SEC_E_INVALID_TOKEN;
+
+    const uint8_t *blob = copy.p;
     ExportedCtxHdr hdr = {};
     auto wipe_hdr = [&]() { explicit_bzero(&hdr, sizeof hdr); };
     memcpy(&hdr, blob, sizeof hdr);
@@ -4033,7 +4046,7 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
     if (hdr.target_len > 4096 || hdr.sess_len > 65536) { wipe_hdr(); return SEC_E_INVALID_TOKEN; }
     size_t need = sizeof(ExportedCtxHdr);
     if (!tt::checked_add(need, (size_t)hdr.target_len, &need) || !tt::checked_add(need, (size_t)hdr.sess_len, &need) ||
-        need > pPackedContext->cbBuffer) {
+        need > sb.cbBuffer) {
         wipe_hdr();
         return SEC_E_INVALID_TOKEN;
     }
@@ -4041,7 +4054,8 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
     unsigned eff_gen = 0;
     SSL_CTX *sctx = get_shared_ssl_ctx(hdr.min_ver, hdr.max_ver, nullptr, &eff_gen);
     if (!sctx) { wipe_hdr(); return SEC_E_INTERNAL_ERROR; }
-    sch_ctx *c = new sch_ctx;
+    sch_ctx *c = new (std::nothrow) sch_ctx;
+    if (!c) { SSL_CTX_free(sctx); wipe_hdr(); return SEC_E_INSUFFICIENT_MEMORY; }
     c->min_ver = hdr.min_ver;
     c->max_ver = hdr.max_ver;
     c->manual = (hdr.flags & 1u) != 0;

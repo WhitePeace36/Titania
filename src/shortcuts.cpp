@@ -27,6 +27,7 @@
  */
 #include "lnk.h"
 #include "util/dib.h"
+#include "util/fd_io.h"
 #include "util/runtime_exe.h"
 #include "util/endian.h"
 #include "util/fnv1a.h"
@@ -34,8 +35,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <new>
 #include <png.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -225,44 +226,57 @@ struct Blob { const uint8_t *d = nullptr; size_t n = 0; };
 inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
 inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 
+constexpr size_t MAX_ICON_BLOB_BYTES = 16u << 20;
+
 struct PE {
-    const uint8_t *d; size_t n;
-    size_t sect = 0; unsigned nsect = 0;
+    int fd = -1;
+    uint64_t fsize = 0;
+    struct Sect { uint32_t va, vs, raw, rs; };
+    std::vector<Sect> sects;
     uint32_t rsrc_rva = 0;
     bool ok = false;
-    PE(const uint8_t *data, size_t size) : d(data), n(size)
+    PE(int f, uint64_t size) : fd(f), fsize(size)
     {
-        if (n < 0x40 || d[0] != 'M' || d[1] != 'Z') return;
-        uint32_t pe = rd32(d + 0x3C);
-        if (pe > n - 24 || memcmp(d + pe, "PE\0\0", 4)) return;
-        nsect = rd16(d + pe + 6);
-        uint16_t optsz = rd16(d + pe + 20);
-        size_t opt = (size_t)pe + 24;
-        if (optsz < 2 || optsz > n - opt) return;
-        uint16_t magic = rd16(d + opt);
+        uint8_t dos[0x40];
+        if (size < 0x40 || !tt_pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') return;
+        uint32_t pe = rd32(dos + 0x3C);
+        uint8_t coff[24];
+        if (pe > size - 24 || !tt_pread_all(fd, coff, sizeof coff, pe) || memcmp(coff, "PE\0\0", 4)) return;
+        unsigned nsect = rd16(coff + 6);
+        uint16_t optsz = rd16(coff + 20);
+        uint64_t opt = (uint64_t)pe + 24;
+        if (optsz < 2 || optsz > size - opt || nsect > 256) return;
+        std::vector<uint8_t> optb(optsz);
+        if (!tt_pread_all(fd, optb.data(), optsz, opt)) return;
+        uint16_t magic = rd16(optb.data());
         size_t dd_off = magic == 0x20B ? 112 : 96;
         if (optsz < dd_off + 3 * 8) return;
-        size_t dd = opt + dd_off;
-        rsrc_rva = rd32(d + dd + 2 * 8);
-        sect = opt + optsz;
-        if ((size_t)nsect > (n - sect) / 40) return;
-        ok = rsrc_rva != 0;
-    }
-    /* file offset of an RVA range, or SIZE_MAX */
-    size_t off(uint32_t rva, uint32_t len) const
-    {
-        for (unsigned i = 0; i < nsect; i++) {
-            const uint8_t *s = d + sect + (size_t)i * 40;
-            uint32_t va = rd32(s + 12), vs = rd32(s + 8), raw = rd32(s + 20), rs = rd32(s + 16);
-            uint32_t span = vs > rs ? vs : rs;
-            if (rva >= va && rva - va < span) {
-                size_t o = 0;
-                if (!tt::checked_add((size_t)raw, (size_t)(rva - va), &o)) return SIZE_MAX;
-                if (o <= n && len <= n - o && (uint64_t)(rva - va) + (uint64_t)len <= rs) return o;
-                return SIZE_MAX;
+        rsrc_rva = rd32(optb.data() + dd_off + 2 * 8);
+        uint64_t sect_off = opt + optsz;
+        if ((uint64_t)nsect * 40 > size - sect_off) return;
+        if (nsect) {
+            std::vector<uint8_t> sb((size_t)nsect * 40);
+            if (!tt_pread_all(fd, sb.data(), sb.size(), sect_off)) return;
+            sects.reserve(nsect);
+            for (unsigned i = 0; i < nsect; i++) {
+                const uint8_t *s = sb.data() + (size_t)i * 40;
+                sects.push_back({ rd32(s + 12), rd32(s + 8), rd32(s + 20), rd32(s + 16) });
             }
         }
-        return SIZE_MAX;
+        ok = rsrc_rva != 0;
+    }
+    /* file offset of an RVA range, or UINT64_MAX */
+    uint64_t off(uint32_t rva, uint32_t len) const
+    {
+        for (const auto &s : sects) {
+            uint32_t span = s.vs > s.rs ? s.vs : s.rs;
+            if (rva >= s.va && rva - s.va < span) {
+                uint64_t o = (uint64_t)s.raw + (uint64_t)(rva - s.va);
+                if (o <= fsize && len <= fsize - o && (uint64_t)(rva - s.va) + (uint64_t)len <= s.rs) return o;
+                return UINT64_MAX;
+            }
+        }
+        return UINT64_MAX;
     }
     /* entries of a resource directory: (id or -1 for names, offset of the child within .rsrc, is_dir) */
     struct Ent { int64_t id; uint32_t child; bool dir; };
@@ -271,40 +285,44 @@ struct PE {
         std::vector<Ent> r;
         uint32_t hdr_rva = 0, ent_rva = 0;
         if (!tt::checked_add(rsrc_rva, dir_off, &hdr_rva)) return r;
-        size_t o = off(hdr_rva, 16);
-        if (o == SIZE_MAX) return r;
-        unsigned cnt = rd16(d + o + 12) + rd16(d + o + 14);
+        uint64_t o = off(hdr_rva, 16);
+        uint8_t hdr[16];
+        if (o == UINT64_MAX || !tt_pread_all(fd, hdr, sizeof hdr, o)) return r;
+        unsigned cnt = rd16(hdr + 12) + rd16(hdr + 14);
         if (cnt > 4096) return r;
         if (!tt::checked_add(hdr_rva, 16u, &ent_rva)) return r;
-        size_t e = off(ent_rva, cnt * 8);
-        if (e == SIZE_MAX) return r;
+        uint64_t e = off(ent_rva, cnt * 8);
+        if (e == UINT64_MAX) return r;
+        std::vector<uint8_t> eb((size_t)cnt * 8);
+        if (cnt && !tt_pread_all(fd, eb.data(), eb.size(), e)) return r;
         for (unsigned i = 0; i < cnt; i++) {
-            uint32_t name = rd32(d + e + (size_t)i * 8), data = rd32(d + e + (size_t)i * 8 + 4);
+            uint32_t name = rd32(eb.data() + (size_t)i * 8), data = rd32(eb.data() + (size_t)i * 8 + 4);
             r.push_back({ (name & 0x80000000u) ? -1 : (int64_t)(name & 0xFFFF), data & 0x7FFFFFFFu, (data & 0x80000000u) != 0 });
         }
         return r;
     }
-    /* the data of a name entry's first language */
-    Blob leaf(const Ent &name) const
+    /* file range (offset, size) of a name entry's first language */
+    bool leaf_range(const Ent &name, uint64_t *off_out, uint32_t *sz_out) const
     {
-        Blob b;
         uint32_t c = name.child;
         bool dir = name.dir;
         for (int depth = 0; dir && depth < 2; depth++) {
             auto l = entries(c);
-            if (l.empty()) return b;
+            if (l.empty()) return false;
             c = l[0].child; dir = l[0].dir;
         }
-        if (dir) return b;
+        if (dir) return false;
         uint32_t leaf_rva = 0;
-        if (!tt::checked_add(rsrc_rva, c, &leaf_rva)) return b;
-        size_t de = off(leaf_rva, 16);
-        if (de == SIZE_MAX) return b;
-        uint32_t rva = rd32(d + de), sz = rd32(d + de + 4);
-        size_t o = off(rva, sz);
-        if (o == SIZE_MAX) return b;
-        b.d = d + o; b.n = sz;
-        return b;
+        if (!tt::checked_add(rsrc_rva, c, &leaf_rva)) return false;
+        uint64_t de = off(leaf_rva, 16);
+        uint8_t deb[16];
+        if (de == UINT64_MAX || !tt_pread_all(fd, deb, sizeof deb, de)) return false;
+        uint32_t rva = rd32(deb), sz = rd32(deb + 4);
+        if (sz > MAX_ICON_BLOB_BYTES) return false;
+        uint64_t o = off(rva, sz);
+        if (o == UINT64_MAX) return false;
+        *off_out = o; *sz_out = sz;
+        return true;
     }
     std::vector<Ent> type(int t) const
     {
@@ -314,12 +332,12 @@ struct PE {
 };
 
 /* pick the best image: largest (0 = 256), then most colours */
-struct IconPick { int w = -1; int bpp = 0; Blob img; };
-void consider(IconPick &best, int w, int bpp, Blob img)
+struct IconPick { int w = -1; int bpp = 0; uint64_t off = 0; uint32_t sz = 0; bool found = false; };
+void consider(IconPick &best, int w, int bpp, uint64_t off, uint32_t sz)
 {
-    if (!img.d) return;
+    if (!sz || sz > MAX_ICON_BLOB_BYTES) return;
     if (w == 0) w = 256;
-    if (w > best.w || (w == best.w && bpp > best.bpp)) { best.w = w; best.bpp = bpp; best.img = img; }
+    if (w > best.w || (w == best.w && bpp > best.bpp)) { best.w = w; best.bpp = bpp; best.off = off; best.sz = sz; best.found = true; }
 }
 
 /* icon image (PNG or BITMAPINFOHEADER DIB with AND mask) -> PNG bytes; size in *px */
@@ -382,25 +400,31 @@ std::string icon_png(const Blob &img, int *px)
 /* the icon of a file: an .ico, or the index-th icon group of a PE (negative: resource id -index) */
 std::string extract_icon(const std::string &file, int index, int *px)
 {
-    int fd = open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return "";
     struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 6 || st.st_size > (1ll << 31)) { close(fd); return ""; }
-    size_t n = (size_t)st.st_size;
-    void *m = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return "";
-    const uint8_t *d = (const uint8_t *)m;
+    int fd = tt_open_regular_ro(file.c_str(), &st);
+    if (fd < 0) return "";
+    if (st.st_size < 6 || st.st_size > (1ll << 31)) { close(fd); return ""; }
+    uint64_t fsize = (uint64_t)st.st_size;
+    uint8_t head[6];
+    if (!tt_pread_all(fd, head, sizeof head, 0)) { close(fd); return ""; }
     IconPick best;
-    if (rd16(d) == 0 && rd16(d + 2) == 1) {   /* .ico */
-        unsigned cnt = rd16(d + 4);
-        for (unsigned i = 0; i < cnt && 6 + (i + 1) * 16 <= n; i++) {
-            const uint8_t *e = d + 6 + i * 16;
-            uint32_t sz = rd32(e + 8), o = rd32(e + 12);
-            if (o <= n && sz <= n - o) consider(best, e[0], rd16(e + 6), Blob{ d + o, sz });
+    if (rd16(head) == 0 && rd16(head + 2) == 1) {   /* .ico */
+        unsigned cnt = rd16(head + 4);
+        uint64_t max_cnt = (fsize - 6) / 16;
+        if (cnt > max_cnt) cnt = (unsigned)max_cnt;
+        if (cnt > 4096) cnt = 4096;
+        if (cnt) {
+            std::vector<uint8_t> dir((size_t)cnt * 16);
+            if (tt_pread_all(fd, dir.data(), dir.size(), 6)) {
+                for (unsigned i = 0; i < cnt; i++) {
+                    const uint8_t *e = dir.data() + (size_t)i * 16;
+                    uint32_t sz = rd32(e + 8), o = rd32(e + 12);
+                    if (o <= fsize && sz <= fsize - o) consider(best, e[0], rd16(e + 6), o, sz);
+                }
+            }
         }
     } else {
-        PE pe(d, n);
+        PE pe(fd, fsize);
         if (pe.ok) {
             auto groups = pe.type(14 /* RT_GROUP_ICON */);
             auto icons = pe.type(3 /* RT_ICON */);
@@ -408,19 +432,33 @@ std::string extract_icon(const std::string &file, int index, int *px)
             if (index >= 0 && (size_t)index < groups.size()) g = &groups[(size_t)index];
             else if (index < 0) { int64_t want = -(int64_t)index; for (auto &e : groups) if (e.id == want) { g = &e; break; } }
             if (!g && !groups.empty()) g = &groups[0];
-            if (g) {
-                Blob gb = pe.leaf(*g);
-                unsigned cnt = gb.n >= 6 ? rd16(gb.d + 4) : 0;
-                for (unsigned i = 0; i < cnt && 6 + (i + 1) * 14 <= gb.n; i++) {
-                    const uint8_t *e = gb.d + 6 + i * 14;
-                    unsigned id = rd16(e + 12);
-                    for (auto &ic : icons) if (ic.id == id) { consider(best, e[0], rd16(e + 6), pe.leaf(ic)); break; }
+            uint64_t goff = 0; uint32_t gsz = 0;
+            if (g && pe.leaf_range(*g, &goff, &gsz) && gsz >= 6 && gsz <= (1u << 20)) {
+                std::vector<uint8_t> gb(gsz);
+                if (tt_pread_all(fd, gb.data(), gsz, goff)) {
+                    unsigned cnt = rd16(gb.data() + 4);
+                    for (unsigned i = 0; i < cnt && 6 + (size_t)(i + 1) * 14 <= gsz; i++) {
+                        const uint8_t *e = gb.data() + 6 + (size_t)i * 14;
+                        unsigned id = rd16(e + 12);
+                        for (auto &ic : icons) {
+                            if (ic.id == id) {
+                                uint64_t ioff = 0; uint32_t isz = 0;
+                                if (pe.leaf_range(ic, &ioff, &isz)) consider(best, e[0], rd16(e + 6), ioff, isz);
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    std::string png = best.img.d ? icon_png(best.img, px) : "";
-    munmap(m, n);
+    std::string png;
+    if (best.found) {
+        std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[best.sz]);
+        if (buf && tt_pread_all(fd, buf.get(), best.sz, best.off))
+            png = icon_png(Blob{ buf.get(), best.sz }, px);
+    }
+    close(fd);
     return png;
 }
 

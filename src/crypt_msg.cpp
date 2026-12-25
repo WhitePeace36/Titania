@@ -1329,15 +1329,92 @@ FileView::~FileView()
 }
 bool FileView::map_fd(int fd, size_t max)
 {
+    if (mapped_) {
+        munmap((void *)data(), size());
+        static_cast<Bytes &>(*this) = Bytes();
+        mapped_ = false;
+    }
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
     file_size = (uint64_t)st.st_size;
-    size_t n = file_size < max ? (size_t)file_size : max;   /* past the address space (i386): mmap fails below */
-    if (!n) return true;   /* an empty file: nothing to map */
-    /* shortcut: another process truncating the file while it is read is a SIGBUS (Windows refuses to truncate
-     * a mapped file); pread windows would avoid it if that race ever shows up */
-    void *p = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (max == SIZE_MAX && file_size > (uint64_t)SIZE_MAX) return false;
+    size_t n = file_size < max ? (size_t)file_size : max;
+    if (!n) return true;   /* an empty file: nothing to read */
+    constexpr size_t MAX_DENSE_BYTES = TT_64 ? (256u << 20) : (128u << 20);
+    if (n > MAX_DENSE_BYTES && (st.st_blocks < 0 || (uint64_t)st.st_blocks * 512ull > MAX_DENSE_BYTES))
+        return false;
+    /* Read into an anonymous mapping via tt_pread_all so concurrent truncation returns EOF instead of SIGBUS.
+     * For large sparse files (e.g. 2 GiB PE images), copy only allocated SEEK_DATA extents so holes remain
+     * demand-zero anonymous pages costing zero RSS. */
+    void *p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
+    bool ok = false;
+    if (n <= (4u << 20)) {
+        ok = tt_pread_all(fd, p, n, 0);
+    } else {
+        char proc_path[64];
+        snprintf(proc_path, sizeof proc_path, "/proc/self/fd/%d", fd);
+        int sfd;
+        do { sfd = open(proc_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (sfd < 0 && errno == EINTR);
+        bool used_seek = false;
+        if (sfd >= 0) {
+            off_t probe = lseek(sfd, 0, SEEK_DATA);
+            if (probe >= 0 || errno == ENXIO) {
+                used_seek = true;
+                ok = true;
+                size_t copied = 0;
+                off_t pos = 0;
+                while (ok && (uint64_t)pos < (uint64_t)n) {
+                    off_t d = (pos == 0) ? probe : lseek(sfd, pos, SEEK_DATA);
+                    if (d < 0) {
+                        if (errno == ENXIO) break;
+                        ok = false;
+                        break;
+                    }
+                    if ((uint64_t)d >= (uint64_t)n) break;
+                    off_t h = lseek(sfd, d, SEEK_HOLE);
+                    if (h < 0 || h <= d) { ok = false; break; }
+                    uint64_t end = (uint64_t)h < (uint64_t)n ? (uint64_t)h : (uint64_t)n;
+                    size_t len = (size_t)(end - (uint64_t)d);
+                    if (len > MAX_DENSE_BYTES - copied) { ok = false; break; }
+                    if (!tt_pread_all(fd, (uint8_t *)p + (size_t)d, len, (uint64_t)d)) { ok = false; break; }
+                    copied += len;
+                    pos = (off_t)end;
+                }
+                struct stat st2;
+                if (ok && (fstat(fd, &st2) != 0 || st2.st_size < 0 || (uint64_t)st2.st_size < (uint64_t)n))
+                    ok = false;
+            }
+            close(sfd);
+        }
+        if (!used_seek) {
+            constexpr size_t CHUNK = 256u << 10;
+            uint8_t *scratch = (uint8_t *)malloc(CHUNK);
+            if (scratch) {
+                ok = true;
+                size_t copied = 0;
+                for (size_t off = 0; ok && off < n;) {
+                    size_t want = n - off < CHUNK ? n - off : CHUNK;
+                    if (!tt_pread_all(fd, scratch, want, off)) { ok = false; break; }
+                    bool nonzero = false;
+                    for (size_t i = 0; i < want; i++) {
+                        if (scratch[i]) { nonzero = true; break; }
+                    }
+                    if (nonzero) {
+                        if (want > MAX_DENSE_BYTES - copied) { ok = false; break; }
+                        memcpy((uint8_t *)p + off, scratch, want);
+                        copied += want;
+                    }
+                    off += want;
+                }
+                free(scratch);
+            }
+        }
+    }
+    if (!ok) {
+        munmap(p, n);
+        return false;
+    }
     static_cast<Bytes &>(*this) = Bytes((const unsigned char *)p, n);
     mapped_ = true;
     return true;
@@ -1348,7 +1425,7 @@ bool map_file_w(const WCHAR *path, FileView &out, size_t max)
     std::string w = w2u(path);
     char *u = tt_win_to_unix(w.c_str());
     if (!u) return false;
-    int fd = open(u, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = tt_open_regular_ro(u);
     free(u);
     if (fd < 0) return false;
     bool ok = out.map_fd(fd, max);

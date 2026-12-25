@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include <new>
 #include <unordered_map>
 
@@ -96,7 +97,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
     /* reading past the end reads what there is (nothing at or after it): S_OK */
     HRESULT WINAPI ReadAt(uint64_t off, void *buf, ULONG n, ULONG *got) override
     {
-        if (got) *got = 0;
+        if (got && (!tt_mem_writable(got, sizeof(*got)) || !tt_poke(got, (ULONG)0))) return STG_E_INVALIDPOINTER_;
         if (!buf) return E_INVALIDARG;
         BYTE *tmp = nullptr;
         ULONG r = 0;
@@ -120,22 +121,27 @@ struct HGlobalLockBytes final : ILockBytes_ {
             tt_global_unlock(hg);
         }
         if (r) {
-            memcpy(buf, tmp, r);
+            bool ok = tt_mem_writable(buf, r) && tt_poke_copy(buf, tmp, r);
             free(tmp);
+            if (!ok) return STG_E_INVALIDPOINTER_;
         }
-        if (got) *got = r;
+        if (got && !tt_poke(got, r)) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     /* writing past the end grows the array (the gap is zero-filled by GlobalReAlloc's growth) */
     HRESULT WINAPI WriteAt(uint64_t off, const void *buf, ULONG n, ULONG *put) override
     {
-        if (put) *put = 0;
+        if (put && (!tt_mem_writable(put, sizeof(*put)) || !tt_poke(put, (ULONG)0))) return STG_E_INVALIDPOINTER_;
         if (!buf) return STG_E_INVALIDPOINTER_;
         if (!n) return S_OK;
+        if (!tt_mem_readable(buf, n)) return STG_E_INVALIDPOINTER_;
         if (off + n < off) return STG_E_MEDIUMFULL_;
         BYTE *tmp = (BYTE *)malloc(n);
         if (!tmp) return E_OUTOFMEMORY;
-        memcpy(tmp, buf, n);
+        if (!tt_peek_copy(tmp, buf, n)) {
+            free(tmp);
+            return STG_E_INVALIDPOINTER_;
+        }
         HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock);
@@ -167,7 +173,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
         }
         free(tmp);
         if (hr < 0) return hr;
-        if (put) *put = n;
+        if (put && !tt_poke(put, n)) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI Flush() override { return S_OK; }
@@ -177,15 +183,15 @@ struct HGlobalLockBytes final : ILockBytes_ {
     HRESULT WINAPI Stat(STATSTG_LB *st, DWORD flags) override
     {
         if (!st) return E_INVALIDARG;
+        if (!tt_mem_writable(st, sizeof(*st))) return STG_E_INVALIDPOINTER_;
         if (flags > 2) return STG_E_INVALIDFLAG_;   /* STATFLAG_DEFAULT 0, NONAME 1, NOOPEN 2 */
-        memset(st, 0, sizeof *st);
-        st->type = 3;   /* STGTY_LOCKBYTES; no name */
-        uint64_t sz = 0;
+        STATSTG_LB out = {};
+        out.type = 3;   /* STGTY_LOCKBYTES; no name */
         {
             tt::ScopedLock l(lock);
-            sz = size;
+            out.cbSize = size;
         }
-        st->cbSize = sz;
+        if (!tt_poke_copy(st, &out, sizeof(out))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
 };
@@ -202,7 +208,7 @@ tt::ComPtr<HGlobalLockBytes> acquire_live_lb(const void *p)
 /* hg NULL: a new moveable block of 0 bytes, always freed with the object when del says so */
 static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, ILockBytes_ **out)
 {
-    if (!out) { tt_set_last_error(0); return E_INVALIDARG; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) { tt_set_last_error(0); return E_INVALIDARG; }
     *out = NULL;
     size_t n = 0;
     bool own_hg = !hg;

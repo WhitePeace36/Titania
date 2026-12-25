@@ -12322,3 +12322,15 @@ src/wmvcore.cpp                      ^test_h8_w1d_media_teardown_1440\b
 src/ntdll_trace_ext.cpp              ^test_h8_w1d_media_teardown_1440\b
 src/dshow_render.cpp                 ^test_h8_w1d_media_teardown_1440\b
 tests/test_h8_w1d_media_teardown_1440.c ^test_h8_w1d_media_teardown_1440\b
+# test_h8_w2c_crypto_mmap_1440: H8P-4/5/7/10, H8U-6/10, H8S-6
+src/crypt_cmsg_encode.cpp            ^test_h8_w2c_crypto_mmap_1440\b
+src/shortcuts.cpp                    ^test_h8_w2c_crypto_mmap_1440\b
+src/crypt_msg.cpp                    ^test_h8_w2c_crypto_mmap_1440\b
+src/shlwapi.cpp                      ^test_h8_w2c_crypto_mmap_1440\b
+src/ole32_lockbytes.cpp              ^test_h8_w2c_crypto_mmap_1440\b
+src/schannel.cpp                     ^test_h8_w2c_crypto_mmap_1440\b
+src/dssenh.cpp                       ^test_h8_w2c_crypto_mmap_1440\b
+src/wintrust_cat.cpp                 ^test_h8_w2c_crypto_mmap_1440\b
+src/mssign32.cpp                     ^test_h8_w2c_crypto_mmap_1440\b
+src/netapi32.cpp                     ^test_h8_w2c_crypto_mmap_1440\b
+tests/test_h8_w2c_crypto_mmap_1440.c ^test_h8_w2c_crypto_mmap_1440\b

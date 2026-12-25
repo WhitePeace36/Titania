@@ -1,8 +1,55 @@
 /* crypt_cmsg_encode.cpp: encoding, CryptMsgOpenToEncode, CryptMsgUpdate, CryptMsgOpenToDecode (split from crypt_cmsg.cpp) */
 #include "crypt_cmsg_internal.h"
+#include "util/guest_array.h"
 #include <new>
 
 namespace tt_cmsg {
+
+constexpr size_t MAX_CMSG_BYTES = 64u << 20;
+constexpr size_t MAX_CMSG_BLOB  = 16u << 20;
+
+static bool bytes_reserve_checked(bytes &v, size_t need, bool grow)
+{
+    if (need > MAX_CMSG_BYTES) return false;
+    if (need <= v.capacity()) return true;
+    size_t want = need;
+    if (grow && v.capacity()) {
+        size_t g = v.capacity() + v.capacity() / 2;
+        if (g > want) want = g < MAX_CMSG_BYTES ? g : MAX_CMSG_BYTES;
+    }
+    void *probe = malloc(want);
+    if (!probe && want > need) { want = need; probe = malloc(want); }
+    if (!probe) return false;
+    free(probe);
+    v.reserve(want);
+    return true;
+}
+static bool bytes_assign_checked(bytes &v, const BYTE *d, size_t n)
+{
+    if (!bytes_reserve_checked(v, n, false)) return false;
+    v.assign(d, d + n);
+    return true;
+}
+static bool bytes_append_checked(bytes &v, const BYTE *d, size_t n)
+{
+    size_t need = 0;
+    if (!tt::checked_add(v.size(), n, &need) || !bytes_reserve_checked(v, need, true)) return false;
+    v.insert(v.end(), d, d + n);
+    return true;
+}
+static bool copy_guest_blob(const BYTE *pb, DWORD cb, bytes &out, size_t cap, DWORD *err, DWORD bad_err = E_INVALIDARG_)
+{
+    out.clear();
+    if (!cb) return true;
+    if (!pb) { *err = bad_err; return false; }
+    if (cb > cap) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    if (!tt_mem_readable(pb, cb)) { *err = bad_err; return false; }
+    tt::guest_array<BYTE, 512> tmp(cb);
+    if (!tmp.p) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    if (!tmp.read(pb, cb)) { *err = bad_err; return false; }
+    if (!bytes_assign_checked(out, tmp.p, cb)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    return true;
+}
 
 /* ---- encoding ---- */
 bytes data_bare(msg_t *m) { return octets_der(m->content.data(), m->content.size()); }
@@ -286,50 +333,82 @@ bool data_stream_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
     return emit(m, d, n, true);
 }
 /* a signer of CMSG_SIGNER_ENCODE_INFO, checked as Windows checks it (the order of the errors included) */
-bool make_signer(const SIGNER_ENCODE_INFO_ &e, signer_t &s, DWORD *err)
+bool make_signer(const SIGNER_ENCODE_INFO_ &e_raw, signer_t &s, DWORD *err)
 {
+    SIGNER_ENCODE_INFO_ e = {};
+    if (!tt_peek_copy(&e, &e_raw, sizeof e)) { *err = E_INVALIDARG_; return false; }
     bool cms = e.cbSize == sizeof e;
     if (e.cbSize != SIGNER_V1_SIZE && !cms) { *err = E_INVALIDARG_; return false; }
+    CERT_INFO cis = {};
+    bool have_ci = false;
+    if (e.pCertInfo) {
+        if (!tt_mem_readable(e.pCertInfo, sizeof cis) || !tt_peek_copy(&cis, e.pCertInfo, sizeof cis)) { *err = E_INVALIDARG_; return false; }
+        have_ci = true;
+    }
     DWORD idc = cms ? e.SignerId.dwIdChoice : 0;
     if (idc == 0) {
-        if (!e.pCertInfo || !e.pCertInfo->SerialNumber.cbData || !e.pCertInfo->Issuer.cbData) { *err = E_INVALIDARG_; return false; }
-        s.issuer.assign(e.pCertInfo->Issuer.pbData, e.pCertInfo->Issuer.pbData + e.pCertInfo->Issuer.cbData);
-        s.serial.assign(e.pCertInfo->SerialNumber.pbData, e.pCertInfo->SerialNumber.pbData + e.pCertInfo->SerialNumber.cbData);
+        if (!have_ci || !cis.SerialNumber.cbData || !cis.Issuer.cbData) { *err = E_INVALIDARG_; return false; }
+        if (!copy_guest_blob(cis.Issuer.pbData, cis.Issuer.cbData, s.issuer, MAX_CMSG_BLOB, err) ||
+            !copy_guest_blob(cis.SerialNumber.pbData, cis.SerialNumber.cbData, s.serial, MAX_CMSG_BLOB, err)) return false;
     } else if (idc == 1) {
         const BLOB &is = e.SignerId.IssuerSerialNumber.Issuer, &sn = e.SignerId.IssuerSerialNumber.SerialNumber;
         if (!is.cbData || !sn.cbData) { *err = E_INVALIDARG_; return false; }
-        s.issuer.assign(is.pbData, is.pbData + is.cbData); s.serial.assign(sn.pbData, sn.pbData + sn.cbData);
+        if (!copy_guest_blob(is.pbData, is.cbData, s.issuer, MAX_CMSG_BLOB, err) ||
+            !copy_guest_blob(sn.pbData, sn.cbData, s.serial, MAX_CMSG_BLOB, err)) return false;
     } else if (idc == 2) {
         if (!e.SignerId.KeyId.cbData) { *err = E_INVALIDARG_; return false; }
-        s.id_choice = 2; s.version = 3; s.keyid.assign(e.SignerId.KeyId.pbData, e.SignerId.KeyId.pbData + e.SignerId.KeyId.cbData);
+        s.id_choice = 2; s.version = 3;
+        if (!copy_guest_blob(e.SignerId.KeyId.pbData, e.SignerId.KeyId.cbData, s.keyid, MAX_CMSG_BLOB, err)) return false;
     } else { *err = E_INVALIDARG_; return false; }
     if (!e.hCryptProv) { *err = E_INVALIDARG_; return false; }
     const char *ho = e.HashAlgorithm.pszObjId;
-    const EVP_MD *md = ho && algid_from_oid(ho) ? hash_md(ho) : nullptr;
+    size_t ho_len = 0;
+    if (!ho || !tt_safe_cstrnlen(ho, 256, &ho_len) || ho_len >= 256) { *err = E_UNKNOWN_ALGO; return false; }
+    std::string ho_s(ho, ho_len);
+    const EVP_MD *md = algid_from_oid(ho_s.c_str()) ? hash_md(ho_s) : nullptr;
     if (!md) { *err = E_UNKNOWN_ALGO; return false; }
     if (!capi_is_prov(e.hCryptProv) && !ncrypt_is_key(e.hCryptProv)) { *err = ERROR_INVALID_PARAMETER; return false; }
     if ((e.cAuthAttr && !e.rgAuthAttr) || (e.cUnauthAttr && !e.rgUnauthAttr)) { *err = E_INVALIDARG_; return false; }
-    s.hash.oid = ho; s.hash.par.assign(e.HashAlgorithm.Parameters.pbData, e.HashAlgorithm.Parameters.pbData + e.HashAlgorithm.Parameters.cbData);
-    const ALGID *ea = cms && e.HashEncryptionAlgorithm.pszObjId ? &e.HashEncryptionAlgorithm : e.pCertInfo ? &e.pCertInfo->SubjectPublicKeyInfo.Algorithm : nullptr;
-    if (ea && ea->pszObjId) { s.enc.oid = ea->pszObjId; s.enc.par.assign(ea->Parameters.pbData, ea->Parameters.pbData + ea->Parameters.cbData); }
-    auto copy_attrs = [](DWORD n, const ATTR *a, std::vector<attr_t> &to) {
+    s.hash.oid = std::move(ho_s);
+    if (!copy_guest_blob(e.HashAlgorithm.Parameters.pbData, e.HashAlgorithm.Parameters.cbData, s.hash.par, MAX_CMSG_BLOB, err)) return false;
+    const ALGID *ea = cms && e.HashEncryptionAlgorithm.pszObjId ? &e.HashEncryptionAlgorithm : have_ci ? &cis.SubjectPublicKeyInfo.Algorithm : nullptr;
+    if (ea && ea->pszObjId) {
+        size_t ea_len = 0;
+        if (!tt_safe_cstrnlen(ea->pszObjId, 256, &ea_len) || ea_len >= 256) { *err = E_INVALIDARG_; return false; }
+        s.enc.oid.assign(ea->pszObjId, ea_len);
+        if (!copy_guest_blob(ea->Parameters.pbData, ea->Parameters.cbData, s.enc.par, MAX_CMSG_BLOB, err)) return false;
+    }
+    auto copy_attrs = [&](DWORD n, const ATTR *a, std::vector<attr_t> &to) -> bool {
+        if (n > 65536u) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        size_t tot = 0;
+        if (n && (!tt::checked_mul((size_t)n, sizeof(ATTR), &tot) || !tt_mem_readable(a, tot))) { *err = E_INVALIDARG_; return false; }
         for (DWORD k = 0; k < n; k++) {
-            if (!a[k].pszObjId || (a[k].cValue && !a[k].rgValue)) return false;
-            attr_t at; at.oid = a[k].pszObjId;
-            if (!oid_ok(a[k].pszObjId)) return false;
-            for (DWORD j = 0; j < a[k].cValue; j++) {
-                const BLOB &v = a[k].rgValue[j];
-                tlv t; DWORD err;
-                if (!v.pbData || !der_read(v.pbData, v.cbData, t, &err) || t.total != v.cbData) return false;   /* each value must be one DER element */
-                at.vals.emplace_back(v.pbData, v.pbData + v.cbData);
+            ATTR ak = {};
+            if (!tt_peek_copy(&ak, &a[k], sizeof ak)) { *err = E_INVALIDARG_; return false; }
+            size_t alen = 0;
+            if (!ak.pszObjId || !tt_safe_cstrnlen(ak.pszObjId, 256, &alen) || alen >= 256 || (ak.cValue && !ak.rgValue)) { *err = E_INVALIDARG_; return false; }
+            attr_t at; at.oid.assign(ak.pszObjId, alen);
+            if (!oid_ok(at.oid.c_str())) { *err = E_INVALIDARG_; return false; }
+            if (ak.cValue > 65536u) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            size_t vtot = 0;
+            if (ak.cValue && (!tt::checked_mul((size_t)ak.cValue, sizeof(BLOB), &vtot) || !tt_mem_readable(ak.rgValue, vtot))) { *err = E_INVALIDARG_; return false; }
+            for (DWORD j = 0; j < ak.cValue; j++) {
+                BLOB v = {};
+                if (!tt_peek_copy(&v, &ak.rgValue[j], sizeof v) || !v.pbData) { *err = E_INVALIDARG_; return false; }
+                bytes vcopy;
+                if (!copy_guest_blob(v.pbData, v.cbData, vcopy, MAX_CMSG_BLOB, err)) return false;
+                tlv t; DWORD derr;
+                if (!der_read(vcopy.data(), vcopy.size(), t, &derr) || t.total != vcopy.size()) { *err = E_INVALIDARG_; return false; }   /* each value must be one DER element */
+                at.vals.push_back(std::move(vcopy));
             }
             to.push_back(std::move(at));
         }
         return true;
     };
-    if (!copy_attrs(e.cAuthAttr, e.rgAuthAttr, s.auth) || !copy_attrs(e.cUnauthAttr, e.rgUnauthAttr, s.unauth)) { *err = E_INVALIDARG_; return false; }
+    if (!copy_attrs(e.cAuthAttr, e.rgAuthAttr, s.auth) || !copy_attrs(e.cUnauthAttr, e.rgUnauthAttr, s.unauth)) return false;
     s.prov = e.hCryptProv; s.spec = e.dwKeySpec;
-    s.h = new hasher;
+    s.h = new (std::nothrow) hasher;
+    if (!s.h) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     if (!s.h->init(md)) { delete s.h; s.h = nullptr; *err = NTE_BAD_ALGID_; return false; }
     return true;
 }
@@ -351,15 +430,19 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
 {
     if ((enc & 0xFFFF0000) != 0x10000) { tt_set_last_error(E_INVALIDARG_); return nullptr; }   /* PKCS_7_ASN_ENCODING */
     if (type != M_DATA && type != M_SIGNED && type != M_ENVELOPED && type != M_HASHED) { tt_set_last_error(E_INVALID_MSG_TYPE); return nullptr; }
-    std::unique_ptr<msg_t> m(new msg_t);
+    std::unique_ptr<msg_t> m(new (std::nothrow) msg_t);
+    if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     m->encode = true; m->flags = flags; m->type = type; m->length_only = length_only;
     if (stream) {
-        if (!tt_mem_readable(stream, sizeof(STREAM_INFO_))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-        m->streamed = true; m->si = *(const STREAM_INFO_ *)stream;
+        if (!tt_mem_readable(stream, sizeof(STREAM_INFO_)) || !tt_peek_copy(&m->si, stream, sizeof(STREAM_INFO_))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+        m->streamed = true;
     }
     if (inner && type != M_DATA) {
-        if (!oid_ok(inner)) { tt_set_last_error(0x80091003 /* CRYPT_E_OID_FORMAT */); return nullptr; }
-        m->inner = inner;
+        size_t in_len = 0;
+        if (!tt_safe_cstrnlen(inner, 256, &in_len) || in_len >= 256) { tt_set_last_error(0x80091003 /* CRYPT_E_OID_FORMAT */); return nullptr; }
+        std::string in_s(inner, in_len);
+        if (!oid_ok(in_s.c_str())) { tt_set_last_error(0x80091003 /* CRYPT_E_OID_FORMAT */); return nullptr; }
+        m->inner = std::move(in_s);
     }
     switch (type) {
     case M_DATA:
@@ -367,21 +450,27 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         break;
     case M_HASHED: {
         const HASHED_ENCODE_INFO_ *hi = (const HASHED_ENCODE_INFO_ *)info;
-        if (!hi || !tt_mem_readable(hi, sizeof *hi) || hi->cbSize != sizeof *hi) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-        const char *oid = hi->HashAlgorithm.pszObjId;
-        const EVP_MD *md = (oid && tt_safe_cstrnlen(oid, 256, nullptr)) ? hash_md(oid) : nullptr;
-        if (!md || !algid_from_oid(oid)) { tt_set_last_error(E_UNKNOWN_ALGO); return nullptr; }
-        m->hash_alg.oid = oid;
-        if (hi->HashAlgorithm.Parameters.cbData) {
-            if (!hi->HashAlgorithm.Parameters.pbData ||
-                !tt_mem_readable(hi->HashAlgorithm.Parameters.pbData, hi->HashAlgorithm.Parameters.cbData)) {
-                tt_set_last_error(E_INVALIDARG_);
+        HASHED_ENCODE_INFO_ his = {};
+        if (!hi || !tt_mem_readable(hi, sizeof his) || !tt_peek_copy(&his, hi, sizeof his) || his.cbSize != sizeof his) {
+            tt_set_last_error(E_INVALIDARG_);
+            return nullptr;
+        }
+        const char *oid = his.HashAlgorithm.pszObjId;
+        size_t oid_len = 0;
+        if (!oid || !tt_safe_cstrnlen(oid, 256, &oid_len) || oid_len >= 256) { tt_set_last_error(E_UNKNOWN_ALGO); return nullptr; }
+        std::string oid_s(oid, oid_len);
+        const EVP_MD *md = algid_from_oid(oid_s.c_str()) ? hash_md(oid_s) : nullptr;
+        if (!md) { tt_set_last_error(E_UNKNOWN_ALGO); return nullptr; }
+        m->hash_alg.oid = std::move(oid_s);
+        if (his.HashAlgorithm.Parameters.cbData) {
+            DWORD berr = 0;
+            if (!copy_guest_blob(his.HashAlgorithm.Parameters.pbData, his.HashAlgorithm.Parameters.cbData, m->hash_alg.par, MAX_CMSG_BLOB, &berr)) {
+                tt_set_last_error(berr);
                 return nullptr;
             }
-            m->hash_alg.par.assign(hi->HashAlgorithm.Parameters.pbData, hi->HashAlgorithm.Parameters.pbData + hi->HashAlgorithm.Parameters.cbData);
         }
         if (!m->hash.init(md)) { tt_set_last_error(NTE_BAD_ALGID_); return nullptr; }
-        if (flags & F_RELEASE) m->release_prov = hi->hCryptProv;
+        if (flags & F_RELEASE) m->release_prov = his.hCryptProv;
         break;
     }
     case M_SIGNED: {
@@ -412,23 +501,31 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
             m->signers.push_back(std::move(s));
         }
         for (DWORD i = 0; i < sis.cCertEncoded; i++) {
-            BLOB b = {}; memcpy(&b, &sis.rgCertEncoded[i], sizeof b);
+            BLOB b = {};
+            if (!tt_peek_copy(&b, &sis.rgCertEncoded[i], sizeof b) || !b.pbData) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+            bytes raw; DWORD berr = 0;
+            if (!copy_guest_blob(b.pbData, b.cbData, raw, MAX_CMSG_BLOB, &berr, E_ASN1_BADTAG)) { tt_set_last_error(berr); return nullptr; }
             tlv t; DWORD err;
-            if (!b.pbData || (b.cbData && !tt_mem_readable(b.pbData, b.cbData)) || !der_read(b.pbData, b.cbData, t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+            if (!der_read(raw.data(), raw.size(), t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
             m->certs.emplace_back(t.start, t.start + t.total);   /* the element, without trailing bytes */
         }
         for (DWORD i = 0; i < sis.cCrlEncoded; i++) {
-            BLOB b = {}; memcpy(&b, &sis.rgCrlEncoded[i], sizeof b);
+            BLOB b = {};
+            if (!tt_peek_copy(&b, &sis.rgCrlEncoded[i], sizeof b) || !b.pbData) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+            bytes raw; DWORD berr = 0;
+            if (!copy_guest_blob(b.pbData, b.cbData, raw, MAX_CMSG_BLOB, &berr, E_ASN1_BADTAG)) { tt_set_last_error(berr); return nullptr; }
             tlv t; DWORD err;
-            if (!b.pbData || (b.cbData && !tt_mem_readable(b.pbData, b.cbData)) || !der_read(b.pbData, b.cbData, t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+            if (!der_read(raw.data(), raw.size(), t, &err) || t.tag != 0x30) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
             m->crls.emplace_back(t.start, t.start + t.total);
         }
         if (sis.cbSize == sizeof sis)   /* attribute certificates: [1] IMPLICIT in the certificates SET */
             for (DWORD i = 0; i < sis.cAttrCertEncoded; i++) {
-                BLOB b = {}; memcpy(&b, &sis.rgAttrCertEncoded[i], sizeof b);
-                if (!b.pbData || b.cbData < 2 || !tt_mem_readable(b.pbData, b.cbData)) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
-                bytes c(b.pbData, b.pbData + b.cbData); c[0] = 0xA1;
-                m->certs.push_back(c);
+                BLOB b = {};
+                if (!tt_peek_copy(&b, &sis.rgAttrCertEncoded[i], sizeof b) || !b.pbData || b.cbData < 2) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
+                bytes c; DWORD berr = 0;
+                if (!copy_guest_blob(b.pbData, b.cbData, c, MAX_CMSG_BLOB, &berr, E_ASN1_BADTAG)) { tt_set_last_error(berr); return nullptr; }
+                c[0] = 0xA1;
+                m->certs.push_back(std::move(c));
             }
         if (flags & F_RELEASE) for (auto &s : m->signers) m->release_provs.push_back(s.prov);
         if (!inner_is_data(m.get())) m->inner_hdr_done = (flags & F_CMS_ENCAP) != 0;
@@ -495,11 +592,10 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
             m->ce_alg.par = der_wrap(0x30, p);
         } else if (m->cc.ivlen) m->ce_alg.par = octets_der(m->ce_iv.data(), m->ce_iv.size());
         else if (eis.ContentEncryptionAlgorithm.Parameters.cbData) {
-            if (!eis.ContentEncryptionAlgorithm.Parameters.pbData ||
-                !tt_mem_readable(eis.ContentEncryptionAlgorithm.Parameters.pbData, eis.ContentEncryptionAlgorithm.Parameters.cbData)) {
-                tt_set_last_error(E_INVALIDARG_); return nullptr;
+            DWORD berr = 0;
+            if (!copy_guest_blob(eis.ContentEncryptionAlgorithm.Parameters.pbData, eis.ContentEncryptionAlgorithm.Parameters.cbData, m->ce_alg.par, MAX_CMSG_BLOB, &berr)) {
+                tt_set_last_error(berr); return nullptr;
             }
-            m->ce_alg.par.assign(eis.ContentEncryptionAlgorithm.Parameters.pbData, eis.ContentEncryptionAlgorithm.Parameters.pbData + eis.ContentEncryptionAlgorithm.Parameters.cbData);
         }
         m->cx = cipher_start(m->cc, m->ce_key, m->ce_iv, true, &err);
         if (!m->cx) { tt_set_last_error(err); return nullptr; }
@@ -507,63 +603,53 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
             recipient_t r; algid_t ka; BITBLOB pub;
             if (cms_rec) {
                 RECIPIENT_ENCODE_INFO_ re = {};
-                memcpy(&re, &eis.rgCmsRecipients[i], sizeof re);
+                if (!tt_peek_copy(&re, &eis.rgCmsRecipients[i], sizeof re)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 if (re.dwRecipientChoice != 1 /* CMSG_KEY_TRANS_RECIPIENT */) { tt_set_last_error(E_INVALIDARG_); return nullptr; }   /* key agreement / mail list: not supported */
                 const KEY_TRANS_ENCODE_INFO_ *kt = (const KEY_TRANS_ENCODE_INFO_ *)re.pRecipient;
-                if (!kt || !tt_mem_readable(kt, sizeof *kt)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 KEY_TRANS_ENCODE_INFO_ kts = {};
-                memcpy(&kts, kt, sizeof kts);
+                if (!kt || !tt_mem_readable(kt, sizeof kts) || !tt_peek_copy(&kts, kt, sizeof kts)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                size_t ka_len = 0;
                 if (kts.cbSize < sizeof kts || !kts.KeyEncryptionAlgorithm.pszObjId ||
-                    !tt_safe_cstrnlen(kts.KeyEncryptionAlgorithm.pszObjId, 256, nullptr)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                ka.oid = kts.KeyEncryptionAlgorithm.pszObjId;
-                if (kts.KeyEncryptionAlgorithm.Parameters.cbData) {
-                    if (!kts.KeyEncryptionAlgorithm.Parameters.pbData ||
-                        !tt_mem_readable(kts.KeyEncryptionAlgorithm.Parameters.pbData, kts.KeyEncryptionAlgorithm.Parameters.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                    ka.par.assign(kts.KeyEncryptionAlgorithm.Parameters.pbData, kts.KeyEncryptionAlgorithm.Parameters.pbData + kts.KeyEncryptionAlgorithm.Parameters.cbData);
-                }
+                    !tt_safe_cstrnlen(kts.KeyEncryptionAlgorithm.pszObjId, 256, &ka_len) || ka_len >= 256) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                ka.oid.assign(kts.KeyEncryptionAlgorithm.pszObjId, ka_len);
+                DWORD berr = 0;
+                if (!copy_guest_blob(kts.KeyEncryptionAlgorithm.Parameters.pbData, kts.KeyEncryptionAlgorithm.Parameters.cbData, ka.par, MAX_CMSG_BLOB, &berr)) { tt_set_last_error(berr); return nullptr; }
                 pub = kts.RecipientPublicKey;
                 if (kts.RecipientId.dwIdChoice == 1) {
                     const BLOB &is = kts.RecipientId.IssuerSerialNumber.Issuer, &sn = kts.RecipientId.IssuerSerialNumber.SerialNumber;
-                    if (!is.cbData || !is.pbData || !sn.cbData || !sn.pbData ||
-                        !tt_mem_readable(is.pbData, is.cbData) || !tt_mem_readable(sn.pbData, sn.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                    r.issuer.assign(is.pbData, is.pbData + is.cbData); r.serial.assign(sn.pbData, sn.pbData + sn.cbData);
+                    if (!is.cbData || !sn.cbData) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                    if (!copy_guest_blob(is.pbData, is.cbData, r.issuer, MAX_CMSG_BLOB, &berr) ||
+                        !copy_guest_blob(sn.pbData, sn.cbData, r.serial, MAX_CMSG_BLOB, &berr)) { tt_set_last_error(berr); return nullptr; }
                 } else if (kts.RecipientId.dwIdChoice == 2) {
-                    if (!kts.RecipientId.KeyId.cbData || !kts.RecipientId.KeyId.pbData ||
-                        !tt_mem_readable(kts.RecipientId.KeyId.pbData, kts.RecipientId.KeyId.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                    r.id_choice = 2; r.version = 2; r.keyid.assign(kts.RecipientId.KeyId.pbData, kts.RecipientId.KeyId.pbData + kts.RecipientId.KeyId.cbData);
+                    if (!kts.RecipientId.KeyId.cbData) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                    r.id_choice = 2; r.version = 2;
+                    if (!copy_guest_blob(kts.RecipientId.KeyId.pbData, kts.RecipientId.KeyId.cbData, r.keyid, MAX_CMSG_BLOB, &berr)) { tt_set_last_error(berr); return nullptr; }
                 } else { tt_set_last_error(E_INVALIDARG_); return nullptr; }
             } else {
-                const CERT_INFO *ci = eis.rgpRecipients[i];
-                if (!ci || !tt_mem_readable(ci, sizeof *ci)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                const CERT_INFO *ci = nullptr;
+                if (!tt_peek_copy(&ci, &eis.rgpRecipients[i], sizeof ci)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 CERT_INFO cis = {};
-                memcpy(&cis, ci, sizeof cis);
+                if (!ci || !tt_mem_readable(ci, sizeof cis) || !tt_peek_copy(&cis, ci, sizeof cis)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                size_t ka_len = 0;
                 if (cis.SubjectPublicKeyInfo.Algorithm.pszObjId &&
-                    !tt_safe_cstrnlen(cis.SubjectPublicKeyInfo.Algorithm.pszObjId, 256, nullptr)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                ka.oid = cis.SubjectPublicKeyInfo.Algorithm.pszObjId ? cis.SubjectPublicKeyInfo.Algorithm.pszObjId : "";
-                if (cis.SubjectPublicKeyInfo.Algorithm.Parameters.cbData) {
-                    if (!cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData ||
-                        !tt_mem_readable(cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData, cis.SubjectPublicKeyInfo.Algorithm.Parameters.cbData)) {
-                        tt_set_last_error(E_INVALIDARG_); return nullptr;
-                    }
-                    ka.par.assign(cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData,
-                                  cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData + cis.SubjectPublicKeyInfo.Algorithm.Parameters.cbData);
+                    (!tt_safe_cstrnlen(cis.SubjectPublicKeyInfo.Algorithm.pszObjId, 256, &ka_len) || ka_len >= 256)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                ka.oid = cis.SubjectPublicKeyInfo.Algorithm.pszObjId ? std::string(cis.SubjectPublicKeyInfo.Algorithm.pszObjId, ka_len) : "";
+                DWORD berr = 0;
+                if (!copy_guest_blob(cis.SubjectPublicKeyInfo.Algorithm.Parameters.pbData, cis.SubjectPublicKeyInfo.Algorithm.Parameters.cbData, ka.par, MAX_CMSG_BLOB, &berr)) {
+                    tt_set_last_error(berr); return nullptr;
                 }
                 pub = cis.SubjectPublicKeyInfo.PublicKey;
-                if (cis.Issuer.cbData) {
-                    if (!cis.Issuer.pbData || !tt_mem_readable(cis.Issuer.pbData, cis.Issuer.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                    r.issuer.assign(cis.Issuer.pbData, cis.Issuer.pbData + cis.Issuer.cbData);
+                if (!copy_guest_blob(cis.Issuer.pbData, cis.Issuer.cbData, r.issuer, MAX_CMSG_BLOB, &berr) ||
+                    !copy_guest_blob(cis.SerialNumber.pbData, cis.SerialNumber.cbData, r.serial, MAX_CMSG_BLOB, &berr)) {
+                    tt_set_last_error(berr); return nullptr;
                 }
-                if (cis.SerialNumber.cbData) {
-                    if (!cis.SerialNumber.pbData || !tt_mem_readable(cis.SerialNumber.pbData, cis.SerialNumber.cbData)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                    r.serial.assign(cis.SerialNumber.pbData, cis.SerialNumber.pbData + cis.SerialNumber.cbData);
-                }
-            }
-            if (pub.cbData && (!pub.pbData || !tt_mem_readable(pub.pbData, pub.cbData))) {
-                tt_set_last_error(E_INVALIDARG_); return nullptr;
             }
             bytes pub_snap;
             if (pub.cbData) {
-                pub_snap.assign(pub.pbData, pub.pbData + pub.cbData);
+                DWORD berr = 0;
+                if (!copy_guest_blob(pub.pbData, pub.cbData, pub_snap, MAX_CMSG_BLOB, &berr)) {
+                    tt_set_last_error(berr); return nullptr;
+                }
                 pub.pbData = pub_snap.data();
             }
             /* the recipient's RSA key; the key is encrypted with rsaEncryption unless OAEP is asked for */
@@ -580,26 +666,35 @@ void *tt_cmsg::open_encode(DWORD enc, DWORD flags, DWORD type, const void *info,
         }
         if (cms) {
             /* each certificate / CRL / attribute value one DER element, as for signed messages */
-            auto one = [](const BLOB &b) { tlv t; DWORD e; return b.pbData && (!b.cbData || tt_mem_readable(b.pbData, b.cbData)) && der_read(b.pbData, b.cbData, t, &e) && t.total == b.cbData; };
+            auto copy_one = [](const BLOB &b, bytes &dst, DWORD *berr, DWORD bad_err) {
+                if (!b.pbData) { *berr = bad_err; return false; }
+                if (!copy_guest_blob(b.pbData, b.cbData, dst, MAX_CMSG_BLOB, berr, bad_err)) return false;
+                tlv t; DWORD e;
+                if (!der_read(dst.data(), dst.size(), t, &e) || t.total != dst.size()) { *berr = bad_err; return false; }
+                return true;
+            };
             for (DWORD i = 0; i < eis.cCertEncoded; i++) {
-                BLOB b = {}; memcpy(&b, &eis.rgCertEncoded[i], sizeof b);
-                if (!one(b)) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
-                m->certs.emplace_back(b.pbData, b.pbData + b.cbData);
+                BLOB b = {}; bytes dst; DWORD berr = 0;
+                if (!tt_peek_copy(&b, &eis.rgCertEncoded[i], sizeof b) || !copy_one(b, dst, &berr, E_ASN1_BADTAG)) { tt_set_last_error(berr ? berr : E_ASN1_BADTAG); return nullptr; }
+                m->certs.push_back(std::move(dst));
             }
             for (DWORD i = 0; i < eis.cCrlEncoded; i++) {
-                BLOB b = {}; memcpy(&b, &eis.rgCrlEncoded[i], sizeof b);
-                if (!one(b)) { tt_set_last_error(E_ASN1_BADTAG); return nullptr; }
-                m->crls.emplace_back(b.pbData, b.pbData + b.cbData);
+                BLOB b = {}; bytes dst; DWORD berr = 0;
+                if (!tt_peek_copy(&b, &eis.rgCrlEncoded[i], sizeof b) || !copy_one(b, dst, &berr, E_ASN1_BADTAG)) { tt_set_last_error(berr ? berr : E_ASN1_BADTAG); return nullptr; }
+                m->crls.push_back(std::move(dst));
             }
             for (DWORD i = 0; i < eis.cUnprotectedAttr; i++) {
-                ATTR a = {}; memcpy(&a, &eis.rgUnprotectedAttr[i], sizeof a);
-                if (!a.pszObjId || !tt_safe_cstrnlen(a.pszObjId, 256, nullptr) || !oid_ok(a.pszObjId) ||
+                ATTR a = {};
+                if (!tt_peek_copy(&a, &eis.rgUnprotectedAttr[i], sizeof a)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
+                size_t alen = 0;
+                if (!a.pszObjId || !tt_safe_cstrnlen(a.pszObjId, 256, &alen) || alen >= 256 ||
                     (a.cValue && (!a.rgValue || !arr_ok(a.rgValue, a.cValue, sizeof(BLOB))))) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                attr_t at; at.oid = a.pszObjId;
+                attr_t at; at.oid.assign(a.pszObjId, alen);
+                if (!oid_ok(at.oid.c_str())) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
                 for (DWORD j = 0; j < a.cValue; j++) {
-                    BLOB vb = {}; memcpy(&vb, &a.rgValue[j], sizeof vb);
-                    if (!one(vb)) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-                    at.vals.emplace_back(vb.pbData, vb.pbData + vb.cbData);
+                    BLOB vb = {}; bytes dst; DWORD berr = 0;
+                    if (!tt_peek_copy(&vb, &a.rgValue[j], sizeof vb) || !copy_one(vb, dst, &berr, E_INVALIDARG_)) { tt_set_last_error(berr ? berr : E_INVALIDARG_); return nullptr; }
+                    at.vals.push_back(std::move(dst));
                 }
                 m->unprotected.push_back(std::move(at));
             }
@@ -623,14 +718,14 @@ bool encode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
     case M_DATA:
         if (m->streamed) return data_stream_update(m, d, n, final);
         if (!final) return fail(det ? E_INVALIDARG_ : E_MSG_ERROR);
+        if (!bytes_assign_checked(m->content, d, n)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         m->st = S_FINAL;
-        m->content.assign(d, d + n);
         return TRUE;
     case M_HASHED:
         if (m->hash.done) { if (final) m->st = S_FINAL; return fail(E_MSG_ERROR); }   /* CMSG_COMPUTED_HASH_PARAM finished the hash */
         if (!m->streamed && !det && !final) return fail(E_MSG_ERROR);
+        if (!m->streamed && !det && !bytes_append_checked(m->content, d, n)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         m->hash.update(d, n);
-        if (!m->streamed && !det) m->content.insert(m->content.end(), d, d + n);
         m->st = final ? S_FINAL : S_UPDATED;   /* streamed digested messages write nothing (as on Windows) */
         return TRUE;
     case M_SIGNED: {
@@ -640,10 +735,10 @@ bool encode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
             tlv t; DWORD e = 0;
             if (!der_read(d, n, t, &e) || t.total != n) { m->st = S_FINAL; return fail(E_UNEXPECTED_ENCODING); }
         }
+        if (!m->streamed && !det && !bytes_append_checked(m->content, d, n)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (m->streamed && !m->header_out && !stream_header(m)) { m->st = S_FINAL; return FALSE; }
         signed_hash(m, d, n);
         if (m->streamed) { if (!stream_piece(m, d, n)) { m->st = S_FINAL; return FALSE; } }
-        else if (!det) m->content.insert(m->content.end(), d, d + n);
         if (!final) { m->st = S_UPDATED; return TRUE; }
         m->st = S_FINAL;   /* a failed final update ends the message too */
         for (auto &s : m->signers) if (!sign_signer(m, s)) return FALSE;
@@ -659,6 +754,11 @@ bool encode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
             return stream_trailer(m);
         }
         if (!final) return fail(det ? E_INVALIDARG_ : E_MSG_ERROR);
+        {
+            size_t need = 0;
+            if (!tt::checked_add(m->encrypted.size(), (size_t)n + 32u, &need) || !bytes_reserve_checked(m->encrypted, need, true))
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
         m->st = S_FINAL;
         if (!cipher_run(m->cx, d, n, m->encrypted) || !cipher_end(m->cx, m->encrypted)) return fail(NTE_BAD_DATA__);
         EVP_CIPHER_CTX_free(m->cx); m->cx = nullptr;
@@ -708,20 +808,27 @@ bool decode_update(msg_t *m, const BYTE *d, DWORD n, BOOL final)
         if (finished) return fail(E_MSG_ERROR);   /* verified before the content came: the hashes are final */
         if (m->type == M_SIGNED) for (auto &h : m->digests) h.second->update(d, n);
         else if (m->type == M_HASHED) m->hash.update(d, n);
-        else if (m->type == M_ENVELOPED) { if (!content_in(m, d, n)) return FALSE; }
+        else if (m->type == M_ENVELOPED) {
+            if (!m->streamed) {
+                size_t need = 0;
+                if (!tt::checked_add(m->content.size(), (size_t)n + 32u, &need) || need > MAX_CMSG_BYTES)
+                    return fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            if (!content_in(m, d, n)) return FALSE;
+        }
         if (final) { m->st = S_FINAL; if (m->type == M_ENVELOPED) return content_end(m); }
         return TRUE;
     }
     if (m->streamed) {
         if (!m->si.pfnStreamOutput) return fail(STATUS_ACCESS_VIOLATION_);
-        m->in.insert(m->in.end(), d, d + n);
+        if (!bytes_append_checked(m->in, d, n)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         m->st = S_UPDATED;
         if (!walk(m, final)) { m->st = S_FINAL; return FALSE; }
         if (final) m->st = det ? S_DATA_FINAL : S_FINAL;
         return TRUE;
     }
     if (!final) return fail(E_MSG_ERROR);
-    m->raw.assign(d, d + n);
+    if (!bytes_assign_checked(m->raw, d, n)) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (!walk(m, true)) {
         /* a failed final update leaves the message as it was opened (a later one may succeed) */
         DWORD e = tt_get_last_error();
@@ -739,11 +846,16 @@ WINAPI BOOL tt_cmsg::tt_CryptMsgUpdate(void *h, const BYTE *d, DWORD n, BOOL fin
     msg_ref m(msg_get(h));
     if (!m) return fail(E_INVALIDARG_);
     if (n && (!d || !tt_mem_readable(d, n))) return fail(E_INVALIDARG_);
+    if (n > MAX_CMSG_BYTES) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    tt::guest_array<BYTE, 4096> snap(n);
+    if (n && !snap.p) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (n && !snap.read(d, n)) return fail(E_INVALIDARG_);
+    const BYTE *src = n ? snap.p : snap.fixed;
     tt::UnwindLock l(m->lock);
     if (m->updating) return fail(E_MSG_ERROR);   /* from pfnStreamOutput */
     tt_unwind_entry left(m.get(), [](void *p) { ((msg_t *)p)->updating = false; });
     m->updating = true; m->raised = false;
-    BOOL ok = m->encode ? encode_update(m.get(), d, n, final) : decode_update(m.get(), d, n, final);
+    BOOL ok = m->encode ? encode_update(m.get(), src, n, final) : decode_update(m.get(), src, n, final);
     m->updating = false;
     if (m->raised && !final && m->st == S_FINAL) m->st = S_UPDATED;   /* an exception does not end the message */
     return ok;

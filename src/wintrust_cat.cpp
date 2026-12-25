@@ -5,6 +5,7 @@
  */
 #include "crypt_int.h"
 #include "util/ascii.h"
+#include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/k32_alloc.h"
@@ -2763,7 +2764,11 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
     bool file_exists = false;
     {
         struct stat st;
-        if (stat(upath.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        if (stat(upath.c_str(), &st) == 0) {
+            if (!S_ISREG(st.st_mode)) {
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return (HANDLE)(intptr_t)-1;
+            }
             file_exists = true;
             if (!(mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) && st.st_size > 0) map_file_w(pwszFileName, existing);
         }
@@ -2777,31 +2782,17 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
         return (HANDLE)(intptr_t)-1;
     }
     if (mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) {
-        int fd = open(upath.c_str(), O_WRONLY | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0644);
-        if (fd < 0) {
-            tt_set_last_error((errno == ENOENT || errno == ENOTDIR) ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED);
+        DWORD e = tt_save_file(pwszFileName, "", 0, 7, true);
+        if (e) {
+            tt_set_last_error(e);
             return (HANDLE)(intptr_t)-1;
         }
-        struct stat cst;
-        if (fstat(fd, &cst) != 0 || !S_ISREG(cst.st_mode) || ftruncate(fd, 0) != 0) {
-            close(fd);
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return (HANDLE)(intptr_t)-1;
-        }
-        close(fd);
     } else if (!file_exists) {
-        int fd = open(upath.c_str(), O_WRONLY | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0644);
-        if (fd < 0) {
-            tt_set_last_error((errno == ENOENT || errno == ENOTDIR) ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED);
+        DWORD e = tt_save_file(pwszFileName, "", 0, 7, false);
+        if (e) {
+            tt_set_last_error(e);
             return (HANDLE)(intptr_t)-1;
         }
-        struct stat cst;
-        if (fstat(fd, &cst) != 0 || !S_ISREG(cst.st_mode)) {
-            close(fd);
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return (HANDLE)(intptr_t)-1;
-        }
-        close(fd);
     }
 
     CatStore *s = new (std::nothrow) CatStore();
@@ -3358,8 +3349,8 @@ static BOOL persist_cat_store(HANDLE hCatalog, uint64_t expected_id = 0)
         pkcs7_der = wrap_ctl_in_pkcs7(ctl_der);
     }
 
-    if (!write_file_atomic(unix_path, pkcs7_der.data(), pkcs7_der.size(), 0644))
-        return fail(tt_errno_to_win(errno));
+    if (DWORD e = tt_save_replace(unix_path.c_str(), pkcs7_der.data(), pkcs7_der.size()))
+        return fail(e);
     return TRUE;
 }
 
