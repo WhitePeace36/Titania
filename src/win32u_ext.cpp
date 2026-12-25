@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_array.h"
 #include "util/k32_alloc.h"
@@ -356,40 +357,63 @@ static bool w32_probe_devmode_r(const void *dm)
     return true;
 }
 
-/* Compute the header + color table byte size of a packed DIB buffer (clamped to size). */
-static size_t w32_packed_dib_info_size(const BYTE *buf, size_t size, UINT coloruse)
+/* Validate a snapped packed DIB fits strictly within `size` bytes (matching CreateDIBPatternBrushPt / dib_parse)
+ * so CreateDIBPatternBrushPt(snap.p, coloruse) can never over-read host stack/heap past snap.p + size. */
+static bool w32_validate_packed_dib(const BYTE *buf, size_t size, UINT coloruse, size_t *info_sz_out)
 {
-    if (size < 12) return size;
+    if (coloruse > 2u || size < 12u) return false;
     DWORD bsz = 0;
     memcpy(&bsz, buf, sizeof(bsz));
-    if (bsz == 12) {
-        WORD hdr[4] = {};
-        memcpy(hdr, buf + 4, sizeof(hdr));
-        unsigned bpp = hdr[3];
-        size_t colors = (bpp <= 8 && bpp > 0) ? (1u << bpp) : 0u;
-        size_t entry = (coloruse == 1) ? 2u : (coloruse == 2 ? 0u : 3u);
-        size_t total = 12u + colors * entry;
-        return total <= size ? total : size;
+    int64_t w = 0, h = 0;
+    unsigned planes = 0, bpp = 0, comp = 0, clr = 0;
+    bool core = (bsz == 12u);
+    if (core) {
+        WORD c[4] = {};
+        memcpy(c, buf + 4, sizeof(c));
+        w = c[0]; h = c[1]; planes = c[2]; bpp = c[3];
+    } else if (bsz >= 40u && bsz <= 256u && bsz <= size) {
+        int32_t bw = 0, bh = 0;
+        WORD bp = 0, bb = 0;
+        DWORD bc = 0, bu = 0;
+        memcpy(&bw, buf + 4, sizeof(bw));
+        memcpy(&bh, buf + 8, sizeof(bh));
+        memcpy(&bp, buf + 12, sizeof(bp));
+        memcpy(&bb, buf + 14, sizeof(bb));
+        memcpy(&bc, buf + 16, sizeof(bc));
+        memcpy(&bu, buf + 32, sizeof(bu));
+        w = bw; h = bh; planes = bp; bpp = bb; comp = bc; clr = bu;
+    } else {
+        return false;
     }
-    if (bsz >= 40 && size >= 40) {
-        WORD bpp = 0;
-        DWORD comp = 0, clr = 0;
-        memcpy(&bpp, buf + 14, sizeof(bpp));
-        memcpy(&comp, buf + 16, sizeof(comp));
-        memcpy(&clr, buf + 32, sizeof(clr));
-        size_t table = bsz;
-        if (comp == 6 && table < 56) table = 56;
-        else if (comp == 3 && table < 52) table = 52;
-        size_t colors = 0;
-        if (bpp <= 8 && bpp > 0) {
-            size_t mx = 1u << bpp;
-            colors = clr ? (clr < mx ? clr : mx) : mx;
-        }
-        size_t entry = (coloruse == 1) ? 2u : (coloruse == 2 ? 0u : 4u);
-        size_t total = table + colors * entry;
-        return total <= size ? total : size;
+    if (w <= 0 || h == 0 || !planes) return false;
+    if (bpp == 1u || bpp == 4u || bpp == 8u || bpp == 24u) {
+        if (comp != 0u) return false;
+    } else if (bpp == 16u || bpp == 32u) {
+        if (comp != 0u && comp != 3u && comp != 6u) return false;
+    } else {
+        return false;
     }
-    return bsz <= size ? bsz : size;
+    if (coloruse == 2u && (bpp != 1u || comp != 0u)) return false;
+    uint64_t ah = (uint64_t)(h < 0 ? -h : h);
+    uint64_t bits_bytes = 0;
+    if ((uint64_t)w * bpp > 0xFFFFFFFFull ||
+        !tt_dib_size((uint64_t)w, ah, bpp, nullptr, &bits_bytes, INT32_MAX))
+        return false;
+    size_t table = core ? 12u : (size_t)bsz;
+    if (!core) {
+        if (comp == 6u && table < 56u) table = 56u;
+        else if (comp == 3u && table < 52u) table = 52u;
+    }
+    size_t colors = 0;
+    if (bpp == 1u || bpp == 4u || bpp == 8u) {
+        size_t mx = 1u << bpp;
+        colors = (!core && clr) ? (clr < mx ? clr : mx) : mx;
+    }
+    size_t entry = (coloruse == 1u) ? 2u : (coloruse == 2u ? 0u : (core ? 3u : 4u));
+    size_t info_sz = table + colors * entry; /* table <= 256, colors * entry <= 1024 */
+    if (info_sz > size || bits_bytes > (uint64_t)(size - info_sz)) return false;
+    *info_sz_out = info_sz;
+    return true;
 }
 
 /* ---- Internal state tables (client GDI objects, window FNID/private data, IMM contexts, cursor/icon cache, DPI/input) ---- */
@@ -622,7 +646,11 @@ static WINAPI HANDLE tt_NtGdiCreateDIBBrush(const void *data, UINT coloruse, UIN
     tt::guest_array<BYTE, 4096> snap(size);
     if (!snap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!snap.read(data, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    size_t info_sz = w32_packed_dib_info_size(snap.p, size, coloruse);
+    size_t info_sz = 0;
+    if (!w32_validate_packed_dib(snap.p, size, coloruse, &info_sz)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     w32_dib_brush_info bi{};
     if (!bi.info_bytes.append(snap.p, info_sz) ||
         (info_sz < size && !bi.bits_bytes.append(snap.p + info_sz, size - info_sz))) {

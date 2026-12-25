@@ -319,6 +319,64 @@ static void test_h12g15_polypoly_and_allocs(HMODULE w32)
           "NtGdiCreateDIBBrush >64MiB must fail with ERROR_NOT_ENOUGH_MEMORY (br=%p err=%lu)",
           (void *)bad_br, GetLastError());
 
+    /* Review regression: truncated packed DIBs must never over-read snap.fixed (stack) or snap.heap */
+    {
+        /* (a) 40-byte BITMAPINFOHEADER (16x16x32bpp, needs 1064 bytes) right before PAGE_NOACCESS with size=40 */
+        BYTE *dpair = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(dpair != NULL, "VirtualAlloc dpair failed");
+        if (dpair) {
+            DWORD oldp = 0;
+            VirtualProtect(dpair + 4096, 4096, PAGE_NOACCESS, &oldp);
+            BITMAPINFOHEADER *bh = (BITMAPINFOHEADER *)(dpair + 4096 - sizeof(BITMAPINFOHEADER));
+            memset(bh, 0, sizeof(*bh));
+            bh->biSize = sizeof(BITMAPINFOHEADER);
+            bh->biWidth = 16;
+            bh->biHeight = 16;
+            bh->biPlanes = 1;
+            bh->biBitCount = 32;
+            bh->biCompression = BI_RGB;
+            SetLastError(0);
+            HBRUSH b1 = pDibB(bh, DIB_RGB_COLORS, sizeof(BITMAPINFOHEADER), FALSE, FALSE, NULL);
+            CHECK(b1 == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "NtGdiCreateDIBBrush truncated 40B header before guard page must fail (br=%p err=%lu)",
+                  (void *)b1, GetLastError());
+            if (b1) DeleteObject(b1);
+
+            /* (b) size=12 with biSize=40 */
+            SetLastError(0);
+            HBRUSH b2 = pDibB(bh, DIB_RGB_COLORS, 12u, FALSE, FALSE, NULL);
+            CHECK(b2 == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "NtGdiCreateDIBBrush size=12 with biSize=40 must fail (br=%p err=%lu)",
+                  (void *)b2, GetLastError());
+            if (b2) DeleteObject(b2);
+            VirtualFree(dpair, 0, MEM_RELEASE);
+        }
+
+        /* (c) size=4097 heap-backed truncated DIB (32x32x32bpp, needs 4136 bytes) */
+        BYTE *hbuf = (BYTE *)VirtualAlloc(NULL, 12288, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(hbuf != NULL, "VirtualAlloc hbuf failed");
+        if (hbuf) {
+            DWORD oldp = 0;
+            VirtualProtect(hbuf + 8192, 4096, PAGE_NOACCESS, &oldp);
+            BYTE *start = hbuf + 8192 - 4097;
+            memset(start, 0, 4097);
+            BITMAPINFOHEADER *bh = (BITMAPINFOHEADER *)start;
+            bh->biSize = sizeof(BITMAPINFOHEADER);
+            bh->biWidth = 32;
+            bh->biHeight = 32;
+            bh->biPlanes = 1;
+            bh->biBitCount = 32;
+            bh->biCompression = BI_RGB;
+            SetLastError(0);
+            HBRUSH b3 = pDibB(start, DIB_RGB_COLORS, 4097u, FALSE, FALSE, NULL);
+            CHECK(b3 == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "NtGdiCreateDIBBrush size=4097 heap-backed truncated DIB must fail (br=%p err=%lu)",
+                  (void *)b3, GetLastError());
+            if (b3) DeleteObject(b3);
+            VirtualFree(hbuf, 0, MEM_RELEASE);
+        }
+    }
+
     HBRUSH ok_br = pDibB(&dib, DIB_RGB_COLORS, (UINT)sizeof dib, FALSE, FALSE, NULL);
     CHECK(ok_br != NULL, "NtGdiCreateDIBBrush normal failed");
     if (ok_br) {

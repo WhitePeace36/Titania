@@ -1019,20 +1019,19 @@ HRESULT effect_dirty(const EffectHost &h, Effect *e, std::vector<D2D1_RECT_F> *o
 enum : size_t { POOL_BYTES = 128u << 20, POOL_COUNT = 24 };
 static size_t tex_bytes(UINT32 w, UINT32 h, bool deep)
 {
-    uint64_t n = (uint64_t)w * (uint64_t)h * (deep ? 8u : 4u);
-    return n > SIZE_MAX ? SIZE_MAX : (size_t)n;
+    uint64_t px = (uint64_t)w * (uint64_t)h, bpp = deep ? 8u : 4u;
+    return px > (uint64_t)SIZE_MAX / bpp ? SIZE_MAX : (size_t)(px * bpp);
 }
 static size_t bytes_of(const EffectPool::Tex &t) { return tex_bytes(t.b->w, t.b->h, t.deep); }
 void Device::fx_charge(double fetches, size_t bytes)
 {
-    if (fx_work + fetches > WORK_PER_SUBMIT || (uint64_t)fx_bytes + (uint64_t)bytes > MAX_PENDING) {
+    if (fx_work + fetches > WORK_PER_SUBMIT || fx_bytes > MAX_PENDING || bytes > MAX_PENDING - fx_bytes) {
         submit();
         OwnCtxLock cl(this);
         d3d::flush(ctx);   /* a submission of its own on the GPU, not one with what comes next */
     }
     fx_work += fetches;
-    uint64_t sum = (uint64_t)fx_bytes + (uint64_t)bytes;
-    fx_bytes = sum > SIZE_MAX ? SIZE_MAX : (size_t)sum;
+    fx_bytes = bytes > SIZE_MAX - fx_bytes ? SIZE_MAX : fx_bytes + bytes;
 }
 Bitmap *EffectPool::take(Device *dev, UINT32 w, UINT32 h, bool deep, HRESULT *hr)
 {
@@ -1066,6 +1065,7 @@ void EffectPool::trim(size_t budget, size_t count)
         free[n++].b->Release();
     }
     free.erase(free.begin(), free.begin() + n);
+    if (free.empty()) bytes = 0;
 }
 void EffectPool::end_frame()
 {
