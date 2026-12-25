@@ -6835,6 +6835,7 @@ if fd>=0:
  while time.time()-t0<15 and not os.path.exists(os.path.join(d,\"unplug\")): time.sleep(0.02)
  os.close(fd)
 " "$D" & FP=$!; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" prlimit --core=1 ../titania test_sib_unwind_1440.exe; R=$?; touch "$D/unplug" 2>/dev/null; wait $FP 2>/dev/null; exit $R'
+run "test_sib_com_ole_1440 (SIB-COM-2/3/6/12/13: PropVariantClear/ReleaseStgMedium/STGMEDIUM_UserFree/ProxyUrlBsc clear-before-release UAF + dirty-*out release after FAILED across OLE/Shell/URLMon/ORPC)" "TEST_SIB_COM_OLE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_com_ole_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

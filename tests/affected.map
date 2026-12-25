@@ -13840,3 +13840,13 @@ src/wgi.cpp                          ^test_sib_unwind_1440\b
 src/rtworkq.cpp                      ^test_sib_unwind_1440\b
 src/dinput.cpp                       ^test_sib_unwind_1440\b
 tests/test_sib_unwind_1440.c         ^test_sib_unwind_1440\b
+# test_sib_com_ole_1440: SIB-COM-2,3,6,12,13 (OLE/Shell/URLMon/ORPC clear-before-release & dirty-*out)
+src/ole32_propset.cpp                ^test_sib_com_ole_1440\b
+src/shell_ext.cpp                    ^test_sib_com_ole_1440\b
+src/ole32_ext.cpp                    ^test_sib_com_ole_1440\b
+src/ole32_moniker.cpp                ^test_sib_com_ole_1440\b
+src/ole32_ole1.cpp                   ^test_sib_com_ole_1440\b
+src/oleaut32_ext.cpp                 ^test_sib_com_ole_1440\b
+src/urlmon.cpp                       ^test_sib_com_ole_1440\b
+src/orpc.cpp                         ^test_sib_com_ole_1440\b
+tests/test_sib_com_ole_1440.c        ^test_sib_com_ole_1440\b

@@ -13,6 +13,7 @@
 #include "com_moniker.h"
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include <pthread.h>
 #include <string.h>
@@ -1329,8 +1330,8 @@ public:
                     item = nullptr;
                 }
                 { tt::AppCall app; em->Release(); }
-            } else if (em && tt_probe_com_iface(em, 3, true)) {
-                tt::AppCall app; em->Release();
+            } else if (ehr >= 0 && em) {
+                tt::com_release_safe(em);
             }
             if (b.empty()) b.push_back(other);
         } else {
@@ -1382,7 +1383,7 @@ public:
             HRESULT chr = E_FAIL;
             { tt::AppCall app; chr = left->ComposeWith(this, FALSE, &full); }
             if (chr < 0 || !full || !tt_probe_com_iface(full, 17, true)) {
-                if (full && tt_probe_com_iface(full, 3, true)) { tt::AppCall app; full->Release(); }
+                if (chr >= 0 && full) tt::com_release_safe(full);
                 return MK_E_NOTBINDABLE;
             }
             HRESULT hr = E_FAIL;
@@ -1413,7 +1414,7 @@ public:
             HRESULT chr = E_FAIL;
             { tt::AppCall app; chr = left->ComposeWith(this, FALSE, &full); }
             if (chr < 0 || !full || !tt_probe_com_iface(full, 16, true)) {
-                if (full && tt_probe_com_iface(full, 3, true)) { tt::AppCall app; full->Release(); }
+                if (chr >= 0 && full) tt::com_release_safe(full);
                 return S_FALSE;
             }
             HRESULT hr = S_FALSE;
@@ -2024,8 +2025,8 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
             HRESULT isr = S_FALSE;
             { tt::AppCall app; isr = r->IsRunning(m); r->Release(); }
             if (isr == S_OK) exists = true;
-        } else if (r && tt_probe_com_iface(r, 3, true)) {
-            tt::AppCall app; r->Release();
+        } else if (rhr >= 0 && r) {
+            tt::com_release_safe(r);
         }
     }
     if (!exists) {

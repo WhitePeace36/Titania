@@ -5216,8 +5216,8 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
                             p->redirect_cb_ = std::move(sp_rcb);
                             pthread_mutex_unlock(&p->mu_);
                             old_rcb.reset();
-                        } else if (rcb && com_vtbl_ok(rcb, 3)) {
-                            tt::AppCall app; rcb->Release();
+                        } else if (SUCCEEDED(shr) && rcb) {
+                            tt::com_release_safe(rcb);
                         }
                     }
                     if (com_vtbl_ok(sp, 3)) { tt::AppCall app; sp->Release(); }
@@ -5613,7 +5613,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         if (com_vtbl_ok(cf, 4)) { tt::AppCall app; hr = cf->CreateInstance(nullptr, IID_IInternetProtocol_um, (void **)&fp); }
         if (com_vtbl_ok(cf, 3)) { tt::AppCall app; cf->Release(); }
         if (FAILED(hr) || !fp || !com_vtbl_ok(fp, 13)) {
-            if (fp && com_vtbl_ok(fp, 3)) { tt::AppCall app; fp->Release(); }
+            if (SUCCEEDED(hr) && fp) tt::com_release_safe(fp);
             return false;
         }
 
@@ -5624,7 +5624,7 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         HRESULT qhr = E_NOINTERFACE;
         { tt::AppCall app; qhr = fp->QueryInterface(IID_IInternetProtocolSink_um, (void **)&fs); }
         if (FAILED(qhr) || !com_vtbl_ok(fs, 7)) {
-            if (fs && com_vtbl_ok(fs, 3)) { tt::AppCall app; fs->Release(); }
+            if (SUCCEEDED(qhr) && fs) tt::com_release_safe(fs);
             fs = nullptr;
         }
 
@@ -12635,8 +12635,8 @@ public:
     }
     ~ProxyUrlBsc()
     {
-        if (binding_) { tt::AppCall app; binding_->Release(); }
-        if (inner_) { tt::AppCall app; inner_->Release(); }
+        if (binding_) { IBinding_ *old = binding_; binding_ = nullptr; tt::com_release_safe(old); }
+        if (inner_) { IBindStatusCallback_ *old = inner_; inner_ = nullptr; tt::com_release_safe(old); }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -12666,7 +12666,7 @@ public:
     HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override
     {
         if (pib && !tt_probe_com_iface(pib, 4, true)) return E_INVALIDARG_;
-        if (binding_) { { tt::AppCall app; binding_->Release(); } binding_ = nullptr; }
+        if (binding_) { IBinding_ *old = binding_; binding_ = nullptr; tt::com_release_safe(old); }
         if (pib) { { tt::AppCall app; pib->AddRef(); } binding_ = pib; }
         if (!inner_) return S_OK;
         HRESULT hr = S_OK;
@@ -12701,7 +12701,7 @@ public:
     {
         HRESULT hr = S_OK;
         if (inner_) { tt::AppCall app; hr = inner_->OnStopBinding(hresult, szError); }
-        if (binding_) { { tt::AppCall app; binding_->Release(); } binding_ = nullptr; }
+        if (binding_) { IBinding_ *old = binding_; binding_ = nullptr; tt::com_release_safe(old); }
         return hr;
     }
     HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override

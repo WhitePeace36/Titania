@@ -25,6 +25,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
@@ -2502,8 +2503,8 @@ public:
                 el = {};
             }
             { tt::AppCall app; en->Release(); }
-        } else if (en && tt_probe_com_iface(en, 3, true)) {
-            tt::AppCall app; en->Release();
+        } else if (ehr >= 0 && en) {
+            tt::com_release_safe(en);
         }
 
         UnkBox *nb = new (std::nothrow) UnkBox{ 1, stg };
@@ -3639,8 +3640,8 @@ static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, t
     IPersistFile_ *pf = nullptr;
     { tt::AppCall app; hr = obj->QueryInterface(IID_IPersistFile_e, (void **)&pf); }
     if (hr < 0 || !pf || !tt_probe_com_iface(pf, 6, true)) {
-        if (pf && tt_probe_com_iface(pf, 3, true)) { tt::AppCall app; pf->Release(); }
-        { tt::AppCall app; obj->Release(); }
+        if (hr >= 0 && pf) tt::com_release_safe(pf);
+        tt::com_release_safe(obj);
         if (hr >= 0) hr = E_NOINTERFACE;
         for (DWORD i = 0; i < count; i++) results[i].hr = hr;
         return hr;
@@ -4113,8 +4114,8 @@ static void moniker_components(IMoniker *m, std::vector<IMoniker *> &v)
             c = nullptr;
         }
         { tt::AppCall app; e->Release(); }
-    } else if (e && tt_probe_com_iface(e, 3, true)) {
-        tt::AppCall app; e->Release();
+    } else if (ehr >= 0 && e) {
+        tt::com_release_safe(e);
     }
     if (v.empty()) { { tt::AppCall app; m->AddRef(); } v.push_back(m); }
 }
@@ -5669,7 +5670,10 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
         /* Release old payload independently of pUnkForRelease (RPC unmarshals payload and pUnkForRelease separately). */
         release_um_payload_ctx(ut->ctx, *m);
         if (!has_unk) ut->med.pUnkForRelease = m->pUnkForRelease;
-        else if (m->pUnkForRelease && tt_probe_com_iface(m->pUnkForRelease, 3, true)) { tt::AppCall app; m->pUnkForRelease->Release(); }
+        else if (tt::IUnknown *old_unk = m->pUnkForRelease) {
+            m->pUnkForRelease = nullptr;
+            tt::com_release_safe(old_unk);
+        }
         *m = ut->med;
         ut_u.end();
         delete ut;
@@ -5686,9 +5690,9 @@ static WINAPI void tt_STGMEDIUM_UserFree(ULONG *flags, STGMEDIUM_ *m)
 {
     if (!m) return;
     if (!m->tymed) {   /* nothing but the owner to let go */
-        if (m->pUnkForRelease) {
-            if (tt_probe_com_iface(m->pUnkForRelease, 3, true)) { tt::AppCall app; m->pUnkForRelease->Release(); }
+        if (tt::IUnknown *unk = m->pUnkForRelease) {
             m->pUnkForRelease = nullptr;
+            tt::com_release_safe(unk);
         }
         return;
     }
@@ -5699,12 +5703,14 @@ static WINAPI void tt_STGMEDIUM_UserFree(ULONG *flags, STGMEDIUM_ *m)
     /* RPC user-free releases independently unmarshaled IStream/IStorage payloads even when pUnkForRelease is set. */
     if (m->pUnkForRelease && (m->tymed == 4 || m->tymed == 8)) {
         if (m->tymed == 4 && m->u.pstm) {
-            if (tt_probe_com_iface(m->u.pstm, 3, true)) { tt::AppCall app; m->u.pstm->Release(); }
+            tt::IUnknown *p = m->u.pstm;
             m->u.pstm = nullptr;
+            tt::com_release_safe(p);
         }
         if (m->tymed == 8 && m->u.pstg) {
-            if (tt_probe_com_iface(m->u.pstg, 3, true)) { tt::AppCall app; m->u.pstg->Release(); }
+            tt::IUnknown *p = m->u.pstg;
             m->u.pstg = nullptr;
+            tt::com_release_safe(p);
         }
     }
     release_med_full(*m);

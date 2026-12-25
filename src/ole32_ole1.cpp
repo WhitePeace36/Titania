@@ -208,7 +208,7 @@ static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMo
     { tt::AppCall app; hr = src->RelativePathTo(first, &rel); }
     tt::com_release_safe(first);
     if (hr != S_OK || !rel) {   /* no relation to the first piece: the destination itself */
-        tt::com_release_safe(rel);
+        if (hr >= 0 && rel) tt::com_release_safe(rel);
         tt::com_release_safe(rest);
         return answer_him(dst, out);
     }

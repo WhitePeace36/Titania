@@ -27,8 +27,10 @@
 #include "orpc.h"
 #include "ndr.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/memory_fault.h"
 #include "util/oleaut_decl.h"
@@ -1669,7 +1671,10 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
     tt::IUnknown *buf = nullptr;
     void *itf = nullptr;
     { tt::AppCall app; hr = ((create_proxy_t)(*(void ***)d->ps)[3])(d->ps, (tt::IUnknown *)m, iid, &buf, &itf); }
-    if (hr < 0 || !buf || !itf) { if (buf) { tt::AppCall app; buf->Release(); } return hr < 0 ? hr : E_NOINTERFACE; }
+    if (hr < 0 || !buf || !itf || !tt_probe_com_iface(buf, 5, true)) {
+        if (hr >= 0 && buf) tt::com_release_safe(buf);
+        return hr < 0 ? hr : E_NOINTERFACE;
+    }
     mgr_release(m);   /* the proxy's reference on its outer unknown: the manager owns the proxy (no cycle) */
     ClientChannel *ch = new (std::nothrow) ClientChannel;
     if (!ch) { { tt::AppCall app; buf->Release(); } return E_OUTOFMEMORY; }

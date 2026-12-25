@@ -2296,8 +2296,9 @@ typedef struct { DWORD tymed; void *ptr; tt::IUnknown *pUnkForRelease; } STGMEDI
 static WINAPI void tt_ReleaseStgMedium(STGMEDIUM_ *m)
 {
     if (!m || !tt_mem_writable(m, sizeof(*m))) return;
-    STGMEDIUM_ snap = {};
+    STGMEDIUM_ snap = {}, z = {};
     memcpy(&snap, m, sizeof(snap));
+    memcpy(m, &z, sizeof(z));   /* clear before guest Release/IMallocSpy so unwind or re-entry cannot double-Release */
     if (snap.pUnkForRelease) tt::com_release_safe(snap.pUnkForRelease);
     else switch (snap.tymed) {
     case 1: if (snap.ptr) tt_GlobalFree(snap.ptr); break;                 /* TYMED_HGLOBAL */
@@ -2315,9 +2316,6 @@ static WINAPI void tt_ReleaseStgMedium(STGMEDIUM_ *m)
         tt_GlobalFree(snap.ptr);
     } break;
     case 64: if (snap.ptr) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("gdi32", "DeleteEnhMetaFile"))(snap.ptr); break;   /* TYMED_ENHMF */
-    }
-    if (tt_mem_writable(m, sizeof(*m))) {
-        m->tymed = 0; m->ptr = nullptr; m->pUnkForRelease = nullptr;
     }
 }
 /* OleDuplicateData: a copy of clipboard data in the given format: GDI objects (CF_BITMAP,
@@ -6500,7 +6498,7 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
         refs.undo(cur);
         cur = nullptr;
         if (hr != S_OK || !parent_disp) {
-            if (parent_disp) tt::com_release_safe(parent_disp);
+            if (hr >= 0 && parent_disp) tt::com_release_safe(parent_disp);
             *phwnd = nullptr;
             return (hr == S_OK) ? S_FALSE : hr;
         }

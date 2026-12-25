@@ -2996,7 +2996,7 @@ static WINAPI HRESULT tt_OleSavePictureFile(IDispatch *lpdispPicture, BSTR bstrF
     HRESULT hr;
     { tt::AppCall app; hr = lpdispPicture->QueryInterface(IID_IPicture_, (void **)&pic); }
     if (hr < 0 || !pic || !tt_probe_com_iface(pic, 16, true)) {
-        if (pic && tt_probe_com_iface(pic, 3, true)) { tt::AppCall app; pic->Release(); }
+        if (hr >= 0 && pic) tt::com_release_safe(pic);
         return E_NOINTERFACE;
     }
 

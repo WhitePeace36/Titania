@@ -188,13 +188,21 @@ bool pv_type_ok(USHORT vt)
 constexpr int PV_MAX_DEPTH = 16;
 
 HRESULT pv_clear(PV *p, int depth = 0);
+bool pv_depth_ok(const PV *p, int depth)
+{
+    if (depth > PV_MAX_DEPTH) return false;
+    if (p->vt != (VT_VECTOR | VT_VARIANT) || !p->ca.p) return true;
+    for (ULONG i = 0; i < p->ca.n; i++)
+        if (!pv_depth_ok(static_cast<const PV *>(p->ca.p) + i, depth + 1)) return false;
+    return true;
+}
 /* frees what one element owns */
 HRESULT elem_clear(USHORT vt, void *e, int depth = 0)
 {
     switch (vt) {
-    case VT_LPSTR: case VT_LPWSTR: co_free(*(void **)e); return S_OK;
-    case VT_BSTR: bstr_free(*(WCHAR **)e); return S_OK;
-    case VT_CF_: co_free(((CLIPDATA_ *)e)->pClipData); return S_OK;
+    case VT_LPSTR: case VT_LPWSTR: { void *p = *(void **)e; *(void **)e = nullptr; co_free(p); return S_OK; }
+    case VT_BSTR: { WCHAR *s = *(WCHAR **)e; *(WCHAR **)e = nullptr; bstr_free(s); return S_OK; }
+    case VT_CF_: { BYTE *p = ((CLIPDATA_ *)e)->pClipData; ((CLIPDATA_ *)e)->pClipData = nullptr; co_free(p); return S_OK; }
     case VT_VARIANT: return pv_clear((PV *)e, depth);
     default: return S_OK;
     }
@@ -207,32 +215,35 @@ HRESULT pv_clear(PV *p, int depth)
     if (depth > PV_MAX_DEPTH) return cfb::STG_E_INVALIDPARAMETER;
     USHORT vt = p->vt;
     if (!pv_type_ok(vt)) { memset(p, 0, sizeof *p); return cfb::STG_E_INVALIDPARAMETER; }
+    if (vt == (VT_VECTOR | VT_VARIANT) && depth == 0 && !pv_depth_ok(p, 0))
+        return cfb::STG_E_INVALIDPARAMETER;   /* cyclic / over-deep vector: do not free potentially-cyclic storage */
+    PV snap = *p;
+    memset(p, 0, sizeof *p);   /* clear before guest Release/IMallocSpy so SEH unwind or re-entry cannot double-Release */
     if (vt & VT_VECTOR) {
         USHORT b = vt & ~VT_VECTOR;
         size_t es = elem_size(b);
-        if (p->ca.p) {
+        if (snap.ca.p) {
             HRESULT hr = S_OK;
-            for (ULONG i = 0; i < p->ca.n; i++) {
-                HRESULT ehr = elem_clear(b, (uint8_t *)p->ca.p + i * es, depth + 1);
+            for (ULONG i = 0; i < snap.ca.n; i++) {
+                HRESULT ehr = elem_clear(b, (uint8_t *)snap.ca.p + i * es, depth + 1);
                 if (ehr < 0 && hr >= 0) hr = ehr;
             }
-            if (hr < 0) return hr;   /* cyclic / over-deep vector: do not free potentially-cyclic storage */
-            co_free(p->ca.p);
+            if (hr < 0) { *p = snap; return hr; }
+            co_free(snap.ca.p);
         }
     } else if ((vt & VT_ARRAY) && !(vt & VT_BYREF)) {
-        if (p->parray) { HRESULT hr = sa_destroy(p->parray); if (hr < 0) return hr; }
+        if (snap.parray) { HRESULT hr = sa_destroy(snap.parray); if (hr < 0) { *p = snap; return hr; } }
     } else switch (vt) {
-    case VT_LPSTR: case VT_LPWSTR: co_free(p->pszVal); break;
-    case VT_BSTR: bstr_free(p->pwszVal); break;
-    case VT_CLSID: co_free(p->puuid); break;
-    case VT_BLOB: case 70 /* VT_BLOB_OBJECT */: co_free(p->blob.p); break;
-    case VT_CF_: if (p->pclipdata) { co_free(p->pclipdata->pClipData); co_free(p->pclipdata); } break;
+    case VT_LPSTR: case VT_LPWSTR: co_free(snap.pszVal); break;
+    case VT_BSTR: bstr_free(snap.pwszVal); break;
+    case VT_CLSID: co_free(snap.puuid); break;
+    case VT_BLOB: case 70 /* VT_BLOB_OBJECT */: co_free(snap.blob.p); break;
+    case VT_CF_: if (snap.pclipdata) { BYTE *cd = snap.pclipdata->pClipData; snap.pclipdata->pClipData = nullptr; co_free(cd); co_free(snap.pclipdata); } break;
     case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68 /* STREAMED_OBJECT */: case 69 /* STORED_OBJECT */:
-        if (p->punk) tt::com_release_safe((tt::IUnknown *)p->punk);
+        if (snap.punk) tt::com_release_safe((tt::IUnknown *)snap.punk);
         break;
     default: break;   /* numbers; references: not ours to free here */
     }
-    memset(p, 0, sizeof *p);
     return S_OK;
 }
 
