@@ -304,11 +304,23 @@ static WINAPI __attribute__((noinline, cold)) BOOL barrier_claim_locked(BARRIER 
     if (last && (p & PHASE_SLEEPER)) ms_futex_wake_all(phase);
     return last;
 }
+/* Probe a page-straddling BARRIER before incrementing b->inside so a PAGE_GUARD / RO / NOACCESS fault
+ * unwound via VEH never leaks b->inside and deadlocks RtlDeleteBarrier. */
+static WINAPI __attribute__((noinline, cold)) void barrier_probe_straddle(BARRIER *b)
+{
+    __atomic_fetch_or((uint8_t *)&b->state, 0, __ATOMIC_RELAXED);
+    __atomic_fetch_or((uint8_t *)&b->state + sizeof(b->state) - 1, 0, __ATOMIC_RELAXED);
+    (void)*(const volatile uint8_t *)((const uint8_t *)b + sizeof(BARRIER) - 1);
+}
 static WINAPI TT_AI BOOL barrier_enter(BARRIER *b, DWORD flags)
 {
     uint32_t *phase = (uint32_t *)&b->state, *inside = (uint32_t *)&b->inside;
     bool counted = (flags & RTL_WAIT_ON_DELETE) != 0;   /* RtlDeleteBarrier waits for threads that entered with 0x10000 */
-    if (counted) __atomic_add_fetch(inside, 1, __ATOMIC_ACQ_REL);
+    if (counted) {
+        if (__builtin_expect(((uintptr_t)b & 4095u) > 4096u - sizeof(BARRIER), 0))
+            barrier_probe_straddle(b);
+        __atomic_add_fetch(inside, 1, __ATOMIC_ACQ_REL);
+    }
     uint32_t total = (uint32_t)b->total;
     uint32_t mine = 0;
     BOOL last = FALSE;

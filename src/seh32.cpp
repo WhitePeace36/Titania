@@ -2198,6 +2198,7 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
         memcpy(&local_rec, rec, sizeof local_rec);
         if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
         memcpy(&local_ctx, ctx, sizeof local_ctx);
+        if ((pst = tt_xstate_check_ex(ctx, local_ctx.ContextFlags)) != 0) return pst;
         uint64_t use_rfbm = tt_xstate_read_avx512(ctx, xs512, live_rfbm, &pst);
         if (pst) return pst;
         local_ctx.ContextFlags &= ~0x40u;
@@ -2229,6 +2230,7 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
     memcpy(&local_rec, rec, sizeof local_rec);
     if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
     memcpy(&local_ctx, ctx, sizeof local_ctx);
+    if ((pst = tt_xstate_check_ex(ctx, local_ctx.ContextFlags)) != 0) return pst;
     alignas(16) uint8_t ymmh_buf[256];
     XstateYmmKind xk = xstate_ymm_read(ctx, ymmh_buf, &pst);
     if (pst) return pst;

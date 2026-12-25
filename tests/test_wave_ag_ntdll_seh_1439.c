@@ -1019,21 +1019,22 @@ static void test_i386_rtl_unwind_eax(void)
 }
 
 /* ==========================================================================
- * Test 6 (i386): RtlCaptureContext 16-bit segment stores & live %fs/%gs
+ * Test 6 (i386): RtlCaptureContext 16-bit segment stores & Win11 SegFs/SegGs
  * ========================================================================== */
 static void test_i386_capture_segments(void)
 {
     CONTEXT ctx;
     memset(&ctx, 0xcc, sizeof ctx);
-    WORD cs = 0, ds = 0, es = 0, fs = 0, gs = 0, ss = 0;
-    __asm__ volatile("movw %%cs,%0; movw %%ds,%1; movw %%es,%2; movw %%fs,%3; movw %%gs,%4; movw %%ss,%5"
-                     : "=m"(cs), "=m"(ds), "=m"(es), "=m"(fs), "=m"(gs), "=m"(ss));
+    WORD cs = 0, ds = 0, es = 0, ss = 0;
+    __asm__ volatile("movw %%cs,%0; movw %%ds,%1; movw %%es,%2; movw %%ss,%3"
+                     : "=m"(cs), "=m"(ds), "=m"(es), "=m"(ss));
     RtlCaptureContext(&ctx);
     CHECK(ctx.SegCs == (0xcccc0000u | cs), "SegCs=%#08lx want %#08x", ctx.SegCs, 0xcccc0000u | cs);
     CHECK(ctx.SegDs == (0xcccc0000u | ds), "SegDs=%#08lx want %#08x", ctx.SegDs, 0xcccc0000u | ds);
     CHECK(ctx.SegEs == (0xcccc0000u | es), "SegEs=%#08lx want %#08x", ctx.SegEs, 0xcccc0000u | es);
-    CHECK(ctx.SegFs == (0xcccc0000u | fs), "SegFs=%#08lx want %#08x", ctx.SegFs, 0xcccc0000u | fs);
-    CHECK(ctx.SegGs == (0xcccc0000u | gs), "SegGs=%#08lx want %#08x", ctx.SegGs, 0xcccc0000u | gs);
+    /* Win11 WOW64 reports TEB selector 0x53 and data selector 0x2b (commit c7b325adf), preserving upper 16 bits. */
+    CHECK(ctx.SegFs == 0xcccc0053u, "SegFs=%#08lx want 0xcccc0053", ctx.SegFs);
+    CHECK(ctx.SegGs == 0xcccc002bu, "SegGs=%#08lx want 0xcccc002b", ctx.SegGs);
     CHECK(ctx.SegSs == (0xcccc0000u | ss), "SegSs=%#08lx want %#08x", ctx.SegSs, 0xcccc0000u | ss);
 }
 #endif

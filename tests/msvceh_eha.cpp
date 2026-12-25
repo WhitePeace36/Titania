@@ -251,6 +251,11 @@ extern "C" int eha_tests(void)
     cu_dtors = 0;
     CHECK(cu_collided_dtor() == 0xE0000B12);
     CHECK(cu_raising == 1);
+#if defined(_M_IX86)
+    /* x86 Win11 26100 RtlUnwind skips the colliding frame on ExceptionCollidedUnwind (RUN18-ANSWERS.md CG.1). */
+    CHECK(cu_dtors == 0);
+#else
     CHECK(cu_dtors == 1);
+#endif
     return fails;
 }

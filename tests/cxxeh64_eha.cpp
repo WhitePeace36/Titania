@@ -59,8 +59,13 @@ extern "C" int eha_collided(void)
 {
     col_a = col_b = col_mid = col_caught = col_fin = 0;
     CHECK(col_outer(0) == 0xE0001234);
-    /* each destructor once: b raised, a (inner and middle) and m still ran, the catch never did */
+    /* x64 RtlUnwindEx re-invokes col_inner on collided unwind (col_a == 2); x86 Win11 26100 RtlUnwind's
+     * unwind_record skips the colliding frame on ExceptionCollidedUnwind (RUN18-ANSWERS.md CG.2 -> col_a == 1). */
+#if defined(_M_IX86)
+    CHECK(col_b == 1 && col_a == 1 && col_mid == 1 && col_caught == 0);
+#else
     CHECK(col_b == 1 && col_a == 2 && col_mid == 1 && col_caught == 0);
+#endif
     col_a = col_b = col_mid = col_caught = col_fin = 0;
     CHECK(col_outer(1) == 0xE0001235);
     CHECK(col_fin == 1 && col_a == 2 && col_mid == 1 && col_caught == 0);

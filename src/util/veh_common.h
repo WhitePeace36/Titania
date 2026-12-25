@@ -31,6 +31,7 @@ uint64_t tt_xstate_prepare_avx512(const CONTEXT *c, uint8_t *xsave_buf, uint64_t
 uint64_t tt_xstate_save_live_avx512(uint8_t *xsave_buf);
 void tt_xstate_load_avx512(const uint8_t *xsave_buf, uint64_t rfbm, uint64_t bv);
 int tt_xstate_ymm_read(const CONTEXT *c, uint8_t *out, NTSTATUS *st);
+NTSTATUS tt_xstate_check_ex(const CONTEXT *c, DWORD flags);
 extern __attribute__((visibility("hidden"))) uint8_t tt_dr_ever_set;
 }
 

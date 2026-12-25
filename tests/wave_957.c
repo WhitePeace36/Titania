@@ -171,23 +171,32 @@ static void test_alignment_probes(HMODULE nt)
     fn_MapViewOfFile3 pMV3 = kb ? (fn_MapViewOfFile3)(void *)GetProcAddress(kb, "MapViewOfFile3") : NULL;
     fn_VirtualAlloc2 pVA2 = kb ? (fn_VirtualAlloc2)(void *)GetProcAddress(kb, "VirtualAlloc2") : NULL;
 
-    /* 1. NtContinueEx 8-byte alignment on KCONTINUE_ARGUMENT */
+    /* 1. NtContinueEx pointer-alignment on KCONTINUE_ARGUMENT (Win11 26100 RUN28 JY.2 / p68 sweep446:
+     *    8-byte aligned on x64, 4-byte aligned on x86; CONTEXT 16-byte aligned on both). */
     if (pContEx) {
-        CONTEXT ctx;
+        CONTEXT ctx __attribute__((aligned(16)));
         memset(&ctx, 0, sizeof ctx);
         unsigned char raw[sizeof(W957_KCONT_ARG) + 16];
         memset(raw, 0, sizeof raw);
         uintptr_t base = ((uintptr_t)raw + 7u) & ~(uintptr_t)7u;
         W957_KCONT_ARG *aligned = (W957_KCONT_ARG *)base;
-        W957_KCONT_ARG *misaligned = (W957_KCONT_ARG *)(base + 4u);
+        W957_KCONT_ARG *misaligned4 = (W957_KCONT_ARG *)(base + 4u);
 
         aligned->ContinueType = 99u; aligned->ContinueFlags = 0u;
         NTSTATUS_ st_a = pContEx(&ctx, aligned);
         CHK(st_a == ST_INVALID_PARAMETER, "NtContinueEx aligned bad_type st=0x%lx", (unsigned long)st_a);
 
-        memcpy(misaligned, aligned, sizeof *aligned);
-        NTSTATUS_ st_m = pContEx(&ctx, misaligned);
+        memcpy(misaligned4, aligned, sizeof *aligned);
+        NTSTATUS_ st_m = pContEx(&ctx, misaligned4);
+#ifdef _WIN64
         CHK(st_m == ST_DATATYPE_MISALIGNMENT, "NtContinueEx misaligned ka st=0x%lx", (unsigned long)st_m);
+#else
+        CHK(st_m == ST_INVALID_PARAMETER, "NtContinueEx x86 4B-aligned ka st=0x%lx", (unsigned long)st_m);
+        W957_KCONT_ARG *misaligned2 = (W957_KCONT_ARG *)(base + 2u);
+        memcpy(misaligned2, aligned, sizeof *aligned);
+        NTSTATUS_ st_m2 = pContEx(&ctx, misaligned2);
+        CHK(st_m2 == ST_DATATYPE_MISALIGNMENT, "NtContinueEx x86 2B-aligned ka st=0x%lx", (unsigned long)st_m2);
+#endif
     }
 
     /* 2. NtMapViewOfSectionEx / NtAllocateVirtualMemoryEx / MapViewOfFile3 / VirtualAlloc2 8-byte alignment on MEM_EXTENDED_PARAMETER */

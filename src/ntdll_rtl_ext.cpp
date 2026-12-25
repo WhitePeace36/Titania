@@ -1551,6 +1551,28 @@ static XSAVE_AREA_HEADER_ *ctx_xstate_hdr(const CONTEXT *c, XSAVE_AREA_HEADER_ *
     *len = ex.XState.Length;
     return xs;
 }
+/* Strict CONTEXT_EX validation for NtRaiseException when CONTEXT_XSTATE (0x40) is set (Win11 W19-58):
+ * a plain CONTEXT with 0x40 and no valid CONTEXT_EX behind it returns STATUS_INVALID_PARAMETER (0xC000000D). */
+extern "C" NTSTATUS tt_xstate_check_ex(const CONTEXT *c, DWORD flags)
+{
+    if ((flags & kXState) != kXState) return ST_SUCCESS;
+    NTSTATUS st = ST_SUCCESS;
+    const CONTEXT_EX_ *exp = (const CONTEXT_EX_ *)(c + 1);
+    CONTEXT_EX_ ex;
+    if (!tt_probe_read_val(exp, &ex, &st)) return st;
+    if (ex.Legacy.Offset != -(LONG)sizeof(CONTEXT) || ex.All.Offset != -(LONG)sizeof(CONTEXT)
+        || ex.Legacy.Length == 0 || ex.Legacy.Length > sizeof(CONTEXT)
+        || ex.XState.Offset < (LONG)sizeof(CONTEXT_EX_)
+        || ex.XState.Length < kXsMin || ex.XState.Length > xs_max_len())
+        return ST_INVALID_PARAMETER;
+    uint64_t end = (uint64_t)sizeof(CONTEXT) + (uint64_t)(ULONG)ex.XState.Offset + (uint64_t)ex.XState.Length;
+    if (end > (uint64_t)ex.All.Length) return ST_INVALID_PARAMETER;
+    const XSAVE_AREA_HEADER_ *xs = (const XSAVE_AREA_HEADER_ *)((const BYTE *)exp + ex.XState.Offset);
+    if ((uintptr_t)xs < (uintptr_t)exp) return ST_INVALID_PARAMETER;
+    XSAVE_AREA_HEADER_ h;
+    if (!tt_probe_read_val(xs, &h, &st)) return st;
+    return ST_SUCCESS;
+}
 static XSAVE_AREA_HEADER_ *ctx_xstate(const CONTEXT *c, ULONG *len, NTSTATUS *st)
 {
     const CONTEXT_EX_ *exp = (const CONTEXT_EX_ *)(c + 1);

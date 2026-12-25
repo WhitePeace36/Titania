@@ -2751,8 +2751,15 @@ static void test_filesystem()
     CHECK_B(_Link(nullptr, L"tt_fs\\x") == 87);                       /* Microsoft's crashes in wcsnlen */
     CHECK(_Link(L"tt_fs\\f1", L"tt_fs\\f2") == 183);     /* ERROR_ALREADY_EXISTS */
 
-    /* _Symlink */
-    CHECK(_Symlink(L"f1", L"tt_fs\\f1s") == 0 && _Stat(L"tt_fs\\f1s", &perms) == 1 && _File_size(L"tt_fs\\f1s") == 5);
+    /* _Symlink: Win11 GetFileAttributesExW reports FILE_ATTRIBUTE_REPARSE_POINT with size 0 on Windows-made symlinks,
+     * so Microsoft's msvcp140!_File_size returns 0; opening the symlink reaches the target of size 5. */
+    CHECK(_Symlink(L"f1", L"tt_fs\\f1s") == 0 && _Stat(L"tt_fs\\f1s", &perms) == 1 && _File_size(L"tt_fs\\f1s") == 0);
+    {
+        void *hf = CreateFileW(L"tt_fs\\f1s", 0x80000000u, 7, nullptr, 3, 0, nullptr);
+        struct { long long alloc, eof; unsigned long links; unsigned char del, dir; } linfo = {};
+        CHECK(hf != (void *)-1 && __crtGetFileInformationByHandleEx(hf, 1, &linfo, sizeof linfo) && linfo.eof == 5);
+        if (hf != (void *)-1) CloseHandle(hf);
+    }
     CHECK_B(_Symlink(nullptr, L"tt_fs\\x") == 87);                   /* Microsoft's crashes in wcsnlen */
     CHECK(_Symlink(L"f1", L"tt_fs\\f2") == 183);
 
@@ -2888,7 +2895,13 @@ static void test_crt_wrappers()
     CHECK(!__crtSetFileInformationByHandle((void *)-1, 6, &eof, sizeof eof) && GetLastError() == 6);
     CloseHandle(f);
     path[n] = 's'; path[n + 1] = 0;
-    CHECK(__crtCreateSymbolicLinkW(path, L"tt_crt_file", 0) && _File_size(path) == 3);
+    CHECK(__crtCreateSymbolicLinkW(path, L"tt_crt_file", 0) && _File_size(path) == 0);
+    {
+        void *hf = CreateFileW(path, 0x80000000u, 7, nullptr, 3, 0, nullptr);
+        struct { long long alloc, eof; unsigned long links; unsigned char del, dir; } linfo = {};
+        CHECK(hf != (void *)-1 && __crtGetFileInformationByHandleEx(hf, 1, &linfo, sizeof linfo) && linfo.eof == 3);
+        if (hf != (void *)-1) CloseHandle(hf);
+    }
     SetLastError(0xdeadbeef);
     CHECK(!__crtCreateSymbolicLinkW(path, L"tt_crt_file", 0) && GetLastError() == 183);
     _Unlink(path);

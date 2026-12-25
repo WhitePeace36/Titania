@@ -94,8 +94,9 @@ static volatile LONG g_raise_veh_ok;
 static LONG CALLBACK raise_xstate_veh(PEXCEPTION_POINTERS ep)
 {
     if (ep->ExceptionRecord->ExceptionCode == 0xE0008450u) {
-        /* local_ctx copy must not carry a dangling CONTEXT_XSTATE (0x40) flag without CONTEXT_EX */
-        if ((ep->ContextRecord->ContextFlags & 0x40u) == 0)
+        /* Win11 26100 (run18/p25_sweep264_win26100_x64.tsv, RUN18 CB.2/CK.1):
+         * NtRaiseException delivers a full CONTEXT_EX/XSTATE with CONTEXT_XSTATE (0x40) set. */
+        if ((ep->ContextRecord->ContextFlags & 0x40u) != 0)
             InterlockedIncrement(&g_raise_veh_ok);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -126,27 +127,53 @@ static void test_rev824_xstate(void)
         CHECK(pGetMask(&c, &m) && (m & 3) == 3);
     }
     if (pNtRaise) {
-        /* Raise with a plain stack CONTEXT that illegally sets 0x40 (CONTEXT_XSTATE) */
+        /* Win11 26100 W19-58 (run18/p25_sweep264_win26100_x64.tsv, RUN18 CB.2/CK.1):
+         * a plain CONTEXT with 0x40 (CONTEXT_XSTATE) and no valid CONTEXT_EX behind it (0xCC or 0x00)
+         * returns STATUS_INVALID_PARAMETER (0xC000000D) and invokes no handler. */
         struct { CONTEXT ctx; BYTE poison[64]; } s;
-        memset(&s, 0xCC, sizeof s);
-        RtlCaptureContext(&s.ctx);
-        s.ctx.ContextFlags |= 0x40u;
         EXCEPTION_RECORD rec = {};
         rec.ExceptionCode = 0xE0008450u;
         PVOID vh = AddVectoredExceptionHandler(1, raise_xstate_veh);
         CHECK(vh != NULL);
-        g_raise_veh_ok = 0;
-        /* Only call if we have a real return target — use RaiseException-style guard via SetUnhandled/VEH:
-         * NtRaiseException restores ContextRecord on EXCEPTION_CONTINUE_EXECUTION, so jump back via volatile flag */
-        volatile int resumed = 0;
-        RtlCaptureContext(&s.ctx);
-        if (!resumed) {
-            resumed = 1;
-            s.ctx.ContextFlags |= 0x40u;
-            pNtRaise(&rec, &s.ctx, TRUE);
+        for (int fill = 0; fill < 2; fill++) {
+            memset(&s, fill ? 0x00 : 0xCC, sizeof s);
+            g_raise_veh_ok = 0;
+            volatile int resumed = 0;
+            LONG st = 0;
+            RtlCaptureContext(&s.ctx);
+            if (!resumed) {
+                resumed = 1;
+                s.ctx.ContextFlags |= 0x40u;
+                st = pNtRaise(&rec, &s.ctx, TRUE);
+            }
+            CHECKX(st, (LONG)0xC000000Du);
+            CHECKX(g_raise_veh_ok, 0);
+        }
+        /* With a valid InitializeContext-built CONTEXT_EX/XSTATE, NtRaiseException dispatches to VEH
+         * with CONTEXT_XSTATE (0x40) set and resumes cleanly. */
+        BOOL (WINAPI *pInitCtx)(PVOID, DWORD, PCONTEXT *, PDWORD) = (void *)GetProcAddress(k32, "InitializeContext");
+        CHECK(pInitCtx != NULL);
+        if (pInitCtx) {
+            DWORD xs_len = 0;
+            pInitCtx(NULL, CONTEXT_FULL | 0x40u, NULL, &xs_len);
+            if (xs_len >= sizeof(CONTEXT) && xs_len <= 8192) {
+                BYTE xbuf[8192];
+                PCONTEXT xctx = NULL;
+                CHECK(pInitCtx(xbuf, CONTEXT_FULL | 0x40u, &xctx, &xs_len) && xctx != NULL);
+                if (xctx) {
+                    g_raise_veh_ok = 0;
+                    volatile int resumed = 0;
+                    RtlCaptureContext(xctx);
+                    if (!resumed) {
+                        resumed = 1;
+                        xctx->ContextFlags |= 0x40u;
+                        pNtRaise(&rec, xctx, TRUE);
+                    }
+                    CHECKX(g_raise_veh_ok, 1);
+                }
+            }
         }
         RemoveVectoredExceptionHandler(vh);
-        CHECKX(g_raise_veh_ok, 1);
     }
 }
 
@@ -452,8 +479,10 @@ static void test_uxtheme(void)
     CHECK(!IsThemeDialogTextureEnabled(dlg));
     HWND ch = CreateWindowA("Static", "s", WS_CHILD | WS_VISIBLE, 3, 5, 20, 20, dlg, (HMENU)100, NULL, NULL);
     CHECK(ch != NULL);
-    CHECK(IsThemeDialogTextureEnabled(dlg));   /* Static sets ETDT_ENABLE on parent */
-    CHECKX(EnableThemeDialogTexture(dlg, ETDT_USETABTEXTURE), S_OK);
+    /* Win11 26100 (own-tests/run5/x{64,86}-7.json.zst): unmanifested (comctl32 v5) Static does NOT enable ETDT_ENABLE on parent. */
+    CHECK(!IsThemeDialogTextureEnabled(dlg));
+    CHECKX(EnableThemeDialogTexture(dlg, ETDT_ENABLETAB), S_OK);
+    CHECK(IsThemeDialogTextureEnabled(dlg));
     HDC chdc = GetDC(ch);
     SendMessageW(dlg, WM_ERASEBKGND, (WPARAM)chdc, 0);
     HBRUSH br = (HBRUSH)SendMessageW(dlg, WM_CTLCOLORSTATIC, (WPARAM)chdc, (LPARAM)ch);
