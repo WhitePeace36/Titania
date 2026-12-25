@@ -231,13 +231,13 @@ static void test_MsgWaitForMultipleObjects(void)
     CHECK(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE) && msg.message == WM_USER);
     CHECK(MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE, MWMO_ALERTABLE) == WAIT_IO_COMPLETION);
 
-    /* objects come before the message */
+    /* a waiting message is reported before a signalled object (Win11 26100, msgqueue:236) */
     HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL);
     PostMessageW(g_hwnd, WM_USER, 0, 0);
-    CHECK(MsgWaitForMultipleObjects(1, &ev, FALSE, 0, QS_ALLINPUT) == WAIT_OBJECT_0);
-    ResetEvent(ev);
     CHECK(MsgWaitForMultipleObjects(1, &ev, FALSE, 0, QS_ALLINPUT) == WAIT_OBJECT_0 + 1);
     flush();
+    CHECK(MsgWaitForMultipleObjects(1, &ev, FALSE, 0, QS_ALLINPUT) == WAIT_OBJECT_0);
+    ResetEvent(ev);
     CHECK(MsgWaitForMultipleObjects(1, &ev, FALSE, 0, QS_ALLINPUT) == WAIT_TIMEOUT);
     /* misuse */
     HANDLE many[64]; for (int i = 0; i < 64; i++) many[i] = ev;

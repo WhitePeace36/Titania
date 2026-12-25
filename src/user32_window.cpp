@@ -2686,10 +2686,18 @@ static WINAPI __attribute__((noinline, cold)) BOOL is_child_slow(HWND p, HWND c)
     }
     HWND x = c;
     for (int d = 0; d < 1024 && x; d++) {
-        if (tt_window *wx = tt_window_get(x); wx && !(wx->style & WS_CHILD)) break;
-        HWND up = any_parent(x);
-        if (up == p) return TRUE;
-        x = up;
+        if (tt_window *wx = tt_window_get(x)) {
+            if (!tt_is_child_style(wx->style)) break;
+            HWND up = wx->parent == HWND_MESSAGE ? NULL : wx->parent;
+            if (up == p) return TRUE;
+            x = up;
+        } else {
+            tt_xwin_info xi;
+            if (!foreign(x, &xi) || !tt_is_child_style(xi.style)) break;
+            HWND up = (HWND)(uintptr_t)xi.parent;
+            if (up == p) return TRUE;
+            x = up;
+        }
     }
     return FALSE;
 }
@@ -2700,7 +2708,7 @@ static WINAPI TT_NOSP BOOL tt_IsChild(HWND p, HWND c)
     if (__builtin_expect(!wp || !wc, 0)) return is_child_slow(p, c);
     tt_window *wx = wc;
     for (int d = 0; d < 1024; d++) {
-        if (!(wx->style & WS_CHILD)) return FALSE;
+        if (!tt_is_child_style(wx->style)) return FALSE;
         HWND up = wx->parent == HWND_MESSAGE ? NULL : wx->parent;
         if (!up) return FALSE;
         if (up == p) return TRUE;

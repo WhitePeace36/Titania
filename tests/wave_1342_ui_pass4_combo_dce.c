@@ -132,11 +132,15 @@ static void test_winstation_and_probes(void)
     CHECK(!OpenInputDesktop(0, FALSE, 0x0000FC00u) && GetLastError() == ERROR_ACCESS_DENIED,
           "OpenInputDesktop(invalid-only) gle=%lu", GetLastError());
     SetLastError(0);
-    CHECK(!CreateDesktopA("w1342_desk_inv", NULL, NULL, 0, 0x0000FC00u, NULL) && GetLastError() == ERROR_ACCESS_DENIED,
+    CHECK(!CreateDesktopA("w1342_desk_inv", NULL, NULL, 0, 0x0000FC00u, NULL) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
           "CreateDesktop(invalid-only) gle=%lu", GetLastError());
 
-    HDESK d = OpenDesktopA("Default", 0, FALSE, DESKTOP_READOBJECTS | 0x0000FC00u);
-    CHECK(d != NULL, "OpenDesktop(valid|invalid) gle=%lu", GetLastError());
+    SetLastError(0);
+    CHECK(!OpenDesktopA("Default", 0, FALSE, DESKTOP_READOBJECTS | 0x0000FC00u) && GetLastError() == ERROR_ACCESS_DENIED,
+          "OpenDesktop(valid|invalid) gle=%lu", GetLastError());
+
+    HDESK d = OpenDesktopA("Default", 0, FALSE, DESKTOP_READOBJECTS);
+    CHECK(d != NULL, "OpenDesktop(DESKTOP_READOBJECTS) gle=%lu", GetLastError());
     if (d && pNtQueryObject) {
         OBJ_BASIC_INFO bi;
         memset(&bi, 0, sizeof bi);

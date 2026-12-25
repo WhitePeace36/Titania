@@ -386,10 +386,9 @@ static void test_styles_parents(void)
     SetWindowLongA(ch, GWL_STYLE, WS_CHILD);
     CHECK(GetWindowLongA(ch, GWL_STYLE) == WS_CHILD);
     DestroyWindow(ch);
-    /* review R1: a popup embedded at run time (WS_CHILD added, WS_POPUP left set, then SetParent) is a child of
-     * its new parent: placed in its client area, IsChild, GA_PARENT/GA_ROOT through it; GetParent still goes by
-     * WS_POPUP (the owner: none), as Windows does (Wine's test_parent_owner). The style-only child test made
-     * it a top-level window that had a parent (screen coordinates, not IsChild). */
+    /* review R1: a popup embedded at run time (WS_CHILD added, WS_POPUP left set, then SetParent) is placed
+     * in its new parent's client area with GA_PARENT/GA_ROOT through it; GetParent still goes by WS_POPUP
+     * (the owner: none), and IsChild checks (style & (WS_CHILD|WS_POPUP)) == WS_CHILD so returns FALSE (Win11 26100, winhier:402). */
     {
         HWND host = CreateWindowExA(0, "static", "host", WS_CHILD | WS_VISIBLE | SS_NOTIFY, 10, 20, 60, 60, main, NULL, NULL, NULL);
         HWND emb = CreateWindowExA(0, "static", "emb", WS_POPUP | SS_NOTIFY, 0, 0, 20, 20, NULL, NULL, NULL, NULL);
@@ -399,7 +398,7 @@ static void test_styles_parents(void)
         CHECK(SetParent(emb, host) == GetDesktopWindow());
         CHECK(GetAncestor(emb, GA_PARENT) == host && GetAncestor(emb, GA_ROOT) == main);
         CHECK(GetParent(emb) == NULL && GetWindow(emb, GW_OWNER) == NULL);
-        CHECK(IsChild(host, emb) && IsChild(main, emb));
+        CHECK(!IsChild(host, emb) && !IsChild(main, emb));
         SetWindowPos(emb, NULL, 5, 7, 20, 20, SWP_NOZORDER | SWP_NOACTIVATE);
         ClientToScreen(host, &ph); ClientToScreen(emb, &po);
         CHECK(GetWindowRect(emb, &r) && r.left == ph.x + 5 && r.top == ph.y + 7);

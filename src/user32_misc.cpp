@@ -409,8 +409,12 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
         return NULL;
     }
     DWORD mapped = desktop ? map_desktop_access(access) : map_winsta_access(access);
+    bool desk_bad_access = false;
     if (desktop) {
-        if ((create || access != 0) && !mapped && !(access & 0x01000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        /* Win11 26100 (wave_1342:135, :139): unknown desktop specific bits (0xFE00) are rejected even with valid bits;
+         * creating a new desktop with non-zero invalid access fails ERROR_NOT_ENOUGH_MEMORY (8). */
+        desk_bad_access = (access & 0x0000FE00u) != 0 || ((create || access != 0) && !mapped && !(access & 0x01000000u));
+        if (!create && desk_bad_access) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
         if (!create) mapped |= 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
     } else {
         if (!mapped && !(access & 0x01000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
@@ -441,6 +445,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
             (desktop || user_objects[i].refs > 0 || user_objects[i].builtin) &&
             (!desktop || user_objects[i].winsta_id == cur_ws) &&
             !strcasecmp(user_objects[i].name, n)) {
+            if (desk_bad_access) { free(n); tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
             std::vector<BYTE> sd_copy = user_object_sds[i];
             DWORD check_req = (desktop && !create && access == 0) ? 0x0081u : access;
             DWORD granted = mapped | (access & 0x01000000u);
@@ -456,6 +461,7 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
         if (!user_objects[i].used && free_obj < 0) free_obj = i;
     }
     if (refused) { free(n); tt_set_last_error(refused); return NULL; }
+    if (desk_bad_access) { free(n); tt_set_last_error(access == 0 ? ERROR_ACCESS_DENIED : ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (!create || free_obj < 0) { free(n); tt_set_last_error(create ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : 2 /* ERROR_FILE_NOT_FOUND */); return NULL; }
     snprintf(user_objects[free_obj].name, sizeof user_objects[free_obj].name, "%s", n);
     user_objects[free_obj].desktop = desktop;
@@ -711,7 +717,7 @@ static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access
         return NULL;
     }
     DWORD mapped = map_desktop_access(access);
-    if (access != 0 && !mapped && !(access & 0x01000000u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    if (access != 0 && ((!mapped && !(access & 0x01000000u)) || (access & 0x0000FE00u))) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     mapped |= 0x0081u;   /* DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS */
     tt::ScopedWrLock l(user_objects_lock);
     user_object *pws = user_obj_locked(process_winsta);
@@ -2911,7 +2917,10 @@ static WINAPI HANDLE tt_DeferWindowPos(HANDLE d, HWND h, HWND after, int x, int 
     }
     pthread_mutex_unlock(&win_lock);
     if (!found) { tt_set_last_error(ERROR_INVALID_DWP_HANDLE); return NULL; }
-    if (bad_win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (bad_win) {
+        if (h != tt_GetDesktopWindow()) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return NULL;
+    }
     return d;
 }
 static WINAPI BOOL tt_EndDeferWindowPos(HANDLE d)

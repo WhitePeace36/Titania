@@ -1679,9 +1679,8 @@ static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDL
         bool timer_cut = t >= 0 && (wait == INFINITE || (uint64_t)t < wait);
         if (timer_cut) wait = (DWORD)t;   /* a timer coming due is a new QS_TIMER */
         if (!all && msgwait_ready()) {
-            /* the objects come first, and messages before APCs */
-            r = n ? tt_wait_ex(n, hs, false, 0, false, NULL) : WAIT_TIMEOUT;
-            if (r == WAIT_TIMEOUT) r = WAIT_OBJECT_0 + n;
+            /* Win11 26100 (msgqueue.c:236): a waiting message is reported before a signalled object and before APCs */
+            r = WAIT_OBJECT_0 + n;
         } else
             r = tt_wait_ex(n, hs, all, wait, alertable, msgwait_ready);
         if (r == WAIT_OBJECT_0 + n) {

@@ -433,7 +433,7 @@ static void test_win_and_msg(void)
     HDWP dwp = BeginDeferWindowPos(2);
     CHECK(dwp != NULL);
     SetLastError(0);
-    CHECK(DeferWindowPos(dwp, GetDesktopWindow(), NULL, 0, 0, 10, 10, 0) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(DeferWindowPos(dwp, GetDesktopWindow(), NULL, 0, 0, 10, 10, 0) == NULL && GetLastError() == 0);
     CHECK(EndDeferWindowPos(dwp));
 
     /* Thick child WS_CHILD|WS_THICKFRAME gets 8x8 minTrack and (-4,-4) maxPosition */

@@ -12822,3 +12822,7 @@ tests/test_p2_mm1_tl_1440.c          ^test_p2_mm1_tl_1440\b
 src/file.cpp                         ^test_p1_kr35_write_through_1440\b
 src/ntdll.cpp                        ^test_p1_kr35_write_through_1440\b
 tests/test_p1_kr35_write_through_1440.c ^test_p1_kr35_write_through_1440\b
+src/user32_msg.cpp                   ^test_p2_own3_user32_1440\b
+src/user32_window.cpp                ^test_p2_own3_user32_1440\b
+src/user32_misc.cpp                  ^test_p2_own3_user32_1440\b
+tests/test_p2_own3_user32_1440.c     ^test_p2_own3_user32_1440\b
