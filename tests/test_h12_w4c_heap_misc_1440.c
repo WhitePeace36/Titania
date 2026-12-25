@@ -135,6 +135,47 @@ static void run_blocked_realloc_case(const char *label, HANDLE h, void *p, SIZE_
     }
 }
 
+static volatile LONG g_guard_hits;
+static volatile DWORD g_guard_code;
+static volatile ULONG_PTR g_guard_addr;
+static ULONG_PTR g_guard_expect_page;
+
+static LONG CALLBACK h12k4_guard_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION &&
+        ep->ExceptionRecord->NumberParameters >= 2 &&
+        (ep->ExceptionRecord->ExceptionInformation[1] & ~(ULONG_PTR)0xFFF) == g_guard_expect_page) {
+        InterlockedIncrement(&g_guard_hits);
+        g_guard_code = ep->ExceptionRecord->ExceptionCode;
+        g_guard_addr = ep->ExceptionRecord->ExceptionInformation[1];
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+typedef struct {
+    HGLOBAL hg;
+    SIZE_T new_size;
+    UINT flags;
+    HANDLE go_ev;
+    HANDLE entered_ev;
+    HANDLE done_ev;
+    HGLOBAL res;
+    DWORD gle;
+} grealloc_job_t;
+
+static DWORD WINAPI grealloc_worker(void *arg)
+{
+    grealloc_job_t *j = (grealloc_job_t *)arg;
+    SetEvent(j->entered_ev);
+    WaitForSingleObject(j->go_ev, 5000);
+    SetLastError(0);
+    j->res = GlobalReAlloc(j->hg, j->new_size, j->flags);
+    j->gle = GetLastError();
+    SetEvent(j->done_ev);
+    return 0;
+}
+
 static void test_h12k4_heaplock_realloc(void)
 {
     HANDLE ph = GetProcessHeap();
@@ -218,6 +259,74 @@ static void test_h12k4_heaplock_realloc(void)
         run_blocked_realloc_case("4g private LFH HeapReAlloc", priv, p_priv, 48, 32, 0, 0, pRtlReAlloc, pRealloc, 0, 0);
         CHECK(HeapFree(priv, 0, p_priv), "4g free");
         CHECK(HeapDestroy(priv), "4g destroy");
+    }
+
+    /* 4h (Review R1 #1): PAGE_GUARD on page 2 of an LFH block under HeapLock must raise STATUS_GUARD_PAGE_VIOLATION */
+    {
+        BYTE *pg = (BYTE *)HeapAlloc(ph, 0, 8192);
+        CHECK(pg != NULL, "4h HeapAlloc 8192");
+        if (pg) {
+            BYTE *p2 = (BYTE *)(((ULONG_PTR)pg + 4096u) & ~(ULONG_PTR)4095u);
+            CHECK(p2 > pg && p2 < pg + 8192, "4h page-straddling LFH block");
+            memset(pg, 0xBB, 8192);
+            CHECK(HeapReAlloc(ph, HEAP_REALLOC_IN_PLACE_ONLY, pg, 16) == pg, "4h shrink to 16");
+            DWORD oldp = 0;
+            g_guard_hits = 0; g_guard_code = 0; g_guard_addr = 0;
+            g_guard_expect_page = (ULONG_PTR)p2;
+            PVOID vh = AddVectoredExceptionHandler(1, h12k4_guard_veh);
+            CHECK(VirtualProtect(p2, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "4h VirtualProtect PAGE_GUARD");
+            CHECK(HeapLock(ph), "4h HeapLock");
+            BYTE *gr = (BYTE *)HeapReAlloc(ph, HEAP_REALLOC_IN_PLACE_ONLY | HEAP_ZERO_MEMORY, pg, 8192);
+            CHECK(HeapUnlock(ph), "4h HeapUnlock");
+            RemoveVectoredExceptionHandler(vh);
+            CHECK(gr == pg && HeapSize(ph, 0, pg) == 8192, "4h grow resumed after guard");
+            CHECK(g_guard_hits == 1 && g_guard_code == STATUS_GUARD_PAGE_VIOLATION &&
+                  g_guard_addr == (ULONG_PTR)p2,
+                  "4h guard fault raised (hits=%ld code=0x%lx addr=%p expect=%p)",
+                  (long)g_guard_hits, (unsigned long)g_guard_code, (void *)g_guard_addr, (void *)p2);
+            int nz = 0;
+            for (int i = 16; i < 8192; i++) if (pg[i] != 0) nz++;
+            CHECK(nz == 0, "4h grown tail [16..8192) fully zeroed (nz=%d)", nz);
+            CHECK(HeapFree(ph, 0, pg), "4h free");
+        }
+    }
+
+    /* 4i (Review R1 #3): GlobalReAlloc/LocalReAlloc moveable LFH handle blocks under HeapLock */
+    for (int locked_handle = 0; locked_handle < 2; locked_handle++) {
+        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 64);
+        CHECK(hg != NULL, "4i GlobalAlloc moveable (locked=%d)", locked_handle);
+        if (hg) {
+            BYTE *lp = (BYTE *)GlobalLock(hg);
+            CHECK(lp != NULL, "4i GlobalLock");
+            if (lp) memset(lp, 0xDD, 64);
+            if (!locked_handle) GlobalUnlock(hg);
+
+            grealloc_job_t gj;
+            memset(&gj, 0, sizeof gj);
+            gj.hg = hg;
+            gj.new_size = 48;
+            gj.flags = locked_handle ? 0 : GMEM_MOVEABLE;
+            gj.go_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+            gj.entered_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+            gj.done_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            HANDLE th = CreateThread(NULL, 0, grealloc_worker, &gj, 0, NULL);
+            WaitForSingleObject(gj.entered_ev, 5000);
+
+            CHECK(HeapLock(ph), "4i HeapLock (locked=%d)", locked_handle);
+            SetEvent(gj.go_ev);
+            DWORD w = WaitForSingleObject(gj.done_ev, 45);
+            CHECK(w == WAIT_TIMEOUT, "4i moveable GlobalReAlloc bypassed HeapLock (locked=%d w=%lu)", locked_handle, w);
+            CHECK(HeapSize(ph, 0, lp) == 64, "4i moveable block size mutated under HeapLock (%lu != 64)", (unsigned long)HeapSize(ph, 0, lp));
+            CHECK(HeapUnlock(ph), "4i HeapUnlock (locked=%d)", locked_handle);
+
+            CHECK(WaitForSingleObject(gj.done_ev, 5000) == WAIT_OBJECT_0, "4i worker finished");
+            WaitForSingleObject(th, 5000);
+            CloseHandle(th); CloseHandle(gj.go_ev); CloseHandle(gj.entered_ev); CloseHandle(gj.done_ev);
+            CHECK(gj.res == hg && GlobalSize(hg) == 48, "4i post-unlock GlobalReAlloc res=%p sz=%lu",
+                  gj.res, (unsigned long)GlobalSize(hg));
+            if (locked_handle) GlobalUnlock(hg);
+            CHECK(GlobalFree(hg) == NULL, "4i GlobalFree");
+        }
     }
 
     if (ucrt) FreeLibrary(ucrt);
