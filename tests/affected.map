@@ -13491,3 +13491,10 @@ src/nvcuda.cpp                       ^test_h13_w6c3_dsnd_ocl_1440\b
 src/steam.cpp                        ^test_h13_w6c3_dsnd_ocl_1440\b
 src/gameinput.cpp                    ^test_h13_w6c3_dsnd_ocl_1440\b
 tests/test_h13_w6c3_dsnd_ocl_1440.c  ^test_h13_w6c3_dsnd_ocl_1440\b
+# test_h13_w6c4_app_wer_1440: Hunt-13 Wave 6C-4 (H13X-2, H13X-10, H13X-12, H13X-15, H13X-16)
+src/appmodel.cpp                     ^test_h13_w6c4_app_wer_1440\b
+src/kernelbase_appmodel_ext.cpp      ^test_h13_w6c4_app_wer_1440\b
+src/kernelbase_state_ext.cpp         ^test_h13_w6c4_app_wer_1440\b
+src/power_events.cpp                 ^test_h13_w6c4_app_wer_1440\b
+src/wer.cpp                          ^test_h13_w6c4_app_wer_1440\b
+tests/test_h13_w6c4_app_wer_1440.c   ^test_h13_w6c4_app_wer_1440\b

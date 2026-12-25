@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include "util/sd_probe.h"
 #include "util/sid.h"
@@ -3855,7 +3856,8 @@ static uintptr_t g_wil_next = 0x57490001u;
 
 static WINAPI HRESULT_W705 tt_WilFailureWatcherSubscribe(void (WINAPI *cb)(void *, const void *), void *ctx, void **subOut)
 {
-    if (!cb || !subOut || !tt_mem_writable(subOut, sizeof(void *))) return (HRESULT_W705)0x80070057;
+    if (!cb || !tt_code_callable((const void *)cb) || !subOut || !tt_mem_writable(subOut, sizeof(void *)))
+        return (HRESULT_W705)0x80070057;
     pthread_mutex_lock(&g_wil_lock);
     uintptr_t k = g_wil_next; g_wil_next += 4;
     if (!g_wil_next) g_wil_next = 0x57490001u;
@@ -3899,7 +3901,11 @@ static WINAPI void tt_WilFailureNotifyWatchers(const void *failureInfo)
     for (const auto &kv : g_wil_map)
         if (!kv.second.suspended && kv.second.cb) snap.push_back({ kv.second.cb, kv.second.ctx });
     pthread_mutex_unlock(&g_wil_lock);
-    for (const auto &w : snap) w.first(w.second, failureInfo);
+    for (const auto &w : snap) {
+        if (!tt_code_callable((const void *)w.first)) continue;
+        tt::AppCall app;
+        w.first(w.second, failureInfo);
+    }
 }
 
 /* ---- 4. __FC_* Feature Configuration (5) ---- */

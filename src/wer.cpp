@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "util/dir_rm.h"
 #include "util/guid.h"
+#include "util/locked_copy.h"
 #include <algorithm>
 #include <cstring>
 #include <dirent.h>
@@ -796,7 +797,7 @@ static WINAPI LONG tt_WerpEnumerateStoreStart(HANDLE hStore)
 {
     auto st = lookup_wer_store(hStore);
     if (!st) return WER_E_INVALIDARG;
-    st->enum_idx = 0;
+    __atomic_store_n(&st->enum_idx, 0u, __ATOMIC_RELEASE);
     return WER_S_OK;
 }
 
@@ -1230,8 +1231,9 @@ static WINAPI LONG tt_WerpGetNumFiles(HANDLE hReport, DWORD *pCount)
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pCount || !tt_mem_writable(pCount, sizeof(DWORD))) return WER_E_INVALIDARG;
     pthread_mutex_lock(&rep->lock);
-    *pCount = (DWORD)rep->files.size();
+    DWORD cnt = (DWORD)rep->files.size();
     pthread_mutex_unlock(&rep->lock);
+    memcpy(pCount, &cnt, sizeof(cnt));
     return WER_S_OK;
 }
 
@@ -1240,8 +1242,9 @@ static WINAPI LONG tt_WerpGetNumSecParams(HANDLE hReport, DWORD *pCount)
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pCount || !tt_mem_writable(pCount, sizeof(DWORD))) return WER_E_INVALIDARG;
     pthread_mutex_lock(&rep->lock);
-    *pCount = (DWORD)rep->sec_params.size();
+    DWORD cnt = (DWORD)rep->sec_params.size();
     pthread_mutex_unlock(&rep->lock);
+    memcpy(pCount, &cnt, sizeof(cnt));
     return WER_S_OK;
 }
 
@@ -1367,9 +1370,8 @@ static WINAPI LONG tt_WerpGetReportFlags(HANDLE hReport, DWORD *pFlags)
 {
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pFlags || !tt_mem_writable(pFlags, sizeof(DWORD))) return WER_E_INVALIDARG;
-    pthread_mutex_lock(&rep->lock);
-    *pFlags = rep->flags;
-    pthread_mutex_unlock(&rep->lock);
+    DWORD flags = tt::locked_copy(rep->lock, rep->flags);
+    memcpy(pFlags, &flags, sizeof(flags));
     return WER_S_OK;
 }
 
@@ -1387,9 +1389,8 @@ static WINAPI LONG tt_WerpGetReportInformation(HANDLE hReport, WER_REPORT_INFORM
 {
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pInfo || !tt_mem_writable(pInfo, sizeof(WER_REPORT_INFORMATION_))) return WER_E_INVALIDARG;
-    pthread_mutex_lock(&rep->lock);
-    memcpy(pInfo, &rep->info, sizeof(WER_REPORT_INFORMATION_));
-    pthread_mutex_unlock(&rep->lock);
+    WER_REPORT_INFORMATION_ info = tt::locked_copy(rep->lock, rep->info);
+    memcpy(pInfo, &info, sizeof(info));
     return WER_S_OK;
 }
 
@@ -1397,8 +1398,10 @@ static WINAPI LONG tt_WerpSetReportInformation(HANDLE hReport, WER_REPORT_INFORM
 {
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pInfo || !tt_mem_readable(pInfo, sizeof(WER_REPORT_INFORMATION_))) return WER_E_INVALIDARG;
+    WER_REPORT_INFORMATION_ info{};
+    memcpy(&info, pInfo, sizeof(info));
     pthread_mutex_lock(&rep->lock);
-    memcpy(&rep->info, pInfo, sizeof(WER_REPORT_INFORMATION_));
+    rep->info = info;
     rep->has_info = true;
     pthread_mutex_unlock(&rep->lock);
     return WER_S_OK;
@@ -1420,8 +1423,10 @@ static WINAPI LONG tt_WerpSetReportTime(HANDLE hReport, const uint64_t *pTime)
 {
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pTime || !tt_mem_readable(pTime, sizeof(uint64_t))) return WER_E_INVALIDARG;
+    uint64_t t = 0;
+    memcpy(&t, pTime, sizeof(t));
     pthread_mutex_lock(&rep->lock);
-    memcpy(&rep->report_time, pTime, sizeof(uint64_t));
+    rep->report_time = t;
     pthread_mutex_unlock(&rep->lock);
     return WER_S_OK;
 }
@@ -1430,9 +1435,8 @@ static WINAPI LONG tt_WerpGetReportType(HANDLE hReport, int *pType)
 {
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pType || !tt_mem_writable(pType, sizeof(int))) return WER_E_INVALIDARG;
-    pthread_mutex_lock(&rep->lock);
-    *pType = rep->report_type;
-    pthread_mutex_unlock(&rep->lock);
+    int type = tt::locked_copy(rep->lock, rep->report_type);
+    memcpy(pType, &type, sizeof(type));
     return WER_S_OK;
 }
 

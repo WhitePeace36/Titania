@@ -132,6 +132,7 @@ uint64_t supply_read() { return 1ull << 32 | tt_power_status_refresh(); }
 
 uint32_t tt_power_new_id()
 {
+    tt::NoSuspend region;
     tt::ScopedLock l(lock);
     static uint32_t last;
     if (!++last) last = 1;   /* (0: no listener) */
@@ -175,15 +176,24 @@ void tt_power_unlisten(uint32_t id)
 uint32_t tt_power_tell(ULONG pbt) { return queue(pbt, 0, nullptr); }
 void tt_power_wait_told(uint32_t number, int ms)
 {
+    if (ms < 0) ms = 0;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += (ts.tv_nsec + (long)(ms % 1000) * 1000000) / 1000000000 + ms / 1000;
-    ts.tv_nsec = (ts.tv_nsec + (long)(ms % 1000) * 1000000) % 1000000000;
+    int64_t ns = (int64_t)ts.tv_nsec + (int64_t)(ms % 1000) * 1000000LL;
+    ts.tv_sec += ms / 1000 + (time_t)(ns / 1000000000LL);
+    ts.tv_nsec = (long)(ns % 1000000000LL);
+    tt::NoSuspend region;
     tt::ScopedLock l(lock);
-    while ((int32_t)(told - number) < 0 && teller_on && !pthread_cond_clockwait(&changed, &lock, CLOCK_MONOTONIC, &ts)) {}
+    while ((int32_t)(told - number) < 0 && teller_on) {
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        int r = pthread_cond_clockwait(&changed, &lock, CLOCK_MONOTONIC, &ts);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        if (r) break;
+    }
 }
 bool tt_power_supply_wanted()
 {
+    tt::NoSuspend region;
     tt::ScopedLock l(lock);
     for (auto &e : listeners) if (!e.suspend && is_supply(e.guid)) return true;
     return false;

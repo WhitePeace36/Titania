@@ -3275,15 +3275,20 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
         if (it == found.end()) return (HRESULT_W705)0x80670016;   /* STATEREPOSITORY_E_DEPENDENCY_NOT_RESOLVED */
         full = std::move(*it);
     } else if (fam.empty()) return (HRESULT_W705)0x80070057;
-    pthread_mutex_lock(&g_pkgdep_lock);
-    uint32_t seq = g_pkgdep_seq++;
+    uint32_t seq;
+    {
+        tt::ScopedLock lk(g_pkgdep_lock);
+        seq = g_pkgdep_seq++;
+    }
     char tmp[32];
     snprintf(tmp, sizeof(tmp), "pkgdep-%u", seq);
     std::u16string id = am_ascii_to_u16(tmp);
-    g_pkgdeps[id] = { id, fam, full, {} };
-    pthread_mutex_unlock(&g_pkgdep_lock);
     WCHAR *dup = am_heap_dup_wstr(id);
     if (!dup) return (HRESULT_W705)0x8007000E;
+    {
+        tt::ScopedLock lk(g_pkgdep_lock);
+        g_pkgdeps[id] = { id, fam, full, {} };
+    }
     *depIdOut = dup;
     return 0;
 }
@@ -3405,12 +3410,19 @@ static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageDependency(const WCH
     if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
     if (count > 4096u || (count && (!aliases || !tt_mem_readable(aliases, (size_t)count * sizeof(WCHAR *)))))
         return (HRESULT_W705)0x80070057;
+    std::vector<std::u16string> parsed;
+    for (UINT32 i = 0; i < count && parsed.size() < 64; ++i) {
+        const WCHAR *ptr = nullptr;
+        if (!tt_probe_read_val(&aliases[i], &ptr)) return (HRESULT_W705)0x80070057;
+        std::u16string a;
+        if (am_read_wstr(ptr, a, 256) && !a.empty()) parsed.push_back(std::move(a));
+    }
     pthread_mutex_lock(&g_pkgdep_lock);
     auto it = g_pkgdeps.find(id);
     if (it == g_pkgdeps.end()) { pthread_mutex_unlock(&g_pkgdep_lock); return (HRESULT_W705)0x80070490; }
-    for (UINT32 i = 0; i < count && it->second.aliases.size() < 64; ++i) {
-        std::u16string a;
-        if (am_read_wstr(aliases[i], a, 256) && !a.empty()) it->second.aliases.push_back(std::move(a));
+    for (auto &a : parsed) {
+        if (it->second.aliases.size() >= 64) break;
+        it->second.aliases.push_back(std::move(a));
     }
     pthread_mutex_unlock(&g_pkgdep_lock);
     return 0;
@@ -3466,30 +3478,17 @@ static WINAPI HRESULT_W705 tt_GetProcessesUsingPackageDependency(const WCHAR *de
 }
 
 /* ---- 2. ANSI AppModel & Verify APIs (16) ---- */
-static bool am_valid_ident_char(char c)
-{
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
-}
-
-static bool am_valid_pkg_name_str(const std::string &s)
-{
-    if (s.size() < 3 || s.size() > 50) return false;
-    for (char c : s) if (!am_valid_ident_char(c)) return false;
-    return true;
-}
-
 static WINAPI LONG tt_VerifyPackageName(const WCHAR *name)
 {
     std::u16string w;
-    if (!am_read_wstr(name, w, 128) || w.size() < 3 || w.size() > 50) return ERROR_INVALID_PARAMETER;
-    for (char16_t c : w) if (c > 127 || !am_valid_ident_char((char)c)) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(name, w, PKG_NAME_MAX_KB2 + 1) || !validate_pkg_name(w)) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
 static WINAPI LONG tt_VerifyPackageNameA(const char *name)
 {
     std::string s;
-    if (!am_read_astr(name, s, 128) || !am_valid_pkg_name_str(s)) return ERROR_INVALID_PARAMETER;
+    if (!am_read_astr(name, s, PKG_NAME_MAX_KB2 + 1) || !validate_pkg_name(am_ascii_to_u16(s))) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -3880,13 +3879,17 @@ static WINAPI LONG tt_PackagePublisherIdFromPublisher(const WCHAR *pub, UINT32 *
 {
     std::u16string s;
     if (!am_read_wstr(pub, s, 8192) || s.empty()) return ERROR_INVALID_PARAMETER;
-    if (!pLen || !tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
-    constexpr UINT32 need = 14u;
-    UINT32 cap = *pLen; *pLen = need;
+    if (!pLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_NOACCESS;
+    UINT32 cap = *pLen;
+    if (!out && cap) return ERROR_INVALID_PARAMETER;
+    constexpr UINT32 need = PKG_PUBID_LEN_KB2 + 1u;
+    *pLen = need;
     if (!out || cap < need) return ERROR_INSUFFICIENT_BUFFER;
     if (!tt_mem_writable(out, need * sizeof(WCHAR))) return ERROR_NOACCESS;
-    static const WCHAR zero_id[14] = { '0','0','0','0','0','0','0','0','0','0','0','0','0',0 };
-    memcpy(out, zero_id, sizeof(zero_id));
+    std::u16string pid;
+    if (!compute_publisher_id(s, pid)) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(out, pid.c_str(), need * sizeof(WCHAR));
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_PublisherFromPackageFullName(const WCHAR *fullName, UINT32 *pLen, WCHAR *out)

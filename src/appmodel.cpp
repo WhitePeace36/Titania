@@ -10,6 +10,7 @@
  * PackageRepository\Packages\<full name>, value "Path".
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/reg_internal.h"
 #include "util/reg_list.h"
@@ -89,12 +90,9 @@ const char16_t *arch_name(UINT32 code)
 }
 bool arch_code(const WCHAR *s, size_t n, UINT32 *code)
 {
+    std::u16string_view sv(reinterpret_cast<const char16_t *>(s), n);
     for (auto &a : arches) {
-        size_t l = 0; while (a.name[l]) l++;
-        if (l != n) continue;
-        bool eq = true;
-        for (size_t i = 0; i < n && eq; i++) eq = (s[i] | 0x20) == a.name[i];
-        if (eq) { *code = a.code; return true; }
+        if (tt_u16_ieq(sv, a.name)) { *code = a.code; return true; }
     }
     return false;
 }
@@ -298,17 +296,21 @@ static WINAPI LONG tt_GetPackagesByPackageFamily(const WCHAR *family, UINT32 *co
     for (size_t i = 0; i < fn; i++) if (fam[i] == '_') { if (us) return ERROR_INVALID_PARAMETER; us = fam + i; }
     if (!us || fn - (size_t)(us - fam) - 1 != PUBLISHERID_LEN) return ERROR_INVALID_PARAMETER;
     size_t name_len = (size_t)(us - fam);
+    std::u16string fam_name(fam_u16, 0, name_len);
+    std::u16string fam_pid(fam_u16, name_len + 1);
+    if (!valid_pkg_name_u16(fam_name) || !valid_pub_id_u16(fam_pid)) return ERROR_INVALID_PARAMETER;
     std::vector<std::u16string> found, all;
     if (!tt_reg_internal_list_keys(HKLM_, packages_key, 0, all)) {
         for (const auto &full : all) {
             const WCHAR *k = (const WCHAR *)full.c_str();
             size_t n = full.size();
-            if (!valid_full_name(k) || n <= name_len || k[name_len] != '_') continue;
-            bool same = true;
-            for (size_t j = 0; j < name_len && same; j++) same = (k[j] | 0x20) == (fam[j] | 0x20);
-            const WCHAR *pid = k + n - PUBLISHERID_LEN;
-            for (size_t j = 0; j < PUBLISHERID_LEN && same; j++) same = (pid[j] | 0x20) == (us[1 + j] | 0x20);
-            if (same) found.push_back(full);
+            if (!valid_full_name(k) || n < name_len + 4 + PUBLISHERID_LEN ||
+                k[name_len] != '_' || k[n - PUBLISHERID_LEN - 1] != '_')
+                continue;
+            std::u16string_view full_sv(full);
+            if (tt_u16_ieq(full_sv.substr(0, name_len), fam_name) &&
+                tt_u16_ieq(full_sv.substr(n - PUBLISHERID_LEN), fam_pid))
+                found.push_back(full);
         }
     }
     UINT32 chars = 0;
