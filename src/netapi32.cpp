@@ -72,6 +72,7 @@ enum : DWORD {
 };
 
 constexpr DWORD MAX_PREFERRED_LEN_ = 0xFFFFFFFFu;
+constexpr DWORD MAX_NETAPI_MEMBER_ENTRIES_ = 65536u;
 constexpr DWORD PLATFORM_ID_NT_    = 500;
 constexpr DWORD SV_TYPE_WORKSTATION_ = 0x00000001u;
 constexpr DWORD SV_TYPE_SERVER_      = 0x00000002u;
@@ -3482,17 +3483,19 @@ static WINAPI DWORD tt_NetUserSetGroups(LPCWSTR servername, LPCWSTR username, DW
 
     size_t arr_bytes = 0;
     if (num_entries > 0) {
+        if (num_entries > MAX_NETAPI_MEMBER_ENTRIES_) return ERROR_INVALID_PARAMETER;
         if (!tt::checked_mul((size_t)num_entries, sizeof(GROUP_USERS_INFO_0_), &arr_bytes))
             return ERROR_INVALID_PARAMETER;
         if (!tt_mem_readable(buf, arr_bytes)) return ERROR_NOACCESS;
     }
     std::vector<std::u16string> desired;
-    desired.reserve(num_entries);
+    desired.reserve(std::min<DWORD>(num_entries, 1024u));
     const auto *arr = (const GROUP_USERS_INFO_0_ *)buf;
     for (DWORD i = 0; i < num_entries; i++) {
+        LPWSTR nm = arr[i].grui0_name;
         std::u16string gn;
-        if (!arr[i].grui0_name || !read_guest_wstr(arr[i].grui0_name, gn, 256))
-            return arr[i].grui0_name ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+        if (!nm || !read_guest_wstr(nm, gn, 256))
+            return nm ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
         if (gn.empty()) return NERR_GroupNotFound_;
         desired.push_back(std::move(gn));
     }
@@ -4067,12 +4070,13 @@ static WINAPI DWORD tt_NetGroupSetUsers(LPCWSTR servername, LPCWSTR groupname, D
     size_t elem_sz = (level == 0) ? sizeof(GROUP_USERS_INFO_0_) : sizeof(GROUP_USERS_INFO_1_);
     size_t arr_bytes = 0;
     if (totalentries > 0) {
+        if (totalentries > MAX_NETAPI_MEMBER_ENTRIES_) return ERROR_INVALID_PARAMETER;
         if (!tt::checked_mul((size_t)totalentries, elem_sz, &arr_bytes))
             return ERROR_INVALID_PARAMETER;
         if (!tt_mem_readable(buf, arr_bytes)) return ERROR_NOACCESS;
     }
     std::vector<std::u16string> members;
-    members.reserve(totalentries);
+    members.reserve(std::min<DWORD>(totalentries, 1024u));
     for (DWORD i = 0; i < totalentries; i++) {
         LPWSTR un = (level == 0)
             ? ((const GROUP_USERS_INFO_0_ *)buf)[i].grui0_name
@@ -4457,30 +4461,58 @@ static WINAPI DWORD tt_NetLocalGroupDelMember(LPCWSTR servername, LPCWSTR groupn
     return ERR_MEMBER_NOT_IN_ALIAS_;
 }
 
-static DWORD parse_member_sids_locked(NetState &st, DWORD level, LPBYTE buf, DWORD totalentries,
-    std::vector<tt_sec::sid_buf> &out)
+struct StagedMemberInputs {
+    std::vector<tt_sec::sid_buf> sids;
+    std::vector<std::u16string> names;
+    DWORD err = NERR_Success_;
+};
+
+static void stage_member_inputs(DWORD level, LPBYTE buf, DWORD totalentries, StagedMemberInputs &in)
 {
-    out.clear();
-    if (totalentries == 0) return NERR_Success_;
-    if (!buf) return ERROR_INVALID_PARAMETER;
-    if (level != 0 && level != 3) return ERR_INVALID_LEVEL_;
+    in.sids.clear();
+    in.names.clear();
+    in.err = NERR_Success_;
+    if (totalentries == 0) return;
+    if (!buf) { in.err = ERROR_INVALID_PARAMETER; return; }
+    if (level != 0 && level != 3) { in.err = ERR_INVALID_LEVEL_; return; }
+    if (totalentries > MAX_NETAPI_MEMBER_ENTRIES_) { in.err = ERROR_INVALID_PARAMETER; return; }
     size_t elem_sz = (level == 0) ? sizeof(LOCALGROUP_MEMBERS_INFO_0_) : sizeof(LOCALGROUP_MEMBERS_INFO_3_);
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)totalentries, elem_sz, &bytes)) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_readable(buf, bytes)) return ERROR_NOACCESS;
+    if (!tt::checked_mul((size_t)totalentries, elem_sz, &bytes)) { in.err = ERROR_INVALID_PARAMETER; return; }
+    if (!tt_mem_readable(buf, bytes)) { in.err = ERROR_NOACCESS; return; }
 
-    out.reserve(totalentries);
-    for (DWORD i = 0; i < totalentries; i++) {
-        tt_sec::sid_buf sid{};
-        if (level == 0) {
+    if (level == 0) {
+        in.sids.reserve(std::min<DWORD>(totalentries, 1024u));
+        for (DWORD i = 0; i < totalentries; i++) {
+            tt_sec::sid_buf sid{};
             void *psid = ((const LOCALGROUP_MEMBERS_INFO_0_ *)buf)[i].lgrmi0_sid;
-            if (!copy_guest_sid(psid, sid)) return ERR_NO_SUCH_MEMBER_;
-        } else {
+            if (!copy_guest_sid(psid, sid)) { in.err = ERR_NO_SUCH_MEMBER_; return; }
+            in.sids.push_back(sid);
+        }
+    } else {
+        in.names.reserve(std::min<DWORD>(totalentries, 1024u));
+        for (DWORD i = 0; i < totalentries; i++) {
             LPCWSTR nm = ((const LOCALGROUP_MEMBERS_INFO_3_ *)buf)[i].lgrmi3_domainandname;
             std::u16string s;
-            if (!nm || !read_guest_wstr(nm, s, 512) || s.empty()) return ERR_NO_SUCH_MEMBER_;
-            if (!st.resolve_name_to_sid_locked(s, sid)) return ERR_NO_SUCH_MEMBER_;
+            if (!nm || !read_guest_wstr(nm, s, 512) || s.empty()) { in.err = ERR_NO_SUCH_MEMBER_; return; }
+            in.names.push_back(std::move(s));
         }
+    }
+}
+
+static DWORD resolve_staged_member_sids_locked(NetState &st, DWORD level, const StagedMemberInputs &in,
+    std::vector<tt_sec::sid_buf> &out)
+{
+    if (in.err != NERR_Success_) return in.err;
+    if (level == 0) {
+        out = in.sids;
+        return NERR_Success_;
+    }
+    out.clear();
+    out.reserve(in.names.size());
+    for (const auto &s : in.names) {
+        tt_sec::sid_buf sid{};
+        if (!st.resolve_name_to_sid_locked(s, sid)) return ERR_NO_SUCH_MEMBER_;
         out.push_back(sid);
     }
     return NERR_Success_;
@@ -4494,6 +4526,8 @@ static WINAPI DWORD tt_NetLocalGroupAddMembers(LPCWSTR servername, LPCWSTR group
     if (!is_local_server(servername, &err)) return err;
     std::u16string gname;
     if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+    StagedMemberInputs staged;
+    stage_member_inputs(level, buf, totalentries, staged);
 
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
@@ -4501,7 +4535,7 @@ static WINAPI DWORD tt_NetLocalGroupAddMembers(LPCWSTR servername, LPCWSTR group
     LocalGroupRec *g = st.find_local_group_locked(gname);
     if (!g) return NERR_GroupNotFound_;
     std::vector<tt_sec::sid_buf> to_add;
-    DWORD pr = parse_member_sids_locked(st, level, buf, totalentries, to_add);
+    DWORD pr = resolve_staged_member_sids_locked(st, level, staged, to_add);
     if (pr != NERR_Success_) return pr;
     for (size_t i = 0; i < to_add.size(); i++) {
         for (size_t j = 0; j < i; j++)
@@ -4521,6 +4555,8 @@ static WINAPI DWORD tt_NetLocalGroupDelMembers(LPCWSTR servername, LPCWSTR group
     if (!is_local_server(servername, &err)) return err;
     std::u16string gname;
     if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+    StagedMemberInputs staged;
+    stage_member_inputs(level, buf, totalentries, staged);
 
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
@@ -4528,7 +4564,7 @@ static WINAPI DWORD tt_NetLocalGroupDelMembers(LPCWSTR servername, LPCWSTR group
     LocalGroupRec *g = st.find_local_group_locked(gname);
     if (!g) return NERR_GroupNotFound_;
     std::vector<tt_sec::sid_buf> to_del;
-    DWORD pr = parse_member_sids_locked(st, level, buf, totalentries, to_del);
+    DWORD pr = resolve_staged_member_sids_locked(st, level, staged, to_del);
     if (pr != NERR_Success_) return pr;
     for (const auto &s : to_del) {
         bool found = false;
@@ -4550,6 +4586,8 @@ static WINAPI DWORD tt_NetLocalGroupSetMembers(LPCWSTR servername, LPCWSTR group
     if (!is_local_server(servername, &err)) return err;
     std::u16string gname;
     if (!read_guest_wstr(groupname, gname, 256)) return ERROR_NOACCESS;
+    StagedMemberInputs staged;
+    stage_member_inputs(level, buf, totalentries, staged);
 
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
@@ -4557,7 +4595,7 @@ static WINAPI DWORD tt_NetLocalGroupSetMembers(LPCWSTR servername, LPCWSTR group
     LocalGroupRec *g = st.find_local_group_locked(gname);
     if (!g) return NERR_GroupNotFound_;
     std::vector<tt_sec::sid_buf> replacement, dedup;
-    DWORD pr = parse_member_sids_locked(st, level, buf, totalentries, replacement);
+    DWORD pr = resolve_staged_member_sids_locked(st, level, staged, replacement);
     if (pr != NERR_Success_) return pr;
     for (const auto &s : replacement) {
         bool dup = false;
@@ -5246,6 +5284,7 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
             if (auto fn = (set_ev_t)tt_cached_builtin(&ev_slot_, "kernel32", "SetEvent"))
                 fn(ncb.ncb_event);
         } else if (ncb.ncb_post && tt_mem_readable((const void *)ncb.ncb_post, 1)) {
+            tt::AppCall ac;
             ncb.ncb_post(pncb);
         }
     }

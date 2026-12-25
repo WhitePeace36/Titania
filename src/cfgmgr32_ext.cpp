@@ -25,6 +25,8 @@
  * Exported from BOTH cfgmgr32.dll and setupapi.dll (disjoint from src/devenum.cpp).
  */
 #include "titania.h"
+#include "util/nosuspend.h"
+#include "util/unwind_undo.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -161,6 +163,7 @@ constexpr ULONG MAX_PROFILE_LEN                 = 80;
 constexpr ULONG MAX_PATH_                       = 260;
 constexpr ULONG MAX_RESDES_LEN                  = 16u << 20;
 constexpr ULONG MAX_CM_STR_LEN                  = 4096;
+constexpr ULONG MAX_CM_PROP_BUF_SIZE            = 1024u * 1024u;
 constexpr WORD  CONFIGMG_VERSION_               = 0x0400;
 
 #define CM_LOCAL_ONLY(m) do { if (m) return CR_ACCESS_DENIED; } while (0)
@@ -2207,8 +2210,11 @@ static WINAPI CONFIGRET tt_CM_Set_DevNode_Property_ExW(DEVINST dnDevInst, const 
     CM_LOCAL_ONLY(hMachine);
     if (ulFlags != 0) return CR_INVALID_FLAG;
     if (!PropertyKey || !tt_mem_readable(PropertyKey, sizeof(*PropertyKey))) return CR_INVALID_POINTER;
-    if (PropertyBufferSize > 0 && (!PropertyBuffer || !tt_mem_readable(PropertyBuffer, PropertyBufferSize)))
-        return CR_INVALID_POINTER;
+    if (PropertyBufferSize > 0) {
+        if (!PropertyBuffer) return CR_INVALID_POINTER;
+        if (PropertyBufferSize > MAX_CM_PROP_BUF_SIZE) return CR_INVALID_DATA;
+        if (!tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
+    }
     if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
     DEVPROPKEY_ k{};
     memcpy(&k, PropertyKey, sizeof k);
@@ -2237,8 +2243,11 @@ static WINAPI CONFIGRET tt_CM_Set_Class_Property_ExW(const GUID_ *ClassGUID, con
     if (!ClassGUID || !tt_mem_readable(ClassGUID, sizeof(*ClassGUID)) ||
         !PropertyKey || !tt_mem_readable(PropertyKey, sizeof(*PropertyKey)))
         return CR_INVALID_POINTER;
-    if (PropertyBufferSize > 0 && (!PropertyBuffer || !tt_mem_readable(PropertyBuffer, PropertyBufferSize)))
-        return CR_INVALID_POINTER;
+    if (PropertyBufferSize > 0) {
+        if (!PropertyBuffer) return CR_INVALID_POINTER;
+        if (PropertyBufferSize > MAX_CM_PROP_BUF_SIZE) return CR_INVALID_DATA;
+        if (!tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
+    }
     GUID_ g{};
     DEVPROPKEY_ k{};
     memcpy(&g, ClassGUID, sizeof g);
@@ -2267,8 +2276,11 @@ static WINAPI CONFIGRET tt_CM_Set_Device_Interface_Property_ExW(const WCHAR *psz
     std::u16string iface;
     if (!probe_read_wstr(pszDeviceInterface, MAX_CM_STR_LEN, iface) || iface.empty()) return CR_INVALID_POINTER;
     if (!PropertyKey || !tt_mem_readable(PropertyKey, sizeof(*PropertyKey))) return CR_INVALID_POINTER;
-    if (PropertyBufferSize > 0 && (!PropertyBuffer || !tt_mem_readable(PropertyBuffer, PropertyBufferSize)))
-        return CR_INVALID_POINTER;
+    if (PropertyBufferSize > 0) {
+        if (!PropertyBuffer) return CR_INVALID_POINTER;
+        if (PropertyBufferSize > MAX_CM_PROP_BUF_SIZE) return CR_INVALID_DATA;
+        if (!tt_mem_readable(PropertyBuffer, PropertyBufferSize)) return CR_INVALID_POINTER;
+    }
     DEVPROPKEY_ k{};
     memcpy(&k, PropertyKey, sizeof k);
     std::vector<BYTE> local_buf;
@@ -3532,6 +3544,9 @@ struct DevQueryCtx {
     bool                         worker_done = false;
     bool                         close_notified = false;
     bool                         has_restrict_ids = false;
+    pid_t                        worker_tid = 0;
+    const DEVPROPERTY_          *active_props = nullptr;
+    ULONG                        active_props_len = 0;
     std::vector<std::u16string>  restrict_ids;
     std::vector<OwnedDevProp>    req_keys;
     std::vector<OwnedFilter>     filters;
@@ -3553,10 +3568,40 @@ static void dq_release(DevQueryCtx *ctx)
     if (ctx->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) delete ctx;
 }
 
+static void dq_worker_unwind(void *p)
+{
+    auto *ctx = (DevQueryCtx *)p;
+    if (!ctx) return;
+    const DEVPROPERTY_ *props = nullptr;
+    ULONG plen = 0;
+    {
+        tt::ScopedLock l(ctx->mu);
+        props = ctx->active_props;
+        plen = ctx->active_props_len;
+        ctx->active_props = nullptr;
+        ctx->active_props_len = 0;
+        ctx->worker_tid = 0;
+        ctx->worker_done = true;
+        pthread_cond_broadcast(&ctx->cv);
+    }
+    if (props) free_materialized_props(plen, props);
+    dq_release(ctx);
+}
+
+static void dq_close_notify_unwind(void *p)
+{
+    if (auto *ctx = (DevQueryCtx *)p) dq_release(ctx);
+}
+
 static void WINAPI dq_worker_cb(void *tp_instance, void *data)
 {
     (void)tp_instance;
     auto *ctx = (DevQueryCtx *)data;
+    tt::UnwindUndo worker_undo(ctx, dq_worker_unwind, true);
+    {
+        tt::ScopedLock l(ctx->mu);
+        ctx->worker_tid = tt_current() ? tt_current()->tid : 0;
+    }
     std::vector<OwnedDevObject> found;
     collect_matching_objects(ctx->type, ctx->flags, ctx->req_keys, ctx->filters,
                              ctx->has_restrict_ids ? &ctx->restrict_ids : nullptr, found);
@@ -3568,15 +3613,32 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
         }
         const DEVPROPERTY_ *props = nullptr;
         ULONG plen = 0;
-        if (!materialize_props(obj.props, &props, &plen)) continue;
+        {
+            tt::NoSuspend ns;
+            if (!materialize_props(obj.props, &props, &plen)) continue;
+            tt::ScopedLock l(ctx->mu);
+            ctx->active_props = props;
+            ctx->active_props_len = plen;
+        }
         DEV_QUERY_RESULT_ACTION_DATA_ act{};
         act.Action = DQ_ACTION_ADD;
         act.Data.DeviceObject.ObjectType = obj.type;
         act.Data.DeviceObject.pszObjectId = (const WCHAR *)obj.id.c_str();
         act.Data.DeviceObject.cPropertyCount = plen;
         act.Data.DeviceObject.pProperties = props;
-        ctx->callback((HANDLE)ctx, ctx->user_data, &act);
-        free_materialized_props(plen, props);
+        {
+            tt::AppCall ac;
+            ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+        }
+        {
+            tt::NoSuspend ns;
+            {
+                tt::ScopedLock l(ctx->mu);
+                ctx->active_props = nullptr;
+                ctx->active_props_len = 0;
+            }
+            free_materialized_props(plen, props);
+        }
     }
 
     bool closed = false;
@@ -3589,6 +3651,7 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
         DEV_QUERY_RESULT_ACTION_DATA_ act{};
         act.Action = DQ_ACTION_STATE_CHANGE;
         act.Data.State = DQ_STATE_ENUM_COMPLETE;
+        tt::AppCall ac;
         ctx->callback((HANDLE)ctx, ctx->user_data, &act);
     }
     /* Re-check under ctx->mu whether DevCloseObjectQuery raced with (or ran inside) ENUM_COMPLETE.
@@ -3597,32 +3660,46 @@ static void WINAPI dq_worker_cb(void *tp_instance, void *data)
     for (;;) {
         bool send_closed = false;
         {
-            tt::ScopedLock l(ctx->mu);
-            if ((ctx->flags & DQ_FLAG_ASYNC_CLOSE) && ctx->state == DQ_STATE_CLOSED && !ctx->close_notified) {
-                ctx->close_notified = true;
-                send_closed = true;
-            } else {
-                ctx->worker_done = true;
-                pthread_cond_broadcast(&ctx->cv);
+            tt::NoSuspend ns;
+            {
+                tt::ScopedLock l(ctx->mu);
+                if ((ctx->flags & DQ_FLAG_ASYNC_CLOSE) && ctx->state == DQ_STATE_CLOSED && !ctx->close_notified) {
+                    ctx->close_notified = true;
+                    send_closed = true;
+                } else {
+                    ctx->worker_tid = 0;
+                    ctx->worker_done = true;
+                    pthread_cond_broadcast(&ctx->cv);
+                    worker_undo.end();
+                }
+            }
+            if (!send_closed) {
+                dq_release(ctx);
+                return;
             }
         }
-        if (!send_closed) break;
         DEV_QUERY_RESULT_ACTION_DATA_ act{};
         act.Action = DQ_ACTION_STATE_CHANGE;
         act.Data.State = DQ_STATE_CLOSED;
+        tt::AppCall ac;
         ctx->callback((HANDLE)ctx, ctx->user_data, &act);
     }
-    dq_release(ctx);
 }
 
 static void WINAPI dq_close_notify_cb(void *tp_instance, void *data)
 {
     (void)tp_instance;
     auto *ctx = (DevQueryCtx *)data;
+    tt::UnwindUndo undo(ctx, dq_close_notify_unwind, true);
     DEV_QUERY_RESULT_ACTION_DATA_ act{};
     act.Action = DQ_ACTION_STATE_CHANGE;
     act.Data.State = DQ_STATE_CLOSED;
-    ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+    {
+        tt::AppCall ac;
+        ctx->callback((HANDLE)ctx, ctx->user_data, &act);
+    }
+    tt::NoSuspend ns;
+    undo.end();
     dq_release(ctx);
 }
 
@@ -3746,6 +3823,7 @@ static WINAPI HRESULT tt_DevCreateObjectQueryFromIds(DWORD type, const WCHAR *id
 static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
 {
     if (!query) return;
+    tt_undo_left();
     auto *ctx = (DevQueryCtx *)query;
     {
         tt::ScopedLock l(g_dq_handles_lock);
@@ -3755,11 +3833,13 @@ static WINAPI void tt_DevCloseObjectQuery(HANDLE query)
     }
     bool async_close = (ctx->flags & DQ_FLAG_ASYNC_CLOSE) != 0;
     bool need_close_cb = false;
+    const pid_t self = tt_current() ? tt_current()->tid : 0;
     {
         tt::ScopedLock l(ctx->mu);
         ctx->state = DQ_STATE_CLOSED;
         if (!async_close) {
-            while (!ctx->worker_done) pthread_cond_wait(&ctx->cv, &ctx->mu);
+            while (!ctx->worker_done && (!self || ctx->worker_tid != self))
+                pthread_cond_wait(&ctx->cv, &ctx->mu);
         } else if (ctx->worker_done && !ctx->close_notified) {
             ctx->close_notified = true;
             need_close_cb = true;

@@ -1713,6 +1713,21 @@ static BOOL set_job_impl(HANDLE hp, DWORD job_id, DWORD level, const void *buf, 
     if (level != 0 && !tt_probe_read_range(buf, job_info_sz(level), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
+    tt_wstr doc;
+    DWORD priority = 0, position = 0;
+    if (level == 1) {
+        job_info_1_ j1 = {};
+        memcpy(&j1, buf, sizeof j1);
+        doc = read_str_arg(j1.pDocument, wide);
+        priority = j1.Priority;
+        position = j1.Position;
+    } else if (level == 2 || level == 4) {
+        job_info_2_ j2 = {};
+        memcpy(&j2, buf, sizeof j2);
+        doc = read_str_arg(j2.pDocument, wide);
+        priority = j2.Priority;
+        position = j2.Position;
+    }
     bool found = false, deleted = false;
     {
         spooler_state &s = S();
@@ -1721,18 +1736,10 @@ static BOOL set_job_impl(HANDLE hp, DWORD job_id, DWORD level, const void *buf, 
             auto &j = s.jobs[i];
             if (j.id != job_id || !tt_ws_same_name(j.printer, d.name.c_str())) continue;
             found = true;
-            if (level == 1) {
-                job_info_1_ j1 = {}; memcpy(&j1, buf, sizeof j1);
-                tt_wstr doc = read_str_arg(j1.pDocument, wide);
-                if (!doc.empty()) j.document = doc;
-                if (j1.Priority) j.priority = j1.Priority;
-                if (j1.Position) j.position = j1.Position;
-            } else if (level == 2 || level == 4) {
-                job_info_2_ j2 = {}; memcpy(&j2, buf, sizeof j2);
-                tt_wstr doc = read_str_arg(j2.pDocument, wide);
-                if (!doc.empty()) j.document = doc;
-                if (j2.Priority) j.priority = j2.Priority;
-                if (j2.Position) j.position = j2.Position;
+            if (level == 1 || level == 2 || level == 4) {
+                if (!doc.empty()) j.document = std::move(doc);
+                if (priority) j.priority = priority;
+                if (position) j.position = position;
             }
             switch (cmd) {
             case 0: break;

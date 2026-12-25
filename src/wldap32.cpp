@@ -18,6 +18,8 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/nosuspend.h"
+#include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/io_threads.h"
@@ -1003,6 +1005,7 @@ struct SessionRef {
 static SessionRef session_acquire(LDAP_ *ld)
 {
     if (!ld) return {};
+    tt_undo_left();
     tt::ScopedLock l(g_sessions_lock);
     auto *s = (LdapSession *)ld;
     if (!g_sessions.count(s)) return {};
@@ -1216,7 +1219,11 @@ static int ldap_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
             /* Per WinLDAP VERIFYSERVERCERT contract, ownership of *ppServerCert transfers to the callback.
              * Invoked WITHOUT LdapSession::lock held so guest callbacks cannot deadlock or fault under lock. */
             typedef BOOLEAN (CDECL *verify_server_cert_fn)(LDAP_ *, void **);
-            BOOLEAN accepted = ((verify_server_cert_fn)vctx->server_cert_cb)(&vctx->s->pub, &cert_ctx);
+            BOOLEAN accepted;
+            {
+                tt::AppCall ac;
+                accepted = ((verify_server_cert_fn)vctx->server_cert_cb)(&vctx->s->pub, &cert_ctx);
+            }
             vctx->cb_result = accepted ? 1 : 0;
         }
         if (!vctx->cb_result) {
@@ -1272,18 +1279,22 @@ static ULONG session_tls_handshake_fd(int fd, LdapSession *s, void *server_cert_
     if (g_ldap_ssl_ex_idx >= 0) SSL_set_ex_data(ssl, g_ldap_ssl_ex_idx, &vctx);
     int64_t deadline = now_ms() + std::max(timeout_ms, 1000);
     int rc = 0;
-    for (;;) {
-        ERR_clear_error();
-        rc = SSL_connect(ssl);
-        if (rc == 1) break;
-        int saved = errno;
-        int se = SSL_get_error(ssl, rc);
-        if (se == SSL_ERROR_SYSCALL && saved == EINTR) continue;
-        if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
-            int pr = poll_deadline(fd, se == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline);
-            if (pr > 0) continue;
+    {
+        tt::UnwindUndo ctx_undo(ctx, [](void *p) { SSL_CTX_free((SSL_CTX *)p); }, true);
+        tt::UnwindUndo ssl_undo(ssl, [](void *p) { SSL_free((SSL *)p); }, true);
+        for (;;) {
+            ERR_clear_error();
+            rc = SSL_connect(ssl);
+            if (rc == 1) break;
+            int saved = errno;
+            int se = SSL_get_error(ssl, rc);
+            if (se == SSL_ERROR_SYSCALL && saved == EINTR) continue;
+            if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
+                int pr = poll_deadline(fd, se == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, deadline);
+                if (pr > 0) continue;
+            }
+            break;
         }
-        break;
     }
     if (g_ldap_ssl_ex_idx >= 0) SSL_set_ex_data(ssl, g_ldap_ssl_ex_idx, nullptr);
     if (rc != 1 || !tt_tls_out_init(ssl)) {
@@ -1404,10 +1415,32 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
             /* Windows automatically uses TLS on LDAPS ports (636/3269) with LDAPv3 even if LDAP_OPT_SSL is off. */
             bool want_ssl = use_ssl || ((p == LDAP_SSL_PORT_DEFAULT || p == 3269) && version >= LDAP_VERSION3_);
             if (want_ssl && !use_udp) {
+                struct ConnectUnwind {
+                    LdapSession *s;
+                    pid_t self;
+                    pid_t outer;
+                    int fd;
+                };
                 int64_t rem = overall_deadline - now_ms();
+                auto *cu = new ConnectUnwind{ s, self, connecting.outer, fd };
+                tt::UnwindUndo conn_undo(cu, [](void *p) {
+                    auto *u = (ConnectUnwind *)p;
+                    close(u->fd);
+                    {
+                        tt::ScopedLock l(u->s->lock);
+                        if (u->s->connecting == u->self) u->s->connecting = u->outer;
+                        pthread_cond_broadcast(&u->s->cond);
+                    }
+                    delete u;
+                }, true);
                 ULONG tls_rc = session_tls_handshake_fd(fd, s, server_cert_cb, h,
                                                         (int)std::max<int64_t>(rem, 1000),
                                                         &conn_ctx, &conn_ssl);
+                {
+                    tt::NoSuspend ns;
+                    conn_undo.end();
+                    delete cu;
+                }
                 if (tls_rc != LDAP_SUCCESS) {
                     close(fd);
                     continue;
@@ -3712,6 +3745,7 @@ static CDECL ULONG tt_ldap_connect(LDAP_ *ld, LDAP_TIMEVAL_ *timeout)
     if (timeout && !tt_probe_read_val(timeout, &limit)) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    tt::UnwindUndo ref_undo(s.get(), [](void *p) { SessionRef((LdapSession *)p); }, true);
     tt::ScopedLock l(s->lock);
     return session_connect_locked(s.get(), timeout ? &limit : nullptr, Op::Connect);
 }
@@ -4428,6 +4462,14 @@ static CDECL ULONG tt_ldap_extended_operation_sW(LDAP_ *ld, WCHAR *oid, BERVAL_ 
     return rc;
 }
 
+static void session_exclusive_release(LdapSession *s)
+{
+    if (!s) return;
+    tt::ScopedLock l(s->lock);
+    session_release_locked(s);
+    if (s->connected && !s->writer && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
+}
+
 /* The connection for one thread alone (StartTLS, StopTLS); what comes later waits. */
 struct SessionExclusive {
     LdapSession *s = nullptr;
@@ -4455,13 +4497,7 @@ struct SessionExclusive {
         };
         while (!s->unbound && busy()) session_wait_others_locked(s, -1);
     }
-    ~SessionExclusive()
-    {
-        if (!s) return;
-        tt::ScopedLock l(s->lock);
-        session_release_locked(s);
-        if (s->connected && !s->writer && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
-    }
+    ~SessionExclusive() { session_exclusive_release(s); }
 };
 
 static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, const std::vector<ParsedControl> &ctrls)
@@ -4476,8 +4512,10 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     }
     SessionRef s = session_acquire(ld);
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    tt::UnwindUndo ref_undo(s.get(), [](void *p) { SessionRef((LdapSession *)p); }, true);
     using StartTls = LdapSession::StartTls;
     SessionExclusive exclusive;   /* (whatever fails from here on: its end closes a connection whose StartTLS is open) */
+    tt::UnwindUndo excl_undo(nullptr, [](void *p) { session_exclusive_release((LdapSession *)p); }, true);
     bool was_bound;
     {
         tt::ScopedLock l(s->lock);
@@ -4486,7 +4524,10 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
         if (s->start_tls == StartTls::On) rc = LDAP_UNWILLING_TO_PERFORM;   /* RECORDED: .StartTLS_twice.agreed_both, .lost.StartTLS.StartTLS */
         else if (s->unbound || s->ssl || s->exclusive == tt_current()->tid) rc = LDAP_LOCAL_ERROR;   /* (the last: its own certificate callback) */
         else if (!exclusive.try_claim_locked(s.get())) rc = LDAP_UNWILLING_TO_PERFORM;
-        else if (s->dead) rc = LDAP_SERVER_DOWN;
+        else {
+            excl_undo.held(s.get());
+            if (s->dead) rc = LDAP_SERVER_DOWN;
+        }
         if (rc != LDAP_SUCCESS) { set_ldap_err(&s->pub, rc); return rc; }
     }
     LDAPMessage_ *msg = nullptr;
@@ -4519,7 +4560,14 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     }
     SSL_CTX *new_ctx = nullptr;
     SSL *new_ssl = nullptr;
-    rc = session_tls_handshake_fd(dup_fd, s.get(), cert_cb, sni, 5000, &new_ctx, &new_ssl);
+    {
+        tt::UnwindUndo msg_undo(msg, [](void *p) { free_ldap_msg_chain_tracked((LDAPMessage_ *)p); }, true);
+        tt::UnwindUndo fd_undo((void *)(intptr_t)(dup_fd + 1), [](void *p) {
+            int f = (int)(intptr_t)p - 1;
+            if (f >= 0) close(f);
+        }, true);
+        rc = session_tls_handshake_fd(dup_fd, s.get(), cert_cb, sni, 5000, &new_ctx, &new_ssl);
+    }
     {
         tt::ScopedLock l(s->lock);
         if (rc == LDAP_SUCCESS && !s->unbound && !s->ssl && s->sock >= 0 &&

@@ -13174,3 +13174,9 @@ src/odbc32.cpp                       ^test_h12_w1a_http_sql_1440\b
 src/mapi32.cpp                       ^test_h12_w1a_http_sql_1440\b
 src/winsqlite3.cpp                   ^test_h12_w1a_http_sql_1440\b
 tests/test_h12_w1a_http_sql_1440.c   ^test_h12_w1a_http_sql_1440\b
+src/cfgmgr32_ext.cpp                 ^test_h12_w1b_cfg_net_1440\b
+src/wldap32.cpp                      ^test_h12_w1b_cfg_net_1440\b
+src/netapi32.cpp                     ^test_h12_w1b_cfg_net_1440\b
+src/netapi32_ext.cpp                 ^test_h12_w1b_cfg_net_1440\b
+src/winspool_ext.cpp                 ^test_h12_w1b_cfg_net_1440\b
+tests/test_h12_w1b_cfg_net_1440.c    ^test_h12_w1b_cfg_net_1440\b
