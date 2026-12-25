@@ -179,8 +179,8 @@ extern bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nrea
                                    void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
 extern bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov, BOOL *ok_out,
                                     void (WINAPI *apc)(DWORD, DWORD, void *) = nullptr, tt_thread *apc_th = nullptr);
-extern bool tt_mailslot_write_nt(tt_object *o, tt_object *ev, void *iosb, const void *buf, ULONG len, NTSTATUS *st_out);
-extern bool tt_mailslot_read_nt(tt_object *o, tt_object *ev, void *iosb, void *buf, ULONG len, NTSTATUS *st_out);
+extern bool tt_mailslot_write_nt(tt_object *o, tt_object *ev, void *apc, void *apc_ctx, void *iosb, const void *buf, ULONG len, NTSTATUS *st_out);
+extern bool tt_mailslot_read_nt(tt_object *o, tt_object *ev, void *apc, void *apc_ctx, void *iosb, void *buf, ULONG len, NTSTATUS *st_out);
 
 static pthread_mutex_t pipe_noslash_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<const tt_object *> *pipe_noslash_set = nullptr;
@@ -2746,7 +2746,13 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     }
     if (fobj->type == TT_OBJ_FILE && fobj->u.file.fd < 0) {
         NTSTATUS mst = 0;
-        if (::tt_mailslot_any() && ::tt_mailslot_write_nt(fobj.get(), eobj.get(), io, buf, len, &mst)) return mst;
+        if (::tt_mailslot_any() && ::tt_mailslot_write_nt(fobj.get(), eobj.get(), apc, apc_ctx, io, buf, len, &mst)) {
+            if (apc && !fobj->port && ((ULONG)mst >> 30) != 3) {
+                extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
+                tt_nt_queue_apc(tt_current(), apc, apc_ctx, io);
+            }
+            return mst;
+        }
     }
     if (has_off && off_val < -2 && fobj->type == TT_OBJ_FILE && !fobj->u.file.comm && !fobj->u.file.pipe && !fobj->u.file.sock) return (NTSTATUS)0xC000000D;
     OVERLAPPED ov; DWORD done = 0;
@@ -2811,7 +2817,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     if (fobj->type == TT_OBJ_FILE && fobj->u.file.fd < 0) {
         NTSTATUS mst = 0;
         if (::tt_mailslot_any()) {
-            if (::tt_mailslot_read_nt(fobj.get(), eobj.get(), io, buf, len, &mst)) {
+            if (::tt_mailslot_read_nt(fobj.get(), eobj.get(), apc, apc_ctx, io, buf, len, &mst)) {
                 if (apc && !fobj->port && mst != (NTSTATUS)0x103 && ((ULONG)mst >> 30) != 3) {
                     extern void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb);
                     tt_nt_queue_apc(tt_current(), apc, apc_ctx, io);

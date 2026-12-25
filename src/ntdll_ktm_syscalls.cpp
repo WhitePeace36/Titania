@@ -36,6 +36,7 @@
 #include "util/random.h"
 #include "util/readdir.h"
 #include "util/named_object.h"
+#include "util/guest_copy.h"
 #include "iocp_post.h"
 #include <algorithm>
 #include <cstddef>
@@ -1034,9 +1035,11 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
     if (!rm_obj || rm_obj->type != TT_OBJ_CUSTOM || rm_obj->u.custom.kind != KIND_RM || !rm_obj->u.custom.data)
         return;
     auto *r = (rm_state *)rm_obj->u.custom.data;
+    const ULONG total = (ULONG)(sizeof(TRANSACTION_NOTIFICATION_) + n.args.size());
     tt::Ref iocp_post_obj;
     ULONG_PTR iocp_key = 0;
     KtmAsyncWaiter waiter{};
+    std::vector<KtmAsyncWaiter> too_small;
     bool has_waiter = false;
 
     pthread_mutex_lock(&r->nq_mu);
@@ -1044,44 +1047,53 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
         pthread_mutex_unlock(&r->nq_mu);
         return;
     }
-    if (!r->async_waiters.empty() && r->iocp_obj) {
-        waiter = r->async_waiters.front();
+    while (!r->async_waiters.empty() && r->iocp_obj) {
+        KtmAsyncWaiter w = r->async_waiters.front();
         r->async_waiters.pop_front();
+        if (w.buf_len < total) {
+            too_small.push_back(w);
+            continue;
+        }
+        waiter = w;
+        has_waiter = true;
+        break;
+    }
+    if (has_waiter || !too_small.empty()) {
         tt_object *raw_iocp = r->iocp_obj.get();
         __atomic_fetch_add(&raw_iocp->refs, 1, __ATOMIC_RELAXED);
         iocp_post_obj = tt::Ref(raw_iocp);
         iocp_key = r->iocp_key;
-        has_waiter = true;
-    } else {
-        r->nq.push_back(n);
+    }
+    if (!has_waiter) {
+        /* Re-queue before completing too-small waiters so an immediate retry never misses n. */
+        if (!too_small.empty()) r->nq.push_front(n);
+        else r->nq.push_back(n);
         pthread_cond_signal(&r->nq_cv);
     }
     pthread_mutex_unlock(&r->nq_mu);
 
+    if (iocp_post_obj) {
+        for (const auto &w : too_small) {
+            tt_iocp_announce(iocp_post_obj.get());
+            if (w.ret_len) tt_poke_copy(w.ret_len, &total, sizeof total);
+            tt_iocp_post_announced(iocp_post_obj.get(), iocp_key, (void *)w.ctx, (DWORD)ST_BUFFER_TOO_SMALL, 0);
+        }
+    }
     if (has_waiter && iocp_post_obj) {
-        ULONG total = (ULONG)(sizeof(TRANSACTION_NOTIFICATION_) + n.args.size());
-        NTSTATUS pst = 0;
         NTSTATUS comp_st = ST_OK;
         ULONG written = 0;
         tt_iocp_announce(iocp_post_obj.get());   /* before the buffer changes */
-        if (waiter.buf_len < total) {
-            if (waiter.ret_len && tt_probe_write_aligned(waiter.ret_len, sizeof(ULONG), sizeof(ULONG), &pst))
-                memcpy(waiter.ret_len, &total, sizeof total);
-            comp_st = ST_BUFFER_TOO_SMALL;
-        } else if (waiter.buf && tt_probe_write_aligned(waiter.buf, total, sizeof(ULONG), &pst)) {
-            TRANSACTION_NOTIFICATION_ hdr{};
-            hdr.TransactionKey = n.tx_key;
-            hdr.TransactionNotification = n.notif_type;
-            hdr.TmVirtualClock = n.vclock;
-            hdr.ArgumentLength = (ULONG)n.args.size();
-            memcpy(waiter.buf, &hdr, sizeof hdr);
-            if (!n.args.empty())
-                memcpy((BYTE *)waiter.buf + sizeof hdr, n.args.data(), n.args.size());
-            if (waiter.ret_len && tt_probe_write_aligned(waiter.ret_len, sizeof(ULONG), sizeof(ULONG), &pst))
-                memcpy(waiter.ret_len, &total, sizeof total);
+        TRANSACTION_NOTIFICATION_ hdr{};
+        hdr.TransactionKey = n.tx_key;
+        hdr.TransactionNotification = n.notif_type;
+        hdr.TmVirtualClock = n.vclock;
+        hdr.ArgumentLength = (ULONG)n.args.size();
+        if (waiter.buf && tt_poke_copy(waiter.buf, &hdr, sizeof hdr) &&
+            (n.args.empty() || tt_poke_copy((BYTE *)waiter.buf + sizeof hdr, n.args.data(), n.args.size()))) {
+            if (waiter.ret_len) tt_poke_copy(waiter.ret_len, &total, sizeof total);
             written = total;
         } else {
-            comp_st = pst ? pst : ST_ACCESS_VIOLATION;
+            comp_st = ST_ACCESS_VIOLATION;
         }
         tt_iocp_post_announced(iocp_post_obj.get(), iocp_key, (void *)waiter.ctx, (DWORD)comp_st, written);
     }
@@ -1796,8 +1808,11 @@ static WINAPI NTSTATUS tt_NtSetInformationResourceManager(HANDLE rm_handle, ULON
     RESOURCEMANAGER_COMPLETION_INFORMATION_ in{};
     memcpy(&in, info, sizeof in);
     tt::Ref iocp_ref;
-    if (NTSTATUS ist = tt_nt_ref(in.IoCompletionPortHandle, TT_OBJ_IOCP, iocp_ref))
+    DWORD iocp_rights = 0;
+    if (NTSTATUS ist = tt_nt_ref_rights(in.IoCompletionPortHandle, TT_OBJ_IOCP, iocp_ref, &iocp_rights))
         return ist;
+    if (!tt_rights_any(iocp_rights, 0x0002u /* IO_COMPLETION_MODIFY_STATE */))
+        return ST_ACCESS_DENIED;
 
     pthread_mutex_lock(&r->nq_mu);
     tt::Ref old_iocp = std::move(r->iocp_obj);
@@ -1866,16 +1881,17 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
         return true;
     };
 
-    auto write_popped_unlocked = [&](const tt_ktm::KtmNotification &kn, ULONG out_len) {
+    auto write_popped_unlocked = [&](const tt_ktm::KtmNotification &kn, ULONG out_len) -> NTSTATUS {
         tt_ktm::TRANSACTION_NOTIFICATION_ hdr{};
         hdr.TransactionKey = kn.tx_key;
         hdr.TransactionNotification = kn.notif_type;
         hdr.TmVirtualClock = kn.vclock;
         hdr.ArgumentLength = (ULONG)kn.args.size();
-        memcpy(notif_buf, &hdr, sizeof hdr);
-        if (!kn.args.empty())
-            memcpy((BYTE *)notif_buf + sizeof hdr, kn.args.data(), kn.args.size());
-        write_opt_retlen(ret_len, out_len);
+        if (!tt_poke_copy(notif_buf, &hdr, sizeof hdr) ||
+            (!kn.args.empty() && !tt_poke_copy((BYTE *)notif_buf + sizeof hdr, kn.args.data(), kn.args.size())))
+            return ST_ACCESS_VIOLATION;
+        if (ret_len) tt_poke_copy(ret_len, &out_len, sizeof out_len);
+        return ST_OK;
     };
 
     tt_ktm::KtmNotification kn{};
@@ -1883,8 +1899,8 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
     ULONG out_len = 0;
     if (try_pop_locked(kn, pop_st, out_len)) {
         pthread_mutex_unlock(&r->nq_mu);
-        if (pop_st == ST_OK) write_popped_unlocked(kn, out_len);
-        else write_opt_retlen(ret_len, out_len);
+        if (pop_st == ST_OK) return write_popped_unlocked(kn, out_len);
+        if (ret_len) tt_poke_copy(ret_len, &out_len, sizeof out_len);
         return pop_st;
     }
 
@@ -1932,7 +1948,8 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&r->nq_mu);
                 if (tv > 0) tt_kuser_reach(tv);
-                write_opt_retlen(ret_len, 0);
+                ULONG z = 0;
+                if (ret_len) tt_poke_copy(ret_len, &z, sizeof z);
                 return ST_TIMEOUT;
             }
         }
@@ -1945,11 +1962,12 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
     bool was_closed = r->closed;
     pthread_mutex_unlock(&r->nq_mu);
     if (!got) {
-        write_opt_retlen(ret_len, 0);
+        ULONG z = 0;
+        if (ret_len) tt_poke_copy(ret_len, &z, sizeof z);
         return was_closed ? ST_HANDLES_CLOSED : ST_TIMEOUT;
     }
-    if (pop_st == ST_OK) write_popped_unlocked(kn, out_len);
-    else write_opt_retlen(ret_len, out_len);
+    if (pop_st == ST_OK) return write_popped_unlocked(kn, out_len);
+    if (ret_len) tt_poke_copy(ret_len, &out_len, sizeof out_len);
     return pop_st;
 }
 

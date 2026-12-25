@@ -3805,10 +3805,12 @@ void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag)
     std::vector<tt_thread *> to_wake;
     tt_nosuspend_enter();   /* (taken off the port and woken, or neither) */
     port_lock(p);
+    bool had_looker = false;
     for (waiter **pp = &p->waiters; *pp; ) {
         waiter *w = *pp;
         if (w->cancel_flag == cancel_flag) {
             *pp = w->next;
+            if (w->looking) had_looker = true;
             tt_thread *t = w->t;
             tt_thread_ref(t);
             __atomic_store_n(&w->state, (uint32_t)W_CANCELLED, __ATOMIC_RELEASE);
@@ -3816,6 +3818,12 @@ void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag)
         } else {
             pp = &w->next;
         }
+    }
+    if (had_looker) {
+        waiter dummy{};
+        dummy.looking = 1;
+        if (tt_thread *handoff = lim_handoff_looker_locked(p, &dummy))
+            to_wake.push_back(handoff);
     }
     port_unlock(p);
     for (tt_thread *t : to_wake) {

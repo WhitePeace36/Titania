@@ -573,12 +573,16 @@ void *nt_heap_alloc(SIZE_T bytes)
     return (gph && ha) ? ha(gph(), 8 /* HEAP_ZERO_MEMORY */, bytes) : nullptr;
 }
 
-/* the header, read once, of an ACL that is readable as far as it says */
+/* the header, read once, of an ACL that is valid and readable as far as it says */
 bool acl_header(const ACL_ *acl, ACL_ &hdr, NTSTATUS *pst)
 {
     if (!tt_probe_read_range(acl, sizeof hdr, pst)) return false;
     tt_read_once(hdr, acl);
-    return hdr.AclSize < sizeof hdr || tt_probe_read_range(acl, hdr.AclSize, pst);
+    if (hdr.AclSize < sizeof hdr || hdr.AclRevision < 2 || hdr.AclRevision > 4) {
+        if (pst) *pst = (NTSTATUS)ST_INVALID_ACL_S;
+        return false;
+    }
+    return tt_probe_read_range(acl, hdr.AclSize, pst);
 }
 
 NTSTATUS_S append_typed_ace(ACL_ *acl, ULONG ace_rev, ULONG ace_flags, DWORD mask, const void *sid, BYTE ace_type,
@@ -709,13 +713,14 @@ static WINAPI NTSTATUS_S tt_RtlCreateVirtualAccountSid(const UNICODE_STRING *nam
     if (!tt_probe_unicode_string(name, uname, &pst)) return (NTSTATUS_S)pst;
     std::vector<BYTE> base;
     if (base_sid && !sid_read_checked(base_sid, base, &pst)) return (NTSTATUS_S)pst;
+    if (!base.empty() && base[1] >= 15) return ST_INVALID_SID_S;
     ULONG need = base.empty() ? (8u + 6u * 4u) : (ULONG)(base.size() + 4u);
     if (!sid || *sid_len < need) { *sid_len = need; return ST_BUFFER_TOO_SMALL; }
     if (!tt_probe_write_range(sid, need, &pst)) return (NTSTATUS_S)pst;
     DWORD h1 = 2166136261u;
     for (char16_t c : uname) h1 = (h1 ^ (DWORD)c) * 16777619u;
     BYTE *b = (BYTE *)sid;
-    if (!base.empty() && base[1] < 15) {
+    if (!base.empty()) {
         memcpy(b, base.data(), base.size());
         b[1]++;
         memcpy(b + base.size(), &h1, 4);

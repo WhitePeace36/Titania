@@ -12941,3 +12941,11 @@ src/ntdll_csr.cpp                    ^test_h10_w1e_core_1440\b
 src/ntdll_ldr.cpp                    ^test_h10_w1e_core_1440\b
 src/hbroker.cpp                      ^test_h10_w1e_core_1440\b
 tests/test_h10_w1e_core_1440.c       ^test_h10_w1e_core_1440\b
+# test_h10_w1f_core_io_1440: Hunt-10 Wave 1F (H10K-6, H10K-7, H10K-8, H10K-9, H10K-10, H10K-14)
+src/iocp.cpp                         ^test_h10_w1f_core_io_1440\b
+src/kernel32_p3_ext.cpp              ^test_h10_w1f_core_io_1440\b
+src/file.cpp                         ^test_h10_w1f_core_io_1440\b
+src/ntdll_ktm_syscalls.cpp           ^test_h10_w1f_core_io_1440\b
+src/ntdll_sysadmin_syscalls.cpp      ^test_h10_w1f_core_io_1440\b
+src/ntdll_sec_syscalls.cpp           ^test_h10_w1f_core_io_1440\b
+tests/test_h10_w1f_core_io_1440.c    ^test_h10_w1f_core_io_1440\b

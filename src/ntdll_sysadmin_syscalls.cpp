@@ -1327,7 +1327,7 @@ struct IoRingObj {
     ULONG flags = 0;
     ULONG sq_entries = 0;
     ULONG cq_entries = 0;
-    HANDLE user_event = nullptr;
+    tt::Ref user_event;
     ULONG reg_files = 0;
     ULONG reg_buffers = 0;
     ~IoRingObj() { pthread_mutex_destroy(&mu); }
@@ -1688,10 +1688,20 @@ static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len,
     bool set_ev = (cls == 3 && info && len >= sizeof(HANDLE));
     if (set_bufs || set_files) memcpy(&uval, info, sizeof(ULONG));
     else if (set_ev) memcpy(&hval, info, sizeof(HANDLE));
+    tt::Ref ev_ref;
+    if (set_ev && hval) {
+        DWORD ev_acc = 0;
+        if (NTSTATUS est = tt_nt_ref_rights(hval, TT_OBJ_EVENT, ev_ref, &ev_acc)) return est;
+        if (!tt_rights_any(ev_acc, 0x0002u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+    }
+    tt::Ref old_ev;
     pthread_mutex_lock(&io->mu);
     if (set_bufs) io->reg_buffers = uval;
     else if (set_files) io->reg_files = uval;
-    else if (set_ev) io->user_event = hval;
+    else if (set_ev) {
+        old_ev = std::move(io->user_event);
+        io->user_event = std::move(ev_ref);
+    }
     pthread_mutex_unlock(&io->mu);
     return ST_OK;
 }
@@ -1709,14 +1719,15 @@ static WINAPI NTSTATUS tt_NtSubmitIoRing(HANDLE h, ULONG flags, ULONG wait_ops, 
     if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
     if (flags & ~1u) return ST_INVALID_PARAMETER;
     auto *io = (IoRingObj *)r->u.custom.data;
+    tt::Ref ev;
     pthread_mutex_lock(&io->mu);
-    HANDLE ev = io->user_event;
-    pthread_mutex_unlock(&io->mu);
-    if (ev) {
-        static void *s_set_ev;
-        using fn_t = WINAPI NTSTATUS (*)(HANDLE, LONG *);
-        if (auto fn = (fn_t)tt_cached_builtin(&s_set_ev, "ntdll", "NtSetEvent")) fn(ev, nullptr);
+    if (io->user_event) {
+        tt_object *raw = io->user_event.get();
+        __atomic_add_fetch(&raw->refs, 1, __ATOMIC_RELAXED);
+        ev = tt::Ref(raw);
     }
+    pthread_mutex_unlock(&io->mu);
+    if (ev) tt_event_set(ev.get());
     return ST_OK;
 }
 
