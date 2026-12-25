@@ -11,8 +11,10 @@
 static std::unordered_map<HDC, tt_page_metrics> dc_ref_print_metrics;
 static std::unordered_map<const gdi_dc *, std::vector<gdi_path>> dc_saved_paths;
 gdi_dc *tt_gdi::win_dc_head = nullptr;
-extern "C" uint32_t tt_gdi_held_dirty = 0;
-extern "C" bool tt_gdi_is_own_dc(HDC h);
+extern "C" {
+uint32_t tt_gdi_held_dirty = 0;
+bool tt_gdi_is_own_dc(HDC h);
+}
 RECT tt_user_monitor_rect(int i);   /* user32.cpp */
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
