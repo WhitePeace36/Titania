@@ -19,6 +19,7 @@
 #include "util/sd_probe.h"
 #include "util/sid.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 
 #include <algorithm>
 #include <deque>
@@ -3893,15 +3894,21 @@ static WINAPI void tt_WilFailureWatcherResume(void *sub)
     pthread_mutex_unlock(&g_wil_lock);
 }
 
+using WilSnap = std::vector<std::pair<void (WINAPI *)(void *, const void *), void *>>;
+static void undo_wil_snap(void *p) { delete static_cast<WilSnap *>(p); }
+
 static WINAPI void tt_WilFailureNotifyWatchers(const void *failureInfo)
 {
     if (!failureInfo) return;
-    std::vector<std::pair<void (WINAPI *)(void *, const void *), void *>> snap;
+    std::unique_ptr<WilSnap> snap(new (std::nothrow) WilSnap());
+    if (!snap) return;
     pthread_mutex_lock(&g_wil_lock);
     for (const auto &kv : g_wil_map)
-        if (!kv.second.suspended && kv.second.cb) snap.push_back({ kv.second.cb, kv.second.ctx });
+        if (!kv.second.suspended && kv.second.cb) snap->push_back({ kv.second.cb, kv.second.ctx });
     pthread_mutex_unlock(&g_wil_lock);
-    for (const auto &w : snap) {
+    if (snap->empty()) return;
+    tt::UnwindUndo undo(snap.get(), undo_wil_snap, true);
+    for (const auto &w : *snap) {
         if (!tt_code_callable((const void *)w.first)) continue;
         tt::AppCall app;
         w.first(w.second, failureInfo);

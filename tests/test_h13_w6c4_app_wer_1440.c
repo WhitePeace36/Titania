@@ -237,6 +237,15 @@ static void WINAPI wil_test_cb(void *ctx, const void *info)
     }
 }
 
+static volatile LONG g_wil_unwind_calls;
+
+static void WINAPI wil_unwind_cb(void *ctx, const void *info)
+{
+    (void)ctx; (void)info;
+    InterlockedIncrement(&g_wil_unwind_calls);
+    RaiseException(0xE0001440u, 0, 0, NULL);
+}
+
 static void test_h13x12_wil(HMODULE kb)
 {
     WilSubscribe_t pSub = (WilSubscribe_t)(void *)GetProcAddress(kb, "WilFailureWatcherSubscribe");
@@ -270,6 +279,29 @@ static void test_h13x12_wil(HMODULE kb)
         pNotify(&tag_info);
         CHECK(g_wil_calls == 2 && g_wil_seh_ok == 2, "resumed watcher failed: calls=%ld seh=%ld", g_wil_calls, g_wil_seh_ok);
         pUnsub(sub);
+    }
+
+    /* Exception unwinding OUT of WilFailureNotifyWatchers (caught outside via VEH + longjmp) */
+    void *sub_unwind = NULL;
+    hr = pSub(wil_unwind_cb, NULL, &sub_unwind);
+    CHECK(hr == S_OK && sub_unwind != NULL, "unwind cb subscribe failed: 0x%08lx", (unsigned long)hr);
+    if (hr == S_OK && sub_unwind) {
+        int unwound = 0;
+        for (int i = 0; i < 8; i++) {
+            g_jmp_tid = GetCurrentThreadId();
+            g_jmp_code = 0xE0001440u;
+            if (setjmp(g_jmp) == 0) {
+                InterlockedExchange(&g_jmp_armed, 1);
+                pNotify(&tag_info);
+                InterlockedExchange(&g_jmp_armed, 0);
+            } else {
+                unwound++;
+            }
+        }
+        CHECK(unwound == 8 && g_wil_unwind_calls == 8,
+              "outer SEH unwind out of WilFailureNotifyWatchers: unwound=%d calls=%ld",
+              unwound, g_wil_unwind_calls);
+        pUnsub(sub_unwind);
     }
 
     /* Subscribed executable stub that is later freed must be skipped safely on notify */
