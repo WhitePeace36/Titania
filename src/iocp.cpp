@@ -23,6 +23,7 @@
  * signaled, so such a worker spun at 100% CPU).
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "nt_internal.h"
 #include "frame_trace.h"
@@ -2589,9 +2590,10 @@ void tt_io_last_close(tt_object *o)
 struct UnwindRef : tt_unwind_entry {
     tt_object *p = nullptr;
     static void drop(void *o) { if (o) tt_object_release((tt_object *)o); }
-    explicit UnwindRef(HANDLE h, int type = 0) : tt_unwind_entry(nullptr, drop) {
+    explicit UnwindRef(HANDLE h, int type = 0, DWORD *rights_out = nullptr) : tt_unwind_entry(nullptr, drop) {
+        if (rights_out) *rights_out = 0;
         tt_nosuspend_enter();
-        p = tt::handle(h, type).release();
+        p = rights_out ? tt_handle_get_ms(h, type, rights_out) : tt::handle(h, type).release();
         if (p && at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e)
             tt_unwind_locks.e[at].obj = p;
         tt_nosuspend_leave();
@@ -3023,7 +3025,8 @@ static bool sio_cancel_on(tt_object *o)
 /* STATUS_INVALID_HANDLE, STATUS_ACCESS_DENIED (no THREAD_TERMINATE), STATUS_NOT_FOUND (nothing synchronous pending), 0 */
 static NTSTATUS cancel_sync(HANDLE th, void *iosb)
 {
-    UnwindRef r(th == (HANDLE)(LONG_PTR)-2 ? nullptr : th, TT_OBJ_THREAD);
+    DWORD rights = 0;
+    UnwindRef r(th == (HANDLE)(LONG_PTR)-2 ? nullptr : th, TT_OBJ_THREAD, &rights);
     tt_thread *t;
     uint64_t serial;
     if (th == (HANDLE)(LONG_PTR)-2) {   /* the caller: never blocked, unless from an APC */
@@ -3031,7 +3034,7 @@ static NTSTATUS cancel_sync(HANDLE th, void *iosb)
         serial = tt_issuer();
     } else {
         if (!r) return (NTSTATUS)0xC0000008;
-        if (!tt_process_access_ok(th, 0x1 /* THREAD_TERMINATE */)) return (NTSTATUS)0xC0000022;
+        if (!tt_rights_any(rights, 0x1 /* THREAD_TERMINATE */)) return (NTSTATUS)0xC0000022;
         t = r->u.thread.t;   /* (NULL: another process's thread; gap: its I/O is not reached) */
         if (t && __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) t = nullptr;
         serial = t ? t->serial : 0;

@@ -13,6 +13,8 @@
 #include "util/apc_due.h"
 #include "util/rwlock.h"
 #include "util/guest_copy.h"
+#include "util/handle_rights.h"
+#include "util/vdso.h"
 #include "util/win_id.h"
 #include <spawn.h>
 #include <sys/random.h>
@@ -296,16 +298,8 @@ static void nostop_init(void)
 {
     ldso_locks_init();
     nostop_publish(true);
-    if (const uint8_t *vb = (const uint8_t *)getauxval(AT_SYSINFO_EHDR)) {
-        const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)vb;
-        const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(vb + eh->e_phoff);
-        for (int i = 0; i < eh->e_phnum; i++)
-            if (ph[i].p_type == PT_LOAD && (ph[i].p_flags & PF_X)) {
-                vdso_lo = (uintptr_t)vb + ph[i].p_vaddr;
-                vdso_hi = vdso_lo + ph[i].p_memsz;
-                break;
-            }
-    }
+    uintptr_t vlen = 0;
+    if (tt_vdso_exec_range(&vdso_lo, &vlen)) vdso_hi = vdso_lo + vlen;
     libc_handle = (dlopen)("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
     libc_syms_init();
 #ifndef __x86_64__
@@ -2311,6 +2305,13 @@ tt_thread *tt_process::thread_from_handle(HANDLE h, tt::Ref &ref)
     ref = tt::handle(h, TT_OBJ_THREAD);
     return ref ? ref->u.thread.t : NULL;
 }
+static tt_thread *thread_from_handle_rights(HANDLE h, tt::Ref &ref, DWORD *rights)
+{
+    *rights = 0;
+    if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
+    ref = tt_ref_rights(h, TT_OBJ_THREAD, rights);
+    return ref ? ref->u.thread.t : NULL;
+}
 bool tt_process::thread_from_handle_ok(HANDLE h) { tt::Ref r; return thread_from_handle(h, r) != NULL; }
 /* The threads that are stopped in their sleep (util/parked_stop.h), all under suspend_lock. (Bug, SCALE-4: every SuspendThread woke
  * its thread and slept until that had answered: 48 waiting threads 1.3 ms, each time a garbage collector ran.) */
@@ -2409,23 +2410,24 @@ DWORD tt_process::resume_thread(tt_thread *t)
 }
 static WINAPI DWORD tt_ResumeThread(HANDLE h)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_THREAD, &rights);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
-    if (!tt_process_access_ok(h, 0x1002 /* THREAD_SUSPEND_RESUME, THREAD_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+    if (!tt_rights_any(rights, 0x1002 /* THREAD_SUSPEND_RESUME, THREAD_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     if (tt_thread_obj_remote(o.get())) return tt_rthread_suspend(o.get(), true);
     return resume_thread(o->u.thread.t);
 }
 WINAPI DWORD tt_SuspendThread(HANDLE h)   /* (ntdll_thread.cpp too) */
 {
-    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
+    tt::Ref href; DWORD rights = 0; tt_thread *t = thread_from_handle_rights(h, href, &rights);
     if (!t) {
         if (href && tt_thread_obj_remote(href.get())) {   /* a child's primary thread, another process's */
-            if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+            if (!tt_rights_any(rights, 0x2 /* THREAD_SUSPEND_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
             return tt_rthread_suspend(href.get(), false);
         }
         tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1;
     }
-    if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+    if (!tt_rights_any(rights, 0x2 /* THREAD_SUSPEND_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     if (t->finished) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     return suspend_thread(t, false);
 }
@@ -2986,13 +2988,10 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
 {
-    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
+    tt::Ref href; DWORD rights = 0; tt_thread *t = thread_from_handle_rights(h, href, &rights);
     const bool remote = !t && href && href->type == TT_OBJ_THREAD && tt_thread_obj_remote(href.get());
     if ((!t && !remote) || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (h != (HANDLE)(LONG_PTR)-2) {
-        DWORD a = tt_handle_access(h);
-        if (a && !(a & 0x40u /* THREAD_QUERY_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    }
+    if (!tt_rights_any(rights, 0x40u /* THREAD_QUERY_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (remote) {   /* bug: ERROR_INVALID_HANDLE for a thread of another process */
         extern bool tt_rthread_boost(tt_object *t, DWORD arg, DWORD *out);
         DWORD v;
@@ -3208,9 +3207,9 @@ extern "C" void __attribute__((noreturn)) tt_restore_context_self32(CONTEXT *ctx
 #endif
 BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt_ymm *ymm)
 {
-    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
+    tt::Ref href; DWORD rights = 0; tt_thread *t = thread_from_handle_rights(h, href, &rights);
     if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
-        if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
+        if (!tt_rights_any(rights, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
         const DWORD xs = c->ContextFlags & TT_CTX_XSTATE;
         tt_ctx_ymm<CONTEXT> a;   /* (c is the program's: only the CONTEXT itself) */
         memcpy(&a.c, c, sizeof a.c);
@@ -3222,7 +3221,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
         return TRUE;
     }
     if (!t || !c) { tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */); return FALSE; }
-    if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
+    if (!tt_rights_any(rights, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022u /* STATUS_ACCESS_DENIED */); return FALSE; }
     /* WOW64 rejects CONTEXT_i386 combined with unsupported/other-arch flags (e.g. 0xFFFFFFFF) */
     if (!TT_64 && (c->ContextFlags & CONTEXT_ARCH) == CONTEXT_ARCH && (c->ContextFlags & ~0xF801007Fu)) {
         tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
@@ -3454,9 +3453,10 @@ static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
 {
     DWORD out = STILL_ACTIVE;
     if (h != (HANDLE)(LONG_PTR)-2) {
-        tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+        DWORD rights = 0;
+        tt::Ref o = tt_ref_rights(h, TT_OBJ_THREAD, &rights);
         if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
-        if (!tt_process_access_ok(h, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
+        if (!tt_rights_any(rights, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
             tt_set_last_nt_error((NTSTATUS)0xC0000022);
             return FALSE;
         }
@@ -3475,9 +3475,10 @@ static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
 static WINAPI DWORD tt_GetThreadId(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-2) return tt_win_id(tt_current()->tid);
-    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_THREAD, &rights);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (!tt_process_access_ok(h, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
+    if (!tt_rights_any(rights, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return 0;
     }
@@ -3496,10 +3497,11 @@ TT_EXPORTS("kernel32", process_suspend_teb, TT_X(NtCurrentTeb))
 #endif
 static WINAPI DWORD tt_GetProcessId(HANDLE h)
 {
-    extern DWORD tt_spawn_pid(HANDLE h);
     if (h == (HANDLE)(LONG_PTR)-1) return tt_win_id(tt_self_pid());
-    DWORD pid = tt_spawn_pid(h);
-    if (pid && !tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_INFORMATION, _LIMITED_ */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_PROCESS, &rights);
+    DWORD pid = o ? (DWORD)o->u.process.pid : 0;
+    if (pid && !tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_INFORMATION, _LIMITED_ */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     if (!pid) tt_set_last_error(ERROR_INVALID_HANDLE);
     return tt_win_id(pid);
 }

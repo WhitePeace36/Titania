@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "nt_io.h"
 #include "util/page_writes.h"
+#include "util/handle_rights.h"
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
@@ -260,14 +261,10 @@ void tt_write_watch_on_protect(void *addr, size_t size)
 
 static NTSTATUS ww_check_process(HANDLE process)
 {
-    if (process == (HANDLE)(LONG_PTR)-1) return 0;
-    LONG_PTR pv = (LONG_PTR)process;
-    if (pv == -2 || pv == -4 || pv == -5 || pv == -6) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
-    tt::Ref r = tt::handle(process, 0);
-    if (!r) return (NTSTATUS)0xC0000008;                               /* STATUS_INVALID_HANDLE */
-    if (r->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;       /* STATUS_OBJECT_TYPE_MISMATCH */
-    if (!tt_process_access_ok(process, 0x0008 /* PROCESS_VM_OPERATION */)) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
-    if (!tt_process_is_self(r.get())) return (NTSTATUS)0xC00000BB;    /* STATUS_NOT_SUPPORTED */
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(process, TT_OBJ_PROCESS, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x0008 /* PROCESS_VM_OPERATION */)) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
+    if (r && !tt_process_is_self(r.get())) return (NTSTATUS)0xC00000BB;    /* STATUS_NOT_SUPPORTED */
     return 0;
 }
 

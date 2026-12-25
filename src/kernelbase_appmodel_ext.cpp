@@ -17,6 +17,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/handle_rights.h"
 #include "util/reg_list.h"
 #include "util/reg_root.h"
 #include "util/sd_probe.h"
@@ -557,12 +558,13 @@ static bool derive_ac_sid_bytes(const std::u16string &moniker, BYTE out[40])
 static bool check_process_handle_kb2(HANDLE h, DWORD want_access, DWORD *err_out)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return true;
-    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_PROCESS, &rights);
     if (!o) {
         if (err_out) *err_out = ERROR_INVALID_HANDLE;
         return false;
     }
-    if (want_access && !tt_process_access_ok(h, want_access)) {
+    if (want_access && !tt_rights_any(rights, want_access)) {
         if (err_out) *err_out = ERROR_ACCESS_DENIED;
         return false;
     }

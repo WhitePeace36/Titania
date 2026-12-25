@@ -142,13 +142,10 @@ bool is_pseudo_handle(HANDLE h, bool include_thread)
 }
 NTSTATUS process_status(HANDLE process)
 {
-    if (process == (HANDLE)(LONG_PTR)-1) return ST_SUCCESS;
-    if (is_pseudo_handle(process, true)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(process, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
-    if (!tt_process_access_ok(process, 0x0008 /* PROCESS_VM_OPERATION */)) return ST_ACCESS_DENIED;
-    return tt_process_is_self(r.get()) ? ST_SUCCESS : ST_NOT_SUPPORTED;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(process, TT_OBJ_PROCESS, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x0008 /* PROCESS_VM_OPERATION */)) return ST_ACCESS_DENIED;
+    return !r || tt_process_is_self(r.get()) ? ST_SUCCESS : ST_NOT_SUPPORTED;
 }
 /* the process NtAllocateVirtualMemory(Ex) names, with PROCESS_VM_OPERATION: *pid 0 for ours (review 145 F4: another
  * process's was STATUS_NOT_SUPPORTED) */
@@ -1573,13 +1570,10 @@ static_assert(offsetof(CFG_CALL_TARGET_LIST_INFO_, FileOffset) == (TT_64 ? 32 : 
 
 static NTSTATUS vm_check_process(HANDLE process, DWORD need_any, bool *self_out)
 {
-    if (process == (HANDLE)(LONG_PTR)-1) { *self_out = true; return ST_SUCCESS; }
-    if (is_pseudo_handle(process, true)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(process, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
-    if (!tt_process_access_ok(process, need_any)) return ST_ACCESS_DENIED;
-    *self_out = tt_process_is_self(r.get());
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(process, TT_OBJ_PROCESS, r, &rights)) return st;
+    if (!tt_rights_any(rights, need_any)) return ST_ACCESS_DENIED;
+    *self_out = !r || tt_process_is_self(r.get());
     return ST_SUCCESS;
 }
 

@@ -10,6 +10,7 @@
 #include "util/pe_res.h"
 #include "util/traced.h"
 #include "util/guest_raise.h"
+#include "util/handle_rights.h"
 #include "util/share_map.h"
 #include <new>
 #include <utility>
@@ -2193,14 +2194,15 @@ static WCHAR *image_of(HANDLE process, DWORD *err, bool native)
     if (process == (HANDLE)(LONG_PTR)-1) {
         pid = tt_self_pid();
     } else {
-        proc_obj = tt::handle(process, TT_OBJ_PROCESS);
+        DWORD rights = 0;
+        proc_obj = tt_ref_rights(process, TT_OBJ_PROCESS, &rights);
         if (!proc_obj) { if (err) *err = ERROR_INVALID_HANDLE; return NULL; }
-        if (!tt_process_access_ok(process, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) {
+        if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) {
             if (err) *err = ERROR_ACCESS_DENIED;
             return NULL;
         }
-        extern bool tt_spawn_ended(HANDLE h);
-        if (tt_spawn_ended(process)) {
+        extern bool tt_spawn_obj_ended(tt_object *o);
+        if (tt_spawn_obj_ended(proc_obj.get())) {
             if (native && proc_obj->u.process.image) return tt_u2w(proc_obj->u.process.image, -1);
             if (err) *err = 31 /* ERROR_GEN_FAILURE */;
             return NULL;

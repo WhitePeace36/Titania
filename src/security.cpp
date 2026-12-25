@@ -12,6 +12,7 @@
 #include "util/as_process.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
+#include "util/handle_rights.h"
 #include "util/sid.h"
 #include "proclist.h"
 #include "util/random.h"
@@ -733,9 +734,10 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
     token *tk = process_token();
     bool owned = false;
     if (p != (HANDLE)(LONG_PTR)-1) {
-        tt::Ref r = tt::handle(p, TT_OBJ_PROCESS);
+        DWORD rights = 0;
+        tt::Ref r = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
         if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION */)) {
+        if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION */)) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
         }
@@ -760,20 +762,15 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
     *t = h;
     return TRUE;
 }
-/* the tt_thread a thread handle names (-2: the calling thread) */
-/* ref keeps the thread while the caller uses it */
-static tt_thread *thread_of(HANDLE th, tt::Ref &ref)
+/* the tt_thread a thread handle names (-2: the calling thread); ref keeps the object (local or remote) and *rights its access */
+static tt_thread *thread_of(HANDLE th, tt::Ref &ref, DWORD *rights = nullptr)
 {
+    if (rights) *rights = 0;
     if (th == (HANDLE)(LONG_PTR)-2) return tt_current();
-    ref = tt::handle(th, TT_OBJ_THREAD);
+    DWORD acc = 0;
+    ref = tt_ref_rights(th, TT_OBJ_THREAD, &acc);
+    if (rights) *rights = acc;
     return ref ? ref->u.thread.t : nullptr;
-}
-/* a child's primary thread (CreateProcess's thread handle; no tt_thread here), else NULL */
-static tt_object *remote_thread(HANDLE th, tt::Ref &ref)
-{
-    if (!th || (intptr_t)th < 0) return nullptr;
-    ref = tt::handle(th, TT_OBJ_THREAD);
-    return ref && !ref->u.thread.t && ref->u.thread.proc ? ref.get() : nullptr;
 }
 /* OpenThreadToken: the thread's impersonation token (the same token object); ERROR_NO_TOKEN when it has none */
 static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *t)
@@ -781,10 +778,11 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
     (void)self;
     if (!t || !tt_mem_writable(t, sizeof *t)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if constexpr (!TT_64) *t = NULL;   /* as OpenProcessToken */
-    tt::Ref href; tt_thread *thr = thread_of(th, href);
-    tt::Ref rref; tt_object *rthr = !thr ? remote_thread(th, rref) : nullptr;
+    tt::Ref href; DWORD rights = 0;
+    tt_thread *thr = thread_of(th, href, &rights);
+    tt_object *rthr = (!thr && href && href->u.thread.proc) ? href.get() : nullptr;
     if (!thr && !rthr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (th != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(th, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
+    if (!tt_rights_any(rights, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -869,10 +867,11 @@ extern DWORD tt_rthread_set_token(tt_object *t, const uint8_t *blob, uint32_t si
 static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
 {
     HANDLE h = th ? *th : (HANDLE)(LONG_PTR)-2;
-    tt::Ref href; tt_thread *thr = thread_of(h, href);
-    tt::Ref rref; tt_object *rthr = !thr ? remote_thread(h, rref) : nullptr;
+    tt::Ref href; DWORD rights = 0;
+    tt_thread *thr = thread_of(h, href, &rights);
+    tt_object *rthr = (!thr && href && href->u.thread.proc) ? href.get() : nullptr;
     if (!thr && !rthr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (h != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(h, 0x0080 /* THREAD_SET_THREAD_TOKEN */)) {
+    if (!tt_rights_any(rights, 0x0080 /* THREAD_SET_THREAD_TOKEN */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -913,9 +912,10 @@ static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t)
 }
 static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
 {
-    tt::Ref href; tt_thread *thr = thread_of(th, href);
+    tt::Ref href; DWORD rights = 0;
+    tt_thread *thr = thread_of(th, href, &rights);
     if (!thr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (th != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(th, 0x0100 /* THREAD_IMPERSONATE */)) {
+    if (!tt_rights_any(rights, 0x0100 /* THREAD_IMPERSONATE */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }

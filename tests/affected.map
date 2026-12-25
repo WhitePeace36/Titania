@@ -12452,3 +12452,31 @@ src/hbroker.cpp                      ^test_h8_w4a_scm_rights_1440\b
 src/xwindow.cpp                      ^test_h8_w4a_scm_rights_1440\b
 src/ntdll_ktm_syscalls.cpp           ^test_h8_w4a_scm_rights_1440\b
 tests/test_h8_w4a_scm_rights_1440.c  ^test_h8_w4a_scm_rights_1440\b
+
+# test_h8_w3a_handle_aba_1440: Hunt-8 Wave 3A (H8U-1 handle-rights ABA unification, H8U-14-P4-SUSPEND vDSO)
+src/util/handle_rights.h             ^test_h8_w3a_handle_aba_1440\b
+src/util/vdso.h                      ^test_h8_w3a_handle_aba_1440\b
+src/d3dkmt.cpp                       ^test_h8_w3a_handle_aba_1440\b
+src/debugapi.cpp                     ^test_h8_w3a_handle_aba_1440\b
+src/iocp.cpp                         ^test_h8_w3a_handle_aba_1440\b
+src/kernel32_ext.cpp                 ^test_h8_w3a_handle_aba_1440\b
+src/kernelbase_appmodel_ext.cpp      ^test_h8_w3a_handle_aba_1440\b
+src/kernelbase_p3_ext.cpp            ^test_h8_w3a_handle_aba_1440\b
+src/kernelbase_win10_sec.cpp         ^test_h8_w3a_handle_aba_1440\b
+src/loader_api.cpp                   ^test_h8_w3a_handle_aba_1440\b
+src/misc.cpp                         ^test_h8_w3a_handle_aba_1440\b
+src/ntdll_sysinfo.cpp                ^test_h8_w3a_handle_aba_1440\b
+src/ntdll_thread.cpp                 ^test_h8_w3a_handle_aba_1440\b
+src/ntdll_vm.cpp                     ^test_h8_w3a_handle_aba_1440\b
+src/ntdll_workerfactory.cpp          ^test_h8_w3a_handle_aba_1440\b
+src/process_suspend.cpp              ^test_h8_w3a_handle_aba_1440\b
+src/process_thread.cpp               ^test_h8_w3a_handle_aba_1440\b
+src/rtl.cpp                          ^test_h8_w3a_handle_aba_1440\b
+src/security.cpp                     ^test_h8_w3a_handle_aba_1440\b
+src/spawn.cpp                        ^test_h8_w3a_handle_aba_1440\b
+src/sync.cpp                         ^test_h8_w3a_handle_aba_1440\b
+src/thread_profiling.cpp             ^test_h8_w3a_handle_aba_1440\b
+src/user32_misc.cpp                  ^test_h8_w3a_handle_aba_1440\b
+src/version.cpp                      ^test_h8_w3a_handle_aba_1440\b
+src/writewatch.cpp                   ^test_h8_w3a_handle_aba_1440\b
+tests/test_h8_w3a_handle_aba_1440.c  ^test_h8_w3a_handle_aba_1440\b

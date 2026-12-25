@@ -51,6 +51,7 @@
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
 #include "util/fd_pass.h"
+#include "util/handle_rights.h"
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
 #include "remote_thread.h"
@@ -1510,10 +1511,11 @@ void dbg_obj_destroy(void *p)
 NTSTATUS dbg_obj_ref(HANDLE h, DWORD need_right, tt::Ref &r, debug_object **out)
 {
     if (dbg_pseudo_handle(h, true)) return DBG_ST_TYPE_MIS;
-    r = tt::handle(h, 0);
+    DWORD rights = 0;
+    r = tt_ref_rights(h, 0, &rights);
     if (!r) return DBG_ST_BAD_HANDLE;
     if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DBG_OBJ_KIND) return DBG_ST_TYPE_MIS;
-    if (need_right && !(tt_handle_access(h) & need_right)) return DBG_ST_ACC_DENIED;
+    if (need_right && !(rights & need_right)) return DBG_ST_ACC_DENIED;
     *out = (debug_object *)r->u.custom.data;
     return DBG_ST_SUCCESS;
 }
@@ -2250,11 +2252,9 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
     if (process == (HANDLE)(LONG_PTR)-1) {
         pid = (DWORD)getpid();
     } else {
-        if (dbg_pseudo_handle(process, false)) return DBG_ST_TYPE_MIS;
-        tt::Ref pr = tt::handle(process, 0);
-        if (!pr) return DBG_ST_BAD_HANDLE;
-        if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
-        if (!tt_process_access_ok(process, 0x0800 /* PROCESS_SUSPEND_RESUME */)) return DBG_ST_ACC_DENIED;
+        tt::Ref pr; DWORD rights = 0;
+        if (NTSTATUS st = tt_nt_ref_rights(process, TT_OBJ_PROCESS, pr, &rights)) return st;
+        if (!tt_rights_any(rights, 0x0800 /* PROCESS_SUSPEND_RESUME */)) return DBG_ST_ACC_DENIED;
         pid = (DWORD)pr->u.process.pid;
     }
     tt::Ref dr;
@@ -2350,11 +2350,9 @@ static WINAPI NTSTATUS tt_NtRemoveProcessDebug(HANDLE process, HANDLE dbg_handle
     if (process == (HANDLE)(LONG_PTR)-1) {
         pid = (DWORD)getpid();
     } else {
-        if (dbg_pseudo_handle(process, false)) return DBG_ST_TYPE_MIS;
-        tt::Ref pr = tt::handle(process, 0);
-        if (!pr) return DBG_ST_BAD_HANDLE;
-        if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
-        if (!tt_process_access_ok(process, 0x0800 /* PROCESS_SUSPEND_RESUME */)) return DBG_ST_ACC_DENIED;
+        tt::Ref pr; DWORD rights = 0;
+        if (NTSTATUS st = tt_nt_ref_rights(process, TT_OBJ_PROCESS, pr, &rights)) return st;
+        if (!tt_rights_any(rights, 0x0800 /* PROCESS_SUSPEND_RESUME */)) return DBG_ST_ACC_DENIED;
         pid = (DWORD)pr->u.process.pid;
     }
     tt::Ref dr;
@@ -2535,11 +2533,9 @@ static WINAPI NTSTATUS tt_DbgUiIssueRemoteBreakin(HANDLE process)
     if (process == (HANDLE)(LONG_PTR)-1) {
         pid = (DWORD)getpid();
     } else {
-        if (dbg_pseudo_handle(process, false)) return DBG_ST_TYPE_MIS;
-        tt::Ref pr = tt::handle(process, 0);
-        if (!pr) return DBG_ST_BAD_HANDLE;
-        if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
-        if (!tt_process_access_ok(process, 0x0002 /* PROCESS_CREATE_THREAD */)) return DBG_ST_ACC_DENIED;
+        tt::Ref pr; DWORD rights = 0;
+        if (NTSTATUS st = tt_nt_ref_rights(process, TT_OBJ_PROCESS, pr, &rights)) return st;
+        if (!tt_rights_any(rights, 0x0002 /* PROCESS_CREATE_THREAD */)) return DBG_ST_ACC_DENIED;
         pid = (DWORD)pr->u.process.pid;
     }
     if (!pid) return DBG_ST_BAD_HANDLE;

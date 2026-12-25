@@ -25,6 +25,7 @@
 #include "util/random.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
+#include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/dos_attrib.h"
 #include "util/sd_tail.h"
@@ -2629,8 +2630,9 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
 [[gnu::noinline]] bool tt_i386_set_self_context(HANDLE h, const CONTEXT *c, NTSTATUS *nt_st_out, const CONTEXT *caller)
 {
     bool is_self = (h == (HANDLE)(LONG_PTR)-2);
+    DWORD rights = 0;
     if (!is_self) {
-        tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
+        tt::Ref r = tt_ref_rights(h, TT_OBJ_THREAD, &rights);
         if (r && r->u.thread.t == tt_current()) is_self = true;
     }
     if (!is_self) return false;
@@ -2640,7 +2642,7 @@ __attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HA
         else tt_set_last_error(ERROR_NOACCESS);
         return true;
     }
-    if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) {
+    if (!tt_rights_any(rights, 0x10 /* THREAD_SET_CONTEXT */)) {
         if (nt_st_out) *nt_st_out = (NTSTATUS)0xC0000022;
         else tt_set_last_error(ERROR_ACCESS_DENIED);
         return true;

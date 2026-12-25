@@ -8,6 +8,7 @@
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
 #include "util/guest_probe.h"
+#include "util/handle_rights.h"
 #include "util/host_clock.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
@@ -1418,8 +1419,9 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
 {
     if (p == (HANDLE)(LONG_PTR)-2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
     if (p == (HANDLE)(LONG_PTR)-1) { tt_set_last_error(1471 /* ERROR_NOT_GUI_PROCESS */); return WAIT_FAILED; }
-    auto o = tt::handle(p, TT_OBJ_PROCESS);
-    if (!o || !tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) {
+    DWORD rights = 0;
+    auto o = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
+    if (!o || !tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     }
@@ -1427,8 +1429,8 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
         tt_set_last_error(1471 /* ERROR_NOT_GUI_PROCESS */);
         return WAIT_FAILED;
     }
-    extern bool tt_spawn_ended(HANDLE h);
-    if (tt_spawn_ended(p)) {
+    extern bool tt_spawn_obj_ended(tt_object *o);
+    if (tt_spawn_obj_ended(o.get())) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     }
@@ -1464,7 +1466,7 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
         if (ifd >= 0) close(ifd);
         if (own_pfd && pfd >= 0) close(pfd);
     };
-    if (target_is_idle(dir, pid, start_time) || tt_spawn_ended(p)) { cleanup(); return 0; }
+    if (target_is_idle(dir, pid, start_time) || tt_spawn_obj_ended(o.get())) { cleanup(); return 0; }
 
     const uint64_t deadline = (ms == INFINITE) ? UINT64_MAX : tt_host_monotonic_100ns() + (uint64_t)ms * 10000ull;
     for (;;) {
@@ -1487,7 +1489,7 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
             char evbuf[512];
             while (tt_read_some_fd(ifd, evbuf, sizeof evbuf) > 0) {}
         }
-        if (target_is_idle(dir, pid, start_time) || tt_spawn_ended(p)) { cleanup(); return 0; }
+        if (target_is_idle(dir, pid, start_time) || tt_spawn_obj_ended(o.get())) { cleanup(); return 0; }
         if (pr == 0) { cleanup(); return WAIT_TIMEOUT; }
     }
 }
@@ -1495,8 +1497,11 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
  * access, and clears the last error on the answer FALSE so callers can tell it from a failure. */
 static WINAPI BOOL tt_IsImmersiveProcess(HANDLE p)
 {
-    if (!process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (p != (HANDLE)(LONG_PTR)-1) {
+        DWORD rights = 0;
+        if (!tt_ref_rights(p, TT_OBJ_PROCESS, &rights)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
     tt_set_last_error(0);
     return FALSE;
 }

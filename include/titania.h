@@ -1744,7 +1744,6 @@ static inline DWORD tt_mic_denied(DWORD policy, DWORD gread, DWORD gwrite, DWORD
     DWORD no = (policy & 1 ? gwrite : 0) | (policy & 2 ? gread : 0) | (policy & 4 ? gexec : 0);
     return no & ~(DWORD)(0x00020000 | 0x00100000);
 }
-static inline bool tt_process_access_ok(HANDLE h, DWORD any_of) { DWORD a = tt_handle_access(h); return !a || (a & any_of); }
 /* The low two bits of a handle value are tag bits the program may set: h, h|1, h|2, h|3 name one handle.
  * Code that keys its own tables by handle value uses this (pseudo handles, negative, have no tags). */
 static inline HANDLE tt_handle_untag(HANDLE h) { return (intptr_t)h < 0 ? h : (HANDLE)((uintptr_t)h & ~(uintptr_t)3); }

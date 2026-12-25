@@ -1233,15 +1233,19 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
 static __thread bool tt_dup_not_closable;
 bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
 {
-    extern DWORD tt_spawn_pid(HANDLE h);
-    extern bool tt_spawn_ended(HANDLE h);
+    extern bool tt_spawn_obj_ended(tt_object *o);
     extern void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying);
     extern __thread bool tt_hb_peer_dead;
     tt_hb_peer_dead = false;
     tt_dup_not_closable = false;
     pid_t me = (pid_t)tt_self_pid();
-    auto pid_of = [me](HANDLE p) -> pid_t { return p == (HANDLE)(LONG_PTR)-1 ? me : (pid_t)tt_spawn_pid(p); };
-    pid_t spid = pid_of(sp), tpid = pid_of(tp);
+    DWORD sp_rights = 0, tp_rights = 0;
+    tt::Ref sp_ref, tp_ref;
+    pid_t spid = 0, tpid = 0;
+    if (sp == (HANDLE)(LONG_PTR)-1) spid = me;
+    else { sp_ref = tt_ref_rights(sp, TT_OBJ_PROCESS, &sp_rights); if (sp_ref) spid = sp_ref->u.process.pid; }
+    if (tp == (HANDLE)(LONG_PTR)-1) tpid = me;
+    else if (tp) { tp_ref = tt_ref_rights(tp, TT_OBJ_PROCESS, &tp_rights); if (tp_ref) tpid = tp_ref->u.process.pid; }
     if (!spid) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     /* a NULL target handle is allowed (Windows, Wine's om.c): the duplicate is made but its value is
      * not returned. In our own process it would be unreachable, so it is not made at all. B1: every
@@ -1251,11 +1255,11 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
     /* S1: source process PROCESS_DUP_HANDLE & rundown protection checked BEFORE any DUPLICATE_CLOSE_SOURCE
      * (Win11 ObDuplicateObject references SourceProcess first; without PROCESS_DUP_HANDLE or on a terminated
      * source process, nothing is closed). */
-    if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) {
+    if (sp_ref && !tt_rights_any(sp_rights, 0x40 /* PROCESS_DUP_HANDLE */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return false;
     }
-    if (sp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(sp)) {
+    if (sp_ref && tt_spawn_obj_ended(sp_ref.get())) {
         tt_spawn_sync_exited(sp, false);
         tt_hb_peer_dead = true;
         tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -1288,7 +1292,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
     /* no target process: only closing, with no target handle (a NULL one: the close-only form). A NULL target
      * process otherwise is ERROR_INVALID_PARAMETER (NtDuplicateObject's STATUS_INVALID_PARAMETER, Win11 26100) */
     if (!tpid && (tp || dst || !close_src)) return fail(tp ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER);
-    if (tpid && tp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(tp, 0x40)) return fail(ERROR_ACCESS_DENIED);
+    if (tpid && tp_ref && !tt_rights_any(tp_rights, 0x40)) return fail(ERROR_ACCESS_DENIED);
     if (tpid && !(opts & 2 /* DUPLICATE_SAME_ACCESS */)) {
         extern bool tt_privilege_enabled(DWORD luid);
         if (access & 0x0CE00000u) return fail(ERROR_ACCESS_DENIED);
@@ -1333,7 +1337,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
                     return false;
                 }
             }
-            if (tp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(tp)) {
+            if (tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
                 if (self_hold) tt_handle_close_if(self, self_hold.get());
                 tt_spawn_sync_exited(tp, false);
                 tt_hb_peer_dead = true;
@@ -1411,7 +1415,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         memcpy(dst, &nh, sizeof nh);
     } else {   /* into another process: through a temporary handle of ours */
-        if (tp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(tp)) {
+        if (tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
             tt_object_release(o);
             tt_spawn_sync_exited(tp, false);
             tt_hb_peer_dead = true;
@@ -1493,18 +1497,22 @@ static WINAPI __attribute__((noinline, cold)) BOOL ms_dup_fail_nt(NTSTATUS st)
 static WINAPI __attribute__((noinline)) BOOL duplicate_handle_slow(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
 {
     /* Validate sp / tp / src (and process rights / rundown) BEFORE probing dst so invalid/denied calls never lift PAGE_GUARD on dst. */
-    extern DWORD tt_spawn_pid(HANDLE h);
-    extern bool tt_spawn_ended(HANDLE h);
+    extern bool tt_spawn_obj_ended(tt_object *o);
     extern void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying);
     pid_t me = (pid_t)tt_self_pid();
-    auto pid_of = [me](HANDLE p) -> pid_t { return p == (HANDLE)(LONG_PTR)-1 ? me : (pid_t)tt_spawn_pid(p); };
-    pid_t spid = pid_of(sp), tpid = pid_of(tp);
+    DWORD sp_rights = 0, tp_rights = 0;
+    tt::Ref sp_ref, tp_ref;
+    pid_t spid = 0, tpid = 0;
+    if (sp == (HANDLE)(LONG_PTR)-1) spid = me;
+    else { sp_ref = tt_ref_rights(sp, TT_OBJ_PROCESS, &sp_rights); if (sp_ref) spid = sp_ref->u.process.pid; }
+    if (tp == (HANDLE)(LONG_PTR)-1) tpid = me;
+    else if (tp) { tp_ref = tt_ref_rights(tp, TT_OBJ_PROCESS, &tp_rights); if (tp_ref) tpid = tp_ref->u.process.pid; }
     if (!spid) { tt_set_last_nt_error((NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */); return FALSE; }
-    if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) {
+    if (sp_ref && !tt_rights_any(sp_rights, 0x40 /* PROCESS_DUP_HANDLE */)) {
         tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
         return FALSE;
     }
-    if (sp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(sp)) {
+    if (sp_ref && tt_spawn_obj_ended(sp_ref.get())) {
         tt_spawn_sync_exited(sp, false);
         tt_set_last_nt_error((NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */);
         return FALSE;
@@ -1521,7 +1529,7 @@ static WINAPI __attribute__((noinline)) BOOL duplicate_handle_slow(HANDLE sp, HA
         tt_set_last_nt_error(tp ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC000000D);
         return FALSE;
     }
-    if (tpid && tp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(tp, 0x40 /* PROCESS_DUP_HANDLE */)) {
+    if (tpid && tp_ref && !tt_rights_any(tp_rights, 0x40 /* PROCESS_DUP_HANDLE */)) {
         if (opts & 1) {
             (void)tt_duplicate_handle_internal(sp, src, tp, NULL, access, inherit, opts);
             set_last_ntstatus(tt_dup_error_status(tt_get_last_error()));
@@ -3642,9 +3650,10 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
 
 static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULONG_PTR arg)
 {
-    tt::Ref o = tt::handle(th, TT_OBJ_THREAD);
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(th, TT_OBJ_THREAD, &rights);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (!tt_process_access_ok(th, 0x10 /* THREAD_SET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+    if (!tt_rights_any(rights, 0x10 /* THREAD_SET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     if (!o->u.thread.t) {   /* another process's thread: only a child's primary thread before it starts (early-bird) */
         extern DWORD tt_spawn_queue_start_apc(tt_object *t, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);
         if (DWORD e = tt_spawn_queue_start_apc(o.get(), (void *)fn, arg, 0, 0, true)) { tt_set_last_error(e); return 0; }

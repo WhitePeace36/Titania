@@ -24,6 +24,7 @@
  *           where the threads run, through their Linux affinity)
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/rwlock.h"
 #include "builtin_image.h"
 #include "proclist.h"
@@ -484,9 +485,9 @@ NTSTATUS firmware_table(void *buf, ULONG len, ULONG *ret)
  * Windows' ObReferenceObjectByHandle(PROCESS_QUERY_LIMITED_INFORMATION); token pseudo handles are a type mismatch */
 NTSTATUS process_handle_nt(HANDLE h)
 {
-    tt::Ref r;
-    if (NTSTATUS st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
-    if (!tt_process_access_ok(h, 0x1400)) return ST_ACCESS_DENIED;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x1400)) return ST_ACCESS_DENIED;
     return ST_SUCCESS;
 }
 /* a process handle of any granted rights (the CPU-set calls check their own rights) */

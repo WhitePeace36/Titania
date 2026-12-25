@@ -10,6 +10,7 @@
 #include "thread_times.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/handle_rights.h"
 
 #include <new>
 #include <stdio.h>
@@ -96,8 +97,9 @@ void prof_sweep()
 /* 0 and the thread's object (none for the pseudo handle: the caller) */
 NTSTATUS prof_thread(HANDLE h, DWORD any_of, tt::Ref &o)
 {
-    if (NTSTATUS st = tt_nt_ref(h, TT_OBJ_THREAD, o)) return st;
-    return o && !tt_process_access_ok(h, any_of) ? ST_ACCESS_DENIED : 0;
+    DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_THREAD, o, &rights)) return st;
+    return o && !tt_rights_any(rights, any_of) ? ST_ACCESS_DENIED : 0;
 }
 
 /* how often t left the processor since its start; before: the answer when it is gone */

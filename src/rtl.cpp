@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "util/crc32.h"
 #include "util/guid.h"
+#include "util/handle_rights.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
 #include "util/time64.h"
@@ -1304,29 +1305,31 @@ static WINAPI BOOL tt_GetComputerNameExA(int type, char *buf, DWORD *n)
     *n = (DWORD)l;
     return TRUE;
 }
-static bool process_handle(HANDLE h)
+static bool process_handle(HANDLE h, tt::Ref &o, DWORD *rights, bool *other)
 {
-    if (h == (HANDLE)(LONG_PTR)-1) return true;
-    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
-    return (bool)o;
+    *rights = 0;
+    if (h == (HANDLE)(LONG_PTR)-1) { *other = false; return true; }
+    o = tt_ref_rights(h, TT_OBJ_PROCESS, rights);
+    if (!o) { *other = false; return false; }
+    *other = !tt_process_is_self(o.get());
+    return true;
 }
 /* Working-set limits: Windows' defaults (200 KiB minimum, 1380 KiB maximum, no hard limits) until the process
  * sets its own; they read back. Linux has no per-process working set to size, and trimming (-1, -1) only moves
  * pages to the standby list on Windows, so nothing observable is left out. Another process's are kept there
  * (proc_page.h; PROCESS_SET_QUOTA to set them, as on Windows); one that does not answer:
  * ERROR_ACCESS_DENIED to set, the defaults. */
-extern DWORD tt_spawn_pid(HANDLE h);
-static bool other_process(HANDLE h) { return h != (HANDLE)(LONG_PTR)-1 && tt_spawn_pid(h) != (DWORD)getpid(); }
 extern LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached);
 static WINAPI BOOL tt_GetProcessWorkingSetSizeEx(HANDLE h, SIZE_T *mn, SIZE_T *mx, DWORD *flags)
 {
     if (!mn || !mx || !flags) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (!process_handle(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    tt::Ref o; DWORD rights = 0; bool other = false;
+    if (!process_handle(h, o, &rights, &other)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint64_t v[2] = { 200 * 1024, 1380 * 1024 }; uint32_t f = 0x2 | 0x8;
     uint8_t d[24] = {};
     bool reached = true;
-    if (!other_process(h)) tt_proc_page_info(tt_proc_page_self(), false, 1, d, ~0u);
+    if (!other) tt_proc_page_info(tt_proc_page_self(), false, 1, d, ~0u);
     else if (tt_process_info_remote(h, false, 1, d, &reached) || !reached) reached = false;
     if (reached) { memcpy(v, d, 16); memcpy(&f, d + 16, 4); }
     /* a 64-bit process's limits beyond what a 32-bit caller can hold: the most it can */
@@ -1335,15 +1338,16 @@ static WINAPI BOOL tt_GetProcessWorkingSetSizeEx(HANDLE h, SIZE_T *mn, SIZE_T *m
 }
 static WINAPI BOOL tt_SetProcessWorkingSetSizeEx(HANDLE h, SIZE_T mn, SIZE_T mx, DWORD flags)
 {
-    if (!process_handle(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!tt_process_access_ok(h, 0x100 /* PROCESS_SET_QUOTA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    tt::Ref o; DWORD rights = 0; bool other = false;
+    if (!process_handle(h, o, &rights, &other)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_rights_any(rights, 0x100 /* PROCESS_SET_QUOTA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     bool trim = mn == (SIZE_T)-1 && mx == (SIZE_T)-1;
     if ((flags & ~0xFu) || (flags & 3) == 3 || (flags & 0xC) == 0xC                /* unknown bits, enable and disable together */
         || (!trim && (mn == (SIZE_T)-1 || mx == (SIZE_T)-1 || mn > mx))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (trim) return TRUE;
     uint8_t d[24] = {}; uint64_t v[2] = { mn, mx }; uint32_t f = flags;
     memcpy(d, v, 16); memcpy(d + 16, &f, 4);
-    if (!other_process(h)) { tt_proc_page_info(tt_proc_page_self(), true, 1, d, ~0u); return TRUE; }
+    if (!other) { tt_proc_page_info(tt_proc_page_self(), true, 1, d, ~0u); return TRUE; }
     bool reached; LONG st = tt_process_info_remote(h, true, 1, d, &reached);
     if (st) { tt_set_last_error(st == (LONG)0xC000000D ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED); return FALSE; }
     return TRUE;

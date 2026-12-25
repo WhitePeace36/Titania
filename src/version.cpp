@@ -11,6 +11,7 @@
 #include "nls.h"
 #include "fingerprint.h"
 #include "util/fd_io.h"
+#include "util/handle_rights.h"
 #include "util/told_version.h"
 #include "util/traced.h"
 #include "util/pe_view.h"
@@ -698,13 +699,26 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD, HANDLE file, void **bloc
     if (!tt_mem_writable(block, sizeof *block) || !tt_mem_writable(length, sizeof *length)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *block = nullptr;
     *length = 0;
-    typedef DWORD (WINAPI *gfp_t)(HANDLE, WCHAR *, DWORD, DWORD);
-    auto gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFinalPathNameByHandleW");
-    WCHAR path[1024];
-    DWORD len = gfp ? gfp(file, path, 1024, 0) : 0;
-    if (!len || len >= 1024 || !tt_process_access_ok(file, 1 /* FILE_READ_DATA */)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return FALSE; }
-    const WCHAR *p = path;
-    if (len > 4 && p[0] == '\\' && p[1] == '\\' && p[2] == '?' && p[3] == '\\') p += 4;   /* \\?\C:\... */
+    DWORD rights = 0;
+    tt::Ref f = tt_ref_rights(file, TT_OBJ_FILE, &rights);
+    if (!f || !tt_rights_any(rights, 1 /* FILE_READ_DATA */) || f->u.file.fd < 0 ||
+        f->u.file.pipe || f->u.file.sock || f->u.file.hid || f->u.file.comm) {
+        tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
+        return FALSE;
+    }
+    char fdlink[48], target[4096];
+    snprintf(fdlink, sizeof fdlink, "/proc/self/fd/%d", f->u.file.fd);
+    ssize_t ln = readlink(fdlink, target, sizeof target - 1);
+    std::string unix_path;
+    if (ln > 0 && target[0] == '/') { target[ln] = 0; unix_path = target; }
+    else { tt::Malloc<char> fp(tt_file_path_dup(f.get())); if (fp) unix_path = fp.get(); }
+    tt::Malloc<char> win_u8(!unix_path.empty() ? tt_unix_to_win(unix_path.c_str()) : nullptr);
+    tt::Malloc<WCHAR> win_w(win_u8 ? tt_u2w(win_u8.get(), -1) : nullptr);
+    if (!win_w || !win_w[0] || tt_wcslen(win_w.get()) >= 1020) {
+        tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
+        return FALSE;
+    }
+    const WCHAR *p = win_w.get();
     const DWORD n = version_info_size(p, nullptr);
     void *b = n ? ((void *(WINAPI *)(UINT, SIZE_T))tt_builtin_lookup("kernel32", "LocalAlloc"))(0, n) : nullptr;
     if (!b || !info_told(p, n, b, nullptr)) {

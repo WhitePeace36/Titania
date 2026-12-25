@@ -15,6 +15,7 @@
 #include "nt_due.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
+#include "util/handle_rights.h"
 #include "util/rwlock.h"
 #include "util/named_object.h"
 #include "xwindow.h"
@@ -2025,8 +2026,9 @@ static void kmt_utf8_to_wbuf(WCHAR *dst, int cap, const char *src)
 static NTSTATUS kmt_validate_process(HANDLE h, bool require_query_info)
 {
     if (!h || h == (HANDLE)(LONG_PTR)-1) return KMT_STATUS_SUCCESS;
-    if (!tt::handle(h, TT_OBJ_PROCESS)) return KMT_STATUS_INVALID_HANDLE;
-    if (require_query_info && !tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */))
+    DWORD rights = 0;
+    if (!tt_ref_rights(h, TT_OBJ_PROCESS, &rights)) return KMT_STATUS_INVALID_HANDLE;
+    if (require_query_info && !tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */))
         return KMT_STATUS_ACCESS_DENIED;
     return KMT_STATUS_SUCCESS;
 }

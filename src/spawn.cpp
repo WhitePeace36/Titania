@@ -119,13 +119,10 @@ static uint64_t parent_start;   /* the creator's (tt_spawn_info->parent_pid's) s
 static NTSTATUS parent_attr_pid(HANDLE parent, DWORD *pid)
 {
     *pid = 0;
-    if (parent == (HANDLE)(LONG_PTR)-1) return 0;
-    if (tt_is_pseudo_handle(parent)) return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
-    tt::Ref r = tt::handle(parent, 0);
-    if (!r) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
-    if (r->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;
-    if (!tt_process_access_ok(parent, 0x0080u /* PROCESS_CREATE_PROCESS */)) return (NTSTATUS)0xC0000022;   /* STATUS_ACCESS_DENIED */
-    if (r->u.process.pid != getpid()) *pid = (DWORD)r->u.process.pid;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(parent, TT_OBJ_PROCESS, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x0080u /* PROCESS_CREATE_PROCESS */)) return (NTSTATUS)0xC0000022;   /* STATUS_ACCESS_DENIED */
+    if (r && r->u.process.pid != getpid()) *pid = (DWORD)r->u.process.pid;
     return 0;
 }
 /* who we report as our parent (InheritedFromUniqueProcessId); trust decisions use tt_spawn_info->parent_pid, the creator */
@@ -4015,9 +4012,10 @@ static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
 {
     if (!code || !tt_mem_writable(code, sizeof *code)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     if (h == (HANDLE)(LONG_PTR)-1) { DWORD st = STILL_ACTIVE_; memcpy(code, &st, sizeof st); return TRUE; }
-    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_PROCESS, &rights);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
-    if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
+    if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && process_pidfd_ready(o.get()))
         process_finish(o.get(), false);
     tt_obj_lock(o.get());
@@ -4033,16 +4031,20 @@ bool tt_process_sd_put(tt_object *o, const std::vector<BYTE> &sd) { sd_place w; 
 bool tt_process_is_self(const tt_object *o) { return o->u.process.pid == (pid_t)tt_self_pid() && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE); }
 /* the exit code is published before the kill, so the monitor reports it; false: not a process handle, or the process has
  * ended (bug: true) or is a host one */
+bool tt_spawn_terminate_obj(tt_object *o, UINT code)
+{
+    if (!o) return false;
+    const bool ended = __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) || pidfd_readable(o->u.process.pidfd, 0);   /* (first: an ended process's pid may be ours by now) */
+    if (!ended && tt_process_is_self(o)) tt_exit_process((int)code);   /* a handle to ourselves */
+    TT_TRACE("TerminateProcess: pid %d refs %d shared %p exited %d\n", (int)o->u.process.pid, o->refs, (void *)o->u.process.shared, (int)o->u.process.exited);
+    if (ended || o->u.process.host) return false;
+    end_process(o, code);
+    return true;
+}
 bool tt_spawn_terminate(HANDLE h, UINT code)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
-    if (!o) return false;
-    const bool ended = __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) || pidfd_readable(o->u.process.pidfd, 0);   /* (first: an ended process's pid may be ours by now) */
-    if (!ended && tt_process_is_self(o.get())) tt_exit_process((int)code);   /* a handle to ourselves */
-    TT_TRACE("TerminateProcess: pid %d refs %d shared %p exited %d\n", (int)o->u.process.pid, o->refs, (void *)o->u.process.shared, (int)o->u.process.exited);
-    if (ended || o->u.process.host) return false;
-    end_process(o.get(), code);
-    return true;
+    return tt_spawn_terminate_obj(o.get(), code);
 }
 /* ntdll (NtQueryInformationProcess): pid, parent, exit status or STILL_ACTIVE of the process whose handle was checked */
 void tt_spawn_query(tt_object *o, DWORD *pid, DWORD *ppid, DWORD *status)
@@ -4057,13 +4059,17 @@ void tt_spawn_query(tt_object *o, DWORD *pid, DWORD *ppid, DWORD *status)
     tt_obj_unlock(o);
 }
 /* the process of handle h has ended (its pidfd readable) */
-bool tt_spawn_ended(HANDLE h)
+bool tt_spawn_obj_ended(tt_object *o)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) return true;
     if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return true;
     if (o->u.process.pidfd < 0) return o->u.process.pid != getpid();   /* (our own object without one, out of descriptors) */
     return pidfd_readable(o->u.process.pidfd, 0);
+}
+bool tt_spawn_ended(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    return tt_spawn_obj_ended(o.get());
 }
 /* Synchronize o->u.process.exited for an already-referenced TT_OBJ_PROCESS when pidfd is readable. */
 void tt_spawn_sync_obj(tt_object *o)
@@ -5233,15 +5239,10 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     tt::Ref jr; job *j; DWORD jrights;
     if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
     if (!tt_rights_all(jrights, JOB_ACCESS_ASSIGN_PROCESS)) return J_ACCESS_DENIED;
-    tt::Ref proc_ref;
+    tt::Ref proc_ref; DWORD prights = 0;
     if (ph != (HANDLE)(LONG_PTR)-1) {
-        if (is_pseudo_handle(ph)) return J_OBJECT_TYPE_MISMATCH;
-        proc_ref = tt::handle(ph, 0);
-        if (!proc_ref) return J_INVALID_HANDLE;
-        if (proc_ref->type != TT_OBJ_PROCESS) return J_OBJECT_TYPE_MISMATCH;
-        if (check_proc_access &&
-            (!tt_process_access_ok(ph, 0x0100 /* PROCESS_SET_QUOTA */) ||
-             !tt_process_access_ok(ph, 0x0001 /* PROCESS_TERMINATE */)))
+        if (NTSTATUS st = tt_nt_ref_rights(ph, TT_OBJ_PROCESS, proc_ref, &prights)) return st;
+        if (check_proc_access && !tt_rights_all(prights, 0x0100 | 0x0001 /* PROCESS_SET_QUOTA | PROCESS_TERMINATE */))
             return J_ACCESS_DENIED;
         tt_spawn_sync_obj(proc_ref.get());
     }
@@ -5277,13 +5278,10 @@ NTSTATUS job_contains(HANDLE ph, HANDLE jh)
         if (NTSTATUS st = job_ref(jh, jr, &j, &jrights)) return st;
         if (!tt_rights_all(jrights, JOB_ACCESS_QUERY)) return J_ACCESS_DENIED;
     }
-    tt::Ref p;
+    tt::Ref p; DWORD prights = 0;
     if (ph != (HANDLE)(LONG_PTR)-1) {
-        if (is_pseudo_handle(ph)) return J_OBJECT_TYPE_MISMATCH;
-        p = tt::handle(ph, 0);
-        if (!p) return J_INVALID_HANDLE;
-        if (p->type != TT_OBJ_PROCESS) return J_OBJECT_TYPE_MISMATCH;
-        if (!tt_process_access_ok(ph, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return J_ACCESS_DENIED;
+        if (NTSTATUS st = tt_nt_ref_rights(ph, TT_OBJ_PROCESS, p, &prights)) return st;
+        if (!tt_rights_any(prights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return J_ACCESS_DENIED;
     }
     if (uint32_t st = 0; j && job_ask(j, JOB_HAS, (uint32_t)(p ? p->u.process.pid : getpid()), &st) && st) return J_PROCESS_IN_JOB;
     tt::ScopedLock l(job_lock);

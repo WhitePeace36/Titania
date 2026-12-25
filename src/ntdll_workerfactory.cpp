@@ -198,11 +198,9 @@ static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desire
     /* Validate WorkerProcessHandle (-1 or TT_OBJ_PROCESS with PROCESS_CREATE_THREAD). */
     DWORD target_pid = (DWORD)getpid();
     if (process_handle != (HANDLE)(LONG_PTR)-1) {
-        if (is_pseudo_handle(process_handle)) return ST_OBJECT_TYPE_MISMATCH;
-        tt::Ref proc_ref = tt::handle(process_handle, 0);
-        if (!proc_ref) return ST_INVALID_HANDLE;
-        if (proc_ref->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
-        if (!tt_process_access_ok(process_handle, 0x0002u /* PROCESS_CREATE_THREAD */))
+        tt::Ref proc_ref; DWORD proc_acc = 0;
+        if (NTSTATUS st = tt_nt_ref_rights(process_handle, TT_OBJ_PROCESS, proc_ref, &proc_acc)) return st;
+        if (!tt_rights_any(proc_acc, 0x0002u /* PROCESS_CREATE_THREAD */))
             return ST_ACCESS_DENIED;
         if (proc_ref->u.process.pid) target_pid = (DWORD)proc_ref->u.process.pid;
     }

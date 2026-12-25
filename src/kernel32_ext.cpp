@@ -1015,15 +1015,18 @@ static inline uint64_t pss_tsc(void)
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
 }
-static DWORD pss_validate_proc(HANDLE hp, DWORD *out_pid, bool *out_self)
+static DWORD pss_validate_proc(HANDLE hp, DWORD *out_pid, bool *out_self, DWORD *out_rights = nullptr, tt::Ref *out_ref = nullptr)
 {
+    if (out_rights) *out_rights = 0;
     if (hp == (HANDLE)(LONG_PTR)-1) { *out_pid = tt_self_pid(); *out_self = true; return ERROR_SUCCESS; }
-    tt::Ref pr = tt::handle(hp, TT_OBJ_PROCESS);
+    DWORD rights = 0;
+    tt::Ref pr = tt_ref_rights(hp, TT_OBJ_PROCESS, &rights);
     if (!pr) return ERROR_INVALID_HANDLE;
-    if (!tt_process_access_ok(hp, 0x0400 /* PROCESS_QUERY_INFORMATION */) &&
-        !tt_process_access_ok(hp, 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */)) return ERROR_ACCESS_DENIED;
+    if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */)) return ERROR_ACCESS_DENIED;
     *out_pid = (DWORD)pr->u.process.pid;
     *out_self = tt_process_is_self(pr.get());
+    if (out_rights) *out_rights = rights;
+    if (out_ref) *out_ref = std::move(pr);
     return ERROR_SUCCESS;
 }
 }   /* namespace */
@@ -1033,8 +1036,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     *out = NULL;
     if (flags & PSS_CAPTURE_RESERVED_MASK_) return ERROR_INVALID_PARAMETER;
-    DWORD pid = 0; bool is_self = false;
-    if (DWORD err = pss_validate_proc(hp, &pid, &is_self)) return err;
+    DWORD pid = 0, proc_rights = 0; bool is_self = false; tt::Ref proc_ref;
+    if (DWORD err = pss_validate_proc(hp, &pid, &is_self, &proc_rights, &proc_ref)) return err;
 
     uint64_t t0 = tt_monotonic_100ns(), c0 = pss_tsc();
     FILETIME_ now = pss_now_ft();
@@ -1115,15 +1118,14 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     if (flags & PSS_CAPTURE_VA_CLONE_) {
         uint64_t vt0 = tt_monotonic_100ns(), vc0 = pss_tsc();
         if (hp != (HANDLE)(LONG_PTR)-1) {
-            extern bool tt_spawn_ended(HANDLE h);
-            if (!tt_process_access_ok(hp, 0x0010 /* PROCESS_VM_READ */) ||
-                !tt_process_access_ok(hp, 0x0040 /* PROCESS_DUP_HANDLE */) ||
-                (!is_self && tt_spawn_ended(hp))) {
+            extern bool tt_spawn_obj_ended(tt_object *o);
+            if (!tt_rights_all(proc_rights, 0x0010 | 0x0040 /* PROCESS_VM_READ | PROCESS_DUP_HANDLE */) ||
+                (!is_self && tt_spawn_obj_ended(proc_ref.get()))) {
                 pss_snapshot_destroy(s);
                 return ERROR_ACCESS_DENIED;
             }
         }
-        DWORD req_access = hp == (HANDLE)(LONG_PTR)-1 ? 0x1F0FFFu /* PROCESS_ALL_ACCESS */ : (tt_handle_access(hp) & 0x1F0FFFu);
+        DWORD req_access = hp == (HANDLE)(LONG_PTR)-1 ? 0x1F0FFFu /* PROCESS_ALL_ACCESS */ : (proc_rights & 0x1F0FFFu);
         if (!req_access) req_access = 0x0410u; /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */
         HANDLE me_h = (HANDLE)(LONG_PTR)-1;
         if (!tt_duplicate_handle_internal(me_h, hp, me_h, &s->va_clone, req_access, FALSE, 0) || !s->va_clone) {
@@ -1696,12 +1698,14 @@ static bool collect_remote_modules_h(HANDLE hp, DWORD pid, std::vector<remote_mo
 
 extern "C" bool tt_k32_enum_remote_modules(HANDLE p, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx, DWORD *err_out)
 {
-    tt::Ref pr = tt::handle(p, TT_OBJ_PROCESS);
+    DWORD rights = 0;
+    tt::Ref pr = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
     if (!pr) {
         if (err_out) *err_out = 0xC000000Bu /* STATUS_INVALID_CID */;
         return false;
     }
-    if (!tt_process_access_ok(p, 0x0400 | 0x0010 /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */)) {
+    if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */) ||
+        !tt_rights_all(rights, 0x0010 /* PROCESS_VM_READ */)) {
         if (err_out) *err_out = ERROR_ACCESS_DENIED;
         return false;
     }
@@ -2883,13 +2887,13 @@ void tt_ws_watch_record_range(void *pc, void *base, size_t pages)
 static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p)
 {
     bool is_self = (p == (HANDLE)(LONG_PTR)-1);
-    tt::Ref pr;
+    tt::Ref pr; DWORD rights = 0;
     if (!is_self) {
-        pr = tt::handle(p, TT_OBJ_PROCESS);
+        pr = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
         if (!pr) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
         is_self = tt_process_is_self(pr.get());
     }
-    if (!tt_process_access_ok(p, 0x200 /* PROCESS_SET_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    if (!tt_rights_any(rights, 0x200 /* PROCESS_SET_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (is_self) __atomic_store_n(&tt_ws_watch_enabled, true, __ATOMIC_RELEASE);
     return TRUE;
 }
@@ -3040,13 +3044,13 @@ static WINAPI BOOL tt_K32EnumPageFilesA(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE
 static WINAPI BOOL tt_K32GetWsChanges(HANDLE p, PSAPI_WS_WATCH_INFORMATION_ *info, DWORD cb)
 {
     bool is_self = (p == (HANDLE)(LONG_PTR)-1);
-    tt::Ref pr;
+    tt::Ref pr; DWORD rights = 0;
     if (!is_self) {
-        pr = tt::handle(p, TT_OBJ_PROCESS);
+        pr = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
         if (!pr) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
         is_self = tt_process_is_self(pr.get());
     }
-    if (!tt_process_access_ok(p, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    if (!tt_rights_any(rights, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (!info || cb < sizeof *info) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     if (!tt_mem_writable(info, cb)) return set_error_ret(ERROR_NOACCESS, FALSE);
     if (!is_self) return set_error_ret(ERROR_NO_MORE_ITEMS, FALSE);
@@ -3080,13 +3084,13 @@ static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_
         return FALSE;
     }
     bool is_self = (p == (HANDLE)(LONG_PTR)-1);
-    tt::Ref pr;
+    tt::Ref pr; DWORD rights = 0;
     if (!is_self) {
-        pr = tt::handle(p, TT_OBJ_PROCESS);
+        pr = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
         if (!pr) { tt_set_last_nt_error((NTSTATUS)0xC0000008u); return FALSE; }
         is_self = tt_process_is_self(pr.get());
     }
-    if (!tt_process_access_ok(p, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    if (!tt_rights_any(rights, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     DWORD buf_sz = *cb;
     if (!info || buf_sz < sizeof *info) { *cb = sizeof *info; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
@@ -4551,10 +4555,18 @@ static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *na
     static void *s_qip;
     if (void *fn = tt_ntdll_hooked(&s_qip, "NtQueryInformationProcess"))
         return is_wow64_proc2_via_nt(fn, p, proc_machine, native_machine);
-    extern int tt_process_is_32bit(HANDLE h);
-    int r = tt_process_is_32bit(p);
-    if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
-    if (!tt_rights_any(tt_handle_access(p), 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
+    extern int tt_process_obj_is_32bit(tt_object *o);
+    int r;
+    if (p == (HANDLE)(LONG_PTR)-1 || !p) {
+        r = TT_64 ? 0 : 1;
+    } else {
+        DWORD rights = 0;
+        tt::Ref o = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
+        if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+        if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
+        r = tt_process_obj_is_32bit(o.get());
+        if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    }
     if (!proc_machine) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
     *proc_machine = r ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0 /* not a WOW64 process */;
     if (native_machine) *native_machine = 0x8664;
@@ -5072,11 +5084,13 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         if (size != sizeof(APP_MEMORY_INFORMATION_)) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return FALSE; }
         pid_t pid = 0;
         if (p != (HANDLE)(LONG_PTR)-1) {
-            tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+            DWORD rights = 0;
+            tt::Ref o = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
             if (!o) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-            if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
+            if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
                 return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
-            if (!tt_process_is_self(o.get())) pid = tt_spawn_ended(p) ? 0x7FFFFFFF : o->u.process.pid;
+            extern bool tt_spawn_obj_ended(tt_object *o);
+            if (!tt_process_is_self(o.get())) pid = tt_spawn_obj_ended(o.get()) ? 0x7FFFFFFF : o->u.process.pid;
         }
         if (!info || !tt_mem_writable(info, sizeof(APP_MEMORY_INFORMATION_))) {
             ULONG_PTR ei[2] = { 1, (ULONG_PTR)info };
@@ -5098,8 +5112,9 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         if (size != 1u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
         if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
         if (p != (HANDLE)(LONG_PTR)-1) {
-            if (!tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-            if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+            DWORD rights = 0;
+            if (!tt_ref_rights(p, TT_OBJ_PROCESS, &rights)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+            if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
         }
         if (!tt_mem_writable(info, size)) return set_error_ret(ERROR_NOACCESS, FALSE);
         *(BYTE *)info = 0;
@@ -5109,8 +5124,9 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
         if (size != 4u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
         if (p != (HANDLE)(LONG_PTR)-1) {
-            if (!tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-            if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+            DWORD rights = 0;
+            if (!tt_ref_rights(p, TT_OBJ_PROCESS, &rights)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+            if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
         }
         if (!tt_mem_writable(info, size)) return set_error_ret(ERROR_NOACCESS, FALSE);
         *(DWORD *)info = 0xFFFFFFFE;   /* PROTECTION_LEVEL_NONE */
@@ -5119,13 +5135,16 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
     if (cls == 9 /* ProcessMachineTypeInfo */) {
         if (size != 8u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
         if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-        if (p != (HANDLE)(LONG_PTR)-1) {
-            if (!tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-            if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
-        }
         /* PROCESS_MACHINE_INFORMATION of the process the handle names (bug: always this runtime's) */
-        extern int tt_process_is_32bit(HANDLE h);
-        int is32 = tt_process_is_32bit(p);
+        extern int tt_process_obj_is_32bit(tt_object *o);
+        int is32 = TT_64 ? 0 : 1;
+        if (p != (HANDLE)(LONG_PTR)-1) {
+            DWORD rights = 0;
+            tt::Ref o = tt_ref_rights(p, TT_OBJ_PROCESS, &rights);
+            if (!o) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+            if (!tt_rights_any(rights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+            is32 = tt_process_obj_is_32bit(o.get());
+        }
         if (is32 < 0) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
         if (!tt_mem_writable(info, size)) return set_error_ret(ERROR_NOACCESS, FALSE);
         USHORT m = is32 ? 0x14C : 0x8664;
@@ -5181,8 +5200,9 @@ static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf
         return TRUE;
     }         /* ProcessMitigationOptionsMask: system-wide, ignores handle */
     if (p != (HANDLE)(LONG_PTR)-1) {
-        if (!tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-        if (!tt_process_access_ok(p, policy == 0 ? 0x400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION; DEP: sweep212 q1440.limited.* */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+        DWORD rights = 0;
+        if (!tt_ref_rights(p, TT_OBJ_PROCESS, &rights)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        if (!tt_rights_any(rights, policy == 0 ? 0x400 : 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION; DEP: sweep212 q1440.limited.* */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     }
     if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* ProcessUserPointerAuthPolicy: ARM64 only */
     if (!tt_mem_writable(buf, len)) return set_error_ret(ERROR_NOACCESS, FALSE);
@@ -5538,7 +5558,8 @@ static WINAPI HANDLE tt_CreateRemoteThread(HANDLE p, void *sa, SIZE_T stack, voi
 static BOOL wow64_context(HANDLE h, void *c, bool set)
 {
 #ifdef __x86_64__
-    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_THREAD, &rights);
     if (!o) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!tt_thread_obj_remote(o.get())) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);   /* ours: no WOW64 threads (before the context: Windows) */
     if (!c) return set_error_ret(ERROR_NOACCESS, FALSE);
@@ -5546,7 +5567,7 @@ static BOOL wow64_context(HANDLE h, void *c, bool set)
     if (!(set ? tt_probe_read_aligned(c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 4, &pst)
               : tt_probe_write_aligned(c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 4, &pst)))
         return set_error_ret(ERROR_NOACCESS, FALSE);
-    if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    if (!tt_rights_any(rights, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     uint8_t local_w32[0x2CC];
     memcpy(local_w32, c, sizeof local_w32);
     if (!tt_rthread_context_machine(o.get(), local_w32, sizeof local_w32, 0x14Cu, set)) return FALSE;

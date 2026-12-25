@@ -66,26 +66,26 @@ NTSTATUS last_status(void)
     default: return ST_INVALID_HANDLE;
     }
 }
-/* the thread object of a handle: INVALID_HANDLE / OBJECT_TYPE_MISMATCH */
-NTSTATUS thread_ref(HANDLE h, tt::Ref &r)
+/* the thread object of a handle: INVALID_HANDLE / OBJECT_TYPE_MISMATCH (r always non-null on success, including -2) */
+NTSTATUS thread_ref(HANDLE h, tt::Ref &r, DWORD *rights = nullptr)
 {
+    if (rights) *rights = 0;
     LONG_PTR v = (LONG_PTR)h;
     if (v == -1 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
-    r = tt::handle(h, 0);
+    DWORD acc = 0;
+    r = tt_ref_rights(h, 0, &acc);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_THREAD) { r = tt::Ref(); return ST_OBJECT_TYPE_MISMATCH; }
+    if (rights) *rights = acc;
     return ST_SUCCESS;
 }
-NTSTATUS process_ref(HANDLE h, tt::Ref &r, bool *is_self)
+NTSTATUS process_ref(HANDLE h, tt::Ref &r, bool *is_self, DWORD *rights = nullptr)
 {
     *is_self = false;
-    if (h == (HANDLE)(LONG_PTR)-1) { *is_self = true; return ST_SUCCESS; }
-    LONG_PTR v = (LONG_PTR)h;
-    if (v == -2 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
-    r = tt::handle(h, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    if (r->type != TT_OBJ_PROCESS) { r = tt::Ref(); return ST_OBJECT_TYPE_MISMATCH; }
-    *is_self = tt_process_is_self(r.get());
+    DWORD acc = 0;
+    if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, r, &acc)) return st;
+    if (rights) *rights = acc;
+    *is_self = !r || tt_process_is_self(r.get());
     return ST_SUCCESS;
 }
 bool is_self_process(HANDLE h)
@@ -481,9 +481,9 @@ static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
 {
     NTSTATUS pst = 0;
     if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
-    tt::Ref r;
-    if (NTSTATUS st = thread_ref(h, r)) return st;
-    if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) {
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = thread_ref(h, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x2 /* THREAD_SUSPEND_RESUME */)) {
         if (__builtin_expect(tt_debug, 0))
             TT_TRACE("NtSuspendThread(h=%p, prev=%p) -> STATUS_ACCESS_DENIED from %p\n",
                      h, prev, tt_sud_unwrap_caller(__builtin_return_address(0)));
@@ -517,9 +517,9 @@ static WINAPI NTSTATUS tt_NtResumeThread(HANDLE h, ULONG *prev)
 {
     NTSTATUS pst = 0;
     if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
-    tt::Ref r;
-    if (NTSTATUS st = thread_ref(h, r)) return st;
-    if (!tt_process_access_ok(h, 0x1002 /* THREAD_SUSPEND_RESUME | THREAD_RESUME */)) return ST_ACCESS_DENIED;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = thread_ref(h, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x1002 /* THREAD_SUSPEND_RESUME | THREAD_RESUME */)) return ST_ACCESS_DENIED;
     API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
     KeepLastError keep;
     DWORD n = rt(h);
@@ -531,9 +531,9 @@ static WINAPI NTSTATUS tt_NtAlertResumeThread(HANDLE h, ULONG *prev)
 {
     NTSTATUS pst = 0;
     if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
-    tt::Ref r;
-    if (NTSTATUS st = thread_ref(h, r)) return st;
-    if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = thread_ref(h, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x2 /* THREAD_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
     if (r->u.thread.t && !r->u.thread.t->finished)
         tt_alert_thread(r->u.thread.t);
     API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
@@ -551,14 +551,14 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     HANDLE zero = NULL;
     memcpy(out, &zero, sizeof zero);   /* Win11 26100 zeroes *out on entry */
     if (flags || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
-    tt::Ref pr; bool self = false;
-    if (NTSTATUS st = process_ref(process, pr, &self)) return st;
-    if (process != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(process, 0x0400 /* PROCESS_QUERY_INFORMATION */))
+    tt::Ref pr; bool self = false; DWORD prights = 0;
+    if (NTSTATUS st = process_ref(process, pr, &self, &prights)) return st;
+    if (!tt_rights_any(prights, 0x0400 /* PROCESS_QUERY_INFORMATION */))
         return ST_ACCESS_DENIED;
     pid_t pid = self ? (pid_t)tt_self_pid() : pr->u.process.pid;
     if (!self) {
-        extern bool tt_spawn_ended(HANDLE h);
-        if (tt_spawn_ended(process)) return ST_NO_MORE_ENTRIES;
+        extern bool tt_spawn_obj_ended(tt_object *o);
+        if (tt_spawn_obj_ended(pr.get())) return ST_NO_MORE_ENTRIES;
     }
 
     bool have_prev = false;
@@ -769,9 +769,9 @@ static NTSTATUS nt_get_context_thread_impl(HANDLE h, void *ctx, bool probe_ctx, 
     } else if (!ctx) {
         return ST_ACCESS_VIOLATION;
     }
-    tt::Ref r;
-    if (NTSTATUS st = thread_ref(h, r)) return st;
-    if (!tt_process_access_ok(h, 0x8 /* THREAD_GET_CONTEXT */)) return ST_ACCESS_DENIED;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = thread_ref(h, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x8 /* THREAD_GET_CONTEXT */)) return ST_ACCESS_DENIED;
     CONTEXT local;
     memcpy(&local, ctx, sizeof local);
     KeepLastError keep;
@@ -794,9 +794,9 @@ static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe
     } else if (!ctx) {
         return ST_ACCESS_VIOLATION;
     }
-    tt::Ref r;
-    if (NTSTATUS st = thread_ref(h, r)) return st;
-    if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = thread_ref(h, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
     tt_ymm y;   /* CONTEXT_XSTATE with AVX in its Mask: the YMM upper halves to load (checked before anything applies) */
     NTSTATUS xst;
     y.state = tt_xstate_ymm_in((const CONTEXT *)ctx, y.h, &xst) != nullptr;
@@ -987,9 +987,9 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, ULONG flags, vo
         return ST_NOT_SUPPORTED;
 #endif
     }
-    tt::Ref r;
-    if (NTSTATUS st = thread_ref(h, r)) return st;
-    if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
+    tt::Ref r; DWORD rights = 0;
+    if (NTSTATUS st = thread_ref(h, r, &rights)) return st;
+    if (!tt_rights_any(rights, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
     tt::Ref res;
     if (reserve) {
         if (tt_is_pseudo_handle(reserve)) return ST_OBJECT_TYPE_MISMATCH;
@@ -1110,9 +1110,10 @@ static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int
         tt_set_last_error(ERROR_NOT_SUPPORTED);
         return FALSE;
 #else
-        tt::Ref o = tt::handle(thread, TT_OBJ_THREAD);
+        DWORD rights = 0;
+        tt::Ref o = tt_ref_rights(thread, TT_OBJ_THREAD, &rights);
         if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if (thread != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(thread, 0x10 /* THREAD_SET_CONTEXT */)) {
+        if (!tt_rights_any(rights, 0x10 /* THREAD_SET_CONTEXT */)) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
         }
@@ -1148,15 +1149,17 @@ static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
         tt_terminate_other_threads((UINT)code);
         return ST_SUCCESS;
     }
-    tt::Ref pr; bool self = false;
-    if (NTSTATUS st = process_ref(h, pr, &self)) return st;
+    tt::Ref pr; bool self = false; DWORD prights = 0;
+    if (NTSTATUS st = process_ref(h, pr, &self, &prights)) return st;
+    if (!tt_rights_any(prights, 0x1 /* PROCESS_TERMINATE */)) return ST_ACCESS_DENIED;
     API(tp, "kernel32", TerminateProcess, BOOL (WINAPI *TerminateProcess_t)(HANDLE, UINT));
     extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
     if (tt_debug && self) tt_trace_exit("NtTerminateProcess", tt_sud_unwrap_caller(__builtin_return_address(0)), h, (unsigned)code);   /* (a raw syscall: the program's code) */
     KeepLastError keep;
     if (tp(h, (UINT)code)) return ST_SUCCESS;
-    extern bool tt_spawn_ended(HANDLE h);
-    return tt_process_access_ok(h, 0x1 /* PROCESS_TERMINATE */) && tt_spawn_ended(h) ? (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */ : last_status();
+    NTSTATUS st = last_status();
+    extern bool tt_spawn_obj_ended(tt_object *o);
+    return st == ST_ACCESS_DENIED && pr && !pr->u.process.host && tt_spawn_obj_ended(pr.get()) ? (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */ : st;
 }
 static WINAPI void tt_RtlExitUserProcess(DWORD code)
 {

@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/handle_rights.h"
 #include "util/pe_view.h"
 #include "util/sd_probe.h"
 #include "fingerprint.h"
@@ -110,12 +111,13 @@ static bool check_process_handle(HANDLE h, DWORD want_access, DWORD *pid_out, DW
         if (pid_out) *pid_out = (DWORD)getpid();
         return true;
     }
-    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_PROCESS, &rights);
     if (!o) {
         if (err_out) *err_out = ERROR_INVALID_HANDLE;
         return false;
     }
-    if (want_access && !tt_process_access_ok(h, want_access)) {
+    if (want_access && !tt_rights_any(rights, want_access)) {
         if (err_out) *err_out = ERROR_ACCESS_DENIED;
         return false;
     }
