@@ -11,6 +11,8 @@
  * (it reaches the program's own handlers, as an unhandled one would).
  */
 #include "ndr_engine.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include <new>
 
@@ -354,7 +356,9 @@ DWORD client_binding(Call &c, Binding &b)
             b.gen = g; b.gen_obj = obj;
             GenBindCall bc = { g->bind, obj, nullptr };
             DWORD code = 0;
-            if (!tt_seh_guard(gen_bind_tramp, &bc, nullptr, nullptr, &code)) { b.gen = nullptr; return code ? code : RPC_S_INVALID_BINDING; }
+            bool ok;
+            { tt::AppCall app; ok = tt_seh_guard(gen_bind_tramp, &bc, nullptr, nullptr, &code); }
+            if (!ok) { b.gen = nullptr; return code ? code : RPC_S_INVALID_BINDING; }
             b.h = bc.out;
             break;
         }
@@ -392,7 +396,9 @@ DWORD client_binding(Call &c, Binding &b)
         if (!g || !g->bind) return RPC_S_INTERNAL_ERROR;
         GenBindCall bc = { g->bind, g->pObj, nullptr };
         DWORD code = 0;
-        if (!tt_seh_guard(gen_bind_tramp, &bc, nullptr, nullptr, &code)) return code ? code : RPC_S_INVALID_BINDING;
+        bool ok;
+        { tt::AppCall app; ok = tt_seh_guard(gen_bind_tramp, &bc, nullptr, nullptr, &code); }
+        if (!ok) return code ? code : RPC_S_INVALID_BINDING;
         b.h = bc.out;
         break;
     }
@@ -483,7 +489,8 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
     if (object) {
         chan = tt_ndr_proxy_channel(*(void **)frame, &iid);
         if (!chan) st = (DWORD)0x80010108;   /* RPC_E_DISCONNECTED */
-        else chan->GetDestCtx(&m.dwDestContext, &m.pvDestContext);
+        else if (!tt_probe_com_slots(chan, { 3, 4, 5, 6 })) { tt::com_release_safe(chan); chan = nullptr; st = (DWORD)E_INVALIDARG; }
+        else { tt::AppCall app; chan->GetDestCtx(&m.dwDestContext, &m.pvDestContext); }
     } else st = client_binding(c, b);
     c.binding = b.h;
     m.SavedHandle = b.h;
@@ -514,7 +521,8 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
         } else if (object) {
             c.msg.BufferLength = (unsigned)len;
             c.msg.ProcNum = pr.procnum;
-            HRESULT hr = chan->GetBuffer(&c.msg, *iid);
+            HRESULT hr;
+            { tt::AppCall app; hr = chan->GetBuffer(&c.msg, *iid); }
             if (hr < 0) st = (DWORD)hr;
             buf = (uint8_t *)c.msg.Buffer;
         } else {
@@ -541,7 +549,8 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
         sent = true;
         if (object) {
             ULONG status = 0;
-            HRESULT hr = chan->SendReceive(&c.msg, &status);
+            HRESULT hr;
+            { tt::AppCall app; hr = chan->SendReceive(&c.msg, &status); }
             if (hr < 0) { st = status ? status : (DWORD)hr; res.fault = status != 0; sent = false; }
         } else {
             DWORD fault = 0;
@@ -551,7 +560,7 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
             if (st) sent = false;
         }
     } else if (buf) {
-        if (object) chan->FreeBuffer(&c.msg); else tt_heap_free(buf);
+        if (object) { tt::AppCall app; chan->FreeBuffer(&c.msg); } else tt_heap_free(buf);
     }
     if (sent) {
         Eng e(&m, M_UNMARSHAL);
@@ -580,22 +589,26 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
         e.finish_checks();
         st = e.err;
         if (st) e.rollback();   /* what the reply produced goes; the caller's own pointers come back (review 153 H2) */
-        if (object) chan->FreeBuffer(&c.msg); else rpc_free_buf(c.msg.Buffer);
+        if (object) { tt::AppCall app; chan->FreeBuffer(&c.msg); } else rpc_free_buf(c.msg.Buffer);
     }
     if (st) clear_outs(c);
     if (b.gen && b.gen->unbind) {
         GenUnbindCall uc = { b.gen->unbind, b.gen_obj, b.h };
         DWORD code = 0;
-        if (!tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code) && !st) st = code ? code : RPC_S_CALL_FAILED;
+        bool ok;
+        { tt::AppCall app; ok = tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code); }
+        if (!ok && !st) st = code ? code : RPC_S_CALL_FAILED;
     } else if (pr.handle_type == FC_BIND_GENERIC && b.h) {
         const GENERIC_BINDING_INFO_ *g = (const GENERIC_BINDING_INFO_ *)desc->implicit_handle;
         if (g && g->unbind) {
             GenUnbindCall uc = { g->unbind, g->pObj, b.h };
             DWORD code = 0;
-            if (!tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code) && !st) st = code ? code : RPC_S_CALL_FAILED;
+            bool ok;
+            { tt::AppCall app; ok = tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code); }
+            if (!ok && !st) st = code ? code : RPC_S_CALL_FAILED;
         }
     }
-    if (chan) chan->Release();
+    tt::com_release_safe(chan);
     res.status = st;
     if (!st) res.ret = retslot;
     if (st && !object && (pr.oi_flags & OI_COMM_FAULT) && desc->CommFaultOffsets) {
@@ -603,7 +616,11 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
         const COMM_FAULT_OFFSETS_ &o = desc->CommFaultOffsets[pr.procnum];
         short where = res.fault ? o.FaultOffset : o.CommOffset;
         if (where == -2) { res.ret = st; res.status = 0; }
-        else if (where >= 0) { DWORD *ps = *(DWORD **)(frame + where); if (ps) *ps = st; res.status = 0; }
+        else if (where >= 0) {
+            DWORD *ps = *(DWORD **)(frame + where);
+            if (!ps) { res.status = 0; }
+            else if (tt_mem_writable(ps, sizeof(DWORD))) { *ps = st; res.status = 0; }
+        }
     }
     delete cp;
     return res;
@@ -655,7 +672,11 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
     m.CorrDespIncrement = corr_increment(pr);
     m.dwDestContext = 2;   /* MSHCTX_DIFFERENTMACHINE without a channel */
     m.pRpcChannelBuffer = chan;
-    if (chan) chan->GetDestCtx(&m.dwDestContext, &m.pvDestContext);
+    if (chan) {
+        if (!tt_probe_com_slots(chan, { 3, 6 })) { tt_heap_free(c.frame); delete cp; return (DWORD)E_INVALIDARG; }
+        tt::AppCall app;
+        chan->GetDestCtx(&m.dwDestContext, &m.pvDestContext);
+    }
     DWORD st = 0;
     bool unmarshal_failed = false;
     if ((uintptr_t)msg->Buffer & 7) st = RPC_S_INTERNAL_ERROR;
@@ -688,7 +709,9 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
         if (TT_64 && nslots < 4) nslots = 4;
         struct InvokeArg { void *fn; uint8_t *frame; unsigned nslots; uint64_t ret; } ia = { fn, c.frame, nslots, 0 };
         DWORD code = 0;
-        if (tt_seh_guard([](void *arg) { InvokeArg *a = (InvokeArg *)arg; a->ret = tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &ia, nullptr, nullptr, &code))
+        bool ok;
+        { tt::AppCall app; ok = tt_seh_guard([](void *arg) { InvokeArg *a = (InvokeArg *)arg; a->ret = tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &ia, nullptr, nullptr, &code); }
+        if (ok)
             ret = ia.ret;
         else
             st = code ? code : RPC_S_CALL_FAILED;
@@ -710,7 +733,8 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
                 st = RPC_S_OUT_OF_MEMORY;
             } else if (chan) {
                 msg->BufferLength = (unsigned)len;
-                HRESULT hr = chan->GetBuffer(msg, *iid);
+                HRESULT hr;
+                { tt::AppCall app; hr = chan->GetBuffer(msg, *iid); }
                 if (hr < 0) st = (DWORD)hr;
                 buf = (uint8_t *)msg->Buffer;
             } else {
@@ -780,13 +804,17 @@ void async_unbind(AsyncNdrState *st_obj, DWORD *st)
     if (b.gen && b.gen->unbind) {
         GenUnbindCall uc = { b.gen->unbind, b.gen_obj, b.h };
         DWORD code = 0;
-        if (!tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code) && !*st) *st = code ? code : RPC_S_CALL_FAILED;
+        bool ok;
+        { tt::AppCall app; ok = tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code); }
+        if (!ok && !*st) *st = code ? code : RPC_S_CALL_FAILED;
     } else if (c.pr.handle_type == FC_BIND_GENERIC && b.h) {
         const GENERIC_BINDING_INFO_ *g = (const GENERIC_BINDING_INFO_ *)c.desc.implicit_handle;
         if (g && g->unbind) {
             GenUnbindCall uc = { g->unbind, g->pObj, b.h };
             DWORD code = 0;
-            if (!tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code) && !*st) *st = code ? code : RPC_S_CALL_FAILED;
+            bool ok;
+            { tt::AppCall app; ok = tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code); }
+            if (!ok && !*st) *st = code ? code : RPC_S_CALL_FAILED;
         }
     }
 }

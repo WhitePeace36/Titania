@@ -12,6 +12,7 @@
 #include "oleauto.h"
 #include "istream.h"
 #include "ndr.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
@@ -227,7 +228,7 @@ extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserMarshal(ULONG *flag
 static void wdtp_unmarshal_w(ULONG *flags, Wire &w, tt::IUnknown **unk, const GUID &iid)
 {
     (void)flags;
-    if (!unk) { w.fail(RPC_X_NULL_REF_POINTER); return; }
+    if (!unk || !tt_mem_writable(unk, sizeof(*unk))) { w.fail(RPC_X_NULL_REF_POINTER); return; }
     if (!w.align(3)) return;
     DWORD size = 0, size2 = 0;
     if (!w.get(size) || !w.get(size2)) return;
@@ -245,7 +246,7 @@ static void wdtp_unmarshal_w(ULONG *flags, Wire &w, tt::IUnknown **unk, const GU
     w.p += size;
     if (hr < 0) { w.fail((DWORD)hr); return; }
     *unk = got;
-    if (old) old->Release();
+    tt::com_release_safe(old);
 }
 extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserUnmarshal(ULONG *flags, unsigned char *buf, tt::IUnknown **unk, const GUID *iid)
 {
@@ -255,7 +256,7 @@ extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserUnmarshal(ULONG *fl
     if (w.err) raise(w.err);
     return w.p;
 }
-extern "C" WINAPI void tt_WdtpInterfacePointer_UserFree(tt::IUnknown *unk) { if (unk) unk->Release(); }
+extern "C" WINAPI void tt_WdtpInterfacePointer_UserFree(tt::IUnknown *unk) { tt::com_release_safe(unk); }
 
 /* ================================================================== BSTR */
 
@@ -455,10 +456,15 @@ static void iface_marshal_w(ULONG *flags, WireWrite &ww, const GUID &iid, tt::IU
 }
 static void iface_unmarshal_w(ULONG *flags, Wire &w, const GUID &iid, tt::IUnknown **unk)
 {
-    if (!unk) { w.fail(RPC_X_NULL_REF_POINTER); return; }
+    if (!unk || !tt_mem_writable(unk, sizeof(*unk))) { w.fail(RPC_X_NULL_REF_POINTER); return; }
     DWORD id = 0;
     if (!w.get(id)) return;
-    if (!id) { if (*unk) (*unk)->Release(); *unk = nullptr; return; }
+    if (!id) {
+        tt::IUnknown *old = *unk;
+        *unk = nullptr;
+        tt::com_release_safe(old);
+        return;
+    }
     wdtp_unmarshal_w(flags, w, unk, iid);
 }
 
@@ -1010,7 +1016,13 @@ static void variant_free_d(ULONG *flags, VARIANT *v, int depth)
     else switch (vt) {
     case VT_BSTR | VT_BYREF: tt_BSTR_UserFree(flags, (BSTR *)ref); break;
     case VT_VARIANT | VT_BYREF: variant_free_d(flags, (VARIANT *)ref, depth + 1); break;
-    case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF: if (*(tt::IUnknown **)ref) (*(tt::IUnknown **)ref)->Release(); break;
+    case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF: {
+        tt::IUnknown *old = *(tt::IUnknown **)ref;
+        *(tt::IUnknown **)ref = nullptr;
+        tt_heap_free(ref);
+        tt::com_release_safe(old);
+        return;
+    }
     }
     tt_heap_free(ref);
 }

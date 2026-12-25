@@ -13717,3 +13717,12 @@ src/coremessaging.cpp                ^test_h13_w10a1_ses_mf_1440\b
 src/mfwriter.cpp                     ^test_h13_w10a1_ses_mf_1440\b
 src/mfsinks.cpp                      ^test_h13_w10a1_ses_mf_1440\b
 tests/test_h13_w10a1_ses_mf_1440.c   ^test_h13_w10a1_ses_mf_1440\b
+
+# test_h13_w11b1_ws_ndr_1440: Hunt-13 Wave 11B-1 (H13V-1/2/3/10/11/17)
+src/webservices.cpp                  ^test_h13_w11b1_ws_ndr_1440\b
+src/websocket.cpp                    ^test_h13_w11b1_ws_ndr_1440\b
+src/ndr.cpp                          ^test_h13_w11b1_ws_ndr_1440\b
+src/ndr_call.cpp                     ^test_h13_w11b1_ws_ndr_1440\b
+src/usrmarshal.cpp                   ^test_h13_w11b1_ws_ndr_1440\b
+src/jsproxy.cpp                      ^test_h13_w11b1_ws_ndr_1440\b
+tests/test_h13_w11b1_ws_ndr_1440.c   ^test_h13_w11b1_ws_ndr_1440\b

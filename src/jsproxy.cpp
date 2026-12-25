@@ -11,7 +11,9 @@
  * output proxy strings via GlobalAlloc(GPTR, ...) per MSDN.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/proxy_list.h"
+#include "util/read_once.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cmath>
@@ -1283,17 +1285,25 @@ BOOL init_autoproxy_impl(DWORD version, char *tmpfile, char *mime, void *callbac
     (void)version; (void)mime; (void)callbacks;
     std::string script;
     if (buf) {
-        if (!tt_mem_readable(buf, sizeof *buf) || buf->dwStructSize != sizeof *buf) {
+        if (!tt_mem_readable(buf, sizeof *buf)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!buf->lpszScriptBuffer || buf->dwScriptBufferSize == 0 || buf->dwScriptBufferSize > MAX_PAC_SIZE ||
-            !tt_mem_readable(buf->lpszScriptBuffer, buf->dwScriptBufferSize)) {
+        AutoProxyScriptBuffer snap{};
+        tt_read_once(snap, buf);
+        if (snap.dwStructSize != sizeof snap ||
+            !snap.lpszScriptBuffer || snap.dwScriptBufferSize == 0 || snap.dwScriptBufferSize > MAX_PAC_SIZE ||
+            !tt_mem_readable(snap.lpszScriptBuffer, snap.dwScriptBufferSize)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        size_t n = strnlen(buf->lpszScriptBuffer, buf->dwScriptBufferSize);
-        script.assign(buf->lpszScriptBuffer, n);
+        script.resize(snap.dwScriptBufferSize);
+        if (!tt_peek_copy(script.data(), snap.lpszScriptBuffer, snap.dwScriptBufferSize)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (const void *nul = memchr(script.data(), '\0', script.size()))
+            script.resize((size_t)((const char *)nul - script.data()));
     } else if (tmpfile) {
         if (!read_pac_file(tmpfile, script)) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);

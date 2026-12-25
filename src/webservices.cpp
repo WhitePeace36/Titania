@@ -5,6 +5,7 @@
  */
 #include "webservices_internal.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include <algorithm>
@@ -59,9 +60,8 @@ WS_XML_STRING make_xml_string_view(const std::string &s) {
 void invoke_async_callback(const WS_ASYNC_CONTEXT *ctx, HRESULT hr, WS_CALLBACK_MODEL model) {
     if (!ctx) return;
     WS_ASYNC_CONTEXT copy{};
-    if (!probe_read_t(ctx)) return;
-    copy = *ctx;
-    if (copy.callback) {
+    if (!ws_take(ctx, &copy)) return;
+    if (copy.callback && tt_code_callable((const void *)copy.callback)) {
         tt::AppCall app;
         copy.callback(hr, model, copy.callbackState);
     }
@@ -247,38 +247,91 @@ const WS_XML_STRING *lookup_static_dict_by_id(ULONG id) {
  * Heap Management
  * ========================================================================= */
 
+struct WsObjEntry {
+    uint32_t magic;
+    uint32_t refs;
+    bool dying;
+};
 static pthread_mutex_t g_ws_obj_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<const void *, uint32_t> g_ws_objs;
+static std::unordered_map<const void *, WsObjEntry> g_ws_objs;
 
 void ws_obj_register(void *ptr, uint32_t magic) {
     if (!ptr) return;
     tt::ScopedLock l(g_ws_obj_lock);
-    g_ws_objs[ptr] = magic;
+    g_ws_objs[ptr] = { magic, 1u, false };
 }
 
 bool ws_obj_valid(const void *ptr, uint32_t magic) {
     if (!ptr) return false;
     tt::ScopedLock l(g_ws_obj_lock);
     auto it = g_ws_objs.find(ptr);
-    return it != g_ws_objs.end() && it->second == magic;
+    return it != g_ws_objs.end() && !it->second.dying && it->second.magic == magic;
 }
 
 bool ws_obj_unregister(void *ptr, uint32_t magic) {
     if (!ptr) return false;
     tt::ScopedLock l(g_ws_obj_lock);
     auto it = g_ws_objs.find(ptr);
-    if (it == g_ws_objs.end() || it->second != magic) return false;
+    if (it == g_ws_objs.end() || it->second.dying || it->second.magic != magic) return false;
     g_ws_objs.erase(it);
     return true;
 }
 
-static bool valid_heap(const WS_HEAP *h) {
-    return ws_obj_valid(h, MAGIC_HEAP);
+static void destroy_heap(WS_HEAP *heap);
+static void destroy_error(WS_ERROR *error);
+
+static bool ws_obj_acquire(const void *ptr, uint32_t magic) {
+    if (!ptr) return false;
+    tt::ScopedLock l(g_ws_obj_lock);
+    auto it = g_ws_objs.find(ptr);
+    if (it == g_ws_objs.end() || it->second.dying || it->second.magic != magic) return false;
+    it->second.refs++;
+    return true;
 }
 
-static bool valid_error(const WS_ERROR *e) {
-    return ws_obj_valid(e, MAGIC_ERROR);
+static bool ws_obj_release(const void *ptr, uint32_t magic) {
+    if (!ptr) return false;
+    tt::ScopedLock l(g_ws_obj_lock);
+    auto it = g_ws_objs.find(ptr);
+    if (it == g_ws_objs.end() || it->second.magic != magic) return false;
+    if (--it->second.refs == 0) {
+        g_ws_objs.erase(it);
+        return true;
+    }
+    return false;
 }
+
+static bool ws_obj_begin_free(const void *ptr, uint32_t magic, bool *destroyNow) {
+    *destroyNow = false;
+    if (!ptr) return false;
+    tt::ScopedLock l(g_ws_obj_lock);
+    auto it = g_ws_objs.find(ptr);
+    if (it == g_ws_objs.end() || it->second.dying || it->second.magic != magic) return false;
+    it->second.dying = true;
+    if (--it->second.refs == 0) {
+        g_ws_objs.erase(it);
+        *destroyNow = true;
+    }
+    return true;
+}
+
+struct HeapRef {
+    WS_HEAP *h = nullptr;
+    explicit HeapRef(WS_HEAP *p) : h(ws_obj_acquire(p, MAGIC_HEAP) ? p : nullptr) {}
+    ~HeapRef() { if (h && ws_obj_release(h, MAGIC_HEAP)) destroy_heap(h); }
+    explicit operator bool() const { return h != nullptr; }
+    HeapRef(const HeapRef &) = delete;
+    HeapRef &operator=(const HeapRef &) = delete;
+};
+
+struct ErrorRef {
+    WS_ERROR *e = nullptr;
+    explicit ErrorRef(WS_ERROR *p) : e(ws_obj_acquire(p, MAGIC_ERROR) ? p : nullptr) {}
+    ~ErrorRef() { if (e && ws_obj_release(e, MAGIC_ERROR)) destroy_error(e); }
+    explicit operator bool() const { return e != nullptr; }
+    ErrorRef(const ErrorRef &) = delete;
+    ErrorRef &operator=(const ErrorRef &) = delete;
+};
 
 static SIZE_T align_up_8(SIZE_T sz) {
     if (sz == 0) return 8;
@@ -288,7 +341,8 @@ static SIZE_T align_up_8(SIZE_T sz) {
 }
 
 void *heap_alloc(WS_HEAP *heap, SIZE_T size) {
-    if (!valid_heap(heap)) return nullptr;
+    HeapRef href(heap);
+    if (!href) return nullptr;
     pthread_mutex_lock(&heap->lock);
     if (size == 0) {
         /* Zero-size allocations return an aligned per-heap sentinel without consuming host RAM */
@@ -423,8 +477,7 @@ static void heap_clear_locked(WS_HEAP *h) {
     h->actualSize = 0;
 }
 
-void WINAPI WsFreeHeap(WS_HEAP *heap) {
-    if (!ws_obj_unregister(heap, MAGIC_HEAP)) return;
+static void destroy_heap(WS_HEAP *heap) {
     pthread_mutex_lock(&heap->lock);
     heap_clear_locked(heap);
     heap->magic = 0;
@@ -433,8 +486,16 @@ void WINAPI WsFreeHeap(WS_HEAP *heap) {
     delete heap;
 }
 
+void WINAPI WsFreeHeap(WS_HEAP *heap) {
+    bool destroyNow = false;
+    if (!ws_obj_begin_free(heap, MAGIC_HEAP, &destroyNow)) return;
+    if (destroyNow) destroy_heap(heap);
+}
+
 HRESULT WINAPI WsResetHeap(WS_HEAP *heap, WS_ERROR *error) {
-    if (!valid_heap(heap)) return E_INVALIDARG;
+    if (!heap) return E_INVALIDARG;
+    HeapRef href(heap);
+    if (!href) return E_INVALIDARG;
     pthread_mutex_lock(&heap->lock);
     for (WS_XML_BUFFER *b : heap->ownedBuffers) {
         xmlbuf_destroy_internal(b);
@@ -470,8 +531,10 @@ HRESULT WINAPI WsResetHeap(WS_HEAP *heap, WS_ERROR *error) {
 
 HRESULT WINAPI WsGetHeapProperty(WS_HEAP *heap, WS_HEAP_PROPERTY_ID id, void *value,
                                  ULONG valueSize, WS_ERROR *error) {
-    if (!valid_heap(heap) || !value || valueSize != sizeof(SIZE_T) || !probe_write(value, valueSize))
+    if (!heap || !value || valueSize != sizeof(SIZE_T) || !probe_write(value, valueSize))
         return E_INVALIDARG;
+    HeapRef href(heap);
+    if (!href) return E_INVALIDARG;
     pthread_mutex_lock(&heap->lock);
     SIZE_T v = 0;
     HRESULT hr = S_OK;
@@ -483,16 +546,16 @@ HRESULT WINAPI WsGetHeapProperty(WS_HEAP *heap, WS_HEAP_PROPERTY_ID id, void *va
         default: hr = E_INVALIDARG; break;
     }
     pthread_mutex_unlock(&heap->lock);
-    if (SUCCEEDED(hr)) memcpy(value, &v, sizeof(SIZE_T));
+    if (SUCCEEDED(hr) && !tt_poke_copy(value, &v, sizeof(SIZE_T))) return E_INVALIDARG;
     return hr;
 }
 
 HRESULT WINAPI WsAlloc(WS_HEAP *heap, SIZE_T size, void **ptr, WS_ERROR *error) {
-    if (!valid_heap(heap) || !probe_write_t(ptr)) return E_INVALIDARG;
+    HeapRef href(heap);
+    if (!href || !probe_write_t(ptr)) return E_INVALIDARG;
     void *p = heap_alloc(heap, size);
     if (!p) return WS_E_QUOTA_EXCEEDED;
-    *ptr = p;
-    return S_OK;
+    return tt_poke_copy(ptr, &p, sizeof(p)) ? S_OK : E_INVALIDARG;
 }
 
 /* =========================================================================
@@ -500,7 +563,8 @@ HRESULT WINAPI WsAlloc(WS_HEAP *heap, SIZE_T size, void **ptr, WS_ERROR *error) 
  * ========================================================================= */
 
 void error_set_string_utf8(WS_ERROR *error, const char *msg) {
-    if (!valid_error(error) || !msg) return;
+    ErrorRef eref(error);
+    if (!eref || !msg) return;
     std::u16string u16 = utf8_to_utf16(msg, strlen(msg));
     pthread_mutex_lock(&error->lock);
     error->strings.push_back(std::move(u16));
@@ -508,7 +572,8 @@ void error_set_string_utf8(WS_ERROR *error, const char *msg) {
 }
 
 void error_set_code(WS_ERROR *error, HRESULT hr) {
-    if (!valid_error(error)) return;
+    ErrorRef eref(error);
+    if (!eref) return;
     pthread_mutex_lock(&error->lock);
     if (error->originalErrorCode == S_OK)
         error->originalErrorCode = hr;
@@ -534,8 +599,7 @@ static bool ensure_fault_heap_locked(WS_ERROR *e) {
 }
 
 static bool snap_ws_string(const WS_STRING *s, WS_STRING &out) {
-    if (!probe_read_t(s)) return false;
-    memcpy(&out, s, sizeof out);
+    if (!ws_take(s, &out)) return false;
     if (out.length == 0) return true;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)out.length, sizeof(WCHAR), &bytes)) return false;
@@ -543,8 +607,7 @@ static bool snap_ws_string(const WS_STRING *s, WS_STRING &out) {
 }
 
 static bool snap_xml_string(const WS_XML_STRING *s, WS_XML_STRING &out) {
-    if (!probe_read_t(s)) return false;
-    memcpy(&out, s, sizeof out);
+    if (!ws_take(s, &out)) return false;
     if (out.length == 0) return true;
     return probe_read(out.bytes, out.length);
 }
@@ -552,9 +615,8 @@ static bool snap_xml_string(const WS_XML_STRING *s, WS_XML_STRING &out) {
 static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_FAULT_CODE **dst, int depth = 0) {
     if (!src) { *dst = nullptr; return S_OK; }
     if (depth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
-    if (!probe_read_t(src)) return E_INVALIDARG;
     WS_FAULT_CODE snap{};
-    memcpy(&snap, src, sizeof snap);
+    if (!ws_take(src, &snap)) return E_INVALIDARG;
     WS_XML_STRING localName{}, ns{};
     if (!snap_xml_string(&snap.value.localName, localName) || !snap_xml_string(&snap.value.ns, ns))
         return E_INVALIDARG;
@@ -588,9 +650,8 @@ static HRESULT deep_copy_xml_buffer(WS_HEAP *heap, WS_XML_BUFFER *src, WS_XML_BU
 }
 
 static HRESULT deep_copy_fault(WS_HEAP *heap, const WS_FAULT *src, WS_FAULT *dst) {
-    if (!probe_read_t(src) || !dst) return E_INVALIDARG;
     WS_FAULT snap{};
-    memcpy(&snap, src, sizeof snap);
+    if (!ws_take(src, &snap) || !dst) return E_INVALIDARG;
     memset(dst, 0, sizeof(*dst));
     HRESULT hr = deep_copy_fault_code(heap, snap.code, &dst->code);
     if (FAILED(hr)) return hr;
@@ -604,7 +665,7 @@ static HRESULT deep_copy_fault(WS_HEAP *heap, const WS_FAULT *src, WS_FAULT *dst
         dst->reasonCount = snap.reasonCount;
         for (ULONG i = 0; i < snap.reasonCount; ++i) {
             WS_FAULT_REASON rsnap{};
-            memcpy(&rsnap, &snap.reasons[i], sizeof rsnap);
+            if (!ws_take(&snap.reasons[i], &rsnap)) return E_INVALIDARG;
             WS_STRING text{}, lang{};
             if (!snap_ws_string(&rsnap.text, text) || !snap_ws_string(&rsnap.lang, lang))
                 return E_INVALIDARG;
@@ -664,8 +725,7 @@ HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG property
     return S_OK;
 }
 
-void WINAPI WsFreeError(WS_ERROR *error) {
-    if (!ws_obj_unregister(error, MAGIC_ERROR)) return;
+static void destroy_error(WS_ERROR *error) {
     pthread_mutex_lock(&error->lock);
     error_clear_locked(error);
     error->magic = 0;
@@ -674,8 +734,16 @@ void WINAPI WsFreeError(WS_ERROR *error) {
     delete error;
 }
 
+void WINAPI WsFreeError(WS_ERROR *error) {
+    bool destroyNow = false;
+    if (!ws_obj_begin_free(error, MAGIC_ERROR, &destroyNow)) return;
+    if (destroyNow) destroy_error(error);
+}
+
 HRESULT WINAPI WsResetError(WS_ERROR *error) {
-    if (!valid_error(error)) return E_INVALIDARG;
+    if (!error) return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (!eref) return E_INVALIDARG;
     pthread_mutex_lock(&error->lock);
     error_clear_locked(error);
     pthread_mutex_unlock(&error->lock);
@@ -683,7 +751,9 @@ HRESULT WINAPI WsResetError(WS_ERROR *error) {
 }
 
 HRESULT WINAPI WsCopyError(WS_ERROR *source, WS_ERROR *target) {
-    if (!valid_error(source) || !valid_error(target)) return E_INVALIDARG;
+    ErrorRef srcRef(source);
+    ErrorRef dstRef(target);
+    if (!srcRef || !dstRef) return E_INVALIDARG;
     if (source == target) return S_OK;
 
     /* Lock in pointer address order to prevent lock-order inversion */
@@ -721,7 +791,9 @@ HRESULT WINAPI WsCopyError(WS_ERROR *source, WS_ERROR *target) {
 }
 
 HRESULT WINAPI WsGetErrorProperty(WS_ERROR *error, WS_ERROR_PROPERTY_ID id, void *value, ULONG valueSize) {
-    if (!valid_error(error) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (!error || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (!eref) return E_INVALIDARG;
     ULONG strCount = 0;
     HRESULT origCode = S_OK;
     WORD langId = 0;
@@ -754,7 +826,9 @@ HRESULT WINAPI WsGetErrorProperty(WS_ERROR *error, WS_ERROR_PROPERTY_ID id, void
 }
 
 HRESULT WINAPI WsSetErrorProperty(WS_ERROR *error, WS_ERROR_PROPERTY_ID id, const void *value, ULONG valueSize) {
-    if (!valid_error(error)) return E_INVALIDARG;
+    if (!error) return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (!eref) return E_INVALIDARG;
     if (id == WS_ERROR_PROPERTY_LANGID) return WS_E_INVALID_OPERATION;
     if (id == WS_ERROR_PROPERTY_STRING_COUNT) return E_INVALIDARG;
     if (!value || !probe_read(value, valueSize)) return E_INVALIDARG;
@@ -768,7 +842,9 @@ HRESULT WINAPI WsSetErrorProperty(WS_ERROR *error, WS_ERROR_PROPERTY_ID id, cons
 }
 
 HRESULT WINAPI WsGetErrorString(WS_ERROR *error, ULONG index, WS_STRING *string) {
-    if (!valid_error(error) || !probe_write_t(string)) return E_INVALIDARG;
+    if (!error || !probe_write_t(string)) return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (!eref) return E_INVALIDARG;
     WS_STRING out{};
     pthread_mutex_lock(&error->lock);
     if (index >= error->strings.size()) {
@@ -784,7 +860,9 @@ HRESULT WINAPI WsGetErrorString(WS_ERROR *error, ULONG index, WS_STRING *string)
 
 HRESULT WINAPI WsAddErrorString(WS_ERROR *error, const WS_STRING *string) {
     WS_STRING snap{};
-    if (!valid_error(error) || !snap_ws_string(string, snap)) return E_INVALIDARG;
+    if (!error || !snap_ws_string(string, snap)) return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (!eref) return E_INVALIDARG;
     std::u16string copy;
     if (snap.length > 0)
         copy.assign((const char16_t *)snap.chars, snap.length);
@@ -796,7 +874,9 @@ HRESULT WINAPI WsAddErrorString(WS_ERROR *error, const WS_STRING *string) {
 
 HRESULT WINAPI WsGetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_ID id,
                                        void *value, ULONG valueSize) {
-    if (!valid_error(error) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (!error || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (!eref) return E_INVALIDARG;
     WS_FAULT *fp = nullptr;
     WS_XML_STRING action{};
     WS_XML_BUFFER *hdr = nullptr;
@@ -830,12 +910,25 @@ HRESULT WINAPI WsGetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
 
 HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_ID id,
                                        const void *value, ULONG valueSize) {
-    if (!valid_error(error) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    if (!error || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (!eref) return E_INVALIDARG;
     /* Snapshot guest descriptors off-lock before acquiring error->lock */
     WS_XML_STRING actionSnap{};
     std::string actionBytes;
     WS_XML_BUFFER *hdrSnap = nullptr;
-    if (id == WS_FAULT_ERROR_PROPERTY_ACTION) {
+    WS_HEAP *tmpFaultHeap = nullptr;
+    WS_FAULT tmpFault{};
+    if (id == WS_FAULT_ERROR_PROPERTY_FAULT) {
+        if (valueSize != sizeof(WS_FAULT)) return E_INVALIDARG;
+        HRESULT chr = WsCreateHeap(16u * 1024u * 1024u, 0, nullptr, 0, &tmpFaultHeap, nullptr);
+        if (FAILED(chr)) return chr;
+        chr = deep_copy_fault(tmpFaultHeap, (const WS_FAULT *)value, &tmpFault);
+        if (FAILED(chr)) {
+            WsFreeHeap(tmpFaultHeap);
+            return chr;
+        }
+    } else if (id == WS_FAULT_ERROR_PROPERTY_ACTION) {
         if (valueSize != sizeof(WS_XML_STRING)) return E_INVALIDARG;
         if (!snap_xml_string((const WS_XML_STRING *)value, actionSnap)) return E_INVALIDARG;
         if (actionSnap.length > 0) {
@@ -844,21 +937,22 @@ HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
         }
     } else if (id == WS_FAULT_ERROR_PROPERTY_HEADER) {
         if (valueSize != sizeof(WS_XML_BUFFER *)) return E_INVALIDARG;
-        memcpy(&hdrSnap, value, sizeof(hdrSnap));
+        if (!tt_peek_copy(&hdrSnap, value, sizeof(hdrSnap))) return E_INVALIDARG;
     }
 
     pthread_mutex_lock(&error->lock);
     HRESULT hr = S_OK;
     if (!ensure_fault_heap_locked(error)) {
         pthread_mutex_unlock(&error->lock);
+        if (tmpFaultHeap) WsFreeHeap(tmpFaultHeap);
         return E_OUTOFMEMORY;
     }
     switch (id) {
         case WS_FAULT_ERROR_PROPERTY_FAULT: {
-            if (valueSize != sizeof(WS_FAULT)) { hr = E_INVALIDARG; break; }
-            const WS_FAULT *src = (const WS_FAULT *)value;
-            hr = deep_copy_fault(error->faultHeap, src, &error->fault);
+            WS_FAULT staged{};
+            hr = deep_copy_fault(error->faultHeap, &tmpFault, &staged);
             if (SUCCEEDED(hr)) {
+                error->fault = staged;
                 error->hasFault = true;
                 if (error->fault.reasonCount > 0 && error->fault.reasons &&
                     error->fault.reasons[0].text.chars && error->fault.reasons[0].text.length > 0) {
@@ -883,6 +977,7 @@ HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
             break;
     }
     pthread_mutex_unlock(&error->lock);
+    if (tmpFaultHeap) WsFreeHeap(tmpFaultHeap);
     return hr;
 }
 
@@ -890,12 +985,34 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
                                      const WS_FAULT_DETAIL_DESCRIPTION *faultDetailDescription,
                                      WS_READ_OPTION readOption, WS_HEAP *heap,
                                      void *value, ULONG valueSize) {
-    if (!valid_error(error) || !probe_read_t(faultDetailDescription) || !value || !probe_write(value, valueSize))
+    if (!error || !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (!eref) return E_INVALIDARG;
     WS_FAULT_DETAIL_DESCRIPTION descSnap{};
-    memcpy(&descSnap, faultDetailDescription, sizeof descSnap);
-    if (!probe_read_t(descSnap.detailElementDescription))
+    if (!ws_take(faultDetailDescription, &descSnap))
         return E_INVALIDARG;
+    WS_ELEMENT_DESCRIPTION edSnap{};
+    if (!ws_take(descSnap.detailElementDescription, &edSnap))
+        return E_INVALIDARG;
+    WS_XML_STRING elemNameSnap{}, elemNsSnap{};
+    std::string elemNameBytes, elemNsBytes;
+    if (edSnap.elementLocalName) {
+        if (!snap_xml_string(edSnap.elementLocalName, elemNameSnap)) return E_INVALIDARG;
+        if (elemNameSnap.length > 0) {
+            elemNameBytes.assign((const char *)elemNameSnap.bytes, elemNameSnap.length);
+            elemNameSnap.bytes = (BYTE *)elemNameBytes.data();
+        }
+        edSnap.elementLocalName = &elemNameSnap;
+    }
+    if (edSnap.elementNs) {
+        if (!snap_xml_string(edSnap.elementNs, elemNsSnap)) return E_INVALIDARG;
+        if (elemNsSnap.length > 0) {
+            elemNsBytes.assign((const char *)elemNsSnap.bytes, elemNsSnap.length);
+            elemNsSnap.bytes = (BYTE *)elemNsBytes.data();
+        }
+        edSnap.elementNs = &elemNsSnap;
+    }
     WS_XML_STRING actionSnap{};
     std::string actionBytes;
     bool haveAction = false;
@@ -913,8 +1030,7 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
         if (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER) {
             if (valueSize < sizeof(void *)) return E_INVALIDARG;
             void *nullp = nullptr;
-            memcpy(value, &nullp, sizeof(void *));
-            return S_OK;
+            return tt_poke_copy(value, &nullp, sizeof(void *)) ? S_OK : E_INVALIDARG;
         }
         return WS_E_INVALID_FORMAT;
     }
@@ -925,8 +1041,7 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
             if (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER) {
                 if (valueSize < sizeof(void *)) return E_INVALIDARG;
                 void *nullp = nullptr;
-                memcpy(value, &nullp, sizeof(void *));
-                return S_OK;
+                return tt_poke_copy(value, &nullp, sizeof(void *)) ? S_OK : E_INVALIDARG;
             }
             return WS_E_INVALID_FORMAT;
         }
@@ -951,16 +1066,17 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
         bool isPtrOpt = (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER);
         if (isPtrOpt && valueSize >= sizeof(void *)) {
             void *nullp = nullptr;
-            memcpy(value, &nullp, sizeof(void *));
+            if (!tt_poke_copy(value, &nullp, sizeof(void *))) hr = E_INVALIDARG;
         }
-        /* Detail element name must match; even for OPTIONAL/NILLABLE, mismatched or malformed detail fails */
-        BOOL found = FALSE;
-        const WS_ELEMENT_DESCRIPTION *ed = faultDetailDescription->detailElementDescription;
-        WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
-        hr = WsReadToStartElement(reader, ed->elementLocalName, ed->elementNs ? ed->elementNs : &emptyNs, &found, nullptr);
-        if (SUCCEEDED(hr) && !found) hr = WS_E_INVALID_FORMAT;
         if (SUCCEEDED(hr)) {
-            hr = WsReadElement(reader, ed, readOption, heap, value, valueSize, nullptr);
+            /* Detail element name must match; even for OPTIONAL/NILLABLE, mismatched or malformed detail fails */
+            BOOL found = FALSE;
+            WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
+            hr = WsReadToStartElement(reader, edSnap.elementLocalName, edSnap.elementNs ? edSnap.elementNs : &emptyNs, &found, nullptr);
+            if (SUCCEEDED(hr) && !found) hr = WS_E_INVALID_FORMAT;
+            if (SUCCEEDED(hr)) {
+                hr = WsReadElement(reader, &edSnap, readOption, heap, value, valueSize, nullptr);
+            }
         }
     }
     if (reader) WsFreeReader(reader);
@@ -972,7 +1088,9 @@ HRESULT WINAPI WsSetFaultErrorDetail(WS_ERROR *error,
                                      const WS_ELEMENT_DESCRIPTION *detailDescription,
                                      WS_WRITE_OPTION writeOption, const void *detailValue,
                                      ULONG detailValueSize) {
-    if (!valid_error(error) || !probe_read_t(detailDescription)) return E_INVALIDARG;
+    if (!error || !probe_read_t(detailDescription)) return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (!eref) return E_INVALIDARG;
 
     /* Serialize outside error->lock so guest WS_CUSTOM_TYPE callbacks never run under lock */
     WS_HEAP *tmpHeap = nullptr;
@@ -1012,24 +1130,35 @@ HRESULT WINAPI WsSetFaultErrorDetail(WS_ERROR *error,
 HRESULT WINAPI WsCreateFaultFromError(WS_ERROR *error, HRESULT faultErrorCode,
                                       WS_FAULT_DISCLOSURE faultDisclosure, WS_HEAP *heap,
                                       WS_FAULT *fault) {
-    if (!valid_heap(heap) || !probe_write_t(fault)) return E_INVALIDARG;
-    if (error && !valid_error(error)) return E_INVALIDARG;
-    memset(fault, 0, sizeof(*fault));
+    HeapRef href(heap);
+    if (!href || !probe_write_t(fault)) return E_INVALIDARG;
+    ErrorRef eref(error);
+    if (error && !eref) return E_INVALIDARG;
+    WS_FAULT outFault{};
+    if (!tt_poke_copy(fault, &outFault, sizeof(outFault))) return E_INVALIDARG;
 
+    std::u16string reasonText;
+    bool haveErrStrings = false;
     if (error) {
         pthread_mutex_lock(&error->lock);
         if (error->hasFault) {
-            HRESULT hr = deep_copy_fault(heap, &error->fault, fault);
+            HRESULT hr = deep_copy_fault(heap, &error->fault, &outFault);
             pthread_mutex_unlock(&error->lock);
-            return hr;
+            if (FAILED(hr)) return hr;
+            return tt_poke_copy(fault, &outFault, sizeof(outFault)) ? S_OK : E_INVALIDARG;
         }
+        if (faultDisclosure == WS_FULL_FAULT_DISCLOSURE && !error->strings.empty()) {
+            haveErrStrings = true;
+            for (size_t i = 0; i < error->strings.size(); ++i) {
+                if (i > 0) reasonText.push_back(u' ');
+                reasonText += error->strings[i];
+            }
+        }
+        pthread_mutex_unlock(&error->lock);
     }
 
     WS_FAULT_CODE *code = (WS_FAULT_CODE *)heap_alloc_zero(heap, sizeof(WS_FAULT_CODE));
-    if (!code) {
-        if (error) pthread_mutex_unlock(&error->lock);
-        return WS_E_QUOTA_EXCEEDED;
-    }
+    if (!code) return WS_E_QUOTA_EXCEEDED;
     const char *codeName = (faultErrorCode == WS_E_INVALID_FORMAT || faultErrorCode == E_INVALIDARG)
         ? "Sender" : "Receiver";
     const char *soapNs = "http://www.w3.org/2003/05/soap-envelope";
@@ -1037,27 +1166,19 @@ HRESULT WINAPI WsCreateFaultFromError(WS_ERROR *error, HRESULT faultErrorCode,
     code->value.localName.bytes = heap_dup_bytes(heap, codeName, code->value.localName.length);
     code->value.ns.length = (ULONG)strlen(soapNs);
     code->value.ns.bytes = heap_dup_bytes(heap, soapNs, code->value.ns.length);
-    if (!code->value.localName.bytes || !code->value.ns.bytes) {
-        if (error) pthread_mutex_unlock(&error->lock);
-        return WS_E_QUOTA_EXCEEDED;
-    }
-    fault->code = code;
+    if (!code->value.localName.bytes || !code->value.ns.bytes) return WS_E_QUOTA_EXCEEDED;
+    outFault.code = code;
 
-    std::u16string reasonText;
-    if (error && faultDisclosure == WS_FULL_FAULT_DISCLOSURE && !error->strings.empty()) {
-        for (size_t i = 0; i < error->strings.size(); ++i) {
-            if (i > 0) reasonText.push_back(u' ');
-            reasonText += error->strings[i];
+    if (!haveErrStrings) {
+        if (faultDisclosure == WS_MINIMAL_FAULT_DISCLOSURE) {   /* the error code is not for the client (sweep242: q1440.raw_http.*, raw_tcp.*) */
+            reasonText = u"The server was unable to process the request due to an internal error.";
+        } else {
+            char buf[128];
+            snprintf(buf, sizeof(buf), "An error occurred processing the request (0x%08x).",
+                     (unsigned)faultErrorCode);
+            reasonText = utf8_to_utf16(buf, strlen(buf));
         }
-    } else if (faultDisclosure == WS_MINIMAL_FAULT_DISCLOSURE) {   /* the error code is not for the client (sweep242: q1440.raw_http.*, raw_tcp.*) */
-        reasonText = u"The server was unable to process the request due to an internal error.";
-    } else {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "An error occurred processing the request (0x%08x).",
-                 (unsigned)faultErrorCode);
-        reasonText = utf8_to_utf16(buf, strlen(buf));
     }
-    if (error) pthread_mutex_unlock(&error->lock);
 
     WS_FAULT_REASON *r = (WS_FAULT_REASON *)heap_alloc_zero(heap, sizeof(WS_FAULT_REASON));
     if (!r) return WS_E_QUOTA_EXCEEDED;
@@ -1067,9 +1188,9 @@ HRESULT WINAPI WsCreateFaultFromError(WS_ERROR *error, HRESULT faultErrorCode,
     r->lang.length = 5;
     r->lang.chars = heap_dup_wstr(heap, kEnUs, 5, true);
     if (!r->text.chars || !r->lang.chars) return WS_E_QUOTA_EXCEEDED;
-    fault->reasons = r;
-    fault->reasonCount = 1;
-    return S_OK;
+    outFault.reasons = r;
+    outFault.reasonCount = 1;
+    return tt_poke_copy(fault, &outFault, sizeof(outFault)) ? S_OK : E_INVALIDARG;
 }
 
 /* =========================================================================
@@ -1193,7 +1314,8 @@ static std::u16string collapse_path_u16(const std::u16string &in) {
 HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
                            WS_URL **outUrl, WS_ERROR *error) {
     WS_STRING urlSnap{};
-    if (!snap_ws_string(url, urlSnap) || !valid_heap(heap) || !probe_write_t(outUrl))
+    HeapRef href(heap);
+    if (!snap_ws_string(url, urlSnap) || !href || !probe_write_t(outUrl))
         return E_INVALIDARG;
     *outUrl = nullptr;
     if (!is_valid_url_flags(flags) || (flags & WS_URL_FLAGS_ZERO_TERMINATE)) return E_INVALIDARG;
@@ -1361,7 +1483,8 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
 
 HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
                            WS_STRING *outUrl, WS_ERROR *error) {
-    if (!probe_read_t(url) || !valid_heap(heap) || !probe_write_t(outUrl))
+    HeapRef href(heap);
+    if (!probe_read_t(url) || !href || !probe_write_t(outUrl))
         return E_INVALIDARG;
     if (!is_valid_url_flags(flags)) return E_INVALIDARG;
 
@@ -1448,8 +1571,9 @@ static SIZE_T url_temp_heap_size(ULONG lenA, ULONG lenB) {
 HRESULT WINAPI WsCombineUrl(const WS_STRING *baseUrl, const WS_STRING *referenceUrl,
                             ULONG flags, WS_HEAP *heap, WS_STRING *resultUrl, WS_ERROR *error) {
     WS_STRING baseSnap{}, refSnap{};
+    HeapRef href(heap);
     if (!snap_ws_string(baseUrl, baseSnap) || !snap_ws_string(referenceUrl, refSnap) ||
-        !valid_heap(heap) || !probe_write_t(resultUrl))
+        !href || !probe_write_t(resultUrl))
         return E_INVALIDARG;
     if (!is_valid_url_flags(flags)) return E_INVALIDARG;
 

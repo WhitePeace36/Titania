@@ -17,6 +17,7 @@
  */
 #include "ndr_engine.h"
 #include "istream.h"
+#include "util/com_box.h"
 
 namespace ndr {
 
@@ -123,7 +124,9 @@ void *Eng::alloc(size_t n)
     if (m->pfnAllocate) {
         AllocCall ac = { m->pfnAllocate, n ? n : 1, nullptr };
         DWORD code = 0;
-        if (!tt_seh_guard(alloc_tramp, &ac, nullptr, nullptr, &code)) { fail(code ? code : RPC_S_OUT_OF_MEMORY); return nullptr; }
+        bool ok;
+        { tt::AppCall app; ok = tt_seh_guard(alloc_tramp, &ac, nullptr, nullptr, &code); }
+        if (!ok) { fail(code ? code : RPC_S_OUT_OF_MEMORY); return nullptr; }
         p = ac.out;
     } else p = tt_heap_alloc(n ? n : 1, false);
     if (!p) { fail(RPC_S_OUT_OF_MEMORY); return nullptr; }
@@ -137,7 +140,7 @@ void Eng::release(void *p)
     if (m->pfnFree) {
         FreeCall fc = { m->pfnFree, p };
         DWORD code = 0;
-        tt_seh_guard(free_tramp, &fc, nullptr, nullptr, &code);
+        { tt::AppCall app; tt_seh_guard(free_tramp, &fc, nullptr, nullptr, &code); }
     } else tt_heap_free(p);
 }
 /* the allocation just made went into slot (which held old) */
@@ -160,7 +163,7 @@ void Eng::rollback(void)
             break;
         case LOG_IFACE:
             if (l.slot && *l.slot == l.p) *l.slot = nullptr;
-            ((tt::IUnknown *)l.p)->Release();
+            tt::com_release_safe((tt::IUnknown *)l.p);
             break;
         case LOG_USER: {
             const USER_MARSHAL_ROUTINE_QUADRUPLE_ &q = m->StubDesc->aUserMarshalQuadruple[u16(l.f + 2)];
@@ -170,6 +173,7 @@ void Eng::rollback(void)
             if (q.free) {
                 DWORD code = 0;
                 UmCall uc = { &q, &cb, 0, nullptr, (uint8_t *)l.p, 0, nullptr, 3 };
+                tt::AppCall app;
                 tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code);
             }
             memset(l.p, 0, u16(l.f + 4));
@@ -268,7 +272,8 @@ uint64_t Eng::eval(const uint8_t *d, uint8_t *cbase, uint8_t *sbase, bool *none,
         m->StackTop = b;
         ExprCall ec = { m->StubDesc->apfnExprEval[(uint16_t)off], m };
         DWORD code = 0;
-        bool ok = tt_seh_guard(expr_tramp, &ec, nullptr, nullptr, &code);
+        bool ok;
+        { tt::AppCall app; ok = tt_seh_guard(expr_tramp, &ec, nullptr, nullptr, &code); }
         v = (int64_t)m->MaxCount;
         m->StackTop = top;
         m->MaxCount = mc;
@@ -662,7 +667,7 @@ void Eng::iface(uint8_t *slot, const uint8_t *f, bool top)
     if (err) return;
     tt::IUnknown *p = *(tt::IUnknown **)slot;
     if (mode == M_FREE) {
-        if (p) { *(void **)slot = nullptr; { tt::AppCall app; p->Release(); } }
+        if (p) { *(void **)slot = nullptr; tt::com_release_safe(p); }
         return;
     }
     uint32_t id;
@@ -674,8 +679,8 @@ void Eng::iface(uint8_t *slot, const uint8_t *f, bool top)
         align(4); get(&id, 4);
         if (err) return;
         if (!id) {
-            if (p && m->IsClient && !must_alloc && !out_only) { tt::AppCall app; p->Release(); }   /* [in,out]: the caller's reference is replaced */
             *(void **)slot = nullptr;
+            if (p && m->IsClient && !must_alloc && !out_only) tt::com_release_safe(p);   /* [in,out]: the caller's reference is replaced */
             return;
         }
     }
@@ -695,9 +700,21 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
         uint8_t *b = kind == 0x20 || kind == 0x80 ? m->StackTop : kind == 0x10 ? sbase : slot;
         if (!b) { fail(RPC_S_INTERNAL_ERROR); return; }
         uint8_t *a = b + s16(d + 2);
-        const GUID *g = d[1] == FC_DEREFERENCE ? **(const GUID ***)a : *(const GUID **)a;
+        const GUID *g = nullptr;
+        if (d[1] == FC_DEREFERENCE) {
+            const GUID *const *gp = nullptr;
+            if (!tt_mem_readable(a, sizeof(gp))) { fail(RPC_X_BAD_STUB_DATA); return; }
+            memcpy(&gp, a, sizeof(gp));
+            if (!gp) { fail(RPC_X_NULL_REF_POINTER); return; }
+            if (!tt_mem_readable(gp, sizeof(g))) { fail(RPC_X_BAD_STUB_DATA); return; }
+            memcpy(&g, gp, sizeof(g));
+        } else {
+            if (!tt_mem_readable(a, sizeof(g))) { fail(RPC_X_BAD_STUB_DATA); return; }
+            memcpy(&g, a, sizeof(g));
+        }
         if (!g) { fail(RPC_X_NULL_REF_POINTER); return; }
-        iid = *g;
+        if (!tt_mem_readable(g, sizeof(GUID))) { fail(RPC_X_BAD_STUB_DATA); return; }
+        memcpy(&iid, g, sizeof(GUID));
     }
     DWORD ctx = m->dwDestContext;
     if (mode == M_MARSHAL) {
@@ -753,8 +770,8 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
     if (hr < 0) { fail(RPC_X_BAD_STUB_DATA); return; }
     tt::IUnknown *old = *(tt::IUnknown **)slot;
     *(void **)slot = out;
-    if (old && m->IsClient && !must_alloc && !out_only) { tt::AppCall app; old->Release(); }   /* [in,out]: the caller's reference is replaced */
     if (log && out) log->push_back({ LOG_IFACE, out, (void **)slot, nullptr, nullptr });
+    if (old && m->IsClient && !must_alloc && !out_only) tt::com_release_safe(old);   /* [in,out]: the caller's reference is replaced */
 }
 
 /* ------------------------------------------------------------------ user marshal */
@@ -783,7 +800,9 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
             if ((uintptr_t)m->Buffer > UINT32_MAX) { fail(RPC_X_BAD_STUB_DATA); return; }
             ULONG start = (ULONG)((uintptr_t)m->Buffer & 0xFFFFFFFFu);
             UmCall uc = { &q, &cb, start, nullptr, mem, 0, nullptr, 0 };
-            if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
+            bool ok;
+            { tt::AppCall app; ok = tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code); }
+            if (!ok) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
             if (uc.out_size < start) { fail(RPC_S_INTERNAL_ERROR); return; }
             m->Buffer = (uint8_t *)(uintptr_t)uc.out_size;
             return;
@@ -791,7 +810,9 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
         if (!q.marshal) { fail(RPC_S_INTERNAL_ERROR); return; }
         cb.CBType = 1;
         UmCall uc = { &q, &cb, 0, m->Buffer, mem, 0, nullptr, 1 };
-        if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
+        bool ok;
+        { tt::AppCall app; ok = tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code); }
+        if (!ok) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
         if (!uc.out_buf || uc.out_buf < m->Buffer || uc.out_buf > m->BufferEnd) { fail(RPC_S_INTERNAL_ERROR); return; }
         m->Buffer = uc.out_buf;
         return;
@@ -804,7 +825,9 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
     cb.CBType = 2;
     uint8_t *start = m->Buffer;
     UmCall uc = { &q, &cb, 0, m->Buffer, mem, 0, nullptr, 2 };
-    if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
+    bool ok;
+    { tt::AppCall app; ok = tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code); }
+    if (!ok) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
     if (!uc.out_buf || uc.out_buf < start || uc.out_buf > m->BufferEnd) { fail(RPC_X_BAD_STUB_DATA); return; }
     m->Buffer = uc.out_buf;
 }
@@ -828,7 +851,7 @@ void Eng::user_marshal(uint8_t *mem, const uint8_t *f)
         cb.pTypeFormat = rel(f + 8);
         DWORD code = 0;
         UmCall uc = { &q, &cb, 0, nullptr, mem, 0, nullptr, 3 };
-        tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code);
+        { tt::AppCall app; tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code); }
         return;
     }
     bool unique = (flags & 0x80) != 0;   /* USER_MARSHAL_UNIQUE: nullable unique pointer on the wire */
@@ -857,7 +880,7 @@ void Eng::user_marshal(uint8_t *mem, const uint8_t *f)
                 cb.pTypeFormat = rel(f + 8);
                 DWORD code = 0;
                 UmCall uc = { &q, &cb, 0, nullptr, mem, 0, nullptr, 3 };
-                tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code);
+                { tt::AppCall app; tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code); }
             }
             memset(mem, 0, msize);
             return;
