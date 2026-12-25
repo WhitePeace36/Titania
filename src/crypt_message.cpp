@@ -6,6 +6,7 @@
 #include "crypt_int.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include <new>
 #include <openssl/crypto.h>
 
 using namespace cr;
@@ -482,14 +483,32 @@ static WINAPI BOOL tt_CryptDecryptAndVerifyMessageSignature(DECRYPT_MESSAGE_PARA
     if (signer) *signer = nullptr;
     VERIFY_MESSAGE_PARA_ vp_snap{};
     if (!verify_para_ok(vp, &vp_snap)) { if (len) *len = 0; return fail(E_INVALIDARG_); }
-    std::vector<BYTE> c;
+    auto *c = new (std::nothrow) std::vector<BYTE>();
+    if (!c) { if (len) *len = 0; return fail(0x8007000Eu /* E_OUTOFMEMORY */); }
+    auto free_plain = [](void *p) {
+        auto *v = (std::vector<BYTE> *)p;
+        if (!v->empty()) OPENSSL_cleanse(v->data(), v->size());
+        delete v;
+    };
     const CERT_CONTEXT *x = nullptr;
-    if (!decrypt_message(dp, blob, n, c, &x)) { if (len) *len = 0; return FALSE; }
-    BOOL ok = tt_CryptVerifyMessageSignature(&vp_snap, index, c.data(), (DWORD)c.size(), out, len, signer);
+    if (!decrypt_message(dp, blob, n, *c, &x)) { free_plain(c); if (len) *len = 0; return FALSE; }
+    tt::UnwindUndo c_undo(c, free_plain, true);
+    tt::UnwindUndo x_undo((void *)x, [](void *p) { cert_free((const CERT_CONTEXT *)p); });
+    BOOL ok = tt_CryptVerifyMessageSignature(&vp_snap, index, c->data(), (DWORD)c->size(), out, len, signer);
     DWORD e0 = tt_get_last_error();
-    OPENSSL_cleanse(c.data(), c.size());   /* the plaintext does not stay in freed memory */
+    c_undo.end();
+    free_plain(c);
     tt_set_last_error(e0);
-    if (ok && xchg) *xchg = x; else { DWORD e = tt_get_last_error(); cert_free(x); tt_set_last_error(e); }
+    x_undo.end();
+    if (ok && xchg) {
+        if (!tt_poke(xchg, x)) {
+            cert_free(x);
+            if (signer && *signer) { cert_free(*signer); tt_poke(signer, (const CERT_CONTEXT *)nullptr); }
+            return fail(E_ACCESS_VIOLATION);
+        }
+    } else {
+        DWORD e = tt_get_last_error(); cert_free(x); tt_set_last_error(e);
+    }
     return ok;
 }
 

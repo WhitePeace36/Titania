@@ -372,6 +372,7 @@ typedef HRESULT (WINAPI *T_CXML_WRITE)(void *, const BYTE *, ULONG);
 typedef struct { void *pvCallbackState; ULONG cbBufferSize; T_CXML_READ pfnRead; T_CXML_CLOSE pfnClose; } T_CXML_DP;
 
 typedef HRESULT (WINAPI *pCryptXmlOpenToEncode_t)(const void *, DWORD, const WCHAR *, const void *, ULONG, const T_CXML_BLOB *, T_HCRYPTXML *);
+typedef HRESULT (WINAPI *pCryptXmlOpenToDecode_t)(const void *, DWORD, const void *, ULONG, const T_CXML_BLOB *, T_HCRYPTXML *);
 typedef HRESULT (WINAPI *pCryptXmlCreateReference_t)(T_HCRYPTXML, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, const T_CXML_ALG *, ULONG, const T_CXML_ALG *, T_HCRYPTXML *);
 typedef HRESULT (WINAPI *pCryptXmlDigestReference_t)(T_HCRYPTXML, DWORD, const T_CXML_DP *);
 typedef HRESULT (WINAPI *pCryptXmlEncode_t)(T_HCRYPTXML, DWORD, const void *, ULONG, void *, T_CXML_WRITE);
@@ -432,12 +433,13 @@ static void test_h13s13_cryptxml(void)
     CHECK(m != NULL, "LoadLibraryA(cryptxml.dll) failed");
     if (!m) return;
     pCryptXmlOpenToEncode_t    pOpen   = (pCryptXmlOpenToEncode_t)(void *)GetProcAddress(m, "CryptXmlOpenToEncode");
+    pCryptXmlOpenToDecode_t    pOpenD  = (pCryptXmlOpenToDecode_t)(void *)GetProcAddress(m, "CryptXmlOpenToDecode");
     pCryptXmlCreateReference_t pCreate = (pCryptXmlCreateReference_t)(void *)GetProcAddress(m, "CryptXmlCreateReference");
     g_pXmlDigest                       = (pCryptXmlDigestReference_t)(void *)GetProcAddress(m, "CryptXmlDigestReference");
     g_pXmlEncode                       = (pCryptXmlEncode_t)(void *)GetProcAddress(m, "CryptXmlEncode");
     pCryptXmlClose_t           pClose  = (pCryptXmlClose_t)(void *)GetProcAddress(m, "CryptXmlClose");
-    CHECK(pOpen && pCreate && g_pXmlDigest && g_pXmlEncode && pClose, "missing cryptxml exports");
-    if (!pOpen || !pCreate || !g_pXmlDigest || !g_pXmlEncode || !pClose) return;
+    CHECK(pOpen && pOpenD && pCreate && g_pXmlDigest && g_pXmlEncode && pClose, "missing cryptxml exports");
+    if (!pOpen || !pOpenD || !pCreate || !g_pXmlDigest || !g_pXmlEncode || !pClose) return;
 
     T_HCRYPTXML hsig = NULL, href = NULL;
     HRESULT hr = pOpen(NULL, 0, L"sig1", NULL, 0, NULL, &hsig);
@@ -484,12 +486,38 @@ static void test_h13s13_cryptxml(void)
     hr = g_pXmlDigest(href, 0, &dpok);
     CHECK(hr == S_OK && okst.closed == 1, "CryptXmlDigestReference ok hr=0x%08lx closed=%d", (unsigned long)hr, okst.closed);
 
-    /* Sibling: CryptXmlEncode SEH unwind */
-    for (int i = 0; i < 8; i++) {
-        struct seh_node sn = { 0, 0 };
-        int caught = seh_call(call_xml_encode, hsig, &sn);
-        /* Note: encode may return handle error if sig not yet signed, or call pfnWrite and raise SEH */
-        if (caught) CHECK(sn.code == TEST_SEH_CODE, "CryptXmlEncode SEH code=0x%08lx", sn.code);
+    /* Sibling (R1-2): CryptXmlEncode on a real decoded Doc handle strictly triggers pfnWrite SEH unwind */
+    size_t xml_sz = 32768;
+    char *big_xml = (char *)malloc(xml_sz + 64);
+    CHECK(big_xml != NULL, "malloc big_xml");
+    if (big_xml) {
+        memcpy(big_xml, "<root>", 6);
+        memset(big_xml + 6, 'A', xml_sz);
+        memcpy(big_xml + 6 + xml_sz, "</root>", 8);
+        T_CXML_BLOB xb = { 0, (ULONG)(xml_sz + 13), (BYTE *)big_xml };
+        T_HCRYPTXML hdoc = NULL;
+        hr = pOpenD(NULL, 0, NULL, 0, &xb, &hdoc);
+        CHECK(hr == S_OK && hdoc != NULL, "CryptXmlOpenToDecode hr=0x%08lx", (unsigned long)hr);
+        if (hdoc) {
+            for (int i = 0; i < 4; i++) {
+                struct seh_node sn = { 0, 0 };
+                CHECK(seh_call(call_xml_encode, hdoc, &sn) == 1 && sn.code == TEST_SEH_CODE, "CryptXmlEncode warmup SEH");
+            }
+            SIZE_T er0 = get_rss_bytes();
+            for (int i = 0; i < 200; i++) {
+                struct seh_node sn = { 0, 0 };
+                if (seh_call(call_xml_encode, hdoc, &sn) != 1 || sn.code != TEST_SEH_CODE) {
+                    CHECK(0, "CryptXmlEncode iter %d missed SEH code=0x%08lx", i, sn.code);
+                    break;
+                }
+            }
+            SIZE_T er1 = get_rss_bytes();
+            CHECK(er0 > 0 && er1 < er0 + (6u * 1024u * 1024u),
+                  "H13S-13 CryptXmlEncode SEH leak: er0=%llu er1=%llu delta=%lld",
+                  (unsigned long long)er0, (unsigned long long)er1, (long long)er1 - (long long)er0);
+            pClose(hdoc);
+        }
+        free(big_xml);
     }
 
     pClose(href);
@@ -543,6 +571,30 @@ static void call_verify_detached(void *arg)
     const BYTE *arr[1] = { g_msg_payload };
     DWORD szs[1] = { g_msg_payload_len };
     CryptVerifyDetachedMessageSignature(&vp, 0, g_msg_detached, g_msg_detached_len, 1, arr, szs, NULL);
+}
+
+static BYTE *g_msg_env = NULL;
+static DWORD g_msg_env_len = 0;
+static HCERTSTORE g_msg_dec_store = NULL;
+
+static void call_decrypt_and_verify(void *arg)
+{
+    (void)arg;
+    CRYPT_DECRYPT_MESSAGE_PARA dp;
+    memset(&dp, 0, sizeof(dp));
+    dp.cbSize = sizeof(dp);
+    dp.dwMsgAndCertEncodingType = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    dp.cCertStore = 1;
+    dp.rghCertStore = &g_msg_dec_store;
+
+    CRYPT_VERIFY_MESSAGE_PARA vp;
+    memset(&vp, 0, sizeof(vp));
+    vp.cbSize = sizeof(vp);
+    vp.dwMsgAndCertEncodingType = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    vp.pfnGetSignerCertificate = msg_get_signer_throw;
+
+    DWORD dlen = 0;
+    CryptDecryptAndVerifyMessageSignature(&dp, &vp, 0, g_msg_env, g_msg_env_len, NULL, &dlen, NULL, NULL);
 }
 
 static void test_h13s14_crypt_message(PCCERT_CONTEXT cert)
@@ -616,6 +668,51 @@ static void test_h13s14_crypt_message(PCCERT_CONTEXT cert)
     CHECK(CryptVerifyDetachedMessageSignature(&vp, 0, g_msg_detached, g_msg_detached_len, 1, arr, szs, &out_signer) && out_signer != NULL,
           "CryptVerifyDetachedMessageSignature positive failed err=0x%08lx", GetLastError());
     if (out_signer) CertFreeCertificateContext(out_signer);
+
+    /* R1-1 sibling: CryptDecryptAndVerifyMessageSignature SEH unwind must not leak xchg cert ref or plaintext */
+    CRYPT_ENCRYPT_MESSAGE_PARA ep;
+    memset(&ep, 0, sizeof(ep));
+    ep.cbSize = sizeof(ep);
+    ep.dwMsgEncodingType = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+    ep.ContentEncryptionAlgorithm.pszObjId = (LPSTR)"2.16.840.1.101.3.4.1.42"; /* AES-256-CBC */
+    CHECK(CryptSignAndEncryptMessage(&sp, &ep, 1, &cert, g_msg_payload, g_msg_payload_len, NULL, &g_msg_env_len) && g_msg_env_len > 0,
+          "CryptSignAndEncryptMessage size err=0x%08lx", GetLastError());
+    g_msg_env = (BYTE *)malloc(g_msg_env_len);
+    CHECK(g_msg_env && CryptSignAndEncryptMessage(&sp, &ep, 1, &cert, g_msg_payload, g_msg_payload_len, g_msg_env, &g_msg_env_len),
+          "CryptSignAndEncryptMessage err=0x%08lx", GetLastError());
+    if (g_msg_env) {
+        g_msg_dec_store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+        CHECK(g_msg_dec_store && CertAddCertificateContextToStore(g_msg_dec_store, cert, CERT_STORE_ADD_REPLACE_EXISTING, NULL),
+              "dec_store setup");
+        if (g_msg_dec_store) {
+            struct seh_node sn = { 0, 0 };
+            CHECK(seh_call(call_decrypt_and_verify, NULL, &sn) == 1 && sn.code == TEST_SEH_CODE,
+                  "CryptDecryptAndVerifyMessageSignature SEH");
+            CHECK(CertCloseStore(g_msg_dec_store, CERT_CLOSE_STORE_CHECK_FLAG),
+                  "H13S-14 R1-1: CryptDecryptAndVerifyMessageSignature leaked xchg cert ref (err=0x%08lx)", GetLastError());
+            g_msg_dec_store = NULL;
+        }
+        /* Positive path */
+        HCERTSTORE dec_ok = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+        if (dec_ok && CertAddCertificateContextToStore(dec_ok, cert, CERT_STORE_ADD_REPLACE_EXISTING, NULL)) {
+            CRYPT_DECRYPT_MESSAGE_PARA dp;
+            memset(&dp, 0, sizeof(dp));
+            dp.cbSize = sizeof(dp);
+            dp.dwMsgAndCertEncodingType = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+            dp.cCertStore = 1;
+            dp.rghCertStore = &dec_ok;
+            DWORD elen = g_msg_payload_len;
+            PCCERT_CONTEXT xout = NULL, sout = NULL;
+            CHECK(CryptDecryptAndVerifyMessageSignature(&dp, &vp, 0, g_msg_env, g_msg_env_len, dec, &elen, &xout, &sout) &&
+                  elen == g_msg_payload_len && memcmp(dec, g_msg_payload, elen) == 0 && xout && sout,
+                  "CryptDecryptAndVerifyMessageSignature positive failed err=0x%08lx", GetLastError());
+            if (xout) CertFreeCertificateContext(xout);
+            if (sout) CertFreeCertificateContext(sout);
+            CHECK(CertCloseStore(dec_ok, CERT_CLOSE_STORE_CHECK_FLAG), "dec_ok close failed");
+        }
+        free(g_msg_env); g_msg_env = NULL;
+    }
+
     free(dec);
     free(g_msg_attached); g_msg_attached = NULL;
     free(g_msg_detached); g_msg_detached = NULL;

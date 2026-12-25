@@ -1272,8 +1272,8 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 }
             }
             if (saved_subj) {
-                subject_data = std::move(*saved_subj);
                 subj_undo.end();
+                subject_data = std::move(*saved_subj);
                 delete saved_subj;
             }
         }
