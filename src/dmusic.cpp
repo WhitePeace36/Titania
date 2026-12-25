@@ -1977,7 +1977,7 @@ public:
 
     HRESULT WINAPI SetMasterClock(DMReferenceClock *pClock) override
     {
-        if (!pClock || !tt_mem_readable(pClock, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_slots(pClock, { 3 })) return E_POINTER;
         ComRef<DMReferenceClock> next = ComRef<DMReferenceClock>::retain(pClock);
         ComRef<DMReferenceClock> old;
         {
@@ -2297,7 +2297,7 @@ public:
 
     HRESULT WINAPI SetMasterClock(DMReferenceClock *pClock) override
     {
-        if (!pClock || !tt_mem_readable(pClock, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_slots(pClock, { 3 })) return E_POINTER;
         ComRef<DMReferenceClock> next = ComRef<DMReferenceClock>::retain(pClock);
         ComRef<DMReferenceClock> old;
         {
@@ -3036,12 +3036,16 @@ public:
 
     HRESULT WINAPI PlayBuffer(IDirectMusicBuffer_ *pBuffer) override
     {
-        if (!pBuffer || !tt_mem_readable(pBuffer, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_slots(pBuffer, { 9, 10, 11 })) return E_POINTER;
         BYTE *raw = nullptr;
         DWORD used = 0;
         REFERENCE_TIME start = 0;
-        if (pBuffer->GetRawBufferPtr(&raw) < 0 || pBuffer->GetUsedBytes(&used) < 0) return E_INVALIDARG;
-        (void)pBuffer->GetStartTime(&start);
+        HRESULT hr1 = E_FAIL, hr2 = E_FAIL;
+        { tt::AppCall app; hr1 = pBuffer->GetRawBufferPtr(&raw); }
+        if (hr1 < 0) return E_INVALIDARG;
+        { tt::AppCall app; hr2 = pBuffer->GetUsedBytes(&used); }
+        if (hr2 < 0) return E_INVALIDARG;
+        { tt::AppCall app; (void)pBuffer->GetStartTime(&start); }
         return synth_ ? synth_->PlayBuffer(start, raw, used) : S_OK;
     }
     HRESULT WINAPI SetReadNotificationHandle(HANDLE) override { return E_NOTIMPL; }
@@ -3098,7 +3102,7 @@ public:
             if (hr >= 0) return hr;
         }
         if (clock_) {
-            clock_.get()->AddRef();
+            if (!tt::com_addref_safe(clock_.get())) return E_POINTER;
             *ppClock = clock_.get();
             return S_OK;
         }
@@ -3369,7 +3373,7 @@ public:
         }
         if (pguidClock) memcpy(pguidClock, &cg, sizeof(GUID));
         if (ppReferenceClock && clk) {
-            clk.get()->AddRef();
+            if (!tt::com_addref_safe(clk.get())) return E_POINTER;
             *ppReferenceClock = clk.get();
         }
         return S_OK;
@@ -3419,7 +3423,7 @@ public:
 
     HRESULT WINAPI SetExternalMasterClock(DMReferenceClock *pClock) override
     {
-        if (!pClock || !tt_mem_readable(pClock, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_slots(pClock, { 3 })) return E_POINTER;
         ComRef<DMReferenceClock> next = ComRef<DMReferenceClock>::retain(pClock);
         ComRef<DMReferenceClock> old;
         {
@@ -4259,7 +4263,7 @@ public:
                 if (te.tool.get() == pTool) return DMUS_E_ALREADY_EXISTS_;
             }
             size_t pos = (lIndex < 0) ? 0u : ((size_t)lIndex < tools_.size() ? (size_t)lIndex : tools_.size());
-            tools_.insert(tools_.begin() + (ptrdiff_t)pos, { ref, std::move(pch) });
+            tools_.insert(tools_.begin() + (ptrdiff_t)pos, { std::move(ref), std::move(pch) });
         }
         if (tt_probe_com_slots(pTool, { 3 })) {
             tt::AppCall app;
@@ -4930,13 +4934,13 @@ public:
         ComRef<IDirectMusicGraph_> g;
         { tt::ScopedLock l(mtx_); g = graph_; }
         if (!g) return DMUS_E_NOT_FOUND_;
-        g.get()->AddRef();
+        if (!tt::com_addref_safe(g.get())) return E_POINTER;
         *ppGraph = g.get();
         return S_OK;
     }
     HRESULT WINAPI SetGraph(IDirectMusicGraph_ *pGraph) override
     {
-        if (pGraph && !tt_mem_readable(pGraph, sizeof(void *))) return E_POINTER;
+        if (pGraph && !tt_probe_com_slots(pGraph, { 0 })) return E_POINTER;
         ComRef<IDirectMusicGraph_> next = ComRef<IDirectMusicGraph_>::retain(pGraph);
         ComRef<IDirectMusicGraph_> old;
         { tt::ScopedLock l(mtx_); old = std::move(graph_); graph_ = std::move(next); }
@@ -5144,7 +5148,7 @@ public:
                 n->hdr.mtTime = (MUSIC_TIME_)((uint32_t)n->hdr.mtTime + (uint32_t)delta);
                 n->bFlags &= (BYTE)~1;
                 n->nOffset = 0;
-                if (pPerf && tt_mem_readable(pPerf, sizeof(void *))) (void)pPerf->MusicToReferenceTime(n->hdr.mtTime, &n->hdr.rtTime);
+                if (tt_probe_com_slots(pPerf, { 12 })) { tt::AppCall app; (void)pPerf->MusicToReferenceTime(n->hdr.mtTime, &n->hdr.rtTime); }
                 return DMUS_S_REQUEUE_;
             }
         }
@@ -6439,18 +6443,32 @@ public:
         }
         DWORD sz = pSrc->dwSize;
         if (sz < sizeof(DMUS_PMSG_) || sz > recorded_sz || !tt_mem_readable(pSrc, sz)) return E_INVALIDARG;
+        void *src_tool = pSrc->pTool, *src_graph = pSrc->pGraph, *src_user = pSrc->punkUser;
+        tt::CallRefs refs;
+        void *kept_tool = nullptr, *kept_graph = nullptr, *kept_user = nullptr;
+        if (src_tool && tt::com_addref_safe((DMUnknown *)src_tool)) {
+            kept_tool = src_tool;
+            refs.hold(kept_tool, dm_callref_release);
+        }
+        if (src_graph && tt::com_addref_safe((DMUnknown *)src_graph)) {
+            kept_graph = src_graph;
+            refs.hold(kept_graph, dm_callref_release);
+        }
+        if (src_user && tt::com_addref_safe((DMUnknown *)src_user)) {
+            kept_user = src_user;
+            refs.hold(kept_user, dm_callref_release);
+        }
         DMUS_PMSG_ *dst = nullptr;
         HRESULT hr = AllocPMsg(sz, &dst);
         if (hr < 0) return hr;
         memcpy(dst, pSrc, sz);
         dst->dwSize = sz; /* restore against concurrent guest dwSize tampering */
-        void *src_tool = dst->pTool, *src_graph = dst->pGraph, *src_user = dst->punkUser;
-        dst->pTool = nullptr;
-        dst->pGraph = nullptr;
-        dst->punkUser = nullptr;
-        if (src_tool && tt::com_addref_safe((DMUnknown *)src_tool)) dst->pTool = src_tool;
-        if (src_graph && tt::com_addref_safe((DMUnknown *)src_graph)) dst->pGraph = src_graph;
-        if (src_user && tt::com_addref_safe((DMUnknown *)src_user)) dst->punkUser = src_user;
+        dst->pTool = kept_tool;
+        dst->pGraph = kept_graph;
+        dst->punkUser = kept_user;
+        if (kept_user) refs.give(kept_user);
+        if (kept_graph) refs.give(kept_graph);
+        if (kept_tool) refs.give(kept_tool);
         *ppCopy = dst;
         return S_OK;
     }
@@ -6466,7 +6484,7 @@ public:
     }
     HRESULT WINAPI SetGraph(IDirectMusicGraph_ *pGraph) override
     {
-        if (pGraph && !tt_mem_readable(pGraph, sizeof(void *))) return E_POINTER;
+        if (pGraph && !tt_probe_com_slots(pGraph, { 0 })) return E_POINTER;
         ComRef<IDirectMusicGraph_> next = ComRef<IDirectMusicGraph_>::retain(pGraph);
         ComRef<IDirectMusicGraph_> old;
         { tt::ScopedLock l(mtx_); old = std::move(graph_); graph_ = std::move(next); }
@@ -6825,9 +6843,10 @@ public:
         }
         auto *ap = new (std::nothrow) DirectMusicAudioPathObj(this, dwPChannelCount ? dwPChannelCount : 16, fActivate != FALSE);
         if (!ap) return E_OUTOFMEMORY;
+        tt::CallRefs ap_refs;
+        ap_refs.hold(ap, dm_callref_release);
         if (ds_unk && tt_probe_com_slots(ds_unk.get(), { 0 })) {
-            tt::CallRefs refs;
-            refs.hold(ap, dm_callref_release);
+            tt::CallRefs ds_refs;
             IDirectSound_dm *ds = nullptr;
             HRESULT qhr = E_NOINTERFACE;
             { tt::AppCall app; qhr = ds_unk.get()->QueryInterface(&IID_IDirectSound8_, (void **)&ds); }
@@ -6836,7 +6855,7 @@ public:
                 { tt::AppCall app; qhr = ds_unk.get()->QueryInterface(&IID_IDirectSound_, (void **)&ds); }
             }
             if (qhr >= 0 && ds) {
-                refs.hold(ds, dm_callref_release);
+                ds_refs.hold(ds, dm_callref_release);
                 if (tt_probe_com_slots(ds, { 3 })) {
                     WAVEFORMATEX_dm wf = {};
                     wf.wFormatTag = 1;
@@ -6854,19 +6873,19 @@ public:
                     HRESULT chr = E_FAIL;
                     { tt::AppCall app; chr = ds->CreateSoundBuffer(&bd, &dsbuf, nullptr); }
                     if (chr >= 0 && dsbuf) {
-                        refs.hold(dsbuf, dm_callref_release);
+                        ds_refs.hold(dsbuf, dm_callref_release);
                         ap->attach_buffer(static_cast<DMUnknown *>(dsbuf));
                     }
                 }
             }
-            refs.give(ap);
         }
+        ap_refs.give(ap);
         *ppNewPath = ap;
         return S_OK;
     }
     HRESULT WINAPI SetDefaultAudioPath(IDirectMusicAudioPath_ *pAudioPath) override
     {
-        if (pAudioPath && !tt_mem_readable(pAudioPath, sizeof(void *))) return E_POINTER;
+        if (pAudioPath && !tt_probe_com_slots(pAudioPath, { 0 })) return E_POINTER;
         ComRef<IDirectMusicAudioPath_> next = ComRef<IDirectMusicAudioPath_>::retain(pAudioPath);
         ComRef<IDirectMusicAudioPath_> old;
         { tt::ScopedLock l(mtx_); old = std::move(default_ap_); default_ap_ = std::move(next); }
@@ -7085,16 +7104,17 @@ public:
     HRESULT WINAPI AutoTransition(IDirectMusicPerformance8_ *pPerf, IDirectMusicSegment8_ *pToSeg, WORD, DWORD, IDirectMusicChordMap_ *,
                                   IDirectMusicSegment8_ **ppTransSeg, IDirectMusicSegmentState8_ **ppToSegState, IDirectMusicSegmentState8_ **ppTransSegState) override
     {
-        if (!pPerf || !tt_mem_readable(pPerf, sizeof(void *))) return E_POINTER;
+        if (!tt_probe_com_slots(pPerf, { 4 })) return E_POINTER;
         if (ppTransSeg && !tt_probe_out_ptr((void **)ppTransSeg)) return E_POINTER;
         if (ppToSegState && !tt_probe_out_ptr((void **)ppToSegState)) return E_POINTER;
         if (ppTransSegState && !tt_probe_out_ptr((void **)ppTransSegState)) return E_POINTER;
         auto *trans = new (std::nothrow) DirectMusicSegmentObj();
         if (!trans) return E_OUTOFMEMORY;
-        if (ppTransSegState) (void)pPerf->PlaySegment(trans, 0, 0, ppTransSegState);
-        if (pToSeg && ppToSegState) (void)pPerf->PlaySegment(pToSeg, 0, 0, ppToSegState);
-        if (ppTransSeg) *ppTransSeg = trans;
-        else trans->Release();
+        tt::CallRefs refs;
+        refs.hold(trans, dm_callref_release);
+        if (ppTransSegState) { tt::AppCall app; (void)pPerf->PlaySegment(trans, 0, 0, ppTransSegState); }
+        if (pToSeg && ppToSegState) { tt::AppCall app; (void)pPerf->PlaySegment(pToSeg, 0, 0, ppToSegState); }
+        if (ppTransSeg) { refs.give(trans); *ppTransSeg = trans; }
         return S_OK;
     }
     HRESULT WINAPI ComposeTemplateFromShape(WORD wNumMeasures, WORD, BOOL, BOOL, WORD, IDirectMusicSegment8_ **ppTemplate) override
@@ -7523,9 +7543,9 @@ public:
             return S_OK;
         }
         if (holder->kind == VarHolder::Var) return tt_VariantCopy(pvarValue, &holder->var);
+        if (holder->obj && !tt::com_addref_safe(holder->obj.get())) return E_POINTER;
         pvarValue->vt = VT_UNKNOWN;
         pvarValue->punkVal = (tt::IUnknown *)holder->obj.get();
-        if (holder->obj) holder->obj.get()->AddRef();
         return S_OK;
     }
 
@@ -7575,7 +7595,7 @@ public:
         clear_err(pErrorInfo, S_OK);
         std::u16string nm;
         if (!read_wstr_safe(pwszVar, DMUS_MAX_NAME_, nm)) return E_POINTER;
-        if (punkValue && !tt_mem_readable(punkValue, sizeof(void *))) return E_POINTER;
+        if (punkValue && !tt_probe_com_slots(punkValue, { 0 })) return E_POINTER;
         auto holder = std::make_shared<VarHolder>();
         holder->kind = VarHolder::Obj;
         holder->obj = ComRef<DMUnknown>::retain(punkValue);
@@ -7615,7 +7635,8 @@ public:
             return DMUS_E_SCRIPT_VARIABLE_NOT_FOUND_;
         }
         clear_err(pErrorInfo, S_OK);
-        return obj->QueryInterface(&iid, ppv);
+        if (!tt_probe_com_slots(obj, { 0 })) return E_POINTER;
+        { tt::AppCall app; return obj->QueryInterface(&iid, ppv); }
     }
 
     HRESULT WINAPI EnumRoutine(DWORD dwIndex, WCHAR *pwszName) override
@@ -8044,7 +8065,8 @@ public:
             }
         }
 
-        return dmobj.get()->QueryInterface(&want_iid, ppv);
+        if (!tt_probe_com_slots(dmobj.get(), { 0 })) return E_POINTER;
+        { tt::AppCall app; return dmobj.get()->QueryInterface(&want_iid, ppv); }
     }
 
     HRESULT WINAPI SetObject(DMUS_OBJECTDESC_ *pDesc) override

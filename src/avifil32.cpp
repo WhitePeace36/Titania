@@ -3993,7 +3993,8 @@ HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ 
     HRESULT lock_err = AVIERR_OK_;
 
     /* A contiguous cut can split at most 2 boundary segments; pre-retain fresh boxes off-lock
-     * so the replaced segment's ComBoxNode releases off-lock without ever calling AddRef under mutex_. */
+     * so the replaced segment's ComBoxNode drops to 0 and calls Release() off-lock (tests/mfwriter.c C3)
+     * without ever invoking guest AddRef/Release while holding mutex_. */
     struct SplitSlot {
         tt::ComBoxNode<IAVIStream_> *orig = nullptr;
         tt::ComBoxNode<IAVIStream_> *fresh = nullptr;
@@ -4098,22 +4099,25 @@ HRESULT EditableStreamImpl::edit_cut(LONG *plStart, LONG *plLength, IAVIStream_ 
         }
     }
 
+    /* Hold cut_slice in outer CallRefs so any unwind during unused split / to_release unpins it */
+    tt::CallRefs cut_refs;
+    for (size_t i = cut_slice.size(); i--; )
+        if (cut_slice[i].src) cut_refs.hold(cut_slice[i].src, unpin_box);
     {
-        tt::CallRefs rem_refs;
-        for (size_t i = 0; i < n_splits; i++) {
-            if (splits[i].fresh) rem_refs.hold(splits[i].fresh, unpin_box);
-        }
+        tt::CallRefs rel_refs;
+        for (size_t i = to_release.size(); i--; )
+            if (to_release[i].src) rel_refs.hold(to_release[i].src, unpin_box);
+        for (size_t i = 0; i < n_splits; i++)
+            if (splits[i].fresh) rel_refs.hold(splits[i].fresh, unpin_box);
+        to_release.clear();
     }
     if (lock_err != AVIERR_OK_) return lock_err;
 
-    release_segs(to_release);
-
     if (ppResult) {
         EditableStreamImpl *res = new (std::nothrow) EditableStreamImpl();
-        if (!res) {
-            release_segs(cut_slice);
-            return AVIERR_MEMORY_;
-        }
+        if (!res) return AVIERR_MEMORY_;
+        for (size_t i = 0; i < cut_slice.size(); i++)
+            if (cut_slice[i].src) cut_refs.give(cut_slice[i].src);
         res->init_from_slice(base_info, std::move(cut_slice), actual_len);
         *ppResult = res;
     }

@@ -116,6 +116,7 @@ typedef struct {
     LONG addrefs;
     LONG releases;
     int  throw_on_addref;
+    int  throw_on_release;
     int  throw_on_readfmt;
     int  throw_on_find;
 } MockAviStream;
@@ -141,7 +142,12 @@ static ULONG WINAPI mock_avi_addref(void *self)
 static ULONG WINAPI mock_avi_release(void *self)
 {
     MockAviStream *m = (MockAviStream *)self;
-    return (ULONG)InterlockedIncrement(&m->releases);
+    LONG n = InterlockedIncrement(&m->releases);
+    if (m->throw_on_release) {
+        m->throw_on_release = 0;
+        RaiseException(EX_H12_UNWIND, 0, 0, NULL);
+    }
+    return (ULONG)n;
 }
 static HRESULT WINAPI mock_avi_create(void *self, LPARAM l1, LPARAM l2)
 {
@@ -288,6 +294,7 @@ static void test_h12m6_avifil32(void)
 
     void (WINAPI *pAVIFileInit)(void) = (void *)GetProcAddress(hm, "AVIFileInit");
     void (WINAPI *pAVIFileExit)(void) = (void *)GetProcAddress(hm, "AVIFileExit");
+    HRESULT (WINAPI *pStreamCreate)(PAVISTREAM *, LONG, LONG, CLSID *) = (void *)GetProcAddress(hm, "AVIStreamCreate");
     HRESULT (WINAPI *pCreateEditable)(PAVISTREAM *, PAVISTREAM) = (void *)GetProcAddress(hm, "CreateEditableStream");
     HRESULT (WINAPI *pEditClone)(PAVISTREAM, PAVISTREAM *) = (void *)GetProcAddress(hm, "EditStreamClone");
     HRESULT (WINAPI *pEditCopy)(PAVISTREAM, LONG *, LONG *, PAVISTREAM *) = (void *)GetProcAddress(hm, "EditStreamCopy");
@@ -507,6 +514,45 @@ static void test_h12m6_avifil32(void)
     CHECK(unwound2 && g_exc_code == EX_H12_UNWIND && ed2 == NULL,
           "H12M-6 CreateEditableStream AddRef unwind clean");
 
+    /* 1d. R1-1: EditStreamCut unwind in coalesced segment Release() must unpin cut_slice via CallRefs */
+    if (pStreamCreate) {
+        MockAviStream mock_a, mock_b;
+        memset(&mock_a, 0, sizeof(mock_a)); mock_a.vtbl = g_mock_avi_vtbl;
+        memset(&mock_b, 0, sizeof(mock_b)); mock_b.vtbl = g_mock_avi_vtbl;
+        PAVISTREAM ed3 = NULL;
+        hr = pStreamCreate(&ed3, 0, 0, NULL);
+        CHECK(hr == S_OK && ed3 != NULL, "R1-1 AVIStreamCreate ed3");
+        if (ed3) {
+            LONG p = 0, l = 0;
+            CHECK(pEditPaste(ed3, &p, &l, (PAVISTREAM)&mock_a, 0, 2) == S_OK, "R1-1 paste a1");
+            p = 2; CHECK(pEditPaste(ed3, &p, &l, (PAVISTREAM)&mock_b, 0, 2) == S_OK, "R1-1 paste b");
+            p = 4; CHECK(pEditPaste(ed3, &p, &l, (PAVISTREAM)&mock_a, 2, 8) == S_OK, "R1-1 paste a2");
+            /* Cutting [2..4) removes b into cut_slice and coalesces a1+a2 -> drops a2's ComBoxNode to 0 -> Release() unwinds! */
+            LONG cs = 2, cl = 2;
+            PAVISTREAM cut_out3 = NULL;
+            mock_a.throw_on_release = 1;
+            int unwound3 = 0;
+            if (setjmp(g_jb) == 0) {
+                g_armed = 1;
+                (void)pEditCut(ed3, &cs, &cl, &cut_out3);
+                g_armed = 0;
+            } else {
+                unwound3 = 1;
+            }
+            CHECK(unwound3 && g_exc_code == EX_H12_UNWIND && cut_out3 == NULL,
+                  "R1-1 EditStreamCut coalesce Release unwind (unwound=%d code=0x%lx)",
+                  unwound3, (unsigned long)g_exc_code);
+            CHECK(avi_stream_not_deadlocked(pInfoW, ed3), "R1-1 ed3 not deadlocked after Release unwind");
+            CHECK(mock_b.addrefs == 1 && mock_b.releases == 1,
+                  "R1-1 EditStreamCut unwind leaked cut_slice pin on mock_b (addrefs=%ld releases=%ld)",
+                  (long)mock_b.addrefs, (long)mock_b.releases);
+            pRelease(ed3);
+            CHECK(mock_a.addrefs == mock_a.releases,
+                  "R1-1 mock_a refs balanced (addrefs=%ld releases=%ld)",
+                  (long)mock_a.addrefs, (long)mock_a.releases);
+        }
+    }
+
     pAVIFileExit();
 }
 
@@ -645,6 +691,14 @@ DEFINE_GUID(T_CLSID_DMSink,   0xAEC17CE3, 0xA514, 0x11D1, 0xAF, 0xA6, 0x00, 0xAA
 DEFINE_GUID(T_IID_DMSink,     0x09823663, 0x5C85, 0x11D2, 0xAF, 0xA6, 0x00, 0xAA, 0x00, 0x24, 0xD8, 0xB6);
 DEFINE_GUID(T_CLSID_DMCol,    0x480FF4B0, 0x28B2, 0x11D1, 0xBE, 0xF7, 0x00, 0xC0, 0x4F, 0xBF, 0x8F, 0xEF);
 DEFINE_GUID(T_IID_DMCol,      0xD2AC287C, 0xB39B, 0x11D1, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xB1, 0xBD);
+DEFINE_GUID(T_CLSID_DM8,      0x636B9F10, 0x0C7D, 0x11D1, 0x95, 0xB2, 0x00, 0x20, 0xAF, 0xDC, 0x74, 0x21);
+DEFINE_GUID(T_IID_DM8,        0x2D3629F7, 0x813D, 0x4939, 0x85, 0x08, 0xF0, 0x5C, 0x6B, 0x75, 0xFD, 0x97);
+DEFINE_GUID(T_CLSID_DMGraph,  0xD2AC2884, 0xB39B, 0x11D1, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xB1, 0xBD);
+DEFINE_GUID(T_IID_DMGraph,    0x2BEFC277, 0x5497, 0x11D2, 0xBC, 0xCB, 0x00, 0xA0, 0xC9, 0x22, 0xE6, 0xEB);
+DEFINE_GUID(T_CLSID_DMComp,   0xD2AC2890, 0xB39B, 0x11D1, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xB1, 0xBD);
+DEFINE_GUID(T_IID_DMComp,     0xD2AC28BF, 0xB39B, 0x11D1, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xB1, 0xBD);
+DEFINE_GUID(T_CLSID_DMScript, 0x810B5013, 0xE88D, 0x11D2, 0x8B, 0xC1, 0x00, 0x60, 0x08, 0x93, 0xB1, 0xB6);
+DEFINE_GUID(T_IID_DMScript,   0x2252373A, 0x5814, 0x489B, 0x82, 0x09, 0x31, 0xFE, 0xDE, 0xBA, 0xF1, 0x37);
 
 typedef struct {
     DWORD      dwSize;
@@ -682,6 +736,8 @@ typedef struct {
     LONG addrefs;
     LONG releases;
     int  throw_in_process;
+    int  throw_in_addref;
+    int  throw_in_init;
 } MockDMTool;
 
 static HRESULT WINAPI mock_tool_qi(void *self, const GUID *riid, void **ppv)
@@ -694,13 +750,27 @@ static HRESULT WINAPI mock_tool_qi(void *self, const GUID *riid, void **ppv)
 }
 static ULONG WINAPI mock_tool_ar(void *self)
 {
-    return (ULONG)InterlockedIncrement(&((MockDMTool *)self)->addrefs);
+    MockDMTool *t = (MockDMTool *)self;
+    if (t->throw_in_addref) {
+        t->throw_in_addref = 0;
+        RaiseException(EX_H12_UNWIND, 0, 0, NULL);
+    }
+    return (ULONG)InterlockedIncrement(&t->addrefs);
 }
 static ULONG WINAPI mock_tool_rel(void *self)
 {
     return (ULONG)InterlockedIncrement(&((MockDMTool *)self)->releases);
 }
-static HRESULT WINAPI mock_tool_init(void *self, void *g) { (void)self; (void)g; return S_OK; }
+static HRESULT WINAPI mock_tool_init(void *self, void *g)
+{
+    MockDMTool *t = (MockDMTool *)self;
+    (void)g;
+    if (t->throw_in_init) {
+        t->throw_in_init = 0;
+        RaiseException(EX_H12_UNWIND, 0, 0, NULL);
+    }
+    return S_OK;
+}
 static HRESULT WINAPI mock_tool_stub1(void *self, void *a) { (void)self; (void)a; return E_NOTIMPL; }
 static HRESULT WINAPI mock_tool_stub2(void *self, void *a, DWORD b) { (void)self; (void)a; (void)b; return E_NOTIMPL; }
 static HRESULT WINAPI mock_tool_process(void *self, void *perf, T_DMUS_PMSG *msg)
@@ -823,7 +893,7 @@ static void test_h12m13_dmusic(void)
         hr = ((pAllocPMsg)vt[16])(perf, sizeof(T_DMUS_PMSG), &tmsg);
         CHECK(hr == S_OK && tmsg != NULL, "AllocPMsg for SendPMsg unwind");
         if (tmsg) {
-            MockDMTool mtool = { g_mock_tool_vtbl, 0, 0, 1 };
+            MockDMTool mtool = { g_mock_tool_vtbl, 0, 0, 1, 0, 0 };
             tmsg->dwFlags = 2u /* DMUS_PMSGF_MUSICTIME */;
             tmsg->pTool = &mtool;
             int unwound = 0;
@@ -847,7 +917,7 @@ static void test_h12m13_dmusic(void)
         T_DMUS_PMSG *bmsg = NULL;
         hr = ((pAllocPMsg)vt[16])(perf, sizeof(T_DMUS_PMSG), &bmsg);
         if (bmsg) {
-            MockDMTool btool = { g_bad_slot7_tool_vtbl, 0, 0, 0 };
+            MockDMTool btool = { g_bad_slot7_tool_vtbl, 0, 0, 0, 0, 0 };
             bmsg->dwFlags = 2u;
             bmsg->pTool = &btool;
             int av = 0;
@@ -885,8 +955,101 @@ static void test_h12m13_dmusic(void)
         }
         CHECK(!av && hr == E_POINTER, "H12M-13d StopEx bad vtable (av=%d hr=0x%lx)", av, (unsigned long)hr);
 
+        /* R1-2: ClonePMsg unwind in second AddRef() (pGraph) must release already-AddRef'd pTool */
+        T_DMUS_PMSG *cmsg = NULL;
+        hr = ((pAllocPMsg)vt[16])(perf, sizeof(T_DMUS_PMSG), &cmsg);
+        if (cmsg) {
+            MockDMTool t_ok  = { g_mock_tool_vtbl, 0, 0, 0, 0, 0 };
+            MockDMTool t_thr = { g_mock_tool_vtbl, 0, 0, 0, 1, 0 };
+            cmsg->pTool = &t_ok;
+            cmsg->pGraph = &t_thr;
+            T_DMUS_PMSG *copy2 = NULL;
+            int unwound = 0;
+            if (setjmp(g_jb) == 0) {
+                g_armed = 1;
+                (void)((pClonePMsg)vt[47])(perf, cmsg, &copy2);
+                g_armed = 0;
+            } else {
+                unwound = 1;
+            }
+            CHECK(unwound && g_exc_code == EX_H12_UNWIND && copy2 == NULL,
+                  "R1-2 ClonePMsg pGraph AddRef unwind (unwound=%d code=0x%lx)", unwound, (unsigned long)g_exc_code);
+            CHECK(t_ok.addrefs == 1 && t_ok.releases == 1,
+                  "R1-2 ClonePMsg leaked pTool on pGraph AddRef unwind (addrefs=%ld releases=%ld)",
+                  (long)t_ok.addrefs, (long)t_ok.releases);
+            cmsg->pTool = NULL;
+            cmsg->pGraph = NULL;
+            ((pFreePMsg)vt[17])(perf, cmsg);
+        }
+
         ((pCloseDown)vt[38])(perf);
         ((pRelease)vt[2])(perf);
+    }
+
+    /* R1-3: Graph::InsertTool unwind in pTool->Init() must not leak local ref pin */
+    void **graph = NULL;
+    hr = CoCreateInstance(&T_CLSID_DMGraph, NULL, CLSCTX_INPROC_SERVER, &T_IID_DMGraph, (void **)&graph);
+    CHECK(hr == S_OK && graph != NULL, "CoCreateInstance(DirectMusicGraph) hr=0x%lx", (unsigned long)hr);
+    if (graph) {
+        void **gvt = (void **)*graph;
+        typedef HRESULT (WINAPI *pInsertTool)(void *, void *, DWORD *, DWORD, LONG);
+        typedef HRESULT (WINAPI *pRemoveTool)(void *, void *);
+        typedef ULONG   (WINAPI *pRelease)(void *);
+        MockDMTool itool = { g_mock_tool_vtbl, 0, 0, 0, 0, 1 };
+        int unwound = 0;
+        if (setjmp(g_jb) == 0) {
+            g_armed = 1;
+            (void)((pInsertTool)gvt[4])(graph, &itool, NULL, 0, 0);
+            g_armed = 0;
+        } else {
+            unwound = 1;
+        }
+        CHECK(unwound && g_exc_code == EX_H12_UNWIND, "R1-3 Graph::InsertTool Init() unwind");
+        ((pRemoveTool)gvt[6])(graph, &itool);
+        ((pRelease)gvt[2])(graph);
+        CHECK(itool.addrefs == 1 && itool.releases == 1,
+              "R1-3 Graph::InsertTool leaked ref on Init() unwind (addrefs=%ld releases=%ld)",
+              (long)itool.addrefs, (long)itool.releases);
+    }
+
+    /* R1-4 (i386): Composer::AutoTransition & Script::SetVariableObject & Segment::SetGraph bad vtable */
+    void **comp = NULL;
+    hr = CoCreateInstance(&T_CLSID_DMComp, NULL, CLSCTX_INPROC_SERVER, &T_IID_DMComp, (void **)&comp);
+    CHECK(hr == S_OK && comp != NULL, "CoCreateInstance(DirectMusicComposer) hr=0x%lx", (unsigned long)hr);
+    if (comp) {
+        void **cvt = (void **)*comp;
+        typedef HRESULT (WINAPI *pAutoTrans)(void *, void *, void *, WORD, DWORD, void *, void **, void **, void **);
+        typedef ULONG   (WINAPI *pRelease)(void *);
+        int av = 0;
+        if (setjmp(g_jb) == 0) {
+            g_armed = 1;
+            hr = ((pAutoTrans)cvt[6])(comp, &bad_obj, NULL, 0, 0, NULL, NULL, NULL, NULL);
+            g_armed = 0;
+        } else {
+            av = 1;
+        }
+        CHECK(!av && hr == E_POINTER, "R1-4 Composer::AutoTransition bad vtable (av=%d hr=0x%lx)", av, (unsigned long)hr);
+        ((pRelease)cvt[2])(comp);
+    }
+
+    void **scr = NULL;
+    hr = CoCreateInstance(&T_CLSID_DMScript, NULL, CLSCTX_INPROC_SERVER, &T_IID_DMScript, (void **)&scr);
+    CHECK(hr == S_OK && scr != NULL, "CoCreateInstance(DirectMusicScript) hr=0x%lx", (unsigned long)hr);
+    if (scr) {
+        void **rvt = (void **)*scr;
+        typedef HRESULT (WINAPI *pSetVarObj)(void *, WCHAR *, void *, void *);
+        typedef ULONG   (WINAPI *pRelease)(void *);
+        WCHAR vname[] = L"badobj";
+        int av = 0;
+        if (setjmp(g_jb) == 0) {
+            g_armed = 1;
+            hr = ((pSetVarObj)rvt[9])(scr, vname, &bad_obj, NULL);
+            g_armed = 0;
+        } else {
+            av = 1;
+        }
+        CHECK(!av && hr == E_POINTER, "R1-4 Script::SetVariableObject bad vtable (av=%d hr=0x%lx)", av, (unsigned long)hr);
+        ((pRelease)rvt[2])(scr);
     }
 
     void **seg = NULL;
@@ -895,6 +1058,7 @@ static void test_h12m13_dmusic(void)
     if (seg) {
         void **svt = (void **)*seg;
         typedef HRESULT (WINAPI *pInsertTrack)(void *, void *, DWORD);
+        typedef HRESULT (WINAPI *pSetGraph)(void *, void *);
         typedef ULONG   (WINAPI *pRelease)(void *);
         int av = 0;
         if (setjmp(g_jb) == 0) {
@@ -906,9 +1070,65 @@ static void test_h12m13_dmusic(void)
         }
         CHECK(!av && hr == E_POINTER, "H12M-13f Segment::InsertTrack bad vtable (av=%d hr=0x%lx)",
               av, (unsigned long)hr);
+        av = 0;
+        if (setjmp(g_jb) == 0) {
+            g_armed = 1;
+            hr = ((pSetGraph)svt[15])(seg, &bad_obj);
+            g_armed = 0;
+        } else {
+            av = 1;
+        }
+        CHECK(!av && hr == E_POINTER, "R1-4 Segment::SetGraph bad vtable (av=%d hr=0x%lx)",
+              av, (unsigned long)hr);
         ((pRelease)svt[2])(seg);
     }
 #endif
+
+    /* R1-4 (both arches): DirectMusic8::SetExternalMasterClock & Port::PlayBuffer bad vtable */
+    void **dm8 = NULL;
+    hr = CoCreateInstance(&T_CLSID_DM8, NULL, CLSCTX_INPROC_SERVER, &T_IID_DM8, (void **)&dm8);
+    CHECK(hr == S_OK && dm8 != NULL, "CoCreateInstance(DirectMusic8) hr=0x%lx", (unsigned long)hr);
+    if (dm8) {
+        void **dvt = (void **)*dm8;
+        typedef HRESULT (WINAPI *pCreatePort)(void *, const GUID *, void *, void **, void *);
+        typedef HRESULT (WINAPI *pSetDS)(void *, void *, HWND);
+        typedef HRESULT (WINAPI *pSetExtClk)(void *, void *);
+        typedef ULONG   (WINAPI *pRelease)(void *);
+        int av = 0;
+        if (setjmp(g_jb) == 0) {
+            g_armed = 1;
+            hr = ((pSetExtClk)dvt[12])(dm8, &bad_obj);
+            g_armed = 0;
+        } else {
+            av = 1;
+        }
+        CHECK(!av && hr == E_POINTER, "R1-4 DirectMusic::SetExternalMasterClock bad vtable (av=%d hr=0x%lx)",
+              av, (unsigned long)hr);
+
+        (void)((pSetDS)dvt[11])(dm8, NULL, NULL);
+        struct { DWORD dwSize; DWORD dwValidParams; DWORD rest[8]; } pp;
+        memset(&pp, 0, sizeof(pp));
+        pp.dwSize = sizeof(pp);
+        void **port = NULL;
+        hr = ((pCreatePort)dvt[5])(dm8, &T_CLSID_DMSynth, &pp, (void **)&port, NULL);
+        CHECK(hr == S_OK && port != NULL, "DirectMusic::CreatePort hr=0x%lx", (unsigned long)hr);
+        if (port) {
+            void **pvt = (void **)*port;
+            typedef HRESULT (WINAPI *pPlayBuf)(void *, void *);
+            av = 0;
+            if (setjmp(g_jb) == 0) {
+                g_armed = 1;
+                hr = ((pPlayBuf)pvt[3])(port, &bad_obj);
+                g_armed = 0;
+            } else {
+                av = 1;
+            }
+            CHECK(!av && hr == E_POINTER, "R1-4 Port::PlayBuffer bad vtable (av=%d hr=0x%lx)",
+                  av, (unsigned long)hr);
+            ((pRelease)pvt[2])(port);
+        }
+        ((pRelease)dvt[2])(dm8);
+    }
 
     /* 13e. Loader8::GetObject (DMUS_OBJ_STREAM=0x800), CacheObject, ReleaseObjectByUnknown with bogus vtable */
     void **loader = NULL;
