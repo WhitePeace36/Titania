@@ -86,8 +86,9 @@ static __attribute__((noinline)) void clobber_stack(void)
  * H13U-1: Menu tracking & menu_hold longjmp unwind
  * ============================================================================ */
 static jmp_buf g_menu_jb;
-static int g_menu_mode; /* 1=jump in WM_INITMENUPOPUP, 2=post for WH_MSGFILTER, 3=normal close, 4=jump in MN_GETHMENU */
+static int g_menu_mode; /* 1=jump in WM_INITMENUPOPUP, 2=post for WH_MSGFILTER, 3=normal close, 4=jump in MN_GETHMENU, 5=close then jump in WM_UNINITMENUPOPUP */
 static HMENU g_destroy_in_init;
+static HMENU g_destroy_in_uninit;
 static HWND g_popup_seen;
 static int g_cap_jump;
 static DWORD g_gui_flags_in_cb;
@@ -133,10 +134,17 @@ static LRESULT CALLBACK menu_owner_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             longjmp(g_menu_jb, 1);
         } else if (g_menu_mode == 2) {
             PostMessageW(h, WM_APP + 1, 0, 0);
-        } else if (g_menu_mode == 3) {
+        } else if (g_menu_mode == 3 || g_menu_mode == 5) {
             PostMessageW(h, WM_CANCELMODE, 0, 0);
         }
         return 0;
+    }
+    if (m == WM_UNINITMENUPOPUP && g_menu_mode == 5) {
+        if (g_destroy_in_uninit) {
+            DestroyMenu(g_destroy_in_uninit);
+            g_destroy_in_uninit = NULL;
+        }
+        longjmp(g_menu_jb, 6);
     }
     if (m == MN_GETHMENU && g_menu_mode == 4) {
         longjmp(g_menu_jb, 4);
@@ -187,9 +195,11 @@ static void test_h13u_1_menu_unwind(void)
     CHECK(owner != NULL, "H13U-1 owner window");
     if (!owner) return;
 
-    /* 1a: longjmp out of WM_INITMENUPOPUP (with DestroyMenu inside callback) */
+    /* 1a: longjmp out of WM_INITMENUPOPUP (with DestroyMenu inside callback + submenu drain probe) */
     HMENU hm1 = CreatePopupMenu();
-    AppendMenuW(hm1, MF_STRING, 101, L"Item1");
+    HMENU hsub1 = CreatePopupMenu();
+    AppendMenuW(hsub1, MF_STRING, 111, L"Sub1");
+    AppendMenuW(hm1, MF_POPUP, (UINT_PTR)hsub1, L"Item1");
     g_menu_mode = 1;
     g_destroy_in_init = hm1;
     g_gui_flags_in_cb = 0;
@@ -202,6 +212,7 @@ static void test_h13u_1_menu_unwind(void)
     CHECK((g_gui_flags_in_cb & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) == (GUI_INMENUMODE | GUI_POPUPMENUMODE),
           "H13U-1a menu mode flags active in WM_INITMENUPOPUP (got 0x%lx)", (unsigned long)g_gui_flags_in_cb);
     CHECK(g_cap_in_cb == owner, "H13U-1a capture held in WM_INITMENUPOPUP");
+    CHECK(!IsMenu(hsub1), "H13U-1a submenu destroyed after unwind (no leaked MenuRef lock_refs)");
     DWORD fl1 = cur_gui_flags();
     CHECK((fl1 & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) == 0,
           "H13U-1a menu mode flags cleared after unwind (got 0x%lx)", (unsigned long)fl1);
@@ -287,9 +298,44 @@ static void test_h13u_1_menu_unwind(void)
               "H13U-1d menu mode flags cleared after WM_CAPTURECHANGED unwind (got 0x%lx)", (unsigned long)fl4);
         struct enum_pop_ctx p4 = find_thread_popups();
         CHECK(p4.count == 0, "H13U-1d popup destroyed after WM_CAPTURECHANGED unwind (count=%d)", p4.count);
+
+        /* 1d-nonotify: TPM_NONOTIFY acquires capture in run() -> WM_CAPTURECHANGED unwind must also release capture */
+        SetCapture(cap_h);
+        g_cap_jump = 1;
+        g_menu_mode = 3;
+        if (setjmp(g_menu_jb) == 0) {
+            TrackPopupMenuEx(hm4, TPM_NONOTIFY, 50, 50, owner, NULL);
+            CHECK(0, "H13U-1d-nonotify expected longjmp from WM_CAPTURECHANGED");
+        }
+        clobber_stack();
+        CHECK(GetCapture() == NULL, "H13U-1d-nonotify capture released on WM_CAPTURECHANGED unwind (got %p)", (void *)GetCapture());
+        DWORD fl4n = cur_gui_flags();
+        CHECK((fl4n & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) == 0,
+              "H13U-1d-nonotify menu mode flags cleared after unwind (got 0x%lx)", (unsigned long)fl4n);
+        struct enum_pop_ctx p4n = find_thread_popups();
+        CHECK(p4n.count == 0, "H13U-1d-nonotify popup destroyed after unwind (count=%d)", p4n.count);
+
         DestroyMenu(hm4);
         DestroyWindow(cap_h);
     }
+
+    /* 1e: longjmp out of WM_UNINITMENUPOPUP (close_from) must drop lock_refs to 0 and destroy child submenu */
+    HMENU hm5 = CreatePopupMenu();
+    HMENU hsub5 = CreatePopupMenu();
+    AppendMenuW(hsub5, MF_STRING, 511, L"Sub5");
+    AppendMenuW(hm5, MF_POPUP, (UINT_PTR)hsub5, L"Item5");
+    g_menu_mode = 5;
+    g_destroy_in_uninit = hm5;
+    if (setjmp(g_menu_jb) == 0) {
+        TrackPopupMenuEx(hm5, 0, 30, 30, owner, NULL);
+        CHECK(0, "H13U-1e expected longjmp from WM_UNINITMENUPOPUP");
+    }
+    clobber_stack();
+    CHECK(!IsMenu(hsub5), "H13U-1e submenu destroyed after WM_UNINITMENUPOPUP unwind (no leaked MenuRef)");
+    DWORD fl5 = cur_gui_flags();
+    CHECK((fl5 & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) == 0,
+          "H13U-1e menu mode flags cleared after WM_UNINITMENUPOPUP unwind (got 0x%lx)", (unsigned long)fl5);
+    CHECK(GetCapture() == NULL, "H13U-1e capture released after WM_UNINITMENUPOPUP unwind");
 
     DestroyWindow(owner);
 }
