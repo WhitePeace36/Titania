@@ -19,6 +19,7 @@
 #include "util/file_url.h"
 #include "util/host_clock.h"
 #include "util/reg_internal.h"
+#include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1716,12 +1717,15 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     }
     void *eng = flags & 0x8 /* CERT_CHAIN_FIND_BY_ISSUER_LOCAL_MACHINE_FLAG (bug: tested 0x8000, CACHE_ONLY) */ ? (void *)1 : nullptr;
     while ((c = en(s, c))) {
-        std::vector<BYTE> v;
-        bool key = cert_get_prop(c, 2, v) || cert_get_prop(c, 5, v) || cert_get_prop(c, 78, v);
-        if (!key && !(flags & 0x4000 /* NO_KEY_FLAG */)) continue;
-        if (fbi.dwKeySpec && key && cert_get_prop(c, 6, v) && v.size() == 4) {
-            DWORD ks = 0; memcpy(&ks, v.data(), sizeof ks);
-            if (ks != fbi.dwKeySpec) continue;
+        tt::UnwindUndo c_undo((void *)c, [](void *p) { cert_free((const CERT_CONTEXT *)p); });
+        {
+            std::vector<BYTE> v;
+            bool key = cert_get_prop(c, 2, v) || cert_get_prop(c, 5, v) || cert_get_prop(c, 78, v);
+            if (!key && !(flags & 0x4000 /* NO_KEY_FLAG */)) continue;
+            if (fbi.dwKeySpec && key && cert_get_prop(c, 6, v) && v.size() == 4) {
+                DWORD ks = 0; memcpy(&ks, v.data(), sizeof ks);
+                if (ks != fbi.dwKeySpec) continue;
+            }
         }
         CHAIN_PARA cp; memset(&cp, 0, sizeof cp); cp.cbSize = offsetof(CHAIN_PARA, RequestedIssuancePolicy);
         char *usage = (char *)fbi.pszUsageIdentifier;
@@ -1729,6 +1733,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
         const CHAIN *ch = nullptr;
         DWORD cflags = flags & 0x8 ? 8 : 0;
         if (!tt_CertGetCertificateChain(eng, c, nullptr, s, &cp, cflags, nullptr, &ch)) continue;
+        tt::UnwindUndo ch_undo((void *)ch, [](void *p) { tt_CertFreeCertificateChain((const CHAIN *)p); });
         bool ok = !(usage && (ch->TrustStatus.dwErrorStatus & T_NOT_VALID_FOR_USAGE));
         DWORD ci = 0, ei = 0;
         if (ok && fbi.cIssuer) {
@@ -1751,9 +1756,12 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
                 if (fbi.pdwIssuerChainIndex) memcpy(fbi.pdwIssuerChainIndex, &ci, sizeof ci);
                 if (fbi.pdwIssuerElementIndex) memcpy(fbi.pdwIssuerElementIndex, &ei, sizeof ei);
             }
+            ch_undo.end();
+            c_undo.end();
             cert_free(c);
             return ch;
         }
+        ch_undo.end();
         tt_CertFreeCertificateChain(ch);
     }
     return (const CHAIN *)(intptr_t)fail(E_NOT_FOUND);

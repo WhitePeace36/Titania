@@ -3774,10 +3774,19 @@ static WINAPI BOOL tt_CreateProcessWithLogonW(const WCHAR *user, const WCHAR *do
     HANDLE tok = nullptr;
     if (!logon(user, domain, password, 2 /* LOGON32_LOGON_INTERACTIVE */, 0, &tok)) return FALSE;
     /* an elevated caller's is in its job (Win11 26100, q1440.start.CreateProcessWithLogonW.*); another caller's: not recorded (JOBT-1), in doubt nobody ends it */
+    tt::UnwindUndo tok_undo(tok, [](void *h) {
+        if (auto f = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")) f((HANDLE)h);
+    });
+    tt::UnwindUndo job_undo([]() -> void * { return (void *)(uintptr_t)tt_spawn_no_job; },
+                            [](void *v) { tt_spawn_no_job = (uintptr_t)v != 0; });
+    bool prev_no_job = tt_spawn_no_job;
     tt_spawn_no_job = !tt_elevated;
     BOOL ok = cpau(tok, app, cmdline, nullptr, nullptr, FALSE, creation_flags, env, curdir, si, pi);
-    tt_spawn_no_job = false;
+    job_undo.back();
+    tt_spawn_no_job = prev_no_job;
+    job_undo.end();
     DWORD err = tt_get_last_error();
+    tok_undo.end();
     if (ch) ch(tok);
     if (!ok) tt_set_last_error(err);
     return ok;

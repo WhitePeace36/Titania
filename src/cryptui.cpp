@@ -9,7 +9,9 @@
 #include "util/k32_alloc.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/unwind_undo.h"
 #include "crypt_int.h"
+#include <new>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -591,18 +593,24 @@ static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateW(const CRYP
         tt_set_last_error(E_INVALIDARG_U32_);
         return nullptr;
     }
-    /* Snapshot display store handles before invoking guest filter callback (L3) */
+    /* Snapshot display store handles onto the stack before invoking guest filter callback */
     if (s.pFilterCallback && s.cDisplayStores) {
-        std::vector<void *> stores(s.rghDisplayStores, s.rghDisplayStores + s.cDisplayStores);
+        void *stores[256];
+        memcpy(stores, s.rghDisplayStores, s.cDisplayStores * sizeof(void *));
         using enum_cert_t = const cr::CERT_CONTEXT *(WINAPI *)(void *, const cr::CERT_CONTEXT *);
+        using free_cert_t = BOOL (WINAPI *)(const cr::CERT_CONTEXT *);
         auto pEnum = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
         if (pEnum) {
-            for (void *st : stores) {
+            for (DWORD i = 0; i < s.cDisplayStores; i++) {
+                void *st = stores[i];
                 if (!st) continue;
                 const cr::CERT_CONTEXT *c = nullptr;
                 while ((c = pEnum(st, c)) != nullptr) {
+                    tt::UnwindUndo c_undo((void *)c, [](void *p) {
+                        if (auto f = c32_fn<free_cert_t>("CertFreeCertificateContext")) f((const cr::CERT_CONTEXT *)p);
+                    });
                     BOOL init_sel = FALSE;
-                    s.pFilterCallback(c, &init_sel, s.pvCallbackData);
+                    { tt::AppCall app; s.pFilterCallback(c, &init_sel, s.pvCallbackData); }
                 }
             }
         }
@@ -1231,20 +1239,42 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         auto pDup  = c32_fn<dup_cert_t>("CertDuplicateCertificateContext");
         auto pFree = c32_fn<free_cert_t>("CertFreeCertificateContext");
         if (pEnum && pDup) {
-            std::vector<void *> stores(si.rghCertStore, si.rghCertStore + si.cCertStore);
-            for (void *st : stores) {
+            void *stores[256];
+            memcpy(stores, si.rghCertStore, si.cCertStore * sizeof(void *));
+            std::vector<BYTE> *saved_subj = nullptr;
+            if (si.pFilterCallback) {
+                saved_subj = new (std::nothrow) std::vector<BYTE>(std::move(subject_data));
+                if (!saved_subj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            }
+            tt::UnwindUndo subj_undo(saved_subj, [](void *p) { delete (std::vector<BYTE> *)p; }, true);
+            for (DWORD i = 0; i < si.cCertStore; i++) {
                 if (signer) break;
+                void *st = stores[i];
                 if (!st) continue;
                 const cr::CERT_CONTEXT *c = nullptr;
                 while ((c = pEnum(st, c)) != nullptr) {
+                    tt::UnwindUndo c_undo((void *)c, [](void *p) {
+                        if (auto f = c32_fn<free_cert_t>("CertFreeCertificateContext")) f((const cr::CERT_CONTEXT *)p);
+                    });
                     BOOL init_sel = FALSE;
-                    if (!si.pFilterCallback || si.pFilterCallback(c, &init_sel, si.pvCallbackData)) {
+                    BOOL keep = TRUE;
+                    if (si.pFilterCallback) {
+                        tt::AppCall app;
+                        keep = si.pFilterCallback(c, &init_sel, si.pvCallbackData);
+                    }
+                    if (keep) {
                         signer = pDup(c);
                         owned_signer = true;
+                        c_undo.end();
                         if (pFree) pFree(c);
                         break;
                     }
                 }
+            }
+            if (saved_subj) {
+                subject_data = std::move(*saved_subj);
+                subj_undo.end();
+                delete saved_subj;
             }
         }
     } else {

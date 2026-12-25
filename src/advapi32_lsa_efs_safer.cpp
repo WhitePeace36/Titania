@@ -41,6 +41,7 @@
 #include "security_internal.h"
 #include "util/ascii.h"
 #include "util/file_save.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -979,8 +980,12 @@ static WINAPI LONG tt_LsaGetQuotasForAccount(HANDLE acct_h, QUOTA_LIMITS_ *quota
     LONG st = lsa_check_account(acct_h, ACCOUNT_VIEW_, rec);
     if (st) return st;
 
-    tt::ScopedLock lk(g_lsa3_lock);
-    memcpy(quotas_out, &rec->quotas, sizeof(QUOTA_LIMITS_));
+    QUOTA_LIMITS_ q{};
+    {
+        tt::ScopedLock lk(g_lsa3_lock);
+        q = rec->quotas;
+    }
+    if (!tt_poke_copy(quotas_out, &q, sizeof(QUOTA_LIMITS_))) return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 
@@ -1017,8 +1022,12 @@ static WINAPI LONG tt_LsaGetSystemAccessAccount(HANDLE acct_h, ULONG *access_out
     LONG st = lsa_check_account(acct_h, ACCOUNT_VIEW_, rec);
     if (st) return st;
 
-    tt::ScopedLock lk(g_lsa3_lock);
-    *access_out = rec->system_access;
+    ULONG access = 0;
+    {
+        tt::ScopedLock lk(g_lsa3_lock);
+        access = rec->system_access;
+    }
+    if (!tt_poke(access_out, access)) return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 
@@ -2755,12 +2764,16 @@ static WINAPI LONG tt_LsaIsUserArsoEnabled(const void *sid, BOOLEAN *enabled)
     if (!enabled) return ST_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(enabled, sizeof(BOOLEAN), &pst)) return (LONG)pst;
-    *enabled = FALSE;
+    BOOLEAN en = FALSE;
+    if (!tt_poke_copy(enabled, &en, sizeof(en))) return ST_ACCESS_VIOLATION_;
     std::vector<BYTE> key; LONG st = 0;
     if (!probe_sid_bytes(sid, key, &st)) return st;
-    tt::ScopedLock lk(g_lsa3_lock);
-    auto it = g_lsa_arso.find(key);
-    *enabled = (it != g_lsa_arso.end() && it->second) ? TRUE : FALSE;
+    {
+        tt::ScopedLock lk(g_lsa3_lock);
+        auto it = g_lsa_arso.find(key);
+        en = (it != g_lsa_arso.end() && it->second) ? TRUE : FALSE;
+    }
+    if (!tt_poke_copy(enabled, &en, sizeof(en))) return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 
@@ -2818,13 +2831,17 @@ static WINAPI LONG tt_LsaQueryLocalSystemAccess(const void *sid, ULONG *access_o
     if (!access_out) return ST_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(access_out, sizeof(ULONG), &pst)) return (LONG)pst;
-    *access_out = 0;
+    if (!tt_poke(access_out, (ULONG)0)) return ST_ACCESS_VIOLATION_;
     std::vector<BYTE> key; LONG st = 0;
     if (!probe_sid_bytes(sid, key, &st)) return st;
-    tt::ScopedLock lk(g_lsa3_lock);
-    auto it = g_lsa_local_sys_access.find(key);
-    if (it == g_lsa_local_sys_access.end()) return ST_OBJECT_NAME_NOT_FOUND_;
-    *access_out = it->second;
+    ULONG access = 0;
+    {
+        tt::ScopedLock lk(g_lsa3_lock);
+        auto it = g_lsa_local_sys_access.find(key);
+        if (it == g_lsa_local_sys_access.end()) return ST_OBJECT_NAME_NOT_FOUND_;
+        access = it->second;
+    }
+    if (!tt_poke(access_out, access)) return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 

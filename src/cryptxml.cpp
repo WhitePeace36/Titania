@@ -21,6 +21,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
+#include "util/unwind_undo.h"
 
 #include <libxml/c14n.h>
 #include <libxml/parser.h>
@@ -2834,20 +2835,21 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     if (!dp.pfnRead || !tt_mem_readable((const void *)dp.pfnRead, 1)) return HR_E_INVALIDARG;
     if (dp.pfnClose && !tt_mem_readable((const void *)dp.pfnClose, 1)) return HR_E_INVALIDARG;
 
-    HandleEntry e;
-    if (!lookup_handle(hReference, e) || e.kind != HandleKind::Ref) {
-        return HR_CRYPT_XML_E_HANDLE;
-    }
-
-    /* Copy digest URI under lock, then invoke guest data provider callback with NO locks held! */
-    std::string digest_uri;
+    /* Resolve digest algorithm and drop HandleEntry/std::string before AppCall so SEH unwind leaks nothing */
+    const EVP_MD *md = nullptr;
     {
-        tt::ScopedLock dlk(e.doc->mtx);
-        if (e.doc->closed || e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size())
+        HandleEntry e;
+        if (!lookup_handle(hReference, e) || e.kind != HandleKind::Ref)
             return HR_CRYPT_XML_E_HANDLE;
-        digest_uri = e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->digest_uri;
+        std::string digest_uri;
+        {
+            tt::ScopedLock dlk(e.doc->mtx);
+            if (e.doc->closed || e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size())
+                return HR_CRYPT_XML_E_HANDLE;
+            digest_uri = e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->digest_uri;
+        }
+        md = parse_digest_uri(digest_uri);
     }
-    const EVP_MD *md = parse_digest_uri(digest_uri);
     if (!md) return HR_CRYPT_XML_E_ALGORITHM;
 
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
@@ -2856,14 +2858,22 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         EVP_MD_CTX_free(ctx);
         return HR_CRYPT_XML_E_HASH_FAILED;
     }
+    tt::UnwindUndo ctx_undo(ctx, [](void *p) { EVP_MD_CTX_free((EVP_MD_CTX *)p); }, true);
 
     ULONG chunk_sz = dp.cbBufferSize ? std::min<ULONG>(dp.cbBufferSize, 65536u) : 4096u;
-    std::vector<BYTE> buf(chunk_sz);
+    BYTE *buf = (BYTE *)malloc(chunk_sz);
+    if (!buf) {
+        ctx_undo.end();
+        EVP_MD_CTX_free(ctx);
+        return HR_E_OUTOFMEMORY;
+    }
+    tt::UnwindUndo buf_undo(buf, free, true);
+
     size_t total_read = 0;
     HRESULT read_hr = HR_S_OK;
     for (;;) {
         ULONG got = 0;
-        { tt::AppCall app; read_hr = dp.pfnRead(dp.pvCallbackState, buf.data(), chunk_sz, &got); }
+        { tt::AppCall app; read_hr = dp.pfnRead(dp.pvCallbackState, buf, chunk_sz, &got); }
         if (read_hr < 0) break;
         if (got > chunk_sz) { read_hr = HR_E_INVALIDARG; break; }
         if (got > 0) {
@@ -2871,7 +2881,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
                 read_hr = HR_CRYPT_XML_E_LARGE;
                 break;
             }
-            if (EVP_DigestUpdate(ctx, buf.data(), got) != 1) {
+            if (EVP_DigestUpdate(ctx, buf, got) != 1) {
                 ERR_clear_error();
                 read_hr = HR_CRYPT_XML_E_HASH_FAILED;
                 break;
@@ -2879,9 +2889,12 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         }
         if (read_hr == HR_S_FALSE || got == 0) { read_hr = HR_S_OK; break; }
     }
+    buf_undo.end();
+    free(buf);
     if (dp.pfnClose) { tt::AppCall app; dp.pfnClose(dp.pvCallbackState); }
 
     if (read_hr < 0) {
+        ctx_undo.end();
         EVP_MD_CTX_free(ctx);
         return read_hr;
     }
@@ -2889,12 +2902,16 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     BYTE digest[EVP_MAX_MD_SIZE];
     unsigned int dlen = 0;
     bool ok = EVP_DigestFinal_ex(ctx, digest, &dlen) == 1;
+    ctx_undo.end();
     EVP_MD_CTX_free(ctx);
     if (!ok) {
         ERR_clear_error();
         return HR_CRYPT_XML_E_HASH_FAILED;
     }
 
+    HandleEntry e;
+    if (!lookup_handle(hReference, e) || e.kind != HandleKind::Ref)
+        return HR_CRYPT_XML_E_HANDLE;
     tt::ScopedLock dlk(e.doc->mtx);
     if (e.doc->closed || e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size())
         return HR_CRYPT_XML_E_HANDLE;
@@ -3209,65 +3226,77 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
         }
     }
 
-    HandleEntry e;
-    if (!lookup_handle(hCryptXml, e)) return HR_CRYPT_XML_E_HANDLE;
-
-    std::string xml_utf8;
-    bool decl = false;
-    CRYPT_XML_CHARSET_ cs = dwCharset;
+    BYTE *out_buf = nullptr;
+    ULONG out_len = 0;
     {
-        tt::ScopedLock dlk(e.doc->mtx);
-        decl = e.doc->emit_doc_decl;
-        if (cs == CHARSET_AUTO) cs = e.doc->output_charset != CHARSET_AUTO ? e.doc->output_charset : CHARSET_UTF8;
-        if (e.kind == HandleKind::Sig && e.sig_idx < e.doc->sigs.size()) {
-            SigState &ss = *e.doc->sigs[e.sig_idx];
-            if (!ss.encoded_xml_utf8.empty()) {
-                xml_utf8 = ss.encoded_xml_utf8;
-            } else if (e.doc->doc && ss.sig_node) {
-                xmlBufferPtr xbuf = xmlBufferCreate();
-                if (xbuf) {
-                    if (xmlNodeDump(xbuf, e.doc->doc, ss.sig_node, 0, 0) > 0)
-                        xml_utf8.assign((const char *)xmlBufferContent(xbuf), (size_t)xmlBufferLength(xbuf));
-                    xmlBufferFree(xbuf);
+        HandleEntry e;
+        if (!lookup_handle(hCryptXml, e)) return HR_CRYPT_XML_E_HANDLE;
+
+        std::string xml_utf8;
+        bool decl = false;
+        CRYPT_XML_CHARSET_ cs = dwCharset;
+        {
+            tt::ScopedLock dlk(e.doc->mtx);
+            decl = e.doc->emit_doc_decl;
+            if (cs == CHARSET_AUTO) cs = e.doc->output_charset != CHARSET_AUTO ? e.doc->output_charset : CHARSET_UTF8;
+            if (e.kind == HandleKind::Sig && e.sig_idx < e.doc->sigs.size()) {
+                SigState &ss = *e.doc->sigs[e.sig_idx];
+                if (!ss.encoded_xml_utf8.empty()) {
+                    xml_utf8 = ss.encoded_xml_utf8;
+                } else if (e.doc->doc && ss.sig_node) {
+                    xmlBufferPtr xbuf = xmlBufferCreate();
+                    if (xbuf) {
+                        if (xmlNodeDump(xbuf, e.doc->doc, ss.sig_node, 0, 0) > 0)
+                            xml_utf8.assign((const char *)xmlBufferContent(xbuf), (size_t)xmlBufferLength(xbuf));
+                        xmlBufferFree(xbuf);
+                    }
+                }
+            } else if (e.kind == HandleKind::Doc && e.doc->doc) {
+                xmlChar *mem = nullptr;
+                int len = 0;
+                xmlDocDumpFormatMemoryEnc(e.doc->doc, &mem, &len, "UTF-8", 0);
+                if (mem && len > 0) xml_utf8.assign((const char *)mem, (size_t)len);
+                if (mem) xmlFree(mem);
+            }
+        }
+
+        if (xml_utf8.empty()) return HR_CRYPT_XML_E_HANDLE;
+        if (decl && xml_utf8.compare(0, 5, "<?xml") != 0) {
+            const char *enc_attr = (cs == CHARSET_UTF16LE || cs == CHARSET_UTF16BE) ? "UTF-16" : "UTF-8";
+            xml_utf8 = std::string("<?xml version=\"1.0\" encoding=\"") + enc_attr + "\"?>" + xml_utf8;
+        }
+
+        std::vector<BYTE> out;
+        if (cs == CHARSET_UTF8 || cs == CHARSET_AUTO) {
+            out.assign(xml_utf8.begin(), xml_utf8.end());
+        } else if (cs == CHARSET_UTF16LE || cs == CHARSET_UTF16BE) {
+            std::u16string u16 = tt_utf8_to_u16(xml_utf8);
+            out.reserve(u16.size() * 2);
+            for (char16_t w : u16) {
+                if (cs == CHARSET_UTF16LE) {
+                    out.push_back((BYTE)(w & 0xFFu));
+                    out.push_back((BYTE)(w >> 8));
+                } else {
+                    out.push_back((BYTE)(w >> 8));
+                    out.push_back((BYTE)(w & 0xFFu));
                 }
             }
-        } else if (e.kind == HandleKind::Doc && e.doc->doc) {
-            xmlChar *mem = nullptr;
-            int len = 0;
-            xmlDocDumpFormatMemoryEnc(e.doc->doc, &mem, &len, "UTF-8", 0);
-            if (mem && len > 0) xml_utf8.assign((const char *)mem, (size_t)len);
-            if (mem) xmlFree(mem);
+        } else {
+            return HR_CRYPT_XML_E_ENCODING;
         }
+        out_len = (ULONG)out.size();
+        out_buf = (BYTE *)malloc(out_len ? out_len : 1);
+        if (!out_buf) return HR_E_OUTOFMEMORY;
+        if (out_len) memcpy(out_buf, out.data(), out_len);
     }
 
-    if (xml_utf8.empty()) return HR_CRYPT_XML_E_HANDLE;
-    if (decl && xml_utf8.compare(0, 5, "<?xml") != 0) {
-        const char *enc_attr = (cs == CHARSET_UTF16LE || cs == CHARSET_UTF16BE) ? "UTF-16" : "UTF-8";
-        xml_utf8 = std::string("<?xml version=\"1.0\" encoding=\"") + enc_attr + "\"?>" + xml_utf8;
-    }
-
-    std::vector<BYTE> out;
-    if (cs == CHARSET_UTF8 || cs == CHARSET_AUTO) {
-        out.assign(xml_utf8.begin(), xml_utf8.end());
-    } else if (cs == CHARSET_UTF16LE || cs == CHARSET_UTF16BE) {
-        std::u16string u16 = tt_utf8_to_u16(xml_utf8);
-        out.reserve(u16.size() * 2);
-        for (char16_t w : u16) {
-            if (cs == CHARSET_UTF16LE) {
-                out.push_back((BYTE)(w & 0xFFu));
-                out.push_back((BYTE)(w >> 8));
-            } else {
-                out.push_back((BYTE)(w >> 8));
-                out.push_back((BYTE)(w & 0xFFu));
-            }
-        }
-    } else {
-        return HR_CRYPT_XML_E_ENCODING;
-    }
-
-    /* Invoke guest write callback with NO locks held */
-    tt::AppCall app;
-    return pfnWrite(pvCallbackState, out.data(), (ULONG)out.size());
+    /* Invoke guest write callback with NO locks and NO C++ containers live on the stack */
+    tt::UnwindUndo out_undo(out_buf, free, true);
+    HRESULT hr;
+    { tt::AppCall app; hr = pfnWrite(pvCallbackState, out_buf, out_len); }
+    out_undo.end();
+    free(out_buf);
+    return hr;
 }
 
 TT_EXPORTS("cryptxml", cryptxml,

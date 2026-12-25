@@ -28,6 +28,7 @@
 #include "titania.h"
 #include "util/filetime.h"
 #include "util/flock_ns.h"
+#include "util/guest_copy.h"
 #include "util/random.h"
 #include "nls.h"
 #include <dirent.h>
@@ -819,14 +820,27 @@ template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CRED
      * a missing target is ERROR_NOT_FOUND with it, not ERROR_INVALID_PARAMETER) */
     if (flags & ~0x81u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string key = key_of(type, in_str(target));
-    tt::ScopedLock l(cred_lock);
     std::vector<cred_rec> v; DWORD err = 0;
-    if (!store_list(&key, &v, &err)) { tt_set_last_error(err); return FALSE; }
+    {
+        tt::ScopedLock l(cred_lock);
+        if (!store_list(&key, &v, &err)) { tt_set_last_error(err); return FALSE; }
+    }
     if (v.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    char *b = (char *)tt_heap_alloc(out_size<C>(v[0]), false);
-    if (!b) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
-    *out = out_fill<C>(v[0], b);
+    size_t bsz = out_size<C>(v[0]);
+    char *b = (char *)tt_heap_alloc(bsz, false);
+    if (!b) {
+        for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
+    CREDENTIAL_<C> *res = out_fill<C>(v[0], b);
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+    if (!tt_poke(out, res)) {
+        OPENSSL_cleanse(b, bsz);
+        tt_heap_free(b);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -867,23 +881,40 @@ template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *coun
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    *count = 0; *out = NULL;
+    if (!tt_poke(count, (DWORD)0) || !tt_poke(out, (CREDENTIAL_<C> **)nullptr)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     wstr f; if (filter) f = in_str(filter);
-    tt::ScopedLock l(cred_lock);
     std::vector<cred_rec> all, v; DWORD err = 0;
-    if (!store_list(NULL, &all, &err)) { tt_set_last_error(err); return FALSE; }
+    {
+        tt::ScopedLock l(cred_lock);
+        if (!store_list(NULL, &all, &err)) { tt_set_last_error(err); return FALSE; }
+    }
     for (cred_rec &r : all) if (!filter || filter_match(f, r.target)) v.push_back(r);
+    for (cred_rec &r : all) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     if (v.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     size_t total = align8(v.size() * sizeof(void *));
     for (const cred_rec &r : v) total += out_size<C>(r);
     char *b = (char *)tt_heap_alloc(total, false);
-    if (!b) { tt_set_last_error(ERROR_OUTOFMEMORY_); return FALSE; }
+    if (!b) {
+        for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
     CREDENTIAL_<C> **arr = (CREDENTIAL_<C> **)b;
     char *p = b + align8(v.size() * sizeof(void *));
     for (size_t i = 0; i < v.size(); i++) { arr[i] = out_fill<C>(v[i], p); p += out_size<C>(v[i]); }
-    for (cred_rec &r : all) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
-    *count = (DWORD)v.size(); *out = arr;
+    DWORD n = (DWORD)v.size();
+    if (!tt_poke(out, arr) || !tt_poke(count, n)) {
+        tt_poke(out, (CREDENTIAL_<C> **)nullptr);
+        tt_poke(count, (DWORD)0);
+        OPENSSL_cleanse(b, total);
+        tt_heap_free(b);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -1269,7 +1300,10 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *count = 0; *out = nullptr;
+    if (!tt_poke(count, (DWORD)0) || !tt_poke(out, (CREDENTIAL_<C> **)nullptr)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (!ti || !tt_mem_readable(ti, sizeof(*ti))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     CRED_TARGET_INFO_<C> info{};
     memcpy(&info, ti, sizeof info);
@@ -1301,10 +1335,12 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
     if (targets.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags & ~1u /* CRED_CACHE_TARGET_INFORMATION */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
 
-    tt::ScopedLock l(cred_lock);
     std::vector<cred_rec> all, v;
     DWORD err = 0;
-    if (!store_list(NULL, &all, &err)) { tt_set_last_error(err); return FALSE; }
+    {
+        tt::ScopedLock l(cred_lock);
+        if (!store_list(NULL, &all, &err)) { tt_set_last_error(err); return FALSE; }
+    }
     for (const cred_rec &r : all) {
         bool type_ok = false;
         if (!types.empty()) {
@@ -1334,8 +1370,15 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
     char *p = b + align8(v.size() * sizeof(void *));
     for (size_t i = 0; i < v.size(); i++) { arr[i] = out_fill<C>(v[i], p); p += out_size<C>(v[i]); }
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
-    *count = (DWORD)v.size();
-    *out = arr;
+    DWORD n = (DWORD)v.size();
+    if (!tt_poke(out, arr) || !tt_poke(count, n)) {
+        tt_poke(out, (CREDENTIAL_<C> **)nullptr);
+        tt_poke(count, (DWORD)0);
+        OPENSSL_cleanse(b, total);
+        tt_heap_free(b);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 

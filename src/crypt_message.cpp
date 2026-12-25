@@ -4,6 +4,8 @@
  * (crypt_cmsg.cpp), with Windows' parameter checks.
  */
 #include "crypt_int.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include <openssl/crypto.h>
 
 using namespace cr;
@@ -69,27 +71,40 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
     if (index >= count) return fail(E_NO_SIGNER_);
     DWORD l = 0;
     if (!param(h, 7 /* CMSG_SIGNER_CERT_INFO_PARAM */, index, nullptr, &l)) return FALSE;
-    std::vector<BYTE> ci(l);
-    if (!param(h, 7, index, ci.data(), &l)) return FALSE;
+    BYTE *ci = (BYTE *)malloc(l ? l : 1);
+    if (!ci) return fail(0x8007000Eu /* E_OUTOFMEMORY */);
+    tt::UnwindUndo ci_undo(ci, free, true);
+    if (!param(h, 7, index, ci, &l)) { ci_undo.end(); free(ci); return FALSE; }
     void *store = api<open_store_t>("CertOpenStore")((const char *)1 /* CERT_STORE_PROV_MSG */, para->dwMsgAndCertEncodingType, para->hCryptProv, 0, h);
-    if (!store) return FALSE;
+    if (!store) { ci_undo.end(); free(ci); return FALSE; }
+    tt::UnwindUndo store_undo(store, [](void *s) { api<close_store_t>("CertCloseStore")(s, 0); });
     const CERT_CONTEXT *c = nullptr;
     if (para->pfnGetSignerCertificate) {
         if (!tt_mem_readable((const void *)para->pfnGetSignerCertificate, 1)) {
+            store_undo.end();
             api<close_store_t>("CertCloseStore")(store, 0);
+            ci_undo.end();
+            free(ci);
             return fail(E_INVALIDARG_);
         }
         tt::AppCall app;
-        c = para->pfnGetSignerCertificate(para->pvGetArg, para->dwMsgAndCertEncodingType, (CERT_INFO *)ci.data(), store);
+        c = para->pfnGetSignerCertificate(para->pvGetArg, para->dwMsgAndCertEncodingType, (CERT_INFO *)ci, store);
     } else {
-        c = api<const CERT_CONTEXT *(WINAPI *)(void *, DWORD, const void *)>("CertGetSubjectCertificateFromStore")(store, 0x10001, ci.data());   /* any encoding type (as on Windows) */
+        c = api<const CERT_CONTEXT *(WINAPI *)(void *, DWORD, const void *)>("CertGetSubjectCertificateFromStore")(store, 0x10001, ci);   /* any encoding type (as on Windows) */
     }
+    store_undo.end();
     api<close_store_t>("CertCloseStore")(store, 0);
+    ci_undo.end();
+    free(ci);
     if (!c) return fail(E_NOT_FOUND_);
     /* signer index itself (bug: CMSG_CTRL_VERIFY_SIGNATURE took the first signer of that certificate) */
     struct { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwSignerIndex, dwSignerType; void *pvSigner; } ve = { sizeof ve, para->hCryptProv, index, 2 /* CMSG_VERIFY_SIGNER_CERT */, (void *)c };
     BOOL ok = control(h, 19 /* CMSG_CTRL_VERIFY_SIGNATURE_EX */, &ve);
-    if (ok && signer) *signer = c; else { DWORD e = tt_get_last_error(); cert_free(c); tt_set_last_error(e); }
+    if (ok && signer) {
+        if (!tt_poke(signer, c)) { cert_free(c); return fail(E_ACCESS_VIOLATION); }
+    } else {
+        DWORD e = tt_get_last_error(); cert_free(c); tt_set_last_error(e);
+    }
     return ok;
 }
 }
@@ -104,14 +119,17 @@ static WINAPI BOOL tt_CryptVerifyMessageSignature(VERIFY_MESSAGE_PARA_ *para, DW
     if (!verify_para_ok(para, &vp)) { if (dlen) *dlen = 0; return fail(E_INVALIDARG_); }
     if (n && (!blob || !tt_mem_readable(blob, n))) { if (dlen) *dlen = 0; return fail(E_ACCESS_VIOLATION); }
     void *h = dec_open(vp.dwMsgAndCertEncodingType, 0, vp.hCryptProv);
-    BOOL ok = h && upd(h, blob, n, TRUE);
+    if (!h) { if (dlen) *dlen = 0; return FALSE; }
+    tt::UnwindUndo h_undo(h, close_keep_error);
+    BOOL ok = upd(h, blob, n, TRUE);
     if (ok) ok = verify_signer(&vp, index, h, signer);
     if (ok) {   /* Windows fails without pcbDecoded, after the verification */
         ok = dlen ? param(h, 2 /* CMSG_CONTENT_PARAM */, 0, decoded, dlen) : fail(ERROR_INVALID_PARAMETER);
         if (!ok && signer && *signer) { DWORD e = tt_get_last_error(); cert_free(*signer); *signer = nullptr; tt_set_last_error(e); }
     }
     if (!ok && dlen && tt_get_last_error() != ERROR_MORE_DATA) *dlen = 0;
-    if (h) close_keep_error(h);
+    h_undo.end();
+    close_keep_error(h);
     return ok;
 }
 /* CryptVerifyDetachedMessageSignature: a detached signature over the concatenated pieces */
@@ -124,8 +142,11 @@ static WINAPI BOOL tt_CryptVerifyDetachedMessageSignature(VERIFY_MESSAGE_PARA_ *
     if (!verify_para_ok(para, &vp) || count > MAX_MSG_COUNT_ || (count && (!items || !sizes))) return fail(E_INVALIDARG_);
     if (n && (!blob || !tt_mem_readable(blob, n))) return fail(E_ACCESS_VIOLATION);
     void *h = dec_open(vp.dwMsgAndCertEncodingType, 4 /* CMSG_DETACHED_FLAG */, vp.hCryptProv);
-    BOOL ok = h && upd(h, blob, n, TRUE) && update_pieces(h, count, items, sizes) && verify_signer(&vp, index, h, signer);
-    if (h) close_keep_error(h);
+    if (!h) return FALSE;
+    tt::UnwindUndo h_undo(h, close_keep_error);
+    BOOL ok = upd(h, blob, n, TRUE) && update_pieces(h, count, items, sizes) && verify_signer(&vp, index, h, signer);
+    h_undo.end();
+    close_keep_error(h);
     return ok;
 }
 /* CryptGetMessageSignerCount: the number of signers of a signed message, -1 on failure */
