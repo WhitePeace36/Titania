@@ -332,7 +332,7 @@ struct alignas(64) dc_fast_slot {
 static dc_fast_slot g_dc_fast[DC_FAST_SLOTS];
 dc_blt_slot tt_gdi::g_dc_blt[DC_FAST_SLOTS];
 
-static inline bool is_fast_blt_dc(const gdi_dc *dc)
+static inline __attribute__((always_inline)) bool is_fast_blt_dc(const gdi_dc *dc)
 {
     const gdi_bitmap *b = dc->surface;
     return dc->kind == 0 && dc->type == G_MEMDC && !dc->mf && !dc->track_bounds &&
@@ -346,13 +346,14 @@ static inline bool is_fast_blt_dc(const gdi_dc *dc)
            dc->s.world.m11 == 1.0 && dc->s.world.m22 == 1.0 &&
            dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
            dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
-           b && b->handle && !b->window_surface && !b->kmt && b->argb() &&
+           b && b->handle && !b->window_surface && !b->kmt &&
+           b->bpp == 32 && (!b->bitfields || (b->masks[0] == 0xFF0000u && b->masks[1] == 0x00FF00u && b->masks[2] == 0x0000FFu)) && !(b->pitch & 3) &&
            b->top != nullptr && b->w > 0 && b->h > 0 &&
            dc->vis.left == 0 && dc->vis.top == 0 &&
            dc->vis.right == b->w && dc->vis.bottom == b->h;
 }
 
-static inline uint32_t seqlock_write_begin(uint32_t *seqp)
+static inline __attribute__((always_inline)) uint32_t seqlock_write_begin(uint32_t *seqp)
 {
     uint32_t s = __atomic_load_n(seqp, __ATOMIC_RELAXED);
     for (;;) {
@@ -364,14 +365,19 @@ static inline uint32_t seqlock_write_begin(uint32_t *seqp)
     }
 }
 
-void tt_gdi::dc_fast_publish(const gdi_dc *dc)
+static WINAPI __attribute__((noinline, cold)) uint8_t dc_fast_caps_slow(HDC h)
+{
+    return dc_ref_print_metrics.find(h) == dc_ref_print_metrics.end() ? 1u : 0u;
+}
+WINAPI TT_NOSP void tt_gdi::dc_fast_publish(const gdi_dc *dc)
 {
     if (!dc || !dc->handle) return;
     uint32_t v = (uint32_t)(uintptr_t)dc->handle;
     uint32_t idx = v & (DC_FAST_SLOTS - 1u);
     dc_fast_slot &s = g_dc_fast[idx];
-    uint8_t caps_ok = (!dc->print && dc->type != G_METADC &&
-                       (dc_ref_print_metrics.empty() || dc_ref_print_metrics.find((HDC)dc->handle) == dc_ref_print_metrics.end())) ? 1u : 0u;
+    uint8_t caps_ok = (!dc->print && dc->type != G_METADC)
+        ? (__builtin_expect(dc_ref_print_metrics.empty(), 1) ? 1u : dc_fast_caps_slow((HDC)dc->handle))
+        : 0u;
     uint32_t seq = seqlock_write_begin(&s.seq);
     __atomic_store_n(&s.handle, v, __ATOMIC_RELAXED);
     __atomic_store_n(&s.type, dc->type, __ATOMIC_RELAXED);
@@ -798,10 +804,25 @@ static WINAPI TT_NOSP int tt_SetROP2(HDC h, int r)
 static WINAPI __attribute__((no_stack_protector)) int tt_GetPolyFillMode(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_POLYFILL, 0u, true); }
 /* Win11 takes any mode, 0 included (7 returns the previous mode); fills treat all but WINDING (2) as ALTERNATE */
 static WINAPI int tt_SetPolyFillMode(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || m < 0) return 0; if (dc->mf) tt_mf_int(dc, MF_POLYFILL, m); if (dc->type == G_METADC) return 1; int o = dc->s.polyfill; dc->s.polyfill = m; dc_fast_publish(dc); return o; }
+static WINAPI __attribute__((noinline, cold)) void dc_mf_int_cold(gdi_dc *dc, int kind, int val) { tt_mf_int(dc, kind, val); }
 static WINAPI __attribute__((no_stack_protector)) int tt_GetStretchBltMode(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_STRETCH, 0u, true); }
-static WINAPI int tt_SetStretchBltMode(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return 0; if (dc->mf) tt_mf_int(dc, MF_STRETCH, m); if (dc->type == G_METADC) return 1; int o = dc->s.stretch; dc->s.stretch = m; dc_fast_publish(dc); return o; }
+static WINAPI TT_NOSP int tt_SetStretchBltMode(HDC h, int m)
+{
+    gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
+    if (!dc) return 0;
+    if (__builtin_expect(dc->mf != nullptr, 0)) dc_mf_int_cold(dc, MF_STRETCH, m);
+    if (__builtin_expect(dc->type == G_METADC, 0)) return 1;
+    int o = dc->s.stretch; dc->s.stretch = m; dc_fast_publish(dc); return o;
+}
 static WINAPI __attribute__((no_stack_protector)) UINT tt_GetTextAlign(HDC h) { return (UINT)dc_get_state_fast(h, DC_FAST_TEXTALIGN, (uint32_t)-1, true); }
-static WINAPI UINT tt_SetTextAlign(HDC h, UINT a) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return (UINT)-1; if (dc->mf) tt_mf_int(dc, MF_TEXTALIGN, (int)a); if (dc->type == G_METADC) return 1; UINT o = dc->s.textalign; dc->s.textalign = a; dc_fast_publish(dc); return o; }
+static WINAPI TT_NOSP UINT tt_SetTextAlign(HDC h, UINT a)
+{
+    gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
+    if (!dc) return (UINT)-1;
+    if (__builtin_expect(dc->mf != nullptr, 0)) dc_mf_int_cold(dc, MF_TEXTALIGN, (int)a);
+    if (__builtin_expect(dc->type == G_METADC, 0)) return 1;
+    UINT o = dc->s.textalign; dc->s.textalign = a; dc_fast_publish(dc); return o;
+}
 static WINAPI int tt_GetArcDirection(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.arcdir : 0; }
 static WINAPI int tt_SetArcDirection(HDC h, int d)
 {
@@ -936,7 +957,6 @@ POINT gdi_dp_to_lp_api(const gdi_dc *dc, double x, double y)
 bool gdi_axis_aligned(const gdi_dc *dc) { return dc->s.world.m12 == 0 && dc->s.world.m21 == 0; }
 double gdi_scale_x(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc, &sx, &sy, &ox, &oy); return fabs(sx * hypot(dc->s.world.m11, dc->s.world.m12)); }
 double gdi_scale_y(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc, &sx, &sy, &ox, &oy); return fabs(sy * hypot(dc->s.world.m21, dc->s.world.m22)); }
-long tt_gdi::rnd(double v) { return (long)floor(v + 0.5); }
 RECT gdi_rect_to_dev(const gdi_dc *dc, const RECT *lr)
 {
     double x0, y0, x1, y1;
@@ -945,8 +965,7 @@ RECT gdi_rect_to_dev(const gdi_dc *dc, const RECT *lr)
     if (dc->s.layout & 1 /* LAYOUT_RTL */) { x0 += 1.0; x1 += 1.0; }
     /* saturated to 32 bits: a rectangle scaled far off the surface wrapped back into view (and the
      * out-of-range cast was undefined, i386's gave INT_MIN) */
-    auto sat = [](double v) { v = floor(v + 0.5); return v >= (double)INT_MAX ? (LONG)INT_MAX : v <= (double)INT_MIN ? (LONG)INT_MIN : v == v ? (LONG)v : (LONG)0; };
-    RECT r = { sat(std::min(x0, x1)), sat(std::min(y0, y1)), sat(std::max(x0, x1)), sat(std::max(y0, y1)) };
+    RECT r = { (LONG)rnd(std::min(x0, x1)), (LONG)rnd(std::min(y0, y1)), (LONG)rnd(std::max(x0, x1)), (LONG)rnd(std::max(y0, y1)) };
     return r;
 }
 /* the program's points in place, a part at a time through ours: they can go away while the lock is held */
@@ -1034,7 +1053,12 @@ static WINAPI BOOL tt_GetViewportOrgEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *d
 static WINAPI BOOL tt_SetViewportOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, x, y); if (dc->type == G_METADC) return TRUE; if (old) tt_poke_struct(old, dc->s.vp_org); dc->s.vp_org = { x, y }; dc_fast_publish(dc); return TRUE; }
 static WINAPI BOOL tt_OffsetViewportOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, dc->s.vp_org.x + x, dc->s.vp_org.y + y); if (dc->type == G_METADC) return TRUE; if (old) tt_poke_struct(old, dc->s.vp_org); dc->s.vp_org.x += x; dc->s.vp_org.y += y; dc_fast_publish(dc); return TRUE; }
 static WINAPI BOOL tt_GetWindowExtEx(HDC h, SIZE *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || dc->type == G_METADC) return FALSE; return p && tt_poke_struct(p, dc->s.wnd_ext); }
-static WINAPI BOOL tt_GetViewportExtEx(HDC h, SIZE *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || dc->type == G_METADC) return FALSE; return p && tt_poke_struct(p, dc->s.vp_ext); }
+static WINAPI TT_NOSP BOOL tt_GetViewportExtEx(HDC h, SIZE *p)
+{
+    gdi_guard_ms g; gdi_dc *dc = gdi_get_dc_locked(h);
+    if (!dc || dc->type == G_METADC || !p) return FALSE;
+    return tt_poke(&p->cx, dc->s.vp_ext.cx) && tt_poke(&p->cy, dc->s.vp_ext.cy);
+}
 static WINAPI BOOL tt_SetWindowExtEx(HDC h, int x, int y, SIZE *old)
 {
     if (old && !tt_mem_writable(old, sizeof *old)) return FALSE;

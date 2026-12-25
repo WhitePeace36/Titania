@@ -333,6 +333,7 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_GetOverlappedResult",
         "tt_GetOverlappedResultEx",
         "tt_NtSetIoCompletionEx",
+        "tt_NtQueryIoCompletion",   # H9P-4
     ),
     "ntdll_obj.o": (
         "tt_NtWaitForAlertByThreadId",
@@ -378,11 +379,13 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
     "user32_misc.o": (
         "tt_GetPropA",
         "tt_SetPropA",
+        "tt_GetLastInputInfo",      # H9A-13
     ),
     "user32_input.o": (
         "tt_GetKeyState",
         "tt_GetAsyncKeyState",
         "tt_GetCursorPos",
+        "tt_GetPhysicalCursorPos",  # H9P-4 / H9A-13
         "tt_GetClipCursor",
     ),
     "user32_msg.o": (
@@ -391,6 +394,41 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_user32::tt_PeekMessageW",
         "tt_PeekMessageA",
         "tt_GetInputState",
+        "tt_IsGUIThread",           # H9A-13
+    ),
+    "user32_window.o": (            # H9A-13
+        "tt_IsChild",
+        "tt_GetAncestor",
+        "win_get_ms",
+    ),
+    "xinput.o": (                   # H9A-13
+        "tt_XInputGetCapabilities",
+    ),
+    "vcruntime.o": (                # H9A-13
+        "tt___std_type_info_compare",
+        "tt_rt_dynamic_cast_m",
+        "tt_rt_typeid_m",
+        "tt_rt_cast_to_void_m",
+    ),
+    "gdi.o": (                      # H9A-13
+        "gdi_lock_ms",
+        "gdi_unlock_ms",
+        "gdi_shared_try_enter_ms",
+        "gdi_shared_leave_ms",
+    ),
+    "gdi_dc.o": (                   # H9A-13
+        "dc_fast_publish",
+        "tt_SetTextAlign",
+        "tt_SetStretchBltMode",
+        "tt_GetViewportExtEx",
+    ),
+    "gdi_region.o": (               # H9A-13
+        "tt_WindowFromDC",
+        "tt_GetDCEx",
+    ),
+    "gdi_text.o": (                 # H9A-13
+        "tt_GetTextMetricsW",
+        "get_text_metrics_w",
     ),
     "user32_rawinput.o": (
         "tt_GetRawInputBuffer",
@@ -992,6 +1030,12 @@ def check_split_return_address(obj_dir: str, files: Sequence[Tuple[str, str]], c
 CLOCK_TSC_FUNCTIONS = ("tt_qpc_fast_100ns", "tt_awake_fast_100ns", "tt_QueryPerformanceCounter", "tt_NtQueryPerformanceCounter",
                        "tt_GetTickCount", "tt_GetTickCount64", "tt_timeGetTime")
 CLOCK_PAGE_FUNCTIONS = ("tt_GetSystemTime", "tt_GetLocalTime", "tt_GetSystemTimeAsFileTime", "tt_FileTimeToSystemTime")
+CLOCK_EXTRA_NODIV: Dict[str, Tuple[str, ...]] = {   # H9A-4: hot clocks outside kernel32.o (0 libgcc 64-bit div on i386)
+    "misc.o": ("tt_winmm_timeGetTime",),
+    "winmm_timer.o": ("tt_timeGetSystemTime",),
+    "user32.o": ("tt_user32::msg_time",),
+    "session.o": ("tt_QueryUnbiasedInterruptTimePrecise",),
+}
 CLOCK_TICK_WRITTEN = ("ticking", "update_lock", "it_last")
 _LIBGCC_DIV_RE = re.compile(r"\b__u?(?:div|mod|divmod)[dt]i[34]\b")
 
@@ -1032,6 +1076,25 @@ def check_hot_clock_path(obj_dir: str, allow_missing: bool = False) -> List[Find
                     bad("kernel32.o", f"{fn}:rdtsc", f"`{fn}` never reads the time stamp counter: every call takes the slow clock")
                 if _LIBGCC_DIV_RE.search(body[fn]):
                     bad("kernel32.o", f"{fn}:division", f"`{fn}` calls libgcc's 64-bit division (tt_div64_32, util/muldiv64.h)")
+        for extra_obj, extra_fns in CLOCK_EXTRA_NODIV.items():
+            epath = os.path.join(d, extra_obj)
+            if not os.path.isfile(epath):
+                continue
+            ebody: Dict[str, str] = {}
+            cur = ""
+            for line in dump(epath, "-dr", "--no-show-raw-insn"):
+                m = _OBJ_HDR_RE.match(line)
+                if m:
+                    cur = _canonical_sym_name(m.group(1))
+                elif cur in extra_fns:
+                    ebody[cur] = ebody.get(cur, "") + line + "\n"
+            for fn in extra_fns:
+                if fn not in ebody:
+                    if not allow_missing:
+                        bad(extra_obj, f"{fn}:missing", f"clock function `{fn}` not found in `{extra_obj}`")
+                    continue
+                if _LIBGCC_DIV_RE.search(ebody[fn]):
+                    bad(extra_obj, f"{fn}:division", f"`{fn}` calls libgcc's 64-bit division (tt_div64_32, util/muldiv64.h)")
         path = os.path.join(d, "kuser.o")
         if os.path.isfile(path):
             syms: Dict[str, Tuple[str, int, int]] = {}   # the name -> section, address, size

@@ -30,7 +30,7 @@ static thread_local int gdi_lock_depth = 0;
 
 constexpr uint32_t stripe_waited = 1u << 31;   /* the writer sleeps until the last reader has left */
 /* a reader can stay for a whole BitBlt. No tt_ns_blocked: this thread has g_gdi_mu, a suspend must wait for its release */
-static __attribute__((noinline)) void gdi_wait_stripe_idle(uint32_t k)
+static WINAPI __attribute__((noinline, cold)) void gdi_wait_stripe_idle(uint32_t k)
 {
     uint32_t *u = &g_gdi_stripes[k].in_use;
     for (int i = 0; i < 1024; i++) {
@@ -40,10 +40,14 @@ static __attribute__((noinline)) void gdi_wait_stripe_idle(uint32_t k)
     for (uint32_t v; (v = __atomic_fetch_or(u, stripe_waited, __ATOMIC_ACQUIRE) | stripe_waited) != stripe_waited; ) tt_futex_wait(u, v, nullptr);
     __atomic_fetch_and(u, ~stripe_waited, __ATOMIC_RELAXED);
 }
+static WINAPI __attribute__((noinline, cold)) void gdi_stripe_wake(int s)
+{
+    tt_futex_wake(&g_gdi_stripes[s].in_use, 1);
+}
 static inline __attribute__((always_inline)) void gdi_stripe_leave(int s)
 {
     if (__builtin_expect(__atomic_fetch_sub(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_RELEASE) == (stripe_waited | 1u), 0))
-        tt_futex_wake(&g_gdi_stripes[s].in_use, 1);
+        gdi_stripe_wake(s);
 }
 /* A sleeper needs tens of microseconds to come back; a thread that draws in a loop has the lock again by then, every time.
  * One that waited late_us and finds it taken again is late, and new gdi_lock() calls let it go first. Not at the first lost
@@ -85,7 +89,7 @@ static void gdi_late_leave(void)
 }
 /* Holds nothing yet, and the late ones wait only for the current holder: no cycle. One wake-up is enough: with late ones
  * coming all the time this thread goes on to the lock and becomes a late one itself. */
-static __attribute__((noinline)) void gdi_let_late_first(void)
+static WINAPI __attribute__((noinline, cold)) void gdi_let_late_first(void)
 {
     uint32_t v;
     for (int i = 0; i < 200; i++) {
@@ -98,7 +102,7 @@ static __attribute__((noinline)) void gdi_let_late_first(void)
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
 }
-static __attribute__((noinline)) void gdi_lock_slow(void)
+static WINAPI __attribute__((noinline, cold)) void gdi_lock_slow(void)
 {
     for (int i = 0; i < 200; i++) {
         __builtin_ia32_pause();
@@ -122,7 +126,7 @@ static __attribute__((noinline)) void gdi_lock_slow(void)
 }
 /* Both words are free before anybody is woken. Bug: the readers were woken first and took this thread's CPU while it still had
  * g_gdi_mu: next to 60 threads that measure text four that draw got 70 calls through in 0.35 s, one waited for 120 ms */
-static __attribute__((noinline, cold)) void gdi_wake(uint32_t readers, uint32_t writers)
+static WINAPI __attribute__((noinline, cold)) void gdi_wake(uint32_t readers, uint32_t writers)
 {
     if (writers == 2u) tt_futex_wake(&g_gdi_mu, 1);
     if (readers == 2u) tt_futex_wake(&g_gdi_excl, INT_MAX);
@@ -133,7 +137,7 @@ static inline __attribute__((always_inline)) void gdi_release(void)
     if (__builtin_expect((readers | writers) > 1u, 0)) gdi_wake(readers, writers);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
-void gdi_lock(void)
+WINAPI TT_NOSP void tt_gdi::gdi_lock_ms(void)
 {
     if (gdi_lock_depth > 0) { gdi_lock_depth++; return; }
     tt_nosuspend_enter();
@@ -144,19 +148,33 @@ void gdi_lock(void)
     /* Dekker: publish g_gdi_excl=1 with SEQ_CST, then drain the reader stripes that were ever handed out. A thread that takes its
      * stripe number after this load of the count sees g_gdi_excl and leaves. */
     __atomic_exchange_n(&g_gdi_excl, 1u, __ATOMIC_SEQ_CST);
-    for (uint32_t k = 0, used = std::min(__atomic_load_n(&g_gdi_stripe_next, __ATOMIC_SEQ_CST), 64u); k < used; k++) {
+    uint32_t used = __atomic_load_n(&g_gdi_stripe_next, __ATOMIC_SEQ_CST);
+    if (used > 64u) used = 64u;
+    for (uint32_t k = 0; k < used; k++) {
         if (__builtin_expect(__atomic_load_n(&g_gdi_stripes[k].in_use, __ATOMIC_SEQ_CST) != 0u, 0))
             gdi_wait_stripe_idle(k);
     }
     gdi_lock_depth = 1;
 }
-void gdi_unlock(void)
+static WINAPI __attribute__((noinline, cold)) void gdi_nosuspend_leave_slow_ms(void)
+{
+    tt_nosuspend_leave_slow();
+}
+static inline __attribute__((always_inline)) void gdi_nosuspend_leave_ms(void)
+{
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+        gdi_nosuspend_leave_slow_ms();
+}
+WINAPI TT_NOSP void tt_gdi::gdi_unlock_ms(void)
 {
     if (gdi_lock_depth <= 0) return;
     if (--gdi_lock_depth > 0) return;
     gdi_release();
-    tt_nosuspend_leave();
+    gdi_nosuspend_leave_ms();
 }
+void gdi_lock(void) { gdi_lock_ms(); }
+void gdi_unlock(void) { gdi_unlock_ms(); }
 void gdi_unlock_unwind(void *)
 {
     if (gdi_lock_depth <= 0) return;
@@ -191,17 +209,8 @@ static __attribute__((noinline)) void gdi_wait_writer(void)
     if (__atomic_compare_exchange_n(&g_gdi_excl, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE) || v == 2u)
         tt_futex_wait(&g_gdi_excl, 2u, nullptr);
 }
-/* -1: this thread has gdi_lock() already */
-int tt_gdi::gdi_shared_try_enter(void)
+static WINAPI __attribute__((noinline, cold)) int gdi_shared_enter_slow(int s)
 {
-    if (__builtin_expect(gdi_lock_depth > 0, 0)) return -1;
-    int s = g_gdi_my_stripe;
-    if (__builtin_expect(s < 0, 0)) {
-        /* never back to 0 after 2^32 threads: gdi_lock() takes it for the number of stripes in use */
-        s = (int)(__atomic_fetch_add(&g_gdi_stripe_next, 1u, __ATOMIC_SEQ_CST) & 63u);
-        if (__atomic_load_n(&g_gdi_stripe_next, __ATOMIC_RELAXED) >= 1u << 31) __atomic_store_n(&g_gdi_stripe_next, 64u, __ATOMIC_SEQ_CST);
-        g_gdi_my_stripe = s;
-    }
     uint32_t spins = 0;
     uint32_t since = 0;
     bool late = false;
@@ -222,12 +231,35 @@ int tt_gdi::gdi_shared_try_enter(void)
         if (!late) tt_nosuspend_leave();
     }
 }
-void tt_gdi::gdi_shared_leave(int stripe)
+/* -1: this thread has gdi_lock() already */
+WINAPI TT_NOSP int tt_gdi::gdi_shared_try_enter_ms(void)
+{
+    if (__builtin_expect(gdi_lock_depth > 0, 0)) return -1;
+    int s = g_gdi_my_stripe;
+    if (__builtin_expect(s < 0, 0)) {
+        /* never back to 0 after 2^32 threads: gdi_lock() takes it for the number of stripes in use */
+        s = (int)(__atomic_fetch_add(&g_gdi_stripe_next, 1u, __ATOMIC_SEQ_CST) & 63u);
+        if (__atomic_load_n(&g_gdi_stripe_next, __ATOMIC_RELAXED) >= 1u << 31) __atomic_store_n(&g_gdi_stripe_next, 64u, __ATOMIC_SEQ_CST);
+        g_gdi_my_stripe = s;
+    }
+    if (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_ACQUIRE) == 0u, 1)) {
+        tt_nosuspend_enter();
+        __atomic_fetch_add(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_SEQ_CST) == 0u, 1))
+            return s;
+        gdi_stripe_leave(s);
+        gdi_nosuspend_leave_ms();
+    }
+    return gdi_shared_enter_slow(s);
+}
+WINAPI TT_NOSP void tt_gdi::gdi_shared_leave_ms(int stripe)
 {
     gdi_stripe_leave(stripe);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    tt_nosuspend_leave();
+    gdi_nosuspend_leave_ms();
 }
+int tt_gdi::gdi_shared_try_enter(void) { return gdi_shared_try_enter_ms(); }
+void tt_gdi::gdi_shared_leave(int stripe) { gdi_shared_leave_ms(stripe); }
 void tt_gdi::gdi_shared_leave_unwind(void *stripe_ptr)
 {
     int s = (int)(intptr_t)stripe_ptr;
@@ -420,32 +452,7 @@ HGDIOBJ gdi_add(gdi_obj *o)
     tt_mf_close_fh(fh);
     return nullptr;
 }
-static bool type_matches(int want, int have)
-{
-    if (!want || want == have) return true;
-    if (want == G_DC) return have == G_MEMDC || have == G_ENHMETADC || have == G_METADC;
-    if (want == G_PEN) return have == G_EXTPEN;
-    return false;
-}
-gdi_obj *tt_gdi::gdi_get_locked(HGDIOBJ h, int type)
-{
-    /* Windows GDI handles are 32-bit values; upper 32 bits on x64 are ignored (Wine gdi32:gdiobj). */
-    uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
-    gdi_obj *o = i ? gdi_slots[i].obj : nullptr;
-    if (!o || o->handle != (HGDIOBJ)(uintptr_t)v) return nullptr;
-    return type_matches(type, o->type) ? o : nullptr;
-}
-/* Caller holds gdi_shared_guard: validates handle via gdi_slots[i].fast_meta before touching object. */
-gdi_obj *tt_gdi::gdi_get_shared(HGDIOBJ h, int type)
-{
-    uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
-    if (!i) return nullptr;
-    const gdi_slot &sl = gdi_slots[i];
-    uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
-    if ((meta >> 16) != (v >> 16)) return nullptr;
-    if (!type_matches(type, (int)(meta & 0xFFu))) return nullptr;
-    return __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
-}
+static bool type_matches(int want, int have) { return gdi_type_matches(want, have); }
 gdi_obj *gdi_get(HGDIOBJ h, int type)
 {
     gdi_lock_hold g;

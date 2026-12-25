@@ -171,7 +171,7 @@ struct {
  * (odd while written) so a poll takes no lock: games poll all four slots every frame, and the
  * input thread holds xi.lock while it applies a batch of events (a lock per poll was ~40-50 ns
  * and could wait behind that batch) */
-struct alignas(64) Snap { uint32_t seq; bool connected, guide; DWORD packet; XINPUT_GAMEPAD pad; };
+struct alignas(64) Snap { uint32_t seq; bool connected, guide, ff; DWORD packet; XINPUT_GAMEPAD pad; };
 static_assert(alignof(Snap) == 64 && sizeof(Snap) == 64, "Snap cache-line padded");
 Snap snap[4];
 uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke or held repeat (published under xi.lock) */
@@ -201,6 +201,7 @@ void publish(int i)   /* xi.lock held */
     s.connected = p != nullptr;
     s.packet = p ? p->packet : 0;
     s.guide = p && xi.enabled && p->guide;
+    s.ff = p && p->ff;
     if (p && xi.enabled) s.pad = p->cur; else memset(&s.pad, 0, sizeof s.pad);   /* XInputEnable(FALSE): neutral state */
     __atomic_store_n(&s.seq, q + 2, __ATOMIC_RELEASE);
     publish_key_masks();
@@ -1390,28 +1391,52 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputSetState(DWORD 
     return set_state_slow(i, vib);
 }
 
-static void fill_caps(const Pad *p, XINPUT_CAPABILITIES *c)
+static inline void fill_caps_inline(bool ff, XINPUT_CAPABILITIES *c)
 {
-    memset(c, 0, sizeof *c);
-    c->Type = 1;      /* XINPUT_DEVTYPE_GAMEPAD */
-    c->SubType = 1;   /* XINPUT_DEVSUBTYPE_GAMEPAD */
-    c->Flags = p->ff ? 0x0001 : 0;   /* XINPUT_CAPS_FFB_SUPPORTED */
-    c->Gamepad.wButtons = 0xF3FF;
-    c->Gamepad.bLeftTrigger = c->Gamepad.bRightTrigger = 0xFF;
-    c->Gamepad.sThumbLX = c->Gamepad.sThumbLY = c->Gamepad.sThumbRX = c->Gamepad.sThumbRY = (SHORT)0xFFC0;
-    if (p->ff) c->Vibration.wLeftMotorSpeed = c->Vibration.wRightMotorSpeed = 0xFFFF;
+    XINPUT_CAPABILITIES v = {};
+    v.Type = 1;      /* XINPUT_DEVTYPE_GAMEPAD */
+    v.SubType = 1;   /* XINPUT_DEVSUBTYPE_GAMEPAD */
+    v.Flags = ff ? 0x0001 : 0;   /* XINPUT_CAPS_FFB_SUPPORTED */
+    v.Gamepad.wButtons = 0xF3FF;
+    v.Gamepad.bLeftTrigger = v.Gamepad.bRightTrigger = 0xFF;
+    v.Gamepad.sThumbLX = v.Gamepad.sThumbLY = v.Gamepad.sThumbRX = v.Gamepad.sThumbRY = (SHORT)0xFFC0;
+    if (ff) v.Vibration.wLeftMotorSpeed = v.Vibration.wRightMotorSpeed = 0xFFFF;
+    *c = v;
+}
+static void fill_caps(const Pad *p, XINPUT_CAPABILITIES *c) { fill_caps_inline(p->ff, c); }
+
+static WINAPI __attribute__((noinline, cold)) DWORD caps_locked(DWORD i, XINPUT_CAPABILITIES *c)
+{
+    pthread_mutex_lock(&xi.lock);
+    Snap s = snap[i];
+    pthread_mutex_unlock(&xi.lock);
+    if (!s.connected) return ERROR_DEVICE_NOT_CONNECTED;
+    fill_caps_inline(s.ff, c);
+    return 0;
 }
 
-static WINAPI DWORD tt_XInputGetCapabilities(DWORD i, DWORD flags, XINPUT_CAPABILITIES *c)
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputGetCapabilities(DWORD i, DWORD flags, XINPUT_CAPABILITIES *c)
 {
-    if (i >= 4 || !c || (flags & ~1u)) return ERROR_BAD_ARGUMENTS;
-    XINPUT_CAPABILITIES caps;
-    Pad *p = pad_locked(i);
-    DWORD r = ERROR_DEVICE_NOT_CONNECTED;
-    if (p) { fill_caps(p, &caps); r = 0; }
-    pthread_mutex_unlock(&xi.lock);
-    if (r == 0) *c = caps;
-    return r;
+    if (__builtin_expect(i >= 4 || !c || (flags & ~1u), 0)) return ERROR_BAD_ARGUMENTS;
+    if (__builtin_expect(!__atomic_load_n(&xi_started, __ATOMIC_ACQUIRE), 0)) start_slow();
+    if (__builtin_expect(filter_env_stale(), 0)) refresh_filter_slow();
+    const Snap &sn = snap[i];
+    bool connected = false, ff = false;
+    for (int spin = 0;; spin++) {
+        uint32_t q = __atomic_load_n(&sn.seq, __ATOMIC_ACQUIRE);
+        if (!(q & 1)) {
+            __asm__ __volatile__("" ::: "memory");
+            connected = sn.connected; ff = sn.ff;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            __asm__ __volatile__("" ::: "memory");
+            if (__atomic_load_n(&sn.seq, __ATOMIC_RELAXED) == q) break;
+        }
+        if (spin >= 100) return caps_locked(i, c);
+        __builtin_ia32_pause();
+    }
+    if (!connected) return ERROR_DEVICE_NOT_CONNECTED;
+    fill_caps_inline(ff, c);
+    return 0;
 }
 
 static WINAPI DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD flags, XINPUT_CAPABILITIES_EX *c)

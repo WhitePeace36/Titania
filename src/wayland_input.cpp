@@ -336,6 +336,60 @@ void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy
     tt_wl_set_cursor_image_keyed(0, 0, premul, w, h, hx, hy);
 }
 
+/* Lock-free seqlock snapshot of the last sent locked-pointer cursor position hint so per-frame
+ * SetCursorPos(cx, cy) during mouse-look skips tt_wl_lock() when the hint is unchanged. */
+struct alignas(64) LockHintSnap {
+    uint32_t seq;
+    struct tt_wl_window *ww;
+    struct wl_surface *surface;
+    int app_w, app_h, surf_w, surf_h, vk_x, vk_y, vk_w, vk_h;
+    double hint_x, hint_y;
+};
+static LockHintSnap g_lock_hint;
+static inline void lock_hint_clear(void)
+{
+    uint32_t q = __atomic_load_n(&g_lock_hint.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_lock_hint.seq, q + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    g_lock_hint.ww = NULL;
+    g_lock_hint.surface = NULL;
+    __atomic_store_n(&g_lock_hint.seq, q + 2u, __ATOMIC_RELEASE);
+}
+static inline void lock_hint_publish(struct tt_wl_window *ww, double ax, double ay)
+{
+    uint32_t q = __atomic_load_n(&g_lock_hint.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_lock_hint.seq, q + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    g_lock_hint.ww = ww;
+    g_lock_hint.surface = ww->surface;
+    g_lock_hint.app_w = ww->app_w; g_lock_hint.app_h = ww->app_h;
+    g_lock_hint.surf_w = ww->surf_w; g_lock_hint.surf_h = ww->surf_h;
+    g_lock_hint.vk_x = ww->vk_x; g_lock_hint.vk_y = ww->vk_y;
+    g_lock_hint.vk_w = ww->vk_w; g_lock_hint.vk_h = ww->vk_h;
+    g_lock_hint.hint_x = ax; g_lock_hint.hint_y = ay;
+    __atomic_store_n(&g_lock_hint.seq, q + 2u, __ATOMIC_RELEASE);
+}
+static inline bool lock_hint_unchanged_fast(struct tt_wl_window *ww, double ax, double ay)
+{
+    uint32_t q1 = __atomic_load_n(&g_lock_hint.seq, __ATOMIC_ACQUIRE);
+    if (q1 & 1u) return false;
+    __asm__ __volatile__("" ::: "memory");
+    bool match = g_lock_hint.ww == ww && g_lock_hint.hint_x == ax && g_lock_hint.hint_y == ay &&
+                 g_lock_hint.surface != NULL &&
+                 g_lock_hint.surface == __atomic_load_n(&ww->surface, __ATOMIC_RELAXED) &&
+                 g_lock_hint.app_w == __atomic_load_n(&ww->app_w, __ATOMIC_RELAXED) &&
+                 g_lock_hint.app_h == __atomic_load_n(&ww->app_h, __ATOMIC_RELAXED) &&
+                 g_lock_hint.surf_w == __atomic_load_n(&ww->surf_w, __ATOMIC_RELAXED) &&
+                 g_lock_hint.surf_h == __atomic_load_n(&ww->surf_h, __ATOMIC_RELAXED) &&
+                 g_lock_hint.vk_x == __atomic_load_n(&ww->vk_x, __ATOMIC_RELAXED) &&
+                 g_lock_hint.vk_y == __atomic_load_n(&ww->vk_y, __ATOMIC_RELAXED) &&
+                 g_lock_hint.vk_w == __atomic_load_n(&ww->vk_w, __ATOMIC_RELAXED) &&
+                 g_lock_hint.vk_h == __atomic_load_n(&ww->vk_h, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    __asm__ __volatile__("" ::: "memory");
+    return match && __atomic_load_n(&g_lock_hint.seq, __ATOMIC_RELAXED) == q1 &&
+           __atomic_load_n(&wl.locked, __ATOMIC_ACQUIRE) != NULL;
+}
 static void locked_locked(void *d, struct zwp_locked_pointer_v1 *l) { (void)d; (void)l; }
 static void locked_unlocked(void *d, struct zwp_locked_pointer_v1 *l)
 {
@@ -343,6 +397,7 @@ static void locked_unlocked(void *d, struct zwp_locked_pointer_v1 *l)
     /* Persistent lock deactivation resets the compositor's cursor position hint (M1). */
     tt_wl_lock();
     pw.hint_sent = false;
+    lock_hint_clear();
     tt_wl_unlock();
 }
 static const struct zwp_locked_pointer_v1_listener locked_listener = { locked_locked, locked_unlocked };
@@ -417,7 +472,10 @@ static bool warp_send(struct tt_wl_window *ww, double ax, double ay)
  * of ww's surface, in the application's coordinates. true: a warp or a lock hint was sent. */
 bool tt_wl_warp_pointer(struct tt_wl_window *ww, double ax, double ay)
 {
-    if (!ww || !wl.ok || (!pw.mgr && !__atomic_load_n(&wl.locked, __ATOMIC_ACQUIRE))) return false;
+    if (!ww || !wl.ok) return false;
+    bool locked_now = __atomic_load_n(&wl.locked, __ATOMIC_ACQUIRE) != NULL;
+    if (!pw.mgr && !locked_now) return false;
+    if (locked_now && lock_hint_unchanged_fast(ww, ax, ay)) return true;
     tt_wl_lock();
     bool sent = false, need_flush = false;
     if (wl.locked) {
@@ -427,6 +485,7 @@ bool tt_wl_warp_pointer(struct tt_wl_window *ww, double ax, double ay)
             if (app_to_surface(ww, ax, ay, pw.lock_vk, &sx, &sy)) {
                 wl_fixed_t fx = wl_fixed_from_double(sx), fy = wl_fixed_from_double(sy);
                 if (pw.hint_sent && pw.hint_fx == fx && pw.hint_fy == fy) {
+                    lock_hint_publish(ww, ax, ay);
                     sent = true;
                 } else {
                     zwp_locked_pointer_v1_set_cursor_position_hint(wl.locked, fx, fy);
@@ -435,6 +494,7 @@ bool tt_wl_warp_pointer(struct tt_wl_window *ww, double ax, double ay)
                     if (!pw.lock_vk && ww->configured && ww->shown) wl_surface_commit(ww->surface);
                     else if (pw.lock_vk) pw.hint_vk_pending = true;
                     pw.hint_fx = fx; pw.hint_fy = fy; pw.hint_sent = true;
+                    lock_hint_publish(ww, ax, ay);
                     pw.hints++;
                     sent = true;
                     need_flush = true;
@@ -474,8 +534,8 @@ void tt_wl::warp_dispatch(void)
 void tt_wl::warp_forget(struct tt_wl_window *ww)
 {
     for (decltype(pw.fifo)::value_type &r : pw.fifo) if (r.ww == ww) r.ww = NULL;
-    if (pw.lock_ww == ww) { pw.lock_ww = NULL; pw.hint_sent = false; }
-    if (pw.hint_ww == ww) { pw.hint_ww = NULL; pw.hint_sent = false; }
+    if (pw.lock_ww == ww) { pw.lock_ww = NULL; pw.hint_sent = false; lock_hint_clear(); }
+    if (pw.hint_ww == ww) { pw.hint_ww = NULL; pw.hint_sent = false; lock_hint_clear(); }
 }
 /* test hooks: warps and lock hints sent so far, warps still in flight */
 int tt_wl_test_warps(int *hints, int *pending) { if (hints) *hints = pw.hints; if (pending) *pending = __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE); return pw.warps; }
@@ -495,6 +555,7 @@ void tt_wl::drop_lock(bool unlock)
     if (unlock && pw.hint_ww && pw.hint_ww == pw.lock_ww) warp_send(pw.hint_ww, pw.hint_x, pw.hint_y);
     pw.lock_ww = pw.hint_ww = NULL;
     pw.hint_sent = false;
+    lock_hint_clear();
     /* SetCursor may have arrived while the pointer lock was held (SDL3 exits relative mouse mode by
      * calling SetCursor before ClipCursor(NULL)); re-apply after destroying the lock so the compositor restores it */
     if (unlock) apply_cursor();
@@ -567,6 +628,7 @@ void tt_wl::update_constraint(struct tt_wl_window *no_commit)
     }
     if (ls && !wl.locked) {
         pw.lock_ww = lw; pw.lock_vk = l_vk; pw.hint_ww = NULL; pw.hint_sent = false; pw.hint_vk_pending = false;
+        lock_hint_clear();
         wl.locked_surface = ls;
         struct zwp_locked_pointer_v1 *lp = zwp_pointer_constraints_v1_lock_pointer(wl_cb_wrap(wl.constraints), ls, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
         __atomic_store_n(&wl.locked, lp, __ATOMIC_RELEASE);

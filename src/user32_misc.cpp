@@ -1524,10 +1524,24 @@ static WINAPI DWORD tt_GetGuiResources(HANDLE p, DWORD flags)
     return __atomic_load_n(flags == 4 ? &win_peak_count : &win_live_count, __ATOMIC_ACQUIRE);
 }
 /* LASTINPUTINFO { cbSize, dwTime }; bug: dwTime was the time of the call. A NULL pointer fails here (Windows faults) */
-static WINAPI BOOL tt_GetLastInputInfo(DWORD *li)
+static volatile uint64_t *cached_last_input;
+static WINAPI __attribute__((noinline, cold)) volatile uint64_t *last_input_word_slow(void)
 {
-    if (!li || li[0] != 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    uint64_t last = __atomic_load_n(last_input_word(), __ATOMIC_RELAXED);   /* on GetTickCount's clock: */
+    volatile uint64_t *w = last_input_word();
+    __atomic_store_n(&cached_last_input, w, __ATOMIC_RELEASE);
+    return w;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL get_last_input_info_inval(void)
+{
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+static WINAPI TT_NOSP BOOL tt_GetLastInputInfo(DWORD *li)
+{
+    if (__builtin_expect(!li || li[0] != 8, 0)) return get_last_input_info_inval();
+    volatile uint64_t *w = __atomic_load_n(&cached_last_input, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!w, 0)) w = last_input_word_slow();
+    uint64_t last = __atomic_load_n(w, __ATOMIC_RELAXED);   /* on GetTickCount's clock: */
     uint32_t rem;
     uint64_t t100 = last * 10000ull + tt_tick_offset_100ns +
         (uint64_t)((int64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 10000ll);

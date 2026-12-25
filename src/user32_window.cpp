@@ -2659,7 +2659,7 @@ static HWND any_parent(HWND h)
     return foreign(h, &xi) ? (HWND)(uintptr_t)xi.parent : NULL;
 }
 static bool any_window(HWND h) { return tt_window_get(h) || tt_xwin_owner(h, NULL); }
-static WINAPI BOOL tt_IsChild(HWND p, HWND c)
+static WINAPI __attribute__((noinline, cold)) BOOL is_child_slow(HWND p, HWND c)
 {
     if ((!any_window(p) && p != tt_GetDesktopWindow()) || (!any_window(c) && c != tt_GetDesktopWindow())) {
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
@@ -2671,6 +2671,22 @@ static WINAPI BOOL tt_IsChild(HWND p, HWND c)
         HWND up = any_parent(x);
         if (up == p) return TRUE;
         x = up;
+    }
+    return FALSE;
+}
+static WINAPI TT_NOSP BOOL tt_IsChild(HWND p, HWND c)
+{
+    tt_window *wp = tt_window_get(p);
+    tt_window *wc = tt_window_get(c);
+    if (__builtin_expect(!wp || !wc, 0)) return is_child_slow(p, c);
+    tt_window *wx = wc;
+    for (int d = 0; d < 1024; d++) {
+        if (!(wx->style & WS_CHILD)) return FALSE;
+        HWND up = wx->parent == HWND_MESSAGE ? NULL : wx->parent;
+        if (!up) return FALSE;
+        if (up == p) return TRUE;
+        wx = tt_window_get(up);
+        if (__builtin_expect(!wx, 0)) return is_child_slow(p, up);
     }
     return FALSE;
 }
@@ -2689,7 +2705,7 @@ static WINAPI TT_NOSP HWND tt_GetParent(HWND h)
  * GA_ROOTOWNER: that one, then up GetParent (the owners of popups), as Windows does. Bug: GA_PARENT returned the
  * root, and GA_ROOTOWNER walked the window's own owners before its parents (a child of an owned popup ended at the
  * popup, not at its owner). */
-WINAPI HWND tt_user32::tt_GetAncestor(HWND h, UINT f)
+static WINAPI __attribute__((noinline, cold)) HWND get_ancestor_slow(HWND h, UINT f)
 {
     tt_window *w = tt_window_get(h);
     if (!w && !tt_xwin_owner(h, NULL)) { if (h != tt_GetDesktopWindow() && h != message_window()) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
@@ -2709,6 +2725,42 @@ WINAPI HWND tt_user32::tt_GetAncestor(HWND h, UINT f)
     }
     for (int d = 0; d < 1024; d++) { HWND p = any_parent(r); if (!p || !any_window(p)) break; r = p; }
     return r;
+}
+static WINAPI __attribute__((noinline)) TT_NOSP tt_window *win_get_ms(HWND h) { return tt_window_get(h); }
+WINAPI TT_NOSP HWND tt_user32::tt_GetAncestor(HWND h, UINT f)
+{
+    tt_window *w = win_get_ms(h);
+    if (__builtin_expect(!w, 0)) return get_ancestor_slow(h, f);
+    if (f == 1 /* GA_PARENT */) {
+        HWND p = w->parent == HWND_MESSAGE ? NULL : w->parent;
+        if (!p) return w->message_only ? message_window() : desktop_window();
+        if (__builtin_expect(win_get_ms(p) != nullptr, 1)) return p;
+        return get_ancestor_slow(h, f);
+    }
+    if (f == 2 /* GA_ROOT */) {
+        HWND r = h;
+        tt_window *wr = w;
+        for (int d = 0; d < 1024; d++) {
+            HWND p = wr->parent == HWND_MESSAGE ? NULL : wr->parent;
+            if (!p) return r;
+            tt_window *wp = win_get_ms(p);
+            if (__builtin_expect(!wp, 0)) return get_ancestor_slow(r, 2);
+            r = p; wr = wp;
+        }
+        return r;
+    }
+    if (f == 3 /* GA_ROOTOWNER */) {
+        HWND r = h, msgw = message_window(), desk = desktop_window();
+        for (int d = 0; d < 1024; d++) {
+            HWND o = tt_GetParent(r);
+            if (!o || o == r) return r;
+            if (o == desk || o == msgw) return o;
+            if (__builtin_expect(!win_get_ms(o), 0)) return get_ancestor_slow(r, 3);
+            r = o;
+        }
+        return r;
+    }
+    return NULL;
 }
 /* SetParent across processes (a browser's window embedded in its host's, WebView2, CEF): the window's own
  * thread re-parents it (another process's window: asked through its owner), and the new parent's
@@ -2883,49 +2935,57 @@ void tt_user32::descendants(HWND parent, std::vector<HWND> &out)   /* depth-firs
 {
     descendants_rec(parent, out, 0);
 }
+static WINAPI __attribute__((noinline, cold)) HWND get_window_foreign(HWND h, UINT cmd)
+{
+    if (h == tt_GetDesktopWindow() || h == message_window()) {
+        if (cmd == 5) {
+            pthread_mutex_lock(&win_lock);
+            tt_window *r = sibling_edge(NULL, true, h == message_window());
+            pthread_mutex_unlock(&win_lock);
+            return r ? r->hwnd : NULL;
+        }
+        if (cmd <= 6) return NULL;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    tt_xwin_info xi;
+    if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    switch (cmd) {
+    case 4: return (HWND)(uintptr_t)xi.owner;                  /* GW_OWNER */
+    case 5: {                                                  /* GW_CHILD */
+        std::vector<xm_win> kids;
+        foreign_children(h, kids);
+        return kids.empty() ? NULL : kids[0].hwnd;
+    }
+    case 0: case 1: case 2: case 3: {
+        if (!xi.parent) return NULL;
+        std::vector<xm_win> kids;
+        foreign_children((HWND)(uintptr_t)xi.parent, kids);
+        if (kids.empty()) return NULL;
+        if (cmd == 0) return kids.front().hwnd;
+        if (cmd == 1) return kids.back().hwnd;
+        for (size_t i = 0; i < kids.size(); i++) {
+            if (kids[i].hwnd == h) {
+                if (cmd == 2) return (i + 1 < kids.size()) ? kids[i + 1].hwnd : NULL;
+                return (i > 0) ? kids[i - 1].hwnd : NULL;
+            }
+        }
+        return NULL;
+    }
+    case 6: return NULL;
+    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
+    }
+}
+static WINAPI __attribute__((noinline, cold)) HWND get_window_foreign_child(HWND h)
+{
+    std::vector<xm_win> kids;
+    foreign_children(h, kids);
+    return kids.empty() ? NULL : kids[0].hwnd;
+}
 static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
 {
     tt_window *w = tt_window_get(h), *r = NULL;
-    if (!w) {
-        if (h == tt_GetDesktopWindow() || h == message_window()) {
-            if (cmd == 5) {
-                pthread_mutex_lock(&win_lock);
-                r = sibling_edge(NULL, true, h == message_window());
-                pthread_mutex_unlock(&win_lock);
-                return r ? r->hwnd : NULL;
-            }
-            if (cmd <= 6) return NULL;
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return NULL;
-        }
-        tt_xwin_info xi;
-        if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
-        switch (cmd) {
-        case 4: return (HWND)(uintptr_t)xi.owner;                  /* GW_OWNER */
-        case 5: {                                                  /* GW_CHILD */
-            std::vector<xm_win> kids;
-            foreign_children(h, kids);
-            return kids.empty() ? NULL : kids[0].hwnd;
-        }
-        case 0: case 1: case 2: case 3: {
-            if (!xi.parent) return NULL;
-            std::vector<xm_win> kids;
-            foreign_children((HWND)(uintptr_t)xi.parent, kids);
-            if (kids.empty()) return NULL;
-            if (cmd == 0) return kids.front().hwnd;
-            if (cmd == 1) return kids.back().hwnd;
-            for (size_t i = 0; i < kids.size(); i++) {
-                if (kids[i].hwnd == h) {
-                    if (cmd == 2) return (i + 1 < kids.size()) ? kids[i + 1].hwnd : NULL;
-                    return (i > 0) ? kids[i - 1].hwnd : NULL;
-                }
-            }
-            return NULL;
-        }
-        case 6: return NULL;
-        default: tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
-        }
-    }
+    if (__builtin_expect(!w, 0)) return get_window_foreign(h, cmd);
     pthread_mutex_lock(&win_lock);
     switch (cmd) {
     case 0: r = sibling_edge(w->parent, true, w->message_only); break;   /* GW_HWNDFIRST */
@@ -2947,11 +3007,7 @@ static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
     default: pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
     }
     pthread_mutex_unlock(&win_lock);
-    if (!r && cmd == 5) {
-        std::vector<xm_win> kids;
-        foreign_children(h, kids);
-        if (!kids.empty()) return kids[0].hwnd;
-    }
+    if (!r && cmd == 5) return get_window_foreign_child(h);
     return r ? r->hwnd : NULL;
 }
 static WINAPI HWND tt_GetTopWindow(HWND h)

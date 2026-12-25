@@ -6,6 +6,9 @@
 #include "xwindow.h"
 #include "util/guest_array.h"
 #include "util/guest_probe.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 /* a rectangle user32 reads without a check: the program's access violation, and the load again when a handler goes on */
 static inline RECT rect_arg(const RECT *r)
 {
@@ -110,7 +113,14 @@ void dc_free(gdi_dc *dc, gdi_late_bits *late = nullptr);
 void print_set_vis(gdi_dc *dc);
 gdi_dc *new_dc(int kind);
 gdi_region *region_copy(const gdi_region *r);
-long rnd(double v);
+static inline long rnd(double v)
+{
+    double t = v + 0.5;
+    if (__builtin_expect(!(t >= (double)INT_MIN && t < 2147483648.0), 0))
+        return t != t ? 0 : (t < 0 ? (long)INT_MIN : (long)INT_MAX);
+    int i = (int)t;
+    return (long)(i - (t < (double)i));
+}
 HDC screen_dc(int kind, int monitor = 0);
 gdi_region *get_region(HGDIOBJ h);
 /* a program's BITMAPINFO (header, masks and colour table), copied before the GDI lock is taken; false: it cannot be read */
@@ -142,18 +152,50 @@ extern gdi_slot gdi_slots[GDI_MAX_HANDLES];
 extern gdi_dc *win_dc_head;
 extern uint32_t display_bmp_handle;
 bool display_bitmap_stale_invalidate_locked();
-void dc_fast_publish(const gdi_dc *dc);
+WINAPI void dc_fast_publish(const gdi_dc *dc);
 HGDIOBJ gdi_add_locked(gdi_obj *o);
 void destroy_unlink_locked(gdi_obj *o, gdi_late_bits *late = nullptr);
 /* 64-stripe asymmetric reader-writer lock: gdi_lock() is exclusive writer, gdi_shared_try_enter()
  * is a zero-contention parallel reader (used by fast BitBlt, CreateCompatibleDC, SelectObject, DeleteDC). */
+WINAPI void gdi_lock_ms(void);
+WINAPI void gdi_unlock_ms(void);
+WINAPI int  gdi_shared_try_enter_ms(void);
+WINAPI void gdi_shared_leave_ms(int stripe);
 int  gdi_shared_try_enter(void);
 void gdi_shared_leave(int stripe);
 void gdi_shared_leave_unwind(void *stripe_ptr);
 HGDIOBJ gdi_add_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
 void gdi_remove_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
 void gdi_return_cached_slot_locked(uint32_t slot_idx, int stripe);
-gdi_obj *gdi_get_shared(HGDIOBJ h, int type = 0);
+static inline __attribute__((always_inline)) bool gdi_type_matches(int want, int have)
+{
+    if (!want || want == have) return true;
+    if (want == G_DC) return have == G_MEMDC || have == G_ENHMETADC || have == G_METADC;
+    if (want == G_PEN) return have == G_EXTPEN;
+    return false;
+}
+/* Caller holds gdi_shared_guard: validates handle via gdi_slots[i].fast_meta before touching object. */
+static inline __attribute__((always_inline)) gdi_obj *gdi_get_shared(HGDIOBJ h, int type = 0)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
+    if (!i) return nullptr;
+    const gdi_slot &sl = gdi_slots[i];
+    uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
+    if ((meta >> 16) != (v >> 16)) return nullptr;
+    if (!gdi_type_matches(type, (int)(meta & 0xFFu))) return nullptr;
+    return __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
+}
+struct gdi_lock_hold_ms {
+    __attribute__((always_inline)) gdi_lock_hold_ms() { gdi_lock_ms(); }
+    __attribute__((always_inline)) ~gdi_lock_hold_ms() { gdi_unlock_ms(); }
+};
+struct gdi_guard_ms {
+    gdi_lock_hold_ms lock;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) gdi_guard_ms() : on_unwind(nullptr, gdi_unlock_unwind) {}
+    gdi_guard_ms(const gdi_guard_ms &) = delete;
+    gdi_guard_ms &operator=(const gdi_guard_ms &) = delete;
+};
 static inline void gdi_obj_fast_lock(gdi_obj *o)
 {
     uint32_t z = 0;
@@ -195,7 +237,26 @@ struct gdi_shared_guard : gdi_shared_hold {
     gdi_shared_guard(const gdi_shared_guard &) = delete;
     gdi_shared_guard &operator=(const gdi_shared_guard &) = delete;
 };
-gdi_obj *gdi_get_locked(HGDIOBJ h, int type = 0);
+struct gdi_shared_hold_ms {
+    int stripe = gdi_shared_try_enter_ms();
+    __attribute__((always_inline)) gdi_shared_hold_ms() {}
+    __attribute__((always_inline)) ~gdi_shared_hold_ms() { if (stripe >= 0) gdi_shared_leave_ms(stripe); }
+};
+struct gdi_shared_guard_ms : gdi_shared_hold_ms {
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) gdi_shared_guard_ms() : on_unwind((void *)(intptr_t)stripe, gdi_shared_leave_unwind) {}
+    explicit operator bool() const { return stripe >= 0; }
+    gdi_shared_guard_ms(const gdi_shared_guard_ms &) = delete;
+    gdi_shared_guard_ms &operator=(const gdi_shared_guard_ms &) = delete;
+};
+static inline __attribute__((always_inline)) gdi_obj *gdi_get_locked(HGDIOBJ h, int type = 0)
+{
+    /* Windows GDI handles are 32-bit values; upper 32 bits on x64 are ignored (Wine gdi32:gdiobj). */
+    uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
+    gdi_obj *o = i ? gdi_slots[i].obj : nullptr;
+    if (!o || o->handle != (HGDIOBJ)(uintptr_t)v) return nullptr;
+    return gdi_type_matches(type, o->type) ? o : nullptr;
+}
 static inline gdi_dc *gdi_get_dc_locked(HDC h) { return static_cast<gdi_dc *>(gdi_get_locked(h, G_DC)); }
 } // namespace tt_gdi
 extern "C" int tt_gdi_lock_depth(void);

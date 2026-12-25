@@ -180,7 +180,14 @@ void cosmetic_segment(painter &pt, const gdi_paint &pen, const gdi_paint *gap, c
     auto clampi = [](long long v) { return (int)std::max<long long>(INT_MIN / 2, std::min<long long>(INT_MAX / 2, v)); };
     pt.touch(clampi(std::min(x0, x1) + ox), clampi(std::min(y0, y1) + oy), clampi(std::max(x0, x1) + ox + 1), clampi(std::max(y0, y1) + oy + 1));
 }
-long rnd(double v) { return (long)floor(v + 0.5); }
+static inline long rnd(double v)
+{
+    double t = v + 0.5;
+    if (__builtin_expect(!(t >= (double)INT_MIN && t < 2147483648.0), 0))
+        return t != t ? 0 : (t < 0 ? (long)INT_MIN : (long)INT_MAX);
+    int i = (int)t;
+    return (long)(i - (t < (double)i));
+}
 /* a coordinate for the line walker: rounded, within 2^40 (doubles from extreme transforms stay finite) */
 long long llrnd(double v) { if (!(v == v)) return 0; return (long long)floor(std::max(-1099511627776.0, std::min(1099511627776.0, v)) + 0.5); }
 

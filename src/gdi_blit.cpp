@@ -818,6 +818,7 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
     }
     double ax, ay, bx, by;
     gdi_lp_to_dp(sdc, sx, sy, &ax, &ay); gdi_lp_to_dp(sdc, (double)sx + sw, (double)sy + sh, &bx, &by);
+    if (sdc->s.layout & 1 /* LAYOUT_RTL */) { ax += 1.0; bx += 1.0; }
     return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
 }
 static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy)
@@ -899,10 +900,15 @@ static WINAPI __attribute__((noinline)) BOOL bitblt_slow(HDC hd, int x, int y, i
     gdi_dc *sdc = gdi_get_dc_locked(hs);
     src_info si;
     if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
-    /* BitBlt does not stretch: the source has the destination's device size */
+    /* BitBlt does not stretch: the source has the destination's device size, signed along sdc's axes */
     RECT lr = blit_rect(x, y, w, h), d = gdi_rect_to_dev(dc, &lr);
-    double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
-    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, (double)d.right - d.left, (double)d.bottom - d.top, rop, 1);
+    double ax, ay, ux, uy;
+    gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
+    gdi_lp_to_dp(sdc, (double)sx + 1.0, (double)sy + 1.0, &ux, &uy);
+    double sdw = (ux < ax) ? -((double)d.right - d.left) : ((double)d.right - d.left);
+    double sdh = (uy < ay) ? -((double)d.bottom - d.top) : ((double)d.bottom - d.top);
+    if (sdc->s.layout & 1 /* LAYOUT_RTL */) ax += 1.0;
+    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, sdw, sdh, rop, 1);
 }
 static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
 {

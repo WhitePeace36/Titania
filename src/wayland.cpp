@@ -1220,6 +1220,9 @@ struct wl_input_batch_scope {
     ~wl_input_batch_scope() { tt_user_input_batch_end(); }
 };
 
+/* Set once tt_wl_display() exposes wl.display to external readers (Vulkan WSI / EGL). */
+static uint8_t wl_display_shared;
+
 static int cb_dispatch(void)
 {
     if (!wl.cb_queue) { clip_cb_after(); dpi_cb_after(); return 0; }   /* (its callbacks ran on the default queue) */
@@ -1245,6 +1248,7 @@ static void *event_thread(void *p)
     unsigned slow_poll_ms = 0;
     if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && h[0] == '1')
         if (const char *v = getenv("TITANIA_TEST_WL_SLOW_POLL_MS")) slow_poll_ms = (unsigned)atoi(v);
+    bool cb_pre_check = true;
     for (;;) {
         int64_t poll_now = 0;
         pres_rearm_due(&poll_now);
@@ -1253,6 +1257,7 @@ static void *event_thread(void *p)
         /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
          * this loop spun on them, and the process went on with windows that never got a configure */
         bool dead = false;
+        bool shared_dpy = __atomic_load_n(&wl_display_shared, __ATOMIC_ACQUIRE) != 0;
         for (;;) {
             while (wl_display_prepare_read(wl.display) != 0) {
                 wl_input_batch_scope batch;
@@ -1262,10 +1267,11 @@ static void *event_thread(void *p)
                 if (dp < 0) { dead = true; break; }
             }
             if (dead) break;
-            /* Check cb_queue and pw.queue while reader_count >= 1 (so no other thread can read the fd)
-             * without taking tt_wl_lock(). If either has events from another thread's read, cancel our
-             * read first (reader_count -> 0) before dispatching under tt_wl_lock(). */
-            if (wl.cb_queue) {
+            /* Check cb_queue while reader_count >= 1 only on initial entry or when an external
+             * thread (Vulkan WSI / EGL) may read wl.display; otherwise the post-POLLIN cb_dispatch()
+             * already drained everything event_thread read without redundant pre-poll lock pairs. */
+            if (wl.cb_queue && (cb_pre_check || shared_dpy)) {
+                cb_pre_check = false;
                 if (wl_display_prepare_read_queue(wl.display, wl.cb_queue) == 0) {
                     wl_display_cancel_read(wl.display);   /* cb_queue empty; keep default reader_count */
                 } else {
@@ -1307,7 +1313,8 @@ static void *event_thread(void *p)
         if (wl.wake_fd >= 0 && (fds[2].revents & POLLIN)) {
             uint64_t n; ssize_t r = read(wl.wake_fd, &n, sizeof n); (void)r;
         }
-        if (fds[0].revents & POLLIN) { if (wl_display_read_events(wl.display) < 0) break; }
+        bool got_wl = (fds[0].revents & POLLIN) != 0;
+        if (got_wl) { if (wl_display_read_events(wl.display) < 0) break; }
         else wl_display_cancel_read(wl.display);
         /* the compositor's last events (a protocol error is sent just before the hangup) are
          * dispatched before leaving: the error is only set when its event is dispatched (bug: a
@@ -1322,7 +1329,7 @@ static void *event_thread(void *p)
         }
         drain_deferred();
         if (pending < 0 || (fds[0].revents & (POLLERR | POLLHUP))) break;
-        if (cb_dispatch() < 0) break;
+        if (got_wl && (!shared_dpy || !wl.cb_queue) && cb_dispatch() < 0) break;
         warp_dispatch();
         if (wl.repeat_fd >= 0 && (fds[1].revents & POLLIN)) {
             uint64_t n;
@@ -1512,4 +1519,9 @@ void tt_wl_idle_inhibit(bool on)
     flush();
 }
 
-void *tt_wl_display(void) { return tt_wl_available() ? wl.display : NULL; }
+void *tt_wl_display(void)
+{
+    if (!tt_wl_available()) return NULL;
+    __atomic_store_n(&wl_display_shared, 1u, __ATOMIC_RELEASE);
+    return wl.display;
+}

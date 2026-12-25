@@ -13,6 +13,7 @@
  * DrawText and the tabbed-text functions are user32's but live here: they are text layout.
  */
 #include "gdi_internal.h"
+#include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/dib.h"
 #include "util/endian.h"
@@ -1291,12 +1292,25 @@ gdi_face *resolve(const LOGFONTW_ &lf, double sy, double sx)
     return f;
 }
 bool forces_mono(const gdi_dc *dc) { return dc && !dc->mf && dc->surface && dc->surface->bpp <= 8; }
+static WINAPI __attribute__((noinline, cold)) void dc_scale_xy_slow(const gdi_dc *dc, double *sy, double *sx)
+{
+    *sy = gdi_scale_y(dc);
+    *sx = gdi_scale_x(dc);
+}
 /* the font as already realized at the DC's scale, else NULL (reads only: also under the shared GDI lock) */
-font_cache *realized_at(gdi_font *font, const gdi_dc *dc)
+WINAPI TT_NOSP font_cache *realized_at(gdi_font *font, const gdi_dc *dc)
 {
     auto it = sized.find(font);
     if (it == sized.end()) return nullptr;
-    double sy = dc ? gdi_scale_y(dc) : 1, sx = dc ? gdi_scale_x(dc) : 1;
+    double sy = 1.0, sx = 1.0;
+    if (dc) {
+        if (__builtin_expect(dc->s.mapmode == 1 && dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0, 1)) {
+            sy = fabs(dc->s.world.m22);
+            sx = fabs(dc->s.world.m11);
+        } else {
+            dc_scale_xy_slow(dc, &sy, &sx);
+        }
+    }
     bool force_mono = forces_mono(dc);
     for (font_cache &c : it->second) if (c.sy == sy && c.sx == sx && c.mono == force_mono) return &c;
     return nullptr;
@@ -1323,34 +1337,6 @@ gdi_face *face_for(gdi_font *font, gdi_dc *dc)
     cache.push_back({ sy, sx, force_mono, f });
     return f;
 }
-gdi_face_impl *fallback_for(gdi_face *f, uint32_t ch)
-{
-    uint32_t block = ch >> 8;
-    auto it = f->fallback.find(block);
-    if (it != f->fallback.end()) return it->second;
-    std::string path; int index; mem_font *mem;
-    gdi_face_impl *fb = nullptr;
-    /* FontLink\SystemLink first: the first linked face that is installed and has the character */
-    bool linked = false;
-    for (const std::string &l : links_for(f->main.family)) {
-        std::string fam = installed_for(l);
-        if (fam.empty() || !find_file(fam, 400, false, 0, &path, &index, &mem) || path == f->main.path) continue;
-        ft_file *file = open_file(path, index, mem);
-        if (!file) continue;
-        { tt::ScopedLock fl(file->mu); linked = FT_Get_Char_Index(file->face, ch) != 0; }
-        release_file(file);
-        if (linked) break;
-    }
-    if (!linked) mem = nullptr;
-    if ((linked || find_file(f->main.family, 400, false, 0, &path, &index, &mem, ch)) && path != f->main.path)
-        if (ft_file *file = open_file(path, index, linked ? mem : nullptr)) {
-            fb = new gdi_face_impl();
-            if (impl_init(*fb, file)) { fb->mono_render = f->main.mono_render; set_size(*fb, f->main.em, f->main.xscale); }
-            else { delete fb; fb = nullptr; }
-        }
-    f->fallback[block] = fb;
-    return fb;
-}
 struct face_pin {
     gdi_face *f = nullptr;
     explicit face_pin(gdi_face *face) : f(face) { if (f) f->refs++; }
@@ -1358,6 +1344,54 @@ struct face_pin {
     face_pin(const face_pin &) = delete;
     face_pin &operator=(const face_pin &) = delete;
 };
+gdi_face_impl *fallback_for(gdi_face *f, uint32_t ch, bool allow_unlock = false, bool *unlocked = nullptr)
+{
+    uint32_t block = ch >> 8;
+    auto it = f->fallback.find(block);
+    if (it != f->fallback.end()) return it->second;
+    bool can_unlock = allow_unlock && tt_gdi_lock_depth() == 1;
+    face_pin pin(can_unlock ? f : nullptr);
+    if (can_unlock && unlocked) *unlocked = true;
+    std::string family = f->main.family;
+    std::string main_path = f->main.path;
+    bool mono = f->main.mono_render;
+    int em = f->main.em;
+    double xscale = f->main.xscale;
+    std::string path; int index = 0; mem_font *mem = nullptr;
+    ft_file *chosen = nullptr;
+    /* FontLink\SystemLink first: the first linked face that is installed and has the character */
+    std::vector<std::string> links = links_for(family);
+    for (const std::string &l : links) {
+        std::string fam = installed_for(l, can_unlock);
+        if (fam.empty() || !find_file(fam, 400, false, 0, &path, &index, &mem, 0, can_unlock) || path == main_path) continue;
+        ft_file *file = open_file(path, index, mem, can_unlock);
+        if (!file) continue;
+        bool has_ch = false;
+        { tt::ScopedLock fl(file->mu); has_ch = FT_Get_Char_Index(file->face, ch) != 0; }
+        if (has_ch) { chosen = file; break; }
+        release_file(file);
+    }
+    if (!chosen) {
+        mem = nullptr;
+        if (find_file(family, 400, false, 0, &path, &index, &mem, ch, can_unlock) && path != main_path)
+            chosen = open_file(path, index, nullptr, can_unlock);
+    }
+    if (can_unlock) {
+        auto it2 = f->fallback.find(block);
+        if (it2 != f->fallback.end()) {
+            if (chosen) release_file(chosen);
+            return it2->second;
+        }
+    }
+    gdi_face_impl *fb = nullptr;
+    if (chosen) {
+        fb = new (std::nothrow) gdi_face_impl();
+        if (fb && impl_init(*fb, chosen)) { fb->mono_render = mono; set_size(*fb, em, xscale); }
+        else { if (!fb) release_file(chosen); delete fb; fb = nullptr; }
+    }
+    f->fallback[block] = fb;
+    return fb;
+}
 glyph rasterize_glyph(ft_file *file, FT_Size size, bool mono_render, bool synth_bold, FT_UInt gi)
 {
     glyph g;
@@ -1408,16 +1442,17 @@ const glyph &render(gdi_face_impl &f, FT_UInt gi, gdi_face *unlock_owner = nullp
     return f.glyphs.emplace(gi, std::move(tmp));
 }
 /* a character: the face that has it and the glyph index */
-gdi_face_impl *char_face(gdi_face *f, uint32_t ch, FT_UInt *gi)
+gdi_face_impl *char_face(gdi_face *f, uint32_t ch, FT_UInt *gi, bool allow_unlock = false, bool *unlocked = nullptr)
 {
     if (const char_hit *hit = f->chars.find(ch)) { *gi = hit->gi; return hit->who; }
     gdi_face_impl *who = &f->main;   /* without a fallback: .notdef */
     { tt::ScopedLock fl(f->main.file->mu); *gi = FT_Get_Char_Index(f->main.face, ch); }
     if (!*gi && ch >= 0x20)
-        if (gdi_face_impl *fb = fallback_for(f, ch)) {
+        if (gdi_face_impl *fb = fallback_for(f, ch, allow_unlock, unlocked)) {
             tt::ScopedLock fl(fb->file->mu);
             if (FT_UInt g = FT_Get_Char_Index(fb->face, ch)) { *gi = g; who = fb; }
         }
+    if (const char_hit *hit2 = f->chars.find(ch)) { *gi = hit2->gi; return hit2->who; }
     f->chars.emplace(ch, char_hit{ who, *gi });
     return who;
 }
@@ -1448,7 +1483,7 @@ const glyph *next_glyph(gdi_face *f, const WCHAR *s, int n, int *i, bool glyph_i
             const char_hit *hit = f->chars.peek(c);
             if (!hit) return nullptr;
             fi = hit->who; gi = hit->gi;
-        } else fi = char_face(f, c, &gi);
+        } else fi = char_face(f, c, &gi, mode.unlocked != nullptr, mode.unlocked);
     }
     return mode.shared ? fi->glyphs.peek(gi) : &render(*fi, gi, mode.unlocked ? f : nullptr, mode.unlocked);
 }
@@ -1619,7 +1654,7 @@ static bool virtual_symbol_font(gdi_face *f, const LOGFONTW_ &lf);
 static bool virtual_oem_font(const LOGFONTW_ &lf);
 static BYTE realized_charset(gdi_face *f, const LOGFONTW_ &lf);
 namespace { BYTE family_bits(FT_Face face); }
-static bool is_raster_bitmap_face(const WCHAR *face, bool *is_fixed)
+static WINAPI TT_NOSP bool is_raster_bitmap_face(const WCHAR *face, bool *is_fixed)
 {
     if (!face || !face[0]) return false;
     static const struct { const char *name; bool fixed; } kRaster[] = {
@@ -1628,13 +1663,13 @@ static bool is_raster_bitmap_face(const WCHAR *face, bool *is_fixed)
     };
     for (const auto &r : kRaster) {
         const WCHAR *a = face; const char *b = r.name;
-        while (*a && *b && (*a < 0x80 && tolower((unsigned char)*a) == tolower((unsigned char)*b))) { a++; b++; }
+        while (*a && *b && (*a < 0x80 && tt_ascii_tolower((unsigned char)*a) == tt_ascii_tolower((unsigned char)*b))) { a++; b++; }
         if (!*a && !*b) { if (is_fixed) *is_fixed = r.fixed; return true; }
     }
     return false;
 }
 /* a raster (bitmap) font as Windows realizes it: no outlines and no TrueType tables */
-static bool raster_font(const gdi_font *font, bool *fixed = nullptr)
+static inline __attribute__((always_inline)) bool raster_font(const gdi_font *font, bool *fixed = nullptr)
 {
     return font->lf.lfOutPrecision != 7 /* OUT_TT_ONLY_PRECIS */ && is_raster_bitmap_face(font->lf.lfFaceName, fixed);
 }
@@ -1742,7 +1777,7 @@ static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool s
  * not touch program memory that can fault (the DC's lock is not given back by an unwind) nor call anything that takes
  * the exclusive lock (gdi_get). */
 struct text_shared {
-    gdi_shared_guard sg;
+    gdi_shared_guard_ms sg;
     gdi_dc *dc = nullptr; gdi_font *font = nullptr; const font_cache *fc = nullptr;
     __attribute__((always_inline)) explicit text_shared(HDC h)
     {
@@ -1760,25 +1795,34 @@ struct text_shared {
 };
 constexpr int max_shared_text = 256;   /* characters: longer runs go to the exclusive path, their arrays (tt::guest_array) to the heap */
 static int logical_y_dir(const gdi_dc *dc) { return (dc->s.vp_ext.cy < 0) != (dc->s.wnd_ext.cy < 0) ? -1 : 1; }
-static BOOL get_text_metrics_w(HDC h, TEXTMETRICW_ *tm, int *y_dir = nullptr)
+struct tm_raw { uint32_t w[15]; };
+static_assert(sizeof(tm_raw) == sizeof(TEXTMETRICW_), "tm_raw covers all 60 bytes including tail padding");
+static WINAPI __attribute__((noinline, cold)) BOOL get_text_metrics_w_slow(HDC h, TEXTMETRICW_ *tm, int *y_dir)
 {
-    if (!tm) return FALSE;
-    TEXTMETRICW_ got; bool have = false;
+    TEXTMETRICW_ got;
     {
-        text_shared t(h);
-        if (t.dc && t.fc->have_tm) { got = t.fc->tm; have = true; if (y_dir) *y_dir = logical_y_dir(t.dc); }
-    }
-    if (!have) {
         gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
         if (!dc_font(h, &dc, &font, &f, false)) return FALSE;
         fill_metrics(dc, font, f, &got);
-        if (font_cache *c = realized_at(font, dc)) { c->tm = got; c->have_tm = true; }
+        if (font_cache *c = realized_at(font, dc)) { *(tm_raw *)&c->tm = *(const tm_raw *)&got; c->have_tm = true; }
         if (y_dir) *y_dir = logical_y_dir(dc);
     }
-    *tm = got;   /* a bad pointer is the program's access violation (sweep112), so not under the lock */
+    *(tm_raw *)tm = *(const tm_raw *)&got;
     return TRUE;
 }
-static WINAPI BOOL tt_GetTextMetricsW(HDC h, TEXTMETRICW_ *tm) { return get_text_metrics_w(h, tm); }
+static WINAPI TT_NOSP BOOL get_text_metrics_w(HDC h, TEXTMETRICW_ *tm, int *y_dir = nullptr)
+{
+    if (__builtin_expect(!tm, 0)) return FALSE;
+    tm_raw got; bool have = false;
+    {
+        text_shared t(h);
+        if (__builtin_expect(t.dc && t.fc->have_tm, 1)) { got = *(const tm_raw *)&t.fc->tm; have = true; if (y_dir) *y_dir = logical_y_dir(t.dc); }
+    }
+    if (__builtin_expect(!have, 0)) return get_text_metrics_w_slow(h, tm, y_dir);
+    *(tm_raw *)tm = got;   /* copy all 60 bytes incl. tail padding; a bad pointer is the program's AV (sweep112) */
+    return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetTextMetricsW(HDC h, TEXTMETRICW_ *tm) { return get_text_metrics_w(h, tm); }
 static WINAPI BOOL tt_GetTextMetricsA(HDC h, void *out)
 {
     TEXTMETRICW_ w;
@@ -1947,9 +1991,16 @@ static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
     if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n < 0 || n > 16 * 1024 * 1024) { if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER); else gdi_has_dc(h, true); return FALSE; }
     if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string a(s ? s : "", s ? (size_t)n : 0);
-    tt::A16 w(a.c_str());
-    return tt_GetTextExtentPoint32W(h, w.c_str(), (int)tt_wcslen(w.c_str()), sz);
+    if (n == 0) return tt_GetTextExtentPoint32W(h, (LPCWSTR)u"", 0, sz);
+    tt::guest_array<char> a((size_t)n);
+    if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(a.p, s, (size_t)n);
+    int wl = tt_acp_to_utf16(a.p, n, nullptr, 0);
+    if (wl < 0) wl = 0;
+    tt::guest_array<WCHAR> w((size_t)wl);
+    if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (wl) tt_acp_to_utf16(a.p, n, w.p, wl);
+    return tt_GetTextExtentPoint32W(h, w.p, wl, sz);
 }
 /* Win11: no string measures as an empty one whatever the count; no DC fails without an error code */
 static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, int *fit, int *dx, SIZE *sz)
@@ -1965,23 +2016,46 @@ static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int
     if (n < 0 || n > 16 * 1024 * 1024) { if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER); else gdi_has_dc(h, true); return FALSE; }
     if (fit && max < -1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string a(s ? s : "", s ? (size_t)n : 0);
-    tt::A16 w(a.c_str());
-    int wl = (int)tt_wcslen(w.c_str()), al = (int)strlen(a.c_str());
-    if (wl == al || (!fit && !dx))   /* one unit per byte: the counts are the same */
-        return extent(h, w.c_str(), wl, false, fit ? max : -1, fit, dx, sz, true);
-    std::vector<int> wdx(dx ? (size_t)wl : 0);
+    if (n == 0) return extent(h, (LPCWSTR)u"", 0, false, fit ? max : -1, fit, dx, sz, true);
+    tt::guest_array<char> a((size_t)n + 1);
+    if (!a.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(a.p, s, (size_t)n);
+    a.p[n] = '\0';
+    int wl = tt_acp_to_utf16(a.p, n, nullptr, 0);
+    if (wl < 0) wl = 0;
+    tt::guest_array<WCHAR> w((size_t)wl);
+    if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (wl) tt_acp_to_utf16(a.p, n, w.p, wl);
+    if (wl == n || (!fit && !dx))   /* one unit per byte: the counts are the same */
+        return extent(h, w.p, wl, false, fit ? max : -1, fit, dx, sz, true);
+    tt::guest_array<int> wdx(dx ? (size_t)wl : 0), ldx(dx ? (size_t)n : 0);
+    if (!wdx.p || !ldx.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (dx) memset(ldx.p, 0, (size_t)n * sizeof(int));
     int wfit = 0;
-    if (!extent(h, w.c_str(), wl, false, fit ? max : -1, fit ? &wfit : nullptr, dx ? wdx.data() : nullptr, sz, true)) return FALSE;
+    if (!extent(h, w.p, wl, false, fit ? max : -1, fit ? &wfit : nullptr, dx ? wdx.p : nullptr, sz, true)) return FALSE;
     int chars = fit ? wfit : wl, i = 0, j = 0;   /* i: UTF-16 units, j: bytes */
-    while (i < chars && j < al) {
-        const char *p = a.c_str() + j, *q = tt_cp_next_char(tt_acp, p);
-        int nb = (int)(q - p), nu = std::max(1, tt_acp_to_utf16(p, nb, nullptr, 0));
+    while (i < chars && j < n) {
+        int nb;
+        if (a.p[j] == '\0') nb = 1;
+        else {
+            const char *p = a.p + j, *q = tt_cp_next_char(tt_acp, p);
+            nb = (int)(q - p);
+            if (nb <= 0) nb = 1;
+            if (j + nb > n) nb = n - j;
+        }
+        int nu = std::max(1, tt_acp_to_utf16(a.p + j, nb, nullptr, 0));
         if (i + nu > chars) break;
-        if (dx) for (int b = 0; b < nb; b++) dx[j + b] = wdx[(size_t)(i + nu - 1)];
+        if (dx) for (int b = 0; b < nb; b++) ldx.p[j + b] = wdx.p[(size_t)(i + nu - 1)];
         i += nu; j += nb;
     }
-    if (fit) *fit = j;
+    if (fit) {
+        if (!tt_mem_writable(fit, sizeof *fit)) return FALSE;
+        *fit = j;
+    }
+    if (dx) {
+        if (!tt_mem_writable(dx, (size_t)n * sizeof *dx)) return FALSE;
+        memcpy(dx, ldx.p, (size_t)n * sizeof *dx);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetTextExtentPointI(HDC h, const WORD *gi, int n, SIZE *sz) { return sz && extent(h, (const WCHAR *)gi, n, true, -1, nullptr, nullptr, sz); }
@@ -1998,7 +2072,7 @@ static BOOL get_char_width32_w(HDC h, UINT first, UINT last, int *out)
         double sx = gdi_scale_x(dc);
         face_pin pin(f);
         int *to = w.p;
-        for (size_t i = 0; i < n; i++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, first + (UINT)i, &gi); int adv = render(*fi, gi, f).adv; to[i] = (int)lround(sx ? adv / sx : adv); }
+        for (size_t i = 0; i < n; i++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, first + (UINT)i, &gi, true); int adv = render(*fi, gi, f).adv; to[i] = (int)lround(sx ? adv / sx : adv); }
     }
     if (w.write(out, n)) return TRUE;
 #ifndef __i386__
@@ -2169,7 +2243,7 @@ static BOOL get_char_abc_widths_w(HDC h, UINT first, UINT last, ABC_ *out)
         if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         double sx = gdi_scale_x(dc);
         face_pin pin(f);
-        for (size_t i = 0; i < n; i++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, first + (UINT)i, &gi); abc_of(sx, f, *fi, gi, &w.p[i]); }
+        for (size_t i = 0; i < n; i++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, first + (UINT)i, &gi, true); abc_of(sx, f, *fi, gi, &w.p[i]); }
     }
     return w.write(out, n);   /* Win11: the last error stays (sweep112) */
 }
@@ -2786,8 +2860,9 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     }
     ch &= 0xFFFFu;
     FT_UInt gi; gdi_face_impl *fi;
+    face_pin pin(f);
     if (fmt & 0x80 /* GGO_GLYPH_INDEX */) { gi = ch; fi = &f->main; }
-    else { fi = char_face(f, ch, &gi); if (gi) gi = apply_vert_subst(*fi, gi); }
+    else { fi = char_face(f, ch, &gi, true); if (gi) gi = apply_vert_subst(*fi, gi); }
     UINT kind = fmt & ~0x180u;   /* only GGO_GLYPH_INDEX (0x80) and GGO_UNHINTED (0x100) are valid flags */
     if (kind > 6) return 0xFFFFFFFF;
     /* MAT2 (16.16, y up) transforms the glyph, its box and its advance (Skia passes size and rotation in it) */
@@ -2829,8 +2904,7 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
         out_gm.gmCellIncX = (short)(((adv_x + 32) >> 6) + (fi->synth_bold ? 1 : 0)); out_gm.gmCellIncY = 0;
         return answer(out_gm, 1);
     }
-    /* Pin face and run FreeType glyph load / outline / rasterization off global gdi_lock under per-file mutex. */
-    face_pin pin(f);
+    /* Face already pinned above; run FreeType glyph load / outline / rasterization off global gdi_lock under per-file mutex. */
     ft_file *ftf = fi->file;
     FT_Size fts = fi->size;
     int fi_ascent = fi->ascent, fi_descent = fi->descent;
@@ -4686,7 +4760,10 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
         if (!tt_mem_readable(str, (size_t)n * sizeof(WCHAR))) { tt_raise_av(false, str); return 0; }
         slen = (size_t)n;
     }
-    std::u16string text((const char16_t *)str, slen);
+    tt::guest_array<WCHAR> text_buf(slen);
+    if (!text_buf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (slen) memcpy(text_buf.p, str, slen * sizeof(WCHAR));
+    std::u16string_view text((const char16_t *)text_buf.p, slen);
     if (text.empty()) {
         if (fmt & DT_CALCRECT) { rc->right = rc->left; rc->bottom = rc->top + y_dir * (fmt & DT_SINGLELINE ? lh : 0); }
         return lh;
@@ -4697,33 +4774,35 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     if (params) params->uiLengthDrawn = (UINT)text.size();
     const int left = rc->left + lmargin, right = rc->right - rmargin, maxw = right - left;
     /* break into lines (track original end offset per line for uiLengthDrawn) */
-    std::vector<std::u16string> lines;
+    tt::guest_array<WCHAR> single_buf((fmt & DT_SINGLELINE) ? slen : 0);
+    if (!single_buf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    std::vector<std::u16string_view> lines;
     std::vector<size_t> line_end;
-    if (fmt & DT_SINGLELINE) { std::u16string l; for (char16_t c : text) if (c != u'\r' && c != u'\n') l += c; lines.push_back(l); line_end.push_back(text.size()); }
-    else {
-        std::u16string cur;
+    if (fmt & DT_SINGLELINE) {
+        size_t sl = 0;
+        for (char16_t c : text) if (c != u'\r' && c != u'\n') single_buf.p[sl++] = (WCHAR)c;
+        lines.emplace_back((const char16_t *)single_buf.p, sl);
+        line_end.push_back(text.size());
+    } else {
         std::vector<size_t> raw_start;
         size_t lstart = 0;
         for (size_t i = 0; i <= text.size(); i++) {
             if (i == text.size() || text[i] == u'\n' || text[i] == u'\r') {
-                lines.push_back(cur); raw_start.push_back(lstart);
+                lines.push_back(text.substr(lstart, i - lstart)); raw_start.push_back(lstart);
                 size_t next_i = i;
                 if (i < text.size() && text[i] == u'\r' && i + 1 < text.size() && text[i + 1] == u'\n') { i++; next_i = i; }
                 line_end.push_back(i < text.size() ? next_i + 1 : i);
-                cur.clear();
                 lstart = i + 1;
-                continue;
             }
-            cur += text[i];
         }
         if (fmt & DT_WORDBREAK) {   /* wrap at spaces and at Chinese, Japanese and Korean characters (only split inside a word when DT_EDITCONTROL is set) */
             const bool cjk = !(fmt & DT_NOFULLWIDTHCHARBREAK);
-            std::vector<std::u16string> wrapped;
+            std::vector<std::u16string_view> wrapped;
             std::vector<size_t> wrapped_end;
             std::vector<size_t> src;
             auto is_break = [](char16_t c) { return c == u' ' || c == u'\t' || c == 0xF020; };
             for (size_t li = 0; li < lines.size(); li++) {
-                std::u16string &l = lines[li];
+                std::u16string_view l = lines[li];
                 std::u16string_view rest = l;
                 size_t base = raw_start[li];
                 while (!rest.empty()) {
@@ -4738,7 +4817,7 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
                         if ((size_t)fit < vis.size() || m == rest.size()) break;
                     }
                     if ((size_t)fit >= vis.size()) {
-                        wrapped.emplace_back(rest);
+                        wrapped.push_back(rest);
                         wrapped_end.push_back(line_end[li]);
                         break;
                     }
@@ -4749,7 +4828,7 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
                     for (size_t k = (size_t)fit; cjk && !mid && k && src[k - 1] + 1 > sp; k--)
                         if (tt_cjk_break(vis[k - 1], vis[k])) mid = src[k - 1] + 1;
                     if (mid) {
-                        wrapped.emplace_back(rest.substr(0, mid));
+                        wrapped.push_back(rest.substr(0, mid));
                         wrapped_end.push_back(base + mid);
                         base += mid;
                         rest.remove_prefix(mid);
@@ -4759,20 +4838,20 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
                             size_t nxt = lim;
                             auto ends = [&](size_t i) { return cjk && i && ((fmt & DT_NOPREFIX) || rest[i - 1] != u'&') && tt_cjk_break(rest[i - 1], rest[i]); };
                             while (nxt < rest.size() && !is_break(rest[nxt]) && !ends(nxt)) nxt++;
-                            wrapped.emplace_back(rest.substr(0, nxt));
+                            wrapped.push_back(rest.substr(0, nxt));
                             size_t adv = nxt < rest.size() && is_break(rest[nxt]) ? nxt + 1 : nxt;
                             wrapped_end.push_back(adv < rest.size() ? base + adv : line_end[li]);
                             base += adv;
                             rest.remove_prefix(adv);
                         } else {
                             size_t cut = src[fit ? (size_t)fit - 1 : 0] + 1;
-                            wrapped.emplace_back(rest.substr(0, cut));
+                            wrapped.push_back(rest.substr(0, cut));
                             wrapped_end.push_back(base + cut);
                             base += cut;
                             rest.remove_prefix(cut);
                         }
                     } else {
-                        wrapped.emplace_back(rest.substr(0, sp - 1));
+                        wrapped.push_back(rest.substr(0, sp - 1));
                         wrapped_end.push_back(base + sp);
                         base += sp;
                         rest.remove_prefix(sp);
@@ -4787,7 +4866,7 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     int total_h = (int)lines.size() * lh, widest = 0;
     std::vector<std::u16string> shown(lines.size()); std::vector<int> ul(lines.size(), -1);
     for (size_t i = 0; i < lines.size(); i++) {
-        std::u16string s = (fmt & DT_NOPREFIX) ? lines[i] : strip_prefix(lines[i], &ul[i]);
+        std::u16string s = (fmt & DT_NOPREFIX) ? std::u16string(lines[i]) : strip_prefix(std::u16string(lines[i]), &ul[i]);
         if (fmt & DT_EXPANDTABS) s = expand_tabs(s, tabchars);
         if ((fmt & (DT_END_ELLIPSIS | DT_WORD_ELLIPSIS | DT_PATH_ELLIPSIS)) && text_width(h, s) > maxw) {
             std::u16string e = u"...";
@@ -4870,11 +4949,13 @@ static int draw_text_ex_a(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPAR
     }
     int wn = n ? tt_acp_to_utf16(s, n, nullptr, 0) : 0;
     if (wn < 0) wn = 0;
-    std::u16string w((size_t)wn + 5, u'\0');   /* DT_MODIFYSTRING adds up to four characters */
-    if (wn) tt_acp_to_utf16(s, n, (WCHAR *)w.data(), wn);
+    tt::guest_array<WCHAR> w((size_t)wn + 5);   /* DT_MODIFYSTRING adds up to four characters */
+    if (!w.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    memset(w.p + wn, 0, 5 * sizeof(WCHAR));
+    if (wn) tt_acp_to_utf16(s, n, w.p, wn);
     bool modify = wn && fmt & DT_MODIFYSTRING;
-    int r = draw_text_ex_w(h, (LPWSTR)w.data(), modify || !wn ? -1 : wn, rc, fmt, params);
-    if (modify && r) tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, s, n + 4);
+    int r = draw_text_ex_w(h, w.p, modify || !wn ? -1 : wn, rc, fmt, params);
+    if (modify && r) tt_utf16_to_acp(w.p, -1, s, n + 4);
     return s || !r ? r : 1;   /* a NULL string with a count of -1: 1 (sweep112, ptr.DrawTextA) */
 }
 static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params) { return draw_text_ex_a(h, s, n, rc, fmt, params); }
@@ -4882,36 +4963,58 @@ static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { tab
 /* tab stops: positive stops left-align the next segment; negative stops right-align the next segment to |stop| */
 static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, const INT *tabs, int origin, bool draw)
 {
+    if (n <= 0) return 0;
+    if (n > 16 * 1024 * 1024 || ntabs > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_raise_av(false, s); return 0; }
+    if (ntabs > 0 && tabs && !tt_mem_readable(tabs, (size_t)ntabs * sizeof(INT))) { tt_raise_av(false, tabs); return 0; }
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) return 0;
-    int def_raw = (ntabs == 1 && tabs && tabs[0] != 0) ? tabs[0] : 8 * std::max<LONG>(1, tm.tmAveCharWidth);
+    tt::guest_array<WCHAR> sbuf((size_t)n);
+    tt::guest_array<INT> tbuf((ntabs > 0 && tabs) ? (size_t)ntabs : 0);
+    if (!sbuf.p || !tbuf.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    memcpy(sbuf.p, s, (size_t)n * sizeof(WCHAR));
+    if (ntabs > 0 && tabs) memcpy(tbuf.p, tabs, (size_t)ntabs * sizeof(INT));
+    const WCHAR *sp = sbuf.p;
+    const INT *tp = (ntabs > 0 && tabs) ? tbuf.p : nullptr;
+    int def_raw = (ntabs == 1 && tp && tp[0] != 0) ? tp[0] : 8 * std::max<LONG>(1, tm.tmAveCharWidth);
     bool def_right = def_raw < 0;
     int64_t defw64 = def_raw < 0 ? -(int64_t)def_raw : (int64_t)def_raw;
     int defw = (def_raw == INT_MIN || defw64 <= 0 || defw64 > INT_MAX) ? 8 * std::max<LONG>(1, tm.tmAveCharWidth) : (int)defw64;
+    auto seg_width = [&](int off, int len) -> int {
+        if (len <= 0) return 0;
+        SIZE sz = {};
+        extent(h, sp + off, len, false, -1, nullptr, nullptr, &sz);
+        return sz.cx;
+    };
+    auto next_stop = [](int64_t p, int64_t orig, int64_t step) -> int {
+        int64_t d = p - orig;
+        int64_t q = d >= 0 ? (d / step) : -((-d + step - 1) / step);
+        return (int)std::clamp<int64_t>(orig + (q + 1) * step, INT_MIN, INT_MAX);
+    };
     int pos = x, start = 0;
     bool right_next = false;
     int right_target = 0;
     for (int i = 0; i <= n; i++) {
-        if (i < n && s[i] != '\t') continue;
-        std::u16string seg((const char16_t *)s + start, (size_t)(i - start));
-        int sw = text_width(h, seg);
+        if (i < n && sp[i] != '\t') continue;
+        int slen = i - start;
+        int sw = seg_width(start, slen);
         if (right_next) {
-            if (draw && !seg.empty()) tt_ExtTextOutW(h, right_target - sw, y, 0, nullptr, (LPCWSTR)seg.c_str(), (UINT)seg.size(), nullptr);
+            if (draw && slen > 0) tt_ExtTextOutW(h, right_target - sw, y, 0, nullptr, sp + start, (UINT)slen, nullptr);
             pos = right_target;
             right_next = false;
         } else {
-            if (draw && !seg.empty()) tt_ExtTextOutW(h, pos, y, 0, nullptr, (LPCWSTR)seg.c_str(), (UINT)seg.size(), nullptr);
+            if (draw && slen > 0) tt_ExtTextOutW(h, pos, y, 0, nullptr, sp + start, (UINT)slen, nullptr);
             pos += sw;
         }
         if (i < n) {
             /* peek width of next segment for negative (right-aligned) tab stops */
             int j = i + 1;
-            while (j < n && s[j] != '\t') j++;
-            int nw = j > i + 1 ? text_width(h, std::u16string((const char16_t *)s + i + 1, (size_t)(j - i - 1))) : 0;
+            while (j < n && sp[j] != '\t') j++;
+            int nw = j > i + 1 ? seg_width(i + 1, j - i - 1) : 0;
             bool found = false;
-            if (ntabs > 1 && tabs) {
+            if (ntabs > 1 && tp) {
                 for (int k = 0; k < ntabs; k++) {
-                    int tk = tabs[k];
+                    int tk = tp[k];
                     int64_t mag = tk < 0 ? -(int64_t)tk : (int64_t)tk;
                     int64_t need = tk < 0 ? (int64_t)pos + nw : (int64_t)pos;
                     if ((int64_t)origin + mag > need) {
@@ -4925,12 +5028,10 @@ static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, con
             }
             if (!found) {
                 if (def_right) {
-                    int need = pos + nw;
-                    int next = origin + ((need - origin) / defw + 1) * defw;
                     right_next = true;
-                    right_target = next;
+                    right_target = next_stop((int64_t)pos + nw, origin, defw);
                 } else {
-                    pos = origin + ((pos - origin) / defw + 1) * defw;
+                    pos = next_stop(pos, origin, defw);
                 }
             }
         }
@@ -4940,7 +5041,8 @@ static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, con
 }
 static LONG tabbed_text_out_w(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, const INT *tabs, int origin)
 {
-    if (!s || n == 0) return 0;
+    if (!s || n <= 0) return 0;
+    if (n > 16 * 1024 * 1024 || ntabs > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) return 0;
     int w = tab_extent(h, x, y, s, n, ntabs, tabs, origin, true);
@@ -4948,7 +5050,8 @@ static LONG tabbed_text_out_w(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, 
 }
 static DWORD get_tabbed_text_extent_w(HDC h, LPCWSTR s, int n, int ntabs, const INT *tabs)
 {
-    if (!s || n == 0) return 0;
+    if (!s || n <= 0) return 0;
+    if (n > 16 * 1024 * 1024 || ntabs > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     TEXTMETRICW_ tm;
     if (!get_text_metrics_w(h, &tm)) return 0;
     int w = tab_extent(h, 0, 0, s, n, ntabs, tabs, 0, false);

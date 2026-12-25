@@ -1958,9 +1958,7 @@ static WINAPI TT_NOSP LRESULT tt_DispatchMessageA(const MSG *m) { return dispatc
 /* IsDialogMessageA (dialog.cpp): an ANSI character message in UTF-16; false: a lead byte, kept */
 bool tt_msg_char_atow(MSG *m) { return !value_char_msg(m->message) || char_atow(m->message, &m->wParam, MAP_DIALOG); }
 
-/* IsGUIThread: checks whether the calling thread has a Win32 message queue; with bConvert=TRUE,
- * initializes it (returning ERROR_NOT_ENOUGH_MEMORY directly on OOM, as on Windows). */
-static WINAPI BOOL tt_IsGUIThread(BOOL convert)
+static WINAPI __attribute__((noinline, cold)) BOOL is_gui_thread_slow(BOOL convert)
 {
     tt_thread *me = tt_ensure_thread();
     struct tt_msgq *q = __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);
@@ -1969,6 +1967,18 @@ static WINAPI BOOL tt_IsGUIThread(BOOL convert)
     q = queue_of(me);
     if (!q || q == &dead_queue) return ERROR_NOT_ENOUGH_MEMORY;
     return TRUE;
+}
+/* IsGUIThread: checks whether the calling thread has a Win32 message queue; with bConvert=TRUE,
+ * initializes it (returning ERROR_NOT_ENOUGH_MEMORY directly on OOM, as on Windows). */
+static WINAPI TT_NOSP BOOL tt_IsGUIThread(BOOL convert)
+{
+    tt_thread *me = tt_current();
+    if (__builtin_expect(me != nullptr, 1)) {
+        struct tt_msgq *q = __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);
+        if (q && q != &dead_queue) return TRUE;
+        if (!convert) return FALSE;
+    }
+    return is_gui_thread_slow(convert);
 }
 
 /* SetCoalescableTimer / NtUserSetTimer / SetSystemTimer: uToleranceDelay must be

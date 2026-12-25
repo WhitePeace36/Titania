@@ -70,13 +70,17 @@ void gdi_ellipse_spans(double x0, double y0, double x1, double y1, gdi_span_fn f
     }
 }
 static void push_span(void *ctx, int y, int x0, int x1) { ((std::vector<pixman_box32_t> *)ctx)->push_back({ x0, y, x1, y + 1 }); }
-bool gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans)
+static bool gdi_region_from_spans_raw(pixman_region32_t *r, const pixman_box32_t *spans, size_t n)
 {
     pixman_region32_fini(r);
-    if (spans.empty()) { pixman_region32_init(r); return true; }
-    if (pixman_region32_init_rects(r, spans.data(), (int)spans.size())) return true;
+    if (!n) { pixman_region32_init(r); return true; }
+    if (pixman_region32_init_rects(r, spans, (int)n)) return true;
     pixman_region32_fini(r); pixman_region32_init(r);   /* out of memory: empty, not pixman's broken region */
     return false;
+}
+bool gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans)
+{
+    return gdi_region_from_spans_raw(r, spans.data(), spans.size());
 }
 
 /* ------------------------------------------------------------------ regions */
@@ -303,15 +307,18 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
     DWORD n = hdr.nCount;
     if (n > (1u << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (n && !tt_mem_readable(rc, (size_t)n * sizeof(RECT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    std::vector<RECT> rects(n);
-    if (n) memcpy(rects.data(), rc, (size_t)n * sizeof(RECT));
-    std::vector<pixman_box32_t> boxes;
+    tt::guest_array<RECT> rects(n);
+    if (!rects.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (n) memcpy(rects.p, rc, (size_t)n * sizeof(RECT));
+    gdi_region *g = new_region();
+    bool ok = false;
     if (x && (xf.eM12 != 0 || xf.eM21 != 0)) {
         /* rotation or shear: every rectangle becomes a parallelogram, rasterised on its own;
          * pixman unions the overlapping spans in one pass below */
+        std::vector<pixman_box32_t> boxes;
         long long rows = 0;   /* one box per row: all parallelograms together stay within the single-shape limit */
         for (DWORD i = 0; i < n; i++) {
-            const RECT &r = rects[i];
+            const RECT &r = rects.p[i];
             if (r.left == r.right || r.top == r.bottom) continue;
             double px[4] = { (double)r.left, (double)r.right, (double)r.right, (double)r.left }, py[4] = { (double)r.top, (double)r.top, (double)r.bottom, (double)r.bottom };
             double tx[4], ty[4];
@@ -320,14 +327,17 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
                 ty[k] = (double)rnd(xf_coord(px[k] * xf.eM12 + py[k] * xf.eM22 + xf.eDy));
             }
             rows += (long long)(std::max(std::max(ty[0], ty[1]), std::max(ty[2], ty[3])) - std::min(std::min(ty[0], ty[1]), std::min(ty[2], ty[3])));
-            if (rows > (1 << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+            if (rows > (1 << 22)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             int four = 4;
             gdi_rasterize(tx, ty, &four, 1, true, push_span, &boxes, -1e300, 1e300, true);
         }
+        ok = gdi_region_from_spans(&g->r, boxes);
     } else {
-        boxes.reserve(n);
+        tt::guest_array<pixman_box32_t> boxes(n);
+        if (!boxes.p) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        size_t nboxes = 0;
         for (DWORD i = 0; i < n; i++) {
-            RECT r = rects[i];
+            RECT r = rects.p[i];
             if (x) {
                 r.left = (LONG)rnd(xf_coord(r.left * (double)xf.eM11 + xf.eDx)); r.right = (LONG)rnd(xf_coord(r.right * (double)xf.eM11 + xf.eDx));
                 r.top = (LONG)rnd(xf_coord(r.top * (double)xf.eM22 + xf.eDy)); r.bottom = (LONG)rnd(xf_coord(r.bottom * (double)xf.eM22 + xf.eDy));
@@ -335,13 +345,13 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
                 if (r.left > r.right) std::swap(r.left, r.right);
                 if (r.top > r.bottom) std::swap(r.top, r.bottom);
             }
-            if (r.right > r.left && r.bottom > r.top) boxes.push_back({ r.left, r.top, r.right, r.bottom });
+            if (r.right > r.left && r.bottom > r.top) boxes.p[nboxes++] = { r.left, r.top, r.right, r.bottom };
         }
+        ok = gdi_region_from_spans_raw(&g->r, boxes.p, nboxes);
     }
     /* one pass over all boxes (sorted and band-merged by pixman); unioning them one at a time
      * was quadratic: 100000 rectangles from .NET's Region-from-bitmap took 7 s */
-    gdi_region *g = new_region();
-    if (!gdi_region_from_spans(&g->r, boxes)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!ok) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return gdi_add(g);
 }
 
@@ -1068,30 +1078,33 @@ static WINAPI TT_NOSP HDC tt_GetWindowDC(HWND h) { return window_dc(h, true, DCX
 /* user32_ext.cpp: the DC UpdateLayeredWindow draws the picture with, the only one that draws on such a window. A mark on
  * the DC (bug: one on the window let other threads' DCs draw over the picture, and a resize meanwhile lost it) */
 HDC tt_gdi_ulw_dc(HWND h, bool size) { return window_dc(h, true, DCX_USESTYLE_ | DCX_ULW_ | (size ? DCX_ULW_SIZE_ : 0)); }
-static WINAPI HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
+static WINAPI __attribute__((noinline, cold)) void get_dc_ex_apply_clip(HDC h_dc, HGDIOBJ clip, DWORD flags)
+{
+    gdi_guard g;
+    if (gdi_dc *dc = gdi_get_dc(h_dc)) {
+        if (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_)) {
+            if (dc->dcex_rgn && dc->dcex_rgn != clip) {
+                if (gdi_obj *o = gdi_get(dc->dcex_rgn)) destroy(o);
+            }
+            if (clip && clip != (HGDIOBJ)(uintptr_t)1 && get_region(clip)) {
+                dc->dcex_rgn = clip;
+                dc->dcex_flags = (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_) | (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_));
+            } else {
+                dc->dcex_rgn = nullptr;
+                dc->dcex_flags &= DCX_LOCKWINDOWUPDATE_;
+            }
+        }
+        if (flags & DCX_LOCKWINDOWUPDATE_) dc->dcex_flags |= DCX_LOCKWINDOWUPDATE_;
+        else dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
+        if (dc->hwnd) place_window_dc(dc, flags);
+    }
+}
+static WINAPI TT_NOSP HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
 {
     flags &= ~(DCX_ULW_ | DCX_ULW_SIZE_);
     HDC h_dc = window_dc(h, (flags & DCX_WINDOW_) != 0, flags);
-    if (h_dc && (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_ | DCX_LOCKWINDOWUPDATE_))) {
-        gdi_guard g;
-        if (gdi_dc *dc = gdi_get_dc(h_dc)) {
-            if (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_)) {
-                if (dc->dcex_rgn && dc->dcex_rgn != clip) {
-                    if (gdi_obj *o = gdi_get(dc->dcex_rgn)) destroy(o);
-                }
-                if (clip && clip != (HGDIOBJ)(uintptr_t)1 && get_region(clip)) {
-                    dc->dcex_rgn = clip;
-                    dc->dcex_flags = (dc->dcex_flags & DCX_LOCKWINDOWUPDATE_) | (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_));
-                } else {
-                    dc->dcex_rgn = nullptr;
-                    dc->dcex_flags &= DCX_LOCKWINDOWUPDATE_;
-                }
-            }
-            if (flags & DCX_LOCKWINDOWUPDATE_) dc->dcex_flags |= DCX_LOCKWINDOWUPDATE_;
-            else dc->dcex_flags &= ~DCX_LOCKWINDOWUPDATE_;
-            if (dc->hwnd) place_window_dc(dc, flags);
-        }
-    }
+    if (__builtin_expect(h_dc && (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_ | DCX_LOCKWINDOWUPDATE_)), 0))
+        get_dc_ex_apply_clip(h_dc, clip, flags);
     return h_dc;
 }
 static WINAPI __attribute__((noinline)) int release_dc_impl(HWND hwnd, HDC h)
@@ -1137,16 +1150,20 @@ HWND tt_gdi_dc_window(HDC h);
 HWND tt_gdi_dc_window(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc && dc->kind == 1 ? dc->hwnd : nullptr; }   /* opengl.cpp */
 /* the window a DC draws into; GetDC(NULL)'s screen DC belongs to the desktop window as on Windows
  * (ANGLE rejects a native display whose DC has no window: Chromium's GPU process then had no EGL) */
-static WINAPI HWND tt_WindowFromDC(HDC h)
+static WINAPI __attribute__((noinline, cold)) HWND window_from_dc_desktop(void)
+{
+    return ((HWND (WINAPI *)(void))tt_builtin_lookup("user32", "GetDesktopWindow"))();
+}
+static WINAPI TT_NOSP HWND tt_WindowFromDC(HDC h)
 {
     bool desktop = false;
     HWND w = nullptr;
     {
-        gdi_guard g;
-        gdi_dc *dc = gdi_get_dc(h);
+        gdi_guard_ms g;
+        gdi_dc *dc = gdi_get_dc_locked(h);
         if (dc) { desktop = dc->desktop; w = dc->kind == 1 ? dc->hwnd : nullptr; }
     }
-    return desktop ? ((HWND (WINAPI *)(void))tt_builtin_lookup("user32", "GetDesktopWindow"))() : w;
+    return __builtin_expect(desktop, 0) ? window_from_dc_desktop() : w;
 }
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT_;
 void tt_window_painted(void);   /* user32.cpp */

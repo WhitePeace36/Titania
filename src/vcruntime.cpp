@@ -34,7 +34,17 @@ struct hierarchy_t { UINT signature, attributes, count; const struct base_desc_t
 struct base_desc_t { const type_info_ *type_descriptor; UINT num_contained; this_ptr_offsets where; UINT attributes; };
 #endif
 
-bool same_type(const type_info_ *a, const type_info_ *b) { return a == b || !strcmp(a->data.decorated, b->data.decorated); }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static inline int ascii_cmp(const char *a, const char *b)
+{
+    const unsigned char *p = (const unsigned char *)a;
+    const unsigned char *q = (const unsigned char *)b;
+    while (*p && *p == *q) { p++; q++; }
+    return (int)*p - (int)*q;
+}
+static inline bool same_type(const type_info_ *a, const type_info_ *b) { return a == b || ascii_cmp(a->data.decorated, b->data.decorated) == 0; }
 
 void __attribute__((noreturn)) terminate_now()
 {
@@ -220,9 +230,8 @@ bool td_readable(const type_info_ *t)
  * its vftables are cached is not detected. */
 const void *rtti_validated[256];                  /* vftables whose RTTI walk was read safely (one word each: no torn pairs) */
 #ifdef __x86_64__
-static ULONG_PTR col_base(const void *cp, const col_t *c)
+static WINAPI __attribute__((noinline, cold)) ULONG_PTR col_base_slow(const void *cp, const col_t *c)
 {
-    if (c->signature) return (ULONG_PTR)cp - c->self;
     typedef void *(WINAPI *rtlpctfh_t)(void *, void **);
     static void *slot;
     rtlpctfh_t f = (rtlpctfh_t)tt_ntdll_export_in_image(&slot, "RtlPcToFileHeader");
@@ -231,8 +240,13 @@ static ULONG_PTR col_base(const void *cp, const col_t *c)
     if (f && f((void *)cp, &base) && base) return (ULONG_PTR)base;
     return (ULONG_PTR)cp - c->self;
 }
+static inline ULONG_PTR col_base(const void *cp, const col_t *c)
+{
+    if (__builtin_expect(c->signature != 0, 1)) return (ULONG_PTR)cp - c->self;
+    return col_base_slow(cp, c);
+}
 #endif
-bool validate_vftable(const void *vt, const col_t **colp)
+static WINAPI __attribute__((noinline, cold)) bool validate_vftable(const void *vt, const col_t **colp)
 {
     const void *cp; col_t c;
     if (!peek_ptr((const void *const *)vt - 1, &cp)) return false;
@@ -262,17 +276,22 @@ bool validate_vftable(const void *vt, const col_t **colp)
     *colp = (const col_t *)cp;
     return true;
 }
-/* the object's locator; NULL when the object has none or its RTTI cannot be read */
-const col_t *locator_checked(const void *vfptr_at)
+static WINAPI __attribute__((noinline, cold)) const col_t *locator_validate_slow(const void *vt, const void **slot)
 {
-    const void *vt;
-    if (!peek_ptr(vfptr_at, &vt) || (ULONG_PTR)vt < 0x10000) return nullptr;
-    const void **slot = &rtti_validated[((ULONG_PTR)vt >> 3) & 255];
-    if (__atomic_load_n(slot, __ATOMIC_RELAXED) == vt) return ((const col_t *const *)vt)[-1];
     const col_t *c;
     if (!validate_vftable(vt, &c)) return nullptr;
     __atomic_store_n(slot, vt, __ATOMIC_RELAXED);
     return c;
+}
+/* the object's locator; NULL when the object has none or its RTTI cannot be read */
+static inline const col_t *locator_checked(const void *vfptr_at)
+{
+    size_t w;
+    if (__builtin_expect((ULONG_PTR)vfptr_at < 0x10000 || !peek_word(vfptr_at, &w) || w < 0x10000, 0)) return nullptr;
+    const void *vt = (const void *)w;
+    const void **slot = &rtti_validated[(w >> 3) & 255];
+    if (__builtin_expect(__atomic_load_n(slot, __ATOMIC_RELAXED) == vt, 1)) return ((const col_t *const *)vt)[-1];
+    return locator_validate_slow(vt, slot);
 }
 const type_info_ *col_type(const col_t *c)
 {
@@ -282,46 +301,42 @@ const type_info_ *col_type(const col_t *c)
     return c->type_descriptor;
 #endif
 }
-/* this_pointer through a virtual base table, which lives in the object: read safely */
-bool checked_this_pointer(const this_ptr_offsets *off, char *complete, void **out)
+static WINAPI __attribute__((noinline, cold)) bool checked_vbase_this_pointer(const this_ptr_offsets *off, char *complete, void **out)
 {
-    char *p = complete;
-    if (off->vbase_descr >= 0) {
-        const void *vbt; int disp[2];
-        if (!peek_ptr(p + off->vbase_descr, &vbt)) return false;
-        if (!peek_bytes((const char *)vbt + off->vbase_offset, disp, sizeof(size_t) > sizeof(int) ? sizeof(size_t) : sizeof(int))) return false;
-        p += off->vbase_descr + disp[0];
-    }
-    *out = p + off->this_offset;
+    const void *vbt; int disp[2];
+    if (!peek_ptr(complete + off->vbase_descr, &vbt)) return false;
+    if (!peek_bytes((const char *)vbt + off->vbase_offset, disp, sizeof(size_t) > sizeof(int) ? sizeof(size_t) : sizeof(int))) return false;
+    *out = complete + off->vbase_descr + disp[0] + off->this_offset;
     return true;
 }
 #ifdef __x86_64__
-#define RT_FAIL(what, msg, ret) do { tt_rt_throw(what, msg); return ret; } while (0)
+static WINAPI __attribute__((noinline, cold)) void rt_throw_cold(int what, const char *msg) { tt_rt_throw(what, msg); }
+#define RT_FAIL(what, msg, ret) do { rt_throw_cold(what, msg); return ret; } while (0)
 #else
 #define RT_FAIL(what, msg, ret) tt_rt_throw(what, msg)
 #endif
 #define NONRTTI(ret) RT_FAIL(RT_NONRTTI, "Access violation - no RTTI data!", ret)
-WINAPI const type_info_ *rt_typeid(void *obj)
+WINAPI TT_NOSP const type_info_ *rt_typeid(void *obj)
 {
-    if (!obj) RT_FAIL(RT_TYPEID, "Attempted a typeid of NULL pointer!", nullptr);
+    if (__builtin_expect(!obj, 0)) RT_FAIL(RT_TYPEID, "Attempted a typeid of NULL pointer!", nullptr);
     const col_t *c = locator_checked(obj);
-    if (!c) NONRTTI(nullptr);
+    if (__builtin_expect(!c, 0)) NONRTTI(nullptr);
     return col_type(c);
 }
-WINAPI void *rt_cast_to_void(void *obj)
+WINAPI TT_NOSP void *rt_cast_to_void(void *obj)
 {
-    if (!obj) return nullptr;
+    if (__builtin_expect(!obj, 0)) return nullptr;
     const col_t *c = locator_checked(obj);
-    if (!c) NONRTTI(nullptr);
+    if (__builtin_expect(!c, 0)) NONRTTI(nullptr);
     return (char *)obj - c->offset;
 }
-WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, const type_info_ *dst, BOOL is_ref)
+WINAPI TT_NOSP void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, const type_info_ *dst, BOOL is_ref)
 {
     (void)src;
-    if (!obj) return nullptr;
+    if (__builtin_expect(!obj, 0)) return nullptr;
     char *vfp = (char *)obj + vfdelta;
     const col_t *c = locator_checked(vfp);
-    if (!c) NONRTTI(nullptr);
+    if (__builtin_expect(!c, 0)) NONRTTI(nullptr);
     char *complete = vfp - c->offset;
 #ifdef __x86_64__
     ULONG_PTR base = col_base(c, c);
@@ -336,8 +351,9 @@ WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, cons
         const base_desc_t *b = h->bases[i];
         if (!same_type(b->type_descriptor, dst)) continue;
 #endif
+        if (__builtin_expect(b->where.vbase_descr < 0, 1)) return complete + b->where.this_offset;
         void *r;
-        if (!checked_this_pointer(&b->where, complete, &r)) NONRTTI(nullptr);
+        if (!checked_vbase_this_pointer(&b->where, complete, &r)) NONRTTI(nullptr);
         return r;
     }
     if (is_ref) RT_FAIL(RT_CAST, "Bad dynamic_cast!", nullptr);
@@ -356,9 +372,9 @@ WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, cons
             "call tt_cxxthrow_take_pending\n\ttestq %rax, %rax\n\tjnz 1f\n\t"                    \
             "movq 0x28(%rsp), %rax\n\tmovq %rbp, %rsp\n\tpopq %rbp\n\tret\n"                     \
             "1:\n\tmovq %rbp, %rsp\n\tpopq %rbp\n\tjmp tt_cxxthrow_entry\n");
-extern "C" WINAPI const type_info_ *tt_rt_typeid_m(void *o) { return rt_typeid(o); }
-extern "C" WINAPI void *tt_rt_cast_to_void_m(void *o) { return rt_cast_to_void(o); }
-extern "C" WINAPI void *tt_rt_dynamic_cast_m(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast(o, d, s, t, r); }
+extern "C" WINAPI TT_NOSP const type_info_ *tt_rt_typeid_m(void *o) { return rt_typeid(o); }
+extern "C" WINAPI TT_NOSP void *tt_rt_cast_to_void_m(void *o) { return rt_cast_to_void(o); }
+extern "C" WINAPI TT_NOSP void *tt_rt_dynamic_cast_m(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast(o, d, s, t, r); }
 RT_GUARD1(tt___RTtypeid, tt_rt_typeid_m)
 RT_GUARD1(tt___RTCastToVoid, tt_rt_cast_to_void_m)
 RT_GUARD5(tt___RTDynamicCast, "tt_rt_dynamic_cast_m")
@@ -457,10 +473,10 @@ static CDECL void tt___std_type_info_destroy_list(void *list)
         entry = next;
     }
 }
-static CDECL int tt___std_type_info_compare(const type_info_data *a, const type_info_data *b)
+static CDECL TT_NOSP int tt___std_type_info_compare(const type_info_data *a, const type_info_data *b)
 {
     if (a == b) return 0;
-    return strcmp(a->decorated + 1, b->decorated + 1);
+    return ascii_cmp(a->decorated + 1, b->decorated + 1);
 }
 static CDECL size_t tt___std_type_info_hash(const type_info_data *d)
 {
