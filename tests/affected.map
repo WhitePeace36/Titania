@@ -12358,3 +12358,10 @@ src/loader.cpp                       ^test_hook_bypass_p2_1440\b
 src/kernel32_ext.cpp                 ^test_hook_bypass_p2_1440\b
 src/hbroker.cpp                      ^test_hook_bypass_p2_1440\b
 tests/test_hook_bypass_p2_1440.c     ^test_hook_bypass_p2_1440\b
+
+# test_h8_w3b_pipe_ws2_net_1440: Hunt-8 Wave 3 Batch 3B (H8LP-5/6/7, H8HP-11, H8U-5, H8S-3, H8E-5, H8P-17)
+src/pipe.cpp                        ^test_h8_w3b_pipe_ws2_net_1440\b
+src/ws2_32.cpp                      ^test_h8_w3b_pipe_ws2_net_1440\b
+src/wininet.cpp                     ^test_h8_w3b_pipe_ws2_net_1440\b
+src/webservices_channel.cpp         ^test_h8_w3b_pipe_ws2_net_1440\b
+tests/test_h8_w3b_pipe_ws2_net_1440.c ^test_h8_w3b_pipe_ws2_net_1440\b

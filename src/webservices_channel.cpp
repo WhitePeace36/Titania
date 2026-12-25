@@ -3111,6 +3111,11 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
                                          bool *closeAfterOut, WS_ERROR *error) {
     *closeAfterOut = isResponse;   /* until all of the answer is here: one that comes late must not become the answer of the next request */
     int timeout = ch->enableTimeouts ? ws_clamp_timeout(isResponse ? ch->recvRespTimeout : ch->recvTimeout) : -1;
+    const int64_t deadline = ws_deadline_ns(timeout);
+    auto read_some = [&](BYTE *dst, size_t maxLen) -> ssize_t {
+        if (timeout > 0 && ws_mono_now_ns() >= deadline) return -2;
+        return sock_read_some(ch->sockFd, ch->tls, dst, maxLen, deadline);
+    };
     size_t maxMsg = channel_max_msg_bytes(ch);
     std::string raw = std::move(ch->recvRest);
     ch->recvRest.clear();
@@ -3118,7 +3123,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
     size_t hdrEnd = raw.find("\r\n\r\n");
     while (hdrEnd == std::string::npos) {
         if (!raw.empty()) *closeAfterOut = true;   /* given up inside a message: the next one cannot be found */
-        ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), ws_deadline_ns(timeout));
+        ssize_t n = read_some(buf, sizeof(buf));
         if (n == -2) return WS_E_OPERATION_TIMED_OUT;
         if (n <= 0) return raw.empty() ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
         raw.append((const char *)buf, (size_t)n);
@@ -3185,24 +3190,31 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         std::string decoded;
         bool trailers = false;   /* after the last chunk: header lines up to an empty one */
         size_t trailerBytes = 0;
+        size_t bodyPos = 0;
+        auto compact_body = [&]() {
+            if (bodyPos == body.size()) { body.clear(); bodyPos = 0; }
+            else if (bodyPos >= 65536u && bodyPos >= body.size() / 2) { body.erase(0, bodyPos); bodyPos = 0; }
+        };
         while (true) {
-            size_t crlf = body.find("\r\n");
+            size_t crlf = body.find("\r\n", bodyPos);
             while (crlf == std::string::npos) {
-                if (body.size() > (trailers ? 65536u : 128u)) return WS_E_INVALID_FORMAT;
-                ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), ws_deadline_ns(timeout));
+                if (body.size() - bodyPos > (trailers ? 65536u : 128u)) return WS_E_INVALID_FORMAT;
+                compact_body();
+                ssize_t n = read_some(buf, sizeof(buf));
                 if (n == -2) return WS_E_OPERATION_TIMED_OUT;
                 if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
                 body.append((const char *)buf, (size_t)n);
-                crlf = body.find("\r\n");
+                crlf = body.find("\r\n", bodyPos);
             }
+            size_t lineLen = crlf - bodyPos;
             if (trailers) {
-                body.erase(0, crlf + 2);
-                if (crlf == 0) break;
-                if ((trailerBytes += crlf) > 65536) return WS_E_QUOTA_EXCEEDED;
+                bodyPos = crlf + 2;
+                if (lineLen == 0) break;
+                if ((trailerBytes += lineLen) > 65536) return WS_E_QUOTA_EXCEEDED;
                 continue;
             }
-            if (crlf == 0 || crlf > 128) return WS_E_INVALID_FORMAT;
-            std::string szLine = body.substr(0, crlf);
+            if (lineLen == 0 || lineLen > 128) return WS_E_INVALID_FORMAT;
+            std::string szLine = body.substr(bodyPos, lineLen);
             size_t semi = szLine.find(';');
             if (semi != std::string::npos) szLine.resize(semi);
             while (!szLine.empty() && (szLine.front() == ' ' || szLine.front() == '\t')) szLine.erase(szLine.begin());
@@ -3212,7 +3224,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
             char *ep = nullptr;
             unsigned long long parsedLen = strtoull(szLine.c_str(), &ep, 16);
             if (errno != 0 || !ep || *ep != '\0') return WS_E_INVALID_FORMAT;
-            body.erase(0, crlf + 2);
+            bodyPos = crlf + 2;
             if (parsedLen == 0) { trailers = true; continue; }
             if (parsedLen > (unsigned long long)maxMsg) return WS_E_QUOTA_EXCEEDED;
             size_t chunkLen = (size_t)parsedLen;
@@ -3222,19 +3234,20 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
             size_t needBytes = 0;
             if (!tt::checked_add(chunkLen, (size_t)2, &needBytes))
                 return WS_E_QUOTA_EXCEEDED;
-            while (body.size() < needBytes) {
-                ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), ws_deadline_ns(timeout));
+            while (body.size() - bodyPos < needBytes) {
+                compact_body();
+                ssize_t n = read_some(buf, sizeof(buf));
                 if (n == -2) return WS_E_OPERATION_TIMED_OUT;
                 if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
                 body.append((const char *)buf, (size_t)n);
             }
-            if (body[chunkLen] != '\r' || body[chunkLen + 1] != '\n')
+            if (body[bodyPos + chunkLen] != '\r' || body[bodyPos + chunkLen + 1] != '\n')
                 return WS_E_INVALID_FORMAT;
-            decoded.append(body, 0, chunkLen);
-            body.erase(0, needBytes);
+            decoded.append(body, bodyPos, chunkLen);
+            bodyPos += needBytes;
         }
         ch->recvPayload.assign((const uint8_t *)decoded.data(), (const uint8_t *)decoded.data() + decoded.size());
-        ch->recvRest = std::move(body);
+        ch->recvRest = body.substr(bodyPos);
     } else if (hasContentLength) {
         if (contentLength > (uint64_t)maxMsg)
             return WS_E_QUOTA_EXCEEDED;
@@ -3242,7 +3255,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         while (body.size() < need) {
             size_t rem = need - body.size();
             size_t toRead = std::min(rem, sizeof(buf));
-            ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, toRead, ws_deadline_ns(timeout));
+            ssize_t n = read_some(buf, toRead);
             if (n == -2) return WS_E_OPERATION_TIMED_OUT;
             if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
             body.append((const char *)buf, (size_t)n);
@@ -3254,7 +3267,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         connClose = true;
         if (body.size() > maxMsg) return WS_E_QUOTA_EXCEEDED;
         while (true) {
-            ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), ws_deadline_ns(timeout));
+            ssize_t n = read_some(buf, sizeof(buf));
             if (n == -2) return WS_E_OPERATION_TIMED_OUT;
             if (n <= 0) break;
             size_t nextSz = 0;
@@ -5042,6 +5055,26 @@ HRESULT WINAPI WsAbandonCall(WS_SERVICE_PROXY *serviceProxy, ULONG callId, WS_ER
     return S_OK;
 }
 
+struct WsFallibleBuf {
+    uint8_t *p = nullptr;
+    size_t n = 0;
+    WsFallibleBuf() = default;
+    ~WsFallibleBuf() { free(p); }
+    WsFallibleBuf(const WsFallibleBuf &) = delete;
+    WsFallibleBuf &operator=(const WsFallibleBuf &) = delete;
+    bool alloc_zero(size_t sz) {
+        free(p); p = nullptr; n = 0;
+        if (!sz) return true;
+        p = (uint8_t *)calloc(1, sz);
+        if (!p) return false;
+        n = sz;
+        return true;
+    }
+    uint8_t *data() { return p; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+};
+
 HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIPTION *operation,
                       const void **arguments, WS_HEAP *heap, const WS_CALL_PROPERTY *callProperties,
                       ULONG callPropertyCount, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
@@ -5113,7 +5146,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
     }
 
     /* Marshal input parameters into a temporary struct buffer if input body is WS_STRUCT_TYPE */
-    std::vector<uint8_t> inBodyBuf;
+    WsFallibleBuf inBodyBuf;
     uint8_t inZeroDummy = 0;
     const void *inBodyPtr = nullptr;
     ULONG inBodySz = 0;
@@ -5132,9 +5165,8 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                     hr = E_INVALIDARG;
                 if (SUCCEEDED(hr) && sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount))
                     hr = E_INVALIDARG;
-                if (SUCCEEDED(hr) && sd->size > maxBody) hr = E_OUTOFMEMORY;
+                if (SUCCEEDED(hr) && (sd->size > maxBody || !inBodyBuf.alloc_zero(sd->size))) hr = E_OUTOFMEMORY;
                 if (SUCCEEDED(hr)) {
-                    inBodyBuf.resize(sd->size, 0);
                     for (USHORT i = 0; i < operation->parameterCount; ++i) {
                         WS_PARAMETER_DESCRIPTION pd;
                         if (!ws_take(&operation->parameterDescription[i], &pd)) { hr = E_INVALIDARG; break; }
@@ -5175,7 +5207,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
 
     WS_ELEMENT_DESCRIPTION outBed;
     WS_STRUCT_DESCRIPTION outSdSnap{};
-    std::vector<uint8_t> outBodyBuf;   /* (made here: once the request is out, nothing may end the call without its answer) */
+    WsFallibleBuf outBodyBuf;   /* (made here: once the request is out, nothing may end the call without its answer) */
     uint8_t zeroBodyDummy = 0;
     void *outBodyPtr = nullptr;
     bool hasOutSd = false;
@@ -5188,10 +5220,9 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
             const ULONG size = hasOutSd ? outSdSnap.size : outBed.type == WS_VOID_TYPE ? 0 : ws_type_size(outBed.type, outBed.typeDescription);
             if (hasOutSd && outSdSnap.fieldCount > 0 && (!outSdSnap.fields || !probe_read_t(outSdSnap.fields, outSdSnap.fieldCount)))
                 hr = E_INVALIDARG;
-            else if (size > maxBody)
+            else if (size > maxBody || !outBodyBuf.alloc_zero(size))
                 hr = E_OUTOFMEMORY;
             else {
-                outBodyBuf.resize(size, 0);
                 if (size > 0) outBodyPtr = outBodyBuf.data();
                 else if (hasOutSd) outBodyPtr = &zeroBodyDummy;
             }
@@ -5509,7 +5540,7 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
     WS_ELEMENT_DESCRIPTION inBed{};
     WS_STRUCT_DESCRIPTION inSd{};
     bool hasInSd = false;
-    std::vector<uint8_t> inBodyBuf;
+    WsFallibleBuf inBodyBuf;
     uint8_t inZeroDummy = 0;
     void *inBodyPtr = nullptr;
     HRESULT hr = S_OK;
@@ -5521,17 +5552,17 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
                 hr = E_INVALIDARG;
             else if (inSd.fieldCount > 0 && (!inSd.fields || !probe_read_t(inSd.fields, inSd.fieldCount)))
                 hr = E_INVALIDARG;
+            else if (!inBodyBuf.alloc_zero(inSd.size))
+                hr = E_OUTOFMEMORY;
             else {
                 hasInSd = true;
-                inBodyBuf.resize(inSd.size, 0);
                 inBodyPtr = inBodyBuf.empty() ? &inZeroDummy : inBodyBuf.data();
                 hr = WsReadBody(inMsg, &inBed, WS_READ_REQUIRED_VALUE, opHeap, inBodyPtr, (ULONG)inBodyBuf.size(), opErr);
             }
         } else if (inBed.type != WS_VOID_TYPE) {
             ULONG sz = ws_type_size(inBed.type, inBed.typeDescription);
-            if (sz > maxBody) hr = E_OUTOFMEMORY;
+            if (sz > maxBody || !inBodyBuf.alloc_zero(sz)) hr = E_OUTOFMEMORY;
             else if (sz > 0) {
-                inBodyBuf.resize(sz, 0);
                 inBodyPtr = inBodyBuf.data();
                 hr = WsReadBody(inMsg, &inBed, WS_READ_REQUIRED_VALUE, opHeap, inBodyPtr, sz, opErr);
             }
@@ -5544,7 +5575,7 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
     WS_ELEMENT_DESCRIPTION outBed{};
     WS_STRUCT_DESCRIPTION outSd{};
     bool hasOutSd = false;
-    std::vector<uint8_t> outBodyBuf;
+    WsFallibleBuf outBodyBuf;
     uint8_t outZeroDummy = 0;
     void *outBodyPtr = nullptr;
     ULONG outBodySz = 0;
@@ -5556,17 +5587,17 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
                 hr = E_INVALIDARG;
             else if (outSd.fieldCount > 0 && (!outSd.fields || !probe_read_t(outSd.fields, outSd.fieldCount)))
                 hr = E_INVALIDARG;
+            else if (!outBodyBuf.alloc_zero(outSd.size))
+                hr = E_OUTOFMEMORY;
             else {
                 hasOutSd = true;
-                outBodyBuf.resize(outSd.size, 0);
                 outBodyPtr = outBodyBuf.empty() ? &outZeroDummy : outBodyBuf.data();
                 outBodySz = (ULONG)outBodyBuf.size();
             }
         } else if (outBed.type != WS_VOID_TYPE) {
             ULONG sz = ws_type_size(outBed.type, outBed.typeDescription);
-            if (sz > maxBody) hr = E_OUTOFMEMORY;
+            if (sz > maxBody || !outBodyBuf.alloc_zero(sz)) hr = E_OUTOFMEMORY;
             else if (sz > 0) {
-                outBodyBuf.resize(sz, 0);
                 outBodyPtr = outBodyBuf.data();
                 outBodySz = sz;
             }
@@ -6368,12 +6399,11 @@ HRESULT WINAPI WsGetPolicyProperty(WS_POLICY *policy, WS_POLICY_PROPERTY_ID id,
 HRESULT WINAPI WsMatchPolicyAlternative(WS_POLICY *policy, ULONG alternativeIndex,
                                         WS_POLICY_CONSTRAINTS *policyConstraints, BOOL matchRequired,
                                         WS_HEAP *heap, WS_ERROR *error) {
-    if (!valid_policy(policy) || !probe_read_t(policyConstraints) || !ws_obj_valid(heap, MAGIC_HEAP))
+    WS_POLICY_CONSTRAINTS pc{};
+    if (!valid_policy(policy) || !ws_take(policyConstraints, &pc) || !ws_obj_valid(heap, MAGIC_HEAP))
         return E_INVALIDARG;
     if (alternativeIndex >= policy->alternatives.size()) return E_INVALIDARG;
     const auto &alt = policy->alternatives[alternativeIndex];
-    const WS_SECURITY_CONSTRAINTS *sec = policyConstraints->securityConstraints;
-    if (sec && !probe_read_t(sec)) return E_INVALIDARG;
 
     struct SecBindConstraint {
         ULONG type;
@@ -6381,20 +6411,24 @@ HRESULT WINAPI WsMatchPolicyAlternative(WS_POLICY *policy, ULONG alternativeInde
         ULONG propertyConstraintCount;
     };
     uint32_t wantMask = 0;
-    if (sec && sec->securityBindingConstraintCount > 0) {
-        if (!sec->securityBindingConstraints || !probe_read_t(sec->securityBindingConstraints, sec->securityBindingConstraintCount))
-            return E_INVALIDARG;
-        for (ULONG i = 0; i < sec->securityBindingConstraintCount; ++i) {
-            void *cptr = nullptr;
-            SecBindConstraint bc{};
-            if (!ws_take(sec->securityBindingConstraints + i, &cptr) || !ws_take((const SecBindConstraint *)cptr, &bc))
+    if (pc.securityConstraints) {
+        WS_SECURITY_CONSTRAINTS sec{};
+        if (!ws_take(pc.securityConstraints, &sec)) return E_INVALIDARG;
+        if (sec.securityBindingConstraintCount > 0) {
+            if (!sec.securityBindingConstraints || !probe_read_t(sec.securityBindingConstraints, sec.securityBindingConstraintCount))
                 return E_INVALIDARG;
-            if (!bc.type || bc.type > 9) return E_INVALIDARG;
-            wantMask |= (1u << bc.type);
+            for (ULONG i = 0; i < sec.securityBindingConstraintCount; ++i) {
+                void *cptr = nullptr;
+                SecBindConstraint bc{};
+                if (!ws_take(sec.securityBindingConstraints + i, &cptr) || !ws_take((const SecBindConstraint *)cptr, &bc))
+                    return E_INVALIDARG;
+                if (!bc.type || bc.type > 9) return E_INVALIDARG;
+                wantMask |= (1u << bc.type);
+            }
         }
     }
 
-    bool matched = (policyConstraints->channelBinding == alt.binding) && (wantMask == alt.securityBindingsMask);
+    bool matched = (pc.channelBinding == alt.binding) && (wantMask == alt.securityBindingsMask);
     if (matched) return S_OK;
     return matchRequired ? WS_E_INVALID_FORMAT : S_FALSE;
 }

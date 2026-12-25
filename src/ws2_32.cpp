@@ -891,8 +891,9 @@ static inline bool is_reactor_thread() { return reactor_slot != 0; }
 static pthread_mutex_t rel_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_object *> rel_incoming, rel_active;   /* 2-epoch quiescent deferred releases across shared ep_fd reactors */
 static uint32_t rel_pending;                /* atomic gate: 1 while rel_incoming or rel_active is non-empty */
-static uint32_t rel_seen, rel_epoch;        /* rel_epoch: futex word bumped when an epoch activates/completes */
+static uint32_t rel_seen, rel_epoch;        /* rel_epoch: bumped whenever a new release epoch activates */
 static uint32_t reactor_active_mask = 1u;   /* bitmask of started reactor threads (bit id) */
+static uint32_t reactor_sleeping;           /* bitmask of reactors currently sleeping in epoll_wait (bit id) */
 static uint32_t armed_total;                /* atomic count of sockets ever armed; extra reactors start lazily at >= 2 */
 
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout);
@@ -980,46 +981,58 @@ static inline void run_sock_event(tt_sock *s, uint32_t ev, std::vector<done_op> 
         s->rx_pending = 0;
     }
 }
-static void rel_quiescent(int id, uint32_t *my_ep)
+static inline uint32_t rel_next_epoch()
+{
+    uint32_t ep = __atomic_load_n(&rel_epoch, __ATOMIC_RELAXED) + 1u;
+    if (!ep) ep = 1u;
+    __atomic_store_n(&rel_epoch, ep, __ATOMIC_SEQ_CST);
+    return ep;
+}
+static void rel_quiescent(int id, uint32_t *my_ep, bool from_wake)
 {
     std::vector<tt_object *> to_free;
-    bool wake_peers = false;
-    uint32_t wait_ep = 0;
+    bool wake_peer = false;
+    bool already_seen = false;
     {
         tt::ScopedLock l(rel_lock);
         uint32_t mask = __atomic_load_n(&reactor_active_mask, __ATOMIC_ACQUIRE);
         if (rel_active.empty() && !rel_incoming.empty()) {
             rel_active.swap(rel_incoming);
             rel_seen = 0;
-            __atomic_add_fetch(&rel_epoch, 1u, __ATOMIC_RELEASE);
+            rel_next_epoch();
         }
         if (!rel_active.empty()) {
             uint32_t ep = __atomic_load_n(&rel_epoch, __ATOMIC_RELAXED);
-            if (*my_ep != ep) { *my_ep = ep; rel_seen |= (1u << id); }
+            uint32_t bit = 1u << id;
+            bool newly = !(rel_seen & bit);
+            *my_ep = ep;
+            rel_seen |= bit;
             if ((rel_seen & mask) == mask) {
                 to_free.swap(rel_active);
                 if (!rel_incoming.empty()) {
                     rel_active.swap(rel_incoming);
                     rel_seen = 0;
+                    rel_next_epoch();
+                    wake_peer = (mask & __atomic_load_n(&reactor_sleeping, __ATOMIC_SEQ_CST)) != 0;
                 } else {
                     __atomic_store_n(&rel_pending, 0u, __ATOMIC_RELEASE);
-                    uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r;
                 }
-                __atomic_add_fetch(&rel_epoch, 1u, __ATOMIC_RELEASE);
-                wake_peers = true;
             } else {
-                wait_ep = ep;
+                uint32_t missing = mask & ~rel_seen;
+                uint32_t slp = __atomic_load_n(&reactor_sleeping, __ATOMIC_SEQ_CST);
+                if ((newly || from_wake) && (missing & slp)) {
+                    wake_peer = true;
+                    already_seen = !newly;
+                }
             }
         } else {
             __atomic_store_n(&rel_pending, 0u, __ATOMIC_RELEASE);
-            uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r;
         }
     }
-    if (wake_peers) syscall(SYS_futex, &rel_epoch, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
     for (tt_object *o : to_free) tt_object_release(o);
-    if (wait_ep) {
-        struct timespec ts = { 0, 200000 };
-        syscall(SYS_futex, &rel_epoch, FUTEX_WAIT_PRIVATE, wait_ep, &ts, nullptr, 0);
+    if (wake_peer) {
+        if (already_seen) sched_yield();
+        uint64_t one = 1; ssize_t r = write(ep_wake, &one, 8); (void)r;
     }
 }
 static void *reactor(void *arg);
@@ -1054,7 +1067,15 @@ static void *reactor(void *arg)
     for (;;) {
         int wait = afd_timeouts(pdone);
         afd_finish(pdone);   /* (the ones whose time is over, before this thread sleeps) */
+        __atomic_or_fetch(&reactor_sleeping, 1u << id, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_SEQ_CST) &&
+                             my_rel_epoch != __atomic_load_n(&rel_epoch, __ATOMIC_SEQ_CST), 0)) {
+            __atomic_and_fetch(&reactor_sleeping, ~(1u << id), __ATOMIC_ACQ_REL);
+            rel_quiescent(id, &my_rel_epoch, false);
+            continue;
+        }
         int n = epoll_wait(ep_fd, evs, 16, wait);
+        __atomic_and_fetch(&reactor_sleeping, ~(1u << id), __ATOMIC_ACQ_REL);
         if (n < 0) {   /* keep serving: a dead reactor left every queued OVERLAPPED pending for good */
             if (errno != EINTR) { TT_TRACE("winsock reactor: epoll_wait failed: errno %d\n", errno); poll(nullptr, 0, 10); }
             continue;
@@ -1064,10 +1085,11 @@ static void *reactor(void *arg)
             if (extras_stage == 0 && armed >= 2u) { extras_stage = 1; extra_reactors_start(1, 2); }
             if (extras_stage == 1 && armed >= 6u) { extras_stage = 2; extra_reactors_start(2, REACTOR_THREADS); }
         }
+        bool woke_ep = false;
         for (int i = 0; i < n; i++) {
             if (!evs[i].data.ptr) {
-                tt::ScopedLock l(rel_lock);
-                if (!__atomic_load_n(&rel_pending, __ATOMIC_RELAXED)) { uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r; }
+                uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r;
+                woke_ep = true;
                 continue;
             }
             if (evs[i].data.ptr == &nt_fd) { notify_drain(); continue; }
@@ -1075,15 +1097,16 @@ static void *reactor(void *arg)
             tt_sock *s = (tt_sock *)evs[i].data.ptr;   /* alive: its registration reference is released after this batch at the earliest */
             run_sock_event(s, evs[i].events, done, pdone);
         }
-        if (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_ACQUIRE), 0))
-            rel_quiescent(id, &my_rel_epoch);
+        if (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_ACQUIRE) &&
+                             (woke_ep || my_rel_epoch != __atomic_load_n(&rel_epoch, __ATOMIC_ACQUIRE)), 0))
+            rel_quiescent(id, &my_rel_epoch, woke_ep);
     }
     return nullptr;
 }
 static bool reactor_start()
 {
     int efd = epoll_create1(EPOLL_CLOEXEC), wfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), nfd = epoll_create1(EPOLL_CLOEXEC), tfd = epoll_create1(EPOLL_CLOEXEC), err = 0;
-    epoll_event e = {}, n = {}, te = {}; e.events = n.events = te.events = EPOLLIN; e.data.ptr = nullptr; n.data.ptr = &nt_fd; te.data.ptr = &et_fd;
+    epoll_event e = {}, n = {}, te = {}; e.events = EPOLLIN | EPOLLET; n.events = te.events = EPOLLIN; e.data.ptr = nullptr; n.data.ptr = &nt_fd; te.data.ptr = &et_fd;
     if (efd < 0 || wfd < 0 || nfd < 0 || tfd < 0 || epoll_ctl(efd, EPOLL_CTL_ADD, wfd, &e) || epoll_ctl(efd, EPOLL_CTL_ADD, nfd, &n) || epoll_ctl(efd, EPOLL_CTL_ADD, tfd, &te)) err = errno;
     if (!err) {
         ep_fd = efd; ep_wake = wfd; nt_fd = nfd; et_fd = tfd;
@@ -1113,10 +1136,21 @@ bool tt_ws2::reactor_ensure()
 }
 void tt_ws2::defer_release(tt_object *o)
 {
-    tt::ScopedLock l(rel_lock);
-    rel_incoming.push_back(o);
-    uint32_t prev = __atomic_exchange_n(&rel_pending, 1u, __ATOMIC_ACQ_REL);
-    if (prev == 0 && (!is_reactor_thread() || __atomic_load_n(&reactor_active_mask, __ATOMIC_ACQUIRE) != 1u)) {
+    bool wake = false;
+    {
+        tt::ScopedLock l(rel_lock);
+        if (rel_active.empty()) {
+            rel_active.push_back(o);
+            rel_seen = 0;
+            rel_next_epoch();
+            __atomic_store_n(&rel_pending, 1u, __ATOMIC_SEQ_CST);
+            uint32_t mask = __atomic_load_n(&reactor_active_mask, __ATOMIC_ACQUIRE);
+            wake = (mask & __atomic_load_n(&reactor_sleeping, __ATOMIC_SEQ_CST)) != 0;
+        } else {
+            rel_incoming.push_back(o);
+        }
+    }
+    if (wake) {
         uint64_t one = 1; ssize_t r = write(ep_wake, &one, 8); (void)r;
     }
 }

@@ -3239,7 +3239,7 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
 }
 template DWORD tt_crack_url<WCHAR>(const WCHAR *, DWORD, DWORD, tt_url_components<WCHAR> *, bool);
 template DWORD tt_crack_url<char>(const char *, DWORD, DWORD, tt_url_components<char> *, bool);
-static WINAPI BOOL tt_InternetCrackUrlW(const WCHAR *url, DWORD n, DWORD flags, url_components<WCHAR> *uc)
+template <class C> static BOOL internet_crack_url(const C *url, DWORD n, DWORD flags, url_components<C> *uc)
 {
     if (flags & ~0x90000000u /* ICU_DECODE | ICU_ESCAPE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD soft_gle = 0;
@@ -3248,8 +3248,10 @@ static WINAPI BOOL tt_InternetCrackUrlW(const WCHAR *url, DWORD n, DWORD flags, 
     tt_set_last_error(soft_gle);
     return TRUE;
 }
+static WINAPI BOOL tt_InternetCrackUrlW(const WCHAR *url, DWORD n, DWORD flags, url_components<WCHAR> *uc)
+{ return internet_crack_url(url, n, flags, uc); }
 static WINAPI BOOL tt_InternetCrackUrlA(const char *url, DWORD n, DWORD flags, url_components<char> *uc)
-{ DWORD e = tt_crack_url(url, n, flags, uc, false); if (e) { tt_set_last_error(e); return FALSE; } tt_set_last_error(0); return TRUE; }
+{ return internet_crack_url(url, n, flags, uc); }
 /* InternetCreateUrl: components back into a URL */
 template <class C> static std::string comp(const C *s, DWORD n) { if (!s) return ""; if (!n) n = (DWORD)clen(s); return sizeof(C) == 1 ? a8((const char *)s, (int)n) : u8((const WCHAR *)s, (int)n); }
 template <class C> static std::vector<C> comp_raw(const C *s, DWORD n)
@@ -5990,7 +5992,7 @@ bool append_cache_index(const std::string &dir, const std::vector<BYTE> &buf, Ca
     do { lfd = open((idx + ".lock").c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644); } while (lfd < 0 && errno == EINTR);
     tt::ScopedFlockFd lk(lfd);
     struct stat lst;
-    if (lk.fd() < 0 || fstat(lk.fd(), &lst) != 0 || !S_ISREG(lst.st_mode) || lk.lock(LOCK_EX) != 0) return false;
+    if (lk.fd() < 0 || fstat(lk.fd(), &lst) != 0 || !S_ISREG(lst.st_mode) || lk.lock_for(LOCK_EX, 1000) != 0) return false;
     int fd;
     do { fd = open(idx.c_str(), O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
@@ -6152,7 +6154,7 @@ void sync_cache_index_locked(bool initial)
     tt::ScopedFlockFd lk(lfd);
     if (lk.fd() >= 0) {
         struct stat lst;
-        if (fstat(lk.fd(), &lst) != 0 || !S_ISREG(lst.st_mode) || lk.lock(LOCK_SH) != 0) return;
+        if (fstat(lk.fd(), &lst) != 0 || !S_ISREG(lst.st_mode) || lk.lock_for(LOCK_SH, 1000) != 0) return;
     }
     int fd;
     do { fd = open(idx.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
