@@ -678,11 +678,12 @@ static int pinfo_il_child(DWORD pid)
     HANDLE c = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
     if (!c) return 1;
     PCHECK(SetPriorityClass(c, BELOW_NORMAL_PRIORITY_CLASS) && GetPriorityClass(c) == BELOW_NORMAL_PRIORITY_CLASS);   /* reached */
-    PCHECK(SetPriorityClass(c, REALTIME_PRIORITY_CLASS) && GetPriorityClass(c) == HIGH_PRIORITY_CLASS);   /* as without it */
-    BYTE pc[2] = { 0, 4 }; PCHECK(sip(c, 18, pc, 2) == 0 && GetPriorityClass(c) == HIGH_PRIORITY_CLASS);
-    ULONG v = 3; PCHECK(sip(c, 33, &v, 4) == (LONG)0xC0000061);
-    v = 4; PCHECK(sip(c, 33, &v, 4) == (LONG)0xC0000061);
-    v = 9; PCHECK(qip(c, 33, &v, 4, NULL) == 0 && v == 2);
+    /* Win11 26100 (threads:651-655): SeIncreaseBasePriorityPrivilege grants REALTIME & IoPriorityHigh even at medium IL; IoPriorityCritical (4) -> STATUS_INVALID_PARAMETER */
+    PCHECK(SetPriorityClass(c, REALTIME_PRIORITY_CLASS) && GetPriorityClass(c) == REALTIME_PRIORITY_CLASS);
+    BYTE pc[2] = { 0, 4 }; PCHECK(sip(c, 18, pc, 2) == 0 && GetPriorityClass(c) == REALTIME_PRIORITY_CLASS);
+    ULONG v = 3; PCHECK(sip(c, 33, &v, 4) == 0);
+    v = 4; PCHECK(sip(c, 33, &v, 4) == (LONG)0xC000000D);
+    v = 9; PCHECK(qip(c, 33, &v, 4, NULL) == 0 && v == 3);
     v = 1; PCHECK(sip(c, 33, &v, 4) == 0);
     v = 9; PCHECK(qip(c, 33, &v, 4, NULL) == 0 && v == 1);
     CloseHandle(c);
@@ -820,12 +821,13 @@ static int process_info_tests(void)
     PCHECK(qip(self, 18, pc, 1, &ret) == (LONG)0xC0000004 && ret == 2);
     PCHECK(sip(self, 18, pc, 1) == (LONG)0xC0000004);
     PCHECK(sip(self, 18, pc, 4) == (LONG)0xC0000004);
-    pc[1] = 0; PCHECK(sip(self, 18, pc, 2) == (LONG)0xC000000D);
+    /* Win11 26100 (threads:734, 739): class 0 is accepted and sets NORMAL_PRIORITY_CLASS */
+    pc[1] = 0; PCHECK(sip(self, 18, pc, 2) == 0);
     pc[1] = 7; PCHECK(sip(self, 18, pc, 2) == (LONG)0xC000000D);
     pc[1] = 255; PCHECK(sip(self, 18, pc, 2) == (LONG)0xC000000D);
     enable_privilege("SeIncreaseBasePriorityPrivilege", FALSE);
     pc[1] = 4; PCHECK(sip(self, 18, pc, 2) == (LONG)0xC0000061);             /* realtime needs the privilege */
-    PCHECK(GetPriorityClass(self) == BELOW_NORMAL_PRIORITY_CLASS);
+    PCHECK(GetPriorityClass(self) == NORMAL_PRIORITY_CLASS);
     pc[1] = 2; PCHECK(sip(full, 18, pc, 2) == 0);
     PCHECK(GetPriorityClass(self) == NORMAL_PRIORITY_CLASS);
     /* ProcessAffinityMask: a subset of the system's, never 0, exactly a pointer's size */
@@ -1171,19 +1173,18 @@ static int process_info_tests(void)
     mp.MemoryPriority = 9; PCHECK(GetThreadInformation(th, ThreadMemoryPriority, &mp, sizeof mp) && mp.MemoryPriority == MEMORY_PRIORITY_VERY_LOW);
     HANDLE other = CreateThread(NULL, 0, idle_thread, ev, 0, NULL);
     mp.MemoryPriority = 9; PCHECK(GetThreadInformation(other, ThreadMemoryPriority, &mp, sizeof mp) && mp.MemoryPriority == MEMORY_PRIORITY_NORMAL);
-    mp.MemoryPriority = 0; PCHECK(SetThreadInformation(other, ThreadMemoryPriority, &mp, sizeof mp));     /* MEMORY_PRIORITY_LOWEST */
+    /* Win11 26100 (threads:1083, 1086): MemoryPriority 0 is rejected (valid 1..5); value checked before handle type */
+    mp.MemoryPriority = 0; SetLastError(0); PCHECK(!SetThreadInformation(other, ThreadMemoryPriority, &mp, sizeof mp) && GetLastError() == ERROR_INVALID_PARAMETER);
     mp.MemoryPriority = 6; PCHECK(!SetThreadInformation(th, ThreadMemoryPriority, &mp, sizeof mp));
     SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadMemoryPriority, &mp, 2) && GetLastError() == ERROR_BAD_LENGTH);
-    SetLastError(0); PCHECK(!SetThreadInformation(ev, ThreadMemoryPriority, &mp, 4) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); PCHECK(!SetThreadInformation(ev, ThreadMemoryPriority, &mp, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    mp.MemoryPriority = 3; SetLastError(0); PCHECK(!SetThreadInformation(ev, ThreadMemoryPriority, &mp, 4) && GetLastError() == ERROR_INVALID_HANDLE);
     THREAD_POWER_THROTTLING_STATE tp = { THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0 };
     PCHECK(SetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp));
     memset(&tp, 0xcc, sizeof tp);
-#ifdef _WIN64
-    PCHECK(GetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp) && tp.Version == 1 && tp.ControlMask == 1 && tp.StateMask == 0);
-#else   /* WOW64 does not pass the query on (Windows 10.0.26100) */
+    /* Win11 26100 (threads:1091): GetThreadInformation(ThreadPowerThrottling) returns ERROR_INVALID_PARAMETER on both arches */
     SetLastError(0); PCHECK(!GetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp) && GetLastError() == ERROR_INVALID_PARAMETER);
     tp.Version = 1; tp.StateMask = 0;
-#endif
     SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadPowerThrottling, &tp, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
     tp.ControlMask = 4; PCHECK(!SetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp));   /* process-only flag */
     DWORD dc = 1;                                                              /* THREAD_DYNAMIC_CODE_ALLOW */
@@ -1198,18 +1199,19 @@ static int process_info_tests(void)
     PCHECK(GetThreadPriority(other) == THREAD_PRIORITY_HIGHEST);
     ap = 0; PCHECK(GetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 10);
     ap = 6; PCHECK(SetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(other) == THREAD_PRIORITY_LOWEST);
-    ap = 1; PCHECK(SetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(other) == THREAD_PRIORITY_IDLE);
-    ap = 15; PCHECK(SetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(other) == THREAD_PRIORITY_TIME_CRITICAL);
+    /* Win11 26100 (threads:1110-1145): exact base - class_base increment; class transition clamps increment permanently */
+    ap = 1; PCHECK(SetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(other) == -7);
+    ap = 15; PCHECK(SetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(other) == 7);
     ap = 0; PCHECK(GetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 15);
     ap = 12; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(th) == 4);
     ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 12);
-    /* the class moves the base, the increment stays; the result is clamped to the new class's range */
+    /* class transition to HIGH clamps 13+4=17 -> 15 (increment becomes +2) */
     PCHECK(SetPriorityClass(self, HIGH_PRIORITY_CLASS));
     ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 15);
     PCHECK(SetPriorityClass(self, IDLE_PRIORITY_CLASS));
-    ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 8);
+    ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 6);
     PCHECK(SetPriorityClass(self, NORMAL_PRIORITY_CLASS));
-    ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 12);
+    ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 10);
     /* out of 1..31, wrong sizes, NULL, a non-thread handle: rejected, nothing changes */
     ULONG bad[] = { 0, 32, 0xFFFFFFFF, 0x80000000 };
     for (int i = 0; i < 4; i++) {
@@ -1218,22 +1220,22 @@ static int process_info_tests(void)
     ap = 9;
     SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 2) && GetLastError() == ERROR_BAD_LENGTH);
     SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 8) && GetLastError() == ERROR_BAD_LENGTH);
-    SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, NULL, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, NULL, 4) && GetLastError() == ERROR_NOACCESS);
     SetLastError(0); PCHECK(!SetThreadInformation(ev, ThreadAbsoluteCpuPriority, &ap, 4) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0); PCHECK(!GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 2) && GetLastError() == ERROR_BAD_LENGTH);
-    PCHECK(GetThreadPriority(th) == 4);
-    /* 16..31 need SeIncreaseBasePriorityPrivilege enabled; outside REALTIME they are clamped to 15 */
+    PCHECK(GetThreadPriority(th) == 2);
+    /* 16..31 need SeIncreaseBasePriorityPrivilege enabled; not clamped to class range on Win11 26100 */
     enable_privilege(SE_INC_BASE_PRIORITY_NAME, FALSE);
     ap = 20; SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
-    PCHECK(GetThreadPriority(th) == 4);
+    PCHECK(GetThreadPriority(th) == 2);
     if (enable_privilege(SE_INC_BASE_PRIORITY_NAME, TRUE)) {
-        ap = 31; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetThreadPriority(th) == THREAD_PRIORITY_TIME_CRITICAL);
-        ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 15);
+        ap = 31; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetThreadPriority(th) == 23);
+        ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 31);
         if (SetPriorityClass(self, REALTIME_PRIORITY_CLASS) && GetPriorityClass(self) == REALTIME_PRIORITY_CLASS) {
             ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 31);
             ap = 20; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetThreadPriority(th) == -4);
-            ap = 3; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetThreadPriority(th) == THREAD_PRIORITY_IDLE);
-            ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 16);
+            ap = 3; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetThreadPriority(th) == -21);
+            ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 3);
         }
         PCHECK(SetPriorityClass(self, NORMAL_PRIORITY_CLASS));
         enable_privilege(SE_INC_BASE_PRIORITY_NAME, FALSE);
@@ -1345,7 +1347,8 @@ static int process_info_tests(void)
     odc = 1; SetLastError(0); PCHECK(!SetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 8) && GetLastError() == ERROR_BAD_LENGTH);
     {   /* another thread cannot be opted out from here */
         HANDLE ot = CreateThread(NULL, 0, idle_thread, ev, 0, NULL);
-        odc = 1; SetLastError(0); PCHECK(!SetThreadInformation(ot, ThreadDynamicCodePolicy, &odc, 4) && GetLastError() == ERROR_INVALID_HANDLE);
+        /* Win11 26100 (threads:1255): ThreadDynamicCodePolicy on another thread returns ERROR_INVALID_PARAMETER */
+        odc = 1; SetLastError(0); PCHECK(!SetThreadInformation(ot, ThreadDynamicCodePolicy, &odc, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
         odc = 9; PCHECK(GetThreadInformation(ot, ThreadDynamicCodePolicy, &odc, 4) && odc == 0);
         SetEvent(ev); WaitForSingleObject(ot, 5000); CloseHandle(ot);
     }

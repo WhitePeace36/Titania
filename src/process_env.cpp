@@ -3145,7 +3145,7 @@ static WINAPI BOOL tt_SetEnvironmentStringsW(LPWSTR env)
 }
 static WINAPI BOOL tt_SetEnvironmentStringsA(LPSTR env)
 {
-    if (!env) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!env || !*env) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<WCHAR> wblock;
     for (const char *p = env; *p; ) {
         const std::string e(p);   /* read once, as above */

@@ -709,10 +709,11 @@ static void test_aw_kernel32(void)
             CHECK(!SetEnvironmentStringsA(badenv) && GetLastError() == ERROR_INVALID_PARAMETER);
             CHECK(GetEnvironmentVariableA("EP304_A", va, 64) == 5 && !strcmp(va, "hello"));
 
-            /* empty double-NUL block succeeds and clears variables */
+            /* empty double-NUL ANSI block fails with ERROR_INVALID_PARAMETER and leaves env intact (Win11 26100 export_parity:676-677) */
             char emptyenv[] = "\0";
-            CHECK(SetEnvironmentStringsA(emptyenv));
-            CHECK(GetEnvironmentVariableA("EP304_A", va, 64) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+            SetLastError(0);
+            CHECK(!SetEnvironmentStringsA(emptyenv) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(GetEnvironmentVariableA("EP304_A", va, 64) == 5 && !strcmp(va, "hello"));
 
             SetLastError(0);
             CHECK(!SetEnvironmentStringsA(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
