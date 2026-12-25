@@ -2,6 +2,7 @@
 #include "security_internal.h"
 #include "console_session.h"
 #include "util/base64.h"
+#include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "ktm_internal.h"
 #include "util/sa_copy.h"
@@ -652,7 +653,19 @@ static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd, HANDLE pseudo_h
 }
 /* ---- creation: the SECURITY_ATTRIBUTES of CreateFile, CreateDirectory, CreateEvent & co */
 struct SA_ { DWORD nLength; SD_ *sd; BOOL inherit; };
-static const SD_ *sa_sd(const void *sa) { return sa ? ((const SA_ *)sa)->sd : nullptr; }
+static bool sa_read(const void *sa, SA_ &snap)
+{
+    if (!tt_mem_readable(sa, sizeof(SA_))) return false;
+    tt_read_once(snap, sa);
+    return true;
+}
+/* true when sa names a custom descriptor, or became unreadable (creation_sd then fails closed to empty DACL) */
+static bool sa_has_sd(const void *sa)
+{
+    if (!sa) return false;
+    SA_ snap;
+    return !sa_read(sa, snap) || snap.sd != nullptr;
+}
 static DWORD creator_error(const sd_view &v)
 {
     if (v.part[0] && !owner_allowed(v.part[0])) return ERROR_INVALID_OWNER;
@@ -662,18 +675,22 @@ static DWORD creator_error(const sd_view &v)
     return 0;
 }
 /* checks the descriptor a creation call got before anything is made; 0 or the error (Windows' answers for each
- * damage: sweep164, q1440.create.*) */
+ * damage: sweep164, q1440.create.*). Unreadable SA* itself raises 0xC0000005 (Win11 RUN30 sweep474). */
 DWORD tt_sa_check(const void *sa)
 {
+    if (!sa) return 0;
+    SA_ snap;
+    tt_guest_read(&snap, sa, sizeof snap);
     sd_snap v;
-    const SD_ *sd = sa_sd(sa);
-    return !sd ? 0 : sd_copy(v, sd) ? creator_error(v) : v.err;
+    return !snap.sd ? 0 : sd_copy(v, snap.sd) ? creator_error(v) : v.err;
 }
 DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl, bool null_sacl, bool skip_relabel)
 {
     if (!sa) return 0;
-    own = { sizeof own, nullptr, ((const SA_ *)sa)->inherit };
-    if (const SD_ *p = sa_sd(sa)) {
+    SA_ snap;
+    tt_guest_read(&snap, sa, sizeof snap);
+    own = { sizeof own, nullptr, snap.inherit };
+    if (const SD_ *p = snap.sd) {
         sd_snap v;
         if (!sd_copy(v, p)) return v.err;
         const bool empty = v.part[2] && !((const ACL_ *)v.part[2])->AceCount;
@@ -696,9 +713,11 @@ DWORD tt_sa_copy::check(const void *&sa, bool empty_sacl, bool null_sacl, bool s
 static bool creation_sd(const void *sa, sd_snap &v)
 {
     static const ACL_ nobody = { 2, 0, sizeof(ACL_), 0, 0 };
-    const SD_ *sd = sa_sd(sa);
-    if (!sd) return false;
-    if (!sd_copy(v, sd) || creator_error(v)) {
+    if (!sa) return false;
+    SA_ snap;
+    const bool ok = sa_read(sa, snap);
+    if (ok && !snap.sd) return false;
+    if (!ok || !sd_copy(v, snap.sd) || creator_error(v)) {
         v.part[0] = v.part[1] = v.part[2] = nullptr;
         v.part[3] = (const BYTE *)&nobody;
         v.ctrl = 0x4;
@@ -752,7 +771,7 @@ static DWORD file_created(int fd, const std::string &path, bool dir, const void 
 /* CreateFile made a new file: it keeps what the creator's descriptor says */
 DWORD tt_sd_file_created(HANDLE h, const void *sa)
 {
-    if (!sa_sd(sa)) return 0;
+    if (!sa_has_sd(sa)) return 0;
     tt::Ref r = tt::handle(h, TT_OBJ_FILE);
     if (!r || r->u.file.fd < 0 || r->u.file.pipe || r->u.file.sock) return 0;
     struct stat st;
@@ -760,7 +779,7 @@ DWORD tt_sd_file_created(HANDLE h, const void *sa)
     tt::Malloc<char> fp(tt_file_path_dup(r.get()));
     return file_created(r->u.file.fd, fd_path(r->u.file.fd, fp), r->u.file.is_dir, sa);
 }
-DWORD tt_sd_path_created(int fd, const char *upath, bool dir, const void *sa) { return sa_sd(sa) ? file_created(fd, fd >= 0 ? fd_path(fd, upath) : upath, dir, sa) : 0; }
+DWORD tt_sd_path_created(int fd, const char *upath, bool dir, const void *sa) { return sa_has_sd(sa) ? file_created(fd, fd >= 0 ? fd_path(fd, upath) : upath, dir, sa) : 0; }
 /* a new kernel object's descriptor: the creator's parts, the token's defaults for the others; empty: all defaults */
 static std::vector<BYTE> kobj_creation_sd(const void *sa, const GENERIC_MAPPING_ *map, bool proc_or_thr = false)
 {
@@ -805,7 +824,7 @@ NTSTATUS tt_sd_for_new(const void *sd, int obj_type, int custom_kind, std::vecto
 /* a new kernel object: the creator's descriptor over the token's defaults */
 void tt_object_created(tt_object *o, const void *sa)
 {
-    if (!o || !sa_sd(sa)) return;
+    if (!o || !sa_has_sd(sa)) return;
     std::vector<BYTE> b = kobj_creation_sd(sa, kobj_mapping(o), o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD);
     if (!b.empty() && kobj_put(o, std::move(b))) local_sd(o, NULL);
 }
@@ -1157,6 +1176,12 @@ static bool known_handle(HANDLE h)
 static DWORD return_sd(const std::vector<BYTE> &k, DWORD what, void **owner, void **group, void **dacl, void **sacl, void **sd)
 {
     if (!sd && (((what & 1) && !owner) || ((what & 2) && !group) || ((what & 4) && !dacl) || ((what & 0x18) && !sacl))) return ERROR_INVALID_PARAMETER;
+    if (((what & 1) && owner && !tt_mem_writable(owner, sizeof *owner)) ||
+        ((what & 2) && group && !tt_mem_writable(group, sizeof *group)) ||
+        ((what & 4) && dacl && !tt_mem_writable(dacl, sizeof *dacl)) ||
+        ((what & 0x18) && sacl && !tt_mem_writable(sacl, sizeof *sacl)) ||
+        (sd && !tt_mem_writable(sd, sizeof *sd)))
+        return 998 /* ERROR_NOACCESS */;
     BYTE *b = (BYTE *)tt_local_alloc(k.size(), false);
     if (!b) return ERROR_NOT_ENOUGH_MEMORY;
     memcpy(b, k.data(), k.size());
@@ -1167,6 +1192,34 @@ static DWORD return_sd(const std::vector<BYTE> &k, DWORD what, void **owner, voi
     if ((what & 0x18) && sacl) *sacl = off[2] ? b + off[2] : NULL;   /* SACL or LABEL_SECURITY_INFORMATION */
     if (sd) *sd = b;   /* without sd the parts still point into b: native leaks it too */
     return 0;
+}
+static bool read_w_u8(const WCHAR *s, std::string &out, bool &present, DWORD *err)
+{
+    out.clear(); present = false;
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, 32768, &len)) { *err = 998 /* ERROR_NOACCESS */; return false; }
+    if (len >= 32768) { *err = ERROR_INVALID_PARAMETER; return false; }
+    std::vector<WCHAR> w(len + 1);
+    if (len) memcpy(w.data(), s, len * sizeof(WCHAR));
+    w[len] = 0;
+    char *u = tt_w2u(w.data(), -1);
+    if (!u) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    out = u; free(u); present = true;
+    return true;
+}
+static bool read_a_u8(const char *s, std::string &out, bool &present, DWORD *err, unsigned cp = tt_acp)
+{
+    out.clear(); present = false;
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_safe_strnlen(s, 1, 32768, &len)) { *err = 998 /* ERROR_NOACCESS */; return false; }
+    if (len >= 32768) { *err = ERROR_INVALID_PARAMETER; return false; }
+    std::string raw(s, len);
+    tt::AU au(raw.c_str(), cp);
+    if (!au.c_str()) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    out = au.c_str(); present = true;
+    return true;
 }
 static bool is_registry_type(int type) { return type == 4 /* SE_REGISTRY_KEY */ || type == 12 /* SE_REGISTRY_WOW64_32KEY */ || type == 13 /* SE_REGISTRY_WOW64_64KEY */; }
 static bool is_file_object(const tt::Ref &r)
@@ -1312,8 +1365,9 @@ static DWORD named_security(const char *n, int type, DWORD what, void **o, void 
     return return_sd(k, what, o, g, d, s, sd);
 }
 static WINAPI DWORD tt_GetNamedSecurityInfoW(const WCHAR *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
-{ TT_REG_CALL; char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = named_security(a, type, what, o, g, d, s, sd); free(a); return r; }
-static WINAPI DWORD tt_GetNamedSecurityInfoA(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd) { TT_REG_CALL; return named_security(tt::AU(n), type, what, o, g, d, s, sd); }
+{ TT_REG_CALL; std::string u; bool has; DWORD pe = 0; if (!read_w_u8(n, u, has, &pe)) return pe; return named_security(has ? u.c_str() : nullptr, type, what, o, g, d, s, sd); }
+static WINAPI DWORD tt_GetNamedSecurityInfoA(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
+{ TT_REG_CALL; std::string u; bool has; DWORD pe = 0; if (!read_a_u8(n, u, has, &pe)) return pe; return named_security(has ? u.c_str() : nullptr, type, what, o, g, d, s, sd); }
 /* the parts given separately, as an absolute descriptor; the PROTECTED/UNPROTECTED flags of the
  * SECURITY_INFORMATION set the P control bit */
 static SD_ sd_from_parts(DWORD what, void *o, void *g, void *d, void *s)
@@ -1431,8 +1485,10 @@ static BOOL set_file_security(const char *f, DWORD what, const SD_ *sd)
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_SetFileSecurityA(const char *f, DWORD what, SD_ *sd) { return set_file_security(tt::AU(f), what, sd); }
-static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, SD_ *sd) { char *a = f ? tt_w2u(f, -1) : nullptr; BOOL r = set_file_security(a, what, sd); free(a); return r; }
+static WINAPI BOOL tt_SetFileSecurityA(const char *f, DWORD what, SD_ *sd)
+{ std::string u; bool has; DWORD pe = 0; if (!read_a_u8(f, u, has, &pe)) { tt_set_last_error(pe); return FALSE; } return set_file_security(has ? u.c_str() : nullptr, what, sd); }
+static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, SD_ *sd)
+{ std::string u; bool has; DWORD pe = 0; if (!read_w_u8(f, u, has, &pe)) { tt_set_last_error(pe); return FALSE; } return set_file_security(has ? u.c_str() : nullptr, what, sd); }
 static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, SD_ *sd)
 {
     if (TT_64 && h && tt_console_is_any_handle(h)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -1510,8 +1566,9 @@ static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWO
     return copy_sd(k, sd, len, need);
 }
 static WINAPI BOOL tt_GetFileSecurityW(const WCHAR *f, DWORD what, BYTE *sd, DWORD len, DWORD *need)
-{ char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = file_security(p, what, sd, len, need); free(p); return r; }
-static WINAPI BOOL tt_GetFileSecurityA(const char *f, DWORD what, BYTE *sd, DWORD len, DWORD *need) { return file_security(tt::AU(f), what, sd, len, need); }
+{ std::string u; bool has; DWORD pe = 0; if (!read_w_u8(f, u, has, &pe)) { tt_set_last_error(pe); return FALSE; } return file_security(has ? u.c_str() : nullptr, what, sd, len, need); }
+static WINAPI BOOL tt_GetFileSecurityA(const char *f, DWORD what, BYTE *sd, DWORD len, DWORD *need)
+{ std::string u; bool has; DWORD pe = 0; if (!read_a_u8(f, u, has, &pe)) { tt_set_last_error(pe); return FALSE; } return file_security(has ? u.c_str() : nullptr, what, sd, len, need); }
 static WINAPI BOOL tt_GetKernelObjectSecurity(HANDLE h, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 {
     if (!need || !tt_mem_writable(need, sizeof(DWORD)) || (len && (!sd || !tt_mem_writable(sd, len)))) {
@@ -1603,7 +1660,13 @@ static WINAPI BOOL tt_CreatePrivateObjectSecurity(SD_ *parent, SD_ *creator, voi
 { return tt_CreatePrivateObjectSecurityEx(parent, creator, out, NULL, container, 0, token, map); }
 static WINAPI BOOL tt_CreatePrivateObjectSecurityWithMultipleInheritance(SD_ *parent, SD_ *creator, void **out, GUID **types, ULONG ntypes, BOOL container, ULONG flags, HANDLE token, GENERIC_MAPPING_ *map)
 { (void)types; (void)ntypes; return tt_CreatePrivateObjectSecurityEx(parent, creator, out, NULL, container, flags, token, map); }
-static WINAPI BOOL tt_DestroyPrivateObjectSecurity(void **sd) { if (sd && *sd) { tt_heap_free(*sd); *sd = NULL; } return TRUE; }
+static WINAPI BOOL tt_DestroyPrivateObjectSecurity(void **sd)
+{
+    if (!sd) return TRUE;
+    if (!tt_mem_writable(sd, sizeof *sd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (*sd) { tt_heap_free(*sd); *sd = NULL; }
+    return TRUE;
+}
 static WINAPI BOOL tt_GetPrivateObjectSecurity(SD_ *obj, DWORD what, BYTE *out, DWORD len, DWORD *need)
 {
     sd_snap v;
@@ -1621,7 +1684,7 @@ static WINAPI BOOL tt_SetPrivateObjectSecurityEx(DWORD what, SD_ *mod, void **ob
     auto fault = [](const sd_snap &v) { if (v.bad) (void)*(const volatile BYTE *)v.bad; };   /* on Windows this runs in the program and faults there */
     if (!sd_copy(cur, (const SD_ *)old)) { fault(cur); tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
     bool label = (what & 0x10) && !(what & 8);
-    if (DWORD e = check_set_sd(mod, what & 0xF, in)) { fault(in); tt_set_last_error(e); return FALSE; }
+    if (DWORD e = check_set_sd(mod, what & 0x1Fu, in)) { fault(in); tt_set_last_error(e); return FALSE; }
     set_parts sp; prepare_parts(in, what & 0xF, map ? map : object_mapping(nullptr), false, sp);
     for (int i = 0; i < 4; i++) if (what & info_bit(i)) { cur.part[i] = sp.v.part[i]; cur.ctrl = (WORD)((cur.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
     std::vector<BYTE> lab;
@@ -1642,14 +1705,20 @@ static WINAPI BOOL tt_SetPrivateObjectSecurity(DWORD what, SD_ *mod, void **obj,
 WINAPI NTSTATUS_S tt_sec::tt_RtlNewSecurityObjectEx(SD_ *parent, SD_ *creator, void **out, GUID *type, BOOLEAN container, ULONG flags, HANDLE token, GENERIC_MAPPING_ *map)
 {
     (void)type;
-    if (!out) return (NTSTATUS_S)0xC0000005;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return (NTSTATUS_S)0xC0000005;
     std::vector<BYTE> b;
     if (DWORD e = assign_sd(parent, creator, container, flags, token, map, b)) return e == ERROR_NO_TOKEN ? (NTSTATUS_S)0xC000007C : win_to_nt(e);
     return (*out = heap_copy(b)) ? 0 : (NTSTATUS_S)0xC0000017;
 }
 WINAPI NTSTATUS_S tt_sec::tt_RtlNewSecurityObject(SD_ *parent, SD_ *creator, void **out, BOOLEAN container, HANDLE token, GENERIC_MAPPING_ *map)
 { return tt_RtlNewSecurityObjectEx(parent, creator, out, NULL, container, 0, token, map); }
-WINAPI NTSTATUS_S tt_sec::tt_RtlDeleteSecurityObject(void **sd) { tt_DestroyPrivateObjectSecurity(sd); return 0; }
+WINAPI NTSTATUS_S tt_sec::tt_RtlDeleteSecurityObject(void **sd)
+{
+    if (!sd) return 0;
+    if (!tt_mem_writable(sd, sizeof *sd)) return (NTSTATUS_S)0xC0000005;
+    if (*sd) { tt_heap_free(*sd); *sd = NULL; }
+    return 0;
+}
 /* EFS: Titania's drives are Linux directories without the Encrypting File System, so no file is ever
  * encrypted. DecryptFile on a file or directory that exists succeeds with nothing to do, as on an
  * unencrypted NTFS file (WiX Burn calls it on every file it caches); FileEncryptionStatus reports
@@ -1669,19 +1738,22 @@ static BOOL efs_target(const char *f)
     free(u);
     return TRUE;
 }
-static WINAPI BOOL tt_DecryptFileA(const char *f, DWORD reserved) { (void)reserved; return efs_target(tt::AU(f, tt_file_cp())); }
+static WINAPI BOOL tt_DecryptFileA(const char *f, DWORD reserved)
+{ (void)reserved; std::string u; bool has; DWORD pe = 0; if (!read_a_u8(f, u, has, &pe, tt_file_cp())) { tt_set_last_error(pe); return FALSE; } return efs_target(has ? u.c_str() : nullptr); }
 static WINAPI BOOL tt_DecryptFileW(const WCHAR *f, DWORD reserved)
-{ char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = efs_target(p); free(p); (void)reserved; return r; }
+{ (void)reserved; std::string u; bool has; DWORD pe = 0; if (!read_w_u8(f, u, has, &pe)) { tt_set_last_error(pe); return FALSE; } return efs_target(has ? u.c_str() : nullptr); }
 static BOOL encryption_status(const char *f, DWORD *status)   /* f: UTF-8 */
 {
     if (!status) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(status, sizeof *status)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!efs_target(f)) return FALSE;
     *status = 0;   /* FILE_ENCRYPTABLE: match Windows NTFS C: drive parity */
     return TRUE;
 }
-static WINAPI BOOL tt_FileEncryptionStatusA(const char *f, DWORD *status) { return encryption_status(tt::AU(f, tt_file_cp()), status); }   /* bug: the ANSI name was taken as UTF-8 */
+static WINAPI BOOL tt_FileEncryptionStatusA(const char *f, DWORD *status)
+{ std::string u; bool has; DWORD pe = 0; if (!read_a_u8(f, u, has, &pe, tt_file_cp())) { tt_set_last_error(pe); return FALSE; } return encryption_status(has ? u.c_str() : nullptr, status); }
 static WINAPI BOOL tt_FileEncryptionStatusW(const WCHAR *f, DWORD *status)
-{ char *p = f ? tt_w2u(f, -1) : nullptr; BOOL r = encryption_status(p, status); free(p); return r; }
+{ std::string u; bool has; DWORD pe = 0; if (!read_w_u8(f, u, has, &pe)) { tt_set_last_error(pe); return FALSE; } return encryption_status(has ? u.c_str() : nullptr, status); }
 
 TT_EXPORTS("advapi32", security_objects, TT_X(CreatePrivateObjectSecurity), TT_X(CreatePrivateObjectSecurityEx),
     TT_X(CreatePrivateObjectSecurityWithMultipleInheritance), TT_X(DestroyPrivateObjectSecurity), TT_X(GetPrivateObjectSecurity),

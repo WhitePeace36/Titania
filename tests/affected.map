@@ -13026,3 +13026,9 @@ src/frame_trace.cpp                  ^test_p4_siblings_1440\b
 tests/test_p4_siblings_1440.c        ^test_p4_siblings_1440\b
 src/file_map.cpp                     ^test_h10k11_sib_map_1440\b
 tests/test_h10k11_sib_map_1440.c     ^test_h10k11_sib_map_1440\b
+
+# Hunt-11 Wave 1A security/token/SD/ACL hardening
+src/security.cpp               ^test_h11_w1a_sec_1440\b
+src/security_access.cpp        ^test_h11_w1a_sec_1440\b
+src/security_objects.cpp       ^test_h11_w1a_sec_1440\b
+tests/test_h11_w1a_sec_1440.c  ^test_h11_w1a_sec_1440\b

@@ -695,7 +695,14 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
     NTSTATUS st = 0;
     if (!acl || !sid || !cnd || !(type == 9 || type == 0xA || type == 0xD || type == 0xE) || (flags & ~0xDFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!sid_copy(sb, sid, &st)) { tt_set_last_error(st ? 1337 /* ERROR_INVALID_SID: unreadable (sweep164) */ : ERROR_INVALID_PARAMETER); return FALSE; }
-    char *u = tt_w2u(cnd, -1);
+    if (rlen && !tt_mem_writable(rlen, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    size_t clen = 0;
+    if (!tt_safe_wcsnlen(cnd, 65536, &clen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (clen >= 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<WCHAR> cb(clen + 1);
+    if (clen) memcpy(cb.data(), cnd, clen * sizeof(WCHAR));
+    cb[clen] = 0;
+    char *u = tt_w2u(cb.data(), -1);
     if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::vector<BYTE> bin;
     const char *p = u, *e = u + strlen(u);
@@ -707,10 +714,12 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
     ACL_ h;
     BYTE *end = acl_end(acl, &h);
     if (!end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(acl, h.AclSize)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (h.AceCount == 0xFFFF) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
     const size_t slen = sid_len(sb.b), l = 8 + slen + bin.size();
     size_t used = (size_t)(end - (BYTE *)acl);
     if (l > 0xFFFF || l > (size_t)h.AclSize - used) { if (rlen) *rlen = (DWORD)(used + l); tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    if (h.AclRevision < 4) acl->AclRevision = 4;   /* ACL_REVISION_DS required for callback/conditional ACEs */
     end[0] = type; end[1] = (BYTE)flags; WORD wl = (WORD)l; memcpy(end + 2, &wl, 2); memcpy(end + 4, &mask, 4);
     memcpy(end + 8, sb.b, slen); memcpy(end + 8 + slen, bin.data(), bin.size());
     acl->AceCount = (WORD)(h.AceCount + 1u);
@@ -1773,15 +1782,11 @@ bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16s
 typedef LONG NTSTATUS_S;
 /* NtDuplicateToken: the level comes from OBJECT_ATTRIBUTES.SecurityQualityOfService (none: the source's, else anonymous) */
 struct obj_attrs_ { ULONG Length; void *root, *name; ULONG attrs; void *sd, *qos; };
-static NTSTATUS_S tok_sa_err_to_nt(DWORD e) { return e ? (NTSTATUS_S)tt_sa_status(e, (NTSTATUS)0xC000000D) : 0; }
-static void tok_apply_oa_sd(HANDLE h, void *sd)
-{
-    if (!h || !sd) return;
-    tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!r || r->u.custom.kind != 'K') return;
-    struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, sd, FALSE };
-    tt_object_created(r.get(), &sa);
+namespace tt_sec {
+HANDLE token_handle_sa(token *t, DWORD access, const void *sa, bool inherit);
+DWORD duplicate_token_sa(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out, const void *sa, bool inherit);
 }
+static NTSTATUS_S tok_sa_err_to_nt(DWORD e) { return e ? (NTSTATUS_S)tt_sa_status(e, (NTSTATUS)0xC000000D) : 0; }
 /* checks the descriptor of a new token's attributes and leaves sd at the copy in own (an empty SACL as DuplicateTokenEx) */
 static NTSTATUS_S tok_check_oa_sd(tt_sa_copy &own, void *&sd)
 {
@@ -1826,10 +1831,10 @@ static NTSTATUS_S nt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, 
     if (NTSTATUS_S st = tok_check_oa_sd(own, local_oa.sd)) return st;
     if (type == 1 && !(has_oa && local_oa.qos)) level = 2;   /* a primary token: the level does not apply */
     HANDLE h_out = NULL;
-    DWORD e = duplicate_token(src, access, level, type, effective, &h_out);
+    DWORD e = duplicate_token_sa(src, access, level, type, effective, &h_out,
+                                 (has_oa && local_oa.sd) ? &own.own : nullptr,
+                                 has_oa && (local_oa.attrs & 2 /* OBJ_INHERIT */));
     if (!e) {
-        if (has_oa && local_oa.sd) tok_apply_oa_sd(h_out, local_oa.sd);
-        if (has_oa && (local_oa.attrs & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h_out, 1, 1);
         memcpy(out, &h_out, sizeof h_out);
         return 0;
     }
@@ -2233,11 +2238,10 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     token *n = lowbox_make(src, pkg, std::move(cap_list));
     if (!n) return (NTSTATUS_S)0xC000009A;
     DWORD eff = access ? access : (have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu);
-    HANDLE h = token_handle(n, eff);
+    HANDLE h = token_handle_sa(n, eff, (oa && oa_copy.sd) ? &own.own : nullptr,
+                               oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */));
     token_unref(n);
     if (!h) return (NTSTATUS_S)0xC000009A;
-    if (oa && oa_copy.sd) tok_apply_oa_sd(h, oa_copy.sd);
-    if (oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return 0;
 }
@@ -2331,11 +2335,10 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
             n->dacl = nd;
         }
     }
-    HANDLE h = token_handle(n, access ? access : 0xF01FF);
+    HANDLE h = token_handle_sa(n, access ? access : 0xF01FF, (oa && oa_copy.sd) ? &own.own : nullptr,
+                               oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */));
     token_unref(n);
     if (!h) return (NTSTATUS_S)0xC000009A;
-    if (oa && oa_copy.sd) tok_apply_oa_sd(h, oa_copy.sd);
-    if (oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return 0;
 }
