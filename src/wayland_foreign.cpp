@@ -341,30 +341,34 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
             on = false;
         } else {
             if (sync && !ww->syncobj) ww->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, ww->vk_surface);
-            struct wl_callback *cb = (!sync || ww->syncobj) && frame_done ? wl_surface_frame(wl_cb_wrap(ww->vk_surface)) : NULL;
-            if ((sync && !ww->syncobj) || (frame_done && !cb)) {
+            if (sync && !ww->syncobj) {
                 on = false;
             } else {
                 before_attach(ww->vk_surface, &ww->remote_opaque, b);
-                own_tearing(ww, true);
-                if (sync) {
-                    wp_linux_drm_syncobj_surface_v1_set_acquire_point(ww->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
-                    wp_linux_drm_syncobj_surface_v1_set_release_point(ww->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
-                } else if (ww->syncobj) {   /* an implicitly synchronised frame (a second swapchain without it): no points, so no object */
-                    wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL;
-                }
-                wl_surface_attach(ww->vk_surface, b, 0, 0);
-                wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
-                if (cb) wl_callback_add_listener(cb, &remote_frame_listener, new remote_frame{ frame_done, data });
-                if (f && f->shown && wl.presentation) {
-                    struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface);
-                    if (pfb) {
-                        wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
-                        told = true;
+                struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(ww->vk_surface)) : NULL;
+                if (frame_done && !cb) {
+                    on = false;
+                } else {
+                    own_tearing(ww, true);
+                    if (sync) {
+                        wp_linux_drm_syncobj_surface_v1_set_acquire_point(ww->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+                        wp_linux_drm_syncobj_surface_v1_set_release_point(ww->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+                    } else if (ww->syncobj) {   /* an implicitly synchronised frame (a second swapchain without it): no points, so no object */
+                        wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL;
                     }
+                    wl_surface_attach(ww->vk_surface, b, 0, 0);
+                    wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
+                    if (cb) wl_callback_add_listener(cb, &remote_frame_listener, new remote_frame{ frame_done, data });
+                    if (f && f->shown && wl.presentation) {
+                        struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface);
+                        if (pfb) {
+                            wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
+                            told = true;
+                        }
+                    }
+                    wl_surface_commit(ww->vk_surface);
+                    if (!ww->remote_content) { ww->remote_content = true; update_constraint(); }
                 }
-                wl_surface_commit(ww->vk_surface);
-                if (!ww->remote_content) { ww->remote_content = true; update_constraint(); }
             }
         }
     }
