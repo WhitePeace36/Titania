@@ -2078,7 +2078,7 @@ static HRESULT WINAPI dp4_DestroyPlayer(DP4Obj *s, DWORD id) { tt::ScopedLock l(
 
 static HRESULT dp4_enum_group_players_impl(DP4Obj *s, DWORD groupId, GUID *, void *cb_ptr, void *ctx, DWORD flags, bool ansi)
 {
-    if (!cb_ptr) return DPERR_INVALIDPARAMS_;
+    if (!cb_ptr || !tt_code_callable(cb_ptr)) return DPERR_INVALIDPARAMS_;
     std::vector<DPPlayer> snap;
     {
         tt::ScopedLock l(s->mtx);
@@ -2119,7 +2119,7 @@ static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *s, DWORD g, GUID *i, void *cb
 
 static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, void *ctx, DWORD flags, bool is_group, bool ansi)
 {
-    if (!cb_ptr) return DPERR_INVALIDPARAMS_;
+    if (!cb_ptr || !tt_code_callable(cb_ptr)) return DPERR_INVALIDPARAMS_;
     std::vector<DPPlayer> snap;
     {
         tt::ScopedLock l(s->mtx);
@@ -2486,7 +2486,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
     }
-    if (!dpsd_ptr || (!cb_ptr && !(flags & 0x20u)) || !tt_mem_readable(dpsd_ptr, sizeof(DWORD))) return E_INVALIDARG;
+    if (!dpsd_ptr || (!cb_ptr && !(flags & 0x20u)) || (cb_ptr && !tt_code_callable(cb_ptr)) || !tt_mem_readable(dpsd_ptr, sizeof(DWORD))) return E_INVALIDARG;
     DWORD sz = 0;
     memcpy(&sz, dpsd_ptr, sizeof(DWORD));
     if (sz != sizeof(DPSESSIONDESC2_) || !tt_mem_readable(dpsd_ptr, sizeof(DPSESSIONDESC2_))) return E_INVALIDARG;
@@ -3984,7 +3984,7 @@ static HRESULT dp4_enum_conn_impl(bool unicode, void *cb, void *ctx, DWORD dwFla
 {
     constexpr DWORD DPCONNECTION_DIRECTPLAY_      = 0x00000001u;
     constexpr DWORD DPCONNECTION_DIRECTPLAYLOBBY_ = 0x00000002u;
-    if (!cb) return E_INVALIDARG;
+    if (!cb || !tt_code_callable(cb)) return E_INVALIDARG;
     if (dwFlags & ~(DPCONNECTION_DIRECTPLAY_ | DPCONNECTION_DIRECTPLAYLOBBY_))
         return DPERR_INVALIDFLAGS_;
     if (dwFlags != 0 && !(dwFlags & DPCONNECTION_DIRECTPLAY_))
@@ -4311,7 +4311,7 @@ static HRESULT WINAPI dpl_CreateAddress(DPLobbyObj *, const GUID *sp, const GUID
 }
 static HRESULT WINAPI dpl_EnumAddress(DPLobbyObj *, void *cb, const void *addr, DWORD sz, void *ctx)
 {
-    if (!cb || !addr || (sz > 0 && !tt_mem_readable(addr, sz))) return E_INVALIDARG;
+    if (!cb || !tt_code_callable(cb) || !addr || (sz > 0 && !tt_mem_readable(addr, sz))) return E_INVALIDARG;
     typedef BOOL (WINAPI *EnumAddrCb)(const GUID *, DWORD, const void *, void *);
     const BYTE *p = (const BYTE *)addr;
     size_t off = 0;
@@ -4321,17 +4321,20 @@ static HRESULT WINAPI dpl_EnumAddress(DPLobbyObj *, void *cb, const void *addr, 
         memcpy(&dsz, p + off + 16, 4);
         off += 20;
         if (dsz > (size_t)sz - off) break;
-        if (!((EnumAddrCb)cb)(&g, dsz, p + off, ctx)) break;
+        BOOL cont;
+        { tt::AppCall app; cont = ((EnumAddrCb)cb)(&g, dsz, p + off, ctx); }
+        if (!cont) break;
         off += dsz;
     }
     return DP_OK_;
 }
 static HRESULT WINAPI dpl_EnumAddrTypes(DPLobbyObj *, void *cb_ptr, const GUID *sp, void *ctx, DWORD flags)
 {
-    if (!cb_ptr || !sp || !tt_mem_readable(sp, sizeof(GUID))) return DPERR_INVALIDPARAMS_;
+    if (!cb_ptr || !tt_code_callable(cb_ptr) || !sp || !tt_mem_readable(sp, sizeof(GUID))) return DPERR_INVALIDPARAMS_;
     if (flags != 0) return DPERR_INVALIDFLAGS_;
     typedef BOOL (WINAPI *EnumAddrTypeCb)(const GUID *, void *, DWORD);
     if (tt_guid_eq(*sp, DPSPGUID_TCPIP_)) {
+        tt::AppCall app;
         ((EnumAddrTypeCb)cb_ptr)(&DPAID_INet_, ctx, 0);
     }
     return DP_OK_;

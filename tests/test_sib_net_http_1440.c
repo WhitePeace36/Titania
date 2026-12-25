@@ -423,6 +423,47 @@ static const GUID kIID_IDP8Peer     = { 0x5102dacf, 0x241b, 0x11d3, { 0xae,0xa7,
 static const GUID kCLSID_DP8Client  = { 0x743f1dc6, 0x5aba, 0x429f, { 0x8b,0xdf,0xc5,0x4d,0x03,0x25,0x3d,0xc2 } };
 static const GUID kIID_IDP8Client   = { 0x5102dacd, 0x241b, 0x11d3, { 0xae,0xa7,0x00,0x60,0x97,0xb0,0x14,0x11 } };
 static const GUID kDPSPGUID_TCPIP   = { 0x36e95ee0, 0x8577, 0x11cf, { 0x96,0x0c,0x00,0x80,0xc7,0x53,0x4e,0x82 } };
+static const GUID kCLSID_DirectPlay = { 0xd1eb6d20, 0x8923, 0x11d0, { 0x9d,0x97,0x00,0xa0,0xc9,0x0a,0x43,0xcb } };
+static const GUID kIID_IDirectPlay4 = { 0x0ab1c530, 0x4745, 0x11d1, { 0xa7,0xa1,0x00,0x00,0xf8,0x03,0xab,0xfc } };
+
+typedef struct {
+    HRESULT (WINAPI *QI)(void *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    void   *pad1[7];
+    HRESULT (WINAPI *EnumGroupPlayers)(void *, DWORD, GUID *, void *, void *, DWORD);
+    HRESULT (WINAPI *EnumGroups)(void *, GUID *, void *, void *, DWORD);
+    HRESULT (WINAPI *EnumPlayers)(void *, GUID *, void *, void *, DWORD);
+    HRESULT (WINAPI *EnumSessions)(void *, void *, DWORD, void *, void *, DWORD);
+    void   *pad2[9];
+    HRESULT (WINAPI *Initialize)(void *, const GUID *);
+    void   *pad3[11];
+    HRESULT (WINAPI *EnumConnections)(void *, const GUID *, void *, void *, DWORD);
+} DP4Vtbl;
+
+typedef struct {
+    HRESULT (WINAPI *QI)(void *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    void   *Connect;
+    void   *CreateAddress;
+    HRESULT (WINAPI *EnumAddress)(void *, void *, const void *, DWORD, void *);
+    HRESULT (WINAPI *EnumAddressTypes)(void *, void *, const GUID *, void *, DWORD);
+} DPLobbyVtbl;
+
+static volatile LONG g_dpl_cb_cnt = 0;
+static BOOL WINAPI real_dpl_addr_cb(const GUID *g, DWORD sz, const void *d, void *ctx)
+{
+    (void)g; (void)sz; (void)d; (void)ctx;
+    InterlockedIncrement(&g_dpl_cb_cnt);
+    return TRUE;
+}
+static BOOL WINAPI real_dpl_type_cb(const GUID *g, void *ctx, DWORD f)
+{
+    (void)g; (void)ctx; (void)f;
+    InterlockedIncrement(&g_dpl_cb_cnt);
+    return TRUE;
+}
 
 typedef struct {
     HRESULT (WINAPI *QI)(void *, const GUID *, void **);
@@ -637,6 +678,56 @@ static void test_dplay(void *nx_code)
         pfn_DPEnum pEnumW = (pfn_DPEnum)(void *)GetProcAddress(hDpx, "DirectPlayEnumerateW");
         if (pEnumA) CHECK(pEnumA(nx_code, NULL) == E_INVALIDARG, "DirectPlayEnumerateA(nx) should fail");
         if (pEnumW) CHECK(pEnumW(nx_code, NULL) == E_INVALIDARG, "DirectPlayEnumerateW(nx) should fail");
+
+        /* R1 siblings: DP4 & DPLobby enumerators must reject NX callbacks + wrap DPLobby in AppCall */
+        void *dp4 = NULL;
+        if (CoCreateInstance(&kCLSID_DirectPlay, NULL, CLSCTX_INPROC_SERVER, &kIID_IDirectPlay4, &dp4) == S_OK && dp4) {
+            DP4Vtbl *vt = *(DP4Vtbl **)dp4;
+            CHECK(vt->Initialize(dp4, &kDPSPGUID_TCPIP) == S_OK, "DP4 Initialize");
+            CHECK(vt->EnumGroupPlayers(dp4, 1, NULL, nx_code, NULL, 0) == E_INVALIDARG,
+                  "R1: DP4 EnumGroupPlayers(nx) should return E_INVALIDARG");
+            CHECK(vt->EnumGroups(dp4, NULL, nx_code, NULL, 0) == E_INVALIDARG,
+                  "R1: DP4 EnumGroups(nx) should return E_INVALIDARG");
+            CHECK(vt->EnumPlayers(dp4, NULL, nx_code, NULL, 0) == E_INVALIDARG,
+                  "R1: DP4 EnumPlayers(nx) should return E_INVALIDARG");
+            BYTE sd_buf[80];
+            memset(sd_buf, 0, sizeof(sd_buf));
+            *(DWORD *)sd_buf = sizeof(sd_buf);
+            CHECK(vt->EnumSessions(dp4, sd_buf, 0, nx_code, NULL, 0) == E_INVALIDARG,
+                  "R1: DP4 EnumSessions(nx) should return E_INVALIDARG");
+            CHECK(vt->EnumSessions(dp4, sd_buf, 0, nx_code, NULL, 0x20u /* STOPASYNC */) == E_INVALIDARG,
+                  "R1: DP4 EnumSessions(STOPASYNC, nx) should return E_INVALIDARG");
+            CHECK(vt->EnumConnections(dp4, NULL, nx_code, NULL, 0) == E_INVALIDARG,
+                  "R1: DP4 EnumConnections(nx) should return E_INVALIDARG");
+            vt->Release(dp4);
+        }
+
+        typedef HRESULT (WINAPI *pfn_DPLCreateW)(const GUID *, void **, void *, void *, DWORD);
+        pfn_DPLCreateW pDplCreate = (pfn_DPLCreateW)(void *)GetProcAddress(hDpx, "DirectPlayLobbyCreateW");
+        if (pDplCreate) {
+            void *dpl = NULL;
+            if (pDplCreate(NULL, &dpl, NULL, NULL, 0) == S_OK && dpl) {
+                DPLobbyVtbl *vt = *(DPLobbyVtbl **)dpl;
+                BYTE chunk[24];
+                memset(chunk, 0, sizeof(chunk));
+                memcpy(chunk, &kDPSPGUID_TCPIP, 16);
+                DWORD csz = 4;
+                memcpy(chunk + 16, &csz, 4);
+                CHECK(vt->EnumAddress(dpl, nx_code, chunk, sizeof(chunk), NULL) == E_INVALIDARG,
+                      "R1: DPLobby EnumAddress(nx) should return E_INVALIDARG");
+                CHECK(vt->EnumAddressTypes(dpl, nx_code, &kDPSPGUID_TCPIP, NULL, 0) == E_INVALIDARG,
+                      "R1: DPLobby EnumAddressTypes(nx) should return E_INVALIDARG");
+
+                /* Valid executable callbacks still run via AppCall */
+                g_dpl_cb_cnt = 0;
+                CHECK(vt->EnumAddress(dpl, (void *)real_dpl_addr_cb, chunk, sizeof(chunk), NULL) == S_OK && g_dpl_cb_cnt == 1,
+                      "R1: DPLobby EnumAddress(real) cnt=%ld", (long)g_dpl_cb_cnt);
+                g_dpl_cb_cnt = 0;
+                CHECK(vt->EnumAddressTypes(dpl, (void *)real_dpl_type_cb, &kDPSPGUID_TCPIP, NULL, 0) == S_OK && g_dpl_cb_cnt == 1,
+                      "R1: DPLobby EnumAddressTypes(real) cnt=%ld", (long)g_dpl_cb_cnt);
+                vt->Release(dpl);
+            }
+        }
     }
 
     /* 3. LT-C1-03: dpwsockx!SPInit with NX SetSPData vs executable SetSPData */
