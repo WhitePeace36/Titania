@@ -37,6 +37,7 @@
 #include "midi_synth.h"
 
 extern bool tt_process_in_exit_process(void);
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -698,13 +699,9 @@ static bool write_wstr_safe(WCHAR *dst, size_t cap, const std::u16string &src, b
 
 static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
-extern "C" {
-WINAPI uint64_t tt_qpc_fast_100ns(void);
-}
-
 static REFERENCE_TIME monotonic_reftime()
 {
-    return (REFERENCE_TIME)tt_qpc_fast_100ns();
+    return (REFERENCE_TIME)tt_monotonic_100ns();
 }
 
 static int64_t mul_div_i64(int64_t val, int64_t num, int64_t den)
@@ -1219,6 +1216,7 @@ struct IDirectMusicSynthSink_ : DMUnknown {
 /* Base template for concrete COM objects (NO virtual destructor!) */
 template <class Derived, class PrimaryIface>
 class DMComBase : public PrimaryIface {
+protected:
     std::atomic<uint32_t> refs_{ 1 };
 public:
     ULONG WINAPI AddRef() override
@@ -5184,6 +5182,8 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
     HANDLE player_thr_ = nullptr;
     bool player_spawning_ = false;
     bool player_stop_ = false;
+    uint64_t player_gen_ = 0;
+    std::atomic<uint32_t> life_refs_{ 1 };
     DWORD prepare_ms_ = 1000;
     DWORD bumper_ms_ = 50;
     float master_tempo_ = 1.0f;
@@ -5218,13 +5218,40 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
     }
 
+    struct PlayerStart { DirectMusicPerformanceObj *self; uint64_t gen; };
+
+    void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
+    void drop_life_ref()
+    {
+        if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            delete this;
+    }
+
+    static bool is_parked_play(const ActivePlay &p)
+    {
+        return !p.finite_auto_end && p.repeats_left == 0 &&
+               p.next_ev >= p.events.size() && p.cur_mt >= (double)p.length;
+    }
+
+    bool all_plays_parked() const
+    {
+        for (const auto &p : active_plays_)
+            if (!is_parked_play(p)) return false;
+        return true;
+    }
+
     static DWORD WINAPI player_thread_entry(void *arg)
     {
-        static_cast<DirectMusicPerformanceObj *>(arg)->player_loop();
+        auto *ps = static_cast<PlayerStart *>(arg);
+        DirectMusicPerformanceObj *self = ps->self;
+        uint64_t gen = ps->gen;
+        delete ps;
+        self->player_loop(gen);
+        self->drop_life_ref();
         return 0;
     }
 
-    void player_loop()
+    void player_loop(uint64_t my_gen)
     {
         using OpenFn = UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD);
         using ShortFn = UINT (WINAPI *)(HANDLE, DWORD);
@@ -5251,10 +5278,11 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
 
             {
                 tt::ScopedLock l(mtx_);
-                while (!player_stop_ && active_plays_.empty() && pending_msgs_.empty()) {
+                auto should_stop = [&]() { return player_stop_ || player_gen_ != my_gen; };
+                while (!should_stop() && pending_msgs_.empty() && all_plays_parked()) {
                     pthread_cond_wait(&player_cv_, &mtx_);
                 }
-                if (player_stop_) break;
+                if (should_stop()) break;
 
                 if (!pending_msgs_.empty()) {
                     batch.insert(batch.end(), pending_msgs_.begin(), pending_msgs_.end());
@@ -5280,8 +5308,14 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                 want_vol = v16 | (v16 << 16);
 
                 uint64_t min_wait_ns = 12000000ull; /* 12 ms ceiling */
+                bool any_advancing = false;
                 for (auto it = active_plays_.begin(); it != active_plays_.end(); ) {
                     ActivePlay &p = *it;
+                    if (is_parked_play(p)) {
+                        p.last_ns = now;
+                        ++it;
+                        continue;
+                    }
                     uint64_t dt = now > p.last_ns ? (now - p.last_ns) : 0;
                     p.last_ns = now;
                     p.cur_mt += (double)dt * ticks_per_ns;
@@ -5337,19 +5371,22 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                         it = active_plays_.erase(it);
                     } else {
                         p.state.get()->set_seek((MUSIC_TIME_)p.cur_mt);
-                        MUSIC_TIME_ pass_end = (p.repeats_left > 0 && p.loop_end > p.loop_start) ? p.loop_end : p.length;
-                        double next_mt = (double)pass_end;
-                        if (p.next_ev < p.events.size() && (double)p.events[p.next_ev].mt < next_mt)
-                            next_mt = (double)p.events[p.next_ev].mt;
-                        double rem = next_mt - p.cur_mt;
-                        if (rem > 0.0 && ticks_per_ns > 0.0) {
-                            uint64_t rem_ns = (uint64_t)(rem / ticks_per_ns);
-                            if (rem_ns < min_wait_ns) min_wait_ns = rem_ns;
+                        if (!is_parked_play(p)) {
+                            any_advancing = true;
+                            MUSIC_TIME_ pass_end = (p.repeats_left > 0 && p.loop_end > p.loop_start) ? p.loop_end : p.length;
+                            double next_mt = (double)pass_end;
+                            if (p.next_ev < p.events.size() && (double)p.events[p.next_ev].mt < next_mt)
+                                next_mt = (double)p.events[p.next_ev].mt;
+                            double rem = next_mt - p.cur_mt;
+                            if (rem > 0.0 && ticks_per_ns > 0.0) {
+                                uint64_t rem_ns = (uint64_t)(rem / ticks_per_ns);
+                                if (rem_ns < min_wait_ns) min_wait_ns = rem_ns;
+                            }
                         }
                         ++it;
                     }
                 }
-                sleep_ns = active_plays_.empty() ? 0 : std::max<uint64_t>(min_wait_ns, 2000000ull);
+                sleep_ns = any_advancing ? std::max<uint64_t>(min_wait_ns, 2000000ull) : 0;
             }
 
             if (want_open && !hmo && mopen) {
@@ -5374,7 +5411,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                 ts.tv_sec += (time_t)(nsec / 1000000000ull);
                 ts.tv_nsec = (long)(nsec % 1000000000ull);
                 tt::ScopedLock l(mtx_);
-                if (!player_stop_ && !active_plays_.empty() && pending_msgs_.empty())
+                if (!player_stop_ && player_gen_ == my_gen && !all_plays_parked() && pending_msgs_.empty())
                     pthread_cond_clockwait(&player_cv_, &mtx_, CLOCK_MONOTONIC, &ts);
             }
         }
@@ -5422,7 +5459,8 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
                 uint8_t vel = ev.b2 & 0x7Fu;
                 uint16_t nk = (uint16_t)(((uint16_t)ch << 8) | key);
                 play.events.push_back({ ev.mt, (uint32_t)(0x90u | ch | ((uint32_t)key << 8) | ((uint32_t)vel << 16)), 1, nk });
-                MUSIC_TIME_ off_mt = ev.mt + (ev.dur > 0 ? ev.dur : 1);
+                int64_t raw_off = (int64_t)ev.mt + (int64_t)(ev.dur > 0 ? ev.dur : 1);
+                MUSIC_TIME_ off_mt = (MUSIC_TIME_)std::min<int64_t>(raw_off, INT32_MAX);
                 play.events.push_back({ off_mt, (uint32_t)(0x80u | ch | ((uint32_t)key << 8)), 2, nk });
             } else if (ev.status >= 0x80u && ev.status < 0xF0u) {
                 uint32_t m = (uint32_t)((ev.status & 0xF0u) | ch) | ((uint32_t)(ev.b1 & 0x7Fu) << 8) | ((uint32_t)(ev.b2 & 0x7Fu) << 16);
@@ -5436,25 +5474,40 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         st->set_seek(sp);
 
         bool need_spawn = false;
+        uint64_t spawn_gen = 0;
         {
             tt::ScopedLock l(mtx_);
             if (!inited_ || st->is_finished()) return;
             active_plays_.push_back(std::move(play));
             if (!player_thr_ && !player_spawning_ && !player_stop_) {
                 player_spawning_ = true;
+                spawn_gen = player_gen_;
+                add_life_ref();
                 need_spawn = true;
             }
             pthread_cond_signal(&player_cv_);
         }
         if (need_spawn) {
-            using CreateThrFn = HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-            auto ct = (CreateThrFn)tt_builtin_lookup("kernel32", "CreateThread");
-            HANDLE h = ct ? ct(nullptr, 0, player_thread_entry, this, 0, nullptr) : nullptr;
+            auto *ps = new (std::nothrow) PlayerStart{ this, spawn_gen };
+            DWORD err = 0;
+            HANDLE h = ps ? tt_thread_create_native((void *)player_thread_entry, ps, &err) : nullptr;
+            if (!h) {
+                delete ps;
+                drop_life_ref();
+            }
+            HANDLE stale = nullptr;
             {
                 tt::ScopedLock l(mtx_);
-                if (h) player_thr_ = h;
+                if (h) {
+                    if (!player_stop_ && player_gen_ == spawn_gen) player_thr_ = h;
+                    else stale = h;
+                }
                 player_spawning_ = false;
                 pthread_cond_broadcast(&player_cv_);
+            }
+            if (stale) {
+                using CloseFn = BOOL (WINAPI *)(HANDLE);
+                if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(stale);
             }
         }
     }
@@ -5465,6 +5518,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         {
             tt::ScopedLock l(mtx_);
             player_stop_ = true;
+            player_gen_++;
             pthread_cond_broadcast(&player_cv_);
             while (player_spawning_ && !tt_process_in_exit_process()) pthread_cond_wait(&player_cv_, &mtx_);
             thr = player_thr_;
@@ -5474,7 +5528,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
             if (!tt_process_in_exit_process()) {
                 using WaitFn = DWORD (WINAPI *)(HANDLE, DWORD);
                 if (auto wf = (WaitFn)tt_builtin_lookup("kernel32", "WaitForSingleObject"))
-                    wf(thr, 5000);
+                    wf(thr, 0xFFFFFFFFu /* INFINITE */);
             }
             using CloseFn = BOOL (WINAPI *)(HANDLE);
             if (auto ch = (CloseFn)tt_builtin_lookup("kernel32", "CloseHandle")) ch(thr);
@@ -5531,9 +5585,18 @@ public:
     }
     ~DirectMusicPerformanceObj()
     {
-        release_all_resources(true);
         pthread_cond_destroy(&player_cv_);
         pthread_mutex_destroy(&mtx_);
+    }
+
+    ULONG WINAPI Release() override
+    {
+        uint32_t r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) {
+            release_all_resources(true);
+            drop_life_ref();
+        }
+        return r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override

@@ -21,7 +21,10 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
+#include "util/nosuspend.h"
 #include "util/unwind_lock.h"
+
+extern bool tt_process_in_exit_process(void);
 #include <atomic>
 #include <deque>
 #include <dlfcn.h>
@@ -4815,13 +4818,19 @@ public:
             *pp = nullptr;
             IDirectSound_ *ds = nullptr;
             {
-                tt::ScopedLock l(r_->dev_lock_);
-                ds = r_->ds_;
-                if (ds) __atomic_add_fetch(&r_->ds_inflight_, 1, __ATOMIC_ACQ_REL);
+                tt::NoSuspend ns;
+                {
+                    tt::ScopedLock l(r_->dev_lock_);
+                    ds = r_->ds_;
+                    if (ds) r_->ds_inflight_++;
+                }
+                if (!ds) return VFW_E_NOT_CONNECTED;
+                ds->AddRef();
+                {
+                    tt::ScopedLock l(r_->dev_lock_);
+                    if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
+                }
             }
-            if (!ds) return VFW_E_NOT_CONNECTED;
-            ds->AddRef();
-            __atomic_sub_fetch(&r_->ds_inflight_, 1, __ATOMIC_RELEASE);
             *pp = ds;
             return S_OK;
         }
@@ -4837,13 +4846,19 @@ public:
             *pp = nullptr;
             IDirectSoundBuffer_ *buf = nullptr;
             {
-                tt::ScopedLock l(r_->dev_lock_);
-                buf = r_->buf_;
-                if (buf) __atomic_add_fetch(&r_->ds_inflight_, 1, __ATOMIC_ACQ_REL);
+                tt::NoSuspend ns;
+                {
+                    tt::ScopedLock l(r_->dev_lock_);
+                    buf = r_->buf_;
+                    if (buf) r_->ds_inflight_++;
+                }
+                if (!buf) return VFW_E_NOT_CONNECTED;
+                buf->AddRef();
+                {
+                    tt::ScopedLock l(r_->dev_lock_);
+                    if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
+                }
             }
-            if (!buf) return VFW_E_NOT_CONNECTED;
-            buf->AddRef();
-            __atomic_sub_fetch(&r_->ds_inflight_, 1, __ATOMIC_RELEASE);
             *pp = buf;
             return S_OK;
         }
@@ -5045,6 +5060,7 @@ public:
     WAVEFORMATEX_DS wf_ = {};
     LONG volume_ = 0, balance_ = 0;
     pthread_mutex_t dev_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t ds_inflight_cv_ = PTHREAD_COND_INITIALIZER;
     bool playing_ = false;
     REFERENCE_TIME audio_queued_100ns_ = 0;
     REFERENCE_TIME audio_end_stream_ = 0;
@@ -5066,7 +5082,7 @@ public:
     UINT wave_id_ = WAVE_MAPPER_;
     const WCHAR *device_property() const { return dsound_ ? DSW("DSGuid") : DSW("WaveOutId"); }
     AudioRenderer(const GUID &clsid, bool ds) : Renderer(clsid, DSW("Audio Input pin (rendered)")), dsound_(ds) {}
-    ~AudioRenderer() { close(); if (sys_clk_) { sys_clk_->Release(); sys_clk_ = nullptr; } pthread_mutex_destroy(&dev_lock_); }
+    ~AudioRenderer() { close(); if (sys_clk_) { sys_clk_->Release(); sys_clk_ = nullptr; } pthread_cond_destroy(&ds_inflight_cv_); pthread_mutex_destroy(&dev_lock_); }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IBasicAudio) { AddRef(); *out = static_cast<IBasicAudio_ *>(&ba_); return S_OK; }
@@ -5148,9 +5164,10 @@ public:
             if (buf_) { buf_->Stop(); old_buf = buf_; buf_ = nullptr; }
             old_ds = ds_; ds_ = nullptr;
             if (wo_) { mm_.waveOutReset(wo_); reclaim(true); mm_.waveOutClose(wo_); wo_ = nullptr; }
-        }
-        if (old_buf || old_ds) {
-            while (__atomic_load_n(&ds_inflight_, __ATOMIC_ACQUIRE) > 0) sched_yield();
+            if (old_buf || old_ds) {
+                while (ds_inflight_ > 0 && !tt_process_in_exit_process())
+                    pthread_cond_wait(&ds_inflight_cv_, &dev_lock_);
+            }
         }
         if (old_buf) old_buf->Release();
         if (old_ds) old_ds->Release();

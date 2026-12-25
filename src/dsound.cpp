@@ -55,6 +55,8 @@
 #include "util/guid.h"
 #include <sched.h>
 #include <new>
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+
 namespace tt_ds {
 namespace {
 thread_local Device *t_mixer_dev;   /* this thread's device if it is a mixer thread (application effects run on it) */
@@ -79,7 +81,8 @@ const K32 &k32()
 HANDLE new_event() { return k32().CreateEventW(nullptr, FALSE, FALSE, nullptr); }
 HANDLE start_thread(DWORD (WINAPI *fn)(void *), void *arg)
 {
-    HANDLE h = k32().CreateThread(nullptr, 0, fn, arg, 0, nullptr);
+    DWORD err = 0;
+    HANDLE h = tt_thread_create_native((void *)fn, arg, &err);
     if (h) k32().SetThreadPriority(h, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
     return h;
 }

@@ -24,9 +24,12 @@
 #include "titania.h"
 #include "com.h"
 #include "util/dib.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/guest_raise.h"
 #include "winmm_int.h"
+
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -322,7 +325,7 @@ struct VideoSurface {
     RECT src_rc = {}, dest_rc = {};
     bool is_child = false;
     bool has_frame = false;
-    std::vector<uint8_t> bgra;
+    tt::TryBuf bgra;
     ~VideoSurface() { pthread_mutex_destroy(&mu); }
 };
 
@@ -347,14 +350,14 @@ void draw_video_to_dc(HDC hdc, HWND hwnd, const std::shared_ptr<VideoSurface> &s
     int fw = 0, fh = 0;
     RECT src{}, dst{};
     bool child = false;
-    std::vector<uint8_t> pix;
+    tt::TryBuf pix;
     {
         tt::ScopedLock l(surf->mu);
-        if (!surf->has_frame || surf->w <= 0 || surf->h <= 0 || surf->bgra.empty()) return;
+        if (!surf->has_frame || surf->w <= 0 || surf->h <= 0 || surf->bgra.size() == 0) return;
         fw = surf->w; fh = surf->h;
         src = surf->src_rc; dst = surf->dest_rc;
         child = surf->is_child;
-        pix = surf->bgra;
+        if (!pix.append(surf->bgra.data(), surf->bgra.size())) return;
     }
     RECT cl{};
     if (auto gcr = (BOOL (WINAPI *)(HWND, RECT *))tt_builtin_lookup("user32", "GetClientRect"))
@@ -463,10 +466,13 @@ struct VideoDec {
     int sws_w = 0, sws_h = 0, sws_fmt = -1;
     bool raw_avi = false, eof = false, has_frame = false;
     double cur_ms = -1e9;
+    uint8_t *scratch = nullptr;
+    size_t scratch_sz = 0;
     std::shared_ptr<VideoSurface> surf;
 
     ~VideoDec()
     {
+        free(scratch);
         if (sws) av.sws_freeContext(sws);
         if (cc) av.avcodec_free_context(&cc);
         if (fr) av.av_frame_free(&fr);
@@ -502,12 +508,16 @@ struct VideoDec {
         pkt = av.av_packet_alloc();
         fr = av.av_frame_alloc();
         if (!pkt || !fr) return false;
+        scratch = (uint8_t *)calloc(1, (size_t)frame_bytes);
+        if (!scratch) return false;
+        scratch_sz = (size_t)frame_bytes;
         {
             tt::ScopedLock l(surf->mu);
             surf->w = w; surf->h = h;
             surf->src_rc = { 0, 0, w, h };
             surf->dest_rc = { 0, 0, w, h };
-            surf->bgra.assign((size_t)frame_bytes, 0);
+            surf->bgra.drop_front(surf->bgra.size());
+            if (!surf->bgra.append(scratch, (size_t)frame_bytes)) return false;
         }
         decode_at(0.0);
         return true;
@@ -526,12 +536,18 @@ struct VideoDec {
             sws_w = f->width; sws_h = f->height; sws_fmt = f->format;
         }
         if (!sws) return;
-        std::vector<uint8_t> tmp((size_t)frame_bytes);
-        uint8_t *dst[4] = { tmp.data(), nullptr, nullptr, nullptr };
+        if ((size_t)frame_bytes > scratch_sz) {
+            uint8_t *q = (uint8_t *)realloc(scratch, (size_t)frame_bytes);
+            if (!q) return;
+            scratch = q;
+            scratch_sz = (size_t)frame_bytes;
+        }
+        uint8_t *dst[4] = { scratch, nullptr, nullptr, nullptr };
         int dlines[4] = { (int)stride, 0, 0, 0 };
         av.sws_scale(sws, f->data, f->linesize, 0, f->height, dst, dlines);
         tt::ScopedLock l(surf->mu);
-        surf->bgra.swap(tmp);
+        surf->bgra.drop_front(surf->bgra.size());
+        if (!surf->bgra.append(scratch, (size_t)frame_bytes)) return;
         surf->has_frame = true;
     }
 
@@ -1122,8 +1138,8 @@ MCIERROR start_player(Device *d)
     d->started_at = tt_monotonic_100ns();
     d->play_gen++;
     pthread_cond_broadcast(&d->cv);
-    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
-    d->thread = tt_thread_create_internal(0, player, d, 0, nullptr, &err);
+    DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
+    d->thread = tt_thread_create_native((void *)player, d, &err);
     if (!d->thread) {
         d->running = false;
         if (d->pcm()) { ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(d->out); K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(d->out_event); }

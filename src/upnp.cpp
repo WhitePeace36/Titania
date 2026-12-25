@@ -16,6 +16,9 @@
 #include <unordered_map>
 #include <vector>
 
+extern bool tt_process_in_exit_process(void);
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+
 #define CLASS_E_CLASSNOTAVAILABLE_ ((HRESULT)0x80040111)
 
 /* Non-anonymous namespace: IUPnPDeviceFinderCallback is called on guest COM objects (no GCC IPA devirtualization). */
@@ -425,7 +428,7 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
         static wait_t wfso = (wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
         static close_h_t ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
         DWORD self = cur_tid();
-        if (wfso && (wt == 0 || wt != self))
+        if (wfso && (wt == 0 || wt != self) && !tt_process_in_exit_process())
             wfso(th, 0xFFFFFFFFu /* INFINITE */);
         if (ch) ch(th);
     }
@@ -538,12 +541,10 @@ public:
             job->started = true;
             job->addref();
         }
-        using create_thr_t = HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        using resume_thr_t = DWORD (WINAPI *)(HANDLE);
-        static create_thr_t ct = (create_thr_t)tt_builtin_lookup("kernel32", "CreateThread");
-        static resume_thr_t rt = (resume_thr_t)tt_builtin_lookup("kernel32", "ResumeThread");
-        DWORD tid = 0;
-        HANDLE t = ct ? ct(nullptr, 0, async_find_worker, job, 0x4u /* CREATE_SUSPENDED */, &tid) : nullptr;
+        using get_tid_t = DWORD (WINAPI *)(HANDLE);
+        static get_tid_t gtid = (get_tid_t)tt_builtin_lookup("kernel32", "GetThreadId");
+        DWORD err = 0;
+        HANDLE t = tt_thread_create_native((void *)async_find_worker, job, &err);
         if (!t) {
             {
                 tt::ScopedLock l(mu_);
@@ -553,10 +554,11 @@ public:
             job->release();
             return E_OUTOFMEMORY;
         }
+        DWORD tid = gtid ? gtid(t) : 0;
         bool keep = false;
         {
             tt::ScopedLock l(mu_);
-            job->worker_tid.store(tid, std::memory_order_release);
+            if (tid) job->worker_tid.store(tid, std::memory_order_release);
             auto it = jobs_.find(lFindData);
             if (it != jobs_.end() && it->second == job && !job->cancelled.load(std::memory_order_acquire)) {
                 job->thread_handle = t;
@@ -564,7 +566,6 @@ public:
             } else {
                 job->cancelled.store(true, std::memory_order_release);
             }
-            if (rt) rt(t);
         }
         if (!keep) drain_job_off_lock(tid, t);
         return S_OK;

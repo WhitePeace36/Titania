@@ -30,6 +30,7 @@
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -2797,7 +2798,17 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
                 if (a.due <= now) {
                     fire.push_back({ a.h, a.periodic });
                     if (a.periodic) {
-                        a.due = sat_add(now, a.period);
+                        if (a.period > 0) {
+                            uint64_t behind = (uint64_t)now - (uint64_t)a.due;
+                            uint64_t p = (uint64_t)a.period;
+                            uint64_t q = behind / p;
+                            if (q < (uint64_t)INT64_MAX / p)
+                                a.due = sat_add(a.due, (LONGLONG)((q + 1) * p));
+                            else
+                                a.due = sat_add(now, a.period);
+                        } else {
+                            a.due = INT64_MAX;
+                        }
                         if (a.due < earliest) earliest = a.due;
                         i++;
                     } else {
@@ -4829,28 +4840,46 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
             *pc = (DWORD)w_->sinks_.size();
             return S_OK;
         }
+        static void sink_reader_undo(void *p)
+        {
+            Writer *w = (Writer *)p;
+            if (!w) return;
+            std::vector<tt::IUnknown *> drain;
+            {
+                tt::ScopedLock l(w->core_.lock);
+                if (w->sink_readers_ && --w->sink_readers_ == 0 && !tt_unwind_ending)
+                    drain.swap(w->sink_retired_);
+            }
+            for (tt::IUnknown *r : drain) if (r) tt::com_release_safe(r);
+        }
         HRESULT WINAPI GetSink(DWORD idx, tt::IUnknown **pp) override
         {
             if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
             *pp = nullptr;
             tt::IUnknown *s = nullptr;
+            tt::UnwindUndo reader_guard((void *)nullptr, sink_reader_undo, true);
             {
                 tt::ScopedLock l(w_->core_.lock);
                 if (idx >= w_->sinks_.size()) return E_INVALIDARG;
                 s = w_->sinks_[idx];
                 w_->sink_readers_++;
+                reader_guard.held(w_);
             }
-            if (s) s->AddRef();
+            if (s) tt::com_addref_safe(s);
             std::vector<tt::IUnknown *> drain;
-            { tt::ScopedLock l(w_->core_.lock); if (!--w_->sink_readers_) drain.swap(w_->sink_retired_); }
-            for (tt::IUnknown *r : drain) r->Release();
+            {
+                tt::ScopedLock l(w_->core_.lock);
+                reader_guard.end();
+                if (!--w_->sink_readers_) drain.swap(w_->sink_retired_);
+            }
+            for (tt::IUnknown *r : drain) if (r) tt::com_release_safe(r);
             *pp = s;
             return S_OK;
         }
         HRESULT WINAPI AddSink(tt::IUnknown *s) override
         {
-            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_INVALIDARG;
-            s->AddRef();
+            if (!s || !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
+            { tt::AppCall app; s->AddRef(); }
             tt::ScopedLock l(w_->core_.lock);
             w_->sinks_.push_back(s);
             return S_OK;
@@ -4868,7 +4897,7 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
                 if (removed && w_->sink_readers_) { w_->sink_retired_.push_back(removed); retired = true; }
             }
             if (!removed) return E_INVALIDARG;
-            if (!retired) removed->Release();
+            if (!retired) tt::com_release_safe(removed);
             return S_OK;
         }
         HRESULT WINAPI WriteStreamSample(WORD snum, QWORD ts, DWORD, QWORD, DWORD flags, INSSBuffer_ *s) override
@@ -5255,17 +5284,25 @@ public:
     HRESULT WINAPI EndWriting() override
     {
         std::vector<tt::IUnknown *> sink_snap;
+        tt::UnwindUndo reader_guard((void *)nullptr, Advanced::sink_reader_undo, true);
         {
             tt::ScopedLock l(core_.lock);
             if (!writing_) return NS_E_INVALID_REQUEST;
             writing_ = false;
             sink_snap = sinks_;
-            if (!sink_snap.empty()) sink_readers_++;
+            if (!sink_snap.empty()) {
+                sink_readers_++;
+                reader_guard.held(this);
+            }
         }
         if (!sink_snap.empty()) {
-            for (tt::IUnknown *s : sink_snap) if (s) { tt::AppCall app; s->AddRef(); }
+            for (tt::IUnknown *s : sink_snap) if (s) tt::com_addref_safe(s);
             std::vector<tt::IUnknown *> drain;
-            { tt::ScopedLock l(core_.lock); if (!--sink_readers_) drain.swap(sink_retired_); }
+            {
+                tt::ScopedLock l(core_.lock);
+                reader_guard.end();
+                if (!--sink_readers_) drain.swap(sink_retired_);
+            }
             for (tt::IUnknown *r : drain) if (r) tt::com_release_safe(r);
         }
         bool io_err = false;

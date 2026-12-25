@@ -12309,3 +12309,16 @@ src/kernelbase_appmodel_ext.cpp      ^test_h8_w2b_rpc_sec_1440\b
 src/orpc.cpp                         ^test_h8_w2b_rpc_sec_1440\b
 src/security_access.cpp              ^test_h8_w2b_rpc_sec_1440\b
 tests/test_h8_w2b_rpc_sec_1440.c     ^test_h8_w2b_rpc_sec_1440\b
+# test_h8_w1d_media_teardown_1440: H8-C-3, H8E-6, H8-C-4, H8P-13, H8P-14, H8E-4, H8P-18, H8-C-9, H8-C-6
+src/dmusic.cpp                       ^test_h8_w1d_media_teardown_1440\b
+src/dsound.cpp                       ^test_h8_w1d_media_teardown_1440\b
+src/dsound_capture.cpp               ^test_h8_w1d_media_teardown_1440\b
+src/dstorage.cpp                     ^test_h8_w1d_media_teardown_1440\b
+src/upnp.cpp                         ^test_h8_w1d_media_teardown_1440\b
+src/winmm_mci.cpp                    ^test_h8_w1d_media_teardown_1440\b
+src/winmm_midi.cpp                   ^test_h8_w1d_media_teardown_1440\b
+src/winmm_wave.cpp                   ^test_h8_w1d_media_teardown_1440\b
+src/wmvcore.cpp                      ^test_h8_w1d_media_teardown_1440\b
+src/ntdll_trace_ext.cpp              ^test_h8_w1d_media_teardown_1440\b
+src/dshow_render.cpp                 ^test_h8_w1d_media_teardown_1440\b
+tests/test_h8_w1d_media_teardown_1440.c ^test_h8_w1d_media_teardown_1440\b

@@ -30,6 +30,8 @@
 #include <unordered_map>
 #include <vector>
 
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+
 int tt_ds_result_pause_ms;   /* test hook: TitaniaRegionTest op 65 */
 
 using UINT8  = uint8_t;
@@ -1901,8 +1903,8 @@ public:
 
     bool start_worker()
     {
-        if (!k32().CreateThread) return false;
-        HANDLE th = k32().CreateThread(nullptr, 0, worker_entry, this, 0, nullptr);
+        DWORD err = 0;
+        HANDLE th = tt_thread_create_native((void *)worker_entry, this, &err);
         if (!th) return false;
         tt::ScopedLock l(lock_);
         worker_thread_ = th;

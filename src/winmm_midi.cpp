@@ -40,6 +40,8 @@
 #include "mmcss.h"
 #include "winmm_int.h"
 #include "midi_synth.h"
+
+HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <algorithm>
 #include <alsa/asoundlib.h>
 #include <atomic>
@@ -583,8 +585,8 @@ MMRESULT synth_acquire()
         g.quit = false; g.ready = false; g.idle = false;
         HANDLE ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         { tt::ScopedLock gl(g.lock); g.event = ev; }
-        DWORD err;   /* (not CreateThread: under g.life no hook of the program on ntdll!NtCreateThreadEx may run) */
-        g.thread = ev ? tt_thread_create_internal(0, render_thread, nullptr, 0, nullptr, &err) : nullptr;
+        DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
+        g.thread = ev ? tt_thread_create_native((void *)render_thread, nullptr, &err) : nullptr;
         if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; }
     }
     while (!g.ready) pthread_cond_wait(&g.cv, &g.life);
@@ -1136,7 +1138,9 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
         }
         s->out = o;
         o->strm = s;
-        s->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, player, s, 0, &s->tid);
+        DWORD err = 0;
+        s->thread = tt_thread_create_native((void *)player, s, &err);
+        if (s->thread) s->tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(s->thread);
         if (!s->thread) {
             delete s;
             if (o->alsa_enc) alsa.p_snd_midi_event_free(o->alsa_enc);
@@ -1850,8 +1854,9 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
         }
         /* every message with its status byte as MIM_DATA has it (learn.microsoft.com: running status is disabled); ALSA leaves out one that repeats */
         alsa.p_snd_midi_event_no_status(m->alsa_dec, 1);
-        m->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
-            nullptr, 0, alsa_in_thread, m, 0, &m->tid);
+        DWORD err = 0;
+        m->thread = tt_thread_create_native((void *)alsa_in_thread, m, &err);
+        if (m->thread) m->tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(m->thread);
         if (!m->thread) {
             close(m->wake_pipe[0]); close(m->wake_pipe[1]);
             alsa.p_snd_midi_event_free(m->alsa_dec);
