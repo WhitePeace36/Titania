@@ -6,8 +6,10 @@
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/disp_result.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 
 #include <cstring>
 #include <ctime>
@@ -3683,11 +3685,13 @@ public:
         HRESULT got = h->host_get_client_site(IID_IDocHostUIHandler_loc, reinterpret_cast<void **>(&uih));
         h->host_release_inner();
         if (got < 0 || !uih) return S_OK;
+        tt::UnwindUndo uih_u(uih, [](void *x) { tt::com_release_safe(static_cast<IDocHostUIHandler_loc *>(x)); });
         HRESULT hr = E_FAIL;
-        if (tt_probe_com_iface(uih, 16, true)) {
+        if (tt_probe_com_slots(uih, {15})) {
             tt::AppCall app; hr = uih->GetExternal(p);
         }
-        if (tt_probe_com_iface(uih, 3, true)) { tt::AppCall app; uih->Release(); }
+        uih_u.end();
+        tt::com_release_safe(uih);
         if (hr == E_NOINTERFACE) { *p = nullptr; return S_OK; }
         return hr;
     }

@@ -10,7 +10,9 @@
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/locked_copy.h"
+#include "util/unwind_undo.h"
 
 #include <cstring>
 #include <new>
@@ -585,7 +587,7 @@ static inline void safe_guest_release_dc(tt::IUnknown *u)
 
 static std::shared_ptr<tt::IUnknown> wrap_guest_unk(tt::IUnknown *u)
 {
-    if (!u || !tt_probe_com_iface(u)) return {};
+    if (!u || !tt_probe_com_slots(u, {})) return {};
     { tt::AppCall app; u->AddRef(); }
     return std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p) {
         safe_guest_release_dc(p);
@@ -803,22 +805,30 @@ public:
         {
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
             *out = nullptr;
-            if (!src || !tt_probe_com_iface(src)) return E_INVALIDARG;
+            if (!src || !tt_probe_com_slots(src, {})) return E_INVALIDARG;
             HostInnerPin pin(e_->host_);
             IHTMLDOMNode_dc *dn = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = static_cast<tt::IUnknown *>(src)->QueryInterface(IID_IHTMLDOMNode_dc, reinterpret_cast<void **>(&dn)); }
             if (hr < 0 || !dn) return E_INVALIDARG;
+            tt::UnwindUndo dn_u(dn, [](void *p) { safe_guest_release_dc(static_cast<tt::IUnknown *>(p)); });
             void *cloned = nullptr;
-            if (tt_probe_com_iface(dn, 16, true)) {
+            if (tt_probe_com_slots(dn, {15})) {
                 tt::AppCall app; hr = dn->cloneNode(fDeep, &cloned);
             } else {
                 hr = E_INVALIDARG;
             }
+            dn_u.end();
             safe_guest_release_dc(dn);
             if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
-            if (!tt_probe_com_iface(cloned, 3, true)) return E_FAIL;
+            tt::UnwindUndo cl_u(cloned, [](void *p) { safe_guest_release_dc(static_cast<tt::IUnknown *>(p)); });
+            if (!tt_probe_com_slots(cloned, {})) {
+                cl_u.end();
+                safe_guest_release_dc(static_cast<tt::IUnknown *>(cloned));
+                return E_FAIL;
+            }
             { tt::AppCall app; hr = static_cast<tt::IUnknown *>(cloned)->QueryInterface(IID_IHTMLDOMNode3_dc, out); }
+            cl_u.end();
             safe_guest_release_dc(static_cast<tt::IUnknown *>(cloned));
             return hr;
         }
@@ -1721,7 +1731,8 @@ public:
 
                 IObjectSafety_dc *os = nullptr;
                 { tt::AppCall app; if (cs.pUnk->QueryInterface(IID_IObjectSafety_dc, reinterpret_cast<void **>(&os)) < 0) os = nullptr; }
-                if (os && tt_probe_com_iface(os, 5, true)) {
+                tt::UnwindUndo os_u(os, [](void *p) { if (p) safe_guest_release_dc(static_cast<tt::IUnknown *>(p)); });
+                if (os && tt_probe_com_slots(os, {3, 4})) {
                     DWORD sup = 0, ena = 0;
                     HRESULT hr = E_FAIL;
                     { tt::AppCall app; hr = os->GetInterfaceSafetyOptions(IID_IDispatchEx_dc, &sup, &ena); }
@@ -1736,6 +1747,7 @@ public:
                     }
                     if (hr >= 0) policy = 0; /* URLPOLICY_ALLOW */
                 }
+                os_u.end();
                 safe_guest_release_dc(os);
             }
             if (ppPolicy && pcbPolicy) {

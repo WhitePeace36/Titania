@@ -32,6 +32,9 @@
 #include "util/guest_probe.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/unwind_undo.h"
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 extern bool tt_process_only_exiter(void);
@@ -342,6 +345,13 @@ inline std::shared_ptr<T> make_com_ref(T *p, bool addref = true)
 inline bool probe_com_obj(const void *p, size_t min_slots = 3)
 {
     return tt_probe_com_iface(p, min_slots, true);
+}
+
+static inline void free_excepinfo_m(EXCEPINFO &ei)
+{
+    if (ei.bstrSource) { tt_SysFreeString(ei.bstrSource); ei.bstrSource = nullptr; }
+    if (ei.bstrDescription) { tt_SysFreeString(ei.bstrDescription); ei.bstrDescription = nullptr; }
+    if (ei.bstrHelpFile) { tt_SysFreeString(ei.bstrHelpFile); ei.bstrHelpFile = nullptr; }
 }
 
 inline bool extract_variant_bstr(const VARIANT &v, BSTR *out)
@@ -1875,7 +1885,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI Save(IStream_m *pStm, BOOL fClearDirty) override
         {
-            if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
+            if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
             tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
             std::string utf8 = tt_mshtml::tt_mshtml_encode_html(o_->serialize_html());
             ULONG written = 0;
@@ -2002,60 +2012,79 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 IInternetSession_m *sess = nullptr;
                 IUri_m *uri = nullptr;
                 if (get_sess && create_uri &&
-                    ok_hr(get_sess(0, &sess, 0)) && sess &&
-                    ok_hr(create_uri(reinterpret_cast<const WCHAR *>(new_url.c_str()), 0, 0, &uri)) && uri) {
-                    IInternetProtocol_m *proto = nullptr;
-                    HRESULT bhr = E_FAIL;
-                    { tt::AppCall app; bhr = sess->CreateBinding(pibc, reinterpret_cast<const WCHAR *>(new_url.c_str()), nullptr, nullptr, &proto, 0); }
-                    if (ok_hr(bhr) && proto && probe_com_obj(proto, 13)) {
-                        IInternetProtocolEx_m *pex = nullptr;
-                        HRESULT qhr = E_NOINTERFACE;
-                        { tt::AppCall app; qhr = proto->QueryInterface(IID_IInternetProtocolEx_m, reinterpret_cast<void **>(&pex)); }
-                        if (ok_hr(qhr) && pex && probe_com_obj(pex, 14)) {
-                            auto *sink = new (std::nothrow) MonProtSink(pex);
-                            if (sink) {
-                                HRESULT shr = E_FAIL;
-                                { tt::AppCall app; shr = pex->StartEx(uri, sink, &sink->bi_, 0, 0); }
-                                if (shr == (HRESULT)0x8000000Au /* E_PENDING */) {
-                                    struct timespec dl{};
-                                    clock_gettime(CLOCK_MONOTONIC, &dl);
-                                    dl.tv_sec += 2;
-                                    for (int spins = 0; spins < 8; spins++) {
-                                        bool do_sw = false, is_done = false;
-                                        PROTOCOLDATA_m pd{};
-                                        pthread_mutex_lock(&sink->mu_);
-                                        while (!sink->has_switch_ && !sink->done_) {
-                                            int wr = pthread_cond_clockwait(&sink->cv_, &sink->mu_, CLOCK_MONOTONIC, &dl);
-                                            if (wr == EINTR) continue;
-                                            if (wr != 0) break;
+                    ok_hr(get_sess(0, &sess, 0)) && sess) {
+                    tt::UnwindUndo sess_u(sess, [](void *x) { tt::com_release_safe(static_cast<IInternetSession_m *>(x)); });
+                    if (ok_hr(create_uri(reinterpret_cast<const WCHAR *>(new_url.c_str()), 0, 0, &uri)) && uri) {
+                        tt::UnwindUndo uri_u(uri, [](void *x) { tt::com_release_safe(static_cast<IUri_m *>(x)); });
+                        IInternetProtocol_m *proto = nullptr;
+                        HRESULT bhr = E_FAIL;
+                        { tt::AppCall app; bhr = sess->CreateBinding(pibc, reinterpret_cast<const WCHAR *>(new_url.c_str()), nullptr, nullptr, &proto, 0); }
+                        if (ok_hr(bhr) && proto && probe_com_obj(proto, 13)) {
+                            tt::UnwindUndo proto_u(proto, [](void *x) { tt::com_release_safe(static_cast<IInternetProtocol_m *>(x)); });
+                            IInternetProtocolEx_m *pex = nullptr;
+                            HRESULT qhr = E_NOINTERFACE;
+                            { tt::AppCall app; qhr = proto->QueryInterface(IID_IInternetProtocolEx_m, reinterpret_cast<void **>(&pex)); }
+                            if (ok_hr(qhr) && pex && probe_com_obj(pex, 14)) {
+                                tt::UnwindUndo pex_u(pex, [](void *x) { tt::com_release_safe(static_cast<IInternetProtocolEx_m *>(x)); });
+                                auto *sink = new (std::nothrow) MonProtSink(pex);
+                                if (sink) {
+                                    tt::UnwindUndo sink_u(sink, [](void *x) {
+                                        auto *ms = static_cast<MonProtSink *>(x);
+                                        ms->detach_proto();
+                                        ms->Release();
+                                    });
+                                    HRESULT shr = E_FAIL;
+                                    { tt::AppCall app; shr = pex->StartEx(uri, sink, &sink->bi_, 0, 0); }
+                                    if (shr == (HRESULT)0x8000000Au /* E_PENDING */) {
+                                        struct timespec dl{};
+                                        clock_gettime(CLOCK_MONOTONIC, &dl);
+                                        dl.tv_sec += 2;
+                                        for (int spins = 0; spins < 8; spins++) {
+                                            bool do_sw = false, is_done = false;
+                                            PROTOCOLDATA_m pd{};
+                                            pthread_mutex_lock(&sink->mu_);
+                                            while (!sink->has_switch_ && !sink->done_) {
+                                                int wr = pthread_cond_clockwait(&sink->cv_, &sink->mu_, CLOCK_MONOTONIC, &dl);
+                                                if (wr == EINTR) continue;
+                                                if (wr != 0) break;
+                                            }
+                                            if (sink->has_switch_) { do_sw = true; pd = sink->switch_pd_; sink->has_switch_ = false; }
+                                            is_done = sink->done_;
+                                            pthread_mutex_unlock(&sink->mu_);
+                                            if (do_sw) {
+                                                tt::AppCall app;
+                                                pex->Continue(&pd);
+                                            }
+                                            if (is_done || !do_sw) break;
                                         }
-                                        if (sink->has_switch_) { do_sw = true; pd = sink->switch_pd_; sink->has_switch_ = false; }
-                                        is_done = sink->done_;
-                                        pthread_mutex_unlock(&sink->mu_);
-                                        if (do_sw) {
-                                            tt::AppCall app;
-                                            pex->Continue(&pd);
-                                        }
-                                        if (is_done || !do_sw) break;
                                     }
+                                    { tt::AppCall app; pex->Terminate(0); }
+                                    sink->detach_proto();
+                                    pthread_mutex_lock(&sink->mu_);
+                                    if (!sink->body_.empty()) {
+                                        rendered_utf8 = std::move(sink->body_);
+                                        loaded_xmlview = true;
+                                    }
+                                    pthread_mutex_unlock(&sink->mu_);
+                                    sink_u.end();
+                                    sink->Release();
                                 }
-                                { tt::AppCall app; pex->Terminate(0); }
-                                sink->detach_proto();
-                                pthread_mutex_lock(&sink->mu_);
-                                if (!sink->body_.empty()) {
-                                    rendered_utf8 = std::move(sink->body_);
-                                    loaded_xmlview = true;
-                                }
-                                pthread_mutex_unlock(&sink->mu_);
-                                sink->Release();
+                                pex_u.end();
+                                tt::com_release_safe(pex);
+                            } else if (pex) {
+                                tt::com_release_safe(pex);
                             }
-                            { tt::AppCall app; pex->Release(); }
+                            proto_u.end();
+                            tt::com_release_safe(proto);
+                        } else if (proto) {
+                            tt::com_release_safe(proto);
                         }
-                        { tt::AppCall app; proto->Release(); }
+                        uri_u.end();
+                        tt::com_release_safe(uri);
                     }
+                    sess_u.end();
+                    tt::com_release_safe(sess);
                 }
-                if (uri)  { tt::AppCall app; uri->Release(); }
-                if (sess) { tt::AppCall app; sess->Release(); }
             }
             pthread_mutex_lock(&o_->mu_);
             old = std::move(o_->cur_moniker_);
@@ -2507,7 +2536,8 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI LoadHistory(IStream_m *pStream, ttcom::IBindCtx *) override
         {
             tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
-            if (pStream && tt_probe_com_iface(pStream, 5)) {
+            if (pStream) {
+                if (!tt_probe_com_slots(pStream, {3})) return E_INVALIDARG;
                 uint32_t len = 0;
                 ULONG cb = 0;
                 HRESULT hr;
@@ -2531,7 +2561,8 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI SaveHistory(IStream_m *pStream) override
         {
             tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
-            if (pStream && tt_probe_com_iface(pStream, 5)) {
+            if (pStream) {
+                if (!tt_probe_com_slots(pStream, {4})) return E_INVALIDARG;
                 pthread_mutex_lock(&o_->mu_); std::u16string u = o_->url_; pthread_mutex_unlock(&o_->mu_);
                 uint32_t len = (uint32_t)std::min<size_t>(u.size(), 16384);
                 ULONG cb = 0;
@@ -3729,28 +3760,34 @@ public:
 
     void fire_property_changed(DISPID dispid)
     {
-        std::vector<std::shared_ptr<IPropertyNotifySink_m>> snap;
+        auto *snap = new (std::nothrow) std::vector<std::shared_ptr<IPropertyNotifySink_m>>();
+        if (!snap) return;
         pthread_mutex_lock(&mu_);
-        for (const auto &kv : prop_sinks_) snap.push_back(kv.second);
+        for (const auto &kv : prop_sinks_) snap->push_back(kv.second);
         pthread_mutex_unlock(&mu_);
-        for (const auto &s : snap) {
-            if (s) {
+        tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<std::shared_ptr<IPropertyNotifySink_m>> *>(p); });
+        for (const auto &s : *snap) {
+            if (s && tt_probe_com_slots(s.get(), {3})) {
                 tt::AppCall app;
                 s->OnChanged(dispid);
             }
         }
+        snap_u.end();
+        delete snap;
     }
 
     bool fire_doc_cp_event(DISPID dispid, IDispatch *ev_obj)
     {
-        std::vector<DocEventSink> snap;
+        auto *snap = new (std::nothrow) std::vector<DocEventSink>();
+        if (!snap) return false;
         pthread_mutex_lock(&mu_);
-        snap = event_sinks_;
+        *snap = event_sinks_;
         pthread_mutex_unlock(&mu_);
+        tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<DocEventSink> *>(p); });
         static const GUID kGuidNull = {};
         bool cancelled = false;
-        for (const auto &s : snap) {
-            if (!s.sink || !tt_probe_com_iface(s.sink.get(), 7)) continue;
+        for (const auto &s : *snap) {
+            if (!s.sink || !tt_probe_com_slots(s.sink.get(), {6})) continue;
             VARIANT arg{};
             DISPPARAMS dp = {};
             if (s.takes_ev && ev_obj) {
@@ -3767,9 +3804,12 @@ public:
                 tt::AppCall app;
                 s.sink->Invoke(dispid, kGuidNull, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, &arg_err);
             }
+            free_excepinfo_m(ei);
             if (res.vt == VT_BOOL && res.boolVal == VARIANT_FALSE) cancelled = true;
             tt_VariantClear(&res);
         }
+        snap_u.end();
+        delete snap;
         return cancelled;
     }
 
@@ -5168,7 +5208,7 @@ class CUriObj final : public IUri_m {
         }
         HRESULT WINAPI Save(IStream_m *pStm, BOOL fClearDirty) override
         {
-            if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
+            if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
             auto u = o_->acquire_inner();
             if (u) {
                 IPersistStream_m *ps = nullptr;
@@ -5241,7 +5281,7 @@ class CUriObj final : public IUri_m {
         }
         HRESULT WINAPI MarshalInterface(IStream_m *pStm, const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags) override
         {
-            if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
+            if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
             if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG;
             auto u = o_->acquire_inner();
             if (u) {
@@ -6765,7 +6805,7 @@ public:
                          IInternetBindInfo_m *pOIBindInfo, DWORD grfPI, ULONG_PTR) override
     {
         if (!szUrl) return E_INVALIDARG;
-        if (pOIProtSink && !probe_com_obj(pOIProtSink, 7)) return E_INVALIDARG;
+        if (pOIProtSink && !tt_probe_com_slots(pOIProtSink, {4, 5, 6})) return E_INVALIDARG;
         std::u16string url;
         if (!read_wstr(szUrl, url)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
@@ -6783,28 +6823,42 @@ public:
             return S_OK;
         }
 
+        auto query_bind_info = [](IInternetBindInfo_m *bi_iface) -> DWORD {
+            DWORD bindf = 0;
+            if (!bi_iface || !tt_probe_com_slots(bi_iface, {3})) return 0;
+            alignas(8) uint8_t bi[128] = {};
+            ULONG cb = sizeof(BINDINFO_m);
+            memcpy(bi, &cb, sizeof cb);
+            HRESULT bhr = E_FAIL;
+            { tt::AppCall ac; bhr = bi_iface->GetBindInfo(&bindf, bi); }
+            if (bhr >= 0) {
+                if (auto rel = lookup_api<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
+                    rel(bi);
+            }
+            return bindf;
+        };
+
         if (kind_ == ProtoKind::File) {
             if (url.empty() || !starts_with_ci(url, u"file:")) return E_INVALIDARG;
-            DWORD bindf = 0;
-            if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
-                alignas(8) uint8_t bi[128] = {};
-                ULONG cb = TT_64 ? 128 : 84;
-                memcpy(bi, &cb, sizeof cb);
-                pOIBindInfo->GetBindInfo(&bindf, bi);
-            }
-            if (pOIProtSink && !(bindf & 0x00100000u /* BINDF_FROMURLMON */))
+            DWORD bindf = query_bind_info(pOIBindInfo);
+            if (pOIProtSink && !(bindf & 0x00100000u /* BINDF_FROMURLMON */)) {
+                tt::AppCall ac;
                 pOIProtSink->ReportProgress(30 /* BINDSTATUS_DIRECTBIND */, nullptr);
+            }
             pthread_mutex_lock(&mu_);
             bool already = file_started_;
             ULONG prev_sz = (ULONG)data_.size();
             pthread_mutex_unlock(&mu_);
             if (already) {
-                if (pOIProtSink)
+                if (pOIProtSink) {
+                    tt::AppCall ac;
                     pOIProtSink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, prev_sz, prev_sz);
+                }
                 return S_OK;
             }
             if (pOIProtSink) {
                 static const WCHAR kEmpty[] = { 0 };
+                tt::AppCall ac;
                 pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, kEmpty);
             }
             auto rf = lookup_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
@@ -6816,7 +6870,7 @@ public:
                 DWORD err = gle ? gle() : ERROR_FILE_NOT_FOUND;
                 if (!err) err = ERROR_FILE_NOT_FOUND;
                 if (hf != INVALID_HANDLE_VALUE && ch) ch(hf);
-                if (pOIProtSink) pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, err, nullptr);
+                if (pOIProtSink) { tt::AppCall ac; pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, err, nullptr); }
                 return INET_E_RESOURCE_NOT_FOUND_m;
             }
             std::vector<uint8_t> body;
@@ -6831,7 +6885,7 @@ public:
             }
             ch(hf);
             if (!ok) {
-                if (pOIProtSink) pOIProtSink->ReportResult(INET_E_DOWNLOAD_FAILURE_m, 30u /* ERROR_READ_FAULT */, nullptr);
+                if (pOIProtSink) { tt::AppCall ac; pOIProtSink->ReportResult(INET_E_DOWNLOAD_FAILURE_m, 30u /* ERROR_READ_FAULT */, nullptr); }
                 return INET_E_DOWNLOAD_FAILURE_m;
             }
             ULONG sz = (ULONG)body.size();
@@ -6841,6 +6895,7 @@ public:
                 if (err_hr(fmd(nullptr, (const WCHAR *)p.c_str(), nullptr, 0, nullptr, 0, &mime_alloc, 0)) || !mime_alloc)
                     fmd(nullptr, (const WCHAR *)p.c_str(), body.empty() ? nullptr : body.data(), sz < 256u ? sz : 256u, nullptr, 0, &mime_alloc, 0);
             }
+            tt::UnwindUndo mime_u(mime_alloc, [](void *x) { if (x) tt_CoTaskMemFree(x); });
             static const WCHAR kHtmlMime[] = { 't','e','x','t','/','h','t','m','l', 0 };
             const WCHAR *mime = (mime_alloc && *mime_alloc) ? mime_alloc : kHtmlMime;
             pthread_mutex_lock(&mu_);
@@ -6850,28 +6905,15 @@ public:
             file_started_ = true;
             pthread_mutex_unlock(&mu_);
             if (pOIProtSink) {
-                pOIProtSink->ReportProgress(14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)p.c_str());
-                pOIProtSink->ReportProgress((bindf & 0x00100000u) ? 22u /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */ : BINDSTATUS_MIMETYPEAVAILABLE_m, mime);
-                pOIProtSink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, sz, sz);
-                pOIProtSink->ReportResult(S_OK, 0, nullptr);
+                { tt::AppCall ac; pOIProtSink->ReportProgress(14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)p.c_str()); }
+                { tt::AppCall ac; pOIProtSink->ReportProgress((bindf & 0x00100000u) ? 22u /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */ : BINDSTATUS_MIMETYPEAVAILABLE_m, mime); }
+                { tt::AppCall ac; pOIProtSink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, sz, sz); }
+                { tt::AppCall ac; pOIProtSink->ReportResult(S_OK, 0, nullptr); }
             }
+            mime_u.end();
             if (mime_alloc) tt_CoTaskMemFree(mime_alloc);
             return S_OK;
         }
-
-        auto query_bind_info = [](IInternetBindInfo_m *bi_iface) {
-            if (!bi_iface || !probe_com_obj(bi_iface, 4)) return;
-            DWORD bindf = 0;
-            alignas(8) uint8_t bi[128] = {};
-            ULONG cb = sizeof(BINDINFO_m);
-            memcpy(bi, &cb, sizeof cb);
-            HRESULT bhr = E_FAIL;
-            { tt::AppCall ac; bhr = bi_iface->GetBindInfo(&bindf, bi); }
-            if (bhr >= 0) {
-                if (auto rel = lookup_api<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
-                    rel(bi);
-            }
-        };
 
         if (kind_ == ProtoKind::About) {
             query_bind_info(pOIBindInfo);
@@ -6934,8 +6976,8 @@ public:
             query_bind_info(pOIBindInfo);
             if (!starts_with_ci(url, u"mk:")) return INET_E_INVALID_URL_m;
             if (pOIProtSink) {
-                pOIProtSink->ReportProgress(30 /* BINDSTATUS_DIRECTBIND */, nullptr);
-                pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, nullptr);
+                { tt::AppCall ac; pOIProtSink->ReportProgress(30 /* BINDSTATUS_DIRECTBIND */, nullptr); }
+                { tt::AppCall ac; pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, nullptr); }
             }
             std::u16string rest = url.substr(3);
             std::u16string cache_name = rest;
@@ -6951,9 +6993,12 @@ public:
             if (fmd && pOIProtSink) {
                 WCHAR *mime_alloc = nullptr;
                 HRESULT mhr = fmd(nullptr, (const WCHAR *)cache_name.c_str(), nullptr, 0, nullptr, 0, &mime_alloc, 0);
+                tt::UnwindUndo mime_u(mime_alloc, [](void *x) { if (x) tt_CoTaskMemFree(x); });
                 if (!err_hr(mhr) && mime_alloc && *mime_alloc) {
+                    tt::AppCall ac;
                     pOIProtSink->ReportProgress(BINDSTATUS_MIMETYPEAVAILABLE_m, mime_alloc);
                 }
+                mime_u.end();
                 if (mime_alloc) tt_CoTaskMemFree(mime_alloc);
             }
             auto cbc = lookup_api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
@@ -6962,16 +7007,19 @@ public:
             bool ok = false;
             if (cbc && mkp && !parse_name.empty()) {
                 ttcom::IBindCtx *bctx = nullptr;
-                if (!err_hr(cbc(0, &bctx)) && bctx && tt_probe_com_iface(bctx, 3, true)) {
+                if (!err_hr(cbc(0, &bctx)) && bctx && tt_probe_com_slots(bctx, {})) {
+                    tt::UnwindUndo bctx_u(bctx, [](void *x) { tt::com_release_safe(static_cast<ttcom::IBindCtx *>(x)); });
                     ULONG eaten = 0;
                     ttcom::IMoniker *mon = nullptr;
                     if (!err_hr(mkp(bctx, (const WCHAR *)parse_name.c_str(), &eaten, &mon)) && mon) {
-                        if (tt_probe_com_iface(mon, 10, true)) {
+                        tt::UnwindUndo mon_u(mon, [](void *x) { tt::com_release_safe(static_cast<ttcom::IMoniker *>(x)); });
+                        if (tt_probe_com_slots(mon, {9})) {
                             IStream_m *stm = nullptr;
                             HRESULT bhr = E_FAIL;
                             { tt::AppCall ac; bhr = mon->BindToStorage(bctx, nullptr, IID_IStream_m, (void **)&stm); }
                             if (!err_hr(bhr) && stm) {
-                                if (tt_probe_com_iface(stm, 4, true)) {
+                                tt::UnwindUndo stm_u(stm, [](void *x) { tt::com_release_safe(static_cast<IStream_m *>(x)); });
+                                if (tt_probe_com_slots(stm, {3})) {
                                     uint8_t chunk[16384];
                                     ok = true;
                                     for (;;) {
@@ -6984,21 +7032,20 @@ public:
                                         body.insert(body.end(), chunk, chunk + got);
                                         if (rhr == S_FALSE) break;
                                     }
-                                    { tt::AppCall ac; stm->Release(); }
-                                } else if (tt_probe_com_iface(stm, 3, true)) {
-                                    tt::AppCall ac; stm->Release();
                                 }
+                                stm_u.end();
+                                tt::com_release_safe(stm);
                             }
-                            { tt::AppCall ac; mon->Release(); }
-                        } else if (tt_probe_com_iface(mon, 3, true)) {
-                            tt::AppCall ac; mon->Release();
                         }
+                        mon_u.end();
+                        tt::com_release_safe(mon);
                     }
-                    { tt::AppCall ac; bctx->Release(); }
+                    bctx_u.end();
+                    tt::com_release_safe(bctx);
                 }
             }
             if (!ok) {
-                if (pOIProtSink) pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, 2 /* ERROR_FILE_NOT_FOUND */, nullptr);
+                if (pOIProtSink) { tt::AppCall ac; pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, 2 /* ERROR_FILE_NOT_FOUND */, nullptr); }
                 return INET_E_RESOURCE_NOT_FOUND_m;
             }
             ULONG sz = (ULONG)body.size();
@@ -7009,9 +7056,9 @@ public:
             file_started_ = true;
             pthread_mutex_unlock(&mu_);
             if (pOIProtSink) {
-                pOIProtSink->ReportProgress(14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_name.c_str());
-                pOIProtSink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, sz, sz);
-                pOIProtSink->ReportResult(S_OK, 0, nullptr);
+                { tt::AppCall ac; pOIProtSink->ReportProgress(14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_name.c_str()); }
+                { tt::AppCall ac; pOIProtSink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, sz, sz); }
+                { tt::AppCall ac; pOIProtSink->ReportResult(S_OK, 0, nullptr); }
             }
             return S_OK;
         }
@@ -7901,7 +7948,7 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         GUID giid{}; memcpy(&giid, piid, sizeof(GUID));
         if (outer) {
-            if (!tt_probe_com_iface(outer)) return E_INVALIDARG;
+            if (!tt_probe_com_slots(outer, {})) return E_INVALIDARG;
             if (!(giid == IID_IUnknown)) return E_INVALIDARG;
         }
         auto *obj = new (std::nothrow) HtmlDocumentObj(clsid_);

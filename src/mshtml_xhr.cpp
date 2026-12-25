@@ -5,12 +5,14 @@
  */
 #include "mshtml_internal.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/take_msg.h"
 #include "http.h"
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/locked_copy.h"
+#include "util/unwind_undo.h"
 
 #include <climits>
 #include <cstdlib>
@@ -31,6 +33,13 @@ namespace tt_mshtml {
 
 static constexpr WORD kDispMethod = 1; /* DISPATCH_METHOD */
 static constexpr HRESULT kEAbort = (HRESULT)0x80004004u; /* E_ABORT */
+
+static inline void free_excepinfo_x(EXCEPINFO &ei)
+{
+    if (ei.bstrSource) { tt_SysFreeString(ei.bstrSource); ei.bstrSource = nullptr; }
+    if (ei.bstrDescription) { tt_SysFreeString(ei.bstrDescription); ei.bstrDescription = nullptr; }
+    if (ei.bstrHelpFile) { tt_SysFreeString(ei.bstrHelpFile); ei.bstrHelpFile = nullptr; }
+}
 
 #define XHR_GUID(name, l, w1, w2, b0,b1,b2,b3,b4,b5,b6,b7) \
     static constexpr GUID name = { l, w1, w2, { b0,b1,b2,b3,b4,b5,b6,b7 } }
@@ -255,7 +264,9 @@ struct AptWorkerSlot {
 static pthread_mutex_t g_apt_jobs_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, std::vector<AptWorkerSlot *>> &apt_worker_map()
 {
-    static auto *m = new std::unordered_map<HWND, std::vector<AptWorkerSlot *>>();
+    using M = std::unordered_map<HWND, std::vector<AptWorkerSlot *>>;
+    alignas(M) static unsigned char buf[sizeof(M)];
+    static M *m = new (buf) M();
     return *m;
 }
 
@@ -367,7 +378,9 @@ static pthread_mutex_t g_doc_reg_mu = PTHREAD_MUTEX_INITIALIZER;
 static uintptr_t g_doc_next_token = 1;
 static std::unordered_map<uintptr_t, IMshtmlDocumentHost *> &doc_host_registry()
 {
-    static auto *m = new std::unordered_map<uintptr_t, IMshtmlDocumentHost *>();
+    using M = std::unordered_map<uintptr_t, IMshtmlDocumentHost *>;
+    alignas(M) static unsigned char buf[sizeof(M)];
+    static M *m = new (buf) M();
     return *m;
 }
 
@@ -668,18 +681,25 @@ static void deliver_mshtml_timer(HWND hwnd, LONG id)
         if (is_interval) tt_mshtml_window_clear_timer(id);
         return;
     }
-    IDispatch *d = cb.get();
-    if (d && tt_probe_com_iface(d, 7)) {
+    tt::UnwindUndo host_u(host, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
+    auto *cb_box = new (std::nothrow) tt::ComBox<IDispatch>(std::move(cb));
+    tt::UnwindUndo cb_u(cb_box, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
+    IDispatch *d = cb_box ? cb_box->get() : nullptr;
+    if (d && tt_probe_com_slots(d, {6})) {
         DISPPARAMS dp{};
         VARIANT res{};
         tt_VariantInit(&res);
         EXCEPINFO ei{};
         GUID iid_null{};
         { tt::AppCall app; d->Invoke(0, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, nullptr); }
+        free_excepinfo_x(ei);
         tt_VariantClear(&res);
     } else if (!code.empty()) {
         host->host_exec_script(code, lang, nullptr, false);
     }
+    cb_u.end();
+    delete cb_box;
+    host_u.end();
     host->host_release_inner();
 }
 
@@ -703,7 +723,7 @@ HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec
         if (!tt_mem_writable(out_id, sizeof(LONG))) return E_POINTER;
         *out_id = 0;
     }
-    if (!doc_token || !cb || !tt_probe_com_iface(cb, 7)) return E_INVALIDARG;
+    if (!doc_token || !cb || !tt_probe_com_slots(cb, {6})) return E_INVALIDARG;
     HWND w = mshtml_thread_window();
     if (!w) return E_FAIL;
     typedef UINT_PTR (WINAPI *set_timer_fn)(HWND, UINT_PTR, UINT, void *);
@@ -806,7 +826,7 @@ void tt_mshtml_window_post_message(uintptr_t doc_token, const std::u16string &da
     m->doc_token = doc_token;
     m->data = data;
     m->origin = origin;
-    if (source_win && tt_probe_com_iface(source_win, 7))
+    if (source_win && tt_probe_com_slots(source_win, {6}))
         m->source = tt::ComBox<IDispatch>::retain(source_win);
     if (!tt_post_native(w, WM_MSHTML_POST_MSG, 0, (LPARAM)m)) delete m;
 }
@@ -846,7 +866,7 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
     j->has_old = has_old; j->old_val = old_val;
     j->has_new = has_new; j->new_val = new_val;
     j->url = url;
-    if (storage_area && tt_probe_com_iface(storage_area, 7))
+    if (storage_area && tt_probe_com_slots(storage_area, {6}))
         j->area = tt::ComBox<IDispatch>::retain(storage_area);
     tt_mshtml_post_task([](void *p) {
         auto *s = static_cast<StorageJob *>(p);
@@ -1123,13 +1143,14 @@ static HRESULT extract_body_bytes(const VARIANT &in, std::string &out, bool *is_
  * MUST be called off-lock. */
 static void invoke_mshtml_event_handler(IDispatch *handler, IDispatch *self_disp)
 {
-    if (!handler || !tt_probe_com_iface(handler, 7, true)) return;
+    if (!handler || !tt_probe_com_slots(handler, {6})) return;
 
     void *dispex_raw = nullptr;
     HRESULT qhr = E_NOINTERFACE;
     { tt::AppCall ac; qhr = handler->QueryInterface(IID_IDispatchEx_x, &dispex_raw); }
-    if (qhr >= 0 && dispex_raw && tt_probe_com_iface(dispex_raw, 9, true)) {
+    if (qhr >= 0 && dispex_raw && tt_probe_com_slots(dispex_raw, {8})) {
         auto *dispex = static_cast<IDispatchEx_x *>(dispex_raw);
+        tt::UnwindUndo dispex_u(dispex, [](void *p) { tt::com_release_safe(static_cast<IDispatchEx_x *>(p)); });
         VARIANT vthis;
         tt_VariantInit(&vthis);
         vthis.vt = VT_DISPATCH;
@@ -1144,14 +1165,13 @@ static void invoke_mshtml_event_handler(IDispatch *handler, IDispatch *self_disp
         tt_VariantInit(&vres);
         EXCEPINFO ei{};
         { tt::AppCall ac; dispex->InvokeEx(0 /* DISPID_VALUE */, 0, kDispMethod, &dp, &vres, &ei, nullptr); }
+        free_excepinfo_x(ei);
         tt_VariantClear(&vres);
-        { tt::AppCall ac; dispex->Release(); }
+        dispex_u.end();
+        tt::com_release_safe(dispex);
         return;
     }
-    if (dispex_raw && tt_probe_com_iface(dispex_raw, 3, true)) {
-        tt::AppCall ac;
-        static_cast<tt::IUnknown *>(dispex_raw)->Release();
-    }
+    if (dispex_raw) tt::com_release_safe(static_cast<tt::IUnknown *>(dispex_raw));
 
     static const GUID kNullGuid = {};
     DISPPARAMS dp{};
@@ -1159,6 +1179,7 @@ static void invoke_mshtml_event_handler(IDispatch *handler, IDispatch *self_disp
     tt_VariantInit(&vres);
     EXCEPINFO ei{};
     { tt::AppCall ac; handler->Invoke(0, kNullGuid, 0, kDispMethod, &dp, &vres, &ei, nullptr); }
+    free_excepinfo_x(ei);
     tt_VariantClear(&vres);
 }
 
@@ -1171,7 +1192,7 @@ static HRESULT set_handler_var(pthread_mutex_t &mu, tt::ComBox<IDispatch> &slot,
     }
     tt::ComBox<IDispatch> next;
     if (src.vt == VT_DISPATCH && src.pdispVal) {
-        if (!tt_probe_com_iface(src.pdispVal, 7, true)) return E_INVALIDARG;
+        if (!tt_probe_com_slots(src.pdispVal, {6})) return E_INVALIDARG;
         auto *node = tt::ComBoxNode<IDispatch>::retain(src.pdispVal);
         if (!node) return E_OUTOFMEMORY;
         next = tt::ComBox<IDispatch>(node);
@@ -1249,8 +1270,17 @@ static bool is_valid_http_method(const std::string &m)
 template <class Obj>
 struct SelfPin {
     Obj *p_;
-    explicit SelfPin(Obj *p) : p_(p) { p_->AddRef(); }
-    ~SelfPin() { p_->Release(); }
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit SelfPin(Obj *p)
+        : p_(p), undo_(p, [](void *x) { static_cast<Obj *>(x)->Release(); })
+    {
+        p_->AddRef();
+    }
+    __attribute__((always_inline)) ~SelfPin()
+    {
+        undo_.end();
+        p_->Release();
+    }
     SelfPin(const SelfPin &) = delete;
     SelfPin &operator=(const SelfPin &) = delete;
 };
@@ -1382,9 +1412,13 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
 
     void fire_readystatechange_now()
     {
-        tt::ComBox<IDispatch> h;
-        { tt::ScopedLock l(mu_); h = onreadystatechange_; }
-        if (h.get()) invoke_mshtml_event_handler(h.get(), static_cast<IDispatch *>(this));
+        auto *hb = new (std::nothrow) tt::ComBox<IDispatch>();
+        if (!hb) return;
+        { tt::ScopedLock l(mu_); *hb = onreadystatechange_; }
+        tt::UnwindUndo hu(hb, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
+        if (hb->get()) invoke_mshtml_event_handler(hb->get(), static_cast<IDispatch *>(this));
+        hu.end();
+        delete hb;
     }
 
     void apply_headers_locked(HttpHeaderSnap &snap)
@@ -1726,7 +1760,9 @@ public:
         HRESULT hr = E_FAIL;
         { tt::AppCall ac; hr = cci(&CLSID_DOMDocument_x, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IXMLDOMDocument_x, (void **)&xml_disp); }
         if (hr < 0 || !xml_disp) return hr < 0 ? hr : E_FAIL;
-        if (!tt_probe_com_iface(xml_disp, 7, true)) {
+        tt::UnwindUndo xml_u(xml_disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
+        if (!tt_probe_com_slots(xml_disp, {5, 6})) {
+            xml_u.end();
             tt::com_release_safe(xml_disp);
             return E_FAIL;
         }
@@ -1736,20 +1772,24 @@ public:
         HRESULT sqhr = E_NOINTERFACE;
         { tt::AppCall ac; sqhr = xml_disp->QueryInterface(IID_IObjectSafety_x, (void **)&safety); }
         if (sqhr >= 0 && safety) {
-            if (tt_probe_com_iface(safety, 5, true)) {
+            tt::UnwindUndo saf_u(safety, [](void *x) { tt::com_release_safe(static_cast<IObjectSafety_x *>(x)); });
+            if (tt_probe_com_slots(safety, {4})) {
                 constexpr DWORD kAllSafe = 0x0bu; /* UNTRUSTED_CALLER | UNTRUSTED_DATA | USES_SECURITY_MANAGER */
                 { tt::AppCall ac; safety->SetInterfaceSafetyOptions(IID_IDispatch_x, kAllSafe, kAllSafe); }
             }
+            saf_u.end();
             tt::com_release_safe(safety);
         }
 
         /* Load response body via IXMLDOMDocument::loadXML */
         BSTR xml_bstr = utf8_response_to_bstr(snap.data() ? snap.data() : "", snap.size());
         if (!xml_bstr && snap.size()) {
+            xml_u.end();
             tt::com_release_safe(xml_disp);
             return E_OUTOFMEMORY;
         }
         if (xml_bstr) {
+            tt::UnwindUndo bstr_u(xml_bstr, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
             static const WCHAR kLoadXml[] = { 'l','o','a','d','X','M','L', 0 };
             WCHAR *nm = const_cast<WCHAR *>(kLoadXml);
             DISPID did = -1;
@@ -1769,8 +1809,10 @@ public:
                 { tt::AppCall ac; xml_disp->Invoke(did, kNullG, 0, kDispMethod, &dp, &vres, nullptr, nullptr); }
                 tt_VariantClear(&vres);
             }
+            bstr_u.end();
             tt_SysFreeString(xml_bstr);
         }
+        xml_u.end();
         *p = xml_disp;
         return S_OK;
     }
@@ -2037,7 +2079,37 @@ public:
             }
         }
 
-        /* Synchronous transfer */
+        /* Synchronous transfer: guard cur_req_/in_flight_/r against guest SEH unwind in onreadystatechange */
+        struct SyncSendGuard {
+            HtmlXhrObj *self;
+            tt_http_req *req;
+            unsigned gen;
+        };
+        auto *sg = new (std::nothrow) SyncSendGuard{ this, r, my_gen };
+        if (!sg) {
+            {
+                tt::ScopedLock l(mu_);
+                if (gen_ == my_gen) { cur_req_ = nullptr; in_flight_ = false; }
+            }
+            tt_http_stop(r);
+            delete r;
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo send_undo(sg, [](void *p) {
+            auto *s = static_cast<SyncSendGuard *>(p);
+            {
+                tt::ScopedLock l(s->self->mu_);
+                if (s->self->gen_ == s->gen) {
+                    s->self->cur_req_ = nullptr;
+                    s->self->in_flight_ = false;
+                    s->self->ready_state_ = 0;
+                }
+            }
+            tt_http_stop(s->req);
+            delete s->req;
+            delete s;
+        });
+
         HRESULT hr = S_OK;
         if (!tt_http_wait_headers(r)) {
             hr = (HRESULT)0x800C0005u;
@@ -2063,6 +2135,8 @@ public:
             tt::ScopedLock l(mu_);
             if (gen_ == my_gen && hr >= 0) resp_body_.swap(body);
         }
+        send_undo.end();
+        delete sg;
         bool live = false;
         {
             tt::ScopedLock l(mu_);
