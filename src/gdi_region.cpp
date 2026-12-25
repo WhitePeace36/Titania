@@ -86,7 +86,14 @@ bool gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_
 
 /* ------------------------------------------------------------------ regions */
 
-static gdi_region *new_region() { ensure_stock(); gdi_region *r = new gdi_region(); r->type = G_REGION; return r; }
+static gdi_region *new_region()
+{
+    ensure_stock();
+    gdi_region *r = new (std::nothrow) gdi_region();
+    if (!r) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    r->type = G_REGION;
+    return r;
+}
 static int region_type(const pixman_region32_t *r)
 {
     int n = pixman_region32_n_rects((pixman_region32_t *)r);
@@ -96,6 +103,7 @@ gdi_region *tt_gdi::get_region(HGDIOBJ h) { return static_cast<gdi_region *>(gdi
 static WINAPI HGDIOBJ tt_CreateRectRgn(int l, int t, int r, int b)
 {
     gdi_region *g = new_region();
+    if (!g) return nullptr;
     if (l > r) std::swap(l, r);
     if (t > b) std::swap(t, b);
     if (r > l && b > t) pixman_region32_init_rect(&g->r, l, t, (unsigned)(r - l), (unsigned)(b - t));
@@ -131,6 +139,7 @@ static WINAPI HGDIOBJ tt_CreateEllipticRgn(int l, int t, int r, int b)
     if (l > r) std::swap(l, r);
     if (t > b) std::swap(t, b);
     gdi_region *g = new_region();
+    if (!g) return nullptr;
     std::vector<pixman_box32_t> spans;
     gdi_ellipse_spans(l, t, r, b, push_span, &spans);
     gdi_region_from_spans(&g->r, spans);
@@ -151,6 +160,7 @@ static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, 
     ew = std::min(abs(ew), r - l); eh = std::min(abs(eh), b - t);
     if (ew >= 2 && eh >= 2 && !region_rows_ok(0, eh)) return nullptr;
     gdi_region *g = new_region();
+    if (!g) return nullptr;
     std::vector<pixman_box32_t> spans;
     if (ew < 2 || eh < 2) { if (r > l && b > t) spans.push_back({ l, t, r, b }); }
     else {
@@ -198,11 +208,12 @@ static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *count
         }
         off += (long long)k;
     }
-    if (outside) return gdi_add(new_region());
+    if (outside) { gdi_region *g = new_region(); return g ? gdi_add(g) : nullptr; }
     /* one box per row: a polygon of more rows than memory allows fails like the ellipse does
      * (a triangle 2^26 rows tall aborted with std::bad_alloc on i386) */
     if (!gdi_region_rows_ok(y.p, (size_t)total)) return nullptr;
     gdi_region *g = new_region();
+    if (!g) return nullptr;
     std::vector<pixman_box32_t> spans;
     rasterize_poly(x.p, y.p, cnt.p, n, mode == 2, push_span, &spans, -1e300, 1e300, true);
     gdi_region_from_spans(&g->r, spans);
@@ -323,6 +334,7 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
     if (!rects.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (n) memcpy(rects.p, rc, (size_t)n * sizeof(RECT));
     gdi_region *g = new_region();
+    if (!g) return nullptr;
     bool ok = false;
     if (x && (xf.eM12 != 0 || xf.eM21 != 0)) {
         /* rotation or shear: every rectangle becomes a parallelogram, rasterised on its own;
@@ -864,7 +876,11 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
         if (w->style & 0x04000000 /* WS_CLIPSIBLINGS */) flags |= DCX_CLIPSIBLINGS_;
         if (!dc->whole_window && (w->style & 0x02000000 /* WS_CLIPCHILDREN */)) flags |= DCX_CLIPCHILDREN_;
     }
-    if (!dc->visrgn) { dc->visrgn = new pixman_region32_t; pixman_region32_init(dc->visrgn); }
+    if (!dc->visrgn) {
+        dc->visrgn = new (std::nothrow) pixman_region32_t;
+        if (!dc->visrgn) return false;
+        pixman_region32_init(dc->visrgn);
+    }
     pixman_region32_fini(dc->visrgn);
     if (w->overlay && !tt_is_child(w)) {   /* a menu drawn into its owner's surface: its own rectangle */
         pixman_region32_init_rect(dc->visrgn, dc->origin.x + dc->vis.left, dc->origin.y + dc->vis.top, (unsigned)std::max(0L, (long)(dc->vis.right - dc->vis.left)), (unsigned)std::max(0L, (long)(dc->vis.bottom - dc->vis.top)));
@@ -1072,6 +1088,7 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
     if (!w) {
         if (tt_xwin_owner(hwnd, nullptr)) {
             gdi_dc *dc = new_dc(1);
+            if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             dc->hwnd = hwnd; dc->whole_window = whole;
             dc->owner_thread = pthread_self();
             return (HDC)gdi_add(dc);
@@ -1108,6 +1125,7 @@ static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWO
         }
     }
     gdi_dc *dc = new_dc(1);
+    if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     dc->hwnd = hwnd; dc->whole_window = whole;
     dc->owner_thread = pthread_self();
     dc->owner_kind = is_own ? 1 : is_cls ? 2 : 0;

@@ -357,7 +357,8 @@ bool notify_guess()
 }
 template <class F> void notify_post(F f)
 {
-    Job *j = new FnJob<F>(f);
+    Job *j = new (std::nothrow) FnJob<F>(f);
+    if (!j) return;
     pthread_mutex_lock(&nq.lock);
     if (!nq.started) { pthread_mutex_unlock(&nq.lock); delete j; return; }   /* nobody listens */
     if (nq.tail) nq.tail->next = j; else nq.head = j;
@@ -619,7 +620,8 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     pthread_mutex_lock(&be.lock);
     for (Device *x : be.devs[flow]) if (x->name == name) d = x;
     if (!d) {
-        d = new Device();
+        d = new (std::nothrow) Device();
+        if (!d) { pthread_mutex_unlock(&be.lock); return; }
         d->flow = flow;
         d->name = name;
         d->guid = endpoint_guid(std::string(flow == eRender ? "render:" : "capture:") + name);
@@ -1133,7 +1135,8 @@ public:
         }
         __atomic_store_n(&mock_audio.last_low_latency, low_latency ? 1u : 0u, __ATOMIC_RELEASE);
         uint32_t q = __atomic_load_n(&mock_audio.quantum, __ATOMIC_ACQUIRE);
-        auto *s = new MockAudioStream(loopback || flow == 1, f, period_frames, q);
+        auto *s = new (std::nothrow) MockAudioStream(loopback || flow == 1, f, period_frames, q);
+        if (!s) return nullptr;
         s->refused_ = !wait && __atomic_load_n(&mock_audio.refuse, __ATOMIC_ACQUIRE);
         if (s->refused_) __atomic_store_n(&s->invalidated_flag_, true, __ATOMIC_RELEASE);
         return s;
@@ -1158,11 +1161,14 @@ void backend_init()
     tt_audio_be::Backend *b = nullptr;
     bool ok = true;
     if (mock_env && *mock_env) {
-        b = new MockAudioBackend((uint32_t)atoi(mock_env));
-        b->init();
+        b = new (std::nothrow) MockAudioBackend((uint32_t)atoi(mock_env));
+        ok = b && b->init();
     } else if (!want_pw) {
         ok = false;
-    } else if (!(ok = (b = tt_audio_be::make_pipewire_backend())->init())) {
+    } else if (!(b = tt_audio_be::make_pipewire_backend())) {
+        ok = false;
+        tt_log("audio: out of memory allocating PipeWire backend; using the null endpoint\n");
+    } else if (!(ok = b->init())) {
         tt_log("audio: %s; using the null endpoint\n", b->fail ? b->fail : "no PipeWire server reachable");
         if (!b->keeps_trying()) { delete b; b = nullptr; }
     }
@@ -1171,18 +1177,20 @@ void backend_init()
     be.ok = ok;
     pick_defaults_locked();
     if (!be.def[eRender]) {
-        Device *d = new Device();
-        d->desc = "Speakers (High Definition Audio Device)";   /* a Windows-style name (bug: "Titania Null Output") */
-        d->guid = endpoint_guid("render:");
-        d->container_guid = hash_guid("container:null");
-        d->id = "{0.0.0.00000000}." + d->guid;
-        d->vol.channels = 2; d->vol.v[0] = d->vol.v[1] = tt_audio_be::VOL_NORM;
-        be.devs[eRender].push_back(d);
+        Device *d = new (std::nothrow) Device();
+        if (d) {
+            d->desc = "Speakers (High Definition Audio Device)";   /* a Windows-style name (bug: "Titania Null Output") */
+            d->guid = endpoint_guid("render:");
+            d->container_guid = hash_guid("container:null");
+            d->id = "{0.0.0.00000000}." + d->guid;
+            d->vol.channels = 2; d->vol.v[0] = d->vol.v[1] = tt_audio_be::VOL_NORM;
+            be.devs[eRender].push_back(d);
+        }
     }
     pick_defaults_locked();
     for (int f = 0; f < 2; f++) be.told[f] = be.def[f];
     be.ready = true;
-    TT_TRACE("audio: %s backend, %zu render, %zu capture endpoint(s); default '%s'\n", ok ? b->name : "null", be.devs[eRender].size(),
+    TT_TRACE("audio: %s backend, %zu render, %zu capture endpoint(s); default '%s'\n", (ok && b) ? b->name : "null", be.devs[eRender].size(),
            be.devs[eCapture].size(), be.def[eRender] ? be.def[eRender]->desc.c_str() : "-");
     pthread_mutex_unlock(&be.lock);
     pthread_mutex_unlock(&be.init_lock);
@@ -1389,7 +1397,8 @@ Session *session_get(Device *d, const GUID *g)
                 return s;
             }
         }
-        Session *s = new Session();
+        Session *s = new (std::nothrow) Session();
+        if (!s) return nullptr;
         s->dev = d; s->guid = guid;
         s->last_used = ++sess_lru_seq;
         s->refs = 2; /* one for sessions cache, one returned to caller */
@@ -2076,8 +2085,20 @@ private:
             }
         }
         /* lock_ is held until the stream is complete; before anything that lasts, so that there is only the server's stream to undo */
+        session_ = session_get(d, sess == GUID_NULL_ ? nullptr : &sess);
+        if (!session_) {
+            tt_audio_be::Stream *st;
+            {
+                tt::ScopedLock cl(g_clients_lock);
+                st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
+            }
+            delete st;
+            return fail(E_OUTOFMEMORY, "session");
+        }
         thread_started_ = !test_thread_fails() && !pthread_create(&thread_, nullptr, [](void *p) -> void * { ((AudioClient *)p)->run(); return nullptr; }, this);
         if (!thread_started_) {
+            session_release(session_);
+            session_ = nullptr;
             tt_audio_be::Stream *st;
             {
                 tt::ScopedLock cl(g_clients_lock);
@@ -2086,7 +2107,6 @@ private:
             delete st;
             return fail(E_OUTOFMEMORY, "stream thread");
         }
-        session_ = session_get(d, sess == GUID_NULL_ ? nullptr : &sess);
         {
             tt::ScopedLock sl(sess_lock);
             session_->clients.push_back(this);
@@ -4013,7 +4033,9 @@ public:
     HRESULT WINAPI GetAudioSessionControl(const GUID *session, DWORD, IAudioSessionControl **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
         Session *s = session_get(d_, session);
+        if (!s) return E_OUTOFMEMORY;
         *out = new (std::nothrow) SessionControl(s);
         session_release(s);
         return *out ? S_OK : E_OUTOFMEMORY;
@@ -4021,7 +4043,9 @@ public:
     HRESULT WINAPI GetSimpleAudioVolume(const GUID *session, DWORD, ISimpleAudioVolume **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
         Session *s = session_get(d_, session);
+        if (!s) return E_OUTOFMEMORY;
         *out = new (std::nothrow) SimpleVolume(s);
         session_release(s);
         return *out ? S_OK : E_OUTOFMEMORY;

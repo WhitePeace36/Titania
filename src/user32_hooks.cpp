@@ -230,12 +230,6 @@ static LRESULT ll_run(tt_sent *s)
     pthread_mutex_unlock(&hook_lock);
     return h ? hook_invoke(h, (int)s->msg, s->w, (LPARAM)&((ll_sent *)s)->d, true) : 0;
 }
-/* what runs while SendInput waits for a hook, the hook included, is not itself injected */
-struct injection_pause {
-    bool in = in_send_input; ULONG_PTR extra = injected_extra;
-    injection_pause() { in_send_input = false; injected_extra = 0; }
-    ~injection_pause() { in_send_input = in; injected_extra = extra; }
-};
 /* A thread of the program (SendInput) sleeps until the hook's answer, handling the messages sent to it meanwhile as in SendMessage, or
  * until the time limit (bug: it looked every 5 ms) */
 static int ll_wait_answering(tt_thread *me, tt_sent *s, uint64_t end)
@@ -261,10 +255,8 @@ static int ll_wait_answering(tt_thread *me, tt_sent *s, uint64_t end)
     __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     return d;
 }
-static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /* h held; lets it go */
+static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, const void *data)   /* h held; lets it go */
 {
-    injection_pause pause;
-    tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
     if (h->owner == me) return hook_invoke(h, code, wp, (LPARAM)data, true);
     /* a thread that let an event time out and still has not come to it: the next ones do not wait for it, or each key and
      * motion would take LL_TIMEOUT_MS while it loads a level (Windows drops such a hook for good after a few) */
@@ -295,6 +287,34 @@ static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /*
     free(s);
     hook_put(h);
     return r;
+}
+/* what runs while SendInput waits for a hook, the hook included, is not itself injected */
+static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /* h held; lets it go */
+{
+    tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
+    if (!me) {
+        bool prev_in = in_send_input;
+        ULONG_PTR prev_extra = injected_extra;
+        in_send_input = false;
+        injected_extra = 0;
+        LRESULT r = ll_invoke_body(h, NULL, code, wp, data);
+        in_send_input = prev_in;
+        injected_extra = prev_extra;
+        return r;
+    }
+    bool prev_in = false;
+    ULONG_PTR prev_extra = 0;
+    struct restore {
+        bool &in; ULONG_PTR &extra;
+        ~restore() { in_send_input = in; injected_extra = extra; }
+    } r{ prev_in, prev_extra };
+    tt::UnwindUndo on_in([&] { return (void *)(uintptr_t)(prev_in = in_send_input); },
+                         [](void *p) { in_send_input = p != nullptr; });
+    tt::UnwindUndo on_ex([&] { return (void *)(prev_extra = injected_extra); },
+                         [](void *p) { injected_extra = (ULONG_PTR)p; });
+    in_send_input = false;
+    injected_extra = 0;
+    return ll_invoke_body(h, me, code, wp, data);
 }
 static bool ll_call(int id, UINT msg, const void *data)
 {

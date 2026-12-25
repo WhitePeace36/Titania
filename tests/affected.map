@@ -13819,3 +13819,8 @@ src/rasapi32_pbk.cpp                 ^test_h13_w11c5_tail_1440\b
 src/taskschd_model.cpp               ^test_h13_w11c5_tail_1440\b
 src/skeleton.cpp                     ^test_h13_w11c5_tail_1440\b
 tests/test_h13_w11c5_tail_1440.c     ^test_h13_w11c5_tail_1440\b
+src/audio.cpp                              ^test_h13_sib_pack2_1440\b
+src/user32_hooks.cpp                       ^test_h13_sib_pack2_1440\b
+src/wbemdisp.cpp                           ^test_h13_sib_pack2_1440\b
+src/gdi_region.cpp                         ^test_h13_sib_pack2_1440\b
+tests/test_h13_sib_pack2_1440.c            ^test_h13_sib_pack2_1440\b

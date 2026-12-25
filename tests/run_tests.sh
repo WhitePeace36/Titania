@@ -6822,6 +6822,7 @@ if have_dbus; then
 else
     skip "test_h13_w11c5_tail_1440 portal" "dbus-run-session or python3-dbus/gi missing"
 fi
+run "test_h13_sib_pack2_1440 (Hunt-13 Sibling Pack 2: OPWMI-SIB-3 wbemdisp DISPPARAMS probe/TOCTOU, H13U-16-SIB1 user32_hooks ll_invoke UnwindUndo, H13X-24-SIB1 audio backend_init/nothrow, gdi_region new_dc/new_region OOM checks)" "TEST_H13_SIB_PACK2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_sib_pack2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
