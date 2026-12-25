@@ -42,6 +42,9 @@
 #include "util/oleaut_decl.h"
 #include "user.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
+#include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include "util/str_conv.h"
 #include "com.h"
 #include "orpc.h"
@@ -255,6 +258,63 @@ struct VariantBox {
     }
 };
 
+static void combox_unpin_cb(void *p) { if (p) static_cast<ComBox *>(p)->unpin(); }
+static void varbox_unpin_cb(void *p) { if (p) static_cast<VariantBox *>(p)->unpin(); }
+static void guest_release_cb(void *p) { guest_release(static_cast<tt::IUnknown *>(p)); }
+static void com_release_cb(void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); }
+static void co_free_cb(void *p) { if (p) tt_CoTaskMemFree(p); }
+static void bstr_free_cb(void *p) { if (p) tt_SysFreeString(static_cast<BSTR>(p)); }
+static void il_free_cb(void *p)
+{
+    if (p) {
+        if (auto fn = lookup_api<void (WINAPI *)(void *)>("shell32", "ILFree")) fn(p);
+    }
+}
+static void variant_clear_del_cb(void *p)
+{
+    if (!p) return;
+    VARIANT *v = static_cast<VARIANT *>(p);
+    VARIANT local = *v;
+    delete v;
+    tt::AppCall app;
+    tt_VariantClear(&local);
+}
+static void hold_variant_clear(tt::CallRefs &refs, VARIANT &v)
+{
+    if (v.vt == VT_EMPTY) return;
+    if (VARIANT *hp = new (std::nothrow) VARIANT(v)) refs.hold(hp, variant_clear_del_cb);
+    else { tt::AppCall app; tt_VariantClear(&v); }
+}
+
+template <class T, void (*Drop)(void *)>
+struct UnwindGuard {
+    T *ptr;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit UnwindGuard(T *p = nullptr) : ptr(p), undo(p, Drop) {}
+    void reset(T *p = nullptr)
+    {
+        T *old = ptr;
+        ptr = p;
+        undo.held(p);
+        if (old) Drop(old);
+    }
+    T *release() { T *p = ptr; ptr = nullptr; undo.held(nullptr); return p; }
+    __attribute__((always_inline)) ~UnwindGuard()
+    {
+        undo.end();
+        if (ptr) Drop(ptr);
+    }
+    UnwindGuard(const UnwindGuard &) = delete;
+    UnwindGuard &operator=(const UnwindGuard &) = delete;
+};
+using ComBoxPin = UnwindGuard<ComBox, combox_unpin_cb>;
+using VarBoxPin = UnwindGuard<VariantBox, varbox_unpin_cb>;
+using GuestRef   = UnwindGuard<tt::IUnknown, guest_release_cb>;
+using SelfRef    = UnwindGuard<tt::IUnknown, com_release_cb>;
+using CoMemGuard = UnwindGuard<void, co_free_cb>;
+using BstrGuard  = UnwindGuard<WCHAR, bstr_free_cb>;
+using PidlGuard = UnwindGuard<void, il_free_cb>;
+
 /* Common standard IIDs */
 TT_GUID(IID_IDispatch_,       0x00020400, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumUnknown_,    0x00000100, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -450,11 +510,11 @@ struct P2OleObjectTearOff final : public IOleObject_ {
         if (b) b->pin();
         pthread_mutex_unlock(&site_mu_);
         if (b) {
+            ComBoxPin pin(b);
             if (b->ptr && guest_com_ok(b->ptr, 3)) {
                 guest_addref(b->ptr);
                 *pp = b->ptr;
             }
-            b->unpin();
         }
         return S_OK;
     }
@@ -472,12 +532,14 @@ struct P2OleObjectTearOff final : public IOleObject_ {
         if (b) b->pin();
         pthread_mutex_unlock(&site_mu_);
         if (b) {
-            tt::IUnknown *ptr = b->ptr;
-            if (ptr && guest_com_ok(ptr, 3)) {
-                guest_addref(ptr);
-                *pp = ptr;
+            {
+                ComBoxPin pin(b);
+                tt::IUnknown *ptr = b->ptr;
+                if (ptr && guest_com_ok(ptr, 3)) {
+                    guest_addref(ptr);
+                    *pp = ptr;
+                }
             }
-            b->unpin();
             if (*pp) return S_OK;
         }
         return (HRESULT)0x800401E3 /* MK_E_UNAVAILABLE */;
@@ -1356,12 +1418,12 @@ public:
         ComBox *b = cur_sb_box_;
         if (b) b->pin();
         pthread_mutex_unlock(&mu_);
+        ComBoxPin pin(b);
         IUIAnimationStoryboard_ *sb = nullptr;
         if (b && b->ptr) {
             b->ptr->AddRef();
             sb = static_cast<IUIAnimationStoryboard_ *>(b->ptr);
         }
-        if (b) b->unpin();
         *storyboard = sb;
         return S_OK;
     }
@@ -1423,11 +1485,11 @@ public:
         UINT tid = tag_id_;
         pthread_mutex_unlock(&mu_);
         if (object) {
+            ComBoxPin pin(b);
             if (b && b->ptr && guest_com_ok(b->ptr, 3)) {
                 guest_addref(b->ptr);
                 *object = b->ptr;
             }
-            if (b) b->unpin();
         }
         if (id) *id = tid;
         return S_OK;
@@ -1842,11 +1904,11 @@ public:
         UINT tid = tag_id_;
         pthread_mutex_unlock(&mu_);
         if (object) {
+            ComBoxPin pin(b);
             if (b && b->ptr && guest_com_ok(b->ptr, 3)) {
                 guest_addref(b->ptr);
                 *object = b->ptr;
             }
-            if (b) b->unpin();
         }
         if (id) *id = tid;
         return S_OK;
@@ -2352,13 +2414,15 @@ public:
         d3 = prio_compress_; prio_compress_ = nullptr;
         d4 = prio_conclude_; prio_conclude_ = nullptr;
         pthread_mutex_unlock(&mu_);
-        for (auto *s : sdrop) { s->Abandon(); s->Release(); }
-        for (auto *v : vdrop) v->Release();
-        if (d0) guest_release(d0);
-        if (d1) guest_release(d1);
-        if (d2) guest_release(d2);
-        if (d3) guest_release(d3);
-        if (d4) guest_release(d4);
+        tt::CallRefs refs;
+        if (d4) refs.hold(d4, guest_release_cb);
+        if (d3) refs.hold(d3, guest_release_cb);
+        if (d2) refs.hold(d2, guest_release_cb);
+        if (d1) refs.hold(d1, guest_release_cb);
+        if (d0) refs.hold(d0, guest_release_cb);
+        for (auto *v : vdrop) refs.hold(v, com_release_cb);
+        for (auto *s : sdrop) refs.hold(s, com_release_cb);
+        for (auto *s : sdrop) s->Abandon();
         return S_OK;
     }
 };
@@ -2759,9 +2823,8 @@ public:
         pthread_mutex_unlock(&mu_);
         if (id) *id = tid;
         if (object && b) {
-            HRESULT hr = b->ptr ? guest_qi(b->ptr, iid, object) : S_OK;
-            b->unpin();
-            return hr;
+            ComBoxPin pin(b);
+            return b->ptr ? guest_qi(b->ptr, iid, object) : S_OK;
         }
         return S_OK;
     }
@@ -2893,9 +2956,8 @@ public:
         pthread_mutex_unlock(&mu_);
         if (id) *id = tid;
         if (object && b) {
-            HRESULT hr = b->ptr ? guest_qi(b->ptr, iid, object) : S_OK;
-            b->unpin();
-            return hr;
+            ComBoxPin pin(b);
+            return b->ptr ? guest_qi(b->ptr, iid, object) : S_OK;
         }
         return S_OK;
     }
@@ -2998,7 +3060,8 @@ public:
         for (auto &kv : handlers_) drop.push_back(kv.second);
         handlers_.clear();
         pthread_mutex_unlock(&mu_);
-        for (auto *p : drop) if (p) guest_release(p);
+        tt::CallRefs refs;
+        for (auto *p : drop) if (p) refs.hold(p, guest_release_cb);
         return S_OK;
     }
 };
@@ -3956,8 +4019,8 @@ class AccPropServicesImpl final : public IAccPropServices_ {
         e.server = nullptr;
         e.scope = 0;
         pthread_mutex_unlock(&mu_);
+        GuestRef old_srv_g(old_srv);
         { tt::AppCall app; tt_VariantClear(&old_val); }
-        if (old_srv) guest_release(old_srv);
         return S_OK;
     }
 
@@ -3970,9 +4033,13 @@ class AccPropServicesImpl final : public IAccPropServices_ {
         std::vector<GUID> gids((size_t)cProps);
         memcpy(gids.data(), paProps, bytes);
 
+        tt::CallRefs refs;
         std::vector<VARIANT> old_vals;
         std::vector<tt::IUnknown *> old_srvs;
-        for (size_t i = 0; i < gids.size(); i++) guest_addref(pServer);
+        for (size_t i = 0; i < gids.size(); i++) {
+            guest_addref(pServer);
+            refs.hold(pServer, guest_release_cb);
+        }
         pthread_mutex_lock(&mu_);
         for (const GUID &g : gids) {
             Key k{ id_str, GuidKey{ g } };
@@ -3984,8 +4051,9 @@ class AccPropServicesImpl final : public IAccPropServices_ {
             e.scope = annoScope;
         }
         pthread_mutex_unlock(&mu_);
-        for (auto &v : old_vals) { tt::AppCall app; tt_VariantClear(&v); }
-        for (auto *s : old_srvs) guest_release(s);
+        for (size_t i = 0; i < gids.size(); i++) refs.give(pServer);
+        for (auto *s : old_srvs) refs.hold(s, guest_release_cb);
+        for (auto &v : old_vals) hold_variant_clear(refs, v);
         return S_OK;
     }
 
@@ -3997,6 +4065,7 @@ class AccPropServicesImpl final : public IAccPropServices_ {
         std::vector<GUID> gids((size_t)cProps);
         memcpy(gids.data(), paProps, bytes);
 
+        tt::CallRefs refs;
         std::vector<VARIANT> old_vals;
         std::vector<tt::IUnknown *> old_srvs;
         pthread_mutex_lock(&mu_);
@@ -4010,8 +4079,8 @@ class AccPropServicesImpl final : public IAccPropServices_ {
             }
         }
         pthread_mutex_unlock(&mu_);
-        for (auto &v : old_vals) { tt::AppCall app; tt_VariantClear(&v); }
-        for (auto *s : old_srvs) guest_release(s);
+        for (auto *s : old_srvs) refs.hold(s, guest_release_cb);
+        for (auto &v : old_vals) hold_variant_clear(refs, v);
         return S_OK;
     }
 
@@ -4603,20 +4672,26 @@ class ACLMultiImpl final : public IACList_ {
                 if (!b) break;
 
                 WCHAR *item = nullptr;
+                CoMemGuard item_g;
                 ULONG sub_got = 0;
                 HRESULT shr = S_FALSE;
-                IEnumString_ *es = nullptr;
-                if (b->ptr && guest_qi(b->ptr, IID_IEnumString_, (void **)&es) == S_OK && es) {
-                    if (guest_com_ok(es, 4)) { tt::AppCall app; shr = es->Next(1, &item, &sub_got); }
-                    guest_release(es);
+                {
+                    ComBoxPin pin(b);
+                    IEnumString_ *es = nullptr;
+                    if (b->ptr && guest_qi(b->ptr, IID_IEnumString_, (void **)&es) == S_OK && es) {
+                        GuestRef es_g(es);
+                        if (guest_com_ok(es, 4)) {
+                            tt::AppCall app;
+                            shr = es->Next(1, &item, &sub_got);
+                        }
+                        if (item) item_g.reset(item);
+                    }
                 }
-                b->unpin();
                 if (shr >= 0 && sub_got >= 1) {
-                    rgelt[0] = item;
+                    rgelt[0] = static_cast<WCHAR *>(item_g.release());
                     if (pceltFetched) *pceltFetched = 1;
                     return S_OK;
                 }
-                if (item) tt_CoTaskMemFree(item);
 
                 pthread_mutex_lock(&owner_->mu_);
                 if (owner_->cur_idx_ == idx) owner_->cur_idx_++;
@@ -4637,13 +4712,14 @@ class ACLMultiImpl final : public IACList_ {
             snap = owner_->items_;
             for (auto *b : snap) if (b) b->pin();
             pthread_mutex_unlock(&owner_->mu_);
+            tt::CallRefs refs;
+            for (auto *b : snap) if (b) refs.hold(b, combox_unpin_cb);
             for (auto *b : snap) {
                 IEnumString_ *es = nullptr;
                 if (b && b->ptr && guest_qi(b->ptr, IID_IEnumString_, (void **)&es) == S_OK && es) {
+                    GuestRef es_g(es);
                     if (guest_com_ok(es, 6)) { tt::AppCall app; es->Reset(); }
-                    guest_release(es);
                 }
-                if (b) b->unpin();
             }
             return S_OK;
         }
@@ -4714,23 +4790,21 @@ public:
         snap = items_;
         for (auto *b : snap) b->pin();
         pthread_mutex_unlock(&mu_);
-        HRESULT ret = S_OK;
+        tt::CallRefs refs;
+        for (auto *b : snap) if (b) refs.hold(b, combox_unpin_cb);
         for (size_t i = 0; i < snap.size(); i++) {
             ComBox *b = snap[i];
             IACList_ *acl = nullptr;
-            if (b->ptr && guest_qi(b->ptr, IID_IACList_, (void **)&acl) == S_OK && acl) {
+            if (b && b->ptr && guest_qi(b->ptr, IID_IACList_, (void **)&acl) == S_OK && acl) {
                 HRESULT hr = E_POINTER;
-                if (guest_com_ok(acl, 4)) { tt::AppCall app; hr = acl->Expand(pszExpand); }
-                guest_release(acl);
-                if (hr != S_OK && hr != S_FALSE && hr != E_NOTIMPL) {
-                    ret = hr;
-                    for (size_t j = i; j < snap.size(); j++) snap[j]->unpin();
-                    return ret;
+                {
+                    GuestRef acl_g(acl);
+                    if (guest_com_ok(acl, 4)) { tt::AppCall app; hr = acl->Expand(pszExpand); }
                 }
+                if (hr != S_OK && hr != S_FALSE && hr != E_NOTIMPL) return hr;
             }
-            b->unpin();
         }
-        return ret;
+        return S_OK;
     }
 };
 
@@ -5211,12 +5285,24 @@ public:
         LONG refs_ = 1;
         std::vector<IShellItem_ *> items_;
         size_t pos_ = 0;
-        explicit EnumShellItemsImpl(const std::vector<IShellItem_ *> &src, size_t pos = 0) : pos_(pos)
+        explicit EnumShellItemsImpl(std::vector<IShellItem_ *> owned, size_t pos = 0)
+            : items_(std::move(owned)), pos_(pos) {}
+        static EnumShellItemsImpl *create(const std::vector<IShellItem_ *> &src, size_t pos = 0)
         {
-            items_.reserve(src.size());
+            tt::CallRefs refs;
+            std::vector<IShellItem_ *> copy;
+            copy.reserve(src.size());
             for (IShellItem_ *it : src) {
-                if (it && guest_com_ok(it, 3)) { guest_addref(it); items_.push_back(it); }
+                if (it && guest_com_ok(it, 3)) {
+                    guest_addref(it);
+                    refs.hold(it, guest_release_cb);
+                    copy.push_back(it);
+                }
             }
+            auto *en = new (std::nothrow) EnumShellItemsImpl(std::move(copy), pos);
+            if (!en) return nullptr;
+            for (IShellItem_ *it : en->items_) refs.give(it);
+            return en;
         }
         ~EnumShellItemsImpl()
         {
@@ -5242,11 +5328,17 @@ public:
                 if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(IShellItem_ *), &bytes) || !tt_mem_writable(rgelt, bytes))
                     return E_POINTER;
             }
+            tt::CallRefs refs;
             ULONG n = 0;
             while (n < celt && pos_ < items_.size()) {
                 IShellItem_ *it = items_[pos_++];
-                if (it && guest_com_ok(it, 3)) { guest_addref(it); rgelt[n++] = it; }
+                if (it && guest_com_ok(it, 3)) {
+                    guest_addref(it);
+                    refs.hold(it, guest_release_cb);
+                    rgelt[n++] = it;
+                }
             }
+            for (ULONG i = 0; i < n; i++) refs.give(rgelt[i]);
             if (pceltFetched) *pceltFetched = n;
             return n == celt ? S_OK : S_FALSE;
         }
@@ -5260,7 +5352,7 @@ public:
         virtual HRESULT WINAPI Clone(void **ppenum)
         {
             if (!tt_probe_out_ptr(ppenum)) return E_POINTER;
-            *ppenum = new (std::nothrow) EnumShellItemsImpl(items_, pos_);
+            *ppenum = create(items_, pos_);
             return *ppenum ? S_OK : E_OUTOFMEMORY;
         }
     };
@@ -5272,7 +5364,7 @@ public:
         static constexpr GUID kBHID_EnumItems = { 0x94f60519, 0x2850, 0x4924, { 0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39 } };
         static constexpr GUID kBHID_PropertyStore = { 0x0384e1a4, 0x1523, 0x439c, { 0xa4, 0xc8, 0xab, 0x91, 0x10, 0x52, 0xf5, 0x86 } };
         if (bid == kBHID_EnumItems) {
-            auto *en = new (std::nothrow) EnumShellItemsImpl(items_);
+            auto *en = EnumShellItemsImpl::create(items_);
             if (!en) return E_OUTOFMEMORY;
             HRESULT hr = en->QueryInterface(rid, ppv);
             en->Release();
@@ -5316,7 +5408,7 @@ public:
     HRESULT WINAPI EnumItems(void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
-        *out = new (std::nothrow) EnumShellItemsImpl(items_);
+        *out = EnumShellItemsImpl::create(items_);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -5348,58 +5440,54 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         HRESULT WINAPI DragEnter(tt::IUnknown *, DWORD grfKeyState, POINT_, DWORD *pdwEffect) override
         {
             if (!tt_probe_write_obj(pdwEffect)) return E_POINTER;
-            ComBox *dhb = owner_->acquire_drop_handler();
+            ComBoxPin dh_pin(owner_->acquire_drop_handler());
             HRESULT hr = S_OK;
-            if (dhb && dhb->ptr && guest_com_ok(dhb->ptr, 9)) {
-                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dhb->ptr);
+            if (dh_pin.ptr && dh_pin.ptr->ptr && guest_com_ok(dh_pin.ptr->ptr, 9)) {
+                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dh_pin.ptr->ptr);
                 tt::AppCall app;
                 hr = dh->OnDragEnter(nullptr, nullptr, TRUE, grfKeyState, pdwEffect);
             } else {
                 *pdwEffect = 0;
             }
-            if (dhb) dhb->unpin();
             return hr;
         }
         HRESULT WINAPI DragOver(DWORD grfKeyState, POINT_, DWORD *pdwEffect) override
         {
             if (!tt_probe_write_obj(pdwEffect)) return E_POINTER;
-            ComBox *dhb = owner_->acquire_drop_handler();
+            ComBoxPin dh_pin(owner_->acquire_drop_handler());
             HRESULT hr = S_OK;
-            if (dhb && dhb->ptr && guest_com_ok(dhb->ptr, 9)) {
-                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dhb->ptr);
+            if (dh_pin.ptr && dh_pin.ptr->ptr && guest_com_ok(dh_pin.ptr->ptr, 9)) {
+                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dh_pin.ptr->ptr);
                 tt::AppCall app;
                 hr = dh->OnDragOver(nullptr, nullptr, grfKeyState, pdwEffect);
             } else {
                 *pdwEffect = 0;
             }
-            if (dhb) dhb->unpin();
             return hr;
         }
         HRESULT WINAPI DragLeave() override
         {
-            ComBox *dhb = owner_->acquire_drop_handler();
+            ComBoxPin dh_pin(owner_->acquire_drop_handler());
             HRESULT hr = S_OK;
-            if (dhb && dhb->ptr && guest_com_ok(dhb->ptr, 9)) {
-                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dhb->ptr);
+            if (dh_pin.ptr && dh_pin.ptr->ptr && guest_com_ok(dh_pin.ptr->ptr, 9)) {
+                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dh_pin.ptr->ptr);
                 tt::AppCall app;
                 hr = dh->OnDragLeave(nullptr);
             }
-            if (dhb) dhb->unpin();
             return hr;
         }
         HRESULT WINAPI Drop(tt::IUnknown *, DWORD grfKeyState, POINT_, DWORD *pdwEffect) override
         {
             if (!tt_probe_write_obj(pdwEffect)) return E_POINTER;
-            ComBox *dhb = owner_->acquire_drop_handler();
+            ComBoxPin dh_pin(owner_->acquire_drop_handler());
             HRESULT hr = S_OK;
-            if (dhb && dhb->ptr && guest_com_ok(dhb->ptr, 9)) {
-                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dhb->ptr);
+            if (dh_pin.ptr && dh_pin.ptr->ptr && guest_com_ok(dh_pin.ptr->ptr, 9)) {
+                auto *dh = static_cast<INameSpaceTreeControlDropHandler *>(dh_pin.ptr->ptr);
                 tt::AppCall app;
                 hr = dh->OnDrop(nullptr, nullptr, 0, grfKeyState, pdwEffect);
             } else {
                 *pdwEffect = 0;
             }
-            if (dhb) dhb->unpin();
             return hr;
         }
     };
@@ -5509,16 +5597,16 @@ public:
         NameSpaceTreeControlImpl *self = acquire_tv_owner(hwnd);
         void *orig = nullptr;
         if (self) {
+            SelfRef self_guard(self);
             pthread_mutex_lock(&self->mu_);
             orig = self->orig_tv_proc_;
             pthread_mutex_unlock(&self->mu_);
             if (msg == 0x0100 || msg == 0x0101 || msg == 0x0102 ||
                 msg == 0x0104 || msg == 0x0105 || msg == 0x0106) {
-                ComBox *evb = self->acquire_events();
-                if (evb) {
-                    auto *ev = static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr);
+                ComBoxPin ev_pin(self->acquire_events());
+                if (ev_pin.ptr) {
+                    auto *ev = static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr);
                     if (ev && guest_com_ok(ev, 9)) { tt::AppCall app; ev->OnKeyboardInput(msg, wp, lp); }
-                    evb->unpin();
                 }
             }
             if (msg == 0x0082 /* WM_NCDESTROY */) {
@@ -5526,9 +5614,7 @@ public:
                 tv_map().erase(hwnd);
                 pthread_mutex_unlock(&tv_map_mu());
             }
-            LRESULT res = (orig && cwp) ? cwp(orig, hwnd, msg, wp, lp) : (def ? def(hwnd, msg, wp, lp) : 0);
-            self->Release();
-            return res;
+            return (orig && cwp) ? cwp(orig, hwnd, msg, wp, lp) : (def ? def(hwnd, msg, wp, lp) : 0);
         }
         return def ? def(hwnd, msg, wp, lp) : 0;
     }
@@ -5542,6 +5628,7 @@ public:
             NameSpaceTreeControlImpl *self = gwl ? (NameSpaceTreeControlImpl *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
             if (self) {
                 self->AddRef();
+                SelfRef self_guard(self);
                 struct NMHDR_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
                 struct TVITEMW_n { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; };
                 struct NMTREEVIEWW_n { NMHDR_ hdr; UINT action; TVITEMW_n itemOld, itemNew; POINT_ ptDrag; };
@@ -5566,7 +5653,6 @@ public:
                         }
                     }
                 }
-                self->Release();
                 return call_def ? (def ? def(hwnd, msg, wp, lp) : 0) : 0;
             }
         }
@@ -5640,10 +5726,11 @@ private:
             }
         }
         pthread_mutex_unlock(&mu_);
+        ComBoxPin cb_pin(cb);
         if (need_pop && cb && cb->ptr) {
             IShellItem_ *psi = static_cast<IShellItem_ *>(cb->ptr);
-            ComBox *evb = acquire_events();
-            auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+            ComBoxPin ev_pin(acquire_events());
+            auto *ev = ev_pin.ptr ? static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr) : nullptr;
             if (ev && guest_com_ok(ev, 10)) { tt::AppCall app; ev->OnBeforeExpand(psi); }
             int nkids = populate_children(cb, psi, false);
             HWND tv = get_tv_hwnd();
@@ -5657,9 +5744,7 @@ private:
                     sm(tv, 0x113F /* TVM_SETITEMW */, 0, (LPARAM)&tvi);
                 }
             }
-            if (evb) evb->unpin();
         }
-        if (cb) cb->unpin();
     }
 
     void handle_tv_expanded(HANDLE hti)
@@ -5681,11 +5766,13 @@ private:
         }
         bool no_caret = (last_caret_hti_ == nullptr);
         pthread_mutex_unlock(&mu_);
+        ComBoxPin cb_pin(cb);
         if (cb && cb->ptr) {
-            ComBox *evb = acquire_events();
-            auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
-            if (ev && guest_com_ok(ev, 11)) { tt::AppCall app; ev->OnAfterExpand(static_cast<IShellItem_ *>(cb->ptr)); }
-            if (evb) evb->unpin();
+            {
+                ComBoxPin ev_pin(acquire_events());
+                auto *ev = ev_pin.ptr ? static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr) : nullptr;
+                if (ev && guest_com_ok(ev, 11)) { tt::AppCall app; ev->OnAfterExpand(static_cast<IShellItem_ *>(cb->ptr)); }
+            }
             if (is_root && !any_sel && no_caret) {
                 HWND tv = get_tv_hwnd();
                 if (tv) {
@@ -5694,7 +5781,6 @@ private:
                 }
             }
         }
-        if (cb) cb->unpin();
     }
 
     void handle_tv_collapsed(HANDLE hti)
@@ -5729,16 +5815,16 @@ private:
         }
         pthread_mutex_unlock(&mu_);
         if (changed && new_hti) {
-            ComBox *evb = acquire_events();
-            auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+            ComBoxPin ev_pin(acquire_events());
+            auto *ev = ev_pin.ptr ? static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr) : nullptr;
             if (ev && guest_com_ok(ev, 8)) {
                 IShellItemArray_ *arr = nullptr;
                 if (GetSelectedItems(&arr) == S_OK && arr) {
-                    { tt::AppCall app; ev->OnSelectionChanged(arr); }
-                    arr->Release();
+                    SelfRef arr_g(arr);
+                    tt::AppCall app;
+                    ev->OnSelectionChanged(arr);
                 }
             }
-            if (evb) evb->unpin();
         }
     }
 
@@ -5753,6 +5839,7 @@ private:
     int populate_children(ComBox *parent_box, IShellItem_ *parent_item, bool send_expand = true)
     {
         if (!parent_box || !parent_item) return 0;
+        tt::CallRefs refs;
         std::vector<std::pair<std::u16string, ComBox *>> kids;
         IEnumShellItems_nstc_ *es = nullptr;
         HRESULT bhr = E_FAIL;
@@ -5761,6 +5848,7 @@ private:
             bhr = parent_item->BindToHandler(nullptr, BHID_EnumItems_nstc_, IID_IEnumShellItems_nstc_, (void **)&es);
         }
         if (bhr == S_OK && es) {
+            GuestRef es_g(es);
             if (guest_com_ok(es, 4)) {
                 IShellItem_ *child = nullptr;
                 ULONG got = 0;
@@ -5768,14 +5856,17 @@ private:
                     HRESULT nhr;
                     { tt::AppCall app; nhr = es->Next(1, &child, &got); }
                     if (nhr != S_OK || got != 1 || !child) break;
+                    GuestRef child_g(child);
                     std::u16string nm = item_display_name(child, 0 /* SIGDN_NORMALDISPLAY */);
                     ComBox *cb = new (std::nothrow) ComBox(child);
-                    if (cb) kids.push_back({ std::move(nm), cb });
-                    else guest_release(child);
+                    if (cb) {
+                        child_g.release();
+                        refs.hold(cb, combox_unpin_cb);
+                        kids.push_back({ std::move(nm), cb });
+                    }
                     child = nullptr;
                 }
             }
-            guest_release(es);
         }
         if (kids.empty()) {
             std::u16string path = item_display_name(parent_item, 0x80058000 /* SIGDN_FILESYSPATH */);
@@ -5807,8 +5898,12 @@ private:
                             IShellItem_ *child = nullptr;
                             if (scipn((const WCHAR *)full.c_str(), nullptr, &IID_IShellItem_p2, (void **)&child) == S_OK && child) {
                                 ComBox *cb = new (std::nothrow) ComBox(child);
-                                if (cb) kids.push_back({ n, cb });
-                                else child->Release();
+                                if (cb) {
+                                    refs.hold(cb, combox_unpin_cb);
+                                    kids.push_back({ n, cb });
+                                } else {
+                                    child->Release();
+                                }
                             }
                         } while (kids.size() < 256 && fnf(h, &fd));
                         fc(h);
@@ -5821,53 +5916,49 @@ private:
         /* Re-resolve parent_box under mu_ to avoid TOCTOU stale parent_idx or self-cycle. */
         HANDLE parent_hti = nullptr;
         std::vector<std::pair<std::u16string, ComBox *>> tv_pending;
-        std::vector<ComBox *> drop;
         pthread_mutex_lock(&mu_);
         int cur_idx = -1;
         for (size_t i = 0; i < nodes_.size(); i++) {
             if (nodes_[i].box == parent_box) { cur_idx = (int)i; parent_hti = nodes_[i].hti; break; }
         }
-        if (cur_idx < 0) {
-            for (auto &k : kids) drop.push_back(k.second);
-        } else {
+        if (cur_idx >= 0) {
             for (auto &k : kids) {
                 TreeNode cn;
                 cn.box = k.second;
                 cn.parent = cur_idx;
                 nodes_.push_back(cn);
-                k.second->pin();
+                k.second->pin(); /* 1 ref owned by nodes_, 1 ref still held in `refs` for tv_pending */
                 tv_pending.push_back(k);
             }
         }
         HWND tv = hwnd_tv_;
         pthread_mutex_unlock(&mu_);
 
-        for (auto *b : drop) if (b) b->unpin();
-        ComBox *evb = acquire_events();
-        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
-        for (auto &k : tv_pending) {
-            DWORD attrs = 0;
-            int has_kids = 0;
-            if (k.second->ptr && guest_com_ok(k.second->ptr, 7)) {
-                HRESULT ahr;
-                { tt::AppCall app; ahr = static_cast<IShellItem_ *>(k.second->ptr)->GetAttributes(0x20000000u /* SFGAO_FOLDER */, &attrs); }
-                if (ahr == S_OK && (attrs & 0x20000000u)) has_kids = 1;
-            }
-            HANDLE chti = tv_insert(parent_hti, k.first, (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */, has_kids);
-            if (chti) {
-                pthread_mutex_lock(&mu_);
-                for (auto &n : nodes_) {
-                    if (n.box == k.second) { n.hti = chti; break; }
+        {
+            ComBoxPin ev_pin(acquire_events());
+            auto *ev = ev_pin.ptr ? static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr) : nullptr;
+            for (auto &k : tv_pending) {
+                DWORD attrs = 0;
+                int has_kids = 0;
+                if (k.second->ptr && guest_com_ok(k.second->ptr, 7)) {
+                    HRESULT ahr;
+                    { tt::AppCall app; ahr = static_cast<IShellItem_ *>(k.second->ptr)->GetAttributes(0x20000000u /* SFGAO_FOLDER */, &attrs); }
+                    if (ahr == S_OK && (attrs & 0x20000000u)) has_kids = 1;
                 }
-                pthread_mutex_unlock(&mu_);
+                HANDLE chti = tv_insert(parent_hti, k.first, (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */, has_kids);
+                if (chti) {
+                    pthread_mutex_lock(&mu_);
+                    for (auto &n : nodes_) {
+                        if (n.box == k.second) { n.hti = chti; break; }
+                    }
+                    pthread_mutex_unlock(&mu_);
+                }
+                if (ev && k.second->ptr && guest_com_ok(ev, 16)) {
+                    tt::AppCall app;
+                    ev->OnItemAdded(static_cast<IShellItem_ *>(k.second->ptr), FALSE);
+                }
             }
-            if (ev && k.second->ptr && guest_com_ok(ev, 16)) {
-                tt::AppCall app;
-                ev->OnItemAdded(static_cast<IShellItem_ *>(k.second->ptr), FALSE);
-            }
-            k.second->unpin();
         }
-        if (evb) evb->unpin();
         if (send_expand && tv && parent_hti) {
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
                 sm(tv, 0x1102 /* TVM_EXPAND */, 2 /* TVE_EXPAND */, (LPARAM)parent_hti);
@@ -5885,12 +5976,12 @@ private:
             snap.push_back(n.box);
         }
         pthread_mutex_unlock(&mu_);
-        int found = -1;
+        tt::CallRefs refs;
+        for (auto *b : snap) if (b) refs.hold(b, combox_unpin_cb);
         for (size_t i = 0; i < snap.size(); i++) {
-            if (found < 0 && snap[i] && items_match(static_cast<IShellItem_ *>(snap[i]->ptr), psi)) found = (int)i;
-            if (snap[i]) snap[i]->unpin();
+            if (snap[i] && items_match(static_cast<IShellItem_ *>(snap[i]->ptr), psi)) return (int)i;
         }
-        return found;
+        return -1;
     }
 
     std::vector<int> visible_order_locked() const
@@ -5979,9 +6070,8 @@ public:
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
         auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
         auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
-        struct SelfPin { NameSpaceTreeControlImpl *s; ~SelfPin() { s->Release(); } };
         AddRef();
-        SelfPin pin{ this };
+        SelfRef pin(this);
         HWND host = nullptr, tv = nullptr, old_host = nullptr;
         if (cw) {
             int w = rc.right - rc.left, h = rc.bottom - rc.top;
@@ -6065,26 +6155,30 @@ public:
         INameSpaceTreeControlEvents_ *ev = nullptr;
         INameSpaceTreeControlDropHandler *dh = nullptr;
         tt::IUnknown *cd = nullptr;
+        GuestRef ev_g, dh_g;
         (void)guest_qi(punk, IID_INameSpaceTreeControlEvents_, (void **)&ev);
+        if (ev && guest_com_ok(ev, 3)) ev_g.reset(ev); else ev = nullptr;
         (void)guest_qi(punk, IID_INameSpaceTreeControlDropHandler, (void **)&dh);
+        if (dh && guest_com_ok(dh, 9)) dh_g.reset(dh);
+        else { if (dh) guest_release(dh); dh = nullptr; }
         (void)guest_qi(punk, IID_INameSpaceTreeControlCustomDraw_, (void **)&cd);
         if (cd) guest_release(cd);
-        if (ev && !guest_com_ok(ev, 3)) { ev = nullptr; }
-        if (dh && !guest_com_ok(dh, 9)) { guest_release(dh); dh = nullptr; }
         if (!ev && !dh) return E_FAIL;
         ComBox *box = ev ? new (std::nothrow) ComBox(ev) : nullptr;
-        if (ev && !box) { guest_release(ev); if (dh) guest_release(dh); return E_OUTOFMEMORY; }
+        if (ev && !box) return E_OUTOFMEMORY;
+        ev_g.release();
+        ComBoxPin box_g(box);
         ComBox *dhbox = dh ? new (std::nothrow) ComBox(dh) : nullptr;
-        if (dh && !dhbox) { if (box) box->unpin(); guest_release(dh); return E_OUTOFMEMORY; }
+        if (dh && !dhbox) return E_OUTOFMEMORY;
+        dh_g.release();
+        ComBoxPin dhbox_g(dhbox);
         pthread_mutex_lock(&mu_);
         if (events_box_ || drop_handler_box_) {
             pthread_mutex_unlock(&mu_);
-            if (box) box->unpin();
-            if (dhbox) dhbox->unpin();
             return E_FAIL;
         }
-        events_box_ = box;
-        drop_handler_box_ = dhbox;
+        events_box_ = box_g.release();
+        drop_handler_box_ = dhbox_g.release();
         pthread_mutex_unlock(&mu_);
         *pdwCookie = 1;
         return S_OK;
@@ -6099,8 +6193,8 @@ public:
         old_dh = drop_handler_box_;
         drop_handler_box_ = nullptr;
         pthread_mutex_unlock(&mu_);
-        if (old) old->unpin();
-        if (old_dh) old_dh->unpin();
+        ComBoxPin old_dh_g(old_dh);
+        ComBoxPin old_g(old);
         return S_OK;
     }
     HRESULT insert_root_at(int32_t iIndex, bool append, IShellItem_ *psiRoot, DWORD grfRootStyle)
@@ -6110,6 +6204,7 @@ public:
         guest_addref(psiRoot);
         ComBox *cb = new (std::nothrow) ComBox(psiRoot);
         if (!cb) { guest_release(psiRoot); return E_OUTOFMEMORY; }
+        ComBoxPin cb_pin(cb);
         std::u16string name = item_display_name(psiRoot, 0 /* SIGDN_NORMALDISPLAY */);
 
         HANDLE insert_after = (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */;
@@ -6153,11 +6248,13 @@ public:
             if (nodes_[i].parent >= (int)insert_pos) nodes_[i].parent++;
         }
         pthread_mutex_unlock(&mu_);
+        if (!expand) cb_pin.release(); /* ownership transferred to nodes_; if expand, cb_pin holds the extra pin */
 
-        ComBox *evb = acquire_events();
-        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
-        if (ev && guest_com_ok(ev, 16)) { tt::AppCall app; ev->OnItemAdded(psiRoot, TRUE); }
-        if (evb) evb->unpin();
+        {
+            ComBoxPin ev_pin(acquire_events());
+            auto *ev = ev_pin.ptr ? static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr) : nullptr;
+            if (ev && guest_com_ok(ev, 16)) { tt::AppCall app; ev->OnItemAdded(psiRoot, TRUE); }
+        }
         if (expand) {
             HWND tv = get_tv_hwnd();
             if (tv && hti) {
@@ -6172,7 +6269,6 @@ public:
                     }
                 }
             }
-            cb->unpin();
         }
         return S_OK;
     }
@@ -6226,20 +6322,20 @@ public:
             nodes_.swap(keep);
         }
         pthread_mutex_unlock(&mu_);
+        tt::CallRefs refs;
+        for (auto *b : drop) if (b) refs.hold(b, combox_unpin_cb);
         if (tv && del_hti) {
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
                 sm(tv, 0x1101 /* TVM_DELETEITEM */, 0, (LPARAM)del_hti);
         }
-        ComBox *evb = acquire_events();
-        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+        ComBoxPin ev_pin(acquire_events());
+        auto *ev = ev_pin.ptr ? static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr) : nullptr;
         for (size_t i = drop.size(); i-- > 0;) {
             if (ev && drop[i] && drop[i]->ptr && guest_com_ok(ev, 17)) {
                 tt::AppCall app;
                 ev->OnItemDeleted(static_cast<IShellItem_ *>(drop[i]->ptr), i == 0 ? TRUE : FALSE);
             }
-            if (drop[i]) drop[i]->unpin();
         }
-        if (evb) evb->unpin();
         return drop.empty() ? E_FAIL : S_OK;
     }
     HRESULT WINAPI RemoveAllRoots() override
@@ -6251,17 +6347,17 @@ public:
         drop.swap(nodes_);
         last_caret_hti_ = nullptr;
         pthread_mutex_unlock(&mu_);
+        tt::CallRefs refs;
+        for (auto &n : drop) if (n.box) refs.hold(n.box, combox_unpin_cb);
         tv_clear();
-        ComBox *evb = acquire_events();
-        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+        ComBoxPin ev_pin(acquire_events());
+        auto *ev = ev_pin.ptr ? static_cast<INameSpaceTreeControlEvents_ *>(ev_pin.ptr->ptr) : nullptr;
         for (auto &n : drop) {
             if (ev && n.parent == -1 && n.box && n.box->ptr && guest_com_ok(ev, 17)) {
                 tt::AppCall app;
                 ev->OnItemDeleted(static_cast<IShellItem_ *>(n.box->ptr), TRUE);
             }
-            if (n.box) n.box->unpin();
         }
-        if (evb) evb->unpin();
         return S_OK;
     }
     HRESULT WINAPI GetRootItems(IShellItemArray_ **ppsiaRootItems) override
@@ -6274,15 +6370,21 @@ public:
         }
         pthread_mutex_unlock(&mu_);
         if (snap.empty()) return E_INVALIDARG;
+        tt::CallRefs refs;
+        for (auto *b : snap) refs.hold(b, combox_unpin_cb);
         std::vector<IShellItem_ *> roots;
         roots.reserve(snap.size());
         for (auto *b : snap) {
             IShellItem_ *it = static_cast<IShellItem_ *>(b->ptr);
-            if (it && guest_com_ok(it, 3)) { guest_addref(it); roots.push_back(it); }
-            b->unpin();
+            if (it && guest_com_ok(it, 3)) {
+                guest_addref(it);
+                refs.hold(it, guest_release_cb);
+                roots.push_back(it);
+            }
         }
-        auto *arr = new (std::nothrow) NstcItemArrayImpl(std::move(roots));
-        if (!arr) { for (auto *it : roots) if (it) guest_release(it); return E_OUTOFMEMORY; }
+        auto *arr = new (std::nothrow) NstcItemArrayImpl(roots);
+        if (!arr) return E_OUTOFMEMORY;
+        for (auto *it : roots) refs.give(it);
         *ppsiaRootItems = arr;
         return S_OK;
     }
@@ -6319,12 +6421,15 @@ public:
                     }
                     pthread_mutex_unlock(&mu_);
                     HANDLE anc_hti = nullptr;
-                    for (auto &c : cands) {
-                        if (!anc_hti && c.first->ptr) {
-                            std::u16string ap = item_display_name(static_cast<IShellItem_ *>(c.first->ptr), 0x80058000);
-                            if (path_is_ancestor(ap, target_path)) anc_hti = c.second;
+                    {
+                        tt::CallRefs crefs;
+                        for (auto &c : cands) crefs.hold(c.first, combox_unpin_cb);
+                        for (auto &c : cands) {
+                            if (!anc_hti && c.first->ptr) {
+                                std::u16string ap = item_display_name(static_cast<IShellItem_ *>(c.first->ptr), 0x80058000);
+                                if (path_is_ancestor(ap, target_path)) anc_hti = c.second;
+                            }
                         }
-                        c.first->unpin();
                     }
                     if (!anc_hti) break;
                     handle_tv_expanding(anc_hti);
@@ -6429,15 +6534,21 @@ public:
         }
         pthread_mutex_unlock(&mu_);
         if (snap.empty()) return E_FAIL;
+        tt::CallRefs refs;
+        for (auto *b : snap) refs.hold(b, combox_unpin_cb);
         std::vector<IShellItem_ *> sel;
         sel.reserve(snap.size());
         for (auto *b : snap) {
             IShellItem_ *it = static_cast<IShellItem_ *>(b->ptr);
-            if (it && guest_com_ok(it, 3)) { guest_addref(it); sel.push_back(it); }
-            b->unpin();
+            if (it && guest_com_ok(it, 3)) {
+                guest_addref(it);
+                refs.hold(it, guest_release_cb);
+                sel.push_back(it);
+            }
         }
-        auto *arr = new (std::nothrow) NstcItemArrayImpl(std::move(sel));
-        if (!arr) { for (auto *it : sel) if (it) guest_release(it); return E_OUTOFMEMORY; }
+        auto *arr = new (std::nothrow) NstcItemArrayImpl(sel);
+        if (!arr) return E_OUTOFMEMORY;
+        for (auto *it : sel) refs.give(it);
         *psiaItems = arr;
         return S_OK;
     }
@@ -6498,10 +6609,10 @@ public:
         if (found) found->pin();
         pthread_mutex_unlock(&mu_);
         if (!found) return E_FAIL;
+        ComBoxPin found_pin(found);
         IShellItem_ *it = static_cast<IShellItem_ *>(found->ptr);
         if (it && guest_com_ok(it, 3)) guest_addref(it);
         else it = nullptr;
-        found->unpin();
         if (!it) return E_FAIL;
         *ppsiNext = it;
         return S_OK;
@@ -6531,10 +6642,10 @@ public:
         }
         pthread_mutex_unlock(&mu_);
         if (!hit) return S_FALSE;
+        ComBoxPin hit_pin(hit);
         IShellItem_ *it = static_cast<IShellItem_ *>(hit->ptr);
         if (it && guest_com_ok(it, 3)) guest_addref(it);
         else it = nullptr;
-        hit->unpin();
         if (!it) return S_FALSE;
         *ppsiOut = it;
         return S_OK;
@@ -7460,8 +7571,9 @@ public:
         pthread_mutex_unlock(&mu_);
         HRESULT hr = S_OK;
         if (b) {
-            { tt::AppCall app; hr = tt_VariantCopy(out, &b->val); }
-            b->unpin();
+            VarBoxPin pin(b);
+            tt::AppCall app;
+            hr = tt_VariantCopy(out, &b->val);
         }
         return hr;
     }
@@ -7578,8 +7690,9 @@ public:
         pthread_mutex_unlock(&mu_);
         HRESULT hr = S_OK;
         if (b) {
-            { tt::AppCall app; hr = tt_VariantCopy(p, &b->val); }
-            b->unpin();
+            VarBoxPin pin(b);
+            tt::AppCall app;
+            hr = tt_VariantCopy(p, &b->val);
         }
         return hr;
     }
@@ -7748,15 +7861,18 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
                 out.push_back(b);
             }
             pthread_mutex_unlock(&owner_->mu_);
+            tt::CallRefs refs;
+            for (auto *b : out) refs.hold(b, combox_unpin_cb);
             for (size_t i = 0; i < out.size(); i++) {
                 if (out[i]->ptr && guest_com_ok(out[i]->ptr, 3)) {
                     guest_addref(out[i]->ptr);
+                    refs.hold(out[i]->ptr, guest_release_cb);
                     rgelt[i] = out[i]->ptr;
                 } else {
                     rgelt[i] = nullptr;
                 }
-                out[i]->unpin();
             }
+            for (size_t i = 0; i < out.size(); i++) if (rgelt[i]) refs.give(rgelt[i]);
             if (pceltFetched) *pceltFetched = (ULONG)out.size();
             return out.size() == celt ? S_OK : S_FALSE;
         }
@@ -7826,13 +7942,17 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
                 snap.push_back(b);
             }
             pthread_mutex_unlock(&owner_->mu_);
+            tt::CallRefs refs;
+            for (auto *b : snap) refs.hold(b, combox_unpin_cb);
             ULONG got = 0;
             for (size_t i = 0; i < snap.size(); i++) {
                 void *qi_out = nullptr;
-                if (snap[i]->ptr && guest_qi(snap[i]->ptr, id, &qi_out) == S_OK && qi_out)
+                if (snap[i]->ptr && guest_qi(snap[i]->ptr, id, &qi_out) == S_OK && qi_out) {
+                    refs.hold(qi_out, guest_release_cb);
                     rgelt[got++] = qi_out;
-                snap[i]->unpin();
+                }
             }
+            for (ULONG i = 0; i < got; i++) refs.give(rgelt[i]);
             if (pceltFetched) *pceltFetched = got;
             return got == celt ? S_OK : S_FALSE;
         }
@@ -7939,9 +8059,8 @@ public:
         }
         pthread_mutex_unlock(&mu_);
         if (!b || !b->ptr) { if (b) b->unpin(); return E_INVALIDARG; }
-        HRESULT hr = guest_qi(b->ptr, id, ppv);
-        b->unpin();
-        return hr;
+        ComBoxPin pin(b);
+        return guest_qi(b->ptr, id, ppv);
     }
     HRESULT WINAPI AddObject(tt::IUnknown *punk) override
     {
@@ -7964,32 +8083,25 @@ public:
         { tt::AppCall app; hr = poaSource->GetCount(&cnt); }
         if (hr < 0) return hr;
         if (cnt > 1000000u) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
         std::vector<ComBox *> fetched;
         fetched.reserve(cnt);
         for (UINT i = 0; i < cnt; i++) {
             tt::IUnknown *u = nullptr;
             { tt::AppCall app; hr = poaSource->GetAt(i, IID_IUnknown, (void **)&u); }
-            if (hr < 0) {
-                for (auto *b : fetched) b->unpin();
-                return hr;
-            }
+            if (hr < 0) return hr;
             if (u) {
-                if (!guest_com_ok(u, 3)) {
-                    for (auto *fb : fetched) fb->unpin();
-                    return E_POINTER;
-                }
+                if (!guest_com_ok(u, 3)) return E_POINTER;
                 ComBox *b = new (std::nothrow) ComBox(u);
-                if (!b) {
-                    guest_release(u);
-                    for (auto *fb : fetched) fb->unpin();
-                    return E_OUTOFMEMORY;
-                }
+                if (!b) { guest_release(u); return E_OUTOFMEMORY; }
+                refs.hold(b, combox_unpin_cb);
                 fetched.push_back(b);
             }
         }
         pthread_mutex_lock(&mu_);
         items_.insert(items_.end(), fetched.begin(), fetched.end());
         pthread_mutex_unlock(&mu_);
+        for (auto *b : fetched) refs.give(b);
         return S_OK;
     }
     HRESULT WINAPI RemoveObjectAt(UINT uiIndex) override
@@ -8014,7 +8126,8 @@ public:
         drop.swap(items_);
         enum_unk_.pos_ = 0;
         pthread_mutex_unlock(&mu_);
-        for (auto *b : drop) if (b) b->unpin();
+        tt::CallRefs refs;
+        for (auto *b : drop) if (b) refs.hold(b, combox_unpin_cb);
         return S_OK;
     }
 };
@@ -8757,12 +8870,13 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
         pthread_mutex_unlock(&mu_);
 
         if (!do_enum) return;
-        if (al_box) {
-            if (al_box->ptr && guest_com_ok(al_box->ptr, 4)) {
+        ComBoxPin es_pin(es_box);
+        {
+            ComBoxPin al_pin(al_box);
+            if (al_box && al_box->ptr && guest_com_ok(al_box->ptr, 4)) {
                 tt::AppCall app;
                 static_cast<IACList_ac *>(al_box->ptr)->Expand((const WCHAR *)expand_arg.c_str());
             }
-            al_box->unpin();
         }
         std::vector<std::u16string> fetched_items;
         if (es_box) {
@@ -8787,7 +8901,6 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
                     }
                 }
             }
-            es_box->unpin();
         }
         pthread_mutex_lock(&mu_);
         items_ = std::move(fetched_items);
@@ -8991,12 +9104,11 @@ public:
         }
         pthread_mutex_unlock(&g_ac_map_mu);
         if (!self || !orig) return def ? def(hwnd, msg, wp, lp) : 0;
+        SelfRef self_guard(self);
 
         if (msg == 0x0082 /* WM_NCDESTROY */) {
             self->detach_subclass();
-            LRESULT r = call_orig(orig, hwnd, msg, wp, lp, orig_u);
-            self->Release();
-            return r;
+            return call_orig(orig, hwnd, msg, wp, lp, orig_u);
         }
         if (msg == 0x000C /* WM_SETTEXT */) {
             LRESULT r = call_orig(orig, hwnd, msg, wp, lp, orig_u);
@@ -9005,7 +9117,6 @@ public:
             self->dd_sel_ = -1;
             self->dd_selected_.clear();
             pthread_mutex_unlock(&self->mu_);
-            self->Release();
             return r;
         }
         if (msg == 0x0100 /* WM_KEYDOWN */ && (wp == 0x28 /* VK_DOWN */ || wp == 0x26 /* VK_UP */)) {
@@ -9031,21 +9142,16 @@ public:
             pthread_mutex_unlock(&self->mu_);
             if (handled) {
                 set_orig_text(orig, hwnd, set_txt, set_txt.size(), set_txt.size(), orig_u);
-                self->Release();
                 return 0;
             }
-            self->Release();
             return call_orig(orig, hwnd, msg, wp, lp, orig_u);
         }
         if (msg == 0x0102 /* WM_CHAR */) {
             LRESULT r = call_orig(orig, hwnd, msg, wp, lp, orig_u);
             self->handle_char(hwnd, wp, orig, orig_u);
-            self->Release();
             return r;
         }
-        LRESULT r = call_orig(orig, hwnd, msg, wp, lp, orig_u);
-        self->Release();
-        return r;
+        return call_orig(orig, hwnd, msg, wp, lp, orig_u);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -9085,14 +9191,17 @@ public:
         static const GUID kIID_IACList     = { 0x77A130B0, 0x94FD, 0x11D0, { 0xA5, 0x44, 0x00, 0xC0, 0x4F, 0xD7, 0xD0, 0x62 } };
         IEnumString_ac *es = nullptr;
         IACList_ac *al = nullptr;
+        GuestRef es_g, al_g;
         (void)guest_qi(punkACL, kIID_IEnumString, (void **)&es);
+        if (es) es_g.reset(es);
         (void)guest_qi(punkACL, kIID_IACList, (void **)&al);
+        if (al) al_g.reset(al);
         guest_addref(punkACL);
 
         ComBox *es_box = es ? new (std::nothrow) ComBox(es) : nullptr;
-        if (es && !es_box) guest_release(es);
+        if (es_box) es_g.release();
         ComBox *al_box = al ? new (std::nothrow) ComBox(al) : nullptr;
-        if (al && !al_box) guest_release(al);
+        if (al_box) al_g.release();
 
         pthread_mutex_lock(&mu_);
         tt::IUnknown *old = acl_;
@@ -9102,9 +9211,11 @@ public:
         enum_box_ = es_box;
         ac_box_ = al_box;
         pthread_mutex_unlock(&mu_);
-        if (old_es) old_es->unpin();
-        if (old_al) old_al->unpin();
-        if (old) guest_release(old);
+        {
+            GuestRef old_g(old);
+            ComBoxPin old_al_g(old_al);
+            ComBoxPin old_es_g(old_es);
+        }
 
         auto iwu = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindowUnicode");
         tt_window *tw = tt_window_get(hwndEdit);
@@ -9369,16 +9480,16 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             ComBox *b = owner_->site_;
             if (b) b->pin();
             pthread_mutex_unlock(&owner_->mu_);
+            ComBoxPin pin(b);
             HRESULT hr = E_NOINTERFACE;
             if (b && b->ptr) {
                 static const GUID kIID_SP = { 0x6d5140c1, 0x7436, 0x11ce, { 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa } };
                 IServiceProvider_p2 *sp = nullptr;
                 if (guest_qi(b->ptr, kIID_SP, (void **)&sp) == S_OK && sp) {
+                    GuestRef sp_g(sp);
                     if (guest_com_ok(sp, 4)) { tt::AppCall app; hr = sp->QueryService(svc, id, ppv); }
-                    guest_release(sp);
                 }
             }
-            if (b) b->unpin();
             return hr;
         }
     };
@@ -9402,9 +9513,8 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             if (b) b->pin();
             pthread_mutex_unlock(&owner_->mu_);
             if (!b) return E_FAIL;
-            HRESULT hr = b->ptr ? guest_qi(b->ptr, id, ppvSite) : E_FAIL;
-            b->unpin();
-            return hr;
+            ComBoxPin pin(b);
+            return b->ptr ? guest_qi(b->ptr, id, ppvSite) : E_FAIL;
         }
     };
     struct InputTearOff final : public IInputObject_p2 {
@@ -9598,9 +9708,8 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             if (it != owner_->toolbars_.end() && it->second) { b = it->second; b->pin(); }
             pthread_mutex_unlock(&owner_->mu_);
             if (!b) return E_FAIL;
-            HRESULT hr = b->ptr ? guest_qi(b->ptr, id, ppvObj) : E_FAIL;
-            b->unpin();
-            return hr;
+            ComBoxPin pin(b);
+            return b->ptr ? guest_qi(b->ptr, id, ppvObj) : E_FAIL;
         }
     };
     struct PreviewFrameTearOff final : public IPreviewHandlerFrame {
@@ -9710,7 +9819,8 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         ComBox *b = site_;
         if (b) b->pin();
         pthread_mutex_unlock(&mu_);
-        if (!b || !b->ptr) { if (b) b->unpin(); return; }
+        ComBoxPin b_pin(b);
+        if (!b || !b->ptr) return;
 
         static const GUID kIID_SP   = { 0x6d5140c1, 0x7436, 0x11ce, { 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa } };
         static const GUID kIID_CDB  = { 0x000214f1, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
@@ -9718,11 +9828,13 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         static const GUID kIID_EPV  = { 0xe07010ec, 0xbc17, 0x44c0, { 0x97, 0xb0, 0x46, 0xc7, 0xc9, 0x5b, 0x9e, 0xdc } };
         IServiceProvider_p2 *sp = nullptr;
         if (guest_qi(b->ptr, kIID_SP, (void **)&sp) == S_OK && sp) {
+            GuestRef sp_g(sp);
             if (guest_com_ok(sp, 4)) {
                 ICommDlgBrowser3_p2 *cdb3 = nullptr;
                 HRESULT qhr1;
                 { tt::AppCall app; qhr1 = sp->QueryService(kIID_CDB, kIID_CDB3, (void **)&cdb3); }
                 if (qhr1 == S_OK && cdb3) {
+                    GuestRef cdb3_g(cdb3);
                     if (guest_com_ok(cdb3, 12)) {
                         DWORD vf = 0;
                         BYTE dummy_pidl[2] = { 0, 0 };
@@ -9732,12 +9844,12 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
                         cdb3->OnPreviewCreated(sv);
                         cdb3->OnStateChange(sv, 2 /* CDBOSC_SELCHANGE */);
                     }
-                    guest_release(cdb3);
                 }
                 IExplorerPaneVisibility_p2 *epv = nullptr;
                 HRESULT qhr2;
                 { tt::AppCall app; qhr2 = sp->QueryService(kIID_EPV, kIID_EPV, (void **)&epv); }
                 if (qhr2 == S_OK && epv) {
+                    GuestRef epv_g(epv);
                     static const GUID kPanes[] = {
                         { 0xCB316B22, 0x25F7, 0x42B8, { 0x8A, 0x09, 0x54, 0x0D, 0x23, 0xA4, 0x3C, 0x2F } }, /* EP_NavPane */
                         { 0xD9745868, 0xCA5F, 0x4A76, { 0x91, 0xCD, 0xF5, 0xA1, 0x29, 0xFB, 0xB0, 0x76 } }, /* EP_Commands */
@@ -9753,13 +9865,10 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
                             epv->GetPaneState(pg, &st);
                         }
                     }
-                    guest_release(epv);
                 }
             }
-            guest_release(sp);
         }
         (void)sf;
-        b->unpin();
     }
 
 public:
@@ -9801,27 +9910,32 @@ private:
         HRESULT hr;
         { tt::AppCall app; hr = sf->CreateViewObject(hw, IID_IShellView_p2, (void **)&sv); }
         if (hr < 0 || !sv) return hr < 0 ? hr : E_FAIL;
-        if (!guest_com_ok(sv, 11)) { guest_release(sv); return E_FAIL; }
+        GuestRef sv_g(sv);
+        if (!guest_com_ok(sv, 11)) return E_FAIL;
         if (hw) {
             HWND vh = nullptr;
             RECT_ vrc = { 0, 0, rc.right - rc.left, rc.bottom - rc.top };
             tt::AppCall app;
             sv->CreateViewWindow(nullptr, &fs, static_cast<IShellBrowser_p2 *>(&sb_), &vrc, &vh);
         }
-        if (out_sv) { guest_addref(sv); *out_sv = sv; }
         ComBox *nb = new (std::nothrow) ComBox(sv);
-        if (!nb) { guest_release(sv); return E_OUTOFMEMORY; }
+        if (!nb) return E_OUTOFMEMORY;
+        sv_g.release();
+        ComBoxPin nb_g(nb);
+        GuestRef out_sv_g;
+        if (out_sv) { guest_addref(sv); out_sv_g.reset(sv); }
         pthread_mutex_lock(&mu_);
         ComBox *old = view_;
-        view_ = nb;
+        view_ = nb_g.release();
         pthread_mutex_unlock(&mu_);
         if (old) {
+            ComBoxPin old_pin(old);
             if (old->ptr && guest_com_ok(old->ptr, 11)) {
                 tt::AppCall app;
                 static_cast<IShellView_p2 *>(old->ptr)->DestroyViewWindow();
             }
-            old->unpin();
         }
+        if (out_sv) *out_sv = static_cast<IShellView_p2 *>(out_sv_g.release());
         return S_OK;
     }
 
@@ -9841,15 +9955,16 @@ private:
         parent_ = nullptr;
         focused_ = false;
         pthread_mutex_unlock(&mu_);
+        tt::CallRefs refs;
+        for (auto *b : drop) if (b) refs.hold(b, combox_unpin_cb);
         if (old_view) {
+            ComBoxPin ov_pin(old_view);
             if (old_view->ptr && guest_com_ok(old_view->ptr, 11)) {
                 tt::AppCall app;
                 static_cast<IShellView_p2 *>(old_view->ptr)->DestroyViewWindow();
             }
-            old_view->unpin();
         }
         if (hw) destroy_eb_hwnd(hw);
-        for (auto *b : drop) if (b) b->unpin();
     }
 
     ~ExplorerBrowserImpl()
@@ -9937,9 +10052,8 @@ public:
         typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
         auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
         auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
-        struct SelfPin { ExplorerBrowserImpl *s; ~SelfPin() { s->Release(); } };
         AddRef();
-        SelfPin pin{ this };
+        SelfRef pin(this);
         HWND hw = nullptr;
         if (cw) {
             int w = in_rc.right - in_rc.left, h = in_rc.bottom - in_rc.top;
@@ -9965,8 +10079,8 @@ public:
     HRESULT WINAPI Destroy() override
     {
         AddRef();
+        SelfRef pin(this);
         destroy_impl();
-        Release();
         return S_OK;
     }
     HRESULT WINAPI SetRect(HANDLE *phdwp, RECT_ rc) override
@@ -10031,17 +10145,17 @@ public:
         has_fs_ = true;
         FOLDERSETTINGS_ applied = fs_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin vb_pin(vb);
         static const GUID IID_FV2 = { 0x1af3a467, 0x214f, 0x4298, { 0x90, 0x8e, 0x06, 0xb0, 0x3e, 0x0b, 0x39, 0xf9 } };
         IFolderView2Min_p2 *fv2 = nullptr;
         if (vb->ptr && guest_qi(vb->ptr, IID_FV2, (void **)&fv2) == S_OK && fv2) {
+            GuestRef fv2_g(fv2);
             if (guest_com_ok(fv2, 25)) {
                 tt::AppCall app;
                 fv2->SetCurrentViewMode(applied.ViewMode);
                 fv2->SetCurrentFolderFlags(~0u, applied.fFlags);
             }
-            guest_release(fv2);
         }
-        vb->unpin();
         return S_OK;
     }
     HRESULT WINAPI Advise(tt::IUnknown *psbe, DWORD *pdwCookie) override
@@ -10128,40 +10242,40 @@ public:
         }
 
         auto sinks = snap_sinks();
+        tt::CallRefs refs;
+        for (auto *b : sinks) refs.hold(b, combox_unpin_cb);
         for (auto *b : sinks) {
             if (b->ptr && guest_com_ok(b->ptr, 7)) {
                 HRESULT phr;
                 { tt::AppCall app; phr = static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationPending(target_pidl.data()); }
-                if (phr < 0) {
-                    for (auto *b2 : sinks) b2->unpin();
-                    return (HRESULT)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
-                }
+                if (phr < 0) return (HRESULT)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
             }
         }
 
         bool same_loc = browsed && !cur_pidl.empty() && pidl_bytes_equal(cur_pidl, target_pidl);
         IShellView_p2 *new_sv = nullptr;
         IShellFolder_p2 *sf = nullptr;
+        GuestRef sf_g, sv_g;
         if (!same_loc) {
             auto sgdf = (HRESULT (WINAPI *)(void **))tt_builtin_lookup("shell32", "SHGetDesktopFolder");
             if (!sgdf || sgdf((void **)&sf) < 0 || !sf) {
                 for (auto *b : sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationFailed(target_pidl.data()); }
-                for (auto *b : sinks) b->unpin();
                 return E_FAIL;
             }
+            sf_g.reset(sf);
             if (target_pidl.size() > 2) {
                 auto sbo = (HRESULT (WINAPI *)(void *, const void *, void *, const GUID *, void **))tt_builtin_lookup("shell32", "SHBindToObject");
                 IShellFolder_p2 *target_sf = nullptr;
                 if (sbo && sbo(sf, target_pidl.data(), nullptr, &IID_IShellFolder_p2, (void **)&target_sf) == S_OK && target_sf) {
-                    guest_release(sf);
                     sf = target_sf;
+                    sf_g.reset(sf);
                 }
             }
             HRESULT hr = create_view_for_folder(sf, &new_sv);
+            if (new_sv) sv_g.reset(new_sv);
             if (hr < 0) {
-                guest_release(sf);
+                sf_g.reset(nullptr);
                 for (auto *b : sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationFailed(target_pidl.data()); }
-                for (auto *b : sinks) b->unpin();
                 return hr;
             }
         }
@@ -10180,11 +10294,10 @@ public:
         if (new_sv) {
             for (auto *b : sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnViewCreated(new_sv); }
             notify_site_on_browse(new_sv, sf);
-            guest_release(new_sv);
+            sv_g.reset(nullptr);
         }
-        if (sf) guest_release(sf);
+        sf_g.reset(nullptr);
         for (auto *b : sinks) if (b->ptr && guest_com_ok(b->ptr, 7)) { tt::AppCall app; static_cast<IExplorerBrowserEvents_p2 *>(b->ptr)->OnNavigationComplete(target_pidl.data()); }
-        for (auto *b : sinks) b->unpin();
         return S_OK;
     }
     HRESULT WINAPI BrowseToObject(tt::IUnknown *punk, UINT uFlags) override
@@ -10194,16 +10307,14 @@ public:
         static const GUID kIID_PF2 = { 0x1ac3d9f0, 0x175c, 0x11d1, { 0x95, 0xbe, 0x00, 0x60, 0x97, 0x97, 0xea, 0x4f } };
         IPersistFolder2_eb *pf2 = nullptr;
         if (guest_qi(punk, kIID_PF2, (void **)&pf2) == S_OK && pf2) {
+            GuestRef pf2_g(pf2);
             void *pidl = nullptr;
             HRESULT ghr = E_FAIL;
             if (guest_com_ok(pf2, 6)) { tt::AppCall app; ghr = pf2->GetCurFolder(&pidl); }
             if (ghr == S_OK && pidl) {
-                HRESULT hr = BrowseToIDList(pidl, uFlags);
-                if (auto ilf = (void (WINAPI *)(void *))tt_builtin_lookup("shell32", "ILFree")) ilf(pidl);
-                guest_release(pf2);
-                return hr;
+                PidlGuard pidl_g(pidl);
+                return BrowseToIDList(pidl, uFlags);
             }
-            guest_release(pf2);
         }
         BYTE desk[2] = { 0, 0 };
         return BrowseToIDList(desk, uFlags);
@@ -10218,11 +10329,10 @@ public:
         if (vb) vb->pin();
         pthread_mutex_unlock(&mu_);
         if (!vb) return E_FAIL;
+        ComBoxPin vb_pin(vb);
         GUID id;
-        if (!tt_probe_guid_ref(riid, &id)) { vb->unpin(); return E_INVALIDARG; }
-        HRESULT hr = vb->ptr ? guest_qi(vb->ptr, id, ppv) : E_FAIL;
-        vb->unpin();
-        return hr;
+        if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        return vb->ptr ? guest_qi(vb->ptr, id, ppv) : E_FAIL;
     }
 };
 TT_IMAGE_PROCS("explorerframe", wndproc_eb_host, (void *)ExplorerBrowserImpl::eb_host_wndproc)
@@ -10353,9 +10463,8 @@ class NewMenuImpl final : public IShellExtInit_p2 {
             if (b) b->pin();
             pthread_mutex_unlock(&owner_->mu_);
             if (!b) return E_FAIL;
-            HRESULT hr = b->ptr ? guest_qi(b->ptr, id, ppvSite) : E_FAIL;
-            b->unpin();
-            return hr;
+            ComBoxPin pin(b);
+            return b->ptr ? guest_qi(b->ptr, id, ppvSite) : E_FAIL;
         }
     };
 
@@ -10583,38 +10692,52 @@ class FileOperationImpl final : public IFileOperation_ {
         if (!guest_com_ok(punkItems, 3)) return E_POINTER;
         IShellItemArray_ *sia = nullptr;
         if (guest_qi(punkItems, IID_IShellItemArray_, (void **)&sia) == S_OK && sia) {
-            if (guest_com_ok(sia, 9)) {
-                DWORD cnt = 0;
-                HRESULT hr;
-                { tt::AppCall app; hr = sia->GetCount(&cnt); }
-                if (hr == S_OK) {
-                    for (DWORD i = 0; i < cnt && i < 65536u; i++) {
-                        IShellItem_ *it = nullptr;
-                        HRESULT ihr;
-                        { tt::AppCall app; ihr = sia->GetItemAt(i, &it); }
-                        if (ihr == S_OK && it) out.push_back(it);
+            tt::CallRefs refs;
+            {
+                GuestRef sia_g(sia);
+                if (guest_com_ok(sia, 9)) {
+                    DWORD cnt = 0;
+                    HRESULT hr;
+                    { tt::AppCall app; hr = sia->GetCount(&cnt); }
+                    if (hr == S_OK) {
+                        for (DWORD i = 0; i < cnt && i < 65536u; i++) {
+                            IShellItem_ *it = nullptr;
+                            HRESULT ihr;
+                            { tt::AppCall app; ihr = sia->GetItemAt(i, &it); }
+                            if (ihr == S_OK && it) {
+                                refs.hold(it, guest_release_cb);
+                                out.push_back(it);
+                            }
+                        }
                     }
                 }
             }
-            guest_release(sia);
+            for (auto *it : out) refs.give(it);
             return S_OK;
         }
         IObjectArray_ *oa = nullptr;
         if (guest_qi(punkItems, IID_IObjectArray_, (void **)&oa) == S_OK && oa) {
-            if (guest_com_ok(oa, 5)) {
-                UINT cnt = 0;
-                HRESULT hr;
-                { tt::AppCall app; hr = oa->GetCount(&cnt); }
-                if (hr == S_OK) {
-                    for (UINT i = 0; i < cnt && i < 65536u; i++) {
-                        IShellItem_ *it = nullptr;
-                        HRESULT ihr;
-                        { tt::AppCall app; ihr = oa->GetAt(i, IID_IShellItem_, (void **)&it); }
-                        if (ihr == S_OK && it) out.push_back(it);
+            tt::CallRefs refs;
+            {
+                GuestRef oa_g(oa);
+                if (guest_com_ok(oa, 5)) {
+                    UINT cnt = 0;
+                    HRESULT hr;
+                    { tt::AppCall app; hr = oa->GetCount(&cnt); }
+                    if (hr == S_OK) {
+                        for (UINT i = 0; i < cnt && i < 65536u; i++) {
+                            IShellItem_ *it = nullptr;
+                            HRESULT ihr;
+                            { tt::AppCall app; ihr = oa->GetAt(i, IID_IShellItem_, (void **)&it); }
+                            if (ihr == S_OK && it) {
+                                refs.hold(it, guest_release_cb);
+                                out.push_back(it);
+                            }
+                        }
                     }
                 }
             }
-            guest_release(oa);
+            for (auto *it : out) refs.give(it);
             return S_OK;
         }
         IShellItem_ *single = nullptr;
@@ -10730,11 +10853,12 @@ public:
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(pUnkItems, items);
         if (hr < 0) return hr;
+        tt::CallRefs refs;
+        for (auto *it : items) refs.hold(it, guest_release_cb);
         std::vector<QueuedOp> pending;
         for (auto *it : items) {
             std::u16string sp;
             if (extract_item_path(it, sp)) pending.push_back({ OP_RENAME, std::move(sp), {}, nullptr, nm, 0, nullptr });
-            guest_release(it);
         }
         pthread_mutex_lock(&mu_);
         for (auto &op : pending) queue_.push_back(std::move(op));
@@ -10752,10 +10876,12 @@ public:
         }
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         if (pfopsItem && !s) return E_NOINTERFACE;
+        GuestRef s_g(s);
         guest_addref(psiDest);
         pthread_mutex_lock(&mu_);
         queue_.push_back({ OP_MOVE, std::move(sp), std::move(dp), psiDest, std::move(nm), 0, s });
         pthread_mutex_unlock(&mu_);
+        s_g.release();
         return S_OK;
     }
     HRESULT WINAPI MoveItems(tt::IUnknown *punkItems, IShellItem_ *psiDest) override
@@ -10766,18 +10892,21 @@ public:
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(punkItems, items);
         if (hr < 0) return hr;
+        tt::CallRefs refs;
+        for (auto *it : items) refs.hold(it, guest_release_cb);
         std::vector<QueuedOp> pending;
         for (auto *it : items) {
             std::u16string sp;
             if (extract_item_path(it, sp)) {
                 guest_addref(psiDest);
+                refs.hold(psiDest, guest_release_cb);
                 pending.push_back({ OP_MOVE, std::move(sp), dp, psiDest, {}, 0, nullptr });
             }
-            guest_release(it);
         }
         pthread_mutex_lock(&mu_);
         for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
+        for (size_t i = 0; i < pending.size(); i++) refs.give(psiDest);
         return S_OK;
     }
     HRESULT WINAPI CopyItem(IShellItem_ *psiItem, IShellItem_ *psiDest, const WCHAR *pszCopyName, tt::IUnknown *pfopsItem) override
@@ -10791,10 +10920,12 @@ public:
         }
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         if (pfopsItem && !s) return E_NOINTERFACE;
+        GuestRef s_g(s);
         guest_addref(psiDest);
         pthread_mutex_lock(&mu_);
         queue_.push_back({ OP_COPY, std::move(sp), std::move(dp), psiDest, std::move(nm), 0, s });
         pthread_mutex_unlock(&mu_);
+        s_g.release();
         return S_OK;
     }
     HRESULT WINAPI CopyItems(tt::IUnknown *punkItems, IShellItem_ *psiDest) override
@@ -10805,18 +10936,21 @@ public:
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(punkItems, items);
         if (hr < 0) return hr;
+        tt::CallRefs refs;
+        for (auto *it : items) refs.hold(it, guest_release_cb);
         std::vector<QueuedOp> pending;
         for (auto *it : items) {
             std::u16string sp;
             if (extract_item_path(it, sp)) {
                 guest_addref(psiDest);
+                refs.hold(psiDest, guest_release_cb);
                 pending.push_back({ OP_COPY, std::move(sp), dp, psiDest, {}, 0, nullptr });
             }
-            guest_release(it);
         }
         pthread_mutex_lock(&mu_);
         for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
+        for (size_t i = 0; i < pending.size(); i++) refs.give(psiDest);
         return S_OK;
     }
     HRESULT WINAPI DeleteItem(IShellItem_ *psiItem, tt::IUnknown *pfopsItem) override
@@ -10837,11 +10971,12 @@ public:
         std::vector<IShellItem_ *> items;
         HRESULT hr = collect_items(punkItems, items);
         if (hr < 0) return hr;
+        tt::CallRefs refs;
+        for (auto *it : items) refs.hold(it, guest_release_cb);
         std::vector<QueuedOp> pending;
         for (auto *it : items) {
             std::u16string sp;
             if (extract_item_path(it, sp)) pending.push_back({ OP_DELETE, std::move(sp), {}, nullptr, {}, 0, nullptr });
-            guest_release(it);
         }
         pthread_mutex_lock(&mu_);
         for (auto &op : pending) queue_.push_back(std::move(op));
@@ -10857,10 +10992,12 @@ public:
         if (!tt_read_guest_wstr(pszName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         if (pfopsItem && !s) return E_NOINTERFACE;
+        GuestRef s_g(s);
         guest_addref(psiDest);
         pthread_mutex_lock(&mu_);
         queue_.push_back({ OP_NEW, {}, std::move(dp), psiDest, std::move(nm), dwFileAttributes, s });
         pthread_mutex_unlock(&mu_);
+        s_g.release();
         return S_OK;
     }
     HRESULT WINAPI PerformOperations() override
@@ -10883,12 +11020,22 @@ public:
             if (kv.second) { kv.second->pin(); global_sink_boxes.push_back(kv.second); }
         }
         pthread_mutex_unlock(&mu_);
-        IOperationsProgressDialog *opd = nullptr;
-        if (pd_box) {
-            if (pd_box->ptr) (void)guest_qi(pd_box->ptr, IID_IOperationsProgressDialog, (void **)&opd);
-            pd_box->unpin();
+        tt::CallRefs refs;
+        for (auto &op : ops) {
+            if (op.dst_folder) refs.hold(op.dst_folder, guest_release_cb);
+            if (op.sink) refs.hold(op.sink, guest_release_cb);
         }
-        if (opd && !guest_com_ok(opd, 8)) { guest_release(opd); opd = nullptr; }
+        for (auto *b : global_sink_boxes) refs.hold(b, combox_unpin_cb);
+        IOperationsProgressDialog *opd = nullptr;
+        GuestRef opd_g;
+        if (pd_box) {
+            ComBoxPin pd_pin(pd_box);
+            if (pd_box->ptr && guest_qi(pd_box->ptr, IID_IOperationsProgressDialog, (void **)&opd) == S_OK && opd)
+                opd_g.reset(opd);
+            else
+                opd = nullptr;
+        }
+        if (opd && !guest_com_ok(opd, 8)) { opd_g.reset(nullptr); opd = nullptr; }
         if (opd) {
             tt::AppCall app;
             opd->StartProgressDialog(owner, 0);
@@ -10981,7 +11128,9 @@ public:
             std::u16string leaf = req_name.empty() ? path_leaf(sp) : req_name;
             std::u16string target = path_join(dp, leaf);
             IShellItem_ *src_it = make_item_for_path(sp);
+            GuestRef src_g(src_it);
             IShellItem_ *dst_it = (dst_folder_it && guest_com_ok(dst_folder_it, 3)) ? (guest_addref(dst_folder_it), dst_folder_it) : make_item_for_path(dp);
+            GuestRef dst_g(dst_it);
             const WCHAR *pre_name = (const WCHAR *)req_name.c_str();
             const WCHAR *post_name = (const WCHAR *)leaf.c_str();
             DWORD post_tsf = is_merge_child ? (tsf | 0x1000u) : tsf;
@@ -10991,8 +11140,6 @@ public:
             if (sa == 0xFFFFFFFFu) {
                 any_aborted = TRUE;
                 notify_post_move(post_tsf, src_it, dst_it, post_name, HRESULT_ERROR_FILE_NOT_FOUND_, nullptr, item_sink);
-                if (src_it) src_it->Release();
-                guest_release(dst_it);
                 return S_OK;
             }
             DWORD ta = fn_gfa ? fn_gfa((const WCHAR *)target.c_str()) : 0xFFFFFFFFu;
@@ -11002,8 +11149,6 @@ public:
             if (src_dir && tgt_exists && !tgt_dir) {
                 any_aborted = TRUE;
                 notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineFldIsFileDest, nullptr, item_sink);
-                if (src_it) src_it->Release();
-                guest_release(dst_it);
                 return S_OK;
             }
             if (src_dir && tgt_dir) {
@@ -11022,12 +11167,11 @@ public:
                     (ta & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) || tgt_in_src) {
                     any_aborted = TRUE;
                     notify_post_move(post_tsf, src_it, dst_it, post_name, (HRESULT)0x80070005u /* E_ACCESSDENIED */, nullptr, item_sink);
-                    if (src_it) src_it->Release();
-                    guest_release(dst_it);
                     return S_OK;
                 }
                 /* Directory merge: PostMoveItem with COPYENGINE_S_NOT_HANDLED, then move children (files before subdirs, sorted) */
                 IShellItem_ *tgt_it = make_item_for_path(target);
+                GuestRef tgt_g(tgt_it);
                 notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineNotHandled, tgt_it, item_sink);
                 bool broke = false;   /* not all of it was listed */
                 if (fn_fff && fn_fnf && fn_fc) {
@@ -11055,9 +11199,6 @@ public:
                         self(path_join(sp, k.second), target, tgt_it, std::u16string(), kMergeTsf, true, item_sink, depth + 1, self);
                 }
                 if (fn_rmd && !fn_rmd((const WCHAR *)sp.c_str()) && broke) any_aborted = TRUE;   /* the rest stays */
-                if (tgt_it) tgt_it->Release();
-                if (src_it) src_it->Release();
-                guest_release(dst_it);
                 return S_OK;
             }
             HRESULT hr = run_shfo(1u /* FO_MOVE */, sp, &target);
@@ -11066,11 +11207,9 @@ public:
                 notify_post_move(post_tsf, src_it, dst_it, post_name, hr, nullptr, item_sink);
             } else {
                 IShellItem_ *created = make_item_for_path(target);
+                GuestRef created_g(created);
                 notify_post_move(post_tsf, src_it, dst_it, post_name, kCopyEngineDontProcessChildren, created, item_sink);
-                if (created) created->Release();
             }
-            if (src_it) src_it->Release();
-            guest_release(dst_it);
             return S_OK;
         };
 
@@ -11128,11 +11267,9 @@ public:
                 opd->UpdateProgress((ULONGLONG)ops.size(), (ULONGLONG)ops.size(), 0, 0, (ULONGLONG)ops.size(), (ULONGLONG)ops.size());
                 opd->StopProgressDialog();
             }
-            guest_release(opd);
+            opd_g.reset(nullptr);
         }
         for (auto *s : global_sinks) { tt::AppCall app; s->FinishOperations(final_hr); }
-        for (auto *b : global_sink_boxes) b->unpin();
-        release_ops(ops);
         return final_hr;
     }
     HRESULT WINAPI GetAnyOperationsAborted(BOOL *pf) override
@@ -11225,6 +11362,7 @@ public:
             HRESULT ihr;
             { tt::AppCall app; ihr = itemarray->GetItemAt(0, &it); }
             if (ihr == S_OK && it) {
+                GuestRef it_g(it);
                 if (guest_com_ok(it, 6)) {
                     WCHAR *p = nullptr;
                     HRESULT dhr;
@@ -11235,7 +11373,6 @@ public:
                         tt_CoTaskMemFree(p);
                     }
                 }
-                guest_release(it);
             }
         }
         return launch_target(aumid, arg, processid);
@@ -11257,6 +11394,7 @@ public:
             HRESULT ihr;
             { tt::AppCall app; ihr = itemarray->GetItemAt(0, &it); }
             if (ihr == S_OK && it) {
+                GuestRef it_g(it);
                 if (guest_com_ok(it, 6)) {
                     WCHAR *p = nullptr;
                     HRESULT dhr;
@@ -11266,7 +11404,6 @@ public:
                         tt_CoTaskMemFree(p);
                     }
                 }
-                guest_release(it);
             }
         }
         return launch_target(aumid, arg, processid);
@@ -11350,9 +11487,8 @@ class TxtPreviewHandlerImpl final : public IPreviewHandler {
             if (b) b->pin();
             pthread_mutex_unlock(&owner_->mu_);
             if (!b) return E_FAIL;
-            HRESULT hr = b->ptr ? guest_qi(b->ptr, id, ppvSite) : E_FAIL;
-            b->unpin();
-            return hr;
+            ComBoxPin pin(b);
+            return b->ptr ? guest_qi(b->ptr, id, ppvSite) : E_FAIL;
         }
     };
     struct InitFileTearOff final : public IInitializeWithFile_ph {
@@ -11519,15 +11655,15 @@ public:
         ComBox *b = site_;
         if (b) b->pin();
         pthread_mutex_unlock(&mu_);
+        ComBoxPin pin(b);
         HRESULT hr = S_FALSE;
         if (b && b->ptr) {
             IPreviewHandlerFrame *frame = nullptr;
             if (guest_qi(b->ptr, IID_IPreviewHandlerFrame, (void **)&frame) == S_OK && frame) {
+                GuestRef frame_g(frame);
                 if (guest_com_ok(frame, 5)) { tt::AppCall app; hr = frame->TranslateAccelerator(msg); }
-                guest_release(frame);
             }
         }
-        if (b) b->unpin();
         return hr;
     }
 };
@@ -12461,13 +12597,13 @@ public:
         HRESULT qhr;
         { tt::AppCall app; qhr = unk->QueryInterface(IID_IDispatch_, (void **)&disp); }
         if (qhr < 0 || !disp) return DISP_E_MEMBERNOTFOUND;
+        GuestRef disp_g(disp);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         if (guest_com_ok(disp, 7)) {
             static constexpr GUID kIID_Null = {};
             tt::AppCall app;
             hr = disp->Invoke(memid, kIID_Null, 0, wFlags, (DISPPARAMS *)pDispParams, pVarResult, (EXCEPINFO *)pExcepInfo, puArgErr);
         }
-        guest_release(disp);
         return hr;
     }
     HRESULT WINAPI GetDocumentation(LONG memid, BSTR *pName, BSTR *pDoc, DWORD *pHelp, BSTR *pHelpFile) override
@@ -13592,13 +13728,14 @@ public:
             { tt::AppCall app; qhr = v->pdispVal->QueryInterface(IID_FolderItem_p2, (void **)&fi); }
             if (qhr >= 0 && fi) {
                 BSTR bs = nullptr;
+                BstrGuard bs_g;
                 HRESULT phr = E_FAIL;
-                if (guest_com_ok(fi, 12)) { tt::AppCall app; phr = fi->get_Path(&bs); }
-                if (guest_com_ok(fi, 3)) { tt::AppCall app; fi->Release(); }
-                if (phr >= 0 && bs) {
-                    tt_read_guest_wstr(bs, src);
-                    tt_SysFreeString(bs);
+                {
+                    GuestRef fi_g(fi);
+                    if (guest_com_ok(fi, 12)) { tt::AppCall app; phr = fi->get_Path(&bs); }
+                    if (phr >= 0 && bs) bs_g.reset(bs);
                 }
+                if (phr >= 0 && bs) tt_read_guest_wstr(bs, src);
             }
         }
         if (src.empty()) return E_INVALIDARG;
@@ -14364,22 +14501,31 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
             HRESULT hr;
             { tt::AppCall app; hr = pPropBag->Read(kTarget, &v, pErrorLog); }
             if (hr >= 0 && v.vt == 8 && v.bstrVal) {
+                BstrGuard bstr_g(v.bstrVal);
                 std::u16string path;
                 if (tt_read_guest_wstr(v.bstrVal, path)) {
                     IShellFolder_ *tsf = nullptr;
+                    GuestRef tsf_g;
                     auto sgdf = lookup_api<HRESULT (WINAPI *)(void **)>("shell32", "SHGetDesktopFolder");
-                    auto ilf  = lookup_api<void (WINAPI *)(void *)>("shell32", "ILFree");
                     IShellFolder_ *desk = nullptr;
                     if (sgdf && sgdf((void **)&desk) == S_OK && desk) {
+                        GuestRef desk_g(desk);
                         void *pidl = nullptr;
-                        if (desk->ParseDisplayName(nullptr, nullptr, (WCHAR *)path.c_str(), nullptr, &pidl, nullptr) == S_OK && pidl) {
-                            desk->BindToObject(pidl, nullptr, IID_IShellFolder_, (void **)&tsf);
-                            if (ilf) ilf(pidl);
+                        HRESULT phr = E_FAIL;
+                        if (tt_probe_com_slots(desk, { 3, 5 })) {
+                            { tt::AppCall app; phr = desk->ParseDisplayName(nullptr, nullptr, (WCHAR *)path.c_str(), nullptr, &pidl, nullptr); }
+                            if (phr == S_OK && pidl) {
+                                PidlGuard pidl_g(pidl);
+                                HRESULT bhr;
+                                { tt::AppCall app; bhr = desk->BindToObject(pidl, nullptr, IID_IShellFolder_, (void **)&tsf); }
+                                if (bhr >= 0 && tsf) tsf_g.reset(tsf);
+                                else tsf = nullptr;
+                            }
                         }
-                        desk->Release();
                     }
+                    if (tsf && !guest_com_ok(tsf, 3)) { tsf_g.reset(nullptr); tsf = nullptr; }
                     ComBox *nb = tsf ? new (std::nothrow) ComBox(tsf) : nullptr;
-                    if (tsf && !nb) tsf->Release();
+                    if (nb) tsf_g.release();
                     pthread_mutex_lock(&owner_->mu_);
                     owner_->target_path_ = std::move(path);
                     ComBox *old = owner_->target_sf_box_;
@@ -14387,7 +14533,6 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
                     pthread_mutex_unlock(&owner_->mu_);
                     if (old) old->unpin();
                 }
-                tt_SysFreeString(v.bstrVal);
                 return S_OK;
             }
             return S_OK;
@@ -14413,9 +14558,10 @@ class VirtualShellFolderImpl final : public IShellFolder2_vsf {
         if (b) b->pin();
         pthread_mutex_unlock(&mu_);
         if (!b) return nullptr;
+        ComBoxPin pin(b);
         IShellFolder_ *sf = static_cast<IShellFolder_ *>(b->ptr);
-        if (sf) sf->AddRef();
-        b->unpin();
+        if (!sf || !guest_com_ok(sf, 3)) return nullptr;
+        guest_addref(sf);
         return sf;
     }
 
@@ -14491,7 +14637,12 @@ public:
     };
     HRESULT WINAPI ParseDisplayName(HWND hwnd, void *pbc, WCHAR *name, ULONG *eaten, void **ppidl, ULONG *attrs) override
     {
-        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->ParseDisplayName(hwnd, pbc, name, eaten, ppidl, attrs); tsf->Release(); return hr; }
+        if (IShellFolder_ *tsf = get_target_sf()) {
+            GuestRef tsf_g(tsf);
+            if (!tt_probe_com_slots(tsf, { 3 })) return E_POINTER;
+            tt::AppCall app;
+            return tsf->ParseDisplayName(hwnd, pbc, name, eaten, ppidl, attrs);
+        }
         if (!tt_probe_out_ptr(ppidl)) return E_POINTER;
         if (eaten && tt_probe_write_obj(eaten)) *eaten = 0;
         if (!name) return E_INVALIDARG;
@@ -14499,27 +14650,47 @@ public:
     }
     HRESULT WINAPI EnumObjects(HWND hwnd, DWORD flags, void **ppenum) override
     {
-        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->EnumObjects(hwnd, flags, ppenum); tsf->Release(); return hr; }
+        if (IShellFolder_ *tsf = get_target_sf()) {
+            GuestRef tsf_g(tsf);
+            if (!tt_probe_com_slots(tsf, { 4 })) return E_POINTER;
+            tt::AppCall app;
+            return tsf->EnumObjects(hwnd, flags, ppenum);
+        }
         if (tt_probe_out_ptr(ppenum)) return S_FALSE;
         return E_POINTER;
     }
     HRESULT WINAPI BindToObject(const void *pidl, void *pbc, const GUID &riid, void **ppv) override
     {
-        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->BindToObject(pidl, pbc, riid, ppv); tsf->Release(); return hr; }
+        if (IShellFolder_ *tsf = get_target_sf()) {
+            GuestRef tsf_g(tsf);
+            if (!tt_probe_com_slots(tsf, { 5 })) return E_POINTER;
+            tt::AppCall app;
+            return tsf->BindToObject(pidl, pbc, riid, ppv);
+        }
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         if (!pidl) return E_INVALIDARG;
         return (HRESULT)0x80070002u;
     }
     HRESULT WINAPI BindToStorage(const void *pidl, void *pbc, const GUID &riid, void **ppv) override
     {
-        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->BindToStorage(pidl, pbc, riid, ppv); tsf->Release(); return hr; }
+        if (IShellFolder_ *tsf = get_target_sf()) {
+            GuestRef tsf_g(tsf);
+            if (!tt_probe_com_slots(tsf, { 6 })) return E_POINTER;
+            tt::AppCall app;
+            return tsf->BindToStorage(pidl, pbc, riid, ppv);
+        }
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         if (!pidl) return E_INVALIDARG;
         return E_NOINTERFACE;
     }
     HRESULT WINAPI CompareIDs(LPARAM l, const void *a, const void *b) override
     {
-        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->CompareIDs(l, a, b); tsf->Release(); return hr; }
+        if (IShellFolder_ *tsf = get_target_sf()) {
+            GuestRef tsf_g(tsf);
+            if (!tt_probe_com_slots(tsf, { 7 })) return E_POINTER;
+            tt::AppCall app;
+            return tsf->CompareIDs(l, a, b);
+        }
         return (a == b) ? S_OK : (a < b ? (HRESULT)0x0000FFFFu : (HRESULT)1);
     }
     HRESULT WINAPI CreateViewObject(HWND hwnd, const GUID &riid, void **ppv) override
@@ -14533,23 +14704,34 @@ public:
             auto sgdf = lookup_api<HRESULT (WINAPI *)(void **)>("shell32", "SHGetDesktopFolder");
             IShellFolder_ *desk = nullptr;
             if (sgdf && sgdf((void **)&desk) == S_OK && desk) {
-                HRESULT hr = desk->CreateViewObject(hwnd, id, ppv);
-                desk->Release();
-                return hr;
+                GuestRef desk_g(desk);
+                if (!tt_probe_com_slots(desk, { 8 })) return E_POINTER;
+                tt::AppCall app;
+                return desk->CreateViewObject(hwnd, id, ppv);
             }
         }
         return E_NOINTERFACE;
     }
     HRESULT WINAPI GetAttributesOf(UINT n, const void **apidl, ULONG *rgf) override
     {
-        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->GetAttributesOf(n, apidl, rgf); tsf->Release(); return hr; }
+        if (IShellFolder_ *tsf = get_target_sf()) {
+            GuestRef tsf_g(tsf);
+            if (!tt_probe_com_slots(tsf, { 9 })) return E_POINTER;
+            tt::AppCall app;
+            return tsf->GetAttributesOf(n, apidl, rgf);
+        }
         if (!tt_probe_write_obj(rgf)) return E_POINTER;
         *rgf = 0;
         return S_OK;
     }
     HRESULT WINAPI GetUIObjectOf(HWND hwnd, UINT n, const void **apidl, const GUID &riid, UINT *res, void **ppv) override
     {
-        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->GetUIObjectOf(hwnd, n, apidl, riid, res, ppv); tsf->Release(); return hr; }
+        if (IShellFolder_ *tsf = get_target_sf()) {
+            GuestRef tsf_g(tsf);
+            if (!tt_probe_com_slots(tsf, { 10 })) return E_POINTER;
+            tt::AppCall app;
+            return tsf->GetUIObjectOf(hwnd, n, apidl, riid, res, ppv);
+        }
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         return (n == 0 || !apidl) ? E_INVALIDARG : E_NOINTERFACE;
     }
@@ -14570,7 +14752,12 @@ public:
                 return S_OK;
             }
         }
-        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->GetDisplayNameOf(pidl, flags, pName); tsf->Release(); return hr; }
+        if (IShellFolder_ *tsf = get_target_sf()) {
+            GuestRef tsf_g(tsf);
+            if (!tt_probe_com_slots(tsf, { 11 })) return E_POINTER;
+            tt::AppCall app;
+            return tsf->GetDisplayNameOf(pidl, flags, pName);
+        }
         if (!pName || !tt_mem_writable(pName, sizeof(StrRetOut))) return E_POINTER;
         const char16_t *nm = virtual_display_name();
         size_t len = std::char_traits<char16_t>::length(nm);
@@ -14584,7 +14771,12 @@ public:
     }
     HRESULT WINAPI SetNameOf(HWND hwnd, const void *pidl, const WCHAR *name, DWORD flags, void **ppidlOut) override
     {
-        if (IShellFolder_ *tsf = get_target_sf()) { HRESULT hr = tsf->SetNameOf(hwnd, pidl, name, flags, ppidlOut); tsf->Release(); return hr; }
+        if (IShellFolder_ *tsf = get_target_sf()) {
+            GuestRef tsf_g(tsf);
+            if (!tt_probe_com_slots(tsf, { 12 })) return E_POINTER;
+            tt::AppCall app;
+            return tsf->SetNameOf(hwnd, pidl, name, flags, ppidlOut);
+        }
         if (ppidlOut && !tt_probe_out_ptr(ppidlOut)) return E_POINTER;
         if (!pidl || !name) return E_INVALIDARG;
         return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
@@ -15155,23 +15347,27 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
             HRESULT hr;
             { tt::AppCall app; hr = viewSource->QueryInterface(kIID_FVS, (void **)&fvs); }
             if (hr < 0 || !fvs) return hr < 0 ? hr : E_NOINTERFACE;
-            if (!guest_com_ok(fvs, 7)) { guest_release(fvs); return E_INVALIDARG; }
             IFrameworkView_p2 *view = nullptr;
-            { tt::AppCall app; hr = fvs->CreateView(&view); }
-            guest_release(fvs);
+            GuestRef view_g;
+            {
+                GuestRef fvs_g(fvs);
+                if (!guest_com_ok(fvs, 7)) return E_INVALIDARG;
+                { tt::AppCall app; hr = fvs->CreateView(&view); }
+                if (hr >= 0 && view) view_g.reset(view);
+                else view = nullptr;
+            }
             if (hr < 0 || !view) return hr < 0 ? hr : E_FAIL;
-            if (!guest_com_ok(view, 11)) { guest_release(view); return E_INVALIDARG; }
+            if (!guest_com_ok(view, 11)) return E_INVALIDARG;
             ICoreApplicationView_ *app_view = nullptr;
             hr = GetCurrentView(&app_view);
             if (hr >= 0 && app_view) {
+                SelfRef app_view_g(app_view);
                 { tt::AppCall app; hr = view->Initialize(app_view); }
                 if (hr >= 0) { tt::AppCall app; hr = view->SetWindow(nullptr); }
                 if (hr >= 0) { tt::AppCall app; hr = view->Load(nullptr); }
                 if (hr >= 0) { tt::AppCall app; hr = view->Run(); }
                 { tt::AppCall app; view->Uninitialize(); }
-                app_view->Release();
             }
-            guest_release(view);
             return hr;
         }
         HRESULT WINAPI RunWithActivationFactories(tt::IUnknown *callback) override
