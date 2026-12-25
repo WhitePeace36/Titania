@@ -13072,3 +13072,6 @@ src/rtl_ext.cpp                      ^test_h11_w1g_seh_crt_1440\b
 src/msvcrt_mbcs.cpp                  ^test_h11_w1g_seh_crt_1440\b
 src/msvcrt_printf.cpp                ^test_h11_w1g_seh_crt_1440\b
 tests/test_h11_w1g_seh_crt_1440.c    ^test_h11_w1g_seh_crt_1440\b
+src/dwmapi_ext.cpp             ^test_h11_w1h_dwm_ptr_1440\b
+src/user32_pointer.cpp         ^test_h11_w1h_dwm_ptr_1440\b
+src/user32_ui_ext.cpp          ^test_h11_w1h_dwm_ptr_1440\b

@@ -1670,6 +1670,7 @@ static BOOL query_frame_times_common(UINT32 pointerId, UINT32 entriesCount, uint
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)entriesCount, sizeof(uint64_t), &bytes) || !tt_mem_writable(outTimes, bytes))
         return no_pointer();
+    std::vector<uint64_t> times;
     pthread_mutex_lock(&pointer_lock);
     std::vector<const FrameContact *> hist;
     collect_pointer_history_locked(pointerId, PT_POINTER_, hist);
@@ -1677,11 +1678,11 @@ static BOOL query_frame_times_common(UINT32 pointerId, UINT32 entriesCount, uint
         pthread_mutex_unlock(&pointer_lock);
         return no_pointer();
     }
-    for (UINT32 i = 0; i < entriesCount; i++) {
-        uint64_t ts = contact_pinfo(*hist[i]).PerformanceCount;
-        memcpy(outTimes + i, &ts, sizeof ts);
-    }
+    times.resize(entriesCount);
+    for (UINT32 i = 0; i < entriesCount; i++)
+        times[i] = contact_pinfo(*hist[i]).PerformanceCount;
     pthread_mutex_unlock(&pointer_lock);
+    memcpy(outTimes, times.data(), bytes);
     return TRUE;
 }
 
@@ -2167,16 +2168,20 @@ static WINAPI BOOL tt_GetGestureInfo(HANDLE hGestureInfo, void *pGestureInfo)
         return no_pointer();
     if (!hGestureInfo)
         return no_touch_handle();
+    GESTUREINFO_ snap = {};
+    bool found = false;
     pthread_mutex_lock(&gesture_lock);
     for (const auto &e : gesture_handles) {
         if (e.handle == hGestureInfo) {
-            memcpy(pGestureInfo, &e.info, sizeof(GESTUREINFO_));
-            pthread_mutex_unlock(&gesture_lock);
-            return TRUE;
+            snap = e.info;
+            found = true;
+            break;
         }
     }
     pthread_mutex_unlock(&gesture_lock);
-    return no_touch_handle();
+    if (!found) return no_touch_handle();
+    memcpy(pGestureInfo, &snap, sizeof(GESTUREINFO_));
+    return TRUE;
 }
 
 static WINAPI BOOL tt_GetGestureExtraArgs(HANDLE hGestureInfo, UINT cbExtraArgs, BYTE *pExtraArgs)
@@ -2185,6 +2190,8 @@ static WINAPI BOOL tt_GetGestureExtraArgs(HANDLE hGestureInfo, UINT cbExtraArgs,
         return no_pointer();
     if (!hGestureInfo)
         return no_touch_handle();
+    std::vector<BYTE> extra;
+    bool found = false;
     pthread_mutex_lock(&gesture_lock);
     for (const auto &e : gesture_handles) {
         if (e.handle == hGestureInfo) {
@@ -2193,14 +2200,16 @@ static WINAPI BOOL tt_GetGestureExtraArgs(HANDLE hGestureInfo, UINT cbExtraArgs,
                 tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
                 return FALSE;
             }
-            if (!e.extra.empty())
-                memcpy(pExtraArgs, e.extra.data(), e.extra.size());
-            pthread_mutex_unlock(&gesture_lock);
-            return TRUE;
+            extra = e.extra;
+            found = true;
+            break;
         }
     }
     pthread_mutex_unlock(&gesture_lock);
-    return no_touch_handle();
+    if (!found) return no_touch_handle();
+    if (!extra.empty())
+        memcpy(pExtraArgs, extra.data(), extra.size());
+    return TRUE;
 }
 
 static WINAPI BOOL tt_CloseGestureInfoHandle(HANDLE hGestureInfo)

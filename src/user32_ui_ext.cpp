@@ -50,7 +50,7 @@ std::unordered_map<HWND, HMENU> g_sys_menus;
 std::unordered_map<DWORD, HCURSOR> g_sys_cursors;
 std::unordered_map<HWND, bool> g_winnls_enabled;
 std::unordered_map<HWND, std::unordered_map<DWORD, std::vector<uint8_t>>> g_comp_attrs;
-struct legacy_hook_rec { int id; void *fn; HANDLE hhook; };
+struct legacy_hook_rec { int id; void *fn; HANDLE hhook; DWORD tid; };
 std::vector<legacy_hook_rec> g_legacy_hooks;
 bool g_user_api_hook_set = false;
 std::vector<uint8_t> g_user_api_hook_bytes;
@@ -87,8 +87,28 @@ void uext_sync_hwnd_live_locked()
 void uext_sync_tid_live_locked()
 {
     uint32_t live = (!g_sys_thread_flags.empty() || !g_msg_queue_size.empty() ||
-                     !g_touchpad_threads.empty()) ? 1u : 0u;
+                     !g_touchpad_threads.empty() || !g_legacy_hooks.empty()) ? 1u : 0u;
     __atomic_store_n(&g_uext_tid_live, live, __ATOMIC_RELEASE);
+}
+
+void uext_erase_legacy_hooks_tid_locked(DWORD tid)
+{
+    g_legacy_hooks.erase(
+        std::remove_if(g_legacy_hooks.begin(), g_legacy_hooks.end(),
+            [tid](const legacy_hook_rec &r) { return r.tid == tid; }),
+        g_legacy_hooks.end());
+}
+
+void uext_prune_dead_legacy_hooks_locked()
+{
+    uint32_t mask = __atomic_load_n(&tt_user32::hook_mask, __ATOMIC_ACQUIRE);
+    g_legacy_hooks.erase(
+        std::remove_if(g_legacy_hooks.begin(), g_legacy_hooks.end(),
+            [mask](const legacy_hook_rec &r) {
+                return r.id < tt_user32::WH_MSGFILTER_ || r.id > tt_user32::WH_MOUSE_LL_ ||
+                       !(mask & tt_user32::HOOK_BIT(r.id));
+            }),
+        g_legacy_hooks.end());
 }
 
 extern "C" void tt_user32_ui_ext_window_destroyed(HWND h)
@@ -138,6 +158,7 @@ extern "C" void tt_user32_ui_ext_thread_exit(DWORD tid)
         g_msg_queue_size.erase(it);
     }
     g_touchpad_threads.erase(tid);
+    uext_erase_legacy_hooks_tid_locked(tid);
     uext_sync_tid_live_locked();
 }
 DWORD g_max_touchpad_sensitivity = 0;
@@ -1686,10 +1707,13 @@ static WINAPI BOOL tt_RegisterTasklist(HWND hwnd) { tt_SetTaskmanWindow(hwnd); r
 static WINAPI BOOL tt_RegisterUserApiHook(const void *new_hook)
 {
     if (!new_hook || !tt_mem_readable(new_hook, sizeof(DWORD))) return FALSE;
-    DWORD sz = *(const DWORD *)new_hook;
+    DWORD sz = 0;
+    memcpy(&sz, new_hook, sizeof sz);
     if (sz < sizeof(DWORD) || sz > 4096 || !tt_mem_readable(new_hook, sz)) return FALSE;
+    std::vector<uint8_t> copy(sz);
+    memcpy(copy.data(), new_hook, sz);
     tt::ScopedLock l(uext_lock);
-    g_user_api_hook_bytes.assign((const uint8_t *)new_hook, (const uint8_t *)new_hook + sz);
+    g_user_api_hook_bytes = std::move(copy);
     g_user_api_hook_set = true;
     return TRUE;
 }
@@ -1917,10 +1941,21 @@ HANDLE set_windows_hook_impl(int idHook, void *lpfn, bool wide)
                      : u_fn<swh_t>(&s2, "user32", "SetWindowsHookExA");
     auto pGtid = u_fn<gtid_t>(&s3, "kernel32", "GetCurrentThreadId");
     if (!pSwh || !pGtid) return nullptr;
-    HANDLE hh = pSwh(idHook, lpfn, nullptr, pGtid());
+    if (__atomic_load_n(&g_uext_tid_live, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(uext_lock);
+        if (!g_legacy_hooks.empty()) {
+            uext_prune_dead_legacy_hooks_locked();
+            uext_sync_tid_live_locked();
+        }
+    }
+    DWORD tid = pGtid();
+    HANDLE hh = pSwh(idHook, lpfn, nullptr, tid);
     if (hh) {
         tt::ScopedLock l(uext_lock);
-        g_legacy_hooks.push_back({ idHook, lpfn, hh });
+        if (g_legacy_hooks.size() >= 4096)
+            g_legacy_hooks.erase(g_legacy_hooks.begin());
+        g_legacy_hooks.push_back({ idHook, lpfn, hh, tid });
+        uext_sync_tid_live_locked();
     }
     return hh;
 }
@@ -1936,22 +1971,27 @@ static WINAPI HANDLE tt_SetWindowsHookA(int idHook, void *lpfn)
 
 static WINAPI BOOL tt_UnhookWindowsHook(int nCode, void *pfnFilterProc)
 {
-    HANDLE hh = nullptr;
-    {
-        tt::ScopedLock l(uext_lock);
-        for (size_t i = g_legacy_hooks.size(); i > 0; i--) {
-            if (g_legacy_hooks[i - 1].id == nCode && g_legacy_hooks[i - 1].fn == pfnFilterProc) {
-                hh = g_legacy_hooks[i - 1].hhook;
-                g_legacy_hooks.erase(g_legacy_hooks.begin() + (long)(i - 1));
-                break;
-            }
-        }
-    }
-    if (!hh) return FALSE;
     typedef BOOL (WINAPI *uwh_t)(HANDLE);
     static void *slot_;
     auto pUwh = u_fn<uwh_t>(&slot_, "user32", "UnhookWindowsHookEx");
-    return pUwh ? pUwh(hh) : FALSE;
+    if (!pUwh) return FALSE;
+    for (;;) {
+        HANDLE hh = nullptr;
+        {
+            tt::ScopedLock l(uext_lock);
+            uext_prune_dead_legacy_hooks_locked();
+            for (size_t i = g_legacy_hooks.size(); i > 0; i--) {
+                if (g_legacy_hooks[i - 1].id == nCode && g_legacy_hooks[i - 1].fn == pfnFilterProc) {
+                    hh = g_legacy_hooks[i - 1].hhook;
+                    g_legacy_hooks.erase(g_legacy_hooks.begin() + (long)(i - 1));
+                    break;
+                }
+            }
+            uext_sync_tid_live_locked();
+        }
+        if (!hh) return FALSE;
+        if (pUwh(hh)) return TRUE;
+    }
 }
 
 static WINAPI BOOL tt_User32InitializeImmEntryTable(DWORD magic)
@@ -1985,6 +2025,7 @@ static WINAPI BOOL tt_UserClientDllInitialize(HINSTANCE hinst, DWORD reason, voi
             g_msg_queue_size_lru.erase(it->second.second);
             g_msg_queue_size.erase(it);
         }
+        uext_erase_legacy_hooks_tid_locked(tid);
         uext_sync_tid_live_locked();
     }
     return TRUE;
@@ -2004,8 +2045,10 @@ static WINAPI BOOL tt_UserRegisterWowHandlers(const void *in, void *out)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock l(uext_lock);
-    g_wow_handlers = in;
+    {
+        tt::ScopedLock l(uext_lock);
+        g_wow_handlers = in;
+    }
     void *zero = nullptr;
     memcpy(out, &zero, sizeof zero);
     return TRUE;
@@ -2045,8 +2088,12 @@ static WINAPI BOOL tt_IsInterceptWindow(HWND hwnd, BOOL *pfIntercept)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock l(uext_lock);
-    *pfIntercept = g_intercept_windows.count(hwnd) ? TRUE : FALSE;
+    BOOL val = FALSE;
+    {
+        tt::ScopedLock l(uext_lock);
+        val = g_intercept_windows.count(hwnd) ? TRUE : FALSE;
+    }
+    memcpy(pfIntercept, &val, sizeof val);
     return TRUE;
 }
 

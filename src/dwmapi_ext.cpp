@@ -5,6 +5,7 @@
 #include "titania.h"
 #include "util/stdcall_takes.h"
 #include "util/k32_alloc.h"
+#include "util/locked_copy.h"
 #include "user.h"
 #include "xwindow.h"
 #include "com.h"
@@ -59,7 +60,8 @@ uintptr_t next_thumb_id = 0x44570001u;
 std::unordered_map<HANDLE, thumb_entry> thumbs;
 std::unordered_map<HWND, iconic_entry> iconics;
 std::unordered_set<HWND> mil_attached;
-std::unordered_map<DWORD, DWORD> contact_modes;
+std::list<DWORD> contact_modes_lru;
+std::unordered_map<DWORD, std::pair<DWORD, std::list<DWORD>::iterator>> contact_modes;
 std::unordered_set<void *> g_dwm_sds;
 DWORD g_dwm_assessment_usage = 0;
 uint32_t g_dwm_hwnd_live = 0;
@@ -154,15 +156,19 @@ static WINAPI LONG tt_DwmRegisterThumbnail(HWND hwndDest, HWND hwndSrc, HANDLE *
     bool src_ok = hwndSrc && (tt_window_get(hwndSrc) || tt_xwin_owner(hwndSrc, NULL));
     if (!wd || !src_ok) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return DWM_E_INVALIDARG; }
     if (!out_ok || hwndDest == hwndSrc) return DWM_E_INVALIDARG;
-    tt::ScopedLock l(dwm_lock);
-    HANDLE id = (HANDLE)(next_thumb_id++);
-    thumb_entry te = {};
-    te.dest = hwndDest;
-    te.src = hwndSrc;
-    te.props.opacity = 255;
-    te.props.fVisible = TRUE;
-    thumbs[id] = te;
-    *phThumbnailId = id;
+    HANDLE id = nullptr;
+    {
+        tt::ScopedLock l(dwm_lock);
+        id = (HANDLE)(next_thumb_id++);
+        thumb_entry te = {};
+        te.dest = hwndDest;
+        te.src = hwndSrc;
+        te.props.opacity = 255;
+        te.props.fVisible = TRUE;
+        thumbs[id] = te;
+        dwm_sync_hwnd_live_locked();
+    }
+    memcpy(phThumbnailId, &id, sizeof id);
     return DWM_S_OK;
 }
 
@@ -173,6 +179,7 @@ static WINAPI LONG tt_DwmUnregisterThumbnail(HANDLE hThumbnailId)
     auto it = thumbs.find(hThumbnailId);
     if (it == thumbs.end()) return DWM_E_INVALIDARG;
     thumbs.erase(it);
+    dwm_sync_hwnd_live_locked();
     return DWM_S_OK;
 }
 
@@ -180,17 +187,19 @@ static WINAPI LONG tt_DwmUpdateThumbnailProperties(HANDLE hThumbnailId, const DW
 {
     if (!hThumbnailId || !ptnProperties || !tt_mem_readable(ptnProperties, sizeof(DWM_THUMBNAIL_PROPERTIES_)))
         return DWM_E_INVALIDARG;
+    DWM_THUMBNAIL_PROPERTIES_ in;
+    memcpy(&in, ptnProperties, sizeof in);
     tt::ScopedLock l(dwm_lock);
     auto it = thumbs.find(hThumbnailId);
     if (it == thumbs.end()) return DWM_E_INVALIDARG;
     DWM_THUMBNAIL_PROPERTIES_ &dst = it->second.props;
-    DWORD f = ptnProperties->dwFlags;
+    DWORD f = in.dwFlags;
     dst.dwFlags |= f;
-    if (f & 0x01u /* DWM_TNP_RECTDESTINATION */) dst.rcDestination = ptnProperties->rcDestination;
-    if (f & 0x02u /* DWM_TNP_RECTSOURCE */) dst.rcSource = ptnProperties->rcSource;
-    if (f & 0x04u /* DWM_TNP_OPACITY */) dst.opacity = ptnProperties->opacity;
-    if (f & 0x08u /* DWM_TNP_VISIBLE */) dst.fVisible = ptnProperties->fVisible;
-    if (f & 0x10u /* DWM_TNP_SOURCECLIENTAREAONLY */) dst.fSourceClientAreaOnly = ptnProperties->fSourceClientAreaOnly;
+    if (f & 0x01u /* DWM_TNP_RECTDESTINATION */) dst.rcDestination = in.rcDestination;
+    if (f & 0x02u /* DWM_TNP_RECTSOURCE */) dst.rcSource = in.rcSource;
+    if (f & 0x04u /* DWM_TNP_OPACITY */) dst.opacity = in.opacity;
+    if (f & 0x08u /* DWM_TNP_VISIBLE */) dst.fVisible = in.fVisible;
+    if (f & 0x10u /* DWM_TNP_SOURCECLIENTAREAONLY */) dst.fSourceClientAreaOnly = in.fSourceClientAreaOnly;
     return DWM_S_OK;
 }
 
@@ -236,7 +245,18 @@ static WINAPI LONG tt_DwmSetIconicThumbnail(HWND hwnd, HANDLE hbmp, DWORD dwSITF
 static WINAPI LONG tt_DwmShowContact(DWORD dwPointerID, DWORD eShowContact)
 {
     tt::ScopedLock l(dwm_lock);
-    contact_modes[dwPointerID] = eShowContact;
+    auto it = contact_modes.find(dwPointerID);
+    if (it != contact_modes.end()) {
+        it->second.first = eShowContact;
+        contact_modes_lru.splice(contact_modes_lru.end(), contact_modes_lru, it->second.second);
+    } else {
+        if (contact_modes.size() >= 256 && !contact_modes_lru.empty()) {
+            contact_modes.erase(contact_modes_lru.front());
+            contact_modes_lru.pop_front();
+        }
+        contact_modes_lru.push_back(dwPointerID);
+        contact_modes.emplace(dwPointerID, std::make_pair(eShowContact, std::prev(contact_modes_lru.end())));
+    }
     return DWM_S_OK;
 }
 
@@ -316,7 +336,7 @@ DWORD g_dwm_last_flick_action = 0;
 namespace {
 void dwm_sync_hwnd_live_locked()
 {
-    uint32_t live = (!iconics.empty() || !mil_attached.empty() ||
+    uint32_t live = (!thumbs.empty() || !iconics.empty() || !mil_attached.empty() ||
                      !g_dwm_swapchains.empty() || !g_dwm_surface_updates.empty()) ? 1u : 0u;
     __atomic_store_n(&g_dwm_hwnd_live, live, __ATOMIC_RELEASE);
 }
@@ -326,6 +346,8 @@ extern "C" void tt_dwmapi_ext_window_destroyed(HWND h)
 {
     if (!h || !__atomic_load_n(&g_dwm_hwnd_live, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(dwm_lock);
+    for (auto it = thumbs.begin(); it != thumbs.end(); )
+        it = (it->second.dest == h || it->second.src == h) ? thumbs.erase(it) : std::next(it);
     iconics.erase(h);
     mil_attached.erase(h);
     if (auto it = g_dwm_swapchains.find(h); it != g_dwm_swapchains.end()) {
@@ -401,8 +423,8 @@ DWM_COLORIZATION_PARAMS_ g_dwm_color_params = { 0xFF336699u, 0xFF336699u, 50u, 1
 static WINAPI LONG tt_DwmpGetColorizationParameters(DWM_COLORIZATION_PARAMS_ *params)
 {
     if (!params || !tt_mem_writable(params, sizeof(*params))) return DWM_E_INVALIDARG;
-    tt::ScopedLock l(dwm_lock);
-    *params = g_dwm_color_params;
+    DWM_COLORIZATION_PARAMS_ snap = tt::locked_copy(dwm_lock, g_dwm_color_params);
+    memcpy(params, &snap, sizeof snap);
     return DWM_S_OK;
 }
 
@@ -410,8 +432,10 @@ static WINAPI LONG tt_DwmpSetColorizationParameters(const DWM_COLORIZATION_PARAM
 {
     (void)unknown;
     if (!params || !tt_mem_readable(params, sizeof(*params))) return DWM_E_INVALIDARG;
+    DWM_COLORIZATION_PARAMS_ in;
+    memcpy(&in, params, sizeof in);
     tt::ScopedLock l(dwm_lock);
-    g_dwm_color_params = *params;
+    g_dwm_color_params = in;
     return DWM_S_OK;
 }
 
