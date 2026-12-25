@@ -964,6 +964,43 @@ static void test_h9g13(void)
     ID2D1Factory_CreateEllipseGeometry((ID2D1Factory *)fac, &el, &eg);
     if (rg) ID2D1Factory_CreateTransformedGeometry((ID2D1Factory *)fac, (ID2D1Geometry *)rg, &id, &tg);
     CHECK(rg && rrg && eg && tg, "H9G-13 create geometries");
+    /* Win11 26100: Factory::Create*Geometry preserves *out on E_INVALIDARG while probing bad out -> E_POINTER */
+    {
+        void *const sent = (void *)(uintptr_t)0xdeadbeefu;
+        ID2D1RectangleGeometry *srg = (ID2D1RectangleGeometry *)sent;
+        ID2D1RoundedRectangleGeometry *srrg = (ID2D1RoundedRectangleGeometry *)sent;
+        ID2D1EllipseGeometry *seg = (ID2D1EllipseGeometry *)sent;
+        ID2D1GeometryGroup *sgg = (ID2D1GeometryGroup *)sent;
+        ID2D1TransformedGeometry *stg = (ID2D1TransformedGeometry *)sent;
+        CHECK(ID2D1Factory_CreateRectangleGeometry((ID2D1Factory *)fac, NULL, &srg) == E_INVALIDARG && srg == sent,
+              "CreateRectangleGeometry(NULL) preserves *out (%p)", (void *)srg);
+        CHECK(ID2D1Factory_CreateRectangleGeometry((ID2D1Factory *)fac, (const D2D1_RECT_F *)BAD_PTR, &srg) == E_INVALIDARG && srg == sent,
+              "CreateRectangleGeometry(BAD_PTR) preserves *out (%p)", (void *)srg);
+        CHECK(ID2D1Factory_CreateRectangleGeometry((ID2D1Factory *)fac, &r, (ID2D1RectangleGeometry **)BAD_PTR) == E_POINTER,
+              "CreateRectangleGeometry(bad out) -> E_POINTER");
+        CHECK(ID2D1Factory_CreateRoundedRectangleGeometry((ID2D1Factory *)fac, NULL, &srrg) == E_INVALIDARG && srrg == sent,
+              "CreateRoundedRectangleGeometry(NULL) preserves *out (%p)", (void *)srrg);
+        CHECK(ID2D1Factory_CreateRoundedRectangleGeometry((ID2D1Factory *)fac, (const D2D1_ROUNDED_RECT *)BAD_PTR, &srrg) == E_INVALIDARG && srrg == sent,
+              "CreateRoundedRectangleGeometry(BAD_PTR) preserves *out (%p)", (void *)srrg);
+        CHECK(ID2D1Factory_CreateEllipseGeometry((ID2D1Factory *)fac, NULL, &seg) == E_INVALIDARG && seg == sent,
+              "CreateEllipseGeometry(NULL) preserves *out (%p)", (void *)seg);
+        CHECK(ID2D1Factory_CreateEllipseGeometry((ID2D1Factory *)fac, (const D2D1_ELLIPSE *)BAD_PTR, &seg) == E_INVALIDARG && seg == sent,
+              "CreateEllipseGeometry(BAD_PTR) preserves *out (%p)", (void *)seg);
+        CHECK(ID2D1Factory_CreateGeometryGroup((ID2D1Factory *)fac, D2D1_FILL_MODE_ALTERNATE, NULL, 2, &sgg) == E_INVALIDARG && sgg == sent,
+              "CreateGeometryGroup(NULL, 2) preserves *out (%p)", (void *)sgg);
+        CHECK(ID2D1Factory_CreateGeometryGroup((ID2D1Factory *)fac, D2D1_FILL_MODE_ALTERNATE, NULL, 0, (ID2D1GeometryGroup **)BAD_PTR) == E_POINTER,
+              "CreateGeometryGroup(bad out) -> E_POINTER");
+        CHECK(ID2D1Factory_CreateTransformedGeometry((ID2D1Factory *)fac, NULL, &id, &stg) == E_INVALIDARG && stg == sent,
+              "CreateTransformedGeometry(NULL src) preserves *out (%p)", (void *)stg);
+        if (rg) {
+            CHECK(ID2D1Factory_CreateTransformedGeometry((ID2D1Factory *)fac, (ID2D1Geometry *)rg, NULL, &stg) == E_INVALIDARG && stg == sent,
+                  "CreateTransformedGeometry(NULL mat) preserves *out (%p)", (void *)stg);
+            CHECK(ID2D1Factory_CreateTransformedGeometry((ID2D1Factory *)fac, (ID2D1Geometry *)rg, (const D2D1_MATRIX_3X2_F *)BAD_PTR, &stg) == E_INVALIDARG && stg == sent,
+                  "CreateTransformedGeometry(BAD_PTR mat) preserves *out (%p)", (void *)stg);
+            CHECK(ID2D1Factory_CreateTransformedGeometry((ID2D1Factory *)fac, (ID2D1Geometry *)rg, &id, (ID2D1TransformedGeometry **)BAD_PTR) == E_POINTER,
+                  "CreateTransformedGeometry(bad out) -> E_POINTER");
+        }
+    }
     if (rg) {
         ID2D1RectangleGeometry_GetRect(rg, NULL);
         ID2D1RectangleGeometry_GetRect(rg, (D2D1_RECT_F *)BAD_PTR);
