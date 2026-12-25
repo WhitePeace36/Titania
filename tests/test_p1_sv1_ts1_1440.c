@@ -142,15 +142,28 @@ static GUID kFirstIpArrival = { 0x4F27F2DE, 0x14E2, 0x430B, { 0xA5, 0x49, 0x7C, 
 
 static void test_sv1_triggers(void)
 {
+    /* Review #1516 finding #3: trigger written during services.exe idle (here == false) window
+     * must fire once the session becomes active again (!was && here). */
+    svc_trigger_t ts = { 2 /* IP_ADDRESS_AVAILABILITY */, 1 /* START */, &kFirstIpArrival, 0, NULL };
+    svc_trigger_info_t tis = { 1, &ts, NULL };
+    SC_HANDLE idle_h = OpenServiceW(scm, L"Tp1IdleTrig", SERVICE_ALL_ACCESS);
+    if (idle_h) {
+        CHECK(ChangeServiceConfig2W(idle_h, SERVICE_CONFIG_TRIGGER_INFO, &tis), "set idle-window trigger");
+        CHECK(wait_state(idle_h, SERVICE_RUNNING, 4000), "SV-1 idle-window: trigger did not fire after here=false->true (state=%lu)", query_state(idle_h));
+        cleanup_svc(idle_h);
+    }
+
     SC_HANDLE h = make_svc(L"Tp1TrigStart", L"run", SERVICE_DEMAND_START, NULL);
     SC_HANDLE dis = make_svc(L"Tp1TrigDis", L"run", SERVICE_DISABLED, NULL);
     SC_HANDLE hs = make_svc(L"Tp1TrigStop", L"run", SERVICE_DEMAND_START, NULL);
-    if (!h || !dis || !hs) { cleanup_svc(h); cleanup_svc(dis); cleanup_svc(hs); return; }
+    SC_HANDLE del = make_svc(L"Tp1TrigDel", L"run", SERVICE_DEMAND_START, NULL);
+    if (!h || !dis || !hs || !del) { cleanup_svc(h); cleanup_svc(dis); cleanup_svc(hs); cleanup_svc(del); return; }
 
-    /* Configure IP-arrival START trigger on demand-start and disabled services */
-    svc_trigger_t ts = { 2 /* IP_ADDRESS_AVAILABILITY */, 1 /* START */, &kFirstIpArrival, 0, NULL };
-    svc_trigger_info_t tis = { 1, &ts, NULL };
+    /* Configure IP-arrival START trigger on demand-start, disabled, and immediately-deleted services */
     CHECK(ChangeServiceConfig2W(dis, SERVICE_CONFIG_TRIGGER_INFO, &tis), "set trigger on disabled");
+    /* Review #1516 finding #2: in-place O_APPEND DeleteService within same coarse st_mtim tick must
+     * invalidate stat cache via st_size so marked-for-delete service stays stopped while handle is held. */
+    CHECK(ChangeServiceConfig2W(del, SERVICE_CONFIG_TRIGGER_INFO, &tis) && DeleteService(del), "set trigger + immediate DeleteService");
     CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_TRIGGER_INFO, &tis), "set start trigger");
 
     /* services.exe should auto-start Tp1TrigStart without StartServiceW */
@@ -166,9 +179,11 @@ static void test_sv1_triggers(void)
               "SV-1: stopped service re-triggered (state=%lu starts=%d)", query_state(h), log_read(L"Tp1TrigStart", NULL, 0));
     }
 
-    /* Disabled service must NOT have been started by its trigger */
+    /* Disabled & immediately-deleted services must NOT have been started by their triggers */
     CHECK(query_state(dis) == SERVICE_STOPPED && log_read(L"Tp1TrigDis", NULL, 0) == 0,
           "SV-1: disabled service was started by trigger");
+    CHECK(query_state(del) == SERVICE_STOPPED && log_read(L"Tp1TrigDel", NULL, 0) == 0,
+          "SV-1: immediately-deleted service was started by trigger");
 
     /* Start Tp1TrigStop manually, then apply a STOP trigger -> services.exe stops it */
     CHECK(StartServiceW(hs, 0, NULL) && wait_state(hs, SERVICE_RUNNING, 3000), "manual start for stop trigger");
@@ -180,6 +195,7 @@ static void test_sv1_triggers(void)
     cleanup_svc(h);
     cleanup_svc(dis);
     cleanup_svc(hs);
+    CloseServiceHandle(del);
 }
 
 /* ---- SV-9: refused failure actions & crash-loop backoff brake ---- */
@@ -549,6 +565,15 @@ int main(void)
         wcscpy(logdir, argv[3]);
         SERVICE_TABLE_ENTRYW tbl[] = { { (WCHAR *)L"", svc_main }, { NULL, NULL } };
         return StartServiceCtrlDispatcherW(tbl) ? 0 : (int)GetLastError();
+    }
+    if (argc >= 3 && !wcscmp(argv[1], L"prep")) {
+        wcscpy(logdir, argv[2]);
+        scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+        if (!scm) return 1;
+        SC_HANDLE ih = make_svc(L"Tp1IdleTrig", L"run", SERVICE_DEMAND_START, NULL);
+        if (ih) CloseServiceHandle(ih);
+        CloseServiceHandle(scm);
+        return fails != 0;
     }
     if (argc < 2) { printf("FAIL: missing logdir arg\n"); return 2; }
     wcscpy(logdir, argv[1]);

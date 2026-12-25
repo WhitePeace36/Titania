@@ -27,7 +27,6 @@
 #include "util/poll_eintr.h"
 #include "util/k32_alloc.h"
 #include "util/io_threads.h"
-#include "util/uevent.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -1812,7 +1811,7 @@ static WINAPI BOOL tt_ChangeServiceConfigA(HANDLE h, DWORD t, DWORD s, DWORD e, 
 /* ChangeServiceConfig2: the description (NULL: unchanged, "": none), delayed auto-start (TRUE/FALSE
  * only), preshutdown timeout, failure-actions flag, SID type, required privileges, launch protection, preferred node,
  * failure actions (run by services.exe: failure_actions below) and triggers (stored, returned, and evaluated by
- * services.exe for IP availability & device arrival; shortcut: pipe/RPC/ETW/WNF trigger senders live outside services.cpp) */
+ * services.exe for IP availability; shortcut: device/pipe/RPC/ETW/WNF trigger senders live outside services.cpp) */
 static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
 {
     svc_handle s;
@@ -2626,6 +2625,7 @@ struct failure_watch {
     struct service { std::string name; DWORD pid = 0; uint64_t start = 0; bool over = true; int pidfd = -1; DWORD count = 0, rapid = 0; uint64_t last = 0, due = 0, last_delay = 0; sc_action act = {}; };
     struct trig_entry {
         ino_t ino = 0;
+        off_t size = 0;
         struct timespec mtim = {};
         std::string hex;
         std::vector<parsed_trigger> list;
@@ -2638,7 +2638,7 @@ struct failure_watch {
     std::map<std::string, trig_entry> trigs;
     struct timespec since;   /* when this session's services.exe was started (state_clock) */
     bool blind = false;      /* a running service without a pidfd (no descriptor left): scan once a second */
-    int rtnl_fd = -1, uev_fd = -1;
+    int rtnl_fd = -1;
     bool ip_known = false, ip_up = false;
     static inline std::atomic<int> busy{ 0 };   /* actions that run now */
     explicit failure_watch(const struct timespec &t) : since(t) {}
@@ -2646,7 +2646,6 @@ struct failure_watch {
     {
         for (auto &x : all) if (x.second.pidfd >= 0) { close(x.second.pidfd); x.second.pidfd = -1; }
         if (rtnl_fd >= 0) close(rtnl_fd);
-        if (uev_fd >= 0) close(uev_fd);
     }
 
     static WINAPI DWORD act(void *p)
@@ -2748,10 +2747,6 @@ struct failure_watch {
                 close(rtnl_fd); rtnl_fd = -1; break;
             }
         }
-        bool dev_added = false;
-        if (uev_fd >= 0) {
-            dev_added = (tt_uevent_read(&uev_fd, { "ACTION=add" }) & 1u) != 0;
-        }
         blind = false;
         std::set<std::string> seen_conf;
         DIR *d = opendir(dir().c_str());
@@ -2765,10 +2760,10 @@ struct failure_watch {
                 struct stat cf;
                 if (stat(conf_path(name).c_str(), &cf)) continue;
                 trig_entry &te = trigs[name];
-                if (te.ino != cf.st_ino || te.mtim.tv_sec != cf.st_mtim.tv_sec || te.mtim.tv_nsec != cf.st_mtim.tv_nsec) {
+                if (te.ino != cf.st_ino || te.size != cf.st_size || te.mtim.tv_sec != cf.st_mtim.tv_sec || te.mtim.tv_nsec != cf.st_mtim.tv_nsec) {
                     config c;
                     if (load_config(name, c)) {
-                        te.ino = cf.st_ino; te.mtim = cf.st_mtim;
+                        te.ino = cf.st_ino; te.size = cf.st_size; te.mtim = cf.st_mtim;
                         te.disabled = (c.start == 4 /* SERVICE_DISABLED */);
                         te.skip = c.deleted || is_driver_type(c.type) || runs_svchost(c.binary);
                         if (c.triggers != te.hex) {
@@ -2815,23 +2810,19 @@ struct failure_watch {
         }
         closedir(d);
 
-        /* SV-1: evaluate stored SERVICE_TRIGGER_INFO triggers (event-driven via dir_watch + lazy netlink) */
+        /* SV-1: evaluate stored SERVICE_TRIGGER_INFO triggers (event-driven via dir_watch + lazy NETLINK_ROUTE) */
         for (auto it = trigs.begin(); it != trigs.end();) {
             if (!seen_conf.count(it->first)) it = trigs.erase(it);
             else ++it;
         }
-        bool want_ip = false, want_dev = false;
+        bool want_ip = false;
         for (const auto &kv : trigs) {
             if (kv.second.disabled || kv.second.skip) continue;
-            for (const parsed_trigger &pt : kv.second.list) {
+            for (const parsed_trigger &pt : kv.second.list)
                 if (pt.type == 2 /* IP_ADDRESS_AVAILABILITY */) want_ip = true;
-                else if (pt.type == 1 /* DEVICE_INTERFACE_ARRIVAL */) want_dev = true;
-            }
         }
         if (want_ip && rtnl_fd < 0) rtnl_fd = open_rtnetlink();
         else if (!want_ip && rtnl_fd >= 0) { close(rtnl_fd); rtnl_fd = -1; ip_known = false; }
-        if (want_dev && uev_fd < 0) uev_fd = tt_uevent_open();
-        else if (!want_dev && uev_fd >= 0) { close(uev_fd); uev_fd = -1; }
         if (want_ip && (!ip_known || rtnl_changed)) {
             bool now_ip = has_ip_address();
             if (ip_known && now_ip != ip_up) {
@@ -2842,7 +2833,7 @@ struct failure_watch {
             }
             ip_up = now_ip; ip_known = true;
         }
-        if (!allow_triggers || (!want_ip && !want_dev)) return;
+        if (!allow_triggers || !want_ip) return;
         /* NETWORK_MANAGER_FIRST_IP_ADDRESS_ARRIVAL_GUID {4F27F2DE-14E2-430B-A549-7CD48CBC8245} */
         static const BYTE kFirstIp[16] = { 0xDE,0xF2,0x27,0x4F, 0xE2,0x14, 0x0B,0x43, 0xA5,0x49,0x7C,0xD4,0x8C,0xBC,0x82,0x45 };
         /* NETWORK_MANAGER_LAST_IP_ADDRESS_REMOVAL_GUID  {CC4BA62A-162E-4648-847A-B6BDF993E335} */
@@ -2860,8 +2851,6 @@ struct failure_watch {
                         if (pt.action == 1 && !te.noip_start_fired) { te.noip_start_fired = true; fire = true; }
                         else if (pt.action == 2 && !te.noip_stop_fired) { te.noip_stop_fired = true; fire = true; }
                     }
-                } else if (pt.type == 1 && dev_added) {
-                    fire = true;
                 }
                 if (!fire) continue;
                 status st = read_status(kv.first);
@@ -2897,7 +2886,6 @@ struct failure_watch {
         std::vector<pollfd> r;
         for (auto &x : all) if (x.second.pidfd >= 0) r.push_back({ x.second.pidfd, POLLIN, 0 });
         if (rtnl_fd >= 0) r.push_back({ rtnl_fd, POLLIN, 0 });
-        if (uev_fd >= 0) r.push_back({ uev_fd, POLLIN, 0 });
         return r;
     }
 };
@@ -2954,9 +2942,10 @@ int tt_services_main(void)
             uint64_t now = now_ms();
             if (now >= next) {
                 next = now + look;
+                const bool was = here;
                 here = tt_services_session_alive();
                 idle = here || services.busy ? 0 : idle + 1;
-                changed = services.blind;
+                changed = services.blind || (!was && here);
                 continue;
             }
             int ms = (int)(next - now);
@@ -4142,7 +4131,6 @@ template <class C> static BOOL enum_dependent_services(HANDLE h, DWORD state, BY
         tt_set_last_error(ERROR_MORE_DATA_);
         return FALSE;
     }
-    if (!tt_mem_writable(buf, req)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     C *str = (C *)(buf + entry * pick.size());
     for (size_t k = 0; k < pick.size(); k++) {
         const view &v = pick[k];
