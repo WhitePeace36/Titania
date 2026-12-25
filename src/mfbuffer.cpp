@@ -395,8 +395,11 @@ HRESULT tt_mf_create_2d_buffer(DWORD width, DWORD height, DWORD code, bool botto
         plane = (uint64_t)stride * height; max = pitch * height; break;
     }
     if (max > 0xFFFFFFF0u) return E_INVALIDARG;
-    Buffer2D *b = new Buffer2D;
-    b->raw_ = (BYTE *)calloc(1, (size_t)max + 128);
+    size_t alloc_sz = 0;
+    if (max > (uint64_t)SIZE_MAX || !tt::checked_add((size_t)max, (size_t)128, &alloc_sz)) return E_OUTOFMEMORY;
+    Buffer2D *b = new (std::nothrow) Buffer2D;
+    if (!b) return E_OUTOFMEMORY;
+    b->raw_ = (BYTE *)calloc(1, alloc_sz);
     if (!b->raw_) { b->Release(); return E_OUTOFMEMORY; }
     b->data_ = (BYTE *)(((uintptr_t)b->raw_ + align) & ~(uintptr_t)align);
     b->max_ = (DWORD)max; b->plane_size_ = (DWORD)plane;
@@ -445,8 +448,15 @@ static WINAPI HRESULT tt_MFCreateMediaBufferFromMediaType(IMFMediaType_ *type, L
             uint64_t avg = 0;
             HRESULT rhr = E_FAIL;
             if (duration > 0) { tt::AppCall app; rhr = type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &rate); }
-            if (duration > 0 && rhr >= 0) avg = (uint64_t)rate * (uint64_t)duration / 10000000;
-            len = ((avg / eff_align) + 1) * eff_align + block;
+            if (duration > 0 && rhr >= 0) {
+                uint64_t prod = 0;
+                if (!tt::checked_mul((uint64_t)rate, (uint64_t)duration, &prod)) return E_INVALIDARG;
+                avg = prod / 10000000;
+            }
+            uint64_t aligned = 0;
+            if (!tt::checked_mul((avg / eff_align) + 1, (uint64_t)eff_align, &aligned) ||
+                !tt::checked_add(aligned, (uint64_t)block, &len))
+                return E_INVALIDARG;
         }
         if (len < min_length) len = min_length;
         if (len > 0xFFFFFFF0u) return E_INVALIDARG;

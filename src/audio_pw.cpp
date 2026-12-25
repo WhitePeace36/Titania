@@ -628,7 +628,7 @@ public:
          * pw_stream_destroy() disconnects, synchronizes with the RT loop, and cleans listeners.
          * Clear s_ only after pw_stream_destroy() returns so a draining process() never sees null. */
         pw.p_pw_stream_destroy(ps);
-        s_ = nullptr;
+        __atomic_store_n(&s_, nullptr, __ATOMIC_RELEASE);
     }
     static uint64_t ld(const uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
     static void st(uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
@@ -701,10 +701,12 @@ public:
     /* real-time data thread: lock-free, no allocation, no TEB */
     void process()
     {
-        pw_buffer *b = pw.p_pw_stream_dequeue_buffer(s_);
+        pw_stream *ps = __atomic_load_n(&s_, __ATOMIC_ACQUIRE);
+        if (!ps) return;
+        pw_buffer *b = pw.p_pw_stream_dequeue_buffer(ps);
         if (!b) return;
         spa_data *d = &b->buffer->datas[0];
-        if (!d->data) { pw.p_pw_stream_queue_buffer(s_, b); return; }
+        if (!d->data) { pw.p_pw_stream_queue_buffer(ps, b); return; }
         uint32_t n, k = 0;
         uint64_t index = 0;
         if (!capture_) {
@@ -748,10 +750,10 @@ public:
             }
             st(&w_, w + n);
         }
-        pw.p_pw_stream_queue_buffer(s_, b);
+        pw.p_pw_stream_queue_buffer(ps, b);
         if (!capture_) {
             pw_time t = {};
-            if (pw.p_pw_stream_get_time_n(s_, &t, sizeof t) >= 0) delay_ = delay_frames(t) + t.queued / block_ + t.buffered;
+            if (pw.p_pw_stream_get_time_n(ps, &t, sizeof t) >= 0) delay_ = delay_frames(t) + t.queued / block_ + t.buffered;
             clock_.gave(index, k, n, delay_, tt_host_boottime_100ns());
         } else clock_.got(w_, tt_host_boottime_100ns());
         notify_waiter(true);
@@ -883,7 +885,7 @@ void destroy_stream_locked(PwStream *s)
     s->destroying_ = true;
     pw_stream *ps = s->s_;
     pw.p_pw_stream_destroy(ps);
-    s->s_ = nullptr;
+    __atomic_store_n(&s->s_, nullptr, __ATOMIC_RELEASE);
 }
 
 void on_stream_destroy(void *data)
@@ -891,8 +893,17 @@ void on_stream_destroy(void *data)
     PwStream *s = (PwStream *)data;
     for (size_t i = 0; i < active_streams.size(); i++)
         if (active_streams[i] == s) { active_streams.erase(active_streams.begin() + i); break; }
-    s->s_ = nullptr;
-    if (!s->destroying_) s->invalidate();
+    /* pw_stream_destroy() emits destroy listeners before stream_disconnect() drains the RT thread;
+     * keep s_ intact while destroying_ is set (cleared only after pw_stream_destroy() returns). */
+    if (!s->destroying_) {
+        __atomic_store_n(&s->s_, nullptr, __ATOMIC_RELEASE);
+        s->invalidate();
+    }
+    static const bool test_race = []() {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *r = getenv("TITANIA_TEST_PW_DESTROY_RACE");
+        return h && !strcmp(h, "1") && r && !strcmp(r, "1");
+    }();
+    if (__builtin_expect(test_race, 0)) s->process();
 }
 void on_process(void *data) { ((PwStream *)data)->process(); }
 void on_state(void *data, pw_stream_state, pw_stream_state state, const char *err)
@@ -1006,7 +1017,7 @@ public:
         pw_stream *ps = pw.p_pw_stream_new(core, "WASAPI", props);
         if (!ps) return nullptr;
         PwStream *s = new PwStream(capture, f, period, low_latency);
-        s->s_ = ps;
+        __atomic_store_n(&s->s_, ps, __ATOMIC_RELEASE);
         s->flow_ = flow;
         s->follow_default_ = follow_default;
         s->target_name_ = device;

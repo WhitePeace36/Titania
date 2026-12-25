@@ -27,6 +27,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/overread.h"
@@ -336,6 +337,8 @@ public:
     DWORD flags_ = 0;
     typedef tt_mf_ifaces::ComRef<IMFMediaEngineNotify_> NotifyRef;
     NotifyRef *notify_ = nullptr;   /* until Shutdown */
+    NotifyRef *worker_notify_ = nullptr;   /* protected by lock_: NotifyRef pinned by worker's notify() */
+    unsigned worker_notify_n_ = 0;         /* protected by lock_: worker notify() nesting depth */
     /* Windows 11 holds two references of the program's callback, and both are gone when Shutdown returns (recorded) */
     static NotifyRef *hold_notify(IMFMediaEngineNotify_ *cb) { if (cb) cb->AddRef(); return NotifyRef::adopt(cb); }
     static void drop_notify(NotifyRef *n) { if (n) { n->ptr->Release(); n->drop(); } }   /* without lock_ */
@@ -346,7 +349,7 @@ public:
     HWND hwnd_ = nullptr;
     UINT out_format_ = 0, category_ = 0, role_ = 1 /* eMultimedia */;
     /* HTML media element state */
-    bool shutdown_ = false, worker_done_ = false;
+    bool shutdown_ = false, worker_done_ = false, worker_unwound_ = false;
     DWORD worker_tid_ = 0;
     std::u16string url_;
     bool have_url_ = false;
@@ -452,6 +455,7 @@ public:
         ext_ = nullptr;
         drop_notify(notify_);   /* null after Shutdown; set when the worker could not be started */
         notify_ = nullptr;
+        drain_worker_notify();
         if (dxgi_) { tt::com_release_safe(dxgi_); dxgi_ = nullptr; }
         if (bytes_) bytes_->drop();
         bytes_ = nullptr;
@@ -470,18 +474,108 @@ public:
         cmds_.push_back({ k, gen ? gen : gen_, arg, ev });
         pthread_cond_broadcast(&cond_);
     }
+    void drain_worker_notify()
+    {
+        NotifyRef *n = nullptr;
+        unsigned cnt = 0;
+        {
+            tt::ScopedLock l(lock_);
+            n = worker_notify_;
+            cnt = worker_notify_n_;
+            worker_notify_ = nullptr;
+            worker_notify_n_ = 0;
+        }
+        while (cnt-- && n) n->drop();
+    }
+    static void unwind_worker_notify(void *p)
+    {
+        if (!p) return;
+        auto *e = (Engine *)p;
+        NotifyRef *n = nullptr;
+        {
+            tt::ScopedLock l(e->lock_);
+            if (e->worker_notify_n_) {
+                n = e->worker_notify_;
+                if (--e->worker_notify_n_ == 0) e->worker_notify_ = nullptr;
+            }
+        }
+        if (n) n->drop();
+    }
     /* nothing reaches the application after Shutdown (also when it is called from a callback) */
     void notify(DWORD ev, DWORD_PTR p1 = 0, DWORD p2 = 0)
     {
+        NotifyRef *n = nullptr;
+        bool on_worker = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_ || !notify_) return;
+            n = notify_;
+            n->grab();
+            on_worker = on_worker_locked();
+            if (on_worker) {
+                worker_notify_ = n;
+                worker_notify_n_++;
+            }
+        }
+        if (on_worker) {
+            tt::UnwindUndo n_undo((void *)this, unwind_worker_notify);
+            { tt::AppCall app; n->ptr->EventNotify(ev, p1, p2); }
+            n_undo.end();
+            unwind_worker_notify(this);
+            return;
+        }
         tt::CallRefs refs;   /* the callback may raise an exception in the program's own call */
-        NotifyRef *n;
-        { tt::ScopedLock l(lock_); if (shutdown_ || !notify_) return; n = notify_; n->grab(); }
         refs.hold(n, [](void *p) { ((NotifyRef *)p)->drop(); });
         { tt::AppCall app; n->ptr->EventNotify(ev, p1, p2); }
     }
-    static void worker_main(void *p) { ((Engine *)p)->worker(); }
-    void worker()
+    static void unwind_worker_teardown(void *p)
     {
+        if (!p) return;
+        auto *e = (Engine *)p;
+        __atomic_store_n(&e->worker_unwound_, true, __ATOMIC_RELEASE);
+        e->teardown();
+        e->release_audio_session();
+        if (__atomic_load_n(&e->app_refs_, __ATOMIC_ACQUIRE) <= 0)
+            e->drop_program_objects();
+    }
+    static void unwind_worker_done(void *p)
+    {
+        if (!p) return;
+        auto *e = (Engine *)p;
+        /* at_end=true: no TEB/TLS/guest COM or delete here; wake wait_worker(), and on thread end
+         * (!worker_unwound_) drop worker's ref if >1 so app's Release() frees Engine. */
+        tt_mutex_lock_plain(&e->lock_);
+        if (!e->worker_done_) {
+            if (!__atomic_load_n(&e->worker_unwound_, __ATOMIC_ACQUIRE)) {
+                LONG cur = __atomic_load_n(&e->refs_, __ATOMIC_ACQUIRE);
+                while (cur > 1) {
+                    if (__atomic_compare_exchange_n(&e->refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                        break;
+                }
+            }
+            e->worker_done_ = true;
+            pthread_cond_broadcast(&e->cond_);
+        }
+        tt_mutex_unlock_plain(&e->lock_);
+    }
+    static void unwind_worker_ref(void *p)
+    {
+        if (p) ((Engine *)p)->unref();
+    }
+    static void worker_main(void *p)
+    {
+        auto *e = (Engine *)p;
+        tt::UnwindUndo ref_undo((void *)e, unwind_worker_ref);
+        e->worker_run(ref_undo);
+    }
+    [[gnu::noinline]] void worker_run(tt::UnwindUndo &ref_undo)
+    {
+        tt::UnwindUndo done_undo((void *)this, unwind_worker_done, /*at_end=*/true);
+        worker(done_undo, ref_undo);
+    }
+    [[gnu::noinline]] void worker(tt::UnwindUndo &done_undo, tt::UnwindUndo &ref_undo)
+    {
+        tt::UnwindUndo td_undo((void *)this, unwind_worker_teardown);
         pthread_mutex_lock(&lock_);
         worker_tid_ = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         for (;;) {
@@ -530,8 +624,11 @@ public:
             cmds_.pop_front();
             bool stale = c.kind == C_EVENT && c.gen != gen_;
             pthread_mutex_unlock(&lock_);
-            if (!stale) handle(c);
-            if (c.ev) c.ev->Release();
+            {
+                tt::CallRefs crefs;
+                if (c.ev) crefs.hold(c.ev);
+                if (!stale) handle(c);
+            }
             pthread_mutex_lock(&lock_);
             if (c.kind == C_SHUTDOWN) break;
         }
@@ -542,6 +639,9 @@ public:
         }
         /* the reference first: wait_worker() waits for worker_done_, and after it the program's last Release has to be
          * the end of the engine */
+        td_undo.end();
+        done_undo.end();
+        ref_undo.end();
         bool last = !__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         worker_done_ = true;
         pthread_cond_broadcast(&cond_);
@@ -1313,7 +1413,13 @@ public:
     void gone()   /* the last COM reference */
     {
         Shutdown();
-        if (wait_worker()) drop_program_objects();   /* after a Shutdown in a callback too */
+        if (wait_worker()) {
+            if (!tt_process_only_exiter()) {
+                teardown();
+                release_audio_session();
+            }
+            drop_program_objects();   /* after a Shutdown in a callback too */
+        }
         unref();
     }
 
@@ -1699,7 +1805,13 @@ public:
             cmds_.push_back({ C_SHUTDOWN, gen_, 0, nullptr });
             pthread_cond_broadcast(&cond_);
         }
-        wait_worker();   /* in a callback: the worker shuts down after it */
+        if (wait_worker()) {   /* in a callback: the worker shuts down after it */
+            if (!tt_process_only_exiter()) {
+                teardown();
+                release_audio_session();
+            }
+            drain_worker_notify();
+        }
         drop_notify(n);   /* the program may free or unload its callback once Shutdown has returned */
         if (!__atomic_sub_fetch(&app_refs_, SELF_REFS, __ATOMIC_ACQ_REL)) gone();   /* bug: freed here when a callback released it meanwhile */
         return S_OK;

@@ -294,6 +294,7 @@ template <class T> struct ComBox {
 template <class T> class ComRef {
     ComBox<T> *b_ = nullptr;
 public:
+    ComBox<T> *raw_box() const { return b_; }
     ComRef() = default;
     ComRef(const ComRef &o) : b_(o.b_) { if (b_) b_->grab(); }
     ComRef(ComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
@@ -992,7 +993,9 @@ public:
     ComRef<IPropertyStore_mfp> props_;
     bool mf_started_ = false;
     bool shutdown_ = false;
-    bool worker_started_ = false;
+    bool worker_started_ = false, worker_ref_held_ = false, worker_unwound_ = false;
+    ComBox<IMFPMediaPlayerCallback_> *worker_cb_ = nullptr;   /* protected by lock_: pinned by worker call_back() */
+    unsigned worker_cb_n_ = 0;                                /* protected by lock_: worker call_back() nesting depth */
 
     DWORD state_ = MFP_MEDIAPLAYER_STATE_EMPTY_;
     unsigned gen_ = 0;
@@ -1038,6 +1041,7 @@ public:
         if (current_item_) { current_item_->Release(); current_item_ = nullptr; }
         props_.reset();
         callback_.reset();
+        drain_worker_cb();
         if (mf_started_) mfapi<HRESULT (WINAPI *)(void)>("mfplat", "MFShutdown")();
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
@@ -1076,11 +1080,13 @@ public:
         {
             tt::ScopedLock l(lock_);
             worker_started_ = true;
+            worker_ref_held_ = true;
         }
         if (!tt_mf_thread(worker_main, this)) {
             {
                 tt::ScopedLock l(lock_);
                 worker_started_ = false;
+                worker_ref_held_ = false;
             }
             unref();
             return false;
@@ -1125,12 +1131,62 @@ public:
             }
         }
         if (sent) return;
-        if (!event_wnd_) call_back(q);
+        if (!event_wnd_) call_back(q, true);
         if (item) item->Release();
     }
-    /* Unlocked; pins app_refs_ (C1) and the callback across the call, which can raise. */
-    void call_back(QueuedEvent &q)
+    void drain_worker_cb()
     {
+        ComBox<IMFPMediaPlayerCallback_> *box = nullptr;
+        unsigned cnt = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (worker_started_) return;
+            box = worker_cb_;
+            cnt = worker_cb_n_;
+            worker_cb_ = nullptr;
+            worker_cb_n_ = 0;
+        }
+        while (cnt-- && box) box->drop();
+    }
+    static void unwind_worker_cb(void *p)
+    {
+        if (!p) return;
+        auto *mp = (MediaPlayer *)p;
+        ComBox<IMFPMediaPlayerCallback_> *box = nullptr;
+        bool release_app = false;
+        {
+            tt::ScopedLock l(mp->lock_);
+            if (mp->worker_cb_n_) {
+                box = mp->worker_cb_;
+                release_app = true;
+                if (--mp->worker_cb_n_ == 0) mp->worker_cb_ = nullptr;
+            }
+        }
+        /* Keep mp->Release() guarded even if guest callback Release() inside box->drop() unwinds. */
+        tt::CallRefs refs;
+        if (release_app) refs.hold(mp);
+        if (box) box->drop();
+    }
+    /* Unlocked; pins app_refs_ (C1) and the callback across the call, which can raise. */
+    void call_back(QueuedEvent &q, bool on_worker = false)
+    {
+        if (on_worker) {
+            ComBox<IMFPMediaPlayerCallback_> *cb_box = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (shutdown_ || !callback_) return;
+                if (!try_add_app_ref()) return;
+                cb_box = callback_.raw_box();
+                if (cb_box) cb_box->grab();
+                worker_cb_ = cb_box;
+                worker_cb_n_++;
+            }
+            tt::UnwindUndo cb_undo((void *)this, unwind_worker_cb);
+            { tt::AppCall app; cb_box->ptr->OnMediaPlayerEvent(&q.ev.header); }
+            cb_undo.end();
+            unwind_worker_cb(this);
+            return;
+        }
         typedef ComRef<IMFPMediaPlayerCallback_> CbRef;
         tt::CallRefs refs;
         CbRef *cb;
@@ -1175,10 +1231,65 @@ public:
         p->call_back(q);
     }
 
-    static void worker_main(void *p) { ((MediaPlayer *)p)->worker(); }
-
-    void worker()
+    static void unwind_worker_cleanup(void *p)
     {
+        if (!p) return;
+        auto *mp = (MediaPlayer *)p;
+        __atomic_store_n(&mp->worker_unwound_, true, __ATOMIC_RELEASE);
+        mp->teardown_session(true);
+        std::deque<Cmd> drop_cmds;
+        {
+            tt::ScopedLock l(mp->lock_);
+            drop_cmds.swap(mp->cmds_);
+        }
+        for (auto &c : drop_cmds) release_cmd(c);
+    }
+    static void unwind_worker_done(void *p)
+    {
+        if (!p) return;
+        auto *mp = (MediaPlayer *)p;
+        /* at_end=true: no TEB/TLS/guest COM or delete here; mark worker gone so Shutdown() drains cmds_
+         * and worker_cb_. On thread end (!worker_unwound_), drop worker's refs_ FIRST while any abandoned
+         * worker_cb_n_ pin keeps app_refs_ >= 1 (guaranteeing refs_ >= 2), then drop abandoned app_refs_. */
+        tt_mutex_lock_plain(&mp->lock_);
+        mp->worker_started_ = false;
+        if (mp->worker_ref_held_ && !__atomic_load_n(&mp->worker_unwound_, __ATOMIC_ACQUIRE)) {
+            LONG cur = __atomic_load_n(&mp->refs_, __ATOMIC_ACQUIRE);
+            while (cur > 1) {
+                if (__atomic_compare_exchange_n(&mp->refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    mp->worker_ref_held_ = false;
+                    break;
+                }
+            }
+            unsigned pins = mp->worker_cb_n_;
+            while (pins) {
+                LONG ac = __atomic_load_n(&mp->app_refs_, __ATOMIC_ACQUIRE);
+                if (ac <= 1) break;
+                if (__atomic_compare_exchange_n(&mp->app_refs_, &ac, ac - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    pins--;
+            }
+        }
+        tt_mutex_unlock_plain(&mp->lock_);
+    }
+    static void unwind_worker_ref(void *p)
+    {
+        if (p) ((MediaPlayer *)p)->unref();
+    }
+    static void worker_main(void *p)
+    {
+        auto *mp = (MediaPlayer *)p;
+        tt::UnwindUndo ref_undo((void *)mp, unwind_worker_ref);
+        mp->worker_run(ref_undo);
+    }
+    [[gnu::noinline]] void worker_run(tt::UnwindUndo &ref_undo)
+    {
+        tt::UnwindUndo done_undo((void *)this, unwind_worker_done, /*at_end=*/true);
+        worker(done_undo, ref_undo);
+    }
+
+    [[gnu::noinline]] void worker(tt::UnwindUndo &done_undo, tt::UnwindUndo &ref_undo)
+    {
+        tt::UnwindUndo cl_undo((void *)this, unwind_worker_cleanup);
         pthread_mutex_lock(&lock_);
         for (;;) {
             while (cmds_.empty()) {
@@ -1190,12 +1301,19 @@ public:
             bool exiting = (c.kind == C_SHUTDOWN);
             pthread_mutex_unlock(&lock_);
 
-            if (!stale) handle_cmd(c);
-            release_cmd(c);
+            {
+                tt::CallRefs crefs;
+                if (c.obj) crefs.hold(c.obj, [](void *o) { tt::com_release_safe((tt::IUnknown *)o); });
+                if (c.item) crefs.hold(c.item);
+                if (c.ev) crefs.hold(c.ev);
+                if (!stale) handle_cmd(c, crefs);
+            }
 
             pthread_mutex_lock(&lock_);
             if (exiting || shutdown_) break;
         }
+        worker_started_ = false;
+        cl_undo.end();
         pthread_mutex_unlock(&lock_);
         teardown_session(true);
         std::deque<Cmd> drop_cmds;
@@ -1204,7 +1322,17 @@ public:
             drop_cmds.swap(cmds_);
         }
         for (auto &c : drop_cmds) release_cmd(c);
-        unref();
+        /* Keep done_undo armed across teardown_session/release_cmd (which call guest Release);
+         * disarm and drop worker's ref atomically under lock_ so TerminateThread cannot race. */
+        bool last;
+        {
+            tt::ScopedLock l(lock_);
+            worker_ref_held_ = false;
+            done_undo.end();
+            ref_undo.end();
+            last = !__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        }
+        if (last) delete this;
     }
 
     /* ---- Source resolution (unlocked) ---- */
@@ -1901,7 +2029,7 @@ public:
         }
     }
 
-    void handle_cmd(Cmd &c)
+    void handle_cmd(Cmd &c, tt::CallRefs &crefs)
     {
         switch (c.kind) {
         case C_CREATE_URL:
@@ -1909,6 +2037,7 @@ public:
             MediaItem *item = nullptr;
             HRESULT hr = create_item_sync(c.kind == C_CREATE_URL ? (const WCHAR *)c.url.c_str() : nullptr,
                                           c.kind == C_CREATE_OBJ ? c.obj : nullptr, c.user_data, &item);
+            if (c.obj) { crefs.undo(c.obj); c.obj = nullptr; }
             MFP_MEDIAITEM_CREATED_EVENT_ ev = {};
             ev.header.eEventType = MFP_EVENT_TYPE_MEDIAITEM_CREATED_;
             ev.header.hrEvent = hr;
@@ -2564,6 +2693,8 @@ public:
             tt::ScopedLock l(live_players_lock);
             live_players.erase(this);
         }
+        ComBox<IMFPMediaPlayerCallback_> *drop_wcb = nullptr;
+        unsigned drop_wcb_n = 0;
         {
             tt::ScopedLock l(lock_);
             if (!shutdown_) {
@@ -2575,15 +2706,21 @@ public:
                     Cmd c; c.kind = C_SHUTDOWN;
                     cmds_.push_back(std::move(c));
                     pthread_cond_broadcast(&cond_);
-                } else {
-                    drop_cmds.swap(cmds_);
                 }
+            }
+            if (!worker_started_) {
+                drop_cmds.swap(cmds_);
+                drop_wcb = worker_cb_;
+                drop_wcb_n = worker_cb_n_;
+                worker_cb_ = nullptr;
+                worker_cb_n_ = 0;
             }
         }
         /* here, so that the file is closed when it returns; the worker may be in a callback. Not in DLL_PROCESS_DETACH: the threads are gone */
         if (!tt_process_only_exiter()) teardown_session(true);
         for (auto &c : drop_cmds) release_cmd(c);
         for (auto &q : drop_events) if (q.item) q.item->Release();
+        while (drop_wcb_n-- && drop_wcb) drop_wcb->drop();
         drop_cb.reset();
         return S_OK;
     }

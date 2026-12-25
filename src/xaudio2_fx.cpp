@@ -102,14 +102,29 @@ public:
     void WINAPI GetParameters(void *p, UINT32 n) override { d_->get_params(p, n); }
 };
 
-constexpr UINT32 FX_CHUNK = 1024;   /* samples an effect processes per lock hold: a 10 ms stereo period at 48 kHz fits */
+constexpr UINT32 FX_CHUNK = 1024;   /* samples an effect processes per bounce copy: a 10 ms stereo period at 48 kHz fits */
+
+/* Test-only hook (TITANIA_TEST_HOOKS=1 + TITANIA_TEST_FX_HOLD_MS=<ms>): holds parameter lock_
+ * on the game thread inside set_params() to prove RT Process() never blocks on it. Zero cost off. */
+static inline void fx_test_hold_if_armed()
+{
+    static const int hold_ms = []() {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *m = getenv("TITANIA_TEST_FX_HOLD_MS");
+        int v = (h && !strcmp(h, "1") && m) ? atoi(m) : 0;
+        return v > 0 && v <= 500 ? v : 0;
+    }();
+    if (__builtin_expect(hold_ms != 0, 0)) {
+        struct timespec ts = { 0, (long)hold_ms * 1000000L };
+        nanosleep(&ts, nullptr);
+    }
+}
 
 class VolumeMeter final : public XapoBase<VolumeMeter> {
-    float peak_[XAUDIO2_MAX_AUDIO_CHANNELS] = {}, rms_[XAUDIO2_MAX_AUDIO_CHANNELS] = {};
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t peak_[XAUDIO2_MAX_AUDIO_CHANNELS] = {}, rms_[XAUDIO2_MAX_AUDIO_CHANNELS] = {};
+    static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, sizeof u); return u; }
+    static float u2f(uint32_t u) { float f; memcpy(&f, &u, sizeof f); return f; }
 public:
     VolumeMeter(const GUID &clsid) : XapoBase(clsid, "AudioVolumeMeter", XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_REQUIRED) {}
-    ~VolumeMeter() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -118,7 +133,13 @@ public:
         if (*piid == IID_IXAPOParameters) { auto *p = new (std::nothrow) XapoParams<VolumeMeter>(this); if (!p) { *out = nullptr; return E_OUTOFMEMORY; } *out = static_cast<IXAPOParameters *>(p); return S_OK; }
         return qi(*piid, out, { &IID_IXAPO });
     }
-    void locked() { tt::ScopedLock l(lock_); memset(peak_, 0, sizeof peak_); memset(rms_, 0, sizeof rms_); }
+    void locked()
+    {
+        for (UINT32 c = 0; c < XAUDIO2_MAX_AUDIO_CHANNELS; c++) {
+            __atomic_store_n(&peak_[c], 0u, __ATOMIC_RELAXED);
+            __atomic_store_n(&rms_[c], 0u, __ATOMIC_RELAXED);
+        }
+    }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
         if (!in) return;
@@ -131,28 +152,25 @@ public:
         if (!enabled || !in->pBuffer) return;
         const float *s = (const float *)in->pBuffer;
         UINT32 n = in->ValidFrameCount, ch = in_ch_;
-        float peak[XAUDIO2_MAX_AUDIO_CHANNELS], rms[XAUDIO2_MAX_AUDIO_CHANNELS];   /* a program may call this itself: its samples are read without the lock */
         for (UINT32 c = 0; c < ch; c++) {
             float pk = 0; double e = 0;
             for (UINT32 i = 0; i < n; i++) { float x = fabsf(s[(size_t)i * ch + c]); if (x > pk) pk = x; e += (double)x * x; }
-            peak[c] = pk; rms[c] = n ? (float)sqrt(e / n) : 0.0f;
+            float rv = n ? (float)sqrt(e / n) : 0.0f;
+            __atomic_store_n(&peak_[c], f2u(pk), __ATOMIC_RELAXED);
+            __atomic_store_n(&rms_[c], f2u(rv), __ATOMIC_RELAXED);
         }
-        tt::ScopedLock l(lock_);
-        memcpy(peak_, peak, ch * sizeof(float));
-        memcpy(rms_, rms, ch * sizeof(float));
     }
     void set_params(const void *, UINT32) {}
     void get_params(void *p, UINT32 n)
     {
         if (!p || n < (TT_64 ? 20u : 12u)) return;   /* the SDK packs XAUDIO2FX_VOLUMEMETER_LEVELS: 20 bytes on x86-64, 12 on x86 */
         auto *lv = (XAUDIO2FX_VOLUMEMETER_LEVELS *)p;
-        float peak[XAUDIO2_MAX_AUDIO_CHANNELS], rms[XAUDIO2_MAX_AUDIO_CHANNELS];   /* the program's memory is touched without the lock */
-        {
-            tt::ScopedLock l(lock_);
-            memcpy(peak, peak_, sizeof peak);
-            memcpy(rms, rms_, sizeof rms);
-        }
         UINT32 ch = lv->ChannelCount < in_ch_ ? lv->ChannelCount : in_ch_;
+        float peak[XAUDIO2_MAX_AUDIO_CHANNELS], rms[XAUDIO2_MAX_AUDIO_CHANNELS];
+        for (UINT32 c = 0; c < ch; c++) {
+            peak[c] = u2f(__atomic_load_n(&peak_[c], __ATOMIC_RELAXED));
+            rms[c] = u2f(__atomic_load_n(&rms_[c], __ATOMIC_RELAXED));
+        }
         if (lv->pPeakLevels) memcpy(lv->pPeakLevels, peak, ch * sizeof(float));
         if (lv->pRMSLevels) memcpy(lv->pRMSLevels, rms, ch * sizeof(float));
     }
@@ -205,12 +223,13 @@ class Reverb final : public XapoBase<Reverb> {
     };
     Ring pre_[2], early_ap_[2], comb_[2][8], ap_[2][4], out_d_[2];
     Shelf1 rf_[2], low_eq_[2], high_eq_[2];
-    XAUDIO2FX_REVERB_PARAMETERS p_;
+    XAUDIO2FX_REVERB_PARAMETERS pending_, p_;   /* pending_: under lock_; p_: RT-owned copy */
     size_t er_tap_[2][4] = {}, late_delay_ = 0, rear_delay_ = 0, side_delay_ = 0;
     float fb_[8] = {}, comb_w_[2] = { 1.0f, 1.0f }, damp_ = 0.0f, wet_late_ = 0.0f, dry_ = 1.0f;
     float early_diff_ = 0.5f, late_ap_g_ = 0.4f;
     float er_self_[2] = {}, er_cross_[2] = {}, late_in_gain_[2] = { 1.0f, 1.0f };
     bool disable_late_ = false;
+    bool dirty_ = false;   /* atomic: pending_ updated by game thread */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
 
     static void clamp_params(XAUDIO2FX_REVERB_PARAMETERS &p)
@@ -317,6 +336,7 @@ public:
         p_.PositionRight = 6; p_.PositionMatrixLeft = 27; p_.PositionMatrixRight = 27; p_.EarlyDiffusion = 8; p_.LateDiffusion = 8;
         p_.LowEQGain = 8; p_.LowEQCutoff = 4; p_.HighEQGain = 8; p_.HighEQCutoff = 4; p_.RoomFilterFreq = 5000.0f; p_.RoomFilterMain = 0.0f;
         p_.RoomFilterHF = 0.0f; p_.ReflectionsGain = 0.0f; p_.ReverbGain = 0.0f; p_.DecayTime = 1.0f; p_.Density = 100.0f; p_.RoomSize = 100.0f;
+        pending_ = p_;
     }
     ~Reverb() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -329,7 +349,11 @@ public:
     }
     void locked()
     {
-        tt::ScopedLock l(lock_);
+        {
+            tt::ScopedLock l(lock_);
+            p_ = pending_;
+            __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
+        }
         static const int lens[8] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
         static const int aps[4] = { 556, 441, 341, 225 };
         static const int eaps[2] = { 211, 251 };
@@ -347,9 +371,21 @@ public:
         }
         tune();
     }
+    void sync_params()
+    {
+        /* never wait for the app on the RT audio thread: a busy lock keeps the last parameters */
+        if (__builtin_expect(__atomic_load_n(&dirty_, __ATOMIC_ACQUIRE), 0) &&
+            pthread_mutex_trylock(&lock_) == 0) {
+            p_ = pending_;
+            __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&lock_);
+            tune();
+        }
+    }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
         if (!in || !out || !this->locked_ || !in->pBuffer || !out->pBuffer) return;
+        sync_params();
         UINT32 n = in->ValidFrameCount;
         const float *s = (const float *)in->pBuffer;
         float *o = (float *)out->pBuffer;
@@ -367,7 +403,6 @@ public:
     }
     bool render(const float *s, float *o, UINT32 n, UINT32 in_ch, UINT32 out_ch, BOOL enabled)
     {
-        tt::ScopedLock l(lock_);
         if (!locked_ || comb_[0][0].d.empty()) return false;
         static const float er_w[4] = { 0.45f, 0.30f, 0.18f, 0.12f };
         for (UINT32 i = 0; i < n; i++) {
@@ -465,16 +500,21 @@ public:
         if (!tt_mem_readable(p, cp)) return;
         BYTE raw[sizeof(XAUDIO2FX_REVERB_PARAMETERS)];
         memcpy(raw, p, cp);
-        tt::ScopedLock l(lock_);
+        XAUDIO2FX_REVERB_PARAMETERS v = {};
         if (n == REVERB_PARAMS_28_SIZE) {
-            memcpy(&p_, raw, 10);
-            p_.SideDelay = 5;   /* XAUDIO2FX_REVERB_DEFAULT_7POINT1_SIDE_DELAY */
-            memcpy((BYTE *)&p_ + 11, raw + 10, sizeof(p_) - 11);
+            memcpy(&v, raw, 10);
+            v.SideDelay = 5;   /* XAUDIO2FX_REVERB_DEFAULT_7POINT1_SIDE_DELAY */
+            memcpy((BYTE *)&v + 11, raw + 10, sizeof(v) - 11);
         } else {
-            memcpy(&p_, raw, cp);
+            memcpy(&v, raw, cp);
         }
-        clamp_params(p_);
-        tune();
+        clamp_params(v);
+        tt::ScopedLock l(lock_);
+        if (n != REVERB_PARAMS_28_SIZE && cp < sizeof(v))
+            memcpy((BYTE *)&v + cp, (const BYTE *)&pending_ + cp, sizeof(v) - cp);
+        pending_ = v;
+        __atomic_store_n(&dirty_, true, __ATOMIC_RELEASE);
+        fx_test_hold_if_armed();
     }
     void get_params(void *p, UINT32 n)
     {
@@ -482,7 +522,7 @@ public:
         UINT32 cp = n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) ? n : (UINT32)sizeof(XAUDIO2FX_REVERB_PARAMETERS);
         if (!tt_mem_writable(p, cp)) return;
         XAUDIO2FX_REVERB_PARAMETERS v;
-        { tt::ScopedLock l(lock_); v = p_; }
+        { tt::ScopedLock l(lock_); v = pending_; }
         if (n == REVERB_PARAMS_28_SIZE) {
             memcpy(p, &v, 10);
             memcpy((BYTE *)p + 10, (const BYTE *)&v + 11, sizeof(v) - 11);
@@ -506,14 +546,15 @@ TT_GUID(CLSID_FXMasteringLimiter, 0xC4137916, 0x2BE1, 0x46FD, 0x85, 0x99, 0x44, 
 TT_GUID(CLSID_FXReverb, 0x7D9ACA56, 0xCB68, 0x4807, 0xB6, 0x32, 0xB1, 0x37, 0x35, 0x2E, 0x85, 0x96);
 TT_GUID(CLSID_FXEcho, 0x5039D740, 0xF736, 0x449A, 0x84, 0xD3, 0xA5, 0x62, 0x02, 0x55, 0x7B, 0x87);
 
-/* parameters behind a lock, the IXAPOParameters tear-off and in-place processing for the four effects */
+/* parameters staged under lock_ and pulled via trylock on the RT thread; IXAPOParameters tear-off and in-place processing */
 template <class D, class P> class FxXapo : public XapoBase<D> {
 protected:
-    P p_;
+    P pending_, p_;   /* pending_: under lock_; p_: RT-owned copy */
+    bool dirty_ = false;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
 public:
     FxXapo(const GUID &clsid, const char *name, const P &def)
-        : XapoBase<D>(clsid, name, XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_SUPPORTED), p_(def) {}
+        : XapoBase<D>(clsid, name, XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_SUPPORTED), pending_(def), p_(def) {}
     ~FxXapo() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -529,19 +570,40 @@ public:
         P v;
         memcpy(&v, p, sizeof v);
         tt::ScopedLock l(lock_);
-        p_ = v;
-        static_cast<D *>(this)->clamp();
-        if (this->locked_) static_cast<D *>(this)->tune();
+        static_cast<D *>(this)->clamp(v);
+        pending_ = v;
+        __atomic_store_n(&dirty_, true, __ATOMIC_RELEASE);
+        fx_test_hold_if_armed();
     }
     void get_params(void *p, UINT32 n)
     {
         if (!p || n != sizeof(P)) return;
         P v;
-        { tt::ScopedLock l(lock_); v = p_; }
+        { tt::ScopedLock l(lock_); v = pending_; }
         memcpy(p, &v, sizeof v);
     }
     bool idle() { return false; }   /* the effect leaves the samples as they are */
-    void locked() { tt::ScopedLock l(lock_); static_cast<D *>(this)->reset_state(); static_cast<D *>(this)->tune(); }
+    void locked()
+    {
+        {
+            tt::ScopedLock l(lock_);
+            p_ = pending_;
+            __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
+        }
+        static_cast<D *>(this)->reset_state();
+        static_cast<D *>(this)->tune();
+    }
+    void sync_params()
+    {
+        /* never wait for the app on the RT audio thread: a busy lock keeps the last parameters */
+        if (__builtin_expect(__atomic_load_n(&dirty_, __ATOMIC_ACQUIRE), 0) &&
+            pthread_mutex_trylock(&lock_) == 0) {
+            p_ = pending_;
+            __atomic_store_n(&dirty_, false, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&lock_);
+            static_cast<D *>(this)->tune();
+        }
+    }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
         if (!in || !out || !this->locked_) return;
@@ -559,16 +621,14 @@ public:
         }
         out->ValidFrameCount = n;
         out->BufferFlags = in_s.BufferFlags;
+        sync_params();
         if (!enabled || static_cast<D *>(this)->idle()) return;
-        /* a program may call this itself: its samples are copied in and out without the lock */
+        /* a program may call this itself: its samples are copied in and out on the stack */
         float x[FX_CHUNK], *o = (float *)out_s.pBuffer;
         for (UINT32 k = 0, step = FX_CHUNK / ch; k < n; k += step, o += (size_t)step * ch) {
             UINT32 m = n - k < step ? n - k : step;
             memcpy(x, o, (size_t)m * ch * sizeof(float));
-            {
-                tt::ScopedLock l(lock_);
-                static_cast<D *>(this)->run(x, m, ch, in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
-            }
+            static_cast<D *>(this)->run(x, m, ch, in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
             memcpy(o, x, (size_t)m * ch * sizeof(float));
         }
     }
@@ -578,15 +638,14 @@ class FXEq final : public FxXapo<FXEq, FXEQ_PARAMETERS> {
     struct Band { float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0; std::vector<float> z1, z2; } band_[4];
 public:
     explicit FXEq(const GUID &c) : FxXapo(c, "FXEQ", { 100, 1, 1, 800, 1, 1, 2000, 1, 1, 10000, 1, 1 }) {}
-    void clamp()
+    void clamp(FXEQ_PARAMETERS &p) const
     {
-        float *f = &p_.FrequencyCenter0;
+        float *f = &p.FrequencyCenter0;
         for (int b = 0; b < 4; b++) { f[3 * b] = clampf(f[3 * b], 20, 20000); f[3 * b + 1] = clampf(f[3 * b + 1], 0.126f, 7.94f); f[3 * b + 2] = clampf(f[3 * b + 2], 0.1f, 2.0f); }
     }
     static bool flat(const Band &b) { return b.b0 == 1 && b.b1 == b.a1 && b.b2 == b.a2; }   /* unity gain */
-    bool idle()
+    bool idle() const
     {
-        tt::ScopedLock l(lock_);
         for (const Band &b : band_) if (!flat(b)) return false;
         return true;
     }
@@ -631,11 +690,13 @@ public:
         if (size != sizeof(FXECHO_INITDATA)) return E_INVALIDARG;
         float m = ((const FXECHO_INITDATA *)data)->MaxDelay;
         if (!(m >= 1 && m <= 2000)) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
         max_delay_ = m;
-        clamp();
+        clamp(pending_);
+        __atomic_store_n(&dirty_, true, __ATOMIC_RELEASE);
         return S_OK;
     }
-    void clamp() { p_.WetDryMix = clampf(p_.WetDryMix, 0, 1); p_.Feedback = clampf(p_.Feedback, 0, 1); p_.Delay = clampf(p_.Delay, 1, max_delay_); }
+    void clamp(FXECHO_PARAMETERS &p) const { p.WetDryMix = clampf(p.WetDryMix, 0, 1); p.Feedback = clampf(p.Feedback, 0, 1); p.Delay = clampf(p.Delay, 1, max_delay_); }
     void reset_state() { len_ = (size_t)((rate_ ? rate_ : 48000) * max_delay_ / 1000) + 2; line_.assign(len_ * in_ch_, 0.0f); pos_ = 0; }
     void tune() {}
     void run(float *x, UINT32 n, UINT32 ch, bool)
@@ -664,10 +725,10 @@ class FXLimiter final : public FxXapo<FXLimiter, FXMASTERINGLIMITER_PARAMETERS> 
     float gr_ = 1, rel_ = 0.999f, gain_ = 1;
 public:
     explicit FXLimiter(const GUID &c) : FxXapo(c, "FXMasteringLimiter", { 6, 1000 }) {}
-    void clamp()
+    void clamp(FXMASTERINGLIMITER_PARAMETERS &p) const
     {
-        p_.Release = p_.Release < 1 ? 1 : p_.Release > 20 ? 20 : p_.Release;
-        p_.Loudness = p_.Loudness < 1 ? 1 : p_.Loudness > 1800 ? 1800 : p_.Loudness;
+        p.Release = p.Release < 1 ? 1 : p.Release > 20 ? 20 : p.Release;
+        p.Loudness = p.Loudness < 1 ? 1 : p.Loudness > 1800 ? 1800 : p.Loudness;
     }
     void reset_state() { gr_ = 1; }
     void tune()
@@ -697,7 +758,7 @@ class FXReverbFx final : public FxXapo<FXReverbFx, FXREVERB_PARAMETERS> {
     float fb_[4] = {}, apg_ = 0.5f;
 public:
     explicit FXReverbFx(const GUID &c) : FxXapo(c, "FXReverb", { 0.9f, 0.6f }) {}
-    void clamp() { p_.Diffusion = clampf(p_.Diffusion, 0, 1); p_.RoomSize = clampf(p_.RoomSize, 0.0001f, 1); }
+    void clamp(FXREVERB_PARAMETERS &p) const { p.Diffusion = clampf(p.Diffusion, 0, 1); p.RoomSize = clampf(p.RoomSize, 0.0001f, 1); }
     void reset_state()
     {
         static const unsigned cl[4] = { 1557, 1617, 1491, 1422 }, al[2] = { 225, 556 };
