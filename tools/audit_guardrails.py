@@ -216,15 +216,22 @@ recurring across new code:
        the split part takes Titania itself for the caller. Mark it `__attribute__((noipa))`,
        or read the address in its first statement.
        Not seen: tt::KernelCallback, which wants the return address of its own frame.
+ 48. shared-layout:
+       A cross-process shared-memory / wire / lock-scheme layout in SHARED_LAYOUTS whose
+       declaration text (structs, enums, constants, or lock-slot functions) changed while its
+       version number (name, magic, scheme constant) did not.
+       Not seen: a field reused under its old name (rename it), text protocols, unlisted layouts.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
   python3 -I tools/audit_guardrails.py --self-test
+  python3 -I tools/audit_guardrails.py --layouts     (print out-of-date SHARED_LAYOUTS lines)
 """
 
 import argparse
 from functools import lru_cache
 import glob
+import hashlib
 import json
 import os
 import re
@@ -5272,6 +5279,189 @@ def apply_source_baseline(
     return violations, baselined, stale
 
 
+# ---------------------------------------------------------------------------
+# Check 48: shared-layout (cross-process struct/enum/lock-scheme hash guard)
+# ---------------------------------------------------------------------------
+
+# Format: "what | file | number ("name", CONST=val, or -) | declarations (NAME* prefix; functions) | hash"
+SHARED_LAYOUTS: Tuple[str, ...] = (
+    'window table | src/xwindow.cpp | "hwnd" | xw_slot PENDING INITIALIZING RESERVED_DESKTOP TT_XWIN_MAX | 6aa5cfe991ae',
+    'names of the session tables | src/xwindow.cpp | - | tt_session_shm_name | 91c7566a3783',
+    'WinEvent hooks | src/xwindow.cpp | "winevent2" | wev_slot WEV_SLOTS | 4a7f07aefb86',
+    'window messages between processes | include/xwindow.h | - | tt_xm_hdr XM_* XC_* XMF_* XMQ_* | 1766c36c80c6',
+    'embedded windows and frames of others | include/xwindow.h | - | tt_xwin_info tt_xp_msg tt_xp_formats XP_* XPP_* XPF_* XPB_* XE_* | f6f99b4a74a8',
+    'atoms | src/atom.cpp | "atoms" | shared_file shared_bucket name_hash GLOBAL_ATOM_FIRST USER_ATOM_FIRST TOKEN_BASE WORD_* TABLE_INIT | e52705b1ae1e',
+    'display modes | src/user32_display.cpp | "disp" | disp_shm_table | 91255f35324f',
+    'input state | src/user32_input.cpp | "u32input3" | shm_input_state | eb55eae2b69e',
+    'clipboard | src/clipboard.cpp | CLIP_SHM_NAME="clipboard2" | ShmClipHdr ShmClipItem SHM_* CLIP_SHM_F_* CLIP_SHM_MAGIC | 64f4a100aee0',
+    'cursors | src/cursoricon.cpp | SHM_CUR_MAGIC=0x54544352u | shm_cursor_table | d257a1351885',
+    'WNF | src/wnf.cpp | MAGIC=0x326e7754u | page | cd02952e1f79',
+    'console block | src/console_session.h | TT_CONSOLE_SHM_MAGIC=0x434F4E54u | tt_console_shm TT_TTY_* | f86fe13cc17d',
+    'process list page | src/proclist.cpp | PAGE_MAGIC=0x32545054 | tt_proc_page | 896d45b6e9de',
+    'settings page of a process | src/proc_page.h | TT_PROC_PAGE_VERSION=2 | tt_proc_page | 8cb4f92213bc',
+    'events, mutexes, semaphores, timers | src/shobj.cpp | PAGE_MAGIC=0x35425354 | tt_shared_page PAGE_SIZE_ TT_PAGE_WAITERS | 23e12753e899',
+    'named sections | src/shobj.cpp | FSEC_MAGIC=0x31534654 | fsec_page FSEC_MODE PROT_XATTR | 56d32b35d4d3',
+    'security descriptors of objects | src/util/sd_tail.h | - | tt_sd_tail_at TT_SHOBJ_SD_* TT_SD_TAIL_OFF TT_SD_XATTR | 0c11a1835621',
+    'start page of a child | src/spawn.cpp | SPAWN_MAGIC=0x54545350 | tt_spawn_shared tt_spawn_times tt_inherit_entry TT_SPAWN_* TT_MAIN_* SPAWN_CLASS_SHIFT | d9bf3556b220',
+    'start page, STARTUPINFO | src/spawn.cpp | SPAWN_STARTUP_MAGIC=0x54545349u | tt_spawn_startup_ext tt_spawn_startup_footer TT_SCON_* | 2afa2d16d981',
+    'token of a child | src/security_access.cpp | TOK_BLOB_MAGIC=0x424B5454 | tok_blob TB_* | 5e3efcc55af0',
+    'jobs, file | src/spawn.cpp | JOB_SHM_MAGIC=0x544A4F42u | job_shm | 51da2370b56d',
+    'jobs, messages | src/spawn.cpp | JOB_WIRE_MAGIC=0x31424F4Au | job_wire_state JOB_IN JOB_SERVE_* | 941cda8f23b0',
+    'handle broker | src/hbroker.cpp | - | hb_msg hb_tt hb_apc hb_vm hb_vm_map tt_vm_region tt_rthread_info HB_* TTX_* TT_VM_* VM_TOKEN JOB_LIFELINE addr_of | 32f8957c6ab3',
+    'debugger channel | src/debugapi.cpp | - | dbg_msg DBGM_* HD_* | 097c6d6db22a',
+    'named pipes | src/pipe.cpp | NS_MAGIC=0x54504E37 | ns_page S_FREE SQOS_* rioc_msg PIPE_SD_OFF_ | e567d40cb172',
+    'RPC | src/rpc_rt.cpp | - | T_HELLO Hello ReqHdr RepHdr | 93803709c592',
+    'COM servers of other processes | src/orpc.cpp | - | M_CALL Hdr | 8f2024645bb3',
+    'share modes, delete pending, image marks | src/share.cpp | SHARE_SCHEME=2 | share_hint HINT_MAGIC B_GUARD B_ACC B_DENY OBJ_DEV LNK_DEV PEND_NORMAL LOCK_FILES open_lock_file lock_place | 3cec3ba88b60',
+    'byte-range locks, page | src/file_lock.cpp | - | hint_counter | a9a16930abd7',
+    'D3DKMT fences | src/d3dkmt.cpp | KMT_FS_MAGIC=0x53464B54u | kmt_fence_shm | a39b4193fd55',
+    'D3DKMT mutexes | src/d3dkmt.cpp | KMT_KM_SHM_MAGIC=0x4D4B544Bu | kmt_mutex_shm KMT_KM_* | 9b7980c87198',
+    'D3DKMT global handles | src/d3dkmt.cpp | KMT_REG_MAGIC=0x52544D4Bu | kmt_reg_entry | da0b5e6e4229',
+    'D3DKMT objects handed over | src/d3dkmt.cpp | KMT_BUNDLE_MAGIC=0x4B4D5442u | kmt_wire_hdr KMT_BF_* | 8a5cb7f12187',
+    'registry, second line of a new log | src/registry.cpp | - | FileId Before before_text parse_before stamp | 293909d254b4',
+    'cache files | src/util/cache_file.h | - | tt_cache_head TT_CACHE_MAGIC | 15a3ebba2bd0',
+    'time zones, behind the counters of registry.gen | src/registry.cpp | - | tt_zone_page TT_ZONE_PAGE_AT | 4649013a92b0',
+    'programs of a prefix, bytes of prefix-live.lock | src/process_env.cpp | "%s/prefix-live.lock" | live_byte tt_prefix_live_session0 tt_prefix_live_try prefix_live_session0 | dbbf1fb8b50b',
+    'last input of the session | src/user32.cpp | "/titania-%u-input" | input_clock_ms raise_word | 066cb876f8f4',
+)
+
+_LAYOUT_BLOCK_RE = re.compile(
+    r"^(?:(?:typedef|static|inline|constexpr|const)\s+)*(struct|class|union|enum(?:\s+(?:class|struct))?)\b([^;{}()=<>]*)\{",
+    re.M,
+)
+_LAYOUT_CONST_RE = re.compile(r"^(?:(?:static|inline|extern)\s+)*(?:constexpr|const)\b[^;{}()]*?=[^;]*;", re.M)
+_LAYOUT_DEFINE_RE = re.compile(r"^#[ \t]*define[ \t]+(\w+)\b(?!\()(?:[^\n]*\\\n)*[^\n]*", re.M)
+_LAYOUT_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\w+|[^\w\s]')
+
+
+def _layout_index(code: str) -> Dict[str, List[str]]:
+    """name -> declarations starting a line: structs, enums (also by enumerator), constants, macros."""
+    index: Dict[str, List[str]] = {}
+    for m in _LAYOUT_BLOCK_RE.finditer(code):
+        text = code[m.start():_extract_balanced_braces(code, m.end() - 1)]
+        names = re.findall(r"\w+", re.sub(r"\balignas\s*\([^)]*\)", "", m.group(2).split(":")[0]))[-1:]
+        if m.group(1).startswith("enum"):
+            names += re.findall(r"[{,]\s*(\w+)", text)
+        for name in names:
+            index.setdefault(name, []).append(text)
+    for m in _LAYOUT_CONST_RE.finditer(code):
+        for name in re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*)*=(?!=)", m.group(0)):
+            index.setdefault(name, []).append(m.group(0))
+    for m in _LAYOUT_DEFINE_RE.finditer(code):
+        index.setdefault(m.group(1), []).append(m.group(0))
+    return index
+
+
+def _layout_function(code: str, name: str) -> List[str]:
+    return [
+        code[m.start():_extract_balanced_braces(code, m.end() - 1)]
+        for m in re.finditer(r"^[^\s;{}#=][^\n;{}#=]*\b" + re.escape(name) + r"\s*\([^;{}]*\)\s*\{", code, re.M)
+    ]
+
+
+def shared_layouts(
+    files: Sequence[Tuple[str, str]],
+    cache: "CodeCache",
+    entries: Sequence[str] = SHARED_LAYOUTS,
+) -> List[Tuple[int, str, str, str]]:
+    """Return (index, current_entry, expected_entry, error_or_empty) for each shared layout."""
+    known = {rel for rel, _ in files}
+    index: Dict[str, Dict[str, List[str]]] = {}
+    headers: Dict[str, List[str]] = {}
+    for rel, _ in files:
+        if rel.endswith(".h") and not rel.startswith("src/authroot_"):
+            for name, texts in _layout_index(cache.stripped(rel)).items():
+                headers.setdefault(name, []).extend(texts)
+    out: List[Tuple[int, str, str, str]] = []
+    for no, line in enumerate(entries, 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        part = [p.strip() for p in line.split("|")]
+        if len(part) != 5 or part[1] not in known:
+            out.append((no, line, line, "wants 'what | file | number | names | hash', and the file must exist"))
+            continue
+        what, rel, number, names, _ = part
+        code = cache.stripped(rel)
+        own = index.setdefault(rel, _layout_index(code))
+
+        new_number, wrong = number, ""
+        if number.startswith('"'):
+            found = re.search('"' + re.escape(number.strip('"').rstrip("0123456789")) + r'\d*"', code)
+            new_number = found.group(0) if found else ""
+        elif number != "-":
+            const = number.split("=", 1)[0]
+            decl = (own.get(const) or headers.get(const) or [""])[0]
+            found = re.search(r"\b" + re.escape(const) + r"\b(?:\s*\[\])?\s*=?\s*([^,;\s]+)", decl)
+            new_number = f"{const}={found.group(1)}" if found else ""
+        if not new_number:
+            wrong, new_number = f"{number} is not in {rel} any more", number
+
+        texts: Set[str] = set()
+        seen: Set[str] = {number.split("=", 1)[0]}
+        todo: List[str] = []
+        for name in names.split():
+            found_names = (
+                [n for n in {*own, *headers} if n.startswith(name[:-1])]
+                if name.endswith("*")
+                else ([name] if own.get(name) or headers.get(name) or _layout_function(code, name) else [])
+            )
+            todo += found_names
+            if not found_names:
+                wrong = f"{name} is neither in {rel} nor in a header any more"
+        first = set(todo)
+        while todo:
+            name = todo.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            for text in own.get(name) or headers.get(name) or (_layout_function(code, name) if name in first else ()):
+                tokens = _LAYOUT_TOKEN_RE.findall(text)
+                texts.add(" ".join(tokens))
+                todo.extend(
+                    t for t, behind in zip(tokens, tokens[1:] + [""])
+                    if t not in seen and (t[0].isalpha() or t[0] == "_")
+                    and not (t[0].islower() and behind in (";", ",", "[", "="))
+                )
+        digest = hashlib.sha256("\n".join(sorted(texts)).encode()).hexdigest()[:12]
+        new = f"{what} | {rel} | {new_number} | {names} | {digest}"
+        if not wrong and " | ".join(part) != new:
+            if new_number != number:
+                wrong = f"has the new number {new_number}: update SHARED_LAYOUTS in tools/audit_guardrails.py"
+            elif number == "-":
+                wrong = (
+                    "changed and has no version number: an older running Titania process keeps the old layout. "
+                    "Add a version/magic/name number or confirm compatibility"
+                )
+            else:
+                wrong = (
+                    f"changed, its number {number} did not: an older running Titania process would read it shifted. "
+                    "Bump the number or confirm backward-compatible layout"
+                )
+        out.append((no, line, new, wrong))
+    return out
+
+
+def check_shared_layouts(
+    files: Sequence[Tuple[str, str]],
+    cache: "CodeCache",
+    entries: Sequence[str] = SHARED_LAYOUTS,
+    allow_missing: bool = False,
+) -> List[Finding]:
+    if allow_missing and not any(rel == "src/share.cpp" for rel, _ in files):
+        return []
+    return [
+        Finding(
+            "shared-layout",
+            "tools/audit_guardrails.py",
+            no,
+            new.split(" |", 1)[0],
+            f"{new.split(' |', 1)[0]}: {wrong}. Run 'python3 -I tools/audit_guardrails.py --layouts' for the updated entry",
+        )
+        for no, _, new, wrong in shared_layouts(files, cache, entries)
+        if wrong
+    ]
+
+
 def run_audit(
     root: str,
     obj_dir: Optional[str],
@@ -5338,6 +5528,7 @@ def run_audit(
     all_findings.extend(check_static_com_global_dtor(files, cache))
     all_findings.extend(check_loader_lock_hazard(files, cache))
     all_findings.extend(check_log_only_work(files, cache))
+    all_findings.extend(check_shared_layouts(files, cache, allow_missing=allow_missing_targets))
 
     if apply_baseline:
         extra = load_baseline_file(root)
@@ -6679,6 +6870,68 @@ def run_self_test() -> int:
             keys = [f.key for f in check_split_return_address(os.path.join(ra_root, "obj"), ra_files, CodeCache(ra_files))]
             expect(keys == ["obj32:tt_Late", "obj32:tt_Macro"], f"check 47 finds split functions that ask for their caller late (got: {keys})")
 
+        # 3d. Check 48: shared-layout catches unbumped struct/enum/constant/function changes & passes whitespace/comment moves
+        lay_root = os.path.join(tmp, "layouts")
+        lay_src = (
+            'constexpr uint32_t PAGE_MAGIC = 0x31u;\n'
+            'enum { SLOTS = 8 };\n'
+            'enum { OP_A = 1, OP_B };\n'
+            'struct slot { uint32_t pid, tag; };\n'
+            'struct page {\n'
+            '    uint32_t magic, pad;   /* nothing */\n'
+            '    slot s[SLOTS];\n'
+            '};\n'
+            'int place(int i) {\n'
+            '    return i * 16;\n'
+            '}\n'
+        )
+        lay_entries = [
+            'page | src/a.cpp | PAGE_MAGIC=0x31u | page | 0',
+            'table | src/a.cpp | "tab2" | slot | 0',
+            'locks | src/a.cpp | - | place OP_* | 0',
+        ]
+
+        def run_lay(text: str, listed: Sequence[str], header: str = "") -> List[Tuple[int, str, str, str]]:
+            _write(lay_root, "src/a.cpp", text + 'void f() {\n    open("tab2");\n}\n' if '"tab' not in text else text)
+            _write(lay_root, "src/a.h", header)
+            lay_files = collect_source_files(lay_root)
+            return shared_layouts(lay_files, CodeCache(lay_files), listed)
+
+        lay_good = [new for _, _, new, _ in run_lay(lay_src, lay_entries)]
+
+        def lay_wrong(text: str, header: str = "") -> Dict[str, str]:
+            return {new.split(" |", 1)[0]: why for _, _, new, why in run_lay(text, lay_good, header) if why}
+
+        slot_def = "struct slot { uint32_t pid, tag; };\n"
+        expect(not lay_wrong(lay_src), f"check 48 passes listed shared layouts (got: {lay_wrong(lay_src)})")
+        same_forms = [
+            lay_src.replace("/* nothing */", "// other words").replace("magic, pad;", "magic,\n        pad;"),
+            lay_src.replace(slot_def, "") + slot_def,
+        ]
+        expect(
+            not any(lay_wrong(t) for t in same_forms) and not lay_wrong(lay_src.replace(slot_def, ""), slot_def),
+            "check 48 ignores comments, whitespace, and declarations moved into headers",
+        )
+        for desc, mod, expected_names in (
+            ("a new field", lay_src.replace("magic, pad;", "magic, pad, more;"), {"page"}),
+            ("a renamed field of the same size", lay_src.replace("pad;", "count;"), {"page"}),
+            ("a nested struct change", lay_src.replace("pid, tag;", "tag, pid;"), {"page", "table"}),
+            ("an array-size constant", lay_src.replace("SLOTS = 8", "SLOTS = 9"), {"page"}),
+            ("a listed function and wildcard enum", lay_src.replace("i * 16", "i * 32").replace("OP_B }", "OP_B, OP_C }"), {"locks"}),
+        ):
+            got = lay_wrong(mod)
+            expect(set(got) == expected_names and all("changed" in w for w in got.values()),
+                   f"check 48 catches {desc} (got: {got})")
+        got = lay_wrong(lay_src.replace("magic, pad;", "magic, pad, more;").replace("0x31u", "0x32u"))
+        expect(list(got) == ["page"] and "new number PAGE_MAGIC=0x32u" in got["page"],
+               f"check 48 requires updating a bumped version constant (got: {got})")
+        got = lay_wrong(lay_src + 'void f() {\n    open("tab3");\n}\n')
+        expect(list(got) == ["table"] and 'new number "tab3"' in got["table"],
+               f"check 48 detects a bumped string table name (got: {got})")
+        got = lay_wrong(lay_src.replace("int place(", "int position("))
+        expect(list(got) == ["locks"] and "place is neither" in got["locks"],
+               f"check 48 reports missing listed declarations (got: {got})")
+
         # 4. Regression tests for Wave 665 tool fixes (#2, #7, #8, #9, #10, #11)
         reg_root = os.path.join(tmp, "reg665")
         # (#2) extern "C" functions must be visible to CodeCache.functions() and Checks 10-39
@@ -6772,6 +7025,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--no-obj", action="store_true", help="Skip ELF/disassembly checks even if build/sync.o exists")
     ap.add_argument("--strict", action="store_true", help="Also display known baseline-allowlisted items and stale-baseline hints")
     ap.add_argument("--self-test", action="store_true", help="Run synthetic unit self-tests in /tmp and exit")
+    ap.add_argument("--layouts", action="store_true", help="Print out-of-date SHARED_LAYOUTS entries with updated numbers/hashes")
     args = ap.parse_args(argv)
 
     if args.self_test:
@@ -6779,6 +7033,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     t0 = time.monotonic()
     root = os.path.abspath(args.root) if args.root else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    if args.layouts:
+        files = collect_source_files(root)
+        for _, _, new, wrong in shared_layouts(files, CodeCache(files)):
+            if wrong:
+                print(new)
+        return 0
 
     obj_dir: Optional[str] = None
     explicit_obj = False

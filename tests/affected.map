@@ -12830,3 +12830,9 @@ src/gdi.cpp                          ^test_p2_own4_gdi_1440\b
 src/gdi_blit.cpp                     ^test_p2_own4_gdi_1440\b
 src/gdi_draw.cpp                     ^test_p2_own4_gdi_1440\b
 tests/test_p2_own4_gdi_1440.c        ^test_p2_own4_gdi_1440\b
+# test_p2_mxv9_logic3_1440: Pre-Hunt-9 P2 Batch 16 (MXV-9) & Batch 15b (LOGIC-3)
+src/share.cpp                        ^test_p2_mxv9_logic3_1440\b
+src/ieframe_webbrowser.cpp           ^test_p2_mxv9_logic3_1440\b
+src/quartz.cpp                       ^test_p2_mxv9_logic3_1440\b
+tools/audit_guardrails.py            ^test_p2_mxv9_logic3_1440\b
+tests/test_p2_mxv9_logic3_1440.c     ^test_p2_mxv9_logic3_1440\b

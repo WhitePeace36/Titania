@@ -21,7 +21,8 @@
  *     (in this order a plain 1-link open that reads locks one run of bytes, or two when it shares delete and not the rest)
  *   lnk/lnk-<dev>-<ino>-<hash>   per-name link record (delete-pending / prelink state belongs to the opened name, KU)
  *   doc/doc-<dev>-<ino>-<oid>    per-FILE_OBJECT DELETE_ON_CLOSE record (for PC-1 process exit/kill settle)
- *   .hint                shared counts (del_pending, names, docs, prelinks, monotonic next_id, per-inode doc slots)
+ *   .hint                shared counts (del_pending, names, docs, prelinks, monotonic next_id, per-inode doc slots);
+ *                        locked bytes: 0 setup guard, 1 any running process, 16 + SHARE_SCHEME running scheme version
  * OFD locks belong to the lock file's open file description and vanish with a crashed process, so
  * stale state never blocks anyone; a delete-pending mark nobody holds byte 4 for is stale and
  * cleared. A process opens a lock file when it first needs it and keeps it: closing any other descriptor of it loses
@@ -127,6 +128,10 @@ inline uint16_t &doc_slot(share_hint *h, dev_t dev, ino_t ino)
 {
     return h->doc[((uint64_t)ino * 0x9e3779b97f4a7c15ULL ^ (uint64_t)dev * 0xbf58476d1ce4e5b9ULL) >> 55];
 }
+/* Lock-scheme version: bump whenever share_hint, lock byte slots, or lock-file naming changes.
+ * 1: <dev>-<ino> per inode (pre-5c139047b); 2: locks-<dev>-<nn> + doc/lnk.
+ * Every running process holds a shared OFD lock on byte 16 + SHARE_SCHEME of .hint (bytes 16..63). */
+constexpr int SHARE_SCHEME = 2;
 constexpr dev_t OBJ_DEV = (dev_t)~2ull, LNK_DEV = (dev_t)~3ull;
 enum { PEND_NORMAL = 1, PEND_POSIX = 2, PEND_FROM_DEAD = 4, PEND_MASK = 7, LNK_PRELINK = 8 };
 /* Lock order: per-entry e->mu, then its guard (canonical (dev, ino) order for pairs) -> shard.mu.
@@ -286,6 +291,27 @@ void clear_old_files(share_hint *h)
     if (max_id < 1) max_id = 1;
     __atomic_store_n(&h->next_id, max_id, __ATOMIC_RELEASE);
 }
+/* Do processes started by another Titania lock scheme still run alongside us? */
+bool other_schemes(int hint)
+{
+    static_assert(SHARE_SCHEME >= 1 && SHARE_SCHEME < 47, "SHARE_SCHEME fits in .hint lock bytes 16..62 with non-empty upper range");
+    if (others_range(hint, 16, SHARE_SCHEME) ||
+        others_range(hint, 16 + SHARE_SCHEME + 1, 64 - 16 - SHARE_SCHEME - 1))
+        return true;
+    /* Scheme 1 (pre-5c139047b) held no byte in 16..63; check for actively locked <dev>-<ino> files. */
+    DIR *d = opendir(lock_dir);
+    bool r = false;
+    while (struct dirent *e = d && !r ? tt_readdir(d) : nullptr) {
+        unsigned long long a, b;
+        int end = 0;
+        if (sscanf(e->d_name, "%llx-%llx%n", &a, &b, &end) != 2 || e->d_name[end]) continue;
+        const int fd = openat(dirfd(d), e->d_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        r = fd >= 0 && others_range(fd, 0, 0 /* whole file */);
+        if (fd >= 0) close(fd);
+    }
+    if (d) closedir(d);
+    return r;
+}
 void init_lock_dir(void)
 {
     if (!tt_shared_run_dir("titania-share", lock_dir, sizeof lock_dir))
@@ -306,17 +332,26 @@ void init_lock_dir(void)
                     auto *h = (share_hint *)m;
                     tt_nosuspend_enter();
                     lk(fd, F_OFD_SETLKW, F_WRLCK, 0);
-                    if (!others_range(fd, 1, 1)) {
+                    bool mismatch = false;
+                    if (!others_range(fd, 1, 1) && !others_range(fd, 16, 48)) {
                         clear_old_files(h);
                         __atomic_store_n(&h->magic, HINT_MAGIC, __ATOMIC_RELAXED);
                         __atomic_store_n(&h->names, 0u, __ATOMIC_RELEASE);
-                    } else if (!__atomic_load_n(&h->next_id, __ATOMIC_ACQUIRE)) {
-                        __atomic_store_n(&h->next_id, 1ull, __ATOMIC_RELEASE);
+                    } else {
+                        if (!__atomic_load_n(&h->next_id, __ATOMIC_ACQUIRE))
+                            __atomic_store_n(&h->next_id, 1ull, __ATOMIC_RELEASE);
+                        /* Emit once when the first process of our scheme joins another running scheme. */
+                        mismatch = !others_range(fd, 16 + SHARE_SCHEME, 1) && other_schemes(fd);
                     }
                     __atomic_store_n(&h->multi, 1u, __ATOMIC_SEQ_CST);
                     lk(fd, F_OFD_SETLK, F_RDLCK, 1);
+                    lk(fd, F_OFD_SETLK, F_RDLCK, 16 + SHARE_SCHEME);
                     lk(fd, F_OFD_SETLK, F_UNLCK, 0);
                     tt_nosuspend_leave();
+                    if (mismatch)
+                        tt_log("programs started by another version of Titania are still running (share scheme != %d): "
+                               "they and new programs do not see which files the other has open; close them before continuing\n",
+                               SHARE_SCHEME);
                     hint_fd = fd;
                     __atomic_store_n(&hint_ptr, h, __ATOMIC_RELEASE);
                 } else close(fd);

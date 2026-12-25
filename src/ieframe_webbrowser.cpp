@@ -1213,6 +1213,237 @@ static bool is_javascript_void(const std::u16string &url)
     return after >= url.size() || url[after] == u'(' || url[after] == u' ' || url[after] == u'\t';
 }
 
+/* ---- IDispatch tables for IWebBrowser2, IShellUIHelper, IHTMLLocation, IHTMLWindow2, IHTMLDocument2 ---- */
+
+template <auto M, class I>
+HRESULT disp_get_void_iface(void *self, VARIANT *const *, VARIANT *res, DISPID, size_t *)
+{
+    void *p = nullptr;
+    HRESULT hr = (static_cast<I *>(self)->*M)(&p);
+    if (hr < 0) return hr;
+    if (!p) { res->vt = VT_DISPATCH; res->pdispVal = nullptr; return S_OK; }
+    auto *u = static_cast<tt::IUnknown *>(p);
+    IDispatch *d = nullptr;
+    if (u->QueryInterface(tt::kDispIidDispatch, (void **)&d) >= 0 && d) {
+        u->Release();
+        res->vt = VT_DISPATCH;
+        res->pdispVal = d;
+    } else {
+        res->vt = VT_UNKNOWN;
+        res->punkVal = u;
+    }
+    return S_OK;
+}
+HRESULT disp_ie_notimpl(void *, VARIANT *const *, VARIANT *, DISPID, size_t *) { return E_NOTIMPL; }
+
+/* names, numbers and argument names of IWebBrowser2 (exdisp.h, exdispid.h); without ClientToWindow: two changed integers */
+static constexpr tt::DispMember kWebBrowser[] = {
+    TT_DISP_METHOD(IWebBrowser2_ie, GoBack, "", 100), TT_DISP_METHOD(IWebBrowser2_ie, GoForward, "", 101),
+    TT_DISP_METHOD(IWebBrowser2_ie, GoHome, "", 102), TT_DISP_METHOD(IWebBrowser2_ie, GoSearch, "", 103),
+    tt::disp_method_out<&IWebBrowser2_ie::Navigate>("Navigate URL Flags? TargetFrameName? PostData? Headers?", 104),
+    TT_DISP_METHOD(IWebBrowser2_ie, Refresh, "", -550), tt::disp_method_out<&IWebBrowser2_ie::Refresh2>("Refresh2 Level?", 105),
+    TT_DISP_METHOD(IWebBrowser2_ie, Stop, "", 106), TT_DISP_GET(IWebBrowser2_ie, Application, 200),
+    TT_DISP_GET(IWebBrowser2_ie, Parent, 201), TT_DISP_GET(IWebBrowser2_ie, Container, 202), TT_DISP_GET(IWebBrowser2_ie, Document, 203),
+    TT_DISP_GET(IWebBrowser2_ie, TopLevelContainer, 204), TT_DISP_GET(IWebBrowser2_ie, Type, 205), TT_DISP_PROP(IWebBrowser2_ie, Left, 206),
+    TT_DISP_PROP(IWebBrowser2_ie, Top, 207), TT_DISP_PROP(IWebBrowser2_ie, Width, 208), TT_DISP_PROP(IWebBrowser2_ie, Height, 209),
+    TT_DISP_GET(IWebBrowser2_ie, LocationName, 210), TT_DISP_GET(IWebBrowser2_ie, LocationURL, 211), TT_DISP_GET(IWebBrowser2_ie, Busy, 212),
+    TT_DISP_METHOD(IWebBrowser2_ie, Quit, "", 300),
+    TT_DISP_METHOD(IWebBrowser2_ie, PutProperty, " Property vtValue", 302),
+    TT_DISP_METHOD(IWebBrowser2_ie, GetProperty, " Property", 303), TT_DISP_GET(IWebBrowser2_ie, Name, 0),
+    TT_DISP_GET(IWebBrowser2_ie, HWND, -515), TT_DISP_GET(IWebBrowser2_ie, FullName, 400),
+    TT_DISP_GET(IWebBrowser2_ie, Path, 401), TT_DISP_PROP(IWebBrowser2_ie, Visible, 402),
+    TT_DISP_PROP(IWebBrowser2_ie, StatusBar, 403), TT_DISP_PROP(IWebBrowser2_ie, StatusText, 404),
+    TT_DISP_PROP(IWebBrowser2_ie, ToolBar, 405), TT_DISP_PROP(IWebBrowser2_ie, MenuBar, 406),
+    TT_DISP_PROP(IWebBrowser2_ie, FullScreen, 407),
+    tt::disp_method_out<&IWebBrowser2_ie::Navigate2>("Navigate2 URL Flags? TargetFrameName? PostData? Headers?", 500),
+    TT_DISP_METHOD(IWebBrowser2_ie, QueryStatusWB, " cmdID", 501),
+    tt::disp_method_out<&IWebBrowser2_ie::ExecWB>("ExecWB cmdID cmdexecopt pvaIn? pvaOut?", 502),
+    tt::disp_method_out<&IWebBrowser2_ie::ShowBrowserBar>("ShowBrowserBar pvaClsid pvarShow? pvarSize?", 503),
+    TT_DISP_GET(IWebBrowser2_ie, ReadyState, -525), TT_DISP_PROP(IWebBrowser2_ie, Offline, 550),
+    TT_DISP_PROP(IWebBrowser2_ie, Silent, 551), TT_DISP_PROP(IWebBrowser2_ie, RegisterAsBrowser, 552),
+    TT_DISP_PROP(IWebBrowser2_ie, RegisterAsDropTarget, 553), TT_DISP_PROP(IWebBrowser2_ie, TheaterMode, 554),
+    TT_DISP_PROP(IWebBrowser2_ie, AddressBar, 555), TT_DISP_PROP(IWebBrowser2_ie, Resizable, 556),
+};
+static constexpr tt::DispTable kWebBrowserTable = { kWebBrowser, std::size(kWebBrowser) };
+
+/* IShellUIHelper (exdisp.h, exdispid.h) */
+static constexpr tt::DispMember kShellUIHelper[] = {
+    TT_DISP_METHOD(IShellUIHelper_ie, ResetFirstBootMode, "", 1),
+    TT_DISP_METHOD(IShellUIHelper_ie, ResetSafeMode, "", 2),
+    TT_DISP_METHOD(IShellUIHelper_ie, RefreshOfflineDesktop, "", 3),
+    tt::disp_method_out<&IShellUIHelper_ie::AddFavorite>("AddFavorite URL Title?", 4),
+    TT_DISP_METHOD(IShellUIHelper_ie, AddChannel, " URL", 5),
+    tt::disp_method_out<&IShellUIHelper_ie::AddDesktopComponent>("AddDesktopComponent URL Type Left? Top? Width? Height?", 6),
+    TT_DISP_METHOD(IShellUIHelper_ie, IsSubscribed, " URL", 7),
+    tt::disp_method_out<&IShellUIHelper_ie::NavigateAndFind>("NavigateAndFind URL strQuery varTargetFrame", 8),
+    TT_DISP_METHOD(IShellUIHelper_ie, ImportExportFavorites, " fImport strImpExpPath", 9),
+    tt::disp_method_out<&IShellUIHelper_ie::AutoCompleteSaveForm>("AutoCompleteSaveForm Form?", 10),
+    tt::disp_method_out<&IShellUIHelper_ie::AutoScan>("AutoScan strSearch strFailureUrl pvarTargetFrame?", 11),
+    tt::disp_method_out<&IShellUIHelper_ie::AutoCompleteAttach>("AutoCompleteAttach Reserved?", 12),
+    TT_DISP_METHOD(IShellUIHelper_ie, ShowBrowserUI, " bstrName pvarIn", 13),
+};
+static constexpr tt::DispTable kShellUIHelperTable = { kShellUIHelper, std::size(kShellUIHelper) };
+
+/* IHTMLLocation (mshtmdid.h) */
+static constexpr tt::DispMember kHtmlLocation[] = {
+    TT_DISP_PROP(IHTMLLocation_ie, href, 0),
+    TT_DISP_PROP(IHTMLLocation_ie, protocol, 1),
+    TT_DISP_PROP(IHTMLLocation_ie, host, 2),
+    TT_DISP_PROP(IHTMLLocation_ie, hostname, 3),
+    TT_DISP_PROP(IHTMLLocation_ie, port, 4),
+    TT_DISP_PROP(IHTMLLocation_ie, pathname, 5),
+    TT_DISP_PROP(IHTMLLocation_ie, search, 6),
+    TT_DISP_PROP(IHTMLLocation_ie, hash, 7),
+    TT_DISP_METHOD(IHTMLLocation_ie, reload, " flag=0", 8),
+    TT_DISP_METHOD(IHTMLLocation_ie, replace, " bstr", 9),
+    TT_DISP_METHOD(IHTMLLocation_ie, assign, " bstr", 10),
+    TT_DISP_METHOD(IHTMLLocation_ie, toString, "", 11),
+};
+static constexpr tt::DispTable kHtmlLocationTable = { kHtmlLocation, std::size(kHtmlLocation) };
+
+/* IHTMLWindow2 (mshtmdid.h) */
+static constexpr tt::DispMember kHtmlWindow[] = {
+    TT_DISP_METHOD(IHTMLWindow2_ie, item, " pvarIndex", 0),
+    TT_DISP_GET(IHTMLWindow2_ie, length, 1001),
+    tt::disp_custom("frames", 1100, tt::DISP_GET, &disp_get_void_iface<&IHTMLWindow2_ie::get_frames, IHTMLWindow2_ie>),
+    TT_DISP_PROP(IHTMLWindow2_ie, defaultStatus, 1101),
+    TT_DISP_PROP(IHTMLWindow2_ie, status, 1102),
+    TT_DISP_METHOD(IHTMLWindow2_ie, setTimeout, " expression msec language?", 1172),
+    TT_DISP_METHOD(IHTMLWindow2_ie, clearTimeout, " timerID", 1104),
+    TT_DISP_METHOD(IHTMLWindow2_ie, alert, " message=", 1105),
+    TT_DISP_METHOD(IHTMLWindow2_ie, confirm, " message=", 1110),
+    TT_DISP_METHOD(IHTMLWindow2_ie, prompt, " message= defstr=", 1111),
+    tt::disp_custom("Image", 1125, tt::DISP_GET, &disp_get_void_iface<&IHTMLWindow2_ie::get_Image, IHTMLWindow2_ie>),
+    TT_DISP_GET(IHTMLWindow2_ie, location, 14),
+    tt::disp_custom("history", 2, tt::DISP_GET, &disp_get_void_iface<&IHTMLWindow2_ie::get_history, IHTMLWindow2_ie>),
+    TT_DISP_METHOD(IHTMLWindow2_ie, close, "", 3),
+    TT_DISP_PROP(IHTMLWindow2_ie, opener, 4),
+    tt::disp_custom("navigator", 5, tt::DISP_GET, &disp_get_void_iface<&IHTMLWindow2_ie::get_navigator, IHTMLWindow2_ie>),
+    TT_DISP_PROP(IHTMLWindow2_ie, name, 11),
+    TT_DISP_GET(IHTMLWindow2_ie, parent, 12),
+    TT_DISP_METHOD(IHTMLWindow2_ie, open, " url= name= features= replace=0", 13),
+    TT_DISP_GET(IHTMLWindow2_ie, self, 20),
+    TT_DISP_GET(IHTMLWindow2_ie, top, 21),
+    TT_DISP_GET(IHTMLWindow2_ie, window, 22),
+    TT_DISP_METHOD(IHTMLWindow2_ie, navigate, " url", 25),
+    TT_DISP_PROP(IHTMLWindow2_ie, onfocus, (LONG)0x8001177Eu),
+    TT_DISP_PROP(IHTMLWindow2_ie, onblur, (LONG)0x8001177Fu),
+    TT_DISP_PROP(IHTMLWindow2_ie, onload, (LONG)0x80011790u),
+    TT_DISP_PROP(IHTMLWindow2_ie, onbeforeunload, (LONG)0x80011797u),
+    TT_DISP_PROP(IHTMLWindow2_ie, onunload, (LONG)0x80011791u),
+    TT_DISP_PROP(IHTMLWindow2_ie, onhelp, (LONG)0x8001177Du),
+    TT_DISP_PROP(IHTMLWindow2_ie, onerror, (LONG)0x8001178Du),
+    TT_DISP_PROP(IHTMLWindow2_ie, onresize, (LONG)0x80011794u),
+    TT_DISP_PROP(IHTMLWindow2_ie, onscroll, (LONG)0x8001178Fu),
+    tt::disp_custom("document", 1151, tt::DISP_GET, &disp_get_void_iface<&IHTMLWindow2_ie::get_document, IHTMLWindow2_ie>),
+    tt::disp_custom("event", 1152, tt::DISP_GET, &disp_get_void_iface<&IHTMLWindow2_ie::get_event, IHTMLWindow2_ie>),
+    TT_DISP_GET(IHTMLWindow2_ie, _newEnum, 1153),
+    TT_DISP_METHOD(IHTMLWindow2_ie, showModalDialog, " dialog varArgIn? varOptions?", 1154),
+    TT_DISP_METHOD(IHTMLWindow2_ie, showHelp, " helpURL helpArg? features=", 1155),
+    tt::disp_custom("screen", 1156, tt::DISP_GET, &disp_get_void_iface<&IHTMLWindow2_ie::get_screen, IHTMLWindow2_ie>),
+    tt::disp_custom("Option", 1157, tt::DISP_GET, &disp_get_void_iface<&IHTMLWindow2_ie::get_Option, IHTMLWindow2_ie>),
+    TT_DISP_METHOD(IHTMLWindow2_ie, focus, "", 1158),
+    TT_DISP_GET(IHTMLWindow2_ie, closed, 23),
+    TT_DISP_METHOD(IHTMLWindow2_ie, blur, "", 1159),
+    TT_DISP_METHOD(IHTMLWindow2_ie, scroll, " x y", 1160),
+    tt::disp_custom("clientInformation", 1161, tt::DISP_GET, &disp_get_void_iface<&IHTMLWindow2_ie::get_clientInformation, IHTMLWindow2_ie>),
+    TT_DISP_METHOD(IHTMLWindow2_ie, setInterval, " expression msec language?", 1173),
+    TT_DISP_METHOD(IHTMLWindow2_ie, clearInterval, " timerID", 1163),
+    TT_DISP_PROP(IHTMLWindow2_ie, offscreenBuffering, 1164),
+    TT_DISP_METHOD(IHTMLWindow2_ie, execScript, " code language=", 1165),
+    TT_DISP_METHOD(IHTMLWindow2_ie, toString, "", 1166),
+    TT_DISP_METHOD(IHTMLWindow2_ie, scrollBy, " x y", 1167),
+    TT_DISP_METHOD(IHTMLWindow2_ie, scrollTo, " x y", 1168),
+    TT_DISP_METHOD(IHTMLWindow2_ie, moveTo, " x y", 6),
+    TT_DISP_METHOD(IHTMLWindow2_ie, moveBy, " x y", 7),
+    TT_DISP_METHOD(IHTMLWindow2_ie, resizeTo, " x y", 9),
+    TT_DISP_METHOD(IHTMLWindow2_ie, resizeBy, " x y", 8),
+    TT_DISP_GET(IHTMLWindow2_ie, external, 1169),
+};
+static constexpr tt::DispTable kHtmlWindowTable = { kHtmlWindow, std::size(kHtmlWindow) };
+
+/* IHTMLDocument2 (mshtmdid.h); write/writeln accept varargs and are handled directly in WebDocTearoff::Invoke */
+static constexpr tt::DispMember kHtmlDocument[] = {
+    TT_DISP_GET(IHTMLDocument2_ie, Script, 1001),
+    tt::disp_custom("all", 1003, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_all, IHTMLDocument2_ie>),
+    tt::disp_custom("body", 1004, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_body, IHTMLDocument2_ie>),
+    tt::disp_custom("activeElement", 1005, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_activeElement, IHTMLDocument2_ie>),
+    tt::disp_custom("images", 1011, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_images, IHTMLDocument2_ie>),
+    tt::disp_custom("applets", 1008, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_applets, IHTMLDocument2_ie>),
+    tt::disp_custom("links", 1009, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_links, IHTMLDocument2_ie>),
+    tt::disp_custom("forms", 1010, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_forms, IHTMLDocument2_ie>),
+    tt::disp_custom("anchors", 1007, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_anchors, IHTMLDocument2_ie>),
+    TT_DISP_PROP(IHTMLDocument2_ie, title, 1012),
+    tt::disp_custom("scripts", 1013, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_scripts, IHTMLDocument2_ie>),
+    TT_DISP_PROP(IHTMLDocument2_ie, designMode, 1014),
+    tt::disp_custom("selection", 1017, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_selection, IHTMLDocument2_ie>),
+    TT_DISP_GET(IHTMLDocument2_ie, readyState, 1018),
+    tt::disp_custom("frames", 1019, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_frames, IHTMLDocument2_ie>),
+    tt::disp_custom("embeds", 1015, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_embeds, IHTMLDocument2_ie>),
+    tt::disp_custom("plugins", 1021, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_plugins, IHTMLDocument2_ie>),
+    TT_DISP_PROP(IHTMLDocument2_ie, alinkColor, 1022),
+    TT_DISP_PROP(IHTMLDocument2_ie, bgColor, -501),
+    TT_DISP_PROP(IHTMLDocument2_ie, fgColor, (LONG)0x8001138Au),
+    TT_DISP_PROP(IHTMLDocument2_ie, linkColor, 1024),
+    TT_DISP_PROP(IHTMLDocument2_ie, vlinkColor, 1023),
+    TT_DISP_GET(IHTMLDocument2_ie, referrer, 1027),
+    TT_DISP_GET(IHTMLDocument2_ie, location, 1026),
+    TT_DISP_GET(IHTMLDocument2_ie, lastModified, 1028),
+    TT_DISP_PROP(IHTMLDocument2_ie, URL, 1025),
+    TT_DISP_PROP(IHTMLDocument2_ie, domain, 1029),
+    TT_DISP_PROP(IHTMLDocument2_ie, cookie, 1030),
+    TT_DISP_PROP(IHTMLDocument2_ie, expando, 1031),
+    TT_DISP_PROP(IHTMLDocument2_ie, charset, 1032),
+    TT_DISP_PROP(IHTMLDocument2_ie, defaultCharset, 1033),
+    TT_DISP_GET(IHTMLDocument2_ie, mimeType, 1041),
+    TT_DISP_GET(IHTMLDocument2_ie, fileSize, 1042),
+    TT_DISP_GET(IHTMLDocument2_ie, fileCreatedDate, 1043),
+    TT_DISP_GET(IHTMLDocument2_ie, fileModifiedDate, 1044),
+    TT_DISP_GET(IHTMLDocument2_ie, fileUpdatedDate, 1045),
+    TT_DISP_GET(IHTMLDocument2_ie, security, 1046),
+    TT_DISP_GET(IHTMLDocument2_ie, protocol, 1047),
+    TT_DISP_GET(IHTMLDocument2_ie, nameProp, 1048),
+    tt::disp_custom("write psarray?", 1054, tt::DISP_METHOD, &disp_ie_notimpl),
+    tt::disp_custom("writeln psarray?", 1055, tt::DISP_METHOD, &disp_ie_notimpl),
+    TT_DISP_METHOD(IHTMLDocument2_ie, open, " url= name? features? replace?", 1056),
+    TT_DISP_METHOD(IHTMLDocument2_ie, close, "", 1057),
+    TT_DISP_METHOD(IHTMLDocument2_ie, clear, "", 1058),
+    TT_DISP_METHOD(IHTMLDocument2_ie, queryCommandSupported, " cmdID", 1059),
+    TT_DISP_METHOD(IHTMLDocument2_ie, queryCommandEnabled, " cmdID", 1060),
+    TT_DISP_METHOD(IHTMLDocument2_ie, queryCommandState, " cmdID", 1061),
+    TT_DISP_METHOD(IHTMLDocument2_ie, queryCommandIndeterm, " cmdID", 1062),
+    TT_DISP_METHOD(IHTMLDocument2_ie, queryCommandText, " cmdID", 1063),
+    TT_DISP_METHOD(IHTMLDocument2_ie, queryCommandValue, " cmdID", 1064),
+    TT_DISP_METHOD(IHTMLDocument2_ie, execCommand, " cmdID showUI=0 value?", 1065),
+    TT_DISP_METHOD(IHTMLDocument2_ie, execCommandShowHelp, " cmdID", 1066),
+    tt::disp_custom("createElement eTag", 1067, tt::DISP_METHOD, &disp_ie_notimpl),
+    TT_DISP_PROP(IHTMLDocument2_ie, onhelp, (LONG)0x8001177Du),
+    TT_DISP_PROP(IHTMLDocument2_ie, onclick, (LONG)0x80011778u),
+    TT_DISP_PROP(IHTMLDocument2_ie, ondblclick, (LONG)0x80011779u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onkeyup, (LONG)0x80011776u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onkeydown, (LONG)0x80011775u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onkeypress, (LONG)0x80011777u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onmouseup, (LONG)0x80011773u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onmousedown, (LONG)0x80011772u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onmousemove, (LONG)0x80011774u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onmouseout, (LONG)0x80011771u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onmouseover, (LONG)0x80011770u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onreadystatechange, (LONG)0x80011789u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onafterupdate, (LONG)0x80011786u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onrowexit, (LONG)0x80011782u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onrowenter, (LONG)0x80011783u),
+    TT_DISP_PROP(IHTMLDocument2_ie, ondragstart, (LONG)0x80011793u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onselectstart, (LONG)0x80011795u),
+    tt::disp_custom("elementFromPoint x y", 1068, tt::DISP_METHOD, &disp_ie_notimpl),
+    TT_DISP_GET(IHTMLDocument2_ie, parentWindow, 1034),
+    tt::disp_custom("styleSheets", 1069, tt::DISP_GET, &disp_get_void_iface<&IHTMLDocument2_ie::get_styleSheets, IHTMLDocument2_ie>),
+    TT_DISP_PROP(IHTMLDocument2_ie, onbeforeupdate, (LONG)0x80011785u),
+    TT_DISP_PROP(IHTMLDocument2_ie, onerrorupdate, (LONG)0x80011796u),
+    TT_DISP_METHOD(IHTMLDocument2_ie, toString, "", 1070),
+    tt::disp_custom("createStyleSheet bstrHref= lIndex=-1", 1071, tt::DISP_METHOD, &disp_ie_notimpl),
+};
+static constexpr tt::DispTable kHtmlDocumentTable = { kHtmlDocument, std::size(kHtmlDocument) };
+
 /* ---- Lightweight ITypeInfo for IProvideClassInfo2::GetClassInfo ---- */
 
 class ClassTypeInfo final : public tt::Com<ClassTypeInfo, ITypeInfo_ie> {
@@ -1243,8 +1474,27 @@ public:
     HRESULT WINAPI GetNames(LONG, WCHAR **, UINT, UINT *pc) override { if (pc && tt_mem_writable(pc, sizeof(*pc))) *pc = 0; return E_NOTIMPL; }
     HRESULT WINAPI GetRefTypeOfImplType(UINT, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return E_NOTIMPL; }
     HRESULT WINAPI GetImplTypeFlags(UINT, int *p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return E_NOTIMPL; }
-    HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, LONG *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Invoke(void *, LONG, WORD, DISPPARAMS_ie *, VAR_ie *, void *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT n, LONG *ids) override
+    {
+        return tt::disp_get_ids(kWebBrowserTable, names, n, ids);
+    }
+    HRESULT WINAPI Invoke(void *inst, LONG id, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
+    {
+        if (!inst || !tt_probe_com_iface(inst, 3, true)) return E_INVALIDARG;
+        IWebBrowser2_ie *wb = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = static_cast<tt::IUnknown *>(inst)->QueryInterface(IID_IWebBrowser2_ie, (void **)&wb); }
+        if (FAILED(hr) || !wb) return FAILED(hr) ? hr : E_NOINTERFACE;
+        if (!tt_probe_com_iface(wb, 71, true)) {
+            if (tt_probe_com_iface(wb, 3, true)) { tt::AppCall app; wb->Release(); }
+            return E_INVALIDARG;
+        }
+        hr = tt::disp_invoke(kWebBrowserTable, wb, id, 0, flags,
+                             reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
+                             static_cast<EXCEPINFO *>(ei), ae);
+        { tt::AppCall app; wb->Release(); }
+        return hr;
+    }
     HRESULT WINAPI GetDocumentation(LONG, WCHAR **, WCHAR **, DWORD *, WCHAR **) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDllEntry(LONG, int, WCHAR **, WCHAR **, WORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetRefTypeInfo(DWORD, ITypeInfo_ie **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
@@ -1321,8 +1571,16 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct || !tt_mem_writable(pct, sizeof(*pct))) return E_POINTER; *pct = 0; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, DWORD, LONG *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Invoke(LONG, const GUID &, DWORD, WORD, DISPPARAMS_ie *, VAR_ie *, void *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override
+    {
+        return tt::disp_get_ids(kShellUIHelperTable, names, n, ids);
+    }
+    HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
+    {
+        return tt::disp_invoke(kShellUIHelperTable, static_cast<IShellUIHelper_ie *>(this), id, lcid, flags,
+                               reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
+                               static_cast<EXCEPINFO *>(ei), ae);
+    }
     HRESULT WINAPI ResetFirstBootMode() override { return E_NOTIMPL; }
     HRESULT WINAPI ResetSafeMode() override { return E_NOTIMPL; }
     HRESULT WINAPI RefreshOfflineDesktop() override { return E_NOTIMPL; }
@@ -1339,36 +1597,6 @@ public:
 };
 
 /* ---- Window-handle -> WebBrowserImpl* dispatch map ---- */
-
-/* names, numbers and argument names of IWebBrowser2 (exdisp.h, exdispid.h); without ClientToWindow: two changed integers */
-static constexpr tt::DispMember kWebBrowser[] = {
-    TT_DISP_METHOD(IWebBrowser2_ie, GoBack, "", 100), TT_DISP_METHOD(IWebBrowser2_ie, GoForward, "", 101),
-    TT_DISP_METHOD(IWebBrowser2_ie, GoHome, "", 102), TT_DISP_METHOD(IWebBrowser2_ie, GoSearch, "", 103),
-    tt::disp_method_out<&IWebBrowser2_ie::Navigate>("Navigate URL Flags? TargetFrameName? PostData? Headers?", 104),
-    TT_DISP_METHOD(IWebBrowser2_ie, Refresh, "", -550), tt::disp_method_out<&IWebBrowser2_ie::Refresh2>("Refresh2 Level?", 105),
-    TT_DISP_METHOD(IWebBrowser2_ie, Stop, "", 106), TT_DISP_GET(IWebBrowser2_ie, Application, 200),
-    TT_DISP_GET(IWebBrowser2_ie, Parent, 201), TT_DISP_GET(IWebBrowser2_ie, Container, 202), TT_DISP_GET(IWebBrowser2_ie, Document, 203),
-    TT_DISP_GET(IWebBrowser2_ie, TopLevelContainer, 204), TT_DISP_GET(IWebBrowser2_ie, Type, 205), TT_DISP_PROP(IWebBrowser2_ie, Left, 206),
-    TT_DISP_PROP(IWebBrowser2_ie, Top, 207), TT_DISP_PROP(IWebBrowser2_ie, Width, 208), TT_DISP_PROP(IWebBrowser2_ie, Height, 209),
-    TT_DISP_GET(IWebBrowser2_ie, LocationName, 210), TT_DISP_GET(IWebBrowser2_ie, LocationURL, 211), TT_DISP_GET(IWebBrowser2_ie, Busy, 212),
-    TT_DISP_METHOD(IWebBrowser2_ie, Quit, "", 300),
-    TT_DISP_METHOD(IWebBrowser2_ie, PutProperty, " Property vtValue", 302),
-    TT_DISP_METHOD(IWebBrowser2_ie, GetProperty, " Property", 303), TT_DISP_GET(IWebBrowser2_ie, Name, 0),
-    TT_DISP_GET(IWebBrowser2_ie, HWND, -515), TT_DISP_GET(IWebBrowser2_ie, FullName, 400),
-    TT_DISP_GET(IWebBrowser2_ie, Path, 401), TT_DISP_PROP(IWebBrowser2_ie, Visible, 402),
-    TT_DISP_PROP(IWebBrowser2_ie, StatusBar, 403), TT_DISP_PROP(IWebBrowser2_ie, StatusText, 404),
-    TT_DISP_PROP(IWebBrowser2_ie, ToolBar, 405), TT_DISP_PROP(IWebBrowser2_ie, MenuBar, 406),
-    TT_DISP_PROP(IWebBrowser2_ie, FullScreen, 407),
-    tt::disp_method_out<&IWebBrowser2_ie::Navigate2>("Navigate2 URL Flags? TargetFrameName? PostData? Headers?", 500),
-    TT_DISP_METHOD(IWebBrowser2_ie, QueryStatusWB, " cmdID", 501),
-    tt::disp_method_out<&IWebBrowser2_ie::ExecWB>("ExecWB cmdID cmdexecopt pvaIn? pvaOut?", 502),
-    tt::disp_method_out<&IWebBrowser2_ie::ShowBrowserBar>("ShowBrowserBar pvaClsid pvarShow? pvarSize?", 503),
-    TT_DISP_GET(IWebBrowser2_ie, ReadyState, -525), TT_DISP_PROP(IWebBrowser2_ie, Offline, 550),
-    TT_DISP_PROP(IWebBrowser2_ie, Silent, 551), TT_DISP_PROP(IWebBrowser2_ie, RegisterAsBrowser, 552),
-    TT_DISP_PROP(IWebBrowser2_ie, RegisterAsDropTarget, 553), TT_DISP_PROP(IWebBrowser2_ie, TheaterMode, 554),
-    TT_DISP_PROP(IWebBrowser2_ie, AddressBar, 555), TT_DISP_PROP(IWebBrowser2_ie, Resizable, 556),
-};
-static constexpr tt::DispTable kWebBrowserTable = { kWebBrowser, std::size(kWebBrowser) };
 
 class WebBrowserImpl;
 pthread_mutex_t g_wb_hwnd_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2337,8 +2565,17 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 0; return S_OK; }
         HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, DWORD, LONG *) override { return E_NOTIMPL; }
-        HRESULT WINAPI Invoke(LONG, const GUID &, DWORD, WORD, DISPPARAMS_ie *, VAR_ie *, void *, UINT *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override
+        {
+            return tt::disp_get_ids(kHtmlLocationTable, names, n, ids);
+        }
+        HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
+        {
+            SelfPin pin(o);
+            return tt::disp_invoke(kHtmlLocationTable, static_cast<IHTMLLocation_ie *>(this), id, lcid, flags,
+                                   reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
+                                   static_cast<EXCEPINFO *>(ei), ae);
+        }
         HRESULT WINAPI put_href(WCHAR *v) override
         {
             std::u16string url;
@@ -2392,8 +2629,17 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 0; return S_OK; }
         HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, DWORD, LONG *) override { return E_NOTIMPL; }
-        HRESULT WINAPI Invoke(LONG, const GUID &, DWORD, WORD, DISPPARAMS_ie *, VAR_ie *, void *, UINT *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override
+        {
+            return tt::disp_get_ids(kHtmlWindowTable, names, n, ids);
+        }
+        HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
+        {
+            SelfPin pin(o);
+            return tt::disp_invoke(kHtmlWindowTable, static_cast<IHTMLWindow2_ie *>(this), id, lcid, flags,
+                                   reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
+                                   static_cast<EXCEPINFO *>(ei), ae);
+        }
         HRESULT WINAPI item(VAR_ie *, VAR_ie *) override { return E_NOTIMPL; }
         HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI get_frames(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
@@ -2616,8 +2862,63 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 0; return S_OK; }
         HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, DWORD, LONG *) override { return E_NOTIMPL; }
-        HRESULT WINAPI Invoke(LONG, const GUID &, DWORD, WORD, DISPPARAMS_ie *, VAR_ie *, void *, UINT *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override
+        {
+            return tt::disp_get_ids(kHtmlDocumentTable, names, n, ids);
+        }
+        HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
+        {
+            SelfPin pin(o);
+            if ((id == 1054 || id == 1055) && (flags & tt::DISP_METHOD)) {
+                auto *ex = static_cast<EXCEPINFO *>(ei);
+                if ((res && !tt_probe_write_obj(res)) || (ex && !tt_probe_write_obj(ex)) || (ae && !tt_probe_write_obj(ae))) return E_POINTER;
+                if (ex) memset(ex, 0, sizeof(*ex));
+                if (!tt_probe_read_obj(dp)) return E_INVALIDARG;
+                const DISPPARAMS p = *reinterpret_cast<const DISPPARAMS *>(dp);
+                if (p.cNamedArgs > p.cArgs || p.cArgs > 4096 ||
+                    !tt_probe_read_array(p.rgvarg, p.cArgs, sizeof *p.rgvarg) ||
+                    !tt_probe_read_array(p.rgdispidNamedArgs, p.cNamedArgs, sizeof *p.rgdispidNamedArgs))
+                    return E_INVALIDARG;
+                std::vector<VARIANT> rev(p.cArgs);
+                for (UINT i = 0; i < p.cArgs; i++) rev[i] = p.rgvarg[p.cArgs - 1u - i];
+                HRESULT hr;
+                SAFEARRAY *passed_sa = nullptr;
+                if (p.cArgs == 1) {
+                    VARIANT v0 = rev[0];
+                    if (v0.vt == (VT_BYREF | VT_VARIANT)) {
+                        if (!tt_probe_read_obj(v0.pvarVal)) return E_POINTER;
+                        v0 = *v0.pvarVal;
+                    }
+                    if (v0.vt == (VT_ARRAY | VT_VARIANT) || v0.vt == (VT_ARRAY | VT_BSTR)) {
+                        passed_sa = v0.parray;
+                    } else if (v0.vt == (VT_BYREF | VT_ARRAY | VT_VARIANT) || v0.vt == (VT_BYREF | VT_ARRAY | VT_BSTR)) {
+                        auto *pp = static_cast<SAFEARRAY *const *>(v0.byref);
+                        if (!tt_probe_read_obj(pp)) return E_POINTER;
+                        passed_sa = *pp;
+                    }
+                }
+                if (passed_sa) {
+                    hr = o->write_page(passed_sa, id == 1055);
+                } else {
+                    SAFEARRAY sa{};
+                    sa.cDims = 1;
+                    sa.fFeatures = FADF_VARIANT;
+                    sa.cbElements = sizeof(VARIANT);
+                    sa.pvData = rev.data();
+                    sa.rgsabound[0].cElements = p.cArgs;
+                    hr = o->write_page(&sa, id == 1055);
+                }
+                if (hr < 0) {
+                    if (ex) ex->scode = hr;
+                    return tt::DISP_E_EXCEPTION_;
+                }
+                if (res) tt_VariantInit(reinterpret_cast<VARIANT *>(res));
+                return S_OK;
+            }
+            return tt::disp_invoke(kHtmlDocumentTable, static_cast<IHTMLDocument2_ie *>(this), id, lcid, flags,
+                                   reinterpret_cast<DISPPARAMS *>(dp), reinterpret_cast<VARIANT *>(res),
+                                   static_cast<EXCEPINFO *>(ei), ae);
+        }
         HRESULT WINAPI get_Script(IDispatch_ie **p) override { if (!tt_probe_out_ptr((void **)p)) return E_POINTER; o->AddRef(); *p = &o->window_; return S_OK; }
         HRESULT WINAPI get_all(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI get_body(void **p) override { if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr; return E_NOTIMPL; }

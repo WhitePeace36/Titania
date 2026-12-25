@@ -6487,6 +6487,88 @@ run "test_p2_mm1_tl_1440 tl_comm (T-L remainder: comm engine sleeps without 100 
 run "test_p1_kr35_write_through_1440 (KR3-5 P1: FILE_FLAG_WRITE_THROUGH/FILE_WRITE_THROUGH O_DSYNC on regular files, non-reg safety, FileModeInformation toggle)" "TEST_P1_KR35_WRITE_THROUGH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p1_kr35_write_through_1440.exe
 run "test_p2_own3_user32_1440 (P2 OWN-3 user32: MsgWaitForMultipleObjects message-before-object, IsChild WS_POPUP|WS_CHILD, CreateDesktop/OpenDesktop invalid access, DeferWindowPos desktop LastError)" "TEST_P2_OWN3_USER32_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_own3_user32_1440.exe
 run "test_p2_own4_gdi_1440 (OWN-4 GDI parity: CreateDIBSection overflow GLE & biSize=125, GetObjectW/A unsigned cb & A 92->60, StretchBlt/LineTo >=0x7FFFFFF)" "TEST_P2_OWN4_GDI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p2_own4_gdi_1440.exe
+run "test_p2_mxv9_logic3_1440 logic3 (LOGIC-3: DirectShow DS_GRAPH_DISPATCH + IE tear-offs GetIDsOfNames/Invoke)" "TEST_P2_MXV9_LOGIC3_1440 LOGIC3 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_mxv9_logic3_1440.exe logic3
+run "test_p2_mxv9_logic3_1440 mxv9 (MXV-9: share.cpp .hint session-version lock byte 16+SHARE_SCHEME and foreign-scheme notice)" "TEST_P2_MXV9_LOGIC3_1440 MXV9 HARNESS OK" python3 -I -c '
+import fcntl, os, shutil, struct, subprocess, tempfile, time
+F_OFD_GETLK, F_OFD_SETLK = 36, 37
+def ofd(fd, cmd, ltype, start, length=1):
+    buf = struct.pack("hhqqq", ltype, os.SEEK_SET, start, length, 0)
+    res = fcntl.fcntl(fd, cmd, buf)
+    return struct.unpack("hhqqq", res)[0]
+def make_env(d):
+    return dict(os.environ, XDG_RUNTIME_DIR=d, WAYLAND_DISPLAY=f"titania-none-{os.getpid()}",
+                PIPEWIRE_REMOTE="titania-no-such-server", TITANIA_STRICT="1")
+def make_hint(d):
+    sdir = os.path.join(d, "titania-share")
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    hpath = os.path.join(sdir, ".hint")
+    fd = os.open(hpath, os.O_RDWR | os.O_CREAT, 0o600)
+    os.fchmod(fd, 0o600)
+    os.ftruncate(fd, 4096)
+    return sdir, fd
+dirs = [tempfile.mkdtemp(prefix=f"tt-mxv9-{k}-") for k in ("a", "b", "c")]
+try:
+    # Case A: clean session holds byte 1 + byte 18 (16+SHARE_SCHEME), no other scheme bytes, no notice
+    dA = dirs[0]
+    ready, go = os.path.join(dA, "ready"), os.path.join(dA, "go")
+    p = subprocess.Popen(["../titania", "test_p2_mxv9_logic3_1440.exe", "mxv9", f"Z:{ready}", f"Z:{go}"],
+                         env=make_env(dA), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for _ in range(300):
+        if os.path.exists(ready) or p.poll() is not None:
+            break
+        time.sleep(0.01)
+    assert os.path.exists(ready), f"child never signaled ready: rc={p.poll()} err={p.stderr.read()}"
+    fd = os.open(os.path.join(dA, "titania-share", ".hint"), os.O_RDWR)
+    try:
+        assert ofd(fd, F_OFD_GETLK, fcntl.F_WRLCK, 1, 1) != fcntl.F_UNLCK, "byte 1 not held"
+        assert ofd(fd, F_OFD_GETLK, fcntl.F_WRLCK, 18, 1) != fcntl.F_UNLCK, "byte 16+SHARE_SCHEME (18) not held"
+        assert ofd(fd, F_OFD_GETLK, fcntl.F_WRLCK, 16, 2) == fcntl.F_UNLCK, "unexpected scheme byte in 16..17 held"
+        assert ofd(fd, F_OFD_GETLK, fcntl.F_WRLCK, 19, 45) == fcntl.F_UNLCK, "unexpected scheme byte in 19..63 held"
+    finally:
+        os.close(fd)
+    open(go, "w").close()
+    out, err = p.communicate(timeout=10)
+    assert p.returncode == 0 and "MXV9 OK" in out, f"case A failed: rc={p.returncode} out={out} err={err}"
+    assert "share scheme" not in err, f"unexpected mismatch notice in clean run: {err}"
+
+    # Case B: foreign scheme byte 19 + byte 1 held -> notice emitted once, file open still succeeds
+    dB = dirs[1]
+    _, fd = make_hint(dB)
+    try:
+        ofd(fd, F_OFD_SETLK, fcntl.F_RDLCK, 1, 1)
+        ofd(fd, F_OFD_SETLK, fcntl.F_RDLCK, 19, 1)
+        r = subprocess.run(["../titania", "test_p2_mxv9_logic3_1440.exe", "mxv9"],
+                           env=make_env(dB), capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0 and "MXV9 OK" in r.stdout, f"case B failed: {r.returncode} {r.stdout} {r.stderr}"
+        assert "share scheme" in r.stderr, f"case B missing mismatch notice: {r.stderr}"
+        # Case D: another same-scheme holder (byte 18) already present -> no duplicate spam notice
+        ofd(fd, F_OFD_SETLK, fcntl.F_RDLCK, 18, 1)
+        r2 = subprocess.run(["../titania", "test_p2_mxv9_logic3_1440.exe", "mxv9"],
+                            env=make_env(dB), capture_output=True, text=True, timeout=10)
+        assert r2.returncode == 0 and "MXV9 OK" in r2.stdout, f"case D failed: {r2.returncode} {r2.stdout} {r2.stderr}"
+        assert "share scheme" not in r2.stderr, f"case D spammed notice: {r2.stderr}"
+    finally:
+        os.close(fd)
+
+    # Case C: legacy scheme-1 <dev>-<ino> file held + byte 1 on .hint -> notice emitted
+    dC = dirs[2]
+    sdirC, fd = make_hint(dC)
+    leg = os.open(os.path.join(sdirC, "1-2"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        ofd(fd, F_OFD_SETLK, fcntl.F_RDLCK, 1, 1)
+        ofd(leg, F_OFD_SETLK, fcntl.F_RDLCK, 0, 1)
+        r3 = subprocess.run(["../titania", "test_p2_mxv9_logic3_1440.exe", "mxv9"],
+                            env=make_env(dC), capture_output=True, text=True, timeout=10)
+        assert r3.returncode == 0 and "MXV9 OK" in r3.stdout, f"case C failed: {r3.returncode} {r3.stdout} {r3.stderr}"
+        assert "share scheme" in r3.stderr, f"case C missing legacy mismatch notice: {r3.stderr}"
+    finally:
+        os.close(leg)
+        os.close(fd)
+    print("TEST_P2_MXV9_LOGIC3_1440 MXV9 HARNESS OK")
+finally:
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

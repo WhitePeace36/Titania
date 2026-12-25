@@ -27,6 +27,7 @@
 #include "util/locked_copy.h"
 #include "util/sent_messages.h"
 #include "util/call_refs.h"
+#include "util/disp_table.h"
 #include "util/unwind_lock.h"
 #include <optional>
 #include <deque>
@@ -138,19 +139,224 @@ constexpr HRESULT VFW_E_CIRCULAR_GRAPH_ = (HRESULT)0x80040231, VFW_S_CANT_CUE_ =
 
 class Graph;
 
+/* Helpers for DirectShow automation types: REFTIME/double is VT_R8 (not VT_DATE) and OAHWND/OAEVENT/LONG_PTR is 32/64-bit. */
+template <auto M, class I>
+HRESULT ds_get_r8(void *self, VARIANT *const *, VARIANT *res, DISPID, size_t *)
+{
+    double v = 0;
+    HRESULT hr = (static_cast<I *>(self)->*M)(&v);
+    if (hr >= 0) { res->vt = VT_R8; res->dblVal = v; }
+    return hr;
+}
+template <auto M, class I>
+HRESULT ds_put_r8(void *self, VARIANT *const *args, VARIANT *, DISPID, size_t *bad)
+{
+    VARIANT v; tt_VariantInit(&v);
+    HRESULT hr = tt_VariantCopyInd(&v, args[0]);
+    if (hr >= 0) hr = tt_VariantChangeType(&v, &v, 0, VT_R8);
+    double d = v.dblVal;
+    tt_VariantClear(&v);
+    if (hr < 0) { *bad = 0; return hr; }
+    return (static_cast<I *>(self)->*M)(d);
+}
+inline HRESULT ds_arg_i4(VARIANT *src, LONG *out)
+{
+    VARIANT v; tt_VariantInit(&v);
+    HRESULT hr = tt_VariantCopyInd(&v, src);
+    if (hr >= 0) hr = tt_VariantChangeType(&v, &v, 0, VT_I4);
+    if (hr >= 0) *out = v.lVal;
+    tt_VariantClear(&v);
+    return hr;
+}
+inline HRESULT ds_arg_lptr(VARIANT *src, LONG_PTR *out)
+{
+    VARIANT v; tt_VariantInit(&v);
+    HRESULT hr = tt_VariantCopyInd(&v, src);
+    if (hr >= 0) hr = tt_VariantChangeType(&v, &v, 0, sizeof(LONG_PTR) == 8 ? VT_I8 : VT_I4);
+    if (hr >= 0) *out = sizeof(LONG_PTR) == 8 ? (LONG_PTR)v.llVal : (LONG_PTR)v.lVal;
+    tt_VariantClear(&v);
+    return hr;
+}
+template <auto M, class I>
+HRESULT ds_get_lptr(void *self, VARIANT *const *, VARIANT *res, DISPID, size_t *)
+{
+    LONG_PTR v = 0;
+    HRESULT hr = (static_cast<I *>(self)->*M)(&v);
+    if (hr >= 0) {
+        if (v == (LONG)v) { res->vt = VT_I4; res->lVal = (LONG)v; }
+        else { res->vt = VT_I8; res->llVal = (LONGLONG)v; }
+    }
+    return hr;
+}
+template <auto M, class I>
+HRESULT ds_put_lptr(void *self, VARIANT *const *args, VARIANT *, DISPID, size_t *bad)
+{
+    LONG_PTR lp = 0;
+    HRESULT hr = ds_arg_lptr(args[0], &lp);
+    if (hr < 0) { *bad = 0; return hr; }
+    return (static_cast<I *>(self)->*M)(lp);
+}
+HRESULT ds_free_event_params(void *self, VARIANT *const *args, VARIANT *, DISPID, size_t *bad)
+{
+    LONG code = 0;
+    LONG_PTR p1 = 0, p2 = 0;
+    HRESULT hr;
+    if ((hr = ds_arg_i4(args[0], &code)) < 0) { *bad = 0; return hr; }
+    if ((hr = ds_arg_lptr(args[1], &p1)) < 0) { *bad = 1; return hr; }
+    if ((hr = ds_arg_lptr(args[2], &p2)) < 0) { *bad = 2; return hr; }
+    return static_cast<IMediaEventEx_ *>(self)->FreeEventParams(code, p1, p2);
+}
+HRESULT ds_set_notify_window(void *self, VARIANT *const *args, VARIANT *, DISPID, size_t *bad)
+{
+    LONG_PTR hw = 0, inst = 0;
+    LONG msg = 0;
+    HRESULT hr;
+    if ((hr = ds_arg_lptr(args[0], &hw)) < 0) { *bad = 0; return hr; }
+    if ((hr = ds_arg_i4(args[1], &msg)) < 0) { *bad = 1; return hr; }
+    if ((hr = ds_arg_lptr(args[2], &inst)) < 0) { *bad = 2; return hr; }
+    return static_cast<IMediaEventEx_ *>(self)->SetNotifyWindow((OAHWND)hw, msg, inst);
+}
+HRESULT ds_notify_owner_msg(void *self, VARIANT *const *args, VARIANT *, DISPID, size_t *bad)
+{
+    LONG_PTR hw = 0, wp = 0, lp = 0;
+    LONG msg = 0;
+    HRESULT hr;
+    if ((hr = ds_arg_lptr(args[0], &hw)) < 0) { *bad = 0; return hr; }
+    if ((hr = ds_arg_i4(args[1], &msg)) < 0) { *bad = 1; return hr; }
+    if ((hr = ds_arg_lptr(args[2], &wp)) < 0) { *bad = 2; return hr; }
+    if ((hr = ds_arg_lptr(args[3], &lp)) < 0) { *bad = 3; return hr; }
+    return static_cast<IVideoWindow_ *>(self)->NotifyOwnerMessage((OAHWND)hw, msg, wp, lp);
+}
+#define DS_PROP_R8(I, name, id) \
+    tt::disp_custom(#name, id, tt::DISP_GET, &ds_get_r8<&I::get_##name, I>), \
+    tt::DispMember{ #name, id, tt::DISP_PUT, 1, &ds_put_r8<&I::put_##name, I> }
+#define DS_PROP_LPTR(I, name, id) \
+    tt::disp_custom(#name, id, tt::DISP_GET, &ds_get_lptr<&I::get_##name, I>), \
+    tt::DispMember{ #name, id, tt::DISP_PUT, 1, &ds_put_lptr<&I::put_##name, I> }
+
+/* QuartzTypeLib (control.odl) dual-interface DISPIDs */
+static constexpr tt::DispMember kMediaControl[] = {
+    TT_DISP_METHOD(IMediaControl_, Run, "", 0x60020000),
+    TT_DISP_METHOD(IMediaControl_, Pause, "", 0x60020001),
+    TT_DISP_METHOD(IMediaControl_, Stop, "", 0x60020002),
+    TT_DISP_METHOD(IMediaControl_, GetState, " msTimeout", 0x60020003),
+    TT_DISP_METHOD(IMediaControl_, RenderFile, " strFilename", 0x60020004),
+    TT_DISP_METHOD(IMediaControl_, AddSourceFilter, " strFilename", 0x60020005),
+    TT_DISP_GET(IMediaControl_, FilterCollection, 0x60020006),
+    TT_DISP_GET(IMediaControl_, RegFilterCollection, 0x60020007),
+    TT_DISP_METHOD(IMediaControl_, StopWhenReady, "", 0x60020008),
+};
+static constexpr tt::DispTable kMediaControlTable = { kMediaControl, std::size(kMediaControl) };
+
+static constexpr tt::DispMember kMediaEvent[] = {
+    tt::disp_custom("GetEventHandle", 0x60020000, tt::DISP_METHOD, &ds_get_lptr<&IMediaEventEx_::GetEventHandle, IMediaEventEx_>),
+    TT_DISP_METHOD(IMediaEventEx_, WaitForCompletion, " msTimeout", 0x60020002),
+    TT_DISP_METHOD(IMediaEventEx_, CancelDefaultHandling, " lEvCode", 0x60020003),
+    TT_DISP_METHOD(IMediaEventEx_, RestoreDefaultHandling, " lEvCode", 0x60020004),
+    tt::disp_custom("FreeEventParams lEvCode lParam1 lParam2", 0x60020005, tt::DISP_METHOD, &ds_free_event_params),
+    tt::disp_custom("SetNotifyWindow hwnd lMsg lInstanceData", 0x60030000, tt::DISP_METHOD, &ds_set_notify_window),
+    TT_DISP_METHOD(IMediaEventEx_, SetNotifyFlags, " lNoNotifyFlags", 0x60030001),
+    TT_DISP_METHOD(IMediaEventEx_, GetNotifyFlags, "", 0x60030002),
+};
+static constexpr tt::DispTable kMediaEventTable = { kMediaEvent, std::size(kMediaEvent) };
+
+static constexpr tt::DispMember kMediaPosition[] = {
+    tt::disp_custom("Duration", 0x60020000, tt::DISP_GET, &ds_get_r8<&IMediaPosition_::get_Duration, IMediaPosition_>),
+    DS_PROP_R8(IMediaPosition_, CurrentPosition, 0x60020001),
+    DS_PROP_R8(IMediaPosition_, StopTime, 0x60020002),
+    DS_PROP_R8(IMediaPosition_, PrerollTime, 0x60020003),
+    DS_PROP_R8(IMediaPosition_, Rate, 0x60020004),
+    TT_DISP_METHOD(IMediaPosition_, CanSeekForward, "", 0x60020005),
+    TT_DISP_METHOD(IMediaPosition_, CanSeekBackward, "", 0x60020006),
+};
+static constexpr tt::DispTable kMediaPositionTable = { kMediaPosition, std::size(kMediaPosition) };
+
+static constexpr tt::DispMember kBasicAudio[] = {
+    TT_DISP_PROP(IBasicAudio_, Volume, 0x60020000),
+    TT_DISP_PROP(IBasicAudio_, Balance, 0x60020001),
+};
+static constexpr tt::DispTable kBasicAudioTable = { kBasicAudio, std::size(kBasicAudio) };
+
+static constexpr tt::DispMember kBasicVideo[] = {
+    tt::disp_custom("AvgTimePerFrame", 0x60020000, tt::DISP_GET, &ds_get_r8<&IBasicVideo_::get_AvgTimePerFrame, IBasicVideo_>),
+    TT_DISP_GET(IBasicVideo_, BitRate, 0x60020001),
+    TT_DISP_GET(IBasicVideo_, BitErrorRate, 0x60020002),
+    TT_DISP_GET(IBasicVideo_, VideoWidth, 0x60020003),
+    TT_DISP_GET(IBasicVideo_, VideoHeight, 0x60020004),
+    TT_DISP_PROP(IBasicVideo_, SourceLeft, 0x60020005),
+    TT_DISP_PROP(IBasicVideo_, SourceWidth, 0x60020006),
+    TT_DISP_PROP(IBasicVideo_, SourceTop, 0x60020007),
+    TT_DISP_PROP(IBasicVideo_, SourceHeight, 0x60020008),
+    TT_DISP_PROP(IBasicVideo_, DestinationLeft, 0x60020009),
+    TT_DISP_PROP(IBasicVideo_, DestinationWidth, 0x6002000A),
+    TT_DISP_PROP(IBasicVideo_, DestinationTop, 0x6002000B),
+    TT_DISP_PROP(IBasicVideo_, DestinationHeight, 0x6002000C),
+    TT_DISP_METHOD(IBasicVideo_, SetSourcePosition, " Left Top Width Height", 0x6002000D),
+    TT_DISP_METHOD(IBasicVideo_, SetDefaultSourcePosition, "", 0x6002000F),
+    TT_DISP_METHOD(IBasicVideo_, SetDestinationPosition, " Left Top Width Height", 0x60020010),
+    TT_DISP_METHOD(IBasicVideo_, SetDefaultDestinationPosition, "", 0x60020012),
+    TT_DISP_METHOD(IBasicVideo_, IsUsingDefaultSource, "", 0x60020016),
+    TT_DISP_METHOD(IBasicVideo_, IsUsingDefaultDestination, "", 0x60020017),
+};
+static constexpr tt::DispTable kBasicVideoTable = { kBasicVideo, std::size(kBasicVideo) };
+
+static constexpr tt::DispMember kVideoWindow[] = {
+    TT_DISP_PROP(IVideoWindow_, Caption, 0x60020000),
+    TT_DISP_PROP(IVideoWindow_, WindowStyle, 0x60020001),
+    TT_DISP_PROP(IVideoWindow_, WindowStyleEx, 0x60020002),
+    TT_DISP_PROP(IVideoWindow_, AutoShow, 0x60020003),
+    TT_DISP_PROP(IVideoWindow_, WindowState, 0x60020004),
+    TT_DISP_PROP(IVideoWindow_, BackgroundPalette, 0x60020005),
+    TT_DISP_PROP(IVideoWindow_, Visible, 0x60020006),
+    TT_DISP_PROP(IVideoWindow_, Left, 0x60020007),
+    TT_DISP_PROP(IVideoWindow_, Width, 0x60020008),
+    TT_DISP_PROP(IVideoWindow_, Top, 0x60020009),
+    TT_DISP_PROP(IVideoWindow_, Height, 0x6002000A),
+    DS_PROP_LPTR(IVideoWindow_, Owner, 0x6002000B),
+    DS_PROP_LPTR(IVideoWindow_, MessageDrain, 0x6002000C),
+    TT_DISP_PROP(IVideoWindow_, BorderColor, 0x6002000D),
+    TT_DISP_PROP(IVideoWindow_, FullScreenMode, 0x6002000E),
+    TT_DISP_METHOD(IVideoWindow_, SetWindowForeground, " Focus=-1", 0x6002000F),
+    tt::disp_custom("NotifyOwnerMessage hwnd uMsg wParam lParam", 0x60020010, tt::DISP_METHOD, &ds_notify_owner_msg),
+    TT_DISP_METHOD(IVideoWindow_, SetWindowPosition, " Left Top Width Height", 0x60020011),
+    TT_DISP_METHOD(IVideoWindow_, HideCursor, " HideCursor", 0x60020016),
+    TT_DISP_METHOD(IVideoWindow_, IsCursorHidden, "", 0x60020017),
+};
+static constexpr tt::DispTable kVideoWindowTable = { kVideoWindow, std::size(kVideoWindow) };
+
+static constexpr tt::DispMember kFilterInfo[] = {
+    TT_DISP_METHOD(IFilterInfo_q, FindPin, " strPinID", 0x60020000),
+    TT_DISP_GET(IFilterInfo_q, Name, 0x60020001),
+    TT_DISP_GET(IFilterInfo_q, VendorInfo, 0x60020002),
+    TT_DISP_GET(IFilterInfo_q, Filter, 0x60020003),
+    TT_DISP_GET(IFilterInfo_q, Pins, 0x60020004),
+    TT_DISP_GET(IFilterInfo_q, IsFileSource, 0x60020005),
+    TT_DISP_PROP(IFilterInfo_q, Filename, 0x60020006),
+};
+static constexpr tt::DispTable kFilterInfoTable = { kFilterInfo, std::size(kFilterInfo) };
+
+static constexpr tt::DispMember kAMCollection[] = {
+    TT_DISP_GET(IAMCollection_q, Count, 0x60020000),
+    TT_DISP_METHOD(IAMCollection_q, Item, " lItem", 0x60020001),
+    TT_DISP_GET(IAMCollection_q, _NewEnum, tt::DISPID_NEWENUM_),
+};
+static constexpr tt::DispTable kAMCollectionTable = { kAMCollection, std::size(kAMCollection) };
+
 #define DS_GRAPH_UNKNOWN DS_DELEGATE_UNKNOWN(u)
-#define DS_GRAPH_DISPATCH(iface_iid)                                                                                           \
+#define DS_GRAPH_DISPATCH(iface_iid, iface_type, table)                                                                        \
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; } \
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(iface_iid, ti); } \
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }                  \
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override                              \
+    { return tt::disp_get_ids(table, names, n, ids); }                                                                         \
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override \
+    { return tt::disp_invoke(table, static_cast<iface_type *>(this), id, lcid, flags, dp, res, ei, ae); }
 
 class MediaControl final : public IMediaControl_ {
 public:
     Graph *g; tt::IUnknown *u;
     MediaControl(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_GRAPH_DISPATCH(IID_IMediaControl)
+    DS_GRAPH_DISPATCH(IID_IMediaControl, IMediaControl_, kMediaControlTable)
     HRESULT WINAPI Run() override;
     HRESULT WINAPI Pause() override;
     HRESULT WINAPI Stop() override;
@@ -166,7 +372,7 @@ public:
     Graph *g; tt::IUnknown *u;
     MediaEvent(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_GRAPH_DISPATCH(IID_IMediaEvent)   /* Windows: the IMediaEvent type info, also through IMediaEventEx */
+    DS_GRAPH_DISPATCH(IID_IMediaEvent, IMediaEventEx_, kMediaEventTable)   /* Windows: the IMediaEvent type info, also through IMediaEventEx */
     HRESULT WINAPI GetEventHandle(OAEVENT *h) override;
     HRESULT WINAPI GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms) override;
     HRESULT WINAPI WaitForCompletion(LONG ms, LONG *code) override;
@@ -212,7 +418,7 @@ public:
     Graph *g; tt::IUnknown *u;
     Position(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_GRAPH_DISPATCH(IID_IMediaPosition)
+    DS_GRAPH_DISPATCH(IID_IMediaPosition, IMediaPosition_, kMediaPositionTable)
     HRESULT WINAPI get_Duration(REFTIME *t) override;
     HRESULT WINAPI put_CurrentPosition(REFTIME t) override;
     HRESULT WINAPI get_CurrentPosition(REFTIME *t) override;
@@ -288,7 +494,7 @@ public:
     Graph *g; tt::IUnknown *u;
     BasicAudio(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_GRAPH_DISPATCH(IID_IBasicAudio)
+    DS_GRAPH_DISPATCH(IID_IBasicAudio, IBasicAudio_, kBasicAudioTable)
 #define F(name, decl, args) DS_FWD(IBasicAudio_, IID_IBasicAudio, E_NOTIMPL, name, decl, args)
     F(put_Volume, (LONG v), (v)) F(get_Volume, (LONG *v), (v)) F(put_Balance, (LONG v), (v)) F(get_Balance, (LONG *v), (v))
 #undef F
@@ -298,7 +504,7 @@ public:
     Graph *g; tt::IUnknown *u;
     BasicVideo(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_GRAPH_DISPATCH(IID_IBasicVideo)
+    DS_GRAPH_DISPATCH(IID_IBasicVideo, IBasicVideo_, kBasicVideoTable)
 #define F(name, decl, args) DS_FWD(IBasicVideo_, IID_IBasicVideo, E_NOINTERFACE, name, decl, args)
     F(get_AvgTimePerFrame, (REFTIME *t), (t)) F(get_BitRate, (LONG *v), (v)) F(get_BitErrorRate, (LONG *v), (v))
     F(get_VideoWidth, (LONG *v), (v)) F(get_VideoHeight, (LONG *v), (v))
@@ -320,7 +526,7 @@ public:
     Graph *g; tt::IUnknown *u;
     VideoWindow(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_GRAPH_DISPATCH(IID_IVideoWindow)
+    DS_GRAPH_DISPATCH(IID_IVideoWindow, IVideoWindow_, kVideoWindowTable)
     bool in_fs() const;
 #define F(name, decl, args) HRESULT WINAPI name decl override { if (in_fs()) return (HRESULT)0x8004023B; IVideoWindow_ *i = find_iface<IVideoWindow_>(g, IID_IVideoWindow); if (!i) return E_NOINTERFACE; HRESULT hr = i->name args; i->Release(); return hr; }
 #define P(name, T) F(put_##name, (T v), (v)) F(get_##name, (T *v), (v))
@@ -3307,7 +3513,7 @@ public:
     explicit FilterInfoImpl(IBaseFilter_ *f) : f_(tt::com_addref_safe(f) ? f : nullptr) {}
     ~FilterInfoImpl() { tt::com_release_safe(f_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IFilterInfo_q, &IID_IDispatch_ }); }
-    DS_GRAPH_DISPATCH(IID_IFilterInfo_q)
+    DS_GRAPH_DISPATCH(IID_IFilterInfo_q, IFilterInfo_q, kFilterInfoTable)
     HRESULT WINAPI FindPin(BSTR id, IDispatch **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -3410,7 +3616,7 @@ public:
     explicit AMCollectionImpl(std::vector<tt::IUnknown *> items) : items_(std::move(items)) {}
     ~AMCollectionImpl() { for (auto *u : items_) if (u) u->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAMCollection_q, &IID_IDispatch_ }); }
-    DS_GRAPH_DISPATCH(IID_IAMCollection_q)
+    DS_GRAPH_DISPATCH(IID_IAMCollection_q, IAMCollection_q, kAMCollectionTable)
     HRESULT WINAPI get_Count(LONG *c) override
     {
         if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
