@@ -26,6 +26,7 @@
 #include "mf_ext.h"
 #include "com_server.h"
 #include <ctype.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -98,10 +99,11 @@ inline HRESULT safe_qi_match(tt::IUnknown *self, const GUID &iid, void **out,
 {
     if (!out) return E_POINTER;
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-    bool match = (iid == IID_IUnknown);
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+    bool match = (*piid == IID_IUnknown);
     for (const GUID *g : iids) {
-        if (iid == *g) { match = true; break; }
+        if (*piid == *g) { match = true; break; }
     }
     if (!match) {
         *out = nullptr;
@@ -152,24 +154,26 @@ static HRESULT create_mf_video_mixer9(tt::IUnknown *outer, const GUID &iid, void
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-    if (outer && !(iid == IID_IUnknown)) return E_NOINTERFACE;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     fn_t fn = (fn_t)tt_builtin_lookup("evr", "MFCreateVideoMixer");
     if (!fn) return E_NOTIMPL;
-    return fn(outer, &IID_IDirect3DDevice9_v, &iid, out);
+    return fn(outer, &IID_IDirect3DDevice9_v, piid, out);
 }
 
 static HRESULT create_mf_video_presenter9(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-    if (outer && !(iid == IID_IUnknown)) return E_NOINTERFACE;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     fn_t fn = (fn_t)tt_builtin_lookup("evr", "MFCreateVideoPresenter");
     if (!fn) return E_NOTIMPL;
-    return fn(outer, &IID_IDirect3DDevice9_v, &iid, out);
+    return fn(outer, &IID_IDirect3DDevice9_v, piid, out);
 }
 
 /* ================================================================== 2. MF Scheme Handlers (mf.dll) */
@@ -325,10 +329,11 @@ static HRESULT create_scheme_plugin(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     SchemeHandler *h = new (std::nothrow) SchemeHandler(K);
     if (!h) return E_OUTOFMEMORY;
-    HRESULT hr = h->QueryInterface(iid, out);
+    HRESULT hr = h->QueryInterface(*piid, out);
     h->Release();
     return hr;
 }
@@ -468,10 +473,11 @@ static HRESULT create_bsh_plugin(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     ByteStreamHandler *h = new (std::nothrow) ByteStreamHandler(K);
     if (!h) return E_OUTOFMEMORY;
-    HRESULT hr = h->QueryInterface(iid, out);
+    HRESULT hr = h->QueryInterface(*piid, out);
     h->Release();
     return hr;
 }
@@ -523,10 +529,11 @@ static HRESULT create_sink_factory(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     SinkClassFactory *f = new (std::nothrow) SinkClassFactory(K);
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(iid, out);
+    HRESULT hr = f->QueryInterface(*piid, out);
     f->Release();
     return hr;
 }
@@ -545,32 +552,35 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!tt_mem_readable(&clsid, sizeof(GUID)) || !tt_mem_readable(&riid, sizeof(GUID)))
+        const GUID *pclsid = tt_refiid_ptr(clsid);
+        const GUID *priid = tt_refiid_ptr(riid);
+        if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID)) ||
+            !priid || !tt_mem_readable(priid, sizeof(GUID)))
             return E_INVALIDARG;
         if (!url) return E_POINTER;
         size_t len = 0;
         if (!tt_safe_wcsnlen(url, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;
         if (attrs && !probe_obj(attrs)) return E_INVALIDARG;
 
-        if (clsid == CLSID_MFSourceReader_) {
+        if (*pclsid == CLSID_MFSourceReader_) {
             typedef HRESULT (WINAPI *fn_t)(const WCHAR *, IMFAttributes_ *, IMFSourceReader_ **);
             fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSourceReaderFromURL");
             if (!fn) return E_NOTIMPL;
             IMFSourceReader_ *sr = nullptr;
             HRESULT hr = fn(url, attrs, &sr);
             if (hr < 0 || !sr) return hr < 0 ? hr : E_FAIL;
-            hr = sr->QueryInterface(riid, out);
+            hr = sr->QueryInterface(*priid, out);
             sr->Release();
             return hr;
         }
-        if (clsid == CLSID_MFSinkWriter_) {
+        if (*pclsid == CLSID_MFSinkWriter_) {
             typedef HRESULT (WINAPI *fn_t)(const WCHAR *, IMFByteStream_ *, IMFAttributes_ *, tt::IUnknown **);
             fn_t fn = (fn_t)tt_builtin_lookup("mfreadwrite", "MFCreateSinkWriterFromURL");
             if (!fn) return E_NOTIMPL;
             tt::IUnknown *sw = nullptr;
             HRESULT hr = fn(url, nullptr, attrs, &sw);
             if (hr < 0 || !sw) return hr < 0 ? hr : E_FAIL;
-            hr = sw->QueryInterface(riid, out);
+            hr = sw->QueryInterface(*priid, out);
             sw->Release();
             return hr;
         }
@@ -582,12 +592,15 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!tt_mem_readable(&clsid, sizeof(GUID)) || !tt_mem_readable(&riid, sizeof(GUID)))
+        const GUID *pclsid = tt_refiid_ptr(clsid);
+        const GUID *priid = tt_refiid_ptr(riid);
+        if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID)) ||
+            !priid || !tt_mem_readable(priid, sizeof(GUID)))
             return E_INVALIDARG;
         if (!unk || !probe_obj(unk)) return E_POINTER;
         if (attrs && !probe_obj(attrs)) return E_INVALIDARG;
 
-        if (clsid == CLSID_MFSourceReader_) {
+        if (*pclsid == CLSID_MFSourceReader_) {
             IMFByteStream_ *bs = nullptr;
             IMFMediaSource_ *ms = nullptr;
             HRESULT hr;
@@ -610,11 +623,11 @@ public:
                 tt::com_release_safe(ms);
             }
             if (hr < 0 || !sr) return hr < 0 ? hr : E_FAIL;
-            hr = sr->QueryInterface(riid, out);
+            hr = sr->QueryInterface(*priid, out);
             sr->Release();
             return hr;
         }
-        if (clsid == CLSID_MFSinkWriter_) {
+        if (*pclsid == CLSID_MFSinkWriter_) {
             IMFByteStream_ *bs = nullptr;
             IMFMediaSink_ *sink = nullptr;
             HRESULT hr;
@@ -637,7 +650,7 @@ public:
                 tt::com_release_safe(sink);
             }
             if (hr < 0 || !sw) return hr < 0 ? hr : E_FAIL;
-            hr = sw->QueryInterface(riid, out);
+            hr = sw->QueryInterface(*priid, out);
             sw->Release();
             return hr;
         }
@@ -649,10 +662,11 @@ static HRESULT create_rw_class_factory(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     ReadWriteClassFactory *f = new (std::nothrow) ReadWriteClassFactory;
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(iid, out);
+    HRESULT hr = f->QueryInterface(*piid, out);
     f->Release();
     return hr;
 }
@@ -788,6 +802,23 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
         return AV_PIX_FMT_NONE;
     }
 
+    static int (*resolve_frame_make_writable())(AVFrame *)
+    {
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        static int (*fn)(AVFrame *) = nullptr;
+        pthread_once(&once, []() {
+            Dl_info dli = {};
+            if (av.av_frame_get_buffer && dladdr((const void *)av.av_frame_get_buffer, &dli) && dli.dli_fname) {
+                void *h = dlopen(dli.dli_fname, RTLD_NOW | RTLD_LOCAL | RTLD_NOLOAD);
+                if (h) {
+                    fn = (int (*)(AVFrame *))dlsym(h, "av_frame_make_writable");
+                    dlclose(h);
+                }
+            }
+        });
+        return fn;
+    }
+
     bool encode_sample_locked(const BYTE *src, DWORD slen, const GUID &in_sub, int w, int h, int fps_n, int fps_d, int br, LONGLONG ts, LONGLONG dur)
     {
         if (!ensure_encoder_locked(w, h, fps_n, fps_d, br)) return false;
@@ -806,6 +837,17 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
             enc_in_fmt_ = (int)sfmt;
         }
         if (!sws_) return false;
+        /* Software H.264 encoders retain references to prior AVFrames; detach before overwriting pixels. */
+        if (auto make_writable = resolve_frame_make_writable()) {
+            if (make_writable(sw_frame_) < 0) return false;
+        } else {
+            int fmt = sw_frame_->format;
+            av.av_frame_unref(sw_frame_);
+            sw_frame_->format = fmt;
+            sw_frame_->width = enc_w_;
+            sw_frame_->height = enc_h_;
+            if (av.av_frame_get_buffer(sw_frame_, 32) < 0) return false;
+        }
         av.sws_scale(sws_, splanes, slines, 0, enc_h_, sw_frame_->data, sw_frame_->linesize);
         sw_frame_->pts = enc_pts_++;
         AVFrame *send_f = sw_frame_;
@@ -1402,10 +1444,11 @@ static HRESULT create_h264_encoder_mft(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     H264EncoderMFT *m = new (std::nothrow) H264EncoderMFT;
     if (!m) return E_OUTOFMEMORY;
-    HRESULT hr = m->QueryInterface(iid, out);
+    HRESULT hr = m->QueryInterface(*piid, out);
     m->Release();
     return hr;
 }

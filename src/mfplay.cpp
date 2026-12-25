@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -834,7 +835,10 @@ public:
     DWORD characteristics_ = 0;
     LONGLONG duration_ = 0;
     UINT vw_ = 0, vh_ = 0, par_n_ = 1, par_d_ = 1;
-    std::vector<ComRef<tt::IUnknown>> stream_sinks_;
+    static constexpr DWORD kMaxStreamSinks = 1024u;
+    std::unique_ptr<ComRef<tt::IUnknown>[]> stream_sinks_;
+    DWORD stream_sink_count_ = 0;
+    bool init_ok_ = true;
     ComRef<IPropertyStore_mfp> metadata_;
 
     bool try_addref()
@@ -1427,9 +1431,12 @@ public:
             tt::com_release_safe(src);
             return hr < 0 ? hr : (pd ? E_INVALIDARG : E_FAIL);
         }
-        *out = new MediaItem(this, url, obj, src, pd, user_data);
+        MediaItem *mi = new (std::nothrow) MediaItem(this, url, obj, src, pd, user_data);
         tt::com_release_safe(pd);
         tt::com_release_safe(src);
+        if (!mi) return E_OUTOFMEMORY;
+        if (!mi->init_ok_) { mi->Release(); return E_OUTOFMEMORY; }
+        *out = mi;
         return S_OK;
     }
 
@@ -1538,15 +1545,26 @@ public:
     {
         ComRef<IMFMediaSource_> src;
         ComRef<IMFPresentationDescriptor_> pd;
-        std::vector<ComRef<tt::IUnknown>> custom_sinks;
+        std::unique_ptr<ComRef<tt::IUnknown>[]> custom_sinks;
+        DWORD custom_sink_count = 0;
+        bool sink_oom = false;
         LONGLONG stop_pos = 0;
         {
             tt::ScopedLock l(item->lock_);
             if (item->has_stop_) stop_pos = item->stop_pos_;
             src = item->source_;
             pd = item->pd_;
-            custom_sinks = item->stream_sinks_;
+            if (item->stream_sink_count_ > 0 && item->stream_sinks_) {
+                custom_sinks.reset(new (std::nothrow) ComRef<tt::IUnknown>[item->stream_sink_count_]);
+                if (!custom_sinks) {
+                    sink_oom = true;
+                } else {
+                    custom_sink_count = item->stream_sink_count_;
+                    for (DWORD i = 0; i < custom_sink_count; i++) custom_sinks[i] = item->stream_sinks_[i];
+                }
+            }
         }
+        if (sink_oom) return E_OUTOFMEMORY;
         if (!src || !pd) return E_FAIL;
         HWND hwnd = nullptr;
         unsigned gen = 0;
@@ -1561,6 +1579,7 @@ public:
         auto create_node = mfapi<HRESULT (WINAPI *)(DWORD, IMFTopologyNode_ **)>("mf", "MFCreateTopologyNode");
         DWORD n = 0;
         if (hr >= 0) pd.get()->GetStreamDescriptorCount(&n);
+        if (n > MediaItem::kMaxStreamSinks) n = MediaItem::kMaxStreamSinks;
         bool connected = false;
         bool got_audio = false, got_video = false;
         for (DWORD i = 0; hr >= 0 && i < n; i++) {
@@ -1575,7 +1594,7 @@ public:
                 th->Release();
             }
             tt::IUnknown *sink_obj = nullptr;
-            if (i < custom_sinks.size() && custom_sinks[i]) {
+            if (i < custom_sink_count && custom_sinks[i]) {
                 IMFMediaSink_ *ms = nullptr;
                 HRESULT qhr;
                 { tt::AppCall app; qhr = custom_sinks[i].get()->QueryInterface(IID_IMFMediaSink, (void **)&ms); }
@@ -1621,7 +1640,7 @@ public:
             sink_obj->Release();
             sd->Release();
         }
-        custom_sinks.clear();
+        custom_sinks.reset();
 
         IMFMediaSession_ *s = nullptr;
         IMFPresentationClock_ *pc = nullptr;
@@ -2860,8 +2879,16 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
     HRESULT nhr = E_FAIL;
     if (pd_) { tt::AppCall app; nhr = pd_.get()->GetStreamDescriptorCount(&n); }
     if (pd_ && nhr >= 0) {
-        stream_sinks_.resize(n);
-        for (DWORD i = 0; i < n; i++) {
+        if (n > kMaxStreamSinks) n = kMaxStreamSinks;
+        if (n > 0) {
+            stream_sinks_.reset(new (std::nothrow) ComRef<tt::IUnknown>[n]);
+            if (!stream_sinks_) {
+                init_ok_ = false;
+            } else {
+                stream_sink_count_ = n;
+            }
+        }
+        for (DWORD i = 0; init_ok_ && i < n; i++) {
             BOOL sel = FALSE;
             IMFStreamDescriptor_ *sd = nullptr;
             HRESULT shr;
@@ -2909,7 +2936,8 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
 MediaItem::~MediaItem()
 {
     unreg();
-    stream_sinks_.clear();
+    stream_sinks_.reset();
+    stream_sink_count_ = 0;
     metadata_.reset();
     pd_.reset();
     if (source_) {
@@ -3062,6 +3090,7 @@ HRESULT MediaItem::inspect_streams(const GUID &want_major, BOOL *pfHas, BOOL *pf
     if (pd) {
         DWORD n = 0;
         pd.get()->GetStreamDescriptorCount(&n);
+        if (n > kMaxStreamSinks) n = kMaxStreamSinks;
         for (DWORD i = 0; i < n; i++) {
             BOOL sel = FALSE;
             IMFStreamDescriptor_ *sd = nullptr;
@@ -3189,7 +3218,7 @@ HRESULT WINAPI MediaItem::SetStreamSink(DWORD dwStreamIndex, tt::IUnknown *pMedi
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(lock_);
-        if (dwStreamIndex >= stream_sinks_.size()) {
+        if (dwStreamIndex >= stream_sink_count_ || !stream_sinks_) {
             hr = E_INVALIDARG;
         } else {
             old.swap(stream_sinks_[dwStreamIndex]);

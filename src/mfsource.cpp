@@ -504,7 +504,10 @@ public:
         tt::ScopedLock l(lock_);
         if (fd_ < 0) return E_UNEXPECTED_;
         if (!(access_ & 2)) return E_FAIL;   /* Windows: not E_ACCESSDENIED */
-        if (ftruncate(fd_, (off_t)len) < 0) return E_FAIL;
+        if (len > (QWORD)std::numeric_limits<off_t>::max()) return E_FAIL;
+        int rc;
+        do { rc = ftruncate(fd_, (off_t)len); } while (rc < 0 && errno == EINTR);
+        if (rc < 0) return E_FAIL;
         if (pos_ > len) pos_ = len;   /* Windows 11: a shortened stream pulls the position back to its end */
         return S_OK;
     }

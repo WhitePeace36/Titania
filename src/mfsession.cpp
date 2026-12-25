@@ -2473,9 +2473,18 @@ struct ClockTimerRelay final : tt::Com<ClockTimerRelay, IMFAsyncCallback_> {
 };
 static LONGLONG clock_timer_delay_ms(LONGLONG target, LONGLONG now, float rate)
 {
-    if (target <= now) return 0;
-    double r = rate > 0.0f ? (double)rate : 1.0;
-    double ms = (double)((ULONGLONG)target - (ULONGLONG)now) / (10000.0 * r);
+    ULONGLONG delta = 0;
+    double r = 1.0;
+    if (rate < 0.0f) {
+        if (target >= now) return 0;
+        delta = (ULONGLONG)now - (ULONGLONG)target;
+        r = -(double)rate;
+    } else {
+        if (target <= now) return 0;
+        delta = (ULONGLONG)target - (ULONGLONG)now;
+        r = rate > 0.0f ? (double)rate : 1.0;
+    }
+    double ms = (double)delta / (10000.0 * r);
     if (ms <= 0.0) return 0;
     if (ms > 86400000.0) ms = 86400000.0;
     return (LONGLONG)(ms + 0.999999);
@@ -2711,7 +2720,7 @@ void PresentationClock::reschedule_timers()
                 __atomic_add_fetch(&k->seq, 1u, __ATOMIC_ACQ_REL);
                 ULONGLONG wk = __atomic_exchange_n(&k->wk, (ULONGLONG)0, __ATOMIC_ACQ_REL);
                 if (wk) cancel_wks.push_back(wk);
-                if (running && is_sys && rate > 0.0f) { k->grab_ref(); snap.push_back(k); }
+                if (running && is_sys && (rate > 0.0f || rate < 0.0f)) { k->grab_ref(); snap.push_back(k); }
             }
             ++it;
         }
@@ -2791,7 +2800,7 @@ public:
             }
         }
         if (need_poll) c->start_poll();
-        if (has_src && ((st == MFCLOCK_STATE_RUNNING && rate > 0.0f && is_sys) || k->relative)) {
+        if (has_src && ((st == MFCLOCK_STATE_RUNNING && (rate > 0.0f || rate < 0.0f) && is_sys) || k->relative)) {
             LONGLONG delay_ms = 0;
             if (k->relative) {
                 delay_ms = time > 0 ? (time / 10000 + (time % 10000 ? 1 : 0)) : 0;

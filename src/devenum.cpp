@@ -41,6 +41,7 @@
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
+#include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/uevent.h"
@@ -308,7 +309,7 @@ uint32_t sync_filter_hash = 0;
 bool usb_read_text(const std::string &path, std::string &out)
 {
     out.clear();
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path.c_str());
     if (fd < 0) return false;
     char buf[256];
     ssize_t r;
@@ -7481,7 +7482,7 @@ bool is_removable_mount(unsigned maj, unsigned min, const std::string &target,
     char sys[96], val[8] = "";
     for (int up = 0; up < 2; up++) {
         snprintf(sys, sizeof(sys), "/sys/dev/block/%u:%u/%sremovable", maj, min, up ? "../" : "");
-        int fd = open(sys, O_RDONLY | O_CLOEXEC);
+        int fd = tt_open_regular_ro(sys);
         if (fd < 0) continue;
         ssize_t n;
         do { n = read(fd, val, sizeof(val) - 1); } while (n < 0 && errno == EINTR);
@@ -7732,7 +7733,7 @@ void rescan_mounts_text(const std::string &text, bool notify, bool synthetic)
 
 void rescan_mounts_file(const char *path, bool notify, bool synthetic)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path);
     if (fd < 0) return;
     std::string text = read_fd_all(fd);
     close(fd);
@@ -7960,7 +7961,7 @@ WINAPI DWORD watcher(void *)
     tt::UnwindUndo watch_unwind(nullptr, watcher_cleanup_unwind, true);
     watch_unwind.held(ws);
     ws->in = watch_nodes();
-    ws->mount_fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+    ws->mount_fd = tt_open_regular_ro("/proc/self/mountinfo");
     if (ws->mount_fd >= 0) {
         /* Initial drain clears Linux's mountinfo POLLPRI edge before the first poll(). */
         std::string init_mounts = read_fd_all(ws->mount_fd);

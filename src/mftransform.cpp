@@ -786,10 +786,15 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                     len = 2;
                 }
             }
+            if (len > (16u << 20)) {
+                tt_CoTaskMemFree(blob);
+                av.avcodec_free_context(&c);
+                return MF_E_INVALIDMEDIATYPE;
+            }
             if (len) {
-                c->extradata = (uint8_t *)av.av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE);
+                c->extradata = (uint8_t *)av.av_mallocz((size_t)len + AV_INPUT_BUFFER_PADDING_SIZE);
                 if (!c->extradata) { tt_CoTaskMemFree(blob); av.avcodec_free_context(&c); return E_OUTOFMEMORY; }
-                memcpy(c->extradata, p, len);
+                memcpy(c->extradata, p, (size_t)len);
                 c->extradata_size = (int)len;
             }
             tt_CoTaskMemFree(blob);

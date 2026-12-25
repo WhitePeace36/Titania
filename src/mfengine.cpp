@@ -31,6 +31,7 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/overread.h"
+#include "util/try_alloc.h"
 #include "wasapi_com.h"
 #include "wic.h"
 #ifdef TT_HAVE_FFMPEG
@@ -397,12 +398,13 @@ public:
     /* the newest video frame (NV12 or BGRX), filled by the grabber at presentation time. Buffers are reference
      * counted: TransferVideoFrame scales one without frame_lock_ while the grabber stores the next.
      * Lock order: lock_ may be held when taking frame_lock_, never the other way round. */
-    struct FrameBuf { std::vector<uint8_t> px; UINT w = 0, h = 0; bool nv12 = false; int refs = 0; };
+    struct FrameBuf { tt::TryBuf px; UINT w = 0, h = 0; bool nv12 = false; int refs = 0; };
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;
     FrameBuf *frame_ = nullptr;
     FrameBuf *held_ = nullptr;   /* a scrub's newest frame before its target, presented only if the clip ends first */
     LONGLONG held_pts_ = NO_PTS;
-    std::vector<FrameBuf *> spare_;
+    FrameBuf *spare_[2] = {};
+    size_t spare_n_ = 0;
     LONGLONG frame_pts_ = NO_PTS;
     unsigned frame_serial_ = 0, ticked_serial_ = 0;
     ULONG frames_ = 0;           /* atomic */
@@ -434,7 +436,7 @@ public:
         drop_program_objects();
         delete frame_;
         delete held_;
-        for (FrameBuf *b : spare_) delete b;
+        for (size_t i = 0; i < spare_n_; i++) delete spare_[i];
         if (audio_sess_) audio_sess_->Release();
         tt_mf_ifaces::delete_timed_text_state(tt_state_);
         tt_mf_ifaces::delete_engine_ext_state(ext_state_);
@@ -847,16 +849,35 @@ public:
     {
         UINT w, h;
         { tt::ScopedLock l(lock_); w = vw_; h = vh_; }
-        size_t need = nv12 ? (size_t)w * h * 3 / 2 : (size_t)w * h * 4;
-        if (!w || !h || len < need) return;
-        FrameBuf *b;
+        uint64_t px_n = 0, need64 = 0;
+        if (!w || !h || !tt::checked_mul((uint64_t)w, (uint64_t)h, &px_n)) return;
+        if (nv12) {
+            uint64_t t = 0;
+            if (!tt::checked_mul(px_n, (uint64_t)3, &t)) return;
+            need64 = t / 2;
+        } else {
+            if (!tt::checked_mul(px_n, (uint64_t)4, &need64)) return;
+        }
+        static constexpr uint64_t kMaxStoreBytes = 256ull << 20;
+        if (!need64 || need64 > kMaxStoreBytes || need64 > (uint64_t)(SIZE_MAX - TT_OVERREAD) || (uint64_t)len < need64)
+            return;
+        size_t need = (size_t)need64;
+        FrameBuf *b = nullptr;
         {
             tt::ScopedLock l(frame_lock_);
-            if (spare_.empty()) b = new FrameBuf;
-            else { b = spare_.back(); spare_.pop_back(); }
+            if (spare_n_) b = spare_[--spare_n_];
         }
-        b->px.reserve(need + TT_OVERREAD);   /* sws_scale reads behind the frame */
-        b->px.assign(p, p + need);   /* outside the lock */
+        if (!b) {
+            b = new (std::nothrow) FrameBuf;
+            if (!b) return;
+        }
+        static const uint8_t kPad[TT_OVERREAD] = {};
+        b->px.drop_front(b->px.size());
+        /* Append pixels + TT_OVERREAD zero padding (sws_scale SIMD reads behind frame); fallible on OOM */
+        if (!b->px.append(p, need) || !b->px.append(kPad, TT_OVERREAD)) {
+            delete b;
+            return;
+        }
         b->w = w; b->h = h; b->nv12 = nv12; b->refs = 1;
         tt::ScopedLock l(frame_lock_);
         if (hold) { put_frame_locked(held_); held_ = b; held_pts_ = ts; return; }
@@ -875,7 +896,7 @@ public:
     void put_frame_locked(FrameBuf *b)
     {
         if (!b || --b->refs) return;
-        if (spare_.size() < 2) spare_.push_back(b);
+        if (spare_n_ < 2) spare_[spare_n_++] = b;
         else delete b;
     }
     void clear_frame()
@@ -2009,12 +2030,12 @@ public:
             if (ox + adj_w > (int)fw) { adj_w = (int)fw - ox; if (adj_w < 2 && ox >= 2) { ox -= 2; adj_w = 2; } }
             if (oy + adj_h > (int)fh) { adj_h = (int)fh - oy; if (adj_h < 2 && oy >= 2) { oy -= 2; adj_h = 2; } }
             cx = ox; cy = oy; cw = adj_w; ch = adj_h;
-            in[0] = f->px.data() + (size_t)cy * fw + (size_t)cx;
-            in[1] = f->px.data() + (size_t)fw * fh + (size_t)(cy / 2) * fw + (size_t)cx;
+            in[0] = (const uint8_t *)f->px.data() + (size_t)cy * fw + (size_t)cx;
+            in[1] = (const uint8_t *)f->px.data() + (size_t)fw * fh + (size_t)(cy / 2) * fw + (size_t)cx;
             inl[0] = (int)fw;
             inl[1] = (int)fw;
         } else {
-            in[0] = f->px.data() + ((size_t)cy * fw + (size_t)cx) * 4;
+            in[0] = (const uint8_t *)f->px.data() + ((size_t)cy * fw + (size_t)cx) * 4;
             inl[0] = (int)fw * 4;
         }
         /* Write directly into img_ at (vx0, vy0) with stride W*4; sws fills 0xFF alpha for non-alpha sources. */
@@ -2113,7 +2134,7 @@ public:
                     return valid;
                 }
                 if (direct) {
-                    HRESULT hr = tt_mf_d3d11_write(tex, 0, f->px.data(), d.Width);
+                    HRESULT hr = tt_mf_d3d11_write(tex, 0, (const uint8_t *)f->px.data(), d.Width);
                     tt::ScopedLock fl(frame_lock_);
                     put_frame_locked(f);
                     return hr;
@@ -2137,8 +2158,8 @@ public:
                         } else {
                             img2_.resize(nv12_bytes);
                             const uint8_t *in[4] = {
-                                f->px.data() + (size_t)sy * f->w + (size_t)sx,
-                                f->px.data() + (size_t)f->w * f->h + (size_t)(sy / 2) * f->w + (size_t)sx,
+                                (const uint8_t *)f->px.data() + (size_t)sy * f->w + (size_t)sx,
+                                (const uint8_t *)f->px.data() + (size_t)f->w * f->h + (size_t)(sy / 2) * f->w + (size_t)sx,
                                 nullptr, nullptr
                             };
                             int inl[4] = { (int)f->w, (int)f->w, 0, 0 };

@@ -13387,3 +13387,12 @@ src/avicap32.cpp                     ^test_h13_w4a_dshow_cut_1440\b
 tests/test_h13_w4a_dshow_cut_1440.c  ^test_h13_w4a_dshow_cut_1440\b
 src/rtworkq.cpp                      ^test_h13_w4b_rtworkq_1440\b
 tests/test_h13_w4b_rtworkq_1440.c    ^test_h13_w4b_rtworkq_1440\b
+src/mftransform.cpp                  ^test_h13_w4c_mf_dxva_1440\b
+src/mfengine.cpp                     ^test_h13_w4c_mf_dxva_1440\b
+src/mf_video_classes.cpp             ^test_h13_w4c_mf_dxva_1440\b
+src/dxva2.cpp                        ^test_h13_w4c_mf_dxva_1440\b
+src/mfplay.cpp                       ^test_h13_w4c_mf_dxva_1440\b
+src/mfsession.cpp                    ^test_h13_w4c_mf_dxva_1440\b
+src/mfsource.cpp                     ^test_h13_w4c_mf_dxva_1440\b
+src/devenum.cpp                      ^test_h13_w4c_mf_dxva_1440\b
+tests/test_h13_w4c_mf_dxva_1440.c    ^test_h13_w4c_mf_dxva_1440\b
