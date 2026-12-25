@@ -12747,3 +12747,9 @@ tests/test_bdo_crt_perf_1440.c       ^test_bdo_crt_perf_1440\b
 src/ws2_32.cpp                       ^test_wwm_sock_lfh_1440\b
 src/kernel32_heap.cpp                ^test_wwm_sock_lfh_1440\b
 tests/test_wwm_sock_lfh_1440.c       ^test_wwm_sock_lfh_1440\b
+# test_p2_se2_rem_1440: SE-2 remaining 4 callback unwind-leak sites
+src/comctl32.cpp                     ^test_p2_se2_rem_1440\b
+src/file_path.cpp                    ^test_p2_se2_rem_1440\b
+src/gdiplus_metafile.cpp             ^test_p2_se2_rem_1440\b
+src/treeview.cpp                     ^test_p2_se2_rem_1440\b
+tests/test_p2_se2_rem_1440.c         ^test_p2_se2_rem_1440\b

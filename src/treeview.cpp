@@ -26,6 +26,7 @@
 #include "controls_ref.h"
 #include "merge_sort.h"
 #include "util/take_msg.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <mutex>
 #include <new>
@@ -393,11 +394,28 @@ RECT text_rect(treeview *t, node *n, int row)
 
 /* ------------------------------------------------------------------ scrolling */
 
+void unwind_in_scroll(void *p) { auto *t = (treeview *)p; t->in_scroll = false; tt::ctl_release(t); }
+void unwind_deleting(void *p) { auto *t = (treeview *)p; t->deleting = false; tt::ctl_release(t); }
+void unwind_node_deleting(void *p)
+{
+    node *n = (node *)p;
+    tt::ScopedLock lk(g_tv_nodes_mu);
+    if (g_tv_live_nodes.count(n)) n->deleting = false;
+}
+struct FlagDone {
+    treeview *t; bool treeview::*flag; tt::UnwindUndo &u;
+    ~FlagDone() { u.end(); t->*flag = false; tt::ctl_release(t); }
+};
+
 void update_scroll(treeview *t)
 {
+    tt_undo_left();
     if (t->in_scroll || (tv_style(t) & TVS_NOSCROLL)) return;
     if (!t->redraw) { t->scroll_dirty = true; return; }
     t->scroll_dirty = false;
+    __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);
+    tt::UnwindUndo scroll_undo(t, unwind_in_scroll);
+    FlagDone scroll_done{ t, &treeview::in_scroll, scroll_undo };
     t->in_scroll = true;
     const std::vector<node *> &v = visible_cached(t);
     int n = (int)v.size(), pp = rows_visible(t);
@@ -409,7 +427,7 @@ void update_scroll(treeview *t)
     BOOL vis = IsWindowVisible_(t->hwnd);
     SCROLLINFO_ vs = { sizeof vs, 0x7, 0, n ? n - 1 : 0, (UINT)(pp > 0 ? pp : 1), t->top, 0 };
     SetScrollInfo_(t->hwnd, 1 /* SB_VERT */, &vs, vis);
-    if (t->dead) { t->in_scroll = false; return; }
+    if (t->dead) return;
     const std::vector<node *> &v2 = visible_cached(t);
     int maxw = 0, lim = (int)v2.size() < 4096 ? (int)v2.size() : 4096;
     bool rl = root_lines(t);
@@ -451,12 +469,11 @@ void update_scroll(treeview *t)
             if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
         }
     }
-    if (t->dead) { t->in_scroll = false; return; }
+    if (t->dead) return;
     RECT c; client_rect(t->hwnd, &c);
     if (t->xoff > maxw - c.right) t->xoff = maxw - c.right > 0 ? maxw - c.right : 0;
     SCROLLINFO_ hs = { sizeof hs, 0x7, 0, maxw ? maxw - 1 : 0, (UINT)(c.right > 0 ? c.right : 1), t->xoff, 0 };
     if (!(tv_style(t) & 0x8000 /* TVS_NOHSCROLL */)) SetScrollInfo_(t->hwnd, 0 /* SB_HORZ */, &hs, vis);
-    t->in_scroll = false;
 }
 void changed(treeview *t) { update_scroll(t); redraw(t); }
 void flush_scroll(treeview *t)
@@ -637,7 +654,9 @@ bool select(treeview *t, node *n, UINT cause)
 
 void delete_node(treeview *t, node *n)
 {
+    tt_undo_left();
     if (!item_of(t, n) || n->deleting) return;
+    tt::UnwindUndo node_undo(n, unwind_node_deleting);
     n->deleting = true;
     while (item_of(t, n) && n->last_child) {
         node *child = nullptr;
@@ -708,6 +727,7 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
 {
     if (!is || t->dead) return nullptr;
     node *parent = !is->hParent || is->hParent == TVI_ROOT_ ? &t->root : item_of(t, is->hParent);
+    tt_undo_left();
     if (!parent || parent->deleting) return nullptr;
     node *n = new node();
     UI("kernel32", GetCurrentThreadId, DWORD (WINAPI *)(void));
@@ -783,14 +803,17 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
             t->vis_count++;
             if (!(tv_style(t) & TVS_NOSCROLL)) {
                 t->scroll_dirty = true;
+                tt_undo_left();
                 if (t->redraw && !t->in_scroll) {
+                    __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);
+                    tt::UnwindUndo scroll_undo(t, unwind_in_scroll);
+                    FlagDone scroll_done{ t, &treeview::in_scroll, scroll_undo };
                     t->in_scroll = true;
                     int pp = rows_visible(t);
                     UI("user32", SetScrollInfo, int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL));
                     UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
                     SCROLLINFO_ vs = { sizeof vs, 0x7, 0, t->vis_count - 1, (UINT)(pp > 0 ? pp : 1), t->top, 0 };
                     SetScrollInfo_(t->hwnd, 1 /* SB_VERT */, &vs, IsWindowVisible_(t->hwnd));
-                    t->in_scroll = false;
                 }
             }
             if (!t->dead) redraw(t);
@@ -1313,6 +1336,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return defproc(h, m, wp, lp);
     }
     case 0x0082: {   /* WM_NCDESTROY */
+        tt_undo_left();
         tt::ctl_detach<treeview>(h);
         t->deleting = true;
         for (;;) {
@@ -1491,17 +1515,22 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     /* ---- TVM_* ---- */
     case 0x1100: case 0x1132: return (LRESULT)insert(t, (const TVINSERTSTRUCTW_ *)lp, m == 0x1100);   /* TVM_INSERTITEMA/W */
     case 0x1101: {                                                                                    /* TVM_DELETEITEM */
+        tt_undo_left();
         if (!lp || (void *)lp == TVI_ROOT_) {   /* everything: the selection does not wander from item to item meanwhile */
-            t->deleting = true;
-            for (;;) {
-                node *child = nullptr;
-                for (node *k = t->root.last_child; k; k = k->prev_sib) {
-                    if (!k->deleting) { child = k; break; }
+            {
+                __atomic_add_fetch(&t->refs, 1u, __ATOMIC_RELAXED);
+                tt::UnwindUndo del_undo(t, unwind_deleting);
+                FlagDone del_done{ t, &treeview::deleting, del_undo };
+                t->deleting = true;
+                for (;;) {
+                    node *child = nullptr;
+                    for (node *k = t->root.last_child; k; k = k->prev_sib) {
+                        if (!k->deleting) { child = k; break; }
+                    }
+                    if (!child) break;
+                    delete_node(t, child);
                 }
-                if (!child) break;
-                delete_node(t, child);
             }
-            t->deleting = false;
             t->sel = t->drop = nullptr; t->top = t->xoff = 0;
             if (!t->dead) changed(t);
             return TRUE;

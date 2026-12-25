@@ -13,6 +13,7 @@
 #include "gdiplus_draw.h"
 #include "istream.h"
 #include "util/endian.h"
+#include "util/unwind_undo.h"
 #include <string>
 #include <string.h>
 
@@ -2103,8 +2104,20 @@ static WINAPI GpStatus tt_GdipPlayMetafileRecord(GpImage *img, INT type, UINT fl
     m->played_n++;
     return Ok;
 }
+static void unwind_enumerate(void *p)
+{
+    auto *b = (GpBitmap *)p;
+    if (!b || !b->meta) return;
+    GpMeta *m = b->meta;
+    BYTE *bits = const_cast<BYTE *>(m->play.emf_bits);
+    end_play_ctx(m);
+    m->enumerating = false;
+    __atomic_sub_fetch(&b->busy, 1, __ATOMIC_ACQ_REL);
+    free(bits);
+}
 static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT count, const GpRectF *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
+    tt_undo_left();
     static thread_local int play_depth = 0;
     GpMeta *m = meta_of(img);
     if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !dst || count != 3 || !src) return InvalidParameter;
@@ -2112,7 +2125,15 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     if (m->enumerating) return ObjectBusy;
     if (!cb) return InvalidParameter;
     if (play_depth >= 16) return GenericError;
-    struct DepthGuard { int &d; explicit DepthGuard(int &x) : d(x) { d++; } ~DepthGuard() { d--; } } dg(play_depth);
+    int saved_depth = 0;
+    tt::UnwindUndo depth_undo(
+        [&] { return (void *)(uintptr_t)(saved_depth = play_depth); },
+        [](void *p) { play_depth = (int)(uintptr_t)p; });
+    struct DepthGuard {
+        int &d; int saved; tt::UnwindUndo &u;
+        DepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
+        ~DepthGuard() { u.back(); d = saved; }
+    } dg(play_depth, saved_depth, depth_undo);
     const Gdi &gd = gdi();
     UINT n = gd.GetEnhMetaFileBits(m->emf, 0, nullptr);
     if (n < 88) return GenericError;
@@ -2123,10 +2144,12 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     if (hsize < 88 || hsize > n) { free(bits); return GenericError; }
     bool is_ep = (m->hdr.Type == MetafileTypeEmfPlusOnly || m->hdr.Type == MetafileTypeEmfPlusDual);
     bool gdi_active = !is_ep;
+    tt::UnwindUndo enum_undo(nullptr, unwind_enumerate);
     m->enumerating = true;
     m->played_size = 0; m->played_n = 0;
     begin_play_ctx(m, g, dst, *src, unit, ia, bits, hsize);
     __atomic_add_fetch(&((GpBitmap *)img)->busy, 1, __ATOMIC_ACQ_REL);
+    enum_undo.held(img);
     bool cont = true;
     for (size_t o = 0; cont && o <= n && n - o >= 8;) {
         DWORD rt = tt_rd32_le(&bits[o]), rs = tt_rd32_le(&bits[o + 4]);
@@ -2157,6 +2180,7 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
         if (rt == 14) break;
     }
     GpStatus st = flush_played_gdi(m);
+    enum_undo.end();
     end_play_ctx(m);
     m->enumerating = false;
     __atomic_sub_fetch(&((GpBitmap *)img)->busy, 1, __ATOMIC_ACQ_REL);

@@ -30,6 +30,7 @@
 #include "util/dos_device.h"
 #include "util/traced.h"
 #include "util/readdir.h"
+#include "util/unwind_undo.h"
 
 /* ------------------------------------------------------------------ NTFS Alternate Data Streams (ADS) */
 
@@ -1305,7 +1306,7 @@ static WINAPI BOOL tt_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWST
 typedef DWORD (WINAPI *copy_progress_t)(LARGE_INTEGER_ total, LARGE_INTEGER_ done, LARGE_INTEGER_ stream_size, LARGE_INTEGER_ stream_done,
                                         DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *data);
 typedef int (WINAPI *copy2_progress_t)(const void *message, void *data);   /* 0 to 3 as PROGRESS_*, 4 pause */
-struct copy_calls { copy_progress_t ex; copy2_progress_t two; void *data; BOOL *cancel; bool over; /* tt_copy_file_over */ bool sync; /* the source is deleted next: the copy has to be on the disk (NFS, FUSE and quotas refuse it only then) */ };
+struct copy_calls { copy_progress_t ex; copy2_progress_t two; void *data; BOOL *cancel; bool over; /* tt_copy_file_over */ bool sync; /* the source is deleted next: the copy has to be on the disk (NFS, FUSE and quotas refuse it only then) */ char *own_a; char *own_b; };
 enum { C2_CHUNK_STARTED = 1, C2_CHUNK_FINISHED, C2_STREAM_STARTED, C2_STREAM_FINISHED, C2_ERROR = 6 };
 /* COPYFILE2_MESSAGE: v is (chunk, its size,) stream size (, stream done), total (, total done) */
 struct copy2_message { DWORD type, pad, stream, flags; HANDLE src, dst; alignas(8) uint64_t v[6]; };
@@ -1328,8 +1329,36 @@ static int new_stream(const char *path, bool move, DWORD *err)
     close(fd); unlink(path);
     return -1;
 }
+struct copy_part { std::string from, stream; uint64_t size; };
+struct copy_state {
+    HANDLE h1 = INVALID_HANDLE_VALUE, h2 = INVALID_HANDLE_VALUE;
+    tt_object *s = nullptr, *d = nullptr;
+    char *ubp = nullptr, *buf = nullptr;
+    int ads_in = -1, ads_w = -1;
+    bool can_delete_dst = false;
+    std::vector<copy_part> parts;
+    static void cleanup(void *p) {
+        auto *st = (copy_state *)p;
+        if (!st) return;
+        if (st->ads_w >= 0) close(st->ads_w);
+        if (st->ads_in >= 0) close(st->ads_in);
+        free(st->buf);
+        free(st->ubp);
+        if (st->d) {
+            if (st->can_delete_dst) st->d->u.file.delete_on_close = true;
+            tt_handle_close_if(st->h2, st->d);
+            tt_object_release(st->d);
+        }
+        if (st->s) {
+            tt_handle_close_if(st->h1, st->s);
+            tt_object_release(st->s);
+        }
+        delete st;
+    }
+};
 static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call)
 {
+    tt::Malloc<char> own_a(call.own_a), own_b(call.own_b);
     if (!a || !b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
     if (h1 == INVALID_HANDLE_VALUE) return FALSE;
@@ -1369,10 +1398,10 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     }
     DWORD err = 0;
     /* the main stream, then the others, before a progress routine can close the handle. A stream has none of its own, nor has a device */
+    free(own_a.release()); free(own_b.release());   /* paths no longer needed before any guest callback */
     const int out = d->u.file.fd;
     struct stat os;
-    struct part { std::string from, stream; uint64_t size; };
-    std::vector<part> parts(1);
+    std::vector<copy_part> parts(1);
     uint64_t total = parts[0].size = (uint64_t)ss.st_size, done = 0;
     if (const char *us = s->u.file.path; us && !to_stream && !fstat(out, &os) && S_ISREG(os.st_mode) && has_streams(us, !call.sync)) {
         int unread = 0;
@@ -1387,6 +1416,23 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         if (call.sync && (e || unread)) err = tt_errno_to_win(e ? e : unread);
     }
     if (old_streams && !own) tt_streams_unlink(ubp);   /* a file that is written anew loses them */
+    copy_state *st = new (std::nothrow) copy_state();
+    if (!st) {
+        if (can_delete_dst) d->u.file.delete_on_close = true;
+        tt_handle_close_if(h2, d.get());
+        tt_handle_close_if(h1, s.get());
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    st->h1 = h1; st->s = s.release();
+    st->h2 = h2; st->d = d.release();
+    st->ubp = ub.release();
+    st->can_delete_dst = can_delete_dst;
+    st->parts = std::move(parts);
+    const size_t room = (size_t)std::min<uint64_t>(std::max<uint64_t>(total + 1, 4096), 1 << 20);   /* (one more byte: a small file ends with its first read) */
+    st->buf = (char *)malloc(room);
+    if (!st->buf && !err) err = ERROR_NOT_ENOUGH_MEMORY;
+    tt::UnwindUndo copy_undo(st, copy_state::cleanup, /*at_end=*/true);
     size_t k = 0;
     uint64_t part_done = 0, chunk = 0;
     auto answer = [&](int r) {
@@ -1398,7 +1444,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     auto report = [&](int what, uint64_t n = 0) -> bool {
         if (!call.two && (what == C2_CHUNK_STARTED || what == C2_STREAM_FINISHED)) return true;
         if (call.cancel && *(volatile BOOL *)call.cancel) { err = 1235 /* ERROR_REQUEST_ABORTED */; return false; }
-        const uint64_t size = parts[k].size;
+        const uint64_t size = st->parts[k].size;
         if (call.ex && (what == C2_STREAM_STARTED || what == C2_CHUNK_FINISHED)) {
             LARGE_INTEGER_ t, dn, sz, sd;
             t.QuadPart = (LONGLONG)total; dn.QuadPart = (LONGLONG)done; sz.QuadPart = (LONGLONG)size; sd.QuadPart = (LONGLONG)part_done;
@@ -1418,25 +1464,23 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         { tt::AppCall app; r = call.two(&m, call.data); }
         return answer(r);
     };
-    lseek(s->u.file.fd, 0, SEEK_SET);
-    const size_t room = (size_t)std::min<uint64_t>(std::max<uint64_t>(total + 1, 4096), 1 << 20);   /* (one more byte: a small file ends with its first read) */
-    char *buf = (char *)malloc(room);
-    if (!buf && !err) err = ERROR_NOT_ENOUGH_MEMORY;
-    for (; !err && k < parts.size(); k++) {
-        int in = s->u.file.fd, w = out;
+    lseek(st->s->u.file.fd, 0, SEEK_SET);
+    for (; !err && k < st->parts.size(); k++) {
+        int in = st->s->u.file.fd, w = out;
         if (k) {
             if (k == 1 && tt_set_mark(out, TT_STREAMS_XATTR)) { err = tt_errno_to_win(errno); break; }
-            if ((in = open(parts[k].from.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) { if (errno == ENOENT && !call.sync) continue; err = tt_errno_to_win(errno); break; }
-            if ((w = new_stream((ubp + parts[k].stream).c_str(), call.sync, &err)) < 0) { close(in); continue; }
+            if ((in = open(st->parts[k].from.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) { if (errno == ENOENT && !call.sync) continue; err = tt_errno_to_win(errno); break; }
+            if ((w = new_stream((st->ubp + st->parts[k].stream).c_str(), call.sync, &err)) < 0) { close(in); continue; }
+            tt_nosuspend_enter(); st->ads_in = in; st->ads_w = w; tt_nosuspend_leave();
         }
         part_done = 0; chunk = 0;
         if (report(C2_STREAM_STARTED)) for (;;) {
             ssize_t n;
-            do n = read(in, buf, room); while (n < 0 && errno == EINTR);
+            do n = read(in, st->buf, room); while (n < 0 && errno == EINTR);
             if (n < 0) { err = tt_errno_to_win(errno); break; }
             if (!n || !report(C2_CHUNK_STARTED, (uint64_t)n)) break;
             for (ssize_t off = 0; off < n; ) {
-                ssize_t o = write(w, buf + off, (size_t)(n - off));
+                ssize_t o = write(w, st->buf + off, (size_t)(n - off));
                 if (o < 0 && errno == EINTR) continue;
                 if (o <= 0) { err = o < 0 ? tt_errno_to_win(errno) : 112 /* ERROR_DISK_FULL */; break; }
                 off += o;
@@ -1449,17 +1493,20 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         bool told = !err && !report(C2_STREAM_FINISHED);
         if (k) {
             if (int e = call.sync && !err ? tt_fd_sync(w, false) : 0) err = tt_errno_to_win(e);
+            tt_nosuspend_enter();
+            st->ads_w = -1;
             if (close(w) && !err) err = tt_errno_to_win(errno);
+            st->ads_in = -1;
             close(in);
+            tt_nosuspend_leave();
         }
         /* (sweep117: a routine that cancels hears once more, but not when it was told the end of the stream) */
         if (err && !told && call.two) {
-            copy2_error m = { C2_ERROR, 0, 4 /* COPYFILE2_PHASE_WRITE_DESTINATION */, (DWORD)k + 1, (LONG)(0x80070000u | (err & 0xFFFF)), 0, { chunk, parts[k].size, part_done, total, done } };
+            copy2_error m = { C2_ERROR, 0, 4 /* COPYFILE2_PHASE_WRITE_DESTINATION */, (DWORD)k + 1, (LONG)(0x80070000u | (err & 0xFFFF)), 0, { chunk, st->parts[k].size, part_done, total, done } };
             tt::AppCall app;
             call.two(&m, call.data);
         }
     }
-    free(buf);
     if (int e = err ? 0 : tt_fd_close_error(out)) err = tt_errno_to_win(e);   /* (bug, DATA LOSS: a cut copy was a success) */
     bool keep = !err || (err & COPY_KEEP);
     err &= ~COPY_KEEP;
@@ -1480,13 +1527,13 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         if (ro) { fchmod(out, ss.st_mode & 0555 & 07777); tt_readonly_attr(out, true); }
         if (int e = call.sync ? tt_fd_sync(out, false) : 0) { err = tt_errno_to_win(e); keep = false; }
     }
-    if (!keep && can_delete_dst) {   /* also a target that was there: sweep113 volume.full.CopyFile.over_existing, sweep117 cancel_at_*.over_existing */
-        d->u.file.delete_on_close = true;
-    }
-    if (s) tt_handle_close_if(h1, s.get());
-    if (d) tt_handle_close_if(h2, d.get());
+    st->can_delete_dst = !keep && can_delete_dst;
+    if (!err) tt_shortcuts_changed_unix(st->ubp);
+    tt_nosuspend_enter();
+    copy_undo.end();
+    copy_state::cleanup(st);
+    tt_nosuspend_leave();
     if (err) { tt_set_last_error(err); return FALSE; }
-    tt_shortcuts_changed_unix(ubp);
     tt_set_last_error(0);
     return TRUE;
 }
@@ -1494,15 +1541,22 @@ static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail, bool sync) { return copy_
 WINAPI BOOL tt_copy_file_over(const WCHAR *a, const WCHAR *b, BOOL fail) { tt::U8 x(a), y(b); return copy_file(x, y, fail ? 1 : 0, { nullptr, nullptr, nullptr, nullptr, true, false }); }
 static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, {}); }
 static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
-{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::U8 x(a), y(b); return copy_file(x, y, f, { p, nullptr, d, c }); }
+{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } char *x = a ? tt_w2u(a, -1) : nullptr, *y = b ? tt_w2u(b, -1) : nullptr; return copy_file(x, y, f, { p, nullptr, d, c, false, false, x, y }); }
 static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
-{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt::AU x(a, tt_file_cp()), y(b, tt_file_cp()); return copy_file(x, y, f, { p, nullptr, d, c }); }
+{
+    if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    unsigned cp = tt_file_cp();
+    char *x = nullptr, *y = nullptr;
+    const char *pa = !a ? nullptr : tt_au_same(a, cp) ? a : (x = tt_a2u(a, -1, cp));
+    const char *pb = !b ? nullptr : tt_au_same(b, cp) ? b : (y = tt_a2u(b, -1, cp));
+    return copy_file(pa, pb, f, { p, nullptr, d, c, false, false, x, y });
+}
 /* CopyFile2: CopyFileEx with an HRESULT and callbacks of its own */
 typedef struct { DWORD dwSize, dwCopyFlags; BOOL *pfCancel; copy2_progress_t pProgressRoutine; void *pvCallbackContext; } COPYFILE2_EXTENDED_PARAMETERS_;
 static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMETERS_ *ep)
 {
-    tt::U8 x(a), y(b);
-    if (copy_file(x, y, ep ? ep->dwCopyFlags : 0, ep ? copy_calls{ nullptr, ep->pProgressRoutine, ep->pvCallbackContext, ep->pfCancel } : copy_calls{})) return 0;
+    char *x = a ? tt_w2u(a, -1) : nullptr, *y = b ? tt_w2u(b, -1) : nullptr;
+    if (copy_file(x, y, ep ? ep->dwCopyFlags : 0, ep ? copy_calls{ nullptr, ep->pProgressRoutine, ep->pvCallbackContext, ep->pfCancel, false, false, x, y } : copy_calls{ nullptr, nullptr, nullptr, nullptr, false, false, x, y })) return 0;
     return (LONG)(0x80070000u | (tt_get_last_error() & 0xFFFF));   /* HRESULT_FROM_WIN32 */
 }
 
