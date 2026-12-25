@@ -377,17 +377,16 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             SiteBox *next = NULL;
             SiteBox *probe = NULL;
             if (s) {
-                next = new (std::nothrow) SiteBox{ 1, s };
-                if (!next) return E_OUTOFMEMORY;
-                refs.hold(next, [](void *p) { delete static_cast<SiteBox *>(p); });
                 { tt::AppCall app; s->AddRef(); }
-                next->add();
+                refs.hold(s, safe_rel);
+                next = new (std::nothrow) SiteBox{ 2, s };
+                if (!next) return E_OUTOFMEMORY;   /* CallRefs releases s */
                 probe = next;
-                refs.hold(probe, [](void *p) { static_cast<SiteBox *>(p)->drop(); });
             }
             SiteBox *old = NULL;
             { tt::ScopedLock l(owner->mu); old = owner->site; owner->site = next; owner->site_url.clear(); }
-            if (next) refs.give(next);
+            if (s) refs.give(s);
+            if (probe) refs.hold(probe, [](void *p) { static_cast<SiteBox *>(p)->drop(); });
             if (old) old->drop();
             if (probe) {
                 std::string doc_url;

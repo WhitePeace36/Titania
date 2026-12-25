@@ -102,7 +102,7 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = ((enum_v_t)ovt[12])(lpOleObj, &enum_v); }
     if (hr < 0 || !enum_v || !tt_probe_com_slots(enum_v, { 3 }, true)) {
-        if (enum_v && tt_probe_com_slots(enum_v, { 2 }, false)) {
+        if (hr >= 0 && enum_v && tt_probe_com_slots(enum_v, { 2 }, false)) {
             typedef ULONG (WINAPI *rel_t)(void *);
             tt::AppCall app;
             ((rel_t)(*(void ***)enum_v)[2])(enum_v);

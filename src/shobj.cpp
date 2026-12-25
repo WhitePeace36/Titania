@@ -243,20 +243,21 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller hol
     if (path && !pdup) { tt_object_release(o); return NULL; }
     tt_shobj *sh = new (std::nothrow) tt_shobj{ p, fd, pdup, file_id(fd) };
     if (!sh) { free(pdup); tt_object_release(o); return NULL; }
+    o->sh = sh;
+    if (o->type == TT_OBJ_TIMER) {
+        o->u.timer.is_ir_timer = p->tm_is_ir_timer != 0;
+        o->u.timer.period_ns = p->tm_period_ns;
+    }
     __atomic_add_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
     if (!reg_add(o, sh)) {
         __atomic_sub_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
+        o->sh = NULL;   /* keep fd and p the caller's when tt_object_release runs */
         free(pdup);
         delete sh;
         tt_object_release(o);
         return NULL;
     }
-    o->sh = sh;
-    if (o->type == TT_OBJ_TIMER) {
-        o->u.timer.is_ir_timer = p->tm_is_ir_timer != 0;
-        o->u.timer.period_ns = p->tm_period_ns;
-        tt_timer_sync(o);   /* armed: due here too */
-    }
+    if (o->type == TT_OBJ_TIMER) tt_timer_sync(o);   /* armed: due here too */
     return o;
 }
 

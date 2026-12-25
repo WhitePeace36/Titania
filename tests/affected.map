@@ -13736,6 +13736,7 @@ src/pathcch.cpp                      ^test_h13_w11b3_sh_ole_1440\b
 src/oledrag.cpp                      ^test_h13_w11b3_sh_ole_1440\b
 src/cfb.cpp                          ^test_h13_w11b3_sh_ole_1440\b
 src/mfav.cpp                         ^test_h13_w11b3_sh_ole_1440\b
+src/mfsource.cpp                     ^test_h13_w11b3_sh_ole_1440\b
 src/shfileinfo.cpp                   ^test_h13_w11b3_sh_ole_1440\b
 src/shobj.cpp                        ^test_h13_w11b3_sh_ole_1440\b
 tests/test_h13_w11b3_sh_ole_1440.c   ^test_h13_w11b3_sh_ole_1440\b

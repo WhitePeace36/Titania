@@ -1797,13 +1797,19 @@ public:
             AVCodecParameters *cp = st->codecpar;
             if (cp->codec_type != AVMEDIA_TYPE_VIDEO && cp->codec_type != AVMEDIA_TYPE_AUDIO) continue;
             if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
-            SourceStream *s = new SourceStream;
+            SourceStream *s = new (std::nothrow) SourceStream;
+            if (!s) return E_OUTOFMEMORY;
             s->owner = this;
             s->av_index = (int)i; s->st = st;
             s->annexb.init(cp->codec_id, cp->extradata, cp->extradata_size);
             IMFMediaType_ *t = tt_av_native_type(st, &s->annexb);
+            if (!t) { delete s; return E_OUTOFMEMORY; }
             DWORD id = ids_ok ? (DWORD)st->id : n;   /* MP4 track IDs, like Windows' MPEG-4 source */
-            tt_mf_create_stream_descriptor(id, 1, &t, &s->sd);
+            if (tt_mf_create_stream_descriptor(id, 1, &t, &s->sd) < 0 || !s->sd) {
+                t->Release();
+                delete s;
+                return E_OUTOFMEMORY;
+            }
             bool lang_set = false;
             if (is_asf && !asf_langs.empty()) {
                 WORD lidx = 0;

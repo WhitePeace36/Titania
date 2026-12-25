@@ -202,6 +202,51 @@ static void test_h13v4_shreg(void)
 /* ================================================================== H13V-7: msxml_http.cpp */
 static const GUID kCLSID_ServerXMLHTTP60 = { 0x88d96a0b, 0xf192, 0x11d4, { 0xa6,0x5f,0x00,0x40,0x96,0x32,0x51,0xe5 } };
 static const GUID kIID_IServerXMLHTTPRequest2 = { 0x2e01311b, 0xc322, 0x4b0a, { 0xbd,0x77,0xb9,0x0c,0xfd,0xc8,0xdc,0xe7 } };
+static const GUID kIID_IObjectWithSite_t = { 0xfc4801a3, 0x2ba9, 0x11cf, { 0xa2,0x29,0x00,0xaa,0x00,0x3d,0x73,0x52 } };
+static const GUID kIID_IServiceProvider_t = { 0x6d5140c1, 0x7436, 0x11ce, { 0x80,0x34,0x00,0xaa,0x00,0x60,0x09,0xfa } };
+
+typedef struct {
+    IUnknown unk;
+    LONG refs;
+    int throw_on_qi_sp;
+} MockXhrSite;
+
+static HRESULT WINAPI mxs_qi(IUnknown *p, REFIID r, void **v)
+{
+    MockXhrSite *s = (MockXhrSite *)p;
+    if (!v) return E_POINTER;
+    if (s->throw_on_qi_sp && IsEqualIID(r, &kIID_IServiceProvider_t)) {
+        s->throw_on_qi_sp = 0;
+        RaiseException(CUSTOM_SEH_EXC, 0, 0, NULL);
+    }
+    if (IsEqualIID(r, &IID_IUnknown)) {
+        InterlockedIncrement(&s->refs);
+        *v = p;
+        return S_OK;
+    }
+    *v = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mxs_ar(IUnknown *p) { return (ULONG)InterlockedIncrement(&((MockXhrSite *)p)->refs); }
+static ULONG WINAPI mxs_rl(IUnknown *p) { return (ULONG)InterlockedDecrement(&((MockXhrSite *)p)->refs); }
+static IUnknownVtbl g_mxs_vtbl = { mxs_qi, mxs_ar, mxs_rl };
+
+typedef struct IObjectWithSite_t IObjectWithSite_t;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IObjectWithSite_t *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IObjectWithSite_t *);
+    ULONG   (WINAPI *Release)(IObjectWithSite_t *);
+    HRESULT (WINAPI *SetSite)(IObjectWithSite_t *, IUnknown *);
+    HRESULT (WINAPI *GetSite)(IObjectWithSite_t *, REFIID, void **);
+} IObjectWithSiteVtbl_t;
+struct IObjectWithSite_t { IObjectWithSiteVtbl_t *lpVtbl; };
+
+struct xhr_setsite_ctx { IObjectWithSite_t *ows; IUnknown *site; };
+static void xhr_setsite_tramp(void *arg)
+{
+    struct xhr_setsite_ctx *c = (struct xhr_setsite_ctx *)arg;
+    c->ows->lpVtbl->SetSite(c->ows, c->site);
+}
 
 typedef struct IServerXMLHTTPRequest2_t IServerXMLHTTPRequest2_t;
 typedef struct {
@@ -354,6 +399,40 @@ static void test_h13v7_msxml_http(void)
             if (cur == 1 || GetTickCount() - t0 > 1000) break;
             Sleep(5);
         }
+    }
+
+    /* 4. IObjectWithSite::SetSite -> GetSite -> SetSite(NULL) + SEH unwind in QueryInterface */
+    IObjectWithSite_t *ows = NULL;
+    hr = xhr->lpVtbl->QueryInterface(xhr, &kIID_IObjectWithSite_t, (void **)&ows);
+    CHECK(SUCCEEDED(hr) && ows != NULL, "H13V-7 QI IObjectWithSite hr=%#lx", (unsigned long)hr);
+    if (ows) {
+        MockXhrSite site1 = { { &g_mxs_vtbl }, 1, 0 };
+        hr = ows->lpVtbl->SetSite(ows, &site1.unk);
+        CHECK(hr == S_OK && site1.refs == 2, "H13V-7 SetSite(site1) hr=%#lx refs=%ld", (unsigned long)hr, (long)site1.refs);
+        IUnknown *got_site = NULL;
+        hr = ows->lpVtbl->GetSite(ows, &IID_IUnknown, (void **)&got_site);
+        CHECK(hr == S_OK && got_site == &site1.unk && site1.refs == 3,
+              "H13V-7 GetSite hr=%#lx refs=%ld", (unsigned long)hr, (long)site1.refs);
+        if (got_site) IUnknown_Release(got_site);
+        CHECK(site1.refs == 2, "H13V-7 site1 refs after GetSite release=%ld", (long)site1.refs);
+        hr = ows->lpVtbl->SetSite(ows, NULL);
+        CHECK(hr == S_OK && site1.refs == 1, "H13V-7 SetSite(NULL) hr=%#lx refs=%ld", (unsigned long)hr, (long)site1.refs);
+
+        /* SEH thrown inside site->QueryInterface(IID_IServiceProvider) during SetSite */
+        MockXhrSite site2 = { { &g_mxs_vtbl }, 1, 1 };
+        struct xhr_setsite_ctx sctx = { ows, &site2.unk };
+        struct seh_node sn_site = { 0, 0 };
+        int caught_s = seh_run(xhr_setsite_tramp, &sctx, &sn_site);
+        CHECK(caught_s == 1 && sn_site.code == CUSTOM_SEH_EXC,
+              "H13V-7 SetSite SEH caught=%d code=%#lx", caught_s, (unsigned long)sn_site.code);
+        CHECK(site2.refs == 2, "H13V-7 site2 refs after SetSite SEH=%ld (want 2)", (long)site2.refs);
+        got_site = NULL;
+        hr = ows->lpVtbl->GetSite(ows, &IID_IUnknown, (void **)&got_site);
+        CHECK(hr == S_OK && got_site == &site2.unk, "H13V-7 GetSite after SEH hr=%#lx", (unsigned long)hr);
+        if (got_site) IUnknown_Release(got_site);
+        hr = ows->lpVtbl->SetSite(ows, NULL);
+        CHECK(hr == S_OK && site2.refs == 1, "H13V-7 SetSite(NULL) after SEH hr=%#lx refs=%ld", (unsigned long)hr, (long)site2.refs);
+        ows->lpVtbl->Release(ows);
     }
 
     /* Final Release must reach 0 */
@@ -532,9 +611,224 @@ static void test_h13v9_mshtml_activex(void)
             }
             IHTMLDocument3_Release(doc3);
         }
-        IHTMLDocument2_Release(doc);
+    IHTMLDocument2_Release(doc);
     }
     CoRevokeClassObject(reg);
+}
+
+/* ================================================================== H13V-9b: mshtml_script.cpp */
+static const GUID kCLSID_H13V9_Script = { 0xA13011B3, 0x1440, 0x4E8A, { 0x92,0x15,0x3C,0x6F,0x4A,0x81,0xD2,0x9B } };
+static const GUID kIID_IActiveScript_t      = { 0xbb1a2ae1, 0xa4f9, 0x11cf, { 0x8f,0x20,0x00,0x80,0x5f,0x2c,0xd0,0x64 } };
+static const GUID kIID_IActiveScriptParse32 = { 0xbb1a2ae2, 0xa4f9, 0x11cf, { 0x8f,0x20,0x00,0x80,0x5f,0x2c,0xd0,0x64 } };
+static const GUID kIID_IActiveScriptParse64 = { 0xc7ef7658, 0xe1ee, 0x480e, { 0x97,0xea,0xd5,0x2c,0xb4,0xd7,0x6d,0x17 } };
+
+typedef struct {
+    IDispatchEx dex;
+    LONG refs;
+    int mode; /* 0=protect page RO, 1=raise SEH */
+    void *page_to_ro;
+} MockScrDisp;
+
+static HRESULT WINAPI msd_qi(IDispatchEx *p, REFIID r, void **v)
+{
+    MockScrDisp *d = (MockScrDisp *)p;
+    if (!v) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDispatch) || IsEqualIID(r, &IID_IDispatchEx)) {
+        InterlockedIncrement(&d->refs);
+        *v = d;
+        return S_OK;
+    }
+    *v = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI msd_ar(IDispatchEx *p) { return (ULONG)InterlockedIncrement(&((MockScrDisp *)p)->refs); }
+static ULONG WINAPI msd_rl(IDispatchEx *p) { return (ULONG)InterlockedDecrement(&((MockScrDisp *)p)->refs); }
+static HRESULT WINAPI msd_gtc(IDispatchEx *p, UINT *c) { (void)p; *c = 0; return S_OK; }
+static HRESULT WINAPI msd_gti(IDispatchEx *p, UINT i, LCID l, ITypeInfo **t) { (void)p;(void)i;(void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI msd_gid(IDispatchEx *p, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id) { (void)p;(void)r;(void)n;(void)c;(void)l;(void)id; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI msd_inv(IDispatchEx *p, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) { (void)p;(void)id;(void)r;(void)l;(void)f;(void)dp;(void)res;(void)ei;(void)ae; return DISP_E_MEMBERNOTFOUND; }
+static HRESULT WINAPI msd_getdispid(IDispatchEx *p, BSTR name, DWORD flags, DISPID *pid)
+{
+    MockScrDisp *d = (MockScrDisp *)p;
+    (void)name; (void)flags;
+    if (d->mode == 0) {
+        DWORD old = 0;
+        if (d->page_to_ro) VirtualProtect(d->page_to_ro, 4096, PAGE_READONLY, &old);
+        *pid = 88;
+        return S_OK;
+    }
+    if (d->mode == 1) {
+        RaiseException(CUSTOM_SEH_EXC, 0, 0, NULL);
+    }
+    return DISP_E_UNKNOWNNAME;
+}
+static HRESULT WINAPI msd_invex(IDispatchEx *p, DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, IServiceProvider *sp) { (void)p;(void)id;(void)l;(void)f;(void)dp;(void)res;(void)ei;(void)sp; return DISP_E_MEMBERNOTFOUND; }
+static HRESULT WINAPI msd_deln(IDispatchEx *p, BSTR n, DWORD f) { (void)p;(void)n;(void)f; return E_NOTIMPL; }
+static HRESULT WINAPI msd_delid(IDispatchEx *p, DISPID id) { (void)p;(void)id; return E_NOTIMPL; }
+static HRESULT WINAPI msd_gprop(IDispatchEx *p, DISPID id, DWORD g, DWORD *pf) { (void)p;(void)id;(void)g;(void)pf; return E_NOTIMPL; }
+static HRESULT WINAPI msd_gmname(IDispatchEx *p, DISPID id, BSTR *pn) { (void)p;(void)id; *pn = SysAllocString(L"scrProp"); return S_OK; }
+static HRESULT WINAPI msd_gnext(IDispatchEx *p, DWORD f, DISPID id, DISPID *pn) { (void)p;(void)f;(void)id;(void)pn; return S_FALSE; }
+static HRESULT WINAPI msd_gns(IDispatchEx *p, IUnknown **pp) { (void)p;(void)pp; return E_NOTIMPL; }
+static IDispatchExVtbl g_msd_vtbl = {
+    msd_qi, msd_ar, msd_rl, msd_gtc, msd_gti, msd_gid, msd_inv,
+    msd_getdispid, msd_invex, msd_deln, msd_delid, msd_gprop, msd_gmname, msd_gnext, msd_gns
+};
+
+typedef struct {
+    void *as_vtbl;
+    void *asp_vtbl;
+    LONG refs;
+    MockScrDisp disp;
+} MockScriptEng;
+
+static MockScriptEng g_seng;
+static HRESULT WINAPI mse_qi(void *p, REFIID r, void **v)
+{
+    MockScriptEng *e = &g_seng;
+    (void)p;
+    if (!v) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &kIID_IActiveScript_t)) {
+        InterlockedIncrement(&e->refs); *v = &e->as_vtbl; return S_OK;
+    }
+    if (IsEqualIID(r, &kIID_IActiveScriptParse32) || IsEqualIID(r, &kIID_IActiveScriptParse64)) {
+        InterlockedIncrement(&e->refs); *v = &e->asp_vtbl; return S_OK;
+    }
+    *v = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mse_ar(void *p) { (void)p; return (ULONG)InterlockedIncrement(&g_seng.refs); }
+static ULONG WINAPI mse_rl(void *p) { (void)p; return (ULONG)InterlockedDecrement(&g_seng.refs); }
+static HRESULT WINAPI mse_ok0(void *p) { (void)p; return S_OK; }
+static HRESULT WINAPI mse_ok1(void *p, void *a) { (void)p;(void)a; return S_OK; }
+static HRESULT WINAPI mse_ok2(void *p, void *a, void *b) { (void)p;(void)a;(void)b; return S_OK; }
+static HRESULT WINAPI mse_get_sd(void *p, LPCOLESTR item, IDispatch **pp)
+{
+    (void)p; (void)item;
+    InterlockedIncrement(&g_seng.disp.refs);
+    *pp = (IDispatch *)&g_seng.disp.dex;
+    return S_OK;
+}
+static HRESULT WINAPI mse_parse_text(void *p, LPCOLESTR a, LPCOLESTR b, IUnknown *c, LPCOLESTR d, DWORD_PTR e, ULONG f, DWORD g, VARIANT *h, EXCEPINFO *i)
+{ (void)p;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i; return S_OK; }
+
+static void *g_mse_as_vtbl[16] = {
+    (void *)mse_qi, (void *)mse_ar, (void *)mse_rl,
+    (void *)mse_ok1, /* SetScriptSite */
+    (void *)mse_ok2, /* GetScriptSite */
+    (void *)mse_ok1, /* SetScriptState */
+    (void *)mse_ok1, /* GetScriptState */
+    (void *)mse_ok0, /* Close */
+    (void *)mse_ok2, /* AddNamedItem */
+    (void *)mse_ok2, /* AddTypeLib */
+    (void *)mse_get_sd, /* GetScriptDispatch */
+    (void *)mse_ok1, (void *)mse_ok1, (void *)mse_ok1, (void *)mse_ok1, (void *)mse_ok1
+};
+static void *g_mse_asp_vtbl[8] = {
+    (void *)mse_qi, (void *)mse_ar, (void *)mse_rl,
+    (void *)mse_ok0, /* InitNew */
+    (void *)mse_ok1, /* AddScriptlet */
+    (void *)mse_parse_text, /* ParseScriptText */
+    (void *)mse_ok0, (void *)mse_ok0
+};
+
+typedef struct { IClassFactory cf; } ScrCF;
+static HRESULT WINAPI scrcf_ci(IClassFactory *p, IUnknown *outer, REFIID r, void **v)
+{ (void)p; if (outer) return CLASS_E_NOAGGREGATION; return mse_qi(&g_seng, r, v); }
+static IClassFactoryVtbl g_scrcf_vtbl = { ax9cf_qi, ax9cf_ar, ax9cf_rl, scrcf_ci, ax9cf_ls };
+
+static void test_h13v9_mshtml_script(void)
+{
+    memset(&g_seng, 0, sizeof(g_seng));
+    g_seng.as_vtbl = g_mse_as_vtbl;
+    g_seng.asp_vtbl = g_mse_asp_vtbl;
+    g_seng.refs = 1;
+    g_seng.disp.dex.lpVtbl = &g_msd_vtbl;
+    g_seng.disp.refs = 1;
+
+    /* Register custom ProgID under HKCU\Software\Classes so CLSIDFromProgID resolves it */
+    HKEY hk = NULL;
+    const WCHAR *prog_sub = L"Software\\Classes\\TitaniaH13V9Script\\CLSID";
+    const WCHAR *clsid_w = L"{A13011B3-1440-4E8A-9215-3C6F4A81D29B}";
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, prog_sub, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, NULL) == ERROR_SUCCESS) {
+        RegSetValueExW(hk, NULL, 0, REG_SZ, (const BYTE *)clsid_w, (DWORD)((wcslen(clsid_w) + 1) * sizeof(WCHAR)));
+        RegCloseKey(hk);
+    }
+
+    ScrCF cf = { { &g_scrcf_vtbl } };
+    DWORD reg = 0;
+    HRESULT hr = CoRegisterClassObject(&kCLSID_H13V9_Script, (IUnknown *)&cf.cf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &reg);
+    CHECK(SUCCEEDED(hr), "H13V-9b CoRegisterClassObject script hr=%#lx", (unsigned long)hr);
+    if (SUCCEEDED(hr)) {
+        IHTMLDocument2 *doc = NULL;
+        hr = CoCreateInstance(&kCLSID_HTMLDocument, NULL, CLSCTX_INPROC_SERVER, &IID_IHTMLDocument2, (void **)&doc);
+        if (SUCCEEDED(hr) && doc) {
+            IHTMLWindow2 *win = NULL;
+            hr = IHTMLDocument2_get_parentWindow(doc, &win);
+            CHECK(SUCCEEDED(hr) && win != NULL, "H13V-9b get_parentWindow hr=%#lx", (unsigned long)hr);
+            if (win) {
+                BSTR code = SysAllocString(L"x");
+                BSTR lang = SysAllocString(L"TitaniaH13V9Script");
+                VARIANT ret; VariantInit(&ret);
+                hr = IHTMLWindow2_execScript(win, code, lang, &ret);
+                VariantClear(&ret);
+                SysFreeString(code);
+                SysFreeString(lang);
+                CHECK(SUCCEEDED(hr), "H13V-9b execScript custom engine hr=%#lx", (unsigned long)hr);
+
+                IDispatchEx *wdex = NULL;
+                hr = IHTMLWindow2_QueryInterface(win, &IID_IDispatchEx, (void **)&wdex);
+                CHECK(SUCCEEDED(hr) && wdex != NULL, "H13V-9b win QI IDispatchEx hr=%#lx", (unsigned long)hr);
+                if (wdex) {
+                    /* Mode 0: guest GetDispID protects out_id PAGE_READONLY -> must NOT trigger tt_host_fault_fatal
+                     * (either returns E_POINTER off-lock or raises clean guest AV off-lock, never wedging mu_) */
+                    DISPID *out_page = (DISPID *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    CHECK(out_page != NULL, "H13V-9b alloc out_page");
+                    if (out_page) {
+                        LONG refs_ro = g_seng.disp.refs;
+                        g_seng.disp.mode = 0;
+                        g_seng.disp.page_to_ro = out_page;
+                        BSTR p1 = SysAllocString(L"scrPropRO");
+                        struct ax9_seh_ctx rctx = { wdex, p1, out_page };
+                        struct seh_node sn_ro = { 0, 0 };
+                        int caught_ro = seh_run(ax9_seh_tramp, &rctx, &sn_ro);
+                        CHECK(caught_ro == 0 || sn_ro.code == EXCEPTION_ACCESS_VIOLATION,
+                              "H13V-9b RO out_id after script GetDispID caught=%d code=%#lx", caught_ro, (unsigned long)sn_ro.code);
+                        CHECK(g_seng.disp.refs == refs_ro, "H13V-9b script disp refs after RO %ld -> %ld",
+                              (long)refs_ro, (long)g_seng.disp.refs);
+                        SysFreeString(p1);
+                        VirtualFree(out_page, 0, MEM_RELEASE);
+                    }
+                    /* Verify mu_ was NOT wedged: subsequent normal GetDispID succeeds */
+                    g_seng.disp.mode = 0;
+                    g_seng.disp.page_to_ro = NULL;
+                    DISPID ok_sid = -1;
+                    BSTR p_ok = SysAllocString(L"scrPropOK");
+                    hr = IDispatchEx_GetDispID(wdex, p_ok, 0, &ok_sid);
+                    CHECK(hr == S_OK && ok_sid != -1, "H13V-9b script GetDispID after RO hr=%#lx id=%ld",
+                          (unsigned long)hr, (long)ok_sid);
+                    SysFreeString(p_ok);
+
+                    /* Mode 1: SEH in script GetDispID -> CallRefs releases sd & sdx with zero ref leak */
+                    LONG refs_before = g_seng.disp.refs;
+                    g_seng.disp.mode = 1;
+                    g_seng.disp.page_to_ro = NULL;
+                    DISPID tmp_id = -1;
+                    BSTR p2 = SysAllocString(L"scrPropSEH");
+                    struct ax9_seh_ctx sctx = { wdex, p2, &tmp_id };
+                    struct seh_node sn = { 0, 0 };
+                    int caught = seh_run(ax9_seh_tramp, &sctx, &sn);
+                    CHECK(caught == 1 && sn.code == CUSTOM_SEH_EXC, "H13V-9b SEH in script GetDispID caught=%d", caught);
+                    CHECK(g_seng.disp.refs == refs_before, "H13V-9b script disp refs %ld -> %ld (want equal)",
+                          (long)refs_before, (long)g_seng.disp.refs);
+                    SysFreeString(p2);
+                    IDispatchEx_Release(wdex);
+                }
+                IHTMLWindow2_Release(win);
+            }
+            IHTMLDocument2_Release(doc);
+        }
+        CoRevokeClassObject(reg);
+    }
+    RegDeleteKeyW(HKEY_CURRENT_USER, prog_sub);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\TitaniaH13V9Script");
 }
 
 /* ================================================================== H13V-14: oledlg.cpp */
@@ -559,6 +853,7 @@ static void *g_mev_vtbl[6] = { (void *)mev_qi, (void *)mev_ar, (void *)mev_rl, (
 typedef struct {
     void *lpVtbl;
     MockEnumVerb *ev;
+    int fail_enum_verbs;
 } MockOleObj;
 
 static HRESULT WINAPI moo_qi(void *p, REFIID r, void **v) { (void)p;(void)r; if (v) *v = NULL; return E_NOINTERFACE; }
@@ -567,6 +862,10 @@ static ULONG WINAPI moo_rl(void *p) { (void)p; return 1; }
 static HRESULT WINAPI moo_enum_verbs(void *p, void **out)
 {
     MockOleObj *o = (MockOleObj *)p;
+    if (o->fail_enum_verbs) {
+        *out = o->ev; /* non-owned pointer left in *out on error */
+        return E_FAIL;
+    }
     InterlockedIncrement(&o->ev->refs);
     *out = o->ev;
     return S_OK;
@@ -619,12 +918,19 @@ static void test_h13v14_oledlg(void)
     g_moo_vtbl[12] = (void *)moo_enum_verbs;
     g_moo_vtbl[16] = (void *)moo_get_ut;
     MockEnumVerb ev = { g_mev_vtbl, 1, 1 };
-    MockOleObj obj = { g_moo_vtbl, &ev };
+    MockOleObj obj = { g_moo_vtbl, &ev, 0 };
     struct oledlg_ctx ctx = { pAdd, &obj, hm, &vm };
     struct seh_node sn = { 0, 0 };
     int caught = seh_run(oledlg_tramp, &ctx, &sn);
     CHECK(caught == 1 && sn.code == CUSTOM_SEH_EXC, "H13V-14 SEH in Next caught=%d code=%#lx", caught, (unsigned long)sn.code);
     CHECK(ev.refs == 1, "H13V-14 IEnumOLEVERB refs after SEH = %ld (want 1; >1 means leak)", (long)ev.refs);
+
+    /* 3. EnumVerbs returns E_FAIL while leaving non-owned pointer in *out: must NOT call Release */
+    ev.refs = 1;
+    ev.throw_next = 0;
+    obj.fail_enum_verbs = 1;
+    ok = pAdd(&obj, NULL, hm, 0, 100, 200, FALSE, 0, &vm);
+    CHECK(ok == FALSE && ev.refs == 1, "H13V-14 failed EnumVerbs must not Release *out (ok=%d refs=%ld)", ok, (long)ev.refs);
 
     DestroyMenu(hm);
 }
@@ -1077,7 +1383,7 @@ int main(int argc, char **argv)
 
     if (!only || !strcmp(only, "h13v4"))  test_h13v4_shreg();
     if (!only || !strcmp(only, "h13v7"))  test_h13v7_msxml_http();
-    if (!only || !strcmp(only, "h13v9"))  test_h13v9_mshtml_activex();
+    if (!only || !strcmp(only, "h13v9"))  { test_h13v9_mshtml_activex(); test_h13v9_mshtml_script(); }
     if (!only || !strcmp(only, "h13v14")) test_h13v14_oledlg();
     if (!only || !strcmp(only, "h13v16")) test_h13v16_pathcch();
     if (!only || !strcmp(only, "h13v18")) test_h13v18_oledrag();
