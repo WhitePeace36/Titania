@@ -13369,3 +13369,7 @@ src/audio.cpp                        ^test_h13_w2a_audio_1440\b
 src/mmdevapi.cpp                     ^test_h13_w2a_audio_1440\b
 src/avrt.cpp                         ^test_h13_w2a_audio_1440\b
 tests/test_h13_w2a_audio_1440.c      ^test_h13_w2a_audio_1440\b
+# test_h13_w3a_tp_fiber_1440: Hunt-13 Wave 3A (H13C-1, H13C-2)
+src/threadpool.cpp                   ^test_h13_w3a_tp_fiber_1440\b
+src/fiber.cpp                        ^test_h13_w3a_tp_fiber_1440\b
+tests/test_h13_w3a_tp_fiber_1440.c   ^test_h13_w3a_tp_fiber_1440\b

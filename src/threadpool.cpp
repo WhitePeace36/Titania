@@ -18,6 +18,7 @@
 #include "util/random.h"
 #include "util/rwlock.h"
 #include "util/stack_sizes.h"
+#include "util/unwind_undo.h"
 #include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/sysinfo.h>
@@ -152,6 +153,12 @@ bool tp_valid(const void *p, uint8_t kind)
 }
 
 struct disassoc_frame { struct cleanup_group *g; disassoc_frame *prev; };
+struct fin_unwind {
+    disassoc_frame df{ nullptr, nullptr };
+    struct item_owner *owner = nullptr;
+    struct cleanup_group *disassoc_group = nullptr;
+    struct tp_pool *long_pool = nullptr;
+};
 static thread_local disassoc_frame *tp_disassoc_head = nullptr;
 static int self_disassoc_count(const struct cleanup_group *g)
 {
@@ -169,6 +176,7 @@ struct instance {
     struct tp_pool *pool = nullptr;       /* the pool running it (CallbackMayRunLong) */
     struct cleanup_group *disassoc_group = nullptr;
     disassoc_frame *disassoc_node = nullptr;
+    fin_unwind *fin_guard = nullptr;
     void *finalization_cb = nullptr;
     void *finalization_ctx = nullptr;
     bool disassociated = false;
@@ -504,7 +512,68 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
             /* WaitForThreadpoolWorkCallbacks returns before it (sweep440 dll.finalization_only, *.program_keeps_the_DLL); the close of a
              * cleanup group still waits for it, as for a callback that let go of its object */
             if (!in.disassociated && o->kind == 'W') tt_DisassociateCurrentThreadFromCallback(&in);
-            ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);
+            tt::UnwindUndo dll_undo(nullptr, [](void *ptr) { if (ptr) race_free((HMODULE)ptr); }, /*at_end=*/false);
+            tt::UnwindUndo wait_undo(nullptr, [](void *ptr) {
+                auto *s = (fin_unwind *)ptr;
+                if (!s) return;
+                if (s->disassoc_group) group_disassoc_done(s->disassoc_group);
+                if (s->owner) owner_done(s->owner, DONE_RUNNING);
+                if (s->long_pool) {
+                    pthread_mutex_lock(&s->long_pool->lock);
+                    s->long_pool->long_running--;
+                    pthread_mutex_unlock(&s->long_pool->lock);
+                }
+                delete s;
+            }, /*at_end=*/true);
+            tt::UnwindUndo tls_undo(nullptr, [](void *ptr) {
+                auto *s = (fin_unwind *)ptr;
+                if (!s) return;
+                if (s->df.g) {
+                    for (disassoc_frame **pp = &tp_disassoc_head; *pp; pp = &(*pp)->prev)
+                        if (*pp == &s->df) { *pp = s->df.prev; break; }
+                    s->df.g = nullptr;
+                }
+                tp_let_go = false;
+            }, /*at_end=*/false);
+            fin_unwind *fs = new (std::nothrow) fin_unwind{};
+            tt_nosuspend_enter();
+            if (fs) {
+                if (df.g) {
+                    fs->df = df;
+                    for (disassoc_frame **pp = &tp_disassoc_head; *pp; pp = &(*pp)->prev)
+                        if (*pp == &df) { *pp = &fs->df; break; }
+                    df.g = nullptr;
+                }
+                fs->owner = in.disassociated ? nullptr : o;
+                fs->disassoc_group = in.disassoc_group;
+                fs->long_pool = in.may_run_long ? p : nullptr;
+                in.disassoc_node = &fs->df;
+                in.fin_guard = fs;
+                wait_undo.held(fs);
+                tls_undo.held(fs);
+            }
+            if (last) dll_undo.held(last);
+            tt_nosuspend_leave();
+            {
+                tt::AppCall ac;
+                ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);
+            }
+            tls_undo.back();
+            tt_nosuspend_enter();
+            tls_undo.end();
+            wait_undo.end();
+            dll_undo.end();
+            if (fs) {
+                in.fin_guard = nullptr;
+                if (fs->df.g) {
+                    df = fs->df;
+                    for (disassoc_frame **pp = &tp_disassoc_head; *pp; pp = &(*pp)->prev)
+                        if (*pp == &fs->df) { *pp = &df; break; }
+                }
+                in.disassoc_node = &df;
+                delete fs;
+            }
+            tt_nosuspend_leave();
             in.finalization_cb = nullptr;
         }
     }
@@ -524,7 +593,23 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
         in.owner = nullptr;   /* (it may be freed) */
         if (last) {
             race_free(last);
-            if (in.finalization_cb) ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);   /* as recorded: after DllMain */
+            if (in.finalization_cb) {
+                tt::UnwindUndo long_undo(in.may_run_long ? p : nullptr, [](void *ptr) {
+                    if (!ptr) return;
+                    auto *pool = (tp_pool *)ptr;
+                    pthread_mutex_lock(&pool->lock);
+                    pool->long_running--;
+                    pthread_mutex_unlock(&pool->lock);
+                }, /*at_end=*/true);
+                {
+                    tt::AppCall ac;
+                    ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);   /* as recorded: after DllMain */
+                }
+                long_undo.back();
+                tt_nosuspend_enter();
+                long_undo.end();
+                tt_nosuspend_leave();
+            }
         }
     }
     return in.may_run_long;
@@ -1802,6 +1887,7 @@ static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
     tp_pool *p = in->pool;
     pthread_mutex_lock(&p->lock);
     p->long_running++;   /* until it returns (worker_main): later submits start workers past it */
+    if (in->fin_guard) in->fin_guard->long_pool = p;
     bool ok = (DWORD)p->workers < p->max || (p->idle && (DWORD)p->workers == p->max);   /* workers above it are leaving */
     int spawn = !p->idle && !p->jobs.empty() ? reserve_workers_locked(p, 1) : 0;
     pthread_mutex_unlock(&p->lock);
@@ -1812,6 +1898,7 @@ namespace {
 WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
 {
     if (!in || in->disassociated || !in->owner) return;
+    tt_nosuspend_enter();
     in->disassociated = true;
     item_owner *o = in->owner;
     in->owner = nullptr;
@@ -1825,13 +1912,16 @@ WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
         g->active_disassoc++;
         pthread_mutex_unlock(&g->lock);
         in->disassoc_group = g;
+        if (in->fin_guard) in->fin_guard->disassoc_group = g;
         if (in->disassoc_node) {
             in->disassoc_node->g = g;
             in->disassoc_node->prev = tp_disassoc_head;
             tp_disassoc_head = in->disassoc_node;
         }
     }
+    if (in->fin_guard) in->fin_guard->owner = nullptr;
     owner_done(o, DONE_RUNNING);
+    tt_nosuspend_leave();
 }
 } // namespace
 
@@ -2484,24 +2574,45 @@ static int group_claim(item_owner *o)
     pthread_mutex_unlock(&o->lock);
     return r;
 }
+/* Non-blocking release of a claimed member on unwind/thread-end (safe in at_end=true). */
+static void release_claimed_async(item_owner *o, int claim)
+{
+    if (claim != CLAIM_WAIT) {
+        close_async(o);
+        return;
+    }
+    pthread_mutex_lock(&o->lock);
+    bool last = --o->idle_waiters == 0;
+    uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
+    if (last) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+    bool idle = !st_outstanding(prev);
+    pthread_mutex_unlock(&o->lock);
+    if (last && idle) o->destroy(o);
+}
 /* waits for the callbacks and closes; the last registered waiter frees the object.
  * Returns true if this call closed the object (false if the callback already closed it while waiting). */
-static bool close_claimed(item_owner *o, int claim)
+static bool close_claimed(item_owner *o, int claim, size_t *done_idx = nullptr)
 {
     if (claim != CLAIM_WAIT) {
         bool first = false;
         bool ran = o->kind == 'P' && __atomic_load_n(&o->simple_ran, __ATOMIC_ACQUIRE);
+        tt_nosuspend_enter();
         close_async(o, nullptr, &first);
+        if (done_idx) ++*done_idx;
+        tt_nosuspend_leave();
         return first && !ran;
     }
     pthread_mutex_lock(&o->lock);
     const bool idle = wait_idle_locked(o);
+    tt_nosuspend_enter();
     bool last = --o->idle_waiters == 0;
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
     if (last) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
     bool ran = o->kind == 'P' && __atomic_load_n(&o->simple_ran, __ATOMIC_ACQUIRE);
+    if (done_idx) ++*done_idx;
     pthread_mutex_unlock(&o->lock);
     if (last && idle) o->destroy(o);
+    tt_nosuspend_leave();
     return !(prev & ST_CLOSED) && !ran;
 }
 static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
@@ -2533,10 +2644,27 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
 {
     if (!tp_pin_group(g)) return;
     struct batch_item { item_owner *o; int claim; void *cancel_cb; void *obj_ctx; };
-    std::vector<batch_item> batch;
+    struct batch_state {
+        cleanup_group *g;
+        std::vector<batch_item> items;
+        size_t next = 0;
+    };
+    batch_state *bs = new (std::nothrow) batch_state{ g, {}, 0 };
+    if (!bs) { group_unref(g); return; }
+    tt::UnwindUndo group_undo(bs, [](void *p) {
+        auto *s = (batch_state *)p;
+        for (size_t i = s->next; i < s->items.size(); i++)
+            release_claimed_async(s->items[i].o, s->items[i].claim);
+        cleanup_group *grp = s->g;
+        delete s;
+        group_unref(grp);
+    }, /*at_end=*/true);
     unsigned retry_spins = 0;
     for (;;) {
-        batch.clear();
+        tt_nosuspend_enter();
+        bs->items.clear();
+        bs->next = 0;
+        tt_nosuspend_leave();
         bool retry = false;
         pthread_mutex_lock(&g->lock);
         while (g->members_head) {
@@ -2545,16 +2673,16 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
             if (claim == CLAIM_RETRY) { retry = true; break; }
             group_list_unlink(g, o);
             o->group = nullptr;
-            batch.push_back({ o, claim, o->cancel_cb, o->ctx });
+            bs->items.push_back({ o, claim, o->cancel_cb, o->ctx });
         }
         pthread_mutex_unlock(&g->lock);
-        if (batch.empty()) {
+        if (bs->items.empty()) {
             if (retry) { tp_spin_backoff(retry_spins); continue; }
             break;
         }
         retry_spins = 0;
         /* Pass 1: when cancelling, drop & cancel ALL queued members before waiting on any running one */
-        for (const batch_item &bi : batch) {
+        for (const batch_item &bi : bs->items) {
             item_owner *o = bi.o;
             switch (o->kind) {
             case 'W': case 'P':
@@ -2579,17 +2707,25 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
             }
         }
         /* Pass 2: wait for running callbacks, close/reap each member, invoke cancel callbacks */
-        for (const batch_item &bi : batch) {
-            bool closed_by_group = close_claimed(bi.o, bi.claim);
-            if (bi.cancel_cb && closed_by_group)   /* also without cancel (sweep212 tpgroup.*; bug: the contexts leaked) */
+        while (bs->next < bs->items.size()) {
+            const batch_item bi = bs->items[bs->next];
+            bool closed_by_group = close_claimed(bi.o, bi.claim, &bs->next);
+            if (bi.cancel_cb && closed_by_group) {   /* also without cancel (sweep212 tpgroup.*; bug: the contexts leaked) */
+                tt::AppCall ac;
                 ((void (WINAPI *)(void *, void *))bi.cancel_cb)(bi.obj_ctx, ctx);
+            }
         }
         if (retry) tp_spin_backoff(retry_spins);
     }
+    group_undo.back();
     pthread_mutex_lock(&g->lock);
     while (g->active_disassoc > self_disassoc_count(g)) pthread_cond_wait(&g->disassoc_cv, &g->lock);
     pthread_mutex_unlock(&g->lock);
+    tt_nosuspend_enter();
+    group_undo.end();
+    delete bs;
     group_unref(g);
+    tt_nosuspend_leave();
 }
 static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g)
 {
