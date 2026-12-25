@@ -2259,8 +2259,7 @@ public:
         char *unix_p = tt_win_to_unix(u8.c_str());
         if (!unix_p) return hr_from_win32(3u /* ERROR_PATH_NOT_FOUND */);
 
-        struct stat st = {};
-        int fd = tt_open_regular_ro(unix_p, &st);
+        int fd = tt_open_regular_ro(unix_p);
         if (fd < 0) {
             int e = errno;
             DWORD win_err = (e == EISDIR) ? 5u /* ERROR_ACCESS_DENIED */ : tt_errno_to_win(e);

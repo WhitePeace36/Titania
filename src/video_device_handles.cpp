@@ -95,6 +95,7 @@ HRESULT VideoDeviceHandles::device(HANDLE h, tt::IUnknown **dev)
 {
     *dev = nullptr;
     DevBox *b = nullptr;
+    tt::UnwindUndo pin_u(nullptr, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); }, true);
     {
         tt::ScopedLock l(lock_);
         if (!device_) return E_NOT_INITIALIZED;
@@ -104,12 +105,13 @@ HRESULT VideoDeviceHandles::device(HANDLE h, tt::IUnknown **dev)
         if (!(s->flags & H_OPEN)) return E_HANDLE_INVALID;
         b = device_;
         b->pin();
+        pin_u.held(b);
     }
     if (!tt_probe_com_slots(b->p, { 1 }, false)) {
+        pin_u.end();
         unpin_dev(b);
         return E_FAIL;
     }
-    tt::UnwindUndo pin_u(b, [](void *p) { unpin_dev(static_cast<DevBox *>(p)); }, true);
     { tt::AppCall app; b->p->AddRef(); }
     pin_u.end();
     *dev = b->p;
@@ -130,6 +132,8 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
     };
     auto rollback = [](void *arg) {
         auto *u = static_cast<LockUndo *>(arg);
+        if (!u) return;
+        if (!u->b) { delete u; return; }
         tt::IUnknown *drop_state = nullptr;
         {
             tt::ScopedLock l(u->self->lock_);
@@ -153,7 +157,7 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
     LockUndo *u = new (std::nothrow) LockUndo{ this, h, nullptr, nullptr, 0, 0, false };
     if (!u) return E_OUTOFMEMORY;
     DWORD tid = current_tid();
-    tt::UnwindUndo undo(nullptr, rollback, true);
+    tt::UnwindUndo undo(u, rollback, true);
     HRESULT early = S_OK;
     {
         tt::ScopedLock l(lock_);
@@ -188,12 +192,11 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
                         u->newly_locked = true;
                     }
                     if (state) { u->saved_state = s->state; s->state = nullptr; }
-                    undo.held(u);
                 }
             }
         }
     }
-    if (early < 0) { delete u; return early; }
+    if (early < 0) { undo.end(); delete u; return early; }
     /* QueryInterface runs off-lock on the pinned DevBox; roll back lock state on failure or unwind */
     if (!tt_probe_com_slots(u->b->p, { 0 }, false)) {
         undo.end();

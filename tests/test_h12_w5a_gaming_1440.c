@@ -325,6 +325,23 @@ static void d3d9_lock_call(void *p)
     c->hr = c->mgr->lpVtbl->LockDevice(c->mgr, c->h, &c->out, FALSE);
 }
 
+typedef struct {
+    IMFDXGIDeviceManager_Mini *mgr;
+    HANDLE h;
+    HANDLE started;
+} MfBlockWaitCtx;
+
+static DWORD WINAPI mf_blocking_waiter(LPVOID p)
+{
+    MfBlockWaitCtx *c = (MfBlockWaitCtx *)p;
+    void *out = NULL;
+    SetEvent(c->started);
+    c->mgr->lpVtbl->LockDevice(c->mgr, c->h, &IID_ID3D11Device_, &out, TRUE);
+    if (out) ((IUnknown *)out)->lpVtbl->Release((IUnknown *)out);
+    c->mgr->lpVtbl->UnlockDevice(c->mgr, c->h, FALSE);
+    return 0;
+}
+
 static void test_h12t3_video_device_handles(void)
 {
     g_vdev_vtbl[0] = (void *)vdev_qi;
@@ -379,6 +396,30 @@ static void test_h12t3_video_device_handles(void)
             hr = mgr->lpVtbl->GetVideoService(mgr, h, &IID_ID3D11Device_, &bad_out);
             CHECK(FAILED(hr), "H12T-3: MF GetVideoService bad vtable expected failure got 0x%08lx", (unsigned long)hr);
             dev.vtbl = g_vdev_vtbl;
+
+            /* 3b. TerminateThread on waiter blocked in LockDevice(block=TRUE) must not crash (rollback(nullptr)) */
+            void *held_dev = NULL;
+            CHECK(mgr->lpVtbl->LockDevice(mgr, h, &IID_ID3D11Device_, &held_dev, FALSE) == S_OK && held_dev == &dev,
+                  "H12T-3: MF lock before blocked waiter");
+            HANDLE ev_started = CreateEventW(NULL, TRUE, FALSE, NULL);
+            MfBlockWaitCtx bw = { mgr, h, ev_started };
+            HANDLE wt = CreateThread(NULL, 0, mf_blocking_waiter, &bw, 0, NULL);
+            CHECK(ev_started && wt, "H12T-3: create blocked waiter");
+            if (ev_started && wt) {
+                CHECK(WaitForSingleObject(ev_started, 1000) == WAIT_OBJECT_0, "H12T-3: waiter started");
+                Sleep(20);
+                CHECK(TerminateThread(wt, 1) != 0, "H12T-3: TerminateThread blocked waiter");
+                CHECK(WaitForSingleObject(wt, 1500) == WAIT_OBJECT_0, "H12T-3: waiter terminated");
+                CloseHandle(wt);
+            }
+            if (ev_started) CloseHandle(ev_started);
+            if (held_dev) ((IUnknown *)held_dev)->lpVtbl->Release((IUnknown *)held_dev);
+            CHECK(mgr->lpVtbl->UnlockDevice(mgr, h, FALSE) == S_OK, "H12T-3: unlock after waiter terminated");
+            /* Verify another thread can still lock & unlock cleanly */
+            MfLockCall tc2 = { mgr, h, &IID_ID3D11Device_, E_FAIL, NULL };
+            HANDLE th2 = CreateThread(NULL, 0, mf_other_thread_lock, &tc2, 0, NULL);
+            if (th2) { WaitForSingleObject(th2, 2000); CloseHandle(th2); }
+            CHECK(tc2.hr == S_OK, "H12T-3: relock after TerminateThread waiter hr=0x%08lx", (unsigned long)tc2.hr);
 
             /* 4. After closing handle and releasing manager, dev.refs must return to 1 (our local ref) */
             CHECK(mgr->lpVtbl->CloseDeviceHandle(mgr, h) == S_OK, "H12T-3: MF CloseDeviceHandle");
@@ -512,19 +553,27 @@ struct IFacMgr2_Mini { const IFacMgr2_MiniVtbl *lpVtbl; };
 typedef struct {
     void *vtbl;
     volatile LONG refs;
+    int no_gc_iface;
+    int throw_addref;
 } MockWgiGc;
 
 static HRESULT WINAPI wgi_gc_qi(IUnknown *t, REFIID iid, void **out)
 {
-    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IGameController_)) {
-        InterlockedIncrement(&((MockWgiGc *)t)->refs);
+    MockWgiGc *g = (MockWgiGc *)t;
+    if (IsEqualGUID(iid, &IID_IUnknown) || (!g->no_gc_iface && IsEqualGUID(iid, &IID_IGameController_))) {
+        InterlockedIncrement(&g->refs);
         *out = t;
         return S_OK;
     }
     *out = NULL;
     return E_NOINTERFACE;
 }
-static ULONG WINAPI wgi_gc_ar(IUnknown *t) { return (ULONG)InterlockedIncrement(&((MockWgiGc *)t)->refs); }
+static ULONG WINAPI wgi_gc_ar(IUnknown *t)
+{
+    MockWgiGc *g = (MockWgiGc *)t;
+    if (g->throw_addref) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&g->refs);
+}
 static ULONG WINAPI wgi_gc_rel(IUnknown *t) { return (ULONG)InterlockedDecrement(&((MockWgiGc *)t)->refs); }
 static HRESULT WINAPI wgi_noop(IUnknown *t) { (void)t; return E_NOTIMPL; }
 static void *g_wgi_gc_vtbl[16] = {
@@ -539,13 +588,16 @@ typedef struct {
     volatile LONG added_calls;
     int throw_on_create;
     int throw_on_added;
+    int throw_on_qi;
     MockWgiGc *gc;
 } MockCustomFac;
 
 static HRESULT WINAPI cfac_qi(IUnknown *t, REFIID iid, void **out)
 {
+    MockCustomFac *f = (MockCustomFac *)t;
+    if (f->throw_on_qi) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
     if (IsEqualGUID(iid, &IID_IUnknown)) {
-        InterlockedIncrement(&((MockCustomFac *)t)->refs);
+        InterlockedIncrement(&f->refs);
         *out = t;
         return S_OK;
     }
@@ -591,6 +643,20 @@ static void wgi_reg_call(void *p)
     WgiRegCall *c = (WgiRegCall *)p;
     if (c->is_xusb) c->hr = c->fm->lpVtbl->RegisterXusb(c->fm, c->fac, 1 /* Gamepad */, 1 /* Gamepad */);
     else c->hr = c->fm->lpVtbl->RegisterHwid(c->fm, c->fac, 0x045E, 0x028E);
+}
+
+typedef struct {
+    IFacMgr2_Mini *fm2;
+    void *fac;
+    void *gc;
+    void *out;
+    HRESULT hr;
+} WgiTryGetCall;
+
+static void wgi_try_get_call(void *p)
+{
+    WgiTryGetCall *c = (WgiTryGetCall *)p;
+    c->hr = c->fm2->lpVtbl->TryGetFactoryController(c->fm2, c->fac, c->gc, &c->out);
 }
 
 static void test_h12t4_wgi(void)
@@ -646,8 +712,8 @@ static void test_h12t4_wgi(void)
     CHECK(raw_ctl != NULL, "H12T-4: synthetic pad did not appear in RawGameController list");
     if (raw_ctl) {
         /* 3. CreateGameController raises SEH -> custom_creating MUST be cleaned up so same factory can attach via XUSB! */
-        static MockWgiGc gc1 = { g_wgi_gc_vtbl, 1 };
-        static MockCustomFac fac1 = { g_cfac_vtbl, 1, 0, 0, 1, 0, &gc1 };
+        static MockWgiGc gc1 = { g_wgi_gc_vtbl, 1, 0, 0 };
+        static MockCustomFac fac1 = { g_cfac_vtbl, 1, 0, 0, 1, 0, 0, &gc1 };
 
         WgiRegCall rc = { fm, &fac1, 0, S_OK };
         struct seh_node sn = { 0, 0 };
@@ -668,13 +734,41 @@ static void test_h12t4_wgi(void)
         if (got_gc) ((IUnknown *)got_gc)->lpVtbl->Release((IUnknown *)got_gc);
 
         /* 4. OnGameControllerAdded raises SEH -> must unwind cleanly and still mark added_sent */
-        static MockWgiGc gc2 = { g_wgi_gc_vtbl, 1 };
-        static MockCustomFac fac2 = { g_cfac_vtbl, 1, 0, 0, 0, 1, &gc2 };
+        static MockWgiGc gc2 = { g_wgi_gc_vtbl, 1, 0, 0 };
+        static MockCustomFac fac2 = { g_cfac_vtbl, 1, 0, 0, 0, 1, 0, &gc2 };
         WgiRegCall rc2 = { fm, &fac2, 0, S_OK };
         struct seh_node sn2 = { 0, 0 };
         caught = seh_call(wgi_reg_call, &rc2, &sn2);
         CHECK(caught == 1 && sn2.code == TEST_SEH_CODE && fac2.added_calls == 1,
               "H12T-4: OnGameControllerAdded SEH unwind caught=%d added=%ld", caught, (long)fac2.added_calls);
+
+        /* 5. TryGetFactoryControllerFromGameController with factory->QI(IID_IUnknown) raising SEH */
+        static MockCustomFac fac_qi_throw = { g_cfac_vtbl, 1, 0, 0, 0, 0, 1, NULL };
+        WgiTryGetCall tgc = { fm2, &fac_qi_throw, raw_ctl, NULL, S_OK };
+        struct seh_node sn3 = { 0, 0 };
+        caught = seh_call(wgi_try_get_call, &tgc, &sn3);
+        CHECK(caught == 1 && sn3.code == TEST_SEH_CODE,
+              "H12T-4: TryGetFactoryController factory QI SEH unwind caught=%d", caught);
+
+        /* 6. CustomControllerWrap fallback when raw_obj->AddRef() raises SEH -> clean unwind + subsequent attach */
+        static MockWgiGc gc3 = { g_wgi_gc_vtbl, 1, 1 /* no IGameController */, 1 /* throw AddRef */ };
+        static MockCustomFac fac3 = { g_cfac_vtbl, 1, 0, 0, 0, 0, 0, &gc3 };
+        WgiRegCall rc3 = { fm, &fac3, 0, S_OK };
+        struct seh_node sn4 = { 0, 0 };
+        caught = seh_call(wgi_reg_call, &rc3, &sn4);
+        CHECK(caught == 1 && sn4.code == TEST_SEH_CODE && fac3.create_calls == 1,
+              "H12T-4: CustomControllerWrap raw_obj->AddRef SEH unwind caught=%d create=%ld", caught, (long)fac3.create_calls);
+        CHECK(gc3.refs == 1, "H12T-4: CustomControllerWrap unwind leaked raw_obj ref (refs=%ld)", (long)gc3.refs);
+
+        gc3.throw_addref = 0;
+        hr = fm->lpVtbl->RegisterXusb(fm, &fac3, 1 /* Gamepad */, 1 /* Gamepad */);
+        CHECK(hr == S_OK && fac3.create_calls == 2 && fac3.added_calls == 1,
+              "H12T-4: retry after CustomControllerWrap unwind hr=0x%08lx create=%ld added=%ld",
+              (unsigned long)hr, (long)fac3.create_calls, (long)fac3.added_calls);
+        void *got_wrap = NULL;
+        hr = fm2->lpVtbl->TryGetFactoryController(fm2, &fac3, raw_ctl, &got_wrap);
+        CHECK(hr == S_OK && got_wrap != NULL, "H12T-4: TryGetFactoryController wrapped hr=0x%08lx got=%p", (unsigned long)hr, got_wrap);
+        if (got_wrap) ((IUnknown *)got_wrap)->lpVtbl->Release((IUnknown *)got_wrap);
 
         raw_ctl->lpVtbl->Release(raw_ctl);
     }
