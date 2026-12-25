@@ -1211,12 +1211,14 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     const GUID g = *piid;
-    if (g == IID_IUnknown) { mgr_addref(m); *out = m; return S_OK; }
+    if (g == IID_IUnknown) { *out = m; mgr_addref(m); return S_OK; }
     if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE)) return CO_E_OBJNOTCONNECTED_;
+    void *hit = nullptr;
     {
         tt::ScopedLock l(m->lock);
-        for (ProxyItf *p : m->itfs) if (p->iid == g) { mgr_addref(m); *out = p->ndr_itf ? p->ndr_itf : (void *)p; return S_OK; }
+        for (ProxyItf *p : m->itfs) if (p->iid == g) { hit = p->ndr_itf ? p->ndr_itf : (void *)p; break; }
     }
+    if (hit) { *out = hit; mgr_addref(m); return S_OK; }
     const Iface *d = lookup(g);
     if (d && d->ps) return ndr_proxy(m, d, g, out);
     if (!d || !d->proxyable) return E_NOINTERFACE;   /* i386: a method's argument size is unknown */
@@ -1224,17 +1226,19 @@ HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
     Hdr h; Rd r;
     HRESULT hr = rpc(m->pid, w, M_QI, m->oid, g, 0, 0, &h, &r, nullptr);
     if (hr < 0) return hr == RPC_S_SERVER_UNAVAILABLE_ ? hr : hr;
-    tt::ScopedLock l(m->lock);
     ProxyItf *p = nullptr;
-    for (ProxyItf *x : m->itfs) if (x->iid == g) p = x;
-    if (!p) {
-        p = new ProxyItf{ vtbl_for(d), m, d, g };
-        m->itfs.push_back(p);
-        tt::ScopedLock pl(proxy_ptr_lock);
-        live_proxy_ptrs[p] = m;
+    {
+        tt::ScopedLock l(m->lock);
+        for (ProxyItf *x : m->itfs) if (x->iid == g) p = x;
+        if (!p) {
+            p = new ProxyItf{ vtbl_for(d), m, d, g };
+            m->itfs.push_back(p);
+            tt::ScopedLock pl(proxy_ptr_lock);
+            live_proxy_ptrs[p] = m;
+        }
     }
-    mgr_addref(m);
     *out = p;
+    mgr_addref(m);
     return S_OK;
 }
 }
@@ -1475,7 +1479,7 @@ void exec_call(void *arg)
         struct OrpcInvokeArg { void *fn; uint8_t *frame; size_t nslots; HRESULT ret; };
         OrpcInvokeArg oia = { f, frame, TT_64 ? fsize / 8 : m.stack / 4, S_OK };
         DWORD code = 0;
-        bool ok = tt_seh_guard([](void *arg) { OrpcInvokeArg *a = (OrpcInvokeArg *)arg; a->ret = (HRESULT)tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &oia, tt_com_seh_filter, nullptr, &code);
+        bool ok = tt_seh_guard([](void *arg) { OrpcInvokeArg *a = (OrpcInvokeArg *)arg; tt::AppCall app; a->ret = (HRESULT)tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &oia, tt_com_seh_filter, nullptr, &code);
         tt::IUnknown *call_ei = tt_com_ei_take();
         tt_com_ei_set(saved_ei);
         if (saved_ei) safe_release(saved_ei);
@@ -1667,18 +1671,30 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
     { tt::AppCall app; hr = ((create_proxy_t)(*(void ***)d->ps)[3])(d->ps, (tt::IUnknown *)m, iid, &buf, &itf); }
     if (hr < 0 || !buf || !itf) { if (buf) { tt::AppCall app; buf->Release(); } return hr < 0 ? hr : E_NOINTERFACE; }
     mgr_release(m);   /* the proxy's reference on its outer unknown: the manager owns the proxy (no cycle) */
-    ClientChannel *ch = new ClientChannel;
+    ClientChannel *ch = new (std::nothrow) ClientChannel;
+    if (!ch) { { tt::AppCall app; buf->Release(); } return E_OUTOFMEMORY; }
     ch->pid = m->pid; ch->oid = m->oid; ch->iid = iid;
     if (__atomic_load_n(&m->disconnected, __ATOMIC_ACQUIRE)) ch->disconnected = true;
+    tt::UnwindUndo ch_undo(ch, [](void *p) { static_cast<ClientChannel *>(p)->Release(); });
+    tt::UnwindUndo buf_undo(buf, [](void *p) {
+        auto *u = static_cast<tt::IUnknown *>(p);
+        safe_disconnect(u);
+        safe_release(u);
+    });
     { tt::AppCall app; hr = ((HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *))(*(void ***)buf)[3])(buf, ch); }   /* IRpcProxyBuffer::Connect */
-    if (hr < 0) { ch->Release(); { tt::AppCall app; buf->Release(); } return hr; }
+    if (hr < 0) {
+        buf_undo.end();
+        { tt::AppCall app; buf->Release(); }
+        ch_undo.end();
+        ch->Release();
+        return hr;
+    }
     void *existing_itf = nullptr;
     {
         tt::ScopedLock l(m->lock);
         for (ProxyItf *x : m->itfs)
             if (x->iid == iid) {   /* another thread made it meanwhile */
-                mgr_addref(m);
-                existing_itf = x->ndr_itf;
+                existing_itf = x->ndr_itf ? x->ndr_itf : (void *)x;
                 break;
             }
         if (!existing_itf) {
@@ -1690,14 +1706,26 @@ HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out)
                 tt::ScopedLock pl(proxy_ptr_lock);
                 live_proxy_ptrs[itf] = m;
             }
-            mgr_addref(m);
-            *out = itf;
-            return S_OK;
+            buf_undo.end();
+            ch_undo.end();
         }
     }
+    if (!existing_itf) {
+        *out = itf;
+        mgr_addref(m);
+        return S_OK;
+    }
+    buf_undo.end();
+    {
+        tt::UnwindUndo rel_undo(buf, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
+        { tt::AppCall app; ((void (WINAPI *)(tt::IUnknown *))(*(void ***)buf)[4])(buf); }
+        rel_undo.end();
+        { tt::AppCall app; buf->Release(); }
+    }
+    ch_undo.end();
     ch->Release();
-    { tt::AppCall app; ((void (WINAPI *)(tt::IUnknown *))(*(void ***)buf)[4])(buf); buf->Release(); }
     *out = existing_itf;
+    mgr_addref(m);
     return S_OK;
 }
 
@@ -2104,7 +2132,9 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD f
         }
     } else if (!fresh && !(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER)))   /* we hold one already: give the new one back */
         oneway(ref.pid, M_RELEASE, ref.oid, (ref.flags & REF_UNCLAIMED) ? 0 : (DWORD)getpid(), 1);
+    tt::UnwindUndo m_undo(m, [](void *p) { mgr_release(static_cast<ProxyMgr *>(p)); });
     HRESULT hr = mgr_qi(m, iid, out);
+    m_undo.end();
     mgr_release(m);
     return hr;
 }

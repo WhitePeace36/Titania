@@ -124,7 +124,7 @@ void async_notify_snap(RPC_ASYNC_STATE_ *as, int notif_type, const decltype(RPC_
         struct CbArg { void (WINAPI *fn)(RPC_ASYNC_STATE_ *, void *, int); RPC_ASYNC_STATE_ *as; int ev; };
         CbArg ca = { (void (WINAPI *)(RPC_ASYNC_STATE_ *, void *, int))u.NotificationRoutine, as, ev };
         DWORD code = 0;
-        tt_seh_guard([](void *arg) { CbArg *a = (CbArg *)arg; a->fn(a->as, nullptr, a->ev); }, &ca, nullptr, nullptr, &code);
+        tt_seh_guard([](void *arg) { CbArg *a = (CbArg *)arg; tt::AppCall app; a->fn(a->as, nullptr, a->ev); }, &ca, nullptr, nullptr, &code);
     }
 }
 void async_notify(RPC_ASYNC_STATE_ *as, HANDLE apc_thread = nullptr)
@@ -771,15 +771,8 @@ static WINAPI LONG tt_RpcCancelThread(void *thread_handle)
 
 /* ================================================================== Extended Error Info */
 
-static WINAPI LONG tt_RpcErrorStartEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
+static LONG ee_publish_handle(EeChain *c, RPC_ERROR_ENUM_HANDLE_ *h)
 {
-    if (t_ee_records.empty()) {
-        if (h && tt_mem_writable(h, sizeof *h)) memset(h, 0, sizeof *h);
-        return RPC_S_ENTRY_NOT_FOUND_;
-    }
-    if (!h) return RPC_S_INVALID_ARG;
-    EeChain *c = new (std::nothrow) EeChain{ EE_MAGIC, 0, t_ee_records };
-    if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
         if (g_live_ee.size() >= LIVE_EE_MAX) {
@@ -788,10 +781,28 @@ static WINAPI LONG tt_RpcErrorStartEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
         }
         g_live_ee.insert(c);
     }
-    h->Signature = EE_MAGIC;
-    h->CurrentPos = c;
-    h->Head = c;
+    RPC_ERROR_ENUM_HANDLE_ out = { EE_MAGIC, c, c };
+    if (!tt_poke_copy(h, &out, sizeof(out))) {
+        {
+            tt::ScopedLock l(g_rpc_ext_lock);
+            g_live_ee.erase(c);
+        }
+        delete c;
+        return RPC_S_INVALID_ARG;
+    }
     return RPC_S_OK_LOCAL;
+}
+
+static WINAPI LONG tt_RpcErrorStartEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
+{
+    if (t_ee_records.empty()) {
+        if (h && tt_mem_writable(h, sizeof *h)) memset(h, 0, sizeof *h);
+        return RPC_S_ENTRY_NOT_FOUND_;
+    }
+    if (!h || !tt_mem_writable(h, sizeof *h)) return RPC_S_INVALID_ARG;
+    EeChain *c = new (std::nothrow) EeChain{ EE_MAGIC, 0, t_ee_records };
+    if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    return ee_publish_handle(c, h);
 }
 static WINAPI LONG tt_RpcErrorGetNextRecord(RPC_ERROR_ENUM_HANDLE_ *h, BOOL copy_strings, RPC_EXTENDED_ERROR_INFO_ *info)
 {
@@ -910,18 +921,7 @@ static WINAPI LONG tt_RpcErrorLoadErrorInfo(void *blob, SIZE_T blob_size, RPC_ER
         p += clen;
         c->recs.push_back(std::move(r));
     }
-    {
-        tt::ScopedLock l(g_rpc_ext_lock);
-        if (g_live_ee.size() >= LIVE_EE_MAX) {
-            delete c;
-            return (LONG)RPC_S_OUT_OF_MEMORY_;
-        }
-        g_live_ee.insert(c);
-    }
-    h->Signature = EE_MAGIC;
-    h->CurrentPos = c;
-    h->Head = c;
-    return RPC_S_OK_LOCAL;
+    return ee_publish_handle(c, h);
 }
 
 /* ================================================================== Management / Network / Server */

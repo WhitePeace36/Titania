@@ -13520,3 +13520,9 @@ src/iphlpapi.cpp                     ^test_h13_w7c_dns_net_1440\b
 src/netapi32.cpp                     ^test_h13_w7c_dns_net_1440\b
 src/dhcpcsvc.cpp                     ^test_h13_w7c_dns_net_1440\b
 tests/test_h13_w7c_dns_net_1440.c    ^test_h13_w7c_dns_net_1440\b
+# test_h13_w7d_rpc_1440: Hunt-13 Wave 7D (H13S-9, H13S-17, H13S-20, H13S-24)
+src/orpc.cpp                         ^test_h13_w7d_rpc_1440\b
+src/rpcproxy.cpp                     ^test_h13_w7d_rpc_1440\b
+src/rpcrt4_ext.cpp                   ^test_h13_w7d_rpc_1440\b
+src/rpc_rt.cpp                       ^test_h13_w7d_rpc_1440\b
+tests/test_h13_w7d_rpc_1440.c        ^test_h13_w7d_rpc_1440\b

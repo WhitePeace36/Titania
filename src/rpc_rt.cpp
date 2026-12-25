@@ -679,7 +679,7 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
             struct CbArg { DWORD (WINAPI *fn)(const void *, void *); const void *spec; void *binding; DWORD r; };
             CbArg ca = { (DWORD (WINAPI *)(const void *, void *))itf->callback, itf->spec, &call.binding, 0 };
             DWORD code = 0;
-            if (!tt_seh_guard([](void *arg) { CbArg *a = (CbArg *)arg; a->r = a->fn(a->spec, a->binding); }, &ca, nullptr, nullptr, &code))
+            if (!tt_seh_guard([](void *arg) { CbArg *a = (CbArg *)arg; tt::AppCall app; a->r = a->fn(a->spec, a->binding); }, &ca, nullptr, nullptr, &code))
                 st = code ? code : RPC_S_ACCESS_DENIED;
             else if (ca.r) st = RPC_S_ACCESS_DENIED;
         }
@@ -726,7 +726,7 @@ void assoc_end(Assoc *a)
             struct RdArg { void (WINAPI *fn)(void *); void *ctx; };
             RdArg ra = { s->rundown, s->h.userContext };
             DWORD code = 0;
-            tt_seh_guard([](void *arg) { RdArg *a = (RdArg *)arg; a->fn(a->ctx); }, &ra, nullptr, nullptr, &code);
+            tt_seh_guard([](void *arg) { RdArg *a = (RdArg *)arg; tt::AppCall app; a->fn(a->ctx); }, &ra, nullptr, nullptr, &code);
         }
         delete s;
     }

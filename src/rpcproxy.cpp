@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/reg_list.h"
+#include "util/unwind_undo.h"
 
 static inline bool rpc_probe_slot(const void *obj, size_t slot)
 {
@@ -161,6 +162,12 @@ static const void *const *get_stub_fwd_vtbl()
     return vtbl.slots;
 }
 
+static void rpc_release_factory(void *p)
+{
+    auto *f = static_cast<IPSFactoryBuffer_ *>(p);
+    if (f && rpc_probe_slot(f, 2)) { tt::AppCall app; f->lpVtbl->Release(f); }
+}
+
 extern "C" {
 WINAPI HRESULT tt_rpc_cstd_buf_QueryInterface(IRpcStubBuffer_ *This, const GUID *iid, void **out)
 {
@@ -276,8 +283,8 @@ WINAPI ULONG tt_rpc_ndr_cstd_buf_Release(IRpcStubBuffer_ *This, IPSFactoryBuffer
     LONG r = __atomic_sub_fetch(&s->RefCount, 1, __ATOMIC_ACQ_REL);
     if (!r) {
         /* Windows NdrCStdStubBuffer_Release does not call Disconnect (caller Disconnects first) */
-        if (factory && rpc_probe_slot(factory, 2)) { tt::AppCall app; factory->lpVtbl->Release(factory); }
         free(s);
+        rpc_release_factory(factory);
     }
     return (ULONG)r;
 }
@@ -287,9 +294,16 @@ WINAPI ULONG tt_rpc_ndr_cstd_buf2_Release(IRpcStubBuffer_ *This, IPSFactoryBuffe
     DelegatingStub *d = delegating(This);
     LONG r = __atomic_sub_fetch(&d->stub.RefCount, 1, __ATOMIC_ACQ_REL);
     if (!r) {
-        if (d->base_stub && rpc_probe_slot(d->base_stub, 2)) { tt::AppCall app; d->base_stub->lpVtbl->Release(d->base_stub); }
-        if (factory && rpc_probe_slot(factory, 2)) { tt::AppCall app; factory->lpVtbl->Release(factory); }
+        IRpcStubBuffer_ *base = d->base_stub;
+        tt::UnwindUndo fac_undo(factory, rpc_release_factory);
+        if (base && rpc_probe_slot(base, 2)) {
+            tt::UnwindUndo d_undo(d, free);
+            { tt::AppCall app; base->lpVtbl->Release(base); }
+            d_undo.end();
+        }
         free(d);
+        fac_undo.end();
+        rpc_release_factory(factory);
     }
     return (ULONG)r;
 }
@@ -346,11 +360,13 @@ static HRESULT create_registered_stub(const GUID &iid, tt::IUnknown *server, IRp
     if (hr < 0) return hr;
     if (!f) return E_FAIL;
     if (!rpc_probe_slot(f, 4)) {
-        if (rpc_probe_slot(f, 2)) { tt::AppCall app; f->lpVtbl->Release(f); }
+        rpc_release_factory(f);
         return E_FAIL;
     }
+    tt::UnwindUndo f_undo(f, rpc_release_factory);
     { tt::AppCall app; hr = f->lpVtbl->CreateStub(f, iid, server, out); }
-    if (rpc_probe_slot(f, 2)) { tt::AppCall app; f->lpVtbl->Release(f); }
+    f_undo.end();
+    rpc_release_factory(f);
     return hr;
 }
 
@@ -594,25 +610,41 @@ WINAPI ULONG proxy_release(void *This)
     StdProxy *p = (StdProxy *)This;
     LONG r = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
     if (!r) {
+        ChannelBox *old = nullptr;
         {
             tt::ScopedLock l(stdproxy_live_lock);
             live_stdproxies.erase(&p->PVtbl);
+            old = p->channel_box;
+            p->channel_box = nullptr;
         }
-        proxy_disconnect(p);
-        if (p->base_object && !p->base_weak && tt::com_outer_slot_ok(p->base_object, 2)) {
-            tt::AppCall app;
-            p->base_object->Release();
-        }
-        if (p->base_proxy && rpc_probe_slot(p->base_proxy, 2)) {
-            tt::AppCall app;
-            ((IRpcProxyBufferVtbl_ *)*(void **)p->base_proxy)->Release(p->base_proxy);
-        }
-        if (p->factory && rpc_probe_slot(p->factory, 2)) {
-            tt::AppCall app;
-            p->factory->lpVtbl->Release(p->factory);
-        }
+        tt::IUnknown *base_obj = p->base_weak ? nullptr : p->base_object;
+        void *base_proxy = p->base_proxy;
+        IPSFactoryBuffer_ *factory = p->factory;
         free(p->owned_vtbl);
         free(p);
+        auto rel_obj = [](void *u) {
+            auto *unk = static_cast<tt::IUnknown *>(u);
+            if (unk && tt::com_outer_slot_ok(unk, 2)) { tt::AppCall app; unk->Release(); }
+        };
+        auto rel_bp = [](void *b) {
+            if (b && rpc_probe_slot(b, 2)) { tt::AppCall app; ((IRpcProxyBufferVtbl_ *)*(void **)b)->Release(b); }
+        };
+        tt::UnwindUndo fac_undo(factory, rpc_release_factory);
+        tt::UnwindUndo bp_undo(base_proxy, rel_bp);
+        tt::UnwindUndo obj_undo(base_obj, rel_obj);
+        tt::UnwindUndo old_undo(old, [](void *b) { channel_box_release(static_cast<ChannelBox *>(b)); });
+        if (base_proxy && rpc_probe_slot(base_proxy, 4)) {
+            tt::AppCall app;
+            ((IRpcProxyBufferVtbl_ *)*(void **)base_proxy)->Disconnect(base_proxy);
+        }
+        old_undo.end();
+        channel_box_release(old);
+        obj_undo.end();
+        rel_obj(base_obj);
+        bp_undo.end();
+        rel_bp(base_proxy);
+        fac_undo.end();
+        rpc_release_factory(factory);
     }
     return (ULONG)r;
 }
@@ -623,12 +655,14 @@ WINAPI HRESULT proxy_connect(void *This, tt::IUnknown *channel)
     if (!tt_probe_com_slots(channel, {1, 2}, false)) return E_FAIL;
     ChannelBox *nb = new (std::nothrow) ChannelBox{ 1, channel };
     if (!nb) return E_OUTOFMEMORY;
+    tt::UnwindUndo nb_undo(nb, [](void *b) { delete static_cast<ChannelBox *>(b); });
     { tt::AppCall app; channel->AddRef(); }
     ChannelBox *old = nullptr;
     {
         tt::ScopedLock l(stdproxy_live_lock);
         old = p->channel_box;
         p->channel_box = nb;
+        nb_undo.end();
     }
     channel_box_release(old);
     if (p->base_proxy) {
@@ -688,8 +722,9 @@ IRpcChannelBuffer_ *tt_ndr_proxy_channel(void *itf, const GUID **iid)
     tt::IUnknown *ch = box->ch;
     bool ok = ch && tt::com_outer_slot_ok(ch, 1);
     if (ok) {
-        tt::AppCall app;
-        ch->AddRef();
+        tt::UnwindUndo box_undo(box, [](void *b) { channel_box_release(static_cast<ChannelBox *>(b)); });
+        { tt::AppCall app; ch->AddRef(); }
+        box_undo.end();
     }
     channel_box_release(box);
     return ok ? (IRpcChannelBuffer_ *)ch : nullptr;
@@ -761,9 +796,16 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
         d->stub.pPSFactory = This;
         /* a base without a MIDL proxy/stub DLL (IDispatch of a dual interface: PSDispatch): no base stub, the client's
          * delegated proxy calls the base interface itself (review 153 H5) */
+        tt::UnwindUndo obj_undo(obj, [](void *u) {
+            auto *unk = static_cast<tt::IUnknown *>(u);
+            if (unk && tt::com_outer_slot_ok(unk, 2)) { tt::AppCall app; unk->Release(); }
+        });
+        tt::UnwindUndo d_undo(d, free);
         HRESULT hr = create_registered_stub(*info->pDelegatedIIDs[index],
                                             obj ? (tt::IUnknown *)&d->lpForwardingVtbl : nullptr,
                                             &d->base_stub);
+        d_undo.end();
+        obj_undo.end();
         if (hr < 0) { TT_TRACE("rpcproxy: no stub for the base {%08x-...} (%08x): its methods go through it\n", info->pDelegatedIIDs[index]->d1, (unsigned)hr); d->base_stub = nullptr; }
         s = &d->stub;
     } else {
@@ -821,6 +863,14 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     p->piid = piid;
     p->outer = outer ? outer : (tt::IUnknown *)p;
     p->factory = This;
+    tt::UnwindUndo p_undo(p, [](void *arg) {
+        auto *sp = static_cast<StdProxy *>(arg);
+        tt::IUnknown *bo = sp->base_object;
+        void *bp = sp->base_proxy;
+        free(sp);
+        if (bo) { tt::AppCall app; tt_com_safe_release(bo); }
+        if (bp) { tt::AppCall app; tt_com_safe_release(bp); }
+    });
     if (info->pDelegatedIIDs && info->pDelegatedIIDs[index]) {
         typedef HRESULT (WINAPI *psclsid_t)(const GUID &, GUID *);
         typedef HRESULT (WINAPI *gco_t)(const GUID &, DWORD, void *, const GUID &, void **);
@@ -830,13 +880,15 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         HRESULT hr = ((psclsid_t)tt_builtin_lookup("ole32", "CoGetPSClsid"))(base, &clsid);
         if (hr >= 0) hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1, nullptr, IID_IPSFactoryBuffer_, (void **)&bf);
         if (hr >= 0 && bf) {
+            tt::UnwindUndo bf_undo(bf, rpc_release_factory);
             if (rpc_probe_slot(bf, 3)) {
                 tt::AppCall app;
                 hr = bf->lpVtbl->CreateProxy(bf, nullptr, base, &p->base_proxy, (void **)&p->base_object);
             } else {
                 hr = E_FAIL;
             }
-            if (rpc_probe_slot(bf, 2)) { tt::AppCall app; bf->lpVtbl->Release(bf); }
+            bf_undo.end();
+            rpc_release_factory(bf);
         } else if (hr >= 0) {
             hr = E_FAIL;
         }
@@ -845,12 +897,13 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
          * interface registered to its proxy DLL) */
         if (hr < 0) { p->base_proxy = nullptr; p->base_object = nullptr; p->lazy_base = &base; hr = S_OK; }
     }
+    proxy_outer_addref(p);
     This->lpVtbl->AddRef(This);
     {
         tt::ScopedLock l(stdproxy_live_lock);
         live_stdproxies[&p->PVtbl] = p;
+        p_undo.end();
     }
-    proxy_outer_addref(p);
     *proxy = p;
     *itf = &p->PVtbl;
     return S_OK;
