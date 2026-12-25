@@ -353,13 +353,20 @@ static const GUID MFMediaType_Audio_ = { 0x73647561, 0x0000, 0x0010, { 0x80, 0x0
 static const GUID MFAudioFormat_AAC_ = { 0x00001610, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static const GUID MFAudioFormat_RAW_AAC1_ = { 0x000000ff, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static const GUID MFAudioFormat_ADTS_     = { 0x00001600, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID MF_MT_AUDIO_NUM_CHANNELS_       = { 0x37e48bf5, 0x645e, 0x4c5b, { 0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a } };
+static const GUID MF_MT_AUDIO_SAMPLES_PER_SECOND_ = { 0x5faeeae7, 0x0290, 0x4c31, { 0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba } };
+static const GUID MF_MT_USER_DATA_                = { 0xb6bc765f, 0x4c3b, 0x40a4, { 0xbd, 0x51, 0x25, 0x35, 0xb6, 0x6f, 0xe0, 0x9d } };
 
 typedef struct {
     HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
     ULONG (WINAPI *AddRef)(void *);
     ULONG (WINAPI *Release)(void *);
-    void *m[21]; /* IMFAttributes GetItem..SetDouble */
+    void *m[18]; /* IMFAttributes GetItem..DeleteAllItems */
+    HRESULT (WINAPI *SetUINT32)(void *, REFGUID, UINT32);
+    void *m2[2]; /* SetUINT64, SetDouble */
     HRESULT (WINAPI *SetGUID)(void *, REFGUID, REFGUID);
+    void *SetString;
+    HRESULT (WINAPI *SetBlob)(void *, REFGUID, const BYTE *, UINT32);
 } MFMediaTypeVtbl_;
 typedef struct { const MFMediaTypeVtbl_ *lpVtbl; } MFMediaType_;
 
@@ -423,14 +430,21 @@ static void test_mf_and_wasapi(void)
                 CHECK(avail >= 3, "MSAACDecMFT exposes >= 3 input subtypes (AAC, RAW_AAC1, ADTS)");
 
                 const GUID *subs[3] = { &MFAudioFormat_AAC_, &MFAudioFormat_RAW_AAC1_, &MFAudioFormat_ADTS_ };
+                const BYTE asc_44100_2ch[2] = { 0x12, 0x10 }; /* AAC-LC, 44100 Hz (idx 4), 2ch */
                 for (int i = 0; i < 3; i++) {
                     MFMediaType_ *mt = NULL;
                     CHECK(pCreateMT((void **)&mt) == S_OK && mt != NULL, "MFCreateMediaType");
                     if (mt) {
                         mt->lpVtbl->SetGUID(mt, &MF_MT_MAJOR_TYPE_, &MFMediaType_Audio_);
                         mt->lpVtbl->SetGUID(mt, &MF_MT_SUBTYPE_, subs[i]);
+                        /* Win11 26100 (mf:transform, commit 9964d07cf): bare AAC type without sample rate is rejected */
                         hr = mft->lpVtbl->SetInputType(mft, 0, mt, 1 /* MFT_SET_TYPE_TEST_ONLY */);
-                        CHECK(hr == S_OK, "MSAACDecMFT accepts AAC/RAW_AAC1/ADTS input subtype");
+                        CHECK(hr == (HRESULT)0xC00D36B4u, "MSAACDecMFT rejects AAC/RAW_AAC1/ADTS without sample rate");
+                        mt->lpVtbl->SetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND_, 44100);
+                        mt->lpVtbl->SetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS_, 2);
+                        if (i == 1) mt->lpVtbl->SetBlob(mt, &MF_MT_USER_DATA_, asc_44100_2ch, sizeof(asc_44100_2ch));
+                        hr = mft->lpVtbl->SetInputType(mft, 0, mt, 1 /* MFT_SET_TYPE_TEST_ONLY */);
+                        CHECK(hr == S_OK, "MSAACDecMFT accepts complete AAC/RAW_AAC1/ADTS input subtype");
                         mt->lpVtbl->Release(mt);
                     }
                 }
@@ -792,7 +806,8 @@ static void test_inetcomm(void)
     if (body) {
         GUID clsid;
         CHECK(body->lpVtbl->GetClassID(body, NULL) == E_INVALIDARG, "IMimeBody::GetClassID(NULL) -> E_INVALIDARG");
-        CHECK(body->lpVtbl->GetClassID(body, &clsid) == S_OK && IsEqualGUID(&clsid, &CLSID_IMimeBody_), "IMimeBody::GetClassID == CLSID_IMimeBody");
+        /* Win11 26100 (inetcomm:mimeole ok 446, commit cf3d7d735): IMimeBody::GetClassID returns IID_IMimeBody */
+        CHECK(body->lpVtbl->GetClassID(body, &clsid) == S_OK && IsEqualGUID(&clsid, &IID_IMimeBody_), "IMimeBody::GetClassID == IID_IMimeBody");
         /* H3: base-interface QI */
         void *qi_ps = NULL, *qi_psi = NULL, *qi_p = NULL;
         CHECK(body->lpVtbl->QI(body, &IID_IMimePropertySet_, &qi_ps) == S_OK && qi_ps != NULL, "IMimeBody::QI(IMimePropertySet)");
@@ -829,7 +844,9 @@ static void test_inetcomm(void)
         HANDLE hb = (HANDLE)(uintptr_t)0xdeadbeef;
         CHECK(body->lpVtbl->GetHandle(body, &hb) == (HRESULT)0x800CCE05 && hb == NULL, "IMimeBody::GetHandle -> MIME_E_NO_DATA + NULL");
         CHECK(body->lpVtbl->InitNew(body) == S_OK, "IMimeBody::InitNew");
-        CHECK(body->lpVtbl->IsType(body, 3 /* IBT_EMPTY */) == S_OK, "IMimeBody::IsType(IBT_EMPTY)");
+        /* Win11 26100 (mimeole.idl / inetcomm:mimeole ok 446, commit cf3d7d735): IBT_ATTACHMENT=1, IBT_EMPTY=2 */
+        CHECK(body->lpVtbl->IsType(body, 2 /* IBT_EMPTY */) == S_OK, "IMimeBody::IsType(IBT_EMPTY)");
+        CHECK(body->lpVtbl->IsType(body, 1 /* IBT_ATTACHMENT */) == S_FALSE, "IMimeBody::IsType(IBT_ATTACHMENT)");
         BODYOFFSETS_T off;
         memset(&off, 0xCC, sizeof(off));
         CHECK(body->lpVtbl->GetOffsets(body, &off) == (HRESULT)0x800CCE05 && off.cbBodyEnd == 0, "IMimeBody::GetOffsets zeros struct");

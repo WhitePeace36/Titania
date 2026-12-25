@@ -289,10 +289,8 @@ static void test_netcfgx(void)
     CHECK(CoCreateInstance(&kCLSID_CNetCfg, NULL, CLSCTX_INPROC_SERVER, &kIID_INetCfg, (void **)&nc) == S_OK && nc != NULL,
           "CNetCfg CoCreateInstance");
     if (nc) {
-        CHECK(nc->lpVtbl->Initialize(nc, NULL) == S_OK, "INetCfg::Initialize");
-        CHECK(nc->lpVtbl->Initialize(nc, NULL) == (HRESULT)0x8004A020, "INetCfg double init");
-        CHECK(nc->lpVtbl->Apply(nc) == (HRESULT)0x8004A024, "Apply without lock");
-
+        /* Win11 26100 (netcfgx:netcfgx ok 10, commit 3ba8d45ee): AcquireWriteLock must precede Initialize;
+         * calling AcquireWriteLock after Initialize returns NETCFG_E_ALREADY_INITIALIZED (0x8004A020). */
         INetCfgLock_Obj *lk = NULL;
         CHECK(nc->lpVtbl->QueryInterface(nc, &kIID_INetCfgLock, (void **)&lk) == S_OK && lk != NULL, "QI INetCfgLock");
         if (lk) {
@@ -303,11 +301,19 @@ static void test_netcfgx(void)
                   "AcquireWriteLock contention returns holder");
             if (holder) { CoTaskMemFree(holder); holder = NULL; }
             CHECK(lk->lpVtbl->IsWriteLocked(lk, &holder) == S_OK && holder && wcscmp(holder, L"Wave1216") == 0, "IsWriteLocked");
-            if (holder) CoTaskMemFree(holder);
+            if (holder) { CoTaskMemFree(holder); holder = NULL; }
+        }
+
+        CHECK(nc->lpVtbl->Initialize(nc, NULL) == S_OK, "INetCfg::Initialize");
+        CHECK(nc->lpVtbl->Initialize(nc, NULL) == (HRESULT)0x8004A020, "INetCfg double init");
+        if (lk) {
+            CHECK(lk->lpVtbl->AcquireWriteLock(lk, 0, L"AfterInit", NULL) == (HRESULT)0x8004A020,
+                  "AcquireWriteLock after Initialize -> NETCFG_E_ALREADY_INITIALIZED");
             CHECK(nc->lpVtbl->Apply(nc) == S_OK, "Apply with lock");
             CHECK(lk->lpVtbl->ReleaseWriteLock(lk) == S_OK, "ReleaseWriteLock");
             lk->lpVtbl->Release(lk);
         }
+        CHECK(nc->lpVtbl->Apply(nc) == (HRESULT)0x8004A024, "Apply without lock");
 
         INetCfgComp_Obj *comp = NULL;
         CHECK(nc->lpVtbl->FindComponent(nc, L"ms_tcpip", &comp) == S_OK && comp != NULL, "FindComponent ms_tcpip");

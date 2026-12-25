@@ -265,10 +265,11 @@ static void test_com_ftm(void)
     IUnknown_Release((IUnknown *)out);
     CHECK(obj.refs == 1, "refs after caller release=%ld", (long)obj.refs);
 
-    /* Second Unmarshal on already-consumed NORMAL stream -> CO_E_OBJNOTCONNECTED, refs unchanged */
+    /* Second Unmarshal on already-consumed NORMAL stream -> Win11 26100 FTM parity (ole32:marshal ok 1184,
+     * commit 014b7360d): QI + Release returns S_OK with out == &obj and leaves refs unchanged */
     rewind_st(st);
     out = (void *)(ULONG_PTR)1;
-    CHECK(CoUnmarshalInterface(st, &IID_IUnknown, &out) == CO_E_OBJNOTCONNECTED && out == NULL && obj.refs == 1,
+    CHECK(CoUnmarshalInterface(st, &IID_IUnknown, &out) == S_OK && out == &obj && obj.refs == 1,
           "FTM 2nd Unmarshal refs=%ld", (long)obj.refs);
 
     /* ReleaseMarshalData on already-consumed NORMAL stream -> CO_E_OBJNOTCONNECTED, refs unchanged */

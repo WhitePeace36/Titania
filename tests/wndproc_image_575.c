@@ -210,15 +210,27 @@ static void test_superclass(void)
 
 /* comctl32's window subclassing: the window's procedure is then comctl32's master procedure, an address in comctl32's
  * image (review 575 H1: the host address); removing the last subclass gives the original back, the kind never changes */
+static BOOL (WINAPI *pInitCommonControlsEx)(const INITCOMMONCONTROLSEX *);
+static BOOL (WINAPI *pSetWindowSubclass)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR);
+static BOOL (WINAPI *pGetWindowSubclass)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR *);
+static BOOL (WINAPI *pRemoveWindowSubclass)(HWND, SUBCLASSPROC, UINT_PTR);
+static LRESULT (WINAPI *pDefSubclassProc)(HWND, UINT, WPARAM, LPARAM);
+
 static int ssub_seen;
 static LRESULT CALLBACK ssub_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
 {
     if (m == WM_GETTEXTLENGTH && id == 7 && ref == 0x575) ssub_seen++;
-    return DefSubclassProc(h, m, w, l);
+    return pDefSubclassProc(h, m, w, l);
 }
 static void test_subclass(HMODULE cc)
 {
     HMODULE u32 = GetModuleHandleA("user32.dll");
+    pSetWindowSubclass = (BOOL (WINAPI *)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR))(void *)GetProcAddress(cc, "SetWindowSubclass");
+    pGetWindowSubclass = (BOOL (WINAPI *)(HWND, SUBCLASSPROC, UINT_PTR, DWORD_PTR *))(void *)GetProcAddress(cc, (LPCSTR)(ULONG_PTR)411);
+    pRemoveWindowSubclass = (BOOL (WINAPI *)(HWND, SUBCLASSPROC, UINT_PTR))(void *)GetProcAddress(cc, "RemoveWindowSubclass");
+    pDefSubclassProc = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(void *)GetProcAddress(cc, "DefSubclassProc");
+    CHECK(pSetWindowSubclass && pGetWindowSubclass && pRemoveWindowSubclass && pDefSubclassProc);
+    if (!pSetWindowSubclass || !pGetWindowSubclass || !pRemoveWindowSubclass || !pDefSubclassProc) return;
     printf("  SetWindowSubclass\n");
     for (int kind = 0; kind < 3; kind++) {   /* an application's ANSI window, a W-made and an A-made EDIT */
         HWND h = kind == 0 ? CreateWindowExA(0, "wp575", "abc", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL)
@@ -230,14 +242,14 @@ static void test_subclass(HMODULE cc)
         if (!h) continue;
         before = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
         CHECK(IsWindowUnicode(h) == (kind == 1));
-        CHECK(SetWindowSubclass(h, ssub_proc, 7, 0x575));
+        CHECK(pSetWindowSubclass(h, ssub_proc, 7, 0x575));
         during = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
         CHECK(in_image((const void *)during, cc));
         /* comctl32's subclass procedure is Unicode: an ANSI window turns Unicode and A callers read a
            WNDPROC handle (0xFFFFxxxx), matching Windows 11 (Wine comctl32:subclass). */
         CHECK((((ULONG_PTR)GetWindowLongPtrA(h, GWLP_WNDPROC)) >> 16) == 0xFFFF);
         CHECK(IsWindowUnicode(h));
-        CHECK(GetWindowSubclass(h, ssub_proc, 7, &ref) && ref == 0x575);
+        CHECK(pGetWindowSubclass(h, ssub_proc, 7, &ref) && ref == 0x575);
         ssub_seen = 0;
         CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 1);
         CHECK(CallWindowProcW(during, h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 2);   /* the address is callable */
@@ -247,15 +259,15 @@ static void test_subclass(HMODULE cc)
         CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 3);
         CHECK((WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)old_proc) == sub_proc);
         CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == during && IsWindowUnicode(h));
-        CHECK(RemoveWindowSubclass(h, ssub_proc, 7));
-        CHECK(!RemoveWindowSubclass(h, ssub_proc, 7));   /* no longer there */
+        CHECK(pRemoveWindowSubclass(h, ssub_proc, 7));
+        CHECK(!pRemoveWindowSubclass(h, ssub_proc, 7));   /* no longer there */
         CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == before);
         CHECK(IsWindowUnicode(h) == (kind == 1));
         CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 3);
         DestroyWindow(h);
     }
-    SetLastError(0xdead); CHECK(!SetWindowSubclass(NULL, ssub_proc, 1, 0));
-    CHECK(!SetWindowSubclass(GetDesktopWindow(), NULL, 1, 0));
+    SetLastError(0xdead); CHECK(!pSetWindowSubclass(NULL, ssub_proc, 1, 0));
+    CHECK(!pSetWindowSubclass(GetDesktopWindow(), NULL, 1, 0));
     /* procedures Titania itself puts on windows a program can reach: an up-down control's buddy (through comctl32's
      * subclassing), a combo box's edit and list */
     {
@@ -339,11 +351,58 @@ static void CALLBACK box_timer(HWND h, UINT m, UINT_PTR id, DWORD t)
     PostMessageA(box, WM_COMMAND, IDOK, 0);
 }
 
-int main(void)
+static int test_syslink_v6_child(void)
 {
+    static const char kMan[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n"
+        "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" "
+        "name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" "
+        "processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+        "</dependentAssembly></dependency></assembly>\r\n";
+    WNDCLASSA wc = { 0 };
+    WCHAR tmp[MAX_PATH], mpath[MAX_PATH + 32];
+    DWORD tn = GetTempPathW(MAX_PATH, tmp);
+    wc.lpfnWndProc = DefWindowProcA; wc.lpszClassName = "wp575"; wc.hInstance = GetModuleHandleA(NULL);
+    CHECK(RegisterClassA(&wc));
+    CHECK(GetModuleHandleA("comctl32.dll") == NULL);
+    CHECK(tn > 0 && tn < MAX_PATH);
+    swprintf(mpath, MAX_PATH + 32, L"%lswp575_v6_%lu.manifest", tmp, (unsigned long)GetCurrentProcessId());
+    HANDLE fh = CreateFileW(mpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(fh != INVALID_HANDLE_VALUE);
+    if (fh != INVALID_HANDLE_VALUE) {
+        DWORD nw = 0;
+        CHECK(WriteFile(fh, kMan, (DWORD)(sizeof(kMan) - 1), &nw, NULL) && nw == sizeof(kMan) - 1);
+        CloseHandle(fh);
+        ACTCTXW ac = { sizeof(ac) };
+        ac.lpSource = mpath;
+        HANDLE hctx = CreateActCtxW(&ac);
+        CHECK(hctx != INVALID_HANDLE_VALUE);
+        if (hctx != INVALID_HANDLE_VALUE) {
+            ULONG_PTR ck = 0;
+            CHECK(ActivateActCtx(hctx, &ck));
+            if (ck) {
+                INITCOMMONCONTROLSEX icc_link = { sizeof icc_link, 0x8000 /* ICC_LINK_CLASS */ };
+                HMODULE cc6 = LoadLibraryA("comctl32.dll");
+                pInitCommonControlsEx = cc6 ? (BOOL (WINAPI *)(const INITCOMMONCONTROLSEX *))(void *)GetProcAddress(cc6, "InitCommonControlsEx") : NULL;
+                CHECK(cc6 && pInitCommonControlsEx && pInitCommonControlsEx(&icc_link));
+                for (int wide = 0; wide < 2; wide++) test_class("SysLink", cc6, FALSE, wide, TRUE);
+                if (cc6) FreeLibrary(cc6);
+                DeactivateActCtx(0, ck);
+            }
+            ReleaseActCtx(hctx);
+        }
+        DeleteFileW(mpath);
+    }
+    return fails != 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "syslink-v6")) return test_syslink_v6_child();
     static const char *const user[] = { "STATIC", "BUTTON", "EDIT", "LISTBOX", "COMBOBOX", "SCROLLBAR", "ComboLBox" };
     static const char *const comctl[] = { "SysListView32", "SysHeader32", "SysTreeView32", "msctls_progress32", "msctls_statusbar32",
-        "msctls_trackbar32", "msctls_updown32", "msctls_hotkey32", "tooltips_class32", "ToolbarWindow32", "SysTabControl32", "SysLink" };
+        "msctls_trackbar32", "msctls_updown32", "msctls_hotkey32", "tooltips_class32", "ToolbarWindow32", "SysTabControl32" };
     WNDCLASSA wc = { 0 };
     WNDCLASSEXA ci = { sizeof ci };
     HMODULE u32 = GetModuleHandleA("user32.dll"), cc, re;
@@ -359,9 +418,29 @@ int main(void)
     CHECK(GetClassInfoExA(NULL, "#32768", &ci) && in_image((const void *)ci.lpfnWndProc, u32));
     printf("comctl32\n");
     cc = LoadLibraryA("comctl32.dll");
-    CHECK(cc && InitCommonControlsEx(&icc));
+    pInitCommonControlsEx = cc ? (BOOL (WINAPI *)(const INITCOMMONCONTROLSEX *))(void *)GetProcAddress(cc, "InitCommonControlsEx") : NULL;
+    CHECK(cc && pInitCommonControlsEx && pInitCommonControlsEx(&icc));
     for (unsigned i = 0; i < sizeof comctl / sizeof *comctl; i++)
         for (int wide = 0; wide < 2; wide++) test_class(comctl[i], cc, FALSE, wide, TRUE);   /* comctl32 registers Unicode classes */
+    /* Win11 26100 (commit cc30ef584): SysLink is comctl32 v6-only; absent in v5, verified in fresh v6-ActCtx child */
+    SetLastError(0);
+    CHECK(!GetClassInfoExA(NULL, "SysLink", &ci) && GetLastError() == ERROR_CLASS_DOES_NOT_EXIST);
+    {
+        WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+        STARTUPINFOW si = { sizeof si };
+        PROCESS_INFORMATION pi = { 0 };
+        DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
+        CHECK(n > 0 && n < MAX_PATH);
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" syslink-v6", self);
+        CHECK(CreateProcessW(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        if (pi.hProcess) {
+            DWORD ec = 99;
+            CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+            CHECK(GetExitCodeProcess(pi.hProcess, &ec) && ec == 0);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
     /* Win11 26100 (p15_sweep207_win26100_{x64,x86}.tsv q1440.procs.ReBarWindow32.*): Unicode comctl32 class, A gives a handle, W gives comctl32 image address */
     {
         WNDCLASSEXW ciw = { sizeof ciw };

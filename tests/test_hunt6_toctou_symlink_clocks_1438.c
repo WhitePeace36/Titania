@@ -18,6 +18,7 @@
 #include <wincrypt.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <setjmp.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -354,6 +355,16 @@ static void test_esent(void *unmapped)
 }
 
 /* ================================================================ 5. winmm / msacm32 / webservices / crypt32 */
+static jmp_buf g_h6_wave_jb;
+static volatile LONG g_h6_wave_armed;
+static LONG CALLBACK h6_wave_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !g_h6_wave_armed)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_h6_wave_armed = 0;
+    longjmp(g_h6_wave_jb, 1);
+}
+
 static void test_parsers_toctou(GuardPages gp)
 {
     /* 5a. winmm waveOutOpen with unmapped / guard-straddling WAVEFORMATEXTENSIBLE */
@@ -366,8 +377,21 @@ static void test_parsers_toctou(GuardPages gp)
     trunc_ext->nBlockAlign = 4;
     trunc_ext->nAvgBytesPerSec = 176400;
     trunc_ext->cbSize = 22; /* claims 40-byte WAVEFORMATEXTENSIBLE, but only 18 bytes mapped */
-    CHECK(waveOutOpen(NULL, WAVE_MAPPER, (LPCWAVEFORMATEX)gp.noaccess_page, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_INVALPARAM,
-          "waveOutOpen unmapped fmt -> MMSYSERR_INVALPARAM");
+    /* Win11 26100 (run6 sweep121 q1440.audio.waveOutOpen.mapper.noaccess_format, commit 0c45513df):
+     * unreadable fmt raises STATUS_ACCESS_VIOLATION (0xC0000005). */
+    {
+        PVOID vh = AddVectoredExceptionHandler(1, h6_wave_av_veh);
+        int av = 0;
+        if (!setjmp(g_h6_wave_jb)) {
+            g_h6_wave_armed = 1;
+            (void)waveOutOpen(NULL, WAVE_MAPPER, (LPCWAVEFORMATEX)gp.noaccess_page, 0, 0, WAVE_FORMAT_QUERY);
+        } else {
+            av = 1;
+        }
+        g_h6_wave_armed = 0;
+        if (vh) RemoveVectoredExceptionHandler(vh);
+        CHECK(av == 1, "waveOutOpen unmapped fmt -> STATUS_ACCESS_VIOLATION");
+    }
     CHECK(waveOutOpen(NULL, WAVE_MAPPER, trunc_ext, 0, 0, WAVE_FORMAT_QUERY) == MMSYSERR_INVALPARAM,
           "waveOutOpen guard-straddling WAVEFORMATEXTENSIBLE -> MMSYSERR_INVALPARAM");
 

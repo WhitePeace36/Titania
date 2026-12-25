@@ -553,8 +553,13 @@ static void test_probe_past_1024(void)
         HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
         UINT32 got = 0;
 
-        /* 100 regs * ~24 bytes > 1024; 1200 bytes before guard page */
+        /* Win11 26100 (run24 p50_sweep373 q1440.reg.with_count, commits 979e34f16/24232819a):
+         * comp_cnt == 0 with non-NULL got_cnt returns WSAEINVAL (10022) before probing regs. */
         DWORD rc = pPSN(iocp, 100, (TT_SOCK_NOTIFY_REG *)(mem + 4096 - 1200), 0, 0, NULL, &got);
+        CHECK(rc == WSAEINVAL, "ProcessSocketNotifications comp_cnt=0 got_cnt!=NULL rc=%lu", (unsigned long)rc);
+
+        /* 100 regs * ~24 bytes > 1024; 1200 bytes before guard page (got_cnt=NULL exercises regs probe) */
+        rc = pPSN(iocp, 100, (TT_SOCK_NOTIFY_REG *)(mem + 4096 - 1200), 0, 0, NULL, NULL);
         CHECK(rc == ERROR_INVALID_PARAMETER, "ProcessSocketNotifications regs past-1024 rc=%lu", (unsigned long)rc);
 
         /* 100 entries * ~32 bytes > 1024; 1200 bytes before guard page */

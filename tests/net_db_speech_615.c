@@ -1343,8 +1343,10 @@ static HRESULT WINAPI outer_QI(IUnknown *iface, REFIID riid, void **ppv)
     LONG before = self->ref;
     HRESULT hr = IUnknown_QueryInterface(self->inner, riid, ppv);
     if (hr == S_OK) {
-        CHECK(self->ref == before, "avifil32 agg inner QI must not bump outer ref");
-        IUnknown_AddRef((IUnknown *)*ppv);
+        /* Win11 26100 COM aggregation (avifil32:api ok 228, commit fbf8f0c63 LOGIC-10):
+         * InnerUnk::QI for non-IUnknown AddRefs outer_, leaving inner ref at 1. */
+        CHECK(self->ref == before + 1, "avifil32 agg inner QI bumps outer ref (%ld vs %ld)", self->ref, before + 1);
+        IUnknown_AddRef(self->inner);
         ULONG iref = IUnknown_Release(self->inner);
         CHECK(iref == 1, "avifil32 agg inner ref=%lu expected 1", (unsigned long)iref);
     }

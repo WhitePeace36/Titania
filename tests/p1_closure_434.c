@@ -700,7 +700,8 @@ static void test_directplay(void)
             void **v = *(void ***)tst;
             typedef HRESULT (WINAPI *PFN_Chk)(void *, const GUID *, const GUID *, HWND, DWORD);
             typedef ULONG   (WINAPI *PFN_Rel)(void *);
-            CHECK(((PFN_Chk)v[3])(tst, NULL, NULL, NULL, 0) == (HRESULT)0x00150005, "Voice CheckAudioSetup DV_FULLDUPLEX");
+            /* Win11 26100 (dpvoice:voice ok 1, commit 0e3d52f06): CheckAudioSetup returns DV_OK (0) */
+            CHECK(((PFN_Chk)v[3])(tst, NULL, NULL, NULL, 0) == S_OK, "Voice CheckAudioSetup DV_OK");
             ((PFN_Rel)v[2])(tst);
         }
         FreeLibrary(h_dpv);

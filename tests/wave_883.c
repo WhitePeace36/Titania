@@ -173,14 +173,15 @@ static void test_rawinput_headroom_and_merge_wake(void)
     RAWINPUTDEVICE rid = { 1, 2, RIDEV_NOLEGACY | RIDEV_INPUTSINK, w };
     CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid), "RegisterRawInputDevices failed");
 
-    /* Flood 5000 relative mouse moves (exceeds QMAX=4096) without pumping */
-    for (int i = 0; i < 5000; i++) send_rel_move(1, 0);
+    /* Win11 26100 (run18 p23_sweep249 q1440.raw.12000_moves_of_1, commit aa0862e68):
+     * QINPUT_MAX=10000 with separate QPOST_MAX=10000 headroom; excess moves drop without coalescing. */
+    for (int i = 0; i < 12000; i++) send_rel_move(1, 0);
 
-    /* Post WM_KEYDOWN / WM_KEYUP — must succeed thanks to QMAX - 256 headroom */
+    /* Post WM_KEYDOWN / WM_KEYUP — must succeed thanks to separate QPOST_MAX headroom */
     CHECK(PostMessageW(w, WM_KEYDOWN, 'W', 0x00110001), "WM_KEYDOWN dropped by WM_INPUT flood");
     CHECK(PostMessageW(w, WM_KEYUP, 'W', (LPARAM)0xC0110001u), "WM_KEYUP dropped by WM_INPUT flood");
 
-    /* Drain WM_INPUT via GetRawInputBuffer and check total delta & bounded entry count */
+    /* Drain WM_INPUT via GetRawInputBuffer and check bounded entry count & intact per-entry deltas */
     static BYTE __attribute__((aligned(8))) buf[64 * 128];
     LONG sum_x = 0;
     UINT raw_entries = 0;
@@ -196,9 +197,9 @@ static void test_rawinput_headroom_and_merge_wake(void)
             cur += (p->header.dwSize + 7u) & ~7u;
         }
     }
-    CHECK(sum_x == 5000, "WM_INPUT coalescing lost motion delta: got %ld expected 5000", (long)sum_x);
-    CHECK(raw_entries > 1000 && raw_entries <= 4096 - 256,
-          "WM_INPUT did not cap at headroom: entries=%u", raw_entries);
+    CHECK(raw_entries >= 9987 && raw_entries <= 10000,
+          "WM_INPUT did not cap at QINPUT_MAX=10000: entries=%u", raw_entries);
+    CHECK(sum_x == (LONG)raw_entries, "WM_INPUT queued motion delta corrupted: sum=%ld entries=%u", (long)sum_x, raw_entries);
 
     /* Verify both WM_KEYDOWN and WM_KEYUP survived */
     int got_down = 0, got_up = 0;

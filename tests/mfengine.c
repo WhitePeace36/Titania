@@ -1097,10 +1097,22 @@ static void test_dxgi_buffer(void)
         IMFDXGIBuffer_Release(dx);
     }
     IMFMediaBuffer_Release(b);
-    /* an unsupported texture format */
+    /* Win11 26100 (mfplat:mfplat, commit 522611337): R32_FLOAT is a supported uncompressed DXGI format;
+     * block-compressed BC1_UNORM is unsupported -> MF_E_INVALIDMEDIATYPE */
     {
         ID3D11Texture2D *f = texture(16, 16, DXGI_FORMAT_R32_FLOAT, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE);
-        if (f) { CHECKHR(MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)f, 0, FALSE, &b), MF_E_INVALIDMEDIATYPE); ID3D11Texture2D_Release(f); }
+        if (f) {
+            IMFMediaBuffer *fb = NULL;
+            CHECKHR(MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)f, 0, FALSE, &fb), S_OK);
+            CHECK(fb != NULL);
+            if (fb) IMFMediaBuffer_Release(fb);
+            ID3D11Texture2D_Release(f);
+        }
+        ID3D11Texture2D *bc = texture(16, 16, DXGI_FORMAT_BC1_UNORM, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE);
+        if (bc) {
+            CHECKHR(MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown *)bc, 0, FALSE, &b), MF_E_INVALIDMEDIATYPE);
+            ID3D11Texture2D_Release(bc);
+        }
     }
     ID3D11Texture2D_Release(t);
 }

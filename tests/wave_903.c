@@ -166,6 +166,11 @@ static void test_msvcrt_locale_and_string(void)
     CHECK(u_setlocale(LC_ALL, ".utf8") != NULL, "ucrtbase accepts .utf8");
     CHECK(m_create_locale(LC_ALL, "Japanese_Japan.3000") == NULL, "invalid codepage 3000 rejected");
     m_setlocale(LC_ALL, "C");
+    /* Win11 26100 (run22 p42_sweep344 q1440.state.{msvcrt,ucrtbase}.setlocale, commit 4dba6f498 CRTR-1):
+     * msvcrt and ucrtbase maintain independent locale state */
+    r = u_setlocale(LC_ALL, NULL);
+    CHECK(r && strcmp(r, "C") != 0, "ucrtbase locale unaffected by msvcrt setlocale(C)");
+    CHECK(u_setlocale(LC_ALL, "C") != NULL, "ucrtbase reset to C");
 
     /* 2. _wcsicmp_l exact character difference */
     CHECK(m_wcsicmp_l(L"i", L"a", NULL) == 8 && m_wcsicmp_l(L"a", L"i", NULL) == -8, "_wcsicmp_l returns diff");
@@ -199,7 +204,10 @@ static void test_msvcrt_locale_and_string(void)
     const char trail_nul[3] = { (char)0xa0, 0, 'X' };
     st = (char)0x82; p = trail_nul;
     CHECK(m_mbsrtowcs(wout, &p, 6, &st) == 1 && wout[0] == 0x3042 && wout[1] == 0 && p == NULL, "msvcrt mbsrtowcs split-at-NUL no OOB");
-    /* UCRT mbsrtowcs advances by 1 on split DBCS completion */
+    /* UCRT mbsrtowcs advances by 1 on split DBCS completion (CRTR-1: set ucrtbase locale explicitly) */
+    r = u_setlocale(LC_ALL, NULL);
+    CHECK(r && !strcmp(r, "C"), "ucrtbase locale stays C after msvcrt setlocale(.932)");
+    CHECK(u_setlocale(LC_ALL, "Japanese_Japan.932") != NULL, "ucrtbase setlocale .932");
     st = (char)0x82; p = hiragana + 1;
     CHECK(u_mbsrtowcs && u_mbsrtowcs(wout, &p, 6, &st) == 2 && wout[0] == 0x3042 && wout[1] == 0x3043 && wout[2] == 0 && p == NULL, "ucrt mbsrtowcs split DBCS");
 
@@ -220,6 +228,7 @@ static void test_msvcrt_locale_and_string(void)
     CHECK(m_wcsrtombs(mbout, &wp, 4, &st) == 4 && st == 0, "wcsrtombs clears state");
 
     m_setlocale(LC_ALL, "C");
+    CHECK(u_setlocale(LC_ALL, "C") != NULL, "ucrtbase setlocale C for wctob");
     ret = (size_t)-1;
     CHECK(m_wcstombs_s_l(&ret, NULL, 0, L"\xfffd", 1, NULL) == 0 && ret == 2, "wcstombs_s_l C-locale size query");
     ret = (size_t)-1;

@@ -217,14 +217,16 @@ static void test_mpeg4_sink_parity(void)
         CHECK(hr == S_OK && gs != NULL, "MPEG4 sink QI IMFGetService hr=0x%08lx", (unsigned long)hr);
         if (gs) IMFGetService_Release(gs);
 
+        /* Win11 26100 (run18 p19_sweep220 q1440.sinks.MFCreateMPEG4MediaSink.*, commit fe3d33dbe W18-18):
+         * GetStreamSinkByIndex / GetStreamSinkById leave *ppStreamSink untouched on OOB error. */
         IMFStreamSink *ss = (IMFStreamSink *)(uintptr_t)0xdeadbeef;
         hr = IMFMediaSink_GetStreamSinkByIndex(sink, 99, &ss);
-        CHECK(hr == MF_E_INVALIDINDEX && ss == NULL,
-              "MPEG4 GetStreamSinkByIndex invalid hr=0x%08lx", (unsigned long)hr);
+        CHECK(hr == MF_E_INVALIDINDEX && ss == (IMFStreamSink *)(uintptr_t)0xdeadbeef,
+              "MPEG4 GetStreamSinkByIndex invalid preserves out-param hr=0x%08lx", (unsigned long)hr);
         ss = (IMFStreamSink *)(uintptr_t)0xdeadbeef;
         hr = IMFMediaSink_GetStreamSinkById(sink, 99, &ss);
-        CHECK(hr == MF_E_INVALIDSTREAMNUMBER && ss == NULL,
-              "MPEG4 GetStreamSinkById invalid hr=0x%08lx", (unsigned long)hr);
+        CHECK(hr == MF_E_INVALIDSTREAMNUMBER && ss == (IMFStreamSink *)(uintptr_t)0xdeadbeef,
+              "MPEG4 GetStreamSinkById invalid preserves out-param hr=0x%08lx", (unsigned long)hr);
         IMFPresentationClock *clk = (IMFPresentationClock *)(uintptr_t)0xdeadbeef;
         hr = IMFMediaSink_GetPresentationClock(sink, &clk);
         CHECK(hr == MF_E_NO_CLOCK && clk == (IMFPresentationClock *)(uintptr_t)0xdeadbeef,
@@ -575,9 +577,11 @@ static void test_sample_grabber_parity(void)
             DWORD id_sent = 0x12345678;
             CHECK(IMFStreamSink_GetIdentifier(ss, &id_sent) == MF_E_STREAMSINK_REMOVED && id_sent == 0x12345678,
                   "Grabber post-shutdown GetIdentifier preserves out-param");
+            /* Win11 26100 SampleGrabber parity (commit 5445b1731 Wave 2W): preserves *ppHandler on MF_E_STREAMSINK_REMOVED */
             IMFMediaTypeHandler *th_sent = (IMFMediaTypeHandler *)(uintptr_t)0xdeadbeef;
-            CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &th_sent) == MF_E_STREAMSINK_REMOVED && th_sent == NULL,
-                  "Grabber post-shutdown GetMediaTypeHandler returns MF_E_STREAMSINK_REMOVED");
+            CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &th_sent) == MF_E_STREAMSINK_REMOVED &&
+                  th_sent == (IMFMediaTypeHandler *)(uintptr_t)0xdeadbeef,
+                  "Grabber post-shutdown GetMediaTypeHandler preserves out-param");
             IMFMediaEvent *ev_sent = (IMFMediaEvent *)(uintptr_t)0xdeadbeef;
             CHECK(IMFStreamSink_GetEvent(ss, MF_EVENT_FLAG_NO_WAIT, &ev_sent) == MF_E_STREAMSINK_REMOVED && ev_sent == NULL,
                   "Grabber post-shutdown GetEvent zeroes *ev");

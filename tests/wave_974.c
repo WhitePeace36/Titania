@@ -244,8 +244,9 @@ static void test_listbox(void)
     int sel[8] = { -1, -1, -1 };
     CHECK(SendMessageW(h, LB_GETSELITEMS, 8, (LPARAM)sel) == 2 && sel[0] == 1 && sel[1] == 2, "LB_GETSELITEMS valid");
     CHECK(SendMessageW(h, LB_GETSELITEMS, 0, 0) == 0, "LB_GETSELITEMS zero");
-    RECT rc;
-    CHECK(SendMessageW(h, LB_GETITEMRECT, 0, (LPARAM)&rc) == 0, "LB_GETITEMRECT valid");
+    /* Win11 26100 (comctl32:listbox ok 6542, commit ef2fbf7c1): LB_GETITEMRECT returns 1 on valid visible item */
+    RECT rc = { -1, -1, -1, -1 };
+    CHECK(SendMessageW(h, LB_GETITEMRECT, 0, (LPARAM)&rc) == 1 && rc.right > rc.left && rc.bottom > rc.top, "LB_GETITEMRECT valid");
     DestroyWindow(h);
 }
 

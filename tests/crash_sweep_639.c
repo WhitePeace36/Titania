@@ -516,7 +516,9 @@ static void test_evr_and_renderers(void)
             mt.pbFormat = (BYTE *)&vih;
             for (int i = 0; i < 4; i++) {
                 mt.subtype = *subs[i];
-                CHECK(pin->lpVtbl->QueryAccept(pin, &mt) == S_OK);
+                /* Win11 26100 (quartz:videorenderer ok 2515, commit 40ffa149f): VMR7 rejects MEDIASUBTYPE_RGB8 */
+                HRESULT want = (k == 1 && i == 0) ? S_FALSE : S_OK;
+                CHECK(pin->lpVtbl->QueryAccept(pin, &mt) == want);
             }
             mt.formattype = FORMAT_None_;
             CHECK(pin->lpVtbl->QueryAccept(pin, &mt) == S_FALSE);

@@ -4961,7 +4961,7 @@ static void test_fwpuclnt_428(void)
     memset(&flt, 0, sizeof flt);
     flt.filterKey = kFilterKey;
     flt.displayData.name = (WCHAR *)L"Filter428";
-    flt.flags = 0x10; /* FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT */
+    flt.flags = 0x04; /* FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT (Win11 SDK fwpmtypes.h, commit 678e33ac4 CONST-2) */
     flt.providerKey = (GUID *)&kProvKey;
     flt.layerKey = kLayerOutV4;
     flt.subLayerKey = kSubKey;

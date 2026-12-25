@@ -568,11 +568,18 @@ static void test_review_regressions(void)
             if (mad) {
                 void **vt = *(void ***)mad;
                 typedef HRESULT (WINAPI *get_ul_t)(void *, ULONG *);
+                typedef HRESULT (WINAPI *get_fmt_t)(void *, void *);
                 ULONG v = 0;
-                /* slot 3 = get_FrequencyDivider, slot 15 = get_DualMode (last slot) */
-                CHECK_HR(((get_ul_t)vt[3])(mad, &v), S_OK);   /* (Win11 26100, sweep123 slots.573) */
+                BYTE fmt_buf[64];
+                /* slot 3 = get_FrequencyDivider, slot 13 = get_DualMode (Win11 26100, run7 sweep123 slots.573/574,
+                 * commit d45f4f736), slot 15 = get_AudioFormat (VFW_E_NOT_CONNECTED when unconnected) */
+                CHECK_HR(((get_ul_t)vt[3])(mad, &v), S_OK);
                 CHECK(v == 1);
-                CHECK_HR(((get_ul_t)vt[15])(mad, &v), E_NOTIMPL);
+                v = 0x5555;
+                CHECK_HR(((get_ul_t)vt[13])(mad, &v), S_OK);
+                CHECK(v == 0);
+                memset(fmt_buf, 0, sizeof fmt_buf);
+                CHECK_HR(((get_fmt_t)vt[15])(mad, fmt_buf), VFW_E_NOT_CONNECTED);
                 IUnknown_Release(mad);
             }
             CHECK(IBaseFilter_Release(ma) == 0);
@@ -599,12 +606,18 @@ static void test_review_regressions(void)
             if (ddv) {
                 void **vt = *(void ***)ddv;
                 typedef HRESULT (WINAPI *get_dw_t)(void *, DWORD *);
+                typedef HRESULT (WINAPI *set_dw_t)(void *, DWORD);
                 typedef HRESULT (WINAPI *set_def_t)(void *);
                 DWORD sw = 0;
-                /* slot 3 = GetSwitches, slot 26 = SetDefault (deep slot) */
-                CHECK_HR(((get_dw_t)vt[3])(ddv, &sw), S_OK);   /* (Win11 26100, sweep123 slots.601) */
+                /* slot 3 = GetSwitches, slot 4 = SetSwitches, slot 12 = SetDefault (19-slot amvideo.h vtable;
+                 * Win11 26100 run7 sweep123 slots.601, commit d45f4f736) */
+                CHECK_HR(((get_dw_t)vt[3])(ddv, &sw), S_OK);
                 CHECK(sw == 0xFF);
-                CHECK_HR(((set_def_t)vt[26])(ddv), E_NOTIMPL);
+                CHECK_HR(((set_dw_t)vt[4])(ddv, 0), S_OK);
+                CHECK_HR(((set_def_t)vt[12])(ddv), S_OK);
+                sw = 0;
+                CHECK_HR(((get_dw_t)vt[3])(ddv, &sw), S_OK);
+                CHECK(sw == 0xFF);
                 IUnknown_Release(ddv);
             }
             CHECK(IBaseFilter_Release(vr) == 0);
@@ -617,9 +630,14 @@ static void test_review_regressions(void)
             CHECK_HR(IBaseFilter_QueryInterface(dsr, &kIID_IDirectSound3DBuffer, (void **)&ds3d), S_OK);
             if (ds3d) {
                 void **vt = *(void ***)ds3d;
+                typedef HRESULT (WINAPI *get_pos_t)(void *, float *);
                 typedef HRESULT (WINAPI *set_pos_t)(void *, float, float, float, DWORD);
-                /* slot 15 = SetPosition(x,y,z,apply) — 20 bytes of args on i386 __stdcall */
-                CHECK_HR(((set_pos_t)vt[15])(ds3d, 1.0f, 2.0f, 3.0f, 0), E_NOTIMPL);
+                float pos[3] = { 0.0f, 0.0f, 0.0f };
+                /* slot 10 = GetPosition, slot 19 = SetPosition(x,y,z,apply) — 20 bytes of args on i386 __stdcall
+                 * (dsound.h vtable, commit d45f4f736) */
+                CHECK_HR(((set_pos_t)vt[19])(ds3d, 1.0f, 2.0f, 3.0f, 0), S_OK);
+                CHECK_HR(((get_pos_t)vt[10])(ds3d, pos), S_OK);
+                CHECK(pos[0] == 1.0f && pos[1] == 2.0f && pos[2] == 3.0f);
                 IUnknown_Release(ds3d);
             }
             CHECK(IBaseFilter_Release(dsr) == 0);

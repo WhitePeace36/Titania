@@ -189,24 +189,38 @@ def fuzz():
 def run_mode(mode, tmp):
     env = dict(os.environ)
     env.pop('XDG_RUNTIME_DIR', None)
+    # Commits 07fcaf21f & 1a2b70ca5 (ENV-7): /tmp fallback ignores TMPDIR unless TITANIA_TEST_HOOKS=1 + TITANIA_TEST_TMP
     env['TMPDIR'] = tmp
+    env['TITANIA_TEST_HOOKS'] = '1'
+    env['TITANIA_TEST_TMP'] = tmp
     r = subprocess.run([TITANIA, 'comlocal.exe', mode], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
     out = r.stdout.decode(errors='replace')
-    check('COMMODE OK' in out, '%s with TMPDIR=%s: %s' % (mode, tmp, out.strip()[-300:]))
+    check('COMMODE OK' in out, '%s with TITANIA_TEST_TMP=%s: %s' % (mode, tmp, out.strip()[-300:]))
 
 def dirs():
     base = tempfile.mkdtemp(prefix='comlocal-dirs-', dir=os.environ.get('TMPDIR'))
     try:
         uid = os.getuid()
-        # a directory with another mode at the predictable name
+        # a directory with another mode at the predictable name: skipped (left empty), falls back to private .1 (07fcaf21f/1a2b70ca5)
         t1 = base + '/open'; os.makedirs(t1 + '/titania-%d' % uid); os.chmod(t1 + '/titania-%d' % uid, 0o755)
-        run_mode('nocom', t1)
+        run_mode('comok', t1)
         check(os.listdir(t1 + '/titania-%d' % uid) == [], 'nothing made in a 0755 directory')
-        # a symlink to somewhere else
+        st1 = os.lstat(t1 + '/titania-%d.1' % uid)
+        check(stat.S_ISDIR(st1.st_mode) and stat.S_IMODE(st1.st_mode) == 0o700 and st1.st_uid == uid, '0755 fallback .1 is private')
+        # a symlink to somewhere else: skipped (victim left empty), falls back to private .1
         t2 = base + '/link'; victim = base + '/victim'; os.makedirs(t2); os.makedirs(victim, 0o700)
         os.symlink(victim, t2 + '/titania-%d' % uid)
-        run_mode('nocom', t2)
+        run_mode('comok', t2)
         check(os.listdir(victim) == [], 'nothing made through a symlink')
+        st2 = os.lstat(t2 + '/titania-%d.1' % uid)
+        check(stat.S_ISDIR(st2.st_mode) and stat.S_IMODE(st2.st_mode) == 0o700 and st2.st_uid == uid, 'symlink fallback .1 is private')
+        # all 16 fallback slots (titania-<uid> and .1..15) pre-planted with 0755 -> COM refuses to start
+        t4 = base + '/full'; os.makedirs(t4)
+        slots = [t4 + '/titania-%d' % uid] + [t4 + '/titania-%d.%d' % (uid, i) for i in range(1, 16)]
+        for s in slots:
+            os.makedirs(s); os.chmod(s, 0o755)
+        run_mode('nocom', t4)
+        check(all(os.listdir(s) == [] for s in slots), 'nothing made when all 16 slots are 0755')
         # a parent others may write to without the sticky bit: our directory could be renamed away (review 103 R5)
         t5 = base + '/nonsticky'; os.makedirs(t5); os.chmod(t5, 0o777)
         run_mode('nocom', t5)
