@@ -119,8 +119,9 @@ static NTSTATUS custom_mb_to_wc(const CPTABLEINFO_ *info, WCHAR *dst, DWORD dst_
             if (full <= 0) return ST_SUCCESS;
             NlsScratch<WCHAR> tmp;
             if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
-            tt_utf8_to_utf16(src, (int)srclen, tmp.ptr, full);
-            DWORD copy = dst_wchars < (DWORD)full ? dst_wchars : (DWORD)full;
+            int got = tt_utf8_to_utf16(src, (int)srclen, tmp.ptr, full);
+            if (got <= 0) return ST_SUCCESS;
+            DWORD copy = dst_wchars < (DWORD)got ? dst_wchars : (DWORD)got;
             if (dst && copy) memcpy(dst, tmp.ptr, (size_t)copy * sizeof(WCHAR));
             *out_n = copy;
             return ST_SUCCESS;
@@ -141,14 +142,17 @@ static NTSTATUS custom_mb_to_wc(const CPTABLEINFO_ *info, WCHAR *dst, DWORD dst_
         if (full <= 0) return ST_SUCCESS;
         if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
         if ((DWORD)full <= dst_wchars) {
-            *out_n = (DWORD)tt_cp_mbstowcs(t, 0, src, (int)srclen, dst, dlim);
+            int got = tt_cp_mbstowcs(t, 0, src, (int)srclen, dst, dlim);
+            *out_n = got > 0 ? (DWORD)got : 0;
             return ST_SUCCESS;
         }
         NlsScratch<WCHAR> tmp;
         if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
-        tt_cp_mbstowcs(t, 0, src, (int)srclen, tmp.ptr, full);
-        if (dst_wchars) memcpy(dst, tmp.ptr, (size_t)dst_wchars * sizeof(WCHAR));
-        *out_n = dst_wchars;
+        int got = tt_cp_mbstowcs(t, 0, src, (int)srclen, tmp.ptr, full);
+        if (got <= 0) return ST_SUCCESS;
+        DWORD copy = dst_wchars < (DWORD)got ? dst_wchars : (DWORD)got;
+        if (copy) memcpy(dst, tmp.ptr, (size_t)copy * sizeof(WCHAR));
+        *out_n = copy;
         return ST_SUCCESS;
     }
     NTSTATUS pst = ST_SUCCESS;
@@ -201,15 +205,22 @@ static NTSTATUS custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstle
         if (full <= 0) return ST_SUCCESS;
         if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
         if ((DWORD)full <= dstlen) {
-            *out_n = (DWORD)tt_utf16_to_utf8(src, (int)src_wchars, dst, dlim);
+            int got = tt_utf16_to_utf8(src, (int)src_wchars, dst, dlim);
+            *out_n = got > 0 ? (DWORD)got : 0;
             return ST_SUCCESS;
         }
         NlsScratch<char> tmp;
         if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
-        tt_utf16_to_utf8(src, (int)src_wchars, tmp.ptr, full);
-        while (dstlen && ((unsigned char)tmp.ptr[dstlen] & 0xC0) == 0x80) dstlen--;   /* whole characters only */
-        if (dstlen) memcpy(dst, tmp.ptr, dstlen);
-        *out_n = dstlen;
+        int got = tt_utf16_to_utf8(src, (int)src_wchars, tmp.ptr, full);
+        if (got <= 0) return ST_SUCCESS;
+        DWORD copy = dstlen;
+        if ((DWORD)got <= copy) {
+            copy = (DWORD)got;
+        } else {
+            while (copy && ((unsigned char)tmp.ptr[copy] & 0xC0) == 0x80) copy--;   /* whole characters only */
+        }
+        if (copy) memcpy(dst, tmp.ptr, copy);
+        *out_n = copy;
         return ST_SUCCESS;
     }
     if (!info->WideCharTable) {
@@ -224,7 +235,8 @@ static NTSTATUS custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstle
         if (full <= 0) return ST_SUCCESS;
         if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
         if ((DWORD)full <= dstlen) {
-            *out_n = (DWORD)tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, dlim, nullptr, nullptr);
+            int got = tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, dlim, nullptr, nullptr);
+            *out_n = got > 0 ? (DWORD)got : 0;
             return ST_SUCCESS;
         }
         *out_n = cp_wcstombs_whole(t, src, src_wchars, dst, dstlen);
@@ -276,14 +288,17 @@ static NTSTATUS cp_mb_to_wc(UINT cp, WCHAR *dst, DWORD dst_wchars, const char *s
         if (full <= 0) return ST_SUCCESS;
         if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
         if ((DWORD)full <= dst_wchars) {
-            *out_n = (DWORD)tt_utf8_to_utf16(src, (int)srclen, dst, dlim);
+            int got = tt_utf8_to_utf16(src, (int)srclen, dst, dlim);
+            *out_n = got > 0 ? (DWORD)got : 0;
             return ST_SUCCESS;
         }
         NlsScratch<WCHAR> tmp;
         if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
-        tt_utf8_to_utf16(src, (int)srclen, tmp.ptr, full);
-        if (dst_wchars) memcpy(dst, tmp.ptr, (size_t)dst_wchars * sizeof(WCHAR));
-        *out_n = dst_wchars;
+        int got = tt_utf8_to_utf16(src, (int)srclen, tmp.ptr, full);
+        if (got <= 0) return ST_SUCCESS;
+        DWORD copy = dst_wchars < (DWORD)got ? dst_wchars : (DWORD)got;
+        if (copy) memcpy(dst, tmp.ptr, (size_t)copy * sizeof(WCHAR));
+        *out_n = copy;
         return ST_SUCCESS;
     }
     const cp_table *t = tt_cp_find(cp);
@@ -298,14 +313,17 @@ static NTSTATUS cp_mb_to_wc(UINT cp, WCHAR *dst, DWORD dst_wchars, const char *s
     if (full <= 0) return ST_SUCCESS;
     if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
     if ((DWORD)full <= dst_wchars) {
-        *out_n = (DWORD)tt_cp_mbstowcs(t, 0, src, (int)srclen, dst, dlim);
+        int got = tt_cp_mbstowcs(t, 0, src, (int)srclen, dst, dlim);
+        *out_n = got > 0 ? (DWORD)got : 0;
         return ST_SUCCESS;
     }
     NlsScratch<WCHAR> tmp;
     if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
-    tt_cp_mbstowcs(t, 0, src, (int)srclen, tmp.ptr, full);
-    if (dst_wchars) memcpy(dst, tmp.ptr, (size_t)dst_wchars * sizeof(WCHAR));
-    *out_n = dst_wchars;
+    int got = tt_cp_mbstowcs(t, 0, src, (int)srclen, tmp.ptr, full);
+    if (got <= 0) return ST_SUCCESS;
+    DWORD copy = dst_wchars < (DWORD)got ? dst_wchars : (DWORD)got;
+    if (copy) memcpy(dst, tmp.ptr, (size_t)copy * sizeof(WCHAR));
+    *out_n = copy;
     return ST_SUCCESS;
 }
 
@@ -326,15 +344,22 @@ static NTSTATUS cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, 
         if (full <= 0) return ST_SUCCESS;
         if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
         if ((DWORD)full <= dstlen) {
-            *out_n = (DWORD)tt_utf16_to_utf8(src, (int)src_wchars, dst, dlim);
+            int got = tt_utf16_to_utf8(src, (int)src_wchars, dst, dlim);
+            *out_n = got > 0 ? (DWORD)got : 0;
             return ST_SUCCESS;
         }
         NlsScratch<char> tmp;
         if (!tmp.alloc((size_t)full)) return ST_NO_MEMORY;
-        tt_utf16_to_utf8(src, (int)src_wchars, tmp.ptr, full);
-        while (dstlen && ((unsigned char)tmp.ptr[dstlen] & 0xC0) == 0x80) dstlen--;   /* whole characters only */
-        if (dstlen) memcpy(dst, tmp.ptr, dstlen);
-        *out_n = dstlen;
+        int got = tt_utf16_to_utf8(src, (int)src_wchars, tmp.ptr, full);
+        if (got <= 0) return ST_SUCCESS;
+        DWORD copy = dstlen;
+        if ((DWORD)got <= copy) {
+            copy = (DWORD)got;
+        } else {
+            while (copy && ((unsigned char)tmp.ptr[copy] & 0xC0) == 0x80) copy--;   /* whole characters only */
+        }
+        if (copy) memcpy(dst, tmp.ptr, copy);
+        *out_n = copy;
         return ST_SUCCESS;
     }
     const cp_table *t = tt_cp_find(cp);
@@ -349,7 +374,8 @@ static NTSTATUS cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, 
     if (full <= 0) return ST_SUCCESS;
     if (!dst) { *out_n = (DWORD)full; return ST_SUCCESS; }
     if ((DWORD)full <= dstlen) {
-        *out_n = (DWORD)tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, dlim, nullptr, nullptr);
+        int got = tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, dlim, nullptr, nullptr);
+        *out_n = got > 0 ? (DWORD)got : 0;
         return ST_SUCCESS;
     }
     *out_n = cp_wcstombs_whole(t, src, src_wchars, dst, dstlen);

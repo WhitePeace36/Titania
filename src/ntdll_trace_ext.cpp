@@ -432,17 +432,8 @@ void release_trace_db(RTL_TRACE_DATABASE_ *db)
     }
 }
 
-struct TraceHashUndo {
-    RTL_TRACE_DATABASE_ *db;
-    void *heap;
-};
-
-void trace_hash_undo(void *p)
-{
-    auto *u = (TraceHashUndo *)p;
-    free(u->heap);
-    release_trace_db(u->db);
-}
+void release_trace_db_undo(void *p) { release_trace_db((RTL_TRACE_DATABASE_ *)p); }
+void trace_free_undo(void *p) { free(p); }
 
 struct TraceHeapGuard {
     void *p = nullptr;
@@ -568,10 +559,11 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseAdd(RTL_TRACE_DATABASE_ *db, ULONG coun
     memcpy(local_trace, trace, trace_bytes);
     ULONG h;
     {
-        TraceHashUndo undo_ctx = { db, heap_trace.p };
-        tt::UnwindUndo hash_guard(&undo_ctx, trace_hash_undo, true);
+        tt::UnwindUndo db_guard(db, release_trace_db_undo, true);
+        tt::UnwindUndo heap_guard(heap_trace.p, trace_free_undo, true);
         h = compute_trace_hash(db, count, local_trace);
-        hash_guard.end();
+        heap_guard.end();
+        db_guard.end();
     }
 
     pthread_mutex_lock(&db->Lock);
@@ -641,10 +633,11 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseFind(RTL_TRACE_DATABASE_ *db, ULONG cou
     memcpy(local_trace, trace, trace_bytes);
     ULONG h;
     {
-        TraceHashUndo undo_ctx = { db, heap_trace.p };
-        tt::UnwindUndo hash_guard(&undo_ctx, trace_hash_undo, true);
+        tt::UnwindUndo db_guard(db, release_trace_db_undo, true);
+        tt::UnwindUndo heap_guard(heap_trace.p, trace_free_undo, true);
         h = compute_trace_hash(db, count, local_trace);
-        hash_guard.end();
+        heap_guard.end();
+        db_guard.end();
     }
 
     pthread_mutex_lock(&db->Lock);

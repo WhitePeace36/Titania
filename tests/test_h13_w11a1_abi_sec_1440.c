@@ -439,6 +439,35 @@ static void test_h13t1_and_h13t19_host_stack_and_signing(void)
 /* ============================================================================
  * 3. H13T-7: CPTABLEINFO sub-table probes, >INT_MAX srclen, fallible buffers
  * ============================================================================ */
+typedef struct {
+    volatile LONG stop;
+    char mb[64];
+    WCHAR wc[32];
+} nls_race_ctx_t;
+
+static DWORD WINAPI nls_race_writer(LPVOID p)
+{
+    nls_race_ctx_t *c = (nls_race_ctx_t *)p;
+    static const char mb_u8[48] = {
+        '\xE3','\x81','\x82','\xE3','\x81','\x82','\xE3','\x81','\x82','\xE3','\x81','\x82',
+        '\xE3','\x81','\x82','\xE3','\x81','\x82','\xE3','\x81','\x82','\xE3','\x81','\x82',
+        '\xE3','\x81','\x82','\xE3','\x81','\x82','\xE3','\x81','\x82','\xE3','\x81','\x82',
+        '\xE3','\x81','\x82','\xE3','\x81','\x82','\xE3','\x81','\x82','\xE3','\x81','\x82'
+    };
+    int toggle = 0;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        toggle ^= 1;
+        if (toggle) {
+            memcpy(c->mb, mb_u8, 48);
+            for (int i = 0; i < 24; i++) c->wc[i] = 0x3042;
+        } else {
+            memset(c->mb, 'Z', 48);
+            for (int i = 0; i < 24; i++) c->wc[i] = L'Z';
+        }
+    }
+    return 0;
+}
+
 static void test_h13t7_cptable_and_srclen(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -540,6 +569,37 @@ static void test_h13t7_cptable_and_srclen(void)
         st = pCP2U(&ci, partial, sizeof(partial), &reslen, "ABCDEF", 6);
         CHECK(st == 0 && reslen == 4 && partial[0] == 'A' && partial[1] == 'B',
               "H13T-7 UTF-8 partial st=0x%lx res=%lu", (unsigned long)st, (unsigned long)reslen);
+    }
+
+    /* 6) R1 #2: Concurrent src mutation during partial UTF-8 conversion must never copy uninit bytes or OOB-trim */
+    {
+        nls_race_ctx_t rctx;
+        memset(&rctx, 0, sizeof(rctx));
+        memset(rctx.mb, 'A', sizeof(rctx.mb));
+        for (int i = 0; i < 32; i++) rctx.wc[i] = L'A';
+        HANDLE wt = CreateThread(NULL, 0, nls_race_writer, &rctx, 0, NULL);
+        CHECK(wt != NULL, "R1 #2 spawn nls_race_writer");
+        if (wt) {
+            memset(&ci, 0, sizeof(ci));
+            ci.CodePage = 65001;
+            ci.MaximumCharacterSize = 4;
+            int bad = 0;
+            for (int iter = 0; iter < 500; iter++) {
+                WCHAR wout[8];
+                DWORD wres = 0xDEAD;
+                st = pCP2U(&ci, wout, sizeof(wout), &wres, rctx.mb, 48);
+                if (st != 0 || wres > sizeof(wout) || (wres & 1u)) { bad++; break; }
+
+                char mout[10];
+                DWORD mres = 0xDEAD;
+                st = pU2CP(&ci, mout, sizeof(mout), &mres, rctx.wc, 24 * sizeof(WCHAR));
+                if (st != 0 || mres > sizeof(mout)) { bad++; break; }
+            }
+            InterlockedExchange(&rctx.stop, 1);
+            WaitForSingleObject(wt, 3000);
+            CloseHandle(wt);
+            CHECK(bad == 0, "R1 #2 concurrent src mutation during partial UTF-8 conversion bad=%d", bad);
+        }
     }
 
     VirtualFree(noacc, 0, MEM_RELEASE);
@@ -695,6 +755,13 @@ static void test_h13t16_canon_domain_and_fullpath(void)
  * ============================================================================ */
 static volatile int g_hash_should_throw = 0;
 
+__attribute__((noinline))
+static void clobber_stack_4k(void)
+{
+    volatile unsigned char buf[4096];
+    for (size_t i = 0; i < sizeof(buf); i++) buf[i] = 0xA5;
+}
+
 static ULONG WINAPI throwing_trace_hash(ULONG count, void **trace)
 {
     if (g_hash_should_throw)
@@ -731,7 +798,7 @@ static void test_h13t15_trace_db_unwind_and_validate(void)
     void *frames[128]; /* > 64 stack fast-path to exercise heap allocation + UnwindUndo free */
     for (int i = 0; i < 128; i++) frames[i] = (void *)(uintptr_t)(0x10000 + i * 16);
 
-    /* Unwind inside HashFunction during Add and Find */
+    /* Unwind inside HashFunction during Add and Find; clobber 4 KiB stack after each longjmp (R1 #1) */
     g_hash_should_throw = 1;
     int caught = 0;
     for (int iter = 0; iter < 16; iter++) {
@@ -741,12 +808,14 @@ static void test_h13t15_trace_db_unwind_and_validate(void)
             END_SAFE();
         } else if (g_veh_caught_code == 0xE0001440u) {
             caught++;
+            clobber_stack_4k();
         }
         if (TRY_SAFE(0xE0001440u)) {
             pFind(db, 128, frames, &blk);
             END_SAFE();
         } else if (g_veh_caught_code == 0xE0001440u) {
             caught++;
+            clobber_stack_4k();
         }
     }
     CHECK(caught == 32, "H13T-15 SEH caught in Add/Find count=%d (want 32)", caught);
