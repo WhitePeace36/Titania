@@ -206,11 +206,11 @@ static void test_h13x15_appmodel_ext(HMODULE kb)
 
 /* ---- 3. H13X-12: kernelbase_state_ext.cpp WIL Failure Watcher ---- */
 typedef void (WINAPI *WilCb_t)(void *, const void *);
-typedef HRESULT (WINAPI *WilSubscribe_t)(WilCb_t, void *, void **);
+typedef HRESULT (WINAPI *WilSubscribe_t)(WilCb_t, void *, DWORD, void **);
 typedef void (WINAPI *WilUnsubscribe_t)(void *);
 typedef void (WINAPI *WilSuspend_t)(void *);
 typedef void (WINAPI *WilResume_t)(void *);
-typedef void (WINAPI *WilNotify_t)(const void *);
+typedef void (WINAPI *WilNotify_t)(UINT32, const void *, void *);
 
 static volatile LONG g_wil_calls;
 static volatile LONG g_wil_seh_ok;
@@ -258,32 +258,32 @@ static void test_h13x12_wil(HMODULE kb)
 
     /* Unmapped and non-executable callback addresses must be rejected */
     void *sub = NULL;
-    HRESULT hr = pSub((WilCb_t)(uintptr_t)0x1000, NULL, &sub);
+    HRESULT hr = pSub((WilCb_t)(uintptr_t)0x1000, NULL, 0, &sub);
     CHECK(hr == E_INVALIDARG, "unmapped cb expected E_INVALIDARG, got 0x%08lx", (unsigned long)hr);
     char non_exec[16] = {0};
-    hr = pSub((WilCb_t)(void *)non_exec, NULL, &sub);
+    hr = pSub((WilCb_t)(void *)non_exec, NULL, 0, &sub);
     CHECK(hr == E_INVALIDARG, "non-exec cb expected E_INVALIDARG, got 0x%08lx", (unsigned long)hr);
 
     /* Valid callback with Win32 syscall + SEH */
     int tag_ctx = 123, tag_info = 456;
-    hr = pSub(wil_test_cb, &tag_ctx, &sub);
+    hr = pSub(wil_test_cb, &tag_ctx, 0, &sub);
     CHECK(hr == S_OK && sub != NULL, "valid subscribe failed: 0x%08lx", (unsigned long)hr);
     if (hr == S_OK && sub) {
-        pNotify(&tag_info);
+        pNotify(0, &tag_info, NULL);
         CHECK(g_wil_calls == 1 && g_wil_seh_ok == 1 && g_wil_seen_ctx == &tag_ctx && g_wil_seen_info == &tag_info,
               "notify mismatch: calls=%ld seh=%ld", g_wil_calls, g_wil_seh_ok);
         pSusp(sub);
-        pNotify(&tag_info);
+        pNotify(0, &tag_info, NULL);
         CHECK(g_wil_calls == 1, "suspended watcher still fired");
         pRes(sub);
-        pNotify(&tag_info);
+        pNotify(0, &tag_info, NULL);
         CHECK(g_wil_calls == 2 && g_wil_seh_ok == 2, "resumed watcher failed: calls=%ld seh=%ld", g_wil_calls, g_wil_seh_ok);
         pUnsub(sub);
     }
 
     /* Exception unwinding OUT of WilFailureNotifyWatchers (caught outside via VEH + longjmp) */
     void *sub_unwind = NULL;
-    hr = pSub(wil_unwind_cb, NULL, &sub_unwind);
+    hr = pSub(wil_unwind_cb, NULL, 0, &sub_unwind);
     CHECK(hr == S_OK && sub_unwind != NULL, "unwind cb subscribe failed: 0x%08lx", (unsigned long)hr);
     if (hr == S_OK && sub_unwind) {
         int unwound = 0;
@@ -292,7 +292,7 @@ static void test_h13x12_wil(HMODULE kb)
             g_jmp_code = 0xE0001440u;
             if (setjmp(g_jmp) == 0) {
                 InterlockedExchange(&g_jmp_armed, 1);
-                pNotify(&tag_info);
+                pNotify(0, &tag_info, NULL);
                 InterlockedExchange(&g_jmp_armed, 0);
             } else {
                 unwound++;
@@ -314,10 +314,10 @@ static void test_h13x12_wil(HMODULE kb)
         stub[0] = 0xC2; stub[1] = 0x08; stub[2] = 0x00; /* ret 8 */
 #endif
         void *sub2 = NULL;
-        hr = pSub((WilCb_t)(void *)stub, NULL, &sub2);
+        hr = pSub((WilCb_t)(void *)stub, NULL, 0, &sub2);
         CHECK(hr == S_OK && sub2 != NULL, "stub subscribe failed: 0x%08lx", (unsigned long)hr);
         VirtualFree(stub, 0, MEM_RELEASE);
-        pNotify(&tag_info); /* must skip freed stub without crashing */
+        pNotify(0, &tag_info, NULL); /* must skip freed stub without crashing */
         if (sub2) pUnsub(sub2);
     }
 }

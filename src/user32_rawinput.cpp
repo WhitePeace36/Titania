@@ -1241,21 +1241,48 @@ static void inject_mouse(const MOUSEINPUT_ &m)
     if (f & 0x800) tt_user_on_pointer_axis(w, false, (int)m.mouseData);
     if (f & 0x1000) tt_user_on_pointer_axis(w, true, (int)m.mouseData);
 }
-extern "C" bool tt_user_remote_send_input_key(HWND target, WORD vk, WORD scan, DWORD flags, DWORD time_ms, uint64_t extra)
+template <class Fn>
+static inline __attribute__((always_inline)) void with_remote_send_input(uint64_t extra, Fn &&fn)
 {
-    if (!tt_window_get(focus_hwnd) && !tt_window_get(active_hwnd) && (!target || !tt_window_get(target)))
-        return false;
-    note_input();
+    if (tt_thread_has_teb()) {
+        bool prev_in = false, prev_rem = false;
+        ULONG_PTR prev_extra = 0;
+        tt::UnwindUndo on_flags([&] {
+            prev_in = in_send_input; prev_rem = in_remote_send_input;
+            return (void *)(uintptr_t)((prev_in ? 1u : 0u) | (prev_rem ? 2u : 0u));
+        }, [](void *p) {
+            uintptr_t v = (uintptr_t)p;
+            in_send_input = (v & 1u) != 0;
+            in_remote_send_input = (v & 2u) != 0;
+        });
+        tt::UnwindUndo on_extra([&] { return (void *)(prev_extra = injected_extra); }, [](void *p) { injected_extra = (ULONG_PTR)p; });
+        in_send_input = true;
+        in_remote_send_input = true;
+        injected_extra = (ULONG_PTR)extra;
+        fn();
+        on_extra.back();
+        in_send_input = prev_in;
+        in_remote_send_input = prev_rem;
+        injected_extra = prev_extra;
+        return;
+    }
     bool prev_in = in_send_input, prev_rem = in_remote_send_input;
     ULONG_PTR prev_extra = injected_extra;
     in_send_input = true;
     in_remote_send_input = true;
     injected_extra = (ULONG_PTR)extra;
-    KEYBDINPUT_ ki = { vk, scan, flags, time_ms, (ULONG_PTR)extra };
-    inject_key(ki);
+    fn();
     in_send_input = prev_in;
     in_remote_send_input = prev_rem;
     injected_extra = prev_extra;
+}
+extern "C" bool tt_user_remote_send_input_key(HWND target, WORD vk, WORD scan, DWORD flags, DWORD time_ms, uint64_t extra)
+{
+    if (!tt_window_get(focus_hwnd) && !tt_window_get(active_hwnd) && (!target || !tt_window_get(target)))
+        return false;
+    note_input();
+    KEYBDINPUT_ ki = { vk, scan, flags, time_ms, (ULONG_PTR)extra };
+    with_remote_send_input(extra, [&] { inject_key(ki); });
     return true;
 }
 extern "C" bool tt_user_remote_send_input_mouse(HWND target, LONG dx, LONG dy, DWORD data, DWORD flags, DWORD time_ms,
@@ -1266,19 +1293,11 @@ extern "C" bool tt_user_remote_send_input_mouse(HWND target, LONG dx, LONG dy, D
     if (require_hit && !cap && !hit) return false;
     if (!cap && !hit && !tt_window_get(active_hwnd) && (!target || !tt_window_get(target))) return false;
     note_input();
-    bool prev_in = in_send_input, prev_rem = in_remote_send_input;
-    ULONG_PTR prev_extra = injected_extra;
-    in_send_input = true;
-    in_remote_send_input = true;
-    injected_extra = (ULONG_PTR)extra;
     /* Sync shared cursor before injecting so button/wheel lands at sender's SetCursorPos coords */
     POINT cur;
     tt_shm_cursor_sync(&cur);
     MOUSEINPUT_ mi = { dx, dy, data, flags, time_ms, (ULONG_PTR)extra };
-    inject_mouse(mi);
-    in_send_input = prev_in;
-    in_remote_send_input = prev_rem;
-    injected_extra = prev_extra;
+    with_remote_send_input(extra, [&] { inject_mouse(mi); });
     return true;
 }
 static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
@@ -1296,13 +1315,16 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
     for (UINT i = 0; i < n; i++)
         if (in[i].type == 2 /* INPUT_HARDWARE */) { tt_set_last_error(120 /* ERROR_CALL_NOT_IMPLEMENTED */); return 0; }
     note_input();
-    bool prev_in = in_send_input;
-    ULONG_PTR prev_extra = injected_extra;
+    bool prev_in = false;
+    ULONG_PTR prev_extra = 0;
+    tt::UnwindUndo on_in([&] { return (void *)(uintptr_t)(prev_in = in_send_input); }, [](void *p) { in_send_input = p != nullptr; });
+    tt::UnwindUndo on_extra([&] { return (void *)(prev_extra = injected_extra); }, [](void *p) { injected_extra = (ULONG_PTR)p; });
     in_send_input = true;
     for (UINT i = 0; i < n; i++) {
         if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; inject_key(in[i].ki); }
         else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; inject_mouse(in[i].mi); }
     }
+    on_extra.back();
     in_send_input = prev_in;
     injected_extra = prev_extra;
     return n;

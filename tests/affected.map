@@ -13776,3 +13776,7 @@ src/crypt_asn1.cpp                   ^test_h13_w11_def1_1440\b
 src/spawn.cpp                        ^test_h13_w11_def1_1440\b
 src/ntdll_thread.cpp                 ^test_h13_w11_def1_1440\b
 tests/test_h13_w11_def1_1440.c       ^test_h13_w11_def1_1440\b
+# test_h13_sib_pack3_1440: Hunt-13 Post-Push-104 Sibling Pack 3 (H13X-12-SIB, H13U-16-SIB1)
+src/kernelbase_state_ext.cpp         ^test_h13_sib_pack3_1440\b
+src/user32_rawinput.cpp              ^test_h13_sib_pack3_1440\b
+tests/test_h13_sib_pack3_1440.c      ^test_h13_sib_pack3_1440\b

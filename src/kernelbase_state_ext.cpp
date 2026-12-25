@@ -3855,8 +3855,9 @@ static pthread_mutex_t g_wil_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uintptr_t, WilWatcher> g_wil_map;
 static uintptr_t g_wil_next = 0x57490001u;
 
-static WINAPI HRESULT_W705 tt_WilFailureWatcherSubscribe(void (WINAPI *cb)(void *, const void *), void *ctx, void **subOut)
+static WINAPI HRESULT_W705 tt_WilFailureWatcherSubscribe(void (WINAPI *cb)(void *, const void *), void *ctx, DWORD flags, void **subOut)
 {
+    (void)flags;
     if (!cb || !tt_code_callable((const void *)cb) || !subOut || !tt_mem_writable(subOut, sizeof(void *)))
         return (HRESULT_W705)0x80070057;
     pthread_mutex_lock(&g_wil_lock);
@@ -3897,9 +3898,11 @@ static WINAPI void tt_WilFailureWatcherResume(void *sub)
 using WilSnap = std::vector<std::pair<void (WINAPI *)(void *, const void *), void *>>;
 static void undo_wil_snap(void *p) { delete static_cast<WilSnap *>(p); }
 
-static WINAPI void tt_WilFailureNotifyWatchers(const void *failureInfo)
+static WINAPI void tt_WilFailureNotifyWatchers(UINT32 failureType, const void *failureReport, void *failureInfo)
 {
-    if (!failureInfo) return;
+    (void)failureType;
+    const void *info = failureReport ? failureReport : failureInfo;
+    if (!info) return;
     std::unique_ptr<WilSnap> snap(new (std::nothrow) WilSnap());
     if (!snap) return;
     pthread_mutex_lock(&g_wil_lock);
@@ -3911,7 +3914,7 @@ static WINAPI void tt_WilFailureNotifyWatchers(const void *failureInfo)
     for (const auto &w : *snap) {
         if (!tt_code_callable((const void *)w.first)) continue;
         tt::AppCall app;
-        w.first(w.second, failureInfo);
+        w.first(w.second, info);
     }
 }
 
