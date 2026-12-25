@@ -43,27 +43,37 @@ namespace tt_d3d {
 template <class R, class... A> inline R call(void *obj, int slot, A... a)
 {
     typedef R (WINAPI *fn_t)(void *, A...);
+    tt::AppCall app;
     return ((fn_t)(*(void ***)obj)[slot])(obj, a...);
 }
 inline tt::IUnknown *unk(void *p) { return (tt::IUnknown *)p; }
+inline ULONG release(void *p)
+{
+    if (!p) return 0;
+    tt::AppCall app;
+    return unk(p)->Release();
+}
 /* ID3D11DeviceChild::GetDevice (AddRef'd) */
-inline void *device_of(void *child) { void *d = nullptr; call<void>(child, 3, &d); return d; }
-inline void tex_desc(void *tex, D3D11_TEXTURE2D_DESC_ *d) { call<void>(tex, 10, d); }
-inline HRESULT create_tex2d(void *dev, const D3D11_TEXTURE2D_DESC_ *d, void **out) { return call<HRESULT>(dev, 5, d, (const void *)nullptr, out); }
+inline void *device_of(void *child) { void *d = nullptr; if (child) call<void>(child, 3, &d); return d; }
+inline void tex_desc(void *tex, D3D11_TEXTURE2D_DESC_ *d) { if (tex) call<void>(tex, 10, d); else memset(d, 0, sizeof *d); }
+inline HRESULT create_tex2d(void *dev, const D3D11_TEXTURE2D_DESC_ *d, void **out) { return dev ? call<HRESULT>(dev, 5, d, (const void *)nullptr, out) : E_FAIL; }
 /* ID3D11Device::GetImmediateContext (AddRef'd) */
-inline void *immediate_context(void *dev) { void *c = nullptr; call<void>(dev, 40, &c); return c; }
-inline HRESULT map(void *ctx, void *res, UINT sub, UINT type, D3D11_MAPPED_SUBRESOURCE_ *m) { return call<HRESULT>(ctx, 14, res, sub, type, (UINT)0, m); }
-inline void unmap(void *ctx, void *res, UINT sub) { call<void>(ctx, 15, res, sub); }
-inline void copy_region(void *ctx, void *dst, UINT dsub, void *src, UINT ssub) { call<void>(ctx, 46, dst, dsub, (UINT)0, (UINT)0, (UINT)0, src, ssub, (const D3D11_BOX_ *)nullptr); }
+inline void *immediate_context(void *dev) { void *c = nullptr; if (dev) call<void>(dev, 40, &c); return c; }
+inline HRESULT map(void *ctx, void *res, UINT sub, UINT type, D3D11_MAPPED_SUBRESOURCE_ *m) { return ctx ? call<HRESULT>(ctx, 14, res, sub, type, (UINT)0, m) : E_FAIL; }
+inline void unmap(void *ctx, void *res, UINT sub) { if (ctx) call<void>(ctx, 15, res, sub); }
+inline void copy_region(void *ctx, void *dst, UINT dsub, void *src, UINT ssub) { if (ctx) call<void>(ctx, 46, dst, dsub, (UINT)0, (UINT)0, (UINT)0, src, ssub, (const D3D11_BOX_ *)nullptr); }
 /* ID3D10Multithread (on the device): SetMultithreadProtected = 5, GetMultithreadProtected = 6 */
 inline void protect(void *dev)
 {
+    if (!dev) return;
     void *mt = nullptr;
-    if (unk(dev)->QueryInterface(IID_ID3D10Multithread, &mt) < 0 || !mt) return;
+    HRESULT hr;
+    { tt::AppCall app; hr = unk(dev)->QueryInterface(IID_ID3D10Multithread, &mt); }
+    if (hr < 0 || !mt) return;
     if (!call<BOOL>(mt, 6)) call<BOOL>(mt, 5, (BOOL)TRUE);
-    unk(mt)->Release();
+    release(mt);
 }
-inline void update(void *ctx, void *dst, UINT sub, const D3D11_BOX_ *box, const void *data, UINT pitch, UINT depth) { call<void>(ctx, 48, dst, sub, box, data, pitch, depth); }
+inline void update(void *ctx, void *dst, UINT sub, const D3D11_BOX_ *box, const void *data, UINT pitch, UINT depth) { if (ctx) call<void>(ctx, 48, dst, sub, box, data, pitch, depth); }
 }
 
 struct IMF2DBuffer_ : tt::IUnknown {

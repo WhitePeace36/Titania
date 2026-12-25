@@ -13355,3 +13355,8 @@ tests/test_h13_w3c_file_io_1440.c    ^test_h13_w3c_file_io_1440\b
 src/wininet.cpp                      ^test_h13_w3e_wininet_1440\b
 src/winhttp.cpp                      ^test_h13_w3e_wininet_1440\b
 tests/test_h13_w3e_wininet_1440.c    ^test_h13_w3e_wininet_1440\b
+# test_h13_w1c_gl_mfdxgi_1440: Hunt-13 Wave 1C (H13G-9, H13G-10)
+src/mfdxgi.cpp                       ^test_h13_w1c_gl_mfdxgi_1440\b
+src/mf_d3d.h                         ^test_h13_w1c_gl_mfdxgi_1440\b
+src/opengl.cpp                       ^test_h13_w1c_gl_mfdxgi_1440\b
+tests/test_h13_w1c_gl_mfdxgi_1440.c  ^test_h13_w1c_gl_mfdxgi_1440\b

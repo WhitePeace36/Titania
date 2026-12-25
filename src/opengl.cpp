@@ -391,7 +391,7 @@ static void (*real_glGetSynciv)(GLsync, GLenum, GLsizei, GLsizei *, GLint *);
 static bool gl_ctx_has_win32_mem_ext();
 static void gl_mark_shared_obj();
 static void gl_record_fbos(GLsizei n, const GLuint *ids);
-static void gl_erase_fbos(GLsizei n, const GLuint *ids);
+static bool gl_erase_fbos(GLsizei n, const GLuint *ids);
 static bool gl_has_fbo(GLuint id);
 static GLuint gl_ext_fbo_real(GLuint id, bool create);
 static void gl_record_rbos(GLsizei n, const GLuint *ids);
@@ -444,6 +444,19 @@ static const GLubyte *wrap_glGetStringi(GLenum name, GLuint index)
     auto fn = __atomic_load_n(&real_glGetStringi, __ATOMIC_ACQUIRE);
     return fn ? fn(name, index) : nullptr;
 }
+static GLenum gl_drain_drv_errors()
+{
+    auto get_err = __atomic_load_n(&real_glGetError, __ATOMIC_ACQUIRE);
+    if (!get_err) return GL_NO_ERROR;
+    GLenum first = GL_NO_ERROR;
+    for (int i = 0; i < 8; i++) {
+        GLenum e = get_err();
+        if (e == GL_NO_ERROR) break;
+        if (first == GL_NO_ERROR) first = e;
+        gl_set_pending_error(e);
+    }
+    return first;
+}
 static void gl_import_mem_win32(GLuint memory, GLuint64 size, GLenum handleType, void *handle, const void *name)
 {
     if (!cur_ctx) return;
@@ -463,9 +476,16 @@ static void gl_import_mem_win32(GLuint memory, GLuint64 size, GLenum handleType,
     if (!memory) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     auto imp_fd = __atomic_load_n(&p_glImportMemoryFdEXT, __ATOMIC_ACQUIRE);
     if (!imp_fd || (void *)imp_fd == (void *)gl_noop) { gl_set_pending_error(GL_INVALID_OPERATION); return; }
+    /* Mesa's _mesa_ImportMemoryFdEXT returns silently without closing fd if memory was not created. */
+    auto is_mem = __atomic_load_n(&p_glIsMemoryObjectEXT, __ATOMIC_ACQUIRE);
+    if (is_mem && (void *)is_mem != (void *)gl_noop && !is_mem(memory)) {
+        gl_set_pending_error(GL_INVALID_OPERATION); return;
+    }
     int fd = tt_kmt_dup_vk_memory_fd(handle, (const WCHAR *)name, is_nt, nullptr, nullptr);
     if (fd < 0) { gl_set_pending_error(GL_INVALID_VALUE); return; }
+    gl_drain_drv_errors();
     imp_fd(memory, size, 0x9586 /* GL_HANDLE_TYPE_OPAQUE_FD_EXT */, fd);
+    if (gl_drain_drv_errors() != GL_NO_ERROR) close(fd);
 }
 static void wrap_glImportMemoryWin32HandleEXT(GLuint memory, GLuint64 size, GLenum handleType, void *handle)
 {
@@ -504,7 +524,9 @@ static void gl_import_sem_win32(GLuint semaphore, GLenum handleType, void *handl
     }
     auto imp_fd = __atomic_load_n(&p_glImportSemaphoreFdEXT, __ATOMIC_ACQUIRE);
     if (!imp_fd || (void *)imp_fd == (void *)gl_noop) { close(fd); gl_set_pending_error(GL_INVALID_OPERATION); return; }
+    gl_drain_drv_errors();
     imp_fd(semaphore, 0x9586 /* GL_HANDLE_TYPE_OPAQUE_FD_EXT */, fd);
+    if (gl_drain_drv_errors() != GL_NO_ERROR) close(fd);
 }
 static void wrap_glImportSemaphoreWin32HandleEXT(GLuint semaphore, GLenum handleType, void *handle)
 {
@@ -674,9 +696,16 @@ static void wrap_glCreateMemoryObjectsEXT(GLsizei n, GLuint *ids)
     __atomic_load_n(&real_glCreateMemoryObjectsEXT, __ATOMIC_ACQUIRE)(n, ids);
     if (n > 0) gl_mark_shared_obj();
 }
-static void wrap_glGenFramebuffers(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenFramebuffers, __ATOMIC_ACQUIRE)(n, ids); gl_record_fbos(n, ids); }
-static void wrap_glGenFramebuffersEXT(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glGenFramebuffersEXT, __ATOMIC_ACQUIRE)(n, ids); gl_record_fbos(n, ids); }
-static void wrap_glCreateFramebuffers(GLsizei n, GLuint *ids) { __atomic_load_n(&real_glCreateFramebuffers, __ATOMIC_ACQUIRE)(n, ids); gl_record_fbos(n, ids); }
+static bool gl_check_gen_ids(GLsizei n, GLuint *ids)
+{
+    if (n <= 0 || !ids) return true;
+    if ((size_t)n > (1u << 20)) { gl_set_pending_error(GL_OUT_OF_MEMORY); return false; }
+    if (!tt_mem_writable(ids, (size_t)n * sizeof(GLuint))) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
+    return true;
+}
+static void wrap_glGenFramebuffers(GLsizei n, GLuint *ids) { if (!gl_check_gen_ids(n, ids)) return; __atomic_load_n(&real_glGenFramebuffers, __ATOMIC_ACQUIRE)(n, ids); gl_record_fbos(n, ids); }
+static void wrap_glGenFramebuffersEXT(GLsizei n, GLuint *ids) { if (!gl_check_gen_ids(n, ids)) return; __atomic_load_n(&real_glGenFramebuffersEXT, __ATOMIC_ACQUIRE)(n, ids); gl_record_fbos(n, ids); }
+static void wrap_glCreateFramebuffers(GLsizei n, GLuint *ids) { if (!gl_check_gen_ids(n, ids)) return; __atomic_load_n(&real_glCreateFramebuffers, __ATOMIC_ACQUIRE)(n, ids); gl_record_fbos(n, ids); }
 static bool gl_ext_fbo_translate_delete(GLsizei n, const GLuint *ids, std::vector<GLuint> &host_ids);
 static bool gl_ext_rbo_translate_delete(GLsizei n, const GLuint *ids, std::vector<GLuint> &host_ids);
 static void wrap_glDeleteFramebuffers(GLsizei n, const GLuint *ids)
@@ -687,7 +716,7 @@ static void wrap_glDeleteFramebuffers(GLsizei n, const GLuint *ids)
         if (!host_ids.empty()) fn((GLsizei)host_ids.size(), host_ids.data());
         return;
     }
-    gl_erase_fbos(n, ids);
+    if (!gl_erase_fbos(n, ids)) return;
     fn(n, ids);
 }
 static void wrap_glDeleteFramebuffersEXT(GLsizei n, const GLuint *ids)
@@ -698,7 +727,7 @@ static void wrap_glDeleteFramebuffersEXT(GLsizei n, const GLuint *ids)
         if (!host_ids.empty()) fn((GLsizei)host_ids.size(), host_ids.data());
         return;
     }
-    gl_erase_fbos(n, ids);
+    if (!gl_erase_fbos(n, ids)) return;
     fn(n, ids);
 }
 static void wrap_glBindFramebuffer(GLenum target, GLuint fb)
@@ -1440,15 +1469,22 @@ static void gl_mark_shared_obj()
 }
 static void gl_record_fbos(GLsizei n, const GLuint *ids)
 {
-    if (!cur_ctx || n <= 0 || !ids) return;
+    if (!cur_ctx || n <= 0 || !ids || (size_t)n > (1u << 20)) return;
+    tt::guest_array<GLuint, 16> copy((size_t)n);
+    if (!copy.p || !copy.read(ids, (size_t)n)) return;
     if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API && cur_ctx->group)
         __atomic_store_n(&cur_ctx->group->has_objects, true, __ATOMIC_RELEASE);
-    for (GLsizei i = 0; i < n; i++) if (ids[i]) cur_ctx->gen_fbos.insert(ids[i]);
+    for (GLsizei i = 0; i < n; i++) if (GLuint id = copy.p[i]) cur_ctx->gen_fbos.insert(id);
 }
-static void gl_erase_fbos(GLsizei n, const GLuint *ids)
+static bool gl_erase_fbos(GLsizei n, const GLuint *ids)
 {
-    if (!cur_ctx || n <= 0 || !ids) return;
-    for (GLsizei i = 0; i < n; i++) cur_ctx->gen_fbos.erase(ids[i]);
+    if (!cur_ctx || n <= 0 || !ids) return true;
+    if ((size_t)n > (1u << 20)) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
+    tt::guest_array<GLuint, 16> copy((size_t)n);
+    if (!copy.p) { gl_set_pending_error(GL_OUT_OF_MEMORY); return false; }
+    if (!copy.read(ids, (size_t)n)) { gl_set_pending_error(GL_INVALID_VALUE); return false; }
+    for (GLsizei i = 0; i < n; i++) cur_ctx->gen_fbos.erase(copy.p[i]);
+    return true;
 }
 static bool gl_has_fbo(GLuint id)
 {
