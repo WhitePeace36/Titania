@@ -329,6 +329,27 @@ static void test_video_device_handles(void)
         mgr->lpVtbl->Release(mgr);
     }
 
+    /* Case 2e: LockDevice error-path rollback (QI returns E_NOINTERFACE) unlocks handle atomically under lock_ */
+    {
+        UINT tok = 0;
+        FakeDevMgr *mgr = NULL;
+        CHECK(pCreate(&tok, (void **)&mgr) == S_OK && mgr != NULL, "SIB-UW-2e create mgr");
+        FakeD3DDev dev1 = { &g_fd_vtbl, 1, 0, 0, 0, 0, entered_ev, never_ev, 0, 0, 0, NULL, NULL, 0, NULL };
+        CHECK(mgr->lpVtbl->ResetDevice(mgr, (IUnknown *)&dev1, tok) == S_OK, "SIB-UW-2e ResetDevice");
+        HANDLE h = NULL;
+        CHECK(mgr->lpVtbl->OpenDeviceHandle(mgr, &h) == S_OK, "SIB-UW-2e OpenDeviceHandle");
+        static const GUID kIID_UnknownFail = { 0xdeadbeef, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00 } };
+        void *out = NULL;
+        CHECK(mgr->lpVtbl->LockDevice(mgr, h, &kIID_UnknownFail, &out, FALSE) == E_NOINTERFACE, "SIB-UW-2e failed QI");
+        /* Handle must be unlocked immediately so subsequent LockDevice(fBlock=FALSE) succeeds */
+        CHECK(mgr->lpVtbl->LockDevice(mgr, h, &kIID_FakeQuery, &out, FALSE) == S_OK && out == &dev1,
+              "SIB-UW-2e handle unlocked after failed QI");
+        if (out) ((IUnknown *)out)->lpVtbl->Release((IUnknown *)out);
+        mgr->lpVtbl->UnlockDevice(mgr, h, FALSE);
+        mgr->lpVtbl->CloseDeviceHandle(mgr, h);
+        mgr->lpVtbl->Release(mgr);
+    }
+
     CloseHandle(entered_ev);
     CloseHandle(never_ev);
 }
@@ -815,6 +836,7 @@ typedef struct FakeRtwqCb {
     HANDLE entered_ev;
     HANDLE never_ev;
     HANDLE ran_ev;
+    HANDLE rel_ev;
     DWORD worker_tid;
     LONG rel_calls;
     DWORD last_rel_tid;
@@ -831,7 +853,9 @@ static ULONG   WINAPI rcb_release(void *p)
     c->last_rel_tid = tid;
     InterlockedIncrement(&c->rel_calls);
     if (c->main_tid && tid == c->main_tid) InterlockedIncrement(&c->rel_on_main);
-    return (ULONG)InterlockedDecrement(&c->refs);
+    LONG r = InterlockedDecrement(&c->refs);
+    if (c->rel_ev) SetEvent(c->rel_ev);
+    return (ULONG)r;
 }
 static HRESULT WINAPI rcb_getparams(void *p, DWORD *flags, DWORD *queue) { (void)p; if (flags) *flags = 0; if (queue) *queue = 1; return S_OK; }
 static HRESULT WINAPI rcb_invoke(void *p, void *res)
@@ -885,10 +909,12 @@ static void test_rtworkq_unwind(void)
         CHECK(pAllocWQ(1 /* RTWQ_WINDOW_WORKQUEUE */, &tq) == S_OK, "SIB-UW-6a alloc window target queue");
         CHECK(pAllocSQ(tq, &sq) == S_OK, "SIB-UW-6a alloc serial queue");
 
-        FakeRtwqCb cb1 = { &g_rcb_vtbl, 1, 1, entered_ev, never_ev, NULL, 0, 0, 0, main_tid, 0 };
-        FakeRtwqCb cb2 = { &g_rcb_vtbl, 2, 0, NULL, NULL, NULL, 0, 0, 0, main_tid, 0 };
+        HANDLE rel2_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        static FakeRtwqCb cb1_6a;
+        cb1_6a = (FakeRtwqCb){ &g_rcb_vtbl, 1, 1, entered_ev, never_ev, NULL, NULL, 0, 0, 0, main_tid, 0 };
+        FakeRtwqCb cb2 = { &g_rcb_vtbl, 2, 0, NULL, NULL, NULL, rel2_ev, 0, 0, 0, main_tid, 0 };
         void *res1 = NULL, *res2 = NULL;
-        CHECK(pCreateRes(NULL, &cb1, NULL, &res1) == S_OK && res1 != NULL, "SIB-UW-6a create res1");
+        CHECK(pCreateRes(NULL, &cb1_6a, NULL, &res1) == S_OK && res1 != NULL, "SIB-UW-6a create res1");
         CHECK(pCreateRes(NULL, &cb2, NULL, &res2) == S_OK && res2 != NULL, "SIB-UW-6a create res2");
 
         CHECK(pPutItem(sq, 0, res1) == S_OK, "SIB-UW-6a put item1");
@@ -904,16 +930,19 @@ static void test_rtworkq_unwind(void)
         CHECK(pUnlockWQ(tq) == S_OK, "SIB-UW-6a unlock tq (2)");
         CHECK(pUnlockWQ(sq) == S_OK, "SIB-UW-6a unlock sq");
 
-        HANDLE ht = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, cb1.worker_tid);
-        CHECK(ht != NULL, "SIB-UW-6a OpenThread(%lu)", (unsigned long)cb1.worker_tid);
+        HANDLE ht = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, cb1_6a.worker_tid);
+        CHECK(ht != NULL, "SIB-UW-6a OpenThread(%lu)", (unsigned long)cb1_6a.worker_tid);
         if (ht) {
             CHECK(TerminateThread(ht, 0) != 0, "SIB-UW-6a TerminateThread");
             WaitForSingleObject(ht, 3000);
             CloseHandle(ht);
         }
-        CHECK(cb2.rel_on_main == 0,
-              "SIB-UW-6a cb2::Release must NOT run on main thread during TerminateThread (rel_on_main=%ld calls=%ld)",
+        /* Wait for async worker handoff to finish releasing cb2 before cb2 leaves stack scope */
+        CHECK(WaitForSingleObject(rel2_ev, 3000) == WAIT_OBJECT_0, "SIB-UW-6a async worker released cb2");
+        CHECK(cb2.rel_calls >= 1 && cb2.rel_on_main == 0,
+              "SIB-UW-6a cb2::Release must run off main thread (rel_on_main=%ld calls=%ld)",
               (long)cb2.rel_on_main, (long)cb2.rel_calls);
+        CloseHandle(rel2_ev);
     }
 
     /* Case 6b: Live serial queue on WQ_WINDOW target — TerminateThread in item1 must advance item2 on a clean worker thread */
@@ -922,10 +951,12 @@ static void test_rtworkq_unwind(void)
         CHECK(pAllocWQ(1 /* RTWQ_WINDOW_WORKQUEUE */, &tq) == S_OK, "SIB-UW-6b alloc window target queue");
         CHECK(pAllocSQ(tq, &sq) == S_OK, "SIB-UW-6b alloc serial queue");
         HANDLE ran2 = CreateEventA(NULL, TRUE, FALSE, NULL);
-        FakeRtwqCb cb1 = { &g_rcb_vtbl, 1, 1, entered_ev, never_ev, NULL, 0, 0, 0, main_tid, 0 };
-        FakeRtwqCb cb2 = { &g_rcb_vtbl, 1, 0, NULL, NULL, ran2, 0, 0, 0, main_tid, 0 };
+        HANDLE rel2_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        static FakeRtwqCb cb1_6b;
+        cb1_6b = (FakeRtwqCb){ &g_rcb_vtbl, 1, 1, entered_ev, never_ev, NULL, NULL, 0, 0, 0, main_tid, 0 };
+        FakeRtwqCb cb2 = { &g_rcb_vtbl, 1, 0, NULL, NULL, ran2, rel2_ev, 0, 0, 0, main_tid, 0 };
         void *res1 = NULL, *res2 = NULL;
-        CHECK(pCreateRes(NULL, &cb1, NULL, &res1) == S_OK, "SIB-UW-6b res1");
+        CHECK(pCreateRes(NULL, &cb1_6b, NULL, &res1) == S_OK, "SIB-UW-6b res1");
         CHECK(pCreateRes(NULL, &cb2, NULL, &res2) == S_OK, "SIB-UW-6b res2");
         CHECK(pPutItem(sq, 0, res1) == S_OK, "SIB-UW-6b put item1");
         ((IUnknown *)res1)->lpVtbl->Release((IUnknown *)res1);
@@ -933,7 +964,7 @@ static void test_rtworkq_unwind(void)
         CHECK(pPutItem(sq, 0, res2) == S_OK, "SIB-UW-6b put item2");
         ((IUnknown *)res2)->lpVtbl->Release((IUnknown *)res2);
 
-        HANDLE ht = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, cb1.worker_tid);
+        HANDLE ht = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, cb1_6b.worker_tid);
         CHECK(ht != NULL, "SIB-UW-6b OpenThread");
         if (ht) {
             CHECK(TerminateThread(ht, 0) != 0, "SIB-UW-6b TerminateThread");
@@ -941,10 +972,12 @@ static void test_rtworkq_unwind(void)
             CloseHandle(ht);
         }
         CHECK(WaitForSingleObject(ran2, 3000) == WAIT_OBJECT_0, "SIB-UW-6b item2 ran after item1 terminated");
+        CHECK(WaitForSingleObject(rel2_ev, 3000) == WAIT_OBJECT_0, "SIB-UW-6b item2 released cleanly");
         CHECK(cb2.worker_tid != main_tid && cb2.rel_on_main == 0, "SIB-UW-6b item2 ran off main thread");
         CHECK(pUnlockWQ(sq) == S_OK, "SIB-UW-6b unlock sq");
         CHECK(pUnlockWQ(tq) == S_OK, "SIB-UW-6b unlock tq");
         CloseHandle(ran2);
+        CloseHandle(rel2_ev);
     }
 
     /* Case 6c: MT work queue — NtTerminateThread in run_mt must not hang RtwqShutdown */
@@ -954,13 +987,14 @@ static void test_rtworkq_unwind(void)
         nt_term_t pNtTerm = ntdll ? (nt_term_t)GetProcAddress(ntdll, "NtTerminateThread") : NULL;
         DWORD mtq = 0;
         CHECK(pAllocWQ(2 /* RTWQ_MULTITHREADED_WORKQUEUE */, &mtq) == S_OK, "SIB-UW-6c alloc MT queue");
-        FakeRtwqCb cb = { &g_rcb_vtbl, 1, 1, entered_ev, never_ev, NULL, 0, 0, 0, main_tid, 0 };
+        static FakeRtwqCb cb_6c;
+        cb_6c = (FakeRtwqCb){ &g_rcb_vtbl, 1, 1, entered_ev, never_ev, NULL, NULL, 0, 0, 0, main_tid, 0 };
         void *res = NULL;
-        CHECK(pCreateRes(NULL, &cb, NULL, &res) == S_OK, "SIB-UW-6c create res");
+        CHECK(pCreateRes(NULL, &cb_6c, NULL, &res) == S_OK, "SIB-UW-6c create res");
         CHECK(pPutItem(mtq, 0, res) == S_OK, "SIB-UW-6c put item");
         ((IUnknown *)res)->lpVtbl->Release((IUnknown *)res);
         CHECK(WaitForSingleObject(entered_ev, 3000) == WAIT_OBJECT_0, "SIB-UW-6c mt item entered Invoke");
-        HANDLE ht = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, cb.worker_tid);
+        HANDLE ht = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, cb_6c.worker_tid);
         CHECK(ht != NULL && pNtTerm != NULL, "SIB-UW-6c OpenThread/NtTerminateThread");
         if (ht && pNtTerm) {
             CHECK(pNtTerm(ht, 0) == 0, "SIB-UW-6c NtTerminateThread");
@@ -1452,16 +1486,21 @@ static void test_wgi_custom(void)
     CHECK(gp0 != NULL, "SIB-UW-5 synthetic Xbox 360 pad present");
     if (!gp0) return;
 
-    /* Case 5a (SIB-COM-10): RegisterCustomFactoryForHardwareId -> dirty *out on FAILED QI must NOT be Released */
+    /* Case 5a (SIB-COM-10): RegisterCustomFactoryForHardwareId -> dirty *out on FAILED QI must NOT be Released.
+     * Objects registered in WGI global custom_regs/custom_ctls are static so reconcile() never sees dead stack memory. */
     {
-        SentinelCom dirty_gc = { &g_sc_vtbl, 10, 0, 0 };
-        SentinelCom dirty_sink = { &g_sc_vtbl, 10, 0, 0 };
-        DirtyInspectable dirty_obj = { g_di_obj_vtbl, 1, &dirty_gc, &dirty_sink };
-        WgiFactory fac = { g_wf_vtbl, 1, &dirty_obj, 0, NULL, NULL, 0, 0, 0, 0 };
+        static SentinelCom dirty_gc;
+        static SentinelCom dirty_sink;
+        static DirtyInspectable dirty_obj;
+        static WgiFactory fac_hwid;
+        dirty_gc = (SentinelCom){ &g_sc_vtbl, 10, 0, 0 };
+        dirty_sink = (SentinelCom){ &g_sc_vtbl, 10, 0, 0 };
+        dirty_obj = (DirtyInspectable){ g_di_obj_vtbl, 1, &dirty_gc, &dirty_sink };
+        fac_hwid = (WgiFactory){ g_wf_vtbl, 1, &dirty_obj, 0, NULL, NULL, 0, 0, 0, 0 };
 
         typedef HRESULT (WINAPI *reg_hwid_t)(void *, void *, UINT16, UINT16);
         void **fmvt = *(void ***)fm_statics;
-        CHECK(((reg_hwid_t)fmvt[7])(fm_statics, &fac, 0x045E, 0x028E) == S_OK, "SIB-COM-10 RegisterCustomFactoryForHardwareId");
+        CHECK(((reg_hwid_t)fmvt[7])(fm_statics, &fac_hwid, 0x045E, 0x028E) == S_OK, "SIB-COM-10 RegisterCustomFactoryForHardwareId");
         CHECK(dirty_gc.rel_calls == 0,
               "SIB-COM-10 dirty *out gc from E_NOINTERFACE QI must NOT be Released (rel=%ld)", (long)dirty_gc.rel_calls);
         CHECK(dirty_sink.rel_calls == 0,
@@ -1474,10 +1513,12 @@ static void test_wgi_custom(void)
         DWORD main_tid = GetCurrentThreadId();
         HANDLE never_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
         HANDLE in_added_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
-        WgiCustomObj wco = { g_wco_vtbl, 1, 0, 0, 0, 0, 0, NULL };
-        WgiFactory fac = { g_wf_vtbl, 1, &wco, 1, in_added_ev, never_ev, 0, 0, 0, 0 };
+        static WgiCustomObj wco;
+        static WgiFactory fac_xusb;
+        wco = (WgiCustomObj){ g_wco_vtbl, 1, 0, 0, 0, 0, 0, NULL };
+        fac_xusb = (WgiFactory){ g_wf_vtbl, 1, &wco, 1, in_added_ev, never_ev, 0, 0, 0, 0 };
 
-        WgiRegThreadCtx rctx = { fm_statics, &fac };
+        WgiRegThreadCtx rctx = { fm_statics, &fac_xusb };
         HANDLE t = CreateThread(NULL, 0, wgi_reg_xusb_thread, &rctx, 0, NULL);
         CHECK(WaitForSingleObject(in_added_ev, 3000) == WAIT_OBJECT_0, "SIB-UW-5b entered OnGameControllerAdded");
 
@@ -1491,7 +1532,7 @@ static void test_wgi_custom(void)
             void **fm2vt = *(void ***)fm_statics2;
             /* IGameControllerFactoryManagerStatics2: 6=TryGetFactoryControllerFromGameController */
             if (setjmp(jb) == 0)
-                ((try_get_t)fm2vt[6])(fm_statics2, &fac, gp0, &got);
+                ((try_get_t)fm2vt[6])(fm_statics2, &fac_xusb, gp0, &got);
             CHECK(wco.jmp_on_addref == 0, "SIB-UW-5b TryGetFactoryController jumped from gc::AddRef");
         }
 
@@ -1503,9 +1544,9 @@ static void test_wgi_custom(void)
         CHECK(WaitForSingleObject(removed_ev, 3000) == WAIT_OBJECT_0, "SIB-UW-5b pad unplugged (pending_remove set)");
 
         LONG susp_before = wco.suspended_calls;
-        LONG rem_before = fac.removed_calls;
+        LONG rem_before = fac_xusb.removed_calls;
         LONG wco_rel_before = wco.rel_calls;
-        LONG fac_rel_before = fac.rel_calls;
+        LONG fac_rel_before = fac_xusb.rel_calls;
         CHECK(TerminateThread(t, 0) != 0, "SIB-UW-5b TerminateThread");
         WaitForSingleObject(t, 3000);
         CloseHandle(t);
@@ -1513,17 +1554,20 @@ static void test_wgi_custom(void)
         CHECK(wco.suspended_calls == susp_before && wco.suspended_tid != main_tid,
               "SIB-UW-5b OnInputSuspended must NOT run on main during TerminateThread (calls %ld->%ld)",
               (long)susp_before, (long)wco.suspended_calls);
-        CHECK(fac.removed_calls == rem_before && fac.removed_tid != main_tid,
+        CHECK(fac_xusb.removed_calls == rem_before && fac_xusb.removed_tid != main_tid,
               "SIB-UW-5b OnGameControllerRemoved must NOT run on main during TerminateThread (calls %ld->%ld)",
-              (long)rem_before, (long)fac.removed_calls);
-        CHECK(wco.rel_calls == wco_rel_before && fac.rel_calls == fac_rel_before,
+              (long)rem_before, (long)fac_xusb.removed_calls);
+        CHECK(wco.rel_calls == wco_rel_before && fac_xusb.rel_calls == fac_rel_before,
               "SIB-UW-5b guest COM Release must NOT run on main during TerminateThread (wco %ld->%ld fac %ld->%ld)",
-              (long)wco_rel_before, (long)wco.rel_calls, (long)fac_rel_before, (long)fac.rel_calls);
+              (long)wco_rel_before, (long)wco.rel_calls, (long)fac_rel_before, (long)fac_xusb.rel_calls);
 
         CloseHandle(in_added_ev);
         CloseHandle(never_ev);
     }
 
+    typedef HRESULT (WINAPI *rem_ev_t)(void *, INT64);
+    ((rem_ev_t)gpvt[7])(gp_statics, tok_add);
+    ((rem_ev_t)gpvt[9])(gp_statics, tok_rem);
     ((IUnknown *)gp0)->lpVtbl->Release((IUnknown *)gp0);
     ((IUnknown *)fm_statics2)->lpVtbl->Release((IUnknown *)fm_statics2);
     ((IUnknown *)fm_statics)->lpVtbl->Release((IUnknown *)fm_statics);

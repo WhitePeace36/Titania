@@ -135,6 +135,14 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
         uint64_t saved_gen;
         uint64_t saved_lock_gen;
         bool newly_locked;
+        void restore_locked()
+        {
+            Slot *s = self->handle(h);
+            if (self->device_ == b && s && (s->flags & H_OPEN) && s->gen == saved_gen) {
+                if (newly_locked && s->lock_gen == saved_lock_gen) self->unlock_handle(s);
+                if (saved_state && !s->state) { s->state = saved_state; saved_state = nullptr; }
+            }
+        }
     };
     auto rollback_host = [](void *arg) {
         auto *u = static_cast<LockUndo *>(arg);
@@ -142,11 +150,7 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
         if (!u->b) { if (tt_unwind_ending) delete u; return; }
         {
             tt::ScopedLock l(u->self->lock_);
-            Slot *s = u->self->handle(u->h);
-            if (u->self->device_ == u->b && s && (s->flags & H_OPEN) && s->gen == u->saved_gen) {
-                if (u->newly_locked && s->lock_gen == u->saved_lock_gen) u->self->unlock_handle(s);
-                if (u->saved_state && !s->state) { s->state = u->saved_state; u->saved_state = nullptr; }
-            }
+            u->restore_locked();
         }
         if (tt_unwind_ending) {
             DevBox *b = u->b;
@@ -211,21 +215,24 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
         }
     }
     if (early < 0) { host_u.end(); guest_u.end(); delete u; return early; }
+    auto cancel_lock = [&] {
+        {
+            tt::ScopedLock l(lock_);
+            u->restore_locked();
+            host_u.end();
+            guest_u.end();
+        }
+        rollback_guest(u);
+    };
     /* QueryInterface runs off-lock on the pinned DevBox; roll back lock state on failure or unwind */
     if (!tt_probe_com_slots(u->b->p, { 0 }, false)) {
-        host_u.end();
-        guest_u.end();
-        rollback_host(u);
-        rollback_guest(u);
+        cancel_lock();
         return E_FAIL;
     }
     HRESULT hr;
     { tt::AppCall app; hr = u->b->p->QueryInterface(iid, out); }
     if (hr < 0) {
-        host_u.end();
-        guest_u.end();
-        rollback_host(u);
-        rollback_guest(u);
+        cancel_lock();
         return hr;
     }
     host_u.end();
