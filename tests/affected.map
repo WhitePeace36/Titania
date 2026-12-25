@@ -12990,3 +12990,11 @@ src/dsound_ds.cpp                    ^test_h10_w3b_audio_xmm_1440\b
 src/hid.cpp                          ^test_h10_w3b_audio_xmm_1440\b
 tools/audit_guardrails.py            ^test_h10_w3b_audio_xmm_1440\b
 tests/test_h10_w3b_audio_xmm_1440.c  ^test_h10_w3b_audio_xmm_1440\b
+# test_h10_w3e_gdi_vk_1440: Hunt-10 Wave 3E (H10G-16..19)
+src/gdi.h                            ^test_h10_w3e_gdi_vk_1440\b
+src/gdiplus.cpp                      ^test_h10_w3e_gdi_vk_1440\b
+src/gdiplus_metafile.cpp             ^test_h10_w3e_gdi_vk_1440\b
+src/gdi.cpp                          ^test_h10_w3e_gdi_vk_1440\b
+src/gdi_text.cpp                     ^test_h10_w3e_gdi_vk_1440\b
+src/vulkan.cpp                       ^test_h10_w3e_gdi_vk_1440\b
+tests/test_h10_w3e_gdi_vk_1440.c     ^test_h10_w3e_gdi_vk_1440\b

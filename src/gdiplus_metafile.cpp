@@ -13,6 +13,8 @@
 #include "gdiplus_draw.h"
 #include "istream.h"
 #include "util/endian.h"
+#include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <string>
 #include <string.h>
@@ -332,18 +334,24 @@ void grow_auto_bounds(GpMeta *m, GpGraphics *g, REAL x0, REAL y0, REAL x1, REAL 
 }
 
 /* emit one MS-EMFPLUS record wrapped in EMR_GDICOMMENT("EMF+") */
-void emit_ep(GpMeta *m, WORD type, WORD flags, const void *data, UINT data_size)
+bool emit_ep(GpMeta *m, WORD type, WORD flags, const void *data, UINT data_size)
 {
-    if (!m || !m->rec_dc) return;
+    if (!m || !m->rec_dc || data_size > 0xFFFFFFECu) return false;
     UINT padded = (data_size + 3u) & ~3u;
-    std::vector<BYTE> cmt(16u + padded, 0);
-    memcpy(cmt.data(), "EMF+", 4);
-    tt_wr16_le(cmt.data() + 4, type);
-    tt_wr16_le(cmt.data() + 6, flags);
-    tt_wr32_le(cmt.data() + 8, 12u + padded);
-    tt_wr32_le(cmt.data() + 12, padded);
-    if (data && data_size) memcpy(cmt.data() + 16, data, data_size);
-    gdi().GdiComment(m->rec_dc, (UINT)cmt.size(), cmt.data());
+    size_t total = 16u + (size_t)padded;
+    BYTE stack_buf[256];
+    BYTE *cmt = total <= sizeof(stack_buf) ? stack_buf : (BYTE *)malloc(total);
+    if (!cmt) return false;
+    memcpy(cmt, "EMF+", 4);
+    tt_wr16_le(cmt + 4, type);
+    tt_wr16_le(cmt + 6, flags);
+    tt_wr32_le(cmt + 8, 12u + padded);
+    tt_wr32_le(cmt + 12, padded);
+    if (data && data_size) memcpy(cmt + 16, data, data_size);
+    if (padded > data_size) memset(cmt + 16 + data_size, 0, padded - data_size);
+    BOOL ok = gdi().GdiComment(m->rec_dc, (UINT)total, cmt);
+    if (cmt != stack_buf) free(cmt);
+    return ok != FALSE;
 }
 void emit_downlevel_blt(GpMeta *m)
 {
@@ -683,38 +691,62 @@ UINT emit_obj_font(GpMeta *m, const GpFont &f)
     emit_ep(m, EmfPlusObject, (WORD)((ObjFont << 8) | id), b.v.data(), (UINT)b.v.size());
     return id;
 }
-UINT emit_obj_image(GpMeta *m, GpImage *img)
+bool emit_obj_image(GpMeta *m, GpImage *img, UINT *out_id)
 {
-    UINT id = alloc_obj_id(m);
-    Buf b;
-    b.u32(kEmfPlusVer);
+    tt::TryBuf b;
+    auto push_u32 = [&](uint32_t x) -> bool {
+        BYTE tmp[4];
+        tt_wr32_le(tmp, x);
+        return b.append(tmp, 4);
+    };
+    if (!push_u32(kEmfPlusVer)) return false;
     if (img->type == ImageTypeMetafile) {
         GpMeta *sm = meta_of(img);
-        b.u32(2 /* ImageDataTypeMetafile */);
-        b.u32(sm ? sm->hdr.Type : (UINT)MetafileTypeEmf);
-        std::vector<BYTE> mb;
-        if (sm && sm->emf) {
-            UINT n = gdi().GetEnhMetaFileBits(sm->emf, 0, nullptr);
-            if (n) { mb.resize(n); gdi().GetEnhMetaFileBits(sm->emf, n, mb.data()); }
-        }
-        b.u32((uint32_t)mb.size());
-        b.bytes(mb.data(), mb.size());
-        b.pad4();
+        if (!push_u32(2 /* ImageDataTypeMetafile */) ||
+            !push_u32(sm ? sm->hdr.Type : (UINT)MetafileTypeEmf))
+            return false;
+        UINT n = (sm && sm->emf) ? gdi().GetEnhMetaFileBits(sm->emf, 0, nullptr) : 0;
+        HeapBytes mb(n);
+        if (n && (!mb.p || gdi().GetEnhMetaFileBits(sm->emf, n, mb.p) != n)) return false;
+        if (!push_u32(n) || (n && !b.append(mb.p, n))) return false;
     } else {
         GpBitmap *bm = (GpBitmap *)img;
-        b.u32(1 /* ImageDataTypeBitmap */);
-        b.u32(bm->w); b.u32(bm->h); b.u32(bm->w * 4u); b.u32((uint32_t)PF_32bppPARGB); b.u32(1 /* Pixel */);
+        uint64_t row64 = (uint64_t)bm->w * 4u;
+        size_t img_bytes = 0;
+        if (!bm->w || !bm->h || row64 > 0x7FFFFFFFu || !wic_alloc_size(bm->w, bm->h, 4, &img_bytes) || img_bytes > (256u << 20) - 28u)
+            return false;
         INT st = 0;
         const BYTE *px = bm->source_pbgra(&st);
-        if (px && st > 0) {
-            for (UINT y = 0; y < bm->h; y++) b.bytes(px + (size_t)y * (size_t)st, (size_t)bm->w * 4u);
+        if (!px || st == 0) return false;
+        size_t row = (size_t)row64;
+        uint64_t abs_st = st < 0 ? (uint64_t)(-(int64_t)st) : (uint64_t)st;
+        if (abs_st < row) return false;
+        uint64_t span = 0;
+        if (!tt::checked_mul((uint64_t)(bm->h - 1u), abs_st, &span) || span > (uint64_t)UINTPTR_MAX) return false;
+        uintptr_t base = (uintptr_t)px;
+        if (st < 0) {
+            if (span > base || row > UINTPTR_MAX - base) return false;
         } else {
-            b.v.resize(b.v.size() + (size_t)bm->w * bm->h * 4u, 0);
+            if (span > UINTPTR_MAX - base || row > UINTPTR_MAX - base - (uintptr_t)span) return false;
         }
-        b.pad4();
+        if (!push_u32(1 /* ImageDataTypeBitmap */) ||
+            !push_u32(bm->w) || !push_u32(bm->h) || !push_u32((uint32_t)row) ||
+            !push_u32((uint32_t)PF_32bppPARGB) || !push_u32(1 /* Pixel */))
+            return false;
+        for (UINT y = 0; y < bm->h; y++) {
+            size_t off = (size_t)y * (size_t)abs_st;
+            const BYTE *src_row = st < 0 ? px - off : px + off;
+            if (!tt_mem_readable(src_row, row) || !b.append(src_row, row)) return false;
+        }
     }
-    emit_ep(m, EmfPlusObject, (WORD)((ObjImage << 8) | id), b.v.data(), (UINT)b.v.size());
-    return id;
+    static const BYTE zeros[3] = {};
+    size_t pad = (4u - (b.size() & 3u)) & 3u;
+    if (pad && !b.append(zeros, pad)) return false;
+    if (b.size() > (256u << 20)) return false;
+    UINT id = alloc_obj_id(m);
+    if (!emit_ep(m, EmfPlusObject, (WORD)((ObjImage << 8) | id), b.data(), (UINT)b.size())) return false;
+    *out_id = id;
+    return true;
 }
 UINT emit_obj_imgattr(GpMeta *m, const GpImageAttributes &ia)
 {
@@ -905,13 +937,18 @@ GpStatus read_file(const WCHAR *name, wic_buf &v)
 }
 GpStatus read_stream(IStream_ *s, wic_buf &v)
 {
+    if (!tt_probe_com_iface(s, 14, true)) return InvalidParameter;
     STATSTG_ st{};
-    if (s->Stat(&st, 1) < 0 || st.cbSize < 18 || st.cbSize > 0x40000000) return GenericError;
-    if (s->Seek(0, 0, nullptr) < 0) return GenericError;
+    HRESULT hr;
+    { tt::AppCall app; hr = s->Stat(&st, 1); }
+    if (hr < 0 || st.cbSize < 18 || st.cbSize > 0x40000000) return GenericError;
+    { tt::AppCall app; hr = s->Seek(0, 0, nullptr); }
+    if (hr < 0) return GenericError;
     size_t n = (size_t)st.cbSize, head = std::min<size_t>(n, 44);
     if (!v.alloc(n)) return OutOfMemory;
     ULONG got = 0;
-    if (s->Read(v.p, (ULONG)head, &got) < 0 || got != head) return GenericError;
+    { tt::AppCall app; hr = s->Read(v.p, (ULONG)head, &got); }
+    if (hr < 0 || got != head) return GenericError;
     const BYTE *p = v.p;
     bool emf = n >= 88 && p[0] == 1 && !p[1] && !p[2] && !p[3] && !memcmp(p + 40, " EMF", 4);
     bool apm = p[0] == 0xd7 && p[1] == 0xcd && p[2] == 0xc6 && p[3] == 0x9a;
@@ -920,7 +957,8 @@ GpStatus read_stream(IStream_ *s, wic_buf &v)
     for (size_t o = head; o < n;) {
         ULONG want = (ULONG)std::min<size_t>(n - o, 1u << 20);
         got = 0;
-        if (s->Read(v.p + o, want, &got) < 0 || !got || got > want) return GenericError;
+        { tt::AppCall app; hr = s->Read(v.p + o, want, &got); }
+        if (hr < 0 || !got || got > want) return GenericError;
         o += got;
     }
     return Ok;
@@ -1564,7 +1602,8 @@ void meta_rec_draw_image_points(GpGraphics *g, GpImage *img, const GpPointF *pts
 {
     GpMeta *m = g->bmp->meta;
     if (m->emf_type == EmfTypeEmfOnly || n != 3) return;
-    UINT iid = emit_obj_image(m, img);
+    UINT iid = 0;
+    if (!emit_obj_image(m, img, &iid)) return;
     uint32_t aid = ia ? emit_obj_imgattr(m, *ia) : 0xFFFFFFFFu;
     Buf b;
     b.u32(aid); b.u32((uint32_t)src_unit);
@@ -1652,7 +1691,7 @@ void gp_meta_free(GpMeta *m)
         if (h) gdi().DeleteEnhMetaFile(h);
     }
     if (m->emf) gdi().DeleteEnhMetaFile(m->emf);
-    if (m->stream) m->stream->Release();
+    if (m->stream) { IStream_ *ms = m->stream; m->stream = nullptr; tt::AppCall app; ms->Release(); }
     delete m;
 }
 void gp_meta_end_recording(GpBitmap *b)
@@ -1722,7 +1761,7 @@ void gp_meta_end_recording(GpBitmap *b)
     if (m->stream && m->emf) {
         UINT n = g.GetEnhMetaFileBits(m->emf, 0, nullptr);
         HeapBytes v(n);
-        if (n && v.p && g.GetEnhMetaFileBits(m->emf, n, v.p) == n) { ULONG put = 0; m->stream->Write(v.p, n, &put); }
+        if (n && v.p && g.GetEnhMetaFileBits(m->emf, n, v.p) == n) { ULONG put = 0; tt::AppCall app; m->stream->Write(v.p, n, &put); }
     }
     b->flags |= 0x40000;
     b->dirty();
@@ -1810,6 +1849,7 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
 {
     if (!out) return InvalidParameter;
     *out = nullptr;
+    if (stream && !tt_probe_com_iface(stream, 14, true)) return InvalidParameter;
     if (!ref || type < EmfTypeEmfOnly || type > EmfTypeEmfPlusDual) return InvalidParameter;
     const Gdi &g = gdi();
     INT hres = g.GetDeviceCaps(ref, 8), vres = g.GetDeviceCaps(ref, 10), hmm = g.GetDeviceCaps(ref, 4), vmm = g.GetDeviceCaps(ref, 6);
@@ -1865,7 +1905,7 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
     m->recording = true; m->emf_type = type; m->have_frame = (fr != nullptr);
     m->rec_dc = rec_dc; m->frame = frame;
     m->rec_dpix = lpx > 0 ? (REAL)lpx : dpix; m->rec_dpiy = lpy > 0 ? (REAL)lpy : dpiy;
-    if (stream) { stream->AddRef(); m->stream = stream; }
+    if (stream) { { tt::AppCall app; stream->AddRef(); } m->stream = stream; }
     if (type != EmfTypeEmfOnly) {
         Buf hb;
         hb.u32(kEmfPlusVer); hb.u32(is_disp ? 1u : 0u);
@@ -2065,13 +2105,18 @@ static WINAPI GpStatus tt_GdipConvertToEmfPlusToFile(const GpGraphics *g, GpImag
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlusToStream(const GpGraphics *g, GpImage *img, INT *failed, IStream_ *s, INT type, const WCHAR *desc, GpBitmap **out)
 {
-    if (!g || !s || !out) return InvalidParameter;
+    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !s || !out || !tt_probe_com_iface(s, 14, true)) return InvalidParameter;
     GpStatus st = convert(img, failed, type, desc, out);
     if (st != Ok) return st;
     UINT n = gdi().GetEnhMetaFileBits((*out)->meta->emf, 0, nullptr);
     HeapBytes v(n);
     ULONG put = 0;
-    if (!n || !v.p || gdi().GetEnhMetaFileBits((*out)->meta->emf, n, v.p) != n || s->Write(v.p, n, &put) < 0 || put != n) {
+    HRESULT whr = E_FAIL;
+    if (n && v.p && gdi().GetEnhMetaFileBits((*out)->meta->emf, n, v.p) == n) {
+        tt::AppCall app;
+        whr = s->Write(v.p, n, &put);
+    }
+    if (whr < 0 || put != n) {
         delete *out; *out = nullptr;
         return !v.p && n ? OutOfMemory : Win32Error;
     }

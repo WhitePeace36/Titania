@@ -2624,15 +2624,26 @@ static WINAPI DWORD tt_GetKerningPairsA(HDC h, DWORD n, void *pairs)
     DWORD total = tt_GetKerningPairsW(h, 0, nullptr);
     if (!total) return 0;
     std::vector<KERNINGPAIR_> w(total);
-    tt_GetKerningPairsW(h, total, w.data());
+    DWORD got = tt_GetKerningPairsW(h, total, w.data());
+    std::vector<KERNINGPAIR_> out;
+    if (pairs) out.reserve(std::min<DWORD>(n, got));
     DWORD c = 0;
-    for (const KERNINGPAIR_ &k : w) {
+    for (DWORD i = 0; i < got; i++) {
+        const KERNINGPAIR_ &k = w[i];
         int f = acp_single(k.wFirst), sc = acp_single(k.wSecond);
         if (f < 0 || sc < 0) continue;
-        if (pairs) { if (c >= n) break; KERNINGPAIR_ a = k; a.wFirst = (WORD)f; a.wSecond = (WORD)sc; memcpy((uint8_t *)pairs + c * 8, &a, 8); }
+        if (pairs) {
+            if (c >= n) break;
+            KERNINGPAIR_ a = k;
+            a.wFirst = (WORD)f;
+            a.wSecond = (WORD)sc;
+            out.push_back(a);
+        }
         c++;
     }
-    return c;
+    if (!pairs) return c;
+    size_t bytes = (size_t)out.size() * sizeof(KERNINGPAIR_);
+    return tt_mem_writable(pairs, bytes) && tt_poke_copy(pairs, out.data(), bytes) ? (DWORD)out.size() : 0;   /* Win11: the last error stays */
 }
 /* GCP_* flags of the selected font (as Wine derives them): DBCS code pages, Arabic shaping, kerning pairs */
 static WINAPI DWORD tt_GetFontLanguageInfo(HDC h)

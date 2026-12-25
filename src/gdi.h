@@ -83,12 +83,43 @@ struct gdi_pen : gdi_obj {
     std::vector<DWORD> user_style;
 };
 
+template <class T> struct gdi_buf {
+    T *p = nullptr;
+    size_t n = 0;
+    gdi_buf() = default;
+    gdi_buf(gdi_buf &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    gdi_buf &operator=(gdi_buf &&o) noexcept { if (this != &o) { free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; } return *this; }
+    ~gdi_buf() { free(p); }
+    gdi_buf(const gdi_buf &) = delete;
+    gdi_buf &operator=(const gdi_buf &) = delete;
+    bool alloc(size_t count, bool zero = false) {
+        free(p); p = nullptr; n = 0;
+        if (!count) return true;
+        size_t bytes = 0;
+        if (!tt::checked_mul(count, sizeof(T), &bytes)) return false;
+        p = static_cast<T *>(zero ? calloc(1, bytes) : malloc(bytes));
+        if (!p) return false;
+        n = count;
+        return true;
+    }
+    T *data() { return p; }
+    const T *data() const { return p; }
+    T *begin() { return p; }
+    const T *begin() const { return p; }
+    T *end() { return p + n; }
+    const T *end() const { return p + n; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    T &operator[](size_t i) { return p[i]; }
+    const T &operator[](size_t i) const { return p[i]; }
+};
+
 struct gdi_brush : gdi_obj {
     int style = 0;             /* BS_SOLID 0, BS_NULL 1, BS_HATCHED 2, BS_PATTERN 3, BS_DIBPATTERN 5 */
     COLORREF color = 0;
     int hatch = 0;
-    std::vector<uint32_t> pattern; int pw = 0, ph = 0; bool mono = false;   /* pattern pixels, top-down */
-    std::vector<uint8_t> dib_bmi, dib_bits; UINT dib_usage = 0;             /* packed DIB for EMF/WMF pattern serialization */
+    gdi_buf<uint32_t> pattern; int pw = 0, ph = 0; bool mono = false;   /* pattern pixels, top-down */
+    gdi_buf<uint8_t> dib_bmi, dib_bits; UINT dib_usage = 0;             /* packed DIB for EMF/WMF pattern serialization */
 };
 
 struct gdi_palette : gdi_obj { std::vector<uint32_t> entries; };   /* PALETTEENTRY as 0x00BBGGRR | flags << 24 */

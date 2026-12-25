@@ -10,6 +10,7 @@
  */
 #include "gdiplus.h"
 #include "util/dib.h"
+#include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include <limits.h>
 #include <math.h>
@@ -159,9 +160,9 @@ GpBitmap::~GpBitmap()
 {
     free(own); free(lock_tmp); free(pbgra);
     if (dec) dec->Release();
-    if (src_stream) src_stream->Release();
+    if (src_stream) { IStream_ *ss = src_stream; src_stream = nullptr; tt::AppCall app; ss->Release(); }
     if (enc) enc->Release();
-    if (enc_stream) enc_stream->Release();
+    if (enc_stream) { IStream_ *es = enc_stream; enc_stream = nullptr; tt::AppCall app; es->Release(); }
     gp_meta_free(meta);
     pthread_mutex_destroy(&pbgra_mu);
 }
@@ -555,9 +556,11 @@ GpStatus image_from_decoder(IWICBitmapDecoder_ *dec, GpBitmap **out)
 
 GpStatus load_stream(IStream_ *s, GpBitmap **out)
 {
+    if (!tt_probe_com_iface(s, 14, true)) return InvalidParameter;
     /* from the start of the stream (as Wine's, which programs run with today); the decoders never read at or past
      * its end (topic 215: Guild Wars 2's stream asserts on that) */
-    HRESULT hr = s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+    HRESULT hr;
+    { tt::AppCall app; hr = s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr); }
     if (FAILED(hr)) return gp_status(hr);
     IWICImagingFactory2_ *f = factory();
     if (!f) return OutOfMemory;
@@ -655,7 +658,7 @@ static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
     if (st == Ok) {
-        s->AddRef();
+        { tt::AppCall app; s->AddRef(); }
         b->src_stream = s;
     } else if (((GpStatus (WINAPI *)(IStream_ *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromStream"))(s, &b) == Ok) {
         st = Ok;   /* EMF/WMF */
@@ -670,7 +673,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
     if (st == Ok) {
-        s->AddRef();
+        { tt::AppCall app; s->AddRef(); }
         b->src_stream = s;
     }
     *out = st == Ok ? b : nullptr;
@@ -1242,7 +1245,7 @@ ULONG find_save_flag(const EncoderParameters_ *params)
 void close_enc(GpBitmap *b)
 {
     if (b->enc) { b->enc->Release(); b->enc = nullptr; }
-    if (b->enc_stream) { b->enc_stream->Release(); b->enc_stream = nullptr; }
+    if (b->enc_stream) { IStream_ *es = b->enc_stream; b->enc_stream = nullptr; tt::AppCall app; es->Release(); }
 }
 HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &container, const EncoderParameters_ *params)
 {
@@ -1316,6 +1319,7 @@ HRESULT encode_one_frame(GpBitmap *b, IWICBitmapEncoder_ *e, const GUID &contain
 
 GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParameters_ *params)
 {
+    if (!tt_probe_com_iface(s, 14, true)) return InvalidParameter;
     close_enc(b);
     const gp_codec *codec = nullptr;
     for (const gp_codec &c : codecs) if (c.clsid == *clsid && (codec_flags(c) & 1)) codec = &c;
@@ -1331,7 +1335,7 @@ GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParame
     bool multi = find_save_flag(params) == EncValMultiFrame &&
                  (*codec->container == GUID_ContainerFormatTiff || *codec->container == GUID_ContainerFormatGif);
     if (SUCCEEDED(hr) && multi) {
-        b->enc = e; b->enc_stream = s; s->AddRef(); b->enc_container = *codec->container;
+        b->enc = e; b->enc_stream = s; { tt::AppCall app; s->AddRef(); } b->enc_container = *codec->container;
         return Ok;
     }
     if (SUCCEEDED(hr)) hr = e->Commit();

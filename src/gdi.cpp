@@ -459,7 +459,7 @@ gdi_obj *gdi_get(HGDIOBJ h, int type)
     return gdi_get_locked(h, type);
 }
 gdi_dc *gdi_get_dc(HDC h) { return static_cast<gdi_dc *>(gdi_get(h, G_DC)); }
-static std::unordered_map<HGDIOBJ, std::vector<uint16_t>> dib_pal_brush_idx;
+static std::unordered_map<HGDIOBJ, gdi_buf<uint16_t>> dib_pal_brush_idx;
 static std::unordered_map<HGDIOBJ, ULONG_PTR> brush_orig_hatch;
 
 /* kernel32_vm.cpp, file_map.cpp: a DIB section's bits, which only GDI frees */
@@ -709,46 +709,49 @@ static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
     if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (b->w <= 0 || b->h <= 0 || (uint64_t)b->w * (uint64_t)b->h > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    gdi_brush *br = new_brush(3, 0, 0);
+    size_t npix = (size_t)((uint64_t)b->w * (uint64_t)b->h);
+    gdi_brush *br = new (std::nothrow) gdi_brush();
+    if (!br || !br->pattern.alloc(npix)) { delete br; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    br->type = G_BRUSH; br->style = 3; br->color = 0; br->hatch = 0;
     br->pw = b->w; br->ph = b->h; br->mono = b->bpp == 1 && !b->dib;
-    br->pattern.resize((size_t)b->w * b->h);
     if (br->mono) {   /* keep 0/1 so the DC's text and background colours apply */
         for (int yy = 0; yy < b->h; yy++) for (int xx = 0; xx < b->w; xx++) br->pattern[(size_t)yy * b->w + xx] = (b->top[(long)yy * b->pitch + xx / 8] >> (7 - xx % 8)) & 1;
     } else bitmap_to32(b, 0, 0, b->w, b->h, br->pattern.data(), b->w);
     /* Store bottom-up DIB representation for EMF/WMF pattern brush serialization */
-    {
-        uint64_t stride64 = 0, nbits64 = 0;
-        if (tt_dib_size((uint64_t)b->w, (uint64_t)b->h, (uint32_t)b->bpp, &stride64, &nbits64, INT32_MAX)) {
-            uint32_t stride = (uint32_t)stride64;
-            uint32_t nbits = (uint32_t)nbits64;
-            BIH bi = {};
-            bi.biSize = sizeof bi; bi.biWidth = b->w; bi.biHeight = b->h; bi.biPlanes = 1; bi.biBitCount = (WORD)b->bpp;
-            bi.biCompression = (b->bpp == 16 || b->bpp == 32) && b->bitfields ? 3u : 0u;
-            bi.biSizeImage = nbits;
-            br->dib_bmi.assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
-            if (b->bpp <= 8) {
-                int nc = 1 << b->bpp;
-                for (int i = 0; i < nc; i++) {
-                    uint32_t c = (b->bpp == 1 && !b->ncolors) ? (i ? 0xFFFFFFu : 0u) : (i < b->ncolors ? b->pal[i] : 0u);
-                    uint8_t q[4] = { (uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), 0 };
-                    br->dib_bmi.insert(br->dib_bmi.end(), q, q + 4);
-                }
-            } else if (bi.biCompression == 3u) {
-                DWORD m[3] = { b->masks[0], b->masks[1], b->masks[2] };
-                br->dib_bmi.insert(br->dib_bmi.end(), (const uint8_t *)m, (const uint8_t *)m + 12);
-            }
-            br->dib_bits.assign(nbits, 0);
-            for (int yy = 0; yy < b->h; yy++) {
-                const uint8_t *sr = b->top + (long)(b->h - 1 - yy) * b->pitch;
-                size_t clen = std::min<size_t>(stride, (size_t)b->stride);
-                if (__builtin_expect(b->kmt, 0)) {
-                    if (!tt_copy_short(br->dib_bits.data() + (size_t)yy * stride, sr, clen)) break;
-                } else {
-                    memcpy(br->dib_bits.data() + (size_t)yy * stride, sr, clen);
-                }
-            }
-            br->dib_usage = 0;
+    uint64_t stride64 = 0, nbits64 = 0;
+    if (tt_dib_size((uint64_t)b->w, (uint64_t)b->h, (uint32_t)b->bpp, &stride64, &nbits64, INT32_MAX)) {
+        uint32_t stride = (uint32_t)stride64;
+        uint32_t nbits = (uint32_t)nbits64;
+        BIH bi = {};
+        bi.biSize = sizeof bi; bi.biWidth = b->w; bi.biHeight = b->h; bi.biPlanes = 1; bi.biBitCount = (WORD)b->bpp;
+        bi.biCompression = (b->bpp == 16 || b->bpp == 32) && b->bitfields ? 3u : 0u;
+        bi.biSizeImage = nbits;
+        size_t extra_bmi = b->bpp <= 8 ? ((size_t)1u << b->bpp) * 4u : (bi.biCompression == 3u ? 12u : 0u);
+        if (!br->dib_bmi.alloc(sizeof bi + extra_bmi) || !br->dib_bits.alloc(nbits, true)) {
+            delete br; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
         }
+        memcpy(br->dib_bmi.data(), &bi, sizeof bi);
+        if (b->bpp <= 8) {
+            int nc = 1 << b->bpp;
+            for (int i = 0; i < nc; i++) {
+                uint32_t c = (b->bpp == 1 && !b->ncolors) ? (i ? 0xFFFFFFu : 0u) : (i < b->ncolors ? b->pal[i] : 0u);
+                uint8_t q[4] = { (uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), 0 };
+                memcpy(br->dib_bmi.data() + sizeof bi + (size_t)i * 4u, q, 4);
+            }
+        } else if (bi.biCompression == 3u) {
+            DWORD m[3] = { b->masks[0], b->masks[1], b->masks[2] };
+            memcpy(br->dib_bmi.data() + sizeof bi, m, 12);
+        }
+        for (int yy = 0; yy < b->h; yy++) {
+            const uint8_t *sr = b->top + (long)(b->h - 1 - yy) * b->pitch;
+            size_t clen = std::min<size_t>(stride, (size_t)b->stride);
+            if (__builtin_expect(b->kmt, 0)) {
+                if (!tt_copy_short(br->dib_bits.data() + (size_t)yy * stride, sr, clen)) break;
+            } else {
+                memcpy(br->dib_bits.data() + (size_t)yy * stride, sr, clen);
+            }
+        }
+        br->dib_usage = 0;
     }
     HGDIOBJ h = gdi_add(br);
     if (h) brush_orig_hatch[h] = (ULONG_PTR)hb;
@@ -1929,28 +1932,45 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
     ensure_stock();
     dib_header info;
     size_t extra = 0;
-    if ((uintptr_t)packed < 0x10000 || !dib_fetch_ex((const BIH *)packed, usage, &info, &extra)) return nullptr;
-    gdi_guard g;
+    if ((uintptr_t)packed < 0x10000 || usage > 2 || !dib_fetch_ex((const BIH *)packed, usage, &info, &extra)) return nullptr;
     dib_info d;
-    if (usage > 2 || !dib_parse(info.bih(), usage, nullptr, false, &d)) return nullptr;
-    if (d.w <= 0 || d.h == 0 || (uint64_t)d.w * (uint64_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h) > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    {
+        gdi_guard g;
+        if (!dib_parse(info.bih(), usage, nullptr, false, &d)) return nullptr;
+    }
+    uint64_t ah = (uint64_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h);
+    uint64_t npix64 = (uint64_t)d.w * ah;
+    if (d.w <= 0 || d.h == 0 || npix64 > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    size_t npix = (size_t)npix64;
     size_t bits_off = d.info_size + extra;
     size_t bits_bytes = 0;
-    bool sized = tt::checked_mul((size_t)d.stride, (size_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h), &bits_bytes);
-    sized = sized && tt_mem_readable((const uint8_t *)packed + bits_off, bits_bytes);   /* before a buffer of any size */
-    std::vector<uint8_t> bits(sized ? bits_bytes : 0);   /* the pixels are at most 256 MB */
-    if (!sized || !tt_peek_copy(bits.data(), (const uint8_t *)packed + bits_off, bits_bytes)) {
+    if ((uintptr_t)packed > UINTPTR_MAX - bits_off ||
+        !tt::checked_mul((size_t)d.stride, (size_t)ah, &bits_bytes) ||
+        !tt_mem_readable((const uint8_t *)packed + bits_off, bits_bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    gdi_bitmap view; dib_to_view(d, bits.data(), &view);
+    bool need_pal = (usage == 1 && d.bpp <= 8);
+    gdi_brush *br = new (std::nothrow) gdi_brush();
+    gdi_buf<uint16_t> pal_idxs;
+    if (!br || !br->dib_bits.alloc(bits_bytes) || !br->pattern.alloc(npix) ||
+        !br->dib_bmi.alloc(d.info_size) || (need_pal && !pal_idxs.alloc(npix))) {
+        delete br;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    br->type = G_BRUSH; br->style = 5; br->color = 0; br->hatch = 0;
+    if (!tt_peek_copy(br->dib_bits.data(), (const uint8_t *)packed + bits_off, bits_bytes)) {
+        delete br;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    gdi_bitmap view; dib_to_view(d, br->dib_bits.data(), &view);
     view.kmt = false;   /* a copy already */
-    gdi_brush *br = new_brush(5, 0, 0);
     br->pw = view.w; br->ph = view.h;
-    br->pattern.resize((size_t)view.w * view.h);
     bitmap_to32(&view, 0, 0, view.w, view.h, br->pattern.data(), view.w);
     br->dib_usage = usage;
-    br->dib_bmi.assign(info.b, info.b + d.info_size);
+    memcpy(br->dib_bmi.data(), info.b, d.info_size);
     if (br->dib_bmi.size() >= 40) {
         uint32_t bsz = 0, img = 0;
         memcpy(&bsz, br->dib_bmi.data(), 4);
@@ -1960,8 +1980,7 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
             memcpy(br->dib_bmi.data() + 20, &sz_img, 4);
         }
     }
-    std::vector<uint16_t> pal_idxs;
-    if (usage == 1 && d.bpp <= 8) {
+    if (need_pal) {
         int max_c = 1 << d.bpp;
         const uint8_t *base = info.b;
         DWORD bsz = 0; memcpy(&bsz, base, sizeof bsz);
@@ -1969,7 +1988,6 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
         size_t ntab = d.info_size > table_off ? (d.info_size - table_off) / 2 : 0;
         uint16_t tbl[256] = {};
         for (int i = 0; i < max_c && (size_t)i < ntab; i++) memcpy(&tbl[i], base + table_off + (size_t)i * 2, 2);
-        pal_idxs.resize((size_t)view.w * view.h);
         for (int yy = 0; yy < view.h; yy++) {
             const uint8_t *row = view.top + (long)yy * view.pitch;
             for (int xx = 0; xx < view.w; xx++) {
@@ -1982,7 +2000,7 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
         }
     }
     view.top = nullptr;
-    br->dib_bits = std::move(bits);
+    gdi_guard g;
     HGDIOBJ h = gdi_add(br);
     if (h) {
         brush_orig_hatch[h] = (ULONG_PTR)packed;

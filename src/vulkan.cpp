@@ -242,14 +242,25 @@ static void tt_wrap_vkDestroyImage(VkDevice dev, VkImage img, const VkAllocation
     PFN_vkCmdCopyImageToBuffer fn, VkCommandBuffer cb, VkImage src, VkImageLayout layout,
     VkBuffer dst, uint32_t count, const VkBufferImageCopy *regions)
 {
+    constexpr uint32_t kStack = 16u, kMaxRegions = 65536u;
+    size_t bytes = 0;
+    NTSTATUS pst = 0;
+    if (!regions || !count || count > kMaxRegions ||
+        !tt::checked_mul((size_t)count, sizeof(VkBufferImageCopy), &bytes) ||
+        !tt_probe_read_range(regions, bytes, &pst))
+        return;
+    VkBufferImageCopy stack_buf[kStack];
+    VkBufferImageCopy *heap_buf = count > kStack ? (VkBufferImageCopy *)malloc(bytes) : nullptr;
+    if (count > kStack && !heap_buf) return;
+    VkBufferImageCopy *valid = heap_buf ? heap_buf : stack_buf;
     uint8_t planes = multiplanar_image_planes(cb, src);
-    std::vector<VkBufferImageCopy> valid;
-    valid.reserve(count);
+    uint32_t n = 0;
     for (uint32_t i = 0; i < count; i++) {
         if (aspect_plane_index(regions[i].imageSubresource.aspectMask) < planes)
-            valid.push_back(regions[i]);
+            valid[n++] = regions[i];
     }
-    if (!valid.empty()) fn(cb, src, layout, dst, (uint32_t)valid.size(), valid.data());
+    if (n) fn(cb, src, layout, dst, n, valid);
+    free(heap_buf);
 }
 static void tt_wrap_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout layout,
                                            VkBuffer dst, uint32_t count, const VkBufferImageCopy *regions)
@@ -268,19 +279,32 @@ static void tt_wrap_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkIm
 [[gnu::noinline, gnu::cold]] static void copy_img_to_buf2_filtered(
     PFN_vkCmdCopyImageToBuffer2 fn, VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *info)
 {
+    constexpr uint32_t kStack = 16u, kMaxRegions = 65536u;
+    uint32_t count = info->regionCount;
+    const VkBufferImageCopy2 *regions = info->pRegions;
+    size_t bytes = 0;
+    NTSTATUS pst = 0;
+    if (!regions || !count || count > kMaxRegions ||
+        !tt::checked_mul((size_t)count, sizeof(VkBufferImageCopy2), &bytes) ||
+        !tt_probe_read_range(regions, bytes, &pst))
+        return;
+    VkBufferImageCopy2 stack_buf[kStack];
+    VkBufferImageCopy2 *heap_buf = count > kStack ? (VkBufferImageCopy2 *)malloc(bytes) : nullptr;
+    if (count > kStack && !heap_buf) return;
+    VkBufferImageCopy2 *valid = heap_buf ? heap_buf : stack_buf;
     uint8_t planes = multiplanar_image_planes(cb, info->srcImage);
-    std::vector<VkBufferImageCopy2> valid;
-    valid.reserve(info->regionCount);
-    for (uint32_t i = 0; i < info->regionCount; i++) {
-        if (aspect_plane_index(info->pRegions[i].imageSubresource.aspectMask) < planes)
-            valid.push_back(info->pRegions[i]);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (aspect_plane_index(regions[i].imageSubresource.aspectMask) < planes)
+            valid[n++] = regions[i];
     }
-    if (!valid.empty()) {
+    if (n) {
         VkCopyImageToBufferInfo2 copy = *info;
-        copy.regionCount = (uint32_t)valid.size();
-        copy.pRegions = valid.data();
+        copy.regionCount = n;
+        copy.pRegions = valid;
         fn(cb, &copy);
     }
+    free(heap_buf);
 }
 static inline void wrap_copy_img_to_buf2_impl(PFN_vkCmdCopyImageToBuffer2 fn, VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *info)
 {
