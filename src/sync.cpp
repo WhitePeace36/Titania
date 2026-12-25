@@ -95,17 +95,10 @@ static inline __attribute__((always_inline)) uint32_t my_hstripe(void)
     }
     return p - 1u;
 }
+WINAPI __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);
 static WINAPI __attribute__((noinline, cold)) void handle_lock_slow(uint32_t *l)
 {
-    for (int i = 0; i < 64; i++) {
-        uint32_t v = __atomic_load_n(l, __ATOMIC_RELAXED);
-        if (!(v & 1u)) {
-            if (__atomic_compare_exchange_n(l, &v, v | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            continue;
-        }
-        __builtin_ia32_pause();
-    }
-    tt_count_lock_sleep(l, ms_futex_wait);
+    tt_count_lock_acquire_slow(l, 64);
 }
 static inline __attribute__((always_inline)) void hstripe_lock(uint32_t s)
 {
@@ -748,6 +741,17 @@ uint8_t tt_handle_get_internal_flags(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
     if (v / 4 >= MAX_HANDLES || v < 4) return flags_behind<(uint8_t)~3u>(h);
+    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & ~3u) : 0;
+}
+static WINAPI __attribute__((noinline, cold)) uint8_t handle_get_internal_flags_ms_behind(HANDLE h)
+{
+    return flags_behind<(uint8_t)~3u>(h);
+}
+WINAPI __attribute__((no_stack_protector)) uint8_t tt_handle_get_internal_flags_ms(HANDLE h)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(v < 4 || (v & 3u), 0)) return 0;
+    if (__builtin_expect(v / 4 >= MAX_HANDLES, 0)) return handle_get_internal_flags_ms_behind(h);
     return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & ~3u) : 0;
 }
 /* SECURITY_ATTRIBUTES { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } */
@@ -1944,15 +1948,7 @@ static TT_AI bool wait_deadline_expired(tt_wait_deadline *d, bool mono_expired)
 /* Waiter-count futex lock: bit 0 = locked, bits 1..31 = sleeper count (+2 per sleeper). */
 static WINAPI __attribute__((noinline)) void lock_slow(uint32_t *l)
 {
-    for (int i = 0; i < 64; i++) {
-        uint32_t v = __atomic_load_n(l, __ATOMIC_RELAXED);
-        if (!(v & 1u)) {
-            if (__atomic_compare_exchange_n(l, &v, v | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            continue;
-        }
-        __builtin_ia32_pause();
-    }
-    tt_count_lock_sleep(l, ms_futex_wait);
+    tt_count_lock_acquire_slow(l, 64);
 }
 static TT_AI void lk(uint32_t *l)
 {
@@ -2798,6 +2794,53 @@ int tt_wait_spin_budget(void)
 {
     int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
     return n < 0 ? ms_wait_spin_init() : n;
+}
+/* H8LP-1: Fair contended path for waiter-count futex locks (handle_lock_slow, lock_slow, port_lock_slow).
+ * Respects single-CPU spin skip (wait_spin == 0), breaks immediately without spin-stealing when kernel
+ * sleepers are queued ((v & ~1u) != 0), and yields briefly (<= 100 us) when the lock just unlocked with
+ * sleepers queued so a waking sleeper acquires before a busy re-locker can barge ahead. */
+WINAPI __attribute__((noinline, cold)) void tt_count_lock_acquire_slow(uint32_t *l, int max_spin)
+{
+    int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
+    if (__builtin_expect(budget < 0, 0)) budget = ms_wait_spin_init();
+    int spin = budget <= 0 ? 0 : (budget < max_spin ? budget : max_spin);
+    bool yield_once = false;
+    for (int i = 0; i < spin; i++) {
+        uint32_t v = __atomic_load_n(l, __ATOMIC_RELAXED);
+        if (__builtin_expect((v & ~1u) != 0, 0)) { yield_once = !(v & 1u); break; }
+        if (!(v & 1u)) {
+            if (__atomic_compare_exchange_n(l, &v, 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        __builtin_ia32_pause();
+    }
+    if (!yield_once && spin == 0) {
+        uint32_t v = __atomic_load_n(l, __ATOMIC_RELAXED);
+        yield_once = ((v & ~1u) != 0 && !(v & 1u));
+    }
+    uint32_t v = __atomic_add_fetch(l, 2u, __ATOMIC_RELAXED);
+    for (;;) {
+        if (!(v & 1u)) {
+            if (!yield_once || (v & ~1u) <= 2u) {
+                if (__atomic_compare_exchange_n(l, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+                continue;
+            }
+            yield_once = false;
+            struct timespec rel = { 0, 100000L };   /* 100 us bound: dead/suspended waiter cannot deadlock */
+            tt_count_lock_wait = l; tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_count_lock_stop(l)) { v = __atomic_load_n(l, __ATOMIC_RELAXED); continue; }
+            ms_futex_wait(l, v, &rel);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_count_lock_wait = NULL;
+            v = __atomic_load_n(l, __ATOMIC_RELAXED);
+            continue;
+        }
+        yield_once = false;
+        tt_count_lock_wait = l; tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_count_lock_stop(l)) { v = __atomic_load_n(l, __ATOMIC_RELAXED); continue; }
+        ms_futex_wait(l, v, NULL);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_count_lock_wait = NULL;
+        v = __atomic_load_n(l, __ATOMIC_RELAXED);
+    }
 }
 
 /* lock all objects of a wait-all in address order, then the pages of those that are shared by now (SHE-4) in inode order */
@@ -5966,6 +6009,17 @@ TT_COLD_FN static uintptr_t cold_srw_wait_excl(uintptr_t a, uintptr_t v)
     tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_EXCL);
     return 0;
 }
+/* H8LP-1: brief (100 us bounded) futex yield when lock is free with queued exclusive waiters resuming */
+TT_COLD_FN static uintptr_t cold_srw_wait_excl_yield(uintptr_t a, uintptr_t v)
+{
+    srw_shutdown_look();
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_nsec += 100000;
+    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    tt_wait_syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, &ts, NULL, SRW_BIT_EXCL);
+    return 0;
+}
 /* a writer waiting through a readers' turn (on SRW_BIT_EXCL, so the readers' wake does not count it): 1 if 2 ms passed */
 TT_COLD_FN static uintptr_t cold_srw_wait_excl_turn(uintptr_t a, uintptr_t v)
 {
@@ -6003,14 +6057,26 @@ static uint32_t stopped_writers[256];
 static TT_AI uint32_t *stopped_writers_of(const uint32_t *s) { uintptr_t a = (uintptr_t)s; return &stopped_writers[(a >> 3 ^ a >> 11) & 255]; }
 __thread uint32_t *tt_srw_writer;
 static TT_AI uintptr_t srw_writer_done(void) { __atomic_store_n(&tt_srw_writer, (uint32_t *)NULL, __ATOMIC_RELEASE); return 0; }
+static TT_AI bool srw_waiter_stopped(const uint32_t *s, uint32_t v)
+{
+    return !(v & (SRW_EXCL | SRW_SHARED_MASK)) && __atomic_load_n(stopped_writers_of(s), __ATOMIC_ACQUIRE) != 0;
+}
 TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_t)
 {
     __atomic_store_n(&tt_srw_writer, stopped_writers_of((const uint32_t *)lp), __ATOMIC_RELAXED);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* before the lock word shows it */
     uint32_t *s = (uint32_t *)lp;
+    int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
+    if (__builtin_expect(budget < 0, 0)) budget = ms_wait_spin_init();
+    int spin_lim = budget <= 0 ? 0 : (budget < 400 ? budget : 400);
     bool barrier = false;
-    for (int spin = 0; spin < 400; spin++) {
+    bool yield_once = false;
+    for (int spin = 0; spin < spin_lim; spin++) {
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
+        if (__builtin_expect((v & SRW_WWAIT_MASK) != 0, 0)) {
+            yield_once = ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0);
+            break;
+        }
         if ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0) {
             if (__atomic_compare_exchange_n(s, &v, (v & ~SRW_WBARRIER) | SRW_EXCL, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return srw_writer_done();
             continue;
@@ -6024,14 +6090,31 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
         }
         __builtin_ia32_pause();
     }
+    if (!yield_once && spin_lim == 0) {
+        uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
+        yield_once = ((v & SRW_WWAIT_MASK) != 0 && (v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0);
+    }
     bool registered = false;
     for (;;) {
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
         if ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0) {
-            uint32_t nv = ((registered ? v - SRW_WWAIT_ONE : (v & ~SRW_WBARRIER)) | SRW_EXCL);
-            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return srw_writer_done();
+            if (!yield_once || (v & SRW_WWAIT_MASK) <= (registered ? SRW_WWAIT_ONE : 0u) || srw_waiter_stopped(s, v)) {
+                uint32_t nv = ((registered ? v - SRW_WWAIT_ONE : (v & ~SRW_WBARRIER)) | SRW_EXCL);
+                if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return srw_writer_done();
+                continue;
+            }
+            if (!registered) {
+                if ((v & SRW_WWAIT_MASK) == SRW_WWAIT_MASK) { yield_once = false; continue; }
+                uint32_t nv = (v & ~SRW_WBARRIER) + SRW_WWAIT_ONE;
+                if (!__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+                registered = true;
+                v = nv;
+            }
+            yield_once = false;
+            TT_COLD_CALL(cold_srw_wait_excl_yield, s, v);
             continue;
         }
+        yield_once = false;
         if (!registered) {
             if ((v & SRW_WWAIT_MASK) == SRW_WWAIT_MASK) { __builtin_ia32_pause(); continue; }
             uint32_t nv = (v & ~SRW_WBARRIER) + SRW_WWAIT_ONE;
@@ -6046,17 +6129,14 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
         TT_COLD_CALL(cold_srw_wait_excl, s, v);
     }
 }
-/* The lock is free, but a writer has asked for it and readers let it go first. It may be a suspended or ended one, which does not
- * come: while a writer of this lock is stopped they go on (q1440.suspended.SRW.*; bug: they waited until ResumeThread). */
-static TT_AI bool srw_waiter_stopped(const uint32_t *s, uint32_t v)
-{
-    return !(v & (SRW_EXCL | SRW_SHARED_MASK)) && __atomic_load_n(stopped_writers_of(s), __ATOMIC_ACQUIRE) != 0;
-}
 TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintptr_t)
 {
     uint32_t *s = (uint32_t *)lp;
+    int budget = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
+    if (__builtin_expect(budget < 0, 0)) budget = ms_wait_spin_init();
+    int spin_lim = budget <= 0 ? 0 : (budget < 400 ? budget : 400);
     bool slept = false;   /* a reader that has slept may enter in a readers' turn */
-    for (int spin = 0;; spin += spin < 400) {   /* saturates: retries after waits never overflow it */
+    for (int spin = 0;; spin += spin < spin_lim) {   /* saturates: retries after waits never overflow it */
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
         /* Windows encodes an uncontended shared SRWLOCK as (count << 4) | 1 (bit 0 + upper count, no waiters);
          * Titania never sets SRW_EXCL and SRW_SHARED_MASK together, so both set without wait bits is shared. */
@@ -6066,7 +6146,7 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
             if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
             continue;
         }
-        if (spin < 400) { __builtin_ia32_pause(); continue; }
+        if (spin < spin_lim && !(v & (SRW_SWAIT | SRW_WWAIT_MASK))) { __builtin_ia32_pause(); continue; }
         if (srw_waiter_stopped(s, v)) {
             if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
             continue;

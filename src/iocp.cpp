@@ -173,6 +173,7 @@ static inline bool fd_is_socket(tt_object *o, int fd)
 }
 
 extern int wait_spin;   /* sync.cpp */
+extern WINAPI void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);   /* sync.cpp */
 extern void tt_test_io_pause(int when);
 namespace {
 struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; uint64_t wcp_tag; void *deferred_iosb; };
@@ -213,6 +214,7 @@ struct alignas(64) port {
     uint8_t fast_flags = 0;              /* PF_SINK | PF_LIMITED: single-byte fast-path check in post/get */
     uint8_t look_full = 0;               /* SCALE-5: cached result of last /proc look (valid for 50 us) */
     uint32_t limit = 0;                  /* SCALE-5: NumberOfConcurrentThreads when PF_LIMITED */
+    uint32_t unparked = 0;               /* H8LP-2: exact count of unparked members under p->lock */
     uint64_t look_ns = 0;                /* SCALE-5: CLOCK_MONOTONIC ns of last /proc look */
     uint64_t take_seq = 0;               /* SCALE-5: bumped on every limited-port packet take (closes off-lock /proc TOCTOU) */
     iocp_member *members = nullptr;      /* SCALE-5: threads associated with this limited port (g_lim_lock + p->lock) */
@@ -259,15 +261,7 @@ TT_AI void iocp_thread_ref(tt_thread *t) { __atomic_add_fetch(&t->refs, 1, __ATO
 TT_AI void iocp_thread_unref(tt_thread *t) { if (__builtin_expect(__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_thread_unref_zero(t); }
 WINAPI __attribute__((noinline, cold)) void port_lock_slow(port *p)
 {
-    for (int i = 0; i < 160; i++) {
-        uint32_t v = __atomic_load_n(&p->lock, __ATOMIC_RELAXED);
-        if (!(v & 1u)) {
-            if (__atomic_compare_exchange_n(&p->lock, &v, v | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
-            continue;
-        }
-        __builtin_ia32_pause();
-    }
-    tt_count_lock_sleep(&p->lock, ms_futex_wait);
+    tt_count_lock_acquire_slow(&p->lock, 160);
 }
 /* (a no-suspend region, titania.h: a thread stopped or terminated with the port's lock blocked the port) */
 TT_AI void port_lock(port *p) { tt_nosuspend_enter(); uint32_t z = 0; if (__builtin_expect(!__atomic_compare_exchange_n(&p->lock, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) port_lock_slow(p); }
@@ -434,6 +428,7 @@ static void member_leave_locked(iocp_member *m)
         if (m->prev) m->prev->next = m->next; else old->members = m->next;
         if (m->next) m->next->prev = m->prev;
         m->prev = m->next = nullptr;
+        if (!m->parked && old->unparked) old->unparked--;
         __atomic_store_n(&m->p, (port *)nullptr, __ATOMIC_RELEASE);
         __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
         old->look_ns = 0;
@@ -488,6 +483,7 @@ static void lim_port_detach_all(port *p)
         __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
     }
     p->members = nullptr;
+    p->unparked = 0;
     port_unlock(p);
 }
 static void lim_thread_exit(tt_thread *t)
@@ -508,6 +504,10 @@ static void lim_thread_exit(tt_thread *t)
 /* p->lock held (may briefly release and re-acquire p->lock!): true if >= p->limit OTHER members run right now */
 static bool port_is_full_locked(port *p, tt_thread *me)
 {
+    if (p->unparked < p->limit) {
+        p->look_full = 0;
+        return false;
+    }
     uint64_t now = mono_ns();
     if (p->look_ns && now >= p->look_ns && now - p->look_ns < 50000ull) return p->look_full != 0;
     pid_t stack_tids[64];
@@ -520,7 +520,7 @@ static bool port_is_full_locked(port *p, tt_thread *me)
         if (ntids < 64) stack_tids[ntids++] = m->tid;
         else more_tids.push_back(m->tid);
     }
-    if (ntids == 0) {
+    if (ntids < p->limit && more_tids.empty()) {
         p->look_ns = now;
         p->look_full = 0;
         return false;
@@ -865,12 +865,16 @@ WINAPI __attribute__((noinline, cold)) int port_remove_limited(port *p, tt_threa
     if (m && m->p == p && !m->parked) {
         was_running = true;
         __atomic_store_n(&m->parked, (uint8_t)1, __ATOMIC_RELEASE);
-        p->look_ns = 0;
+        if (p->unparked) p->unparked--;
+        if (p->look_full) p->look_ns = 0;
     }
     auto restore_running_locked = [&]() {
         if (was_running && m && m->p == p && !(p->closed & PORT_ENDED)) {
-            __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
-            p->look_ns = 0;
+            if (m->parked) {
+                __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
+                p->unparked++;
+            }
+            if (!p->look_full && p->unparked >= p->limit) p->look_ns = 0;
             p->take_seq++;
         }
     };
@@ -884,8 +888,11 @@ WINAPI __attribute__((noinline, cold)) int port_remove_limited(port *p, tt_threa
         *got = ring_take(p, out, max);
         publish_count(p);
         if (m && m->p == p) {
-            __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
-            p->look_ns = 0;
+            if (m->parked) {
+                __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
+                p->unparked++;
+            }
+            if (!p->look_full && p->unparked >= p->limit) p->look_ns = 0;
             p->take_seq++;
         }
         tls_iocp_id = p->id;
@@ -996,7 +1003,11 @@ again_lim:
         if (is_looking) {
             uint64_t now_n = mono_ns();
             if (!look_start) look_start = now_n;
-            long step_ns = (now_n - look_start < 1000000ull) ? 50000L : 250000L;
+            uint64_t elapsed = now_n - look_start;
+            long step_ns = elapsed < 500000ull ? 50000L
+                         : elapsed < 2000000ull ? 200000L
+                         : elapsed < 8000000ull ? 500000L
+                         : elapsed < 25000000ull ? 1000000L : 2000000L;
             if (!prel || rel.tv_sec > 0 || rel.tv_nsec > step_ns) {
                 step_ts.tv_sec = 0; step_ts.tv_nsec = step_ns;
                 prel = &step_ts;
@@ -1056,8 +1067,11 @@ again_lim:
         *got = 1;
         port_lock(p);
         if (m && m->p == p) {
-            __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
-            p->look_ns = 0;
+            if (m->parked) {
+                __atomic_store_n(&m->parked, (uint8_t)0, __ATOMIC_RELEASE);
+                p->unparked++;
+            }
+            if (!p->look_full && p->unparked >= p->limit) p->look_ns = 0;
             p->take_seq++;
         }
         if (max > 1) {
@@ -3600,19 +3614,6 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     return 0;
 }
 
-static WINAPI LONG tt_NtSetIoCompletionEx(HANDLE h, HANDLE reserve_h, ULONG_PTR key, void *ctx, LONG status, ULONG_PTR info)
-{
-    tt::Ref o;
-    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
-    if (iocp_pseudo_handle(reserve_h, true)) return (LONG)0xC0000024;
-    tt::Ref res = tt::handle(reserve_h, 0);
-    if (!res) return (LONG)0xC0000008;
-    if (res->type != TT_OBJ_CUSTOM || res->u.custom.kind != RESERVE_KIND ||
-        ((const reserve_obj *)res->u.custom.data)->type != 1 /* IoCompletion */)
-        return (LONG)0xC0000024;
-    tt_iocp_post(o.get(), key, ctx, (DWORD)status, info);
-    return 0;
-}
 static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o)
 {
     if (iocp_pseudo_handle(h, true)) return (LONG)0xC0000024;                           /* STATUS_OBJECT_TYPE_MISMATCH */
@@ -3641,6 +3642,21 @@ static WINAPI TT_NOSP LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *c
 {
     tt_object *o = NULL;
     if (LONG err = iocp_ref_ms(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, &o)) return err;
+    int r = iocp_post_wcp_ms(o, key, ctx, (DWORD)status, info, 0);
+    iocp_oref_drop(o);
+    return r < 0 ? (LONG)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */ : 0;
+}
+static WINAPI TT_NOSP LONG tt_NtSetIoCompletionEx(HANDLE h, HANDLE reserve_h, ULONG_PTR key, void *ctx, LONG status, ULONG_PTR info)
+{
+    tt_object *o = NULL;
+    if (LONG err = iocp_ref_ms(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, &o)) return err;
+    if (__builtin_expect(iocp_pseudo_handle(reserve_h, true), 0)) { iocp_oref_drop(o); return (LONG)0xC0000024; }
+    tt_object *res = tt_handle_get_ms(reserve_h, 0, NULL);
+    if (__builtin_expect(!res, 0)) { iocp_oref_drop(o); return (LONG)0xC0000008; }
+    bool ok = res->type == TT_OBJ_CUSTOM && res->u.custom.kind == RESERVE_KIND &&
+              ((const reserve_obj *)res->u.custom.data)->type == 1 /* IoCompletion */;
+    iocp_oref_drop(res);
+    if (__builtin_expect(!ok, 0)) { iocp_oref_drop(o); return (LONG)0xC0000024; }
     int r = iocp_post_wcp_ms(o, key, ctx, (DWORD)status, info, 0);
     iocp_oref_drop(o);
     return r < 0 ? (LONG)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */ : 0;

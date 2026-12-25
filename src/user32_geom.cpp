@@ -443,11 +443,24 @@ static WINAPI TT_NOSP BOOL tt_ScreenToClient(HWND h, POINT *p)
     p->y -= y;
     return TRUE;
 }
-static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
+static WINAPI __attribute__((noinline, cold)) void map_dpi_origin_cold(const tt_window *w, LONG *x, LONG *y, LONG *cw)
 {
-    HWND desk = tt_GetDesktopWindow();
-    tt_window *wf = (from && from != desk) ? tt_window_get(from) : nullptr;
-    tt_window *wt = (to && to != desk) ? tt_window_get(to) : nullptr;
+    window_dpi_map_origin(w, x, y, cw);
+}
+static WINAPI __attribute__((noinline, cold)) BOOL geom_writable_many_cold(void *p, size_t n)
+{
+    return tt_mem_writable(p, n) ? TRUE : FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) int map_window_points_err_cold(DWORD err)
+{
+    tt_set_last_error(err);
+    return 0;
+}
+/* H8HP-4 / H8HP-5: cold foreign/invalid HWND fallback owns the 208-byte tt_xwin_info stack structs
+ * so local/desktop MapWindowPoints executes with 0 XMM spills and 0 stack zero-fills. */
+static WINAPI __attribute__((noinline, cold)) int map_window_points_foreign_cold(HWND from, HWND to, tt_window *wf, tt_window *wt, POINT *pts, UINT n)
+{
+    HWND desk = HWND_FROM_INDEX(DESKTOP_INDEX);
     tt_xwin_info xif = {}, xit = {};
     bool f_ok = !from || from == desk || wf || foreign(from, &xif);
     bool t_ok = !to || to == desk || wt || foreign(to, &xit);
@@ -463,9 +476,10 @@ static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
     bool frtl = false, trtl = false;
     LONG fw = 0, tw = 0;
     if (wf) {
-        client_origin(wf, &fx, &fy);
+        client_origin_fast(wf, &fx, &fy);
         frtl = (wf->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) != 0;
-        fw = wf->client.right - wf->client.left;
+        RECT fc = geom_rect_load(&wf->client);
+        fw = fc.right - fc.left;
         if (__builtin_expect((wf->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
             window_dpi_map_origin(wf, &fx, &fy, &fw);
     } else if (from && from != desk) {
@@ -474,9 +488,10 @@ static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
         fw = xif.client.right - xif.client.left;
     }
     if (wt) {
-        client_origin(wt, &tx, &ty);
+        client_origin_fast(wt, &tx, &ty);
         trtl = (wt->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) != 0;
-        tw = wt->client.right - wt->client.left;
+        RECT tc = geom_rect_load(&wt->client);
+        tw = tc.right - tc.left;
         if (__builtin_expect((wt->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
             window_dpi_map_origin(wt, &tx, &ty, &tw);
     } else if (to && to != desk) {
@@ -489,8 +504,50 @@ static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
         pts[i].x = trtl ? (tx + tw - sx) : (sx - tx);
         pts[i].y += fy - ty;
     }
-    if (n == 2 && (frtl != trtl)) std::swap(pts[0].x, pts[1].x);
-    return (int)(((fy - ty) << 16) | ((fx - tx) & 0xFFFF));
+    if (n == 2 && (frtl != trtl)) { LONG t = pts[0].x; pts[0].x = pts[1].x; pts[1].x = t; }
+    return (int)((((uint32_t)(fy - ty)) << 16) | ((uint32_t)(fx - tx) & 0xFFFFu));
+}
+static WINAPI TT_NOSP int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
+{
+    HWND desk = HWND_FROM_INDEX(DESKTOP_INDEX);
+    tt_window *wf = (from && from != desk) ? tt_window_get(from) : nullptr;
+    tt_window *wt = (to && to != desk) ? tt_window_get(to) : nullptr;
+    if (__builtin_expect((from && from != desk && !wf) || (to && to != desk && !wt), 0))
+        return map_window_points_foreign_cold(from, to, wf, wt, pts, n);
+    if (n) {
+        if (__builtin_expect(!pts || n > SIZE_MAX / sizeof *pts, 0))
+            return map_window_points_err_cold(pts ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER);
+        size_t bytes = (size_t)n * sizeof *pts;
+        bool ok = __builtin_expect(bytes <= 4096u, 1) ? geom_writable_fast(pts, bytes) : (geom_writable_many_cold(pts, bytes) != FALSE);
+        if (__builtin_expect(!ok, 0)) return map_window_points_err_cold(ERROR_NOACCESS_);
+    }
+    LONG fx = 0, fy = 0, tx = 0, ty = 0;
+    bool frtl = false, trtl = false;
+    LONG fw = 0, tw = 0;
+    DWORD cur_dpi = (wf || wt) ? (current_dpi_ctx_fast() & 0x1ff0fu) : 0;
+    if (wf) {
+        client_origin_fast(wf, &fx, &fy);
+        frtl = (wf->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) != 0;
+        RECT fc = geom_rect_load(&wf->client);
+        fw = fc.right - fc.left;
+        if (__builtin_expect((wf->dpi_ctx & 0x1ff0fu) != cur_dpi, 0))
+            map_dpi_origin_cold(wf, &fx, &fy, &fw);
+    }
+    if (wt) {
+        client_origin_fast(wt, &tx, &ty);
+        trtl = (wt->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) != 0;
+        RECT tc = geom_rect_load(&wt->client);
+        tw = tc.right - tc.left;
+        if (__builtin_expect((wt->dpi_ctx & 0x1ff0fu) != cur_dpi, 0))
+            map_dpi_origin_cold(wt, &tx, &ty, &tw);
+    }
+    for (UINT i = 0; i < n; i++) {
+        LONG sx = frtl ? (fx + fw - pts[i].x) : (fx + pts[i].x);
+        pts[i].x = trtl ? (tx + tw - sx) : (sx - tx);
+        pts[i].y += fy - ty;
+    }
+    if (n == 2 && (frtl != trtl)) { LONG t = pts[0].x; pts[0].x = pts[1].x; pts[1].x = t; }
+    return (int)((((uint32_t)(fy - ty)) << 16) | ((uint32_t)(fx - tx) & 0xFFFFu));
 }
 
 static WINAPI BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD ex)

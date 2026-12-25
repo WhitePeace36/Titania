@@ -100,16 +100,16 @@ static veh_fn top_filter;
 
 struct veh_snap_item { veh *v; veh_fn fn; uint64_t id; };
 struct veh_snap { veh_snap *retire_next; uint64_t gen; size_t count; veh_snap_item items[]; };
-struct alignas(64) veh_reader_stripe { uint32_t n; };
+struct alignas(64) veh_reader_stripe { uint32_t n[2]; };
 static veh_reader_stripe veh_reader_stripes[64];
 static uint32_t veh_stripe_next;
 static __thread uint8_t veh_stripe_slot;
-static veh_snap *veh_retired;
-static veh *veh_retired_nodes;
+alignas(64) static uint32_t veh_rcu_epoch;
+struct veh_reclaim_batch { veh_snap *snaps; veh *nodes; };
+static veh_reclaim_batch veh_retired_cur;
+static veh_reclaim_batch veh_retired_prev;
 alignas(64) static veh_snap *veh_snap_cur[2];   /* [0]=veh_list, [1]=vch_list */
 static uint64_t veh_snap_gen[2];
-
-struct veh_reclaim_batch { veh_snap *snaps; veh *nodes; };
 
 static inline unsigned veh_stripe_idx(void)
 {
@@ -120,15 +120,47 @@ static inline unsigned veh_stripe_idx(void)
 }
 static inline int veh_list_idx(const veh *head) { return head == &veh_list ? 0 : 1; }
 
+static bool veh_epoch_drained_locked(uint32_t bit)
+{
+    for (size_t i = 0; i < 64; i++)
+        if (__atomic_load_n(&veh_reader_stripes[i].n[bit], __ATOMIC_SEQ_CST) != 0) return false;
+    return true;
+}
+static void veh_reclaim_append(veh_reclaim_batch &dst, veh_reclaim_batch src)
+{
+    if (src.snaps) {
+        veh_snap *tail = src.snaps;
+        while (tail->retire_next) tail = tail->retire_next;
+        tail->retire_next = dst.snaps;
+        dst.snaps = src.snaps;
+    }
+    if (src.nodes) {
+        veh *tail = src.nodes;
+        while (tail->retire_next) tail = tail->retire_next;
+        tail->retire_next = dst.nodes;
+        dst.nodes = src.nodes;
+    }
+}
 static veh_reclaim_batch veh_reclaim_detach_locked(void)
 {
-    if (!veh_retired && !veh_retired_nodes) return { NULL, NULL };
-    for (size_t i = 0; i < 64; i++)
-        if (__atomic_load_n(&veh_reader_stripes[i].n, __ATOMIC_SEQ_CST) != 0) return { NULL, NULL };
-    veh_reclaim_batch b = { veh_retired, veh_retired_nodes };
-    veh_retired = NULL;
-    veh_retired_nodes = NULL;
-    return b;
+    if (!veh_retired_prev.snaps && !veh_retired_prev.nodes &&
+        !veh_retired_cur.snaps && !veh_retired_cur.nodes)
+        return { NULL, NULL };
+    uint32_t cur_ep = __atomic_load_n(&veh_rcu_epoch, __ATOMIC_RELAXED);
+    uint32_t prev_bit = (cur_ep ^ 1u) & 1u;
+    if (!veh_epoch_drained_locked(prev_bit)) return { NULL, NULL };
+    veh_reclaim_batch out = veh_retired_prev;
+    veh_retired_prev = { NULL, NULL };
+    if (veh_retired_cur.snaps || veh_retired_cur.nodes) {
+        veh_retired_prev = veh_retired_cur;
+        veh_retired_cur = { NULL, NULL };
+        __atomic_store_n(&veh_rcu_epoch, cur_ep + 1u, __ATOMIC_SEQ_CST);
+        if (veh_epoch_drained_locked(cur_ep & 1u)) {
+            veh_reclaim_append(out, veh_retired_prev);
+            veh_retired_prev = { NULL, NULL };
+        }
+    }
+    return out;
 }
 static void veh_free_retired(veh_reclaim_batch b)
 {
@@ -156,10 +188,10 @@ static veh_reclaim_batch veh_publish_snap_locked(veh *head, veh_snap *ns)
     if (ns) ns->gen = gen;
     __atomic_store_n(&veh_snap_gen[idx], gen, __ATOMIC_SEQ_CST);
     veh_snap *old = __atomic_exchange_n(&veh_snap_cur[idx], ns, __ATOMIC_SEQ_CST);
-    if (old) { old->retire_next = veh_retired; veh_retired = old; }
+    if (old) { old->retire_next = veh_retired_cur.snaps; veh_retired_cur.snaps = old; }
     return veh_reclaim_detach_locked();
 }
-/* Lock-free refcount acquire inside a reader stripe (v is RCU-protected while stripe > 0). */
+/* Lock-free refcount acquire inside a reader stripe (cold fallback for nesting depth >= 16). */
 static inline bool veh_try_addref(veh *v)
 {
     if (__builtin_expect(__atomic_load_n(&v->removed, __ATOMIC_ACQUIRE) != 0, 0)) return false;
@@ -186,8 +218,8 @@ static __attribute__((noinline, cold)) void veh_finish_unlink(veh *head, veh *ta
         for (veh *v = head->flink; v != head; v = v->flink) {
             if (v == target && v->id == id && __atomic_load_n(&v->refs, __ATOMIC_ACQUIRE) == 0) {
                 veh_unlink_locked(head, v);
-                v->retire_next = veh_retired_nodes;
-                veh_retired_nodes = v;
+                v->retire_next = veh_retired_cur.nodes;
+                veh_retired_cur.nodes = v;
                 break;
             }
         }
@@ -201,7 +233,7 @@ static inline void veh_drop_ref_fast(veh *head, veh *v, uint64_t id)
         veh_finish_unlink(head, v, id);
 }
 
-struct veh_call_frame { uintptr_t sp; veh *head; veh *v; uint64_t id; uintptr_t fault_addr; };
+struct veh_call_frame { uintptr_t sp; veh *head; veh *v; uint64_t id; uintptr_t fault_addr; uint8_t stripe; uint8_t ep_bit; };
 struct veh_call_stack {
     veh_call_frame items[16];
     size_t n;
@@ -209,39 +241,50 @@ struct veh_call_stack {
     {
         while (n && frame_left(items[n - 1].sp, sp)) {
             veh_call_frame vf = items[--n];
-            veh_drop_ref_fast(vf.head, vf.v, vf.id);
+            __atomic_fetch_sub(&veh_reader_stripes[vf.stripe].n[vf.ep_bit], 1u, __ATOMIC_RELEASE);
         }
     }
-    bool push(uintptr_t sp, veh *head, veh *v, uint64_t id, uintptr_t fault_addr = 0)
+    bool push(uintptr_t sp, veh *head, veh *v, uint64_t id, uintptr_t fault_addr, uint8_t stripe, uint8_t ep_bit)
     {
         if (__builtin_expect(n != 0, 0))
             unwind(sp + 1);   /* drop frames skipped by raw/compiler longjmp (e.g. __builtin_longjmp), incl. same-depth loops */
         if (n >= sizeof items / sizeof items[0]) return false;
-        items[n] = { sp, head, v, id, fault_addr };
+        items[n] = { sp, head, v, id, fault_addr, stripe, ep_bit };
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry first (bug: a thread moved out in between dropped the old entry's reference again) */
         n++;
         return true;
     }
-    /* the call at sp returned: its frame and those above it on this stack (nested calls a jump left) come off, each dropping
-     * its reference once; another fiber's frames above it are calls still running there and stay. */
-    void leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_t id)
+    void update_cur(uintptr_t sp, veh *v, uint64_t id)
     {
-        if (!pushed) { veh_drop_ref_fast(head, v, id); return; }
-        if (__builtin_expect(n && items[n - 1].sp == sp && items[n - 1].v == v && items[n - 1].id == id, 1)) {
+        if (__builtin_expect(n && items[n - 1].sp == sp, 1)) {
+            items[n - 1].v = v;
+            items[n - 1].id = id;
+            return;
+        }
+        for (size_t i = n; i > 0; i--) {
+            if (items[i - 1].sp == sp) { items[i - 1].v = v; items[i - 1].id = id; return; }
+        }
+    }
+    /* the call at sp returned: its frame and those above it on this stack (nested calls a jump left) come off, each dropping
+     * its RCU reader stripe once; another fiber's frames above it are calls still running there and stay. */
+    void leave(uintptr_t sp, uint8_t stripe, uint8_t ep_bit)
+    {
+        if (__builtin_expect(n && items[n - 1].sp == sp && items[n - 1].stripe == stripe && items[n - 1].ep_bit == ep_bit, 1)) {
             n--;
-            veh_drop_ref_fast(head, v, id);
+            __atomic_fetch_sub(&veh_reader_stripes[stripe].n[ep_bit], 1u, __ATOMIC_RELEASE);
             return;
         }
         size_t i = n;
-        while (i && !(items[i - 1].sp == sp && items[i - 1].v == v && items[i - 1].id == id)) i--;
+        while (i && !(items[i - 1].sp == sp && items[i - 1].stripe == stripe && items[i - 1].ep_bit == ep_bit)) i--;
         if (!i) return;
         size_t keep = i - 1, end = n;
         n = keep;
         for (size_t j = i; j < end; j++) {
-            if (on_this_stack(items[j].sp)) veh_drop_ref_fast(items[j].head, items[j].v, items[j].id);
+            if (on_this_stack(items[j].sp))
+                __atomic_fetch_sub(&veh_reader_stripes[items[j].stripe].n[items[j].ep_bit], 1u, __ATOMIC_RELEASE);
             else items[n++] = items[j];
         }
-        veh_drop_ref_fast(head, v, id);
+        __atomic_fetch_sub(&veh_reader_stripes[stripe].n[ep_bit], 1u, __ATOMIC_RELEASE);
     }
 };
 static __thread veh_call_stack veh_calls;
@@ -300,8 +343,8 @@ static ULONG remove_veh(veh *head, void *h)
                 v->leaked--;
                 if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
                     veh_unlink_locked(head, v);
-                    v->retire_next = veh_retired_nodes;
-                    veh_retired_nodes = v;
+                    v->retire_next = veh_retired_cur.nodes;
+                    veh_retired_cur.nodes = v;
                     reclaim = veh_reclaim_detach_locked();
                 }
                 ret = 1;
@@ -313,8 +356,8 @@ static ULONG remove_veh(veh *head, void *h)
                 __atomic_store_n(&v->removed, 1, __ATOMIC_RELEASE);
                 if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
                     veh_unlink_locked(head, v);
-                    v->retire_next = veh_retired_nodes;
-                    veh_retired_nodes = v;
+                    v->retire_next = veh_retired_cur.nodes;
+                    veh_retired_cur.nodes = v;
                 }
                 reclaim = veh_publish_snap_locked(head, ns);
                 ret = 1;
@@ -389,11 +432,13 @@ static inline void veh_thread_exit_common(void)
         for (size_t i = 0; i < veh_calls.n; i++) {
             veh *head = veh_calls.items[i].head;
             for (veh *v = head->flink; v != head; v = v->flink) {
-                if (v == veh_calls.items[i].v && v->id == veh_calls.items[i].id) {
+                if (v == veh_calls.items[i].v && v->id == veh_calls.items[i].id && !v->removed) {
+                    __atomic_fetch_add(&v->refs, 1, __ATOMIC_ACQ_REL);
                     v->leaked++;
                     break;
                 }
             }
+            __atomic_fetch_sub(&veh_reader_stripes[veh_calls.items[i].stripe].n[veh_calls.items[i].ep_bit], 1u, __ATOMIC_RELEASE);
         }
         veh_calls.n = 0;
     }
@@ -492,49 +537,102 @@ static __attribute__((noinline, cold)) void trace_veh_cont(const EXCEPTION_RECOR
 #endif
 }
 
-/* Lock-free striped-reader RCU snapshot dispatch for VEH/VCH.
+/* Cold fallback when VEH nesting exceeds veh_call_stack capacity (depth >= 16):
+ * drops the reader stripe before invoking guest code so a deep NtContinue/ExitThread cannot leak a stripe. */
+template <class InvokeFn>
+static __attribute__((noinline, cold)) LONG call_veh_deep_fallback(veh *head, veh_snap *s, unsigned stripe, uint8_t ep_bit,
+    EXCEPTION_RECORD *rec, CONTEXT *ctx, void **handled_fn_out, InvokeFn &&invoke)
+{
+    size_t k = s->count;
+    veh_snap_item stack_snap[32];
+    veh_snap_item *snap = stack_snap;
+    if (k <= 32) {
+        memcpy(stack_snap, s->items, k * sizeof(veh_snap_item));
+    } else {
+        veh_snap_item *heap = (veh_snap_item *)malloc(k * sizeof(veh_snap_item));
+        if (heap) { memcpy(heap, s->items, k * sizeof(veh_snap_item)); snap = heap; }
+        else { k = 32; memcpy(stack_snap, s->items, k * sizeof(veh_snap_item)); }
+    }
+    bool first_pinned = veh_try_addref(snap[0].v);
+    __atomic_fetch_sub(&veh_reader_stripes[stripe].n[ep_bit], 1u, __ATOMIC_RELEASE);
+    tt_nosuspend_leave();
+    EXCEPTION_POINTERS ep = { rec, ctx };
+    LONG r = 0;
+    void *last_fn = nullptr;
+    for (size_t i = 0; i < k && !r; i++) {
+        veh *cur = snap[i].v;
+        veh_fn fn = snap[i].fn;
+        uint64_t id = snap[i].id;
+        if (i == 0) {
+            if (!first_pinned) continue;
+        } else {
+            tt_nosuspend_enter();
+            uint32_t e2;
+            for (;;) {
+                e2 = __atomic_load_n(&veh_rcu_epoch, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&veh_reader_stripes[stripe].n[e2 & 1u], 1u, __ATOMIC_SEQ_CST);
+                if (__builtin_expect(__atomic_load_n(&veh_rcu_epoch, __ATOMIC_SEQ_CST) == e2, 1)) break;
+                __atomic_fetch_sub(&veh_reader_stripes[stripe].n[e2 & 1u], 1u, __ATOMIC_RELEASE);
+            }
+            bool pinned = false;
+            veh_snap *cs = __atomic_load_n(&veh_snap_cur[veh_list_idx(head)], __ATOMIC_SEQ_CST);
+            if (cs) {
+                for (size_t j = 0; j < cs->count; j++) {
+                    if (cs->items[j].v == cur && cs->items[j].id == id) { pinned = veh_try_addref(cur); break; }
+                }
+            }
+            __atomic_fetch_sub(&veh_reader_stripes[stripe].n[e2 & 1u], 1u, __ATOMIC_RELEASE);
+            tt_nosuspend_leave();
+            if (!pinned) continue;
+        }
+        if (fn) {
+            last_fn = (void *)fn;
+            if (invoke(fn, &ep) == -1) r = -1;
+        }
+        veh_drop_ref_fast(head, cur, id);
+    }
+    if (handled_fn_out) *handled_fn_out = last_fn;
+    if (snap != stack_snap) free(snap);
+    return r;
+}
+
+/* Lock-free 2-epoch striped-reader RCU snapshot dispatch for VEH/VCH (H8HP-2).
+ * Holds the thread's cache-line-isolated RCU reader stripe across the handler loop so concurrent
+ * multi-threaded exceptions perform zero atomic RMWs on shared veh::refs and zero snapshot copies.
  * invoke(veh_fn, EXCEPTION_POINTERS *) runs the arch-specific handler entry. */
 template <class InvokeFn>
 static LONG call_veh_common(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **handled_fn_out, InvokeFn &&invoke)
 {
     int idx = veh_list_idx(head);
     if (!__atomic_load_n(&veh_snap_cur[idx], __ATOMIC_ACQUIRE)) return 0;
-    veh_snap_item stack_snap[32];
-    veh_snap_item *snap = stack_snap;
-    size_t k = 0;
-    uint64_t snap_gen = 0;
-    bool first_pinned = false;
+    unsigned stripe = veh_stripe_idx();
+    uint32_t epoch;
     tt_nosuspend_enter();
-    {
-        unsigned stripe = veh_stripe_idx();
-        __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
-        veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_SEQ_CST);
-        if (s && s->count) {
-            snap_gen = s->gen;
-            k = s->count;
-            if (__builtin_expect(k <= 32, 1)) {
-                memcpy(stack_snap, s->items, k * sizeof(veh_snap_item));
-            } else {
-                veh_snap_item *heap = (veh_snap_item *)malloc(k * sizeof(veh_snap_item));
-                if (heap) {
-                    memcpy(heap, s->items, k * sizeof(veh_snap_item));
-                    snap = heap;
-                } else {
-                    k = 32;
-                    memcpy(stack_snap, s->items, k * sizeof(veh_snap_item));
-                }
-            }
-            first_pinned = veh_try_addref(snap[0].v);
-        }
-        __atomic_fetch_sub(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_RELEASE);
+    for (;;) {
+        epoch = __atomic_load_n(&veh_rcu_epoch, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&veh_reader_stripes[stripe].n[epoch & 1u], 1u, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&veh_rcu_epoch, __ATOMIC_SEQ_CST) == epoch, 1)) break;
+        __atomic_fetch_sub(&veh_reader_stripes[stripe].n[epoch & 1u], 1u, __ATOMIC_RELEASE);
     }
-    if (!k) { tt_nosuspend_leave(); return 0; }
-    EXCEPTION_POINTERS ep = { rec, ctx };
-    LONG r = 0;
-    void *last_fn = nullptr;
+    uint8_t ep_bit = (uint8_t)(epoch & 1u);
+    veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_SEQ_CST);
+    if (__builtin_expect(!s || !s->count, 0)) {
+        __atomic_fetch_sub(&veh_reader_stripes[stripe].n[ep_bit], 1u, __ATOMIC_RELEASE);
+        tt_nosuspend_leave();
+        return 0;
+    }
     DWORD exc_code = rec ? rec->ExceptionCode : 0;
     uintptr_t av_fault_addr = (head == &veh_list && rec && exc_code == 0xC0000005u && rec->NumberParameters >= 2)
                               ? (uintptr_t)rec->ExceptionInformation[1] : 0;
+    uintptr_t vsp = (uintptr_t)&s;
+    if (__builtin_expect(!veh_calls.push(vsp, head, s->items[0].v, s->items[0].id, av_fault_addr, (uint8_t)stripe, ep_bit), 0))
+        return call_veh_deep_fallback(head, s, stripe, ep_bit, rec, ctx, handled_fn_out, static_cast<InvokeFn &&>(invoke));
+    tt_nosuspend_leave();
+
+    size_t k = s->count;
+    EXCEPTION_POINTERS ep = { rec, ctx };
+    LONG r = 0;
+    void *last_fn = nullptr;
     bool dbg_eligible = __builtin_expect(
         tt_debug >= 1 && head == &veh_list &&
         exc_code != 0x80000003u && exc_code != 0x406D1388u &&
@@ -542,35 +640,10 @@ static LONG call_veh_common(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void
         (veh_trace_has_budget(exc_code, &veh_pre_rare_n, &veh_pre_gen_n) ||
          veh_trace_has_budget(exc_code, &veh_cont_rare_n, &veh_cont_gen_n)), 0);
     for (size_t i = 0; i < k && !r; i++) {
-        veh *cur = snap[i].v;
-        veh_fn fn = snap[i].fn;
-        uint64_t id = snap[i].id;
-        if (i == 0) {
-            if (!first_pinned) { tt_nosuspend_leave(); continue; }
-        } else {
-            tt_nosuspend_enter();
-            bool pinned = false;
-            unsigned stripe = veh_stripe_idx();
-            __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
-            if (__builtin_expect(__atomic_load_n(&veh_snap_gen[idx], __ATOMIC_SEQ_CST) == snap_gen, 1)) {
-                pinned = veh_try_addref(cur);
-            } else {
-                veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_SEQ_CST);
-                if (s) {
-                    for (size_t j = 0; j < s->count; j++) {
-                        if (s->items[j].v == cur && s->items[j].id == id) {
-                            pinned = veh_try_addref(cur);
-                            break;
-                        }
-                    }
-                }
-            }
-            __atomic_fetch_sub(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_RELEASE);
-            if (!pinned) { tt_nosuspend_leave(); continue; }
-        }
-        uintptr_t vsp = (uintptr_t)&cur;
-        bool pushed = veh_calls.push(vsp, head, cur, id, av_fault_addr);
-        tt_nosuspend_leave();
+        veh *cur = s->items[i].v;
+        veh_fn fn = s->items[i].fn;
+        if (__builtin_expect(__atomic_load_n(&cur->removed, __ATOMIC_ACQUIRE) != 0, 0)) continue;
+        if (i != 0) veh_calls.update_cur(vsp, cur, s->items[i].id);
         uintptr_t orig_pc = 0;
         if (fn) {
             last_fn = (void *)fn;
@@ -587,12 +660,11 @@ static LONG call_veh_common(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void
         }
         if (__builtin_expect(r == -1 && dbg_eligible && fn && veh_trace_has_budget(exc_code, &veh_cont_rare_n, &veh_cont_gen_n), 0))
             trace_veh_cont(rec, orig_pc, ctx);
-        tt_nosuspend_enter();
-        veh_calls.leave(vsp, pushed, head, cur, id);
-        tt_nosuspend_leave();
     }
+    tt_nosuspend_enter();
+    veh_calls.leave(vsp, (uint8_t)stripe, ep_bit);
+    tt_nosuspend_leave();
     if (handled_fn_out) *handled_fn_out = last_fn;
-    if (snap != stack_snap) free(snap);
     return r;
 }
 

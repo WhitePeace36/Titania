@@ -2920,24 +2920,11 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
     tt_nosuspend_leave();
     return ST_SUCCESS;
 }
-/* returns STATUS_ALERTED once per alert (an alert that came first is consumed at once) */
-static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LONGLONG *timeout)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS wait_alert_by_tid_slow(tt_thread *me, const LONGLONG *timeout, int64_t tv)
 {
-    (void)address;
-    int64_t tv = 0;
-    if (timeout) {
-        NTSTATUS st = 0;
-        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
-    }
-    tt_thread *me = tt_current();
-    /* Fast path: consume an already-pending alert without sampling the clock */
-    uint32_t w = __atomic_load_n(&me->alert_word, __ATOMIC_ACQUIRE);
-    if (w == 1 && __atomic_compare_exchange_n(&me->alert_word, &w, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        return ST_ALERTED;
-    if (timeout && tv == 0) return ST_TIMEOUT;
     obj_deadline deadline = timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
     for (;;) {
-        w = __atomic_load_n(&me->alert_word, __ATOMIC_ACQUIRE);
+        uint32_t w = __atomic_load_n(&me->alert_word, __ATOMIC_ACQUIRE);
         if (w == 1) {
             if (__atomic_compare_exchange_n(&me->alert_word, &w, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 return ST_ALERTED;
@@ -2954,6 +2941,23 @@ static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LO
             return prev == 1 ? ST_ALERTED : ST_TIMEOUT;
         }
     }
+}
+/* returns STATUS_ALERTED once per alert (an alert that came first is consumed at once) */
+static WINAPI TT_NOSP NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LONGLONG *timeout)
+{
+    (void)address;
+    int64_t tv = 0;
+    if (timeout) {
+        NTSTATUS st = 0;
+        if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) return st;
+    }
+    tt_thread *me = tt_current();
+    /* Fast path: consume an already-pending alert without sampling the clock */
+    uint32_t w = __atomic_load_n(&me->alert_word, __ATOMIC_ACQUIRE);
+    if (w == 1 && __atomic_compare_exchange_n(&me->alert_word, &w, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return ST_ALERTED;
+    if (timeout && tv == 0) return ST_TIMEOUT;
+    return wait_alert_by_tid_slow(me, timeout, tv);
 }
 
 /* ================================================================== Session / JobSet / Proc / CrossVm / UMS (Wave 4) */

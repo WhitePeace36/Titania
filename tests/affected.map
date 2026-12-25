@@ -12291,3 +12291,14 @@ src/mshtml_xhr.cpp                   ^test_w2e_nls_fetch_1440 fetch\b
 src/mshtml_dom.cpp                   ^test_w2e_nls_fetch_1440 fetch\b
 src/mshtml_internal.h                ^test_w2e_nls_fetch_1440 fetch\b
 tests/test_w2e_nls_fetch_1440.c      ^test_w2e_nls_fetch_1440\b
+# test_h8_w1b_sync_iocp_xmm_1440: H8LP-1, H8LP-2, H8HP-2, H8HP-4, H8HP-5
+src/sync.cpp                           ^test_h8_w1b_sync_iocp_xmm_1440\b
+src/iocp.cpp                           ^test_h8_w1b_sync_iocp_xmm_1440\b
+src/util/veh_common.h                  ^test_h8_w1b_sync_iocp_xmm_1440\b
+src/ntdll_obj.cpp                      ^test_h8_w1b_sync_iocp_xmm_1440\b
+src/ws2_32_sock.cpp                    ^test_h8_w1b_sync_iocp_xmm_1440\b
+src/seh.cpp                            ^test_h8_w1b_sync_iocp_xmm_1440\b
+src/seh32.cpp                          ^test_h8_w1b_sync_iocp_xmm_1440\b
+src/user32_misc.cpp                    ^test_h8_w1b_sync_iocp_xmm_1440\b
+src/user32_geom.cpp                    ^test_h8_w1b_sync_iocp_xmm_1440\b
+tests/test_h8_w1b_sync_iocp_xmm_1440.c ^test_h8_w1b_sync_iocp_xmm_1440\b

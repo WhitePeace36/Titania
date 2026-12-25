@@ -3058,26 +3058,68 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (ov) complete_sync_ov(r.o.get(), ov, cb, 0, (DWORD)k);
     return wsa_ok(0);
 }
-static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)
+extern WINAPI uint8_t tt_handle_get_internal_flags_ms(HANDLE h);   /* sync.cpp */
+static inline __attribute__((always_inline)) bool wsa_ov_readable_fast(const void *p, size_t n)
 {
-    if (not_started()) return FALSE;
-    /* bug: any handle value was accepted. Only handles registered in Winsock's handle table are valid
-     * (raw DuplicateHandle duplicates are NOT registered -> WSAENOTSOCK on Win11). */
-    if (!wsa_handle_known(h) || !tt::handle((HANDLE)h, TT_OBJ_FILE)) { set_wsa(WSAENOTSOCK); return FALSE; }
-    if (!ov || !bytes || !user_readable(ov, sizeof *ov) || !user_writable(bytes, sizeof *bytes) ||
-        (flags && !user_writable(flags, sizeof *flags))) { set_wsa(WSAEFAULT); return FALSE; }   /* only read here: the reactor may be storing the result */
-    ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
-    if (cur == S_PENDING) {
-        if (!wait) { set_wsa(WSA_IO_INCOMPLETE); return FALSE; }
-        if (!tt_ov_wait_event(ov)) tt_ov_wait_sync(ov);
-        cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);   /* still pending after the event: a success code, reported below */
-    }
-    *bytes = (DWORD)ov->InternalHigh;
-    DWORD st = (DWORD)cur;
-    if (!st) { if (flags) *flags = 0; return TRUE; }
+    if (__builtin_expect(!p, 0)) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (__builtin_expect(last < a, 0)) return false;
+    uint8_t b;
+    if (__builtin_expect(!tt_peek_u8((const void *)a, &b), 0)) return false;
+    uintptr_t next = (a | 4095u) + 1u;
+    if (__builtin_expect(next <= last && next > a, 0))
+        if (!tt_peek_u8((const void *)next, &b)) return false;
+    return true;
+}
+static inline __attribute__((always_inline)) bool wsa_ov_writable_fast(void *p, size_t n)
+{
+    if (__builtin_expect(!p, 0)) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (__builtin_expect(last < a, 0)) return false;
+    if (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) return false;
+    uintptr_t next = (a | 4095u) + 1u;
+    if (__builtin_expect(next <= last && next > a, 0))
+        if (!tt_touch_write_byte((void *)next)) return false;
+    return true;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL wsa_ov_err_cold(int e)
+{
+    set_wsa(e);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL wsa_ov_status_cold(DWORD st, DWORD *flags)
+{
     set_wsa(st == S_PENDING ? WSA_IO_PENDING : status_wsa(st));
     if ((LONG)st >= 0) { if (flags) *flags = 0; return TRUE; }   /* other success codes succeed, with their error set (Windows 10 1809+) */
     return FALSE;
+}
+static WINAPI __attribute__((noinline, cold)) BOOL wsa_ov_wait_cold(WSAOV *ov, DWORD *bytes, DWORD *flags)
+{
+    if (!tt_ov_wait_event(ov)) tt_ov_wait_sync(ov);
+    ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);   /* still pending after the event: a success code, reported below */
+    *bytes = (DWORD)ov->InternalHigh;
+    DWORD st = (DWORD)cur;
+    if (!st) { if (flags) *flags = 0; return TRUE; }
+    return wsa_ov_status_cold(st, flags);
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)
+{
+    if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0, 0)) return wsa_ov_err_cold(WSANOTINITIALISED);
+    /* bug: any handle value was accepted. Only handles registered in Winsock's handle table are valid
+     * (raw DuplicateHandle duplicates are NOT registered -> WSAENOTSOCK on Win11). Bit 4 is set exclusively
+     * on live Winsock TT_OBJ_FILE handles and cleared on CloseHandle (zero o->refs RMW on poll). */
+    if (__builtin_expect((tt_handle_get_internal_flags_ms((HANDLE)h) & 4u) == 0, 0)) return wsa_ov_err_cold(WSAENOTSOCK);
+    if (__builtin_expect(!wsa_ov_readable_fast(ov, sizeof *ov) || !wsa_ov_writable_fast(bytes, sizeof *bytes) ||
+                         (flags && !wsa_ov_writable_fast(flags, sizeof *flags)), 0)) return wsa_ov_err_cold(WSAEFAULT);   /* only read here: the reactor may be storing the result */
+    ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur == S_PENDING, 0)) {
+        if (!wait) return wsa_ov_err_cold(WSA_IO_INCOMPLETE);
+        return wsa_ov_wait_cold(ov, bytes, flags);
+    }
+    *bytes = (DWORD)ov->InternalHigh;
+    DWORD st = (DWORD)cur;
+    if (__builtin_expect(!st, 1)) { if (flags) *flags = 0; return TRUE; }
+    return wsa_ov_status_cold(st, flags);
 }
 
 TT_EXPORTS("ws2_32", ws2_32_sock, TT_X(socket), TT_X(WSASocketW), TT_X(WSASocketA), TT_X(closesocket), TT_X(shutdown), TT_X(bind), TT_X(listen),

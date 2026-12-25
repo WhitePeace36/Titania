@@ -5935,23 +5935,43 @@ static WINAPI NTSTATUS tt_KiUserCallbackDispatcher(ULONG id, void *args, ULONG l
     return fn(args, len);
 }
 
-static WINAPI NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PTR pc,
+static inline __attribute__((always_inline)) void copy_qwords_ms(void *dst, const void *src, size_t nbytes)
+{
+    size_t n = nbytes / 8;
+    __asm__ volatile("rep movsq" : "+D"(dst), "+S"(src), "+c"(n) : : "memory");
+}
+template <class T>
+static inline __attribute__((always_inline)) bool unwind2_probe_read(const T *p, T *out, NTSTATUS *pst)
+{
+    if (__builtin_expect(!tt_probe_read_range(p, sizeof(T), pst), 0)) return false;
+    memcpy(out, p, sizeof(T));
+    return true;
+}
+template <class T>
+static inline __attribute__((always_inline)) bool unwind2_probe_write(T *p, T v, NTSTATUS *pst)
+{
+    if (__builtin_expect(!tt_probe_write_range(p, sizeof(T), pst), 0)) return false;
+    memcpy(p, &v, sizeof(T));
+    return true;
+}
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PTR pc,
     RUNTIME_FUNCTION *fe, CONTEXT *ctx, BOOLEAN *mach_frame, void **data,
     ULONG_PTR *frame_ret, void *ctx_ptr, ULONG_PTR *limit_low, ULONG_PTR *limit_high,
     PEXCEPTION_ROUTINE *handler_ret, ULONG flags)
 {
+    static_assert(sizeof(CONTEXT) % 8 == 0 && sizeof(ctx_ptrs) % 8 == 0, "qword copy");
     NTSTATUS pst = 0;
     if (flags) return (NTSTATUS)0xC000000D;
     if (!ctx || !frame_ret) return (NTSTATUS)0xC000000D;
     if (!tt_probe_write_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     if (!tt_probe_write_range(frame_ret, sizeof(ULONG_PTR), &pst)) return pst;
-    if (mach_frame && !tt_probe_write_val(mach_frame, (BOOLEAN)FALSE, &pst)) return pst;
-    if (handler_ret && !tt_probe_write_val(handler_ret, (PEXCEPTION_ROUTINE)nullptr, &pst)) return pst;
+    if (mach_frame && !unwind2_probe_write(mach_frame, (BOOLEAN)FALSE, &pst)) return pst;
+    if (handler_ret && !unwind2_probe_write(handler_ret, (PEXCEPTION_ROUTINE)nullptr, &pst)) return pst;
     if (ctx_ptr && !tt_probe_write_range(ctx_ptr, sizeof(ctx_ptrs), &pst)) return pst;
     ULONG_PTR lim_lo = 0, lim_hi = 0;
     bool have_limits = false;
-    if (limit_low && !tt_probe_read_val(limit_low, &lim_lo, &pst)) return pst;
-    if (limit_high && !tt_probe_read_val(limit_high, &lim_hi, &pst)) return pst;
+    if (limit_low && !unwind2_probe_read(limit_low, &lim_lo, &pst)) return pst;
+    if (limit_high && !unwind2_probe_read(limit_high, &lim_hi, &pst)) return pst;
     if (limit_low && limit_high && lim_hi) {
         if (lim_lo > lim_hi) return (NTSTATUS)0xC0000028; /* STATUS_BAD_STACK */
         have_limits = true;
@@ -5960,41 +5980,42 @@ static WINAPI NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PT
         if (have_limits && (ctx->Rsp < lim_lo || ctx->Rsp > lim_hi || lim_hi - ctx->Rsp < 8u))
             return (NTSTATUS)0xC0000028;
         ULONG64 ret_ip = 0;
-        if (!tt_probe_read_val((const ULONG64 *)ctx->Rsp, &ret_ip, &pst)) return pst;
+        if (!unwind2_probe_read((const ULONG64 *)ctx->Rsp, &ret_ip, &pst)) return pst;
         *frame_ret = ctx->Rsp;
         ctx->Rip = real_return(ret_ip, ctx->Rsp);
         ctx->Rsp += 8;
-        if (type && data && !tt_probe_write_val(data, (void *)nullptr, &pst)) return pst;
+        if (type && data && !unwind2_probe_write(data, (void *)nullptr, &pst)) return pst;
         return 0;
     }
     RUNTIME_FUNCTION fe_copy = {};
-    if (!tt_probe_read_val(fe, &fe_copy, &pst)) return pst;
+    if (!unwind2_probe_read(fe, &fe_copy, &pst)) return pst;
     for (int hops = 0; (fe_copy.UnwindData & 1u) && hops < 32; hops++) {
         fe = (RUNTIME_FUNCTION *)(base + (fe_copy.UnwindData & ~1u));
-        if (!tt_probe_read_val(fe, &fe_copy, &pst)) return pst;
+        if (!unwind2_probe_read(fe, &fe_copy, &pst)) return pst;
     }
     if (fe_copy.UnwindData & 1u) return (NTSTATUS)0xC00000FF; /* STATUS_BAD_FUNCTION_TABLE */
     const BYTE *ui = (const BYTE *)(base + fe_copy.UnwindData);
     BYTE vb = 0;
-    if (!tt_probe_read_val(ui, &vb, &pst)) return pst;
+    if (!unwind2_probe_read(ui, &vb, &pst)) return pst;
     BYTE ver = vb & 7u;
     if (ver != 1 && ver != 2) return (NTSTATUS)0xC00000FF; /* STATUS_BAD_FUNCTION_TABLE */
     void *hdata = nullptr;
     DWORD64 frame = 0;
     bool mf = false, ok = false;
     ctx_ptrs local_ptrs;
-    if (ctx_ptr) memcpy(&local_ptrs, ctx_ptr, sizeof local_ptrs);
-    CONTEXT trial = *ctx;
+    if (ctx_ptr) copy_qwords_ms(&local_ptrs, ctx_ptr, sizeof local_ptrs);
+    CONTEXT trial;
+    copy_qwords_ms(&trial, ctx, sizeof trial);
     PEXCEPTION_ROUTINE h = virtual_unwind(type, base, pc, fe, &trial, &hdata, &frame, ctx_ptr ? &local_ptrs : nullptr, &mf, &ok);
     if (!ok) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     if (have_limits && (frame < lim_lo || frame > lim_hi || trial.Rsp < lim_lo || trial.Rsp > lim_hi))
         return (NTSTATUS)0xC0000028; /* STATUS_BAD_STACK */
-    *ctx = trial;
-    if (ctx_ptr) memcpy(ctx_ptr, &local_ptrs, sizeof local_ptrs);
+    copy_qwords_ms(ctx, &trial, sizeof trial);
+    if (ctx_ptr) copy_qwords_ms(ctx_ptr, &local_ptrs, sizeof local_ptrs);
     *frame_ret = frame;
-    if (mach_frame && !tt_probe_write_val(mach_frame, (BOOLEAN)(mf ? TRUE : FALSE), &pst)) return pst;
-    if (h && data && !tt_probe_write_val(data, hdata, &pst)) return pst;
-    if (handler_ret && !tt_probe_write_val(handler_ret, h, &pst)) return pst;
+    if (mach_frame && !unwind2_probe_write(mach_frame, (BOOLEAN)(mf ? TRUE : FALSE), &pst)) return pst;
+    if (h && data && !unwind2_probe_write(data, hdata, &pst)) return pst;
+    if (handler_ret && !unwind2_probe_write(handler_ret, h, &pst)) return pst;
     return 0;
 }
 

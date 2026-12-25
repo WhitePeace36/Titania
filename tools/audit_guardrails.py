@@ -331,6 +331,16 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
     "iocp.o": (
         "tt_GetOverlappedResult",
         "tt_GetOverlappedResultEx",
+        "tt_NtSetIoCompletionEx",
+    ),
+    "ntdll_obj.o": (
+        "tt_NtWaitForAlertByThreadId",
+    ),
+    "ws2_32_sock.o": (
+        "tt_WSAGetOverlappedResult",
+    ),
+    "seh.o": (
+        "tt_RtlVirtualUnwind2",
     ),
     "kernel32.o": (
         "tt_qpc_fast_100ns",
@@ -357,6 +367,11 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_GetWindowRect",
         "tt_ClientToScreen",
         "tt_ScreenToClient",
+        "tt_MapWindowPoints",
+    ),
+    "user32_misc.o": (
+        "tt_GetPropA",
+        "tt_SetPropA",
     ),
     "user32_input.o": (
         "tt_GetKeyState",

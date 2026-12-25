@@ -1861,15 +1861,45 @@ struct prop_wname {
     }
     ~prop_wname() { free(heap); }
 };
-static WINAPI BOOL tt_SetPropA(HWND h, LPCSTR n, HANDLE d)
+static WINAPI __attribute__((noinline, cold)) BOOL prop_set_a_slow(HWND h, LPCSTR n, HANDLE d)
 {
     prop_wname w(n);
     return prop_set_w(h, w.ptr, d, true, &w.heap, w.len);
 }
-static WINAPI HANDLE tt_GetPropA(HWND h, LPCSTR n)
+static WINAPI __attribute__((noinline, cold)) HANDLE prop_get_a_slow(HWND h, LPCSTR n)
 {
     prop_wname w(n);
     return prop_get_w(h, w.ptr, true);
+}
+static WINAPI TT_NOSP BOOL tt_SetPropA(HWND h, LPCSTR n, HANDLE d)
+{
+    if (!n || (uintptr_t)n < 0x10000) return prop_set_w(h, (LPCWSTR)n, d, true, nullptr, 0);
+    if (__builtin_expect(tt_acp_ascii, 1)) {
+        WCHAR buf[128];
+        for (size_t i = 0; i < 127; i++) {
+            unsigned char c = (unsigned char)n[i];
+            if (__builtin_expect(c >= 0x80, 0)) return prop_set_a_slow(h, n, d);
+            buf[i] = c;
+            if (!c) return prop_set_w(h, buf, d, true, nullptr, i);
+        }
+        if (!n[127]) { buf[127] = 0; return prop_set_w(h, buf, d, true, nullptr, 127); }
+    }
+    return prop_set_a_slow(h, n, d);
+}
+static WINAPI TT_NOSP HANDLE tt_GetPropA(HWND h, LPCSTR n)
+{
+    if (!n || (uintptr_t)n < 0x10000) return prop_get_w(h, (LPCWSTR)n, true);
+    if (__builtin_expect(tt_acp_ascii, 1)) {
+        WCHAR buf[128];
+        for (size_t i = 0; i < 127; i++) {
+            unsigned char c = (unsigned char)n[i];
+            if (__builtin_expect(c >= 0x80, 0)) return prop_get_a_slow(h, n);
+            buf[i] = c;
+            if (!c) return prop_get_w(h, buf, true);
+        }
+        if (!n[127]) { buf[127] = 0; return prop_get_w(h, buf, true); }
+    }
+    return prop_get_a_slow(h, n);
 }
 static WINAPI HANDLE tt_RemovePropA(HWND h, LPCSTR n)
 {
