@@ -1220,7 +1220,7 @@ struct wl_input_batch_scope {
     ~wl_input_batch_scope() { tt_user_input_batch_end(); }
 };
 
-/* Set once tt_wl_display() exposes wl.display to external readers (Vulkan WSI / EGL). */
+/* Set once wl.display is exposed to external readers (Vulkan WSI / EGL). */
 static uint8_t wl_display_shared;
 
 static int cb_dispatch(void)
@@ -1329,7 +1329,7 @@ static void *event_thread(void *p)
         }
         drain_deferred();
         if (pending < 0 || (fds[0].revents & (POLLERR | POLLHUP))) break;
-        if (got_wl && (!shared_dpy || !wl.cb_queue) && cb_dispatch() < 0) break;
+        if (got_wl && cb_dispatch() < 0) break;
         warp_dispatch();
         if (wl.repeat_fd >= 0 && (fds[1].revents & POLLIN)) {
             uint64_t n;

@@ -1291,7 +1291,7 @@ gdi_face *resolve(const LOGFONTW_ &lf, double sy, double sx)
     while (lru.size() > max_requests) { requests.erase(lru.back().key); release_face(lru.back().face); lru.pop_back(); }
     return f;
 }
-bool forces_mono(const gdi_dc *dc) { return dc && !dc->mf && dc->surface && dc->surface->bpp <= 8; }
+static inline __attribute__((always_inline)) bool forces_mono(const gdi_dc *dc) { return dc && !dc->mf && dc->surface && dc->surface->bpp <= 8; }
 static WINAPI __attribute__((noinline, cold)) void dc_scale_xy_slow(const gdi_dc *dc, double *sy, double *sx)
 {
     *sy = gdi_scale_y(dc);
@@ -1300,8 +1300,9 @@ static WINAPI __attribute__((noinline, cold)) void dc_scale_xy_slow(const gdi_dc
 /* the font as already realized at the DC's scale, else NULL (reads only: also under the shared GDI lock) */
 WINAPI TT_NOSP font_cache *realized_at(gdi_font *font, const gdi_dc *dc)
 {
-    auto it = sized.find(font);
-    if (it == sized.end()) return nullptr;
+    font_cache *base = static_cast<font_cache *>(font->sized_data);
+    uint8_t n = font->sized_n;
+    if (!n) return nullptr;
     double sy = 1.0, sx = 1.0;
     if (dc) {
         if (__builtin_expect(dc->s.mapmode == 1 && dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0, 1)) {
@@ -1312,7 +1313,8 @@ WINAPI TT_NOSP font_cache *realized_at(gdi_font *font, const gdi_dc *dc)
         }
     }
     bool force_mono = forces_mono(dc);
-    for (font_cache &c : it->second) if (c.sy == sy && c.sx == sx && c.mono == force_mono) return &c;
+    for (uint8_t i = 0; i < n; i++)
+        if (base[i].sy == sy && base[i].sx == sx && base[i].mono == force_mono) return &base[i];
     return nullptr;
 }
 /* the face for a font at the DC's scale */
@@ -1333,8 +1335,15 @@ gdi_face *face_for(gdi_font *font, gdi_dc *dc)
     f->refs++;
     /* a few scales per font: zooming (SetWorldTransform, MM_ANISOTROPIC) makes a new one per step, and each held a
      * face and its glyphs for the font's life (the request cache above still keeps the recent ones) */
-    if (cache.size() >= 8) { release_face(cache.front().face); cache.erase(cache.begin()); }
+    if (cache.size() >= 8) {
+        release_face(cache.front().face);
+        cache.erase(cache.begin());
+        font->sized_data = cache.data();
+        font->sized_n = (uint8_t)cache.size();
+    }
     cache.push_back({ sy, sx, force_mono, f });
+    font->sized_data = cache.data();
+    font->sized_n = (uint8_t)cache.size();
     return f;
 }
 struct face_pin {
@@ -1572,6 +1581,8 @@ extern "C++" void tt_fonts_dir_sync(void)
 }
 void gdi_font_destroy(gdi_font *f)
 {
+    f->sized_data = nullptr;
+    f->sized_n = 0;
     auto it = sized.find(f);
     if (it == sized.end()) return;
     for (font_cache &c : it->second) release_face(c.face);
@@ -1654,7 +1665,7 @@ static bool virtual_symbol_font(gdi_face *f, const LOGFONTW_ &lf);
 static bool virtual_oem_font(const LOGFONTW_ &lf);
 static BYTE realized_charset(gdi_face *f, const LOGFONTW_ &lf);
 namespace { BYTE family_bits(FT_Face face); }
-static WINAPI TT_NOSP bool is_raster_bitmap_face(const WCHAR *face, bool *is_fixed)
+static WINAPI __attribute__((noinline, noclone)) TT_NOSP bool is_raster_bitmap_face(const WCHAR *face, bool *is_fixed)
 {
     if (!face || !face[0]) return false;
     static const struct { const char *name; bool fixed; } kRaster[] = {

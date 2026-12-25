@@ -12,6 +12,7 @@
  */
 #pragma once
 #include "user.h"
+#include <climits>
 #include <pixman.h>
 #include <vector>
 
@@ -33,7 +34,16 @@ struct gdi_obj {
     virtual ~gdi_obj() {}
 };
 
-static inline bool std_bgra_masks(const uint32_t m[4])
+static inline long gdi_rnd(double v)
+{
+    double t = v + 0.5;
+    if (__builtin_expect(!(t >= (double)INT_MIN && t < 2147483648.0), 0))
+        return t != t ? 0 : (t < 0 ? (long)INT_MIN : (long)INT_MAX);
+    int i = (int)t;
+    return (long)(i - (t < (double)i));
+}
+
+static inline __attribute__((always_inline)) bool std_bgra_masks(const uint32_t m[4])
 {
     return m[0] == 0x00FF0000u && m[1] == 0x0000FF00u && m[2] == 0x000000FFu && (!m[3] || m[3] == 0xFF000000u);
 }
@@ -94,6 +104,8 @@ struct gdi_font : gdi_obj {
     WCHAR face_last = 0;               /* lfFaceName[31] as given: GetObjectW and EMF records return it (Win11) */
     WCHAR elf_names[128] = {};         /* elfFullName[64], elfStyle[32], elfScript[32] from CreateFontIndirectEx: GetObject returns them */
     struct gdi_face *face = nullptr;   /* gdi_text.cpp: resolved lazily */
+    void *sized_data = nullptr;        /* gdi_text.cpp: sized[this].data(), mutated only under exclusive gdi_lock */
+    uint8_t sized_n = 0;
 };
 
 struct gdi_xform { double m11 = 1, m12 = 0, m21 = 0, m22 = 1, dx = 0, dy = 0; };

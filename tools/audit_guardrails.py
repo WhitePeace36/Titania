@@ -424,11 +424,12 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
     ),
     "gdi_region.o": (               # H9A-13
         "tt_WindowFromDC",
-        "tt_GetDCEx",
     ),
     "gdi_text.o": (                 # H9A-13
         "tt_GetTextMetricsW",
         "get_text_metrics_w",
+        "realized_at",
+        "is_raster_bitmap_face",
     ),
     "user32_rawinput.o": (
         "tt_GetRawInputBuffer",

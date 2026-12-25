@@ -2,6 +2,8 @@
 #include "wayland_internal.h"
 #include "user_focus.h"
 
+extern void *tt_wl_display(void);
+
 /* ------------------------------------------------------------------ popups: menus and tooltips
  *
  * A popup window (class #32768 or tooltips_class32) owned by a shown window becomes an xdg_popup of
@@ -1757,7 +1759,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
     /* Whenever vk_surface already has a local presenter (Vulkan or EGL), give the new presenter
      * a sibling subsurface so WSI/EGL never collide on tearing_control or syncobj (fatal EPROTO). */
     if (ww->local_presenters && ww->vk_surface) {
-        *display = wl.display;
+        *display = tt_wl_display();
         struct wl_surface *s = create_extra(ww, wsi);
         tt_wl_unlock();
         flush();
@@ -1780,7 +1782,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
         wl_surface_commit(ww->surface);
     }
     update_constraint();   /* the pointer is on the content surface now: a lock or confinement goes there */
-    *display = wl.display;
+    *display = tt_wl_display();
     struct wl_surface *s = ww->vk_surface;
     tt_wl_unlock();
     flush();
@@ -2235,7 +2237,7 @@ static struct tt_wl_child *child_create(struct tt_wl_window *ww, HWND hwnd, void
         (ww->surf_w - ww->vk_w > 1 || ww->surf_h - ww->vk_h > 1);
     if (bars) attach_background(ww);
     if (!sync_gl_child_locked(ww, c, true) && bars) wl_surface_commit(ww->surface);
-    if (display) *display = wl.display;
+    if (display) *display = tt_wl_display();
     tt_wl_unlock();
     flush();
     return c;
@@ -2255,7 +2257,7 @@ bool tt_wl_child_sync(struct tt_wl_child *c, struct tt_wl_window *new_ww)
     return vis;
 }
 /* c goes on with another Vulkan surface (tt_vk_keep_child, vulkan.cpp) */
-void tt_wl_child_reuse(struct tt_wl_child *c, struct tt_wl_window *ww, void **display) { *display = wl.display; tt_wl_child_sync(c, ww); }
+void tt_wl_child_reuse(struct tt_wl_child *c, struct tt_wl_window *ww, void **display) { *display = tt_wl_display(); tt_wl_child_sync(c, ww); }
 void tt_wl_child_presented(struct tt_wl_child *c, struct tt_wl_window *ww)
 {
     if (!c || !wl.ok) return;

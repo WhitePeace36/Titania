@@ -142,6 +142,43 @@ static void test_h9g10_blt_rtl_yup(void)
           (unsigned long)(db[0] & 0xFFFFFFu), (unsigned long)(sb[15 * 16] & 0xFFFFFFu),
           (unsigned long)(db[7 * 16 + 7] & 0xFFFFFFu), (unsigned long)(sb[8 * 16 + 7] & 0xFFFFFFu));
 
+    /* 7. 32bpp BI_BITFIELDS DIB with unusual alpha mask (0x0F000000) must NOT take raw fast-blt memcpy */
+    {
+        BITMAPV4HEADER v4;
+        memset(&v4, 0, sizeof v4);
+        v4.bV4Size = sizeof v4;
+        v4.bV4Width = 4;
+        v4.bV4Height = -4;
+        v4.bV4Planes = 1;
+        v4.bV4BitCount = 32;
+        v4.bV4V4Compression = BI_BITFIELDS;
+        v4.bV4RedMask = 0x00FF0000u;
+        v4.bV4GreenMask = 0x0000FF00u;
+        v4.bV4BlueMask = 0x000000FFu;
+        v4.bV4AlphaMask = 0x0F000000u;
+        void *abits = NULL;
+        HDC adc = CreateCompatibleDC(NULL);
+        HBITMAP abmp = CreateDIBSection(adc, (const BITMAPINFO *)&v4, DIB_RGB_COLORS, &abits, NULL, 0);
+        CHECK(adc && abmp && abits, "BI_BITFIELDS unusual alpha DIB setup failed");
+        if (adc && abmp && abits) {
+            HGDIOBJ oa = SelectObject(adc, abmp);
+            DWORD *ap = (DWORD *)abits;
+            for (int i = 0; i < 16; i++) ap[i] = 0x0F112233u;
+            memset(db, 0, 16 * 16 * 4);
+            CHECK(BitBlt(ddc, 0, 0, 4, 4, adc, 0, 0, SRCCOPY), "BitBlt custom-alpha->BGRA failed");
+            CHECK(db[0] == 0xFF112233u, "BitBlt custom-alpha->BGRA raw-copied instead of scaling alpha: got 0x%08lx want 0xFF112233",
+                  (unsigned long)db[0]);
+            for (int i = 0; i < 16; i++) db[i] = 0xFF445566u;
+            memset(ap, 0, 16 * 4);
+            CHECK(BitBlt(adc, 0, 0, 4, 4, ddc, 0, 0, SRCCOPY), "BitBlt BGRA->custom-alpha failed");
+            CHECK(ap[0] == 0x0F445566u, "BitBlt BGRA->custom-alpha raw-copied instead of packing alpha: got 0x%08lx want 0x0F445566",
+                  (unsigned long)ap[0]);
+            SelectObject(adc, oa);
+            DeleteObject(abmp);
+            DeleteDC(adc);
+        }
+    }
+
     SelectObject(sdc, so); DeleteObject(sbmp); DeleteDC(sdc);
     SelectObject(ddc, do_); DeleteObject(dbmp); DeleteDC(ddc);
 }
@@ -409,6 +446,15 @@ static void test_h9a13_fastpaths(void)
         CHECK(GetAncestor(popup, GA_ROOTOWNER) == parent, "GetAncestor(popup, GA_ROOTOWNER) failed");
         CHECK(GetWindow(parent, GW_CHILD) == child, "GetWindow(GW_CHILD) failed");
         CHECK(GetWindow(popup, GW_OWNER) == parent, "GetWindow(GW_OWNER) failed");
+        /* Non-local ancestor (desktop) on WS_CHILD must return FALSE without clobbering LastError */
+        HWND desk_child = CreateWindowExW(0, L"H9W3ACls", L"DC", WS_CHILD, 0, 0, 20, 20, GetDesktopWindow(), NULL, wc.hInstance, NULL);
+        if (desk_child) {
+            SetLastError(0x1234u);
+            BOOL ic = IsChild(parent, desk_child);
+            DWORD gle = GetLastError();
+            CHECK(!ic && gle == 0x1234u, "IsChild(parent, desk_child) expected FALSE+GLE=0x1234, got %d+GLE=%lu", ic, (unsigned long)gle);
+            DestroyWindow(desk_child);
+        }
     }
     if (popup) DestroyWindow(popup);
     if (child) DestroyWindow(child);
@@ -445,6 +491,26 @@ static void test_h9a13_fastpaths(void)
     memset(&tm2, 0x55, sizeof tm2);
     CHECK(GetTextMetricsW(dc, &tm) && GetTextMetricsW(dc, &tm2) && tm.tmHeight > 0 && memcmp(&tm, &tm2, sizeof tm) == 0,
           "GetTextMetricsW slow vs shared-cache byte parity failed");
+    /* Exercise >8 realized scales on one HFONT (eviction + sized_data/sized_n update + destroy) */
+    HFONT mf = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           DEFAULT_QUALITY, DEFAULT_PITCH, L"Arial");
+    if (mf) {
+        HGDIOBJ omf = SelectObject(dc, mf);
+        SetMapMode(dc, MM_ANISOTROPIC);
+        for (int sc = 1; sc <= 10; sc++) {
+            SetWindowExtEx(dc, 10, 10, NULL);
+            SetViewportExtEx(dc, 10 + sc, 10 + sc, NULL);
+            TEXTMETRICW ma, mb;
+            memset(&ma, 0xCC, sizeof ma);
+            memset(&mb, 0x33, sizeof mb);
+            CHECK(GetTextMetricsW(dc, &ma) && GetTextMetricsW(dc, &mb) && ma.tmHeight > 0 && memcmp(&ma, &mb, sizeof ma) == 0,
+                  "GetTextMetricsW multi-scale (%d) cache parity failed", sc);
+        }
+        SetMapMode(dc, MM_TEXT);
+        SelectObject(dc, omf);
+        CHECK(DeleteObject(mf), "DeleteObject(mf) failed");
+    }
     CHECK(ExtTextOutW(dc, 0, 0, 0, NULL, L"Hi", 2, NULL), "ExtTextOutW failed");
     SelectObject(dc, ob);
     CHECK(DeleteObject(bmp), "DeleteObject(bmp) failed");

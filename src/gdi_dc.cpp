@@ -347,7 +347,7 @@ static inline __attribute__((always_inline)) bool is_fast_blt_dc(const gdi_dc *d
            dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
            dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
            b && b->handle && !b->window_surface && !b->kmt &&
-           b->bpp == 32 && (!b->bitfields || (b->masks[0] == 0xFF0000u && b->masks[1] == 0x00FF00u && b->masks[2] == 0x0000FFu)) && !(b->pitch & 3) &&
+           b->bpp == 32 && (!b->bitfields || std_bgra_masks(b->masks)) && !(b->pitch & 3) &&
            b->top != nullptr && b->w > 0 && b->h > 0 &&
            dc->vis.left == 0 && dc->vis.top == 0 &&
            dc->vis.right == b->w && dc->vis.bottom == b->h;

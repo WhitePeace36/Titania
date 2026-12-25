@@ -113,14 +113,7 @@ void dc_free(gdi_dc *dc, gdi_late_bits *late = nullptr);
 void print_set_vis(gdi_dc *dc);
 gdi_dc *new_dc(int kind);
 gdi_region *region_copy(const gdi_region *r);
-static inline long rnd(double v)
-{
-    double t = v + 0.5;
-    if (__builtin_expect(!(t >= (double)INT_MIN && t < 2147483648.0), 0))
-        return t != t ? 0 : (t < 0 ? (long)INT_MIN : (long)INT_MAX);
-    int i = (int)t;
-    return (long)(i - (t < (double)i));
-}
+static inline long rnd(double v) { return gdi_rnd(v); }
 HDC screen_dc(int kind, int monitor = 0);
 gdi_region *get_region(HGDIOBJ h);
 /* a program's BITMAPINFO (header, masks and colour table), copied before the GDI lock is taken; false: it cannot be read */

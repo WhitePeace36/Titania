@@ -2686,7 +2686,7 @@ static WINAPI TT_NOSP BOOL tt_IsChild(HWND p, HWND c)
         if (!up) return FALSE;
         if (up == p) return TRUE;
         wx = tt_window_get(up);
-        if (__builtin_expect(!wx, 0)) return is_child_slow(p, up);
+        if (__builtin_expect(!wx, 0)) return is_child_slow(p, c);
     }
     return FALSE;
 }
