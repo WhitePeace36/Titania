@@ -316,12 +316,165 @@ static void test_known_dll32_checksum_and_ktm(void)
           GetLastError() == ERROR_ENVVAR_NOT_FOUND, "allow_glsl_extension_directive_midshader absent from guest env");
 }
 
-int main(void)
+typedef LONG (WINAPI *fn_wine_get_unix_env)(const char *, char *, unsigned int);
+typedef LONG (WINAPI *fn_wine_set_unix_env)(const char *, const char *);
+#define ST_VAR_NOT_FOUND ((LONG)0xC0000100)
+
+struct gl_env_race_ctx {
+    fn_wine_set_unix_env set_env;
+    HANDLE start_ev;
+    int id;
+    int errs;
+};
+
+static DWORD WINAPI gl_env_racer(void *arg)
 {
+    struct gl_env_race_ctx *c = (struct gl_env_race_ctx *)arg;
+    WaitForSingleObject(c->start_ev, 5000);
+    for (int i = 0; i < 32; i++) {
+        char k[32], v[32];
+        snprintf(k, sizeof k, "TT_GL_RACE_%d_%d", c->id, i);
+        snprintf(v, sizeof v, "v1_%d_%d", c->id, i);
+        if (c->set_env(k, v) != 0) c->errs++;
+        snprintf(v, sizeof v, "v2_%d_%d", c->id, i);
+        if (c->set_env(k, v) != 0) c->errs++;
+    }
+    return 0;
+}
+
+static DWORD spawn_self(const char *arg)
+{
+    char self[MAX_PATH], cmd[MAX_PATH + 64];
+    if (!GetModuleFileNameA(NULL, self, MAX_PATH)) return 99;
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, arg);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 98;
+    DWORD w = WaitForSingleObject(pi.hProcess, 10000);
+    DWORD code = 97;
+    if (w == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+    else TerminateProcess(pi.hProcess, 96);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code;
+}
+
+static void test_gl_midshader_env_lifecycle(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    fn_wine_get_unix_env pGet = (fn_wine_get_unix_env)(void *)GetProcAddress(nt, "__wine_get_unix_env");
+    fn_wine_set_unix_env pSet = (fn_wine_set_unix_env)(void *)GetProcAddress(nt, "__wine_set_unix_env");
+    CHECK(pGet && pSet, "__wine_get/set_unix_env resolved");
+    if (!pGet || !pSet) return;
+
+    /* 1. Absent from host Unix env before any OpenGL init */
+    char buf[64];
+    CHECK(pGet("allow_glsl_extension_directive_midshader", buf, sizeof buf) == ST_VAR_NOT_FOUND,
+          "midshader env absent before GL init");
+    CHECK(pGet("TITANIA_AUTO_GLSL_MIDSHADER", buf, sizeof buf) == ST_VAR_NOT_FOUND,
+          "auto marker absent before GL init");
+
+    /* 2. Concurrent __wine_set_unix_env + lazy gl_init() via ChoosePixelFormat */
+    HANDLE start_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    struct gl_env_race_ctx ctx[2] = { { pSet, start_ev, 0, 0 }, { pSet, start_ev, 1, 0 } };
+    HANDLE th[2] = {
+        CreateThread(NULL, 0, gl_env_racer, &ctx[0], 0, NULL),
+        CreateThread(NULL, 0, gl_env_racer, &ctx[1], 0, NULL),
+    };
+    CHECK(start_ev && th[0] && th[1], "gl_env_racer threads created");
+    HWND w = CreateWindowA("STATIC", "", WS_POPUP, 0, 0, 16, 16, NULL, NULL, NULL, NULL);
+    HDC dc = w ? GetDC(w) : NULL;
+    PIXELFORMATDESCRIPTOR pfd;
+    memset(&pfd, 0, sizeof pfd);
+    pfd.nSize = sizeof pfd;
+    pfd.nVersion = 1;
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    pfd.iPixelType = PFD_TYPE_RGBA;
+    pfd.cColorBits = 32;
+    if (start_ev) SetEvent(start_ev);
+    int pf = dc ? ChoosePixelFormat(dc, &pfd) : 0;
+    CHECK(pf != 0, "ChoosePixelFormat triggered lazy gl_init");
+    WaitForMultipleObjects(2, th, TRUE, 10000);
+    for (int t = 0; t < 2; t++) {
+        if (th[t]) CloseHandle(th[t]);
+        CHECK(ctx[t].errs == 0, "concurrent __wine_set_unix_env had zero errors");
+        for (int i = 0; i < 32; i++) {
+            char k[32], want[32];
+            snprintf(k, sizeof k, "TT_GL_RACE_%d_%d", t, i);
+            snprintf(want, sizeof want, "v2_%d_%d", t, i);
+            buf[0] = 0;
+            CHECK(pGet(k, buf, sizeof buf) == 0 && strcmp(buf, want) == 0,
+                  "concurrently added Unix env key preserved across gl_init");
+        }
+    }
+    if (start_ev) CloseHandle(start_ev);
+    if (dc) ReleaseDC(w, dc);
+    if (w) DestroyWindow(w);
+
+    buf[0] = 0;
+    CHECK(pGet("allow_glsl_extension_directive_midshader", buf, sizeof buf) == 0 && strcmp(buf, "true") == 0,
+          "midshader env set lazily to true on gl_init");
+    buf[0] = 0;
+    CHECK(pGet("TITANIA_AUTO_GLSL_MIDSHADER", buf, sizeof buf) == 0 && strcmp(buf, "1") == 0,
+          "auto marker set to 1 on gl_init");
+    SetLastError(0);
+    CHECK(GetEnvironmentVariableA("allow_glsl_extension_directive_midshader", buf, sizeof buf) == 0 &&
+          GetLastError() == ERROR_ENVVAR_NOT_FOUND, "midshader env still absent from guest env after gl_init");
+
+    /* 3. Non-GL child clears Titania-injected midshader env + auto marker on startup */
+    CHECK(spawn_self("child_cleared") == 0, "non-GL child cleared auto-injected midshader env");
+
+    /* 4. User override (=false with stale marker, and =true without marker) preserved in children */
+    CHECK(pSet("allow_glsl_extension_directive_midshader", "false") == 0, "override midshader=false");
+    CHECK(spawn_self("child_override") == 0, "child preserved user override and cleared stale marker");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 2) {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        fn_wine_get_unix_env pGet = (fn_wine_get_unix_env)(void *)GetProcAddress(nt, "__wine_get_unix_env");
+        fn_wine_set_unix_env pSet = (fn_wine_set_unix_env)(void *)GetProcAddress(nt, "__wine_set_unix_env");
+        char buf[64];
+        if (!pGet || !pSet) return 10;
+        if (!strcmp(argv[1], "child_cleared")) {
+            if (pGet("allow_glsl_extension_directive_midshader", buf, sizeof buf) != ST_VAR_NOT_FOUND) return 11;
+            if (pGet("TITANIA_AUTO_GLSL_MIDSHADER", buf, sizeof buf) != ST_VAR_NOT_FOUND) return 12;
+            return 0;
+        }
+        if (!strcmp(argv[1], "child_override")) {
+            if (pGet("allow_glsl_extension_directive_midshader", buf, sizeof buf) != 0 || strcmp(buf, "false") != 0) return 21;
+            if (pGet("TITANIA_AUTO_GLSL_MIDSHADER", buf, sizeof buf) != ST_VAR_NOT_FOUND) return 22;
+            /* Trigger lazy gl_init() while user override=false is present: must NOT overwrite or set marker */
+            HWND cw = CreateWindowA("STATIC", "", WS_POPUP, 0, 0, 16, 16, NULL, NULL, NULL, NULL);
+            HDC cdc = cw ? GetDC(cw) : NULL;
+            PIXELFORMATDESCRIPTOR cpfd;
+            memset(&cpfd, 0, sizeof cpfd);
+            cpfd.nSize = sizeof cpfd; cpfd.nVersion = 1;
+            cpfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+            cpfd.iPixelType = PFD_TYPE_RGBA; cpfd.cColorBits = 32;
+            if (!cdc || !ChoosePixelFormat(cdc, &cpfd)) return 24;
+            ReleaseDC(cw, cdc); DestroyWindow(cw);
+            if (pGet("allow_glsl_extension_directive_midshader", buf, sizeof buf) != 0 || strcmp(buf, "false") != 0) return 25;
+            if (pGet("TITANIA_AUTO_GLSL_MIDSHADER", buf, sizeof buf) != ST_VAR_NOT_FOUND) return 26;
+            if (pSet("allow_glsl_extension_directive_midshader", "true") != 0) return 23;
+            return (int)spawn_self("child_user_true");
+        }
+        if (!strcmp(argv[1], "child_user_true")) {
+            if (pGet("allow_glsl_extension_directive_midshader", buf, sizeof buf) != 0 || strcmp(buf, "true") != 0) return 31;
+            if (pGet("TITANIA_AUTO_GLSL_MIDSHADER", buf, sizeof buf) != ST_VAR_NOT_FOUND) return 32;
+            return 0;
+        }
+        return 99;
+    }
     test_variant_time_nan();
     test_service_main_validation();
     test_cached_hotpaths();
     test_known_dll32_checksum_and_ktm();
+    test_gl_midshader_env_lifecycle();
     if (fails) {
         printf("TEST_H8_W5A_PERF_UNIFY_1440 FAILED (%d)\n", fails);
         return 1;

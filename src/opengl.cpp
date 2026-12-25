@@ -148,6 +148,12 @@ void tt_set_driver_exe_name_path(const char *path)
     if (!path || !*path || __atomic_load_n(&driver_name_done, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&driver_name_lock);
     if (!driver_name_done) {
+        const char *cur_gm = getenv("allow_glsl_extension_directive_midshader");
+        const char *auto_gm = getenv("TITANIA_AUTO_GLSL_MIDSHADER");
+        if (auto_gm && !strcmp(auto_gm, "1")) {
+            if (cur_gm && !strcmp(cur_gm, "true")) unsetenv("allow_glsl_extension_directive_midshader");
+            unsetenv("TITANIA_AUTO_GLSL_MIDSHADER");
+        }
         const char *e = getenv("TITANIA_GL_EXE_NAME");
         const char *cur_mesa = getenv("MESA_PROCESS_NAME");
         const char *auto_mesa = getenv("TITANIA_AUTO_MESA_NAME");
@@ -949,6 +955,11 @@ extern "C" void tt_nostop_refresh(void);
 static void gl_init()
 {
     name_for_drivers();
+    /* Allow "#extension" after code in GLSL shaders (matching Windows drivers, Unigine Heaven/Valley,
+     * tests/opengl.c:304). Set lazily via tt_unix_env_set_default() on OpenGL init rather than main()
+     * so startup/Vulkan probes never emit Mesa's ATTENTION stderr line and post-start environ stays MT-safe. */
+    { extern bool tt_unix_env_set_default(const char *name, const char *val, const char *marker, const char *marker_val);
+      tt_unix_env_set_default("allow_glsl_extension_directive_midshader", "true", "TITANIA_AUTO_GLSL_MIDSHADER", "1"); }
     void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!egl) { TT_FIXME("OpenGL: libEGL.so.1 not found (%s)\n", dlerror()); return; }
 #define X(n) h_##n = (decltype(h_##n))dlsym(egl, #n);

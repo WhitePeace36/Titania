@@ -284,6 +284,20 @@ void tt_unix_env_set(const char *name, const char *val)
     if (cur) setenv(name, val, 1);
     else env_add(name, val);
 }
+/* Set name=val (and optional marker=marker_val) only when name is unset, serialized on tt_unix_env_lock
+ * using env_add() so post-start callers never race __wine_set_unix_env or free environ on glibc < 2.40. */
+bool tt_unix_env_set_default(const char *name, const char *val, const char *marker, const char *marker_val)
+{
+    if (!name || !*name || !val) return false;
+    tt::ScopedLock l(tt_unix_env_lock);
+    if (getenv(name)) return false;
+    if (!env_add(name, val)) return false;
+    if (marker && *marker && marker_val) {
+        if (getenv(marker)) setenv(marker, marker_val, 1);
+        else env_add(marker, marker_val);
+    }
+    return true;
+}
 static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
 {
     if (!name) return ST_INVALID_PARAMETER;

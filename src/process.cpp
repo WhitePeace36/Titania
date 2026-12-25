@@ -3780,9 +3780,9 @@ int main(int argc, char **argv)
     /* host environment defaults, set before any thread runs (before glibc 2.40 a setenv of a new name could free the
      * array another thread's getenv walks); the user's environment wins:
      * - the resolver gives up on a silent server after 1 s, as Windows does, instead of glibc's 5 s per try
-     * (Mesa's allow_glsl_extension_directive_midshader is NOT set via env: setting it makes Mesa print an unconditional
-     * ATTENTION: line to stderr on every Vulkan/OpenGL init; tt_set_driver_exe_name_path sets MESA_PROCESS_NAME so
-     * Mesa's 00-mesa-defaults.conf enables it silently for heaven.exe/valley.exe/etc.) */
+     * (Mesa's allow_glsl_extension_directive_midshader is NOT set here in main(): setting it globally makes Mesa
+     * print an unconditional ATTENTION: line to stderr on Vulkan probes/startup; src/opengl.cpp:gl_init() sets it
+     * lazily only when OpenGL is initialized and tt_set_driver_exe_name_path() clears it in non-GL child processes.) */
     setenv("RES_OPTIONS", "timeout:1 attempts:3", 0);
     tt_home_init();
     /* descriptors up to the hard limit, as Wine and Proton do: a Windows process has thousands of handles, and systemd's

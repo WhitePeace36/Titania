@@ -8630,10 +8630,11 @@ uintptr_t tt_vm_place_top(void) { return user_limit; }
  * below 0x7FFE0000 KUSER_SHARED_DATA) so cross-process CreateRemoteThread(ExitThread/LoadLibrary*)
  * resolves identically regardless of fresh-prefix init or host mmap drift. */
 struct core_builtin_slot_32 { const char *lname; uintptr_t base; size_t span; bool reserved; };
-static core_builtin_slot_32 core_slots_32[3] = {
+static core_builtin_slot_32 core_slots_32[4] = {
     { "ntdll",      0x7FB00000u, 0x400000u, false },
     { "kernel32",   0x7F700000u, 0x400000u, false },
     { "kernelbase", 0x7F300000u, 0x400000u, false },
+    { "user32",     0x7EF00000u, 0x400000u, false },
 };
 void *tt_vm_claim_core_builtin(const char *lname, size_t size, int prot)
 {
@@ -8645,6 +8646,7 @@ void *tt_vm_claim_core_builtin(const char *lname, size_t size, int prot)
     for (auto &s : core_slots_32) {
         if (!s.reserved || strcmp(s.lname, lname) != 0) continue;
         s.reserved = false;
+        tt_vm_unhide_range((void *)s.base, s.span);
         if (size <= s.span && (prot == PROT_NONE || mprotect((void *)s.base, size, prot) == 0)) {
             if (size < s.span) munmap((void *)(s.base + size), s.span - size);
             res = (void *)s.base;
@@ -8757,8 +8759,10 @@ void tt_address_space_init(const char *exe, char **argv)
     }
     for (auto &s : core_slots_32) {
         if (vm_exe_hi && s.base < vm_exe_hi && s.base + s.span > vm_exe_lo) continue;
-        if (mmap((void *)s.base, s.span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)s.base)
+        if (mmap((void *)s.base, s.span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)s.base) {
             s.reserved = true;
+            vm_hide_range_impl((void *)s.base, s.span, false);
+        }
     }
     { extern void tt_host_reserve_init(void); tt_host_reserve_init(); }   /* host_reserve.cpp */
     {
