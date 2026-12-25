@@ -23,6 +23,7 @@
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/wow64_out.h"
+#include "util/guest_copy.h"
 #include "nls.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
@@ -61,6 +62,10 @@ extern int tt_vm_awe_remap_locked(const void *contig_base, size_t contig_size,
                                   const tt_awe_map_op *ops, size_t count, bool skip_invalid,
                                   uint64_t *gens_out = nullptr);   /* kernel32_vm.cpp */
 extern int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out);   /* kernel32_vm.cpp */
+extern WINAPI void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD prot, SIZE_T *out_size);   /* kernel32_vm.cpp */
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 extern bool tt_fd_path(int fd, std::string *out);
 extern NTSTATUS tt_vm_target_nt(HANDLE process, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
@@ -1371,9 +1376,32 @@ static NTSTATUS nt_allocate_virtual_memory_impl(HANDLE process, void **base, ULO
     if (st != ST_SUCCESS) return st;
     return alloc_writeback(pid, type, prot, base, size, local_base, local_size);
 }
-static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_allocate_virtual_memory_slow_ms(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
 {
     return nt_allocate_virtual_memory_impl(process, base, zero_bits, size, type, prot, true);
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
+{
+    if (__builtin_expect(process == (HANDLE)(LONG_PTR)-1 && zero_bits == 0 && type == MEM_COMMIT_ &&
+                         (prot == 0x04u || prot == 0x40u), 1)) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (__builtin_expect(!tt_probe_write_range(base, sizeof *base, &pst), 0)) return pst;
+        if (__builtin_expect(!tt_probe_write_range(size, sizeof *size, &pst), 0)) return pst;
+        void *lb = NULL, *ls_raw = NULL;
+        if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
+            SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
+            if (lb != NULL && ls != 0 && ls < 0x10000u) {
+                SIZE_T out_sz = 0;
+                void *r = tt_virtual_commit_fast_ms(lb, ls, prot, &out_sz);
+                if (__builtin_expect(r != NULL, 1)) {
+                    if (__builtin_expect(tt_poke(base, r) && tt_poke(size, out_sz), 1))
+                        return ST_SUCCESS;
+                    return ST_ACCESS_VIOLATION;
+                }
+            }
+        }
+    }
+    return nt_allocate_virtual_memory_slow_ms(process, base, zero_bits, size, type, prot);
 }
 NTSTATUS tt_nt_allocate_virtual_memory_internal(HANDLE hp, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
 {
@@ -1418,9 +1446,32 @@ static NTSTATUS nt_allocate_virtual_memory_ex_impl(HANDLE process, void **base, 
     if (st != ST_SUCCESS) return st;
     return alloc_writeback(pid, type, prot, base, size, local_base, local_size);
 }
-static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_allocate_virtual_memory_ex_slow_ms(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count)
 {
     return nt_allocate_virtual_memory_ex_impl(process, base, size, type, prot, params, count, true);
+}
+static WINAPI TT_NOSP NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count)
+{
+    if (__builtin_expect(count == 0 && process == (HANDLE)(LONG_PTR)-1 && type == MEM_COMMIT_ &&
+                         (prot == 0x04u || prot == 0x40u), 1)) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (__builtin_expect(!tt_probe_write_range(base, sizeof *base, &pst), 0)) return pst;
+        if (__builtin_expect(!tt_probe_write_range(size, sizeof *size, &pst), 0)) return pst;
+        void *lb = NULL, *ls_raw = NULL;
+        if (__builtin_expect(tt_peek_ptr(base, &lb) && tt_peek_ptr(size, &ls_raw), 1)) {
+            SIZE_T ls = (SIZE_T)(uintptr_t)ls_raw;
+            if (lb != NULL && ls != 0 && ls < 0x10000u) {
+                SIZE_T out_sz = 0;
+                void *r = tt_virtual_commit_fast_ms(lb, ls, prot, &out_sz);
+                if (__builtin_expect(r != NULL, 1)) {
+                    if (__builtin_expect(tt_poke(base, r) && tt_poke(size, out_sz), 1))
+                        return ST_SUCCESS;
+                    return ST_ACCESS_VIOLATION;
+                }
+            }
+        }
+    }
+    return nt_allocate_virtual_memory_ex_slow_ms(process, base, size, type, prot, params, count);
 }
 /* MAP_PROCESS (1): resident in the working set; MAP_SYSTEM (2) needs a privilege programs lack */
 static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
@@ -1841,15 +1892,30 @@ static WINAPI HANDLE tt_CreateFileMapping2(HANDLE file, void *sa, ULONG access, 
     TRACE_MAP("CreateFileMapping2", name, access, h);
     return h;
 }
-static WINAPI void *tt_VirtualAlloc2(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
+static WINAPI __attribute__((noinline)) void *virtual_alloc2_slow_ms(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {
     NTSTATUS st = nt_allocate_virtual_memory_ex_impl(process ? process : (HANDLE)(LONG_PTR)-1, &base, &size, type, prot, params, count, false);
     if (st) { tt_set_last_nt_error(st); return NULL; }
     return base;
 }
-static WINAPI void *tt_VirtualAlloc2FromApp(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
+static WINAPI __attribute__((noinline, cold)) void *virtual_alloc2_bad_prot_ms(void)
 {
-    if (prot & 0xF0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return NULL;
+}
+static WINAPI TT_NOSP void *tt_VirtualAlloc2(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
+{
+    if (__builtin_expect(count == 0 && (!process || process == (HANDLE)(LONG_PTR)-1) &&
+                         type == MEM_COMMIT_ && base != NULL && size != 0 && size < 0x10000u &&
+                         (prot == 0x04u || prot == 0x40u), 0)) {
+        void *r = tt_virtual_commit_fast_ms(base, size, prot, nullptr);
+        if (__builtin_expect(r != NULL, 1)) return r;
+    }
+    return virtual_alloc2_slow_ms(process, base, size, type, prot, params, count);
+}
+static WINAPI TT_NOSP void *tt_VirtualAlloc2FromApp(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
+{
+    if (__builtin_expect((prot & 0xF0u) != 0, 0)) return virtual_alloc2_bad_prot_ms();
     return tt_VirtualAlloc2(process, base, size, type, prot, params, count);
 }
 /* QueryWorkingSet (kernelbase) / K32QueryWorkingSet / psapi: NtQueryVirtualMemory(MemoryWorkingSetInformation) */
@@ -2048,6 +2114,27 @@ std::unordered_map<uintptr_t, awe_va_entry> &awe_va_to_pfn()
 }
 ULONG_PTR g_awe_next_pfn = 0x1000;
 
+constexpr uint64_t AWE_MAX_CAP = 256ull * 1024ull;
+
+template <typename T> struct awe_buf {
+    T *p = nullptr;
+    bool alloc(size_t n) {
+        size_t bytes = 0;
+        if (!n) return true;
+        if (!tt::checked_mul(n, sizeof(T), &bytes)) return false;
+        p = (T *)malloc(bytes);
+        return p != nullptr;
+    }
+    bool zalloc(size_t n) {
+        size_t bytes = 0;
+        if (!n) return true;
+        if (!tt::checked_mul(n, sizeof(T), &bytes)) return false;
+        p = (T *)calloc(n, sizeof(T));
+        return p != nullptr;
+    }
+    ~awe_buf() { free(p); }
+};
+
 bool awe_ensure_fd_locked(uint64_t need_slots)
 {
     if (g_awe_fd < 0) {
@@ -2055,10 +2142,9 @@ bool awe_ensure_fd_locked(uint64_t need_slots)
         if (g_awe_fd < 0) return false;
     }
     if (need_slots > g_awe_capacity_pages) {
-        constexpr uint64_t max_cap = 256 * 1024;
-        if (need_slots > max_cap) return false;
+        if (need_slots > AWE_MAX_CAP) return false;
         /* (bug: the doubling past the limit failed requests that fit under it) */
-        uint64_t new_cap = std::min(std::max(need_slots, g_awe_capacity_pages ? g_awe_capacity_pages * 2 : (uint64_t)64), max_cap);
+        uint64_t new_cap = std::min(std::max(need_slots, g_awe_capacity_pages ? g_awe_capacity_pages * 2 : (uint64_t)64), AWE_MAX_CAP);
         /* the pages allocated now (AllocateUserPhysicalPages' are physical): a hole would be a SIGBUS when tmpfs is full */
         if (tt_file_grow(g_awe_fd, g_awe_capacity_pages * 4096ull, new_cap * 4096ull)) return false;
         auto &slots = awe_free_slots();
@@ -2075,30 +2161,70 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
     if (want == 0) return ST_SUCCESS;
     if (want > (ULONG_PTR)(64 * 1024)) {
         ULONG_PTR z = 0;
-        memcpy(num_pages, &z, sizeof z);
+        if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
         return ST_NO_MEMORY;
     }
 
-    tt::ScopedLock lk(g_awe_lock);
-    auto &p2s = awe_pfn_to_slot();
-    auto &slots = awe_free_slots();
-    uint64_t need = (uint64_t)p2s.size() + g_awe_zeroing_slots + (uint64_t)want;
-    if (!awe_ensure_fd_locked(need)) {
+    ULONG_PTR stack_pfns[64];
+    awe_buf<ULONG_PTR> heap_pfns;
+    ULONG_PTR *staged = stack_pfns;
+    if (want > 64) {
+        if (!heap_pfns.alloc((size_t)want)) {
+            ULONG_PTR z = 0;
+            if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+            return ST_NO_MEMORY;
+        }
+        staged = heap_pfns.p;
+    }
+
+    ULONG_PTR allocated = 0;
+    bool no_mem = false;
+    {
+        tt::ScopedLock lk(g_awe_lock);
+        auto &p2s = awe_pfn_to_slot();
+        auto &slots = awe_free_slots();
+        uint64_t need = (uint64_t)p2s.size() + g_awe_zeroing_slots + (uint64_t)want;
+        if (!awe_ensure_fd_locked(need)) {
+            no_mem = true;
+        } else {
+            for (ULONG_PTR i = 0; i < want && !slots.empty(); i++) {
+                uint64_t slot = slots.back();
+                slots.pop_back();
+                ULONG_PTR pfn = g_awe_next_pfn++;
+                while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
+                p2s[pfn] = slot;
+                staged[allocated++] = pfn;
+            }
+        }
+    }
+    if (no_mem) {
         ULONG_PTR z = 0;
-        memcpy(num_pages, &z, sizeof z);
+        if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
         return ST_NO_MEMORY;
     }
-    ULONG_PTR allocated = 0;
-    for (ULONG_PTR i = 0; i < want && !slots.empty(); i++) {
-        uint64_t slot = slots.back();
-        slots.pop_back();
-        ULONG_PTR pfn = g_awe_next_pfn++;
-        while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
-        p2s[pfn] = slot;
-        memcpy(pfn_array + allocated, &pfn, sizeof pfn);
-        allocated++;
+    if ((allocated && !tt_poke_copy(pfn_array, staged, (size_t)allocated * sizeof(ULONG_PTR))) ||
+        !tt_poke_copy(num_pages, &allocated, sizeof allocated)) {
+        tt::ScopedLock lk(g_awe_lock);
+        auto &p2s = awe_pfn_to_slot();
+        auto &v2p = awe_va_to_pfn();
+        auto &slots = awe_free_slots();
+        for (ULONG_PTR i = 0; i < allocated; i++) {
+            auto it = p2s.find(staged[i]);
+            if (it == p2s.end()) continue;
+            for (auto vit = v2p.begin(); vit != v2p.end(); ) {
+                if (vit->second.pfn == staged[i]) {
+                    tt_awe_map_op op = { (void *)vit->first, 4096u, -1, 0, -1, 0 };
+                    (void)tt_vm_awe_remap_locked(nullptr, 0, &op, 1, true);
+                    vit = v2p.erase(vit);
+                } else {
+                    ++vit;
+                }
+            }
+            slots.push_back(it->second);
+            p2s.erase(it);
+        }
+        return ST_ACCESS_VIOLATION;
     }
-    memcpy(num_pages, &allocated, sizeof allocated);
     return ST_SUCCESS;
 }
 
@@ -2107,7 +2233,7 @@ NTSTATUS awe_alloc_core(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_arr
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(num_pages, sizeof *num_pages, &pst)) return pst;
     ULONG_PTR want = 0;
-    memcpy(&want, num_pages, sizeof want);
+    if (!tt_peek_copy(&want, num_pages, sizeof want)) return ST_ACCESS_VIOLATION;
     if (want > 0) {
         size_t bytes = 0;
         if (!pfn_array || !tt::checked_mul((size_t)want, sizeof(ULONG_PTR), &bytes))
@@ -2130,7 +2256,7 @@ static WINAPI NTSTATUS tt_NtAllocateUserPhysicalPagesEx(HANDLE process, ULONG_PT
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(num_pages, sizeof *num_pages, &pst)) return pst;
     ULONG_PTR want = 0;
-    memcpy(&want, num_pages, sizeof want);
+    if (!tt_peek_copy(&want, num_pages, sizeof want)) return ST_ACCESS_VIOLATION;
     if (want > 0) {
         size_t bytes = 0;
         if (!pfn_array || !tt::checked_mul((size_t)want, sizeof(ULONG_PTR), &bytes))
@@ -2145,7 +2271,7 @@ static WINAPI NTSTATUS tt_NtAllocateUserPhysicalPagesEx(HANDLE process, ULONG_PT
         unsigned seen = 0;
         for (ULONG i = 0; i < param_count; i++) {
             EXT_PARAM ep;
-            memcpy(&ep, params + i, sizeof ep);
+            if (!tt_peek_copy(&ep, params + i, sizeof ep)) return ST_ACCESS_VIOLATION;
             unsigned type = (unsigned)(ep.Type & 0xFFu);
             if (type < 32) {
                 if ((seen >> type) & 1u) return ST_INVALID_PARAMETER;
@@ -2172,88 +2298,106 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(num_pages, sizeof *num_pages, &pst)) return pst;
     ULONG_PTR count = 0;
-    memcpy(&count, num_pages, sizeof count);
+    if (!tt_peek_copy(&count, num_pages, sizeof count)) return ST_ACCESS_VIOLATION;
+    size_t bytes = 0;
     if (count > 0) {
-        size_t bytes = 0;
         if (!pfn_array || !tt::checked_mul((size_t)count, sizeof(ULONG_PTR), &bytes))
             return ST_ACCESS_VIOLATION;
         if (!tt_probe_read_range(pfn_array, bytes, &pst)) return pst;
     }
     if (NTSTATUS st = process_status(process)) return st;
     if (count == 0) return ST_SUCCESS;
+    if ((uint64_t)count > AWE_MAX_CAP) {
+        ULONG_PTR z = 0;
+        if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+        return ST_INVALID_PARAMETER;
+    }
 
-    std::vector<ULONG_PTR> pfns((size_t)count);
-    memcpy(pfns.data(), pfn_array, (size_t)count * sizeof(ULONG_PTR));
+    awe_buf<ULONG_PTR> pfns;
+    if (!pfns.alloc((size_t)count)) return ST_NO_MEMORY;
+    if (!tt_peek_copy(pfns.p, pfn_array, bytes)) return ST_ACCESS_VIOLATION;
+
+    std::sort(pfns.p, pfns.p + (size_t)count);
+    bool bad = false;
+    for (size_t i = 1; i < (size_t)count; i++) {
+        if (pfns.p[i] == pfns.p[i - 1]) { bad = true; break; }
+    }
 
     ULONG_PTR freed = 0;
-    bool bad = false;
-    std::vector<uint64_t> freed_slots;
+    awe_buf<uint64_t> freed_slots;
+    size_t freed_n = 0;
     int awe_fd = -1;
-    {
+    if (!bad) {
         tt::ScopedLock lk(g_awe_lock);
         auto &p2s = awe_pfn_to_slot();
         auto &v2p = awe_va_to_pfn();
 
-        std::unordered_set<ULONG_PTR> seen;
-        seen.reserve((size_t)count);
-        for (ULONG_PTR pfn : pfns) {
-            if (!p2s.count(pfn) || !seen.insert(pfn).second) {
-                bad = true;
-                break;
+        if ((size_t)count > p2s.size()) {
+            bad = true;
+        } else {
+            for (size_t i = 0; i < (size_t)count; i++) {
+                if (!p2s.count(pfns.p[i])) { bad = true; break; }
             }
         }
         if (!bad) {
-            std::vector<tt_awe_map_op> unmap_ops;
+            size_t unmap_n = 0;
+            for (const auto &kv : v2p) {
+                if (std::binary_search(pfns.p, pfns.p + (size_t)count, kv.second.pfn)) unmap_n++;
+            }
+            awe_buf<tt_awe_map_op> unmap_ops;
+            if ((unmap_n && !unmap_ops.alloc(unmap_n)) || !freed_slots.alloc((size_t)count))
+                return ST_NO_MEMORY;
+
+            size_t ui = 0;
             for (auto vit = v2p.begin(); vit != v2p.end(); ) {
-                if (seen.count(vit->second.pfn)) {
-                    unmap_ops.push_back({ (void *)vit->first, 4096u, -1, 0, -1, 0 });
+                if (std::binary_search(pfns.p, pfns.p + (size_t)count, vit->second.pfn)) {
+                    unmap_ops.p[ui++] = { (void *)vit->first, 4096u, -1, 0, -1, 0 };
                     vit = v2p.erase(vit);
                 } else {
                     ++vit;
                 }
             }
-            if (!unmap_ops.empty())
-                (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.data(), unmap_ops.size(), true);
+            if (ui)
+                (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.p, ui, true);
 
-            freed_slots.reserve(pfns.size());
             awe_fd = g_awe_fd;
-            for (ULONG_PTR pfn : pfns) {
-                auto it = p2s.find(pfn);
+            for (size_t i = 0; i < (size_t)count; i++) {
+                auto it = p2s.find(pfns.p[i]);
                 if (it == p2s.end()) continue;
-                freed_slots.push_back(it->second);
+                freed_slots.p[freed_n++] = it->second;
                 p2s.erase(it);
                 freed++;
             }
-            g_awe_zeroing_slots += freed_slots.size();
+            g_awe_zeroing_slots += freed_n;
         }
     }
-    if (!bad && !freed_slots.empty()) {
+    if (!bad && freed_n) {
         if (awe_fd >= 0) {
             static const uint8_t zeros[4096] = {};
-            for (uint64_t slot : freed_slots)
-                (void)tt_pwrite_all(awe_fd, zeros, sizeof(zeros), slot * 4096ull);
+            for (size_t i = 0; i < freed_n; i++)
+                (void)tt_pwrite_all(awe_fd, zeros, sizeof(zeros), freed_slots.p[i] * 4096ull);
         }
         tt::ScopedLock lk(g_awe_lock);
         auto &slots = awe_free_slots();
-        slots.insert(slots.end(), freed_slots.begin(), freed_slots.end());
-        g_awe_zeroing_slots -= freed_slots.size();
+        slots.insert(slots.end(), freed_slots.p, freed_slots.p + freed_n);
+        g_awe_zeroing_slots -= freed_n;
     }
     if (bad) {
         ULONG_PTR z = 0;
-        memcpy(num_pages, &z, sizeof z);
+        if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
         return ST_INVALID_PARAMETER;
     }
-    memcpy(num_pages, &freed, sizeof freed);
+    if (!tt_poke_copy(num_pages, &freed, sizeof freed)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages, const ULONG_PTR *pfn_array)
 {
     NTSTATUS pst = ST_ACCESS_VIOLATION;
+    size_t pfn_bytes = 0;
     if (num_pages > 0 && pfn_array) {
-        size_t bytes = 0;
-        if (!tt::checked_mul((size_t)num_pages, sizeof(ULONG_PTR), &bytes)) return ST_ACCESS_VIOLATION;
-        if (!tt_probe_read_range(pfn_array, bytes, &pst)) return pst;
+        if (!tt::checked_mul((size_t)num_pages, sizeof(ULONG_PTR), &pfn_bytes)) return ST_ACCESS_VIOLATION;
+        if (!tt_probe_read_range(pfn_array, pfn_bytes, &pst)) return pst;
     }
     if (!addr || ((uintptr_t)addr & 0xFFFu) != 0) return ST_INVALID_PARAMETER;
     if (num_pages == 0) return ST_SUCCESS;
@@ -2261,41 +2405,53 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
     if (!tt::checked_mul((size_t)num_pages, (size_t)4096u, &total_bytes)) return ST_INVALID_PARAMETER;
     if ((uintptr_t)addr + total_bytes < (uintptr_t)addr) return ST_INVALID_ADDRESS;
 
-    std::vector<ULONG_PTR> pfns;
-    if (pfn_array) {
-        pfns.resize((size_t)num_pages);
-        memcpy(pfns.data(), pfn_array, (size_t)num_pages * sizeof(ULONG_PTR));
-    }
-
-    tt::ScopedLock lk(g_awe_lock);
-    if (!tt_vm_awe_validate_range(addr, total_bytes)) return ST_INVALID_ADDRESS;
-
-    uint8_t *base = (uint8_t *)addr;
-    auto &v2p = awe_va_to_pfn();
-    auto &p2s = awe_pfn_to_slot();
-
     if (!pfn_array) {
+        tt::ScopedLock lk(g_awe_lock);
+        if (!tt_vm_awe_validate_range(addr, total_bytes)) return ST_INVALID_ADDRESS;
+        uint8_t *base = (uint8_t *)addr;
         tt_awe_map_op op = { base, total_bytes, -1, 0, -1, 0 };
         if (tt_vm_awe_remap_locked(base, total_bytes, &op, 1, false) != 0) return ST_INVALID_ADDRESS;
+        auto &v2p = awe_va_to_pfn();
         for (ULONG_PTR i = 0; i < num_pages; i++)
             v2p.erase((uintptr_t)(base + i * 4096u));
         return ST_SUCCESS;
     }
 
-    if (g_awe_fd < 0) return ST_INVALID_PARAMETER;
-    std::vector<uint64_t> slots;
-    slots.reserve((size_t)num_pages);
-    std::unordered_set<ULONG_PTR> dup_check;
-    dup_check.reserve((size_t)num_pages);
-    for (ULONG_PTR pfn : pfns) {
-        auto it = p2s.find(pfn);
-        if (it == p2s.end() || !dup_check.insert(pfn).second) return ST_INVALID_PARAMETER;
-        slots.push_back(it->second);
+    if ((uint64_t)num_pages > AWE_MAX_CAP) {
+        tt::ScopedLock lk(g_awe_lock);
+        if (!tt_vm_awe_validate_range(addr, total_bytes)) return ST_INVALID_ADDRESS;
+        return ST_INVALID_PARAMETER;
     }
 
-    std::vector<tt_awe_map_op> ops((size_t)num_pages);
-    std::vector<uint64_t> gens((size_t)num_pages, 0);
-    for (ULONG_PTR i = 0; i < num_pages; i++) {
+    const size_t n = (size_t)num_pages;
+    awe_buf<ULONG_PTR> pfns, sorted_pfns;
+    awe_buf<uint64_t> slots, gens;
+    awe_buf<tt_awe_map_op> ops;
+    if (!pfns.alloc(n) || !sorted_pfns.alloc(n) || !slots.alloc(n) || !ops.alloc(n) || !gens.zalloc(n))
+        return ST_NO_MEMORY;
+    if (!tt_peek_copy(pfns.p, pfn_array, pfn_bytes)) return ST_ACCESS_VIOLATION;
+    memcpy(sorted_pfns.p, pfns.p, pfn_bytes);
+    std::sort(sorted_pfns.p, sorted_pfns.p + n);
+    bool has_dup = false;
+    for (size_t i = 1; i < n; i++) {
+        if (sorted_pfns.p[i] == sorted_pfns.p[i - 1]) { has_dup = true; break; }
+    }
+
+    tt::ScopedLock lk(g_awe_lock);
+    if (!tt_vm_awe_validate_range(addr, total_bytes)) return ST_INVALID_ADDRESS;
+    if (g_awe_fd < 0 || has_dup) return ST_INVALID_PARAMETER;
+
+    uint8_t *base = (uint8_t *)addr;
+    auto &v2p = awe_va_to_pfn();
+    auto &p2s = awe_pfn_to_slot();
+
+    for (size_t i = 0; i < n; i++) {
+        auto it = p2s.find(pfns.p[i]);
+        if (it == p2s.end()) return ST_INVALID_PARAMETER;
+        slots.p[i] = it->second;
+    }
+
+    for (size_t i = 0; i < n; i++) {
         int prev_fd = -1;
         uint64_t prev_off = 0;
         auto pit = v2p.find((uintptr_t)(base + i * 4096u));
@@ -2303,12 +2459,12 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
             auto sit = p2s.find(pit->second.pfn);
             if (sit != p2s.end()) { prev_fd = g_awe_fd; prev_off = sit->second * 4096ull; }
         }
-        ops[(size_t)i] = { base + i * 4096u, 4096u, g_awe_fd, slots[(size_t)i] * 4096ull, prev_fd, prev_off };
+        ops.p[i] = { base + i * 4096u, 4096u, g_awe_fd, slots.p[i] * 4096ull, prev_fd, prev_off };
     }
-    if (tt_vm_awe_remap_locked(base, total_bytes, ops.data(), ops.size(), false, gens.data()) != 0)
+    if (tt_vm_awe_remap_locked(base, total_bytes, ops.p, n, false, gens.p) != 0)
         return ST_INVALID_ADDRESS;
-    for (ULONG_PTR i = 0; i < num_pages; i++)
-        v2p[(uintptr_t)(base + i * 4096u)] = { pfns[(size_t)i], gens[(size_t)i] };
+    for (size_t i = 0; i < n; i++)
+        v2p[(uintptr_t)(base + i * 4096u)] = { pfns.p[i], gens.p[i] };
     return ST_SUCCESS;
 }
 
@@ -2325,82 +2481,101 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
         if (!tt::checked_mul((size_t)num_pages, sizeof(ULONG_PTR), &pfn_bytes)) return ST_ACCESS_VIOLATION;
         if (!tt_probe_read_range(pfn_array, pfn_bytes, &pst)) return pst;
     }
+    if ((uint64_t)num_pages > AWE_MAX_CAP) return ST_NO_MEMORY;
 
-    std::vector<void *> vas((size_t)num_pages);
-    memcpy(vas.data(), virtual_addrs, va_bytes);
-    std::vector<ULONG_PTR> pfns;
-    if (pfn_array) {
-        pfns.resize((size_t)num_pages);
-        memcpy(pfns.data(), pfn_array, pfn_bytes);
+    const size_t n = (size_t)num_pages;
+    awe_buf<void *> vas;
+    awe_buf<uintptr_t> sorted_vas;
+    awe_buf<ULONG_PTR> pfns, sorted_pfns;
+    awe_buf<uint8_t> has_slot;
+    awe_buf<uint64_t> target_slot, gens;
+    awe_buf<tt_awe_map_op> ops;
+    if (!vas.alloc(n) || !sorted_vas.alloc(n) || !ops.alloc(n))
+        return ST_NO_MEMORY;
+    if (pfn_array && (!pfns.alloc(n) || !sorted_pfns.alloc(n) || !has_slot.zalloc(n) || !target_slot.zalloc(n) || !gens.zalloc(n)))
+        return ST_NO_MEMORY;
+
+    if (!tt_peek_copy(vas.p, virtual_addrs, va_bytes)) return ST_ACCESS_VIOLATION;
+    if (pfn_array && !tt_peek_copy(pfns.p, pfn_array, pfn_bytes)) return ST_ACCESS_VIOLATION;
+
+    for (size_t i = 0; i < n; i++) {
+        uintptr_t a = (uintptr_t)vas.p[i];
+        if (!a || (a & 0xFFFu) != 0) return ST_INVALID_PARAMETER;
+        sorted_vas.p[i] = a;
+    }
+    std::sort(sorted_vas.p, sorted_vas.p + n);
+    for (size_t i = 1; i < n; i++) {
+        if (sorted_vas.p[i] == sorted_vas.p[i - 1]) return ST_INVALID_PARAMETER;
     }
 
-    std::unordered_set<uintptr_t> seen_va;
-    seen_va.reserve((size_t)num_pages);
-    for (void *va : vas) {
-        uintptr_t a = (uintptr_t)va;
-        if (!a || (a & 0xFFFu) != 0 || !seen_va.insert(a).second) return ST_INVALID_PARAMETER;
+    size_t nz_pfns = 0;
+    bool dup_pfn = false;
+    if (pfn_array) {
+        for (size_t i = 0; i < n; i++) {
+            if (pfns.p[i] != 0) sorted_pfns.p[nz_pfns++] = pfns.p[i];
+        }
+        std::sort(sorted_pfns.p, sorted_pfns.p + nz_pfns);
+        for (size_t i = 1; i < nz_pfns; i++) {
+            if (sorted_pfns.p[i] == sorted_pfns.p[i - 1]) { dup_pfn = true; break; }
+        }
     }
 
     tt::ScopedLock lk(g_awe_lock);
     auto &v2p = awe_va_to_pfn();
     auto &p2s = awe_pfn_to_slot();
 
-    for (void *va : vas) {
-        if (!tt_vm_awe_validate_range(va, 4096u)) return ST_INVALID_ADDRESS;
+    for (size_t i = 0; i < n; i++) {
+        if (!tt_vm_awe_validate_range(vas.p[i], 4096u)) return ST_INVALID_ADDRESS;
     }
 
     if (!pfn_array) {
-        std::vector<tt_awe_map_op> ops((size_t)num_pages);
-        for (ULONG_PTR i = 0; i < num_pages; i++) {
+        for (size_t i = 0; i < n; i++) {
             int prev_fd = -1;
             uint64_t prev_off = 0;
-            auto pit = v2p.find((uintptr_t)vas[(size_t)i]);
+            auto pit = v2p.find((uintptr_t)vas.p[i]);
             if (pit != v2p.end()) {
                 auto sit = p2s.find(pit->second.pfn);
                 if (sit != p2s.end()) { prev_fd = g_awe_fd; prev_off = sit->second * 4096ull; }
             }
-            ops[(size_t)i] = { vas[(size_t)i], 4096u, -1, 0, prev_fd, prev_off };
+            ops.p[i] = { vas.p[i], 4096u, -1, 0, prev_fd, prev_off };
         }
-        if (tt_vm_awe_remap_locked(nullptr, 0, ops.data(), ops.size(), false) != 0)
+        if (tt_vm_awe_remap_locked(nullptr, 0, ops.p, n, false) != 0)
             return ST_INVALID_ADDRESS;
-        for (void *va : vas) v2p.erase((uintptr_t)va);
+        for (size_t i = 0; i < n; i++) v2p.erase((uintptr_t)vas.p[i]);
         return ST_SUCCESS;
     }
 
-    std::vector<std::pair<bool, uint64_t>> target_slots((size_t)num_pages, { false, 0 });
-    std::unordered_set<ULONG_PTR> dup_pfn;
-    dup_pfn.reserve((size_t)num_pages);
-    for (ULONG_PTR i = 0; i < num_pages; i++) {
-        ULONG_PTR pfn = pfns[(size_t)i];
+    if (dup_pfn) return ST_INVALID_PARAMETER;
+    for (size_t i = 0; i < n; i++) {
+        ULONG_PTR pfn = pfns.p[i];
         if (pfn == 0) continue; /* 0 PFN in scatter unmaps that VA slot */
         if (g_awe_fd < 0) return ST_INVALID_PARAMETER;
         auto it = p2s.find(pfn);
-        if (it == p2s.end() || !dup_pfn.insert(pfn).second) return ST_INVALID_PARAMETER;
-        target_slots[(size_t)i] = { true, it->second };
+        if (it == p2s.end()) return ST_INVALID_PARAMETER;
+        has_slot.p[i] = 1;
+        target_slot.p[i] = it->second;
     }
 
-    std::vector<tt_awe_map_op> ops((size_t)num_pages);
-    std::vector<uint64_t> gens((size_t)num_pages, 0);
-    for (ULONG_PTR i = 0; i < num_pages; i++) {
+    for (size_t i = 0; i < n; i++) {
         int prev_fd = -1;
         uint64_t prev_off = 0;
-        auto pit = v2p.find((uintptr_t)vas[(size_t)i]);
+        auto pit = v2p.find((uintptr_t)vas.p[i]);
         if (pit != v2p.end()) {
             auto sit = p2s.find(pit->second.pfn);
             if (sit != p2s.end()) { prev_fd = g_awe_fd; prev_off = sit->second * 4096ull; }
         }
-        ops[(size_t)i] = {
-            vas[(size_t)i], 4096u,
-            target_slots[(size_t)i].first ? g_awe_fd : -1,
-            target_slots[(size_t)i].first ? target_slots[(size_t)i].second * 4096ull : 0,
+        ops.p[i] = {
+            vas.p[i], 4096u,
+            has_slot.p[i] ? g_awe_fd : -1,
+            has_slot.p[i] ? target_slot.p[i] * 4096ull : 0,
             prev_fd, prev_off
         };
     }
-    if (tt_vm_awe_remap_locked(nullptr, 0, ops.data(), ops.size(), false, gens.data()) != 0)
+    if (tt_vm_awe_remap_locked(nullptr, 0, ops.p, n, false, gens.p) != 0)
         return ST_INVALID_ADDRESS;
-    for (ULONG_PTR i = 0; i < num_pages; i++) {
-        if (target_slots[(size_t)i].first) v2p[(uintptr_t)vas[(size_t)i]] = { pfns[(size_t)i], gens[(size_t)i] };
-        else v2p.erase((uintptr_t)vas[(size_t)i]);
+    for (size_t i = 0; i < n; i++) {
+        if (has_slot.p[i]) v2p[(uintptr_t)vas.p[i]] = { pfns.p[i], gens.p[i] };
+        else v2p.erase((uintptr_t)vas.p[i]);
     }
     return ST_SUCCESS;
 }

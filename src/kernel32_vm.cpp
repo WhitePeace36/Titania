@@ -64,7 +64,10 @@ struct region_node {
 static region_node *region_root;
 static region_node *region_free_head;
 static int region_free_count;
-static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static uint32_t mem_lock = 0;   /* Waiter-count futex lock (util/count_lock.h): bit 0 held, bits 1..31 waiters (+2 each) */
 static __thread bool mem_lock_held;   /* whether this thread holds mem_lock (fault handlers must not re-enter mem_lock) */
 /* seqlock over everything mem_lock guards (the region tree, hguard, hnoacc): odd while mem_lock is held, and every
  * change is made under it. vm_read lets the fault handlers and VirtualQuery read without the lock (audit: every
@@ -77,13 +80,20 @@ static __thread uintptr_t mem_stack_defer_sp;
 static __thread uintptr_t mem_stack_own[8];       /* committed pages of its stack that it took from itself (tt_vm_stack_host); then mem_stack_defer_page is at least 1 */
 static uint8_t mem_warn_kind;            /* (mem_lock) deferred vm warning emitted after unlock */
 static uintptr_t mem_warn_lo, mem_warn_hi;
+extern WINAPI void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);   /* sync.cpp */
+static WINAPI __attribute__((noinline, cold)) void mem_lock_slow_ms(void) { tt_count_lock_acquire_slow(&mem_lock, 64); }
+static WINAPI __attribute__((noinline, cold)) void mem_lock_wake_ms(void) { syscall(SYS_futex, &mem_lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+static WINAPI __attribute__((noinline, cold)) void mem_nosuspend_slow_ms(void) { tt_nosuspend_leave_slow(); }
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void);
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_post(void);
-static inline void mem_lock_enter(void)
+static WINAPI __attribute__((noinline, cold)) void mem_stack_defer_reconcile_locked_ms(void) { mem_stack_defer_reconcile_locked(); }
+static WINAPI __attribute__((noinline, cold)) void mem_stack_defer_reconcile_post_ms(void) { mem_stack_defer_reconcile_post(); }
+static WINAPI inline void mem_lock_enter(void)
 {
     tt_nosuspend_enter();
-    if (__builtin_expect(tt_mutex_trylock_plain(&mem_lock) != 0, 0))
-        tt_mutex_lock_blocked(&mem_lock);
+    uint32_t z = 0;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&mem_lock, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+        mem_lock_slow_ms();
     mem_lock_held = true;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELAXED);
@@ -97,22 +107,25 @@ static inline void vm_changed(void)
     if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE); __builtin_expect(g != nullptr, 0))
         __atomic_add_fetch(g, 1, __ATOMIC_RELEASE);
 }
-static inline void mem_lock_release(bool dirty = true)
+static WINAPI inline void mem_lock_release(bool dirty = true)
 {
     if (dirty) vm_changed();
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
-    int r = tt_mutex_unlock_plain(&mem_lock);
+    if (__builtin_expect(__atomic_sub_fetch(&mem_lock, 1u, __ATOMIC_RELEASE) != 0, 0))
+        mem_lock_wake_ms();
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     mem_lock_held = false;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(mem_stack_defer_page != 0, 0))
-        mem_stack_defer_reconcile_post();
-    if (__builtin_expect(!r, 1)) tt_nosuspend_leave();
+        mem_stack_defer_reconcile_post_ms();
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+        mem_nosuspend_slow_ms();
 }
 void tt_vm_gen_bump(void) { vm_changed(); }
-static void __attribute__((noinline, cold)) mem_lock_leave_warn(void)
+static WINAPI __attribute__((noinline, cold)) void mem_lock_leave_warn(void)
 {
     uint8_t kind = mem_warn_kind;
     uintptr_t lo = mem_warn_lo, hi = mem_warn_hi;
@@ -121,10 +134,10 @@ static void __attribute__((noinline, cold)) mem_lock_leave_warn(void)
     if (kind == 1) tt_log("vm: %#lx-%#lx freed twice\n", (unsigned long)lo, (unsigned long)hi);
     else if (kind == 2) tt_log("vm: %#lx-%#lx could not be reserved again: the range stays unused\n", (unsigned long)lo, (unsigned long)hi);
 }
-static inline void mem_lock_leave(bool dirty = true)
+static WINAPI inline void mem_lock_leave(bool dirty = true)
 {
     if (__builtin_expect(mem_stack_defer_page != 0, 0)) {
-        mem_stack_defer_reconcile_locked();
+        mem_stack_defer_reconcile_locked_ms();
         dirty = true;
     }
     if (__builtin_expect(mem_warn_kind != 0, 0)) mem_lock_leave_warn();
@@ -134,7 +147,7 @@ static inline void mem_lock_leave(bool dirty = true)
  * faster than the thread it had just woken. 100 us at most: the waiter may have been ended, or get no processor. */
 static void mem_lock_give_turn(void)
 {
-    const bool waited = __atomic_load_n(&mem_lock.__data.__lock, __ATOMIC_RELAXED) > 1;
+    const bool waited = __atomic_load_n(&mem_lock, __ATOMIC_RELAXED) > 1;
     const unsigned left = vm_seq + 1;
     mem_lock_leave();
     if (waited)
@@ -712,7 +725,7 @@ int tt_vm_gen_fd(void)
 
 static bool region_in_fault;   /* (mem_lock) fault handler (tt_vm_fault / rview_fault): pre-reserved slack, never realloc */
 static constexpr int REGION_FAULT_SLACK = 64;
-static bool region_pool_grow_locked(void)
+static WINAPI __attribute__((noinline, cold)) bool region_pool_grow_locked(void)
 {
     constexpr size_t slab_bytes = 65536;
     void *p = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -736,7 +749,7 @@ static inline void region_ensure_slack_locked(void)
     if (!region_in_fault && region_free_count < REGION_FAULT_SLACK)
         region_pool_grow_locked();
 }
-static region_node *region_node_alloc(void)
+static WINAPI region_node *region_node_alloc(void)
 {
     /* Pre-reserve slack on normal paths so fault handlers never allocate; even if consecutive faults
      * exhaust slack, region_pool_grow_locked uses async-signal-safe mmap and never malloc/realloc. */
@@ -774,7 +787,7 @@ static inline void avl_update(region_node *n)
     n->height = (lh > rh ? lh : rh) + 1;
 }
 static inline int avl_bf(const region_node *n) { return avl_h(n->left) - avl_h(n->right); }
-static region_node *avl_rot_left(region_node *x)
+static WINAPI region_node *avl_rot_left(region_node *x)
 {
     region_node *y = x->right, *p = x->parent;
     wlink(x->right, y->left);
@@ -786,7 +799,7 @@ static region_node *avl_rot_left(region_node *x)
     avl_update(x); avl_update(y);
     return y;
 }
-static region_node *avl_rot_right(region_node *y)
+static WINAPI region_node *avl_rot_right(region_node *y)
 {
     region_node *x = y->left, *p = y->parent;
     wlink(y->left, x->right);
@@ -798,7 +811,7 @@ static region_node *avl_rot_right(region_node *y)
     avl_update(y); avl_update(x);
     return x;
 }
-static void avl_rebalance(region_node *n)
+static WINAPI void avl_rebalance(region_node *n)
 {
     while (n) {
         avl_update(n);
@@ -825,7 +838,7 @@ static WINAPI region_node *region_next(region_node *n)
     while ((p = rlink(n->parent)) && n == rlink(p->right) && ++steps < 128) n = p;
     return p;
 }
-static region_node *region_prev(region_node *n)
+static WINAPI region_node *region_prev(region_node *n)
 {
     if (!n) return NULL;
     if (n->left) { n = n->left; while (n->right) n = n->right; return n; }
@@ -865,7 +878,7 @@ static int win_to_prot_cow(DWORD p, bool cow_ro)
     return win_to_prot_pure(p, false);
 }
 
-static region_node *region_insert(region r)
+static WINAPI region_node *region_insert(region r)
 {
     region_node *n = region_node_alloc();
     if (!n) return NULL;
@@ -883,9 +896,10 @@ static region_node *region_insert(region r)
     return n;
 }
 static void ws_evict_remove_locked(uintptr_t a, uintptr_t e);
-static void region_erase(region_node *z, bool merge = false)
+static WINAPI __attribute__((noinline, cold)) void ws_evict_remove_locked_ms(uintptr_t a, uintptr_t e) { ws_evict_remove_locked(a, e); }
+static WINAPI void region_erase(region_node *z, bool merge = false)
 {
-    if (!merge) ws_evict_remove_locked((uintptr_t)z->r.base, (uintptr_t)(z->r.base + z->r.size));
+    if (!merge) ws_evict_remove_locked_ms((uintptr_t)z->r.base, (uintptr_t)(z->r.base + z->r.size));
     region_node *rebal = NULL;
     if (!z->left || !z->right) {
         region_node *ch = z->left ? z->left : z->right, *p = z->parent;
@@ -963,7 +977,7 @@ static inline bool region_can_merge(const region &a, const region &b)
            a.prot == b.prot && a.type == b.type && a.alloc_prot == b.alloc_prot &&
            a.state == b.state && a.flags == b.flags && a.awe_gen == b.awe_gen;
 }
-static region_node *region_merge_prev(region_node *n)
+static WINAPI region_node *region_merge_prev(region_node *n)
 {
     if (!n) return NULL;
     region_node *p = region_prev(n);
@@ -974,7 +988,7 @@ static region_node *region_merge_prev(region_node *n)
     }
     return n;
 }
-static void region_merge_next(region_node *n)
+static WINAPI void region_merge_next(region_node *n)
 {
     if (!n) return;
     region_node *nxt = region_next(n);
@@ -1034,30 +1048,48 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint16_t
 }
 
 static bool ws_evict_overlaps_locked(uintptr_t a, uintptr_t e);
-/* Fast single-node protection update when [a, a+len) lies wholly inside region n (state unchanged). */
-static void region_set_single_locked(region_node *n, uint8_t *a, size_t len, DWORD prot)
+/* Fast single-node protection/state update when [a, a+len) lies wholly inside region n. */
+static WINAPI void region_set_single_locked(region_node *n, uint8_t *a, size_t len, DWORD prot, DWORD new_state = 0)
 {
     region r = n->r;
-    if (r.prot == prot) return;
+    DWORD ns = new_state ? new_state : r.state;
+    if (r.prot == prot && r.state == ns) return;
     uint8_t *rb = r.base, *re = r.base + r.size, *end = a + len;
     if (rb == a && re == end) {
         rput(n->r.prot, prot);
+        rput(n->r.state, ns);
         if (rb > r.alloc_base) n = region_merge_prev(n);
         region_merge_next(n);
     } else if (rb < a && re > end) {
         rput(n->r.size, (size_t)(a - rb));
-        region_insert((region){ a, r.alloc_base, len, prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+        region_insert((region){ a, r.alloc_base, len, prot, r.type, r.alloc_prot, ns, r.flags, r.awe_gen });
         region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
     } else if (rb < a) {
         rput(n->r.size, (size_t)(a - rb));
-        region_node *ins = region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+        region_node *ins = region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, r.flags, r.awe_gen });
         region_merge_next(ins);
     } else {
         rput(n->r.size, len);
         rput(n->r.prot, prot);
+        rput(n->r.state, ns);
         region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
         if (rb > r.alloc_base) region_merge_prev(n);
     }
+}
+
+static inline __attribute__((always_inline)) long vm_mprotect_raw(void *a, size_t len, int prot)
+{
+#if defined(__x86_64__)
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_mprotect), "D"(a), "S"(len), "d"((long)prot) : "rcx", "r11", "memory");
+    return r;
+#else
+    int se = errno;
+    int r = mprotect(a, len, prot);
+    int me = errno;
+    errno = se;
+    return r == 0 ? 0L : -(long)me;
+#endif
 }
 
 /* [a, a+len), from region n on, gets the protection slice_prot(node, &cow_ro) gives each node's part, and the state
@@ -5170,7 +5202,49 @@ static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T
              addr, (size_t)size, (unsigned)type, (unsigned)prot, (unsigned)err, c);
 }
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
-WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
+/* Pure ms_abi fast path for single-region MEM_COMMIT on existing private reservations (<64 KiB,
+ * plain protection, unhooked tt_virtual_alloc_call): zero SysV calls and zero XMM6-15 spills. */
+WINAPI TT_NOSP void *tt_virtual_commit_fast_ms(void *addr, SIZE_T size, DWORD prot, SIZE_T *out_size)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_virtual_alloc_call, __ATOMIC_RELAXED) != tt_virtual_alloc, 0))
+        return NULL;
+    const uintptr_t umax = tt_probe_user_max();
+    const uintptr_t raw = (uintptr_t)addr;
+    if (__builtin_expect(raw < 0x10000u || !size || raw > umax || size > umax - raw + 1, 0))
+        return NULL;
+    const uintptr_t end_raw = raw + size;
+    if (__builtin_expect(end_raw < raw || end_raw > ~(uintptr_t)0 - 0xFFFul, 0)) return NULL;
+    uint8_t *a = (uint8_t *)(raw & ~(uintptr_t)0xFFFul);
+    const size_t len = ((end_raw + 0xFFFul) & ~(uintptr_t)0xFFFul) - (uintptr_t)a;
+    if (__builtin_expect(!len || len >= VM_OFFLOCK_MIN, 0)) return NULL;
+    mem_lock_enter();
+    if (__builtin_expect(__atomic_load_n(&nvm_busy, __ATOMIC_RELAXED) == 0 && rget(nws_evict) == 0 &&
+                         region_free_count >= REGION_FAULT_SLACK + 4, 1)) {
+        region_node *n = region_find(a);
+        if (__builtin_expect(n && n->r.type == MEM_PRIVATE &&
+                             !(n->r.flags & (1 | 2 | 4 | 16 | REG_F_SECURED | REG_F_RVIEW | REG_F_WRITE_WATCH | REG_F_COW_OPEN)) &&
+                             n->r.base + n->r.size >= a + len &&
+                             (n->r.state == MEM_RESERVE || (n->r.state == MEM_COMMIT && (n->r.prot & 0xFF) != 0x01)), 1)) {
+            const DWORD sp = ((prot & 0xFF) == 0x01) ? prot : (prot | (n->r.alloc_prot & 0x600u));
+            if (n->r.state == MEM_COMMIT && n->r.prot == sp) {
+                mem_lock_leave(false);
+                if (out_size) *out_size = len;
+                return a;
+            }
+            const int old_kprot = n->r.state == MEM_COMMIT ? win_to_prot_pure(n->r.prot, false) : PROT_NONE;
+            const int new_kprot = win_to_prot_pure(sp, false);
+            if (old_kprot == new_kprot || vm_mprotect_raw(a, len, new_kprot) == 0) {
+                region_set_single_locked(n, a, len, sp, MEM_COMMIT);
+                mem_lock_leave(true);
+                if (out_size) *out_size = len;
+                return a;
+            }
+        }
+    }
+    mem_lock_leave(false);
+    return NULL;
+}
+static WINAPI __attribute__((noinline)) void *virtual_alloc_slow_ms(void *addr, SIZE_T size, DWORD type, DWORD prot, const void *ra)
 {
     if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
         tt_set_last_nt_error((NTSTATUS)0xC000000D);
@@ -5180,10 +5254,20 @@ WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD 
     void *r = tt_virtual_alloc_call(addr, size, type, prot, &e);
     if (!r) {
         if (__builtin_expect(tt_debug >= 1, 0))
-            trace_valloc_fail(addr, size, type, prot, e, __builtin_return_address(0));
+            trace_valloc_fail(addr, size, type, prot, e, ra);
         tt_set_last_nt_error(tt_vm_status(e, TT_VM_ALLOC));
     }
     return r;
+}
+WINAPI TT_NOSP __attribute__((noipa)) void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
+{
+    if (__builtin_expect(addr != NULL && type == MEM_COMMIT &&
+                         prot - 1 < 0x80 && !(prot & (prot - 1)) &&
+                         (prot & 0xFF) != 0x08 && (prot & 0xFF) != 0x80, 0)) {
+        void *r = tt_virtual_commit_fast_ms(addr, size, prot, nullptr);
+        if (__builtin_expect(r != NULL, 1)) return r;
+    }
+    return virtual_alloc_slow_ms(addr, size, type, prot, __builtin_return_address(0));
 }
 /* The ...Ex calls (and the Nt ones) on another Titania process run there, through its handle broker (VirtualAllocEx &
  * co.: Chromium's sandbox reserves thunk memory in its suspended target and patches the target's ntdll; bug: the
@@ -5245,7 +5329,7 @@ NTSTATUS tt_vm_status(DWORD err, int op)
     default: return op == TT_VM_PROTECT ? (NTSTATUS)0xC0000045 : (NTSTATUS)0xC000000D;
     }
 }
-static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr)
+static WINAPI __attribute__((noinline, cold)) void *virtual_alloc_ex_slow_ms(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr)
 {
     if (t & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
         tt_set_last_nt_error((NTSTATUS)0xC000000D);
@@ -5257,6 +5341,11 @@ static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWOR
     uint64_t at = 0;
     if (DWORD e = tt_hbroker_vm(pid, TT_VM_ALLOC, (uintptr_t)a, s, t, pr, 0, &at, NULL)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_ALLOC)); return NULL; }
     return (void *)(uintptr_t)at;
+}
+static WINAPI TT_NOSP void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr)
+{
+    if (__builtin_expect(p == (HANDLE)(LONG_PTR)-1, 1)) return tt_VirtualAlloc(a, s, t, pr);
+    return virtual_alloc_ex_slow_ms(p, a, s, t, pr);
 }
 
 /* VirtualFree/NtFreeVirtualMemory: VirtualAlloc memory only. MEM_RELEASE takes the allocation base
@@ -5704,7 +5793,7 @@ static __attribute__((noinline, cold)) void trace_vfree_fail(void *addr, SIZE_T 
     tt_code_name(ra, c, sizeof c);
     TT_TRACE("VirtualFree(%p, %#zx, %#x) failed: status=%#x err=%u from %s\n", addr, (size_t)size, (unsigned)type, (unsigned)st, (unsigned)err, c);
 }
-WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
+static WINAPI __attribute__((noinline)) BOOL virtual_free_slow_ms(void *addr, SIZE_T size, DWORD type, const void *ra)
 {
     if (type == MEM_RELEASE && size) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     NTSTATUS st = tt_virtual_free(addr, size, type);
@@ -5712,14 +5801,18 @@ WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
     DWORD err = (st == (NTSTATUS)0xC0000045 || st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER :
                 st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */;
     if (__builtin_expect(tt_debug >= 2, 0))
-        trace_vfree_fail(addr, size, type, st, err, __builtin_return_address(0));
+        trace_vfree_fail(addr, size, type, st, err, ra);
     if (tt_thread_has_teb()) {
         TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
         tt_set_last_error(err);
     }
     return FALSE;
 }
-static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)
+WINAPI TT_NOSP __attribute__((noipa)) BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
+{
+    return virtual_free_slow_ms(addr, size, type, __builtin_return_address(0));
+}
+static WINAPI __attribute__((noinline, cold)) BOOL virtual_free_ex_slow_ms(HANDLE p, void *a, SIZE_T s, DWORD t)
 {
     if (t == MEM_RELEASE && s) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     pid_t pid;
@@ -5727,6 +5820,11 @@ static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)
     if (!pid) return tt_VirtualFree(a, s, t);
     if (DWORD e = tt_hbroker_vm(pid, TT_VM_FREE, (uintptr_t)a, s, t, 0, 0, NULL, NULL)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_FREE)); return FALSE; }
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)
+{
+    if (__builtin_expect(p == (HANDLE)(LONG_PTR)-1, 1)) return tt_VirtualFree(a, s, t);
+    return virtual_free_ex_slow_ms(p, a, s, t);
 }
 
 /* One host mapping (VMA) asked from the kernel: PROCMAP_QUERY (Linux 6.11) on a descriptor of /proc/self/maps kept
@@ -7022,9 +7120,15 @@ static inline void vm_zero_old_wow64(DWORD *o, NTSTATUS st, DWORD prot)
     (void)o; (void)st; (void)prot;
 #endif
 }
-static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
+static WINAPI __attribute__((noinline, cold)) BOOL virtual_protect_fail_ms(NTSTATUS st, DWORD *old, DWORD prot)
 {
-    NTSTATUS st = VIRTUAL_PROTECT(addr, size, prot, old, true, __builtin_return_address(0), __builtin_frame_address(0));
+    vm_zero_old_wow64(old, st, prot);
+    tt_set_last_nt_error(st);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline)) BOOL virtual_protect_slow_ms(void *addr, SIZE_T size, DWORD prot, DWORD *old, const void *ra, const void *fp)
+{
+    NTSTATUS st = VIRTUAL_PROTECT(addr, size, prot, old, true, ra, fp);
     if (st) {
         vm_zero_old_wow64(old, st, prot);
         tt_set_last_nt_error(st);
@@ -7032,19 +7136,59 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
     }
     return TRUE;
 }
-static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o)
+/* Pure ms_abi fast path for single-region committed private VirtualProtect (<64 KiB, plain prot):
+ * zero SysV calls and zero XMM6-15 spills end-to-end (JIT W^X toggles, DRM/anti-cheat page flips). */
+static WINAPI TT_NOSP __attribute__((noipa)) BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
+{
+    if (__builtin_expect(!tt_trace_gate && old != nullptr && size != 0 &&
+                         prot - 1 < 0x80 && !(prot & (prot - 1)) &&
+                         (prot & 0xFF) != 0x08 && (prot & 0xFF) != 0x80, 1)) {
+        const uintptr_t umax = tt_probe_user_max();
+        const uintptr_t raw = (uintptr_t)addr;
+        if (__builtin_expect(raw <= umax && size <= umax - raw + 1 &&
+                             raw + size >= raw && raw + size <= ~(uintptr_t)0 - 0xFFFul, 1)) {
+            uint8_t *a = (uint8_t *)(raw & ~(uintptr_t)0xFFFul);
+            const size_t len = ((raw + size + 0xFFFul) & ~(uintptr_t)0xFFFul) - (uintptr_t)a;
+            if (__builtin_expect(len < VM_OFFLOCK_MIN, 1)) {
+                NTSTATUS old_st = 0;
+                if (__builtin_expect(!tt_probe_write_range(old, sizeof *old, &old_st), 0))
+                    return virtual_protect_fail_ms(old_st, old, prot);
+                mem_lock_enter();
+                if (__builtin_expect(__atomic_load_n(&nvm_busy, __ATOMIC_RELAXED) == 0 && rget(nws_evict) == 0, 1)) {
+                    region_node *n = region_find(a);
+                    if (__builtin_expect(n && n->r.type == MEM_PRIVATE && n->r.state == MEM_COMMIT &&
+                                         !(n->r.flags & (1 | 16 | REG_F_SECURED | REG_F_RVIEW | REG_F_WRITE_WATCH | REG_F_COW_OPEN)) &&
+                                         n->r.base + n->r.size >= a + len &&
+                                         (n->r.prot & 0xFF) != 0x01 &&
+                                         ((n->r.base == a && n->r.size == len) || region_free_count >= REGION_FAULT_SLACK + 4), 1)) {
+                        const DWORD sp = ((prot & 0xFF) == 0x01) ? prot : (prot | (n->r.alloc_prot & 0x600u));
+                        const DWORD old_prot = n->r.prot;
+                        const int old_kprot = win_to_prot_pure(old_prot, false);
+                        const int new_kprot = win_to_prot_pure(sp, false);
+                        long mr = 0;
+                        if (old_kprot != new_kprot) mr = vm_mprotect_raw(a, len, new_kprot);
+                        if (__builtin_expect(mr == 0, 1)) {
+                            region_set_single_locked(n, a, len, sp);
+                            mem_lock_leave(true);
+                            tt_poke(old, old_prot);
+                            return TRUE;
+                        }
+                        mem_lock_leave(false);
+                        const int me = (int)-mr;
+                        return virtual_protect_fail_ms(me == EACCES ? (NTSTATUS)0xC000004E : me == ENOMEM ? (NTSTATUS)0xC0000017 : (NTSTATUS)0xC000000D, old, prot);
+                    }
+                }
+                mem_lock_leave(false);
+            }
+        }
+    }
+    return virtual_protect_slow_ms(addr, size, prot, old, __builtin_return_address(0), __builtin_frame_address(0));
+}
+static WINAPI __attribute__((noinline, cold)) BOOL virtual_protect_ex_slow_ms(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o)
 {
     pid_t pid;
     if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { vm_zero_old_wow64(o, st, 0); tt_set_last_nt_error(st); return FALSE; }
-    if (!pid) {
-        NTSTATUS st = VIRTUAL_PROTECT(a, s, pr, o, true, __builtin_return_address(0), __builtin_frame_address(0));
-        if (st) {
-            vm_zero_old_wow64(o, st, pr);
-            tt_set_last_nt_error(st);
-            return FALSE;
-        }
-        return TRUE;
-    }
+    if (!pid) return tt_VirtualProtect(a, s, pr, o);
     NTSTATUS pst = 0;
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (!tt_probe_write_range(o, sizeof *o, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
@@ -7061,6 +7205,11 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     }
     tt_protect_put_out(o, &old32, sizeof old32, nullptr, 0, pr);
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o)
+{
+    if (__builtin_expect(p == (HANDLE)(LONG_PTR)-1, 1)) return tt_VirtualProtect(a, s, pr, o);
+    return virtual_protect_ex_slow_ms(p, a, s, pr, o);
 }
 
 /* host memory [lo, hi) that is no file's image holds a: private, committed, with protection wp. A thread's stack is an

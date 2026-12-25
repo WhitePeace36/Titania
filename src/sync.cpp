@@ -1252,8 +1252,28 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         DWORD all_mask = o->type == TT_OBJ_MUTEX ? 0x001F0001u : 0x001F0003u;
         return dup_checked(sync_fn, all_mask);
     }
-    if (o->type != TT_OBJ_MAPPING) return true;
+    if (o->type != TT_OBJ_MAPPING) { if (opts & 2) *want = granted; return true; }
     return dup_checked(tt_section_access, 0x000F001Fu, 0x00100000u);
+}
+static tt_object *handle_get_access_flags(HANDLE h, DWORD *access_out, uint8_t *flags_out)
+{
+    *access_out = 0;
+    *flags_out = 0;
+    if (h == (HANDLE)(LONG_PTR)-2) return tt_handle_get_ms(h, 0, access_out);
+    uintptr_t v = (uintptr_t)h;
+    if (v < 4) return NULL;
+    const HandleSlot e = slot_at(v / 4);
+    if (!e.obj) return NULL;
+    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+    hstripe_lock(s);
+    tt_object *o = *e.obj;
+    if (o) {
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        *access_out = *e.access;
+        *flags_out = (uint8_t)(*e.flags & 3u);
+    }
+    hstripe_unlock(s);
+    return o;
 }
 /* Handles of other Titania processes go through the handle broker (hbroker.cpp): pushed into
  * the target (DuplicateHandle(self, h, child, ...), Chromium hands its children shared memory and
@@ -1384,7 +1404,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
             return true;
         }
-        o = tt_handle_get_ms(src, 0, &granted);
+        o = handle_get_access_flags(src, &granted, &src_flags);
         if (!o) {
             if ((uintptr_t)src - 0x4E00u < 64u) {
                 bool has_teb = tt_thread_has_teb();
@@ -1405,7 +1425,6 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
             src_hold = tt::Ref(o);
         }
-        src_flags = is_pseudo ? 0 : (uint8_t)(tt_handle_flags(src) & 3);
     } else if (!tpid) {   /* only close it, over there */
         if (!tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &err)) {
             if (tt_hb_peer_dead) tt_spawn_sync_exited(sp, true);
@@ -1616,12 +1635,16 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_DuplicateHandle(HANDLE
         if (__builtin_expect(sv >= 4 && sv / 4 < MAX_HANDLES, 1)) {
             uint32_t sidx = (uint32_t)(sv / 4);
             tt_object *o = nullptr;
+            DWORD src_acc = 0;
+            uint8_t src_fl = 0;
             for (;;) {
                 tt_object *cand = __atomic_load_n(&handles[sidx], __ATOMIC_ACQUIRE);
                 if (!cand) break;
                 int n = __atomic_load_n(&cand->refs, __ATOMIC_ACQUIRE);
                 do { if (n <= 0) break; } while (!__atomic_compare_exchange_n(&cand->refs, &n, n + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
                 if (n <= 0) break;
+                src_acc = __atomic_load_n(&handle_access[sidx], __ATOMIC_ACQUIRE);
+                src_fl = __atomic_load_n(&handle_flags[sidx], __ATOMIC_ACQUIRE);
                 if (__atomic_load_n(&handles[sidx], __ATOMIC_ACQUIRE) != cand) {
                     if (__builtin_expect(__atomic_sub_fetch(&cand->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_object_destroy(cand);
                     continue;
@@ -1636,14 +1659,9 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_DuplicateHandle(HANDLE
                         if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_object_destroy(o);
                         return ms_dup_fail_nt(pst);
                     }
-                    DWORD want = (o->type == TT_OBJ_EVENT || o->type == TT_OBJ_MUTEX ||
-                                  o->type == TT_OBJ_SEMAPHORE || o->type == TT_OBJ_TIMER ||
-                                  o->type == TT_OBJ_IOCP || o->type == TT_OBJ_FILE ||
-                                  o->type == TT_OBJ_MAPPING || o->type == TT_OBJ_THREAD ||
-                                  o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_CUSTOM)
-                                 ? __atomic_load_n(&handle_access[sidx], __ATOMIC_RELAXED) : 0u;
+                    DWORD want = src_acc;
                     uint8_t flags = (opts & 4u)
-                                    ? (uint8_t)(__atomic_load_n(&handle_flags[sidx], __ATOMIC_RELAXED) & 3u)
+                                    ? (uint8_t)(src_fl & 3u)
                                     : (uint8_t)(inherit ? 1u : 0u);
                     uint32_t ds = my_hstripe();
                     hstripe_lock(ds);

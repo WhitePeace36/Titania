@@ -13439,3 +13439,8 @@ src/xinput.cpp                       ^test_h13_w2b_input_1440\b
 src/wgi_ff.cpp                       ^test_h13_w2b_input_1440\b
 src/proton.cpp                       ^test_h13_w2b_input_1440\b
 tests/test_h13_w2b_input_1440.c      ^test_h13_w2b_input_1440\b
+# test_h13_w6a1_vm_sync_1440: Hunt-13 Wave 6A-1 (H13K-1, H13K-2, H13K-3, H13K-12)
+src/sync.cpp                         ^test_h13_w6a1_vm_sync_1440\b
+src/ntdll_vm.cpp                     ^test_h13_w6a1_vm_sync_1440\b
+src/kernel32_vm.cpp                  ^test_h13_w6a1_vm_sync_1440\b
+tests/test_h13_w6a1_vm_sync_1440.c   ^test_h13_w6a1_vm_sync_1440\b
