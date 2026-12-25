@@ -2626,15 +2626,25 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
     void replace(xmlDocPtr d)
     {
+        if (!d) return;
         /* the old tree stays allocated until destruction: wrappers may still point into it */
-        xdoc->_private = NULL;
-        retired.push_back(xdoc);
+        if (xdoc) {
+            xdoc->_private = NULL;
+            retired.push_back(xdoc);
+        }
         dtd_order.clear();
         set_attrs.clear();
         sax_stack.clear();
         sax_writing = false;
         xdoc = d; node = (xmlNodePtr)d; d->_private = this;
         dom_gen++;
+    }
+    bool reset_empty()
+    {
+        xmlDocPtr d = xmlNewDoc((const xmlChar *)"1.0");
+        if (!d) return false;
+        replace(d);
+        return true;
     }
     HRESULT parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL *ok);
     bool save_bytes(std::string *out);
@@ -7928,7 +7938,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         if (!strcasecmp(enc.c_str(), "windows-936")) {
             err_code = (LONG)0xC00CE56E;
             err_reason = "System does not support the specified encoding.\r\n";
-            replace(xmlNewDoc((const xmlChar *)"1.0"));
+            if (!reset_empty()) return E_OUTOFMEMORY;
             url.clear();
             return S_FALSE;
         }
@@ -8079,7 +8089,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         err_reason += "\r\n";
         if (d) xmlFreeDoc(d);
         xmlFreeParserCtxt(ctx);
-        replace(xmlNewDoc((const xmlChar *)"1.0"));   /* a failed load leaves an empty document, as in MSXML */
+        if (!reset_empty()) return E_OUTOFMEMORY;   /* a failed load leaves an empty document, as in MSXML */
         url.clear();   /* get_url is S_FALSE after a failed load */
         return S_FALSE;
     }
@@ -8111,7 +8121,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         if (LONG code = validate_tree((xmlNodePtr)d, &why)) {
             err_code = code; err_reason = why + "\r\n";
             xmlFreeDoc(d);
-            replace(xmlNewDoc((const xmlChar *)"1.0"));
+            if (!reset_empty()) return E_OUTOFMEMORY;
             return S_FALSE;
         }
     }
@@ -8122,7 +8132,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         if (code != 0 && code != 1) {
             err_code = code; err_reason = why + "\r\n";
             xmlFreeDoc(d);
-            replace(xmlNewDoc((const xmlChar *)"1.0"));
+            if (!reset_empty()) return E_OUTOFMEMORY;
             return S_FALSE;
         }
     }

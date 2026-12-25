@@ -1040,6 +1040,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
      * inside a callback) */
     void deliver_if_polled()
     {
+        tt_undo_left();
         { tt::ScopedLock l(mu); if (pending.empty() || delivering || !pthread_equal(sender, pthread_self())) return; }
         deliver();
     }

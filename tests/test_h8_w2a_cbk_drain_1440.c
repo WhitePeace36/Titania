@@ -582,9 +582,10 @@ static DWORD WINAPI http_srv_thread(void *arg)
 typedef struct {
     IDispatch iface;
     LONG refs;
-    volatile LONG mode;   /* 0=normal, 1=longjmp on armed thread, 2=ExitThread on armed thread */
+    volatile LONG mode;   /* 0=normal, 1=longjmp on armed thread, 2=ExitThread, 3=__builtin_longjmp */
     DWORD armed_tid;
     jmp_buf *jb;
+    void **bjb;
     volatile LONG invokes;
 } UnwindDisp;
 
@@ -608,6 +609,7 @@ static ULONG STDMETHODCALLTYPE udisp_addref(IDispatch *me)
         InterlockedExchange(&d->mode, 0);
         if (m == 1) longjmp(*d->jb, 1);
         if (m == 2) ExitThread(0);
+        if (m == 3) __builtin_longjmp(d->bjb, 1);
     }
     return (ULONG)InterlockedIncrement(&d->refs);
 }
@@ -635,10 +637,25 @@ struct http_worker_arg {
     IXMLHTTPRequest *xhr;
     UnwindDisp *sink;
     unsigned short port;
-    int mode; /* 1=sync open longjmp, 2=sync open ExitThread, 3=async deliver longjmp */
+    int mode; /* 1=sync open longjmp, 2=sync open ExitThread, 3=async deliver longjmp, 4=async deliver __builtin_longjmp */
     volatile LONG hit;
     volatile LONG post_rs;
 };
+
+static __attribute__((noinline)) int run_bare_poll(IXMLHTTPRequest *xhr, void **bjb)
+{
+    if (!__builtin_setjmp(bjb)) {
+        DWORD t0 = GetTickCount();
+        while (GetTickCount() - t0 < 2000) {
+            LONG rs = 0;
+            IXMLHTTPRequest_get_readyState(xhr, &rs);
+            if (rs == 4) break;
+            Sleep(10);
+        }
+        return 0;
+    }
+    return 1;
+}
 
 static DWORD WINAPI http_worker(void *p)
 {
@@ -688,6 +705,26 @@ static DWORD WINAPI http_worker(void *p)
             InterlockedExchange(&a->hit, 1);
         }
         /* After longjmp out of deliver(), delivering must have been decremented so polling delivers remaining states! */
+        DWORD t0 = GetTickCount();
+        LONG rs = 0;
+        while (GetTickCount() - t0 < 2000) {
+            IXMLHTTPRequest_get_readyState(a->xhr, &rs);
+            if (rs == 4) break;
+            Sleep(10);
+        }
+        InterlockedExchange(&a->post_rs, rs);
+    } else if (a->mode == 4) {
+        /* Non-RtlUnwind __builtin_longjmp out of deliver(): deliver_if_polled() must call tt_undo_left() */
+        static void *bjb[5];
+        IXMLHTTPRequest_open(a->xhr, bm, bu, vtrue, vempty, vempty);
+        IXMLHTTPRequest_send(a->xhr, vempty);
+        Sleep(100);
+        a->sink->armed_tid = GetCurrentThreadId();
+        a->sink->bjb = bjb;
+        InterlockedExchange(&a->sink->mode, 3);
+        if (run_bare_poll(a->xhr, bjb)) {
+            InterlockedExchange(&a->hit, 1);
+        }
         DWORD t0 = GetTickCount();
         LONG rs = 0;
         while (GetTickCount() - t0 < 2000) {
@@ -752,6 +789,19 @@ static void test_msxml_http(unsigned short port)
         CHECK(a.post_rs == 4, "http 3c delivering unstuck, reached readyState=4 (got %ld)", a.post_rs);
         g_wd_stage = "msxml_http_unreg_3c";
         CHECK(IXMLHTTPRequest_put_onreadystatechange(xhr, NULL) == S_OK, "put_onreadystatechange(NULL) after deliver longjmp");
+    }
+
+    /* 3d: non-RtlUnwind __builtin_longjmp out of deliver() -> deliver_if_polled() calls tt_undo_left() and reaches readyState=4 */
+    CHECK(IXMLHTTPRequest_put_onreadystatechange(xhr, &sink.iface) == S_OK, "put_onreadystatechange 3d");
+    {
+        struct http_worker_arg a = { xhr, &sink, port, 4, 0, 0 };
+        HANDLE th = CreateThread(NULL, 0, http_worker, &a, 0, NULL);
+        CHECK(WaitForSingleObject(th, 3000) == WAIT_OBJECT_0, "http 3d worker");
+        CloseHandle(th);
+        CHECK(a.hit == 1, "http 3d deliver __builtin_longjmp hit");
+        CHECK(a.post_rs == 4, "http 3d deliver_if_polled unstuck via tt_undo_left, readyState=4 (got %ld)", a.post_rs);
+        g_wd_stage = "msxml_http_unreg_3d";
+        CHECK(IXMLHTTPRequest_put_onreadystatechange(xhr, NULL) == S_OK, "put_onreadystatechange(NULL) after __builtin_longjmp");
     }
 
     IXMLHTTPRequest_Release(xhr);
