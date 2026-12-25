@@ -398,6 +398,7 @@ static int test_xin_hidden(const char *pad_dir)
 static HANDLE g_ev_release, g_ev_go_shut;
 static HANDLE g_ev_mfe_in, g_ev_clk_in, g_ev_wr_in, g_ev_wmv_in;
 static HANDLE g_ev_mfe_done, g_ev_clk_done, g_ev_wr_done, g_ev_wmv_done;
+static DWORD g_main_tid;
 
 /* --- 3a: IMFMediaEngineNotify --- */
 typedef struct { IMFMediaEngineNotify iface; LONG refs; LONG hit; } MfeNotify;
@@ -420,8 +421,8 @@ static HRESULT STDMETHODCALLTYPE mfe_ev(IMFMediaEngineNotify *t, DWORD ev, DWORD
 }
 static IMFMediaEngineNotifyVtbl mfe_vtbl = { mfe_qi, mfe_add, mfe_rel, mfe_ev };
 
-/* --- 3b: IMFPresentationTimeSource (for mfsession PresentationClock::poll_proc) --- */
-typedef struct { IMFPresentationTimeSource iface; LONG refs; LONG calls; } FakeTimeSrc;
+/* --- 3b: IMFPresentationTimeSource + IMFTimer callback (for mfsession PresentationClock::poll_proc) --- */
+typedef struct { IMFPresentationTimeSource iface; LONG refs; LONG hit; } FakeTimeSrc;
 static HRESULT STDMETHODCALLTYPE ts_qi(IMFPresentationTimeSource *t, REFIID riid, void **o)
 {
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IMFClock) || IsEqualIID(riid, &IID_IMFPresentationTimeSource)) {
@@ -436,7 +437,7 @@ static HRESULT STDMETHODCALLTYPE ts_corr(IMFPresentationTimeSource *t, DWORD r, 
 {
     (void)r;
     FakeTimeSrc *s = (FakeTimeSrc *)t;
-    if (InterlockedIncrement(&s->calls) == 2) {
+    if (GetCurrentThreadId() != g_main_tid && InterlockedExchange(&s->hit, 1) == 0) {
         SetEvent(g_ev_clk_in);
         WaitForSingleObject(g_ev_release, 3000);
     }
@@ -448,6 +449,18 @@ static HRESULT STDMETHODCALLTYPE ts_state(IMFPresentationTimeSource *t, DWORD r,
 static HRESULT STDMETHODCALLTYPE ts_props(IMFPresentationTimeSource *t, MFCLOCK_PROPERTIES *p) { (void)t; memset(p, 0, sizeof *p); p->qwClockFrequency = 10000000; return S_OK; }
 static HRESULT STDMETHODCALLTYPE ts_und(IMFPresentationTimeSource *t, IMFClock **u) { (void)t; *u = NULL; return E_NOTIMPL; }
 static IMFPresentationTimeSourceVtbl ts_vtbl = { ts_qi, ts_add, ts_rel, ts_chars, ts_corr, ts_key, ts_state, ts_props, ts_und };
+
+typedef struct { IMFAsyncCallback iface; LONG refs; } FakeTimerCb;
+static HRESULT STDMETHODCALLTYPE tcb_qi(IMFAsyncCallback *t, REFIID riid, void **o)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IMFAsyncCallback)) { *o = t; IMFAsyncCallback_AddRef(t); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE tcb_add(IMFAsyncCallback *t) { return (ULONG)InterlockedIncrement(&((FakeTimerCb *)t)->refs); }
+static ULONG STDMETHODCALLTYPE tcb_rel(IMFAsyncCallback *t) { return (ULONG)InterlockedDecrement(&((FakeTimerCb *)t)->refs); }
+static HRESULT STDMETHODCALLTYPE tcb_gp(IMFAsyncCallback *t, DWORD *f, DWORD *q) { (void)t; *f = 0; *q = MFASYNC_CALLBACK_QUEUE_STANDARD; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tcb_inv(IMFAsyncCallback *t, IMFAsyncResult *r) { (void)t; (void)r; return S_OK; }
+static IMFAsyncCallbackVtbl tcb_vtbl = { tcb_qi, tcb_add, tcb_rel, tcb_gp, tcb_inv };
 
 /* --- 3c: Minimal IMFMediaSink + IMFStreamSink + IMFMediaTypeHandler + IMFSinkWriterCallback --- */
 typedef struct { IMFMediaTypeHandler iface; LONG refs; IMFMediaType *mt; } FakeMth;
@@ -619,6 +632,7 @@ static int run_exit_child(void)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION, MFSTARTUP_FULL);
 
+    g_main_tid    = GetCurrentThreadId();
     g_ev_release  = CreateEventA(NULL, TRUE, FALSE, NULL);
     g_ev_go_shut  = CreateEventA(NULL, TRUE, FALSE, NULL);
     g_ev_mfe_in   = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -646,14 +660,23 @@ static int run_exit_child(void)
         if (mfe) IMFMediaEngine_SetVolume(mfe, 0.5);
     }
 
-    /* 2. IMFPresentationClock (mfsession poll_proc) */
+    /* 2. IMFPresentationClock (mfsession poll_proc — started lazily once a non-relative IMFTimer is armed) */
     static FakeTimeSrc tsrc = { { &ts_vtbl }, 1, 0 };
+    static FakeTimerCb tcb = { { &tcb_vtbl }, 1 };
     IMFPresentationClock *clk = NULL;
+    IMFTimer *clk_tmr = NULL;
+    IUnknown *clk_tkey = NULL;
     hr = MFCreatePresentationClock(&clk);
     CHECK(SUCCEEDED(hr) && clk, "MFCreatePresentationClock hr=0x%08lx", (unsigned long)hr);
     if (clk) {
         IMFPresentationClock_SetTimeSource(clk, &tsrc.iface);
         IMFPresentationClock_Start(clk, 0);
+        hr = IMFPresentationClock_QueryInterface(clk, &IID_IMFTimer, (void **)&clk_tmr);
+        CHECK(SUCCEEDED(hr) && clk_tmr, "IMFPresentationClock QI IMFTimer hr=0x%08lx", (unsigned long)hr);
+        if (clk_tmr) {
+            hr = IMFTimer_SetTimer(clk_tmr, 0, 100000000LL, &tcb.iface, NULL, &clk_tkey);
+            CHECK(SUCCEEDED(hr), "IMFTimer SetTimer hr=0x%08lx", (unsigned long)hr);
+        }
     }
 
     /* 3. IMFSinkWriter (mfwriter worker) */
@@ -717,7 +740,10 @@ static int run_exit_child(void)
     /* Wait until all 4 worker threads are actively blocked in their callbacks */
     HANDLE ins[4] = { g_ev_mfe_in, g_ev_clk_in, g_ev_wr_in, g_ev_wmv_in };
     DWORD wr_in = WaitForMultipleObjects(4, ins, TRUE, 2000);
-    CHECK(wr_in == WAIT_OBJECT_0, "all 4 media workers entered callbacks (rc=%lu)", wr_in);
+    CHECK(wr_in == WAIT_OBJECT_0,
+          "all 4 media workers entered callbacks (rc=%lu mfe=%lu clk=%lu wr=%lu wmv=%lu)",
+          wr_in, WaitForSingleObject(g_ev_mfe_in, 0), WaitForSingleObject(g_ev_clk_in, 0),
+          WaitForSingleObject(g_ev_wr_in, 0), WaitForSingleObject(g_ev_wmv_in, 0));
     if (wr_in != WAIT_OBJECT_0) {
         DeleteFileW(wav_path);
         TerminateProcess(GetCurrentProcess(), 1);
