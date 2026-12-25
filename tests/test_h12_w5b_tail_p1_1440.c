@@ -668,11 +668,17 @@ static void test_h12t2_qedit(void)
         CHECK(cb.refs == 1, "H12T-2b: GrabCbBox leaked cb ref on which=%ld SEH unwind (refs=%ld)", (long)which, (long)cb.refs);
     }
 
-    /* 2c: SetBufferSamples(TRUE) + Receive with PAGE_NOACCESS buffer & huge length */
+    /* 2c: SetBufferSamples(TRUE) + Receive with PAGE_NOACCESS buffer (raises AV off-lock) & huge length */
     CHECK(sg->lpVtbl->SetBufferSamples(sg, TRUE) == S_OK, "H12T-2c: SetBufferSamples(TRUE)");
     IMediaSample_t bad_ptr_smp = { &g_ms_vtbl, (BYTE *)g_noaccess_page, 64 };
-    hr = mip ? mip->lpVtbl->Receive(mip, &bad_ptr_smp) : E_FAIL;
-    CHECK(FAILED(hr), "H12T-2c: Receive(PAGE_NOACCESS) must fail cleanly, got 0x%08lx", (unsigned long)hr);
+    g_seh_caught = 0;
+    g_seh_tid = GetCurrentThreadId();
+    g_seh_code = STATUS_ACCESS_VIOLATION;
+    if (setjmp(g_seh_jmp) == 0 && mip) {
+        mip->lpVtbl->Receive(mip, &bad_ptr_smp);
+    }
+    g_seh_code = 0;
+    CHECK(g_seh_caught == 1, "H12T-2c: Receive(PAGE_NOACCESS) expected AV off-lock, caught=%ld", (long)g_seh_caught);
 
     IMediaSample_t huge_smp = { &g_ms_vtbl, payload, 0x40000000 };
     hr = mip ? mip->lpVtbl->Receive(mip, &huge_smp) : E_FAIL;
@@ -682,15 +688,36 @@ static void test_h12t2_qedit(void)
     hr = mip ? mip->lpVtbl->Receive(mip, &good_smp) : E_FAIL;
     CHECK(hr == S_OK, "H12T-2c: Receive(valid) hr=0x%08lx", (unsigned long)hr);
 
-    /* 2d: GetCurrentBuffer with PAGE_NOACCESS buf and size -> clean E_POINTER off-lock */
-    LONG sz = 64;
-    hr = sg->lpVtbl->GetCurrentBuffer(sg, &sz, (LONG *)g_noaccess_page);
-    CHECK(hr == E_POINTER, "H12T-2d: GetCurrentBuffer(bad buf) expected E_POINTER, got 0x%08lx", (unsigned long)hr);
-
-    hr = sg->lpVtbl->GetCurrentBuffer(sg, (LONG *)g_noaccess_page, NULL);
-    CHECK(hr == E_POINTER, "H12T-2d: GetCurrentBuffer(bad size) expected E_POINTER, got 0x%08lx", (unsigned long)hr);
-
+    /* 2d: GetCurrentBuffer with PAGE_NOACCESS buf/size -> raises AV off-lock without leaking/wedging lock */
     BYTE out_buf[32] = { 0 };
+    LONG sz = 64;
+    g_seh_caught = 0;
+    g_seh_tid = GetCurrentThreadId();
+    g_seh_code = STATUS_ACCESS_VIOLATION;
+    if (setjmp(g_seh_jmp) == 0) {
+        sg->lpVtbl->GetCurrentBuffer(sg, &sz, (LONG *)g_noaccess_page);
+    }
+    g_seh_code = 0;
+    CHECK(g_seh_caught == 1, "H12T-2d: GetCurrentBuffer(bad buf) expected AV off-lock, caught=%ld", (long)g_seh_caught);
+
+    g_seh_caught = 0;
+    g_seh_tid = GetCurrentThreadId();
+    g_seh_code = STATUS_ACCESS_VIOLATION;
+    if (setjmp(g_seh_jmp) == 0) {
+        sg->lpVtbl->GetCurrentBuffer(sg, (LONG *)g_noaccess_page, NULL);
+    }
+    g_seh_code = 0;
+    CHECK(g_seh_caught == 1, "H12T-2d: GetCurrentBuffer(bad size, NULL) expected AV off-lock, caught=%ld", (long)g_seh_caught);
+
+    g_seh_caught = 0;
+    g_seh_tid = GetCurrentThreadId();
+    g_seh_code = STATUS_ACCESS_VIOLATION;
+    if (setjmp(g_seh_jmp) == 0) {
+        sg->lpVtbl->GetCurrentBuffer(sg, (LONG *)g_noaccess_page, (LONG *)out_buf);
+    }
+    g_seh_code = 0;
+    CHECK(g_seh_caught == 1, "H12T-2d: GetCurrentBuffer(bad size, buf) expected AV off-lock, caught=%ld", (long)g_seh_caught);
+
     sz = sizeof(out_buf);
     hr = sg->lpVtbl->GetCurrentBuffer(sg, &sz, (LONG *)out_buf);
     CHECK(hr == S_OK && sz == 16 && memcmp(out_buf, payload, 16) == 0,

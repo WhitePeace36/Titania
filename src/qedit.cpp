@@ -12,6 +12,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/guest_raise.h"
 #include "util/unwind_undo.h"
 #include <new>
 #include <stdlib.h>
@@ -192,7 +193,9 @@ public:
             if (sz) {
                 staged = (BYTE *)malloc(sz);
                 if (!staged) return E_OUTOFMEMORY;
-                if (!tt_peek_copy(staged, p, sz)) { free(staged); return E_POINTER; }
+                tt::UnwindUndo staged_undo(staged, free, false);
+                tt_guest_read(staged, p, sz);
+                staged_undo.end();
             }
             BYTE *old = nullptr;
             {
@@ -489,31 +492,48 @@ HRESULT GrabberImpl::SetBufferSamples(BOOL buffer) { tt::ScopedLock l(g->lock_);
 HRESULT GrabberImpl::GetCurrentBuffer(LONG *size, LONG *buf)
 {
     if (!size) return E_POINTER;
+    if (!buf) {
+        size_t len = 0;
+        {
+            tt::ScopedLock l(g->lock_);
+            if (!g->buffer_) return E_INVALIDARG;
+            if (!g->have_) return VFW_E_WRONG_STATE;
+            len = g->buf_len_;
+        }
+        LONG out_sz = (LONG)len;
+        tt_guest_write(size, &out_sz, sizeof out_sz);
+        return S_OK;
+    }
+    {
+        tt::ScopedLock l(g->lock_);
+        if (!g->buffer_) return E_INVALIDARG;
+        if (!g->have_) return VFW_E_WRONG_STATE;
+    }
     LONG cap = 0;
-    bool cap_ok = buf ? tt_peek_copy(&cap, size, sizeof cap) : true;
+    tt_guest_read(&cap, size, sizeof cap);
     BYTE *copy = nullptr;
     size_t len = 0;
     {
         tt::ScopedLock l(g->lock_);
         if (!g->buffer_) return E_INVALIDARG;
         if (!g->have_) return VFW_E_WRONG_STATE;
-        if (!cap_ok) return E_POINTER;
         len = g->buf_len_;
-        if (buf) {
-            if (cap < (LONG)len) return E_OUTOFMEMORY;
-            if (len) {
-                copy = (BYTE *)malloc(len);
-                if (!copy) return E_OUTOFMEMORY;
-                memcpy(copy, g->buf_, len);
-            }
+        if (cap < (LONG)len) return E_OUTOFMEMORY;
+        if (len) {
+            copy = (BYTE *)malloc(len);
+            if (!copy) return E_OUTOFMEMORY;
+            memcpy(copy, g->buf_, len);
         }
     }
+    if (copy) {
+        tt::UnwindUndo copy_undo(copy, free, false);
+        tt_guest_write(buf, copy, len);
+        copy_undo.end();
+        free(copy);
+    }
     LONG out_sz = (LONG)len;
-    if (!buf) return tt_poke_copy(size, &out_sz, sizeof out_sz) ? S_OK : E_POINTER;
-    bool ok = !len || tt_poke_copy(buf, copy, len);
-    free(copy);
-    if (!ok) return E_POINTER;
-    return tt_poke_copy(size, &out_sz, sizeof out_sz) ? S_OK : E_POINTER;
+    tt_guest_write(size, &out_sz, sizeof out_sz);
+    return S_OK;
 }
 HRESULT GrabberImpl::SetCallback(ISampleGrabberCB_ *cb, LONG which)
 {
