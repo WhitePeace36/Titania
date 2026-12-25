@@ -852,19 +852,35 @@ void *watch(void *)
     }
     return nullptr;
 }
+bool watch_started, lines_started;
 void start_watch(void)
 {
-    static bool started;
-    if (__atomic_exchange_n(&started, true, __ATOMIC_RELAXED)) return;
+    static pthread_mutex_t start_mu = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_once_t sem_once = PTHREAD_ONCE_INIT;
+    pthread_once(&sem_once, [] { sem_init(&written, 0, 0); });
+    tt::ScopedLock l(start_mu);
+    if (__atomic_load_n(&watch_started, __ATOMIC_RELAXED) && __atomic_load_n(&lines_started, __ATOMIC_RELAXED)) return;
     pthread_t t;
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&a, 64 << 10);
-    sem_init(&written, 0, 0);
+    pthread_attr_setstacksize(&a, 128 << 10);
     /* (names of their own: they would have the presenting thread's, and may be among the busiest) */
-    if (!pthread_create(&t, &a, watch, nullptr)) pthread_setname_np(t, "tt-frame-watch");   /* (without it the lines have no CPU times) */
-    if (!pthread_create(&t, &a, write_lines_later, nullptr)) pthread_setname_np(t, "tt-frame-lines");
+    if (!__atomic_load_n(&watch_started, __ATOMIC_RELAXED)) {
+        static bool failed_once;
+        bool sim_fail = testing("fail_start") && !failed_once;
+        if (sim_fail) failed_once = true;
+        if (!sim_fail && !pthread_create(&t, &a, watch, nullptr)) {
+            pthread_setname_np(t, "tt-frame-watch");
+            __atomic_store_n(&watch_started, true, __ATOMIC_RELEASE);
+        }
+    }
+    if (!__atomic_load_n(&lines_started, __ATOMIC_RELAXED)) {
+        if (!pthread_create(&t, &a, write_lines_later, nullptr)) {
+            pthread_setname_np(t, "tt-frame-lines");
+            __atomic_store_n(&lines_started, true, __ATOMIC_RELEASE);
+        }
+    }
     pthread_attr_destroy(&a);
 }
 /* the longest one that ended in [from, to]. Only its part in there counts, and is what *out has: before that it held nobody up */
@@ -1020,8 +1036,9 @@ bool presented(uint64_t key, uint64_t from, uint64_t t, const void *vk)
     { tt::ScopedLock l(mu); known = find(key) != nullptr; }
     HWND hwnd = NULL;
     char caller[96] = "";
-    if (!known) {
+    if (__builtin_expect(!__atomic_load_n(&watch_started, __ATOMIC_ACQUIRE) || !__atomic_load_n(&lines_started, __ATOMIC_ACQUIRE), 0))
         start_watch();
+    if (!known) {
         if (vk) {   /* (both take locks of their own) */
             hwnd = tt_vk_swapchain_window((VkSwapchainKHR)key);
             tt_code_name(vk, caller, sizeof caller);

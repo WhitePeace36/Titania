@@ -1112,20 +1112,37 @@ static void focus_event(tt_window *w, bool focused, bool reset_clip = false)
     if (focused) {
         if (!alive(w)) return;   /* (the event may have waited behind a low-level hook) */
         if (hooked(WH_CBT_) && active_hwnd != w->hwnd) tt_post_thread_call(w->thread, cbt_focus_note, w->hwnd);
+        /* Atomically transition active_hwnd via CAS so `had` is exact: when w is already active
+         * (had == true), never call set_active(w) unconditionally — a concurrent SetActiveWindow
+         * switching away would otherwise be clobbered back to w while skipping focus/messages. */
+        HWND prev_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        bool had = false;
+        for (;;) {
+            if (prev_act == w->hwnd) {
+                __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
+                xproc_fg_clear();
+                had = true;
+                break;
+            }
+            if (set_active_cas(w, prev_act)) {
+                had = false;
+                break;
+            }
+            prev_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        }
         /* a child of the window that already has the focus keeps it (the program set it before the
          * compositor activated the window, or it had it when the window was deactivated) */
         HWND old_f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
         tt_window *f = tt_window_get(old_f);
-        HWND prev_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-        bool had = prev_act == w->hwnd;   /* the program activated it itself, with all messages (bug: each came twice) */
         HWND keep = had ? old_f : f && is_descendant(f, w->hwnd) ? f->hwnd : w->hwnd;
-        if (prev_act && prev_act != w->hwnd) {
-            if (tt_window *pw = tt_window_get(prev_act)) clear_q_active(pw, prev_act);
-        }
-        set_active(w);
         if (!had) {
+            if (prev_act) {
+                if (tt_window *pw = tt_window_get(prev_act)) clear_q_active(pw, prev_act);
+            }
             set_q_active(w, w->hwnd);
             __atomic_store_n(&focus_hwnd, keep, __ATOMIC_SEQ_CST);   /* before the second look at `destroyed` below */
+            if (w->thread) sync_queue_cursor_state((DWORD)w->thread->tid);
+            window_event(EVENT_SYSTEM_FOREGROUND_, w);
         }
         tt_wnf_foreground(true);   /* the session's foreground process (wnf.cpp: GameInput's focus policy) */
         /* a child of another process embedded under it had the focus when it was deactivated: it gets it back */

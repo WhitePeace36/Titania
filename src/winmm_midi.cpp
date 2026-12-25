@@ -319,13 +319,19 @@ DWORD WINAPI render_thread(void *)
         }
     };
     struct { bool valid = false; double first = 0, lag = 0, inserted = 0; } aud;
-    auto dump_track = [&](uint64_t now, uint64_t consumed) {
+    auto dump_track = [&](uint64_t now, uint64_t consumed, bool active) {
         if (dump < 0) return;
         if (!aud.valid) { aud.first = (double)now - (double)consumed * 1e7 / g.rate; aud.lag = aud.inserted = 0; aud.valid = true; return; }
         double raw = ((double)now - aud.first) * g.rate / 1e7 - (double)consumed;   /* wall-clock frames the server did not take */
-        if (raw - aud.inserted > g.rate * 0.25) aud.lag = raw;   /* a stall: at once */
+        bool stall = raw - aud.inserted > g.rate * 0.25;
+        if (stall) aud.lag = raw;   /* a stall: at once */
         else aud.lag += (raw - aud.lag) * 0.05;
-        if (aud.lag - aud.inserted > g.rate / 100) { dump_gap(aud.lag - aud.inserted); aud.inserted = aud.lag; }
+        /* Defer non-stall EMA lag while voices sound so earlier silence jitter never splices zero
+         * frames through the middle of an active hit; flush once voices finish or on a real stall. */
+        if (aud.lag - aud.inserted > g.rate / 100 && (!active || stall)) {
+            dump_gap(aud.lag - aud.inserted);
+            aud.inserted = aud.lag;
+        }
     };
     const bool stats_on = tt_debug || getenv("TITANIA_MIDI_STATS");   /* else no clock is read and nothing counted for the line at the end */
     Stats st;
@@ -469,7 +475,7 @@ DWORD WINAPI render_thread(void *)
         }
         noroom_since = 0; last_discard = t0;
         clk.update(t0, written - pad, rate, fill + rate / 200.0);
-        dump_track(t0, written - pad);
+        dump_track(t0, written - pad, e->active_voices() != 0);
         out = (float *)buf;
         pos = 0; seg = 0; in_block = true;
         bool any = false;

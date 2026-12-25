@@ -12656,3 +12656,10 @@ src/p2_web_script_classes.cpp        ^test_backlog_p1_perf_1440\b
 src/registry.cpp                     ^test_backlog_p1_perf_1440\b
 src/uring.cpp                        ^test_backlog_p1_perf_1440\b
 tests/test_backlog_p1_perf_1440.c    ^test_backlog_p1_perf_1440\b
+# test_fix_t3_act_midi_1440: Tier 3 #5 (user32_events wlfocus CAS), #13 (midi dump_track), #15 (frame_trace start_watch), devenum OOM/restart
+src/user32_events.cpp                ^test_fix_t3_act_midi_1440\b
+src/user32_geom.cpp                  ^test_fix_t3_act_midi_1440\b
+src/winmm_midi.cpp                   ^test_fix_t3_act_midi_1440\b
+src/frame_trace.cpp                  ^test_fix_t3_act_midi_1440\b
+src/devenum.cpp                      ^test_fix_t3_act_midi_1440\b
+tests/test_fix_t3_act_midi_1440.c    ^test_fix_t3_act_midi_1440\b

@@ -534,7 +534,8 @@ void sync_nodes(bool force)
     std::vector<tt_joy_info> pads;
     if (want_pads) {
         pads.resize(16);
-        pads.resize((size_t)std::min(tt_joy_list(pads.data(), 16), 16));
+        int np = tt_joy_list(pads.data(), 16);
+        pads.resize((size_t)(np < 0 ? 0 : np > 16 ? 16 : np));
     }
     /* the disks (as Win32_DiskDrive numbers them) and physical network adapters (as Win32_NetworkAdapter names them) */
     std::vector<std::pair<std::string, HwInfo>> hw_nodes[2];
@@ -2821,7 +2822,8 @@ void destroy_devset(DevSet *s)
 }
 DevSet *new_set(const GUID *cls)
 {
-    DevSet *s = new DevSet{};
+    DevSet *s = new (std::nothrow) DevSet{};
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     s->magic = SET_MAGIC;
     s->has_cls = cls != NULL;
     if (cls) memcpy(&s->cls, cls, sizeof(GUID));
@@ -2844,7 +2846,8 @@ struct SetRef {
     static SetRef create(const GUID *cls)
     {
         SetRef r;
-        DevSet *p = new DevSet{};
+        DevSet *p = new (std::nothrow) DevSet{};
+        if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return r; }
         p->magic = SET_MAGIC;
         p->refs = 2;   /* 1 for `sets`, 1 for this SetRef */
         p->has_cls = cls != NULL;
@@ -2980,6 +2983,7 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
         if (!ref) return INVALID_HANDLE_VALUE;
     } else {
         ref = SetRef::create(g && !(flags & (DIGCF_ALLCLASSES | DIGCF_DEVICEINTERFACE)) ? &gg : NULL);
+        if (!ref) return INVALID_HANDLE_VALUE;
     }
     if (flags & DIGCF_DEVICEINTERFACE) ref->has_ifaces = true;
     if (!(flags & DIGCF_ALLCLASSES)) {
@@ -3080,9 +3084,10 @@ static WINAPI HANDLE tt_SetupDiCreateDeviceInfoListExW(const GUID *g, HWND p, co
     std::string ms;
     if (!safe_probe_opt_wstr(m, ms)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!is_local_machine(ms)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
-    HANDLE h = (HANDLE)new_set(g);
-    if (h != INVALID_HANDLE_VALUE) tt_set_last_error(0);
-    return h;
+    DevSet *ds = new_set(g);
+    if (!ds) return INVALID_HANDLE_VALUE;
+    tt_set_last_error(0);
+    return (HANDLE)ds;
 }
 static WINAPI HANDLE tt_SetupDiCreateDeviceInfoListExA(const GUID *g, HWND p, const char *m, void *r)
 {
@@ -3092,9 +3097,10 @@ static WINAPI HANDLE tt_SetupDiCreateDeviceInfoListExA(const GUID *g, HWND p, co
     std::string ms;
     if (!safe_probe_opt_astr(m, ms)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!is_local_machine(ms)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
-    HANDLE h = (HANDLE)new_set(g);
-    if (h != INVALID_HANDLE_VALUE) tt_set_last_error(0);
-    return h;
+    DevSet *ds = new_set(g);
+    if (!ds) return INVALID_HANDLE_VALUE;
+    tt_set_last_error(0);
+    return (HANDLE)ds;
 }
 static WINAPI HANDLE tt_SetupDiCreateDeviceInfoList(const GUID *g, HWND p) { return tt_SetupDiCreateDeviceInfoListExW(g, p, NULL, NULL); }
 static void invoke_destroy_private_data(HANDLE h, bool has_cls, const GUID &cls);
@@ -7917,22 +7923,47 @@ unsigned uevents(int &fd)   /* closes fd (-1) when it is of no more use */
     return (r & 3 ? EV_BLOCK : 0u) | (r & 12 ? EV_INPUT : 0u);
 }
 
+struct WatcherState { int in = -1, mount_fd = -1, nl_fd = -1; };
+void watcher_cleanup(void *p)
+{
+    auto *ws = static_cast<WatcherState *>(p);
+    /* no more change events: back to sync_nodes' TTL, and rescan on the next call */
+    __atomic_store_n(&watcher_active, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
+    if (ws) {
+        if (ws->nl_fd >= 0) close(ws->nl_fd);
+        if (ws->mount_fd >= 0) close(ws->mount_fd);
+        if (ws->in >= 0) close(ws->in);
+        delete ws;
+    }
+    __atomic_store_n(&watcher_tid, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
+}
+
 WINAPI DWORD watcher(void *)
 {
     __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
-    int in = watch_nodes();
-    int mount_fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
-    if (mount_fd >= 0) {
+    auto *ws = new (std::nothrow) WatcherState{};
+    if (!ws) {
+        __atomic_store_n(&watcher_tid, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
+        return 0;
+    }
+    tt::UnwindUndo watch_unwind(nullptr, watcher_cleanup, true);
+    watch_unwind.held(ws);
+    ws->in = watch_nodes();
+    ws->mount_fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+    if (ws->mount_fd >= 0) {
         /* Initial drain clears Linux's mountinfo POLLPRI edge before the first poll(). */
-        std::string init_mounts = read_fd_all(mount_fd);
+        std::string init_mounts = read_fd_all(ws->mount_fd);
         rescan_mounts_text(init_mounts, true, false);
     }
-    int nl_fd = tt_uevent_open();
+    ws->nl_fd = tt_uevent_open();
     rescan_and_notify();   /* anything that changed between the registration and the watch */
     int kfd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
     for (;;) {
         /* (poll leaves out a descriptor of -1) */
-        struct pollfd w[4] = { { in, POLLIN, 0 }, { kfd, POLLIN, 0 }, { mount_fd, POLLPRI | POLLERR, 0 }, { nl_fd, POLLIN, 0 } };
+        struct pollfd w[4] = { { ws->in, POLLIN, 0 }, { kfd, POLLIN, 0 }, { ws->mount_fd, POLLPRI | POLLERR, 0 }, { ws->nl_fd, POLLIN, 0 } };
         if (poll(w, 4, -1) < 0) { if (errno == EINTR) continue; break; }
         bool pads = false, mounts = false;
         if (w[1].revents & POLLIN) {   /* tt_devenum_kick */
@@ -7940,34 +7971,30 @@ WINAPI DWORD watcher(void *)
             pads = __atomic_exchange_n(&pads_kick, false, __ATOMIC_ACQ_REL);
             if (!pads) rescan_and_notify();   /* monitors changed */
         }
-        if (w[2].revents & POLLNVAL) mount_fd = -1;
+        if (w[2].revents & POLLNVAL) ws->mount_fd = -1;
         else if (w[2].revents & (POLLPRI | POLLERR)) mounts = true;
-        if (w[3].revents & POLLNVAL) nl_fd = -1;
-        unsigned got = w[0].revents & POLLIN ? node_events(in) : 0;
-        if (nl_fd >= 0 && (w[3].revents & (POLLIN | POLLERR | POLLHUP))) got |= uevents(nl_fd) & (in < 0 ? ~0u : (unsigned)EV_BLOCK);
+        if (w[3].revents & POLLNVAL) ws->nl_fd = -1;
+        unsigned got = w[0].revents & POLLIN ? node_events(ws->in) : 0;
+        if (ws->nl_fd >= 0 && (w[3].revents & (POLLIN | POLLERR | POLLHUP))) got |= uevents(ws->nl_fd) & (ws->in < 0 ? ~0u : (unsigned)EV_BLOCK);
         if ((got & EV_INPUT) || pads) {
             __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
             /* udev sets permissions right after the node appears: let it, and gather the burst until 50 ms are quiet, for 500 ms at most
              * (bug: until the fourth wake-up; one plug makes a dozen, and gave several DBT_DEVNODES_CHANGED) */
             const uint64_t end = sync_now_ms() + 500;
-            for (uint64_t now; (now = sync_now_ms()) < end && tt_poll_fd_eintr(in >= 0 ? in : nl_fd, POLLIN, (int)std::min<uint64_t>(50, end - now)) > 0; )
-                got |= in >= 0 ? node_events(in) : uevents(nl_fd);
-            if (in < 0) in = watch_nodes();   /* an instance may be free again */
+            for (uint64_t now; (now = sync_now_ms()) < end && tt_poll_fd_eintr(ws->in >= 0 ? ws->in : ws->nl_fd, POLLIN, (int)std::min<uint64_t>(50, end - now)) > 0; )
+                got |= ws->in >= 0 ? node_events(ws->in) : uevents(ws->nl_fd);
+            if (ws->in < 0) ws->in = watch_nodes();   /* an instance may be free again */
             rescan_and_notify(got & EV_INPUT);
         }
-        if ((mounts || (got & EV_BLOCK)) && mount_fd >= 0) {
+        if ((mounts || (got & EV_BLOCK)) && ws->mount_fd >= 0) {
             bool ok = false;
-            std::string cur = read_fd_all(mount_fd, &ok);
-            if (!ok) { close(mount_fd); mount_fd = -1; }
+            std::string cur = read_fd_all(ws->mount_fd, &ok);
+            if (!ok) { close(ws->mount_fd); ws->mount_fd = -1; }
             else rescan_mounts_text(cur, true, false);
         }
     }
-    /* no more change events: back to sync_nodes' TTL, and rescan on the next call */
-    __atomic_store_n(&watcher_active, 0, __ATOMIC_RELEASE);
-    __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
-    if (nl_fd >= 0) close(nl_fd);
-    if (mount_fd >= 0) close(mount_fd);
-    if (in >= 0) close(in);
+    watch_unwind.end();
+    watcher_cleanup(ws);
     return 0;
 }
 /* (called without notif_lock) */

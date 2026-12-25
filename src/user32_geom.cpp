@@ -1368,7 +1368,14 @@ retry:
     }
     HWND prev = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     if (prev == nh) {
-        if (nw) set_thread_active(nw, nh);
+        if (nw) {
+            set_thread_active(nw, nh);
+            if (!nw->minimized && !nw->message_only) {
+                HWND cf = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+                if (cf && !focus_within(nh))
+                    __atomic_compare_exchange_n(&focus_hwnd, &cf, nh, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            }
+        }
         return;
     }
     tt_window *pw = prev ? tt_window_get(prev) : nullptr;
@@ -1419,8 +1426,14 @@ retry:
             if (pw && !pw->destroyed)
                 send_notify(prev, WM_ACTIVATE, pw->minimized ? 0x10000 : 0 /* WA_INACTIVE */, same_thread ? (LPARAM)nh : 0);
         }
-        /* If a re-entrant activation inside WM_NCACTIVATE/WM_ACTIVATE already changed foreground, stop here. */
-        if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != prev) return;
+        /* If a re-entrant activation inside WM_NCACTIVATE/WM_ACTIVATE already changed foreground, stop here
+         * (unless a concurrent compositor focus_event already moved active_hwnd to nh — retry into prev == nh
+         * so thread-local active_hwnd and focus_hwnd are not left stranded on prev). */
+        HWND after_deact = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        if (after_deact != prev) {
+            if (nh && after_deact == nh && ++cas_retry < 8) goto retry;
+            return;
+        }
     }
 
     if (nh) {
@@ -1435,7 +1448,8 @@ retry:
     /* Atomically commit active_hwnd from prev -> nh so an async cross-thread activation cannot
      * clobber a concurrent synchronous foreground change without deactivating it. */
     if (!set_active_cas(nw, prev)) {
-        if (!from_async && (!had_prev || async_deact_prev) && ++cas_retry < 8) goto retry;
+        if (((!from_async && (!had_prev || async_deact_prev)) ||
+             (nh && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == nh)) && ++cas_retry < 8) goto retry;
         return;
     }
     if (nw) tt_wnf_foreground_update(nh);
