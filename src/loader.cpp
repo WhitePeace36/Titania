@@ -3139,14 +3139,13 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dll_len <= sizeof dll_str) {
             memcpy(dll_str, dll_stem, l);
             if (has_ext) dll_str[l] = 0; else memcpy(dll_str + l, ".dll", 5);
-            static const char *const as_windows[] = {   /* "KERNEL32.dll"; recorded, so not for comctl32 v6 */
+            static const char *const as_windows[] = {   /* "KERNEL32.dll"; recorded on Win11 26100 (incl. comctl32 v5 & v6) */
 #define TT_EAT_DIR_NAME
 #include "eat_shared_names.inc"
 #undef TT_EAT_DIR_NAME
             };
-            if (dll_stem == lname)
-                for (const char *w : as_windows)
-                    if (tt_ascii_ieq(w, dll_str)) memcpy(dll_str, w, dll_len);
+            for (const char *w : as_windows)
+                if (tt_ascii_ieq(w, dll_str)) { memcpy(dll_str, w, dll_len); break; }
             if (dir) memcpy(dir + so, dll_str, dll_len);
             if (disk_sum) pe_sum_at(sum, at + so, dll_str, dll_len);
         }
@@ -3652,8 +3651,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
          *  +20 (8B): K32_BODY_BTIT_OFF (PrologSize=4: UWOP_ALLOC_SMALL 0x28 @4 -> unwinds to NT_BODY_ENTRY_OFF)
          *  +28 (12B): NT_BODY_KUED_OFF (Windows': UWOP_ALLOC_LARGE 0x590, UWOP_PUSH_MACHFRAME -> the faulting Rip/Rsp
          *             from the kernel's MACHINE_FRAME, seh.cpp fault_frame)
-         *  +40 (12B): NT_BODY_KUAD_OFF (Windows': UWOP_ALLOC_LARGE 0x4d0, UWOP_PUSH_MACHFRAME -> the MACHINE_FRAME behind
-         *             the APC's CONTEXT, instrcb.cpp tt_instr_kiuser_call)
+         *  +40 (12B): NT_BODY_KUAD_OFF (Win11 26100: UWOP_ALLOC_LARGE 0x530, UWOP_PUSH_MACHFRAME -> the MACHINE_FRAME behind
+         *             CONTEXT + CONTEXT_EX + KCONTINUE_ARGUMENT + APC_CALLBACK_DATA, instrcb.cpp tt_instr_apc_setup)
          *  +52 (8B): KiUserCallbackDispatcher (Windows': UWOP_ALLOC_SMALL 0x28, UWOP_PUSH_MACHFRAME)
          *  +60 (40B): NT_BODY_VEH_OFF (PrologSize=12: FrameRegister=RBP, UWOP_SET_FPREG + 8x UWOP_SAVE_NONVOL
          *             restoring RBX/RSI/RDI/R12-R15/RBP from fault_frame.ctx at frame + 8)
@@ -3666,7 +3665,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             0x01, 0x04, 0x01, 0x00, 0x04, 0x82, 0x00, 0x00,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00,
             0x01, 0x00, 0x03, 0x00, 0x00, 0x01, 0x590 / 8, 0x00, 0x00, 0x0A, 0x00, 0x00,
-            0x01, 0x00, 0x03, 0x00, 0x00, 0x01, 0x4d0 / 8, 0x00, 0x00, 0x0A, 0x00, 0x00,
+            0x01, 0x00, 0x03, 0x00, 0x00, 0x01, 0x530 / 8, 0x00, 0x00, 0x0A, 0x00, 0x00,
             0x01, 0x00, 0x02, 0x00, 0x00, 0x42, 0x00, 0x0A,
             0x01, 0x0C, 0x11, 0x05,
             0x08, 0x03,
@@ -10692,7 +10691,7 @@ void tt_loader_mark_shutdown(void)
     __atomic_store_n(&ldr_data->ShutdownInProgress, (BOOLEAN)1, __ATOMIC_RELEASE);
 #if !TT_64
     if (ldr_global_mem *g = __atomic_load_n(&g_ldr_globals, __ATOMIC_ACQUIRE)) {
-        __atomic_store_n(&g->ldr64.ShutdownThreadId, (uint64_t)tid, __ATOMIC_RELEASE);
+        __atomic_store_n(&g->ldr64.ShutdownThreadId, (uint64_t)tt_win_id(tid), __ATOMIC_RELEASE);
         __atomic_store_n(&g->ldr64.ShutdownInProgress, (BOOLEAN)1, __ATOMIC_RELEASE);
     }
 #endif

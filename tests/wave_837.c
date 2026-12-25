@@ -89,10 +89,12 @@ static void test_backing_files(void)
     check_backing_file("atiadlxx.dll", L"\\system32\\atiadlxx.dll");
     check_backing_file("wbemprox.dll", L"\\system32\\wbem\\wbemprox.dll");
 #else
-    check_backing_file("xinput1_3.dll", L"\\SysWOW64\\xinput1_3.dll");
-    check_backing_file("winevulkan.dll", L"\\SysWOW64\\winevulkan.dll");
-    check_backing_file("atiadlxy.dll", L"\\SysWOW64\\atiadlxy.dll");
-    check_backing_file("wbemprox.dll", L"\\SysWOW64\\wbem\\wbemprox.dll");
+    /* Win11 26100 WoW64 GetModuleFileNameW reports \system32\ (run17/p16_sweep209:141-155, table.tsv wave_837.c:52);
+     * CreateFileW/NtCreateFile still open the redirected SysWOW64 i386 PE image (verified by IMAGE_FILE_MACHINE_I386). */
+    check_backing_file("xinput1_3.dll", L"\\system32\\xinput1_3.dll");
+    check_backing_file("winevulkan.dll", L"\\system32\\winevulkan.dll");
+    check_backing_file("atiadlxy.dll", L"\\system32\\atiadlxy.dll");
+    check_backing_file("wbemprox.dll", L"\\system32\\wbem\\wbemprox.dll");
 #endif
     /* failure: a DLL that does not exist stays missing and gets no file */
     SetLastError(0);

@@ -174,11 +174,8 @@ int main(void)
 
     WCHAR path_v5[MAX_PATH] = { 0 };
     CHECK(GetModuleFileNameW(h_v5, path_v5, MAX_PATH) > 0);
-#ifdef __x86_64__
+    /* Win11 26100 reports \system32\comctl32.dll on both x64 and WoW64 x86 (run17/p16_sweep209:141-155, table.tsv:180). */
     CHECK(wcs_contains_ci(path_v5, L"\\system32\\comctl32.dll"));
-#else
-    CHECK(wcs_contains_ci(path_v5, L"\\syswow64\\comctl32.dll"));
-#endif
 
     /* 3. Distinct DllGetVersion (5.82 vs 6.10 independent of active ActCtx) */
     dgv_t dgv_v5 = (dgv_t)GetProcAddress(h_v5, "DllGetVersion");
@@ -203,12 +200,12 @@ int main(void)
     CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                              (LPCSTR)dgv_v6, &hm_from) && hm_from == h_v6);
 
-    /* 4. Exact Win11 v5 vs v6 export sets & strictly ASCII-sorted PE EATs */
+    /* 4. Exact Win11 v5 vs v6 export sets & strictly ASCII-sorted PE EATs (Win11 26100 table.tsv:209,211: "COMCTL32.dll") */
     const char *eat_dll_v5 = NULL, *eat_dll_v6 = NULL;
     CHECK(pe_eat_has_name(h_v5, "DllGetVersion", &eat_dll_v5) == 1);
-    CHECK(eat_dll_v5 && !strcmp(eat_dll_v5, "comctl32.dll"));
+    CHECK(eat_dll_v5 && !strcmp(eat_dll_v5, "COMCTL32.dll"));
     CHECK(pe_eat_has_name(h_v6, "DllGetVersion", &eat_dll_v6) == 1);
-    CHECK(eat_dll_v6 && !strcmp(eat_dll_v6, "comctl32.dll"));
+    CHECK(eat_dll_v6 && !strcmp(eat_dll_v6, "COMCTL32.dll"));
     CHECK(pe_eat_names_strictly_sorted(h_v5));
     CHECK(pe_eat_names_strictly_sorted(h_v6));
 

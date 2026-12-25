@@ -1,6 +1,6 @@
 /* Wave 834 regression test (game-log parity): x64 KiUserExceptionDispatcher's MACHINE_FRAME at rsp + 0x590 and its
  * UNWIND_INFO (UWOP_ALLOC_LARGE 0x590 + UWOP_PUSH_MACHFRAME: RtlVirtualUnwind through it reaches the faulting
- * Rip/Rsp), KiUserApcDispatcher's MACHINE_FRAME behind the CONTEXT and its UNWIND_INFO (ALLOC_LARGE 0x4d0 +
+ * Rip/Rsp), KiUserApcDispatcher's MACHINE_FRAME at +0x530 and its UNWIND_INFO (ALLOC_LARGE 0x530 +
  * PUSH_MACHFRAME), and (mode "offstack", run with TITANIA_DEBUG=1) NtTerminateProcess called on a stack outside the
  * TEB's bounds: the exit trace scans 4 KiB of it. */
 #define WIN32_LEAN_AND_MEAN
@@ -87,26 +87,28 @@ static void WINAPI apc_fn(ULONG_PTR arg, ULONG_PTR a2, ULONG_PTR a3, CONTEXT *ct
      * through kernelbase's wrapper first): there the MACHINE_FRAME follows it */
     if (arg != 0x834 || !ctx || ctx->P4Home != (DWORD64)(ULONG_PTR)apc_fn) { apc_ok = 2; return; }
     struct machine_frame mf;
-    memcpy(&mf, ctx + 1, sizeof mf);
+    /* Win11 26100 KiUserApcDispatcher layout: CONTEXT (0x4D0) + CONTEXT_EX (0x20) + KCONTINUE_ARGUMENT (0x20) +
+     * APC_CALLBACK_DATA (0x20) = 0x530 before MACHINE_FRAME (matches test_wave_ai_ntdll_exc64_1439.c:202). */
+    memcpy(&mf, (const char *)ctx + 0x530, sizeof mf);
     apc_ok = mf.rip == ctx->Rip && mf.rsp == ctx->Rsp && mf.cs == ctx->SegCs && mf.ss == ctx->SegSs &&
              (DWORD)mf.eflags == ctx->EFlags;
 }
 
 static void test_kuad_machine_frame(void)
 {
-    /* its function entry: ALLOC_LARGE 0x4d0 (the CONTEXT) then PUSH_MACHFRAME; a walk from its entry (rsp = the
-     * CONTEXT) comes out at the MACHINE_FRAME's Rip/Rsp */
+    /* its function entry: ALLOC_LARGE 0x530 (Win11 26100 APC frame) then PUSH_MACHFRAME; a walk from its entry
+     * (rsp = the CONTEXT) comes out at the MACHINE_FRAME's Rip/Rsp */
     BYTE *kuad = (BYTE *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "KiUserApcDispatcher");
     DWORD64 base = 0;
     RUNTIME_FUNCTION *rf = kuad ? RtlLookupFunctionEntry((DWORD64)(ULONG_PTR)kuad, &base, NULL) : NULL;
     CHECK(rf != NULL);
     if (rf) {
         const BYTE *ui = (const BYTE *)(ULONG_PTR)(base + rf->UnwindData);
-        CHECK(ui[0] == 0x01 && ui[2] == 3 && ui[5] == 0x01 && ui[6] == 0x4d0 / 8 && ui[7] == 0 && ui[9] == 0x0A);
-        static BYTE buf[0x500 + 16];
+        CHECK(ui[0] == 0x01 && ui[2] == 3 && ui[5] == 0x01 && ui[6] == 0x530 / 8 && ui[7] == 0 && ui[9] == 0x0A);
+        static BYTE buf[0x560 + 16];
         BYTE *f = (BYTE *)(((ULONG_PTR)buf + 15) & ~(ULONG_PTR)15);
         struct machine_frame mf = { 0xabcdef0123ull, 0x33, 0x202, (ULONG64)(ULONG_PTR)(f + 0x2000), 0x2b };
-        memcpy(f + 0x4d0, &mf, sizeof mf);
+        memcpy(f + 0x530, &mf, sizeof mf);
         CONTEXT c;
         memset(&c, 0, sizeof c);
         c.ContextFlags = CONTEXT_FULL;
