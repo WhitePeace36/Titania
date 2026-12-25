@@ -5789,14 +5789,15 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
             }
             {
                 tt::AppCall app;
-                hr = use_uri ? proto_ex->StartEx(use_uri, &sink_to_, &bi_to_, 0, dwReserved)
-                             : sp_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, 0, dwReserved);
+                DWORD inner_pi = grfPI & PI_FORCE_ASYNC_;
+                hr = use_uri ? proto_ex->StartEx(use_uri, &sink_to_, &bi_to_, inner_pi, dwReserved)
+                             : sp_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, inner_pi, dwReserved);
             }
             if (created_uri) created_uri->Release();
             { tt::AppCall app; proto_ex->Release(); }
         } else {
             if (proto_ex && com_vtbl_ok(proto_ex, 3)) { tt::AppCall app; proto_ex->Release(); }
-            { tt::AppCall app; hr = sp_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, 0, dwReserved); }
+            { tt::AppCall app; hr = sp_proto->Start((const WCHAR *)u.c_str(), &sink_to_, &bi_to_, grfPI & PI_FORCE_ASYNC_, dwReserved); }
         }
 
         if (FAILED(hr) && hr != (HRESULT)0x8000000Au /* E_PENDING */) {
@@ -7008,7 +7009,8 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         }
         if (code == 13 /* BINDSTATUS_MIMETYPEAVAILABLE */) {
             if (!text.empty()) mime_ = text;
-            return; /* Win11: unverified MIME deferred until ReportData after Read */
+            if (direct_bind_) return; /* Win11: DIRECTBIND suppresses MIMETYPEAVAILABLE */
+            mime_sent_ = true;
         }
         if (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) {
             if (!text.empty()) mime_ = text;

@@ -346,9 +346,10 @@ static void test_secur32_schannel(void)
         ULONG qop = 0;
         CHECK(pDCtx(&bad) == (LONG)0x80090301, "DeleteSecurityContext(bad)");
         CHECK(pQCtx(&bad, 0, buf) == (LONG)0x80090301, "QueryContextAttributesW(bad)");
-        CHECK(pEnc(&bad, 0, NULL, 0) == (LONG)0x80090308 /* SEC_E_INVALID_TOKEN */, "EncryptMessage(NULL desc)");
+        /* Win11 26100 (run16/p8_sweep174 L221-222): handle validated before NULL SecBufferDesc -> SEC_E_INVALID_HANDLE */
+        CHECK(pEnc(&bad, 0, NULL, 0) == (LONG)0x80090301 /* SEC_E_INVALID_HANDLE */, "EncryptMessage(NULL desc)");
         CHECK(pEnc(&bad, 0, &empty_desc, 0) == (LONG)0x80090301, "EncryptMessage(bad handle)");
-        CHECK(pDec(&bad, NULL, 0, &qop) == (LONG)0x80090308 /* SEC_E_INVALID_TOKEN */, "DecryptMessage(NULL desc)");
+        CHECK(pDec(&bad, NULL, 0, &qop) == (LONG)0x80090301 /* SEC_E_INVALID_HANDLE */, "DecryptMessage(NULL desc)");
         CHECK(pDec(&bad, &empty_desc, 0, &qop) == (LONG)0x80090301, "DecryptMessage(bad handle)");
         CHECK(pAct(&bad, &empty_desc) == (LONG)0x80090301, "ApplyControlToken(bad)");
     }

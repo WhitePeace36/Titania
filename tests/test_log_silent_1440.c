@@ -5,6 +5,7 @@
 #define COBJMACROS
 #define SECURITY_WIN32
 #include <windows.h>
+#include <wincrypt.h>
 #include <security.h>
 #include <schannel.h>
 #include <xaudio2.h>
@@ -49,27 +50,86 @@ static void load_broken(BOOL machine)
 
 static void decrypt_garbage(void)
 {
-    SCHANNEL_CRED cred = { .dwVersion = SCHANNEL_CRED_VERSION, .dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS };
-    CredHandle c;
-    CtxtHandle ctx;
+    /* Win11 26100 (run16/p8_sweep174 L66/L68): DecryptMessage on an unfinished TLS context returns
+     * SEC_E_INVALID_HANDLE without attempting decryption; complete an in-memory TLS 1.2 handshake
+     * so DecryptMessage exercises OpenSSL SSL_read / trace_ssl_error on bad ciphertext records. */
+    BYTE name[256];
+    DWORD nlen = sizeof name;
+    WCHAR cont[64];
+    HCRYPTPROV prov = 0;
+    HCRYPTKEY key = 0;
+    swprintf(cont, 64, L"tt_logsilent_%lu", (unsigned long)GetCurrentProcessId());
+    CHECK(CertStrToNameW(X509_ASN_ENCODING, L"CN=t1440.local", CERT_X500_NAME_STR, NULL, name, &nlen, NULL), "CertStrToNameW");
+    CryptAcquireContextW(&prov, cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET);
+    CHECK(CryptAcquireContextW(&prov, cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET), "CryptAcquireContextW");
+    CHECK(CryptGenKey(prov, AT_KEYEXCHANGE, (2048u << 16) | CRYPT_EXPORTABLE, &key), "CryptGenKey");
+    if (key) CryptDestroyKey(key);
+    CERT_NAME_BLOB subj = { nlen, name };
+    CRYPT_KEY_PROV_INFO kpi;
+    memset(&kpi, 0, sizeof kpi);
+    kpi.pwszContainerName = cont;
+    kpi.pwszProvName = (WCHAR *)MS_ENH_RSA_AES_PROV_W;
+    kpi.dwProvType = PROV_RSA_AES;
+    kpi.dwKeySpec = AT_KEYEXCHANGE;
+    PCCERT_CONTEXT cert = CertCreateSelfSignCertificate(prov, &subj, 0, &kpi, NULL, NULL, NULL, NULL);
+    if (prov) CryptReleaseContext(prov, 0);
+    CHECK(cert != NULL, "CertCreateSelfSignCertificate");
+    if (!cert) return;
+
+    SCHANNEL_CRED ccred = { .dwVersion = SCHANNEL_CRED_VERSION, .grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT,
+                            .dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS };
+    SCHANNEL_CRED scred = { .dwVersion = SCHANNEL_CRED_VERSION, .cCreds = 1, .paCred = &cert,
+                            .grbitEnabledProtocols = SP_PROT_TLS1_2_SERVER };
+    CredHandle cc, sc;
+    CtxtHandle cctx, sctx;
     TimeStamp ttl;
-    ULONG attr;
-    static BYTE hello[16384];
-    SECURITY_STATUS st = AcquireCredentialsHandleW(NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &cred, NULL, NULL, &c, &ttl);
-    CHECK(st == SEC_E_OK, "AcquireCredentialsHandle %#lx", (unsigned long)st);
-    SecBuffer o = { sizeof hello, SECBUFFER_TOKEN, hello };
-    SecBufferDesc od = { SECBUFFER_VERSION, 1, &o };
-    st = InitializeSecurityContextW(&c, NULL, (WCHAR *)L"t1440.local", ISC_REQ_STREAM | ISC_REQ_CONFIDENTIALITY, 0, 0, NULL, 0, &ctx, &od, &attr, &ttl);
-    CHECK(st == SEC_I_CONTINUE_NEEDED, "InitializeSecurityContext %#lx", (unsigned long)st);
+    ULONG attr = 0;
+    SECURITY_STATUS st = AcquireCredentialsHandleW(NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &ccred, NULL, NULL, &cc, &ttl);
+    CHECK(st == SEC_E_OK, "AcquireCredentialsHandle client %#lx", (unsigned long)st);
+    st = AcquireCredentialsHandleW(NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_INBOUND, NULL, &scred, NULL, NULL, &sc, &ttl);
+    CHECK(st == SEC_E_OK, "AcquireCredentialsHandle server %#lx", (unsigned long)st);
+
+    static BYTE a[16384], b[16384];
+    ULONG al = 0, bl = 0;
+    BOOL hc = FALSE, hs = FALSE;
+    SECURITY_STATUS cs = SEC_I_CONTINUE_NEEDED, ss = SEC_I_CONTINUE_NEEDED;
+    for (int step = 0; step < 12 && (cs == SEC_I_CONTINUE_NEEDED || ss == SEC_I_CONTINUE_NEEDED); step++) {
+        if (cs == SEC_I_CONTINUE_NEEDED) {
+            SecBuffer in[2] = { { bl, SECBUFFER_TOKEN, b }, { 0, SECBUFFER_EMPTY, NULL } };
+            SecBuffer out = { sizeof a, SECBUFFER_TOKEN, a };
+            SecBufferDesc di = { SECBUFFER_VERSION, 2, in }, dn = { SECBUFFER_VERSION, 1, &out };
+            cs = InitializeSecurityContextW(&cc, hc ? &cctx : NULL, (WCHAR *)L"t1440.local",
+                                            ISC_REQ_STREAM | ISC_REQ_CONFIDENTIALITY | ISC_REQ_MANUAL_CRED_VALIDATION,
+                                            0, SECURITY_NATIVE_DREP, hc ? &di : NULL, 0, &cctx, &dn, &attr, &ttl);
+            if (FAILED(cs)) break;
+            hc = TRUE;
+            al = out.cbBuffer;
+        }
+        if (ss == SEC_I_CONTINUE_NEEDED) {
+            SecBuffer in[2] = { { al, SECBUFFER_TOKEN, a }, { 0, SECBUFFER_EMPTY, NULL } };
+            SecBuffer out = { sizeof b, SECBUFFER_TOKEN, b };
+            SecBufferDesc di = { SECBUFFER_VERSION, 2, in }, dn = { SECBUFFER_VERSION, 1, &out };
+            ss = AcceptSecurityContext(&sc, hs ? &sctx : NULL, &di, ASC_REQ_STREAM, SECURITY_NATIVE_DREP,
+                                       &sctx, &dn, &attr, &ttl);
+            if (FAILED(ss)) break;
+            hs = TRUE;
+            bl = out.cbBuffer;
+        }
+    }
+    CHECK(cs == SEC_E_OK && ss == SEC_E_OK, "TLS handshake cs=%#lx ss=%#lx", (unsigned long)cs, (unsigned long)ss);
     for (int i = 0; i < 3; i++) {
         BYTE rec[5 + 32] = { 23 /* application data */, 3, 3, 0, 32 };
-        SecBuffer b[4] = { { sizeof rec, SECBUFFER_DATA, rec }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL } };
-        SecBufferDesc d = { SECBUFFER_VERSION, 4, b };
-        st = DecryptMessage(&ctx, &d, 0, NULL);
-        CHECK(FAILED(st), "DecryptMessage %#lx", (unsigned long)st);
+        SecBuffer buf[4] = { { sizeof rec, SECBUFFER_DATA, rec }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL } };
+        SecBufferDesc d = { SECBUFFER_VERSION, 4, buf };
+        st = DecryptMessage(&cctx, &d, 0, NULL);
+        CHECK(st == SEC_E_DECRYPT_FAILURE, "DecryptMessage %#lx", (unsigned long)st);
     }
-    DeleteSecurityContext(&ctx);
-    FreeCredentialsHandle(&c);
+    if (hc) DeleteSecurityContext(&cctx);
+    if (hs) DeleteSecurityContext(&sctx);
+    FreeCredentialsHandle(&cc);
+    FreeCredentialsHandle(&sc);
+    CertFreeCertificateContext(cert);
+    CryptAcquireContextW(&prov, cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET);
 }
 
 static void unknown_sound(void)

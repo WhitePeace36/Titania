@@ -94,8 +94,10 @@ constexpr ULONG BINDSTATUS_ACCEPTRANGES_m           = 33;
 constexpr ULONG BINDSTRING_ACCEPT_MIMES_m           = 2;
 constexpr ULONG BINDSTRING_USER_AGENT_m             = 10;
 constexpr ULONG BINDSTRING_POST_COOKIE_m            = 12;
+constexpr DWORD BINDF_ASYNCHRONOUS_m                = 0x00000001u;
 constexpr DWORD BINDF_NEEDFILE_m                    = 0x00000040u;
 constexpr DWORD BINDF_FROMURLMON_m                  = 0x00100000u;
+constexpr DWORD PI_FORCE_ASYNC_m                    = 0x00000004u;
 constexpr DWORD BINDINFO_OPTIONS_DISABLEAUTOREDIRECTS_m = 0x40000000u;
 constexpr DWORD BSCF_FIRSTDATANOTIFICATION_m        = 0x01;
 constexpr DWORD BSCF_INTERMEDIATEDATANOTIFICATION_m = 0x02;
@@ -5602,6 +5604,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     bool http_more_pending_ = false;
     bool http_error_ = false;
     bool http_is_empty_ = false;
+    bool http_sync_ = false;
     HRESULT http_err_hr_ = S_OK;
     DWORD http_err_win32_ = 0;
 
@@ -5886,7 +5889,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     static DWORD WINAPI http_worker_entry(void *param)
     {
         auto *self = static_cast<ProtocolObj *>(param);
-        self->http_worker_main();
+        self->http_worker_main(false);
         self->Release();
         return 0;
     }
@@ -5939,7 +5942,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         http_cleanup_cache_file();
     }
 
-    void http_worker_main()
+    void http_worker_main(bool sync_mode)
     {
         auto iopen   = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
         auto iconn   = lookup_api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, WORD, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetConnectW");
@@ -5980,13 +5983,14 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             http_err_win32_ = w32;
             http_redirect_url_ = redir;
             http_eof_ = true;
+            bool use_switch = !sync_mode && (bindf & BINDF_FROMURLMON_m);
             bool ab = aborted_;
             bool rep = http_result_reported_;
-            if (!ab && !rep && !(bindf & BINDF_FROMURLMON_m)) http_result_reported_ = true;
+            if (!ab && !rep && !use_switch) http_result_reported_ = true;
             pthread_cond_broadcast(&cv_);
             pthread_mutex_unlock(&mu_);
             if (ab || !sink) return;
-            if (bindf & BINDF_FROMURLMON_m) {
+            if (use_switch) {
                 PROTOCOLDATA_m pd{};
                 pd.dwState = HSTATE_ERROR;
                 { tt::AppCall ac; sink->Switch(&pd); }
@@ -6031,7 +6035,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
         /* If POST with TYMED_ISTREAM, drive Stream::Read via Switch/Continue and wait for async completion */
         if (has_post_stream && !is_aborted()) {
-            if (sink && (bindf & BINDF_FROMURLMON_m)) {
+            if (!sync_mode && sink && (bindf & BINDF_FROMURLMON_m)) {
                 PROTOCOLDATA_m pd{};
                 pd.dwState = HSTATE_SEND_STREAM;
                 { tt::AppCall ac; sink->Switch(&pd); }
@@ -6185,18 +6189,21 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             WCHAR ar_buf[64] = {}; DWORD ar_sz = sizeof(ar_buf); idx = 0;
             bool has_ar = hqinfo(hReq, 42 /* ACCEPT_RANGES */, ar_buf, &ar_sz, &idx) != FALSE;
 
-            /* Read first chunk (up to 2048 bytes so large bodies stream across Read calls) */
+            /* Read first chunk (up to 2048 bytes async so large bodies stream; full body up to 64 MiB when sync) */
             std::vector<uint8_t> first_chunk;
             bool eof_now = false;
-            while (first_chunk.size() < 2048 && !is_aborted()) {
-                uint8_t tmp[2048];
-                DWORD want = (DWORD)(2048 - first_chunk.size());
+            size_t chunk_cap = sync_mode ? (64u * 1024u * 1024u) : 2048u;
+            while (first_chunk.size() < chunk_cap && !is_aborted()) {
+                uint8_t tmp[4096];
+                size_t rem = chunk_cap - first_chunk.size();
+                DWORD want = (DWORD)(rem < sizeof(tmp) ? rem : sizeof(tmp));
                 DWORD got = 0;
                 if (!iread(hReq, tmp, want, &got)) { eof_now = true; break; }
                 if (got == 0) { eof_now = true; break; }
                 first_chunk.insert(first_chunk.end(), tmp, tmp + got);
                 if (clen > 0 && first_chunk.size() >= clen) { eof_now = true; break; }
             }
+            if (sync_mode) eof_now = true;
             if (is_aborted()) { active_hh->drop(); return; }
 
             /* Create temp cache file when BINDF_NEEDFILE is requested; keep open to append streamed chunks */
@@ -6259,12 +6266,25 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             if (sink && !is_aborted()) {
                 PROTOCOLDATA_m pd{};
                 pd.dwState = HSTATE_HEADERS;
-                if (bindf & BINDF_FROMURLMON_m) { tt::AppCall ac; sink->Switch(&pd); }
+                if (!sync_mode && (bindf & BINDF_FROMURLMON_m)) { tt::AppCall ac; sink->Switch(&pd); }
                 else http_continue(&pd);
             } else {
                 pthread_mutex_lock(&mu_);
                 http_headers_delivered_ = true;
                 pthread_mutex_unlock(&mu_);
+            }
+
+            if (sync_mode) {
+                if (sink && !is_aborted()) {
+                    bool emit_res = false;
+                    pthread_mutex_lock(&mu_);
+                    if (!http_result_reported_) { http_result_reported_ = true; emit_res = true; }
+                    pthread_mutex_unlock(&mu_);
+                    if (emit_res) { tt::AppCall ac; sink->ReportResult(S_OK, 0, nullptr); }
+                }
+                cache_file.close();
+                active_hh->drop();
+                return;
             }
 
             /* Stream remaining chunks on demand when Read() hits E_PENDING */
@@ -6331,7 +6351,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         std::u16string raw_hdrs, mime, cache_path, redir;
         DWORD bindf = 0, status = 200, err_w32 = 0;
         ULONG prog = 0, maxp = 0;
-        bool has_ar = false, is_empty = false, ab = false;
+        bool has_ar = false, is_empty = false, is_sync = false, ab = false;
         HRESULT saved_err_hr = S_OK;
 
         pthread_mutex_lock(&mu_);
@@ -6346,6 +6366,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         cache_path = http_cache_path_;
         has_ar = http_has_accept_ranges_;
         is_empty = http_is_empty_;
+        is_sync = http_sync_;
         prog = (ULONG)data_.size();
         maxp = http_content_len_ ? http_content_len_ : prog;
         saved_err_hr = http_err_hr_;
@@ -6401,6 +6422,9 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             pthread_mutex_unlock(&mu_);
             if (is_empty) {
                 { tt::AppCall ac; sink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, 0, 0); }
+            } else if (is_sync) {
+                DWORD fl = BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m | BSCF_DATAFULLYAVAILABLE_m;
+                { tt::AppCall ac; sink->ReportData(fl, prog, maxp); }
             } else {
                 { tt::AppCall ac; sink->ReportData(BSCF_FIRSTDATANOTIFICATION_m, prog, maxp); }
             }
@@ -6424,7 +6448,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     }
 
     HRESULT http_start(const std::u16string &url, IInternetProtocolSink_m *pOIProtSink,
-                       IInternetBindInfo_m *pOIBindInfo)
+                       IInternetBindInfo_m *pOIBindInfo, DWORD grfPI)
     {
         if (pOIProtSink && !probe_com_obj(pOIProtSink, 7)) return E_INVALIDARG;
         std::u16string expected = std::u16string(proto_scheme_name(kind_)) + u":";
@@ -6443,7 +6467,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         std::shared_ptr<IStream_m> post_stm;
         bool valid_bi = (pOIBindInfo && probe_com_obj(pOIBindInfo, 5));
         if (valid_bi) {
-            BINDINFO_m bi{};
+            alignas(8) BINDINFO_m bi{};
             bi.cbSize = sizeof(BINDINFO_m);
             HRESULT bihr = E_FAIL;
             { tt::AppCall ac; bihr = pOIBindInfo->GetBindInfo(&bindf, &bi); }
@@ -6580,9 +6604,10 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
             if (post_stm) { tt::AppCall ac; post_stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr); }
         }
 
-        auto cth = lookup_api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread");
-        auto rth = lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "ResumeThread");
-        if (!cth || !rth) return E_UNEXPECTED_m;
+        bool sync_mode = !(bindf & BINDF_ASYNCHRONOUS_m) && !(grfPI & PI_FORCE_ASYNC_m);
+        auto cth = sync_mode ? nullptr : lookup_api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread");
+        auto rth = sync_mode ? nullptr : lookup_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "ResumeThread");
+        if (!sync_mode && (!cth || !rth)) return E_UNEXPECTED_m;
 
         auto sink_ref = make_com_ref(pOIProtSink, true);
         std::shared_ptr<IInternetProtocolSink_m> old_sink;
@@ -6602,6 +6627,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         http_more_pending_ = false;
         http_error_ = false;
         http_is_empty_ = false;
+        http_sync_ = sync_mode;
         http_err_hr_ = S_OK;
         http_err_win32_ = 0;
         http_status_ = 200;
@@ -6626,6 +6652,17 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         old_sink.reset();
         old_neg.reset();
         old_stm.reset();
+
+        if (sync_mode) {
+            AddRef();
+            http_worker_main(true);
+            HRESULT ret = S_OK;
+            pthread_mutex_lock(&mu_);
+            if (http_error_) ret = http_err_hr_;
+            pthread_mutex_unlock(&mu_);
+            Release();
+            return ret;
+        }
 
         /* Hold a COM reference for the worker thread and start suspended so worker_thread_ is published before run */
         AddRef();
@@ -6698,7 +6735,7 @@ public:
     }
 
     HRESULT WINAPI Start(const WCHAR *szUrl, IInternetProtocolSink_m *pOIProtSink,
-                         IInternetBindInfo_m *pOIBindInfo, DWORD, ULONG_PTR) override
+                         IInternetBindInfo_m *pOIBindInfo, DWORD grfPI, ULONG_PTR) override
     {
         if (!szUrl) return E_INVALIDARG;
         if (pOIProtSink && !probe_com_obj(pOIProtSink, 7)) return E_INVALIDARG;
@@ -6723,7 +6760,7 @@ public:
             if (url.empty() || !starts_with_ci(url, u"file:")) return E_INVALIDARG;
             DWORD bindf = 0;
             if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
-                uint8_t bi[128] = {};
+                alignas(8) uint8_t bi[128] = {};
                 ULONG cb = TT_64 ? 128 : 84;
                 memcpy(bi, &cb, sizeof cb);
                 pOIBindInfo->GetBindInfo(&bindf, bi);
@@ -6968,7 +7005,7 @@ public:
         }
 
         if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
-            return http_start(url, pOIProtSink, pOIBindInfo);
+            return http_start(url, pOIProtSink, pOIBindInfo, grfPI);
         }
 
         /* Remaining network protocols (ftp/gopher): query bind info, then connect via wininet so unreachable hosts fail instead of faking S_OK */

@@ -2079,13 +2079,20 @@ static void run_pool_ent_seed(uint64_t seed, int fixed_steps,
             ULONG sz = 0;
             DWORD r1 = GetTcpTable2(NULL, &sz, TRUE);
             if (r1 == ERROR_INSUFFICIENT_BUFFER && sz > 0) {
-                MIB_TCPTABLE2 *tbl = (MIB_TCPTABLE2 *)malloc(sz + 64);
-                if (tbl) {
-                    ULONG sz2 = sz + 64;
+                int got_buf = 0;
+                for (int tries = 0; tries < 8; tries++) {
+                    ULONG cap = sz + (sz / 4 > 1024 ? sz / 4 : 1024);
+                    MIB_TCPTABLE2 *tbl = (MIB_TCPTABLE2 *)malloc(cap);
+                    if (!tbl) break;
+                    got_buf = 1;
+                    ULONG sz2 = cap;
                     ret = GetTcpTable2(tbl, &sz2, TRUE);
-                    CHECK(ret == NO_ERROR, "ent seed=%llu step=%d GetTcpTable2 ret=%u", (unsigned long long)seed, step, ret);
                     free(tbl);
+                    if (ret != ERROR_INSUFFICIENT_BUFFER) break;
+                    sz = sz2 > cap ? sz2 : cap;
                 }
+                if (got_buf)
+                    CHECK(ret == NO_ERROR, "ent seed=%llu step=%d GetTcpTable2 ret=%u", (unsigned long long)seed, step, ret);
             }
             OVERLAPPED ov;
             memset(&ov, 0, sizeof(ov));

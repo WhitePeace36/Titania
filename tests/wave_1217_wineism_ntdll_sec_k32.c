@@ -419,19 +419,27 @@ static void test_secur32_schannel(void)
     sc.dwVersion = SCHANNEL_CRED_VERSION;
     st = AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc, NULL, NULL, &cred, NULL);
     CHECK(st == SEC_E_OK, "default cred st=%lx", (unsigned long)st);
+    CredHandle saved_cred = { 0, 0 };
     if (st == SEC_E_OK) {
         SecPkgCred_SupportedProtocols sp = {0};
         CHECK(QueryCredentialsAttributesA(&cred, SECPKG_ATTR_SUPPORTED_PROTOCOLS, &sp) == SEC_E_OK &&
               (sp.grbitProtocol & SP_PROT_TLS1_2_CLIENT) != 0 &&
               (sp.grbitProtocol & (SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT | SP_PROT_SSL3_CLIENT)) == 0,
               "default supported=0x%lx", (unsigned long)sp.grbitProtocol);
+        saved_cred = cred;
+        /* Win11 26100 (run16/p8_sweep174 L279): known credential handle + NULL desc -> SEC_E_INTERNAL_ERROR */
+        CHECK(ApplyControlToken(&cred, NULL) == SEC_E_INTERNAL_ERROR, "ApplyControlToken(&cred, NULL)");
         FreeCredentialsHandle(&cred);
     }
 
-    /* ApplyControlToken checks NULL pInput -> SEC_E_INTERNAL_ERROR before looking up non-NULL phContext */
+    /* Win11 26100 (run16/p8_sweep174 L265/L125): ApplyControlToken(..., NULL) returns
+     * SEC_E_INVALID_HANDLE for NULL or invented handles, and SEC_E_INTERNAL_ERROR for known/deleted handles */
     CtxtHandle bogus = { 0xdeadbeef, 0xdeadbeef };
     CHECK(ApplyControlToken(NULL, NULL) == SEC_E_INVALID_HANDLE, "ApplyControlToken(NULL, NULL)");
-    CHECK(ApplyControlToken(&bogus, NULL) == SEC_E_INTERNAL_ERROR, "ApplyControlToken(&bogus, NULL)");
+    CHECK(ApplyControlToken(&bogus, NULL) == SEC_E_INVALID_HANDLE, "ApplyControlToken(&bogus, NULL)");
+    if (st == SEC_E_OK) {
+        CHECK(ApplyControlToken(&saved_cred, NULL) == SEC_E_INTERNAL_ERROR, "ApplyControlToken(&saved_cred, NULL)");
+    }
 }
 
 static void test_kernel32_console_and_loader(HMODULE nt)

@@ -140,11 +140,60 @@ static bool sids_readable(const SD_ *sd)
     for (void *s : p) if (s && (!tt_probe_read_range(s, 8, &pst) || !tt_probe_read_range(s, sid_len(s), &pst))) return false;
     return true;
 }
+/* Measure required part byte lengths from 8-byte SID/ACL headers only so an undersized output buffer
+ * returns ERROR_INSUFFICIENT_BUFFER without probing past a short caller SID/ACL payload. */
+static bool sd_measure_headers(const SD_ *sd, bool expect_rel, DWORD need[4])
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(sd, 4, &pst)) return false;
+    DWORD h = 0;
+    tt_read_once(h, sd);
+    BYTE rev = (BYTE)h;
+    WORD ctrl = (WORD)(h >> 16);
+    bool rel = (ctrl & 0x8000) != 0;
+    if (rev != 1 || rel != expect_rel) return false;
+    if (!tt_probe_read_range(sd, rel ? 20 : sizeof(SD_), &pst)) return false;
+    const BYTE *src[4] = {};
+    if (rel) {
+        DWORD off[4] = {};
+        tt_read_once(off, (const BYTE *)sd + 4);
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if ((off[i] & 3) || off[i] < 20) return false;
+            src[i] = (const BYTE *)((uintptr_t)sd + off[i]);
+            if (src[i] < (const BYTE *)sd) return false;
+        }
+    } else {
+        tt_read_once(src, (const BYTE *)sd + offsetof(SD_, Owner));
+    }
+    if (!(ctrl & 0x10)) src[2] = nullptr;
+    if (!(ctrl & 0x4)) src[3] = nullptr;
+    for (int i = 0; i < 4; i++) {
+        need[i] = 0;
+        if (!src[i]) continue;
+        if (!tt_probe_read_range(src[i], 8, &pst)) return false;
+        BYTE head[8];
+        tt_read_once(head, src[i]);
+        if (i < 2) {
+            need[i] = 8u + 4u * (DWORD)head[1];
+        } else {
+            DWORD acl_sz = tt_rd16_le(head + 2);
+            if (acl_sz < 8u || head[0] < 2 || head[0] > 4) return false;
+            need[i] = acl_sz;
+        }
+    }
+    return true;
+}
 static WINAPI BOOL tt_MakeSelfRelativeSD(SD_ *abs, void *rel, DWORD *len)
 {
     if (!abs || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(len, sizeof(*len)) || !tt_mem_readable(abs, 4)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (abs->Control & 0x8000 /* SE_SELF_RELATIVE */) { tt_set_last_error(1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */); return FALSE; }
+    DWORD pneed[4] = {};
+    if (sd_measure_headers(abs, false, pneed)) {
+        DWORD need = 20u + pneed[0] + pneed[1] + pneed[2] + pneed[3];
+        if (!rel || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    }
     NTSTATUS pst = 0;
     sd_snap v;
     bool bad_acl = false;
@@ -169,6 +218,14 @@ static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *d
     for (int i = 0; i < 5; i++) if (!tt_mem_writable(have[i], sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!tt_mem_readable(rel, 20)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (rel->Revision != 1 || !(rel->Control & 0x8000)) { tt_set_last_error(1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */); return FALSE; }
+    void *buf[5] = { abs, owner, group, sacl, dacl };
+    DWORD pneed[4] = {};
+    if (sd_measure_headers(rel, true, pneed)) {
+        DWORD need[5] = { (DWORD)sizeof(SD_), pneed[0], pneed[1], pneed[2], pneed[3] };
+        bool fits = true;
+        for (int i = 0; i < 5; i++) if (*have[i] < need[i] || (need[i] && !buf[i])) fits = false;
+        if (!fits || !abs) { for (int i = 0; i < 5; i++) *have[i] = need[i]; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    }
     NTSTATUS pst = 0;
     sd_snap v;
     bool bad_acl = false;
@@ -179,7 +236,6 @@ static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *d
     }
     DWORD need[5] = { (DWORD)sizeof(SD_), v.part[0] ? sid_len(v.part[0]) : 0, v.part[1] ? sid_len(v.part[1]) : 0,
                       v.part[2] ? ((const ACL_ *)v.part[2])->AclSize : 0u, v.part[3] ? ((const ACL_ *)v.part[3])->AclSize : 0u };
-    void *buf[5] = { abs, owner, group, sacl, dacl };
     bool fits = true;
     for (int i = 0; i < 5; i++) if (*have[i] < need[i] || (need[i] && !buf[i])) fits = false;
     if (!fits || !abs) { for (int i = 0; i < 5; i++) *have[i] = need[i]; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }

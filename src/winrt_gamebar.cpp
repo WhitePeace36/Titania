@@ -82,7 +82,7 @@ class GameBarFactory final : public tt::IActivationFactory {
         EventRegistrationToken zero = { 0 };
         memcpy(token, &zero, sizeof zero);
         if (!handler) return E_INVALIDARG;
-        if (!tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
+        if (!tt_probe_com_iface(handler, 3, true)) return E_INVALIDARG;
         { tt::AppCall app; handler->AddRef(); }
         int64_t id = 0;
         {

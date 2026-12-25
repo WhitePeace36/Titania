@@ -4445,7 +4445,7 @@ public:
     HRESULT WINAPI add_InputEnabled(tt::IUnknown *handler, EventRegistrationToken *cookie) override
     {
         if (!tt_probe_write_obj(cookie)) return E_POINTER;
-        if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
+        if (!handler || !tt_probe_com_iface(handler, 3, true)) return E_INVALIDARG;
         int64_t tok = next_event_token();
         { tt::AppCall app; handler->AddRef(); }
         {
@@ -7498,7 +7498,7 @@ static HRESULT validate_additional_props(tt::IInspectable *props_unk, std::vecto
     { tt::AppCall app; hr = iterable->First(&it); }
     { tt::AppCall app; iterable->Release(); }
     if (hr < 0 || !it) return hr < 0 ? hr : E_INVALIDARG;
-    if (!tt_probe_com_iface(it, 10, true)) {
+    if (!tt_probe_com_iface(it, 9, true)) {
         if (tt_probe_com_iface(it, 3, true)) { tt::AppCall app; it->Release(); }
         return E_INVALIDARG;
     }
@@ -9299,7 +9299,7 @@ public:
     HRESULT WINAPI add_Closed(tt::IUnknown *h, EventRegistrationToken *t) override
     {
         if (!tt_probe_write_obj(t)) return E_POINTER;
-        if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        if (!h || !tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
         int64_t tok = next_event_token();
         { tt::AppCall app; h->AddRef(); }
         { tt::ScopedLock l(mu_); closed_handlers_.push_back({ tok, h }); }
@@ -12228,7 +12228,7 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
                     { tt::AppCall app; iterable->Release(); }
                 }
                 if (it) {
-                    if (tt_probe_com_iface(it, 10, true)) {
+                    if (tt_probe_com_iface(it, 9, true)) {
                         for (size_t n = 0; n < kMaxCollectionItems; ++n) {
                             uint8_t has = 0;
                             HRESULT hr;
@@ -13434,7 +13434,7 @@ public:
     HRESULT WINAPI add_Completed(tt::IUnknown *h, EventRegistrationToken *t) override
     {
         if (!tt_probe_write_obj(t)) return E_POINTER;
-        if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        if (!h || !tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
         t->value = next_event_token();
         return S_OK;
     }
@@ -13442,7 +13442,7 @@ public:
     HRESULT WINAPI add_ResultGenerated(tt::IUnknown *h, EventRegistrationToken *t) override
     {
         if (!tt_probe_write_obj(t)) return E_POINTER;
-        if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        if (!h || !tt_probe_com_iface(h, 3, true)) return E_INVALIDARG;
         t->value = next_event_token();
         return S_OK;
     }
@@ -16432,7 +16432,7 @@ public:
     {
         if (!tt_probe_write_obj(cookie)) return E_POINTER;
         cookie->value = 0;
-        if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
+        if (!handler || !tt_probe_com_iface(handler, 3, true)) return E_INVALIDARG;
         { tt::AppCall app; handler->AddRef(); }
         bool already_closed = false;
         int64_t tok = 0;
@@ -16569,7 +16569,7 @@ static HRESULT create_buffer_copy_from_memory_buffer(tt::IInspectable *input, IB
 static HRESULT create_memory_buffer_over_ibuffer(IBuffer_ *input, tt::IInspectable **value)
 {
     if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
-    if (!input || !tt_probe_com_iface(input, 9, true)) return E_INVALIDARG;
+    if (!input || !tt_probe_com_iface(input, 8, true)) return E_INVALIDARG;
     uint32_t len = 0, cap = 0;
     HRESULT hr = S_OK;
     { tt::AppCall app; hr = input->get_Capacity(&cap); }
@@ -17863,7 +17863,7 @@ class CalendarFactoryImpl final : public tt::IActivationFactory {
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = languages->First(&it); }
         if (hr < 0 || !it) return hr < 0 ? hr : E_INVALIDARG;
-        if (!tt_probe_com_iface(it, 10, true)) {
+        if (!tt_probe_com_iface(it, 9, true)) {
             if (tt_probe_com_iface(it, 3, true)) { tt::AppCall app; it->Release(); }
             return E_UNEXPECTED_;
         }

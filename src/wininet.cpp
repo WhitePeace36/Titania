@@ -5977,7 +5977,12 @@ void compact_cache_index(const std::string &idx, const std::string &dir)
     uint64_t next_at = CACHE_COMPACT_MIN + 2 * (uint64_t)(ok ? out.size() : raw.size());
     __atomic_store_n(&g_cache_compact_at, next_at, __ATOMIC_RELEASE);
 }
-bool append_cache_index(const std::string &dir, const std::vector<BYTE> &buf)
+struct CacheAppendStat {
+    bool have_pre = false, created_fresh = false, have_post = false, compacted = false;
+    struct stat pre = {}, post = {};
+};
+
+bool append_cache_index(const std::string &dir, const std::vector<BYTE> &buf, CacheAppendStat *out_st = nullptr)
 {
     ensure_dir_p(dir);
     std::string idx = dir + "/index.dat";
@@ -5992,16 +5997,25 @@ bool append_cache_index(const std::string &dir, const std::vector<BYTE> &buf)
     struct stat st;
     BYTE h[12];
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode);
+    bool fresh = false;
+    if (ok && out_st) { out_st->have_pre = true; out_st->pre = st; }
     if (ok && !(st.st_size >= 12 && tt_pread_all(fd, h, 12, 0) && cache_header_ok(h))) {   /* new, or no index */
         static const BYTE empty[12] = { 'T', 'T', 'I', 'C', 1 };
         ok = !ftruncate(fd, 0) && tt_write_all_fd(fd, empty, sizeof empty);
         st.st_size = ok ? 12 : 0;
+        fresh = ok;
     }
     /* a full disk: no half record */
     if (ok && !tt_write_all_fd(fd, buf.data(), buf.size())) { ok = false; if (ftruncate(fd, st.st_size) != 0) {} }
+    if (ok && out_st) {
+        out_st->created_fresh = fresh;
+        out_st->have_post = (fstat(fd, &out_st->post) == 0 && S_ISREG(out_st->post.st_mode));
+    }
     if (close(fd) != 0) ok = false;
-    if (ok && (uint64_t)st.st_size + buf.size() > __atomic_load_n(&g_cache_compact_at, __ATOMIC_ACQUIRE))
+    if (ok && (uint64_t)st.st_size + buf.size() > __atomic_load_n(&g_cache_compact_at, __ATOMIC_ACQUIRE)) {
         compact_cache_index(idx, dir);
+        if (out_st) out_st->compacted = true;
+    }
     return ok;
 }
 
@@ -6019,13 +6033,28 @@ void flush_index_unlocked(const CacheIndexSnap &s)
         buf = g_cache_pending;
         dir = g_cache_dir_unix;
     }
-    bool ok = append_cache_index(dir, buf);
+    CacheAppendStat ast;
+    bool ok = append_cache_index(dir, buf, &ast);
     tt::ScopedLock g(g_cache_mu);
     if (ok) {
         if (n <= g_cache_pending.size())
             g_cache_pending.erase(g_cache_pending.begin(), g_cache_pending.begin() + (ptrdiff_t)n);
         else
             g_cache_pending.clear();
+        /* Advance cached stat only when no other process wrote between our last sync and this append */
+        if (g_cache_pending.empty() && !ast.compacted && ast.have_post) {
+            bool contiguous = g_cache_idx_valid && ast.have_pre &&
+                              ast.pre.st_dev == g_cache_idx_dev && ast.pre.st_ino == g_cache_idx_ino &&
+                              ast.pre.st_size == g_cache_idx_size;
+            if (contiguous || (!g_cache_idx_valid && ast.created_fresh)) {
+                g_cache_idx_valid = true;
+                g_cache_idx_dev = ast.post.st_dev;
+                g_cache_idx_ino = ast.post.st_ino;
+                g_cache_idx_size = ast.post.st_size;
+                g_cache_idx_mtim = ast.post.st_mtim;
+                g_cache_idx_ctim = ast.post.st_ctim;
+            }
+        }
     } else if (g_cache_pending.size() >= (4u << 20)) {
         g_cache_pending.clear();
     }
@@ -6033,9 +6062,15 @@ void flush_index_unlocked(const CacheIndexSnap &s)
 
 void apply_disk_entry_locked(CacheEntry &&e)
 {
+    uint64_t raw_h = cache_entry_hash(e);
     if (!resolve_cache_file(e, g_cache_dir_unix)) {
         auto it = g_cache_entries->find(e.url);
         if (it != g_cache_entries->end()) {
+            /* Keep an already-known in-memory entry when replaying the same record whose backing file was externally deleted */
+            if (cache_entry_hash(it->second) == raw_h) {
+                (*g_cache_saved)[e.url] = raw_h;
+                return;
+            }
             if (it->second.lock_count > 0) g_cache_retired->push_back(std::move(it->second));
             g_cache_entries->erase(it);
         }

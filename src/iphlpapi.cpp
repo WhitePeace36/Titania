@@ -2721,11 +2721,15 @@ template <class G> static DWORD alloc_from_heap(void **out, HANDLE heap, DWORD f
     auto hfree = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_builtin_lookup("kernel32", "HeapFree");
     *out = nullptr;
     DWORD size = 0, r = get(nullptr, &size);
-    for (int tries = 0; r == ERR_INSUFFICIENT_BUFFER && tries < 4; tries++) {
-        void *b = halloc(heap, flags, size);
+    for (int tries = 0; r == ERR_INSUFFICIENT_BUFFER && tries < 8; tries++) {
+        DWORD slack = size / 4u > 1024u ? size / 4u : 1024u;
+        DWORD alloc_sz = (size <= ~(DWORD)0 - slack) ? size + slack : size;
+        void *b = halloc(heap, flags, alloc_sz);
         if (!b) return ERR_NOT_ENOUGH_MEMORY;
-        r = get(b, &size);
+        DWORD cap = alloc_sz;
+        r = get(b, &cap);
         if (!r) { *out = b; return NO_ERROR_; }
+        size = cap > alloc_sz ? cap : alloc_sz;
         hfree(heap, 0, b);
     }
     return r;
