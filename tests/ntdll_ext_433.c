@@ -597,25 +597,43 @@ static void test_ntdll_subsystems(void)
     UNICODE_STRING sus = { (USHORT)(wcslen(sname) * 2), (USHORT)(wcslen(sname) * 2 + 2), sname };
     WCHAR stgt[] = L"\\Device\\Null";
     UNICODE_STRING tus = { (USHORT)(wcslen(stgt) * 2), (USHORT)(wcslen(stgt) * 2 + 2), stgt };
-    OBJECT_ATTRIBUTES soa;
-    InitializeObjectAttributes(&soa, &sus, OBJ_CASE_INSENSITIVE | 0x10 /* OBJ_PERMANENT */, hdir, NULL);
+    OBJECT_ATTRIBUTES soa_perm, soa;
+    InitializeObjectAttributes(&soa_perm, &sus, OBJ_CASE_INSENSITIVE | 0x10 /* OBJ_PERMANENT */, hdir, NULL);
+    InitializeObjectAttributes(&soa, &sus, OBJ_CASE_INSENSITIVE, hdir, NULL);
     HANDLE hsym = NULL, hsym2 = NULL;
+    /* Win11 26100 (p34_sweep305, own-tests/classified.tsv:8054): OBJ_PERMANENT without SeCreatePermanentPrivilege -> STATUS_PRIVILEGE_NOT_HELD */
+    CHECK(pCSym(&hsym, 0xF0001, &soa_perm, &tus) == (NTSTATUS)0xC0000061 && hsym == NULL,
+          "NtCreateSymbolicLinkObject OBJ_PERMANENT requires SeCreatePermanentPrivilege");
     CHECK(pCSym(&hsym, 0xF0001, &soa, &tus) == 0 && hsym != NULL, "NtCreateSymbolicLinkObject");
     CHECK(pOSym(&hsym2, 1 /* SYMBOLIC_LINK_QUERY */, &soa) == 0 && hsym2 != NULL, "NtOpenSymbolicLinkObject dynamic");
     WCHAR qbuf[64] = { 0 };
     UNICODE_STRING qus = { 0, sizeof qbuf, qbuf };
     ULONG qlen = 0;
     CHECK(pQSym(hsym2, &qus, &qlen) == 0 && wcscmp(qbuf, stgt) == 0, "NtQuerySymbolicLinkObject matches target");
-    /* M4: NtMakePermanentObject requires SeCreatePermanentPrivilege; permanent symlink survives handle close, then NtMakeTemporaryObject removes it */
+    /* M4: NtMakePermanentObject requires SeCreatePermanentPrivilege; with privilege enabled, permanent symlink survives handle close, then NtMakeTemporaryObject removes it */
     CHECK(pMakePerm(hsym) == (NTSTATUS)0xC0000061, "M4 NtMakePermanentObject requires SeCreatePermanentPrivilege");
-    CloseHandle(hsym2);
-    CloseHandle(hsym);
-    hsym2 = NULL;
-    CHECK(pOSym(&hsym2, 0x00010001 /* DELETE | SYMBOLIC_LINK_QUERY */, &soa) == 0 && hsym2 != NULL, "M4 permanent symlink survived close");
-    CHECK(pMakeTemp(hsym2) == 0, "M4 NtMakeTemporaryObject on symlink");
-    CloseHandle(hsym2);
-    hsym2 = NULL;
-    CHECK(pOSym(&hsym2, 1, &soa) == (NTSTATUS)0xC0000034, "M4 temporary symlink removed on last close");
+    HANDLE hsys_tok = NULL;
+    if (LogonUserA("System", "NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &hsys_tok) &&
+        ImpersonateLoggedOnUser(hsys_tok)) {
+        CHECK(pMakePerm(hsym) == 0, "M4 NtMakePermanentObject with SeCreatePermanentPrivilege");
+        RevertToSelf();
+        CloseHandle(hsys_tok);
+        CloseHandle(hsym2);
+        CloseHandle(hsym);
+        hsym2 = NULL;
+        CHECK(pOSym(&hsym2, 0x00010001 /* DELETE | SYMBOLIC_LINK_QUERY */, &soa) == 0 && hsym2 != NULL, "M4 permanent symlink survived close");
+        CHECK(pMakeTemp(hsym2) == 0, "M4 NtMakeTemporaryObject on symlink");
+        CloseHandle(hsym2);
+        hsym2 = NULL;
+        CHECK(pOSym(&hsym2, 1, &soa) == (NTSTATUS)0xC0000034, "M4 temporary symlink removed on last close");
+    } else {
+        if (hsys_tok) CloseHandle(hsys_tok);
+        CHECK(pMakeTemp(hsym) == 0, "M4 NtMakeTemporaryObject on symlink");
+        CloseHandle(hsym2);
+        CloseHandle(hsym);
+        hsym2 = NULL;
+        CHECK(pOSym(&hsym2, 1, &soa) == (NTSTATUS)0xC0000034, "M4 temporary symlink removed on last close");
+    }
     CloseHandle(hdir);
     /* M4: Non-permanent directory removed on last close so recreate succeeds */
     HANDLE hdir2 = NULL;

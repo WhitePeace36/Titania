@@ -84,29 +84,40 @@ static void init_oa(OA_ *oa, HANDLE root, USTR_ *name, ULONG attrs, void *sd)
 static void test_h13k4(HMODULE nt)
 {
     typedef NTSTATUS (WINAPI *cdir_t)(HANDLE *, ACCESS_MASK, const OA_ *);
+    typedef NTSTATUS (WINAPI *odir_t)(HANDLE *, ACCESS_MASK, const OA_ *);
     typedef NTSTATUS (WINAPI *csym_t)(HANDLE *, ACCESS_MASK, const OA_ *, const USTR_ *);
+    typedef NTSTATUS (WINAPI *osym_t)(HANDLE *, ACCESS_MASK, const OA_ *);
+    typedef NTSTATUS (WINAPI *mtemp_t)(HANDLE);
     cdir_t pCDir = (cdir_t)(void *)GetProcAddress(nt, "NtCreateDirectoryObject");
+    odir_t pODir = (odir_t)(void *)GetProcAddress(nt, "NtOpenDirectoryObject");
     csym_t pCSym = (csym_t)(void *)GetProcAddress(nt, "NtCreateSymbolicLinkObject");
-    CHECK(pCDir && pCSym, "H13K-4 exports missing");
-    if (!pCDir || !pCSym) return;
+    osym_t pOSym = (osym_t)(void *)GetProcAddress(nt, "NtOpenSymbolicLinkObject");
+    mtemp_t pMTemp = (mtemp_t)(void *)GetProcAddress(nt, "NtMakeTemporaryObject");
+    CHECK(pCDir && pODir && pCSym && pOSym && pMTemp, "H13K-4 exports missing");
+    if (!pCDir || !pODir || !pCSym || !pOSym || !pMTemp) return;
 
     WCHAR tgt_buf[] = L"\\Device\\Null";
     USTR_ tgt;
     init_us(&tgt, tgt_buf);
 
-    /* 1. OBJ_PERMANENT without SeCreatePermanentPrivilege -> STATUS_PRIVILEGE_NOT_HELD */
+    /* 1. OBJ_PERMANENT without SeCreatePermanentPrivilege -> STATUS_PRIVILEGE_NOT_HELD
+     *    Win11 26100 (p34_sweep305): *out kept on x64, zeroed on i386 */
     OA_ oa;
-    HANDLE h = NULL;
+    HANDLE dead = (HANDLE)(uintptr_t)0xDEADBEEF;
+    HANDLE want_out = (sizeof(void *) == 8) ? dead : NULL;
+    HANDLE h = dead;
     init_oa(&oa, NULL, NULL, OBJ_PERMANENT_, NULL);
     NTSTATUS st = pCDir(&h, 0xF000F, &oa);
-    CHECK(st == ST_PRIVILEGE_NOT_HELD, "H13K-4 NtCreateDirectoryObject(OBJ_PERMANENT) st=0x%08lx (want C0000061)", (unsigned long)st);
-    if (st == ST_SUCCESS && h) CloseHandle(h);
+    CHECK(st == ST_PRIVILEGE_NOT_HELD && h == want_out,
+          "H13K-4 NtCreateDirectoryObject(OBJ_PERMANENT) st=0x%08lx h=%p", (unsigned long)st, h);
+    if (st == ST_SUCCESS && h && h != dead) CloseHandle(h);
 
-    h = NULL;
+    h = dead;
     init_oa(&oa, NULL, NULL, OBJ_PERMANENT_, NULL);
     st = pCSym(&h, 0xF0001, &oa, &tgt);
-    CHECK(st == ST_PRIVILEGE_NOT_HELD, "H13K-4 NtCreateSymbolicLinkObject(OBJ_PERMANENT) st=0x%08lx (want C0000061)", (unsigned long)st);
-    if (st == ST_SUCCESS && h) CloseHandle(h);
+    CHECK(st == ST_PRIVILEGE_NOT_HELD && h == want_out,
+          "H13K-4 NtCreateSymbolicLinkObject(OBJ_PERMANENT) st=0x%08lx h=%p", (unsigned long)st, h);
+    if (st == ST_SUCCESS && h && h != dead) CloseHandle(h);
 
     /* Named OBJ_PERMANENT without privilege */
     WCHAR dname[96], sname[96];
@@ -116,17 +127,17 @@ static void test_h13k4(HMODULE nt)
     init_us(&us_d, dname);
     init_us(&us_s, sname);
 
-    h = NULL;
+    h = dead;
     init_oa(&oa, NULL, &us_d, OBJ_PERMANENT_, NULL);
     st = pCDir(&h, 0xF000F, &oa);
-    CHECK(st == ST_PRIVILEGE_NOT_HELD, "H13K-4 named dir OBJ_PERMANENT st=0x%08lx", (unsigned long)st);
-    if (st == ST_SUCCESS && h) CloseHandle(h);
+    CHECK(st == ST_PRIVILEGE_NOT_HELD && h == want_out, "H13K-4 named dir OBJ_PERMANENT st=0x%08lx h=%p", (unsigned long)st, h);
+    if (st == ST_SUCCESS && h && h != dead) CloseHandle(h);
 
-    h = NULL;
+    h = dead;
     init_oa(&oa, NULL, &us_s, OBJ_PERMANENT_, NULL);
     st = pCSym(&h, 0xF0001, &oa, &tgt);
-    CHECK(st == ST_PRIVILEGE_NOT_HELD, "H13K-4 named sym OBJ_PERMANENT st=0x%08lx", (unsigned long)st);
-    if (st == ST_SUCCESS && h) CloseHandle(h);
+    CHECK(st == ST_PRIVILEGE_NOT_HELD && h == want_out, "H13K-4 named sym OBJ_PERMANENT st=0x%08lx h=%p", (unsigned long)st, h);
+    if (st == ST_SUCCESS && h && h != dead) CloseHandle(h);
 
     /* 2. Unmapped SecurityDescriptor -> STATUS_ACCESS_VIOLATION */
     h = NULL;
@@ -169,6 +180,79 @@ static void test_h13k4(HMODULE nt)
     st = pCSym(&h, 0xF0001, &oa, &tgt);
     CHECK(st == ST_SUCCESS && h != NULL, "H13K-4 normal sym st=0x%08lx", (unsigned long)st);
     if (h) CloseHandle(h);
+
+    /* 5. Positive SYSTEM impersonation (SeCreatePermanentPrivilege enabled):
+     *    OBJ_PERMANENT succeeds, survives CloseHandle, removed after NtMakeTemporaryObject;
+     *    disabling SeCreatePermanentPrivilege on the SYSTEM token returns STATUS_PRIVILEGE_NOT_HELD. */
+    HANDLE sys_tok = NULL;
+    CHECK(LogonUserA("System", "NT AUTHORITY", NULL, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &sys_tok) && sys_tok,
+          "H13K-4 LogonUserA System");
+    if (sys_tok) {
+        CHECK(ImpersonateLoggedOnUser(sys_tok), "H13K-4 ImpersonateLoggedOnUser System");
+        HANDLE hdir = NULL, hdir2 = NULL, hsym = NULL, hsym2 = NULL;
+        OA_ oa_d, oa_s, oa_open;
+        init_oa(&oa_d, NULL, &us_d, OBJ_CASE_INSENSITIVE_ | OBJ_PERMANENT_, NULL);
+        st = pCDir(&hdir, 0xF000F, &oa_d);
+        CHECK(st == ST_SUCCESS && hdir != NULL, "H13K-4 SYSTEM perm dir st=0x%08lx", (unsigned long)st);
+        if (hdir) CloseHandle(hdir);
+        init_oa(&oa_open, NULL, &us_d, OBJ_CASE_INSENSITIVE_, NULL);
+        st = pODir(&hdir2, 0x00010001, &oa_open);
+        CHECK(st == ST_SUCCESS && hdir2 != NULL, "H13K-4 SYSTEM perm dir survived close st=0x%08lx", (unsigned long)st);
+        if (hdir2) {
+            CHECK(pMTemp(hdir2) == ST_SUCCESS, "H13K-4 perm dir MakeTemporary");
+            CloseHandle(hdir2);
+            hdir2 = NULL;
+            st = pODir(&hdir2, 1, &oa_open);
+            CHECK(st == (NTSTATUS)0xC0000034L, "H13K-4 perm dir removed st=0x%08lx", (unsigned long)st);
+            if (hdir2) CloseHandle(hdir2);
+        }
+
+        init_oa(&oa_s, NULL, &us_s, OBJ_CASE_INSENSITIVE_ | OBJ_PERMANENT_, NULL);
+        st = pCSym(&hsym, 0xF0001, &oa_s, &tgt);
+        CHECK(st == ST_SUCCESS && hsym != NULL, "H13K-4 SYSTEM perm sym st=0x%08lx", (unsigned long)st);
+        if (hsym) CloseHandle(hsym);
+        init_oa(&oa_open, NULL, &us_s, OBJ_CASE_INSENSITIVE_, NULL);
+        st = pOSym(&hsym2, 0x00010001, &oa_open);
+        CHECK(st == ST_SUCCESS && hsym2 != NULL, "H13K-4 SYSTEM perm sym survived close st=0x%08lx", (unsigned long)st);
+        if (hsym2) {
+            CHECK(pMTemp(hsym2) == ST_SUCCESS, "H13K-4 perm sym MakeTemporary");
+            CloseHandle(hsym2);
+            hsym2 = NULL;
+            st = pOSym(&hsym2, 1, &oa_open);
+            CHECK(st == (NTSTATUS)0xC0000034L, "H13K-4 perm sym removed st=0x%08lx", (unsigned long)st);
+            if (hsym2) CloseHandle(hsym2);
+        }
+
+        /* Disable SeCreatePermanentPrivilege on impersonated SYSTEM token -> STATUS_PRIVILEGE_NOT_HELD */
+        HANDLE imp_tok = NULL;
+        LUID perm_luid = { 0, 0 };
+        CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, TRUE, &imp_tok) && imp_tok,
+              "H13K-4 OpenThreadToken");
+        CHECK(LookupPrivilegeValueA(NULL, "SeCreatePermanentPrivilege", &perm_luid), "H13K-4 LookupPrivilegeValueA");
+        if (imp_tok) {
+            TOKEN_PRIVILEGES tp;
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Luid = perm_luid;
+            tp.Privileges[0].Attributes = 0;
+            CHECK(AdjustTokenPrivileges(imp_tok, FALSE, &tp, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS,
+                  "H13K-4 disable SeCreatePermanentPrivilege");
+            CloseHandle(imp_tok);
+
+            h = dead;
+            st = pCDir(&h, 0xF000F, &oa_d);
+            CHECK(st == ST_PRIVILEGE_NOT_HELD && h == want_out,
+                  "H13K-4 SYSTEM priv-disabled dir st=0x%08lx h=%p", (unsigned long)st, h);
+            if (st == ST_SUCCESS && h && h != dead) CloseHandle(h);
+
+            h = dead;
+            st = pCSym(&h, 0xF0001, &oa_s, &tgt);
+            CHECK(st == ST_PRIVILEGE_NOT_HELD && h == want_out,
+                  "H13K-4 SYSTEM priv-disabled sym st=0x%08lx h=%p", (unsigned long)st, h);
+            if (st == ST_SUCCESS && h && h != dead) CloseHandle(h);
+        }
+        CHECK(RevertToSelf(), "H13K-4 RevertToSelf");
+        CloseHandle(sys_tok);
+    }
 }
 
 /* ---- H13K-6: RtlQueryModuleInformation with hooked NtQuerySystemInformation ---- */
