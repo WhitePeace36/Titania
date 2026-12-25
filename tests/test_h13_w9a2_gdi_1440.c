@@ -803,6 +803,284 @@ static ULONG peek_ref(void *unk)
     return IUnknown_Release(u);
 }
 
+/* Mock ITfContext & ITfDocumentMgr to trigger focus->Release() SEH unwind in dispatch_key (R1 #3) */
+typedef struct {
+    IUnknown iface;
+    LONG ref;
+} DummyCtx;
+
+static HRESULT WINAPI dctx_qi(IUnknown *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITfContext)) {
+        InterlockedIncrement(&((DummyCtx *)s)->ref);
+        *out = s;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI dctx_addref(IUnknown *s) { return (ULONG)InterlockedIncrement(&((DummyCtx *)s)->ref); }
+static ULONG WINAPI dctx_release(IUnknown *s) { return (ULONG)InterlockedDecrement(&((DummyCtx *)s)->ref); }
+static IUnknownVtbl g_dctx_vtbl = { dctx_qi, dctx_addref, dctx_release };
+
+typedef struct {
+    ITfDocumentMgr iface;
+    LONG ref;
+    ITfThreadMgr *tm;
+    DummyCtx *top_ctx;
+    int throw_release;
+} ThrowFocusDocMgr;
+
+static HRESULT WINAPI tdm_qi(ITfDocumentMgr *d, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITfDocumentMgr)) {
+        InterlockedIncrement(&((ThrowFocusDocMgr *)d)->ref);
+        *out = d;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI tdm_addref(ITfDocumentMgr *d) { return (ULONG)InterlockedIncrement(&((ThrowFocusDocMgr *)d)->ref); }
+static ULONG WINAPI tdm_release(ITfDocumentMgr *d)
+{
+    ThrowFocusDocMgr *td = (ThrowFocusDocMgr *)d;
+    ULONG r = (ULONG)InterlockedDecrement(&td->ref);
+    if (td->throw_release) {
+        td->throw_release = 0;
+        RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    }
+    return r;
+}
+static HRESULT WINAPI tdm_stub(ITfDocumentMgr *d, ...) { (void)d; return E_NOTIMPL; }
+static HRESULT WINAPI tdm_gettop(ITfDocumentMgr *d, ITfContext **pp)
+{
+    ThrowFocusDocMgr *td = (ThrowFocusDocMgr *)d;
+    InterlockedIncrement(&td->top_ctx->ref);
+    *pp = (ITfContext *)&td->top_ctx->iface;
+    /* Drop ThreadMgr's own ComHolder ref so dispatch_key's unref_holder(fh) invokes tdm_release */
+    ITfThreadMgr_SetFocus(td->tm, NULL);
+    td->throw_release = 1;
+    return S_OK;
+}
+static ITfDocumentMgrVtbl g_tdm_vtbl = {
+    tdm_qi, tdm_addref, tdm_release,
+    (void *)tdm_stub, (void *)tdm_stub, (void *)tdm_stub,
+    tdm_gettop, (void *)tdm_stub, (void *)tdm_stub
+};
+
+/* Mock ITfCompositionSink for CompositionImpl::terminate_now SEH unwind (H13D-11 / R1 #4) */
+typedef struct {
+    ITfCompositionSink iface;
+    LONG ref;
+} ThrowCompSink;
+
+static HRESULT WINAPI tcs_qi(ITfCompositionSink *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITfCompositionSink)) {
+        InterlockedIncrement(&((ThrowCompSink *)s)->ref);
+        *out = s;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI tcs_addref(ITfCompositionSink *s) { return (ULONG)InterlockedIncrement(&((ThrowCompSink *)s)->ref); }
+static ULONG WINAPI tcs_release(ITfCompositionSink *s) { return (ULONG)InterlockedDecrement(&((ThrowCompSink *)s)->ref); }
+static HRESULT WINAPI tcs_term(ITfCompositionSink *s, TfEditCookie ec, ITfComposition *c)
+{
+    (void)s; (void)ec; (void)c;
+    RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    return S_OK;
+}
+static ITfCompositionSinkVtbl g_tcs_vtbl = { tcs_qi, tcs_addref, tcs_release, tcs_term };
+
+/* Mock stream + loader + ITfProperty for context_unserialize_property SEH unwind (H13D-11 / R1 #2 & #4) */
+typedef struct {
+    ISequentialStream iface;
+    LONG ref;
+    int throw_read;
+    int throw_release;
+    BYTE payload[16];
+    ULONG payload_len;
+} UnsecStream;
+
+static HRESULT WINAPI us_qi(ISequentialStream *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ISequentialStream) || IsEqualIID(iid, &IID_IStream)) {
+        InterlockedIncrement(&((UnsecStream *)s)->ref);
+        *out = s;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI us_addref(ISequentialStream *s) { return (ULONG)InterlockedIncrement(&((UnsecStream *)s)->ref); }
+static ULONG WINAPI us_release(ISequentialStream *s)
+{
+    UnsecStream *u = (UnsecStream *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&u->ref);
+    if (u->throw_release) {
+        u->throw_release = 0;
+        RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    }
+    return r;
+}
+static HRESULT WINAPI us_read(ISequentialStream *s, void *pv, ULONG cb, ULONG *got)
+{
+    UnsecStream *u = (UnsecStream *)s;
+    if (u->throw_read) RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    ULONG n = cb < u->payload_len ? cb : u->payload_len;
+    memcpy(pv, u->payload, n);
+    if (got) *got = n;
+    return S_OK;
+}
+static HRESULT WINAPI us_write(ISequentialStream *s, const void *pv, ULONG cb, ULONG *wr)
+{ (void)s; (void)pv; (void)cb; if (wr) *wr = 0; return E_NOTIMPL; }
+static ISequentialStreamVtbl g_us_vtbl = { us_qi, us_addref, us_release, us_read, us_write };
+
+typedef struct {
+    ITfPersistentPropertyLoaderACP iface;
+    LONG ref;
+    UnsecStream *stm;
+} MockPropLoader;
+
+static HRESULT WINAPI mpl_qi(ITfPersistentPropertyLoaderACP *l, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITfPersistentPropertyLoaderACP)) {
+        InterlockedIncrement(&((MockPropLoader *)l)->ref);
+        *out = l;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mpl_addref(ITfPersistentPropertyLoaderACP *l) { return (ULONG)InterlockedIncrement(&((MockPropLoader *)l)->ref); }
+static ULONG WINAPI mpl_release(ITfPersistentPropertyLoaderACP *l) { return (ULONG)InterlockedDecrement(&((MockPropLoader *)l)->ref); }
+static HRESULT WINAPI mpl_load(ITfPersistentPropertyLoaderACP *l, const TF_PERSISTENT_PROPERTY_HEADER_ACP *h, IStream **pp)
+{
+    MockPropLoader *ml = (MockPropLoader *)l;
+    (void)h;
+    InterlockedIncrement(&ml->stm->ref);
+    *pp = (IStream *)&ml->stm->iface;
+    return S_OK;
+}
+static ITfPersistentPropertyLoaderACPVtbl g_mpl_vtbl = { mpl_qi, mpl_addref, mpl_release, mpl_load };
+
+typedef struct {
+    ITfProperty iface;
+    LONG ref;
+    ITfRange *seen_range;
+} ThrowProp;
+
+static HRESULT WINAPI tp_qi(ITfProperty *p, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITfProperty)) {
+        InterlockedIncrement(&((ThrowProp *)p)->ref);
+        *out = p;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI tp_addref(ITfProperty *p) { return (ULONG)InterlockedIncrement(&((ThrowProp *)p)->ref); }
+static ULONG WINAPI tp_release(ITfProperty *p) { return (ULONG)InterlockedDecrement(&((ThrowProp *)p)->ref); }
+static HRESULT WINAPI tp_stub(ITfProperty *p, ...) { (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI tp_setval(ITfProperty *p, TfEditCookie ec, ITfRange *r, const VARIANT *v)
+{
+    ThrowProp *tp = (ThrowProp *)p;
+    (void)ec; (void)v;
+    tp->seen_range = r;
+    if (r) ITfRange_AddRef(r);
+    RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    return S_OK;
+}
+static ITfPropertyVtbl g_tp_vtbl = {
+    tp_qi, tp_addref, tp_release,
+    (void *)tp_stub, (void *)tp_stub, (void *)tp_stub, (void *)tp_stub,
+    (void *)tp_stub, (void *)tp_stub, tp_setval, (void *)tp_stub
+};
+
+typedef struct {
+    ITfEditSession iface;
+    LONG ref;
+    ITfContext *ctx;
+    int comp_ok;
+    int unsec_ok;
+} UnwindEditSession;
+
+static HRESULT WINAPI ues_qi(ITfEditSession *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITfEditSession)) {
+        InterlockedIncrement(&((UnwindEditSession *)s)->ref);
+        *out = s;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ues_addref(ITfEditSession *s) { return (ULONG)InterlockedIncrement(&((UnwindEditSession *)s)->ref); }
+static ULONG WINAPI ues_release(ITfEditSession *s) { return (ULONG)InterlockedDecrement(&((UnwindEditSession *)s)->ref); }
+static HRESULT WINAPI ues_do(ITfEditSession *s, TfEditCookie ec)
+{
+    UnwindEditSession *u = (UnwindEditSession *)s;
+    /* 11c: CompositionImpl::terminate_now SEH unwind */
+    ITfContextComposition *cc = NULL;
+    ITfRange *rng = NULL;
+    if (ITfContext_QueryInterface(u->ctx, &IID_ITfContextComposition, (void **)&cc) == S_OK && cc &&
+        ITfContext_GetStart(u->ctx, ec, &rng) == S_OK && rng) {
+        ThrowCompSink cs = { { &g_tcs_vtbl }, 1 };
+        ITfComposition *comp = NULL;
+        if (ITfContextComposition_StartComposition(cc, ec, rng, &cs.iface, &comp) == S_OK && comp) {
+            ULONG before = peek_ref(comp);
+            int caught = CATCH_EXC(ITfComposition_EndComposition(comp, ec));
+            ULONG after = peek_ref(comp);
+            u->comp_ok = (caught && g_caught_code == TEST_EXC_CODE && cs.ref == 1 && after == before);
+            ITfComposition_Release(comp);
+        }
+        ITfRange_Release(rng);
+        ITfContextComposition_Release(cc);
+    }
+
+    /* 11d: context_unserialize_property SEH unwind (stm->Read, stm->Release, pProp->SetValue with VT_BSTR) */
+    ITfContextOwnerServices *cos = NULL;
+    if (ITfContext_QueryInterface(u->ctx, &IID_ITfContextOwnerServices, (void **)&cos) == S_OK && cos) {
+        TF_PERSISTENT_PROPERTY_HEADER_ACP hdr;
+        memset(&hdr, 0, sizeof hdr);
+        hdr.ichStart = 0;
+        hdr.cch = 0;
+        hdr.cb = 12;
+
+        /* Case A: loader stream Read() throws */
+        UnsecStream us1;
+        memset(&us1, 0, sizeof us1);
+        us1.iface.lpVtbl = &g_us_vtbl; us1.ref = 1; us1.throw_read = 1;
+        MockPropLoader ldr1 = { { &g_mpl_vtbl }, 1, &us1 };
+        ThrowProp tp1 = { { &g_tp_vtbl }, 1, NULL };
+        int c1 = CATCH_EXC(ITfContextOwnerServices_Unserialize(cos, &tp1.iface, &hdr, NULL, &ldr1.iface));
+
+        /* Case B: loader stream Release() throws after Read() (R1 #2: wire_guard stays armed) */
+        UnsecStream us2;
+        memset(&us2, 0, sizeof us2);
+        us2.iface.lpVtbl = &g_us_vtbl; us2.ref = 1; us2.throw_release = 1;
+        us2.payload[0] = (BYTE)VT_BSTR; us2.payload[1] = 0;
+        us2.payload[2] = 4; /* 2 WCHARs */
+        us2.payload[6] = 'H'; us2.payload[8] = 'i';
+        us2.payload_len = 12;
+        MockPropLoader ldr2 = { { &g_mpl_vtbl }, 1, &us2 };
+        int c2 = CATCH_EXC(ITfContextOwnerServices_Unserialize(cos, &tp1.iface, &hdr, NULL, &ldr2.iface));
+
+        /* Case C: pProp->SetValue() throws with VT_BSTR + RangeImpl */
+        us2.throw_release = 0;
+        int c3 = CATCH_EXC(ITfContextOwnerServices_Unserialize(cos, &tp1.iface, &hdr, (IStream *)&us2.iface, NULL));
+        ULONG r_rem = tp1.seen_range ? ITfRange_Release(tp1.seen_range) : 99;
+        u->unsec_ok = (c1 && us1.ref == 1 && c2 && us2.ref == 1 && c3 && r_rem == 0);
+        ITfContextOwnerServices_Release(cos);
+    }
+    return S_OK;
+}
+static ITfEditSessionVtbl g_ues_vtbl = { ues_qi, ues_addref, ues_release, ues_do };
+
 static void test_h13d_11_msctf_unwind(void)
 {
     ITfThreadMgr *tm = NULL;
@@ -823,25 +1101,44 @@ static void test_h13d_11_msctf_unwind(void)
     CHECK(ITfThreadMgr_QueryInterface(tm, &IID_ITfKeystrokeMgr, (void **)&km) == S_OK && km, "H13D-11: QI ITfKeystrokeMgr");
 
     if (km && dm && ctx) {
+        /* 11a: dispatch_key OnKeyDown SEH unwind */
         ThrowKeySink ks = { { &g_tks_vtbl }, 1 };
         TfClientId tip = cid + 1;
-        CHECK(ITfKeystrokeMgr_AdviseKeyEventSink(km, tip, &ks.iface, TRUE) == S_OK, "H13D-11: AdviseKeyEventSink");
+        CHECK(ITfKeystrokeMgr_AdviseKeyEventSink(km, tip, &ks.iface, TRUE) == S_OK, "H13D-11a: AdviseKeyEventSink");
 
         ULONG ctx_before = peek_ref(ctx);
         ULONG dm_before = peek_ref(dm);
         LONG ks_before = ks.ref;
         BOOL eaten = FALSE;
         int caught = CATCH_EXC(ITfKeystrokeMgr_KeyDown(km, 'A', 0, &eaten));
-        CHECK(caught && g_caught_code == TEST_EXC_CODE, "H13D-11: caught SEH from OnKeyDown");
-        CHECK(peek_ref(ctx) == ctx_before, "H13D-11: dispatch_key leaked ctx (before=%lu after=%lu)",
+        CHECK(caught && g_caught_code == TEST_EXC_CODE, "H13D-11a: caught SEH from OnKeyDown");
+        CHECK(peek_ref(ctx) == ctx_before, "H13D-11a: dispatch_key leaked ctx (before=%lu after=%lu)",
               (unsigned long)ctx_before, (unsigned long)peek_ref(ctx));
-        CHECK(peek_ref(dm) == dm_before, "H13D-11: dispatch_key leaked focus dm (before=%lu after=%lu)",
+        CHECK(peek_ref(dm) == dm_before, "H13D-11a: dispatch_key leaked focus dm (before=%lu after=%lu)",
               (unsigned long)dm_before, (unsigned long)peek_ref(dm));
-        CHECK(ks.ref == ks_before, "H13D-11: dispatch_key leaked sink (before=%ld after=%ld)",
+        CHECK(ks.ref == ks_before, "H13D-11a: dispatch_key leaked sink (before=%ld after=%ld)",
               (long)ks_before, (long)ks.ref);
+
+        /* 11b (R1 #3): dispatch_key focus->Release() SEH unwind must release top */
+        DummyCtx dctx = { { &g_dctx_vtbl }, 1 };
+        ThrowFocusDocMgr tdm = { { &g_tdm_vtbl }, 1, tm, &dctx, 0 };
+        CHECK(ITfThreadMgr_SetFocus(tm, &tdm.iface) == S_OK, "H13D-11b: SetFocus mock dm");
+        caught = CATCH_EXC(ITfKeystrokeMgr_KeyDown(km, 'B', 0, &eaten));
+        CHECK(caught && g_caught_code == TEST_EXC_CODE, "H13D-11b: caught SEH from focus->Release");
+        CHECK(dctx.ref == 1 && tdm.ref == 1 && ks.ref == ks_before,
+              "H13D-11b: focus->Release unwind leaked top/dm/sink (dctx=%ld tdm=%ld ks=%ld)",
+              (long)dctx.ref, (long)tdm.ref, (long)ks.ref);
 
         ITfKeystrokeMgr_UnadviseKeyEventSink(km, tip);
         CHECK(ks.ref == 1, "H13D-11: sink refcount back to 1 (ref=%ld)", (long)ks.ref);
+
+        /* 11c & 11d: CompositionImpl::terminate_now & context_unserialize_property unwind */
+        UnwindEditSession ues = { { &g_ues_vtbl }, 1, ctx, 0, 0 };
+        HRESULT shr = E_FAIL;
+        CHECK(ITfContext_RequestEditSession(ctx, cid, &ues.iface, TF_ES_SYNC | TF_ES_READWRITE, &shr) == S_OK && shr == S_OK,
+              "H13D-11cd: RequestEditSession");
+        CHECK(ues.comp_ok, "H13D-11c: CompositionImpl::terminate_now SEH unwind leaked sink/comp");
+        CHECK(ues.unsec_ok, "H13D-11d: context_unserialize_property SEH unwind leaked stm/wire/range/bstr");
     }
 
     if (km) ITfKeystrokeMgr_Release(km);
@@ -1026,9 +1323,9 @@ static void test_h13d_19_dshow_unwind(void)
         SingleEnumPins sep = { { &g_sep_vtbl }, 1, &mpin.iface, 0 };
         ThrowFilter mf = { { &g_tf_vtbl }, 1, 0, &sep };
         int caught = CATCH_EXC(md->lpVtbl->put_Filter(md, (IUnknown *)&mf.iface));
-        CHECK(caught && sep.ref == 1 && mpin.ref == 1,
-              "H13D-19b: MediaDet::scan_filter_streams leaked COM refs (sep=%ld pin=%ld)",
-              (long)sep.ref, (long)mpin.ref);
+        CHECK(caught && sep.ref == 1 && mpin.ref == 1 && mf.ref == 1,
+              "H13D-19b: MediaDet::put_Filter/scan_filter_streams leaked COM refs (sep=%ld pin=%ld mf=%ld)",
+              (long)sep.ref, (long)mpin.ref, (long)mf.ref);
         md->lpVtbl->Release(md);
     }
 }

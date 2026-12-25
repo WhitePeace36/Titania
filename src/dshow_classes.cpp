@@ -16964,24 +16964,31 @@ public:
     HRESULT WINAPI put_Filter(tt::IUnknown *newVal) override
     {
         if (!tt_probe_com_iface(newVal, 3, true)) return E_POINTER;
+        tt::CallRefs refs;
+        auto rel_com = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
         IBaseFilter_ *raw = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = newVal->QueryInterface(IID_IBaseFilter, (void **)&raw); }
         if (hr < 0 || !raw) return hr < 0 ? hr : E_NOINTERFACE;
-        if (!tt_probe_com_slots(raw, { 4, 8, 10, 13 })) { tt::com_release_safe(raw); return E_NOINTERFACE; }
-        std::shared_ptr<IBaseFilter_> next = make_com_shared(raw, false);
+        refs.hold(raw, rel_com);
+        if (!tt_probe_com_slots(raw, { 4, 8, 10, 13 })) return E_NOINTERFACE;
 
         IGraphBuilder_ *raw_g = nullptr;
         hr = co_create_helper(CLSID_FilterGraph, IID_IGraphBuilder, (void **)&raw_g);
         if (hr < 0 || !raw_g) return hr < 0 ? hr : E_FAIL;
-        std::shared_ptr<IGraphBuilder_> g = make_com_shared(raw_g, false);
-        hr = g->AddFilter(next.get(), DSW("Source"));
+        refs.hold(raw_g, rel_com);
+        hr = raw_g->AddFilter(raw, DSW("Source"));
         if (hr < 0) return hr;
 
         std::vector<std::shared_ptr<AM_MEDIA_TYPE>> found;
         std::vector<double> fps_list;
         double dur = 0.0;
-        scan_filter_streams(next.get(), found, fps_list, dur);
+        scan_filter_streams(raw, found, fps_list, dur);
+
+        std::shared_ptr<IGraphBuilder_> g = make_com_shared(raw_g, false);
+        refs.give(raw_g);
+        std::shared_ptr<IBaseFilter_> next = make_com_shared(raw, false);
+        refs.give(raw);
 
         std::shared_ptr<IGraphBuilder_> old_g;
         std::shared_ptr<IBaseFilter_> old_f;
@@ -17069,25 +17076,33 @@ public:
         if (!newVal) return E_POINTER;
         std::u16string path;
         if (!safe_read_wstr(newVal, 4096, &path)) return E_POINTER;
+        tt::CallRefs refs;
+        auto rel_com = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
         IGraphBuilder_ *raw_g = nullptr;
         HRESULT hr = co_create_helper(CLSID_FilterGraph, IID_IGraphBuilder, (void **)&raw_g);
         if (hr < 0 || !raw_g) return hr < 0 ? hr : E_FAIL;
-        std::shared_ptr<IGraphBuilder_> g = make_com_shared(raw_g, false);
+        refs.hold(raw_g, rel_com);
         IBaseFilter_ *raw_src = nullptr;
-        hr = g->AddSourceFilter((const WCHAR *)path.c_str(), DSW("Source"), &raw_src);
+        hr = raw_g->AddSourceFilter((const WCHAR *)path.c_str(), DSW("Source"), &raw_src);
         if (hr < 0) return hr;
-        std::shared_ptr<IBaseFilter_> src = make_com_shared(raw_src, false);
+        if (raw_src) refs.hold(raw_src, rel_com);
 
         std::vector<std::shared_ptr<AM_MEDIA_TYPE>> found;
         std::vector<double> fps_list;
         double dur = 0.0;
         IMediaSeeking_ *ms = nullptr;
-        if (g->QueryInterface(IID_IMediaSeeking, (void **)&ms) >= 0 && ms) {
+        if (raw_g->QueryInterface(IID_IMediaSeeking, (void **)&ms) >= 0 && ms) {
+            refs.hold(ms, rel_com);
             LONGLONG d = 0;
             if (ms->GetDuration(&d) >= 0 && d > 0) dur = (double)d / 1e7;
-            ms->Release();
+            refs.undo(ms);
         }
-        scan_filter_streams(src.get(), found, fps_list, dur);
+        scan_filter_streams(raw_src, found, fps_list, dur);
+
+        std::shared_ptr<IGraphBuilder_> g = make_com_shared(raw_g, false);
+        refs.give(raw_g);
+        std::shared_ptr<IBaseFilter_> src = make_com_shared(raw_src, false);
+        if (raw_src) refs.give(raw_src);
 
         std::shared_ptr<IGraphBuilder_> old_g;
         std::shared_ptr<IBaseFilter_> old_f;

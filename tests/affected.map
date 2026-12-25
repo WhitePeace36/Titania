@@ -13571,3 +13571,4 @@ src/win32u_ext.cpp                   ^test_h13_w9a2_gdi_1440\b
 src/msctf.cpp                        ^test_h13_w9a2_gdi_1440\b
 src/dshow_classes.cpp                ^test_h13_w9a2_gdi_1440\b
 src/quartz.cpp                       ^test_h13_w9a2_gdi_1440\b
+tests/test_h13_w9a2_gdi_1440.c       ^test_h13_w9a2_gdi_1440\b

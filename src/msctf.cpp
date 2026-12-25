@@ -2919,9 +2919,9 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
                 tt::AppCall app;
                 fh->ptr->GetTop(&top);
             }
+            tt::UnwindUndo top_guard(top, [](void *p) { com_safe_release(static_cast<ITfContext_ *>(p)); });
             focus_guard.end();
             ComBox<ITfDocumentMgr_>::unref_holder(fh);
-            tt::UnwindUndo top_guard(top, [](void *p) { com_safe_release(static_cast<ITfContext_ *>(p)); });
             HRESULT hr = S_OK;
             if (sh && tt_probe_com_iface(sh->ptr, 8, true)) {
                 tt::AppCall app;
@@ -4697,17 +4697,19 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
     }
     ULONG got = 0;
     HRESULT rhr = S_OK;
-    if (hdr.cb > 0) {
-        tt::UnwindUndo stm_guard(owned_stm ? (void *)stm : nullptr, [](void *p) { com_safe_release(static_cast<ISeqStream_ *>(p)); });
+    {
         tt::UnwindUndo wire_guard(wire, free);
-        {
-            tt::AppCall app;
-            rhr = stm->Read(wire, hdr.cb, &got);
+        if (hdr.cb > 0) {
+            tt::UnwindUndo stm_guard(owned_stm ? (void *)stm : nullptr, [](void *p) { com_safe_release(static_cast<ISeqStream_ *>(p)); });
+            {
+                tt::AppCall app;
+                rhr = stm->Read(wire, hdr.cb, &got);
+            }
+            stm_guard.end();
         }
+        if (owned_stm) com_safe_release(stm);
         wire_guard.end();
-        stm_guard.end();
     }
-    if (owned_stm) com_safe_release(stm);
     if (rhr < 0) { free(wire); return rhr; }
     if (got < 2) { free(wire); return S_OK; }
 
