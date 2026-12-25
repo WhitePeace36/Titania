@@ -893,7 +893,9 @@ static std::vector<tt_object *> rel_incoming, rel_active;   /* 2-epoch quiescent
 static uint32_t rel_pending;                /* atomic gate: 1 while rel_incoming or rel_active is non-empty */
 static uint32_t rel_seen, rel_epoch;        /* rel_epoch: bumped whenever a new release epoch activates */
 static uint32_t reactor_active_mask = 1u;   /* bitmask of started reactor threads (bit id) */
-static uint32_t reactor_sleeping;           /* bitmask of reactors currently sleeping in epoll_wait (bit id) */
+static uint32_t reactor_sleeping;           /* bitmask of reactors currently sleeping in epoll_pwait (bit id) */
+static uint32_t reactor_kicked;             /* bitmask of reactors with an unconsumed SIG_SOCKWAKE kick */
+static pid_t reactor_tid[REACTOR_THREADS];  /* kernel TID of each reactor thread (published before sleeping) */
 static uint32_t armed_total;                /* atomic count of sockets ever armed; extra reactors start lazily at >= 2 */
 
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout);
@@ -988,36 +990,45 @@ static inline uint32_t rel_next_epoch()
     __atomic_store_n(&rel_epoch, ep, __ATOMIC_SEQ_CST);
     return ep;
 }
-static void rel_quiescent(int id, uint32_t *my_ep, bool from_wake)
+static void wake_sleeping_reactors(uint32_t wake_mask)
+{
+    uint32_t kick = wake_mask & ~__atomic_fetch_or(&reactor_kicked, wake_mask, __ATOMIC_ACQ_REL);
+    if (!kick) return;
+    pid_t pid = getpid();
+    for (int j = 0; j < REACTOR_THREADS; j++) {
+        if (!(kick & (1u << j))) continue;
+        pid_t tid = __atomic_load_n(&reactor_tid[j], __ATOMIC_ACQUIRE);
+        if (!tid || syscall(SYS_tgkill, pid, tid, SIG_SOCKWAKE) != 0)
+            __atomic_and_fetch(&reactor_kicked, ~(1u << j), __ATOMIC_RELEASE);
+    }
+}
+static void rel_quiescent(int id, uint32_t *my_ep)
 {
     std::vector<tt_object *> to_free;
-    bool wake_peer = false;
-    bool already_seen = false;
+    uint32_t wake_mask = 0;
     {
         tt::ScopedLock l(rel_lock);
         uint32_t mask = __atomic_load_n(&reactor_active_mask, __ATOMIC_ACQUIRE);
         if (!rel_active.empty()) {
             uint32_t ep = __atomic_load_n(&rel_epoch, __ATOMIC_RELAXED);
             uint32_t bit = 1u << id;
-            bool newly = !(rel_seen & bit);
             *my_ep = ep;
             rel_seen |= bit;
             if ((rel_seen & mask) == mask) {
                 to_free.swap(rel_active);
                 if (!rel_incoming.empty()) {
-                    rel_active.swap(rel_incoming);
-                    rel_seen = 0;
-                    rel_next_epoch();
-                    wake_peer = (mask & __atomic_load_n(&reactor_sleeping, __ATOMIC_SEQ_CST)) != 0;
+                    if (mask == bit) {
+                        to_free.insert(to_free.end(), rel_incoming.begin(), rel_incoming.end());
+                        rel_incoming.clear();
+                        __atomic_store_n(&rel_pending, 0u, __ATOMIC_RELEASE);
+                    } else {
+                        rel_active.swap(rel_incoming);
+                        rel_seen = bit;
+                        *my_ep = rel_next_epoch();
+                        wake_mask = (mask & ~bit) & __atomic_load_n(&reactor_sleeping, __ATOMIC_SEQ_CST);
+                    }
                 } else {
                     __atomic_store_n(&rel_pending, 0u, __ATOMIC_RELEASE);
-                }
-            } else {
-                uint32_t missing = mask & ~rel_seen;
-                uint32_t slp = __atomic_load_n(&reactor_sleeping, __ATOMIC_SEQ_CST);
-                if ((newly || from_wake) && (missing & slp)) {
-                    wake_peer = true;
-                    already_seen = !newly;
                 }
             }
         } else {
@@ -1025,10 +1036,7 @@ static void rel_quiescent(int id, uint32_t *my_ep, bool from_wake)
         }
     }
     for (tt_object *o : to_free) tt_object_release(o);
-    if (wake_peer) {
-        if (already_seen) sched_yield();
-        uint64_t one = 1; ssize_t r = write(ep_wake, &one, 8); (void)r;
-    }
+    if (wake_mask) wake_sleeping_reactors(wake_mask);
 }
 static void *reactor(void *arg);
 static void extra_reactors_start(int from, int to)
@@ -1054,6 +1062,8 @@ static void *reactor(void *arg)
     if (id == 0) snprintf(nm, sizeof nm, "tt-sockets");
     else snprintf(nm, sizeof nm, "tt-sockets-%d", id);
     pthread_setname_np(pthread_self(), nm);   /* (scheduler rules such as ananicy's can find it, as tt-io_uring) */
+    const sigset_t *open_mask = sockwake_open_mask();
+    __atomic_store_n(&reactor_tid[id], sockwake_tid, __ATOMIC_RELEASE);
     epoll_event evs[16];
     std::vector<done_op> done;
     std::vector<afd_poll *> pdone;
@@ -1066,13 +1076,22 @@ static void *reactor(void *arg)
         if (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_SEQ_CST) &&
                              my_rel_epoch != __atomic_load_n(&rel_epoch, __ATOMIC_SEQ_CST), 0)) {
             __atomic_and_fetch(&reactor_sleeping, ~(1u << id), __ATOMIC_ACQ_REL);
-            rel_quiescent(id, &my_rel_epoch, false);
+            rel_quiescent(id, &my_rel_epoch);
             continue;
         }
-        int n = epoll_wait(ep_fd, evs, 16, wait);
-        __atomic_and_fetch(&reactor_sleeping, ~(1u << id), __ATOMIC_ACQ_REL);
+        int n = epoll_pwait(ep_fd, evs, 16, wait, open_mask);
+        __atomic_and_fetch(&reactor_sleeping, ~(1u << id), __ATOMIC_SEQ_CST);
         if (n < 0) {   /* keep serving: a dead reactor left every queued OVERLAPPED pending for good */
-            if (errno != EINTR) { TT_TRACE("winsock reactor: epoll_wait failed: errno %d\n", errno); poll(nullptr, 0, 10); }
+            if (errno == EINTR) {
+                if (__builtin_expect(__atomic_load_n(&reactor_kicked, __ATOMIC_ACQUIRE) & (1u << id), 0))
+                    __atomic_and_fetch(&reactor_kicked, ~(1u << id), __ATOMIC_SEQ_CST);
+            } else {
+                TT_TRACE("winsock reactor: epoll_wait failed: errno %d\n", errno);
+                poll(nullptr, 0, 10);
+            }
+            if (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_ACQUIRE) &&
+                                 my_rel_epoch != __atomic_load_n(&rel_epoch, __ATOMIC_ACQUIRE), 0))
+                rel_quiescent(id, &my_rel_epoch);
             continue;
         }
         if (extras_stage < 2) {
@@ -1080,28 +1099,39 @@ static void *reactor(void *arg)
             if (extras_stage == 0 && armed >= 2u) { extras_stage = 1; extra_reactors_start(1, 2); }
             if (extras_stage == 1 && armed >= 6u) { extras_stage = 2; extra_reactors_start(2, REACTOR_THREADS); }
         }
-        bool woke_ep = false;
         for (int i = 0; i < n; i++) {
             if (!evs[i].data.ptr) {
                 uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r;
-                woke_ep = true;
                 continue;
             }
-            if (evs[i].data.ptr == &nt_fd) { notify_drain(); continue; }
-            if (evs[i].data.ptr == &et_fd) { ev_et_drain(); continue; }
+            if (evs[i].data.ptr == &nt_fd) {
+                notify_drain();
+                epoll_event re = {}; re.events = EPOLLIN | EPOLLONESHOT; re.data.ptr = &nt_fd;
+                epoll_ctl(ep_fd, EPOLL_CTL_MOD, nt_fd, &re);
+                continue;
+            }
+            if (evs[i].data.ptr == &et_fd) {
+                ev_et_drain();
+                epoll_event re = {}; re.events = EPOLLIN | EPOLLONESHOT; re.data.ptr = &et_fd;
+                epoll_ctl(ep_fd, EPOLL_CTL_MOD, et_fd, &re);
+                continue;
+            }
             tt_sock *s = (tt_sock *)evs[i].data.ptr;   /* alive: its registration reference is released after this batch at the earliest */
             run_sock_event(s, evs[i].events, done, pdone);
         }
         if (__builtin_expect(__atomic_load_n(&rel_pending, __ATOMIC_ACQUIRE) &&
-                             (woke_ep || my_rel_epoch != __atomic_load_n(&rel_epoch, __ATOMIC_ACQUIRE)), 0))
-            rel_quiescent(id, &my_rel_epoch, woke_ep);
+                             my_rel_epoch != __atomic_load_n(&rel_epoch, __ATOMIC_ACQUIRE), 0))
+            rel_quiescent(id, &my_rel_epoch);
     }
     return nullptr;
 }
 static bool reactor_start()
 {
     int efd = epoll_create1(EPOLL_CLOEXEC), wfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), nfd = epoll_create1(EPOLL_CLOEXEC), tfd = epoll_create1(EPOLL_CLOEXEC), err = 0;
-    epoll_event e = {}, n = {}, te = {}; e.events = EPOLLIN | EPOLLET; n.events = te.events = EPOLLIN; e.data.ptr = nullptr; n.data.ptr = &nt_fd; te.data.ptr = &et_fd;
+    epoll_event e = {}, n = {}, te = {};
+    e.events = EPOLLIN | EPOLLET;
+    n.events = te.events = EPOLLIN | EPOLLONESHOT;   /* nested epoll rejects EPOLLEXCLUSIVE; ONESHOT wakes one reactor */
+    e.data.ptr = nullptr; n.data.ptr = &nt_fd; te.data.ptr = &et_fd;
     if (efd < 0 || wfd < 0 || nfd < 0 || tfd < 0 || epoll_ctl(efd, EPOLL_CTL_ADD, wfd, &e) || epoll_ctl(efd, EPOLL_CTL_ADD, nfd, &n) || epoll_ctl(efd, EPOLL_CTL_ADD, tfd, &te)) err = errno;
     if (!err) {
         ep_fd = efd; ep_wake = wfd; nt_fd = nfd; et_fd = tfd;
@@ -1131,7 +1161,7 @@ bool tt_ws2::reactor_ensure()
 }
 void tt_ws2::defer_release(tt_object *o)
 {
-    bool wake = false;
+    uint32_t wake_mask = 0;
     {
         tt::ScopedLock l(rel_lock);
         if (rel_active.empty()) {
@@ -1140,14 +1170,12 @@ void tt_ws2::defer_release(tt_object *o)
             rel_next_epoch();
             __atomic_store_n(&rel_pending, 1u, __ATOMIC_SEQ_CST);
             uint32_t mask = __atomic_load_n(&reactor_active_mask, __ATOMIC_ACQUIRE);
-            wake = (mask & __atomic_load_n(&reactor_sleeping, __ATOMIC_SEQ_CST)) != 0;
+            wake_mask = mask & __atomic_load_n(&reactor_sleeping, __ATOMIC_SEQ_CST);
         } else {
             rel_incoming.push_back(o);
         }
     }
-    if (wake) {
-        uint64_t one = 1; ssize_t r = write(ep_wake, &one, 8); (void)r;
-    }
+    if (wake_mask) wake_sleeping_reactors(wake_mask);
 }
 void tt_ws2::signal_event(tt_object *ev)
 {

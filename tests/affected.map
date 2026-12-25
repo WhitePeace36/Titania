@@ -12743,3 +12743,7 @@ tests/test_p1_cfb_w18_1440.c         ^test_p1_cfb_w18_1440\b
 src/msvcrt_printf.cpp                ^test_bdo_crt_perf_1440\b
 src/msvcrt.cpp                       ^test_bdo_crt_perf_1440\b
 tests/test_bdo_crt_perf_1440.c       ^test_bdo_crt_perf_1440\b
+# test_wwm_sock_lfh_1440: WWM P1 tt-sockets epoll + LFH scattered/trim perf
+src/ws2_32.cpp                       ^test_wwm_sock_lfh_1440\b
+src/kernel32_heap.cpp                ^test_wwm_sock_lfh_1440\b
+tests/test_wwm_sock_lfh_1440.c       ^test_wwm_sock_lfh_1440\b

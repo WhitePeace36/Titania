@@ -1578,7 +1578,6 @@ struct alignas(64) lfh_class {
     unsigned nlocks;       /* times a call took the lock (TitaniaHeapTest, lfh_trim) */
     uint32_t depot_slabs;  /* the slabs its magazines are from, counted once for each */
     lfh_mag *depot;        /* magazines a thread had no use for: full, but any may have given some to threads that want few (its slabs count in full until it is empty or taken) */
-    unsigned trim_mark;    /* nlocks when lfh_trim was here last */
     uint32_t cap;
     uint32_t stride;
     uint32_t capacity;
@@ -1779,7 +1778,7 @@ static bool lfh_mag_scattered(lfh_mag *m)
         seen[b / 32] |= bit;
     }
     m->slabs = slabs;
-    return slabs > 2 && slabs * 4 > m->n;
+    return slabs > 3 && slabs * 2 > m->n;
 }
 
 /* Lock-free per-thread cache of one heap's LFH slots (allocated on host heap, zero guest pollution): per class the
@@ -1794,8 +1793,9 @@ struct lfh_tcache {
     lfh_mag *mag[LFH_NCLASSES], *spare[LFH_NCLASSES];
     uint8_t *fresh[LFH_NCLASSES], *fresh_end[LFH_NCLASSES];
     uint16_t want[LFH_NCLASSES];   /* how many slots it takes at once: 0 before its first block of the class, then 1, 2, 4 ... */
-    uint16_t trim_n[LFH_NCLASSES];   /* slots in the class's magazines when lfh_trim was here last */
-    unsigned trim_at;
+    uint16_t trim_n[LFH_NCLASSES];      /* slots in the class's magazines when lfh_trim was here last */
+    uint32_t trim_locks[LFH_NCLASSES];  /* c->nlocks when lfh_trim saw a non-empty depot here last */
+    unsigned trim_at, trim_tick;
     uint64_t used;   /* the classes with a want: all others are as in a new cache */
     xheap *heap;
 };
@@ -2307,25 +2307,36 @@ static bool lfh_depot_push(lfh_state *lfh, lfh_class *c, lfh_mag *m)
     pthread_mutex_unlock(&c->lock);
     return ok;
 }
-/* With every call that needs a lock a look at one other class in turn: what this thread keeps of a size it does not use any
- * more goes back, and a magazine of a depot that nobody uses */
+/* Every 4 slow-path calls, inspect one other class in turn: gradually return magazines of a
+ * size this thread no longer uses (spare first, then mag) and pop one idle depot magazine
+ * without dirtying shared lfh_class cache lines when the depot is empty. */
 static void lfh_trim(xheap *h, lfh_tcache *tc, unsigned but)
 {
+    if (++tc->trim_tick & 3u) return;
     unsigned ci = tc->trim_at++ % LFH_NCLASSES;
     if (ci == but) return;
     lfh_class *c = &h->lfh->cls[ci];
     lfh_mag *m = lfh_tc_mag(tc, ci), *sp = tc->spare[ci];
     lfh_slab *dead = NULL;
-    if (m->n + sp->n && m->n + sp->n == tc->trim_n[ci]) {
-        lfh_return_mag(c, m, &dead);
-        lfh_tc_use(tc, ci, m);
-        lfh_return_mag(c, sp, &dead);
-        if (tc->want[ci] > lfh_mag_min(ci)) lfh_tc_want(tc, ci, lfh_mag_min(ci));
+    uint32_t total = m->n + sp->n;
+    if (total && total == tc->trim_n[ci]) {
+        if (sp->n) {
+            lfh_return_mag(c, sp, &dead);
+        } else {
+            lfh_return_mag(c, m, &dead);
+            lfh_tc_use(tc, ci, m);
+            if (tc->want[ci] > lfh_mag_min(ci)) lfh_tc_want(tc, ci, lfh_mag_min(ci));
+        }
     }
     tc->trim_n[ci] = (uint16_t)(m->n + sp->n);
-    if (__atomic_load_n(&c->depot, __ATOMIC_RELAXED) && __atomic_load_n(&c->nlocks, __ATOMIC_RELAXED) == __atomic_load_n(&c->trim_mark, __ATOMIC_RELAXED))
-        if (lfh_mag *d = lfh_depot_pop(h->lfh, c)) { lfh_return_mag(c, d, &dead); lfh_mag_free(d); }
-    __atomic_store_n(&c->trim_mark, __atomic_load_n(&c->nlocks, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    if (__atomic_load_n(&c->depot, __ATOMIC_RELAXED)) {
+        uint32_t nl = __atomic_load_n(&c->nlocks, __ATOMIC_RELAXED);
+        if (nl == tc->trim_locks[ci]) {
+            if (lfh_mag *d = lfh_depot_pop(h->lfh, c)) { lfh_return_mag(c, d, &dead); lfh_mag_free(d); }
+            nl = __atomic_load_n(&c->nlocks, __ATOMIC_RELAXED);
+        }
+        tc->trim_locks[ci] = nl;
+    }
     if (dead) lfh_free_slabs(lfh_retire_slabs_ctx(h, dead, false, false));
 }
 static void lfh_depot_drop(lfh_state *lfh, lfh_class *c, lfh_slab **dead_out)
@@ -2675,8 +2686,8 @@ static WINAPI __attribute__((noinline)) DWORD lfh_free_slow(lfh_tcache *tc, xhea
     lfh_slab *dead = NULL;
     if (claimed && tc) {
         lfh_mag *m = lfh_tc_mag(tc, ci), *e = tc->spare[ci];
-        const uint32_t room = m->room;
-        if (m->n && lfh_mag_scattered(m)) {
+        const uint32_t room = m->room, scatter_min = ci < 32u ? 16u : 4u;
+        if (m->n && (m->n >= scatter_min || m->n != m->cap || m->n >= room) && lfh_mag_scattered(m)) {
             lfh_return_mag(c, m, &dead);
             m->cap = lfh_mag_min(ci);
         } else if (m->n && m->n == m->cap && m->n < room) {
