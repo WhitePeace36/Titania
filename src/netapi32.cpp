@@ -4244,7 +4244,7 @@ static WINAPI DWORD tt_NetLocalGroupSetInfo(LPCWSTR servername, LPCWSTR groupnam
     LocalGroupRec *g = st.find_local_group_locked(gname);
     if (!g) return NERR_GroupNotFound_;
     if (set_name) {
-        if (!valid_account_name(new_name, 256)) { if (parm_err) *parm_err = 1; return ERROR_INVALID_NAME; }
+        if (!valid_account_name(new_name, 256)) { lk.unlock(); if (parm_err) *parm_err = 1; return ERROR_INVALID_NAME; }
         if (!ieq_u16(new_name, g->name) && st.find_local_group_locked(new_name)) return ERR_ALIAS_EXISTS_;
         g->name = new_name;
     }

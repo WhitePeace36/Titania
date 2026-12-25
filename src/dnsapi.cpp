@@ -6480,14 +6480,16 @@ static WINAPI DWORD tt_DnsSetConfigDword(DWORD flag, const WCHAR *adapter, DWORD
 static WINAPI DWORD tt_DnsSetConfigValue(DWORD flag, const WCHAR *adapter, const BYTE *data, DWORD len, DWORD extra)
 {
     (void)extra;
-    if (len && (!data || !tt_mem_readable(data, len))) return ERROR_INVALID_PARAMETER;
+    if (len > 65536u || (len && (!data || !tt_mem_readable(data, len)))) return ERROR_INVALID_PARAMETER;
     std::u16string a;
     if (adapter && !dns26_wstr(adapter, a, 256)) return ERROR_INVALID_PARAMETER;
     std::string key = std::to_string(flag) + ":" + dns26_u16_to_u8(a);
+    std::vector<BYTE> copy;
+    if (len) copy.assign(data, data + len);
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_cfg_vals) g_dns_cfg_vals = new (std::nothrow) std::unordered_map<std::string, std::vector<BYTE>>;
     if (!g_dns_cfg_vals) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
-    if (len) (*g_dns_cfg_vals)[key].assign(data, data + len);
+    if (len) (*g_dns_cfg_vals)[key] = std::move(copy);
     else g_dns_cfg_vals->erase(key);
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
@@ -6614,12 +6616,14 @@ static WINAPI DWORD tt_DnsSetWellKnownServerProperty(const WCHAR *srv, DWORD pro
 {
     std::u16string s;
     if (!srv || !dns26_wstr(srv, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
-    if (len && (!data || !tt_mem_readable(data, len))) return ERROR_INVALID_PARAMETER;
+    if (len > 65536u || (len && (!data || !tt_mem_readable(data, len)))) return ERROR_INVALID_PARAMETER;
     std::string k = dns26_u16_to_u8(s) + ":" + std::to_string(prop_id);
+    std::vector<BYTE> copy;
+    if (len) copy.assign((const BYTE *)data, (const BYTE *)data + len);
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_wk_props) g_dns_wk_props = new (std::nothrow) std::unordered_map<std::string, std::vector<BYTE>>;
     if (!g_dns_wk_props) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
-    (*g_dns_wk_props)[k].assign((const BYTE *)data, (const BYTE *)data + len);
+    (*g_dns_wk_props)[k] = std::move(copy);
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
 }
@@ -6656,10 +6660,11 @@ static WINAPI DWORD tt_DnsSetQueryRetryTimeouts(DWORD cnt, const DWORD *timeouts
     (void)a3; (void)a4; (void)a5; (void)a6;
     if (!cnt || cnt > 32 || !timeouts || !tt_mem_readable(timeouts, (size_t)cnt * sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
+    std::vector<DWORD> copy(timeouts, timeouts + cnt);
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_retry_timeouts) g_dns_retry_timeouts = new (std::nothrow) std::vector<DWORD>;
     if (!g_dns_retry_timeouts) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
-    g_dns_retry_timeouts->assign(timeouts, timeouts + cnt);
+    *g_dns_retry_timeouts = std::move(copy);
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
 }
@@ -6917,10 +6922,12 @@ static WINAPI DWORD tt_DnsSetNrptRule(const void *rule, const WCHAR *name, BOOL 
     std::u16string nm;
     if (!rule || !tt_mem_readable(rule, 16) || !name || !dns26_wstr(name, nm, 256) || nm.empty())
         return ERROR_INVALID_PARAMETER;
+    BYTE raw[16];
+    memcpy(raw, rule, 16);
     pthread_mutex_lock(&g_dns26_mu);
     if (!g_dns_nrpt_rules) g_dns_nrpt_rules = new (std::nothrow) std::unordered_map<std::u16string, std::vector<BYTE>>;
     if (!g_dns_nrpt_rules) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
-    (*g_dns_nrpt_rules)[nm].assign((const BYTE *)rule, (const BYTE *)rule + 16);
+    (*g_dns_nrpt_rules)[nm].assign(raw, raw + 16);
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
 }

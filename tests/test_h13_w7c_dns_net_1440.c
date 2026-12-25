@@ -435,12 +435,22 @@ typedef struct {
     uintptr_t handle;
 } TEST_HOSTS_CTX;
 
+typedef struct {
+    LPWSTR lgrpi1_name;
+    LPWSTR lgrpi1_comment;
+} TEST_LOCALGROUP_INFO_1;
+
 typedef DWORD (WINAPI *pNetSchedAdd_t)(LPCWSTR, LPBYTE, LPDWORD);
 typedef DWORD (WINAPI *pNetSchedDel_t)(LPCWSTR, DWORD, DWORD);
 typedef DWORD (WINAPI *pNetShareCheck_t)(LPCWSTR, LPCWSTR, LPDWORD);
+typedef DWORD (WINAPI *pNetLgSetInfo_t)(LPCWSTR, LPCWSTR, DWORD, LPBYTE, LPDWORD);
 typedef BOOL  (WINAPI *pHostsOpen_t)(TEST_HOSTS_CTX *);
 typedef BOOL  (WINAPI *pHostsRead_t)(TEST_HOSTS_CTX *);
 typedef void  (WINAPI *pHostsClose_t)(TEST_HOSTS_CTX *);
+typedef DWORD (WINAPI *pDnsSetCfgVal_t)(DWORD, const WCHAR *, const BYTE *, DWORD, DWORD);
+typedef DWORD (WINAPI *pDnsSetWkProp_t)(const WCHAR *, DWORD, const void *, DWORD);
+typedef DWORD (WINAPI *pDnsSetRetry_t)(DWORD, const DWORD *, void *, void *, void *, void *);
+typedef DWORD (WINAPI *pDnsSetNrpt_t)(const void *, const WCHAR *, BOOL);
 typedef DWORD (WINAPI *pDhcpv6IsEn_t)(WCHAR *, BOOL *);
 typedef DWORD (WINAPI *pDhcpv6SetUC_t)(WCHAR *, DWORD, BYTE *);
 
@@ -465,7 +475,12 @@ static DWORD WINAPI flipper_thread(void *p)
 struct net_race_arg {
     pNetSchedAdd_t fn_add;
     pNetShareCheck_t fn_chk;
+    pNetLgSetInfo_t fn_lgset;
     pHostsRead_t fn_hread;
+    pDnsSetCfgVal_t fn_setcfg;
+    pDnsSetWkProp_t fn_setwk;
+    pDnsSetRetry_t fn_setret;
+    pDnsSetNrpt_t fn_setnrpt;
     pDhcpv6IsEn_t fn_v6en;
     pDhcpv6SetUC_t fn_v6uc;
     BYTE *page;
@@ -486,32 +501,58 @@ static void run_race_once(void *p)
         a->fn_v6en((WCHAR *)L"lo", (BOOL *)a->page);
     } else if (a->which == 4) {
         a->fn_v6uc((WCHAR *)L"lo", 16, a->page);
+    } else if (a->which == 5) {
+        TEST_LOCALGROUP_INFO_1 lgi = { (LPWSTR)L"bad/name", (LPWSTR)L"c" };
+        a->fn_lgset(NULL, L"Guests", 1, (LPBYTE)&lgi, (LPDWORD)a->page);
+    } else if (a->which == 6) {
+        a->fn_setcfg(1, NULL, a->page, 16, 0);
+    } else if (a->which == 7) {
+        a->fn_setwk(L"1.1.1.1", 1, a->page, 16);
+    } else if (a->which == 8) {
+        a->fn_setret(4, (const DWORD *)a->page, NULL, NULL, NULL, NULL);
+    } else if (a->which == 9) {
+        a->fn_setnrpt(a->page, L".h13w7c.invalid", FALSE);
     }
 }
 
 static void test_h13s_11_off_lock_races(void)
 {
-    pNetSchedAdd_t   fn_add  = (pNetSchedAdd_t)(void *)GetProcAddress(g_net, "NetScheduleJobAdd");
-    pNetSchedDel_t   fn_del  = (pNetSchedDel_t)(void *)GetProcAddress(g_net, "NetScheduleJobDel");
-    pNetShareCheck_t fn_chk  = (pNetShareCheck_t)(void *)GetProcAddress(g_net, "NetShareCheck");
-    pHostsOpen_t     fn_ho   = (pHostsOpen_t)(void *)GetProcAddress(g_dns, "HostsFile_Open");
-    pHostsRead_t     fn_hr   = (pHostsRead_t)(void *)GetProcAddress(g_dns, "HostsFile_ReadLine");
-    pHostsClose_t    fn_hc   = (pHostsClose_t)(void *)GetProcAddress(g_dns, "HostsFile_Close");
-    pDhcpv6IsEn_t    fn_v6en = (pDhcpv6IsEn_t)(void *)GetProcAddress(g_dhcp6, "Dhcpv6IsEnabled");
-    pDhcpv6SetUC_t   fn_v6uc = (pDhcpv6SetUC_t)(void *)GetProcAddress(g_dhcp6, "Dhcpv6SetUserClass");
-    CHECK(fn_add && fn_del && fn_chk && fn_ho && fn_hr && fn_hc && fn_v6en && fn_v6uc,
+    pNetSchedAdd_t   fn_add     = (pNetSchedAdd_t)(void *)GetProcAddress(g_net, "NetScheduleJobAdd");
+    pNetSchedDel_t   fn_del     = (pNetSchedDel_t)(void *)GetProcAddress(g_net, "NetScheduleJobDel");
+    pNetShareCheck_t fn_chk     = (pNetShareCheck_t)(void *)GetProcAddress(g_net, "NetShareCheck");
+    pNetLgSetInfo_t  fn_lgset   = (pNetLgSetInfo_t)(void *)GetProcAddress(g_net, "NetLocalGroupSetInfo");
+    pHostsOpen_t     fn_ho      = (pHostsOpen_t)(void *)GetProcAddress(g_dns, "HostsFile_Open");
+    pHostsRead_t     fn_hr      = (pHostsRead_t)(void *)GetProcAddress(g_dns, "HostsFile_ReadLine");
+    pHostsClose_t    fn_hc      = (pHostsClose_t)(void *)GetProcAddress(g_dns, "HostsFile_Close");
+    pDnsSetCfgVal_t  fn_setcfg  = (pDnsSetCfgVal_t)(void *)GetProcAddress(g_dns, "DnsSetConfigValue");
+    pDnsSetWkProp_t  fn_setwk   = (pDnsSetWkProp_t)(void *)GetProcAddress(g_dns, "DnsSetWellKnownServerProperty");
+    pDnsSetRetry_t   fn_setret  = (pDnsSetRetry_t)(void *)GetProcAddress(g_dns, "DnsSetQueryRetryTimeouts");
+    pDnsSetNrpt_t    fn_setnrpt = (pDnsSetNrpt_t)(void *)GetProcAddress(g_dns, "DnsSetNrptRule");
+    pDhcpv6IsEn_t    fn_v6en    = (pDhcpv6IsEn_t)(void *)GetProcAddress(g_dhcp6, "Dhcpv6IsEnabled");
+    pDhcpv6SetUC_t   fn_v6uc    = (pDhcpv6SetUC_t)(void *)GetProcAddress(g_dhcp6, "Dhcpv6SetUserClass");
+    CHECK(fn_add && fn_del && fn_chk && fn_lgset && fn_ho && fn_hr && fn_hc &&
+          fn_setcfg && fn_setwk && fn_setret && fn_setnrpt && fn_v6en && fn_v6uc,
           "H13S-11 exports missing");
-    if (!fn_add || !fn_del || !fn_chk || !fn_ho || !fn_hr || !fn_hc || !fn_v6en || !fn_v6uc) return;
+    if (!fn_add || !fn_del || !fn_chk || !fn_lgset || !fn_ho || !fn_hr || !fn_hc ||
+        !fn_setcfg || !fn_setwk || !fn_setret || !fn_setnrpt || !fn_v6en || !fn_v6uc) return;
 
     BYTE *page = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(page != NULL, "VirtualAlloc race page");
     if (!page) return;
 
-    /* Sanity checks without race */
+    /* Sanity checks without race + oversized len caps on DnsSetConfigValue / DnsSetWellKnownServerProperty */
     DWORD type = 0;
     CHECK(fn_chk(NULL, L"C:\\", &type) == 0 && type != 0, "NetShareCheck(C:\\) failed");
     BOOL v6en = FALSE;
     CHECK(fn_v6en((WCHAR *)L"lo", &v6en) == 0, "Dhcpv6IsEnabled(lo) failed");
+    DWORD perr = 0;
+    TEST_LOCALGROUP_INFO_1 bad_lgi = { (LPWSTR)L"bad/name", (LPWSTR)L"c" };
+    CHECK(fn_lgset(NULL, L"Guests", 1, (LPBYTE)&bad_lgi, &perr) == ERROR_INVALID_NAME && perr == 1,
+          "NetLocalGroupSetInfo invalid name perr=%lu", (unsigned long)perr);
+    CHECK(fn_setcfg(1, NULL, page, 0x40000000u, 0) == ERROR_INVALID_PARAMETER,
+          "DnsSetConfigValue(len=0x40000000) must return ERROR_INVALID_PARAMETER");
+    CHECK(fn_setwk(L"1.1.1.1", 1, page, 0x40000000u) == ERROR_INVALID_PARAMETER,
+          "DnsSetWellKnownServerProperty(len=0x40000000) must return ERROR_INVALID_PARAMETER");
 
     TEST_HOSTS_CTX *hctx = (TEST_HOSTS_CTX *)page;
     BOOL hopen = fn_ho(hctx);
@@ -521,12 +562,15 @@ static void test_h13s_11_off_lock_races(void)
     HANDLE th = CreateThread(NULL, 0, flipper_thread, &rs, 0, NULL);
     CHECK(th != NULL, "CreateThread flipper");
     if (th) {
-        struct net_race_arg a = { fn_add, fn_chk, fn_hr, fn_v6en, fn_v6uc, page, 0 };
+        struct net_race_arg a = {
+            fn_add, fn_chk, fn_lgset, fn_hr, fn_setcfg, fn_setwk, fn_setret, fn_setnrpt,
+            fn_v6en, fn_v6uc, page, 0
+        };
         struct seh_node n = { 0, 0 };
-        for (int which = 0; which < 5; which++) {
+        for (int which = 0; which < 10; which++) {
             if (which == 2 && !hopen) continue;
             a.which = which;
-            int iters = (which == 3 || which == 4) ? 200 : 400;
+            int iters = (which == 3 || which == 4) ? 200 : 300;
             for (int k = 0; k < iters; k++) {
                 seh_call(run_race_once, &a, &n);
             }
@@ -536,12 +580,13 @@ static void test_h13s_11_off_lock_races(void)
         CloseHandle(th);
     }
 
-    /* Clean up schedule jobs & hosts handle */
+    /* Clean up schedule jobs, hosts handle & config state */
     fn_del(NULL, 1, 0xFFFFFFFFu);
     if (hopen) {
         *hctx = hcopy;
         fn_hc(hctx);
     }
+    fn_setcfg(1, NULL, NULL, 0, 0);
     fn_v6uc((WCHAR *)L"lo", 0, NULL);
     VirtualFree(page, 0, MEM_RELEASE);
 }
