@@ -5269,7 +5269,6 @@ static void raise_page_code(uint8_t *at, uint32_t raise_rva, uint32_t iat_rva, u
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 {
     if (!strcmp(lname, "win32u")) tt_win32u_init();
-    warm_builtin_export_index();
     std::vector<uint8_t> rsrc;
     builtin_eat_plan kept = {};   /* (a base DLL's fixed sections are not measured: nothing kept) */
     builtin_layout L = layout_with_rsrc(lname, true, rsrc, &kept);
@@ -6882,6 +6881,7 @@ static bool other_arch_image(const char *path)
     tt_pe_dir(&pv, 14u, &clr, nullptr);
     return !clr;
 }
+extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap);
 static bool search_order(const char *name, char *out, size_t outsz, bool system, bool skip_stub, char (&other_hit)[4096])
 {
     char fname[4096];
@@ -7015,6 +7015,10 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
         };
         static pthread_mutex_t path_cache_lk = PTHREAD_MUTEX_INITIALIZER;
         static path_dir_cache *g_path_cache;
+        auto is_dos_mapped = [](char drv) -> bool {
+            char dos_tmp[PATH_MAX];
+            return tt_dos_device_lookup_drive((char)(drv | 0x20), dos_tmp, sizeof dos_tmp);
+        };
         const char *pfx = tt_prefix ? tt_prefix : "";
         std::string raw_key(path);
         std::vector<path_dir_entry> dirs;
@@ -7028,9 +7032,8 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
                 char *save = NULL;
                 for (char *d = strtok_r(path, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
                     if (!*d) continue;
-                    bool fixed = ((((d[0] >= 'A' && d[0] <= 'Z') || (d[0] >= 'a' && d[0] <= 'z')) &&
-                                   d[1] == ':' && (d[2] == '\\' || d[2] == '/')) ||
-                                  (d[0] == '\\' && d[1] == '\\') || (d[0] == '/' && d[1] == '/'));
+                    bool fixed = (((d[0] >= 'A' && d[0] <= 'Z') || (d[0] >= 'a' && d[0] <= 'z')) &&
+                                  d[1] == ':' && (d[2] == '\\' || d[2] == '/') && !is_dos_mapped(d[0]));
                     path_dir_entry e = { d, {}, fixed, false };
                     if (fixed) {
                         if (char *u = tt_win_to_unix(d)) {
@@ -7053,7 +7056,7 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
         }
         for (size_t idx = 0; idx < dirs.size(); idx++) {
             const path_dir_entry &e = dirs[idx];
-            if (!e.fixed) {
+            if (!e.fixed || is_dos_mapped(e.win[0])) {
                 if (probe_uncached(e.win.c_str())) { free(path); return true; }
                 continue;
             }

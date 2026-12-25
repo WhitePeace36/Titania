@@ -320,6 +320,33 @@ static void test_lse1(const wchar_t *dep_dll, int miss_count)
     load_expect(L"tt_lse1_r2.dll", L"tt_lse1_r2.dll");
     load_expect(L"tt_lse1_r1.dll", NULL);
 
+    /* 6. DefineDosDeviceW drive map -> remap -> unmap must never serve stale PATH cache (rev-backlog-gam #1) */
+    {
+        wchar_t f_dos1[MAX_PATH], f_dos2[MAX_PATH];
+        swprintf(f_dos1, MAX_PATH, L"%ls\\tt_lse1_dos1.dll", d_rel1_sub);
+        swprintf(f_dos2, MAX_PATH, L"%ls\\tt_lse1_dos2.dll", d_rel2_sub);
+        CHECK(CopyFileW(dep_dll, f_dos1, FALSE), "CopyFile dos1");
+        CHECK(CopyFileW(dep_dll, f_dos2, FALSE), "CopyFile dos2");
+        CHECK(SetEnvironmentVariableW(L"PATH", L"Q:\\sub"), "SetEnv PATH Q:\\sub");
+        /* Before mapping Q:, lookup misses */
+        load_expect(L"tt_lse1_dos1.dll", NULL);
+        /* Map Q: -> d_rel1, load succeeds */
+        CHECK(DefineDosDeviceW(0, L"Q:", d_rel1), "DefineDosDeviceW Q: -> rel1");
+        load_expect(L"tt_lse1_dos1.dll", L"tt_lse1_dos1.dll");
+        load_expect(L"tt_lse1_dos2.dll", NULL);
+        /* Remap Q: -> d_rel2 while d_rel1\sub STILL exists on disk: must see dos2 and NOT stale dos1 */
+        CHECK(DefineDosDeviceW(0, L"Q:", d_rel2), "DefineDosDeviceW Q: -> rel2");
+        load_expect(L"tt_lse1_dos2.dll", L"tt_lse1_dos2.dll");
+        load_expect(L"tt_lse1_dos1.dll", NULL);
+        /* Pop both definitions cleanly */
+        CHECK(DefineDosDeviceW(DDD_REMOVE_DEFINITION, L"Q:", d_rel2), "DefineDosDeviceW remove rel2");
+        CHECK(DefineDosDeviceW(DDD_REMOVE_DEFINITION, L"Q:", d_rel1), "DefineDosDeviceW remove rel1");
+        load_expect(L"tt_lse1_dos2.dll", NULL);
+        load_expect(L"tt_lse1_dos1.dll", NULL);
+        DeleteFileW(f_dos1);
+        DeleteFileW(f_dos2);
+    }
+
     /* Cleanup */
     SetCurrentDirectoryW(orig_cwd);
     SetEnvironmentVariableW(L"PATH", orig_path);
