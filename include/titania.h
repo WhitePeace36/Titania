@@ -1025,8 +1025,8 @@ static inline bool tt_probe_oa(const void *oa_ptr, tt_oa &out, NTSTATUS *status,
     return true;
 }
 #endif
-bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (process_vm_readv) */
-bool tt_mem_writable(void *p, size_t n);         /* the same for writing (a byte per page read and written back) */
+bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (zero-syscall tt_peek_u8 per page; kernel32_ext.cpp) */
+bool tt_mem_writable(void *p, size_t n);         /* the same for writing (zero-syscall tt_touch_write_byte per page; kernel32_ext.cpp) */
 /* page-wise guest string probing (1 tt_mem_readable call per 4 KiB page; safe_util.cpp):
  * unit is 1 (char) or 2 (WCHAR); writes the length in units (at most max) to *len if non-NULL */
 bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);
@@ -1721,7 +1721,6 @@ HANDLE tt_handle_alloc_sa(tt_object *o, const void *sa);   /* alloc + inherit fl
 bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags);   /* child: an inherited handle at its value */
 int tt_handle_enum(HANDLE *out, int max, bool inheritable_only);
 void tt_handle_set_access(HANDLE h, DWORD access);   /* granted access of a section handle (0: unrestricted) */
-DWORD tt_handle_access(HANDLE h);
 /* DOS device names in a Win32 path ("NUL", "C:\\dir\\nul", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp) */
 #define TT_PATH_DEVICE 1
 #define TT_PATH_DEVICE_NODIR 2                 /* a device name in a directory that does not exist */
@@ -1759,7 +1758,7 @@ DWORD tt_file_access(DWORD access);              /* generic rights -> FILE_* rig
 DWORD tt_section_access(DWORD access);           /* generic rights -> SECTION_* rights */
 
 HANDLE tt_handle_alloc(tt_object *o);
-HANDLE tt_handle_alloc_access(tt_object *o, DWORD access);   /* with its granted rights (tt_handle_access) */
+HANDLE tt_handle_alloc_access(tt_object *o, DWORD access);   /* with its granted rights (util/handle_rights.h) */
 /* security.cpp: SECURITY_ATTRIBUTES descriptors of creation calls (tt_sa_check before anything is made) */
 DWORD tt_sa_check(const void *sa);
 void tt_object_created(tt_object *o, const void *sa);

@@ -5189,27 +5189,36 @@ WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD 
  * co.: Chromium's sandbox reserves thunk memory in its suspended target and patches the target's ntdll; bug: the
  * process handle was ignored and the call changed the caller's own memory). The rights are checked here, on the
  * caller's handle, as Windows does. */
-static NTSTATUS vm_target_nt_impl(HANDLE p, DWORD need, bool any_right, pid_t *pid)
+static NTSTATUS vm_target_nt_impl(HANDLE p, DWORD need, bool any_right, pid_t *pid, DWORD *granted_out = nullptr, bool *can_query_out = nullptr)
 {
     *pid = 0;
+    if (granted_out) *granted_out = 0;
+    if (can_query_out) *can_query_out = false;
     if (p == (HANDLE)(LONG_PTR)-1) return 0;
     LONG_PTR v = (LONG_PTR)p;
     if (v == -2 || v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     DWORD granted; tt::Ref o = tt_ref_rights(p, 0, &granted);
     if (!o) return (NTSTATUS)0xC0000008;                                       /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;               /* STATUS_OBJECT_TYPE_MISMATCH */
-    if (granted && (any_right ? !(granted & need) : ((granted & need) != need))) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
-    if (tt_process_is_self(o.get())) return 0;
+    if (granted_out) *granted_out = granted;
+    const bool denied = granted && (any_right ? !(granted & need) : ((granted & need) != need));
+    if (denied && (!can_query_out || !(granted & 0x1400) || (granted & 0x8))) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
+    if (tt_process_is_self(o.get())) { if (can_query_out) *can_query_out = true; return denied ? (NTSTATUS)0xC0000022 : 0; }
     if (o->u.process.host) return (NTSTATUS)0xC0000022;                      /* STATUS_ACCESS_DENIED */
     extern bool tt_spawn_ended(HANDLE h);
-    if (tt_spawn_ended(p)) return (NTSTATUS)0xC000010Au;                      /* STATUS_PROCESS_IS_TERMINATING */
+    if (tt_spawn_ended(p)) return denied ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000010Au; /* STATUS_PROCESS_IS_TERMINATING */
     tt_spawn_wait_setup(p);   /* a child that was just created: once its image and imports are mapped */
-    if (tt_spawn_ended(p)) return (NTSTATUS)0xC000010Au;                      /* STATUS_PROCESS_IS_TERMINATING */
+    if (tt_spawn_ended(p)) return denied ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000010Au; /* STATUS_PROCESS_IS_TERMINATING */
     *pid = o->u.process.pid;
-    return 0;
+    if (can_query_out) *can_query_out = true;
+    return denied ? (NTSTATUS)0xC0000022 : 0;
 }
 NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid) { return vm_target_nt_impl(p, need, false, pid); }
 NTSTATUS tt_vm_target_nt_any(HANDLE p, DWORD need, pid_t *pid) { return vm_target_nt_impl(p, need, true, pid); }
+NTSTATUS tt_vm_target_nt_ex(HANDLE p, DWORD need, pid_t *pid, DWORD *granted_out, bool *can_query_out)
+{
+    return vm_target_nt_impl(p, need, false, pid, granted_out, can_query_out);
+}
 extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
 DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
 {

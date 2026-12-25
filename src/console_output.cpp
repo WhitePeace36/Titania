@@ -14,6 +14,7 @@
  *    shows one on the terminal's alternate screen and switches back.
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "console_session.h"
 #include "nt_io.h"
 #include "util/poll_eintr.h"
@@ -700,17 +701,21 @@ Buffer *primary(int fd)
 }
 
 /* the buffer of a handle: an off-screen buffer object, ConDrv\Output, or the terminal's */
-Buffer *buffer_of(HANDLE h)
+Buffer *buffer_of(HANDLE h, DWORD *rights = nullptr)
 {
+    if (rights) *rights = 0;
     if (!tt_console_attached()) return nullptr;
-    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    DWORD acc = 0;
+    tt::Ref o = rights ? tt_ref_rights(h, TT_OBJ_CUSTOM, &acc) : tt::handle(h, TT_OBJ_CUSTOM);
     if (o) {
         if (o->u.custom.kind == CSB_KIND) {
+            if (rights) *rights = acc;
             Buffer *b = (Buffer *)o->u.custom.data;
             if (b && b->primary) { shm_pull(b); sync_winch(b); }
             return b;
         }
         if (o->u.custom.kind == TT_CONDRV_OUT_KIND) {
+            if (rights) *rights = acc;
             Buffer *b = active ? active : primary(isatty(1) ? 1 : -1);
             if (b && b->primary) { shm_pull(b); sync_winch(b); }
             return b;
@@ -720,13 +725,14 @@ Buffer *buffer_of(HANDLE h)
     if (tt_console_tty_kind(h) != 'o') return nullptr;
     HANDLE s = h;
     if (h == (HANDLE)(LONG_PTR)-11) s = tt_std_handle(1); else if (h == (HANDLE)(LONG_PTR)-12) s = tt_std_handle(2);
-    tt::Ref f = tt::handle(s, TT_OBJ_FILE);
+    tt::Ref f = rights ? tt_ref_rights(s, TT_OBJ_FILE, &acc) : tt::handle(s, TT_OBJ_FILE);
+    if (rights) *rights = acc;
     return primary(f ? f->u.file.fd : 1);
 }
 /* the buffer for an API call; sets ERROR_INVALID_HANDLE */
-Buffer *get(HANDLE h)
+Buffer *get(HANDLE h, DWORD *rights = nullptr)
 {
-    Buffer *b = buffer_of(h);
+    Buffer *b = buffer_of(h, rights);
     if (!b) tt_set_last_error(ERROR_INVALID_HANDLE);
     return b;
 }
@@ -2012,9 +2018,9 @@ static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
     int wfd = -1;
     {
         tt::ScopedLock l(lock);
-        Buffer *b = get(h);
+        DWORD acc = 0;
+        Buffer *b = get(h, &acc);
         if (!b) return FALSE;
-        DWORD acc = tt_handle_access(h);
         if (acc && !(acc & (0x40000000u /* GENERIC_WRITE */ | 2u /* FILE_WRITE_DATA */))) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;

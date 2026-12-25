@@ -2,6 +2,7 @@
 #include "security_internal.h"
 #include "console_session.h"
 #include "util/base64.h"
+#include "util/handle_rights.h"
 #include "ktm_internal.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
@@ -1126,11 +1127,10 @@ static bool is_file_object(const tt::Ref &r)
 }
 /* Windows references the object with the rights tt_sec_info_rights names (READ_CONTROL to read a descriptor,
  * WRITE_DAC / WRITE_OWNER to change it, ACCESS_SYSTEM_SECURITY for SACL): a handle must grant them (ERROR_ACCESS_DENIED). */
-static DWORD handle_sec_access(HANDLE h, const tt_object *o, DWORD what, bool set)
+static DWORD handle_sec_access(DWORD raw, const tt_object *o, DWORD what, bool set)
 {
     DWORD need_all = tt_sec_info_rights(what, set);
     if (!need_all) return 0;
-    DWORD raw = tt_handle_access(h);
     if ((need_all & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !(raw & 0x01000000u))
         return ERROR_ACCESS_DENIED;
     DWORD need = need_all & 0x001FFFFFu;
@@ -1153,13 +1153,14 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
         (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 || tt_is_pseudo_token(h))) {
         *err = ERROR_INVALID_HANDLE; return {};
     }
-    tt::Ref r = tt::handle(h);
+    DWORD raw = 0;
+    tt::Ref r = tt_ref_rights(h, 0, &raw);
     if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
     if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
         extern bool tt_pipe_client_disconnected(const tt_object *o);
         if (tt_pipe_client_disconnected(r.get())) { *err = 233 /* ERROR_PIPE_NOT_CONNECTED */; return {}; }
     }
-    if (!r || r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, false)) { *err = e; return {}; }
+    if (!r || r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(raw, r.get(), what, false)) { *err = e; return {}; }
     if (is_file_object(r)) { tt::Malloc<char> fp(tt_file_path_dup(r.get())); return file_sd(r->u.file.fd, fp, what, err, r->u.file.is_dir); }
     if (r && r->type == TT_OBJ_KEY) return tt_key_sd(h, what, err);
     if (is_token(h)) {
@@ -1283,13 +1284,14 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
     if (type != 0 && type != 6 /* SE_KERNEL_OBJECT */ && type != 11 /* SE_WMIGUID_OBJECT */ &&
         (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 || tt_is_pseudo_token(h)))
         return ERROR_INVALID_HANDLE;
-    tt::Ref r = tt::handle(h);
+    DWORD raw = 0;
+    tt::Ref r = tt_ref_rights(h, 0, &raw);
     if (!r && !known_handle(h)) return ERROR_INVALID_HANDLE;
     if (r && r->type == TT_OBJ_FILE && r->u.file.pipe) {
         extern bool tt_pipe_client_disconnected(const tt_object *o);
         if (tt_pipe_client_disconnected(r.get())) return 233 /* ERROR_PIPE_NOT_CONNECTED */;
     }
-    if (!r || r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, true)) return e;
+    if (!r || r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(raw, r.get(), what, true)) return e;
     if (is_file_object(r)) return store_sd(r->u.file.fd, NULL, what, sd, autoinh, false);
     if (r && r->type == TT_OBJ_KEY) return tt_key_store(h, what, sd, autoinh);
     if (is_token(h)) {

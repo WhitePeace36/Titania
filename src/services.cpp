@@ -18,6 +18,7 @@
  * the SCM and to services follows their security descriptors (service_grant).
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "fingerprint.h"
 #include "proclist.h"
 #include "util/fd_io.h"
@@ -1089,7 +1090,14 @@ HANDLE new_handle(int kind, void *data, void (*destroy)(void *))
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
 }
-bool is_scm(HANDLE h) { tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM); return r && r->u.custom.kind == 'M'; }
+bool is_scm(HANDLE h, DWORD *rights = nullptr)
+{
+    DWORD r = 0;
+    tt::Ref o = rights ? tt_ref_rights(h, TT_OBJ_CUSTOM, &r) : tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != 'M') return false;
+    if (rights) *rights = r;
+    return true;
+}
 /* copies the handle's data: the object may go away while we work */
 bool service_of(HANDLE h, svc_handle &out)
 {
@@ -1401,8 +1409,9 @@ static bool display_taken(const config &c)
 }
 static HANDLE create_service(HANDLE scm, config c, DWORD access)
 {
-    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    if (!(tt_handle_access(scm) & 2 /* SC_MANAGER_CREATE_SERVICE */) || (!tt_scm_system && tt_caller_rights() != 2)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }   /* installing services needs a full administrator's token (M1: the caller's, also an impersonated one) */
+    DWORD granted = 0;
+    if (!is_scm(scm, &granted)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    if (!(granted & 2 /* SC_MANAGER_CREATE_SERVICE */) || (!tt_scm_system && tt_caller_rights() != 2)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }   /* installing services needs a full administrator's token (M1: the caller's, also an impersonated one) */
     if (!valid_svc_filename(c.name)) {
         tt_set_last_error(ERROR_INVALID_NAME_);
         return NULL;
@@ -3340,13 +3349,13 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
                                              DWORD *resume, const std::string *group)
 {
     if (ex && level != 0 /* SC_ENUM_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
-    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD granted = 0;
+    if (!is_scm(scm, &granted)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!need || !count || !tt_mem_writable(need, sizeof *need) || !tt_mem_writable(count, sizeof *count) ||
         (resume && !tt_mem_writable(resume, sizeof *resume))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     *need = 0; *count = 0;
     if (!(type & 0x3B) || (type & ~0x3FFu) || state < 1 || state > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (size && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-    DWORD granted = tt_handle_access(scm);
     if (granted && !(granted & 0x4 /* SC_MANAGER_ENUMERATE_SERVICE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     std::vector<view> pick;
     bool group_known = !group || group->empty();
@@ -3743,9 +3752,10 @@ static bool sd_rights(DWORD granted, DWORD what, bool set)
 static WINAPI BOOL tt_QueryServiceObjectSecurity(HANDLE h, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 {
     svc_handle s{};
-    bool scm = is_scm(h);
+    DWORD granted = 0;
+    bool scm = is_scm(h, &granted);
     if (!scm && !service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!sd_rights(scm ? tt_handle_access(h) : s.access, what, false)) return FALSE;
+    if (!sd_rights(scm ? granted : s.access, what, false)) return FALSE;
     std::vector<BYTE> cur = scm ? scm_sd() : service_sd(s);
     if (cur.empty()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD dummy;
@@ -3756,10 +3766,11 @@ static WINAPI BOOL tt_QueryServiceObjectSecurity(HANDLE h, DWORD what, BYTE *sd,
 static WINAPI BOOL tt_SetServiceObjectSecurity(HANDLE h, DWORD what, void *sd)
 {
     svc_handle s{};
-    bool scm = is_scm(h);
+    DWORD granted = 0;
+    bool scm = is_scm(h, &granted);
     if (!scm && !service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!sd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!sd_rights(scm ? tt_handle_access(h) : s.access, what, true)) return FALSE;
+    if (!sd_rights(scm ? granted : s.access, what, true)) return FALSE;
     /* a copy, self-relative: the caller's memory is not read under the lock */
     WORD control = 0;
     memcpy(&control, (const BYTE *)sd + 2, 2);
@@ -3828,8 +3839,8 @@ struct SERVICE_NOTIFY_2W_ {
 
 static WINAPI void *tt_LockServiceDatabase(HANDLE scm)
 {
-    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    DWORD granted = tt_handle_access(scm);
+    DWORD granted = 0;
+    if (!is_scm(scm, &granted)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (granted && !(granted & 0x8 /* SC_MANAGER_LOCK */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return nullptr; }
     WCHAR user[256] = {};
     DWORD ulen = 256;
@@ -3859,8 +3870,8 @@ static WINAPI BOOL tt_UnlockServiceDatabase(void *lock)
 
 template <class C> static BOOL query_lock_status(HANDLE scm, QSLS_<C> *out, DWORD size, DWORD *needed)
 {
-    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    DWORD granted = tt_handle_access(scm);
+    DWORD granted = 0;
+    if (!is_scm(scm, &granted)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (granted && !(granted & 0x10 /* SC_MANAGER_QUERY_LOCK_STATUS */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (!needed || !tt_mem_writable(needed, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool locked = false;
@@ -4139,12 +4150,12 @@ DWORD tt_notify_service_status_change(HANDLE h, DWORD mask, void *notify_raw, bo
     DWORD ver = notify->dwVersion;
     void *cb = (void *)notify->pfnNotifyCallback;
     if (ver != 2 /* SERVICE_NOTIFY_STATUS_CHANGE */ || !cb) return ERROR_INVALID_PARAMETER;
-    tt::Ref hobj = tt::handle(h, TT_OBJ_CUSTOM);
+    DWORD granted = 0;
+    tt::Ref hobj = tt_ref_rights(h, TT_OBJ_CUSTOM, &granted);
     const bool scm = hobj && hobj->u.custom.kind == 'M';
     if (!scm && (!hobj || hobj->u.custom.kind != 'V')) return ERROR_INVALID_HANDLE;
     svc_handle *sh = (svc_handle *)hobj->u.custom.data;
     if (scm) {
-        DWORD granted = tt_handle_access(h);
         if (granted && !(granted & 0x4 /* SC_MANAGER_ENUMERATE_SERVICE */)) return ERROR_ACCESS_DENIED;
         if (!(mask & (0x80u /* SERVICE_NOTIFY_CREATED */ | 0x100u /* SERVICE_NOTIFY_DELETED */))) return ERROR_INVALID_PARAMETER;
     } else if (!(sh->access & 4 /* SERVICE_QUERY_STATUS */)) return ERROR_ACCESS_DENIED;

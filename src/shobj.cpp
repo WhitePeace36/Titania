@@ -21,6 +21,7 @@
  * same directory and rules ("named sections" below).
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "security_internal.h"
 #include "util/sa_copy.h"
 #include "util/flock_ns.h"
@@ -1442,10 +1443,10 @@ NTSTATUS tt_pns_delete_nt(HANDLE h)
 {
     LONG_PTR v = (LONG_PTR)h;
     if (v == -1 || v == -2 || v == -4 || v == -5 || v == -6) return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
-    tt::Ref o = tt::handle(h, 0);
+    DWORD rights = 0;
+    tt::Ref o = tt_ref_rights(h, 0, &rights);
     if (!o) return (NTSTATUS)0xC0000008;
     if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != PNS_KIND) return (NTSTATUS)0xC0000024;
-    DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x00010000u /* DELETE */)) return (NTSTATUS)0xC0000022;
     pns_forget((pns *)o->u.custom.data);
     return 0;

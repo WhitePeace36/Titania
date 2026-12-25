@@ -7,6 +7,7 @@
  * symbol functions forward to dbghelp.dll via src/loader.cpp.
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
@@ -467,7 +468,8 @@ static bool acquire_file_fd(HANDLE hFile, bool need_write, tt::Ref &ref_out, int
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    ref_out = tt::handle(hFile, TT_OBJ_FILE);
+    DWORD acc = 0;
+    ref_out = tt_ref_rights(hFile, TT_OBJ_FILE, &acc);
     if (!ref_out) {
         tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -480,7 +482,6 @@ static bool acquire_file_fd(HANDLE hFile, bool need_write, tt::Ref &ref_out, int
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    DWORD acc = tt_handle_access(hFile);
     if (!acc) acc = ref_out->u.file.access;
     if (acc) {
         if (!(acc & FILE_READ_DATA_) || (need_write && !(acc & FILE_WRITE_DATA_))) {

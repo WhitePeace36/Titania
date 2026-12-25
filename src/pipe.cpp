@@ -22,6 +22,7 @@
  * iocp.cpp, whose transfers come back here (tt_pipe_nb_transfer).
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/ascii.h"
 #include "util/byte_lock.h"
@@ -829,9 +830,11 @@ struct tt_pipe {
 };
 
 namespace {
-tt_pipe *pipe_of(HANDLE h, tt::Ref &ref)
+tt_pipe *pipe_of(HANDLE h, tt::Ref &ref, DWORD *rights = nullptr)
 {
-    ref = tt::handle(h, TT_OBJ_FILE);
+    DWORD r = 0;
+    ref = rights ? tt_ref_rights(h, TT_OBJ_FILE, &r) : tt::handle(h, TT_OBJ_FILE);
+    if (rights) *rights = r;
     return ref ? ref->u.file.pipe : NULL;
 }
 /* an anonymous pipe end (CreatePipe: a host FIFO), the only non-named handle the pipe calls answer for */
@@ -6092,7 +6095,7 @@ typedef struct { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle;
  * waits (PIPE_NOWAIT: ERROR_NO_DATA at once). A failure before the transfer leaves the OVERLAPPED
  * pending and signals nothing, as Windows does. */
 static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD *done, OVERLAPPED_ *ov, bool write);
-BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write)
+BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write, DWORD hacc)
 {
     tt_pipe *p = o->u.file.pipe;
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
@@ -6109,7 +6112,6 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
         return FALSE;
     };
     if (p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return fail_trace(); }
-    DWORD hacc = tt_handle_access(h);
     if ((o->u.file.access && !(o->u.file.access & (write ? 6u : 1u))) ||
         (hacc && !(hacc & (write ? 6u : 1u)))) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail_trace(); }
     if (ov) { tt_overlapped_start(ov); __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
@@ -6121,13 +6123,12 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
 }
 /* ReadFileEx/WriteFileEx on a pipe end: participates in pipe_conn dq.reads/dq.writes with APC completion,
  * without touching ov->hEvent (opaque user field in *Ex calls). */
-BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ovp, void (WINAPI *cb)(DWORD, DWORD, void *), bool write)
+BOOL tt_pipe_io_ex(HANDLE h, tt_object *o, void *buf, DWORD n, void *ovp, void (WINAPI *cb)(DWORD, DWORD, void *), bool write, DWORD hacc)
 {
     tt_pipe *p = o->u.file.pipe;
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     DWORD saved_last = tt_get_last_error();
     if (p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    DWORD hacc = tt_handle_access(h);
     if ((o->u.file.access && !(o->u.file.access & (write ? 6u : 1u))) ||
         (hacc && !(hacc & (write ? 6u : 1u)))) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     PipeFdPin pin;
@@ -6745,9 +6746,9 @@ static BOOL peek_fd(tt_object *o, void *buf, DWORD n, DWORD *read, DWORD *avail,
 }
 static WINAPI BOOL tt_PeekNamedPipe(HANDLE h, void *buf, DWORD n, DWORD *read, DWORD *avail, DWORD *left)
 {
-    tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
+    DWORD hacc = 0;
+    tt::Ref ref = tt_ref_rights(h, TT_OBJ_FILE, &hacc);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    DWORD hacc = tt_handle_access(h);
     if ((ref->u.file.access && !(ref->u.file.access & 0x0001u /* FILE_READ_DATA */)) ||
         (hacc && !(hacc & 0x0001u /* FILE_READ_DATA */))) {
         tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE;
@@ -6761,7 +6762,8 @@ static WINAPI BOOL tt_PeekNamedPipe(HANDLE h, void *buf, DWORD n, DWORD *read, D
 typedef BOOL (WINAPI *rw_t)(HANDLE, void *, DWORD, DWORD *, void *);
 static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *read, void *ov)
 {
-    tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
+    DWORD hacc = 0;
+    tt::Ref ref; tt_pipe *p = pipe_of(h, ref, &hacc);
     auto fail_trace = [&]() -> BOOL {
         if (__builtin_expect(tt_debug >= 2, 0)) {
             DWORD se_err = tt_get_last_error();
@@ -6778,7 +6780,6 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     /* FSCTL_PIPE_TRANSCEIVE wants FILE_READ_DATA and FILE_WRITE_DATA, before anything is written (bug: a handle without
      * the read right sent the question, then failed); the I/O manager checks that before the pipe looks at its read mode
      * (bug: ERROR_BAD_PIPE for a write-only end in byte read mode) */
-    DWORD hacc = tt_handle_access(h);
     DWORD eff_acc = hacc ? (hacc & ~0x00800000u) : ref->u.file.access;
     if ((hacc || eff_acc) && (eff_acc & 3u) != 3u) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail_trace(); }
     /* What the pipe refuses (not connected, then byte read mode, then unread data) an overlapped call learns from its
@@ -7537,7 +7538,8 @@ void tt_pipe_std_info(tt_object *o, uint64_t *alloc_out, uint64_t *eof_out)
 /* ov: the request of an NT call on an overlapped handle (nt_io.h); the codes that may wait then pend (STATUS_PENDING) */
 NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info, void *ov)
 {
-    tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
+    DWORD hacc = 0;
+    tt::Ref ref; tt_pipe *p = pipe_of(h, ref, &hacc);
     *info = 0;
     const bool anon = !p && code == 0x11400C && ref && anon_pipe(ref.get());   /* a peek: as a byte pipe */
     if (!p && !anon) return (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
@@ -7576,7 +7578,6 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         return (NTSTATUS)0xC0000010;
     case 0x11400C: {   /* FSCTL_PIPE_PEEK: FILE_PIPE_PEEK_BUFFER { state, available, messages, message length, data } */
         if (p && p->dir) return ST_INVALID_PARAMETER;
-        DWORD hacc = tt_handle_access(h);
         if ((ref->u.file.access && !(ref->u.file.access & 0x0001u /* FILE_READ_DATA */)) ||
             (hacc && !(hacc & 0x0001u /* FILE_READ_DATA */)))
             return (NTSTATUS)0xC0000022;

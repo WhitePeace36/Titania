@@ -913,11 +913,27 @@ void tt_handle_set_access(HANDLE h, DWORD access)
     if (*e.obj) __atomic_store_n(e.access, grant(*e.obj, access), __ATOMIC_RELAXED);
     hstripe_unlock(s);
 }
-DWORD tt_handle_access(HANDLE h)
+tt_object *tt_handle_get_rights_flags(HANDLE h, int type, DWORD *access_out, uint8_t *flags_out)
 {
+    if (access_out) *access_out = 0;
+    if (flags_out) *flags_out = 0;
     uintptr_t v = (uintptr_t)h;
-    if (BEHIND_ARRAYS(h)) return access_behind(h);
-    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED) : 0;   /* WriteFile checks it */
+    if (v < 4) return NULL;
+    const HandleSlot e = slot_at(v / 4);
+    if (!e.obj) return tt_handle_get_ms(h, type, access_out);
+    uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+    hstripe_lock(s);
+    tt_object *o = *e.obj;
+    if (o) {
+        if (type && o->type != type) o = NULL;
+        else {
+            __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+            if (access_out) *access_out = *e.access;
+            if (flags_out) *flags_out = (uint8_t)(*e.flags & 3u);
+        }
+    }
+    hstripe_unlock(s);
+    return o;
 }
 /* section rights: generic rights mapped, masked to Section ValidAccessMask (0x001F001F) */
 DWORD tt_section_access(DWORD a)

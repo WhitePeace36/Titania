@@ -17,6 +17,7 @@
  *   \Network Interface(<iface|*>)
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/ascii.h"
 #include "util/clock_sync.h"
 #include "util/filetime.h"
@@ -2674,9 +2675,9 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryDataEx(void *hq, DWORD interval_sec, 
 {
     tt_object *ev_obj = nullptr;
     if (hNewDataEvent) {
-        ev_obj = tt_handle_get(hNewDataEvent, TT_OBJ_EVENT);
+        DWORD acc = 0;
+        ev_obj = tt_handle_get_ms(hNewDataEvent, TT_OBJ_EVENT, &acc);
         if (!ev_obj) return PDH_INVALID_HANDLE_;
-        DWORD acc = tt_handle_access(hNewDataEvent);
         if (acc && !(acc & 0x2u /* EVENT_MODIFY_STATE */)) {
             tt_object_release(ev_obj);
             return PDH_ACCESS_DENIED_;

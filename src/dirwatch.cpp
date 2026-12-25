@@ -23,6 +23,7 @@
 #include "iocp_post.h"
 #include "nls.h"
 #include "util/completing.h"
+#include "util/handle_rights.h"
 #include "util/io_closed.h"
 #include "util/apc_hold.h"
 #include "util/fnv1a.h"
@@ -1533,13 +1534,11 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     }
     if (len && (!buf || !tt_mem_writable(buf, len))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!ov && ret && !tt_mem_writable(ret, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    DWORD acc = 0;
+    tt::Ref o = tt_ref_rights(h, TT_OBJ_FILE, &acc);
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a file: STATUS_INVALID_PARAMETER (Win11 26100) */
-    {
-        DWORD acc = tt_handle_access(h);
-        if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    }
+    if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
     tt_sio_on sio_on(!ov && !o->u.file.overlapped ? o.get() : nullptr);
     std::vector<dw_completion> comps;
@@ -1610,23 +1609,21 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     if (len && ((uintptr_t)buf & 3)) return (NTSTATUS)0x80000002;   /* STATUS_DATATYPE_MISALIGNMENT: the probe's (ReadDirectoryChangesW: 998) */
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return (NTSTATUS)0xC0000024;
-    tt::Ref o = tt::handle(h, 0);
+    DWORD acc = 0;
+    tt::Ref o = tt_ref_rights(h, 0, &acc);
     if (!o) return (NTSTATUS)0xC0000008;
     if (o->type != TT_OBJ_FILE || o->u.file.fd < 0) return (NTSTATUS)0xC0000024;
     if (!o->u.file.is_dir) return (NTSTATUS)0xC000000D;
-    {
-        DWORD acc = tt_handle_access(h);
-        if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) return (NTSTATUS)0xC0000022;
-    }
+    if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) return (NTSTATUS)0xC0000022;
     if (!filter || (filter & ~0x17Fu)) return (NTSTATUS)0xC000000D;
     tt::Ref ev_ref;
     if (event) {
         LONG_PTR evv = (LONG_PTR)event;
         if (evv == -1 || evv == -2 || evv == -4 || evv == -5 || evv == -6) return (NTSTATUS)0xC0000024;
-        ev_ref = tt::handle(event, 0);
+        DWORD ea = 0;
+        ev_ref = tt_ref_rights(event, 0, &ea);
         if (!ev_ref) return (NTSTATUS)0xC0000008;
         if (ev_ref->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
-        DWORD ea = tt_handle_access(event);
         if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
     }
 

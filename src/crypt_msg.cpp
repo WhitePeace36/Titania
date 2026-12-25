@@ -4,6 +4,7 @@
  */
 #include "crypt_int.h"
 #include "util/close_error.h"
+#include "util/handle_rights.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/guid.h"
@@ -2075,8 +2076,8 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
 namespace cr {
 bool map_handle(HANDLE h, FileView &out, size_t max)
 {
-    tt::Ref fo = tt::handle(h, TT_OBJ_FILE);
-    DWORD acc = fo ? tt_handle_access(h) : 0;
+    DWORD acc = 0;
+    tt::Ref fo = tt_ref_rights(h, TT_OBJ_FILE, &acc);
     if (!fo || (acc && !(acc & 1 /* FILE_READ_DATA */))) return false;   /* as ReadFile, and Windows' mapping, refuse it */
     return out.map_fd(fo->u.file.fd, max);
 }

@@ -10,6 +10,7 @@
  * All callbacks are ms_abi function pointers.
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "nt_due.h"
 #include "nt_io.h"
 #include "util/fd_io.h"
@@ -1959,8 +1960,8 @@ static int wait_arm(wait_state *w, HANDLE h, const int64_t *timeout, bool mutexe
     if (!tt_duplicate_handle_internal(self, h, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) dup = nullptr;
     if (!dup && !tt::handle(h)) { wait_set(w, false); return WAIT_REFUSED; }
     uint8_t kind = GB_NONE;   /* what a satisfied wait consumes (manual-reset objects: nothing) */
-    if (tt::Ref o = dup ? tt::handle(dup) : tt::Ref()) {
-        DWORD access = tt_handle_access(dup);   /* (the duplicate's: h can be closed meanwhile) */
+    DWORD access = 0;
+    if (tt::Ref o = dup ? tt_ref_rights(dup, 0, &access) : tt::Ref()) {
         if (o->type == TT_OBJ_KEY || (o->type == TT_OBJ_MUTEX && !mutexes) || (access && !(access & 0x100000 /* SYNCHRONIZE */))) {
             wait_set(w, false);
             static Handle_fn ch = k32<Handle_fn>("CloseHandle");

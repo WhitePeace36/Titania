@@ -2654,7 +2654,7 @@ constexpr ACCESS_MASK KEYEDEVENT_WAIT = 1, KEYEDEVENT_WAKE = 2, GENERIC_READ_ = 
 /* The granted rights kept with the handle, by the keyed event's generic mapping: GENERIC_ALL is
  * KEYEDEVENT_ALL_ACCESS (0xF0003), which has no SYNCHRONIZE: only a handle opened with SYNCHRONIZE can be
  * waited on (WaitForSingleObject then returns at once; sync.cpp wait_denied). Bug: SYNCHRONIZE was added
- * to every handle. Never 0 (tt_handle_access reads 0 as unrestricted): a handle without any right
+ * to every handle. Never 0 (granted rights 0 reads as unrestricted): a handle without any right
  * carries TT_ACCESS_NONE, a bit no access mask uses (NtQueryObject hides it). */
 ACCESS_MASK keyed_rights(ACCESS_MASK a)
 {

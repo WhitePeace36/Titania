@@ -340,7 +340,8 @@ bool token_restrict(token *t, ULONG flags, const std::vector<sid_buf> &sids);
 DWORD token_il(const token *t);
 sid_buf token_integrity(const token *t);
 token *token_new(DWORD kind);
-token *token_of(HANDLE h, DWORD need, DWORD *err);
+token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out = nullptr);
+void impersonate_anonymous_on(tt_thread *thr);
 sid_buf token_owner_sid(const token *t);
 bool token_priv_enabled(token *t, DWORD luid);
 void token_ref(token *t);
@@ -364,8 +365,8 @@ uint32_t token_blob(token *t, uint8_t *buf, uint32_t cap);
 }
 namespace tt_sec {
 struct TokRef {   /* scoped token_of */
-    token *t; DWORD err;
-    TokRef(HANDLE h, DWORD need = 0) : t(token_of(h, need, &err)) {}
+    token *t; DWORD err; DWORD granted;
+    TokRef(HANDLE h, DWORD need = 0) : t(token_of(h, need, &err, &granted)) {}
     ~TokRef() { token_unref(t); }
     explicit operator bool() const { return t != nullptr; }
     token *operator->() const { return t; }

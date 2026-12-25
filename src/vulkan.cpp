@@ -15,6 +15,7 @@
 #include "xwindow.h"
 #include "frame_trace.h"
 #include "util/drm_ioctl.h"
+#include "util/handle_rights.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/poll_eintr.h"
@@ -3446,8 +3447,8 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     if (is_nt && !name.empty()) {
-        tt_object *obj = tt_handle_get(h, TT_OBJ_CUSTOM);
-        DWORD acc = tt_handle_access(h);
+        DWORD acc = 0;
+        tt_object *obj = tt_handle_get_ms(h, TT_OBJ_CUSTOM, &acc);
         if (obj) {
             {
                 tt::ScopedLock l(vk_lock);
@@ -3642,8 +3643,8 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     if (is_nt && !name.empty()) {
-        tt_object *obj = tt_handle_get(h, TT_OBJ_CUSTOM);
-        DWORD acc = tt_handle_access(h);
+        DWORD acc = 0;
+        tt_object *obj = tt_handle_get_ms(h, TT_OBJ_CUSTOM, &acc);
         if (obj) {
             {
                 tt::ScopedLock l(vk_lock);
@@ -3785,8 +3786,8 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     if (is_nt && !name.empty()) {
-        tt_object *obj = tt_handle_get(h, TT_OBJ_CUSTOM);
-        DWORD acc = tt_handle_access(h);
+        DWORD acc = 0;
+        tt_object *obj = tt_handle_get_ms(h, TT_OBJ_CUSTOM, &acc);
         if (obj) {
             {
                 tt::ScopedLock l(vk_lock);

@@ -2456,13 +2456,13 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             return fsctl_via_nt(fn, h, c, i, in, o, on, r, ov);
     }
     if (tt_is_pseudo_handle(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::Ref f = tt::handle(h, 0);
+    DWORD h_acc = 0;
+    tt::Ref f = tt_ref_rights(h, 0, &h_acc);
     if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (ov && !tt_mem_writable(ov, sizeof(ULONG_PTR) * 2 + 8 + sizeof(HANDLE))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (ov) *(ULONG_PTR *)ov = 0x103 /* STATUS_PENDING */;   /* stays when the call fails (10.0.26100: sweep118 323-460) */
     if ((i && in && !tt_mem_readable(i, in)) || (o && on && !tt_mem_writable(o, on))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    DWORD h_acc = tt_handle_access(h);
     DWORD eff_acc = h_acc ? h_acc : (f->type == TT_OBJ_FILE ? f->u.file.access : 0);
     const bool denied = eff_acc && (((c >> 14) & 3u) & ~eff_acc);   /* the access the code asks for: refused before the event is reset (sweep118 456) */
     if (ov && !denied) tt_overlapped_start(ov);
@@ -2801,8 +2801,8 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
     HANDLE h = tt_spawn_open_access(pid, rights, pass_max);
     if (!h) return fail();   /* the last error is set */
     if (max && exp_rights) {
-        tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
-        DWORD got = tt_handle_access(h);
+        DWORD got = 0;
+        tt::Ref r = tt_ref_rights(h, TT_OBJ_PROCESS, &got);
         if ((got & TT_PROCESS_ACCESS_TRACKED) && (got & exp_rights) != exp_rights) {
             if (r) tt_handle_close_if(h, r.get());
             tt_set_last_error(ERROR_ACCESS_DENIED);

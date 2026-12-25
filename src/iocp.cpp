@@ -1485,9 +1485,9 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
     pthread_mutex_lock(&bind_lock);
     if (__atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (existing) {
-        p = tt_handle_get(existing, TT_OBJ_IOCP);   /* the association keeps this reference */
+        DWORD iocp_acc = 0;
+        p = tt_handle_get_ms(existing, TT_OBJ_IOCP, &iocp_acc);   /* the association keeps this reference */
         if (!p) { pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        DWORD iocp_acc = tt_handle_access(existing);
         if (iocp_acc && !(iocp_acc & 0x2u /* IO_COMPLETION_MODIFY_STATE */)) {
             pthread_mutex_unlock(&bind_lock);
             tt_object_release(p);
@@ -3626,13 +3626,11 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
 static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o)
 {
     if (iocp_pseudo_handle(h, true)) return (LONG)0xC0000024;                           /* STATUS_OBJECT_TYPE_MISMATCH */
-    o = tt::handle(h, 0);
+    DWORD rights = 0;
+    o = tt_ref_rights(h, 0, &rights);
     if (!o) return (LONG)0xC0000008;                                                    /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_IOCP) return (LONG)0xC0000024;                                /* STATUS_OBJECT_TYPE_MISMATCH */
-    if (need_right) {
-        DWORD rights = tt_handle_access(h);
-        if (rights && !(rights & need_right)) return (LONG)0xC0000022;                  /* STATUS_ACCESS_DENIED */
-    }
+    if (need_right && rights && !(rights & need_right)) return (LONG)0xC0000022;        /* STATUS_ACCESS_DENIED */
     return 0;
 }
 static WINAPI __attribute__((noinline, cold)) DWORD ms_nt_timeout_val_ms(int64_t tv) { return tt_nt_timeout_val_ms(tv); }
@@ -3843,14 +3841,12 @@ bool wcp_unregister_named_if_last(tt_object *o)
 LONG wcp_ref(HANDLE h, DWORD need_right, tt::Ref &o)
 {
     if (iocp_pseudo_handle(h, true)) return (LONG)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
-    o = tt::handle(h, 0);
+    DWORD rights = 0;
+    o = tt_ref_rights(h, 0, &rights);
     if (!o) return (LONG)0xC0000008;                            /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != TT_WCP_KIND)
         return (LONG)0xC0000024;                                /* STATUS_OBJECT_TYPE_MISMATCH */
-    if (need_right) {
-        DWORD rights = tt_handle_access(h);
-        if (rights && !(rights & need_right)) return (LONG)0xC0000022;   /* STATUS_ACCESS_DENIED */
-    }
+    if (need_right && rights && !(rights & need_right)) return (LONG)0xC0000022;   /* STATUS_ACCESS_DENIED */
     return 0;
 }
 bool wcp_target_waitable(const tt_object *o)
@@ -4002,13 +3998,11 @@ static WINAPI LONG tt_NtAssociateWaitCompletionPacket(HANDLE wcp_h, HANDLE iocp_
     if (tv == -4 || tv == -5 || tv == -6) return (LONG)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
     tt::Ref target_obj;
     if (tv != -1) {
-        target_obj = tt::handle(target_h, 0);
+        DWORD tr = 0;
+        target_obj = tt_ref_rights(target_h, 0, &tr);
         if (!target_obj) return (LONG)0xC0000008;                     /* STATUS_INVALID_HANDLE */
         if (!wcp_target_waitable(target_obj.get())) return (LONG)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
-        if (tv != -2) {
-            DWORD tr = tt_handle_access(target_h);
-            if (tr && !(tr & 0x00100000u /* SYNCHRONIZE */)) return (LONG)0xC0000022;
-        }
+        if (tv != -2 && tr && !(tr & 0x00100000u /* SYNCHRONIZE */)) return (LONG)0xC0000022;
     }
     bool signaled = false;
     NTSTATUS st = tt_wcp_associate(wcp_obj.get(), iocp_obj.get(), target_obj.get(),

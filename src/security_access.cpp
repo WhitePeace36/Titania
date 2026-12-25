@@ -1,6 +1,7 @@
 /* security_access.cpp: access checks, restricted tokens, LSA, the ntdll token calls, ETW, the exports (split from security.cpp) */
 #include "security_internal.h"
 #include "util/sa_copy.h"
+#include "util/handle_rights.h"
 #include "nls.h"
 #include "util/fd_io.h"
 #include "util/try_alloc.h"
@@ -1999,25 +2000,20 @@ static WINAPI NTSTATUS_S tt_NtImpersonateAnonymousToken(HANDLE thread_h)
 {
     LONG_PTR v = (LONG_PTR)thread_h;
     if (v == -1 || v == -4 || v == -5 || v == -6) return (NTSTATUS_S)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
-    if (v != -2) {
-        tt::Ref r = tt::handle(thread_h, 0);
+    tt_thread *thr = nullptr;
+    tt::Ref r;
+    if (v == -2) {
+        thr = tt_current();
+    } else {
+        DWORD rights = 0;
+        r = tt_ref_rights(thread_h, 0, &rights);
         if (!r) return (NTSTATUS_S)0xC0000008; /* STATUS_INVALID_HANDLE */
         if (r->type != TT_OBJ_THREAD) return (NTSTATUS_S)0xC0000024;
-        DWORD rights = tt_handle_access(thread_h);
         if (rights && !(rights & 0x0100 /* THREAD_IMPERSONATE */)) return (NTSTATUS_S)0xC0000022; /* STATUS_ACCESS_DENIED */
+        thr = r->u.thread.t;
     }
-    typedef BOOL (WINAPI *iat_t)(HANDLE);
-    auto fn = (iat_t)tt_builtin_lookup("advapi32", "ImpersonateAnonymousToken");
-    if (!fn) return (NTSTATUS_S)0xC0000002;
-    DWORD saved_err = tt_get_last_error();
-    BOOL ok = fn(thread_h);
-    DWORD e = ok ? 0 : tt_get_last_error();
-    tt_set_last_error(saved_err);
-    if (!ok) {
-        if (e == ERROR_INVALID_HANDLE) return (NTSTATUS_S)0xC0000008;
-        if (e == ERROR_ACCESS_DENIED) return (NTSTATUS_S)0xC0000022;
-        return (NTSTATUS_S)0xC000000D;
-    }
+    if (!thr) return (NTSTATUS_S)0xC0000008;
+    impersonate_anonymous_on(thr);
     return 0;
 }
 
@@ -2204,8 +2200,8 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
         if (!handles || !tt::checked_mul((size_t)handle_count, sizeof(HANDLE), &h_bytes)) return (NTSTATUS_S)0xC0000005;
         if (!tt_probe_read_range(handles, h_bytes, &pst)) return (NTSTATUS_S)pst;
     }
-    DWORD err;
-    token *src = token_of(base_token, 0x2 /* TOKEN_DUPLICATE */, &err);
+    DWORD err, have = 0;
+    token *src = token_of(base_token, 0x2 /* TOKEN_DUPLICATE */, &err, &have);
     if (!src) return token_err_to_nt(base_token, err);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { src };
     if (!pkg_sid) return (NTSTATUS_S)0xC000000D;
@@ -2218,7 +2214,6 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
         return (NTSTATUS_S)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
     token *n = lowbox_make(src, pkg, std::move(cap_list));
     if (!n) return (NTSTATUS_S)0xC000009A;
-    DWORD have = tt_handle_access(base_token);
     DWORD eff = access ? access : (have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu);
     HANDLE h = token_handle(n, eff);
     token_unref(n);

@@ -968,12 +968,12 @@ static WINAPI BOOL tt_InstallELAMCertificateInfo(HANDLE ELAMFile)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    tt::Ref o = tt::handle(ELAMFile, TT_OBJ_FILE);
+    DWORD acc = 0;
+    tt::Ref o = tt_ref_rights(ELAMFile, TT_OBJ_FILE, &acc);
     if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock || o->u.file.is_dir) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    DWORD acc = tt_handle_access(ELAMFile);
     if (acc && !(acc & 0x1u /* FILE_READ_DATA */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;

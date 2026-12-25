@@ -850,11 +850,14 @@ static bool object_export_obj(HANDLE h, DWORD rights, tt_object *o, tt_inherit_e
     }
     return *fd_out >= 0;
 }
-bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path, tt_object **out_obj)
+bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path, tt_object **out_obj, uint8_t *flags_out = nullptr)
 {
     *fd_out = -1; path->clear();
     if (out_obj) *out_obj = nullptr;
-    DWORD rights; tt::Ref o = tt_ref_rights(h, 0, &rights);
+    if (flags_out) *flags_out = 0;
+    DWORD rights = 0;
+    tt::Ref o(flags_out ? tt_handle_get_rights_flags(h, 0, &rights, flags_out)
+                        : tt_handle_get_ms(h, 0, &rights));
     if (!o) return false;
     if (!object_export_obj(h, rights, o.get(), e, fd_out, path)) return false;
     if (out_obj) *out_obj = o.release();
@@ -862,7 +865,7 @@ bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd_out, std::strin
 }
 bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
-    return tt_object_export_ref(h, e, fd_out, path, nullptr);
+    return tt_object_export_ref(h, e, fd_out, path, nullptr, nullptr);
 }
 /* takes the fd */
 tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)

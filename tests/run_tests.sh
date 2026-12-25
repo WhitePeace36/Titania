@@ -6456,6 +6456,7 @@ run "test_fix_t3_act_midi_1440 frame_trace_retry (Tier 3 #15: frame_trace start_
 run "test_thd1_prace2_1440 (PRACE-2, THD-1: concurrent CoW RNG EFAULT retry, small-stack XpsPrintJobStreamObj::Write, multi-chunk cmd.exe for/f+type & regedit import)" "TEST_THD1_PRACE2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_thd1_prace2_1440.exe
 run "test_backlog_gaming_1440 (FSW-1, WS-11, LSE-1, PERF-22: fiber switch & active VEH, XAudio2 detach exit, PATH dir cache & invalidation, ordinals index)" "TEST_BACKLOG_GAMING_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_backlog_gaming_1440.exe
 run "test_h9_w2b_d2d1_1440 (H9G-3/6/7/13/14: D2D1 FLock off-lock COM/probes, fallible allocs, MT Mesh/PathGeometry races, 3-slot vtables/NULL getters/BindDC overflow, Effect::SetInput COM wrapper)" "H9_W2B_D2D1 all OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h9_w2b_d2d1_1440.exe
+run "test_h9_w2a_handle_aba_1440 (H9H-1, RT-9: single-lookup handle rights & token escalation ABA)" "TEST_H9_W2A_HANDLE_ABA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h9_w2a_handle_aba_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

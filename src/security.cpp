@@ -484,20 +484,23 @@ HANDLE token_handle(token *t, DWORD access)
 /* the token a handle names (+ a reference); -4 GetCurrentProcessToken, -5 GetCurrentThreadToken,
  * -6 GetCurrentThreadEffectiveToken (the thread's token, else the process's). `need`: the rights the
  * call needs (ERROR_ACCESS_DENIED without them; pseudo handles have all). NULL with the error. */
-token *token_of(HANDLE h, DWORD need, DWORD *err)
+token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out)
 {
     *err = 0;
-    if (h == (HANDLE)(LONG_PTR)-4) { token *t = process_token(); token_ref(t); return t; }
+    if (granted_out) *granted_out = 0;
+    if (h == (HANDLE)(LONG_PTR)-4) { if (granted_out) *granted_out = 0xF01FFu; token *t = process_token(); token_ref(t); return t; }
     if (h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6) {
         token *t = thread_token(tt_thread_has_teb() ? tt_current() : nullptr);
         if (!t && h == (HANDLE)(LONG_PTR)-6) { t = process_token(); token_ref(t); }
         if (!t) *err = ERROR_NO_TOKEN;
+        else if (granted_out) *granted_out = 0xF01FFu;
         return t;
     }
-    tt::Ref r = tt::handle(h, TT_OBJ_CUSTOM);
+    DWORD granted = 0;
+    tt::Ref r = tt_ref_rights(h, TT_OBJ_CUSTOM, &granted);
     if (!r || r->u.custom.kind != 'K') { *err = ERROR_INVALID_HANDLE; return nullptr; }
-    DWORD granted = tt_handle_access(h);
     if (need && granted && (granted & need) != need) { *err = ERROR_ACCESS_DENIED; return nullptr; }
+    if (granted_out) *granted_out = granted;
     token *t = (token *)r->u.custom.data;
     token_ref(t);
     return t;
@@ -701,12 +704,12 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
         pid = (DWORD)pr->u.process.pid;
     }
     if (!tok_h || (LONG_PTR)tok_h < 0) return (NTSTATUS)0xC0000008u;
-    tt::Ref tr = tt::handle(tok_h, 0);
+    DWORD granted = 0;
+    tt::Ref tr = tt_ref_rights(tok_h, 0, &granted);
     if (!tr) return (NTSTATUS)0xC0000008u;       /* STATUS_INVALID_HANDLE */
     if (tr->type != TT_OBJ_CUSTOM || tr->u.custom.kind != 'K') return (NTSTATUS)0xC0000024u; /* STATUS_OBJECT_TYPE_MISMATCH */
     token *tk = (token *)tr->u.custom.data;
     if (!tk) return (NTSTATUS)0xC0000008u;
-    DWORD granted = tt_handle_access(tok_h);
     std::vector<token *> evict;
     NTSTATUS st = 0;
     {
@@ -804,8 +807,8 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
  * privileges (and groups), as NtDuplicateToken's EffectiveOnly does. 0 or the error. */
 DWORD tt_sec::duplicate_token(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out)
 {
-    DWORD err;
-    token *s = token_of(src, 0x2 /* TOKEN_DUPLICATE */, &err);
+    DWORD err, have = 0;
+    token *s = token_of(src, 0x2 /* TOKEN_DUPLICATE */, &err, &have);
     if (!s) return err;
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { s };
     DWORD k = s->kind;
@@ -825,7 +828,6 @@ DWORD tt_sec::duplicate_token(HANDLE src, DWORD access, int level, int type, boo
         n->nprivs = m;
     }
     /* access 0: the source handle's rights, as Windows (preserve pure ACCESS_SYSTEM_SECURITY without escalating) */
-    DWORD have = tt_handle_access(src);
     DWORD eff = access ? access : (have ? (have == 0x80000000u ? 0u : (have & 0x01FFFFFFu)) : 0xF01FFu);
     *out = token_handle(n, eff);
     token_unref(n);
@@ -902,13 +904,19 @@ static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t)
     TokRef k(t, 0x8 /* TOKEN_QUERY */);
     if (k.fail()) return FALSE;
     /* and TOKEN_DUPLICATE for a primary token, TOKEN_IMPERSONATE for an impersonation one (bug: any handle) */
-    DWORD granted = tt_handle_access(t), need = token_type_imp(k.t) ? 0x4 : 0x2;
+    DWORD granted = k.granted, need = token_type_imp(k.t) ? 0x4 : 0x2;
     if (granted && (granted & need) != need) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     token *imp;
     if (token_type_imp(k.t)) { imp = k.t; token_ref(imp); }
     else imp = token_copy(k.t, imp_kind(2) | (k->kind & IMP_ANONYMOUS));
     set_thread_token(tt_current(), imp);
     return TRUE;
+}
+void tt_sec::impersonate_anonymous_on(tt_thread *thr)
+{
+    token *k = token_new(imp_kind(2) | IMP_ANONYMOUS);
+    k->group = make_sid(5, { 7 });
+    set_thread_token(thr, k);
 }
 static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
 {
@@ -919,9 +927,7 @@ static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    token *k = token_new(imp_kind(2) | IMP_ANONYMOUS);
-    k->group = make_sid(5, { 7 });
-    set_thread_token(thr, k);
+    impersonate_anonymous_on(thr);
     return TRUE;
 }
 namespace tt_sec { bool token_unblob(token *t, const uint8_t *buf, uint32_t size); }
@@ -2262,8 +2268,8 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
             }
         }
     }
-    DWORD err = 0;
-    token *src = token_of(existing, 0x2 /* TOKEN_DUPLICATE */, &err);
+    DWORD err = 0, have = 0;
+    token *src = token_of(existing, 0x2 /* TOKEN_DUPLICATE */, &err, &have);
     if (!src) return sec_token_err_to_nt(existing, err);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u_src = { src };
     token *n = token_copy(src, src->kind);
@@ -2289,7 +2295,6 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     } else {
         for (DWORD luid : del_luids) drop_priv(luid);
     }
-    DWORD have = tt_is_pseudo_token(existing) ? 0xF01FFu : tt_handle_access(existing);
     DWORD out_acc = (have & 0x00FFFFFFu) ? have : 0xF01FFu;
     HANDLE h_out = token_handle(n, out_acc);
     if (!h_out) return (NTSTATUS_S)0xC000009A;

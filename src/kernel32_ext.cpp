@@ -2063,7 +2063,7 @@ static WINAPI BOOL tt_Toolhelp32ReadProcessMemory(DWORD pid, const void *base, v
     return ok;
 }
 
-/* a thread handle's granted rights (tt_handle_access; 0: all) with the generic ones mapped as Windows' thread type */
+/* a thread handle's granted rights (util/handle_rights.h; 0: all) with the generic ones mapped as Windows' thread type */
 DWORD tt_thread_rights(DWORD a)
 {
     if (a & (0x10000000 /* GENERIC_ALL */ | 0x02000000 /* MAXIMUM_ALLOWED */) || (a & 0x1FFFFF) == 0x1FFFFF) return 0;
@@ -3755,18 +3755,22 @@ static DWORD remote_write(tt_object *o, tt_wpm_cache *c, pid_t pid, int pidfd, u
  * through its protection, and our own process's PAGE_NOACCESS pages too. */
 static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool unprotect, NTSTATUS *nt_out)
 {
+    extern NTSTATUS tt_vm_target_nt_ex(HANDLE p, DWORD need, pid_t *pid, DWORD *granted_out, bool *can_query_out);
     pid_t pid = 0; int pidfd = -1;
-    NTSTATUS st = p == (HANDLE)(LONG_PTR)-1 ? 0 : tt_vm_target_nt(p, unprotect ? (0x20 | 0x8) /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */ : 0x20, &pid);
+    DWORD granted = 0;
+    bool can_query = false;
+    NTSTATUS st = p == (HANDLE)(LONG_PTR)-1 ? 0
+        : (unprotect ? tt_vm_target_nt_ex(p, 0x20 | 0x8 /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */, &pid, &granted, &can_query)
+                     : tt_vm_target_nt(p, 0x20, &pid));
     if (st) {
         /* Recorded on Windows 11 26100 (sweep427, q1440.write): kernelbase asks for the page first. Without a right to query it is
          * ERROR_ACCESS_DENIED. With one, but no VM right, a page that would not be written with all rights either is ERROR_NOACCESS,
          * a writable or executable one ERROR_ACCESS_DENIED, with the count 0 for the writable. A right to query and one VM right
          * other than PROCESS_VM_OPERATION are not recorded: ERROR_NOACCESS as before (tests/process.c). */
-        const DWORD granted = tt_handle_access(p);
         if (unprotect && st == (NTSTATUS)0xC0000022 && (granted & 0x1400) && !(granted & 0x8 /* PROCESS_VM_OPERATION */)) {
             const bool no_vm = !(granted & 0x30 /* PROCESS_VM_READ | PROCESS_VM_WRITE */);
             vm_region rg = {};
-            if (!tt_vm_target_nt(p, 0, &pid)) query_region(pid, (uintptr_t)addr, rg);
+            if (can_query) query_region(pid, (uintptr_t)addr, rg);
             const bool writable = writable_prot(rg.state, rg.protect) || (!pid && !n);
             if (!(writable ? !pid || no_vm : no_vm && (rg.protect & 0x30 /* PAGE_EXECUTE, PAGE_EXECUTE_READ */))) st = (NTSTATUS)0xC0000005;
             else if (writable && pid && done) *done = 0;

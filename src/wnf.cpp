@@ -16,6 +16,7 @@
  * NtQueryWnfStateNameInformation answers for these names; NtUpdateWnfStateData writes none (no program may).
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "nt_io.h"
 #include "xwindow.h"
 #include "util/unwind_undo.h"
@@ -776,10 +777,10 @@ static WINAPI NTSTATUS_ tt_NtGetCompleteWnfStateSubscription(const uint64_t *old
 static WINAPI NTSTATUS_ tt_NtSetWnfProcessNotificationEvent(HANDLE h)
 {
     if (wnf_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref ev = tt::handle(h, 0);
+    DWORD acc = 0;
+    tt::Ref ev = tt_ref_rights(h, 0, &acc);
     if (!ev) return ST_INVALID_HANDLE;
     if (ev->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD acc = tt_handle_access(h);
     if (acc && !(acc & 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     tt_object *old = nullptr;
     tt_object *to_sig = nullptr;

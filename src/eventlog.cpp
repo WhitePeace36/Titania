@@ -20,6 +20,7 @@
  * service's message files (EventMessageFile) are not read: nothing here formats messages.
  */
 #include "titania.h"
+#include "util/handle_rights.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/reg_list.h"
@@ -863,9 +864,9 @@ static WINAPI BOOL tt_NotifyChangeEventLog(HANDLE h, HANDLE evt)
     Use u(h);
     EvHandle *e = u.e;
     if (!e || e->is_backup) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::Ref eo = tt::handle(evt, TT_OBJ_EVENT);
+    DWORD ev_access = 0;
+    tt::Ref eo = tt_ref_rights(evt, TT_OBJ_EVENT, &ev_access);
     if (!eo) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    DWORD ev_access = tt_handle_access(evt);
     if (ev_access && !(ev_access & 0x2u /* EVENT_MODIFY_STATE */)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;

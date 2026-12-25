@@ -6,6 +6,7 @@
 #include "nt_hook_call.h"
 #include "frame_trace.h"
 #include "util/known_wait.h"
+#include "util/handle_rights.h"
 #include "util/apc_hold.h"
 #include <sys/resource.h>
 #include <sys/vfs.h>
@@ -967,12 +968,12 @@ static void *lock_waiter(void *arg)
 /* the file object of a lock call: a data file opened with FILE_READ_DATA or FILE_WRITE_DATA */
 static tt::Ref lock_target(HANDLE h)
 {
-    tt::Ref o = file_handle(h);
+    DWORD a = 0;
+    tt::Ref o = file_handle(h, &a);
     if (!o || o->u.file.fd < 0 || o->u.file.is_dir || o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return tt::Ref();
     }
-    DWORD a = tt_handle_access(h);
     if (!a) a = o->u.file.access;                           /* 0: not opened by CreateFile, unchecked */
     if (a && !(a & 3 /* FILE_READ_DATA | FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return tt::Ref(); }
     struct stat st;   /* devices (NUL, CON, ...) take no byte-range locks: ERROR_INVALID_FUNCTION (bug: NUL took them) */
@@ -1333,10 +1334,10 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
     tt::Ref ev_ref;
     if (ev) {
         if (lock_pseudo_handle(ev)) return (NTSTATUS)0xC0000024;
-        ev_ref = tt::handle(ev, 0);
+        DWORD ea = 0;
+        ev_ref = tt_ref_rights(ev, 0, &ea);
         if (!ev_ref) return (NTSTATUS)0xC0000008;
         if (ev_ref->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
-        DWORD ea = tt_handle_access(ev);
         if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
         tt_event_reset(ev_ref.get());
     }

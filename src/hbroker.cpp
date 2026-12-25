@@ -53,7 +53,7 @@ extern bool tt_handle_close_if_force(HANDLE h, tt_object *expect);
 #include <vector>
 
 extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path);
-extern bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path, tt_object **out_obj);
+extern bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path, tt_object **out_obj, uint8_t *flags_out = nullptr);
 extern void tt_object_sd_discard(const char *s);
 extern DWORD tt_object_access_check_tok(tt_object *o, DWORD desired, int tok_mode, DWORD *granted_out);
 extern void tt_object_sd_import(tt_object *o, const char *b64);
@@ -709,7 +709,8 @@ int serve(int c, bool need_pidfd)
          * has no TEB to resolve "current thread" against */
         if (m.handle >= 0xFFFFFFFAu) { r.status = ERROR_INVALID_HANDLE; break; }
         tt_object *exp_raw = nullptr;
-        if (!tt_object_export_ref((HANDLE)(uintptr_t)m.handle, &r.e, &out_fd, &path, &exp_raw)) {
+        uint8_t exp_flags = 0;
+        if (!tt_object_export_ref((HANDLE)(uintptr_t)m.handle, &r.e, &out_fd, &path, &exp_raw, &exp_flags)) {
             r.status = out_fd == -2 ? ERROR_TOO_MANY_OPEN_FILES : ERROR_INVALID_HANDLE;
             out_fd = -1;
             break;
@@ -717,10 +718,10 @@ int serve(int c, bool need_pidfd)
         tt::Ref exp_ref(exp_raw);
         if (exp_ref && exp_ref->type == TT_OBJ_FILE && exp_ref->u.file.sock)
             ::tt_sock_mark_shared(exp_ref.get());
-        r.flags = tt_handle_flags((HANDLE)(uintptr_t)m.handle) & 3u;
+        r.flags = exp_flags & 3u;
         snprintf(r.path, sizeof r.path, "%s", path.c_str());
         if (m.flags & 2) {
-            moved_access = tt_handle_access((HANDLE)(uintptr_t)m.handle);
+            moved_access = r.e.pad;
             const bool pinned = tt_object_handle_pin(exp_ref.get());
             NTSTATUS cst = tt_handle_close_if_nt((HANDLE)(uintptr_t)m.handle, exp_ref.get());
             if (pinned && cst) tt_object_handle_unpin(exp_ref.get());
