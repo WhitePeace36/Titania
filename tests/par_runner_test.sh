@@ -645,11 +645,11 @@ ck "Makefile TITANIA_TEST_JOBS=5 in the environment: 5" '[ "$(mj TITANIA_TEST_JO
 affected() {
 # 5. tests/affected.py parses both run and run_serial cleanly
 py_chk=$(python3 -I - <<'EOF'
-import re, sys
+import contextlib, io, os, re, subprocess, sys
 sys.path.insert(0, 'tests')
 import affected as a
-txt = a.read('tests/run_tests.sh')
-ents, labels = a.parse_runner(txt)
+idx = a.Index(); a.Index = lambda: idx
+txt, ents, labels = idx.runner, idx.entries, idx.labels
 names = {e['name'] for e in ents}
 assert any(n.startswith('sync (') for n in names), 'sync (run_serial) missing'
 assert any(n.startswith('kernelext (') for n in names), 'kernelext (run_serial) missing'
@@ -685,15 +685,13 @@ code = '\n'.join(l for l in txt.split('\n') if not l.lstrip().startswith('#'))
 used = {a.norm_ref(r) for r in a.REFS.findall(code)}
 used |= {x for r in list(used) if r.startswith('tests/') for x in a.script_refs(r, set())}
 used = {r.rsplit('/', 1)[-1] for r in used}
-tests = a.parse_make(a.read('Makefile'))[0]
+tests = idx.tests
 bad = [t for t in tests if t + '.exe' not in used and t not in NOT_RUN]
 assert not bad, f'built but never run: {bad}'
 bad = [t for t in NOT_RUN if t not in tests or t + '.exe' in used]
 assert not bad, f'on the not-run list without need: {bad}'
 # bug: a script that no run line uses, and the helper that the scripts source, selected only this self-test (names in two parts: a name
 # spelled out here would select it)
-import contextlib, io, os
-idx = a.Index(); a.Index = lambda: idx
 def selects(f):
     assert os.path.exists(f), f; sys.argv = ['', '--files', f]; o = io.StringIO()
     with contextlib.redirect_stdout(o), contextlib.redirect_stderr(io.StringIO()): a.main()
@@ -701,14 +699,16 @@ def selects(f):
 for f in 'ci_smoke.sh', 'crypt32_fixtures.sh', 'san/run_san.sh', 'win_oracle/run_oracle.py':
     r = selects('tests/' + f); assert r == 'FULL', f'{f}, which no run line uses, selects {r}'
 r = selects('tests/' + 'in_sandbox.sh'); assert all(n in r for n in ('prefix case', 'parallel test runner', 'comlocal: malformed messages')), f'in_sandbox.sh selects {r[:200]}'
-# --smoke: every pattern matches at least one run() entry and covers core subsystems
+# --smoke: every pattern matches at least one run() entry and covers core subsystems (real CLI subprocess)
 def run_cli(*args):
     sys.argv = ['affected.py', *args]; o = io.StringIO()
     with contextlib.redirect_stdout(o), contextlib.redirect_stderr(io.StringIO()): a.main()
     return o.getvalue().strip()
+def run_sub(*args):
+    return subprocess.check_output([sys.executable, '-I', 'tests/affected.py', *args], stderr=subprocess.DEVNULL, text=True).strip()
 for p in a.SMOKE_PATTERNS:
     assert any(re.search(p, n) for n in names), f'SMOKE_PATTERNS entry matches no run() line: {p}'
-sm_re = run_cli('--smoke')
+sm_re = run_sub('--smoke')
 assert sm_re not in ('', 'FULL', 'NONE') and re.compile(sm_re), f'bad --smoke regex: {sm_re[:120]}'
 sm_hits = [n for n in names if re.search(sm_re, n)]
 for want in ('vm (', 'addrspace (', 'hello (', 'seh (', 'seh32 (', 'sync (', 'ac_probes_527 (', 'vkinfo (', 'test_sound_clock_1440 (', 'comrt ('):
@@ -793,10 +793,14 @@ assert syms6 == {'NtReadFile', 'NtQuerySystemTime', 'NtBindCompositionSurface'},
 assert any(n.startswith('vm (') for n in a.direct_module_tests(idx, 'src/kernel32_vm.cpp'))
 assert any(n.startswith('dcomp (') for n in a.direct_module_tests(idx, 'src/dcomp.cpp'))
 assert any(n.startswith('mfsession') for n in a.direct_module_tests(idx, 'src/mfsession.cpp'))
-# --diff-symbols never emits FULL even for core files (while default mode stays FULL)
-for core, mod in (('src/sync.cpp', 'sync ('), ('src/seh.cpp', 'seh ('), ('src/kernel32_vm.cpp', 'vm ('), ('src/ntdll.cpp', 'ntdll ('), ('include/titania.h', 'vm (')):
+# symbol_hits: targeted API hits <= SYMBOL_MAX_HITS, ubiquitous API excluded
+shits = idx.symbol_hits({'DwmEnableBlurBehindWindow', 'VirtualAlloc'})
+assert 'DwmEnableBlurBehindWindow' in shits and any(n.startswith('dwm (') for n in shits['DwmEnableBlurBehindWindow']), f'symbol_hits missing dwm: {shits}'
+assert 'VirtualAlloc' not in shits, f'symbol_hits failed to filter ubiquitous VirtualAlloc'
+# --diff-symbols never emits FULL even for core files (while default mode stays FULL; 1st core via real CLI subprocess)
+for i, (core, mod) in enumerate((('src/sync.cpp', 'sync ('), ('src/seh.cpp', 'seh ('), ('src/kernel32_vm.cpp', 'vm ('), ('src/ntdll.cpp', 'ntdll ('), ('include/titania.h', 'vm ('))):
     assert selects(core) == 'FULL', f'default mode regressed for {core}'
-    ds = run_cli('--diff-symbols', '--files', core)
+    ds = (run_sub if i == 0 else run_cli)('--diff-symbols', '--base', 'HEAD', '--files', core)
     assert ds not in ('', 'FULL', 'NONE'), f'--diff-symbols emitted {ds} for {core}'
     ds_hits = [n for n in names if re.search(ds, n)]
     assert any(n.startswith(mod) for n in ds_hits), f'--diff-symbols for {core} missing {mod}'

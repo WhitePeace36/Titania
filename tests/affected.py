@@ -27,7 +27,7 @@ Rules, in this order for each changed file (tests/affected.map first, then the a
   - a header or .inc: the selection of the files that include it (more than WIDE includers -> FULL)
   - anything that no rule reaches -> FULL (add a line to tests/affected.map)
 """
-import fnmatch, functools, os, re, subprocess, sys
+import fnmatch, functools, os, re, subprocess, sys, types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIDE = 12          # a header included by more source files than this is a core header: FULL
@@ -245,7 +245,8 @@ class Index:
                 b = os.path.basename(r)
                 if b in self.art_src: srcs |= self.art_src[b]
             e['srcs'] = srcs
-        self._tok, self._calls = {}, {}
+        self._tok, self._calls, self._raw_calls = {}, {}, {}
+        self._src_items, self._src_exports = None, None
 
     def tokens(self, e):
         key = id(e)
@@ -253,10 +254,51 @@ class Index:
             toks = set()
             for s in e['srcs']:
                 if s not in self._calls:
-                    self._calls[s] = {x for t in calls(read(s) or '') for x in (t, t + 'A', t + 'W')}
+                    cs = self._raw_calls.get(s)
+                    if cs is None:
+                        cs = self._raw_calls[s] = calls(read(s) or '')
+                    self._calls[s] = {x for t in cs for x in (t, t + 'A', t + 'W')}
                 toks |= self._calls[s]
             self._tok[key] = toks
         return self._tok[key]
+
+    def src_exports(self):
+        """Cached (all_exports, common_exports) across src/*.cpp."""
+        if self._src_exports is None:
+            all_exp, exp_count = set(), {}
+            for q in os.listdir(os.path.join(ROOT, 'src')):
+                if not q.endswith('.cpp'): continue
+                _, ns = export_map(read('src/' + q) or '')
+                all_exp |= ns
+                for n_ in ns: exp_count[n_] = exp_count.get(n_, 0) + 1
+            self._src_exports = (all_exp, {n_ for n_, c in exp_count.items() if c > 3})
+        return self._src_exports
+
+    def symbol_hits(self, syms, max_hits=SYMBOL_MAX_HITS):
+        """Map each sym in syms -> matching entry names, omitting symbols with > max_hits."""
+        if self._src_items is None:
+            src_entries = {}
+            for e in self.entries:
+                for s in e['srcs']:
+                    src_entries.setdefault(s, []).append(e['name'])
+            self._src_items = [(s, read(s) or '', ents) for s, ents in src_entries.items()]
+        out = {}
+        for sym in syms:
+            needle = sym[:-1] if len(sym) > 1 and sym[-1] in 'AW' else sym
+            h = set()
+            for s, txt, ents in self._src_items:
+                if needle not in txt:
+                    continue
+                cs = self._raw_calls.get(s)
+                if cs is None:
+                    cs = self._raw_calls[s] = calls(txt)
+                if sym in cs or (needle != sym and needle in cs):
+                    h.update(ents)
+                    if len(h) > max_hits:
+                        break
+            if h and len(h) <= max_hits:
+                out[sym] = h
+        return out
 
     def by_artifacts(self, arts):
         arts = set().union(*(self.art_users.get(a, {a}) for a in arts)) if arts else set()
@@ -267,7 +309,7 @@ class Index:
         arts = {a for a, ss in self.art_src.items() if path in ss}
         got = [e for e in self.entries if path in e['refs'] or any(os.path.basename(r) in arts for r in e['refs'])]
         for n, l in enumerate(self.runner.split('\n'), 1):
-            if path in {norm_ref(r) for r in REFS.findall(l)} and not any(e['start'] <= n <= e['end'] for e in self.entries):
+            if path in l and path in {norm_ref(r) for r in REFS.findall(l)} and not any(e['start'] <= n <= e['end'] for e in self.entries):
                 got += setup_of(self.runner, self.entries, n) or []
         return got
 
@@ -614,27 +656,6 @@ def safe_show(rev, path):
 def diff_symbols_select(idx, rules, files, rev_a, rev_b):
     """Fast Tier 1 selection: hunk-touched symbols (+ 1-hop callers) + direct module tests + changed tests + smoke.
     Never returns FULL."""
-    all_exports, common, tok_hits = None, set(), None
-
-    def ensure_exports():
-        nonlocal all_exports
-        if all_exports is not None: return
-        all_exports, exp_count = set(), {}
-        for q in os.listdir(os.path.join(ROOT, 'src')):
-            if not q.endswith('.cpp'): continue
-            _, ns = export_map(read('src/' + q) or '')
-            all_exports |= ns
-            for n_ in ns: exp_count[n_] = exp_count.get(n_, 0) + 1
-        common.update(n_ for n_, c in exp_count.items() if c > 3)
-
-    def ensure_tokens():
-        nonlocal tok_hits
-        if tok_hits is not None: return
-        tok_hits = {}
-        for e in idx.entries:
-            for t in idx.tokens(e):
-                tok_hits.setdefault(t, set()).add(e['name'])
-
     selected, fallback, why, any_real = set(), set(), [], False
     for f in files:
         acts = [(a, n) for g, a, n in rules if fnmatch.fnmatch(f, g)]
@@ -661,14 +682,17 @@ def diff_symbols_select(idx, rules, files, rev_a, rev_b):
                         got |= {e['name'] for e in idx.entries if re.search(a.lstrip('+'), e['name'])}
             fallback |= got
         elif f.startswith(('src/', 'include/')) and f.endswith(('.cpp', '.c', '.h', '.inc', '.S')):
-            ensure_exports()
             old_t, new_t = safe_show(rev_a, f), safe_show(rev_b, f)
             old_n, new_n = hunks(rev_a, rev_b, f)
             if not old_n and not new_n and old_t is None and new_t is not None:
                 new_n = list(range(1, len(new_t.split('\n')) + 1))
-            s1, i1 = touched_in_text(old_t, old_n, all_exports)
-            s2, i2 = touched_in_text(new_t, new_n, all_exports)
-            syms, internal = (s1 | s2) - common, i1 | i2
+            if old_n or new_n:
+                all_exports, common = idx.src_exports()
+                s1, i1 = touched_in_text(old_t, old_n, all_exports)
+                s2, i2 = touched_in_text(new_t, new_n, all_exports)
+                syms, internal = (s1 | s2) - common, i1 | i2
+            else:
+                all_exports, common, syms, internal = set(), set(), set(), set()
             mod = direct_module_tests(idx, f)
             got |= mod; fallback |= mod
             if f.endswith(('.h', '.inc')):
@@ -692,11 +716,8 @@ def diff_symbols_select(idx, rules, files, rev_a, rev_b):
                                     elif qname in known: syms.add(qname)
             syms -= common
             if syms:
-                ensure_tokens()
-                for sym in syms:
-                    h = tok_hits.get(sym)
-                    if h and len(h) <= SYMBOL_MAX_HITS:
-                        got |= h
+                for h in idx.symbol_hits(syms).values():
+                    got |= h
         else:
             for a, _ in acts:
                 if a not in ('FULL', 'NONE'):
@@ -728,8 +749,9 @@ def main():
         print(sel)
 
     if smoke_mode:
-        idx = Index()
-        names, regex = format_re(idx, smoke_names(idx))
+        entries, labels = parse_runner(read('tests/run_tests.sh'))
+        sidx = types.SimpleNamespace(entries=entries, labels=labels)
+        names, regex = format_re(sidx, smoke_names(sidx))
         return out(regex, f'affected: {len(names)} smoke tests', [('--smoke', names)])
 
     base = 'origin/main'; commit = None
