@@ -52,11 +52,8 @@ template <class R> void async_worker(void *p)
         tt::ScopedLock l(x->lock_);
         x->in_flight_ = false;
         x->worker_ = false;
-        if (!x->requests_.empty()) {
-            for (const ReadRequest &rq : x->requests_)
-                if (rq.flush && x->flushes_ > 0) x->flushes_--;
-            x->requests_.clear();
-        }
+        x->flushes_ = 0;
+        x->requests_.clear();
     }, /*at_end=*/true);
     for (;;) {
         ReadRequest q;
@@ -65,10 +62,10 @@ template <class R> void async_worker(void *p)
             if (r->requests_.empty()) { r->worker_ = false; w_undo.end(); break; }
             q = r->requests_.front();
             r->requests_.pop_front();
-            if (!q.flush) r->in_flight_ = true;
+            if (q.flush) { r->flush_locked(q.stream); r->flushes_--; }
+            else r->in_flight_ = true;
         }
         if (q.flush) {   /* after the reads before it, before those after it; OnFlush on this thread */
-            { tt::ScopedLock l(r->lock_); r->flush_locked(q.stream); r->flushes_--; }
             { tt::AppCall app; r->callback_->OnFlush(q.stream); }
             continue;
         }

@@ -4574,6 +4574,17 @@ public:
             }
         }
         queue_->Shutdown();
+        if (wait_drain) {
+            tt::ScopedLock l(lock_);
+            while (!shutdown_done_ && draining_ && !tt_process_only_exiter()) pthread_cond_wait(&drain_cond_, &lock_);
+            if (!shutdown_done_ && !draining_ && !tt_process_only_exiter()) {
+                draining_ = true;
+                drain_tid_ = pthread_self();
+                drain_tid_set_ = true;
+                drain_undo.held(this);
+                run_here = true;
+            }
+        }
         if (run_here) {
             finish_shutdown_unlocked();
             std::deque<EventItem> leftover_ev;
@@ -4590,12 +4601,8 @@ public:
             }
             for (auto &x : leftover_ev) { if (x.e) { tt::AppCall app; x.e->Release(); } x.l->Release(); }
             for (auto &x : leftover_cmd) { if (x.topo) { tt::AppCall app; x.topo->Release(); } prop_clear(&x.pos); }
-        } else if (wait_drain) {
-            tt::ScopedLock l(lock_);
-            while (!shutdown_done_ && draining_ && !tt_process_only_exiter()) pthread_cond_wait(&drain_cond_, &lock_);
         }
-        clk_undo.end();
-        if (clk) { clk->shutdown(); clk->Release(); }
+        if (clk) { clk->shutdown(); clk_undo.end(); clk->Release(); }
         return S_OK;
     }
     HRESULT WINAPI GetClock(IMFClock_ **clock) override

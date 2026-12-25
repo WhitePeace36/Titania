@@ -674,7 +674,6 @@ public:
                 if (st) st->event_unk(MEMediaSample, smp);
             }
         }
-        bs.reset();
         return hr;
     }
 };

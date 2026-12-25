@@ -1385,8 +1385,8 @@ public:
             }
             /* without requests: wait unless enough is queued to throttle the application anyway */
             if (quit_ || s->out.empty() || (!all && s->out.size() < THROTTLE)) break;
-            if (!s->sink) break;
-            if (!all) { if (tt_process_only_exiter()) break; pthread_cond_wait(&cond_, &lock_); continue; }
+            if (!s->sink || tt_process_only_exiter()) break;
+            if (!all) { pthread_cond_wait(&cond_, &lock_); continue; }
             if (!until.tv_sec) { clock_gettime(CLOCK_MONOTONIC, &until); until.tv_sec += 10; }   /* a sink that stopped requesting */
             if (pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &until)) break;
         }

@@ -3318,7 +3318,9 @@ public:
             is_shut = shut_;
             hlen = header_len_;
             wr = written_;
-            hr = is_shut ? MF_E_SHUTDOWN : write_hr_;
+            hr = is_shut ? MF_E_SHUTDOWN
+                         : (writing_ || (!out_.empty() && write_hr_ >= 0)) ? (HRESULT)0x80004004u /* E_ABORT */
+                                                                            : write_hr_;
         }
         if (hr >= 0 && !streaming_) {   /* the final header (same size: packet count and durations filled in) */
             std::vector<uint8_t> header;

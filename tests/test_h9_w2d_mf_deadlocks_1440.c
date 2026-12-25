@@ -368,9 +368,10 @@ typedef struct MockMediaStream {
     MockMediaSource *src;
     IMFMediaEventQueue *q;
     IMFStreamDescriptor *sd;
-    int req_mode; /* 0=deliver sample, 1=ExitThread(0) on first RequestSample */
+    int req_mode; /* 0=deliver sample, 1=ExitThread(0) on first RequestSample, 2=signal ev_in_req, wait ev_go_exit, ExitThread(0) */
     int req_count;
     HANDLE ev_in_req;
+    HANDLE ev_go_exit;
 } MockMediaStream;
 
 struct MockMediaSource {
@@ -379,8 +380,9 @@ struct MockMediaSource {
     IMFMediaEventQueue *q;
     IMFPresentationDescriptor *pd;
     MockMediaStream *stream;
-    int start_mode; /* 0=normal, 1=ExitThread(0) in Start() */
+    int start_mode; /* 0=normal, 1=ExitThread(0) in Start(), 2=signal ev_in_start, wait ev_go_exit, then ExitThread(0) */
     HANDLE ev_in_start;
+    HANDLE ev_go_exit;
 };
 
 static HRESULT STDMETHODCALLTYPE mst_qi(IMFMediaStream *s, REFIID r, void **o)
@@ -418,6 +420,11 @@ static HRESULT STDMETHODCALLTYPE mst_req_sample(IMFMediaStream *s, IUnknown *tok
     int n = ++m->req_count;
     if (m->req_mode == 1 && n == 1) {
         if (m->ev_in_req) SetEvent(m->ev_in_req);
+        ExitThread(0);
+    }
+    if (m->req_mode == 2 && n == 1) {
+        if (m->ev_in_req) SetEvent(m->ev_in_req);
+        if (m->ev_go_exit) WaitForSingleObject(m->ev_go_exit, 1500);
         ExitThread(0);
     }
     IMFSample *smp = make_pcm_sample((LONGLONG)n * 100000, 64);
@@ -461,6 +468,11 @@ static HRESULT STDMETHODCALLTYPE msrc_start(IMFMediaSource *s, IMFPresentationDe
     (void)pd; (void)fmt; (void)pos;
     if (m->start_mode == 1) {
         if (m->ev_in_start) SetEvent(m->ev_in_start);
+        ExitThread(0);
+    }
+    if (m->start_mode == 2) {
+        if (m->ev_in_start) SetEvent(m->ev_in_start);
+        if (m->ev_go_exit) WaitForSingleObject(m->ev_go_exit, 1500);
         ExitThread(0);
     }
     if (m->stream) {
@@ -598,6 +610,7 @@ struct MockMediaSink {
     LONG refs;
     MockStreamSink *stream;
     int shutdown_mode; /* 0=normal, 1=RaiseException(0xE0009C04) */
+    LONG shutdown_count;
 };
 
 static HRESULT STDMETHODCALLTYPE msks_qi(IMFStreamSink *s, REFIID r, void **o)
@@ -719,6 +732,7 @@ static HRESULT STDMETHODCALLTYPE msk_get_clk(IMFMediaSink *s, IMFPresentationClo
 static HRESULT STDMETHODCALLTYPE msk_shutdown(IMFMediaSink *s)
 {
     MockMediaSink *m = (MockMediaSink *)s;
+    InterlockedIncrement(&m->shutdown_count);
     if (m->shutdown_mode == 1) {
         m->shutdown_mode = 0;
         RaiseException(0xE0009C04u, 0, 0, NULL);
@@ -804,6 +818,11 @@ static DWORD WINAPI qm_notify_thread(LPVOID p)
     return 0;
 }
 
+static DWORD WINAPI IMFMediaSession_Shutdown_thunk(LPVOID p)
+{
+    return (DWORD)IMFMediaSession_Shutdown((IMFMediaSession *)p);
+}
+
 static int sub_h9c4(void)
 {
     if (!load_mf()) return 50;
@@ -839,15 +858,16 @@ static int sub_h9c4(void)
     if (FAILED(pMFCreatePresentationDescriptor(1, &sd, &pd))) return 59;
     IMFPresentationDescriptor_SelectStream(pd, 0);
 
-    MockMediaStream mstream = { { &g_mst_vtbl }, 1, NULL, NULL, sd, 0, 0, NULL };
+    MockMediaStream mstream = { { &g_mst_vtbl }, 1, NULL, NULL, sd, 0, 0, NULL, NULL };
     pMFCreateEventQueue(&mstream.q);
-    MockMediaSource msrc = { { &g_msrc_vtbl }, 1, NULL, pd, &mstream, 1, CreateEventA(NULL, TRUE, FALSE, NULL) };
+    MockMediaSource msrc = { { &g_msrc_vtbl }, 1, NULL, pd, &mstream, 2,
+                             CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL) };
     mstream.src = &msrc;
     pMFCreateEventQueue(&msrc.q);
 
     MockStreamSink msinks = { { &g_msks_vtbl }, 1, NULL, NULL, mt, 0 };
     pMFCreateEventQueue(&msinks.q);
-    MockMediaSink msink = { { &g_msk_vtbl }, 1, &msinks, 0 };
+    MockMediaSink msink = { { &g_msk_vtbl }, 1, &msinks, 0, 0 };
     msinks.parent = &msink;
 
     IMFTopology *topo = NULL;
@@ -876,8 +896,17 @@ static int sub_h9c4(void)
     PROPVARIANT sp; PropVariantInit(&sp);
     if (FAILED(IMFMediaSession_Start(sess, &kGUID_NULL, &sp))) return 61;
     if (WaitForSingleObject(msrc.ev_in_start, 1500) != WAIT_OBJECT_0) return 62;
-    Sleep(40); /* let drain worker thread finish ExitThread(0) */
-    if (IMFMediaSession_Shutdown(sess) != S_OK) return 63;
+    /* Call Shutdown() while drain() is STILL active (entering wait_drain), then release drain() to ExitThread(0).
+     * Shutdown() must NOT hang AND must finish_shutdown_unlocked() so MockMediaSink::Shutdown() actually runs! */
+    HANDLE sh_th = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)IMFMediaSession_Shutdown_thunk, sess, 0, NULL);
+    if (!sh_th) return 62;
+    Sleep(30); /* let Shutdown() enter wait_drain on drain_cond_ */
+    SetEvent(msrc.ev_go_exit);
+    if (WaitForSingleObject(sh_th, 1500) != WAIT_OBJECT_0) return 63;
+    DWORD sh_rc = 0; GetExitCodeThread(sh_th, &sh_rc);
+    CloseHandle(sh_th);
+    if ((HRESULT)sh_rc != S_OK) return 63;
+    if (msink.shutdown_count != 1) return 68;
     IMFMediaSession_Release(sess);
 
     /* 3c. MediaSession::Shutdown() (run_here == true) SEH unwind in MockMediaSink::Shutdown() */
@@ -911,6 +940,7 @@ static int sub_h9c4(void)
     IMFTopologyNode_Release(on);
     IMFTopology_Release(topo);
     CloseHandle(msrc.ev_in_start);
+    CloseHandle(msrc.ev_go_exit);
     IMFMediaEventQueue_Shutdown(msrc.q); IMFMediaEventQueue_Release(msrc.q);
     IMFMediaEventQueue_Shutdown(mstream.q); IMFMediaEventQueue_Release(mstream.q);
     IMFMediaEventQueue_Shutdown(msinks.q); IMFMediaEventQueue_Release(msinks.q);
@@ -1081,7 +1111,7 @@ static int sub_h9c8_writer(void)
     IMFMediaType *mt = make_pcm_type();
     MockStreamSink msinks = { { &g_msks_vtbl }, 1, NULL, NULL, mt, 1 /* ExitThread on ENDOFSEGMENT */ };
     pMFCreateEventQueue(&msinks.q);
-    MockMediaSink msink = { { &g_msk_vtbl }, 1, &msinks, 0 };
+    MockMediaSink msink = { { &g_msk_vtbl }, 1, &msinks, 0, 0 };
     msinks.parent = &msink;
 
     IMFSinkWriter *wr = NULL;
@@ -1236,9 +1266,10 @@ static int sub_h9c11(void)
     if (FAILED(pMFCreatePresentationDescriptor(1, &sd, &pd))) return 113;
     IMFPresentationDescriptor_SelectStream(pd, 0);
 
-    MockMediaStream mstream = { { &g_mst_vtbl }, 1, NULL, NULL, sd, 1 /* ExitThread on 1st RequestSample */, 0, CreateEventA(NULL, TRUE, FALSE, NULL) };
+    MockMediaStream mstream = { { &g_mst_vtbl }, 1, NULL, NULL, sd, 2 /* wait for queued Flush then ExitThread on 1st RequestSample */, 0,
+                                CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL) };
     pMFCreateEventQueue(&mstream.q);
-    MockMediaSource msrc = { { &g_msrc_vtbl }, 1, NULL, pd, &mstream, 0, NULL };
+    MockMediaSource msrc = { { &g_msrc_vtbl }, 1, NULL, pd, &mstream, 0, NULL, NULL };
     mstream.src = &msrc;
     pMFCreateEventQueue(&msrc.q);
 
@@ -1251,9 +1282,12 @@ static int sub_h9c11(void)
     if (FAILED(pMFCreateSourceReaderFromMediaSource(&msrc.iface, attrs, &reader)) || !reader) return 115;
     IMFAttributes_Release(attrs);
 
-    /* 5a. First ReadSample triggers ExitThread inside read_one (with worker_=true, in_flight_=true) */
+    /* 5a. First ReadSample triggers ExitThread inside read_one (with worker_=true, in_flight_=true),
+     * while a Flush is queued behind it (verifying flushes_ is cleared too, not wedged at 1!) */
     if (FAILED(IMFSourceReader_ReadSample(reader, (DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, NULL, NULL, NULL, NULL))) return 116;
     if (WaitForSingleObject(mstream.ev_in_req, 1500) != WAIT_OBJECT_0) return 117;
+    if (FAILED(IMFSourceReader_Flush(reader, (DWORD)MF_SOURCE_READER_ALL_STREAMS))) return 125;
+    SetEvent(mstream.ev_go_exit);
     Sleep(40);
 
     /* SetCurrentPosition must succeed (in_flight_ was cleared by UnwindUndo!) */
@@ -1273,6 +1307,7 @@ static int sub_h9c11(void)
 
     IMFSourceReader_Release(reader);
     CloseHandle(mstream.ev_in_req);
+    CloseHandle(mstream.ev_go_exit);
     CloseHandle(rcb.ev_sample);
     CloseHandle(rcb.ev_flush);
     IMFMediaEventQueue_Shutdown(msrc.q); IMFMediaEventQueue_Release(msrc.q);
