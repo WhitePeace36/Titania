@@ -92,7 +92,7 @@ typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset
 /* a read or write that timed out succeeds with what was transferred (the serial driver's STATUS_TIMEOUT
  * is a success code; Titania's completion paths take only 0 as success) */
 constexpr DWORD ST_PENDING = 0x103, ST_TIMEOUT = 0, ST_CANCELLED = 0xC0000120;
-constexpr DWORD ERROR_OPERATION_ABORTED_ = 995, ERROR_INSUFFICIENT_BUFFER_ = 122;
+constexpr DWORD ERROR_OPERATION_ABORTED_ = 995, ERROR_INSUFFICIENT_BUFFER_ = 122, ERROR_IO_DEVICE_ = 1117;
 constexpr DWORD EV_RXCHAR = 0x1, EV_RXFLAG = 0x2, EV_TXEMPTY = 0x4, EV_CTS = 0x8, EV_DSR = 0x10, EV_RLSD = 0x20, EV_BREAK = 0x40,
                 EV_ERR = 0x80, EV_RING = 0x100, EV_RX80FULL = 0x400, EV_ALL = 0x1FFF;
 constexpr DWORD CE_RXOVER = 1, CE_OVERRUN = 2, CE_RXPARITY = 4, CE_FRAME = 8, CE_BREAK = 0x10;
@@ -299,14 +299,22 @@ uint64_t service(tt_comm *c)
     while (!c->writes.empty()) {
         comm_op *op = c->writes.front();
         if (abort) { c->writes.pop_front(); finish(c, op, 0xC0000120); continue; }
+        DWORD err_st = 0;
         while (op->done < op->n) {
             ssize_t r = write(c->fd, op->buf + op->done, op->n - op->done);
             if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
+            if (r < 0) {
+                int e = errno;
+                if (e == EAGAIN || e == EWOULDBLOCK) break;
+                if (e == EFAULT) { op->done = 0; err_st = 0xC0000005u /* STATUS_ACCESS_VIOLATION */; }
+                else { err_st = 0xC0000185u /* STATUS_IO_DEVICE_ERROR */; }
+                break;
+            }
+            if (r == 0) break;
             op->done += (DWORD)r; c->tx_pending = true;
         }
-        bool end = op->done == op->n;
-        DWORD st = 0;
+        bool end = err_st != 0 || op->done == op->n;
+        DWORD st = err_st;
         if (!end && op->deadline && now >= op->deadline) { end = true; st = ST_TIMEOUT; }
         if (!end) { later(op->deadline); break; }
         c->writes.pop_front();
@@ -592,7 +600,11 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         tt_thread *apc_th = op->apc_th;
         delete op;
         if (out) *out = n;
-        if (st >= 0xC0000000) { tt_set_last_error(st == 0xC0000005u ? ERROR_NOACCESS : ERROR_OPERATION_ABORTED_); return FALSE; }
+        if (st >= 0xC0000000) {
+            tt_set_last_error(st == 0xC0000005u ? ERROR_NOACCESS :
+                              st == 0xC0000185u ? ERROR_IO_DEVICE_ : ERROR_OPERATION_ABORTED_);
+            return FALSE;
+        }
         if (apc) tt_complete_io_apc(apc_th, apc, ov, st, n);
         else tt_overlapped_complete(o, ov, st, n, true);
         return TRUE;
@@ -606,7 +618,12 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
     tt_thread *apc_th = op->apc_th;
     delete op;
     if (out) *out = n;
-    if (st >= 0xC0000000) { if (out) *out = 0; tt_set_last_error(ERROR_OPERATION_ABORTED_); return FALSE; }
+    if (st >= 0xC0000000) {
+        if (out) *out = 0;
+        tt_set_last_error(st == 0xC0000005u ? ERROR_NOACCESS :
+                          st == 0xC0000185u ? ERROR_IO_DEVICE_ : ERROR_OPERATION_ABORTED_);
+        return FALSE;
+    }
     if (apc) tt_complete_io_apc(apc_th, apc, ov, st, n);
     else if (ov) tt_overlapped_complete(o, ov, st, n, true);
     return TRUE;

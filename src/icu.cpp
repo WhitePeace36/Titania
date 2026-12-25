@@ -12,6 +12,7 @@
  * UChar is char16_t on both sides and UBool int8_t, so data passes through unchanged.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/guest_probe.h"
 #include <stdarg.h>
 #include <map>
@@ -64,7 +65,8 @@ static void sysv_from_u_cb_trampoline(const void *context, UConverterFromUnicode
                                       UConverterCallbackReason reason, UErrorCode *err)
 {
     const auto *b = (const UcnvCbBridge *)context;
-    if (b && b->win_fn) {
+    if (b && tt_code_callable(b->win_fn)) {
+        tt::AppCall app;
         ((WinFromUCallback)b->win_fn)(b->win_ctx, fromArgs, codeUnits, length, codePoint, reason, err);
     }
 }
@@ -74,7 +76,8 @@ static void sysv_to_u_cb_trampoline(const void *context, UConverterToUnicodeArgs
                                     UConverterCallbackReason reason, UErrorCode *err)
 {
     const auto *b = (const UcnvCbBridge *)context;
-    if (b && b->win_fn) {
+    if (b && tt_code_callable(b->win_fn)) {
+        tt::AppCall app;
         ((WinToUCallback)b->win_fn)(b->win_ctx, toArgs, codeUnits, length, reason, err);
     }
 }
@@ -1005,8 +1008,12 @@ static bool read_icu_locale_arg(const WCHAR *wloc, std::string &out_ascii, DWORD
     out_ascii.clear();
     if (!wloc) return true;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(wloc, 128, &n) || n >= 128) {
+    if (!tt_safe_wcsnlen(wloc, 128, &n)) {
         if (err_out) *err_out = ICU_ERR_NOACCESS_;
+        return false;
+    }
+    if (n >= 128) {
+        if (err_out) *err_out = ICU_ERR_INVALID_PARAMETER_;
         return false;
     }
     out_ascii.reserve(n);

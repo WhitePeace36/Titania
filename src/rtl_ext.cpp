@@ -290,9 +290,10 @@ static WINAPI NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR 
     if (!s) return ST_INVALID_PARAMETER;
     s->Length = s->MaximumLength = 0; s->Buffer = (WCHAR *)src;   /* Windows: an empty string on NAME_TOO_LONG */
     if (src) {
-        size_t n = tt_wcslen(src) * 2;
-        if (n > 0xFFFC) return ST_NAME_TOO_LONG;
-        s->Length = (USHORT)n; s->MaximumLength = (USHORT)(n + 2);
+        size_t n = 0;
+        if (!tt_safe_strnlen(src, 2, 0x7FFF, &n)) return ST_ACCESS_VIOLATION;
+        if (n > 0x7FFE) return ST_NAME_TOO_LONG;
+        s->Length = (USHORT)(n * 2); s->MaximumLength = (USHORT)((n + 1) * 2);
     }
     return ST_SUCCESS;
 }
@@ -301,11 +302,13 @@ static WINAPI NTSTATUS tt_RtlDuplicateUnicodeString(ULONG flags, const UNICODE_S
 {
     if (!src || !dst) return ST_INVALID_PARAMETER;
     UNICODE_STRING s = *src;
-    if (s.Length > s.MaximumLength || (!s.Length && s.MaximumLength && !s.Buffer) ||
+    if (s.Length > s.MaximumLength || (s.MaximumLength && !s.Buffer) ||
         flags == 2 || flags > 3) return ST_INVALID_PARAMETER;
     if (!s.Length && flags != 3) { dst->Length = dst->MaximumLength = 0; dst->Buffer = NULL; return ST_SUCCESS; }
     unsigned max = s.Length + (flags ? 2u : 0u);
     if (max > 0xFFFF) return ST_INVALID_PARAMETER;
+    if (s.Length && !tt_mem_readable(s.Buffer, s.Length)) return ST_ACCESS_VIOLATION;
+    if (!tt_mem_writable(dst, sizeof *dst)) return ST_ACCESS_VIOLATION;
     WCHAR *b = (WCHAR *)tt_heap_alloc(max ? max : 2, false);
     if (!b) return ST_NO_MEMORY;
     if (s.Length) memcpy(b, s.Buffer, s.Length);

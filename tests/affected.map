@@ -13882,3 +13882,11 @@ src/imm.cpp                          ^test_sib_gditext_str_1440\b
 src/xps.cpp                          ^test_sib_gditext_str_1440\b
 src/usp10.cpp                        ^test_sib_gditext_str_1440\b
 tests/test_sib_gditext_str_1440.c    ^test_sib_gditext_str_1440\b
+# test_h13_w11a2_sys_rt_1440: Hunt-13 Wave 11A-2 (H13T-4, H13T-5, H13T-6, H13T-9, H13T-10, H13T-11, H13T-20, H13T-22)
+src/atom.cpp                         ^test_h13_w11a2_sys_rt_1440\b
+src/dbgeng.cpp                       ^test_h13_w11a2_sys_rt_1440\b
+src/comm.cpp                         ^test_h13_w11a2_sys_rt_1440\b
+src/rtl_ext.cpp                      ^test_h13_w11a2_sys_rt_1440\b
+src/perflib.cpp                      ^test_h13_w11a2_sys_rt_1440\b
+src/icu.cpp                          ^test_h13_w11a2_sys_rt_1440\b
+tests/test_h13_w11a2_sys_rt_1440.c   ^test_h13_w11a2_sys_rt_1440\b
