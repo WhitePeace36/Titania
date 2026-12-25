@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
@@ -1041,6 +1042,19 @@ static WINAPI WT_WORK_ITEM_ *tt_CreateWaitEventBinding(WT_EVENT_ENTRY_ *pee, RT_
     {
         tt::ScopedLock lk(g_rt_mu);
         if (g_wt_events.count(pee)) {
+            RT_LIST_ENTRY_ head{};
+            if (tt_peek_copy(&head, &pee->eeL_wi, sizeof(head)) && head.Blink) {
+                RT_LIST_ENTRY_ *bl = head.Blink;
+                RT_LIST_ENTRY_ bl_val{};
+                if (tt_peek_copy(&bl_val, bl, sizeof(bl_val))) {
+                    RT_LIST_ENTRY_ node = { &pee->eeL_wi, bl };
+                    RT_LIST_ENTRY_ *new_node = &wi->wi_Links;
+                    if (tt_poke_copy(&wi->wi_Links, &node, sizeof(node))) {
+                        tt_poke_copy(&bl->Flink, &new_node, sizeof(new_node));
+                        tt_poke_copy(&pee->eeL_wi.Blink, &new_node, sizeof(new_node));
+                    }
+                }
+            }
             g_wt_bindings[wi] = { pee, owned_ctx, false };
             attached = true;
         }
@@ -1116,23 +1130,29 @@ static WINAPI DWORD tt_DeRegisterWaitEventBinding(WT_WORK_ITEM_ *pwiWorkItem)
         tt::ScopedLock lk(g_rt_mu);
         auto it = g_wt_bindings.find(pwiWorkItem);
         if (it != g_wt_bindings.end()) {
+            RT_LIST_ENTRY_ links{};
+            if (tt_peek_copy(&links, &pwiWorkItem->wi_Links, sizeof(links))) {
+                RT_LIST_ENTRY_ *fl = links.Flink;
+                RT_LIST_ENTRY_ *bl = links.Blink;
+                if (fl && bl && fl != &pwiWorkItem->wi_Links && bl != &pwiWorkItem->wi_Links) {
+                    RT_LIST_ENTRY_ fl_val{}, bl_val{};
+                    if (tt_peek_copy(&fl_val, fl, sizeof(fl_val)) &&
+                        tt_peek_copy(&bl_val, bl, sizeof(bl_val)) &&
+                        bl_val.Flink == &pwiWorkItem->wi_Links &&
+                        fl_val.Blink == &pwiWorkItem->wi_Links) {
+                        tt_poke_copy(&bl->Flink, &fl, sizeof(fl));
+                        tt_poke_copy(&fl->Blink, &bl, sizeof(bl));
+                    }
+                }
+                RT_LIST_ENTRY_ self = { &pwiWorkItem->wi_Links, &pwiWorkItem->wi_Links };
+                tt_poke_copy(&pwiWorkItem->wi_Links, &self, sizeof(self));
+            }
             owned = true;
             owned_ctx = it->second.owned_ctx;
             g_wt_bindings.erase(it);
         }
     }
     if (!owned) return ERROR_INVALID_PARAMETER;
-    if (tt_mem_writable(pwiWorkItem, sizeof(WT_WORK_ITEM_))) {
-        RT_LIST_ENTRY_ *fl = pwiWorkItem->wi_Links.Flink;
-        RT_LIST_ENTRY_ *bl = pwiWorkItem->wi_Links.Blink;
-        if (fl && bl && fl != &pwiWorkItem->wi_Links && bl != &pwiWorkItem->wi_Links &&
-            tt_mem_writable(fl, sizeof(RT_LIST_ENTRY_)) && tt_mem_writable(bl, sizeof(RT_LIST_ENTRY_)) &&
-            bl->Flink == &pwiWorkItem->wi_Links && fl->Blink == &pwiWorkItem->wi_Links) {
-            bl->Flink = fl;
-            fl->Blink = bl;
-        }
-        rt_init_list_head(&pwiWorkItem->wi_Links);
-    }
     if (owned_ctx) tt_LocalFree(owned_ctx);
     tt_LocalFree(pwiWorkItem);
     return 0u;
@@ -1198,7 +1218,6 @@ static WINAPI DWORD tt_DeRegisterWaitEventsTimers(RT_LIST_ENTRY_ *pLEvents, RT_L
             cur = cur->Flink;
         }
     }
-    std::vector<WT_TIMER_ENTRY_ *> matched_tms;
     {
         tt::ScopedLock lk(g_rt_mu);
         for (auto *ee : evs) g_wt_reg_events.erase(ee);
@@ -1206,13 +1225,10 @@ static WINAPI DWORD tt_DeRegisterWaitEventsTimers(RT_LIST_ENTRY_ *pLEvents, RT_L
             auto it = g_wt_timers.find(te);
             if (it != g_wt_timers.end()) {
                 it->second.registered = false;
-                matched_tms.push_back(te);
+                DWORD st = RT_TIMER_INACTIVE;
+                tt_poke_copy(&te->te_Status, &st, sizeof(st));
             }
         }
-    }
-    for (auto *te : matched_tms) {
-        if (tt_mem_writable(te, sizeof(WT_TIMER_ENTRY_)))
-            te->te_Status = RT_TIMER_INACTIVE;
     }
     return 0u;
 }
@@ -1232,10 +1248,11 @@ static WINAPI DWORD tt_UpdateWaitTimer(WT_TIMER_ENTRY_ *pte, int64_t *time)
     {
         tt::ScopedLock lk(g_rt_mu);
         if (!g_wt_timers.count(pte)) return ERROR_INVALID_PARAMETER;
+        DWORD st = RT_TIMER_ACTIVE;
+        if (!tt_poke_copy(&pte->te_Timeout, &tval, sizeof(tval)) ||
+            !tt_poke_copy(&pte->te_Status, &st, sizeof(st)))
+            return ERROR_INVALID_PARAMETER;
     }
-    if (!tt_mem_writable(pte, sizeof(WT_TIMER_ENTRY_))) return ERROR_INVALID_PARAMETER;
-    pte->te_Timeout = tval;
-    pte->te_Status = RT_TIMER_ACTIVE;
     return 0u;
 }
 

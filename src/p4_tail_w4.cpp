@@ -16,7 +16,11 @@
 #include "oleauto.h"
 #include "util/ascii.h"
 #include "util/base64.h"
+#include "util/call_refs.h"
+#include "util/code_ptr.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -56,8 +60,31 @@ struct SYSTEMTIME_W4_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wS
 
 extern int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);
 extern void tt_rt_sanitize_fmt(const std::string &in, bool is_wide, std::string &out, size_t &arg_bytes);
+extern HRESULT tt_inetcomm_create_message_parts(void **ppParts);
 
 namespace tt_p4_tail_w4 {
+
+static inline bool w4_com_slots_ok(const void *obj, std::initializer_list<size_t> slots, bool check_iunk = false)
+{
+    if (!tt_probe_com_slots(obj, slots, check_iunk)) return false;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, obj, sizeof(void *));
+    const uint8_t *base = static_cast<const uint8_t *>(vtbl);
+    auto ok = [&](size_t idx) -> bool {
+        const void *fn = nullptr;
+        memcpy(&fn, base + idx * sizeof(void *), sizeof(void *));
+        return tt_code_callable(fn);
+    };
+    if (check_iunk && (!ok(0) || !ok(1) || !ok(2))) return false;
+    for (size_t s : slots) if (!ok(s)) return false;
+    return true;
+}
+
+template <typename T>
+static inline void w4_hold_com(tt::CallRefs &refs, T *p)
+{
+    if (p) refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<T *>(x)); });
+}
 
 template <typename Fn>
 static inline Fn w4_api(const char *dll, const char *name)
@@ -231,24 +258,21 @@ struct IUnsecuredApartment_w4 : tt::IUnknown {
 
 static std::atomic<uint32_t> g_wminet_ufunc_calls{0};
 
-static bool wminet_acquire_obj_access(tt::IUnknown *ptr, IWbemObjectAccess_w4 **out, bool *release_out)
+static bool wminet_acquire_obj_access(tt::IUnknown *ptr, size_t slot, IWbemObjectAccess_w4 **out, bool *release_out)
 {
     *out = nullptr;
     *release_out = false;
-    if (!tt_probe_com_iface(ptr, 3)) return false;
+    if (!w4_com_slots_ok(ptr, {0})) return false;
     void *qi_out = nullptr;
     HRESULT qhr = E_NOINTERFACE;
     { tt::AppCall app; qhr = ptr->QueryInterface(kIID_IWbemObjectAccess_w4, &qi_out); }
-    if (SUCCEEDED(qhr) && qi_out && tt_probe_com_iface(qi_out, 37)) {
+    if (SUCCEEDED(qhr) && qi_out && w4_com_slots_ok(qi_out, {2, slot})) {
         *out = static_cast<IWbemObjectAccess_w4 *>(qi_out);
         *release_out = true;
         return true;
     }
-    if (qi_out && tt_probe_com_iface(qi_out, 3)) {
-        tt::AppCall app;
-        static_cast<tt::IUnknown *>(qi_out)->Release();
-    }
-    if (tt_probe_com_iface(ptr, 37)) {
+    if (qi_out) tt::com_release_safe(static_cast<tt::IUnknown *>(qi_out));
+    if (w4_com_slots_ok(ptr, {slot})) {
         *out = static_cast<IWbemObjectAccess_w4 *>(ptr);
         return true;
     }
@@ -258,7 +282,7 @@ static bool wminet_acquire_obj_access(tt::IUnknown *ptr, IWbemObjectAccess_w4 **
 static HRESULT wminet_bless_impl(tt::IUnknown *pUnk, BSTR strUser, BSTR strPassword, BSTR strAuthority,
                                  DWORD impLevel, DWORD authLevel)
 {
-    if (!tt_probe_com_iface(pUnk, 3)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pUnk, {0, 1, 2})) return E_INVALIDARG;
     if (strUser && !tt_safe_cwcsnlen(strUser, 4096, nullptr)) return E_INVALIDARG;
     if (strPassword && !tt_safe_cwcsnlen(strPassword, 4096, nullptr)) return E_INVALIDARG;
     if (strAuthority && !tt_safe_cwcsnlen(strAuthority, 4096, nullptr)) return E_INVALIDARG;
@@ -985,6 +1009,16 @@ static bool wia_fill_pv_from_prop(const WiaPropVal_ &src, bool use_old, WIA_PROP
     return true;
 }
 
+static void wia_clear_pv(WIA_PROPVARIANT_ *pv)
+{
+    if (!pv) return;
+    if (pv->vt == 72 && pv->puuid) tt_CoTaskMemFree(pv->puuid);
+    else if (pv->vt == 8 && pv->bstrVal) tt_SysFreeString(pv->bstrVal);
+    else if (pv->vt == 31 && pv->bstrVal) tt_CoTaskMemFree(pv->bstrVal);
+    else if (pv->vt == (0x1000u | 17u) && pv->caub.pElems) tt_CoTaskMemFree(pv->caub.pElems);
+    memset(pv, 0, sizeof(*pv));
+}
+
 static void wia_prop_ctx_lookup(const WIA_PROPERTY_CONTEXT_ *pCtx, ULONG propid, bool *found, BOOL *changed)
 {
     *found = false;
@@ -1033,7 +1067,7 @@ static WINAPI HRESULT tt_wminet_Clone(int vFunc, IWbemClassObject_w4 *ptr, IWbem
 {
     (void)vFunc;
     if (!tt_probe_out_ptr((void **)ppCopy)) return E_POINTER;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {12})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->Clone(ppCopy);
 }
@@ -1042,7 +1076,7 @@ static WINAPI HRESULT tt_wminet_CompareTo(int vFunc, IWbemClassObject_w4 *ptr, L
                                           IWbemClassObject_w4 *pCompareTo)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 27) || !tt_probe_com_iface(pCompareTo, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {16}) || !w4_com_slots_ok(pCompareTo, {0, 1, 2})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->CompareTo(lFlags, pCompareTo);
 }
@@ -1054,7 +1088,7 @@ static WINAPI HRESULT tt_wminet_CreateClassEnumWmi(BSTR strSuperclass, LONG lFla
 {
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPassword; (void)strAuthority;
     if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
-    if (!tt_probe_com_iface(pCurrentNamespace, 26)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pCurrentNamespace, {12})) return E_INVALIDARG;
     tt::AppCall app;
     return pCurrentNamespace->CreateClassEnum(strSuperclass, lFlags, pCtx, ppEnum);
 }
@@ -1062,7 +1096,7 @@ static WINAPI HRESULT tt_wminet_CreateClassEnumWmi(BSTR strSuperclass, LONG lFla
 static WINAPI HRESULT tt_wminet_DeleteMethod(int vFunc, IWbemClassObject_w4 *ptr, LPCWSTR wszName)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {21})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->DeleteMethod(wszName);
 }
@@ -1070,7 +1104,7 @@ static WINAPI HRESULT tt_wminet_DeleteMethod(int vFunc, IWbemClassObject_w4 *ptr
 static WINAPI HRESULT tt_wminet_EndEnumeration(int vFunc, IWbemClassObject_w4 *ptr)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {10})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->EndEnumeration();
 }
@@ -1082,7 +1116,7 @@ static WINAPI HRESULT tt_wminet_ExecNotificationQueryWmi(BSTR strQueryLanguage, 
 {
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPassword; (void)strAuthority;
     if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
-    if (!tt_probe_com_iface(pCurrentNamespace, 26)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pCurrentNamespace, {22})) return E_INVALIDARG;
     tt::AppCall app;
     return pCurrentNamespace->ExecNotificationQuery(strQueryLanguage, strQuery, lFlags, pCtx, ppEnum);
 }
@@ -1091,21 +1125,24 @@ static WINAPI HRESULT tt_wminet_demux_sink(tt::IUnknown *pIUnknown, BOOL isLocal
                                            tt::IUnknown **ppIUnknown)
 {
     if (!tt_probe_out_ptr((void **)ppIUnknown)) return E_POINTER;
-    if (!tt_probe_com_iface(pIUnknown, 3)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pIUnknown, {0, 1, 2})) return E_INVALIDARG;
     if (isLocal) {
         IUnsecuredApartment_w4 *apt = nullptr;
         HRESULT hr = tt_com_create(kCLSID_UnsecuredApartment_w4, kIID_IUnsecuredApartment_w4, (void **)&apt);
         if (SUCCEEDED(hr) && apt) {
-            {
+            tt::CallRefs refs;
+            w4_hold_com(refs, apt);
+            if (w4_com_slots_ok(apt, {3})) {
                 tt::AppCall app;
                 hr = apt->CreateObjectStub(pIUnknown, ppIUnknown);
-                apt->Release();
+            } else {
+                hr = E_FAIL;
             }
             if (SUCCEEDED(hr) && *ppIUnknown) return S_OK;
             *ppIUnknown = nullptr;
         }
     }
-    { tt::AppCall app; pIUnknown->AddRef(); }
+    if (!tt::com_addref_safe(pIUnknown)) return E_INVALIDARG;
     *ppIUnknown = pIUnknown;
     return S_OK;
 }
@@ -1115,7 +1152,7 @@ static WINAPI HRESULT tt_wminet_GetMethodOrigin(int vFunc, IWbemClassObject_w4 *
 {
     (void)vFunc;
     if (!tt_probe_out_ptr((void **)pstrClassName)) return E_POINTER;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {26})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->GetMethodOrigin(wszMethodName, pstrClassName);
 }
@@ -1126,11 +1163,11 @@ static WINAPI HRESULT tt_wminet_GetPropertyHandle(int vFunc, IWbemObjectAccess_w
     (void)vFunc;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 27, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->GetPropertyHandle(wszPropertyName, pType, plHandle);
-    if (rel) oa->Release();
-    return hr;
+    return oa->GetPropertyHandle(wszPropertyName, pType, plHandle);
 }
 
 static WINAPI HRESULT tt_wminet_GetPropertyInfoByHandle(int vFunc, IWbemObjectAccess_w4 *ptr,
@@ -1141,11 +1178,11 @@ static WINAPI HRESULT tt_wminet_GetPropertyInfoByHandle(int vFunc, IWbemObjectAc
     if (pType && !tt_probe_write_obj(pType)) return E_POINTER;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 34, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->GetPropertyInfoByHandle(lHandle, pstrName, pType);
-    if (rel) oa->Release();
-    return hr;
+    return oa->GetPropertyInfoByHandle(lHandle, pstrName, pType);
 }
 
 static WINAPI HRESULT tt_wminet_GetPropertyOrigin(int vFunc, IWbemClassObject_w4 *ptr, LPCWSTR wszName,
@@ -1153,7 +1190,7 @@ static WINAPI HRESULT tt_wminet_GetPropertyOrigin(int vFunc, IWbemClassObject_w4
 {
     (void)vFunc;
     if (!tt_probe_out_ptr((void **)pstrClassName)) return E_POINTER;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {17})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->GetPropertyOrigin(wszName, pstrClassName);
 }
@@ -1163,7 +1200,7 @@ static WINAPI HRESULT tt_wminet_GetQualifierSet(int vFunc, IWbemClassObject_w4 *
 {
     (void)vFunc;
     if (!tt_probe_out_ptr((void **)ppQualSet)) return E_POINTER;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {3})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->GetQualifierSet(ppQualSet);
 }
@@ -1171,7 +1208,7 @@ static WINAPI HRESULT tt_wminet_GetQualifierSet(int vFunc, IWbemClassObject_w4 *
 static WINAPI HRESULT tt_wminet_InheritsFrom(int vFunc, IWbemClassObject_w4 *ptr, LPCWSTR strAncestor)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {18})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->InheritsFrom(strAncestor);
 }
@@ -1181,11 +1218,11 @@ static WINAPI HRESULT tt_wminet_Lock(int vFunc, IWbemObjectAccess_w4 *ptr, LONG 
     (void)vFunc;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 35, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->Lock(lFlags);
-    if (rel) oa->Release();
-    return hr;
+    return oa->Lock(lFlags);
 }
 
 static WINAPI HRESULT tt_wminet_PutClassWmi(IWbemClassObject_w4 *pObject, LONG lFlags, void *pCtx,
@@ -1195,7 +1232,7 @@ static WINAPI HRESULT tt_wminet_PutClassWmi(IWbemClassObject_w4 *pObject, LONG l
 {
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPassword; (void)strAuthority;
     if (ppCallResult && !tt_probe_out_ptr(ppCallResult)) return E_POINTER;
-    if (!tt_probe_com_iface(pObject, 27) || !tt_probe_com_iface(pCurrentNamespace, 26)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pObject, {0, 1, 2}) || !w4_com_slots_ok(pCurrentNamespace, {8})) return E_INVALIDARG;
     tt::AppCall app;
     return pCurrentNamespace->PutClass(pObject, lFlags, pCtx, ppCallResult);
 }
@@ -1207,7 +1244,7 @@ static WINAPI HRESULT tt_wminet_PutInstanceWmi(IWbemClassObject_w4 *pInst, LONG 
 {
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPassword; (void)strAuthority;
     if (ppCallResult && !tt_probe_out_ptr(ppCallResult)) return E_POINTER;
-    if (!tt_probe_com_iface(pInst, 27) || !tt_probe_com_iface(pCurrentNamespace, 26)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pInst, {0, 1, 2}) || !w4_com_slots_ok(pCurrentNamespace, {14})) return E_INVALIDARG;
     tt::AppCall app;
     return pCurrentNamespace->PutInstance(pInst, lFlags, pCtx, ppCallResult);
 }
@@ -1216,7 +1253,7 @@ static WINAPI HRESULT tt_wminet_PutMethod(int vFunc, IWbemClassObject_w4 *ptr, L
                                           IWbemClassObject_w4 *pInSignature, IWbemClassObject_w4 *pOutSignature)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {20})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->PutMethod(wszName, lFlags, pInSignature, pOutSignature);
 }
@@ -1224,7 +1261,7 @@ static WINAPI HRESULT tt_wminet_PutMethod(int vFunc, IWbemClassObject_w4 *ptr, L
 static WINAPI HRESULT tt_wminet_QualifierSet_BeginEnumeration(int vFunc, IWbemQualifierSet_w4 *ptr, LONG lFlags)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 10)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {7})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->BeginEnumeration(lFlags);
 }
@@ -1232,7 +1269,7 @@ static WINAPI HRESULT tt_wminet_QualifierSet_BeginEnumeration(int vFunc, IWbemQu
 static WINAPI HRESULT tt_wminet_QualifierSet_Delete(int vFunc, IWbemQualifierSet_w4 *ptr, LPCWSTR wszName)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 10)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {5})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->Delete(wszName);
 }
@@ -1240,7 +1277,7 @@ static WINAPI HRESULT tt_wminet_QualifierSet_Delete(int vFunc, IWbemQualifierSet
 static WINAPI HRESULT tt_wminet_QualifierSet_EndEnumeration(int vFunc, IWbemQualifierSet_w4 *ptr)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 10)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {9})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->EndEnumeration();
 }
@@ -1250,7 +1287,7 @@ static WINAPI HRESULT tt_wminet_QualifierSet_GetNames(int vFunc, IWbemQualifierS
 {
     (void)vFunc;
     if (!tt_probe_out_ptr(pNames)) return E_POINTER;
-    if (!tt_probe_com_iface(ptr, 10)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {6})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->GetNames(lFlags, pNames);
 }
@@ -1259,7 +1296,7 @@ static WINAPI HRESULT tt_wminet_QualifierSet_Next(int vFunc, IWbemQualifierSet_w
                                                   BSTR *pstrName, VARIANT *pVal, LONG *plFlavor)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 10)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {8})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->Next(lFlags, pstrName, pVal, plFlavor);
 }
@@ -1268,7 +1305,7 @@ static WINAPI HRESULT tt_wminet_QualifierSet_Put(int vFunc, IWbemQualifierSet_w4
                                                  VARIANT *pVal, LONG lFlavor)
 {
     (void)vFunc;
-    if (!tt_probe_com_iface(ptr, 10)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {4})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->Put(wszName, pVal, lFlavor);
 }
@@ -1279,11 +1316,11 @@ static WINAPI HRESULT tt_wminet_ReadDWORD(int vFunc, IWbemObjectAccess_w4 *ptr, 
     if (!tt_probe_write_obj(pdw)) return E_POINTER;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 30, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->ReadDWORD(lHandle, pdw);
-    if (rel) oa->Release();
-    return hr;
+    return oa->ReadDWORD(lHandle, pdw);
 }
 
 static WINAPI HRESULT tt_wminet_ReadPropertyValue(int vFunc, IWbemObjectAccess_w4 *ptr, LONG lHandle,
@@ -1292,11 +1329,11 @@ static WINAPI HRESULT tt_wminet_ReadPropertyValue(int vFunc, IWbemObjectAccess_w
     (void)vFunc;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 29, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->ReadPropertyValue(lHandle, lBufferSize, plNumBytes, aData);
-    if (rel) oa->Release();
-    return hr;
+    return oa->ReadPropertyValue(lHandle, lBufferSize, plNumBytes, aData);
 }
 
 static WINAPI HRESULT tt_wminet_ReadQWORD(int vFunc, IWbemObjectAccess_w4 *ptr, LONG lHandle, ULONGLONG *pqw)
@@ -1305,11 +1342,11 @@ static WINAPI HRESULT tt_wminet_ReadQWORD(int vFunc, IWbemObjectAccess_w4 *ptr, 
     if (!tt_probe_write_obj(pqw)) return E_POINTER;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 32, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->ReadQWORD(lHandle, pqw);
-    if (rel) oa->Release();
-    return hr;
+    return oa->ReadQWORD(lHandle, pqw);
 }
 
 static WINAPI HRESULT tt_wminet_ResetSecurity(HANDLE hToken)
@@ -1356,7 +1393,7 @@ static WINAPI HRESULT tt_wminet_SpawnDerivedClass(int vFunc, IWbemClassObject_w4
 {
     (void)vFunc;
     if (!tt_probe_out_ptr((void **)ppNewClass)) return E_POINTER;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {14})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->SpawnDerivedClass(lFlags, ppNewClass);
 }
@@ -1366,7 +1403,7 @@ static WINAPI HRESULT tt_wminet_SpawnInstance(int vFunc, IWbemClassObject_w4 *pt
 {
     (void)vFunc;
     if (!tt_probe_out_ptr((void **)ppNewInstance)) return E_POINTER;
-    if (!tt_probe_com_iface(ptr, 27)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(ptr, {15})) return E_INVALIDARG;
     tt::AppCall app;
     return ptr->SpawnInstance(lFlags, ppNewInstance);
 }
@@ -1382,11 +1419,11 @@ static WINAPI HRESULT tt_wminet_Unlock(int vFunc, IWbemObjectAccess_w4 *ptr, LON
     (void)vFunc;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 36, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->Unlock(lFlags);
-    if (rel) oa->Release();
-    return hr;
+    return oa->Unlock(lFlags);
 }
 
 static WINAPI DWORD tt_wminet_VerifyClientKey(void)
@@ -1410,11 +1447,11 @@ static WINAPI HRESULT tt_wminet_WriteDWORD(int vFunc, IWbemObjectAccess_w4 *ptr,
     (void)vFunc;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 31, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->WriteDWORD(lHandle, dw);
-    if (rel) oa->Release();
-    return hr;
+    return oa->WriteDWORD(lHandle, dw);
 }
 
 static WINAPI HRESULT tt_wminet_WriteDouble(int vFunc, IWbemObjectAccess_w4 *ptr, LONG lHandle, double dbl)
@@ -1424,11 +1461,11 @@ static WINAPI HRESULT tt_wminet_WriteDouble(int vFunc, IWbemObjectAccess_w4 *ptr
     memcpy(&qw, &dbl, sizeof(qw));
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 33, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->WriteQWORD(lHandle, qw);
-    if (rel) oa->Release();
-    return hr;
+    return oa->WriteQWORD(lHandle, qw);
 }
 
 static WINAPI HRESULT tt_wminet_WritePropertyValue(int vFunc, IWbemObjectAccess_w4 *ptr, LONG lHandle,
@@ -1437,11 +1474,11 @@ static WINAPI HRESULT tt_wminet_WritePropertyValue(int vFunc, IWbemObjectAccess_
     (void)vFunc;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 28, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->WritePropertyValue(lHandle, lNumBytes, aData);
-    if (rel) oa->Release();
-    return hr;
+    return oa->WritePropertyValue(lHandle, lNumBytes, aData);
 }
 
 static WINAPI HRESULT tt_wminet_WriteQWORD(int vFunc, IWbemObjectAccess_w4 *ptr, LONG lHandle, ULONGLONG qw)
@@ -1449,11 +1486,11 @@ static WINAPI HRESULT tt_wminet_WriteQWORD(int vFunc, IWbemObjectAccess_w4 *ptr,
     (void)vFunc;
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 33, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->WriteQWORD(lHandle, qw);
-    if (rel) oa->Release();
-    return hr;
+    return oa->WriteQWORD(lHandle, qw);
 }
 
 static WINAPI HRESULT tt_wminet_WriteSingle(int vFunc, IWbemObjectAccess_w4 *ptr, LONG lHandle, float flt)
@@ -1463,11 +1500,11 @@ static WINAPI HRESULT tt_wminet_WriteSingle(int vFunc, IWbemObjectAccess_w4 *ptr
     memcpy(&dw, &flt, sizeof(dw));
     IWbemObjectAccess_w4 *oa = nullptr;
     bool rel = false;
-    if (!wminet_acquire_obj_access(ptr, &oa, &rel)) return E_INVALIDARG;
+    if (!wminet_acquire_obj_access(ptr, 31, &oa, &rel)) return E_INVALIDARG;
+    tt::CallRefs refs;
+    if (rel) w4_hold_com(refs, oa);
     tt::AppCall app;
-    HRESULT hr = oa->WriteDWORD(lHandle, dw);
-    if (rel) oa->Release();
-    return hr;
+    return oa->WriteDWORD(lHandle, dw);
 }
 
 /* ==========================================================================
@@ -1609,6 +1646,10 @@ static CDECL void tt_wiasDebugError(HINSTANCE hInstance, LPCSTR pszFormat, ...)
     tt_rt_sanitize_fmt(fmt, false, safe, ab);
     tt_va_list ap;
     tt_va_start(ap, pszFormat);
+    if (ab > 0 && (!ap || !tt_mem_readable((const void *)ap, ab))) {
+        tt_va_end(ap);
+        return;
+    }
     char buf[512];
     int n = tt_dbg_vsnprintf(buf, sizeof(buf) - 1, safe.c_str(), (const void *)ap);
     tt_va_end(ap);
@@ -1630,6 +1671,10 @@ static CDECL void tt_wiasDebugTrace(HINSTANCE hInstance, LPCSTR pszFormat, ...)
     tt_rt_sanitize_fmt(fmt, false, safe, ab);
     tt_va_list ap;
     tt_va_start(ap, pszFormat);
+    if (ab > 0 && (!ap || !tt_mem_readable((const void *)ap, ab))) {
+        tt_va_end(ap);
+        return;
+    }
     char buf[512];
     int n = tt_dbg_vsnprintf(buf, sizeof(buf) - 1, safe.c_str(), (const void *)ap);
     tt_va_end(ap);
@@ -1649,13 +1694,17 @@ static CDECL BSTR tt_wiasFormatArgs(LPCSTR lpszFormat, ...)
     tt_rt_sanitize_fmt(fmt, false, safe, ab);
     tt_va_list ap;
     tt_va_start(ap, lpszFormat);
+    if (ab > 0 && (!ap || !tt_mem_readable((const void *)ap, ab))) {
+        tt_va_end(ap);
+        return nullptr;
+    }
     char buf[1024];
     int n = tt_dbg_vsnprintf(buf, sizeof(buf) - 1, safe.c_str(), (const void *)ap);
     tt_va_end(ap);
     if (n < -1) return nullptr;
     size_t out_n = (n < 0 || (size_t)n >= sizeof(buf)) ? (sizeof(buf) - 1) : (size_t)n;
     buf[out_n] = 0;
-    std::u16string w = tt_utf8_to_u16(buf, out_n);
+    std::u16string w = tt_acp_to_u16(buf, out_n);
     return tt_SysAllocStringLen((const WCHAR *)w.c_str(), (UINT)w.size());
 }
 
@@ -1807,9 +1856,13 @@ static WINAPI HRESULT tt_wiasGetChangedValueStr(BYTE *pWiasContext, WIA_PROPERTY
     pInfo->bChanged = chg;
     pInfo->vt = 8 /* VT_BSTR */;
     if (have) {
-        pInfo->Current.bstrVal = tt_SysAllocStringLen((const WCHAR *)snap.sval.c_str(), (UINT)snap.sval.size());
+        BSTR cur = tt_SysAllocStringLen((const WCHAR *)snap.sval.c_str(), (UINT)snap.sval.size());
+        if (!cur) return E_OUTOFMEMORY;
         const auto &os = snap.has_old ? snap.old_sval : snap.sval;
-        pInfo->Old.bstrVal = tt_SysAllocStringLen((const WCHAR *)os.c_str(), (UINT)os.size());
+        BSTR old = tt_SysAllocStringLen((const WCHAR *)os.c_str(), (UINT)os.size());
+        if (!old) { tt_SysFreeString(cur); return E_OUTOFMEMORY; }
+        pInfo->Current.bstrVal = cur;
+        pInfo->Old.bstrVal = old;
     }
     return have ? S_OK : S_FALSE;
 }
@@ -1911,10 +1964,19 @@ static WINAPI HRESULT tt_wiasGetImageInformation(BYTE *pWiasContext, LONG lFlags
     if (w < 0) w = 0;
     if (h < 0) h = 0;
     if (depth <= 0) depth = 8;
+    uint64_t bpl64 = 0;
     if (bpl <= 0) {
-        uint64_t bits = (uint64_t)w * (uint64_t)depth;
-        bpl = (LONG)(((bits + 31u) / 32u) * 4u);
+        uint64_t bits = 0;
+        if (!tt::checked_mul((uint64_t)w, (uint64_t)depth, &bits) || bits > UINT64_MAX - 31u)
+            return E_INVALIDARG;
+        bpl64 = ((bits + 31u) / 32u) * 4u;
+    } else {
+        bpl64 = (uint64_t)bpl;
     }
+    if (bpl64 > (uint64_t)INT32_MAX) return E_INVALIDARG;
+    uint64_t img_sz = 0;
+    if (!tt::checked_mul(bpl64, (uint64_t)h, &img_sz) || img_sz > (uint64_t)INT32_MAX)
+        return E_INVALIDARG;
     (void)ch;
     MINIDRV_TRANSFER_CONTEXT_ tc{};
     memcpy(&tc, pContext, sizeof(tc));
@@ -1924,9 +1986,7 @@ static WINAPI HRESULT tt_wiasGetImageInformation(BYTE *pWiasContext, LONG lFlags
     tc.lXRes = xres;
     tc.lYRes = yres;
     tc.guidFormatID = fmt;
-    tc.cbWidthInBytes = bpl;
-    uint64_t img_sz = (uint64_t)bpl * (uint64_t)h;
-    if (img_sz > 0x7FFFFFFFull) img_sz = 0x7FFFFFFFull;
+    tc.cbWidthInBytes = (LONG)bpl64;
     tc.lImageSize = (LONG)img_sz;
     uint64_t hdr_sz = tc.lHeaderSize > 0 ? (uint64_t)tc.lHeaderSize : 0ull;
     uint64_t tot_sz = img_sz + hdr_sz;
@@ -1977,10 +2037,16 @@ static WINAPI HRESULT tt_wiasGetPropertyAttributes(BYTE *pWiasContext, LONG cPro
             }
         }
     }
-    for (LONG i = 0; i < cPropSpec; i++) {
-        pulAccessFlags[i] = flags[(size_t)i];
-        if (pPropVar) wia_fill_pv_from_prop(vals[(size_t)i], false, &pPropVar[i]);
+    if (pPropVar) {
+        for (LONG i = 0; i < cPropSpec; i++) {
+            if (!wia_fill_pv_from_prop(vals[(size_t)i], false, &pPropVar[i])) {
+                for (LONG j = 0; j < i; j++) wia_clear_pv(&pPropVar[j]);
+                for (LONG j = i; j < cPropSpec; j++) memset(&pPropVar[j], 0, sizeof(pPropVar[j]));
+                return E_OUTOFMEMORY;
+            }
+        }
     }
+    for (LONG i = 0; i < cPropSpec; i++) pulAccessFlags[i] = flags[(size_t)i];
     return S_OK;
 }
 
@@ -2120,8 +2186,15 @@ static WINAPI HRESULT tt_wiasReadMultiple(BYTE *pWiasContext, ULONG ulCount, con
         memset(&pv[i], 0, sizeof(pv[i]));
         if (pvOld) memset(&pvOld[i], 0, sizeof(pvOld[i]));
         if (found[i]) {
-            if (!wia_fill_pv_from_prop(snaps[i], false, &pv[i])) return E_OUTOFMEMORY;
-            if (pvOld && !wia_fill_pv_from_prop(snaps[i], snaps[i].has_old, &pvOld[i])) return E_OUTOFMEMORY;
+            bool ok = wia_fill_pv_from_prop(snaps[i], false, &pv[i]);
+            if (ok && pvOld) ok = wia_fill_pv_from_prop(snaps[i], snaps[i].has_old, &pvOld[i]);
+            if (!ok) {
+                for (ULONG j = 0; j <= i; j++) {
+                    wia_clear_pv(&pv[j]);
+                    if (pvOld) wia_clear_pv(&pvOld[j]);
+                }
+                return E_OUTOFMEMORY;
+            }
         }
     }
     return S_OK;
@@ -2264,7 +2337,7 @@ static WINAPI HRESULT tt_wiasSendEndOfPage(BYTE *pWiasContext, LONG lPageCount, 
     MINIDRV_TRANSFER_CONTEXT_ tc{};
     memcpy(&tc, pmdtc, sizeof(tc));
     if (tc.pIWiaMiniDrvCallBack) {
-        if (!tt_probe_com_iface(tc.pIWiaMiniDrvCallBack, 4)) return E_INVALIDARG;
+        if (!w4_com_slots_ok(tc.pIWiaMiniDrvCallBack, {3})) return E_INVALIDARG;
         tt::AppCall app;
         return tc.pIWiaMiniDrvCallBack->MiniDrvCallback(4 /* IT_MSG_NEW_PAGE */, 0, 100, 0, lPageCount, pmdtc, 0);
     }
@@ -2610,7 +2683,7 @@ static WINAPI HRESULT tt_wiasWritePageBufToFile(MINIDRV_TRANSFER_CONTEXT_ *pmdtc
 
 static WINAPI HRESULT tt_wiasWritePageBufToStream(MINIDRV_TRANSFER_CONTEXT_ *pmdtc, IStream_w4 *pStream)
 {
-    if (!tt_probe_read_obj(pmdtc) || !tt_probe_com_iface(pStream, 5)) return E_INVALIDARG;
+    if (!tt_probe_read_obj(pmdtc) || !w4_com_slots_ok(pStream, {4})) return E_INVALIDARG;
     MINIDRV_TRANSFER_CONTEXT_ tc{};
     memcpy(&tc, pmdtc, sizeof(tc));
     if (tc.lItemSize < 0 || tc.lItemSize > (64 << 20)) return E_INVALIDARG;
@@ -3543,7 +3616,6 @@ static const GUID kIID_IMimeHeaderTable_w4 = { 0xfd853cd1, 0x7f86, 0x11d0, { 0x8
 static const GUID kIID_IMimePropertySet_w4 = { 0xfd853cd3, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
 static const GUID kIID_IMimeMessageTree_w4 = { 0xfd853cd4, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
 static const GUID kIID_IMimeMessage_w4     = { 0xfd853cd5, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
-static const GUID kIID_IMimeMessageParts_w4= { 0xc558834f, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
 static const GUID kIID_IMimeBody_w4        = { 0xc558834c, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
 
 static constexpr HRESULT MIME_E_NOT_FOUND_W4    = (HRESULT)0x800cce05u;
@@ -3732,7 +3804,7 @@ class RangeListImpl final : public IRangeList_w4 {
     static HRESULT read_guest_rangelist(IRangeList_w4 *prl, std::vector<std::pair<ULONG, ULONG>> &pairs)
     {
         pairs.clear();
-        if (!tt_probe_com_iface(prl, 8)) return E_INVALIDARG;
+        if (!w4_com_slots_ok(prl, {7})) return E_INVALIDARG;
         BYTE *buf = nullptr;
         ULONG sz = 0;
         HRESULT hr = E_FAIL;
@@ -3742,7 +3814,10 @@ class RangeListImpl final : public IRangeList_w4 {
             if (buf) tt_CoTaskMemFree(buf);
             return S_OK;
         }
-        if ((sz % 8u) != 0 || !buf || !tt_mem_readable(buf, sz)) return E_INVALIDARG;
+        if ((sz % 8u) != 0 || !buf || !tt_mem_readable(buf, sz)) {
+            if (buf) tt_CoTaskMemFree(buf);
+            return E_INVALIDARG;
+        }
         pairs.reserve(sz / 8u);
         for (ULONG off = 0; off + 8u <= sz; off += 8u) {
             ULONG a = 0, b = 0;
@@ -3858,6 +3933,7 @@ public:
     HRESULT WINAPI AddSingleValue(ULONG value) override { return AddRange(value, value); }
     HRESULT WINAPI AddRangeList(IRangeList_w4 *prl) override
     {
+        tt::CallRefs refs; AddRef(); refs.hold(this);
         std::vector<std::pair<ULONG, ULONG>> pairs;
         HRESULT hr = read_guest_rangelist(prl, pairs);
         if (FAILED(hr)) return hr;
@@ -3887,6 +3963,7 @@ public:
     HRESULT WINAPI DeleteSingleValue(ULONG value) override { return DeleteRange(value, value); }
     HRESULT WINAPI DeleteRangeList(IRangeList_w4 *prl) override
     {
+        tt::CallRefs refs; AddRef(); refs.hold(this);
         std::vector<std::pair<ULONG, ULONG>> pairs;
         HRESULT hr = read_guest_rangelist(prl, pairs);
         if (FAILED(hr)) return hr;
@@ -4148,14 +4225,16 @@ public:
     HRESULT WINAPI IsDirty() override { tt::ScopedLock lk(mu_); return dirty_ ? S_OK : S_FALSE; }
     HRESULT WINAPI Load(IStream_w4 *pStm) override
     {
-        if (!tt_probe_com_iface(pStm, 5)) return E_INVALIDARG;
+        if (!w4_com_slots_ok(pStm, {3})) return E_INVALIDARG;
+        tt::CallRefs refs; AddRef(); refs.hold(this);
         std::string raw;
         char c = 0;
         while (raw.size() < 65536) {
             ULONG got = 0;
             HRESULT rhr = E_FAIL;
             { tt::AppCall app; rhr = pStm->Read(&c, 1, &got); }
-            if (FAILED(rhr) || got == 0) break;
+            if (FAILED(rhr)) return rhr;
+            if (got == 0) break;
             raw.push_back(c);
             size_t n = raw.size();
             if ((n >= 4 && raw.compare(n - 4, 4, "\r\n\r\n") == 0) ||
@@ -4182,17 +4261,22 @@ public:
     }
     HRESULT WINAPI Save(IStream_w4 *pStm, BOOL fClearDirty) override
     {
-        if (!tt_probe_com_iface(pStm, 5)) return E_INVALIDARG;
+        if (!w4_com_slots_ok(pStm, {4})) return E_INVALIDARG;
+        tt::CallRefs refs; AddRef(); refs.hold(this);
         std::string out;
         {
             tt::ScopedLock lk(mu_);
             for (const auto &r : rows_) { out += r.name; out += ": "; out += r.data; out += "\r\n"; }
             out += "\r\n";
-            if (fClearDirty) dirty_ = false;
         }
         ULONG wr = 0;
-        tt::AppCall app;
-        return pStm->Write(out.data(), (ULONG)out.size(), &wr);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = pStm->Write(out.data(), (ULONG)out.size(), &wr); }
+        if (SUCCEEDED(hr) && fClearDirty) {
+            tt::ScopedLock lk(mu_);
+            dirty_ = false;
+        }
+        return hr;
     }
     HRESULT WINAPI GetSizeMax(uint64_t *pcb) override
     {
@@ -4391,90 +4475,6 @@ public:
 };
 
 /* ---- IMimeMessageParts ---- */
-struct IMimeMessageParts_w4 : tt::IUnknown {
-    virtual HRESULT WINAPI CombineParts(void **ppMessage) = 0;
-    virtual HRESULT WINAPI AddPart(tt::IUnknown *pMessage) = 0;
-    virtual HRESULT WINAPI SetMaxParts(ULONG cParts) = 0;
-    virtual HRESULT WINAPI CountParts(ULONG *pcParts) = 0;
-    virtual HRESULT WINAPI EnumParts(void **ppEnum) = 0;
-};
-
-class MimeMessagePartsImpl final : public IMimeMessageParts_w4 {
-    std::atomic<ULONG> ref_{1};
-    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<tt::IUnknown *> parts_;
-    ULONG max_parts_ = 0;
-public:
-    ~MimeMessagePartsImpl()
-    {
-        for (auto *p : parts_) {
-            if (p && tt_probe_com_iface(p, 3)) { tt::AppCall app; p->Release(); }
-        }
-        pthread_mutex_destroy(&mu_);
-    }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-        const GUID *g = tt_refiid_ptr(riid);
-        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
-        if (tt_guid_eq(*g, kIID_IUnknown_w4) || tt_guid_eq(*g, kIID_IMimeMessageParts_w4)) {
-            AddRef();
-            *ppv = static_cast<IMimeMessageParts_w4 *>(this);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI CombineParts(void **ppMessage) override
-    {
-        if (!tt_probe_out_ptr(ppMessage)) return E_POINTER;
-        tt::IUnknown *first = nullptr;
-        {
-            tt::ScopedLock lk(mu_);
-            if (!parts_.empty()) first = parts_.front();
-        }
-        if (first && tt_probe_com_iface(first, 3)) {
-            { tt::AppCall app; first->AddRef(); }
-            *ppMessage = first;
-            return S_OK;
-        }
-        typedef HRESULT (WINAPI *cmsg_t)(void *, void **);
-        auto fn = w4_api<cmsg_t>("inetcomm", "MimeOleCreateMessage");
-        return fn ? fn(nullptr, ppMessage) : E_FAIL;
-    }
-    HRESULT WINAPI AddPart(tt::IUnknown *pMessage) override
-    {
-        if (!tt_probe_com_iface(pMessage, 3)) return E_INVALIDARG;
-        { tt::AppCall app; pMessage->AddRef(); }
-        bool reject = false;
-        {
-            tt::ScopedLock lk(mu_);
-            if (max_parts_ > 0 && parts_.size() >= max_parts_) reject = true;
-            else parts_.push_back(pMessage);
-        }
-        if (reject) { { tt::AppCall app; pMessage->Release(); } return E_FAIL; }
-        return S_OK;
-    }
-    HRESULT WINAPI SetMaxParts(ULONG cParts) override { tt::ScopedLock lk(mu_); max_parts_ = cParts; return S_OK; }
-    HRESULT WINAPI CountParts(ULONG *pcParts) override
-    {
-        if (!tt_probe_write_obj(pcParts)) return E_POINTER;
-        ULONG cnt = 0;
-        {
-            tt::ScopedLock lk(mu_);
-            cnt = (ULONG)parts_.size();
-        }
-        *pcParts = cnt;
-        return S_OK;
-    }
-    HRESULT WINAPI EnumParts(void **ppEnum) override
-    {
-        if (ppEnum && !tt_probe_out_ptr(ppEnum)) return E_POINTER;
-        return S_FALSE;
-    }
-};
-
 /* ---- Shared inetcomm helpers ---- */
 
 static HRESULT inetcomm_create_clsid(const GUID &clsid, const GUID &iid, void **ppv)
@@ -4486,12 +4486,11 @@ static HRESULT inetcomm_create_clsid(const GUID &clsid, const GUID &iid, void **
     IClassFactory_w4 *cf = nullptr;
     HRESULT hr = dgco(&clsid, &kIID_IClassFactory_w4, (void **)&cf);
     if (FAILED(hr) || !cf) return FAILED(hr) ? hr : E_FAIL;
-    {
-        tt::AppCall app;
-        hr = cf->CreateInstance(nullptr, iid, ppv);
-        cf->Release();
-    }
-    return hr;
+    tt::CallRefs refs;
+    w4_hold_com(refs, cf);
+    if (!w4_com_slots_ok(cf, {3})) return E_FAIL;
+    tt::AppCall app;
+    return cf->CreateInstance(nullptr, iid, ppv);
 }
 
 struct MimeExtMap_ { const char *ext; const char *ct; };
@@ -4973,11 +4972,7 @@ static WINAPI HRESULT tt_MimeOleCreateHeaderTable(void **ppHeaderTable)
 
 static WINAPI HRESULT tt_MimeOleCreateMessageParts(void **ppParts)
 {
-    if (!tt_probe_out_ptr(ppParts)) return E_POINTER;
-    auto *mp = new (std::nothrow) MimeMessagePartsImpl();
-    if (!mp) return E_OUTOFMEMORY;
-    *ppParts = static_cast<IMimeMessageParts_w4 *>(mp);
-    return S_OK;
+    return tt_inetcomm_create_message_parts(ppParts);
 }
 
 static WINAPI HRESULT tt_MimeOleCreateHashTable(DWORD dwSize, BOOL fDupeKeys, void **ppHashTable)
@@ -4999,12 +4994,11 @@ static WINAPI HRESULT tt_MimeOleSetDefaultCharset(HANDLE hCharset)
     IMimeInternational_w4 *intl = nullptr;
     HRESULT hr = fn((void **)&intl);
     if (FAILED(hr) || !intl) return FAILED(hr) ? hr : E_FAIL;
-    {
-        tt::AppCall app;
-        hr = intl->SetDefaultCharset(hCharset);
-        intl->Release();
-    }
-    return hr;
+    tt::CallRefs refs;
+    w4_hold_com(refs, intl);
+    if (!w4_com_slots_ok(intl, {3})) return E_FAIL;
+    tt::AppCall app;
+    return intl->SetDefaultCharset(hCharset);
 }
 
 static WINAPI HRESULT tt_MimeOleGetCodePageCharset(UINT cpiCodePage, DWORD ctCsetType, HANDLE *phCharset)
@@ -5016,12 +5010,11 @@ static WINAPI HRESULT tt_MimeOleGetCodePageCharset(UINT cpiCodePage, DWORD ctCse
     IMimeInternational_w4 *intl = nullptr;
     HRESULT hr = fn((void **)&intl);
     if (FAILED(hr) || !intl) return FAILED(hr) ? hr : E_FAIL;
-    {
-        tt::AppCall app;
-        hr = intl->GetCodePageCharset(cpiCodePage, ctCsetType, phCharset);
-        intl->Release();
-    }
-    return hr;
+    tt::CallRefs refs;
+    w4_hold_com(refs, intl);
+    if (!w4_com_slots_ok(intl, {5})) return E_FAIL;
+    tt::AppCall app;
+    return intl->GetCodePageCharset(cpiCodePage, ctCsetType, phCharset);
 }
 
 static WINAPI HRESULT tt_MimeOleGetCodePageInfo(HANDLE hCharset, CODEPAGEINFO_W4_ *pCodePageInfo)
@@ -5106,7 +5099,7 @@ static WINAPI HRESULT tt_MimeOleEncodeHeader(HANDLE hCharset, const MIME_PV_W4_ 
 static WINAPI HRESULT tt_MimeOleGetPropA(IMimePropertySet_w4 *pPropSet, LPCSTR pszName, DWORD dwFlags, LPSTR *ppszData)
 {
     if (!tt_probe_out_ptr((void **)ppszData)) return E_POINTER;
-    if (!tt_probe_com_iface(pPropSet, 13)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pPropSet, {11})) return E_INVALIDARG;
     MIME_PV_W4_ pv{};
     pv.vt = 30 /* VT_LPSTR */;
     HRESULT hr = E_FAIL;
@@ -5119,7 +5112,7 @@ static WINAPI HRESULT tt_MimeOleGetPropA(IMimePropertySet_w4 *pPropSet, LPCSTR p
 static WINAPI HRESULT tt_MimeOleGetPropW(IMimePropertySet_w4 *pPropSet, LPCSTR pszName, DWORD dwFlags, LPWSTR *ppszData)
 {
     if (!tt_probe_out_ptr((void **)ppszData)) return E_POINTER;
-    if (!tt_probe_com_iface(pPropSet, 13)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pPropSet, {11})) return E_INVALIDARG;
     MIME_PV_W4_ pv{};
     pv.vt = 31 /* VT_LPWSTR */;
     HRESULT hr = E_FAIL;
@@ -5131,7 +5124,7 @@ static WINAPI HRESULT tt_MimeOleGetPropW(IMimePropertySet_w4 *pPropSet, LPCSTR p
 
 static WINAPI HRESULT tt_MimeOleSetPropA(IMimePropertySet_w4 *pPropSet, LPCSTR pszName, DWORD dwFlags, LPCSTR pszData)
 {
-    if (!tt_probe_com_iface(pPropSet, 13)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pPropSet, {12})) return E_INVALIDARG;
     MIME_PV_W4_ pv{};
     pv.vt = 30 /* VT_LPSTR */;
     pv.pszVal = (LPSTR)pszData;
@@ -5141,7 +5134,7 @@ static WINAPI HRESULT tt_MimeOleSetPropA(IMimePropertySet_w4 *pPropSet, LPCSTR p
 
 static WINAPI HRESULT tt_MimeOleSetPropW(IMimePropertySet_w4 *pPropSet, LPCSTR pszName, DWORD dwFlags, LPCWSTR pszData)
 {
-    if (!tt_probe_com_iface(pPropSet, 13)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pPropSet, {12})) return E_INVALIDARG;
     MIME_PV_W4_ pv{};
     pv.vt = 31 /* VT_LPWSTR */;
     pv.pwszVal = (LPWSTR)pszData;
@@ -5153,7 +5146,7 @@ static WINAPI HRESULT tt_MimeOleGetBodyPropA(IMimeMessageTree_w4 *pTree, HANDLE 
                                              DWORD dwFlags, LPSTR *ppszData)
 {
     if (!tt_probe_out_ptr((void **)ppszData)) return E_POINTER;
-    if (!tt_probe_com_iface(pTree, 35)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pTree, {33})) return E_INVALIDARG;
     MIME_PV_W4_ pv{};
     pv.vt = 30 /* VT_LPSTR */;
     HRESULT hr = E_FAIL;
@@ -5167,7 +5160,7 @@ static WINAPI HRESULT tt_MimeOleGetBodyPropW(IMimeMessageTree_w4 *pTree, HANDLE 
                                              DWORD dwFlags, LPWSTR *ppszData)
 {
     if (!tt_probe_out_ptr((void **)ppszData)) return E_POINTER;
-    if (!tt_probe_com_iface(pTree, 35)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pTree, {33})) return E_INVALIDARG;
     MIME_PV_W4_ pv{};
     pv.vt = 31 /* VT_LPWSTR */;
     HRESULT hr = E_FAIL;
@@ -5180,7 +5173,7 @@ static WINAPI HRESULT tt_MimeOleGetBodyPropW(IMimeMessageTree_w4 *pTree, HANDLE 
 static WINAPI HRESULT tt_MimeOleSetBodyPropA(IMimeMessageTree_w4 *pTree, HANDLE hBody, LPCSTR pszName,
                                              DWORD dwFlags, LPCSTR pszData)
 {
-    if (!tt_probe_com_iface(pTree, 35)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pTree, {34})) return E_INVALIDARG;
     MIME_PV_W4_ pv{};
     pv.vt = 30 /* VT_LPSTR */;
     pv.pszVal = (LPSTR)pszData;
@@ -5191,7 +5184,7 @@ static WINAPI HRESULT tt_MimeOleSetBodyPropA(IMimeMessageTree_w4 *pTree, HANDLE 
 static WINAPI HRESULT tt_MimeOleSetBodyPropW(IMimeMessageTree_w4 *pTree, HANDLE hBody, LPCSTR pszName,
                                              DWORD dwFlags, LPCWSTR pszData)
 {
-    if (!tt_probe_com_iface(pTree, 35)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pTree, {34})) return E_INVALIDARG;
     MIME_PV_W4_ pv{};
     pv.vt = 31 /* VT_LPWSTR */;
     pv.pwszVal = (LPWSTR)pszData;
@@ -5201,7 +5194,7 @@ static WINAPI HRESULT tt_MimeOleSetBodyPropW(IMimeMessageTree_w4 *pTree, HANDLE 
 
 static WINAPI HRESULT tt_MimeOleClearDirtyTree(IMimeMessageTree_w4 *pTree)
 {
-    if (!tt_probe_com_iface(pTree, 15)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pTree, {14})) return E_INVALIDARG;
     tt::AppCall app;
     return pTree->Commit(0);
 }
@@ -5212,7 +5205,8 @@ static WINAPI HRESULT tt_MimeOleGetRelatedSection(IMimeMessageTree_w4 *pTree, BY
     if (!tt_probe_out_ptr((void **)phRelated)) return E_POINTER;
     if (pfMultiple && !tt_probe_write_obj(pfMultiple)) return E_POINTER;
     if (pfMultiple) *pfMultiple = 0;
-    if (!tt_probe_com_iface(pTree, 33)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pTree, {19, 31})) return E_INVALIDARG;
+    if (fCreate && !w4_com_slots_ok(pTree, {26})) return E_INVALIDARG;
     HANDLE root = nullptr;
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = pTree->GetBody(0 /* IBL_ROOT */, nullptr, &root); }
@@ -5240,19 +5234,17 @@ static WINAPI HRESULT tt_MimeOleStripHeaders(IMimeMessageTree_w4 *pMsg, HANDLE h
 {
     (void)pszHeader; (void)pszContentType;
     if (!tt_probe_out_ptr((void **)ppStream)) return E_POINTER;
-    if (!tt_probe_com_iface(pMsg, 20)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pMsg, {16})) return E_INVALIDARG;
     IMimeBody_w4 *body = nullptr;
     HRESULT bhr = E_FAIL;
     if (hBody) { tt::AppCall app; bhr = pMsg->BindToObject(hBody, kIID_IMimeBody_w4, (void **)&body); }
     if (SUCCEEDED(bhr) && body) {
+        tt::CallRefs refs;
+        w4_hold_com(refs, body);
         HRESULT hr = E_FAIL;
-        if (tt_probe_com_iface(body, 37)) {
+        if (w4_com_slots_ok(body, {36})) {
             tt::AppCall app;
             hr = body->GetData(10 /* IET_CURRENT */, ppStream);
-        }
-        if (tt_probe_com_iface(body, 3)) {
-            tt::AppCall app;
-            body->Release();
         }
         if (SUCCEEDED(hr) && *ppStream) return S_OK;
         *ppStream = nullptr;
@@ -5278,16 +5270,17 @@ static WINAPI HRESULT tt_MimeOleUnEscapeStringInPlace(LPSTR pszIn)
 static WINAPI HRESULT tt_MimeOleConvertEnrichedToHTML(UINT cpi, IStream_w4 *pInStream, IStream_w4 *pOutStream)
 {
     (void)cpi;
-    if (!tt_probe_com_iface(pInStream, 5) || !tt_probe_com_iface(pOutStream, 5)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pInStream, {3}) || !w4_com_slots_ok(pOutStream, {4})) return E_INVALIDARG;
     std::string in;
     char buf[1024];
     while (in.size() < (4u << 20)) {
         ULONG got = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = pInStream->Read(buf, sizeof(buf), &got); }
+        if (FAILED(hr)) return hr;
         if (got > sizeof(buf)) got = sizeof(buf);
         if (got > 0) in.append(buf, got);
-        if (FAILED(hr) || got == 0) break;
+        if (got == 0) break;
     }
     std::string out = "<html><body>";
     for (size_t i = 0; i < in.size(); ) {
@@ -5343,14 +5336,30 @@ static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreat
     HRESULT hr = tt_MimeOleCreateByteStream((void **)&stm);
     if (FAILED(hr) || !stm) { ch(h); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
     BYTE buf[4096];
-    DWORD got = 0;
-    while (rf(h, buf, sizeof(buf), &got, nullptr) && got > 0) {
+    HRESULT io_hr = S_OK;
+    for (;;) {
+        DWORD got = 0;
+        if (!rf(h, buf, sizeof(buf), &got, nullptr)) {
+            DWORD err = tt_get_last_error();
+            io_hr = err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
+            break;
+        }
+        if (got == 0) break;
         ULONG wr = 0;
-        tt::AppCall app;
-        stm->Write(buf, got, &wr);
+        { tt::AppCall app; io_hr = stm->Write(buf, got, &wr); }
+        if (FAILED(io_hr)) break;
+        if (wr < got) { io_hr = (HRESULT)0x80030070u; break; }
     }
     ch(h);
-    { tt::AppCall app; stm->Seek(0, 0, nullptr); }
+    if (FAILED(io_hr)) {
+        tt::com_release_safe(stm);
+        return io_hr;
+    }
+    { tt::AppCall app; io_hr = stm->Seek(0, 0, nullptr); }
+    if (FAILED(io_hr)) {
+        tt::com_release_safe(stm);
+        return io_hr;
+    }
     *ppStream = stm;
     return S_OK;
 }
@@ -5850,8 +5859,8 @@ static WINAPI HRESULT tt_MimeEditCreateMimeDocument(tt::IUnknown *pUnkOuter, tt:
     if (!tt_probe_out_ptr(ppMsg)) return E_POINTER;
     if (pUnkOuter) return (HRESULT)0x80040110u;
     if (pMsg) {
-        if (!tt_probe_com_iface(pMsg, 3)) return E_INVALIDARG;
-        { tt::AppCall app; pMsg->AddRef(); }
+        if (!w4_com_slots_ok(pMsg, {1})) return E_INVALIDARG;
+        if (!tt::com_addref_safe(pMsg)) return E_INVALIDARG;
         *ppMsg = pMsg;
         return S_OK;
     }
@@ -5861,16 +5870,18 @@ static WINAPI HRESULT tt_MimeEditCreateMimeDocument(tt::IUnknown *pUnkOuter, tt:
 static WINAPI HRESULT tt_MimeEditDocumentFromStream(IStream_w4 *pStream, const GUID *riid, void **ppv)
 {
     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
-    if (!tt_probe_com_iface(pStream, 5) || !tt_probe_read_guid(riid)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pStream, {3}) || !tt_probe_read_guid(riid)) return E_INVALIDARG;
     IMimeMessageTree_w4 *msg = nullptr;
     HRESULT hr = inetcomm_create_clsid(kCLSID_IMimeMessage_w4, kIID_IMimeMessage_w4, (void **)&msg);
     if (FAILED(hr) || !msg) return FAILED(hr) ? hr : E_FAIL;
+    tt::CallRefs refs;
+    w4_hold_com(refs, msg);
+    if (!w4_com_slots_ok(msg, {0, 5, 8})) return E_FAIL;
     {
         tt::AppCall app;
         msg->InitNew();
         hr = msg->Load(pStream);
         if (SUCCEEDED(hr)) hr = msg->QueryInterface(*riid, ppv);
-        msg->Release();
     }
     return hr;
 }
@@ -5878,7 +5889,7 @@ static WINAPI HRESULT tt_MimeEditDocumentFromStream(IStream_w4 *pStream, const G
 static WINAPI HRESULT tt_MimeEditGetBackgroundImageUrl(tt::IUnknown *pUnk, BSTR *pbstrUrl)
 {
     if (!tt_probe_out_ptr((void **)pbstrUrl)) return E_POINTER;
-    if (!tt_probe_com_iface(pUnk, 3)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pUnk, {0, 1, 2})) return E_INVALIDARG;
     return S_FALSE;
 }
 
@@ -5904,7 +5915,7 @@ static WINAPI HRESULT tt_MimeEditIsSafeToRun(HWND hwnd, LPCSTR pszFileName)
 static WINAPI HRESULT tt_MimeEditViewSource(HWND hwnd, tt::IUnknown *pMsg)
 {
     (void)hwnd;
-    if (!tt_probe_com_iface(pMsg, 3)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pMsg, {0, 1, 2})) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -5937,33 +5948,41 @@ static WINAPI HRESULT tt_HrAthGetFileNameW(void *pOfn, BOOL fOpen)
 static WINAPI HRESULT tt_HrAttachDataFromBodyPart(IMimeMessageTree_w4 *pMsg, HANDLE hAttach, void **ppAttach)
 {
     if (!tt_probe_out_ptr(ppAttach)) return E_POINTER;
-    if (!tt_probe_com_iface(pMsg, 20)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pMsg, {16})) return E_INVALIDARG;
     auto *ad = new (std::nothrow) AttachData_();
     if (!ad) return E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    refs.hold(ad, [](void *p) {
+        auto *a = static_cast<AttachData_ *>(p);
+        tt::com_release_safe(a->stream);
+        delete a;
+    });
     IMimeBody_w4 *body = nullptr;
     HRESULT bhr = E_FAIL;
     if (hAttach) { tt::AppCall app; bhr = pMsg->BindToObject(hAttach, kIID_IMimeBody_w4, (void **)&body); }
     if (SUCCEEDED(bhr) && body) {
-        if (tt_probe_com_iface(body, 37)) {
+        w4_hold_com(refs, body);
+        if (w4_com_slots_ok(body, {30})) {
             LPSTR disp = nullptr;
             HRESULT dhr = E_FAIL;
             { tt::AppCall app; dhr = body->GetDisplayName(&disp); }
             if (SUCCEEDED(dhr) && disp) {
                 std::string d;
-                if (w4_read_astr(disp, d, 1024)) {
-                    ad->name = tt_utf8_to_u16(d.c_str(), d.size());
-                    tt_CoTaskMemFree(disp);
-                }
+                if (w4_read_astr(disp, d, 1024))
+                    ad->name = tt_acp_to_u16(d.c_str(), d.size());
+                tt_CoTaskMemFree(disp);
             }
+        }
+        if (w4_com_slots_ok(body, {36})) {
             IStream_w4 *stm = nullptr;
             HRESULT shr = E_FAIL;
             { tt::AppCall app; shr = body->GetData(10, &stm); }
-            if (SUCCEEDED(shr) && stm && tt_probe_com_iface(stm, 3)) ad->stream = stm;
+            if (SUCCEEDED(shr) && stm && w4_com_slots_ok(stm, {2})) ad->stream = stm;
         }
-        if (tt_probe_com_iface(body, 3)) { tt::AppCall app; body->Release(); }
     }
     if (ad->name.empty()) ad->name = u"attachment.dat";
     { tt::ScopedLock lk(g_ic_mu); g_attach_data.insert(ad); }
+    refs.give(ad);
     *ppAttach = ad;
     return S_OK;
 }
@@ -6003,7 +6022,7 @@ static WINAPI HRESULT tt_HrFreeAttachData(void *pAttach)
         tt::ScopedLock lk(g_ic_mu);
         if (!g_attach_data.erase(ad)) return E_INVALIDARG;
     }
-    if (ad->stream && tt_probe_com_iface(ad->stream, 3)) { tt::AppCall app; ad->stream->Release(); }
+    tt::com_release_safe(ad->stream);
     delete ad;
     return S_OK;
 }
@@ -6094,48 +6113,55 @@ static WINAPI HRESULT tt_HrGetLastOpenFileDirectory(int cchMax, LPSTR pszDir)
 static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hAttach, LPWSTR *ppszFileName)
 {
     if (!tt_probe_out_ptr((void **)ppszFileName)) return E_POINTER;
-    if (!tt_probe_com_iface(pMsg, 20)) return E_INVALIDARG;
+    if (!w4_com_slots_ok(pMsg, {16})) return E_INVALIDARG;
     std::u16string fname = u"attachment.dat";
     std::vector<BYTE> data;
-    IMimeBody_w4 *body = nullptr;
-    HRESULT bhr = E_FAIL;
-    if (hAttach) { tt::AppCall app; bhr = pMsg->BindToObject(hAttach, kIID_IMimeBody_w4, (void **)&body); }
-    if (SUCCEEDED(bhr) && body) {
-        if (tt_probe_com_iface(body, 37)) {
-            LPSTR disp = nullptr;
-            HRESULT dhr = E_FAIL;
-            { tt::AppCall app; dhr = body->GetDisplayName(&disp); }
-            if (SUCCEEDED(dhr) && disp) {
-                std::string d;
-                if (w4_read_astr(disp, d, 512)) {
-                    if (!d.empty()) {
+    {
+        tt::CallRefs refs;
+        IMimeBody_w4 *body = nullptr;
+        HRESULT bhr = E_FAIL;
+        if (hAttach) { tt::AppCall app; bhr = pMsg->BindToObject(hAttach, kIID_IMimeBody_w4, (void **)&body); }
+        if (SUCCEEDED(bhr) && body) {
+            w4_hold_com(refs, body);
+            if (w4_com_slots_ok(body, {30})) {
+                LPSTR disp = nullptr;
+                HRESULT dhr = E_FAIL;
+                { tt::AppCall app; dhr = body->GetDisplayName(&disp); }
+                if (SUCCEEDED(dhr) && disp) {
+                    std::string d;
+                    if (w4_read_astr(disp, d, 512) && !d.empty()) {
                         size_t sl = d.find_last_of("\\/:");
                         std::string base = (sl == std::string::npos) ? d : d.substr(sl + 1u);
                         if (!base.empty() && base != "." && base != "..")
-                            fname = tt_utf8_to_u16(base.c_str(), base.size());
+                            fname = tt_acp_to_u16(base.c_str(), base.size());
                     }
                     tt_CoTaskMemFree(disp);
                 }
             }
-            IStream_w4 *stm = nullptr;
-            HRESULT shr = E_FAIL;
-            { tt::AppCall app; shr = body->GetData(10, &stm); }
-            if (SUCCEEDED(shr) && stm) {
-                if (tt_probe_com_iface(stm, 5)) {
-                    BYTE buf[4096];
-                    for (;;) {
-                        ULONG got = 0;
-                        HRESULT hr = E_FAIL;
-                        { tt::AppCall app; hr = stm->Read(buf, sizeof(buf), &got); }
-                        if (got > sizeof(buf)) got = sizeof(buf);
-                        if (got > 0) data.insert(data.end(), buf, buf + got);
-                        if (FAILED(hr) || got == 0 || data.size() >= (16u << 20)) break;
+            if (w4_com_slots_ok(body, {36})) {
+                IStream_w4 *stm = nullptr;
+                HRESULT shr = E_FAIL;
+                { tt::AppCall app; shr = body->GetData(10, &stm); }
+                if (SUCCEEDED(shr) && stm) {
+                    w4_hold_com(refs, stm);
+                    if (w4_com_slots_ok(stm, {3})) {
+                        BYTE buf[4096];
+                        for (;;) {
+                            ULONG got = 0;
+                            HRESULT hr = E_FAIL;
+                            { tt::AppCall app; hr = stm->Read(buf, sizeof(buf), &got); }
+                            if (FAILED(hr)) return hr;
+                            if (got > sizeof(buf)) got = sizeof(buf);
+                            if (got > 0) {
+                                if (data.size() + got > (16u << 20)) return (HRESULT)0x80030070u;
+                                data.insert(data.end(), buf, buf + got);
+                            }
+                            if (got == 0) break;
+                        }
                     }
                 }
-                if (tt_probe_com_iface(stm, 3)) { tt::AppCall app; stm->Release(); }
             }
         }
-        if (tt_probe_com_iface(body, 3)) { tt::AppCall app; body->Release(); }
     }
     typedef DWORD (WINAPI *gtp_t)(DWORD, LPWSTR);
     auto gtp = w4_api<gtp_t>("kernel32", "GetTempPathW");
@@ -6160,14 +6186,25 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
     auto cfw = w4_api<cfw_t>("kernel32", "CreateFileW");
     auto wf = w4_api<wf_t>("kernel32", "WriteFile");
     auto ch = w4_api<ch_t>("kernel32", "CloseHandle");
-    if (cfw && wf && ch) {
-        HANDLE hf = cfw((LPCWSTR)full.c_str(), 0x40000000u, 0, nullptr, 2u, 0x80u, nullptr);
-        if (hf && hf != INVALID_HANDLE_VALUE) {
-            DWORD wr = 0;
-            if (!data.empty()) wf(hf, data.data(), (DWORD)data.size(), &wr, nullptr);
-            ch(hf);
-        }
+    if (!cfw || !wf || !ch) return E_FAIL;
+    HANDLE hf = cfw((LPCWSTR)full.c_str(), 0x40000000u, 0, nullptr, 2u, 0x80u, nullptr);
+    if (!hf || hf == INVALID_HANDLE_VALUE) {
+        DWORD err = tt_get_last_error();
+        return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
     }
+    size_t off = 0;
+    HRESULT whr = S_OK;
+    while (off < data.size()) {
+        DWORD wr = 0;
+        if (!wf(hf, data.data() + off, (DWORD)(data.size() - off), &wr, nullptr) || wr == 0) {
+            DWORD err = tt_get_last_error();
+            whr = err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
+            break;
+        }
+        off += wr;
+    }
+    ch(hf);
+    if (FAILED(whr)) return whr;
     *ppszFileName = w4_co_strdup_w(full);
     return *ppszFileName ? S_OK : E_OUTOFMEMORY;
 }

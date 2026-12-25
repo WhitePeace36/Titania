@@ -10,10 +10,12 @@
 #include "titania.h"
 #include "com.h"
 #include "util/ascii.h"
+#include "util/code_ptr.h"
 #include "util/fd_io.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/sized_read.h"
+#include "util/unwind_undo.h"
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <pthread.h>
@@ -872,6 +874,20 @@ static WINAPI void *tt_PSetupGetDriverInfo3(void *pDriverInfo)
     di3->pHelpFile = alloc_wstr_copy(entry.help_file.empty() ? u"unidrv.hlp" : entry.help_file);
     di3->pMonitorName = alloc_wstr_copy(u"Local Port");
     di3->pDefaultDataType = alloc_wstr_copy(u"RAW");
+    if (!di3->pName || !di3->pEnvironment || !di3->pDriverPath || !di3->pDataFile ||
+        !di3->pConfigFile || !di3->pHelpFile || !di3->pMonitorName || !di3->pDefaultDataType) {
+        free(di3->pName);
+        free(di3->pEnvironment);
+        free(di3->pDriverPath);
+        free(di3->pDataFile);
+        free(di3->pConfigFile);
+        free(di3->pHelpFile);
+        free(di3->pMonitorName);
+        free(di3->pDefaultDataType);
+        free(di3);
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return nullptr;
+    }
     NtPrintDi3Record rec = {{
         di3->pName, di3->pEnvironment, di3->pDriverPath, di3->pDataFile, di3->pConfigFile,
         di3->pHelpFile, di3->pDependentFiles, di3->pMonitorName, di3->pDefaultDataType
@@ -1291,7 +1307,7 @@ typedef BOOL (WINAPI *LPFNADDPROPSHEETPAGE_)(HANDLE, LPARAM);
 static WINAPI BOOL tt_AddInternetPropertySheetsEx(LPFNADDPROPSHEETPAGE_ lpfnAddPage, LPARAM lParam, DWORD dwFlags)
 {
     (void)dwFlags;
-    if (!lpfnAddPage || !tt_mem_readable((const void *)lpfnAddPage, 1)) {
+    if (!lpfnAddPage || !tt_code_callable((const void *)lpfnAddPage)) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -1299,11 +1315,13 @@ static WINAPI BOOL tt_AddInternetPropertySheetsEx(LPFNADDPROPSHEETPAGE_ lpfnAddP
     for (const char16_t *tab : kTabs) {
         HANDLE hPage = create_real_propsheet_page(tab);
         if (!hPage) continue;
+        tt::UnwindUndo undo_page(hPage, destroy_real_propsheet_page);
         BOOL added = FALSE;
         {
             tt::AppCall app;
             added = lpfnAddPage(hPage, lParam);
         }
+        undo_page.end();
         if (!added) {
             destroy_real_propsheet_page(hPage);
             break;

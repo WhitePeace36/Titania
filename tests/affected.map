@@ -13758,3 +13758,9 @@ tests/test_h13_w11b4_ui_ctl_1440.c   ^test_h13_w11b4_ui_ctl_1440\b
 src/eat_grouped_sat.cpp              ^test_h13_w11c1_p0_sat_1440\b
 src/p3_adsldpc.cpp                   ^test_h13_w11c1_p0_sat_1440\b
 tests/test_h13_w11c1_p0_sat_1440.c   ^test_h13_w11c1_p0_sat_1440\b
+# test_h13_w11c2_p4_sat_1440: Hunt-13 Wave 11C-2 (H13Z-3..9, 33..38, 62..63)
+src/p4_satellites.cpp                ^test_h13_w11c2_p4_sat_1440\b
+src/p4_tail_w4.cpp                   ^test_h13_w11c2_p4_sat_1440\b
+src/p4_tail_w2.cpp                   ^test_h13_w11c2_p4_sat_1440\b
+src/p4_tail_w1.cpp                   ^test_h13_w11c2_p4_sat_1440\b
+tests/test_h13_w11c2_p4_sat_1440.c   ^test_h13_w11c2_p4_sat_1440\b
