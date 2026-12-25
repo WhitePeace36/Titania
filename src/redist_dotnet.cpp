@@ -235,16 +235,7 @@ int64_t pread_all(int fd, void *buf, size_t len, int64_t off)
 
 bool read_small(const std::string &path, std::string &out, size_t max = 1 << 20)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    struct stat st;
-    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && (size_t)st.st_size <= max;
-    if (ok) {
-        out.resize((size_t)st.st_size);
-        ok = tt_pread_all(fd, out.data(), out.size(), 0);
-    }
-    close(fd);
-    return ok;
+    return tt_read_regular_file(path.c_str(), out, max);
 }
 /* dir/name, name matched in any case: "" when there is none */
 std::string child_ci(const std::string &dir, const char *name)
@@ -308,17 +299,14 @@ int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
     int64_t off;
     memcpy(&off, at - 8, 8);
     if (off <= 0) return 1;
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 1;
     struct stat st;
+    int fd = tt_open_regular_ro(path.c_str(), &st);
+    if (fd < 0) return 1;
     int kind = 1;
     /* the bundle header (src/native/corehost/bundle/header.cpp): major, minor, file count, the bundle id (a 7-bit-encoded
      * length and UTF-8), then from version 2 the deps.json and runtimeconfig.json locations (offset, size) and flags */
     unsigned char h[12 + 5 + 255 + 40];
-    int64_t got = -1;
-    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && off < st.st_size) {
-        got = pread_all(fd, h, sizeof h, off);
-    }
+    int64_t got = off < st.st_size ? pread_all(fd, h, sizeof h, off) : -1;
     if (got >= 17) {   /* bug (review 135 F4): a header near the end of the file was read past what pread returned */
         uint32_t major;
         memcpy(&major, h, 4);

@@ -21,6 +21,7 @@
  */
 #include "rasapi32_pbk.h"
 #include "fingerprint.h"
+#include "util/fd_sync.h"
 #include "util/file_save.h"
 #include "util/flock_ns.h"
 #include "util/k32_alloc.h"
@@ -46,6 +47,12 @@ void tt_reg_private_blob_drop_suffix(const char16_t *sub, const char16_t *suffix
 
 namespace pbk {
 namespace {
+int open_eintr(const char *path, int flags, mode_t mode = 0)
+{
+    int fd;
+    do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
 constexpr size_t PBK_MAX = 8u << 20;       /* far above any real phonebook (an entry is a few KiB) */
 constexpr size_t LINES_MAX = 8192;         /* shortcut: lines of one entry beyond this are not read (an entry has ~200) */
 
@@ -310,7 +317,7 @@ DWORD load(file &f)
     f.bytes.clear();
     f.parse();
     if (not_a_file(f.unix_path.c_str())) return ERROR_CANNOT_OPEN_PHONEBOOK;
-    int fd = open(f.unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+    int fd = open_eintr(f.unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? 0 : ERROR_CANNOT_OPEN_PHONEBOOK;
     DWORD r = read_fd(fd, f);
     close(fd);
@@ -325,15 +332,15 @@ DWORD lock_load(file &f, bool create, int *out)
     const char *path = f.unix_path.c_str();
     for (int tries = 0; tries < 64; tries++) {
         if (not_a_file(path)) return ERROR_CANNOT_OPEN_PHONEBOOK;
-        int fd = open(path, O_RDWR | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        int fd = open_eintr(path, O_RDWR | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
         f.read_only = fd < 0 && (errno == EACCES || errno == EROFS || errno == EPERM);
-        if (f.read_only) fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        if (f.read_only) fd = open_eintr(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
         char attr[32];
         ssize_t an = fd < 0 ? -1 : fgetxattr(fd, "user.DOSATTRIB", attr, sizeof attr - 1);
         if (an > 0) { attr[an] = 0; f.read_only |= (strtoul(attr, nullptr, 0) & 1 /* FILE_ATTRIBUTE_READONLY */) != 0; }
         if (fd < 0 && errno == ENOENT && create) {
             if (f.is_default) make_dirs(f);
-            fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOCTTY | O_NONBLOCK, 0666);
+            fd = open_eintr(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOCTTY | O_NONBLOCK, 0666);
             if (fd < 0 && errno == EEXIST) continue;
         }
         if (fd < 0) return ERROR_CANNOT_OPEN_PHONEBOOK;
@@ -366,7 +373,7 @@ DWORD commit(file &f)
     mode_t mode = !stat(target.c_str(), &st) ? (st.st_mode & 07777) : 0644;
     int fd = mkostemp(&tmp[0], O_CLOEXEC);
     if (fd < 0) return ERROR_CANNOT_WRITE_PHONEBOOK;
-    int from = open(target.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+    int from = open_eintr(target.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
     bool ok = (from < 0 ? errno == ENOENT : tt_copy_xattrs(from, fd)) && !fchmod(fd, mode);   /* DOS attributes, security descriptor */
     if (from >= 0) close(from);
     for (size_t off = 0; ok && off < data.size();) {
@@ -375,7 +382,7 @@ DWORD commit(file &f)
         if (n <= 0) ok = false;
         else off += (size_t)n;
     }
-    ok = ok && !fsync(fd);
+    ok = ok && !tt_fd_sync(fd, false);
     ok = !close(fd) && ok;
     if (!ok || rename(tmp.c_str(), target.c_str())) {
         unlink(tmp.c_str());

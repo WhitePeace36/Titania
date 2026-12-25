@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <ctype.h>
 #include <map>
+#include <new>
 #include <pthread.h>
 #include <set>
 #include <stdlib.h>
@@ -396,7 +397,12 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
             return nullptr;
         }
         pthread_mutex_lock(&g_hh_mu);
-        if (!g_hh_cookies) g_hh_cookies = new std::set<DWORD_PTR>();
+        if (!g_hh_cookies) g_hh_cookies = new (std::nothrow) std::set<DWORD_PTR>();
+        if (!g_hh_cookies) {
+            set_hh_error_locked((HRESULT)0x8007000Eu /* E_OUTOFMEMORY */, u"Out of memory");
+            pthread_mutex_unlock(&g_hh_mu);
+            return nullptr;
+        }
         DWORD_PTR cookie = g_hh_cookie_next++;
         g_hh_cookies->insert(cookie);
         set_hh_error_locked(0, nullptr);
@@ -522,9 +528,24 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
             if (u16.c_str()) fallback_type = (const char16_t *)u16.c_str();
         }
         pthread_mutex_lock(&g_hh_mu);
-        if (!g_hh_wins) g_hh_wins = new std::map<std::string, HelpWinState *>();
-        HelpWinState *&st = (*g_hh_wins)[key];
-        if (!st) { st = new HelpWinState; st->key = key; }
+        if (!g_hh_wins) g_hh_wins = new (std::nothrow) std::map<std::string, HelpWinState *>();
+        if (!g_hh_wins) {
+            set_hh_error_locked((HRESULT)0x8007000Eu /* E_OUTOFMEMORY */, u"Out of memory");
+            pthread_mutex_unlock(&g_hh_mu);
+            return nullptr;
+        }
+        auto it = g_hh_wins->find(key);
+        HelpWinState *st = (it != g_hh_wins->end()) ? it->second : nullptr;
+        if (!st) {
+            st = new (std::nothrow) HelpWinState;
+            if (!st) {
+                set_hh_error_locked((HRESULT)0x8007000Eu /* E_OUTOFMEMORY */, u"Out of memory");
+                pthread_mutex_unlock(&g_hh_mu);
+                return nullptr;
+            }
+            st->key = key;
+            (*g_hh_wins)[key] = st;
+        }
         if (!file.empty()) st->file = file;
         st->caller = caller;
         apply_wintype_snap(st, snap);
@@ -619,14 +640,26 @@ HANDLE html_help_core(HANDLE caller, const std::string &raw_file, UINT cmd, DWOR
         HhRect rc = {};
         bool have_rect = false;
         pthread_mutex_lock(&g_hh_mu);
-        if (!g_hh_wins) g_hh_wins = new std::map<std::string, HelpWinState *>();
-        HelpWinState *&st = (*g_hh_wins)[key];
+        if (!g_hh_wins) g_hh_wins = new (std::nothrow) std::map<std::string, HelpWinState *>();
+        if (!g_hh_wins) {
+            set_hh_error_locked((HRESULT)0x8007000Eu /* E_OUTOFMEMORY */, u"Out of memory");
+            pthread_mutex_unlock(&g_hh_mu);
+            return nullptr;
+        }
+        auto it = g_hh_wins->find(key);
+        HelpWinState *st = (it != g_hh_wins->end()) ? it->second : nullptr;
         if (!st) {
-            st = new HelpWinState;
+            st = new (std::nothrow) HelpWinState;
+            if (!st) {
+                set_hh_error_locked((HRESULT)0x8007000Eu /* E_OUTOFMEMORY */, u"Out of memory");
+                pthread_mutex_unlock(&g_hh_mu);
+                return nullptr;
+            }
             st->key = key;
             tt::U16 wt(win.c_str());
             if (wt.c_str()) st->s_type = (const char16_t *)wt.c_str();
             st->sync_views();
+            (*g_hh_wins)[key] = st;
         }
         if (!file.empty()) st->file = file;
         if (!topic.empty()) st->topic = topic;

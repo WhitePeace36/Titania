@@ -782,14 +782,26 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     return true;
 }
 
+int open_eintr(const char *path, int flags, mode_t mode = 0)
+{
+    int fd;
+    do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+int ftruncate_eintr(int fd, off_t len)
+{
+    int r;
+    do { r = ftruncate(fd, len); } while (r < 0 && errno == EINTR);
+    return r;
+}
+
 /* whether the file at path is our stub of file */
 bool file_is_stub(const char *path, const char *file, bool dll)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path);
     if (fd < 0) return false;
     std::vector<uint8_t> b(0x10000);
-    ssize_t r;
-    do { r = pread(fd, b.data(), b.size(), 0); } while (r < 0 && errno == EINTR);
+    ssize_t r = tt_pread_some(fd, b.data(), b.size(), 0);
     close(fd);
     return r > 0 && stub_of(b.data(), (size_t)r, file, dll);
 }
@@ -809,7 +821,7 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
     struct stat st;
     if (!lstat(path, &st)) {
         if (!S_ISREG(st.st_mode)) return true;   /* a symbolic link or anything else: not ours */
-        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int fd = tt_open_regular_ro(path, nullptr, true);
         if (fd < 0) return true;
         std::vector<uint8_t> have(want.size() + 0x10000);
         ssize_t r;
@@ -822,7 +834,7 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
     char tmp[4200];
     temp_path(tmp, sizeof tmp, path);
     unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
+    int fd = open_eintr(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
     if (fd < 0) return false;
     size_t off = 0;
     while (off < want.size()) {
@@ -862,7 +874,7 @@ bool write_missing(const char *path, const uint8_t *b, size_t n)
     char tmp[4200];
     temp_path(tmp, sizeof tmp, path);
     unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int fd = open_eintr(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     size_t off = 0;
     while (off < n) {
@@ -920,11 +932,10 @@ uint32_t image_nt_off(const uint8_t *b, size_t n)
 }
 bool file_is_image(const char *path)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(path);
     if (fd < 0) return false;
     uint8_t b[0x200];
-    ssize_t r;
-    do { r = pread(fd, b, sizeof b, 0); } while (r < 0 && errno == EINTR);
+    ssize_t r = tt_pread_some(fd, b, sizeof b, 0);
     close(fd);
     return r > 0 && image_nt_off(b, (size_t)r);
 }
@@ -940,7 +951,7 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
     struct stat st;
     if (!lstat(path, &st)) {
         if (!S_ISREG(st.st_mode)) return true;   /* a symbolic link or anything else: not ours */
-        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        int fd = tt_open_regular_ro(path, nullptr, true);
         if (fd < 0) return true;
         std::vector<uint8_t> have(want.size() + 1);
         size_t got = 0;
@@ -969,9 +980,9 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
     char tmp[4200];
     temp_path(tmp, sizeof tmp, path);
     unlink(tmp);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int fd = open_eintr(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
-    bool ok = !ftruncate(fd, (off_t)want.size());
+    bool ok = !ftruncate_eintr(fd, (off_t)want.size());
     static const uint8_t zero[0x1000] = {};
     for (size_t at = 0; ok && at < want.size(); at += 0x1000) {
         size_t n = std::min<size_t>(0x1000, want.size() - at);
@@ -1011,7 +1022,7 @@ void remove_stale_temps(const char *prefix)
     for (const char *rel : { "drive_c/windows", "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/system32/wbem", "drive_c/windows/SysWOW64/wbem",
                              "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers" }) {
         char dir[4096];
-        int fd = *tt_prefix_path(dir, sizeof dir, prefix, rel) ? open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+        int fd = *tt_prefix_path(dir, sizeof dir, prefix, rel) ? open_eintr(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
         if (fd < 0) continue;
         tt_stale_temps_remove(fd, ".tt-");
         close(fd);
@@ -1022,7 +1033,7 @@ bool stamp_matches(const char *stamp, const char *key)
 {
     if (!key[0]) return false;
     char have[160] = "";
-    int fd = open(stamp, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(stamp);
     if (fd < 0) return false;
     ssize_t r;
     do { r = read(fd, have, sizeof have - 1); } while (r < 0 && errno == EINTR);
@@ -1147,7 +1158,7 @@ void tt_builtin_programs_install(const char *prefix)
     all &= write_missing(p, tt_stdole2_w32, (size_t)(tt_stdole2_w32_end - tt_stdole2_w32));
     if (!key[0] || !all) return;   /* a stub that could not be written: tried again at the next start */
     temp_path(p, sizeof p, stamp);
-    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open_eintr(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
     bool ok = tt_write_all_fd(fd, key, strlen(key));
     close(fd);
@@ -1192,7 +1203,7 @@ int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, boo
              (unsigned long long)st.st_ino, (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
              (long long)st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
     snprintf(p, sizeof p, "%s/.titania-images-same", tt_prefix);
-    int pf = open(p, (store ? O_WRONLY | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+    int pf = open_eintr(p, (store ? O_WRONLY | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
     bool ok = pf >= 0 && (store ? tt_pwrite_all(pf, want, LINE, at * LINE) :
                                   tt_pread_all(pf, have, LINE, at * LINE) && !memcmp(have, want, LINE));
     if (pf >= 0) close(pf);
@@ -1293,7 +1304,7 @@ void tt_builtin_images_install(const char *prefix)
 #endif
     if (!key[0] || !all) return;
     temp_path(p, sizeof p, stamp);
-    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int fd = open_eintr(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return;
     bool ok = tt_write_all_fd(fd, key, strlen(key));
     close(fd);

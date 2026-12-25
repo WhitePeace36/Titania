@@ -62,9 +62,10 @@ BOOL reachable(const char *dest, QOCINFO_ *qoc)
 
 static WINAPI BOOL tt_IsNetworkAlive(DWORD *flags)
 {
-    if (!flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!flags || !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool on = !tt_netlist_connected().empty();
-    *flags = on ? (DWORD)NETWORK_ALIVE_LAN_ : 0u;
+    DWORD v = on ? (DWORD)NETWORK_ALIVE_LAN_ : 0u;
+    memcpy(flags, &v, sizeof v);
     tt_set_last_error(0);   /* FALSE with 0: no connection, not a failure */
     return on;
 }

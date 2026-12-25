@@ -597,7 +597,7 @@ int interface_cmd(const std::vector<str> &a, size_t i)
             if (p->IfType == 24 /* loopback */) continue;
             char line[256];
             snprintf(line, sizeof line, "%-15s%-15s%-17s%s\n", "Enabled", p->OperStatus == 1 ? "Connected" : "Disconnected", "Dedicated",
-                     u(u16((const char16_t *)p->FriendlyName)).c_str());
+                     p->FriendlyName ? u(u16((const char16_t *)p->FriendlyName)).c_str() : "");
             say(line);
         }
         say("\n");
@@ -607,7 +607,7 @@ int interface_cmd(const std::vector<str> &a, size_t i)
     if (i + 2 < a.size() && (word(a[i], "ipv4", 2) || word(a[i], "ip", 2)) && word(a[i + 1], "show") &&
         (word(a[i + 2], "addresses") || word(a[i + 2], "config") || word(a[i + 2], "ipaddresses"))) {
         for (auto *p = first; p; p = p->Next) {
-            say("\nConfiguration for interface \"" + u(u16((const char16_t *)p->FriendlyName)) + "\"\n");
+            say("\nConfiguration for interface \"" + (p->FriendlyName ? u(u16((const char16_t *)p->FriendlyName)) : str()) + "\"\n");
             show_line("    DHCP enabled", p->IfType == 24 ? "No" : "Yes");
             for (auto *ua = p->FirstUnicastAddress; ua; ua = ua->Next) {
                 const uint8_t *sa = (const uint8_t *)ua->Address.lpSockaddr;

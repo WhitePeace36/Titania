@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "skeleton.h"
 #include "fingerprint.h"
+#include "util/fd_io.h"
 #include "util/stale_temp.h"
 #include <dirent.h>
 #include <errno.h>
@@ -74,6 +75,19 @@ std::string tt_skeleton_stamp(void)
 }
 
 namespace {
+
+int open_eintr(const char *path, int flags, mode_t mode = 0)
+{
+    int fd;
+    do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+int openat_eintr(int dfd, const char *path, int flags, mode_t mode = 0)
+{
+    int fd;
+    do { fd = openat(dfd, path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
 
 /* the entry of dfd named like name (case folded; a pattern: fnmatch), as it is spelled there; "" none */
 std::string find_ci(int dfd, const std::string &name, bool pattern)
@@ -131,7 +145,7 @@ int open_dir(int root, const std::vector<std::string> &c, size_t n, bool create,
         }
         /* creating: never through a symbolic link (a folder linked out of the prefix, as Steam's or a user's own: bug,
          * Program Files (x86)\Common Files appeared in the link's target); a link or a file of that name is left alone */
-        int next = openat(fd, have.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (create ? O_NOFOLLOW : 0));
+        int next = openat_eintr(fd, have.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (create ? O_NOFOLLOW : 0));
         int err = errno;
         close(fd);
         fd = next;
@@ -149,7 +163,7 @@ bool write_missing_at(int dfd, const std::string &name, const char *data, size_t
     char tmp[64];
     snprintf(tmp, sizeof tmp, ".tt-skel-%d-%llu.tmp", (int)getpid(), (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
     unlinkat(dfd, tmp, 0);   /* ours, left by a process of this pid that died */
-    int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int fd = openat_eintr(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return lasting_error(errno);
     size_t off = 0;
     while (off < len) {
@@ -198,7 +212,7 @@ int present(int root, const tt_skel_entry &e, std::string *have)
         if (name.empty() || fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) break;
         if (S_ISLNK(st.st_mode)) { close(fd); return TT_SKEL_LINKED; }
         if (i + 1 < c.size() && !S_ISDIR(st.st_mode)) { close(fd); *have = "below the file " + name + " (left alone)"; return TT_SKEL_DIFFERS; }
-        int next = i + 1 < c.size() ? openat(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+        int next = i + 1 < c.size() ? openat_eintr(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
         close(fd);
         fd = next;
     }
@@ -214,7 +228,7 @@ void tt_skeleton_prefix_init(const char *prefix)
 {
     std::string stamp = tt_skeleton_stamp(), sp = stamp_path(prefix);
     std::string have(stamp.size() + 1, 0);
-    int sfd = open(sp.c_str(), O_RDONLY | O_CLOEXEC);
+    int sfd = tt_open_regular_ro(sp.c_str());
     if (sfd >= 0) {
         ssize_t r;
         do { r = read(sfd, &have[0], have.size()); } while (r < 0 && errno == EINTR);
@@ -224,7 +238,7 @@ void tt_skeleton_prefix_init(const char *prefix)
     /* a prefix whose stamp cannot be written (read-only, another user's): no walk at every start; the check lists what
      * it lacks */
     if (access(prefix, W_OK)) return;
-    int root = open((std::string(prefix) + "/drive_c").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int root = open_eintr((std::string(prefix) + "/drive_c").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (root < 0) return;
     bool failed = false;
     size_t n;
@@ -248,9 +262,9 @@ void tt_skeleton_prefix_init(const char *prefix)
     if (failed) return;   /* tried again at the next start (not for lasting_error: those stay missing) */
     static uint64_t stamp_seq;
     std::string tmp = sp + ".tt-" + std::to_string((int)getpid()) + "-" + std::to_string(__atomic_add_fetch(&stamp_seq, 1, __ATOMIC_RELAXED));
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int fd = open_eintr(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return;
-    bool ok = write(fd, stamp.data(), stamp.size()) == (ssize_t)stamp.size();
+    bool ok = tt_write_all_fd(fd, stamp.data(), stamp.size());
     if (close(fd)) ok = false;
     if (!ok || rename(tmp.c_str(), sp.c_str())) unlink(tmp.c_str());
 }
@@ -318,7 +332,7 @@ int tt_check_prefix_main(int argc, char **argv, int ai)
     tt_prefix = rp;
     std::string stamp = tt_skeleton_stamp();
     printf("prefix %s, user %s: Windows 10 22H2 x64 skeleton %.16s\n", tt_prefix, tt_user_name(), stamp.c_str());
-    int root = open((std::string(tt_prefix) + "/drive_c").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int root = open_eintr((std::string(tt_prefix) + "/drive_c").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     size_t n;
     const tt_skel_entry *t = tt_skeleton_entries(&n);
     for (size_t i = 0; i < n; i++)
@@ -330,7 +344,7 @@ int tt_check_prefix_main(int argc, char **argv, int ai)
     if (root >= 0) close(root);
     std::string have(stamp.size() + 1, 0);
     ssize_t r = -1;
-    int sfd = open(stamp_path(tt_prefix).c_str(), O_RDONLY | O_CLOEXEC);
+    int sfd = tt_open_regular_ro(stamp_path(tt_prefix).c_str());
     if (sfd >= 0) {
         do { r = read(sfd, &have[0], have.size()); } while (r < 0 && errno == EINTR);
         close(sfd);

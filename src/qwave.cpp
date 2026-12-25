@@ -69,11 +69,18 @@ typedef struct { USHORT MajorVersion, MinorVersion; } QOS_VERSION;
 
 static WINAPI BOOL tt_QOSCreateHandle(QOS_VERSION *v, HANDLE *out)
 {
-    if (!v || !out || v->MajorVersion != 1 || v->MinorVersion != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!v || !out || !tt_mem_readable(v, sizeof *v) || !tt_mem_writable(out, sizeof *out)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    QOS_VERSION ver;
+    memcpy(&ver, v, sizeof ver);
+    if (ver.MajorVersion != 1 || ver.MinorVersion != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     qos *q = new (std::nothrow) qos{ nullptr, 1, {} };
     if (!q) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    { tt::ScopedLock g(lock); q->h = (HANDLE)(++handle_seq << 2); handles.push_back(q); }
-    *out = q->h;
+    HANDLE h;
+    { tt::ScopedLock g(lock); h = q->h = (HANDLE)(++handle_seq << 2); handles.push_back(q); }
+    memcpy(out, &h, sizeof h);
     return TRUE;
 }
 

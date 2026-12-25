@@ -13807,3 +13807,15 @@ src/prntvpt.cpp                      ^test_h13_w11c4_ze_ui_1440\b
 src/ansi_compat.cpp                  ^test_h13_w11c4_ze_ui_1440\b
 src/ordinals_win26100.cpp            ^test_h13_w11c4_ze_ui_1440\b
 tests/test_h13_w11c4_ze_ui_1440.c    ^test_h13_w11c4_ze_ui_1440\b
+# test_h13_w11c5_tail_1440: Hunt-13 Wave 11C-5 (H13Z-58..61, H13Z-69..70)
+src/portal.cpp                       ^test_h13_w11c5_tail_1440\b
+src/builtin_programs.cpp             ^test_h13_w11c5_tail_1440\b
+src/redist_dotnet.cpp                ^test_h13_w11c5_tail_1440\b
+src/qwave.cpp                        ^test_h13_w11c5_tail_1440\b
+src/sensapi.cpp                      ^test_h13_w11c5_tail_1440\b
+src/netsh.cpp                        ^test_h13_w11c5_tail_1440\b
+src/hhctrl.cpp                       ^test_h13_w11c5_tail_1440\b
+src/rasapi32_pbk.cpp                 ^test_h13_w11c5_tail_1440\b
+src/taskschd_model.cpp               ^test_h13_w11c5_tail_1440\b
+src/skeleton.cpp                     ^test_h13_w11c5_tail_1440\b
+tests/test_h13_w11c5_tail_1440.c     ^test_h13_w11c5_tail_1440\b

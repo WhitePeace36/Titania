@@ -12,9 +12,11 @@
 #include "dbus_dl.h"
 #include "util/file_url.h"
 #include "util/poll_eintr.h"
+#include "util/unwind_undo.h"
 #include <ctype.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <new>
 #include <sys/eventfd.h>
 #include <time.h>
 #include <type_traits>
@@ -150,12 +152,15 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
         dbus.connection_close(c); dbus.connection_unref(c);
         return TT_PORTAL_UNAVAILABLE;
     }
-    std::string sender = unique[0] == ':' ? unique + 1 : unique;
-    for (char &ch : sender) if (ch == '.') ch = '_';
-    std::string path = "/org/freedesktop/portal/desktop/request/" + sender + "/" + token;
-    std::string match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
-    dbus.bus_add_match(c, match.c_str(), &err);
-    if (dbus.error_is_set(&err)) dbus.error_free(&err);
+    std::string path;
+    {
+        std::string sender = unique[0] == ':' ? unique + 1 : unique;
+        for (char &ch : sender) if (ch == '.') ch = '_';
+        path = "/org/freedesktop/portal/desktop/request/" + sender + "/" + token;
+        std::string match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
+        dbus.bus_add_match(c, match.c_str(), &err);
+        if (dbus.error_is_set(&err)) dbus.error_free(&err);
+    }
     dbus.bus_add_match(c, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'", &err);
     if (dbus.error_is_set(&err)) dbus.error_free(&err);
 
@@ -204,22 +209,51 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const int64_t reply_deadline = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 30000;
-    bool replied = false;
 
     typedef BOOL (WINAPI *enable_t)(HWND, BOOL);
+    typedef BOOL (WINAPI *is_enabled_t)(HWND);
     enable_t enable = (enable_t)tt_builtin_lookup("user32", "EnableWindow");
+    is_enabled_t is_enabled = (is_enabled_t)tt_builtin_lookup("user32", "IsWindowEnabled");
+
+    struct PortalChooseUndo {
+        DBusConnection *c;
+        enable_t enable;
+        is_enabled_t is_enabled;
+        HWND owner;
+        std::string path;
+        std::string portal_owner;
+        bool replied;
+    };
+    PortalChooseUndo *pu = new (std::nothrow) PortalChooseUndo{ c, enable, is_enabled, nullptr, std::move(path), {}, false };
+    if (!pu) {
+        dbus.connection_close(c); dbus.connection_unref(c);
+        return TT_PORTAL_UNAVAILABLE;
+    }
+    tt::UnwindUndo undo_guard(pu, [](void *p) {
+        auto *u = (PortalChooseUndo *)p;
+        DBusConnection *conn = u->c;
+        enable_t en = u->enable;
+        is_enabled_t is_en = u->is_enabled;
+        HWND own = u->owner;
+        if (conn && u->replied && !u->path.empty()) portal_close_request(conn, u->path);
+        delete u;
+        if (conn) { dbus.connection_close(conn); dbus.connection_unref(conn); }
+        if (own && en && (!is_en || !is_en(own))) en(own, TRUE);
+    });
+
+    if (req.owner && enable && is_enabled && is_enabled(req.owner)) pu->owner = req.owner;
     bool owner_was_enabled = req.owner && enable && !enable(req.owner, FALSE);
+    pu->owner = owner_was_enabled ? req.owner : nullptr;
 
     int result = TT_PORTAL_UNAVAILABLE;
-    std::string portal_owner;
     for (bool done = false; !done; ) {
         if (!dbus.read_write(c, 20) || !dbus.connection_get_is_connected(c)) {
-            if (replied) result = TT_PORTAL_CANCELLED;
+            if (pu->replied) result = TT_PORTAL_CANCELLED;
             break;
         }
         while (DBusMessage *s = dbus.pop_message(c)) {
-            if (!replied && dbus.get_reply_serial(s) == serial) {
-                replied = true;
+            if (!pu->replied && dbus.get_reply_serial(s) == serial) {
+                pu->replied = true;
                 DBusMessageIter_ ri;
                 const char *arg = nullptr;
                 int at = dbus.iter_init(s, &ri) ? dbus.iter_get_arg_type(&ri) : 0;
@@ -228,19 +262,19 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
                     TT_TRACE("portal: %s failed: %s\n", method, arg ? arg : "?");
                     done = true;
                 } else {
-                    if (const char *who = dbus.get_sender(s); who && *who) portal_owner = who;
-                    if (at == 'o' && arg && path != arg) {   /* older portals pick their own object path: listen there too */
-                        path = arg;
-                        match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
+                    if (const char *who = dbus.get_sender(s); who && *who) pu->portal_owner = who;
+                    if (at == 'o' && arg && pu->path != arg) {   /* older portals pick their own object path: listen there too */
+                        pu->path = arg;
+                        std::string match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + pu->path + "'";
                         dbus.bus_add_match(c, match.c_str(), &err);
                         if (dbus.error_is_set(&err)) dbus.error_free(&err);
                     }
                 }
-            } else if (!done && replied && portal_owner_lost(s, portal_owner)) {
+            } else if (!done && pu->replied && portal_owner_lost(s, pu->portal_owner)) {
                 TT_TRACE("portal: %s: portal owner lost\n", method);
                 result = TT_PORTAL_CANCELLED;
                 done = true;
-            } else if (!done && dbus.is_signal(s, "org.freedesktop.portal.Request", "Response") && dbus.get_path(s) && path == dbus.get_path(s)) {
+            } else if (!done && dbus.is_signal(s, "org.freedesktop.portal.Request", "Response") && dbus.get_path(s) && pu->path == dbus.get_path(s)) {
                 done = true;
                 DBusMessageIter_ si;
                 unsigned code = 2;
@@ -283,19 +317,21 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
             }
             dbus.message_unref(s);
         }
-        if (!done && !replied) {
+        if (!done && !pu->replied) {
             clock_gettime(CLOCK_MONOTONIC, &ts);
             if ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 > reply_deadline) { TT_TRACE("portal: %s: no reply\n", method); break; }
         }
         if (!done && !pump_messages()) {
-            if (replied) portal_close_request(c, path);
+            if (pu->replied) portal_close_request(c, pu->path);
             result = TT_PORTAL_CANCELLED;
             done = true;
         }
     }
-    if (owner_was_enabled) enable(req.owner, TRUE);
+    undo_guard.end();
+    delete pu;
     dbus.connection_close(c);
     dbus.connection_unref(c);
+    if (owner_was_enabled) enable(req.owner, TRUE);
     if (result == TT_PORTAL_OK && paths->empty()) result = TT_PORTAL_CANCELLED;
     return result;
 }
