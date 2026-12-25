@@ -1144,6 +1144,33 @@ bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out)
     }
     return true;
 }
+HRESULT snapshot_dxbc(const void *src, SIZE_T n, DxbcBuf &out, std::vector<dxbc_chunk> *cs_out, HRESULT fail_hr)
+{
+    if (cs_out) cs_out->clear();
+    if (!src || n < 32) return fail_hr;
+    unsigned char hdr[32];
+    if (!tt_peek_copy(hdr, src, sizeof(hdr)) || rd32(hdr) != TAG_DXBC) return fail_hr;
+    uint32_t hdr_total = rd32(hdr + 24), hdr_count = rd32(hdr + 28);
+    if (hdr_total < 32 || hdr_total > n || hdr_count > MAX_DXBC_CHUNKS || hdr_count > (hdr_total - 32) / 12)
+        return fail_hr;
+    if (!tt_mem_readable(src, hdr_total)) return fail_hr;
+    if (hdr_total > MAX_DXBC_BYTES) return E_OUTOFMEMORY_;
+
+    unsigned char *buf = (unsigned char *)malloc(hdr_total);
+    if (!buf) return E_OUTOFMEMORY_;
+    if (!tt_peek_copy(buf, src, hdr_total)) { free(buf); return fail_hr; }
+
+    uint32_t snap_total = rd32(buf + 24);
+    if (snap_total < 32 || snap_total > hdr_total) { free(buf); return fail_hr; }
+    free(out.p);
+    out.p = buf;
+    out.n = snap_total;
+    if (cs_out && !parse_dxbc(out.p, out.n, *cs_out)) {
+        free(out.p); out.p = nullptr; out.n = 0;
+        return fail_hr;
+    }
+    return S_OK;
+}
 /* a new container with the chunks (each starting on a 4-byte boundary) and a fresh checksum */
 HRESULT build_dxbc(const std::vector<dxbc_chunk> &chunks, ID3DBlob_ **out)
 {
@@ -1418,22 +1445,13 @@ static WINAPI HRESULT tt_D3DStripShader(const void *d, SIZE_T n, UINT flags, ID3
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_FAIL_;
     *out = nullptr;
-    if (!d || n < 32) return D3DERR_INVALIDCALL_;
-    unsigned char hdr[32];
-    if (!tt_peek_copy(hdr, d, sizeof(hdr)) || rd32(hdr) != TAG_DXBC) return D3DERR_INVALIDCALL_;
-    uint32_t hdr_total = rd32(hdr + 24), hdr_count = rd32(hdr + 28);
-    if (hdr_total < 32 || hdr_total > n || hdr_count > MAX_DXBC_CHUNKS || hdr_count > (hdr_total - 32) / 12)
-        return D3DERR_INVALIDCALL_;
-    if (!tt_mem_readable(d, hdr_total)) return D3DERR_INVALIDCALL_;
-    if (hdr_total > MAX_DXBC_BYTES) return E_OUTOFMEMORY_;
-    tt::guest_array<unsigned char, 1024> snap(hdr_total);
-    if (!snap.p) return E_OUTOFMEMORY_;
-    if (!snap.read(d, hdr_total)) return D3DERR_INVALIDCALL_;
+    DxbcBuf snap;
     std::vector<chunk> cs;
-    if (!parse_dxbc(snap.p, hdr_total, cs)) return D3DERR_INVALIDCALL_;
+    HRESULT shr = snapshot_dxbc(d, n, snap, &cs, D3DERR_INVALIDCALL_);
+    if (shr < 0) return shr;
     if (cs.empty()) return E_FAIL_;   /* a container without chunks (Win11 26100) */
-    const void *src = snap.p;
-    SIZE_T src_len = rd32(snap.p + 24); /* <= hdr_total, immutable host snapshot */
+    const void *src = snap.data();
+    SIZE_T src_len = snap.size();
     ID3DBlob_ *nopriv = nullptr;              /* D3DCOMPILER_STRIP_PRIVATE_DATA: drop the PRIV chunk ourselves */
     if (flags & STRIP_PRIVATE_DATA) {
         bool had = std::erase_if(cs, [](const chunk &c) { return c.tag == TAG_PRIV; });

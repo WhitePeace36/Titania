@@ -3,6 +3,7 @@
 #include "titania.h"
 #include "com.h"
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace tt_d3dc {
@@ -37,8 +38,22 @@ struct StdIncludeHolder {
     ~StdIncludeHolder();
 };
 
+struct DxbcBuf {
+    unsigned char *p = nullptr;
+    size_t n = 0;
+    DxbcBuf() = default;
+    DxbcBuf(DxbcBuf &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    DxbcBuf &operator=(DxbcBuf &&o) noexcept { if (this != &o) { free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; } return *this; }
+    DxbcBuf(const DxbcBuf &) = delete;
+    DxbcBuf &operator=(const DxbcBuf &) = delete;
+    ~DxbcBuf() { free(p); }
+    const unsigned char *data() const { return p; }
+    size_t size() const { return n; }
+};
+
 HRESULT new_blob(const void *src, size_t n, ID3DBlob_ **out);
 bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out);
+HRESULT snapshot_dxbc(const void *src, SIZE_T n, DxbcBuf &out, std::vector<dxbc_chunk> *cs_out, HRESULT fail_hr);
 HRESULT build_dxbc(const std::vector<dxbc_chunk> &chunks, ID3DBlob_ **out);
 HRESULT compile_hlsl47(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
                        const char *entry, const char *target, UINT flags, ID3DBlob_ **shader, ID3DBlob_ **errors);

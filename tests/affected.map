@@ -12481,5 +12481,6 @@ src/version.cpp                      ^test_h8_w3a_handle_aba_1440\b
 src/writewatch.cpp                   ^test_h8_w3a_handle_aba_1440\b
 tests/test_h8_w3a_handle_aba_1440.c  ^test_h8_w3a_handle_aba_1440\b
 src/d3dcompiler.cpp                  ^test_h9_w1a_d3dcompiler_1440\b
+src/d3dcompiler_int.h                ^test_h9_w1a_d3dcompiler_1440\b
 src/d3dcompiler_link.cpp             ^test_h9_w1a_d3dcompiler_1440\b
 tests/test_h9_w1a_d3dcompiler_1440.c ^test_h9_w1a_d3dcompiler_1440\b

@@ -476,22 +476,20 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
     if (len > MAX_PP_OUTPUT) { errors += "error: input size limit exceeded\n"; return false; }
     if (len && (!src || !tt_mem_readable(src, len))) { errors += "error: unreadable shader source\n"; return false; }
 
-    tt::guest_array<char, 1024> snap(len ? len : 1);
+    tt::guest_array<char, 256> snap(len ? len : 1);
     if (!snap.p) { errors += "error: out of memory\n"; return false; }
     if (len && !snap.read(src, len)) { errors += "error: unreadable shader source\n"; return false; }
 
-    /* Strip block comments and splice backslash-newline continuations into a fallible buffer (clean_len <= len) */
-    tt::guest_array<char, 1024> clean_buf(len ? len : 1);
-    if (!clean_buf.p) { errors += "error: out of memory\n"; return false; }
+    /* Strip block comments and splice backslash-newline continuations in-place (clean_len <= i) */
     size_t clean_len = 0;
-    const char *sbuf = snap.p;
+    char *sbuf = snap.p;
     for (size_t i = 0; i < len; ) {
         if (i + 1 < len && sbuf[i] == '/' && sbuf[i + 1] == '*') {
             i += 2;
             bool closed = false;
             while (i + 1 < len) {
                 if (sbuf[i] == '*' && sbuf[i + 1] == '/') { i += 2; closed = true; break; }
-                if (sbuf[i] == '\n') clean_buf.p[clean_len++] = '\n';
+                if (sbuf[i] == '\n') sbuf[clean_len++] = '\n';
                 i++;
             }
             if (!closed) { errors += "error: unterminated block comment\n"; return false; }
@@ -500,7 +498,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
         } else if (sbuf[i] == '\r' || sbuf[i] == '\0') {
             i++;
         } else {
-            clean_buf.p[clean_len++] = sbuf[i++];
+            sbuf[clean_len++] = sbuf[i++];
         }
     }
 
@@ -519,9 +517,9 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
     size_t pos = 0;
     int line_no = 1;
     while (pos < clean_len) {
-        const char *nlp = (const char *)memchr(clean_buf.p + pos, '\n', clean_len - pos);
-        size_t nl = nlp ? (size_t)(nlp - clean_buf.p) : clean_len;
-        std::string line(clean_buf.p + pos, nl - pos);
+        const char *nlp = (const char *)memchr(sbuf + pos, '\n', clean_len - pos);
+        size_t nl = nlp ? (size_t)(nlp - sbuf) : clean_len;
+        std::string line(sbuf + pos, nl - pos);
         pos = nl < clean_len ? nl + 1 : nl;
 
         /* Strip // and ; comments (outside quotes) */
@@ -2033,7 +2031,7 @@ struct cb_rebind { UINT dst_slot = 0, dst_offset = 0; };
 struct slot_rebind { UINT dst_slot = 0; };
 
 struct ModuleData {
-    tt::TryBuf dxbc;
+    DxbcBuf dxbc;
     bool has_rdef = false;
     parsed_rdef rdef;
     bool is_library = false;
@@ -3121,30 +3119,6 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 /* ============================================================================
  * Exported entry points
  * ============================================================================ */
-constexpr uint32_t MAX_DXBC_CHUNKS_ = 65536u;
-constexpr uint32_t MAX_DXBC_BYTES_ = 128u * 1024u * 1024u;
-
-static HRESULT snap_dxbc(const void *data, SIZE_T size, tt::TryBuf &out, std::vector<dxbc_chunk> &cs)
-{
-    unsigned char hdr[32];
-    if (!tt_peek_copy(hdr, data, sizeof(hdr)) || rd32(hdr) != TAG_DXBC_) return E_FAIL;
-    uint32_t hdr_total = rd32(hdr + 24), hdr_count = rd32(hdr + 28);
-    if (hdr_total < 32 || hdr_total > size || hdr_count > MAX_DXBC_CHUNKS_ || hdr_count > (hdr_total - 32) / 12)
-        return E_FAIL;
-    if (!tt_mem_readable(data, hdr_total)) return E_FAIL;
-    if (hdr_total > MAX_DXBC_BYTES_) return E_OUTOFMEMORY;
-
-    tt::guest_array<unsigned char, 1024> tmp(hdr_total);
-    if (!tmp.p) return E_OUTOFMEMORY;
-    if (!tmp.read(data, hdr_total)) return E_FAIL;
-
-    uint32_t snap_total = rd32(tmp.p + 24);
-    if (snap_total < 32 || snap_total > hdr_total) return E_FAIL;
-    if (!out.append(tmp.p, snap_total)) return E_OUTOFMEMORY;
-    if (!parse_dxbc(out.data(), out.size(), cs)) return E_FAIL;
-    return S_OK;
-}
-
 static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const char *filename,
                                      const SHADER_MACRO *defines, ID3DInclude_ *include, UINT flags,
                                      ID3DBlob_ **shader, ID3DBlob_ **error_messages)
@@ -3189,7 +3163,7 @@ static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Modu
     if (!md) return E_OUTOFMEMORY;
 
     std::vector<dxbc_chunk> cs;
-    HRESULT shr = snap_dxbc(data, size, md->dxbc, cs);
+    HRESULT shr = snapshot_dxbc(data, size, md->dxbc, &cs, E_FAIL);
     if (shr < 0) return shr;
 
     bool has_code = false;
@@ -3244,9 +3218,8 @@ static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const 
     if (!data || size < 32 || !iid || !tt_mem_readable(iid, sizeof(*iid))) return E_INVALIDARG;
     if (!(*iid == IID_ID3D11LibraryReflection_)) return E_NOINTERFACE;
 
-    tt::TryBuf snap;
-    std::vector<dxbc_chunk> cs;
-    HRESULT shr = snap_dxbc(data, size, snap, cs);
+    DxbcBuf snap;
+    HRESULT shr = snapshot_dxbc(data, size, snap, nullptr, E_FAIL);
     if (shr < 0) return shr;
 
     std::string creator;

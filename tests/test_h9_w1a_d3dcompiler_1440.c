@@ -109,13 +109,16 @@ typedef struct {
 
 struct TestInc {
     const TestIncVtbl *lpVtbl;
-    int mode; /* 0=valid, 1=bad_ptr, 2=huge_bytes, 3=nested_win32 */
+    int mode; /* 0=valid, 1=bad_ptr, 2=huge_bytes, 3=nested_win32, 4=deep32 */
     int open_calls;
     int close_calls;
     const void *last_closed;
+    int depth;
 };
 
 static const char inc_valid_text[] = "#define GAIN c0\n";
+static const char inc_deep_next[] = "/* lvl\ncomment */\r\n#include \"n.inc\"\r\n";
+static const char inc_deep_leaf[] = "#define DEEP_REG \\\r\nc0\n";
 
 static HRESULT WINAPI ti_open(TestInc *t, D3D_INCLUDE_TYPE type, LPCSTR name, LPCVOID parent, LPCVOID *data, UINT *bytes)
 {
@@ -133,7 +136,7 @@ static HRESULT WINAPI ti_open(TestInc *t, D3D_INCLUDE_TYPE type, LPCSTR name, LP
         *data = inc_valid_text;
         *bytes = 0x7fffffffu;
         return S_OK;
-    } else {
+    } else if (t->mode == 3) {
         /* Mode 3: exercise guest Win32 call inside tt::AppCall */
         HANDLE ev = CreateEventA(NULL, TRUE, TRUE, NULL);
         if (ev) {
@@ -142,6 +145,17 @@ static HRESULT WINAPI ti_open(TestInc *t, D3D_INCLUDE_TYPE type, LPCSTR name, LP
         }
         *data = inc_valid_text;
         *bytes = (UINT)(sizeof(inc_valid_text) - 1);
+        return S_OK;
+    } else {
+        /* Mode 4: nested depth-32 include chain */
+        t->depth++;
+        if (t->depth < 32) {
+            *data = inc_deep_next;
+            *bytes = (UINT)(sizeof(inc_deep_next) - 1);
+        } else {
+            *data = inc_deep_leaf;
+            *bytes = (UINT)(sizeof(inc_deep_leaf) - 1);
+        }
         return S_OK;
     }
 }
@@ -156,6 +170,28 @@ static HRESULT WINAPI ti_close(TestInc *t, LPCVOID data)
 static const TestIncVtbl g_ti_vtbl = { ti_open, ti_close };
 static const TestIncVtbl g_ti_null_open = { NULL, ti_close };
 static const TestIncVtbl g_ti_null_close = { ti_open, NULL };
+
+typedef struct {
+    assemble_t pAssemble;
+    HRESULT hr;
+    int open_calls;
+    int close_calls;
+    SIZE_T blob_size;
+} deep_stack_arg_t;
+
+static DWORD WINAPI deep_stack_thread(LPVOID p)
+{
+    deep_stack_arg_t *a = (deep_stack_arg_t *)p;
+    static const char root_asm[] = "/* root\ncomment */#include \"n.inc\"\nps_2_0\nmul r0, \\\nv0, \\\r\nDEEP_REG\nmov oC0, r0\n";
+    TestInc inc = { &g_ti_vtbl, 4, 0, 0, NULL, 0 };
+    ID3DBlob *sh = NULL, *err = NULL;
+    a->hr = a->pAssemble(root_asm, sizeof(root_asm) - 1, "deep.psh", NULL, (ID3DInclude *)&inc, 0, &sh, &err);
+    a->open_calls = inc.open_calls;
+    a->close_calls = inc.close_calls;
+    a->blob_size = sh ? SZ(sh) : 0;
+    REL(sh); REL(err);
+    return 0;
+}
 
 static void test_h9g1_compress(compress_t pCompress, decompress_t pDecompress)
 {
@@ -407,10 +443,28 @@ static void test_h9g16_assemble(assemble_t pAssemble)
     REL(sh); REL(err);
 
     /* Valid ID3DInclude with guest Win32 calls inside AppCall (mode 3) -> must succeed cleanly */
-    TestInc inc_win32 = { &g_ti_vtbl, 3, 0, 0, NULL };
+    TestInc inc_win32 = { &g_ti_vtbl, 3, 0, 0, NULL, 0 };
     CHECK(pAssemble(inc_asm, sizeof(inc_asm) - 1, "t.psh", NULL, (ID3DInclude *)&inc_win32, 0, &sh, &err) == S_OK && sh && !err);
     CHECK(inc_win32.open_calls == 1 && inc_win32.close_calls == 1);
     REL(sh); REL(err);
+
+    /* In-place cleaning of block comments, \\\n, \\\r\n, \r, and embedded \0 */
+    static const char clean_asm[] = "/* a\nb */ps_2_0\r\n\0mov \\\noC0, \\\r\n/* mid */v0\r\n";
+    CHECK(pAssemble(clean_asm, sizeof(clean_asm) - 1, "clean.psh", NULL, NULL, 0, &sh, &err) == S_OK && sh && SZ(sh) > 0 && !err);
+    REL(sh); REL(err);
+
+    /* Depth-32 nested #include on a 64 KiB stack thread (verifies no recursive stack blowup) */
+    deep_stack_arg_t dsa;
+    memset(&dsa, 0, sizeof(dsa));
+    dsa.pAssemble = pAssemble;
+    dsa.hr = E_FAIL;
+    HANDLE dth = CreateThread(NULL, 65536, deep_stack_thread, &dsa, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    CHECK(dth != NULL);
+    if (dth) {
+        CHECK(WaitForSingleObject(dth, 5000) == WAIT_OBJECT_0);
+        CloseHandle(dth);
+        CHECK(dsa.hr == S_OK && dsa.open_calls == 32 && dsa.close_calls == 32 && dsa.blob_size > 0);
+    }
 }
 
 int main(void)
