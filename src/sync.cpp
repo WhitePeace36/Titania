@@ -223,7 +223,11 @@ static __attribute__((noinline, cold)) DWORD access_behind(HANDLE h)
 template <uint8_t mask> static __attribute__((noinline, cold)) uint8_t flags_behind(HANDLE h)
 {
     const HandleSlot e = slot_at((uintptr_t)h / 4);
-    return e.obj && __atomic_load_n(e.obj, __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(e.flags, __ATOMIC_RELAXED) & mask) : (uint8_t)0;
+    if (!e.obj) return 0;
+    tt_object *o = __atomic_load_n(e.obj, __ATOMIC_ACQUIRE);
+    if (!o) return 0;
+    uint8_t fl = (uint8_t)(__atomic_load_n(e.flags, __ATOMIC_ACQUIRE) & mask);
+    return __atomic_load_n(e.obj, __ATOMIC_ACQUIRE) == o ? fl : (uint8_t)0;
 }
 void tt_handles_publish(tt_handle_table *t, tt_open_handles *open)
 {
@@ -539,7 +543,6 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS block_close(uintptr_t v, 
     NTSTATUS st = !o || (expect && o != expect) ? (NTSTATUS)0xC0000008 : (*e.flags & 2) && !force_unprotect ? (NTSTATUS)0xC0000235 : 0;
     if (!st) {
         HandleStripe &hs = g_hstripes[s];
-        __atomic_store_n(e.flags, (uint8_t)0, __ATOMIC_RELAXED);
         __atomic_store_n(e.obj, (tt_object *)NULL, __ATOMIC_RELEASE);
         stripe_count_add(hs, -1);
         if (idx < hs.block_fresh) {
@@ -572,7 +575,6 @@ static WINAPI __attribute__((no_stack_protector)) NTSTATUS handle_close_impl(HAN
         hstripe_unlock(s);
         return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
     }
-    __atomic_store_n(&handle_flags[idx], (uint8_t)0, __ATOMIC_RELAXED);
     __atomic_store_n(&handles[idx], (tt_object *)NULL, __ATOMIC_RELEASE);
     HandleStripe &st = g_hstripes[s];
     stripe_count_add(st, -1);
@@ -725,7 +727,10 @@ uint8_t tt_handle_flags(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
     if (v / 4 >= MAX_HANDLES || v < 4) return flags_behind<3>(h);
-    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & 3u) : 0;
+    tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
+    if (!o) return 0;
+    uint8_t fl = (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_ACQUIRE) & 3u);
+    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) == o ? fl : (uint8_t)0;
 }
 void tt_handle_set_internal_flags(HANDLE h, uint8_t mask, uint8_t value)
 {
@@ -742,7 +747,10 @@ uint8_t tt_handle_get_internal_flags(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
     if (v / 4 >= MAX_HANDLES || v < 4) return flags_behind<(uint8_t)~3u>(h);
-    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & ~3u) : 0;
+    tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
+    if (!o) return 0;
+    uint8_t fl = (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_ACQUIRE) & ~3u);
+    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) == o ? fl : (uint8_t)0;
 }
 static WINAPI __attribute__((noinline, cold)) uint8_t handle_get_internal_flags_ms_behind(HANDLE h)
 {
@@ -753,7 +761,10 @@ WINAPI __attribute__((no_stack_protector)) uint8_t tt_handle_get_internal_flags_
     uintptr_t v = (uintptr_t)h;
     if (__builtin_expect(v < 4, 0)) return 0;
     if (__builtin_expect(v / 4 >= MAX_HANDLES, 0)) return handle_get_internal_flags_ms_behind(h);
-    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) ? (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & ~3u) : 0;
+    tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
+    if (!o) return 0;
+    uint8_t fl = (uint8_t)(__atomic_load_n(&handle_flags[v / 4], __ATOMIC_ACQUIRE) & ~3u);
+    return __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) == o ? fl : (uint8_t)0;
 }
 /* SECURITY_ATTRIBUTES { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } */
 bool tt_sa_inherit(const void *sa)
@@ -1668,21 +1679,31 @@ static WINAPI __attribute__((noinline, cold)) BOOL get_handle_info_slow(HANDLE h
 {
     if (!f) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) { *f = 0; return TRUE; }   /* not the tokens, -4 to -6 (q1440.close.plain.*) */
-    tt::Ref o = tt::handle(h, 0);
-    if (!o) {
-        if ((uintptr_t)h - 0x4E00u < 64u && tt_user_object_get_flags(h, f)) return TRUE;
-        tt_set_last_nt_error((NTSTATUS)0xC0000008);
-        return FALSE;
+    uintptr_t v = (uintptr_t)h;
+    if (v >= 4) {
+        const HandleSlot e = slot_at(v / 4);
+        if (e.obj) {
+            uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
+            hstripe_lock(s);
+            tt_object *o = *e.obj;
+            DWORD fl = o ? (*e.flags & 3u) : 0;
+            hstripe_unlock(s);
+            if (o) { *f = fl; return TRUE; }
+        }
     }
-    *f = tt_handle_flags(h);
-    return TRUE;
+    if ((uintptr_t)h - 0x4E00u < 64u && tt_user_object_get_flags(h, f)) return TRUE;
+    tt_set_last_nt_error((NTSTATUS)0xC0000008);
+    return FALSE;
 }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetHandleInformation(HANDLE h, DWORD *f)
 {
     uintptr_t v = (uintptr_t)h;
     if (__builtin_expect(!f || v < 4 || v / 4 >= MAX_HANDLES, 0)) return get_handle_info_slow(h, f);
-    if (__builtin_expect(!__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE), 0)) return get_handle_info_slow(h, f);
-    *f = __atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & 3u;
+    tt_object *o = __atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!o, 0)) return get_handle_info_slow(h, f);
+    DWORD fl = __atomic_load_n(&handle_flags[v / 4], __ATOMIC_ACQUIRE) & 3u;
+    if (__builtin_expect(__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE) != o, 0)) return get_handle_info_slow(h, f);
+    *f = fl;
     return TRUE;
 }
 static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)

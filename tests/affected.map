@@ -13139,3 +13139,11 @@ src/d2d1_target.cpp                  ^test_h10_p4_polish_1440\b
 src/comdlg.cpp                       ^test_h10_p4_polish_1440\b
 src/richedit.cpp                     ^test_h10_p4_polish_1440\b
 tests/test_h10_p4_polish_1440.c      ^test_h10_p4_polish_1440\b
+# test_h11_sibs_a_1440: Hunt-10/11 siblings A (H10K-11-SIB2, H11W-12-SIB, H11S-3-SYNC, H10K-13-SIB, H10G-15-SIB1, H10S-TLB-REC)
+src/ntdll_vm.cpp                     ^test_h11_sibs_a_1440\b
+src/shcore_ext.cpp                   ^test_h11_sibs_a_1440\b
+src/sync.cpp                         ^test_h11_sibs_a_1440\b
+src/kernel32_p3_ext.cpp              ^test_h11_sibs_a_1440\b
+src/ole32_propset.cpp                ^test_h11_sibs_a_1440\b
+src/oleaut32_ext.cpp                 ^test_h11_sibs_a_1440\b
+tests/test_h11_sibs_a_1440.c         ^test_h11_sibs_a_1440\b

@@ -2133,7 +2133,7 @@ static DWORD nt_timeout_to_ms(int64_t to)
     if (to == 0) return 0;
     uint64_t mag = (to < 0) ? (uint64_t)(-(to + 1)) + 1ull : (uint64_t)to;
     uint64_t ms = mag / 10000ull;
-    return (ms >= 0xFFFFFFFFull) ? 0xFFFFFFFFu : (DWORD)ms;
+    return (ms >= 0xFFFFFFFFull) ? 0xFFFFFFFEu : (DWORD)ms;
 }
 
 static bool mailslot_extract_key(const std::string &raw, bool allow_nt, std::string &out)

@@ -646,13 +646,15 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (o->u.mapping.prot & SEC_IMAGE) {   /* an image view away from its preferred base (or offset > 0): STATUS_IMAGE_NOT_AT_BASE */
         if (offset > 0) return ST_IMAGE_NOT_AT_BASE;
         const uint8_t *b = (const uint8_t *)p;
-        if (mapped_sz >= 0x40) {
-            uint32_t pe = 0; memcpy(&pe, b + 0x3C, 4);
-            if (mapped_sz >= 56 && pe <= mapped_sz - 56) {
-                uint16_t magic = 0; memcpy(&magic, b + pe + 24, 2);
+        uint32_t pe = 0;
+        if (mapped_sz >= 0x40 && tt_peek_u32(b + 0x3C, &pe) && pe <= mapped_sz - 56) {
+            uint16_t magic = 0;
+            if (tt_peek_u16(b + pe + 24, &magic)) {
                 uint64_t ib = 0;
-                if (magic == 0x20B) memcpy(&ib, b + pe + 24 + 24, 8); else { uint32_t v; memcpy(&v, b + pe + 24 + 28, 4); ib = v; }
-                if (ib != (uint64_t)(uintptr_t)p) return ST_IMAGE_NOT_AT_BASE;
+                bool got_ib = false;
+                if (magic == 0x20B) { int64_t v = 0; got_ib = tt_peek_i64(b + pe + 24 + 24, &v); ib = (uint64_t)v; }
+                else { uint32_t v = 0; got_ib = tt_peek_u32(b + pe + 24 + 28, &v); ib = v; }
+                if (got_ib && ib != (uint64_t)(uintptr_t)p) return ST_IMAGE_NOT_AT_BASE;
             }
         }
     }

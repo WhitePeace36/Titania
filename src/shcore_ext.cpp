@@ -16,6 +16,7 @@
 #include "util/stdcall_takes.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/com_box.h"
 #include "util/call_refs.h"
 #include "util/stream_copy.h"
 #include "util/unwind_lock.h"
@@ -1663,13 +1664,14 @@ static WINAPI DWORD sh_thread_with_handle_entry(void *param)
         DWORD co_flags = (flags & CTF_COINIT_MTA_) ? 0u /* COINIT_MULTITHREADED */ : 2u /* COINIT_APARTMENTTHREADED */;
         if (OLE(CoInitializeEx, HRESULT, void *, DWORD)(nullptr, co_flags) >= 0) co_init = true;
     }
-    if (sync) sync(data);
+    if (sync) { tt::AppCall app; sync(data); }
     if (ready) K32(SetEvent, BOOL, HANDLE)(ready);
-    DWORD ret = proc ? proc(data) : 0;
+    DWORD ret = 0;
+    if (proc) { tt::AppCall app; ret = proc(data); }
     if (ole_init) OLE(OleUninitialize, void, void)();
     else if (co_init) OLE(CoUninitialize, void, void)();
-    if (tref) tref->Release();
-    if (pref) pref->Release();
+    tt::com_release_safe(tref);
+    tt::com_release_safe(pref);
     return ret;
 }
 
@@ -2167,8 +2169,8 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
         ready = K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr);
         if (!ready) {
             if (!(flags & CTF_INSIST_)) return FALSE;
-            sync(data);
-            proc(data);
+            { tt::AppCall app; sync(data); }
+            { tt::AppCall app; proc(data); }
             return TRUE;
         }
     }
@@ -2188,15 +2190,16 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
     if (!h) {
         delete args;
         if (ready) K32(CloseHandle, BOOL, HANDLE)(ready);
-        if (tref) tref->Release();
-        if (pref) pref->Release();
+        tt::com_release_safe(tref);
+        tt::com_release_safe(pref);
         if (!(flags & CTF_INSIST_)) return FALSE;
-        if (sync) sync(data);
-        proc(data);
+        if (sync) { tt::AppCall app; sync(data); }
+        { tt::AppCall app; proc(data); }
         return TRUE;
     }
     if (ready) {
-        K32(WaitForSingleObject, DWORD, HANDLE, DWORD)(ready, 0xFFFFFFFFu);
+        HANDLE hs[2] = { ready, h };
+        K32(WaitForMultipleObjects, DWORD, DWORD, const HANDLE *, BOOL, DWORD)(2, hs, FALSE, 0xFFFFFFFFu);
         K32(CloseHandle, BOOL, HANDLE)(ready);
     }
     if (pHandle) *pHandle = h;

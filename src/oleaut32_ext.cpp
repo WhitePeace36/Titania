@@ -4860,14 +4860,24 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
     HRESULT WINAPI SaveAllChanges() override
     {
         std::vector<CreateTypeInfo2Impl *> snap;
+        struct SnapGuard {
+            std::vector<CreateTypeInfo2Impl *> &s;
+            ~SnapGuard() { for (auto *t : s) t->Release(); }
+        } snap_guard{ snap };
         {
             tt::ScopedLock lib_lk(lock);
             snap = types;
             for (auto *t : snap) t->pin_ref();
         }
+        for (auto *t : snap) t->ensure_layout();
+        /* Precompute {cbSizeInstance, cbAlignment} off-lock with a real view so nested VT_USERDEFINED records/unions/aliases resolve cleanly */
+        std::map<CreateTypeInfo2Impl *, std::pair<ULONG, WORD>> pre_layout;
         for (auto *t : snap) {
-            t->ensure_layout();
-            t->Release();
+            TYPEATTR *ta = nullptr;
+            if (t->ti_view.GetTypeAttr(&ta) >= 0 && ta) {
+                pre_layout.emplace(t, std::make_pair(ta->cbSizeInstance, ta->cbAlignment));
+                t->ti_view.ReleaseTypeAttr(ta);
+            }
         }
         std::basic_string<WCHAR> path_copy;
         std::vector<uint8_t> out;
@@ -5094,36 +5104,43 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             }
 
             uint8_t *ti = seg_ti.data() + i * 0x64;
-            ULONG inst_size = (t->tkind == 3 || t->tkind == 4 || t->tkind == 5) ? ((syskind == 3 /* SYS_WIN64 */) ? 8u : 4u) : 0u;
+            ULONG inst_size = 0;
             WORD ti_align = t->align;
-            if (t->tkind == 1 /* TKIND_RECORD */ || t->tkind == 7 /* TKIND_UNION */) {
-                ULONG off = 0;
-                WORD max_al = 1;
-                for (const auto &v : t->vars) {
-                    ULONG fsz = 0; WORD fal = 1;
-                    ctl_td_layout(nullptr, syskind, v.td, &fsz, &fal);
-                    if (fal < 1) fal = 1;
-                    if (ti_align > 0 && fal > ti_align) fal = ti_align;
-                    if (t->tkind == 7) { if (fsz > off) off = fsz; }
-                    else { off = (off + fal - 1u) & ~(ULONG)(fal - 1u); off += fsz; }
-                    if (fal > max_al) max_al = fal;
-                }
-                if (off > 0) off = (off + max_al - 1u) & ~(ULONG)(max_al - 1u);
-                inst_size = off;
-            } else if (t->tkind == 6 /* TKIND_ALIAS */) {
-                if (t->alias_td.vt == VT_USERDEFINED) {
-                    /* Resolve local hreftype from locked snapshot */
-                    HREFTYPE href = t->alias_td.hreftype;
-                    if ((href & 1u) == 0 && ((href & ~3u) % 0x64u) == 0) {
-                        size_t ref_i = (href & ~3u) / 0x64u;
-                        if (ref_i < type_meta.size()) {
-                            int rkind = type_meta[ref_i].first;
-                            inst_size = (rkind == 3 || rkind == 4 || rkind == 5) ? ((syskind == 3) ? 8u : 4u) : 0u;
-                            ti_align = type_meta[ref_i].second;
-                        }
+            auto pit = pre_layout.find(t);
+            if (pit != pre_layout.end()) {
+                inst_size = pit->second.first;
+                ti_align = pit->second.second;
+            } else {
+                inst_size = (t->tkind == 3 || t->tkind == 4 || t->tkind == 5) ? ((syskind == 3 /* SYS_WIN64 */) ? 8u : 4u) : 0u;
+                if (t->tkind == 1 /* TKIND_RECORD */ || t->tkind == 7 /* TKIND_UNION */) {
+                    ULONG off = 0;
+                    WORD max_al = 1;
+                    for (const auto &v : t->vars) {
+                        ULONG fsz = 0; WORD fal = 1;
+                        ctl_td_layout(nullptr, syskind, v.td, &fsz, &fal);
+                        if (fal < 1) fal = 1;
+                        if (ti_align > 0 && fal > ti_align) fal = ti_align;
+                        if (t->tkind == 7) { if (fsz > off) off = fsz; }
+                        else { off = (off + fal - 1u) & ~(ULONG)(fal - 1u); off += fsz; }
+                        if (fal > max_al) max_al = fal;
                     }
-                } else {
-                    ctl_td_layout(nullptr, syskind, t->alias_td, &inst_size, &ti_align);
+                    if (off > 0) off = (off + max_al - 1u) & ~(ULONG)(max_al - 1u);
+                    inst_size = off;
+                } else if (t->tkind == 6 /* TKIND_ALIAS */) {
+                    if (t->alias_td.vt == VT_USERDEFINED) {
+                        /* Resolve local hreftype from locked snapshot */
+                        HREFTYPE href = t->alias_td.hreftype;
+                        if ((href & 1u) == 0 && ((href & ~3u) % 0x64u) == 0) {
+                            size_t ref_i = (href & ~3u) / 0x64u;
+                            if (ref_i < type_meta.size()) {
+                                int rkind = type_meta[ref_i].first;
+                                inst_size = (rkind == 3 || rkind == 4 || rkind == 5) ? ((syskind == 3) ? 8u : 4u) : 0u;
+                                ti_align = type_meta[ref_i].second;
+                            }
+                        }
+                    } else {
+                        ctl_td_layout(nullptr, syskind, t->alias_td, &inst_size, &ti_align);
+                    }
                 }
             }
             /* Dual interfaces are stored as TKIND_DISPATCH in MSFT (with their interface vtable size) */
