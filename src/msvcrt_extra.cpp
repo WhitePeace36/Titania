@@ -290,22 +290,23 @@ static int search_env(const WCHAR *file, const WCHAR *var, WCHAR *buf, size_t n,
 }
 static CDECL int tt__wsearchenv_s(const WCHAR *file, const WCHAR *var, WCHAR *buf, size_t n) { return search_env(file, var, buf, n); }
 static CDECL void tt__wsearchenv(const WCHAR *file, const WCHAR *var, WCHAR *buf) { search_env(file, var, buf, 260); }
-template <crt_dll D> static CDECL int tt__searchenv_s(const char *file, const char *var, char *buf, size_t n)
+template <crt_dll D, bool U = (D != CRT_MSVCRT)> static CDECL int tt__searchenv_s(const char *file, const char *var, char *buf, size_t n)
 {
     if (!file || !buf || !n) { if (D != CRT_SHARED && buf && n) buf[0] = 0; return crt_refuse<D>(EINVAL_); }
     if (!*file && D != CRT_SHARED) { buf[0] = 0; return fail(2 /* ENOENT */); }   /* (sweep368 *._searchenv_s(empty,...)) */
-    WCHAR *wf = crt_ctype_cp(nullptr) == 65001 ? tt_u2w(file, -1) : tt_acp2w(file, -1), *wv = var ? (crt_ctype_cp(nullptr) == 65001 ? tt_u2w(var, -1) : tt_acp2w(var, -1)) : nullptr, wb[260];
+    const bool u8cp = crt_ctype_cp(nullptr, U) == 65001;
+    WCHAR *wf = u8cp ? tt_u2w(file, -1) : tt_acp2w(file, -1), *wv = var ? (u8cp ? tt_u2w(var, -1) : tt_acp2w(var, -1)) : nullptr, wb[260];
     int r = search_env(wf, wv, wb, 260, false);
     free(wf); free(wv);
     buf[0] = 0;
     if (D == CRT_UCRT && r && !var) tt_crt_end();            /* a program with a handler ends too (sweep368 handler.ucrtbase._searchenv_s(cmd.exe,NULL,b,300)) */
     if (r) return r;
-    std::string s; { char *a = crt_ctype_cp(nullptr) == 65001 ? tt_w2u(wb, -1) : tt_w2acp(wb, -1); s = a ? a : ""; free(a); }
+    std::string s; { char *a = u8cp ? tt_w2u(wb, -1) : tt_w2acp(wb, -1); s = a ? a : ""; free(a); }
     if (s.size() + 1 > n) return fail(ERANGE_);
     memcpy(buf, s.c_str(), s.size() + 1);
     return 0;
 }
-static CDECL void tt__searchenv(const char *file, const char *var, char *buf) { tt__searchenv_s<CRT_SHARED>(file, var, buf, 260); }
+template <bool U = false> static CDECL void tt__searchenv(const char *file, const char *var, char *buf) { tt__searchenv_s<CRT_SHARED, U>(file, var, buf, 260); }
 
 /* ---- temporary names, as the Windows CRTs form them ----
  * tmpnam: msvcrt.dll "\s<pid>." then "\s<pid>.1" ... (base 32, names in the current drive's root, TMP_MAX
@@ -379,12 +380,19 @@ static bool tmpnam_next(int kind, std::string &out)
         if (name_free(out)) return true;
     }
 }
-template <class C> static void put_name(C *d, const std::string &n)
+template <class C> static void put_name(C *d, const std::string &n, bool ucrt = false)
 {
-    if constexpr (sizeof(C) == 1) { tt::UA a(n.c_str()); memcpy(d, a.c_str(), strlen(a) + 1); }   /* the ANSI code page */
+    if constexpr (sizeof(C) == 1) {
+        if (crt_ctype_cp(nullptr, ucrt) == 65001) { memcpy(d, n.c_str(), n.size() + 1); return; }
+        tt::UA a(n.c_str()); memcpy(d, a.c_str(), strlen(a) + 1);   /* the ANSI code page */
+    }
     else { int w = tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0); tt_utf8_to_utf16(n.c_str(), -1, (WCHAR *)d, w); }
 }
-template <class C> static size_t name_len(const std::string &n) { return sizeof(C) == 1 ? strlen(tt::UA(n.c_str())) : (size_t)tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0) - 1; }
+template <class C> static size_t name_len(const std::string &n, bool ucrt = false)
+{
+    if constexpr (sizeof(C) == 1) return crt_ctype_cp(nullptr, ucrt) == 65001 ? n.size() : strlen(tt::UA(n.c_str()));
+    return (size_t)tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0) - 1;
+}
 struct extra_crt_tls { char tn_a[2][262]; WCHAR tn_w[2][262]; WCHAR werr[128]; WCHAR pwerr[256]; };
 static pthread_key_t extra_crt_key;
 static pthread_once_t extra_crt_key_once = PTHREAD_ONCE_INIT;
@@ -409,9 +417,9 @@ template <class C> static C *tmpnam_impl(C *buf, int kind)
         if (!t) return nullptr;
         if constexpr (sizeof(C) == 1) d = (C *)t->tn_a[kind >= TN_UCRT];
         else d = (C *)t->tn_w[kind >= TN_UCRT];
-        if (name_len<C>(n) >= 262) return nullptr;
+        if (name_len<C>(n, kind >= TN_UCRT) >= 262) return nullptr;
     }
-    put_name(d, n);
+    put_name(d, n, kind >= TN_UCRT);
     return d;
 }
 template <class C> static int tmpnam_s_impl(C *buf, size_t size, int kind)
@@ -419,8 +427,8 @@ template <class C> static int tmpnam_s_impl(C *buf, size_t size, int kind)
     if (!buf || !size) return invalid(EINVAL_);
     std::string n;
     if (!tmpnam_next(kind | (sizeof(C) == 1 ? 0 : TN_WIDE), n)) { buf[0] = 0; return fail(EEXIST_); }
-    if (name_len<C>(n) + 1 > size) { buf[0] = 0; return invalid(ERANGE_); }
-    put_name(buf, n);
+    if (name_len<C>(n, kind >= TN_UCRT) + 1 > size) { buf[0] = 0; return invalid(ERANGE_); }
+    put_name(buf, n, kind >= TN_UCRT);
     return 0;
 }
 static CDECL char *tt_tmpnam(char *b) { return tmpnam_impl(b, TN_MS); }
@@ -452,18 +460,20 @@ static bool tempnam_u8(const char *dir, const char *prefix, std::string &out, bo
     }
     return false;
 }
-static CDECL char *tt__tempnam(const char *dir, const char *prefix)
+template <bool U = false> static CDECL char *tt__tempnam(const char *dir, const char *prefix)
 {
     int saved = errno;
+    const bool u8cp = crt_ctype_cp(nullptr, U) == 65001;
     std::string n;
-    tt::AU d(dir), p(prefix);   /* the ANSI code page */
-    if (!tempnam_u8(d, p, n, false)) return nullptr;
+    tt::AU d(u8cp ? nullptr : dir), p(u8cp ? nullptr : prefix);   /* the ANSI code page */
+    if (!tempnam_u8(u8cp ? dir : (const char *)d, u8cp ? prefix : (const char *)p, n, false)) return nullptr;
     errno = saved;
-    tt::UA a(n.c_str());
-    size_t l = strlen(a);
+    tt::UA a(u8cp ? nullptr : n.c_str());
+    const char *out = u8cp ? n.c_str() : a.c_str();
+    size_t l = strlen(out);
     CRT(malloc, void *(CDECL *)(size_t));
     char *r = (char *)malloc_(l + 1);
-    if (r) memcpy(r, a.c_str(), l + 1);
+    if (r) memcpy(r, out, l + 1);
     return r;
 }
 static CDECL WCHAR *tt__wtempnam(const WCHAR *dir, const WCHAR *prefix)
@@ -477,11 +487,11 @@ static CDECL WCHAR *tt__wtempnam(const WCHAR *dir, const WCHAR *prefix)
     return r;
 }
 
-template <class C> static bool templ_free(const C *t)
+template <bool U = false, class C> static bool templ_free(const C *t)
 {
     const int saved = errno;   /* the program's stays (sweep420 o.*mktemp*, old.msvcrt.*mktemp*) */
     bool r;
-    if constexpr (sizeof(C) == 1) r = name_free(crt_ctype_cp(nullptr) == 65001 ? (const char *)t : tt::AU((const char *)t).c_str());
+    if constexpr (sizeof(C) == 1) r = name_free(crt_ctype_cp(nullptr, U) == 65001 ? (const char *)t : tt::AU((const char *)t).c_str());
     else r = name_free(u8((const WCHAR *)t));
     errno = saved;
     return r;
@@ -503,7 +513,7 @@ template <crt_dll D, class C> static C *mktemp_msvcrt(C *t)
     p--;
     for (C letter = 'a'; letter <= 'z'; letter++) {
         *p = letter;
-        if (templ_free(t)) return t;
+        if (templ_free<D != CRT_MSVCRT>(t)) return t;
     }
     fail(EEXIST_);
     return nullptr;
@@ -524,7 +534,7 @@ template <crt_dll D, class C> static int mktemp_s_impl(C *t, size_t size)
     p--;
     for (C letter = 'a'; letter <= 'z'; letter++) {
         *p = letter;
-        if (templ_free(t)) return 0;
+        if (templ_free<D != CRT_MSVCRT>(t)) return 0;
     }
     t[0] = 0;
     return fail(EEXIST_);
@@ -1026,8 +1036,8 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_fstat32), TT_X(_fstat), TT_X(_utime64), TT_X(_utime32), TT_X(_wutime32), TT_X(_futime64), TT_X(_futime32),
     { "_utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "_wutime", TT_64 ? (void *)tt__wutime64 : (void *)tt__wutime32 },
     { "_futime", TT_64 ? (void *)tt__futime64 : (void *)tt__futime32 },
-    TT_X(_wutime64), TT_X(_wsplitpath), TT_MSVCRT(_wsplitpath_s), TT_MSVCRT(_splitpath), TT_MSVCRT(_splitpath_s), TT_MSVCRT(_makepath_s), TT_MSVCRT(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_MSVCRT(_searchenv_s),
-    TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_get_heap_handle), TT_X(_tempnam), TT_X(_wtempnam),
+    TT_X(_wutime64), TT_X(_wsplitpath), TT_MSVCRT(_wsplitpath_s), TT_MSVCRT(_splitpath), TT_MSVCRT(_splitpath_s), TT_MSVCRT(_makepath_s), TT_MSVCRT(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), { "_searchenv", (void *)tt__searchenv<false> }, TT_MSVCRT(_searchenv_s),
+    TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_get_heap_handle), { "_tempnam", (void *)tt__tempnam<false> }, TT_X(_wtempnam),
     TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_wtmpnam), TT_X(_wtmpnam_s), TT_MSVCRT(_mktemp), TT_X(_wmktemp), TT_MSVCRT(_mktemp_s),
     TT_MSVCRT(_wmktemp_s), { "_ftime64", (void *)ftime_v<CRT_MSVCRT, timeb64_, true> }, { "_ftime64_s", (void *)ftime_s<CRT_MSVCRT, timeb64_, true> },
     { "_ftime32", (void *)ftime_v<CRT_SHARED, timeb32_, true> }, { "_ftime32_s", (void *)ftime_s<CRT_SHARED, timeb32_, true> },
@@ -1063,6 +1073,7 @@ TT_EXPORTS("ucrtbase", ucrt_stat,
     { "_stat64", (void *)ucrt__stat64 }, { "_wstat64", (void *)ucrt__wstat64 },
     { "tmpnam", (void *)ucrt_tmpnam }, { "_wtmpnam", (void *)ucrt__wtmpnam }, { "tmpnam_s", (void *)ucrt_tmpnam_s },
     { "_wtmpnam_s", (void *)ucrt__wtmpnam_s }, { "_mktemp", (void *)ucrt__mktemp<CRT_UCRT> }, { "_wmktemp", (void *)ucrt__wmktemp },
+    { "_searchenv", (void *)tt__searchenv<true> }, { "_tempnam", (void *)tt__tempnam<true> },
     { "_wcserror", (void *)ucrt__wcserror }, { "__wcserror", (void *)ucrt___wcserror },
     { "_get_heap_handle", (void *)ucrt__get_heap_handle },
     TT_X(_GetImageBase), TT_X(_SetImageBase), TT_X(_GetThrowImageBase), TT_X(_SetThrowImageBase),

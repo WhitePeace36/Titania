@@ -19,6 +19,7 @@
 #include "iocp_post.h"
 #include "util/known_wait.h"
 #include "util/apc_hold.h"
+#include "util/apc_due.h"
 #include <unordered_map>
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 extern "C" { int tt_vm_program_prot(const void *addr); } /* kernel32_vm.cpp */
@@ -3896,7 +3897,7 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
             tp = &ts;
         }
         if (me) __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
-        if (me && __atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(&p, 1, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
+        if (me && tt_apc_due(me)) { timespec z = {}; r = ppoll(&p, 1, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
         else { tt_known_wait known; r = ppoll(&p, 1, tp, open); }
         int e = errno;
         if (me) __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
@@ -3906,7 +3907,7 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
         else if (r < 0 && e == EINTR && sio.cancelled()) { errno = ECANCELED; return false; }
         else if (r == 0) { errno = ETIMEDOUT; return false; }
         else if (e != EINTR) { errno = e; return false; }
-        else if (me && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
+        else if (me && tt_apc_due(me)) run_user_apcs();
         if (timeout_ns == 0 || (timeout_ns > 0 && mono_ns() >= end)) { errno = ETIMEDOUT; return false; }
     }
 }

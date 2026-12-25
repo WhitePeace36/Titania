@@ -944,7 +944,9 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                 }
             }
             if (tt::Ref po = tt::handle(h, TT_OBJ_FILE)) {
-                DWORD eff = tt_file_access(access) | (access & 0x01000000u);
+                DWORD eff = (!pdir && (access & 0x02000000u /* MAXIMUM_ALLOWED */))
+                    ? (po->u.file.access | (access & 0x01000000u))
+                    : (tt_file_access(access) | (access & 0x01000000u));
                 po->u.file.access = eff;
                 tt_handle_set_access(h, eff | 0x00800000u);
                 if (opts & 0x10u /* FILE_SYNCHRONOUS_IO_ALERT */) {

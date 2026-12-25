@@ -195,8 +195,7 @@ struct tp_pool {
     int refs = 1;                /* atomic refcount: handle + bound objects + workers */
     DWORD max = 512, min = 0;    /* Windows' defaults for a new pool */
     int64_t grown_ns = 0;        /* when the injector last added a worker */
-    bool closed = false, is_default = false;
-    bool kept = false;   /* closed with simple callbacks queued, which hold no reference: the program's is given back by a worker once they have run */
+    bool closed = false, is_default = false;   /* CloseThreadpool: idle workers leave, queued simple callbacks are dropped */
     SIZE_T stack_reserve = 0, stack_commit = 0;   /* SetThreadpoolStackInformation; from the program image at first */
 };
 
@@ -622,9 +621,7 @@ DWORD WINAPI worker_main(void *arg)
             if (!woken && p->jobs.empty() && (DWORD)p->workers > keep) leave = true;
         }
         if (leave) {
-            const int refs = p->kept && p->jobs.empty() ? 2 : 1;
-            if (refs == 2) p->kept = false;
-            p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p, refs);
+            p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p);
             if (self != &local) delete self;
             return 0;
         }
@@ -722,7 +719,7 @@ bool inject_round(void)
             unlock_and_wake(p, wk, nwk);
             continue;
         }
-        if (p->jobs.empty() || (DWORD)p->workers >= p->max) {   /* (a closed one with jobs is alive: their objects, or kept) */
+        if (p->jobs.empty() || (DWORD)p->workers >= p->max) {   /* (a closed one with jobs is alive through their objects) */
             pthread_mutex_unlock(&p->lock);
             continue;
         }
@@ -773,13 +770,14 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
     if (!counted) __atomic_fetch_add(&o->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
     pthread_mutex_lock(&p->lock);
-    /* a fire counted before a cancel (review 235 L3): dropped here, as a worker would (may free o). Under the lock: after
-     * owner_drop or timer_arm and the jobs' removal nothing of o is queued any more */
-    if (counted && ((__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) || (o->kind == 'T' && !__atomic_load_n(&o->due, __ATOMIC_ACQUIRE)))) {
+    /* a fire counted before a cancel (review 235 L3), or a simple callback on an already-closed pool (WNN-2): dropped here */
+    if ((p->closed && (o->kind == 'S' || o->kind == 'P')) ||
+        (counted && ((__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) || (o->kind == 'T' && !__atomic_load_n(&o->due, __ATOMIC_ACQUIRE))))) {
         pthread_mutex_unlock(&p->lock);
         HMODULE last = race_of_job(o, arg);
         if (last) last = race_give(last);
         if (o->free_arg) o->free_arg(arg);
+        else if (o->kind == 'S') free(arg);
         owner_done(o, DONE_QUEUED);
         if (last) race_free(last);
         return;
@@ -1605,7 +1603,8 @@ namespace {
 __attribute__((noinline)) void raise_status(NTSTATUS st)
 {
     typedef void (WINAPI *raise_st_t)(NTSTATUS);
-    static void *slot_;
+    static void *slot_, *hslot_;
+    if (void *hfn = tt_ntdll_hooked(&hslot_, "RtlRaiseStatus")) { ((raise_st_t)hfn)(st); return; }
     if (auto fn = (raise_st_t)tt_cached_builtin(&slot_, "ntdll", "RtlRaiseStatus")) fn(st);
 }
 } // namespace
@@ -2336,18 +2335,40 @@ static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
     tp_reg(p, TP_KIND_POOL);
     return p;
 }
-/* the pool goes once its pool objects are closed and its workers have finished the queued callbacks */
+/* the pool goes once its pool objects are closed and its running workers finish; queued simple callbacks are dropped (Win11 26100 RUN30 KY.8) */
 static WINAPI void tt_CloseThreadpool(tp_pool *p)
 {
     if (!tp_valid(p, TP_KIND_POOL) || p->is_default) return;
+    std::vector<void *> dropped_args;
+    std::vector<std::pair<item_owner *, void *>> dropped_owned;
     pthread_mutex_lock(&p->lock);
     if (p->closed) { pthread_mutex_unlock(&p->lock); return; }
     p->closed = true;
-    for (const job &j : p->jobs) if (j.owner == &simple_owner) { p->kept = true; break; }
-    const bool kept = p->kept;
+    for (auto it = p->jobs.begin(); it != p->jobs.end();) {
+        if (it->owner == &simple_owner) {
+            dropped_args.push_back(it->arg);
+            it = p->jobs.erase(it);
+        } else if (it->owner->kind == 'P') {
+            dropped_owned.push_back({ it->owner, it->arg });
+            it = p->jobs.erase(it);
+        } else {
+            ++it;
+        }
+    }
     wake_all_idle_locked(p);
     pthread_mutex_unlock(&p->lock);
-    if (!kept) pool_unref(p);
+    if (!dropped_args.empty()) {
+        for (void *a : dropped_args) free(a);
+        __atomic_sub_fetch(&simple_owner.state, ST_Q_ONE * (uint64_t)dropped_args.size(), __ATOMIC_SEQ_CST);
+    }
+    for (auto &[o, a] : dropped_owned) {
+        HMODULE held = race_of_job(o, a);
+        if (held) held = race_give(held);
+        if (o->free_arg) o->free_arg(a);
+        owner_done(o, DONE_QUEUED);
+        if (held) race_free(held);
+    }
+    pool_unref(p);
 }
 /* as Windows: a maximum of 0 is 1; the minimum follows a lower maximum (busy workers above it leave when done) */
 static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)

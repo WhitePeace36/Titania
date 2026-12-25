@@ -132,13 +132,13 @@ static CDECL int tt__ismbbkana(unsigned c) { return mb_cp == 932 && (ctype(c) & 
 static CDECL int tt__ismbbkana_l(unsigned c, void *) { return tt__ismbbkana(c); }
 /* isleadbyte follows the locale's LC_CTYPE code page (DBCS lead byte -> _LEADBYTE = 0x8000);
  * accept signed char values (-128..255) except EOF (-1), matching Windows UCRT/Wine */
-static CDECL int tt__isleadbyte_l(int c, void *loc)
+template <bool U = false> static CDECL int tt__isleadbyte_l(int c, void *loc)
 {
     if (c == -1 || c < -128 || c > 255) return 0;
-    unsigned cp = crt_ctype_cp(loc);
+    unsigned cp = crt_ctype_cp(loc, U);
     return tt_crt_cp_lead(cp, (unsigned char)c) ? 0x8000 : 0;
 }
-static CDECL int tt_isleadbyte(int c) { return tt__isleadbyte_l(c, nullptr); }
+template <bool U = false> static CDECL int tt_isleadbyte(int c) { return tt__isleadbyte_l<U>(c, nullptr); }
 /* _ismbslead/_ismbstrail: is *cur a lead (trail) byte, scanning from str */
 static CDECL int tt__ismbslead(const unsigned char *str, const unsigned char *cur)
 {
@@ -891,7 +891,7 @@ static CDECL unsigned tt__mbctombb_l(unsigned c, void *) { return tt__mbctombb(c
 TT_EXPORTS("msvcrt", crt_mbcs,
     { "_mbctype", (void *)tt_crt_mbctype }, { "_mbcasemap", (void *)tt_crt_mbcasemap }, TT_X(__p__mbctype), TT_X(__p__mbcasemap),
     TT_X(_setmbcp), TT_X(_getmbcp), TT_X(_ismbblead), TT_X(_ismbbtrail), TT_X(_ismbblead_l), TT_X(_ismbbtrail_l), TT_X(_ismbbkana),
-    TT_X(_ismbbkana_l), TT_X(isleadbyte), TT_X(_isleadbyte_l), TT_X(_ismbslead), TT_X(_ismbstrail), TT_X(_ismbslead_l), TT_X(_ismbstrail_l),
+    TT_X(_ismbbkana_l), { "isleadbyte", (void *)tt_isleadbyte<false> }, { "_isleadbyte_l", (void *)tt__isleadbyte_l<false> }, TT_X(_ismbslead), TT_X(_ismbstrail), TT_X(_ismbslead_l), TT_X(_ismbstrail_l),
     TT_X(_mbbtype), TT_X(_mbbtype_l), TT_X(_mbsbtype), TT_X(_mbsbtype_l), TT_X(_mbctolower), TT_X(_mbctoupper), TT_X(_mbctolower_l),
     TT_X(_mbctoupper_l), TT_X(_mbsinc), TT_X(_mbsinc_l), TT_X(_mbsninc), TT_X(_mbsninc_l), TT_X(_mbsdec), TT_X(_mbsdec_l), TT_X(_mbsnextc),
     TT_X(_mbsnextc_l), TT_X(_mbclen), TT_X(_mbclen_l), TT_X(_mbccpy), TT_X(_mbccpy_l), TT_X(_mbccpy_s), TT_X(_mbccpy_s_l), TT_X(_mbslen),
@@ -916,7 +916,7 @@ TT_EXPORTS("msvcrt", crt_mbcs,
     TT_X(_mbctombb_l))
 
 /* ends a program without a handler where Windows was recorded doing so */
-TT_EXPORTS("ucrtbase", ucrt_mbcs_end, TT_UCRT(_mbscmp), TT_UCRT(_mbsicmp), TT_UCRT(_mbscoll),
+TT_EXPORTS("ucrtbase", ucrt_mbcs_end, { "isleadbyte", (void *)tt_isleadbyte<true> }, { "_isleadbyte_l", (void *)tt__isleadbyte_l<true> }, TT_UCRT(_mbscmp), TT_UCRT(_mbsicmp), TT_UCRT(_mbscoll),
     TT_UCRT(_mbscpy_s), TT_UCRT(_mbscat_s), TT_UCRT(_mbsncpy_s), TT_UCRT(_mbsnbcpy_s), TT_UCRT(_mbsnbcat_s), TT_UCRT(_mbslwr_s), TT_UCRT(_mbsupr_s),
     TT_O(_mbscmp), TT_O(_mbsicmp), TT_O(_mbscoll), TT_O(_mbscpy_s), TT_O(_mbscat_s), TT_O(_mbsncpy_s), TT_O(_mbsnbcpy_s), TT_O(_mbsnbcat_s),
     TT_O(_mbslwr_s), TT_O(_mbsupr_s))

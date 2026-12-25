@@ -12198,3 +12198,14 @@ src/mfsession.cpp                    ^test_media_xinput_1440\b
 src/mfwriter.cpp                     ^test_media_xinput_1440\b
 src/wmvcore.cpp                      ^test_media_xinput_1440\b
 tests/test_media_xinput_1440.c       ^test_media_xinput_1440\b
+# test_crt_tp_pipe_1440: CRTR-1b, WNN-2, SAV-2b, PAN-1, PAN-2, PAN-3
+src/msvcrt_file.cpp                  ^test_crt_tp_pipe_1440\b
+src/msvcrt_io.cpp                    ^test_crt_tp_pipe_1440\b
+src/msvcrt_extra.cpp                 ^test_crt_tp_pipe_1440\b
+src/msvcrt_mbcs.cpp                  ^test_crt_tp_pipe_1440\b
+src/threadpool.cpp                   ^test_crt_tp_pipe_1440\b
+src/pipe.cpp                         ^test_crt_tp_pipe_1440\b
+src/ws2_32.cpp                       ^test_crt_tp_pipe_1440\b
+src/iocp.cpp                         ^test_crt_tp_pipe_1440\b
+src/ntdll.cpp                        ^test_crt_tp_pipe_1440\b
+tests/test_crt_tp_pipe_1440.c        ^test_crt_tp_pipe_1440\b

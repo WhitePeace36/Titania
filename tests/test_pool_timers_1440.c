@@ -467,7 +467,7 @@ static void test_limit(int waits)
     else {
         int threads, clocks = named("tt-kuser", &threads);
         CHECK(threads > n / 2 && clocks == 1, "%d of %d threads have the name of the one that keeps the clocks: a worker, too (PLU-4)", clocks, threads);
-        /* PLU-3: closed pools, still at the limit: a work object, and a simple callback, which nothing but the queue knows */
+        /* PLU-3 / WNN-2: closed pools, still at the limit: a work object still runs; a queued simple callback is dropped (Win11 26100 run30/p80_sweep477 KY.8) */
         PTP_POOL p[2]; TP_CALLBACK_ENVIRON env[2];
         for (int i = 0; i < 2; i++) p[i] = one_thread_later(&env[i]);
         PTP_WORK k = CreateThreadpoolWork(says_work, done[1], &env[0]);
@@ -484,7 +484,7 @@ static void test_limit(int waits)
         CHECK(!more, "the limit was not reached");
         SetEvent(all); SetEvent(last);
         CHECK(ARRIVES(done[1]), "a work object of a pool closed at the limit of threads: never runs");
-        CHECK(ARRIVES(done[2]), "a simple callback of a pool closed at the limit of threads: never runs");
+        CHECK(WaitForSingleObject(done[2], 200) == WAIT_TIMEOUT, "a simple callback of a pool closed at the limit of threads: ran despite CloseThreadpool (WNN-2, run30/p80_sweep477 KY.8)");
         const ULONGLONG until = GetTickCount64() + LONG_WAIT;
         while ((left = OpenEventA(SYNCHRONIZE, FALSE, "q1440.pool_timers.given_up")) && GetTickCount64() < until) { CloseHandle(left); Sleep(2); }
         CHECK(!left, "a wait given up at the limit of threads keeps its event");
