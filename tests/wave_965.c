@@ -97,11 +97,16 @@ static void test_heap_lfh_and_valid_slot(void)
             CHECK(!HeapFree(h, 0, big), "HeapFree(double free) succeeded");
             CHECK(GetLastError() == ERROR_INVALID_PARAMETER, "double free err=%lu", (unsigned long)GetLastError());
         }
-        /* Unmapped pointer */
-        SetLastError(0);
-        CHECK(!HeapFree(h, 0, (void *)(uintptr_t)0x10000), "HeapFree(unmapped) succeeded");
-        CHECK(GetLastError() == ERROR_NOACCESS || GetLastError() == ERROR_INVALID_PARAMETER,
-              "unmapped err=%lu", (unsigned long)GetLastError());
+        /* Unmapped pointer (+64 so header peek at p-sizeof(size_t) stays inside PAGE_NOACCESS) */
+        void *bad_hp = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_hp != NULL, "VirtualAlloc PAGE_NOACCESS");
+        if (bad_hp) {
+            SetLastError(0);
+            CHECK(!HeapFree(h, 0, (char *)bad_hp + 64), "HeapFree(unmapped) succeeded");
+            CHECK(GetLastError() == ERROR_NOACCESS || GetLastError() == ERROR_INVALID_PARAMETER,
+                  "unmapped err=%lu", (unsigned long)GetLastError());
+            VirtualFree(bad_hp, 0, MEM_RELEASE);
+        }
     }
     /* Free all classes to populate tcache, then reallocate with HEAP_ZERO_MEMORY to confirm zeroing on tcache hit */
     for (int i = 0; i < ns; i++) {

@@ -1310,6 +1310,7 @@ int main(void)
     test_msado15();
     test_misc_behaviors();
     test_r2_regressions();
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaTest490");
     CoUninitialize();
 
     if (fails == 0) {

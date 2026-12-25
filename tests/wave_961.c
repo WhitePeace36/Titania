@@ -292,7 +292,9 @@ static void test_ldr_and_rtl_hardening(HMODULE ntdll)
     BYTE *ro_page = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
     CHECK(ro_page != NULL);
 
-    void *bad = (void *)(ULONG_PTR)0x12340;
+    void *bad = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad != NULL);
+    if (!bad) { VirtualFree(ro_page, 0, MEM_RELEASE); VirtualFree(two_pages, 0, MEM_RELEASE); return; }
     WCHAR k32w[] = L"kernel32.dll";
     USTR good_name = { (USHORT)(sizeof(k32w) - 2), (USHORT)sizeof(k32w), k32w };
     USTR bad_buf_name = { 8, 8, (WCHAR *)bad };
@@ -397,6 +399,7 @@ static void test_ldr_and_rtl_hardening(HMODULE ntdll)
         CHECK(pI2U(1234, 10, (USTR *)ro_page) == ST_ACCESS_VIOLATION);
     }
 
+    VirtualFree(bad, 0, MEM_RELEASE);
     VirtualFree(ro_page, 0, MEM_RELEASE);
     VirtualFree(two_pages, 0, MEM_RELEASE);
 }

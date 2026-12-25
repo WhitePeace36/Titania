@@ -241,10 +241,12 @@ static void test_threadpool_validation_and_perf(void)
         DWORD oldp = 0;
         VirtualProtect(ro, 4096, PAGE_READONLY, &oldp);
     }
+    void *bad_tp = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_tp != NULL);
     void *bad_ptrs[] = {
         NULL,
         (void *)(uintptr_t)0x3,
-        (void *)(uintptr_t)0x12345678,
+        bad_tp,
         ro,
         ro ? ro + 1 : NULL,
     };
@@ -263,6 +265,7 @@ static void test_threadpool_validation_and_perf(void)
         CHECK(!DeleteTimerQueueEx(bp, NULL));
         CHECK(!UnregisterWaitEx(bp, NULL));
     }
+    if (bad_tp) VirtualFree(bad_tp, 0, MEM_RELEASE);
 
     /* Cross-kind mismatch: pass a live PTP_WORK to timer/wait/group APIs */
     g_work_count = 0;
@@ -354,8 +357,13 @@ static void test_mailslot_cmulift(void)
         CHECK(ReadFile(srv, rbuf, sizeof(rbuf), &rd, NULL) && rd == sizeof(msg) && memcmp(rbuf, msg, sizeof(msg)) == 0);
 
         /* Bad write buffer must fail cleanly without faulting under lock */
-        SetLastError(0);
-        CHECK(!WriteFile(cli, (const void *)(uintptr_t)0x12340000, 16, &wr, NULL));
+        void *bad_wr = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_wr != NULL);
+        if (bad_wr) {
+            SetLastError(0);
+            CHECK(!WriteFile(cli, bad_wr, 16, &wr, NULL));
+            VirtualFree(bad_wr, 0, MEM_RELEASE);
+        }
         CloseHandle(cli);
     }
     CloseHandle(srv);

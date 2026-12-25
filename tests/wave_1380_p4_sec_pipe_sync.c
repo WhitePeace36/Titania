@@ -173,14 +173,19 @@ static void test_console_init_title_probe(void)
     /* WindowTitle UNICODE_STRING at offset 0x70 in RTL_USER_PROCESS_PARAMETERS (x86) */
     US_ *wt = (US_ *)(fake_pp + 0x70);
 #endif
-    wt->Length = 16;
-    wt->MaximumLength = 16;
-    wt->Buffer = (WCHAR *)(uintptr_t)0x12340000; /* unmapped */
+    void *bad_wt = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_wt != NULL, "VirtualAlloc bad_wt");
+    if (bad_wt) {
+        wt->Length = 16;
+        wt->MaximumLength = 16;
+        wt->Buffer = (WCHAR *)bad_wt; /* unmapped */
 
-    set_teb_peb(fake_peb);
-    WCHAR title[256] = {0};
-    GetConsoleTitleW(title, 256); /* must not crash even with unmapped WindowTitle.Buffer */
-    set_teb_peb(real_peb);
+        set_teb_peb(fake_peb);
+        WCHAR title[256] = {0};
+        GetConsoleTitleW(title, 256); /* must not crash even with unmapped WindowTitle.Buffer */
+        set_teb_peb(real_peb);
+        VirtualFree(bad_wt, 0, MEM_RELEASE);
+    }
 
     /* Normal title set/get round-trip (if console attached) */
     if (SetConsoleTitleW(L"Wave1380Title")) {
@@ -409,11 +414,16 @@ static void test_get_std_handle(void)
     HANDLE out2 = GetStdHandle(STD_OUTPUT_HANDLE);
     CHECK(out1 == out2, "GetStdHandle fast path consistent");
 
-    uint8_t *real_peb = get_peb();
-    set_teb_peb((void *)(uintptr_t)0x12340000); /* unmapped */
-    HANDLE out_bad = GetStdHandle(STD_OUTPUT_HANDLE);
-    set_teb_peb(real_peb);
-    CHECK(out_bad == out1, "GetStdHandle falls back safely on bad TEB->Peb");
+    void *bad_peb = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_peb != NULL, "VirtualAlloc bad_peb");
+    if (bad_peb) {
+        uint8_t *real_peb = get_peb();
+        set_teb_peb(bad_peb); /* unmapped */
+        HANDLE out_bad = GetStdHandle(STD_OUTPUT_HANDLE);
+        set_teb_peb(real_peb);
+        VirtualFree(bad_peb, 0, MEM_RELEASE);
+        CHECK(out_bad == out1, "GetStdHandle falls back safely on bad TEB->Peb");
+    }
 }
 
 /* 7. TlsAlloc / PEB->TlsBitmap / PEB->FastPebLock probe safety */
@@ -433,30 +443,35 @@ static void test_tls_and_peb_lock_probes(void)
     uint8_t *real_peb = get_peb();
     uint8_t fake_peb[0x300];
     memset(fake_peb, 0, sizeof fake_peb);
+    void *bad_tls = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_tls != NULL, "VirtualAlloc bad_tls");
+    if (bad_tls) {
 #ifdef _WIN64
-    *(void **)(fake_peb + 0x038) = (void *)(uintptr_t)0x12340000; /* PEB_FastPebLock (x64) */
-    *(void **)(fake_peb + 0x078) = (void *)(uintptr_t)0x12340000; /* PEB_TlsBitmap (x64) */
-    *(void **)(fake_peb + 0x238) = (void *)(uintptr_t)0x12340000; /* PEB_TlsExpansionBitmap (x64) */
+        *(void **)(fake_peb + 0x038) = bad_tls; /* PEB_FastPebLock (x64) */
+        *(void **)(fake_peb + 0x078) = bad_tls; /* PEB_TlsBitmap (x64) */
+        *(void **)(fake_peb + 0x238) = bad_tls; /* PEB_TlsExpansionBitmap (x64) */
 #else
-    *(void **)(fake_peb + 0x01C) = (void *)(uintptr_t)0x12340000; /* PEB_FastPebLock (x86) */
-    *(void **)(fake_peb + 0x040) = (void *)(uintptr_t)0x12340000; /* PEB_TlsBitmap (x86) */
-    *(void **)(fake_peb + 0x150) = (void *)(uintptr_t)0x12340000; /* PEB_TlsExpansionBitmap (x86) */
+        *(void **)(fake_peb + 0x01C) = bad_tls; /* PEB_FastPebLock (x86) */
+        *(void **)(fake_peb + 0x040) = bad_tls; /* PEB_TlsBitmap (x86) */
+        *(void **)(fake_peb + 0x150) = bad_tls; /* PEB_TlsExpansionBitmap (x86) */
 #endif
-    set_teb_peb(fake_peb);
-    DWORD bad_slot = TlsAlloc();
-    CHECK(bad_slot == TLS_OUT_OF_INDEXES, "TlsAlloc on unmapped PEB->TlsBitmap returns TLS_OUT_OF_INDEXES safely");
-    if (fnRtlAcquirePebLock && fnRtlReleasePebLock) {
-        fnRtlAcquirePebLock();
-        fnRtlReleasePebLock();
+        set_teb_peb(fake_peb);
+        DWORD bad_slot = TlsAlloc();
+        CHECK(bad_slot == TLS_OUT_OF_INDEXES, "TlsAlloc on unmapped PEB->TlsBitmap returns TLS_OUT_OF_INDEXES safely");
+        if (fnRtlAcquirePebLock && fnRtlReleasePebLock) {
+            fnRtlAcquirePebLock();
+            fnRtlReleasePebLock();
+        }
+        set_teb_peb(bad_tls);
+        bad_slot = TlsAlloc();
+        CHECK(bad_slot == TLS_OUT_OF_INDEXES, "TlsAlloc on unmapped TEB->Peb returns TLS_OUT_OF_INDEXES safely");
+        if (fnRtlAcquirePebLock && fnRtlReleasePebLock) {
+            fnRtlAcquirePebLock();
+            fnRtlReleasePebLock();
+        }
+        set_teb_peb(real_peb);
+        VirtualFree(bad_tls, 0, MEM_RELEASE);
     }
-    set_teb_peb((void *)(uintptr_t)0x12340000);
-    bad_slot = TlsAlloc();
-    CHECK(bad_slot == TLS_OUT_OF_INDEXES, "TlsAlloc on unmapped TEB->Peb returns TLS_OUT_OF_INDEXES safely");
-    if (fnRtlAcquirePebLock && fnRtlReleasePebLock) {
-        fnRtlAcquirePebLock();
-        fnRtlReleasePebLock();
-    }
-    set_teb_peb(real_peb);
 
     /* Concurrent CreateThread + TlsAlloc stress */
     HANDLE ths[8];
@@ -495,8 +510,13 @@ static void test_boundary_descriptor_safety(void)
     }
 
     /* Unmapped SID pointer must fail cleanly */
-    SetLastError(0);
-    CHECK(!AddSIDToBoundaryDescriptor(&bd, (void *)(uintptr_t)0x12340000), "AddSIDToBoundaryDescriptor on unmapped SID fails cleanly");
+    void *bad_sid = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_sid != NULL, "VirtualAlloc bad_sid");
+    if (bad_sid) {
+        SetLastError(0);
+        CHECK(!AddSIDToBoundaryDescriptor(&bd, bad_sid), "AddSIDToBoundaryDescriptor on unmapped SID fails cleanly");
+        VirtualFree(bad_sid, 0, MEM_RELEASE);
+    }
 
     /* Valid add + create/open private namespace */
     if (sid) {
@@ -700,9 +720,12 @@ static void test_spawn_live_peb_desktop_probe(const WCHAR *self_exe)
     /* DesktopInfo UNICODE_STRING at offset 0x78 (x86) */
     US_ *di = (US_ *)(fake_pp + 0x78);
 #endif
+    void *bad_di = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_di != NULL, "VirtualAlloc bad_di");
+    if (!bad_di) return;
     di->Length = 16;
     di->MaximumLength = 16;
-    di->Buffer = (WCHAR *)(uintptr_t)0x12340000; /* unmapped */
+    di->Buffer = (WCHAR *)bad_di; /* unmapped */
 
     WCHAR cmd[MAX_PATH + 64];
     swprintf(cmd, MAX_PATH + 64, L"\"%ls\" --child-noop", self_exe);
@@ -715,6 +738,7 @@ static void test_spawn_live_peb_desktop_probe(const WCHAR *self_exe)
     set_teb_peb(fake_peb);
     BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
     set_teb_peb(real_peb);
+    VirtualFree(bad_di, 0, MEM_RELEASE);
 
     CHECK(ok, "CreateProcessW survives bad live TEB->Peb DesktopInfo.Buffer");
     if (ok) {

@@ -52,19 +52,24 @@ static void test_xmllite_matrix_and_api(void)
     if (!fn_reader || !fn_writer || !fn_wout) return;
 
     /* Matrix OK->EXC zero-kill: CreateXmlWriter & CreateXmlReader check riid BEFORE dereferencing pMalloc */
-    void *obj = (void *)(uintptr_t)0xdeadbeef;
-    HRESULT hr = fn_writer(&IID_IStream, &obj, (IMalloc *)(uintptr_t)0x12345678);
-    CHECK(hr == E_NOINTERFACE);
-    CHECK(obj == NULL);
-    CHECK(fn_writer(NULL, &obj, NULL) == E_INVALIDARG);
-    CHECK(fn_writer(&IID_IXmlWriter, NULL, NULL) == E_INVALIDARG);
+    void *bad_malloc = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_malloc != NULL);
+    if (bad_malloc) {
+        void *obj = (void *)(uintptr_t)0xdeadbeef;
+        HRESULT hr = fn_writer(&IID_IStream, &obj, (IMalloc *)bad_malloc);
+        CHECK(hr == E_NOINTERFACE);
+        CHECK(obj == NULL);
+        CHECK(fn_writer(NULL, &obj, NULL) == E_INVALIDARG);
+        CHECK(fn_writer(&IID_IXmlWriter, NULL, NULL) == E_INVALIDARG);
 
-    obj = (void *)(uintptr_t)0xdeadbeef;
-    hr = fn_reader(&IID_IStream, &obj, (IMalloc *)(uintptr_t)0x12345678);
-    CHECK(hr == E_NOINTERFACE);
-    CHECK(obj == NULL);
-    CHECK(fn_reader(NULL, &obj, NULL) == E_INVALIDARG);
-    CHECK(fn_reader(&IID_IXmlReader, NULL, NULL) == E_INVALIDARG);
+        obj = (void *)(uintptr_t)0xdeadbeef;
+        hr = fn_reader(&IID_IStream, &obj, (IMalloc *)bad_malloc);
+        CHECK(hr == E_NOINTERFACE);
+        CHECK(obj == NULL);
+        CHECK(fn_reader(NULL, &obj, NULL) == E_INVALIDARG);
+        CHECK(fn_reader(&IID_IXmlReader, NULL, NULL) == E_INVALIDARG);
+        VirtualFree(bad_malloc, 0, MEM_RELEASE);
+    }
 
     /* Reader: Closed state GetNodeType/GetLine*, SetInput(NULL) -> Initial, BOM-less UTF-16LE, DTD attrs, depth, ReadValueChunk */
     IXmlReader *r = NULL;

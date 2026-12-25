@@ -218,7 +218,10 @@ static IUnknownVtbl g_test_unk_vtbl = { test_unk_qi, test_unk_addref, test_unk_r
 static void test_oleaut_com_hardening(void)
 {
     /* Fake COM objects with invalid pointer, NULL vtbl, and NULL vtbl slot */
-    IUnknown *bad_unmapped = (IUnknown *)(ULONG_PTR)0x12340;
+    void *bad_page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_page != NULL, "VirtualAlloc PAGE_NOACCESS");
+    if (!bad_page) return;
+    IUnknown *bad_unmapped = (IUnknown *)bad_page;
     struct { void *vtbl; } bad_null_vtbl = { NULL };
     void *null_slots[7] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
     struct { void *vtbl; } bad_null_slots = { null_slots };
@@ -279,7 +282,7 @@ static void test_oleaut_com_hardening(void)
         VARIANT src, dst;
         VariantInit(&src); VariantInit(&dst);
         src.vt = VT_BYREF | VT_UNKNOWN;
-        src.byref = (void *)(ULONG_PTR)0x12340;
+        src.byref = bad_page;
         HRESULT hr = VariantCopyInd(&dst, &src);
         CHECK(hr == E_INVALIDARG, "VariantCopyInd(unmapped byref) expected E_INVALIDARG, got 0x%08lx", (unsigned long)hr);
     }
@@ -344,6 +347,7 @@ static void test_oleaut_com_hardening(void)
         CHECK(VariantCopy(&v2, &v1) == S_OK && obj.refs == 2, "VariantCopy valid expected refs=2 got %ld", (long)obj.refs);
         CHECK(VariantClear(&v2) == S_OK && obj.refs == 1, "VariantClear valid expected refs=1 got %ld", (long)obj.refs);
     }
+    VirtualFree(bad_page, 0, MEM_RELEASE);
 }
 
 /* ---- 5. oleaut32_typelib our_info() / IID_TitaniaTypeInfo removal ---- */

@@ -53,7 +53,9 @@ static void test_matrix_entrypoints(void)
     pfn_DirectDrawEnumerateExA pDDEnumExA = (pfn_DirectDrawEnumerateExA)GetProcAddress(hdd, "DirectDrawEnumerateExA");
     pfn_GetSurfaceFromDC pGSFDC = (pfn_GetSurfaceFromDC)GetProcAddress(hdd, "GetSurfaceFromDC");
 
-    void *unmapped = (void *)(uintptr_t)0x10000;
+    void *unmapped = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(unmapped != NULL, "VirtualAlloc PAGE_NOACCESS");
+    if (!unmapped) return;
     BYTE rw_buf[64] = { 0 };
 
     /* ddraw: outer checked before out; unmapped out -> DDERR_INVALIDPARAMS; non-code callback -> DDERR_INVALIDPARAMS */
@@ -105,6 +107,7 @@ static void test_matrix_entrypoints(void)
         if (u) IUnknown_Release(u);
         di7w->lpVtbl->Release(di7w);
     }
+    VirtualFree(unmapped, 0, MEM_RELEASE);
 }
 
 static int g_enum_sem_count;

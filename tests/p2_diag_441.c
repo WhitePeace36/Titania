@@ -1049,6 +1049,19 @@ static void test_msi(void)
     CHECK(pUseA(prod, "Core", 0, 0) == -6, "MsiUseFeatureExA");
     int cstate = -99;
     CHECK(pQcEx(prod, NULL, 4, comp, &cstate) == 1607 /* ERROR_UNKNOWN_COMPONENT */, "MsiQueryComponentStateA unknown comp");
+    /* Clean up synthetic per-machine MSI registration so shared prefix stays isolated (H9T-3) */
+    static const char *const msi_parents[3] = {
+        "Software\\Classes\\Installer\\Products",
+        "Software\\Classes\\Installer\\Features",
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products",
+    };
+    for (int i = 0; i < 3; i++) {
+        HKEY pk = NULL;
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, msi_parents[i], 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &pk) == ERROR_SUCCESS) {
+            CHECK(RegDeleteTreeA(pk, sq) == ERROR_SUCCESS, "cleanup MSI key %s\\%s", msi_parents[i], sq);
+            RegCloseKey(pk);
+        }
+    }
     FreeLibrary(hm);
 }
 

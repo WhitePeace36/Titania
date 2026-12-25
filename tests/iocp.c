@@ -1258,9 +1258,14 @@ static void test_iocp_parity_371(void)
 
     void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
     void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
-    void *bad = (void *)(ULONG_PTR)0x12340000;
-    CHECK(ro && guard);
-    if (!ro || !guard) return;
+    void *bad = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(ro && guard && bad);
+    if (!ro || !guard || !bad) {
+        if (ro) VirtualFree(ro, 0, MEM_RELEASE);
+        if (guard) VirtualFree(guard, 0, MEM_RELEASE);
+        if (bad) VirtualFree(bad, 0, MEM_RELEASE);
+        return;
+    }
     DWORD oldp = 0;
 
     /* A15: NtCreateIoCompletion zero-syscall probes & OA validation */
@@ -1432,6 +1437,7 @@ static void test_iocp_parity_371(void)
 
     VirtualFree(ro, 0, MEM_RELEASE);
     VirtualFree(guard, 0, MEM_RELEASE);
+    VirtualFree(bad, 0, MEM_RELEASE);
 }
 
 /* The packet ring grows by doubling with the port lock held (bug: an unchecked allocation; a failed one now fails

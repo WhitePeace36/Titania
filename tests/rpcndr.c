@@ -1313,6 +1313,19 @@ int main(int argc, char **argv)
     GetExitCodeProcess(srv.hProcess, &code);
     CHECK_EQ(code, 0);
     CoUninitialize();
+    for (int v = 0; v < 2; v++) {
+        HKEY pk = NULL;
+        if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID", 0, KEY_ALL_ACCESS | views[v], &pk) == ERROR_SUCCESS) {
+            RegDeleteTreeA(pk, "{5D2F6A44-8B1C-4E7A-9C3D-2E1F0A9B8C71}");
+            RegCloseKey(pk);
+        }
+        if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Classes\\Interface", 0, KEY_ALL_ACCESS | views[v], &pk) == ERROR_SUCCESS) {
+            static const char *const del_iids[3] = { "{5D2F6A41-8B1C-4E7A-9C3D-2E1F0A9B8C71}", "{5D2F6A42-8B1C-4E7A-9C3D-2E1F0A9B8C71}",
+                                                     "{5D2F6A45-8B1C-4E7A-9C3D-2E1F0A9B8C71}" };
+            for (int i = 0; i < 3; i++) RegDeleteTreeA(pk, del_iids[i]);
+            RegCloseKey(pk);
+        }
+    }
     if (fails) { printf("rpcndr: %d failures\n", fails); return 1; }
     printf("RPCNDR OK\n");
     return 0;

@@ -215,6 +215,13 @@ static void reg_server(void)
     wcscat(cmd, L"\" server");
     RegSetKeyValueW(HKEY_CURRENT_USER, key, NULL, REG_SZ, cmd, (DWORD)(wcslen(cmd) + 1) * 2);
 }
+static void unreg_server(void)
+{
+    WCHAR g[40], key[100];
+    StringFromGUID2(&cls, g, 40);
+    swprintf(key, 100, L"Software\\Classes\\CLSID\\%ls", g);
+    RegDeleteTreeW(HKEY_CURRENT_USER, key);
+}
 static DWORD WINAPI client(void *p)   /* each case in an apartment of its own, which has exported nothing */
 {
     int i = (int)(LONG_PTR)p;
@@ -245,6 +252,7 @@ int main(int argc, char **argv)
         HRESULT hr = get(&cf);
         for (int i = atoi(argv[2]); i > 0 && hr == S_OK; i--) hr = call(NOTHING);
         SetEvent(end);
+        unreg_server();
         printf("calls: %#lx\n", hr);
         return hr != S_OK;
     }
@@ -255,10 +263,11 @@ int main(int argc, char **argv)
         ResetEvent(go); ResetEvent(started);
         answers = posted = timers = 0; nested = E_FAIL; name = cases[i].name;
         HANDLE t = CreateThread(NULL, 0, client, (void *)(LONG_PTR)i, 0, NULL);
-        if (WaitForSingleObject(t, 8000)) { printf("FAIL [%s]: the client hangs\n", name); SetEvent(end); return 1; }
+        if (WaitForSingleObject(t, 8000)) { printf("FAIL [%s]: the client hangs\n", name); SetEvent(end); unreg_server(); return 1; }
         CloseHandle(t);
     }
     SetEvent(end);
+    unreg_server();
     if (fails) { printf("TEST_COM_SENT_1440 FAILED (%d)\n", fails); return 1; }
     printf("TEST_COM_SENT_1440 OK\n");
     return 0;

@@ -156,7 +156,9 @@ static void test_sweep2_nt(void)
     CHECK(pQJO && pSJO && pSIF && pQSO && pQK && pQVK && pEK && pEVK && pSIK && pQSec && pQSem && pQMut && pQIocp && pOT);
 
     HANDLE bad = (HANDLE)(uintptr_t)0xDEAD0u;
-    void *unmapped = (void *)(uintptr_t)0x00010000u;
+    void *unmapped = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(unmapped != NULL);
+    if (!unmapped) return;
     BYTE buf[256];
     ULONG rl = 0;
 
@@ -300,6 +302,7 @@ static void test_sweep2_nt(void)
     CHECK(pOT(&th, 0, &toa, &cid) == ST_ACCESS_DENIED);
     CID_ badcid = { NULL, (HANDLE)(uintptr_t)0x7FFFFFF0u };
     CHECK(pOT(&th, 0, &toa, &badcid) == ST_BAD_CID);
+    VirtualFree(unmapped, 0, MEM_RELEASE);
 }
 
 static void test_sweep1_residuals(void)

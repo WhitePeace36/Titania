@@ -2666,10 +2666,15 @@ static void test_topic_422_dde_and_stubs(void)
 
     /* M2 regression: EC_ENABLEONE must NOT be consumed when DdeClientTransaction fails on invalid HDDEDATA */
     {
-        CHECK(DdeEnableCallback(dde422_srv_inst, NULL, EC_ENABLEONE));
-        xres = 0;
-        CHECK(DdeClientTransaction((LPBYTE)(ULONG_PTR)0xBAD422u, 0xFFFFFFFFu, hConv, dde422_hsz_item, CF_TEXT, XTYP_POKE, 5000, &xres) == NULL);
-        CHECK(DdeGetLastError(dde422_cli_inst) == DMLERR_INVALIDPARAMETER);
+        void *bad_dde = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_dde != NULL);
+        if (bad_dde) {
+            CHECK(DdeEnableCallback(dde422_srv_inst, NULL, EC_ENABLEONE));
+            xres = 0;
+            CHECK(DdeClientTransaction((LPBYTE)bad_dde, 0xFFFFFFFFu, hConv, dde422_hsz_item, CF_TEXT, XTYP_POKE, 5000, &xres) == NULL);
+            CHECK(DdeGetLastError(dde422_cli_inst) == DMLERR_INVALIDPARAMETER);
+            VirtualFree(bad_dde, 0, MEM_RELEASE);
+        }
         /* One-shot allowance must still be intact for the valid POKE right after */
         xres = 0;
         CHECK(DdeClientTransaction((LPBYTE)"ONE-SHOT", 9, hConv, dde422_hsz_item, CF_TEXT, XTYP_POKE, 5000, &xres) != NULL);

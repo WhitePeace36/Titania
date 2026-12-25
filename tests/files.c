@@ -3650,9 +3650,14 @@ int main(int argc, char **argv) {
         /* Topic 371 A6/C4/A14/C10: zero-syscall probes & pseudo-handle TYPE_MISMATCH on NtReadFile/NtWriteFile/NtLockFile/NtUnlockFile */
         void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
         void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
-        void *bad = (void *)(ULONG_PTR)0x12340000;
+        void *bad = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
         DWORD oldp = 0;
-        if (!ro || !guard) { printf("VirtualAlloc failed\n"); ok2 = 0; }
+        if (!ro || !guard || !bad) {
+            printf("VirtualAlloc failed\n"); ok2 = 0;
+            if (ro) VirtualFree(ro, 0, MEM_RELEASE);
+            if (guard) VirtualFree(guard, 0, MEM_RELEASE);
+            if (bad) VirtualFree(bad, 0, MEM_RELEASE);
+        }
         else {
             if (nt_read(nf, NULL, NULL, NULL, NULL, rb, 4, NULL, NULL) != (LONG)0xC0000005) { printf("NtReadFile NULL io\n"); ok2 = 0; }
             if (nt_read(nf, NULL, NULL, NULL, (IOSB *)ro, rb, 4, NULL, NULL) != (LONG)0xC0000005) { printf("NtReadFile RO io\n"); ok2 = 0; }
@@ -3693,6 +3698,7 @@ int main(int argc, char **argv) {
             CloseHandle(ev);
             VirtualFree(ro, 0, MEM_RELEASE);
             VirtualFree(guard, 0, MEM_RELEASE);
+            VirtualFree(bad, 0, MEM_RELEASE);
         }
         CloseHandle(nf); DeleteFileA("nt_io.txt");
         /* FILE_NO_INTERMEDIATE_BUFFERING + FILE_WRITE_TO_END_OF_FILE: the real end is what must be sector-aligned

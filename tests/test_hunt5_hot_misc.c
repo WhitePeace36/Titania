@@ -367,11 +367,16 @@ static void test_hot_win32_paths(void)
 
     /* GetProcessHeaps TEB.LastStatusValue on bad pointer */
     if (pLastNt) {
-        SetLastError(0);
-        DWORD hn = GetProcessHeaps(64, (PHANDLE)(uintptr_t)0x10000);
-        CHECK(hn == 0 && GetLastError() == ERROR_NOACCESS && (DWORD)pLastNt() == 0xC0000005u,
-              "GetProcessHeaps bad ptr hn=%lu gle=%lu nt=%#lx",
-              (unsigned long)hn, (unsigned long)GetLastError(), (unsigned long)pLastNt());
+        void *bad_heaps = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_heaps != NULL, "VirtualAlloc bad_heaps");
+        if (bad_heaps) {
+            SetLastError(0);
+            DWORD hn = GetProcessHeaps(64, (PHANDLE)bad_heaps);
+            CHECK(hn == 0 && GetLastError() == ERROR_NOACCESS && (DWORD)pLastNt() == 0xC0000005u,
+                  "GetProcessHeaps bad ptr hn=%lu gle=%lu nt=%#lx",
+                  (unsigned long)hn, (unsigned long)GetLastError(), (unsigned long)pLastNt());
+            VirtualFree(bad_heaps, 0, MEM_RELEASE);
+        }
 
         /* Wow64Disable/Revert/EnableWow64FsRedirection TEB.LastStatusValue */
         typedef BOOL (WINAPI *w64_dis_t)(PVOID *);

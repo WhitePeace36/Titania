@@ -31,10 +31,15 @@ static void test_heap_realloc(void)
     void *r0 = HeapReAlloc(h, 0, NULL, 32);
     CHECK(r0 == NULL && GetLastError() == 0, "HeapReAlloc(NULL) -> NULL, err=%lu", (unsigned long)GetLastError());
 
-    /* Invalid unmapped pointer -> NULL, ERROR_NOACCESS */
-    SetLastError(0);
-    void *rbad = HeapReAlloc(h, 0, (void *)(uintptr_t)0x12340, 32);
-    CHECK(rbad == NULL && GetLastError() == ERROR_NOACCESS, "HeapReAlloc(bad) -> NULL, err=%lu", (unsigned long)GetLastError());
+    /* Invalid unmapped pointer -> NULL, ERROR_NOACCESS (+64 so header peek at p-8 stays inside PAGE_NOACCESS) */
+    void *bad_heap = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_heap != NULL, "VirtualAlloc PAGE_NOACCESS");
+    if (bad_heap) {
+        SetLastError(0);
+        void *rbad = HeapReAlloc(h, 0, (char *)bad_heap + 64, 32);
+        CHECK(rbad == NULL && GetLastError() == ERROR_NOACCESS, "HeapReAlloc(bad) -> NULL, err=%lu", (unsigned long)GetLastError());
+        VirtualFree(bad_heap, 0, MEM_RELEASE);
+    }
 
     /* LFH in-place grow + HEAP_ZERO_MEMORY tail zeroing */
     unsigned char *p = (unsigned char *)HeapAlloc(h, 0, 20);
@@ -464,8 +469,13 @@ static void test_unification_parity(void)
             CHECK(memcmp(&g1, &g2, sizeof(GUID)) == 0 && g1.Data1 == 0x12345678u && g1.Data2 == 0x9ABCu && g1.Data3 == 0xDEF0u, "DMOStrToGuid values match");
             CHECK(fnW(L"not-a-guid-and-way-longer-than-thirty-nine-characters-total-0123456789", &g1) == E_INVALIDARG, "DMOStrToGuidW long invalid -> E_INVALIDARG");
             CHECK(fnA("not-a-guid-and-way-longer-than-thirty-nine-characters-total-0123456789", &g2) == E_INVALIDARG, "DMOStrToGuidA long invalid -> E_INVALIDARG");
-            CHECK(fnW((const WCHAR *)(uintptr_t)0x12340, &g1) == E_POINTER, "DMOStrToGuidW bad ptr -> E_POINTER");
-            CHECK(fnA((const char *)(uintptr_t)0x12340, &g2) == E_POINTER, "DMOStrToGuidA bad ptr -> E_POINTER");
+            void *bad_dmo = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+            CHECK(bad_dmo != NULL, "VirtualAlloc PAGE_NOACCESS");
+            if (bad_dmo) {
+                CHECK(fnW((const WCHAR *)bad_dmo, &g1) == E_POINTER, "DMOStrToGuidW bad ptr -> E_POINTER");
+                CHECK(fnA((const char *)bad_dmo, &g2) == E_POINTER, "DMOStrToGuidA bad ptr -> E_POINTER");
+                VirtualFree(bad_dmo, 0, MEM_RELEASE);
+            }
         }
     }
 
@@ -490,7 +500,12 @@ static void test_unification_parity(void)
                 fnFree(enc);
             }
             CHECK(fnDec(L"\\ZZ", &dec, &dlen) != S_OK, "ADsDecodeBinaryData rejects bad hex escape");
-            CHECK(fnDec((const WCHAR *)(uintptr_t)0x12340, &dec, &dlen) != S_OK, "ADsDecodeBinaryData rejects unmapped ptr");
+            void *bad_ads = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+            CHECK(bad_ads != NULL, "VirtualAlloc PAGE_NOACCESS");
+            if (bad_ads) {
+                CHECK(fnDec((const WCHAR *)bad_ads, &dec, &dlen) != S_OK, "ADsDecodeBinaryData rejects unmapped ptr");
+                VirtualFree(bad_ads, 0, MEM_RELEASE);
+            }
         }
     }
 

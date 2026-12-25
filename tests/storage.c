@@ -2848,6 +2848,8 @@ int main(int argc, char **argv)
     test_rot_reentrant_isequal();
     test_com_review_regressions();
     test_audit_m5_regressions();
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L".ttdoc");
+    RegDeleteTreeW(HKEY_CLASSES_ROOT, L"Titania.TestDoc");
     CoUninitialize();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("STORAGE OK\n");

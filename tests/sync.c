@@ -1782,11 +1782,16 @@ static void test_rtl_sync(void)
 
     /* DeleteCriticalSection with unreadable non-NULL DebugInfo must not SIGSEGV (audit High #22) */
     {
-        CRITICAL_SECTION bogus;
-        memset(&bogus, 0, sizeof bogus);
-        bogus.DebugInfo = (PRTL_CRITICAL_SECTION_DEBUG)(ULONG_PTR)0x12340;
-        DeleteCriticalSection(&bogus);
-        CHECK(bogus.DebugInfo == NULL);
+        void *bad_dbg = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_dbg != NULL);
+        if (bad_dbg) {
+            CRITICAL_SECTION bogus;
+            memset(&bogus, 0, sizeof bogus);
+            bogus.DebugInfo = (PRTL_CRITICAL_SECTION_DEBUG)bad_dbg;
+            DeleteCriticalSection(&bogus);
+            CHECK(bogus.DebugInfo == NULL);
+            VirtualFree(bad_dbg, 0, MEM_RELEASE);
+        }
         /* RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO allocates DebugInfo; DeleteCriticalSection frees it cleanly */
         CRITICAL_SECTION dbgcs;
         CHECK(pInitCSEx(&dbgcs, 100, 0x10000000) == 0);

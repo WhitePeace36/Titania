@@ -40,7 +40,8 @@ static PFN_vkVoidFunction swap(const char *name, PFN_vkVoidFunction p)
 static PFN_vkVoidFunction w_gdpa(VkDevice d, const char *name) { return swap(name, gdpa(d, name)); }
 static PFN_vkVoidFunction w_gipa(VkInstance i, const char *name)
 {
-    PFN_vkVoidFunction p = gipa(i, name);
+    PFN_vkGetInstanceProcAddr g = __atomic_load_n(&gipa, __ATOMIC_ACQUIRE);
+    PFN_vkVoidFunction p = g(i, name);
     if (p && !strcmp(name, "vkGetDeviceProcAddr")) { gdpa = (PFN_vkGetDeviceProcAddr)p; return (PFN_vkVoidFunction)w_gdpa; }
     return swap(name, p);
 }
@@ -50,6 +51,13 @@ void *dlsym(void *lib, const char *name)
     if (!real) real = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
     if (!real) real = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", sizeof(void *) == 8 ? "GLIBC_2.2.5" : "GLIBC_2.0");
     void *p = real(lib, name);
-    if (p && !gipa && !strcmp(name, "vkGetInstanceProcAddr")) { gipa = (PFN_vkGetInstanceProcAddr)p; return (void *)w_gipa; }
+    /* Refresh gipa whenever libvulkan.so* is reopened (cold-prefix GPU probe dlcloses it before vulkan-1 loads). */
+    if (p && p != (void *)w_gipa && !strcmp(name, "vkGetInstanceProcAddr")) {
+        Dl_info di;
+        if (dladdr(p, &di) && di.dli_fname && strstr(di.dli_fname, "libvulkan.so")) {
+            __atomic_store_n(&gipa, (PFN_vkGetInstanceProcAddr)p, __ATOMIC_RELEASE);
+            return (void *)w_gipa;
+        }
+    }
     return p;
 }

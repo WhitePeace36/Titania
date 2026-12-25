@@ -60,7 +60,9 @@ static void WINAPI fls_cb_906(void *val)
 /* 1. Matrix OK->EXC flag-before-name validation */
 static void test_sync_flags_before_name(void)
 {
-    void *bad = (void *)(uintptr_t)0x12340000u;
+    void *bad = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad != NULL, "VirtualAlloc PAGE_NOACCESS");
+    if (!bad) return;
     HANDLE h;
 
     SetLastError(0);
@@ -90,6 +92,7 @@ static void test_sync_flags_before_name(void)
     SetLastError(0);
     h = CreateWaitableTimerExA(NULL, (LPCSTR)bad, 0xFFFF0000u, TIMER_ALL_ACCESS);
     CHECK(h == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "CreateWaitableTimerExA gle=%lu", GetLastError());
+    VirtualFree(bad, 0, MEM_RELEASE);
 }
 
 /* 2. Win11 chunked FLS + TLS slot 0 reserved */

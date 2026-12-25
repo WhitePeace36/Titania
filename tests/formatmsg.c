@@ -415,22 +415,27 @@ static void test_rtl_find_message(void)
         ldr_find_t pLdrFind = (ldr_find_t)GetProcAddress(nt, "LdrFindResource_U");
         ldr_find_t pLdrFindDir = (ldr_find_t)GetProcAddress(nt, "LdrFindResourceDirectory_U");
         CHECK(pLdrFind != NULL && pLdrFindDir != NULL);
-        if (pLdrFind && pLdrFindDir) {
+        void *bad_res = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_res != NULL && (uintptr_t)bad_res > 0xFFFF);
+        if (pLdrFind && pLdrFindDir && bad_res) {
             void *out_r = NULL;
-            TEST_LDR_RES_INFO bad_type = { 0x10000u, 1, 0 };
-            TEST_LDR_RES_INFO bad_name = { 11, 0x10000u, 0 };
+            TEST_LDR_RES_INFO bad_type = { (ULONG_PTR)bad_res, 1, 0 };
+            TEST_LDR_RES_INFO bad_name = { 11, (ULONG_PTR)bad_res, 0 };
             CHECK(pLdrFind(bad, &bad_type, 3, &out_r) == (LONG)0xC0000005);
             CHECK(pLdrFind(bad, &bad_name, 3, &out_r) == (LONG)0xC0000005);
-            CHECK(pLdrFind(bad, (const TEST_LDR_RES_INFO *)(uintptr_t)0x10000u, 3, &out_r) == (LONG)0xC0000005);
+            CHECK(pLdrFind(bad, (const TEST_LDR_RES_INFO *)bad_res, 3, &out_r) == (LONG)0xC0000005);
             CHECK(pLdrFindDir(bad, &bad_type, 1, &out_r) == (LONG)0xC0000005);
             /* Valid named resource lookup still succeeds */
             TEST_LDR_RES_INFO good_named = { (ULONG_PTR)L"CUSTOM", 0, 0 };
             CHECK(pLdrFindDir(bad, &good_named, 1, &out_r) == 0 && out_r != NULL);
         }
-        SetLastError(0);
-        CHECK(FindResourceExW(bad, (LPCWSTR)(uintptr_t)0x10000u, MAKEINTRESOURCEW(1), 0) == NULL && GetLastError() == ERROR_NOACCESS);
-        SetLastError(0);
-        CHECK(FindResourceA(bad, MAKEINTRESOURCEA(1), (LPCSTR)(uintptr_t)0x10000u) == NULL && GetLastError() == ERROR_NOACCESS);
+        if (bad_res) {
+            SetLastError(0);
+            CHECK(FindResourceExW(bad, (LPCWSTR)bad_res, MAKEINTRESOURCEW(1), 0) == NULL && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0);
+            CHECK(FindResourceA(bad, MAKEINTRESOURCEA(1), (LPCSTR)bad_res) == NULL && GetLastError() == ERROR_NOACCESS);
+            VirtualFree(bad_res, 0, MEM_RELEASE);
+        }
         FreeLibrary(bad);
         DeleteFileW(tmp);
     }

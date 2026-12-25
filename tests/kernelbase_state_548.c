@@ -8,6 +8,7 @@
 #include <string.h>
 
 static int fails = 0;
+static void *g_bad_page = NULL;
 #define CHECK(cond, fmt, ...) do { \
     if (!(cond)) { \
         printf("FAIL %s:%d: " fmt " (err=%lu)\n", __FILE__, __LINE__, ##__VA_ARGS__, (unsigned long)GetLastError()); \
@@ -251,7 +252,7 @@ static void test_state_repository(void)
     HANDLE st = pOpenStateExplicit(NULL, L"Titania.TestApp_1234567890abc");
     CHECK(st != NULL, "OpenStateExplicit failed");
     CHECK(pOpenStateExplicit(NULL, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "NULL pfn");
-    CHECK(pOpenStateExplicit(NULL, (LPCWSTR)(uintptr_t)0x12345) == NULL && GetLastError() == ERROR_NOACCESS, "bad pfn ptr");
+    CHECK(pOpenStateExplicit(NULL, (LPCWSTR)g_bad_page) == NULL && GetLastError() == ERROR_NOACCESS, "bad pfn ptr");
 
     BYTE fake_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 }; /* S-1-5-18 */
     HANDLE st_sid = pOpenStateForSid(fake_sid, L"Titania.SidApp_1234567890abc");
@@ -270,7 +271,7 @@ static void test_state_repository(void)
     CHECK(pGetVer(st, &ver) && ver == 0, "initial version 0");
     CHECK(pSetVer(st, 42), "SetStateVersion");
     CHECK(pGetVer(st, &ver) && ver == 42, "updated version 42");
-    CHECK(!pGetVer(st, (UINT32 *)(uintptr_t)0x12345) && GetLastError() == ERROR_NOACCESS, "bad ver ptr");
+    CHECK(!pGetVer(st, (UINT32 *)g_bad_page) && GetLastError() == ERROR_NOACCESS, "bad ver ptr");
 
     FILETIME ft_in = { 0x11223344u, 0x01D90000u }, ft_out = { 0, 0 };
     CHECK(pSetRoamTime(st, &ft_in), "SetRoamingLastObservedChangeTime");
@@ -295,7 +296,7 @@ static void test_state_repository(void)
     fcch = 512;
     CHECK(pGetFolder(st, 2, fbuf, &fcch) && wcscmp(fbuf, L"C:\\CustomStateRoot\\App1\\RoamingState") == 0, "GetStateFolder Roaming");
     fcch = 1;
-    CHECK(!pGetFolder(st, 1, (WCHAR *)(uintptr_t)0x12345, &fcch) && GetLastError() == ERROR_NOACCESS, "GetStateFolder bad buf");
+    CHECK(!pGetFolder(st, 1, (WCHAR *)g_bad_page, &fcch) && GetLastError() == ERROR_NOACCESS, "GetStateFolder bad buf");
 
     /* Containers, subcontainers, depth, created_new, duplicate, values, query, enumerate, delete */
     HANDLE root = pCreateCtr(st, 1, NULL, 1);
@@ -327,7 +328,7 @@ static void test_state_repository(void)
           "ReadStateContainerValue via dup");
     /* Pre-probe bad output buffer before ERROR_FILE_NOT_FOUND */
     rsz = 4;
-    CHECK(!pReadVal(dup, L"NoSuchKey", NULL, (void *)(uintptr_t)0x12345, &rsz) && GetLastError() == ERROR_NOACCESS,
+    CHECK(!pReadVal(dup, L"NoSuchKey", NULL, g_bad_page, &rsz) && GetLastError() == ERROR_NOACCESS,
           "ReadStateContainerValue bad out ptr before NOT_FOUND");
     rsz = 0;
     CHECK(!pReadVal(dup, L"Volume", &rtype, NULL, &rsz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && rsz == 4,
@@ -503,9 +504,9 @@ static void test_bem(void)
     /* Bad pointers */
     CHECK(pCreateRef(&iid, &dummy_iface, NULL, NULL) == E_POINTER, "BemCreateReference NULL out");
     CHECK(pCreateRef(NULL, &dummy_iface, NULL, &ref1) == E_INVALIDARG, "BemCreateReference NULL iid");
-    CHECK(pCreateRef(&iid, &dummy_iface, NULL, (void **)(uintptr_t)0x12345) == E_POINTER, "BemCreateReference bad out");
+    CHECK(pCreateRef(&iid, &dummy_iface, NULL, (void **)g_bad_page) == E_POINTER, "BemCreateReference bad out");
     CHECK(pCopyRef((void *)(uintptr_t)0xDEAD, &ref2) == E_INVALIDARG, "BemCopyReference invalid handle");
-    CHECK(pCreateCtr(L"ext.dll", &iid, (const void *)(uintptr_t)0x12345, NULL, &ctr) == E_POINTER, "BemCreateContractFrom bad desc");
+    CHECK(pCreateCtr(L"ext.dll", &iid, (const void *)g_bad_page, NULL, &ctr) == E_POINTER, "BemCreateContractFrom bad desc");
     CHECK(GetLastError() == 0x13579u, "Bem* error paths preserve LastError");
 }
 
@@ -599,7 +600,7 @@ static void test_stm(void)
 
     /* Bad pointer checks */
     CHECK(pInit(NULL, NULL, 0, 0, 0) == (LONG)0xC000000D, "StmInitialize NULL");
-    CHECK(pInit((T_STM_STREAM *)(uintptr_t)0x12345, NULL, 0, 0, 0) == (LONG)0xC0000005, "StmInitialize bad ptr");
+    CHECK(pInit((T_STM_STREAM *)g_bad_page, NULL, 0, 0, 0) == (LONG)0xC0000005, "StmInitialize bad ptr");
     CHECK(pWrite(&s, "x", 1) == (LONG)0xC000000D, "StmWrite after deinit");
 }
 
@@ -622,8 +623,8 @@ static void test_quirks(void)
     data = 0xDEADBEEFu;
     CHECK(pGetData2(&desc, &data) == ERROR_SUCCESS && data == 0, "QuirkGetData2");
     CHECK(pGetData(1, NULL) == ERROR_INVALID_PARAMETER, "QuirkGetData NULL");
-    CHECK(pGetData(1, (void *)(uintptr_t)0x12345) == ERROR_NOACCESS, "QuirkGetData bad ptr");
-    CHECK(pGetData2((const void *)(uintptr_t)0x12345, &data) == ERROR_NOACCESS, "QuirkGetData2 bad desc");
+    CHECK(pGetData(1, g_bad_page) == ERROR_NOACCESS, "QuirkGetData bad ptr");
+    CHECK(pGetData2((const void *)g_bad_page, &data) == ERROR_NOACCESS, "QuirkGetData2 bad desc");
 
     en = TRUE;
     CHECK(pIsEn2(7, &desc, &en) == FALSE && en == FALSE, "QuirkIsEnabled2");
@@ -638,7 +639,7 @@ static void test_quirks(void)
     CHECK(pForPkg3(NULL, L"App_1.0.0.0_x64__1234567890abc", 7, 0, &en) == ERROR_SUCCESS && en == FALSE, "QuirkIsEnabledForPackage3");
     en = TRUE;
     CHECK(pForPkg4(NULL, L"App_1.0.0.0_x64__1234567890abc", &desc, 0, &en) == ERROR_SUCCESS && en == FALSE, "QuirkIsEnabledForPackage4");
-    CHECK(pForPkg4(NULL, L"App_1.0.0.0_x64__1234567890abc", (const void *)(uintptr_t)0x12345, 0, &en) == ERROR_NOACCESS,
+    CHECK(pForPkg4(NULL, L"App_1.0.0.0_x64__1234567890abc", (const void *)g_bad_page, 0, &en) == ERROR_NOACCESS,
           "QuirkIsEnabledForPackage4 bad info");
     CHECK(GetLastError() == 0x369CFu, "Quirk* DWORD-returning APIs preserve LastError");
 }
@@ -722,7 +723,7 @@ static void test_gp_internal(void)
     CHECK(pVisLogoff(&vis) == ERROR_SUCCESS && vis == FALSE, "AreThereVisibleLogoffScriptsInternal");
     vis = TRUE;
     CHECK(pVisShut(&vis) == ERROR_SUCCESS && vis == FALSE, "AreThereVisibleShutdownScriptsInternal");
-    CHECK(pVisLogoff((BOOL *)(uintptr_t)0x12345) == ERROR_NOACCESS, "AreThereVisibleLogoffScriptsInternal bad ptr");
+    CHECK(pVisLogoff((BOOL *)g_bad_page) == ERROR_NOACCESS, "AreThereVisibleLogoffScriptsInternal bad ptr");
 
     T_POLICY_REFRESH_INFO ri = { 99, 99 };
     CHECK(pGetPrevFg(NULL, &ri) == ERROR_SUCCESS && ri.Reason == 0 && ri.Mode == 0, "GetPreviousFgPolicyRefreshInfoInternal");
@@ -761,7 +762,7 @@ static void test_gp_internal(void)
     T_GPO_W *gw = (T_GPO_W *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(T_GPO_W));
     gw->lpDisplayName = (WCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 32);
     CHECK(pFreeGpoW(gw), "FreeGPOListInternalW guest heap node");
-    CHECK(!pFreeGpoW((void *)(uintptr_t)0x12345) && GetLastError() == ERROR_NOACCESS, "FreeGPOListInternalW bad ptr");
+    CHECK(!pFreeGpoW(g_bad_page) && GetLastError() == ERROR_NOACCESS, "FreeGPOListInternalW bad ptr");
 }
 
 #if defined(__i386__)
@@ -848,8 +849,9 @@ int main(void)
 {
     g_kb  = GetModuleHandleA("kernelbase.dll");
     g_k32 = GetModuleHandleA("kernel32.dll");
-    CHECK(g_kb != NULL && g_k32 != NULL, "base modules loaded");
-    if (!g_kb || !g_k32) return 1;
+    g_bad_page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(g_kb != NULL && g_k32 != NULL && g_bad_page != NULL && (uintptr_t)g_bad_page > 0xFFFF, "base modules + guard page loaded");
+    if (!g_kb || !g_k32 || !g_bad_page) { if (g_bad_page) VirtualFree(g_bad_page, 0, MEM_RELEASE); return 1; }
 
     test_resolution_and_hygiene();
     test_state_repository();
@@ -860,6 +862,8 @@ int main(void)
 #if defined(__i386__)
     test_i386_stdcall_arity();
 #endif
+
+    VirtualFree(g_bad_page, 0, MEM_RELEASE);
 
     if (fails) {
         printf("KERNELBASE_STATE_548 FAILED (%d failures)\n", fails);

@@ -1864,7 +1864,9 @@ static void test_dnsapi_mdns(void)
             unterm[0] = L'a'; unterm[1] = L'b'; unterm[2] = L'c'; unterm[3] = L'd';
             CHECK(VirtualProtect(guard_pair + 4096, 4096, PAGE_NOACCESS, &oldp));
 
-            void *bad_ptr = (void *)(ULONG_PTR)0x12340;
+            void *bad_ptr = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+            CHECK(bad_ptr != NULL);
+            if (bad_ptr) {
             DNS_SERVICE_CANCEL valid_can = { NULL };
             MDNS_QUERY_HANDLE valid_mh;
             memset(&valid_mh, 0, sizeof valid_mh);
@@ -1944,6 +1946,8 @@ static void test_dnsapi_mdns(void)
             CHECK(fnStopMdns((PMDNS_QUERY_HANDLE)bad_ptr) == ERROR_INVALID_PARAMETER);
             CHECK(fnStopMdns((PMDNS_QUERY_HANDLE)ro_page) == ERROR_INVALID_PARAMETER);
 
+            VirtualFree(bad_ptr, 0, MEM_RELEASE);
+            }
             VirtualFree(ro_page, 0, MEM_RELEASE);
             VirtualFree(guard_pair, 0, MEM_RELEASE);
         }

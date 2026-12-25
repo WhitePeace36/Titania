@@ -87,9 +87,15 @@ static void test_tapi32(void)
     CHECK((DWORD)pLineGetSM(0, &d, &d) == 0x80000035u, "lineGetStatusMessages aliased ptrs");
     CHECK((DWORD)pPhoneGetRing(0, &d, &d) == 0x90000015u, "phoneGetRing aliased ptrs");
     CHECK((DWORD)pLineParkW(0, 0, NULL, NULL) == 0x80000034u, "lineParkW mode=0 -> INVALPARKMODE");
-    if (pLineMonTones)
-        CHECK((DWORD)pLineMonTones(0, (void *)(ULONG_PTR)0x12345000u, 0x40000000u) == 0x80000035u,
-              "lineMonitorTones overflow n=0x40000000 -> INVALPOINTER");
+    if (pLineMonTones) {
+        void *bad_tones = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_tones != NULL, "VirtualAlloc PAGE_NOACCESS");
+        if (bad_tones) {
+            CHECK((DWORD)pLineMonTones(0, bad_tones, 0x40000000u) == 0x80000035u,
+                  "lineMonitorTones overflow n=0x40000000 -> INVALPOINTER");
+            VirtualFree(bad_tones, 0, MEM_RELEASE);
+        }
+    }
     CHECK((DWORD)pPhoneSetHS(0, 0, 0) == 0x9000000fu, "phoneSetHookSwitch dev=0 -> INVALHOOKSWITCHDEV");
     CHECK((DWORD)pLineSetLoc(0, 0) == 0x8000000eu, "lineSetCurrentLocation(0,0) -> INIFILECORRUPT");
     CHECK((DWORD)pLineSetLoc(0, 99) == 0x8000002Du, "lineSetCurrentLocation(0,99) -> INVALLOCATION");

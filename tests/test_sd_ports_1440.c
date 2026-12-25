@@ -111,10 +111,14 @@ static void mailslots(void)
     CloseHandle(c); CloseHandle(s);
 
     /* damaged ones: nothing is made */
-    SECURITY_ATTRIBUTES bad = { sizeof bad, (void *)(ULONG_PTR)0x10000, FALSE };
-    SetLastError(0xdead);
-    s = CreateMailslotW(n, 0, 0, &bad);
-    CHECK(s == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOACCESS, "mailslot, unreadable descriptor");
+    void *bad_sd = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_sd != NULL, "VirtualAlloc bad_sd");
+    SECURITY_ATTRIBUTES bad = { sizeof bad, bad_sd, FALSE };
+    if (bad_sd) {
+        SetLastError(0xdead);
+        s = CreateMailslotW(n, 0, 0, &bad);
+        CHECK(s == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOACCESS, "mailslot, unreadable descriptor");
+    }
     SECURITY_ATTRIBUTES *sa = with(FILE_GENERIC_READ);
     sd.Revision = 2;
     SetLastError(0xdead);
@@ -137,8 +141,11 @@ static void mailslots(void)
     LARGE_INTEGER t; t.QuadPart = 0;
     NTSTATUS st = pNtCreateMailslotFile(&h, GENERIC_READ | SYNCHRONIZE | WRITE_DAC, oa(L"\\??\\mailslot\\sdports", sa), &io, FILE_SYNCHRONOUS_IO_NONALERT, 0, 0, &t);
     CHECK(st == (NTSTATUS)0xC0000061, "NtCreateMailslotFile, a SACL without the privilege: %08lx", (unsigned long)st);
-    st = pNtCreateMailslotFile(&h, GENERIC_READ | SYNCHRONIZE | WRITE_DAC, oa(L"\\??\\mailslot\\sdports", &bad), &io, FILE_SYNCHRONOUS_IO_NONALERT, 0, 0, &t);
-    CHECK(st == (NTSTATUS)0xC0000005, "NtCreateMailslotFile, unreadable descriptor: %08lx", (unsigned long)st);
+    if (bad_sd) {
+        st = pNtCreateMailslotFile(&h, GENERIC_READ | SYNCHRONIZE | WRITE_DAC, oa(L"\\??\\mailslot\\sdports", &bad), &io, FILE_SYNCHRONOUS_IO_NONALERT, 0, 0, &t);
+        CHECK(st == (NTSTATUS)0xC0000005, "NtCreateMailslotFile, unreadable descriptor: %08lx", (unsigned long)st);
+        VirtualFree(bad_sd, 0, MEM_RELEASE);
+    }
 
     st = pNtCreateMailslotFile(&h, GENERIC_READ | SYNCHRONIZE | WRITE_DAC, oa(L"\\??\\mailslot\\sdports", with(FILE_GENERIC_WRITE)), &io, FILE_SYNCHRONOUS_IO_NONALERT, 0, 0, &t);
     CHECK(!st, "NtCreateMailslotFile: %08lx", (unsigned long)st);

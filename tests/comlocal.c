@@ -93,6 +93,40 @@ static void register_all(BOOL cross)
     snprintf(cmd, sizeof cmd, "%s\\comlocal_server.exe", other); set_value(key, NULL, cmd);
 }
 
+static void delete_reg_guid(HKEY root, const char *parent, const GUID *id)
+{
+    static const REGSAM views[2] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+    char g[40]; guid_a(id, g);
+    for (int i = 0; i < 2; i++) {
+        HKEY pk = NULL;
+        if (RegOpenKeyExA(root, parent, 0, KEY_ALL_ACCESS | views[i], &pk) == ERROR_SUCCESS) {
+            RegDeleteTreeA(pk, g);
+            RegCloseKey(pk);
+        }
+    }
+}
+
+static void unregister_all(void)
+{
+    static const GUID LIBID_TestImportLib_ = { 0x7a3c1e30, 0x5b2d, 0x4c8e, { 0x9f, 0x61, 0x0d, 0x2b, 0x3a, 0x4c, 0x5e, 0x01 } };
+    static const GUID *const clsids[] = { &CLSID_TestLocal, &CLSID_TestSingle, &CLSID_TestMta, &CLSID_TestFail, &CLSID_TestPS };
+    static const GUID *const iids[] = { &IID_ITestCustom, &IID_ITestCallback, &IID_ITestAuto, &IID_ITestTlb };
+    static const GUID *const libids[] = { &LIBID_TestImportLib_, &LIBID_TestLocalLib };
+    BOOL is64 = sizeof(void *) == 8;
+    UnRegisterTypeLib(&LIBID_TestLocalLib, 1, 0, LOCALE_NEUTRAL, is64 ? SYS_WIN64 : SYS_WIN32);
+    UnRegisterTypeLib(&LIBID_TestImportLib_, 1, 0, LOCALE_NEUTRAL, is64 ? SYS_WIN64 : SYS_WIN32);
+    for (size_t i = 0; i < sizeof clsids / sizeof *clsids; i++)
+        delete_reg_guid(HKEY_CURRENT_USER, "Software\\Classes\\CLSID", clsids[i]);
+    for (size_t i = 0; i < sizeof iids / sizeof *iids; i++) {
+        delete_reg_guid(HKEY_CURRENT_USER, "Software\\Classes\\Interface", iids[i]);
+        delete_reg_guid(HKEY_LOCAL_MACHINE, "Software\\Classes\\Interface", iids[i]);
+    }
+    for (size_t i = 0; i < sizeof libids / sizeof *libids; i++) {
+        delete_reg_guid(HKEY_CURRENT_USER, "Software\\Classes\\TypeLib", libids[i]);
+        delete_reg_guid(HKEY_LOCAL_MACHINE, "Software\\Classes\\TypeLib", libids[i]);
+    }
+}
+
 /* ---- a callback object of this apartment ---- */
 static DWORD main_tid;
 static LONG cb_calls, cb_wrong_thread;
@@ -390,7 +424,9 @@ static int fuzz_host(const char *dir)
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     register_all(FALSE);
     ITestAuto *a = NULL; ITestCustom *c = NULL;
-    if (FAILED(CoCreateInstance(&CLSID_TestLocal, NULL, CLSCTX_LOCAL_SERVER, &IID_ITestAuto, (void **)&a)) || !a) { printf("FUZZHOST: no server\n"); return 1; }
+    if (FAILED(CoCreateInstance(&CLSID_TestLocal, NULL, CLSCTX_LOCAL_SERVER, &IID_ITestAuto, (void **)&a)) || !a) {
+        unregister_all(); CoUninitialize(); printf("FUZZHOST: no server\n"); return 1;
+    }
     CHECK_HR(ITestAuto_QueryInterface(a, &IID_ITestCustom, (void **)&c), S_OK);
     CHECK(c && write_ref(dir, "custom.bin", &IID_ITestCustom, (IUnknown *)c));
     CHECK(write_ref(dir, "auto.bin", &IID_ITestAuto, (IUnknown *)a));
@@ -402,6 +438,7 @@ static int fuzz_host(const char *dir)
     CHECK_HR(ITestAuto_Add(a, 2, 3, &v), S_OK); CHECK(v == 5);   /* the server survived the malformed messages */
     if (c) { CHECK_HR(ITestCustom_Sum(c, 3, vals, &v), S_OK); CHECK(v == 6); ITestCustom_Release(c); }
     ITestAuto_Release(a);
+    unregister_all();
     CoUninitialize();
     printf(fails ? "FUZZHOST FAILED\n" : "FUZZHOST OK\n");
     return fails != 0;
@@ -421,6 +458,7 @@ static int com_mode(BOOL want_ok)
         CHECK_HR(hr, CO_E_SERVER_EXEC_FAILURE);
         CHECK(a == NULL);
     }
+    unregister_all();
     CoUninitialize();
     printf(fails ? "COMMODE FAILED\n" : "COMMODE OK\n");
     return fails != 0;
@@ -453,7 +491,7 @@ int main(int argc, char **argv)
     ITestAuto *a = NULL;
     HRESULT hr = CoCreateInstance(&CLSID_TestLocal, NULL, CLSCTX_LOCAL_SERVER, &IID_ITestAuto, (void **)&a);
     CHECK_HR(hr, S_OK);
-    if (!a) { printf("COMLOCAL FAILED (no server)\n"); return 1; }
+    if (!a) { unregister_all(); CoUninitialize(); printf("COMLOCAL FAILED (no server)\n"); return 1; }
     LONG v = 0, pid = 0, tid = 0;
     CHECK_HR(ITestAuto_Add(a, 2, 40, &v), S_OK); CHECK(v == 42);
     CHECK_HR(CoAllowSetForegroundWindow((IUnknown *)a, NULL), S_OK);   /* the proxy of another process's object */
@@ -861,6 +899,7 @@ int main(int argc, char **argv)
         CHECK(wait_exit((DWORD)np, 10000));   /* released: that server ends by itself */
     }
     if (!cross) test_shell_windows();
+    unregister_all();
     CoUninitialize();
     if (!fails) printf("COMLOCAL OK\n");
     return fails != 0;

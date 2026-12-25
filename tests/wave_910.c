@@ -66,7 +66,9 @@ static PCCERT_CONTEXT make_cert(HCRYPTPROV prov, DWORD keyspec, PCERT_PUBLIC_KEY
 
 static void test_matrix_guards(void)
 {
-    void *bad = (void *)(ULONG_PTR)0x12345678;
+    void *bad = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad != NULL, "VirtualAlloc PAGE_NOACCESS");
+    if (!bad) return;
     BYTE tiny[4] = { 0x30, 0x02, 0x05, 0x00 };
     DWORD sz = 0;
 
@@ -139,6 +141,7 @@ static void test_matrix_guards(void)
         if (p_rm) CHECK(!p_rm(NULL, (WCHAR *)bad, 0), "CryptCATAdminRemoveCatalog bad ptr");
         if (p_pc) CHECK(!p_pc(NULL, (LPWSTR)bad, 0, 0, NULL), "CryptCATPutCatAttrInfo bad ptr");
     }
+    VirtualFree(bad, 0, MEM_RELEASE);
 }
 
 static void test_encode_and_store_parity(void)

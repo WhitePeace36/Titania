@@ -350,9 +350,14 @@ static void test_585_classes(void)
     HINSTANCE inst = GetModuleHandleW(NULL);
     WNDCLASSA c = { 0 };
     c.lpfnWndProc = DefWindowProcA; c.hInstance = inst; c.lpszClassName = "wild585";
-    c.lpszMenuName = (const char *)(ULONG_PTR)0x10010;
-    FAILS_WITH(RegisterClassA(&c), ERROR_NOACCESS);
-    FAILS_WITH(RegisterClassW((WNDCLASSW *)&c), ERROR_NOACCESS);
+    void *bad_menu = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_menu != NULL && (ULONG_PTR)bad_menu > 0xFFFF);
+    if (bad_menu) {
+        c.lpszMenuName = (const char *)bad_menu;
+        FAILS_WITH(RegisterClassA(&c), ERROR_NOACCESS);
+        FAILS_WITH(RegisterClassW((WNDCLASSW *)&c), ERROR_NOACCESS);
+        VirtualFree(bad_menu, 0, MEM_RELEASE);
+    }
     c.lpszMenuName = "good";
     c.cbWndExtra = -1; FAILS_WITH(RegisterClassA(&c), ERROR_INVALID_PARAMETER);
     c.cbWndExtra = 0x7FFFFFF8; FAILS_WITH(RegisterClassA(&c), ERROR_INVALID_PARAMETER);

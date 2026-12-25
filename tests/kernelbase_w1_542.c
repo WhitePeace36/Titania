@@ -528,7 +528,14 @@ static void test_delayload_and_loader(void)
     FARPROC p1 = pGPAFC(k32, "GetCurrentProcessId", (void *)&test_delayload_and_loader);
     FARPROC p2 = GetProcAddress(k32, "GetCurrentProcessId");
     CHECK(p1 != NULL && p1 == p2, "GetProcAddressForCaller match");
-    CHECK(pGPAFC(k32, (LPCSTR)(uintptr_t)0x12340000u, NULL) == NULL && GetLastError() == ERROR_NOACCESS, "GetProcAddressForCaller bad ptr");
+    {
+        void *bad_proc = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_proc != NULL && (uintptr_t)bad_proc > 0xFFFF, "VirtualAlloc bad_proc");
+        if (bad_proc) {
+            CHECK(pGPAFC(k32, (LPCSTR)bad_proc, NULL) == NULL && GetLastError() == ERROR_NOACCESS, "GetProcAddressForCaller bad ptr");
+            VirtualFree(bad_proc, 0, MEM_RELEASE);
+        }
+    }
     /* M4: gated wglWine* caller gate must NOT be bypassed by GetProcAddressForCaller */
     HMODULE ogl = LoadLibraryA("opengl32.dll");
     SetLastError(0);
@@ -567,10 +574,10 @@ static void test_delayload_and_loader(void)
     CHECK(pResDL(junk, "kernel32.dll", 0) == (LONG)0xC000007B, "ResolveDelayLoadsFromDll non-PE");
 
     /* C1 + Minor #7: crafted in-memory PE tests (wrong-arch magic, bogus ModuleHandleRVA, bogus INT name RVA, "*" wildcard, missing DLL) */
-    BYTE *pe = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(pe != NULL, "VirtualAlloc crafted PE");
+    BYTE *pe = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(pe != NULL && VirtualAlloc(pe, 0x1000, MEM_COMMIT, PAGE_READWRITE) == pe, "VirtualAlloc crafted PE");
     if (pe) {
-        memset(pe, 0, 0x2000);
+        memset(pe, 0, 0x1000);
         pe[0] = 'M'; pe[1] = 'Z';
         *(DWORD *)(pe + 60) = 0x80;
         pe[0x80] = 'P'; pe[0x81] = 'E';
@@ -591,14 +598,14 @@ static void test_delayload_and_loader(void)
         *(ULONG_PTR *)(pe + 0x5C0) = 0x600;
         *(ULONG_PTR *)(pe + 0x5C0 + sizeof(ULONG_PTR)) = 0;
 
-        /* 1) Unmapped ModuleHandleRVA -> STATUS_ACCESS_VIOLATION (no SIGSEGV) */
+        /* 1) Unmapped ModuleHandleRVA (reserved 2nd page at RVA 0x1000) -> STATUS_ACCESS_VIOLATION (no SIGSEGV) */
         DWORD *desc = (DWORD *)(pe + 0x400);
-        desc[0] = 1; desc[1] = 0x500; desc[2] = 0x70000000u; desc[3] = 0x580; desc[4] = 0x5C0;
+        desc[0] = 1; desc[1] = 0x500; desc[2] = 0x1000u; desc[3] = 0x580; desc[4] = 0x5C0;
         CHECK(pResDL(pe, "kernel32.dll", 0) == (LONG)0xC0000005, "C1 unmapped ModuleHandleRVA -> ACCESS_VIOLATION");
 
         /* 2) Valid ModuleHandleRVA, unmapped IMAGE_IMPORT_BY_NAME RVA -> STATUS_ACCESS_VIOLATION */
         desc[2] = 0x540;
-        *(ULONG_PTR *)(pe + 0x5C0) = 0x70000000u;
+        *(ULONG_PTR *)(pe + 0x5C0) = 0x1000u;
         CHECK(pResDL(pe, "kernel32.dll", 0) == (LONG)0xC0000005, "C1 unmapped IMAGE_IMPORT_BY_NAME -> ACCESS_VIOLATION");
 
         /* 3) Valid descriptor resolved via "*" wildcard -> STATUS_SUCCESS & IAT populated */

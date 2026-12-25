@@ -114,25 +114,30 @@ static void test_carryover_and_matrix(HMODULE ntdll, HMODULE k32)
         CloseHandle(hFull);
     }
 
-    fn_DelayLoadFailureHook pK32Hook = (fn_DelayLoadFailureHook)GetProcAddress(k32, "DelayLoadFailureHook");
-    if (pK32Hook) {
-        CHK(pK32Hook((LPCSTR)(ULONG_PTR)0x10000, "foo") == NULL, "k32 DelayLoadFailureHook unmapped dll");
-        CHK(pK32Hook("foo.dll", (LPCSTR)(ULONG_PTR)0x10000) == NULL, "k32 DelayLoadFailureHook unmapped fn");
-    }
-    HMODULE shlwapi = LoadLibraryA("shlwapi.dll");
-    if (shlwapi) {
-        fn_DelayLoadFailureHook pShHook = (fn_DelayLoadFailureHook)GetProcAddress(shlwapi, "DelayLoadFailureHook");
-        if (pShHook) {
-            CHK(pShHook((LPCSTR)(ULONG_PTR)0x10000, "foo") == NULL, "shlwapi DelayLoadFailureHook unmapped");
+    void *bad_dl = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHK(bad_dl != NULL && (ULONG_PTR)bad_dl > 0xFFFF, "VirtualAlloc PAGE_NOACCESS");
+    if (bad_dl) {
+        fn_DelayLoadFailureHook pK32Hook = (fn_DelayLoadFailureHook)GetProcAddress(k32, "DelayLoadFailureHook");
+        if (pK32Hook) {
+            CHK(pK32Hook((LPCSTR)bad_dl, "foo") == NULL, "k32 DelayLoadFailureHook unmapped dll");
+            CHK(pK32Hook("foo.dll", (LPCSTR)bad_dl) == NULL, "k32 DelayLoadFailureHook unmapped fn");
         }
-        FreeLibrary(shlwapi);
-    }
-    fn_LdrResolveDelayLoadedAPI pResolve = (fn_LdrResolveDelayLoadedAPI)GetProcAddress(ntdll, "LdrResolveDelayLoadedAPI");
-    if (pResolve) {
-        CHK(pResolve((PVOID)(ULONG_PTR)0xdead, (PVOID)(ULONG_PTR)0x10000, NULL, NULL, (PVOID)(ULONG_PTR)0x10000, 0) == NULL,
-            "LdrResolveDelayLoadedAPI unmapped");
-        CHK(pResolve(GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, 1) == NULL,
-            "LdrResolveDelayLoadedAPI bad flags");
+        HMODULE shlwapi = LoadLibraryA("shlwapi.dll");
+        if (shlwapi) {
+            fn_DelayLoadFailureHook pShHook = (fn_DelayLoadFailureHook)GetProcAddress(shlwapi, "DelayLoadFailureHook");
+            if (pShHook) {
+                CHK(pShHook((LPCSTR)bad_dl, "foo") == NULL, "shlwapi DelayLoadFailureHook unmapped");
+            }
+            FreeLibrary(shlwapi);
+        }
+        fn_LdrResolveDelayLoadedAPI pResolve = (fn_LdrResolveDelayLoadedAPI)GetProcAddress(ntdll, "LdrResolveDelayLoadedAPI");
+        if (pResolve) {
+            CHK(pResolve((PVOID)(ULONG_PTR)0xdead, bad_dl, NULL, NULL, bad_dl, 0) == NULL,
+                "LdrResolveDelayLoadedAPI unmapped");
+            CHK(pResolve(GetModuleHandleA(NULL), NULL, NULL, NULL, NULL, 1) == NULL,
+                "LdrResolveDelayLoadedAPI bad flags");
+        }
+        VirtualFree(bad_dl, 0, MEM_RELEASE);
     }
 }
 

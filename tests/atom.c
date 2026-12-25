@@ -280,10 +280,10 @@ static void test_ntdll(void)
     {
         void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
         void *guard = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE | PAGE_GUARD);
-        void *bad = (void *)(ULONG_PTR)0x12340000;
+        void *bad = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
         DWORD oldp = 0;
-        CHECK(ro && guard);
-        if (ro && guard) {
+        CHECK(ro && guard && bad);
+        if (ro && guard && bad) {
             CHECK(pNtAddAtom(n, bytes, (RTL_ATOM *)ro) == (NTSTATUS)0xC0000005);
             CHECK(pNtAddAtom(n, bytes, (RTL_ATOM *)guard) == (NTSTATUS)0x80000001);
             VirtualProtect(guard, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
@@ -312,6 +312,11 @@ static void test_ntdll(void)
             }
             VirtualFree(ro, 0, MEM_RELEASE);
             VirtualFree(guard, 0, MEM_RELEASE);
+            VirtualFree(bad, 0, MEM_RELEASE);
+        } else {
+            if (ro) VirtualFree(ro, 0, MEM_RELEASE);
+            if (guard) VirtualFree(guard, 0, MEM_RELEASE);
+            if (bad) VirtualFree(bad, 0, MEM_RELEASE);
         }
     }
 }

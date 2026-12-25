@@ -240,27 +240,31 @@ int main(void)
 
     /* 1. Matrix OK->EXC zero-kill (BEFORE CoInitialize/OleInitialize) */
     {
-        void *unmapped = (void *)(uintptr_t)0x12340000u;
-        DWORD cookie = 0;
-        /* the apartment comes first (Windows 11, wave_904:246/248/250) */
-        HRESULT hr = pCoRegisterClassObject(&k_clsid_fake, (IUnknown *)unmapped, 0xFFFF0000u, 0, &cookie);
-        CHK(hr == CO_E_NOTINITIALIZED, "CoRegisterClassObject bad ctx -> 0x%08lx", (unsigned long)hr);
-        hr = pCoRegisterClassObject(&k_clsid_fake, (IUnknown *)unmapped, CLSCTX_INPROC_SERVER, 0xFFFF0000u, &cookie);
-        CHK(hr == CO_E_NOTINITIALIZED, "CoRegisterClassObject bad flags -> 0x%08lx", (unsigned long)hr);
-        hr = pCoRegisterClassObject(&k_clsid_fake, (IUnknown *)unmapped, CLSCTX_INPROC_SERVER, 3u, &cookie);
-        CHK(hr == CO_E_NOTINITIALIZED, "CoRegisterClassObject flags==3 -> 0x%08lx", (unsigned long)hr);
+        void *unmapped = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHK(unmapped != NULL, "VirtualAlloc PAGE_NOACCESS");
+        if (unmapped) {
+            DWORD cookie = 0;
+            /* the apartment comes first (Windows 11, wave_904:246/248/250) */
+            HRESULT hr = pCoRegisterClassObject(&k_clsid_fake, (IUnknown *)unmapped, 0xFFFF0000u, 0, &cookie);
+            CHK(hr == CO_E_NOTINITIALIZED, "CoRegisterClassObject bad ctx -> 0x%08lx", (unsigned long)hr);
+            hr = pCoRegisterClassObject(&k_clsid_fake, (IUnknown *)unmapped, CLSCTX_INPROC_SERVER, 0xFFFF0000u, &cookie);
+            CHK(hr == CO_E_NOTINITIALIZED, "CoRegisterClassObject bad flags -> 0x%08lx", (unsigned long)hr);
+            hr = pCoRegisterClassObject(&k_clsid_fake, (IUnknown *)unmapped, CLSCTX_INPROC_SERVER, 3u, &cookie);
+            CHK(hr == CO_E_NOTINITIALIZED, "CoRegisterClassObject flags==3 -> 0x%08lx", (unsigned long)hr);
 
-        hr = pCoCreateInstanceEx(&k_clsid_fake, NULL, 0xFFFF0000u, NULL, 1, (MULTI_QI *)unmapped);
-        CHK(hr == CO_E_NOTINITIALIZED, "CoCreateInstanceEx uninit -> 0x%08lx", (unsigned long)hr);
+            hr = pCoCreateInstanceEx(&k_clsid_fake, NULL, 0xFFFF0000u, NULL, 1, (MULTI_QI *)unmapped);
+            CHK(hr == CO_E_NOTINITIALIZED, "CoCreateInstanceEx uninit -> 0x%08lx", (unsigned long)hr);
 
-        hr = pCreateBindCtx(0xDEAD, (IBindCtx **)unmapped);
-        CHK(hr == E_INVALIDARG, "CreateBindCtx bad reserved + unmapped out -> 0x%08lx", (unsigned long)hr);
+            hr = pCreateBindCtx(0xDEAD, (IBindCtx **)unmapped);
+            CHK(hr == E_INVALIDARG, "CreateBindCtx bad reserved + unmapped out -> 0x%08lx", (unsigned long)hr);
 
-        hr = pGetROT(0, (IRunningObjectTable **)unmapped);
-        CHK(hr == CO_E_NOTINITIALIZED, "GetRunningObjectTable uninit + unmapped out -> 0x%08lx", (unsigned long)hr);
+            hr = pGetROT(0, (IRunningObjectTable **)unmapped);
+            CHK(hr == CO_E_NOTINITIALIZED, "GetRunningObjectTable uninit + unmapped out -> 0x%08lx", (unsigned long)hr);
+            VirtualFree(unmapped, 0, MEM_RELEASE);
+        }
 
         /* Uninitialized OLE clipboard checks */
-        hr = pOleSetClipboard(NULL);
+        HRESULT hr = pOleSetClipboard(NULL);
         CHK(hr == CO_E_NOTINITIALIZED, "OleSetClipboard(NULL) uninit -> 0x%08lx", (unsigned long)hr);
         hr = pOleFlushClipboard();
         CHK(hr == E_FAIL, "OleFlushClipboard uninit -> 0x%08lx", (unsigned long)hr);

@@ -595,8 +595,13 @@ static void test_loader_hardening(void)
             CHECK(GetProcAddress(k32, edge) == NULL && GetLastError() == ERROR_NOACCESS);
             SetLastError(0);
             CHECK(GetProcAddress(k32, noacc) == NULL && GetLastError() == ERROR_NOACCESS);
-            SetLastError(0);
-            CHECK(GetProcAddress(k32, (LPCSTR)(uintptr_t)0x10000) == NULL && GetLastError() == ERROR_NOACCESS);
+            void *resv = VirtualAlloc(NULL, 0x1000, MEM_RESERVE, PAGE_NOACCESS);
+            CHECK(resv != NULL && (uintptr_t)resv > 0xFFFF);
+            if (resv) {
+                SetLastError(0);
+                CHECK(GetProcAddress(k32, (LPCSTR)resv) == NULL && GetLastError() == ERROR_NOACCESS);
+                VirtualFree(resv, 0, MEM_RELEASE);
+            }
 
             /* Page-edge "__wine" prefix: faults mid-prefix in tt_gpa_entry64/32 asm stub */
             memcpy(pages + 0x1000 - 6, "__wine", 6);

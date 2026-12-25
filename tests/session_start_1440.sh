@@ -8,6 +8,7 @@ if [ "$1" = loading ] && [ -z "$2" ]; then   # /proc/locks is not needed (every 
     exec bwrap --dev-bind / / --ro-bind /dev/null /proc/locks sh "$0" loading in
 fi
 P=$(mktemp -d) || exit 1
+trap 'rm_prefixes "$T" "$P"' EXIT
 export TITANIA_PREFIX="$P" XDG_RUNTIME_DIR="$P/run"
 D=$P/out; S=$P/services; ok=1
 mkdir -m 700 "$D" "$S" "$P/run" "$P/tasksched" || exit 1
@@ -49,6 +50,5 @@ boot)   # the netsvcs host is held up in the start of the first boot service unt
     for c in /proc/[0-9]*/cmdline; do tr '\0' ' ' < "$c" 2>/dev/null | grep -q 'test_session_start_1440.exe svc' && fail "a service is left: $c"; done ;;
 *) t "$1" ;;
 esac
-rm_prefixes "$T" "$P"
 [ $ok = 1 ] && echo "SESSION START SH OK"
 [ $ok = 1 ]
