@@ -1901,22 +1901,33 @@ void transfer_one(tt_http_req *r)
         if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);
         if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }   /* e.g. a redirect without a body we stopped following */
     }
-    r->done = true; r->sent = true;
-    pthread_cond_broadcast(&r->cv);
-    pthread_mutex_unlock(&r->mu);
-    if (r->err != TT_HTTP_OK && r->err != TT_HTTP_CANCELLED) TT_TRACE("HTTP %s %s: %s\n", m.c_str(), r->url.c_str(), r->errtext.c_str());
-    else TT_TRACE("HTTP %s %s -> %ld (%llu bytes)\n", m.c_str(), r->url.c_str(), r->status, (unsigned long long)r->received);
-    pthread_mutex_lock(&r->mu);
-    bool keep = r->websocket && r->err == TT_HTTP_OK && r->status == 101;
+    const bool is_ws = r->websocket;
+    const bool keep = is_ws && r->err == TT_HTTP_OK && r->status == 101;
+    tt_http_err tr_err = TT_HTTP_OK;
+    long tr_status = 0;
+    uint64_t tr_received = 0;
+    std::string tr_url, tr_errtext;
+    const bool do_trace = __builtin_expect(tt_debug != 0, 0);
+    if (do_trace) {
+        tr_err = r->err;
+        tr_status = r->status;
+        tr_received = r->received;
+        tr_url = r->url;
+        tr_errtext = r->errtext;
+    }
     if (keep) {
         r->ws_curl = h; r->ws_hdrs = hl; r->ws_share = sh; r->ws_box = box;
         r->joined = true;
-        pthread_cond_broadcast(&r->cv);
-        pthread_mutex_unlock(&r->mu);
-        return;
     }
+    r->done = true; r->sent = true;
+    pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
-    if (r->websocket) {
+    if (do_trace) {
+        if (tr_err != TT_HTTP_OK && tr_err != TT_HTTP_CANCELLED) TT_TRACE("HTTP %s %s: %s\n", m.c_str(), tr_url.c_str(), tr_errtext.c_str());
+        else TT_TRACE("HTTP %s %s -> %ld (%llu bytes)\n", m.c_str(), tr_url.c_str(), tr_status, (unsigned long long)tr_received);
+    }
+    if (keep) return;
+    if (is_ws) {
         ws_curl_cleanup(h);
     } else {
         unsigned cur_eff = ossl_trust_eff_gen.load(std::memory_order_acquire);
@@ -2093,20 +2104,38 @@ static bool ws_wait(tt_ws_conn *c, short ev)
 bool tt_ws_send_all(tt_ws_conn *c, const void *p, size_t n)
 {
     const char *b = (const char *)p;
-    for (int out = 0; n || !out;) {
+    char small[4096];
+    std::unique_ptr<char[]> big;
+    size_t bcap = sizeof small;
+    char *buf = small;
+    if (n > sizeof small) {
+        bcap = std::min<size_t>(n, 65536);
+        big.reset(new (std::nothrow) char[bcap]);
+        if (big) buf = big.get();
+        else bcap = sizeof small;
+    }
+    size_t boff = 0, blen = 0;
+    for (int out = 0; n || blen > boff || !out;) {
         if (c->cancelled) return false;
+        if (boff == blen && n) {
+            size_t take = std::min(n, bcap);
+            if (!tt_peek_copy(buf, b, take)) return false;
+            b += take; n -= take;
+            boff = 0; blen = take;
+        }
         size_t k = 0;
         c->senders++;
         pthread_mutex_lock(&c->io);
         c->senders--;
         CURLcode e = CURLE_OK;
         out = ws_flush(c);
-        if (n && out > 0 && !(e = cu.easy_send(c->h, b, c->out ? std::min<size_t>(n, 65536) : n, &k))) out = ws_flush(c);
+        size_t rem = blen - boff;
+        if (rem && out > 0 && !(e = cu.easy_send(c->h, buf + boff, rem, &k))) out = ws_flush(c);
         bool other = e == CURLE_AGAIN && c->in && c->readers;   /* a renegotiation (TLS 1.2) that a reader goes on with */
         int again = e == CURLE_AGAIN && !other ? ws_pull(c) : 0;
         pthread_mutex_unlock(&c->io);
         if (out < 0 || again < 0 || (e != CURLE_OK && e != CURLE_AGAIN)) return false;
-        b += k; n -= k;
+        boff += k;
         if (other) usleep(1000);
         else if (!again && (!out || e == CURLE_AGAIN) && !ws_wait(c, out && c->in ? POLLIN : POLLOUT)) return false;
     }
@@ -2114,16 +2143,31 @@ bool tt_ws_send_all(tt_ws_conn *c, const void *p, size_t n)
 }
 static long ws_recv_some(tt_ws_conn *c, void *p, size_t n)
 {
+    if (!n) return 0;
+    if (!p) return -1;
+    char small[4096];
+    std::unique_ptr<char[]> big;
+    size_t want = n;
+    char *buf = small;
+    if (want > sizeof small) {
+        want = std::min<size_t>(want, 65536);
+        big.reset(new (std::nothrow) char[want]);
+        if (big) buf = big.get();
+        else want = sizeof small;
+    }
     for (;;) {
         if (c->cancelled) return -1;
         size_t k = 0;
         for (int i = 0; c->senders && i < 200; i++) usleep(50);   /* the mutex is not fair: a server that never pauses would keep them out */
         pthread_mutex_lock(&c->io);
-        CURLcode e = cu.easy_recv(c->h, p, n, &k);
+        CURLcode e = cu.easy_recv(c->h, buf, want, &k);
         int out = ws_flush(c);   /* the answer to a KeyUpdate */
         int again = e == CURLE_AGAIN ? ws_pull(c) : 0;
         pthread_mutex_unlock(&c->io);
-        if (e == CURLE_OK) return (long)k;   /* 0: the peer closed the connection */
+        if (e == CURLE_OK) {
+            if (k && !tt_poke_copy(p, buf, k)) return -1;
+            return (long)k;   /* 0: the peer closed the connection */
+        }
         if (e != CURLE_AGAIN || out < 0 || again < 0) return -1;
         if (!again && !ws_wait(c, out ? POLLIN : POLLIN | POLLOUT)) return -1;
     }
@@ -2376,8 +2420,7 @@ static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool no
         pthread_cond_broadcast(&r->cv);
         bool more = !hit_boundary && (r->body.size() > r->body_pos);
         pthread_mutex_unlock(&r->mu);
-        if (!tt_mem_writable((char *)p + got, k)) return -1;
-        memcpy((char *)p + got, dst, k);
+        if (!tt_mem_writable((char *)p + got, k) || !tt_poke_copy((char *)p + got, dst, k)) return -1;
         got += k;
         if (!fill && !more) break;
     }

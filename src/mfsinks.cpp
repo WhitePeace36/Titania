@@ -18,6 +18,7 @@
 #include "util/endian.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include "mf_ffmpeg.h"
 #include "mf_dxva_ifaces.h"
 #include "wasapi_com.h"
@@ -100,6 +101,7 @@ public:
     T *get() const { return b_ ? b_->ptr : nullptr; }
     explicit operator bool() const { return b_ && b_->ptr; }
     void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
+    ComBox<T> *take_box() { ComBox<T> *t = b_; b_ = nullptr; return t; }
     T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
 };
 }   /* namespace */
@@ -542,7 +544,8 @@ public:
             return;
         }
         tt::IUnknown *key = nullptr;
-        HRESULT hr = t.get()->SetTimer(0, due_t, &timer_cb_, st, &key);
+        HRESULT hr;
+        { tt::AppCall app; hr = t.get()->SetTimer(0, due_t, &timer_cb_, st, &key); }
         ComRef<tt::IUnknown> adopted;
         if (hr >= 0 && key) ComRef<tt::IUnknown>::adopt(key, adopted);
         bool need_cancel = false;
@@ -557,7 +560,7 @@ public:
             }
         }
         st->Release();
-        if (need_cancel && adopted) t.get()->CancelTimer(adopted.get());
+        if (need_cancel && adopted) { tt::AppCall app; t.get()->CancelTimer(adopted.get()); }
     }
     void wait_cond_ms(DWORD wait_ms)
     {
@@ -573,64 +576,117 @@ public:
         ts.tv_nsec = (long)(ns % 1000000000LL);
         pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts);
     }
+    /* presenter thread exited/unwound in a guest COM callback: unblock Shutdown() and drop ref */
+    static void presenter_unwound(void *p)
+    {
+        if (!p) return;
+        Sink *s = static_cast<Sink *>(p);
+        pthread_mutex_lock(&s->lock_);
+        if (s->has_presenter_tid_) {
+            for (size_t i = 0; i < s->render_tids_.size(); i++) {
+                if (pthread_equal(s->render_tids_[i], s->presenter_tid_)) {
+                    s->render_tids_.erase(s->render_tids_.begin() + (long)i);
+                    break;
+                }
+            }
+        }
+        LONG cur = __atomic_load_n(&s->int_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1 && !__atomic_compare_exchange_n(&s->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        s->thread_running_ = false;
+        pthread_cond_broadcast(&s->cond_);
+        pthread_mutex_unlock(&s->lock_);
+    }
+    static void release_sample_unwind(void *p)
+    {
+        if (p && !tt_unwind_ending) tt::com_release_safe(static_cast<IMFSample_ *>(p));
+    }
+    static void release_clock_unwind(void *p)
+    {
+        if (p && !tt_unwind_ending) static_cast<ComBox<IMFPresentationClock_> *>(p)->drop();
+    }
+    [[gnu::noinline]] bool presenter_loop(tt::UnwindUndo &pres_undo)
+    {
+        {
+            tt::ScopedLock l(lock_);
+            presenter_tid_ = pthread_self();
+            has_presenter_tid_ = true;
+        }
+        for (;;) {
+            ComRef<IMFPresentationClock_> clock;
+            {
+                tt::ScopedLock l(lock_);
+                while (!shutdown_ && (items_.empty() || state_ != RUNNING || timer_))
+                    pthread_cond_wait(&cond_, &lock_);
+                if (shutdown_) {
+                    /* the reference first: Shutdown waits for thread_running_, and after it the caller's last Release has to be the
+                     * end of the sink and of what it holds of the program */
+                    pres_undo.end();
+                    bool last = !__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL);
+                    thread_running_ = false;
+                    pthread_cond_broadcast(&cond_);
+                    return last;
+                }
+                clock = clock_;
+            }
+            LONGLONG now = 0;
+            if (clock) {
+                ComBox<IMFPresentationClock_> *cb = clock.take_box();
+                tt::UnwindUndo clk_undo(cb, release_clock_unwind);
+                { tt::AppCall app; cb->ptr->GetTime(&now); }
+                clk_undo.end();
+                cb->drop();
+            }
+            IMFSample_ *smp = nullptr;
+            Renderer::Due d = Renderer::WAIT;
+            {
+                tt::ScopedLock l(lock_);
+                if (items_.empty() || state_ != RUNNING || shutdown_) continue;
+                if (!items_.front().sample) {   /* a marker: everything before it was rendered (and presented) */
+                    DWORD wait_ms = 5;
+                    if (!r_->rateless() && !r_->marker_ready(now, &wait_ms)) {
+                        wait_cond_ms(wait_ms);
+                        continue;
+                    }
+                    Item i = items_.front();
+                    items_.pop_front();
+                    if (i.marker_type == 1 /* MFSTREAMSINK_MARKER_ENDOFSEGMENT */) r_->on_eos_marker();
+                    marker_done(i, S_OK);
+                    continue;
+                }
+                smp = items_.front().sample;
+                DWORD wait_ms = 5;
+                if (r_->rateless()) {
+                    d = Renderer::RENDER;
+                } else {
+                    tt_unwind_entry ul(&lock_, tt::unlock_held);
+                    d = r_->due(smp, now, &wait_ms);
+                }
+                if (d == Renderer::WAIT) {
+                    wait_cond_ms(wait_ms);
+                    continue;
+                }
+                items_.pop_front();
+                if (d == Renderer::RENDER) render_tids_.push_back(pthread_self());
+            }
+            {
+                tt::UnwindUndo smp_undo(smp, release_sample_unwind);
+                if (d == Renderer::RENDER) r_->render(smp);
+                smp_undo.end();
+                tt::com_release_safe(smp);
+            }
+            {
+                tt::ScopedLock l(lock_);
+                if (d == Renderer::RENDER) render_over_locked();
+                request_more();
+            }
+        }
+    }
     /* the presenter thread */
     static void presenter(void *p)
     {
         Sink *s = (Sink *)p;
-        pthread_mutex_lock(&s->lock_);
-        s->presenter_tid_ = pthread_self();
-        s->has_presenter_tid_ = true;
-        while (!s->shutdown_) {
-            if (s->items_.empty() || s->state_ != RUNNING || s->timer_) {
-                pthread_cond_wait(&s->cond_, &s->lock_);
-                continue;
-            }
-            ComRef<IMFPresentationClock_> clock = s->clock_;
-            LONGLONG now = 0;
-            pthread_mutex_unlock(&s->lock_);
-            if (clock) { clock.get()->GetTime(&now); clock.reset(); }
-            pthread_mutex_lock(&s->lock_);
-            if (s->items_.empty() || s->state_ != RUNNING || s->shutdown_) continue;
-            if (!s->items_.front().sample) {   /* a marker: everything before it was rendered (and presented) */
-                DWORD wait_ms = 5;
-                if (!s->r_->rateless() && !s->r_->marker_ready(now, &wait_ms)) {
-                    s->wait_cond_ms(wait_ms);
-                    continue;
-                }
-                Item i = s->items_.front();
-                s->items_.pop_front();
-                if (i.marker_type == 1 /* MFSTREAMSINK_MARKER_ENDOFSEGMENT */) s->r_->on_eos_marker();
-                s->marker_done(i, S_OK);
-                continue;
-            }
-            IMFSample_ *smp = s->items_.front().sample;
-            DWORD wait_ms = 5;
-            Renderer::Due d = s->r_->rateless() ? Renderer::RENDER : s->r_->due(smp, now, &wait_ms);
-            if (d == Renderer::WAIT) {
-                s->wait_cond_ms(wait_ms);
-                continue;
-            }
-            s->items_.pop_front();
-            if (d == Renderer::RENDER) {
-                s->render_tids_.push_back(pthread_self());
-                pthread_mutex_unlock(&s->lock_);
-                s->r_->render(smp);
-                smp->Release();
-                pthread_mutex_lock(&s->lock_);
-                s->render_over_locked();
-            } else {
-                pthread_mutex_unlock(&s->lock_);
-                smp->Release();
-                pthread_mutex_lock(&s->lock_);
-            }
-            s->request_more();
-        }
-        /* the reference first: Shutdown waits for thread_running_, and after it the caller's last Release has to be the
-         * end of the sink and of what it holds of the program */
-        bool last = !__atomic_sub_fetch(&s->int_refs_, 1, __ATOMIC_ACQ_REL);
-        s->thread_running_ = false;
-        pthread_cond_broadcast(&s->cond_);
-        pthread_mutex_unlock(&s->lock_);
+        tt::UnwindUndo pres_undo(s, presenter_unwound, /*at_end=*/true);
+        bool last = s->presenter_loop(pres_undo);
         if (last) delete s;
     }
     void wake() { pthread_cond_broadcast(&cond_); }
@@ -821,7 +877,7 @@ public:
                     pthread_cond_wait(&cond_, &lock_);   /* Win11 sweep170: sent=0; do not hang in DLL_PROCESS_DETACH */
             }
         }
-        if (t && k) t.get()->CancelTimer(k.get());
+        if (t && k) { tt::AppCall app; t.get()->CancelTimer(k.get()); }
         k.reset();
         t.reset();
         drop_items(dropped, E_ABORT_);
@@ -1718,7 +1774,7 @@ public:
     Due due(IMFSample_ *s, LONGLONG now, DWORD *wait) override
     {
         LONGLONG t = 0;
-        s->GetSampleTime(&t);
+        { tt::AppCall app; s->GetSampleTime(&t); }
         t += offset_;
         if (t <= now) return RENDER;
         *wait = wait_ms_100ns(t - now, sink->clock_rate_);
@@ -2527,7 +2583,7 @@ public:
     Due due(IMFSample_ *s, LONGLONG now, DWORD *wait) override
     {
         LONGLONG t = 0, d = 0;
-        s->GetSampleTime(&t); s->GetSampleDuration(&d);
+        { tt::AppCall app; s->GetSampleTime(&t); s->GetSampleDuration(&d); }
         if (t > now) { *wait = wait_ms_100ns(t - now, sink->clock_rate_); return WAIT; }
         if (d <= 0) d = 333333;
         if (t + d < now - 500000 && frame_time_ >= 0) return DROP;   /* more than a frame and 50 ms late */

@@ -1,5 +1,6 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/read_once.h"
 #include "util/poll_eintr.h"
 #include "util/known_wait.h"
 #include "util/fd_io.h"
@@ -136,8 +137,13 @@ struct sref_array {
     explicit sref_array(size_t c) : n(c > 32 ? 0 : c), p(small)
     {
         for (size_t i = 0; i < n; i++) new (&small[i]) sref;
-        if (c > 32) { big.reset(new sref[c]); p = big.get(); for (size_t i = 0; i < c; i++) p[i].mark = (uintptr_t)this; }
+        if (c > 32) {
+            big.reset(c <= SIZE_MAX / sizeof(sref) ? new (std::nothrow) sref[c] : nullptr);
+            p = big.get();
+            if (p) for (size_t i = 0; i < c; i++) p[i].mark = (uintptr_t)this;
+        }
     }
+    bool ok() const { return p != nullptr; }
     ~sref_array() { for (size_t i = n; i-- > 0;) small[i].~sref(); }
 };
 
@@ -863,7 +869,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
             if (!peers.empty()) {
                 sref_array peer_refs(peers.size());
                 size_t npinned = 0;
-                for (size_t i = 0; i < peers.size(); i++) {
+                if (peer_refs.ok()) for (size_t i = 0; i < peers.size(); i++) {
                     if (!peers[i]->u.file.sock) continue;
                     peer_refs.p[i].o = std::move(peers[i]);
                     peer_refs.p[i].s = peer_refs.p[i].o->u.file.sock;
@@ -2544,6 +2550,7 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
         else if (!timeout_ns) return 0;
     }
 }
+static constexpr size_t MAX_POLL_FDS = 1u << 20;
 static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *es, const WS_TIMEVAL *tv)
 {
     if (not_started()) return SOCKET_ERROR;
@@ -2555,12 +2562,17 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         WS_FD_SET *set = sets[i];
         if (!set) continue;
         if (!user_writable(set, sizeof set->fd_count)) return fault();
-        UINT n = set->fd_count;
+        UINT n = 0;
+        tt_read_once(n, &set->fd_count);
         if (n > (SIZE_MAX - offsetof(WS_FD_SET, fd_array)) / sizeof(SOCKET)) return fault();
-        if (n && !user_writable(set, offsetof(WS_FD_SET, fd_array) + (size_t)n * sizeof(SOCKET))) return fault();
-        if (n > SIZE_MAX - cap) return fault();
+        if (n && !user_writable(set, offsetof(WS_FD_SET, fd_array) + sizeof(SOCKET))) return fault();
         counts[i] = n;
+        if (n > SIZE_MAX - cap) return fault();
         cap += n;
+    }
+    if (cap > MAX_POLL_FDS) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+    for (int i = 0; i < 3; i++) {
+        if (counts[i] && !user_writable(sets[i], offsetof(WS_FD_SET, fd_array) + (size_t)counts[i] * sizeof(SOCKET))) return fault();
     }
     int64_t timeout_ns = -1;
     if (tv) {
@@ -2569,21 +2581,34 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
         timeout_ns = std::max<int64_t>(tv->tv_sec * 1000000000LL + tv->tv_usec * 1000LL, 0);
     }
     /* poll() avoids FD_SETSIZE limits; rebuild Windows' arrays afterwards */
-    pollfd psmall[8]; std::vector<pollfd> pbig;
-    SOCKET ssmall[8]; std::vector<SOCKET> sbig;
-    int osmall[8]; std::vector<int> obig;
-    bool gsmall[8] = {}; std::vector<char> gbig;
+    pollfd psmall[8]; std::unique_ptr<pollfd[]> pbig;
+    SOCKET ssmall[8]; std::unique_ptr<SOCKET[]> sbig;
+    int osmall[8]; std::unique_ptr<int[]> obig;
+    bool gsmall[8] = {}; std::unique_ptr<bool[]> gbig;
     pollfd *pfd = psmall; SOCKET *sock = ssmall; int *owner = osmall; bool *gone = gsmall;   /* owner: bitmask of which sets the socket came from */
-    if (cap > 8) { pbig.resize(cap); sbig.resize(cap); obig.resize(cap); gbig.assign(cap, 0); pfd = pbig.data(); sock = sbig.data(); owner = obig.data(); gone = (bool *)gbig.data(); }
-    std::vector<size_t> htab;
+    if (cap > 8) {
+        pbig.reset(new (std::nothrow) pollfd[cap]);
+        sbig.reset(new (std::nothrow) SOCKET[cap]);
+        obig.reset(new (std::nothrow) int[cap]);
+        gbig.reset(new (std::nothrow) bool[cap]());
+        if (!pbig || !sbig || !obig || !gbig) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        pfd = pbig.get(); sock = sbig.get(); owner = obig.get(); gone = gbig.get();
+    }
+    std::unique_ptr<size_t[]> htab;
     size_t hmask = 0;
     unsigned hshift = 64 - 7;
     if (cap > 64) {
         size_t sz = 128;
         while (sz / 2 < cap && sz <= (SIZE_MAX >> 1)) { sz <<= 1; hshift--; }
-        if (sz > cap) { htab.assign(sz, SIZE_MAX); hmask = sz - 1; }
+        if (sz > cap) {
+            htab.reset(new (std::nothrow) size_t[sz]);
+            if (!htab) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+            std::fill_n(htab.get(), sz, SIZE_MAX);
+            hmask = sz - 1;
+        }
     }
     sref_array refs(cap);
+    if (!refs.ok()) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     size_t cnt = 0;
     bool bad = false;
     auto add = [&](WS_FD_SET *set, UINT n, int bit, short ev) {
@@ -2695,9 +2720,13 @@ again:
 }
 static WINAPI int tt___WSAFDIsSet(SOCKET s, WS_FD_SET *set)
 {
-    if (!set) return 0;
+    if (!set || !user_readable(set, sizeof set->fd_count)) return 0;
+    UINT n = 0;
+    tt_read_once(n, &set->fd_count);
+    if (!n || n > (SIZE_MAX - offsetof(WS_FD_SET, fd_array)) / sizeof(SOCKET)) return 0;
     const SOCKET *arr = (const SOCKET *)((const char *)set + offsetof(WS_FD_SET, fd_array));
-    for (UINT i = 0; i < set->fd_count; i++) if (arr[i] == s) return 1;
+    if (!user_readable(arr, (size_t)n * sizeof(SOCKET))) return 0;
+    for (UINT i = 0; i < n; i++) if (arr[i] == s) return 1;
     return 0;
 }
 
@@ -2711,12 +2740,20 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
 {
     if (not_started()) return SOCKET_ERROR;
     if (!n) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: an empty array slept for the timeout and succeeded */
-    if ((size_t)n > SIZE_MAX / sizeof *fds || !user_writable(fds, n * sizeof *fds)) return fault();
-    pollfd psmall[32]; std::vector<pollfd> pbig;
-    bool gsmall[32] = {}; std::vector<char> gbig;
+    if (!fds || (size_t)n > SIZE_MAX / sizeof *fds || !user_writable(fds, sizeof *fds)) return fault();
+    if (n > MAX_POLL_FDS) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+    if (!user_writable(fds, (size_t)n * sizeof *fds)) return fault();
+    pollfd psmall[32]; std::unique_ptr<pollfd[]> pbig;
+    bool gsmall[32] = {}; std::unique_ptr<bool[]> gbig;
     pollfd *p = psmall; bool *gone = gsmall;
-    if (n > 32) { pbig.resize(n); gbig.assign(n, 0); p = pbig.data(); gone = (bool *)gbig.data(); }
+    if (n > 32) {
+        pbig.reset(new (std::nothrow) pollfd[n]);
+        gbig.reset(new (std::nothrow) bool[n]());
+        if (!pbig || !gbig) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        p = pbig.get(); gone = gbig.get();
+    }
     sref_array refs(n);
+    if (!refs.ok()) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     ULONG valid_cnt = 0;
     bool bad_events = false;
     for (ULONG i = 0; i < n; i++) {
@@ -2815,11 +2852,15 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
 /* a WSABUF array as host iovecs: up to 16 on the stack, so a send or receive allocates nothing
  * (bug: every WSASend/WSARecv(From) built a std::vector; a huge count aborted the process) */
 struct iov_list {
-    iovec small[16]; std::vector<iovec> big; iovec *p = small; DWORD n = 0;   /* n: the entries filled (use it, not the caller's count again) */
+    iovec small[16]; std::unique_ptr<iovec[]> big; iovec *p = small; DWORD n = 0;   /* n: the entries filled (use it, not the caller's count again) */
     bool set(const tt_sock *s, const WSABUF *b, DWORD count)
     {
         if (!bufs_ok(b, count, s)) return false;
-        if (count > 16) { big.resize(count); p = big.data(); }
+        if (count > 16) {
+            big.reset(new (std::nothrow) iovec[count]);
+            if (!big) { set_wsa(WSAENOBUFS); return false; }
+            p = big.get();
+        }
         for (DWORD i = 0; i < count; i++) p[i] = { b[i].buf, b[i].len };
         n = count;
         return true;

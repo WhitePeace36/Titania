@@ -1,5 +1,6 @@
 /* ws2_32_ws1.cpp: Winsock 1.1 leftovers, A variants, wsock32, catalogue administration (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/read_once.h"
 #include "util/svc_main.h"
@@ -64,7 +65,7 @@ static WINAPI DWORD post_thread_main(void *)
         post_item it = post_queue.front();
         post_queue.pop_front();
         pthread_mutex_unlock(&post_lock);
-        it.fn(it.h, it.msg, it.wp, it.lp);
+        { tt::AppCall app; it.fn(it.h, it.msg, it.wp, it.lp); }
     }
 }
 bool tt_ws2::post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -922,14 +923,40 @@ static std::vector<char> hostent_blob(const std::string &name, const std::vector
     h->h_name = (char *)no;
     return b;
 }
+static bool rnr_copy_wstr(const WCHAR *p, std::string &out)
+{
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(p, 32768, &n)) return false;
+    std::u16string tmp(n, u'\0');
+    if (n && !tt_peek_copy(tmp.data(), p, n * sizeof(WCHAR))) return false;
+    tt::U8 u8((const WCHAR *)tmp.c_str());
+    if (!u8.c_str()) return false;
+    out = u8.c_str();
+    return true;
+}
+static bool rnr_copy_astr(const char *p, std::string &out)
+{
+    size_t n = 0;
+    if (!tt_safe_cstrnlen(p, 32768, &n)) return false;
+    out.assign(n, '\0');
+    if (n && !tt_peek_copy(out.data(), p, n)) return false;
+    return true;
+}
 static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags, HANDLE *out)
 {
-    if (!q || !out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (q->dwSize < sizeof(WS_QUERYSET)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    DWORD ns = q->dwNameSpace;
+    if (!q || !out || !user_readable(q, sizeof *q) || !user_writable(out, sizeof *out)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    WS_QUERYSET qs;
+    memcpy(&qs, q, sizeof qs);
+    if (qs.dwSize < sizeof(WS_QUERYSET)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    DWORD ns = qs.dwNameSpace;
+    WS_GUID cls_buf = nla_service_class;   /* no class: the network list (Windows) */
+    if (qs.lpServiceClassId) {
+        if (!user_readable(qs.lpServiceClassId, sizeof(WS_GUID))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        memcpy(&cls_buf, qs.lpServiceClassId, sizeof cls_buf);
+    }
+    const WS_GUID *cls = &cls_buf;
     rnr_lookup *l = new rnr_lookup();
     l->flags = flags;
-    const WS_GUID *cls = q->lpServiceClassId ? q->lpServiceClassId : &nla_service_class;   /* no class: the network list (Windows) */
     if (tt_guid_eq(cls, &nla_service_class) && (ns == NS_ALL || ns == NS_NLA)) {
         /* the connected adapters with an address (bug: also those without a carrier), Internet as iphlpapi and the
          * Network List Manager report it (netlist.h; bug: always unknown) */
@@ -973,7 +1000,15 @@ static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags,
         l->results.push_back(r);
     } else { delete l; set_wsa(WSASERVICE_NOT_FOUND); return SOCKET_ERROR; }
     { tt::ScopedLock lk(rnr_lock); rnr_live.push_back(l); }
-    *out = (HANDLE)l;
+    if (!tt_poke(out, (HANDLE)l)) {
+        {
+            tt::ScopedLock lk(rnr_lock);
+            for (size_t i = 0; i < rnr_live.size(); i++)
+                if (rnr_live[i] == l) { rnr_live.erase(rnr_live.begin() + (long)i); break; }
+        }
+        delete l;
+        return fault();
+    }
     return 0;
 }
 static rnr_lookup *rnr_get(HANDLE h)
@@ -1053,19 +1088,27 @@ static int rnr_next(HANDLE h, DWORD flags, DWORD *len, void *res, bool wide)
 static WINAPI int tt_WSALookupServiceBeginW(WS_QUERYSET *q, DWORD flags, HANDLE *h)
 {
     if (not_started()) return SOCKET_ERROR;
-    if (h) *h = nullptr;
+    if (!q || !h || !user_readable(q, sizeof *q) || !user_writable(h, sizeof *h)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    *h = nullptr;
+    WS_QUERYSET qs;
+    memcpy(&qs, q, sizeof qs);
     std::string inst;
-    if (q && q->dwSize >= sizeof *q && q->lpszServiceInstanceName) { tt::U8 n((const WCHAR *)q->lpszServiceInstanceName); inst = n.c_str(); }
-    return rnr_begin(q, inst, flags, h);
+    if (qs.dwSize >= sizeof qs && qs.lpszServiceInstanceName && !rnr_copy_wstr((const WCHAR *)qs.lpszServiceInstanceName, inst))
+        return fault();
+    return rnr_begin(&qs, inst, flags, h);
 }
 static WINAPI int tt_WSALookupServiceBeginA(WS_QUERYSET *q, DWORD flags, HANDLE *h)
 {
     if (!q || !user_readable(q, sizeof *q)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (not_started()) return SOCKET_ERROR;
-    if (h) *h = nullptr;
+    if (!h || !user_writable(h, sizeof *h)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    *h = nullptr;
+    WS_QUERYSET qs;
+    memcpy(&qs, q, sizeof qs);
     std::string inst;
-    if (q->dwSize >= sizeof *q && q->lpszServiceInstanceName) inst = (const char *)q->lpszServiceInstanceName;
-    return rnr_begin(q, inst, flags, h);
+    if (qs.dwSize >= sizeof qs && qs.lpszServiceInstanceName && !rnr_copy_astr((const char *)qs.lpszServiceInstanceName, inst))
+        return fault();
+    return rnr_begin(&qs, inst, flags, h);
 }
 static WINAPI int tt_WSALookupServiceNextW(HANDLE h, DWORD flags, DWORD *len, void *res)
 {
@@ -1096,16 +1139,23 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
     if (not_started()) return SOCKET_ERROR;
     { tt::ScopedLock lk(rnr_lock); if (!rnr_get(h)) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; } }
     if (code != 0x88000019 /* SIO_NSP_NOTIFY_CHANGE */) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+    if (ret && !user_writable(ret, sizeof *ret)) return fault();
+    WS_COMPLETION comp = {};
+    if (c) {
+        if (!user_readable(c, sizeof *c)) return fault();
+        memcpy(&comp, c, sizeof comp);
+    }
     if (ret) *ret = 0;
     auto notify = (DWORD (WINAPI *)(HANDLE *, WSAOV *))tt_builtin_lookup("iphlpapi", "NotifyAddrChange");
-    if (!c || c->Type == 0 /* NSP_NOTIFY_IMMEDIATELY */) {   /* blocks until a change */
+    if (!c || comp.Type == 0 /* NSP_NOTIFY_IMMEDIATELY */) {   /* blocks until a change */
         DWORD r = notify(nullptr, nullptr);
         if (r) { set_wsa((int)r); return SOCKET_ERROR; }
         return 0;
     }
-    if (c->Type != 2 /* NSP_NOTIFY_EVENT */ || !c->Parameters.Event.lpOverlapped) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+    if (comp.Type != 2 /* NSP_NOTIFY_EVENT */ || !comp.Parameters.Event.lpOverlapped) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+    if (!user_writable(comp.Parameters.Event.lpOverlapped, sizeof(WSAOV))) return fault();
     HANDLE hh = nullptr;
-    DWORD r = notify(&hh, c->Parameters.Event.lpOverlapped);
+    DWORD r = notify(&hh, comp.Parameters.Event.lpOverlapped);
     if (r != WSA_IO_PENDING) { set_wsa((int)r); return SOCKET_ERROR; }
     set_wsa(WSA_IO_PENDING);
     return SOCKET_ERROR;
@@ -1114,11 +1164,14 @@ static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void
 typedef struct { WS_GUID NSProviderId; DWORD dwNameSpace; BOOL fActive; DWORD dwVersion; void *lpszIdentifier; } WS_NSINFO;
 static int enum_ns(DWORD *len, void *buf, bool wide)
 {
-    if (!len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     static const struct { const WS_GUID *id; DWORD ns; const char *name; } p[2] = { { &ns_dns_provider, NS_DNS, "Tcpip" }, { &ns_nla_provider, NS_NLA, "Network Location Awareness Legacy" } };
     size_t need = 2 * sizeof(WS_NSINFO);
     for (auto &x : p) need += (strlen(x.name) + 1) * (wide ? 2 : 1);
-    if (!buf || *len < need) { *len = (DWORD)need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    DWORD have = 0;
+    tt_read_once(have, len);
+    if (!buf || have < need) { *len = (DWORD)need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!user_writable(buf, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     WS_NSINFO *n = (WS_NSINFO *)buf;
     char *s = (char *)(n + 2);
     for (int i = 0; i < 2; i++) {
@@ -1138,19 +1191,26 @@ static WINAPI int tt_WSASetServiceA(void *q, int op, DWORD flags) { return tt_WS
  * lookups above for NS_DNS, as ws2_32 does when it loads the provider. The calls need no WSAStartup. */
 #define WSAEINVALIDPROVIDER 10105
 #define WSAEPROVIDERFAILEDINIT 10106
-static bool nsp_ours(const WS_GUID *prov) { if (tt_guid_eq(prov, &ns_dns_provider)) return true; set_wsa(WSAEINVALIDPROVIDER); return false; }
+static bool nsp_ours(const WS_GUID *prov)
+{
+    if (!prov || !user_readable(prov, sizeof *prov)) { set_wsa(WSAEFAULT); return false; }
+    if (tt_guid_eq(prov, &ns_dns_provider)) return true;
+    set_wsa(WSAEINVALIDPROVIDER);
+    return false;
+}
 static WINAPI int nsp_cleanup(WS_GUID *prov) { return nsp_ours(prov) ? 0 : SOCKET_ERROR; }
 static WINAPI int nsp_lookup_begin(WS_GUID *prov, WS_QUERYSET *q, void *cls, DWORD flags, HANDLE *h)
 {
     (void)cls;
     if (!nsp_ours(prov)) return SOCKET_ERROR;
-    if (!q || !h) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!q || !h || !user_readable(q, sizeof *q) || !user_writable(h, sizeof *h)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     *h = nullptr;
-    if (q->dwSize < sizeof *q) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    WS_QUERYSET dq = *q;
+    WS_QUERYSET dq;
+    memcpy(&dq, q, sizeof dq);
+    if (dq.dwSize < sizeof dq) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     dq.dwNameSpace = NS_DNS;
     std::string inst;
-    if (dq.lpszServiceInstanceName) { tt::U8 n((const WCHAR *)dq.lpszServiceInstanceName); inst = n.c_str(); }
+    if (dq.lpszServiceInstanceName && !rnr_copy_wstr((const WCHAR *)dq.lpszServiceInstanceName, inst)) return fault();
     return rnr_begin(&dq, inst, flags, h);
 }
 static WINAPI int nsp_lookup_next(HANDLE h, DWORD flags, DWORD *len, void *res) { return rnr_next(h, flags, len, res, true); }
@@ -1165,8 +1225,12 @@ static int class_info(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf, bool wi
 static WINAPI int nsp_get_class_info(WS_GUID *prov, DWORD *len, void *info)
 {
     if (!nsp_ours(prov)) return SOCKET_ERROR;
-    if (!len || !info || !*(WS_GUID **)info) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    WS_GUID id = **(WS_GUID **)info;
+    if (!len || !info || !user_readable(info, sizeof(WS_GUID *))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    WS_GUID *idp = nullptr;
+    memcpy(&idp, info, sizeof idp);
+    if (!idp || !user_readable(idp, sizeof(WS_GUID))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    WS_GUID id;
+    memcpy(&id, idp, sizeof id);
     return class_info(prov, &id, len, info, true);
 }
 static WINAPI int nsp_ioctl(HANDLE h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WS_COMPLETION *c, void *thread)
@@ -1174,7 +1238,7 @@ static WINAPI int nsp_ioctl(HANDLE h, DWORD code, void *in, DWORD inl, void *out
 typedef struct { DWORD cbSize, dwMajorVersion, dwMinorVersion; void *fn[9]; } WS_NSP_ROUTINE;
 static WINAPI int tt_NSPStartup(WS_GUID *prov, WS_NSP_ROUTINE *r)
 {
-    if (!prov || !r) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!prov || !r || !user_readable(prov, sizeof *prov) || !user_writable(r, sizeof *r)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (!nsp_ours(prov)) return SOCKET_ERROR;
     r->cbSize = sizeof *r; r->dwMajorVersion = 2; r->dwMinorVersion = 0;
     void *fn[9] = { (void *)nsp_cleanup, (void *)nsp_lookup_begin, (void *)nsp_lookup_next, (void *)tt_WSALookupServiceEnd, (void *)nsp_set_service,
@@ -1364,7 +1428,10 @@ static int class_name(const WS_GUID *id, DWORD *len, void *name, bool wide)
     else if (tt_guid_eq(id, &nla_service_class)) s = "NLA";
     else { int k = svcid_kind(id); if ((k != 9 && k != 10) || name_by_type(id, s)) { set_wsa(WSATYPE_NOT_FOUND); return SOCKET_ERROR; } }
     DWORD need = (DWORD)((s.size() + 1) * (wide ? 2 : 1));
-    if (!name || *len < need) { *len = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    DWORD have = 0;
+    tt_read_once(have, len);
+    if (!name || have < need) { *len = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!user_writable(name, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (wide) tt_utf8_to_utf16(s.c_str(), -1, (WCHAR *)name, (int)s.size() + 1); else memcpy(name, s.c_str(), s.size() + 1);
     *len = need;
     return 0;
@@ -1381,7 +1448,10 @@ static int class_info(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf, bool wi
     DWORD nl = 0;
     if (class_name(id, &nl, nullptr, wide) && wsa_error != WSAEFAULT) return SOCKET_ERROR;
     DWORD need = (DWORD)(2 * sizeof(void *) + 2 * sizeof(void *) + sizeof(WS_GUID)) + nl;
-    if (!buf || *len < need) { *len = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    DWORD have = 0;
+    tt_read_once(have, len);
+    if (!buf || have < need) { *len = need; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!user_writable(buf, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     memset(buf, 0, need);
     struct { WS_GUID *cls; void *name; DWORD count; void *infos; } *ci = (decltype(ci))buf;
     WS_GUID *g = (WS_GUID *)((char *)buf + 4 * sizeof(void *));
