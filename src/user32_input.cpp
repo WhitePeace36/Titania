@@ -1271,7 +1271,7 @@ static void cursor_moved(POINT old, POINT cur)
     post_mouse(t, WM_MOUSEMOVE, 0);
     in_system_cursor_move = prev_sys;
 }
-static WINAPI __attribute__((noinline)) BOOL set_cursor_pos_slow(int x, int y)
+WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
 {
     /* the cursor stays on the virtual screen (Windows clamps, it never fails) */
     RECT v = monitor_rect(0);
@@ -1323,10 +1323,6 @@ static WINAPI __attribute__((noinline)) BOOL set_cursor_pos_slow(int x, int y)
         }
     }
     return TRUE;
-}
-WINAPI TT_NOSP BOOL tt_user32::tt_SetCursorPos(int x, int y)
-{
-    return set_cursor_pos_slow(x, y);
 }
 static WINAPI BOOL tt_ClipCursor(const RECT *r)
 {

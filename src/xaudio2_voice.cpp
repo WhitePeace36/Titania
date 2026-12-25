@@ -501,7 +501,7 @@ template <class I> class SourceVoiceT : public VoiceImpl<I> {
 protected:
     using VoiceImpl<I>::v_;
     using VoiceImpl<I>::e;
-    WINAPI __attribute__((noinline)) void get_state_locked(void **ctx_out, UINT32 *qsz_out, UINT64 *played_out)
+    WINAPI __attribute__((noinline, cold)) void get_state_locked(void **ctx_out, UINT32 *qsz_out, UINT64 *played_out)
     {
         EngineHold l(e()->lock);
         *ctx_out = v_->q.empty() ? nullptr : v_->q.front().b.pContext;
@@ -515,7 +515,22 @@ protected:
         void *ctx = nullptr;
         UINT32 qsz = 0;
         UINT64 played = 0;
-        get_state_locked(&ctx, &qsz, &played);
+        bool ok = false;
+        for (int tries = 0; tries < 8; tries++) {
+            uint32_t s1 = __atomic_load_n(&v_->state_seq, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(s1 & 1u, 0)) { __builtin_ia32_pause(); continue; }
+            ctx = __atomic_load_n(&v_->state_ctx, __ATOMIC_RELAXED);
+            qsz = __atomic_load_n(&v_->state_qsz, __ATOMIC_RELAXED);
+            if (!(flags & XAUDIO2_VOICE_NOSAMPLESPLAYED))
+                played = __atomic_load_n(&v_->state_played, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&v_->state_seq, __ATOMIC_RELAXED) == s1, 1)) {
+                ok = true;
+                break;
+            }
+            __builtin_ia32_pause();
+        }
+        if (__builtin_expect(!ok, 0)) get_state_locked(&ctx, &qsz, &played);
         st->pCurrentBufferContext = ctx;
         st->BuffersQueued = qsz;
         if (!(flags & XAUDIO2_VOICE_NOSAMPLESPLAYED)) st->SamplesPlayed = played;
@@ -586,6 +601,7 @@ public:
             if (q.loop_end > q.total || q.loop_begin >= q.loop_end) return XAUDIO2_E_INVALID_CALL;
         } else if (bl.LoopBegin || bl.LoopLength) return XAUDIO2_E_INVALID_CALL;
         v_->q.push_back(std::move(q));
+        v_->publish_state();
         return S_OK;
     }
     HRESULT WINAPI FlushSourceBuffers() override
@@ -595,6 +611,7 @@ public:
         size_t keep = v_->started && !v_->q.empty() && v_->q.front().started ? 1 : 0;   /* a running voice keeps the buffer it plays */
         size_t old = v_->flushed.size();   /* entries already reported (a flush from OnBufferEnd) keep their place */
         while (v_->q.size() > keep) { void *ctx = v_->q.back().b.pContext; v_->flushed.push_back(ctx); v_->q.pop_back(); }
+        v_->publish_state();
         std::reverse(v_->flushed.begin() + (ptrdiff_t)old, v_->flushed.end());   /* in queue order */
         if (!v_->started) { v_->was.started = false; v_->was.tails = v_->tails; }   /* HELD: what comes now is not for the pass that runs */
         if (!keep) {

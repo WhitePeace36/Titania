@@ -995,7 +995,7 @@ public:
         st(&drop_to_, ld(&w_));
         __atomic_add_fetch(&flush_seq_, 1, __ATOMIC_ACQ_REL);
     }
-    uint32_t buffered_frames(uint32_t period) override
+    uint32_t WINAPI TT_NOSP buffered_frames(uint32_t period) override
     {
         uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
         return period + (q > period ? q : period);
@@ -1007,9 +1007,10 @@ public:
         return w > eff_r ? (uint32_t)(w - eff_r) : 0;
     }
     uint32_t underrun_seq() const override { return __atomic_load_n(&underrun_seq_, __ATOMIC_ACQUIRE); }
-    uint32_t writable() override
+    uint32_t WINAPI TT_NOSP writable() override
     {
-        uint64_t target = buffered_frames(period_);
+        uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
+        uint64_t target = (uint64_t)period_ + (q > period_ ? q : period_);
         if (target > cap_) target = cap_;
         uint64_t w = ld(&w_), r = ld(&r_), dt = ld(&drop_to_);
         uint64_t eff_r = dt > r ? dt : r;
@@ -1052,7 +1053,13 @@ public:
     uint64_t latency_frames() override { return lat_ ? lat_ : quantum_; }
     uint32_t quantum_frames() override { return __atomic_load_n(&quantum_, __ATOMIC_RELAXED); }
     uint32_t wake_seq() const override { return __atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE); }
-    void wake() override { notify_waiter(false); }
+    WINAPI __attribute__((noinline, cold)) void wake_slow_ms() { notify_waiter(false); }
+    void WINAPI TT_NOSP wake() override
+    {
+        if (__builtin_expect(virt_, 0)) { wake_slow_ms(); return; }
+        __atomic_add_fetch(&wake_seq_, 1, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&waiters_, __ATOMIC_SEQ_CST) != 0, 0)) wake_slow_ms();
+    }
     void rest(bool on) override { __atomic_store_n(&rest_, on, __ATOMIC_RELAXED); }
     int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono) override
     {
@@ -1122,6 +1129,7 @@ public:
         uint32_t q = __atomic_load_n(&mock_audio.quantum, __ATOMIC_ACQUIRE);
         auto *s = new MockAudioStream(loopback || flow == 1, f, period_frames, q);
         s->refused_ = !wait && __atomic_load_n(&mock_audio.refuse, __ATOMIC_ACQUIRE);
+        if (s->refused_) __atomic_store_n(&s->invalidated_flag_, true, __ATOMIC_RELEASE);
         return s;
     }
     void set_volume(const std::string &, int, const tt_audio_be::Volume &) override {}
@@ -1437,7 +1445,6 @@ void session_volume_changed(Session *s, const GUID *ctx)
 pthread_mutex_t g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<AudioClient *> g_clients;
 
-#define TT_NOSP __attribute__((no_stack_protector))
 struct ClientLock {
     uint32_t w = 0;   /* 0=free, 1=held, 2=contended */
     static WINAPI __attribute__((noinline, cold)) void lock_slow(uint32_t *lk)
@@ -1824,10 +1831,6 @@ public:
             if (n > first) memcpy(ring_, staging_.data() + (size_t)first * fmt_.block, (size_t)(n - first) * fmt_.block);
         }
     }
-    WINAPI __attribute__((noinline)) void release_buffer_wake_ms()
-    {
-        if (resting() || stream_->writable() > 0) stream_->wake();
-    }
     HRESULT WINAPI TT_NOSP get_buffer(UINT32 n, BYTE **data)
     {
         if (__builtin_expect(!data, 0)) return E_POINTER;
@@ -1860,7 +1863,8 @@ public:
         UINT32 nw = wpos_ + n;
         wpos_ = nw >= bufsize_ ? nw - bufsize_ : nw;
         held_ += n;
-        if (__builtin_expect(started_ && !capture_ && stream_ != nullptr, 0)) release_buffer_wake_ms();
+        if (started_ && !capture_ && stream_ != nullptr && (resting() || stream_->writable() > 0))
+            stream_->wake();
         empty_ticks_ = 0;
         return S_OK;
     }
@@ -2928,9 +2932,14 @@ private:
     __attribute__((always_inline)) bool gone_fast_ms() const
     {
         if (__builtin_expect(__atomic_load_n(&invalidated_, __ATOMIC_ACQUIRE), 0)) return true;
-        if (__builtin_expect(stream_ != nullptr || follow_default() ||
-                             __atomic_load_n(&device()->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE, 0))
+        if (__builtin_expect(stream_ != nullptr && __atomic_load_n(&stream_->invalidated_flag_, __ATOMIC_ACQUIRE), 0))
             return gone_ms();
+        if (follow_default()) {
+            if (__builtin_expect(__atomic_load_n(&be.no_def_since[flow_], __ATOMIC_ACQUIRE) != 0, 0))
+                return gone_ms();
+        } else if (__builtin_expect(__atomic_load_n(&device()->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE, 0)) {
+            return gone_ms();
+        }
         return false;
     }
     bool gone() const

@@ -358,6 +358,21 @@ static void test_cursor_and_msgwait_parity(void)
     SetLastError(0);
     CHECK(!GetPhysicalCursorPos(NULL) && GetLastError() == ERROR_NOACCESS, "GetPhysicalCursorPos(NULL)");
 
+    /* Exercise PMv2 g_phys_eq_pm 0-spill fast path in GetPhysicalCursorPos */
+    {
+        typedef BOOL (WINAPI *SetProcDpiCtx_t)(HANDLE);
+        SetProcDpiCtx_t pSetDpi = (SetProcDpiCtx_t)(void *)GetProcAddress(GetModuleHandleA("user32.dll"), "SetProcessDpiAwarenessContext");
+        if (pSetDpi) {
+            pSetDpi((HANDLE)(intptr_t)-4 /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */);
+            /* First call populates g_phys_eq_pm = true; subsequent calls take the 0-spill fast path. */
+            CHECK(GetPhysicalCursorPos(&p2) && p2.x == 321 && p2.y == 111, "PMv2 GetPhysicalCursorPos prime=(%ld,%ld)", (long)p2.x, (long)p2.y);
+            for (int i = 0; i < 64; i++)
+                CHECK(GetPhysicalCursorPos(&p2) && p2.x == 321 && p2.y == 111, "PMv2 GetPhysicalCursorPos fast #%d=(%ld,%ld)", i, (long)p2.x, (long)p2.y);
+            CHECK(SetCursorPos(200, 150), "PMv2 SetCursorPos(200,150)");
+            CHECK(GetPhysicalCursorPos(&p2) && p2.x == 200 && p2.y == 150, "PMv2 GetPhysicalCursorPos after move=(%ld,%ld)", (long)p2.x, (long)p2.y);
+        }
+    }
+
     /* MsgWaitForMultipleObjectsEx fast path */
     MSG m;
     while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
@@ -483,6 +498,16 @@ static void test_xaudio2_getstate_parity(void)
                   "SourceVoice::GetState NOSAMPLESPLAYED");
             sv->lpVtbl->GetState(sv, &st, 0);
             CHECK(st.SamplesPlayed == 0 && st.BuffersQueued == 1, "SourceVoice::GetState full");
+            /* Submit a second buffer, verify BuffersQueued == 2, then FlushSourceBuffers -> 0 */
+            b.pContext = (void *)(uintptr_t)0x5678u;
+            CHECK(SUCCEEDED(sv->lpVtbl->SubmitSourceBuffer(sv, &b, NULL)), "SubmitSourceBuffer #2");
+            sv->lpVtbl->GetState(sv, &st, 0);
+            CHECK(st.pCurrentBufferContext == (void *)(uintptr_t)0x1234u && st.BuffersQueued == 2,
+                  "SourceVoice::GetState 2 queued (ctx=%p q=%u)", st.pCurrentBufferContext, st.BuffersQueued);
+            CHECK(SUCCEEDED(sv->lpVtbl->FlushSourceBuffers(sv)), "FlushSourceBuffers");
+            sv->lpVtbl->GetState(sv, &st, 0);
+            CHECK(st.pCurrentBufferContext == NULL && st.BuffersQueued == 0,
+                  "SourceVoice::GetState after Flush (ctx=%p q=%u)", st.pCurrentBufferContext, st.BuffersQueued);
             sv->lpVtbl->DestroyVoice(sv);
         }
         ((XA2_Src_ *)mv)->lpVtbl->DestroyVoice(mv);
@@ -606,8 +631,88 @@ static void test_wasapi_render_parity(void)
     if (SUCCEEDED(hr)) pUninit();
 }
 
-int main(void)
+/* ---- 4. H9P-5: Synthetic pad batched evdev dispatch + disconnect (-1) race guard ---- */
+static const GUID kGUID_XAxis = { 0xA36D02E0, 0xC9F3, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
+static const GUID kGUID_Button = { 0xA36D02F0, 0xC9F3, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
+typedef struct { DWORD dwSize; GUID guidInstance, guidProduct; DWORD dwDevType; WCHAR tszInstanceName[260], tszProductName[260]; GUID guidFFDriver; WORD wUsagePage, wUsage; } DIDEVINSTW_;
+typedef struct { GUID inst; int found; } PadFindCtx;
+static BOOL WINAPI find_pad_cb(const void *p, void *ctx)
 {
+    const DIDEVINSTW_ *di = (const DIDEVINSTW_ *)p;
+    PadFindCtx *fc = (PadFindCtx *)ctx;
+    if ((di->dwDevType & 0xFFu) >= 0x14u) {
+        fc->inst = di->guidInstance;
+        fc->found = 1;
+        return FALSE;
+    }
+    return TRUE;
+}
+static int run_pad_batch_mode(const char *sig_file)
+{
+    HMODULE hDi = LoadLibraryA("dinput8.dll");
+    CHECK(hDi != NULL, "pad: load dinput8.dll");
+    if (!hDi) return 1;
+    DirectInput8Create_t pCreate = (DirectInput8Create_t)(void *)GetProcAddress(hDi, "DirectInput8Create");
+    DI8W_ *di = NULL;
+    CHECK(pCreate && SUCCEEDED(pCreate(GetModuleHandleW(NULL), 0x0800, &kIID_IDirectInput8W, (void **)&di, NULL)) && di, "pad: DirectInput8Create");
+    if (!di) return 1;
+
+    PadFindCtx fc = {};
+    for (int t = 0; t < 200 && !fc.found; t++) {
+        di->lpVtbl->EnumDevices(di, 4 /* DI8DEVCLASS_GAMECTRL */, find_pad_cb, &fc, 1 /* DIEDFL_ATTACHEDONLY */);
+        if (!fc.found) Sleep(10);
+    }
+    CHECK(fc.found == 1, "pad: discovered synthetic joystick");
+    if (fc.found) {
+        DIDev8W_ *dev = NULL;
+        CHECK(SUCCEEDED(di->lpVtbl->CreateDevice(di, &fc.inst, (void **)&dev, NULL)) && dev, "pad: CreateDevice");
+        if (dev) {
+            DIOBJFMT_ objs[2] = {
+                { &kGUID_XAxis,  0, 0x00000002u | 0x00FFFF00u /* ABSAXIS | ANYINSTANCE */, 0 },
+                { &kGUID_Button, 4, 0x00000004u | 0x00FFFF00u /* BUTTON  | ANYINSTANCE */, 0 },
+            };
+            DIDATAFMT_ df = { sizeof(DIDATAFMT_), sizeof(DIOBJFMT_), 0x1, 8, 2, objs };
+            CHECK(SUCCEEDED(dev->lpVtbl->SetDataFormat(dev, &df)), "pad: SetDataFormat");
+            CHECK(SUCCEEDED(dev->lpVtbl->SetCooperativeLevel(dev, NULL, 0x2 | 0x8)), "pad: SetCooperativeLevel");
+            CHECK(SUCCEEDED(dev->lpVtbl->Acquire(dev)), "pad: Acquire");
+
+            /* Signal producer to burst batched EV_ABS/EV_KEY/EV_SYN then unplug */
+            HANDLE sf = CreateFileA(sig_file, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
+            if (sf != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(sf, "GO\n", 3, &w, NULL); CloseHandle(sf); }
+
+            /* Wait for batched button + axis state to arrive, then for disconnect -> DIERR_INPUTLOST */
+            int saw_btn = 0, saw_lost = 0;
+            for (int t = 0; t < 400; t++) {
+                struct { LONG x; BYTE b; BYTE pad[3]; } st = { 0, 0, {0,0,0} };
+                HRESULT hr = dev->lpVtbl->GetDeviceState(dev, sizeof st, &st);
+                if (hr == (HRESULT)0x8007001Eu /* DIERR_INPUTLOST */) { saw_lost = 1; break; }
+                if (SUCCEEDED(hr) && (st.b & 0x80)) saw_btn = 1;
+                Sleep(5);
+            }
+            CHECK(saw_btn == 1, "pad: observed batched EV_KEY/EV_ABS before disconnect");
+            CHECK(saw_lost == 1, "pad: observed DIERR_INPUTLOST on disconnect");
+            /* Subsequent polls/GetDeviceState must remain lost (no stale post-disconnect mutation) */
+            for (int i = 0; i < 10; i++) {
+                struct { LONG x; BYTE b; BYTE pad[3]; } st = { 0, 0, {0,0,0} };
+                HRESULT hr = dev->lpVtbl->GetDeviceState(dev, sizeof st, &st);
+                CHECK(hr == (HRESULT)0x8007001Eu || hr == (HRESULT)0x8007000Cu, "pad: post-disconnect hr=0x%lx", (unsigned long)hr);
+            }
+            dev->lpVtbl->Release(dev);
+        }
+    }
+    di->lpVtbl->Release(di);
+    if (g_fails) {
+        fprintf(stderr, "TEST_H9_W1D_INPUT_ABI_CLK_1440 PAD FAILED (%d failures)\n", g_fails);
+        return 1;
+    }
+    printf("TEST_H9_W1D_INPUT_ABI_CLK_1440 PAD OK\n");
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 3 && strcmp(argv[1], "--pad-batch") == 0)
+        return run_pad_batch_mode(argv[2]);
     test_tight_fiber_stack();
     test_hot_clocks();
     test_dinput_poll_parity();

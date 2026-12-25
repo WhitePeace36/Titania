@@ -424,6 +424,24 @@ struct Voice : Settings {
     std::vector<void *> flushed;   /* OnBufferEnd for these at the next pass */
     Resampler rs;
     UINT64 played = 0;
+    /* Lock-free seqlock snapshot for 0-spill SourceVoice::GetState (updated under Engine::lock). */
+    uint32_t state_seq = 0;
+    void *state_ctx = nullptr;
+    UINT32 state_qsz = 0;
+    alignas(8) UINT64 state_played = 0;
+    void publish_state()
+    {
+        void *ctx = q.empty() ? nullptr : q.front().b.pContext;
+        UINT32 qsz = (UINT32)q.size();
+        UINT64 pl = played;
+        uint32_t s = __atomic_load_n(&state_seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&state_seq, s + 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&state_ctx, ctx, __ATOMIC_RELAXED);
+        __atomic_store_n(&state_qsz, qsz, __ATOMIC_RELAXED);
+        __atomic_store_n(&state_played, pl, __ATOMIC_RELAXED);
+        __atomic_store_n(&state_seq, s + 2, __ATOMIC_RELEASE);
+    }
     int cached_block = -1;
     const BYTE *cached_data = nullptr;
     std::vector<float> blockbuf;

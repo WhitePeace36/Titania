@@ -719,6 +719,7 @@ bool Engine::decode(Voice *v, UINT32 need)
         }
         bool eos = qb.b.Flags & XAUDIO2_END_OF_STREAM;
         v->q.pop_front();
+        v->publish_state();
         v->cdata = v->cached_data = nullptr;   /* the next buffer may reuse the memory: decode it afresh */
         voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnBufferEnd(ctx); });
         if (eos) {
@@ -850,6 +851,7 @@ void Engine::process_source(Voice *v)
             if (!v->dead) {
                 if (dec_n && !v->q.empty()) v->q.front().pos += dec_n;
                 v->played += used;
+                v->publish_state();
             }
             clear_busy(&dsp_busy);
             if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); });
@@ -879,7 +881,7 @@ void Engine::process_source(Voice *v)
             apply_gain_unlocked(v->a.data(), n, ch, gain);
             mix_to_sends_unlocked(v, v->a.data(), n, ch);
         });
-        if (!v->dead) v->played = more ? v->played + used : 0;
+        if (!v->dead) { v->played = more ? v->played + used : 0; v->publish_state(); }
         clear_busy(&dsp_busy);
         if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { tt::AppCall app; cb->OnVoiceProcessingPassEnd(); });
         return;
@@ -895,7 +897,7 @@ void Engine::process_source(Voice *v)
         if (!more) v->rs.reset(ch);
         if (use_filt) run_filter(filt, v->fstate, v->a.data(), n, ch);
     });
-    if (!v->dead) v->played = more ? v->played + used : 0;
+    if (!v->dead) { v->played = more ? v->played + used : 0; v->publish_state(); }
     clear_busy(&dsp_busy);
     if (v->dead || quit) return;
     mix_fx(v, n);

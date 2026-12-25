@@ -9,6 +9,9 @@
  */
 #pragma once
 #include "titania.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/host_clock.h"
 #include "util/muldiv64.h"
 #include <algorithm>
@@ -117,16 +120,17 @@ private:
 
 /* a server stream: render streams take frames, capture streams give them */
 struct Stream {
+    bool invalidated_flag_ = false;                             /* atomic mirror of is_invalidated() for 0-spill fast checks */
     virtual ~Stream() {}
     virtual void set_active(bool on) = 0;
     virtual void flush() = 0;                                   /* drop what is queued */
-    virtual uint32_t writable() = 0;                            /* render: frames the server takes now */
+    virtual uint32_t WINAPI writable() = 0;                     /* render: frames the server takes now (WINAPI for 0-spill ReleaseBuffer) */
     virtual void write(const void *data, uint32_t frames) = 0;
     virtual uint32_t read(void *data, uint32_t max_frames) = 0; /* capture: frames copied (holes come as silence) */
     virtual uint64_t heard(uint64_t now) = 0;                   /* render: how many of the frames written are heard at this QPC time (StreamClock) */
     virtual uint64_t latency_frames() = 0;                      /* the device side's latency */
     virtual uint32_t quantum_frames() { return 0; }             /* the server's processing period, when it has one */
-    virtual uint32_t buffered_frames(uint32_t period) { return 3 * period; }   /* render: what is kept queued ahead of the device */
+    virtual uint32_t WINAPI buffered_frames(uint32_t period) { return 3 * period; }   /* render: what is kept queued ahead of the device */
     virtual uint32_t queued_frames() const { return 0; }        /* render: frames currently queued in server ring */
     virtual uint32_t underrun_seq() const { return 0; }         /* bumped by RT callback when render underruns */
     virtual bool is_invalidated() const { return false; }       /* true after server disconnect or fatal stream error */
@@ -136,7 +140,7 @@ struct Stream {
      * or wake()/invalidation interrupts the wait (returns -1). */
     virtual int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono)
     { (void)last_rt_seq; (void)expected_wseq; (void)abs_mono; return 0; }
-    virtual void wake() {}                                      /* unblock a waiter in wait_event() */
+    virtual void WINAPI wake() {}                               /* unblock a waiter in wait_event() (WINAPI for 0-spill ReleaseBuffer) */
     virtual void rest(bool) {}                                  /* true: RT callbacks do not end wait_event(), nothing is to be done for them */
     virtual void now(struct timespec *t) const { clock_gettime(CLOCK_MONOTONIC, t); }   /* wait_event()'s clock (the test's mock has its own) */
     virtual uint64_t total_frames(uint64_t *time) = 0;          /* frames the server took (silence too) or recorded so far, and when it did that last; 0: not since the start */

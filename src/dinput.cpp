@@ -1009,6 +1009,7 @@ void on_joy_events(void *, const tt_joy_event *evs, size_t nevs)
                     dv->publish_snap_locked();
                     break;
                 }
+                if (__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE)) break;
                 if (type != EV_ABS && type != EV_KEY) continue;
                 dv->joy_events++;
                 if (type == EV_ABS && dv->xbox_pad && (code == dv->lt_code || code == dv->rt_code)) {

@@ -642,8 +642,13 @@ public:
         if (__atomic_load_n(&waiters_, __ATOMIC_SEQ_CST) != 0)
             tt_futex_wake(&wake_seq_, INT_MAX);
     }
+    WINAPI __attribute__((noinline, cold)) void wake_futex_ms()
+    {
+        tt_futex_wake(&wake_seq_, INT_MAX);
+    }
     void invalidate()
     {
+        __atomic_store_n(&invalidated_flag_, true, __ATOMIC_RELEASE);
         if (!__atomic_exchange_n(&invalidated_, true, __ATOMIC_ACQ_REL))
             notify_waiter(false);
     }
@@ -654,7 +659,12 @@ public:
         return st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING;
     }
     uint32_t wake_seq() const override { return __atomic_load_n(&wake_seq_, __ATOMIC_ACQUIRE); }
-    void wake() override { notify_waiter(false); }
+    void WINAPI TT_NOSP wake() override
+    {
+        __atomic_add_fetch(&wake_seq_, 1, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&waiters_, __ATOMIC_SEQ_CST) != 0, 0))
+            wake_futex_ms();
+    }
     void rest(bool on) override { __atomic_store_n(&rest_, on, __ATOMIC_RELAXED); }
     int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono) override
     {
@@ -771,7 +781,7 @@ public:
         if (s_ && !is_invalidated() && __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_CONNECTED)
             pw.p_pw_stream_flush(s_, false);
     }
-    uint32_t buffered_frames(uint32_t period) override
+    uint32_t WINAPI TT_NOSP buffered_frames(uint32_t period) override
     {
         uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
         return period + (q > period ? q : period);   /* one period ahead of the next quantum */
@@ -783,9 +793,10 @@ public:
         return w > eff_r ? (uint32_t)(w - eff_r) : 0;
     }
     uint32_t underrun_seq() const override { return __atomic_load_n(&underrun_seq_, __ATOMIC_ACQUIRE); }
-    uint32_t writable() override
+    uint32_t WINAPI TT_NOSP writable() override
     {
-        uint64_t target = buffered_frames(period_);
+        uint32_t q = __atomic_load_n(&quantum_, __ATOMIC_RELAXED);
+        uint64_t target = (uint64_t)period_ + (q > period_ ? q : period_);
         if (target > cap_) target = cap_;
         uint64_t w = ld(&w_), r = ld(&r_), dt = ld(&drop_to_);
         uint64_t eff_r = dt > r ? dt : r;

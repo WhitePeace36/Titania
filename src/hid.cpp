@@ -1735,6 +1735,8 @@ static void evdev_on_joy_batch(void *, const tt_joy_event *evs, size_t nevs)
                         } else i++;
                     }
                     pthread_cond_broadcast(&h->c);
+                } else if (h->dead) {
+                    continue;
                 } else if (type == EV_ABS && code >= 0 && code < ABS_CNT) {
                     h->ev->abs[code] = v;
                     h->ev->seen_abs |= 1ull << code;
