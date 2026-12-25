@@ -2409,11 +2409,11 @@ static WINAPI LPWSTR tt_MNLS_lstrcpyW(LPWSTR dst, LPCWSTR src)
     return dst;
 }
 
-static WINAPI INT tt_MNLS_CompareStringW(DWORD dwCp, LPCWSTR lpszLeft, LPCWSTR lpszRight)
+static WINAPI INT tt_MNLS_CompareStringW(LCID lcid, DWORD dwCmpFlags, LPCWSTR lpString1, int cchCount1, LPCWSTR lpString2, int cchCount2)
 {
-    (void)dwCp;
-    INT r = tt_MNLS_lstrcmpW(lpszLeft, lpszRight);
-    return r < 0 ? 1 : r > 0 ? 3 : 2; /* CSTR_LESS_THAN=1, CSTR_EQUAL=2, CSTR_GREATER_THAN=3 */
+    typedef int (WINAPI *fn_t)(LCID, DWORD, LPCWSTR, int, LPCWSTR, int);
+    auto fn = mapi_k32<fn_t>("CompareStringW");
+    return fn ? fn(lcid, dwCmpFlags, lpString1, cchCount1, lpString2, cchCount2) : 0;
 }
 
 static WINAPI int tt_mapi_MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR mb, int cb, LPWSTR wc, int cch)
@@ -2465,14 +2465,16 @@ static WINAPI LPSTR tt_SzFindCh(LPCSTR lpsz, USHORT ch)
     return (LPSTR)strchr(lpsz, (int)(unsigned char)ch);
 }
 
-/* Matches Wine mapi32.spec: 131 stdcall SzFindLastCh@8(str str long) shlwapi.StrRChrA */
-static WINAPI LPSTR tt_SzFindLastCh(LPCSTR lpStart, LPCSTR lpEnd, USHORT wMatch)
+static WINAPI LPSTR tt_SzFindLastCh(LPCSTR lpsz, USHORT ch)
 {
-    if (!lpStart) return nullptr;
-    if (!lpEnd) lpEnd = lpStart + strlen(lpStart);
+    if (!lpsz) return nullptr;
+    size_t len = 0;
+    if (!tt_safe_strnlen(lpsz, 1, 1u << 24, &len)) return nullptr;
+    unsigned char target = (unsigned char)ch;
+    if (target == 0) return len < (1u << 24) ? (LPSTR)(lpsz + len) : nullptr;
     LPSTR found = nullptr;
-    for (LPCSTR p = lpStart; p < lpEnd && *p; p++)
-        if ((unsigned char)*p == (unsigned char)wMatch) found = (LPSTR)p;
+    for (size_t i = 0; i < len; i++)
+        if ((unsigned char)lpsz[i] == target) found = (LPSTR)(lpsz + i);
     return found;
 }
 
@@ -2524,8 +2526,18 @@ static WINAPI uint64_t tt_FtMulDw(DWORD dw, uint64_t ft) { return (uint64_t)dw *
 static WINAPI uint64_t tt_FtMulDwDw(DWORD dw1, DWORD dw2) { return (uint64_t)dw1 * (uint64_t)dw2; }
 static WINAPI uint64_t tt_FtNegFt(uint64_t ft) { return (uint64_t)(-(int64_t)ft); }
 
-static WINAPI ULONG tt_UlAddRef(void *punk) { return punk ? ((tt::IUnknown *)punk)->AddRef() : 0; }
-static WINAPI ULONG tt_UlRelease(void *punk) { return punk ? ((tt::IUnknown *)punk)->Release() : 0; }
+static WINAPI ULONG tt_UlAddRef(void *punk)
+{
+    if (!punk || !tt_probe_com_iface(punk, 3, true)) return 0;
+    tt::AppCall ac;
+    return ((tt::IUnknown *)punk)->AddRef();
+}
+static WINAPI ULONG tt_UlRelease(void *punk)
+{
+    if (!punk || !tt_probe_com_iface(punk, 3, true)) return 0;
+    tt::AppCall ac;
+    return ((tt::IUnknown *)punk)->Release();
+}
 
 /* ---- Property helpers ---- */
 static WINAPI ULONG tt_UlPropSize(const SPropValue *lpProp) { return prop_data_size(lpProp); }
@@ -2929,8 +2941,9 @@ static WINAPI ULONG tt_MAPISaveMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, Ma
     snprintf(idbuf, sizeof(idbuf), "TTMAIL-%08llX", (unsigned long long)g_next_mail_id++);
     m.id = idbuf;
     g_mail_store.push_back(std::move(m));
-    strcpy(lpszMessageID, idbuf);
     pthread_mutex_unlock(&g_mapi_mu);
+    if (!tt_poke_copy(lpszMessageID, idbuf, strlen(idbuf) + 1))
+        return MAPI_E_FAILURE_SIMPLE;
     return MAPI_SUCCESS_SUCCESS;
 }
 
@@ -2955,15 +2968,22 @@ static WINAPI ULONG tt_MAPIFindNext(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LP
         }
         if (!found_seed) { pthread_mutex_unlock(&g_mapi_mu); return MAPI_E_NO_MESSAGES_S; }
     }
+    std::string found_id;
+    bool found = false;
     for (size_t i = start; i < g_mail_store.size(); i++) {
         if (!mtype.empty() && g_mail_store[i].msg_type != mtype)
             continue;
-        strcpy(lpszMessageID, g_mail_store[i].id.c_str());
-        pthread_mutex_unlock(&g_mapi_mu);
-        return MAPI_SUCCESS_SUCCESS;
+        found_id = g_mail_store[i].id;
+        found = true;
+        break;
     }
     pthread_mutex_unlock(&g_mapi_mu);
-    return MAPI_E_NO_MESSAGES_S;
+    if (!found) return MAPI_E_NO_MESSAGES_S;
+    char outbuf[64];
+    snprintf(outbuf, sizeof(outbuf), "%s", found_id.c_str());
+    if (!tt_poke_copy(lpszMessageID, outbuf, strlen(outbuf) + 1))
+        return MAPI_E_FAILURE_SIMPLE;
+    return MAPI_SUCCESS_SUCCESS;
 }
 
 static WINAPI ULONG tt_MAPIReadMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LPSTR lpszMessageID, ULONG flFlags, ULONG ulReserved, MapiMessageA **lppMessage)

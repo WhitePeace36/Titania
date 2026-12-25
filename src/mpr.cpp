@@ -4,6 +4,7 @@
  * universal/remote name resolution, provider/network info, and per-thread extended error state.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "fingerprint.h"
@@ -1009,7 +1010,12 @@ static DWORD open_enum_core(DWORD scope, DWORD type, DWORD usage, bool has_res,
         st.next_enum_id += 4;
     } while (!h || st.enums.find(h) != st.enums.end());
     st.enums.emplace(h, std::move(es));
-    *hEnum = h;
+    lk.unlock();
+    if (!tt_poke(hEnum, h)) {
+        tt::ScopedLock lk2(st.mu);
+        st.enums.erase(h);
+        return wnet_ret(WN_BAD_POINTER_);
+    }
     return WN_NO_ERROR_;
 }
 
@@ -1067,58 +1073,76 @@ static WINAPI DWORD tt_WNetEnumResourceW(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
     if (req == 0) return wnet_ret(WN_BAD_VALUE_);
     if (cap > 0 && (!lpBuffer || !tt_mem_writable(lpBuffer, cap))) return wnet_ret(WN_BAD_POINTER_);
 
-    tt::ScopedLock lk(st.mu);
-    auto it = st.enums.find(hEnum);
-    if (it == st.enums.end()) return wnet_ret(WN_BAD_HANDLE_);
-    auto &es = it->second;
-    if (es.cursor >= es.items.size()) {
-        *lpcCount = 0;
+    std::vector<WNetEnumItem> batch;
+    size_t used_bytes = 0;
+    DWORD need_bytes = 0;
+    DWORD early_err = WN_NO_ERROR_;
+    {
+        tt::ScopedLock lk(st.mu);
+        auto it = st.enums.find(hEnum);
+        if (it == st.enums.end()) return wnet_ret(WN_BAD_HANDLE_);
+        auto &es = it->second;
+        if (es.cursor >= es.items.size()) {
+            early_err = WN_NO_MORE_ENTRIES_;
+        } else {
+            auto item_str_bytes = [](const WNetEnumItem &e) -> size_t {
+                size_t b = 0;
+                if (!e.local_name.empty())  b += (e.local_name.size() + 1) * sizeof(WCHAR);
+                if (!e.remote_name.empty()) b += (e.remote_name.size() + 1) * sizeof(WCHAR);
+                if (!e.comment.empty())     b += (e.comment.size() + 1) * sizeof(WCHAR);
+                if (!e.provider.empty())    b += (e.provider.size() + 1) * sizeof(WCHAR);
+                return b;
+            };
+            size_t avail = es.items.size() - es.cursor;
+            size_t max_take = (req == 0xFFFFFFFFu) ? avail : std::min((size_t)req, avail);
+            size_t count = 0;
+            for (size_t i = 0; i < max_take; i++) {
+                size_t next_bytes = 0;
+                size_t entry_need = sizeof(NETRESOURCEW_) + item_str_bytes(es.items[es.cursor + i]);
+                if (!tt::checked_add(used_bytes, entry_need, &next_bytes) || next_bytes > cap) {
+                    if (count == 0) {
+                        need_bytes = entry_need > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)entry_need;
+                        early_err = WN_MORE_DATA_;
+                    }
+                    break;
+                }
+                used_bytes = next_bytes;
+                count++;
+            }
+            if (early_err == WN_NO_ERROR_) {
+                batch.assign(es.items.begin() + (ptrdiff_t)es.cursor,
+                             es.items.begin() + (ptrdiff_t)(es.cursor + count));
+                es.cursor += count;
+            }
+        }
+    }
+    if (early_err == WN_NO_MORE_ENTRIES_) {
+        if (!tt_poke(lpcCount, (DWORD)0)) return wnet_ret(WN_BAD_POINTER_);
         return wnet_ret(WN_NO_MORE_ENTRIES_);
     }
-
-    auto item_str_bytes = [](const WNetEnumItem &e) -> size_t {
-        size_t b = 0;
-        if (!e.local_name.empty())  b += (e.local_name.size() + 1) * sizeof(WCHAR);
-        if (!e.remote_name.empty()) b += (e.remote_name.size() + 1) * sizeof(WCHAR);
-        if (!e.comment.empty())     b += (e.comment.size() + 1) * sizeof(WCHAR);
-        if (!e.provider.empty())    b += (e.provider.size() + 1) * sizeof(WCHAR);
-        return b;
-    };
-
-    size_t avail = es.items.size() - es.cursor;
-    size_t max_take = (req == 0xFFFFFFFFu) ? avail : std::min((size_t)req, avail);
-    size_t count = 0;
-    size_t used_bytes = 0;
-    for (size_t i = 0; i < max_take; i++) {
-        size_t next_bytes = 0;
-        size_t entry_need = sizeof(NETRESOURCEW_) + item_str_bytes(es.items[es.cursor + i]);
-        if (!tt::checked_add(used_bytes, entry_need, &next_bytes) || next_bytes > cap) {
-            if (count == 0) {
-                *lpcCount = 0;
-                *lpBufferSize = entry_need > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)entry_need;
-                return wnet_ret(WN_MORE_DATA_);
-            }
-            break;
-        }
-        used_bytes = next_bytes;
-        count++;
+    if (early_err == WN_MORE_DATA_) {
+        if (!tt_poke(lpcCount, (DWORD)0) || !tt_poke(lpBufferSize, need_bytes))
+            return wnet_ret(WN_BAD_POINTER_);
+        return wnet_ret(WN_MORE_DATA_);
     }
 
-    BYTE *base = (BYTE *)lpBuffer;
-    auto *arr = (NETRESOURCEW_ *)base;
-    size_t str_off = count * sizeof(NETRESOURCEW_);
+    std::vector<BYTE> out(used_bytes, 0);
+    BYTE *guest_base = (BYTE *)lpBuffer;
+    auto *arr = (NETRESOURCEW_ *)out.data();
+    size_t str_off = batch.size() * sizeof(NETRESOURCEW_);
     auto put_w = [&](const std::u16string &s) -> LPWSTR {
         if (s.empty()) return nullptr;
         size_t bytes = (s.size() + 1) * sizeof(WCHAR);
-        WCHAR *dst = (WCHAR *)(base + str_off);
+        WCHAR *dst = (WCHAR *)(out.data() + str_off);
         memcpy(dst, s.data(), s.size() * sizeof(WCHAR));
         dst[s.size()] = 0;
+        LPWSTR guest_ptr = (LPWSTR)(guest_base + str_off);
         str_off += bytes;
-        return dst;
+        return guest_ptr;
     };
 
-    for (size_t i = 0; i < count; i++) {
-        const auto &src = es.items[es.cursor + i];
+    for (size_t i = 0; i < batch.size(); i++) {
+        const auto &src = batch[i];
         arr[i].dwScope       = src.scope;
         arr[i].dwType        = src.type;
         arr[i].dwDisplayType = src.display_type;
@@ -1128,8 +1152,9 @@ static WINAPI DWORD tt_WNetEnumResourceW(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
         arr[i].lpComment     = put_w(src.comment);
         arr[i].lpProvider    = put_w(src.provider);
     }
-    es.cursor += count;
-    *lpcCount = (DWORD)count;
+    if ((used_bytes > 0 && !tt_poke_copy(lpBuffer, out.data(), used_bytes)) ||
+        !tt_poke(lpcCount, (DWORD)batch.size()))
+        return wnet_ret(WN_BAD_POINTER_);
     return WN_NO_ERROR_;
 }
 
@@ -1151,57 +1176,72 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
     if (req == 0) return wnet_ret(WN_BAD_VALUE_);
     if (cap > 0 && (!lpBuffer || !tt_mem_writable(lpBuffer, cap))) return wnet_ret(WN_BAD_POINTER_);
 
-    tt::ScopedLock lk(st.mu);
-    auto it = st.enums.find(hEnum);
-    if (it == st.enums.end()) return wnet_ret(WN_BAD_HANDLE_);
-    auto &es = it->second;
-    if (es.cursor >= es.items.size()) {
-        *lpcCount = 0;
-        return wnet_ret(WN_NO_MORE_ENTRIES_);
-    }
-
     struct AnsiItem {
         DWORD scope, type, display_type, usage;
         std::string local, remote, comment, provider;
     };
-    size_t avail = es.items.size() - es.cursor;
-    size_t max_take = (req == 0xFFFFFFFFu) ? avail : std::min((size_t)req, avail);
     std::vector<AnsiItem> packed;
     size_t used_bytes = 0;
-    for (size_t i = 0; i < max_take; i++) {
-        const auto &e = es.items[es.cursor + i];
-        AnsiItem ai{ e.scope, e.type, e.display_type, e.usage,
-                     tt_u16_to_acp(e.local_name), tt_u16_to_acp(e.remote_name),
-                     tt_u16_to_acp(e.comment), tt_u16_to_acp(e.provider) };
-        size_t sbytes = 0;
-        if (!ai.local.empty())    sbytes += ai.local.size() + 1;
-        if (!ai.remote.empty())   sbytes += ai.remote.size() + 1;
-        if (!ai.comment.empty())  sbytes += ai.comment.size() + 1;
-        if (!ai.provider.empty()) sbytes += ai.provider.size() + 1;
-        size_t entry_need = sizeof(NETRESOURCEA_) + sbytes;
-        size_t next_bytes = 0;
-        if (!tt::checked_add(used_bytes, entry_need, &next_bytes) || next_bytes > cap) {
-            if (packed.empty()) {
-                *lpcCount = 0;
-                *lpBufferSize = entry_need > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)entry_need;
-                return wnet_ret(WN_MORE_DATA_);
+    DWORD need_bytes = 0;
+    DWORD early_err = WN_NO_ERROR_;
+    {
+        tt::ScopedLock lk(st.mu);
+        auto it = st.enums.find(hEnum);
+        if (it == st.enums.end()) return wnet_ret(WN_BAD_HANDLE_);
+        auto &es = it->second;
+        if (es.cursor >= es.items.size()) {
+            early_err = WN_NO_MORE_ENTRIES_;
+        } else {
+            size_t avail = es.items.size() - es.cursor;
+            size_t max_take = (req == 0xFFFFFFFFu) ? avail : std::min((size_t)req, avail);
+            for (size_t i = 0; i < max_take; i++) {
+                const auto &e = es.items[es.cursor + i];
+                AnsiItem ai{ e.scope, e.type, e.display_type, e.usage,
+                             tt_u16_to_acp(e.local_name), tt_u16_to_acp(e.remote_name),
+                             tt_u16_to_acp(e.comment), tt_u16_to_acp(e.provider) };
+                size_t sbytes = 0;
+                if (!ai.local.empty())    sbytes += ai.local.size() + 1;
+                if (!ai.remote.empty())   sbytes += ai.remote.size() + 1;
+                if (!ai.comment.empty())  sbytes += ai.comment.size() + 1;
+                if (!ai.provider.empty()) sbytes += ai.provider.size() + 1;
+                size_t entry_need = sizeof(NETRESOURCEA_) + sbytes;
+                size_t next_bytes = 0;
+                if (!tt::checked_add(used_bytes, entry_need, &next_bytes) || next_bytes > cap) {
+                    if (packed.empty()) {
+                        need_bytes = entry_need > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)entry_need;
+                        early_err = WN_MORE_DATA_;
+                    }
+                    break;
+                }
+                used_bytes = next_bytes;
+                packed.push_back(std::move(ai));
             }
-            break;
+            if (early_err == WN_NO_ERROR_)
+                es.cursor += packed.size();
         }
-        used_bytes = next_bytes;
-        packed.push_back(std::move(ai));
+    }
+    if (early_err == WN_NO_MORE_ENTRIES_) {
+        if (!tt_poke(lpcCount, (DWORD)0)) return wnet_ret(WN_BAD_POINTER_);
+        return wnet_ret(WN_NO_MORE_ENTRIES_);
+    }
+    if (early_err == WN_MORE_DATA_) {
+        if (!tt_poke(lpcCount, (DWORD)0) || !tt_poke(lpBufferSize, need_bytes))
+            return wnet_ret(WN_BAD_POINTER_);
+        return wnet_ret(WN_MORE_DATA_);
     }
 
-    BYTE *base = (BYTE *)lpBuffer;
-    auto *arr = (NETRESOURCEA_ *)base;
+    std::vector<BYTE> out(used_bytes, 0);
+    BYTE *guest_base = (BYTE *)lpBuffer;
+    auto *arr = (NETRESOURCEA_ *)out.data();
     size_t str_off = packed.size() * sizeof(NETRESOURCEA_);
     auto put_a = [&](const std::string &s) -> LPSTR {
         if (s.empty()) return nullptr;
-        char *dst = (char *)(base + str_off);
+        char *dst = (char *)(out.data() + str_off);
         memcpy(dst, s.data(), s.size());
         dst[s.size()] = 0;
+        LPSTR guest_ptr = (LPSTR)(guest_base + str_off);
         str_off += s.size() + 1;
-        return dst;
+        return guest_ptr;
     };
     for (size_t i = 0; i < packed.size(); i++) {
         arr[i].dwScope       = packed[i].scope;
@@ -1213,8 +1253,9 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
         arr[i].lpComment     = put_a(packed[i].comment);
         arr[i].lpProvider    = put_a(packed[i].provider);
     }
-    es.cursor += packed.size();
-    *lpcCount = (DWORD)packed.size();
+    if ((used_bytes > 0 && !tt_poke_copy(lpBuffer, out.data(), used_bytes)) ||
+        !tt_poke(lpcCount, (DWORD)packed.size()))
+        return wnet_ret(WN_BAD_POINTER_);
     return WN_NO_ERROR_;
 }
 

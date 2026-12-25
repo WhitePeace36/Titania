@@ -14,6 +14,7 @@
 #include "fingerprint.h"
 #include "nls.h"
 #include "ui.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/copy_over.h"
 #include <algorithm>
@@ -2532,11 +2533,17 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
         while (len < maxc && ws[len]) len++;
         tt_wstr pname(ws, len);
         if (pname.empty()) { *pdwStatus = ERR_INVALID_PARAM_; return TRUE; }
-        spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
-        s.init_defaults_locked();
-        for (const auto &p : s.ports) if (tt_ws_same_name(p.name, pname.c_str())) { *pdwStatus = ERR_ALREADY_EXISTS_; return TRUE; }
-        s.ports.push_back({ pname, w_of(u"Local Port"), w_of(u"Local Port"), 1, false });
+        DWORD st_out = ERR_SUCCESS_;
+        {
+            spooler_state &s = S();
+            tt::ScopedLock g(s.mu);
+            s.init_defaults_locked();
+            bool exists = false;
+            for (const auto &p : s.ports) if (tt_ws_same_name(p.name, pname.c_str())) { exists = true; break; }
+            if (exists) st_out = ERR_ALREADY_EXISTS_;
+            else s.ports.push_back({ pname, w_of(u"Local Port"), w_of(u"Local Port"), 1, false });
+        }
+        if (!tt_poke(pdwStatus, st_out)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
         return TRUE;
     }
     if (xcv_name_eq(dataName, u"DeletePort")) {
@@ -2545,17 +2552,20 @@ static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbI
         const WCHAR *ws = (const WCHAR *)inData;
         while (len < maxc && ws[len]) len++;
         tt_wstr pname(ws, len);
-        spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
-        s.init_defaults_locked();
-        for (size_t i = 0; i < s.ports.size(); i++) {
-            if (tt_ws_same_name(s.ports[i].name, pname.c_str())) {
-                if (s.ports[i].builtin) { *pdwStatus = ERR_ACCESS_DENIED_; return TRUE; }
-                s.ports.erase(s.ports.begin() + (long)i);
-                return TRUE;
+        DWORD st_out = ERR_FILE_NOT_FOUND_;
+        {
+            spooler_state &s = S();
+            tt::ScopedLock g(s.mu);
+            s.init_defaults_locked();
+            for (size_t i = 0; i < s.ports.size(); i++) {
+                if (tt_ws_same_name(s.ports[i].name, pname.c_str())) {
+                    if (s.ports[i].builtin) st_out = ERR_ACCESS_DENIED_;
+                    else { s.ports.erase(s.ports.begin() + (long)i); st_out = ERR_SUCCESS_; }
+                    break;
+                }
             }
         }
-        *pdwStatus = ERR_FILE_NOT_FOUND_;
+        if (!tt_poke(pdwStatus, st_out)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
         return TRUE;
     }
     if (xcv_name_eq(dataName, u"PortIsValid")) {

@@ -6,8 +6,11 @@
  * DIAMONDAPI is cdecl, for the exports and the callbacks.
  */
 #include "cab.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/file_save.h"
+#include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include "util/win_path.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -56,7 +59,7 @@ enum { fdintCABINET_INFO, fdintPARTIAL_FILE, fdintCOPY_FILE, fdintCLOSE_FILE_INF
 
 void set_erf(FDI *f, int oper)
 {
-    if (!f || f->destroyed || !f->erf) return;
+    if (!f || f->destroyed || !f->erf || !tt_mem_writable(f->erf, sizeof(ERF_))) return;
     f->erf->oper = oper; f->erf->type = 0; f->erf->error = TRUE;
 }
 /* a cabinet read through the caller's handle (offsets relative to where it was positioned) */
@@ -64,11 +67,15 @@ void cab_on_handle(tt_cab &c, seek_t sk, rw_t rd, INT_PTR hf, LONG base)
 {
     c.read = [sk, rd, hf, base](uint64_t off, void *buf, size_t n) {
         if (base < 0 || off > (uint64_t)INT32_MAX - (uint64_t)base) return false;
-        if (sk(hf, (LONG)((uint64_t)base + off), 0 /* SEEK_SET */) == -1) return false;
+        if (!tt_code_callable((const void *)sk) || !tt_code_callable((const void *)rd)) return false;
+        LONG spos;
+        { tt::AppCall ac; spos = sk(hf, (LONG)((uint64_t)base + off), 0 /* SEEK_SET */); }
+        if (spos == -1) return false;
         uint8_t *p = (uint8_t *)buf;
         while (n) {
             UINT chunk = n > 0x10000 ? 0x10000 : (UINT)n;
-            UINT r = rd(hf, p, chunk);
+            UINT r;
+            { tt::AppCall ac; r = rd(hf, p, chunk); }
             /* a short read is the end of the program's data: no read at it (bug: one more, the GW2 crash class) */
             if (r == 0 || r == (UINT)-1 || r > chunk) return false;
             p += r; n -= r;
@@ -79,27 +86,64 @@ void cab_on_handle(tt_cab &c, seek_t sk, rw_t rd, INT_PTR hf, LONG base)
 }
 FDI *fdi_of(void *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(FDI))) return nullptr;
+    if (!h || !tt_mem_writable(h, sizeof(FDI))) return nullptr;
     FDI *f = (FDI *)h;
     return f->magic == FDI_MAGIC ? f : nullptr;
 }
 /* defers FDIDestroy's free until active FDICopy/FDIIsCabinet callbacks unwind */
-struct FdiUse {
+void fdi_release_use(void *p)
+{
+    FDI *f = (FDI *)p;
+    if (!f || !tt_mem_writable(f, sizeof(FDI))) return;
+    free_t fr = f->free;
+    if (--f->in_copy == 0 && f->destroyed && tt_code_callable((const void *)fr)) {
+        tt::AppCall ac;
+        fr(f);
+    }
+}
+struct FdiUseDone {
     FDI *f;
-    free_t fr;
-    explicit FdiUse(FDI *f_) : f(f_), fr(f_->free) { f->in_copy++; }
-    ~FdiUse() { if (--f->in_copy == 0 && f->destroyed) fr(f); }
+    tt::UnwindUndo &u;
+    ~FdiUseDone() { u.end(); fdi_release_use(f); }
 };
+struct FdiCopyCleanup {
+    close_t cl = nullptr;
+    INT_PTR hf = -1;
+    std::vector<INT_PTR> handles;
+};
+void fdi_unwind_copy(void *p)
+{
+    auto *cc = (FdiCopyCleanup *)p;
+    if (!cc) return;
+    close_t cl = cc->cl;
+    INT_PTR hf = cc->hf;
+    std::vector<INT_PTR> handles = std::move(cc->handles);
+    delete cc;
+    if (tt_code_callable((const void *)cl)) {
+        for (INT_PTR fh : handles) {
+            if (fh && fh != -1) { tt::AppCall ac; cl(fh); }
+        }
+        if (hf != -1) { tt::AppCall ac; cl(hf); }
+    }
+}
 
 } // namespace
 
 static CDECL void *tt_FDICreate(alloc_t a, free_t fr, open_t op, rw_t rd, rw_t wr, close_t cl, seek_t sk, int cpu, ERF_ *erf)
 {
     (void)cpu;
-    if (!a || !fr) { if (erf) { erf->oper = FDIERROR_ALLOC_FAIL; erf->type = 0; erf->error = TRUE; } return nullptr; }
-    FDI *f = (FDI *)a(sizeof(FDI));
-    if (!f) { if (erf) { erf->oper = FDIERROR_ALLOC_FAIL; erf->type = 0; erf->error = TRUE; } return nullptr; }
-    f->magic = FDI_MAGIC; f->alloc = a; f->free = fr; f->open = op; f->read = rd; f->write = wr; f->close = cl; f->seek = sk; f->erf = erf;
+    bool erf_ok = (erf && tt_mem_writable(erf, sizeof(ERF_)));
+    if (!tt_code_callable((const void *)a) || !tt_code_callable((const void *)fr)) {
+        if (erf_ok) { erf->oper = FDIERROR_ALLOC_FAIL; erf->type = 0; erf->error = TRUE; }
+        return nullptr;
+    }
+    FDI *f = nullptr;
+    { tt::AppCall ac; f = (FDI *)a(sizeof(FDI)); }
+    if (!f || !tt_mem_writable(f, sizeof(FDI))) {
+        if (erf_ok) { erf->oper = FDIERROR_ALLOC_FAIL; erf->type = 0; erf->error = TRUE; }
+        return nullptr;
+    }
+    f->magic = FDI_MAGIC; f->alloc = a; f->free = fr; f->open = op; f->read = rd; f->write = wr; f->close = cl; f->seek = sk; f->erf = erf_ok ? erf : nullptr;
     f->in_copy = 0; f->destroyed = false;
     return f;
 }
@@ -113,23 +157,33 @@ static CDECL BOOL tt_FDIDestroy(void *h)
         return TRUE;
     }
     free_t fr = f->free;
-    fr(f);
+    if (tt_code_callable((const void *)fr)) {
+        tt::AppCall ac;
+        fr(f);
+    }
     return TRUE;
 }
 static CDECL BOOL tt_FDIIsCabinet(void *h, INT_PTR hf, FDICABINETINFO_ *info)
 {
     FDI *f = fdi_of(h);
     if (!f) return FALSE;
-    FdiUse use(f);
+    f->in_copy++;
+    tt::UnwindUndo use_undo(f, fdi_release_use);
+    FdiUseDone use_done{f, use_undo};
     seek_t sk = f->seek; rw_t rd = f->read;
-    if (!info || !sk || !rd) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
+    if (!info || !tt_mem_writable(info, sizeof(FDICABINETINFO_)) ||
+        !tt_code_callable((const void *)sk) || !tt_code_callable((const void *)rd)) {
+        set_erf(f, FDIERROR_NOT_A_CABINET);
+        return FALSE;
+    }
     DWORD saved_err = tt_get_last_error();
-    LONG base = sk(hf, 0, 1 /* SEEK_CUR */);
+    LONG base;
+    { tt::AppCall ac; base = sk(hf, 0, 1 /* SEEK_CUR */); }
     if (base < 0) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
     tt_cab c;
     cab_on_handle(c, sk, rd, hf, base);
     bool ok = c.open();
-    sk(hf, base, 0);
+    { tt::AppCall ac; sk(hf, base, 0); }
     tt_set_last_error(saved_err);
     if (!ok) return FALSE;   /* Win11 26100: not a cabinet is no error, the ERF stays as it was */
     info->cbCabinet = (LONG)c.size; info->cFolders = (USHORT)c.folders.size(); info->cFiles = (USHORT)c.files.size();
@@ -142,21 +196,53 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
     (void)flags; (void)decrypt;
     FDI *f = fdi_of(h);
     if (!f) return FALSE;
-    FdiUse use(f);
+    f->in_copy++;
+    tt::UnwindUndo use_undo(f, fdi_release_use);
+    FdiUseDone use_done{f, use_undo};
     open_t op = f->open; rw_t rd = f->read, wr = f->write; close_t cl = f->close; seek_t sk = f->seek;
-    if (!cabinet || !notify || !op || !rd || !cl || !sk) { set_erf(f, FDIERROR_CABINET_NOT_FOUND); return FALSE; }
-    std::string path = std::string(cabpath ? cabpath : "") + cabinet;
-    INT_PTR hf = op((char *)path.c_str(), 0x8000 /* _O_BINARY | _O_RDONLY */, 0x0180 /* _S_IREAD | _S_IWRITE */);
+    std::string cab_name, cab_dir;
+    if (!cabinet || !tt_read_guest_astr(cabinet, cab_name, 32768, false) ||
+        (cabpath && !tt_read_guest_astr(cabpath, cab_dir, 32768, false)) ||
+        !tt_code_callable((const void *)notify) || !tt_code_callable((const void *)op) ||
+        !tt_code_callable((const void *)rd) || !tt_code_callable((const void *)cl) ||
+        !tt_code_callable((const void *)sk)) {
+        set_erf(f, FDIERROR_CABINET_NOT_FOUND);
+        return FALSE;
+    }
+    std::string path = cab_dir + cab_name;
+    INT_PTR hf;
+    { tt::AppCall ac; hf = op((char *)path.c_str(), 0x8000 /* _O_BINARY | _O_RDONLY */, 0x0180 /* _S_IREAD | _S_IWRITE */); }
     if (hf == -1) { set_erf(f, FDIERROR_CABINET_NOT_FOUND); return FALSE; }
+    auto *cc = new (std::nothrow) FdiCopyCleanup();
+    if (!cc) {
+        { tt::AppCall ac; cl(hf); }
+        set_erf(f, FDIERROR_ALLOC_FAIL);
+        return FALSE;
+    }
+    cc->cl = cl;
+    cc->hf = hf;
+    tt::UnwindUndo copy_undo(cc, fdi_unwind_copy);
     tt_cab c;
     cab_on_handle(c, sk, rd, hf, 0);
-    if (!c.open()) { cl(hf); set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
+    if (!c.open()) {
+        copy_undo.end();
+        fdi_unwind_copy(cc);
+        set_erf(f, FDIERROR_NOT_A_CABINET);
+        return FALSE;
+    }
     FDINOTIFICATION_ n = {};
-    std::string next = c.next_cab, cpath = cabpath ? cabpath : "", empty;
+    std::string next = c.next_cab, cpath = cab_dir, empty;
     n.psz1 = (char *)next.c_str(); n.psz2 = (char *)empty.c_str(); n.psz3 = (char *)cpath.c_str();
     n.pv = user; n.setID = c.set_id; n.iCabinet = c.index;
-    if (notify(fdintCABINET_INFO, &n) == -1) { cl(hf); set_erf(f, FDIERROR_USER_ABORT); return FALSE; }
-    std::vector<INT_PTR> handles(c.files.size(), 0);
+    INT_PTR nr;
+    { tt::AppCall ac; nr = notify(fdintCABINET_INFO, &n); }
+    if (nr == -1) {
+        copy_undo.end();
+        fdi_unwind_copy(cc);
+        set_erf(f, FDIERROR_USER_ABORT);
+        return FALSE;
+    }
+    cc->handles.assign(c.files.size(), 0);
     std::vector<bool> started(c.files.size());
     bool abort = false, target_error = false;
     auto announce = [&](size_t i) {
@@ -165,33 +251,41 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         FDINOTIFICATION_ m = {};
         m.cb = (LONG)cf.size; m.psz1 = (char *)cf.name.c_str(); m.pv = user;
         m.date = cf.date; m.time = cf.time; m.attribs = cf.attribs; m.iFolder = cf.folder; m.setID = c.set_id; m.iCabinet = c.index;
-        INT_PTR r = notify(fdintCOPY_FILE, &m);
+        INT_PTR r;
+        { tt::AppCall ac; r = notify(fdintCOPY_FILE, &m); }
         TT_TRACE("FDICopy: %s (%u bytes) -> handle %p\n", cf.name.c_str(), cf.size, (void *)r);
         if (r == -1) { abort = true; return; }
-        handles[i] = r;
+        cc->handles[i] = r;
     };
     bool ok = c.extract([&](size_t i, const uint8_t *d, size_t len, bool last) {
         if (!started[i]) { announce(i); if (abort) return false; }
-        INT_PTR fh = handles[i];
-        if (fh && len && (!wr || wr(fh, (void *)d, (UINT)len) != (UINT)len)) { target_error = true; return false; }
+        INT_PTR fh = cc->handles[i];
+        if (fh && len) {
+            if (!tt_code_callable((const void *)wr)) { target_error = true; return false; }
+            UINT w;
+            { tt::AppCall ac; w = wr(fh, (void *)d, (UINT)len); }
+            if (w != (UINT)len) { target_error = true; return false; }
+        }
         if (last && fh) {
             const tt_cab_file &cf = c.files[i];
             FDINOTIFICATION_ m = {};
             m.cb = 0; m.psz1 = (char *)cf.name.c_str(); m.pv = user; m.hf = fh;
             m.date = cf.date; m.time = cf.time; m.attribs = cf.attribs & ~0x80; m.iFolder = cf.folder; m.setID = c.set_id; m.iCabinet = c.index;
             if (cf.attribs & 0x80) m.cb = 1;   /* _A_NAME_IS_UTF: cb is TRUE when the name is UTF-8 */
-            handles[i] = 0;   /* callback owns closing m.hf */
-            if (!notify(fdintCLOSE_FILE_INFO, &m)) { abort = true; return false; }
+            cc->handles[i] = 0;   /* callback owns closing m.hf */
+            INT_PTR cr;
+            { tt::AppCall ac; cr = notify(fdintCLOSE_FILE_INFO, &m); }
+            if (!cr) { abort = true; return false; }
         }
         return true;
     });
     /* Win11 offers a file (fdintCOPY_FILE) before reading its data: a folder that fails to decode between files
      * still announces the next one, then the copy fails */
-    if (!ok && !abort && !target_error && std::all_of(handles.begin(), handles.end(), [](INT_PTR x) { return !x; }))
+    if (!ok && !abort && !target_error && std::all_of(cc->handles.begin(), cc->handles.end(), [](INT_PTR x) { return !x; }))
         for (size_t i = 0; i < c.files.size(); i++)
             if (!started[i]) { announce(i); break; }
-    for (INT_PTR fh : handles) if (fh && fh != -1) cl(fh);
-    cl(hf);
+    copy_undo.end();
+    fdi_unwind_copy(cc);
     if (!ok) {
         set_erf(f, abort ? FDIERROR_USER_ABORT : target_error ? FDIERROR_TARGET_FILE : c.error.find("compress") != std::string::npos ? FDIERROR_BAD_COMPR_TYPE : FDIERROR_CORRUPT_CABINET);
         if (!c.error.empty()) tt_log("cabinet: %s: %s\n", path.c_str(), c.error.c_str());
@@ -338,10 +432,65 @@ struct FCIHandle {
 
 static inline void fci_set_erf(FCIState *st, int oper, int type)
 {
-    if (!st || !st->erf) return;
+    if (!st || !st->erf || !tt_mem_writable(st->erf, sizeof(ERF_))) return;
     st->erf->oper = oper;
     st->erf->type = type;
     st->erf->error = TRUE;
+}
+
+struct FciOpenHandle {
+    fci_close_t close_fn = nullptr;
+    INT_PTR hf = -1;
+    void *pv = nullptr;
+};
+static void fci_unwind_close(void *p)
+{
+    auto *oh = (FciOpenHandle *)p;
+    if (!oh) return;
+    fci_close_t cl = oh->close_fn;
+    INT_PTR hf = oh->hf;
+    void *pv = oh->pv;
+    delete oh;
+    if (hf != -1 && tt_code_callable((const void *)cl)) {
+        int cerr = 0;
+        tt::AppCall ac;
+        cl(hf, &cerr, pv);
+    }
+}
+struct FciCreateCleanup {
+    FCIState *st = nullptr;
+    FCIHandle *fh = nullptr;
+    fci_free_t free_fn = nullptr;
+};
+static void fci_unwind_create(void *p)
+{
+    auto *cc = (FciCreateCleanup *)p;
+    if (!cc) return;
+    FCIState *st = cc->st;
+    FCIHandle *fh = cc->fh;
+    fci_free_t fn = cc->free_fn;
+    delete cc;
+    delete st;
+    if (fh && tt_code_callable((const void *)fn)) {
+        tt::AppCall ac;
+        fn(fh);
+    }
+}
+struct FciFreeCleanup {
+    fci_free_t free_fn = nullptr;
+    FCIHandle *fh = nullptr;
+};
+static void fci_unwind_free(void *p)
+{
+    auto *fc = (FciFreeCleanup *)p;
+    if (!fc) return;
+    fci_free_t fn = fc->free_fn;
+    FCIHandle *fh = fc->fh;
+    delete fc;
+    if (fh && tt_code_callable((const void *)fn)) {
+        tt::AppCall ac;
+        fn(fh);
+    }
 }
 
 static FCIHandle *fci_of(void *h)
@@ -465,7 +614,13 @@ static bool fci_emit_block(FCIState *st, const uint8_t *data, uint16_t ulen, fci
     ULONG cb_comp = (ULONG)blk.comp.size();
     st->cur_folder.blocks.push_back(std::move(blk));
     if (pfnfcis) {
-        if (pfnfcis(FCI_STATUS_FILE, cb_comp, (ULONG)ulen, st->pv) == -1) {
+        if (!tt_code_callable((const void *)pfnfcis)) {
+            fci_set_erf(st, FCIERR_USER_ABORT, 0);
+            return false;
+        }
+        LONG sr;
+        { tt::AppCall ac; sr = pfnfcis(FCI_STATUS_FILE, cb_comp, (ULONG)ulen, st->pv); }
+        if (sr == -1) {
             fci_set_erf(st, FCIERR_USER_ABORT, 0);
             return false;
         }
@@ -492,8 +647,14 @@ static bool fci_flush_folder_impl(FCIState *st, fci_get_next_cab_t pfnfcignc, fc
     uint64_t folder_bytes = 0;
     for (const auto &b : st->cur_folder.blocks) folder_bytes += b.comp.size();
     if (pfnfcis) {
+        if (!tt_code_callable((const void *)pfnfcis)) {
+            fci_set_erf(st, FCIERR_USER_ABORT, 0);
+            return false;
+        }
         ULONG fb = folder_bytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG)folder_bytes;
-        if (pfnfcis(FCI_STATUS_FOLDER, fb, fb, st->pv) == -1) {
+        LONG sr;
+        { tt::AppCall ac; sr = pfnfcis(FCI_STATUS_FOLDER, fb, fb, st->pv); }
+        if (sr == -1) {
             fci_set_erf(st, FCIERR_USER_ABORT, 0);
             return false;
         }
@@ -507,8 +668,14 @@ static bool fci_flush_folder_impl(FCIState *st, fci_get_next_cab_t pfnfcignc, fc
 
     /* Invoke file_placed callbacks before committing folder/files so an abort leaves state intact */
     if (st->file_placed) {
+        if (!tt_code_callable((const void *)st->file_placed)) {
+            fci_set_erf(st, FCIERR_USER_ABORT, 0);
+            return false;
+        }
         for (const auto &fe : st->cur_folder.files) {
-            if (st->file_placed(&st->ccab, (char *)fe.name.c_str(), (LONG)fe.size, FALSE, st->pv) == -1) {
+            int pr;
+            { tt::AppCall ac; pr = st->file_placed(&st->ccab, (char *)fe.name.c_str(), (LONG)fe.size, FALSE, st->pv); }
+            if (pr == -1) {
                 fci_set_erf(st, FCIERR_USER_ABORT, 0);
                 return false;
             }
@@ -541,7 +708,13 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
     if (fGetNextCab) {
         next_ccab.iCab++;
         if (pfnfcignc) {
-            if (!pfnfcignc(&next_ccab, 0, st->pv)) {
+            if (!tt_code_callable((const void *)pfnfcignc)) {
+                fci_set_erf(st, FCIERR_USER_ABORT, 0);
+                return false;
+            }
+            BOOL gr;
+            { tt::AppCall ac; gr = pfnfcignc(&next_ccab, 0, st->pv); }
+            if (!gr) {
                 fci_set_erf(st, FCIERR_USER_ABORT, 0);
                 return false;
             }
@@ -675,7 +848,13 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
     fci_patch32(cab, 8, (uint32_t)cab.size());
 
     if (pfnfcis) {
-        if (pfnfcis(FCI_STATUS_CABINET, (ULONG)cab.size(), (ULONG)cab.size(), st->pv) == -1) {
+        if (!tt_code_callable((const void *)pfnfcis)) {
+            fci_set_erf(st, FCIERR_USER_ABORT, 0);
+            return false;
+        }
+        LONG sr;
+        { tt::AppCall ac; sr = pfnfcis(FCI_STATUS_CABINET, (ULONG)cab.size(), (ULONG)cab.size(), st->pv); }
+        if (sr == -1) {
             fci_set_erf(st, FCIERR_USER_ABORT, 0);
             return false;
         }
@@ -685,28 +864,49 @@ static bool fci_emit_one_cabinet(FCIState *st, BOOL fGetNextCab, fci_get_next_ca
     std::string cab_name(st->ccab.szCab, strnlen(st->ccab.szCab, sizeof(st->ccab.szCab)));
     std::string full_path = cab_path + cab_name;
 
+    if (!tt_code_callable((const void *)st->open) || !tt_code_callable((const void *)st->write) ||
+        !tt_code_callable((const void *)st->close)) {
+        fci_set_erf(st, FCIERR_CAB_FILE, 0);
+        return false;
+    }
+
     int io_err = 0;
     /* _O_RDWR | _O_CREAT | _O_TRUNC | _O_BINARY = 0x8302; _S_IREAD | _S_IWRITE = 0x0180 */
-    INT_PTR hf = st->open((char *)full_path.c_str(), 0x8302, 0x0180, &io_err, st->pv);
+    INT_PTR hf;
+    { tt::AppCall ac; hf = st->open((char *)full_path.c_str(), 0x8302, 0x0180, &io_err, st->pv); }
     if (hf == -1) {
         fci_set_erf(st, FCIERR_CAB_FILE, io_err);
         return false;
     }
 
+    auto *oh = new (std::nothrow) FciOpenHandle{ st->close, hf, st->pv };
+    if (!oh) {
+        int cerr = 0;
+        { tt::AppCall ac; st->close(hf, &cerr, st->pv); }
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+        return false;
+    }
+    tt::UnwindUndo hf_undo(oh, fci_unwind_close);
+
     size_t written_total = 0;
     while (written_total < cab.size()) {
         UINT chunk = (cab.size() - written_total > 65536u) ? 65536u : (UINT)(cab.size() - written_total);
-        UINT w = st->write(hf, cab.data() + written_total, chunk, &io_err, st->pv);
+        UINT w;
+        { tt::AppCall ac; w = st->write(hf, cab.data() + written_total, chunk, &io_err, st->pv); }
         if (w != chunk) {
-            int cerr = 0;
-            st->close(hf, &cerr, st->pv);
+            hf_undo.end();
+            fci_unwind_close(oh);
             fci_set_erf(st, FCIERR_CAB_FILE, io_err);
             return false;
         }
         written_total += w;
     }
 
-    if (st->close(hf, &io_err, st->pv) != 0) {
+    hf_undo.end();
+    delete oh;
+    int cr;
+    { tt::AppCall ac; cr = st->close(hf, &io_err, st->pv); }
+    if (cr != 0) {
         fci_set_erf(st, FCIERR_CAB_FILE, io_err);
         return false;
     }
@@ -798,19 +998,28 @@ static CDECL void *tt_FCICreate(ERF_ *perf, fci_file_placed_t pfnfcifp, fci_allo
         if (perf) { perf->oper = oper; perf->type = type; perf->error = TRUE; }
         return nullptr;
     };
-    if (!pfna || !pfnf || !pfnopen || !pfnread || !pfnwrite || !pfnclose || !pfnseek || !pfndelete || !pfnfcigtf || !pccab)
+    if (!tt_code_callable((const void *)pfna) || !tt_code_callable((const void *)pfnf) ||
+        !tt_code_callable((const void *)pfnopen) || !tt_code_callable((const void *)pfnread) ||
+        !tt_code_callable((const void *)pfnwrite) || !tt_code_callable((const void *)pfnclose) ||
+        !tt_code_callable((const void *)pfnseek) || !tt_code_callable((const void *)pfndelete) ||
+        !tt_code_callable((const void *)pfnfcigtf) ||
+        (pfnfcifp && !tt_code_callable((const void *)pfnfcifp)) || !pccab)
         return fail_erf(FCIERR_ALLOC_FAIL, 0);
     if (!tt_mem_readable(pccab, sizeof(CCAB_)))
         return fail_erf(FCIERR_ALLOC_FAIL, 0);
     if (pccab->cbReserveCFHeader > 60000u || pccab->cbReserveCFFolder > 255u || pccab->cbReserveCFData > 255u)
         return fail_erf(FCIERR_CAB_FILE, 0);
 
-    FCIHandle *fh = (FCIHandle *)pfna(sizeof(FCIHandle));
-    if (!fh) return fail_erf(FCIERR_ALLOC_FAIL, 8);
+    FCIHandle *fh = nullptr;
+    { tt::AppCall ac; fh = (FCIHandle *)pfna(sizeof(FCIHandle)); }
+    if (!fh || !tt_mem_writable(fh, sizeof(FCIHandle))) return fail_erf(FCIERR_ALLOC_FAIL, 8);
 
     FCIState *st = new (std::nothrow) FCIState();
-    if (!st) {
-        pfnf(fh);
+    auto *cc = st ? new (std::nothrow) FciCreateCleanup{ st, fh, pfnf } : nullptr;
+    if (!st || !cc) {
+        delete cc;
+        delete st;
+        { tt::AppCall ac; pfnf(fh); }
         return fail_erf(FCIERR_ALLOC_FAIL, 8);
     }
 
@@ -828,28 +1037,35 @@ static CDECL void *tt_FCICreate(ERF_ *perf, fci_file_placed_t pfnfcifp, fci_allo
     st->ccab = *pccab;
     st->pv = pv;
 
+    tt::UnwindUndo create_undo(cc, fci_unwind_create);
+
     /* Win11 cabinet.dll!FCICreate creates/opens scratch temp files via pfnfcigtf + pfnopen,
      * failing with FCIERR_TEMP_FILE if either callback fails. Close and delete on FCIDestroy. */
     char tmp_name[260] = {};
-    if (!pfnfcigtf(tmp_name, (int)sizeof(tmp_name), pv)) {
-        delete st;
-        pfnf(fh);
+    BOOL got_tmp;
+    { tt::AppCall ac; got_tmp = pfnfcigtf(tmp_name, (int)sizeof(tmp_name), pv); }
+    if (!got_tmp) {
+        create_undo.end();
+        fci_unwind_create(cc);
         return fail_erf(FCIERR_TEMP_FILE, 0);
     }
     tmp_name[sizeof(tmp_name) - 1] = '\0';
     if (!tmp_name[0]) {
-        delete st;
-        pfnf(fh);
+        create_undo.end();
+        fci_unwind_create(cc);
         return fail_erf(FCIERR_TEMP_FILE, 0);
     }
     int tmp_err = 0;
-    INT_PTR tmp_hf = pfnopen(tmp_name, 0x8302 /* _O_RDWR|_O_CREAT|_O_TRUNC|_O_BINARY */,
-                             0x0180 /* _S_IREAD|_S_IWRITE */, &tmp_err, pv);
+    INT_PTR tmp_hf;
+    { tt::AppCall ac; tmp_hf = pfnopen(tmp_name, 0x8302 /* _O_RDWR|_O_CREAT|_O_TRUNC|_O_BINARY */,
+                                       0x0180 /* _S_IREAD|_S_IWRITE */, &tmp_err, pv); }
     if (tmp_hf == -1) {
-        delete st;
-        pfnf(fh);
+        create_undo.end();
+        fci_unwind_create(cc);
         return fail_erf(FCIERR_TEMP_FILE, tmp_err);
     }
+    create_undo.end();
+    delete cc;
     st->temp_hf = tmp_hf;
     st->temp_path = tmp_name;
 
@@ -867,7 +1083,8 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
     if (!fh) return FALSE;
     FCIState *st = fh->st;
 
-    if (!pszSourceFile || !pszFileName || !pfnfcigoi) {
+    if (!pszSourceFile || !pszFileName || !tt_code_callable((const void *)pfnfcigoi) ||
+        !tt_code_callable((const void *)st->read) || !tt_code_callable((const void *)st->close)) {
         fci_set_erf(st, FCIERR_OPEN_SRC, 0);
         return FALSE;
     }
@@ -894,11 +1111,21 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
 
     USHORT fdate = 0, ftime = 0, fattribs = 0;
     int io_err = 0;
-    INT_PTR hf_src = pfnfcigoi(pszSourceFile, &fdate, &ftime, &fattribs, &io_err, st->pv);
+    INT_PTR hf_src;
+    { tt::AppCall ac; hf_src = pfnfcigoi(pszSourceFile, &fdate, &ftime, &fattribs, &io_err, st->pv); }
     if (hf_src == -1) {
         fci_set_erf(st, FCIERR_OPEN_SRC, io_err);
         return FALSE;
     }
+
+    auto *oh = new (std::nothrow) FciOpenHandle{ st->close, hf_src, st->pv };
+    if (!oh) {
+        int cerr = 0;
+        { tt::AppCall ac; st->close(hf_src, &cerr, st->pv); }
+        fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
+        return FALSE;
+    }
+    tt::UnwindUndo src_undo(oh, fci_unwind_close);
 
     fattribs = (USHORT)((fattribs & 0x00A7u) | (fExecute ? 0x0040u : 0u));
 
@@ -913,10 +1140,11 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
     std::vector<uint8_t> rbuf(FCI_MAX_CHUNK);
 
     for (;;) {
-        UINT r = st->read(hf_src, rbuf.data(), (UINT)rbuf.size(), &io_err, st->pv);
+        UINT r;
+        { tt::AppCall ac; r = st->read(hf_src, rbuf.data(), (UINT)rbuf.size(), &io_err, st->pv); }
         if (r == (UINT)-1 || r > rbuf.size()) {
-            int cerr = 0;
-            st->close(hf_src, &cerr, st->pv);
+            src_undo.end();
+            fci_unwind_close(oh);
             fci_set_erf(st, FCIERR_READ_SRC, io_err);
             return FALSE;
         }
@@ -926,8 +1154,8 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
         if (__builtin_add_overflow(file_size, (uint32_t)r, &next_fsize) ||
             __builtin_add_overflow(st->cur_folder.uncomp_bytes, (uint32_t)r, &next_folder_bytes) ||
             next_folder_bytes > 0x7FFFFFFFu) {
-            int cerr = 0;
-            st->close(hf_src, &cerr, st->pv);
+            src_undo.end();
+            fci_unwind_close(oh);
             fci_set_erf(st, FCIERR_CAB_FILE, 0);
             return FALSE;
         }
@@ -937,8 +1165,8 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
 
         while (st->cur_folder.pending.size() >= FCI_MAX_CHUNK) {
             if (!fci_emit_block(st, st->cur_folder.pending.data(), (uint16_t)FCI_MAX_CHUNK, pfnfcis)) {
-                int cerr = 0;
-                st->close(hf_src, &cerr, st->pv);
+                src_undo.end();
+                fci_unwind_close(oh);
                 return FALSE;
             }
             st->cur_folder.pending.erase(st->cur_folder.pending.begin(),
@@ -946,7 +1174,9 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
         }
     }
 
-    st->close(hf_src, &io_err, st->pv);
+    src_undo.end();
+    delete oh;
+    { tt::AppCall ac; st->close(hf_src, &io_err, st->pv); }
 
     FciFileEntry fe;
     fe.name.assign(pszFileName, name_len);
@@ -981,20 +1211,35 @@ static CDECL BOOL tt_FCIDestroy(void *hfci)
     if (!fh) return FALSE;
     FCIState *st = fh->st;
     fci_free_t fn_free = st->free;
+    fci_close_t fn_close = st->close;
+    fci_delete_t fn_del = st->del;
+    INT_PTR temp_hf = st->temp_hf;
+    std::string temp_path = std::move(st->temp_path);
+    void *pv = st->pv;
     tt::kill_magic(fh->magic);
     fh->st = nullptr;
-    if (st->temp_hf != -1) {
-        int io_err = 0;
-        st->close(st->temp_hf, &io_err, st->pv);
-        st->temp_hf = -1;
-    }
-    if (!st->temp_path.empty()) {
-        int io_err = 0;
-        st->del((char *)st->temp_path.c_str(), &io_err, st->pv);
-        st->temp_path.clear();
-    }
     delete st;
-    fn_free(fh);
+
+    auto *fc = new (std::nothrow) FciFreeCleanup{ fn_free, fh };
+    {
+        tt::UnwindUndo free_undo(fc, fci_unwind_free);
+        if (temp_hf != -1 && tt_code_callable((const void *)fn_close)) {
+            int io_err = 0;
+            tt::AppCall ac;
+            fn_close(temp_hf, &io_err, pv);
+        }
+        if (!temp_path.empty() && tt_code_callable((const void *)fn_del)) {
+            int io_err = 0;
+            tt::AppCall ac;
+            fn_del((char *)temp_path.c_str(), &io_err, pv);
+        }
+        free_undo.end();
+    }
+    delete fc;
+    if (tt_code_callable((const void *)fn_free)) {
+        tt::AppCall ac;
+        fn_free(fh);
+    }
     return TRUE;
 }
 
@@ -2318,20 +2563,42 @@ struct CompObj {
     void                  *scratch = nullptr; /* owned via alloc_fn/free_fn, freed strictly unlocked */
 
     ~CompObj() {
-        if (scratch && free_fn) {
-            free_fn(alloc_ctx, scratch);
-            scratch = nullptr;
-        }
         pthread_mutex_destroy(&cfg_lock);
+        void *s = scratch;
+        scratch = nullptr;
+        if (s && tt_code_callable((const void *)free_fn)) {
+            tt::AppCall ac;
+            free_fn(alloc_ctx, s);
+        }
     }
 };
 
-struct CustomScratchGuard {
-    PFN_COMPRESS_FREE_ free_fn = nullptr;
-    void *ctx = nullptr;
+struct CompWorkUnwind {
+    std::shared_ptr<CompObj> obj;
     void *ptr = nullptr;
-    ~CustomScratchGuard() {
-        if (ptr && free_fn) free_fn(ctx, ptr);
+};
+void comp_unwind_work(void *p)
+{
+    auto *w = (CompWorkUnwind *)p;
+    if (!w) return;
+    void *ptr = w->ptr;
+    PFN_COMPRESS_FREE_ ffn = w->obj ? w->obj->free_fn : nullptr;
+    void *ctx = w->obj ? w->obj->alloc_ctx : nullptr;
+    std::shared_ptr<CompObj> obj = std::move(w->obj);
+    delete w;
+    if (ptr && tt_code_callable((const void *)ffn)) {
+        tt::AppCall ac;
+        ffn(ctx, ptr);
+    }
+}
+struct CompWorkDone {
+    CompWorkUnwind *cw = nullptr;
+    tt::UnwindUndo &u;
+    ~CompWorkDone() {
+        if (cw) {
+            u.end();
+            comp_unwind_work(cw);
+        }
     }
 };
 
@@ -2375,7 +2642,8 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
             tt_set_last_error(COMP_ERR_NOACCESS);
             return FALSE;
         }
-        if (!routines->Allocate || !routines->Free) {
+        if (!tt_code_callable((const void *)routines->Allocate) ||
+            !tt_code_callable((const void *)routines->Free)) {
             tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -2387,7 +2655,7 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
     /* Invoke custom guest allocator strictly UNLOCKED */
     void *scratch = nullptr;
     if (afn) {
-        scratch = afn(actx, 4096);
+        { tt::AppCall ac; scratch = afn(actx, 4096); }
         if (!scratch) {
             tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY);
             return FALSE;
@@ -2549,33 +2817,42 @@ static WINAPI BOOL tt_Compress(void *CompressorHandle, const void *UncompressedD
         return FALSE;
     }
 
-    /* Optional guest working-buffer allocation strictly UNLOCKED */
-    CustomScratchGuard work;
-    if (obj->alloc_fn) {
-        work.free_fn = obj->free_fn;
-        work.ctx = obj->alloc_ctx;
-        work.ptr = obj->alloc_fn(obj->alloc_ctx, 1024);
-        if (!work.ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    /* Optional guest working-buffer allocation strictly UNLOCKED, SEH-unwind safe */
+    CompObj *co = obj.get();
+    CompWorkUnwind *cw = nullptr;
+    if (co->alloc_fn) {
+        cw = new (std::nothrow) CompWorkUnwind{ std::move(obj), nullptr };
+        if (!cw) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    tt::UnwindUndo work_undo(cw, comp_unwind_work);
+    CompWorkDone work_done{cw, work_undo};
+    if (cw) {
+        if (!tt_code_callable((const void *)co->alloc_fn)) {
+            tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        { tt::AppCall ac; cw->ptr = co->alloc_fn(co->alloc_ctx, 1024); }
+        if (!cw->ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
 
-    pthread_mutex_lock(&obj->cfg_lock);
-    uint32_t block_size = obj->block_size;
-    uint32_t level = obj->level;
-    pthread_mutex_unlock(&obj->cfg_lock);
+    pthread_mutex_lock(&co->cfg_lock);
+    uint32_t block_size = co->block_size;
+    uint32_t level = co->level;
+    pthread_mutex_unlock(&co->cfg_lock);
 
     std::vector<uint8_t> out;
     tt::TryBuf lzms_out;
     const uint8_t *out_ptr = nullptr;
     size_t out_len = 0;
     bool ok;
-    if (obj->raw && obj->algo == COMP_ALG_LZMS) {
+    if (co->raw && co->algo == COMP_ALG_LZMS) {
         ok = tt_lzms_compress((const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, level != 0, lzms_out);
         out_ptr = (const uint8_t *)lzms_out.data();
         out_len = lzms_out.size();
     } else {
-        ok = obj->raw
-            ? compress_raw_algo(obj->algo, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, level, out)
-            : compress_buffer_mode(obj->algo, block_size, level, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, out);
+        ok = co->raw
+            ? compress_raw_algo(co->algo, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, level, out)
+            : compress_buffer_mode(co->algo, block_size, level, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, out);
         out_ptr = out.data();
         out_len = out.size();
     }
@@ -2696,17 +2973,26 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
         return FALSE;
     }
 
-    /* Optional guest working-buffer allocation strictly UNLOCKED */
-    CustomScratchGuard work;
-    if (obj->alloc_fn) {
-        work.free_fn = obj->free_fn;
-        work.ctx = obj->alloc_ctx;
-        work.ptr = obj->alloc_fn(obj->alloc_ctx, 1024);
-        if (!work.ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    /* Optional guest working-buffer allocation strictly UNLOCKED, SEH-unwind safe */
+    CompObj *co = obj.get();
+    CompWorkUnwind *cw = nullptr;
+    if (co->alloc_fn) {
+        cw = new (std::nothrow) CompWorkUnwind{ std::move(obj), nullptr };
+        if (!cw) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    tt::UnwindUndo work_undo(cw, comp_unwind_work);
+    CompWorkDone work_done{cw, work_undo};
+    if (cw) {
+        if (!tt_code_callable((const void *)co->alloc_fn)) {
+            tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        { tt::AppCall ac; cw->ptr = co->alloc_fn(co->alloc_ctx, 1024); }
+        if (!cw->ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
 
     /* raw LZMS decodes exactly UncompressedBufferSize bytes (the caller keeps the original size), in place */
-    if (obj->raw && obj->algo == COMP_ALG_LZMS) {
+    if (co->raw && co->algo == COMP_ALG_LZMS) {
         DWORD lerr = 0;
         if (UncompressedBufferSize > COMP_MAX_IO_SIZE) lerr = COMP_ERR_NOT_ENOUGH_MEMORY;
         else if (UncompressedBufferSize && !tt_mem_writable(UncompressedBuffer, (size_t)UncompressedBufferSize)) lerr = COMP_ERR_NOACCESS;
@@ -2720,9 +3006,9 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
 
     DWORD err = COMP_ERR_BAD_BUFFER;
     const uint8_t *in = (const uint8_t *)CompressedData;
-    if (!obj->raw) {
+    if (!co->raw) {
         size_t total = 0;
-        bool ok = decompress_buffer_mode(obj->algo, in, (size_t)CompressedDataSize, (uint8_t *)UncompressedBuffer,
+        bool ok = decompress_buffer_mode(co->algo, in, (size_t)CompressedDataSize, (uint8_t *)UncompressedBuffer,
                                          (size_t)UncompressedBufferSize, &total, &err);
         if (ok || err == COMP_ERR_INSUFFICIENT_BUF) *UncompressedDataSize = total;
         if (!ok) tt_set_last_error(err);
@@ -2738,7 +3024,7 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
             OutBuf c{nullptr, 0, probe < COMP_MAX_IO_SIZE ? probe : COMP_MAX_IO_SIZE};
             DWORD cerr = 0;
             /* output reaching the count cap (> 256 MiB) may run past it in the real decode: probe all */
-            if (decompress_raw_algo(obj->algo, in, (size_t)CompressedDataSize, c, &cerr) ||
+            if (decompress_raw_algo(co->algo, in, (size_t)CompressedDataSize, c, &cerr) ||
                 cerr != COMP_ERR_NOT_ENOUGH_MEMORY) probe = c.n;
         }
         if (probe && !tt_mem_writable(UncompressedBuffer, probe)) {
@@ -2746,14 +3032,14 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
             return FALSE;
         }
         OutBuf o{(uint8_t *)UncompressedBuffer, 0, (size_t)UncompressedBufferSize};
-        if (decompress_raw_algo(obj->algo, in, (size_t)CompressedDataSize, o, &err)) {
+        if (decompress_raw_algo(co->algo, in, (size_t)CompressedDataSize, o, &err)) {
             *UncompressedDataSize = o.n;
             return TRUE;
         }
         if (err != COMP_ERR_NOT_ENOUGH_MEMORY) { tt_set_last_error(err); return FALSE; }
     }
     OutBuf count{nullptr, 0, COMP_MAX_IO_SIZE};
-    if (decompress_raw_algo(obj->algo, in, (size_t)CompressedDataSize, count, &err)) {
+    if (decompress_raw_algo(co->algo, in, (size_t)CompressedDataSize, count, &err)) {
         *UncompressedDataSize = count.n;
         err = COMP_ERR_INSUFFICIENT_BUF;
     }

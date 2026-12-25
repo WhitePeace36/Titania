@@ -13648,3 +13648,11 @@ src/mshtml_doc.cpp                   ^test_h13_w10b3_mshtml_1440\b
 src/mshtml_location.cpp              ^test_h13_w10b3_mshtml_1440\b
 src/p2_web_mshtml_classes.cpp        ^test_h13_w10b3_mshtml_1440\b
 tests/test_h13_w10b3_mshtml_1440.c   ^test_h13_w10b3_mshtml_1440\b
+# test_h13_w10c1_mapi_cab_1440: Hunt-13 Wave 10C-1 (H13R-1/2/3/4/5/6/12/13/20)
+src/mapi32.cpp                       ^test_h13_w10c1_mapi_cab_1440\b
+src/winscard.cpp                     ^test_h13_w10c1_mapi_cab_1440\b
+src/dde.cpp                          ^test_h13_w10c1_mapi_cab_1440\b
+src/cabinet.cpp                      ^test_h13_w10c1_mapi_cab_1440\b
+src/mpr.cpp                          ^test_h13_w10c1_mapi_cab_1440\b
+src/winspool_ext.cpp                 ^test_h13_w10c1_mapi_cab_1440\b
+tests/test_h13_w10c1_mapi_cab_1440.c ^test_h13_w10c1_mapi_cab_1440\b

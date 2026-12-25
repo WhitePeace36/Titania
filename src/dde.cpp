@@ -12,8 +12,11 @@
  * re-acquiring the lock so reentrant callbacks cannot cause deadlocks or use-after-free.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/take_msg.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "user.h"
 #include "xwindow.h"
@@ -541,6 +544,46 @@ struct PendingNotify {
     ULONG_PTR d2 = 0;
 };
 
+static HANDLE call_dde_cb(PFNCALLBACK_ cb, UINT uType, UINT uFmt, HANDLE hConv,
+                          HANDLE hsz1, HANDLE hsz2, HANDLE hData,
+                          ULONG_PTR dwData1, ULONG_PTR dwData2)
+{
+    if (!tt_code_callable((const void *)cb)) return nullptr;
+    tt::AppCall ac;
+    return cb(uType, uFmt, hConv, hsz1, hsz2, hData, dwData1, dwData2);
+}
+
+static void dde_unwind_release_hsz(void *h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&dde_lock);
+    hsz_release_internal_ref_locked((HANDLE)h);
+    pthread_mutex_unlock(&dde_lock);
+}
+
+static void dde_unwind_erase_data(void *h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&dde_lock);
+    if (DdeData *d = find_data_locked((HANDLE)h)) {
+        if (!d->app_owned) data_handles.erase((uintptr_t)h);
+    }
+    pthread_mutex_unlock(&dde_lock);
+}
+
+static void dde_unwind_hsz_pairs(void *p)
+{
+    auto *pairs = (std::vector<HSZPAIR_> *)p;
+    if (!pairs) return;
+    pthread_mutex_lock(&dde_lock);
+    for (const auto &hp : *pairs) {
+        hsz_release_internal_ref_locked(hp.hszSvc);
+        hsz_release_internal_ref_locked(hp.hszTopic);
+    }
+    pthread_mutex_unlock(&dde_lock);
+    delete pairs;
+}
+
 static void dispatch_notifications_unlocked(const std::vector<PendingNotify> &list)
 {
     for (const auto &n : list) {
@@ -553,7 +596,7 @@ static void dispatch_notifications_unlocked(const std::vector<PendingNotify> &li
             if (!skip && inst_cb_allowed_locked(target, nullptr)) cb = target->cb;
         }
         pthread_mutex_unlock(&dde_lock);
-        if (cb) cb(n.type, n.fmt, n.conv, n.hsz1, n.hsz2, n.data, n.d1, n.d2);
+        if (cb) call_dde_cb(cb, n.type, n.fmt, n.conv, n.hsz1, n.hsz2, n.data, n.d1, n.d2);
     }
 }
 
@@ -598,9 +641,11 @@ static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, 
 
     bool accepted = already_accepted;
     if (!accepted) {
+        tt::UnwindUndo u_svc(hszService, dde_unwind_release_hsz);
+        tt::UnwindUndo u_top(hszTopic, dde_unwind_release_hsz);
         CONVCONTEXT_ cc_copy = cc;
-        HANDLE ret = srv_cb(XTYP_CONNECT_, 0, nullptr, hszTopic, hszService, nullptr,
-                            (ULONG_PTR)&cc_copy, is_self ? 1u : 0u);
+        HANDLE ret = call_dde_cb(srv_cb, XTYP_CONNECT_, 0, nullptr, hszTopic, hszService, nullptr,
+                                 (ULONG_PTR)&cc_copy, is_self ? 1u : 0u);
         accepted = (ret != nullptr && ret != cbr_block());
     }
 
@@ -687,7 +732,9 @@ static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, 
     pthread_mutex_unlock(&dde_lock);
 
     if (confirm_cb) {
-        confirm_cb(XTYP_CONNECT_CONFIRM_, 0, hSrv, hszTopic, hszService, nullptr, 0, is_self ? 1u : 0u);
+        tt::UnwindUndo u_svc(hszService, dde_unwind_release_hsz);
+        tt::UnwindUndo u_top(hszTopic, dde_unwind_release_hsz);
+        call_dde_cb(confirm_cb, XTYP_CONNECT_CONFIRM_, 0, hSrv, hszTopic, hszService, nullptr, 0, is_self ? 1u : 0u);
     }
 
     pthread_mutex_lock(&dde_lock);
@@ -780,7 +827,7 @@ static BOOL disconnect_conv_impl(HANDLE hConv)
         }
     }
     if (disc_cb) {
-        disc_cb(XTYP_DISCONNECT_, 0, disc_conv, nullptr, nullptr, nullptr, 0, disc_d2);
+        call_dde_cb(disc_cb, XTYP_DISCONNECT_, 0, disc_conv, nullptr, nullptr, nullptr, 0, disc_d2);
     }
     return TRUE;
 }
@@ -919,38 +966,42 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         pthread_mutex_unlock(&dde_lock);
         if (!cb || !hszSvc) return 0;
 
-        CONVCONTEXT_ cc = default_conv_context(unicode);
-        HANDLE ok = cb(XTYP_CONNECT_, 0, nullptr, hszTop, hszSvc, nullptr, is_ddeml_cli ? (ULONG_PTR)&cc : 0, 0);
-        if (ok) {
-            HANDLE hConv = nullptr;
-            pthread_mutex_lock(&dde_lock);
-            if (find_inst_locked(inst_id)) {
-                hConv = alloc_conv_handle_locked();
-                auto c = std::make_unique<DdeConv>();
-                c->handle = hConv;
-                c->inst_id = inst_id;
-                c->is_client = false;
-                c->hsz_svc_partner = hszSvc;
-                c->hsz_service_req = hszSvc;
-                c->hsz_topic = hszTop;
-                c->status = ST_CONNECTED_;
-                c->convst = XST_CONNECTED_;
-                c->ctx = cc;
-                c->raw_client = cli;
-                c->raw_server = h;
-                hsz_add_internal_ref_locked(hszSvc);
-                hsz_add_internal_ref_locked(hszSvc);
-                hsz_add_internal_ref_locked(hszTop);
-                convs[(uintptr_t)hConv] = std::move(c);
-            }
-            pthread_mutex_unlock(&dde_lock);
-            if (hConv) {
-                WORD ackSvc = svc_str.empty() ? 0 : gaa((const WCHAR *)svc_str.c_str());
-                WORD ackTop = top_str.empty() ? 0 : gaa((const WCHAR *)top_str.c_str());
-                LPARAM ack_lp = (LPARAM)(int32_t)(((DWORD)ackTop << 16) | (WORD)ackSvc);
-                sm(cli, 0x03E4 /* WM_DDE_ACK */, (WPARAM)h, ack_lp);
-                if (!(af_cmd & CBF_SKIP_CONNECT_CONFIRMS_))
-                    cb(XTYP_CONNECT_CONFIRM_, 0, hConv, hszTop, hszSvc, nullptr, 0, 0);
+        {
+            tt::UnwindUndo u_svc(hszSvc, dde_unwind_release_hsz);
+            tt::UnwindUndo u_top(hszTop, dde_unwind_release_hsz);
+            CONVCONTEXT_ cc = default_conv_context(unicode);
+            HANDLE ok = call_dde_cb(cb, XTYP_CONNECT_, 0, nullptr, hszTop, hszSvc, nullptr, is_ddeml_cli ? (ULONG_PTR)&cc : 0, 0);
+            if (ok) {
+                HANDLE hConv = nullptr;
+                pthread_mutex_lock(&dde_lock);
+                if (find_inst_locked(inst_id)) {
+                    hConv = alloc_conv_handle_locked();
+                    auto c = std::make_unique<DdeConv>();
+                    c->handle = hConv;
+                    c->inst_id = inst_id;
+                    c->is_client = false;
+                    c->hsz_svc_partner = hszSvc;
+                    c->hsz_service_req = hszSvc;
+                    c->hsz_topic = hszTop;
+                    c->status = ST_CONNECTED_;
+                    c->convst = XST_CONNECTED_;
+                    c->ctx = cc;
+                    c->raw_client = cli;
+                    c->raw_server = h;
+                    hsz_add_internal_ref_locked(hszSvc);
+                    hsz_add_internal_ref_locked(hszSvc);
+                    hsz_add_internal_ref_locked(hszTop);
+                    convs[(uintptr_t)hConv] = std::move(c);
+                }
+                pthread_mutex_unlock(&dde_lock);
+                if (hConv) {
+                    WORD ackSvc = svc_str.empty() ? 0 : gaa((const WCHAR *)svc_str.c_str());
+                    WORD ackTop = top_str.empty() ? 0 : gaa((const WCHAR *)top_str.c_str());
+                    LPARAM ack_lp = (LPARAM)(int32_t)(((DWORD)ackTop << 16) | (WORD)ackSvc);
+                    sm(cli, 0x03E4 /* WM_DDE_ACK */, (WPARAM)h, ack_lp);
+                    if (!(af_cmd & CBF_SKIP_CONNECT_CONFIRMS_))
+                        call_dde_cb(cb, XTYP_CONNECT_CONFIRM_, 0, hConv, hszTop, hszSvc, nullptr, 0, 0);
+                }
             }
         }
         pthread_mutex_lock(&dde_lock);
@@ -992,7 +1043,12 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         }
         pthread_mutex_unlock(&dde_lock);
 
-        HANDLE ret = (cb && hConv) ? cb(XTYP_REQUEST_, wFmt, hConv, hszTop, hszItem, nullptr, 0, 0) : nullptr;
+        HANDLE ret = nullptr;
+        if (cb && hConv) {
+            tt::UnwindUndo u_top(hszTop, dde_unwind_release_hsz);
+            tt::UnwindUndo u_item(hszItem, dde_unwind_release_hsz);
+            ret = call_dde_cb(cb, XTYP_REQUEST_, wFmt, hConv, hszTop, hszItem, nullptr, 0, 0);
+        }
         bool sent_data = false;
         if (ret && ret != cbr_block()) {
             std::vector<uint8_t> dbytes;
@@ -1112,7 +1168,10 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
 
         UINT_PTR status = 0;
         if (cb && hConv) {
-            HANDLE ret = cb(XTYP_POKE_, wFmt, hConv, hszTop, hszItem, hData, 0, 0);
+            tt::UnwindUndo u_top(hszTop, dde_unwind_release_hsz);
+            tt::UnwindUndo u_item(hszItem, dde_unwind_release_hsz);
+            tt::UnwindUndo u_data(hData, dde_unwind_erase_data);
+            HANDLE ret = call_dde_cb(cb, XTYP_POKE_, wFmt, hConv, hszTop, hszItem, hData, 0, 0);
             if (ret == (HANDLE)(uintptr_t)DDE_FACK_) status = DDE_FACK_;
             else if (ret == (HANDLE)(uintptr_t)DDE_FBUSY_) status = DDE_FBUSY_;
         }
@@ -1191,7 +1250,9 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
 
         UINT_PTR status = 0;
         if (cb && hConv) {
-            HANDLE ret = cb(XTYP_EXECUTE_, 0, hConv, hszTop, nullptr, hData, 0, 0);
+            tt::UnwindUndo u_top(hszTop, dde_unwind_release_hsz);
+            tt::UnwindUndo u_data(hData, dde_unwind_erase_data);
+            HANDLE ret = call_dde_cb(cb, XTYP_EXECUTE_, 0, hConv, hszTop, nullptr, hData, 0, 0);
             if (ret == (HANDLE)(uintptr_t)DDE_FACK_) status = DDE_FACK_;
             else if (ret == (HANDLE)(uintptr_t)DDE_FBUSY_) status = DDE_FBUSY_;
         }
@@ -1230,7 +1291,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         }
         pthread_mutex_unlock(&dde_lock);
         if (cb && hConv && !(af_cmd & CBF_SKIP_DISCONNECTS_))
-            cb(XTYP_DISCONNECT_, 0, hConv, nullptr, nullptr, nullptr, 0, 0);
+            call_dde_cb(cb, XTYP_DISCONNECT_, 0, hConv, nullptr, nullptr, nullptr, 0, 0);
         if (hConv && pm && cli) pm(cli, 0x03E1, (WPARAM)h, 0);
         return 0;
     }
@@ -1482,14 +1543,24 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
             BYTE *p = (BYTE *)tt_GlobalLock((void *)lo);
             if (p && sz >= 4) {
                 WORD flags = 0; SHORT fmt = 0;
-                memcpy(&flags, p, 2);
-                memcpy(&fmt, p + 2, 2);
-                ack_req = (flags & 0x8000 /* fAckReq */) != 0;
-                pthread_mutex_lock(&dde_lock);
-                res_h = data_alloc_locked(cli_inst_id, p + 4, (size_t)(sz - 4), 0, (UINT)(USHORT)fmt, false);
-                pthread_mutex_unlock(&dde_lock);
+                size_t pay_len = (size_t)(sz - 4);
+                std::unique_ptr<uint8_t[]> bounce;
+                bool read_ok = tt_peek_copy(&flags, p, 2) && tt_peek_copy(&fmt, p + 2, 2);
+                if (read_ok && pay_len > 0) {
+                    if (pay_len > MAX_DDE_DATA_BYTES) read_ok = false;
+                    else {
+                        bounce.reset(new (std::nothrow) uint8_t[pay_len]);
+                        read_ok = bounce && tt_peek_copy(bounce.get(), p + 4, pay_len);
+                    }
+                }
                 tt_GlobalUnlock((void *)lo);
-                if (flags & 0x2000 /* fRelease */) tt_GlobalFree((void *)lo);
+                if (read_ok) {
+                    ack_req = (flags & 0x8000 /* fAckReq */) != 0;
+                    pthread_mutex_lock(&dde_lock);
+                    res_h = data_alloc_locked(cli_inst_id, bounce ? bounce.get() : nullptr, pay_len, 0, (UINT)(USHORT)fmt, false);
+                    pthread_mutex_unlock(&dde_lock);
+                    if (flags & 0x2000 /* fRelease */) tt_GlobalFree((void *)lo);
+                }
             } else if (p) tt_GlobalUnlock((void *)lo);
         }
         if (aItem) gda(aItem);
@@ -1993,11 +2064,27 @@ static WINAPI HANDLE tt_DdeCreateDataHandle(DWORD idInst, BYTE *pSrc, DWORD cb, 
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    if (pSrc && cb > 0 && !tt_mem_readable(pSrc, cb)) {
-        pthread_mutex_lock(&dde_lock);
-        set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
-        pthread_mutex_unlock(&dde_lock);
-        return nullptr;
+    std::unique_ptr<uint8_t[]> bounce;
+    if (pSrc && cb > 0) {
+        if (!tt_mem_readable(pSrc, cb)) {
+            pthread_mutex_lock(&dde_lock);
+            set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
+        bounce.reset(new (std::nothrow) uint8_t[cb]);
+        if (!bounce) {
+            pthread_mutex_lock(&dde_lock);
+            set_entry_err_locked(idInst, DMLERR_MEMORY_ERROR_);
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
+        if (!tt_peek_copy(bounce.get(), pSrc, cb)) {
+            pthread_mutex_lock(&dde_lock);
+            set_entry_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
     }
 
     pthread_mutex_lock(&dde_lock);
@@ -2006,7 +2093,7 @@ static WINAPI HANDLE tt_DdeCreateDataHandle(DWORD idInst, BYTE *pSrc, DWORD cb, 
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    HANDLE h = data_alloc_locked(idInst, pSrc, cb, cbOff, wFmt, (afCmd & HDATA_APPOWNED_) != 0);
+    HANDLE h = data_alloc_locked(idInst, bounce ? bounce.get() : nullptr, cb, cbOff, wFmt, (afCmd & HDATA_APPOWNED_) != 0);
     if (!h) in->last_error = DMLERR_MEMORY_ERROR_;
     pthread_mutex_unlock(&dde_lock);
     return h;
@@ -2018,7 +2105,12 @@ static WINAPI HANDLE tt_DdeAddData(HANDLE hData, BYTE *pSrc, DWORD cb, DWORD cbO
     if (__builtin_add_overflow((size_t)cb, (size_t)cbOff, &total) || total > MAX_DDE_DATA_BYTES) {
         return nullptr;
     }
-    if (pSrc && cb > 0 && !tt_mem_readable(pSrc, cb)) return nullptr;
+    std::unique_ptr<uint8_t[]> bounce;
+    if (pSrc && cb > 0) {
+        if (!tt_mem_readable(pSrc, cb)) return nullptr;
+        bounce.reset(new (std::nothrow) uint8_t[cb]);
+        if (!bounce || !tt_peek_copy(bounce.get(), pSrc, cb)) return nullptr;
+    }
 
     pthread_mutex_lock(&dde_lock);
     DdeData *d = find_data_locked(hData);
@@ -2033,7 +2125,7 @@ static WINAPI HANDLE tt_DdeAddData(HANDLE hData, BYTE *pSrc, DWORD cb, DWORD cbO
         return nullptr;
     }
     if (total > d->bytes.size()) d->bytes.resize(total, 0);
-    if (pSrc && cb > 0) memcpy(d->bytes.data() + cbOff, pSrc, cb);
+    if (bounce && cb > 0) memcpy(d->bytes.data() + cbOff, bounce.get(), cb);
     pthread_mutex_unlock(&dde_lock);
     return hData;
 }
@@ -2322,11 +2414,15 @@ static WINAPI HANDLE tt_DdeConnect(DWORD idInst, HANDLE hszService, HANDLE hszTo
     }
 
     HANDLE hConv = nullptr;
-    for (DWORD srv_id : candidates) {
-        hConv = establish_single_conv(idInst, srv_id, hszService, hszTopic, cc, nullptr, false);
-        if (hConv) break;
+    {
+        tt::UnwindUndo u_svc(hszService, dde_unwind_release_hsz);
+        tt::UnwindUndo u_top(hszTopic, dde_unwind_release_hsz);
+        for (DWORD srv_id : candidates) {
+            hConv = establish_single_conv(idInst, srv_id, hszService, hszTopic, cc, nullptr, false);
+            if (hConv) break;
+        }
+        if (!hConv) hConv = establish_raw_conv(idInst, hszService, hszTopic, cc);
     }
-    if (!hConv) hConv = establish_raw_conv(idInst, hszService, hszTopic, cc);
 
     pthread_mutex_lock(&dde_lock);
     hsz_release_internal_ref_locked(hszService);
@@ -2411,62 +2507,63 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
         }
     }
 
-    for (DWORD srv_id : candidates) {
-        pthread_mutex_lock(&dde_lock);
-        DdeConvList *cur_cl = find_list_locked(list_h);
-        bool list_dead = (!cur_cl || cur_cl->inst_id != idInst);
-        bool already_in_list = (!list_dead && hszService && hszTopic &&
-                                list_has_active_conv_locked(cur_cl, srv_id, hszService, hszTopic));
-        pthread_mutex_unlock(&dde_lock);
-        if (list_dead) break;
-        if (already_in_list) continue;
-
-        if (!hszService || !hszTopic) {
-            /* Wildcard connect: ask server via XTYP_WILDCONNECT */
-            PFNCALLBACK_ srv_cb = nullptr;
-            bool is_self = (srv_id == idInst);
+    {
+        tt::UnwindUndo u_svc(hszService, dde_unwind_release_hsz);
+        tt::UnwindUndo u_top(hszTopic, dde_unwind_release_hsz);
+        for (DWORD srv_id : candidates) {
             pthread_mutex_lock(&dde_lock);
-            DdeInstance *srv = find_inst_locked(srv_id);
-            if (srv && srv->cb && inst_cb_allowed_locked(srv, nullptr)) srv_cb = srv->cb;
+            DdeConvList *cur_cl = find_list_locked(list_h);
+            bool list_dead = (!cur_cl || cur_cl->inst_id != idInst);
+            bool already_in_list = (!list_dead && hszService && hszTopic &&
+                                    list_has_active_conv_locked(cur_cl, srv_id, hszService, hszTopic));
             pthread_mutex_unlock(&dde_lock);
-            if (!srv_cb) continue;
+            if (list_dead) break;
+            if (already_in_list) continue;
 
-            CONVCONTEXT_ cc_copy = cc;
-            HANDLE hPairs = srv_cb(XTYP_WILDCONNECT_, 0, nullptr, hszTopic, hszService, nullptr,
-                                   (ULONG_PTR)&cc_copy, is_self ? 1u : 0u);
-            if (!hPairs || hPairs == cbr_block()) continue;
-
-            std::vector<HSZPAIR_> pairs;
-            pthread_mutex_lock(&dde_lock);
-            if (DdeData *pd = find_data_locked(hPairs)) {
-                size_t count = pd->bytes.size() / sizeof(HSZPAIR_);
-                for (size_t i = 0; i < count; i++) {
-                    HSZPAIR_ hp;
-                    memcpy(&hp, pd->bytes.data() + i * sizeof(HSZPAIR_), sizeof hp);
-                    if (!hp.hszSvc && !hp.hszTopic) break;
-                    if ((!hp.hszSvc || find_hsz_locked(hp.hszSvc)) && (!hp.hszTopic || find_hsz_locked(hp.hszTopic))) {
-                        hsz_add_internal_ref_locked(hp.hszSvc);
-                        hsz_add_internal_ref_locked(hp.hszTopic);
-                        pairs.push_back(hp);
-                    }
-                }
-                if (!pd->app_owned) data_handles.erase((uintptr_t)hPairs);
-            }
-            pthread_mutex_unlock(&dde_lock);
-
-            for (const auto &hp : pairs) {
-                establish_single_conv(idInst, srv_id, hp.hszSvc, hp.hszTopic, cc, list_h, true);
-            }
-            if (!pairs.empty()) {
+            if (!hszService || !hszTopic) {
+                /* Wildcard connect: ask server via XTYP_WILDCONNECT */
+                PFNCALLBACK_ srv_cb = nullptr;
+                bool is_self = (srv_id == idInst);
                 pthread_mutex_lock(&dde_lock);
-                for (const auto &hp : pairs) {
-                    hsz_release_internal_ref_locked(hp.hszSvc);
-                    hsz_release_internal_ref_locked(hp.hszTopic);
+                DdeInstance *srv = find_inst_locked(srv_id);
+                if (srv && srv->cb && inst_cb_allowed_locked(srv, nullptr)) srv_cb = srv->cb;
+                pthread_mutex_unlock(&dde_lock);
+                if (!srv_cb) continue;
+
+                CONVCONTEXT_ cc_copy = cc;
+                HANDLE hPairs = call_dde_cb(srv_cb, XTYP_WILDCONNECT_, 0, nullptr, hszTopic, hszService, nullptr,
+                                            (ULONG_PTR)&cc_copy, is_self ? 1u : 0u);
+                if (!hPairs || hPairs == cbr_block()) continue;
+
+                auto *pairs = new (std::nothrow) std::vector<HSZPAIR_>();
+                pthread_mutex_lock(&dde_lock);
+                if (DdeData *pd = find_data_locked(hPairs)) {
+                    size_t count = pd->bytes.size() / sizeof(HSZPAIR_);
+                    for (size_t i = 0; pairs && i < count; i++) {
+                        HSZPAIR_ hp;
+                        memcpy(&hp, pd->bytes.data() + i * sizeof(HSZPAIR_), sizeof hp);
+                        if (!hp.hszSvc && !hp.hszTopic) break;
+                        if ((!hp.hszSvc || find_hsz_locked(hp.hszSvc)) && (!hp.hszTopic || find_hsz_locked(hp.hszTopic))) {
+                            hsz_add_internal_ref_locked(hp.hszSvc);
+                            hsz_add_internal_ref_locked(hp.hszTopic);
+                            pairs->push_back(hp);
+                        }
+                    }
+                    if (!pd->app_owned) data_handles.erase((uintptr_t)hPairs);
                 }
                 pthread_mutex_unlock(&dde_lock);
+
+                if (pairs) {
+                    tt::UnwindUndo u_pairs(pairs, dde_unwind_hsz_pairs);
+                    for (const auto &hp : *pairs) {
+                        establish_single_conv(idInst, srv_id, hp.hszSvc, hp.hszTopic, cc, list_h, true);
+                    }
+                    u_pairs.end();
+                    dde_unwind_hsz_pairs(pairs);
+                }
+            } else {
+                establish_single_conv(idInst, srv_id, hszService, hszTopic, cc, list_h, false);
             }
-        } else {
-            establish_single_conv(idInst, srv_id, hszService, hszTopic, cc, list_h, false);
         }
     }
 
@@ -2550,7 +2647,12 @@ static WINAPI HANDLE tt_DdeReconnect(HANDLE hConv)
     hsz_add_internal_ref_locked(topic);
     pthread_mutex_unlock(&dde_lock);
 
-    HANDLE new_conv = tt_DdeConnect(inst_id, svc, topic, &cc);
+    HANDLE new_conv = nullptr;
+    {
+        tt::UnwindUndo u_svc(svc, dde_unwind_release_hsz);
+        tt::UnwindUndo u_top(topic, dde_unwind_release_hsz);
+        new_conv = tt_DdeConnect(inst_id, svc, topic, &cc);
+    }
 
     pthread_mutex_lock(&dde_lock);
     hsz_release_internal_ref_locked(svc);
@@ -2711,7 +2813,13 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
     hsz_add_internal_ref_locked(hszItem);
     pthread_mutex_unlock(&dde_lock);
 
-    HANDLE srv_ret = srv_cb(base_type, wFmt, hSrvConv, hTopic, hszItem, hInData, 0, 0);
+    HANDLE srv_ret = nullptr;
+    {
+        tt::UnwindUndo u_top(hTopic, dde_unwind_release_hsz);
+        tt::UnwindUndo u_item(hszItem, dde_unwind_release_hsz);
+        tt::UnwindUndo u_in(free_in_data ? hInData : nullptr, dde_unwind_erase_data);
+        srv_ret = call_dde_cb(srv_cb, base_type, wFmt, hSrvConv, hTopic, hszItem, hInData, 0, 0);
+    }
 
     HANDLE result_handle = nullptr;
     DWORD out_flags = 0;
@@ -2838,7 +2946,10 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
         if (pdwResult) memcpy(pdwResult, &async_tx_id, sizeof async_tx_id);
         HANDLE xact_data = result_handle;
         if (result_handle && cli_cb) {
-            cli_cb(XTYP_XACT_COMPLETE_, wFmt, hConv, hTopic, hszItem, xact_data, (ULONG_PTR)async_tx_id, (ULONG_PTR)out_flags);
+            tt::UnwindUndo u_top(hTopic, dde_unwind_release_hsz);
+            tt::UnwindUndo u_item(hszItem, dde_unwind_release_hsz);
+            tt::UnwindUndo u_xd(xact_data, dde_unwind_erase_data);
+            call_dde_cb(cli_cb, XTYP_XACT_COMPLETE_, wFmt, hConv, hTopic, hszItem, xact_data, (ULONG_PTR)async_tx_id, (ULONG_PTR)out_flags);
         }
         pthread_mutex_lock(&dde_lock);
         if (xact_data) {
@@ -2866,17 +2977,41 @@ static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszIte
         UINT fmt;
         bool nodata;
     };
-    std::vector<AdvJob> jobs;
+    struct AdvBatch {
+        std::vector<AdvJob> jobs;
+        size_t idx = 0;
+        HANDLE active_data = nullptr;
+    };
+    auto unwind_adv = [](void *p) {
+        auto *b = (AdvBatch *)p;
+        if (!b) return;
+        pthread_mutex_lock(&dde_lock);
+        if (b->active_data) {
+            if (DdeData *ad = find_data_locked(b->active_data)) {
+                if (!ad->app_owned) data_handles.erase((uintptr_t)b->active_data);
+            }
+        }
+        for (size_t i = b->idx; i < b->jobs.size(); i++) {
+            hsz_release_internal_ref_locked(b->jobs[i].topic);
+            hsz_release_internal_ref_locked(b->jobs[i].item);
+        }
+        pthread_mutex_unlock(&dde_lock);
+        delete b;
+    };
+    auto *batch = new (std::nothrow) AdvBatch();
+    if (!batch) return FALSE;
 
     pthread_mutex_lock(&dde_lock);
     DdeInstance *srv = find_inst_or_err_locked(idInst);
     if (!srv) {
         pthread_mutex_unlock(&dde_lock);
+        delete batch;
         return FALSE;
     }
     if ((hszTopic && !find_hsz_locked(hszTopic)) || (hszItem && !find_hsz_locked(hszItem))) {
         srv->last_error = DMLERR_INVALIDPARAMETER_;
         pthread_mutex_unlock(&dde_lock);
+        delete batch;
         return FALSE;
     }
 
@@ -2892,13 +3027,15 @@ static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszIte
             if (hszItem && a.hszItem != hszItem) continue;
             hsz_add_internal_ref_locked(sc->hsz_topic);
             hsz_add_internal_ref_locked(a.hszItem);
-            jobs.push_back({ sc->handle, cc->handle, sc->hsz_topic, a.hszItem, a.fmt, a.nodata });
+            batch->jobs.push_back({ sc->handle, cc->handle, sc->hsz_topic, a.hszItem, a.fmt, a.nodata });
         }
     }
     pthread_mutex_unlock(&dde_lock);
 
-    size_t remaining = jobs.size();
-    for (const auto &j : jobs) {
+    tt::UnwindUndo u_adv(batch, unwind_adv);
+    size_t remaining = batch->jobs.size();
+    for (; batch->idx < batch->jobs.size(); batch->idx++) {
+        const auto &j = batch->jobs[batch->idx];
         remaining--;
         HANDLE hAdvData = nullptr;
         bool send_adv = true;
@@ -2913,7 +3050,7 @@ static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszIte
             if (!srv_cb) {
                 send_adv = false;
             } else {
-                hAdvData = srv_cb(XTYP_ADVREQ_, j.fmt, j.srv_conv, j.topic, j.item, nullptr, (ULONG_PTR)remaining, 0);
+                hAdvData = call_dde_cb(srv_cb, XTYP_ADVREQ_, j.fmt, j.srv_conv, j.topic, j.item, nullptr, (ULONG_PTR)remaining, 0);
                 if (!hAdvData || hAdvData == cbr_block()) {
                     hAdvData = nullptr;
                     send_adv = false;
@@ -2921,6 +3058,7 @@ static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszIte
             }
         }
 
+        batch->active_data = hAdvData;
         if (send_adv) {
             PFNCALLBACK_ cli_cb = nullptr;
             pthread_mutex_lock(&dde_lock);
@@ -2929,9 +3067,10 @@ static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszIte
             if (c_in && c_in->cb && inst_cb_allowed_locked(c_in, cc)) cli_cb = c_in->cb;
             pthread_mutex_unlock(&dde_lock);
             if (cli_cb) {
-                cli_cb(XTYP_ADVDATA_, j.fmt, j.cli_conv, j.topic, j.item, hAdvData, 0, 0);
+                call_dde_cb(cli_cb, XTYP_ADVDATA_, j.fmt, j.cli_conv, j.topic, j.item, hAdvData, 0, 0);
             }
         }
+        batch->active_data = nullptr;
 
         pthread_mutex_lock(&dde_lock);
         if (hAdvData) {
@@ -2943,6 +3082,8 @@ static WINAPI BOOL tt_DdePostAdvise(DWORD idInst, HANDLE hszTopic, HANDLE hszIte
         hsz_release_internal_ref_locked(j.item);
         pthread_mutex_unlock(&dde_lock);
     }
+    u_adv.end();
+    delete batch;
     return TRUE;
 }
 

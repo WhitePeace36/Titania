@@ -8,6 +8,7 @@
  * SCARD_IO_REQUEST data globals (g_rgSCardT0Pci, g_rgSCardT1Pci, g_rgSCardRawPci).
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "com.h"
@@ -615,18 +616,23 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
         !tt_mem_writable(rgReaderStates, total_bytes))
         return SCARD_E_INVALID_PARAMETER_;
 
-    /* Snapshot reader names outside the lock. */
+    /* Snapshot reader names and current states outside the lock. */
     std::vector<std::string> names(cReaders);
+    std::vector<DWORD> cur_states(cReaders, 0);
+    std::vector<DWORD> ev_states(cReaders, 0);
     std::vector<bool> ignored(cReaders, false);
     for (DWORD i = 0; i < cReaders; i++) {
-        if (rgReaderStates[i].dwCurrentState & SCARD_STATE_IGNORE_) {
+        ReaderStateT rs {};
+        if (!tt_peek_copy(&rs, &rgReaderStates[i], sizeof(rs))) return SCARD_E_INVALID_PARAMETER_;
+        cur_states[i] = rs.dwCurrentState;
+        if (rs.dwCurrentState & SCARD_STATE_IGNORE_) {
             ignored[i] = true;
             continue;
         }
-        if (!rgReaderStates[i].szReader) return SCARD_E_INVALID_PARAMETER_;
+        if (!rs.szReader) return SCARD_E_INVALID_PARAMETER_;
         bool ok = is_wide
-            ? read_wide_to_utf8((LPCWSTR)rgReaderStates[i].szReader, names[i])
-            : read_ansi_str((LPCSTR)rgReaderStates[i].szReader, names[i]);
+            ? read_wide_to_utf8((LPCWSTR)rs.szReader, names[i])
+            : read_ansi_str((LPCSTR)rs.szReader, names[i]);
         if (!ok) return SCARD_E_INVALID_PARAMETER_;
     }
 
@@ -662,10 +668,10 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
         DWORD rdr_count = (DWORD)std::min(g_readers.size(), (size_t)0xFFFFu);
         for (DWORD i = 0; i < cReaders; i++) {
             if (ignored[i]) {
-                rgReaderStates[i].dwEventState = SCARD_STATE_IGNORE_;
+                ev_states[i] = SCARD_STATE_IGNORE_;
                 continue;
             }
-            DWORD cur = rgReaderStates[i].dwCurrentState;
+            DWORD cur = cur_states[i];
             DWORD ev = 0;
             bool changed = false;
             if (is_pnp_notification(names[i])) {
@@ -688,20 +694,27 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
                     changed = true;
                 }
             }
-            rgReaderStates[i].dwEventState = ev;
-            rgReaderStates[i].cbAtr = 0;
+            ev_states[i] = ev;
             if (changed) any_changed = true;
         }
         return any_changed;
     };
 
+    auto flush_states = [&]() -> bool {
+        for (DWORD i = 0; i < cReaders; i++) {
+            if (!tt_poke(&rgReaderStates[i].dwEventState, ev_states[i])) return false;
+            if (!ignored[i] && !tt_poke(&rgReaderStates[i].cbAtr, (DWORD)0)) return false;
+        }
+        return true;
+    };
+
     if (evaluate()) {
         pthread_mutex_unlock(&g_scard_lock);
-        return SCARD_S_SUCCESS_;
+        return flush_states() ? SCARD_S_SUCCESS_ : SCARD_E_INVALID_PARAMETER_;
     }
     if (dwTimeout == 0) {
         pthread_mutex_unlock(&g_scard_lock);
-        return SCARD_E_TIMEOUT_;
+        return flush_states() ? SCARD_E_TIMEOUT_ : SCARD_E_INVALID_PARAMETER_;
     }
 
     ctx->waiting++;
@@ -745,6 +758,8 @@ static LONG get_status_change_impl(SCARDCONTEXT_ hContext, DWORD dwTimeout,
         pthread_cond_destroy(&ctx->cv);
         delete ctx;
     }
+    if (!flush_states() && result != SCARD_E_CANCELLED_)
+        return SCARD_E_INVALID_PARAMETER_;
     return result;
 }
 
@@ -798,10 +813,16 @@ static LONG connect_impl(SCARDCONTEXT_ hContext, const std::string &reader, DWOR
     card->reader = reader;
     card->share_mode = dwShareMode;
     card->active_protocol = SCARD_PROTOCOL_UNDEFINED_;
-    g_cards[card->handle] = card;
-    *phCard = card->handle;
-    if (pdwActiveProtocol) *pdwActiveProtocol = SCARD_PROTOCOL_UNDEFINED_;
+    SCARDHANDLE_ h = card->handle;
+    g_cards[h] = card;
     pthread_mutex_unlock(&g_scard_lock);
+    if (!tt_poke(phCard, h) || (pdwActiveProtocol && !tt_poke(pdwActiveProtocol, (DWORD)SCARD_PROTOCOL_UNDEFINED_))) {
+        pthread_mutex_lock(&g_scard_lock);
+        auto it = g_cards.find(h);
+        if (it != g_cards.end()) { delete it->second; g_cards.erase(it); }
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_PARAMETER_;
+    }
     return SCARD_S_SUCCESS_;
 }
 
@@ -910,11 +931,25 @@ static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserve
 
     pthread_mutex_lock(&g_scard_lock);
     ensure_db_locked();
-    ctx->handle = g_next_ctx++;
+    SCARDCONTEXT_ h = g_next_ctx++;
+    ctx->handle = h;
     ctx->scope = dwScope;
-    g_contexts[ctx->handle] = ctx;
-    *phContext = ctx->handle;
+    g_contexts[h] = ctx;
     pthread_mutex_unlock(&g_scard_lock);
+    if (!tt_poke(phContext, h)) {
+        pthread_mutex_lock(&g_scard_lock);
+        auto it = g_contexts.find(h);
+        if (it != g_contexts.end()) {
+            ContextObj *d = it->second;
+            g_contexts.erase(it);
+            pthread_mutex_unlock(&g_scard_lock);
+            pthread_cond_destroy(&d->cv);
+            delete d;
+        } else {
+            pthread_mutex_unlock(&g_scard_lock);
+        }
+        return SCARD_E_INVALID_PARAMETER_;
+    }
     return SCARD_S_SUCCESS_;
 }
 
@@ -1566,8 +1601,9 @@ static LONG get_provider_id_impl(SCARDCONTEXT_ hContext, const std::string &card
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_E_UNKNOWN_CARD_;
     }
-    *pguid = it->second.primary_provider;
+    GUID g = it->second.primary_provider;
     pthread_mutex_unlock(&g_scard_lock);
+    if (!tt_poke_copy(pguid, &g, sizeof(g))) return SCARD_E_INVALID_PARAMETER_;
     return SCARD_S_SUCCESS_;
 }
 
@@ -1690,15 +1726,18 @@ static LONG locate_cards_impl(SCARDCONTEXT_ hContext, ReaderStateT *rgReaderStat
         return SCARD_E_INVALID_PARAMETER_;
 
     std::vector<std::string> names(cReaders);
+    std::vector<DWORD> ev_states(cReaders, 0);
     std::vector<bool> ignored(cReaders, false);
     for (DWORD i = 0; i < cReaders; i++) {
-        if (rgReaderStates[i].dwCurrentState & SCARD_STATE_IGNORE_) {
+        ReaderStateT rs {};
+        if (!tt_peek_copy(&rs, &rgReaderStates[i], sizeof(rs))) return SCARD_E_INVALID_PARAMETER_;
+        if (rs.dwCurrentState & SCARD_STATE_IGNORE_) {
             ignored[i] = true;
             continue;
         }
         bool ok = is_wide
-            ? read_wide_to_utf8((LPCWSTR)rgReaderStates[i].szReader, names[i])
-            : read_ansi_str((LPCSTR)rgReaderStates[i].szReader, names[i]);
+            ? read_wide_to_utf8((LPCWSTR)rs.szReader, names[i])
+            : read_ansi_str((LPCSTR)rs.szReader, names[i]);
         if (!ok) return SCARD_E_INVALID_PARAMETER_;
     }
 
@@ -1711,13 +1750,16 @@ static LONG locate_cards_impl(SCARDCONTEXT_ hContext, ReaderStateT *rgReaderStat
     }
     for (DWORD i = 0; i < cReaders; i++) {
         if (ignored[i]) {
-            rgReaderStates[i].dwEventState = SCARD_STATE_IGNORE_;
+            ev_states[i] = SCARD_STATE_IGNORE_;
             continue;
         }
-        rgReaderStates[i].dwEventState = g_readers.count(names[i]) ? SCARD_STATE_EMPTY_ : SCARD_STATE_UNKNOWN_;
-        rgReaderStates[i].cbAtr = 0;
+        ev_states[i] = g_readers.count(names[i]) ? SCARD_STATE_EMPTY_ : SCARD_STATE_UNKNOWN_;
     }
     pthread_mutex_unlock(&g_scard_lock);
+    for (DWORD i = 0; i < cReaders; i++) {
+        if (!tt_poke(&rgReaderStates[i].dwEventState, ev_states[i])) return SCARD_E_INVALID_PARAMETER_;
+        if (!ignored[i] && !tt_poke(&rgReaderStates[i].cbAtr, (DWORD)0)) return SCARD_E_INVALID_PARAMETER_;
+    }
     return SCARD_S_SUCCESS_;
 }
 
@@ -1778,8 +1820,8 @@ static LONG get_device_type_id_impl(SCARDCONTEXT_ hContext, const std::string &r
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_E_UNKNOWN_READER_;
     }
-    *pdwType = SCARD_READER_TYPE_USB_;
     pthread_mutex_unlock(&g_scard_lock);
+    if (!tt_poke(pdwType, (DWORD)SCARD_READER_TYPE_USB_)) return SCARD_E_INVALID_PARAMETER_;
     return SCARD_S_SUCCESS_;
 }
 
