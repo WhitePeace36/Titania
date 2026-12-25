@@ -13131,3 +13131,11 @@ src/user32_events.cpp                ^test_h11_w2a_u32_xproc_1440\b
 src/user32_window.cpp                ^test_h11_w2a_u32_xproc_1440\b
 src/user32_xlate.cpp                 ^test_h11_w2a_u32_xproc_1440\b
 tests/test_h11_w2a_u32_xproc_1440.c  ^test_h11_w2a_u32_xproc_1440\b
+# test_h10_p4_polish_1440: Hunt-10 P4 review follow-ups (H10G-6-SIB, H10U-2-P4a/b, H10U-3-P4a/b, H10G-13-P4-LOC, H10G-14-P4-WICLOCK)
+src/dwrite.cpp                       ^test_h10_p4_polish_1440\b
+src/dwrite_analysis.cpp              ^test_h10_p4_polish_1440\b
+src/dwrite_text.cpp                  ^test_h10_p4_polish_1440\b
+src/d2d1_target.cpp                  ^test_h10_p4_polish_1440\b
+src/comdlg.cpp                       ^test_h10_p4_polish_1440\b
+src/richedit.cpp                     ^test_h10_p4_polish_1440\b
+tests/test_h10_p4_polish_1440.c      ^test_h10_p4_polish_1440\b

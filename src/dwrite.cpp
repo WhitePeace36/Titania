@@ -3205,55 +3205,85 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     }
     HRESULT WINAPI CreateCustomFontCollection(IDWriteFontCollectionLoader *l, const void *key, UINT32 size, IDWriteFontCollection **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = NULL;
         if (!l) return E_INVALIDARG;
         {
             tt::ScopedLock g(lock);
             if (!has_loader(collection_loaders, l)) return E_INVALIDARG;
         }
-        l->AddRef();
+        if (!tt_probe_com_iface(l, 4, true) || !dwrite_addref_safe(l)) return E_INVALIDARG;
         IDWriteFontFileEnumerator *en = NULL;
-        HRESULT hr = l->CreateEnumeratorFromKey(this, key, size, &en);
-        l->Release();
-        if (hr || !en) return hr ? hr : E_FAIL;
-        auto *data = new (std::nothrow) CollectionData();
-        if (!data) { en->Release(); return E_OUTOFMEMORY; }
-        BOOL more = FALSE;
-        while (!en->MoveNext(&more) && more) {
-            IDWriteFontFile *file = NULL;
-            if (en->GetCurrentFontFile(&file) || !file) continue;
-            auto ff = as_font_file(file);
-            BOOL ok = FALSE; int ft = 0, fct = 0; UINT32 faces = 0;
-            if (file->Analyze(&ok, &ft, &fct, &faces) < 0) ok = FALSE;
-            for (UINT32 i = 0; ok && i < faces; i++) {
-                auto d = open_font_file_face(file, (int)i);
-                if (!d) break;
-                FontEntry e;
-                if (ff) e.path = ff->unix_path;
-                file->AddRef(); e.file = tt::ComPtr<IDWriteFontFile>(file); e.index = (int)i;
-                tt::ScopedLock fl(d->lock);
-                if (i == 0 && d->face->num_faces > 0 && faces > (UINT32)d->face->num_faces)
-                    faces = (UINT32)d->face->num_faces;
-                e.family = W(d->face->family_name ? d->face->family_name : "Unknown");
-                e.face_name = W(d->face->style_name ? d->face->style_name : "Regular");
-                TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(d->face, FT_SFNT_OS2);
-                e.weight = os2 && os2->usWeightClass ? os2->usWeightClass : (d->face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
-                e.stretch = os2 && os2->usWidthClass >= 1 && os2->usWidthClass <= 9 ? os2->usWidthClass : 5;
-                e.style = d->face->style_flags & FT_STYLE_FLAG_ITALIC ? 2 : 0;
-                const char *ps = FT_Get_Postscript_Name(d->face);
-                e.postscript = W(ps ? ps : "");
-                data->fonts.push_back(std::move(e));
-            }
-            file->Release();
+        HRESULT hr;
+        {
+            tt::UnwindUndo l_undo(l, [](void *p) { dwrite_release_safe((IDWriteFontCollectionLoader *)p); });
+            { tt::CallOut app; hr = l->CreateEnumeratorFromKey(this, key, size, &en); }
+            l_undo.end();
         }
-        en->Release();
-        data->group();
-        auto *c = new (std::nothrow) Collection();
-        if (!c) { delete data; return E_OUTOFMEMORY; }
-        c->data = data; c->owned = true;
-        *out = c;
-        return S_OK;
+        dwrite_release_safe(l);
+        if (FAILED(hr) || !en) return FAILED(hr) ? hr : E_FAIL;
+        if (!tt_probe_com_iface(en, 5, true)) { dwrite_release_safe(en); return E_INVALIDARG; }
+        auto *data = new (std::nothrow) CollectionData();
+        if (!data) { dwrite_release_safe(en); return E_OUTOFMEMORY; }
+        {
+            tt::UnwindUndo data_undo(data, [](void *p) { delete (CollectionData *)p; });
+            {
+                tt::UnwindUndo en_undo(en, [](void *p) { dwrite_release_safe((IDWriteFontFileEnumerator *)p); });
+                for (;;) {
+                    BOOL more = FALSE;
+                    HRESULT mhr;
+                    { tt::CallOut app; mhr = en->MoveNext(&more); }
+                    if (mhr != S_OK || !more) break;
+                    IDWriteFontFile *file = NULL;
+                    HRESULT ghr;
+                    { tt::CallOut app; ghr = en->GetCurrentFontFile(&file); }
+                    if (ghr != S_OK || !file) continue;
+                    auto ff = as_font_file(file);
+                    if (!ff && !tt_probe_com_iface(file, 6, true)) {
+                        dwrite_release_safe(file);
+                        continue;
+                    }
+                    {
+                        tt::UnwindUndo file_undo(file, [](void *p) { dwrite_release_safe((IDWriteFontFile *)p); });
+                        BOOL ok = FALSE; int ft = 0, fct = 0; UINT32 faces = 0;
+                        HRESULT ahr;
+                        { tt::CallOut app; ahr = file->Analyze(&ok, &ft, &fct, &faces); }
+                        if (FAILED(ahr)) ok = FALSE;
+                        for (UINT32 i = 0; ok && i < faces; i++) {
+                            auto d = open_font_file_face(file, (int)i);
+                            if (!d) break;
+                            FontEntry e;
+                            if (ff) e.path = ff->unix_path;
+                            if (!dwrite_addref_safe(file)) break;
+                            e.file = tt::ComPtr<IDWriteFontFile>(file); e.index = (int)i;
+                            tt::ScopedLock fl(d->lock);
+                            if (i == 0 && d->face->num_faces > 0 && faces > (UINT32)d->face->num_faces)
+                                faces = (UINT32)d->face->num_faces;
+                            e.family = W(d->face->family_name ? d->face->family_name : "Unknown");
+                            e.face_name = W(d->face->style_name ? d->face->style_name : "Regular");
+                            TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(d->face, FT_SFNT_OS2);
+                            e.weight = os2 && os2->usWeightClass ? os2->usWeightClass : (d->face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
+                            e.stretch = os2 && os2->usWidthClass >= 1 && os2->usWidthClass <= 9 ? os2->usWidthClass : 5;
+                            e.style = d->face->style_flags & FT_STYLE_FLAG_ITALIC ? 2 : 0;
+                            const char *ps = FT_Get_Postscript_Name(d->face);
+                            e.postscript = W(ps ? ps : "");
+                            data->fonts.push_back(std::move(e));
+                        }
+                        file_undo.end();
+                    }
+                    dwrite_release_safe(file);
+                }
+                en_undo.end();
+            }
+            dwrite_release_safe(en);
+            data->group();
+            auto *c = new (std::nothrow) Collection();
+            if (!c) { data_undo.end(); delete data; return E_OUTOFMEMORY; }
+            c->data = data; c->owned = true;
+            data_undo.end();
+            if (!tt_poke(out, static_cast<IDWriteFontCollection *>(c))) { c->Release(); return E_INVALIDARG; }
+            return S_OK;
+        }
     }
     HRESULT reg(std::vector<tt::IUnknown *> &list, tt::IUnknown *l)
     {

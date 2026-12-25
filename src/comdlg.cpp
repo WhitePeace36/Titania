@@ -865,6 +865,17 @@ static void ofn_headless_unwind(void *p)
     st->release();
 }
 
+template <class T> struct StatePin {
+    T *s;
+    tt::UnwindUndo guard;
+    __attribute__((always_inline)) explicit StatePin(T *p)
+        : s(p), guard(nullptr, [](void *x) { if (x) static_cast<T *>(x)->release(); })
+    { s->addref(); guard.held(s); }
+    __attribute__((always_inline)) ~StatePin() { guard.end(); s->release(); }
+    StatePin(const StatePin &) = delete;
+    StatePin &operator=(const StatePin &) = delete;
+};
+
 static comdlg_shell::MinShellBrowser_cd g_min_shell_browser;
 
 static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -883,11 +894,10 @@ static LRESULT WINAPI ofn_headless_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         }
         return def ? def(hwnd, msg, wp, lp) : 0;
     }
+    tt_undo_left();
     OfnHeadlessState *st = gwl ? (OfnHeadlessState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
     if (st) {
-        struct Pin { OfnHeadlessState *s; ~Pin() { s->release(); } };
-        st->addref();
-        Pin pin{ st };
+        StatePin<OfnHeadlessState> pin(st);
         if (msg == 0x0024 /* WM_GETMINMAXINFO */ && lp && st->ofn && (st->ofn->Flags & OFN_ENABLESIZING)) {
             if (!tt_mem_writable((void *)lp, 10 * sizeof(LONG))) return 0;
             LONG *mmi = (LONG *)lp;
@@ -1536,11 +1546,10 @@ static LRESULT WINAPI browse_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         }
         return def ? def(hwnd, msg, wp, lp) : 0;
     }
+    tt_undo_left();
     BrowseDlgState *st = gwl ? (BrowseDlgState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
     if (st) {
-        struct Pin { BrowseDlgState *s; ~Pin() { s->release(); } };
-        st->addref();
-        Pin pin{ st };
+        StatePin<BrowseDlgState> pin(st);
         if (msg == BFFM_SETSELECTIONA_ || msg == BFFM_SETSELECTIONW_) {
             if (!lp) return 0;
             if (wp) {
@@ -1875,11 +1884,10 @@ static LRESULT WINAPI headless_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         }
         return def ? def(hwnd, msg, wp, lp) : 0;
     }
+    tt_undo_left();
     HeadlessDlgState *st = gwl ? (HeadlessDlgState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
     if (st) {
-        struct Pin { HeadlessDlgState *s; ~Pin() { s->release(); } };
-        st->addref();
-        Pin pin{ st };
+        StatePin<HeadlessDlgState> pin(st);
         if (msg == 0x0111 /* WM_COMMAND */) {
             WORD id = (WORD)(wp & 0xFFFFu);
             if (!lp && id == 1 /* IDOK */) { st->done = true; st->ok = true; st->hr = S_OK; return 0; }
@@ -2002,16 +2010,28 @@ protected:
         return E_NOINTERFACE;
     }
 
-    std::vector<IFileDialogEvents_ *> snap_events()
+    struct EventSnap {
+        std::vector<IFileDialogEvents_ *> evs;
+        static void unwind(void *p)
+        {
+            auto *snap = static_cast<EventSnap *>(p);
+            for (auto *ev : snap->evs)
+                if (ev && tt_probe_com_iface(ev, 3, true)) { tt::AppCall app; ev->Release(); }
+            delete snap;
+        }
+    };
+    static void com_unwind_release(void *p)
     {
-        std::vector<IFileDialogEvents_ *> snap;
+        if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<tt::IUnknown *>(p)->Release(); }
+    }
+    void fill_events(std::vector<IFileDialogEvents_ *> &snap)
+    {
         snap.reserve(events_.size());
         for (auto &e : events_) {
             if (!tt_probe_com_iface(e.second, 3, true)) continue;
             { tt::AppCall app; e.second->AddRef(); }
             snap.push_back(e.second);
         }
-        return snap;
     }
 
     static void detach_headless_state(void *ctx, HeadlessDlgState *st)
@@ -2035,12 +2055,23 @@ protected:
         IShellItem_ *item = nullptr;
         int answer = 0;
         if (item_out(full, IID_IShellItem, (void **)&item) != S_OK || !item) return 0;
-        for (auto *ev : snap_events()) {
-            int resp = 0;
-            tt::AppCall app;
-            ev->OnOverwrite(static_cast<IFileDialog_ *>(this), item, &resp);
-            if (answer != 2 && (resp == 1 || resp == 2)) answer = resp;   /* one refusal is enough */
-            ev->Release();
+        {
+            tt::UnwindUndo item_guard(item, com_unwind_release);
+            if (auto *snap = events_.empty() ? nullptr : new (std::nothrow) EventSnap()) {
+                tt::UnwindUndo ev_guard(snap, EventSnap::unwind);
+                fill_events(snap->evs);
+                for (size_t i = 0; i < snap->evs.size(); i++) {
+                    IFileDialogEvents_ *ev = snap->evs[i];
+                    int resp = 0;
+                    { tt::AppCall app; ev->OnOverwrite(static_cast<IFileDialog_ *>(this), item, &resp); }
+                    if (answer != 2 && (resp == 1 || resp == 2)) answer = resp;   /* one refusal is enough */
+                    snap->evs[i] = nullptr;
+                    { tt::AppCall app; ev->Release(); }
+                }
+                ev_guard.end();
+                delete snap;
+            }
+            item_guard.end();
         }
         { tt::AppCall app; item->Release(); }
         return answer;
@@ -2058,9 +2089,17 @@ protected:
                 LRESULT sel = smw ? smw(st->filetype_cb, 0x0147 /* CB_GETCURSEL */, 0, 0) : -1;
                 if (sel >= 0 && (size_t)sel < self->types_.size() && (UINT)sel + 1 != self->type_index_) {
                     self->type_index_ = (UINT)sel + 1;
-                    auto evs = self->snap_events();
-                    for (auto *ev : evs) {
-                        { tt::AppCall app; ev->OnTypeChange(static_cast<IFileDialog_ *>(self)); ev->Release(); }
+                    if (auto *snap = self->events_.empty() ? nullptr : new (std::nothrow) EventSnap()) {
+                        tt::UnwindUndo ev_guard(snap, EventSnap::unwind);
+                        self->fill_events(snap->evs);
+                        for (size_t i = 0; i < snap->evs.size(); i++) {
+                            IFileDialogEvents_ *ev = snap->evs[i];
+                            { tt::AppCall app; ev->OnTypeChange(static_cast<IFileDialog_ *>(self)); }
+                            snap->evs[i] = nullptr;
+                            { tt::AppCall app; ev->Release(); }
+                        }
+                        ev_guard.end();
+                        delete snap;
                     }
                 }
             }
@@ -2084,25 +2123,36 @@ protected:
         bool has_sel = cit->second.has_sel;
         DWORD sel_item = cit->second.sel_item;
         /* Windows lazily QIs IFileDialogControlEvents only when firing a control event (not in Advise). */
-        auto evs = self->snap_events();
-        for (auto *ev : evs) {
-            IFileDialogControlEvents *ce = nullptr;
-            HRESULT qhr;
-            { tt::AppCall app; qhr = ev->QueryInterface(IID_IFileDialogControlEvents, (void **)&ce); }
-            if (qhr == S_OK && ce) {
-                if (tt_probe_com_iface(ce, 7, true)) {
-                    if (kind == CtrlKind::PushButton) {
-                        tt::AppCall app; ce->OnButtonClicked(static_cast<IFileDialogCustomize_ *>(self), cid);
-                    } else if (kind == CtrlKind::CheckButton) {
-                        tt::AppCall app; ce->OnCheckButtonToggled(static_cast<IFileDialogCustomize_ *>(self), cid, checked);
-                    } else if (is_container(kind)) {
-                        { tt::AppCall app; ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid); }
-                        if (has_sel) { tt::AppCall app; ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(self), cid, sel_item); }
+        if (auto *snap = self->events_.empty() ? nullptr : new (std::nothrow) EventSnap()) {
+            tt::UnwindUndo ev_guard(snap, EventSnap::unwind);
+            self->fill_events(snap->evs);
+            for (size_t i = 0; i < snap->evs.size(); i++) {
+                IFileDialogEvents_ *ev = snap->evs[i];
+                IFileDialogControlEvents *ce = nullptr;
+                HRESULT qhr;
+                { tt::AppCall app; qhr = ev->QueryInterface(IID_IFileDialogControlEvents, (void **)&ce); }
+                if (qhr == S_OK && ce) {
+                    {
+                        tt::UnwindUndo ce_guard(ce, com_unwind_release);
+                        if (tt_probe_com_iface(ce, 7, true)) {
+                            if (kind == CtrlKind::PushButton) {
+                                tt::AppCall app; ce->OnButtonClicked(static_cast<IFileDialogCustomize_ *>(self), cid);
+                            } else if (kind == CtrlKind::CheckButton) {
+                                tt::AppCall app; ce->OnCheckButtonToggled(static_cast<IFileDialogCustomize_ *>(self), cid, checked);
+                            } else if (is_container(kind)) {
+                                { tt::AppCall app; ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid); }
+                                if (has_sel) { tt::AppCall app; ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(self), cid, sel_item); }
+                            }
+                        }
+                        ce_guard.end();
                     }
+                    if (tt_probe_com_iface(ce, 3, true)) { tt::AppCall app; ce->Release(); }
                 }
-                if (tt_probe_com_iface(ce, 3, true)) { tt::AppCall app; ce->Release(); }
+                snap->evs[i] = nullptr;
+                { tt::AppCall app; ev->Release(); }
             }
-            { tt::AppCall app; ev->Release(); }
+            ev_guard.end();
+            delete snap;
         }
     }
 
@@ -2260,7 +2310,8 @@ protected:
         }
 
         if (!folder_.empty()) item_out(folder_, IID_IShellItem, (void **)&st->pending_item);
-        st->pending_evs = snap_events();
+        st->pending_evs.clear();
+        fill_events(st->pending_evs);
         for (size_t i = 0; i < st->pending_evs.size(); i++) {
             IFileDialogEvents_ *ev = st->pending_evs[i];
             if (st->pending_item) { tt::AppCall app; ev->OnFolderChanging(static_cast<IFileDialog_ *>(this), st->pending_item); }
@@ -2343,7 +2394,8 @@ protected:
                         { tt::AppCall app; flt->Release(); }
                     }
                     if (!refused) {
-                        st->pending_evs = snap_events();
+                        st->pending_evs.clear();
+                        fill_events(st->pending_evs);
                         for (size_t i = 0; i < st->pending_evs.size(); i++) {
                             IFileDialogEvents_ *ev = st->pending_evs[i];
                             HRESULT ohr;
@@ -2408,6 +2460,7 @@ public:
 
     HRESULT WINAPI Show(HWND owner) override
     {
+        tt_undo_left();
         if (showing_) return E_UNEXPECTED;
         AddRef(); /* stay alive across re-entrant IFileDialogEvents / message callbacks */
         showing_ = true;
@@ -2467,15 +2520,22 @@ public:
             shown_ok_ = true;
             /* OnFileOk may refuse the choice (S_FALSE): ask again */
             bool refused = false;
-            auto evs = snap_events();
-            for (auto *ev : evs) {
-                HRESULT ohr = S_OK;
-                if (tt_probe_com_iface(ev, 4, true)) {
-                    tt::AppCall app;
-                    ohr = ev->OnFileOk(static_cast<IFileDialog_ *>(this));
+            if (auto *snap = events_.empty() ? nullptr : new (std::nothrow) EventSnap()) {
+                tt::UnwindUndo ev_guard(snap, EventSnap::unwind);
+                fill_events(snap->evs);
+                for (size_t i = 0; i < snap->evs.size(); i++) {
+                    IFileDialogEvents_ *ev = snap->evs[i];
+                    HRESULT ohr = S_OK;
+                    if (tt_probe_com_iface(ev, 4, true)) {
+                        tt::AppCall app;
+                        ohr = ev->OnFileOk(static_cast<IFileDialog_ *>(this));
+                    }
+                    if (ohr == S_FALSE) refused = true;
+                    snap->evs[i] = nullptr;
+                    { tt::AppCall app; ev->Release(); }
                 }
-                if (ohr == S_FALSE) refused = true;
-                { tt::AppCall app; ev->Release(); }
+                ev_guard.end();
+                delete snap;
             }
             if (!refused) { ret = S_OK; break; }
             shown_ok_ = false;
@@ -2587,6 +2647,7 @@ public:
     }
     HRESULT WINAPI SetTitle(const WCHAR *title) override
     {
+        tt_undo_left();
         title_ = title ? title : (const WCHAR *)u"";
         if (active_state_ && !active_state_->destroyed && hwnd_) {
             if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW"))
@@ -2611,6 +2672,7 @@ public:
     HRESULT WINAPI SetDefaultExtension(const WCHAR *ext) override { default_ext_ = ext ? ext : (const WCHAR *)u""; if (!default_ext_.empty() && default_ext_[0] == '.') default_ext_.erase(0, 1); return S_OK; }
     HRESULT WINAPI Close(HRESULT hr) override
     {
+        tt_undo_left();
         if (active_state_) { active_state_->done = true; active_state_->ok = (hr == S_OK); active_state_->hr = hr; }
         return S_OK;
     }
@@ -2654,6 +2716,7 @@ public:
     HRESULT WINAPI AddText(DWORD id, const WCHAR *text) override { return add_ctrl(id, CtrlKind::Text, nullptr, text); }
     HRESULT WINAPI SetControlLabel(DWORD id, const WCHAR *label) override
     {
+        tt_undo_left();
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind == CtrlKind::OpenDropDown) return E_NOTIMPL;
@@ -2677,6 +2740,7 @@ public:
     }
     HRESULT WINAPI SetControlState(DWORD id, DWORD state) override
     {
+        tt_undo_left();
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind == CtrlKind::OpenDropDown) return E_NOTIMPL;
@@ -2691,6 +2755,7 @@ public:
     }
     HRESULT WINAPI GetEditBoxText(DWORD id, WCHAR **text) override
     {
+        tt_undo_left();
         if (!text) return E_POINTER;
         *text = nullptr;
         auto it = ctrls_.find(id);
@@ -2714,6 +2779,7 @@ public:
     }
     HRESULT WINAPI SetEditBoxText(DWORD id, const WCHAR *text) override
     {
+        tt_undo_left();
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind != CtrlKind::EditBox) return E_NOINTERFACE;
@@ -2735,6 +2801,7 @@ public:
     }
     HRESULT WINAPI SetCheckButtonState(DWORD id, BOOL checked) override
     {
+        tt_undo_left();
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind != CtrlKind::CheckButton) return E_NOINTERFACE;
@@ -2844,12 +2911,13 @@ public:
     }
 
     /* IOleWindow */
-    HRESULT WINAPI GetWindow(HWND *phwnd) override { if (!phwnd) return E_INVALIDARG; *phwnd = hwnd_; return S_OK; }
+    HRESULT WINAPI GetWindow(HWND *phwnd) override { tt_undo_left(); if (!phwnd) return E_INVALIDARG; *phwnd = hwnd_; return S_OK; }
     HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
 
     /* IServiceProvider */
     HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppv) override
     {
+        tt_undo_left();
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
         const GUID *sg = tt_refiid_ptr(guidService);

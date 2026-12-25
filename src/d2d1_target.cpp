@@ -1,6 +1,7 @@
 /* d2d1_target.cpp: render targets: the drawing core, text, the ID2D1RenderTarget and ID2D1DeviceContext
  * interfaces, the target kinds (DXGI, HWND, DC, WIC, bitmap, context) and their creation (split from d2d1.cpp) */
 #include "d2d1_effect.h"
+#include "util/call_refs.h"
 #include "util/guest_copy.h"
 #include <float.h>
 #include <new>
@@ -1031,8 +1032,8 @@ RT::~RT()
         gu.DeleteObject(dib);
         gu.DeleteDC(memdc);
     }
-    if (wic_lock) { wic_lock->Release(); wic_lock = nullptr; }
-    if (wic) wic->Release();
+    if (wic_lock) { if (tt_probe_com_iface(wic_lock, 3, true)) { tt::AppCall ac; wic_lock->Release(); } wic_lock = nullptr; }
+    if (wic && tt_probe_com_iface(wic, 3, true)) { tt::AppCall ac; wic->Release(); }
     if (dev) dev->Release();
     if (factory) factory->Release();
 }
@@ -1097,26 +1098,33 @@ void RT::begin_draw()
         if (drawing && wic && target && target->wic_target) {
             WICRect r = { 0, 0, (INT)width(), (INT)height() };
             IWICBitmap_ *wb = wic;
-            wb->AddRef();
             IWICBitmapLock_ *lk = nullptr;
             UINT stride = 0, size = 0;
             BYTE *data = nullptr;
-            HRESULT hr;
+            HRESULT hr = E_INVALIDARG;
             {
                 FUnlock u(factory);
-                tt::AppCall ac;
-                hr = wb->Lock(&r, 3 /* WICBitmapLockRead | WICBitmapLockWrite */, &lk);
-                if (SUCCEEDED(hr) && lk) {
-                    if (!tt_probe_com_iface(lk, 7, true)) {
-                        if (tt_probe_com_iface(lk, 3, true)) lk->Release();
-                        lk = nullptr;
-                        hr = E_INVALIDARG;
+                if (tt_probe_com_iface(wb, 11, true)) {
+                    tt::CallRefs refs;
+                    { tt::AppCall ac; wb->AddRef(); }
+                    refs.hold(wb, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((IWICBitmap_ *)p)->Release(); } });
+                    { tt::AppCall ac; hr = wb->Lock(&r, 3 /* WICBitmapLockRead | WICBitmapLockWrite */, &lk); }
+                    if (SUCCEEDED(hr) && lk) {
+                        if (!tt_probe_com_iface(lk, 7, true)) {
+                            if (tt_probe_com_iface(lk, 3, true)) { tt::AppCall ac; lk->Release(); }
+                            lk = nullptr;
+                            hr = E_INVALIDARG;
+                        } else {
+                            refs.hold(lk, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((IWICBitmapLock_ *)p)->Release(); } });
+                            { tt::AppCall ac; hr = lk->GetStride(&stride); }
+                            if (SUCCEEDED(hr)) { tt::AppCall ac; hr = lk->GetDataPointer(&size, &data); }
+                            if (SUCCEEDED(hr)) refs.give(lk);
+                            else lk = nullptr;
+                        }
                     } else {
-                        hr = lk->GetStride(&stride);
-                        if (SUCCEEDED(hr)) hr = lk->GetDataPointer(&size, &data);
+                        lk = nullptr;
                     }
                 }
-                wb->Release();
             }
             if (SUCCEEDED(hr) && lk) {
                 if (wic_lock) {
@@ -1140,7 +1148,6 @@ void RT::begin_draw()
                 }
                 else if (FAILED(hr)) set_error(hr);
             } else {
-                if (lk) { FUnlock u(factory); tt::AppCall ac; lk->Release(); }
                 set_error(FAILED(hr) ? hr : E_FAIL);
             }
         }

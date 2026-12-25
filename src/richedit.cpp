@@ -6628,6 +6628,10 @@ void tom_on_replace(re *e, int lo, int hi, int ins_len)
         if (r->end_cp < r->start_cp) r->end_cp = r->start_cp;
     }
 }
+void re_ole_unwind_release(void *p)
+{
+    if (p && tt_probe_com_slots(p, { 2 }, false)) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); }
+}
 void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y)
 {
     if (!e || !dc || e->ole_objs.empty()) return;
@@ -6635,12 +6639,25 @@ void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y)
     for (int i = 0; i < char_idx && i < len(e); i++) if (e->d.text[(size_t)i] == 0xFFFC) obj_idx++;
     if (obj_idx >= e->ole_objs.size() || !e->ole_objs[obj_idx]) return;
     re_ole_item it = e->ole_objs[obj_idx]->item;
-    if (!it.poleobj) return;
-    it.poleobj->AddRef();
+    if (!it.poleobj || !tt_probe_com_iface(it.poleobj, 3, true)) return;
     tt_tom::IViewObject_ *vo = nullptr;
-    HRESULT qhr = it.poleobj->QueryInterface(tt_tom::IID_IViewObject_, (void **)&vo);
-    it.poleobj->Release();
+    HRESULT qhr;
+    tt::UnwindUndo vo_hold(nullptr, re_ole_unwind_release);
+    {
+        tt::UnwindUndo obj_undo(nullptr, re_ole_unwind_release);
+        { tt::AppCall app; it.poleobj->AddRef(); }
+        obj_undo.held(it.poleobj);
+        { tt::AppCall app; qhr = it.poleobj->QueryInterface(tt_tom::IID_IViewObject_, (void **)&vo); }
+        if (qhr >= 0 && vo) vo_hold.held(vo);
+        obj_undo.end();
+    }
+    re_ole_unwind_release(it.poleobj);
     if (qhr < 0 || !vo) return;
+    if (!tt_probe_com_slots(vo, { 3 })) {
+        vo_hold.end();
+        re_ole_unwind_release(vo);
+        return;
+    }
     UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
     UI("gdi32", SaveDC, int (WINAPI *)(HDC));
     UI("gdi32", RestoreDC, BOOL (WINAPI *)(HDC, int));
@@ -6650,9 +6667,10 @@ void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y)
     int h = (int)(((int64_t)it.cy * dpiy + (it.cy >= 0 ? 1270 : -1270)) / 2540);
     RECT bounds = { x, y, x + w, y + h };
     int saved_dc = SaveDC_ ? SaveDC_(dc) : 0;
-    vo->Draw(it.dvaspect ? it.dvaspect : 1u, -1, nullptr, nullptr, nullptr, dc, &bounds, nullptr, nullptr, 0);
+    { tt::AppCall app; vo->Draw(it.dvaspect ? it.dvaspect : 1u, -1, nullptr, nullptr, nullptr, dc, &bounds, nullptr, nullptr, 0); }
+    vo_hold.end();
     if (saved_dc && RestoreDC_) RestoreDC_(dc, saved_dc);
-    vo->Release();
+    re_ole_unwind_release(vo);
 }
 
 struct TomStoryEnum final : tt::Com<TomStoryEnum, tt_tom::IEnumVARIANT_re>, TomChild {
@@ -7176,10 +7194,22 @@ HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD fl
     if (out.polesite && tt_probe_com_iface(out.polesite, 3, true)) { tt::AppCall app; ((tt::IUnknown *)out.polesite)->AddRef(); }
     return S_OK;
 }
-void re_ole_unwind_release(void *p)
-{
-    if (p && tt_probe_com_slots(p, { 2 }, false)) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); }
-}
+struct ReOuterPin {
+    re_IUnknown *u;
+    tt::UnwindUndo guard;
+    __attribute__((always_inline)) explicit ReOuterPin(re_IUnknown *outer)
+        : u(nullptr), guard(nullptr, [](void *p) { re_outer_release((re_IUnknown *)p); })
+    {
+        if (re_outer_addref_checked(outer)) { u = outer; guard.held(u); }
+    }
+    __attribute__((always_inline)) ~ReOuterPin()
+    {
+        guard.end();
+        if (u) re_outer_release(u);
+    }
+    ReOuterPin(const ReOuterPin &) = delete;
+    ReOuterPin &operator=(const ReOuterPin &) = delete;
+};
 HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
 {
     if (!p || !tt_mem_readable(p, sizeof(tt_tom::REOBJECT_))) return E_INVALIDARG;
@@ -7187,6 +7217,9 @@ HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
     memcpy(&reo, p, sizeof(reo));
     if (reo.cbStruct != sizeof(tt_tom::REOBJECT_)) return E_INVALIDARG;
     re *e = iface->ed;
+    if (!e || e->dead) return E_CO_RELEASED;
+    ReOuterPin outer_pin(iface->outer);
+    e = iface->ed;
     if (!e || e->dead) return E_CO_RELEASED;
     bool at_sel = (reo.cp == -1 /* REO_CP_SELECTION */);
     if (!at_sel && (reo.cp < 0 || reo.cp > len(e))) return E_INVALIDARG;
@@ -7502,6 +7535,9 @@ HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DW
     *pp = nullptr;
     if (chrg && !tt_mem_readable(chrg, sizeof(*chrg))) return E_INVALIDARG;
     re *e = iface->ed;
+    if (!e || e->dead) return E_CO_RELEASED;
+    ReOuterPin outer_pin(iface->outer);
+    e = iface->ed;
     if (!e || e->dead) return E_CO_RELEASED;
     int n = len(e);
     int lo, hi;

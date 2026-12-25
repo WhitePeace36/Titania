@@ -62,7 +62,16 @@ TT_GUID(IID_IDWriteTypography, 0x55f1112b, 0x1dc2, 0x4b3c, 0x95, 0x41, 0xf4, 0x6
 namespace {
 
 typedef std::u16string ws;
-std::string utf8(const WCHAR *s) { if (!s) return std::string(); char *u = tt_w2u(s, -1); std::string r = u ? u : ""; free(u); return r; }
+std::string utf8(const WCHAR *s)
+{
+    if (!s) return std::string();
+    std::u16string u;
+    if (!tt_read_guest_wstr(s, u, 256) || u.empty()) return std::string();
+    char *p = tt_w2u((const WCHAR *)u.c_str(), (int)u.size());
+    std::string r = p ? p : "";
+    free(p);
+    return r;
+}
 inline uint32_t tag_ot(UINT32 dw) { return __builtin_bswap32(dw); }   /* DWRITE_MAKE_OPENTYPE_TAG is little-endian */
 
 /* ================================================================== HarfBuzz (optional, dlopen) */
@@ -839,9 +848,11 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
             !tt::checked_mul((size_t)len, sizeof(UINT16), &clcb) || !tt_mem_writable(clusters, clcb) ||
             !tt::checked_mul((size_t)len, sizeof(DWRITE_SHAPING_TEXT_PROPERTIES_), &tpcb) || !tt_mem_writable(text_props, tpcb))
             return E_INVALIDARG;
+        std::u16string loc;
+        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
         ws t;
         if (!dwrite_copy_text(t, text, len)) return E_OUTOFMEMORY;
-        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(locale),
+        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(loc.empty() ? nullptr : (const WCHAR *)loc.c_str()),
             (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, sideways != 0 };
         uint64_t key = shape_key(a);   /* of the text as given: GetGlyphPlacements gets that text */
         char16_t zero = substitute_digits(t, subst, sa->script);
@@ -1007,9 +1018,11 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
                              !tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &acb) || !tt_mem_writable(advances, acb) ||
                              !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_writable(offsets, ocb))))
             return E_INVALIDARG;
+        std::u16string loc;
+        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
         tt::guest_array<int32_t, 256> adv(glyph_count), dx(glyph_count), dy(glyph_count);
         UINT32 upem = 2048;
-        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, locale,
+        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, loc.empty() ? nullptr : (const WCHAR *)loc.c_str(),
             (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, adv, dx, dy, &upem);
         if (hr) return hr;
         FLOAT scale = em / upem;
@@ -1043,9 +1056,11 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
                              !tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &acb) || !tt_mem_writable(advances, acb) ||
                              !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_writable(offsets, ocb))))
             return E_INVALIDARG;
+        std::u16string loc;
+        if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
         tt::guest_array<int32_t, 256> adv(glyph_count), dx(glyph_count), dy(glyph_count);
         UINT32 upem = 2048;
-        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, locale,
+        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, sideways, rtl, sa, loc.empty() ? nullptr : (const WCHAR *)loc.c_str(),
             (const ShapeFeat *)feat_buf.data(), feat_buf.size() / sizeof(ShapeFeat), feat_hash, adv, dx, dy, &upem);
         if (hr) return hr;
         /* device pixels per DIP along the baseline */
@@ -1078,19 +1093,19 @@ HRESULT dwrite_create_text_analyzer(void **out)
 /* DWRITE_NUMBER_SUBSTITUTION_METHOD: FROM_CULTURE, CONTEXTUAL, NONE, NATIONAL, TRADITIONAL */
 HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL ignore, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = NULL;
     if (method < 0 || method > 4) return E_INVALIDARG;
+    if (method != 2 /* NONE */ && !locale) return E_INVALIDARG;
+    std::u16string loc;
+    if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
     /* NONE ignores the locale (NULL and unknown tags are valid on Windows) */
-    if (method != 2 /* NONE */) {
-        if (!locale) return E_INVALIDARG;
-        if (locale[0]) {
-            typedef BOOL (WINAPI *ivln_t)(const WCHAR *);
-            auto ivln = (ivln_t)tt_builtin_lookup("kernel32", "IsValidLocaleName");
-            if (ivln && !ivln(locale)) return E_INVALIDARG;
-        }
+    if (method != 2 /* NONE */ && !loc.empty()) {
+        typedef BOOL (WINAPI *ivln_t)(const WCHAR *);
+        auto ivln = (ivln_t)tt_builtin_lookup("kernel32", "IsValidLocaleName");
+        if (ivln && !ivln((const WCHAR *)loc.c_str())) return E_INVALIDARG;
     }
-    std::string tag = locale ? utf8(locale) : std::string();
+    std::string tag = loc.empty() ? std::string() : utf8((const WCHAR *)loc.c_str());
     auto *s = new NumberSubst();
     s->method = method; s->locale = tag; s->ignore = ignore;
     s->publish();

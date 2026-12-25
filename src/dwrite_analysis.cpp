@@ -289,13 +289,15 @@ unsigned language_tags(const WCHAR *locale, UINT32 *tags /* [4] */)
 {
 #ifdef TT_HAVE_HARFBUZZ
     static const bool no_hb = getenv("TITANIA_DWRITE_NO_HARFBUZZ") != nullptr;
-    const tt_hb_api *hb = locale && locale[0] && !no_hb ? tt_harfbuzz() : nullptr;
+    const tt_hb_api *hb = locale && !no_hb ? tt_harfbuzz() : nullptr;
     if (!hb) return 0;
+    std::u16string loc;
+    if (!tt_read_guest_wstr(locale, loc, 85) || loc.empty()) return 0;
     char tag[86];
     size_t i = 0;
-    for (; locale[i] && i + 1 < sizeof tag; i++) {
-        if (locale[i] > 0x7E) return 0;   /* BCP 47 is ASCII */
-        tag[i] = (char)locale[i];
+    for (; i < loc.size() && i + 1 < sizeof tag; i++) {
+        if (loc[i] > 0x7E) return 0;   /* BCP 47 is ASCII */
+        tag[i] = (char)loc[i];
     }
     tag[i] = 0;
     hb_tag_t st[3], lt[4];
@@ -560,7 +562,9 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetBaseline(IDWriteFontFace *face, int basel
     if (!baseline) baseline = vertical ? 2 /* CENTRAL */ : 1 /* ROMAN */;
     const ScriptInfo *si = script_info(sa.script);
     if (!face || !tt_probe_com_iface(face, 18, true) || baseline < 0 || baseline > 8 /* MAXIMUM */ || !si) return E_INVALIDARG;
-    if (base_value(face, baseline, vertical, si, locale, coordinate)) { *exists = TRUE; return S_OK; }
+    std::u16string loc;
+    if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
+    if (base_value(face, baseline, vertical, si, loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), coordinate)) { *exists = TRUE; return S_OK; }
     if (!simulation_allowed) return S_OK;
     DWRITE_FONT_METRICS_ m;
     { tt::CallOut app; face->GetMetrics(&m); }
@@ -841,8 +845,10 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetTypographicFeatures(IDWriteFontFace *face
         if (!tags || !tt::checked_mul((size_t)max_tags, sizeof(UINT32), &tcb) || !tt_mem_writable(tags, tcb))
             return E_INVALIDARG;
     }
+    std::u16string loc;
+    if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
     UINT32 st[5], lt[4];
-    unsigned ns = script_tags(si, st), nl = language_tags(locale, lt);
+    unsigned ns = script_tags(si, st), nl = language_tags(loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), lt);
     std::vector<UINT32> found;
     for (const char *name : { "GSUB", "GPOS" }) {
         Layout t(face, name);
@@ -867,9 +873,11 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
     if (!tt::checked_mul((size_t)glyph_count, sizeof(UINT16), &gcb) ||
         !tt_mem_readable(glyphs, gcb) || !tt_mem_writable(applies, glyph_count))
         return E_INVALIDARG;
+    std::u16string loc;
+    if (!tt_read_guest_wstr(locale, loc, 256, true)) return E_INVALIDARG;
     memset(applies, 0, glyph_count);
     UINT32 st[5], lt[4], want = __builtin_bswap32(feature);
-    unsigned ns = script_tags(si, st), nl = language_tags(locale, lt);
+    unsigned ns = script_tags(si, st), nl = language_tags(loc.empty() ? nullptr : (const WCHAR *)loc.c_str(), lt);
     tt::guest_array<UINT32, 256> pending(glyph_count);   /* glyphs the feature is not known to apply to */
     if (!pending.p) return E_OUTOFMEMORY;
     size_t pending_n = glyph_count;
