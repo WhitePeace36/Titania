@@ -579,7 +579,7 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
     if (!r) return ERROR_INVALID_HANDLE;
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
     DWORD req = buf ? *len : 0;
-    size_t probed = (buf && req && tt_mem_writable(buf, req)) ? req : 0;
+    size_t probed = 0;
     std::shared_ptr<Blob> blob;
     size_t pos = 0, n = 0;
     DWORD out_len = 0;

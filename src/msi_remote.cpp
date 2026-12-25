@@ -210,7 +210,8 @@ static DWORD new_remote(DWORD host, ObjType kind)
 {
     if (!host) return 0;
     Ptr<Remote> r(new (std::nothrow) Remote(host, kind, true));
-    return r ? handle_new(r.get()) : 0;
+    if (!r) { Wire q, rep; q.u(OP_CLOSE).u(host); rpc(q, rep); return 0; }
+    return handle_new(r.get());
 }
 static DWORD new_record(const Ptr<Record> &r) { return r ? handle_new(r.get()) : 0; }
 
@@ -315,7 +316,10 @@ UINT r_open_view(DWORD rh, const ustr &sql, DWORD *ph)
     Wire q, a; q.u(OP_OPEN_VIEW).u(rh).s(sql);
     if (!rpc(q, a)) return ERROR_INVALID_HANDLE;
     UINT e = a.gu(); DWORD hv = a.gu();
-    if (!e) *ph = new_remote(hv, O_VIEW);
+    if (!e) {
+        *ph = new_remote(hv, O_VIEW);
+        if (hv && !*ph) return 14 /* ERROR_OUTOFMEMORY */;
+    }
     return e;
 }
 UINT r_view_execute(DWORD rh, const Record *params)
@@ -396,7 +400,10 @@ UINT r_suminfo(DWORD rh, UINT updates, DWORD *ph)
     Wire q, a; q.u(OP_SUMINFO).u(rh).u(updates);
     if (!rpc(q, a)) return ERROR_INVALID_HANDLE;
     UINT e = a.gu(); DWORD h = a.gu();
-    if (!e) *ph = new_remote(h, O_SUMINFO);
+    if (!e) {
+        *ph = new_remote(h, O_SUMINFO);
+        if (h && !*ph) return 14 /* ERROR_OUTOFMEMORY */;
+    }
     return e;
 }
 UINT r_si_count(DWORD rh, UINT *count)

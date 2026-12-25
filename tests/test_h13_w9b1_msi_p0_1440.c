@@ -150,7 +150,25 @@ static void *g_disp_vtbl[7];
 
 static int g_ca_mode = 0; /* 1=probe site/session, 2=RaiseException in ParseScriptText, 3=RaiseException in disp->Invoke */
 static int g_as_closed = 0;
+static int g_check_mta_in_teardown = 0;
+static int g_close_saw_live_session = 0;
+static int g_close_saw_mta = 0;
+static int g_asp_rel_saw_mta = 0;
+static int g_as_rel_saw_mta = 0;
+static HANDLE g_ev_in_site = NULL;
+static HANDLE g_ev_main_uninit = NULL;
 static IDispatch *g_saved_session = NULL;
+
+typedef HRESULT (WINAPI *pfn_co_get_apt)(int *, int *);
+static pfn_co_get_apt g_co_get_apt = NULL;
+
+static int com_apt_is_mta(void)
+{
+    if (!g_co_get_apt) return 0;
+    int t = -1, q = -1;
+    HRESULT hr = g_co_get_apt(&t, &q);
+    return hr == S_OK && t == 1 /* APTTYPE_MTA */;
+}
 
 typedef HRESULT (WINAPI *pfn_site_qi)(void *, REFIID, void **);
 typedef ULONG   (WINAPI *pfn_site_rel)(void *);
@@ -176,7 +194,15 @@ static HRESULT WINAPI h13_as_qi(void *self, REFIID iid, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI h13_addref(void *self) { return (ULONG)InterlockedIncrement(&((MockCom *)self)->refs); }
-static ULONG WINAPI h13_release(void *self) { return (ULONG)InterlockedDecrement(&((MockCom *)self)->refs); }
+static ULONG WINAPI h13_release(void *self)
+{
+    ULONG rem = (ULONG)InterlockedDecrement(&((MockCom *)self)->refs);
+    if (g_check_mta_in_teardown && rem == 0) {
+        if (self == &g_asp) g_asp_rel_saw_mta = com_apt_is_mta();
+        if (self == &g_as)  g_as_rel_saw_mta  = com_apt_is_mta();
+    }
+    return rem;
+}
 
 static HRESULT WINAPI h13_set_site(void *self, void *site)
 {
@@ -273,11 +299,35 @@ static HRESULT WINAPI h13_set_site(void *self, void *site)
                 IUnknown_QueryInterface(unk, &IID_IDispatch, (void **)&g_saved_session);
             IUnknown_Release(unk);
         }
+        if (g_check_mta_in_teardown && g_ev_in_site && g_ev_main_uninit) {
+            SetEvent(g_ev_in_site);
+            WaitForSingleObject(g_ev_main_uninit, 5000);
+        }
     }
     return S_OK;
 }
 static HRESULT WINAPI h13_set_state(void *self, LONG st) { (void)self; (void)st; return S_OK; }
-static HRESULT WINAPI h13_close(void *self) { (void)self; g_as_closed++; return S_OK; }
+static HRESULT WINAPI h13_close(void *self)
+{
+    (void)self;
+    g_as_closed++;
+    if (g_check_mta_in_teardown) {
+        g_close_saw_mta = com_apt_is_mta();
+        if (g_saved_session) {
+            VARIANT arg, res;
+            VariantInit(&arg); VariantInit(&res);
+            V_VT(&arg) = VT_BSTR;
+            V_BSTR(&arg) = SysAllocString(L"ProductName");
+            DISPPARAMS dp = { &arg, NULL, 1, 0 };
+            HRESULT hr = IDispatch_Invoke(g_saved_session, 1, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp, &res, NULL, NULL);
+            if (hr == S_OK && V_VT(&res) == VT_BSTR && V_BSTR(&res) && wcscmp(V_BSTR(&res), L"H13W9B1") == 0)
+                g_close_saw_live_session = 1;
+            VariantClear(&res);
+            VariantClear(&arg);
+        }
+    }
+    return S_OK;
+}
 static HRESULT WINAPI h13_add_named(void *self, const WCHAR *n, DWORD f) { (void)self; (void)n; (void)f; return S_OK; }
 static HRESULT WINAPI h13_get_disp(void *self, const WCHAR *n, IDispatch **out)
 {
@@ -508,6 +558,101 @@ static void test_h13w1_script_ca(void)
     }
 
     CoRevokeClassObject(cookie);
+    DeleteFileW(msi_path);
+}
+
+struct no_coinit_arg { const WCHAR *msi_path; };
+static DWORD WINAPI no_coinit_unwind_thread(LPVOID param)
+{
+    struct no_coinit_arg *a = (struct no_coinit_arg *)param;
+    /* Worker never calls CoInitializeEx; main holds MTA only until SetScriptSite so CoCreateInstance finds CLSID_VBS_T,
+     * then main calls CoUninitialize so run_script_ca's own tt_com_mta_usage(1) is the sole MTA hold during unwind! */
+    MSIHANDLE hpkg = 0;
+    CHECK(MsiOpenPackageW(a->msi_path, &hpkg) == ERROR_SUCCESS && hpkg, "no-CoInit MsiOpenPackageW");
+    if (hpkg) {
+        g_ca_mode = 2;
+        g_as_closed = 0;
+        g_saved_session = NULL;
+        g_check_mta_in_teardown = 1;
+        g_close_saw_live_session = g_close_saw_mta = g_asp_rel_saw_mta = g_as_rel_saw_mta = 0;
+
+        struct seh_node sn = { 0, 0 };
+        struct do_action_ctx ctx = { hpkg, L"RunVbs", 0 };
+        int caught = seh_call(call_do_action, &ctx, &sn);
+        g_check_mta_in_teardown = 0;
+
+        CHECK(caught == 1 && sn.code == TEST_SEH_CODE, "no-CoInit SEH caught=%d code=%#lx", caught, (unsigned long)sn.code);
+        CHECK(g_as_closed == 1 && g_as.refs == 0 && g_asp.refs == 0,
+              "no-CoInit COM refs: closed=%d as=%ld asp=%ld", g_as_closed, (long)g_as.refs, (long)g_asp.refs);
+        CHECK(g_close_saw_live_session == 1,
+              "R1-F1: as->Close() must run BEFORE sess->p detach (saw_live=%d)", g_close_saw_live_session);
+        CHECK(g_close_saw_mta == 1 && g_asp_rel_saw_mta == 1 && g_as_rel_saw_mta == 1,
+              "R1-F1: COM MTA must stay alive through Close/asp->Release/as->Release (close=%d asp=%d as=%d)",
+              g_close_saw_mta, g_asp_rel_saw_mta, g_as_rel_saw_mta);
+
+        int t = -1, q = -1;
+        HRESULT post_hr = g_co_get_apt ? g_co_get_apt(&t, &q) : E_FAIL;
+        CHECK(post_hr == (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */,
+              "R1-F1: post-unwind COM MTA must be released (CoGetApartmentType=%#lx)", (unsigned long)post_hr);
+
+        MsiCloseHandle(hpkg);
+        if (g_saved_session) {
+            VARIANT arg, res;
+            VariantInit(&arg); VariantInit(&res);
+            V_VT(&arg) = VT_BSTR;
+            V_BSTR(&arg) = SysAllocString(L"ProductName");
+            DISPPARAMS dp = { &arg, NULL, 1, 0 };
+            CHECK(IDispatch_Invoke(g_saved_session, 1, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp, &res, NULL, NULL) == (HRESULT)0x8000FFFFu,
+                  "R1-F1: post-unwind Session::Invoke returns E_UNEXPECTED");
+            VariantClear(&res);
+            VariantClear(&arg);
+            CHECK(IDispatch_Release(g_saved_session) == 0, "R1-F1: saved Session Release == 0");
+            g_saved_session = NULL;
+        }
+    }
+    return 0;
+}
+
+static void test_h13w1_no_coinit_mta_order(void)
+{
+    g_co_get_apt = (pfn_co_get_apt)GetProcAddress(GetModuleHandleA("ole32.dll"), "CoGetApartmentType");
+    CHECK(g_co_get_apt != NULL, "GetProcAddress(CoGetApartmentType)");
+    if (!g_co_get_apt) return;
+
+    WCHAR msi_path[MAX_PATH];
+    GetTempPathW(MAX_PATH, msi_path);
+    wcscat(msi_path, L"h13_w9b1_mta_order.msi");
+    build_script_msi(msi_path);
+
+    g_ev_in_site = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_ev_main_uninit = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    DWORD cookie = 0;
+    HRESULT hr = CoRegisterClassObject(&CLSID_VBS_T, (IUnknown *)&g_cf,
+                                       CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie);
+    CHECK(hr == S_OK, "no-CoInit CoRegisterClassObject: %#lx", (unsigned long)hr);
+    if (hr == S_OK) {
+        struct no_coinit_arg arg = { msi_path };
+        HANDLE th = CreateThread(NULL, 0, no_coinit_unwind_thread, &arg, 0, NULL);
+        CHECK(th != NULL, "CreateThread no_coinit_unwind_thread");
+        if (th) {
+            /* Wait until worker is inside SetScriptSite, then drop main's MTA ref so run_script_ca owns the sole MTA ref */
+            CHECK(WaitForSingleObject(g_ev_in_site, 5000) == WAIT_OBJECT_0, "R1-F1: wait ev_in_site");
+            CoRevokeClassObject(cookie);
+            CoUninitialize();
+            SetEvent(g_ev_main_uninit);
+            WaitForSingleObject(th, 10000);
+            CloseHandle(th);
+        } else {
+            CoRevokeClassObject(cookie);
+            CoUninitialize();
+        }
+    } else {
+        CoUninitialize();
+    }
+    CloseHandle(g_ev_in_site); g_ev_in_site = NULL;
+    CloseHandle(g_ev_main_uninit); g_ev_main_uninit = NULL;
     DeleteFileW(msi_path);
 }
 
@@ -805,6 +950,12 @@ static void test_h13w6_applicable_patches(void)
 /* =========================================================================
  * H13W-7: MsiRecordReadStream buf probe + f.rpos preservation
  * ========================================================================= */
+static void touch_guard_byte(void *p)
+{
+    volatile BYTE b = *(volatile BYTE *)p;
+    (void)b;
+}
+
 static void test_h13w7_record_read_stream(void)
 {
     WCHAR tmp_file[MAX_PATH];
@@ -845,6 +996,50 @@ static void test_h13w7_record_read_stream(void)
     len = 16;
     CHECK(MsiRecordReadStream(rec, 1, (char *)g_ro_page, &len) == ERROR_SUCCESS && len == 0,
           "H13W-7: ReadStream at EOF with ro buf (len=%lu)", (unsigned long)len);
+
+    /* R1-F2: PAGE_GUARD adjacent to 32-byte buffer must NOT be stripped when req=4096 */
+    BYTE *gp = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(gp != NULL, "R1-F2: VirtualAlloc guard pair");
+    if (gp) {
+        DWORD oldp = 0;
+        BYTE *gpage = gp + 4096;
+        /* Reset stream cursor to 0 */
+        CHECK(MsiRecordSetStreamW(rec, 1, NULL) == ERROR_SUCCESS, "R1-F2: reset stream cursor");
+        CHECK(VirtualProtect(gpage, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "R1-F2: arm PAGE_GUARD (data)");
+        len = 4096;
+        CHECK(MsiRecordReadStream(rec, 1, (char *)(gpage - 32), &len) == ERROR_SUCCESS && len == 32 &&
+              memcmp(gpage - 32, payload, 32) == 0,
+              "R1-F2: ReadStream 32B before PAGE_GUARD with req=4096 (len=%lu)", (unsigned long)len);
+        struct seh_node sn = { 0, 0 };
+        int caught = seh_call(touch_guard_byte, gpage, &sn);
+        CHECK(caught == 1 && sn.code == STATUS_GUARD_PAGE_VIOLATION,
+              "R1-F2: PAGE_GUARD must survive ReadStream past stream end (caught=%d code=%#lx)",
+              caught, (unsigned long)sn.code);
+
+        /* Re-arm PAGE_GUARD and test EOF (0 bytes remaining) with req=4096 */
+        CHECK(VirtualProtect(gpage, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "R1-F2: arm PAGE_GUARD (EOF)");
+        len = 4096;
+        CHECK(MsiRecordReadStream(rec, 1, (char *)(gpage - 32), &len) == ERROR_SUCCESS && len == 0,
+              "R1-F2: ReadStream EOF before PAGE_GUARD (len=%lu)", (unsigned long)len);
+        sn.asked = 0; sn.code = 0;
+        caught = seh_call(touch_guard_byte, gpage, &sn);
+        CHECK(caught == 1 && sn.code == STATUS_GUARD_PAGE_VIOLATION,
+              "R1-F2: PAGE_GUARD must survive ReadStream EOF (caught=%d code=%#lx)",
+              caught, (unsigned long)sn.code);
+
+        /* Re-arm PAGE_GUARD and test non-stream field with req=4096 */
+        CHECK(VirtualProtect(gpage, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "R1-F2: arm PAGE_GUARD (non-stream)");
+        len = 4096;
+        CHECK(MsiRecordReadStream(rec, 2, (char *)(gpage - 32), &len) == 1804u,
+              "R1-F2: ReadStream non-stream before PAGE_GUARD");
+        sn.asked = 0; sn.code = 0;
+        caught = seh_call(touch_guard_byte, gpage, &sn);
+        CHECK(caught == 1 && sn.code == STATUS_GUARD_PAGE_VIOLATION,
+              "R1-F2: PAGE_GUARD must survive non-stream ReadStream (caught=%d code=%#lx)",
+              caught, (unsigned long)sn.code);
+
+        VirtualFree(gp, 0, MEM_RELEASE);
+    }
 
     MsiCloseHandle(rec);
     DeleteFileW(tmp_file);
@@ -1023,6 +1218,7 @@ int main(int argc, char **argv)
     if (!only || !strcmp(only, "h13w14")) test_h13w14_h13w16_nothrow_and_rollback();
 
     CoUninitialize();
+    if (!only || !strcmp(only, "h13w1"))  test_h13w1_no_coinit_mta_order();
     VirtualFree(g_guard_pair, 0, MEM_RELEASE);
     VirtualFree(g_ro_page, 0, MEM_RELEASE);
 

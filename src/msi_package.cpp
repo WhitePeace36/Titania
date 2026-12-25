@@ -4147,46 +4147,36 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
     }
     if (code.empty()) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     tt_undo_left();
+    tt::CallRefs refs;
     tt_com_mta_usage(1);
-    tt::UnwindUndo mta_undo((void *)1, [](void *) { tt_com_mta_usage(-1); }, /*at_end=*/true);
-    struct MtaDrop { tt::UnwindUndo &u; ~MtaDrop() { u.end(); tt_com_mta_usage(-1); } } mta_drop{ mta_undo };
+    refs.hold((void *)1, [](void *) { tt_com_mta_usage(-1); });
     auto cci = api<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
     if (!cci) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
-    tt::CallRefs com_refs;
     MsiActiveScript *as = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = cci(is_vbs ? &MSI_CLSID_VBScript : &MSI_CLSID_JScript, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &MSI_IID_ActiveScript, (void **)&as); }
     if (hr < 0 || !as) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
-    com_refs.hold(as, [](void *x) { tt::com_release_safe(static_cast<MsiActiveScript *>(x)); });
+    refs.hold(as, [](void *x) { tt::com_release_safe(static_cast<MsiActiveScript *>(x)); });
     if (!tt_probe_com_slots(as, { 3, 5, 7, 8 })) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     MsiActiveScriptParse *asp = nullptr;
     { tt::AppCall app; hr = as->QueryInterface(MSI_IID_ActiveScriptParse, (void **)&asp); }
     if (hr < 0 || !asp) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
-    com_refs.hold(asp, [](void *x) { tt::com_release_safe(static_cast<MsiActiveScriptParse *>(x)); });
+    refs.hold(asp, [](void *x) { tt::com_release_safe(static_cast<MsiActiveScriptParse *>(x)); });
     if (!tt_probe_com_slots(asp, { 3, 5 })) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     DWORD hi = handle_new(p);
-    tt::UnwindUndo hi_undo((void *)(uintptr_t)hi, [](void *h_id) { handle_close((DWORD)(uintptr_t)h_id); }, /*at_end=*/true);
-    struct HiDrop { DWORD h; tt::UnwindUndo &u; ~HiDrop() { u.end(); handle_close(h); } } hi_drop{ hi, hi_undo };
+    refs.hold((void *)(uintptr_t)hi, [](void *h_id) { handle_close((DWORD)(uintptr_t)h_id); });
     MsiScriptSession *sess = new (std::nothrow) MsiScriptSession(p, hi);
-    tt::UnwindUndo sess_undo(sess, [](void *x) {
-        if (auto *s = static_cast<MsiScriptSession *>(x)) { s->p = nullptr; s->hpkg = 0; s->Release(); }
-    }, /*at_end=*/true);
-    struct SessDrop {
-        MsiScriptSession *s; tt::UnwindUndo &u;
-        ~SessDrop() { u.end(); if (s) { s->p = nullptr; s->hpkg = 0; s->Release(); } }
-    } sess_drop{ sess, sess_undo };
+    if (sess) refs.hold(sess, [](void *x) {
+        auto *s = static_cast<MsiScriptSession *>(x);
+        s->p = nullptr;
+        s->hpkg = 0;
+        s->Release();
+    });
     MsiScriptHostSite *site = sess ? new (std::nothrow) MsiScriptHostSite(sess) : nullptr;
-    tt::UnwindUndo site_undo(site, [](void *x) {
-        if (auto *st = static_cast<MsiScriptHostSite *>(x)) st->Release();
-    }, /*at_end=*/true);
-    struct SiteDrop {
-        MsiScriptHostSite *st; tt::UnwindUndo &u;
-        ~SiteDrop() { u.end(); if (st) st->Release(); }
-    } site_drop{ site, site_undo };
+    if (site) refs.hold(site, [](void *x) { static_cast<MsiScriptHostSite *>(x)->Release(); });
     UINT ret = E_INSTALL_FAILURE;
     if (sess && site) {
-        tt::CallRefs active_refs;
-        active_refs.hold(as, [](void *x) {
+        refs.hold(as, [](void *x) {
             auto *a = static_cast<MsiActiveScript *>(x);
             if (tt_probe_com_slots(a, { 7 }, false)) { tt::AppCall app; a->Close(); }
         });
@@ -4220,7 +4210,7 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
                 HRESULT ghr = E_FAIL;
                 if (tt_probe_com_slots(as, { 10 })) { tt::AppCall app; ghr = as->GetScriptDispatch(nullptr, &disp); }
                 if (ghr >= 0 && disp) {
-                    active_refs.hold(disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
+                    refs.hold(disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
                     if (tt_probe_com_slots(disp, { 5, 6 })) {
                         WCHAR *nm = (WCHAR *)wc(entry);
                         DISPID did = -1;
@@ -4245,7 +4235,7 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
                             }
                         } else ret = E_INSTALL_FAILURE;
                     } else ret = E_INSTALL_FAILURE;
-                    active_refs.undo(disp);
+                    refs.undo(disp);
                 } else ret = E_INSTALL_FAILURE;
             }
         }
