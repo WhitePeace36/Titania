@@ -9,9 +9,7 @@
 #include "util/str_is.h"
 #include <algorithm>
 #include <array>
-#include <deque>
 #include <new>
-#include <unordered_set>
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
 /* ------------------------------------------------------------------ builtin registry */
@@ -835,18 +833,462 @@ const char *tt_loader::ordinal_name(const char *lname, const char *func)
     return NULL;
 }
 static void *builtin_lookup_name(const char *dll, const char *func);
+/* Lazy read-only export index (H9P-2): zero static constructors; rebuilt only if export_tables head
+ * or win32u's lazily filled count changes. Level 1 indexes the ~1,097 tt_export_table headers by DLL
+ * and by group; Level 2 lazily builds compact open-addressed per-DLL and chained per-group hash tables
+ * on first query so untouched DLLs cost 0 startup instructions while queried lookups are O(1) lock-free. */
+struct ExpDllSlot { uint32_t h; const char *name; void *fn; };
+struct ExpDllHash { uint32_t mask; ExpDllSlot slots[1]; };
+struct ExpDllBucket {
+    uint32_t h;
+    const char *dll;
+    uint32_t tab_off;
+    uint32_t tab_cnt;
+    uint32_t total_exports;
+    uint32_t lookups;
+    ExpDllHash *sym_hash;
+};
+struct ExpGrpEntry { uint32_t h; const char *dll; const char *name; void *fn; uint32_t next; };
+struct ExpGrpHash { uint32_t mask; uint32_t *buckets; ExpGrpEntry *entries; };
+struct ExpGrpBucket {
+    uint32_t h;
+    const char *group;
+    uint32_t tab_off;
+    uint32_t tab_cnt;
+    uint32_t total_exports;
+    uint32_t lookups;
+    ExpGrpHash *sym_hash;
+};
+struct BuiltinGrpIdx {
+    uint32_t grp_mask;
+    ExpGrpBucket *grps;
+    tt_export_table **grp_tabs;
+};
+struct BuiltinExportIdx {
+    tt_export_table *head;
+    tt_export_table *w32_tab;
+    size_t w32_count;
+    uint32_t ntabs;
+    uint32_t dll_mask;
+    ExpDllBucket *dlls;
+    tt_export_table **dll_tabs;
+    BuiltinGrpIdx *grp_idx;   /* lazily built only on first group-fallback / find_export_owner query */
+};
+static BuiltinExportIdx *g_exp_idx;
+static pthread_mutex_t g_exp_idx_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline uint32_t exp_hash_str(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h ? h : 1u;
+}
+static inline uint32_t exp_next_pow2(uint32_t v)
+{
+    uint32_t p = 16u;
+    while (p < v && p < (1u << 24)) p <<= 1;
+    return p;
+}
+static inline const BuiltinExportIdx *exp_idx_try_get(void)
+{
+    tt_export_table *head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
+    BuiltinExportIdx *idx = __atomic_load_n(&g_exp_idx, __ATOMIC_ACQUIRE);
+    if (idx && idx->head == head &&
+        (!idx->w32_tab || __atomic_load_n(&idx->w32_tab->count, __ATOMIC_ACQUIRE) == idx->w32_count))
+        return idx;
+    return nullptr;
+}
+static BuiltinExportIdx *exp_idx_get(void)
+{
+    if (const BuiltinExportIdx *idx = exp_idx_try_get()) return (BuiltinExportIdx *)idx;
+    tt::ScopedLock l(g_exp_idx_lock);
+    tt_export_table *head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
+    BuiltinExportIdx *cur = __atomic_load_n(&g_exp_idx, __ATOMIC_RELAXED);
+    if (cur && cur->head == head &&
+        (!cur->w32_tab || __atomic_load_n(&cur->w32_tab->count, __ATOMIC_ACQUIRE) == cur->w32_count))
+        return cur;
+
+    uint32_t ntabs = 0;
+    for (tt_export_table *t = head; t; t = t->next) ntabs++;
+    if (!ntabs) return nullptr;
+
+    /* Index only the ~1,097 table headers by DLL (~285 unique DLLs, zero builtin_group() scans). */
+    uint32_t cap = 1024u;
+    uint32_t mask = cap - 1u;
+    ExpDllBucket *dlls = (ExpDllBucket *)calloc(cap, sizeof *dlls);
+    tt_export_table **dll_tabs = (tt_export_table **)malloc(ntabs * sizeof *dll_tabs);
+    BuiltinExportIdx *ni = (BuiltinExportIdx *)calloc(1, sizeof *ni);
+    if (!dlls || !dll_tabs || !ni) {
+        free(dlls); free(dll_tabs); free(ni);
+        return cur;
+    }
+    auto find_or_add_dll = [&](const char *d) -> ExpDllBucket * {
+        uint32_t h = exp_hash_str(d);
+        for (uint32_t i = h & mask, n = 0; n < cap; i = (i + 1u) & mask, n++) {
+            if (!dlls[i].dll) { dlls[i].h = h; dlls[i].dll = d; return &dlls[i]; }
+            if (dlls[i].h == h && tt_str_is(dlls[i].dll, d)) return &dlls[i];
+        }
+        return nullptr;
+    };
+
+    tt_export_table *w32_tab = nullptr;
+    size_t w32_count = 0;
+    for (tt_export_table *t = head; t; t = t->next) {
+        bool is_w32 = tt_str_is(t->dll, "win32u");
+        size_t tc = is_w32 ? __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) : t->count;
+        if (is_w32 && tc == 0) { w32_tab = t; w32_count = 0; }
+        if (ExpDllBucket *db = find_or_add_dll(t->dll)) {
+            db->tab_cnt++;
+            db->total_exports += (uint32_t)tc;
+        }
+    }
+    uint32_t doff = 0;
+    for (uint32_t i = 0; i < cap; i++) {
+        if (dlls[i].dll) { dlls[i].tab_off = doff; doff += dlls[i].tab_cnt; dlls[i].tab_cnt = 0; }
+    }
+    for (tt_export_table *t = head; t; t = t->next) {
+        if (ExpDllBucket *db = find_or_add_dll(t->dll))
+            dll_tabs[db->tab_off + db->tab_cnt++] = t;
+    }
+    ni->head = head;
+    ni->w32_tab = w32_tab;
+    ni->w32_count = w32_count;
+    ni->ntabs = ntabs;
+    ni->dll_mask = mask;
+    ni->dlls = dlls;
+    ni->dll_tabs = dll_tabs;
+    __atomic_store_n(&g_exp_idx, ni, __ATOMIC_RELEASE);
+    return ni;
+}
+static BuiltinGrpIdx *exp_grp_idx_get(BuiltinExportIdx *idx)
+{
+    BuiltinGrpIdx *gi = __atomic_load_n(&idx->grp_idx, __ATOMIC_ACQUIRE);
+    if (gi) return gi;
+    tt::ScopedLock l(g_exp_idx_lock);
+    gi = __atomic_load_n(&idx->grp_idx, __ATOMIC_RELAXED);
+    if (gi) return gi;
+    uint32_t cap = 1024u, mask = cap - 1u;
+    ExpGrpBucket *grps = (ExpGrpBucket *)calloc(cap, sizeof *grps);
+    tt_export_table **grp_tabs = (tt_export_table **)malloc(idx->ntabs * sizeof *grp_tabs);
+    gi = (BuiltinGrpIdx *)calloc(1, sizeof *gi);
+    /* Map each unique DLL bucket slot -> its builtin_group(dll, false) once (~285 calls, not 2,194). */
+    const char **dll_grp = (const char **)calloc(idx->dll_mask + 1u, sizeof *dll_grp);
+    if (!grps || !grp_tabs || !gi || !dll_grp) {
+        free(grps); free(grp_tabs); free(gi); free(dll_grp);
+        return nullptr;
+    }
+    auto find_or_add_grp = [&](const char *g) -> ExpGrpBucket * {
+        uint32_t h = exp_hash_str(g);
+        for (uint32_t i = h & mask, n = 0; n < cap; i = (i + 1u) & mask, n++) {
+            if (!grps[i].group) { grps[i].h = h; grps[i].group = g; return &grps[i]; }
+            if (grps[i].h == h && tt_str_is(grps[i].group, g)) return &grps[i];
+        }
+        return nullptr;
+    };
+    for (uint32_t i = 0; i <= idx->dll_mask; i++) {
+        const ExpDllBucket &db = idx->dlls[i];
+        if (!db.dll) continue;
+        const char *g = builtin_group(db.dll, false);
+        dll_grp[i] = g;
+        if (g) {
+            if (ExpGrpBucket *gb = find_or_add_grp(g)) {
+                gb->tab_cnt += db.tab_cnt;
+                gb->total_exports += db.total_exports;
+            }
+        }
+    }
+    uint32_t goff = 0;
+    for (uint32_t i = 0; i < cap; i++)
+        if (grps[i].group) { grps[i].tab_off = goff; goff += grps[i].tab_cnt; grps[i].tab_cnt = 0; }
+    for (tt_export_table *t = idx->head; t; t = t->next) {
+        uint32_t h = exp_hash_str(t->dll), dm = idx->dll_mask;
+        const char *g = nullptr;
+        for (uint32_t i = h & dm, n = 0; n <= dm; i = (i + 1u) & dm, n++) {
+            if (!idx->dlls[i].dll) break;
+            if (idx->dlls[i].h == h && tt_str_is(idx->dlls[i].dll, t->dll)) { g = dll_grp[i]; break; }
+        }
+        if (g)
+            if (ExpGrpBucket *gb = find_or_add_grp(g))
+                grp_tabs[gb->tab_off + gb->tab_cnt++] = t;
+    }
+    free(dll_grp);
+    gi->grp_mask = mask;
+    gi->grps = grps;
+    gi->grp_tabs = grp_tabs;
+    __atomic_store_n(&idx->grp_idx, gi, __ATOMIC_RELEASE);
+    return gi;
+}
+static inline ExpDllBucket *exp_find_dll(const BuiltinExportIdx *idx, const char *dll)
+{
+    uint32_t h = exp_hash_str(dll), m = idx->dll_mask;
+    for (uint32_t i = h & m, n = 0; n <= m; i = (i + 1u) & m, n++) {
+        ExpDllBucket *b = &idx->dlls[i];
+        if (!b->dll) return nullptr;
+        if (b->h == h && tt_str_is(b->dll, dll)) return b;
+    }
+    return nullptr;
+}
+static inline ExpGrpBucket *exp_find_grp(const BuiltinGrpIdx *gi, const char *group)
+{
+    uint32_t h = exp_hash_str(group), m = gi->grp_mask;
+    for (uint32_t i = h & m, n = 0; n <= m; i = (i + 1u) & m, n++) {
+        ExpGrpBucket *b = &gi->grps[i];
+        if (!b->group) return nullptr;
+        if (b->h == h && tt_str_is(b->group, group)) return b;
+    }
+    return nullptr;
+}
+static ExpDllHash *exp_dll_hash_get(const BuiltinExportIdx *idx, ExpDllBucket *b)
+{
+    ExpDllHash *dh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
+    if (dh) return dh;
+    tt::ScopedLock l(g_exp_idx_lock);
+    dh = __atomic_load_n(&b->sym_hash, __ATOMIC_RELAXED);
+    if (dh) return dh;
+    uint32_t cap = exp_next_pow2(b->total_exports * 2u + 4u);
+    dh = (ExpDllHash *)calloc(1, sizeof(ExpDllHash) + (cap - 1u) * sizeof(ExpDllSlot));
+    if (!dh) return nullptr;
+    uint32_t m = cap - 1u, seen = 0;
+    dh->mask = m;
+    for (uint32_t ti = 0; ti < b->tab_cnt && seen < b->total_exports; ti++) {
+        tt_export_table *t = idx->dll_tabs[b->tab_off + ti];
+        size_t tc = tt_str_is(t->dll, "win32u") ? __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) : t->count;
+        for (size_t ei = 0; ei < tc && seen < b->total_exports; ei++, seen++) {
+            const char *nm = t->exports[ei].name;
+            uint32_t h = exp_hash_str(nm);
+            for (uint32_t p = h & m; ; p = (p + 1u) & m) {
+                if (!dh->slots[p].name) {
+                    dh->slots[p] = { h, nm, t->exports[ei].fn };
+                    break;
+                }
+                if (dh->slots[p].h == h && tt_str_is(dh->slots[p].name, nm)) break;   /* first table wins (incl. nullptr tombstones) */
+            }
+        }
+    }
+    __atomic_store_n(&b->sym_hash, dh, __ATOMIC_RELEASE);
+    return dh;
+}
+static ExpGrpHash *exp_grp_hash_get(const BuiltinGrpIdx *gi, ExpGrpBucket *b)
+{
+    ExpGrpHash *gh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
+    if (gh) return gh;
+    tt::ScopedLock l(g_exp_idx_lock);
+    gh = __atomic_load_n(&b->sym_hash, __ATOMIC_RELAXED);
+    if (gh) return gh;
+    uint32_t nent = b->total_exports;
+    if (!nent) return nullptr;
+    uint32_t cap = exp_next_pow2(nent * 2u + 4u);
+    uint32_t *buckets = (uint32_t *)calloc(cap, sizeof *buckets);
+    ExpGrpEntry *entries = (ExpGrpEntry *)malloc(nent * sizeof *entries);
+    gh = (ExpGrpHash *)malloc(sizeof *gh);
+    if (!buckets || !entries || !gh) { free(buckets); free(entries); free(gh); return nullptr; }
+    uint32_t m = cap - 1u, w = 0;
+    /* Insert in reverse table/export order so bucket chains iterate in exact export_tables head->tail order. */
+    for (uint32_t ti = b->tab_cnt; ti-- > 0; ) {
+        tt_export_table *t = gi->grp_tabs[b->tab_off + ti];
+        size_t tc = tt_str_is(t->dll, "win32u") ? __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) : t->count;
+        for (size_t ei = tc; ei-- > 0 && w < nent; ) {
+            const char *nm = t->exports[ei].name;
+            uint32_t h = exp_hash_str(nm);
+            uint32_t slot = h & m;
+            entries[w] = { h, t->dll, nm, t->exports[ei].fn, buckets[slot] };
+            buckets[slot] = w + 1u;
+            w++;
+        }
+    }
+    gh->mask = m;
+    gh->buckets = buckets;
+    gh->entries = entries;
+    __atomic_store_n(&b->sym_hash, gh, __ATOMIC_RELEASE);
+    return gh;
+}
+static void *exp_dll_lookup(const char *dll, const char *func, bool *found_out)
+{
+    if (found_out) *found_out = false;
+    BuiltinExportIdx *idx = exp_idx_get();
+    if (!idx) {
+        for (tt_export_table *t = export_tables; t; t = t->next) {
+            if (!tt_str_is(t->dll, dll)) continue;
+            for (size_t i = 0; i < t->count; i++)
+                if (tt_str_is(t->exports[i].name, func)) {
+                    if (found_out) *found_out = true;
+                    return t->exports[i].fn;
+                }
+        }
+        return NULL;
+    }
+    ExpDllBucket *b = exp_find_dll(idx, dll);
+    if (!b || !b->total_exports) return NULL;
+    ExpDllHash *dh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
+    if (!dh && (b->total_exports <= 8u || __atomic_add_fetch(&b->lookups, 1u, __ATOMIC_RELAXED) < 4u)) {
+        for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
+            tt_export_table *t = idx->dll_tabs[b->tab_off + ti];
+            for (size_t i = 0; i < t->count; i++)
+                if (tt_str_is(t->exports[i].name, func)) {
+                    if (found_out) *found_out = true;
+                    return t->exports[i].fn;
+                }
+        }
+        return NULL;
+    }
+    if (!dh) dh = exp_dll_hash_get(idx, b);
+    if (!dh) {
+        for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
+            tt_export_table *t = idx->dll_tabs[b->tab_off + ti];
+            for (size_t i = 0; i < t->count; i++)
+                if (tt_str_is(t->exports[i].name, func)) {
+                    if (found_out) *found_out = true;
+                    return t->exports[i].fn;
+                }
+        }
+        return NULL;
+    }
+    uint32_t h = exp_hash_str(func), m = dh->mask;
+    for (uint32_t p = h & m; ; p = (p + 1u) & m) {
+        const ExpDllSlot &s = dh->slots[p];
+        if (!s.name) return NULL;
+        if (s.h == h && tt_str_is(s.name, func)) {
+            if (found_out) *found_out = true;
+            return s.fn;
+        }
+    }
+}
+static void *exp_grp_lookup(const char *group, const char *func)
+{
+    BuiltinExportIdx *idx = exp_idx_get();
+    BuiltinGrpIdx *gi = idx ? exp_grp_idx_get(idx) : nullptr;
+    if (!gi) {
+        for (tt_export_table *t = export_tables; t; t = t->next)
+            for (size_t i = 0; i < t->count; i++) {
+                if (!tt_str_is(t->exports[i].name, func)) continue;
+                const char *tg = builtin_group(t->dll, false);
+                if (tg && !strcmp(tg, group)) return t->exports[i].fn;
+                break;
+            }
+        return NULL;
+    }
+    ExpGrpBucket *b = exp_find_grp(gi, group);
+    if (!b || !b->total_exports) return NULL;
+    ExpGrpHash *gh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
+    if (!gh && __atomic_add_fetch(&b->lookups, 1u, __ATOMIC_RELAXED) < 4u) {
+        for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
+            tt_export_table *t = gi->grp_tabs[b->tab_off + ti];
+            for (size_t i = 0; i < t->count; i++)
+                if (tt_str_is(t->exports[i].name, func)) return t->exports[i].fn;
+        }
+        return NULL;
+    }
+    if (!gh) gh = exp_grp_hash_get(gi, b);
+    if (!gh) {
+        for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
+            tt_export_table *t = gi->grp_tabs[b->tab_off + ti];
+            for (size_t i = 0; i < t->count; i++)
+                if (tt_str_is(t->exports[i].name, func)) return t->exports[i].fn;
+        }
+        return NULL;
+    }
+    uint32_t h = exp_hash_str(func);
+    for (uint32_t ei = gh->buckets[h & gh->mask]; ei; ei = gh->entries[ei - 1u].next) {
+        const ExpGrpEntry &e = gh->entries[ei - 1u];
+        if (e.h == h && tt_str_is(e.name, func)) return e.fn;
+    }
+    return NULL;
+}
+/* Async-signal-safe lock-free access to a DLL's table list when already indexed (used by loader.cpp). */
+bool tt_loader_dll_tables_try(const char *dll, tt_export_table *const **out_tabs, size_t *out_cnt)
+{
+    const BuiltinExportIdx *idx = exp_idx_try_get();
+    if (!idx) return false;
+    ExpDllBucket *b = exp_find_dll(idx, dll);
+    if (!b) { *out_tabs = nullptr; *out_cnt = 0; return true; }
+    *out_tabs = idx->dll_tabs + b->tab_off;
+    *out_cnt = b->tab_cnt;
+    return true;
+}
+bool tt_loader_own_export_blocked(const char *dll, const char *sym)
+{
+    if (!dll || !sym) return false;
+    bool found = false;
+    void *fn = exp_dll_lookup(dll, sym, &found);
+    return found && fn == nullptr;
+}
+const char *tt_loader_find_export_owner(const char *group, const char *skip_dll, const char *sym,
+                                        bool (*is_builtin_only_fn)(const char *), bool (*is_code_fn)(const void *))
+{
+    BuiltinExportIdx *idx = exp_idx_get();
+    BuiltinGrpIdx *gi = idx ? exp_grp_idx_get(idx) : nullptr;
+    if (!gi) {
+        const char *fallback = nullptr;
+        for (tt_export_table *t = export_tables; t; t = t->next) {
+            if (!strcmp(t->dll, "win32u") || (skip_dll && !strcmp(t->dll, skip_dll))) continue;
+            for (size_t i = 0; i < t->count; i++) {
+                if (strcmp(t->exports[i].name, sym)) continue;
+                const char *tg = builtin_group(t->dll, false);
+                if (!tg || strcmp(tg, group) || !is_builtin_only_fn(t->dll)) break;
+                if (!t->exports[i].fn || !is_code_fn(t->exports[i].fn)) return nullptr;
+                if (!strcmp(t->dll, group)) return t->dll;
+                if (!fallback) fallback = t->dll;
+            }
+        }
+        return fallback;
+    }
+    ExpGrpBucket *b = exp_find_grp(gi, group);
+    if (!b || !b->total_exports) return nullptr;
+    ExpGrpHash *gh = __atomic_load_n(&b->sym_hash, __ATOMIC_ACQUIRE);
+    if (!gh && __atomic_add_fetch(&b->lookups, 1u, __ATOMIC_RELAXED) < 4u) {
+        const char *fallback = nullptr;
+        for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
+            tt_export_table *t = gi->grp_tabs[b->tab_off + ti];
+            if (!strcmp(t->dll, "win32u") || (skip_dll && !strcmp(t->dll, skip_dll))) continue;
+            for (size_t i = 0; i < t->count; i++) {
+                if (strcmp(t->exports[i].name, sym)) continue;
+                if (!is_builtin_only_fn(t->dll)) break;
+                if (!t->exports[i].fn || !is_code_fn(t->exports[i].fn)) return nullptr;
+                if (!strcmp(t->dll, group)) return t->dll;
+                if (!fallback) fallback = t->dll;
+            }
+        }
+        return fallback;
+    }
+    if (!gh) gh = exp_grp_hash_get(gi, b);
+    if (!gh) {
+        const char *fallback = nullptr;
+        for (uint32_t ti = 0; ti < b->tab_cnt; ti++) {
+            tt_export_table *t = gi->grp_tabs[b->tab_off + ti];
+            if (!strcmp(t->dll, "win32u") || (skip_dll && !strcmp(t->dll, skip_dll))) continue;
+            for (size_t i = 0; i < t->count; i++) {
+                if (strcmp(t->exports[i].name, sym)) continue;
+                if (!is_builtin_only_fn(t->dll)) break;
+                if (!t->exports[i].fn || !is_code_fn(t->exports[i].fn)) return nullptr;
+                if (!strcmp(t->dll, group)) return t->dll;
+                if (!fallback) fallback = t->dll;
+            }
+        }
+        return fallback;
+    }
+    const char *fallback = nullptr;
+    uint32_t h = exp_hash_str(sym);
+    for (uint32_t ei = gh->buckets[h & gh->mask]; ei; ei = gh->entries[ei - 1u].next) {
+        const ExpGrpEntry &e = gh->entries[ei - 1u];
+        if (e.h != h || !tt_str_is(e.name, sym)) continue;
+        if (!strcmp(e.dll, "win32u") || (skip_dll && !strcmp(e.dll, skip_dll))) continue;
+        if (!is_builtin_only_fn(e.dll)) continue;
+        if (!e.fn || !is_code_fn(e.fn)) return nullptr;
+        if (!strcmp(e.dll, group)) return e.dll;
+        if (!fallback) fallback = e.dll;
+    }
+    return fallback;
+}
 /* Search ONLY export tables registered directly under `dll` (never expanding to `dll`'s builtin group).
  * Used for cross-DLL forwards in builtin_lookup_uncached so e.g. kernelbase -> shlwapi never leaks
  * unrelated user32-group exports like GetKeyState/GetAsyncKeyState as raw host pointers. */
 static void *builtin_lookup_own_only(const char *dll, const char *func)
 {
     if (hidden_export(func)) return NULL;
-    for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (strcmp(t->dll, dll)) continue;
-        for (size_t i = 0; i < t->count; i++)
-            if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
-    }
-    return NULL;
+    return exp_dll_lookup(dll, func, nullptr);
 }
 /* the final answer per dll!name (the group fallbacks and the ordinal-name table included), memoised:
  * builtin tables do not change after the constructors ran. An open-addressing table of immutable
@@ -1196,44 +1638,11 @@ void *tt_builtin_lookup(const char *dll, const char *func)
     pthread_mutex_unlock(&lookup_memo_lock);
     return fn;
 }
-/* builtin export tables are fixed after the constructors ran (exceptions: ntdll's unnamed_register in
- * tt_syscall_init, and win32u's table registered from a constructor and filled in tt_win32u_init when win32u is
- * loaded (with user32/gdi32/shlwapi, or by name) or its image read, before win32u is ever looked up): lookups
- * (misses too) are memoised.
- * The scan below is linear over every table of a group; GetProcAddress on a builtin cost ~25 us,
- * and games call it per frame (Godot probes hid.dll every other frame). */
+/* Cold lookup now uses lock-free O(1) per-DLL/per-group hash tables (exp_dll_lookup / exp_grp_lookup)
+ * and tt_builtin_lookup() already memoizes final answers in lock-free lookup_tab, so no secondary
+ * mutex/std::unordered_map layer is needed here (H9P-2). */
 static void *builtin_lookup_scan(const char *dll, const char *func);
-static std::unordered_map<std::string, void *> builtin_memo;
-static std::unordered_set<std::string> builtin_miss_set;
-static std::deque<std::string> builtin_miss_fifo;
-static constexpr size_t BUILTIN_MISS_MAX = LOOKUP_MAX;
-static pthread_mutex_t builtin_memo_lock = PTHREAD_MUTEX_INITIALIZER;
-static void *builtin_lookup_name(const char *dll, const char *func)
-{
-    std::string key;
-    key.reserve(strlen(dll) + 1 + strlen(func));
-    key.append(dll); key.push_back('!'); key.append(func);
-    {
-        tt::ScopedLock l(builtin_memo_lock);
-        auto it = builtin_memo.find(key);
-        if (it != builtin_memo.end()) return it->second;
-        if (key.size() <= 512 && builtin_miss_set.find(key) != builtin_miss_set.end()) return nullptr;
-    }
-    void *fn = builtin_lookup_scan(dll, func);
-    tt::ScopedLock l(builtin_memo_lock);
-    if (fn) {
-        builtin_memo.emplace(std::move(key), fn);
-    } else if (key.size() <= 512) {
-        if (builtin_miss_set.insert(key).second) {
-            builtin_miss_fifo.push_back(std::move(key));
-            if (builtin_miss_fifo.size() > BUILTIN_MISS_MAX) {
-                builtin_miss_set.erase(builtin_miss_fifo.front());
-                builtin_miss_fifo.pop_front();
-            }
-        }
-    }
-    return fn;
-}
+static void *builtin_lookup_name(const char *dll, const char *func) { return builtin_lookup_scan(dll, func); }
 extern "C" void *tt_crtdll_data_lookup(const char *func);
 static void *builtin_lookup_scan(const char *dll, const char *func)
 {
@@ -1255,11 +1664,9 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * differently from msvcrt.dll under the same name (strftime's C99 conversions,
      * strtod's hex floats, _stat on "dir\"), a table named "ucrtbase" holds its version. */
     const char *own = !strncmp(lname, "api-ms-win-crt-", 15) ? "ucrtbase" : lname;
-    for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (!tt_str_is(t->dll, own)) continue;
-        for (size_t i = 0; i < t->count; i++)
-            if (tt_str_is(t->exports[i].name, func)) return t->exports[i].fn;
-    }
+    bool found = false;
+    void *fn = exp_dll_lookup(own, func, &found);
+    if (found) return fn;
     bool per_dll = is_per_dll_export(func);
     bool ntdll_block_k32 = !strcmp(lname, "ntdll") &&
         (!strcmp(func, "NtVdm64CreateProcessInternalW") || !strcmp(func, "ZwVdm64CreateProcessInternalW") ||   /* kernel32's */
@@ -1271,12 +1678,10 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
           !strcmp(func, "_local_unwind") ||
           !strncmp(func, "MD4", 3) || !strncmp(func, "MD5", 3) || !strncmp(func, "A_SHA", 5)));
     bool crt_debug_only = group && !strcmp(group, "msvcrt") && strcmp(lname, "msvcrtd") && tt_loader::msvcrt_debug_name(func);
-    if (group && !ord && !per_dll && !ntdll_block_k32 && !crt_debug_only && strcmp(group, lname))
-        for (tt_export_table *t = export_tables; t; t = t->next) {
-            if (!tt_str_is(t->dll, group)) continue;
-            for (size_t i = 0; i < t->count; i++)
-                if (tt_str_is(t->exports[i].name, func)) return t->exports[i].fn;
-        }
+    if (group && !ord && !per_dll && !ntdll_block_k32 && !crt_debug_only && strcmp(group, lname)) {
+        fn = exp_dll_lookup(group, func, &found);
+        if (found) return fn;
+    }
     /* group fallback: search every table of the group (kernel32 functions living in ntdll etc.). Without looking
      * whether a conditional builtin is installed: it is its own group, and `group` was asked with the check (bug: a
      * file system walk for GameInputRedist.dll, about 20 system calls, for every table scan while GameInput was not
@@ -1284,13 +1689,7 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * Skip for the "msvcrt" group: CRT siblings (crtdll, msvcrtd, msvcr70, msvcr71, msvcrt40, msvcrt20, ucrtbase)
      * inherit only from "msvcrt" (loop 2 above) and must never leak private exports across siblings. */
     if (group && strcmp(group, "msvcrt") && !ord && !per_dll && !ntdll_block_k32)
-        for (tt_export_table *t = export_tables; t; t = t->next)
-            for (size_t i = 0; i < t->count; i++) {
-                if (!tt_str_is(t->exports[i].name, func)) continue;
-                const char *tg = builtin_group(t->dll, false);   /* only for a match: costs more than most tables' names */
-                if (tg && !strcmp(tg, group)) return t->exports[i].fn;
-                break;
-            }
+        return exp_grp_lookup(group, func);
     return NULL;
 }
 

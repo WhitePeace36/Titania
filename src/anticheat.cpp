@@ -63,6 +63,7 @@
 
 bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out);   /* version.cpp */
 void tt_unix_env_set(const char *name, const char *val);   /* proton_ntdll.cpp */
+void tt_unix_env_unset(const char *name);                  /* proton_ntdll.cpp */
 #define TT_ANTICHEAT_DOC "https://github.com/WhitePeace36/Titania/blob/main/docs/ANTICHEAT.md"
 
 namespace {
@@ -602,7 +603,7 @@ int tt_belauncher_main(void)
     if (char *v = tt_env_get("TITANIA_ORIG_LAUNCHER_HOST")) { orig_host = v; free(v); }
     else if (const char *hv = getenv("TITANIA_ORIG_LAUNCHER_HOST")) orig_host = hv;
     tt_env_set("TITANIA_ORIG_LAUNCHER_HOST", nullptr);
-    unsetenv("TITANIA_ORIG_LAUNCHER_HOST");
+    tt_unix_env_unset("TITANIA_ORIG_LAUNCHER_HOST");
     size_t sl = orig.find_last_of("\\/");
     if (sl != std::string::npos) dir = orig.substr(0, sl + 1);
     size_t hsl = orig_host.find_last_of('/');

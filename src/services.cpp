@@ -2727,12 +2727,13 @@ int tt_services_main(void)
     if (!tt_service_name || strcmp(tt_service_name, "services") || !lfd || atoi(lfd) != 3 || !tt_prefix || fstat(3, &a) ||
         stat((dir() + "/services.lock").c_str(), &l) || a.st_dev != l.st_dev || a.st_ino != l.st_ino)
         return 1;
-    unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
+    extern void tt_unix_env_unset(const char *name);
+    tt_unix_env_unset("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
     fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
     extern void tt_kuser_stop(void); tt_kuser_stop();   /* kuser.cpp: no program here, no clock to keep */
     struct timespec since = a.st_mtim;
     if (const char *s = getenv("TITANIA_SESSION_START")) { long long sec; long ns; if (sscanf(s, "%lld.%ld", &sec, &ns) == 2) since = { (time_t)sec, ns }; }
-    unsetenv("TITANIA_SESSION_START"); tt_env_set("TITANIA_SESSION_START", nullptr);
+    tt_unix_env_unset("TITANIA_SESSION_START"); tt_env_set("TITANIA_SESSION_START", nullptr);
     dir_watch w;
     failure_watch services(since);
     bool here = true;

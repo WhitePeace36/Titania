@@ -56,9 +56,11 @@
  */
 #include "titania.h"
 #include "amd_gpu.h"
+#include "util/boot_id.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/flock_ns.h"
+#include "util/fnv1a.h"
 #include "util/stale_temp.h"
 #include "util/vdf.h"
 #include <algorithm>
@@ -83,6 +85,7 @@ static pthread_once_t proton_init_once = PTHREAD_ONCE_INIT;
 static std::string bundled_dxvk, bundled_vkd3d, bundled_nvapi, bundled_d7vk;   /* Titania's own DXVK / VKD3D-Proton / dxvk-nvapi / d7vk for this architecture */
 static std::string bundled_ls;            /* Titania's own lsteamclient (<arch>-windows; <arch>-unix beside it) */
 static std::string bundled_nvapi_layer;   /* dxvk-nvapi's Vulkan Reflex layer (host library + manifest) */
+static bool proton_services_env;          /* cached TITANIA_SERVICES_ENV (set at spawn, immutable per process) */
 bool tt_proton_heap_zero, tt_proton_force_laa;
 
 static bool env_on(const char *n) { const char *v = getenv(n); return v && *v && strcmp(v, "0"); }
@@ -218,6 +221,9 @@ static void bundled_init(void)
 }
 static void proton_init_impl(void)
 {
+    proton_services_env = getenv("TITANIA_SERVICES_ENV") != NULL;
+    if (env_on("PROTON_USE_WINED3D") || env_on("PROTON_USE_WINED3D11") || env_on("PROTON_NO_D8VK"))
+        tt_log("PROTON_USE_WINED3D/PROTON_NO_D8VK ignored: Titania uses DXVK and VKD3D-Proton, never wined3d\n");
     bundled_init();
     const char *env = getenv("TITANIA_PROTON");
     if (env && !strcmp(env, "0")) return;
@@ -512,12 +518,13 @@ static std::string find_entry_ci(int dirfd, const char *name)
 static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::string &mp, std::vector<StageRec> &recs, bool &dirty,
                                 const char *name, const char *src, bool replace_builtin_stub,
                                 bool (*is_legacy_link)(const char *tgt, int dirfd, const char *ename, void *ctx), void *ctx,
-                                std::string *actual_out, bool *user_owned)
+                                std::string *actual_out, bool *user_owned, bool *copy_failed = NULL)
 {
     if (user_owned) *user_owned = false;
     auto it = recs.end();
     for (auto i = recs.begin(); i != recs.end(); ++i)
         if (!strcasecmp(i->name.c_str(), name)) { it = i; break; }
+    if ((!src || !*src) && it == recs.end() && !is_legacy_link) return false;
     std::string actual = find_entry_ci(dirfd, it != recs.end() ? it->name.c_str() : name);
     struct stat dst_st;
     bool exists = !fstatat(dirfd, actual.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW);
@@ -594,7 +601,7 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
     struct stat new_src = {}, new_dst = {};
     char tmp[128];
     if (canon_src == src && realpath(src, real_src)) canon_src = real_src;
-    if (!stage_copy_at(dirfd, canon_src, tmp, &new_src, &new_dst)) return false;
+    if (!stage_copy_at(dirfd, canon_src, tmp, &new_src, &new_dst)) { if (copy_failed) *copy_failed = true; return false; }
     StageRec nr;
     nr.name = actual; nr.src = canon_src;
     nr.src_size = (uint64_t)new_src.st_size; nr.src_sec = new_src.st_mtim.tv_sec; nr.src_nsec = new_src.st_mtim.tv_nsec;
@@ -607,6 +614,7 @@ static bool stage_reconcile_one(int dirfd, const char *dir_path, const std::stri
     if (!write_manifest(mp, recs) || renameat(dirfd, tmp, dirfd, actual.c_str())) {
         unlinkat(dirfd, tmp, 0);
         recs.pop_back();
+        if (copy_failed) *copy_failed = true;
         return false;
     }
     std::erase_if(recs, named);
@@ -643,6 +651,195 @@ bool tt_stage_is_owned(const char *unix_path, const char *dst_name, const char *
 }
 
 static const char *proton_manifest_name(void) { return TT_64 ? ".titania-proton-dlls-64" : ".titania-proton-dlls-32"; }
+static const char *proton_stamp_name(void) { return TT_64 ? ".titania-stage-stamp-64" : ".titania-stage-stamp-32"; }
+
+/* Lock-free cold-start staging stamps (H9P-1): skip StageLock + flock(LOCK_EX) + NVIDIA probes +
+ * system32 readdir whenever boot_id, env/config hash, system32/SysWOW64 dir stat (dev/ino/mtime/ctime),
+ * manifest stat, watched source dir stats, and every staged (dst, src) file stat match. */
+struct StageStatSig {
+    bool ok = false;
+    unsigned long long dev = 0, ino = 0, size = 0;
+    long long msec = 0, mnsec = 0, csec = 0, cnsec = 0;
+};
+static const char *stage_boot_id(void)
+{
+    static char id[37];
+    static const bool ok = tt_boot_id(id);
+    return ok ? id : "";
+}
+static StageStatSig stage_stat_sig(const char *p, bool use_lstat)
+{
+    StageStatSig s;
+    struct stat st;
+    if (!p || !*p || (use_lstat ? lstat(p, &st) : stat(p, &st)) != 0) return s;
+    s.ok = true;
+    s.dev = (unsigned long long)st.st_dev;
+    s.ino = (unsigned long long)st.st_ino;
+    s.size = (unsigned long long)st.st_size;
+    s.msec = (long long)st.st_mtim.tv_sec;
+    s.mnsec = (long long)st.st_mtim.tv_nsec;
+    s.csec = (long long)st.st_ctim.tv_sec;
+    s.cnsec = (long long)st.st_ctim.tv_nsec;
+    return s;
+}
+static bool stage_sig_eq(const StageStatSig &a, const StageStatSig &b)
+{
+    if (a.ok != b.ok) return false;
+    if (!a.ok) return true;
+    return a.dev == b.dev && a.ino == b.ino && a.size == b.size &&
+           a.msec == b.msec && a.mnsec == b.mnsec && a.csec == b.csec && a.cnsec == b.cnsec;
+}
+static std::string stage_sig_fmt(const StageStatSig &s)
+{
+    if (!s.ok) return "0";
+    char b[160];
+    snprintf(b, sizeof b, "1:%llu:%llu:%llu:%lld:%lld:%lld:%lld",
+             s.dev, s.ino, s.size, s.msec, s.mnsec, s.csec, s.cnsec);
+    return b;
+}
+static bool stage_sig_parse(const char *t, StageStatSig &s)
+{
+    s = {};
+    if (!t || !*t) return false;
+    if (t[0] == '0' && t[1] == 0) { s.ok = false; return true; }
+    int ok = 0;
+    if (sscanf(t, "%d:%llu:%llu:%llu:%lld:%lld:%lld:%lld",
+               &ok, &s.dev, &s.ino, &s.size, &s.msec, &s.mnsec, &s.csec, &s.cnsec) != 8 || ok != 1)
+        return false;
+    s.ok = true;
+    return true;
+}
+static void stage_stamp_write_file(const std::string &path, const std::string &body)
+{
+    static uint64_t seq;
+    char tmp[4200];
+    snprintf(tmp, sizeof tmp, "%s.%d-%llu.tmp", path.c_str(), (int)getpid(),
+             (unsigned long long)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    bool ok = tt_write_all_fd(fd, body.data(), body.size());
+    if (close(fd) || !ok || rename(tmp, path.c_str())) unlink(tmp);
+}
+static uint64_t stage_hash_str(uint64_t h, const char *s)
+{
+    if (s && *s) h = tt_fnv1a_64_update(h, s, strlen(s));
+    return (h ^ 0xFFu) * TT_FNV1A_64_PRIME;
+}
+static uint64_t proton_cfg_hash(void)
+{
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    h = stage_hash_str(h, TT_64 ? "64" : "32");
+    h = stage_hash_str(h, proton_root.c_str());
+    h = stage_hash_str(h, bundled_dxvk.c_str());
+    h = stage_hash_str(h, bundled_vkd3d.c_str());
+    h = stage_hash_str(h, bundled_nvapi.c_str());
+    h = stage_hash_str(h, bundled_d7vk.c_str());
+    h = stage_hash_str(h, bundled_ls.c_str());
+    h = stage_hash_str(h, env_on("PROTON_NO_D3D11") ? "1" : "0");
+    h = stage_hash_str(h, env_on("PROTON_NO_D3D10") ? "1" : "0");
+    h = stage_hash_str(h, env_on("PROTON_NO_D7VK") ? "1" : "0");
+    h = stage_hash_str(h, env_on("PROTON_DISABLE_LSTEAMCLIENT") ? "1" : "0");
+    h = stage_hash_str(h, nvapi_enabled() ? "1" : "0");
+    h = stage_hash_str(h, getenv("TITANIA_WINE_DLLS"));
+    h = stage_hash_str(h, getenv("TITANIA_BUNDLED"));
+    h = stage_hash_str(h, getenv("TITANIA_PROTON"));
+    return h;
+}
+static std::vector<std::string> proton_watched_dirs(void)
+{
+    std::vector<std::string> out;
+    auto add = [&](const std::string &d) {
+        if (d.empty() || d.find_first_of("\t\n\r") != std::string::npos) return;
+        for (const auto &e : out) if (e == d) return;
+        out.push_back(d);
+    };
+    add(bundled_dxvk); add(bundled_vkd3d); add(bundled_nvapi); add(bundled_d7vk); add(bundled_ls);
+    if (!proton_root.empty()) {
+        const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
+        for (const char *comp : { "dxvk", "vkd3d-proton", "nvapi", "d7vk" }) {
+            std::string d = comp_dir(comp);
+            if (!d.empty()) add(d);
+            else add(proton_root + "/lib/wine/" + comp + "/" + arch);
+        }
+        if (TT_64) add(proton_root + "/../contrib");
+        for (const std::string &d : tt_proton_wine_dirs()) add(d);
+    }
+    return out;
+}
+static bool proton_stamp_valid(const std::string &sys, const std::string &mp)
+{
+    const char *boot = stage_boot_id();
+    if (!*boot) return false;
+    std::string sp = std::string(tt_prefix) + "/" + proton_stamp_name(), text;
+    if (!tt_read_regular_file(sp.c_str(), text, 16384) || text.empty()) return false;
+    const uint64_t want_cfg = proton_cfg_hash();
+    const StageStatSig sys_now = stage_stat_sig(sys.c_str(), false);
+    const StageStatSig mp_now = stage_stat_sig(mp.c_str(), false);
+    if (!sys_now.ok) return false;
+    char *cur = text.data();
+    bool got_hdr = false, got_end = false;
+    while (*cur) {
+        char *nl = strchr(cur, '\n');
+        if (!nl) return false;
+        *nl = 0;
+        char *line = cur;
+        cur = nl + 1;
+        if (!strcmp(line, "END")) { got_end = true; break; }
+        char *f[6];
+        int nf = 0;
+        for (char *p = line; ; ) {
+            if (nf >= 6) return false;
+            f[nf++] = p;
+            char *t = strchr(p, '\t');
+            if (!t) break;
+            *t = 0;
+            p = t + 1;
+        }
+        if (!got_hdr) {
+            if (nf != 5 || strcmp(f[0], "v1") || strcmp(f[1], boot)) return false;
+            unsigned long long cfg = 0;
+            if (sscanf(f[2], "%llx", &cfg) != 1 || cfg != want_cfg) return false;
+            StageStatSig s_sys, s_mp;
+            if (!stage_sig_parse(f[3], s_sys) || !stage_sig_parse(f[4], s_mp)) return false;
+            if (!stage_sig_eq(s_sys, sys_now) || !stage_sig_eq(s_mp, mp_now)) return false;
+            got_hdr = true;
+        } else if (nf == 3 && !strcmp(f[0], "D")) {
+            StageStatSig s_dir;
+            if (!stage_sig_parse(f[2], s_dir) || !stage_sig_eq(s_dir, stage_stat_sig(f[1], false))) return false;
+        } else if (nf == 5 && !strcmp(f[0], "F")) {
+            StageStatSig s_dst, s_src;
+            if (!stage_sig_parse(f[2], s_dst) || !stage_sig_parse(f[4], s_src)) return false;
+            char dp[PATH_MAX];
+            snprintf(dp, sizeof dp, "%s/%s", sys.c_str(), f[1]);
+            if (!stage_sig_eq(s_dst, stage_stat_sig(dp, true))) return false;
+            if (!stage_sig_eq(s_src, stage_stat_sig(f[3], false))) return false;
+        } else {
+            return false;
+        }
+    }
+    return got_hdr && got_end;
+}
+static void proton_stamp_write(const std::string &sys, const std::string &mp, const std::vector<StageRec> &recs)
+{
+    const char *boot = stage_boot_id();
+    if (!*boot) return;
+    char hdr[512];
+    snprintf(hdr, sizeof hdr, "v1\t%s\t%llx\t%s\t%s\n", boot, (unsigned long long)proton_cfg_hash(),
+             stage_sig_fmt(stage_stat_sig(sys.c_str(), false)).c_str(),
+             stage_sig_fmt(stage_stat_sig(mp.c_str(), false)).c_str());
+    std::string body = hdr;
+    for (const std::string &d : proton_watched_dirs()) {
+        body += "D\t" + d + "\t" + stage_sig_fmt(stage_stat_sig(d.c_str(), false)) + "\n";
+    }
+    for (const StageRec &r : recs) {
+        if (r.name.find_first_of("\t\n\r") != std::string::npos || r.src.find_first_of("\t\n\r") != std::string::npos) continue;
+        body += "F\t" + r.name + "\t" + stage_sig_fmt(stage_stat_sig((sys + "/" + r.name).c_str(), true)) +
+                "\t" + r.src + "\t" + stage_sig_fmt(stage_stat_sig(r.src.c_str(), false)) + "\n";
+    }
+    body += "END\n";
+    stage_stamp_write_file(std::string(tt_prefix) + "/" + proton_stamp_name(), body);
+}
 static std::string proton_sys_dir(void)
 {
     if (!tt_prefix || !*tt_prefix) return "";
@@ -738,7 +935,10 @@ static bool proton_stage_one(const char *fname, const char *src, char *out, size
     bool dirty = false;
     std::string actual;
     bool ok = stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, fname, src, src != NULL, NULL, NULL, &actual, user_owned);
-    if (dirty) stage_done(dirfd, mp, recs);
+    if (dirty) {
+        stage_done(dirfd, mp, recs);
+        unlink((std::string(tt_prefix) + "/" + proton_stamp_name()).c_str());
+    }
     close(dirfd);
     if (out && n && (ok || (user_owned && *user_owned)))
         snprintf(out, n, "%s/%s", sys.c_str(), actual.c_str());
@@ -756,6 +956,7 @@ static void proton_stage_sync(void)
     bool has_any = !proton_root.empty() || !bundled_dxvk.empty() || !bundled_vkd3d.empty() ||
                    !bundled_nvapi.empty() || !bundled_d7vk.empty() || !bundled_ls.empty();
     if (!has_any && access(mp.c_str(), F_OK)) return;
+    if (proton_stamp_valid(sys, mp)) return;
 
     /* Probe Vulkan for a previously staged 32-bit ddraw.dll BEFORE acquiring StageLock (spawns a child). */
     bool ddraw_probed = false, ddraw_ok = false;
@@ -773,7 +974,7 @@ static void proton_stage_sync(void)
     int dirfd = open(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) return;
     std::vector<StageRec> recs = read_manifest(mp);
-    bool dirty = false;
+    bool dirty = false, copy_fail = false;
 
     static const char *const dlls64[] = {
         "d3d11.dll", "dxgi.dll", "d3d10core.dll", "d3d10.dll", "d3d10_1.dll", "d3d9.dll", "d3d8.dll",
@@ -787,7 +988,7 @@ static void proton_stage_sync(void)
     for (int i = 0; list[i]; i++) {
         std::string src;
         int r = proton_resolve_source(list[i], src, /*allow_vk_probe=*/false, /*log_lsteam_skip=*/false);
-        stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, list[i], r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL);
+        stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, list[i], r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL, &copy_fail);
     }
 
     std::vector<std::string> extra;
@@ -796,16 +997,39 @@ static void proton_stage_sync(void)
     for (const std::string &nm : extra) {
         if (!strcasecmp(nm.c_str(), "ddraw.dll")) {
             if (!TT_64 && ddraw_probed)
-                stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, nm.c_str(), ddraw_ok ? ddraw_src.c_str() : NULL, ddraw_ok, NULL, NULL, NULL, NULL);
+                stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, nm.c_str(), ddraw_ok ? ddraw_src.c_str() : NULL, ddraw_ok, NULL, NULL, NULL, NULL, &copy_fail);
             continue;
         }
         std::string src;
         int r = proton_resolve_source(nm.c_str(), src, /*allow_vk_probe=*/false, /*log_lsteam_skip=*/false);
-        stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, nm.c_str(), r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL);
+        stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, nm.c_str(), r == 1 ? src.c_str() : NULL, r == 1, NULL, NULL, NULL, NULL, &copy_fail);
     }
 
     if (dirty) stage_done(dirfd, mp, recs);
+    if (!copy_fail) proton_stamp_write(sys, mp, recs);
+    else unlink((std::string(tt_prefix) + "/" + proton_stamp_name()).c_str());
     close(dirfd);
+}
+
+/* Fast O(1) prefix filter so non-Proton DLL searches in loader.cpp skip proton_init()/getenv() (H9P-6). */
+static bool is_proton_managed_dll(const char *fname)
+{
+    if (!fname || !*fname) return false;
+    switch ((unsigned char)fname[0] | 0x20u) {
+    case 'd':
+        return !strcasecmp(fname, "d3d11.dll") || !strcasecmp(fname, "dxgi.dll") ||
+               !strcasecmp(fname, "d3d10core.dll") || !strcasecmp(fname, "d3d10.dll") || !strcasecmp(fname, "d3d10_1.dll") ||
+               !strcasecmp(fname, "d3d9.dll") || !strcasecmp(fname, "d3d8.dll") ||
+               !strcasecmp(fname, "d3d12.dll") || !strcasecmp(fname, "d3d12core.dll") || !strcasecmp(fname, "ddraw.dll");
+    case 'n':
+        return !strcasecmp(fname, "nvapi.dll") || !strcasecmp(fname, "nvapi64.dll") || !strcasecmp(fname, "nvofapi64.dll");
+    case 'l':
+        return !strcasecmp(fname, "lsteamclient.dll");
+    case 'a':
+        return !strcasecmp(fname, "amdxcffx64.dll");
+    default:
+        return false;
+    }
 }
 
 /* loader.cpp: a system DLL from Titania's own DXVK/VKD3D-Proton/lsteamclient, else from Proton's components,
@@ -813,17 +1037,13 @@ static void proton_stage_sync(void)
  * Honouring Proton's switches: 1 found, -1 disabled (do not search further), 0 not one of these. */
 int tt_proton_search(const char *fname, char *out, size_t n)
 {
+    if (!is_proton_managed_dll(fname)) return 0;
     proton_init();
-    static bool warned;
-    if (!warned && (env_on("PROTON_USE_WINED3D") || env_on("PROTON_USE_WINED3D11") || env_on("PROTON_NO_D8VK"))) {
-        warned = true;
-        tt_log("PROTON_USE_WINED3D/PROTON_NO_D8VK ignored: Titania uses DXVK and VKD3D-Proton, never wined3d\n");
-    }
     std::string src;
     int r = proton_resolve_source(fname, src, /*allow_vk_probe=*/true, /*log_lsteam_skip=*/true);
     /* a program with the services' environment (tt_proton_process_init) puts nothing into system32 and takes nothing away: it
      * loads what is there, else our copy (bug: d3d11.dll put back into a session with PROTON_NO_D3D11) */
-    if (getenv("TITANIA_SERVICES_ENV")) {
+    if (proton_services_env) {
         char there[PATH_MAX];
         if (r != 1) return r;
         if (!exists_ci(proton_sys_dir(), fname, there, sizeof there)) { snprintf(out, n, "%s", src.c_str()); return 1; }
@@ -894,8 +1114,9 @@ static std::string nvidia_wine_dir(void)
     for (const char *d : { "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib", "/lib64", "/lib/x86_64-linux-gnu", "/run/opengl-driver/lib" }) libs.push_back(d);
     for (const std::string &d : libs) {
         for (const char *so : { "/libGLX_nvidia.so.0", "/libnvidia-ngx.so.1" }) {
+            std::string p = d + so;
             char real[4096];
-            if (!realpath((d + so).c_str(), real)) continue;
+            if (access(p.c_str(), F_OK) || !realpath(p.c_str(), real)) continue;
             const char *slash = strrchr(real, '/');
             if (!slash) continue;
             std::string w = std::string(real, slash - real) + "/nvidia/wine";
@@ -916,34 +1137,138 @@ static bool is_nvngx_legacy_link(const char *t, int, const char *, void *ctx)
     return (dir.size() >= 12 && !dir.compare(dir.size() - 12, 12, "/nvidia/wine")) ||
            (had && ("\n" + *had).find("\n" + std::string(t) + "\n") != std::string::npos);
 }
-static void nvngx_stage(const std::string &sys, const std::string &drv)
+static uint64_t nvngx_cfg_hash(void)
 {
-    StageLock lk(tt_prefix);
-    std::string legacy_rec = std::string(tt_prefix) + "/nvngx-links", had;
-    if (FILE *f = fopen(legacy_rec.c_str(), "re")) { char l[4200]; while (fgets(l, sizeof l, f)) had += l; fclose(f); }
+    uint64_t h = TT_FNV1A_64_OFFSET;
+    h = stage_hash_str(h, getenv("TITANIA_NVNGX_DIR"));
+    h = stage_hash_str(h, getenv("LD_LIBRARY_PATH"));
+    return h;
+}
+static bool nvngx_stamp_valid(const std::string &sys, std::string &drv_out)
+{
+    const char *boot = stage_boot_id();
+    if (!*boot) return false;
+    std::string sp = std::string(tt_prefix) + "/.titania-nvngx-stamp", text;
+    if (!tt_read_regular_file(sp.c_str(), text, 4096) || text.empty()) return false;
+    if (!access((std::string(tt_prefix) + "/nvngx-links").c_str(), F_OK)) return false;
+    const uint64_t want_cfg = nvngx_cfg_hash();
+    const StageStatSig sys_now = stage_stat_sig(sys.c_str(), false);
+    const StageStatSig mp_now = stage_stat_sig((std::string(tt_prefix) + "/.titania-nvngx").c_str(), false);
+    if (!sys_now.ok) return false;
+    char *cur = text.data();
+    std::string drv;
+    bool got_hdr = false, got_end = false;
+    while (*cur) {
+        char *nl = strchr(cur, '\n');
+        if (!nl) return false;
+        *nl = 0;
+        char *line = cur;
+        cur = nl + 1;
+        if (!strcmp(line, "END")) { got_end = true; break; }
+        char *f[8];
+        int nf = 0;
+        for (char *p = line; ; ) {
+            if (nf >= 8) return false;
+            f[nf++] = p;
+            char *t = strchr(p, '\t');
+            if (!t) break;
+            *t = 0;
+            p = t + 1;
+        }
+        if (!got_hdr) {
+            if (nf != 7 || strcmp(f[0], "v1") || strcmp(f[1], boot)) return false;
+            unsigned long long cfg = 0;
+            if (sscanf(f[2], "%llx", &cfg) != 1 || cfg != want_cfg) return false;
+            StageStatSig s_sys, s_mp, s_drv;
+            if (!stage_sig_parse(f[3], s_sys) || !stage_sig_parse(f[4], s_mp) || !stage_sig_parse(f[6], s_drv)) return false;
+            if (!stage_sig_eq(s_sys, sys_now) || !stage_sig_eq(s_mp, mp_now)) return false;
+            drv = f[5];
+            if (!drv.empty() && !stage_sig_eq(s_drv, stage_stat_sig(drv.c_str(), false))) return false;
+            got_hdr = true;
+        } else if (nf == 4 && !strcmp(f[0], "F")) {
+            StageStatSig s_src, s_dst;
+            if (!stage_sig_parse(f[2], s_src) || !stage_sig_parse(f[3], s_dst)) return false;
+            char pbuf[PATH_MAX];
+            if (!drv.empty()) {
+                snprintf(pbuf, sizeof pbuf, "%s/%s", drv.c_str(), f[1]);
+                if (!stage_sig_eq(s_src, stage_stat_sig(pbuf, false))) return false;
+            }
+            snprintf(pbuf, sizeof pbuf, "%s/%s", sys.c_str(), f[1]);
+            if (!stage_sig_eq(s_dst, stage_stat_sig(pbuf, true))) return false;
+        } else {
+            return false;
+        }
+    }
+    if (!got_hdr || !got_end) return false;
+    drv_out = drv;
+    return true;
+}
+static void nvngx_stamp_write(const std::string &sys, const std::string &drv)
+{
+    const char *boot = stage_boot_id();
+    if (!*boot || drv.find_first_of("\t\n\r") != std::string::npos) return;
     std::string mp = std::string(tt_prefix) + "/.titania-nvngx";
+    char hdr[4608];
+    snprintf(hdr, sizeof hdr, "v1\t%s\t%llx\t%s\t%s\t%s\t%s\n", boot, (unsigned long long)nvngx_cfg_hash(),
+             stage_sig_fmt(stage_stat_sig(sys.c_str(), false)).c_str(),
+             stage_sig_fmt(stage_stat_sig(mp.c_str(), false)).c_str(),
+             drv.c_str(),
+             stage_sig_fmt(drv.empty() ? StageStatSig{} : stage_stat_sig(drv.c_str(), false)).c_str());
+    std::string body = hdr;
+    for (const char *name : { "nvngx.dll", "_nvngx.dll", "nvngx_update.exe" }) {
+        StageStatSig ss = drv.empty() ? StageStatSig{} : stage_stat_sig((drv + "/" + name).c_str(), false);
+        StageStatSig ds = stage_stat_sig((sys + "/" + name).c_str(), true);
+        body += std::string("F\t") + name + "\t" + stage_sig_fmt(ss) + "\t" + stage_sig_fmt(ds) + "\n";
+    }
+    body += "END\n";
+    stage_stamp_write_file(std::string(tt_prefix) + "/.titania-nvngx-stamp", body);
+}
+static void nvngx_stage(const std::string &sys, const std::string &drv, bool *copy_fail_out)
+{
+    std::string legacy_rec = std::string(tt_prefix) + "/nvngx-links";
+    std::string mp = std::string(tt_prefix) + "/.titania-nvngx";
+    if (drv.empty() && access(mp.c_str(), F_OK) && access(legacy_rec.c_str(), F_OK)) {
+        struct stat st;
+        bool any = false;
+        for (const char *name : { "nvngx.dll", "_nvngx.dll", "nvngx_update.exe" })
+            if (!lstat((sys + "/" + name).c_str(), &st)) { any = true; break; }
+        if (!any) return;
+    }
+    StageLock lk(tt_prefix);
+    std::string had;
+    if (FILE *f = fopen(legacy_rec.c_str(), "re")) { char l[4200]; while (fgets(l, sizeof l, f)) had += l; fclose(f); }
     int dirfd = open(sys.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) return;
     std::vector<StageRec> recs = read_manifest(mp);
-    bool dirty = false;
+    bool dirty = false, copy_fail = false;
     for (const char *name : { "nvngx.dll", "_nvngx.dll", "nvngx_update.exe" }) {
         std::string want;
         struct stat st;
         if (!drv.empty() && !stat((drv + "/" + name).c_str(), &st) && S_ISREG(st.st_mode)) want = drv + "/" + name;
         stage_reconcile_one(dirfd, sys.c_str(), mp, recs, dirty, name, want.empty() ? NULL : want.c_str(),
-                            false, is_nvngx_legacy_link, &had, NULL, NULL);
+                            false, is_nvngx_legacy_link, &had, NULL, NULL, &copy_fail);
     }
     if (dirty) stage_done(dirfd, mp, recs);
     close(dirfd);
     if (!had.empty()) unlink(legacy_rec.c_str());
+    if (copy_fail_out) *copy_fail_out = copy_fail;
 }
 static void nvngx_init(void)
 {
     if (!tt_prefix) return;
     char sb[PATH_MAX];
-    std::string sys = tt_prefix_path(sb, sizeof sb, NULL, "drive_c/windows/system32"), drv = nvidia_wine_dir();
+    std::string sys = tt_prefix_path(sb, sizeof sb, NULL, "drive_c/windows/system32");
     if (!is_dir(sys)) return;
-    nvngx_stage(sys, drv);
+    const char *nv_env = getenv("TITANIA_NVNGX_DIR");
+    bool bad_nv_env = nv_env && *nv_env && strcmp(nv_env, "0") && nv_env[0] != '/';
+    std::string drv;
+    if (bad_nv_env || !nvngx_stamp_valid(sys, drv)) {
+        drv = nvidia_wine_dir();
+        bool copy_fail = false;
+        nvngx_stage(sys, drv, &copy_fail);
+        if (!copy_fail && !bad_nv_env) nvngx_stamp_write(sys, drv);
+        else unlink((std::string(tt_prefix) + "/.titania-nvngx-stamp").c_str());
+    }
     if (drv.empty()) return;
     TT_TRACE("nvngx: the NVIDIA driver's DLLs from %s\n", drv.c_str());
     char *v = tt_env_get("NVIDIA_WINE_DLL_DIR");   /* NGX's fallback when the registry has no path */
@@ -1004,7 +1329,7 @@ void tt_proton_process_init(void)
         nvngx_init();
         /* nor may what runs in the user's session with the services' environment (services.cpp spawn_service_host): explorer.exe, a
          * task's or a service's program and all that these start. It has no PROTON_* switches */
-        if (!getenv("TITANIA_SERVICES_ENV")) proton_stage_sync();
+        if (!proton_services_env) proton_stage_sync();
     }
     if (env_on("PROTON_HIDE_NVIDIA_GPU") && !force_nv) cfg += "dxgi.hideNvidiaGpu = True;";
     if (env_on("PROTON_HIDE_AMD_GPU")) cfg += "dxgi.hideAmdGpu = True;";

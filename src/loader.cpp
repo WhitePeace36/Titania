@@ -611,14 +611,29 @@ void tt_ldr_rehash_module(tt_module *m)
 }
 
 /* waits until every module list read section that began before the call has ended: a module
- * unlinked before it can be freed after it (include/titania.h; loader lock held) */
+ * unlinked before it can be freed after it (include/titania.h; loader lock held).
+ * After a short pause spin, back off with bounded FUTEX_WAIT_PRIVATE (50->200 us) so preempted
+ * readers get CPU immediately without spinning at 100% under tt_loader_lock (H9P-9). */
 void tt_loader::modlist_synchronize(void)
 {
     unsigned e = __atomic_fetch_add(&tt_modlist_epoch, 1, __ATOMIC_SEQ_CST) & 1u;
+    const int saved_errno = errno;
     for (unsigned s = 0; s < TT_MODLIST_STRIPES; s++) {
-        for (int spins = 0; __atomic_load_n(&tt_modlist_readers[e][s].n, __ATOMIC_SEQ_CST); spins++)
-            if (spins > 100) sched_yield(); else __builtin_ia32_pause();
+        uint32_t v;
+        int spins = 0;
+        long wait_ns = 50000;
+        while ((v = __atomic_load_n(&tt_modlist_readers[e][s].n, __ATOMIC_SEQ_CST)) != 0) {
+            if (spins < 100) {
+                __builtin_ia32_pause();
+                spins++;
+            } else {
+                struct timespec ts = { 0, wait_ns };
+                syscall(SYS_futex, &tt_modlist_readers[e][s].n, FUTEX_WAIT_PRIVATE, v, &ts, NULL, 0);
+                if (wait_ns < 200000) wait_ns *= 2;
+            }
+        }
     }
+    errno = saved_errno;
 }
 
 /* takes a module out of the lists (also a module whose imports could not be resolved: never found
@@ -1551,12 +1566,15 @@ static bool is_non_eat_data_export(const char *lname, const char *name)
 #endif
     return false;
 }
+extern bool tt_loader_dll_tables_try(const char *dll, tt_export_table *const **out_tabs, size_t *out_cnt);
+extern bool tt_loader_own_export_blocked(const char *dll, const char *sym);
+extern const char *tt_loader_find_export_owner(const char *group, const char *skip_dll, const char *sym,
+                                               bool (*is_builtin_only_fn)(const char *), bool (*is_code_fn)(const void *));
 static void scan_table_only(const char *lname, const char *table_dll, dir_scratch &sc, bool (*keep)(const char *))
 {
     const bool crt = !strcmp(lname, "msvcrt");
     bool foreign = strcmp(table_dll, eat_dll_stem(lname)) != 0;
-    for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (!tt_str_is(t->dll, table_dll)) continue;
+    auto scan_one = [&](tt_export_table *t) {
         for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
             const tt_export *e = &t->exports[i];
             /* Keep e->fn == nullptr tombstones (e.g. ucrtbase crt_nls_ucrt) through sorting and
@@ -1568,6 +1586,16 @@ static void scan_table_only(const char *lname, const char *table_dll, dir_scratc
             if (e->fn && !is_code(e->fn) && is_non_eat_data_export(lname, e->name)) continue;
             sc.ex[sc.n++] = e;
         }
+    };
+    tt_export_table *const *tabs = nullptr;
+    size_t ntabs = 0;
+    if (tt_loader_dll_tables_try(table_dll, &tabs, &ntabs)) {
+        for (size_t k = 0; k < ntabs; k++) scan_one(tabs[k]);
+        return;
+    }
+    for (tt_export_table *t = export_tables; t; t = t->next) {
+        if (!tt_str_is(t->dll, table_dll)) continue;
+        scan_one(t);
     }
 }
 /* by name; equal names keep their scan order (the first is the one GetProcAddress takes): sorted by (name, position).
@@ -2418,11 +2446,20 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
     } else if (!strcmp(lname, "icmp")) {
         return join_str(buf, bufsz, "IPHLPAPI.", name);
     } else if (!strcmp(lname, "imagehlp")) {
-        for (tt_export_table *t = export_tables; t; t = t->next) {
-            if (!tt_str_is(t->dll, "imagehlp")) continue;
-            for (size_t i = 0; i < t->count; i++)
-                if (t->exports[i].name && !strcmp(t->exports[i].name, name) && t->exports[i].fn)
-                    return nullptr;
+        tt_export_table *const *tabs = nullptr;
+        size_t ntabs = 0;
+        if (tt_loader_dll_tables_try("imagehlp", &tabs, &ntabs)) {
+            for (size_t k = 0; k < ntabs; k++)
+                for (size_t i = 0; i < tabs[k]->count; i++)
+                    if (tabs[k]->exports[i].name && !strcmp(tabs[k]->exports[i].name, name) && tabs[k]->exports[i].fn)
+                        return nullptr;
+        } else {
+            for (tt_export_table *t = export_tables; t; t = t->next) {
+                if (!tt_str_is(t->dll, "imagehlp")) continue;
+                for (size_t i = 0; i < t->count; i++)
+                    if (t->exports[i].name && !strcmp(t->exports[i].name, name) && t->exports[i].fn)
+                        return nullptr;
+            }
         }
         return join_str(buf, bufsz, "DBGHELP.", name);
     }
@@ -2580,17 +2617,26 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     const char *ord_table = eat_dll_stem(lname);
     const bool is_cc5 = !strcmp(lname, "comctl32");
     size_t cap = 0, syn_cap = 0, syn_bytes = 0, ord_cap = 0, fwd_cap = plan.fwd.hi - plan.fwd.lo;
+    auto count_one = [&](tt_export_table *t) {
+        cap += t->count;
+        for (size_t i = 0; (is_ntdll || is_ucrt) && i < t->count; i++) {
+            const char *nm = t->exports[i].name;
+            if (is_ucrt || ntdll_has_zw_alias(nm)) {   /* (tt_crt_o_fn searches a list: once per name is enough) */
+                syn_cap++;
+                syn_bytes += strlen(nm) + 4;
+            }
+        }
+    };
     auto count_source = [&](const char *table_dll, bool (*)(const char *)) {   /* at most: which names are kept is seen below */
+        tt_export_table *const *tabs = nullptr;
+        size_t ntabs = 0;
+        if (tt_loader_dll_tables_try(table_dll, &tabs, &ntabs)) {
+            for (size_t k = 0; k < ntabs; k++) count_one(tabs[k]);
+            return;
+        }
         for (tt_export_table *t = export_tables; t; t = t->next) {
             if (!tt_str_is(t->dll, table_dll)) continue;
-            cap += t->count;
-            for (size_t i = 0; (is_ntdll || is_ucrt) && i < t->count; i++) {
-                const char *nm = t->exports[i].name;
-                if (is_ucrt || ntdll_has_zw_alias(nm)) {   /* (tt_crt_o_fn searches a list: once per name is enough) */
-                    syn_cap++;
-                    syn_bytes += strlen(nm) + 4;
-                }
-            }
+            count_one(t);
         }
     };
     if (base) {
@@ -2599,10 +2645,20 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     } else {
         visit_nonbase_sources(lname, count_source);
     }
-    for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (!tt_str_is(t->dll, ord_table)) continue;
-        for (size_t i = 0; i < t->count; i++)
-            if (t->exports[i].name && t->exports[i].name[0] == '#') ord_cap++;
+    {
+        tt_export_table *const *tabs = nullptr;
+        size_t ntabs = 0;
+        if (tt_loader_dll_tables_try(ord_table, &tabs, &ntabs)) {
+            for (size_t k = 0; k < ntabs; k++)
+                for (size_t i = 0; i < tabs[k]->count; i++)
+                    if (tabs[k]->exports[i].name && tabs[k]->exports[i].name[0] == '#') ord_cap++;
+        } else {
+            for (tt_export_table *t = export_tables; t; t = t->next) {
+                if (!tt_str_is(t->dll, ord_table)) continue;
+                for (size_t i = 0; i < t->count; i++)
+                    if (t->exports[i].name && t->exports[i].name[0] == '#') ord_cap++;
+            }
+        }
     }
     bool has_ord_fwd = false;
     for_each_ord_forwarder(lname, [&](WORD, const char *) { has_ord_fwd = true; });
@@ -2673,8 +2729,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     }
     /* Collect explicit "#N" exports (code or data) from lname's own table (matching builtin_lookup_scan). */
     size_t no = 0;
-    for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (!tt_str_is(t->dll, ord_table)) continue;
+    auto collect_ords = [&](tt_export_table *t) {
         for (size_t i = 0; i < t->count && no < ord_cap; i++) {
             const tt_export *e = &t->exports[i];
             WORD ord = 0;
@@ -2684,6 +2739,18 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
             bool dup = false;
             for (size_t k = 0; k < no; k++) if (ord_ex[k].ordinal == ord) { dup = true; break; }
             if (!dup) ord_ex[no++] = { ord, -1, e->fn };
+        }
+    };
+    {
+        tt_export_table *const *tabs = nullptr;
+        size_t ntabs = 0;
+        if (tt_loader_dll_tables_try(ord_table, &tabs, &ntabs)) {
+            for (size_t k = 0; k < ntabs; k++) collect_ords(tabs[k]);
+        } else {
+            for (tt_export_table *t = export_tables; t; t = t->next) {
+                if (!tt_str_is(t->dll, ord_table)) continue;
+                collect_ords(t);
+            }
         }
     }
     for (size_t i = 1; i < no; i++) {
@@ -6416,11 +6483,6 @@ static bool wine_dll_allowed(const char *fname)
 }
 static bool search_wine_dll(const char *fname, char *out, size_t outsz)
 {
-    static bool proton_checked;
-    if (!__atomic_load_n(&proton_checked, __ATOMIC_ACQUIRE)) {
-        tt_proton_wine_dirs();
-        __atomic_store_n(&proton_checked, true, __ATOMIC_RELEASE);
-    }
     if (!wine_dll_allowed(fname)) return false;
     const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
     const char *env = getenv("TITANIA_WINE_DLLS");
@@ -6685,12 +6747,14 @@ static const char *prefix_sys_dir(char *out, size_t n)
 {
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
     static std::string cached, for_prefix;
-    struct stat st;
+    static bool valid;
     pthread_mutex_lock(&lk);
-    if (cached.empty() || !tt_prefix || for_prefix != tt_prefix || lstat(cached.c_str(), &st)) {
+    if (!valid || !tt_prefix || for_prefix != tt_prefix) {
         char b[4096];
         cached = tt_prefix_path(b, sizeof b, tt_prefix, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
         for_prefix = tt_prefix ? tt_prefix : "";
+        struct stat st;
+        valid = !cached.empty() && lstat(cached.c_str(), &st) == 0;
     }
     snprintf(out, n, "%s", cached.c_str());
     pthread_mutex_unlock(&lk);
@@ -6840,12 +6904,21 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
     if (!set_dll_dir && take(file_exists_ci(".", fname, out, outsz))) return true;
     /* the standard search order ends with the directories in PATH (programs put their own bin there) */
     if (char *path = tt_env_get("PATH")) {
+        size_t sys_len = strlen(sys);
+        while (sys_len > 1 && sys[sys_len - 1] == '/') sys_len--;
         char *save = NULL;
         for (char *d = strtok_r(path, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
             if (!*d) continue;
             char *u = tt_win_to_unix(d);
-            bool hit = u && take(file_exists_ci(u, fname, out, outsz));   /* C:\windows\system32 is in PATH */
-            free(u);
+            bool hit = false;
+            if (u) {
+                size_t ul = strlen(u);
+                while (ul > 1 && u[ul - 1] == '/') ul--;
+                /* Skip duplicate probe of system32/SysWOW64 already checked right above (H9P-6). */
+                if (!(sys_len && ul == sys_len && !memcmp(u, sys, sys_len)))
+                    hit = take(file_exists_ci(u, fname, out, outsz));
+                free(u);
+            }
             if (hit) { free(path); return true; }
         }
         free(path);
@@ -9299,13 +9372,7 @@ static const char *shlwapi_wrap_target(const char *func, char *out, size_t outsz
  * crt_nls_ucrt suppressing msvcrt's LCID-signature __crt* NLS wrappers). */
 static bool own_export_blocked(const char *dll, const char *sym)
 {
-    if (!dll || !sym) return false;
-    for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (strcmp(t->dll, dll)) continue;
-        for (size_t i = 0; i < t->count; i++)
-            if (!strcmp(t->exports[i].name, sym)) return t->exports[i].fn == nullptr;
-    }
-    return false;
+    return tt_loader_own_export_blocked(dll, sym);
 }
 /* Find the owning builtin DLL name for code export `sym` within `group` (skipping `skip_dll`,
  * win32u, and synthetic table names). Returns nullptr for data exports or hidden/internal names. */
@@ -9313,19 +9380,7 @@ static const char *find_export_owner(const char *group, const char *skip_dll, co
 {
     if (!group || !sym || sym[0] == '#' || hidden_export(sym) || wine_internal_name(sym) || !strncmp(sym, "Titania", 7) || is_per_dll_export(sym))
         return nullptr;
-    const char *fallback = nullptr;
-    for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (!strcmp(t->dll, "win32u") || (skip_dll && !strcmp(t->dll, skip_dll))) continue;
-        for (size_t i = 0; i < t->count; i++) {
-            if (strcmp(t->exports[i].name, sym)) continue;
-            const char *tg = builtin_group(t->dll, false);   /* only for a match: costs more than most tables' names */
-            if (!tg || strcmp(tg, group) || !is_builtin_only(t->dll)) break;
-            if (!t->exports[i].fn || !is_code(t->exports[i].fn)) return nullptr;
-            if (!strcmp(t->dll, group)) return t->dll;
-            if (!fallback) fallback = t->dll;
-        }
-    }
-    return fallback;
+    return tt_loader_find_export_owner(group, skip_dll, sym, is_builtin_only, is_code);
 }
 extern "C" void *tt_crtdll_data_lookup(const char *func);
 /* program: GetProcAddress asks, so a builtin has what its export directory holds, as on Windows; imports and forwarders

@@ -1245,7 +1245,8 @@ int tt_explorer_main(void)
         struct stat a, l;
         std::string lk = std::string(tt_prefix) + "/services/explorer.lock";
         if (!fstat(3, &a) && !stat(lk.c_str(), &l) && a.st_dev == l.st_dev && a.st_ino == l.st_ino) {
-            unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
+            { extern void tt_unix_env_unset(const char *name); tt_unix_env_unset("TITANIA_SERVICE_LOCKFD"); }
+            tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
             fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
             extern bool tt_services_session_alive(void);   /* services.cpp */
             extern void tt_kuser_stop(void); tt_kuser_stop();   /* kuser.cpp: no program here, no clock to keep */

@@ -1955,7 +1955,8 @@ int tt_svchost_main(void)
 {
     int start_lock = -1;
     if (const char *v = getenv("TITANIA_SERVICE_LOCKFD")) { start_lock = atoi(v); if (start_lock < 3 || fcntl(start_lock, F_SETFD, FD_CLOEXEC)) start_lock = -1; }
-    unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
+    extern void tt_unix_env_unset(const char *name);
+    tt_unix_env_unset("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
     std::string svc;
     for (int i = 1; i + 1 < tt_argc; i++) if (!strcasecmp(tt_argv[i], "-s")) svc = tt_argv[i + 1];
     /* a shared host of the standard services, one per svchost group (services.cpp shared_host_pid): its start lock is
@@ -1974,7 +1975,7 @@ int tt_svchost_main(void)
         /* asked by the program that started it (tt_boot_services_due), which may have ended by now. Bug: it left them to a
          * later program, or to none. A host that a service started looks for a program itself */
         bool asked = getenv("TITANIA_BOOT_SERVICES");
-        unsetenv("TITANIA_BOOT_SERVICES"); tt_env_set("TITANIA_BOOT_SERVICES", nullptr);
+        tt_unix_env_unset("TITANIA_BOOT_SERVICES"); tt_env_set("TITANIA_BOOT_SERVICES", nullptr);
         if (tt_sched_test_hook("test-late-host")) sleep(1);
         const unsigned look = tt_session_look_ms();
         for (int idle = 0, up = 0;; up++) {
@@ -2030,7 +2031,7 @@ int tt_svchost_light_main(void)
 {
     const char *raw = getenv("TITANIA_SVCHOST_LIGHT");
     std::string spec = raw ? raw : "";
-    unsetenv("TITANIA_SVCHOST_LIGHT");
+    { extern void tt_unix_env_unset(const char *name); tt_unix_env_unset("TITANIA_SVCHOST_LIGHT"); }
     const char *pfx = getenv("TITANIA_PREFIX");
     if (spec.empty() || !pfx || !*pfx) return 1;
     struct stat st3 = {}, st4 = {};

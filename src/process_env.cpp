@@ -2672,7 +2672,7 @@ static void service_marker(void)
     if (!tt_service_name) free(v);
     else tt_session0_enter();
     tt_env_set("TITANIA_SERVICE", nullptr);
-    unsetenv("TITANIA_SERVICE");
+    { extern void tt_unix_env_unset(const char *name); tt_unix_env_unset("TITANIA_SERVICE"); }
 }
 /* The variables the system itself sets, for a program of this bitness: for the first process (below) and CreateEnvironmentBlock,
  * whose caller may have been started without them. PROCESSOR_IDENTIFIER, PROCESSOR_LEVEL, PROCESSOR_REVISION: Windows' system
@@ -2884,7 +2884,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
         split_command_line(tt_cmdline_a);
         tt_cmdline_w = start_need(tt_u2w(tt_cmdline_a, -1));
         tt_env_set("TITANIA_RAW_ARGS", NULL);   /* not for child processes */
-        unsetenv("TITANIA_RAW_ARGS");
+        { extern void tt_unix_env_unset(const char *name); tt_unix_env_unset("TITANIA_RAW_ARGS"); }
         return;
     }
     tt_argc = argc;

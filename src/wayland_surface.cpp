@@ -1659,8 +1659,15 @@ void tt_wl_take_startup_token(void)
 {
     const char *t = getenv("XDG_ACTIVATION_TOKEN");
     size_t n = t ? strlen(t) : 0;
-    if (n && n < TT_WL_TOKEN_MAX) { startup_token = strdup(t); startup_expire_ns = 0; }   /* (before any other thread) */
-    unsetenv("XDG_ACTIVATION_TOKEN");
+    if (n && n < TT_WL_TOKEN_MAX) {
+        pthread_mutex_lock(&startup_lock);
+        free(startup_token);
+        startup_token = strdup(t);
+        startup_expire_ns = 0;
+        pthread_mutex_unlock(&startup_lock);
+    }
+    extern void tt_unix_env_unset(const char *name);
+    tt_unix_env_unset("XDG_ACTIVATION_TOKEN");
 }
 void tt_wl_set_activation_token(const char *token)
 {

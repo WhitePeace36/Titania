@@ -3892,7 +3892,7 @@ static int vm_away_test(void)
 static void vm_away_sleep(int ms) { timespec ts = { 0, ms * 1000000 }; nanosleep(&ts, NULL); }
 /* How many moves were begun (mem_lock) and how many are finished. i386: the pages take address space twice for a while;
  * vm_away_moving tracks off-lock take_mapped() calls between mremap() and vm_away_begun++. */
-static uint32_t vm_away_begun, vm_away_done, vm_away_moving;
+static uint32_t vm_away_begun, vm_away_done, vm_away_moving, vm_away_waiters;
 uint32_t tt_vm_away_seen(void) { return sizeof(void *) == 8 ? 0 : __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE); }
 bool tt_heap_give_room(bool taken);   /* kernel32_heap.cpp */
 /* An allocation found no room, and tt_vm_away_seen was called before it looked: true when a move ended since then (those that are
@@ -3903,14 +3903,18 @@ static bool vm_away_wait(uint32_t seen, bool taken)   /* taken: the address the 
     if (sizeof(void *) == 8) return false;
     const int e = errno;
     auto now = [](const uint32_t *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); };
-    for (uint32_t mv; (mv = now(&vm_away_moving)) != 0; )
+    /* SEQ_CST Dekker with vm_away::take_mapped and vm_away::drop so zero-waiter frees skip FUTEX_WAKE (H9P-7). */
+    __atomic_fetch_add(&vm_away_waiters, 1, __ATOMIC_SEQ_CST);
+    for (uint32_t mv; (mv = __atomic_load_n(&vm_away_moving, __ATOMIC_SEQ_CST)) != 0; )
         syscall(SYS_futex, &vm_away_moving, FUTEX_WAIT_PRIVATE, mv, NULL, NULL, 0);
     if (vm_away_test() & 4) while (now(&vm_away_done) != now(&vm_away_begun)) vm_away_sleep(1);
     mem_lock_enter();   /* (who looked without it may have met pages that were moved but not counted yet) */
     const uint32_t begun = now(&vm_away_begun);
     mem_lock_leave(false);
     uint32_t done;
-    while ((int32_t)(begun - (done = now(&vm_away_done))) > 0) syscall(SYS_futex, &vm_away_done, FUTEX_WAIT_PRIVATE, done, NULL, NULL, 0);
+    while ((int32_t)(begun - (done = __atomic_load_n(&vm_away_done, __ATOMIC_SEQ_CST))) > 0)
+        syscall(SYS_futex, &vm_away_done, FUTEX_WAIT_PRIVATE, done, NULL, NULL, 0);
+    __atomic_fetch_sub(&vm_away_waiters, 1, __ATOMIC_RELEASE);
     const bool room = done != seen || tt_heap_give_room(taken);
     errno = e;
     return room;
@@ -3998,7 +4002,8 @@ struct vm_away {
             if (vm_away_test() & 4) vm_away_sleep(100);
             __atomic_fetch_add(&vm_away_begun, 1, __ATOMIC_RELEASE);
         }
-        if (sizeof(void *) == 4 && __atomic_sub_fetch(&vm_away_moving, 1, __ATOMIC_ACQ_REL) == 0)
+        if (sizeof(void *) == 4 && __atomic_sub_fetch(&vm_away_moving, 1, __ATOMIC_SEQ_CST) == 0 &&
+            __atomic_load_n(&vm_away_waiters, __ATOMIC_SEQ_CST) != 0)
             syscall(SYS_futex, &vm_away_moving, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
     }
 private:
@@ -4041,8 +4046,9 @@ private:
             munmap(part[i].at, part[i].size);
             tt_vm_unhide_range(part[i].at, part[i].size);
         }
-        __atomic_fetch_add(&vm_away_done, 1, __ATOMIC_RELEASE);
-        if (sizeof(void *) == 4) syscall(SYS_futex, &vm_away_done, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+        __atomic_fetch_add(&vm_away_done, 1, __ATOMIC_SEQ_CST);
+        if (sizeof(void *) == 4 && __atomic_load_n(&vm_away_waiters, __ATOMIC_SEQ_CST) != 0)
+            syscall(SYS_futex, &vm_away_done, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
         tt_nosuspend_leave();
     }
 };

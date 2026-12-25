@@ -12560,3 +12560,18 @@ src/msi_api.cpp                      ^test_h9_w3d_crypt_msi_1440\b
 src/crypto.cpp                       ^test_h9_w3d_crypt_msi_1440\b
 src/msi_package.cpp                  ^test_h9_w3d_crypt_msi_1440\b
 tests/test_h9_w3d_crypt_msi_1440.c   ^test_h9_w3d_crypt_msi_1440\b
+
+# test_h9_w1c_startup_loader_1440: Hunt-9 Wave 1C (H9P-1/2/6/7/9, H9H-2)
+src/proton.cpp                              ^test_h9_w1c_startup_loader_1440\b
+src/loader_builtin.cpp                      ^test_h9_w1c_startup_loader_1440\b
+src/loader.cpp                              ^test_h9_w1c_startup_loader_1440\b
+src/kernel32_vm.cpp                         ^test_h9_w1c_startup_loader_1440\b
+src/proton_ntdll.cpp                        ^test_h9_w1c_startup_loader_1440\b
+src/spawn.cpp                               ^test_h9_w1c_startup_loader_1440\b
+src/process_env.cpp                         ^test_h9_w1c_startup_loader_1440\b
+src/wayland_surface.cpp                     ^test_h9_w1c_startup_loader_1440\b
+src/anticheat.cpp                           ^test_h9_w1c_startup_loader_1440\b
+src/explorer.cpp                            ^test_h9_w1c_startup_loader_1440\b
+src/services.cpp                            ^test_h9_w1c_startup_loader_1440\b
+src/taskschd_engine.cpp                     ^test_h9_w1c_startup_loader_1440\b
+tests/test_h9_w1c_startup_loader_1440.c     ^test_h9_w1c_startup_loader_1440\b

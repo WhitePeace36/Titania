@@ -1256,7 +1256,7 @@ void tt_spawn_child_init(void)
         if (tl > 0 && !strncmp(tgt, "/memfd:titania-spawn ", 21) && !fstat(fd, &st)) { ino = (unsigned long long)st.st_ino; ino_s = fd_s; }
         else tt_log("TITANIA_SPAWN_FD=%s names no CreateProcess page (no inode): ignored, the program starts on its own\n", fd_s);
     }
-    unsetenv("TITANIA_SPAWN_FD");   /* not for our own children */
+    { extern void tt_unix_env_unset(const char *name); tt_unix_env_unset("TITANIA_SPAWN_FD"); }   /* not for our own children */
     /* "<fd>:<inode of the page>": only the page CreateProcess made for this process. A program that starts a
      * process itself with the environment it was started with (the EOS anti-cheat bootstrapper: fork + execve
      * with /proc/self/environ, which unsetenv does not change) passes the variable on; whatever is at that

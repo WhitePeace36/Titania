@@ -258,44 +258,79 @@ static WINAPI NTSTATUS tt___wine_get_unix_env(const char *name, char *val, unsig
     memcpy(val, out.c_str(), n);
     return ST_SUCCESS;
 }
-/* A new name, without setenv: adding one reallocates environ, and glibc before 2.40 frees the old array while other
- * threads (Mesa, DXVK, libc) may be in getenv on it. The new array replaces it and the old one stays allocated, as
- * glibc 2.40 does. Replacing a value (setenv) and unsetenv change the array in place. */
-static bool env_add(const char *name, const char *val)
+/* Copy-on-write environ updates under tt_unix_env_lock: never mutate or free a previously published
+ * environ[] array in place so concurrent unlocked getenv() readers (Mesa, DXVK, libc, hbroker) never
+ * observe torn shifts, skipped entries, or UAF on any glibc version (H9H-2). */
+static bool env_set_locked(const char *name, const char *val)
 {
     size_t n = 0, nl = strlen(name), vl = strlen(val);
-    while (environ && environ[n]) n++;
-    char **nv = (char **)malloc((n + 2) * sizeof *nv), *kv = (char *)malloc(nl + vl + 2);
-    if (!nv || !kv) { free(nv); free(kv); return false; }
+    char **cur = environ;
+    while (cur && cur[n]) n++;
+    char *kv = (char *)malloc(nl + vl + 2);
+    if (!kv) return false;
     memcpy(kv, name, nl); kv[nl] = '='; memcpy(kv + nl + 1, val, vl + 1);
-    if (n) memcpy(nv, environ, n * sizeof *nv);
-    nv[n] = kv; nv[n + 1] = nullptr;
+    size_t kept = 0;
+    for (size_t i = 0; i < n; i++)
+        if (strncmp(cur[i], name, nl) || cur[i][nl] != '=') kept++;
+    char **nv = (char **)malloc((kept + 2) * sizeof *nv);
+    if (!nv) { free(kv); return false; }
+    size_t w = 0;
+    bool placed = false;
+    for (size_t i = 0; i < n; i++) {
+        if (!strncmp(cur[i], name, nl) && cur[i][nl] == '=') {
+            if (!placed) { nv[w++] = kv; placed = true; }
+        } else {
+            nv[w++] = cur[i];
+        }
+    }
+    if (!placed) nv[w++] = kv;
+    nv[w] = nullptr;
     __atomic_store_n(&environ, nv, __ATOMIC_RELEASE);
     return true;
 }
-/* Thread-safe host environment setter shared with anticheat.cpp (uses env_add for new names so glibc < 2.40
- * never frees an old environ array while another thread is in getenv). */
+static void env_unset_locked(const char *name)
+{
+    size_t nl = strlen(name);
+    char **cur = environ;
+    if (!cur) return;
+    size_t n = 0, found = 0;
+    while (cur[n]) {
+        if (!strncmp(cur[n], name, nl) && cur[n][nl] == '=') found++;
+        n++;
+    }
+    if (!found) return;
+    char **nv = (char **)malloc((n - found + 1) * sizeof *nv);
+    if (!nv) return;
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++)
+        if (strncmp(cur[i], name, nl) || cur[i][nl] != '=') nv[w++] = cur[i];
+    nv[w] = nullptr;
+    __atomic_store_n(&environ, nv, __ATOMIC_RELEASE);
+}
+/* Thread-safe host environment unsetter shared across post-start callers (H9H-2). */
+void tt_unix_env_unset(const char *name)
+{
+    if (!name || !*name || strchr(name, '=')) return;
+    tt::ScopedLock l(tt_unix_env_lock);
+    env_unset_locked(name);
+}
+/* Thread-safe host environment setter shared with anticheat.cpp. */
 void tt_unix_env_set(const char *name, const char *val)
 {
     if (!name || !*name || !val) return;
     tt::ScopedLock l(tt_unix_env_lock);
     const char *cur = getenv(name);
     if (cur && !strcmp(cur, val)) return;
-    if (cur) setenv(name, val, 1);
-    else env_add(name, val);
+    env_set_locked(name, val);
 }
-/* Set name=val (and optional marker=marker_val) only when name is unset, serialized on tt_unix_env_lock
- * using env_add() so post-start callers never race __wine_set_unix_env or free environ on glibc < 2.40. */
+/* Set name=val (and optional marker=marker_val) only when name is unset, serialized on tt_unix_env_lock. */
 bool tt_unix_env_set_default(const char *name, const char *val, const char *marker, const char *marker_val)
 {
     if (!name || !*name || !val) return false;
     tt::ScopedLock l(tt_unix_env_lock);
     if (getenv(name)) return false;
-    if (!env_add(name, val)) return false;
-    if (marker && *marker && marker_val) {
-        if (getenv(marker)) setenv(marker, marker_val, 1);
-        else env_add(marker, marker_val);
-    }
+    if (!env_set_locked(name, val)) return false;
+    if (marker && *marker && marker_val) env_set_locked(marker, marker_val);
     return true;
 }
 static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
@@ -316,8 +351,8 @@ static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
         sval.assign(val, vlen);
     }
     tt::ScopedLock l(tt_unix_env_lock);
-    if (!val) unsetenv(key.c_str());
-    else if (getenv(key.c_str()) ? setenv(key.c_str(), sval.c_str(), 1) : !env_add(key.c_str(), sval.c_str())) return ST_NO_MEMORY;
+    if (!val) env_unset_locked(key.c_str());
+    else if (!env_set_locked(key.c_str(), sval.c_str())) return ST_NO_MEMORY;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *attr, char *name, ULONG *size, UINT disposition)
