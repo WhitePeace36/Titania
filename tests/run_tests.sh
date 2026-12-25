@@ -6298,6 +6298,7 @@ if b"\xed\xa0\xbd" in out or b"\xed\xb0\x80" in out or b"\xed\xba\x80" in out:
 print("TEST_H8_W3C_HID_CP_CON_1440 PTY OK")
 '
 run "test_h8_w4c_ldr_ntdll_fs_1440 (H8U-3, H8S-4, H8S-9, H8V-3, H8U-12: LdrFindResourceEx/LdrEnumResources datafile+#N, NtLoadKeyEx/NtUnloadKeyEx app-hive+Event, NtRestoreKey err, PathMakeUniqueName >260, NtFlushVirtualMemory IOSB pad)" "TEST_H8_W4C_LDR_NTDLL_FS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_h8_w4c_ldr_ntdll_fs_1440.exe
+run "test_h8_w4d_audiokeep_1440 (H8-C-4-SIB-AUDIOKEEP: AudioStandIn::open_again uses tt_thread_create_native and does not block on tt_loader_lock)" "TEST_H8_W4D_AUDIOKEEP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=512 ../titania test_h8_w4d_audiokeep_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

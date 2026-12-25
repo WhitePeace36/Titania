@@ -553,6 +553,7 @@ static void test_proxy_forwarding(HMODULE cb, HMODULE rpc)
     typedef HRESULT (WINAPI *ndr_ole_gco_t)(const GUID *, const GUID *, void **,
                                             const TestProxyFileInfo **, const GUID *, TestPSFactoryBuf *);
     ndr_ole_gco_t pNdrOleGCO = (ndr_ole_gco_t)GetProcAddress(cb, "NdrOleDllGetClassObject");
+    CHECK(pNdrOleGCO != NULL, "NdrOleDllGetClassObject resolved");
     if (!pNdrOleGCO) return;
 
     DWORD reg_cookie = 0;

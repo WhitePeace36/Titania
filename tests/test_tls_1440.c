@@ -90,7 +90,8 @@ static void revoke(char **v)
     for (int i = 0; i < SERVERS; i++) port[i] = atoi(v[2 + i]);
     HANDLE f = CreateFileA(v[0], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     HCERTSTORE root = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Root");
-    CHECK(ReadFile(f, der, sizeof der, &n, NULL) && root && CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, der, n, CERT_STORE_ADD_ALWAYS, NULL), "CA: %lu", GetLastError());
+    PCCERT_CONTEXT added = NULL;
+    CHECK(ReadFile(f, der, sizeof der, &n, NULL) && root && CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, der, n, CERT_STORE_ADD_ALWAYS, &added), "CA: %lu", GetLastError());
     CloseHandle(f);
     for (int tls13 = 0; tls13 < 2; tls13++) {
         /* nobody asked for the check: every server is fine. The sessions of these connections stay behind, a check does not go on with them */
@@ -102,7 +103,8 @@ static void revoke(char **v)
             CHECK((DWORD)st == t[i].st, "TLS 1.%d, server %d, flags %#lx: %#lx, not %#lx", 2 + tls13, t[i].server, t[i].flags, U(st), t[i].st);
         }
     }
-    CertCloseStore(root, 0);
+    if (added) CHECK(CertDeleteCertificateFromStore(added), "remove CA: %lu", GetLastError());
+    if (root) CertCloseStore(root, 0);
 }
 
 /* ---- connections in memory ---- */
@@ -218,8 +220,17 @@ static void lock(void)
     CRYPT_KEY_PROV_INFO info;
     HCRYPTPROV key = new_key(L"t1440.leaf", &info);
     HCERTSTORE root = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"Root");
-    CHECK(ca && key && root && CertAddCertificateContextToStore(root, ca, CERT_STORE_ADD_ALWAYS, NULL), "CA: %#lx", GetLastError());
-    if (fails) return;
+    PCCERT_CONTEXT added = NULL;
+    CHECK(ca && key && root && CertAddCertificateContextToStore(root, ca, CERT_STORE_ADD_ALWAYS, &added), "CA: %#lx", GetLastError());
+    if (fails) {
+        if (added) CertDeleteCertificateFromStore(added);
+        if (root) CertCloseStore(root, 0);
+        if (ca) CertFreeCertificateContext(ca);
+        if (key) CryptReleaseContext(key, 0);
+        if (ca_key) CryptReleaseContext(ca_key, 0);
+        closesocket(g_listen);
+        return;
+    }
     /* the server's certificate names a list on that port */
     WCHAR url[64];
     BYTE name[128], cdp[256], san[128], pub[1024], der[2048], null_params[] = { 5, 0 }, serial[] = { 2 };
@@ -249,7 +260,14 @@ static void lock(void)
     CHECK(asked && g_query == SEC_E_INVALID_HANDLE, "a call on the context waits for the download (%ld, %#lx)", asked, U(g_query));
     closesocket(g_listen);
     WaitForSingleObject(th, 5000);
+    CloseHandle(th);
     drop(&t);
+    if (leaf) CertFreeCertificateContext(leaf);
+    if (added) CHECK(CertDeleteCertificateFromStore(added), "remove CA: %lu", GetLastError());
+    if (root) CertCloseStore(root, 0);
+    if (ca) CertFreeCertificateContext(ca);
+    if (key) CryptReleaseContext(key, 0);
+    if (ca_key) CryptReleaseContext(ca_key, 0);
 }
 
 /* ---- pointers ---- */

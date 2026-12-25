@@ -462,11 +462,14 @@ static void test_d2d1_shared_dxgi_surface1(void)
 static void test_vulkan_nonexportable_win32_handles(void)
 {
     HMODULE hvk = LoadLibraryA("vulkan-1.dll");
+    CHECK(hvk != NULL, "LoadLibraryA(vulkan-1.dll) gle=%lu", (unsigned long)GetLastError());
     if (!hvk) return;
     PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(hvk, "vkGetInstanceProcAddr");
+    CHECK(gipa != NULL, "GetProcAddress(vkGetInstanceProcAddr) gle=%lu", (unsigned long)GetLastError());
     if (!gipa) { FreeLibrary(hvk); return; }
 
     PFN_vkCreateInstance p_ci = (PFN_vkCreateInstance)(void *)gipa(VK_NULL_HANDLE, "vkCreateInstance");
+    CHECK(p_ci != NULL, "vkGetInstanceProcAddr(vkCreateInstance)");
     if (!p_ci) { FreeLibrary(hvk); return; }
 
     VkApplicationInfo ai;
@@ -881,11 +884,14 @@ typedef HRESULT (WINAPI *pfn_D3D10CreateEffectPoolFromMemory)(void *, SIZE_T, UI
 static void test_d3d10_effect_args(void)
 {
     HMODULE h = LoadLibraryA("d3d10.dll");
+    CHECK(h != NULL, "LoadLibraryA(d3d10.dll) gle=%lu", (unsigned long)GetLastError());
     if (!h) return;
     pfn_D3D10CreateEffectFromMemory fn_fx =
         (pfn_D3D10CreateEffectFromMemory)(void *)GetProcAddress(h, "D3D10CreateEffectFromMemory");
     pfn_D3D10CreateEffectPoolFromMemory fn_pool =
         (pfn_D3D10CreateEffectPoolFromMemory)(void *)GetProcAddress(h, "D3D10CreateEffectPoolFromMemory");
+    CHECK(fn_fx != NULL, "GetProcAddress(D3D10CreateEffectFromMemory)");
+    CHECK(fn_pool != NULL, "GetProcAddress(D3D10CreateEffectPoolFromMemory)");
     if (fn_fx) {
         void *out = (void *)(uintptr_t)0xdeadbeef;
         char dummy[16] = { 0 };

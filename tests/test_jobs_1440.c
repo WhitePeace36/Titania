@@ -320,6 +320,22 @@ static UINT o_msi(void)
     DeleteFileA(f);
     return r;
 }
+static void o_cleanup(void)
+{
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    if (scm) {
+        SC_HANDLE h = OpenServiceA(scm, o_svc, DELETE | SERVICE_STOP);
+        if (h) {
+            SERVICE_STATUS ss;
+            ControlService(h, SERVICE_CONTROL_STOP, &ss);
+            DeleteService(h);
+            CloseServiceHandle(h);
+        }
+        CloseServiceHandle(scm);
+    }
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\{7A1B1440-15CA-4D3E-0102-030405060708}\\LocalServer32");
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\{7A1B1440-15CA-4D3E-0102-030405060708}");
+}
 /* a member of a job: of its creator's, or (own) of one it made itself; it starts the programs from first to before end */
 static int starter(HANDLE ready, int own, int first, int end)
 {
@@ -336,13 +352,18 @@ static int starter(HANDLE ready, int own, int first, int end)
         SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS);
         snprintf(cmd, sizeof cmd, "\"%s\" outsider 0", self);
         SC_HANDLE h = CreateServiceA(scm, o_svc, o_svc, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
-        if (!StartServiceA(h, 0, NULL)) return 33;
+        BOOL started = h && StartServiceA(h, 0, NULL);
+        if (h) CloseServiceHandle(h);
+        if (scm) CloseServiceHandle(scm);
+        if (!started) return 33;
     }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (!first) {   /* it never registers its class: the client gives up soon (TT_TEST_COM_LAUNCH_MS), the server runs on */
         snprintf(cmd, sizeof cmd, "\"%s\" outsider 1", self);
-        if (RegCreateKeyA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\{7A1B1440-15CA-4D3E-0102-030405060708}\\LocalServer32", &k) ||
-            RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)cmd, (DWORD)strlen(cmd) + 1)) return 34;
+        if (RegCreateKeyA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\{7A1B1440-15CA-4D3E-0102-030405060708}\\LocalServer32", &k)) return 34;
+        LONG sr = RegSetValueExA(k, NULL, 0, REG_SZ, (BYTE *)cmd, (DWORD)strlen(cmd) + 1);
+        RegCloseKey(k);
+        if (sr) return 34;
         if (CoCreateInstance(&id, NULL, CLSCTX_LOCAL_SERVER, &IID_IUnknown, &u) == S_OK) return 35;
     }
     snprintf(cmd, sizeof cmd, "\"%s\" outsider 2", self);
@@ -363,6 +384,7 @@ static int starter(HANDLE ready, int own, int first, int end)
 static void others(int own, int first, int end)
 {
     const char *tn = own ? "a job of its own" : "the job of its creator";
+    if (!first) o_cleanup();
     HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, o_map), ready = event(), th, job = NULL, p[O_ALL];
     DWORD *pid = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     memset(pid, 0, O_ALL * sizeof *pid);   /* (the first part's programs may still have it open) */
@@ -375,7 +397,14 @@ static void others(int own, int first, int end)
     }
     ResumeThread(th);
     HANDLE w[2] = { ready, s };
-    if (WaitForMultipleObjects(2, w, FALSE, 8000) != 0) { CHECK(0, "%s: the starter said %lu", tn, ended(s)); return; }
+    if (WaitForMultipleObjects(2, w, FALSE, 8000) != 0) {
+        CHECK(0, "%s: the starter said %lu", tn, ended(s));
+        TerminateProcess(s, 0);
+        if (job) CloseHandle(job);
+        CloseHandle(th); UnmapViewOfFile(pid); CloseHandle(m); CloseHandle(s); CloseHandle(ready);
+        if (!first) o_cleanup();
+        return;
+    }
     for (int i = first; i < end; i++) {
         BOOL in = 2;
         p[i] = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid[i]);
@@ -388,9 +417,12 @@ static void others(int own, int first, int end)
             DWORD c = STILL_ACTIVE;
             CHECK(WaitForSingleObject(p[i], 2000) == 0 && GetExitCodeProcess(p[i], &c) && c == 0, "%s: %s was not ended with exit code 0: %lx", tn, o_name[i], c);
         } else CHECK(WaitForSingleObject(p[i], 150) == WAIT_TIMEOUT, "%s: %s was ended", tn, o_name[i]);
-        TerminateProcess(p[i], 0); CloseHandle(p[i]);
+        TerminateProcess(p[i], 0);
+        if (!i) WaitForSingleObject(p[i], 2000);
+        CloseHandle(p[i]);
     }
-    UnmapViewOfFile(pid); CloseHandle(m); CloseHandle(s); CloseHandle(ready);
+    CloseHandle(th); UnmapViewOfFile(pid); CloseHandle(m); CloseHandle(s); CloseHandle(ready);
+    if (!first) o_cleanup();
 }
 
 /* ---- creating, joining, finished ---- */

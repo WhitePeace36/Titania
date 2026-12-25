@@ -2729,8 +2729,10 @@ static void test_mfplay_media(void)
 {
     typedef HRESULT (WINAPI *mfp_create_t)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS, IMFPMediaPlayerCallback *, HWND, IMFPMediaPlayer **);
     HMODULE hmfp = LoadLibraryA("mfplay.dll");
+    CHECK(hmfp != NULL);
     if (!hmfp) return;
     mfp_create_t pCreate = (mfp_create_t)(void *)GetProcAddress(hmfp, "MFPCreateMediaPlayer");
+    CHECK(pCreate != NULL);
     if (!pCreate) { FreeLibrary(hmfp); return; }
 
     static MfpCb cb;

@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <new>
 
+extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: skips DLL_THREAD_ATTACH/DETACH */
+
 namespace tt {
 
 constexpr HRESULT AUDIO_DEVICE_LOST = (HRESULT)0x88890004;   /* AUDCLNT_E_DEVICE_INVALIDATED */
@@ -130,8 +132,8 @@ public:
         if (o) {
             o->spec = s;
             if (s.dev) s.dev->AddRef();
-            DWORD tid, err;
-            if (HANDLE t = tt_thread_create_internal(0, open_again, o, 0, &tid, &err)) {
+            DWORD err;
+            if (HANDLE t = tt_thread_create_native((void *)open_again, o, &err)) {
                 tt_handle_close(t);
                 a->opener_ = o;
                 return a;

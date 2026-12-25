@@ -476,6 +476,7 @@ static void test_oleacc(void)
 static void test_vulkan_alloc_zero_on_fail(void)
 {
     HMODULE mod = LoadLibraryA("vulkan-1.dll");
+    CHECK(mod != NULL, "LoadLibraryA(vulkan-1.dll) gle=%lu", (unsigned long)GetLastError());
     if (!mod) return;
 
     typedef struct { uint32_t sType; const void *pNext; uint32_t flags; const void *pApp; uint32_t lCnt; const char *const *lNam; uint32_t eCnt; const char *const *eNam; } VkInstCI;
@@ -499,7 +500,8 @@ static void test_vulkan_alloc_zero_on_fail(void)
     dd_fn pDd = (dd_fn)(void *)GetProcAddress(mod, "vkDestroyDevice");
     am_fn pAm = (am_fn)(void *)GetProcAddress(mod, "vkAllocateMemory");
     fm_fn pFm = (fm_fn)(void *)GetProcAddress(mod, "vkFreeMemory");
-    if (!pCi || !pDi || !pEpd || !pCd || !pDd || !pAm || !pFm) return;
+    CHECK(pCi && pDi && pEpd && pCd && pDd && pAm && pFm, "vulkan-1.dll core exports");
+    if (!pCi || !pDi || !pEpd || !pCd || !pDd || !pAm || !pFm) { FreeLibrary(mod); return; }
 
     VkInstCI ici = { 1 /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO */, NULL, 0, NULL, 0, NULL, 0, NULL };
     void *inst = NULL;

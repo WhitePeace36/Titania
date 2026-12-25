@@ -199,8 +199,8 @@ int main(int argc, char **argv)
     ReadFile(f, ca, sizeof ca, &n, NULL);
     CloseHandle(f);
     HCERTSTORE root = CertOpenSystemStoreW(0, L"Root");
-    CHECK(n && CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, ca, n, CERT_STORE_ADD_REPLACE_EXISTING, NULL), "the CA: %lu bytes, %#lx", n, GetLastError());
-    CertCloseStore(root, 0);
+    PCCERT_CONTEXT added = NULL;
+    CHECK(n && root && CertAddEncodedCertificateToStore(root, X509_ASN_ENCODING, ca, n, CERT_STORE_ADD_REPLACE_EXISTING, &added), "the CA: %lu bytes, %#lx", n, GetLastError());
     plain = atoi(argv[2]);
     for (int i = 0; i < SERVERS; i++) port[i] = atoi(argv[3 + i]);
     CoInitialize(NULL);
@@ -208,6 +208,8 @@ int main(int argc, char **argv)
     winhttprequest();
     channels();
     kept();
+    if (added) CHECK(CertDeleteCertificateFromStore(added), "remove CA: %lu", GetLastError());
+    if (root) CertCloseStore(root, 0);
     if (!fails) printf("TEST_TLS_REVOCATION_1440 OK\n");
     fflush(stdout);
     return fails != 0;
