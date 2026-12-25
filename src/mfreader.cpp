@@ -387,8 +387,9 @@ public:
             attrs_ = attrs;
             { tt::AppCall app; attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_); }
             if (callback_ && !tt_probe_com_iface(callback_, 6, true)) {
-                tt::com_release_safe(callback_);
+                IMFSourceReaderCallback_ *bad = callback_;
                 callback_ = nullptr;
+                tt::com_release_safe(bad);
             }
             if (callback_) {
                 HRESULT qhr;
@@ -396,8 +397,9 @@ public:
                 if (qhr < 0)
                     callback2_ = nullptr;
                 else if (callback2_ && !tt_probe_com_iface(callback2_, 8, true)) {
-                    tt::com_release_safe(callback2_);
+                    tt_mf_ifaces::IMFSourceReaderCallback2_ *bad = callback2_;
                     callback2_ = nullptr;
+                    tt::com_release_safe(bad);
                 }
             }
         }
@@ -836,7 +838,11 @@ public:
         IMFTransform_ *mft = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = transform->QueryInterface(IID_IMFTransform, (void **)&mft); }
-        if (hr < 0 || !mft) {
+        tt::CallRefs mft_refs;
+        if (hr >= 0 && mft) {
+            mft_refs.hold(mft, [](void *p) { tt::com_release_safe((IMFTransform_ *)p); });
+        } else {
+            mft = nullptr;
             IMFActivate_ *act = nullptr;
             HRESULT ahr;
             { tt::AppCall app; ahr = transform->QueryInterface(IID_IMFActivate, (void **)&act); }
@@ -845,14 +851,13 @@ public:
                 act_refs.hold(act, [](void *p) { tt::com_release_safe((IMFActivate_ *)p); });
                 if (!tt_probe_com_iface(act, 34, true)) return E_INVALIDARG;
                 { tt::AppCall app; hr = act->ActivateObject(IID_IMFTransform, (void **)&mft); }
+                if (hr >= 0 && mft) mft_refs.hold(mft, [](void *p) { tt::com_release_safe((IMFTransform_ *)p); });
             }
         }
         if (hr < 0 || !mft) return hr < 0 ? hr : E_NOINTERFACE;
-        if (!tt_probe_com_iface(mft, 26, true)) {
-            tt::com_release_safe(mft);
-            return E_INVALIDARG;
-        }
+        if (!tt_probe_com_iface(mft, 26, true)) return E_INVALIDARG;
         auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
+        mft_refs.give(mft);
         tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1346,8 +1351,9 @@ struct MtBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            tt::com_release_safe(p);
+            IMFMediaType_ *t = p;
             delete this;
+            tt::com_release_safe(t);
         }
     }
 };
@@ -1360,8 +1366,9 @@ struct StreamBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            tt::com_release_safe(p);
+            IMFMediaStream_ *s = p;
             delete this;
+            tt::com_release_safe(s);
         }
     }
 };
@@ -1583,7 +1590,11 @@ public:
             IMFSourceReaderCallback_ *cb = nullptr;
             { tt::AppCall app; if (attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&cb) >= 0) callback_ = cb; }
         }
-        if (callback_ && !tt_probe_com_iface(callback_, 6, true)) { tt::com_release_safe(callback_); callback_ = nullptr; }   /* not a callback: never called */
+        if (callback_ && !tt_probe_com_iface(callback_, 6, true)) {   /* not a callback: never called */
+            IMFSourceReaderCallback_ *bad = callback_;
+            callback_ = nullptr;
+            tt::com_release_safe(bad);
+        }
         { tt::AppCall app; src->AddRef(); }
         source_ = src;
         IMFPresentationDescriptor_ *pd = nullptr;

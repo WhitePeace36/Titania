@@ -102,6 +102,9 @@ static const GUID kIID_IMFActivate       = { 0x7fee9e9a, 0x4a89, 0x47a6, { 0x89,
 static const GUID kIID_IMFTransform      = { 0xbf94c121, 0x5b05, 0x4e6f, { 0x80,0x00,0xba,0x59,0x89,0x61,0x41,0x4d } };
 static const GUID kMF_MT_MAJOR_TYPE      = { 0x48eba18e, 0xf8c9, 0x4687, { 0xbf,0x11,0x0a,0x74,0xc9,0xf9,0x6a,0x8f } };
 static const GUID kMFMediaType_Audio     = { 0x73647561, 0x0000, 0x0010, { 0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71 } };
+static const GUID kMF_SR_ASYNC_CALLBACK  = { 0x1e3dbeac, 0xbb43, 0x4c35, { 0xb5,0x07,0xcd,0x64,0x44,0x64,0xc9,0x65 } };
+static const GUID kIID_IMFSourceReaderCb = { 0xdeec8d99, 0xfa1d, 0x4d82, { 0x84,0xc2,0x2c,0x89,0x69,0x94,0x48,0x67 } };
+static const GUID kIID_TearOffDummy      = { 0x13F50099, 0x4440, 0x4F50, { 0xA1,0xB2,0xC3,0xD4,0xE5,0xF6,0x00,0x99 } };
 static const GUID kCLSID_TestDefHandler  = { 0x13F51440, 0x4440, 0x4F50, { 0xA1,0xB2,0xC3,0xD4,0xE5,0xF6,0x14,0x40 } };
 
 static HRESULT WINAPI stub_notimpl(void *self) { (void)self; return E_NOTIMPL; }
@@ -246,13 +249,41 @@ static HRESULT WINAPI ms_ok(void *self) { (void)self; return S_OK; }
 struct mf_call_ctx {
     fn_mf_create_sr_ms_t fn;
     void *ms;
+    void *attrs;
     void *reader;
     HRESULT hr;
 };
 static void call_create_sr_ms(void *p)
 {
     struct mf_call_ctx *c = (struct mf_call_ctx *)p;
-    c->hr = c->fn(c->ms, NULL, &c->reader);
+    c->hr = c->fn(c->ms, c->attrs, &c->reader);
+}
+
+/* Mock truncated IMFSourceReaderCallback whose Release() raises SEH (R1 #3) */
+struct mock_bad_cb {
+    void **vtbl;
+    LONG refs;
+    LONG release_calls;
+    int throw_on_release;
+};
+static HRESULT WINAPI bcb_qi(void *self, const GUID *iid, void **out)
+{
+    if (IsEqualGUID(iid, &kIID_IUnknown) || IsEqualGUID(iid, &kIID_IMFSourceReaderCb)) {
+        *out = self;
+        InterlockedIncrement(&((struct mock_bad_cb *)self)->refs);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI bcb_addref(void *self) { return (ULONG)InterlockedIncrement(&((struct mock_bad_cb *)self)->refs); }
+static ULONG WINAPI bcb_release(void *self)
+{
+    struct mock_bad_cb *b = (struct mock_bad_cb *)self;
+    LONG n = InterlockedIncrement(&b->release_calls);
+    LONG r = InterlockedDecrement(&b->refs);
+    if (b->throw_on_release && n == 1) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return (ULONG)r;
 }
 
 /* Mock IMFActivate + IMFTransform for SourceReader AddTransformForStream / GetTransformForStream */
@@ -260,6 +291,8 @@ struct mock_act {
     void **vtbl;
     LONG refs;
     int throw_activate;
+    int throw_release;
+    void *ret_mft;
 };
 static HRESULT WINAPI act_qi(void *self, const GUID *iid, void **out)
 {
@@ -272,12 +305,26 @@ static HRESULT WINAPI act_qi(void *self, const GUID *iid, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI act_addref(void *self) { return (ULONG)InterlockedIncrement(&((struct mock_act *)self)->refs); }
-static ULONG WINAPI act_release(void *self) { return (ULONG)InterlockedDecrement(&((struct mock_act *)self)->refs); }
+static ULONG WINAPI act_release(void *self)
+{
+    struct mock_act *a = (struct mock_act *)self;
+    LONG r = InterlockedDecrement(&a->refs);
+    if (a->throw_release) {
+        a->throw_release = 0;
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    }
+    return (ULONG)r;
+}
 static HRESULT WINAPI act_activate(void *self, const GUID *iid, void **out)
 {
     struct mock_act *a = (struct mock_act *)self;
     (void)iid; *out = NULL;
     if (a->throw_activate) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    if (a->ret_mft) {
+        *out = a->ret_mft;
+        ((IUnknown *)a->ret_mft)->lpVtbl->AddRef((IUnknown *)a->ret_mft);
+        return S_OK;
+    }
     return E_NOTIMPL;
 }
 
@@ -416,7 +463,7 @@ static void test_h13p5_mfreader(void)
     /* 1c: SEH unwind in sd->GetMediaTypeHandler, mth->GetCurrentMediaType, mt->GetGUID */
     mt.vtbl = mt_vt;
     sd.throw_getmth = 1;
-    struct mf_call_ctx ctx = { pCreateFromMS, &ms, NULL, S_OK };
+    struct mf_call_ctx ctx = { pCreateFromMS, &ms, NULL, NULL, S_OK };
     struct seh_node sn = { 0, 0 };
     int caught = seh_call(call_create_sr_ms, &ctx, &sn);
     sd.throw_getmth = 0;
@@ -443,6 +490,31 @@ static void test_h13p5_mfreader(void)
     CHECK(ms.refs == 1 && pd.refs == 1 && sd.refs == 1 && mth.refs == 1 && mt.refs == 1,
           "H13P-5 SEH MT::GetGUID leaked refs ms=%ld pd=%ld sd=%ld mth=%ld mt=%ld",
           (long)ms.refs, (long)pd.refs, (long)sd.refs, (long)mth.refs, (long)mt.refs);
+
+    /* 1c-R1 (#3): Truncated IMFSourceReaderCallback whose Release() throws SEH -> single Release, no double-Release UAF */
+    typedef HRESULT (WINAPI *fn_mf_create_attrs_t)(void **, UINT32);
+    fn_mf_create_attrs_t pCreateAttrs = (fn_mf_create_attrs_t)(void *)GetProcAddress(h_mfp, "MFCreateAttributes");
+    if (pCreateAttrs) {
+        void *attrs = NULL;
+        if (pCreateAttrs(&attrs, 2) == S_OK && attrs) {
+            static void *bcb_vt[6] = { (void *)bcb_qi, (void *)bcb_addref, (void *)bcb_release, NULL, NULL, NULL };
+            struct mock_bad_cb bcb = { bcb_vt, 1, 0, 0 };
+            typedef HRESULT (WINAPI *fn_set_unk_t)(void *, const GUID *, void *);
+            void **avt = *(void ***)attrs;
+            ((fn_set_unk_t)avt[27])(attrs, &kMF_SR_ASYNC_CALLBACK, &bcb);
+            bcb.throw_on_release = 1;
+            struct mf_call_ctx ctx_cb = { pCreateFromMS, &ms, attrs, NULL, S_OK };
+            memset(&sn, 0, sizeof(sn));
+            caught = seh_call(call_create_sr_ms, &ctx_cb, &sn);
+            bcb.throw_on_release = 0;
+            CHECK(caught == 1 && sn.code == TEST_SEH_CODE, "H13P-5 R1#3 bad callback Release SEH caught=%d", caught);
+            CHECK(bcb.release_calls == 1, "H13P-5 R1#3 bad callback double-released! calls=%ld (expected 1)",
+                  (long)bcb.release_calls);
+            CHECK(ms.refs == 1, "H13P-5 R1#3 ms leaked (refs=%ld)", (long)ms.refs);
+            ((IUnknown *)attrs)->lpVtbl->Release((IUnknown *)attrs);
+            CHECK(bcb.refs == 1, "H13P-5 R1#3 bcb final refs=%ld (expected 1)", (long)bcb.refs);
+        }
+    }
 
     /* Normal path still succeeds */
     hr = pCreateFromMS(&ms, NULL, &reader);
@@ -475,7 +547,7 @@ static void test_h13p5_mfreader(void)
                     for (int i = 0; i < 36; i++) act_vt[i] = (void *)stub_notimpl;
                     act_vt[0] = (void *)act_qi; act_vt[1] = (void *)act_addref; act_vt[2] = (void *)act_release;
                     act_vt[33] = (void *)act_activate;
-                    struct mock_act act = { act_vt, 1, 1 };
+                    struct mock_act act = { act_vt, 1, 1, 0, NULL };
                     struct add_xf_ctx axc = { srex, &act, S_OK };
                     memset(&sn, 0, sizeof(sn));
                     caught = seh_call(call_add_xf, &axc, &sn);
@@ -487,6 +559,18 @@ static void test_h13p5_mfreader(void)
                     for (int i = 0; i < 26; i++) mft_vt[i] = (void *)stub_notimpl;
                     mft_vt[0] = (void *)mft_qi; mft_vt[1] = (void *)mft_addref; mft_vt[2] = (void *)mft_release;
                     struct mock_mft mft = { mft_vt, 1, 0 };
+
+                    /* 1d-R1 (#6): ActivateObject returns mft, then act->Release() raises SEH -> mft must NOT leak */
+                    struct mock_act act_rel = { act_vt, 1, 0, 1, &mft };
+                    struct add_xf_ctx axc2 = { srex, &act_rel, S_OK };
+                    memset(&sn, 0, sizeof(sn));
+                    caught = seh_call(call_add_xf, &axc2, &sn);
+                    CHECK(caught == 1 && sn.code == TEST_SEH_CODE,
+                          "H13P-5 R1#6 act->Release SEH caught=%d", caught);
+                    CHECK(act_rel.refs == 1 && mft.refs == 1,
+                          "H13P-5 R1#6 act->Release leaked mft (act=%ld mft=%ld, expected 1/1)",
+                          (long)act_rel.refs, (long)mft.refs);
+
                     void **vt = *(void ***)srex;
                     hr = ((fn_add_xf_t)vt[14])(srex, 0, &mft);
                     CHECK(hr == S_OK, "H13P-5 AddTransformForStream(mft) hr=0x%08lx", (unsigned long)hr);
@@ -576,14 +660,70 @@ typedef HRESULT (WINAPI *fn_co_release_mdata_t)(void *);
 struct marshal_ctx {
     fn_co_marshal_t fn;
     void *st;
+    const GUID *iid;
     void *obj;
     HRESULT hr;
 };
 static void call_co_marshal(void *p)
 {
     struct marshal_ctx *c = (struct marshal_ctx *)p;
-    c->hr = c->fn(c->st, &kIID_IUnknown, c->obj, 3 /* MSHCTX_INPROC */, NULL, 0);
+    c->hr = c->fn(c->st, c->iid, c->obj, 3 /* MSHCTX_INPROC */, NULL, 0);
 }
+
+/* Custom IStream whose Write() raises SEH (R1 #1) */
+struct mock_throw_stream {
+    void **vtbl;
+    LONG refs;
+};
+static HRESULT WINAPI tst_qi(void *self, const GUID *iid, void **out) { (void)self; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI tst_addref(void *self) { return (ULONG)InterlockedIncrement(&((struct mock_throw_stream *)self)->refs); }
+static ULONG WINAPI tst_release(void *self) { return (ULONG)InterlockedDecrement(&((struct mock_throw_stream *)self)->refs); }
+static HRESULT WINAPI tst_write(void *self, const void *pv, ULONG cb, ULONG *written)
+{
+    (void)self; (void)pv; (void)cb; (void)written;
+    RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return E_FAIL;
+}
+
+/* Tear-off secondary interface for R1 #2 (NULL QI slot & throwing QI(IUnknown)) */
+struct mock_tearoff {
+    void **vtbl;
+    LONG refs;
+    int throw_qi;
+};
+static HRESULT WINAPI to_qi(void *self, const GUID *iid, void **out)
+{
+    struct mock_tearoff *t = (struct mock_tearoff *)self;
+    (void)iid; *out = NULL;
+    if (t->throw_qi) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI to_addref(void *self) { return (ULONG)InterlockedIncrement(&((struct mock_tearoff *)self)->refs); }
+static ULONG WINAPI to_release(void *self) { return (ULONG)InterlockedDecrement(&((struct mock_tearoff *)self)->refs); }
+
+struct mock_src_tearoff {
+    void **vtbl;
+    LONG refs;
+    struct mock_tearoff *to;
+};
+static HRESULT WINAPI sto_qi(void *self, const GUID *iid, void **out)
+{
+    struct mock_src_tearoff *s = (struct mock_src_tearoff *)self;
+    if (IsEqualGUID(iid, &kIID_IUnknown)) {
+        *out = s;
+        InterlockedIncrement(&s->refs);
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &kIID_TearOffDummy)) {
+        *out = s->to;
+        InterlockedIncrement(&s->to->refs);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI sto_addref(void *self) { return (ULONG)InterlockedIncrement(&((struct mock_src_tearoff *)self)->refs); }
+static ULONG WINAPI sto_release(void *self) { return (ULONG)InterlockedDecrement(&((struct mock_src_tearoff *)self)->refs); }
 
 static void test_marshal_unwind(void)
 {
@@ -606,7 +746,7 @@ static void test_marshal_unwind(void)
 
     /* 2a: StdMarshal::MarshalInterface SEH unwind in IStdMarshalInfo::GetClassForHandler */
     struct mock_smi_obj o = { unk_vt, smi_vt, 1, 1, 1 };
-    struct marshal_ctx mc = { pMarshal, st, &o, S_OK };
+    struct marshal_ctx mc = { pMarshal, st, &kIID_IUnknown, &o, S_OK };
     struct seh_node sn = { 0, 0 };
     int caught = seh_call(call_co_marshal, &mc, &sn);
     CHECK(caught == 1 && sn.code == TEST_SEH_CODE, "MARSHAL-UNWIND-1 StdMarshal SMI SEH caught=%d", caught);
@@ -628,6 +768,40 @@ static void test_marshal_unwind(void)
     }
     CHECK(o2.refs == 1 && o2.smi_refs == 1,
           "MARSHAL-UNWIND-1 NULL SMI slot refs obj=%ld smi=%ld", (long)o2.refs, (long)o2.smi_refs);
+
+    /* 2c-R1 (#1): StdMarshal::MarshalInterface SEH in IStream::Write rolls back table entry + StubMgr + identity ref */
+    static void *tst_vt[5] = { (void *)tst_qi, (void *)tst_addref, (void *)tst_release, (void *)stub_notimpl, (void *)tst_write };
+    struct mock_throw_stream tst = { tst_vt, 1 };
+    struct mock_smi_obj o3 = { unk_vt, smi_vt, 1, 1, 0 };
+    struct marshal_ctx mc3 = { pMarshal, &tst, &kIID_IUnknown, &o3, S_OK };
+    memset(&sn, 0, sizeof(sn));
+    caught = seh_call(call_co_marshal, &mc3, &sn);
+    CHECK(caught == 1 && sn.code == TEST_SEH_CODE, "MARSHAL-UNWIND-1 R1#1 IStream::Write SEH caught=%d", caught);
+    CHECK(o3.refs == 1 && o3.smi_refs == 1,
+          "MARSHAL-UNWIND-1 R1#1 IStream::Write SEH leaked StubMgr/obj (obj=%ld smi=%ld, expected 1/1)",
+          (long)o3.refs, (long)o3.smi_refs);
+
+    /* 2d-R1 (#2): Tear-off itf with NULL QI slot -> E_INVALIDARG (no crash) and throwing QI(IUnknown) -> caught, no leak */
+    static void *to_null_vt[3] = { NULL, (void *)to_addref, (void *)to_release };
+    static void *to_vt[3] = { (void *)to_qi, (void *)to_addref, (void *)to_release };
+    static void *sto_vt[3] = { (void *)sto_qi, (void *)sto_addref, (void *)sto_release };
+    struct mock_tearoff to = { to_null_vt, 1, 0 };
+    struct mock_src_tearoff sto = { sto_vt, 1, &to };
+    hr = pMarshal(st, &kIID_TearOffDummy, &sto, 3 /* MSHCTX_INPROC */, NULL, 0);
+    CHECK(hr == E_INVALIDARG && sto.refs == 1 && to.refs == 1,
+          "MARSHAL-UNWIND-1 R1#2 NULL tearoff QI hr=0x%08lx sto=%ld to=%ld",
+          (unsigned long)hr, (long)sto.refs, (long)to.refs);
+
+    to.vtbl = to_vt;
+    to.throw_qi = 1;
+    struct marshal_ctx mc4 = { pMarshal, st, &kIID_TearOffDummy, &sto, S_OK };
+    memset(&sn, 0, sizeof(sn));
+    caught = seh_call(call_co_marshal, &mc4, &sn);
+    to.throw_qi = 0;
+    CHECK(caught == 1 && sn.code == TEST_SEH_CODE, "MARSHAL-UNWIND-1 R1#2 tearoff QI SEH caught=%d", caught);
+    CHECK(sto.refs == 1 && to.refs == 1,
+          "MARSHAL-UNWIND-1 R1#2 tearoff QI SEH leaked refs (sto=%ld to=%ld, expected 1/1)",
+          (long)sto.refs, (long)to.refs);
 
     ((IUnknown *)st)->lpVtbl->Release((IUnknown *)st);
 }

@@ -1158,7 +1158,17 @@ public:
         { tt::AppCall app; hr = src->QueryInterface(iid, (void **)&itf); }
         if (hr < 0 || !itf) return hr < 0 ? hr : E_NOINTERFACE;
         tt::UnwindUndo itf_undo(itf, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
-        tt::IUnknown *id = tt::com_identity(itf);
+        if (!tt_probe_com_slots(itf, { 0 })) { itf_undo.end(); safe_release(itf); return E_INVALIDARG; }
+        tt::IUnknown *id = nullptr;
+        {
+            tt::IUnknown *u = nullptr;
+            HRESULT uhr;
+            { tt::AppCall app; uhr = itf->QueryInterface(IID_IUnknown, (void **)&u); }
+            if (uhr >= 0 && u) {
+                id = u;
+                safe_release(u);
+            }
+        }
         /* Check IStdMarshalInfo for OBJREF_HANDLER */
         GUID handler_clsid{};
         bool has_handler = false;
@@ -1205,9 +1215,9 @@ public:
                             tt::AppCall app;
                             shr = ps->CreateStub(iid, id ? id : itf, (void **)&stub);
                         }
+                        if (stub) safe_release(stub);
                         ps_undo.end();
                         safe_release(ps);
-                        if (stub) safe_release(stub);
                         if (shr < 0) { itf_undo.end(); safe_release(itf); return shr; }
                     }
                 }
@@ -1262,6 +1272,37 @@ public:
             }
         }
         if (disc) { sm_undo.end(); sm->release_cpp(); return CO_E_OBJNOTCONNECTED; }
+        struct EntryGuard {
+            StubMgr *sm;
+            uint64_t cookie;
+            bool strong;
+            bool add_weak;
+            void rollback() const
+            {
+                bool drop_strong = false;
+                {
+                    tt::ScopedLock l(table_lock);
+                    if (Entry *e = table_find(cookie)) {
+                        if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) e->marshals--;
+                        else { table_erase(e); drop_strong = strong; }
+                    }
+                }
+                if (drop_strong) stub_release_strong(sm, true);
+                else if (add_weak) stub_release_weak(sm);
+            }
+        };
+        EntryGuard *eg = new (std::nothrow) EntryGuard{ sm, cookie, strong, add_weak };
+        if (!eg) {
+            EntryGuard{ sm, cookie, strong, add_weak }.rollback();
+            sm_undo.end();
+            sm->release_cpp();
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo entry_undo(eg, [](void *p) {
+            auto *g = static_cast<EntryGuard *>(p);
+            g->rollback();
+            delete g;
+        });
         if (call_ec) invoke_extconn(ec_id, ec_vtbl, true, false);
         StdObjRefWire std_ref{};
         std_ref.flags = 0;
@@ -1285,18 +1326,9 @@ public:
             sw.std = std_ref;
             hr = write_all(st, &sw, sizeof sw);
         }
-        if (hr < 0) {
-            bool drop_strong = false;
-            {
-                tt::ScopedLock l(table_lock);
-                if (Entry *e = table_find(cookie)) {
-                    if (e->flags == MSHLFLAGS_NORMAL && e->marshals > 1) e->marshals--;
-                    else { table_erase(e); drop_strong = strong; }
-                }
-            }
-            if (drop_strong) stub_release_strong(sm, true);
-            else if (add_weak) stub_release_weak(sm);
-        }
+        entry_undo.end();
+        if (hr < 0) eg->rollback();
+        delete eg;
         sm_undo.end();
         sm->release_cpp();
         return hr;
