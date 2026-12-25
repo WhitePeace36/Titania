@@ -656,7 +656,7 @@ public:
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
         ULONG total = 0;
-        uint8_t chunk[16384];
+        uint8_t chunk[4096];
         while (total < cb) {
             ULONG want = cb - total;
             if (want > sizeof chunk) want = sizeof chunk;
@@ -684,7 +684,7 @@ public:
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
         if (cb) {
             if ((uint64_t)cb > MAX_PART_BYTES) return E_OUTOFMEMORY;
-            uint8_t sbuf[16384];
+            uint8_t sbuf[4096];
             tt::TryBuf bounce;
             const uint8_t *src = sbuf;
             if (cb <= sizeof sbuf) {
@@ -743,7 +743,7 @@ public:
         if (!tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
         uint64_t rd64 = 0, wr64 = 0;
         HRESULT hr = S_OK;
-        uint8_t chunk[16384];
+        uint8_t chunk[4096];
         while (rd64 < cb) {
             uint64_t rem = cb - rd64;
             ULONG want = rem > sizeof chunk ? (ULONG)sizeof chunk : (ULONG)rem;
@@ -1683,7 +1683,7 @@ static HRESULT read_stream_all(IStream_ *st, tt::TryBuf &out, size_t limit = 128
 {
     if (!tt_probe_com_iface(st, 4, true)) return E_INVALIDARG;
     out = tt::TryBuf();
-    uint8_t buf[16384];
+    uint8_t buf[4096];
     for (;;) {
         ULONG got = 0;
         HRESULT hr = E_FAIL;
@@ -1706,7 +1706,7 @@ static bool deflate_raw(const uint8_t *in, size_t in_len, int level, tt::TryBuf 
     uint8_t dummy_in = 0;
     zs.next_in = in_len ? const_cast<Bytef *>(in) : &dummy_in;
     zs.avail_in = (uInt)in_len;
-    uint8_t chunk[16384];
+    uint8_t chunk[8192];
     int r = Z_OK;
     do {
         zs.next_out = chunk;
@@ -1729,7 +1729,7 @@ static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, t
     uint8_t dummy = 0;
     zs.next_in = in_len ? const_cast<Bytef *>(in) : &dummy;
     zs.avail_in = (uInt)in_len;
-    uint8_t chunk[16384];
+    uint8_t chunk[8192];
     int r = Z_OK;
     for (;;) {
         zs.next_out = chunk;

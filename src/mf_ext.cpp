@@ -3428,31 +3428,48 @@ public:
         *eos = (pos >= len) ? TRUE : FALSE;
         return S_OK;
     }
+    HANDLE dup_handle()
+    {
+        tt::ScopedLock l(lock_);
+        if (closed_ || !h_) return nullptr;
+        auto gcp = (HANDLE (WINAPI *)())tt_mfx_fn("kernel32", "GetCurrentProcess");
+        auto dh = (BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))tt_mfx_fn("kernel32", "DuplicateHandle");
+        if (!gcp || !dh) return nullptr;
+        HANDLE cur = gcp(), dup = nullptr;
+        if (!dh(cur, h_, cur, &dup, 0, FALSE, 2u /* DUPLICATE_SAME_ACCESS */)) return nullptr;
+        return dup;
+    }
     HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
     {
         if (!got || !tt_mem_writable(got, sizeof *got)) return E_POINTER;
         *got = 0;
         if (n && (!buf || !tt_mem_writable(buf, n))) return E_POINTER;
         if (!(caps_ & 0x1u)) return E_ACCESSDENIED_;
+        if (n == 0) {
+            tt::ScopedLock l(lock_);
+            return (closed_ || !h_) ? E_HANDLE_ : S_OK;
+        }
         auto rf = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_mfx_fn("kernel32", "ReadFile");
-        if (!rf) return E_FAIL;
-        BYTE chunk[65536];
+        auto ch = (BOOL (WINAPI *)(HANDLE))tt_mfx_fn("kernel32", "CloseHandle");
+        if (!rf || !ch) return E_FAIL;
+        HANDLE dup = dup_handle();
+        if (!dup) return E_HANDLE_;
+        BYTE chunk[8192];
         ULONG total = 0;
+        HRESULT hr = S_OK;
         while (total < n) {
+            if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) { hr = total ? S_OK : E_HANDLE_; break; }
             DWORD step = (n - total) > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)(n - total);
             DWORD rd = 0;
-            {
-                tt::ScopedLock l(lock_);
-                if (closed_ || !h_) return total ? (*got = total, S_OK) : E_HANDLE_;
-                if (!rf(h_, chunk, step, &rd, nullptr)) return total ? (*got = total, S_OK) : E_FAIL;
-            }
+            if (!rf(dup, chunk, step, &rd, nullptr)) { hr = total ? S_OK : E_FAIL; break; }
             if (rd == 0) break;
             memcpy(buf + total, chunk, rd);
             total += rd;
             if (rd < step) break;
         }
+        ch(dup);
         *got = total;
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
@@ -3491,24 +3508,30 @@ public:
         *wr = 0;
         if (n && (!buf || !tt_mem_readable(buf, n))) return E_POINTER;
         if (!(caps_ & 0x2u)) return E_ACCESSDENIED_;
+        if (n == 0) {
+            tt::ScopedLock l(lock_);
+            return (closed_ || !h_) ? E_HANDLE_ : S_OK;
+        }
         auto wf = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_mfx_fn("kernel32", "WriteFile");
-        if (!wf) return E_FAIL;
-        BYTE chunk[65536];
+        auto ch = (BOOL (WINAPI *)(HANDLE))tt_mfx_fn("kernel32", "CloseHandle");
+        if (!wf || !ch) return E_FAIL;
+        HANDLE dup = dup_handle();
+        if (!dup) return E_HANDLE_;
+        BYTE chunk[8192];
         ULONG total = 0;
+        HRESULT hr = S_OK;
         while (total < n) {
+            if (__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) { hr = total ? S_OK : E_HANDLE_; break; }
             DWORD step = (n - total) > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)(n - total);
             memcpy(chunk, buf + total, step);
             DWORD wrote = 0;
-            {
-                tt::ScopedLock l(lock_);
-                if (closed_ || !h_) return total ? (*wr = total, S_OK) : E_HANDLE_;
-                if (!wf(h_, chunk, step, &wrote, nullptr)) return total ? (*wr = total, S_OK) : E_FAIL;
-            }
+            if (!wf(dup, chunk, step, &wrote, nullptr)) { hr = total ? S_OK : E_FAIL; break; }
             total += wrote;
             if (wrote < step) break;
         }
+        ch(dup);
         *wr = total;
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
@@ -3561,6 +3584,8 @@ public:
             h_ = nullptr;
         }
         if (drop) {
+            auto cio = (BOOL (WINAPI *)(HANDLE, void *))tt_mfx_fn("kernel32", "CancelIoEx");
+            if (cio) cio(drop, nullptr);
             auto ch = (BOOL (WINAPI *)(HANDLE))tt_mfx_fn("kernel32", "CloseHandle");
             if (ch) ch(drop);
         }

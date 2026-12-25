@@ -13,6 +13,7 @@
 #include "mf.h"
 #include "oleauto.h"
 #include "util/sent_messages.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <vector>
 #include <string>
@@ -583,6 +584,33 @@ inline void wcopy(WCHAR *dst, size_t n, const WCHAR *src)
 }
 bool weq(const WCHAR *a, const WCHAR *b);
 
+/* Unwind/terminate/re-entrancy-safe weak COM pointer pin & condvar drain (dshow_base.cpp). */
+struct WeakStripe;
+WeakStripe *weak_pin_enter(const void *key, tt::UnwindUndo &u);
+void weak_pin_leave(WeakStripe *st, tt::UnwindUndo &u);
+void weak_pin_undo(void *arg);
+void weak_drain(const void *key);
+
+template <class T>
+static inline T *weak_addref(pthread_mutex_t *lock, T *const *slot, const void *key)
+{
+    tt::UnwindUndo u(nullptr, weak_pin_undo, true);
+    T *p = nullptr;
+    WeakStripe *st = nullptr;
+    {
+        tt::ScopedLock l(*lock);
+        p = *slot;
+        if (p) st = weak_pin_enter(key, u);
+    }
+    if (!p || !st) return nullptr;
+    {
+        tt::AppCall app;
+        p->AddRef();
+    }
+    weak_pin_leave(st, u);
+    return p;
+}
+
 #define DS_DELEGATE_UNKNOWN(outer)                                                                              \
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return (outer)->QueryInterface(iid, out); } \
     ULONG WINAPI AddRef() override { return (outer)->AddRef(); }                                                \
@@ -781,7 +809,6 @@ public:
     IFilterGraph_ *graph_ = nullptr;       /* not referenced (the graph holds the filter) */
     IMediaEventSink_ *sink_ = nullptr;     /* the graph's, not referenced */
     pthread_mutex_t sink_lock_ = PTHREAD_MUTEX_INITIALIZER;
-    uint32_t sink_inflight_ = 0;
     WCHAR name_[128] = {};
     std::vector<BasePin *> pins_;
     explicit BaseFilter(const GUID &clsid);
@@ -837,23 +864,8 @@ public:
     virtual HRESULT begin_flush(InputPin *pin) { (void)pin; return S_OK; }
     virtual HRESULT end_flush(InputPin *pin) { (void)pin; return S_OK; }
     virtual HRESULT new_segment(InputPin *pin, REFERENCE_TIME start, REFERENCE_TIME stop, double rate) { (void)pin; (void)start; (void)stop; (void)rate; return S_OK; }
-    /* Pin sink_ via inflight counter + unlocked AddRef and invoke Notify outside sink_lock_
-     * so re-entrant JoinFilterGraph/Stop/Pause calls from Notify never invert lock_ vs sink_lock_
-     * and zero COM calls run under a lock. */
-    void notify(LONG code, LONG_PTR p1, LONG_PTR p2)
-    {
-        IMediaEventSink_ *s = nullptr;
-        pthread_mutex_lock(&sink_lock_);
-        s = sink_;
-        if (s) __atomic_add_fetch(&sink_inflight_, 1, __ATOMIC_ACQ_REL);
-        pthread_mutex_unlock(&sink_lock_);
-        if (s) {
-            s->AddRef();
-            __atomic_sub_fetch(&sink_inflight_, 1, __ATOMIC_RELEASE);
-            s->Notify(code, p1, p2);
-            s->Release();
-        }
-    }
+    /* Pin sink_ via weak_addref and invoke Notify outside sink_lock_ (dshow_base.cpp). */
+    void notify(LONG code, LONG_PTR p1, LONG_PTR p2);
     BasePin *pin(size_t i) { return i < pins_.size() ? pins_[i] : nullptr; }
 };
 

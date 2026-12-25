@@ -8643,30 +8643,11 @@ public:
     HRESULT WINAPI ReceiveCanBlock() override { return S_OK; }
 };
 
-/* Weak back-pointer pin: readers bump *c under the owner's lock before unlocking to AddRef;
- * a writer that swapped the pointer drains *c before returning, so the old object can be freed. */
-static inline void ds_drain_inflight(uint32_t *c)
-{
-    unsigned spins = 0;
-    while (__atomic_load_n(c, __ATOMIC_ACQUIRE) > 0) {
-        if (spins < 64) {
-            __builtin_ia32_pause();
-        } else if (spins < 128) {
-            sched_yield();
-        } else {
-            struct timespec ts = { 0, 50000 };
-            nanosleep(&ts, nullptr);
-        }
-        if (spins < 128) spins++;
-    }
-}
-
 class AMStreamPin final : public IPin_ {
 public:
     tt::IUnknown *owner_;
     pthread_mutex_t *lock_;
     IMediaStreamFilter_ **flt_;
-    uint32_t flt_inflight_ = 0;   /* filter() readers of *flt_ (drained by JoinFilter) */
     GUID major_;
     PIN_DIRECTION dir_ = PINDIR_INPUT;
     WCHAR name_[64] = {};
@@ -8729,18 +8710,7 @@ public:
     }
     bool is_audio() const { return major_ == MEDIATYPE_Audio; }
     /* the filter, referenced (nullptr: not in one) */
-    IMediaStreamFilter_ *filter()
-    {
-        pthread_mutex_lock(lock_);
-        IMediaStreamFilter_ *f = flt_ ? *flt_ : nullptr;
-        if (f) __atomic_add_fetch(&flt_inflight_, 1, __ATOMIC_ACQ_REL);
-        pthread_mutex_unlock(lock_);
-        if (f) {
-            f->AddRef();
-            __atomic_sub_fetch(&flt_inflight_, 1, __ATOMIC_RELEASE);
-        }
-        return f;
-    }
+    IMediaStreamFilter_ *filter() { return flt_ ? ds::weak_addref(lock_, flt_, flt_) : nullptr; }
     /* lock_ held */
     void complete_locked(AMQueuedSample *s, HRESULT hr)
     {
@@ -9542,7 +9512,6 @@ public:
     GUID purpose_ = MSPID_PrimaryAudio;
     STREAM_TYPE_ type_ = STREAMTYPE_READ_;
     IAMMultiMediaStream_ *parent_mm_ = nullptr; /* weak back-ref, as on Windows */
-    uint32_t mm_inflight_ = 0;                   /* parent_mm_ readers (drained by JoinAMMultiMediaStream) */
     IMediaStreamFilter_ *parent_flt_ = nullptr;
     IFilterGraph_ *parent_fg_ = nullptr;
     WAVEFORMATEX_DS fmt_{};
@@ -9590,15 +9559,7 @@ public:
     HRESULT WINAPI GetMultiMediaStream(IMultiMediaStream_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
-        IAMMultiMediaStream_ *mm = parent_mm_;
-        if (mm) __atomic_add_fetch(&mm_inflight_, 1, __ATOMIC_ACQ_REL);
-        pthread_mutex_unlock(&lock_);
-        if (mm) {
-            mm->AddRef();
-            __atomic_sub_fetch(&mm_inflight_, 1, __ATOMIC_RELEASE);
-        }
-        *pp = mm;
+        *pp = ds::weak_addref(&lock_, &parent_mm_, &parent_mm_);
         return S_OK;
     }
     HRESULT WINAPI GetInformation(GUID *pPurposeId, STREAM_TYPE_ *pType) override
@@ -9717,7 +9678,7 @@ HRESULT WINAPI AMAudioStreamAMS::JoinAMMultiMediaStream(IAMMultiMediaStream_ *mm
     pthread_mutex_lock(&owner_->lock_);
     owner_->parent_mm_ = mm;
     pthread_mutex_unlock(&owner_->lock_);
-    ds_drain_inflight(&owner_->mm_inflight_);
+    ds::weak_drain(&owner_->parent_mm_);
     return S_OK;
 }
 HRESULT WINAPI AMAudioStreamAMS::JoinFilter(IMediaStreamFilter_ *flt)
@@ -9725,7 +9686,7 @@ HRESULT WINAPI AMAudioStreamAMS::JoinFilter(IMediaStreamFilter_ *flt)
     pthread_mutex_lock(&owner_->lock_);
     owner_->parent_flt_ = flt;
     pthread_mutex_unlock(&owner_->lock_);
-    ds_drain_inflight(&owner_->pin_.flt_inflight_);
+    ds::weak_drain(&owner_->parent_flt_);
     return S_OK;
 }
 HRESULT WINAPI AMAudioStreamAMS::JoinFilterGraph(IFilterGraph_ *fg)
@@ -10240,7 +10201,6 @@ public:
     GUID purpose_ = MSPID_PrimaryVideo;
     STREAM_TYPE_ type_ = STREAMTYPE_READ_;
     IAMMultiMediaStream_ *parent_mm_ = nullptr;
-    uint32_t mm_inflight_ = 0;   /* parent_mm_ readers (drained by JoinAMMultiMediaStream) */
     IMediaStreamFilter_ *parent_flt_ = nullptr;
     IFilterGraph_ *parent_fg_ = nullptr;
     std::shared_ptr<tt::IUnknown> ddraw_;
@@ -10458,15 +10418,7 @@ public:
     HRESULT WINAPI GetMultiMediaStream(IMultiMediaStream_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
-        IAMMultiMediaStream_ *mm = parent_mm_;
-        if (mm) __atomic_add_fetch(&mm_inflight_, 1, __ATOMIC_ACQ_REL);
-        pthread_mutex_unlock(&lock_);
-        if (mm) {
-            mm->AddRef();
-            __atomic_sub_fetch(&mm_inflight_, 1, __ATOMIC_RELEASE);
-        }
-        *pp = mm;
+        *pp = ds::weak_addref(&lock_, &parent_mm_, &parent_mm_);
         return S_OK;
     }
     HRESULT WINAPI GetInformation(GUID *pPurposeId, STREAM_TYPE_ *pType) override
@@ -10865,15 +10817,7 @@ public:
                 }
             }
         }
-        IAMMultiMediaStream_ *mm = nullptr;
-        pthread_mutex_lock(&lock_);
-        mm = parent_mm_;
-        if (mm) __atomic_add_fetch(&mm_inflight_, 1, __ATOMIC_ACQ_REL);
-        pthread_mutex_unlock(&lock_);
-        if (mm) {
-            mm->AddRef();
-            __atomic_sub_fetch(&mm_inflight_, 1, __ATOMIC_RELEASE);
-        }
+        IAMMultiMediaStream_ *mm = ds::weak_addref(&lock_, &parent_mm_, &parent_mm_);
         auto *s = new (std::nothrow) DDStreamSampleImpl(static_cast<IMediaStream_ *>(&ams_), &pin_, mm, reinterpret_cast<IDDSurf_AMS *>(surf), has_rc ? &rc : nullptr, &active_samples_);
         if (mm) mm->Release();   /* the sample holds its own reference */
         surf->Release();
@@ -10950,7 +10894,7 @@ HRESULT WINAPI AMDDStreamAMS::JoinAMMultiMediaStream(IAMMultiMediaStream_ *mm)
     pthread_mutex_lock(&owner_->lock_);
     owner_->parent_mm_ = mm;
     pthread_mutex_unlock(&owner_->lock_);
-    ds_drain_inflight(&owner_->mm_inflight_);
+    ds::weak_drain(&owner_->parent_mm_);
     return S_OK;
 }
 HRESULT WINAPI AMDDStreamAMS::JoinFilter(IMediaStreamFilter_ *flt)
@@ -10958,7 +10902,7 @@ HRESULT WINAPI AMDDStreamAMS::JoinFilter(IMediaStreamFilter_ *flt)
     pthread_mutex_lock(&owner_->lock_);
     owner_->parent_flt_ = flt;
     pthread_mutex_unlock(&owner_->lock_);
-    ds_drain_inflight(&owner_->pin_.flt_inflight_);
+    ds::weak_drain(&owner_->parent_flt_);
     return S_OK;
 }
 HRESULT WINAPI AMDDStreamAMS::JoinFilterGraph(IFilterGraph_ *fg)
@@ -11003,8 +10947,6 @@ public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t sink_lock_ = PTHREAD_MUTEX_INITIALIZER;
     MediaStreamFilterImpl() { ds::w32_load(); }   /* bug: WaitUntil failed in a program without a filter graph */
-    uint32_t sink_inflight_ = 0;
-    uint32_t graph_inflight_ = 0;   /* QueryFilterInfo readers of graph_ (drained by JoinFilterGraph) */
     FILTER_STATE state_ = State_Stopped;
     std::shared_ptr<IReferenceClock_> clock_;
     IFilterGraph_ *graph_ = nullptr;
@@ -11091,17 +11033,12 @@ public:
     /* EC_COMPLETE once every stream has ended (the graph's end-of-stream event for IMultiMediaStream) */
     void send_complete()
     {
-        IMediaEventSink_ *s = nullptr;
-        pthread_mutex_lock(&sink_lock_);
-        s = sink_;
-        if (s) __atomic_add_fetch(&sink_inflight_, 1, __ATOMIC_ACQ_REL);
-        pthread_mutex_unlock(&sink_lock_);
-        if (s) {
-            s->AddRef();
-            __atomic_sub_fetch(&sink_inflight_, 1, __ATOMIC_RELEASE);
-            s->Notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
-            s->Release();
-        }
+        IMediaEventSink_ *s = ds::weak_addref(&sink_lock_, &sink_, &sink_);
+        if (!s) return;
+        tt::CallRefs refs;
+        refs.hold(s);
+        tt::AppCall app;
+        s->Notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
     }
     HRESULT WINAPI Stop() override
     {
@@ -11264,15 +11201,22 @@ public:
     HRESULT WINAPI QueryFilterInfo(FILTER_INFO *info) override
     {
         if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
-        ds::wcopy(info->achName, 128, name_);
-        IFilterGraph_ *g = graph_;
-        if (g) __atomic_add_fetch(&graph_inflight_, 1, __ATOMIC_ACQ_REL);
-        pthread_mutex_unlock(&lock_);
-        if (g) {
-            g->AddRef();
-            __atomic_sub_fetch(&graph_inflight_, 1, __ATOMIC_RELEASE);
+        WCHAR nm[128];
+        tt::UnwindUndo u(nullptr, ds::weak_pin_undo, true);
+        IFilterGraph_ *g = nullptr;
+        ds::WeakStripe *st = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            ds::wcopy(nm, 128, name_);
+            g = graph_;
+            if (g) st = ds::weak_pin_enter(&graph_, u);
         }
+        if (g && !st) { info->achName[0] = 0; info->pGraph = nullptr; return E_OUTOFMEMORY; }
+        if (g) {
+            { tt::AppCall app; g->AddRef(); }
+            ds::weak_pin_leave(st, u);
+        }
+        ds::wcopy(info->achName, 128, nm);
         info->pGraph = g;
         return S_OK;
     }
@@ -11281,9 +11225,13 @@ public:
         std::u16string s;
         if (n && !safe_read_wstr(n, 128, &s)) return E_POINTER;
         IMediaEventSink_ *sink = nullptr;
-        if (g && g->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
-        bool had_prev_sink = false;
+        if (g) {
+            tt::AppCall app;
+            if (g->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
+        }
+        bool had_prev = false, had_prev_sink = false;
         pthread_mutex_lock(&lock_);
+        had_prev = (graph_ != nullptr && graph_ != g);
         graph_ = g;
         pthread_mutex_lock(&sink_lock_);
         had_prev_sink = (sink_ != nullptr && sink_ != sink);
@@ -11291,9 +11239,9 @@ public:
         pthread_mutex_unlock(&sink_lock_);
         name_[0] = 0;
         pthread_mutex_unlock(&lock_);
-        ds_drain_inflight(&graph_inflight_);
-        if (had_prev_sink) ds_drain_inflight(&sink_inflight_);
-        if (sink) sink->Release();   /* weak, like graph_ */
+        if (had_prev) ds::weak_drain(&graph_);
+        if (had_prev_sink) ds::weak_drain(&sink_);
+        if (sink) { tt::AppCall app; sink->Release(); }   /* weak, like graph_ */
         return S_OK;
     }
     HRESULT WINAPI QueryVendorInfo(WCHAR **info) override
@@ -15732,7 +15680,6 @@ public:
     std::u16string user_name_;
     BOOL muted_ = FALSE, locked_ = FALSE;
     void *timeline_ = nullptr;
-    uint32_t tl_inflight_ = 0;   /* GetTimeline readers (drained by SetTimeline) */
     AMTimelineGroupTearOff group_to_{ this };
     double output_fps_ = 15.0;
     std::u16string group_name_;
@@ -15920,6 +15867,7 @@ public:
     HRESULT WINAPI GetTimelineNoRef(void **tl) override
     {
         if (!tl || !tt_mem_writable(tl, sizeof(*tl))) return E_POINTER;
+    *tl = nullptr;
         pthread_mutex_lock(&lock_);
         void *p = timeline_;
         pthread_mutex_unlock(&lock_);
@@ -15944,19 +15892,25 @@ HRESULT WINAPI AMTimelineGroupTearOff::SetTimeline(IAMTimeline_ *tl)
     pthread_mutex_lock(&owner_->lock_);
     owner_->timeline_ = tl;
     pthread_mutex_unlock(&owner_->lock_);
-    ds_drain_inflight(&owner_->tl_inflight_);
+    ds::weak_drain(&owner_->timeline_);
     return S_OK;
 }
 HRESULT WINAPI AMTimelineGroupTearOff::GetTimeline(IAMTimeline_ **tl)
 {
     if (!tl || !tt_mem_writable(tl, sizeof(*tl))) return E_POINTER;
-    pthread_mutex_lock(&owner_->lock_);
-    auto *t = static_cast<IAMTimeline_ *>(owner_->timeline_);
-    if (t) __atomic_add_fetch(&owner_->tl_inflight_, 1, __ATOMIC_ACQ_REL);
-    pthread_mutex_unlock(&owner_->lock_);
+    *tl = nullptr;
+    tt::UnwindUndo u(nullptr, ds::weak_pin_undo, true);
+    IAMTimeline_ *t = nullptr;
+    ds::WeakStripe *st = nullptr;
+    {
+        tt::ScopedLock l(owner_->lock_);
+        t = static_cast<IAMTimeline_ *>(owner_->timeline_);
+        if (t) st = ds::weak_pin_enter(&owner_->timeline_, u);
+    }
+    if (t && !st) return E_OUTOFMEMORY;
     if (t) {
-        t->AddRef();
-        __atomic_sub_fetch(&owner_->tl_inflight_, 1, __ATOMIC_RELEASE);
+        { tt::AppCall app; t->AddRef(); }
+        ds::weak_pin_leave(st, u);
     }
     *tl = t;
     return t ? S_OK : E_NOINTERFACE;

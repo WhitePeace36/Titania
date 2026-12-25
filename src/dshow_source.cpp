@@ -16,6 +16,7 @@
  */
 #include "dshow.h"
 #include "mf_ffmpeg.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/dib.h"
 #include "util/file_url.h"
@@ -682,9 +683,11 @@ public:
     LONGLONG t0_ = 0;                       /* the container's start time (100 ns) */
     LONGLONG duration_ = 0;
     /* streaming */
+    pthread_mutex_t state_lock_;
     pthread_mutex_t q_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t q_cond_ = PTHREAD_COND_INITIALIZER;
     bool quit_ = false, streaming_ = false, stopping_ = false;
+    uint32_t stop_gen_ = 0;
     HANDLE demux_ = nullptr;
     std::vector<SplitOut *> streams_;       /* the pins being streamed (connected, decoder open) */
     LONGLONG start_ = 0, stop_ = 0;         /* media times of the segment */
@@ -692,13 +695,22 @@ public:
     LONGLONG position_ = 0;                 /* media time of the last delivered sample */
     LONG delivered_ = 0;                    /* samples delivered since the segment started */
     bool has_video_ = false;                /* a connected video pin sets the position */
-    Splitter() : BaseFilter(CLSID_TtFFmpegSplitter), in_(new SplitIn(this)) { pins_.push_back(in_); }
+    Splitter() : BaseFilter(CLSID_TtFFmpegSplitter), in_(new SplitIn(this))
+    {
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&state_lock_, &a);
+        pthread_mutexattr_destroy(&a);
+        pins_.push_back(in_);
+    }
     ~Splitter()
     {
         for (auto *p : dead_) delete p;
         close();
         pthread_cond_destroy(&q_cond_);
         pthread_mutex_destroy(&q_lock_);
+        pthread_mutex_destroy(&state_lock_);
     }
     void destroy() override { stop_streaming(); }
     void close()
@@ -826,74 +838,203 @@ public:
             if (pkt) av.av_packet_free(&pkt);
         }
     }
-    /* starts delivering from start_ (filter lock held) */
-    void start_streaming()
+    void snap_allocs(tt::CallRefs &refs, std::vector<IMemAllocator_ *> &out)
     {
-        if (streaming_ || !fmt_) return;
-        std::vector<SplitOut *> act = active();
-        if (act.empty()) return;
-        LONGLONG target = start_ + t0_;
-        av.av_seek_frame(fmt_, -1, target / 10, AVSEEK_FLAG_BACKWARD);
-        streams_.clear();
-        std::vector<SplitOut *> dead;
-        for (auto *o : act) {
-            /* a stream whose decoder does not open ends at once (bug: its thread ran with no decoder) */
-            if (!o->dec_ && !o->raw_ && !o->open_decoder()) { dead.push_back(o); continue; }
-            streams_.push_back(o);
-            if (o->dec_) av.avcodec_flush_buffers(o->dec_);
-            o->palette_due_ = true;
-            if (o->swr_) av.swr_free(&o->swr_);
-            o->next_audio_ = -1;
-            o->eof_ = false;
-            o->discont_ = true;
-            o->deliver_new_segment(start_, stop_, rate_);
+        std::vector<SplitOut *> outs;
+        { tt::ScopedLock l(lock_); outs = outs_; }
+        for (auto *o : outs) {
+            if (IMemAllocator_ *a = ds::weak_addref(&lock_, &o->alloc_, &o->alloc_)) {
+                refs.hold(a);
+                out.push_back(a);
+            }
         }
-        quit_ = false;
-        has_video_ = false;
-        for (auto *o : streams_) has_video_ = has_video_ || o->video_;
-        delivered_ = 0;
-        position_ = start_;
-        streaming_ = true;
-        if (!streams_.empty()) demux_ = thread_start(demux, this);
-        for (auto *o : streams_) o->thread_ = thread_start(SplitOut::thread, o);
-        /* the end of stream from the pin's own thread: a paused renderer holds EndOfStream until Run */
-        for (auto *o : dead) {
+    }
+    /* starts delivering from start_ (state_lock_ held; lock_ dropped across downstream NewSegment) */
+    void start_streaming(uint32_t gen)
+    {
+        tt::CallRefs refs;
+        std::vector<SplitOut *> streams_snap, dead_snap;
+        LONGLONG seg_start = 0, seg_stop = 0;
+        double seg_rate = 1.0;
+        {
+            tt::ScopedLock l(lock_);
+            if (streaming_ || !fmt_ || stop_gen_ != gen) return;
+            std::vector<SplitOut *> act = active();
+            if (act.empty()) return;
+            LONGLONG target = start_ + t0_;
+            av.av_seek_frame(fmt_, -1, target / 10, AVSEEK_FLAG_BACKWARD);
+            streams_.clear();
+            for (auto *o : act) {
+                /* a stream whose decoder does not open ends at once (bug: its thread ran with no decoder) */
+                if (!o->dec_ && !o->raw_ && !o->open_decoder()) { dead_snap.push_back(o); continue; }
+                streams_.push_back(o);
+                if (o->dec_) av.avcodec_flush_buffers(o->dec_);
+                o->palette_due_ = true;
+                if (o->swr_) av.swr_free(&o->swr_);
+                o->next_audio_ = -1;
+                o->eof_ = false;
+                o->discont_ = true;
+            }
+            streams_snap = streams_;
+            seg_start = start_; seg_stop = stop_; seg_rate = rate_;
+            quit_ = false;
+            has_video_ = false;
+            for (auto *o : streams_) has_video_ = has_video_ || o->video_;
+            delivered_ = 0;
+            position_ = start_;
+        }
+        for (auto *o : streams_snap) {
+            IPin_ *peer = nullptr;
+            if (o->ConnectedTo(&peer) >= 0 && peer) {
+                refs.hold(peer);
+                tt::AppCall app;
+                peer->NewSegment(seg_start, seg_stop, seg_rate);
+            }
+        }
+        for (auto *o : dead_snap) {
             tt_log("dshow: no decoder for stream %d of the splitter\n", o->index_);
-            o->deliver_new_segment(start_, stop_, rate_);
-            o->thread_ = thread_start(SplitOut::thread, o);
+            IPin_ *peer = nullptr;
+            if (o->ConnectedTo(&peer) >= 0 && peer) {
+                refs.hold(peer);
+                tt::AppCall app;
+                peer->NewSegment(seg_start, seg_stop, seg_rate);
+            }
+        }
+        {
+            tt::ScopedLock l(lock_);
+            if (streaming_ || !fmt_ || stop_gen_ != gen) return;
+            streaming_ = true;
+            if (!streams_.empty()) demux_ = thread_start(demux, this);
+            for (auto *o : streams_) o->thread_ = thread_start(SplitOut::thread, o);
+            /* the end of stream from the pin's own thread: a paused renderer holds EndOfStream until Run */
+            for (auto *o : dead_snap) o->thread_ = thread_start(SplitOut::thread, o);
         }
     }
     void stop_streaming()
     {
-        if (!streaming_ || stopping_) return;
-        stopping_ = true;   /* the joins handle sent messages: the program can call Stop, Run or a seek again */
-        pthread_mutex_lock(&q_lock_);
-        quit_ = true;
-        pthread_cond_broadcast(&q_cond_);
-        pthread_mutex_unlock(&q_lock_);
-        thread_join(demux_); demux_ = nullptr;
-        for (auto *o : outs_) {
-            thread_join(o->thread_); o->thread_ = nullptr;
-            for (auto *p : o->q_) av.av_packet_free(&p);
-            o->q_.clear();
+        HANDLE demux_h = nullptr;
+        std::vector<HANDLE> pin_threads;
+        {
+            tt::ScopedLock l(lock_);
+            if (!streaming_ || stopping_) return;
+            stopping_ = true;   /* the joins handle sent messages: the program can call Stop, Run or a seek again */
+            pthread_mutex_lock(&q_lock_);
+            quit_ = true;
+            pthread_cond_broadcast(&q_cond_);
+            pthread_mutex_unlock(&q_lock_);
+            demux_h = demux_;
+            demux_ = nullptr;
+            for (auto *o : outs_) {
+                if (o->thread_) {
+                    pin_threads.push_back(o->thread_);
+                    o->thread_ = nullptr;
+                }
+            }
         }
-        streaming_ = stopping_ = false;
+        thread_join(demux_h);
+        for (HANDLE h : pin_threads) thread_join(h);
+        {
+            tt::ScopedLock l(lock_);
+            for (auto *o : outs_) {
+                for (auto *p : o->q_) av.av_packet_free(&p);
+                o->q_.clear();
+            }
+            streaming_ = stopping_ = false;
+        }
     }
-    HRESULT on_pause() override
+    /* Override Stop/Pause/Run directly so lock_ is never held across Decommit/Commit,
+     * NewSegment, or message-pumping thread_join (prevents AB-BA deadlock with downstream Receive). */
+    HRESULT WINAPI Stop() override
     {
-        if (state_ == State_Stopped) start_streaming();
+        tt::UnwindLock sl(state_lock_);
+        tt::CallRefs refs;
+        std::vector<IMemAllocator_ *> allocs;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == State_Stopped && !streaming_) return S_OK;
+            state_ = State_Stopped;
+            stop_gen_++;
+            cond_broadcast();
+        }
+        snap_allocs(refs, allocs);
+        for (auto *a : allocs) { tt::AppCall app; a->Decommit(); }
+        stop_streaming();
         return S_OK;
     }
-    HRESULT on_stop() override { stop_streaming(); return S_OK; }
-    /* a new position while streaming: flush, seek, new segment */
+    HRESULT WINAPI Pause() override
+    {
+        tt::UnwindLock sl(state_lock_);
+        tt::CallRefs refs;
+        std::vector<IMemAllocator_ *> allocs;
+        bool from_stop = false;
+        uint32_t gen = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == State_Paused) return S_OK;
+            from_stop = (state_ == State_Stopped);
+            gen = stop_gen_;
+        }
+        if (from_stop) {
+            snap_allocs(refs, allocs);
+            for (auto *a : allocs) { tt::AppCall app; a->Commit(); }
+            start_streaming(gen);
+        }
+        {
+            tt::ScopedLock l(lock_);
+            if (stop_gen_ == gen) {
+                state_ = State_Paused;
+                cond_broadcast();
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Run(REFERENCE_TIME start) override
+    {
+        tt::UnwindLock sl(state_lock_);
+        bool from_stop = false;
+        {
+            tt::ScopedLock l(lock_);
+            from_stop = (state_ == State_Stopped);
+        }
+        if (from_stop) {
+            HRESULT hr = Pause();
+            if (hr < 0) return hr;
+        }
+        {
+            tt::ScopedLock l(lock_);
+            BaseFilter::start_ = start;
+            if (state_ == State_Running) return S_OK;
+            state_ = State_Running;
+            cond_broadcast();
+        }
+        return S_OK;
+    }
+    /* a new position while streaming: flush, seek, new segment (state_lock_ held, lock_ not held) */
     void restart()
     {
-        if (state_ == State_Stopped || !streaming_) return;
-        std::vector<SplitOut *> act = active();
-        for (auto *o : act) o->deliver_begin_flush();
+        std::vector<SplitOut *> act;
+        uint32_t gen = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == State_Stopped || !streaming_) return;
+            gen = stop_gen_;
+            act = active();
+        }
+        tt::CallRefs refs;
+        std::vector<IPin_ *> peers;
+        for (auto *o : act) {
+            IPin_ *p = nullptr;
+            if (o->ConnectedTo(&p) >= 0 && p) { refs.hold(p); peers.push_back(p); }
+        }
+        for (auto *p : peers) { tt::AppCall app; p->BeginFlush(); }
         stop_streaming();
-        for (auto *o : act) o->deliver_end_flush();
-        if (state_ != State_Stopped) start_streaming();   /* a message handled in the join can have stopped the filter */
+        for (auto *p : peers) { tt::AppCall app; p->EndFlush(); }
+        bool resume = false;
+        {
+            tt::ScopedLock l(lock_);
+            resume = (state_ != State_Stopped && stop_gen_ == gen);
+        }
+        if (resume) start_streaming(gen);   /* a message handled in the join can have stopped the filter */
     }
 };
 
@@ -1261,22 +1402,31 @@ HRESULT SplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWOR
 {
     DWORD cp = cf & AM_SEEKING_PositioningBitsMask, sp = sf & AM_SEEKING_PositioningBitsMask;
     if ((cp && !cur) || (sp && !stop) || seek_ptr_bad(cur, cf) || seek_ptr_bad(stop, sf)) return E_POINTER;
-    tt::UnwindLock l(s_->lock_);   /* restart() flushes the filters downstream */
-    LONGLONG nc = s_->start_, ns = s_->stop_;
-    if (cp == AM_SEEKING_AbsolutePositioning) nc = *cur;
-    else if (cp == AM_SEEKING_RelativePositioning) nc = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED) + *cur;
-    else if (cp) return E_INVALIDARG;
-    if (sp == AM_SEEKING_AbsolutePositioning) ns = *stop;
-    else if (sp == AM_SEEKING_RelativePositioning) ns = s_->stop_ + *stop;
-    else if (sp == AM_SEEKING_IncrementalPositioning) ns = nc + *stop;
-    if (nc < 0) nc = 0;
-    if (s_->duration_ > 0 && nc > s_->duration_) nc = s_->duration_;
-    if (ns > s_->duration_ && s_->duration_ > 0) ns = s_->duration_;
-    bool seek = cp != 0;
-    /* the same seek through another renderer (video and audio both pass it up): done once */
-    if (seek && nc == s_->start_ && __atomic_load_n(&s_->delivered_, __ATOMIC_RELAXED) == 0 && ns == s_->stop_) seek = false;
-    s_->start_ = nc; s_->stop_ = ns;
-    if (seek) { __atomic_store_n(&s_->position_, nc, __ATOMIC_RELAXED); s_->restart(); }
+    LONGLONG in_cur = cp ? *cur : 0;
+    LONGLONG in_stop = sp ? *stop : 0;
+    tt::UnwindLock sl(s_->state_lock_);   /* restart() flushes the filters downstream off s_->lock_ */
+    LONGLONG nc = 0, ns = 0;
+    bool seek = false;
+    {
+        tt::ScopedLock l(s_->lock_);
+        nc = s_->start_;
+        ns = s_->stop_;
+        if (cp == AM_SEEKING_AbsolutePositioning) nc = in_cur;
+        else if (cp == AM_SEEKING_RelativePositioning) nc = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED) + in_cur;
+        else if (cp) return E_INVALIDARG;
+        if (sp == AM_SEEKING_AbsolutePositioning) ns = in_stop;
+        else if (sp == AM_SEEKING_RelativePositioning) ns = s_->stop_ + in_stop;
+        else if (sp == AM_SEEKING_IncrementalPositioning) ns = nc + in_stop;
+        if (nc < 0) nc = 0;
+        if (s_->duration_ > 0 && nc > s_->duration_) nc = s_->duration_;
+        if (ns > s_->duration_ && s_->duration_ > 0) ns = s_->duration_;
+        seek = cp != 0;
+        /* the same seek through another renderer (video and audio both pass it up): done once */
+        if (seek && nc == s_->start_ && __atomic_load_n(&s_->delivered_, __ATOMIC_RELAXED) == 0 && ns == s_->stop_) seek = false;
+        s_->start_ = nc; s_->stop_ = ns;
+        if (seek) __atomic_store_n(&s_->position_, nc, __ATOMIC_RELAXED);
+    }
+    if (seek) s_->restart();
     if (cp && (cf & AM_SEEKING_ReturnTime)) *cur = nc;
     if (sp && (sf & AM_SEEKING_ReturnTime)) *stop = ns;
     return S_OK;

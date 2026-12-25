@@ -11,6 +11,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/rwlock.h"
 #include "util/unwind_lock.h"
 #include <sched.h>
@@ -76,8 +77,6 @@ public:
 static pthread_rwlock_t g_slot_mu = PTHREAD_RWLOCK_INITIALIZER;
 /* Immortal heap-allocated slot table: never runs ~unordered_map() / COM Release() at host exit(). */
 static std::unordered_map<const void *, DShowBox *> *g_slots = nullptr;
-struct alignas(64) QfiStripe { LONG count; };
-static QfiStripe g_graph_qfi_inflight[64] = {};
 
 static std::unordered_map<const void *, DShowBox *> *slots_map_locked()
 {
@@ -140,6 +139,53 @@ static tt::IUnknown *slot_addref(const void *key)
     return box->p;
 }
 } // namespace
+
+struct alignas(64) WeakStripe {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    uint32_t count = 0;
+    uint32_t waiters = 0;
+};
+static WeakStripe g_weak_stripes[64];
+static inline WeakStripe *weak_stripe(const void *key) { return &g_weak_stripes[((uintptr_t)key >> 6) & 63u]; }
+
+void weak_pin_undo(void *arg)
+{
+    if (!arg) return;
+    auto *st = static_cast<WeakStripe *>(arg);
+    tt::ScopedLock l(st->mu);
+    tt_pin_drop(st);
+    --st->count;
+    if (st->waiters) pthread_cond_broadcast(&st->cv);
+}
+WeakStripe *weak_pin_enter(const void *key, tt::UnwindUndo &u)
+{
+    WeakStripe *st = weak_stripe(key);
+    tt::ScopedLock l(st->mu);
+    if (!tt_pin_add(st)) return nullptr;
+    st->count++;
+    u.held(st);
+    return st;
+}
+void weak_pin_leave(WeakStripe *st, tt::UnwindUndo &u)
+{
+    tt::ScopedLock l(st->mu);
+    tt_pin_drop(st);
+    --st->count;
+    if (st->waiters) pthread_cond_broadcast(&st->cv);
+    u.end();
+}
+void weak_drain(const void *key)
+{
+    tt_undo_left();
+    WeakStripe *st = weak_stripe(key);
+    tt::ScopedLock l(st->mu);
+    uint32_t own = tt_pin_count(st);
+    st->waiters++;
+    while (st->count > own && !tt_process_only_exiter())
+        pthread_cond_wait(&st->cv, &st->mu);
+    st->waiters--;
+}
 
 /* ================================================================== helpers */
 
@@ -1049,7 +1095,12 @@ HRESULT OutputPin::Disconnect()
         mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
         on_disconnect();
     }
-    if (alloc) { alloc->Decommit(); alloc->Release(); }
+    if (alloc) {
+        weak_drain(&alloc_);
+        tt::AppCall app;
+        alloc->Decommit();
+        alloc->Release();
+    }
     if (input) input->Release();
     peer_box.reset();
     return S_OK;
@@ -1404,18 +1455,23 @@ HRESULT BaseFilter::FindPin(const WCHAR *id, IPin_ **pin)
 HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
 {
     if (!info) return E_POINTER;
-    size_t stripe = ((uintptr_t)this >> 6) & 63u;
+    tt_guest_touch(info, sizeof(*info));
+    WCHAR nm[128];
+    tt::UnwindUndo u(nullptr, weak_pin_undo, true);
     IFilterGraph_ *g = nullptr;
+    WeakStripe *st = nullptr;
     {
-        tt::UnwindLock l(lock_);
-        wcopy(info->achName, 128, name_);
+        tt::ScopedLock l(lock_);
+        wcopy(nm, 128, name_);
         g = graph_;
-        if (g) __atomic_add_fetch(&g_graph_qfi_inflight[stripe].count, 1, __ATOMIC_ACQ_REL);
+        if (g) st = weak_pin_enter(&graph_, u);
     }
+    if (g && !st) { info->achName[0] = 0; info->pGraph = nullptr; return E_OUTOFMEMORY; }
     if (g) {
-        g->AddRef();
-        __atomic_sub_fetch(&g_graph_qfi_inflight[stripe].count, 1, __ATOMIC_RELEASE);
+        { tt::AppCall app; g->AddRef(); }
+        weak_pin_leave(st, u);
     }
+    wcopy(info->achName, 128, nm);
     info->pGraph = g;
     return S_OK;
 }
@@ -1424,7 +1480,10 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
     WCHAR nm[128];
     wcopy(nm, 128, name);   /* the program's string: before anything changes */
     IMediaEventSink_ *sink = nullptr;
-    if (graph && graph->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
+    if (graph) {
+        tt::AppCall app;
+        if (graph->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
+    }
     bool had_prev = false, had_prev_sink = false;
     {
         tt::ScopedLock l(lock_);
@@ -1436,29 +1495,19 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
         pthread_mutex_unlock(&sink_lock_);
         wcopy(name_, 128, nm);
     }
-    auto wait_inflight = [](auto *counter) {
-        unsigned spins = 0;
-        while (__atomic_load_n(counter, __ATOMIC_ACQUIRE) > 0) {
-            if (spins < 64) {
-                __builtin_ia32_pause();
-            } else if (spins < 128) {
-                sched_yield();
-            } else {
-                struct timespec ts = { 0, 50000 }; /* 50 us */
-                nanosleep(&ts, nullptr);
-            }
-            ++spins;
-        }
-    };
-    if (had_prev) {
-        size_t stripe = ((uintptr_t)this >> 6) & 63u;
-        wait_inflight(&g_graph_qfi_inflight[stripe].count);
-    }
-    if (had_prev_sink) {
-        wait_inflight(&sink_inflight_);
-    }
-    if (sink) sink->Release();   /* weak, like graph_ */
+    if (had_prev) weak_drain(&graph_);
+    if (had_prev_sink) weak_drain(&sink_);
+    if (sink) { tt::AppCall app; sink->Release(); }   /* weak, like graph_ */
     return S_OK;
+}
+void BaseFilter::notify(LONG code, LONG_PTR p1, LONG_PTR p2)
+{
+    IMediaEventSink_ *s = weak_addref(&sink_lock_, &sink_, &sink_);
+    if (!s) return;
+    tt::CallRefs refs;
+    refs.hold(s);
+    tt::AppCall app;
+    s->Notify(code, p1, p2);
 }
 
 IMediaSeeking_ *PassThruSeeking::up()

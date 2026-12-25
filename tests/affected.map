@@ -12583,3 +12583,13 @@ src/dwrite_analysis.cpp              ^test_h9_w2c_dwrite_1440\b
 src/dwrite_fallback.cpp              ^test_h9_w2c_dwrite_1440\b
 src/dwrite_fontset.cpp               ^test_h9_w2c_dwrite_1440\b
 tests/test_h9_w2c_dwrite_1440.c      ^test_h9_w2c_dwrite_1440\b
+# test_h9_w3c_dshow_io_1440: H9C-7, H9C-10, H9A-3, H9C-14
+src/dshow.h                          ^test_h9_w3c_dshow_io_1440\b
+src/dshow_base.cpp                   ^test_h9_w3c_dshow_io_1440\b
+src/dshow_classes.cpp                ^test_h9_w3c_dshow_io_1440\b
+src/dshow_source.cpp                 ^test_h9_w3c_dshow_io_1440\b
+src/kernel32_p3_ext.cpp              ^test_h9_w3c_dshow_io_1440\b
+src/mf_ext.cpp                       ^test_h9_w3c_dshow_io_1440\b
+src/dplay.cpp                        ^test_h9_w3c_dshow_io_1440\b
+src/opcservices.cpp                  ^test_h9_w3c_dshow_io_1440\b
+tests/test_h9_w3c_dshow_io_1440.c    ^test_h9_w3c_dshow_io_1440\b

@@ -2221,7 +2221,7 @@ static bool mailslot_pop_msg_locked(mailslot_core *c, ULONG max_len, std::vector
         const uint64_t dead = c->hdr->read_off > base ? c->hdr->read_off - base : 0;
         const uint64_t rem = c->hdr->write_off >= c->hdr->read_off ? c->hdr->write_off - c->hdr->read_off : 0;
         if (dead >= (1u << 20) && dead >= rem) {
-            BYTE tmp[65536];
+            BYTE tmp[8192];
             uint64_t moved = 0;
             bool ok = true;
             while (moved < rem) {

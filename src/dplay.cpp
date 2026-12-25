@@ -27,6 +27,7 @@
 #include "com.h"
 #include <unordered_set>
 #include <algorithm>
+#include <memory>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cctype>
@@ -3207,6 +3208,8 @@ static void *dp4_recv_worker(void *vp)
         udp_fd = s->udp_fd;
         peers.swap(s->peer_fds);
     }
+    std::unique_ptr<uint8_t[]> dbuf(udp_fd >= 0 ? new (std::nothrow) uint8_t[65536] : nullptr);
+    if (!dbuf) udp_fd = -1;
     while (!s->recv_stop.load(std::memory_order_acquire) &&
            !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) {
         std::vector<struct pollfd> pfds;
@@ -3240,11 +3243,10 @@ static void *dp4_recv_worker(void *vp)
         }
         if (udp_fd >= 0) {
             if (pfds[idx].revents & POLLIN) {
-                uint8_t dbuf[65536];
                 for (;;) {
-                    ssize_t n = recvfrom(udp_fd, dbuf, sizeof(dbuf), 0, nullptr, nullptr);
+                    ssize_t n = recvfrom(udp_fd, dbuf.get(), 65536, 0, nullptr, nullptr);
                     if (n < 0) { if (errno == EINTR) continue; break; }
-                    dp4_handle_udp_dgram(s, dbuf, (size_t)n);
+                    dp4_handle_udp_dgram(s, dbuf.get(), (size_t)n);
                 }
             }
             idx++;
