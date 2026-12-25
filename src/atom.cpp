@@ -928,13 +928,19 @@ static bool integral(const void *p, ATOM_ *atom)
  * (bug: it was read as UTF-8, a 1252 or Shift-JIS name became another atom than its W form) */
 static size_t from_ansi(const char *s, WCHAR *buf)
 {
-    size_t n = strlen(s);
-    if (!n || n > 0x7FFFFFFF) return 0;
-    int w = tt_acp_to_utf16(s, (int)n, nullptr, 0);
+    constexpr size_t MAX_ANSI = MAX_ATOM_LEN * 4 + 1;
+    size_t n = 0;
+    if (!tt_safe_cstrnlen(s, MAX_ANSI, &n) || !n) return 0;
+    char snap[MAX_ANSI];
+    if (!tt_peek_copy(snap, s, n)) return 0;
+    n = strnlen(snap, n);
+    if (!n) return 0;
+    int w = tt_acp_to_utf16(snap, (int)n, nullptr, 0);
     if (w <= 0 || w > MAX_ATOM_LEN) return 0;
-    tt_acp_to_utf16(s, (int)n, buf, w);
-    buf[w] = 0;
-    return (size_t)w;
+    int got = tt_acp_to_utf16(snap, (int)n, buf, w);
+    if (got <= 0 || got > w) return 0;
+    buf[got] = 0;
+    return (size_t)got;
 }
 
 static WINAPI ATOM_ tt_GlobalAddAtomW(const WCHAR *s)

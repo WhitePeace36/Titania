@@ -100,6 +100,23 @@ static DWORD WINAPI atom_race_worker(LPVOID arg)
     return 0;
 }
 
+struct atom_mut_ctx {
+    char *buf;
+    volatile LONG stop;
+    volatile LONG flips;
+};
+
+static DWORD WINAPI atom_mut_worker(LPVOID arg)
+{
+    struct atom_mut_ctx *c = (struct atom_mut_ctx *)arg;
+    int f = 0;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        c->buf[8] = (f++ & 1) ? '\0' : 'A';
+        InterlockedIncrement(&c->flips);
+    }
+    return 0;
+}
+
 static void test_h13t4_atom(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -189,6 +206,87 @@ static void test_h13t4_atom(void)
     CloseHandle(th[0]);
     CloseHandle(th[1]);
     CHECK(ctx.ops > 0, "atom race ran ops=%ld", (long)ctx.ops);
+
+    /* (c) SIB-BA-30 (src/atom.cpp from_ansi): guard-page OOB strlen + concurrent src mutation uninit stack */
+    {
+        char *gend = NULL;
+        char *gbase = alloc_guarded_rw(1, &gend);
+        CHECK(gbase != NULL, "alloc_guarded_rw global atom A");
+        if (gbase) {
+            char *u2000 = gend - 2000;
+            memset(u2000, 'G', 2000);
+            g_arm = 1;
+            if (setjmp(g_jb) == 0) {
+                SetLastError(0);
+                ATOM ga = GlobalAddAtomA(u2000);
+                DWORD gle = GetLastError();
+                g_arm = 0;
+                CHECK(ga == 0 && gle == ERROR_INVALID_PARAMETER,
+                      "GlobalAddAtomA(2000 non-NUL) ga=%u gle=%lu", (unsigned)ga, (unsigned long)gle);
+            } else {
+                CHECK(0, "GlobalAddAtomA(2000 non-NUL) faulted on guard page");
+            }
+
+            g_arm = 1;
+            if (setjmp(g_jb) == 0) {
+                SetLastError(0);
+                ATOM ga = GlobalFindAtomA(u2000);
+                DWORD gle = GetLastError();
+                g_arm = 0;
+                CHECK(ga == 0 && gle == ERROR_INVALID_PARAMETER,
+                      "GlobalFindAtomA(2000 non-NUL) ga=%u gle=%lu", (unsigned)ga, (unsigned long)gle);
+            } else {
+                CHECK(0, "GlobalFindAtomA(2000 non-NUL) faulted on guard page");
+            }
+
+            /* Boundary: 255 ASCII chars + NUL abutting PAGE_NOACCESS succeeds */
+            char *v255 = gend - 256;
+            memset(v255, 'V', 255);
+            v255[255] = '\0';
+            ATOM va = GlobalAddAtomA(v255);
+            CHECK(va >= 0xC000, "GlobalAddAtomA(255+NUL) va=%u", (unsigned)va);
+            if (va >= 0xC000) {
+                CHECK(GlobalFindAtomA(v255) == va, "GlobalFindAtomA(255+NUL)");
+                GlobalDeleteAtom(va);
+            }
+            VirtualFree(gbase, 0, MEM_RELEASE);
+        }
+
+        /* Concurrent guest src mutation: atom name stored must never contain uninitialized stack bytes */
+        char mut_buf[64];
+        memcpy(mut_buf, "AtomMut_", 8);
+        memset(mut_buf + 8, 'A', 40);
+        mut_buf[48] = '\0';
+        struct atom_mut_ctx mc = { mut_buf, 0, 0 };
+        HANDLE mth = CreateThread(NULL, 0, atom_mut_worker, &mc, 0, NULL);
+        int bad_chars = 0;
+        int added = 0;
+        for (int i = 0; i < 1500; i++) {
+            ATOM ga = GlobalAddAtomA(mut_buf);
+            if (ga >= 0xC000) {
+                added++;
+                WCHAR out[256];
+                memset(out, 0xCC, sizeof(out));
+                UINT got = GlobalGetAtomNameW(ga, out, 256);
+                if (got != 8 && got != 48) {
+                    bad_chars++;
+                } else {
+                    const WCHAR pfx[8] = { L'A', L't', L'o', L'm', L'M', L'u', L't', L'_' };
+                    if (memcmp(out, pfx, sizeof(pfx)) != 0) bad_chars++;
+                    for (UINT k = 8; k < got; k++) {
+                        if (out[k] != L'A') { bad_chars++; break; }
+                    }
+                }
+                GlobalDeleteAtom(ga);
+            }
+        }
+        InterlockedExchange(&mc.stop, 1);
+        WaitForSingleObject(mth, 5000);
+        CloseHandle(mth);
+        CHECK(mc.flips > 0 && added > 0 && bad_chars == 0,
+              "GlobalAddAtomA concurrent mutation flips=%ld added=%d bad=%d",
+              (long)mc.flips, added, bad_chars);
+    }
 }
 
 struct prot_toggle_ctx {
@@ -432,7 +530,59 @@ static void test_h13t5_and_h13t22_dbgeng(void)
             VirtualFree(buf, 0, MEM_RELEASE);
         }
 
-        /* R1 review regression: remote (!self_target) IDebugDataSpaces::ReadVirtual on both x64 and non-LAA i386 */
+        /* SIB-BA-17 (src/dbgeng.cpp ds_SearchVirtual + pointer R/W on non-LAA i386 & x64) */
+        typedef HRESULT (WINAPI *search_virt_fn)(void *, uint64_t, uint64_t, void *, ULONG, ULONG, uint64_t *);
+        typedef HRESULT (WINAPI *rd_ptrs_fn)(void *, ULONG, uint64_t, uint64_t *);
+        typedef HRESULT (WINAPI *wr_ptrs_fn)(void *, ULONG, uint64_t, uint64_t *);
+        {
+            const SIZE_T span = 32u * 1024u * 1024u;
+            char *rsv = (char *)VirtualAlloc(NULL, span, MEM_RESERVE, PAGE_NOACCESS);
+            CHECK(rsv != NULL, "VirtualAlloc 32MiB reserve for SearchVirtual");
+            if (rsv) {
+                char *tail = (char *)VirtualAlloc(rsv + span - 4096, 4096, MEM_COMMIT, PAGE_READWRITE);
+                CHECK(tail != NULL, "VirtualAlloc commit tail page");
+                if (tail) {
+                    const char pat[8] = { 'D', 'B', 'G', 'S', 'R', 'C', 'H', '!' };
+                    memcpy(tail + 4096 - 256, pat, sizeof(pat));
+                    uint64_t expected = (uint64_t)(uintptr_t)(tail + 4096 - 256);
+                    uint64_t match = 0;
+                    DWORD t0 = GetTickCount();
+                    HRESULT hr_sv = ((search_virt_fn)dsvtbl[5])(ds, (uint64_t)(uintptr_t)rsv, span,
+                                                                 (void *)pat, (ULONG)sizeof(pat), 1, &match);
+                    DWORD dt = GetTickCount() - t0;
+                    CHECK(hr_sv == S_OK && match == expected && dt < 1000,
+                          "SearchVirtual(32MiB reserved+tail) hr=%#lx match=%#llx exp=%#llx dt=%lums",
+                          (unsigned long)hr_sv, (unsigned long long)match,
+                          (unsigned long long)expected, (unsigned long)dt);
+
+                    /* Also verify ReadPointersVirtual / WritePointersVirtual (count >= 2) via GuestScratch
+                     * and that WriteVirtual cleanly rejects an unreadable guest buf. */
+                    uintptr_t slots[2] = { 0, 0 };
+                    uint64_t wvals[2] = {
+                        (sizeof(void *) == 8) ? 0x0123456789ABCDEFull : 0x12345678ull,
+                        (sizeof(void *) == 8) ? 0xFEDCBA9876543210ull : 0x9ABCDEF0ull
+                    };
+                    uint64_t rvals[2] = { 0, 0 };
+                    HRESULT hr_wp = ((wr_ptrs_fn)dsvtbl[9])(ds, 2, (uint64_t)(uintptr_t)slots, wvals);
+                    HRESULT hr_rp = ((rd_ptrs_fn)dsvtbl[8])(ds, 2, (uint64_t)(uintptr_t)slots, rvals);
+                    CHECK(hr_wp == S_OK && hr_rp == S_OK &&
+                          rvals[0] == wvals[0] && rvals[1] == wvals[1] &&
+                          (uint64_t)slots[0] == wvals[0] && (uint64_t)slots[1] == wvals[1],
+                          "Write/ReadPointersVirtual(2) hr_w=%#lx hr_r=%#lx r0=%#llx r1=%#llx",
+                          (unsigned long)hr_wp, (unsigned long)hr_rp,
+                          (unsigned long long)rvals[0], (unsigned long long)rvals[1]);
+
+                    typedef HRESULT (WINAPI *write_virt_fn)(void *, uint64_t, void *, ULONG, ULONG *);
+                    ULONG wgot = 99;
+                    HRESULT hr_wv_bad = ((write_virt_fn)dsvtbl[4])(ds, (uint64_t)(uintptr_t)tail, rsv, 16, &wgot);
+                    CHECK(hr_wv_bad == E_INVALIDARG,
+                          "WriteVirtual(unreadable buf) expected E_INVALIDARG, got %#lx", (unsigned long)hr_wv_bad);
+                }
+                VirtualFree(rsv, 0, MEM_RELEASE);
+            }
+        }
+
+        /* R1 review regression: remote (!self_target) IDebugDataSpaces::ReadVirtual & SearchVirtual on both x64 and non-LAA i386 */
         {
             char exe[MAX_PATH] = { 0 };
             DWORD pid = GetCurrentProcessId();
@@ -468,6 +618,12 @@ static void test_h13t5_and_h13t22_dbgeng(void)
                             CHECK(hr_rv == S_OK && got == 2 && mz[0] == 'M' && mz[1] == 'Z',
                                   "remote ReadVirtual(MZ) hr=%#lx got=%lu mz=%02x%02x",
                                   (unsigned long)hr_rv, (unsigned long)got, (unsigned char)mz[0], (unsigned char)mz[1]);
+                            uint64_t rmatch = 0;
+                            char mz_pat[2] = { 'M', 'Z' };
+                            HRESULT hr_rsv = ((search_virt_fn)dsvtbl[5])(ds, mod_base, 64, mz_pat, 2, 1, &rmatch);
+                            CHECK(hr_rsv == S_OK && rmatch == mod_base,
+                                  "remote SearchVirtual(MZ) hr=%#lx match=%#llx base=%#llx",
+                                  (unsigned long)hr_rsv, (unsigned long long)rmatch, (unsigned long long)mod_base);
                         }
                     }
                     SetEvent(stp_ev);
@@ -569,7 +725,14 @@ static void test_h13t6_comm(void)
             if (!wok && wgle == ERROR_IO_PENDING) {
                 DWORD old = 0;
                 CHECK(VirtualProtect(wbuf, wsz, PAGE_NOACCESS, &old), "VirtualProtect wbuf NOACCESS");
-                DWORD w = WaitForSingleObject(ov.hEvent, 1000);
+                /* Drain slave PTY RX while waiting so serial_loop.py's os.write(master, data)
+                 * never blocks on a full 4 KiB PTY RX buffer and POLLOUT fires promptly. */
+                DWORD w = WAIT_TIMEOUT;
+                for (int i = 0; i < 100; i++) {
+                    PurgeComm(ho, PURGE_RXCLEAR);
+                    w = WaitForSingleObject(ov.hEvent, 10);
+                    if (w != WAIT_TIMEOUT) break;
+                }
                 if (w == WAIT_TIMEOUT) {
                     CancelIoEx(ho, &ov);
                     WaitForSingleObject(ov.hEvent, 1000);
@@ -583,6 +746,7 @@ static void test_h13t6_comm(void)
                           "WriteFile EFAULT got gr=%d gle=%lu tr=%lu", gr, (unsigned long)ggle, (unsigned long)tr);
                 }
             }
+            PurgeComm(ho, PURGE_RXCLEAR);
             CloseHandle(ov.hEvent);
             VirtualFree(wbuf, 0, MEM_RELEASE);
         }
@@ -593,6 +757,47 @@ static void test_h13t6_comm(void)
     HANDLE hh = CreateFileA("COM7", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(hh != INVALID_HANDLE_VALUE, "CreateFile(COM7 hangup)");
     if (hh != INVALID_HANDLE_VALUE) {
+        /* Barrier: flush any leftover 'Z' bytes from step (b) through serial_loop.py by echoing a
+         * unique 8-byte sentinel back, guaranteeing serial_loop.py is unblocked at select() and
+         * reads "\0HANG UP\0" cleanly as a single 9-byte chunk. */
+        COMMTIMEOUTS sync_to = { MAXDWORD, MAXDWORD, 100, 0, 100 };
+        SetCommTimeouts(hh, &sync_to);
+        const char sentinel[8] = { '!', 'S', 'Y', 'N', 'C', 'E', 'D', '!' };
+        char ring[8] = { 0 };
+        int matched = 0;
+        DWORD sent = 0;
+        for (int tries = 0; tries < 50 && sent < sizeof(sentinel); tries++) {
+            if (sent == 0) {
+                PurgeComm(hh, PURGE_RXCLEAR);
+            } else {
+                char dbuf[4096];
+                DWORD dr = 0;
+                if (ReadFile(hh, dbuf, sizeof(dbuf), &dr, NULL) && dr > 0) {
+                    for (DWORD i = 0; i < dr && !matched; i++) {
+                        memmove(ring, ring + 1, 7);
+                        ring[7] = dbuf[i];
+                        if (memcmp(ring, sentinel, sizeof(sentinel)) == 0) matched = 1;
+                    }
+                }
+            }
+            DWORD w = 0;
+            if (WriteFile(hh, sentinel + sent, (DWORD)(sizeof(sentinel) - sent), &w, NULL) && w > 0)
+                sent += w;
+        }
+        CHECK(sent == sizeof(sentinel), "WriteFile COM7 sync sentinel sent=%lu", (unsigned long)sent);
+        for (int tries = 0; tries < 50 && !matched; tries++) {
+            char dbuf[4096];
+            DWORD dr = 0;
+            if (ReadFile(hh, dbuf, sizeof(dbuf), &dr, NULL) && dr > 0) {
+                for (DWORD i = 0; i < dr; i++) {
+                    memmove(ring, ring + 1, 7);
+                    ring[7] = dbuf[i];
+                    if (memcmp(ring, sentinel, sizeof(sentinel)) == 0) { matched = 1; break; }
+                }
+            }
+        }
+        CHECK(matched, "COM7 sync sentinel echoed back");
+
         COMMTIMEOUTS no_to = { 0, 0, 0, 0, 0 };
         SetCommTimeouts(hh, &no_to);
         DWORD wr = 0;

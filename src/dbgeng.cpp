@@ -30,6 +30,16 @@
 #include <unistd.h>
 #include <vector>
 
+extern BOOL tt_vm_read(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done, bool probe_buf); /* kernel32_ext.cpp */
+extern DWORD tt_vm_query_other(pid_t pid, uintptr_t a, tt_vm_mbi *v);                                   /* kernel32_ext.cpp */
+extern NTSTATUS tt_vm_target_nt_any(HANDLE p, DWORD need, pid_t *pid);                                  /* kernel32_vm.cpp */
+#ifdef __x86_64__
+extern bool tt_k32_wow64_host_mod_at(HANDLE p, pid_t pid, const void *addr,
+                                     uintptr_t *base_out, SIZE_T *size_out,
+                                     WCHAR *wpath_out, size_t wpath_cap,
+                                     void *mbi_out);                                                    /* kernel32_ext.cpp */
+#endif
+
 namespace dbgeng_com {
 
 constexpr HRESULT E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
@@ -256,16 +266,13 @@ static HRESULT snap_target(DebugClientObj *o, TargetHandle &th)
     return S_OK;
 }
 
-static bool read_target_mem_h(HANDLE h, uint64_t addr, void *buf, size_t len, size_t *got_out)
+static bool read_target_mem_h(HANDLE h, uint64_t addr, void *buf, size_t len, size_t *got_out, bool probe_buf = false)
 {
     if (got_out) *got_out = 0;
     if (!len) return true;
     if (!h || addr > (uint64_t)(uintptr_t)-1) return false;
-    typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
-    auto fn = (rpm_t)tt_builtin_lookup("kernel32", "ReadProcessMemory");
-    if (!fn) return false;
     SIZE_T rd = 0;
-    if (!fn(h, (const void *)(uintptr_t)addr, buf, (SIZE_T)len, &rd)) return false;
+    if (!tt_vm_read(h, (const void *)(uintptr_t)addr, buf, (SIZE_T)len, &rd, probe_buf)) return false;
     if (got_out) *got_out = (size_t)rd;
     return true;
 }
@@ -777,7 +784,7 @@ static WINAPI HRESULT ds_ReadVirtual(void *s, uint64_t offset, void *buf, ULONG 
     HRESULT hr = snap_target(from_dataspaces(s), th);
     if (hr_failed(hr)) return hr;
     size_t got = 0;
-    bool ok = read_target_mem_h(th.h, offset, buf, buf_sz, &got);
+    bool ok = read_target_mem_h(th.h, offset, buf, buf_sz, &got, true);
     if (bytes_read) {
         ULONG g = (ULONG)got;
         if (!tt_poke_copy(bytes_read, &g, sizeof g)) return E_INVALIDARG;
@@ -798,11 +805,9 @@ static WINAPI HRESULT ds_WriteVirtual(void *s, uint64_t offset, void *buf, ULONG
         if (bytes_written && !tt_poke_copy(bytes_written, &z, sizeof z)) return E_INVALIDARG;
         return S_OK;
     }
-    typedef BOOL (WINAPI *wpm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
-    auto fn = (wpm_t)tt_builtin_lookup("kernel32", "WriteProcessMemory");
-    if (!fn || !th.h) return E_FAIL;
+    if (!th.h) return E_FAIL;
     SIZE_T wr = 0;
-    if (!fn(th.h, (void *)(uintptr_t)offset, buf, buf_sz, &wr)) return hr_from_win32(tt_get_last_error());
+    if (DWORD e = tt_vm_write(th.h, (void *)(uintptr_t)offset, buf, buf_sz, &wr, true)) return hr_from_win32(e);
     if (bytes_written) {
         ULONG w = (ULONG)wr;
         if (!tt_poke_copy(bytes_written, &w, sizeof w)) return E_INVALIDARG;
@@ -829,6 +834,39 @@ static WINAPI HRESULT ds_ReadPointersVirtual(void *s, ULONG count, uint64_t offs
     return S_OK;
 }
 
+struct DbgMbiLocal {
+    void *BaseAddress;
+    void *AllocationBase;
+    DWORD AllocationProtect;
+#if defined(__x86_64__)
+    WORD PartitionId;
+    WORD Pad;
+#endif
+    SIZE_T RegionSize;
+    DWORD State;
+    DWORD Protect;
+    DWORD Type;
+};
+
+static bool query_target_mbi(HANDLE h, const void *addr, DbgMbiLocal *mbi)
+{
+    if (!h) return false;
+    pid_t pid = 0;
+    if (tt_vm_target_nt_any(h, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */, &pid) != 0)
+        return false;
+    if (!pid) {
+        DWORD e = 0;
+        return tt_virtual_query(addr, mbi, sizeof *mbi, &e) >= sizeof *mbi;
+    }
+#ifdef __x86_64__
+    if ((uintptr_t)addr >= UINT64_C(0x100000000) &&
+        tt_k32_wow64_host_mod_at(h, pid, addr, nullptr, nullptr, nullptr, 0, mbi))
+        return true;
+#endif
+    tt_vm_mbi v{};
+    return tt_vm_query_other(pid, (uintptr_t)addr, &v) == 0 && tt_vm_mbi_native(v, mbi);
+}
+
 static WINAPI HRESULT ds_SearchVirtual(void *s, uint64_t offset, uint64_t length, void *pattern, ULONG pat_sz, ULONG gran, uint64_t *match_out)
 {
     if (!match_out || !tt_mem_writable(match_out, sizeof *match_out)) return E_INVALIDARG;
@@ -840,22 +878,7 @@ static WINAPI HRESULT ds_SearchVirtual(void *s, uint64_t offset, uint64_t length
     HRESULT hr = snap_target(from_dataspaces(s), th);
     if (hr_failed(hr)) return hr;
     if (length < pat_sz) return E_FAIL;
-    typedef SIZE_T (WINAPI *vqe_t)(HANDLE, const void *, void *, SIZE_T);
-    auto pvqe = (vqe_t)tt_builtin_lookup("kernel32", "VirtualQueryEx");
     HANDLE h = th.h;
-    struct MbiLocal {
-        void *BaseAddress;
-        void *AllocationBase;
-        DWORD AllocationProtect;
-#if defined(__x86_64__)
-        WORD PartitionId;
-        WORD Pad;
-#endif
-        SIZE_T RegionSize;
-        DWORD State;
-        DWORD Protect;
-        DWORD Type;
-    };
     auto align_up = [&](uint64_t step) -> uint64_t {
         if (step < gran) step = gran;
         uint64_t rem = step % gran;
@@ -873,9 +896,9 @@ static WINAPI HRESULT ds_SearchVirtual(void *s, uint64_t offset, uint64_t length
         if (!tt::checked_add(offset, pos, &addr)) break;
         if (addr > (uint64_t)(uintptr_t)-1) break;
         uint64_t avail_len = length - pos;
-        if (pvqe && h) {
-            MbiLocal mbi{};
-            if (pvqe(h, (const void *)(uintptr_t)addr, &mbi, sizeof mbi) >= sizeof mbi && mbi.RegionSize) {
+        if (h) {
+            DbgMbiLocal mbi{};
+            if (query_target_mbi(h, (const void *)(uintptr_t)addr, &mbi) && mbi.RegionSize) {
                 uint64_t reg_base = (uint64_t)(uintptr_t)mbi.BaseAddress;
                 uint64_t reg_end = 0;
                 if (tt::checked_add(reg_base, (uint64_t)mbi.RegionSize, &reg_end) && reg_end > addr) {
@@ -929,18 +952,20 @@ static WINAPI HRESULT ds_WritePointersVirtual(void *s, ULONG count, uint64_t off
     TargetHandle th;
     HRESULT hr = snap_target(from_dataspaces(s), th);
     if (hr_failed(hr)) return hr;
-    typedef BOOL (WINAPI *wpm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
-    auto fn = (wpm_t)tt_builtin_lookup("kernel32", "WriteProcessMemory");
-    if (!fn || !th.h) return E_FAIL;
+    if (!th.h) return E_FAIL;
+    tt::GuestScratch<uint64_t> val;
+    if (!val) return E_OUTOFMEMORY;
     size_t psize = th.target_64bit ? 8 : 4;
     for (ULONG i = 0; i < count; i++) {
-        uint64_t addr = 0, val = 0;
-        if (!tt_peek_copy(&val, &ptrs[i], sizeof val)) return E_INVALIDARG;
+        uint64_t addr = 0;
+        *val.get() = 0;
+        if (!tt_peek_copy(val.get(), &ptrs[i], sizeof(uint64_t))) return E_INVALIDARG;
         SIZE_T wr = 0;
         if (!tt::checked_add(offset, (uint64_t)i * (uint64_t)psize, &addr) || addr > (uint64_t)(uintptr_t)-1)
             return hr_from_win32(ERROR_PARTIAL_COPY_);
-        if (!fn(th.h, (void *)(uintptr_t)addr, &val, psize, &wr) || wr != psize)
-            return hr_from_win32(tt_get_last_error());
+        DWORD e = tt_vm_write(th.h, (void *)(uintptr_t)addr, val.get(), psize, &wr, true);
+        if (e || wr != psize)
+            return hr_from_win32(e ? e : ERROR_PARTIAL_COPY_);
     }
     return S_OK;
 }
