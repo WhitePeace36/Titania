@@ -260,9 +260,10 @@ static void test_knowndlls_fifo_and_secureboot(void)
     CHECK(qst == 0 && retlen == sizeof(sb), "NtQuerySystemInformation(145) SecureBoot");
 }
 
-/* ---- 4. SIB-IO-10: Core file/share/file_map EINTR stress under SuspendThread ---- */
+/* ---- 4. SIB-IO-10: Core file/share/file_map/file_path EINTR stress under SuspendThread ---- */
 typedef struct {
     WCHAR path[MAX_PATH];
+    WCHAR dir[MAX_PATH];
     HANDLE ready_ev;
     volatile LONG done;
     volatile LONG errs;
@@ -290,6 +291,13 @@ static DWORD WINAPI io_eintr_worker(void *arg)
         HANDLE hm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, 8u * 1024u * 1024u, NULL);
         if (!hm) InterlockedIncrement(&c->errs);
         else CloseHandle(hm);
+
+        /* SetCurrentDirectoryW (file_path.cpp:1654) & GetDriveTypeW (file_path.cpp:2181) */
+        if (!SetCurrentDirectoryW(c->dir))
+            InterlockedIncrement(&c->errs);
+        UINT dt = GetDriveTypeW(L"Z:\\");
+        if (dt == DRIVE_UNKNOWN || dt == DRIVE_NO_ROOT_DIR)
+            InterlockedIncrement(&c->errs);
     }
     InterlockedExchange(&c->done, 1);
     return 0;
@@ -297,11 +305,13 @@ static DWORD WINAPI io_eintr_worker(void *arg)
 
 static void test_core_io_eintr_stress(void)
 {
-    WCHAR tmp[MAX_PATH];
+    WCHAR tmp[MAX_PATH], saved_cwd[MAX_PATH];
     DWORD tn = GetTempPathW(MAX_PATH, tmp);
     CHECK(tn > 0 && tn < MAX_PATH - 40, "GetTempPathW io stress");
+    DWORD cw = GetCurrentDirectoryW(MAX_PATH, saved_cwd);
     IoStressCtx ctx = { 0 };
     swprintf(ctx.path, MAX_PATH, L"%ssib1440_io_%lu.bin", tmp, (unsigned long)GetCurrentProcessId());
+    wcscpy(ctx.dir, tmp);
     ctx.ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE th = CreateThread(NULL, 0, io_eintr_worker, &ctx, 0, NULL);
     CHECK(th != NULL, "CreateThread io_eintr_worker");
@@ -315,9 +325,10 @@ static void test_core_io_eintr_stress(void)
         WaitForSingleObject(th, 5000);
         CloseHandle(th);
     }
+    if (cw > 0 && cw < MAX_PATH) SetCurrentDirectoryW(saved_cwd);
     CloseHandle(ctx.ready_ev);
     DeleteFileW(ctx.path);
-    CHECK(ctx.errs == 0, "Core I/O CreateFile/SetEndOfFile/CreateFileMapping 0 EINTR errors");
+    CHECK(ctx.errs == 0, "Core I/O CreateFile/SetEndOfFile/CreateFileMapping/SetCurrentDirectory/GetDriveType 0 EINTR errors");
 }
 
 /* ---- 5. SIB-IO-9: file_path.cpp ADS CopyFileExW regression ---- */

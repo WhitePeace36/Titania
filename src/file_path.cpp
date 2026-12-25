@@ -1651,7 +1651,7 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
     } else {
         u = tt_win_to_unix(full.empty() ? p : full.c_str());
     }
-    const int fd = u ? open(u, O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;   /* a slow network folder is waited for here, without the lock */
+    const int fd = u ? open_eintr(u, O_PATH | O_DIRECTORY | O_CLOEXEC) : -1;   /* a slow network folder is waited for here, without the lock */
     int err = errno;
     BOOL r = FALSE;
     if (fd >= 0 || (u && (err == EMFILE || err == ENFILE))) {
@@ -2178,7 +2178,7 @@ static UINT unix_drive_type(const char *u)
     char sys[96], val[8] = "";
     for (int up = 0; up < 2; up++) {   /* a partition's flag is on its disk */
         snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/%sremovable", major(st.st_dev), minor(st.st_dev), up ? "../" : "");
-        int fd = open(sys, O_RDONLY | O_CLOEXEC);
+        int fd = open_eintr(sys, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         ssize_t n;
         do { n = read(fd, val, sizeof val - 1); } while (n < 0 && errno == EINTR);

@@ -225,7 +225,8 @@ uintptr_t find_gap_once(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, b
         cur = next;
     }
     cur = up(lo < 0x10000 ? 0x10000 : lo); found = 0;
-    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return 0;
     char buf[8192]; size_t have = 0; ssize_t r;
     while (!done) {
