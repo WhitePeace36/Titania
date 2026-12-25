@@ -256,7 +256,7 @@ HANDLE thread_start(void (*fn)(void *), void *ctx)
 void thread_join(HANDLE h)
 {
     if (!h) return;
-    tt::UnwindUndo u(h, [](void *p) { w32.CloseHandle((HANDLE)p); }, true);
+    tt::UnwindUndo u(h, [](void *p) { w32.CloseHandle((HANDLE)p); });
     /* the thread itself dropped the last reference: it ends after returning */
     if (!tt_process_only_exiter() && (!w32.GetThreadId || w32.GetThreadId(h) != w32.GetCurrentThreadId()))
         while (w32.WaitForSingleObject(h, 10) == 0x102 /* WAIT_TIMEOUT */ && !tt_process_only_exiter())

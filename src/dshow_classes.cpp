@@ -6957,6 +6957,7 @@ public:
     }
     static void stop_unwound(void *p)
     {
+        if (!p) return;
         auto *sf = static_cast<PullSplitterFilter *>(p);
         tt::ScopedLock l(sf->lock_);
         sf->stopping_ = false;
@@ -9527,29 +9528,29 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     HRESULT hr = S_OK;
     bool delivered = false;
     std::shared_ptr<IPin_> peer_snap;
-    auto checkout_unwound = [](void *arg) {
+    auto checkout_state_unwound = [](void *arg) {
         auto *qs = static_cast<AMQueuedSample *>(arg);
         if (!qs || !qs->qpin_) return;
-        {
-            tt::ScopedLock l(*qs->qpin_->lock_);
-            qs->checked_out_ = false;
-            if (qs->pending_) {
-                if (tt_unwind_ending) {
-                    auto &u = qs->qpin_->updates_;
-                    u.erase(std::remove(u.begin(), u.end(), qs), u.end());
-                    qs->pending_ = false;
-                    qs->update_hr_ = E_FAIL;
-                    pthread_cond_broadcast(&qs->qpin_->cv_);
-                } else {
-                    qs->qpin_->complete_locked(qs, E_FAIL);
-                }
-            } else {
-                pthread_cond_broadcast(&qs->qpin_->cv_);
-            }
+        tt::ScopedLock l(*qs->qpin_->lock_);
+        qs->checked_out_ = false;
+        if (qs->pending_) {
+            auto &upd = qs->qpin_->updates_;
+            upd.erase(std::remove(upd.begin(), upd.end(), qs), upd.end());
+            qs->pending_ = false;
+            qs->update_hr_ = E_FAIL;
         }
-        if (!tt_unwind_ending) qs->pin_release();
+        pthread_cond_broadcast(&qs->qpin_->cv_);
     };
-    tt::UnwindUndo u(nullptr, checkout_unwound, true);
+    auto checkout_complete_unwound = [](void *arg) {
+        auto *qs = static_cast<AMQueuedSample *>(arg);
+        if (!qs || !qs->qpin_) return;
+        tt::ScopedLock l(*qs->qpin_->lock_);
+        if (qs->pending_) qs->qpin_->complete_locked(qs, E_FAIL);
+    };
+    /* LIFO on SEH unwind: u_complete (off tt_nosuspend) -> u_state -> frefs (pin_release off tt_nosuspend).
+     * On TerminateThread: only u_state (at_end=true, pure lock+state+broadcast, zero guest/Win32 calls) runs. */
+    tt::UnwindUndo u_state(nullptr, checkout_state_unwound, true);
+    tt::UnwindUndo u_complete(nullptr, checkout_complete_unwound, false);
     pthread_mutex_lock(lock_);
     const BITMAPINFOHEADER_ *bih = mt_ ? ds::mt_bih(mt_.get()) : nullptr;
     LONG w = bih ? bih->biWidth : 0, h = bih ? bih->biHeight : 0, bpp = bih ? bih->biBitCount : 0;
@@ -9574,7 +9575,9 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         s->snapshot_rect(rc);
         s->checked_out_ = true;
         s->pin_addref();
-        u.held(s);
+        frefs.hold(s, [](void *p) { static_cast<AMQueuedSample *>(p)->pin_release(); });
+        u_state.held(s);
+        u_complete.held(s);
         pthread_mutex_unlock(lock_);
         HRESULT chr = S_OK;
         if (w > 0 && h > 0 && stride > 0) {
@@ -9583,7 +9586,9 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
         }
         pthread_mutex_lock(lock_);
         s->checked_out_ = false;
-        u.end();
+        u_complete.end();
+        u_state.end();
+        frefs.give(s);
         release_s = s;
         if (s->pending_) {
             if (chr >= 0) {
@@ -10284,23 +10289,33 @@ public:
         tt::ScopedLock l(ddas_live_lock);
         live_ddas.erase(static_cast<IMediaSample_ *>(this));
     }
-    static void release_checkout_unwound(void *p)
+    static void clear_checkout_state(void *p)
     {
         auto *ds = static_cast<DDStreamSampleImpl *>(p);
         if (!ds || !ds->qpin_) return;
-        {
-            tt::ScopedLock l(*ds->qpin_->lock_);
-            ds->checked_out_ = false;
-            pthread_cond_broadcast(&ds->qpin_->cv_);
+        tt::ScopedLock l(*ds->qpin_->lock_);
+        ds->checked_out_ = false;
+        pthread_cond_broadcast(&ds->qpin_->cv_);
+    }
+    static void unlock_surface_unwind(void *p)
+    {
+        auto *d = static_cast<DDStreamSampleImpl *>(p);
+        if (!d) return;
+        void *lp = d->locked_ptr_;
+        d->locked_ptr_ = nullptr;
+        if (lp && d->surf_ && tt_probe_com_slots(d->surf_, { 32 })) {
+            tt::AppCall app;
+            d->surf_->Unlock(lp);
         }
-        if (!tt_unwind_ending) ds->Release();
     }
     ~DDAllocatorSample()
     {
         unreg();
         ds::mt_free(&mt_);
         if (ds_) {
-            tt::UnwindUndo u(ds_, release_checkout_unwound, true);
+            tt::CallRefs ds_ref;
+            ds_ref.hold(ds_);
+            tt::UnwindUndo u_state(ds_, clear_checkout_state, true);
             if (ds_->surf_ && ptr_ && tt_probe_com_slots(ds_->surf_, { 32 })) {
                 tt::AppCall app;
                 ds_->surf_->Unlock(ptr_);
@@ -10309,7 +10324,7 @@ public:
                 tt::ScopedLock l(*ds_->qpin_->lock_);
                 ds_->checked_out_ = false;
                 ds_->mt_sent_ = true;
-                u.end();
+                u_state.end();
                 if (received_ && ds_->pending_) {
                     if (ds_->continuous_) {
                         auto &upd = ds_->qpin_->updates_;
@@ -10322,7 +10337,6 @@ public:
                 }
                 pthread_cond_broadcast(&ds_->qpin_->cv_);
             }
-            ds_->Release();
         }
     }
     bool try_addref()
@@ -10596,7 +10610,11 @@ public:
             bool expose_mt = false;
             RECT rc_dst{};
             std::shared_ptr<tt::IUnknown> pal;
-            tt::UnwindUndo u(nullptr, DDAllocatorSample::release_checkout_unwound, true);
+            /* Unwind order on SEH: 1) u_unlock (off tt_nosuspend), 2) u_state (checked_out_=false + broadcast),
+             * 3) ds_ref (ds->Release() off tt_nosuspend). On TerminateThread: only u_state (at_end=true) runs. */
+            tt::CallRefs ds_ref;
+            tt::UnwindUndo u_state(nullptr, DDAllocatorSample::clear_checkout_state, true);
+            tt::UnwindUndo u_unlock(nullptr, DDAllocatorSample::unlock_surface_unwind, false);
             {
                 tt::ScopedLock l(owner_->lock_);
                 for (;;) {
@@ -10609,7 +10627,8 @@ public:
                             expose_mt = !ds->mt_sent_;
                             rc_dst = ds->rect_;
                             ds->ref_internal();
-                            u.held(ds);
+                            ds_ref.hold(ds);
+                            u_state.held(ds);
                             pal = owner_->palette_;
                             break;
                         }
@@ -10622,10 +10641,10 @@ public:
                 {
                     tt::ScopedLock l(owner_->lock_);
                     ds->checked_out_ = false;
-                    u.end();
+                    u_state.end();
                     pthread_cond_broadcast(&owner_->pin_.cv_);
                 }
-                ds->Release();
+                ds_ref.undo(ds);
                 return err;
             };
             if (!ds->surf_ || !tt_probe_com_slots(ds->surf_, { 25, 32 }))
@@ -10637,16 +10656,7 @@ public:
             if (lhr < 0 || !ddsd.lpSurface)
                 return abort_checkout(lhr < 0 ? lhr : E_FAIL);
             ds->locked_ptr_ = ddsd.lpSurface;
-            tt::CallRefs lock_guard;
-            lock_guard.hold(ds, [](void *p) {
-                auto *d = static_cast<DDStreamSampleImpl *>(p);
-                void *lp = d->locked_ptr_;
-                d->locked_ptr_ = nullptr;
-                if (lp && d->surf_ && tt_probe_com_slots(d->surf_, { 32 })) {
-                    tt::AppCall app;
-                    d->surf_->Unlock(lp);
-                }
-            });
+            u_unlock.held(ds);
             GUID sub = MEDIASUBTYPE_RGB32;
             ddpf_validate_and_subtype(ddsd.pf, &sub);
             LONG bpp = ddsd.pf.dwRGBBitCount ? (LONG)(ddsd.pf.dwRGBBitCount / 8) : 4;
@@ -10655,7 +10665,8 @@ public:
             uint64_t h64 = (uint64_t)ddsd.dwHeight;
             uint64_t sz64 = pitch64 * h64;
             auto abort_lock = [&](HRESULT err) -> HRESULT {
-                lock_guard.undo(ds);
+                u_unlock.end();
+                DDAllocatorSample::unlock_surface_unwind(ds);
                 return abort_checkout(err);
             };
             if (!pitch64 || !h64 || pitch64 > (uint64_t)INT32_MAX || h64 > (uint64_t)INT32_MAX || sz64 > (uint64_t)INT32_MAX)
@@ -10672,8 +10683,9 @@ public:
             ds::mt_free(&mt);
             if (!ms) return abort_lock(E_OUTOFMEMORY);
             ds->locked_ptr_ = nullptr;
-            lock_guard.give(ds);
-            u.end();
+            u_unlock.end();
+            u_state.end();
+            ds_ref.give(ds);
             *out = ms;
             return S_OK;
         }

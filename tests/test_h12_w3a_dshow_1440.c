@@ -500,7 +500,10 @@ static HRESULT WINAPI msp_recv(IMemInputPin *s, IMediaSample *smp)
         SetEvent(p->ev_in_recv);
         /* Wait briefly so main thread enters Stop() -> thread_join() -> answer_sent_messages(), then SendMessageW triggers WNDPROC unwind! */
         WaitForSingleObject(p->ev_release_recv, 200);
-        SendMessageW(p->target_hwnd, WM_APP + 1, 0, 0);
+        if (p->target_hwnd) SendMessageW(p->target_hwnd, WM_APP + 1, 0, 0);
+    } else if (p->ev_release_recv && !p->target_hwnd) {
+        SetEvent(p->ev_in_recv);
+        WaitForSingleObject(p->ev_release_recv, 2000);
     }
     return S_OK;
 }
@@ -587,6 +590,24 @@ static void test_h12m4(void)
                 DWORD wr = WaitForSingleObject(th, 1500);
                 CHECK(wr == WAIT_OBJECT_0, "H12M-4: second Stop() deadlocked after WNDPROC unwind (wr=%lu)", wr);
                 CloseHandle(th);
+
+                /* R1-#1: TerminateThread of a concurrent Stop() waiter (before u.held) must not SIGSEGV in stop_unwound(NULL) */
+                ResetEvent(sink.ev_in_recv);
+                ResetEvent(sink.ev_release_recv);
+                sink.target_hwnd = NULL;
+                CHECK(IBaseFilter_Pause(flt) >= 0, "H12M-4-R1: re-Pause");
+                CHECK(WaitForSingleObject(sink.ev_in_recv, 1500) == WAIT_OBJECT_0, "H12M-4-R1: worker re-entered Receive");
+                HANDLE th_owner = CreateThread(NULL, 0, filter_stop_thread, flt, 0, NULL);
+                Sleep(30);
+                HANDLE th_waiter = CreateThread(NULL, 0, filter_stop_thread, flt, 0, NULL);
+                Sleep(30);
+                CHECK(TerminateThread(th_waiter, 1), "H12M-4-R1: TerminateThread waiter");
+                CHECK(WaitForSingleObject(th_waiter, 1500) == WAIT_OBJECT_0, "H12M-4-R1: waiter terminated cleanly");
+                CloseHandle(th_waiter);
+                SetEvent(sink.ev_release_recv);
+                CHECK(WaitForSingleObject(th_owner, 1500) == WAIT_OBJECT_0, "H12M-4-R1: owner Stop completed cleanly");
+                CloseHandle(th_owner);
+
                 IPin_Disconnect(out);
                 IPin_Release(out);
                 CloseHandle(sink.ev_in_recv);
@@ -606,6 +627,14 @@ typedef struct {
     IDirectDrawSurface iface;
     LONG ref;
     LONG throw_lock;
+    int rgb8;
+    HANDLE ev_in_lock;
+    HANDLE ev_block_lock;
+    IDirectDrawStreamSample *check_sample;
+    int unlock_saw_checked_out;
+    LONG unlock_calls;
+    DWORD release_on_tid;
+    DWORD forbidden_release_tid;
     BYTE pixels[4 * 4 * 4];
 } MockDDSurf;
 
@@ -618,35 +647,94 @@ static HRESULT WINAPI dds_qi(IDirectDrawSurface *s, REFIID iid, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI dds_addref(IDirectDrawSurface *s) { return (ULONG)InterlockedIncrement(&((MockDDSurf *)s)->ref); }
-static ULONG WINAPI dds_release(IDirectDrawSurface *s) { return (ULONG)InterlockedDecrement(&((MockDDSurf *)s)->ref); }
+static ULONG WINAPI dds_release(IDirectDrawSurface *s)
+{
+    MockDDSurf *m = (MockDDSurf *)s;
+    if (m->forbidden_release_tid && GetCurrentThreadId() == m->forbidden_release_tid)
+        m->release_on_tid = GetCurrentThreadId();
+    return (ULONG)InterlockedDecrement(&m->ref);
+}
 static HRESULT WINAPI dds_stub(IDirectDrawSurface *s) { (void)s; return E_NOTIMPL; }
 static HRESULT WINAPI dds_getdesc(IDirectDrawSurface *s, LPDDSURFACEDESC d)
 {
-    (void)s;
+    MockDDSurf *m = (MockDDSurf *)s;
     if (!d) return E_POINTER;
     d->dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
     d->dwWidth = 4;
     d->dwHeight = 4;
-    d->lPitch = 16;
     d->ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
-    d->ddpfPixelFormat.dwFlags = DDPF_RGB;
-    d->ddpfPixelFormat.dwRGBBitCount = 32;
-    d->ddpfPixelFormat.dwRBitMask = 0x00FF0000u;
-    d->ddpfPixelFormat.dwGBitMask = 0x0000FF00u;
-    d->ddpfPixelFormat.dwBBitMask = 0x000000FFu;
+    if (m->rgb8) {
+        d->lPitch = 4;
+        d->ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
+        d->ddpfPixelFormat.dwRGBBitCount = 8;
+        d->ddpfPixelFormat.dwRBitMask = 0;
+        d->ddpfPixelFormat.dwGBitMask = 0;
+        d->ddpfPixelFormat.dwBBitMask = 0;
+    } else {
+        d->lPitch = 16;
+        d->ddpfPixelFormat.dwFlags = DDPF_RGB;
+        d->ddpfPixelFormat.dwRGBBitCount = 32;
+        d->ddpfPixelFormat.dwRBitMask = 0x00FF0000u;
+        d->ddpfPixelFormat.dwGBitMask = 0x0000FF00u;
+        d->ddpfPixelFormat.dwBBitMask = 0x000000FFu;
+    }
     return S_OK;
 }
 static HRESULT WINAPI dds_lock(IDirectDrawSurface *s, LPRECT r, LPDDSURFACEDESC d, DWORD fl, HANDLE ev)
 {
     MockDDSurf *m = (MockDDSurf *)s;
     (void)r; (void)fl; (void)ev;
+    if (m->ev_block_lock) {
+        if (m->ev_in_lock) SetEvent(m->ev_in_lock);
+        WaitForSingleObject(m->ev_block_lock, 5000);
+    }
     if (InterlockedExchange(&m->throw_lock, 0))
         RaiseException(TEST_EXC_CODE, 0, 0, NULL);
     dds_getdesc(s, d);
     d->lpSurface = m->pixels;
     return S_OK;
 }
-static HRESULT WINAPI dds_unlock(IDirectDrawSurface *s, LPVOID p) { (void)s; (void)p; return S_OK; }
+static HRESULT WINAPI dds_unlock(IDirectDrawSurface *s, LPVOID p)
+{
+    MockDDSurf *m = (MockDDSurf *)s;
+    (void)p;
+    InterlockedIncrement(&m->unlock_calls);
+    if (m->check_sample) {
+        /* R1-#2: Unlock must run BEFORE checked_out_ is cleared (COMPSTAT_NOUPDATEOK sees MS_S_PENDING while checked_out_) */
+        HRESULT cs = IDirectDrawStreamSample_CompletionStatus(m->check_sample, COMPSTAT_NOUPDATEOK, 0);
+        if (cs == MS_S_PENDING) m->unlock_saw_checked_out = 1;
+    }
+    return S_OK;
+}
+
+typedef struct {
+    IDirectDrawPalette iface;
+    LONG ref;
+    LONG throw_getentries;
+} MockDDPal;
+
+static HRESULT WINAPI ddp_qi(IDirectDrawPalette *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IDirectDrawPalette)) {
+        InterlockedIncrement(&((MockDDPal *)s)->ref); *out = s; return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ddp_addref(IDirectDrawPalette *s) { return (ULONG)InterlockedIncrement(&((MockDDPal *)s)->ref); }
+static ULONG WINAPI ddp_release(IDirectDrawPalette *s) { return (ULONG)InterlockedDecrement(&((MockDDPal *)s)->ref); }
+static HRESULT WINAPI ddp_getcaps(IDirectDrawPalette *s, LPDWORD c) { (void)s; if (c) *c = DDPCAPS_8BIT; return S_OK; }
+static HRESULT WINAPI ddp_getentries(IDirectDrawPalette *s, DWORD f, DWORD b, DWORD n, LPPALETTEENTRY e)
+{
+    MockDDPal *p = (MockDDPal *)s;
+    (void)f; (void)b; (void)n; (void)e;
+    if (InterlockedExchange(&p->throw_getentries, 0))
+        RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    return S_OK;
+}
+static HRESULT WINAPI ddp_init(IDirectDrawPalette *s, LPDIRECTDRAW d, DWORD f, LPPALETTEENTRY e) { (void)s; (void)d; (void)f; (void)e; return S_OK; }
+static HRESULT WINAPI ddp_setentries(IDirectDrawPalette *s, DWORD f, DWORD b, DWORD n, LPPALETTEENTRY e) { (void)s; (void)f; (void)b; (void)n; (void)e; return S_OK; }
+static IDirectDrawPaletteVtbl g_ddp_vtbl = { ddp_qi, ddp_addref, ddp_release, ddp_getcaps, ddp_getentries, ddp_init, ddp_setentries };
 
 static IDirectDrawSurfaceVtbl g_dds_vtbl;
 static void init_dds_vtbl(void)
@@ -790,6 +878,114 @@ static void test_h12m5_and_h12m11(void)
                 if (wr != WAIT_OBJECT_0) { IMemAllocator_Decommit(dd_al); WaitForSingleObject(th, 1000); }
                 CloseHandle(th);
                 IDirectDrawStreamSample_CompletionStatus(dds, COMPSTAT_ABORT, 0);
+
+                /* R1-#2: Unwind in build_ddraw_videoinfo_mt (palette GetEntries) must Unlock BEFORE clearing checked_out_ & ds->Release() */
+                {
+                    MockDDPal pal = { { &g_ddp_vtbl }, 1, 1 };
+                    DDSURFACEDESC pdesc;
+                    memset(&pdesc, 0, sizeof pdesc);
+                    pdesc.dwSize = sizeof pdesc;
+                    pdesc.dwFlags = DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+                    pdesc.dwWidth = 4;
+                    pdesc.dwHeight = 4;
+                    pdesc.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+                    pdesc.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
+                    pdesc.ddpfPixelFormat.dwRGBBitCount = 8;
+                    /* SetFormat requires disconnected pin with no active samples; test via fresh stream */
+                    IDirectDrawMediaStream *ddms2 = NULL;
+                    if (CoCreateInstance(&CLSID_AMDirectDrawStream, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectDrawMediaStream, (void **)&ddms2) == S_OK && ddms2) {
+                        IAMMediaStream *ams2 = NULL;
+                        IPin *pin2 = NULL;
+                        IMemInputPin *mip2 = NULL;
+                        IMemAllocator *al2 = NULL;
+                        IDirectDrawMediaStream_QueryInterface(ddms2, &IID_IAMMediaStream, (void **)&ams2);
+                        IDirectDrawMediaStream_QueryInterface(ddms2, &IID_IPin, (void **)&pin2);
+                        IDirectDrawMediaStream_QueryInterface(ddms2, &IID_IMemInputPin, (void **)&mip2);
+                        MockDDSurf surf8;
+                        memset(&surf8, 0, sizeof surf8);
+                        surf8.iface.lpVtbl = &g_dds_vtbl;
+                        surf8.ref = 1;
+                        surf8.rgb8 = 1;
+                        IDirectDrawStreamSample *dds8 = NULL;
+                        CHECK(IDirectDrawMediaStream_CreateSample(ddms2, &surf8.iface, &rc, 0, &dds8) == S_OK && dds8, "H12M-5-R2: CreateSample RGB8");
+                        CHECK(IDirectDrawMediaStream_SetFormat(ddms2, &pdesc, &pal.iface) == S_OK, "H12M-5-R2: SetFormat RGB8+pal");
+                        if (ams2 && pin2 && mip2 && dds8) {
+                            AM_MEDIA_TYPE mt8 = mt;
+                            VIDEOINFOHEADER vih8 = vih;
+                            vih8.bmiHeader.biBitCount = 8;
+                            vih8.bmiHeader.biSizeImage = 16;
+                            mt8.subtype = MEDIASUBTYPE_RGB8;
+                            mt8.lSampleSize = 16;
+                            mt8.pbFormat = (BYTE *)&vih8;
+                            CHECK(IPin_ReceiveConnection(pin2, &src.iface, &mt8) == S_OK, "H12M-5-R2: ReceiveConnection RGB8");
+                            CHECK(IAMMediaStream_SetState(ams2, State_Running) == S_OK, "H12M-5-R2: SetState Running");
+                            CHECK(IMemInputPin_GetAllocator(mip2, &al2) == S_OK && al2, "H12M-5-R2: GetAllocator");
+                            if (al2) {
+                                IMemAllocator_Commit(al2);
+                                CHECK(IDirectDrawStreamSample_Update(dds8, SSUPDATE_ASYNC, NULL, NULL, 0) == MS_S_PENDING, "H12M-5-R2: Update async");
+                                surf8.check_sample = dds8;
+                                IMediaSample *out8 = NULL;
+                                int c2 = CATCH_EXC(IMemAllocator_GetBuffer(al2, &out8, NULL, NULL, 0));
+                                CHECK(c2 && g_caught_code == TEST_EXC_CODE, "H12M-5-R2: expected palette unwind caught=%d", c2);
+                                if (!c2 && out8) { IMediaSample_Release(out8); out8 = NULL; }
+                                CHECK(surf8.unlock_calls == 1 && surf8.unlock_saw_checked_out == 1,
+                                      "H12M-5-R2: Unlock must run BEFORE checked_out_=false (calls=%ld saw=%d)", surf8.unlock_calls, surf8.unlock_saw_checked_out);
+                                surf8.check_sample = NULL;
+                                /* Next GetBuffer must succeed cleanly (checked_out_ cleared after Unlock) */
+                                CHECK(IMemAllocator_GetBuffer(al2, &out8, NULL, NULL, 0) == S_OK && out8, "H12M-5-R2: post-unwind GetBuffer");
+                                if (out8) IMediaSample_Release(out8);
+                                IDirectDrawStreamSample_CompletionStatus(dds8, COMPSTAT_ABORT, 0);
+                                IMemAllocator_Decommit(al2);
+                                IMemAllocator_Release(al2);
+                            }
+                            IAMMediaStream_SetState(ams2, State_Stopped);
+                            IPin_Disconnect(pin2);
+                        }
+                        if (dds8) CHECK(IDirectDrawStreamSample_Release(dds8) == 0, "H12M-5-R2: dds8 ref balanced");
+                        if (mip2) IMemInputPin_Release(mip2);
+                        if (pin2) IPin_Release(pin2);
+                        if (ams2) IAMMediaStream_Release(ams2);
+                        IDirectDrawMediaStream_Release(ddms2);
+                    }
+                }
+
+                /* R1-#3: TerminateThread inside DDAllocator::GetBuffer surf_->Lock must clear checked_out_ WITHOUT running guest Release on caller thread */
+                {
+                    MockDDSurf *surf_t = (MockDDSurf *)calloc(1, sizeof *surf_t);
+                    surf_t->iface.lpVtbl = &g_dds_vtbl;
+                    surf_t->ref = 1;
+                    surf_t->ev_in_lock = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    surf_t->ev_block_lock = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    IDirectDrawStreamSample *dds_t = NULL;
+                    CHECK(IDirectDrawMediaStream_CreateSample(ddms, &surf_t->iface, &rc, 0, &dds_t) == S_OK && dds_t, "H12M-5-R3: CreateSample");
+                    if (dds_t) {
+                        CHECK(IDirectDrawStreamSample_Update(dds_t, SSUPDATE_ASYNC, NULL, NULL, 0) == MS_S_PENDING, "H12M-5-R3: Update async");
+                        GetBufReq gbr_t = { dd_al, NULL, E_FAIL };
+                        HANDLE th_t = CreateThread(NULL, 0, dd_getbuf_thread, &gbr_t, 0, NULL);
+                        CHECK(WaitForSingleObject(surf_t->ev_in_lock, 1500) == WAIT_OBJECT_0, "H12M-5-R3: worker entered surf->Lock");
+                        /* Release our ref on dds_t so that if TerminateThread erroneously called ds->Release(), surf_t->Release() would run on main thread! */
+                        IDirectDrawStreamSample_Release(dds_t);
+                        dds_t = NULL;
+                        surf_t->forbidden_release_tid = GetCurrentThreadId();
+                        CHECK(TerminateThread(th_t, 1), "H12M-5-R3: TerminateThread");
+                        CHECK(WaitForSingleObject(th_t, 1500) == WAIT_OBJECT_0, "H12M-5-R3: worker exited");
+                        CloseHandle(th_t);
+                        CHECK(surf_t->release_on_tid == 0, "H12M-5-R3: guest Release() ran on TerminateThread caller thread!");
+                        surf_t->forbidden_release_tid = 0;
+                        /* Verify checked_out_ was cleared so a subsequent GetBuffer immediately succeeds (unblocking ev_block_lock) */
+                        SetEvent(surf_t->ev_block_lock);
+                        GetBufReq gbr_t2 = { dd_al, NULL, E_FAIL };
+                        HANDLE th_t2 = CreateThread(NULL, 0, dd_getbuf_thread, &gbr_t2, 0, NULL);
+                        DWORD wr_t2 = WaitForSingleObject(th_t2, 1200);
+                        CHECK(wr_t2 == WAIT_OBJECT_0 && gbr_t2.hr == S_OK && gbr_t2.out_ms != NULL,
+                              "H12M-5-R3: checked_out_ stuck after TerminateThread (wr=%lu hr=%#lx)", wr_t2, (unsigned long)gbr_t2.hr);
+                        if (gbr_t2.out_ms) IMediaSample_Release(gbr_t2.out_ms);
+                        CloseHandle(th_t2);
+                    }
+                    CloseHandle(surf_t->ev_in_lock);
+                    CloseHandle(surf_t->ev_block_lock);
+                }
+
                 IMemAllocator_Decommit(dd_al);
                 IMemAllocator_Release(dd_al);
             }
