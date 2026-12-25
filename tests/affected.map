@@ -13156,3 +13156,9 @@ src/msvcrt_str.cpp                   ^test_h11_w2f_msvcrt_p2_1440\b
 src/crt_o.cpp                        ^test_h11_w2f_msvcrt_p2_1440\b
 src/msvcrt_scanf.cpp                 ^test_h11_w2f_msvcrt_p2_1440\b
 tests/test_h11_w2f_msvcrt_p2_1440.c  ^test_h11_w2f_msvcrt_p2_1440\b
+src/msvcrt_ext.cpp                   ^test_h11_w3c_crt_p2_1440\b
+src/msvcrt_io.cpp                    ^test_h11_w3c_crt_p2_1440\b
+src/rtl_env.cpp                      ^test_h11_w3c_crt_p2_1440\b
+src/rtl.cpp                          ^test_h11_w3c_crt_p2_1440\b
+src/rtl_ext.cpp                      ^test_h11_w3c_crt_p2_1440\b
+tests/test_h11_w3c_crt_p2_1440.c     ^test_h11_w3c_crt_p2_1440\b

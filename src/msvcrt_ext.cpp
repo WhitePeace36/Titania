@@ -96,12 +96,19 @@ template <crt_dll D = CRT_SHARED> int ecvt_impl(char *buf, size_t bufsz, double 
     }
     /* limit internal snprintf precision to avoid absurd allocations while preserving exact requested digits */
     int fmt_prec = want > 350 ? 350 : want;
+    char d[352];
+    size_t have;
     int exp_val;
-    std::string digits = cvt_digits(mag, fmt_prec, false, &exp_val);
-    while ((int)digits.size() < want) digits.push_back('0');
+    {
+        std::string digits = cvt_digits(mag, fmt_prec, false, &exp_val);
+        have = digits.size() < (size_t)want ? digits.size() : (size_t)want;
+        if (have > sizeof d) have = sizeof d;
+        if (have) memcpy(d, digits.data(), have);
+    }
 
     *decpt = exp_val + 1;
-    memcpy(buf, digits.data(), (size_t)want);
+    if (have) memcpy(buf, d, have);
+    if (have < (size_t)want) memset(buf + have, '0', (size_t)want - have);
     buf[want] = 0;
     return 0;
 }

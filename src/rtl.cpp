@@ -106,13 +106,16 @@ ULONG find_run(const RTL_BITMAP *b, ULONG count, ULONG hint, bool on)
     if (!count || count > size) return count ? ~0u : (hint < size ? hint : 0);
     if (hint >= size) hint = 0;
     auto scan = [&](ULONG from, ULONG to) -> ULONG {   /* run start in [from, to) */
+        if (from >= to) return ~0u;
+        ULONG limit = to - 1 + count;
+        if (limit > size) limit = size;
         ULONG run = 0;
-        for (ULONG i = from; i < to + count - 1 && i < size; i++) {
-            if ((i & 31) == 0 && run == 0 && i + 32 <= size) {
+        for (ULONG i = from; i < limit; i++) {
+            if ((i & 31) == 0 && run == 0 && size - i >= 32) {
                 ULONG w = b->Buffer[i >> 5];
                 if (on ? w == 0 : w == ~0u) { i += 31; continue; }   /* a whole word that cannot start or continue a run */
             }
-            if (bit(b, i) == on) { if (++run == count) return i + 1 - count; }
+            if (bit(b, i) == on) { if (++run == count) return i - (count - 1); }
             else run = 0;
         }
         return ~0u;

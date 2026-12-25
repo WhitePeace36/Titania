@@ -297,7 +297,8 @@ static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings(const WCHAR *env, const WC
     if (len && !tt_probe_write_range(len, sizeof *len, &pst)) return pst;
     if (src_len && (!src || src_len > SIZE_MAX / sizeof(WCHAR) || !tt_probe_read_range(src, src_len * sizeof(WCHAR), &pst)))
         return src ? pst : ST_ACCESS_VIOLATION;
-    if (dst && count && (count > SIZE_MAX / sizeof(WCHAR) || !tt_probe_write_range(dst, count * sizeof(WCHAR), &pst))) return pst;
+    if (count && (!dst || count > SIZE_MAX / sizeof(WCHAR) || !tt_probe_write_range(dst, count * sizeof(WCHAR), &pst)))
+        return dst ? pst : ST_ACCESS_VIOLATION;
     ustring s(src_len ? (const char16_t *)src : u"", src_len);
     size_t left = count;
     size_t need = expand_into(env, s.data(), s.size(), dst, left);
@@ -313,7 +314,8 @@ static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings_U(const WCHAR *env, const 
     if (!tt_probe_read_val(dst, &du, &pst) || !tt_probe_write_range(dst, sizeof *dst, &pst)) return pst;
     if (len && !tt_probe_write_range(len, sizeof *len, &pst)) return pst;
     if (su.Length && !tt_probe_read_range(su.Buffer, su.Length, &pst)) return pst;
-    if (du.Buffer && du.MaximumLength && !tt_probe_write_range(du.Buffer, du.MaximumLength, &pst)) return pst;
+    if (du.MaximumLength && (!du.Buffer || !tt_probe_write_range(du.Buffer, du.MaximumLength, &pst)))
+        return du.Buffer ? pst : ST_ACCESS_VIOLATION;
     ustring s(su.Length ? (const char16_t *)su.Buffer : u"", su.Length / 2);
     size_t left = du.MaximumLength / 2;
     size_t need = expand_into(env, s.data(), s.size(), du.Buffer, left);

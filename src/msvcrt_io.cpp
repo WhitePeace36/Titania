@@ -597,30 +597,33 @@ static CDECL int tt__dup2(int od, int nd)
     { IoLock l(od); if (fd_closed(l.i)) return fail_fd(od); }
     if (nd < 0 || nd >= MAX_FILES) return fail_fd(nd);
     if (od == nd) return 0;   /* onto itself: nothing to do for an open descriptor */
-    ioinfo *io, *in;
-    if (od < nd) { io = get_ioinfo(od); in = get_ioinfo_alloc_fd(nd); }
-    else { in = get_ioinfo_alloc_fd(nd); io = get_ioinfo(od); }
+    HANDLE old = INVALID_H;
+    bool close_old = false;
     int ret;
-    if (in == &badioinfo) ret = fail(EBADF_);
-    else if (io->wxflag & WX_OPEN) {
-        HANDLE h;
-        KeepErrno k;
-        if (tt_duplicate_handle_internal(cur_process(), io->handle, cur_process(), &h, 0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */)) {
-            int wx = io->wxflag & ~WX_DONTINHERIT;
-            int em = io->exflag & (EF_UTF8 | EF_UTF16 | EF_UNK_UNICODE);
-            if (in->wxflag & WX_OPEN) {
-                HANDLE old = in->handle;
-                bool shared = (nd == 1 && old == get_ioinfo_nolock(2)->handle) || (nd == 2 && old == get_ioinfo_nolock(1)->handle);
-                free_fd(in);
-                if (!shared && old != NO_CONSOLE_H) CloseHandle_p()(old);
-            }
-            set_fd(in, h, wx);
-            in->exflag = (in->exflag & EF_CRIT_INIT) | em;
-            ret = 0;
-        } else { DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e; k.e = dos_to_errno(e); ret = -1; }
-    } else ret = fail(EBADF_);
-    release_ioinfo(io);
-    release_ioinfo(in);
+    {
+        IoLock l1(od < nd ? get_ioinfo(od) : get_ioinfo_alloc_fd(nd));
+        IoLock l2(od < nd ? get_ioinfo_alloc_fd(nd) : get_ioinfo(od));
+        ioinfo *io = od < nd ? l1.i : l2.i, *in = od < nd ? l2.i : l1.i;
+        if (in == &badioinfo) ret = fail(EBADF_);
+        else if (io->wxflag & WX_OPEN) {
+            HANDLE h;
+            KeepErrno k;
+            if (tt_duplicate_handle_internal(cur_process(), io->handle, cur_process(), &h, 0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+                int wx = io->wxflag & ~WX_DONTINHERIT;
+                int em = io->exflag & (EF_UTF8 | EF_UTF16 | EF_UNK_UNICODE);
+                if (in->wxflag & WX_OPEN) {
+                    old = in->handle;
+                    bool shared = (nd == 1 && old == get_ioinfo_nolock(2)->handle) || (nd == 2 && old == get_ioinfo_nolock(1)->handle);
+                    free_fd(in);
+                    close_old = !shared && old != NO_CONSOLE_H;
+                }
+                set_fd(in, h, wx);
+                in->exflag = (in->exflag & EF_CRIT_INIT) | em;
+                ret = 0;
+            } else { DWORD e = GetLastError_p()(); *tt_crt_doserrno() = e; k.e = dos_to_errno(e); ret = -1; }
+        } else ret = fail(EBADF_);
+    }
+    if (close_old) { KeepErrno k; CloseHandle_p()(old); }
     return ret;
 }
 static CDECL int tt__dup(int od)
@@ -1589,6 +1592,7 @@ static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void
     size_t left = size * n, done = 0;
     int bufsize = 1;
     if (buffered(f) || alloc_buffer(f)) bufsize = f.bufsiz();
+    if (bufsize <= 0) bufsize = 1;
     const char *s = (const char *)p;
     while (left) {
         if (f.cnt() < 0) { f.flag() |= f.fl_err(); break; }
@@ -1599,9 +1603,17 @@ static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void
             f.cnt() -= (int)k; f.ptr() += k;
             done += k; left -= k; s += k;
         } else if (left >= (size_t)bufsize) {
+            if (!(f.flag() & f.fl_wrt()) && !(f.flag() & f.fl_rw())) { f.flag() |= f.fl_err(); errno = EBADF_; break; }
+            if (f.flag() & f.fl_read()) {
+                if (!(f.flag() & f.fl_eof())) { f.flag() |= f.fl_err(); break; }
+                f.cnt() = 0;
+                f.ptr() = f.base();
+                f.flag() &= ~(f.fl_read() | f.fl_eof());
+            }
             size_t k = left / (size_t)bufsize * (size_t)bufsize;
             if (k > 0x7FFFFFFF / (size_t)bufsize * (size_t)bufsize) k = 0x7FFFFFFF / (size_t)bufsize * (size_t)bufsize;
             if (flush_buffer(f) == EOF_) break;
+            f.flag() |= f.fl_wrt();
             size_t want = k;
             while (want) {
                 int w = tt__write(f.file(), s, (unsigned)want);

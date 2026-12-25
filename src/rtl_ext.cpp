@@ -381,14 +381,14 @@ ULONG bm_next_run(const RTL_BITMAP_ *b, ULONG from, bool on, ULONG *len)
     ULONG size = b->SizeOfBitMap, i = from;
     ULONG skip = on ? 0u : ~0u;   /* a whole word of these holds no start */
     while (i < size) {
-        if (!(i & 31) && i + 32 <= size && b->Buffer[i >> 5] == skip) { i += 32; continue; }
+        if (!(i & 31) && size - i >= 32 && b->Buffer[i >> 5] == skip) { i += 32; continue; }
         if (bm_bit(b, i) == on) break;
         i++;
     }
     if (i >= size) { *len = 0; return ~0u; }
     ULONG start = i, full = on ? ~0u : 0u;
     while (i < size) {
-        if (!(i & 31) && i + 32 <= size && b->Buffer[i >> 5] == full) { i += 32; continue; }
+        if (!(i & 31) && size - i >= 32 && b->Buffer[i >> 5] == full) { i += 32; continue; }
         if (bm_bit(b, i) != on) break;
         i++;
     }
@@ -427,13 +427,13 @@ ULONG bm_next_forward(const RTL_BITMAP_ *b, ULONG from, ULONG *start, bool on)
 ULONG bm_last_backward(const RTL_BITMAP_ *b, ULONG from, ULONG *start, bool on)
 {
     if (!b || !start || from >= b->SizeOfBitMap) return 0;
-    LONG i = (LONG)from;
+    int64_t i = (int64_t)from;
     while (i >= 0 && bm_bit(b, (ULONG)i) != on) i--;
     if (i < 0) return 0;
-    ULONG end = (ULONG)i;
+    int64_t end = i;
     while (i >= 0 && bm_bit(b, (ULONG)i) == on) i--;
     *start = (ULONG)(i + 1);
-    return end - (ULONG)i;
+    return (ULONG)(end - i);
 }
 ULONG bm_longest(const RTL_BITMAP_ *b, ULONG *start, bool on)
 {
