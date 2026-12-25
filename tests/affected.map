@@ -1009,9 +1009,9 @@ src/powrprof.cpp          ^(p3_kernel_sat_445|wtsapi|wave_856|wave_867)\b
 src/mscms.cpp             ^(p3_kernel_sat_445|wave_856|wave_867)\b
 src/session.cpp           ^(wtsapi|wave_853|wave_867)\b
 src/winhttp.cpp           ^(WinHTTP|WinHTTP WebSockets|wave_841|wave_867)\b
-src/ws2_32.cpp            ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_867)\b
+src/ws2_32.cpp            ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_867|test_p2_own8_ws2_1440)\b
 src/ws2_32_dns.cpp        ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_867)\b
-src/ws2_32_sock.cpp       ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_867)\b
+src/ws2_32_sock.cpp       ^(sockets|async sockets|message sockets|Winsock follow-ups|Winsock robustness|wave_867|test_p2_own8_ws2_1440)\b
 tests/wave_870.c          ^wave_870\b
 src/ole32_ext.cpp         ^(com_conformance_586|ole_wave1_573|marshal|p3_com_450|wave_860|wave_864|wave_870)\b
 src/ntdll.cpp             ^(ntdll|kernelext|registry|wave_870|wave_871)\b

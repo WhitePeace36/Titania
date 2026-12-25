@@ -1245,6 +1245,8 @@ static void buffer_arrays(void)
     /* the overlapped forms check the buffer array like the others (bug: WSASendMsg/WSARecvMsg did not) */
     WSAOVERLAPPED ov = { 0 }; ov.hEvent = WSACreateEvent();
     WSAMSG msg = { 0 }; msg.lpBuffers = null_ptr; msg.dwBufferCount = 1;
+    EXPECT_ERR(WSASendMsg(u, &msg, 0, &sent, &ov, NULL), WSAEINVAL);   /* Win11 26100 sweep162 arrays_overlapped.WSASendMsg.udp_bound.NULL_array_count_1 & sockrobust:1240 */
+    msg.lpBuffers = BAD; msg.dwBufferCount = 1;
     EXPECT_ERR(WSASendMsg(u, &msg, 0, &sent, &ov, NULL), WSAEFAULT);
     msg.lpBuffers = &one; msg.dwBufferCount = 2000;
     EXPECT_ERR(WSASendMsg(u, &msg, 0, &sent, &ov, NULL), WSAENOBUFS);
@@ -1252,6 +1254,11 @@ static void buffer_arrays(void)
     CHECK(!WSAIoctl(srv, SIO_GET_EXTENSION_FUNCTION_POINTER, &rg, sizeof rg, &precvmsg, sizeof precvmsg, &sz, NULL, NULL));
     if (precvmsg) {
         msg.lpBuffers = null_ptr; msg.dwBufferCount = 1;
+        EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSA_IO_PENDING);   /* Win11 26100 sweep162 arrays_overlapped.WSARecvMsg.udp_bound.NULL_array_count_1 & sockrobust:1247 */
+        CHECK(CancelIoEx((HANDLE)srv, &ov));
+        CHECK(!WSAGetOverlappedResult(srv, &ov, &got, TRUE, &flags) && WSAGetLastError() == WSA_OPERATION_ABORTED);
+        WSAResetEvent(ov.hEvent);
+        msg.lpBuffers = BAD; msg.dwBufferCount = 1;
         EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSAEFAULT);
         msg.lpBuffers = &wb; msg.dwBufferCount = 5000;
         EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSAENOBUFS);

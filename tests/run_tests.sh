@@ -6569,6 +6569,7 @@ finally:
     for d in dirs:
         shutil.rmtree(d, ignore_errors=True)
 '
+run "test_p2_own8_ws2_1440 (OWN-8 Winsock Win11 26100 sweep162 parity: options.fragment IPv4/IPv6, options.ttl, WSARecv/From/Msg & WSASend/To/Msg arrays/overlapped, closesocket_during, connect.refused)" "TEST_P2_OWN8_WS2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p2_own8_ws2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

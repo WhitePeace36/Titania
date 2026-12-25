@@ -2166,6 +2166,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st, bool at_once = false)
             ctrunc = (wf & WMSG_CTRUNC) != 0;
         }
         *st = (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0;
+        if (trunc && !op->total) op->late = true;   /* Win11 26100 sweep162 arrays_overlapped: 0-byte UDP truncation pends via submit() */
         return 1;
     }
     case OP_XMIT: return attempt_xmit(s, op, st);
@@ -2597,7 +2598,7 @@ void tt_ws2::set_bufs(sock_op *op, const WSABUF *b, DWORD n)
     op->iov.resize(n);
     for (DWORD i = 0; i < n; i++) { op->iov[i].iov_base = b[i].buf; op->iov[i].iov_len = b[i].len; op->total += b[i].len; }
 }
-static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, DWORD bytes, bool cb_ex = false)
+static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, DWORD bytes, bool cb_ex = false, bool sync_success = true)
 {
     if (__builtin_expect(tt_debug >= 2, 0)) {   /* (a WSASend or WSARecv that did not have to wait) */
         static unsigned inline_io_n[64];
@@ -2615,7 +2616,7 @@ static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, D
             return;
         }
     }
-    tt_overlapped_complete(owner, ov, status, bytes, true);
+    tt_overlapped_complete(owner, ov, status, bytes, sync_success);
 }
 static int complete_send_emsgsize(tt_object *owner, WSAOV *ov, void *cb, bool cb_ex, bool started)
 {
@@ -2829,7 +2830,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             return SOCKET_ERROR;
         }
         msghdr m = {}; sockaddr_storage ss; alignas(16) char cbuf[512];
-        m.msg_iov = iov_stk; m.msg_iovlen = n;
+        m.msg_iov = n ? iov_stk : nullptr; m.msg_iovlen = n;
         if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
         if (msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
         ssize_t r;
@@ -2851,11 +2852,12 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 ctrunc = (wf & WMSG_CTRUNC) != 0;
             }
             DWORD st = (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0;
+            bool pend_trunc = trunc && !total;   /* Win11 26100 sweep162 arrays_overlapped: 0-byte UDP truncation pends with bytes untouched */
             reenable(s, WS_FD_READ | WS_FD_OOB, !(flags & MSG_PEEK));
-            if (bytes) *bytes = (DWORD)r;
-            finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r, cb_ex);
+            if (bytes && !pend_trunc) *bytes = (DWORD)r;
+            finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r, cb_ex, !pend_trunc);
             int e = status_wsa(st);
-            if (e) { set_wsa(cb && st == S_BUFFER_OVERFLOW ? WSA_IO_PENDING : e); return SOCKET_ERROR; }
+            if (e) { set_wsa((pend_trunc || (cb && st == S_BUFFER_OVERFLOW)) ? WSA_IO_PENDING : e); return SOCKET_ERROR; }
             return 0;
         }
         if (errno != EAGAIN) {
@@ -3021,7 +3023,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 return SOCKET_ERROR;
             }
             msghdr m = {}; sockaddr_storage ss; alignas(16) char cbuf[512];
-            m.msg_iov = iov_stk; m.msg_iovlen = n;
+            m.msg_iov = n ? iov_stk : nullptr; m.msg_iovlen = n;
             if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
             if (msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
             ssize_t r;
@@ -3046,15 +3048,16 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     ctrunc = (wf & WMSG_CTRUNC) != 0;
                 }
                 DWORD st = (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0;
+                bool pend_trunc = trunc && !total;   /* Win11 26100 sweep162 arrays_overlapped */
                 if (__builtin_expect(s->notify != nullptr, 0) && !(flags & MSG_PEEK) && s->type == SOCK_STREAM)
                     tt_ws2_notify_on_recv(s, fd, true);
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(flags & MSG_PEEK), true);
                 pthread_mutex_unlock(&s->m);
                 if (!afd_done.empty()) afd_finish(afd_done);
-                if (bytes) *bytes = (DWORD)r;
-                finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r, cb_ex);
+                if (bytes && !pend_trunc) *bytes = (DWORD)r;
+                finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r, cb_ex, !pend_trunc);
                 int e = status_wsa(st);
-                if (e) { set_wsa(cb && st == S_BUFFER_OVERFLOW ? WSA_IO_PENDING : e); return SOCKET_ERROR; }
+                if (e) { set_wsa((pend_trunc || (cb && st == S_BUFFER_OVERFLOW)) ? WSA_IO_PENDING : e); return SOCKET_ERROR; }
                 return 0;
             }
             if (errno != EAGAIN) {
@@ -3995,7 +3998,7 @@ int tt_ws2::wait_queue(sref &r, bool read, DWORD ms, bool alertable, bool mind_s
         if (!wait_fd(r, 0, ms, alertable, &q)) e = errno;
     }
     /* (a closed socket has no queue, and the descriptor is still open for this call: nothing goes to it any more) */
-    if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE)) return read ? ECONNABORTED : EINTR;
+    if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE)) return (read && s->type == SOCK_STREAM) ? ECONNABORTED : EINTR;
     return e;
 }
 /* the kick for a thread in a Winsock wait that got a user APC (sync.cpp tt_queue_apc) */
