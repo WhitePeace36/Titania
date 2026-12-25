@@ -3933,6 +3933,9 @@ extern "C" void tt_wait_cancel(tt_thread *t) { cancel_wait(t); }
 
 /* SEH / C++ unwind or longjmp to frame sp: unlink any stack-allocated wait frames on this stack below sp
  * (e.g. WndProc inside MsgWaitForMultipleObjects throwing/longjmping out). */
+#ifndef __x86_64__
+extern "C" { uintptr_t tt_syscall_stack_cur(void); }
+#endif
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
 {
     uint8_t *teb = (uint8_t *)t->teb;
@@ -3948,7 +3951,11 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     if (!on_sys && !on_ntb && !on_guest) return;   /* cross-stack target (another fiber/stack) */
 #else
     uintptr_t lo = tt_low_in_room(*(uintptr_t *)(teb + TEB_DeallocationStack)), hi = *(uintptr_t *)(teb + TEB_StackBase);
-    if (lo && hi && !(sp >= lo && sp <= hi)) return;   /* cross-stack target (another fiber/stack) */
+    uintptr_t slo = 0, shi = 0;
+    bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    bool on_sys = has_sys && sp >= slo && sp <= shi;
+    bool on_guest = (!lo || !hi || (sp >= lo && sp <= hi));
+    if (!on_sys && !on_guest) return;   /* cross-stack target (another fiber/stack) */
 #endif
     void *p = __atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE);
     while (p) {
@@ -3962,8 +3969,11 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
                ((!lo || !hi || (qa >= lo && qa < hi)) && qa < sp));
         if (!drop) break;
 #else
-        if (lo && hi && !(qa >= lo && qa < hi)) break;   /* another fiber's stack */
-        if (qa >= sp) break;
+        bool drop = on_sys
+            ? (qa >= slo && qa <= shi && qa < sp)
+            : ((has_sys && qa >= slo && qa < tt_syscall_stack_cur()) ||
+               ((!lo || !hi || (qa >= lo && qa < hi)) && qa < sp));
+        if (!drop) break;
 #endif
         void *outer;
         if ((uintptr_t)p & 1) {

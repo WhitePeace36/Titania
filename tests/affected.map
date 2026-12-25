@@ -12841,3 +12841,11 @@ src/kernel32_more.cpp                ^test_p1_fl1b_sibs_1440\b
 src/ntdll_syscalls_ext.cpp           ^test_p1_fl1b_sibs_1440\b
 tests/syncfail.c                     ^test_p1_fl1b_sibs_1440\b
 tests/test_p1_fl1b_sibs_1440.c       ^test_p1_fl1b_sibs_1440\b
+# test_p2_rwp29a_i386_wait_ctx_1440: RWP-29A / PTR3-3 i386 host-stack syscall wait SetThreadContext
+src/syscall.cpp                      ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/process_suspend.cpp              ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/instrcb.cpp                      ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/seh32.cpp                        ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/sync.cpp                         ^test_p2_rwp29a_i386_wait_ctx_1440\b
+src/fiber.cpp                        ^test_p2_rwp29a_i386_wait_ctx_1440\b
+tests/test_p2_rwp29a_i386_wait_ctx_1440.c ^test_p2_rwp29a_i386_wait_ctx_1440\b

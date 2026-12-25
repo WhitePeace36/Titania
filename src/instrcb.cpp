@@ -553,7 +553,7 @@ static_assert(sizeof(apc_frame) == 0x300 && offsetof(apc_frame, alertable) == 0x
 extern "C" {
 extern __attribute__((visibility("hidden"))) char tt_KiUserApcDispatcher[], tt_instr_apc_resume[];
 /* true: the next queued one may follow (the alertable flag that NtContinue got, seh32.cpp) */
-__attribute__((visibility("hidden"))) bool tt_instr_apc_call(void *entry, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, apc_cb_data *d);
+__attribute__((visibility("hidden"))) bool tt_instr_apc_call(void *entry, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, apc_cb_data *d, uintptr_t guest_esp);
 /* r: tt_instr_apc_call's frame, edi, esi, ebx, ebp, return address and arguments */
 __attribute__((visibility("hidden"), used)) void tt_instr_apc_setup(apc_frame *f, const DWORD *r)
 {
@@ -565,7 +565,7 @@ __attribute__((visibility("hidden"), used)) void tt_instr_apc_setup(apc_frame *f
             : "=r"(c.SegGs), "=r"(c.SegFs), "=r"(c.SegEs), "=r"(c.SegDs), "=r"(c.SegCs), "=r"(c.SegSs));
     c.Edi = r[0]; c.Esi = r[1]; c.Ebx = r[2];
     c.Edx = c.Ecx = c.Eax = 0;               /* Eax: tt_instr_apc_call's result */
-    c.Ebp = (DWORD)(uintptr_t)(r + 3); c.Eip = (DWORD)(uintptr_t)tt_instr_apc_resume; c.Esp = (DWORD)(uintptr_t)(f + 1);
+    c.Ebp = (DWORD)(uintptr_t)(r + 3); c.Eip = (DWORD)(uintptr_t)tt_instr_apc_resume; c.Esp = (DWORD)(uintptr_t)r;
     c.EFlags = __builtin_ia32_readeflags_u32();
     const LONG size = sizeof c;
     const LONG ex[8] = { -size, size + 0x20, -size, size, 0x21, 0, 0, 0 };   /* All, Legacy, no XState (RtlInitializeExtendedContext) */
@@ -597,15 +597,25 @@ __asm__(".pushsection .text\n"
         "    pushl %edi\n"
         "    .cfi_offset %edi, -20\n"
         "    movl %esp, %eax\n"
+        "    movl 32(%ebp), %edx\n"         /* guest_esp (when running on SYSSTACK, place apc_frame on guest stack) */
+        "    testl %edx, %edx\n"
+        "    jnz 1f\n"
         "    subl $0x300, %esp\n"
         "    andl $-16, %esp\n"
         "    movl %esp, %edx\n"
+        "    jmp 2f\n"
+        "1:  subl $0x300, %edx\n"
+        "    andl $-16, %edx\n"
+        "2:  andl $-16, %esp\n"
         "    subl $8, %esp\n"
         "    pushl %eax\n"
         "    pushl %edx\n"
         "    call tt_instr_apc_setup\n"
+        "    movl (%esp), %edx\n"
         "    addl $16, %esp\n"
-        "    jmp *8(%ebp)\n"
+        "    movl 8(%ebp), %eax\n"
+        "    movl %edx, %esp\n"
+        "    jmp *%eax\n"
         ".globl tt_instr_apc_resume\n.hidden tt_instr_apc_resume\n"
         "tt_instr_apc_resume:\n"
         "    leal -12(%ebp), %esp\n"
@@ -631,6 +641,11 @@ __asm__(".pushsection .text\n"
         "    ud2\n"
         ".size tt_KiUserApcDispatcher, .-tt_KiUserApcDispatcher\n"
         ".popsection\n");
+extern "C" {
+uintptr_t tt_syscall_stack_lower(uintptr_t below, uintptr_t *lowered_out);
+void tt_syscall_stack_restore(uintptr_t prev, uintptr_t expected);
+uintptr_t tt_wow64_active_guest_esp(void);
+}
 bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
     extern bool tt_apc3_unwrap(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg,
@@ -642,7 +657,23 @@ bool tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
     tt_apc3_unwrap(fn, arg, &real, &a1, &a2, &a3, &flags);
     apc_cb_data d = { a2, nullptr, 0, 0 };
     const bool data = flags & 0x00010000u;
-    return tt_instr_apc_call(kuad, real, a1, data ? (ULONG_PTR)&d : a2, a3, data ? &d : nullptr);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t prev_cur = 0, lowered_cur = 0, guest_esp = 0;
+    if (tt_syscall_on_stack(sp)) {
+        prev_cur = tt_syscall_stack_lower(sp - 0x400u, &lowered_cur);
+        uintptr_t gsp = tt_wow64_active_guest_esp();
+        if (gsp >= sizeof(apc_frame) + 0x100u) {
+            uintptr_t f = (gsp - sizeof(apc_frame)) & ~(uintptr_t)15u;
+            uint8_t *teb = tt_teb();
+            uintptr_t dlo = *(uintptr_t *)(teb + TEB_DeallocationStack), dhi = *(uintptr_t *)(teb + TEB_StackBase);
+            if (!dlo) dlo = *(uintptr_t *)(teb + TEB_StackLimit);
+            if ((!dlo || !dhi || (f >= dlo + 0x1000u && gsp <= dhi)) && tt_touch_write_byte((void *)f) && tt_touch_write_byte((void *)(f + sizeof(apc_frame) - 1u)))
+                guest_esp = gsp;
+        }
+    }
+    bool r = tt_instr_apc_call(kuad, real, a1, data ? (ULONG_PTR)&d : a2, a3, data ? &d : nullptr, guest_esp);
+    if (prev_cur) tt_syscall_stack_restore(prev_cur, lowered_cur);
+    return r;
 }
 static WINAPI void tt_LdrInitializeThunk_i386(void *ctx, void *base, ULONG_PTR a3, ULONG_PTR a4)
 {

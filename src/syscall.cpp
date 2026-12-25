@@ -276,20 +276,38 @@ extern "C" __attribute__((visibility("hidden"), noinline)) WINAPI void tt_syscal
 #else
 extern "C" __attribute__((visibility("hidden"), noinline)) void tt_syscall_trace_log32(uint32_t num, const uintptr_t *ebp_frame, uint32_t ret)
 {
-    /* ebp_frame: [0]=saved_ebp, [1]=stub_ret, [2]=stub_caller, [3..6]=args 0..3 */
     void *c = NULL;
-    if (!tt_peek_ptr(&ebp_frame[2], &c) || !c) {
-        c = NULL;
-        tt_peek_ptr(&ebp_frame[1], &c);
+    const uintptr_t *arg_base = nullptr;
+    if (tt_syscall_on_stack((uintptr_t)ebp_frame)) {
+        /* tt_wow64_sys_frame on SYSSTACK: [0]=saved_ebp, [1]=guest_esp, [2]=stub_ret; guest_esp[0]=stub_caller, [1..4]=args */
+        uintptr_t gsp = 0;
+        if (tt_peek_word((const size_t *)&ebp_frame[1], &gsp) && gsp) {
+            arg_base = (const uintptr_t *)gsp;
+            if (!tt_peek_ptr((const void *)gsp, &c) || !c) {
+                c = NULL;
+                tt_peek_ptr(&ebp_frame[2], &c);
+            }
+        } else {
+            tt_peek_ptr(&ebp_frame[2], &c);
+        }
+    } else {
+        /* guest-stack tt_wow64_transition: [0]=saved_ebp, [1]=stub_ret, [2]=stub_caller, [3..6]=args 0..3 */
+        arg_base = ebp_frame + 2;
+        if (!tt_peek_ptr(&ebp_frame[2], &c) || !c) {
+            c = NULL;
+            tt_peek_ptr(&ebp_frame[1], &c);
+        }
     }
     const void *caller = c;
     unsigned long args[4] = {};
-    uint32_t nargs = num < NSYS ? tt_nt_syscall_nargs[num]
+    uint32_t nargs = num < NSYS ? (uint32_t)(tt_nt_syscall_nargs[num] & 0x7Fu)
                    : (num >= W32_BASE && num - W32_BASE < NW32 ? tt_w32_syscall_nargs[num - W32_BASE] : 0u);
     if (nargs > 4) nargs = 4;
-    for (uint32_t i = 0; i < nargs; i++) {
-        void *v = NULL;
-        if (tt_peek_ptr(&ebp_frame[3 + i], &v)) args[i] = (unsigned long)(uintptr_t)v;
+    if (arg_base) {
+        for (uint32_t i = 0; i < nargs; i++) {
+            void *v = NULL;
+            if (tt_peek_ptr(&arg_base[1 + i], &v)) args[i] = (unsigned long)(uintptr_t)v;
+        }
     }
     syscall_trace_emit(num, args[0], args[1], args[2], args[3], (unsigned)ret, caller);
 }
@@ -501,6 +519,14 @@ static void table_init(void)
         if (tt_nt_syscall_fn[i] && a < 0) { tt_log("syscall_table.inc: %s has no argument count\n", sc_list[i].name); a = 17; }
         tt_nt_syscall_nargs[i] = (uint8_t)(a < 0 ? 0 : a);
     }
+#ifndef __x86_64__
+    /* Syscalls that inspect the caller's stack frame directly or never return stay on the guest stack (bit 7). */
+    for (const char *name : { "NtCallbackReturn", "NtContinue", "NtContinueEx", "NtGetContextThread",
+                              "NtRaiseException", "NtSetContextThread", "NtTerminateProcess", "NtTerminateThread" }) {
+        int idx = nt_index(name);
+        if (idx >= 0) tt_nt_syscall_nargs[idx] |= 0x80u;
+    }
+#endif
     table_ready = true;
 }
 
@@ -1898,9 +1924,75 @@ void tt_syscall_thread_init(size_t stack)
 bool tt_syscall_dispatch_active(void) { return sud_on; }
 #else
 /* ---- WOW64's transition (i386): "call dword ptr fs:[0xC0]" with eax = the number, [esp] the return into the
- * stub, [esp + 4] the stub's caller and the arguments from [esp + 8]. The builtins are stdcall: the arguments
- * are pushed again, the builtin pops them, and the transition returns into the stub (which pops the originals). */
-extern "C" char tt_wow64_transition[], tt_wow64_transition_end[];
+ * stub, [esp + 4] the stub's caller and the arguments from [esp + 8]. NT syscalls switch to a per-thread host
+ * syscall stack (tt_wow64_sys_frame, ZERO bytes written below guest %esp) so SetThreadContext during a wait defers
+ * safely until wait completion even when a hijacker writes a call frame directly below guest %esp (RWP-29A / SPV-1).
+ * win32u calls and the 8 stack/context-inspecting NT syscalls (bit 7 of tt_nt_syscall_nargs) stay on the guest stack. */
+extern "C" {
+extern char tt_wow64_transition[], tt_wow64_transition_end[];
+extern char tt_wow64_switch[], tt_wow64_switch_end[];
+extern char tt_wow64_sys_frame[], tt_wow64_ready[], tt_wow64_leave[], tt_wow64_sys_frame_end[];
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_lo __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_cur __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_cb_jmp __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread int tt_sys_fiber_parked __attribute__((tls_model("local-exec")));
+}
+static constexpr size_t SYS32_GUARD = 0x1000, SYS32_SIZE = 0x40000, SYS32_TOTAL = SYS32_GUARD + SYS32_SIZE;
+static pthread_mutex_t sys32_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *sys32_pool[16];
+static int sys32_pool_n;
+static pthread_key_t sys32_key;
+static pthread_once_t sys32_key_once = PTHREAD_ONCE_INIT;
+
+static void sys32_stack_dtor(void *p)
+{
+    uint8_t *base = (uint8_t *)p;
+    uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    tt_sys_stack_lo = tt_sys_stack_top = tt_sys_stack_cur = 0;
+    tt_sys_fiber_parked = 0;
+    if (!base || (lo && sp >= lo && sp <= top)) return;   /* never free/recycle the stack we are running on */
+    pthread_mutex_lock(&sys32_pool_lock);
+    if (sys32_pool_n < (int)(sizeof sys32_pool / sizeof sys32_pool[0])) {
+        sys32_pool[sys32_pool_n++] = base;
+        base = nullptr;
+    }
+    pthread_mutex_unlock(&sys32_pool_lock);
+    if (base) {
+        tt_vm_unhide_range(base, SYS32_TOTAL);
+        syscall(SYS_munmap, base, SYS32_TOTAL);
+    }
+}
+static void sys32_key_init(void) { pthread_key_create(&sys32_key, sys32_stack_dtor); }
+
+extern "C" __attribute__((visibility("hidden"), used, noinline)) uintptr_t tt_sys_stack32_ensure(void)
+{
+    if (tt_sys_stack_cur) return tt_sys_stack_cur;
+    if (!tt_thread_has_teb()) return 0;
+    pthread_once(&sys32_key_once, sys32_key_init);
+    uint8_t *base = nullptr;
+    pthread_mutex_lock(&sys32_pool_lock);
+    if (sys32_pool_n > 0) base = sys32_pool[--sys32_pool_n];
+    pthread_mutex_unlock(&sys32_pool_lock);
+    if (!base) {
+        base = (uint8_t *)mmap(NULL, SYS32_TOTAL, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) return 0;
+        mprotect(base, SYS32_GUARD, PROT_NONE);
+        tt_vm_hide_range(base, SYS32_TOTAL);
+    }
+    if (pthread_setspecific(sys32_key, base) != 0) {
+        tt_vm_unhide_range(base, SYS32_TOTAL);
+        syscall(SYS_munmap, base, SYS32_TOTAL);
+        return 0;
+    }
+    tt_sys_stack_lo = (uintptr_t)(base + SYS32_GUARD);
+    tt_sys_stack_top = (uintptr_t)(base + SYS32_TOTAL);
+    tt_sys_stack_cur = tt_sys_stack_top;
+    tt_sys_fiber_parked = 0;
+    return tt_sys_stack_cur;
+}
+
 /* work after a call, one test for both: 1 tt_syscall_record, 2 tt_instr_callback */
 extern "C" { __attribute__((visibility("hidden"))) uint8_t tt_wow64_after; }
 void tt_wow64_after_callback(bool on) { __atomic_store_n(&tt_wow64_after, (uint8_t)(tt_syscall_record | (on ? 2 : 0)), __ATOMIC_RELEASE); }
@@ -1909,6 +2001,60 @@ __asm__(".pushsection .text\n"
         ".globl tt_wow64_transition\n.hidden tt_wow64_transition\n.type tt_wow64_transition,@function\n"
         "tt_wow64_transition:\n"
         "    .cfi_startproc\n"
+        "    movl %eax, %ecx\n"
+        "    andl $0x1FFF, %ecx\n"
+        "    cmpl $0x1000, %ecx\n"
+        "    jae .Lwow64_guest_stack\n"
+        "    movl %gs:tt_sys_stack_cur@NTPOFF, %edx\n"
+        "    testl %edx, %edx\n"
+        "    jz .Lwow64_alloc_sys\n"
+        ".Lwow64_have_stack:\n"
+        "    cmpl %gs:tt_sys_stack_top@NTPOFF, %esp\n"
+        "    ja .Lwow64_check_room\n"
+        "    cmpl %gs:tt_sys_stack_lo@NTPOFF, %esp\n"
+        "    jb .Lwow64_check_room\n"
+        "    leal -64(%esp), %edx\n"
+        "    cmpl %gs:tt_sys_stack_cur@NTPOFF, %edx\n"
+        "    jbe .Lwow64_check_room\n"
+        "    movl %gs:tt_sys_stack_cur@NTPOFF, %edx\n"
+        ".Lwow64_check_room:\n"
+        "    subl $0x4000, %edx\n"
+        "    cmpl %gs:tt_sys_stack_lo@NTPOFF, %edx\n"
+        "    jb .Lwow64_guest_stack\n"
+        "    addl $0x4000, %edx\n"
+        "    andl $-16, %edx\n"
+        "    movl 0(%esp), %eax\n"               /* resume_eip = [entry_esp] */
+        "    movl %eax, -4(%edx)\n"              /* host_frame[1] = resume_eip (slot = CFA - 4) */
+        "    leal 4(%esp), %eax\n"               /* guest_esp = entry_esp + 4 (ESP after return) */
+        "    movl %eax, -8(%edx)\n"              /* host_frame[0] = guest_esp (slot[-1] = CFA - 8) */
+        ".globl tt_wow64_switch\n.hidden tt_wow64_switch\n"
+        "tt_wow64_switch:\n"
+        "    leal -8(%edx), %esp\n"              /* switch to SYSSTACK (0 bytes written below guest %esp) */
+        "    jmp tt_wow64_sys_frame\n"
+        ".globl tt_wow64_switch_end\n.hidden tt_wow64_switch_end\n"
+        "tt_wow64_switch_end:\n"
+        ".Lwow64_alloc_sys:\n"
+        "    .cfi_remember_state\n"
+        "    pushl %ebp\n"
+        "    .cfi_adjust_cfa_offset 4\n"
+        "    .cfi_rel_offset %ebp, 0\n"
+        "    movl %esp, %ebp\n"
+        "    .cfi_def_cfa_register %ebp\n"
+        "    pushl %ecx\n"
+        "    andl $-16, %esp\n"
+        "    subl $512, %esp\n"
+        "    fxsave (%esp)\n"
+        "    call tt_sys_stack32_ensure\n"
+        "    fxrstor (%esp)\n"
+        "    movl -4(%ebp), %ecx\n"
+        "    movl %ebp, %esp\n"
+        "    popl %ebp\n"
+        "    .cfi_restore_state\n"
+        "    movl %eax, %edx\n"
+        "    movl %ecx, %eax\n"
+        "    testl %edx, %edx\n"
+        "    jnz .Lwow64_have_stack\n"
+        ".Lwow64_guest_stack:\n"
         "    pushl %ebp\n"
         "    .cfi_adjust_cfa_offset 4\n"
         "    .cfi_rel_offset %ebp, 0\n"
@@ -1930,6 +2076,7 @@ __asm__(".pushsection .text\n"
         "    testl %edx, %edx\n"
         "    jz 4f\n"
         "    movzbl tt_nt_syscall_nargs@GOTOFF(%ebx,%eax), %ecx\n"
+        "    andl $0x7F, %ecx\n"
         "9:\n"
         "    leal (,%ecx,4), %eax\n"
         "    subl %eax, %esp\n"
@@ -2007,6 +2154,140 @@ __asm__(".pushsection .text\n"
         ".globl tt_wow64_transition_end\n.hidden tt_wow64_transition_end\n"
         "tt_wow64_transition_end:\n"
         ".size tt_wow64_transition, .-tt_wow64_transition\n"
+        /* Host-stack frame for i386 NT syscalls: 0(%ebp)=saved_ebp, 4(%ebp)=guest_esp, 8(%ebp)=resume_eip (CFA-4). */
+        ".globl tt_wow64_sys_frame\n.hidden tt_wow64_sys_frame\n.type tt_wow64_sys_frame,@function\n"
+        "tt_wow64_sys_frame:\n"
+        "    .cfi_startproc\n"
+        "    .cfi_def_cfa %esp, 8\n"
+        "    .cfi_offset %eip, -4\n"
+        "    pushl %ebp\n"
+        "    .cfi_adjust_cfa_offset 4\n"
+        "    .cfi_offset %ebp, -12\n"
+        "    movl %esp, %ebp\n"
+        "    .cfi_def_cfa_register %ebp\n"
+        "    pushl %ebx\n"
+        "    .cfi_offset %ebx, -16\n"
+        "    subl $24, %esp\n"                  /* -8:num, -12:ret, -16:prev_ebp, -20:GOT, -24:prev_sys_cur, -28:fn */
+        "    movl %ecx, -8(%ebp)\n"
+        "    movl %gs:tt_sys_stack_cur@NTPOFF, %eax\n"
+        "    movl %eax, -24(%ebp)\n"
+        "    call 1f\n"
+        "1:  popl %ebx\n"
+        "    addl $_GLOBAL_OFFSET_TABLE_+(.-1b), %ebx\n"
+        "    movl %ebx, -20(%ebp)\n"
+        "    cmpl tt_nt_syscall_count@GOTOFF(%ebx), %ecx\n"
+        "    jae 2f\n"
+        "    movl tt_nt_syscall_fn@GOTOFF(%ebx,%ecx,4), %edx\n"
+        "    testl %edx, %edx\n"
+        "    jz 4f\n"
+        "    movzbl tt_nt_syscall_nargs@GOTOFF(%ebx,%ecx), %eax\n"
+        "    testl $0x80, %eax\n"
+        "    jnz 14f\n"
+        "    movl %edx, -28(%ebp)\n"
+        "    movl %eax, %ecx\n"
+        "    movl tt_wow64_last_ebp@GOTNTPOFF(%ebx), %eax\n"
+        "    movl %gs:(%eax), %edx\n"
+        "    movl %edx, -16(%ebp)\n"
+        "    movl %ebp, %gs:(%eax)\n"
+        "    leal (,%ecx,4), %eax\n"
+        "    subl %eax, %esp\n"
+        "    andl $-16, %esp\n"
+        "    testl %ecx, %ecx\n"
+        "    jz 5f\n"
+        "    movl 4(%ebp), %edx\n"              /* guest_esp: arg k is at 0(%edx,%ecx,4) */
+        "3:  movl 0(%edx,%ecx,4), %eax\n"
+        "    movl %eax, -4(%esp,%ecx,4)\n"
+        "    decl %ecx\n"
+        "    jnz 3b\n"
+        "5:\n"
+        ".globl tt_wow64_ready\n.hidden tt_wow64_ready\n"
+        "tt_wow64_ready:\n"
+        "    movl -4(%ebp), %ebx\n"
+        "    call *-28(%ebp)\n"
+        "    movl -20(%ebp), %ebx\n"
+        "    movl tt_wow64_last_ebp@GOTNTPOFF(%ebx), %edx\n"
+        "    movl -16(%ebp), %ecx\n"
+        "    movl %ecx, %gs:(%edx)\n"
+        "    movl -24(%ebp), %ecx\n"
+        "    cmpl %gs:tt_sys_stack_cur@NTPOFF, %ecx\n"
+        "    je 7f\n"
+        "    cmpl $0, %gs:tt_sys_fiber_parked@NTPOFF\n"
+        "    jne 7f\n"
+        "    movl %ecx, %gs:tt_sys_stack_cur@NTPOFF\n"
+        "7:  cmpb $0, tt_wow64_after@GOTOFF(%ebx)\n"
+        "    jz tt_wow64_leave\n"
+        "    movl %eax, -12(%ebp)\n"
+        "    cmpb $0, tt_syscall_record@GOTOFF(%ebx)\n"
+        "    jz 13f\n"
+        "    leal -28(%ebp), %esp\n"
+        "    andl $-16, %esp\n"
+        "    subl $4, %esp\n"
+        "    pushl %eax\n"
+        "    pushl %ebp\n"
+        "    pushl -8(%ebp)\n"
+        "    call tt_syscall_trace_log32\n"
+        "13: movl -12(%ebp), %eax\n"
+        "    movl tt_instr_callback@GOTOFF(%ebx), %edx\n"
+        "    testl %edx, %edx\n"
+        "    jnz .Lwow64_leave_cb\n"
+        "    jmp tt_wow64_leave\n"
+        "2:  movl $0xC0000005, %eax\n"
+        "    jmp 7b\n"
+        "4:  leal -28(%ebp), %esp\n"
+        "    andl $-16, %esp\n"
+        "    subl $12, %esp\n"
+        "    pushl -8(%ebp)\n"
+        "    call tt_syscall_unimplemented\n"
+        "    jmp 7b\n"
+        ".globl tt_wow64_leave\n.hidden tt_wow64_leave\n"
+        "tt_wow64_leave:\n"                     /* (from here on no thread is stopped: tt_wow64_leaving) */
+        "    movl 8(%ebp), %ecx\n"              /* resume_eip (or tt_pe_ret_tramp) */
+        "    movl 4(%ebp), %edx\n"              /* guest_esp */
+        "    movl -4(%ebp), %ebx\n"
+        "    movl 0(%ebp), %ebp\n"
+        "    .cfi_remember_state\n"
+        "    .cfi_def_cfa %edx, 0\n"
+        "    .cfi_register %eip, %ecx\n"
+        "    .cfi_restore %ebx\n"
+        "    .cfi_restore %ebp\n"
+        "    movl %edx, %esp\n"
+        "    .cfi_def_cfa %esp, 0\n"
+        "    jmp *%ecx\n"
+        ".Lwow64_leave_cb:\n"
+        "    .cfi_restore_state\n"
+        "    movl %edx, %gs:tt_wow64_cb_jmp@NTPOFF\n"
+        "    movl 8(%ebp), %ecx\n"
+        "    movl 4(%ebp), %edx\n"
+        "    movl -4(%ebp), %ebx\n"
+        "    movl 0(%ebp), %ebp\n"
+        "    .cfi_remember_state\n"
+        "    .cfi_def_cfa %edx, 0\n"
+        "    .cfi_register %eip, %ecx\n"
+        "    .cfi_restore %ebx\n"
+        "    .cfi_restore %ebp\n"
+        "    movl %edx, %esp\n"
+        "    .cfi_def_cfa %esp, 0\n"
+        "    xorl %edx, %edx\n"
+        "    jmpl *%gs:tt_wow64_cb_jmp@NTPOFF\n"
+        "14: .cfi_restore_state\n"
+        "    movl -8(%ebp), %eax\n"
+        "    movl 4(%ebp), %edx\n"
+        "    subl $4, %edx\n"
+        "    movl -4(%ebp), %ebx\n"
+        "    movl 0(%ebp), %ebp\n"
+        "    .cfi_remember_state\n"
+        "    .cfi_def_cfa %edx, 4\n"
+        "    .cfi_offset %eip, -4\n"
+        "    .cfi_restore %ebx\n"
+        "    .cfi_restore %ebp\n"
+        "    movl %edx, %esp\n"
+        "    .cfi_def_cfa %esp, 4\n"
+        "    jmp .Lwow64_guest_stack\n"
+        "    .cfi_restore_state\n"
+        "    .cfi_endproc\n"
+        ".globl tt_wow64_sys_frame_end\n.hidden tt_wow64_sys_frame_end\n"
+        "tt_wow64_sys_frame_end:\n"
+        ".size tt_wow64_sys_frame, .-tt_wow64_sys_frame\n"
         ".popsection\n");
 void *tt_syscall_wow64_transition_raw(void) { return tt_wow64_transition; }
 void *tt_syscall_wow64_transition(void)
@@ -2195,10 +2476,102 @@ void tt_syscall_thread_init(size_t)
         __atomic_store_n(&tt_sud32_selector, 0, __ATOMIC_RELAXED);
 }
 void tt_syscall_stack_init(void *, void *) {}
-bool tt_syscall_on_stack(uintptr_t) { return false; }
-bool tt_syscall_stack_bounds(uintptr_t *, uintptr_t *) { return false; }
-void tt_syscall_stack_unwind(uintptr_t) {}
-void tt_syscall_fiber_park(int) {}
+bool tt_syscall_on_stack(uintptr_t sp)
+{
+    uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
+    return lo && top > lo && sp >= lo && sp <= top;
+}
+bool tt_syscall_stack_bounds(uintptr_t *lo, uintptr_t *top)
+{
+    uintptr_t l = tt_sys_stack_lo, t = tt_sys_stack_top;
+    if (!l || t <= l) return false;
+    if (lo) *lo = l;
+    if (top) *top = t;
+    return true;
+}
+extern "C" {
+uintptr_t tt_syscall_stack_cur(void) { return tt_sys_stack_cur; }
+uintptr_t tt_syscall_stack_lower(uintptr_t below, uintptr_t *lowered_out)
+{
+    uintptr_t lo = tt_sys_stack_lo, prev = tt_sys_stack_cur;
+    if (!lo || !prev) { if (lowered_out) *lowered_out = 0; return 0; }
+    uintptr_t nxt = below & ~(uintptr_t)15u;
+    if (nxt >= lo && nxt < prev) tt_sys_stack_cur = nxt;
+    else nxt = prev;
+    if (lowered_out) *lowered_out = nxt;
+    return prev;
+}
+void tt_syscall_stack_restore(uintptr_t prev, uintptr_t expected)
+{
+    if (prev && tt_sys_stack_lo && prev >= tt_sys_stack_lo && prev <= tt_sys_stack_top &&
+        !tt_sys_fiber_parked && tt_sys_stack_cur == expected)
+        tt_sys_stack_cur = prev;
+}
+uintptr_t tt_wow64_active_guest_esp(void)
+{
+    uintptr_t fp = tt_wow64_last_ebp;
+    if (!tt_syscall_on_stack(fp)) return 0;
+    uintptr_t gsp = 0;
+    return tt_peek_word((const size_t *)fp + 1, &gsp) ? gsp : 0;
+}
+bool tt_wow64_leaving(uintptr_t pc)
+{
+    return (pc - (uintptr_t)tt_wow64_switch < (uintptr_t)(tt_wow64_switch_end - tt_wow64_switch)) ||
+           (pc - (uintptr_t)tt_wow64_sys_frame < (uintptr_t)(tt_wow64_ready - tt_wow64_sys_frame)) ||
+           (pc - (uintptr_t)tt_wow64_leave < (uintptr_t)(tt_wow64_sys_frame_end - tt_wow64_leave));
+}
+}
+void tt_syscall_fiber_park(int delta)
+{
+    tt_sys_fiber_parked += delta;
+    if (tt_sys_fiber_parked < 0) tt_sys_fiber_parked = 0;
+}
+void tt_syscall_stack_unwind(uintptr_t sp)
+{
+    uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
+    if (!lo || top <= lo) return;
+    if (sp >= lo && sp <= top) {
+        uintptr_t fp = tt_wow64_last_ebp;
+        while (fp >= lo && fp <= top && fp < sp) {
+            const uintptr_t *f = (const uintptr_t *)fp;
+            uintptr_t prev_cur = f[-6];
+            uintptr_t prev_fp = f[-4];
+            if (!tt_sys_fiber_parked && prev_cur >= lo && prev_cur <= top && prev_cur <= sp && tt_sys_stack_cur < prev_cur)
+                tt_sys_stack_cur = prev_cur;
+            fp = prev_fp;
+        }
+        tt_wow64_last_ebp = fp;
+        uintptr_t aligned = sp & ~(uintptr_t)15u;
+        if (!tt_sys_fiber_parked && tt_sys_stack_cur < aligned) tt_sys_stack_cur = aligned;
+        return;
+    }
+    uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
+    uintptr_t glo = 0, ghi = 0;
+    if (teb) {
+        glo = *(uintptr_t *)(teb + TEB_DeallocationStack);
+        if (!glo) glo = *(uintptr_t *)(teb + TEB_StackLimit);
+        ghi = *(uintptr_t *)(teb + TEB_StackBase);
+    }
+    bool has_g = glo && ghi > glo;
+    if (has_g && (sp < glo || sp > ghi)) return;
+    uintptr_t fp = tt_wow64_last_ebp;
+    bool popped = false;
+    while (fp >= lo && fp <= top) {
+        const uintptr_t *f = (const uintptr_t *)fp;
+        uintptr_t gsp = f[1];
+        if (has_g && (gsp < glo || gsp >= ghi)) break;
+        if (gsp >= sp) break;
+        uintptr_t prev_cur = f[-6];
+        uintptr_t prev_fp = f[-4];
+        if (!tt_sys_fiber_parked && prev_cur >= lo && prev_cur <= top && tt_sys_stack_cur < prev_cur)
+            tt_sys_stack_cur = prev_cur;
+        fp = prev_fp;
+        popped = true;
+    }
+    if (popped) tt_wow64_last_ebp = fp;
+    if (!(fp >= lo && fp <= top) && !tt_sys_fiber_parked)
+        tt_sys_stack_cur = top;
+}
 void tt_syscall_pc_set(uintptr_t pc)
 {
     if (!sud32_on) return;
@@ -2219,7 +2592,19 @@ extern "C" { __attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_l
 const void *tt_sud_unwrap_caller(const void *ra)
 {
     uintptr_t pc = (uintptr_t)ra;
-    if (pc >= (uintptr_t)tt_wow64_transition && pc < (uintptr_t)tt_wow64_transition_end) {
+    if (pc >= (uintptr_t)tt_wow64_sys_frame && pc < (uintptr_t)tt_wow64_sys_frame_end) {
+        uintptr_t fp = tt_wow64_last_ebp;
+        if (fp) {
+            const void *const *frame = (const void *const *)fp;
+            void *r1 = nullptr, *gsp = nullptr, *r2 = nullptr;
+            if (tt_peek_ptr(&frame[2], &r1) && r1) {
+                extern bool tt_addr_in_builtin_stub32(const void *p);
+                if (tt_addr_in_builtin_stub32(r1) && tt_peek_ptr(&frame[1], &gsp) && gsp && tt_peek_ptr(gsp, &r2) && r2)
+                    return r2;
+                return r1;
+            }
+        }
+    } else if (pc >= (uintptr_t)tt_wow64_transition && pc < (uintptr_t)tt_wow64_transition_end) {
         uintptr_t fp = tt_wow64_last_ebp;
         if (fp) {
             const void *const *frame = (const void *const *)fp;

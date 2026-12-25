@@ -108,16 +108,34 @@ static size_t walk_limit(void)
     uintptr_t lo = tt_low_in_room(*(uintptr_t *)(tt_teb() + TEB_DeallocationStack)), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return (hi > lo ? (hi - lo) / 8 : 0) + 4096;   /* (lower: a program's own stack, entered without a DeallocationStack) */
 }
-extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
+extern "C" {
+void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
+uintptr_t tt_syscall_stack_cur(void);
+uintptr_t tt_syscall_stack_lower(uintptr_t below, uintptr_t *lowered_out);
+uintptr_t tt_wow64_active_guest_esp(void);
+void tt_fiber_reclaim_parked(tt_thread *t);
+extern char tt_wow64_sys_frame[];
+}
+extern bool tt_addr_in_builtin_stub32(const void *p);
 extern __thread uintptr_t tt_heap_noser;   /* kernel32_heap.cpp */
+static bool frame_left(uintptr_t f, uintptr_t sp)
+{
+    uintptr_t slo = 0, shi = 0;
+    bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    if (has_sys && sp >= slo && sp <= shi)
+        return f >= slo && f <= shi && f < sp;
+    if (!on_this_stack(sp)) return false;
+    if (has_sys && f >= slo && f <= shi)
+        return f < tt_syscall_stack_cur();
+    return sp > f && on_this_stack(f);
+}
 static void unwind_locks_drop(uintptr_t sp)
 {
-    tt_unwind_entries_drop(tt_unwind_locks, sp, [](uintptr_t frame, uintptr_t to) { return to > frame && on_this_stack(frame); });
+    tt_unwind_entries_drop(tt_unwind_locks, sp, frame_left);
 }
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
 extern "C" __attribute__((visibility("hidden"))) __thread size_t tt_unix_call_n;         /* unixlib.cpp */
 extern void tt_frame_thread_exit(void);                                                  /* frame_trace.cpp */
-static bool frame_left(uintptr_t f, uintptr_t sp) { return sp > f && on_this_stack(f); }
 extern "C" bool tt_veh_fault_in_range(uintptr_t lo, uintptr_t hi)
 {
     if (__builtin_expect(!veh_calls.n, 1)) return false;
@@ -131,15 +149,17 @@ extern "C" bool tt_veh_fault_in_range(uintptr_t lo, uintptr_t hi)
 }
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
+    tt_syscall_stack_unwind(sp);
     if (__builtin_expect(tt_unwind_locks.n != 0 || tt_undos.top != tt_undos.e, 0)) unwind_locks_drop(sp);
     if (__builtin_expect(tt_unix_call_n != 0, 0)) tt_unix_call_unwind(sp, frame_left);
     if (__builtin_expect(tt_crt_o.frame != 0, 0)) tt_crt_o_unwind(sp, frame_left);
     if (__builtin_expect(veh_calls.n != 0, 0)) veh_calls.unwind(sp);
     uintptr_t f = top_filter_frame;
-    if (__builtin_expect(f != 0, 0) && sp > f && on_this_stack(f)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
-    if (__builtin_expect(tt_heap_noser != 0, 0) && sp > tt_heap_noser && on_this_stack(tt_heap_noser)) tt_heap_noser = 0;
+    if (__builtin_expect(f != 0, 0) && frame_left(f, sp)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
+    if (__builtin_expect(tt_heap_noser != 0, 0) && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
+    tt_fiber_reclaim_parked(t);
 }
 /* an unwind is at the frame sp: the calls below it are over, the runtime's and Winsock's */
 static void unwind_calls_left(uintptr_t sp)
@@ -1212,6 +1232,7 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
     if (ip - (uintptr_t)seh32_nonret_start < (uintptr_t)(seh32_nonret_end - seh32_nonret_start)) return _URC_END_OF_STACK;
     const bool own = w->after == 1 && tt_code_is_titania((void *)ip);
     if (w->after == ip) w->after = 1;
+    if ((uintptr_t)_Unwind_GetRegionStart(uc) == (uintptr_t)tt_wow64_sys_frame) { w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
     if (own || program_code(ip) || ip == (uintptr_t)tt_pe_ret_tramp || ip == tt_stack_overflow_magic()) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
     return _URC_NO_REASON;
 }
@@ -1220,6 +1241,9 @@ static void **program_return_slot(tt_thread *t, uintptr_t sp, uintptr_t after = 
     extern __thread sigjmp_buf *tt_unwind_guard;
     sigjmp_buf jb, *outer = tt_unwind_guard;
     void **volatile found = NULL;
+    uintptr_t sys_lo = 0, sys_top = 0;
+    const bool on_sys = tt_syscall_stack_bounds(&sys_lo, &sys_top) && sp >= sys_lo && sp <= sys_top;
+    const uintptr_t bound_hi = on_sys ? sys_top : *(uintptr_t *)(t->teb + TEB_StackBase);
     /* The walk and the reads of what it found run under tt_unwind_guard (process.cpp): a wrong unwind table or
      * hand-written assembly on the way must cost the pending overflow, not the process (the fault handler
      * jumps back here). */
@@ -1227,8 +1251,8 @@ static void **program_return_slot(tt_thread *t, uintptr_t sp, uintptr_t after = 
         tt_unwind_guard = &jb;
         ret_walk w = { NULL, 0, after, false };
         _Unwind_Backtrace(ret_frame, &w);
-        if (w.slot && (uintptr_t)w.slot >= sp && (uint8_t *)w.slot < *(uint8_t **)(t->teb + TEB_StackBase) && !((uintptr_t)w.slot & 3)
-            && (program_code((uintptr_t)*w.slot) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp || (*w.slot && *w.slot == (void *)tt_stack_overflow_magic()))) found = w.slot;
+        if (w.slot && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot < bound_hi && !((uintptr_t)w.slot & 3)
+            && (program_code((uintptr_t)*w.slot) || (on_sys && tt_addr_in_builtin_stub32(*w.slot)) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp || (*w.slot && *w.slot == (void *)tt_stack_overflow_magic()))) found = w.slot;
     }
     tt_unwind_guard = outer;
     return found;
@@ -1752,13 +1776,25 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         crash32_write_log(buf, p);
     }
     uintptr_t esp = (uintptr_t)g[REG_ESP];
+    uintptr_t ff_esp = esp;
+    bool fault_on_sys = tt_syscall_on_stack(esp);
+    if (fault_on_sys) {
+        uintptr_t gsp = tt_wow64_active_guest_esp();
+        if (gsp) ff_esp = gsp;
+    }
     /* Windows i386 ABI has zero red zone; keep 16-byte alignment for KiUserExceptionDispatcher */
     const size_t ff_sz = __builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0)
                        ? (offsetof(fault_frame, xs) + tt_xstate_fault_size()) : sizeof(fault_frame);
-    uintptr_t ff_addr = (esp >= ff_sz) ? ((esp - ff_sz) & ~(uintptr_t)63u) : 0;   /* (the XSTATE: 64-aligned) */
+    uintptr_t ff_addr = (ff_esp >= ff_sz) ? ((ff_esp - ff_sz) & ~(uintptr_t)63u) : 0;   /* (the XSTATE: 64-aligned) */
+    bool ff_ok = fault_frame_writable32(ff_addr, ff_sz, tt_current(), ff_esp);
+    if (!ff_ok && fault_on_sys && ff_esp != esp) {
+        ff_esp = esp;
+        ff_addr = (ff_esp >= ff_sz) ? ((ff_esp - ff_sz) & ~(uintptr_t)63u) : 0;
+        ff_ok = fault_frame_writable32(ff_addr, ff_sz, tt_current(), ff_esp);
+    }
     fault_frame *ff = (fault_frame *)ff_addr;
     void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
-    if (!fault_frame_writable32(ff_addr, ff_sz, tt_current(), esp)) {
+    if (!ff_ok) {
         uint8_t sp_b;
         tt_peek_fault_vm = 0;
         bool sp_ok = (esp != 0) && (tt_peek_u8((const void *)esp, &sp_b) || tt_peek_fault_vm == 1);
@@ -1806,6 +1842,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         tt_own_exit_claim(code);
         tt_console_exit();   /* the terminal's mode */
         _exit((int)code);
+    }
+    if (fault_on_sys) {
+        uintptr_t bound = (ff_esp == esp && (uintptr_t)ff < esp) ? (uintptr_t)ff : esp;
+        if (bound >= 256u) tt_syscall_stack_lower(bound - 256u, nullptr);
     }
     memset(&ff->rec, 0, sizeof ff->rec);
     tt_ucontext_to_context(uc, &ff->ctx);

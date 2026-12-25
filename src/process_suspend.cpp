@@ -433,8 +433,12 @@ extern bool tt_sud_leaving(uintptr_t pc);   /* syscall.cpp */
 static int guard_fault_test, guard_faults __attribute__((unused));   /* test hook op 45 (x86-64) */
 static unsigned susp_host_entry_stops __attribute__((unused));       /* test hook op 42 arg 1 (x86-64) */
 #ifndef __x86_64__
-extern "C" const char raise32[] __asm__("tt_RaiseException"), raise32_end[] __asm__("tt_raise32_end");   /* and RtlRaiseException, RtlUnwind */
-extern "C" const char continue32[] __asm__("tt_NtContinue"), continue32_end[] __asm__("tt_NtSetContextThread");   /* and NtContinueEx, RtlRestoreContext */
+extern "C" {
+extern const char raise32[] __asm__("tt_RaiseException"), raise32_end[] __asm__("tt_raise32_end");   /* and RtlRaiseException, RtlUnwind */
+extern const char continue32[] __asm__("tt_NtContinue"), continue32_end[] __asm__("tt_NtSetContextThread");   /* and NtContinueEx, RtlRestoreContext */
+bool tt_wow64_leaving(uintptr_t pc);
+uintptr_t tt_syscall_stack_cur(void);
+}
 #endif
 static bool in_waiting_syscall(void *uc)
 {
@@ -516,7 +520,7 @@ static bool pc_no_stop(void *uc)
     extern const char kued0[] __asm__("tt_jump_kued32"), kued1[] __asm__("tt_jump_kued32_end");
     extern const char bx[] __asm__("__x86.get_pc_thunk.bx") __attribute__((weak, visibility("hidden"))), dx[] __asm__("__x86.get_pc_thunk.dx") __attribute__((weak, visibility("hidden")));
     auto in = [pc](const char *a, const char *b) { return pc - (uintptr_t)a < (uintptr_t)(b - a); };
-    if (in(back0, back1) || in(kued0, kued1) || in(raise32, raise32_end) || pc - (uintptr_t)bx < 4 || pc - (uintptr_t)dx < 4) return true;
+    if (tt_wow64_leaving(pc) || in(back0, back1) || in(kued0, kued1) || in(raise32, raise32_end) || pc - (uintptr_t)bx < 4 || pc - (uintptr_t)dx < 4) return true;
 #endif
     return in_ranges(ns->r, ns->n, pc);
 }
@@ -890,9 +894,9 @@ static void context_merge(CONTEXT *now, const CONTEXT *set, const CONTEXT *shown
  * A SetThreadContext that changes it takes effect when the call returns to the program: its return address is
  * replaced by tt_pe_ret_tramp, whose ud2 the fault handlers give to tt_pe_ret_apply. Through the signal frame every
  * register and the trap flag are applied at once, so a single step traps after the first instruction of the
- * program's. The program's own system call (x64: tt_sud_nt_entry, whose frame holds the address and the stack pointer it goes on
- * with) returns to the program the same way: a thread that waits there goes on waiting and takes the new context when the wait is
- * over (recorded on Win11 26100, run29 sweep460 q1440.context.*; i386 through ntdll's stub leaves the wait at once, open: PTR3-3).
+ * program's. The program's own system call (x64: tt_sud_nt_entry; i386: tt_wow64_sys_frame on its host syscall
+ * stack, both holding guest_sp and resume_ip) returns to the program the same way: a thread that waits there goes
+ * on waiting and takes the new context when the wait is over (recorded on Win11 26100, run29 sweep460 q1440.context.*).
  * Not found (no unwind table on the way, a signal frame in between: a fault's dispatch): the host context, as before.
  * Bug: the context of a thread stopped in host code was Titania's: stack walks met host frames, a SetThreadContext
  * that moved the stack pointer left it in a dead part of the host stack, and the trap flag trapped in host code
@@ -1074,7 +1078,7 @@ static int cfi_enc_size(uint8_t enc)
 #endif
 struct pe_walk {
     uintptr_t pc, ra, *slot, host_ip, host_fn, called, gr[16];   /* the start of the function of host_ip (1: stopped in the program's code), and of the one it called */
-    bool started, pend, routine, sys;   /* routine: inside an APC whose routine is a function of ours; sys: the program's frame is its own system call instruction's (x64) */
+    bool started, pend, routine, sys;   /* routine: inside an APC whose routine is a function of ours; sys: the program's frame is a host-stack system call's */
     int frames, rec;
 #ifndef __x86_64__
     bool gone;          /* inside a raise, an unwind or a continue: none returns to its caller, so a Set applies at once (x64: tt_pe_new) */
@@ -1170,9 +1174,14 @@ static int pe_rec_at(const uintptr_t *slot)
     return -1;
 }
 /* pe_rec.at of the frame shown (pe_show) with this slot */
-static uintptr_t pe_at(const uintptr_t *slot, const CONTEXT *shown)
+static uintptr_t pe_at(const tt_thread *t, const uintptr_t *slot, const CONTEXT *shown)
 {
-    return TT_64 && CTX_SP(shown) != (uintptr_t)slot ? CTX_SP(shown) - sizeof(void *) : (uintptr_t)slot;   /* (equal: its own suspension's leaf frame) */
+#ifdef __x86_64__
+    (void)t;
+    return CTX_SP(shown) != (uintptr_t)slot ? CTX_SP(shown) - sizeof(void *) : (uintptr_t)slot;   /* (equal: its own suspension's leaf frame) */
+#else
+    return t->susp_pe_rec == -2 ? CTX_SP(shown) - sizeof(void *) : (uintptr_t)slot;
+#endif
 }
 /* a record for a new Set pending at slot, taken (state 1; *gen: its state). Records of returns that cannot come any
  * more are freed first: the same slot (its call was left another way), slots of this stack below where it stopped
@@ -1215,7 +1224,7 @@ static pe_rec *pe_rec_claim(tt_thread *t, uintptr_t *slot, uintptr_t sp, uint32_
 static bool pe_reserve(tt_thread *t)
 {
     uint32_t gen;
-    pe_rec *r = pe_rec_claim(t, t->susp_pe_slot, pe_at(t->susp_pe_slot, t->susp_shown), &gen);   /* (below the slot: dead, the walk met no trampoline there) */
+    pe_rec *r = pe_rec_claim(t, t->susp_pe_slot, pe_at(t, t->susp_pe_slot, t->susp_shown), &gen);   /* (below the slot: dead, the walk met no trampoline there) */
     if (!r) return false;
     t->susp_pe_resv = (int)(r - pe_recs) + 1;
     return true;
@@ -1243,10 +1252,15 @@ void tt_process::pe_thread_gone(tt_thread *t)
     tt_pe_stack_gone(t->stack_limit, t->stack_base);
 }
 #ifdef __x86_64__
-/* syscall.cpp, the program's own way into a system call: it returns to the program, whatever memory that lies in. Its header:
- * guest_rsp, resume_rip (the slot), guest_rflags, .. Not on i386 (tt_wow64_transition): its frames and the wait's lie on the
- * program's stack, directly below the stack pointer that would be shown, where a hijacker writes (SPV-1: it crashed the wait). */
+/* syscall.cpp, the program's own way into a system call: it returns to the program, whatever memory that lies in.
+ * Its host-stack header: guest_rsp (slot[-1]), resume_rip (slot[0]), guest_rflags, .. */
 extern "C" char tt_sud_nt_entry[];
+#define PE_SYS_ENTRY tt_sud_nt_entry
+#else
+/* syscall.cpp, i386 host-stack syscall frame: guest_esp (slot[-1]), resume_eip (slot[0]), on per-thread SYSSTACK
+ * so hijackers writing below guest_esp never clobber live wait frames (RWP-29A / SPV-1). */
+extern "C" char tt_wow64_sys_frame[];
+#define PE_SYS_ENTRY tt_wow64_sys_frame
 #endif
 #ifdef __x86_64__
 extern "C" __attribute__((visibility("hidden"))) char tt_apc_code[], tt_apc_again[], tt_apc_look[], tt_apc_end[], tt_instr_kiuser_resume[], tt_instr_apc_called[];   /* below; instrcb.cpp */
@@ -1282,9 +1296,7 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
 #endif
     uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
     ip = tt_real_return(ip, (uintptr_t)slot);   /* (bug: with an overflow pending there the program's frame was not found) */
-#ifdef __x86_64__
-    w->sys = w->host_fn == (uintptr_t)tt_sud_nt_entry;
-#endif
+    w->sys = w->host_fn == (uintptr_t)PE_SYS_ENTRY;
     if (ip == (uintptr_t)tt_pe_ret_tramp) { w->slot = slot; w->pend = true; return _URC_END_OF_STACK; }
     if (!w->sys && !tt_pe_code_addr(ip)) {
         if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
@@ -1296,7 +1308,7 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
     }
     w->ra = ip; w->slot = slot;
     for (int r : pe_gr) w->gr[r] = (uintptr_t)_Unwind_GetGR(uc, r);
-    w->gr[PE_GR_SP] = TT_64 && w->sys ? slot[-1] : (uintptr_t)(slot + 1);   /* (the stack pointer is the CFA: libgcc's GetGR of it faults here) */
+    w->gr[PE_GR_SP] = w->sys ? slot[-1] : (uintptr_t)(slot + 1);   /* (the stack pointer is the CFA: libgcc's GetGR of it faults here) */
     return _URC_END_OF_STACK;
 }
 /* the walk from the stop handler (uc: where it stopped); false: stopped in the program's code, or no frame found */
@@ -1330,7 +1342,7 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
             if (w->pend) ok = held == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
             else ok = held == w->ra && w->ra > 16 && (w->sys || tt::call_before((const uint8_t *)w->ra));
 #ifndef __x86_64__
-            if (ok && !w->pend) w->gr[4] += ret_pop(w->host_ip);
+            if (ok && !w->pend && !w->sys) w->gr[4] += ret_pop(w->host_ip);
 #endif
         }
     }
@@ -1488,7 +1500,7 @@ static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c, bool self_susp =
         c->EFlags &= ~0x100u;
         c->Ecx = 0;   /* (edx: the high half of a 64-bit result) */
 #endif
-        t->susp_pe_slot = w->slot; t->susp_pe_ra = w->ra;
+        t->susp_pe_slot = w->slot; t->susp_pe_ra = w->ra; t->susp_pe_rec = w->sys ? -2 : -1;
     }
     t->susp_pe = true; t->susp_pe_pend = w->pend;
 #ifndef __x86_64__
@@ -1570,7 +1582,7 @@ static bool pe_arm(tt_thread *t, void *uc, bool apc)
         susp_fatal_log(msg, sizeof msg - 1);
         return false;
     }
-    r->slot = slot; r->at = pe_at(slot, sshown); r->ra = t->susp_pe_ra; r->orig_slot = tt_real_return(*slot, (uintptr_t)slot);
+    r->slot = slot; r->at = pe_at(t, slot, sshown); r->ra = t->susp_pe_ra; r->orig_slot = tt_real_return(*slot, (uintptr_t)slot);
     memcpy(&r->shown.c, sshown, sizeof r->shown.c);
     memcpy(&r->set.c, sctx, sizeof r->set.c);
     r->ymm = t->susp_ymm & 2 ? 1 : 0;
@@ -1711,8 +1723,13 @@ extern "C" bool tt_pe_ret_apply(void *uc)
 #ifdef __x86_64__
         if (tab[i].at + 8 != sp) continue;
 #else
-        /* after a "ret N": the nearest below sp on this stack that still holds the trampoline */
-        if (s < lo || s + 4 > sp || sp - (s + 4) > 0xFFFF || (best >= 0 && s < (uintptr_t)tab[best].slot)) continue;
+        /* host-stack syscall return (slot != at): exact match at + 4 == sp; guest-stack "ret N": nearest below sp */
+        if (s != tab[i].at) {
+            if (tab[i].at + 4 != sp) continue;
+        } else {
+            if (s < lo || s + 4 > sp || sp - (s + 4) > 0xFFFF) continue;
+        }
+        if (best >= 0 && (tab[i].at < tab[best].at || (tab[i].at == tab[best].at && s == tab[i].at))) continue;
 #endif
         size_t held = 0;
         if (!tt_peek_word((const size_t *)s, &held)) continue;   /* (a stack overflow raised at this return took the slot: kernel32.cpp) */
@@ -1727,13 +1744,14 @@ extern "C" bool tt_pe_ret_apply(void *uc)
     pe_apply(&live, &r->set.c, &r->shown.c);
     uintptr_t *orig_slot_ptr = r->slot;
     uintptr_t orig_slot_val = r->orig_slot;
+    uintptr_t orig_at = r->at;
     alignas(16) uint8_t ymmh[256];
     bool ymm = r->ymm;
     if (ymm) memcpy(ymmh, r->ymmh, 256);
     __atomic_store_n(&r->state, bv & ~3u, __ATOMIC_RELEASE);
     /* If SetThreadContext moved SP down within the same stack to or below slot (e.g. pushing a synthetic call
-     * frame on i386), restore the word that lived at *slot before pe_arm planted tt_pe_ret_tramp. */
-    if (orig_slot_ptr && CTX_SP(&live) >= lo && CTX_SP(&live) <= (uintptr_t)orig_slot_ptr && (uintptr_t)orig_slot_ptr < sp)
+     * frame on i386), restore the word that lived at *slot before pe_arm planted tt_pe_ret_tramp (guest stack only). */
+    if (orig_slot_ptr && (uintptr_t)orig_slot_ptr == orig_at && CTX_SP(&live) >= lo && CTX_SP(&live) <= (uintptr_t)orig_slot_ptr && (uintptr_t)orig_slot_ptr < sp)
         *orig_slot_ptr = orig_slot_val;
     tt_context_to_ucontext(&live, uc);
     if (uint8_t *y = ymm ? tt_uc_ymmh(uc, true) : NULL) memcpy(y, ymmh, 256);
@@ -1924,11 +1942,9 @@ static bool term_take(tt_thread *t, void *ucv, const pe_walk *pw)
     /* (a stack of its own before the system-call stack: that one may hold the wait blocks of the call it was stopped in) */
     void *stk = mmap(NULL, TERM_STK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (stk != MAP_FAILED) { term_deferred_stk = stk; safe_top = (uintptr_t)stk + TERM_STK; }
-#ifdef __x86_64__
     uintptr_t slo = 0, stop = 0;
     if (!safe_top && tt_syscall_stack_bounds(&slo, &stop) && stop - slo >= 0x8000u)
         safe_top = stop;
-#endif
 #ifdef __x86_64__
     uintptr_t sp = safe_top ? (((safe_top - 16u) & ~(uintptr_t)15u) - 8u) : (((UC_SP(ucv) - 128u) & ~(uintptr_t)15u) - 8u);
     if (safe_top) *(uintptr_t *)sp = 0;
@@ -2140,8 +2156,13 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             if (t->wait_q) {
 #ifdef __x86_64__
                 if (tt_syscall_on_stack(old_sp)) tt_wait_unwound(t, tt_sys_stack_cur);
+#else
+                if (tt_syscall_on_stack(old_sp)) tt_wait_unwound(t, tt_syscall_stack_cur());
 #endif
+                tt_syscall_stack_unwind(UC_SP(ucv));
                 tt_wait_unwound(t, UC_SP(ucv));
+            } else if (UC_SP(ucv) != old_sp) {
+                tt_syscall_stack_unwind(UC_SP(ucv));
             }
         }
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
