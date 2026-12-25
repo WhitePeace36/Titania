@@ -130,8 +130,72 @@ build_arch() {
 }
 
 build_fedora() {
-    [ -f "$top/packaging/fedora/titania.spec" ] || die "fedora packaging recipe (packaging/fedora/titania.spec) not yet present"
-    die "fedora builder not yet wired"
+    spec=$top/packaging/fedora/titania.spec
+    cfile=$top/packaging/fedora/Containerfile
+    [ -f "$spec" ] || die "fedora packaging recipe ($spec) not found"
+
+    stage=$top/build/pkg/fedora
+    rpmtop=$stage/rpmbuild
+    rm -rf "$stage"
+    mkdir -p "$rpmtop/BUILD" "$rpmtop/BUILDROOT" "$rpmtop/RPMS" "$rpmtop/SOURCES" "$rpmtop/SPECS" "$rpmtop/SRPMS"
+    command cp -f "$spec" "$rpmtop/SPECS/titania.spec"
+
+    if [ "$local_mode" = 1 ]; then
+        ver=$(printf '0.r%s.%s' "$(git -C "$top" rev-list --count HEAD)" "$(git -C "$top" rev-parse --short=7 HEAD)")
+        stage_local_tree "$stage/titania-$ver"
+        tar -C "$stage" -czf "$rpmtop/SOURCES/titania-$ver.tar.gz" "titania-$ver"
+        rm -rf "$stage/titania-$ver"
+    else
+        git clone --quiet https://github.com/WhitePeace36/Titania.git "$stage/clone"
+        ver=$(printf '0.r%s.%s' "$(git -C "$stage/clone" rev-list --count HEAD)" "$(git -C "$stage/clone" rev-parse --short=7 HEAD)")
+        git -C "$stage/clone" archive --format=tar.gz --prefix="titania-$ver/" HEAD >"$rpmtop/SOURCES/titania-$ver.tar.gz"
+        rm -rf "$stage/clone"
+    fi
+
+    if [ "$reuse_deps" = 1 ]; then
+        if [ -n "$deps_dir" ]; then
+            deps_dir=$(resolve_path "$deps_dir")
+        else
+            deps_dir=$top/build/pkg/fedora-deps
+        fi
+        mkdir -p "$deps_dir"
+        deps_dir=$(CDPATH= cd -- "$deps_dir" && pwd -P)
+    fi
+
+    if command -v rpmbuild >/dev/null 2>&1 && [ -r /etc/os-release ] && grep -qE '^(ID|ID_LIKE)=.*fedora' /etc/os-release; then
+        set -- rpmbuild -bb \
+            --define "_topdir $rpmtop" \
+            --define "_titania_ver $ver" \
+            --define "_smp_build_ncpus $jobs"
+        [ -n "$deps_dir" ] && set -- "$@" --define "_titania_local_deps $deps_dir"
+        set -- "$@" "$rpmtop/SPECS/titania.spec"
+        "$@"
+    else
+        command -v podman >/dev/null 2>&1 || die "neither native Fedora rpmbuild nor podman found"
+        [ -f "$cfile" ] || die "fedora Containerfile ($cfile) not found"
+        image=titania-pkg-fedora
+        podman build -t "$image" -f "$cfile" "$top/packaging/fedora"
+        vol_opt=
+        if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled 2>/dev/null; then
+            vol_opt=:Z
+        fi
+        set -- podman run --rm -v "$rpmtop:/work/rpmbuild${vol_opt}"
+        [ -n "$deps_dir" ] && set -- "$@" -v "$deps_dir:/work/deps${vol_opt}"
+        set -- "$@" "$image" rpmbuild -bb \
+            --define "_topdir /work/rpmbuild" \
+            --define "_titania_ver $ver" \
+            --define "_smp_build_ncpus $jobs"
+        [ -n "$deps_dir" ] && set -- "$@" --define "_titania_local_deps /work/deps"
+        set -- "$@" /work/rpmbuild/SPECS/titania.spec
+        "$@"
+    fi
+
+    rpmfile=$(find "$rpmtop/RPMS" -name "titania-${ver}-*.x86_64.rpm" -print | head -n1)
+    [ -f "$rpmfile" ] || die "expected RPM not found under $rpmtop/RPMS"
+    pkgfile=$out_dir/$(basename "$rpmfile")
+    command cp -f "$rpmfile" "$pkgfile"
+    size=$(du -h "$pkgfile" | cut -f1)
+    echo "built $pkgfile ($size)"
 }
 
 build_debian() {

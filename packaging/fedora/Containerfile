@@ -1,0 +1,58 @@
+FROM fedora:latest
+
+RUN dnf upgrade -y --setopt=install_weak_deps=False && \
+    dnf install -y --setopt=install_weak_deps=False \
+        alsa-lib-devel \
+        binutils \
+        bison \
+        cmake \
+        curl \
+        desktop-file-utils \
+        diffutils \
+        findutils \
+        flex \
+        'fontconfig-devel(x86-64)' \
+        'fontconfig-devel(x86-32)' \
+        'freetype-devel(x86-64)' \
+        'freetype-devel(x86-32)' \
+        gcc \
+        gcc-c++ \
+        git \
+        'glibc-devel(x86-32)' \
+        glslang \
+        'harfbuzz-devel(x86-64)' \
+        'libatomic(x86-64)' \
+        'libatomic(x86-32)' \
+        libcurl-devel \
+        'libglvnd-devel(x86-64)' \
+        'libpng-devel(x86-64)' \
+        'libpng-devel(x86-32)' \
+        'libstdc++-static(x86-64)' \
+        'libstdc++-static(x86-32)' \
+        make \
+        meson \
+        mingw32-gcc \
+        mingw32-gcc-c++ \
+        mingw32-winpthreads-static \
+        mingw64-gcc \
+        mingw64-gcc-c++ \
+        mingw64-winpthreads-static \
+        nasm \
+        ninja-build \
+        perl-core \
+        'pipewire-devel(x86-64)' \
+        'pipewire-devel(x86-32)' \
+        'pixman-devel(x86-64)' \
+        'pixman-devel(x86-32)' \
+        pkgconf-pkg-config \
+        python3 \
+        rpm-build \
+        tzdata \
+        'wayland-devel(x86-64)' \
+        'wayland-devel(x86-32)' \
+        'wayland-protocols-devel >= 1.34' \
+        xz \
+        'zlib-ng-compat-devel(x86-64)' \
+        'zlib-ng-compat-devel(x86-32)' \
+        zstd && \
+    dnf clean all
