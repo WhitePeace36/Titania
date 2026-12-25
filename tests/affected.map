@@ -13472,3 +13472,6 @@ src/crt_locale.cpp                   ^test_h13_w6b3_str_io_1440\b
 src/msvcrt_time.cpp                  ^test_h13_w6b3_str_io_1440\b
 src/crt_c99.cpp                      ^test_h13_w6b3_str_io_1440\b
 tests/test_h13_w6b3_str_io_1440.c    ^test_h13_w6b3_str_io_1440\b
+# test_h13_w6c1_ddraw_1440: Hunt-13 Wave 6C-1 DirectDraw (H13X-1, H13X-3, H13X-4, H13X-13, H13X-21, H13X-24)
+src/ddraw.cpp                        ^test_h13_w6c1_ddraw_1440\b
+tests/test_h13_w6c1_ddraw_1440.c     ^test_h13_w6c1_ddraw_1440\b
