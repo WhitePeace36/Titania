@@ -62,7 +62,7 @@ int hd_height(header *d)
         UI("gdi32", GetStockObject, HANDLE (WINAPI *)(int));
         return font_height(d->hwnd, GetStockObject_(13 /* SYSTEM_FONT */)) + 4;
     }
-    return font_height(d->hwnd, d->font) + 7;
+    return font_height(d->hwnd, d->font) + 6;
 }
 /* the item rectangles in display order */
 RECT hd_rect(header *d, int index)
@@ -632,7 +632,7 @@ int lv_font_height(listview *v)
 }
 int row_height(listview *v)
 {
-    int h = lv_font_height(v) + 4;
+    int h = lv_font_height(v) + 3;
     SIZE s = il_size(v->il[1]);
     if (s.cy + 1 > h) h = s.cy + 1;
     if ((v->ex & LVS_EX_CHECKBOXES) && h < 17) h = 17;
@@ -2027,7 +2027,7 @@ HWND edit_label(listview *v, int i)
     std::u16string t = item_text(v, i, 0);
     if (v->dead || !valid(v, i)) return nullptr;
     RECT r = part(v, i, 2 /* LVIR_LABEL */);
-    int lh = lv_font_height(v) + 4;
+    int lh = lv_font_height(v) + 3;
     if (v->dead || !valid(v, i)) return nullptr;   /* part() can call the program */
     if (r.bottom - r.top < lh) r.bottom = r.top + lh;
     UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));

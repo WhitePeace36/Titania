@@ -1597,15 +1597,19 @@ WINAPI __attribute__((no_stack_protector)) LRESULT tt_user32::call_proc_in_other
     bool caller_empty = false;
     bool act_pushed = w && actctx_push_for_window(w, &wact, &act_cookie, &caller_empty);
     LRESULT r = 0;
+    union ActSlot { tt::UnwindUndo u; ActSlot() {} ~ActSlot() {} } act_undo;
+    if (act_pushed) new (&act_undo.u) tt::UnwindUndo((void *)(uintptr_t)act_cookie, [](void *ck) { ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
     {
         uint32_t saved;   /* read once the entry is there: it may first put back what a jump out of an earlier call left */
-        tt::UnwindUndo act_undo(act_pushed ? (void *)(uintptr_t)act_cookie : nullptr, [](void *ck) { if (ck) ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
         tt::UnwindUndo on_unwind([&] { return (void *)(uintptr_t)(saved = thread_dpi_ctx); }, [](void *ctx_id) { thread_dpi_ctx = (uint32_t)(uintptr_t)ctx_id; });
         thread_dpi_ctx = ctx;
         r = p(h, m, wp, lp);
         thread_dpi_ctx = saved;
     }
-    if (act_pushed) actctx_pop_for_window(wact, act_cookie, caller_empty);
+    if (act_pushed) {
+        act_undo.u.~UnwindUndo();
+        actctx_pop_for_window(wact, act_cookie, caller_empty);
+    }
     return r;
 }
 void tt_user32::call_timer_in_ctx(tt_window *w, void (WINAPI *proc)(HWND, UINT, UINT_PTR, DWORD), HWND h, UINT m, UINT_PTR id, DWORD time)
@@ -1614,8 +1618,10 @@ void tt_user32::call_timer_in_ctx(tt_window *w, void (WINAPI *proc)(HWND, UINT, 
     ULONG_PTR act_cookie = 0;
     bool caller_empty = false;
     bool act_pushed = w && actctx_push_for_window(w, &wact, &act_cookie, &caller_empty);
-    {
-        tt::UnwindUndo act_undo(act_pushed ? (void *)(uintptr_t)act_cookie : nullptr, [](void *ck) { if (ck) ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
+    if (act_pushed) {
+        tt::UnwindUndo act_undo((void *)(uintptr_t)act_cookie, [](void *ck) { ::tt_actctx_leave_own((ULONG_PTR)(uintptr_t)ck); });
+        proc(h, m, id, time);
+    } else {
         proc(h, m, id, time);
     }
     if (act_pushed) actctx_pop_for_window(wact, act_cookie, caller_empty);

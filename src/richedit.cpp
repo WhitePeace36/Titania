@@ -2886,8 +2886,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         }
         if (e->dead) return 0;
         if (e->limit >= 0 && len(e) > e->limit) e->limit = len(e);
-        /* riched20 counts the program's characters, msftedit the ones it put in (a CR LF is one) */
-        return (LRESULT)(e->version >= 4 ? normalize(s, !is_multiline(e)).size() : s.size());
+        /* Win11 (sweep292): ANSI controls (RichEdit20A/RICHEDIT) return input length; Unicode controls (RichEdit20W/RICHEDIT50W) return normalized length */
+        return (LRESULT)(unicode_window(h) ? normalize(s, !is_multiline(e)).size() : s.size());
     }
     case EM_SETTEXTEX_: return set_text_ex(e, (const SETTEXTEX_ *)wp, (const void *)lp);
     case EM_GETTEXTEX_: return get_text_ex(e, (const GETTEXTEX_ *)wp, (void *)lp);

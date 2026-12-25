@@ -14,6 +14,7 @@
 #include <cderr.h>
 #include <dlgs.h>
 #include <ole2.h>
+#include <prsht.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (err=%lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -1035,19 +1036,49 @@ static int g_psui_order[8];
 static int g_psui_order_n;
 static LONG_PTR g_psui_got_pages;
 static HANDLE g_psui_page_buf[4];
+static int g_psui_null_adds_zero;
+typedef HPROPSHEETPAGE (WINAPI *pfn_CreatePropertySheetPageW)(LPCPROPSHEETPAGEW);
+static pfn_CreatePropertySheetPageW g_pCreatePSP;
+
+#pragma pack(push, 2)
+struct {
+    DLGTEMPLATE dt;
+    WORD menu, cls, title;
+} static const g_psui_dlg_tmpl = {
+    { WS_CHILD | WS_CAPTION, 0, 0, 0, 0, 100, 60 }, 0, 0, 0
+};
+#pragma pack(pop)
+
+static INT_PTR CALLBACK test_psui_dlgproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)wp; (void)lp;
+    if (msg == WM_INITDIALOG) PostMessageW(GetParent(hwnd), PSM_PRESSBUTTON, PSBTN_OK, 0);
+    return FALSE;
+}
+
 static LONG WINAPI test_psui_cb(struct psui_info_test *info, LPARAM lp)
 {
     (void)lp;
     g_psui_reasons |= (1 << info->Reason);
     if (g_psui_order_n < 8) g_psui_order[g_psui_order_n++] = info->Reason;
     if (info->Reason == 0 /* PROPSHEETUI_REASON_INIT */ && info->pfnComPropSheet) {
-        /* C1 & L4: exact compstui.h CPSFUNC_* codes */
-        HANDLE p1 = (HANDLE)info->pfnComPropSheet(info->hComPropSheet, 0 /* CPSFUNC_ADD_HPROPSHEETPAGE */, 0, 0);
-        HANDLE p2 = (HANDLE)info->pfnComPropSheet(info->hComPropSheet, 0 /* CPSFUNC_ADD_HPROPSHEETPAGE */, 0, 0);
-        LONG_PTR cnt = info->pfnComPropSheet(info->hComPropSheet, 10 /* CPSFUNC_GET_HPSUIPAGES */, 0, 0);
-        g_psui_got_pages = info->pfnComPropSheet(info->hComPropSheet, 10 /* CPSFUNC_GET_HPSUIPAGES */, (LPARAM)g_psui_page_buf, 4);
-        if (cnt != 2 || g_psui_got_pages != 2 || g_psui_page_buf[0] != p1 || g_psui_page_buf[1] != p2) g_psui_got_pages = -1;
-        info->pfnComPropSheet(info->hComPropSheet, 9 /* CPSFUNC_SET_RESULT */, 0, 1 /* CPSUI_OK */);
+        /* Win11 26100 (run19/p32_sweep285): NULL HPROPSHEETPAGE is refused (returns 0). */
+        HANDLE bad = (HANDLE)info->pfnComPropSheet(info->hComPropSheet, 0 /* CPSFUNC_ADD_HPROPSHEETPAGE */, 0, 0);
+        if (bad == NULL) g_psui_null_adds_zero = 1;
+        if (info->lParamInit == 42 && g_pCreatePSP) {
+            PROPSHEETPAGEW psp = { sizeof(psp) };
+            psp.dwFlags = PSP_DLGINDIRECT;
+            psp.pResource = &g_psui_dlg_tmpl.dt;
+            psp.pfnDlgProc = test_psui_dlgproc;
+            HPROPSHEETPAGE h1 = g_pCreatePSP(&psp);
+            HPROPSHEETPAGE h2 = g_pCreatePSP(&psp);
+            HANDLE p1 = (HANDLE)info->pfnComPropSheet(info->hComPropSheet, 0 /* CPSFUNC_ADD_HPROPSHEETPAGE */, (LPARAM)h1, 0);
+            HANDLE p2 = (HANDLE)info->pfnComPropSheet(info->hComPropSheet, 0 /* CPSFUNC_ADD_HPROPSHEETPAGE */, (LPARAM)h2, 0);
+            LONG_PTR cnt = info->pfnComPropSheet(info->hComPropSheet, 10 /* CPSFUNC_GET_HPSUIPAGES */, 0, 0);
+            g_psui_got_pages = info->pfnComPropSheet(info->hComPropSheet, 10 /* CPSFUNC_GET_HPSUIPAGES */, (LPARAM)g_psui_page_buf, 4);
+            if (!p1 || !p2 || cnt != 2 || g_psui_got_pages != 2 || g_psui_page_buf[0] != p1 || g_psui_page_buf[1] != p2) g_psui_got_pages = -1;
+            info->pfnComPropSheet(info->hComPropSheet, 9 /* CPSFUNC_SET_RESULT */, 0, 1 /* CPSUI_OK */);
+        }
     }
     return 1;
 }
@@ -1098,13 +1129,23 @@ static void test_ui_satellites(void)
         cpsui_t pW = (cpsui_t)GetProcAddress(hcp, "CommonPropertySheetUIW");
         gud_t pG = (gud_t)GetProcAddress(hcp, "GetCPSUIUserData");
         sud_t pS = (sud_t)GetProcAddress(hcp, "SetCPSUIUserData");
-        g_psui_reasons = 0; g_psui_order_n = 0; g_psui_got_pages = 0;
-        DWORD res = 0;
+        HMODULE hcc = LoadLibraryA("comctl32.dll");
+        g_pCreatePSP = hcc ? (pfn_CreatePropertySheetPageW)(void *)GetProcAddress(hcc, "CreatePropertySheetPageW") : NULL;
+        /* Win11 26100 (run19/p32_sweep285): NULL-only pages return ERR_CPSUI_NO_PROPSHEETPAGE (-8), reasons {5,0,1,2}. */
+        g_psui_reasons = 0; g_psui_order_n = 0; g_psui_got_pages = 0; g_psui_null_adds_zero = 0;
+        DWORD res = 99;
+        CHECK(pW(NULL, (void *)test_psui_cb, 0, &res) == -8 && res == 0);
+        CHECK(g_psui_null_adds_zero == 1);
+        CHECK(g_psui_order_n == 4 && g_psui_order[0] == 5 && g_psui_order[1] == 0 && g_psui_order[2] == 1 && g_psui_order[3] == 2);
+        /* Two real pages + SET_RESULT: BEFORE_INIT(5) -> INIT(0) -> SET_RESULT(3) -> GET_INFO_HEADER(1) -> DESTROY(2), never GET_ICON(4). */
+        g_psui_reasons = 0; g_psui_order_n = 0; g_psui_got_pages = 0; g_psui_null_adds_zero = 0;
+        res = 0;
         CHECK(pW(NULL, (void *)test_psui_cb, 42, &res) == 1 && res == 1);
-        /* C1: Exact compstui.h reason values and order: INIT(0) -> GET_INFO_HEADER(1) -> SET_RESULT(3) -> DESTROY(2), never GET_ICON(4) */
         CHECK((g_psui_reasons & (1 << 4)) == 0);
-        CHECK(g_psui_order_n == 4 && g_psui_order[0] == 0 && g_psui_order[1] == 1 && g_psui_order[2] == 3 && g_psui_order[3] == 2);
+        CHECK(g_psui_null_adds_zero == 1);
+        CHECK(g_psui_order_n == 5 && g_psui_order[0] == 5 && g_psui_order[1] == 0 && g_psui_order[2] == 3 && g_psui_order[3] == 1 && g_psui_order[4] == 2);
         CHECK(g_psui_got_pages == 2);
+        if (hcc) FreeLibrary(hcc);
         HWND w = CreateWindowW(L"STATIC", L"x", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
         CHECK(w && pS(w, (ULONG_PTR)0xCAFEBABEu) && pG(w) == (ULONG_PTR)0xCAFEBABEu);
         if (w) DestroyWindow(w);

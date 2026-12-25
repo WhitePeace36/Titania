@@ -17,6 +17,7 @@
 #include <urlmon.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_pass = 0, g_fail = 0;
@@ -425,8 +426,59 @@ static void test_dwrite_gdimem_loader(void)
         if (SUCCEEDED(((pGetGdi_t)fv[17])(fac, &gdi)) && gdi) {
             HDC hdc = CreateCompatibleDC(NULL);
             void *face = NULL;
-            HRESULT hr_hdc = hdc ? ((pFaceFromHdc_t)(*(void ***)gdi)[6])(gdi, hdc, &face) : E_FAIL;
-            CHECK(hr_hdc == S_OK && face != NULL, "CreateFontFaceFromHdc hr=0x%08lx", (unsigned long)hr_hdc);
+            /* Win11 26100 (own-tests/classified.tsv:1670): default stock SYSTEM_FONT is raster -> DWRITE_E_FILEFORMAT (0x88985000). */
+            HRESULT hr_sys = hdc ? ((pFaceFromHdc_t)(*(void ***)gdi)[6])(gdi, hdc, &face) : E_FAIL;
+            CHECK(hr_sys == (HRESULT)0x88985000u && face == NULL, "CreateFontFaceFromHdc(SYSTEM_FONT) hr=0x%08lx", (unsigned long)hr_sys);
+            /* Load a private renamed TrueType font via AddFontMemResourceEx so CreateFontFaceFromHdc exercises GdiMemLoader (4B key). */
+            HFONT hf_src = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, ANSI_CHARSET, 0, 0, 0, 0, L"Arial");
+            HGDIOBJ oldf = (hdc && hf_src) ? SelectObject(hdc, hf_src) : NULL;
+            DWORD flen = (hdc && hf_src) ? GetFontData(hdc, 0, 0, NULL, 0) : GDI_ERROR;
+            BYTE *fbuf = (flen != GDI_ERROR && flen > 16) ? (BYTE *)malloc(flen) : NULL;
+            if (fbuf && GetFontData(hdc, 0, 0, fbuf, flen) != flen) { free(fbuf); fbuf = NULL; }
+            if (oldf) SelectObject(hdc, oldf);
+            if (hf_src) DeleteObject(hf_src);
+            WCHAR mem_fam[32] = { 0 };
+            HANDLE hmem_font = NULL;
+            if (fbuf && memcmp(fbuf, "ttcf", 4) != 0) {
+                WORD nt = (WORD)((fbuf[4] << 8) | fbuf[5]);
+                BYTE *ntbl = NULL;
+                for (WORD i = 0; i < nt && (DWORD)(12 + 16 * (i + 1)) <= flen; i++) {
+                    if (memcmp(fbuf + 12 + 16 * i, "name", 4) == 0) {
+                        DWORD off = ((DWORD)fbuf[20 + 16 * i] << 24) | ((DWORD)fbuf[21 + 16 * i] << 16) |
+                                    ((DWORD)fbuf[22 + 16 * i] << 8) | fbuf[23 + 16 * i];
+                        if (off + 6 <= flen) ntbl = fbuf + off;
+                        break;
+                    }
+                }
+                if (ntbl) {
+                    static const char pat[] = "Zqcr6";
+                    WORD cnt = (WORD)((ntbl[2] << 8) | ntbl[3]);
+                    WORD stroff = (WORD)((ntbl[4] << 8) | ntbl[5]);
+                    int fl = 0, tl = 0;
+                    for (WORD j = 0; j < cnt; j++) {
+                        BYTE *r = ntbl + 6 + 12 * j;
+                        WORD plat = (WORD)((r[0] << 8) | r[1]), nid = (WORD)((r[6] << 8) | r[7]);
+                        WORD sl = (WORD)((r[8] << 8) | r[9]), so = (WORD)((r[10] << 8) | r[11]);
+                        if (nid != 1 && nid != 4 && nid != 16) continue;
+                        BYTE *s = ntbl + stroff + so;
+                        if (plat == 1) { for (WORD k = 0; k < sl; k++) s[k] = (BYTE)pat[k % 5]; }
+                        else { for (WORD k = 0; k < sl / 2; k++) { s[2 * k] = 0; s[2 * k + 1] = (BYTE)pat[k % 5]; } }
+                        if (plat == 3 && nid == 1) fl = sl / 2;
+                        if (plat == 3 && nid == 16) tl = sl / 2;
+                    }
+                    int mn = tl ? tl : fl;
+                    if (mn > 0 && mn < 32) {
+                        for (int k = 0; k < mn; k++) mem_fam[k] = (WCHAR)pat[k % 5];
+                        DWORD nadded = 0;
+                        hmem_font = AddFontMemResourceEx(fbuf, flen, NULL, &nadded);
+                    }
+                }
+            }
+            free(fbuf);
+            HFONT hf_mem = mem_fam[0] ? CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, ANSI_CHARSET, 0, 0, 0, 0, mem_fam) : NULL;
+            HGDIOBJ old_mem = (hdc && hf_mem) ? SelectObject(hdc, hf_mem) : NULL;
+            HRESULT hr_hdc = (hdc && hf_mem) ? ((pFaceFromHdc_t)(*(void ***)gdi)[6])(gdi, hdc, &face) : E_FAIL;
+            CHECK(hr_hdc == S_OK && face != NULL, "CreateFontFaceFromHdc(mem TT) hr=0x%08lx", (unsigned long)hr_hdc);
             if (SUCCEEDED(hr_hdc) && face) {
                 UINT32 cnt = 1;
                 void *ff = NULL;
@@ -453,6 +505,9 @@ static void test_dwrite_gdimem_loader(void)
                 }
                 IUnknown_Release((IUnknown *)face);
             }
+            if (old_mem) SelectObject(hdc, old_mem);
+            if (hf_mem) DeleteObject(hf_mem);
+            if (hmem_font) RemoveFontMemResourceEx(hmem_font);
             if (hdc) DeleteDC(hdc);
             IUnknown_Release((IUnknown *)gdi);
         }

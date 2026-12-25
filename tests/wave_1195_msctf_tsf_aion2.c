@@ -226,29 +226,10 @@ int main(void)
         CHECK(ITfDocumentMgr_CreateContext(dm, tid, 0, (IUnknown *)&acp.iface, &ctx, &ec) == S_OK);
         CHECK(ctx != NULL && ec != 0);
         CHECK(acp.qi_acp_cnt == 1);
-        CHECK(acp.advise_cnt == 1);
-        CHECK(IsEqualIID(&acp.last_riid, &IID_ITextStoreACPSink));
-        CHECK(acp.last_mask == TS_AS_ALL_SINKS && acp.last_mask == 0x1Fu);
-        CHECK(acp.advised_sink != NULL);
+        /* Win11 26100 (own-tests/classified.tsv:18772-18775): AdviseSink runs on Push, not CreateContext. */
+        CHECK(acp.advise_cnt == 0);
+        CHECK(acp.advised_sink == NULL);
         CHECK(acp.refs == 2); /* caller + ContextImpl */
-
-        /* Exercise all 8 ITextStoreACPSink methods on the advised sink */
-        if (acp.advised_sink) {
-            TS_TEXTCHANGE tc = { 0, 1, 2 };
-            GUID attr = GUID_NULL;
-            CHECK(ITextStoreACPSink_OnTextChange(acp.advised_sink, 0, &tc) == S_OK);
-            CHECK(ITextStoreACPSink_OnSelectionChange(acp.advised_sink) == S_OK);
-            CHECK(ITextStoreACPSink_OnLayoutChange(acp.advised_sink, TS_LC_CHANGE, 0) == S_OK);
-            CHECK(ITextStoreACPSink_OnStatusChange(acp.advised_sink, 0) == S_OK);
-            CHECK(ITextStoreACPSink_OnAttrsChange(acp.advised_sink, 0, 1, 1, &attr) == S_OK);
-            CHECK(ITextStoreACPSink_OnLockGranted(acp.advised_sink, TS_LF_READ) == S_OK);
-            CHECK(ITextStoreACPSink_OnStartEditTransaction(acp.advised_sink) == S_OK);
-            CHECK(ITextStoreACPSink_OnEndEditTransaction(acp.advised_sink) == S_OK);
-
-            void *bogus = (void *)(uintptr_t)0xdead;
-            CHECK(ITextStoreACPSink_QueryInterface(acp.advised_sink, &IID_ITfContext, &bogus) == E_NOINTERFACE && bogus == NULL);
-            CHECK(ITextStoreACPSink_QueryInterface(acp.advised_sink, &IID_IUnknown, NULL) == E_POINTER);
-        }
 
         /* Bug #1: QI for ITfContextOwnerCompositionServices & ITfContextComposition */
         ITfContextOwnerCompositionServices *comp_svc = NULL;
@@ -279,15 +260,15 @@ int main(void)
             IEnumITfCompositionView_Release(ecv);
         }
         ecv = NULL;
-        CHECK(ITfContextComposition_FindComposition(comp_base, ec, NULL, &ecv) == S_OK && ecv != NULL);
-        if (ecv) IEnumITfCompositionView_Release(ecv);
+        /* Win11 26100 (classified.tsv:18776-18784) & Wave 2O: real implementations validate locks/args instead of E_NOTIMPL. */
+        CHECK(ITfContextComposition_FindComposition(comp_base, ec, NULL, &ecv) == TF_E_NOLOCK && ecv == NULL);
 
-        /* TerminateComposition(NULL) -> S_OK; StartComposition/TakeOwnership -> E_NOTIMPL + out nulled */
+        /* TerminateComposition(NULL) -> S_OK; StartComposition/TakeOwnership(NULL) -> E_INVALIDARG + out nulled */
         CHECK(ITfContextOwnerCompositionServices_TerminateComposition(comp_svc, NULL) == S_OK);
         ITfComposition *out_comp = (ITfComposition *)(uintptr_t)0xdead;
-        CHECK(ITfContextComposition_StartComposition(comp_base, ec, NULL, NULL, &out_comp) == E_NOTIMPL && out_comp == NULL);
+        CHECK(ITfContextComposition_StartComposition(comp_base, ec, NULL, NULL, &out_comp) == E_INVALIDARG && out_comp == NULL);
         out_comp = (ITfComposition *)(uintptr_t)0xdead;
-        CHECK(ITfContextComposition_TakeOwnership(comp_base, ec, NULL, NULL, &out_comp) == E_NOTIMPL && out_comp == NULL);
+        CHECK(ITfContextComposition_TakeOwnership(comp_base, ec, NULL, NULL, &out_comp) == E_INVALIDARG && out_comp == NULL);
 
         /* Invalid out-params on composition interfaces */
         CHECK(ITfContextOwnerCompositionServices_EnumCompositions(comp_svc, NULL) == E_INVALIDARG);
@@ -303,10 +284,11 @@ int main(void)
             CHECK(ITfContextOwnerServices_OnStatusChange(owner_svc, 0) == S_OK);
             CHECK(ITfContextOwnerServices_OnAttributeChange(owner_svc, &GUID_NULL) == S_OK);
             CHECK(ITfContextOwnerServices_ForceLoadProperty(owner_svc, NULL) == S_OK);
-            CHECK(ITfContextOwnerServices_Serialize(owner_svc, NULL, NULL, NULL, NULL) == E_NOTIMPL);
-            CHECK(ITfContextOwnerServices_Unserialize(owner_svc, NULL, NULL, NULL, NULL) == E_NOTIMPL);
-            ITfRangeACP *racp = (ITfRangeACP *)(uintptr_t)0xdead;
-            CHECK(ITfContextOwnerServices_CreateRange(owner_svc, 0, 0, &racp) == E_NOTIMPL && racp == NULL);
+            CHECK(ITfContextOwnerServices_Serialize(owner_svc, NULL, NULL, NULL, NULL) == E_INVALIDARG);
+            CHECK(ITfContextOwnerServices_Unserialize(owner_svc, NULL, NULL, NULL, NULL) == E_INVALIDARG);
+            ITfRangeACP *racp = NULL;
+            CHECK(ITfContextOwnerServices_CreateRange(owner_svc, 0, 0, &racp) == S_OK && racp != NULL);
+            if (racp) ITfRangeACP_Release(racp);
             CHECK(ITfContextOwnerServices_CreateRange(owner_svc, 0, 0, NULL) == E_INVALIDARG);
             ITfContextOwnerServices_Release(owner_svc);
         }
@@ -314,16 +296,37 @@ int main(void)
         CHECK(ITfContext_QueryInterface(ctx, &IID_ITfInsertAtSelection, (void **)&ins) == S_OK && ins != NULL);
         if (ins) {
             ITfRange *rng = (ITfRange *)(uintptr_t)0xdead;
-            CHECK(ITfInsertAtSelection_InsertTextAtSelection(ins, ec, 0, L"x", 1, &rng) == E_NOTIMPL && rng == NULL);
-            CHECK(ITfInsertAtSelection_InsertTextAtSelection(ins, ec, 0, L"x", 1, NULL) == E_NOTIMPL);
+            CHECK(ITfInsertAtSelection_InsertTextAtSelection(ins, ec, 0, L"x", 1, &rng) == TF_E_NOLOCK && rng == NULL);
+            CHECK(ITfInsertAtSelection_InsertTextAtSelection(ins, ec, 0, L"x", 1, NULL) == E_INVALIDARG);
+            CHECK(ITfInsertAtSelection_InsertTextAtSelection(ins, ec, 1 /* TF_IAS_NOQUERY */, L"x", 1, NULL) == TF_E_NOLOCK);
             rng = (ITfRange *)(uintptr_t)0xdead;
-            CHECK(ITfInsertAtSelection_InsertEmbeddedAtSelection(ins, ec, 0, NULL, &rng) == E_NOTIMPL && rng == NULL);
-            CHECK(ITfInsertAtSelection_InsertEmbeddedAtSelection(ins, ec, 0, NULL, NULL) == E_NOTIMPL);
+            CHECK(ITfInsertAtSelection_InsertEmbeddedAtSelection(ins, ec, 0, NULL, &rng) == E_INVALIDARG && rng == NULL);
+            CHECK(ITfInsertAtSelection_InsertEmbeddedAtSelection(ins, ec, 0, NULL, NULL) == E_INVALIDARG);
             ITfInsertAtSelection_Release(ins);
         }
 
-        /* Push -> SetFocus -> TerminateComposition -> Pop(TF_POPF_ALL) */
+        /* Push advises ITextStoreACP; exercise all 8 ITextStoreACPSink methods on the advised sink */
         CHECK(ITfDocumentMgr_Push(dm, ctx) == S_OK);
+        CHECK(acp.advise_cnt == 1);
+        CHECK(IsEqualIID(&acp.last_riid, &IID_ITextStoreACPSink));
+        CHECK(acp.last_mask == TS_AS_ALL_SINKS && acp.last_mask == 0x1Fu);
+        CHECK(acp.advised_sink != NULL);
+        if (acp.advised_sink) {
+            TS_TEXTCHANGE tc = { 0, 1, 2 };
+            GUID attr = GUID_NULL;
+            CHECK(ITextStoreACPSink_OnTextChange(acp.advised_sink, 0, &tc) == S_OK);
+            CHECK(ITextStoreACPSink_OnSelectionChange(acp.advised_sink) == S_OK);
+            CHECK(ITextStoreACPSink_OnLayoutChange(acp.advised_sink, TS_LC_CHANGE, 0) == S_OK);
+            CHECK(ITextStoreACPSink_OnStatusChange(acp.advised_sink, 0) == S_OK);
+            CHECK(ITextStoreACPSink_OnAttrsChange(acp.advised_sink, 0, 1, 1, &attr) == S_OK);
+            CHECK(ITextStoreACPSink_OnLockGranted(acp.advised_sink, TS_LF_READ) == S_OK);
+            CHECK(ITextStoreACPSink_OnStartEditTransaction(acp.advised_sink) == S_OK);
+            CHECK(ITextStoreACPSink_OnEndEditTransaction(acp.advised_sink) == S_OK);
+
+            void *bogus = (void *)(uintptr_t)0xdead;
+            CHECK(ITextStoreACPSink_QueryInterface(acp.advised_sink, &IID_ITfContext, &bogus) == E_NOINTERFACE && bogus == NULL);
+            CHECK(ITextStoreACPSink_QueryInterface(acp.advised_sink, &IID_IUnknown, NULL) == E_POINTER);
+        }
         CHECK(ITfThreadMgr_SetFocus(tm, dm) == S_OK);
         CHECK(ITfContextOwnerCompositionServices_TerminateComposition(comp_svc, NULL) == S_OK);
         CHECK(ITfThreadMgr_SetFocus(tm, NULL) == S_OK);
@@ -345,7 +348,7 @@ int main(void)
         CHECK(acp.refs == 1);
     }
 
-    /* 2. Release-without-Push unadvises cleanly in ~ContextImpl */
+    /* 2. Release-without-Push never advises/unadvises and drops text store ref cleanly in ~ContextImpl (Win11 classified.tsv:18785-18786) */
     {
         MockTextStoreACP acp;
         init_mock_acp(&acp, dm);
@@ -353,10 +356,10 @@ int main(void)
         ITfContext *ctx = NULL;
         TfEditCookie ec = 0;
         CHECK(ITfDocumentMgr_CreateContext(dm, tid, 0, (IUnknown *)&acp.iface, &ctx, &ec) == S_OK && ctx != NULL);
-        CHECK(acp.advise_cnt == 1 && acp.refs == 2);
+        CHECK(acp.advise_cnt == 0 && acp.refs == 2);
 
         ITfContext_Release(ctx);
-        CHECK(acp.unadvise_cnt == 1 && acp.unadvise_matched == 1 && acp.refs == 1);
+        CHECK(acp.unadvise_cnt == 0 && acp.refs == 1);
     }
 
     /* 3. Two-level Push + Pop(0) unadvises only top; Pop(TF_POPF_ALL) unadvises base */
@@ -384,17 +387,22 @@ int main(void)
         CHECK(acp_top.unadvise_cnt == 1 && acp_base.unadvise_cnt == 1);
     }
 
-    /* 4. AdviseSink failure propagation & clean refcount rollback */
+    /* 4. AdviseSink failure propagation on Push & clean stack/refcount rollback (Win11 classified.tsv:18787-18789) */
     {
         MockTextStoreACP acp;
         init_mock_acp(&acp, dm);
         acp.fail_advise_hr = CONNECT_E_ADVISELIMIT;
 
-        ITfContext *ctx = (ITfContext *)(uintptr_t)0xdead;
-        TfEditCookie ec = 77;
-        CHECK(ITfDocumentMgr_CreateContext(dm, tid, 0, (IUnknown *)&acp.iface, &ctx, &ec) == CONNECT_E_ADVISELIMIT);
-        CHECK(ctx == NULL && ec == 0);
-        CHECK(acp.advise_cnt == 1 && acp.unadvise_cnt == 0 && acp.refs == 1);
+        ITfContext *ctx = NULL;
+        TfEditCookie ec = 0;
+        CHECK(ITfDocumentMgr_CreateContext(dm, tid, 0, (IUnknown *)&acp.iface, &ctx, &ec) == S_OK && ctx != NULL && ec != 0);
+        CHECK(acp.advise_cnt == 0 && acp.refs == 2);
+        CHECK(ITfDocumentMgr_Push(dm, ctx) == CONNECT_E_ADVISELIMIT);
+        ITfContext *top = (ITfContext *)(uintptr_t)0xdead;
+        CHECK(ITfDocumentMgr_GetTop(dm, &top) == S_OK && top == NULL);
+        CHECK(acp.advise_cnt == 1 && acp.unadvise_cnt == 0);
+        if (ctx) ITfContext_Release(ctx);
+        CHECK(acp.unadvise_cnt == 0 && acp.refs == 1);
     }
 
     /* 5. Plain non-ITextStoreACP IUnknown succeeds cleanly */

@@ -437,12 +437,25 @@ static void test_riched20(void)
         DestroyWindow(hw);
     }
 
-    /* Single-line EM_REPLACESEL returns post-normalization length (truncated at \r\n -> 5) */
+    /* Win11 26100 (run19/p32_sweep292): single-line EM_REPLACESEL truncates text to "line1" (5 chars) in both,
+     * returning input length (12) on ANSI RichEdit20A and normalized length (5) on Unicode RichEdit20W. */
     HWND hws = CreateWindowExA(0, "RichEdit20A", "", WS_POPUP, 0, 0, 200, 30, NULL, NULL, NULL, NULL);
     if (hws) {
         LRESULT r = SendMessageA(hws, EM_REPLACESEL, 0, (LPARAM)"line1\r\nline2");
-        CHECK(r == 5, "single-line EM_REPLACESEL returned %ld, expected 5", (long)r);
+        char buf[32] = { 0 };
+        int n = GetWindowTextA(hws, buf, (int)sizeof(buf));
+        CHECK(r == 12, "single-line RichEdit20A EM_REPLACESEL returned %ld, expected 12", (long)r);
+        CHECK(n == 5 && strcmp(buf, "line1") == 0, "single-line RichEdit20A text='%s' len=%d", buf, n);
         DestroyWindow(hws);
+    }
+    HWND hwsw = CreateWindowExW(0, L"RichEdit20W", L"", WS_POPUP, 0, 0, 200, 30, NULL, NULL, NULL, NULL);
+    if (hwsw) {
+        LRESULT r = SendMessageW(hwsw, EM_REPLACESEL, 0, (LPARAM)L"line1\r\nline2");
+        WCHAR wbuf[32] = { 0 };
+        int n = GetWindowTextW(hwsw, wbuf, 32);
+        CHECK(r == 5, "single-line RichEdit20W EM_REPLACESEL returned %ld, expected 5", (long)r);
+        CHECK(n == 5 && wcscmp(wbuf, L"line1") == 0, "single-line RichEdit20W len=%d", n);
+        DestroyWindow(hwsw);
     }
 }
 

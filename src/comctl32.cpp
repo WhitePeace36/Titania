@@ -2445,6 +2445,12 @@ static void register_classes(void)
     for (size_t i = 0; i < sizeof(class_names) / sizeof(*class_names); i++) register_one_class(i, v6);
 }
 /* registers the classes when name is one of them (user32.cpp, a window of a class nobody registered) */
+void *tt_comctl32_syslink_proc(void)
+{
+    ensure_comctl32_loaded(false);
+    extern WNDPROC_ tt_syslink_proc(void);
+    return (void *)tt_syslink_proc();
+}
 bool tt_comctl32_register(const WCHAR *name)
 {
     bool v6 = comctl_v6_active();

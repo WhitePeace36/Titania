@@ -1747,6 +1747,8 @@ class ContextImpl final : public ITfContext_ {
             if (ppRange) {
                 if (!tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
                 *ppRange = nullptr;
+            } else if (!(dwFlags & 1u /* TF_IAS_NOQUERY */)) {
+                return E_INVALIDARG;
             }
             if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
             ULONG ucch = 0;
@@ -1783,9 +1785,11 @@ class ContextImpl final : public ITfContext_ {
             if (ppRange) {
                 if (!tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
                 *ppRange = nullptr;
+            } else if (!(dwFlags & 1u /* TF_IAS_NOQUERY */)) {
+                return E_INVALIDARG;
             }
-            if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
             if (!pDataObject || !tt_probe_com_iface(pDataObject, 3, true)) return E_INVALIDARG;
+            if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
             ComBox<ITextStoreACP_> acp = o_->retain_text_store();
             if (!acp || !tt_probe_com_iface(acp->ptr, 18, true)) return E_FAIL;
             LONG acp_start = 0, acp_end = 0;
@@ -4568,8 +4572,8 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::StartComposition(
 {
     if (!ppComposition || !tt_mem_writable(ppComposition, sizeof(void *))) return E_INVALIDARG;
     *ppComposition = nullptr;
-    if (!o_->is_valid_cookie(ecWrite)) return TF_E_NOLOCK_;
     if (!pCompositionRange) return E_INVALIDARG;
+    if (!o_->is_valid_cookie(ecWrite)) return TF_E_NOLOCK_;
     LONG s = 0, e = 0;
     if (!range_get_acp_bounds(pCompositionRange, &s, &e)) return E_INVALIDARG;
     ComBox<ITfCompositionSink_> sink_box;
@@ -4638,8 +4642,8 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::TakeOwnership(
 {
     if (!ppComposition || !tt_mem_writable(ppComposition, sizeof(void *))) return E_INVALIDARG;
     *ppComposition = nullptr;
-    if (!o_->is_valid_cookie(ecWrite)) return TF_E_NOLOCK_;
     if (!pComposition || !tt_probe_com_iface(pComposition, 5, true)) return E_INVALIDARG;
+    if (!o_->is_valid_cookie(ecWrite)) return TF_E_NOLOCK_;
     ComBox<ITfCompositionSink_> sink_box;
     if (pSink) {
         sink_box = retain_com(pSink, 4);
@@ -5020,19 +5024,33 @@ HRESULT WINAPI DocumentMgrImpl::Push(ITfContext_ *pic)
     if (!box) return E_OUTOFMEMORY;
 
     bool was_empty = false;
+    bool was_initialized = false;
     pthread_mutex_lock(&lock_);
     if (stack_[1] != nullptr) {
         pthread_mutex_unlock(&lock_);
         return TF_E_STACKFULL_;
     }
     was_empty = (stack_[0] == nullptr);
+    was_initialized = initialized_;
     initialized_ = true;
     stack_[1] = std::move(stack_[0]);
     stack_[0] = box; /* local `box` keeps ctx alive across post-unlock notifications */
     pthread_mutex_unlock(&lock_);
 
-    if (ContextImpl *ci = find_owned_ctx(box->ptr))
-        ci->advise_text_store();
+    if (ContextImpl *ci = find_owned_ctx(box->ptr)) {
+        HRESULT ahr = ci->advise_text_store();
+        if (ahr < 0) {
+            pthread_mutex_lock(&lock_);
+            if (stack_[0] && stack_[0]->ptr == box->ptr) {
+                stack_[0] = std::move(stack_[1]);
+                if (!stack_[0]) initialized_ = was_initialized;
+            } else if (stack_[1] && stack_[1]->ptr == box->ptr) {
+                stack_[1].reset();
+            }
+            pthread_mutex_unlock(&lock_);
+            return ahr;
+        }
+    }
 
     if (ThreadMgrImpl *tm = lock_tm()) {
         if (was_empty) tm->notify_init_dm(this);

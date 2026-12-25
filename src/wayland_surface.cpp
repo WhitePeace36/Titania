@@ -1988,10 +1988,12 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     xdg_surface_ack_configure(x, serial);
     uint32_t settled = fs_settled(ww);
     bool m_settled = max_settled(ww);
-    /* KWin's answer to a title bar mode has a size of its own, made of the frame as it was when it was asked: the program's counts
-     * (KWV-1, KWD-1). Not when the user resizes the window, tiles it or takes it out of a state (also just before): that size counts */
-    bool deco_size = ww->deco_wait && ww->deco_answer && !ww->pending_resizing && !ww->cfg_resizing && !ww->pending_tiled &&
-                     !ww->cfg_tiled && !ww->cfg_maximized && !ww->cfg_fullscreen;
+    /* KWin's answer to a title bar mode or an app-requested unfullscreen has a size of its own, made of the old frame: the program's
+     * counts (KWV-1, KWD-1). Not when the user resizes the window, tiles it or takes it out of a state (also just before): that size counts */
+    bool app_unfs = ww->cfg_fullscreen && !ww->pending_fs && !ww->fullscreen;
+    bool deco_size = ((ww->deco_wait && ww->deco_answer && !ww->cfg_fullscreen) || app_unfs) &&
+                     !ww->pending_resizing && !ww->cfg_resizing && !ww->pending_tiled &&
+                     !ww->cfg_tiled && !ww->cfg_maximized;
     ww->cfg_resizing = ww->pending_resizing;
     ww->cfg_fullscreen = ww->pending_fs;
     /* Do not clobber requested ww->fullscreen with an earlier pre-request configure while fs_req is unsettled. */

@@ -1555,6 +1555,7 @@ static HINSTANCE shell32_module()
     auto gmh = TT_BUILTIN_FN("kernel32", GetModuleHandleW, HMODULE, const WCHAR *);
     return gmh ? (HINSTANCE)gmh(W(u"shell32.dll")) : nullptr;
 }
+extern void *tt_comctl32_syslink_proc(void);
 static WINAPI BOOL tt_LinkWindow_RegisterClass(void)
 {
     struct { DWORD size, icc; } icc = { 8, 0x8000 /* ICC_LINK_CLASS */ };
@@ -1565,7 +1566,14 @@ static WINAPI BOOL tt_LinkWindow_RegisterClass(void)
     init(&icc);
     WNDCLASSEXW_ wc = {};
     wc.cbSize = sizeof wc;
-    if (!gci(nullptr, W(u"SysLink"), &wc)) return FALSE;
+    if (!gci(nullptr, W(u"SysLink"), &wc)) {
+        auto lc = TT_BUILTIN_FN("user32", LoadCursorW, HANDLE, HINSTANCE, const WCHAR *);
+        void *proc = tt_comctl32_syslink_proc();
+        if (!proc) return FALSE;
+        wc.proc = proc;
+        wc.wnd_extra = sizeof(void *);
+        wc.cursor = lc ? lc(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */) : nullptr;
+    }
     wc.cbSize = sizeof wc;
     wc.style |= 0x4000 /* CS_GLOBALCLASS */;
     wc.inst = shell32_module();

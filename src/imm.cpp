@@ -3320,7 +3320,7 @@ void delete_imc(imc *del)
 }
 }
 
-static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
+static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
 {
     imc_ref c = ctx_of(himc);
     if (!c) return nullptr;
@@ -3330,7 +3330,7 @@ static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
     DWORD cur_kl = (DWORD)(uintptr_t)cur_hkl;
     {
         tt::ScopedLock l(imm_lock);
-        if (!p->is_default) {
+        if (!p->is_default && require_ime_wnd) {
             auto wit = ime_windows.find(p->tid);
             if (wit == ime_windows.end() || !wit->second.def_wnd || !tt_window_get(wit->second.def_wnd))
                 return nullptr;
@@ -3370,6 +3370,7 @@ static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
     }
     return &p->ic;
 }
+static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc) { return lock_imc_impl(himc, true); }
 
 static bool unlock_imc_locked(imc *p, imc **del_out)
 {
@@ -3873,7 +3874,7 @@ static WINAPI BOOL tt_ImmLoadLayout(void *hkl, void *pImeInfoEx)
     if (!pImeInfoEx || !tt_mem_writable(pImeInfoEx, sizeof(DWORD))) return FALSE;
     return FALSE;
 }
-static WINAPI void *tt_ImmLockClientImc(void *himc) { return tt_ImmLockIMC(himc); }
+static WINAPI void *tt_ImmLockClientImc(void *himc) { return lock_imc_impl(himc, false); }
 static WINAPI void tt_ImmUnlockClientImc(void *pClientImc)
 {
     if (!pClientImc) return;
