@@ -13057,3 +13057,10 @@ src/winmm_midi.cpp                   ^test_h11_w1e_winmm_imm_1440\b
 src/winmm_mci.cpp                    ^test_h11_w1e_winmm_imm_1440\b
 src/imm.cpp                          ^test_h11_w1e_winmm_imm_1440\b
 tests/test_h11_w1e_winmm_imm_1440.c  ^test_h11_w1e_winmm_imm_1440\b
+src/dxva2.cpp                        ^test_h11_w1f_gpu_aud_1440\b
+src/dsound_capture.cpp               ^test_h11_w1f_gpu_aud_1440\b
+src/dsound_fx.cpp                    ^test_h11_w1f_gpu_aud_1440\b
+src/wayland_foreign.cpp              ^test_h11_w1f_gpu_aud_1440\b
+src/user32_rawinput.cpp              ^test_h11_w1f_gpu_aud_1440\b
+src/d3dcompiler.cpp                  ^test_h11_w1f_gpu_aud_1440\b
+tests/test_h11_w1f_gpu_aud_1440.c    ^test_h11_w1f_gpu_aud_1440\b

@@ -660,8 +660,8 @@ static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool w
     if (joy && cmd != 0x20000007) { pad = raw_pad_of(j, cmd == 0x20000005); joy = pad != nullptr; }   /* unplugged this moment */
     if (v != 1 && v != 2 && !joy) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
     if (cmd == 0x20000007 /* RIDI_DEVICENAME */) {                  /* size in characters */
-        char name[256];
-        raw_device_name(dev, name, sizeof name);
+        char name[256] = {};
+        if (!raw_device_name(dev, name, sizeof name)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
         UINT need = (UINT)strlen(name) + 1;
         if (!data || *size < need) { *size = need; if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
         if (!tt_probe_write_range(data, (size_t)need * (wide ? 2 : 1), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }

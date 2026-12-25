@@ -355,15 +355,21 @@ public:
         *ppBuffer = nullptr;
         *pBufferSize = 0;
         if (BufferType > DXVA2_MAX_BUFFER_TYPE_) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        if (!in_frame_) return E_FAIL;
-        Buf &b = bufs_[BufferType];
-        if (b.locked) return E_FAIL;
-        UINT want = (BufferType == 5 /* BitStreamDateBufferType */) ? 65536u : 4096u;
-        if (b.data.size() < want) b.data.assign(want, 0);
-        b.locked = true;
-        *ppBuffer = b.data.data();
-        *pBufferSize = (UINT)b.data.size();
+        void *ptr = nullptr;
+        UINT sz = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_frame_) return E_FAIL;
+            Buf &b = bufs_[BufferType];
+            if (b.locked) return E_FAIL;
+            UINT want = (BufferType == 5 /* BitStreamDateBufferType */) ? 65536u : 4096u;
+            if (b.data.size() < want) b.data.assign(want, 0);
+            b.locked = true;
+            ptr = b.data.data();
+            sz = (UINT)b.data.size();
+        }
+        *ppBuffer = ptr;
+        *pBufferSize = sz;
         return S_OK;
     }
     HRESULT WINAPI ReleaseBuffer(UINT BufferType) override
@@ -510,8 +516,12 @@ public:
         void **vtbl = *(void ***)d3d_dev_;
         if (vtbl && tt_mem_readable(vtbl, 35 * sizeof(void *)) && vtbl[34]) {
             for (UINT i = 0; i < NumSamples; i++) {
-                HRESULT hr = d3d9_stretch_rect(d3d_dev_, pSamples[i].SrcSurface, &pSamples[i].SrcRect,
-                                               pRenderTarget, &pSamples[i].DstRect, 2 /* D3DTEXF_LINEAR */);
+                HRESULT hr;
+                {
+                    tt::AppCall app;
+                    hr = d3d9_stretch_rect(d3d_dev_, pSamples[i].SrcSurface, &pSamples[i].SrcRect,
+                                           pRenderTarget, &pSamples[i].DstRect, 2 /* D3DTEXF_LINEAR */);
+                }
                 if (hr < 0) return hr;
             }
         }
@@ -1277,7 +1287,7 @@ public:
         : d3d_dev_(d3d_dev), desc_(desc), usage_(usage), has_plugin_(has_plugin), cbs_(cbs), sw_dev_(sw_dev) {}
     ~DxvahdDevice()
     {
-        if (has_plugin_ && cbs_.DestroyDevice && sw_dev_) cbs_.DestroyDevice(sw_dev_);
+        if (has_plugin_ && cbs_.DestroyDevice && sw_dev_) { tt::AppCall app; cbs_.DestroyDevice(sw_dev_); }
         d3d_dev_->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDXVAHD_Device }); }
@@ -1289,7 +1299,8 @@ public:
         if (!surfaces || !tt_mem_writable(surfaces, (size_t)num_surfaces * sizeof(*surfaces))) return E_POINTER;
         memset(surfaces, 0, (size_t)num_surfaces * sizeof(*surfaces));
         if (type == 1 /* VIDEO_INPUT_PRIVATE */ && has_plugin_ && cbs_.ProposeVideoPrivateFormat) {
-            HRESULT hr = cbs_.ProposeVideoPrivateFormat(sw_dev_, &fmt);
+            HRESULT hr;
+            { tt::AppCall app; hr = cbs_.ProposeVideoPrivateFormat(sw_dev_, &fmt); }
             if (hr < 0) return hr;
         }
         for (UINT i = 0; i < num_surfaces; i++) {
@@ -1307,7 +1318,7 @@ public:
     HRESULT WINAPI GetVideoProcessorDeviceCaps(DXVAHD_VPDEVCAPS_ *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-        if (has_plugin_) return cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, caps);
+        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, caps); }
         memset(caps, 0, sizeof *caps);
         caps->DeviceType = 1 /* DXVAHD_DEVICE_TYPE_SOFTWARE */;
         caps->DeviceCaps = 0x4 | 0x8;   /* RGB_RANGE_CONVERSION | YCbCr_MATRIX_CONVERSION */
@@ -1327,7 +1338,7 @@ public:
         if (!count) return E_INVALIDARG;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, sizeof(*formats), &bytes) || !tt_mem_writable(formats, bytes)) return E_POINTER;
-        if (has_plugin_) return cbs_.GetVideoProcessorOutputFormats(sw_dev_, &desc_, usage_, count, formats);
+        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorOutputFormats(sw_dev_, &desc_, usage_, count, formats); }
         constexpr UINT n = (UINT)(sizeof(dxvahd_output_formats) / sizeof(dxvahd_output_formats[0]));
         if (count != n) return E_INVALIDARG;
         memcpy(formats, dxvahd_output_formats, sizeof(dxvahd_output_formats));
@@ -1339,7 +1350,7 @@ public:
         if (!count) return E_INVALIDARG;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, sizeof(*formats), &bytes) || !tt_mem_writable(formats, bytes)) return E_POINTER;
-        if (has_plugin_) return cbs_.GetVideoProcessorInputFormats(sw_dev_, &desc_, usage_, count, formats);
+        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorInputFormats(sw_dev_, &desc_, usage_, count, formats); }
         constexpr UINT n = (UINT)(sizeof(dxvahd_input_formats) / sizeof(dxvahd_input_formats[0]));
         if (count != n) return E_INVALIDARG;
         memcpy(formats, dxvahd_input_formats, sizeof(dxvahd_input_formats));
@@ -1351,7 +1362,7 @@ public:
         if (!count) return E_INVALIDARG;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, sizeof(*caps), &bytes) || !tt_mem_writable(caps, bytes)) return E_POINTER;
-        if (has_plugin_) return cbs_.GetVideoProcessorCaps(sw_dev_, &desc_, usage_, count, caps);
+        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorCaps(sw_dev_, &desc_, usage_, count, caps); }
         if (count != 1) return E_INVALIDARG;
         memset(caps, 0, sizeof *caps);
         caps->VPGuid = DXVA2_VideoProcSoftwareDevice_;
@@ -1364,13 +1375,13 @@ public:
         if (!count) return E_INVALIDARG;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)count, sizeof(*rates), &bytes) || !tt_mem_writable(rates, bytes)) return E_POINTER;
-        if (has_plugin_) return cbs_.GetVideoProcessorCustomRates(sw_dev_, vp_guid, count, rates);
+        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorCustomRates(sw_dev_, vp_guid, count, rates); }
         return E_INVALIDARG;   /* CustomRateCount is 0 */
     }
     HRESULT WINAPI GetVideoProcessorFilterRange(UINT filter, DXVAHD_FILTER_RANGE_DATA_ *range) override
     {
         if (!range || !tt_mem_writable(range, sizeof(*range))) return E_POINTER;
-        if (has_plugin_) return cbs_.GetVideoProcessorFilterRange(sw_dev_, filter, range);
+        if (has_plugin_) { tt::AppCall app; return cbs_.GetVideoProcessorFilterRange(sw_dev_, filter, range); }
         return dxvahd_builtin_filter_range(filter, range) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI CreateVideoProcessor(const GUID *vp_guid, IDXVAHD_VideoProcessor_ **vp) override
@@ -1384,17 +1395,20 @@ public:
         UINT max_streams = DXVAHD_MAX_STREAMS_;
         if (has_plugin_) {
             DXVAHD_VPDEVCAPS_ caps = {};
-            if (cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, &caps) >= 0 && caps.MaxStreamStates) {
+            HRESULT chr;
+            { tt::AppCall app; chr = cbs_.GetVideoProcessorDeviceCaps(sw_dev_, &desc_, usage_, &caps); }
+            if (chr >= 0 && caps.MaxStreamStates) {
                 max_streams = caps.MaxStreamStates > 64 ? 64 : caps.MaxStreamStates;
             }
-            HRESULT hr = cbs_.CreateVideoProcessor(sw_dev_, vp_guid, &sw_vp);
+            HRESULT hr;
+            { tt::AppCall app; hr = cbs_.CreateVideoProcessor(sw_dev_, vp_guid, &sw_vp); }
             if (hr < 0) return hr;
         } else {
             if (!(*vp_guid == DXVA2_VideoProcSoftwareDevice_)) return E_INVALIDARG;
         }
         auto *p = new (std::nothrow) DxvahdVideoProcessor(this, sw_vp, max_streams);
         if (!p) {
-            if (has_plugin_ && cbs_.DestroyVideoProcessor && sw_vp) cbs_.DestroyVideoProcessor(sw_vp);
+            if (has_plugin_ && cbs_.DestroyVideoProcessor && sw_vp) { tt::AppCall app; cbs_.DestroyVideoProcessor(sw_vp); }
             return E_OUTOFMEMORY;
         }
         *vp = p;
@@ -1409,7 +1423,7 @@ DxvahdVideoProcessor::DxvahdVideoProcessor(DxvahdDevice *dev, HANDLE sw_vp, UINT
 }
 DxvahdVideoProcessor::~DxvahdVideoProcessor()
 {
-    if (dev_->has_plugin_ && dev_->cbs_.DestroyVideoProcessor && sw_vp_) dev_->cbs_.DestroyVideoProcessor(sw_vp_);
+    if (dev_->has_plugin_ && dev_->cbs_.DestroyVideoProcessor && sw_vp_) { tt::AppCall app; dev_->cbs_.DestroyVideoProcessor(sw_vp_); }
     dev_->Release();
     pthread_mutex_destroy(&lock_);
 }
@@ -1422,7 +1436,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessBltState(UINT state, UINT si
         if (!dev_->has_plugin_) return E_INVALIDARG;
         DXVAHD_BLT_STATE_PRIVATE_DATA_ priv = {};
         memcpy(&priv, data, sizeof(priv));
-        tt::ScopedLock l(lock_);
+        tt::AppCall app;
         return dev_->cbs_.SetVideoProcessBltState(sw_vp_, state, size, &priv);
     }
     /* Validate state, size, and field constraints before invoking any plugin or mutating cache. */
@@ -1468,11 +1482,12 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessBltState(UINT state, UINT si
     default:
         return E_INVALIDARG;
     }
-    tt::ScopedLock l(lock_);
     if (dev_->has_plugin_) {
-        HRESULT hr = dev_->cbs_.SetVideoProcessBltState(sw_vp_, state, size, local_data);
+        HRESULT hr;
+        { tt::AppCall app; hr = dev_->cbs_.SetVideoProcessBltState(sw_vp_, state, size, local_data); }
         if (hr < 0) return hr;
     }
+    tt::ScopedLock l(lock_);
     switch (state) {
     case 0: target_rect_ = target_rect; break;
     case 1: bg_color_ = bg_color; break;
@@ -1488,8 +1503,10 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessBltState(UINT state, UINT si
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_BLT_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
         if (!tt_mem_writable(data, size)) return E_POINTER;
-        if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessBltStatePrivate)
+        if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessBltStatePrivate) {
+            tt::AppCall app;
             return dev_->cbs_.GetVideoProcessBltStatePrivate(sw_vp_, (DXVAHD_BLT_STATE_PRIVATE_DATA_ *)data);
+        }
         return E_INVALIDARG;
     }
     UINT expect = 0;
@@ -1503,15 +1520,25 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessBltState(UINT state, UINT si
     }
     if (size != expect) return E_INVALIDARG;
     if (!tt_mem_writable(data, expect)) return E_POINTER;
-    tt::ScopedLock l(lock_);
-    switch (state) {
-    case 0: memcpy(data, &target_rect_, sizeof(target_rect_)); return S_OK;
-    case 1: memcpy(data, &bg_color_, sizeof(bg_color_)); return S_OK;
-    case 2: memcpy(data, &out_cs_, sizeof(out_cs_)); return S_OK;
-    case 3: memcpy(data, &alpha_fill_, sizeof(alpha_fill_)); return S_OK;
-    case 4: memcpy(data, &constriction_, sizeof(constriction_)); return S_OK;
-    default: return E_INVALIDARG;
+    union {
+        DXVAHD_BLT_STATE_TARGET_RECT_DATA_ target_rect;
+        DXVAHD_BLT_STATE_BACKGROUND_COLOR_DATA_ bg_color;
+        DXVAHD_BLT_STATE_OUTPUT_COLOR_SPACE_DATA_ out_cs;
+        DXVAHD_BLT_STATE_ALPHA_FILL_DATA_ alpha_fill;
+        DXVAHD_BLT_STATE_CONSTRICTION_DATA_ constriction;
+    } snap = {};
+    {
+        tt::ScopedLock l(lock_);
+        switch (state) {
+        case 0: snap.target_rect = target_rect_; break;
+        case 1: snap.bg_color = bg_color_; break;
+        case 2: snap.out_cs = out_cs_; break;
+        case 3: snap.alpha_fill = alpha_fill_; break;
+        case 4: snap.constriction = constriction_; break;
+        }
     }
+    memcpy(data, &snap, expect);
+    return S_OK;
 }
 HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UINT state, UINT size, const void *data)
 {
@@ -1523,7 +1550,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
         if (!dev_->has_plugin_) return E_INVALIDARG;
         DXVAHD_STREAM_STATE_PRIVATE_DATA_ priv = {};
         memcpy(&priv, data, sizeof(priv));
-        tt::ScopedLock l(lock_);
+        tt::AppCall app;
         return dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, &priv);
     }
     /* Validate state, size, and field constraints before invoking any plugin or mutating cache. */
@@ -1627,11 +1654,12 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
     default:
         return E_INVALIDARG;
     }
-    tt::ScopedLock l(lock_);
     if (dev_->has_plugin_) {
-        HRESULT hr = dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, local_data);
+        HRESULT hr;
+        { tt::AppCall app; hr = dev_->cbs_.SetVideoProcessStreamState(sw_vp_, stream, state, size, local_data); }
         if (hr < 0) return hr;
     }
+    tt::ScopedLock l(lock_);
     StreamState &s = streams_[stream];
     switch (state) {
     case 0: s.fmt = fmt; break;
@@ -1659,8 +1687,10 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
         if (!tt_mem_writable(data, size)) return E_POINTER;
-        if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessStreamStatePrivate)
+        if (dev_->has_plugin_ && dev_->cbs_.GetVideoProcessStreamStatePrivate) {
+            tt::AppCall app;
             return dev_->cbs_.GetVideoProcessStreamStatePrivate(sw_vp_, stream, (DXVAHD_STREAM_STATE_PRIVATE_DATA_ *)data);
+        }
         return E_INVALIDARG;
     }
     if (state == 7) {
@@ -1698,40 +1728,59 @@ HRESULT WINAPI DxvahdVideoProcessor::GetVideoProcessStreamState(UINT stream, UIN
     default: return E_INVALIDARG;
     }
     if (size != expect) return E_INVALIDARG;
-    if (!tt_mem_writable(data, expect)) return E_POINTER;
-    tt::ScopedLock l(lock_);
-    const StreamState &s = streams_[stream];
-    switch (state) {
-    case 0: memcpy(data, &s.fmt, sizeof(s.fmt)); return S_OK;
-    case 1: memcpy(data, &s.frame_fmt, sizeof(s.frame_fmt)); return S_OK;
-    case 2: memcpy(data, &s.color_space, sizeof(s.color_space)); return S_OK;
-    case 3: memcpy(data, &s.output_rate, sizeof(s.output_rate)); return S_OK;
-    case 4: memcpy(data, &s.src_rect, sizeof(s.src_rect)); return S_OK;
-    case 5: memcpy(data, &s.dst_rect, sizeof(s.dst_rect)); return S_OK;
-    case 6: memcpy(data, &s.alpha, sizeof(s.alpha)); return S_OK;
-    case 8: memcpy(data, &s.luma_key, sizeof(s.luma_key)); return S_OK;
-    case 9: memcpy(data, &s.aspect, sizeof(s.aspect)); return S_OK;
-    case 100: case 101: case 102: case 103: case 104: case 105: case 106: {
-        UINT idx = state - 100;
+    if (state >= 100 && state <= 106 && !dev_->has_plugin_) {
         DXVAHD_FILTER_RANGE_DATA_ r;
-        if (!dev_->has_plugin_ && !dxvahd_builtin_filter_range(idx, &r)) return E_INVALIDARG;
-        memcpy(data, &s.filters[idx], sizeof(s.filters[idx]));
-        return S_OK;
+        if (!dxvahd_builtin_filter_range(state - 100, &r)) return E_INVALIDARG;
     }
-    default: return E_INVALIDARG;
+    if (!tt_mem_writable(data, expect)) return E_POINTER;
+    union {
+        DXVAHD_STREAM_STATE_D3DFORMAT_DATA_ fmt;
+        DXVAHD_STREAM_STATE_FRAME_FORMAT_DATA_ frame_fmt;
+        DXVAHD_STREAM_STATE_INPUT_COLOR_SPACE_DATA_ color_space;
+        DXVAHD_STREAM_STATE_OUTPUT_RATE_DATA_ output_rate;
+        DXVAHD_STREAM_STATE_SOURCE_RECT_DATA_ src_rect;
+        DXVAHD_STREAM_STATE_DESTINATION_RECT_DATA_ dst_rect;
+        DXVAHD_STREAM_STATE_ALPHA_DATA_ alpha;
+        DXVAHD_STREAM_STATE_LUMA_KEY_DATA_ luma_key;
+        DXVAHD_STREAM_STATE_ASPECT_RATIO_DATA_ aspect;
+        DXVAHD_STREAM_STATE_FILTER_DATA_ filter;
+    } snap = {};
+    {
+        tt::ScopedLock l(lock_);
+        const StreamState &s = streams_[stream];
+        switch (state) {
+        case 0: snap.fmt = s.fmt; break;
+        case 1: snap.frame_fmt = s.frame_fmt; break;
+        case 2: snap.color_space = s.color_space; break;
+        case 3: snap.output_rate = s.output_rate; break;
+        case 4: snap.src_rect = s.src_rect; break;
+        case 5: snap.dst_rect = s.dst_rect; break;
+        case 6: snap.alpha = s.alpha; break;
+        case 8: snap.luma_key = s.luma_key; break;
+        case 9: snap.aspect = s.aspect; break;
+        case 100: case 101: case 102: case 103: case 104: case 105: case 106: snap.filter = s.filters[state - 100]; break;
+        }
     }
+    memcpy(data, &snap, expect);
+    return S_OK;
 }
 HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT out_frame, UINT stream_count, const DXVAHD_STREAM_DATA_ *streams)
 {
     if (!out_surface || !streams) return E_POINTER;
     if (!stream_count || stream_count > streams_.size()) return E_INVALIDARG;
+    size_t sbytes = (size_t)stream_count * sizeof(*streams);
+    if (!tt_mem_readable(streams, sbytes)) return E_POINTER;
+    std::vector<DXVAHD_STREAM_DATA_> local_streams(stream_count);
+    memcpy(local_streams.data(), streams, sbytes);
     for (UINT i = 0; i < stream_count; i++) {
-        if (streams[i].Enable && !streams[i].pInputSurface) return E_INVALIDARG;
-        if (streams[i].PastFrames && !streams[i].ppPastSurfaces) return E_INVALIDARG;
-        if (streams[i].FutureFrames && !streams[i].ppFutureSurfaces) return E_INVALIDARG;
+        if (local_streams[i].Enable && !local_streams[i].pInputSurface) return E_INVALIDARG;
+        if (local_streams[i].PastFrames && !local_streams[i].ppPastSurfaces) return E_INVALIDARG;
+        if (local_streams[i].FutureFrames && !local_streams[i].ppFutureSurfaces) return E_INVALIDARG;
     }
-    if (dev_->has_plugin_)
+    if (dev_->has_plugin_) {
+        tt::AppCall app;
         return dev_->cbs_.VideoProcessBltHD(sw_vp_, out_surface, out_frame, stream_count, streams);
+    }
 
     /* Snapshot source/dest rects under lock, then invoke StretchRect on D3D9 device if available. */
     DXVAHD_BLT_STATE_TARGET_RECT_DATA_ target_rect;
@@ -1746,13 +1795,17 @@ HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT o
         }
     }
     void **vtbl = *(void ***)dev_->d3d_dev_;
-    if (vtbl && vtbl[34]) {
+    if (vtbl && tt_mem_readable(vtbl, 35 * sizeof(void *)) && vtbl[34]) {
         for (UINT i = 0; i < stream_count; i++) {
-            if (!streams[i].Enable) continue;
+            if (!local_streams[i].Enable) continue;
             const RECT *sr = src_rects[i].Enable ? &src_rects[i].SourceRect : nullptr;
             const RECT *dr = dst_rects[i].Enable ? &dst_rects[i].DestinationRect
                            : (target_rect.Enable ? &target_rect.TargetRect : nullptr);
-            HRESULT hr = d3d9_stretch_rect(dev_->d3d_dev_, streams[i].pInputSurface, sr, out_surface, dr, 2 /* D3DTEXF_LINEAR */);
+            HRESULT hr;
+            {
+                tt::AppCall app;
+                hr = d3d9_stretch_rect(dev_->d3d_dev_, local_streams[i].pInputSurface, sr, out_surface, dr, 2 /* D3DTEXF_LINEAR */);
+            }
             if (hr < 0) return hr;
         }
     }
@@ -1773,7 +1826,7 @@ static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD
     DXVAHDSW_CALLBACKS_ cbs = {};
     HANDLE sw_dev = nullptr;
     if (plugin) {
-        hr = plugin(sizeof(cbs), &cbs);
+        { tt::AppCall app; hr = plugin(sizeof(cbs), &cbs); }
         if (hr < 0) { tt_d3d::unk(d)->Release(); return hr; }
         if (!cbs.CreateDevice || !cbs.GetVideoProcessorDeviceCaps || !cbs.GetVideoProcessorOutputFormats ||
             !cbs.GetVideoProcessorInputFormats || !cbs.GetVideoProcessorCaps || !cbs.GetVideoProcessorCustomRates ||
@@ -1783,12 +1836,12 @@ static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD
             tt_d3d::unk(d)->Release();
             return E_INVALIDARG;
         }
-        hr = cbs.CreateDevice(d, &sw_dev);
+        { tt::AppCall app; hr = cbs.CreateDevice(d, &sw_dev); }
         if (hr < 0) { tt_d3d::unk(d)->Release(); return hr; }
     }
     auto *dev = new (std::nothrow) DxvahdDevice((tt::IUnknown *)d, *desc, usage, plugin != nullptr, cbs, sw_dev);
     if (!dev) {
-        if (plugin && cbs.DestroyDevice && sw_dev) cbs.DestroyDevice(sw_dev);
+        if (plugin && cbs.DestroyDevice && sw_dev) { tt::AppCall app; cbs.DestroyDevice(sw_dev); }
         tt_d3d::unk(d)->Release();
         return E_OUTOFMEMORY;
     }

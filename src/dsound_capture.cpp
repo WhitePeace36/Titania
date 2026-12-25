@@ -220,20 +220,24 @@ public:
     }
     HRESULT WINAPI Start(DWORD sflags) override
     {
-        tt::ScopedLock cl_guard(ctrl_lock);
-        IAudioClient_ *cl = nullptr;
         {
+            tt::ScopedLock cl_guard(ctrl_lock);
+            IAudioClient_ *cl = nullptr;
+            {
+                tt::ScopedLock l(lock);
+                looping = sflags & DSCBSTART_LOOPING;
+                if (capturing) return DS_OK_;
+                if (running) { capturing = true; return DS_OK_; }
+                cl = client;
+            }
+            HRESULT hr = cl ? cl->Start() : E_FAIL;
+            if (hr != S_OK && hr != tt::AUDIO_DEVICE_LOST) return DSERR_NODRIVER;   /* lost: the thread is about to renew it */
             tt::ScopedLock l(lock);
-            looping = sflags & DSCBSTART_LOOPING;
-            if (capturing) return DS_OK_;
-            if (running) { capturing = true; return DS_OK_; }
-            cl = client;
+            running = true;
+            capturing = true;
         }
-        HRESULT hr = cl ? cl->Start() : E_FAIL;
-        if (hr != S_OK && hr != tt::AUDIO_DEVICE_LOST) return DSERR_NODRIVER;   /* lost: the thread is about to renew it */
-        tt::ScopedLock l(lock);
-        running = true;
-        capturing = true;
+        /* Wake run() from INFINITE rest so it observes running=true and renews on AUDIO_DEVICE_LOST. */
+        k32().SetEvent(event);
         return DS_OK_;
     }
     HRESULT WINAPI Stop() override

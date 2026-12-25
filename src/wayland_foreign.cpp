@@ -617,17 +617,18 @@ void tt_wl_embed_forget(struct tt_wl_embed *e, struct wl_buffer *b)
 }
 struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t format, void (*release)(void *), void *data)
 {
-    if (!tt_wl_available() || !wl.shm || fd < 0 || w <= 0 || h <= 0 || stride < w * 4) return NULL;
+    if (!tt_wl_available() || !wl.shm || fd < 0 || w <= 0 || h <= 0 || w > 16384 || h > 16384 || stride <= 0 || (uint64_t)stride < (uint64_t)w * 4u) return NULL;
     struct stat st;
-    if (fstat(fd, &st) || (uint64_t)st.st_size < (uint64_t)stride * (uint64_t)h || (uint64_t)stride * h > INT32_MAX) return NULL;   /* the compositor would kill our connection */
+    uint64_t bytes = (uint64_t)stride * (uint64_t)h;
+    if (fstat(fd, &st) || st.st_size < 0 || (uint64_t)st.st_size < bytes || bytes > INT32_MAX) return NULL;   /* the compositor would kill our connection */
     if (format != WL_SHM_FORMAT_XRGB8888 && format != WL_SHM_FORMAT_ARGB8888) return NULL;
     tt_wl_lock();
-    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, stride * h);
-    struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, stride, format);
-    wl_shm_pool_destroy(pool);
-    wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data, format == WL_SHM_FORMAT_ARGB8888 });
+    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)bytes);
+    struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, stride, format) : NULL;
+    if (pool) wl_shm_pool_destroy(pool);
+    if (b) wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data, format == WL_SHM_FORMAT_ARGB8888 });
     tt_wl_unlock();
-    flush();
+    if (b) flush();
     return b;
 }
 
