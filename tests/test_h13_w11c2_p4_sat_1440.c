@@ -166,6 +166,7 @@ typedef struct MockStm {
     ULONG pos;
     int fail_after_chunk;   /* return E_FAIL on Read after 1st chunk */
     int fail_on_write;      /* return E_FAIL on Write */
+    int throw_on_addref;
     int throw_on_read;
     int throw_on_write;
     IUnknown *release_on_read;
@@ -183,7 +184,12 @@ static HRESULT WINAPI ms_qi(void *s, REFIID r, void **ppv)
     *ppv = NULL;
     return E_NOINTERFACE;
 }
-static ULONG WINAPI ms_addref(void *s) { return (ULONG)InterlockedIncrement(&((MockStm *)s)->refs); }
+static ULONG WINAPI ms_addref(void *s)
+{
+    MockStm *m = (MockStm *)s;
+    if (m->throw_on_addref) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&m->refs);
+}
 static ULONG WINAPI ms_release(void *s) { return (ULONG)InterlockedDecrement(&((MockStm *)s)->refs); }
 static HRESULT WINAPI ms_read(void *s, void *pv, ULONG cb, ULONG *pcbRead)
 {
@@ -516,7 +522,34 @@ static void seh_invoke_cb(void *p)
         /* inetcpl!AddInternetPropertySheetsEx(cb, 0, 0) */
         typedef BOOL (WINAPI *aips_t)(void *, LPARAM, DWORD);
         ((aips_t)c->obj)(c->arg1, 0, 0);
+    } else if (c->kind == 9) {
+        /* IMimeBody::GetData(10 = IET_CURRENT, &stm) (slot 36) */
+        void *stm = NULL;
+        VCALL(c->obj, 36, HRESULT (WINAPI *)(void *, DWORD, void **), 10, &stm);
     }
+}
+
+/* R1 #2: Mocks for NX Release slot & failing QI leaving non-null *ppv */
+static void *g_nx_rel_vtbl[37];
+static struct { void **vt; } g_nx_rel_obj = { g_nx_rel_vtbl };
+static TrackUnk g_bogus_qi_out;
+static HRESULT WINAPI qi_ret_nx_rel(void *s, REFIID r, void **ppv)
+{
+    (void)s; (void)r;
+    *ppv = &g_nx_rel_obj;
+    return S_OK;
+}
+static HRESULT WINAPI qi_fail_dirty_ppv(void *s, REFIID r, void **ppv)
+{
+    (void)s; (void)r;
+    *ppv = &g_bogus_qi_out;
+    return E_NOINTERFACE;
+}
+static HRESULT WINAPI msg_bind_nx_rel(void *s, HANDLE h, REFIID r, void **ppv)
+{
+    (void)s; (void)h; (void)r;
+    *ppv = &g_nx_rel_obj;
+    return S_OK;
 }
 
 /* Mock IInternetProtocolSink / IInternetBindInfo for MimeHtmlProtocol::Start */
@@ -662,7 +695,7 @@ static void test_inetcomm_and_sti(void)
         CHECK(VCALL(msg, 52, HRESULT (WINAPI *)(void *, DWORD, DWORD, LPSTR *), 0, 0, (LPSTR *)ro) == E_POINTER, "H13Z-5 GetAddressFormat ro");
 
         /* H13Z-37: SetTextBody with read-only IStream (Write == NULL) */
-        MockStm roStm = { g_ms_ro_vtbl, 1, "hello", 5, 0, 0, 0, 0, 0, NULL, NULL };
+        MockStm roStm = { g_ms_ro_vtbl, 1, "hello", 5, 0, 0, 0, 0, 0, 0, NULL, NULL };
         HANDLE bh = NULL;
         /* SetTextBody = slot 44 */
         HRESULT hr_tb = VCALL(msg, 44, HRESULT (WINAPI *)(void *, DWORD, DWORD, HANDLE, void *, HANDLE *), 0, 4, NULL, &roStm, &bh);
@@ -720,7 +753,7 @@ static void test_inetcomm_and_sti(void)
     void *body = NULL;
     if (CoCreateInstance(&kCLSID_IMimeBody_L, NULL, CLSCTX_INPROC_SERVER, &kIID_IMimeBody_L, &body) == S_OK && body) {
         CHECK(VCALL(body, 30, HRESULT (WINAPI *)(void *, LPSTR *), (LPSTR *)ro) == E_POINTER, "H13Z-5 MimeBody::GetDisplayName ro");
-        MockStm okStm = { g_ms_vtbl, 1, "abc", 3, 0, 0, 0, 0, 0, NULL, NULL };
+        MockStm okStm = { g_ms_vtbl, 1, "abc", 3, 0, 0, 0, 0, 0, 0, NULL, NULL };
         /* SetData = slot 37 */
         HRESULT hr_sd = VCALL(body, 37, HRESULT (WINAPI *)(void *, DWORD, LPCSTR, LPCSTR, REFIID, void *),
                               4, "text", "plain", &kIID_Bogus_L, &okStm);
@@ -731,7 +764,7 @@ static void test_inetcomm_and_sti(void)
         CHECK(hr_sp == E_INVALIDARG, "H13Z-37 MimeBody::SetProp bad VT_LPSTR hr=%#lx", (unsigned long)hr_sp);
 
         /* H13Z-34: MimeBody::Load error propagation */
-        MockStm failStm = { g_ms_vtbl, 1, "Subject: hi\r\n\r\n", 15, 0, 1, 0, 0, 0, NULL, NULL };
+        MockStm failStm = { g_ms_vtbl, 1, "Subject: hi\r\n\r\n", 15, 0, 1, 0, 0, 0, 0, NULL, NULL };
         /* Load = slot 5 */
         HRESULT hr_ld = VCALL(body, 5, HRESULT (WINAPI *)(void *, void *), &failStm);
         CHECK(hr_ld == E_FAIL, "H13Z-34 MimeBody::Load propagates E_FAIL hr=%#lx", (unsigned long)hr_ld);
@@ -757,6 +790,23 @@ static void test_inetcomm_and_sti(void)
               "H13Z-33 MimeBody::GetData SEH unwind no ComBox leak: caught=%d refs=%ld (want %ld)",
               caught, (long)failStm.refs, (long)refs_before);
 
+        /* H13Z-33 R1 #3: MimeBody::GetData heap ComBox — no extra AddRef on convert path & no ComBox leak on AddRef SEH unwind */
+        failStm.throw_on_read = 0;
+        failStm.pos = 0;
+        failStm.throw_on_addref = 1;
+        void *b64Stm = NULL;
+        HRESULT hr_b64 = VCALL(body, 36, HRESULT (WINAPI *)(void *, DWORD, void **), 1, &b64Stm);
+        CHECK(hr_b64 == S_OK && b64Stm != NULL, "R1#3 MimeBody::GetData(IET_BASE64) skips extra guest AddRef hr=%#lx", (unsigned long)hr_b64);
+        if (b64Stm) IUnknown_Release((IUnknown *)b64Stm);
+        LONG refs_before_ar = failStm.refs;
+        sn.asked = 0; sn.code = 0;
+        struct seh_call_obj sco_ar = { body, NULL, NULL, 9 };
+        caught = seh_call(seh_invoke_cb, &sco_ar, &sn);
+        CHECK(caught && failStm.refs == refs_before_ar,
+              "R1#3 MimeBody::GetData(IET_CURRENT) AddRef SEH unwind no ComBox leak: caught=%d refs=%ld (want %ld)",
+              caught, (long)failStm.refs, (long)refs_before_ar);
+        failStm.throw_on_addref = 0;
+
         /* H13Z-33: SEH unwind in MimeBody::CopyTo must release temporary stm */
         failStm.throw_on_read = 0;
         void *dps_vt[40];
@@ -780,7 +830,7 @@ static void test_inetcomm_and_sti(void)
     /* 1. MimeSubStreamImpl::Read */
     void *body_sp = NULL;
     if (CoCreateInstance(&kCLSID_IMimeBody_L, NULL, CLSCTX_INPROC_SERVER, &kIID_IMimeBody_L, &body_sp) == S_OK && body_sp) {
-        MockStm subBase = { g_ms_vtbl, 1, "abcdef", 6, 0, 0, 0, 0, 0, NULL, NULL };
+        MockStm subBase = { g_ms_vtbl, 1, "abcdef", 6, 0, 0, 0, 0, 0, 0, NULL, NULL };
         VCALL(body_sp, 37, HRESULT (WINAPI *)(void *, DWORD, LPCSTR, LPCSTR, REFIID, void *),
               4, "text", "plain", &kIID_IStream_L, &subBase);
         IUnknown *subStm = NULL;
@@ -794,7 +844,7 @@ static void test_inetcomm_and_sti(void)
     }
     /* 2. MimeBodyImpl::Load & MoveProps */
     if (CoCreateInstance(&kCLSID_IMimeBody_L, NULL, CLSCTX_INPROC_SERVER, &kIID_IMimeBody_L, &body_sp) == S_OK && body_sp) {
-        MockStm dropLoad = { g_ms_vtbl, 1, "From: a\r\n\r\n", 11, 0, 0, 0, 0, 0, (IUnknown *)body_sp, NULL };
+        MockStm dropLoad = { g_ms_vtbl, 1, "From: a\r\n\r\n", 11, 0, 0, 0, 0, 0, 0, (IUnknown *)body_sp, NULL };
         HRESULT hr = VCALL(body_sp, 5, HRESULT (WINAPI *)(void *, void *), &dropLoad);
         CHECK(hr == S_OK && dropLoad.release_on_read == NULL, "H13Z-4 MimeBody::Load self-pin");
     }
@@ -813,14 +863,14 @@ static void test_inetcomm_and_sti(void)
     /* 3. MimeMessageImpl::Load & Save */
     void *msg_sp = NULL;
     if (pCreateMsg && pCreateMsg(NULL, &msg_sp) == S_OK && msg_sp) {
-        MockStm dropLoad = { g_ms_vtbl, 1, "Subject: x\r\n\r\nbody", 18, 0, 0, 0, 0, 0, (IUnknown *)msg_sp, NULL };
+        MockStm dropLoad = { g_ms_vtbl, 1, "Subject: x\r\n\r\nbody", 18, 0, 0, 0, 0, 0, 0, (IUnknown *)msg_sp, NULL };
         HRESULT hr = VCALL(msg_sp, 5, HRESULT (WINAPI *)(void *, void *), &dropLoad);
         CHECK(hr == S_OK && dropLoad.release_on_read == NULL, "H13Z-4 MimeMessage::Load self-pin");
     }
     if (pCreateMsg && pCreateMsg(NULL, &msg_sp) == S_OK && msg_sp) {
-        MockStm ldStm = { g_ms_vtbl, 1, "Subject: x\r\n\r\nbody", 18, 0, 0, 0, 0, 0, NULL, NULL };
+        MockStm ldStm = { g_ms_vtbl, 1, "Subject: x\r\n\r\nbody", 18, 0, 0, 0, 0, 0, 0, NULL, NULL };
         VCALL(msg_sp, 5, HRESULT (WINAPI *)(void *, void *), &ldStm);
-        MockStm dropSave = { g_ms_vtbl, 1, "", 0, 0, 0, 0, 0, 0, NULL, (IUnknown *)msg_sp };
+        MockStm dropSave = { g_ms_vtbl, 1, "", 0, 0, 0, 0, 0, 0, 0, NULL, (IUnknown *)msg_sp };
         HRESULT hr = VCALL(msg_sp, 6, HRESULT (WINAPI *)(void *, void *, BOOL), &dropSave, TRUE);
         CHECK(hr == S_OK && dropSave.release_on_write == NULL, "H13Z-4 MimeMessage::Save self-pin");
     }
@@ -863,6 +913,40 @@ static void test_inetcomm_and_sti(void)
         CHECK(p1.refs == 1 && p2.refs == 1, "H13Z-7 parts release drops p1/p2 back to 1");
     }
 
+    /* R1 #1: Self-pin across multi-item guest AddRef() loops in EnumParts / Next / Clone */
+    if (pCreateParts && pCreateParts(&parts) == S_OK && parts) {
+        TrackUnk a = { g_tu_vtbl, 0, 0, NULL }, b = { g_tu_vtbl, 0, 0, NULL };
+        VCALL(parts, 4, HRESULT (WINAPI *)(void *, void *), &a);
+        VCALL(parts, 4, HRESULT (WINAPI *)(void *, void *), &b);
+        /* EnumParts: a->AddRef drops caller's last ref to parts; parts must stay alive until b->AddRef completes */
+        a.release_target_on_addref = (IUnknown *)parts;
+        void *en = NULL;
+        HRESULT hr_ep = VCALL(parts, 7, HRESULT (WINAPI *)(void *, void **), &en);
+        CHECK(hr_ep == S_OK && en != NULL && a.refs == 1 && b.refs == 1,
+              "R1#1 EnumParts self-pin keeps B alive: hr=%#lx refs=%ld/%ld", (unsigned long)hr_ep, (long)a.refs, (long)b.refs);
+        if (en) {
+            /* Clone: a->AddRef drops caller's last ref to en */
+            a.release_target_on_addref = (IUnknown *)en;
+            void *en2 = NULL;
+            HRESULT hr_cl = VCALL(en, 6, HRESULT (WINAPI *)(void *, void **), &en2);
+            CHECK(hr_cl == S_OK && en2 != NULL && a.refs == 1 && b.refs == 1,
+                  "R1#1 Enum::Clone self-pin keeps B alive: hr=%#lx refs=%ld/%ld", (unsigned long)hr_cl, (long)a.refs, (long)b.refs);
+            if (en2) {
+                /* Next(2): a->AddRef drops caller's last ref to en2 */
+                a.release_target_on_addref = (IUnknown *)en2;
+                IUnknown *got[2] = { NULL, NULL }; ULONG fetched = 0;
+                HRESULT hr_nx = VCALL(en2, 3, HRESULT (WINAPI *)(void *, ULONG, IUnknown **, ULONG *), 2, got, &fetched);
+                CHECK(hr_nx == S_OK && fetched == 2 && got[0] == (IUnknown *)&a && got[1] == (IUnknown *)&b &&
+                      a.refs == 1 && b.refs == 1,
+                      "R1#1 Enum::Next self-pin keeps B alive: hr=%#lx n=%lu refs=%ld/%ld",
+                      (unsigned long)hr_nx, (unsigned long)fetched, (long)a.refs, (long)b.refs);
+                if (got[0]) IUnknown_Release(got[0]);
+                if (got[1]) IUnknown_Release(got[1]);
+            }
+        }
+        CHECK(a.refs == 0 && b.refs == 0, "R1#1 EnumParts/Clone/Next zero leaks (refs=%ld/%ld)", (long)a.refs, (long)b.refs);
+    }
+
     /* 5. RangeList::AddRangeList/DeleteRangeList self-pin + H13Z-33 7-byte leak + H13Z-7 sparse mock */
     fn_get1 pCreateRL = (fn_get1)(void *)GetProcAddress(hic, "MimeOleCreateRangeList");
     if (!pCreateRL) pCreateRL = (fn_get1)(void *)GetProcAddress(hic, "CreateRangeList");
@@ -903,7 +987,7 @@ static void test_inetcomm_and_sti(void)
     fn_get1 pCreateHT = (fn_get1)(void *)GetProcAddress(hic, "MimeOleCreateHeaderTable");
     void *ht = NULL;
     if (pCreateHT && pCreateHT(&ht) == S_OK && ht) {
-        MockStm dropHT = { g_ms_vtbl, 1, "A: 1\r\n\r\n", 8, 0, 0, 0, 0, 0, (IUnknown *)ht, NULL };
+        MockStm dropHT = { g_ms_vtbl, 1, "A: 1\r\n\r\n", 8, 0, 0, 0, 0, 0, 0, (IUnknown *)ht, NULL };
         CHECK(VCALL(ht, 5, HRESULT (WINAPI *)(void *, void *), &dropHT) == S_OK && dropHT.release_on_read == NULL,
               "H13Z-4 MimeHeaderTable::Load self-pin");
     }
@@ -912,12 +996,12 @@ static void test_inetcomm_and_sti(void)
         HANDLE row = NULL;
         VCALL(ht, 11, HRESULT (WINAPI *)(void *, LPCSTR, DWORD, LPCSTR, ULONG, HANDLE *), "X-T", 0, "1", 1, &row);
         CHECK(VCALL(ht, 4, HRESULT (WINAPI *)(void *)) == S_OK, "MimeHeaderTable IsDirty == S_OK");
-        MockStm failW = { g_ms_vtbl, 1, "", 0, 0, 0, 1, 0, 0, NULL, NULL };
+        MockStm failW = { g_ms_vtbl, 1, "", 0, 0, 0, 1, 0, 0, 0, NULL, NULL };
         HRESULT hr_sw = VCALL(ht, 6, HRESULT (WINAPI *)(void *, void *, BOOL), &failW, TRUE);
         HRESULT hr_d  = VCALL(ht, 4, HRESULT (WINAPI *)(void *));
         CHECK(hr_sw == E_FAIL && hr_d == S_OK, "H13Z-34 MimeHeaderTable::Save preserves dirty_ on Write failure (hr=%#lx dirty=%#lx)",
               (unsigned long)hr_sw, (unsigned long)hr_d);
-        MockStm failR = { g_ms_vtbl, 1, "A: 1\r\n\r\n", 8, 0, 1, 0, 0, 0, NULL, NULL };
+        MockStm failR = { g_ms_vtbl, 1, "A: 1\r\n\r\n", 8, 0, 1, 0, 0, 0, 0, NULL, NULL };
         CHECK(VCALL(ht, 5, HRESULT (WINAPI *)(void *, void *), &failR) == E_FAIL, "H13Z-34 MimeHeaderTable::Load propagates E_FAIL");
         IUnknown_Release((IUnknown *)ht);
     }
@@ -926,8 +1010,8 @@ static void test_inetcomm_and_sti(void)
     typedef HRESULT (WINAPI *conv_t)(UINT, void *, void *);
     conv_t pConv = (conv_t)(void *)GetProcAddress(hic, "MimeOleConvertEnrichedToHTML");
     if (pConv) {
-        MockStm failIn = { g_ms_vtbl, 1, "hello world", 11, 0, 1, 0, 0, 0, NULL, NULL };
-        MockStm okOut  = { g_ms_vtbl, 1, "", 0, 0, 0, 0, 0, 0, NULL, NULL };
+        MockStm failIn = { g_ms_vtbl, 1, "hello world", 11, 0, 1, 0, 0, 0, 0, NULL, NULL };
+        MockStm okOut  = { g_ms_vtbl, 1, "", 0, 0, 0, 0, 0, 0, 0, NULL, NULL };
         CHECK(pConv(65001, &failIn, &okOut) == E_FAIL, "H13Z-34 MimeOleConvertEnrichedToHTML propagates E_FAIL");
     }
 
@@ -976,6 +1060,33 @@ static void test_inetcomm_and_sti(void)
         int caught = seh_call(seh_invoke_cb, &sco, &sn);
         CHECK(caught && g_throw_oa.refs == 1, "H13Z-33 wminet ReadDWORD SEH unwind releases oa (caught=%d refs=%ld)",
               caught, (long)g_throw_oa.refs);
+
+        /* R1 #2: NX Release slot in wminet_acquire_obj_access & w4_hold_com + dirty *ppv on FAILED(QI) */
+        for (int i = 0; i < 37; i++) g_nx_rel_vtbl[i] = (void *)ms_stub;
+        g_nx_rel_vtbl[0] = (void *)tu_qi; g_nx_rel_vtbl[1] = (void *)tu_addref;
+        g_nx_rel_vtbl[2] = (void *)g_nx_data; /* readable NX Release slot! */
+        void *qi_nx_vt[37] = { (void *)qi_ret_nx_rel, (void *)tu_addref, (void *)tu_release, NULL };
+        struct { void **vt; } qiNxObj = { qi_nx_vt };
+        CHECK(pRdw(0, &qiNxObj, 1, &dw_out) == E_INVALIDARG, "R1#2 wminet ReadDWORD rejects NX Release on qi_out without jump");
+
+        g_bogus_qi_out.vtbl = g_tu_vtbl; g_bogus_qi_out.refs = 5;
+        g_bogus_qi_out.throw_on_addref = 0; g_bogus_qi_out.release_target_on_addref = NULL;
+        void *qi_fail_vt[37] = { (void *)qi_fail_dirty_ppv, (void *)tu_addref, (void *)tu_release, NULL };
+        struct { void **vt; } qiFailObj = { qi_fail_vt };
+        CHECK(pRdw(0, &qiFailObj, 1, &dw_out) == E_INVALIDARG && g_bogus_qi_out.refs == 5,
+              "R1#2 wminet ReadDWORD does not Release dirty *ppv on FAILED(QI) (refs=%ld)", (long)g_bogus_qi_out.refs);
+
+        if (pSh) {
+            void *msg_nx_vt[20];
+            for (int i = 0; i < 20; i++) msg_nx_vt[i] = (void *)ms_stub;
+            msg_nx_vt[0] = (void *)tu_qi; msg_nx_vt[1] = (void *)tu_addref; msg_nx_vt[2] = (void *)tu_release;
+            msg_nx_vt[16] = (void *)msg_bind_nx_rel;
+            struct { void **vt; } msgNx = { msg_nx_vt };
+            void *shStm = NULL;
+            HRESULT hr_nx = pSh(&msgNx, (HANDLE)(uintptr_t)1, NULL, NULL, &shStm);
+            CHECK(SUCCEEDED(hr_nx) && shStm != NULL, "R1#2 w4_hold_com skips NX Release slot without jump");
+            if (shStm) IUnknown_Release((IUnknown *)shStm);
+        }
     }
 
     /* MimeOleStripHeaders SEH unwind releases body + HrAttachDataFromBodyPart / HrSaveAttachToFile ACP & long disp */
@@ -1000,7 +1111,7 @@ static void test_inetcomm_and_sti(void)
     }
 
     if (pDfs) {
-        MockStm throwStm = { g_ms_vtbl, 1, "x", 1, 0, 0, 0, 1, 0, NULL, NULL };
+        MockStm throwStm = { g_ms_vtbl, 1, "x", 1, 0, 0, 0, 0, 1, 0, NULL, NULL };
         struct seh_node sn = {0, 0};
         struct seh_call_obj sco = { (void *)pDfs, &throwStm, NULL, 7 };
         int caught = seh_call(seh_invoke_cb, &sco, &sn);
@@ -1026,7 +1137,7 @@ static void test_inetcomm_and_sti(void)
 
     if (pAttBp && pAttFr && pSavAtt) {
         /* H13Z-34: HrSaveAttachToFile propagates stm->Read E_FAIL */
-        MockStm failStm = { g_ms_vtbl, 1, "12345678", 8, 0, 1, 0, 0, 0, NULL, NULL };
+        MockStm failStm = { g_ms_vtbl, 1, "12345678", 8, 0, 1, 0, 0, 0, 0, NULL, NULL };
         MockBody2 mbFail = { mb2_vt, 1, 0, 0, 1, &failStm };
         g_mb2_ptr = &mbFail;
         LPWSTR outp = NULL;
@@ -1036,7 +1147,7 @@ static void test_inetcomm_and_sti(void)
               (unsigned long)hr_sf, (long)mbFail.refs, (long)failStm.refs);
 
         /* H13Z-63: ACP "caf\xE9.txt" -> U+00E9 (not U+FFFD) */
-        MockStm okStm = { g_ms_vtbl, 1, "DATA", 4, 0, 0, 0, 0, 0, NULL, NULL };
+        MockStm okStm = { g_ms_vtbl, 1, "DATA", 4, 0, 0, 0, 0, 0, 0, NULL, NULL };
         MockBody2 mbAcp = { mb2_vt, 1, 0, 0, 1, &okStm };
         g_mb2_ptr = &mbAcp;
         LPWSTR acpPath = NULL;

@@ -2233,26 +2233,20 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI GetData(DWORD ietEncoding, IStream_sat **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
-        tt::ComBox<IStream_sat> src_hold;
+        tt::CallRefs refs;
+        auto *src_box = new (std::nothrow) tt::ComBox<IStream_sat>();
+        if (!src_box) return E_OUTOFMEMORY;
+        refs.hold(src_box, [](void *p) { delete static_cast<tt::ComBox<IStream_sat> *>(p); });
         std::vector<uint8_t> raw;
         DWORD cur_enc = 4;
         bool hd = false;
         pthread_mutex_lock(&mu_);
-        src_hold = src_stream_;
+        *src_box = src_stream_;
         raw = data_;
         cur_enc = encoding_;
         hd = has_data_;
         pthread_mutex_unlock(&mu_);
-        IStream_sat *src = nullptr;
-        tt::CallRefs refs;
-        if (src_hold) {
-            src = src_hold.get();
-            if (tt::com_addref_safe(src))
-                refs.hold(src, [](void *p) { tt::com_release_safe(static_cast<IStream_sat *>(p)); });
-            else
-                src = nullptr;
-            src_hold.reset();
-        }
+        IStream_sat *src = src_box->get();
         if (!hd && !src) return MIME_E_NO_DATA_;
         if (src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) {
             STATSTG_SAT st{};
@@ -2879,6 +2873,7 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         while (batch.size() < cParts && idx_ < items_.size()) batch.push_back(items_[idx_++]);
         pthread_mutex_unlock(&mu_);
         tt::CallRefs refs;
+        AddRef(); refs.hold(this);
         std::vector<tt::IUnknown *> out;
         out.reserve(batch.size());
         for (size_t i = 0; i < batch.size(); i++) {
@@ -2914,6 +2909,7 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         snap = items_; cur = idx_;
         pthread_mutex_unlock(&mu_);
         tt::CallRefs refs;
+        AddRef(); refs.hold(this);
         for (auto *p : snap) {
             if (p) {
                 if (!tt::com_addref_safe(p)) return E_FAIL;
@@ -2971,6 +2967,8 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         if (!parts_.empty()) { first = parts_[0]; }
         pthread_mutex_unlock(&mu_);
         if (!first) return MIME_E_NO_DATA_;
+        tt::CallRefs refs;
+        AddRef(); refs.hold(this);
         if (!tt::com_addref_safe(first)) return E_FAIL;
         *ppMessage = first;
         return S_OK;
@@ -3009,6 +3007,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         snap = parts_;
         pthread_mutex_unlock(&mu_);
         tt::CallRefs refs;
+        AddRef(); refs.hold(this);
         for (auto *p : snap) {
             if (p) {
                 if (!tt::com_addref_safe(p)) return E_FAIL;

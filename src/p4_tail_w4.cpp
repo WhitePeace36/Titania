@@ -83,7 +83,9 @@ static inline bool w4_com_slots_ok(const void *obj, std::initializer_list<size_t
 template <typename T>
 static inline void w4_hold_com(tt::CallRefs &refs, T *p)
 {
-    if (p) refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<T *>(x)); });
+    if (p) refs.hold(p, [](void *x) {
+        if (w4_com_slots_ok(x, {2})) tt::com_release_safe(static_cast<T *>(x));
+    });
 }
 
 template <typename Fn>
@@ -271,7 +273,8 @@ static bool wminet_acquire_obj_access(tt::IUnknown *ptr, size_t slot, IWbemObjec
         *release_out = true;
         return true;
     }
-    if (qi_out) tt::com_release_safe(static_cast<tt::IUnknown *>(qi_out));
+    if (SUCCEEDED(qhr) && qi_out && w4_com_slots_ok(qi_out, {2}))
+        tt::com_release_safe(static_cast<tt::IUnknown *>(qi_out));
     if (w4_com_slots_ok(ptr, {slot})) {
         *out = static_cast<IWbemObjectAccess_w4 *>(ptr);
         return true;
@@ -5954,7 +5957,7 @@ static WINAPI HRESULT tt_HrAttachDataFromBodyPart(IMimeMessageTree_w4 *pMsg, HAN
     tt::CallRefs refs;
     refs.hold(ad, [](void *p) {
         auto *a = static_cast<AttachData_ *>(p);
-        tt::com_release_safe(a->stream);
+        if (a->stream && w4_com_slots_ok(a->stream, {2})) tt::com_release_safe(a->stream);
         delete a;
     });
     IMimeBody_w4 *body = nullptr;
@@ -6022,7 +6025,7 @@ static WINAPI HRESULT tt_HrFreeAttachData(void *pAttach)
         tt::ScopedLock lk(g_ic_mu);
         if (!g_attach_data.erase(ad)) return E_INVALIDARG;
     }
-    tt::com_release_safe(ad->stream);
+    if (ad->stream && w4_com_slots_ok(ad->stream, {2})) tt::com_release_safe(ad->stream);
     delete ad;
     return S_OK;
 }
