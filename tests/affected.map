@@ -13381,3 +13381,7 @@ src/process.cpp                      ^test_h13_w3d_ntdll_k32_1440\b
 src/debugapi.cpp                     ^test_h13_w3d_ntdll_k32_1440\b
 src/kernel32_ext.cpp                 ^test_h13_w3d_ntdll_k32_1440\b
 tests/test_h13_w3d_ntdll_k32_1440.c  ^test_h13_w3d_ntdll_k32_1440\b
+src/dshow_source.cpp                 ^test_h13_w4a_dshow_cut_1440\b
+src/dshow_render.cpp                 ^test_h13_w4a_dshow_cut_1440\b
+src/avicap32.cpp                     ^test_h13_w4a_dshow_cut_1440\b
+tests/test_h13_w4a_dshow_cut_1440.c  ^test_h13_w4a_dshow_cut_1440\b

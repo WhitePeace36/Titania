@@ -19,6 +19,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/dib.h"
 #include "util/file_url.h"
 #include "util/locked_copy.h"
@@ -661,8 +662,9 @@ public:
     const OutFormat *of_ = nullptr; LONG ow_ = 0, oh_ = 0, ostride_ = 0, osize_ = 0; bool bottom_up_ = false;
     LONG off_x_ = 0, off_y_ = 0, dst_w_ = 0, dst_h_ = 0;
     SwsContext *sws_ = nullptr; int sws_w_ = 0, sws_h_ = 0, sws_f_ = -1;
-    SwrContext *swr_ = nullptr; AVSampleFormat ofmt_ = AV_SAMPLE_FMT_S16; int orate_ = 0, och_ = 0, oblock_ = 0;
-    std::vector<uint8_t> audio_tmp_;
+    SwrContext *swr_ = nullptr; int swr_rate_ = 0, swr_fmt_ = -1, swr_ch_ = 0, swr_order_ = 0; uint64_t swr_mask_ = 0;
+    AVSampleFormat ofmt_ = AV_SAMPLE_FMT_S16; int orate_ = 0, och_ = 0, oblock_ = 0;
+    uint8_t *audio_tmp_ = nullptr; size_t audio_tmp_cap_ = 0;
     LONGLONG next_audio_ = -1;
     SplitOut(Splitter *s, int index, AVStream *st, const WCHAR *name);
     ~SplitOut() { reset(); }
@@ -673,6 +675,8 @@ public:
         if (frame_) av.av_frame_free(&frame_);
         if (sws_) { av.sws_freeContext(sws_); sws_ = nullptr; }
         if (swr_) av.swr_free(&swr_);
+        swr_rate_ = 0; swr_fmt_ = -1; swr_ch_ = 0; swr_order_ = 0; swr_mask_ = 0;
+        free(audio_tmp_); audio_tmp_ = nullptr; audio_tmp_cap_ = 0;
         for (auto *p : q_) av.av_packet_free(&p);
         q_.clear();
         st_ = nullptr;   /* the format context goes: a pin the application still holds offers nothing */
@@ -735,14 +739,19 @@ public:
     void close()
     {
         tt_av_close(&fmt_, &io_);
-        if (reader_) { reader_->Release(); reader_ = nullptr; }
+        if (IAsyncReader_ *r = reader_) {
+            reader_ = nullptr;
+            if (tt_probe_com_slots(r, {})) { tt::AppCall app; r->Release(); }
+        }
     }
     static int io_read(void *opaque, uint8_t *buf, int n)
     {
         Splitter *s = (Splitter *)opaque;
+        if (!s->reader_ || !tt_probe_com_slots(s->reader_, { 7 })) return AVERROR(EIO);
         if (s->io_pos_ >= s->io_len_) return AVERROR_EOF;
         LONG len = (LONG)(s->io_len_ - s->io_pos_ < n ? s->io_len_ - s->io_pos_ : n);
-        HRESULT hr = s->reader_->SyncRead(s->io_pos_, len, buf);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = s->reader_->SyncRead(s->io_pos_, len, buf); }
         if (hr < 0) return AVERROR(EIO);
         if (hr != S_OK) return AVERROR_EOF;   /* short: the file shrank, the buffer holds no valid count */
         s->io_pos_ += len;
@@ -761,10 +770,14 @@ public:
     }
     HRESULT open(IAsyncReader_ *r)
     {
+        if (!r || !tt_probe_com_slots(r, { 7, 8 })) return VFW_E_TYPE_NOT_ACCEPTED;
         if (!tt_av_load()) return VFW_E_TYPE_NOT_ACCEPTED;
-        LONGLONG avail;
-        if (r->Length(&io_len_, &avail) < 0) return VFW_E_TYPE_NOT_ACCEPTED;
-        reader_ = r; r->AddRef();
+        LONGLONG avail = 0;
+        HRESULT lhr = E_FAIL;
+        { tt::AppCall app; lhr = r->Length(&io_len_, &avail); }
+        if (lhr < 0 || io_len_ < 0) return VFW_E_TYPE_NOT_ACCEPTED;
+        reader_ = r;
+        { tt::AppCall app; r->AddRef(); }
         io_pos_ = 0;
         fmt_ = av.avformat_alloc_context();
         unsigned char *buf = fmt_ ? (unsigned char *)av.av_malloc(65536) : nullptr;
@@ -809,7 +822,19 @@ public:
     {
         for (auto *o : outs_) {
             IPin_ *peer = nullptr;
-            if (o->ConnectedTo(&peer) >= 0 && peer) { peer->Disconnect(); o->Disconnect(); peer->Release(); }
+            if (o->ConnectedTo(&peer) >= 0 && peer) {
+                bool ok = tt_probe_com_slots(peer, { 5 });
+                o->Disconnect();
+                if (ok) {
+                    tt::CallRefs refs;
+                    refs.hold(peer);
+                    tt::AppCall app;
+                    peer->Disconnect();
+                } else if (tt_probe_com_slots(peer, {})) {
+                    tt::AppCall app;
+                    peer->Release();
+                }
+            }
             o->reset();
             dead_.push_back(o);   /* the application may still hold the pin */
         }
@@ -832,15 +857,24 @@ public:
         std::vector<SplitOut *> act = s->streams_;
         for (;;) {
             pthread_mutex_lock(&s->q_lock_);
+            bool any_open = false;
             for (;;) {
                 if (s->quit_) break;
                 size_t total = 0;
                 bool starving = false;
-                for (auto *o : act) { total += o->q_.size(); if (o->q_.empty() && !o->eof_) starving = true; }
+                any_open = false;
+                for (auto *o : act) {
+                    total += o->q_.size();
+                    if (!o->eof_) {
+                        any_open = true;
+                        if (o->q_.empty()) starving = true;
+                    }
+                }
+                if (!any_open) break;
                 if ((!starving && total >= 64) || total >= 4096) pthread_cond_wait(&s->q_cond_, &s->q_lock_);
                 else break;
             }
-            if (s->quit_) { pthread_mutex_unlock(&s->q_lock_); break; }
+            if (s->quit_ || !any_open) { pthread_mutex_unlock(&s->q_lock_); break; }
             pthread_mutex_unlock(&s->q_lock_);
             AVPacket *pkt = av.av_packet_alloc();
             int r = pkt ? av.av_read_frame(s->fmt_, pkt) : AVERROR(ENOMEM);   /* out of memory ends the stream */
@@ -1334,6 +1368,7 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
         s_->notify(EC_ERRORABORT, VFW_E_BUFFER_OVERFLOW, 0);
         return 2;
     }
+    if (!tt_mem_writable(p, (size_t)need)) { smp->Release(); return 1; }
     uint8_t *planes[4] = {}; int lines[4] = {};
     if (of_->rgb || of_->bpp == 16) {
         size_t xoff = (size_t)off_x_ * (size_t)(of_->bpp / 8);
@@ -1365,19 +1400,37 @@ int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
 }
 int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
 {
+    if (f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0 || f->format < 0) return 0;
+    uint64_t mask = f->ch_layout.order == AV_CHANNEL_ORDER_NATIVE ? f->ch_layout.u.mask : 0;
+    if (swr_ && (swr_rate_ != f->sample_rate || swr_fmt_ != f->format ||
+                 swr_ch_ != f->ch_layout.nb_channels || swr_order_ != (int)f->ch_layout.order ||
+                 swr_mask_ != mask)) {
+        av.swr_free(&swr_);
+    }
     if (!swr_) {
         AVChannelLayout out;
         av.av_channel_layout_default(&out, och_);
         int r = av.swr_alloc_set_opts2(&swr_, &out, ofmt_, orate_, &f->ch_layout, (AVSampleFormat)f->format, f->sample_rate, 0, nullptr);
         av.av_channel_layout_uninit(&out);
         if (r < 0 || av.swr_init(swr_) < 0) { if (swr_) av.swr_free(&swr_); s_->notify(EC_ERRORABORT, E_FAIL, 0); return 2; }   /* as for the scaler */
+        swr_rate_ = f->sample_rate;
+        swr_fmt_ = f->format;
+        swr_ch_ = f->ch_layout.nb_channels;
+        swr_order_ = (int)f->ch_layout.order;
+        swr_mask_ = mask;
     }
     int out_n = av.swr_get_out_samples(swr_, f->nb_samples);
     if (out_n < 0 || out_n > INT_MAX - 32 || oblock_ <= 0 || orate_ <= 0) return 0;
     int max = out_n + 32;
     if ((size_t)max > SIZE_MAX / (size_t)oblock_) return 0;
-    audio_tmp_.resize((size_t)max * (size_t)oblock_);
-    uint8_t *o = audio_tmp_.data();
+    size_t need = (size_t)max * (size_t)oblock_;
+    if (need > audio_tmp_cap_) {
+        uint8_t *nb = (uint8_t *)realloc(audio_tmp_, need);
+        if (!nb) { s_->notify(EC_ERRORABORT, E_OUTOFMEMORY, 0); return 2; }
+        audio_tmp_ = nb;
+        audio_tmp_cap_ = need;
+    }
+    uint8_t *o = audio_tmp_;
     int got = av.swr_convert(swr_, &o, max, (const uint8_t **)f->extended_data, f->nb_samples);
     if (got <= 0) return 0;
     if (next_audio_ < 0 || t >= 0) next_audio_ = t >= 0 ? t : next_audio_;
@@ -1385,8 +1438,8 @@ int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
     while (off < bytes) {
         IMediaSample_ *smp = nullptr;
         if (get_buffer(&smp) < 0 || !smp) return 1;
-        BYTE *p;
-        smp->GetPointer(&p);
+        BYTE *p = nullptr;
+        if (smp->GetPointer(&p) < 0 || !p) { smp->Release(); return 1; }
         LONG sz = smp->GetSize();
         size_t n = sz > 0 ? (size_t)sz : 0;
         n -= n % (size_t)oblock_;
@@ -1396,7 +1449,8 @@ int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
             return 2;
         }
         if (n > bytes - off) n = bytes - off;
-        if (n) memcpy(p, audio_tmp_.data() + off, n);
+        if (!tt_mem_writable(p, n)) { smp->Release(); return 1; }
+        memcpy(p, audio_tmp_ + off, n);
         smp->SetActualDataLength((LONG)n);
         LONGLONG ts = next_audio_, dur = (LONGLONG)((double)(n / oblock_) * 1e7 / orate_);
         REFERENCE_TIME st = (REFERENCE_TIME)((ts - s_->start_) / s_->rate_), en = (REFERENCE_TIME)((ts + dur - s_->start_) / s_->rate_);
@@ -1435,10 +1489,19 @@ void SplitOut::thread(void *p)
 {
     SplitOut *o = (SplitOut *)p;
     Splitter *s = o->s_;
-    if (!o->dec_ && !o->raw_) { o->deliver_eos(); return; }   /* no decoder: nothing to stream */
+    auto finish_q = [&]() {
+        std::deque<AVPacket *> drop;
+        pthread_mutex_lock(&s->q_lock_);
+        o->eof_ = true;
+        drop.swap(o->q_);
+        pthread_cond_broadcast(&s->q_cond_);
+        pthread_mutex_unlock(&s->q_lock_);
+        for (auto *pkt : drop) av.av_packet_free(&pkt);
+    };
+    if (!o->dec_ && !o->raw_) { finish_q(); o->deliver_eos(); return; }   /* no decoder: nothing to stream */
     if (!o->frame_) o->frame_ = av.av_frame_alloc();
     AVFrame *f = o->frame_;
-    if (!f) { s->notify(EC_ERRORABORT, E_OUTOFMEMORY, 0); o->deliver_eos(); return; }
+    if (!f) { finish_q(); s->notify(EC_ERRORABORT, E_OUTOFMEMORY, 0); o->deliver_eos(); return; }
     av.av_frame_unref(f);
     bool eos = false;
     for (;;) {
@@ -1466,16 +1529,24 @@ void SplitOut::thread(void *p)
         if (res == 2 || drain) { eos = true; break; }
     }
     av.av_frame_unref(f);
+    finish_q();
     if (eos) o->deliver_eos();
 }
 
 HRESULT SplitIn::on_connect(IPin_ *peer)
 {
+    if (!peer || !tt_probe_com_slots(peer, {})) return E_POINTER;
     IAsyncReader_ *r = nullptr;
-    if (peer->QueryInterface(IID_IAsyncReader, (void **)&r) < 0 || !r) return E_NOINTERFACE;
-    HRESULT hr = ((Splitter *)filter_)->open(r);
-    r->Release();
-    return hr;
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = peer->QueryInterface(IID_IAsyncReader, (void **)&r); }
+    if (qhr < 0 || !r) return E_NOINTERFACE;
+    if (!tt_probe_com_slots(r, { 7, 8 })) {
+        if (tt_probe_com_slots(r, {})) { tt::AppCall app; r->Release(); }
+        return VFW_E_TYPE_NOT_ACCEPTED;
+    }
+    tt::CallRefs refs;
+    refs.hold(r);
+    return ((Splitter *)filter_)->open(r);
 }
 void SplitIn::on_disconnect() { ((Splitter *)filter_)->remove_outputs(); }
 

@@ -9,6 +9,8 @@
  * Win32 capture window class supporting WM_CAP_* control messages.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
+#include "util/unwind_lock.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -439,12 +441,20 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp >= MAX_VFW_DRIVERS) return FALSE;
         UINT idx = (UINT)wp;
         V4lDriverInfo info;
-        if (!query_v4l_driver(idx, info)) return FALSE;
-        int fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-        if (fd < 0) return FALSE;
-        struct stat sb {};
-        if (fstat(fd, &sb) < 0 || !S_ISCHR(sb.st_mode)) {
-            close(fd);
+        int fd = -1;
+        if (query_v4l_driver(idx, info)) {
+            fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+            if (fd < 0) return FALSE;
+            struct stat sb {};
+            if (fstat(fd, &sb) < 0 || !S_ISCHR(sb.st_mode)) {
+                close(fd);
+                return FALSE;
+            }
+        } else if (idx == 0 && getenv("TITANIA_TEST_HOOKS") && !strcmp(getenv("TITANIA_TEST_HOOKS"), "1") &&
+                   getenv("TITANIA_TEST_AVICAP_MOCK")) {
+            info.name = "TestCapture";
+            info.version = "1.0";
+        } else {
             return FALSE;
         }
 
@@ -452,7 +462,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CapWindowState *st = get_or_create_state_locked(hwnd);
         if (!st) {
             pthread_mutex_unlock(&g_cap_lock);
-            close(fd);
+            if (fd >= 0) close(fd);
             return FALSE;
         }
         disconnect_driver_locked(st);
@@ -740,14 +750,21 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         pthread_mutex_unlock(&g_cap_lock);
         if (!connected) return FALSE;
         if (frame_cb) {
+            if (!tt_code_callable((const void *)frame_cb)) return FALSE;
             DWORD buf_sz = std::min(img_size ? img_size : 320u * 240u * 3u, 16u * 1024u * 1024u);
-            std::vector<BYTE> frame(buf_sz, 0);
+            BYTE *frame = (BYTE *)calloc(1, buf_sz);
+            if (!frame) return FALSE;
             VIDEOHDR_ hdr {};
-            hdr.lpData = frame.data();
+            hdr.lpData = frame;
             hdr.dwBufferLength = buf_sz;
             hdr.dwBytesUsed = buf_sz;
             hdr.dwFlags = 1; /* VHDR_DONE */
-            frame_cb(hwnd, &hdr);
+            {
+                tt_unwind_entry u(frame, free);
+                tt::AppCall app;
+                frame_cb(hwnd, &hdr);
+            }
+            free(frame);
         }
         return TRUE;
     }
