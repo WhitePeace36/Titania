@@ -2979,7 +2979,7 @@ static WINAPI NTSTATUS tt_NtGetCachedSigningLevel(HANDLE file, ULONG *flags, BYT
     if (thumbprint_size) {
         ULONG tsz = 0;
         if (!tt_probe_read_val(thumbprint_size, &tsz, &st) || !probe_wr(thumbprint_size, sizeof tsz, &st)) return st;
-        if (tsz && !probe_wr(thumbprint, tsz, &st)) return st;
+        if (thumbprint && tsz && !probe_wr(thumbprint, tsz, &st)) return st;
     } else if (thumbprint) return ST_INVALID_PARAMETER;
     if (thumbprint_alg && !probe_wr(thumbprint_alg, sizeof *thumbprint_alg, &st)) return st;
     if ((st = signing_file(file, SIGNING_FILE_RIGHTS))) return st;

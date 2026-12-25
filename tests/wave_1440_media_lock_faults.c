@@ -2158,7 +2158,7 @@ static void part_sink_last_release(void)
 }
 
 /* the same for a presentation clock with the program's time source */
-typedef struct { IMFPresentationTimeSource t; volatile LONG refs; } TimeSource;
+typedef struct { IMFPresentationTimeSource t; volatile LONG refs; volatile LONG polls; HANDLE polled; } TimeSource;
 static HRESULT WINAPI ts_qi(IMFPresentationTimeSource *t, REFIID iid, void **out)
 {
     if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_IMFClock) && !IsEqualGUID(iid, &IID_IMFPresentationTimeSource)) { *out = NULL; return E_NOINTERFACE; }
@@ -2169,7 +2169,15 @@ static HRESULT WINAPI ts_qi(IMFPresentationTimeSource *t, REFIID iid, void **out
 static ULONG WINAPI ts_addref(IMFPresentationTimeSource *t) { return InterlockedIncrement(&((TimeSource *)t)->refs); }
 static ULONG WINAPI ts_release(IMFPresentationTimeSource *t) { return InterlockedDecrement(&((TimeSource *)t)->refs); }
 static HRESULT WINAPI ts_caps(IMFPresentationTimeSource *t, DWORD *c) { (void)t; *c = MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ; return S_OK; }
-static HRESULT WINAPI ts_time(IMFPresentationTimeSource *t, DWORD r, LONGLONG *c, MFTIME *sys) { (void)t; (void)r; *c = *sys = 0; return S_OK; }
+static HRESULT WINAPI ts_time(IMFPresentationTimeSource *t, DWORD r, LONGLONG *c, MFTIME *sys)
+{
+    TimeSource *s = (TimeSource *)t;
+    (void)r;
+    InterlockedIncrement(&s->polls);
+    if (s->polled) SetEvent(s->polled);
+    *c = *sys = 0;
+    return S_OK;
+}
 static HRESULT WINAPI ts_key(IMFPresentationTimeSource *t, DWORD *k) { (void)t; *k = 0; return S_OK; }
 static HRESULT WINAPI ts_state(IMFPresentationTimeSource *t, DWORD r, MFCLOCK_STATE *s) { (void)t; (void)r; *s = MFCLOCK_STATE_RUNNING; return S_OK; }
 static HRESULT WINAPI ts_props(IMFPresentationTimeSource *t, MFCLOCK_PROPERTIES *p) { (void)t; memset(p, 0, sizeof *p); p->qwClockFrequency = 10000000; return S_OK; }
@@ -2177,17 +2185,28 @@ static HRESULT WINAPI ts_under(IMFPresentationTimeSource *t, IMFClock **c) { (vo
 static IMFPresentationTimeSourceVtbl g_ts_vtbl = { ts_qi, ts_addref, ts_release, ts_caps, ts_time, ts_key, ts_state, ts_props, ts_under };
 static void part_clock_last_release(void)
 {
-    static TimeSource src = { { &g_ts_vtbl }, 0 };
+    static TimeSource src = { { &g_ts_vtbl }, 0, 0, NULL };
+    static Callback tcb = { { &g_cb_vtbl }, 0, 0, NULL, NULL, FALSE };
     int late = 0;
+    src.polls = 0;
+    src.polled = CreateEventW(NULL, TRUE, FALSE, NULL);
     for (int i = 0; i < 3000; i++) {
         IMFPresentationClock *c = NULL;
+        IMFTimer *tmr = NULL;
         MFCreatePresentationClock(&c);
         HRESULT hr = c ? IMFPresentationClock_SetTimeSource(c, &src.t) : E_FAIL;
         if (hr == S_OK) hr = IMFPresentationClock_Start(c, 0);
+        if (hr == S_OK) hr = IMFPresentationClock_QueryInterface(c, &IID_IMFTimer, (void **)&tmr);
+        if (hr == S_OK) hr = IMFTimer_SetTimer(tmr, 0, 100000000LL, &tcb.cb, NULL, NULL);
+        if (tmr) IMFTimer_Release(tmr);
         if (hr != S_OK) CHECK(FALSE, "clock: %#lx", hr);
+        if (i == 0 && src.polled) CHECK(WaitForSingleObject(src.polled, 1000) == WAIT_OBJECT_0, "poll_proc did not poll time source");
+        else if ((i & 63) == 0) SwitchToThread();
         if (c) IMFPresentationClock_Release(c);
         if (src.refs) { late++; Sleep(1); }
     }
+    if (src.polled) { CloseHandle(src.polled); src.polled = NULL; }
+    CHECK(src.polls > 0, "poll_proc never polled time source");
     CHECK(!late, "%d of 3000 clocks lived on after their last Release", late);
 }
 

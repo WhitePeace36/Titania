@@ -13700,3 +13700,7 @@ src/user32_msg.cpp                   ^test_bodycam_gdi_present_1440\b
 src/user32_geom.cpp                  ^test_bodycam_gdi_present_1440\b
 src/user32_internal.h                ^test_bodycam_gdi_present_1440\b
 tests/test_bodycam_gdi_present_1440.c ^test_bodycam_gdi_present_1440\b
+# test_h13_sib_pack4_1440: H13T-19-NTDLL, BODYCAM-EAC-P2
+src/ntdll_syscalls_ext.cpp           ^(test_h13_sib_pack4_1440|test_h13_sib_pack4_1440_eac)\b
+src/kernel32_vm.cpp                  ^(test_h13_sib_pack4_1440|test_h13_sib_pack4_1440_eac)\b
+tests/test_h13_sib_pack4_1440.c      ^(test_h13_sib_pack4_1440|test_h13_sib_pack4_1440_eac)\b

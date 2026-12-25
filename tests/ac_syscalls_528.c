@@ -632,7 +632,8 @@ static void test_signing(void)
     CHECKX(gcl(f, &flags, &level, thumb, NULL, NULL), ST_INVALID_PARAMETER);
     ULONG zsz = 0;
     CHECKX(gcl(f, &flags, &level, NULL, &zsz, NULL), ST_NOT_FOUND);
-    CHECKX(gcl(f, &flags, &level, NULL, &tsz, NULL), ST_AV);
+    CHECKX(gcl(f, &flags, &level, NULL, &tsz, NULL), ST_NOT_FOUND);
+    CHECKX(gcl(f, &flags, &level, (BYTE *)(ULONG_PTR)0x1234, &tsz, NULL), ST_AV);
     arm_guard(guard_page);
     CHECKX(gcl(f, &flags, &level, guard_page, &tsz, NULL), ST_GUARD);
     CHECKX(gcl(GetCurrentProcess(), &flags, &level, NULL, NULL, NULL), ST_OBJECT_TYPE_MISMATCH);

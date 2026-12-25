@@ -757,9 +757,9 @@ static WINAPI __attribute__((noinline, cold)) bool region_pool_grow_locked(void)
     void *p = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
     /* Name the anon VMA on Linux 5.17+ so it never merges with unnamed thread stacks or glibc arenas. Not on the original
-     * thread of a game an EOS bootstrapper started: it counts that thread's prctls (anticheat.cpp) */
-    extern bool tt_anticheat_eos_game(void);
-    if (!tt_anticheat_eos_game() || gettid() != getpid())
+     * thread of a game an EOS bootstrapper started: it counts that thread's prctls (anticheat.cpp). Check EAC_LAUNCHERDIR
+     * directly because tt_address_space_init() runs before tt_anticheat_name_prepare() sets eos_on. */
+    if (gettid() != getpid() || !getenv("EAC_LAUNCHERDIR"))
         prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, (unsigned long)p, slab_bytes, (unsigned long)"titania-vmpool");
     tt_vm_hide_range(p, slab_bytes);
     region_node *arr = (region_node *)p;
