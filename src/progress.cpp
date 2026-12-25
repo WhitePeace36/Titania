@@ -75,8 +75,9 @@ void paint(HWND h, progress *p, HDC dc)
         }
         return;
     }
-    if (p->hi == p->lo) return;
-    int filled = muldiv(p->pos - p->lo, len, p->hi - p->lo);
+    int64_t span = (int64_t)p->hi - p->lo;
+    if (span <= 0) return;
+    int filled = (int)(((int64_t)p->pos - p->lo) * len / span);
     if (smooth) { bar_part(0, filled); return; }
     for (int s = 0; s < filled; s += unit) bar_part(s, s + blk);
 }
@@ -145,16 +146,24 @@ LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0400 + 3: {   /* PBM_DELTAPOS */
         int old = p->pos;
-        if (wp) { p->pos += (int)wp; clamp(p); changed(h, p, old); }
+        if (wp) {
+            int64_t next = (int64_t)p->pos + (int)wp;
+            if (next < p->lo) next = p->lo;
+            if (next > p->hi) next = p->hi;
+            p->pos = (int)next;
+            changed(h, p, old);
+        }
         return (UINT)old;
     }
     case 0x0400 + 4: { int old = p->step; p->step = (int)wp; return old; }   /* PBM_SETSTEP */
     case 0x0400 + 5: {   /* PBM_STEPIT: past the end it wraps around */
         int old = p->pos;
-        if (p->lo != p->hi) {
-            p->pos += p->step;
-            if (p->pos > p->hi) p->pos = (p->pos - p->lo) % (p->hi - p->lo) + p->lo;
-            if (p->pos < p->lo) p->pos = (p->pos - p->lo) % (p->hi - p->lo) + p->hi;
+        int64_t span = (int64_t)p->hi - p->lo;
+        if (span > 0) {
+            int64_t next = (int64_t)p->pos + p->step;
+            if (next > p->hi) next = (next - p->lo) % span + p->lo;
+            else if (next < p->lo) next = (next - p->lo) % span + p->hi;
+            p->pos = (int)next;
             changed(h, p, old);
         }
         return (UINT)old;

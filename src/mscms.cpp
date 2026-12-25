@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "util/endian.h"
 #include "util/file_save.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "com.h"
 #include <sys/stat.h>
@@ -1485,18 +1486,34 @@ static WINAPI BOOL tt_GetColorProfileFromHandle(HANDLE h, BYTE *buf, DWORD *size
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    DWORD cap = 0;
+    if (!tt_peek_u32(size, &cap)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock plk(p->mu);
-    DWORD n = (DWORD)p->data.size();
-    if (!buf || *size < n) {
-        *size = n;
+    DWORD n = 0;
+    BYTE *snap = nullptr;
+    {
+        tt::ScopedLock plk(p->mu);
+        n = (DWORD)p->data.size();
+        if (buf && cap >= n && n > 0) {
+            snap = (BYTE *)malloc(n);
+            if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            memcpy(snap, p->data.data(), n);
+        }
+    }
+    if (!buf || cap < n) {
+        free(snap);
+        if (!tt_poke(size, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memcpy(buf, p->data.data(), n);
-    *size = n;
+    if (n && (!tt_mem_writable(buf, n) || !tt_poke_copy(buf, snap, n))) {
+        free(snap);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    free(snap);
+    if (!tt_poke(size, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 
@@ -1508,8 +1525,15 @@ static WINAPI BOOL tt_IsColorProfileValid(HANDLE h, BOOL *valid)
     }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock plk(p->mu);
-    *valid = (p->data.size() >= 132 && memcmp(p->data.data() + 36, "acsp", 4) == 0) ? TRUE : FALSE;
+    BOOL ok = FALSE;
+    {
+        tt::ScopedLock plk(p->mu);
+        ok = (p->data.size() >= 132 && memcmp(p->data.data() + 36, "acsp", 4) == 0) ? TRUE : FALSE;
+    }
+    if (!tt_poke((uint32_t *)valid, (uint32_t)ok)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1521,9 +1545,18 @@ static WINAPI BOOL tt_GetColorProfileHeader(HANDLE h, PROFILEHEADER_ *hdr)
     }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock plk(p->mu);
-    if (!parse_icc_header(p->data, *hdr)) {
+    PROFILEHEADER_ local{};
+    bool parsed = false;
+    {
+        tt::ScopedLock plk(p->mu);
+        parsed = parse_icc_header(p->data, local);
+    }
+    if (!parsed) {
         tt_set_last_error(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    if (!tt_poke_copy(hdr, &local, sizeof local)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     return TRUE;
@@ -1535,6 +1568,11 @@ static WINAPI BOOL tt_SetColorProfileHeader(HANDLE h, const PROFILEHEADER_ *hdr)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    PROFILEHEADER_ local{};
+    if (!tt_peek_copy(&local, hdr, sizeof local)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!(p->access & PROFILE_READWRITE_)) {
@@ -1542,7 +1580,7 @@ static WINAPI BOOL tt_SetColorProfileHeader(HANDLE h, const PROFILEHEADER_ *hdr)
         return FALSE;
     }
     tt::ScopedLock plk(p->mu);
-    write_icc_header(p->data, *hdr);
+    write_icc_header(p->data, local);
     p->dirty = true;
     return TRUE;
 }
@@ -1555,13 +1593,22 @@ static WINAPI BOOL tt_GetCountColorProfileElements(HANDLE h, DWORD *count)
     }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock plk(p->mu);
-    std::vector<IccTagEntry> tags;
-    if (!parse_icc_tags(p->data, tags)) {
+    DWORD cnt = 0;
+    bool parsed = false;
+    {
+        tt::ScopedLock plk(p->mu);
+        std::vector<IccTagEntry> tags;
+        parsed = parse_icc_tags(p->data, tags);
+        if (parsed) cnt = (DWORD)tags.size();
+    }
+    if (!parsed) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return FALSE;
     }
-    *count = (DWORD)tags.size();
+    if (!tt_poke(count, cnt)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1573,13 +1620,24 @@ static WINAPI BOOL tt_GetColorProfileElementTag(HANDLE h, DWORD index, DWORD *ta
     }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock plk(p->mu);
-    std::vector<IccTagEntry> tags;
-    if (!parse_icc_tags(p->data, tags) || index > tags.size()) {
+    DWORD sig = 0;
+    bool found = false;
+    {
+        tt::ScopedLock plk(p->mu);
+        std::vector<IccTagEntry> tags;
+        if (parse_icc_tags(p->data, tags) && index <= tags.size()) {
+            sig = tags[index - 1].sig; /* 1-based index on Windows */
+            found = true;
+        }
+    }
+    if (!found) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *tag = tags[index - 1].sig; /* 1-based index on Windows */
+    if (!tt_poke(tag, sig)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1591,9 +1649,16 @@ static WINAPI BOOL tt_IsColorProfileTagPresent(HANDLE h, DWORD tag, BOOL *presen
     }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock plk(p->mu);
-    IccTagEntry e;
-    *present = find_icc_tag(p->data, tag, e) ? TRUE : FALSE;
+    BOOL found = FALSE;
+    {
+        tt::ScopedLock plk(p->mu);
+        IccTagEntry e;
+        found = find_icc_tag(p->data, tag, e) ? TRUE : FALSE;
+    }
+    if (!tt_poke((uint32_t *)present, (uint32_t)found)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1666,18 +1731,26 @@ static WINAPI BOOL tt_SetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    DWORD n = *size;
-    if (n && !tt_mem_readable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD n = 0;
+    if (!tt_peek_u32(size, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint64_t end = (uint64_t)offset + (uint64_t)n;
+    if (end > 16ull * 1024 * 1024) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    BYTE *in_buf = nullptr;
+    if (n) {
+        if (!tt_mem_readable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        in_buf = (BYTE *)malloc(n);
+        if (!in_buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tt_peek_copy(in_buf, buf, n)) { free(in_buf); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
+    struct FreeIn { void *p; ~FreeIn() { free(p); } } in_guard{ in_buf };
     tt::ScopedLock plk(p->mu);
     IccTagEntry e;
     std::vector<BYTE> bytes;
     if (find_icc_tag(p->data, tag, e)) {
         bytes.assign(p->data.data() + e.offset, p->data.data() + e.offset + e.size);
-    }
-    uint64_t end = (uint64_t)offset + (uint64_t)n;
-    if (end > 16ull * 1024 * 1024) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
     }
     if (offset > bytes.size()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1686,7 +1759,7 @@ static WINAPI BOOL tt_SetColorProfileElement(HANDLE h, DWORD tag, DWORD offset, 
     if (end > bytes.size()) {
         bytes.resize((size_t)end);
     }
-    if (n) memcpy(bytes.data() + offset, buf, n);
+    if (n) memcpy(bytes.data() + offset, in_buf, n);
     if (!rebuild_icc_with_tag(p->data, tag, &bytes)) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return FALSE;
@@ -2862,19 +2935,29 @@ static WINAPI BOOL tt_GetNamedProfileInfo(HANDLE h, NAMED_PROFILE_INFO_ *info)
     }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock plk(p->mu);
-    IccTagEntry e;
-    if (!find_icc_tag(p->data, TAG_ncl2, e) || e.size < 84) {
+    NAMED_PROFILE_INFO_ local{};
+    bool ok = false;
+    {
+        tt::ScopedLock plk(p->mu);
+        IccTagEntry e;
+        if (find_icc_tag(p->data, TAG_ncl2, e) && e.size >= 84) {
+            const BYTE *q = p->data.data() + e.offset;
+            local.dwFlags               = read_be32(q + 8);
+            local.dwCount               = read_be32(q + 12);
+            local.dwCountDevCoordinates = read_be32(q + 16);
+            memcpy(local.szPrefix, q + 20, 32); local.szPrefix[31] = 0;
+            memcpy(local.szSuffix, q + 52, 32); local.szSuffix[31] = 0;
+            ok = true;
+        }
+    }
+    if (!ok) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return FALSE;
     }
-    const BYTE *q = p->data.data() + e.offset;
-    memset(info, 0, sizeof(*info));
-    info->dwFlags               = read_be32(q + 8);
-    info->dwCount               = read_be32(q + 12);
-    info->dwCountDevCoordinates = read_be32(q + 16);
-    memcpy(info->szPrefix, q + 20, 32); info->szPrefix[31] = 0;
-    memcpy(info->szSuffix, q + 52, 32); info->szSuffix[31] = 0;
+    if (!tt_poke_copy(info, &local, sizeof local)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2885,33 +2968,68 @@ static WINAPI BOOL tt_ConvertColorNameToIndex(HANDLE h, COLOR_NAME_32_ *names, D
     if (!h || !names || !indices) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (count && ((uint64_t)count > (uint64_t)SIZE_MAX / 32 ||
-                  (uint64_t)count > (uint64_t)SIZE_MAX / sizeof(DWORD) ||
-                  !tt_mem_readable(names, (size_t)count * 32) ||
-                  !tt_mem_writable(indices, (size_t)count * sizeof(DWORD)))) {
+    size_t names_bytes = 0, idx_bytes = 0;
+    if (count) {
+        if (!tt::checked_mul((size_t)count, 32u, &names_bytes) ||
+            !tt::checked_mul((size_t)count, sizeof(DWORD), &idx_bytes) ||
+            !tt_mem_readable(names, names_bytes) ||
+            !tt_mem_writable(indices, idx_bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (count > (1u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    COLOR_NAME_32_ *in_names = nullptr;
+    DWORD *out_idx = nullptr;
+    if (count) {
+        in_names = (COLOR_NAME_32_ *)malloc(names_bytes);
+        out_idx = (DWORD *)malloc(idx_bytes);
+        if (!in_names || !out_idx) {
+            free(in_names); free(out_idx);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_peek_copy(in_names, names, names_bytes)) {
+            free(in_names); free(out_idx);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    DWORD err = 0;
+    {
+        tt::ScopedLock plk(p->mu);
+        IccTagEntry e;
+        if (!find_icc_tag(p->data, TAG_ncl2, e) || e.size < 84) {
+            err = ERROR_INVALID_DATA;
+        } else {
+            const BYTE *q = p->data.data() + e.offset;
+            DWORD nent = read_be32(q + 12);
+            DWORD ndev = read_be32(q + 16);
+            uint64_t rec_sz = 38ull + (uint64_t)ndev * 2ull;
+            uint64_t max_ents = (uint64_t)(e.size - 84) / rec_sz;
+            DWORD lim = (DWORD)std::min<uint64_t>(nent, max_ents);
+            for (DWORD i = 0; i < count; i++) {
+                bool found = false;
+                for (DWORD j = 0; j < lim; j++) {
+                    const char *rn = (const char *)(q + 84 + (size_t)((uint64_t)j * rec_sz));
+                    if (!strncmp(rn, in_names[i], 32)) { out_idx[i] = j; found = true; break; }
+                }
+                if (!found) { err = ERROR_INVALID_PARAMETER; break; }
+            }
+        }
+    }
+    free(in_names);
+    if (err) {
+        free(out_idx);
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (count && !tt_poke_copy(indices, out_idx, idx_bytes)) {
+        free(out_idx);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock plk(p->mu);
-    IccTagEntry e;
-    if (!find_icc_tag(p->data, TAG_ncl2, e) || e.size < 84) {
-        tt_set_last_error(ERROR_INVALID_DATA);
-        return FALSE;
-    }
-    const BYTE *q = p->data.data() + e.offset;
-    DWORD nent = read_be32(q + 12);
-    DWORD ndev = read_be32(q + 16);
-    uint64_t rec_sz = 38ull + (uint64_t)ndev * 2ull;
-    uint64_t max_ents = (uint64_t)(e.size - 84) / rec_sz;
-    DWORD lim = (DWORD)std::min<uint64_t>(nent, max_ents);
-    for (DWORD i = 0; i < count; i++) {
-        bool found = false;
-        for (DWORD j = 0; j < lim; j++) {
-            const char *rn = (const char *)(q + 84 + (size_t)((uint64_t)j * rec_sz));
-            if (!strncmp(rn, names[i], 32)) { indices[i] = j; found = true; break; }
-        }
-        if (!found) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    }
+    free(out_idx);
     return TRUE;
 }
 
@@ -2920,32 +3038,67 @@ static WINAPI BOOL tt_ConvertIndexToColorName(HANDLE h, DWORD *indices, COLOR_NA
     if (!h || !indices || !names) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto p = get_profile(h);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (count && ((uint64_t)count > (uint64_t)SIZE_MAX / 32 ||
-                  (uint64_t)count > (uint64_t)SIZE_MAX / sizeof(DWORD) ||
-                  !tt_mem_readable(indices, (size_t)count * sizeof(DWORD)) ||
-                  !tt_mem_writable(names, (size_t)count * 32))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    tt::ScopedLock plk(p->mu);
-    IccTagEntry e;
-    if (!find_icc_tag(p->data, TAG_ncl2, e) || e.size < 84) {
-        tt_set_last_error(ERROR_INVALID_DATA);
-        return FALSE;
-    }
-    const BYTE *q = p->data.data() + e.offset;
-    DWORD nent = read_be32(q + 12);
-    DWORD ndev = read_be32(q + 16);
-    uint64_t rec_sz = 38ull + (uint64_t)ndev * 2ull;
-    uint64_t max_ents = (uint64_t)(e.size - 84) / rec_sz;
-    for (DWORD i = 0; i < count; i++) {
-        if (indices[i] >= nent || (uint64_t)indices[i] >= max_ents) {
+    size_t idx_bytes = 0, names_bytes = 0;
+    if (count) {
+        if (!tt::checked_mul((size_t)count, sizeof(DWORD), &idx_bytes) ||
+            !tt::checked_mul((size_t)count, 32u, &names_bytes) ||
+            !tt_mem_readable(indices, idx_bytes) ||
+            !tt_mem_writable(names, names_bytes)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        memcpy(names[i], q + 84 + (size_t)((uint64_t)indices[i] * rec_sz), 32);
-        names[i][31] = 0;
+        if (count > (1u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
+    DWORD *in_idx = nullptr;
+    COLOR_NAME_32_ *out_names = nullptr;
+    if (count) {
+        in_idx = (DWORD *)malloc(idx_bytes);
+        out_names = (COLOR_NAME_32_ *)malloc(names_bytes);
+        if (!in_idx || !out_names) {
+            free(in_idx); free(out_names);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        if (!tt_peek_copy(in_idx, indices, idx_bytes)) {
+            free(in_idx); free(out_names);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    DWORD err = 0;
+    {
+        tt::ScopedLock plk(p->mu);
+        IccTagEntry e;
+        if (!find_icc_tag(p->data, TAG_ncl2, e) || e.size < 84) {
+            err = ERROR_INVALID_DATA;
+        } else {
+            const BYTE *q = p->data.data() + e.offset;
+            DWORD nent = read_be32(q + 12);
+            DWORD ndev = read_be32(q + 16);
+            uint64_t rec_sz = 38ull + (uint64_t)ndev * 2ull;
+            uint64_t max_ents = (uint64_t)(e.size - 84) / rec_sz;
+            for (DWORD i = 0; i < count; i++) {
+                if (in_idx[i] >= nent || (uint64_t)in_idx[i] >= max_ents) {
+                    err = ERROR_INVALID_PARAMETER;
+                    break;
+                }
+                memcpy(out_names[i], q + 84 + (size_t)((uint64_t)in_idx[i] * rec_sz), 32);
+                out_names[i][31] = 0;
+            }
+        }
+    }
+    free(in_idx);
+    if (err) {
+        free(out_names);
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (count && !tt_poke_copy(names, out_names, names_bytes)) {
+        free(out_names);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    free(out_names);
     return TRUE;
 }
 

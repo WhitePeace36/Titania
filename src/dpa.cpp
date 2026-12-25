@@ -7,14 +7,16 @@
  * Memory comes from LocalAlloc, as comctl32's own heap functions do on Windows.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include "merge_sort.h"
 #include <algorithm>
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
-#include <vector>
 
 namespace {
 
@@ -173,8 +175,11 @@ static WINAPI BOOL tt_DPA_Sort(DPA *d, dpa_compare_t cmp, LPARAM lp)
 {
     if (!d || !cmp || d->count < 0) return FALSE;
     if (d->count <= 1) return TRUE;
-    if (!d->ptrs) return FALSE;
-    return tt::merge_sort(d->ptrs, (size_t)d->count, [&](void *a, void *b) { return cmp(a, b, lp) < 0; }) ? TRUE : FALSE;
+    if (!d->ptrs || d->count > (1 << 24)) return FALSE;
+    return tt::merge_sort(d->ptrs, (size_t)d->count, [&](void *a, void *b) {
+        tt::AppCall app;
+        return cmp(a, b, lp) < 0;
+    }) ? TRUE : FALSE;
 }
 static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp, LPARAM lp, UINT opts)
 {
@@ -182,9 +187,15 @@ static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp
     if (opts & 1 /* DPAS_SORTED */) {
         int l = 0, r = d->count - 1;
         while (r >= l) {
-            int x = l + (r - l) / 2, n = cmp(find, d->ptrs[x], lp);
+            int x = l + (r - l) / 2, n;
+            { tt::AppCall app; n = cmp(find, d->ptrs[x], lp); }
             if (n == 0) {
-                while (x > 0 && cmp(find, d->ptrs[x - 1], lp) == 0) x--;
+                while (x > 0) {
+                    int prev;
+                    { tt::AppCall app; prev = cmp(find, d->ptrs[x - 1], lp); }
+                    if (prev != 0) break;
+                    x--;
+                }
                 return x;
             }
             if (n < 0) r = x - 1; else l = x + 1;
@@ -193,13 +204,21 @@ static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp
         return -1;
     }
     if (start < -1) return -1;
-    for (int i = start < 0 ? 0 : start; i < d->count; i++) if (cmp(find, d->ptrs[i], lp) == 0) return i;
+    for (int i = start < 0 ? 0 : start; i < d->count; i++) {
+        int n;
+        { tt::AppCall app; n = cmp(find, d->ptrs[i], lp); }
+        if (n == 0) return i;
+    }
     return -1;
 }
 static WINAPI void tt_DPA_EnumCallback(DPA *d, enum_t f, void *data)
 {
     if (!d || !f || d->count <= 0 || !d->ptrs) return;
-    for (int i = 0; i < d->count; i++) if (!f(d->ptrs[i], data)) return;
+    for (int i = 0; i < d->count; i++) {
+        int cont;
+        { tt::AppCall app; cont = f(d->ptrs[i], data); }
+        if (!cont) return;
+    }
 }
 static WINAPI void tt_DPA_DestroyCallback(DPA *d, enum_t f, void *data) { tt_DPA_EnumCallback(d, f, data); tt_DPA_Destroy(d); }
 static WINAPI ULONGLONG tt_DPA_GetSize(DPA *d) { return d ? sizeof *d + (ULONGLONG)d->max * sizeof(void *) : 0; }
@@ -211,19 +230,32 @@ static WINAPI BOOL tt_DPA_Merge(DPA *d1, DPA *d2, DWORD flags, dpa_compare_t cmp
     enum { DPAMM_MERGE = 1, DPAMM_DELETE = 2, DPAMM_INSERT = 3 };
     if (!d1 || !d2 || !cmp || !merge || d1->count < 0 || d2->count < 0 ||
         (d1->count > 0 && !d1->ptrs) || (d2->count > 0 && !d2->ptrs)) return FALSE;
-    if (!(flags & DPAM_SORTED)) { tt_DPA_Sort(d1, cmp, lp); tt_DPA_Sort(d2, cmp, lp); }
+    if (!(flags & DPAM_SORTED)) {
+        if (!tt_DPA_Sort(d1, cmp, lp) || !tt_DPA_Sort(d2, cmp, lp)) return FALSE;
+    }
     int i = d1->count - 1, j = d2->count - 1;
     while (i >= 0 || j >= 0) {   /* from the ends, so insertions do not move what is still to come */
-        int n = i < 0 ? -1 : j < 0 ? 1 : cmp(d1->ptrs[i], d2->ptrs[j], lp);
+        int n;
+        if (i < 0) n = -1;
+        else if (j < 0) n = 1;
+        else { tt::AppCall app; n = cmp(d1->ptrs[i], d2->ptrs[j], lp); }
         if (n == 0) {
-            void *m = merge(DPAMM_MERGE, d1->ptrs[i], d2->ptrs[j], lp);
+            void *m;
+            { tt::AppCall app; m = merge(DPAMM_MERGE, d1->ptrs[i], d2->ptrs[j], lp); }
             if (m) d1->ptrs[i] = m;
             i--; j--;
         } else if (n > 0) {   /* only in 1 */
-            if (flags & DPAM_INTERSECT) { void *p = tt_DPA_DeletePtr(d1, i); merge(DPAMM_DELETE, p, nullptr, lp); }
+            if (flags & DPAM_INTERSECT) {
+                void *p = tt_DPA_DeletePtr(d1, i);
+                { tt::AppCall app; merge(DPAMM_DELETE, p, nullptr, lp); }
+            }
             i--;
         } else {              /* only in 2 */
-            if (flags & DPAM_UNION) { void *p = merge(DPAMM_INSERT, d2->ptrs[j], nullptr, lp); if (p) tt_DPA_InsertPtr(d1, i + 1, p); }
+            if (flags & DPAM_UNION) {
+                void *p;
+                { tt::AppCall app; p = merge(DPAMM_INSERT, d2->ptrs[j], nullptr, lp); }
+                if (p) tt_DPA_InsertPtr(d1, i + 1, p);
+            }
             j--;
         }
     }
@@ -284,6 +316,7 @@ static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pst
         return E_OUTOFMEMORY;
     }
 
+    tt::UnwindUndo dpa_undo(d, [](void *p) { tt_DPA_Destroy((DPA *)p); });
     int count = d->count;
     void **ptrs = d->ptrs;
     HRESULT res = S_OK;
@@ -301,6 +334,7 @@ static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pst
             break;
         }
     }
+    dpa_undo.end();
     *phdpa = d;
     return res;
 }
@@ -313,18 +347,23 @@ static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream,
     memcpy(&dsnap, d, sizeof dsnap);
     int cnt = dsnap.count;
     void **ptrs = dsnap.ptrs;
-    if (cnt < 0 || (cnt > 0 && (!ptrs || (size_t)cnt > SIZE_MAX / sizeof(void *) ||
-        !tt_mem_readable(ptrs, (size_t)cnt * sizeof(void *)))))
+    size_t bytes = 0;
+    if (cnt < 0 || (cnt > 0 && (!ptrs || !tt::checked_mul((size_t)cnt, sizeof(void *), &bytes) ||
+        !tt_mem_readable(ptrs, bytes))))
         return E_INVALIDARG;
+    if (cnt > (1 << 24)) return E_OUTOFMEMORY;
     dpa_IStreamVtbl vtbl{};
     if (!snapshot_dpa_stream_vtbl(pstream, &vtbl)) return E_INVALIDARG;
     dpa_IStream *stm = (dpa_IStream *)pstream;
 
-    std::vector<void *> items;
+    void **items = nullptr;
     if (cnt > 0) {
-        items.resize((size_t)cnt);
-        memcpy(items.data(), ptrs, (size_t)cnt * sizeof(void *));
+        items = (void **)malloc(bytes);
+        if (!items) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(items, ptrs, bytes)) { free(items); return E_INVALIDARG; }
     }
+    struct FreeGuard { void *p; ~FreeGuard() { free(p); } } items_guard{ items };
+    tt::UnwindUndo items_undo(items, free, true);
 
     uint64_t start_pos = 0;
     HRESULT shr;
@@ -438,8 +477,12 @@ static WINAPI BOOL tt_DSA_DeleteItem(DSA *d, int i)
 static WINAPI BOOL tt_DSA_DeleteAllItems(DSA *d) { if (!d) return FALSE; d->count = 0; return TRUE; }
 static WINAPI void tt_DSA_EnumCallback(DSA *d, enum_t f, void *data)
 {
-    if (!d || !f) return;
-    for (int i = 0; i < d->count; i++) if (!f((BYTE *)d->data + (size_t)i * d->item_size, data)) return;
+    if (!d || !f || d->count <= 0 || !d->data) return;
+    for (int i = 0; i < d->count; i++) {
+        int cont;
+        { tt::AppCall app; cont = f((BYTE *)d->data + (size_t)i * d->item_size, data); }
+        if (!cont) return;
+    }
 }
 static WINAPI void tt_DSA_DestroyCallback(DSA *d, enum_t f, void *data) { tt_DSA_EnumCallback(d, f, data); tt_DSA_Destroy(d); }
 static WINAPI DSA *tt_DSA_Clone(DSA *d)
@@ -459,7 +502,8 @@ static WINAPI BOOL tt_Str_SetPtrW(WCHAR **dst, const WCHAR *src)
     if (!dst) return FALSE;
     WCHAR *n = nullptr;
     if (src) {
-        size_t len = 0; while (src[len]) len++;
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(src, 0x1000000, &len)) return FALSE;
         size_t chars = 0, bytes = 0;
         if (!tt::checked_add(len, (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(WCHAR), &bytes)) return FALSE;
         n = (WCHAR *)mem_alloc(bytes);

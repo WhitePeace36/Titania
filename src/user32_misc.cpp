@@ -7,6 +7,7 @@
 #include "util/sa_copy.h"
 #include "util/fd_io.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/host_clock.h"
@@ -14,7 +15,9 @@
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
 #include "util/rwlock.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
+#include <memory>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -962,14 +965,15 @@ static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, 
 static WINAPI BOOL tt_SetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len)
 {
     ensure_user_objects_init();
+    DWORD f[3] = {};
+    bool have_flags = false;
+    if (index == 1 /* UOI_FLAGS */ && buf && len >= 12)
+        have_flags = tt_peek_copy(f, buf, sizeof f);
     tt::ScopedWrLock l(user_objects_lock);
     user_handle *uh = user_handle_locked(h);
     if (!uh) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (index == 1 /* UOI_FLAGS */ && buf && len >= 12 && tt_mem_readable(buf, 12)) {
-        DWORD f[3];
-        memcpy(f, buf, 12);
+    if (have_flags)
         uh->flags = (uint8_t)((uh->flags & ~1u) | (f[0] ? 1u : 0u));
-    }
     return TRUE;
 }
 /* Direct sync.cpp / ntdll.cpp bridges for 0x4E00..0x4E3F user object handles (zero name round-trips). */
@@ -1936,6 +1940,13 @@ static WINAPI HANDLE tt_RemovePropA(HWND h, LPCSTR n)
     return prop_remove_w(h, w.ptr, true);
 }
 struct prop_snap { uintptr_t atom; std::u16string name; HANDLE data; };
+struct prop_snap_list { std::vector<prop_snap> items; char *cur_a = nullptr; };
+static void undo_prop_snap(void *p)
+{
+    auto *s = (prop_snap_list *)p;
+    free(s->cur_a);
+    delete s;
+}
 static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
 {
     tt_window *w = tt_window_get(h);
@@ -1951,6 +1962,16 @@ static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
     }
     return true;
 }
+static prop_snap_list *props_snapshot_alloc(HWND h)
+{
+    auto *snap = new (std::nothrow) prop_snap_list();
+    if (!snap) return nullptr;
+    if (!props_snapshot(h, snap->items) || snap->items.empty()) {
+        delete snap;
+        return nullptr;
+    }
+    return snap;
+}
 typedef BOOL (WINAPI *PROPENUMPROCW_)(HWND, LPCWSTR, HANDLE);
 typedef BOOL (WINAPI *PROPENUMPROCA_)(HWND, LPCSTR, HANDLE);
 typedef BOOL (WINAPI *PROPENUMPROCEXW_)(HWND, LPWSTR, HANDLE, ULONG_PTR);
@@ -1958,12 +1979,14 @@ typedef BOOL (WINAPI *PROPENUMPROCEXA_)(HWND, LPSTR, HANDLE, ULONG_PTR);
 static WINAPI int tt_EnumPropsExW(HWND h, PROPENUMPROCEXW_ cb, LPARAM lp)
 {
     if (!cb) return -1;
-    std::vector<prop_snap> snap;
-    if (!props_snapshot(h, snap) || snap.empty()) return -1;
+    prop_snap_list *snap = props_snapshot_alloc(h);
+    if (!snap) return -1;
+    std::unique_ptr<prop_snap_list> guard(snap);
+    tt::UnwindUndo undo(snap, undo_prop_snap, true);
     int ret = -1;
-    for (const auto &s : snap) {
+    for (const auto &s : snap->items) {
         LPWSTR key = s.atom ? (LPWSTR)s.atom : (LPWSTR)s.name.c_str();
-        ret = cb(h, key, s.data, (ULONG_PTR)lp);
+        { tt::AppCall app; ret = cb(h, key, s.data, (ULONG_PTR)lp); }
         if (!ret) break;
     }
     return ret;
@@ -1971,15 +1994,19 @@ static WINAPI int tt_EnumPropsExW(HWND h, PROPENUMPROCEXW_ cb, LPARAM lp)
 static WINAPI int tt_EnumPropsExA(HWND h, PROPENUMPROCEXA_ cb, LPARAM lp)
 {
     if (!cb) return -1;
-    std::vector<prop_snap> snap;
-    if (!props_snapshot(h, snap) || snap.empty()) return -1;
+    prop_snap_list *snap = props_snapshot_alloc(h);
+    if (!snap) return -1;
+    std::unique_ptr<prop_snap_list> guard(snap);
+    tt::UnwindUndo undo(snap, undo_prop_snap, true);
     int ret = -1;
-    for (const auto &s : snap) {
-        char *a = s.atom ? nullptr : tt_w2acp((const WCHAR *)s.name.c_str(), -1);
-        if (!s.atom && !a) continue;
-        LPSTR key = s.atom ? (LPSTR)s.atom : a;
-        ret = cb(h, key, s.data, (ULONG_PTR)lp);
-        free(a);
+    for (const auto &s : snap->items) {
+        if (!s.atom) {
+            snap->cur_a = tt_w2acp((const WCHAR *)s.name.c_str(), -1);
+            if (!snap->cur_a) continue;
+        }
+        LPSTR key = s.atom ? (LPSTR)s.atom : snap->cur_a;
+        { tt::AppCall app; ret = cb(h, key, s.data, (ULONG_PTR)lp); }
+        char *a = snap->cur_a; snap->cur_a = nullptr; free(a);
         if (!ret) break;
     }
     return ret;
@@ -1987,12 +2014,14 @@ static WINAPI int tt_EnumPropsExA(HWND h, PROPENUMPROCEXA_ cb, LPARAM lp)
 static WINAPI int tt_EnumPropsW(HWND h, PROPENUMPROCW_ cb)
 {
     if (!cb) return -1;
-    std::vector<prop_snap> snap;
-    if (!props_snapshot(h, snap) || snap.empty()) return -1;
+    prop_snap_list *snap = props_snapshot_alloc(h);
+    if (!snap) return -1;
+    std::unique_ptr<prop_snap_list> guard(snap);
+    tt::UnwindUndo undo(snap, undo_prop_snap, true);
     int ret = -1;
-    for (const auto &s : snap) {
+    for (const auto &s : snap->items) {
         LPCWSTR key = s.atom ? (LPCWSTR)s.atom : (LPCWSTR)s.name.c_str();
-        ret = cb(h, key, s.data);
+        { tt::AppCall app; ret = cb(h, key, s.data); }
         if (!ret) break;
     }
     return ret;
@@ -2000,15 +2029,19 @@ static WINAPI int tt_EnumPropsW(HWND h, PROPENUMPROCW_ cb)
 static WINAPI int tt_EnumPropsA(HWND h, PROPENUMPROCA_ cb)
 {
     if (!cb) return -1;
-    std::vector<prop_snap> snap;
-    if (!props_snapshot(h, snap) || snap.empty()) return -1;
+    prop_snap_list *snap = props_snapshot_alloc(h);
+    if (!snap) return -1;
+    std::unique_ptr<prop_snap_list> guard(snap);
+    tt::UnwindUndo undo(snap, undo_prop_snap, true);
     int ret = -1;
-    for (const auto &s : snap) {
-        char *a = s.atom ? nullptr : tt_w2acp((const WCHAR *)s.name.c_str(), -1);
-        if (!s.atom && !a) continue;
-        LPCSTR key = s.atom ? (LPCSTR)s.atom : a;
-        ret = cb(h, key, s.data);
-        free(a);
+    for (const auto &s : snap->items) {
+        if (!s.atom) {
+            snap->cur_a = tt_w2acp((const WCHAR *)s.name.c_str(), -1);
+            if (!snap->cur_a) continue;
+        }
+        LPCSTR key = s.atom ? (LPCSTR)s.atom : snap->cur_a;
+        { tt::AppCall app; ret = cb(h, key, s.data); }
+        char *a = snap->cur_a; snap->cur_a = nullptr; free(a);
         if (!ret) break;
     }
     return ret;

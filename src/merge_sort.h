@@ -7,6 +7,7 @@
 #pragma once
 #include <stddef.h>
 #include <new>
+#include "util/unwind_undo.h"
 
 namespace tt {
 /* sorts a[0..n) by less(x, y) (a strict "x before y"); ties keep their order. False: no memory, a unchanged. */
@@ -15,6 +16,8 @@ template <class T, class Less> bool merge_sort(T *a, size_t n, Less less)
     if (n < 2) return true;
     T *tmp = new (std::nothrow) T[n];
     if (!tmp) return false;
+    struct DelGuard { T *p; ~DelGuard() { delete[] p; } } guard{ tmp };
+    UnwindUndo undo(tmp, [](void *p) { delete[] (T *)p; }, true);
     T *src = a, *dst = tmp;
     for (size_t w = 1; w < n; w *= 2) {
         for (size_t lo = 0; lo < n; lo += 2 * w) {
@@ -26,7 +29,6 @@ template <class T, class Less> bool merge_sort(T *a, size_t n, Less less)
         T *t = src; src = dst; dst = t;
     }
     if (src != a) for (size_t k = 0; k < n; k++) a[k] = src[k];
-    delete[] tmp;
     return true;
 }
 }

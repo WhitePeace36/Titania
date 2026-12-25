@@ -40,6 +40,7 @@
 #include <unicode/ushape.h>
 #include "harfbuzz.h"
 #include "util/fnv1a.h"
+#include "util/guest_array.h"
 #include <new>
 #ifdef TT_HAVE_HARFBUZZ
 #define USP_HB 1
@@ -1113,13 +1114,17 @@ void destroy_cache(usp_cache *c)
     delete c;
 }
 
+void release_cache(usp_cache *c);
+
 /* *psc, or the shared cache of the DC's font (created and referenced into *psc) */
 HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
 {
     if (!psc || !tt_mem_writable(psc, sizeof(*psc))) return E_INVALIDARG;
-    if (*psc) {
+    void *sc_val = nullptr;
+    if (!tt_peek_ptr(psc, &sc_val)) return E_INVALIDARG;
+    if (sc_val) {
         tt::ScopedLock l(caches_lock);
-        auto it = caches.find((usp_cache *)*psc);
+        auto it = caches.find((usp_cache *)sc_val);
         if (it == caches.end() || (*it)->refs <= 0) { tt_set_last_error(0); return E_FAIL_; }
         *out = *it;
         return S_OK;
@@ -1138,26 +1143,37 @@ HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
     };
     auto take = [&](usp_cache *c) {   /* under caches_lock */
         if (!c->refs++) { idle.erase(std::find(idle.begin(), idle.end(), c)); c->life++; }
-        *psc = c; *out = c;
     };
+    usp_cache *picked = nullptr;
     {
         tt::ScopedLock l(caches_lock);
-        for (usp_cache *c : caches) if (same(c)) { take(c); return S_OK; }
+        for (usp_cache *c : caches) if (same(c)) { take(c); picked = c; break; }
     }
-    /* a new font's tables are read without the global lock: other threads keep using their fonts */
-    usp_cache *c = create_cache(hdc, lf, tm);
-    if (!c) return E_OUTOFMEMORY;
-    c->font_id = font_id;
-    tt::ScopedLock l(caches_lock);
-    for (usp_cache *o : caches)
-        if (same(o)) {   /* another thread made it meanwhile */
-            take(o);
-            l.unlock();
-            destroy_cache(c);
-            return S_OK;
+    if (!picked) {
+        /* a new font's tables are read without the global lock: other threads keep using their fonts */
+        usp_cache *c = create_cache(hdc, lf, tm);
+        if (!c) return E_OUTOFMEMORY;
+        c->font_id = font_id;
+        {
+            tt::ScopedLock l(caches_lock);
+            for (usp_cache *o : caches)
+                if (same(o)) {   /* another thread made it meanwhile */
+                    take(o);
+                    picked = o;
+                    break;
+                }
+            if (!picked) {
+                caches.insert(c);
+                picked = c;
+            }
         }
-    caches.insert(c);
-    *psc = c; *out = c;
+        if (picked != c) destroy_cache(c);
+    }
+    if (!tt_poke(psc, (void *)picked)) {
+        release_cache(picked);
+        return E_INVALIDARG;
+    }
+    *out = picked;
     return S_OK;
 }
 /* the last reference keeps the cache on a small idle list (ScriptString* and stack-local
@@ -1657,11 +1673,19 @@ static WINAPI HRESULT tt_ScriptGetGlyphABCWidth(HDC hdc, void **psc, WORD glyph,
 static WINAPI HRESULT tt_ScriptGetCMap(HDC hdc, void **psc, const WCHAR *chars, int n, DWORD flags, WORD *out)
 {
     if (!psc || !chars || !out || n < 0) return E_INVALIDARG;
-    if (n > 0 && (!tt_mem_readable(chars, (size_t)n * sizeof(WCHAR)) || !tt_mem_writable(out, (size_t)n * sizeof(WORD))))
-        return E_INVALIDARG;
-    std::vector<WCHAR> in_chars((size_t)n);
-    if (n > 0) memcpy(in_chars.data(), chars, (size_t)n * sizeof(WCHAR));
-    std::vector<WORD> glyphs((size_t)n);
+    size_t bytes = 0;
+    if (n > 0) {
+        if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) ||
+            !tt_mem_readable(chars, bytes) || !tt_mem_writable(out, bytes))
+            return E_INVALIDARG;
+        if (n > (1 << 24)) return E_OUTOFMEMORY;
+    }
+    tt::guest_array<WCHAR, 256> in_chars((size_t)n);
+    tt::guest_array<WORD, 256> glyphs((size_t)n);
+    if (n > 0) {
+        if (!in_chars.p || !glyphs.p) return E_OUTOFMEMORY;
+        if (!in_chars.read(chars, (size_t)n)) return E_INVALIDARG;
+    }
     usp_cache *c;
     HRESULT hr = get_cache(hdc, psc, &c);
     if (hr != S_OK) return hr;
@@ -1669,9 +1693,9 @@ static WINAPI HRESULT tt_ScriptGetCMap(HDC hdc, void **psc, const WCHAR *chars, 
         tt::ScopedLock l(c->lock);
         hr = S_OK;
         for (int i = 0; i < n; i++) {
-            uint32_t ch = pair_at(in_chars.data(), i, n);
+            uint32_t ch = pair_at(in_chars.p, i, n);
             bool pair = ch != 0;
-            if (!pair) ch = in_chars[i];
+            if (!pair) ch = in_chars.p[i];
             if (flags & 1 /* SGCM_RTL */) ch = (uint32_t)u_charMirror((UChar32)ch);
             WORD g = 0;
             if (c->sfnt) g = cmap_lookup(c, ch);
@@ -1679,12 +1703,12 @@ static WINAPI HRESULT tt_ScriptGetCMap(HDC hdc, void **psc, const WCHAR *chars, 
                 HRESULT lhr = gdi_glyph_lookup(hdc, c, ch, &g);
                 if (lhr != S_OK) return lhr;
             }
-            glyphs[i] = g;
+            glyphs.p[i] = g;
             if (!g) hr = S_FALSE;
-            if (pair) glyphs[++i] = 0;
+            if (pair) glyphs.p[++i] = 0;
         }
     }
-    if (n > 0) memcpy(out, glyphs.data(), (size_t)n * sizeof(WORD));
+    if (n > 0 && !glyphs.write(out, (size_t)n)) return E_INVALIDARG;
     return hr;
 }
 

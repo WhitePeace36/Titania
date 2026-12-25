@@ -13285,3 +13285,12 @@ src/ntdll_ktm_syscalls.cpp           ^test_h12_w5b_tail_p1_1440\b
 src/netprofm.cpp                     ^test_h12_w5b_tail_p1_1440\b
 src/shelllink.cpp                    ^test_h12_w5b_tail_p1_1440\b
 tests/test_h12_w5b_tail_p1_1440.c    ^test_h12_w5b_tail_p1_1440\b
+# test_h12_w5c_usp_dpa_1440: Hunt-12 Wave 5C (H12T-11, H12T-12, H12T-14, H12T-17, H12T-21)
+src/usp10.cpp                        ^test_h12_w5c_usp_dpa_1440\b
+src/mlang.cpp                        ^test_h12_w5c_usp_dpa_1440\b
+src/dpa.cpp                          ^test_h12_w5c_usp_dpa_1440\b
+src/merge_sort.h                     ^test_h12_w5c_usp_dpa_1440\b
+src/progress.cpp                     ^test_h12_w5c_usp_dpa_1440\b
+src/mscms.cpp                        ^test_h12_w5c_usp_dpa_1440\b
+src/user32_misc.cpp                  ^test_h12_w5c_usp_dpa_1440\b
+tests/test_h12_w5c_usp_dpa_1440.c    ^test_h12_w5c_usp_dpa_1440\b

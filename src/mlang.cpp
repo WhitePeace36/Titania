@@ -704,7 +704,53 @@ static void jis_to_sjis(uint8_t j1, uint8_t j2, uint8_t &s1, uint8_t &s2)
     s2 = c2;
 }
 
-static void encode_iso2022jp(const WCHAR *src, size_t n, std::vector<uint8_t> &out)
+static constexpr size_t MAX_CONV_BYTES = 64u * 1024u * 1024u;
+static constexpr size_t MAX_CONV_OUT_BYTES = 128u * 1024u * 1024u;
+
+template <class T> struct mlang_buf {
+    T *p_ = nullptr;
+    size_t n_ = 0, cap_ = 0;
+    mlang_buf() = default;
+    ~mlang_buf() { free(p_); }
+    mlang_buf(const mlang_buf &) = delete;
+    mlang_buf &operator=(const mlang_buf &) = delete;
+    void clear() { n_ = 0; }
+    T *data() { return p_; }
+    const T *data() const { return p_; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    T &operator[](size_t i) { return p_[i]; }
+    bool reserve(size_t need)
+    {
+        if (need <= cap_) return true;
+        size_t bytes = 0;
+        if (!tt::checked_mul(need, sizeof(T), &bytes) || bytes > MAX_CONV_OUT_BYTES) return false;
+        T *q = (T *)realloc(p_, bytes);
+        if (!q) return false;
+        p_ = q; cap_ = need;
+        return true;
+    }
+    bool resize(size_t need)
+    {
+        if (!reserve(need)) return false;
+        n_ = need;
+        return true;
+    }
+    bool push_back(T v)
+    {
+        if (n_ == cap_) {
+            size_t next = cap_ ? cap_ + cap_ / 2 : 64u;
+            if (next <= cap_) next = n_ + 1;
+            size_t max_elems = MAX_CONV_OUT_BYTES / sizeof(T);
+            if (next > max_elems) next = max_elems;
+            if (next <= n_ || !reserve(next)) return false;
+        }
+        p_[n_++] = v;
+        return true;
+    }
+};
+
+static bool encode_iso2022jp(const WCHAR *src, size_t n, mlang_buf<uint8_t> &out)
 {
     auto wctomb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
     out.clear();
@@ -712,32 +758,41 @@ static void encode_iso2022jp(const WCHAR *src, size_t n, std::vector<uint8_t> &o
     for (size_t i = 0; i < n; i++) {
         WCHAR w = half_to_full_katakana(src[i]);
         if (w < 0x80) {
-            if (in_kanji) { out.push_back(0x1B); out.push_back('('); out.push_back('B'); in_kanji = false; }
-            out.push_back((uint8_t)w);
+            if (in_kanji) {
+                if (!out.push_back(0x1B) || !out.push_back('(') || !out.push_back('B')) return false;
+                in_kanji = false;
+            }
+            if (!out.push_back((uint8_t)w)) return false;
         } else {
             char sj[4] = {};
             int r = wctomb(932, 0, &w, 1, sj, 4, nullptr, nullptr);
             if (r == 2) {
                 uint8_t j1 = 0, j2 = 0;
                 sjis_to_jis((uint8_t)sj[0], (uint8_t)sj[1], j1, j2);
-                if (!in_kanji) { out.push_back(0x1B); out.push_back('$'); out.push_back('B'); in_kanji = true; }
-                out.push_back(j1);
-                out.push_back(j2);
+                if (!in_kanji) {
+                    if (!out.push_back(0x1B) || !out.push_back('$') || !out.push_back('B')) return false;
+                    in_kanji = true;
+                }
+                if (!out.push_back(j1) || !out.push_back(j2)) return false;
             } else {
-                if (in_kanji) { out.push_back(0x1B); out.push_back('('); out.push_back('B'); in_kanji = false; }
-                out.push_back(r == 1 ? (uint8_t)sj[0] : (uint8_t)'?');
+                if (in_kanji) {
+                    if (!out.push_back(0x1B) || !out.push_back('(') || !out.push_back('B')) return false;
+                    in_kanji = false;
+                }
+                if (!out.push_back(r == 1 ? (uint8_t)sj[0] : (uint8_t)'?')) return false;
             }
         }
     }
-    if (in_kanji) { out.push_back(0x1B); out.push_back('('); out.push_back('B'); }
+    if (in_kanji && (!out.push_back(0x1B) || !out.push_back('(') || !out.push_back('B'))) return false;
+    return true;
 }
 
-static void decode_iso2022jp(const uint8_t *src, size_t n, std::vector<WCHAR> &out)
+static bool decode_iso2022jp(const uint8_t *src, size_t n, mlang_buf<WCHAR> &out)
 {
     auto mbtowc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
     out.clear();
-    std::vector<uint8_t> sjis;
-    sjis.reserve(n);
+    mlang_buf<uint8_t> sjis;
+    if (!sjis.reserve(n)) return false;
     bool in_kanji = false;
     for (size_t i = 0; i < n; ) {
         if (src[i] == 0x1B && i + 2 < n) {
@@ -747,78 +802,77 @@ static void decode_iso2022jp(const uint8_t *src, size_t n, std::vector<WCHAR> &o
         if (in_kanji && i + 1 < n) {
             uint8_t s1 = 0, s2 = 0;
             jis_to_sjis(src[i], src[i + 1], s1, s2);
-            sjis.push_back(s1);
-            sjis.push_back(s2);
+            if (!sjis.push_back(s1) || !sjis.push_back(s2)) return false;
             i += 2;
         } else {
-            sjis.push_back(src[i++]);
+            if (!sjis.push_back(src[i++])) return false;
         }
     }
-    if (sjis.empty()) return;
+    if (sjis.empty()) return true;
     int need = mbtowc(932, 0, (const char *)sjis.data(), (int)sjis.size(), nullptr, 0);
     if (need > 0) {
-        out.resize((size_t)need);
+        if (!out.resize((size_t)need)) return false;
         mbtowc(932, 0, (const char *)sjis.data(), (int)sjis.size(), out.data(), need);
     }
+    return true;
 }
 
-static void encode_eucjp(const WCHAR *src, size_t n, std::vector<uint8_t> &out)
+static bool encode_eucjp(const WCHAR *src, size_t n, mlang_buf<uint8_t> &out)
 {
     auto wctomb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
     out.clear();
     for (size_t i = 0; i < n; i++) {
         WCHAR w = src[i];
         if (w < 0x80) {
-            out.push_back((uint8_t)w);
+            if (!out.push_back((uint8_t)w)) return false;
         } else {
             char sj[4] = {};
             int r = wctomb(932, 0, &w, 1, sj, 4, nullptr, nullptr);
             if (r == 1 && (uint8_t)sj[0] >= 0xA1 && (uint8_t)sj[0] <= 0xDF) {
-                out.push_back(0x8E);
-                out.push_back((uint8_t)sj[0]);
+                if (!out.push_back(0x8E) || !out.push_back((uint8_t)sj[0])) return false;
             } else if (r == 2) {
                 uint8_t j1 = 0, j2 = 0;
                 sjis_to_jis((uint8_t)sj[0], (uint8_t)sj[1], j1, j2);
-                out.push_back((uint8_t)(j1 | 0x80));
-                out.push_back((uint8_t)(j2 | 0x80));
+                if (!out.push_back((uint8_t)(j1 | 0x80)) || !out.push_back((uint8_t)(j2 | 0x80))) return false;
             } else {
-                out.push_back(r == 1 ? (uint8_t)sj[0] : (uint8_t)'?');
+                if (!out.push_back(r == 1 ? (uint8_t)sj[0] : (uint8_t)'?')) return false;
             }
         }
     }
+    return true;
 }
 
-static void decode_eucjp(const uint8_t *src, size_t n, std::vector<WCHAR> &out)
+static bool decode_eucjp(const uint8_t *src, size_t n, mlang_buf<WCHAR> &out)
 {
     auto mbtowc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
     out.clear();
-    std::vector<uint8_t> sjis;
-    sjis.reserve(n);
+    mlang_buf<uint8_t> sjis;
+    if (!sjis.reserve(n)) return false;
     for (size_t i = 0; i < n; ) {
         uint8_t b = src[i];
         if (b < 0x80) {
-            sjis.push_back(b);
+            if (!sjis.push_back(b)) return false;
             i++;
         } else if (b == 0x8E && i + 1 < n) {
-            sjis.push_back(src[i + 1]);
+            if (!sjis.push_back(src[i + 1])) return false;
             i += 2;
         } else if (b >= 0xA1 && b <= 0xFE && i + 1 < n && src[i + 1] >= 0xA1 && src[i + 1] <= 0xFE) {
             uint8_t s1 = 0, s2 = 0;
             jis_to_sjis((uint8_t)(b & 0x7F), (uint8_t)(src[i + 1] & 0x7F), s1, s2);
-            sjis.push_back(s1);
-            sjis.push_back(s2);
+            if (!sjis.push_back(s1) || !sjis.push_back(s2)) return false;
             i += 2;
         } else {
-            sjis.push_back('?');
+            if (!sjis.push_back('?')) return false;
             i++;
         }
     }
-    if (sjis.empty()) return;
+    if (sjis.empty()) return true;
     int need = mbtowc(932, 0, (const char *)sjis.data(), (int)sjis.size(), nullptr, 0);
     if (need > 0) {
-        out.resize((size_t)need);
+        if (!out.resize((size_t)need)) return false;
         mbtowc(932, 0, (const char *)sjis.data(), (int)sjis.size(), out.data(), need);
     }
+    return true;
 }
 
 static UINT detect_japanese_cp(const uint8_t *src, size_t n)
@@ -853,71 +907,66 @@ static bool cp_is_supported(UINT cp)
     return k32<BOOL (WINAPI *)(UINT)>("IsValidCodePage")(cp) != FALSE;
 }
 
-static bool mb_to_u16_vec(UINT cp, const char *src, size_t len, std::vector<WCHAR> &out)
+static HRESULT mb_to_u16_vec(UINT cp, const char *src, size_t len, mlang_buf<WCHAR> &out)
 {
     if (cp == 0) cp = k32<UINT (WINAPI *)(void)>("GetACP")();
     out.clear();
-    if (!len) return true;
+    if (!len) return S_OK;
+    if (len > MAX_CONV_BYTES) return E_OUTOFMEMORY;
     if (cp == CP_UNICODE_) {
         size_t nw = len / 2;
-        out.resize(nw);
+        if (!out.resize(nw)) return E_OUTOFMEMORY;
         if (nw) memcpy(out.data(), src, nw * 2);
-        return true;
+        return S_OK;
     }
     if (cp == 1201) {
         size_t nw = len / 2;
-        out.resize(nw);
+        if (!out.resize(nw)) return E_OUTOFMEMORY;
         for (size_t i = 0; i < nw; i++)
             out[i] = (WCHAR)(((uint8_t)src[2 * i] << 8) | (uint8_t)src[2 * i + 1]);
-        return true;
+        return S_OK;
     }
     if (cp == 50932) cp = detect_japanese_cp((const uint8_t *)src, len);
-    if (cp == 50220 || cp == 50221 || cp == 50222) {
-        decode_iso2022jp((const uint8_t *)src, len, out);
-        return true;
-    }
-    if (cp == 51932) {
-        decode_eucjp((const uint8_t *)src, len, out);
-        return true;
-    }
+    if (cp == 50220 || cp == 50221 || cp == 50222)
+        return decode_iso2022jp((const uint8_t *)src, len, out) ? S_OK : E_OUTOFMEMORY;
+    if (cp == 51932)
+        return decode_eucjp((const uint8_t *)src, len, out) ? S_OK : E_OUTOFMEMORY;
     auto mbtowc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
     int need = mbtowc(cp, 0, src, (int)len, nullptr, 0);
-    if (need <= 0) return false;
-    out.resize((size_t)need);
-    return mbtowc(cp, 0, src, (int)len, out.data(), need) > 0;
+    if (need <= 0) return E_FAIL;
+    if (!out.resize((size_t)need)) return E_OUTOFMEMORY;
+    return mbtowc(cp, 0, src, (int)len, out.data(), need) > 0 ? S_OK : E_FAIL;
 }
 
-static bool u16_to_mb_vec(UINT cp, const WCHAR *src, size_t len, std::vector<uint8_t> &out)
+static HRESULT u16_to_mb_vec(UINT cp, const WCHAR *src, size_t len, mlang_buf<uint8_t> &out)
 {
     if (cp == 0) cp = k32<UINT (WINAPI *)(void)>("GetACP")();
     out.clear();
-    if (!len) return true;
+    if (!len) return S_OK;
+    size_t in_bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &in_bytes) || in_bytes > MAX_CONV_BYTES) return E_OUTOFMEMORY;
     if (cp == CP_UNICODE_) {
-        out.resize(len * 2);
-        memcpy(out.data(), src, len * 2);
-        return true;
+        if (!out.resize(in_bytes)) return E_OUTOFMEMORY;
+        memcpy(out.data(), src, in_bytes);
+        return S_OK;
     }
     if (cp == 1201) {
-        out.resize(len * 2);
+        if (!out.resize(in_bytes)) return E_OUTOFMEMORY;
         for (size_t i = 0; i < len; i++) {
             out[2 * i]     = (uint8_t)(src[i] >> 8);
             out[2 * i + 1] = (uint8_t)(src[i] & 0xFF);
         }
-        return true;
+        return S_OK;
     }
-    if (cp == 50220 || cp == 50221 || cp == 50222) {
-        encode_iso2022jp(src, len, out);
-        return true;
-    }
-    if (cp == 51932) {
-        encode_eucjp(src, len, out);
-        return true;
-    }
+    if (cp == 50220 || cp == 50221 || cp == 50222)
+        return encode_iso2022jp(src, len, out) ? S_OK : E_OUTOFMEMORY;
+    if (cp == 51932)
+        return encode_eucjp(src, len, out) ? S_OK : E_OUTOFMEMORY;
     auto wctomb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
     int need = wctomb(cp, 0, src, (int)len, nullptr, 0, nullptr, nullptr);
-    if (need <= 0) return false;
-    out.resize((size_t)need);
-    return wctomb(cp, 0, src, (int)len, (char *)out.data(), need, nullptr, nullptr) > 0;
+    if (need <= 0) return E_FAIL;
+    if (!out.resize((size_t)need)) return E_OUTOFMEMORY;
+    return wctomb(cp, 0, src, (int)len, (char *)out.data(), need, nullptr, nullptr) > 0 ? S_OK : E_FAIL;
 }
 
 static bool probe_utf16_bytes_len(const char *src, size_t *out_bytes)
@@ -966,8 +1015,9 @@ static HRESULT convert_mb_to_unicode(DWORD *pdwMode, DWORD enc, const char *src,
     }
     if (!cp_is_supported(enc)) return S_FALSE;
 
-    std::vector<WCHAR> tmp;
-    if (!mb_to_u16_vec(enc, src, (size_t)slen, tmp)) return E_FAIL;
+    mlang_buf<WCHAR> tmp;
+    HRESULT chr = mb_to_u16_vec(enc, src, (size_t)slen, tmp);
+    if (chr < 0) return chr;
 
     int dcap = *pdst_len;
     if (!dst || dcap == 0) {
@@ -1023,8 +1073,9 @@ static HRESULT convert_unicode_to_mb(DWORD *pdwMode, DWORD enc, const WCHAR *src
     }
     if (!cp_is_supported(enc)) return S_FALSE;
 
-    std::vector<uint8_t> tmp;
-    if (!u16_to_mb_vec(enc, src, (size_t)slen, tmp)) return E_FAIL;
+    mlang_buf<uint8_t> tmp;
+    HRESULT chr = u16_to_mb_vec(enc, src, (size_t)slen, tmp);
+    if (chr < 0) return chr;
 
     int dcap = *pdst_len;
     if (!dst || dcap == 0) {
@@ -1074,10 +1125,12 @@ static HRESULT convert_inet_string(DWORD *pdwMode, DWORD src_enc, DWORD dst_enc,
     if (slen == 0) { if (psrc_len) *psrc_len = 0; *pdst_len = 0; return S_OK; }
     if (!cp_is_supported(src_enc) || !cp_is_supported(dst_enc)) return S_FALSE;
 
-    std::vector<WCHAR> wide;
-    if (!mb_to_u16_vec(src_enc, src, (size_t)slen, wide)) return E_FAIL;
-    std::vector<uint8_t> out;
-    if (!u16_to_mb_vec(dst_enc, wide.data(), wide.size(), out)) return E_FAIL;
+    mlang_buf<WCHAR> wide;
+    HRESULT chr = mb_to_u16_vec(src_enc, src, (size_t)slen, wide);
+    if (chr < 0) return chr;
+    mlang_buf<uint8_t> out;
+    chr = u16_to_mb_vec(dst_enc, wide.data(), wide.size(), out);
+    if (chr < 0) return chr;
 
     int dcap = *pdst_len;
     if (!dst || dcap == 0) {
@@ -1782,8 +1835,9 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
             if (skip_len && !tt_mem_writable(skip_len, sizeof *skip_len)) return E_POINTER;
             if (!src || len < 0 || max_cols <= 0) return E_INVALIDARG;
             if (len && !tt_mem_readable(src, (size_t)len)) return E_INVALIDARG;
-            std::vector<WCHAR> w;
-            if (!mb_to_u16_vec(cp, src, (size_t)len, w)) return E_FAIL;
+            mlang_buf<WCHAR> w;
+            HRESULT chr = mb_to_u16_vec(cp, src, (size_t)len, w);
+            if (chr < 0) return chr;
             return BreakLineW(loc, w.data(), (LONG)w.size(), max_cols, line_len, skip_len);
         }
     };
@@ -2253,8 +2307,8 @@ UINT tt_mlang_charset_cp(const std::string &label)
 }
 bool tt_mlang_decode(UINT cp, const char *src, size_t n, std::u16string &out)
 {
-    std::vector<WCHAR> w;
-    if (!tt_mlang::mb_to_u16_vec(cp, src, n, w)) return false;
+    tt_mlang::mlang_buf<WCHAR> w;
+    if (tt_mlang::mb_to_u16_vec(cp, src, n, w) < 0) return false;
     out.assign((const char16_t *)w.data(), w.size());
     return true;
 }
