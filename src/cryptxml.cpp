@@ -2196,14 +2196,14 @@ static WINAPI HRESULT tt_CryptXmlGetSignature(HCRYPTXML_ hCryptXml, const CRYPT_
         *ppStruct = nullptr;
         return HR_CRYPT_XML_E_HANDLE;
     }
-    tt::ScopedLock dlk(e.doc->mtx);
-    if (e.sig_idx >= e.doc->sigs.size()) {
-        *ppStruct = nullptr;
-        return HR_CRYPT_XML_E_HANDLE;
+    const CRYPT_XML_SIGNATURE_ *pub = nullptr;
+    {
+        tt::ScopedLock dlk(e.doc->mtx);
+        if (e.sig_idx < e.doc->sigs.size())
+            pub = &e.doc->sigs[e.sig_idx]->pub;
     }
-
-    *ppStruct = &e.doc->sigs[e.sig_idx]->pub;
-    return HR_S_OK;
+    *ppStruct = pub;
+    return pub ? HR_S_OK : HR_CRYPT_XML_E_HANDLE;
 }
 
 static WINAPI HRESULT tt_CryptXmlGetStatus(HCRYPTXML_ hCryptXml, CRYPT_XML_STATUS_ *pStatus)
@@ -2215,18 +2215,25 @@ static WINAPI HRESULT tt_CryptXmlGetStatus(HCRYPTXML_ hCryptXml, CRYPT_XML_STATU
     HandleEntry e;
     if (!lookup_handle(hCryptXml, e)) return HR_CRYPT_XML_E_HANDLE;
 
-    tt::ScopedLock dlk(e.doc->mtx);
-    if (e.kind == HandleKind::Doc) {
-        *pStatus = e.doc->status;
-    } else if (e.kind == HandleKind::Sig && e.sig_idx < e.doc->sigs.size()) {
-        *pStatus = e.doc->sigs[e.sig_idx]->status;
-    } else if (e.kind == HandleKind::Ref && e.sig_idx < e.doc->sigs.size() &&
-               e.ref_idx < e.doc->sigs[e.sig_idx]->refs.size()) {
-        *pStatus = e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->status;
-    } else {
-        return HR_CRYPT_XML_E_HANDLE;
+    CRYPT_XML_STATUS_ st{};
+    bool ok = false;
+    {
+        tt::ScopedLock dlk(e.doc->mtx);
+        if (e.kind == HandleKind::Doc) {
+            st = e.doc->status;
+            ok = true;
+        } else if (e.kind == HandleKind::Sig && e.sig_idx < e.doc->sigs.size()) {
+            st = e.doc->sigs[e.sig_idx]->status;
+            ok = true;
+        } else if (e.kind == HandleKind::Ref && e.sig_idx < e.doc->sigs.size() &&
+                   e.ref_idx < e.doc->sigs[e.sig_idx]->refs.size()) {
+            st = e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->status;
+            ok = true;
+        }
     }
-    pStatus->cbSize = sizeof(CRYPT_XML_STATUS_);
+    if (!ok) return HR_CRYPT_XML_E_HANDLE;
+    st.cbSize = sizeof(CRYPT_XML_STATUS_);
+    *pStatus = st;
     return HR_S_OK;
 }
 
@@ -2422,13 +2429,14 @@ static WINAPI HRESULT tt_CryptXmlGetReference(HCRYPTXML_ hCryptXml, const CRYPT_
         *ppStruct = nullptr;
         return HR_CRYPT_XML_E_HANDLE;
     }
-    tt::ScopedLock dlk(e.doc->mtx);
-    if (e.sig_idx >= e.doc->sigs.size() || e.ref_idx >= e.doc->sigs[e.sig_idx]->refs.size()) {
-        *ppStruct = nullptr;
-        return HR_CRYPT_XML_E_HANDLE;
+    const CRYPT_XML_REFERENCE_ *pub = nullptr;
+    {
+        tt::ScopedLock dlk(e.doc->mtx);
+        if (e.sig_idx < e.doc->sigs.size() && e.ref_idx < e.doc->sigs[e.sig_idx]->refs.size())
+            pub = &e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->pub;
     }
-    *ppStruct = &e.doc->sigs[e.sig_idx]->refs[e.ref_idx]->pub;
-    return HR_S_OK;
+    *ppStruct = pub;
+    return pub ? HR_S_OK : HR_CRYPT_XML_E_HANDLE;
 }
 
 static WINAPI HRESULT tt_CryptXmlGetTransforms(const CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ **ppConfig)
@@ -2698,23 +2706,26 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
     xmlFreeDoc(odoc);
     if (obj_utf8.empty()) return HR_WS_E_INVALID_FORMAT;
 
-    tt::ScopedLock dlk(e.doc->mtx);
-    if (e.sig_idx >= e.doc->sigs.size()) return HR_CRYPT_XML_E_HANDLE;
-    SigState &ss = *e.doc->sigs[e.sig_idx];
-    auto ob = std::make_unique<CRYPT_XML_OBJECT_>();
-    ob->cbSize = sizeof(CRYPT_XML_OBJECT_);
-    if (!oid.empty()) ob->wszId       = e.doc->arena.dup_u8(oid.c_str());
-    if (!omt.empty()) ob->wszMimeType = e.doc->arena.dup_u8(omt.c_str());
-    if (!oen.empty()) ob->wszEncoding = e.doc->arena.dup_u8(oen.c_str());
-    ob->Encoded.dwCharset = CHARSET_UTF8;
-    ob->Encoded.cbData = (ULONG)obj_utf8.size();
-    ob->Encoded.pbData = e.doc->arena.dup_bytes(obj_utf8.data(), obj_utf8.size());
-    const CRYPT_XML_OBJECT_ *ret_ptr = ob.get();
-    ss.pub_obj_ptrs.push_back(ob.get());
-    ss.pub_objects.push_back(std::move(ob));
-    ss.obj_xml_utf8.push_back(std::move(obj_utf8));
-    ss.pub.cObject = (ULONG)ss.pub_obj_ptrs.size();
-    ss.pub.rgpObject = ss.pub_obj_ptrs.data();
+    const CRYPT_XML_OBJECT_ *ret_ptr = nullptr;
+    {
+        tt::ScopedLock dlk(e.doc->mtx);
+        if (e.doc->closed || e.sig_idx >= e.doc->sigs.size()) return HR_CRYPT_XML_E_HANDLE;
+        SigState &ss = *e.doc->sigs[e.sig_idx];
+        auto ob = std::make_unique<CRYPT_XML_OBJECT_>();
+        ob->cbSize = sizeof(CRYPT_XML_OBJECT_);
+        if (!oid.empty()) ob->wszId       = e.doc->arena.dup_u8(oid.c_str());
+        if (!omt.empty()) ob->wszMimeType = e.doc->arena.dup_u8(omt.c_str());
+        if (!oen.empty()) ob->wszEncoding = e.doc->arena.dup_u8(oen.c_str());
+        ob->Encoded.dwCharset = CHARSET_UTF8;
+        ob->Encoded.cbData = (ULONG)obj_utf8.size();
+        ob->Encoded.pbData = e.doc->arena.dup_bytes(obj_utf8.data(), obj_utf8.size());
+        ret_ptr = ob.get();
+        ss.pub_obj_ptrs.push_back(ob.get());
+        ss.pub_objects.push_back(std::move(ob));
+        ss.obj_xml_utf8.push_back(std::move(obj_utf8));
+        ss.pub.cObject = (ULONG)ss.pub_obj_ptrs.size();
+        ss.pub.rgpObject = ss.pub_obj_ptrs.data();
+    }
     if (ppObject) *ppObject = ret_ptr;
     return HR_S_OK;
 }
@@ -2765,45 +2776,47 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
     if (!lookup_handle(hCryptXml, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
-    tt::ScopedLock dlk(e.doc->mtx);
-    if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
-        return HR_CRYPT_XML_E_HANDLE;
-    SigState &ss = *e.doc->sigs[e.sig_idx];
-    auto rs = std::make_unique<RefState>();
-    rs->pub.cbSize = sizeof(CRYPT_XML_REFERENCE_);
-    if (!sid.empty()) rs->pub.wszId = e.doc->arena.dup_u8(sid.c_str());
-    if (wszURI) {
-        rs->has_uri = true;
-        rs->uri = suri;
-        rs->pub.wszUri = e.doc->arena.dup_u8(suri.c_str());
-    }
-    if (!stype.empty()) rs->pub.wszType = e.doc->arena.dup_u8(stype.c_str());
-    rs->digest_uri = digest_uri;
-    rs->pub.DigestMethod.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
-    rs->pub.DigestMethod.wszAlgorithm = e.doc->arena.dup_u8(digest_uri.c_str());
-    for (const auto &tu : tf_uris) {
-        rs->transforms.push_back({ tu, {} });
-        CRYPT_XML_ALGORITHM_ pa{};
-        pa.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
-        pa.wszAlgorithm = e.doc->arena.dup_u8(tu.c_str());
-        rs->pub_transforms.push_back(pa);
-    }
-    rs->pub.cTransform = (ULONG)rs->pub_transforms.size();
-    rs->pub.rgTransform = rs->pub_transforms.empty() ? nullptr : rs->pub_transforms.data();
-    rs->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
-
-    size_t ref_idx = ss.refs.size();
     HCRYPTXML_ href = nullptr;
     {
-        tt::ScopedLock hlk(g_handle_lock);
-        href = alloc_handle_locked({ HandleKind::Ref, e.doc, e.sig_idx, ref_idx });
+        tt::ScopedLock dlk(e.doc->mtx);
+        if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
+            return HR_CRYPT_XML_E_HANDLE;
+        SigState &ss = *e.doc->sigs[e.sig_idx];
+        auto rs = std::make_unique<RefState>();
+        rs->pub.cbSize = sizeof(CRYPT_XML_REFERENCE_);
+        if (!sid.empty()) rs->pub.wszId = e.doc->arena.dup_u8(sid.c_str());
+        if (wszURI) {
+            rs->has_uri = true;
+            rs->uri = suri;
+            rs->pub.wszUri = e.doc->arena.dup_u8(suri.c_str());
+        }
+        if (!stype.empty()) rs->pub.wszType = e.doc->arena.dup_u8(stype.c_str());
+        rs->digest_uri = digest_uri;
+        rs->pub.DigestMethod.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
+        rs->pub.DigestMethod.wszAlgorithm = e.doc->arena.dup_u8(digest_uri.c_str());
+        for (const auto &tu : tf_uris) {
+            rs->transforms.push_back({ tu, {} });
+            CRYPT_XML_ALGORITHM_ pa{};
+            pa.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
+            pa.wszAlgorithm = e.doc->arena.dup_u8(tu.c_str());
+            rs->pub_transforms.push_back(pa);
+        }
+        rs->pub.cTransform = (ULONG)rs->pub_transforms.size();
+        rs->pub.rgTransform = rs->pub_transforms.empty() ? nullptr : rs->pub_transforms.data();
+        rs->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
+
+        size_t ref_idx = ss.refs.size();
+        {
+            tt::ScopedLock hlk(g_handle_lock);
+            href = alloc_handle_locked({ HandleKind::Ref, e.doc, e.sig_idx, ref_idx });
+        }
+        rs->handle = href;
+        rs->pub.hReference = href;
+        ss.pub_ref_ptrs.push_back(&rs->pub);
+        ss.refs.push_back(std::move(rs));
+        ss.pub.SignedInfo.cReference = (ULONG)ss.pub_ref_ptrs.size();
+        ss.pub.SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
     }
-    rs->handle = href;
-    rs->pub.hReference = href;
-    ss.pub_ref_ptrs.push_back(&rs->pub);
-    ss.refs.push_back(std::move(rs));
-    ss.pub.SignedInfo.cReference = (ULONG)ss.pub_ref_ptrs.size();
-    ss.pub.SignedInfo.rgpReference = ss.pub_ref_ptrs.data();
 
     *phReference = href;
     return HR_S_OK;
@@ -2914,12 +2927,21 @@ static WINAPI HRESULT tt_CryptXmlSetHMACSecret(HCRYPTXML_ hSignature, const BYTE
     if (!lookup_handle(hSignature, e) || e.kind != HandleKind::Sig)
         return HR_CRYPT_XML_E_HANDLE;
 
-    tt::ScopedLock dlk(e.doc->mtx);
-    if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
+    std::vector<BYTE> secret(pbSecret, pbSecret + cbSecret);
+    bool stored = false;
+    {
+        tt::ScopedLock dlk(e.doc->mtx);
+        if (!e.doc->closed && e.sig_idx < e.doc->sigs.size()) {
+            SigState &ss = *e.doc->sigs[e.sig_idx];
+            if (!ss.hmac_secret.empty()) explicit_bzero(ss.hmac_secret.data(), ss.hmac_secret.size());
+            ss.hmac_secret = std::move(secret);
+            stored = true;
+        }
+    }
+    if (!stored) {
+        explicit_bzero(secret.data(), secret.size());
         return HR_CRYPT_XML_E_HANDLE;
-    SigState &ss = *e.doc->sigs[e.sig_idx];
-    if (!ss.hmac_secret.empty()) explicit_bzero(ss.hmac_secret.data(), ss.hmac_secret.size());
-    ss.hmac_secret.assign(pbSecret, pbSecret + cbSecret);
+    }
     return HR_S_OK;
 }
 

@@ -787,7 +787,7 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
     }
     static const char hx[] = "0123456789ABCDEF";
     std::string id_hex;
-    id_hex.reserve(kid.cbData * 2);
+    id_hex.reserve((size_t)kid.cbData * 2u);
     for (DWORD i = 0; i < kid.cbData; i++) {
         id_hex.push_back(hx[kid.pbData[i] >> 4]);
         id_hex.push_back(hx[kid.pbData[i] & 15]);
@@ -1759,6 +1759,9 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
         }
         CTL_ANY_SUBJECT_INFO_ si{};
         memcpy(&si, pvSubject, sizeof(si));
+        if (si.SubjectIdentifier.cbData > (64u << 20)) {
+            tt_set_last_error(E_INVALIDARG_); return nullptr;
+        }
         if (si.SubjectIdentifier.cbData > 0 && si.SubjectIdentifier.pbData &&
             tt_mem_readable(si.SubjectIdentifier.pbData, si.SubjectIdentifier.cbData))
             id_bytes.assign(si.SubjectIdentifier.pbData, si.SubjectIdentifier.pbData + si.SubjectIdentifier.cbData);
@@ -2116,7 +2119,7 @@ std::string hex_blob(const BLOB *b)
 {
     static const char hx[] = "0123456789ABCDEF";
     std::string out;
-    out.reserve(b->cbData * 2);
+    out.reserve((size_t)b->cbData * 2u);
     for (DWORD i = 0; i < b->cbData; i++) {
         out.push_back(hx[(b->pbData[i] >> 4) & 0xF]);
         out.push_back(hx[b->pbData[i] & 0xF]);
@@ -2246,7 +2249,7 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         return fail(ERROR_INVALID_PARAMETER);
     BLOB kid{};
     memcpy(&kid, key_id, sizeof kid);
-    if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData)))
+    if (kid.cbData > 65536u || (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData))))
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> kid_bytes;
     if (kid.cbData) {
@@ -2298,7 +2301,7 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
         if (!tt_mem_readable(key_id, sizeof *key_id)) return fail(ERROR_INVALID_PARAMETER);
         BLOB kid{};
         memcpy(&kid, key_id, sizeof kid);
-        if (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData)))
+        if (kid.cbData > 65536u || (kid.cbData && (!kid.pbData || !tt_mem_readable(kid.pbData, kid.cbData))))
             return fail(ERROR_INVALID_PARAMETER);
         std::vector<BYTE> kid_bytes;
         if (kid.cbData) {
@@ -2422,7 +2425,7 @@ static WINAPI BOOL tt_CertFindSubjectInSortedCTL(const BLOB *subj_id, const CTL_
     memcpy(&info_snap, ctl_snap.pCtlInfo, sizeof info_snap);
     BLOB subj{};
     memcpy(&subj, subj_id, sizeof subj);
-    if (subj.cbData && (!subj.pbData || !tt_mem_readable(subj.pbData, subj.cbData)))
+    if (subj.cbData > (64u << 20) || (subj.cbData && (!subj.pbData || !tt_mem_readable(subj.pbData, subj.cbData))))
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> subj_bytes;
     if (subj.cbData) {
@@ -2697,7 +2700,8 @@ static WINAPI BOOL tt_I_CryptAddSmartCardCertToStore(void *store, const BLOB *ce
     if (!store || !cert || !tt_mem_readable(cert, sizeof *cert)) return fail(ERROR_INVALID_PARAMETER);
     BLOB csnap{};
     memcpy(&csnap, cert, sizeof csnap);
-    if (csnap.cbData && (!csnap.pbData || !tt_mem_readable(csnap.pbData, csnap.cbData))) return fail(ERROR_INVALID_PARAMETER);
+    if (csnap.cbData > (64u << 20) || (csnap.cbData && (!csnap.pbData || !tt_mem_readable(csnap.pbData, csnap.cbData))))
+        return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> cbytes;
     if (csnap.cbData) {
         cbytes.resize(csnap.cbData);

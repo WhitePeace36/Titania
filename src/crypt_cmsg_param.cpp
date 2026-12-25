@@ -157,8 +157,8 @@ const bytes *signer_digest(msg_t *m, DWORD i)
     /* a hash the digestAlgorithms set did not name: over the content, when the message holds it */
     const EVP_MD *md = hash_md(oid);
     if (!md || m->streamed || (m->flags & F_DETACHED)) return nullptr;
-    hasher *h = new hasher;
-    if (!h->init(md)) { delete h; return nullptr; }
+    hasher *h = new (std::nothrow) hasher;
+    if (!h || !h->init(md)) { delete h; return nullptr; }
     if (!m->content_tlv) h->update(m->content.data(), m->content.size());
     else { tlv t; DWORD e; if (der_read(m->content.data(), m->content.size(), t, &e)) h->update(t.v, t.len); }
     m->digests[oid] = h;
@@ -193,9 +193,13 @@ BOOL encode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
             if (index >= m->signers.size()) return fail(E_INVALID_INDEX);
             hasher &h = *m->signers[index].h;
             if (h.done) return put_bytes(h.value.data(), h.value.size(), buf, len);
+            if (!h.c) return fail(NTE_BAD_ALGID_);
             /* the hash so far, without finishing it */
-            EVP_MD_CTX *c = EVP_MD_CTX_new(); EVP_MD_CTX_copy_ex(c, h.c);
-            BYTE v[EVP_MAX_MD_SIZE]; unsigned l = 0; EVP_DigestFinal_ex(c, v, &l); EVP_MD_CTX_free(c);
+            EVP_MD_CTX *c = EVP_MD_CTX_new();
+            BYTE v[EVP_MAX_MD_SIZE]; unsigned l = 0;
+            bool ok = c && EVP_MD_CTX_copy_ex(c, h.c) == 1 && EVP_DigestFinal_ex(c, v, &l) == 1;
+            EVP_MD_CTX_free(c);
+            if (!ok) { ERR_clear_error(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
             return put_bytes(v, l, buf, len);
         }
         if (type == P_ENCODED_SIGNER) {
@@ -474,9 +478,11 @@ bool add_signer(msg_t *m, const SIGNER_ENCODE_INFO_ *e)
     DWORD e2 = tt_get_last_error();
     bool known = m->digests.count(s.hash.oid) != 0;
     if (ok && !known) {   /* its digest for CMSG_COMPUTED_HASH_PARAM and verification */
-        m->digest_algs.push_back(s.hash);
-        hasher *h = new hasher; h->init(hash_md(s.hash.oid)); h->value = s.h->value; h->done = true;
-        m->digests[s.hash.oid] = h;
+        if (hasher *h = new (std::nothrow) hasher) {
+            m->digest_algs.push_back(s.hash);
+            h->init(hash_md(s.hash.oid)); h->value = s.h->value; h->done = true;
+            m->digests[s.hash.oid] = h;
+        }
     }
     delete s.h; s.h = nullptr;
     if (!ok) return fail(e2);
@@ -756,7 +762,10 @@ static WINAPI BOOL tt_CryptMsgVerifyCountersignatureEncodedEx(ULONG_PTR prov, DW
     const EVP_MD *md = hash_md(cs.hash.oid);
     if (!md) return fail(NTE_BAD_ALGID_);
     BYTE h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-    EVP_Digest(s.sig.data(), s.sig.size(), h, &hl, md, NULL);
+    if (EVP_Digest(s.sig.data(), s.sig.size(), h, &hl, md, NULL) != 1) {
+        ERR_clear_error();
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
     bytes tbs(h, h + hl);
     if (!cs.auth.empty()) {
         const attr_t *a = nullptr;

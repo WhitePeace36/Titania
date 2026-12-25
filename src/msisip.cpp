@@ -92,22 +92,9 @@ bool read_file_by_wname(const WCHAR *wname, std::vector<uint8_t> &out)
     char *upath = tt_win_to_unix(u8);
     free(u8);
     if (!upath) return false;
-    int fd = open(upath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    bool ok = tt_read_regular_file(upath, out, MAX_MSI_FILE_BYTES);
     free(upath);
-    if (fd < 0) return false;
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > MAX_MSI_FILE_BYTES) {
-        close(fd);
-        return false;
-    }
-    size_t sz = (size_t)st.st_size;
-    out.resize(sz);
-    size_t pos = 0;
-    bool ok = tt_read_all_fd(fd, out.data(), sz, &pos);
-    close(fd);
-    if (!ok) return false;
-    out.resize(pos);
-    return pos >= 512;
+    return ok && out.size() >= 512;
 }
 
 bool read_file_by_handle(HANDLE hFile, std::vector<uint8_t> &out)

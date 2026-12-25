@@ -12998,3 +12998,8 @@ src/gdi.cpp                          ^test_h10_w3e_gdi_vk_1440\b
 src/gdi_text.cpp                     ^test_h10_w3e_gdi_vk_1440\b
 src/vulkan.cpp                       ^test_h10_w3e_gdi_vk_1440\b
 tests/test_h10_w3e_gdi_vk_1440.c     ^test_h10_w3e_gdi_vk_1440\b
+src/cryptxml.cpp                     ^test_h10_w3h_crypt_1440\b
+src/crypt32_ext.cpp                  ^test_h10_w3h_crypt_1440\b
+src/msisip.cpp                       ^test_h10_w3h_crypt_1440\b
+src/crypt_cmsg_param.cpp             ^test_h10_w3h_crypt_1440\b
+tests/test_h10_w3h_crypt_1440.c      ^test_h10_w3h_crypt_1440\b
