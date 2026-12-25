@@ -43,6 +43,7 @@
 #include "dcomp_anim.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
@@ -478,7 +479,7 @@ static bool dcomp_vtable_ok(const void *obj)
 /* calls into DXVK's objects by their vtable slots (d3d11.h / dxgi1_6.h; checked against the SDK headers) */
 template <class F> F vf(void *o, int slot) { return (F)(*(void ***)o)[slot]; }
 ULONG rel(void *o) { return o ? vf<ULONG (WINAPI *)(void *)>(o, 2)(o) : 0; }
-void ref(void *o) { if (o) vf<ULONG (WINAPI *)(void *)>(o, 1)(o); }
+ULONG ref(void *o) { return o ? vf<ULONG (WINAPI *)(void *)>(o, 1)(o) : 0; }
 HRESULT qi(void *o, const GUID &iid, void **out) { *out = NULL; return o ? vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0)(o, &iid, out) : E_POINTER; }
 enum { DEV_CreateTexture2D = 5, DEV_CreateRenderTargetView = 9, DEV_GetImmediateContext = 40,
        CTX_CopySubresourceRegion = 46, CTX_CopyResource = 47, CTX_ClearRenderTargetView = 50,
@@ -634,6 +635,7 @@ int clock_monitor();
  * other path once DirectComposition is there; H2 regression of topic 107). Limit: one D3D12 swapchain per target and
  * nothing else in it (a second window swapchain on the same HWND is refused or takes the surface) */
 struct D12 {
+    pthread_mutex_t present_lock = PTHREAD_MUTEX_INITIALIZER;   /* serializes d12_present/d12_resize; order: present_lock -> dcomp::lock */
     void *queue = NULL, *dev = NULL, *bufs[16] = {}, *alloc[3] = {}, *list = NULL, *fence = NULL, *rtv_heap = NULL;   /* referenced */
     uint64_t fv = 0, slot_fv[3] = {}; UINT index = 0, frame = 0; HANDLE ev = NULL;
     void *win = NULL; HWND hwnd = NULL; UINT ww = 0, wh = 0, wfmt = 0; bool wblend = false, warned = false;   /* wfmt/wblend: win's format & alpha */
@@ -712,11 +714,11 @@ struct SwapChain final : IDXGISwapChain4_ {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = NULL; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_IDXGIObject || *piid == IID_IDXGIDeviceSubObject || *piid == IID_IDXGISwapChain || *piid == IID_IDXGISwapChain1
-            || *piid == IID_IDXGISwapChain2 || *piid == IID_IDXGISwapChain3 || *piid == IID_IDXGISwapChain4) {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        GUID gid;
+        if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
+        if (gid == IID_IUnknown || gid == IID_IDXGIObject || gid == IID_IDXGIDeviceSubObject || gid == IID_IDXGISwapChain || gid == IID_IDXGISwapChain1
+            || gid == IID_IDXGISwapChain2 || gid == IID_IDXGISwapChain3 || gid == IID_IDXGISwapChain4) {
             AddRef(); *out = static_cast<IDXGISwapChain4_ *>(this); return S_OK;
         }
         *out = NULL;
@@ -854,8 +856,9 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (p) {
             PresentParams pp{};
             if (!dcomp_read(p, &pp)) return E_INVALIDARG;
-            if (pp.ndirty && pp.dirty) {
-                dirty_cnt = std::min(pp.ndirty, 1024u);
+            /* pScrollRect also updates pixels outside pDirtyRects, and >1024 dirty rects would truncate: copy full back */
+            if (!pp.scroll && pp.ndirty && pp.ndirty <= 1024u && pp.dirty) {
+                dirty_cnt = pp.ndirty;
                 if (dirty_cnt <= 16u) dirty_ptr = dirty_sbo;
                 else { dirty_heap.resize(dirty_cnt); dirty_ptr = dirty_heap.data(); }
                 if (!dcomp_copy_in(dirty_ptr, pp.dirty, (size_t)dirty_cnt * sizeof(RECT))) return E_INVALIDARG;
@@ -921,20 +924,47 @@ struct SwapChain final : IDXGISwapChain4_ {
     {
         if (count == 1 || count > 16 || (fmt && !fmt_composable(fmt)) || w > 16384 || h > 16384) return DXGI_ERROR_INVALID_CALL_;
         if (d12) return d12_resize(this, count, w, h, fmt, flags);
-        Lock l;
-        /* the program must have let go of buffer 0 (as DXGI requires) */
-        ref(back);
-        if (rel(back) > 1) return DXGI_ERROR_INVALID_CALL_;
-        UINT nw = w ? w : desc.w, nh = h ? h : desc.h, nf = fmt ? fmt : desc.format;
-        void *b = sc_texture(dev, nw, nh, nf, desc.usage), *f = b ? sc_texture(dev, nw, nh, nf, 0) : NULL;
-        if (!b || !f) { rel(b); rel(f); return E_OUTOFMEMORY; }
-        rel(back); rel(front);
-        back = b; front = f;
-        desc.w = nw; desc.h = nh; desc.format = nf; if (count) desc.buffers = count;
-        desc.flags = (desc.flags & 0x40 /* FRAME_LATENCY_WAITABLE_OBJECT: fixed at creation */) | (flags & ~0x40u);
-        src_w = nw; src_h = nh;
-        presents = 0;   /* the next present copies everything */
-        return S_OK;
+        for (;;) {
+            UINT nw, nh, nf, usage;
+            void *probe = NULL;
+            ULONG r = 0;
+            {
+                Lock l;
+                /* the program must have let go of buffer 0 (as DXGI requires) */
+                probe = back;
+                r = ref(probe);
+                nw = w ? w : desc.w; nh = h ? h : desc.h; nf = fmt ? fmt : desc.format; usage = desc.usage;
+            }
+            rel(probe);
+            if (r > 2) return DXGI_ERROR_INVALID_CALL_;
+            void *b = sc_texture(dev, nw, nh, nf, usage), *f = b ? sc_texture(dev, nw, nh, nf, 0) : NULL;
+            if (!b || !f) { rel(b); rel(f); return E_OUTOFMEMORY; }
+            void *old_back = NULL, *old_front = NULL, *chk = NULL;
+            ULONG r2 = 0;
+            bool retry = false;
+            {
+                Lock l;
+                if (nw != (w ? w : desc.w) || nh != (h ? h : desc.h) || nf != (fmt ? fmt : desc.format)) {
+                    retry = true;
+                } else {
+                    chk = back;
+                    r2 = ref(chk);
+                    if (r2 <= 2) {
+                        old_back = back; old_front = front;
+                        back = b; front = f;
+                        desc.w = nw; desc.h = nh; desc.format = nf; if (count) desc.buffers = count;
+                        desc.flags = (desc.flags & 0x40 /* FRAME_LATENCY_WAITABLE_OBJECT: fixed at creation */) | (flags & ~0x40u);
+                        src_w = nw; src_h = nh;
+                        presents = 0;   /* the next present copies everything */
+                    }
+                }
+            }
+            rel(chk);
+            if (retry) { rel(b); rel(f); continue; }
+            if (r2 > 2) { rel(b); rel(f); return DXGI_ERROR_INVALID_CALL_; }
+            rel(old_back); rel(old_front);
+            return S_OK;
+        }
     }
     HRESULT WINAPI ResizeTarget(const ModeDesc *) override { return DXGI_ERROR_INVALID_CALL_; }   /* no window */
     HRESULT WINAPI GetContainingOutput(void **out) override { if (out) *out = NULL; return DXGI_ERROR_INVALID_CALL_; }
@@ -1083,18 +1113,22 @@ static_assert(sizeof(ResDesc) == 56 && sizeof(HeapProps) == 20 && sizeof(DescHea
               sizeof(Barrier) == (sizeof(void *) == 8 ? 32 : 24) && sizeof(CopyLoc) == (sizeof(void *) == 8 ? 48 : 40));
 enum { RS_PRESENT = 0, RS_RENDER_TARGET = 0x4, RS_COPY_DEST = 0x400, RS_COPY_SOURCE = 0x800 };
 int d12_fail_at = -1;   /* test hook: the next d12_buffers fails at this buffer */
-bool d12_buffers(SwapChain *sc)
+bool d12_make_buffers(void *dev, UINT n, UINT w, UINT h, UINT fmt, UINT usage, void *out[16])
 {
-    D12 *d = sc->d12;
+    for (UINT i = 0; i < 16; i++) out[i] = NULL;
     HeapProps hp = { 1 /* DEFAULT */, 0, 0, 0, 0 };
-    ResDesc rd = { 3 /* TEXTURE2D */, 0, sc->desc.w, sc->desc.h, 1, 1, sc->desc.format, 1, 0, 0, 1u /* ALLOW_RENDER_TARGET */ | (sc->desc.usage & 0x400 ? 4u : 0u) };
-    for (UINT i = 0; i < sc->desc.buffers; i++)
-        if (vf<HRESULT (WINAPI *)(void *, const HeapProps *, UINT, const ResDesc *, UINT, const void *, const GUID *, void **)>(d->dev, D12_CreateCommittedResource)(d->dev, &hp, 0, &rd, RS_PRESENT, NULL, &IID_ID3D12Resource, &d->bufs[i]) < 0
+    ResDesc rd = { 3 /* TEXTURE2D */, 0, w, h, 1, 1, fmt, 1, 0, 0, 1u /* ALLOW_RENDER_TARGET */ | (usage & 0x400 ? 4u : 0u) };
+    for (UINT i = 0; i < n; i++)
+        if (vf<HRESULT (WINAPI *)(void *, const HeapProps *, UINT, const ResDesc *, UINT, const void *, const GUID *, void **)>(dev, D12_CreateCommittedResource)(dev, &hp, 0, &rd, RS_PRESENT, NULL, &IID_ID3D12Resource, &out[i]) < 0
             || ((int)i == __atomic_load_n(&d12_fail_at, __ATOMIC_RELAXED) && __atomic_exchange_n(&d12_fail_at, -1, __ATOMIC_RELAXED) == (int)i)) {
-            for (void *&b : d->bufs) { rel(b); b = NULL; }   /* none or all: Present and GetBuffer refuse without them */
+            for (UINT j = 0; j < 16; j++) { rel(out[j]); out[j] = NULL; }   /* none or all: Present and GetBuffer refuse without them */
             return false;
         }
     return true;
+}
+bool d12_buffers(SwapChain *sc)
+{
+    return d12_make_buffers(sc->d12->dev, sc->desc.buffers, sc->desc.w, sc->desc.h, sc->desc.format, sc->desc.usage, sc->d12->bufs);
 }
 bool d12_init(SwapChain *sc)
 {
@@ -1124,28 +1158,50 @@ void d12_free(D12 *d)
     for (void *a : d->alloc) rel(a);
     rel(d->rtv_heap); rel(d->list); rel_chain(d->win); rel(d->fence); rel(d->dev); rel(d->queue);
     if (d->ev) k32_close(d->ev);
+    pthread_mutex_destroy(&d->present_lock);
     delete d;
 }
 HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags)
 {
     D12 *d = sc->d12;
-    for (;;) {
-        uint64_t fv;
-        { Lock l; fv = d->fv; }
-        d12_wait(d, fv);   /* (up to 5 s: not under the lock) */
+    tt::UnwindLock pl(d->present_lock);
+    uint64_t fv;
+    { Lock l; fv = d->fv; }
+    d12_wait(d, fv);   /* (up to 5 s: not under dcomp::lock) */
+    void *probe[16] = {}, *old_bufs[16] = {};
+    UINT nb = 0, nw = 0, nh = 0, nf = 0, usage = 0;
+    bool busy = false;
+    {
         Lock l;
-        if (d->fv != fv) continue;
-        for (UINT i = 0; i < sc->desc.buffers; i++) if (d->bufs[i]) { ref(d->bufs[i]); if (rel(d->bufs[i]) > 1) return DXGI_ERROR_INVALID_CALL_; }   /* the program must have let go of them */
-        for (void *&b : d->bufs) { rel(b); b = NULL; }
-        if (count) sc->desc.buffers = count;
-        if (w) sc->desc.w = w;
-        if (h) sc->desc.h = h;
-        if (fmt) sc->desc.format = fmt;
-        sc->desc.flags = (sc->desc.flags & 0x40) | (flags & ~0x40u);
-        sc->src_w = sc->desc.w; sc->src_h = sc->desc.h;
-        d->index = 0;
-        return d12_buffers(sc) ? S_OK : E_OUTOFMEMORY;
+        for (UINT i = 0; i < sc->desc.buffers; i++) {
+            if (d->bufs[i]) {
+                ULONG r = ref(d->bufs[i]);
+                probe[i] = d->bufs[i];
+                if (r > 2) { busy = true; break; }   /* the program must have let go of them */
+            }
+        }
+        if (!busy) {
+            for (UINT i = 0; i < 16; i++) { old_bufs[i] = d->bufs[i]; d->bufs[i] = NULL; }
+            if (count) sc->desc.buffers = count;
+            if (w) sc->desc.w = w;
+            if (h) sc->desc.h = h;
+            if (fmt) sc->desc.format = fmt;
+            sc->desc.flags = (sc->desc.flags & 0x40) | (flags & ~0x40u);
+            sc->src_w = sc->desc.w; sc->src_h = sc->desc.h;
+            d->index = 0;
+            nb = sc->desc.buffers; nw = sc->desc.w; nh = sc->desc.h; nf = sc->desc.format; usage = sc->desc.usage;
+        }
     }
+    for (void *p : probe) rel(p);
+    if (busy) return DXGI_ERROR_INVALID_CALL_;
+    for (void *b : old_bufs) rel(b);
+    void *nbufs[16] = {};
+    if (!d12_make_buffers(d->dev, nb, nw, nh, nf, usage, nbufs)) return E_OUTOFMEMORY;
+    {
+        Lock l;
+        for (UINT i = 0; i < nb; i++) d->bufs[i] = nbufs[i];
+    }
+    return S_OK;
 }
 typedef HRESULT (WINAPI *create_for_composition_t)(void *, tt::IUnknown *, const SwapDesc1 *, void *, void **);
 create_for_composition_t dxvk_create_for_composition;   /* DXVK's own entry (for devices that are not D3D11) */
@@ -1616,7 +1672,7 @@ struct DeviceV1 final : IDCompDevice1 {
 
 HRESULT core_qi(Core *c, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     GUID gid;
     if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
     void *r = NULL;
@@ -1670,17 +1726,21 @@ template <class I, DCompKind K> struct Obj : I {
         touch(); p.set(std::move(c), nf);
         return S_OK;
     }
-    HRESULT answer(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    HRESULT answer_gid(const GUID &gid, void **out, std::initializer_list<const GUID *> iids)
     {
-        if (!out) return E_POINTER;
-        GUID gid;
-        if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
         bool m = gid == IID_IUnknown;
         for (const GUID *g : iids) m = m || gid == *g;
         if (!m) { *out = NULL; return E_NOINTERFACE; }
         AddRef();
         *out = static_cast<I *>(this);
         return S_OK;
+    }
+    HRESULT answer(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        GUID gid;
+        if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
+        return answer_gid(gid, out, iids);
     }
 };
 
@@ -1706,11 +1766,11 @@ struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
     void destroy() override { rel(tex); rel(d3d); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = NULL; return E_POINTER; }
-        if (!virt && *piid == IID_IDCompositionVirtualSurface) { *out = NULL; return E_NOINTERFACE; }
-        return answer(*piid, out, { &IID_IDCompositionSurface, &IID_IDCompositionVirtualSurface });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        GUID gid;
+        if (!dcomp_read_ref(iid, &gid)) { *out = NULL; return E_POINTER; }
+        if (!virt && gid == IID_IDCompositionVirtualSurface) { *out = NULL; return E_NOINTERFACE; }
+        return answer_gid(gid, out, { &IID_IDCompositionSurface, &IID_IDCompositionVirtualSurface });
     }
     HRESULT WINAPI BeginDraw(const RECT *r, const GUID &iid, void **out, POINT *offset) override
     {
@@ -3104,6 +3164,7 @@ bool resized(Target *t)
 HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
 {
     D12 *d = sc->d12;
+    tt::UnwindLock pl(d->present_lock);
     void *src = NULL, *win = NULL;
     UINT slot = 0, cw = 0, ch = 0, src_w = 0, src_h = 0, ww = 0, wh = 0, wfmt = 0;
     SwapDesc1 sd = {};

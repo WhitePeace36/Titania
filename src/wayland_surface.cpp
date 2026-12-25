@@ -17,7 +17,7 @@ static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
         ssize_t wr;
         do { wr = pwrite(fd, &argb, 4, 0); } while (wr < 0 && errno == EINTR);
         if (wr != 4) { close(fd); return NULL; }
-        struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, 4);
+        struct wl_shm_pool *pool = wl.shm ? wl_shm_create_pool(wl.shm, fd, 4) : NULL;
         struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, argb >> 24 == 0xFF ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888) : NULL;
         if (pool) wl_shm_pool_destroy(pool);
         close(fd);
@@ -31,9 +31,9 @@ static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
     if (px == MAP_FAILED) { close(fd); return NULL; }
     for (size_t i = 0, n = (size_t)w * (size_t)h; i < n; i++) px[i] = argb;
     munmap(px, size);
-    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
-    struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, stride, argb >> 24 == 0xFF ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888);
-    wl_shm_pool_destroy(pool);
+    struct wl_shm_pool *pool = wl.shm ? wl_shm_create_pool(wl.shm, fd, (int32_t)size) : NULL;
+    struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, stride, argb >> 24 == 0xFF ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888) : NULL;
+    if (pool) wl_shm_pool_destroy(pool);
     close(fd);
     return b;
 }
@@ -2337,22 +2337,6 @@ static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint
 }
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { deco_configure };
 
-/* cb_dispatch holds tt_wl_lock around fscale_preferred: queue DPI notifications and flush them
- * in dpi_cb_after() once cb_dispatch releases tt_wl_lock (never take user32 msgq_lock under tt_wl_lock). */
-struct pending_dpi_note { tt_window *win; uint32_t dpi; };
-static std::vector<pending_dpi_note> pending_dpi_notes;
-static int pending_dpi_count;
-void tt_wl::dpi_cb_after(void)
-{
-    if (!__atomic_load_n(&pending_dpi_count, __ATOMIC_ACQUIRE)) return;
-    std::vector<pending_dpi_note> todo;
-    tt_wl_lock();
-    todo.swap(pending_dpi_notes);
-    __atomic_store_n(&pending_dpi_count, 0, __ATOMIC_RELEASE);
-    tt_wl_unlock();
-    for (const auto &n : todo) tt_user_on_dpi_changed(n.win, n.dpi);
-}
-
 namespace tt_wl {
 bool resize_for_scale_locked(struct tt_wl_window *ww, double ds)
 {
@@ -2376,11 +2360,37 @@ bool resize_for_scale_locked(struct tt_wl_window *ww, double ds)
 }
 } // namespace tt_wl
 
+/* cb_dispatch holds tt_wl_lock around fscale_preferred: defer both resize_for_scale_locked
+ * (which may drop tt_wl_lock across SHM alloc/copy/flush) and DPI notifications to dpi_cb_after()
+ * once cb_dispatch releases tt_wl_lock (never take user32 msgq_lock under tt_wl_lock). */
+struct pending_dpi_note { tt_window *win; uint32_t dpi; };
+static std::vector<pending_dpi_note> pending_dpi_notes;
+static std::vector<struct tt_wl_window *> pending_scale_resizes;
+static int pending_dpi_count;
+void tt_wl::dpi_cb_after(void)
+{
+    if (!__atomic_load_n(&pending_dpi_count, __ATOMIC_ACQUIRE)) return;
+    std::vector<pending_dpi_note> todo;
+    std::vector<struct tt_wl_window *> resizes;
+    bool need_flush = false;
+    tt_wl_lock();
+    todo.swap(pending_dpi_notes);
+    resizes.swap(pending_scale_resizes);
+    __atomic_store_n(&pending_dpi_count, 0, __ATOMIC_RELEASE);
+    for (struct tt_wl_window *ww : resizes) {
+        if (!ww->win || ww->is_popup || ww->is_layer || !tt_user32::proc_dpi_aware()) continue;
+        double ds = dpi_scale_locked(ww);
+        if (resize_for_scale_locked(ww, ds)) need_flush = true;
+    }
+    tt_wl_unlock();
+    if (need_flush) flush();
+    for (const auto &n : todo) tt_user_on_dpi_changed(n.win, n.dpi);
+}
+
 static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale120)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     if (!scale120) return;
-    bool need_flush = false;
     tt_wl_lock();
     if (f == ww->fscale) {
         double s = scale120 / 120.0;
@@ -2389,8 +2399,9 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
             ww->scale = s;
             if (wl.pointer_focus == ww) cursor_scale_changed();
             if (!ww->is_popup && !ww->is_layer && tt_user32::proc_dpi_aware()) {
-                double ds = dpi_scale_locked(ww);
-                if (resize_for_scale_locked(ww, ds)) need_flush = true;
+                if (pending_scale_resizes.empty() || pending_scale_resizes.back() != ww)
+                    pending_scale_resizes.push_back(ww);
+                __atomic_add_fetch(&pending_dpi_count, 1, __ATOMIC_RELEASE);
                 if (ww->win && ww->shown && ww->out_last) {
                     uint32_t dpi = (scale120 * 4u + 2u) / 5u;
                     pending_dpi_notes.push_back({ ww->win, dpi ? dpi : 96u });
@@ -2400,7 +2411,20 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
         }
     }
     tt_wl_unlock();
-    if (need_flush) wl_mark_flush();
+}
+void tt_wl::test_fscale_preferred(struct tt_wl_window *ww, uint32_t scale120)
+{
+    if (ww) fscale_preferred(ww, ww->fscale, scale120);
+}
+bool tt_wl::test_solid_buffer_null_pool(void)
+{
+    tt_wl_lock();
+    struct wl_shm *saved = wl.shm;
+    wl.shm = NULL;
+    struct wl_buffer *b = solid_buffer(0xFFFF0000u, 2, 2);
+    wl.shm = saved;
+    tt_wl_unlock();
+    return b == NULL;
 }
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 

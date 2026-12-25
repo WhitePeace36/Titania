@@ -108,10 +108,16 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
         bool need_flush = false;
         if ((!ww->content_fb || !ww->content_fb->obj) && wait) {   /* (ended with a detached surface: made again) */
             ensure_vk_surface(ww);
-            if (!ww->content_fb) ww->content_fb = new dmabuf_fb{};
-            ww->content_fb->obj = zwp_linux_dmabuf_v1_get_surface_feedback(wl_cb_wrap(wl.dmabuf), ww->vk_surface);
-            zwp_linux_dmabuf_feedback_v1_add_listener(ww->content_fb->obj, &dfb_listener, ww->content_fb);
-            need_flush = true;
+            if (ww->vk_surface) {
+                if (!ww->content_fb) ww->content_fb = new (std::nothrow) dmabuf_fb{};
+                if (ww->content_fb) {
+                    ww->content_fb->obj = zwp_linux_dmabuf_v1_get_surface_feedback(wl_cb_wrap(wl.dmabuf), ww->vk_surface);
+                    if (ww->content_fb->obj) {
+                        zwp_linux_dmabuf_feedback_v1_add_listener(ww->content_fb->obj, &dfb_listener, ww->content_fb);
+                        need_flush = true;
+                    }
+                }
+            }
         }
         if (need_flush) {
             tt_wl_unlock();
@@ -307,16 +313,18 @@ static void before_attach(struct wl_surface *s, bool *opaque, struct wl_buffer *
     bool was = *opaque;
     *opaque = !((dmabuf_rel *)wl_buffer_get_user_data(b))->alpha;
     if (!was || *opaque) return;
-    struct wl_region *r = wl_compositor_create_region(wl.compositor);
-    wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
-    wl_surface_set_opaque_region(s, r);
-    wl_region_destroy(r);
+    struct wl_region *r = wl.compositor ? wl_compositor_create_region(wl.compositor) : NULL;
+    if (r) {
+        wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
+        wl_surface_set_opaque_region(s, r);
+        wl_region_destroy(r);
+    }
     wl_surface_commit(s);
     wl_surface_set_opaque_region(s, NULL);
 }
 bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
 {
-    if (!wl.ok || !b) return false;
+    if (!wl.ok || !w || !b) return false;
     tt_wl_lock();
     struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;   /* DestroyWindow marks the window before taking this lock */
     bool on = ww && ww->configured && ww->shown;
@@ -326,26 +334,42 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
      * points would then be the protocol error no_acquire_point, with points we would need the object */
     if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
     if (on && ww->local_presenters > 0) on = false;
+    bool told = false;
     if (on) {
         ensure_vk_surface(ww);
-        before_attach(ww->vk_surface, &ww->remote_opaque, b);
-        own_tearing(ww, true);
-        if (sync) {
-            if (!ww->syncobj) ww->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, ww->vk_surface);
-            wp_linux_drm_syncobj_surface_v1_set_acquire_point(ww->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
-            wp_linux_drm_syncobj_surface_v1_set_release_point(ww->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
-        } else if (ww->syncobj) {   /* an implicitly synchronised frame (a second swapchain without it): no points, so no object */
-            wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL;
+        if (!ww->vk_surface) {
+            on = false;
+        } else {
+            if (sync && !ww->syncobj) ww->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, ww->vk_surface);
+            if (sync && !ww->syncobj) {
+                on = false;
+            } else {
+                before_attach(ww->vk_surface, &ww->remote_opaque, b);
+                own_tearing(ww, true);
+                if (sync) {
+                    wp_linux_drm_syncobj_surface_v1_set_acquire_point(ww->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+                    wp_linux_drm_syncobj_surface_v1_set_release_point(ww->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+                } else if (ww->syncobj) {   /* an implicitly synchronised frame (a second swapchain without it): no points, so no object */
+                    wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL;
+                }
+                wl_surface_attach(ww->vk_surface, b, 0, 0);
+                wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
+                if (frame_done) {
+                    struct wl_callback *cb = wl_surface_frame(wl_cb_wrap(ww->vk_surface));
+                    if (cb) wl_callback_add_listener(cb, &remote_frame_listener, new remote_frame{ frame_done, data });
+                }
+                if (f && f->shown && wl.presentation) {
+                    struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface);
+                    if (pfb) {
+                        wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
+                        told = true;
+                    }
+                }
+                wl_surface_commit(ww->vk_surface);
+                if (!ww->remote_content) { ww->remote_content = true; update_constraint(); }
+            }
         }
-        wl_surface_attach(ww->vk_surface, b, 0, 0);
-        wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
-        if (frame_done) wl_callback_add_listener(wl_surface_frame(wl_cb_wrap(ww->vk_surface)), &remote_frame_listener, new remote_frame{ frame_done, data });
-        if (f && f->shown && wl.presentation)
-            wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->vk_surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
-        wl_surface_commit(ww->vk_surface);
-        if (!ww->remote_content) { ww->remote_content = true; update_constraint(); }
     }
-    bool told = on && f && f->shown && wl.presentation;
     tt_wl_unlock();
     if (on) flush();
     if (on && f && f->shown && !told) f->shown(f->shown_data, 0, 0);   /* no wp_presentation: never known */

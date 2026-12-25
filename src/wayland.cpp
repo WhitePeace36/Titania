@@ -755,7 +755,49 @@ void tt_wl::pace_detach(struct tt_wl_window *ww)
  * number of values written, -1 on misuse */
 int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
 {
-    if (!ww || !out || max < 0 || op < 0 || op > 3) return -1;
+    if (!ww || !out || max < 0 || op < 0 || op > 5) return -1;
+    if (op == 4) {
+        if (max < 6) return -1;
+        uint32_t s120 = (uint32_t)out[0];
+        int orig_w = 0, mid_w = 0, after_w = 0, after_h = 0, app_w = 0, app_h = 0;
+        tt_wl_lock();   /* simulate cb_dispatch holding wl.lock (depth 1) */
+        orig_w = ww->surf_w;
+        app_w = ww->app_w; app_h = ww->app_h;
+        test_fscale_preferred(ww, s120);
+        mid_w = ww->surf_w;
+        tt_wl_unlock();
+        dpi_cb_after();
+        tt_wl_lock();
+        after_w = ww->surf_w; after_h = ww->surf_h;
+        tt_wl_unlock();
+        out[0] = orig_w; out[1] = mid_w; out[2] = after_w; out[3] = after_h; out[4] = app_w; out[5] = app_h;
+        return 6;
+    }
+    if (op == 5) {
+        if (max < 3) return -1;
+        bool r_present = !tt_wl_present_buffer(NULL, (struct wl_buffer *)(uintptr_t)1, 16, 16, NULL, NULL, NULL);
+        bool r_solid = test_solid_buffer_null_pool();
+        /* simulate ensure_vk_surface leaving ww->vk_surface == NULL (detached win / compositor disconnect) */
+        tt_wl_lock();
+        struct wl_surface *saved_vk = ww->vk_surface;
+        tt_window *saved_win = ww->win;
+        struct dmabuf_fb *saved_fb = ww->content_fb;
+        ww->vk_surface = NULL;
+        ww->content_fb = NULL;
+        ww->win = NULL;
+        tt_wl_unlock();
+        std::vector<tt_dmabuf_fmt> fmts;
+        (void)tt_wl_dmabuf_window_formats(saved_win, &fmts, true);
+        tt_wl_lock();
+        ww->win = saved_win;
+        ww->vk_surface = saved_vk;
+        ww->content_fb = saved_fb;
+        tt_wl_unlock();
+        out[0] = r_present ? 1 : 0;
+        out[1] = r_solid ? 1 : 0;
+        out[2] = 1;
+        return 3;
+    }
     tt_wl_lock();
     int n = 0;
     if (op == 3) { ww->test_replace = true; tt_wl_unlock(); return 0; }   /* the next hide replaces the surface */

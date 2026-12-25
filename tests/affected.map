@@ -13328,3 +13328,10 @@ tests/test_h12_w3c_avi_dmus_1440.c   ^test_h12_w3c_avi_dmus_1440\b
 # test_h13_w1a_vulkan_1440: Hunt-13 Wave 1A Vulkan & WSI (H13G-1/5/6/7/12)
 src/vulkan.cpp                       ^test_h13_w1a_vulkan_1440\b
 tests/test_h13_w1a_vulkan_1440.c     ^test_h13_w1a_vulkan_1440\b
+# test_h13_w1b_dcomp_wl_1440: Hunt-13 Wave 1B DComp & Wayland WSI (H13G-2/3/4/8/11/13)
+src/dcomp.cpp                        ^test_h13_w1b_dcomp_wl_1440\b
+src/wayland.cpp                      ^test_h13_w1b_dcomp_wl_1440\b
+src/wayland_surface.cpp              ^test_h13_w1b_dcomp_wl_1440\b
+src/wayland_foreign.cpp              ^test_h13_w1b_dcomp_wl_1440\b
+src/wayland_internal.h               ^test_h13_w1b_dcomp_wl_1440\b
+tests/test_h13_w1b_dcomp_wl_1440.c   ^test_h13_w1b_dcomp_wl_1440\b
