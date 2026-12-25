@@ -3452,6 +3452,12 @@ unsigned char *buffer_end_of(const ULONG *flags, unsigned char *buf)
     return be;
 }
 Wire make_wire(const ULONG *flags, unsigned char *buf) { return Wire{ buf, buffer_end_of(flags, buf), 0 }; }
+bool um_check_write(const ULONG *flags, unsigned char *raw_buf, unsigned char *aligned_buf, size_t need)
+{
+    unsigned char *end = buffer_end_of(flags, raw_buf);
+    if (end && (aligned_buf > end || (size_t)(end - aligned_buf) < need)) return false;
+    return tt_mem_writable(aligned_buf, need);
+}
 
 /* ---- Property conversion helpers (matching ole32_propset.cpp PV layout) ---- */
 struct PV_ {
@@ -5350,8 +5356,8 @@ static WINAPI ULONG tt_SNB_UserSize(ULONG *flags, ULONG start, WCHAR ***psnb)
 }
 static WINAPI unsigned char *tt_SNB_UserMarshal(ULONG *flags, unsigned char *buf, WCHAR ***psnb)
 {
-    (void)flags;
     if (!buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+    unsigned char *raw_buf = buf;
     buf = um_align(buf, 3);
     WCHAR **snb = nullptr;
     if (psnb) {
@@ -5359,60 +5365,69 @@ static WINAPI unsigned char *tt_SNB_UserMarshal(ULONG *flags, unsigned char *buf
         memcpy(&snb, psnb, sizeof(snb));
     }
     if (!snb) {
-        if (!tt_mem_writable(buf, 12)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return buf; }
+        if (!um_check_write(flags, raw_buf, buf, 12)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return buf; }
         um_put<DWORD>(buf, 0);
         um_put<DWORD>(buf, 0);
         um_put<DWORD>(buf, 0);
         return buf;
     }
-    /* Snapshot strings once into a bounded host buffer to prevent guest TOCTOU length growth. */
-    constexpr uint64_t MAX_SNB_CHARS = 4u << 20;
-    tt::TryBuf snap;
-    uint64_t total_chars = 0, cnt = 0;
-    for (WCHAR **p = snb; ; p++) {
-        if (!tt_mem_readable(p, sizeof(*p))) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return buf; }
-        const WCHAR *s = nullptr;
-        memcpy(&s, p, sizeof(s));
-        if (!s) break;
-        if (cnt >= 65535 || total_chars >= MAX_SNB_CHARS) { raise_rpc(ndr::RPC_S_INVALID_BOUND); return buf; }
-        size_t rem = (size_t)(MAX_SNB_CHARS - total_chars);
-        size_t slen = 0;
-        if (!tt_safe_wcsnlen(s, rem, &slen)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return buf; }
-        if (slen >= rem) { raise_rpc(ndr::RPC_S_INVALID_BOUND); return buf; }
-        /* Copy fault-safely from guest and stop at any concurrent NUL so cnt matches NUL-terminated entries. */
-        size_t copied = 0;
-        bool ended = false;
-        WCHAR chunk[512];
-        while (copied < slen && !ended) {
-            size_t want = slen - copied;
-            if (want > 512) want = 512;
-            if (!tt_peek_copy(chunk, s + copied, want * sizeof(WCHAR))) {
-                raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
-                return buf;
+    /* Snapshot strings once into a bounded host buffer to prevent guest TOCTOU length growth;
+     * defer raise_rpc until after TryBuf is destroyed so SEH unwind cannot leak snap. */
+    DWORD err = 0;
+    {
+        constexpr uint64_t MAX_SNB_CHARS = 4u << 20;
+        tt::TryBuf snap;
+        uint64_t total_chars = 0, cnt = 0;
+        for (WCHAR **p = snb; ; p++) {
+            if (!tt_mem_readable(p, sizeof(*p))) { err = ndr::RPC_X_BAD_STUB_DATA; break; }
+            const WCHAR *s = nullptr;
+            memcpy(&s, p, sizeof(s));
+            if (!s) break;
+            if (cnt >= 65535 || total_chars >= MAX_SNB_CHARS) { err = ndr::RPC_S_INVALID_BOUND; break; }
+            size_t rem = (size_t)(MAX_SNB_CHARS - total_chars);
+            size_t slen = 0;
+            if (!tt_safe_wcsnlen(s, rem, &slen)) { err = ndr::RPC_X_BAD_STUB_DATA; break; }
+            if (slen >= rem) { err = ndr::RPC_S_INVALID_BOUND; break; }
+            /* Copy fault-safely from guest and stop at any concurrent NUL so cnt matches NUL-terminated entries. */
+            size_t copied = 0;
+            bool ended = false;
+            WCHAR chunk[512];
+            while (copied < slen && !ended) {
+                size_t want = slen - copied;
+                if (want > 512) want = 512;
+                if (!tt_peek_copy(chunk, s + copied, want * sizeof(WCHAR))) {
+                    err = ndr::RPC_X_BAD_STUB_DATA;
+                    break;
+                }
+                size_t take = 0;
+                while (take < want && chunk[take] != 0) take++;
+                if (take && !snap.append(chunk, take * sizeof(WCHAR))) {
+                    err = ndr::RPC_S_OUT_OF_MEMORY;
+                    break;
+                }
+                copied += take;
+                if (take < want) ended = true;
             }
-            size_t take = 0;
-            while (take < want && chunk[take] != 0) take++;
-            if (take && !snap.append(chunk, take * sizeof(WCHAR))) {
-                raise_rpc(ndr::RPC_S_OUT_OF_MEMORY);
-                return buf;
-            }
-            copied += take;
-            if (take < want) ended = true;
+            if (err) break;
+            WCHAR nul = 0;
+            if (!snap.append(&nul, sizeof(nul))) { err = ndr::RPC_S_OUT_OF_MEMORY; break; }
+            total_chars += (uint64_t)copied + 1ull;
+            cnt++;
         }
-        WCHAR nul = 0;
-        if (!snap.append(&nul, sizeof(nul))) { raise_rpc(ndr::RPC_S_OUT_OF_MEMORY); return buf; }
-        total_chars += (uint64_t)copied + 1ull;
-        cnt++;
+        if (!err && !um_check_write(flags, raw_buf, buf, 12 + snap.size()))
+            err = ndr::RPC_X_BAD_STUB_DATA;
+        if (!err) {
+            /* Windows RemSNB: ulCntStr = total WCHARs, ulCntChar = string count, then conformant WCHAR count */
+            um_put<DWORD>(buf, (DWORD)total_chars);
+            um_put<DWORD>(buf, (DWORD)cnt);
+            um_put<DWORD>(buf, (DWORD)total_chars);
+            if (snap.size()) {
+                memcpy(buf, snap.data(), snap.size());
+                buf += snap.size();
+            }
+        }
     }
-    if (!tt_mem_writable(buf, 12 + snap.size())) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return buf; }
-    /* Windows RemSNB: ulCntStr = total WCHARs, ulCntChar = string count, then conformant WCHAR count */
-    um_put<DWORD>(buf, (DWORD)total_chars);
-    um_put<DWORD>(buf, (DWORD)cnt);
-    um_put<DWORD>(buf, (DWORD)total_chars);
-    if (snap.size()) {
-        memcpy(buf, snap.data(), snap.size());
-        buf += snap.size();
-    }
+    if (err) raise_rpc(err);
     return buf;
 }
 static void snb_unmarshal_w(const ULONG *flags, Wire &w, WCHAR ***psnb)
@@ -5561,27 +5576,22 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserMarshal(ULONG *flags, unsigned cha
 }
 static void release_um_payload_ctx(DWORD ctx, STGMEDIUM_ &med)
 {
-    if (!med.tymed) return;
-    if (med.tymed == 4 /* TYMED_ISTREAM */) {
-        if (med.u.pstm) {
-            if (tt_probe_com_iface(med.u.pstm, 3, true)) { tt::AppCall app; med.u.pstm->Release(); }
-            med.u.pstm = nullptr;
-        }
-    } else if (med.tymed == 8 /* TYMED_ISTORAGE */) {
-        if (med.u.pstg) {
-            if (tt_probe_com_iface(med.u.pstg, 3, true)) { tt::AppCall app; med.u.pstg->Release(); }
-            med.u.pstg = nullptr;
-        }
-    } else if (med.tymed == 2 /* TYMED_FILE */) {
-        if (!med.pUnkForRelease && med.u.lpszFileName) { co_free(med.u.lpszFileName); med.u.lpszFileName = nullptr; }
-    } else if ((med.tymed == 1 || med.tymed == 16 || med.tymed == 32 || med.tymed == 64) &&
-               ctx != MSHCTX_INPROC_ && !med.pUnkForRelease) {
-        STGMEDIUM_ u = med;
-        u.pUnkForRelease = nullptr;
-        release_med_full(u);
-    }
+    DWORD ty = med.tymed;
+    if (!ty) return;
+    STGMEDIUM_ local = med;
     med.tymed = 0;
     med.u.hGlobal = nullptr;
+    if (ty == 4 /* TYMED_ISTREAM */) {
+        if (local.u.pstm && tt_probe_com_iface(local.u.pstm, 3, true)) { tt::AppCall app; local.u.pstm->Release(); }
+    } else if (ty == 8 /* TYMED_ISTORAGE */) {
+        if (local.u.pstg && tt_probe_com_iface(local.u.pstg, 3, true)) { tt::AppCall app; local.u.pstg->Release(); }
+    } else if (ty == 2 /* TYMED_FILE */) {
+        if (!local.pUnkForRelease && local.u.lpszFileName) co_free(local.u.lpszFileName);
+    } else if ((ty == 1 || ty == 16 || ty == 32 || ty == 64) &&
+               ctx != MSHCTX_INPROC_ && !local.pUnkForRelease) {
+        local.pUnkForRelease = nullptr;
+        release_med_full(local);
+    }
 }
 static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned char *buf, STGMEDIUM_ *m)
 {
@@ -5597,12 +5607,16 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
     UmTmp *ut = new (std::nothrow) UmTmp{ um_ctx(flags), {} };
     if (!ut) { raise_rpc(ndr::RPC_S_OUT_OF_MEMORY); return w.p; }
     tt::UnwindUndo ut_u(ut, [](void *p) {
-        auto *u = static_cast<UmTmp *>(p);
-        release_um_payload_ctx(u->ctx, u->med);
-        if (u->med.pUnkForRelease && tt_probe_com_iface(u->med.pUnkForRelease, 3, true)) {
-            tt::AppCall app; u->med.pUnkForRelease->Release();
-        }
-        delete u;
+        UmTmp local = *static_cast<UmTmp *>(p);
+        delete static_cast<UmTmp *>(p);
+        tt::IUnknown *unk = local.med.pUnkForRelease;
+        local.med.pUnkForRelease = nullptr;
+        tt::UnwindUndo unk_u(unk, [](void *q) {
+            if (q && tt_probe_com_iface(q, 3, true)) { tt::AppCall app; static_cast<tt::IUnknown *>(q)->Release(); }
+        });
+        release_um_payload_ctx(local.ctx, local.med);
+        unk_u.end();
+        if (unk && tt_probe_com_iface(unk, 3, true)) { tt::AppCall app; unk->Release(); }
     });
     ut->med.tymed = tymed;
     switch (tymed) {
@@ -5642,9 +5656,10 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
     default: break;
     }
     if (w.err) {
+        UmTmp local = *ut;
         ut_u.end();
-        release_um_payload_ctx(ut->ctx, ut->med);
         delete ut;
+        release_um_payload_ctx(local.ctx, local.med);
         raise_rpc(w.err);
         return w.p;
     }
@@ -5659,10 +5674,11 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
         ut_u.end();
         delete ut;
     } else {
-        ut_u.end();
         release_um_payload_ctx(ut->ctx, ut->med);
-        if (ut->med.pUnkForRelease && tt_probe_com_iface(ut->med.pUnkForRelease, 3, true)) { tt::AppCall app; ut->med.pUnkForRelease->Release(); }
+        tt::IUnknown *unk = ut->med.pUnkForRelease;
+        ut_u.end();
         delete ut;
+        if (unk && tt_probe_com_iface(unk, 3, true)) { tt::AppCall app; unk->Release(); }
     }
     return w.p;
 }
@@ -5707,12 +5723,6 @@ static WINAPI ULONG tt_HMONITOR_UserSize(ULONG *flags, ULONG start, HANDLE *h)
     }
     if (err) raise_rpc(err);
     return sz;
-}
-static bool um_check_write(const ULONG *flags, unsigned char *raw_buf, unsigned char *aligned_buf, size_t need)
-{
-    unsigned char *end = buffer_end_of(flags, raw_buf);
-    if (end && (aligned_buf > end || (size_t)(end - aligned_buf) < need)) return false;
-    return tt_mem_writable(aligned_buf, need);
 }
 static WINAPI unsigned char *tt_HMONITOR_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {

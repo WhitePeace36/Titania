@@ -83,6 +83,7 @@ typedef unsigned char *(WINAPI *pfn_STGMEDIUM_UserUnmarshal)(ULONG *, unsigned c
 typedef void (WINAPI *pfn_STGMEDIUM_UserFree)(ULONG *, STGMEDIUM *);
 typedef HRESULT (WINAPI *pfn_StgCreateDocfileOnILockBytes)(ILockBytes *, DWORD, DWORD, IStorage **);
 typedef HRESULT (WINAPI *pfn_StgCreatePropSetStg)(IStorage *, DWORD, IPropertySetStorage **);
+typedef HRESULT (WINAPI *pfn_StgOpenPropStg)(IUnknown *, const FMTID *, DWORD, DWORD, IPropertyStorage **);
 typedef HRESULT (WINAPI *pfn_CreateDataCache)(IUnknown *, REFCLSID, REFIID, void **);
 typedef HRESULT (WINAPI *pfn_OleConvertIStorageToOLESTREAM)(IStorage *, LPOLESTREAM);
 typedef HRESULT (WINAPI *pfn_OleConvertOLESTREAMToIStorage)(LPOLESTREAM, IStorage *, const DVTARGETDEVICE *);
@@ -105,6 +106,7 @@ static pfn_STGMEDIUM_UserUnmarshal f_STGMEDIUM_UserUnmarshal;
 static pfn_STGMEDIUM_UserFree f_STGMEDIUM_UserFree;
 static pfn_StgCreateDocfileOnILockBytes f_StgCreateDocfileOnILockBytes;
 static pfn_StgCreatePropSetStg f_StgCreatePropSetStg;
+static pfn_StgOpenPropStg f_StgOpenPropStg;
 static pfn_CreateDataCache f_CreateDataCache;
 static pfn_OleConvertIStorageToOLESTREAM f_OleConvertIStorageToOLESTREAM;
 static pfn_OleConvertOLESTREAMToIStorage f_OleConvertOLESTREAMToIStorage;
@@ -244,6 +246,41 @@ static void test_h13o_1_snb(void)
         CloseHandle(th);
     }
     CHECK(mismatch == 0, "H13O-1 SNB_UserMarshal TOCTOU mismatch=%d", mismatch);
+
+    /* R1-1: SNB_UserMarshal honors USER_MARSHAL_CB::BufferEnd and frees snap before raise_rpc */
+    {
+        MIDL_STUB_MESSAGE stub;
+        memset(&stub, 0, sizeof(stub));
+        stub.BufferStart = wire;
+        stub.BufferEnd = wire + 16; /* too small for "Alpha" (needs 12 + 12 = 24) */
+        USER_MARSHAL_CB cb;
+        memset(&cb, 0, sizeof(cb));
+        cb.Flags = MAKELONG(MSHCTX_LOCAL, 0);
+        cb.pStubMsg = &stub;
+        cb.Signature = 0x55535243u;
+        memset(wire, 0xAA, 64);
+        SEH_ARM(0xFFFFFFFFu);
+        if (setjmp(g_seh_jmp) == 0) {
+            (void)f_SNB_UserMarshal(&cb.Flags, wire, &good_snb);
+            SEH_DISARM();
+            CHECK(0, "H13O-1 R1-1 SNB_UserMarshal BufferEnd overflow should raise");
+        } else {
+            CHECK(g_seh_got == 1783u && wire[16] == 0xAA,
+                  "H13O-1 R1-1 SNB_UserMarshal BufferEnd got 0x%lx byte16=0x%02x",
+                  (unsigned long)g_seh_got, wire[16]);
+        }
+        /* Second entry unmapped after first appended -> must raise 1783 without leaking snap */
+        WCHAR *partial_arr[3] = { s1, (WCHAR *)g_noaccess, NULL };
+        SNB partial_snb = partial_arr;
+        SEH_ARM(0xFFFFFFFFu);
+        if (setjmp(g_seh_jmp) == 0) {
+            (void)f_SNB_UserMarshal(&flags, wire, &partial_snb);
+            SEH_DISARM();
+            CHECK(0, "H13O-1 R1-1 SNB_UserMarshal 2nd entry unmapped should raise");
+        } else {
+            CHECK(g_seh_got == 1783u, "H13O-1 R1-1 SNB_UserMarshal 2nd entry got 0x%lx", (unsigned long)g_seh_got);
+        }
+    }
 }
 
 /* ================================================================== H13O-8: PropSetStg */
@@ -394,6 +431,7 @@ static void test_h13o_8_propsetstg(void)
 typedef struct {
     IUnknown iface;
     LONG refs;
+    int *arm_on_qi;
 } MockUnk;
 
 static HRESULT WINAPI munk_qi(IUnknown *s, REFIID iid, void **out)
@@ -402,7 +440,12 @@ static HRESULT WINAPI munk_qi(IUnknown *s, REFIID iid, void **out)
     *out = NULL;
     return E_NOINTERFACE;
 }
-static ULONG WINAPI munk_addref(IUnknown *s) { return (ULONG)InterlockedIncrement(&((MockUnk *)s)->refs); }
+static ULONG WINAPI munk_addref(IUnknown *s)
+{
+    MockUnk *u = (MockUnk *)s;
+    if (u->arm_on_qi) { *u->arm_on_qi = 1; u->arm_on_qi = NULL; }
+    return (ULONG)InterlockedIncrement(&u->refs);
+}
 static ULONG WINAPI munk_release(IUnknown *s) { return (ULONG)InterlockedDecrement(&((MockUnk *)s)->refs); }
 static IUnknownVtbl g_munk_vtbl = { munk_qi, munk_addref, munk_release };
 
@@ -441,6 +484,8 @@ typedef struct {
     LONG refs;
     DWORD throw_read;
     DWORD size_bytes;
+    int throw_release_at;
+    DWORD throw_release_code;
 } MockStream;
 
 static HRESULT WINAPI mstm_qi(IStream *s, REFIID iid, void **out)
@@ -452,7 +497,20 @@ static HRESULT WINAPI mstm_qi(IStream *s, REFIID iid, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI mstm_addref(IStream *s) { return (ULONG)InterlockedIncrement(&((MockStream *)s)->refs); }
-static ULONG WINAPI mstm_release(IStream *s) { return (ULONG)InterlockedDecrement(&((MockStream *)s)->refs); }
+static ULONG WINAPI mstm_release(IStream *s)
+{
+    MockStream *ms = (MockStream *)s;
+    LONG r = InterlockedDecrement(&ms->refs);
+    if (ms->throw_release_code && ms->throw_release_at > 0) {
+        ms->throw_release_at--;
+        if (ms->throw_release_at == 0) {
+            DWORD c = ms->throw_release_code;
+            ms->throw_release_code = 0;
+            RaiseException(c, 0, 0, NULL);
+        }
+    }
+    return (ULONG)r;
+}
 static HRESULT WINAPI mstm_read(IStream *s, void *pv, ULONG cb, ULONG *got)
 {
     MockStream *ms = (MockStream *)s;
@@ -709,6 +767,50 @@ static void test_h13o_13_ole32_ext(void)
             /* Marshal added +1 ref to stm (baseline 1 -> 2); unmarshal took it and UnwindUndo must release it back to 1 */
             CHECK(stm.refs == 1, "H13O-13 STGMEDIUM_UserUnmarshal leaked tmp.pstm: refs=%ld", (long)stm.refs);
         }
+
+        /* R1-3: STGMEDIUM_UserUnmarshal(..., NULL) where pstm->Release throws SEH must still release pUnkForRelease */
+        {
+            MockStream stm_r = { { &g_mstm_vtbl }, 1, 0, 0, 0, 0 };
+            MockUnk unk_r = { { &g_munk_vtbl }, 1, NULL };
+            STGMEDIUM mr;
+            memset(&mr, 0, sizeof(mr));
+            mr.tymed = TYMED_ISTREAM;
+            mr.pstm = &stm_r.iface;
+            mr.pUnkForRelease = &unk_r.iface;
+            memset(buf, 0, sizeof(buf));
+            (void)f_STGMEDIUM_UserMarshal(&flags, buf, &mr);
+            /* Arm pstm->Release() throw only after pUnkForRelease has been unmarshaled (via unk_r::QI) */
+            stm_r.throw_release_code = 0xE1300023u;
+            unk_r.arm_on_qi = &stm_r.throw_release_at;
+            SEH_ARM(0xE1300023u);
+            if (setjmp(g_seh_jmp) == 0) {
+                (void)f_STGMEDIUM_UserUnmarshal(&flags, buf, NULL);
+                SEH_DISARM();
+                CHECK(0, "H13O-13 R1-3 STGMEDIUM_UserUnmarshal(NULL) expected SEH from pstm->Release");
+            } else {
+                CHECK(g_seh_got == 0xE1300023u, "H13O-13 R1-3 caught SEH");
+            }
+            CHECK(unk_r.refs == 1, "H13O-13 R1-3 STGMEDIUM_UserUnmarshal(NULL) leaked pUnkForRelease: refs=%ld", (long)unk_r.refs);
+            CHECK(stm_r.refs == 1, "H13O-13 R1-3 STGMEDIUM_UserUnmarshal(NULL) stm_r refs=%ld", (long)stm_r.refs);
+        }
+    }
+
+    /* R1-2: StgOpenPropStg(PROPSETFLAG_NONSIMPLE) where s->Release() throws SEH after new PropStg must release both h and PropStg */
+    {
+        MockStream contents_stm = { { &g_mstm_vtbl }, 1, 0, 0, 1, 0xE1300022u };
+        MockStorage holder_stg = { { &g_mstg_vtbl }, 1, &contents_stm };
+        IPropertyStorage *ps = (IPropertyStorage *)(uintptr_t)0x1234;
+        SEH_ARM(0xE1300022u);
+        if (setjmp(g_seh_jmp) == 0) {
+            (void)f_StgOpenPropStg((IUnknown *)&holder_stg.iface, &kFMTID_Summary, PROPSETFLAG_NONSIMPLE, 0, &ps);
+            SEH_DISARM();
+            CHECK(0, "H13O-8 R1-2 StgOpenPropStg expected SEH from s->Release");
+        } else {
+            CHECK(g_seh_got == 0xE1300022u, "H13O-8 R1-2 caught SEH");
+        }
+        CHECK(ps == NULL, "H13O-8 R1-2 *out stayed NULL");
+        CHECK(holder_stg.refs == 1, "H13O-8 R1-2 StgOpenPropStg leaked holder_stg/PropStg: refs=%ld", (long)holder_stg.refs);
+        CHECK(contents_stm.refs == 1, "H13O-8 R1-2 StgOpenPropStg leaked contents_stm: refs=%ld", (long)contents_stm.refs);
     }
 }
 
@@ -1223,6 +1325,7 @@ int main(void)
     LOAD(ole32, STGMEDIUM_UserFree);
     LOAD(ole32, StgCreateDocfileOnILockBytes);
     LOAD(ole32, StgCreatePropSetStg);
+    LOAD(ole32, StgOpenPropStg);
     LOAD(ole32, CreateDataCache);
     LOAD(ole32, OleConvertIStorageToOLESTREAM);
     LOAD(ole32, OleConvertOLESTREAMToIStorage);

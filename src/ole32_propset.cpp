@@ -1540,17 +1540,23 @@ public:
             IStream *s = nullptr;
             static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
             { tt::CallOut app; hr = sub->CreateStream(contents, sm | STGM_CREATE, 0, 0, &s); }
+            PropStg *p = nullptr;
             if (hr >= 0 && s) {
                 tt::UnwindUndo s_u(s, unwind_release_unk);
                 if (!tt_probe_com_slots(s, {1, 2}, false)) hr = E_POINTER;
-                else *out = new_set(s, sub, fmtid, pclsid, flags, mode, false, &hr);
+                else p = new_set(s, sub, fmtid, pclsid, flags, mode, false, &hr);
+                tt::UnwindUndo p_u(p, unwind_release_unk);
                 s_u.end();
                 tt::com_release_safe(s);
+                sub_u.end();
+                tt::com_release_safe(sub);
+                sub = nullptr;
+                p_u.end();
+                *out = p;
             } else if (hr >= 0) {
                 hr = E_FAIL;
             }
-            sub_u.end();
-            tt::com_release_safe(sub);
+            if (sub) { sub_u.end(); tt::com_release_safe(sub); }
             if (hr < 0 && tt_probe_com_slots(stg, {12}, false)) { tt::CallOut app; stg->DestroyElement((const WCHAR *)name.c_str()); }
             return hr < 0 ? hr : S_OK;
         }
@@ -1587,9 +1593,11 @@ public:
             return E_POINTER;
         }
         PropStg *p = new_set(s, nullptr, fmtid, pclsid, flags, mode, keep, &hr);
+        tt::UnwindUndo p_u(p, unwind_release_unk);
         s_u.end();
         tt::com_release_safe(s);
         if (!p && !keep && tt_probe_com_slots(stg, {12}, false)) { tt::CallOut app; stg->DestroyElement((const WCHAR *)name.c_str()); }   /* no set that is not one */
+        p_u.end();
         *out = p;
         return p ? S_OK : hr;
     }
@@ -1639,11 +1647,11 @@ public:
             return E_POINTER;
         }
         PropStg *p = new (std::nothrow) PropStg(s, sub, fmtid, flags, mode);
+        tt::UnwindUndo p_u(p, unwind_release_unk);
         s_u.end();
         tt::com_release_safe(s);
         if (sub) { sub_u.end(); tt::com_release_safe(sub); }
         if (!p) return E_OUTOFMEMORY;
-        tt::UnwindUndo p_u(p, unwind_release_unk);
         if ((hr = p->load()) < 0 || !p->found) { p_u.end(); p->Release(); return hr < 0 ? hr : cfb::STG_E_FILENOTFOUND; }
         p_u.end();
         *out = p;
@@ -1669,10 +1677,10 @@ public:
             tt::UnwindUndo s_u(s, unwind_release_unk);
             if (!tt_probe_com_slots(s, {1, 2}, false)) { s_u.end(); tt::com_release_safe(s); return E_POINTER; }
             PropStg *p = new (std::nothrow) PropStg(s, nullptr, FMTID_DocSummaryInformation_, 0, STGM_READWRITE);
+            tt::UnwindUndo p_u(p, unwind_release_unk);
             s_u.end();
             tt::com_release_safe(s);
             if (!p) return E_OUTOFMEMORY;
-            tt::UnwindUndo p_u(p, unwind_release_unk);
             hr = p->load();
             if (hr >= 0) {
                 bool had = false;
@@ -1824,11 +1832,15 @@ static WINAPI HRESULT tt_StgCreatePropStg(tt::IUnknown *unk, const GUID *fmtid, 
     HRESULT hr = set_stream(unk, flags, true, &s, &h);
     if (hr < 0) return hr;
     tt::UnwindUndo s_u(s, unwind_release_unk), h_u(h, unwind_release_unk);
-    *out = static_cast<IPropertyStorage_ *>(new_set(s, h, fid, clsid ? &cid : nullptr, flags, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, false, &hr));
-    s_u.end(); h_u.end();
+    PropStg *p = new_set(s, h, fid, clsid ? &cid : nullptr, flags, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, false, &hr);
+    tt::UnwindUndo p_u(p, unwind_release_unk);
+    s_u.end();
     tt::com_release_safe(s);
+    h_u.end();
     tt::com_release_safe(h);
-    return *out ? S_OK : hr;
+    p_u.end();
+    *out = static_cast<IPropertyStorage_ *>(p);
+    return p ? S_OK : hr;
 }
 
 static WINAPI HRESULT tt_StgOpenPropStg(tt::IUnknown *unk, const GUID *fmtid, DWORD flags, DWORD reserved, void **out)
@@ -1845,11 +1857,12 @@ static WINAPI HRESULT tt_StgOpenPropStg(tt::IUnknown *unk, const GUID *fmtid, DW
     if (hr < 0) return hr;
     tt::UnwindUndo s_u(s, unwind_release_unk), h_u(h, unwind_release_unk);
     PropStg *p = new (std::nothrow) PropStg(s, h, fid, flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_UNBUFFERED), STGM_READWRITE | STGM_SHARE_EXCLUSIVE);
-    s_u.end(); h_u.end();
+    tt::UnwindUndo p_u(p, unwind_release_unk);
+    s_u.end();
     tt::com_release_safe(s);
+    h_u.end();
     tt::com_release_safe(h);
     if (!p) return E_OUTOFMEMORY;
-    tt::UnwindUndo p_u(p, unwind_release_unk);
     if ((hr = p->load()) < 0) { p_u.end(); p->Release(); return hr; }
     p_u.end();
     *out = static_cast<IPropertyStorage_ *>(p);
