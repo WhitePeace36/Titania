@@ -8,8 +8,11 @@
  * and comparison/free routines matching Windows msasn1.h / msber.h ABI.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -365,7 +368,22 @@ static_assert(sizeof(ASN1encoding_s) == (TT_64 ? 64 : 48), "ASN1encoding_s size"
 static_assert(sizeof(ASN1decoding_s) == (TT_64 ? 56 : 44), "ASN1decoding_s size");
 static_assert(sizeof(ASN1optionparam_t) == (TT_64 ? 24 : 12), "ASN1optionparam_t size");
 
-/* Internal extended encoder/decoder wrappers (public struct at offset 0!) */
+/* Internal extended module/encoder/decoder wrappers (public struct at offset 0!) */
+struct ModuleImpl {
+    ASN1module_s pub;
+    ASN1uint32_t cpdus;
+    ASN1BerEncFun_t *ber_enc;
+    ASN1BerDecFun_t *ber_dec;
+    ASN1FreeFun_t *free_fns;
+    ASN1uint32_t *struct_sizes;
+};
+static_assert(offsetof(ModuleImpl, pub) == 0, "ModuleImpl::pub must be at offset 0");
+
+static inline bool asn1_code_callable(const void *p)
+{
+    return p && (tt_code_is_titania(p) || tt_code_executable(p));
+}
+
 struct EncoderImpl {
     ASN1encoding_s pub;
     ASN1encoding_t parent;
@@ -1169,8 +1187,19 @@ static WINAPI ASN1module_t tt_ASN1_CreateModule(
     bool is_ber = (eRule & ASN1_BER_RULE_) != 0 && (eRule & ~ASN1_BER_RULE_) == 0;
     if (eRule != 0 && !is_per && !is_ber) return nullptr;
 
-    auto *mod = (ASN1module_s *)calloc(1, sizeof(ASN1module_s));
-    if (!mod) return nullptr;
+    size_t fn_bytes = 0, sz_bytes = 0, extra = 0, total = sizeof(ModuleImpl);
+    if (cPDU) {
+        if (!tt::checked_mul<size_t>(cPDU, sizeof(void *), &fn_bytes) ||
+            !tt::checked_mul<size_t>(cPDU, sizeof(ASN1uint32_t), &sz_bytes) ||
+            !tt::checked_mul<size_t>(is_ber ? 3u : 1u, fn_bytes, &extra) ||
+            !tt::checked_add<size_t>(extra, sz_bytes, &extra) ||
+            !tt::checked_add<size_t>(total, extra, &total))
+            return nullptr;
+    }
+
+    auto *impl = (ModuleImpl *)calloc(1, total);
+    if (!impl) return nullptr;
+    ASN1module_s *mod = &impl->pub;
     mod->nModuleName = nModuleName;
     mod->eRule = eRule;
     mod->dwFlags = dwFlags;
@@ -1182,6 +1211,29 @@ static WINAPI ASN1module_t tt_ASN1_CreateModule(
     if (is_ber) {
         mod->BER.apfnEncoder = (const ASN1BerEncFun_t *)apfnEncoder;
         mod->BER.apfnDecoder = (const ASN1BerDecFun_t *)apfnDecoder;
+    }
+    impl->cpdus = cPDU;
+    if (cPDU) {
+        uint8_t *tail = (uint8_t *)(impl + 1);
+        if (is_ber) {
+            impl->ber_enc = (ASN1BerEncFun_t *)tail;
+            tail += fn_bytes;
+            impl->ber_dec = (ASN1BerDecFun_t *)tail;
+            tail += fn_bytes;
+            if (!tt_peek_copy(impl->ber_enc, apfnEncoder, fn_bytes) ||
+                !tt_peek_copy(impl->ber_dec, apfnDecoder, fn_bytes)) {
+                free(impl);
+                return nullptr;
+            }
+        }
+        impl->free_fns = (ASN1FreeFun_t *)tail;
+        tail += fn_bytes;
+        impl->struct_sizes = (ASN1uint32_t *)tail;
+        if (!tt_peek_copy(impl->free_fns, apfnFreeMemory, fn_bytes) ||
+            !tt_peek_copy(impl->struct_sizes, acbStructSize, sz_bytes)) {
+            free(impl);
+            return nullptr;
+        }
     }
     tt::ScopedLock l(g_asn1_lock);
     g_modules.insert(mod);
@@ -1306,23 +1358,32 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
     if (!valid_enc(pEncoderInfo)) return ASN1_ERR_BADARGS_;
     auto *impl = (EncoderImpl *)pEncoderInfo;
     ASN1module_t mod = pEncoderInfo->module;
-    if (!mod || !valid_mod(mod)) return enc_set_err(pEncoderInfo, ASN1_ERR_BADARGS_);
-    if (!pDataStruct || !tt_mem_readable(pDataStruct, 1)) return enc_set_err(pEncoderInfo, ASN1_ERR_BADARGS_);
-    if (nPduNum >= mod->cPDUs) return enc_set_err(pEncoderInfo, ASN1_ERR_BADPDU_);
-
+    if (!mod) return enc_set_err(pEncoderInfo, ASN1_ERR_BADARGS_);
     ASN1BerEncFun_t ber_fn = nullptr;
     ASN1PerEncFun_t per_fn = nullptr;
-    if (pEncoderInfo->eRule & ASN1_BER_RULE_) {
-        if (!mod->BER.apfnEncoder) return enc_set_err(pEncoderInfo, ASN1_ERR_BADPDU_);
-        ber_fn = mod->BER.apfnEncoder[nPduNum];
-        if (!ber_fn) return enc_set_err(pEncoderInfo, ASN1_ERR_BADPDU_);
-    } else if (pEncoderInfo->eRule & ASN1_PER_RULE_) {
-        if (!mod->PER.apfnEncoder) return enc_set_err(pEncoderInfo, ASN1_ERR_BADPDU_);
-        per_fn = mod->PER.apfnEncoder[nPduNum];
-        if (!per_fn) return enc_set_err(pEncoderInfo, ASN1_ERR_BADPDU_);
-    } else {
-        return enc_set_err(pEncoderInfo, ASN1_ERR_RULE_);
+    ASN1error_e lookup_err = ASN1_SUCCESS_;
+    {
+        tt::ScopedLock l(g_asn1_lock);
+        if (g_modules.find(mod) == g_modules.end()) {
+            lookup_err = ASN1_ERR_BADARGS_;
+        } else {
+            auto *m = (ModuleImpl *)mod;
+            if (nPduNum >= m->cpdus) {
+                lookup_err = ASN1_ERR_BADPDU_;
+            } else if (pEncoderInfo->eRule & ASN1_BER_RULE_) {
+                if (!m->ber_enc || !m->ber_enc[nPduNum]) lookup_err = ASN1_ERR_BADPDU_;
+                else ber_fn = m->ber_enc[nPduNum];
+            } else if (pEncoderInfo->eRule & ASN1_PER_RULE_) {
+                lookup_err = ASN1_ERR_BADPDU_;
+            } else {
+                lookup_err = ASN1_ERR_RULE_;
+            }
+        }
     }
+    if (lookup_err != ASN1_SUCCESS_) return enc_set_err(pEncoderInfo, lookup_err);
+    if (!pDataStruct || !tt_mem_readable(pDataStruct, 1)) return enc_set_err(pEncoderInfo, ASN1_ERR_BADARGS_);
+    if (!asn1_code_callable(ber_fn ? (const void *)ber_fn : (const void *)per_fn))
+        return enc_set_err(pEncoderInfo, ASN1_ERR_BADPDU_);
 
     pEncoderInfo->err = ASN1_SUCCESS_;
     bool allocated_here = false;
@@ -1380,7 +1441,11 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
     }
 
     /* Invoke guest encoder callback OUTSIDE any locks */
-    ASN1int32_t ok = ber_fn ? ber_fn(pEncoderInfo, 0, pDataStruct) : per_fn(pEncoderInfo, pDataStruct);
+    ASN1int32_t ok;
+    {
+        tt::AppCall ac;
+        ok = ber_fn ? ber_fn(pEncoderInfo, 0, pDataStruct) : per_fn(pEncoderInfo, pDataStruct);
+    }
     if (ok && pEncoderInfo->err >= 0) {
         if (pEncoderInfo->buf && pEncoderInfo->pos && pEncoderInfo->pos >= pEncoderInfo->buf)
             pEncoderInfo->len = (ASN1uint32_t)(pEncoderInfo->pos - pEncoderInfo->buf);
@@ -1471,10 +1536,20 @@ static WINAPI void tt_ASN1_FreeDecoded(ASN1decoding_t pDecoderInfo, void *pDataS
     ASN1FreeFun_t free_fn = nullptr;
     if (pDecoderInfo && valid_dec(pDecoderInfo) && nPduNum != ASN1DECFREE_NON_PDU_ID_) {
         ASN1module_t mod = pDecoderInfo->module;
-        if (mod && valid_mod(mod) && nPduNum < mod->cPDUs && mod->apfnFreeMemory)
-            free_fn = mod->apfnFreeMemory[nPduNum];
+        if (mod) {
+            tt::ScopedLock l(g_asn1_lock);
+            if (g_modules.find(mod) != g_modules.end()) {
+                auto *m = (ModuleImpl *)mod;
+                if (nPduNum < m->cpdus && m->free_fns)
+                    free_fn = m->free_fns[nPduNum];
+            }
+        }
     }
-    if (free_fn) free_fn(pDataStruct);
+    if (free_fn && asn1_code_callable((const void *)free_fn)) {
+        tt::UnwindUndo undo_data(pDataStruct, tracked_free);
+        tt::AppCall ac;
+        free_fn(pDataStruct);
+    }
     tracked_free(pDataStruct);
 }
 
@@ -1488,22 +1563,34 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
     *ppDataStruct = nullptr;
 
     ASN1module_t mod = pDecoderInfo->module;
-    if (!mod || !valid_mod(mod)) return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
-    if (nPduNum >= mod->cPDUs) return dec_set_err(pDecoderInfo, ASN1_ERR_BADPDU_);
-
+    if (!mod) return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
     ASN1BerDecFun_t ber_fn = nullptr;
     ASN1PerDecFun_t per_fn = nullptr;
-    if (pDecoderInfo->eRule & ASN1_BER_RULE_) {
-        if (!mod->BER.apfnDecoder) return dec_set_err(pDecoderInfo, ASN1_ERR_BADPDU_);
-        ber_fn = mod->BER.apfnDecoder[nPduNum];
-        if (!ber_fn) return dec_set_err(pDecoderInfo, ASN1_ERR_BADPDU_);
-    } else if (pDecoderInfo->eRule & ASN1_PER_RULE_) {
-        if (!mod->PER.apfnDecoder) return dec_set_err(pDecoderInfo, ASN1_ERR_BADPDU_);
-        per_fn = mod->PER.apfnDecoder[nPduNum];
-        if (!per_fn) return dec_set_err(pDecoderInfo, ASN1_ERR_BADPDU_);
-    } else {
-        return dec_set_err(pDecoderInfo, ASN1_ERR_RULE_);
+    ASN1uint32_t struct_sz = 0;
+    ASN1error_e lookup_err = ASN1_SUCCESS_;
+    {
+        tt::ScopedLock l(g_asn1_lock);
+        if (g_modules.find(mod) == g_modules.end()) {
+            lookup_err = ASN1_ERR_BADARGS_;
+        } else {
+            auto *m = (ModuleImpl *)mod;
+            if (nPduNum >= m->cpdus) {
+                lookup_err = ASN1_ERR_BADPDU_;
+            } else if (pDecoderInfo->eRule & ASN1_BER_RULE_) {
+                if (!m->ber_dec || !m->ber_dec[nPduNum]) lookup_err = ASN1_ERR_BADPDU_;
+                else ber_fn = m->ber_dec[nPduNum];
+            } else if (pDecoderInfo->eRule & ASN1_PER_RULE_) {
+                lookup_err = ASN1_ERR_BADPDU_;
+            } else {
+                lookup_err = ASN1_ERR_RULE_;
+            }
+            if (lookup_err == ASN1_SUCCESS_ && m->struct_sizes)
+                struct_sz = m->struct_sizes[nPduNum];
+        }
     }
+    if (lookup_err != ASN1_SUCCESS_) return dec_set_err(pDecoderInfo, lookup_err);
+    if (!asn1_code_callable(ber_fn ? (const void *)ber_fn : (const void *)per_fn))
+        return dec_set_err(pDecoderInfo, ASN1_ERR_BADPDU_);
 
     auto *impl = (DecoderImpl *)pDecoderInfo;
     pDecoderInfo->err = ASN1_SUCCESS_;
@@ -1528,7 +1615,6 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
         return dec_set_err(pDecoderInfo, ASN1_ERR_BADARGS_);
     }
 
-    ASN1uint32_t struct_sz = mod->acbStructSize ? mod->acbStructSize[nPduNum] : 0;
     if (struct_sz > MAX_ASN1_BUF) return dec_set_err(pDecoderInfo, ASN1_ERR_MEMORY_);
     if (impl->decoded_buf) impl->decoded_used = 0;
 
@@ -1537,7 +1623,12 @@ static WINAPI ASN1error_e tt_ASN1_Decode(
 
     const ASN1octet_t *start_pos = pDecoderInfo->pos;
     /* Invoke guest decoder callback OUTSIDE any locks */
-    ASN1int32_t ok = ber_fn ? ber_fn(pDecoderInfo, 0, out_struct) : per_fn(pDecoderInfo, out_struct);
+    ASN1int32_t ok;
+    {
+        tt::UnwindUndo undo_out(out_struct, tracked_free);
+        tt::AppCall ac;
+        ok = ber_fn ? ber_fn(pDecoderInfo, 0, out_struct) : per_fn(pDecoderInfo, out_struct);
+    }
     if (ok && pDecoderInfo->err >= 0) {
         pDecoderInfo->len = (ASN1uint32_t)(pDecoderInfo->pos - start_pos);
         *ppDataStruct = out_struct;
@@ -4317,9 +4408,17 @@ static WINAPI int tt_ASN1PEREncOctetString_VarSizeEx(ASN1encoding_t enc, const A
 static WINAPI int tt_ASN1PEREncSimpleChoice(ASN1encoding_t enc, ASN1uint32_t choice, ASN1uint32_t count, const ASN1PerEncFun_t *fns, void *data)
 {
     if (!valid_enc(enc) || !count || choice >= count) { if (valid_enc(enc)) enc->err = ASN1_ERR_CHOICE_; return 0; }
+    ASN1PerEncFun_t fn = nullptr;
+    if (fns) {
+        if (!tt_mem_readable(fns + choice, sizeof(ASN1PerEncFun_t))) { enc->err = ASN1_ERR_BADARGS_; return 0; }
+        fn = fns[choice];
+        if (fn && !asn1_code_callable((const void *)fn)) { enc->err = ASN1_ERR_BADARGS_; return 0; }
+    }
     if (!per_enc_length(enc, choice)) return 0;
-    if (fns && tt_mem_readable(fns + choice, sizeof(ASN1PerEncFun_t)) && fns[choice])
-        return fns[choice](enc, data);
+    if (fn) {
+        tt::AppCall ac;
+        return fn(enc, data);
+    }
     return 1;
 }
 static WINAPI int tt_ASN1PEREncSimpleChoiceEx(ASN1encoding_t enc, ASN1uint32_t choice, ASN1uint32_t root_cnt, ASN1uint32_t ext_cnt, const ASN1PerEncFun_t *fns, void *data)
@@ -4338,14 +4437,19 @@ static WINAPI int tt_ASN1PEREncComplexChoice(ASN1encoding_t enc, ASN1uint32_t ch
 static WINAPI int tt_ASN1PEREncSeqOf_NoSize(ASN1encoding_t enc, ASN1uint32_t count, void *items, ASN1uint32_t item_size, ASN1PerEncFun_t fn)
 {
     if (!valid_enc(enc)) return 0;
-    if (count > 0 && (!items || !fn)) { enc->err = ASN1_ERR_BADARGS_; return 0; }
+    if (count > 0 && (!items || !fn || !asn1_code_callable((const void *)fn))) { enc->err = ASN1_ERR_BADARGS_; return 0; }
     size_t total = 0;
     if (count > 0 && (!tt::checked_mul<size_t>(count, item_size ? item_size : 1u, &total) || total > MAX_ASN1_BUF)) {
         enc->err = ASN1_ERR_OVERFLOW_; return 0;
     }
     if (!per_enc_length(enc, count)) return 0;
     for (ASN1uint32_t i = 0; i < count; i++) {
-        if (!fn(enc, (uint8_t *)items + (size_t)i * item_size)) return 0;
+        int r;
+        {
+            tt::AppCall ac;
+            r = fn(enc, (uint8_t *)items + (size_t)i * item_size);
+        }
+        if (!r) return 0;
     }
     return 1;
 }
@@ -4808,8 +4912,15 @@ static WINAPI int tt_ASN1PERDecSimpleChoice(ASN1decoding_t dec, ASN1uint32_t *ch
     ASN1uint32_t ch = 0;
     if (!per_dec_length(dec, &ch) || ch >= count) { dec->err = ASN1_ERR_CHOICE_; return 0; }
     *choice_out = ch;
-    if (fns && tt_mem_readable(fns + ch, sizeof(ASN1PerDecFun_t)) && fns[ch])
-        return fns[ch](dec, data);
+    if (fns) {
+        if (!tt_mem_readable(fns + ch, sizeof(ASN1PerDecFun_t))) { dec->err = ASN1_ERR_BADARGS_; return 0; }
+        ASN1PerDecFun_t fn = fns[ch];
+        if (fn) {
+            if (!asn1_code_callable((const void *)fn)) { dec->err = ASN1_ERR_BADARGS_; return 0; }
+            tt::AppCall ac;
+            return fn(dec, data);
+        }
+    }
     return 1;
 }
 static WINAPI int tt_ASN1PERDecSimpleChoiceEx(ASN1decoding_t dec, ASN1uint32_t *choice_out, ASN1uint32_t root_cnt, ASN1uint32_t ext_cnt, const ASN1PerDecFun_t *fns, void *data)
@@ -4834,7 +4945,10 @@ static WINAPI int tt_ASN1PERDecSeqOf_NoSize(ASN1decoding_t dec, ASN1uint32_t *co
     }
     ASN1uint32_t n = 0;
     if (!per_dec_length(dec, &n)) return 0;
-    if (n && fn && !per_dec_has_bits(dec, n)) return 0;
+    if (n && fn) {
+        if (!asn1_code_callable((const void *)fn)) { dec->err = ASN1_ERR_BADARGS_; return 0; }
+        if (!per_dec_has_bits(dec, n)) return 0;
+    }
     size_t total = 0;
     if (!tt::checked_mul<size_t>(n, item_size ? item_size : 1u, &total) || total > MAX_ASN1_BUF) {
         dec->err = ASN1_ERR_OVERFLOW_; return 0;
@@ -4842,8 +4956,15 @@ static WINAPI int tt_ASN1PERDecSeqOf_NoSize(ASN1decoding_t dec, ASN1uint32_t *co
     void *arr = n ? dec_alloc_impl(dec, total) : nullptr;
     if (n && !arr) return 0;
     if (n && fn) {
+        tt::UnwindUndo undo_arr(arr, tracked_free);
         for (ASN1uint32_t i = 0; i < n; i++) {
-            if (!fn(dec, (uint8_t *)arr + (size_t)i * item_size)) {
+            int r;
+            {
+                tt::AppCall ac;
+                r = fn(dec, (uint8_t *)arr + (size_t)i * item_size);
+            }
+            if (!r) {
+                undo_arr.end();
                 per_dec_free_on_err(dec, arr);
                 return 0;
             }
@@ -4861,9 +4982,13 @@ static WINAPI void tt_ASN1PERFreeSeqOf(void *items, ASN1uint32_t count, ASN1uint
 {
     if (!items) return;
     size_t total = 0;
-    if (free_fn && count > 0 && tt::checked_mul<size_t>(count, item_size ? item_size : 1u, &total) && total <= MAX_ASN1_BUF) {
-        for (ASN1uint32_t i = 0; i < count; i++)
+    if (free_fn && asn1_code_callable((const void *)free_fn) && count > 0 &&
+        tt::checked_mul<size_t>(count, item_size ? item_size : 1u, &total) && total <= MAX_ASN1_BUF) {
+        tt::UnwindUndo undo_items(items, tracked_free);
+        for (ASN1uint32_t i = 0; i < count; i++) {
+            tt::AppCall ac;
             free_fn((uint8_t *)items + (size_t)i * item_size);
+        }
     }
     tracked_free(items);
 }

@@ -30,6 +30,8 @@
 #include "com.h"
 #include "fingerprint.h"
 #include "util/base64.h"
+#include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
@@ -3283,7 +3285,12 @@ static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, 
     }
     g_idp_enum_ctxs.emplace(id, IdpEnumCtx{ flags, 0 });
     void *handle = (void *)id;
-    memcpy(enum_ctx, &handle, sizeof(handle));
+    lk.unlock();
+    if (!tt_poke(enum_ctx, handle)) {
+        tt::ScopedLock lk2(g_idp_enum_mu);
+        g_idp_enum_ctxs.erase(id);
+        return ERR_INVALID_PARAM_;
+    }
     return ERR_NO_MORE_ITEMS_;
 }
 
@@ -4235,6 +4242,7 @@ static CDECL ULONG tt_MergeFontPackage(const unsigned char *merge_buf, const ULO
     constexpr ULONG FS_ERR_GENERIC_ = 1000;
     constexpr ULONG FS_ERR_MEM_     = 1005;
     if (!dest_buf || !dest_sz || !written || !alloc_fn || !realloc_fn || !free_fn ||
+        !(tt_code_is_titania(alloc_fn) || tt_code_executable(alloc_fn)) ||
         !tt_mem_writable(dest_buf, sizeof(*dest_buf)) ||
         !tt_mem_writable(dest_sz, sizeof(*dest_sz)) ||
         !tt_mem_writable(written, sizeof(*written)))
@@ -4246,8 +4254,12 @@ static CDECL ULONG tt_MergeFontPackage(const unsigned char *merge_buf, const ULO
     ULONG src_len = (pkg_buf && pkg_sz >= 12) ? pkg_sz : merge_sz;
     if (!src || src_len < 12) return FS_ERR_GENERIC_;
     typedef void *(CDECL *cfp_alloc_t)(size_t);
-    unsigned char *out = (unsigned char *)((cfp_alloc_t)alloc_fn)(src_len);
-    if (!out) return FS_ERR_MEM_;
+    unsigned char *out = nullptr;
+    {
+        tt::AppCall ac;
+        out = (unsigned char *)((cfp_alloc_t)alloc_fn)(src_len);
+    }
+    if (!out || !tt_mem_writable(out, src_len)) return FS_ERR_MEM_;
     memcpy(out, src, src_len);
     *dest_buf = out;
     *dest_sz = src_len;
@@ -4292,6 +4304,13 @@ static WINAPI BOOL tt_SetupColorMatchingA(colormatchsetup_a *cms)
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
+    void *apply_cb = ((cms->dwFlags & 0x00000100u /* CMS_USEAPPLYCALLBACK */) && cms->lpfnApplyCallback)
+                     ? cms->lpfnApplyCallback : nullptr;
+    LPARAM apply_lparam = cms->lParamApplyCallback;
+    if (apply_cb && !(tt_code_is_titania(apply_cb) || tt_code_executable(apply_cb))) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     static const char kSrgb[] = "sRGB Color Space Profile.icm";
     auto fill_a = [](char *buf, DWORD cc) -> bool {
         if (!buf || !cc) return true;
@@ -4305,9 +4324,10 @@ static WINAPI BOOL tt_SetupColorMatchingA(colormatchsetup_a *cms)
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    if ((cms->dwFlags & 0x00000100u /* CMS_USEAPPLYCALLBACK */) && cms->lpfnApplyCallback) {
+    if (apply_cb) {
         typedef BOOL (WINAPI *apply_cb_t)(colormatchsetup_a *, LPARAM);
-        ((apply_cb_t)cms->lpfnApplyCallback)(cms, cms->lParamApplyCallback);
+        tt::AppCall ac;
+        ((apply_cb_t)apply_cb)(cms, apply_lparam);
     }
     return TRUE;
 }
@@ -4364,7 +4384,7 @@ static WINAPI HRESULT tt_ShowModelessHTMLDialog(HWND parent, void *pmk, void *ar
         if (!tt_mem_writable(pp_win, sizeof(*pp_win))) return E_POINTER;
         *pp_win = nullptr;
     }
-    return pmk ? S_OK : E_INVALIDARG;
+    return pmk ? E_NOTIMPL : E_INVALIDARG;
 }
 
 TT_EXPORTS("mshtml", mshtml_eat472,

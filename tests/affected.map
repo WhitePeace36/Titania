@@ -13194,3 +13194,8 @@ src/activeds.cpp                     ^test_h12_w1d_prnt_ads_1440\b
 src/wevtapi.cpp                      ^test_h12_w1d_prnt_ads_1440\b
 src/utildll.cpp                      ^test_h12_w1d_prnt_ads_1440\b
 tests/test_h12_w1d_prnt_ads_1440.c   ^test_h12_w1d_prnt_ads_1440\b
+src/msvcirt.cpp                      ^test_h12_w1e_msvcirt_asn_1440\b
+src/msasn1.cpp                       ^test_h12_w1e_msvcirt_asn_1440\b
+src/eat_grouped_sat.cpp              ^test_h12_w1e_msvcirt_asn_1440\b
+src/wmiutils.cpp                     ^test_h12_w1e_msvcirt_asn_1440\b
+tests/test_h12_w1e_msvcirt_asn_1440.c ^test_h12_w1e_msvcirt_asn_1440\b

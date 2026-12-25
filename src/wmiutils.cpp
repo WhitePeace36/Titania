@@ -22,11 +22,13 @@ TT_GUID(IID_IMarshal_, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00,
 
 static HRESULT copy_out_u16(const std::u16string &s, ULONG *len, LPWSTR buf)
 {
-    if (!len) return WBEM_E_INVALID_PARAMETER;
-    if (*len > 0 && !buf) return WBEM_E_INVALID_PARAMETER;
+    if (!len || !tt_mem_writable(len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
+    ULONG cap = *len;
+    if (cap > 0 && !buf) return WBEM_E_INVALID_PARAMETER;
     ULONG need = (ULONG)s.size() + 1;
-    if (!buf && *len == 0) { *len = need; return S_OK; }
-    if (*len < need) { *len = need; return WBEM_E_BUFFER_TOO_SMALL; }
+    if (!buf && cap == 0) { *len = need; return S_OK; }
+    if (cap < need) { *len = need; return WBEM_E_BUFFER_TOO_SMALL; }
+    if (!tt_probe_write_array(buf, need, sizeof(WCHAR))) return WBEM_E_INVALID_PARAMETER;
     memcpy(buf, s.c_str(), (size_t)need * sizeof(WCHAR));
     *len = need;
     return S_OK;
@@ -304,7 +306,8 @@ public:
         if ((mode & (WBEMPATH_CREATE_ACCEPT_RELATIVE | WBEMPATH_CREATE_ACCEPT_ABSOLUTE | WBEMPATH_CREATE_ACCEPT_ALL)) == 0)
             return WBEM_E_INVALID_PARAMETER;
 
-        std::u16string s((const char16_t *)path);
+        std::u16string s;
+        if (!tt_read_guest_wstr(path, s)) return WBEM_E_INVALID_PARAMETER;
         bool accept_all = (mode & WBEMPATH_CREATE_ACCEPT_ALL) != 0;
         bool accept_rel = (mode & WBEMPATH_CREATE_ACCEPT_RELATIVE) != 0;
         bool accept_abs = (mode & WBEMPATH_CREATE_ACCEPT_ABSOLUTE) != 0;
@@ -391,6 +394,7 @@ public:
         keys_ = std::move(keys);
         singleton_ = singleton;
         pthread_mutex_unlock(&lock_);
+        /* Win11 26100 updates parsed state before returning WBEM_E_INVALID_PARAMETER (wave_1202). */
         if (accept_abs && !accept_rel && !accept_all && !has_server)
             return WBEM_E_INVALID_PARAMETER;
         return S_OK;
@@ -398,7 +402,7 @@ public:
 
     HRESULT WINAPI GetText(LONG flags, ULONG *len, LPWSTR text) override
     {
-        if (!len) return WBEM_E_INVALID_PARAMETER;
+        if (!len || !tt_mem_writable(len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
         if (*len > 0 && !text) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         std::u16string out;
@@ -440,7 +444,7 @@ public:
 
     HRESULT WINAPI GetInfo(ULONG req, ULONGLONG *resp) override
     {
-        if (!resp || req != 0) return WBEM_E_INVALID_PARAMETER;
+        if (!resp || req != 0 || !tt_mem_writable(resp, sizeof(ULONGLONG))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         ULONGLONG f = 0;
         if (has_server_) {
@@ -483,7 +487,7 @@ public:
 
     HRESULT WINAPI GetServer(ULONG *len, LPWSTR name) override
     {
-        if (!len || (*len > 0 && !name)) return WBEM_E_INVALID_PARAMETER;
+        if (!len || !tt_mem_writable(len, sizeof(ULONG)) || (*len > 0 && !name)) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (!has_server_ && server_.empty()) { pthread_mutex_unlock(&lock_); return WBEM_E_NOT_AVAILABLE; }
         std::u16string s = server_;
@@ -515,7 +519,7 @@ public:
 
     HRESULT WINAPI GetNamespaceAt(ULONG idx, ULONG *len, LPWSTR name) override
     {
-        if (!len) return WBEM_E_INVALID_PARAMETER;
+        if (!len || !tt_mem_writable(len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx >= namespaces_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
         std::u16string s = namespaces_[idx];
@@ -585,6 +589,8 @@ public:
 
     HRESULT WINAPI GetScope(ULONG idx, ULONG *cls_len, LPWSTR cls, IWbemPathKeyList **keys) override
     {
+        if (cls_len && !tt_mem_writable(cls_len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
+        if (keys && !tt_mem_writable(keys, sizeof(*keys))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx >= scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
         std::u16string sc = scopes_[idx].cls;
@@ -602,7 +608,7 @@ public:
 
     HRESULT WINAPI GetScopeAsText(ULONG idx, ULONG *len, LPWSTR text) override
     {
-        if (!len) return WBEM_E_INVALID_PARAMETER;
+        if (!len || !tt_mem_writable(len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx >= scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
         std::u16string s = scopes_[idx].cls + format_keys(scopes_[idx].keys, scopes_[idx].singleton);
@@ -639,7 +645,7 @@ public:
 
     HRESULT WINAPI GetClassName(ULONG *len, LPWSTR name) override
     {
-        if (!len || (*len > 0 && !name)) return WBEM_E_INVALID_PARAMETER;
+        if (!len || !tt_mem_writable(len, sizeof(ULONG)) || (*len > 0 && !name)) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         std::u16string s = cls_;
         pthread_mutex_unlock(&lock_);
@@ -649,7 +655,7 @@ public:
 
     HRESULT WINAPI GetKeyList(IWbemPathKeyList **out) override
     {
-        if (!out) return WBEM_E_INVALID_PARAMETER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return WBEM_E_INVALID_PARAMETER;
         *out = new (std::nothrow) PathKeyList(this, -1);
         return *out ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
@@ -722,9 +728,10 @@ public:
 
     BOOL WINAPI IsLocal(LPCWSTR machine) override
     {
-        if (!machine || !*machine) return TRUE;
-        std::u16string m((const char16_t *)machine);
-        if (m == u"." || ieq_u16(m, u"localhost")) return TRUE;
+        if (!machine) return TRUE;
+        std::u16string m;
+        if (!tt_read_guest_wstr(machine, m)) return FALSE;
+        if (m.empty() || m == u"." || ieq_u16(m, u"localhost")) return TRUE;
         std::u16string host = u16(tt_fp::computer_name());
         return ieq_u16(m, host) ? TRUE : FALSE;
     }
@@ -772,49 +779,57 @@ HRESULT WINAPI PathKeyList::SetKey(LPCWSTR name, ULONG flags, ULONG cim_type, vo
 {
     if (flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
     path_key k;
-    if (name) k.name = (const char16_t *)name;
+    if (name && !tt_read_guest_wstr(name, k.name)) return WBEM_E_INVALID_PARAMETER;
     k.cim = cim_type;
     switch (cim_type) {
     case CIM_STRING: case CIM_DATETIME: case CIM_REFERENCE:
-        k.str_val = (const char16_t *)val;
+        if (!tt_read_guest_wstr((const WCHAR *)val, k.str_val)) return WBEM_E_INVALID_PARAMETER;
         k.quoted = true;
         break;
     case CIM_BOOLEAN: {
+        if (!tt_mem_readable(val, 2)) return WBEM_E_INVALID_PARAMETER;
         USHORT b; memcpy(&b, val, 2);
         k.num_val = b ? 1 : 0;
         break;
     }
     case CIM_UINT8: {
+        if (!tt_mem_readable(val, 1)) return WBEM_E_INVALID_PARAMETER;
         BYTE b; memcpy(&b, val, 1);
         k.num_val = b;
         break;
     }
     case CIM_SINT8: {
+        if (!tt_mem_readable(val, 1)) return WBEM_E_INVALID_PARAMETER;
         int8_t b; memcpy(&b, val, 1);
         k.num_val = (ULONGLONG)(LONGLONG)b;
         break;
     }
     case CIM_UINT16: {
+        if (!tt_mem_readable(val, 2)) return WBEM_E_INVALID_PARAMETER;
         USHORT v; memcpy(&v, val, 2);
         k.num_val = v;
         break;
     }
     case CIM_SINT16: {
+        if (!tt_mem_readable(val, 2)) return WBEM_E_INVALID_PARAMETER;
         int16_t v; memcpy(&v, val, 2);
         k.num_val = (ULONGLONG)(LONGLONG)v;
         break;
     }
     case CIM_UINT32: {
+        if (!tt_mem_readable(val, 4)) return WBEM_E_INVALID_PARAMETER;
         DWORD v; memcpy(&v, val, 4);
         k.num_val = v;
         break;
     }
     case CIM_SINT32: {
+        if (!tt_mem_readable(val, 4)) return WBEM_E_INVALID_PARAMETER;
         int32_t v; memcpy(&v, val, 4);
         k.num_val = (ULONGLONG)(LONGLONG)v;
         break;
     }
     case CIM_UINT64: case CIM_SINT64: {
+        if (!tt_mem_readable(val, 8)) return WBEM_E_INVALID_PARAMETER;
         ULONGLONG v; memcpy(&v, val, 8);
         k.num_val = v;
         break;
@@ -836,18 +851,21 @@ HRESULT WINAPI PathKeyList::SetKey(LPCWSTR name, ULONG flags, ULONG cim_type, vo
 
 HRESULT WINAPI PathKeyList::SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, VARIANT *val)
 {
-    if (flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
+    if (flags != 0 || !val || !tt_mem_readable(val, sizeof(VARIANT))) return WBEM_E_INVALID_PARAMETER;
+    path_key k;
+    if (name && !tt_read_guest_wstr(name, k.name)) return WBEM_E_INVALID_PARAMETER;
     VARIANT deref; tt_VariantInit(&deref);
     if (val->vt & VT_BYREF) {
         if (FAILED(variant_copy_ind(&deref, val))) return WBEM_E_INVALID_PARAMETER;
         val = &deref;
     }
-    path_key k;
-    if (name) k.name = (const char16_t *)name;
     switch (val->vt) {
     case VT_BSTR:
         k.cim = cim_type ? cim_type : (ULONG)CIM_STRING;
-        k.str_val = val->bstrVal ? std::u16string((const char16_t *)val->bstrVal) : u"";
+        if (val->bstrVal && !tt_read_guest_wstr(val->bstrVal, k.str_val)) {
+            tt_VariantClear(&deref);
+            return WBEM_E_INVALID_PARAMETER;
+        }
         k.quoted = true;
         break;
     case VT_BOOL:
@@ -906,6 +924,9 @@ HRESULT WINAPI PathKeyList::SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, V
 HRESULT WINAPI PathKeyList::GetKey(ULONG idx, ULONG flags, ULONG *name_len, LPWSTR name, ULONG *val_len, void *val, ULONG *cim_type)
 {
     if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+    if (cim_type && !tt_mem_writable(cim_type, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
+    if (name_len && !tt_mem_writable(name_len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
+    if (val_len && !tt_mem_writable(val_len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
     lock();
     auto *ks = keys_locked();
     if (!ks || idx >= ks->size()) { unlock(); return WBEM_E_INVALID_PARAMETER; }
@@ -918,42 +939,32 @@ HRESULT WINAPI PathKeyList::GetKey(ULONG idx, ULONG flags, ULONG *name_len, LPWS
         if (FAILED(hr)) return hr;
     }
     if (val_len) {
-        if (*val_len > 0 && !val) return WBEM_E_INVALID_PARAMETER;
+        ULONG vcap = *val_len;
+        if (vcap > 0 && !val) return WBEM_E_INVALID_PARAMETER;
+        auto write_val = [&](const void *src, ULONG need) -> HRESULT {
+            if (!val && vcap == 0) { *val_len = need; return S_OK; }
+            if (vcap < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
+            if (!tt_mem_writable(val, need)) return WBEM_E_INVALID_PARAMETER;
+            memcpy(val, src, need);
+            *val_len = need;
+            return S_OK;
+        };
         if (k.cim == CIM_STRING || k.cim == CIM_DATETIME || k.cim == CIM_REFERENCE || k.quoted) {
-            ULONG need_bytes = (ULONG)((k.str_val.size() + 1) * sizeof(WCHAR));
-            if (!val && *val_len == 0) { *val_len = need_bytes; return S_OK; }
-            if (*val_len < need_bytes) { *val_len = need_bytes; return WBEM_E_BUFFER_TOO_SMALL; }
-            memcpy(val, k.str_val.c_str(), need_bytes);
-            *val_len = need_bytes;
+            return write_val(k.str_val.c_str(), (ULONG)((k.str_val.size() + 1) * sizeof(WCHAR)));
         } else if (k.cim == CIM_BOOLEAN) {
-            ULONG need = 2;
-            if (!val && *val_len == 0) { *val_len = need; return S_OK; }
-            if (*val_len < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
             USHORT b = k.num_val ? 0xFFFF : 0;
-            memcpy(val, &b, 2); *val_len = need;
+            return write_val(&b, 2);
         } else if (k.cim == CIM_UINT8 || k.cim == CIM_SINT8) {
-            ULONG need = 1;
-            if (!val && *val_len == 0) { *val_len = need; return S_OK; }
-            if (*val_len < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
             BYTE b = (BYTE)k.num_val;
-            memcpy(val, &b, 1); *val_len = need;
+            return write_val(&b, 1);
         } else if (k.cim == CIM_UINT16 || k.cim == CIM_SINT16) {
-            ULONG need = 2;
-            if (!val && *val_len == 0) { *val_len = need; return S_OK; }
-            if (*val_len < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
             USHORT w = (USHORT)k.num_val;
-            memcpy(val, &w, 2); *val_len = need;
+            return write_val(&w, 2);
         } else if (k.cim == CIM_UINT64 || k.cim == CIM_SINT64) {
-            ULONG need = 8;
-            if (!val && *val_len == 0) { *val_len = need; return S_OK; }
-            if (*val_len < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
-            memcpy(val, &k.num_val, 8); *val_len = need;
+            return write_val(&k.num_val, 8);
         } else {
-            ULONG need = 4;
-            if (!val && *val_len == 0) { *val_len = need; return S_OK; }
-            if (*val_len < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
             DWORD d = (DWORD)k.num_val;
-            memcpy(val, &d, 4); *val_len = need;
+            return write_val(&d, 4);
         }
     }
     return S_OK;
@@ -961,7 +972,9 @@ HRESULT WINAPI PathKeyList::GetKey(ULONG idx, ULONG flags, ULONG *name_len, LPWS
 
 HRESULT WINAPI PathKeyList::GetKey2(ULONG idx, ULONG flags, ULONG *name_len, LPWSTR name, VARIANT *val, ULONG *cim_type)
 {
-    if (flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
+    if (flags != 0 || !val || !tt_mem_writable(val, sizeof(VARIANT))) return WBEM_E_INVALID_PARAMETER;
+    if (cim_type && !tt_mem_writable(cim_type, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
+    if (name_len && !tt_mem_writable(name_len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
     lock();
     auto *ks = keys_locked();
     if (!ks || idx >= ks->size()) { unlock(); return WBEM_E_INVALID_PARAMETER; }
@@ -990,8 +1003,8 @@ HRESULT WINAPI PathKeyList::GetKey2(ULONG idx, ULONG flags, ULONG *name_len, LPW
 
 HRESULT WINAPI PathKeyList::RemoveKey(LPCWSTR name, ULONG flags)
 {
-    if (flags != 0 || !name) return WBEM_E_INVALID_PARAMETER;
-    std::u16string key((const char16_t *)name);
+    std::u16string key;
+    if (flags != 0 || !name || !tt_read_guest_wstr(name, key)) return WBEM_E_INVALID_PARAMETER;
     lock();
     auto *ks = keys_locked();
     if (!ks) { unlock(); return WBEM_E_FAILED; }
@@ -1027,7 +1040,7 @@ HRESULT WINAPI PathKeyList::MakeSingleton(BYTE set)
 
 HRESULT WINAPI PathKeyList::GetInfo(ULONG req, ULONGLONG *resp)
 {
-    if (!resp || req != 0) return WBEM_E_INVALID_PARAMETER;
+    if (!resp || req != 0 || !tt_mem_writable(resp, sizeof(ULONGLONG))) return WBEM_E_INVALID_PARAMETER;
     lock();
     auto *ks = keys_locked();
     auto *sg = singleton_locked();
@@ -1043,7 +1056,7 @@ HRESULT WINAPI PathKeyList::GetInfo(ULONG req, ULONGLONG *resp)
 HRESULT WINAPI PathKeyList::GetText(LONG flags, ULONG *len, LPWSTR text)
 {
     (void)flags;
-    if (!len) return WBEM_E_INVALID_PARAMETER;
+    if (!len || !tt_mem_writable(len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
     lock();
     auto *ks = keys_locked();
     auto *sg = singleton_locked();
@@ -1115,7 +1128,7 @@ public:
     HRESULT WINAPI GetErrorCodeText(HRESULT res, LCID lcid, LONG flags, BSTR *text) override
     {
         (void)lcid; (void)flags;
-        if (!text) return WBEM_E_INVALID_PARAMETER;
+        if (!text || !tt_mem_writable(text, sizeof(BSTR))) return WBEM_E_INVALID_PARAMETER;
         const char *msg = wbem_error_text(res);
         char buf[64];
         if (!msg) { snprintf(buf, sizeof buf, "Error code: 0x%08x", (unsigned)res); msg = buf; }
@@ -1125,7 +1138,7 @@ public:
     HRESULT WINAPI GetFacilityCodeText(HRESULT res, LCID lcid, LONG flags, BSTR *text) override
     {
         (void)lcid; (void)flags;
-        if (!text) return WBEM_E_INVALID_PARAMETER;
+        if (!text || !tt_mem_writable(text, sizeof(BSTR))) return WBEM_E_INVALID_PARAMETER;
         ULONG u = (ULONG)res;
         ULONG fac = (u >> 16) & 0x1fff;
         const char *msg = nullptr;
@@ -1144,9 +1157,13 @@ public:
 template <class T>
 HRESULT create_wmiutils(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    T *o = new T();
-    HRESULT hr = o->QueryInterface(iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    const GUID *riid = tt_refiid_ptr(iid);
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    T *o = new (std::nothrow) T();
+    if (!o) return E_OUTOFMEMORY;
+    HRESULT hr = o->QueryInterface(*riid, out);
     o->Release();
     return hr;
 }
@@ -1158,12 +1175,13 @@ TT_COM_CLASS(WbemStatusCode, CLSID_WbemStatusCode, create_wmiutils<WbemStatusCod
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_wmiutils_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    if (!clsid || !iid) return E_INVALIDARG;
-    if (!(*clsid == CLSID_WbemDefPath) && !(*clsid == CLSID_WbemStatusCode))
+    GUID c, i;
+    if (!tt_probe_read_guid(clsid, &c) || !tt_probe_read_guid(iid, &i)) return E_INVALIDARG;
+    if (!(c == CLSID_WbemDefPath) && !(c == CLSID_WbemStatusCode))
         return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
-    return tt_com_builtin_class_object(*clsid, *iid, out);
+    return tt_com_builtin_class_object(c, i, out);
 }
 static WINAPI HRESULT tt_wmiutils_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_wmiutils_DllRegisterServer(void) { return S_OK; }

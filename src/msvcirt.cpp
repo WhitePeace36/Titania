@@ -10,6 +10,8 @@
  */
 #include "titania.h"
 #include "crt_locale.h"
+#include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #ifdef __x86_64__
 #include "cxx_throw.h"
 #define IRT_MEMBER WINAPI
@@ -372,51 +374,202 @@ static IRT_MEMBER void istream_isfx(istream *self);
 static IRT_MEMBER int istream_getint(istream *self, char *str);
 static IRT_MEMBER int istream_getdouble(istream *self, char *str, int count);
 
+static inline bool irt_code_callable(const void *p)
+{
+    return p && (tt_code_is_titania(p) || tt_code_executable(p));
+}
+
+static inline crt_cs *sb_cs(streambuf *s) { return (s && s->do_lock < 0) ? &s->lock : nullptr; }
+static inline crt_cs *ios_cs(ios *s) { return (s && s->do_lock < 0) ? &s->lock : nullptr; }
+static inline crt_cs *ios_buf_cs(ios *s) { return (s && s->sb && s->sb->do_lock < 0) ? &s->sb->lock : nullptr; }
+
+/* SEH/longjmp-safe Windows CRITICAL_SECTION guard for callbacks (at_end=false: LeaveCS needs owning thread TEB) */
+struct ScopedCsLock {
+    crt_cs *cs;
+    tt::UnwindUndo undo;
+    static void drop(void *p) { if (p) tt_sync_leave_cs(p); }
+    __attribute__((always_inline)) explicit ScopedCsLock(crt_cs *c)
+        : cs(c), undo(nullptr, drop)
+    {
+        if (cs) {
+            tt_sync_enter_cs(cs);
+            undo.held(cs);
+        }
+    }
+    __attribute__((always_inline)) void disarm()
+    {
+        cs = nullptr;
+        undo.end();
+    }
+    __attribute__((always_inline)) void unlock()
+    {
+        if (cs) {
+            crt_cs *c = cs;
+            cs = nullptr;
+            undo.end();
+            tt_sync_leave_cs(c);
+        }
+    }
+    __attribute__((always_inline)) ~ScopedCsLock() { unlock(); }
+    ScopedCsLock(const ScopedCsLock &) = delete;
+    ScopedCsLock &operator=(const ScopedCsLock &) = delete;
+};
+
+static inline ios *ostream_get_ios(const ostream *self);
+static inline ios *istream_get_ios(const istream *self);
+static IRT_MEMBER int ostream_opfx(ostream *self);
+static IRT_MEMBER void ostream_osfx(ostream *self);
+
+struct ScopedOstreamPfx {
+    ostream *os;
+    bool ok;
+    tt::UnwindUndo undo_ios;
+    tt::UnwindUndo undo_buf;
+    __attribute__((always_inline)) explicit ScopedOstreamPfx(ostream *s)
+        : os(s), ok(false), undo_ios(nullptr, ScopedCsLock::drop), undo_buf(nullptr, ScopedCsLock::drop)
+    {
+        if (ostream_opfx(os)) {
+            ok = true;
+            ios *base = ostream_get_ios(os);
+            undo_ios.held(ios_cs(base));
+            undo_buf.held(ios_buf_cs(base));
+        }
+    }
+    __attribute__((always_inline)) ~ScopedOstreamPfx()
+    {
+        if (ok) {
+            undo_buf.end();
+            undo_ios.end();
+            ostream_osfx(os);
+        }
+    }
+    explicit operator bool() const { return ok; }
+    ScopedOstreamPfx(const ScopedOstreamPfx &) = delete;
+    ScopedOstreamPfx &operator=(const ScopedOstreamPfx &) = delete;
+};
+
+struct ScopedIstreamPfx {
+    istream *is;
+    bool ok;
+    tt::UnwindUndo undo_ios;
+    tt::UnwindUndo undo_buf;
+    __attribute__((always_inline)) ScopedIstreamPfx(istream *s, int need)
+        : is(s), ok(false), undo_ios(nullptr, ScopedCsLock::drop), undo_buf(nullptr, ScopedCsLock::drop)
+    {
+        if (istream_ipfx(is, need)) {
+            ok = true;
+            ios *base = istream_get_ios(is);
+            undo_ios.held(ios_cs(base));
+            undo_buf.held(ios_buf_cs(base));
+        }
+    }
+    __attribute__((always_inline)) ~ScopedIstreamPfx()
+    {
+        if (ok) {
+            undo_buf.end();
+            undo_ios.end();
+            istream_isfx(is);
+        }
+    }
+    explicit operator bool() const { return ok; }
+    ScopedIstreamPfx(const ScopedIstreamPfx &) = delete;
+    ScopedIstreamPfx &operator=(const ScopedIstreamPfx &) = delete;
+};
+
+static inline const void *resolve_sb_slot(streambuf *sb, size_t slot)
+{
+    if (!sb || !tt_mem_readable(sb, sizeof(void *))) return nullptr;
+    const void *const *vtbl = sb->vtable;
+    if (!vtbl) return nullptr;
+    if (vtbl == &streambuf_vtbl[1] || vtbl == &filebuf_vtbl[1] ||
+        vtbl == &strstreambuf_vtbl[1] || vtbl == &stdiobuf_vtbl[1])
+        return vtbl[slot];
+    if (!tt_mem_readable(vtbl + slot, sizeof(void *))) return nullptr;
+    const void *fn = vtbl[slot];
+    return irt_code_callable(fn) ? fn : nullptr;
+}
+
 /* Virtual dispatch helpers on streambuf (dispatch through guest-visible vtable) */
 static streambuf *call_sb_vdtor(streambuf *sb, unsigned flags)
 {
-    if (!sb || !sb->vtable || !sb->vtable[0]) return sb;
-    return ((streambuf *(IRT_MEMBER *)(streambuf *, unsigned))sb->vtable[0])(sb, flags);
+    const void *fn = resolve_sb_slot(sb, 0);
+    if (!fn) return sb;
+    auto f = (streambuf *(IRT_MEMBER *)(streambuf *, unsigned))fn;
+    if (tt_code_is_titania(fn)) return f(sb, flags);
+    tt::AppCall ac;
+    return f(sb, flags);
 }
 static int call_sb_sync(streambuf *sb)
 {
-    if (!sb || !sb->vtable || !sb->vtable[1]) return IRT_EOF;
-    return ((int (IRT_MEMBER *)(streambuf *))sb->vtable[1])(sb);
+    const void *fn = resolve_sb_slot(sb, 1);
+    if (!fn) return IRT_EOF;
+    auto f = (int (IRT_MEMBER *)(streambuf *))fn;
+    if (tt_code_is_titania(fn)) return f(sb);
+    tt::AppCall ac;
+    return f(sb);
 }
 static streampos call_sb_seekoff(streambuf *sb, streamoff off, int dir, int mode)
 {
-    if (!sb || !sb->vtable || !sb->vtable[3]) return IRT_EOF;
-    return ((streampos (IRT_MEMBER *)(streambuf *, streamoff, int, int))sb->vtable[3])(sb, off, dir, mode);
+    const void *fn = resolve_sb_slot(sb, 3);
+    if (!fn) return IRT_EOF;
+    auto f = (streampos (IRT_MEMBER *)(streambuf *, streamoff, int, int))fn;
+    if (tt_code_is_titania(fn)) return f(sb, off, dir, mode);
+    tt::AppCall ac;
+    return f(sb, off, dir, mode);
 }
 static int call_sb_xsputn(streambuf *sb, const char *data, int len)
 {
-    if (!sb || !sb->vtable || !sb->vtable[5]) return 0;
-    return ((int (IRT_MEMBER *)(streambuf *, const char *, int))sb->vtable[5])(sb, data, len);
+    const void *fn = resolve_sb_slot(sb, 5);
+    if (!fn) return 0;
+    auto f = (int (IRT_MEMBER *)(streambuf *, const char *, int))fn;
+    if (tt_code_is_titania(fn)) return f(sb, data, len);
+    tt::AppCall ac;
+    return f(sb, data, len);
 }
 static int call_sb_xsgetn(streambuf *sb, char *buf, int count)
 {
-    if (!sb || !sb->vtable || !sb->vtable[6]) return 0;
-    return ((int (IRT_MEMBER *)(streambuf *, char *, int))sb->vtable[6])(sb, buf, count);
+    const void *fn = resolve_sb_slot(sb, 6);
+    if (!fn) return 0;
+    auto f = (int (IRT_MEMBER *)(streambuf *, char *, int))fn;
+    if (tt_code_is_titania(fn)) return f(sb, buf, count);
+    tt::AppCall ac;
+    return f(sb, buf, count);
 }
 static int call_sb_overflow(streambuf *sb, int c)
 {
-    if (!sb || !sb->vtable || !sb->vtable[7]) return IRT_EOF;
-    return ((int (IRT_MEMBER *)(streambuf *, int))sb->vtable[7])(sb, c);
+    const void *fn = resolve_sb_slot(sb, 7);
+    if (!fn) return IRT_EOF;
+    auto f = (int (IRT_MEMBER *)(streambuf *, int))fn;
+    if (tt_code_is_titania(fn)) return f(sb, c);
+    tt::AppCall ac;
+    return f(sb, c);
 }
 static int call_sb_underflow(streambuf *sb)
 {
-    if (!sb || !sb->vtable || !sb->vtable[8]) return IRT_EOF;
-    return ((int (IRT_MEMBER *)(streambuf *))sb->vtable[8])(sb);
+    const void *fn = resolve_sb_slot(sb, 8);
+    if (!fn) return IRT_EOF;
+    auto f = (int (IRT_MEMBER *)(streambuf *))fn;
+    if (tt_code_is_titania(fn)) return f(sb);
+    tt::AppCall ac;
+    return f(sb);
 }
 static int call_sb_pbackfail(streambuf *sb, int c)
 {
-    if (!sb || !sb->vtable || !sb->vtable[9]) return IRT_EOF;
-    return ((int (IRT_MEMBER *)(streambuf *, int))sb->vtable[9])(sb, c);
+    const void *fn = resolve_sb_slot(sb, 9);
+    if (!fn) return IRT_EOF;
+    auto f = (int (IRT_MEMBER *)(streambuf *, int))fn;
+    if (tt_code_is_titania(fn)) return f(sb, c);
+    tt::AppCall ac;
+    return f(sb, c);
 }
 static int call_sb_doallocate(streambuf *sb)
 {
-    if (!sb || !sb->vtable || !sb->vtable[10]) return IRT_EOF;
-    return ((int (IRT_MEMBER *)(streambuf *))sb->vtable[10])(sb);
+    const void *fn = resolve_sb_slot(sb, 10);
+    if (!fn) return IRT_EOF;
+    auto f = (int (IRT_MEMBER *)(streambuf *))fn;
+    if (tt_code_is_titania(fn)) return f(sb);
+    tt::AppCall ac;
+    return f(sb);
 }
 
 /* ================================================================== exception & logic_error */
@@ -729,7 +882,8 @@ static IRT_MEMBER streampos streambuf_seekpos(streambuf *self, streampos pos, in
 static IRT_MEMBER int streambuf_pbackfail(streambuf *self, int c)
 {
     if (!self) return IRT_EOF;
-    if ((uintptr_t)self->gptr > (uintptr_t)self->eback) {
+    if (self->eback && (uintptr_t)self->gptr > (uintptr_t)self->eback &&
+        (uintptr_t)self->gptr <= (uintptr_t)self->egptr) {
         *--self->gptr = (char)c;
         return (int)(char)c;
     }
@@ -936,7 +1090,10 @@ static IRT_MEMBER void streambuf_stossc(streambuf *self)
 static IRT_MEMBER int streambuf_sputbackc(streambuf *self, char ch)
 {
     if (!self) return IRT_EOF;
-    if (!self->unbuffered && (uintptr_t)self->gptr > (uintptr_t)self->eback)
+    /* Guard against gptr > egptr or NULL eback left by Win11 EOF gptr++ in sbumpc/snextc (H12S-8) */
+    if (!self->unbuffered && self->eback &&
+        (uintptr_t)self->gptr > (uintptr_t)self->eback &&
+        (uintptr_t)self->gptr <= (uintptr_t)self->egptr)
         return (unsigned char)(*--self->gptr = ch);
     return call_sb_pbackfail(self, (unsigned char)ch);
 }
@@ -1038,24 +1195,22 @@ static IRT_MEMBER filebuf *filebuf_scalar_dtor(filebuf *self, unsigned flags)
 static IRT_MEMBER filebuf *filebuf_attach(filebuf *self, filedesc fd)
 {
     if (!self || self->fd != -1) return nullptr;
-    streambuf_lock(&self->base);
+    ScopedCsLock lk(sb_cs(&self->base));
     self->fd = fd;
     streambuf_allocate(&self->base);
-    streambuf_unlock(&self->base);
     return self;
 }
 
 static IRT_MEMBER filebuf *filebuf_close(filebuf *self)
 {
     if (!self || self->fd == -1) return nullptr;
-    streambuf_lock(&self->base);
+    ScopedCsLock lk(sb_cs(&self->base));
     int sync_rc = call_sb_sync(&self->base);
     int close_rc = crt_close(self->fd);
     if (close_rc == 0) {
         self->fd = -1;
         self->close = 0;
     }
-    streambuf_unlock(&self->base);
     return (sync_rc == IRT_EOF || close_rc < 0) ? nullptr : self;
 }
 
@@ -1083,7 +1238,7 @@ static IRT_MEMBER filebuf *filebuf_open(filebuf *self, const char *name, int mod
     int fd = crt_sopen(name, op_flags, sh_flags, CRT_S_IREAD | CRT_S_IWRITE);
     if (fd < 0) return nullptr;
 
-    streambuf_lock(&self->base);
+    ScopedCsLock lk(sb_cs(&self->base));
     self->close = 1;
     self->fd = fd;
     if ((mode & OPENMODE_ate) &&
@@ -1093,7 +1248,6 @@ static IRT_MEMBER filebuf *filebuf_open(filebuf *self, const char *name, int mod
         self->close = 0;
     }
     if (self->fd != -1) streambuf_allocate(&self->base);
-    streambuf_unlock(&self->base);
     return self->fd == -1 ? nullptr : self;
 }
 
@@ -1140,10 +1294,8 @@ static IRT_MEMBER streambuf *filebuf_setbuf(filebuf *self, char *buffer, int len
 static IRT_MEMBER int filebuf_setmode(filebuf *self, int mode)
 {
     if (!self || self->fd == -1 || (mode != filebuf_text && mode != filebuf_binary)) return -1;
-    streambuf_lock(&self->base);
-    int ret = (call_sb_sync(&self->base) == IRT_EOF) ? -1 : crt_setmode(self->fd, mode);
-    streambuf_unlock(&self->base);
-    return ret;
+    ScopedCsLock lk(sb_cs(&self->base));
+    return (call_sb_sync(&self->base) == IRT_EOF) ? -1 : crt_setmode(self->fd, mode);
 }
 
 static IRT_MEMBER int filebuf_sync(filebuf *self)
@@ -1275,9 +1427,16 @@ static IRT_MEMBER void strstreambuf_dtor(strstreambuf *self)
 {
     if (!self) return;
     if (self->dynamic && self->base.base) {
-        if (self->f_free) self->f_free(self->base.base);
-        else irt_free(self->base.base);
+        char *buf = self->base.base;
         self->base.base = self->base.ebuf = nullptr;
+        if (self->f_free) {
+            if (irt_code_callable((const void *)self->f_free)) {
+                if (tt_code_is_titania((const void *)self->f_free)) self->f_free(buf);
+                else { tt::AppCall ac; self->f_free(buf); }
+            }
+        } else {
+            irt_free(buf);
+        }
     }
     streambuf_dtor(&self->base);
 }
@@ -1323,9 +1482,17 @@ static IRT_MEMBER int strstreambuf_doallocate(strstreambuf *self)
     if (prev_size > (size_t)INT_MAX || inc == 0 || inc > (size_t)INT_MAX - prev_size)
         return IRT_EOF;
     LONG new_size = (LONG)(prev_size + inc);
-    char *new_buffer = self->f_alloc ? (char *)self->f_alloc(new_size) : (char *)irt_alloc((size_t)new_size);
-    if (!new_buffer) return IRT_EOF;
-    if (prev_buffer && self->base.ebuf) {
+    char *new_buffer = nullptr;
+    if (self->f_alloc) {
+        if (!irt_code_callable((const void *)self->f_alloc)) return IRT_EOF;
+        if (tt_code_is_titania((const void *)self->f_alloc)) new_buffer = (char *)self->f_alloc(new_size);
+        else { tt::AppCall ac; new_buffer = (char *)self->f_alloc(new_size); }
+    } else {
+        new_buffer = (char *)irt_alloc((size_t)new_size);
+    }
+    if (!new_buffer || !tt_mem_writable(new_buffer, (size_t)new_size)) return IRT_EOF;
+    bool had_prev = (prev_buffer && self->base.ebuf);
+    if (had_prev) {
         size_t eback_off = self->base.egptr ? (size_t)((uintptr_t)self->base.eback - (uintptr_t)prev_buffer) : 0;
         size_t gptr_off  = self->base.egptr ? (size_t)((uintptr_t)self->base.gptr  - (uintptr_t)prev_buffer) : 0;
         size_t egptr_off = self->base.egptr ? (size_t)((uintptr_t)self->base.egptr - (uintptr_t)prev_buffer) : 0;
@@ -1343,10 +1510,18 @@ static IRT_MEMBER int strstreambuf_doallocate(strstreambuf *self)
             self->base.pptr  = new_buffer + pptr_off;
             self->base.epptr = new_buffer + epptr_off;
         }
-        if (self->f_free) self->f_free(prev_buffer);
-        else irt_free(prev_buffer);
     }
     streambuf_setb(&self->base, new_buffer, new_buffer + new_size, 0);
+    if (had_prev) {
+        if (self->f_free) {
+            if (irt_code_callable((const void *)self->f_free)) {
+                if (tt_code_is_titania((const void *)self->f_free)) self->f_free(prev_buffer);
+                else { tt::AppCall ac; self->f_free(prev_buffer); }
+            }
+        } else {
+            irt_free(prev_buffer);
+        }
+    }
     return 1;
 }
 
@@ -1840,6 +2015,7 @@ static IRT_MEMBER void **ios_pword(const ios *self, int index)
 {
     (void)self;
     if (index < 0 || index >= STATEBUF_SIZE) return &fallback_pword;
+    /* Win11 26100 msvcirt.dll aliases pword() onto x_statebuf[] (STATEBUF_SIZE+1 avoids OOB at index 7; wave_1371). */
     return (void **)&ios_statebuf[index];
 }
 
@@ -2039,10 +2215,9 @@ static IRT_MEMBER ostream *ostream_flush(ostream *self)
     if (!self) return nullptr;
     ios *base = ostream_get_ios(self);
     if (!base) return self;
-    ios_lockbuf(base);
+    ScopedCsLock lk(ios_buf_cs(base));
     if (!base->sb || call_sb_sync(base->sb) == IRT_EOF)
         ios_clear(base, base->state | IOSTATE_failbit);
-    ios_unlockbuf(base);
     return self;
 }
 
@@ -2055,9 +2230,11 @@ static IRT_MEMBER int ostream_opfx(ostream *self)
         ios_clear(base, base->state | IOSTATE_failbit);
         return 0;
     }
-    ios_lock(base);
-    ios_lockbuf(base);
+    ScopedCsLock lk_ios(ios_cs(base));
+    ScopedCsLock lk_buf(ios_buf_cs(base));
     if (base->tie) ostream_flush(base->tie);
+    lk_buf.disarm();
+    lk_ios.disarm();
     return 1;
 }
 
@@ -2068,10 +2245,14 @@ static IRT_MEMBER void ostream_osfx(ostream *self)
     if (!base) return;
     ios_unlockbuf(base);
     ios_width_set(base, 0);
-    if (base->flags & FLAGS_unitbuf) ostream_flush(self);
-    if (base->flags & FLAGS_stdio) {
-        crt_fflush(crt_iob(1));
-        crt_fflush(crt_iob(2));
+    {
+        tt::UnwindUndo undo_ios(ios_cs(base), ScopedCsLock::drop);
+        if (base->flags & FLAGS_unitbuf) ostream_flush(self);
+        if (base->flags & FLAGS_stdio) {
+            crt_fflush(crt_iob(1));
+            crt_fflush(crt_iob(2));
+        }
+        undo_ios.end();
     }
     ios_unlock(base);
 }
@@ -2080,10 +2261,9 @@ static IRT_MEMBER ostream *ostream_put(ostream *self, char c)
 {
     if (!self) return nullptr;
     ios *base = ostream_get_ios(self);
-    if (ostream_opfx(self)) {
+    if (ScopedOstreamPfx pfx(self); pfx) {
         if (!base->sb || streambuf_sputc(base->sb, (unsigned char)c) == IRT_EOF)
             base->state |= IOSTATE_badbit | IOSTATE_failbit;
-        ostream_osfx(self);
     }
     return self;
 }
@@ -2093,10 +2273,9 @@ static IRT_MEMBER ostream *ostream_seekp(ostream *self, streampos pos)
     if (!self) return nullptr;
     ios *base = ostream_get_ios(self);
     if (!base) return self;
-    ios_lockbuf(base);
+    ScopedCsLock lk(ios_buf_cs(base));
     if (!base->sb || streambuf_seekpos(base->sb, pos, OPENMODE_out) == IRT_EOF)
         ios_clear(base, base->state | IOSTATE_failbit);
-    ios_unlockbuf(base);
     return self;
 }
 
@@ -2105,10 +2284,9 @@ static IRT_MEMBER ostream *ostream_seekp_offset(ostream *self, streamoff off, in
     if (!self) return nullptr;
     ios *base = ostream_get_ios(self);
     if (!base) return self;
-    ios_lockbuf(base);
+    ScopedCsLock lk(ios_buf_cs(base));
     if (!base->sb || call_sb_seekoff(base->sb, off, dir, OPENMODE_out) == IRT_EOF)
         ios_clear(base, base->state | IOSTATE_failbit);
-    ios_unlockbuf(base);
     return self;
 }
 
@@ -2117,10 +2295,9 @@ static IRT_MEMBER streampos ostream_tellp(ostream *self)
     if (!self) return IRT_EOF;
     ios *base = ostream_get_ios(self);
     if (!base) return IRT_EOF;
-    ios_lockbuf(base);
+    ScopedCsLock lk(ios_buf_cs(base));
     streampos pos = base->sb ? call_sb_seekoff(base->sb, 0, SEEKDIR_cur, OPENMODE_out) : IRT_EOF;
     if (pos == IRT_EOF) ios_clear(base, base->state | IOSTATE_failbit);
-    ios_unlockbuf(base);
     return pos;
 }
 
@@ -2128,10 +2305,9 @@ static IRT_MEMBER ostream *ostream_write(ostream *self, const char *str, int cou
 {
     if (!self) return nullptr;
     ios *base = ostream_get_ios(self);
-    if (ostream_opfx(self)) {
+    if (ScopedOstreamPfx pfx(self); pfx) {
         if (count > 0 && (!str || !base->sb || streambuf_sputn(base->sb, str, count) != count))
             base->state |= IOSTATE_badbit | IOSTATE_failbit;
-        ostream_osfx(self);
     }
     return self;
 }
@@ -2179,7 +2355,7 @@ static ostream *ostream_internal_print_integer(ostream *ostr, int n, bool unsig,
     char prefix_str[3] = { 0 };
     char number_str[32];
 
-    if (ostream_opfx(ostr)) {
+    if (ScopedOstreamPfx pfx(ostr); pfx) {
         unsigned int un = shrt ? (unsigned short)n : (unsigned int)n;
         int sn = shrt ? (short)n : n;
         int rc;
@@ -2199,7 +2375,6 @@ static ostream *ostream_internal_print_integer(ostream *ostr, int n, bool unsig,
         }
         if (rc > 0) ostream_writepad(ostr, prefix_str, number_str);
         else base->state |= IOSTATE_failbit;
-        ostream_osfx(ostr);
     }
     return ostr;
 }
@@ -2214,7 +2389,7 @@ static ostream *ostream_internal_print_float(ostream *ostr, double d, bool dbl)
     int max_prec = dbl ? 15 : 6;
     int str_length = 1;
 
-    if (ostream_opfx(ostr)) {
+    if (ScopedOstreamPfx pfx(ostr); pfx) {
         if ((base->flags & FLAGS_showpos) && d > 0) {
             prefix_str[0] = '+';
             str_length++;
@@ -2263,7 +2438,6 @@ static ostream *ostream_internal_print_float(ostream *ostr, double d, bool dbl)
         } else {
             ostream_writepad(ostr, prefix_str, number_str);
         }
-        ostream_osfx(ostr);
     }
     return ostr;
 }
@@ -2271,20 +2445,16 @@ static ostream *ostream_internal_print_float(ostream *ostr, double d, bool dbl)
 static IRT_MEMBER ostream *ostream_print_char(ostream *self, char c)
 {
     if (!self) return nullptr;
-    if (ostream_opfx(self)) {
+    if (ScopedOstreamPfx pfx(self); pfx)
         ostream_writepad_len(self, "", &c, 1);
-        ostream_osfx(self);
-    }
     return self;
 }
 
 static IRT_MEMBER ostream *ostream_print_str(ostream *self, const char *str)
 {
     if (!self) return nullptr;
-    if (ostream_opfx(self)) {
+    if (ScopedOstreamPfx pfx(self); pfx)
         ostream_writepad(self, "", str ? str : "");
-        ostream_osfx(self);
-    }
     return self;
 }
 
@@ -2301,7 +2471,7 @@ static IRT_MEMBER ostream *ostream_print_ptr(ostream *self, const void *ptr)
     ios *base = ostream_get_ios(self);
     char prefix_str[3] = { '0', 'x', 0 };
     char pointer_str[24];
-    if (ostream_opfx(self)) {
+    if (ScopedOstreamPfx pfx(self); pfx) {
         if (ptr && (base->flags & FLAGS_uppercase)) prefix_str[1] = 'X';
 #ifdef __x86_64__
         int rc = snprintf(pointer_str, sizeof pointer_str, "%016llX", (unsigned long long)(uintptr_t)ptr);
@@ -2310,7 +2480,6 @@ static IRT_MEMBER ostream *ostream_print_ptr(ostream *self, const void *ptr)
 #endif
         if (rc > 0) ostream_writepad(self, prefix_str, pointer_str);
         else base->state |= IOSTATE_failbit;
-        ostream_osfx(self);
     }
     return self;
 }
@@ -2319,7 +2488,7 @@ static IRT_MEMBER ostream *ostream_print_streambuf(ostream *self, streambuf *sb)
 {
     if (!self) return nullptr;
     ios *base = ostream_get_ios(self);
-    if (ostream_opfx(self)) {
+    if (ScopedOstreamPfx pfx(self); pfx) {
         if (sb && base->sb) {
             int c;
             while ((c = streambuf_sbumpc(sb)) != IRT_EOF) {
@@ -2329,19 +2498,24 @@ static IRT_MEMBER ostream *ostream_print_streambuf(ostream *self, streambuf *sb)
                 }
             }
         }
-        ostream_osfx(self);
     }
     return self;
 }
 
 static IRT_MEMBER ostream *ostream_print_manip(ostream *self, ostream *(CDECL *func)(ostream *))
 {
-    return (self && func) ? func(self) : self;
+    if (!self || !func || !irt_code_callable((const void *)func)) return self;
+    if (tt_code_is_titania((const void *)func)) return func(self);
+    tt::AppCall ac;
+    return func(self);
 }
 
 static IRT_MEMBER ostream *ostream_print_ios_manip(ostream *self, ios *(CDECL *func)(ios *))
 {
-    if (self && func) func(ostream_get_ios(self));
+    if (self && func && irt_code_callable((const void *)func)) {
+        if (tt_code_is_titania((const void *)func)) func(ostream_get_ios(self));
+        else { tt::AppCall ac; func(ostream_get_ios(self)); }
+    }
     return self;
 }
 
@@ -2669,10 +2843,11 @@ static IRT_MEMBER void istream_eatwhite(istream *self)
 {
     ios *base = istream_get_ios(self);
     if (!base || !base->sb) return;
-    ios_lockbuf(base);
     int c;
-    for (c = streambuf_sgetc(base->sb); c != IRT_EOF && isspace((unsigned char)c); c = streambuf_snextc(base->sb)) {}
-    ios_unlockbuf(base);
+    {
+        ScopedCsLock lk(ios_buf_cs(base));
+        for (c = streambuf_sgetc(base->sb); c != IRT_EOF && isspace((unsigned char)c); c = streambuf_snextc(base->sb)) {}
+    }
     if (c == IRT_EOF) ios_clear(base, base->state | IOSTATE_eofbit);
 }
 
@@ -2688,19 +2863,19 @@ static IRT_MEMBER int istream_ipfx(istream *self, int need)
         ios_clear(base, base->state | IOSTATE_failbit);
         return 0;
     }
-    ios_lock(base);
-    ios_lockbuf(base);
+    ScopedCsLock lk_ios(ios_cs(base));
+    ScopedCsLock lk_buf(ios_buf_cs(base));
     if (base->tie && (!need || (base->sb && streambuf_in_avail(base->sb) < need)))
         ostream_flush(base->tie);
     if ((base->flags & FLAGS_skipws) && !need) {
         istream_eatwhite(self);
         if (base->state & IOSTATE_eofbit) {
             base->state |= IOSTATE_failbit;
-            ios_unlockbuf(base);
-            ios_unlock(base);
             return 0;
         }
     }
+    lk_buf.disarm();
+    lk_ios.disarm();
     return 1;
 }
 
@@ -2717,7 +2892,7 @@ static IRT_MEMBER istream *istream_get_str_delim(istream *self, char *str, int c
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
     int i = 0;
-    if (istream_ipfx(self, 1)) {
+    if (ScopedIstreamPfx pfx(self, 1); pfx) {
         if (count > 1) {
             while (i < count - 1) {
                 int ch = base->sb ? streambuf_sgetc(base->sb) : IRT_EOF;
@@ -2739,7 +2914,6 @@ static IRT_MEMBER istream *istream_get_str_delim(istream *self, char *str, int c
             }
         }
         self->count += i;
-        istream_isfx(self);
     }
     if (str && count > 0) str[i] = 0;
     self->extract_delim = 0;
@@ -2755,7 +2929,7 @@ static int istream_internal_get_char(istream *self, char *ch)
 {
     ios *base = istream_get_ios(self);
     int ret = IRT_EOF;
-    if (istream_ipfx(self, 1)) {
+    if (ScopedIstreamPfx pfx(self, 1); pfx) {
         ret = base->sb ? streambuf_sbumpc(base->sb) : IRT_EOF;
         if (ret != IRT_EOF) {
             self->count = 1;
@@ -2764,7 +2938,6 @@ static int istream_internal_get_char(istream *self, char *ch)
             if (ch) base->state |= IOSTATE_failbit;
         }
         if (ch) *ch = (char)ret;
-        istream_isfx(self);
     }
     return ret;
 }
@@ -2781,7 +2954,7 @@ static IRT_MEMBER istream *istream_get_sb(istream *self, streambuf *sb, char del
 {
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
-    if (istream_ipfx(self, 1)) {
+    if (ScopedIstreamPfx pfx(self, 1); pfx) {
         int d = (signed char)delim;
         for (int ch = base->sb ? streambuf_sgetc(base->sb) : IRT_EOF; ch != d; ch = streambuf_snextc(base->sb)) {
             if (ch == IRT_EOF) {
@@ -2792,7 +2965,6 @@ static IRT_MEMBER istream *istream_get_sb(istream *self, streambuf *sb, char del
                 base->state |= IOSTATE_failbit;
             self->count++;
         }
-        istream_isfx(self);
     }
     return self;
 }
@@ -2801,10 +2973,9 @@ static IRT_MEMBER istream *istream_getline(istream *self, char *str, int count, 
 {
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
-    ios_lock(base);
+    ScopedCsLock lk(ios_cs(base));
     self->extract_delim++;
     istream_get_str_delim(self, str, count, (unsigned char)delim);
-    ios_unlock(base);
     return self;
 }
 
@@ -2812,10 +2983,9 @@ static IRT_MEMBER istream *istream_ignore(istream *self, int count, int delim)
 {
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
-    ios_lock(base);
+    ScopedCsLock lk(ios_cs(base));
     self->extract_delim++;
     istream_get_str_delim(self, nullptr, count == INT_MAX ? INT_MAX : count + 1, delim);
-    ios_unlock(base);
     return self;
 }
 
@@ -2824,10 +2994,8 @@ static IRT_MEMBER int istream_peek(istream *self)
     if (!self) return IRT_EOF;
     ios *base = istream_get_ios(self);
     int ret = IRT_EOF;
-    if (istream_ipfx(self, 1)) {
+    if (ScopedIstreamPfx pfx(self, 1); pfx)
         ret = base->sb ? streambuf_sgetc(base->sb) : IRT_EOF;
-        istream_isfx(self);
-    }
     return ret;
 }
 
@@ -2836,10 +3004,9 @@ static IRT_MEMBER istream *istream_putback(istream *self, char ch)
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
     if (ios_good(base)) {
-        ios_lockbuf(base);
+        ScopedCsLock lk(ios_buf_cs(base));
         if (!base->sb || streambuf_sputbackc(base->sb, ch) == IRT_EOF)
             ios_clear(base, base->state | IOSTATE_failbit);
-        ios_unlockbuf(base);
     }
     return self;
 }
@@ -2848,10 +3015,9 @@ static IRT_MEMBER istream *istream_read(istream *self, char *str, int count)
 {
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
-    if (istream_ipfx(self, 1)) {
+    if (ScopedIstreamPfx pfx(self, 1); pfx) {
         self->count = (base->sb && str && count > 0) ? streambuf_sgetn(base->sb, str, count) : 0;
         if (self->count != count) base->state |= IOSTATE_eofbit | IOSTATE_failbit;
-        istream_isfx(self);
     }
     return self;
 }
@@ -2861,10 +3027,9 @@ static IRT_MEMBER istream *istream_seekg(istream *self, streampos pos)
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
     if (!base) return self;
-    ios_lockbuf(base);
+    ScopedCsLock lk(ios_buf_cs(base));
     if (!base->sb || streambuf_seekpos(base->sb, pos, OPENMODE_in) == IRT_EOF)
         ios_clear(base, base->state | IOSTATE_failbit);
-    ios_unlockbuf(base);
     return self;
 }
 
@@ -2873,10 +3038,9 @@ static IRT_MEMBER istream *istream_seekg_offset(istream *self, streamoff off, in
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
     if (!base) return self;
-    ios_lockbuf(base);
+    ScopedCsLock lk(ios_buf_cs(base));
     if (!base->sb || call_sb_seekoff(base->sb, off, dir, OPENMODE_in) == IRT_EOF)
         ios_clear(base, base->state | IOSTATE_failbit);
-    ios_unlockbuf(base);
     return self;
 }
 
@@ -2885,10 +3049,9 @@ static IRT_MEMBER int istream_sync(istream *self)
     if (!self) return IRT_EOF;
     ios *base = istream_get_ios(self);
     if (!base) return IRT_EOF;
-    ios_lockbuf(base);
+    ScopedCsLock lk(ios_buf_cs(base));
     int ret = base->sb ? call_sb_sync(base->sb) : IRT_EOF;
     if (ret == IRT_EOF) ios_clear(base, base->state | IOSTATE_badbit | IOSTATE_failbit);
-    ios_unlockbuf(base);
     return ret;
 }
 
@@ -2897,10 +3060,9 @@ static IRT_MEMBER streampos istream_tellg(istream *self)
     if (!self) return IRT_EOF;
     ios *base = istream_get_ios(self);
     if (!base) return IRT_EOF;
-    ios_lockbuf(base);
+    ScopedCsLock lk(ios_buf_cs(base));
     streampos pos = base->sb ? call_sb_seekoff(base->sb, 0, SEEKDIR_cur, OPENMODE_in) : IRT_EOF;
     if (pos == IRT_EOF) ios_clear(base, base->state | IOSTATE_failbit);
-    ios_unlockbuf(base);
     return pos;
 }
 
@@ -2918,7 +3080,7 @@ static IRT_MEMBER int istream_getint(istream *self, char *str)
     ios *base = istream_get_ios(self);
     int num_base = 0, i = 0;
     bool scan_sign = true, scan_prefix = true, scan_x = false, valid_integer = false;
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         num_base = (base->flags & FLAGS_dec) ? 10 :
                    (base->flags & FLAGS_hex) ? 16 :
                    (base->flags & FLAGS_oct) ? 8 : 0;
@@ -2952,7 +3114,6 @@ static IRT_MEMBER int istream_getint(istream *self, char *str)
             str[i++] = (char)ch;
         }
         str[i] = 0;
-        istream_isfx(self);
     }
     return num_base;
 }
@@ -2964,7 +3125,7 @@ static IRT_MEMBER int istream_getdouble(istream *self, char *str, int count)
     int i = 0;
     bool scan_sign = true, scan_dot = true, scan_exp = true;
     bool valid_mantissa = false, valid_exponent = false;
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         if (count <= 0) {
             base->state |= IOSTATE_failbit;
             i = -1;
@@ -2999,7 +3160,6 @@ static IRT_MEMBER int istream_getdouble(istream *self, char *str, int count)
             }
             str[i] = 0;
         }
-        istream_isfx(self);
     }
     return i;
 }
@@ -3008,11 +3168,10 @@ static IRT_MEMBER istream *istream_read_char(istream *self, char *ch)
 {
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         int ret = base->sb ? streambuf_sbumpc(base->sb) : IRT_EOF;
         if (ret == IRT_EOF) base->state |= IOSTATE_eofbit | IOSTATE_failbit;
         else if (ch) *ch = (char)ret;
-        istream_isfx(self);
     }
     return self;
 }
@@ -3022,7 +3181,7 @@ static IRT_MEMBER istream *istream_read_str(istream *self, char *str)
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
     int count = 0;
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         if (str && base->sb) {
             unsigned int limit = base->width > 0 ? (unsigned int)(base->width - 1) : UINT_MAX;
             for (int ch = streambuf_sgetc(base->sb);
@@ -3041,7 +3200,6 @@ static IRT_MEMBER istream *istream_read_str(istream *self, char *str)
             base->state |= IOSTATE_failbit;
         }
         base->width = 0;
-        istream_isfx(self);
     }
     return self;
 }
@@ -3092,60 +3250,54 @@ static ULONG istream_internal_read_unsigned_integer(istream *self, LONG min_valu
 
 static IRT_MEMBER istream *istream_read_short(istream *self, short *p)
 {
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         short v = (short)istream_internal_read_integer(self, SHRT_MIN, SHRT_MAX, true);
         if (p) *p = v;
-        istream_isfx(self);
     }
     return self;
 }
 
 static IRT_MEMBER istream *istream_read_unsigned_short(istream *self, unsigned short *p)
 {
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         unsigned short v = (unsigned short)istream_internal_read_unsigned_integer(self, SHRT_MIN, USHRT_MAX);
         if (p) *p = v;
-        istream_isfx(self);
     }
     return self;
 }
 
 static IRT_MEMBER istream *istream_read_int(istream *self, int *p)
 {
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         int v = (int)istream_internal_read_integer(self, INT32_MIN, INT32_MAX, false);
         if (p) *p = v;
-        istream_isfx(self);
     }
     return self;
 }
 
 static IRT_MEMBER istream *istream_read_unsigned_int(istream *self, unsigned int *p)
 {
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         unsigned int v = (unsigned int)istream_internal_read_unsigned_integer(self, INT32_MIN, UINT32_MAX);
         if (p) *p = v;
-        istream_isfx(self);
     }
     return self;
 }
 
 static IRT_MEMBER istream *istream_read_long(istream *self, LONG *p)
 {
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         LONG v = istream_internal_read_integer(self, INT32_MIN, INT32_MAX, true);
         if (p) *p = v;
-        istream_isfx(self);
     }
     return self;
 }
 
 static IRT_MEMBER istream *istream_read_unsigned_long(istream *self, ULONG *p)
 {
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         ULONG v = istream_internal_read_unsigned_integer(self, INT32_MIN, UINT32_MAX);
         if (p) *p = v;
-        istream_isfx(self);
     }
     return self;
 }
@@ -3154,13 +3306,12 @@ static bool istream_internal_read_float(istream *self, int max_chars, double *ou
 {
     char buffer[40] = { 0 };
     bool ok = false;
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         if (istream_getdouble(self, buffer, max_chars) > 0) {
             double v = crt_strtod(buffer, nullptr, nullptr);   /* "1.5" is 1 in German: '.' was taken, but is not the decimal point */
             if (out) *out = v;
             ok = true;
         }
-        istream_isfx(self);
     }
     return ok;
 }
@@ -3194,7 +3345,7 @@ static IRT_MEMBER istream *istream_read_streambuf(istream *self, streambuf *sb)
 {
     if (!self) return nullptr;
     ios *base = istream_get_ios(self);
-    if (istream_ipfx(self, 0)) {
+    if (ScopedIstreamPfx pfx(self, 0); pfx) {
         if (base->sb) {
             int ch;
             while ((ch = streambuf_sbumpc(base->sb)) != IRT_EOF) {
@@ -3202,19 +3353,24 @@ static IRT_MEMBER istream *istream_read_streambuf(istream *self, streambuf *sb)
                     base->state |= IOSTATE_failbit;
             }
         }
-        istream_isfx(self);
     }
     return self;
 }
 
 static IRT_MEMBER istream *istream_read_manip(istream *self, istream *(CDECL *func)(istream *))
 {
-    return (self && func) ? func(self) : self;
+    if (!self || !func || !irt_code_callable((const void *)func)) return self;
+    if (tt_code_is_titania((const void *)func)) return func(self);
+    tt::AppCall ac;
+    return func(self);
 }
 
 static IRT_MEMBER istream *istream_read_ios_manip(istream *self, ios *(CDECL *func)(ios *))
 {
-    if (self && func) func(istream_get_ios(self));
+    if (self && func && irt_code_callable((const void *)func)) {
+        if (tt_code_is_titania((const void *)func)) func(istream_get_ios(self));
+        else { tt::AppCall ac; func(istream_get_ios(self)); }
+    }
     return self;
 }
 
