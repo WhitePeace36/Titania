@@ -1294,24 +1294,28 @@ static void nvngx_stage(const std::string &sys, const std::string &drv, bool wri
     if (!copy_fail && write_stamp) nvngx_stamp_write(sys, drv);
     else unlink(stamp.c_str());
 }
-static void nvngx_init(void)
+static bool nvngx_init(void)
 {
-    if (!tt_prefix) return;
+    if (!tt_prefix) return false;
     char sb[PATH_MAX];
     std::string sys = tt_prefix_path(sb, sizeof sb, NULL, "drive_c/windows/system32");
-    if (!is_dir(sys)) return;
+    if (!is_dir(sys)) return false;
     const char *nv_env = getenv("TITANIA_NVNGX_DIR");
     bool bad_nv_env = nv_env && *nv_env && strcmp(nv_env, "0") && nv_env[0] != '/';
     std::string drv;
+    bool sys_changed = false;
     if (bad_nv_env || !nvngx_stamp_valid(sys, drv)) {
+        StageStatSig sys_before = TT_64 ? stage_stat_sig(sys.c_str(), false) : StageStatSig{};
         drv = nvidia_wine_dir();
         nvngx_stage(sys, drv, !bad_nv_env);
+        if (TT_64) sys_changed = !stage_sig_eq(sys_before, stage_stat_sig(sys.c_str(), false));
     }
-    if (drv.empty()) return;
+    if (drv.empty()) return sys_changed;
     TT_TRACE("nvngx: the NVIDIA driver's DLLs from %s\n", drv.c_str());
     char *v = tt_env_get("NVIDIA_WINE_DLL_DIR");   /* NGX's fallback when the registry has no path */
     if (!v) tt_env_set("NVIDIA_WINE_DLL_DIR", drv.c_str());
     free(v);
+    return sys_changed;
 }
 /* dxvk-nvapi's Vulkan Reflex layer: only on request (DXVK_NVAPI_VKREFLEX=1, its manifest's enable
  * switch), only 64-bit (a 64-bit host library), through the loader's extra implicit-layer path */
@@ -1363,12 +1367,6 @@ void tt_proton_process_init(void)
             setdefault("DXVK_NVAPI_DRIVER_VERSION", "99999");
         }
     }
-    if (tt_session_id()) {   /* session 0 (services) must not alter the user session's staged DLLs, */
-        nvngx_init();
-        /* nor may what runs in the user's session with the services' environment (services.cpp spawn_service_host): explorer.exe, a
-         * task's or a service's program and all that these start. It has no PROTON_* switches */
-        if (!proton_services_env) proton_stage_sync();
-    }
     if (env_on("PROTON_HIDE_NVIDIA_GPU") && !force_nv) cfg += "dxgi.hideNvidiaGpu = True;";
     if (env_on("PROTON_HIDE_AMD_GPU")) cfg += "dxgi.hideAmdGpu = True;";
     if (env_on("PROTON_HIDE_INTEL_GPU")) cfg += "dxgi.hideIntelGpu = True;";
@@ -1398,4 +1396,18 @@ void tt_proton_process_init(void)
             if (added) sched_setaffinity(0, sizeof set, &set);
         }
     }
+}
+
+/* Stage Proton/bundled DLLs and NVIDIA NGX DLLs after tt_builtin_images_install() so both
+ * .titania-stage-stamp-{64,32} and .titania-nvngx-stamp snapshot final system32/SysWOW64 mtimes. */
+void tt_proton_stage_init(void)
+{
+    if (!tt_session_id()) return;   /* session 0 (services) must not alter the user session's staged DLLs */
+    proton_init();
+    /* Processes in the user session carrying the stripped services environment (explorer.exe, tasks,
+     * services) have no PROTON_* or TITANIA_NVNGX_DIR switches and must not alter staged DLLs or stamps. */
+    if (proton_services_env) return;
+    proton_stage_sync();
+    if (nvngx_init() && TT_64)
+        proton_stage_sync();
 }

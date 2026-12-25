@@ -6335,8 +6335,7 @@ mkdir -p "$P/drive_c/windows/$SYS" "$P/drive_c/windows/system32" "$DX" "$T/nv1" 
 command cp -f fakedll.dll "$DX/d3d11.dll"; printf "H9P1_V1" >>"$DX/d3d11.dll"
 ln -s "$T/nv1" "$T/nvlink"
 run_p() { env -u TITANIA_DLL_PATH WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_NO_AUTOSTART_SERVICES=1 TITANIA_BUNDLED=0 TITANIA_VCREDIST=0 TITANIA_PROTON="$PR" TITANIA_PREFIX="$P" "$@"; }
-# 1. Warm up prefix twice (run 1 installs builtin images, run 2 writes steady-state stamps)
-run_p TITANIA_NVNGX_DIR="$T/nvlink" ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null
+# 1. Single cold start on a fresh prefix must already write steady-state stamps (post-builtin-images & post-stage)
 run_p TITANIA_NVNGX_DIR="$T/nvlink" ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null
 [ -f "$P/$ST" ] && [ -f "$P/.titania-nvngx-stamp" ] || { echo "FAIL stamps missing"; exit 1; }
 # 2. Warm start MUST succeed without blocking while .titania-stage.lock is held LOCK_EX (fails on golden)
@@ -6345,10 +6344,16 @@ LP=$!; i=0; while [ ! -f "$T/.lk" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1))
 rc=0; run_p TITANIA_NVNGX_DIR="$T/nvlink" timeout -k 1 2 ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null 2>&1 || rc=$?
 kill $LP 2>/dev/null || :; wait $LP 2>/dev/null || :
 [ "$rc" = 0 ] || { echo "FAIL warm start blocked on StageLock (rc=$rc)"; exit 1; }
-# 3. Finding #2: empty TITANIA_NVNGX_DIR populated -> stamp invalidated & nvngx.dll staged
+# 3. Finding #2: empty TITANIA_NVNGX_DIR populated -> stamp invalidated, nvngx.dll staged, and x64 stage stamp refreshed
 printf "NV_ONE" >"$T/nv1/nvngx.dll"
 run_p TITANIA_NVNGX_DIR="$T/nvlink" ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null
 [ "$(cat "$P/drive_c/windows/system32/nvngx.dll" 2>/dev/null)" = "NV_ONE" ] || { echo "FAIL empty-dir population missed"; exit 1; }
+command rm -f "$T/.lk"
+python3 -I -c "import fcntl,os,sys,time; fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT,0o644); fcntl.flock(fd,fcntl.LOCK_EX); open(sys.argv[2],\"w\").close(); time.sleep(6)" "$P/.titania-stage.lock" "$T/.lk" &
+LP=$!; i=0; while [ ! -f "$T/.lk" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done
+rc=0; run_p TITANIA_NVNGX_DIR="$T/nvlink" timeout -k 1 2 ../titania test_h9_w1c_startup_loader_1440.exe --noop >/dev/null 2>&1 || rc=$?
+kill $LP 2>/dev/null || :; wait $LP 2>/dev/null || :
+[ "$rc" = 0 ] || { echo "FAIL post-nvngx warm start blocked on StageLock (rc=$rc)"; exit 1; }
 # 4. Finding #2: symlink repointed to nv2 -> stamp invalidated & nvngx.dll updated
 printf "NV_TWO" >"$T/nv2/nvngx.dll"
 ln -sfn "$T/nv2" "$T/nvlink"

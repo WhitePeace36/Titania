@@ -4249,6 +4249,7 @@ int main(int argc, char **argv)
     /* the builtins' system32 files (src/builtin_programs.cpp): ntdll's has the system call stubs, known only now;
      * internal service hosts (TITANIA_SERVICE_LOCKFD) skip redundant cross-arch writes matching prefix_init() */
     { extern void tt_builtin_images_install(const char *prefix); if (tt_prefix && *tt_prefix && !getenv("TITANIA_SERVICE_LOCKFD")) tt_builtin_images_install(tt_prefix); }
+    { extern void tt_proton_stage_init(void); tt_proton_stage_init(); }
     __atomic_store_n(&main_go, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&main_go, 1);
     { extern void tt_anticheat_name_process(const char *exe); tt_anticheat_name_process(exe_path); }   /* EOS Easy Anti-Cheat's game (anticheat.cpp) */
