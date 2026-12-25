@@ -102,7 +102,7 @@ bool animator_switch(Target *t)
         if (chain && !t->dead && t->chain_dev == dev) { t->chain = chain; t->latency = latency; t->waitable = true; t->cw = cw; t->ch = ch; chain = NULL; latency = NULL; }
     }
     rel(chain);
-    if (latency) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency);
+    if (latency) k32_close(latency);
     rel(dev);
     {
         Lock l;
@@ -120,14 +120,14 @@ void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
      * in the Present inside it, where the program's threads would wait as well; first for those of program threads that
      * could not take theirs. Not this frame after two refreshes. */
     HANDLE self = (HANDLE)(intptr_t)-1, wait = NULL;
-    { Lock l; if (t->latency && !t->dead) k32<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("DuplicateHandle")(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */); }
+    { Lock l; if (t->latency && !t->dead) k32_dup(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */); }
     if (wait) {
-        int64_t until = (int64_t)tt_qpc_100ns() + std::max<int64_t>(100000, period * 2);
+        int64_t until = (int64_t)tt_monotonic_100ns() + std::max<int64_t>(100000, period * 2);
         for (bool own = false; !own;) {
             own = __atomic_load_n(&t->debt, __ATOMIC_RELAXED) <= 0;
-            int64_t left = until - (int64_t)tt_qpc_100ns();
-            if (left < 0 || k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(wait, (DWORD)(left / 10000)) != 0) {
-                k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(wait);
+            int64_t left = until - (int64_t)tt_monotonic_100ns();
+            if (left < 0 || k32_wait(wait, (DWORD)(left / 10000)) != 0) {
+                k32_close(wait);
                 return;
             }
             if (!own) __atomic_sub_fetch(&t->debt, 1, __ATOMIC_RELAXED);
@@ -154,8 +154,8 @@ void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
         break;
     }
     if (wait) {
-        if (!chain) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(wait, 1, NULL);   /* (no frame: the count back) */
-        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(wait);
+        if (!chain) k32_release_sem(wait, 1, NULL);   /* (no frame: the count back) */
+        k32_close(wait);
     }
     rel(other); rel(chain);
     if (!chain) return;
@@ -186,8 +186,16 @@ WINAPI DWORD animator_main(void *)
         if (next == never && !hidden) break;
         pthread_mutex_unlock(&lock);
         if (due.empty()) {   /* nothing moves until then (a constant segment, a begin time to come): sleep until it belongs to the next frame */
+            constexpr int64_t max_sleep = 5000000;   /* 0.5 s: recheck CLOCK_BOOTTIME after host suspend */
             int64_t wait = 0;
-            if (next != never) wait = std::min<int64_t>(std::max<int64_t>(st.last + (next - st.next + period - 1) / period * period - st.now, 10000), 36000000000);
+            if (next != never) {
+                int64_t diff = next - st.next;
+                if (diff >= max_sleep) wait = max_sleep;
+                else {
+                    int64_t align = diff > 0 ? (diff + period - 1) / period * period : 0;
+                    wait = std::min<int64_t>(std::max<int64_t>(st.last + align - st.now, 10000), max_sleep);
+                }
+            }
             struct timespec ts = { (time_t)(wait / 10000000), (long)(wait % 10000000 * 100) };
             __atomic_store_n(&animator_sleeps, true, __ATOMIC_SEQ_CST);
             tt_futex_wait(&animator_calls, calls, wait ? &ts : NULL);

@@ -646,6 +646,14 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags);
 HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags);
 bool shown_busy(SwapChain *sc);
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+DWORD k32_wait(HANDLE h, DWORD ms) { static void *p; return ((DWORD (WINAPI *)(HANDLE, DWORD))tt_cached_builtin(&p, "kernel32", "WaitForSingleObject"))(h, ms); }
+BOOL k32_release_sem(HANDLE h, LONG n, LONG *prev) { static void *p; return ((BOOL (WINAPI *)(HANDLE, LONG, LONG *))tt_cached_builtin(&p, "kernel32", "ReleaseSemaphore"))(h, n, prev); }
+BOOL k32_close(HANDLE h) { static void *p; return ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&p, "kernel32", "CloseHandle"))(h); }
+BOOL k32_dup(HANDLE sp, HANDLE sh, HANDLE tp, HANDLE *th, DWORD acc, BOOL inh, DWORD opt) { static void *p; return ((BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))tt_cached_builtin(&p, "kernel32", "DuplicateHandle"))(sp, sh, tp, th, acc, inh, opt); }
+BOOL k32_gmhex(DWORD fl, const WCHAR *n, HMODULE *out) { static void *p; return ((BOOL (WINAPI *)(DWORD, const WCHAR *, HMODULE *))tt_cached_builtin(&p, "kernel32", "GetModuleHandleExW"))(fl, n, out); }
+void *k32_gpa(HMODULE m, const char *n) { static void *p; return ((void *(WINAPI *)(HMODULE, const char *))tt_cached_builtin(&p, "kernel32", "GetProcAddress"))(m, n); }
+BOOL k32_vprot(void *a, size_t n, DWORD np, DWORD *op) { static void *p; return ((BOOL (WINAPI *)(void *, size_t, DWORD, DWORD *))tt_cached_builtin(&p, "kernel32", "VirtualProtect"))(a, n, np, op); }
+BOOL k32_freelibrary(HMODULE m) { static void *p; return ((BOOL (WINAPI *)(HMODULE))tt_cached_builtin(&p, "kernel32", "FreeLibrary"))(m); }
 bool fmt_composable(UINT f) { return f == 87 /* B8G8R8A8 */ || f == 28 /* R8G8B8A8 */ || f == 10 /* R16G16B16A16_FLOAT */ || f == 24 /* R10G10B10A2 */; }
 /* a texture for a swapchain buffer: render target and shader resource (+ unordered access if asked) */
 void *sc_texture(void *dev, UINT w, UINT h, UINT fmt, UINT usage)
@@ -839,14 +847,18 @@ struct SwapChain final : IDXGISwapChain4_ {
         /* tearing: only with sync 0 and a swapchain made for it, as DXGI checks (review 107 R-L8) */
         if ((flags & 0x200 /* DXGI_PRESENT_ALLOW_TEARING */) && (sync || !(desc.flags & 0x800 /* DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING */))) return DXGI_ERROR_INVALID_CALL_;
         if (flags & 1 /* DXGI_PRESENT_TEST */) return S_OK;
-        std::vector<RECT> dirty;
+        RECT dirty_sbo[16];
+        std::vector<RECT> dirty_heap;
+        RECT *dirty_ptr = NULL;
+        UINT dirty_cnt = 0;
         if (p) {
             PresentParams pp{};
             if (!dcomp_read(p, &pp)) return E_INVALIDARG;
             if (pp.ndirty && pp.dirty) {
-                UINT cnt = std::min(pp.ndirty, 1024u);
-                dirty.resize(cnt);
-                if (!dcomp_copy_in(dirty.data(), pp.dirty, (size_t)cnt * sizeof(RECT))) return E_INVALIDARG;
+                dirty_cnt = std::min(pp.ndirty, 1024u);
+                if (dirty_cnt <= 16u) dirty_ptr = dirty_sbo;
+                else { dirty_heap.resize(dirty_cnt); dirty_ptr = dirty_heap.data(); }
+                if (!dcomp_copy_in(dirty_ptr, pp.dirty, (size_t)dirty_cnt * sizeof(RECT))) return E_INVALIDARG;
             }
         }
         if (queue_full(flags)) return DXGI_ERROR_WAS_STILL_DRAWING_;
@@ -859,8 +871,9 @@ struct SwapChain final : IDXGISwapChain4_ {
             if (!ctx) return DXGI_ERROR_INVALID_CALL_;
             Lock l;
             /* only what the program says it changed, where it says so; everything at the first present */
-            if (!dirty.empty() && presents) {
-                for (RECT r : dirty) {
+            if (dirty_cnt && presents) {
+                for (UINT i = 0; i < dirty_cnt; i++) {
+                    RECT r = dirty_ptr[i];
                     r.left = std::max(r.left, (LONG)0); r.top = std::max(r.top, (LONG)0);
                     r.right = std::min(r.right, (LONG)desc.w); r.bottom = std::min(r.bottom, (LONG)desc.h);
                     if (r.right <= r.left || r.bottom <= r.top) continue;
@@ -871,7 +884,7 @@ struct SwapChain final : IDXGISwapChain4_ {
             presents++;
         }
         if (!compose_showing(this, sync, nowait)) pace_unseen(sync, flags);   /* (a target that turned busy since the check above: composed by its presenter) */
-        if (waitable) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(waitable, 1, NULL);
+        if (waitable) k32_release_sem(waitable, 1, NULL);
         return S_OK;
     }
     HRESULT WINAPI Present(UINT sync, UINT flags) override { return present(sync, flags, NULL); }
@@ -1102,7 +1115,7 @@ void d12_wait(D12 *d, uint64_t v)
 {
     if (!d->fence || !v || vf<uint64_t (WINAPI *)(void *)>(d->fence, FN_GetCompletedValue)(d->fence) >= v) return;
     if (vf<HRESULT (WINAPI *)(void *, uint64_t, HANDLE)>(d->fence, FN_SetEventOnCompletion)(d->fence, v, d->ev) >= 0)
-        k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(d->ev, 5000);
+        k32_wait(d->ev, 5000);
 }
 void d12_free(D12 *d)
 {
@@ -1110,7 +1123,7 @@ void d12_free(D12 *d)
     for (void *b : d->bufs) rel(b);
     for (void *a : d->alloc) rel(a);
     rel(d->rtv_heap); rel(d->list); rel_chain(d->win); rel(d->fence); rel(d->dev); rel(d->queue);
-    if (d->ev) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(d->ev);
+    if (d->ev) k32_close(d->ev);
     delete d;
 }
 HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags)
@@ -1183,19 +1196,21 @@ void install_factory_hook(void)
     void *create = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(m, "CreateDXGIFactory1");
     void *f = NULL;
     if (!create || ((HRESULT (WINAPI *)(const GUID *, void **))create)(&IID_IDXGIFactory2, &f) < 0 || !f) { TT_TRACE("dcomp: no IDXGIFactory2: composition swapchains are DXGI's\n"); return; }
-    void **vt = *(void ***)f;
-    void *fn = vt[FAC_CreateSwapChainForComposition];
+    void **vt = NULL;
+    void *fn = NULL;
+    if (!tt_peek_ptr(f, (void **)&vt) || !vt || !tt_peek_ptr(&vt[FAC_CreateSwapChainForComposition], &fn)) { rel(f); return; }
     bool own_factory = tt::with_module_by_addr(create, [vt, fn](tt_module *dm) {
         return dm && tt::find_module_by_addr_locked(vt) == dm && tt::find_module_by_addr_locked(fn) == dm;
     });
     if (own_factory) {
         DWORD old = 0;
-        auto prot = k32<BOOL (WINAPI *)(void *, size_t, DWORD, DWORD *)>("VirtualProtect");
         tt::ScopedLock l(hook_lock);
-        if (!dxvk_create_for_composition && prot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {
+        void *cur = NULL;
+        if (!dxvk_create_for_composition && tt_peek_ptr(&vt[FAC_CreateSwapChainForComposition], &cur) && cur == fn &&
+            k32_vprot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {
             dxvk_create_for_composition = (create_for_composition_t)fn;
-            __atomic_store_n(&vt[FAC_CreateSwapChainForComposition], (void *)hk_create_for_composition, __ATOMIC_RELEASE);
-            prot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), old, &old);
+            tt_poke<true>(&vt[FAC_CreateSwapChainForComposition], (void *)hk_create_for_composition);
+            k32_vprot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), old, &old);
             TT_TRACE("dcomp: composition swapchains made here (dxgi factory vtable %p)\n", (void *)vt);
         }
     } else TT_TRACE("dcomp: the DXGI factory is not dxgi.dll's own: composition swapchains are its own\n");
@@ -1274,25 +1289,41 @@ d3d9_add_sc_t dxvk_d3d9_add_sc;
 d3d9_reset_t dxvk_d3d9_reset;
 d3d9_reset_ex_t dxvk_d3d9_reset_ex;
 void *d3d9_ref_fn;
-bool dxgi_glass_hooked, d3d9_glass_hooked, d3d9_dev_hooked;
+unsigned glass_hook_seq = 1;   /* odd: never matches an even quiescent tt_modtab_seq */
+HMODULE dxgi_glass_mod, d3d9_glass_mod, d3d9_dev_mod;
+uint64_t dxgi_glass_lt, d3d9_glass_lt;
+void **dxgi_glass_slot, **d3d9_glass_slot, **d3d9_dev_slot, **d3d9_dev_ex_slot;
 
+uint64_t module_load_time(HMODULE m)
+{
+    return tt::with_module_by_addr(m, [](tt_module *dm) -> uint64_t {
+        if (!dm || !dm->ldr) return 0;
+        int64_t t = 0;
+        return tt_peek_copy(&t, &dm->ldr->LoadTime, sizeof t) ? (uint64_t)t : 0;
+    });
+}
+/* caller holds a module ref on ref_fn's module; probes vt[slot] safely before and inside hook_lock */
 bool patch_dxvk_slot(void *ref_fn, void **vt, unsigned slot, void **orig_out, void *hook_fn)
 {
-    void *fn = vt[slot];
-    if (fn == hook_fn) return true;
+    void *fn = NULL;
+    if (!vt || !tt_peek_ptr(&vt[slot], &fn)) return false;
+    if (fn == hook_fn) return __atomic_load_n(orig_out, __ATOMIC_ACQUIRE) != NULL;
     bool own = tt::with_module_by_addr(ref_fn, [vt, fn](tt_module *dm) {
         return dm && tt::find_module_by_addr_locked(vt) == dm && tt::find_module_by_addr_locked(fn) == dm;
     });
     if (!own) return false;
     DWORD old = 0;
-    auto prot = k32<BOOL (WINAPI *)(void *, size_t, DWORD, DWORD *)>("VirtualProtect");
     tt::ScopedLock l(hook_lock);
-    if (!*orig_out && vt[slot] != hook_fn && prot(&vt[slot], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {
-        *orig_out = vt[slot];
-        __atomic_store_n(&vt[slot], hook_fn, __ATOMIC_RELEASE);
-        prot(&vt[slot], sizeof(void *), old, &old);
+    void *cur = NULL;
+    if (!tt_peek_ptr(&vt[slot], &cur)) return false;
+    if (cur == hook_fn) return __atomic_load_n(orig_out, __ATOMIC_ACQUIRE) != NULL;
+    if (cur == fn && k32_vprot(&vt[slot], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {
+        __atomic_store_n(orig_out, cur, __ATOMIC_RELEASE);
+        bool ok = tt_poke<true>(&vt[slot], hook_fn);
+        k32_vprot(&vt[slot], sizeof(void *), old, &old);
+        return ok;
     }
-    return *orig_out != NULL;
+    return false;
 }
 void d3d9_record_pp(void *dev, HWND focus, const D3DPresentParams *pp)
 {
@@ -1311,112 +1342,179 @@ HRESULT WINAPI hk_dxgi_create_sc(void *fac, void *dev, const DxgiSwapDesc *d, vo
     DxgiSwapDesc s = {};
     if (d && tt_peek_copy(&s, d, sizeof s) && s.hwnd)
         tt_vk_set_blt_hwnd(s.hwnd, s.swap_effect == 0 || s.swap_effect == 1);   /* DISCARD(0), SEQUENTIAL(1) */
-    return dxvk_create_sc(fac, dev, d, out);
+    return __atomic_load_n(&dxvk_create_sc, __ATOMIC_ACQUIRE)(fac, dev, d, out);
 }
 HRESULT WINAPI hk_dxgi_create_sc_hwnd(void *fac, void *dev, HWND hwnd, const SwapDesc1 *d, const void *fs, void *ro, void **out)
 {
     SwapDesc1 s = {};
     if (hwnd && d && tt_peek_copy(&s, d, sizeof s))
         tt_vk_set_blt_hwnd(hwnd, s.effect == 0 || s.effect == 1);   /* DISCARD(0), SEQUENTIAL(1) */
-    return dxvk_create_sc_hwnd(fac, dev, hwnd, d, fs, ro, out);
+    return __atomic_load_n(&dxvk_create_sc_hwnd, __ATOMIC_ACQUIRE)(fac, dev, hwnd, d, fs, ro, out);
 }
 HRESULT WINAPI hk_d3d9_add_sc(void *dev, D3DPresentParams *pp, void **out)
 {
     d3d9_record_pp(dev, NULL, pp);
-    return dxvk_d3d9_add_sc(dev, pp, out);
+    return __atomic_load_n(&dxvk_d3d9_add_sc, __ATOMIC_ACQUIRE)(dev, pp, out);
 }
 HRESULT WINAPI hk_d3d9_reset(void *dev, D3DPresentParams *pp)
 {
     d3d9_record_pp(dev, NULL, pp);
-    return dxvk_d3d9_reset(dev, pp);
+    return __atomic_load_n(&dxvk_d3d9_reset, __ATOMIC_ACQUIRE)(dev, pp);
 }
 HRESULT WINAPI hk_d3d9_reset_ex(void *dev, D3DPresentParams *pp, void *dm)
 {
     d3d9_record_pp(dev, NULL, pp);
-    return dxvk_d3d9_reset_ex(dev, pp, dm);
+    return __atomic_load_n(&dxvk_d3d9_reset_ex, __ATOMIC_ACQUIRE)(dev, pp, dm);
 }
 void hook_d3d9_dev_vtable(void *dev, bool is_ex)
 {
     void *ref = __atomic_load_n(&d3d9_ref_fn, __ATOMIC_ACQUIRE);
-    if (!dev || !ref || __atomic_load_n(&d3d9_dev_hooked, __ATOMIC_ACQUIRE)) return;
-    void **vt = *(void ***)dev;
-    patch_dxvk_slot(ref, vt, D3D9DEV_CreateAdditionalSwapChain, (void **)&dxvk_d3d9_add_sc, (void *)hk_d3d9_add_sc);
-    patch_dxvk_slot(ref, vt, D3D9DEV_Reset, (void **)&dxvk_d3d9_reset, (void *)hk_d3d9_reset);
-    if (is_ex) patch_dxvk_slot(ref, vt, D3D9DEVEX_ResetEx, (void **)&dxvk_d3d9_reset_ex, (void *)hk_d3d9_reset_ex);
-    if (is_ex && dxvk_d3d9_reset_ex) __atomic_store_n(&d3d9_dev_hooked, true, __ATOMIC_RELEASE);
+    if (!dev || !ref) return;
+    DWORD saved_err = tt_get_last_error();
+    HMODULE m = NULL;
+    if (!k32_gmhex(4 /* FROM_ADDRESS */, (const WCHAR *)ref, &m) || !m) { tt_set_last_error(saved_err); return; }
+    void **chk_slot = __atomic_load_n(is_ex ? &d3d9_dev_ex_slot : &d3d9_dev_slot, __ATOMIC_ACQUIRE);
+    void *cur = NULL;
+    void *want = is_ex ? (void *)hk_d3d9_reset_ex : (void *)hk_d3d9_reset;
+    if (__atomic_load_n(&d3d9_dev_mod, __ATOMIC_ACQUIRE) == m && chk_slot && tt_peek_ptr(chk_slot, &cur) && cur == want) {
+        k32_freelibrary(m);
+        tt_set_last_error(saved_err);
+        return;
+    }
+    void **vt = NULL;
+    if (tt_peek_ptr(dev, (void **)&vt) && vt) {
+        patch_dxvk_slot(ref, vt, D3D9DEV_CreateAdditionalSwapChain, (void **)&dxvk_d3d9_add_sc, (void *)hk_d3d9_add_sc);
+        if (patch_dxvk_slot(ref, vt, D3D9DEV_Reset, (void **)&dxvk_d3d9_reset, (void *)hk_d3d9_reset)) {
+            __atomic_store_n(&d3d9_dev_slot, &vt[D3D9DEV_Reset], __ATOMIC_RELEASE);
+            __atomic_store_n(&d3d9_dev_mod, m, __ATOMIC_RELEASE);
+        }
+        if (is_ex && patch_dxvk_slot(ref, vt, D3D9DEVEX_ResetEx, (void **)&dxvk_d3d9_reset_ex, (void *)hk_d3d9_reset_ex)) {
+            __atomic_store_n(&d3d9_dev_ex_slot, &vt[D3D9DEVEX_ResetEx], __ATOMIC_RELEASE);
+            __atomic_store_n(&d3d9_dev_mod, m, __ATOMIC_RELEASE);
+        }
+    }
+    k32_freelibrary(m);
+    tt_set_last_error(saved_err);
 }
 HRESULT WINAPI hk_d3d9_create_dev(void *d3d, UINT ad, UINT dt, HWND focus, DWORD fl, D3DPresentParams *pp, void **out)
 {
     d3d9_record_pp(NULL, focus, pp);
-    HRESULT hr = dxvk_d3d9_create_dev(d3d, ad, dt, focus, fl, pp, out);
+    HRESULT hr = __atomic_load_n(&dxvk_d3d9_create_dev, __ATOMIC_ACQUIRE)(d3d, ad, dt, focus, fl, pp, out);
     if (hr >= 0 && out && *out) hook_d3d9_dev_vtable(*out, false);
     return hr;
 }
 HRESULT WINAPI hk_d3d9_create_dev_base(void *d3d, UINT ad, UINT dt, HWND focus, DWORD fl, D3DPresentParams *pp, void **out)
 {
     d3d9_record_pp(NULL, focus, pp);
-    HRESULT hr = dxvk_d3d9_create_dev_base(d3d, ad, dt, focus, fl, pp, out);
+    HRESULT hr = __atomic_load_n(&dxvk_d3d9_create_dev_base, __ATOMIC_ACQUIRE)(d3d, ad, dt, focus, fl, pp, out);
     if (hr >= 0 && out && *out) hook_d3d9_dev_vtable(*out, false);
     return hr;
 }
 HRESULT WINAPI hk_d3d9_create_dev_ex(void *d3d, UINT ad, UINT dt, HWND focus, DWORD fl, D3DPresentParams *pp, void *dm, void **out)
 {
     d3d9_record_pp(NULL, focus, pp);
-    HRESULT hr = dxvk_d3d9_create_dev_ex(d3d, ad, dt, focus, fl, pp, dm, out);
+    HRESULT hr = __atomic_load_n(&dxvk_d3d9_create_dev_ex, __ATOMIC_ACQUIRE)(d3d, ad, dt, focus, fl, pp, dm, out);
     if (hr >= 0 && out && *out) hook_d3d9_dev_vtable(*out, true);
     return hr;
 }
 void hook_glass_d3d(void)
 {
-    if (__builtin_expect(__atomic_load_n(&dxgi_glass_hooked, __ATOMIC_ACQUIRE) &&
-                         __atomic_load_n(&d3d9_glass_hooked, __ATOMIC_ACQUIRE), 1)) return;
+    unsigned seq = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(seq & 1u) && seq == __atomic_load_n(&glass_hook_seq, __ATOMIC_ACQUIRE), 1)) return;
     static __thread bool glass_hooking;
     if (glass_hooking) return;
+    DWORD saved_err = tt_get_last_error();
     tt::UnwindUndo left(nullptr, [](void *) { glass_hooking = false; });
     glass_hooking = true;
-    auto gmh = k32<HMODULE (WINAPI *)(const WCHAR *)>("GetModuleHandleW");
-    auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
-    if (!__atomic_load_n(&dxgi_glass_hooked, __ATOMIC_ACQUIRE)) {
-        if (HMODULE m = gmh((const WCHAR *)u"dxgi.dll")) {
-            void *create = gpa(m, "CreateDXGIFactory1");
-            void *f = NULL;
-            if (create && ((HRESULT (WINAPI *)(const GUID *, void **))create)(&IID_IDXGIFactory2, &f) >= 0 && f) {
-                void **vt = *(void ***)f;
-                patch_dxvk_slot(create, vt, FAC_CreateSwapChain, (void **)&dxvk_create_sc, (void *)hk_dxgi_create_sc);
-                patch_dxvk_slot(create, vt, FAC_CreateSwapChainForHwnd, (void **)&dxvk_create_sc_hwnd, (void *)hk_dxgi_create_sc_hwnd);
-                rel(f);
+    {
+        HMODULE m = NULL;
+        if (k32_gmhex(0, (const WCHAR *)u"dxgi.dll", &m) && m) {
+            uint64_t lt = module_load_time(m);
+            void **slot = __atomic_load_n(&dxgi_glass_slot, __ATOMIC_ACQUIRE);
+            void *cur = NULL;
+            bool already = __atomic_load_n(&dxgi_glass_mod, __ATOMIC_ACQUIRE) == m &&
+                           __atomic_load_n(&dxgi_glass_lt, __ATOMIC_ACQUIRE) == lt &&
+                           (!slot || (tt_peek_ptr(slot, &cur) && cur == (void *)hk_dxgi_create_sc));
+            if (!already) {
+                void *create = k32_gpa(m, "CreateDXGIFactory1");
+                void *f = NULL;
+                void **vt_hit = NULL;
+                if (create && ((HRESULT (WINAPI *)(const GUID *, void **))create)(&IID_IDXGIFactory2, &f) >= 0 && f) {
+                    void **vt = NULL;
+                    if (tt_peek_ptr(f, (void **)&vt) && vt) {
+                        if (patch_dxvk_slot(create, vt, FAC_CreateSwapChain, (void **)&dxvk_create_sc, (void *)hk_dxgi_create_sc))
+                            vt_hit = &vt[FAC_CreateSwapChain];
+                        patch_dxvk_slot(create, vt, FAC_CreateSwapChainForHwnd, (void **)&dxvk_create_sc_hwnd, (void *)hk_dxgi_create_sc_hwnd);
+                    }
+                    rel(f);
+                }
+                __atomic_store_n(&dxgi_glass_slot, vt_hit, __ATOMIC_RELEASE);
+                __atomic_store_n(&dxgi_glass_lt, lt, __ATOMIC_RELEASE);
+                __atomic_store_n(&dxgi_glass_mod, m, __ATOMIC_RELEASE);
             }
-            __atomic_store_n(&dxgi_glass_hooked, true, __ATOMIC_RELEASE);
+            k32_freelibrary(m);
+        } else {
+            __atomic_store_n(&dxgi_glass_mod, (HMODULE)NULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&dxgi_glass_slot, (void **)NULL, __ATOMIC_RELEASE);
         }
     }
-    if (!__atomic_load_n(&d3d9_glass_hooked, __ATOMIC_ACQUIRE)) {
-        if (HMODULE m = gmh((const WCHAR *)u"d3d9.dll")) {
-            void *c9ex = gpa(m, "Direct3DCreate9Ex");
-            void *c9 = gpa(m, "Direct3DCreate9");
-            void **vt_ex = NULL;
-            if (c9ex) {
-                __atomic_store_n(&d3d9_ref_fn, c9ex, __ATOMIC_RELEASE);
-                void *d = NULL;
-                if (((HRESULT (WINAPI *)(UINT, void **))c9ex)(32, &d) >= 0 && d) {
-                    vt_ex = *(void ***)d;
-                    patch_dxvk_slot(c9ex, vt_ex, D3D9_CreateDevice, (void **)&dxvk_d3d9_create_dev, (void *)hk_d3d9_create_dev);
-                    patch_dxvk_slot(c9ex, vt_ex, D3D9EX_CreateDeviceEx, (void **)&dxvk_d3d9_create_dev_ex, (void *)hk_d3d9_create_dev_ex);
-                    rel(d);
+    {
+        HMODULE m = NULL;
+        if (k32_gmhex(0, (const WCHAR *)u"d3d9.dll", &m) && m) {
+            uint64_t lt = module_load_time(m);
+            void **slot = __atomic_load_n(&d3d9_glass_slot, __ATOMIC_ACQUIRE);
+            void *cur = NULL;
+            bool already = __atomic_load_n(&d3d9_glass_mod, __ATOMIC_ACQUIRE) == m &&
+                           __atomic_load_n(&d3d9_glass_lt, __ATOMIC_ACQUIRE) == lt &&
+                           (!slot || (tt_peek_ptr(slot, &cur) && (cur == (void *)hk_d3d9_create_dev || cur == (void *)hk_d3d9_create_dev_base)));
+            if (!already) {
+                __atomic_store_n(&d3d9_dev_mod, (HMODULE)NULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&d3d9_dev_slot, (void **)NULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&d3d9_dev_ex_slot, (void **)NULL, __ATOMIC_RELEASE);
+                void *c9ex = k32_gpa(m, "Direct3DCreate9Ex");
+                void *c9 = k32_gpa(m, "Direct3DCreate9");
+                void **vt_ex = NULL, **vt_hit = NULL;
+                if (c9ex) {
+                    __atomic_store_n(&d3d9_ref_fn, c9ex, __ATOMIC_RELEASE);
+                    void *d = NULL;
+                    if (((HRESULT (WINAPI *)(UINT, void **))c9ex)(32, &d) >= 0 && d) {
+                        if (tt_peek_ptr(d, (void **)&vt_ex) && vt_ex) {
+                            if (patch_dxvk_slot(c9ex, vt_ex, D3D9_CreateDevice, (void **)&dxvk_d3d9_create_dev, (void *)hk_d3d9_create_dev))
+                                vt_hit = &vt_ex[D3D9_CreateDevice];
+                            patch_dxvk_slot(c9ex, vt_ex, D3D9EX_CreateDeviceEx, (void **)&dxvk_d3d9_create_dev_ex, (void *)hk_d3d9_create_dev_ex);
+                        }
+                        rel(d);
+                    }
                 }
-            }
-            if (c9) {
-                if (!__atomic_load_n(&d3d9_ref_fn, __ATOMIC_ACQUIRE)) __atomic_store_n(&d3d9_ref_fn, c9, __ATOMIC_RELEASE);
-                if (void *d = ((void *(WINAPI *)(UINT))c9)(32)) {
-                    void **vt = *(void ***)d;
-                    if (vt != vt_ex)
-                        patch_dxvk_slot(c9, vt, D3D9_CreateDevice, (void **)&dxvk_d3d9_create_dev_base, (void *)hk_d3d9_create_dev_base);
-                    rel(d);
+                if (c9) {
+                    if (!c9ex) __atomic_store_n(&d3d9_ref_fn, c9, __ATOMIC_RELEASE);
+                    if (void *d = ((void *(WINAPI *)(UINT))c9)(32)) {
+                        void **vt = NULL;
+                        if (tt_peek_ptr(d, (void **)&vt) && vt && vt != vt_ex) {
+                            if (patch_dxvk_slot(c9, vt, D3D9_CreateDevice, (void **)&dxvk_d3d9_create_dev_base, (void *)hk_d3d9_create_dev_base) && !vt_hit)
+                                vt_hit = &vt[D3D9_CreateDevice];
+                        }
+                        rel(d);
+                    }
                 }
+                __atomic_store_n(&d3d9_glass_slot, vt_hit, __ATOMIC_RELEASE);
+                __atomic_store_n(&d3d9_glass_lt, lt, __ATOMIC_RELEASE);
+                __atomic_store_n(&d3d9_glass_mod, m, __ATOMIC_RELEASE);
             }
-            __atomic_store_n(&d3d9_glass_hooked, true, __ATOMIC_RELEASE);
+            k32_freelibrary(m);
+        } else {
+            __atomic_store_n(&d3d9_glass_mod, (HMODULE)NULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&d3d9_glass_slot, (void **)NULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&d3d9_dev_mod, (HMODULE)NULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&d3d9_dev_slot, (void **)NULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&d3d9_dev_ex_slot, (void **)NULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&d3d9_ref_fn, (void *)NULL, __ATOMIC_RELEASE);
         }
     }
+    if (!(seq & 1u) && __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE) == seq)
+        __atomic_store_n(&glass_hook_seq, seq, __ATOMIC_RELEASE);
     glass_hooking = false;
+    tt_set_last_error(saved_err);
 }
 
 /* ------------------------------------------------------------------ the device */
@@ -1915,6 +2013,7 @@ struct Scene {
     ~Scene() { for (Node &n : nodes) if (n.content) n.content->Release(); }
     bool shows(void *content) const { for (const Node &n : nodes) if (n.content == content) return true; return false; }
 };
+struct Item { void *tex; Hom m; RECT cut; int cuts[max_cuts]; int ncuts; int layer; float opacity; bool opaque; UINT w, h; };   /* tex referenced; clips copied by value so compose runs off-lock */
 struct TargetJunk {
     void *adev = NULL, *rtv = NULL, *bb = NULL, *chain = NULL, *chain_dev = NULL;
     HANDLE latency = NULL;
@@ -1924,7 +2023,7 @@ struct TargetJunk {
     {
         for (void **o : { &rtv, &bb, &chain, &chain_dev, &adev }) { rel(*o); *o = NULL; }
         tt_vk_blend_next(NULL);   /* (as rel_chain) */
-        if (latency) { k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency); latency = NULL; }
+        if (latency) { k32_close(latency); latency = NULL; }
         if (pipe) { pipe_free(pipe); pipe = NULL; }
         scene = Scene();
     }
@@ -1963,6 +2062,13 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
     int64_t frame = 0;     /* the frame (its time, QPC) last composed with animated values */
     int64_t presented = 0; bool steady = false;   /* the same of the program's last Present, and whether it presents every frame (the animator then has nothing to do) */
     LONG in_present = 0;   /* presents of chain under way (test hook: never more than one) */
+    /* Reusable per-target compose scratch buffers (exclusively owned by the sole thread in compose_with) */
+    std::vector<Item> scratch_items;
+    std::vector<Cut> scratch_cuts;
+    std::vector<Layer> scratch_layers;
+    std::vector<RECT> scratch_holes, scratch_choles;
+    std::vector<int> scratch_lcnt;
+    uint64_t scratch_cuts_gen = 0;
     /* Threads that found it in `targets` (under the lock) and go on without the lock hold it (holds). They are no COM
      * references: the program's last Release takes it off its window, its root and its contents at once (dead), and the last
      * hold frees the memory. */
@@ -2165,7 +2271,6 @@ HRESULT WINAPI Visual::RemoveAllVisuals()
  * perspective and the round or rotated clips on the way (gen/gen_dcomp_shaders.py). */
 #include "dcomp_quad.inc"
 #include "dcomp_general.inc"
-struct Item { void *tex; Hom m; RECT cut; int cuts[max_cuts]; int ncuts; int layer; float opacity; bool opaque; UINT w, h; };   /* tex referenced; clips copied by value so compose runs off-lock */
 const RECT everything = { -0x40000000, -0x40000000, 0x40000000, 0x40000000 };
 RECT isect(RECT a, RECT b) { return { std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right), std::min(a.bottom, b.bottom) }; }
 LONG clampl(float f) { return f > 1e9f ? 0x40000000 : f < -1e9f ? -0x40000000 : (LONG)f; }
@@ -2669,9 +2774,12 @@ void draw(Target *t, void *ctx, void *rtv, const std::vector<Cut> &cuts, const I
 }
 /* layers that hold one picture need no texture: what they fade it by goes to it (exactly the same then). Items come out
  * with the layer that is left, -1: the target. */
-void fold_layers(std::vector<Layer> &layers, std::vector<Item> &items)
+void fold_layers(std::vector<Layer> &layers, std::vector<Item> &items, std::vector<int> &scratch)
 {
-    std::vector<int> n(layers.size());
+    int sbo[32];
+    int *n = sbo;
+    if (layers.size() <= 32) memset(sbo, 0, layers.size() * sizeof(int));
+    else { scratch.assign(layers.size(), 0); n = scratch.data(); }
     for (Item &it : items) if (it.layer >= 0) n[(size_t)it.layer]++;
     for (size_t i = layers.size(); i-- > 0;) if (n[i] && layers[i].parent >= 0) n[(size_t)layers[i].parent]++;
     auto up = [&](int &layer, float &alpha) { while (layer >= 0 && n[(size_t)layer] == 1) { alpha *= layers[(size_t)layer].alpha; layer = layers[(size_t)layer].parent; } };
@@ -2715,7 +2823,7 @@ void *layer_switch(Target *t, void *ctx, const std::vector<Cut> &cuts, std::vect
 /* the items into t's swapchain buffer (cleared); runs off dcomp::lock with t->presenting == true */
 void draw_items(Target *t, void *dev, void *ctx, std::vector<Item> &items, const std::vector<Cut> &cuts, std::vector<Layer> &layers)
 {
-    if (!layers.empty()) fold_layers(layers, items);
+    if (!layers.empty()) fold_layers(layers, items, t->scratch_lcnt);
     RECT target = { 0, 0, (LONG)t->cw, (LONG)t->ch };
     void *prev = NULL, *rtv = t->rtv;   /* prev: the program's device context state while ours is in place */
     int layer = -1;
@@ -2755,7 +2863,8 @@ void *compose_with(Target *t, void *dev, const Ctx &c, void **other, bool is_ani
     if (t->scene.nodes.empty() && !t->chain) return NULL;
     int64_t frame = t->scene.next != never ? next_frame() : 0;
     if (frame) advance(t->scene, frame);
-    std::vector<Item> items;
+    std::vector<Item> &items = t->scratch_items;
+    items.clear();
     void *d = NULL, *out = NULL;
     bool busy = false;
     collect(t->scene, items, &d, &busy);
@@ -2764,26 +2873,31 @@ void *compose_with(Target *t, void *dev, const Ctx &c, void **other, bool is_ani
     if (busy) TT_TRACE("dcomp: target %p: a surface is being drawn, composed at the next commit\n", (void *)t);
     else if (d && d != dev) { *other = d; d = NULL; }
     else if (mine) {
-        std::vector<Cut> cuts = t->scene.cuts;
-        std::vector<Layer> layers = t->scene.layers;
+        if (t->scene.cuts.empty()) { t->scratch_cuts.clear(); t->scratch_cuts_gen = 0; }
+        else if (frame || t->scratch_cuts_gen != t->scene_gen) {
+            t->scratch_cuts.assign(t->scene.cuts.begin(), t->scene.cuts.end());
+            t->scratch_cuts_gen = frame ? 0 : t->scene_gen;
+        }
+        t->scratch_layers.assign(t->scene.layers.begin(), t->scene.layers.end());
         uint64_t snap_gen = t->scene_gen;
         bool want = t->may == Target::YES, topmost = t->topmost;
         HWND hwnd = t->hwnd;
         t->presenting = true;
         t->by_animator = is_animator;
         pthread_mutex_unlock(&lock);
-        std::vector<RECT> holes;
+        std::vector<RECT> &holes = t->scratch_holes;
+        holes.clear();
         UINT hcw = 0, hch = 0;
         if (!topmost && client_size(t, &hcw, &hch)) child_holes(hwnd, hcw, hch, holes);
         bool chain_ok = target_chain(t, dev, want, items, !holes.empty());
         if (chain_ok) {
             float none[4] = { 0, 0, 0, t->alpha ? 0.0f : 1.0f };
             vf<void (WINAPI *)(void *, void *, const float *)>(c.ctx, CTX_ClearRenderTargetView)(c.ctx, t->rtv, none);
-            draw_items(t, dev, c.ctx, items, cuts, layers);
+            draw_items(t, dev, c.ctx, items, t->scratch_cuts, t->scratch_layers);
             if (!holes.empty()) {
                 RECT lim = { 0, 0, (LONG)t->cw, (LONG)t->ch };
-                std::vector<RECT> choles;
-                choles.reserve(holes.size());
+                std::vector<RECT> &choles = t->scratch_choles;
+                choles.clear();
                 for (const RECT &hr_ : holes) {
                     RECT cr = isect(hr_, lim);
                     if (cr.right > cr.left && cr.bottom > cr.top) choles.push_back(cr);
@@ -2821,8 +2935,10 @@ void *compose_with(Target *t, void *dev, const Ctx &c, void **other, bool is_ani
     /* what an animation came to is still to be shown: at the next frame, or (no size, no swapchain) some later one */
     if (frame && busy) t->scene.next = std::min(t->scene.next, frame);
     if (!items.empty() || d) {
+        std::vector<Item> drop = std::move(items);
+        items.clear();
         pthread_mutex_unlock(&lock);
-        for (Item &it : items) rel(it.tex);
+        for (Item &it : drop) rel(it.tex);
         rel(d);
         pthread_mutex_lock(&lock);
     }
@@ -2844,7 +2960,7 @@ void present_chain(Target *t, void *chain, UINT sync)
     if (__atomic_add_fetch(&t->in_present, 1, __ATOMIC_ACQ_REL) > 1) __atomic_add_fetch(&overlaps, 1, __ATOMIC_RELAXED);
     /* a frame the animator did not wait for takes its count all the same (without waiting: else it is the animator's
      * debt), or the animator's waits would not wait. (t->latency stays while this thread presents.) */
-    if (t->latency && !t->by_animator && k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(t->latency, 0) != 0)
+    if (t->latency && !t->by_animator && k32_wait(t->latency, 0) != 0)
         __atomic_add_fetch(&t->debt, 1, __ATOMIC_RELAXED);
     vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(chain, SC_Present)(chain, sync, 0);
     __atomic_sub_fetch(&t->in_present, 1, __ATOMIC_ACQ_REL);
@@ -2936,16 +3052,28 @@ void start_animator();
 template <class P> bool show_targets(P pick, Ask a)
 {
     bool shown = false;
-    std::vector<Target *> v;
-    { Lock l; for (Target *t : targets) if (pick(t)) { t->holds++; v.push_back(t); } }
-    for (Target *t : v) {
+    Target *sbo[4];
+    size_t n = 0;
+    std::vector<Target *> overflow;
+    {
+        Lock l;
+        for (Target *t : targets) {
+            if (!pick(t)) continue;
+            t->holds++;
+            if (n < 4) sbo[n++] = t;
+            else overflow.push_back(t);
+        }
+    }
+    auto run = [&](Target *t) {
         if (show(t, pick, a)) { shown = true; a.sync = 0; }
         TargetJunk junk;
         Target *del = NULL;
         { Lock l; del = t->drop(&junk); }
         junk.release();
         delete del;
-    }
+    };
+    for (size_t i = 0; i < n; i++) run(sbo[i]);
+    for (Target *t : overflow) run(t);
     if (__atomic_load_n(&animator_wanted, __ATOMIC_RELAXED)) start_animator();
     return shown;
 }
@@ -3168,7 +3296,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         if (sc->desc.buffers) d->index = (d->index + 1) % sc->desc.buffers;
     }
     __atomic_add_fetch(&sc->presents, 1, __ATOMIC_RELAXED);
-    if (sc->waitable) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(sc->waitable, 1, NULL);
+    if (sc->waitable) k32_release_sem(sc->waitable, 1, NULL);
     return hr == (HRESULT)0x887A0005 /* DEVICE_REMOVED */ || hr == (HRESULT)0x887A0007 /* DEVICE_RESET */ ? hr : S_OK;
 }
 /* the device's targets show their trees as they are now; those not composed since (review 107 M3), or whose window

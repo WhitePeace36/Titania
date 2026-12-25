@@ -5,6 +5,7 @@
 #include "vk_gamma.h"
 #include "gamma_shaders.h"
 #include <string.h>
+extern unsigned tt_gamma_gen;   /* gdi_misc.cpp: bumped under gamma_lock with RELEASE */
 
 #define FUNCS(X) X(GetDeviceQueue) X(GetSwapchainImagesKHR) X(CreateRenderPass) X(DestroyRenderPass) X(CreateDescriptorSetLayout) \
     X(DestroyDescriptorSetLayout) X(CreateDescriptorPool) X(DestroyDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
@@ -200,11 +201,15 @@ bool vk_gamma_draw(vk_gamma *g, VkQueue q, uint32_t image, uint32_t nwaits, cons
     gamma_image &m = g->images[image];
     /* the image is the program's again since its last present: the fence is only for the table and the command buffer */
     if (g->WaitForFences(g->dev, 1, &m.fence, VK_TRUE, 10000000000ull) != VK_SUCCESS) return false;
-    uint8_t levels[3 * 256];
-    const unsigned ramp = tt_gamma_table(levels);
-    if (m.ramp != ramp)
-        for (int i = 0; i < 256; i++) for (int c = 0; c < 3; c++) g->tables[image][i][c] = (float)levels[c * 256 + i] / 255.0f;
-    m.ramp = ramp;
+    const unsigned cur = __atomic_load_n(&tt_gamma_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!cur || m.ramp != cur, 0)) {
+        uint8_t levels[3 * 256];
+        const unsigned ramp = tt_gamma_table(levels);
+        if (m.ramp != ramp || !ramp) {
+            for (int i = 0; i < 256; i++) for (int c = 0; c < 3; c++) g->tables[image][i][c] = (float)levels[c * 256 + i] / 255.0f;
+            m.ramp = ramp;
+        }
+    }
     VkPipelineStageFlags stages_stack[16];
     std::vector<VkPipelineStageFlags> stages_heap;
     VkPipelineStageFlags *stages = stages_stack;

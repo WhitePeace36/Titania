@@ -475,10 +475,13 @@ static void copy_rect_rows(uint32_t *dst, const uint32_t *src, int w, long src_p
         memcpy(dst + (size_t)y * w + x1, src + (long)y * src_pitch + x1, nbytes);
 }
 /* the program's gamma ramp on what goes to the compositor (gamma.h); alpha: the colours are premultiplied */
-static __attribute__((noinline, cold)) void gamma_rects(uint32_t *px, int w, int h, bool alpha, const tt_wl_window::gdi_rect_list &list)
+extern unsigned tt_gamma_gen;   /* gdi_misc.cpp: bumped under gamma_lock with RELEASE */
+static __attribute__((noinline)) void gamma_rects(uint32_t *px, int w, int h, bool alpha, const tt_wl_window::gdi_rect_list &list)
 {
-    uint8_t t[3 * 256];
-    tt_gamma_table(t);
+    static __thread unsigned lut_gen;
+    static __thread uint8_t t[3 * 256];
+    const unsigned cur = __atomic_load_n(&tt_gamma_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!cur || lut_gen != cur, 0)) lut_gen = tt_gamma_table(t);
     const RECT all = { 0, 0, w, h };
     for (int i = 0; i < (list.full ? 1 : list.count); i++) {
         const RECT &r = list.full ? all : list.rects[i];

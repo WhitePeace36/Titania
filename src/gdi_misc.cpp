@@ -710,14 +710,15 @@ static WINAPI int tt_SetICMMode(HDC h, int m)
    q1440.gamma.* (RUN16-ANSWERS.md J). A D3D ramp (IDirect3DDevice9::SetGammaRamp, IDXGIOutput::SetGammaControl) is DXVK's own and does
    not come here. */
 int tt_gamma_on;
+unsigned tt_gamma_gen;   /* 0: gamma_ramp is not filled in, the ramp from the start; bumped under gamma_lock with RELEASE */
 static pthread_mutex_t gamma_lock = PTHREAD_MUTEX_INITIALIZER;
 static WORD gamma_ramp[3 * 256];
-static unsigned gamma_number;   /* 0: gamma_ramp is not filled in, the ramp from the start */
 unsigned tt_gamma_table(uint8_t table[3 * 256])
 {
     tt::ScopedLock l(gamma_lock);
-    for (int i = 0; i < 768; i++) table[i] = (uint8_t)(gamma_number ? gamma_ramp[i] >> 8 : i);
-    return gamma_number;
+    const unsigned gen = tt_gamma_gen;
+    for (int i = 0; i < 768; i++) table[i] = (uint8_t)(gen ? gamma_ramp[i] >> 8 : i);
+    return gen;
 }
 /* may this DC's ramp be read and set; sets the last error */
 static bool gamma_dc_ok(HDC h)
@@ -737,7 +738,7 @@ static WINAPI BOOL tt_GetDeviceGammaRamp(HDC h, WORD *r)
     WORD now[3 * 256];
     {
         tt::ScopedLock l(gamma_lock);
-        for (int i = 0; i < 768; i++) now[i] = gamma_number ? gamma_ramp[i] : (WORD)((i & 255) * 257);
+        for (int i = 0; i < 768; i++) now[i] = tt_gamma_gen ? gamma_ramp[i] : (WORD)((i & 255) * 257);
     }
     tt_guest_write(r, now, sizeof now);
     return TRUE;
@@ -758,10 +759,12 @@ static WINAPI BOOL tt_SetDeviceGammaRamp(HDC h, const WORD *r)
     bool changed_visual;
     {
         tt::ScopedLock l(gamma_lock);
-        if (gamma_number && !memcmp(gamma_ramp, now, sizeof now)) return TRUE;
+        if (tt_gamma_gen && !memcmp(gamma_ramp, now, sizeof now)) return TRUE;
         const bool was_on = __atomic_load_n(&tt_gamma_on, __ATOMIC_RELAXED) != 0;
         memcpy(gamma_ramp, now, sizeof now);
-        if (!++gamma_number) gamma_number = 1;
+        unsigned next = tt_gamma_gen + 1;
+        if (!next) next = 1;
+        __atomic_store_n(&tt_gamma_gen, next, __ATOMIC_RELEASE);
         __atomic_store_n(&tt_gamma_on, !same, __ATOMIC_RELEASE);
         changed_visual = was_on || !same;
     }

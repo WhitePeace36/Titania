@@ -2083,7 +2083,6 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
             resolve_instance_functions(*out);
         }
         tt_nostop_refresh();
-        if (d3d == 1 && __builtin_expect(tt_wl_glass_seen(), 0)) tt_dcomp_hook_glass_d3d();
     } else {
         tt_vk_failed(r);
         for (cb_wrap *w : ci_wraps) free(w);
@@ -4387,6 +4386,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
         ext_win32_device_created(*out, pd, want_mem, want_nv_mem, want_km, want_sem, want_fence);
         cpu_icd_device_created(*out, pd);
         dev_dispatch_register(*out);
+        if (__builtin_expect(tt_wl_glass_seen(), 0)) tt_dcomp_hook_glass_d3d();
     }
     if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateDevice", r, NULL, ci->ppEnabledExtensionNames, ci->enabledExtensionCount);
     return r;
@@ -4762,10 +4762,14 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         /* (a leaked swapchain's slot is reused once its window goes, unless it presents to a kept
          * surface of that window: wsi_window_gone must still find it) */
         for (auto &c : wsi_chains) if (!c.sc) { slot = &c; break; }
+        bool slot_evicted = false;
         if (!slot)
             for (auto &c : wsi_chains)
-                if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !(c.wls && tt_wl_vulkan_surface_dead(c.wls))) { slot = &c; evicted = c.gamma; break; }
-        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, dcomp_blend, blt, blend, false };
+                if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !(c.wls && tt_wl_vulkan_surface_dead(c.wls))) { slot = &c; evicted = c.gamma; slot_evicted = true; break; }
+        if (slot) {
+            *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, child, ci->imageExtent.width, ci->imageExtent.height, min_w, min_h, max_w, max_h, false, false, false, false, false, 0, d3d, false, ci->presentMode, 0, 0, NULL, false, dcomp_blend, blt, blend, false };
+            if (slot_evicted) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
+        }
         else tt_log("vulkan: more than %zu Wayland swapchains: not tracked (no stacking on present)\n", sizeof wsi_chains / sizeof wsi_chains[0]);
     }
     if (__builtin_expect(evicted != NULL, 0)) { vk_nosuspend ns; vk_gamma_free(evicted); }
@@ -4844,6 +4848,7 @@ static void wsi_free_ramps(VkDevice dev, VkSurfaceKHR s)
     {
         tt::ScopedLock l(wsi_lock);
         for (auto &c : wsi_chains) if (c.gamma && ((dev && c.dev == dev) || (s && c.surface == s))) { ramps.push_back(c.gamma); c.gamma = NULL; }
+        if (!ramps.empty()) __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
     }
     if (!ramps.empty()) {
         vk_nosuspend ns;
@@ -4874,29 +4879,32 @@ static void wsi_surface_destroyed(VkSurfaceKHR s)
 /* Wayland wl_surface / headless surfaces carry no intrinsic size, so Mesa WSI keeps returning
  * VK_SUCCESS after SetWindowPos / ChangeDisplaySettings resizes the HWND. Compare the swapchain's
  * imageExtent against the HWND's live client size on a zero-lock TLS hot path. */
-static __thread struct { VkSwapchainKHR sc; VkDevice dev; HWND hwnd; uint32_t w, h, min_w, min_h, max_w, max_h; unsigned gen; bool presented /* and seen */; uint8_t d3d; bool glass_dirty; } wsi_ext_cache;
+static __thread struct { VkSwapchainKHR sc; VkDevice dev; HWND hwnd; uint32_t w, h, min_w, min_h, max_w, max_h; unsigned gen; bool presented /* and seen */; uint8_t d3d; bool glass_dirty; int8_t slot; bool has_gamma; bool gamma_no; } wsi_ext_cache;
 static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR sc, VkDevice dev)
 {
     HWND hwnd = NULL;
     VkDevice matched_dev = dev;
     uint32_t w = 0, h = 0, min_w = 0, min_h = 0, max_w = 0, max_h = 0;
-    bool presented = false, glass_dirty = false;
+    bool presented = false, glass_dirty = false, has_gamma = false, gamma_no = false;
     uint8_t d3d = 0;
+    int8_t slot = -1;
     unsigned gen;
     {
         tt::ScopedLock l(wsi_lock);
         gen = __atomic_load_n(&wsi_chains_gen, __ATOMIC_RELAXED);
-        for (const auto &c : wsi_chains) {
+        for (int k = 0; k < (int)(sizeof wsi_chains / sizeof wsi_chains[0]); k++) {
+            const auto &c = wsi_chains[k];
             if (c.sc == sc && (!dev || c.dev == dev)) {
                 matched_dev = c.dev;
                 hwnd = c.hwnd; w = c.w; h = c.h;
                 min_w = c.min_w; min_h = c.min_h; max_w = c.max_w; max_h = c.max_h;
                 presented = c.presented && !c.destroyed && !wsi_unseen(c); d3d = c.d3d; glass_dirty = c.glass_dirty;
+                slot = (int8_t)k; has_gamma = c.gamma != NULL; gamma_no = c.gamma_no;
                 break;
             }
         }
     }
-    wsi_ext_cache = { sc, matched_dev, hwnd, w, h, min_w, min_h, max_w, max_h, gen, presented, d3d, glass_dirty };
+    wsi_ext_cache = { sc, matched_dev, hwnd, w, h, min_w, min_h, max_w, max_h, gen, presented, d3d, glass_dirty, slot, has_gamma, gamma_no };
 }
 static void wsi_refresh_glass_blend(HWND h, bool blt_update, bool blt_val)
 {
@@ -6687,7 +6695,7 @@ static vk_gamma *wsi_gamma_new(VkDevice dev, const VkSwapchainCreateInfoKHR *ci,
 }
 /* a present while a gamma ramp is on (gamma.h): the images go through it first. A swapchain from before the ramp is shown as it is, with
  * VK_SUBOPTIMAL_KHR: the next one has the usage the ramp needs. shortcut: swapchains on another process's window have no ramp. */
-static __attribute__((noinline, cold)) VkResult wsi_gamma_present(VkQueue q, const VkPresentInfoKHR &pi)
+static __attribute__((noinline)) VkResult wsi_gamma_present(VkQueue q, const VkPresentInfoKHR &pi)
 {
     const uint32_t n = pi.swapchainCount;   /* (at most 64) */
     VkSwapchainKHR scs[64]; uint32_t idx[64]; VkSemaphore done[64];
@@ -6702,13 +6710,29 @@ static __attribute__((noinline, cold)) VkResult wsi_gamma_present(VkQueue q, con
     if (n) { p.pSwapchains = scs; p.pImageIndices = idx; }
     if (pi.waitSemaphoreCount) p.pWaitSemaphores = waits;
     wsi_present_guard present_guard;
+    const unsigned gen = __atomic_load_n(&wsi_chains_gen, __ATOMIC_ACQUIRE);
     uint64_t renew = 0;
     uint32_t ndone = 0;
     for (uint32_t i = 0; i < n; i++) {
         vk_gamma *g = NULL;
+        const bool cached = scs[i] && wsi_ext_cache.sc == scs[i] && wsi_ext_cache.gen == gen;
+        if (cached && !wsi_ext_cache.has_gamma) {
+            if (wsi_ext_cache.slot >= 0 && !wsi_ext_cache.gamma_no) renew |= 1ull << i;
+            continue;
+        }
         {
             tt::ScopedLock l(wsi_lock);
-            for (const auto &c : wsi_chains) if (c.sc == scs[i]) { g = c.gamma; if (g) vk_gamma_ref(g); else if (!c.gamma_no) renew |= 1ull << i; break; }
+            const wsi_chain *hit = NULL;
+            if (cached && wsi_ext_cache.slot >= 0 && wsi_chains[wsi_ext_cache.slot].sc == scs[i])
+                hit = &wsi_chains[wsi_ext_cache.slot];
+            else {
+                for (const auto &c : wsi_chains) if (c.sc == scs[i]) { hit = &c; break; }
+            }
+            if (hit) {
+                g = hit->gamma;
+                if (g) vk_gamma_ref(g);
+                else if (!hit->gamma_no) renew |= 1ull << i;
+            }
         }
         if (g) {
             vk_nosuspend ns;   /* the first one takes the program's semaphores: what is submitted later comes after them too */

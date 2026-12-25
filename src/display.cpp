@@ -28,10 +28,29 @@
 #include <vector>
 #include <algorithm>
 
+static const char *drm_root_override(void)
+{
+    static const char *val = []() -> const char * {
+        const char *r = getenv("TITANIA_DRM_ROOT");
+        return (r && *r) ? r : "";
+    }();
+    return *val ? val : NULL;
+}
 static const char *drm_root(void)
 {
-    const char *r = getenv("TITANIA_DRM_ROOT");
-    return r && *r ? r : "/sys/class/drm";
+    const char *r = drm_root_override();
+    return r ? r : "/sys/class/drm";
+}
+static int hdr_env_override(void)
+{
+    static const int val = []() -> int {
+        const char *e = getenv("TITANIA_HDR");
+        if (!e || !*e) return -1;
+        if (!strcmp(e, "0")) return 0;
+        if (!strcmp(e, "1")) return 1;
+        return -1;
+    }();
+    return val;
 }
 static size_t read_file_path(const char *path, void *buf, size_t n)
 {
@@ -96,8 +115,7 @@ static int amdgpu_is_fusion(const std::string &dev_dir)
 }
 static int amdgpu_is_fusion_uncached(const std::string &dev_dir)
 {
-    const char *override_root = getenv("TITANIA_DRM_ROOT");
-    if (override_root && *override_root) return -1;
+    if (drm_root_override()) return -1;
     std::string drm_dir = dev_dir + "/drm";
     DIR *d = opendir(drm_dir.c_str());
     if (!d) return -1;
@@ -314,8 +332,7 @@ static bool drm_connector_vrr(const std::string &conn)
     char b[32] = { 0 };
     if (read_file(std::string(root) + "/" + conn + "/vrr_capable", b, sizeof b - 1))
         return atoi(b) > 0;
-    const char *override_root = getenv("TITANIA_DRM_ROOT");
-    if (override_root && *override_root) return false;
+    if (drm_root_override()) return false;
     const char *dash = strchr(conn.c_str(), '-');
     if (!dash || dash - conn.c_str() > 16) return false;
     if (!read_file(std::string(root) + "/" + conn + "/connector_id", b, sizeof b - 1)) return false;
@@ -487,31 +504,29 @@ void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
     }
 
     /* 3. TITANIA_HDR environment override (1 = enable HDR10, 0 = force SDR) */
-    const char *env = getenv("TITANIA_HDR");
-    if (env && *env) {
-        if (!strcmp(env, "0")) {
-            out->hdr_supported = false;
-            out->hdr_enabled = false;
-            out->wcg_enabled = false;
-            out->bpc = 8;
-        } else if (!strcmp(env, "1")) {
-            out->hdr_supported = true;
-            out->hdr_enabled = true;
-            out->wcg_supported = true;
-            out->wcg_enabled = true;
-            if (out->bpc < 10) out->bpc = dm.edid_bpc >= 10 ? dm.edid_bpc : 10;
-            if (!dm.edid_primaries_ok && !(wm && wm->cm_valid && wm->cm_red[0] > 0.0f)) {
-                /* BT.2020 HDR10 primaries when neither Wayland nor EDID supplied panel primaries */
-                out->red[0] = 0.708f; out->red[1] = 0.292f;
-                out->green[0] = 0.170f; out->green[1] = 0.797f;
-                out->blue[0] = 0.131f; out->blue[1] = 0.046f;
-                out->white[0] = 0.3127f; out->white[1] = 0.3290f;
-            }
-            if (out->max_lum <= 80.0f) {
-                out->min_lum = 0.005f;
-                out->max_lum = 1000.0f;
-                out->max_full_frame_lum = 400.0f;
-            }
+    int hdr_env = hdr_env_override();
+    if (hdr_env == 0) {
+        out->hdr_supported = false;
+        out->hdr_enabled = false;
+        out->wcg_enabled = false;
+        out->bpc = 8;
+    } else if (hdr_env == 1) {
+        out->hdr_supported = true;
+        out->hdr_enabled = true;
+        out->wcg_supported = true;
+        out->wcg_enabled = true;
+        if (out->bpc < 10) out->bpc = dm.edid_bpc >= 10 ? dm.edid_bpc : 10;
+        if (!dm.edid_primaries_ok && !(wm && wm->cm_valid && wm->cm_red[0] > 0.0f)) {
+            /* BT.2020 HDR10 primaries when neither Wayland nor EDID supplied panel primaries */
+            out->red[0] = 0.708f; out->red[1] = 0.292f;
+            out->green[0] = 0.170f; out->green[1] = 0.797f;
+            out->blue[0] = 0.131f; out->blue[1] = 0.046f;
+            out->white[0] = 0.3127f; out->white[1] = 0.3290f;
+        }
+        if (out->max_lum <= 80.0f) {
+            out->min_lum = 0.005f;
+            out->max_lum = 1000.0f;
+            out->max_full_frame_lum = 400.0f;
         }
     }
 
@@ -611,19 +626,33 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
 uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
 {
     if (!a.pci || !a.sysfs_dev[0]) return 0;
-    const char *override_root = getenv("TITANIA_DRM_ROOT");
-    bool use_cache = !(override_root && *override_root);   /* synthetic sysfs tests expect immediate live updates */
+    const bool use_cache = !drm_root_override();   /* synthetic sysfs tests expect immediate live updates */
     struct vram_entry { char dev[256]; uint64_t ts_100ns; uint64_t used; };
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static vram_entry cache[8];
+    static unsigned cache_seq = 0;   /* odd while cache[] is being modified under mu */
+    static vram_entry cache[8];      /* dev[] is write-once per slot, so seqlock readers never race on strings */
     static int cache_count = 0;
     uint64_t now = use_cache ? tt_qpc_fast_100ns() : 0;
     if (use_cache) {
-        tt::ScopedLock l(mu);
-        for (int i = 0; i < cache_count; i++) {
-            if (!strcmp(cache[i].dev, a.sysfs_dev) && now >= cache[i].ts_100ns && now - cache[i].ts_100ns < 500000ULL /* 50 ms */) {
-                uint64_t u = cache[i].used;
-                return u <= a.vram_total ? u : a.vram_total;
+        for (int tries = 0; tries < 2; tries++) {
+            unsigned s = __atomic_load_n(&cache_seq, __ATOMIC_ACQUIRE);
+            if (s & 1u) break;
+            int cnt = __atomic_load_n(&cache_count, __ATOMIC_ACQUIRE);
+            bool found = false;
+            uint64_t ts = 0, u = 0;
+            for (int i = 0; i < cnt; i++) {
+                if (!strcmp(cache[i].dev, a.sysfs_dev)) {
+                    ts = __atomic_load_n(&cache[i].ts_100ns, __ATOMIC_RELAXED);
+                    u = __atomic_load_n(&cache[i].used, __ATOMIC_RELAXED);
+                    found = true;
+                    break;
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&cache_seq, __ATOMIC_RELAXED) == s) {
+                if (found && now >= ts && now - ts < 500000ULL /* 50 ms */)
+                    return u <= a.vram_total ? u : a.vram_total;
+                break;
             }
         }
     }
@@ -635,10 +664,19 @@ uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
         tt::ScopedLock l(mu);
         int slot = -1;
         for (int i = 0; i < cache_count; i++) if (!strcmp(cache[i].dev, a.sysfs_dev)) { slot = i; break; }
-        if (slot < 0) slot = cache_count < 8 ? cache_count++ : 7;
-        snprintf(cache[slot].dev, sizeof cache[slot].dev, "%s", a.sysfs_dev);
-        cache[slot].ts_100ns = now;
-        cache[slot].used = used;
+        if (slot >= 0 || cache_count < 8) {
+            unsigned s = __atomic_load_n(&cache_seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&cache_seq, s + 1u, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            if (slot < 0) {
+                slot = cache_count;
+                snprintf(cache[slot].dev, sizeof cache[slot].dev, "%s", a.sysfs_dev);
+                __atomic_store_n(&cache_count, cache_count + 1, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&cache[slot].ts_100ns, now, __ATOMIC_RELAXED);
+            __atomic_store_n(&cache[slot].used, used, __ATOMIC_RELAXED);
+            __atomic_store_n(&cache_seq, s + 2u, __ATOMIC_RELEASE);
+        }
     }
     return used <= a.vram_total ? used : a.vram_total;
 }
@@ -649,8 +687,7 @@ uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
  * finds no device for the DXCore adapter. NVIDIA's driver also works through /dev/nvidia*. */
 static bool drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven)
 {
-    const char *override_root = getenv("TITANIA_DRM_ROOT");
-    if (override_root && *override_root) return true;   /* synthetic sysfs: no device nodes */
+    if (drm_root_override()) return true;   /* synthetic sysfs: no device nodes */
     if (!access(("/dev/dri/" + card).c_str(), R_OK | W_OK)) return true;
     if (ven == 0x10de && !access("/dev/nvidiactl", R_OK | W_OK)) return true;
     bool r = false;

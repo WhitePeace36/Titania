@@ -7,6 +7,7 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 #include <stdint.h>
+extern unsigned tt_gamma_gen;   /* gdi_misc.cpp: bumped under gamma_lock with RELEASE */
 
 #define GL_GAMMA_FUNCS(X) \
     X(CreateShader) X(ShaderSource) X(CompileShader) X(GetShaderiv) X(DeleteShader) \
@@ -118,19 +119,22 @@ void tt_gl_gamma_draw(gl_gamma **gp, void *(*get_proc)(const char *), int w, int
         g->Viewport(0, 0, w, h);
         g->w = w; g->h = h;
     }
-    uint8_t levels[3 * 256];
-    const unsigned ramp = tt_gamma_table(levels);
-    if (g->ramp != ramp) {
-        uint8_t rgba[256 * 4];
-        for (int i = 0; i < 256; i++) {
-            rgba[i * 4 + 0] = levels[i];
-            rgba[i * 4 + 1] = levels[256 + i];
-            rgba[i * 4 + 2] = levels[512 + i];
-            rgba[i * 4 + 3] = 255;
+    const unsigned cur = __atomic_load_n(&tt_gamma_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!cur || g->ramp != cur, 0)) {
+        uint8_t levels[3 * 256];
+        const unsigned ramp = tt_gamma_table(levels);
+        if (g->ramp != ramp || !ramp) {
+            uint8_t rgba[256 * 4];
+            for (int i = 0; i < 256; i++) {
+                rgba[i * 4 + 0] = levels[i];
+                rgba[i * 4 + 1] = levels[256 + i];
+                rgba[i * 4 + 2] = levels[512 + i];
+                rgba[i * 4 + 3] = 255;
+            }
+            g->ActiveTexture(GL_TEXTURE1); g->BindTexture(GL_TEXTURE_2D, g->lut);
+            g->TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            g->ramp = ramp;
         }
-        g->ActiveTexture(GL_TEXTURE1); g->BindTexture(GL_TEXTURE_2D, g->lut);
-        g->TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-        g->ramp = ramp;
     }
     g->BindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     g->BindFramebuffer(GL_DRAW_FRAMEBUFFER, g->fbo);

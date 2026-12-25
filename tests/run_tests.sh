@@ -1659,6 +1659,8 @@ wayland_tests() {  # compositor-label
         env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_dwm_glass_1440.exe rules
     run "test_dwm_glass_1440 opaque (windows that stay opaque: buffers without alpha, opaque regions; WAYLAND_DEBUG)" "GLASS WIRE OK" \
         sh -c "out=\$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_dwm_glass_1440.exe opaque 2>&1); rc=\$?; printf '%s\n' \"\$out\" | awk -f ../../tests/glass_wire.awk || exit 1; exit \$rc"
+    run "test_h8_w1a_gfx_1440 glass (H8HP-9/H8-T-1: hook_glass_d3d preserves LastError without d3d9.dll & re-hooks reloaded dxgi.dll)" "TEST_H8_W1A_GFX_1440 GLASS OK" \
+        env TITANIA_STRICT=1 ../titania test_h8_w1a_gfx_1440.exe glass
     # another process's child window in a host window: its pixels on screen (the compositor's screenshot)
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "embedded child of another process on screen (its red and blue halves)"; then
         sd=$(mktemp -d)
@@ -6211,6 +6213,8 @@ run "test_hook_bypass_1440 second (Wave 1440: a VirtualProtect of kernelbase whi
 run "test_h8_w2d_abi_bits_1440 (H8P-1 WIA/MimeOle PROPVARIANT i386 ABI, H8P-2 MSHTML DISPPARAMS wrap/TOCTOU, H8P-15 HTML huge attrs, H8U-2 msdelta PE underflow, H8S-1/H8I-2 BITS lock/cross-proc, H8-C-8 BITS FileData race & 0-timeout)" "TEST_H8_W2D_ABI_BITS_1440 OK" sh -c 'd=$(mktemp -d) || exit 1; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d" H8_BITS_PREFIX="$d" ../titania test_h8_w2d_abi_bits_1440.exe; rc=$?; ../titania --kill-prefix "$d" >/dev/null; command rm -rf "$d"; exit $rc'
 run "test_h8_w2a_cbk_drain_1440 core (H8-C-5, H8P-16: callback-drain unwind/ExitThread in fwpuclnt/msxml/msxml_http/audio/wlanapi & mshtml_xhr TryBuf OOM)" "TEST_H8_W2A_CBK_DRAIN_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_XHR_MAX_BODY=524288 ../titania test_h8_w2a_cbk_drain_1440.exe core
 run "test_h8_w2a_cbk_drain_1440 devenum (H8-C-5: CM_Register_Notification callback ExitThread drain on fake HID arrival)" "TEST_H8_W2A_CBK_DRAIN_1440 DEVENUM OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; rm -rf \"\$D\"" EXIT; : >"$D/log"; python3 -I ../../tests/fake_hid.py "$D" 30 >"$D/log" 2>&1 & P=$!; i=0; until grep -q "FAKE HID READY" "$D/log" || [ $i -ge 200 ]; do sleep 0.1; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_JOYSTICK=0 TITANIA_HID_ROOT="$D" ../titania test_h8_w2a_cbk_drain_1440.exe devenum; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
+run "test_h8_w1a_gfx_1440 core (H8HP-1/3/9/10, H8-T-1: gamma gen cache, DComp scratch reuse, glass hook LastError & dxgi reload, display VRAM seqlock)" "TEST_H8_W1A_GFX_1440 CORE OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_h8_w1a_gfx_1440.exe core
+run "test_h8_w1a_gfx_1440 suspend (H8E-8: DComp animator future begin-time wakes promptly after simulated host suspend)" "TEST_H8_W1A_GFX_1440 SUSPEND OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_h8_w1a_gfx_1440.exe suspend
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
