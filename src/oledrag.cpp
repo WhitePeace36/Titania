@@ -974,19 +974,23 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
     DragHelper() { target.o = this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IDropTargetHelper_) { AddRef(); *out = static_cast<IDropTargetHelper_ *>(&target); return S_OK; }
-        return qi(*piid, out, { &IID_IDragSourceHelper_, &IID_IDragSourceHelper2_ });
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        GUID g{};
+        memcpy(&g, piid, sizeof(g));
+        if (g == IID_IDropTargetHelper_) { AddRef(); *out = static_cast<IDropTargetHelper_ *>(&target); return S_OK; }
+        return qi(g, out, { &IID_IDragSourceHelper_, &IID_IDragSourceHelper2_ });
     }
     /* the image goes with the data object to its DoDragDrop; the bitmap is ours (deleted) on success */
     HRESULT WINAPI InitializeFromBitmap(SHDRAGIMAGE_ *img, IDataObject_ *data) override
     {
         if (!img || !data || !tt_mem_readable(img, sizeof(*img)) || !tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
+        SHDRAGIMAGE_ snap{};
+        memcpy(&snap, img, sizeof(snap));
         drag_image d = {};
-        if (!bitmap_pixels(img->bmp, img->key, &d.w, &d.h, d.px)) return E_FAIL;
-        d.hot = img->offset;
+        if (!bitmap_pixels(snap.bmp, snap.key, &d.w, &d.h, d.px)) return E_FAIL;
+        d.hot = snap.offset;
         fit_drag_image(d);
         { tt::AppCall app; data->AddRef(); }
         d.data = data;
@@ -998,7 +1002,7 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
             drag_images.push_back(std::move(d));
         }
         for (IDataObject_ *g : gone) if (g) tt::com_release_safe(g);
-        api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(img->bmp);
+        api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(snap.bmp);
         return S_OK;
     }
     /* the window draws its own image: DI_GETDRAGIMAGE ("ShellGetDragImage") */

@@ -446,15 +446,19 @@ static WINAPI HRESULT tt_PathCchStripPrefix(WCHAR *path, size_t cch)
 static WINAPI HRESULT tt_PathCchRemoveFileSpec(WCHAR *path, size_t cch)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
-    size_t n = wnlen(path, cch + 1);
-    if (n > cch) return E_INVALIDARG;                      /* exactly cch characters without a terminator pass (Win11) */
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(path, cch, &n)) return E_INVALIDARG;
+    if (n == cch) {
+        /* Win11 accepts exactly cch chars when path[cch] is NUL; probe safely for guard pages. */
+        if (!tt_mem_readable(path + cch, sizeof(WCHAR)) || path[cch] != 0) return E_INVALIDARG;
+    }
     ptrdiff_t r = tt_win_path_strip_root_len<WCHAR, true>(path, n);
     if (r < 0) r = 0;
     if ((ptrdiff_t)n <= r) return S_FALSE;
     ptrdiff_t i = (ptrdiff_t)n - 1;
     while (i >= r && path[i] != '\\') i--;
     if (i >= r) {
-        if (i > r && path[i - 1] == '\\' && path[i + 1] != '?') i--;
+        if (i > r && path[i - 1] == '\\' && ((size_t)(i + 1) >= n || path[i + 1] != '?')) i--;
         path[i] = 0;
         return S_OK;
     }

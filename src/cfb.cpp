@@ -11,6 +11,7 @@
 #include "util/endian.h"
 #include "util/filetime.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <stdlib.h>
 #include <string.h>
@@ -1035,6 +1036,17 @@ HRESULT File::flush()
      * round: a stream made in each WriteAt makes more sectors dirty than were written, each round is longer than the one before) */
     HRESULT hr = S_OK;
     const bool outer = std::exchange(in_flush, true);
+    tt::UnwindUndo flush_u(
+        this,
+        outer
+            ? [](void *p) { static_cast<File *>(p)->mark_all_dirty(); }
+            : [](void *p) {
+                  File *f = static_cast<File *>(p);
+                  f->in_flush = false;
+                  f->todo.clear();
+                  f->done = 0;
+                  f->mark_all_dirty();
+              });
     /* called in a WriteAt of flush_once: what that one has still to write, and the sector of that WriteAt, which may fail */
     for (size_t k = done ? done - 1 : 0; k < todo.size(); k++) dirty_again(todo[k]);
     size_t wrote = 0, first = 0;
@@ -1046,6 +1058,8 @@ HRESULT File::flush()
     }
     in_flush = outer;
     todo.clear();
+    done = 0;
+    flush_u.end();
     if (hr < 0) mark_all_dirty();
     else flushes++;
     return hr;

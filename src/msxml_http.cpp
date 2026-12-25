@@ -16,9 +16,11 @@
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/call_refs.h"
 #include <limits.h>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <deque>
 #include <limits>
@@ -172,6 +174,41 @@ HRESULT from_win32(DWORD e) { return (HRESULT)(0x80070000 | (e & 0xffff)); }
 /* the hidden message window of a thread that sent an asynchronous request: readyState changes are
  * posted to it from the worker (tt_post_native) and delivered by the thread's message loop */
 enum { WM_XHR_STATE = 0x0400 + 0x58 };   /* WM_USER + n: a private message of our window class */
+struct HttpRequest;
+static pthread_mutex_t xhr_msg_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<LPARAM, HttpRequest *> *xhr_msgs = nullptr;
+static uintptr_t xhr_next_tok = 1;
+static bool xhr_post_state(HWND wnd, WPARAM wp, HttpRequest *x)
+{
+    LPARAM tok = 0;
+    {
+        tt::ScopedLock l(xhr_msg_mu);
+        if (!xhr_msgs) xhr_msgs = new (std::nothrow) std::unordered_map<LPARAM, HttpRequest *>();
+        if (!xhr_msgs) return false;
+        do {
+            tok = (LPARAM)(xhr_next_tok++);
+            if (!tok) tok = (LPARAM)(xhr_next_tok++);
+        } while (xhr_msgs->count(tok));
+        (*xhr_msgs)[tok] = x;
+    }
+    if (!tt_post_native(wnd, WM_XHR_STATE, wp, tok)) {
+        tt::ScopedLock l(xhr_msg_mu);
+        if (xhr_msgs) xhr_msgs->erase(tok);
+        return false;
+    }
+    return true;
+}
+static HttpRequest *xhr_take_msg(LPARAM tok)
+{
+    if (!tok) return nullptr;
+    tt::ScopedLock l(xhr_msg_mu);
+    if (!xhr_msgs) return nullptr;
+    auto it = xhr_msgs->find(tok);
+    if (it == xhr_msgs->end()) return nullptr;
+    HttpRequest *x = it->second;
+    xhr_msgs->erase(it);
+    return x;
+}
 LRESULT WINAPI xhr_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 /* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
 TT_IMAGE_PROCS("msxml3", wndproc_xhr3, (void *)xhr_wndproc)
@@ -276,8 +313,12 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     SiteBox *site = NULL;
     struct SelfPin {
         HttpRequest *p;
-        explicit SelfPin(HttpRequest *x) : p(x) { p->AddRef(); }
-        ~SelfPin() { p->Release(); }
+        tt::UnwindUndo u;
+        static void drop(void *x) { if (x) static_cast<HttpRequest *>(x)->Release(); }
+        __attribute__((always_inline)) explicit SelfPin(HttpRequest *x) : p(x), u(nullptr, drop) { p->AddRef(); u.held(x); }
+        __attribute__((always_inline)) ~SelfPin() { u.end(); p->Release(); }
+        SelfPin(const SelfPin &) = delete;
+        SelfPin &operator=(const SelfPin &) = delete;
     };
 
     struct SafetyTearOff final : IObjectSafety_ {
@@ -329,17 +370,24 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         {
             if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
             SelfPin pin(owner);
+            tt::CallRefs refs;
+            auto safe_rel = [](void *p) {
+                if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IUnknown *>(p)->Release(); }
+            };
             SiteBox *next = NULL;
             SiteBox *probe = NULL;
             if (s) {
                 next = new (std::nothrow) SiteBox{ 1, s };
                 if (!next) return E_OUTOFMEMORY;
+                refs.hold(next, [](void *p) { delete static_cast<SiteBox *>(p); });
                 { tt::AppCall app; s->AddRef(); }
                 next->add();
                 probe = next;
+                refs.hold(probe, [](void *p) { static_cast<SiteBox *>(p)->drop(); });
             }
             SiteBox *old = NULL;
             { tt::ScopedLock l(owner->mu); old = owner->site; owner->site = next; owner->site_url.clear(); }
+            if (next) refs.give(next);
             if (old) old->drop();
             if (probe) {
                 std::string doc_url;
@@ -347,26 +395,31 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 IServiceProvider_ *sp = NULL;
                 HRESULT qi_sp;
                 { tt::AppCall app; qi_sp = su->QueryInterface(IID_IServiceProvider_, (void **)&sp); }
+                if (qi_sp >= 0 && sp) refs.hold(sp, safe_rel);
                 if (qi_sp >= 0 && sp && tt_probe_com_iface(sp, 4, true)) {
                     void *p = NULL;
                     HRESULT qs_hr;
                     { tt::AppCall app; qs_hr = sp->QueryService(SID_SBindHost_, SID_SBindHost_, &p); }
-                    if (qs_hr >= 0 && p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
+                    if (qs_hr >= 0 && p) safe_rel(p);
                     IUnknown *doc2 = NULL;
                     { tt::AppCall app; qs_hr = sp->QueryService(SID_SContainerDispatch_, IID_IHTMLDocument2_, (void **)&doc2); }
                     if (qs_hr < 0 || !doc2) {
-                        tt::AppCall app;
-                        sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, (void **)&doc2);
+                        doc2 = NULL;
+                        { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, (void **)&doc2); }
+                        if (qs_hr >= 0 && doc2) refs.hold(doc2, safe_rel);
+                        else doc2 = NULL;
                     } else {
+                        refs.hold(doc2, safe_rel);
                         void *p2 = NULL;
                         { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, &p2); }
-                        if (qs_hr >= 0 && p2 && tt_probe_com_iface(p2, 3, true)) { tt::AppCall app; ((IUnknown *)p2)->Release(); }
+                        if (qs_hr >= 0 && p2) safe_rel(p2);
                     }
                     if (owner->version >= 6) {
                         static const GUID kIID_IInternetHostSecurityManager = { 0x3af280b6, 0xcb3f, 0x11d0, { 0x89, 0x1e, 0x00, 0xc0, 0x4f, 0xb6, 0xbf, 0xc4 } };
                         IUnknown *sm = NULL;
                         { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, kIID_IInternetHostSecurityManager, (void **)&sm); }
                         if (qs_hr >= 0 && sm) {
+                            refs.hold(sm, safe_rel);
                             if (probe_vtable(sm, 4)) {
                                 void **svt = *(void ***)sm;
                                 typedef HRESULT (WINAPI *get_sid_t)(IUnknown *, BYTE *, DWORD *, DWORD_PTR);
@@ -381,7 +434,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                                         doc_url = raw.substr(0, col) + "://" + raw.substr(col + 1) + "/";
                                 }
                             }
-                            if (tt_probe_com_iface(sm, 3, true)) { tt::AppCall app; sm->Release(); }
+                            refs.undo(sm);
                         }
                     } else if (doc2 && probe_vtable(doc2, 41)) {
                         void **vt = *(void ***)doc2;
@@ -391,11 +444,14 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         IUnknown *all = NULL;
                         HRESULT all_hr = E_FAIL;
                         if (vt[8] && tt_mem_readable(vt[8], 1)) { tt::AppCall app; all_hr = ((get_all_t)vt[8])(doc2, &all); }
-                        if (all_hr >= 0 && all && probe_vtable(all, 10)) {
-                            void **avt = *(void ***)all;
-                            LONG len = 0;
-                            if (avt[9] && tt_mem_readable(avt[9], 1)) { tt::AppCall app; ((get_len_t)avt[9])(all, &len); }
-                            if (tt_probe_com_iface(all, 3, true)) { tt::AppCall app; all->Release(); }
+                        if (all_hr >= 0 && all) {
+                            refs.hold(all, safe_rel);
+                            if (probe_vtable(all, 10)) {
+                                void **avt = *(void ***)all;
+                                LONG len = 0;
+                                if (avt[9] && tt_mem_readable(avt[9], 1)) { tt::AppCall app; ((get_len_t)avt[9])(all, &len); }
+                            }
+                            refs.undo(all);
                         }
                         BSTR u = NULL;
                         HRESULT url_hr = E_FAIL;
@@ -406,27 +462,26 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                             tt_SysFreeString(u);
                         }
                     }
-                    if (doc2 && tt_probe_com_iface(doc2, 3, true)) { tt::AppCall app; doc2->Release(); }
+                    if (doc2) refs.undo(doc2);
                     p = NULL;
                     { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IXMLDOMDocument_, &p); }
-                    if (qs_hr >= 0 && p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
-                    { tt::AppCall app; sp->Release(); }
-                } else if (sp && tt_probe_com_iface(sp, 3, true)) {
-                    tt::AppCall app;
-                    sp->Release();
+                    if (qs_hr >= 0 && p) safe_rel(p);
+                    refs.undo(sp);
+                } else if (sp) {
+                    refs.undo(sp);
                 }
                 void *p = NULL;
                 HRESULT qi_p;
                 { tt::AppCall app; qi_p = su->QueryInterface(IID_IXMLDOMDocument_, &p); }
-                if (qi_p >= 0 && p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
+                if (qi_p >= 0 && p) safe_rel(p);
                 p = NULL;
                 { tt::AppCall app; qi_p = su->QueryInterface(IID_IOleClientSite_, &p); }
-                if (qi_p >= 0 && p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
+                if (qi_p >= 0 && p) safe_rel(p);
                 if (!doc_url.empty()) {
                     tt::ScopedLock l(owner->mu);
                     if (owner->site == probe) owner->site_url = std::move(doc_url);
                 }
-                probe->drop();
+                refs.undo(probe);
             }
             return S_OK;
         }
@@ -441,8 +496,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             SiteBox *s = NULL;
             { tt::ScopedLock l(owner->mu); s = owner->site; if (s) s->add(); }
             if (!s) return E_FAIL;
+            tt::UnwindUndo s_u(s, [](void *p) { static_cast<SiteBox *>(p)->drop(); });
             HRESULT hr;
             { tt::AppCall app; hr = s->p->QueryInterface(g, out); }
+            s_u.end();
             s->drop();
             return hr;
         }
@@ -585,7 +642,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             }
         }
         if (!d) return;
+        tt::UnwindUndo d_unwind(nullptr, [](void *p) {
+            if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IDispatch *>(p)->Release(); }
+        });
         { tt::AppCall app; d->AddRef(); }
+        d_unwind.held(d);
         {
             tt::ScopedLock l(mu);
             unpin_sink_rec_locked(rec);
@@ -593,6 +654,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         delete rec;
         fire(d);
+        d_unwind.end();
         { tt::AppCall app; d->Release(); }
     }
 
@@ -959,7 +1021,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             }
             if (live) {
                 x->AddRef();   /* released by the window procedure on the sending thread */
-                if (!tt_post_native(wnd, WM_XHR_STATE, 0, (LPARAM)x))
+                if (!xhr_post_state(wnd, 0, x))
                     __atomic_sub_fetch(&x->refs, 1, __ATOMIC_ACQ_REL);
             }
             tt::TryBuf rdata;
@@ -988,7 +1050,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         /* the worker's own reference goes back to the sending thread strictly after unlocking x->mu
          * (a final Release may destroy x and call the application's sink); when the window is gone it
          * is leaked rather than released on this native thread */
-        tt_post_native(wnd, WM_XHR_STATE, 1, (LPARAM)x);
+        xhr_post_state(wnd, 1, x);
         return NULL;
     }
     /* the queued changes, in order, each with its callback; on the sending thread */
@@ -1024,7 +1086,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 deliv_unwind.held(this);
             }
             if (d) {
+                tt::UnwindUndo d_unwind(nullptr, [](void *p) {
+                    if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IDispatch *>(p)->Release(); }
+                });
                 { tt::AppCall app; d->AddRef(); }
+                d_unwind.held(d);
                 {
                     tt::ScopedLock l(mu);
                     unpin_sink_rec_locked(rec);
@@ -1032,6 +1098,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 }
                 delete rec;
                 fire(d);
+                d_unwind.end();
                 { tt::AppCall app; d->Release(); }
             }
             tt::ScopedLock l(mu);
@@ -1043,7 +1110,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
      * inside a callback) */
     void deliver_if_polled()
     {
-        tt_undo_left();
+        tt_undo_left_below();
         { tt::ScopedLock l(mu); if (pending.empty() || delivering || !pthread_equal(sender, pthread_self())) return; }
         deliver();
     }
@@ -1229,7 +1296,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         IDispatch *old = NULL;
         pthread_t self = pthread_self();
-        tt_undo_left();
+        tt_undo_left_below();
         {
             tt::ScopedLock l(mu);
             old = sink;
@@ -1254,8 +1321,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         if (resolve < -1 || connect < -1 || send_ms < -1 || recv < -1) return E_INVALIDARG;
         tt::ScopedLock l(mu);
-        long c = resolve > 0 && connect > 0 ? resolve + connect : connect;   /* curl's connect time includes the lookup */
-        timeout_connect = c <= 0 ? 0 : c;
+        int64_t c = (resolve > 0 && connect > 0) ? (int64_t)resolve + (int64_t)connect : (int64_t)connect;   /* curl's connect time includes the lookup */
+        timeout_connect = c <= 0 ? 0 : (c > (int64_t)INT32_MAX ? (long)INT32_MAX : (long)c);
         timeout_recv = recv <= 0 ? 0 : recv;
         return S_OK;
     }
@@ -1368,6 +1435,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI setProxyCredentials(BSTR user_name, BSTR password) override
     {
+        size_t ulen = 0, plen = 0;
+        if (user_name && !tt_safe_cwcsnlen(user_name, 65536, &ulen)) return E_INVALIDARG;
+        if (password && !tt_safe_cwcsnlen(password, 65536, &plen)) return E_INVALIDARG;
         std::string u = utf8(user_name), p = utf8(password);
         tt::ScopedLock l(mu);
         proxy_user.swap(u);
@@ -1383,21 +1453,24 @@ LRESULT WINAPI xhr_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         static_assert(sizeof(MSG_) == (TT_64 ? 48 : 28), "MSG ABI");
         MSG_ m{};
         while (tt_user_take_msg(&m, h, WM_XHR_STATE, WM_XHR_STATE)) {
-            HttpRequest *x = (HttpRequest *)m.lParam;
-            if (x) x->Release();
+            if (HttpRequest *x = xhr_take_msg(m.lParam)) x->Release();
         }
         return def_window_proc(h, msg, wp, lp);
     }
     if (msg != WM_XHR_STATE) return def_window_proc(h, msg, wp, lp);
-    HttpRequest *x = (HttpRequest *)lp;
+    HttpRequest *x = xhr_take_msg(lp);
+    if (!x) return 0;
+    tt::UnwindUndo rel_u(x, [](void *p) { static_cast<HttpRequest *>(p)->Release(); });
     x->deliver();
+    rel_u.end();
     x->Release();   /* the reference the posting worker took (wp 1: its own) */
     return 0;
 }
 
 template <bool SERVER, int VER> HRESULT create(const GUID &iid, void **out)
 {
-    HttpRequest *r = new HttpRequest(SERVER, VER);
+    HttpRequest *r = new (std::nothrow) HttpRequest(SERVER, VER);
+    if (!r) return E_OUTOFMEMORY;
     HRESULT hr = r->QueryInterface(iid, out);
     r->Release();
     return hr;

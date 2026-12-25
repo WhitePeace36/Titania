@@ -13,6 +13,8 @@
 #include "user.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
+#include "util/call_refs.h"
+#include "util/unwind_undo.h"
 
 #include <cstddef>
 #include <cstring>
@@ -1412,12 +1414,18 @@ public:
 
     bool init(const GUID &clsid, const std::vector<ActiveXParam> &params, bool has_params, bool is_attached)
     {
+        tt::UnwindUndo init_u(this, [](void *p) { static_cast<ActiveXHostImpl *>(p)->close(); });
+        tt::CallRefs refs;
+        auto safe_rel = [](void *p) {
+            tt::IUnknown *u = static_cast<tt::IUnknown *>(p);
+            ax_safe_release(u);
+        };
         site_ = new (std::nothrow) AxPluginSite(doc_host_, weak_from_this(), init_w_, init_h_);
-        if (!site_) return false;
+        if (!site_) { init_u.end(); return false; }
         using cci_fn = HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
         static void *cci_slot_ = nullptr;
         auto cci = reinterpret_cast<cci_fn>(tt_cached_builtin(&cci_slot_, "ole32", "CoCreateInstance"));
-        if (!cci) return false;
+        if (!cci) { init_u.end(); return false; }
 
         HRESULT hr = E_FAIL;
         {
@@ -1427,6 +1435,7 @@ public:
         }
         if (hr < 0 || !unk_ || !tt_probe_com_iface(unk_, 3, true)) {
             ax_safe_release(unk_);
+            init_u.end();
             return false;
         }
 
@@ -1437,16 +1446,19 @@ public:
             if (unk_->QueryInterface(IID_IObjectSafety_ax, reinterpret_cast<void **>(&safety)) < 0)
                 safety = nullptr;
         }
-        if (safety && tt_probe_com_iface(safety, 5, true)) {
-            DWORD sup = 0, ena = 0;
-            { tt::AppCall app; safety->GetInterfaceSafetyOptions(IID_IDispatch_ax, &sup, &ena); }
-            DWORD want = sup & 0x3u;
-            if (want) {
-                tt::AppCall app;
-                safety->SetInterfaceSafetyOptions(IID_IDispatch_ax, want, want);
+        if (safety) {
+            refs.hold(safety, safe_rel);
+            if (tt_probe_com_iface(safety, 5, true)) {
+                DWORD sup = 0, ena = 0;
+                { tt::AppCall app; safety->GetInterfaceSafetyOptions(IID_IDispatch_ax, &sup, &ena); }
+                DWORD want = sup & 0x3u;
+                if (want) {
+                    tt::AppCall app;
+                    safety->SetInterfaceSafetyOptions(IID_IDispatch_ax, want, want);
+                }
             }
+            refs.undo(safety);
         }
-        ax_safe_release(safety);
 
         /* Query IDispatch / IDispatchEx */
         {
@@ -1491,20 +1503,23 @@ public:
                     qa = nullptr;
             }
             bool did_qa = false;
-            if (qa && tt_probe_com_iface(qa, 4, true)) {
-                QACONTAINER_ax qac{};
-                qac.cbSize = sizeof(qac);
-                qac.pClientSite = site_;
-                qac.pAdviseSink = site_->advise_iface();
-                qac.pPropertyNotifySink = site_->prop_notif_iface();
-                qac.dwAmbientFlags = 0x80u /* SUPPORTSMNEMONICS */ | 0x40u /* MESSAGEREFLECT */ | 0x04u /* USERMODE */;
-                qac.colorBack = 0xFFFFFFu;
-                QACONTROL_ax qactrl{};
-                qactrl.cbSize = sizeof(qactrl);
-                { tt::AppCall app; hr = qa->QuickActivate(&qac, &qactrl); }
-                did_qa = (hr >= 0);
+            if (qa) {
+                refs.hold(qa, safe_rel);
+                if (tt_probe_com_iface(qa, 4, true)) {
+                    QACONTAINER_ax qac{};
+                    qac.cbSize = sizeof(qac);
+                    qac.pClientSite = site_;
+                    qac.pAdviseSink = site_->advise_iface();
+                    qac.pPropertyNotifySink = site_->prop_notif_iface();
+                    qac.dwAmbientFlags = 0x80u /* SUPPORTSMNEMONICS */ | 0x40u /* MESSAGEREFLECT */ | 0x04u /* USERMODE */;
+                    qac.colorBack = 0xFFFFFFu;
+                    QACONTROL_ax qactrl{};
+                    qactrl.cbSize = sizeof(qactrl);
+                    { tt::AppCall app; hr = qa->QuickActivate(&qac, &qactrl); }
+                    did_qa = (hr >= 0);
+                }
+                refs.undo(qa);
             }
-            ax_safe_release(qa);
 
             if (!did_qa) {
                 DWORD misc = 0;
@@ -1516,6 +1531,7 @@ public:
                     if (unk_->QueryInterface(IID_IViewObjectEx_ax, reinterpret_cast<void **>(&voe)) < 0)
                         voe = nullptr;
                 }
+                if (voe) refs.hold(voe, safe_rel);
                 if (voe && tt_probe_com_iface(voe, 12, true)) {
                     { tt::AppCall app; voe->SetAdvise(1 /* DVASPECT_CONTENT */, 0, site_->advise_iface()); }
                     DWORD vs = 0;
@@ -1527,13 +1543,16 @@ public:
                         if (unk_->QueryInterface(IID_IViewObject_ax, reinterpret_cast<void **>(&vo)) < 0)
                             vo = nullptr;
                     }
-                    if (vo && tt_probe_com_iface(vo, 8, true)) {
-                        tt::AppCall app;
-                        vo->SetAdvise(1, 0, site_->advise_iface());
+                    if (vo) {
+                        refs.hold(vo, safe_rel);
+                        if (tt_probe_com_iface(vo, 8, true)) {
+                            tt::AppCall app;
+                            vo->SetAdvise(1, 0, site_->advise_iface());
+                        }
+                        refs.undo(vo);
                     }
-                    ax_safe_release(vo);
                 }
-                ax_safe_release(voe);
+                if (voe) refs.undo(voe);
             }
         }
 
@@ -1544,12 +1563,14 @@ public:
             if (unk_->QueryInterface(IID_IPersistPropertyBag_ax, reinterpret_cast<void **>(&ppb)) < 0)
                 ppb = nullptr;
         }
+        if (ppb) refs.hold(ppb, safe_rel);
         if (ppb && tt_probe_com_iface(ppb, 6, true)) {
             if (has_params || !params.empty()) {
                 auto *bag = new (std::nothrow) AxPropertyBag(params);
                 if (bag) {
+                    refs.hold(bag, [](void *p) { static_cast<AxPropertyBag *>(p)->Release(); });
                     { tt::AppCall app; ppb->Load(bag, nullptr); }
-                    bag->Release();
+                    refs.undo(bag);
                 }
             } else {
                 tt::AppCall app;
@@ -1562,13 +1583,16 @@ public:
                 if (unk_->QueryInterface(IID_IPersistStreamInit_ax, reinterpret_cast<void **>(&psi)) < 0)
                     psi = nullptr;
             }
-            if (psi && tt_probe_com_iface(psi, 9, true)) {
-                tt::AppCall app;
-                psi->InitNew();
+            if (psi) {
+                refs.hold(psi, safe_rel);
+                if (tt_probe_com_iface(psi, 9, true)) {
+                    tt::AppCall app;
+                    psi->InitNew();
+                }
+                refs.undo(psi);
             }
-            ax_safe_release(psi);
         }
-        ax_safe_release(ppb);
+        if (ppb) refs.undo(ppb);
 
         if (ole_ctrl_) {
             tt::AppCall app;
@@ -1580,22 +1604,25 @@ public:
 
         if (is_attached && ole_obj_) activate_in_place();
 
-        /* Publish immutable COM state bundle for thread-safe snapshots */
+        /* Publish immutable COM state bundle atomically under mu_ (re-checking closed_ and ip_obj_) */
         auto c = std::make_shared<AxComState>();
-        c->site = site_;
-        c->unk = unk_;
-        c->ole_obj = ole_obj_;
-        c->ole_ctrl = ole_ctrl_;
-        c->ip_obj = ip_obj_;
-        c->disp = disp_;
-        c->dispex = dispex_;
+        bool published = false;
         {
             tt::ScopedLock l(mu_);
-            com_ = std::move(c);
-            site_ = nullptr; unk_ = nullptr; ole_obj_ = nullptr;
-            ole_ctrl_ = nullptr; ip_obj_ = nullptr; disp_ = nullptr; dispex_ = nullptr;
+            c->site = site_; site_ = nullptr;
+            c->unk = unk_; unk_ = nullptr;
+            c->ole_obj = ole_obj_; ole_obj_ = nullptr;
+            c->ole_ctrl = ole_ctrl_; ole_ctrl_ = nullptr;
+            c->ip_obj = ip_obj_; ip_obj_ = nullptr;
+            c->disp = disp_; disp_ = nullptr;
+            c->dispex = dispex_; dispex_ = nullptr;
+            if (!closed_) {
+                com_ = std::move(c);
+                published = true;
+            }
         }
-        return true;
+        init_u.end();
+        return published;
     }
 
     HRESULT get_object(IDispatch **p) override
@@ -1625,6 +1652,7 @@ public:
         auto c = snap_com();
         if (!c || !c->unk || !outer_elem || !tt_probe_com_iface(c->unk, 3, true)) return E_NOINTERFACE;
 
+        tt::CallRefs refs;
         tt::IUnknown *inner = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = c->unk->QueryInterface(iid, reinterpret_cast<void **>(&inner)); }
@@ -1632,15 +1660,17 @@ public:
             ax_safe_release(inner);
             return E_NOINTERFACE;
         }
+        refs.hold(inner, [](void *p) { tt::IUnknown *u = static_cast<tt::IUnknown *>(p); ax_safe_release(u); });
         auto *wrap = new (std::nothrow) AxWrappedIface();
-        if (!wrap) {
-            ax_safe_release(inner);
-            return E_OUTOFMEMORY;
-        }
+        if (!wrap) return E_OUTOFMEMORY;
+        refs.hold(wrap, [](void *p) { delete static_cast<AxWrappedIface *>(p); });
         /* Match Trident wrapping refcount sequence (AddRef on wrap, Release original QI ref). */
         { tt::AppCall app; inner->AddRef(); }
         { tt::AppCall app; inner->Release(); }
+        if (!tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         outer_elem->AddRef();
+        refs.give(wrap);
+        refs.give(inner);
         wrap->lpVtbl = g_ax_wrap_vtbl;
         wrap->inner = inner;
         wrap->outer = outer_elem;
@@ -1658,6 +1688,7 @@ public:
 
         BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(name.c_str()), (UINT)name.size());
         if (!bnm) return E_OUTOFMEMORY;
+        tt::UnwindUndo bnm_u(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
         DISPID inner = -1;
         HRESULT hr = kDispEUnknown_ax;
         if (c->dispex && tt_probe_com_iface(c->dispex, 15, true)) {
@@ -1669,21 +1700,28 @@ public:
             tt::AppCall app;
             hr = c->disp->GetIDsOfNames(kNull, &w, 1, 0, &inner);
         }
+        bnm_u.end();
         tt_SysFreeString(bnm);
         if (hr < 0) return hr;
 
         /* Remap into disjoint kAxDispidBase..kAxDispidMax range so control DISPIDs (1..40, etc.) never collide with DOM built-ins */
-        tt::ScopedLock l(mu_);
-        if (closed_) return kDispEUnknown_ax;
-        for (size_t i = 0; i < disp_map_.size(); i++) {
-            if (disp_map_[i] == inner) {
-                *out_id = kAxDispidBase + (DISPID)i;
-                return S_OK;
+        DISPID mapped = -1;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return kDispEUnknown_ax;
+            for (size_t i = 0; i < disp_map_.size(); i++) {
+                if (disp_map_[i] == inner) {
+                    mapped = kAxDispidBase + (DISPID)i;
+                    break;
+                }
+            }
+            if (mapped == -1) {
+                mapped = kAxDispidBase + (DISPID)disp_map_.size();
+                if (mapped > kAxDispidMax) return E_OUTOFMEMORY;
+                disp_map_.push_back(inner);
             }
         }
-        DISPID mapped = kAxDispidBase + (DISPID)disp_map_.size();
-        if (mapped > kAxDispidMax) return E_OUTOFMEMORY;
-        disp_map_.push_back(inner);
+        if (!tt_mem_writable(out_id, sizeof(DISPID))) return E_POINTER;
         *out_id = mapped;
         return S_OK;
     }

@@ -3,6 +3,8 @@
  */
 #include "mf_ffmpeg.h"
 #include "util/guid.h"
+#include "util/com_slots.h"
+#include "util/unwind_undo.h"
 #ifdef TT_HAVE_FFMPEG
 #include <dlfcn.h>
 #include <pthread.h>
@@ -654,8 +656,8 @@ void TtAvAnnexB::convert(const uint8_t *p, int n, std::vector<uint8_t> *out, boo
 IMFMediaType_ *tt_av_native_type(AVStream *st, const TtAvAnnexB *annexb)
 {
     AVCodecParameters *cp = st->codecpar;
-    IMFMediaType_ *t;
-    tt_mf_create_media_type(&t);
+    IMFMediaType_ *t = nullptr;
+    if (tt_mf_create_media_type(&t) < 0 || !t) return nullptr;
     if (cp->codec_type == AVMEDIA_TYPE_VIDEO) {
         GUID sub = tt_av_video_subtype(cp->codec_id, cp->codec_tag);
         t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -671,7 +673,7 @@ IMFMediaType_ *tt_av_native_type(AVStream *st, const TtAvAnnexB *annexb)
             if (annexb && !annexb->header.empty()) t->SetBlob(MF_MT_MPEG_SEQUENCE_HEADER, annexb->header.data(), (UINT)annexb->header.size());
             if (cp->profile > 0) t->SetUINT32(MF_MT_MPEG2_PROFILE, (UINT)cp->profile);
             if (cp->level > 0) t->SetUINT32(MF_MT_MPEG2_LEVEL, (UINT)cp->level);
-        } else if (cp->extradata_size) t->SetBlob(MF_MT_USER_DATA, cp->extradata, (UINT)cp->extradata_size);
+        } else if (cp->extradata && cp->extradata_size > 0) t->SetBlob(MF_MT_USER_DATA, cp->extradata, (UINT)cp->extradata_size);
     } else {
         int bits;
         GUID sub = tt_av_audio_subtype(cp->codec_id, &bits);
@@ -689,7 +691,8 @@ IMFMediaType_ *tt_av_native_type(AVStream *st, const TtAvAnnexB *annexb)
             /* Windows' layout: the HEAACWAVEINFO fields after WAVEFORMATEX, then AudioSpecificConfig */
             std::vector<uint8_t> ud(12, 0);
             ud[2] = 0xFE;   /* wAudioProfileLevelIndication: unknown */
-            ud.insert(ud.end(), cp->extradata, cp->extradata + cp->extradata_size);
+            if (cp->extradata && cp->extradata_size > 0)
+                ud.insert(ud.end(), cp->extradata, cp->extradata + cp->extradata_size);
             t->SetBlob(MF_MT_USER_DATA, ud.data(), (UINT)ud.size());
             t->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
             t->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0xFE);
@@ -697,7 +700,7 @@ IMFMediaType_ *tt_av_native_type(AVStream *st, const TtAvAnnexB *annexb)
             t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
             if (cp->bit_rate) t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT)(cp->bit_rate / 8));
         } else {
-            if (cp->extradata_size) t->SetBlob(MF_MT_USER_DATA, cp->extradata, (UINT)cp->extradata_size);
+            if (cp->extradata && cp->extradata_size > 0) t->SetBlob(MF_MT_USER_DATA, cp->extradata, (UINT)cp->extradata_size);
             if (cp->block_align) t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT)cp->block_align);
             if (cp->bit_rate) t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, (UINT)(cp->bit_rate / 8));
         }
@@ -766,23 +769,38 @@ static void pix_stride_and_size(AVPixelFormat pix, UINT w, UINT h, UINT *stride_
 
 HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o, IMFMediaType_ **full)
 {
+    if (!full || !o) return E_POINTER;
     *full = nullptr;
-    GUID major, sub, nmajor;
-    if (want->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || want->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-    if (native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor) < 0 || !tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
-    IMFMediaType_ *t;
-    tt_mf_create_media_type(&t);
-    want->CopyAllItems(t);
+    if (!want || !native || !tt_probe_com_slots(want, { 10, 32 }, true) || !tt_probe_com_slots(native, { 7, 8, 10 }, true))
+        return E_INVALIDARG;
+    GUID major{}, sub{}, nmajor{};
+    {
+        tt::AppCall app;
+        if (want->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || want->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+        if (native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor) < 0 || !tt_guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+    }
+    IMFMediaType_ *t = nullptr;
+    if (tt_mf_create_media_type(&t) < 0 || !t) return E_OUTOFMEMORY;
+    tt::UnwindUndo t_unwind(t, [](void *p) { static_cast<IMFMediaType_ *>(p)->Release(); });
+    { tt::AppCall app; want->CopyAllItems(t); }
     o->set_format(TtAvOut{});
     if (tt_guid_eq(major, MFMediaType_Video)) {
         bool swap;
         AVPixelFormat pix = tt_av_pixel_format(sub, &swap);
-        if (pix == AV_PIX_FMT_NONE) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
-        ULONGLONG fs = 0, v;
-        if ((t->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !fs) && native->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) t->SetUINT64(MF_MT_FRAME_SIZE, fs);
+        if (pix == AV_PIX_FMT_NONE) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        ULONGLONG fs = 0, v = 0;
+        if (t->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !fs) {
+            HRESULT ghr = E_FAIL;
+            { tt::AppCall app; ghr = native->GetUINT64(MF_MT_FRAME_SIZE, &fs); }
+            if (ghr >= 0) t->SetUINT64(MF_MT_FRAME_SIZE, fs);
+        }
         UINT w = (UINT)(fs >> 32), h = (UINT)fs;
-        if (!w || !h) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
-        if (t->GetUINT64(MF_MT_FRAME_RATE, &v) < 0 && native->GetUINT64(MF_MT_FRAME_RATE, &v) >= 0) t->SetUINT64(MF_MT_FRAME_RATE, v);
+        if (!w || !h) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        if (t->GetUINT64(MF_MT_FRAME_RATE, &v) < 0) {
+            HRESULT ghr = E_FAIL;
+            { tt::AppCall app; ghr = native->GetUINT64(MF_MT_FRAME_RATE, &v); }
+            if (ghr >= 0) t->SetUINT64(MF_MT_FRAME_RATE, v);
+        }
         if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &v) < 0) t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)1 << 32 | 1);
         UINT stride = 0, size = 0;
         pix_stride_and_size(pix, w, h, &stride, &size);
@@ -800,14 +818,14 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
     } else if (tt_guid_eq(major, MFMediaType_Audio)) {
         UINT bits = 0, ch = 0, rate = 0;
         bool fl = tt_guid_eq(sub, MFAudioFormat_Float);
-        if (!fl && !tt_guid_eq(sub, MFAudioFormat_PCM)) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        if (!fl && !tt_guid_eq(sub, MFAudioFormat_PCM)) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
         if (t->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits) < 0 || !bits) bits = fl ? 32 : 16;
         AVSampleFormat sfmt = fl ? (bits == 64 ? AV_SAMPLE_FMT_DBL : bits == 32 ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_NONE)
                                  : bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 32 ? AV_SAMPLE_FMT_S32 : bits == 16 ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_NONE;
-        if (sfmt == AV_SAMPLE_FMT_NONE) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
-        if (t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0 || !ch) native->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-        if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0 || !rate) native->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-        if (!ch || !rate || ch > 64) { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        if (sfmt == AV_SAMPLE_FMT_NONE) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
+        if (t->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch) < 0 || !ch) { tt::AppCall app; native->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch); }
+        if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0 || !rate) { tt::AppCall app; native->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate); }
+        if (!ch || !rate || ch > 64) { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
         t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bits);
         t->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
         t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, rate);
@@ -815,7 +833,8 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
         t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bits / 8 * ch * rate);
         t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         o->video = false; o->sfmt = sfmt; o->rate = (int)rate; o->channels = (int)ch;
-    } else { t->Release(); return MF_E_INVALIDMEDIATYPE; }
+    } else { t_unwind.end(); t->Release(); return MF_E_INVALIDMEDIATYPE; }
+    t_unwind.end();
     *full = t;
     return S_OK;
 }

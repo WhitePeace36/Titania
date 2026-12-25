@@ -163,11 +163,12 @@ reg_group *find_group(unsigned cap, bool running)
         if (c->running == running && __atomic_load_n(&c->n, __ATOMIC_RELAXED) < cap) return c;
     return NULL;
 }
-void reg_add(tt_object *o, tt_shobj *s)
+bool reg_add(tt_object *o, tt_shobj *s)
 {
     tt::ScopedLock gl(groups_lock);
     if (!groups) {
-        groups = new std::vector<reg_group *>;
+        groups = new (std::nothrow) std::vector<reg_group *>;
+        if (!groups) return false;
         const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_RELAY_STARTS");
         if (h && h[0] == '1' && n) relay_starts_left = atoi(n);
     }
@@ -175,8 +176,12 @@ void reg_add(tt_object *o, tt_shobj *s)
         for (reg_group *c : *groups) if (!c->running && start_relay(c)) groups_unstarted--;
     reg_group *g = find_group(groups->size() < SOFT_RELAYS ? GROUP_SOFT : GROUP_HARD, true);
     if (!g) {
-        g = new reg_group;
-        if (start_relay(g)) groups->push_back(g);
+        g = new (std::nothrow) reg_group;
+        if (!g) {
+            g = find_group(GROUP_HARD, true);
+            if (!g) g = find_group(GROUP_HARD, false);
+            if (!g) return false;
+        } else if (start_relay(g)) groups->push_back(g);
         else {   /* no thread: share a running relay up to the hard limit rather than leave the object unwatched */
             reg_group *c = find_group(GROUP_HARD, true);
             if (!c) c = find_group(GROUP_HARD, false);   /* every relay full: watched once a thread starts */
@@ -193,6 +198,7 @@ void reg_add(tt_object *o, tt_shobj *s)
         __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);
     }
     syscall(SYS_futex, &g->ctl, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);   /* after the lock: the relay takes it first (a group is never freed) */
+    return true;
 }
 void reg_remove(tt_shobj *s)
 {
@@ -233,9 +239,19 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller hol
 {
     tt_object *o = tt_object_new((int)p->type);
     if (!o) return NULL;   /* out of memory: fd and p stay the caller's */
-    o->sh = new tt_shobj{ p, fd, path ? strdup(path) : NULL, file_id(fd) };
+    char *pdup = path ? strdup(path) : NULL;
+    if (path && !pdup) { tt_object_release(o); return NULL; }
+    tt_shobj *sh = new (std::nothrow) tt_shobj{ p, fd, pdup, file_id(fd) };
+    if (!sh) { free(pdup); tt_object_release(o); return NULL; }
     __atomic_add_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
-    reg_add(o, o->sh);
+    if (!reg_add(o, sh)) {
+        __atomic_sub_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
+        free(pdup);
+        delete sh;
+        tt_object_release(o);
+        return NULL;
+    }
+    o->sh = sh;
     if (o->type == TT_OBJ_TIMER) {
         o->u.timer.is_ir_timer = p->tm_is_ir_timer != 0;
         o->u.timer.period_ns = p->tm_period_ns;
@@ -626,8 +642,14 @@ bool tt_shobj_promote(tt_object *o)
     tt_shobj *sh = new (std::nothrow) tt_shobj{ p, fd, NULL, file_id(fd) };
     if (!sh) { munmap(p, PAGE_SIZE_); close(fd); return false; }
     __atomic_add_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
+    if (!reg_add(o, sh)) {
+        __atomic_sub_fetch(&p->tm_pad, 1u, __ATOMIC_SEQ_CST);
+        delete sh;
+        munmap(p, PAGE_SIZE_);
+        close(fd);
+        return false;
+    }
     __atomic_store_n(&o->sh, sh, __ATOMIC_RELEASE);
-    reg_add(o, sh);
     if (o->type == TT_OBJ_MUTEX || o->type == TT_OBJ_EVENT) { extern void tt_waiters_shared(tt_object *o); tt_waiters_shared(o); }   /* sync.cpp */
     return true;
 }
@@ -1209,7 +1231,8 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     for (uint8_t b : id) { char x[3]; snprintf(x, sizeof x, "%02x", b); key += x; }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { ns_release(fd, path.empty() ? NULL : path.c_str()); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }   /* as pns_destroy */
-    pns *n = new pns{ key, a.c_str(), path, fd, NULL };
+    pns *n = new (std::nothrow) pns{ key, a.c_str(), path, fd, NULL };
+    if (!n) { tt_object_release(o); ns_release(fd, path.empty() ? NULL : path.c_str()); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     o->u.custom.data = n; o->u.custom.destroy = pns_destroy; o->u.custom.kind = PNS_KIND;
     if (have_init_sd) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     pthread_mutex_lock(&pns_lock);

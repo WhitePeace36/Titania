@@ -9,6 +9,7 @@
 
 #include "mshtml_internal.h"
 #include "util/unwind_undo.h"
+#include "util/call_refs.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
 
@@ -1046,6 +1047,12 @@ public:
 
         BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(name.c_str()), (UINT)name.size());
         if (!bnm) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        auto safe_rel = [](void *p) {
+            tt::IUnknown *u = static_cast<tt::IUnknown *>(p);
+            safe_release_com(u);
+        };
+        refs.hold(bnm, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
 
         /* Never pass fdexNameEnsure to the script engine when probing globals (window expandos handle Ensure). */
         DWORD probe_flags = grfdex & ~0x2u /* fdexNameEnsure */;
@@ -1068,13 +1075,18 @@ public:
                     sd = box->disp;
                 }
             }
-            if (!sd || !tt_probe_com_iface(sd, 7, true)) { safe_release_com(sd); continue; }
+            if (!sd) continue;
+            refs.hold(sd, safe_rel);
+            if (!tt_probe_com_iface(sd, 7, true)) { refs.undo(sd); continue; }
             IDispatchEx_s *sdx = nullptr;
             {
                 tt::AppCall app;
                 if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) < 0) sdx = nullptr;
             }
-            if (sdx && !tt_probe_com_iface(sdx, 15, true)) safe_release_com(sdx);
+            if (sdx) {
+                refs.hold(sdx, safe_rel);
+                if (!tt_probe_com_iface(sdx, 15, true)) { refs.undo(sdx); sdx = nullptr; }
+            }
 
             DISPID inner = -1;
             HRESULT hr = kDispEUnknown_s;
@@ -1099,26 +1111,33 @@ public:
                         tt_SysFreeString(mb);
                     }
                 }
-                safe_release_com(sdx);
-                safe_release_com(sd);
-                tt_SysFreeString(bnm);
-                tt::ScopedLock l(mu_);
-                for (size_t k = 0; k < disp_map_.size(); k++) {
-                    if (disp_map_[k].engine_idx == i && disp_map_[k].inner_id == inner) {
-                        *out_id = kScriptDispidBase + (DISPID)k;
-                        return S_OK;
+                if (sdx) refs.undo(sdx);
+                refs.undo(sd);
+                refs.undo(bnm);
+                DISPID mapped = -1;
+                {
+                    tt::ScopedLock l(mu_);
+                    if (closed_) return kDispEUnknown_s;
+                    for (size_t k = 0; k < disp_map_.size(); k++) {
+                        if (disp_map_[k].engine_idx == i && disp_map_[k].inner_id == inner) {
+                            mapped = kScriptDispidBase + (DISPID)k;
+                            break;
+                        }
+                    }
+                    if (mapped == -1) {
+                        mapped = kScriptDispidBase + (DISPID)disp_map_.size();
+                        if (mapped > kScriptDispidMax) return E_OUTOFMEMORY;
+                        disp_map_.push_back(MappedDisp{ i, inner, std::move(canonical) });
                     }
                 }
-                DISPID mapped = kScriptDispidBase + (DISPID)disp_map_.size();
-                if (mapped > kScriptDispidMax) return E_OUTOFMEMORY;
-                disp_map_.push_back(MappedDisp{ i, inner, std::move(canonical) });
+                if (!tt_mem_writable(out_id, sizeof(DISPID))) return E_POINTER;
                 *out_id = mapped;
                 return S_OK;
             }
-            safe_release_com(sdx);
-            safe_release_com(sd);
+            if (sdx) refs.undo(sdx);
+            refs.undo(sd);
         }
-        tt_SysFreeString(bnm);
+        refs.undo(bnm);
         return kDispEUnknown_s;
     }
 
@@ -1138,6 +1157,11 @@ public:
             inner = disp_map_[idx].inner_id;
         }
         if (!e || !e->as || !tt_probe_com_iface(e->as, 11, true)) return kDispEMember_s;
+        tt::CallRefs refs;
+        auto safe_rel = [](void *p) {
+            tt::IUnknown *u = static_cast<tt::IUnknown *>(p);
+            safe_release_com(u);
+        };
         static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
         IDispatch *sd = nullptr;
         {
@@ -1152,12 +1176,15 @@ public:
                 sd = box->disp;
             }
         }
-        if (!sd || !tt_probe_com_iface(sd, 7, true)) { safe_release_com(sd); return kDispEMember_s; }
+        if (!sd) return kDispEMember_s;
+        refs.hold(sd, safe_rel);
+        if (!tt_probe_com_iface(sd, 7, true)) return kDispEMember_s;
         IDispatchEx_s *sdx = nullptr;
         {
             tt::AppCall app;
             if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) < 0) sdx = nullptr;
         }
+        if (sdx) refs.hold(sdx, safe_rel);
         HRESULT hr = kDispEMember_s;
         if (sdx && tt_probe_com_iface(sdx, 15, true)) {
             tt::AppCall app;
@@ -1167,8 +1194,8 @@ public:
             tt::AppCall app;
             hr = sd->Invoke(inner, kNull, lcid, flags, dp, res, ei, nullptr);
         }
-        safe_release_com(sdx);
-        safe_release_com(sd);
+        if (sdx) refs.undo(sdx);
+        refs.undo(sd);
         return hr;
     }
 

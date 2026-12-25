@@ -13726,3 +13726,16 @@ src/ndr_call.cpp                     ^test_h13_w11b1_ws_ndr_1440\b
 src/usrmarshal.cpp                   ^test_h13_w11b1_ws_ndr_1440\b
 src/jsproxy.cpp                      ^test_h13_w11b1_ws_ndr_1440\b
 tests/test_h13_w11b1_ws_ndr_1440.c   ^test_h13_w11b1_ws_ndr_1440\b
+# test_h13_w11b3_sh_ole_1440: Hunt-13 Wave 11B-3 (H13V-4,7,9,14,16,18,19,20,22,27)
+src/shreg.cpp                        ^test_h13_w11b3_sh_ole_1440\b
+src/msxml_http.cpp                   ^test_h13_w11b3_sh_ole_1440\b
+src/mshtml_activex.cpp               ^test_h13_w11b3_sh_ole_1440\b
+src/mshtml_script.cpp                ^test_h13_w11b3_sh_ole_1440\b
+src/oledlg.cpp                       ^test_h13_w11b3_sh_ole_1440\b
+src/pathcch.cpp                      ^test_h13_w11b3_sh_ole_1440\b
+src/oledrag.cpp                      ^test_h13_w11b3_sh_ole_1440\b
+src/cfb.cpp                          ^test_h13_w11b3_sh_ole_1440\b
+src/mfav.cpp                         ^test_h13_w11b3_sh_ole_1440\b
+src/shfileinfo.cpp                   ^test_h13_w11b3_sh_ole_1440\b
+src/shobj.cpp                        ^test_h13_w11b3_sh_ole_1440\b
+tests/test_h13_w11b3_sh_ole_1440.c   ^test_h13_w11b3_sh_ole_1440\b

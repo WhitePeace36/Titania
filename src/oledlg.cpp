@@ -6,6 +6,8 @@
 #include "titania.h"
 #include "com.h"
 #include "util/com_alloc.h"
+#include "util/com_slots.h"
+#include "util/call_refs.h"
 #include <stdarg.h>
 #include <string.h>
 #include <string>
@@ -74,55 +76,70 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
         return FALSE;
     };
 
-    if (!lpOleObj || !tt_mem_readable(lpOleObj, sizeof(void *))) return insert_disabled(u"Object");
+    if (!lpOleObj || !tt_probe_com_slots(lpOleObj, { 12 }, true)) return insert_disabled(u"Object");
     void **ovt = *(void ***)lpOleObj;
-    if (!ovt || !tt_mem_readable(ovt, 17 * sizeof(void *))) return insert_disabled(u"Object");
 
+    tt::CallRefs refs;
     WCHAR *alloc_type = nullptr;
     std::u16string short_type;
     if (lpszShortType) {
         size_t n = 0;
         if (tt_safe_strnlen(lpszShortType, 2, 256, &n)) short_type.assign((const char16_t *)lpszShortType, n);
-    } else if (ovt[16]) {
+    } else if (tt_probe_com_slots(lpOleObj, { 16 }, false)) {
         typedef HRESULT (WINAPI *get_ut_t)(void *, DWORD, WCHAR **);
-        if (((get_ut_t)ovt[16])(lpOleObj, 2 /* USERCLASSTYPE_SHORT */, &alloc_type) == S_OK && alloc_type) {
+        HRESULT ut_hr = E_FAIL;
+        { tt::AppCall app; ut_hr = ((get_ut_t)ovt[16])(lpOleObj, 2 /* USERCLASSTYPE_SHORT */, &alloc_type); }
+        if (ut_hr == S_OK && alloc_type) {
+            refs.hold(alloc_type, [](void *p) { tt_CoTaskMemFree(p); });
             size_t n = 0;
             if (tt_safe_strnlen(alloc_type, 2, 256, &n)) short_type.assign((const char16_t *)alloc_type, n);
         }
     }
-    auto free_ut = [&]() { if (alloc_type) tt_CoTaskMemFree(alloc_type); alloc_type = nullptr; };
+    auto free_ut = [&]() { if (alloc_type) { refs.undo(alloc_type); alloc_type = nullptr; } };
 
     void *enum_v = nullptr;
     typedef HRESULT (WINAPI *enum_v_t)(void *, void **);
-    HRESULT hr = ovt[12] ? ((enum_v_t)ovt[12])(lpOleObj, &enum_v) : E_FAIL;
-    if (hr < 0 || !enum_v || !tt_mem_readable(enum_v, sizeof(void *))) {
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = ((enum_v_t)ovt[12])(lpOleObj, &enum_v); }
+    if (hr < 0 || !enum_v || !tt_probe_com_slots(enum_v, { 3 }, true)) {
+        if (enum_v && tt_probe_com_slots(enum_v, { 2 }, false)) {
+            typedef ULONG (WINAPI *rel_t)(void *);
+            tt::AppCall app;
+            ((rel_t)(*(void ***)enum_v)[2])(enum_v);
+        }
         std::u16string lbl = short_type.empty() ? std::u16string(u"Object") : (short_type + u" Object");
         free_ut();
         return insert_disabled(lbl);
     }
+    refs.hold(enum_v, [](void *p) {
+        if (tt_probe_com_slots(p, { 2 }, false)) {
+            typedef ULONG (WINAPI *rel_t)(void *);
+            tt::AppCall app;
+            ((rel_t)(*(void ***)p)[2])(p);
+        }
+    });
     void **evt = *(void ***)enum_v;
     struct OLEVERB_ { LONG lVerb; WCHAR *lpszVerbName; DWORD fuFlags; DWORD grfAttribs; };
     struct VerbEntry { LONG id; std::u16string name; DWORD flags; };
     std::vector<VerbEntry> verbs;
-    if (evt && tt_mem_readable(evt, 4 * sizeof(void *))) {
-        if (evt[3]) {
-            typedef HRESULT (WINAPI *next_t)(void *, ULONG, OLEVERB_ *, ULONG *);
-            auto pNext = (next_t)evt[3];
-            for (int guard = 0; guard < 256; guard++) {
-                OLEVERB_ v{};
-                HRESULT nhr = pNext(enum_v, 1, &v, nullptr);
-                if (nhr != S_OK) break;
-                if (v.lVerb >= 0 && (v.grfAttribs & 2u /* OLEVERBATTRIB_ONCONTAINERMENU */) && v.lpszVerbName) {
-                    size_t n = 0;
-                    if (tt_safe_strnlen(v.lpszVerbName, 2, 256, &n) && n > 0) {
-                        verbs.push_back({ v.lVerb, std::u16string((const char16_t *)v.lpszVerbName, n), v.fuFlags });
-                    }
+    {
+        typedef HRESULT (WINAPI *next_t)(void *, ULONG, OLEVERB_ *, ULONG *);
+        auto pNext = (next_t)evt[3];
+        for (int guard = 0; guard < 256; guard++) {
+            OLEVERB_ v{};
+            HRESULT nhr = S_FALSE;
+            { tt::AppCall app; nhr = pNext(enum_v, 1, &v, nullptr); }
+            if (nhr != S_OK) break;
+            if (v.lVerb >= 0 && (v.grfAttribs & 2u /* OLEVERBATTRIB_ONCONTAINERMENU */) && v.lpszVerbName) {
+                size_t n = 0;
+                if (tt_safe_strnlen(v.lpszVerbName, 2, 256, &n) && n > 0) {
+                    verbs.push_back({ v.lVerb, std::u16string((const char16_t *)v.lpszVerbName, n), v.fuFlags });
                 }
-                if (v.lpszVerbName) tt_CoTaskMemFree(v.lpszVerbName);
             }
+            if (v.lpszVerbName) tt_CoTaskMemFree(v.lpszVerbName);
         }
-        if (evt[2]) { typedef ULONG (WINAPI *rel_t)(void *); ((rel_t)evt[2])(enum_v); }
     }
+    refs.undo(enum_v);
 
     if (verbs.empty() && !bAddConvert) {
         std::u16string lbl = short_type.empty() ? std::u16string(u"Object") : (short_type + u" Object");

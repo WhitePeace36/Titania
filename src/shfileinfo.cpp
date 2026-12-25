@@ -325,18 +325,22 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
         std::basic_string<WCHAR> p;
         it.system = !loc.fs_path(p);
         it.path = (const char16_t *)p.c_str();
-    } else if (!*path) {
-        empty_str = true;
-        if (flags & SHGFI_USEFILEATTRIBUTES) {
-            it.drive = true;
-            it.path = u"C:\\";
-        } else {
-            it.system = true;
-            it.name = u"Desktop";
-        }
-        tt_set_last_error(0);
     } else {
-        it.path = (const char16_t *)path;
+        size_t plen = 0;
+        if (!tt_safe_wcsnlen(path, 32768, &plen)) return 0;
+        if (plen == 0) {
+            empty_str = true;
+            if (flags & SHGFI_USEFILEATTRIBUTES) {
+                it.drive = true;
+                it.path = u"C:\\";
+            } else {
+                it.system = true;
+                it.name = u"Desktop";
+            }
+            tt_set_last_error(0);
+        } else {
+            it.path.assign((const char16_t *)path, plen);
+        }
     }
     size_t slash = it.path.find_last_of(u"\\/");
     if (!empty_str) {
@@ -445,7 +449,13 @@ static WINAPI HANDLE tt_ExtractIconW(HINSTANCE inst, const WCHAR *file, UINT ind
 static WINAPI HANDLE tt_ExtractIconA(HINSTANCE inst, const char *file, UINT index)
 {
     if (!file) return nullptr;
-    WCHAR *w = tt_acp2w(file, -1); HANDLE r = tt_ExtractIconW(inst, w, index); free(w); return r;
+    size_t flen = 0;
+    if (!tt_safe_strnlen(file, 1, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    WCHAR *w = tt_acp2w(file, (int)flen);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    HANDLE r = tt_ExtractIconW(inst, w, index);
+    free(w);
+    return r;
 }
 static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large, HANDLE *small, UINT n)
 {
@@ -494,7 +504,13 @@ static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large
 static WINAPI UINT tt_ExtractIconExA(const char *file, int index, HANDLE *large, HANDLE *small, UINT n)
 {
     if (!file) return 0;
-    WCHAR *w = tt_acp2w(file, -1); UINT r = tt_ExtractIconExW(w, index, large, small, n); free(w); return r;
+    size_t flen = 0;
+    if (!tt_safe_strnlen(file, 1, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
+    WCHAR *w = tt_acp2w(file, (int)flen);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFFu; }
+    UINT r = tt_ExtractIconExW(w, index, large, small, n);
+    free(w);
+    return r;
 }
 
 static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int cy, HANDLE *icons, UINT *ids, UINT count, UINT flags)
