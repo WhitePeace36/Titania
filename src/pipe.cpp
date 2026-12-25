@@ -107,17 +107,20 @@ struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen
                  uint32_t c_sqos /* the client's SECURITY_QUALITY_OF_SERVICE: level | SQOS_STATIC | SQOS_EFFECTIVE_ONLY */,
                  listen_seq /* when it began to listen (the page's seq): a client takes the longest-listening instance */;
                  uint32_t pw_pid, pw_total, pw_off, pw_flags /* cross-process pending write sidecar: bit 0 msg, bit 1 active, bit 2 from_client, bit 3 somebody waits for its end (side_ms) */;
-                 uint32_t s_rd_pend, c_rd_pend /* atomic SEQ_CST: pending readers per end for xpw Dekker guard */;
-                 dir_stream ds[2]; /* 0 = server->client, 1 = client->server (PIB-3 in-socket serialization & void ranges) */ };
+                 uint32_t s_rd_pend, c_rd_pend /* atomic SEQ_CST: pending readers per end for xpw Dekker guard */; };
 struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; char name[256]; ns_slot slots[NSLOTS]; };
-struct ns_page_ext { ns_page base; uint32_t qw_bytes[NSLOTS][2]; /* atomic: cross-process quota-waiting write bytes (0=s->c, 1=c->s) */ };
-static_assert(sizeof(dir_stream) == 296 && sizeof(ns_slot) == 704 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
-              offsetof(ns_slot, s_wr) == 48 && offsetof(ns_slot, ds) == 112 &&
+struct ns_page_ext {
+    ns_page base;
+    uint32_t qw_bytes[NSLOTS][2]; /* atomic: cross-process quota-waiting write bytes (0=s->c, 1=c->s) */
+    dir_stream ds[NSLOTS][2];     /* 0 = server->client, 1 = client->server (PIB-3 in-socket serialization & void ranges) */
+};
+static_assert(sizeof(dir_stream) == 296 && sizeof(ns_slot) == 112 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
+              offsetof(ns_slot, s_wr) == 48 && offsetof(ns_slot, c_sqos) == 80 && offsetof(ns_slot, pw_pid) == 88 &&
               offsetof(ns_page, next_gen) == 24 && offsetof(ns_page, name) == 32 &&
-              offsetof(ns_page, slots) == 288 && sizeof(ns_page) == 288 + NSLOTS * 704 &&
-              sizeof(ns_page_ext) == sizeof(ns_page) + NSLOTS * 8 &&
-              sizeof(ns_page_ext) <= ((sizeof(ns_page) + 4095) & ~(size_t)4095), "one layout for 32- and 64-bit processes");
-constexpr uint32_t NS_MAGIC = 0x54504E39;   /* "TPN9" */
+              offsetof(ns_page, slots) == 288 && sizeof(ns_page) == 288 + NSLOTS * 112 &&
+              sizeof(ns_page_ext) == sizeof(ns_page) + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream),
+              "one layout for 32- and 64-bit processes");
+constexpr uint32_t NS_MAGIC = 0x54504E37;   /* "TPN7" (compatible base prefix; ext tail holds qw_bytes + ds) */
 constexpr uint32_t SQOS_STATIC = 0x100;   /* c_sqos: static context tracking, captured at open */
 constexpr uint32_t SQOS_EFFECTIVE_ONLY = 0x200;   /* c_sqos: strip disabled privileges */
 /* c_sqos: two bits each, the server's end and (<< 1) the client's (end_bit). A new client clears all but SHARED_END of the server */
@@ -473,8 +476,17 @@ static void spill_unlink_all(const ns *n, int slot, uint64_t gen)
 static void write_tok_sidecar(const ns *n, int slot, uint64_t gen, void *tok)
 {
     std::vector<uint8_t> blob = tt_sec_pipe_token_blob(tok);
-    if (!blob.empty())
-        tt_write_file_atomic(tok_sidecar_path(n, slot, gen).c_str(), blob.data(), blob.size(), 0600, false);
+    if (blob.empty()) return;
+    std::string dst = tok_sidecar_path(n, slot, gen);
+    static uint64_t tok_tmp_seq = 0;
+    std::string tmp = dst + ".tmp." + std::to_string((unsigned long)tt_self_pid()) + "." +
+                      std::to_string((unsigned long long)__atomic_add_fetch(&tok_tmp_seq, 1u, __ATOMIC_RELAXED));
+    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    /* Back small tmpfs sidecars with 4 KB pages instead of 2 MB huge pages (CRS-1). */
+    bool ok = tt_fd_fill(fd, blob.size()) && tt_write_all_fd(fd, blob.data(), blob.size()) && !rename(tmp.c_str(), dst.c_str());
+    close(fd);
+    if (!ok) unlink(tmp.c_str());
 }
 static void publish_client_token(ns *n, int slot, uint64_t gen, uint32_t sqos, bool cross_proc,
                                  uint64_t *cached_serial = nullptr, uint64_t *cached_gen = nullptr, bool guard_held = false)
@@ -811,6 +823,11 @@ static inline uint32_t *slot_qw_bytes(ns *n, int slot, int dir)
     return n && slot >= 0 ? &((ns_page_ext *)n->pg)->qw_bytes[slot][dir] : nullptr;
 }
 static inline uint32_t *slot_qw_bytes(tt_pipe *p, int dir) { return slot_qw_bytes(p->n, p->slot, dir); }
+static inline dir_stream *slot_ds(ns *n, int slot, int dir)
+{
+    return n && slot >= 0 ? &((ns_page_ext *)n->pg)->ds[slot][dir] : nullptr;
+}
+static inline dir_stream *slot_ds(tt_pipe *p, int dir) { return slot_ds(p->n, p->slot, dir); }
 uint32_t slot_state(tt_pipe *p) { ns_slot *s = slot_of(p); return s ? __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) : (uint32_t)S_CONNECTED; }
 /* the client end whose connection DisconnectNamedPipe ended */
 bool client_dropped(tt_pipe *p)
@@ -1035,8 +1052,8 @@ static inline void ds_wr_unlock(dir_stream *ds)
  * overlapping/adjacent intervals; never overwrites valid data) and expand SO_SNDBUF headroom. */
 static void ds_add_void(tt_pipe *p, ns_slot *sl, int dir, int fd, uint64_t from, uint64_t to)
 {
-    if (!sl || to <= from) return;
-    dir_stream *ds = &sl->ds[dir];
+    dir_stream *ds = p ? slot_ds(p, dir) : nullptr;
+    if (!sl || !ds || to <= from) return;
     const bool from_server = (dir == 0);
     for (int wait_round = 0; ; wait_round++) {
         uint64_t rd = __atomic_load_n(from_server ? &sl->c_rd : &sl->s_rd, __ATOMIC_SEQ_CST);
@@ -1088,13 +1105,14 @@ static void ds_add_void(tt_pipe *p, ns_slot *sl, int dir, int fd, uint64_t from,
     if (p && p->n && (__atomic_load_n(&sl->c_sqos, __ATOMIC_SEQ_CST) & end_bit(FLUSH_OF, from_server)))
         fchmod(p->n->fd, 0600);
 }
-static uint64_t ds_void_after(ns_slot *sl, int dir, uint64_t rd)
+static uint64_t ds_void_after(tt_pipe *p, ns_slot *sl, int dir, uint64_t rd)
 {
-    if (!sl) return 0;
+    if (!sl || !p) return 0;
     const bool from_server = (dir == 0);
     if (__builtin_expect(!(__atomic_load_n(&sl->c_sqos, __ATOMIC_ACQUIRE) & end_bit(STREAM_VOID, from_server)), 1))
         return 0;
-    dir_stream *ds = &sl->ds[dir];
+    dir_stream *ds = slot_ds(p, dir);
+    if (!ds) return 0;
     ds_vlock(ds);
     uint64_t sum = 0;
     uint32_t n = ds->void_n <= STREAM_VOIDS_MAX ? ds->void_n : STREAM_VOIDS_MAX;
@@ -1107,13 +1125,14 @@ static uint64_t ds_void_after(ns_slot *sl, int dir, uint64_t rd)
     ds_vunlock(ds);
     return sum;
 }
-static uint64_t ds_active_pending(ns_slot *sl, int dir)
+static uint64_t ds_active_pending(tt_pipe *p, ns_slot *sl, int dir)
 {
-    if (!sl) return 0;
+    if (!sl || !p) return 0;
     const bool from_server = (dir == 0);
     if (__builtin_expect(!(__atomic_load_n(&sl->c_sqos, __ATOMIC_ACQUIRE) & end_bit(STREAM_ACTIVE, from_server)), 1))
         return 0;
-    dir_stream *ds = &sl->ds[dir];
+    dir_stream *ds = slot_ds(p, dir);
+    if (!ds) return 0;
     uint32_t wpid = __atomic_load_n(&ds->wr_pid, __ATOMIC_ACQUIRE);
     if (!wpid || (wpid & WR_LOCK_CONT)) return 0;
     uint64_t base = __atomic_load_n(&ds->wr_base, __ATOMIC_ACQUIRE);
@@ -1132,7 +1151,8 @@ static void stream_drain_voids_locked(tt_pipe *p, int fd, ns_slot *sl, DWORD *ca
     const uint32_t watch = end_bit(STREAM_VOID, from_server) | end_bit(STREAM_ACTIVE, from_server);
     uint32_t sq = __atomic_load_n(&sl->c_sqos, __ATOMIC_SEQ_CST);
     if (__builtin_expect(!(sq & watch), 1)) return;
-    dir_stream *ds = &sl->ds[dir];
+    dir_stream *ds = slot_ds(p, dir);
+    if (!ds) return;
     if (sq & end_bit(STREAM_ACTIVE, from_server)) {
         uint32_t wpid = __atomic_load_n(&ds->wr_pid, __ATOMIC_ACQUIRE);
         if (wpid && !(wpid & WR_LOCK_CONT) && (other_closed(p, fd) || tid_is_dead((pid_t)wpid))) {
@@ -1188,7 +1208,7 @@ uint64_t quota_room(tt_pipe *p)
     if (!q) return UINT64_MAX;
     const uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_SEQ_CST);
     const uint64_t rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_SEQ_CST);
-    const uint64_t vd = p->message ? 0 : ds_void_after(sl, p->server ? 0 : 1, rd);
+    const uint64_t vd = p->message ? 0 : ds_void_after(p, sl, p->server ? 0 : 1, rd);
     const uint64_t used = wr > rd + vd ? wr - rd - vd : 0;
     return used < q ? (uint64_t)(q - used) : 0;
 }
@@ -1200,7 +1220,7 @@ bool quota_needs_wait(tt_pipe *p, size_t rem)
     if (!q || !rem) return false;
     const uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_SEQ_CST);
     const uint64_t rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_SEQ_CST);
-    const uint64_t vd = p->message ? 0 : ds_void_after(sl, p->server ? 0 : 1, rd);
+    const uint64_t vd = p->message ? 0 : ds_void_after(p, sl, p->server ? 0 : 1, rd);
     const uint64_t used = wr > rd + vd ? wr - rd - vd : 0;
     if (p->message) return rem <= q ? (used + rem > q) : (used > 0);
     return used >= q;
@@ -1211,7 +1231,7 @@ bool quota_fits(tt_pipe *p, size_t n)
     ns_slot *sl = slot_of(p);
     if (!sl || (!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen)) return false;
     const uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE), rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_ACQUIRE);
-    const uint64_t vd = p->message ? 0 : ds_void_after(sl, p->server ? 0 : 1, rd);
+    const uint64_t vd = p->message ? 0 : ds_void_after(p, sl, p->server ? 0 : 1, rd);
     const uint64_t used = wr > rd + vd ? wr - rd - vd : 0;
     uint32_t q = p->server ? sl->out_size : sl->in_size;
     if (!q && vd) q = 65536u;
@@ -1250,13 +1270,18 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
     if (sfd < 0) { int e = errno; unguard(p->n); errno = e; return -1; }
     struct stat st = {};
     spill_hdr h = { sizeof(spill_hdr), sizeof(spill_hdr) };
+    bool fresh = true;
     if (fstat(sfd, &st) == 0 && (size_t)st.st_size >= sizeof(spill_hdr)) {
+        fresh = false;
         if (!tt_pread_all(sfd, &h, sizeof h, 0) || h.head < sizeof(spill_hdr) || h.tail < h.head)
             h = { sizeof(spill_hdr), sizeof(spill_hdr) };
     }
-    bool ok = true;
     uint64_t pos = h.tail;
-    if (msg) {
+    uint64_t end_pos = pos + (msg ? sizeof(uint32_t) : 0) + n;
+    /* Back small tmpfs spill files with 4 KB pages instead of 2 MB huge pages (CRS-1). */
+    bool ok = end_pos <= (uint64_t)SIZE_MAX &&
+              (end_pos <= (uint64_t)st.st_size || tt_fd_fill(sfd, (size_t)end_pos));
+    if (ok && msg) {
         uint32_t mlen = (uint32_t)n;
         ok = tt_pwrite_all(sfd, &mlen, sizeof mlen, pos);
         pos += sizeof mlen;
@@ -1271,6 +1296,7 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
     }
     int we = errno;
     close(sfd);
+    if (!ok && fresh) unlink(path.c_str());
     if (ok) __atomic_or_fetch(&sl->c_sqos, sp_bit, __ATOMIC_SEQ_CST);
     unguard(p->n);
     if (!ok) { errno = we ? we : EIO; return -1; }
@@ -1864,7 +1890,7 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         woke = true;
     const uint64_t wr = __atomic_load_n(p->server ? &sl->c_wr : &sl->s_wr, __ATOMIC_SEQ_CST);
     const uint64_t rd = __atomic_load_n(p->server ? &sl->s_rd : &sl->c_rd, __ATOMIC_SEQ_CST);
-    const uint64_t vd = p->message ? 0 : ds_void_after(sl, p->server ? 1 : 0, rd);
+    const uint64_t vd = p->message ? 0 : ds_void_after(p, sl, p->server ? 1 : 0, rd);
     if (rd + vd >= wr && (__atomic_fetch_and(&sl->c_sqos, ~flag, __ATOMIC_SEQ_CST) & flag)) woke = true;
     if (woke) fchmod(p->n->fd, 0600);
 }
@@ -2196,7 +2222,7 @@ static DWORD nowait_room(tt_pipe *p, int fd)
     if (!quota || writes_on(p) || (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLERR | POLLNVAL)))) return UINT32_MAX;
     uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE);
     uint64_t rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_ACQUIRE);
-    uint64_t vd = p->message ? 0 : ds_void_after(sl, p->server ? 0 : 1, rd);
+    uint64_t vd = p->message ? 0 : ds_void_after(p, sl, p->server ? 0 : 1, rd);
     uint64_t used = wr > rd + vd ? wr - rd - vd : 0;
     return used >= quota ? 0 : (DWORD)(quota - used);
 }
@@ -2251,7 +2277,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     uint64_t ds_base = 0;
     auto ds_abort = [&]() {
         if (ds_locked) {
-            dir_stream *ds = &ds_sl->ds[ds_dir];
+            dir_stream *ds = slot_ds(p, ds_dir);
             if (ds_active || (block && !ds_completed && *done > 0)) {
                 uint64_t sent_to = ds_base + *done;
                 if (block && !ds_completed && *done > 0) {
@@ -2429,7 +2455,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
      * keeping nosuspend across uncontended non-blocking sends until PipeHold is armed on EAGAIN. */
     if (ns_slot *sl = slot_of(p); sl && (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)) {
         ds_sl = sl;
-        dir_stream *ds = &sl->ds[ds_dir];
+        dir_stream *ds = slot_ds(p, ds_dir);
         const uint32_t my_tid = pipe_self_tid();
         if (!hold) { tt_nosuspend_enter(); ds_ns_held = true; }
         if (__builtin_expect(!ds_wr_try_lock(ds, my_tid), 0)) {
@@ -2489,7 +2515,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     }
     auto ds_mark_active = [&]() {
         if (!ds_locked || ds_active) return;
-        dir_stream *ds = &ds_sl->ds[ds_dir];
+        dir_stream *ds = slot_ds(p, ds_dir);
         __atomic_store_n(&ds->wr_base, ds_base, __ATOMIC_RELAXED);
         __atomic_store_n(&ds->wr_sent, ds_base + *done, __ATOMIC_RELAXED);
         __atomic_store_n(&ds->wr_total, (uint64_t)n, __ATOMIC_RELAXED);
@@ -2546,14 +2572,14 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
             ds_completed = true;
             if (ds_active) {
                 __atomic_and_fetch(&ds_sl->c_sqos, ~end_bit(STREAM_ACTIVE, p->server), __ATOMIC_SEQ_CST);
-                __atomic_store_n(&ds_sl->ds[ds_dir].wr_pid, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&slot_ds(p, ds_dir)->wr_pid, 0u, __ATOMIC_RELEASE);
                 ds_active = false;
             }
             return 0;
         }
         if (block) {
             if (!ds_active) ds_mark_active();
-            else __atomic_store_n(&ds_sl->ds[ds_dir].wr_sent, ds_base + *done, __ATOMIC_RELEASE);
+            else __atomic_store_n(&slot_ds(p, ds_dir)->wr_sent, ds_base + *done, __ATOMIC_RELEASE);
         }
     }
 }
@@ -5050,7 +5076,8 @@ static inline bool pipe_dbg_budget(DWORD err = 0)
     errno = se;
     return ok;
 }
-static constexpr off_t PIPE_SD_OFF_ = (sizeof(ns_page) + 4095) & ~(size_t)4095;   /* behind the namespace's page */
+static constexpr off_t PIPE_SD_OFF_ = (sizeof(ns_page_ext) + 4095) & ~(size_t)4095;   /* behind the namespace's pages */
+static_assert(sizeof(ns_page_ext) <= PIPE_SD_OFF_);
 extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
 extern DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out);
 /* The pipes of ended processes that nobody made again, once in a process that makes pipes itself (bug: a namespace file and a socket
@@ -5646,7 +5673,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         __atomic_store_n(&sl->c_rd_pend, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(slot_qw_bytes(n, slot, 0), 0u, __ATOMIC_RELEASE);
         __atomic_store_n(slot_qw_bytes(n, slot, 1), 0u, __ATOMIC_RELEASE);
-        memset(sl->ds, 0, sizeof sl->ds);
+        memset(slot_ds(n, slot, 0), 0, 2 * sizeof(dir_stream));
         /* PCP-6: publish client token sidecar before S_CONNECTED/connect() so an immediate
          * static-SQOS ImpersonateNamedPipeClient after accept4() always finds it. */
         const bool tok_xproc = given != 0 || __atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) != (uint32_t)tt_self_pid();
@@ -5920,7 +5947,7 @@ BOOL tt_pipe_flush(tt_object *o)
         if (!sl) return false;
         uint64_t wr = __atomic_load_n(p->server ? &sl->s_wr : &sl->c_wr, __ATOMIC_ACQUIRE);
         uint64_t rd = __atomic_load_n(p->server ? &sl->c_rd : &sl->s_rd, __ATOMIC_ACQUIRE);
-        uint64_t vd = p->message ? 0 : ds_void_after(sl, p->server ? 0 : 1, rd);
+        uint64_t vd = p->message ? 0 : ds_void_after(p, sl, p->server ? 0 : 1, rd);
         return rd + vd >= wr;
     };
     tt_sio_on on(o);
@@ -6292,9 +6319,9 @@ static BOOL peek_pipe(tt_object *o, tt_pipe *p, void *buf, DWORD n, DWORD *read,
         if (!p->message && sl) {
             int rd_dir = p->server ? 1 : 0;
             uint64_t rd = __atomic_load_n(p->server ? &sl->s_rd : &sl->c_rd, __ATOMIC_SEQ_CST);
-            uint64_t vd = ds_void_after(sl, rd_dir, rd);
+            uint64_t vd = ds_void_after(p, sl, rd_dir, rd);
             adj_total = adj_total > vd ? adj_total - vd : 0;
-            adj_total += ds_active_pending(sl, rd_dir);
+            adj_total += ds_active_pending(p, sl, rd_dir);
         }
         total = adj_total > UINT32_MAX ? UINT32_MAX : (DWORD)adj_total;
         if (!total) {
@@ -7362,14 +7389,14 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
         if (!p->message && s) {
             int rd_dir = p->server ? 1 : 0;
             uint64_t rd = __atomic_load_n(p->server ? &s->s_rd : &s->c_rd, __ATOMIC_SEQ_CST);
-            uint64_t vd = ds_void_after(s, rd_dir, rd);
+            uint64_t vd = ds_void_after(p, s, rd_dir, rd);
             if ((p->server || __atomic_load_n(&s->gen, __ATOMIC_ACQUIRE) == p->gen) &&
                 (__atomic_load_n(&s->c_sqos, __ATOMIC_ACQUIRE) & end_bit(SPILL_DATA, !p->server))) {
                 uint64_t wr = __atomic_load_n(p->server ? &s->c_wr : &s->s_wr, __ATOMIC_ACQUIRE);
                 if (wr > rd && wr - rd > stream_av) stream_av = wr - rd;
             }
             stream_av = stream_av > vd ? stream_av - vd : 0;
-            stream_av += ds_active_pending(s, rd_dir);
+            stream_av += ds_active_pending(p, s, rd_dir);
         }
         b[5] = (p->message ? msg_avail : (ULONG)stream_av) + (ULONG)pw_av;     /* ReadDataAvailable */
         b[6] = s ? s->out_size : 4096;                                /* OutboundQuota */
