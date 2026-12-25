@@ -800,14 +800,7 @@ uint16_t rd16(Bytes f, size_t o) { return o + 2 <= f.size() ? (uint16_t)(f[o] | 
 } // namespace
 
 namespace cr {
-std::string guid_to_braced_upper(const GUID_ &g)
-{
-    char b[48];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-             (unsigned)g.a, (unsigned)g.b, (unsigned)g.c,
-             g.d[0], g.d[1], g.d[2], g.d[3], g.d[4], g.d[5], g.d[6], g.d[7]);
-    return b;
-}
+std::string guid_to_braced_upper(const GUID_ &g) { return tt_guid_format_a(g, true, true); }
 bool is_pe_file(Bytes f)
 {
     if (f.size() < 0x40 || f[0] != 'M' || f[1] != 'Z') return false;
@@ -2456,9 +2449,7 @@ static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
         }
         char g[40] = "NULL";
         if (action && tt_mem_readable(action, sizeof *action))
-            snprintf(g, sizeof g, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                     (unsigned)action->a, action->b, action->c, action->d[0], action->d[1],
-                     action->d[2], action->d[3], action->d[4], action->d[5], action->d[6], action->d[7]);
+            tt_guid_format_a(*action, g, sizeof g, false, false);
         tt_log("WinVerifyTrust(%s, action %s, state action %u, prov flags %#x) from %p -> %#x\n", subj.c_str(), g,
                (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) ? (unsigned)d->dwStateAction : 0u,
                (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) ? (unsigned)d->dwProvFlags : 0u,

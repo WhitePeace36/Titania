@@ -23,6 +23,7 @@
 #include "util/drm_ioctl.h"
 #include "util/fnv1a.h"
 #include "util/gpu_name.h"
+#include "util/guid.h"
 #include "util/poll_eintr.h"
 #include <vulkan/vulkan.h>
 #include <dirent.h>
@@ -720,8 +721,7 @@ static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID
         return outer->QueryInterface(g, out);   /* VKD3D-Proton's device */
     }
     if (g == IID_IAmdExtD3DFactory) { *out = static_cast<amd_ifaces::IAmdExtD3DFactory *>(&amd_factory); return S_OK; }
-    TT_FIXME("AmdExtD3DCreateInterface: unknown interface %08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
-             g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    TT_FIXME("AmdExtD3DCreateInterface: unknown interface %s\n", tt_guid_format_a(g, false, false).c_str());
     return E_NOINTERFACE;
 }
 /* the module the driver compiles shaders with; there is none: the program's own, as Proton answers */

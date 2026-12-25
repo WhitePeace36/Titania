@@ -15,6 +15,7 @@
  */
 #include "crypt_int.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
@@ -261,16 +262,8 @@ bool read_win_file_nofollow(const WCHAR *win_path, std::vector<uint8_t> &out, si
     std::string u8 = w2u(wcopy.data());
     char *unix_path = tt_win_to_unix(u8.c_str());
     if (!unix_path) return false;
-    int fd = -1;
-    do {
-        fd = open(unix_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    } while (fd < 0 && errno == EINTR);
+    bool ok = tt_read_regular_file(unix_path, out, max_bytes, true);
     free(unix_path);
-    if (fd < 0) return false;
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
-    bool ok = read_all_fd(fd, out, max_bytes);
-    close(fd);
     return ok;
 }
 

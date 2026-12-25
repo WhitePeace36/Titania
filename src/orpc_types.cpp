@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "orpc.h"
 #include "util/com_alloc.h"
+#include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include <pthread.h>
 #include <string>
@@ -1291,10 +1292,7 @@ bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes)
     n = bytes;
     return !rgv(hkcr, k, value, 0x2u | (TT_64 ? 0x00020000u /* RRF_SUBKEY_WOW6432KEY */ : 0x00010000u /* RRF_SUBKEY_WOW6464KEY */), nullptr, out, &n) && out[0];
 }
-void guid_str(const GUID &g, char *b)
-{
-    snprintf(b, 40, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
-}
+void guid_str(const GUID &g, char *b) { tt_guid_format_a(g, b, 40, true, true); }
 bool parse_guid(const WCHAR *s, GUID *g) { return !fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString")(s, g); }
 
 Iface *from_typelib(const GUID &iid)
@@ -1372,13 +1370,11 @@ const Iface *orpc::lookup(const GUID &iid)
     if (f && !f->ps && !TT_64)   /* i386: every slot's proxy must know what to pop (review 103 F2) */
         for (uint32_t i = 3; i < f->nmethods; i++) if (!f->m[i].stack) {
             f->proxyable = false;
-            TT_TRACE("orpc: {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} method %u: argument size unknown, no proxy\n",
-                     iid.d1, iid.d2, iid.d3, iid.d4[0], iid.d4[1], iid.d4[2], iid.d4[3], iid.d4[4], iid.d4[5], iid.d4[6], iid.d4[7], i);
+            TT_TRACE("orpc: %s method %u: argument size unknown, no proxy\n", tt_guid_format_a(iid, false, true).c_str(), i);
             break;
         }
     if (!f) {
-        TT_TRACE("orpc: no marshaller for {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\n",
-                 iid.d1, iid.d2, iid.d3, iid.d4[0], iid.d4[1], iid.d4[2], iid.d4[3], iid.d4[4], iid.d4[5], iid.d4[6], iid.d4[7]);
+        TT_TRACE("orpc: no marshaller for %s\n", tt_guid_format_a(iid, false, true).c_str());
         return nullptr;
     }
     tt::ScopedLock l(cache_lock);

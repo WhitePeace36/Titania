@@ -12400,3 +12400,14 @@ src/d3drm.cpp                        ^test_h8_w3d_opc_y2038_com_1440\b
 src/p4_satellites.cpp                ^test_h8_w3d_opc_y2038_com_1440\b
 src/mshtml_doc.cpp                   ^test_h8_w3d_opc_y2038_com_1440\b
 tests/test_h8_w3d_opc_y2038_com_1440.c ^test_h8_w3d_opc_y2038_com_1440\b
+
+# test_h8_w5c_tz_tp_guid_1440: Hunt-8 Wave 5C (H8HP-6, H8LP-10, H8U-11)
+src/kernel32.cpp                     ^test_h8_w5c_tz_tp_guid_1440\b
+src/threadpool.cpp                   ^test_h8_w5c_tz_tp_guid_1440\b
+src/amd_gpu.cpp                      ^test_h8_w5c_tz_tp_guid_1440\b
+src/crypt_msg.cpp                    ^test_h8_w5c_tz_tp_guid_1440\b
+src/d2d1_effect.cpp                  ^test_h8_w5c_tz_tp_guid_1440\b
+src/misc.cpp                         ^test_h8_w5c_tz_tp_guid_1440\b
+src/orpc_types.cpp                   ^test_h8_w5c_tz_tp_guid_1440\b
+src/mssign32.cpp                     ^test_h8_w5c_tz_tp_guid_1440\b
+tests/test_h8_w5c_tz_tp_guid_1440.c  ^test_h8_w5c_tz_tp_guid_1440\b

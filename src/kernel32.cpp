@@ -31,6 +31,8 @@
 #include "util/leaf.h"
 #include "util/mem_block.h"
 #include "util/page_scan.h"
+#include <poll.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 /* ------------------------------------------------------------------ last error */
 
@@ -614,21 +616,59 @@ void tt_tz_invalidate_cache(void)
     __atomic_store_n(&g_local_tz_cache, 0, __ATOMIC_SEQ_CST);
 }
 /* The PC's zone, asked for once a second (kuser.cpp) and before a year's rules are worked out: another /etc/localtime? With TZ
- * set Linux does not look at that file. */
-void tt_host_zone_look(void)
+ * set Linux does not look at that file. Uses an inotify watch on /etc and /etc/localtime so warm queries do 0 stat() syscalls. */
+static const char *host_zone_look(void)
 {
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static bool known; static dev_t dev; static ino_t ino; static time_t mtime; static long mtime_ns; static off_t size; static char env[128];
-    tt::ScopedLock l(lock);
-    const char *e = getenv("TZ"); struct stat st = {};
-    if (!e && stat("/etc/localtime", &st)) { if (known) return; st = {}; }   /* just being replaced; none at the start: one may come */
+    static pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    static bool known, inotify_tried;
+    static int ifd = -1, wd_etc = -1, wd_target = -1;
+    static dev_t dev; static ino_t ino; static time_t mtime; static long mtime_ns; static off_t size; static char env[128];
+    const char *e = getenv("TZ");
     if (!e) e = "";
-    if (known && dev == st.st_dev && ino == st.st_ino && mtime == st.st_mtim.tv_sec && mtime_ns == st.st_mtim.tv_nsec && size == st.st_size && !strncmp(env, e, sizeof env - 1)) return;
+    {
+        tt::ScopedRdLock l(lock);
+        if (known && !strncmp(env, e, sizeof env - 1)) {
+            if (e[0]) return e;
+            if (ifd >= 0 && wd_etc >= 0 && wd_target >= 0) {
+                struct pollfd pfd = { ifd, POLLIN, 0 };
+                if (poll(&pfd, 1, 0) == 0) return e;
+            }
+        }
+    }
+    tt::ScopedWrLock l(lock);
+    if (known && !strncmp(env, e, sizeof env - 1)) {
+        if (e[0]) return e;
+        if (ifd >= 0 && wd_etc >= 0 && wd_target >= 0) {
+            struct pollfd pfd = { ifd, POLLIN, 0 };
+            if (poll(&pfd, 1, 0) == 0) return e;
+        }
+    }
+    if (!e[0]) {
+        if (!inotify_tried) { inotify_tried = true; ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC); }
+        if (ifd >= 0) {
+            if (wd_etc < 0)
+                wd_etc = inotify_add_watch(ifd, "/etc", IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_ONLYDIR);
+            int nwd = inotify_add_watch(ifd, "/etc/localtime", IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVE_SELF | IN_DELETE_SELF);
+            if (wd_target >= 0 && wd_target != nwd) inotify_rm_watch(ifd, wd_target);
+            wd_target = nwd;
+            alignas(struct inotify_event) char evbuf[1024];
+            for (;;) {
+                ssize_t r = read(ifd, evbuf, sizeof evbuf);
+                if (r > 0 || (r < 0 && errno == EINTR)) continue;
+                break;
+            }
+        }
+    }
+    struct stat st = {};
+    if (!e[0] && stat("/etc/localtime", &st)) { if (known) return e; st = {}; }   /* just being replaced; none at the start: one may come */
+    if (known && dev == st.st_dev && ino == st.st_ino && mtime == st.st_mtim.tv_sec && mtime_ns == st.st_mtim.tv_nsec && size == st.st_size && !strncmp(env, e, sizeof env - 1)) return e;
     dev = st.st_dev; ino = st.st_ino; mtime = st.st_mtim.tv_sec; mtime_ns = st.st_mtim.tv_nsec; size = st.st_size; snprintf(env, sizeof env, "%s", e);
-    if (!known) { known = true; return; }            /* localtime_r reads it with its first call */
+    if (!known) { known = true; return e; }            /* localtime_r reads it with its first call */
     tzset();
     tt_tz_invalidate_cache();
+    return e;
 }
+void tt_host_zone_look(void) { host_zone_look(); }
 /* what a program of this prefix set (timezones.h) */
 static uint32_t zone_seen;   /* changes of the page that this process has taken over */
 static void zone_apply(const tt_set_zone &z)
@@ -689,17 +729,17 @@ DWORD tt_tz_id_now(void)
     TIME_ZONE_INFORMATION tz;
     return zone_in_use(&tz) ? set_zone_id(tz) : host_zone_id();
 }
-static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key, bool host_checked = false)
+static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key,
+                           const time_t *now_in = nullptr, const long *gmtoff_in = nullptr, const char *tz_env_in = nullptr)
 {
-    if (!host_checked) tt_host_zone_look();
-    time_t now = time(NULL);
-    const char *e = getenv("TZ"); char env[128]; snprintf(env, sizeof env, "%s", e ? e : "");
+    const char *e = tz_env_in ? tz_env_in : host_zone_look();
+    time_t now = now_in ? *now_in : time(NULL);
     zone_cache hit = {};
     bool found = false;
     {
         tt::ScopedRdLock l(zcache_lock);
         for (zone_cache &c : zcache)
-            if (c.at && c.year == year && now - c.at < 60 && now >= c.at && !strcmp(c.tzenv, env)) {
+            if (c.at && c.year == year && now - c.at < 60 && now >= c.at && !strncmp(c.tzenv, e, sizeof c.tzenv - 1)) {
                 hit = c;
                 found = true;
                 break;
@@ -708,11 +748,14 @@ static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key, bool
     if (found) {
         *tz = hit.tz; if (key) memcpy(key, hit.key, sizeof hit.key);
         DWORD id = hit.id;
-        if (id) id = gmtoff_at(now) == -(long)(hit.tz.Bias + hit.tz.DaylightBias) * 60 && hit.tz.DaylightBias ? 2 : 1;
+        if (id) {
+            long off = gmtoff_in ? *gmtoff_in : gmtoff_at(now);
+            id = off == -(long)(hit.tz.Bias + hit.tz.DaylightBias) * 60 && hit.tz.DaylightBias ? 2 : 1;
+        }
         return id;
     }
     const uint32_t changes = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
-    zone_cache c = {}; c.year = year; c.at = now; snprintf(c.tzenv, sizeof c.tzenv, "%s", env);
+    zone_cache c = {}; c.year = year; c.at = now; snprintf(c.tzenv, sizeof c.tzenv, "%s", e);
     c.id = zone_for_year_uncached(year, &c.tz, c.key);
     {
         tt::ScopedWrLock l(zcache_lock);
@@ -734,7 +777,7 @@ bool tt_tz_host_registry(uint8_t tzi[44], uint8_t years[][44], WCHAR key[128], W
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     TIME_ZONE_INFORMATION tz;
     for (int y = TT_TZ_FIRST; y <= TT_TZ_LAST; y++) { zone_for_year_uncached(y, &tz, nullptr); pack_tzi(tz, years[y - TT_TZ_FIRST]); }
-    zone_for_year(tm.tm_year + 1900, &tz, key);
+    zone_for_year(tm.tm_year + 1900, &tz, key, &now, &tm.tm_gmtoff);
     pack_tzi(tz, tzi);
     memcpy(std_name, tz.StandardName, sizeof tz.StandardName); memcpy(dlt_name, tz.DaylightName, sizeof tz.DaylightName);
     WCHAR win[128];
@@ -770,7 +813,7 @@ void tt_zone_set(uint32_t kind, const void *zone)
     static_assert(sizeof d == sizeof z.zone, "DYNAMIC_TIME_ZONE_INFORMATION");
     memcpy(z.zone, &d, sizeof d);
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-    zone_for_year(tm.tm_year + 1900, &host, key);
+    zone_for_year(tm.tm_year + 1900, &host, key, &now, &tm.tm_gmtoff);
     const bool own = same_zone(d.tz, host) && (kind == 1 || (!d.DynamicDaylightTimeDisabled && wcs_eq(d.TimeZoneKeyName, key)));
     z.kind = own ? 0 : kind; z.boot = tt_system_cookie();
     tt_zone_page *p = tt_reg_zone_page(); char path[PATH_MAX];
@@ -798,9 +841,9 @@ static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
     if (!tt_mem_writable(tz, sizeof *tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
     tt_zone_look();
     if (tt_get_tz_override(tz)) return tt_tz_id_now();
-    tt_host_zone_look();
+    const char *tz_env = host_zone_look();
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-    return zone_for_year(tm.tm_year + 1900, tz, nullptr, true);
+    return zone_for_year(tm.tm_year + 1900, tz, nullptr, &now, &tm.tm_gmtoff, tz_env);
 }
 static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATION *dtz)
 {
@@ -810,9 +853,9 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
     tt_zone_look();
     if (tt_get_dtz_override(dtz)) return dtz->DynamicDaylightTimeDisabled ? 0 /* TIME_ZONE_ID_UNKNOWN */ : set_zone_id(dtz->tz);
     if (tt_get_tz_override(&dtz->tz)) return set_zone_id(dtz->tz);
-    tt_host_zone_look();
+    const char *tz_env = host_zone_look();
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-    return zone_for_year(tm.tm_year + 1900, &dtz->tz, dtz->TimeZoneKeyName, true);
+    return zone_for_year(tm.tm_year + 1900, &dtz->tz, dtz->TimeZoneKeyName, &now, &tm.tm_gmtoff, tz_env);
 }
 /* the rules for one year: the host zone's (dtz NULL, or its key name) from the host's tz database; another
  * zone's from its Time Zones key (Dynamic DST, src/timezones.cpp); a key the registry lacks keeps the rules

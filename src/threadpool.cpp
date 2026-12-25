@@ -804,15 +804,21 @@ int jobs_remove(item_owner *o, HMODULE *last = nullptr, int *nlast = nullptr)
     tp_pool *p = o->pool ? o->pool : default_pool_get();
     int removed = 0;
     pthread_mutex_lock(&p->lock);
-    for (auto it = p->jobs.begin(); it != p->jobs.end();) {
-        if (it->owner == o) {
-            HMODULE held = race_of_job(o, it->arg);
+    const size_t n = p->jobs.size();
+    size_t dst = 0;
+    for (size_t i = 0; i < n; i++) {
+        job &j = p->jobs[i];
+        if (j.owner == o) {
+            HMODULE held = race_of_job(o, j.arg);
             if (held && race_give(held)) { *last = held; ++*nlast; }
-            if (o->free_arg) o->free_arg(it->arg);
-            it = p->jobs.erase(it);
+            if (o->free_arg) o->free_arg(j.arg);
             removed++;
-        } else ++it;
+        } else {
+            if (dst != i) p->jobs[dst] = j;
+            dst++;
+        }
     }
+    if (dst != n) p->jobs.resize(dst);
     pthread_mutex_unlock(&p->lock);
     return removed;
 }

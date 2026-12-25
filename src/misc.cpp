@@ -24,6 +24,7 @@
 #include "util/com_identity.h"
 #include "util/random.h"
 #include "util/guest_copy.h"
+#include "util/guid.h"
 #include "util/sa_copy.h"
 #include "util/dos_attrib.h"
 #include "util/sd_tail.h"
@@ -1280,8 +1281,7 @@ HRESULT tt_com_create(const GUID &clsid, const GUID &iid, void **out)
 {
     tt_com_class *c = com_find(clsid);
     if (!c) {
-        TT_TRACE("CoCreateInstance({%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}) -> class not registered\n",
-                 clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
+        TT_TRACE("CoCreateInstance(%s) -> class not registered\n", tt_guid_format_a(clsid, false, true).c_str());
         if (out) *out = nullptr;
         return REGDB_E_CLASSNOTREG;
     }
@@ -1556,8 +1556,8 @@ static WINAPI LONG tt_CoCreateGuid(GUID *g)
 static WINAPI int tt_StringFromGUID2(const GUID *g, LPWSTR s, int n)
 {
     if (!g || !s || n < 39) return 0;
-    char b[40]; snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g->d1, g->d2, g->d3, g->d4[0], g->d4[1], g->d4[2], g->d4[3], g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
-    tt_utf8_to_utf16(b, -1, s, n); return 39;
+    tt_guid_format_w(*g, s, (size_t)n, true, true);
+    return 39;
 }
 static int guid_hex(WCHAR c)
 {

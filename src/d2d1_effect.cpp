@@ -3,6 +3,7 @@
  * other CLSID is D2DERR_EFFECT_IS_NOT_REGISTERED.
  * Not here: effects of the application (ID2D1EffectImpl); Factory::RegisterEffectFromStream and -String fail. */
 #include "d2d1_effect.h"
+#include "util/guid.h"
 #include "util/str_conv.h"
 #include <cstdlib>
 #include <cstring>
@@ -2164,8 +2165,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
             for (const auto &it : reg->list) if (it->clsid == g) { cd = it; break; }
     }
     if (!cd) {
-        TT_FIXME("d2d1: effect %08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x is not implemented\n",
-                 (unsigned)g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+        TT_FIXME("d2d1: effect %s is not implemented\n", tt_guid_format_a(g, false, false).c_str());
         return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
     }
     tt::IUnknown *unk = nullptr;
