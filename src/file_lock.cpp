@@ -429,7 +429,9 @@ void *tt_session_page(const char *name, int *fd_out)
     void *p = MAP_FAILED;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) &&
         tt_fd_fill(fd, 4096) && !fstat(fd, &st) && st.st_size >= 4096)
-        p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        /* MAP_POPULATE pre-faults the page without FOLL_WRITE so a process's first atomic write
+         * does not trigger a tmpfs write fault (file_update_time) and fallocated pages become uptodate. */
+        p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, 0);
     if (p == MAP_FAILED) { close(fd); return nullptr; }
     if (fd_out) *fd_out = fd; else close(fd);
     return p;
