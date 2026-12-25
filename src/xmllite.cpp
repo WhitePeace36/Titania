@@ -17,6 +17,8 @@
 #include <vector>
 #include "util/str_conv.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
+#include "util/com_slots.h"
 
 /* ================================================================== COM interfaces
  * (Outside anonymous namespace per CLAUDE.md: COM interfaces called on/by guest objects.) */
@@ -451,7 +453,8 @@ class XmlReaderInputObj final : public tt::Com<XmlReaderInputObj, tt::IUnknown> 
     }
     static std::unordered_set<const void *> &live_set()
     {
-        static auto *s = new std::unordered_set<const void *>();
+        alignas(std::unordered_set<const void *>) static unsigned char buf[sizeof(std::unordered_set<const void *>)];
+        static auto *s = new (buf) std::unordered_set<const void *>();
         return *s;
     }
 
@@ -548,7 +551,8 @@ class XmlWriterOutputObj final : public tt::Com<XmlWriterOutputObj, tt::IUnknown
     }
     static std::unordered_map<const void *, XmlWriterOutputObj *> &live_map()
     {
-        static auto *m = new std::unordered_map<const void *, XmlWriterOutputObj *>();
+        alignas(std::unordered_map<const void *, XmlWriterOutputObj *>) static unsigned char buf[sizeof(std::unordered_map<const void *, XmlWriterOutputObj *>)];
+        static auto *m = new (buf) std::unordered_map<const void *, XmlWriterOutputObj *>();
         return *m;
     }
 
@@ -1293,8 +1297,9 @@ public:
             tt::IUnknown *next = (tt::IUnknown *)value;
             if (next && !tt_probe_com_iface(next, 3, true)) return E_INVALIDARG_;
             addref_xl(next);
-            release_xl(multi_lang_);
+            tt::IUnknown *old = multi_lang_;
             multi_lang_ = next;
+            release_xl(old);
             return S_OK;
         }
         case XMLRPROP_ConformanceLevel:
@@ -1308,8 +1313,9 @@ public:
             IXmlResolver_ *next = (IXmlResolver_ *)value;
             if (next && !tt_probe_com_iface(next, 3, true)) return E_INVALIDARG_;
             addref_xl(next);
-            release_xl(resolver_);
+            IXmlResolver_ *old = resolver_;
             resolver_ = next;
+            release_xl(old);
             return S_OK;
         }
         case XMLRPROP_DtdProcessing:
@@ -2299,15 +2305,22 @@ public:
         HRESULT WINAPI Flush() override { return outer->Flush(); }
     } lite_;
 
-    static bool read_counted_wstr(const WCHAR *p, UINT n, std::u16string &out)
+    static HRESULT read_counted_wstr_hr(const WCHAR *p, UINT n, std::u16string &out)
     {
         out.clear();
-        if (n == 0) return true;
+        if (n == 0) return S_OK;
+        if (!p || !tt_mem_readable(p, sizeof(WCHAR))) return E_INVALIDARG_;
+        if (n > MAX_XML_STR_LEN) return E_OUTOFMEMORY_;
         size_t bytes = 0;
-        if (!p || !tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes))
-            return false;
-        out.assign((const char16_t *)p, n);
-        return true;
+        if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes)) return E_INVALIDARG_;
+        out.resize(n);
+        if (!tt_peek_copy(out.data(), p, bytes)) { out.clear(); return E_INVALIDARG_; }
+        return S_OK;
+    }
+
+    static bool read_counted_wstr(const WCHAR *p, UINT n, std::u16string &out)
+    {
+        return SUCCEEDED(read_counted_wstr_hr(p, n, out));
     }
 
     HRESULT write_lite_start_elem(const WCHAR *pwszQName, UINT cwszQName)
@@ -2445,7 +2458,7 @@ public:
             HRESULT shr;
             { tt::AppCall app; shr = inner->QueryInterface(IID_IStream_xl, (void **)&stm); }
             if (SUCCEEDED(shr) && stm) {
-                if (!tt_probe_com_iface(stm, 5, true)) {
+                if (!tt_probe_com_slots(stm, {4})) {
                     if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
                     reset_output();
                     return E_INVALIDARG_;
@@ -2454,7 +2467,7 @@ public:
             } else {
                 { tt::AppCall app; shr = inner->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
                 if (SUCCEEDED(shr) && stream_) {
-                    if (!tt_probe_com_iface(stream_, 5, true)) {
+                    if (!tt_probe_com_slots(stream_, {4})) {
                         ISequentialStream_xl *bad = stream_;
                         stream_ = nullptr;
                         if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
@@ -2483,7 +2496,7 @@ public:
         HRESULT shr;
         { tt::AppCall app; shr = pOutput->QueryInterface(IID_IStream_xl, (void **)&stm); }
         if (SUCCEEDED(shr) && stm) {
-            if (!tt_probe_com_iface(stm, 5, true)) {
+            if (!tt_probe_com_slots(stm, {4})) {
                 if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
                 return E_INVALIDARG_;
             }
@@ -2491,7 +2504,7 @@ public:
         } else {
             { tt::AppCall app; shr = pOutput->QueryInterface(IID_ISequentialStream_xl, (void **)&stream_); }
             if (SUCCEEDED(shr) && stream_) {
-                if (!tt_probe_com_iface(stream_, 5, true)) {
+                if (!tt_probe_com_slots(stream_, {4})) {
                     ISequentialStream_xl *bad = stream_;
                     stream_ = nullptr;
                     if (tt_probe_com_iface(bad, 3, true)) { tt::AppCall app; bad->Release(); }
@@ -2531,8 +2544,9 @@ public:
             tt::IUnknown *next = (tt::IUnknown *)pValue;
             if (next && !tt_probe_com_iface(next, 3, true)) return E_INVALIDARG_;
             addref_xl(next);
-            release_xl(multi_lang_);
+            tt::IUnknown *old = multi_lang_;
             multi_lang_ = next;
+            release_xl(old);
             return S_OK;
         }
         case XMLWPROP_Indent:             indent_ = pValue ? TRUE : FALSE; return S_OK;
@@ -2791,17 +2805,15 @@ public:
     HRESULT WINAPI WriteChars(const WCHAR *pwch, UINT cwch) override
     {
         if (cwch == 0) return S_OK;
-        size_t bytes = 0;
-        if (!pwch || !tt::checked_mul((size_t)cwch, sizeof(WCHAR), &bytes) || !tt_mem_readable(pwch, bytes))
-            return E_INVALIDARG_;
+        std::u16string s;
+        if (HRESULT hr_r = read_counted_wstr_hr(pwch, cwch, s); FAILED(hr_r)) return hr_r;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (conformance_ == XMLCONF_Document && stack_.empty()) {
-            const char16_t *cp = (const char16_t *)pwch;
-            for (UINT i = 0; i < cwch; i++) if (!is_xml_ws(cp[i])) return fail_action();
+            for (char16_t c : s) if (!is_xml_ws(c)) return fail_action();
         }
         close_start_tag_if_open();
         note_text();
-        return append_validated_u16((const char16_t *)pwch, cwch, true);
+        return append_validated_u16(s.data(), s.size(), true);
     }
 
     HRESULT WINAPI WriteCData(const WCHAR *pwszText) override
@@ -3042,14 +3054,13 @@ public:
     HRESULT WINAPI WriteRawChars(const WCHAR *pwch, UINT cwch) override
     {
         if (cwch == 0) return S_OK;
-        size_t bytes = 0;
-        if (!pwch || !tt::checked_mul((size_t)cwch, sizeof(WCHAR), &bytes) || !tt_mem_readable(pwch, bytes))
-            return E_INVALIDARG_;
+        std::u16string s;
+        if (HRESULT hr_r = read_counted_wstr_hr(pwch, cwch, s); FAILED(hr_r)) return hr_r;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         maybe_emit_auto_xml_decl();
         close_start_tag_if_open();
         note_text();
-        return append_validated_u16((const char16_t *)pwch, cwch, false);
+        return append_validated_u16(s.data(), s.size(), false);
     }
 
     HRESULT WINAPI WriteWhitespace(const WCHAR *pwszWhitespace) override
@@ -3067,7 +3078,9 @@ public:
 
     HRESULT WINAPI WriteAttributes(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
-        if (!tt_probe_com_iface(pReader, 20, true)) return E_INVALIDARG_;
+        if (!tt_probe_com_slots(pReader, {7, 8, 9, 11, 13, 14, 15, 16}) ||
+            (!fWriteDefaultAttributes && !tt_probe_com_slots(pReader, {19})))
+            return E_INVALIDARG_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         UINT nt = XMLNODE_None;
         HRESULT hr;
@@ -3127,7 +3140,7 @@ public:
 
     HRESULT WINAPI WriteNodeShallow(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
-        if (!tt_probe_com_iface(pReader, 21, true)) return E_INVALIDARG_;
+        if (!tt_probe_com_slots(pReader, {7})) return E_INVALIDARG_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         UINT nt = XMLNODE_None;
         HRESULT hr;
@@ -3136,6 +3149,7 @@ public:
         const WCHAR *pref = nullptr, *loc = nullptr, *ns = nullptr, *val = nullptr;
         switch (nt) {
         case XMLNODE_Element: {
+            if (!tt_probe_com_slots(pReader, {13, 14, 15, 20})) return E_INVALIDARG_;
             {
                 tt::AppCall app;
                 pReader->GetPrefix(&pref, nullptr);
@@ -3154,18 +3168,23 @@ public:
         case XMLNODE_EndElement:
             return WriteFullEndElement();
         case XMLNODE_Text:
+            if (!tt_probe_com_slots(pReader, {16})) return E_INVALIDARG_;
             { tt::AppCall app; pReader->GetValue(&val, nullptr); }
             return WriteString(val);
         case XMLNODE_Whitespace:
+            if (!tt_probe_com_slots(pReader, {16})) return E_INVALIDARG_;
             { tt::AppCall app; pReader->GetValue(&val, nullptr); }
             return WriteWhitespace(val);
         case XMLNODE_CDATA:
+            if (!tt_probe_com_slots(pReader, {16})) return E_INVALIDARG_;
             { tt::AppCall app; pReader->GetValue(&val, nullptr); }
             return WriteCData(val);
         case XMLNODE_Comment:
+            if (!tt_probe_com_slots(pReader, {16})) return E_INVALIDARG_;
             { tt::AppCall app; pReader->GetValue(&val, nullptr); }
             return WriteComment(val);
         case XMLNODE_ProcessingInstruction:
+            if (!tt_probe_com_slots(pReader, {14, 16})) return E_INVALIDARG_;
             {
                 tt::AppCall app;
                 pReader->GetLocalName(&loc, nullptr);
@@ -3173,6 +3192,7 @@ public:
             }
             return WriteProcessingInstruction(loc, val);
         case XMLNODE_XmlDeclaration: {
+            if (!tt_probe_com_slots(pReader, {8, 9, 14, 16})) return E_INVALIDARG_;
             UINT standalone = XMLSTANDALONE_Omit;
             HRESULT fhr;
             { tt::AppCall app; fhr = pReader->MoveToFirstAttribute(); }
@@ -3204,7 +3224,7 @@ public:
 
     HRESULT WINAPI WriteNode(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
-        if (!tt_probe_com_iface(pReader, 25, true)) return E_INVALIDARG_;
+        if (!tt_probe_com_slots(pReader, {6, 7})) return E_INVALIDARG_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         UINT nt = XMLNODE_None;
         HRESULT hr;
@@ -3223,6 +3243,8 @@ public:
         if (nt == XMLNODE_EndElement) {
             return WriteFullEndElement();
         }
+        if (!tt_probe_com_slots(pReader, {24}) || (nt == XMLNODE_Element && !tt_probe_com_slots(pReader, {20})))
+            return E_INVALIDARG_;
         UINT start_depth = 0;
         BOOL is_empty = FALSE;
         {

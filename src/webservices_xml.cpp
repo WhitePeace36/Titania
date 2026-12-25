@@ -5014,11 +5014,20 @@ HRESULT WINAPI WsWriteNode(WS_XML_WRITER *writer, const WS_XML_NODE *node, WS_ER
             if (!take_xml_string(comment, commentCopy)) return E_INVALIDARG;
             HRESULT closeHr = writer_close_start_tag(writer);
             if (FAILED(closeHr)) return closeHr;
+            XmlNode *parent = writer->curElem ? writer->curElem
+                : (writer->outputToBuffer && writer->attachedBuffer ? writer->attachedBuffer->bof : writer->ownedBof);
+            if (writer->outputToBuffer && writer->attachedBuffer && parent == writer->attachedBuffer->eof)
+                parent = writer->attachedBuffer->bof;
+            if (!parent) return WS_E_INVALID_OPERATION;
             XmlNode *cm = xmlnode_create(WS_XML_NODE_TYPE_COMMENT);
             if (!cm) return E_OUTOFMEMORY;
             cm->textBytes.assign(comment->bytes ? (const char *)comment->bytes : "", comment->length);
             xmlnode_sync_pub(cm);
-            xmlnode_append_child(writer->curElem, cm);
+            if (writer->outputToBuffer && writer->bufInsertBefore && parent == writer->bufCurParent) {
+                xmlnode_insert_before(parent, writer->bufInsertBefore, cm);
+            } else {
+                xmlnode_append_child(parent, cm);
+            }
             if (writer->outputToBuffer && writer->attachedBuffer)
                 xmlbuf_register_subtree(writer->attachedBuffer, cm);
             writer->serializedDirty = true;

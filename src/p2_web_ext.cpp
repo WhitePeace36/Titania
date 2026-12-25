@@ -16,6 +16,10 @@
 #include "util/com_alloc.h"
 #include "util/com_slots.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
+#include "util/io_threads.h"
+#include "util/try_alloc.h"
+#include <cstdlib>
 #include <cstring>
 #include <pthread.h>
 #include <stddef.h>
@@ -294,6 +298,8 @@ static LONG g_scrrun_locks = 0;
 
 class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t io_cond_ = PTHREAD_COND_INITIALIZER;
+    tt_io_threads io_;
     HANDLE pipe_ = nullptr;
     LONG mode_ = 1; /* 1 = ForReading, 2 = ForWriting, 8 = ForAppending */
     LONG line_ = 1;
@@ -311,13 +317,26 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
         rpos_ = 0;
         auto rf = api_web<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
         if (!rf) { eof_ = true; return false; }
+        HANDLE h = pipe_;
+        io_.enter();
+        pthread_mutex_unlock(&lock_);
         char tmp[4096];
         DWORD got = 0;
-        if (!rf(pipe_, tmp, sizeof tmp, &got, nullptr) || got == 0) {
+        BOOL ok = rf(h, tmp, sizeof tmp, &got, nullptr);
+        pthread_mutex_lock(&lock_);
+        io_.leave(tt_current()->tid);
+        if (closed_ && io_.idle()) pthread_cond_broadcast(&io_cond_);
+        if (closed_) return false;
+        if (!ok || got == 0) {
             eof_ = true;
             return false;
         }
-        rbuf_.assign(tmp, got);
+        if (rpos_ >= rbuf_.size()) {
+            rbuf_.assign(tmp, got);
+            rpos_ = 0;
+        } else {
+            rbuf_.append(tmp, got);
+        }
         return true;
     }
 
@@ -336,26 +355,36 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
         return c;
     }
 
-    HRESULT write_bytes_locked(const std::string &bytes)
+    HRESULT write_bytes_locked(const char *data, size_t len)
     {
         if (closed_ || !pipe_) return E_FAIL_;
         if (mode_ == 1 /* ForReading */) return CTL_E_BADFILEMODE_;
-        if (bytes.empty()) return S_OK;
+        if (len == 0) return S_OK;
         auto wf = api_web<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
         if (!wf) return E_FAIL_;
+        HANDLE h = pipe_;
+        io_.enter();
+        pthread_mutex_unlock(&lock_);
         size_t off = 0;
-        while (off < bytes.size()) {
-            DWORD chunk = (bytes.size() - off > 0x100000) ? 0x100000 : (DWORD)(bytes.size() - off);
+        bool ok = true;
+        while (off < len) {
+            DWORD chunk = (len - off > 0x100000) ? 0x100000 : (DWORD)(len - off);
             DWORD wr = 0;
-            if (!wf(pipe_, bytes.data() + off, chunk, &wr, nullptr) || wr == 0)
-                return E_FAIL_;
+            if (!wf(h, data + off, chunk, &wr, nullptr) || wr == 0) {
+                ok = false;
+                break;
+            }
             off += wr;
         }
-        for (char c : bytes) {
+        pthread_mutex_lock(&lock_);
+        io_.leave(tt_current()->tid);
+        if (closed_ && io_.idle()) pthread_cond_broadcast(&io_cond_);
+        for (size_t i = 0; i < off; i++) {
+            char c = data[i];
             if (c == '\n') { line_++; col_ = 1; }
             else if (c != '\r') { col_++; }
         }
-        return S_OK;
+        return ok ? S_OK : E_FAIL_;
     }
 
     static BSTR bytes_to_bstr(const std::string &s)
@@ -377,6 +406,7 @@ public:
     ~PipeTextStreamObj()
     {
         Close();
+        pthread_cond_destroy(&io_cond_);
         pthread_mutex_destroy(&lock_);
         __atomic_sub_fetch(&g_scrrun_locks, 1, __ATOMIC_RELAXED);
     }
@@ -432,23 +462,35 @@ public:
         return S_OK;
     }
 
-    static HRESULT bstr_to_acp_bytes(BSTR Text, std::string &out)
+    static HRESULT bstr_to_acp_bytes(BSTR Text, tt::TryBuf &out)
     {
-        out.clear();
+        out.drop_front(out.size());
         if (!Text) return S_OK;
-        UINT len = tt_SysStringLen(Text);
+        if ((uintptr_t)Text < sizeof(UINT) || !tt_mem_readable((const uint8_t *)Text - sizeof(UINT), sizeof(UINT)))
+            return E_INVALIDARG_;
+        UINT byte_len = 0;
+        memcpy(&byte_len, (const uint8_t *)Text - sizeof(UINT), sizeof(UINT));
+        UINT len = byte_len / sizeof(WCHAR);
         if (len == 0) return S_OK;
-        if (len > 0x3FFFFFFFu) return E_OUTOFMEMORY_;
+        constexpr UINT MAX_PIPE_BSTR = 0x400000u; /* 4M WCHARs = 8 MiB */
+        if (len > MAX_PIPE_BSTR) return E_OUTOFMEMORY_;
+        size_t wbytes = (size_t)len * sizeof(WCHAR);
+        if (!tt_probe_read_array(Text, len, sizeof(WCHAR))) return E_INVALIDARG_;
+        WCHAR *wsnap = (WCHAR *)malloc(wbytes);
+        if (!wsnap) return E_OUTOFMEMORY_;
+        if (!tt_peek_copy(wsnap, Text, wbytes)) { free(wsnap); return E_INVALIDARG_; }
         auto wc2mb = api_web<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
-        if (!wc2mb) return E_FAIL_;
-        int need = wc2mb(0, 0, Text, (int)len, nullptr, 0, nullptr, nullptr);
-        if (need <= 0) return E_FAIL_;
-        out.resize((size_t)need);
-        if (wc2mb(0, 0, Text, (int)len, out.data(), need, nullptr, nullptr) <= 0) {
-            out.clear();
-            return E_FAIL_;
-        }
-        return S_OK;
+        if (!wc2mb) { free(wsnap); return E_FAIL_; }
+        int need = wc2mb(0, 0, wsnap, (int)len, nullptr, 0, nullptr, nullptr);
+        if (need <= 0) { free(wsnap); return E_FAIL_; }
+        char *mb = (char *)malloc((size_t)need);
+        if (!mb) { free(wsnap); return E_OUTOFMEMORY_; }
+        int got = wc2mb(0, 0, wsnap, (int)len, mb, need, nullptr, nullptr);
+        free(wsnap);
+        if (got <= 0) { free(mb); return E_FAIL_; }
+        bool ok = out.append(mb, (size_t)got);
+        free(mb);
+        return ok ? S_OK : E_OUTOFMEMORY_;
     }
 
     HRESULT WINAPI get_AtEndOfStream(int16_t *EOS) override
@@ -495,7 +537,7 @@ public:
         }
         std::string acc;
         LONG cap = Characters > 0x1000000 ? 0x1000000 : Characters;
-        acc.reserve((size_t)cap);
+        acc.reserve((size_t)(cap > 4096 ? 4096 : cap));
         for (LONG i = 0; i < cap; i++) {
             int c = next_byte_locked();
             if (c < 0) break;
@@ -559,23 +601,23 @@ public:
 
     HRESULT WINAPI Write(BSTR Text) override
     {
-        std::string out;
+        tt::TryBuf out;
         HRESULT hr = bstr_to_acp_bytes(Text, out);
         if (FAILED(hr)) return hr;
         pthread_mutex_lock(&lock_);
-        hr = write_bytes_locked(out);
+        hr = write_bytes_locked(out.data(), out.size());
         pthread_mutex_unlock(&lock_);
         return hr;
     }
 
     HRESULT WINAPI WriteLine(BSTR Text) override
     {
-        std::string out;
+        tt::TryBuf out;
         HRESULT hr = bstr_to_acp_bytes(Text, out);
         if (FAILED(hr)) return hr;
-        out.append("\r\n");
+        if (!out.append("\r\n", 2)) return E_OUTOFMEMORY_;
         pthread_mutex_lock(&lock_);
-        hr = write_bytes_locked(out);
+        hr = write_bytes_locked(out.data(), out.size());
         pthread_mutex_unlock(&lock_);
         return hr;
     }
@@ -588,7 +630,7 @@ public:
         buf.reserve((size_t)Lines * 2);
         for (LONG i = 0; i < Lines; i++) buf.append("\r\n");
         pthread_mutex_lock(&lock_);
-        HRESULT hr = write_bytes_locked(buf);
+        HRESULT hr = write_bytes_locked(buf.data(), buf.size());
         pthread_mutex_unlock(&lock_);
         return hr;
     }
@@ -634,7 +676,20 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (h) {
+            auto cio = api_web<BOOL (WINAPI *)(HANDLE, void *)>("kernel32", "CancelIoEx");
             auto ch = api_web<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            pthread_mutex_lock(&lock_);
+            for (;;) {
+                io_.drop_ended([](pid_t) {});
+                if (io_.idle()) break;
+                pthread_mutex_unlock(&lock_);
+                if (cio) cio(h, nullptr);
+                pthread_mutex_lock(&lock_);
+                io_.drop_ended([](pid_t) {});
+                if (io_.idle()) break;
+                tt_cond_wait_look(&io_cond_, &lock_);
+            }
+            pthread_mutex_unlock(&lock_);
             if (ch) ch(h);
         }
         return S_OK;

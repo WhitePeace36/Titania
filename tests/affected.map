@@ -13634,3 +13634,10 @@ src/p4_com_classes.cpp               ^test_h13_w10b1_p4com_1440\b
 src/p123_com_classes.cpp             ^test_h13_w10b1_p4com_1440\b
 src/p3_com_sat.cpp                   ^test_h13_w10b1_p4com_1440\b
 tests/test_h13_w10b1_p4com_1440.c    ^test_h13_w10b1_p4com_1440\b
+# test_h13_w10b2_hlink_1440: Hunt-13 Wave 10B-2 (H13Q-2/3/8/14/15/17/18/19)
+src/hlink.cpp                        ^test_h13_w10b2_hlink_1440\b
+src/xmllite.cpp                      ^test_h13_w10b2_hlink_1440\b
+src/p2_web_ext.cpp                   ^test_h13_w10b2_hlink_1440\b
+src/webservices_channel.cpp          ^test_h13_w10b2_hlink_1440\b
+src/webservices_xml.cpp              ^test_h13_w10b2_hlink_1440\b
+tests/test_h13_w10b2_hlink_1440.c    ^test_h13_w10b2_hlink_1440\b
