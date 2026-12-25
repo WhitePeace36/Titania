@@ -13558,3 +13558,11 @@ src/comdlg.cpp                       ^test_h13_w8d_ctl_con_1440\b
 src/console_output.cpp               ^test_h13_w8d_ctl_con_1440\b
 src/console_tty.cpp                  ^test_h13_w8d_ctl_con_1440\b
 tests/test_h13_w8d_ctl_con_1440.c    ^test_h13_w8d_ctl_con_1440\b
+# test_h13_w9a1_svc_1440: Hunt-13 Wave 9A-1 (H13D-2/3/4/5/6/8/12/13/14/15/18)
+src/services.cpp                     ^test_h13_w9a1_svc_1440\b
+src/dbghelp.cpp                      ^test_h13_w9a1_svc_1440\b
+src/setupapi_inf.cpp                 ^test_h13_w9a1_svc_1440\b
+src/wintrust_cat.cpp                 ^test_h13_w9a1_svc_1440\b
+src/pdh.cpp                          ^test_h13_w9a1_svc_1440\b
+src/cfgmgr32_ext.cpp                 ^test_h13_w9a1_svc_1440\b
+tests/test_h13_w9a1_svc_1440.c       ^test_h13_w9a1_svc_1440\b

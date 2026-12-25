@@ -60,6 +60,9 @@
 #include "util/driver_diag.h"
 #include "util/known_wait.h"
 #include "util/win_id.h"
+#include "util/guest_probe.h"
+#include "util/sd_probe.h"
+#include "util/unwind_undo.h"
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 #define ERROR_INSUFFICIENT_BUFFER_ 122
@@ -102,6 +105,59 @@ namespace {
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
 std::string a8(const char *a) { if (!a) return ""; tt::AU u(a); return u.c_str(); }
+bool probe_w8(const WCHAR *w, std::string &out, bool allow_null = true, size_t max_chars = 32768)
+{
+    out.clear();
+    if (!w) return allow_null;
+    std::u16string u16;
+    if (!tt_read_guest_wstr(w, u16, max_chars, false)) return false;
+    out = w8((const WCHAR *)u16.c_str(), (int)u16.size());
+    return true;
+}
+bool probe_a8(const char *a, std::string &out, bool allow_null = true, size_t max_chars = 32768)
+{
+    out.clear();
+    if (!a) return allow_null;
+    std::string raw;
+    if (!tt_read_guest_astr(a, raw, max_chars, false)) return false;
+    out = a8(raw.c_str());
+    return true;
+}
+bool probe_multi_sz_w(const WCHAR *p, std::string &out)
+{
+    out.clear();
+    if (!p) return true;
+    size_t rem = 65536;
+    while (rem > 0) {
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(p, rem, &len)) return false;
+        if (len == 0) return true;
+        std::u16string seg(len, 0);
+        memcpy(&seg[0], p, len * sizeof(WCHAR));
+        out += w8((const WCHAR *)seg.c_str(), (int)len) + ";";
+        if (len + 1 >= rem) return false;
+        p += len + 1;
+        rem -= len + 1;
+    }
+    return false;
+}
+bool probe_multi_sz_a(const char *p, std::string &out)
+{
+    out.clear();
+    if (!p) return true;
+    size_t rem = 65536;
+    while (rem > 0) {
+        size_t len = 0;
+        if (!tt_safe_cstrnlen(p, rem, &len)) return false;
+        if (len == 0) return true;
+        std::string seg(p, len);
+        out += a8(seg.c_str()) + ";";
+        if (len + 1 >= rem) return false;
+        p += len + 1;
+        rem -= len + 1;
+    }
+    return false;
+}
 std::string ua(const std::string &u) { tt::UA a(u.c_str()); return a.c_str(); }
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
 
@@ -1313,7 +1369,9 @@ static HANDLE open_scm(DWORD access)
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    o->u.custom.kind = 'M'; o->u.custom.destroy = destroy_svc; o->u.custom.data = new svc_handle{ "", SCM_HANDLE, granted };
+    svc_handle *sh = new (std::nothrow) svc_handle{ "", SCM_HANDLE, granted };
+    if (!sh) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    o->u.custom.kind = 'M'; o->u.custom.destroy = destroy_svc; o->u.custom.data = sh;
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     else tt_set_last_error(ERROR_SUCCESS);
@@ -1344,12 +1402,16 @@ static bool scm_target_ok(const std::string &machine, const std::string &db, boo
 }
 static WINAPI HANDLE tt_OpenSCManagerW(const WCHAR *machine, const WCHAR *db, DWORD access)
 {
-    if (!scm_target_ok(w8(machine), w8(db), db != nullptr)) return NULL;
+    std::string m, d;
+    if (!probe_w8(machine, m) || !probe_w8(db, d)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return NULL; }
+    if (!scm_target_ok(m, d, db != nullptr)) return NULL;
     return open_scm(access);
 }
 static WINAPI HANDLE tt_OpenSCManagerA(const char *machine, const char *db, DWORD access)
 {
-    if (!scm_target_ok(a8(machine), a8(db), db != nullptr)) return NULL;
+    std::string m, d;
+    if (!probe_a8(machine, m) || !probe_a8(db, d)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return NULL; }
+    if (!scm_target_ok(m, d, db != nullptr)) return NULL;
     return open_scm(access);
 }
 static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
@@ -1361,25 +1423,27 @@ static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
     if (b < 0 && (!load_config(name, c) || (c.deleted && finish_marked(name)))) { TT_TRACE("OpenService(%s): no such service\n", name.c_str()); tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return NULL; }
     svc_handle h{ b >= 0 ? builtins[b].name : c.name, b, 0 };
     if (!service_grant(h, access, &h.access)) { TT_TRACE("OpenService(%s, %#x): access denied\n", name.c_str(), access); return NULL; }
-    if (h.builtin < 0 && !hold_service(h.name)) { tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return NULL; }
-    HANDLE out = new_handle('V', new svc_handle(h), destroy_svc);
+    svc_handle *sh = new (std::nothrow) svc_handle(h);
+    if (!sh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (h.builtin < 0 && !hold_service(h.name)) { delete sh; tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return NULL; }
+    HANDLE out = new_handle('V', sh, destroy_svc);
     if (out) tt_set_last_error(ERROR_SUCCESS);
     return out;
 }
 static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    if (!name) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
-    return open_service(scm, w8(name), access);
+    std::string n;
+    if (!probe_w8(name, n, false)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return NULL; }
+    return open_service(scm, n, access);
 }
 static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    if (!name) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
-    return open_service(scm, a8(name), access);
+    std::string n;
+    if (!probe_a8(name, n, false)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return NULL; }
+    return open_service(scm, n, access);
 }
-static std::string multi_sz(const WCHAR *p) { std::string r; while (p && *p) { r += w8(p) + ";"; p += tt_wcslen(p) + 1; } return r; }
-static std::string multi_sz_a(const char *p) { std::string r; while (p && *p) { r += a8(p) + ";"; p += strlen(p) + 1; } return r; }
 /* deps lead back to the service `name` (directly or through other services' dependencies) */
 static bool deps_reach(const std::string &deps, const std::string &name, std::set<std::string> &seen)
 {
@@ -1435,6 +1499,9 @@ static HANDLE create_service(HANDLE scm, config c, DWORD access)
         if (c.binary.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     }
     if (c.display.empty()) c.display = c.name;
+    DWORD a = map_svc(access);   /* the creator gets what it asked for (an administrator: the default descriptor grants all) */
+    std::unique_ptr<svc_handle> sh(new (std::nothrow) svc_handle{ c.name, -1, a & MAX_ALLOWED ? SVC_ALL : a & SVC_ALL });
+    if (!sh) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     {   /* from the look for an older one to the stored one: exactly one of two callers gets the name (bug: both did) */
         db_lock lk;
         if (!lk.ok) return NULL;
@@ -1449,16 +1516,21 @@ static HANDLE create_service(HANDLE scm, config c, DWORD access)
         hold_service(c.name);   /* (nobody removes a service now: db_lock) */
     }
     TT_TRACE("CreateService(%s): %s (type %#x, start %u)\n", c.name.c_str(), c.binary.c_str(), c.type, c.start);
-    DWORD a = map_svc(access);   /* the creator gets what it asked for (an administrator: the default descriptor grants all) */
-    return new_handle('V', new svc_handle{ c.name, -1, a & MAX_ALLOWED ? SVC_ALL : a & SVC_ALL }, destroy_svc);
+    return new_handle('V', sh.release(), destroy_svc);
 }
 static WINAPI HANDLE tt_CreateServiceW(HANDLE scm, const WCHAR *n, const WCHAR *d, DWORD a, DWORD t, DWORD s, DWORD e, const WCHAR *p, const WCHAR *g, DWORD *tag, const WCHAR *dep, const WCHAR *u, const WCHAR *pw)
 {
     (void)pw;
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    if (!n || !p) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+    if (tag && !tt_mem_writable(tag, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return NULL; }
+    config c;
+    if (!probe_w8(n, c.name, false) || !probe_w8(p, c.binary, false) || !probe_w8(d, c.display) ||
+        !probe_w8(g, c.group) || !probe_multi_sz_w(dep, c.deps) || !probe_w8(u, c.account)) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return NULL;
+    }
     if (tag) *tag = 0;
-    config c; c.name = w8(n); c.display = w8(d); c.type = t; c.start = s; c.error = e; c.binary = w8(p); c.group = w8(g); c.deps = multi_sz(dep); c.account = w8(u);
+    c.type = t; c.start = s; c.error = e;
     HANDLE h = create_service(scm, c, a);
     if (h) tt_set_last_error(0);   /* run9/sweep130 q1440.service.CreateServiceW.*; CreateServiceA is not recorded */
     return h;
@@ -1467,10 +1539,15 @@ static WINAPI HANDLE tt_CreateServiceA(HANDLE scm, const char *n, const char *d,
 {
     (void)pw;
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    if (!n || !p) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+    if (tag && !tt_mem_writable(tag, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return NULL; }
+    config c;
+    if (!probe_a8(n, c.name, false) || !probe_a8(p, c.binary, false) || !probe_a8(d, c.display) ||
+        !probe_a8(g, c.group) || !probe_multi_sz_a(dep, c.deps) || !probe_a8(u, c.account)) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return NULL;
+    }
     if (tag) *tag = 0;
-    config c; c.name = a8(n); c.display = a8(d); c.type = t; c.start = s; c.error = e; c.binary = a8(p); c.group = a8(g);
-    c.deps = multi_sz_a(dep); c.account = a8(u);
+    c.type = t; c.start = s; c.error = e;
     return create_service(scm, c, a);
 }
 static WINAPI BOOL tt_DeleteService(HANDLE h)
@@ -1798,14 +1875,26 @@ static BOOL change_config(HANDLE h, DWORD type, DWORD start, DWORD error, const 
 }
 static WINAPI BOOL tt_ChangeServiceConfigW(HANDLE h, DWORD t, DWORD s, DWORD e, const WCHAR *p, const WCHAR *g, DWORD *tag, const WCHAR *dep, const WCHAR *u, const WCHAR *pw, const WCHAR *d)
 {
-    (void)pw; if (tag) *tag = 0;
-    std::string bp = w8(p), gp = w8(g), dp = multi_sz(dep), up = w8(u), dn = w8(d);
+    (void)pw;
+    if (tag && !tt_mem_writable(tag, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    std::string bp, gp, dp, up, dn;
+    if (!probe_w8(p, bp) || !probe_w8(g, gp) || !probe_multi_sz_w(dep, dp) || !probe_w8(u, up) || !probe_w8(d, dn)) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return FALSE;
+    }
+    if (tag) *tag = 0;
     return change_config(h, t, s, e, p ? &bp : nullptr, g ? &gp : nullptr, dep ? &dp : nullptr, u ? &up : nullptr, d ? &dn : nullptr);
 }
 static WINAPI BOOL tt_ChangeServiceConfigA(HANDLE h, DWORD t, DWORD s, DWORD e, const char *p, const char *g, DWORD *tag, const char *dep, const char *u, const char *pw, const char *d)
 {
-    (void)pw; if (tag) *tag = 0;
-    std::string bp = a8(p), gp = a8(g), dp = multi_sz_a(dep), up = a8(u), dn = a8(d);
+    (void)pw;
+    if (tag && !tt_mem_writable(tag, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    std::string bp, gp, dp, up, dn;
+    if (!probe_a8(p, bp) || !probe_a8(g, gp) || !probe_multi_sz_a(dep, dp) || !probe_a8(u, up) || !probe_a8(d, dn)) {
+        tt_set_last_error(ERROR_INVALID_ADDRESS_);
+        return FALSE;
+    }
+    if (tag) *tag = 0;
     return change_config(h, t, s, e, p ? &bp : nullptr, g ? &gp : nullptr, dep ? &dp : nullptr, u ? &up : nullptr, d ? &dn : nullptr);
 }
 /* ChangeServiceConfig2: the description (NULL: unchanged, "": none), delayed auto-start (TRUE/FALSE
@@ -2320,7 +2409,11 @@ static DWORD host_pid(int g, bool wait)
             if ((got = host_listed(g)) || !wait) break;
             uint64_t now = now_ms();
             if (now >= end) break;
-            if (!w) { w.reset(new dir_watch); continue; }
+            if (!w) {
+                w.reset(new (std::nothrow) dir_watch);
+                if (!w) { usleep((useconds_t)(std::min<uint64_t>(50, end - now) * 1000)); continue; }
+                continue;
+            }
             w->wait({}, (int)(end - now));
         }
         close(fd);   /* (the host's descriptor keeps the lock) */
@@ -2697,7 +2790,8 @@ struct failure_watch {
     void dispatch_job(const std::string &name, const std::string &cmd, DWORD type)
     {
         busy++;
-        job *j = new job{ name, cmd, type };
+        job *j = new (std::nothrow) job{ name, cmd, type };
+        if (!j) { busy--; return; }
         typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
         HANDLE t = k32<ct_t>("CreateThread")(nullptr, 0, act, j, 0, nullptr);   /* (a start takes up to 30 s) */
         if (t) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
@@ -3239,14 +3333,38 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
 }
 static WINAPI BOOL tt_StartServiceW(HANDLE h, DWORD argc, const WCHAR **argv)
 {
+    constexpr DWORD MAX_SVC_ARGC = 4096;
+    if (argc > MAX_SVC_ARGC) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<std::string> a;
-    for (DWORD i = 0; i < argc && argv; i++) a.push_back(w8(argv[i]));
+    if (argc && argv) {
+        if (!tt_mem_readable(argv, (size_t)argc * sizeof(argv[0]))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        a.reserve(argc);
+        for (DWORD i = 0; i < argc; i++) {
+            const WCHAR *p = nullptr;
+            tt_read_once(p, &argv[i]);
+            std::string s;
+            if (!probe_w8(p, s, true)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+            a.push_back(std::move(s));
+        }
+    }
     return start_service(h, a);
 }
 static WINAPI BOOL tt_StartServiceA(HANDLE h, DWORD argc, const char **argv)
 {
+    constexpr DWORD MAX_SVC_ARGC = 4096;
+    if (argc > MAX_SVC_ARGC) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<std::string> a;
-    for (DWORD i = 0; i < argc && argv; i++) a.push_back(a8(argv[i]));
+    if (argc && argv) {
+        if (!tt_mem_readable(argv, (size_t)argc * sizeof(argv[0]))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        a.reserve(argc);
+        for (DWORD i = 0; i < argc; i++) {
+            const char *p = nullptr;
+            tt_read_once(p, &argv[i]);
+            std::string s;
+            if (!probe_a8(p, s, true)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+            a.push_back(std::move(s));
+        }
+    }
     return start_service(h, a);
 }
 /* the right a control needs (SERVICE_STOP, _PAUSE_CONTINUE, _INTERROGATE, _USER_DEFINED_CONTROL); 0: a control
@@ -3674,7 +3792,8 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
     }
     if (!proc && is_first && !(svc_type & 0x20u) && !d->table.empty()) proc = d->table[0].second;
     if (!proc) return ERROR_SERVICE_NOT_IN_EXE;
-    running *r = new running;
+    running *r = new (std::nothrow) running;
+    if (!r) return ERROR_NOT_ENOUGH_MEMORY;
     r->name = svc_name;
     r->main = (service_main_w)proc;
     r->wide = d->wide;
@@ -3702,7 +3821,20 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
     TT_TRACE("service %s: dispatcher connected, starting ServiceMain\n", svc_name.c_str());
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE t = k32<ct_t>("CreateThread")(nullptr, 0, service_thread, r, 0, nullptr);
-    if (t) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
+    if (!t) {
+        DWORD err = tt_get_last_error();
+        if (!err) err = ERROR_NOT_ENOUGH_MEMORY;
+        {
+            tt::ScopedLock dl(d->lock);
+            auto it = std::find(d->active.begin(), d->active.end(), r);
+            if (it != d->active.end()) d->active.erase(it);
+        }
+        status stopped; stopped.type = r->st.type; stopped.state = SVC_STOPPED; stopped.exit = err;
+        (void)write_status(svc_name, stopped);
+        delete r;
+        return err;
+    }
+    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
     return 0;
 }
 }
@@ -3711,13 +3843,25 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
 {
     std::string me = tt_service_name ? tt_service_name : "";
     if (me.empty() || !table) { tt_set_last_error(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT); return FALSE; }   /* not started by the SCM */
-    disp_state *d = new disp_state;
+    std::vector<std::pair<std::string, void *>> entries;
+    for (size_t idx = 0; idx < 1024; idx++) {
+        const table_entry<C> *e = table + idx;
+        if (!tt_mem_readable(e, sizeof(*e))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        table_entry<C> snap;
+        tt_read_once(snap, e);
+        if (!snap.name && !snap.proc) break;
+        std::string n;
+        if (snap.name) {
+            bool ok = wide ? probe_w8((const WCHAR *)snap.name, n, false) : probe_a8((const char *)snap.name, n, false);
+            if (!ok) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        }
+        entries.emplace_back(std::move(n), snap.proc);
+    }
+    disp_state *d = new (std::nothrow) disp_state;
+    if (!d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     d->wide = wide;
     d->stop_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    for (const table_entry<C> *e = table; e->name || e->proc; e++) {
-        std::string n = e->name ? (wide ? w8((const WCHAR *)e->name) : a8((const char *)e->name)) : "";
-        d->table.emplace_back(std::move(n), e->proc);
-    }
+    d->table = std::move(entries);
     config cfg;
     load_config(me, cfg);
     registry_overlay(me, cfg, nullptr, nullptr);
@@ -3751,6 +3895,17 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         return FALSE;
     }
     auto has_active = [&] { tt::ScopedLock dl(d->lock); return !d->active.empty(); };
+    struct DispGuard { disp_state *d; int *ls; const char *sun_path; int *c; };
+    int cur_c = -1;
+    DispGuard disp_guard = { d, &ls, a.sun_path, &cur_c };
+    tt::UnwindUndo disp_undo(&disp_guard, [](void *p) {
+        auto *g = (DispGuard *)p;
+        if (*g->c >= 0) { close(*g->c); *g->c = -1; }
+        if (*g->ls >= 0) { unlink(g->sun_path); close(*g->ls); *g->ls = -1; }
+        int old_sfd = -1;
+        { tt::ScopedLock dl(g->d->lock); old_sfd = g->d->stop_fd; g->d->stop_fd = -1; }
+        if (old_sfd >= 0) close(old_sfd);
+    });
     /* control and shared-process start requests until every started service reports SERVICE_STOPPED */
     while (has_active()) {
         int sfd = __atomic_load_n(&d->stop_fd, __ATOMIC_RELAXED);
@@ -3766,6 +3921,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         int c;
         do { c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
         if (c < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000); continue; }   /* out of fds: the socket stays readable, no spin */
+        cur_c = c;
         std::string line;
         if (!tt_hb_peer_ok(c)) TT_TRACE("service %s: a control request from another user or a program that is not Titania refused\n", me.c_str());
         else if (ctl_read_line(c, &line, 512, 2000)) {
@@ -3783,7 +3939,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
                     /* If caller already timed out and closed the socket while we were busy, drop the stale start. */
                     char peek = 0;
                     ssize_t pr = recv(c, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
-                    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) { close(c); continue; }
+                    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) { close(c); cur_c = -1; continue; }
                     config tc;
                     load_config(target, tc);
                     registry_overlay(target, tc, nullptr, nullptr);
@@ -3812,10 +3968,12 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
                             { tt::ScopedLock l(r->lock); hex = r->hex; h = r->h; ctx = r->ctx; again = code == 1 && r->stop_sent; if (code == 1 && (hex || h)) r->stop_sent = true; }
                             if (again) reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
                             else if (hex) {
-                                reply = hex((DWORD)code, 0, nullptr, ctx);
+                                { tt::AppCall ac; reply = hex((DWORD)code, 0, nullptr, ctx); }
                                 if (code <= 10 || (code >= 128 && code <= 255)) reply = 0;
-                            } else if (h) h((DWORD)code);
-                            else reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+                            } else if (h) {
+                                tt::AppCall ac;
+                                h((DWORD)code);
+                            } else reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
                         }
                         char b[16]; snprintf(b, sizeof b, "%u\n", reply);
                         ctl_write(c, b);
@@ -3824,8 +3982,10 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             }
         }
         close(c);
+        cur_c = -1;
     }
-    if (ls >= 0) { unlink(a.sun_path); close(ls); }
+    disp_undo.end();
+    if (ls >= 0) { unlink(a.sun_path); close(ls); ls = -1; }
     {
         int old_sfd = -1;
         { tt::ScopedLock dl(d->lock); old_sfd = d->stop_fd; d->stop_fd = -1; }
@@ -3962,12 +4122,31 @@ static WINAPI BOOL tt_SetServiceObjectSecurity(HANDLE h, DWORD what, void *sd)
     if (!sd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!sd_rights(scm ? granted : s.access, what, true)) return FALSE;
     /* a copy, self-relative: the caller's memory is not read under the lock */
+    NTSTATUS pst = 0;
+    if (!tt_probe_sd_read(sd, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!adv<BOOL (WINAPI *)(void *)>("IsValidSecurityDescriptor")(sd)) return FALSE;
     WORD control = 0;
-    memcpy(&control, (const BYTE *)sd + 2, 2);
+    tt_read_once(control, (const BYTE *)sd + 2);
     DWORD len = adv<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength")(sd);
-    std::vector<BYTE> mine(len);
-    if (control & 0x8000 /* SE_SELF_RELATIVE */) memcpy(mine.data(), sd, len);
-    else if (!adv<BOOL (WINAPI *)(void *, void *, DWORD *)>("MakeSelfRelativeSD")(sd, mine.data(), &len)) return FALSE;
+    if (len < 20 || len > (1u << 20)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return FALSE; }
+    struct FreeDeleter { void operator()(BYTE *p) const { free(p); } };
+    std::unique_ptr<BYTE, FreeDeleter> mine((BYTE *)malloc(len));
+    if (!mine) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (control & 0x8000 /* SE_SELF_RELATIVE */) {
+        if (!tt_mem_readable(sd, len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        memcpy(mine.get(), sd, len);
+        WORD copied_ctrl = 0;
+        memcpy(&copied_ctrl, mine.get() + 2, 2);
+        if (!(copied_ctrl & 0x8000) ||
+            !adv<BOOL (WINAPI *)(void *)>("IsValidSecurityDescriptor")(mine.get()) ||
+            adv<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength")(mine.get()) > len) {
+            tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */);
+            return FALSE;
+        }
+    } else {
+        DWORD sr_len = len;
+        if (!adv<BOOL (WINAPI *)(void *, void *, DWORD *)>("MakeSelfRelativeSD")(sd, mine.get(), &sr_len)) return FALSE;
+    }
     db_lock lk;
     if (!lk.ok) return FALSE;
     config c;
@@ -3977,7 +4156,7 @@ static WINAPI BOOL tt_SetServiceObjectSecurity(HANDLE h, DWORD what, void *sd)
     if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(obj, cur.data(), cur.size());
     HANDLE tok = caller_token();
-    BOOL ok = adv<BOOL (WINAPI *)(DWORD, void *, void **, const DWORD *, HANDLE)>("SetPrivateObjectSecurity")(what, mine.data(), &obj, scm ? scm_mapping : svc_mapping, tok);
+    BOOL ok = adv<BOOL (WINAPI *)(DWORD, void *, void **, const DWORD *, HANDLE)>("SetPrivateObjectSecurity")(what, mine.get(), &obj, scm ? scm_mapping : svc_mapping, tok);
     if (tok) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
     if (!ok) { tt_heap_free(obj); return FALSE; }
     std::string hex = to_hex((BYTE *)obj, adv<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength")(obj));
@@ -4243,7 +4422,7 @@ void deliver(tt_object *th, SERVICE_NOTIFY_2W_ *n, void *cb, const Sight &r, con
                 w.insert(w.end(), u.c_str(), u.c_str() + tt_wcslen(u.c_str()) + 1);
             }
             w.push_back(0);
-            list = (WCHAR *)tt_LocalAlloc(0, w.size() * sizeof(WCHAR));
+            list = (WCHAR *)tt_heap_alloc(w.size() * sizeof(WCHAR), false);
             if (list) memcpy(list, w.data(), w.size() * sizeof(WCHAR));
         } else {
             std::vector<char> a;
@@ -4253,7 +4432,7 @@ void deliver(tt_object *th, SERVICE_NOTIFY_2W_ *n, void *cb, const Sight &r, con
                 a.push_back('\0');
             }
             a.push_back('\0');
-            list = (WCHAR *)tt_LocalAlloc(0, a.size());
+            list = (WCHAR *)tt_heap_alloc(a.size(), false);
             if (list) memcpy(list, a.data(), a.size());
         }
     }
@@ -4261,7 +4440,7 @@ void deliver(tt_object *th, SERVICE_NOTIFY_2W_ *n, void *cb, const Sight &r, con
     memcpy(n->ServiceStatus, r.st, sizeof r.st);
     n->dwNotificationTriggered = r.bit;
     n->pszServiceNames = list;
-    if (!tt_queue_apc(th->u.thread.t, (void (WINAPI *)(ULONG_PTR))cb, (ULONG_PTR)n) && list) tt_LocalFree(list);
+    if (!tt_queue_apc(th->u.thread.t, (void (WINAPI *)(ULONG_PTR))cb, (ULONG_PTR)n) && list) tt_heap_free(list);
 }
 
 /* Sleeps until a file below <prefix>/services changes, a watched service's process ends or kick_watches() (bug: woke

@@ -2136,7 +2136,8 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
         PDH_STATUS st = validate_path_str(path_str, &obj, &desc, &pp);
         if (st != PDH_CSTATUS_VALID_DATA_) return st;
 
-        c = new counter();
+        c = new (std::nothrow) counter();
+        if (!c) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
         c->magic = CMAGIC;
         c->q = q;
         c->obj = obj;

@@ -2742,16 +2742,20 @@ static WINAPI BOOL tt_IsCatalogFile(HANDLE hFile, WCHAR *pwszFileName)
 static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, ULONG_PTR hProv, DWORD dwPublicVersion, DWORD dwEncodingType)
 {
     (void)hProv;
-    if (!pwszFileName) {
+    size_t wl = 0;
+    if (!pwszFileName || !tt_safe_cwcsnlen(pwszFileName, 32768, &wl)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (HANDLE)(intptr_t)-1;
     }
-    if (!*pwszFileName) {
+    if (!wl) {
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return (HANDLE)(intptr_t)-1;
     }
+    std::vector<WCHAR> path_snap(wl + 1);
+    memcpy(path_snap.data(), pwszFileName, wl * sizeof(WCHAR));
+    path_snap[wl] = 0;
     DWORD mode = fdwOpenFlags & 0xFFFF;
-    std::string w8 = w2u(pwszFileName);
+    std::string w8 = w2u(path_snap.data());
     char *u = tt_win_to_unix(w8.c_str());
     if (!u) {
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
@@ -2770,7 +2774,7 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
                 return (HANDLE)(intptr_t)-1;
             }
             file_exists = true;
-            if (!(mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) && st.st_size > 0) map_file_w(pwszFileName, existing);
+            if (!(mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) && st.st_size > 0) map_file_w(path_snap.data(), existing);
         }
     }
     if (mode == 4 /* CRYPTCAT_OPEN_EXISTING */ && !file_exists) {
@@ -2782,13 +2786,13 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
         return (HANDLE)(intptr_t)-1;
     }
     if (mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) {
-        DWORD e = tt_save_file(pwszFileName, "", 0, 7, true);
+        DWORD e = tt_save_file(path_snap.data(), "", 0, 7, true);
         if (e) {
             tt_set_last_error(e);
             return (HANDLE)(intptr_t)-1;
         }
     } else if (!file_exists) {
-        DWORD e = tt_save_file(pwszFileName, "", 0, 7, false);
+        DWORD e = tt_save_file(path_snap.data(), "", 0, 7, false);
         if (e) {
             tt_set_last_error(e);
             return (HANDLE)(intptr_t)-1;
@@ -2800,8 +2804,7 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return (HANDLE)(intptr_t)-1;
     }
-    size_t wl = 0; while (pwszFileName[wl]) wl++;
-    s->path_w.assign(pwszFileName, pwszFileName + wl + 1);
+    s->path_w = std::move(path_snap);
     s->unix_path = std::move(upath);
     s->hprov = hProv;
     s->open_flags = fdwOpenFlags;

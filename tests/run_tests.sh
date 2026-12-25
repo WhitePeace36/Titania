@@ -6780,6 +6780,7 @@ assert (after[0] & termios.ICRNL) == (before[0] & termios.ICRNL), (before[0], af
 assert (after[3] & (termios.ICANON | termios.ECHO | termios.ISIG)) == (before[3] & (termios.ICANON | termios.ECHO | termios.ISIG)), (before[3], after[3])
 print("TEST_H13_W8D_TTY OK")
 '
+run "test_h13_w9a1_svc_1440 (Hunt-13 Wave 9A-1: H13D-2/3/4 services, H13D-5/6/12/13 dbghelp, H13D-8/15 setupapi_inf, H13D-14 wintrust_cat, H13D-18 nothrow)" "TEST_H13_W9A1_SVC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w9a1_svc_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

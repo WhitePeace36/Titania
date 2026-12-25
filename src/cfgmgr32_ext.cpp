@@ -3718,7 +3718,8 @@ static HRESULT create_object_query_impl(DWORD type, const std::vector<std::u16st
     if (params_len && (!params || params_len > 64 || !tt_mem_readable(params, params_len * sizeof(DEV_QUERY_PARAMETER_))))
         return E_INVALIDARG;
 
-    auto *ctx = new DevQueryCtx();
+    auto *ctx = new (std::nothrow) DevQueryCtx();
+    if (!ctx) return E_OUTOFMEMORY;
     ctx->type = type;
     ctx->flags = flags;
     ctx->callback = callback;

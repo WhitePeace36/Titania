@@ -36,6 +36,7 @@
 #include "util/sized_read.h"
 #include "util/reg_list.h"
 #include "util/copy_over.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -571,7 +572,8 @@ Inf *parse_inf(const ustr &path, UINT style, UINT *err_line, DWORD &err)
     std::string data;
     if (!read_file(path, data, err)) return nullptr;
     ustr text = decode_text(data);
-    Inf *f = new Inf;
+    Inf *f = new (std::nothrow) Inf;
+    if (!f) { err = ERR_NOT_ENOUGH_MEMORY; return nullptr; }
     f->path = path;
     Parser ps;
     ps.start = text.c_str(); ps.end = text.c_str() + text.size(); ps.file = f;
@@ -708,18 +710,22 @@ ustr subst(const Inf *f, const ustr &text)
 /* copy out with SetupAPI buffer semantics: sizes in characters including the terminator */
 BOOL out_w(const ustr &s, WCHAR *buf, DWORD size, DWORD *req)
 {
+    if (req && !tt_mem_writable(req, sizeof *req)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (req) *req = (DWORD)s.size() + 1;
     if (!buf) return TRUE;
     if (size <= s.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, (s.size() + 1) * sizeof(WCHAR))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     memcpy(buf, s.c_str(), (s.size() + 1) * 2);
     return TRUE;
 }
 BOOL out_a(const ustr &s, char *buf, DWORD size, DWORD *req)
 {
+    if (req && !tt_mem_writable(req, sizeof *req)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     std::string a = u16_to_ansi(s);
     if (req) *req = (DWORD)a.size() + 1;
     if (!buf) return TRUE;
     if (size <= a.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, a.size() + 1)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     memcpy(buf, a.c_str(), a.size() + 1);
     return TRUE;
 }
@@ -1004,7 +1010,7 @@ WINAPI BOOL tt_SetupGetIntField(INFCONTEXT *ctx, DWORD i, INT *result)
     InfCtxPin pin;
     const ustr *s = ctx_field(ctx, i, pin);
     if (!s) return FALSE;
-    if (!result) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!result || !tt_mem_writable(result, sizeof *result)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     std::string v = u8(subst(pin.get(), *s));
     if (v.empty()) { *result = 0; set_error(0); return TRUE; }   /* an optional (empty) field is 0 */
     char *end;
@@ -1031,12 +1037,13 @@ ustr multi_sz(const InfCtxPin &pin, DWORD i)
 WINAPI BOOL tt_SetupGetMultiSzFieldW(INFCONTEXT *ctx, DWORD i, WCHAR *buf, DWORD size, DWORD *req)
 {
     InfCtxPin pin;
-    if (!i) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!i || (req && !tt_mem_writable(req, sizeof *req))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!ctx_field(ctx, i, pin)) return FALSE;
     ustr m = multi_sz(pin, i);
     if (req) *req = (DWORD)m.size();
     if (!buf) { set_error(0); return TRUE; }
     if (size < m.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, m.size() * sizeof(WCHAR))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     memcpy(buf, m.data(), m.size() * 2);
     set_error(0);
     return TRUE;
@@ -1044,7 +1051,7 @@ WINAPI BOOL tt_SetupGetMultiSzFieldW(INFCONTEXT *ctx, DWORD i, WCHAR *buf, DWORD
 WINAPI BOOL tt_SetupGetMultiSzFieldA(INFCONTEXT *ctx, DWORD i, char *buf, DWORD size, DWORD *req)
 {
     InfCtxPin pin;
-    if (!i) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!i || (req && !tt_mem_writable(req, sizeof *req))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!ctx_field(ctx, i, pin)) return FALSE;
     ustr m = multi_sz(pin, i);
     std::string a;
@@ -1056,6 +1063,7 @@ WINAPI BOOL tt_SetupGetMultiSzFieldA(INFCONTEXT *ctx, DWORD i, char *buf, DWORD 
     if (req) *req = (DWORD)a.size();
     if (!buf) { set_error(0); return TRUE; }
     if (size < a.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, a.size())) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     memcpy(buf, a.data(), a.size());
     set_error(0);
     return TRUE;
@@ -1063,7 +1071,7 @@ WINAPI BOOL tt_SetupGetMultiSzFieldA(INFCONTEXT *ctx, DWORD i, char *buf, DWORD 
 WINAPI BOOL tt_SetupGetBinaryField(INFCONTEXT *ctx, DWORD i, BYTE *buf, DWORD size, DWORD *req)
 {
     InfCtxPin pin;
-    if (!i) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!i || (req && !tt_mem_writable(req, sizeof *req))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!ctx_field(ctx, i, pin)) return FALSE;
     const Inf *f = pin.get();
     const Line *l = f->line(pin.c.Section, pin.c.Line);
@@ -1079,7 +1087,8 @@ WINAPI BOOL tt_SetupGetBinaryField(INFCONTEXT *ctx, DWORD i, BYTE *buf, DWORD si
     if (req) *req = (DWORD)out.size();
     if (buf) {
         if (size < out.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
-        memcpy(buf, out.data(), out.size());
+        if (!out.empty() && !tt_mem_writable(buf, out.size())) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        if (!out.empty()) memcpy(buf, out.data(), out.size());
     }
     set_error(0);
     return TRUE;
@@ -2725,6 +2734,14 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
     tt_cab_from_fd(cab, fd);
     if (!cab.open()) { close(fd); set_error(ERR_INVALID_DATA); return FALSE; }
     if (!file_cb_readable(cb, ctx)) { close(fd); set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    HANDLE out = (HANDLE)-1;
+    struct CabGuard { int *fd; HANDLE *out; };
+    CabGuard cab_guard = { &fd, &out };
+    tt::UnwindUndo cab_undo(&cab_guard, [](void *p) {
+        auto *g = (CabGuard *)p;
+        if (*g->out != (HANDLE)-1) { tt_handle_close(*g->out); *g->out = (HANDLE)-1; }
+        if (*g->fd >= 0) { close(*g->fd); *g->fd = -1; }
+    });
     ustr full = full_path(cabw), dir = dir_of(full);
     if (!dir.empty() && dir.back() != u'\\') dir += u'\\';
     CABINET_INFO_W ci = { wc(dir), W(u""), W(u""), cab.set_id, cab.index };
@@ -2739,7 +2756,6 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
     bool aborted = false;
     DWORD abort_err = 0;
     size_t cur = (size_t)-1;
-    HANDLE out = (HANDLE)-1;
     ustr target;
     bool write_err = false;
     std::vector<bool> asked(cab.files.size());
@@ -2750,8 +2766,9 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         if (k32<dd_t>("DosDateTimeToFileTime")(f.date, f.time, &lt) && k32<lf_t>("LocalFileTimeToFileTime")(&lt, &ft))
             k32<sft_t>("SetFileTime")(out, nullptr, nullptr, &ft);
         if (tt_handle_close_error(out)) write_err = true;
-        k32<ch_t>("CloseHandle")(out);
+        HANDLE h = out;
         out = (HANDLE)-1;
+        k32<ch_t>("CloseHandle")(h);
         k32<sfa_t>("SetFileAttributesW")(wc(target), f.attribs & 0x27 ? f.attribs & 0x27 : 0x80);
         FILEPATHS_W fp = { wc(target), wc(cabw), write_err ? (UINT)ERR_FILE_CORRUPT : 0u, 0 };
         UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
@@ -2851,8 +2868,9 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         if (last) { cur = (size_t)-1; if (!finish(idx)) return false; return drain(); }
         return true;
     });
-    if (out != (HANDLE)-1) { k32<ch_t>("CloseHandle")(out); k32<sfa_t>("SetFileAttributesW")(wc(target), 0x80); }   /* a damaged cabinet: the part of the file that came out */
-    close(fd);
+    cab_undo.end();
+    if (out != (HANDLE)-1) { HANDLE h = out; out = (HANDLE)-1; k32<ch_t>("CloseHandle")(h); k32<sfa_t>("SetFileAttributesW")(wc(target), 0x80); }   /* a damaged cabinet: the part of the file that came out */
+    if (fd >= 0) { close(fd); fd = -1; }
     if (aborted) { set_error(abort_err ? abort_err : ERR_CANCELLED); return FALSE; }
     if (!ok) { set_error(ERR_INVALID_DATA); return FALSE; }
     set_error(0);
@@ -3201,28 +3219,46 @@ void get_sz(HKEY k, const char16_t *name, WCHAR *s, size_t n)
 }
 WINAPI BOOL tt_SetupRegisterOsComponent(const SETUP_OS_COMPONENT_DATA *comp, const SETUP_OS_EXCEPTION_DATA *exc)
 {
-    if (!comp || !exc || comp->SizeOfStruct != sizeof *comp || exc->SizeOfStruct != sizeof *exc) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!comp || !exc || !tt_mem_readable(comp, sizeof *comp) || !tt_mem_readable(exc, sizeof *exc)) {
+        set_error(ERR_INVALID_PARAMETER); return FALSE;
+    }
+    SETUP_OS_COMPONENT_DATA c_snap;
+    SETUP_OS_EXCEPTION_DATA e_snap;
+    memcpy(&c_snap, comp, sizeof c_snap);
+    memcpy(&e_snap, exc, sizeof e_snap);
+    if (c_snap.SizeOfStruct != sizeof c_snap || e_snap.SizeOfStruct != sizeof e_snap) {
+        set_error(ERR_INVALID_PARAMETER); return FALSE;
+    }
     HKEY k;
-    ustr path = ustr(OSC_KEY) + u"\\" + guid_str(comp->ComponentGuid);
+    ustr path = ustr(OSC_KEY) + u"\\" + guid_str(c_snap.ComponentGuid);
     if (LONG e = adv<rcreate_t>("RegCreateKeyExW")(HKLM_, wc(path), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr)) { set_error((DWORD)e); return FALSE; }
-    DWORD ver = (DWORD)comp->VersionMajor << 16 | comp->VersionMinor;
-    set_sz(k, u"FriendlyName", comp->FriendlyName, 64);
+    DWORD ver = (DWORD)c_snap.VersionMajor << 16 | c_snap.VersionMinor;
+    set_sz(k, u"FriendlyName", c_snap.FriendlyName, 64);
     adv<rset_t>("RegSetValueExW")(k, W(u"Version"), 0, 4, (const BYTE *)&ver, 4);
-    set_sz(k, u"ExceptionInfName", exc->ExceptionInfName, MAX_PATH_);
-    set_sz(k, u"CatalogFileName", exc->CatalogFileName, MAX_PATH_);
+    set_sz(k, u"ExceptionInfName", e_snap.ExceptionInfName, MAX_PATH_);
+    set_sz(k, u"CatalogFileName", e_snap.CatalogFileName, MAX_PATH_);
     adv<rclose_t>("RegCloseKey")(k);
     set_error(0);
     return TRUE;
 }
 WINAPI BOOL tt_SetupQueryRegisteredOsComponent(const GUID_ *guid, SETUP_OS_COMPONENT_DATA *comp, SETUP_OS_EXCEPTION_DATA *exc)
 {
-    if (!guid || !comp || !exc || comp->SizeOfStruct != sizeof *comp || exc->SizeOfStruct != sizeof *exc) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!guid || !comp || !exc || !tt_mem_readable(guid, sizeof *guid) ||
+        !tt_mem_writable(comp, sizeof *comp) || !tt_mem_writable(exc, sizeof *exc)) {
+        set_error(ERR_INVALID_PARAMETER); return FALSE;
+    }
+    GUID_ g_snap;
+    DWORD csz = 0, esz = 0;
+    memcpy(&g_snap, guid, sizeof g_snap);
+    memcpy(&csz, &comp->SizeOfStruct, sizeof csz);
+    memcpy(&esz, &exc->SizeOfStruct, sizeof esz);
+    if (csz != sizeof *comp || esz != sizeof *exc) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     HKEY k;
-    ustr path = ustr(OSC_KEY) + u"\\" + guid_str(*guid);
+    ustr path = ustr(OSC_KEY) + u"\\" + guid_str(g_snap);
     if (adv<ropen_t>("RegOpenKeyExW")(HKLM_, wc(path), 0, 0x20019, &k)) { set_error(ERR_NOT_FOUND); return FALSE; }
     DWORD ver = 0, sz = 4;
     adv<rquery_t>("RegQueryValueExW")(k, W(u"Version"), nullptr, nullptr, (BYTE *)&ver, &sz);
-    comp->ComponentGuid = *guid;
+    comp->ComponentGuid = g_snap;
     comp->VersionMajor = (WORD)(ver >> 16); comp->VersionMinor = (WORD)ver;
     get_sz(k, u"FriendlyName", comp->FriendlyName, 64);
     get_sz(k, u"ExceptionInfName", exc->ExceptionInfName, MAX_PATH_);
@@ -3233,8 +3269,10 @@ WINAPI BOOL tt_SetupQueryRegisteredOsComponent(const GUID_ *guid, SETUP_OS_COMPO
 }
 WINAPI BOOL tt_SetupUnRegisterOsComponent(const GUID_ *guid)
 {
-    if (!guid) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    ustr path = ustr(OSC_KEY) + u"\\" + guid_str(*guid);
+    if (!guid || !tt_mem_readable(guid, sizeof *guid)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    GUID_ g_snap;
+    memcpy(&g_snap, guid, sizeof g_snap);
+    ustr path = ustr(OSC_KEY) + u"\\" + guid_str(g_snap);
     LONG e = adv<LONG (WINAPI *)(HKEY, const WCHAR *)>("RegDeleteKeyW")(HKLM_, wc(path));
     if (e) { set_error(e == 2 ? ERR_NOT_FOUND : (DWORD)e); return FALSE; }
     set_error(0);

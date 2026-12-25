@@ -40,6 +40,8 @@
 #include <unistd.h>
 #include "com.h"
 #include "util/copy_over.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include <new>
 typedef uint32_t ULONG32;
 struct FILETIME { DWORD dwLowDateTime, dwHighDateTime; };
@@ -3456,9 +3458,17 @@ HANDLE find_file_in_path_open(const std::string &file_name, const std::string &s
         tried.push_back(full_utf8);
 
         if (cb) {
+            tt::UnwindUndo close_h(h, [](void *p) { tt_handle_close((HANDLE)p); });
             BOOL accepted = FALSE;
-            if constexpr (sizeof(C) == 1) { tt::UA a(full_utf8.c_str(), tt_file_cp()); accepted = cb(h, a.c_str() ? a.c_str() : "", caller_data); }
-            else accepted = cb(h, wtmp, caller_data);
+            if constexpr (sizeof(C) == 1) {
+                tt::UA a(full_utf8.c_str(), tt_file_cp());
+                tt::AppCall ac;
+                accepted = cb(h, a.c_str() ? a.c_str() : "", caller_data);
+            } else {
+                tt::AppCall ac;
+                accepted = cb(h, wtmp, caller_data);
+            }
+            close_h.end();
             if (!accepted) { ch(h); return NULL; }
         }
         bool wrote = false;
@@ -5991,11 +6001,13 @@ static thread_local gmb32_t g_sw32_gmb = nullptr;
 static WINAPI BOOL sw32_rd_thunk(HANDLE process, DWORD64 addr, void *buf, DWORD n, DWORD *got)
 {
     if (!g_sw32_rd || addr > 0xFFFFFFFFull) return FALSE;
+    tt::AppCall ac;
     return g_sw32_rd(process, (DWORD)addr, buf, n, got);
 }
 static WINAPI DWORD64 sw32_gmb_thunk(HANDLE process, DWORD64 addr)
 {
     if (!g_sw32_gmb || addr > 0xFFFFFFFFull) return 0;
+    tt::AppCall ac;
     return (DWORD64)g_sw32_gmb(process, (DWORD)addr);
 }
 static WINAPI BOOL tt_StackWalk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME_ *f, void *ctx, read_mem32_t rd, void *fta, void *gmb, void *tr)
@@ -6009,18 +6021,28 @@ static WINAPI BOOL tt_StackWalk(DWORD machine, HANDLE process, HANDLE thread, ST
     STACKFRAME64_ f64 = {};
     f64.AddrPC.Offset = f->AddrPC.Offset; f64.AddrFrame.Offset = f->AddrFrame.Offset; f64.AddrStack.Offset = f->AddrStack.Offset;
     f64.Reserved[0] = f->Reserved[0];
-    read_mem32_t prev_rd = g_sw32_rd;
-    gmb32_t prev_gmb = g_sw32_gmb;
+    struct Sw32Saved { read_mem32_t rd; gmb32_t gmb; };
+    Sw32Saved saved;
+    tt::UnwindUndo sw32_undo(
+        [&]() -> void * { saved = { g_sw32_rd, g_sw32_gmb }; return &saved; },
+        [](void *p) {
+            auto *s = (Sw32Saved *)p;
+            g_sw32_rd = s->rd;
+            g_sw32_gmb = s->gmb;
+        });
     g_sw32_rd = rd;
     g_sw32_gmb = (gmb32_t)gmb;
     BOOL r = walk(machine, process, thread, &f64, ctx,
                   rd ? sw32_rd_thunk : nullptr, nullptr,
                   gmb ? (void *)sw32_gmb_thunk : nullptr);
-    g_sw32_rd = prev_rd;
-    g_sw32_gmb = prev_gmb;
+    sw32_undo.back();
+    g_sw32_rd = saved.rd;
+    g_sw32_gmb = saved.gmb;
+    sw32_undo.end();
     f->AddrPC.Offset = (DWORD)f64.AddrPC.Offset; f->AddrFrame.Offset = (DWORD)f64.AddrFrame.Offset; f->AddrStack.Offset = (DWORD)f64.AddrStack.Offset;
     f->AddrReturn.Offset = (DWORD)f64.AddrReturn.Offset; f->AddrPC.Mode = f->AddrFrame.Mode = f->AddrStack.Mode = f->AddrReturn.Mode = 3;
-    f->FuncTableEntry = (r && fta) ? ((fta32_t)fta)(process, (DWORD)f64.AddrPC.Offset) : nullptr;
+    if (r && fta) { tt::AppCall ac; f->FuncTableEntry = ((fta32_t)fta)(process, (DWORD)f64.AddrPC.Offset); }
+    else f->FuncTableEntry = nullptr;
     for (int i = 0; i < 4; i++) f->Params[i] = (DWORD)f64.Params[i];
     f->Reserved[0] = (DWORD)f64.Reserved[0]; f->Far = FALSE; f->Virtual = TRUE;
     return r;
@@ -6120,6 +6142,8 @@ static WINAPI IMAGE_NT_HEADERS *tt_ImageNtHeader(void *base)
  * NULL for data at base + rva (a mapped image, the headers, the certificates) and untouched if no section has it */
 static WINAPI void *tt_ImageDirectoryEntryToDataEx(void *base, BOOLEAN mapped, USHORT entry, ULONG *size, IMAGE_SECTION_HEADER **found)
 {
+    if (size && !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (found && !tt_mem_writable(found, sizeof *found)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     if (size) *size = 0;
     if (!base) { tt_set_last_error(ERROR_INVALID_HANDLE_); return nullptr; }
     const uint8_t *nt = tt_pe_probe_nt(base);
@@ -6264,10 +6288,12 @@ void read_stack(thread_dump &t, ULONG64 sp, ULONG64 base)
     t.stack.resize((size_t)len);
 #if defined(__SANITIZE_ADDRESS__)
     if (tt_mem_readable((void *)lo, (size_t)len)) copy_raw(t.stack.data(), (const uint8_t *)lo, (size_t)len);
-#else
-    if (tt_mem_readable((void *)lo, (size_t)len)) memcpy(t.stack.data(), (void *)lo, (size_t)len);
-#endif
     else t.stack.clear();
+#else
+    if (!tt_mem_readable((const void *)(uintptr_t)lo, (size_t)len) ||
+        !tt_peek_copy(t.stack.data(), (const void *)(uintptr_t)lo, (size_t)len))
+        t.stack.clear();
+#endif
 }
 struct module_dump { ULONG64 base; ULONG32 size, checksum, stamp; std::string name; std::vector<uint8_t> cv; };
 
@@ -6575,8 +6601,15 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                     }
                 }
             }
-            ULONG64 stack_base = t.teb ? *(ULONG_PTR *)((uint8_t *)tbi.TebBaseAddress + (TT_64 ? 8 : 4)) : 0;   /* NT_TIB.StackBase */
+            auto read_stack_base = [](void *teb_addr) -> ULONG64 {
+                if (!teb_addr) return 0;
+                const void *sbp = (const uint8_t *)teb_addr + (TT_64 ? 8 : 4);
+                ULONG_PTR sb = 0;
+                return (tt_mem_readable(sbp, sizeof sb) && tt_peek_copy(&sb, sbp, sizeof sb)) ? (ULONG64)sb : 0;
+            };
+            ULONG64 stack_base = 0;
             if (id == self_tid) {
+                stack_base = read_stack_base(tbi.TebBaseAddress);
                 alignas(16) CONTEXT c = {};
                 c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;
                 tt_capture_context_self(&c);
@@ -6588,6 +6621,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                 if (api<sr_t>("kernel32", "SuspendThread")(h) == (DWORD)-1) { tt_handle_close(h); continue; }
                 bool got = api<gtc_t>("kernel32", "GetThreadContext")(h, &c);
                 t.ctx = c;
+                if (got) stack_base = read_stack_base(tbi.TebBaseAddress);
                 api<sr_t>("kernel32", "ResumeThread")(h);
                 if (!got) { tt_handle_close(h); continue; }
             }
