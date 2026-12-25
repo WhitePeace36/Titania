@@ -1240,7 +1240,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = pci->GetClassInfo(&co_ti); }
         ax_safe_release(pci);
-        if (hr < 0 || !co_ti || !tt_probe_com_iface(co_ti, 12, true)) {
+        if (hr < 0 || !co_ti || !tt_probe_com_iface(co_ti, 21, true)) {
             ax_safe_release(co_ti);
             return false;
         }
@@ -1267,7 +1267,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
             { tt::AppCall app; co_ti->ReleaseTypeAttr(ta); }
         }
         ax_safe_release(co_ti);
-        if (!src_ti || !tt_probe_com_iface(src_ti, 12, true)) {
+        if (!src_ti || !tt_probe_com_iface(src_ti, 21, true)) {
             ax_safe_release(src_ti);
             return false;
         }

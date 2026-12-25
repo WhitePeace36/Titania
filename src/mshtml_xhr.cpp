@@ -224,6 +224,102 @@ static void deliver_xhr_msg(HtmlXhrObj *x, WPARAM wp);
 static void deliver_xdr_msg(HtmlXdrObj *x, WPARAM wp);
 static void release_xhr_obj(HtmlXhrObj *x);
 static void release_xdr_obj(HtmlXdrObj *x);
+static void detach_xhr_req_locked(void *p, unsigned gen);
+static void detach_xdr_req_locked(void *p, unsigned gen);
+static void release_xhr_obj_void(void *p) { if (p) release_xhr_obj(static_cast<HtmlXhrObj *>(p)); }
+static void release_xdr_obj_void(void *p) { if (p) release_xdr_obj(static_cast<HtmlXdrObj *>(p)); }
+
+/* Track in-flight TEB-less background workers per apartment HWND so apartment
+ * teardown cancels HTTP requests and releases COM/DOM objects on the apartment
+ * thread (never calling COM Release() on a TEB-less host pthread or leaking). */
+struct AptWorkerSlot {
+    LONG refs = 1;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    HWND hwnd = nullptr;
+    void *obj = nullptr;
+    unsigned gen = 0;
+    void (*detach_locked)(void *obj, unsigned gen) = nullptr;
+    void (*release_on_apt)(void *obj) = nullptr;
+    tt_http_req *req = nullptr;
+    bool claimed = false;
+
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_mutex_destroy(&mu);
+            delete this;
+        }
+    }
+};
+
+static pthread_mutex_t g_apt_jobs_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, std::vector<AptWorkerSlot *>> &apt_worker_map()
+{
+    static auto *m = new std::unordered_map<HWND, std::vector<AptWorkerSlot *>>();
+    return *m;
+}
+
+static void apt_worker_register(HWND h, AptWorkerSlot *s)
+{
+    s->addref();
+    tt::ScopedLock gl(g_apt_jobs_mu);
+    apt_worker_map()[h].push_back(s);
+}
+
+static void apt_worker_unregister(HWND h, AptWorkerSlot *s)
+{
+    bool removed = false;
+    {
+        tt::ScopedLock gl(g_apt_jobs_mu);
+        auto &mp = apt_worker_map();
+        auto it = mp.find(h);
+        if (it != mp.end()) {
+            auto &v = it->second;
+            for (size_t i = 0; i < v.size(); i++) {
+                if (v[i] == s) {
+                    v[i] = v.back();
+                    v.pop_back();
+                    removed = true;
+                    break;
+                }
+            }
+            if (v.empty()) mp.erase(it);
+        }
+    }
+    if (removed) s->release();
+}
+
+static void apt_workers_destroy(HWND h)
+{
+    std::vector<AptWorkerSlot *> slots;
+    {
+        tt::ScopedLock gl(g_apt_jobs_mu);
+        auto &mp = apt_worker_map();
+        auto it = mp.find(h);
+        if (it != mp.end()) {
+            slots.swap(it->second);
+            mp.erase(it);
+        }
+    }
+    for (AptWorkerSlot *s : slots) {
+        void *drop_obj = nullptr;
+        void (*drop_fn)(void *) = nullptr;
+        {
+            tt::ScopedLock sl(s->mu);
+            if (!s->claimed) {
+                s->claimed = true;
+                drop_obj = s->obj;
+                drop_fn = s->release_on_apt;
+                s->obj = nullptr;
+                if (s->detach_locked && drop_obj) s->detach_locked(drop_obj, s->gen);
+                if (s->req) tt_http_cancel(s->req);
+            }
+        }
+        if (drop_fn) drop_fn(drop_obj);
+        s->release();
+    }
+}
 
 struct MshtmlTimerEntry {
     LONG id = 0;
@@ -325,10 +421,62 @@ static void set_thread_mshtml_wnd(HWND h)
     if (g_mshtml_wnd_key_ok) pthread_setspecific(g_mshtml_wnd_key, (void *)h);
 }
 
+/* Thread-exit FLS hook: user32 destroys thread windows with DESTROY_THREAD_END
+ * (skipping WM_DESTROY), so destroying TTMSHTMLASYNC from FLS ensures WM_DESTROY
+ * runs synchronously on the exiting apartment thread while TEB & COM are live. */
+static pthread_once_t g_mshtml_fls_once = PTHREAD_ONCE_INIT;
+static DWORD g_mshtml_fls_idx = 0xFFFFFFFFu;
+
+static WINAPI void mshtml_apt_fls_cb(void *val)
+{
+    HWND h = (HWND)val;
+    if (!h || get_thread_mshtml_wnd() != h) return;
+    typedef BOOL (WINAPI *destroy_fn)(HWND);
+    static void *destroy_slot_;
+    destroy_fn const destroy_w = (destroy_fn)tt_cached_builtin(&destroy_slot_, "user32", "DestroyWindow");
+    if (destroy_w) destroy_w(h);
+}
+
+static void init_mshtml_fls_idx()
+{
+    typedef DWORD (WINAPI *fls_alloc_fn)(void *);
+    static void *slot_;
+    fls_alloc_fn const fn = (fls_alloc_fn)tt_cached_builtin(&slot_, "kernel32", "FlsAlloc");
+    if (fn) g_mshtml_fls_idx = fn((void *)mshtml_apt_fls_cb);
+}
+
+static void set_thread_mshtml_fls(HWND h)
+{
+    pthread_once(&g_mshtml_fls_once, init_mshtml_fls_idx);
+    if (g_mshtml_fls_idx == 0xFFFFFFFFu) return;
+    typedef BOOL (WINAPI *fls_set_fn)(DWORD, void *);
+    static void *slot_;
+    fls_set_fn const fn = (fls_set_fn)tt_cached_builtin(&slot_, "kernel32", "FlsSetValue");
+    if (fn) fn(g_mshtml_fls_idx, (void *)h);
+}
+
+static void clear_thread_mshtml_fls(HWND h)
+{
+    if (g_mshtml_fls_idx == 0xFFFFFFFFu) return;
+    typedef void *(WINAPI *fls_get_fn)(DWORD);
+    typedef BOOL (WINAPI *fls_set_fn)(DWORD, void *);
+    static void *gslot_;
+    static void *sslot_;
+    fls_get_fn const gfn = (fls_get_fn)tt_cached_builtin(&gslot_, "kernel32", "FlsGetValue");
+    fls_set_fn const sfn = (fls_set_fn)tt_cached_builtin(&sslot_, "kernel32", "FlsSetValue");
+    if (gfn && sfn && gfn(g_mshtml_fls_idx) == (void *)h) sfn(g_mshtml_fls_idx, nullptr);
+}
+
 static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x0002u /* WM_DESTROY */) {
-        if (get_thread_mshtml_wnd() == h) set_thread_mshtml_wnd(nullptr);
+        if (get_thread_mshtml_wnd() == h) {
+            set_thread_mshtml_wnd(nullptr);
+            clear_thread_mshtml_fls(h);
+        }
+        /* Tear down tracked background workers BEFORE draining the queue so any
+         * message posted just before slot->claimed=true is caught below. */
+        apt_workers_destroy(h);
         MSG_x m{};
         while (tt_user_take_msg(&m, h, WM_MSHTML_DOC_READY, WM_MSHTML_TASK)) {
             if (!m.lParam) continue;
@@ -440,6 +588,7 @@ static HWND mshtml_thread_window()
     }
     HWND w = create(0, kCls, kCls, 0, 0, 0, 0, 0, (HWND)(intptr_t)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
     set_thread_mshtml_wnd(w);
+    if (w) set_thread_mshtml_fls(w);
     return w;
 }
 
@@ -708,35 +857,42 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
     }, j, [](void *p) { delete static_cast<StorageJob *>(p); });
 }
 
-struct AsyncFetchJob {
+struct AsyncFetchDelivery {
+    void (*cb)(bool ok, tt::TryBuf body, void *ctx) = nullptr;
+    void (*cancel)(void *ctx) = nullptr;
+    void *ctx = nullptr;
+    bool ok = false;
+    tt::TryBuf body;
+};
+
+struct AsyncFetchWorkerArg {
+    AptWorkerSlot *slot = nullptr;
     HWND hwnd = nullptr;
     std::string url_utf8;
     void (*cb)(bool ok, tt::TryBuf body, void *ctx) = nullptr;
     void (*cancel)(void *ctx) = nullptr;
-    void *ctx = nullptr;
-    bool picture = false, ok = false;
-    tt::TryBuf body;
+    bool picture = false;
 };
 
 static void async_fetch_deliver(void *p)
 {
-    auto *j = static_cast<AsyncFetchJob *>(p);
-    if (!j) return;
-    auto cb = j->cb;
-    bool ok = j->ok;
-    tt::TryBuf body = std::move(j->body);
-    void *ctx = j->ctx;
-    delete j;
+    auto *d = static_cast<AsyncFetchDelivery *>(p);
+    if (!d) return;
+    auto cb = d->cb;
+    bool ok = d->ok;
+    tt::TryBuf body = std::move(d->body);
+    void *ctx = d->ctx;
+    delete d;
     if (cb) cb(ok, std::move(body), ctx);
 }
 
 static void async_fetch_cancel(void *p)
 {
-    auto *j = static_cast<AsyncFetchJob *>(p);
-    if (!j) return;
-    auto cancel = j->cancel;
-    void *ctx = j->ctx;
-    delete j;
+    auto *d = static_cast<AsyncFetchDelivery *>(p);
+    if (!d) return;
+    auto cancel = d->cancel;
+    void *ctx = d->ctx;
+    delete d;
     if (cancel) cancel(ctx);
 }
 
@@ -744,33 +900,90 @@ static HRESULT read_http_body_all(tt_http_req *r, tt::TryBuf &out);
 
 static void *async_fetch_worker(void *arg)
 {
-    auto *j = static_cast<AsyncFetchJob *>(arg);
-    if (!j) return nullptr;
+    auto *warg = static_cast<AsyncFetchWorkerArg *>(arg);
+    if (!warg) return nullptr;
+    AptWorkerSlot *slot = warg->slot;
+    HWND hwnd = warg->hwnd;
+    std::string url_utf8 = std::move(warg->url_utf8);
+    auto cb = warg->cb;
+    auto cancel = warg->cancel;
+    bool picture = warg->picture;
+    delete warg;
+
+    bool early_done = false;
+    {
+        tt::ScopedLock sl(slot->mu);
+        early_done = slot->claimed;
+    }
+    if (early_done) {
+        slot->release();
+        return nullptr;
+    }
+
     tt_http_req req;
-    req.url = j->url_utf8;
+    req.url = std::move(url_utf8);
     req.method = "GET";
     req.share = tt_http_share_global();
     req.connect_ms = 10000;
     req.recv_ms = 10000;
     req.follow = true;
-    if (tt_http_start(&req) && tt_http_wait_headers(&req)) {
-        std::string sniff, type;
-        const bool forbidden = j->picture && !tt_http_query(&req, 65535 /* HTTP_QUERY_CUSTOM */, "X-Content-Type-Options", nullptr, sniff) &&
-            tt_ascii_ieq(sniff, "nosniff") && (tt_http_query(&req, 1 /* HTTP_QUERY_CONTENT_TYPE */, nullptr, nullptr, type) || strncasecmp(type.c_str(), "image/", 6));
-        if (!forbidden) {
-            if (!j->picture) {
-                j->ok = true;
-            } else {
-                j->ok = read_http_body_all(&req, j->body) >= 0;
-                if (!j->ok) j->body = tt::TryBuf();
+    bool ok = false;
+    tt::TryBuf body;
+    bool started = tt_http_start(&req);
+    if (started) {
+        bool aborted = false;
+        {
+            tt::ScopedLock sl(slot->mu);
+            if (slot->claimed) aborted = true;
+            else slot->req = &req;
+        }
+        if (!aborted && tt_http_wait_headers(&req)) {
+            std::string sniff, type;
+            const bool forbidden = picture && !tt_http_query(&req, 65535 /* HTTP_QUERY_CUSTOM */, "X-Content-Type-Options", nullptr, sniff) &&
+                tt_ascii_ieq(sniff, "nosniff") && (tt_http_query(&req, 1 /* HTTP_QUERY_CONTENT_TYPE */, nullptr, nullptr, type) || strncasecmp(type.c_str(), "image/", 6));
+            if (!forbidden) {
+                if (!picture) {
+                    ok = true;
+                } else {
+                    ok = read_http_body_all(&req, body) >= 0;
+                    if (!ok) body = tt::TryBuf();
+                }
             }
         }
     }
-    auto *t = new (std::nothrow) MshtmlPostedTask{ async_fetch_deliver, j, async_fetch_cancel };
-    if (!t || !tt_post_native(j->hwnd, WM_MSHTML_TASK, 0, (LPARAM)t)) {
-        delete t;
-        async_fetch_cancel(j);
+
+    bool unreg = false;
+    {
+        tt::ScopedLock sl(slot->mu);
+        slot->req = nullptr;
+        if (!slot->claimed) {
+            auto *d = new (std::nothrow) AsyncFetchDelivery();
+            auto *t = d ? new (std::nothrow) MshtmlPostedTask{ async_fetch_deliver, d, async_fetch_cancel } : nullptr;
+            if (d && t) {
+                d->cb = cb;
+                d->cancel = cancel;
+                d->ctx = slot->obj;
+                d->ok = ok;
+                d->body = std::move(body);
+                if (tt_post_native(hwnd, WM_MSHTML_TASK, 0, (LPARAM)t)) {
+                    slot->claimed = true;
+                    slot->obj = nullptr;
+                    unreg = true;
+                } else {
+                    /* Leave slot->claimed false so apartment WM_DESTROY runs cancel(ctx);
+                     * never invoke COM Release() on this TEB-less host pthread. */
+                    delete t;
+                    delete d;
+                }
+            } else {
+                delete t;
+                delete d;
+            }
+        }
     }
+    if (unreg) apt_worker_unregister(hwnd, slot);
+    slot->release();
+    if (started) tt_http_stop(&req);
     return nullptr;
 }
 
@@ -781,19 +994,31 @@ void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
     if (!cb) { if (cancel) cancel(ctx); return; }
     HWND w = mshtml_thread_window();
     if (!w) { cb(false, {}, ctx); return; }
-    auto *j = new (std::nothrow) AsyncFetchJob();
-    if (!j) { cb(false, {}, ctx); return; }
-    j->hwnd = w;
-    j->url_utf8 = tt_u16_to_utf8(url);
-    j->picture = picture;
-    j->cb = cb;
-    j->cancel = cancel;
-    j->ctx = ctx;
+    auto *slot = new (std::nothrow) AptWorkerSlot();
+    auto *warg = slot ? new (std::nothrow) AsyncFetchWorkerArg() : nullptr;
+    if (!slot || !warg) {
+        if (slot) slot->release();
+        delete warg;
+        cb(false, {}, ctx);
+        return;
+    }
+    slot->hwnd = w;
+    slot->obj = ctx;
+    slot->release_on_apt = cancel;
+    warg->slot = slot;
+    warg->hwnd = w;
+    warg->url_utf8 = tt_u16_to_utf8(url);
+    warg->cb = cb;
+    warg->cancel = cancel;
+    warg->picture = picture;
+    apt_worker_register(w, slot);
     pthread_t th{};
-    if (pthread_create(&th, nullptr, async_fetch_worker, j) == 0) {
+    if (pthread_create(&th, nullptr, async_fetch_worker, warg) == 0) {
         pthread_detach(th);
     } else {
-        delete j;
+        apt_worker_unregister(w, slot);
+        slot->release();
+        delete warg;
         cb(false, {}, ctx);
     }
 }
@@ -1156,7 +1381,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
     DispExSub dispex_{ this };
 
     struct Job {
-        HtmlXhrObj *self;
+        AptWorkerSlot *slot;
         tt_http_req *req;
         unsigned gen;
         HWND wnd;
@@ -1177,12 +1402,12 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
         raw_headers_ = std::move(snap.raw_headers);
     }
 
-    bool post_states_locked(const Job *j, std::initializer_list<LONG> states)
+    bool post_states_locked(HWND wnd, unsigned my_gen, std::initializer_list<LONG> states)
     {
-        if (j->gen != gen_) return false;
+        if (my_gen != gen_) return false;
         for (LONG s : states) pending_states_.push_back(s);
         __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!tt_post_native(j->wnd, WM_MSHTML_XHR_STATE, 0, (LPARAM)this))
+        if (!tt_post_native(wnd, WM_MSHTML_XHR_STATE, 0, (LPARAM)this))
             __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         return true;
     }
@@ -1190,9 +1415,11 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
     static void *worker_proc(void *arg)
     {
         Job *j = static_cast<Job *>(arg);
-        HtmlXhrObj *x = j->self;
+        AptWorkerSlot *slot = j->slot;
         tt_http_req *r = j->req;
         HWND wnd = j->wnd;
+        unsigned my_gen = j->gen;
+        delete j;
         bool ok = false;
         bool timed_out = false;
         if (tt_http_wait_headers(r)) {
@@ -1200,19 +1427,27 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
             snapshot_http_headers(r, hsnap);
             bool live = false;
             {
-                tt::ScopedLock l(x->mu_);
-                live = (j->gen == x->gen_);
-                if (live) {
-                    x->apply_headers_locked(hsnap);
-                    live = x->post_states_locked(j, { 2, 3 });
+                tt::ScopedLock sl(slot->mu);
+                if (!slot->claimed) {
+                    auto *x = static_cast<HtmlXhrObj *>(slot->obj);
+                    tt::ScopedLock l(x->mu_);
+                    live = (my_gen == x->gen_);
+                    if (live) {
+                        x->apply_headers_locked(hsnap);
+                        live = x->post_states_locked(wnd, my_gen, { 2, 3 });
+                    }
                 }
             }
             tt::TryBuf body;
             if (live && read_http_body_all(r, body) >= 0) {
-                tt::ScopedLock l(x->mu_);
-                if (j->gen == x->gen_) {
-                    x->resp_body_.swap(body);
-                    ok = true;
+                tt::ScopedLock sl(slot->mu);
+                if (!slot->claimed) {
+                    auto *x = static_cast<HtmlXhrObj *>(slot->obj);
+                    tt::ScopedLock l(x->mu_);
+                    if (my_gen == x->gen_) {
+                        x->resp_body_.swap(body);
+                        ok = true;
+                    }
                 }
             } else if (tt_http_get_err(r) == TT_HTTP_TIMEOUT) {
                 timed_out = true;
@@ -1220,35 +1455,49 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
         } else if (tt_http_get_err(r) == TT_HTTP_TIMEOUT) {
             timed_out = true;
         }
+        bool unreg = false;
         {
-            tt::ScopedLock l(x->mu_);
-            if (j->gen == x->gen_) {
-                if (!ok) {
-                    x->status_ = 0;
-                    x->status_text_.clear();
-                    x->resp_headers_.clear();
-                    x->raw_headers_.clear();
-                    x->resp_body_ = tt::TryBuf();
-                }
-                x->cur_req_ = nullptr;
-                x->in_flight_ = false;
-                x->post_states_locked(j, { 4 });
-                if (timed_out) {
-                    x->pending_timeout_ = true;
-                    __atomic_add_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
-                    if (!tt_post_native(wnd, WM_MSHTML_XHR_STATE, 2, (LPARAM)x)) {
-                        x->pending_timeout_ = false;
-                        __atomic_sub_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+            tt::ScopedLock sl(slot->mu);
+            slot->req = nullptr;
+            if (!slot->claimed) {
+                auto *x = static_cast<HtmlXhrObj *>(slot->obj);
+                {
+                    tt::ScopedLock l(x->mu_);
+                    if (my_gen == x->gen_) {
+                        if (!ok) {
+                            x->status_ = 0;
+                            x->status_text_.clear();
+                            x->resp_headers_.clear();
+                            x->raw_headers_.clear();
+                            x->resp_body_ = tt::TryBuf();
+                        }
+                        x->cur_req_ = nullptr;
+                        x->in_flight_ = false;
+                        x->post_states_locked(wnd, my_gen, { 4 });
+                        if (timed_out) {
+                            x->pending_timeout_ = true;
+                            __atomic_add_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                            if (!tt_post_native(wnd, WM_MSHTML_XHR_STATE, 2, (LPARAM)x)) {
+                                x->pending_timeout_ = false;
+                                __atomic_sub_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                            }
+                        }
                     }
+                }
+                /* Post worker's own final Release strictly AFTER unlocking x->mu_ so
+                 * apartment-thread delete cannot destroy x->mu_ while we unlock it,
+                 * while still under slot->mu so WM_DESTROY cannot race claiming x. */
+                if (tt_post_native(wnd, WM_MSHTML_XHR_STATE, 1, (LPARAM)x)) {
+                    slot->claimed = true;
+                    slot->obj = nullptr;
+                    unreg = true;
                 }
             }
         }
-        /* Post worker's own final Release strictly AFTER unlocking x->mu_ so
-         * apartment-thread delete cannot destroy x->mu_ while we unlock it. */
-        tt_post_native(wnd, WM_MSHTML_XHR_STATE, 1, (LPARAM)x);
+        if (unreg) apt_worker_unregister(wnd, slot);
+        slot->release();
         tt_http_stop(r);
         delete r;
-        delete j;
         return nullptr;
     }
 
@@ -1264,6 +1513,15 @@ public:
     explicit HtmlXhrObj(IMshtmlDocumentHost *host) : host_(host)
     {
         if (host_) host_->host_addref();
+    }
+
+    void detach_req_for_teardown(unsigned my_gen)
+    {
+        tt::ScopedLock l(mu_);
+        if (gen_ == my_gen) {
+            cur_req_ = nullptr;
+            in_flight_ = false;
+        }
     }
 
     void on_async_msg(WPARAM wp)
@@ -1749,17 +2007,37 @@ public:
             }
             cur_req_ = r;
             if (as) {
-                Job *j = new (std::nothrow) Job{ this, r, my_gen, w };
+                AptWorkerSlot *slot = new (std::nothrow) AptWorkerSlot();
+                Job *j = slot ? new (std::nothrow) Job{ slot, r, my_gen, w } : nullptr;
                 pthread_t th;
-                __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-                if (j && pthread_create(&th, nullptr, worker_proc, j) == 0) {
-                    pthread_detach(th);
-                    return S_OK;
+                if (slot && j) {
+                    slot->hwnd = w;
+                    slot->obj = this;
+                    slot->gen = my_gen;
+                    slot->detach_locked = detach_xhr_req_locked;
+                    slot->release_on_apt = release_xhr_obj_void;
+                    slot->req = r;
+                    __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+                    apt_worker_register(w, slot);
+                    if (pthread_create(&th, nullptr, worker_proc, j) == 0) {
+                        pthread_detach(th);
+                        return S_OK;
+                    }
+                    __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+                    cur_req_ = nullptr;
+                    in_flight_ = false;
+                    l.unlock();
+                    apt_worker_unregister(w, slot);
+                    slot->release();
+                    delete j;
+                    tt_http_stop(r);
+                    delete r;
+                    return E_OUTOFMEMORY;
                 }
-                __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
                 cur_req_ = nullptr;
                 in_flight_ = false;
                 l.unlock();
+                if (slot) slot->release();
                 delete j;
                 tt_http_stop(r);
                 delete r;
@@ -1882,6 +2160,7 @@ public:
 
 static void deliver_xhr_msg(HtmlXhrObj *x, WPARAM wp) { x->on_async_msg(wp); }
 static void release_xhr_obj(HtmlXhrObj *x) { x->Release(); }
+static void detach_xhr_req_locked(void *p, unsigned gen) { static_cast<HtmlXhrObj *>(p)->detach_req_for_teardown(gen); }
 
 class HtmlXhrFactoryObj final : public IHTMLXMLHttpRequestFactory_x {
     LONG refs_ = 1;
@@ -1996,7 +2275,7 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
     enum : WPARAM { XDR_MSG_LOAD = 0, XDR_MSG_ERROR = 1, XDR_MSG_TIMEOUT = 2, XDR_MSG_RELEASE = 3 };
 
     struct Job {
-        HtmlXdrObj *self;
+        AptWorkerSlot *slot;
         tt_http_req *req;
         unsigned gen;
         HWND wnd;
@@ -2005,9 +2284,11 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
     static void *worker_proc(void *arg)
     {
         Job *j = static_cast<Job *>(arg);
-        HtmlXdrObj *x = j->self;
+        AptWorkerSlot *slot = j->slot;
         tt_http_req *r = j->req;
         HWND wnd = j->wnd;
+        unsigned my_gen = j->gen;
+        delete j;
         WPARAM outcome = XDR_MSG_ERROR;
         tt::TryBuf body;
         std::string ct;
@@ -2030,30 +2311,44 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
         } else if (tt_http_get_err(r) == TT_HTTP_TIMEOUT) {
             outcome = XDR_MSG_TIMEOUT;
         }
+        bool unreg = false;
         {
-            tt::ScopedLock l(x->mu_);
-            if (j->gen == x->gen_) {
-                x->cur_req_ = nullptr;
-                x->in_flight_ = false;
-                if (outcome == XDR_MSG_LOAD) {
-                    x->resp_body_.swap(body);
-                    x->content_type_.swap(ct);
-                    x->nosniff_ = nosniff;
-                    x->has_content_type_ = !x->content_type_.empty();
+            tt::ScopedLock sl(slot->mu);
+            slot->req = nullptr;
+            if (!slot->claimed) {
+                auto *x = static_cast<HtmlXdrObj *>(slot->obj);
+                {
+                    tt::ScopedLock l(x->mu_);
+                    if (my_gen == x->gen_) {
+                        x->cur_req_ = nullptr;
+                        x->in_flight_ = false;
+                        if (outcome == XDR_MSG_LOAD) {
+                            x->resp_body_.swap(body);
+                            x->content_type_.swap(ct);
+                            x->nosniff_ = nosniff;
+                            x->has_content_type_ = !x->content_type_.empty();
+                        }
+                        x->pending_events_.push_back({ my_gen, outcome });
+                        __atomic_add_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                        if (!tt_post_native(wnd, WM_MSHTML_XDR_DONE, outcome, (LPARAM)x)) {
+                            x->pending_events_.pop_back();
+                            __atomic_sub_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                        }
+                    }
                 }
-                x->pending_events_.push_back({ j->gen, outcome });
-                __atomic_add_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
-                if (!tt_post_native(wnd, WM_MSHTML_XDR_DONE, outcome, (LPARAM)x)) {
-                    x->pending_events_.pop_back();
-                    __atomic_sub_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                /* Post worker's own final Release strictly AFTER unlocking x->mu_,
+                 * while still under slot->mu so WM_DESTROY cannot race claiming x. */
+                if (tt_post_native(wnd, WM_MSHTML_XDR_DONE, XDR_MSG_RELEASE, (LPARAM)x)) {
+                    slot->claimed = true;
+                    slot->obj = nullptr;
+                    unreg = true;
                 }
             }
         }
-        /* Post worker's own final Release strictly AFTER unlocking x->mu_. */
-        tt_post_native(wnd, WM_MSHTML_XDR_DONE, XDR_MSG_RELEASE, (LPARAM)x);
+        if (unreg) apt_worker_unregister(wnd, slot);
+        slot->release();
         tt_http_stop(r);
         delete r;
-        delete j;
         return nullptr;
     }
 
@@ -2071,6 +2366,15 @@ public:
     explicit HtmlXdrObj(IMshtmlDocumentHost *host) : host_(host)
     {
         if (host_) host_->host_addref();
+    }
+
+    void detach_req_for_teardown(unsigned my_gen)
+    {
+        tt::ScopedLock l(mu_);
+        if (gen_ == my_gen) {
+            cur_req_ = nullptr;
+            in_flight_ = false;
+        }
     }
 
     void on_async_msg(WPARAM wp)
@@ -2342,17 +2646,37 @@ public:
             return kEAbort;
         }
         cur_req_ = r;
-        Job *j = new (std::nothrow) Job{ this, r, my_gen, w };
+        AptWorkerSlot *slot = new (std::nothrow) AptWorkerSlot();
+        Job *j = slot ? new (std::nothrow) Job{ slot, r, my_gen, w } : nullptr;
         pthread_t th;
-        __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (j && pthread_create(&th, nullptr, worker_proc, j) == 0) {
-            pthread_detach(th);
-            return S_OK;
+        if (slot && j) {
+            slot->hwnd = w;
+            slot->obj = this;
+            slot->gen = my_gen;
+            slot->detach_locked = detach_xdr_req_locked;
+            slot->release_on_apt = release_xdr_obj_void;
+            slot->req = r;
+            __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            apt_worker_register(w, slot);
+            if (pthread_create(&th, nullptr, worker_proc, j) == 0) {
+                pthread_detach(th);
+                return S_OK;
+            }
+            __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            cur_req_ = nullptr;
+            in_flight_ = false;
+            l.unlock();
+            apt_worker_unregister(w, slot);
+            slot->release();
+            delete j;
+            tt_http_stop(r);
+            delete r;
+            return E_OUTOFMEMORY;
         }
-        __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         cur_req_ = nullptr;
         in_flight_ = false;
         l.unlock();
+        if (slot) slot->release();
         delete j;
         tt_http_stop(r);
         delete r;
@@ -2362,6 +2686,7 @@ public:
 
 static void deliver_xdr_msg(HtmlXdrObj *x, WPARAM wp) { x->on_async_msg(wp); }
 static void release_xdr_obj(HtmlXdrObj *x) { x->Release(); }
+static void detach_xdr_req_locked(void *p, unsigned gen) { static_cast<HtmlXdrObj *>(p)->detach_req_for_teardown(gen); }
 
 class HtmlXdrFactoryObj final : public IHTMLXDomainRequestFactory_x {
     LONG refs_ = 1;

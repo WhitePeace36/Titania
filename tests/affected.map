@@ -13083,3 +13083,9 @@ src/advapi32_lsa_efs_safer.cpp       ^test_h11_w1j_ncrypt_adv_1440\b
 src/kernelbase_state_ext.cpp         ^test_h11_w1j_ncrypt_adv_1440\b
 src/kernelbase_nls_ext.cpp           ^test_h11_w1j_ncrypt_adv_1440\b
 tests/test_h11_w1j_ncrypt_adv_1440.c ^test_h11_w1j_ncrypt_adv_1440\b
+# Hunt-11 Wave 1I: mshtml (H11W-10, H11W-11, H11W-13, H11W-18)
+src/mshtml_activex.cpp             ^test_h11_w1i_mshtml_1440\b
+src/mshtml_xhr.cpp                 ^test_h11_w1i_mshtml_1440\b
+src/mshtml_dom.cpp                 ^test_h11_w1i_mshtml_1440\b
+src/mshtml_events.cpp              ^test_h11_w1i_mshtml_1440\b
+tests/test_h11_w1i_mshtml_1440.c   ^test_h11_w1i_mshtml_1440\b

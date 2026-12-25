@@ -1852,7 +1852,9 @@ static void invoke_event_handler(IDispatch *fn, IDispatch *this_disp, IDispatch 
     HRESULT qhr;
     { tt::AppCall app; qhr = fn->QueryInterface(IID_IDispatchEx_ev, &dex); }
     if (qhr >= 0 && dex && tt_probe_com_iface(dex, 9)) {
+        tt::UnwindUndo dex_undo(dex, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         { tt::AppCall app; static_cast<IDispatchEx_ev *>(dex)->InvokeEx(0, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, nullptr); }
+        dex_undo.end();
         tt::com_release_safe(static_cast<tt::IUnknown *>(dex));
     } else {
         if (dex) tt::com_release_safe(static_cast<tt::IUnknown *>(dex));
@@ -1911,35 +1913,103 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
 {
     static constexpr int kMaxEventDispatchDepth = 64;
     if (!ev || chain.empty()) return true;
-    struct DispatchGuard {
+    struct SnapHandler {
+        tt::ComBox<IDispatch> disp;
+        std::shared_ptr<std::atomic<bool>> removed;
+        bool is_removed() const { return removed && removed->load(std::memory_order_acquire); }
+    };
+    struct DispatchUndoState {
         std::shared_ptr<EventData> ev;
-        EventData *mine = nullptr;   /* null: it is being dispatched already */
-        tt::UnwindUndo on_unwind;    /* an exception out of a listener */
-        __attribute__((always_inline)) explicit DispatchGuard(std::shared_ptr<EventData> e) : ev(std::move(e)), on_unwind([this] {
-            tt::ScopedLock l(ev->mu_);
-            if (!ev->dispatching) {
-                mine = ev.get();
-                ev->dispatching = true;
-                ev->outer_depth = get_ev_dispatch_depth();
+        IMshtmlDocumentHost *host = nullptr;
+        HtmlEventObj *html_ev = nullptr;
+        DomEventObj *dom_ev = nullptr;
+        IDispatch *compiled = nullptr;
+        bool pushed = false;
+        /* Keep per-phase handler snapshots on the heap so SEH/longjmp unwind drops all ComBox refs. */
+        std::vector<SnapHandler> cap_list;
+        std::shared_ptr<VariantBox> on_h;
+        std::vector<SnapHandler> att_list;
+        std::vector<SnapHandler> dom_list;
+        std::vector<CpSinkEntry> cp_list;
+    };
+    struct DispatchGuard {
+        DispatchUndoState *st = nullptr;
+        tt::UnwindUndo on_unwind;    /* an exception/longjmp out of a listener (at_end=false: runs on same thread) */
+        __attribute__((always_inline)) explicit DispatchGuard(const std::shared_ptr<EventData> &e) : on_unwind([&] {
+            auto *u = new (std::nothrow) DispatchUndoState();
+            if (!u) return (void *)nullptr;
+            bool claimed = false;
+            {
+                tt::ScopedLock l(e->mu_);
+                if (!e->dispatching) {
+                    e->dispatching = true;
+                    e->outer_depth = get_ev_dispatch_depth();
+                    claimed = true;
+                }
             }
-            return (void *)mine;
-        }, done) {
-            if (mine) set_ev_dispatch_depth(mine->outer_depth + 1);
+            if (!claimed) {
+                delete u;
+                return (void *)nullptr;
+            }
+            u->ev = e;
+            st = u;
+            return (void *)u;
+        }, unwind_drop) {
+            if (st) set_ev_dispatch_depth(st->ev->outer_depth + 1);
         }
-        static void done(void *p) {
-            EventData *e = (EventData *)p;
-            if (!e) return;
-            int outer = e->outer_depth;
-            pthread_mutex_lock(&e->mu_);
-            e->dispatching = false;
-            pthread_mutex_unlock(&e->mu_);
-            set_ev_dispatch_depth(outer);
+        static void unwind_drop(void *p) {
+            auto *u = static_cast<DispatchUndoState *>(p);
+            if (!u) return;
+            /* Restore all internal state before any guest COM Release() runs. */
+            tt::ComBox<tt::IUnknown> ob;
+            if (u->ev) {
+                int outer = u->ev->outer_depth;
+                pthread_mutex_lock(&u->ev->mu_);
+                ob = std::move(u->ev->current_target);
+                u->ev->event_phase = 0;
+                u->ev->dispatching = false;
+                pthread_mutex_unlock(&u->ev->mu_);
+                set_ev_dispatch_depth(outer);
+            }
+            if (u->pushed && u->host) u->host->host_pop_event();
+            std::shared_ptr<EventData> ev = std::move(u->ev);
+            IMshtmlDocumentHost *host = u->host;
+            HtmlEventObj *html_ev = u->html_ev;
+            DomEventObj *dom_ev = u->dom_ev;
+            IDispatch *compiled = u->compiled;
+            delete u; /* releases cap_list/on_h/att_list/dom_list/cp_list ComBox refs off-lock */
+            if (compiled) tt::com_release_safe(compiled);
+            if (html_ev) html_ev->Release();
+            if (dom_ev) dom_ev->Release();
+            if (host) host->host_release_inner();
         }
-        ~DispatchGuard() { done(mine); }
+        void finish_normal() {
+            if (!st) return;
+            on_unwind.end();
+            DispatchUndoState *u = st;
+            st = nullptr;
+            std::shared_ptr<EventData> ev = std::move(u->ev);
+            IMshtmlDocumentHost *host = u->host;
+            delete u;
+            if (ev) {
+                int outer = ev->outer_depth;
+                pthread_mutex_lock(&ev->mu_);
+                ev->dispatching = false;
+                pthread_mutex_unlock(&ev->mu_);
+                set_ev_dispatch_depth(outer);
+            }
+            if (host) host->host_release_inner();
+        }
+        ~DispatchGuard() {
+            if (!st) return;
+            on_unwind.end();
+            unwind_drop(st);
+            st = nullptr;
+        }
     };
     tt_undo_left();
     DispatchGuard dguard(ev);
-    if (!dguard.mine || ev->outer_depth >= kMaxEventDispatchDepth) return true;
+    if (!dguard.st || ev->outer_depth >= kMaxEventDispatchDepth) return true;
 
     pthread_mutex_lock(&ev->mu_);
     std::u16string ev_type = normalize_ev_name(ev->type, true);
@@ -1959,11 +2029,18 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
         if (dom_ev_raw) dom_ev_raw->Release();
         return true;
     }
+    dguard.st->html_ev = html_ev_raw;
+    dguard.st->dom_ev = dom_ev_raw;
     IDispatch *html_ev_disp = static_cast<IHTMLEventObj_ev *>(html_ev_raw);
     IDispatch *dom_ev_disp  = static_cast<IDOMEvent_ev *>(dom_ev_raw);
     IDispatch *ie9_ev_arg   = is_fire_event ? html_ev_disp : dom_ev_disp;
 
-    if (host) host->host_push_event(ev);
+    if (host) {
+        host->host_addref_inner();
+        dguard.st->host = host;
+        host->host_push_event(ev);
+        dguard.st->pushed = true;
+    }
 
     auto set_cur_phase = [&](IDispatch *cur, USHORT phase) {
         auto nb = box_from_guest(cur);
@@ -1988,18 +2065,13 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
         return s;
     };
 
-    struct SnapHandler {
-        tt::ComBox<IDispatch> disp;
-        std::shared_ptr<std::atomic<bool>> removed;
-        bool is_removed() const { return removed && removed->load(std::memory_order_acquire); }
-    };
-
     /* Phase 1: Capture (outermost -> target's parent), DOM addEventListener only, skipped on fireEvent */
     if (!is_fire_event && chain.size() > 1) {
         for (size_t idx = chain.size() - 1; idx >= 1 && !stopped(); idx--) {
             const auto &node = chain[idx];
             if (!node.store) continue;
-            std::vector<SnapHandler> cap_list;
+            auto &cap_list = dguard.st->cap_list;
+            cap_list.clear();
             pthread_mutex_lock(&node.store->mu_);
             for (const auto &l : node.store->listeners_) {
                 if (l.capture && l.type == ev_type) cap_list.push_back(SnapHandler{ l.disp, l.removed });
@@ -2012,6 +2084,7 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                 if (cb.is_removed()) continue;
                 invoke_event_handler(cb.disp.get(), node.this_disp, ie9_ev_arg, false, ie9, ev);
             }
+            cap_list.clear();
         }
     }
 
@@ -2022,10 +2095,14 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
         const auto &node = chain[idx];
         set_cur_phase(node.this_disp, idx == 0 ? 2 /* AT_TARGET */ : 3 /* BUBBLING_PHASE */);
 
-        std::shared_ptr<VariantBox> on_h;
-        std::vector<SnapHandler> att_list;
-        std::vector<SnapHandler> dom_list;
-        std::vector<CpSinkEntry> cp_list;
+        auto &on_h = dguard.st->on_h;
+        auto &att_list = dguard.st->att_list;
+        auto &dom_list = dguard.st->dom_list;
+        auto &cp_list = dguard.st->cp_list;
+        on_h.reset();
+        att_list.clear();
+        dom_list.clear();
+        cp_list.clear();
 
         if (node.store) {
             pthread_mutex_lock(&node.store->mu_);
@@ -2060,7 +2137,9 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                 IDispatch *compiled = nullptr;
                 HRESULT chr = host->host_compile_event_handler(inline_code, u"", u"", &compiled);
                 if (chr >= 0 && compiled) {
+                    dguard.st->compiled = compiled;
                     invoke_event_handler(compiled, node.this_disp, ie9_ev_arg, false, ie9, ev);
+                    dguard.st->compiled = nullptr;
                     if (tt_probe_com_iface(compiled, 3, true)) { tt::AppCall app; compiled->Release(); }
                 } else {
                     host->host_exec_script(inline_code, u"", nullptr, false);
@@ -2090,10 +2169,18 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
                 pthread_mutex_unlock(&ev->mu_);
             }
         }
+        on_h.reset();
+        att_list.clear();
+        dom_list.clear();
+        cp_list.clear();
     }
 
+    dguard.on_unwind.back();
     set_cur_phase(nullptr, 0);
-    if (host) host->host_pop_event();
+    if (dguard.st->pushed && host) {
+        dguard.st->pushed = false;
+        host->host_pop_event();
+    }
 
     bool cancelled = false;
     pthread_mutex_lock(&ev->mu_);
@@ -2103,8 +2190,11 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
         cancelled = true;
     pthread_mutex_unlock(&ev->mu_);
 
+    dguard.st->html_ev = nullptr;
     html_ev_raw->Release();
+    dguard.st->dom_ev = nullptr;
     dom_ev_raw->Release();
+    dguard.finish_normal();
     return !cancelled;
 }
 
