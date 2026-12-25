@@ -33,9 +33,31 @@ struct InodeKey {
     dev_t dev; ino_t ino;
     bool operator<(const InodeKey &o) const { return dev < o.dev || (dev == o.dev && ino < o.ino); }
 };
+struct ReparseData {
+    uint8_t *p = nullptr;
+    size_t n = 0;
+    ReparseData() = default;
+    ReparseData(const ReparseData &) = delete;
+    ReparseData &operator=(const ReparseData &) = delete;
+    ReparseData(ReparseData &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    ReparseData &operator=(ReparseData &&o) noexcept {
+        if (this != &o) { free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; }
+        return *this;
+    }
+    ~ReparseData() { free(p); }
+    bool resize(size_t want) {
+        if (want == n) return true;
+        if (!want) { free(p); p = nullptr; n = 0; return true; }
+        uint8_t *q = (uint8_t *)realloc(p, want);
+        if (!q) return false;
+        if (want > n) memset(q + n, 0, want - n);
+        p = q; n = want;
+        return true;
+    }
+};
 pthread_mutex_t raw_reparse_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<InodeKey, std::vector<uint8_t>> raw_reparse_map;
-std::map<InodeKey, std::vector<uint8_t>> reparse_data_map;
+std::map<InodeKey, ReparseData> reparse_data_map;
 std::unordered_map<tt_object *, uint64_t> reparse_pos_map;
 std::atomic<uint32_t> custom_reparse_cnt{ 0 };
 std::atomic<uint32_t> raw_reparse_cnt{ 0 };
@@ -113,17 +135,38 @@ std::u16string u16(const char *s) { WCHAR *w = tt_u2w(s, -1); std::u16string r((
 
 /* the handle now names what is at path: an O_PATH link, or (open_flags) the new directory or file */
 pthread_mutex_t rebind_lock = PTHREAD_MUTEX_INITIALIZER;
+int rebind_test_mode(void)
+{
+    static const int mode = []() __attribute__((noinline, cold)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *m = getenv("TITANIA_TEST_REBIND_DUP3");
+        if (!h || strcmp(h, "1") || !m) return 0;
+        if (!strcmp(m, "eintr")) return 1;
+        if (!strcmp(m, "ebusy")) return 2;
+        return 0;
+    }();
+    return mode;
+}
 NTSTATUS rebind(tt_object *o, const std::string &path, int nfd, bool link, bool dir)
 {
     if (nfd < 0) return errno_status(errno);
     {
         tt::ScopedLock l(rebind_lock);
+        int r = -1, e = 0;
+        const int tmode = rebind_test_mode();
+        bool inject_eintr = (tmode == 1);
+        do {
+            if (__builtin_expect(tmode != 0, 0)) {
+                if (tmode == 2) { r = -1; errno = EBUSY; break; }
+                if (inject_eintr) { inject_eintr = false; r = -1; errno = EINTR; continue; }
+            }
+            r = dup3(nfd, o->u.file.fd, O_CLOEXEC);
+        } while (r < 0 && errno == EINTR);
+        if (r < 0) e = errno;
+        if (nfd != o->u.file.fd) close(nfd);
+        if (r < 0) return errno_status(e);
         bool doc = o->u.file.delete_on_close, pd = o->u.file.posix_delete;
         o->u.file.delete_on_close = o->u.file.posix_delete = false;   /* the share state of the replaced name goes, no delete */
         tt_share_close(o);
-        int r = dup3(nfd, o->u.file.fd, O_CLOEXEC);
-        close(nfd);
-        if (r < 0) return errno_status(errno);
         o->u.file.delete_on_close = doc; o->u.file.posix_delete = pd;
         o->u.file.link = link ? TT_FILE_LINK : 0;
         o->u.file.is_dir = dir;
@@ -154,7 +197,7 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
         wr32(hdr, 0x80000023u /* IO_REPARSE_TAG_AF_UNIX */);
         wr16(hdr + 4, 0);
         wr16(hdr + 6, 0);
-        memcpy(out, hdr, 8);
+        if (!tt_poke_copy(out, hdr, 8)) return (NTSTATUS)0xC0000005;
         *ret = 8;
         return ST_OK;
     }
@@ -164,7 +207,7 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
             if (outl < 28) return ST_TOO_SMALL;
             ULONG total = (ULONG)raw.size();
             ULONG c = total < outl ? total : outl;
-            memcpy(out, raw.data(), c);
+            if (!tt_poke_copy(out, raw.data(), c)) return (NTSTATUS)0xC0000005;
             *ret = c;
             return c < total ? ST_OVERFLOW : ST_OK;
         }
@@ -216,7 +259,7 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
         memcpy(b + 20 + ps, sub.data(), ss);
     }
     ULONG c = total < outl ? total : outl;
-    memcpy(out, b, c);
+    if (!tt_poke_copy(out, b, c)) return (NTSTATUS)0xC0000005;
     *ret = c;
     return c < total ? ST_OVERFLOW : ST_OK;
 }
@@ -418,7 +461,7 @@ NTSTATUS set_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
     if (save_rt) tt_link_rtarget_set(path.c_str(), rt_flags, rt_sub, rt_print);
     struct stat nst{};
     if (!lstat(path.c_str(), &nst)) raw_reparse_set(nst.st_dev, nst.st_ino, b, inl);
-    return rebind(o, path, open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC), true, dir);
+    return rebind(o, path, (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC)), true, dir);
 }
 
 NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
@@ -463,21 +506,28 @@ NTSTATUS delete_reparse(tt_object *o, DWORD access, const void *in, ULONG inl)
         raw_reparse_del(ls.st_dev, ls.st_ino);
         tt_link_mark_drop(path.c_str(), &ls);
         if (mkdir(path.c_str(), 0755)) { int e = errno; if (symlink(t, path.c_str())) {} return errno_status(e); }   /* the link back */
-        return rebind(o, path, open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), false, true);
+        return rebind(o, path, (int)TEMP_FAILURE_RETRY(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)), false, true);
     }
     std::string tmp = temp_name(path);
-    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    int fd = (int)TEMP_FAILURE_RETRY(open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644));
     if (fd < 0) return errno_status(errno);
-    std::vector<uint8_t> saved_data;
+    uint8_t *saved_raw = nullptr;
+    size_t saved_len = 0;
     if (reparse_data_cnt.load(std::memory_order_acquire)) {
         tt::ScopedLock l(raw_reparse_lock);
         auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
-        if (it != reparse_data_map.end()) saved_data = it->second;
+        if (it != reparse_data_map.end() && it->second.n) {
+            saved_raw = (uint8_t *)malloc(it->second.n);
+            if (!saved_raw) { close(fd); unlink(tmp.c_str()); return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */ }
+            memcpy(saved_raw, it->second.p, it->second.n);
+            saved_len = it->second.n;
+        }
     }
-    if (!saved_data.empty()) {
+    tt::Malloc<uint8_t> saved_data(saved_raw);
+    if (saved_len) {
         size_t off = 0;
-        while (off < saved_data.size()) {
-            ssize_t w = write(fd, saved_data.data() + off, saved_data.size() - off);
+        while (off < saved_len) {
+            ssize_t w = write(fd, saved_data.get() + off, saved_len - off);
             if (w < 0 && errno == EINTR) continue;
             if (w <= 0) { int e = w < 0 ? errno : EIO; close(fd); unlink(tmp.c_str()); return errno_status(e); }
             off += (size_t)w;
@@ -504,20 +554,28 @@ bool tt_reparse_link_read(tt_object *o, void *buf, DWORD n, int64_t off, bool ha
     struct stat ls{};
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &ls)) return false;
     if (n && (!buf || !tt_mem_writable(buf, n))) return false;
-    std::vector<uint8_t> local;
+    uint8_t *local_raw = nullptr;
     DWORD got = 0;
+    uint64_t next_pos = 0;
     {
         tt::ScopedLock l(raw_reparse_lock);
         uint64_t pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_get_locked(o);
         auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
-        if (it != reparse_data_map.end() && pos < it->second.size() && n) {
-            size_t avail = it->second.size() - (size_t)pos;
+        if (it != reparse_data_map.end() && pos < it->second.n && n) {
+            size_t avail = it->second.n - (size_t)pos;
             got = (DWORD)(avail < n ? avail : n);
-            local.assign(it->second.data() + pos, it->second.data() + pos + got);
+            local_raw = (uint8_t *)malloc(got);
+            if (!local_raw) return false;
+            memcpy(local_raw, it->second.p + pos, got);
+            next_pos = pos + got;
         }
-        if (!has_off && got) reparse_pos_set_locked(o, pos + got);
     }
-    if (got) memcpy(buf, local.data(), got);
+    tt::Malloc<uint8_t> local(local_raw);
+    if (got && !tt_poke_copy(buf, local.get(), got)) return false;
+    if (!has_off && got) {
+        tt::ScopedLock l(raw_reparse_lock);
+        reparse_pos_set_locked(o, next_pos);
+    }
     if (done) *done = got;
     return true;
 }
@@ -527,12 +585,14 @@ bool tt_reparse_link_write(tt_object *o, const void *buf, DWORD n, int64_t off, 
     struct stat ls{};
     if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &ls)) return false;
     if (n > 64u * 1024u * 1024u) return false;
-    std::vector<uint8_t> local;
+    uint8_t *local_raw = nullptr;
     if (n) {
         if (!buf || !tt_mem_readable(buf, n)) return false;
-        local.resize(n);
-        memcpy(local.data(), buf, n);
+        local_raw = (uint8_t *)malloc(n);
+        if (!local_raw) return false;
     }
+    tt::Malloc<uint8_t> local(local_raw);
+    if (n && !tt_peek_copy(local.get(), buf, n)) return false;
     {
         tt::ScopedLock l(raw_reparse_lock);
         uint64_t pos = has_off ? (uint64_t)(off < 0 ? 0 : off) : reparse_pos_get_locked(o);
@@ -541,11 +601,15 @@ bool tt_reparse_link_write(tt_object *o, const void *buf, DWORD n, int64_t off, 
         if (n) {
             auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
             if (it == reparse_data_map.end()) {
-                it = reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::vector<uint8_t>{}).first;
+                ReparseData d;
+                if (!d.resize((size_t)end)) return false;
+                memcpy(d.p + pos, local.get(), n);
+                reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::move(d));
                 reparse_data_cnt.fetch_add(1, std::memory_order_release);
+            } else {
+                if (it->second.n < (size_t)end && !it->second.resize((size_t)end)) return false;
+                memcpy(it->second.p + pos, local.get(), n);
             }
-            if (it->second.size() < (size_t)end) it->second.resize((size_t)end, 0);
-            memcpy(it->second.data() + pos, local.data(), n);
         }
         if (!has_off && n) reparse_pos_set_locked(o, pos + n);
     }
@@ -560,7 +624,7 @@ LONGLONG tt_reparse_link_size(tt_object *o)
     if (fstat(o->u.file.fd, &ls)) return 0;
     tt::ScopedLock l(raw_reparse_lock);
     auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
-    return it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.size();
+    return it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.n;
 }
 
 bool tt_reparse_link_seek(tt_object *o, LONGLONG dist, DWORD method, LONGLONG *newpos)
@@ -572,7 +636,7 @@ bool tt_reparse_link_seek(tt_object *o, LONGLONG dist, DWORD method, LONGLONG *n
         tt::ScopedLock l(raw_reparse_lock);
         auto it = reparse_data_map.find({ ls.st_dev, ls.st_ino });
         LONGLONG cur = (LONGLONG)reparse_pos_get_locked(o);
-        LONGLONG sz = it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.size();
+        LONGLONG sz = it == reparse_data_map.end() ? 0 : (LONGLONG)it->second.n;
         LONGLONG base = method == 0 ? 0 : method == 1 ? cur : sz;
         if ((dist > 0 && base > INT64_MAX - dist) || (dist < 0 && base < INT64_MIN - dist)) return false;
         target = base + dist;
@@ -595,11 +659,13 @@ bool tt_reparse_link_truncate(tt_object *o)
         if (pos == 0) {
             reparse_data_map.erase(it);
             reparse_data_cnt.fetch_sub(1, std::memory_order_release);
-        } else {
-            it->second.resize((size_t)pos, 0);
+        } else if (!it->second.resize((size_t)pos)) {
+            return false;
         }
     } else if (pos > 0) {
-        reparse_data_map[{ ls.st_dev, ls.st_ino }].resize((size_t)pos, 0);
+        ReparseData d;
+        if (!d.resize((size_t)pos)) return false;
+        reparse_data_map.emplace(InodeKey{ ls.st_dev, ls.st_ino }, std::move(d));
         reparse_data_cnt.fetch_add(1, std::memory_order_release);
     }
     return true;

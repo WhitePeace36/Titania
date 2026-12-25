@@ -9,6 +9,7 @@
 #include "util/pe_image.h"
 #include "util/pe_res.h"
 #include "util/traced.h"
+#include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "util/share_map.h"
@@ -358,14 +359,21 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (pe_ok && !imgres) {
         size_t map_size = (fsize + 0xFFFu) & ~(size_t)0xFFFu;
         bool excl = (flags & 0x40 /* LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE */) != 0;
+        datafile *d = new (std::nothrow) datafile{ file, fsize, map_size, false, excl, nullptr, nullptr };
+        if (!d) {
+            close(fd);
+            munmap(file, fsize);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return NULL;
+        }
         if (excl && !tt_share_datafile_add_fd(file, fd)) {
+            delete d;
             close(fd);
             munmap(file, fsize);
             tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
             return NULL;
         }
         tt_memory_register_file_view(file, map_size, 0x02 /* PAGE_READONLY */, std::exchange(map_mark.s, nullptr));
-        datafile *d = new datafile{ file, fsize, map_size, false, excl, nullptr, nullptr };
         pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
         close(fd);
         tt_set_last_error(0);
@@ -395,15 +403,19 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             memcpy(img, file, std::min<size_t>(size_headers, fsize));   /* headers past the file's end: zeros, as map_pe */
             size_t map_size = ((size_t)size_image + 0xFFFu) & ~(size_t)0xFFFu;
             bool excl = (flags & 0x40 /* LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE */) != 0;
-            if (excl && !tt_share_datafile_add_fd(img, fd)) {
+            datafile *d = new (std::nothrow) datafile{ img, size_image, map_size, true, excl, nullptr, nullptr };
+            if (!d) {
+                tt_vm_unmap(img, map_size);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            } else if (excl && !tt_share_datafile_add_fd(img, fd)) {
+                delete d;
                 tt_vm_unmap(img, map_size);
                 tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */);
             } else {
-                tt_share *im = S_ISREG(st.st_mode) ? tt_share_image_hold(st.st_dev, st.st_ino) : nullptr;
+                d->img_mark = S_ISREG(st.st_mode) ? tt_share_image_hold(st.st_dev, st.st_ino) : nullptr;
                 mprotect(img, map_size, PROT_READ);
                 tt_memory_register_flags(img, map_size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, img, 8);
                 tt_image_view_meta_record_fd(fd, img, map_size);
-                datafile *d = new datafile{ img, size_image, map_size, true, excl, nullptr, im };
                 pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
                 r = (HMODULE)((uintptr_t)img | 2);
                 tt_set_last_error(0);
@@ -501,10 +513,13 @@ static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *
     dll_notif *n = new (std::nothrow) dll_notif{ fn, ctx, NULL };
     if (!n) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     tt::ScopedLock l(tt_loader_lock);
+    if (!tt_poke(cookie, (void *)n)) {
+        delete n;
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : (NTSTATUS)0xC0000005u;
+    }
     dll_notif **pp = &dll_notifs;
     while (*pp) pp = &(*pp)->next;
     *pp = n;   /* in registration order */
-    *cookie = n;
     return 0;
 }
 static WINAPI NTSTATUS tt_LdrUnregisterDllNotification(void *cookie)

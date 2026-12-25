@@ -6973,10 +6973,15 @@ LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool 
             fclose(f);
             return 1009 /* ERROR_BADDB */;
         }
-        std::vector<uint8_t> buf((size_t)st.st_size);
-        memcpy(buf.data(), head, got);
-        size_t rem = buf.size() - got;
-        bool ok = rem == 0 || fread(buf.data() + got, 1, rem, f) == rem, bad = ferror(f);
+        const size_t hive_sz = (size_t)st.st_size;
+        tt::Malloc<uint8_t> buf((uint8_t *)malloc(hive_sz));
+        if (!buf) {
+            fclose(f);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        memcpy(buf.get(), head, got);
+        size_t rem = hive_sz - got;
+        bool ok = rem == 0 || fread(buf.get() + got, 1, rem, f) == rem, bad = ferror(f);
         fclose(f);
         if (!ok) return bad ? 1016 /* ERROR_REGISTRY_IO_FAILED */ : 1009 /* ERROR_BADDB */;
         using RegKey = Key;
@@ -7016,7 +7021,7 @@ LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool 
                 k->values.set(lower(name), std::move(v));
             }
         } builder{ saw_sd, saw_link };
-        if (!tt_regf_read(buf.data(), buf.size(), root, builder)) {
+        if (!tt_regf_read(buf.get(), hive_sz, root, builder)) {
             destroy_children(root);
             root->values.clear();
             root->cls.clear();
