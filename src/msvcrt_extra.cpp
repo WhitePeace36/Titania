@@ -12,6 +12,7 @@
 #include "crt_refuse.h"
 #include "util/file_times.h"
 #include "util/filetime.h"
+#include "util/host_clock.h"
 #include "crt_locale.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -560,10 +561,19 @@ struct timeb32_ { int32_t time_; uint16_t millitm; int16_t timezone_, dstflag; }
 /* page: msvcrt.dll reads GetSystemTimeAsFileTime's clock, the UCRT the exact one (recorded, 26100) */
 static void now_timeb(int64_t *t, uint16_t *ms, int16_t *tz, int16_t *dst, bool page)
 {
-    uint64_t ft = page ? tt_kuser_system_time() : tt_now_ft100();
-    int64_t sec = tt_ft100_to_unix_sec(ft);
+    int64_t sec;
+    uint16_t msec;
+    if (page) {
+        uint64_t ft = tt_kuser_system_time();
+        sec = tt_ft100_to_unix_sec(ft);
+        msec = (uint16_t)((ft % (uint64_t)TT_FT_TICKS_PER_SEC) / 10000ULL);
+    } else {
+        tt_host_time ht = tt_host_clock(CLOCK_REALTIME);
+        sec = ht.sec;
+        msec = (uint16_t)(ht.nsec / 1000000u);
+    }
     *t = sec;
-    *ms = (uint16_t)((ft % (uint64_t)TT_FT_TICKS_PER_SEC) / 10000ULL);
+    *ms = msec;
     /* _timezone / 60 (minutes west, standard time) and the CRT's summer-time flag (bug: the host zone was
      * asked, so a TZ set by the program was ignored, and a 30-minute summer shift counted as 60) */
     tt_crt_ftime_zone(sec, tz, dst);

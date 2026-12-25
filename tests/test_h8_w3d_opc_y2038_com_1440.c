@@ -20,8 +20,10 @@
 #define COBJMACROS
 #define CINTERFACE
 #define WIN32_LEAN_AND_MEAN
+#include <initguid.h>
 #include <windows.h>
 #include <objbase.h>
+#include <taskschd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -750,6 +752,15 @@ static void test_h8u4_lzcreatefile(void)
         int hbad = pCreate(bad_path, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, NULL);
         CHECK(hbad == -8 /* LZERROR_UNKNOWNALG */, "H8U-4: %s bad alg h=%d (want -8)", dlls[i], hbad);
         if (hbad >= 0) pClose(hbad);
+
+        /* 5. Bad out_name pointer must fail BEFORE CreateFileW (no file created/truncated!) */
+        WCHAR no_create[MAX_PATH];
+        wsprintfW(no_create, L"%sh8u4_nocreate_%lu_%d.txt", tmp, (unsigned long)pid, i);
+        DeleteFileW(no_create);
+        int hbo = pCreate(no_create, GENERIC_WRITE, 0, CREATE_ALWAYS, (WCHAR *)(uintptr_t)0x1);
+        CHECK(hbo == -7 /* LZERROR_BADVALUE */, "H8U-4: %s bad out_name h=%d (want -7)", dlls[i], hbo);
+        CHECK(GetFileAttributesW(no_create) == INVALID_FILE_ATTRIBUTES, "H8U-4: %s bad out_name must not create file", dlls[i]);
+        DeleteFileW(no_create);
     }
 
     if (guard_base) VirtualFree(guard_base, 0, MEM_RELEASE);
@@ -1224,6 +1235,10 @@ static void test_h8s10_inetcomm(void)
         CHECK(check_mime_str(b1, "X-Gamma", "three"), "H8S-10: DeleteExcept kept X-Gamma");
         CHECK(FAILED(b1->v->GetProp(b1, "X-Alpha", 0, &pv_chk)), "H8S-10: DeleteExcept removed X-Alpha");
 
+        /* MoveProps self-move must be a non-destructive S_OK (not delete X-Gamma!) */
+        CHECK(b1->v->MoveProps(b1, 1, keep_names, b1) == S_OK, "H8S-10: MoveProps self-move S_OK");
+        CHECK(check_mime_str(b1, "X-Gamma", "three"), "H8S-10: MoveProps self-move kept X-Gamma");
+
         /* IMimeBody::CopyTo (headers + body stream) */
         CountStream *src_stm = make_count_stream();
         const char body_txt[] = "mime-body-data-1440";
@@ -1292,9 +1307,108 @@ static void test_h8s10_mshtml_doc(void)
     mc2->v->Release(mc2);
 }
 
-int main(void)
+/* ================================================================== 7. H8E-7: TaskSchd backward clock step */
+
+static int run_taskschd_back(const char *hook_a, const char *marker_a)
 {
+    WCHAR self[MAX_PATH] = {0}, hook_w[MAX_PATH] = {0}, mark_w[MAX_PATH] = {0};
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    MultiByteToWideChar(CP_ACP, 0, hook_a, -1, hook_w, MAX_PATH);
+    MultiByteToWideChar(CP_ACP, 0, marker_a, -1, mark_w, MAX_PATH);
+    DeleteFileW(hook_w);
+    DeleteFileW(mark_w);
+
+    ITaskService *svc = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&svc);
+    CHECK(hr == S_OK && svc != NULL, "H8E-7: CoCreateInstance TaskScheduler hr=0x%08lx", (unsigned long)hr);
+    if (!svc) return 1;
+
+    VARIANT vnull;
+    VariantInit(&vnull);
+    hr = ITaskService_Connect(svc, vnull, vnull, vnull, vnull);
+    CHECK(hr == S_OK, "H8E-7: ITaskService::Connect hr=0x%08lx", (unsigned long)hr);
+
+    ITaskFolder *root = NULL;
+    BSTR bslash = SysAllocString(L"\\");
+    hr = ITaskService_GetFolder(svc, bslash, &root);
+    SysFreeString(bslash);
+    CHECK(hr == S_OK && root != NULL, "H8E-7: GetFolder hr=0x%08lx", (unsigned long)hr);
+
+    if (root) {
+        /* Start Schedule synchronously before computing StartBoundary so service startup doesn't eat the 2s window */
+        SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+        if (scm) {
+            SC_HANDLE sh = OpenServiceW(scm, L"Schedule", SERVICE_START);
+            if (sh) { StartServiceW(sh, 0, NULL); CloseServiceHandle(sh); }
+            CloseServiceHandle(scm);
+        }
+
+        /* Target time = now - 598s: in the past right now (TS_NEVER), +2s ahead once clock steps back 600s! */
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        uint64_t t100 = (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 598ULL * 10000000ULL;
+        FILETIME ft_target = { (DWORD)t100, (DWORD)(t100 >> 32) };
+        SYSTEMTIME st;
+        FileTimeToSystemTime(&ft_target, &st);
+
+        WCHAR xml[2048];
+        swprintf(xml, 2048,
+                 L"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+                 L"<Triggers><TimeTrigger>"
+                 L"<StartBoundary>%04u-%02u-%02uT%02u:%02u:%02uZ</StartBoundary>"
+                 L"<Enabled>true</Enabled></TimeTrigger></Triggers>"
+                 L"<Settings><Enabled>true</Enabled></Settings>"
+                 L"<Actions><Exec><Command>%ls</Command><Arguments>touch \"%ls\"</Arguments></Exec></Actions>"
+                 L"</Task>",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, self, mark_w);
+
+        BSTR bname = SysAllocString(L"H8E7BackTask");
+        BSTR bxml  = SysAllocString(xml);
+        IRegisteredTask *rt = NULL;
+        hr = ITaskFolder_RegisterTask(root, bname, bxml, TASK_CREATE_OR_UPDATE, vnull, vnull, TASK_LOGON_INTERACTIVE_TOKEN, vnull, &rt);
+        CHECK(hr == S_OK && rt != NULL, "H8E-7: RegisterTask hr=0x%08lx", (unsigned long)hr);
+        if (rt) IRegisteredTask_Release(rt);
+
+        /* Step the Schedule engine clock backward by 600s via test-clock-back hook */
+        write_file_bytes(hook_w, "1", 1);
+
+        /* Wake Schedule service's poll() via GetRunningTasks (does NOT call reload(); forces immediate tick check) */
+        IRunningTaskCollection *rtc = NULL;
+        if (ITaskService_GetRunningTasks(svc, 0, &rtc) == S_OK && rtc) IRunningTaskCollection_Release(rtc);
+
+        int fired = 0;
+        for (int i = 0; i < 70; i++) {
+            if (GetFileAttributesW(mark_w) != INVALID_FILE_ATTRIBUTES) { fired = 1; break; }
+            Sleep(50);
+        }
+        CHECK(fired == 1, "H8E-7: backward wall-clock step must reload and fire task");
+
+        DeleteFileW(hook_w);
+        ITaskFolder_DeleteTask(root, bname, 0);
+        SysFreeString(bname);
+        SysFreeString(bxml);
+        ITaskFolder_Release(root);
+    }
+    ITaskService_Release(svc);
+    DeleteFileW(mark_w);
+    return g_fail == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 3 && strcmp(argv[1], "touch") == 0) {
+        HANDLE h = CreateFileA(argv[2], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(h, "ok", 2, &wr, NULL); CloseHandle(h); }
+        return 0;
+    }
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (argc >= 4 && strcmp(argv[1], "taskschd-back") == 0) {
+        int rc = run_taskschd_back(argv[2], argv[3]);
+        CoUninitialize();
+        if (rc == 0) printf("TEST_H8_W3D_OPC_Y2038_COM_1440 TASKSCHD OK (%d checks)\n", g_pass);
+        else printf("TEST_H8_W3D_OPC_Y2038_COM_1440 TASKSCHD FAIL (%d passed, %d failed)\n", g_pass, g_fail);
+        return rc;
+    }
     test_h8p8_opc();
     test_h8p9_asf_splitter();
     test_h8e3_y2038_crt_perflib();

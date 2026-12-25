@@ -526,6 +526,10 @@ static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share,
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return LZERROR_BADINHANDLE;
     }
+    if (out_name && !tt_mem_writable(out_name, sizeof(WCHAR))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return LZERROR_BADVALUE;
+    }
     std::u16string fname((const char16_t *)name, nlen);
     std::u16string opened = fname;
     HANDLE h = create(W(fname), access, share, disp);

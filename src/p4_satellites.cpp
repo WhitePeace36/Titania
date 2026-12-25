@@ -1946,6 +1946,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         std::vector<std::string> moved;
         HRESULT hr = copy_props_impl(cNames, prgszName, pPropertySet, &moved);
         if (FAILED(hr)) return hr;
+        if (pPropertySet == static_cast<void *>(this)) return S_OK;
         if (!moved.empty()) {
             pthread_mutex_lock(&mu_);
             for (const auto &name : moved) {

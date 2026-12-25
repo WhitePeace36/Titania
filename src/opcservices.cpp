@@ -1712,7 +1712,7 @@ static bool deflate_raw(const uint8_t *in, size_t in_len, int level, tt::TryBuf 
         zs.next_out = chunk;
         zs.avail_out = sizeof chunk;
         r = deflate(&zs, Z_FINISH);
-        if (r == Z_STREAM_ERROR || r == Z_MEM_ERROR) { deflateEnd(&zs); return false; }
+        if (r != Z_OK && r != Z_STREAM_END) { deflateEnd(&zs); return false; }
         size_t have = sizeof chunk - zs.avail_out;
         if (have && !out.append(chunk, have)) { deflateEnd(&zs); return false; }
     } while (r != Z_STREAM_END);

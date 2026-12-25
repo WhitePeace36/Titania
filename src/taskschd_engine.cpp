@@ -1835,6 +1835,12 @@ void sched_rpc_stop()
     }
 }
 
+int64_t sched_now()
+{
+    int64_t t = time(nullptr);
+    if (tt_sched_test_hook("test-clock-back")) return t - 600;
+    return t;
+}
 WINAPI void service_main(DWORD argc, WCHAR **argv)
 {
     status_handle = fn<void *(WINAPI *)(const WCHAR *, void *, void *)>("advapi32", "RegisterServiceCtrlHandlerExW")((const WCHAR *)u"Schedule", (void *)control, nullptr);
@@ -1861,7 +1867,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     std::vector<std::string> stale;
     list_dir(rd, nullptr, &stale);
     for (auto &f : stale) unlink((rd + "/" + f).c_str());
-    last_tick = time(nullptr);
+    last_tick = sched_now();
     reload(last_tick);
     if (logon) {
         if (first_since("booted", boot_id())) add_event_triggers(TT_BOOT, "");
@@ -1871,7 +1877,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     int64_t last_check = 0;
     const int look = tt_session_look_ms();
     while (!stop_requested.load(std::memory_order_acquire)) {
-        int64_t now = time(nullptr), mono = mono_s(), now_m = mono_ms();
+        int64_t now = sched_now(), mono = mono_s(), now_m = mono_ms();
         if (last_tick > now && last_tick - now > 1) { reload(now); last_tick = now; }
         /* sleep on descriptors (listen_fd, stop_ev_fd, running task pidfds) until next trigger, limit, or session look */
         int64_t wait_ms = idle ? look : 2 * look;
@@ -1907,7 +1913,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
                 else if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000);   /* out of fds: the socket stays readable, no spin */
             }
         }
-        now = time(nullptr);
+        now = sched_now();
         if (last_tick > now && last_tick - now > 1) reload(now);
         reap();
         fire_due(now);
