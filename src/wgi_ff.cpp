@@ -20,6 +20,8 @@
  */
 #include "winrt.h"
 #include "joystick.h"
+#include "util/locked_copy.h"
+#include "util/unwind_undo.h"
 #include <math.h>
 #include <unordered_map>
 #include <vector>
@@ -160,7 +162,13 @@ public:
         static UINT32 next;
         id_ = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
     }
-    ~AsyncOp() { if (handler_) handler_->Release(); pthread_mutex_destroy(&lock_); }
+    ~AsyncOp()
+    {
+        IAsyncOpHandler *h = handler_;
+        handler_ = nullptr;
+        pthread_mutex_destroy(&lock_);
+        if (h) { tt::AppCall ac; h->Release(); }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid_in, void **out) override
     {
         if (!out) return E_POINTER;
@@ -180,29 +188,69 @@ public:
     HRESULT WINAPI put_Completed(IAsyncOpHandler *h) override
     {
         if (closed()) return E_ILLEGAL_METHOD_CALL;
-        if (h) h->AddRef();
+        if (!h) {
+            tt::ScopedLock l(lock_);
+            if (closed()) return E_ILLEGAL_METHOD_CALL;
+            if (handler_set_) return E_ILLEGAL_DELEGATE_ASSIGNMENT;   /* a handler can be set once */
+            handler_set_ = true;
+            return S_OK;
+        }
+        tt::UnwindUndo undo_store((void *)nullptr, [](void *p) {
+            if (p) { tt::AppCall ac; ((IAsyncOpHandler *)p)->Release(); }
+        });
+        { tt::AppCall ac; h->AddRef(); }
+        undo_store.held(h);
         HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock_);
             if (closed()) hr = E_ILLEGAL_METHOD_CALL;
-            else if (handler_set_) hr = E_ILLEGAL_DELEGATE_ASSIGNMENT;   /* a handler can be set once */
-            else { handler_set_ = true; handler_ = h; }
+            else if (handler_set_) hr = E_ILLEGAL_DELEGATE_ASSIGNMENT;
+            else { handler_set_ = true; handler_ = h; undo_store.end(); }
         }
-        if (hr != S_OK) { if (h) h->Release(); return hr; }
-        if (h) h->Invoke(static_cast<IAsyncOp *>(this), status());
+        if (hr != S_OK) {
+            undo_store.end();
+            { tt::AppCall ac; h->Release(); }
+            return hr;
+        }
+        tt::UnwindUndo undo_self((void *)nullptr, [](void *p) {
+            if (p) ((AsyncOp *)p)->Release();
+        });
+        AddRef();
+        undo_self.held(this);
+        tt::UnwindUndo undo_call((void *)nullptr, [](void *p) {
+            if (p) { tt::AppCall ac; ((IAsyncOpHandler *)p)->Release(); }
+        });
+        { tt::AppCall ac; h->AddRef(); }
+        undo_call.held(h);
+        { tt::AppCall ac; h->Invoke(static_cast<IAsyncOp *>(this), status()); }
+        undo_call.back();
+        undo_call.end();
+        { tt::AppCall ac; h->Release(); }
+        undo_self.back();
+        undo_self.end();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncOpHandler **h) override
     {
-        if (!h) return E_POINTER;
+        if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         IAsyncOpHandler *cur = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (closed()) return E_ILLEGAL_METHOD_CALL;
             cur = handler_;
         }
-        if (cur) cur->AddRef();
-        *h = cur;
+        if (cur) {
+            tt::UnwindUndo undo_h((void *)nullptr, [](void *p) {
+                if (p) { tt::AppCall ac; ((IAsyncOpHandler *)p)->Release(); }
+            });
+            { tt::AppCall ac; cur->AddRef(); }
+            undo_h.held(cur);
+            *h = cur;
+            undo_h.end();
+        } else {
+            *h = nullptr;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetResults(void *v) override
@@ -217,7 +265,9 @@ public:
 };
 HRESULT complete(IAsyncOp **op, bool is_bool, int32_t value, HRESULT error = S_OK)
 {
-    *op = new AsyncOp(is_bool, value, error);
+    AsyncOp *o = new (std::nothrow) AsyncOp(is_bool, value, error);
+    if (!o) { *op = nullptr; return E_OUTOFMEMORY; }
+    *op = o;
     return S_OK;
 }
 
@@ -433,7 +483,7 @@ public:
     HRESULT upload_locked();   /* a loaded effect's new parameters into its slot */
     HRESULT set(const Params &n) { tt::ScopedLock l(lock); p = n; return upload_locked(); }
 
-    HRESULT WINAPI get_Gain(DOUBLE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(lock); *v = gain; return S_OK; }
+    HRESULT WINAPI get_Gain(DOUBLE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(lock, gain); return S_OK; }
     HRESULT WINAPI put_Gain(DOUBLE v) override { tt::ScopedLock l(lock); gain = clamp(v, 0, 1); return upload_locked(); }
     HRESULT WINAPI get_State(int *v) override;
     HRESULT WINAPI Start() override;
@@ -516,7 +566,7 @@ public:
     uint8_t ff_bits[FF_CNT / 8 + 1];
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* the fields below; before the effects' locks */
     std::vector<Effect *> loaded;     /* referenced */
-    double master = 1;                /* master and paused: written atomically, loaded effects read them */
+    alignas(8) double master = 1;                /* master and paused: written atomically, loaded effects read them */
     bool paused = false, enabled = true;
 
     Motor(uint32_t id, const tt_joy_info &j, bool wheel) : joy(id), axes(wheel || !j.abs[ABS_Y].present ? 1 : 3)
@@ -565,8 +615,8 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IForceFeedbackMotor }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.ForceFeedback.ForceFeedbackMotor", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_AreEffectsPaused(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(lock); *v = paused; return S_OK; }
-    HRESULT WINAPI get_MasterGain(DOUBLE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(lock); *v = master; return S_OK; }
+    HRESULT WINAPI get_AreEffectsPaused(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(lock, paused); return S_OK; }
+    HRESULT WINAPI get_MasterGain(DOUBLE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(lock, master); return S_OK; }
     HRESULT WINAPI put_MasterGain(DOUBLE v) override
     {
         tt::ScopedLock l(lock);
@@ -575,7 +625,7 @@ public:
         for (Effect *e : loaded) { tt::ScopedLock el(e->lock); HRESULT r = e->upload_locked(); if (r < 0) hr = r; }
         return hr;
     }
-    HRESULT WINAPI get_IsEnabled(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; tt::ScopedLock l(lock); *v = enabled; return S_OK; }
+    HRESULT WINAPI get_IsEnabled(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = tt::locked_copy(lock, enabled); return S_OK; }
     HRESULT WINAPI get_SupportedAxes(int *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = axes; return S_OK; }
     static Effect *acquire_own(IInspectable *fx)
     {
@@ -707,6 +757,7 @@ public:
         return complete(op, true, found);
     }
 };
+static_assert(alignof(Motor) >= 8 && (offsetof(Motor, master) % 8) == 0, "Motor::master 8-byte aligned");
 
 HRESULT Effect::upload_locked()
 {
@@ -719,10 +770,14 @@ HRESULT Effect::upload_locked()
 HRESULT WINAPI Effect::get_State(int *v)
 {
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-    tt::ScopedLock l(lock);
-    if (!motor || !playing) *v = FX_STOPPED;
-    else if (motor->paused_now()) *v = FX_PAUSED;
-    else *v = over() ? FX_STOPPED : FX_RUNNING;
+    int st;
+    {
+        tt::ScopedLock l(lock);
+        if (!motor || !playing) st = FX_STOPPED;
+        else if (motor->paused_now()) st = FX_PAUSED;
+        else st = over() ? FX_STOPPED : FX_RUNNING;
+    }
+    *v = st;
     return S_OK;
 }
 HRESULT WINAPI Effect::Start()

@@ -5,6 +5,8 @@
 #include "util/tls_pointer.h"
 #include "user32_rawpads.h"
 
+namespace tt_user32 { extern uint32_t raw_seq[RAW_RING]; }
+
 extern "C" {
 void tt_shm_ensure_init(void);
 void tt_shm_watch_set(int kind, bool on);
@@ -83,11 +85,20 @@ static bool raw_pad_routes_locked(void)
 }
 /* RIDEV_DEVNOTIFY with a target: WM_INPUT_DEVICE_CHANGE (GIDC_ARRIVAL) for every device of the usage that is there already, posted to
  * the target. Controllers that come and go later: user32_rawpads.cpp; the mouse and the keyboard are one device each that never does */
-static void raw_notify_present(const RAWINPUTDEVICE &d)
+/* Bits 0..4 of page_mask: whether RIDEV_PAGEONLY covers mouse(2), kbd(6), joy(4), pad(5), multiaxis(8). */
+static void raw_notify_present(const RAWINPUTDEVICE &d, uint8_t page_mask)
 {
     tt_window *w = tt_window_get(d.hwndTarget);
     if (!w || d.usUsagePage != 1) return;
-    if (d.usUsage == 2) queue_post(w->thread, w->hwnd, 0x00FE /* WM_INPUT_DEVICE_CHANGE */, 1 /* GIDC_ARRIVAL */, (LPARAM)1);
+    if (d.usUsage == 0 && (d.dwFlags & 0x30) == RIDEV_PAGEONLY) {
+        if (page_mask & 1u) queue_post(w->thread, w->hwnd, 0x00FE /* WM_INPUT_DEVICE_CHANGE */, 1 /* GIDC_ARRIVAL */, (LPARAM)1);
+        if (page_mask & 2u) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)2);
+        if (page_mask & 0x1Cu)
+            for (const raw_pad_ref &p : raw_pads_known()) {
+                uint8_t bit = p->usage == 4 ? 4u : p->usage == 5 ? 8u : p->usage == 8 ? 16u : 0u;
+                if (page_mask & bit) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)(RAW_JOY_BASE + p->id));
+            }
+    } else if (d.usUsage == 2) queue_post(w->thread, w->hwnd, 0x00FE /* WM_INPUT_DEVICE_CHANGE */, 1 /* GIDC_ARRIVAL */, (LPARAM)1);
     else if (d.usUsage == 6) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)2);
     else if (raw_is_pad_usage(d.usUsage))
         for (const raw_pad_ref &p : raw_pads_known())
@@ -151,6 +162,18 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     raw_sync_targeted_locked();
     drop_coalesced_mm = !was_mouse_nolegacy && mouse.on && (mouse.flags & 0x30) == RIDEV_NOLEGACY;
     mm_target = mouse.target;
+    uint8_t page_mask = 0x1Fu;
+    bool has_page = false;
+    for (const RAWINPUTDEVICE &x : app_raw_regs) {
+        if (x.usUsagePage != 1) continue;
+        if (x.usUsage == 0 && (x.dwFlags & 0x30) == RIDEV_PAGEONLY) has_page = true;
+        else if (x.usUsage == 2) page_mask &= ~(uint8_t)1u;
+        else if (x.usUsage == 6) page_mask &= ~(uint8_t)2u;
+        else if (x.usUsage == 4) page_mask &= ~(uint8_t)4u;
+        else if (x.usUsage == 5) page_mask &= ~(uint8_t)8u;
+        else if (x.usUsage == 8) page_mask &= ~(uint8_t)16u;
+    }
+    if (!has_page) page_mask = 0;
     pthread_mutex_unlock(&raw_lock);
     if (drop_coalesced_mm) {
         /* Win11: enabling RIDEV_NOLEGACY for mouse discards pending coalescible WM_MOUSEMOVE. */
@@ -170,7 +193,7 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
             }
         }
     }
-    for (const RAWINPUTDEVICE &r : notify) raw_notify_present(r);
+    for (const RAWINPUTDEVICE &r : notify) raw_notify_present(r, page_mask);
     if (pads_changed) raw_pads_changed();
     TT_TRACE("raw input: mouse=%d (%#x) keyboard=%d (%#x)\n", mouse.on, (unsigned)mouse.flags, kbd.on, (unsigned)kbd.flags);
     return TRUE;
@@ -269,7 +292,25 @@ static WINAPI __attribute__((noinline)) bool ms_raw_hid_bytes(HANDLE h, uint8_t 
     if (b != sbo) free(b);
     return ok;
 }
-static WINAPI __attribute__((noinline)) bool ms_raw_get(HANDLE h, RAWINPUT *out) { return raw_get(h, out); }
+static WINAPI __attribute__((noinline, cold)) bool ms_raw_get_slow(HANDLE h, RAWINPUT *out) { return raw_get(h, out); }
+static inline __attribute__((always_inline)) bool raw_get_fast(HANDLE h, RAWINPUT *out)
+{
+    uintptr_t hv = (uintptr_t)h;
+    if (__builtin_expect((hv & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(hv & 0xFFFFFF), 0)) return false;
+    uint32_t seq = (uint32_t)(hv & 0xFFFFFF), i = seq % RAW_RING;
+    uint32_t s1 = __atomic_load_n(&raw_seq[i], __ATOMIC_ACQUIRE);
+    if (__builtin_expect((s1 & 1u) == 0, 1)) {
+        if (__builtin_expect(__atomic_load_n(&raw_tag[i], __ATOMIC_ACQUIRE) != seq, 0)) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&raw_seq[i], __ATOMIC_RELAXED) == s1, 1)) return false;
+        } else {
+            *out = raw_ring[i];
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&raw_seq[i], __ATOMIC_RELAXED) == s1, 1)) return true;
+        }
+    }
+    return ms_raw_get_slow(h, out);
+}
 static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size, UINT hdr)
 {
     /* sizes of this architecture's RAWINPUTHEADER (16/24 bytes) and RAWMOUSE/RAWKEYBOARD; a wrong
@@ -281,9 +322,8 @@ static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UI
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (UINT)-1;
     }
-    uintptr_t hv = (uintptr_t)h;
     RAWINPUT ri;
-    if (__builtin_expect((hv & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(hv & 0xFFFFFF) || !ms_raw_get(h, &ri), 0)) {
+    if (__builtin_expect(!raw_get_fast(h, &ri), 0)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return (UINT)-1;
     }
@@ -361,7 +401,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
                     memcpy(o, hd, 8); memcpy(o + 8, &dev, 8); memcpy(o + 16, &wp, 8);
                     if (ri.dwType != 2) memcpy(o + ohdr, &ri.d, bsize - ohdr);
                     else { memcpy(o + ohdr, &ri.d, 8); memcpy(o + ohdr + 8, raw_hid[i], bsize - ohdr - 8); }
-                    raw_tag[i] = 0;                          /* taken: GetRawInputData no longer finds it */
+                    __atomic_store_n(&raw_tag[i], 0, __ATOMIC_RELEASE); /* taken: GetRawInputData no longer finds it */
                     total += (bsize + 7) & ~7u;
                     time = q->e[r].msg.time;
                     count++;

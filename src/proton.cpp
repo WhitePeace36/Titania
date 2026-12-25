@@ -1188,6 +1188,7 @@ int tt_proton_search(const char *fname, char *out, size_t n)
         char there[PATH_MAX];
         if (r != 1) return r;
         if (!exists_ci(proton_sys_dir(), fname, there, sizeof there)) { snprintf(out, n, "%s", src.c_str()); return 1; }
+        return 0;
     }
     if (r == -1) {
         proton_stage_one(fname, NULL, NULL, 0, NULL);

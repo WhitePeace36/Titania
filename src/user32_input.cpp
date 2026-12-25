@@ -256,6 +256,7 @@ static WINAPI BOOL tt_GetKeyboardState(BYTE *s)
         for (int i = 0; i < 256; i++) s[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED) & 1;
         return TRUE;
     }
+    /* Win11 26100 (sweep131 / ce4c553a2): GetKeyboardState reads sync_keys only; it must not pull key_async_seq before GetKeyState. */
     memcpy(s, q->sync_keys, 256);
     return TRUE;
 }

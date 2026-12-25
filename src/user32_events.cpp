@@ -1321,6 +1321,7 @@ void tt_user_on_focus(tt_window *w, bool focused)
  * one flooded thread cannot overwrite its own queued events. */
 RAWINPUT tt_user32::raw_ring[RAW_RING];
 uint32_t tt_user32::raw_tag[RAW_RING];                          /* the entry's sequence number; 0: free or taken */
+namespace tt_user32 { uint32_t raw_seq[RAW_RING]; }             /* per-slot seqlock (odd while raw_push_locked writes) */
 uint8_t *tt_user32::raw_hid[RAW_RING];
 static constexpr UINT RAW_HID_SBO = 128;
 static uint8_t raw_hid_sbo[RAW_RING][RAW_HID_SBO];
@@ -1351,8 +1352,12 @@ static inline __attribute__((always_inline)) HANDLE raw_push_locked(const RAWINP
     uint32_t seq = raw_next++ & 0xFFFFFF;
     if (!seq) seq = raw_next++ & 0xFFFFFF;
     uint32_t i = seq % RAW_RING;
+    uint32_t s = __atomic_load_n(&raw_seq[i], __ATOMIC_RELAXED);
+    __atomic_store_n(&raw_seq[i], s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     raw_ring[i] = *ri;
-    raw_tag[i] = seq;
+    __atomic_store_n(&raw_tag[i], seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&raw_seq[i], s + 2, __ATOMIC_RELEASE);
     return (HANDLE)(uintptr_t)(0x52000000u | seq);
 }
 /* the ring index of a live HRAWINPUT, -1 if the handle is not (or no longer) valid (raw_lock held) */
@@ -1376,7 +1381,7 @@ void tt_user32::raw_invalidate(HANDLE h)
     if (!h) return;
     pthread_mutex_lock(&raw_lock);
     int i = raw_index_locked((uintptr_t)h);
-    if (i >= 0) raw_tag[i] = 0;
+    if (i >= 0) __atomic_store_n(&raw_tag[i], 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&raw_lock);
 }
 

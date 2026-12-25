@@ -1522,9 +1522,10 @@ int tt_hid_refresh(void)
     std::vector<tt_hid_dev *> found;
     for (auto &n : to_scan) if (tt_hid_dev *d = scan_one(n.c_str(), pol)) found.push_back(d);
     tt::ScopedLock l(devs_lock);
+    if (seen.size() < devs.size()) seen.resize(devs.size(), false);
     for (tt_hid_dev *f : found) {
         size_t match = devs.size();
-        for (size_t i = 0; i < devs.size(); i++) if (!seen[i] && same_dev(devs[i], f)) { match = i; break; }
+        for (size_t i = 0; i < devs.size(); i++) if (!seen[i] && !devs[i]->evdev && same_dev(devs[i], f)) { match = i; break; }
         if (match < devs.size()) {
             seen[match] = true;
             tt_hid_dev *d = devs[match];

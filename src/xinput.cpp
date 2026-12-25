@@ -130,7 +130,7 @@ struct Pad {
     bool guide = false;
     uint32_t ks_down = 0;            /* XInputGetKeystroke: bits 0..15 buttons/triggers, 16..23 L-stick, 24..31 R-stick */
     int8_t ks_rep_bit = -1;          /* most recently pressed key bit for XINPUT_KEYSTROKE_REPEAT, -1 if none */
-    UINT64 ks_rep_at = 0;            /* CLOCK_MONOTONIC ms when next repeat fires */
+    UINT64 ks_rep_at = 0;            /* tt_qpc_fast_100ns() when next repeat fires */
     DWORD packet = 0;
     uint16_t bus = BUS_VIRTUAL;      /* EVIOCGID's bus type (synthetic devices: "bus N", else virtual) */
     /* XInputGetBatteryInformation: the power supply is found by the input thread (bat_resolve_at: when
@@ -175,17 +175,22 @@ struct alignas(64) Snap { uint32_t seq; bool connected, guide, ff; DWORD packet;
 static_assert(alignof(Snap) == 64 && sizeof(Snap) == 64, "Snap cache-line padded");
 Snap snap[4];
 uint8_t xi_slot_mask, xi_keyq_mask;   /* bit s: slot connected / has queued keystroke or held repeat (published under xi.lock) */
+alignas(8) uint64_t ks_rep_due[4] = { UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX };   /* 0=queued, UINT64_MAX=idle, else next repeat 100ns QPC */
 void *xi_filter_env, *xi_filter_ver;  /* published under xi.lock: fast-path check for PEB env changes */
 uint8_t xi_filter_active;
 void publish_key_masks()   /* xi.lock held */
 {
     uint8_t sm = 0, km = 0;
-    if (!xi.xinput_off) {
-        for (int s = 0; s < 4; s++) {
-            if (!xi.slot[s]) continue;
+    for (int s = 0; s < 4; s++) {
+        uint64_t due = UINT64_MAX;
+        if (!xi.xinput_off && xi.slot[s]) {
             sm |= (uint8_t)(1u << s);
-            if (xi.enabled && (!xi.keyq[s].empty() || xi.slot[s]->ks_rep_bit >= 0)) km |= (uint8_t)(1u << s);
+            if (xi.enabled) {
+                if (!xi.keyq[s].empty()) { km |= (uint8_t)(1u << s); due = 0; }
+                else if (xi.slot[s]->ks_rep_bit >= 0) { km |= (uint8_t)(1u << s); due = xi.slot[s]->ks_rep_at; }
+            }
         }
+        __atomic_store_n(&ks_rep_due[s], due, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&xi_slot_mask, sm, __ATOMIC_RELEASE);
     __atomic_store_n(&xi_keyq_mask, km, __ATOMIC_RELEASE);
@@ -452,8 +457,9 @@ void apply(Pad &p, int type, int code, int v, std::vector<tt_joy_event> *staged 
 }
 
 constexpr int THUMB_KS_THRESHOLD = 20000;
-constexpr UINT64 KS_REPEAT_DELAY_MS = 400;
-constexpr UINT64 KS_REPEAT_PERIOD_MS = 100;
+constexpr UINT64 KS_REPEAT_DELAY_100NS = 400ULL * 10000;
+constexpr UINT64 KS_REPEAT_PERIOD_100NS = 100ULL * 10000;
+extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
 const WORD vk_for_bit[32] = {
     0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817,
     0x5805, 0x5804, 0x5806, 0x5807, 0x5800, 0x5801, 0x5802, 0x5803,
@@ -523,9 +529,9 @@ void commit(Pad &p, bool syn = true, std::vector<tt_joy_event> *staged = nullptr
                         if ((diff & m) && (now & m)) {
                             push_key(p.slot, vk_for_bit[b], true);
                             p.ks_down |= m;
-                            if (!t) t = now_ms();
+                            if (!t) t = tt_qpc_fast_100ns();
                             p.ks_rep_bit = (int8_t)b;
-                            p.ks_rep_at = t + KS_REPEAT_DELAY_MS;
+                            p.ks_rep_at = t + KS_REPEAT_DELAY_100NS;
                         }
                     }
                 }
@@ -1690,10 +1696,13 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_keystroke_slow(DWORD i, 
             }
             Pad *p = xi.slot[s];
             if (!overlay && p->ks_rep_bit >= 0) {
-                UINT64 now = now_ms();
+                UINT64 now = tt_qpc_fast_100ns();
                 if (now >= p->ks_rep_at) {
                     ks = { vk_for_bit[p->ks_rep_bit], 0, 5 /* KEYDOWN | REPEAT */, (BYTE)s, 0 };
-                    if (pop) p->ks_rep_at = now + KS_REPEAT_PERIOD_MS;
+                    if (pop) {
+                        p->ks_rep_at = now + KS_REPEAT_PERIOD_100NS;
+                        publish_key_masks();
+                    }
                     r = 0;
                     break;
                 }
@@ -1718,9 +1727,24 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_XInputGetKeystroke(DW
     uint8_t km = __atomic_load_n(&xi_keyq_mask, __ATOMIC_ACQUIRE);
     if (i == 0xFF) {
         if (__builtin_expect(km == 0, 1)) return ERROR_EMPTY;
+        uint64_t now = 0;
+        bool ready = false;
+        for (DWORD s = 0; s < 4; s++) {
+            if (!(km & (uint8_t)(1u << s))) continue;
+            uint64_t due = __atomic_load_n(&ks_rep_due[s], __ATOMIC_ACQUIRE);
+            if (due == 0) { ready = true; break; }
+            if (due != UINT64_MAX) {
+                if (!now) now = tt_qpc_fast_100ns();
+                if (now >= due) { ready = true; break; }
+            }
+        }
+        if (__builtin_expect(!ready, 1)) return ERROR_EMPTY;
     } else {
         uint8_t bit = (uint8_t)(1u << i);
         if (__builtin_expect(!(km & bit), 1))
+            return (__atomic_load_n(&xi_slot_mask, __ATOMIC_ACQUIRE) & bit) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
+        uint64_t due = __atomic_load_n(&ks_rep_due[i], __ATOMIC_ACQUIRE);
+        if (due != 0 && (due == UINT64_MAX || tt_qpc_fast_100ns() < due))
             return (__atomic_load_n(&xi_slot_mask, __ATOMIC_ACQUIRE) & bit) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
     }
     return get_keystroke_slow(i, k);
