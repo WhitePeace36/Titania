@@ -60,22 +60,6 @@ static bool read_guest_astr(const char *s, std::string *out, size_t max_chars = 
 
 static std::string ascii_lower(const std::string &s) { return tt_ascii_lower_str(s); }
 
-static bool read_all_fd(int fd, std::vector<uint8_t> *out, size_t max_bytes)
-{
-    out->clear();
-    uint8_t tmp[4096];
-    for (;;) {
-        ssize_t n = read(fd, tmp, sizeof(tmp));
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return true;
-        if (out->size() + (size_t)n > max_bytes) return false;
-        out->insert(out->end(), tmp, tmp + n);
-    }
-}
-
 /* ==================================================================
  * 1. chakra.dll (156 + 4 plumbing = 160 exports)
  * ================================================================== */
@@ -5107,13 +5091,14 @@ static WINAPI DWORD tt_ReadBlobFromFile(HBLOB *phBlob, const char *pFileName)
     if (!read_guest_astr(pFileName, &fname) || fname.empty()) return NMERR_INVALID_PARAMETER_;
     char *upath = tt_win_to_unix(tt::AU(fname.c_str()));
     if (!upath) return NMERR_FILE_NOT_FOUND_;
-    int fd = open(upath, O_RDONLY | O_CLOEXEC);
-    free(upath);
-    if (fd < 0) return NMERR_FILE_NOT_FOUND_;
     std::vector<uint8_t> wire;
-    bool ok = read_all_fd(fd, &wire, kMaxBlobBytes);
-    close(fd);
-    if (!ok) return NMERR_INVALID_BLOB_;
+    bool ok = tt_read_regular_file(upath, wire, kMaxBlobBytes);
+    int err = errno;
+    free(upath);
+    if (!ok) {
+        if (err == ENOENT || err == ENOTDIR || err == EACCES) return NMERR_FILE_NOT_FOUND_;
+        return NMERR_INVALID_BLOB_;
+    }
     auto *b = new (std::nothrow) NppBlobObj();
     if (!b) return NMERR_OUT_OF_MEMORY_;
     if (!npp_deserialize_blob(wire.data(), wire.size(), b)) {

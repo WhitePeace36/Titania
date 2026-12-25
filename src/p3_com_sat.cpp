@@ -15,6 +15,7 @@
 #include "oleauto.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/endian.h"
 #include "util/pe_view.h"
 #include "winrt.h"
@@ -2057,14 +2058,6 @@ TT_GUID(IID_IMap_HSTRING_Object_wt_,    0x1B0D3570, 0x0877, 0x5EC2, 0x8A, 0x2C, 
 TT_GUID(IID_IMapView_HSTRING_Object_wt_,0xBB78502A, 0xF79D, 0x54FA, 0x92, 0xC9, 0x90, 0xC5, 0x03, 0x9F, 0xDF, 0x7E);
 TT_GUID(IID_IPropertySetSerializer_wt_, 0x6E8E1C19, 0x196F, 0x492D, 0x98, 0x10, 0xC2, 0xB2, 0xD5, 0xF5, 0xB0, 0x5C);
 
-static bool probe_com_vtable(const void *obj, size_t min_slots)
-{
-    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
-    void *vt = nullptr;
-    memcpy(&vt, obj, sizeof vt);
-    return vt && tt_mem_readable(vt, min_slots * sizeof(void *));
-}
-
 static WINAPI HRESULT tt_RoIsApiContractPresent(const WCHAR *name, uint16_t majorVersion, uint16_t minorVersion, BOOL *present)
 {
     if (!name || !present || !tt_mem_writable(present, sizeof(*present))) return E_INVALIDARG;
@@ -2131,7 +2124,7 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
         const WCHAR *fbuf = tt_hstring_buffer(chosen, &flen);
         IMetaDataDispenserEx_ *disp = metaDataDispenser;
         bool own_disp = false;
-        if (disp && !probe_com_vtable(disp, 5)) {
+        if (disp && !tt_probe_com_slots(disp, {4})) {
             tt_hstring_delete(chosen);
             return E_POINTER;
         }
@@ -2144,15 +2137,15 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
         if (disp && fbuf) {
             static const GUID kImpIid = { 0x7DAC8207, 0xD3AE, 0x4C75, { 0x9B, 0x67, 0x92, 0x80, 0x1A, 0x49, 0x7D, 0x44 } };
             tt::IUnknown *unk = nullptr;
-            hr = disp->OpenScope(fbuf, 0, kImpIid, &unk);
-            if (own_disp) disp->Release();
+            { tt::AppCall app; hr = disp->OpenScope(fbuf, 0, kImpIid, &unk); }
+            if (own_disp) tt::com_release_safe(disp);
             if (hr < 0 || !unk) {
                 tt_hstring_delete(chosen);
                 return RO_E_METADATA_NAME_NOT_FOUND_;
             }
             *metaDataImport = static_cast<IMetaDataImport_ *>(unk);
         } else {
-            if (own_disp && disp) disp->Release();
+            if (own_disp && disp) tt::com_release_safe(disp);
             tt_hstring_delete(chosen);
             return RO_E_METADATA_NAME_NOT_FOUND_;
         }
@@ -2161,7 +2154,12 @@ static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *
     else tt_hstring_delete(chosen);
     if (typeDefToken && metaDataImport && *metaDataImport) {
         uint32_t tok = 0;
-        if ((*metaDataImport)->FindTypeDefByName(full.c_str(), 0, &tok) == S_OK && tok != 0)
+        HRESULT fhr = E_FAIL;
+        if (tt_probe_com_slots(*metaDataImport, {9})) {
+            tt::AppCall app;
+            fhr = (*metaDataImport)->FindTypeDefByName(full.c_str(), 0, &tok);
+        }
+        if (fhr == S_OK && tok != 0)
             *typeDefToken = tok;
         else
             *typeDefToken = 0x02000001u; /* mdtTypeDef | 1 fallback for stub scope */
@@ -2228,7 +2226,7 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         : entries(std::move(snap)) {}
     ~RoPropertySetViewImpl()
     {
-        for (auto &kv : entries) if (kv.second) kv.second->Release();
+        for (auto &kv : entries) tt::com_release_safe(kv.second);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2266,7 +2264,7 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
         auto it = entries.find(k);
         if (it == entries.end()) return E_BOUNDS;
-        if (it->second) it->second->AddRef();
+        if (it->second) tt::com_addref_safe(it->second);
         *value = it->second;
         return S_OK;
     }
@@ -2296,7 +2294,7 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         std::map<std::u16string, tt::IInspectable *> left, right;
         size_t idx = 0;
         for (const auto &kv : entries) {
-            if (kv.second) kv.second->AddRef();
+            if (kv.second) tt::com_addref_safe(kv.second);
             if (idx < mid) left.emplace(kv.first, kv.second);
             else right.emplace(kv.first, kv.second);
             idx++;
@@ -2304,8 +2302,8 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
         RoPropertySetViewImpl *v1 = new (std::nothrow) RoPropertySetViewImpl(std::move(left));
         RoPropertySetViewImpl *v2 = new (std::nothrow) RoPropertySetViewImpl(std::move(right));
         if (!v1 || !v2) {
-            if (v1) v1->Release();
-            if (v2) v2->Release();
+            if (v1) v1->Release(); else for (auto &kv : left) tt::com_release_safe(kv.second);
+            if (v2) v2->Release(); else for (auto &kv : right) tt::com_release_safe(kv.second);
             return E_OUTOFMEMORY;
         }
         *first = v1;
@@ -2394,7 +2392,7 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
             box = it->second;
         }
         tt::IInspectable *found = box ? box->p : nullptr;
-        if (found) found->AddRef();
+        if (found) tt::com_addref_safe(found);
         *value = found;
         return S_OK;
     }
@@ -2436,12 +2434,12 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         std::map<std::u16string, tt::IInspectable *> snap;
         for (const auto &it : items) {
             tt::IInspectable *p = it.second ? it.second->p : nullptr;
-            if (p) p->AddRef();
+            if (p) tt::com_addref_safe(p);
             snap.emplace(it.first, p);
         }
         RoPropertySetViewImpl *v = new (std::nothrow) RoPropertySetViewImpl(std::move(snap));
         if (!v) {
-            for (auto &kv : snap) if (kv.second) kv.second->Release();
+            for (auto &kv : snap) tt::com_release_safe(kv.second);
             return E_OUTOFMEMORY;
         }
         *view = v;
@@ -2455,9 +2453,10 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
         InspRef nbox;
         if (value) {
+            if (!tt_probe_com_slots(value, {})) return E_INVALIDARG;
+            { tt::AppCall app; value->AddRef(); }
             InspBox *raw = new (std::nothrow) InspBox(value);
-            if (!raw) return E_OUTOFMEMORY;
-            value->AddRef();
+            if (!raw) { tt::com_release_safe(value); return E_OUTOFMEMORY; }
             nbox = InspRef(raw);
         }
         InspRef old;
@@ -2551,21 +2550,23 @@ struct RoPropertySetSerializerImpl final : IPropertySetSerializer_wt_ {
         if (!buffer || !tt_mem_writable(buffer, sizeof(*buffer))) return E_POINTER;
         *buffer = nullptr;
         if (!propertySet) return E_INVALIDARG;
-        if (!probe_com_vtable(propertySet, 3)) return E_POINTER;
+        if (!tt_probe_com_slots(propertySet, {})) return E_POINTER;
         void *ps = nullptr;
-        HRESULT hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps);
+        HRESULT hr;
+        { tt::AppCall app; hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps); }
         if (hr < 0 || !ps) return E_INVALIDARG;
-        static_cast<tt::IUnknown *>(ps)->Release();
+        tt::com_release_safe(static_cast<tt::IUnknown *>(ps));
         return E_FAIL;
     }
     HRESULT WINAPI Deserialize(tt::IInspectable *propertySet, void *buffer) override
     {
         if (!propertySet || !buffer) return E_INVALIDARG;
-        if (!probe_com_vtable(propertySet, 3)) return E_POINTER;
+        if (!tt_probe_com_slots(propertySet, {})) return E_POINTER;
         void *ps = nullptr;
-        HRESULT hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps);
+        HRESULT hr;
+        { tt::AppCall app; hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps); }
         if (hr < 0 || !ps) return E_INVALIDARG;
-        static_cast<tt::IUnknown *>(ps)->Release();
+        tt::com_release_safe(static_cast<tt::IUnknown *>(ps));
         return E_FAIL;
     }
 };
@@ -2743,8 +2744,8 @@ TT_GUID(IID_IHolder_,           0xBF6A1850, 0x2B45, 0x11CF, 0xBE, 0x10, 0x00, 0x
 struct MtxHolderImpl final : IHolder_ {
     LONG refs = 1;
     tt::IUnknown *driver;
-    explicit MtxHolderImpl(tt::IUnknown *d) : driver(d) { if (driver) driver->AddRef(); }
-    ~MtxHolderImpl() { if (driver) driver->Release(); }
+    explicit MtxHolderImpl(tt::IUnknown *d) : driver(d) { if (driver) { tt::AppCall app; driver->AddRef(); } }
+    ~MtxHolderImpl() { tt::com_release_safe(driver); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2785,7 +2786,9 @@ struct MtxDispenserManagerImpl final : IDispenserManager_ {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI RegisterDispenser(tt::IUnknown *driver, const WCHAR *, IHolder_ **holder) override
     {
-        if (!driver || !holder) return E_INVALIDARG;
+        if (!holder || !tt_mem_writable(holder, sizeof(*holder))) return E_INVALIDARG;
+        *holder = nullptr;
+        if (!driver || !tt_probe_com_slots(driver, {})) return E_INVALIDARG;
         *holder = new (std::nothrow) MtxHolderImpl(driver);
         return *holder ? S_OK : E_OUTOFMEMORY;
     }
@@ -4717,7 +4720,10 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         free(u);
         uint8_t *buf = nullptr;
         size_t rd = 0;
-        int fd = up ? open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+        int fd = -1;
+        if (up) {
+            do { fd = open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+        }
         free(up);
         if (fd >= 0) {
             struct stat st;

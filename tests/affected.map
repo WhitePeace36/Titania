@@ -13114,3 +13114,12 @@ src/p2_web_ext.cpp                   ^test_h11_w2b_p2_sats_1440\b
 src/p2_web_ifaces.cpp                ^test_h11_w2b_p2_sats_1440\b
 src/p2_web_mshtml_classes.cpp        ^test_h11_w2b_p2_sats_1440\b
 tests/test_h11_w2b_p2_sats_1440.c    ^test_h11_w2b_p2_sats_1440\b
+
+# Hunt-11 Wave 2C: p3/p4 COM & satellite fixes (H11O-2, H11O-4, H11O-5, H11O-6, H11O-7, H11O-8, H11O-11)
+src/p4_com_classes.cpp          ^test_h11_w2c_p3p4_sat_1440\b
+src/p4_satellites.cpp           ^test_h11_w2c_p3p4_sat_1440\b
+src/p4_tail_w4.cpp              ^test_h11_w2c_p3p4_sat_1440\b
+src/p4_tail_w2.cpp              ^test_h11_w2c_p3p4_sat_1440\b
+src/p3_nobuiltin_c.cpp          ^test_h11_w2c_p3p4_sat_1440\b
+src/p3_com_sat.cpp              ^test_h11_w2c_p3p4_sat_1440\b
+tests/test_h11_w2c_p3p4_sat_1440.c ^test_h11_w2c_p3p4_sat_1440\b

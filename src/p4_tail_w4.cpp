@@ -2048,10 +2048,17 @@ static WINAPI HRESULT tt_wiasParseEndorserString(BYTE *pWiasContext, LONG lFlags
     snprintf(d_mon, sizeof(d_mon), "%02d", tmv.tm_mon + 1);
     snprintf(d_yr, sizeof(d_yr), "%04d", tmv.tm_year + 1900);
     snprintf(d_pg, sizeof(d_pg), "%lu", (unsigned long)ei.ulPageCount);
+    static constexpr size_t kMaxEndorserLen = 65536u;
+    if (tmpl.size() > kMaxEndorserLen) return E_OUTOFMEMORY;
+    bool overflowed = false;
     auto rep = [&](const std::string &tok, const std::string &val) {
-        if (tok.empty()) return;
+        if (tok.empty() || overflowed) return;
         size_t pos = 0;
         while ((pos = tmpl.find(tok, pos)) != std::string::npos) {
+            if (val.size() > tok.size() && val.size() - tok.size() > kMaxEndorserLen - tmpl.size()) {
+                overflowed = true;
+                return;
+            }
             tmpl.replace(pos, tok.size(), val);
             pos += val.size();
         }
@@ -2063,6 +2070,7 @@ static WINAPI HRESULT tt_wiasParseEndorserString(BYTE *pWiasContext, LONG lFlags
     rep("$YEAR$", d_yr);
     rep("$PAGE_COUNT$", d_pg);
     for (const auto &kv : custom) rep(kv.first, kv.second);
+    if (overflowed) return E_OUTOFMEMORY;
     if (pOutputString) {
         std::u16string wout = tt_utf8_to_u16(tmpl.c_str(), tmpl.size());
         *pOutputString = tt_SysAllocStringLen((const WCHAR *)wout.c_str(), (UINT)wout.size());

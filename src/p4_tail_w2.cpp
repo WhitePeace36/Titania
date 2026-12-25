@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/ascii.h"
+#include "util/fd_io.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include "util/sized_read.h"
@@ -399,28 +400,31 @@ static void ntprint_parse_inf_drivers(const std::u16string &inf_w, std::vector<N
     std::string u8 = tt_u16_to_utf8(inf_w);
     char *upath = tt_win_to_unix(u8.c_str());
     if (!upath) return;
-    struct stat st{};
-    bool is_reg = (stat(upath, &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= 4 * 1024 * 1024);
-    FILE *fp = is_reg ? fopen(upath, "r") : nullptr;
+    std::string content;
+    bool ok = tt_read_regular_file(upath, content, 4u * 1024u * 1024u);
     free(upath);
-    if (!fp) return;
-    char line[512];
+    if (!ok) return;
     std::string section;
-    while (fgets(line, (int)sizeof(line), fp) && dst.size() < NTPRINT_MAX_ENTRIES) {
-        char *p = line;
+    size_t pos = 0, len = content.size();
+    while (pos < len && dst.size() < NTPRINT_MAX_ENTRIES) {
+        size_t nl = content.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? len : nl;
+        std::string line = content.substr(pos, end - pos);
+        pos = (nl == std::string::npos) ? len : nl + 1;
+        const char *p = line.c_str();
         while (*p == ' ' || *p == '\t') p++;
         if (*p == ';' || *p == '\r' || *p == '\n' || *p == '\0') continue;
         if (*p == '[') {
-            char *e = strchr(p + 1, ']');
+            const char *e = strchr(p + 1, ']');
             if (e) section.assign(p + 1, (size_t)(e - (p + 1)));
             continue;
         }
-        char *eq = strchr(p, '=');
+        const char *eq = strchr(p, '=');
         if (!eq || section.empty() || tt_ascii_ieq(section.c_str(), "Version") ||
             tt_ascii_ieq(section.c_str(), "Strings") || tt_ascii_ieq(section.c_str(), "Manufacturer"))
             continue;
         if (*p == '"') {
-            char *q = strchr(p + 1, '"');
+            const char *q = strchr(p + 1, '"');
             if (q && q < eq && q > p + 1) {
                 NtPrintDriverEntry e;
                 e.model = tt_utf8_to_u16(std::string(p + 1, (size_t)(q - (p + 1))));
@@ -436,7 +440,6 @@ static void ntprint_parse_inf_drivers(const std::u16string &inf_w, std::vector<N
             }
         }
     }
-    fclose(fp);
 }
 
 /* ==================================================================
