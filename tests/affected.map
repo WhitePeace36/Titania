@@ -12740,3 +12740,6 @@ src/gdi_region.cpp                   ^test_pic1a_gdi_blit_1440\b
 tests/test_pic1a_gdi_blit_1440.c     ^test_pic1a_gdi_blit_1440\b
 src/cfb.cpp                          ^test_p1_cfb_w18_1440\b
 tests/test_p1_cfb_w18_1440.c         ^test_p1_cfb_w18_1440\b
+src/msvcrt_printf.cpp                ^test_bdo_crt_perf_1440\b
+src/msvcrt.cpp                       ^test_bdo_crt_perf_1440\b
+tests/test_bdo_crt_perf_1440.c       ^test_bdo_crt_perf_1440\b

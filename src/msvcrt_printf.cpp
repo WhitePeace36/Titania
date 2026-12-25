@@ -190,39 +190,91 @@ template <class C> const C *parse_spec(const C *p, spec &s, uint64_t o, bool &ok
 
 /* ---------------------------------------------------------------- output */
 template <class C> struct out_buf {
-    std::basic_string<C> s;
+    static constexpr size_t INLINE_CAP = sizeof(C) == 1 ? 512 : 256;
+    C inline_buf[INLINE_CAP];
+    C *heap = nullptr;
+    size_t len = 0;
+    size_t cap = INLINE_CAP;
+    bool count_only = false;
     bool fault = false;   /* O_SAFE_PTRS: an unreadable string or unwritable %n pointer (STATUS_ACCESS_VIOLATION) */
     bool encoding_err = false;
     bool oom = false;
-    bool can_add(size_t n) { if (oom || n > MAX_OUT || s.size() > MAX_OUT - n) { oom = true; return false; } return true; }
-    void put(C c, size_t n = 1) { if (can_add(n)) s.append(n, c); }
-    void append(const C *p, size_t n) { if (can_add(n)) s.append(p, n); }
-    void append(const std::basic_string<C> &t) { if (can_add(t.size())) s += t; }
-    void put_ascii(const char *a, size_t n) { if (!can_add(n)) return; for (size_t i = 0; i < n; i++) s.push_back((C)(unsigned char)a[i]); }
-    void put_ascii(const std::string &a) { put_ascii(a.data(), a.size()); }
+
+    out_buf() = default;
+    out_buf(const out_buf &) = delete;
+    out_buf &operator=(const out_buf &) = delete;
+    ~out_buf() { if (__builtin_expect(heap != nullptr, 0)) free(heap); }
+
+    const C *data() const { return heap ? heap : inline_buf; }
+    size_t size() const { return len; }
+    C *buf_ptr() { return heap ? heap : inline_buf; }
+    bool can_add(size_t n) { if (oom || n > MAX_OUT || len > MAX_OUT - n) { oom = true; return false; } return true; }
+    [[gnu::noinline, gnu::cold]] bool grow(size_t need)
+    {
+        size_t ncap = cap;
+        while (ncap < need) ncap = ncap < (MAX_OUT / 2) ? ncap * 2 : MAX_OUT;
+        if (ncap < need) { oom = true; return false; }
+        C *p = heap ? (C *)realloc(heap, ncap * sizeof(C)) : (C *)malloc(ncap * sizeof(C));
+        if (!p) { oom = true; return false; }
+        if (!heap && len) memcpy(p, inline_buf, len * sizeof(C));
+        heap = p;
+        cap = ncap;
+        return true;
+    }
+    bool ensure(size_t add)
+    {
+        if (!can_add(add)) return false;
+        if (count_only) return true;
+        size_t need = len + add;
+        return __builtin_expect(need <= cap, 1) ? true : grow(need);
+    }
+    void put(C c, size_t n = 1)
+    {
+        if (!n || !ensure(n)) return;
+        if (!count_only) {
+            C *dst = buf_ptr() + len;
+            if constexpr (sizeof(C) == 1) memset(dst, (unsigned char)c, n);
+            else for (size_t i = 0; i < n; i++) dst[i] = c;
+        }
+        len += n;
+    }
+    void append(const C *p, size_t n)
+    {
+        if (!n || !ensure(n)) return;
+        if (!count_only) memcpy(buf_ptr() + len, p, n * sizeof(C));
+        len += n;
+    }
+    void put_ascii(const char *a, size_t n)
+    {
+        if (!n || !ensure(n)) return;
+        if (!count_only) {
+            C *dst = buf_ptr() + len;
+            if constexpr (sizeof(C) == 1) memcpy(dst, a, n);
+            else for (size_t i = 0; i < n; i++) dst[i] = (C)(unsigned char)a[i];
+        }
+        len += n;
+    }
 };
 /* pad 'body' (with an optional sign/prefix kept left of zero padding) to the width */
-template <class C> void emit_padded(out_buf<C> &o, const spec &s, const std::basic_string<C> &prefix, const std::basic_string<C> &body, bool zero_pad)
+template <class C> void emit_padded_raw(out_buf<C> &o, const spec &s, const C *prefix, size_t plen, const C *body, size_t blen, bool zero_pad)
 {
-    size_t len = prefix.size() + body.size();
+    if (plen > MAX_OUT || blen > MAX_OUT - plen) { o.oom = true; return; }
+    size_t len = plen + blen;
     size_t pad = s.width > 0 && (size_t)s.width > len ? (size_t)s.width - len : 0;
-    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.can_add(len + pad)) { o.oom = true; return; }
-    if (s.minus) { o.append(prefix); o.append(body); o.put(' ', pad); }
-    else if (zero_pad) { o.append(prefix); o.put('0', pad); o.append(body); }
-    else { o.put(' ', pad); o.append(prefix); o.append(body); }
+    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.ensure(len + pad)) { o.oom = true; return; }
+    if (s.minus) { o.append(prefix, plen); o.append(body, blen); o.put(' ', pad); }
+    else if (zero_pad) { o.append(prefix, plen); o.put('0', pad); o.append(body, blen); }
+    else { o.put(' ', pad); o.append(prefix, plen); o.append(body, blen); }
 }
-template <class C> std::basic_string<C> widen_ascii(const std::string &a) { return std::basic_string<C>(a.begin(), a.end()); }
-/* a number's text: POINT stands for the locale's decimal point, which is not always one ASCII character (fa-IR: U+066B) */
-constexpr char POINT = '\1';
-template <class C> std::basic_string<C> widen_number(const std::string &a, void *loc, bool ucrt)
+template <class C> void emit_padded_ascii(out_buf<C> &o, const spec &s, const char *prefix, size_t plen, const char *body, size_t blen, bool zero_pad)
 {
-    std::basic_string<C> r = widen_ascii<C>(a);
-    size_t at = a.find(POINT);
-    if (at == a.npos) return r;
-    const C *dp;
-    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc, ucrt); else dp = crt_decimal_point_w(loc, ucrt);
-    if (*dp) r.replace(at, 1, dp); else r[at] = '.';
-    return r;
+    if (plen > MAX_OUT || blen > MAX_OUT - plen) { o.oom = true; return; }
+    size_t len = plen + blen;
+    size_t pad = s.width > 0 && (size_t)s.width > len ? (size_t)s.width - len : 0;
+    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.ensure(len + pad)) { o.oom = true; return; }
+    if (s.minus) { o.put_ascii(prefix, plen); o.put_ascii(body, blen); o.put(' ', pad); }
+    else if (zero_pad) { o.put_ascii(prefix, plen); o.put('0', pad); o.put_ascii(body, blen); }
+    else { o.put(' ', pad); o.put_ascii(prefix, plen); o.put_ascii(body, blen); }
 }
 
 /* ---------------------------------------------------------------- integers */
@@ -240,21 +292,40 @@ template <class C> void fmt_int(out_buf<C> &o, const spec &s, uint64_t raw, uint
     default: break;
     }
     if (is_signed && (int64_t)v < 0) { neg = true; v = (uint64_t)0 - v; }
-    char digits[72]; int n = 0;
-    unsigned base = s.conv == 'o' ? 8 : (s.conv == 'x' || s.conv == 'X') ? 16 : 10;
-    const char *dig = s.conv == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
-    for (uint64_t t = v; t; t /= base) digits[n++] = dig[t % base];
-    std::string body;
+    char digits[24];
+    char *dp = digits + sizeof(digits);
+    if (s.conv == 'd' || s.conv == 'i' || s.conv == 'u') {
+        if (v <= 0xffffffffu) {
+            for (uint32_t t = (uint32_t)v; t; t /= 10u) *--dp = (char)('0' + (t % 10u));
+        } else {
+            for (uint64_t t = v; t; t /= 10u) *--dp = (char)('0' + (t % 10u));
+        }
+    } else if (s.conv == 'x' || s.conv == 'X') {
+        const char *dig = s.conv == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
+        for (uint64_t t = v; t; t >>= 4) *--dp = dig[t & 15u];
+    } else {
+        for (uint64_t t = v; t; t >>= 3) *--dp = (char)('0' + (t & 7u));
+    }
+    size_t ndig = (size_t)((digits + sizeof(digits)) - dp);
     int prec = s.prec >= 0 ? s.prec : 1;
     if ((size_t)prec > MAX_OUT) { o.oom = true; return; }
-    for (int i = n; i < prec; i++) body.push_back('0');
-    for (int i = n - 1; i >= 0; i--) body.push_back(digits[i]);
-    if (s.conv == 'o' && s.hash && (body.empty() || body[0] != '0')) body.insert(body.begin(), '0');
-    std::string prefix;
-    if (neg) prefix = "-"; else if (is_signed && s.plus) prefix = "+"; else if (is_signed && s.space) prefix = " ";
-    if ((s.conv == 'x' || s.conv == 'X') && s.hash && v) prefix += s.conv == 'x' ? "0x" : "0X";
+    size_t prec_zeros = (size_t)prec > ndig ? (size_t)prec - ndig : 0;
+    if (s.conv == 'o' && s.hash && prec_zeros == 0) prec_zeros = 1;
+    char prefix[4];
+    size_t plen = 0;
+    if (neg) prefix[plen++] = '-';
+    else if (is_signed && s.plus) prefix[plen++] = '+';
+    else if (is_signed && s.space) prefix[plen++] = ' ';
+    if ((s.conv == 'x' || s.conv == 'X') && s.hash && v) { prefix[plen++] = '0'; prefix[plen++] = s.conv; }
     (void)opt;
-    emit_padded(o, s, widen_ascii<C>(prefix), widen_ascii<C>(body), s.zero && !s.minus && s.prec < 0);
+    if (prec_zeros > MAX_OUT || ndig > MAX_OUT - prec_zeros || plen > MAX_OUT - prec_zeros - ndig) { o.oom = true; return; }
+    size_t len = plen + prec_zeros + ndig;
+    size_t pad = s.width > 0 && (size_t)s.width > len ? (size_t)s.width - len : 0;
+    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.ensure(len + pad)) { o.oom = true; return; }
+    bool zero_pad = s.zero && !s.minus && s.prec < 0;
+    if (s.minus) { o.put_ascii(prefix, plen); o.put('0', prec_zeros); o.put_ascii(dp, ndig); o.put(' ', pad); }
+    else if (zero_pad) { o.put_ascii(prefix, plen); o.put('0', pad + prec_zeros); o.put_ascii(dp, ndig); }
+    else { o.put(' ', pad); o.put_ascii(prefix, plen); o.put('0', prec_zeros); o.put_ascii(dp, ndig); }
 }
 
 /* ---------------------------------------------------------------- floating point */
@@ -285,26 +356,65 @@ void round_digits(tt_decimal &x, int keep, unsigned how, bool neg)
     while (x.n > 1 && x.d[x.n - 1] == '0') x.n--;
     if (!x.n) { x.d[0] = '0'; x.n = 1; }
 }
-char digit_at(const tt_decimal &x, int exp10) { int i = x.e10 - exp10; return i >= 0 && i < x.n ? x.d[i] : '0'; }
 bool is_zero(const tt_decimal &x) { return x.n == 1 && x.d[0] == '0'; }
 
 /* msvcrt.dll's legacy specials: "1.#INF", "1.#QNAN", "1.#SNAN", "-1.#IND" are a digit string like any
  * other: precision cuts it and the next character rounds the last one ('I' + 1 = 'J') */
-std::string special_digits(const char *frac, int n, bool keep_trailing_zeros)
+void special_frac(const char *frac, int n, bool keep_trailing_zeros, char out[8], size_t &head_len, size_t &trail_zeros)
 {
-    std::string r(frac);
-    size_t len = r.size();
+    size_t len = strlen(frac);
     if (n < 0) n = 0;
     if ((size_t)n < len) {
-        char next = r[n];
-        r.resize(n);
-        if (next >= '5' && n > 0) r[n - 1]++;
-    } else r.append(n - len, '0');
-    if (!keep_trailing_zeros) while (!r.empty() && r.back() == '0') r.pop_back();
-    return r;
+        memcpy(out, frac, (size_t)n);
+        if (n > 0 && frac[n] >= '5') out[n - 1]++;
+        head_len = (size_t)n;
+        trail_zeros = 0;
+    } else {
+        memcpy(out, frac, len);
+        head_len = len;
+        trail_zeros = keep_trailing_zeros ? (size_t)n - len : 0;
+    }
+    if (!keep_trailing_zeros) while (head_len > 0 && out[head_len - 1] == '0') head_len--;
+}
+size_t fmt_exp(char eb[16], char letter, int e, int min_digits)
+{
+    size_t elen = 0;
+    eb[elen++] = letter;
+    eb[elen++] = e < 0 ? '-' : '+';
+    unsigned a = e < 0 ? (unsigned)0 - (unsigned)e : (unsigned)e;
+    char ed[12];
+    int en = 0;
+    for (; a; a /= 10u) ed[en++] = (char)('0' + (a % 10u));
+    while (en < min_digits) ed[en++] = '0';
+    while (en > 0) eb[elen++] = ed[--en];
+    return elen;
+}
+template <class C> void emit_float_parts(out_buf<C> &o, const spec &s,
+    const char *prefix, size_t plen,
+    const char *int_str, size_t int_len, size_t int_zeros,
+    const C *dp, size_t dplen,
+    size_t frac_lead_zeros, const char *frac_str, size_t frac_len, size_t frac_trail_zeros,
+    const char *exp_str, size_t elen, bool zero_pad)
+{
+    size_t body_len = int_len + int_zeros + dplen + frac_lead_zeros + frac_len + frac_trail_zeros + elen;
+    if (body_len > MAX_OUT || plen > MAX_OUT - body_len) { o.oom = true; return; }
+    size_t len = plen + body_len;
+    size_t pad = s.width > 0 && (size_t)s.width > len ? (size_t)s.width - len : 0;
+    if (pad > MAX_OUT || len > MAX_OUT - pad || !o.ensure(len + pad)) { o.oom = true; return; }
+    if (!s.minus && !zero_pad) o.put(' ', pad);
+    o.put_ascii(prefix, plen);
+    if (!s.minus && zero_pad) o.put('0', pad);
+    o.put_ascii(int_str, int_len);
+    o.put('0', int_zeros);
+    o.append(dp, dplen);
+    o.put('0', frac_lead_zeros);
+    o.put_ascii(frac_str, frac_len);
+    o.put('0', frac_trail_zeros);
+    o.put_ascii(exp_str, elen);
+    if (s.minus) o.put(' ', pad);
 }
 
-template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint64_t opt, void *loc)
+template <class C> [[gnu::noinline]] void fmt_float(out_buf<C> &o, const spec &sp, double v, uint64_t opt, void *loc)
 {
     spec s = sp;
     if (s.prec > (int)MAX_OUT) { o.oom = true; return; }
@@ -312,34 +422,49 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
     bool upper = conv == 'E' || conv == 'F' || conv == 'G' || conv == 'A';
     char lc = (char)(conv | 0x20);
     bool neg = signbit(v);
-    std::string prefix = neg ? "-" : s.plus ? "+" : s.space ? " " : "";
+    char prefix[4];
+    size_t plen = 0;
+    if (neg) prefix[plen++] = '-';
+    else if (s.plus) prefix[plen++] = '+';
+    else if (s.space) prefix[plen++] = ' ';
     bool three = opt & O_THREE_DIGIT_EXP, standard = opt & O_STANDARD_ROUNDING;
+    static constexpr C dot = '.';
+    auto get_dp = [&](const C *&dp, size_t &dplen) {
+        const C *p;
+        if constexpr (sizeof(C) == 1) p = crt_decimal_point(loc, !(opt & O_MSVCRT_DLL));
+        else p = crt_decimal_point_w(loc, !(opt & O_MSVCRT_DLL));
+        if (p && *p) { dp = p; dplen = 0; while (dp[dplen]) dplen++; }
+        else { dp = &dot; dplen = 1; }
+    };
     if (!tt_fp_finite(v)) {
         uint64_t bits; memcpy(&bits, &v, 8);
         bool ind = tt_fp_nan(v) && bits == 0xFFF8000000000000ull, snan = tt_fp_nan(v) && !(bits & 0x0008000000000000ull);
         if (opt & O_LEGACY_MSVCRT) {
             const char *frac = !tt_fp_nan(v) ? "#INF" : ind ? "#IND" : snan ? "#SNAN" : "#QNAN";
             int prec = s.prec >= 0 ? s.prec : 6;
-            std::string body;
-            if (lc == 'a') body = std::string(upper ? "0X1" : "0x1") + "." + special_digits(frac, s.prec >= 0 ? s.prec : 13, true) + (upper ? "P+0" : "p+0");
-            else if (lc == 'g') {
-                std::string f = special_digits(frac, (prec ? prec : 1) - 1, s.hash);
-                body = "1" + (f.empty() && !s.hash ? std::string() : POINT + f);
-            } else {
-                std::string f = special_digits(frac, prec, true);
-                body = "1" + (f.empty() && !s.hash ? std::string() : POINT + f);
-                if (lc == 'e') body += std::string(upper ? "E" : "e") + (three ? "+000" : "+00");
+            char fbuf[8]; size_t flen = 0, fzeros = 0;
+            if (lc == 'a') {
+                special_frac(frac, s.prec >= 0 ? s.prec : 13, true, fbuf, flen, fzeros);
+                emit_float_parts(o, s, prefix, plen, upper ? "0X1" : "0x1", 3, 0, &dot, 1,
+                                 0, fbuf, flen, fzeros, upper ? "P+0" : "p+0", 3, s.zero && !s.minus);
+                return;
             }
-            emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc, !(opt & O_MSVCRT_DLL)), s.zero && !s.minus);
+            if (lc == 'g') special_frac(frac, (prec ? prec : 1) - 1, s.hash, fbuf, flen, fzeros);
+            else special_frac(frac, prec, true, fbuf, flen, fzeros);
+            const C *dp = nullptr; size_t dplen = 0;
+            if (flen + fzeros > 0 || s.hash) get_dp(dp, dplen);
+            const char *eb = ""; size_t elen = 0;
+            if (lc == 'e') { eb = upper ? (three ? "E+000" : "E+00") : (three ? "e+000" : "e+00"); elen = three ? 5 : 4; }
+            emit_float_parts(o, s, prefix, plen, "1", 1, 0, dp, dplen, 0, fbuf, flen, fzeros, eb, elen, s.zero && !s.minus);
             return;
         }
-        std::string body = !tt_fp_nan(v) ? "inf" : ind ? "nan(ind)" : snan ? "nan(snan)" : "nan";
-        if (upper) for (char &c : body) c = (char)toupper((unsigned char)c);
-        if (tt_fp_nan(v) && !ind && !neg) prefix = s.plus ? "+" : s.space ? " " : "";
-        emit_padded(o, s, widen_ascii<C>(prefix), widen_ascii<C>(body), false);
+        const char *body = !tt_fp_nan(v) ? (upper ? "INF" : "inf")
+            : ind ? (upper ? "NAN(IND)" : "nan(ind)")
+            : snan ? (upper ? "NAN(SNAN)" : "nan(snan)")
+            : (upper ? "NAN" : "nan");
+        emit_padded_ascii(o, s, prefix, plen, body, strlen(body), false);
         return;
     }
-    std::string body;
     if (lc == 'a') {
         uint64_t bits; memcpy(&bits, &v, 8);
         int bexp = (int)((bits >> 52) & 0x7ff);
@@ -356,15 +481,17 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
             if (up) { mant++; if (prec == 0 || mant >> (prec * 4)) { mant &= prec ? (1ull << (prec * 4)) - 1 : 0; lead++; } }
         }
         const char *hex = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-        body.push_back(hex[lead]);
-        std::string frac;
-        for (int i = 0; i < (prec < 13 ? prec : 13); i++) frac.push_back(hex[(mant >> ((prec < 13 ? prec : 13) - 1 - i) * 4) & 15]);
-        if (prec > 13) frac.append(prec - 13, '0');
-        if (!frac.empty() || s.hash) body += POINT + frac;
-        char eb[16]; snprintf(eb, sizeof eb, "%c%+d", upper ? 'P' : 'p', e2);
-        body += eb;
-        prefix += upper ? "0X" : "0x";
-        emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc, !(opt & O_MSVCRT_DLL)), s.zero && !s.minus);
+        char lead_c = hex[lead];
+        char frac[16];
+        int nhex = prec < 13 ? prec : 13;
+        for (int i = 0; i < nhex; i++) frac[i] = hex[(mant >> ((nhex - 1 - i) * 4)) & 15];
+        size_t fzeros = prec > 13 ? (size_t)(prec - 13) : 0;
+        const C *dp = nullptr; size_t dplen = 0;
+        if (nhex > 0 || fzeros > 0 || s.hash) get_dp(dp, dplen);
+        char eb[16];
+        size_t elen = fmt_exp(eb, upper ? 'P' : 'p', e2, 1);
+        prefix[plen++] = '0'; prefix[plen++] = upper ? 'X' : 'x';
+        emit_float_parts(o, s, prefix, plen, &lead_c, 1, 0, dp, dplen, 0, frac, (size_t)nhex, fzeros, eb, elen, s.zero && !s.minus);
         return;
     }
     int prec = s.prec >= 0 ? s.prec : 6;
@@ -375,40 +502,62 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
     digits_worked += (unsigned)x.worked;
     if (opt & O_MSVCRT_DLL) round_digits(x, 17, HALF_AWAY, neg);
     unsigned how = rounding_of(standard);
-    auto exp_str = [&](int e) {
-        char b[16]; int a = e < 0 ? -e : e;
-        snprintf(b, sizeof b, "%c%c%0*d", upper ? 'E' : 'e', e < 0 ? '-' : '+', three ? 3 : 2, a);
-        return std::string(b);
-    };
-    auto fixed = [&](tt_decimal &y, int p, bool strip) {
+    auto emit_fixed = [&](tt_decimal &y, int p, bool strip) {
         round_digits(y, y.e10 + 1 + p, how, neg);
-        std::string r;
-        int top = y.e10 > 0 && !is_zero(y) ? y.e10 : 0;
-        for (int e = top; e >= 0; e--) r.push_back(digit_at(y, e));
-        std::string f;
-        for (int e = -1; e >= -p; e--) f.push_back(digit_at(y, e));
-        if (strip) while (!f.empty() && f.back() == '0') f.pop_back();
-        if (!f.empty() || s.hash) r += POINT + f;
-        return r;
+        size_t int_len, int_zeros;
+        if (is_zero(y) || y.e10 < 0) { int_len = 0; int_zeros = 1; }
+        else {
+            size_t total_int = (size_t)y.e10 + 1;
+            int_len = (size_t)y.n < total_int ? (size_t)y.n : total_int;
+            int_zeros = total_int - int_len;
+        }
+        size_t flz = 0, flen = 0, ftz = 0;
+        const char *fstr = y.d;
+        if (p > 0) {
+            if (is_zero(y)) {
+                ftz = strip ? 0 : (size_t)p;
+            } else {
+                int64_t lo = (int64_t)y.e10 + 1, hi = lo + p;
+                int64_t s0 = lo > 0 ? lo : 0, s1 = hi < y.n ? hi : y.n;
+                if (s0 >= s1) {
+                    ftz = strip ? 0 : (size_t)p;
+                } else {
+                    if (strip) while (s1 > s0 && y.d[s1 - 1] == '0') s1--;
+                    if (s0 < s1) {
+                        flz = (size_t)(s0 - lo);
+                        fstr = y.d + s0;
+                        flen = (size_t)(s1 - s0);
+                        ftz = strip ? 0 : (size_t)(hi - s1);
+                    }
+                }
+            }
+        }
+        const C *dp = nullptr; size_t dplen = 0;
+        if (flz + flen + ftz > 0 || s.hash) get_dp(dp, dplen);
+        emit_float_parts(o, s, prefix, plen, y.d, int_len, int_zeros, dp, dplen, flz, fstr, flen, ftz, nullptr, 0, s.zero && !s.minus);
     };
-    auto expo = [&](tt_decimal &y, int p, bool strip) {
+    auto emit_expo = [&](tt_decimal &y, int p, bool strip) {
         round_digits(y, p + 1, how, neg);
         int e = is_zero(y) ? 0 : y.e10;
-        std::string r(1, y.d[0]), f;
-        for (int i = 1; i <= p; i++) f.push_back(i < y.n ? y.d[i] : '0');
-        if (strip) while (!f.empty() && f.back() == '0') f.pop_back();
-        if (!f.empty() || s.hash) r += POINT + f;
-        return r + exp_str(e);
+        int sig_end = p + 1 < y.n ? p + 1 : y.n;
+        if (sig_end < 1) sig_end = 1;
+        if (strip) while (sig_end > 1 && y.d[sig_end - 1] == '0') sig_end--;
+        size_t flen = (size_t)(sig_end - 1);
+        size_t ftz = (strip || p + 1 <= sig_end) ? 0 : (size_t)(p + 1 - sig_end);
+        const C *dp = nullptr; size_t dplen = 0;
+        if (flen + ftz > 0 || s.hash) get_dp(dp, dplen);
+        char eb[16];
+        size_t elen = fmt_exp(eb, upper ? 'E' : 'e', e, three ? 3 : 2);
+        emit_float_parts(o, s, prefix, plen, y.d, 1, 0, dp, dplen, 0, y.d + 1, flen, ftz, eb, elen, s.zero && !s.minus);
     };
-    if (lc == 'f') body = fixed(x, prec, false);
-    else if (lc == 'e') body = expo(x, prec, false);
+    if (lc == 'f') emit_fixed(x, prec, false);
+    else if (lc == 'e') emit_expo(x, prec, false);
     else {   /* %g: the exponent after rounding to P significant digits picks the style */
         round_digits(x, P, how, neg);   /* the style's own rounding finds these P digits and changes nothing */
         int X = is_zero(x) ? 0 : x.e10;
-        if (X < -4 || X >= P) body = expo(x, P - 1, !s.hash);
-        else body = fixed(x, P - 1 - X, !s.hash);
+        if (X < -4 || X >= P) emit_expo(x, P - 1, !s.hash);
+        else emit_fixed(x, P - 1 - X, !s.hash);
     }
-    emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc, !(opt & O_MSVCRT_DLL)), s.zero && !s.minus);
 }
 
 /* ---------------------------------------------------------------- strings and characters */
@@ -497,13 +646,13 @@ template <class C> std::basic_string<C> from_wide(const WCHAR *w, size_t n, void
 template <> std::basic_string<WCHAR> from_wide<WCHAR>(const WCHAR *w, size_t n, void *, bool) { return std::basic_string<WCHAR>(w, n); }
 template <> std::string from_wide<char>(const WCHAR *w, size_t n, void *loc, bool ucrt) { return crt_to_narrow(crt_ctype_cp(loc, ucrt), w, n); }
 /* cut to a precision without splitting a UTF-8 sequence or a surrogate pair */
-template <class C> void cut(std::basic_string<C> &s, int prec)
+template <class C> size_t cut_len(const C *p, size_t len, int prec)
 {
-    if (prec < 0 || (size_t)prec >= s.size()) return;
+    if (prec < 0 || (size_t)prec >= len) return len;
     size_t n = (size_t)prec;
-    if (sizeof(C) == 1) { while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--; }
-    else if (n > 0 && s[n - 1] >= 0xD800 && s[n - 1] < 0xDC00) n--;
-    s.resize(n);
+    if constexpr (sizeof(C) == 1) { while (n > 0 && ((unsigned char)p[n] & 0xC0) == 0x80) n--; }
+    else if (n > 0 && p[n - 1] >= 0xD800 && p[n - 1] < 0xDC00) n--;
+    return n;
 }
 /* which string/char width a conversion means for output type C */
 template <class C> bool wants_wide(const spec &s, uint64_t opt)
@@ -522,7 +671,6 @@ template <class C> bool wants_wide(const spec &s, uint64_t opt)
 template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr, uint64_t opt, void *loc)
 {
     bool wide = wants_wide<C>(s, opt);
-    std::basic_string<C> body;
     bool narrow_to_wide_prec = !wide && sizeof(C) == 2 && s.prec > 0;
     size_t limit = (s.prec == 0) ? 0 : (s.prec < 0 || narrow_to_wide_prec) ? (MAX_OUT + 1) : (size_t)s.prec;
     if (limit > MAX_OUT + 1) limit = MAX_OUT + 1;
@@ -540,35 +688,43 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
         }
     }
     bool ucrt = !(opt & O_MSVCRT_DLL);
+    const C *raw = nullptr;
+    size_t rlen = 0;
+    std::basic_string<C> tmp;
     if (s.conv == 'Z' && ptr) {   /* ANSI_STRING / UNICODE_STRING: Length in bytes, then the buffer */
         USHORT len; memcpy(&len, ptr, 2);
         const void *b; memcpy(&b, (const uint8_t *)ptr + sizeof(void *), sizeof b);
         if (wide && (len & 1)) return false;                            /* half a character */
         if (!b) ptr = nullptr;
-        else body = wide ? from_wide<C>((const WCHAR *)b, len / 2, loc, ucrt) : from_narrow<C>((const char *)b, len, loc, ucrt);
+        else if (wide == (sizeof(C) == 2)) { raw = (const C *)b; rlen = wide ? (size_t)len / 2 : (size_t)len; }
+        else { tmp = wide ? from_wide<C>((const WCHAR *)b, len / 2, loc, ucrt) : from_narrow<C>((const char *)b, len, loc, ucrt); raw = tmp.data(); rlen = tmp.size(); }
     }
-    if (!ptr) body = widen_ascii<C>("(null)");
-    else if (s.conv != 'Z') {
+    if (!ptr) {
+        static constexpr C null_str[] = { '(', 'n', 'u', 'l', 'l', ')' };
+        raw = null_str; rlen = 6;
+    } else if (s.conv != 'Z') {
         if constexpr (sizeof(C) == 2) {
             if (narrow_to_wide_prec) {
                 size_t mw = (size_t)s.prec > MAX_OUT + 1 ? MAX_OUT + 1 : (size_t)s.prec;
-                body = from_narrow_bounded_wide((const char *)ptr, mw, (opt & O_SAFE_PTRS) != 0, o.fault, loc, ucrt);
+                tmp = from_narrow_bounded_wide((const char *)ptr, mw, (opt & O_SAFE_PTRS) != 0, o.fault, loc, ucrt);
                 if (o.fault) return false;
-                if (body.size() > MAX_OUT) { o.oom = true; return false; }
+                if (tmp.size() > MAX_OUT) { o.oom = true; return false; }
+                raw = tmp.data(); rlen = tmp.size();
             } else if (wide) {
                 const WCHAR *w = (const WCHAR *)ptr;
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && w[n]) n++;
                 if (n > MAX_OUT) { o.oom = true; return false; }
-                body = from_wide<C>(w, n, loc, ucrt);
+                raw = (const C *)w; rlen = n;
             } else {
                 const char *a = (const char *)ptr;
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && a[n]) n++;
                 if (n > MAX_OUT) { o.oom = true; return false; }
-                body = from_narrow<C>(a, n, loc, ucrt);
+                tmp = from_narrow<C>(a, n, loc, ucrt);
+                raw = tmp.data(); rlen = tmp.size();
             }
         } else {
             if (wide) {
@@ -582,42 +738,83 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
                         if (w[i] > 0xff) { o.encoding_err = true; return false; }
                     }
                 }
-                body = from_wide<C>(w, n, loc, ucrt);
+                tmp = from_wide<C>(w, n, loc, ucrt);
+                raw = tmp.data(); rlen = tmp.size();
             } else {
                 const char *a = (const char *)ptr;
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && a[n]) n++;
                 if (n > MAX_OUT) { o.oom = true; return false; }
-                body = from_narrow<C>(a, n, loc, ucrt);
+                raw = (const C *)a; rlen = n;
             }
         }
     }
-    cut(body, s.prec);
-    emit_padded(o, s, std::basic_string<C>(), body, s.zero && !s.minus);
+    rlen = cut_len(raw, rlen, s.prec);
+    emit_padded_raw(o, s, (const C *)nullptr, 0, raw, rlen, s.zero && !s.minus);
     return true;
 }
 template <class C> void fmt_char(out_buf<C> &o, const spec &s, uint32_t v, uint64_t opt, void *loc)
 {
     bool wide = wants_wide<C>(s, opt), ucrt = !(opt & O_MSVCRT_DLL);
-    std::basic_string<C> body;
+    spec t = s; t.prec = -1;
+    C single;
     if (wide) {
         WCHAR w = (WCHAR)v;
-        if constexpr (sizeof(C) == 2) body = std::basic_string<C>(1, (C)w);
-        else if (crt_ctype_cp(loc, ucrt) == 0 && w > 0xff) body.clear();
-        else body = from_wide<C>(&w, 1, loc, ucrt);
+        if constexpr (sizeof(C) == 2) { single = (C)w; emit_padded_raw(o, t, (const C *)nullptr, 0, &single, 1, s.zero && !s.minus); return; }
+        else if (w <= 0x7f) { single = (C)w; emit_padded_raw(o, t, (const C *)nullptr, 0, &single, 1, s.zero && !s.minus); return; }
+        else if (crt_ctype_cp(loc, ucrt) == 0 && w > 0xff) { emit_padded_raw(o, t, (const C *)nullptr, 0, (const C *)nullptr, 0, s.zero && !s.minus); return; }
+        else { std::basic_string<C> body = from_wide<C>(&w, 1, loc, ucrt); emit_padded_raw(o, t, (const C *)nullptr, 0, body.data(), body.size(), s.zero && !s.minus); return; }
     }
-    else { unsigned char b = (unsigned char)v; body = sizeof(C) == 1 ? std::basic_string<C>(1, (C)b) : std::basic_string<C>(1, (C)b); }
-    spec t = s; t.prec = -1;
-    emit_padded(o, t, std::basic_string<C>(), body, s.zero && !s.minus);
+    single = (C)(unsigned char)v;
+    emit_padded_raw(o, t, (const C *)nullptr, 0, &single, 1, s.zero && !s.minus);
 }
 
 /* ---------------------------------------------------------------- the formatter */
-/* false: an invalid parameter (NULL format, a broken positional format, %n where it is not allowed);
- * the caller reports it */
-template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, uint64_t opt, void *loc)
+template <class C> bool emit_spec(out_buf<C> &o, spec &s, uint64_t opt, void *loc)
 {
-    if (!fmt) return false;
+    auto after_star = [&](int64_t v, int dig, int ndig) {
+        if (dig < 0) return v;
+        if (!(opt & O_MSVCRT_DLL)) return (int64_t)dig;
+        for (int i = 0; i < ndig && v > -0x7fffffff && v < 0x7fffffff; i++) v *= 10;
+        return v + dig;
+    };
+    if (s.width_arg >= 0) {
+        int64_t w = after_star((int32_t)s.wval.u, s.width_digits, s.width_ndig);
+        if (w < 0) { s.minus = true; w = -w; }
+        s.width = (int)(w > 0x7fffffff ? 0x7fffffff : w);
+    }
+    if (s.prec_arg >= 0) { int64_t pr = after_star((int32_t)s.pval.u, s.prec_digits, s.prec_ndig); s.prec = pr < 0 ? -1 : (int)(pr > 0x7fffffff ? 0x7fffffff : pr); }
+    if (s.width > (int)MAX_OUT) { o.oom = true; return false; }
+    if ((opt & O_MSVCRT_S) && (s.conv == 'a' || s.conv == 'A')) return false;
+    switch (s.conv) {
+    case 'd': case 'i': case 'o': case 'u': case 'x': case 'X': fmt_int(o, s, s.val.u, opt); break;
+    case 'c': case 'C': fmt_char(o, s, (uint32_t)s.val.u, opt, loc); break;
+    case 's': case 'S': case 'Z': if (!fmt_string(o, s, (const void *)(uintptr_t)s.val.u, opt, loc)) return false; break;
+    case 'p': {
+        spec t = s; t.conv = 'X'; t.isize = (int)sizeof(void *); t.prec = 2 * (int)sizeof(void *); t.zero = false; t.plus = t.space = false;
+        fmt_int(o, t, s.val.u, opt);
+        break;
+    }
+    case 'n': {
+        if (!__atomic_load_n(&count_output, __ATOMIC_RELAXED)) return false;
+        void *ptr = (void *)(uintptr_t)s.val.u;
+        int64_t cnt = (int64_t)o.size();
+        if (!ptr) return false;
+        if ((opt & O_SAFE_PTRS) && !tt_mem_writable(ptr, s.isize == 8 ? 8 : s.hh ? 1 : s.h ? 2 : s.isize == (int)sizeof(void *) ? sizeof(void *) : 4)) { o.fault = true; return false; }
+        if (s.isize == 8) *(int64_t *)ptr = cnt;
+        else if (s.hh) *(int8_t *)ptr = (int8_t)cnt;
+        else if (s.h) *(int16_t *)ptr = (int16_t)cnt;
+        else if (s.isize == (int)sizeof(void *)) *(intptr_t *)ptr = (intptr_t)cnt;
+        else *(int32_t *)ptr = (int32_t)cnt;
+        break;
+    }
+    default: fmt_float(o, s, s.val.d, opt, loc); break;
+    }
+    return !o.oom;
+}
+template <class C> [[gnu::noinline]] bool format_positional(out_buf<C> &o, const C *fmt, const uint8_t *ap, uint64_t opt, void *loc)
+{
     piece_list<C> pieces;
     bool bad_pos = false, any_pos = false;
     for (const C *p = fmt; *p; ) {
@@ -627,21 +824,18 @@ template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, u
         p = parse_spec(p + 1, s, opt, ok, lit, litlen, bad_pos);
         if (ok) { piece<C> &x = pieces.add(); x.is_spec = true; x.s = s; any_pos |= s.pos > 0; }
         else if (lit) {
-            if (!(opt & O_MSVCRT_DLL)) return false;   /* the UCRT validates: "%y" is an invalid parameter; msvcrt.dll prints it */
+            if (!(opt & O_MSVCRT_DLL)) return false;
             pieces.add_text(lit, litlen);
         }
     }
-    /* the arguments: in order, or (positional) by number with their types from the conversions */
-    if (opt & O_POSITIONAL) {
-        bool none = true;
-        for (auto &pc : pieces) if (pc.is_spec) none = false;
-        if (!none && (bad_pos || !any_pos)) {
-            /* "%s %d" without numbers is fine when no conversion names an argument */
-            bool all_plain = true;
-            for (auto &pc : pieces) if (pc.is_spec && (pc.s.pos || pc.s.width_arg > 0 || pc.s.prec_arg > 0)) all_plain = false;
-            if (!all_plain) return false;
-            opt &= ~(uint64_t)O_POSITIONAL;
-        }
+    bool none = true;
+    for (auto &pc : pieces) if (pc.is_spec) none = false;
+    if (!none && (bad_pos || !any_pos)) {
+        /* "%s %d" without numbers is fine when no conversion names an argument */
+        bool all_plain = true;
+        for (auto &pc : pieces) if (pc.is_spec && (pc.s.pos || pc.s.width_arg > 0 || pc.s.prec_arg > 0)) all_plain = false;
+        if (!all_plain) return false;
+        opt &= ~(uint64_t)O_POSITIONAL;
     }
     if (opt & O_POSITIONAL) {
         std::vector<argkind> kinds;
@@ -662,51 +856,37 @@ template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, u
     }
     for (auto &pc : pieces) {
         if (!pc.is_spec) { o.append(pc.text, pc.len); if (o.oom) return false; continue; }
-        spec &s = pc.s;
         if (!(opt & O_POSITIONAL)) {
+            if (pc.s.width_arg == 0) pc.s.wval = fetch(ap, A_INT);
+            if (pc.s.prec_arg == 0) pc.s.pval = fetch(ap, A_INT);
+            pc.s.val = fetch(ap, pc.s.kind());
+        }
+        if (!emit_spec(o, pc.s, opt, loc)) return false;
+    }
+    return true;
+}
+/* false: an invalid parameter (NULL format, a broken positional format, %n where it is not allowed);
+ * the caller reports it */
+template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, uint64_t opt, void *loc)
+{
+    if (!fmt) return false;
+    if (__builtin_expect((opt & O_POSITIONAL) != 0, 0)) return format_positional(o, fmt, ap, opt, loc);
+    bool bad_pos = false;
+    for (const C *p = fmt; *p; ) {
+        if (*p != '%') { const C *q = p; while (*q && *q != '%') q++; o.append(p, (size_t)(q - p)); if (o.oom) return false; p = q; continue; }
+        if (p[1] == '%') { o.put('%'); if (o.oom) return false; p += 2; continue; }
+        spec s; bool ok; const C *lit; size_t litlen;
+        p = parse_spec(p + 1, s, opt, ok, lit, litlen, bad_pos);
+        if (ok) {
             if (s.width_arg == 0) s.wval = fetch(ap, A_INT);
             if (s.prec_arg == 0) s.pval = fetch(ap, A_INT);
             s.val = fetch(ap, s.kind());
+            if (!emit_spec(o, s, opt, loc)) return false;
+        } else if (lit) {
+            if (!(opt & O_MSVCRT_DLL)) return false;   /* the UCRT validates: "%y" is an invalid parameter; msvcrt.dll prints it */
+            o.append(lit, litlen);
+            if (o.oom) return false;
         }
-        auto after_star = [&](int64_t v, int dig, int ndig) {
-            if (dig < 0) return v;
-            if (!(opt & O_MSVCRT_DLL)) return (int64_t)dig;
-            for (int i = 0; i < ndig && v > -0x7fffffff && v < 0x7fffffff; i++) v *= 10;
-            return v + dig;
-        };
-        if (s.width_arg >= 0) {
-            int64_t w = after_star((int32_t)s.wval.u, s.width_digits, s.width_ndig);
-            if (w < 0) { s.minus = true; w = -w; }
-            s.width = (int)(w > 0x7fffffff ? 0x7fffffff : w);
-        }
-        if (s.prec_arg >= 0) { int64_t pr = after_star((int32_t)s.pval.u, s.prec_digits, s.prec_ndig); s.prec = pr < 0 ? -1 : (int)(pr > 0x7fffffff ? 0x7fffffff : pr); }
-        if (s.width > (int)MAX_OUT) { o.oom = true; return false; }
-        if ((opt & O_MSVCRT_S) && (s.conv == 'a' || s.conv == 'A')) return false;
-        switch (s.conv) {
-        case 'd': case 'i': case 'o': case 'u': case 'x': case 'X': fmt_int(o, s, s.val.u, opt); break;
-        case 'c': case 'C': fmt_char(o, s, (uint32_t)s.val.u, opt, loc); break;
-        case 's': case 'S': case 'Z': if (!fmt_string(o, s, (const void *)(uintptr_t)s.val.u, opt, loc)) return false; break;
-        case 'p': {
-            spec t = s; t.conv = 'X'; t.isize = (int)sizeof(void *); t.prec = 2 * (int)sizeof(void *); t.zero = false; t.plus = t.space = false;
-            fmt_int(o, t, s.val.u, opt);
-            break;
-        }
-        case 'n': {
-            if (!__atomic_load_n(&count_output, __ATOMIC_RELAXED)) return false;
-            void *ptr = (void *)(uintptr_t)s.val.u;
-            int64_t cnt = (int64_t)o.s.size();
-            if (!ptr) return false;
-            if ((opt & O_SAFE_PTRS) && !tt_mem_writable(ptr, s.isize == 8 ? 8 : s.hh ? 1 : s.h ? 2 : s.isize == (int)sizeof(void *) ? sizeof(void *) : 4)) { o.fault = true; return false; }
-            if (s.isize == 8) *(int64_t *)ptr = cnt;
-            else if (s.hh) *(int8_t *)ptr = (int8_t)cnt;
-            else if (s.h) *(int16_t *)ptr = (int16_t)cnt;
-            else if (s.isize == (int)sizeof(void *)) *(intptr_t *)ptr = (intptr_t)cnt;
-            else *(int32_t *)ptr = (int32_t)cnt;
-            break;
-        }
-        default: fmt_float(o, s, s.val.d, opt, loc); break;
-        }
-        if (o.oom) return false;
     }
     return true;
 }
@@ -714,19 +894,17 @@ template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, u
 
 /* ================================================================ entry points */
 /* the formatted text, or false after reporting an invalid parameter (handler, EINVAL) */
-template <class C> static bool run(std::basic_string<C> &out, const C *fmt, const void *args, uint64_t opt, void *loc)
+template <class C> static bool run(out_buf<C> &o, const C *fmt, const void *args, uint64_t opt, void *loc)
 {
-    out_buf<C> o;
     if (!format(o, fmt, (const uint8_t *)args, opt, loc)) {
         if (o.oom) set_errno(ENOMEM_);
         else if (o.encoding_err) set_errno(42 /* EILSEQ */);
         else { tt_crt_invalid_parameter(); set_errno(EINVAL_); }
         return false;
     }
-    out.swap(o.s);
     return true;
 }
-template <class C> static int bounded(C *buf, size_t size, const std::basic_string<C> &s, uint64_t opt)
+template <class C> static int bounded(C *buf, size_t size, const out_buf<C> &s, uint64_t opt)
 {
     size_t n = s.size();
     if (!buf && !size) return (int)n;                                   /* just counting */
@@ -737,7 +915,7 @@ template <class C> static int bounded(C *buf, size_t size, const std::basic_stri
     }
     if (opt & O_LEGACY_VSPRINTF_NULL) {                                 /* _snprintf: no terminator when it just fits */
         if (n < size) { memcpy(buf, s.data(), n * sizeof(C)); buf[n] = 0; return (int)n; }
-        memcpy(buf, s.data(), (n == size ? n : size) * sizeof(C));
+        if (size) memcpy(buf, s.data(), (n == size ? n : size) * sizeof(C));
         return n == size ? (int)n : -1;
     }
     /* the UCRT default (swprintf): truncated and terminated, -2; nothing fits in 0, -1 */
@@ -747,7 +925,7 @@ template <class C> static int bounded(C *buf, size_t size, const std::basic_stri
     return -2;
 }
 /* the _s functions: a buffer too small is an invalid parameter (ERANGE), the buffer emptied */
-template <class C> static int secure(C *buf, size_t size, const std::basic_string<C> &s)
+template <class C> static int secure(C *buf, size_t size, const out_buf<C> &s)
 {
     if (!buf || !size) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; }
     if (s.size() >= size) { buf[0] = 0; tt_crt_invalid_parameter(); set_errno(ERANGE_); return -1; }
@@ -759,7 +937,7 @@ template <class C> static int secure(C *buf, size_t size, const std::basic_strin
  * UCRT only for size). A cut at count is -1; at size, -1 for _TRUNCATE, else an invalid parameter (ERANGE); any failure
  * empties the buffer. msvcrt.dll also terminates at count, and its narrow form leaves ERANGE for a cut at count
  * (Win11 26100: _snprintf_s(b, 8, _TRUNCATE, "%.0f", 2.5) "3\0#####\0"; UCRT LEGACY_VSPRINTF_NULL "0xff" in 4 is 4) */
-template <class C> static int secure_count(C *buf, size_t size, size_t count, const std::basic_string<C> *s, uint64_t opt)
+template <class C> static int secure_count(C *buf, size_t size, size_t count, const out_buf<C> *s, uint64_t opt)
 {
     if (!buf || !size) { if (s) { tt_crt_invalid_parameter(); set_errno(EINVAL_); } return -1; }
     const size_t TRUNC = (size_t)-1;
@@ -774,67 +952,70 @@ template <class C> static int secure_count(C *buf, size_t size, size_t count, co
     if (r == -2) { tt_crt_invalid_parameter(); set_errno(ERANGE_); }
     return -1;
 }
-static int to_file(void *f, const std::string &s)
+static int to_file(void *f, const out_buf<char> &s)
 {
     if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; }
     return tt_crt_write_file(f, s.data(), s.size()) < 0 ? -1 : (int)s.size();
 }
-static int to_file(void *f, const std::basic_string<WCHAR> &w)
+static int to_file(void *f, const out_buf<WCHAR> &w)
 {
     if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; }
     return tt_crt_write_file_w(f, w.data(), w.size()) < 0 ? -1 : (int)w.size();
 }
 static void *stdout_file(void) { static void *slot; return tt::builtin_fn<void *(CDECL *)(unsigned)>(slot, "msvcrt", "__acrt_iob_func")(1); }
 /* console output for _cprintf: CONOUT$ through the kernel32 console */
-static int to_console(const std::string &s, bool = false)
+static int to_console(const char *data, size_t len)
 {
     typedef HANDLE (WINAPI *gsh_t)(DWORD); typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     HANDLE h = ((gsh_t)tt_builtin_lookup("kernel32", "GetStdHandle"))((DWORD)-11);
     DWORD done = 0;
-    if (!((wf_t)tt_builtin_lookup("kernel32", "WriteFile"))(h, s.data(), (DWORD)s.size(), &done, nullptr)) return -1;
-    return (int)s.size();
+    if (!((wf_t)tt_builtin_lookup("kernel32", "WriteFile"))(h, data, (DWORD)len, &done, nullptr)) return -1;
+    return (int)len;
 }
-static int to_console(const std::basic_string<WCHAR> &w, bool ucrt = false) { std::string a = from_wide<char>(w.data(), w.size(), nullptr, ucrt); return to_console(a) < 0 ? -1 : (int)w.size(); }
+static int to_console(const out_buf<char> &s, bool = false) { return to_console(s.data(), s.size()); }
+static int to_console(const out_buf<WCHAR> &w, bool ucrt = false) { std::string a = from_wide<char>(w.data(), w.size(), nullptr, ucrt); return to_console(a.data(), a.size()) < 0 ? -1 : (int)w.size(); }
 
 /* ---- the UCRT ---- */
 static CDECL int tt___stdio_common_vfprintf(uint64_t opt, void *f, const char *fmt, void *loc, void *args)
-{ if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } std::string s; return run(s, fmt, args, opt, loc) ? to_file(f, s) : -1; }
+{ if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } out_buf<char> s; return run(s, fmt, args, opt, loc) ? to_file(f, s) : -1; }
 static CDECL int tt___stdio_common_vfwprintf(uint64_t opt, void *f, const WCHAR *fmt, void *loc, void *args)
-{ if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } std::basic_string<WCHAR> s; return run(s, fmt, args, opt, loc) ? to_file(f, s) : -1; }
+{ if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } out_buf<WCHAR> s; return run(s, fmt, args, opt, loc) ? to_file(f, s) : -1; }
 static CDECL int tt___stdio_common_vfprintf_s(uint64_t opt, void *f, const char *fmt, void *loc, void *args) { return tt___stdio_common_vfprintf(opt, f, fmt, loc, args); }
 static CDECL int tt___stdio_common_vfwprintf_s(uint64_t opt, void *f, const WCHAR *fmt, void *loc, void *args) { return tt___stdio_common_vfwprintf(opt, f, fmt, loc, args); }
 static CDECL int tt___stdio_common_vfprintf_p(uint64_t opt, void *f, const char *fmt, void *loc, void *args) { return tt___stdio_common_vfprintf(opt | O_POSITIONAL, f, fmt, loc, args); }
 static CDECL int tt___stdio_common_vfwprintf_p(uint64_t opt, void *f, const WCHAR *fmt, void *loc, void *args) { return tt___stdio_common_vfwprintf(opt | O_POSITIONAL, f, fmt, loc, args); }
 static CDECL int tt___stdio_common_vsprintf(uint64_t opt, char *buf, size_t n, const char *fmt, void *loc, void *args)
-{ std::string s; return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
+{ out_buf<char> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
 static CDECL int tt___stdio_common_vswprintf(uint64_t opt, WCHAR *buf, size_t n, const WCHAR *fmt, void *loc, void *args)
-{ std::basic_string<WCHAR> s; return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
+{ out_buf<WCHAR> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
 /* the UCRT's _s and _p functions: a bad conversion (not a NULL format) empties the buffer (Windows 26100, oracle
  * p13.crt.fmt.bad_spec / pct_n) */
 template <class C> static int failed_s(C *buf, size_t n, const C *fmt) { if (fmt && buf && n) buf[0] = 0; return -1; }
 static CDECL int tt___stdio_common_vsprintf_s(uint64_t opt, char *buf, size_t n, const char *fmt, void *loc, void *args)
-{ std::string s; return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<char> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 static CDECL int tt___stdio_common_vswprintf_s(uint64_t opt, WCHAR *buf, size_t n, const WCHAR *fmt, void *loc, void *args)
-{ std::basic_string<WCHAR> s; return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<WCHAR> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 /* NULL buffer, size 0 and count 0: nothing to do, 0 (the UCRT checks it before the buffer) */
 static CDECL int tt___stdio_common_vsnprintf_s(uint64_t opt, char *buf, size_t n, size_t count, const char *fmt, void *loc, void *args)
 {
     if (fmt && !buf && !n && !count) return 0;
-    std::string s;
+    out_buf<char> s;
+    s.count_only = (!buf || !n);
     bool ok = run(s, fmt, args, opt, loc);
     return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, opt) : -1;
 }
 static CDECL int tt___stdio_common_vsnwprintf_s(uint64_t opt, WCHAR *buf, size_t n, size_t count, const WCHAR *fmt, void *loc, void *args)
 {
     if (fmt && !buf && !n && !count) return 0;
-    std::basic_string<WCHAR> s;
+    out_buf<WCHAR> s;
+    s.count_only = (!buf || !n);
     bool ok = run(s, fmt, args, opt, loc);
     return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, opt) : -1;
 }
 static CDECL int tt___stdio_common_vsprintf_p(uint64_t opt, char *buf, size_t n, const char *fmt, void *loc, void *args)
-{ std::string s; return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<char> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 static CDECL int tt___stdio_common_vswprintf_p(uint64_t opt, WCHAR *buf, size_t n, const WCHAR *fmt, void *loc, void *args)
-{ std::basic_string<WCHAR> s; return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<WCHAR> s; s.count_only = (!buf || !n); return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 static CDECL int tt__set_printf_count_output(int v) { return __atomic_exchange_n(&count_output, v ? 1 : 0, __ATOMIC_RELAXED); }
 static CDECL int tt__get_printf_count_output(void) { return __atomic_load_n(&count_output, __ATOMIC_RELAXED); }
 
@@ -847,10 +1028,11 @@ int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args)
     size_t fl;
     if (fmt && !tt_safe_strnlen(fmt, 1, (size_t)-1, &fl)) return -3;
     out_buf<char> o;
+    o.count_only = (!size);
     if (!format(o, fmt, (const uint8_t *)args, O_LEGACY_WIDE | O_LEGACY_MSVCRT | O_MSVCRT_DLL | O_THREE_DIGIT_EXP | O_SAFE_PTRS, nullptr)) return o.fault ? -3 : -2;
-    size_t n = o.s.size();
-    if (n > size) { memcpy(buf, o.s.data(), size); return -1; }
-    memcpy(buf, o.s.data(), n);
+    size_t n = o.size();
+    if (n > size) { if (size) memcpy(buf, o.data(), size); return -1; }
+    if (n) memcpy(buf, o.data(), n);
     if (n < size) buf[n] = 0;
     return (int)n;
 }
@@ -858,14 +1040,14 @@ int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args)
 #define VA_BEGIN(last) tt_va_list ap_; tt_va_start(ap_, last); void *args = (void *)ap_
 #define VA_END() tt_va_end(ap_)
 static uint64_t M() { return msvcrt_options(); }
-template <class C> static int m_count(const C *fmt, void *loc, void *args, uint64_t extra) { std::basic_string<C> s; return run(s, fmt, args, M() | extra, loc) ? (int)s.size() : -1; }
+template <class C> static int m_count(const C *fmt, void *loc, void *args, uint64_t extra) { out_buf<C> s; s.count_only = true; return run(s, fmt, args, M() | extra, loc) ? (int)s.size() : -1; }
 template <class C> static int m_file(void *f, const C *fmt, void *loc, void *args, uint64_t extra)
-{ if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } std::basic_string<C> s; return run(s, fmt, args, M() | extra, loc) ? to_file(f, s) : -1; }
-template <class C> static int m_cons(const C *fmt, void *loc, void *args, uint64_t extra) { std::basic_string<C> s; return run(s, fmt, args, M() | extra, loc) ? to_console(s) : -1; }
+{ if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } out_buf<C> s; return run(s, fmt, args, M() | extra, loc) ? to_file(f, s) : -1; }
+template <class C> static int m_cons(const C *fmt, void *loc, void *args, uint64_t extra) { out_buf<C> s; return run(s, fmt, args, M() | extra, loc) ? to_console(s) : -1; }
 template <class C> static int m_unbounded(C *buf, const C *fmt, void *loc, void *args, uint64_t extra)
 {
-    std::basic_string<C> s;
     if (!buf) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; }
+    out_buf<C> s;
     if (!run(s, fmt, args, M() | extra, loc)) return -1;
     memcpy(buf, s.data(), s.size() * sizeof(C)); buf[s.size()] = 0;
     return (int)s.size();
@@ -874,24 +1056,27 @@ template <class C> static int m_unbounded(C *buf, const C *fmt, void *loc, void 
  * format failure (e.g. disabled %n) empties the buffer */
 template <class C> static int m_counted(C *buf, size_t n, const C *fmt, void *loc, void *args, uint64_t mode)
 {
-    std::basic_string<C> s;
+    out_buf<C> s;
+    s.count_only = (!buf || !n);
     if (!run(s, fmt, args, M(), loc)) { if (buf && n) buf[0] = 0; return -1; }
     int r = bounded(buf, n, s, mode);
     if ((mode & O_LEGACY_VSPRINTF_NULL) && buf && (sizeof(C) == 2 ? s.size() >= n : s.size() > n)) set_errno(ERANGE_);
     return r;
 }
 template <class C> static int m_secure(C *buf, size_t n, const C *fmt, void *loc, void *args, uint64_t extra)
-{ std::basic_string<C> s; return run(s, fmt, args, M() | extra, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+{ out_buf<C> s; s.count_only = (!buf || !n); return run(s, fmt, args, M() | extra, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 template <class C> static int m_secure_count(C *buf, size_t n, size_t count, const C *fmt, void *loc, void *args)
 {
-    std::basic_string<C> s;
+    out_buf<C> s;
+    s.count_only = (!buf || !n);
     bool ok = run(s, fmt, args, M() | O_MSVCRT_S, loc);
     return fmt ? secure_count(buf, n, count, ok ? &s : nullptr, M()) : -1;
 }
 /* _snprintf_c / _vsnwprintf_c: cut to fit, always terminated, the length written */
 template <class C> static int m_c(C *buf, size_t n, const C *fmt, void *loc, void *args)
 {
-    std::basic_string<C> s;
+    out_buf<C> s;
+    s.count_only = (!buf || !n);
     if (!run(s, fmt, args, M(), loc)) return -1;
     if (!buf || !n) { if (!buf && n) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; } return (int)s.size(); }
     size_t k = s.size() < n ? s.size() : n - 1;
@@ -963,8 +1148,8 @@ static CDECL int tt__cprintf_p(const char *f, ...) { VA_BEGIN(f); int r = tt__vc
 static CDECL int tt__vcwprintf_p(const W *f, void *a) { return m_cons(f, nullptr, a, O_POSITIONAL); }
 static CDECL int tt__cwprintf_p(const W *f, ...) { VA_BEGIN(f); int r = tt__vcwprintf_p(f, args); VA_END(); return r; }
 /* the UCRT's console entry points */
-static CDECL int tt___conio_common_vcprintf(uint64_t opt, const char *f, void *l, void *a) { std::string s; return run(s, f, a, opt, l) ? to_console(s) : -1; }
-static CDECL int tt___conio_common_vcwprintf(uint64_t opt, const W *f, void *l, void *a) { std::basic_string<W> s; return run(s, f, a, opt, l) ? to_console(s, !(opt & O_MSVCRT_DLL)) : -1; }
+static CDECL int tt___conio_common_vcprintf(uint64_t opt, const char *f, void *l, void *a) { out_buf<char> s; return run(s, f, a, opt, l) ? to_console(s) : -1; }
+static CDECL int tt___conio_common_vcwprintf(uint64_t opt, const W *f, void *l, void *a) { out_buf<W> s; return run(s, f, a, opt, l) ? to_console(s, !(opt & O_MSVCRT_DLL)) : -1; }
 static CDECL int tt___conio_common_vcprintf_p(uint64_t opt, const char *f, void *l, void *a) { return tt___conio_common_vcprintf(opt | O_POSITIONAL, f, l, a); }
 static CDECL int tt___conio_common_vcwprintf_p(uint64_t opt, const W *f, void *l, void *a) { return tt___conio_common_vcwprintf(opt | O_POSITIONAL, f, l, a); }
 static CDECL int tt___conio_common_vcprintf_s(uint64_t opt, const char *f, void *l, void *a) { return tt___conio_common_vcprintf(opt | ((opt & O_MSVCRT_DLL) ? (uint64_t)O_MSVCRT_S : 0ull), f, l, a); }
