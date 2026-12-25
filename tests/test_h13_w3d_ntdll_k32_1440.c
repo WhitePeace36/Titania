@@ -55,10 +55,22 @@ typedef struct {
 #define ST_SUCCESS                ((NTSTATUS)0x00000000L)
 #define ST_ACCESS_VIOLATION       ((NTSTATUS)0xC0000005L)
 #define ST_INVALID_PARAMETER      ((NTSTATUS)0xC000000DL)
+#define ST_NO_MEMORY              ((NTSTATUS)0xC0000017L)
 #define ST_BUFFER_TOO_SMALL       ((NTSTATUS)0xC0000023L)
 #define ST_PROCEDURE_NOT_FOUND    ((NTSTATUS)0xC000007AL)
 #define ST_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009AL)
 #define ST_NAME_TOO_LONG          ((NTSTATUS)0xC0000106L)
+
+typedef struct {
+    ULONG_PTR Attribute;
+    SIZE_T Size;
+    void *ValuePtr;
+    SIZE_T *ReturnLength;
+} PS_ATTR_;
+typedef struct {
+    SIZE_T TotalLength;
+    PS_ATTR_ Attributes[1];
+} PS_ATTR_LIST1_;
 
 typedef NTSTATUS (WINAPI *pNtQueryMultipleValueKey_t)(HANDLE, KEY_VALUE_ENTRY_ *, ULONG, void *, ULONG *, ULONG *);
 typedef NTSTATUS (WINAPI *pLdrOpenImageFileOptionsKey_t)(const UNICODE_STRING_ *, BOOLEAN, HANDLE *);
@@ -364,7 +376,117 @@ static void test_h13c_14(HMODULE ntdll)
     }
     if (ctx.ready_ev) CloseHandle(ctx.ready_ev);
 
+    /* Part 3 (R1 #2): PS_ATTRIBUTE_TEB_ADDRESS must always be non-NULL under concurrent short-lived thread creation/reaping */
+    {
+        for (int i = 0; i < 64; i++) {
+            void *teb_val = NULL;
+            PS_ATTR_LIST1_ al;
+            al.TotalLength = sizeof(al);
+            al.Attributes[0].Attribute = 0x10004u /* PS_ATTRIBUTE_TEB_ADDRESS */;
+            al.Attributes[0].Size = sizeof(teb_val);
+            al.Attributes[0].ValuePtr = &teb_val;
+            al.Attributes[0].ReturnLength = NULL;
+            HANDLE h = NULL;
+            st = ncte(&h, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(), (void *)worker_noop, NULL, 0, 0, 0, 0, &al);
+            CHECK(st == ST_SUCCESS && h != NULL && teb_val != NULL,
+                  "H13C-14 R1#2: iter %d PS_ATTRIBUTE_TEB_ADDRESS st=%#lx h=%p teb=%p", i, (unsigned long)st, h, teb_val);
+            if (h) CloseHandle(h);
+        }
+    }
+
+    /* Part 4 (R1 #1): Handle-table-full rollback on NtCreateThreadEx with custom SD must not leak live_threads */
+    {
+        WCHAR self_path[MAX_PATH];
+        DWORD plen = GetModuleFileNameW(NULL, self_path, MAX_PATH);
+        CHECK(plen > 0 && plen < MAX_PATH, "H13C-14 R1#1: GetModuleFileNameW failed");
+        if (plen > 0 && plen < MAX_PATH) {
+            SetEnvironmentVariableW(L"TITANIA_TEST_HOOKS", L"1");
+            SetEnvironmentVariableW(L"TT_TEST_HANDLE_BLOCKS", L"1");
+            WCHAR cmd[MAX_PATH + 32];
+            cmd[0] = L'"';
+            memcpy(cmd + 1, self_path, plen * sizeof(WCHAR));
+            memcpy(cmd + 1 + plen, L"\" --sd-hfull-child", sizeof(L"\" --sd-hfull-child"));
+            STARTUPINFOW si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof(si));
+            memset(&pi, 0, sizeof(pi));
+            si.cb = sizeof(si);
+            BOOL ok = CreateProcessW(self_path, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+            CHECK(ok, "H13C-14 R1#1: CreateProcessW child failed (%lu)", GetLastError());
+            if (ok) {
+                DWORD w = WaitForSingleObject(pi.hProcess, 3000);
+                DWORD ec = 999;
+                if (w != WAIT_OBJECT_0) {
+                    TerminateProcess(pi.hProcess, 99);
+                    WaitForSingleObject(pi.hProcess, 1000);
+                } else {
+                    GetExitCodeProcess(pi.hProcess, &ec);
+                }
+                CHECK(w == WAIT_OBJECT_0 && ec == 0,
+                      "H13C-14 R1#1: sd-hfull child wait=%lu exit=%lu (live_threads leak hangs ExitThread!)", w, ec);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }
+
     FreeSid(world_sid);
+}
+
+static int run_sd_hfull_child(HMODULE ntdll)
+{
+    pNtCreateThreadEx_t ncte = (pNtCreateThreadEx_t)(void *)GetProcAddress(ntdll, "NtCreateThreadEx");
+    if (!ncte) return 10;
+
+    SID_IDENTIFIER_AUTHORITY world_auth = SECURITY_WORLD_SID_AUTHORITY;
+    PSID world_sid = NULL;
+    if (!AllocateAndInitializeSid(&world_auth, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &world_sid)) return 11;
+    BYTE acl_buf[128];
+    PACL dacl = (PACL)acl_buf;
+    SECURITY_DESCRIPTOR abs_sd;
+    BYTE sr_sd[512];
+    DWORD sr_len = sizeof(sr_sd);
+    if (!InitializeAcl(dacl, sizeof(acl_buf), ACL_REVISION) ||
+        !AddAccessAllowedAce(dacl, ACL_REVISION, THREAD_ALL_ACCESS, world_sid) ||
+        !InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorDacl(&abs_sd, TRUE, dacl, FALSE) ||
+        !MakeSelfRelativeSD(&abs_sd, (PSECURITY_DESCRIPTOR)sr_sd, &sr_len)) {
+        FreeSid(world_sid);
+        return 12;
+    }
+
+    HANDLE base_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!base_ev) { FreeSid(world_sid); return 13; }
+    const DWORD cap = 70000;
+    HANDLE *hs = (HANDLE *)HeapAlloc(GetProcessHeap(), 0, cap * sizeof(HANDLE));
+    if (!hs) { CloseHandle(base_ev); FreeSid(world_sid); return 14; }
+    DWORD n = 0;
+    while (n < cap) {
+        HANDLE dup = NULL;
+        if (!DuplicateHandle(GetCurrentProcess(), base_ev, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            break;
+        hs[n++] = dup;
+    }
+    if (n == cap) {
+        for (DWORD i = 0; i < n; i++) CloseHandle(hs[i]);
+        HeapFree(GetProcessHeap(), 0, hs);
+        CloseHandle(base_ev);
+        FreeSid(world_sid);
+        return 15; /* handle table was not capped */
+    }
+
+    OBJECT_ATTRIBUTES_ oa = { sizeof(oa), NULL, NULL, 0, sr_sd, NULL };
+    HANDLE th = (HANDLE)(uintptr_t)0x1234;
+    NTSTATUS st = ncte(&th, THREAD_ALL_ACCESS, &oa, GetCurrentProcess(), (void *)worker_noop, NULL, 0, 0, 0, 0, NULL);
+
+    for (DWORD i = 0; i < n; i++) CloseHandle(hs[i]);
+    HeapFree(GetProcessHeap(), 0, hs);
+    CloseHandle(base_ev);
+    FreeSid(world_sid);
+
+    if (st != ST_NO_MEMORY || th != NULL) return 16;
+    /* Must exit the process via ExitThread(0): if live_threads leaked +1, this hangs forever! */
+    ExitThread(0);
 }
 
 /* ========================================================================= */
@@ -495,12 +617,15 @@ static void test_h13c_12_delay(HMODULE ntdll)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
     CHECK(ntdll != NULL && k32 != NULL, "module handles missing");
     if (!ntdll || !k32) return 1;
+
+    if (argc >= 2 && strcmp(argv[1], "--sd-hfull-child") == 0)
+        return run_sd_hfull_child(ntdll);
 
     test_h13c_8(ntdll);
     test_h13c_12_ifeo(ntdll);

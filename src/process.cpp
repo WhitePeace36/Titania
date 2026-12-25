@@ -2965,6 +2965,7 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     reap_threads(NULL);
     tt_thread *t = thread_alloc();
     if (!t) { TT_TRACE("CreateThread: thread_alloc failed (stack=%#zx)\n", (size_t)stack); tt_nosuspend_leave(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    void *const t_teb = t->teb;   /* snapshot before start_trampoline: fast-exiting child can be reaped and zero t->teb */
     t->start = start; t->win32_start = (void *)start;
     if (own) {
         if (void *svc = tt_ntdll_svc_thread_start()) t->win32_start = svc;
@@ -3101,7 +3102,6 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     }
     if (cur && !inherited) thread_started(t, cur);
     if (!t->suspended) tt_suspended_peb_restore();
-    void *t_teb = t->teb;
     tt_nosuspend_leave();
     if (sa) {
         /* Attach SD after tid is bound (own_thr_put waits on tt_thread_id) and BEFORE publishing h in the handle table. */
@@ -3110,13 +3110,37 @@ HANDLE tt_thread_create_nt(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* pin o across publication + internal resume */
         h = tt_handle_alloc_flags_access(o, hflags, handle_access);
         if (!h) {
+            bool killed = false;
+            tt_nosuspend_enter();
             pthread_mutex_lock(&suspend_lock);
             if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
-                t->suspended = 0;
-                __atomic_store_n(&t->resume_futex, START_KILLED, __ATOMIC_RELEASE);
-                tt_futex_wake(&t->resume_futex, 1);
+                uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
+                while (st != START_RUNNING &&
+                       !(killed = __atomic_compare_exchange_n(&t->resume_futex, &st, START_KILLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) { }
+                if (killed) {
+                    tt_apc_drain_free(t);
+                    static const struct rusage none = {};
+                    tt_thread_end_stamp(t, &none);
+                    tt_obj_lock(o);
+                    t->exit_code = 0;
+                    __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+                    tt_obj_wake_locked(o);
+                    tt_obj_unlock(o);
+                    DWORD ktid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+                    if (ktid) {
+                        tt_proclist_thread_remove(ktid);
+                        tt_proclist_thread_ended(ktid, 0);
+                    }
+                    t->suspended = 0;
+                    t->dbg_frozen = 0;
+                    tt_futex_wake(&t->resume_futex, 1);
+                    if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);
+                }
             }
             pthread_mutex_unlock(&suspend_lock);
+            if (killed && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL))
+                __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
+            tt_nosuspend_leave();
             tt_object_release(o);   /* pin */
             tt_object_release(o);   /* creator's ref */
             return fail(ERROR_NOT_ENOUGH_MEMORY);
