@@ -176,7 +176,9 @@ static WINAPI void *tt_RtlInsertElementGenericTableFull(GENERIC_TABLE *t, void *
     if (!t) { if (isnew) *isnew = FALSE; return NULL; }
     if (res == TableFoundNode) { if (isnew) *isnew = FALSE; return parent ? gdata(parent) : NULL; }
     if (size && !buf) { if (isnew) *isnew = FALSE; return NULL; }
-    if ((res == TableInsertAsLeft || res == TableInsertAsRight) && !parent) { if (isnew) *isnew = FALSE; return NULL; }
+    if ((res != TableEmptyTree && res != TableInsertAsLeft && res != TableInsertAsRight) ||
+        (res == TableEmptyTree && t->TableRoot) ||
+        (res != TableEmptyTree && !parent)) { if (isnew) *isnew = FALSE; return NULL; }
     if (size > 0xFFFFFFFFu - GENERIC_HEADER || !t->AllocateRoutine) { if (isnew) *isnew = FALSE; return NULL; }
     SPLAY *n = (SPLAY *)t->AllocateRoutine(t, GENERIC_HEADER + size);
     if (!n) { if (isnew) *isnew = FALSE; return NULL; }
@@ -228,7 +230,7 @@ static WINAPI BOOLEAN tt_RtlDeleteElementGenericTable(GENERIC_TABLE *t, void *bu
     t->NumberGenericTableElements--;
     t->OrderedPointer = &t->InsertOrderList;
     t->WhichOrderedElement = 0;
-    t->FreeRoutine(t, n);
+    if (t->FreeRoutine) t->FreeRoutine(t, n);
     return TRUE;
 }
 static WINAPI void *tt_RtlEnumerateGenericTableWithoutSplaying(GENERIC_TABLE *t, void **restart)
@@ -437,7 +439,9 @@ static WINAPI void *tt_RtlInsertElementGenericTableFullAvl(AVL_TABLE *t, void *b
     if (!t) { if (isnew) *isnew = FALSE; return NULL; }
     if (res == TableFoundNode) { if (isnew) *isnew = FALSE; return parent ? adata(parent) : NULL; }
     if (size && !buf) { if (isnew) *isnew = FALSE; return NULL; }
-    if (res != TableEmptyTree && !parent) { if (isnew) *isnew = FALSE; return NULL; }
+    if ((res != TableEmptyTree && res != TableInsertAsLeft && res != TableInsertAsRight) ||
+        (res == TableEmptyTree && aroot(t)) ||
+        (res != TableEmptyTree && !parent)) { if (isnew) *isnew = FALSE; return NULL; }
     if (size > 0xFFFFFFFFu - AVL_HEADER || !t->AllocateRoutine) { if (isnew) *isnew = FALSE; return NULL; }
     BLINKS *n = (BLINKS *)t->AllocateRoutine(t, AVL_HEADER + size);
     if (!n) { if (isnew) *isnew = FALSE; return NULL; }
@@ -498,7 +502,7 @@ static WINAPI BOOLEAN tt_RtlDeleteElementGenericTableAvl(AVL_TABLE *t, void *buf
     t->DeleteCount++;
     t->DepthOfTree = avl_depth(aroot(t));
     t->OrderedPointer = NULL; t->WhichOrderedElement = 0;
-    t->FreeRoutine(t, n);
+    if (t->FreeRoutine) t->FreeRoutine(t, n);
     return TRUE;
 }
 static WINAPI void tt_RtlDeleteElementGenericTableAvlEx(AVL_TABLE *t, BLINKS *n)
@@ -510,7 +514,7 @@ static WINAPI void tt_RtlDeleteElementGenericTableAvlEx(AVL_TABLE *t, BLINKS *n)
     t->DeleteCount++;
     t->DepthOfTree = avl_depth(aroot(t));
     t->OrderedPointer = NULL; t->WhichOrderedElement = 0;
-    t->FreeRoutine(t, n);
+    if (t->FreeRoutine) t->FreeRoutine(t, n);
 }
 static WINAPI void *tt_RtlEnumerateGenericTableWithoutSplayingAvl(AVL_TABLE *t, void **restart)
 {

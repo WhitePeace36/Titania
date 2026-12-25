@@ -322,11 +322,17 @@ int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
     if (got >= 17) {   /* bug (review 135 F4): a header near the end of the file was read past what pread returned */
         uint32_t major;
         memcpy(&major, h, 4);
-        size_t len = 0, i = 12;
-        for (int sh = 0; i < 17; i++, sh += 7) { len |= (size_t)(h[i] & 0x7f) << sh; if (!(h[i] & 0x80)) { i++; break; } }
-        size_t loc = i + len + 16;   /* past the id and the deps.json location */
+        uint64_t len = 0;
+        size_t i = 12;
+        bool len_ok = false;
+        for (unsigned sh = 0; i < 17; i++, sh += 7) {
+            if (sh == 28 && (h[i] & 0xF0u)) break;   /* > 32-bit LEB128 */
+            len |= (uint64_t)(h[i] & 0x7fu) << sh;
+            if (!(h[i] & 0x80u)) { i++; len_ok = true; break; }
+        }
         int64_t rc_off, rc_size;
-        if (major >= 2 && loc + 16 <= (size_t)got) {
+        if (major >= 2 && len_ok && len <= (uint64_t)got && i + 32 <= (size_t)got - (size_t)len) {
+            size_t loc = i + (size_t)len + 16;   /* past the id and the deps.json location */
             memcpy(&rc_off, h + loc, 8);
             memcpy(&rc_size, h + loc + 8, 8);
             /* rc_off + rc_size could overflow (review 135 F4) */

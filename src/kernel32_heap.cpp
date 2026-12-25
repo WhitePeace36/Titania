@@ -3785,23 +3785,53 @@ WINAPI TT_NOSP size_t tt_heap_size_ms(const void *p)
         return ((const size_t *)p)[-2];
     return ms_heap_size_ms_slow(p);
 }
+/* In-place LFH slot resize, serializing via xh_enter when HeapLock (h->owner) is held.
+ * Returns 1 if resized in place, 0 if caller must move/fail (*err_out non-zero if p became invalid). */
+static int lfh_resize_in_place(void *p, lfh_slab *s, size_t n, bool zero, bool in_place_only, DWORD *err_out)
+{
+    xheap *h = s->heap;
+    xh_held taken = (xh_held)0;
+    if (__builtin_expect(__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE) != 0, 0)) {
+        taken = xh_enter(h);
+        heap_kind rk = heap_classify(p);
+        if (rk != HEAP_OURS) { xh_leave(h, taken); if (err_out) *err_out = heap_kind_error(rk); return 0; }
+        s = lfh_slab_of(p);
+    }
+    if (n > s->cap || (!in_place_only && s->cap > 256 && n * 4 < s->cap)) {
+        if (taken) xh_leave(h, taken);
+        return 0;
+    }
+    size_t old = ((size_t *)p)[-2];
+    heap_user_info_detach_inline(p);
+    if (taken) {
+        if (!tt_poke(&((size_t *)p)[-2], n)) {
+            xh_leave(h, taken);
+            tt_raise_guest_fault(true);
+            ((size_t *)p)[-2] = n;
+            if (zero && n > old) heap_zero((uint8_t *)p + old, n - old);
+            return 1;
+        }
+        bool zok = !(zero && n > old) || tt_poke_zero((uint8_t *)p + old, n - old);
+        xh_leave(h, taken);
+        if (!zok) heap_zero((uint8_t *)p + old, n - old);
+        return 1;
+    }
+    ((size_t *)p)[-2] = n;
+    if (zero && n > old) heap_zero((uint8_t *)p + old, n - old);
+    return 1;
+}
 /* resize one of our blocks without moving it: shrinking always works, growing while the slab slot
  * or xheap chunk has room (HEAP_REALLOC_IN_PLACE_ONLY; LocalReAlloc of a fixed or locked block) */
-static bool heap_resize_in_place(void *p, size_t n, bool commit)
+static bool heap_resize_in_place(void *p, size_t n, bool commit, bool zero = false, DWORD *err_out = nullptr)
 {
+    if (err_out) *err_out = 0;
     if (!p) return false;
     heap_kind k = heap_classify(p);
     if (k == HEAP_PRIVATE) {
         heap_user_info_detach_inline(p);
         return xh_resize_in_place(p, n, commit);
     }
-    if (k == HEAP_OURS) {
-        lfh_slab *s = lfh_slab_of(p);
-        if (n > s->cap) return false;
-        heap_user_info_detach_inline(p);
-        ((size_t *)p)[-2] = n;
-        return true;
-    }
+    if (k == HEAP_OURS) return lfh_resize_in_place(p, lfh_slab_of(p), n, zero, true, err_out) != 0;
     return false;
 }
 bool tt_heap_resize_in_place(void *p, size_t n) { return heap_resize_in_place(p, n, false); }
@@ -3869,16 +3899,16 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         }
         return q;
     }
-    /* HEAP_OURS: LFH slab slot on process heap */
+    /* HEAP_OURS: LFH slab slot */
     lfh_slab *s = lfh_slab_of(p);
     xheap *h = s->heap;
-    size_t old = ((size_t *)p)[-2];
     if (n <= s->cap && !(s->cap > 256 && n * 4 < s->cap)) {
-        heap_user_info_detach_inline(p);
-        ((size_t *)p)[-2] = n;
-        if (z && n > old) heap_zero((uint8_t *)p + old, n - old);
-        return p;
+        if (lfh_resize_in_place(p, s, n, z, false, err)) return p;
+        if (*err) return NULL;
+        s = lfh_slab_of(p);
+        h = s->heap;
     }
+    size_t old = ((size_t *)p)[-2];
     void *q = n <= LFH_MAX_SIZE ? lfh_alloc_raw(h, n, false) : xh_alloc_raw(h, n, false, xh_room(old, n));
     if (!q) return NULL;
     size_t cp = old < n ? old : n;
@@ -3898,7 +3928,7 @@ WINAPI TT_NOSP void *tt_heap_realloc_ms(void *p, size_t n, bool zero_new)
     size_t w;
     lfh_slab *s = NULL;
     if (__builtin_expect((uintptr_t)p >= 2 * sizeof(size_t) && peek_inline((const size_t *)p - 1, &w) &&
-                         w == heap_magic(p) && lfh_valid_slot(p, &s), 1)) {
+                         w == heap_magic(p) && lfh_valid_slot(p, &s) && !word_set(&s->heap->owner), 1)) {
         size_t cap = s->cap;
         if (__builtin_expect(n <= cap && !(cap > 256 && n * 4 < cap), 1)) {
             heap_user_info_detach_inline(p);
@@ -4148,9 +4178,10 @@ static WINAPI __attribute__((noinline, cold)) void *ms_heap_realloc_slow(HANDLE 
                 tt_raise_guest_fault(hdr_fault > 0);
                 hdr_fault = 0;
             }
-        } else if (tt_heap_resize_in_place(p, n)) {
-            if (zero) heap_zero_grown(p, old, n);
-            return p;
+        } else {
+            DWORD e = 0;
+            if (heap_resize_in_place(p, n, false, zero, &e)) return p;
+            if (e) { tt_set_last_error(e); return NULL; }
         }
         heap_no_memory(h, flags); return NULL;
     }
@@ -4166,7 +4197,7 @@ static WINAPI TT_NOSP void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_
     size_t w;
     lfh_slab *s = NULL;
     if (__builtin_expect((uintptr_t)p >= 2 * sizeof(size_t) && peek_inline((const size_t *)p - 1, &w) &&
-                         w == heap_magic(p) && lfh_valid_slot(p, &s), 1)) {
+                         w == heap_magic(p) && lfh_valid_slot(p, &s) && !word_set(&s->heap->owner), 1)) {
         size_t cap = s->cap;
         if (__builtin_expect(n <= cap && ((flags & HEAP_REALLOC_IN_PLACE_ONLY) || !(cap > 256 && n * 4 < cap)), 1)) {
             heap_user_info_detach_inline(p);
@@ -4223,8 +4254,11 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
         if (l < sizeof(ULONG) || !i) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         xheap *x = xheap_lookup(h);
         if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        ULONG val = 0;
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_val((const ULONG *)i, &val, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
         /* the value is checked first: 0/1 fail with ERROR_GEN_FAILURE on a HEAP_NO_SERIALIZE heap too (Win11 26100) */
-        if (*(ULONG *)i != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
+        if (val != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
         if ((x->flags & 1 /* HEAP_NO_SERIALIZE */) || x->fixed || x->external_base) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         xheap_request_lfh(x);
         heap_compat_set(h, 2u);
@@ -4232,7 +4266,12 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
     }
     case 1: __atomic_store_n(&g_heap_term_on_corrupt, true, __ATOMIC_RELAXED); return TRUE;
     case 3: {
-        if (l != 8 || !i || ((ULONG *)i)[0] != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (l != 8 || !i) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        ULONG info[2] = {};
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(i, sizeof(info), &pst)) { tt_set_last_nt_error(pst); return FALSE; }
+        memcpy(info, i, sizeof(info));
+        if (info[0] != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (h && !xheap_lookup(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         /* NULL: the process heap only; a private heap could be destroyed by another thread while it compacts */
         tt_HeapCompact(h ? h : (HANDLE)process_heap(), 0);

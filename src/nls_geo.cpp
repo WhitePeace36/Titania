@@ -43,15 +43,35 @@ const geo *by_name(const char *n)
 }
 bool alpha2(const geo &g) { return g.name[0] >= 'A' && g.name[0] <= 'Z' && strcmp(g.name, "XX"); }
 
-/* Windows' copy: the length with the NUL for a query (no buffer or len 0); a short buffer stays unchanged
- * with ERROR_INSUFFICIENT_BUFFER (Win11 10.0.26100) */
-int put(const WCHAR *s, WCHAR *buf, int len)
+/* Windows' copy: the length with the NUL for a query (len 0); (NULL, len > 0) fails with ERROR_INVALID_PARAMETER
+ * and a short buffer stays unchanged with ERROR_INSUFFICIENT_BUFFER (Win11 10.0.26100 p38_sweep323) */
+int put(const WCHAR *s, WCHAR *buf, int len, bool guest = true)
 {
     int n = (int)tt_wcslen(s) + 1;
-    if (!buf || !len) return n;
+    if (!len) return n;
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (len < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(buf, s, (size_t)n * sizeof(WCHAR));
+    size_t bytes = (size_t)n * sizeof(WCHAR);
+    if (guest) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(buf, bytes, &pst)) { tt_set_last_nt_error(pst); return 0; }
+    }
+    memcpy(buf, s, bytes);
     return n;
+}
+bool read_geo_name(const WCHAR *in, char out[8])
+{
+    if (!in) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    for (size_t i = 0; i < 8; i++) {
+        WCHAR ch = 0;
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_val(in + i, &ch, &pst)) { tt_set_last_nt_error(pst); return false; }
+        if (!ch) { out[i] = 0; return true; }
+        if (ch >= 0x80 || i == 7) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        out[i] = (char)ch;
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return false;
 }
 void widen(const char *s, WCHAR *w, size_t n) { size_t i = 0; for (; s[i] && i + 1 < n; i++) w[i] = (WCHAR)(unsigned char)s[i]; w[i] = 0; }
 
@@ -93,7 +113,7 @@ void currency_symbol(const geo &g, WCHAR *out, size_t n)
 }
 
 /* GetGeoInfo for one entry; lang (a LANGID, 0 = the user's) matters for GEO_RFC1766 and GEO_LCID only */
-int geo_info(const geo &g, DWORD type, WCHAR *buf, int len, WORD lang)
+int geo_info(const geo &g, DWORD type, WCHAR *buf, int len, WORD lang, bool guest = true)
 {
     WCHAR w[128]; char a[32] = "";
     switch (type) {
@@ -115,13 +135,13 @@ int geo_info(const geo &g, DWORD type, WCHAR *buf, int len, WORD lang)
         break;
     }
     /* shortcut: ICU has no official names (Windows: "Russian Federation"), so both give the friendly one */
-    case GEO_FRIENDLYNAME: case GEO_OFFICIALNAME: friendly(g, w, 128); return put(w, buf, len);
+    case GEO_FRIENDLYNAME: case GEO_OFFICIALNAME: friendly(g, w, 128); return put(w, buf, len, guest);
     case GEO_TIMEZONES: case GEO_OFFICIALLANGUAGES: return 0;                     /* not supported on Windows, no error */
     case GEO_ISO_UN_NUMBER: snprintf(a, sizeof a, "%03u", g.un); break;
     case GEO_PARENT: snprintf(a, sizeof a, "%ld", (long)g.parent); break;
     case GEO_DIALINGCODE: snprintf(a, sizeof a, "%u", g.dial); break;
     case GEO_CURRENCYCODE: snprintf(a, sizeof a, "%s", g.curr); break;
-    case GEO_CURRENCYSYMBOL: currency_symbol(g, w, 128); return put(w, buf, len);
+    case GEO_CURRENCYSYMBOL: currency_symbol(g, w, 128); return put(w, buf, len, guest);
     case GEO_NAME:
         if (g.cls == GEOCLASS_NATION) snprintf(a, sizeof a, "%s", g.name);
         else snprintf(a, sizeof a, "%03u", g.un);
@@ -129,7 +149,7 @@ int geo_info(const geo &g, DWORD type, WCHAR *buf, int len, WORD lang)
     default: tt_set_last_error(ERROR_INVALID_FLAGS); return 0;
     }
     widen(a, w, 128);
-    return put(w, buf, len);
+    return put(w, buf, len, guest);
 }
 
 /* ---- the user's location (HKCU\Control Panel\International\Geo) */
@@ -190,23 +210,27 @@ namespace {
 WINAPI int tt_GetGeoInfoW(LONG id, DWORD type, WCHAR *buf, int len, WORD lang)
 {
     const geo *g = by_id(id);
-    if (!g || len < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!g || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return geo_info(*g, type, buf, len, lang);
 }
 WINAPI int tt_GetGeoInfoA(LONG id, DWORD type, char *buf, int len, WORD lang)
 {
     const geo *g = by_id(id);
-    if (!g || len < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!g || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR w[128];
-    if (!geo_info(*g, type, w, 128, lang)) return 0;
+    if (!geo_info(*g, type, w, 128, lang, false)) return 0;
     typedef int (WINAPI *w2mb_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
     static void *slot;
     auto w2mb = (w2mb_t)tt_cached_builtin(&slot, "kernel32", "WideCharToMultiByte");
     char a[256];
     int n = w2mb ? w2mb(0 /* CP_ACP */, 0, w, -1, a, sizeof a, nullptr, nullptr) : 0;
     if (n <= 0) return 0;
-    if (!buf || !len) return n;
-    memcpy(buf, a, (size_t)(n < len ? n : len));
+    if (!len) return n;
+    /* Win11 10.0.26100 (p38_sweep323): GetGeoInfoA writes len bytes even when len < n before ERROR_INSUFFICIENT_BUFFER. */
+    size_t cp = (size_t)(n < len ? n : len);
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, cp, &pst)) { tt_set_last_nt_error(pst); return 0; }
+    memcpy(buf, a, cp);
     if (len < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     return n;
 }
@@ -214,11 +238,10 @@ WINAPI int tt_GetGeoInfoA(LONG id, DWORD type, char *buf, int len, WORD lang)
 WINAPI int tt_GetGeoInfoEx(const WCHAR *location, DWORD type, WCHAR *buf, int len)
 {
     char n[8] = "";
-    size_t i = 0;
-    for (; location && location[i] && location[i] < 0x80 && i + 1 < sizeof n; i++) n[i] = (char)location[i];
-    const geo *g = location && !location[i] ? by_name(n) : nullptr;
+    if (!read_geo_name(location, n)) return 0;
+    const geo *g = by_name(n);
     if (g && n[0] >= '0' && n[0] <= '9' && g->cls == GEOCLASS_NATION) g = nullptr;
-    if (!g || len < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!g || len < 0 || (len && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (type == GEO_LCID || type == GEO_NATION || type == GEO_RFC1766) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     return geo_info(*g, type, buf, len, 0);
 }
@@ -256,18 +279,13 @@ WINAPI int tt_GetUserDefaultGeoName(WCHAR *buf, int len)
         const geo *g = nid ? by_id(nid) : nullptr;
         widen(g && g->id != WORLD && alpha2(*g) ? g->name : "001", w, 16);
     }
-    int n = (int)tt_wcslen(w) + 1;
-    if (!len) return n;
-    if (len < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    memcpy(buf, w, (size_t)n * sizeof(WCHAR));
-    return n;
+    return put(w, buf, len);
 }
 WINAPI BOOL tt_SetUserGeoName(const WCHAR *name)
 {
     char n[8] = "";
-    size_t i = 0;
-    for (; name && name[i] && name[i] < 0x80 && i + 1 < sizeof n; i++) n[i] = (char)name[i];
-    const geo *g = name && !name[i] ? by_name(n) : nullptr;
+    if (!read_geo_name(name, n)) return FALSE;
+    const geo *g = by_name(n);
     if (!g) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return set_geo(*g);
 }
