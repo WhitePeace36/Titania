@@ -118,11 +118,12 @@ static void test_get_object_hardening(void)
     CHECK(hf && hp && hb && hbm && hpal, "GDI objects creation");
 
     LOGFONTW lfw = {};
-    LOGFONTA lfa = {};
-    CHECK(GetObjectW(hf, -1, &lfw) == 0, "GetObjectW(hfont, -1, buf) must return 0");
-    CHECK(GetObjectA(hf, -1, &lfa) == 0, "GetObjectA(hfont, -1, buf) must return 0");
-    CHECK(GetObjectW(hf, -100, &lfw) == 0, "GetObjectW(hfont, -100, buf) must return 0");
-    CHECK(GetObjectW(hb, -1, &lfw) == 0, "GetObjectW(hbrush, -1, buf) must return 0");
+    /* recorded on Windows 11 26100 (own-tests wave_951:122-125, sweep298 values.GetObject*.size_-1): cb is unsigned */
+    BYTE objbuf[512] = {};
+    CHECK(GetObjectW(hf, -1, objbuf) == 356, "GetObjectW(hfont, -1, buf) must return 356");
+    CHECK(GetObjectA(hf, -1, objbuf) == 260, "GetObjectA(hfont, -1, buf) must return 260");
+    CHECK(GetObjectW(hf, -100, objbuf) == 356, "GetObjectW(hfont, -100, buf) must return 356");
+    CHECK(GetObjectW(hb, -1, objbuf) == (int)sizeof(LOGBRUSH), "GetObjectW(hbrush, -1, buf) must return sizeof(LOGBRUSH)");
 
     /* Read-only page output buffer must fail cleanly and not poison gdi_lock. GetObjectW of Win11 26100 x64 leaves the last error
      * alone (sweep290 getobj.GetObjectW.*.PAGE_READONLY: "0 kept" for all five kinds; x86: pen, brush, bitmap 998) */

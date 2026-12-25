@@ -94,7 +94,8 @@ static void test_gdi_blit_overflow(void)
     CHECK(BitBlt(ddc, 2147483640, 2147483640, 16, 16, sdc, 0, 0, SRCCOPY));
     CHECK(StretchBlt(ddc, 0, 0, 16, 16, sdc, INT_MAX - 4, 0, 16, 16, SRCCOPY));
     POINT plg[3] = { { -2000000000, 0 }, { 2000000000, 0 }, { -2000000000, 16 } };
-    CHECK(PlgBlt(ddc, plg, sdc, 0, 0, 16, 16, NULL, 0, 0));
+    /* recorded on Windows 11 26100 (own-tests wave_1147:96): huge parallelogram fails cleanly without UB */
+    CHECK(!PlgBlt(ddc, plg, sdc, 0, 0, 16, 16, NULL, 0, 0));
 
     /* FrameRgn with huge border width (formerly dx += 2 * w signed overflow) */
     HRGN rgn = CreateRectRgn(0, 0, 16, 16);

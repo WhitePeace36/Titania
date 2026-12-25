@@ -868,9 +868,13 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
         tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop, true);
         return TRUE;
     }
+    auto huge_dim = [](double d) { return fabs(d) >= (double)0x7FFFFFF; };
     if (!rop_uses_src(rop)) {
         if (w < 0 && x < INT_MAX) x++;
         if (h < 0 && y < INT_MAX) y++;
+        double dx0, dy0, dx1, dy1;
+        gdi_lp_to_dp(dc, x, y, &dx0, &dy0); gdi_lp_to_dp(dc, (double)x + w, (double)y + h, &dx1, &dy1);
+        if (huge_dim(dx1 - dx0) || huge_dim(dy1 - dy0)) return FALSE;   /* Win11 26100: sweep298 huge.StretchBlt.* */
         return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
     }
     gdi_dc *sdc = gdi_get_dc(hs);
@@ -886,8 +890,12 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
         if (h < 0 && y < INT_MAX) y++;
         if (sh < 0 && sy < INT_MAX) sy++;
     }
+    double dx0, dy0, dx1, dy1;
+    gdi_lp_to_dp(dc, x, y, &dx0, &dy0); gdi_lp_to_dp(dc, (double)x + w, (double)y + h, &dx1, &dy1);
     double ax, ay, bx, by;
     gdi_lp_to_dp(sdc, sx, sy, &ax, &ay); gdi_lp_to_dp(sdc, (double)sx + sw, (double)sy + sh, &bx, &by);
+    /* Win11 26100 (own test gdi.c:452, sweep298 huge.StretchBlt.*): sizes >= 0x7FFFFFF fail with LastError untouched */
+    if (huge_dim(dx1 - dx0) || huge_dim(dy1 - dy0) || huge_dim(bx - ax) || huge_dim(by - ay)) return FALSE;
     if (sdc->s.layout & 1 /* LAYOUT_RTL */) { ax += 1.0; bx += 1.0; }
     return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
 }

@@ -605,10 +605,18 @@ static WINAPI BOOL tt_LineTo(HDC h, int x, int y)
         return TRUE;
     }
     if (recording(dc)) { path_lineto(dc, x, y); dc->s.cur_x = x; dc->s.cur_y = y; return TRUE; }
-    figure f;
     double ax, ay, bx, by; dev(dc, dc->s.cur_x, dc->s.cur_y, &ax, &ay); dev(dc, x, y, &bx, &by);
-    f.x = { ax, bx }; f.y = { ay, by };
+    /* Win11 26100 (own test gdi.c:789, sweep298 huge.LineTo.*): device coords >= 0x7FFFFFF fail without moving the
+     * position (x64 sets ERROR_INVALID_PARAMETER, x86 keeps LastError); deltas >= 0x8000000 succeed without drawing */
+    if (fabs(ax) >= (double)0x7FFFFFF || fabs(ay) >= (double)0x7FFFFFF ||
+        fabs(bx) >= (double)0x7FFFFFF || fabs(by) >= (double)0x7FFFFFF) {
+        if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     dc->s.cur_x = x; dc->s.cur_y = y;
+    if (fabs(bx - ax) >= (double)0x8000000 || fabs(by - ay) >= (double)0x8000000) return TRUE;
+    figure f;
+    f.x = { ax, bx }; f.y = { ay, by };
     if (dc->track_bounds) {
         acc_bounds(dc, { (LONG)std::min(rnd(ax), rnd(bx)), (LONG)std::min(rnd(ay), rnd(by)),
                          (LONG)std::max(rnd(ax), rnd(bx)) + 1, (LONG)std::max(rnd(ay), rnd(by)) + 1 });

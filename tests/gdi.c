@@ -468,7 +468,9 @@ static void test_blits(void)
     SelectObject(d, GetStockObject(WHITE_BRUSH));
     CHECK(PatBlt(d, -1000000, -1000000, 0x7FFFFFFF, 0x7FFFFFFF, PATCOPY) && PX(dp, 16, 0, 0) == 0xFFFFFF && PX(dp, 16, 15, 15) == 0xFFFFFF);
     CHECK(BitBlt(d, 0, 0, 0x7FFFFFFF, 0x7FFFFFFF, s, 0, 0, SRCCOPY) && PX(dp, 16, 7, 7) == 0xFF0000 && PX(dp, 16, 8, 8) == 0xFFFFFF);
-    CHECK(StretchBlt(d, 0, 0, 0x40000000, 0x40000000, s, 0, 0, 8, 8, SRCCOPY) && PX(dp, 16, 15, 15) == 0xFF0000);
+    /* recorded on Windows 11 (gdi.c:452, sweep298 huge.StretchBlt.both.40000000): >= 0x7FFFFFF fails and leaves dst untouched */
+    SetLastError(0xdeadbeef);
+    CHECK(!StretchBlt(d, 0, 0, 0x40000000, 0x40000000, s, 0, 0, 8, 8, SRCCOPY) && GetLastError() == 0xdeadbeef && PX(dp, 16, 15, 15) == 0xFFFFFF);
     /* overlapping blits within one bitmap (scrolling), both directions */
     for (int i = 0; i < 256; i++) dp[i] = i;
     CHECK(BitBlt(d, 1, 1, 15, 15, d, 0, 0, SRCCOPY) && PX(dp, 16, 1, 1) == 0 && PX(dp, 16, 15, 15) == 14 * 16 + 14 && PX(dp, 16, 5, 9) == 8 * 16 + 4);
@@ -628,7 +630,8 @@ static void test_dib_info(void)
     /* overflowing sizes, negative widths, bad depths and compressions fail (sizes overflowed int) */
     bi.h.biWidth = 0x7FFFFFFF;
     SetLastError(0xdeadbeef);
-    CHECK(!CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* recorded on Windows 11 (gdi.c:612): overflowing dimensions fail without touching LastError */
+    CHECK(!CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0) && GetLastError() == 0xdeadbeef);
     bi.h.biWidth = 70000; bi.h.biHeight = 70000;
     CHECK(!CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0));
     bi.h.biWidth = -2; bi.h.biHeight = 2;
@@ -805,12 +808,21 @@ static void test_huge_shapes(void)
     DWORD t0 = GetTickCount();
     clear(p, 1024, 0xFFFFFF);
     SelectObject(dc, GetStockObject(BLACK_PEN));
-    MoveToEx(dc, 0, 5, NULL); CHECK(LineTo(dc, 0x3FFFFFFF, 5));
+    /* recorded on Windows 11 (gdi.c:789/791/794, sweep298 huge.LineTo.*): >= 0x7FFFFFF fails without moving or drawing; <= 0x3FFFFFF draws */
+    DWORD want_lt_err = sizeof(void *) == 8 ? ERROR_INVALID_PARAMETER : 0xdeadbeef;
+    POINT cp = { 0, 0 };
+    MoveToEx(dc, 0, 5, NULL); SetLastError(0xdeadbeef);
+    CHECK(!LineTo(dc, 0x3FFFFFFF, 5) && GetLastError() == want_lt_err && GetCurrentPositionEx(dc, &cp) && cp.x == 0 && cp.y == 5 && PX(p, 32, 0, 5) == 0xFFFFFF);
+    MoveToEx(dc, 0, 5, NULL); CHECK(LineTo(dc, 0x3FFFFFF, 5));
     CHECK(PX(p, 32, 0, 5) == 0 && PX(p, 32, 31, 5) == 0 && PX(p, 32, 31, 4) == 0xFFFFFF);
-    MoveToEx(dc, -0x3FFFFFFF, -0x3FFFFFFF, NULL); CHECK(LineTo(dc, 0x3FFFFFFF, 0x3FFFFFFF));   /* the diagonal through the bitmap */
+    MoveToEx(dc, -0x3FFFFFFF, -0x3FFFFFFF, NULL); SetLastError(0xdeadbeef);
+    CHECK(!LineTo(dc, 0x3FFFFFFF, 0x3FFFFFFF) && GetLastError() == want_lt_err && GetCurrentPositionEx(dc, &cp) && cp.x == -0x3FFFFFFF && cp.y == -0x3FFFFFFF && PX(p, 32, 10, 10) == 0xFFFFFF);
+    MoveToEx(dc, -0x3FFFFFF, -0x3FFFFFF, NULL); CHECK(LineTo(dc, 0x3FFFFFF, 0x3FFFFFF));   /* the diagonal through the bitmap */
     CHECK(PX(p, 32, 10, 10) == 0 && PX(p, 32, 20, 20) == 0 && PX(p, 32, 10, 11) == 0xFFFFFF);
     HPEN dash = CreatePen(PS_DOT, 1, RGB(255, 0, 0)), old = SelectObject(dc, dash);
-    MoveToEx(dc, 0x3FFFFFF0, 20, NULL); CHECK(LineTo(dc, -0x3FFFFFF0, 20));
+    MoveToEx(dc, 0x3FFFFFF0, 20, NULL); SetLastError(0xdeadbeef);
+    CHECK(!LineTo(dc, -0x3FFFFFF0, 20) && GetLastError() == want_lt_err && GetCurrentPositionEx(dc, &cp) && cp.x == 0x3FFFFFF0 && cp.y == 20);
+    MoveToEx(dc, 0x3FFFFF0, 20, NULL); CHECK(LineTo(dc, -0x3FFFFF0, 20));
     DeleteObject(SelectObject(dc, old));
     SelectObject(dc, GetStockObject(GRAY_BRUSH));
     POINT tall[3] = { { 0, -0x7FFFFFF }, { 31, 0x7FFFFFF }, { 0, 0x7FFFFFF } };

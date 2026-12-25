@@ -33,7 +33,8 @@ static void test_dib_header_sizes(void)
     BYTE buf[sizeof(BITMAPV5HEADER) + 16] = {0};
     BITMAPINFOHEADER *h = (BITMAPINFOHEADER *)buf;
     h->biWidth = 4; h->biHeight = 4; h->biPlanes = 1; h->biBitCount = 32;
-    static const DWORD good[] = { 40, 41, 44, 45, 108, 124 };
+    /* recorded on Windows 11 26100 (own-tests wave_1049:48): biSize=125 succeeds, 39 and 999 fail */
+    static const DWORD good[] = { 40, 41, 44, 45, 108, 124, 125 };
     for (int i = 0; i < (int)(sizeof good / sizeof good[0]); i++) {
         void *bits = NULL;
         h->biSize = good[i];
@@ -41,7 +42,7 @@ static void test_dib_header_sizes(void)
         CHECK(b && bits, "CreateDIBSection biSize %lu", good[i]);
         DeleteObject(b);
     }
-    static const DWORD bad[] = { 39, 125, 999 };
+    static const DWORD bad[] = { 39, 999 };
     for (int i = 0; i < (int)(sizeof bad / sizeof bad[0]); i++) {
         h->biSize = bad[i];
         SetLastError(SENTINEL);

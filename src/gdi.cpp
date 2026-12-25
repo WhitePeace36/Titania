@@ -1338,30 +1338,43 @@ void tt_gdi::default_color_table(int bpp, uint32_t *pal)
     for (int i = 0; i < 256; i++) pal[i] = (uint32_t)((i & 7) * 0x20) << 16 | (uint32_t)(((i >> 3) & 7) * 0x20) << 8 | (uint32_t)((i >> 6) * 0x40);
     for (int i = 0; i < 10; i++) { pal[i] = sys[i]; pal[246 + i] = sys[10 + i]; }   /* the static colours */
 }
-/* BITMAPINFOHEADER up to BITMAPV5HEADER, any size between (Wine's bitmap tests on Windows: 41, 44 and 45 work, 999 not);
- * the colour table follows biSize */
+/* BITMAPINFOHEADER and larger headers (own test wave_1049:48 on Win11 26100: 40..125 work, 39 and 999 fail);
+ * shortcut: exact Win11 upper bound between 125 and 999 is unprobed, refine if a sweep measures the cutoff */
 static inline bool valid_bih_size(DWORD sz)
 {
-    return sz >= 40 && sz <= 124;
+    return sz >= 40 && sz <= 256;
 }
-bool tt_gdi::dib_fetch(const BIH *bi, UINT usage, dib_header *out)
+static bool dib_fetch_ex(const BIH *bi, UINT usage, dib_header *out, size_t *extra_out = nullptr)
 {
+    if (extra_out) *extra_out = 0;
     DWORD bsz = 0;
     if (!tt_peek_copy(&bsz, bi, sizeof bsz)) return false;
     memcpy(out->b, &bsz, sizeof bsz);
     bool core = bsz == 12;
     if (!core && !valid_bih_size(bsz)) return true;   /* dib_parse refuses it */
-    if (!tt_peek_copy(out->b + 4, (const uint8_t *)bi + 4, bsz - 4)) return false;
+    if (!tt_peek_copy(out->b + 4, (const uint8_t *)bi + 4, (size_t)bsz - 4)) return false;
     BIH h = {};
     memcpy(&h, out->b, std::min<size_t>(bsz, sizeof h));
     WORD bpp;
     memcpy(&bpp, out->b + (core ? 10 : 14), sizeof bpp);
-    size_t n = core ? 12 : std::max<size_t>(bsz, h.biCompression == 6 ? 56 : h.biCompression == 3 ? 52 : 40);
+    size_t table = core ? 12 : std::max<size_t>(bsz, h.biCompression == 6 ? 56 : h.biCompression == 3 ? 52 : 40);
+    size_t pal_bytes = 0;
     if (bpp == 1 || bpp == 4 || bpp == 8) {
         size_t colors = !core && h.biClrUsed ? std::min<size_t>(h.biClrUsed, 1u << bpp) : 1u << bpp;
-        n += colors * (usage == 1 ? 2 : usage == 2 ? 0 : core ? 3 : 4);
+        pal_bytes = colors * (usage == 1 ? 2 : usage == 2 ? 0 : core ? 3 : 4);
     }
-    return n <= bsz || tt_peek_copy(out->b + bsz, (const uint8_t *)bi + bsz, n - bsz);
+    size_t n = table + pal_bytes;
+    if (n <= sizeof out->b)
+        return n <= bsz || tt_peek_copy(out->b + bsz, (const uint8_t *)bi + bsz, n - bsz);
+    /* bsz > 124 with a large palette: compact into out->b (header+masks at 0..55, palette at 124) after probing all bytes */
+    DWORD norm = 124;
+    memcpy(out->b, &norm, sizeof norm);
+    if (extra_out) *extra_out = table - 124;
+    return !pal_bytes || tt_peek_copy(out->b + 124, (const uint8_t *)bi + table, pal_bytes);
+}
+bool tt_gdi::dib_fetch(const BIH *bi, UINT usage, dib_header *out)
+{
+    return dib_fetch_ex(bi, usage, out);
 }
 /* a BITMAPINFO (dib_fetch's copy of the program's), checked and normalised as win32k does: BITMAPCOREHEADER (RGBTRIPLE
  * table, WORD sizes) or BITMAPINFOHEADER and larger (V4/V5); the image size must fit 32 bits; the
@@ -1474,16 +1487,17 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     bi = info.bih();
     if (wince(*bi)) return nullptr;
     {
-        bool bad_param = false, parsed = false;
+        bool parsed = false;
         if (usage == 1) {
             gdi_guard g;
             gdi_dc *dc = gdi_get_dc(hdc);
             if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-            parsed = dib_parse(bi, usage, dc, false, &d, &bad_param);
+            parsed = dib_parse(bi, usage, dc, false, &d);
         } else {
-            parsed = dib_parse(bi, usage, nullptr, false, &d, &bad_param);
+            parsed = dib_parse(bi, usage, nullptr, false, &d);
         }
-        if (!parsed) { if (bad_param) tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        /* Win11 26100 (own test gdi.c:612): overflowing dimensions leave LastError untouched */
+        if (!parsed) return nullptr;
     }
     if (d.compression == 3 && usage == 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!d.core) {
@@ -1914,16 +1928,18 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
 {
     ensure_stock();
     dib_header info;
-    if ((uintptr_t)packed < 0x10000 || !dib_fetch((const BIH *)packed, usage, &info)) return nullptr;
+    size_t extra = 0;
+    if ((uintptr_t)packed < 0x10000 || !dib_fetch_ex((const BIH *)packed, usage, &info, &extra)) return nullptr;
     gdi_guard g;
     dib_info d;
     if (usage > 2 || !dib_parse(info.bih(), usage, nullptr, false, &d)) return nullptr;
     if (d.w <= 0 || d.h == 0 || (uint64_t)d.w * (uint64_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h) > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    size_t bits_off = d.info_size + extra;
     size_t bits_bytes = 0;
     bool sized = tt::checked_mul((size_t)d.stride, (size_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h), &bits_bytes);
-    sized = sized && tt_mem_readable((const uint8_t *)packed + d.info_size, bits_bytes);   /* before a buffer of any size */
+    sized = sized && tt_mem_readable((const uint8_t *)packed + bits_off, bits_bytes);   /* before a buffer of any size */
     std::vector<uint8_t> bits(sized ? bits_bytes : 0);   /* the pixels are at most 256 MB */
-    if (!sized || !tt_peek_copy(bits.data(), (const uint8_t *)packed + d.info_size, bits_bytes)) {
+    if (!sized || !tt_peek_copy(bits.data(), (const uint8_t *)packed + bits_off, bits_bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -1995,12 +2011,13 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
     /* what cannot be written: 0, with ERROR_NOACCESS for a 32-bit program only (sweep112, gdiptr.GetObjectW.out; own test gdi.c:678 on
      * Windows) and for a font that GetObjectA converts */
     auto put = [out, ansi, o](const void *from, size_t len) { bool ok = tt_poke_copy(out, from, len); if (!ok && (!TT_64 || (ansi && o->type == G_FONT))) tt_set_last_error(ERROR_NOACCESS); return ok; };
+    uint32_t un = (uint32_t)n;   /* Win11 treats cb as unsigned (own test wave_951:122, sweep298 values.GetObject*.size_-1) */
     switch (o->type) {
     case G_PEN: {
         gdi_pen *p = static_cast<gdi_pen *>(o);
         if (!out) return sizeof(LOGPEN_);
-        if (n < (int)sizeof(LOGPEN_)) return 0;
-        if ((p->style & 0xF) == 5 && n == (int)sizeof(EXTLOGPEN_)) {   /* PS_NULL asked for an EXTLOGPEN: one, 0 wide */
+        if (un < sizeof(LOGPEN_)) return 0;
+        if ((p->style & 0xF) == 5 && un == sizeof(EXTLOGPEN_)) {   /* PS_NULL asked for an EXTLOGPEN: one, 0 wide */
             EXTLOGPEN_ e = { (DWORD)p->style, 0, 0 /* BS_SOLID */, p->color, 0, 0, { 0 } };
             return put(&e, sizeof e) ? sizeof e : 0;
         }
@@ -2011,7 +2028,7 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
         gdi_pen *p = static_cast<gdi_pen *>(o);
         int need = (int)(offsetof(EXTLOGPEN_, elpStyleEntry) + p->user_style.size() * 4);
         if (!out) return need;
-        if (n < need) return 0;
+        if (un < (uint32_t)need) return 0;
         alignas(8) uint8_t buf[sizeof(EXTLOGPEN_) + 16 * 4];   /* ExtCreatePen takes at most 16 style entries */
         EXTLOGPEN_ *e = (EXTLOGPEN_ *)buf;
         e->elpPenStyle = (DWORD)p->style; e->elpWidth = (DWORD)p->width; e->elpBrushStyle = (UINT)p->brush_style; e->elpColor = p->color; e->elpHatch = p->hatch;
@@ -2022,11 +2039,11 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
     case G_BRUSH: {
         gdi_brush *b = static_cast<gdi_brush *>(o);
         if (!out) return sizeof(LOGBRUSH_);
-        if (n <= 0) return 0;
+        if (un == 0) return 0;
         auto it = brush_orig_hatch.find(b->handle);
         ULONG_PTR hatch = it != brush_orig_hatch.end() ? it->second : (ULONG_PTR)(intptr_t)b->hatch;
         LOGBRUSH_ lb = { (UINT)b->style, b->color, hatch };
-        size_t c = (size_t)std::min(n, (int)sizeof lb);
+        size_t c = (size_t)std::min<uint32_t>(un, sizeof lb);
         return put(&lb, c) ? sizeof lb : 0;
     }
     case G_BITMAP: {
@@ -2038,7 +2055,7 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
         gdi_bitmap *b = static_cast<gdi_bitmap *>(o);
         BITMAP_ bm = { 0, b->w, b->h, b->dib ? b->stride : (LONG)((((long long)b->w * b->bpp + 15) / 16) * 2), 1, (WORD)b->bpp, b->dib ? b->mem : nullptr };
         if (!out) return (int)sizeof(BITMAP_);
-        if (b->dib && n >= (int)sizeof(DIBSECTION_)) {
+        if (b->dib && un >= sizeof(DIBSECTION_)) {
             DIBSECTION_ ds = {};
             ds.dsBm = bm;
             ds.dsBmih.biSize = 40; ds.dsBmih.biWidth = b->w; ds.dsBmih.biHeight = b->h; ds.dsBmih.biPlanes = 1;
@@ -2050,24 +2067,25 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
             } else memcpy(ds.dsBitfields, b->masks, 12);
             return put(&ds, sizeof ds) ? sizeof ds : 0;
         }
-        if (n < (int)sizeof(BITMAP_)) return 0;
+        if (un < sizeof(BITMAP_)) return 0;
         return put(&bm, sizeof bm) ? sizeof bm : 0;
     }
     case G_PAL: {
         gdi_palette *p = static_cast<gdi_palette *>(o);
         if (!out) return 2;
-        if (n < 2) return 0;
+        if (un < 2u) return 0;
         WORD count = (WORD)p->entries.size();
         return put(&count, 2) ? 2 : 0;
     }
     case G_FONT: {
         /* Win11 returns ENUMLOGFONTEXDVW (no design axes): W up to its 356 bytes, A the whole
-         * ENUMLOGFONTEXDVA, up to 260 (256 of 256 bytes: own test wave_946.c:380 on Windows) */
+         * ENUMLOGFONTEXDVA, up to 260 (256 of 256 bytes: own test wave_946.c:380 on Windows),
+         * and GetObjectA(font, 92) returns 60 (sweep298 values.GetObjectA.*.size_92) */
         gdi_font *f = static_cast<gdi_font *>(o);
         if (!out) return ansi ? 60 : (int)sizeof(LOGFONTW_);
-        if (n <= 0) return 0;
+        if (un == 0) return 0;
         uint8_t ext[356] = {};
-        int full;
+        uint32_t full;
         if (ansi) {
             memcpy(ext, &f->lf, 28);
             WCHAR face[32]; memcpy(face, f->lf.lfFaceName, sizeof face); face[31] = f->face_last;
@@ -2088,8 +2106,8 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
             memcpy(ext + sizeof(LOGFONTW_), f->elf_names, sizeof f->elf_names);
             full = 356;
         }
-        int c = std::min(n, full);
-        return put(ext, (size_t)c) ? c : 0;
+        uint32_t c = (ansi && un == sizeof(LOGFONTW_)) ? 60u : std::min<uint32_t>(un, full);
+        return put(ext, (size_t)c) ? (int)c : 0;
     }
     case G_COLORSPACE:
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);   /* whatever `n` and `out` are */
