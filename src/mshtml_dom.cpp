@@ -19,6 +19,7 @@
 #include <dlfcn.h>
 #include <new>
 #include <pthread.h>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2059,9 +2060,10 @@ public:
     }
 
     /* the body decides, not the status or the type (Windows 11: q1440.doc11.img.*); SVG, for which there is no decoder, is INFERRED */
-    static bool is_picture(const std::string &body)
+    static bool is_picture(const tt::TryBuf &buf)
     {
-        constexpr size_t none = std::string::npos;
+        std::string_view body(buf.data() ? buf.data() : "", buf.size());
+        constexpr size_t none = std::string_view::npos;
         size_t text = body.find_first_not_of("\xEF\xBB\xBF \t\r\n");
         if (text == none) return false;
         while (text != none && (!body.compare(text, 4, "<!--") || !body.compare(text, 2, "<?"))) {   /* before the first element */
@@ -2123,7 +2125,7 @@ public:
         add_ref();
         auto *fctx = new (std::nothrow) ImgFetchCtx{ this, src };
         if (!fctx) { Release(); return; }
-        tt_mshtml_fetch_url_async(src, true, [](bool ok, std::string body, void *p) {
+        tt_mshtml_fetch_url_async(src, true, [](bool ok, tt::TryBuf body, void *p) {
             auto *c = static_cast<ImgFetchCtx *>(p);
             if (!c) return;
             ok = ok && is_picture(body);
@@ -2162,7 +2164,7 @@ public:
         auto *fctx = new (std::nothrow) LinkFetchCtx{ this };
         if (!fctx) { Release(); return; }
         /* a sheet that is missing or none is no error, it only has no rules (Windows 11: q1440.doc11.link.*) */
-        tt_mshtml_fetch_url_async(href, false, [](bool ok, std::string, void *p) {
+        tt_mshtml_fetch_url_async(href, false, [](bool ok, tt::TryBuf, void *p) {
             auto *c = static_cast<LinkFetchCtx *>(p);
             if (!c) return;
             c->n->dispatch_simple_event(ok ? u"load" : u"error", EventKind::Event, false, false);

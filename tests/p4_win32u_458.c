@@ -713,7 +713,12 @@ static void test_round2_regressions(HMODULE w32)
     WCHAR cls_bad[] = L"TitaniaP458MenuBadCls";
     W32_US us_bad = make_us(cls_bad);
     wce.lpszClassName = cls_bad;
-    CHECK(pRegCls(&wce, &us_bad, &us_bad, (void *)(ULONG_PTR)0x123456, 0, 0, NULL) == 0);
+    void *bad_menu = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_menu != NULL && (ULONG_PTR)bad_menu > 0xFFFF);
+    if (bad_menu) {
+        CHECK(pRegCls(&wce, &us_bad, &us_bad, bad_menu, 0, 0, NULL) == 0);
+        VirtualFree(bad_menu, 0, MEM_RELEASE);
+    }
     /* H2: verify returned atom matches registered atom */
     WNDCLASSEXW qwc;
     memset(&qwc, 0, sizeof qwc);

@@ -338,24 +338,27 @@ static void test_security(void)
 
     /* 7c. RtlSelfRelativeToAbsoluteSD2 bad/absent offsets */
     {
-        BYTE bad_sr[128];
-        memset(bad_sr, 0, sizeof(bad_sr));
-        SECURITY_DESCRIPTOR_RELATIVE *r = (SECURITY_DESCRIPTOR_RELATIVE *)bad_sr;
-        r->Revision = 1;
-        r->Control = SE_SELF_RELATIVE;
-        r->Owner = 4; /* < 20 */
-        ULONG sz = sizeof(bad_sr);
-        CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == (NTSTATUS)0xC0000079, "SelfRelToAbs2 off<20 -> INVALID_SD");
-        r->Owner = 21; /* misaligned */
-        CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == (NTSTATUS)0xC0000079, "SelfRelToAbs2 misaligned -> INVALID_SD");
-        r->Owner = 0x70000000u; /* unmapped */
-        CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == ST_ACCESS_VIOLATION, "SelfRelToAbs2 unmapped -> AV");
-        /* Absent SACL (SE_SACL_PRESENT clear) with huge offset must not fault and must produce Sacl==NULL */
-        r->Owner = 0;
-        r->Sacl = 0x70000000u;
-        sz = sizeof(bad_sr);
-        CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == ST_SUCCESS, "SelfRelToAbs2 absent SACL ignored");
-        CHECK(((SECURITY_DESCRIPTOR *)bad_sr)->Sacl == NULL, "SelfRelToAbs2 absent SACL -> NULL");
+        BYTE *bad_sr = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(bad_sr != NULL && VirtualAlloc(bad_sr, 4096, MEM_COMMIT, PAGE_READWRITE) == bad_sr, "SelfRelToAbs2 alloc 2-page guard");
+        if (bad_sr) {
+            SECURITY_DESCRIPTOR_RELATIVE *r = (SECURITY_DESCRIPTOR_RELATIVE *)bad_sr;
+            r->Revision = 1;
+            r->Control = SE_SELF_RELATIVE;
+            r->Owner = 4; /* < 20 */
+            ULONG sz = 128;
+            CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == (NTSTATUS)0xC0000079, "SelfRelToAbs2 off<20 -> INVALID_SD");
+            r->Owner = 21; /* misaligned */
+            CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == (NTSTATUS)0xC0000079, "SelfRelToAbs2 misaligned -> INVALID_SD");
+            r->Owner = 4096u; /* guaranteed unmapped/reserved page right after bad_sr */
+            CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == ST_ACCESS_VIOLATION, "SelfRelToAbs2 unmapped -> AV");
+            /* Absent SACL (SE_SACL_PRESENT clear) with unmapped offset must not fault and must produce Sacl==NULL */
+            r->Owner = 0;
+            r->Sacl = 4096u;
+            sz = 128;
+            CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == ST_SUCCESS, "SelfRelToAbs2 absent SACL ignored");
+            CHECK(((SECURITY_DESCRIPTOR *)bad_sr)->Sacl == NULL, "SelfRelToAbs2 absent SACL -> NULL");
+            VirtualFree(bad_sr, 0, MEM_RELEASE);
+        }
     }
 
     /* 8. RtlNewSecurityGrantedAccess */

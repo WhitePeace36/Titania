@@ -6,6 +6,7 @@
 #include "oleauto.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/try_alloc.h"
 
 #include <memory>
 #include <string>
@@ -241,7 +242,7 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
 void tt_mshtml_post_task(void (*fn)(void *), void *ctx, void (*cancel)(void *) = nullptr);
 /* ok: the server answered, with whatever status; for a picture not when the server forbids to take it for one */
 void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
-                               void (*cb)(bool ok, std::string body, void *ctx), void *ctx,
+                               void (*cb)(bool ok, tt::TryBuf body, void *ctx), void *ctx,
                                void (*cancel)(void *) = nullptr);
 void tt_mshtml_doc_set_readystate(tt::IUnknown *doc, const std::u16string &rs, bool fire_event);
 void tt_mshtml_doc_set_frame_hook(tt::IUnknown *doc, const std::shared_ptr<FrameNavHook> &hook);

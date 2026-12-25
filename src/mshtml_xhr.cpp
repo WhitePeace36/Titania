@@ -710,11 +710,11 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
 struct AsyncFetchJob {
     HWND hwnd = nullptr;
     std::string url_utf8;
-    void (*cb)(bool ok, std::string body, void *ctx) = nullptr;
+    void (*cb)(bool ok, tt::TryBuf body, void *ctx) = nullptr;
     void (*cancel)(void *ctx) = nullptr;
     void *ctx = nullptr;
     bool picture = false, ok = false;
-    std::string body;
+    tt::TryBuf body;
 };
 
 static void async_fetch_deliver(void *p)
@@ -723,7 +723,7 @@ static void async_fetch_deliver(void *p)
     if (!j) return;
     auto cb = j->cb;
     bool ok = j->ok;
-    std::string body = std::move(j->body);
+    tt::TryBuf body = std::move(j->body);
     void *ctx = j->ctx;
     delete j;
     if (cb) cb(ok, std::move(body), ctx);
@@ -756,9 +756,14 @@ static void *async_fetch_worker(void *arg)
         std::string sniff, type;
         const bool forbidden = j->picture && !tt_http_query(&req, 65535 /* HTTP_QUERY_CUSTOM */, "X-Content-Type-Options", nullptr, sniff) &&
             tt_ascii_ieq(sniff, "nosniff") && (tt_http_query(&req, 1 /* HTTP_QUERY_CONTENT_TYPE */, nullptr, nullptr, type) || strncasecmp(type.c_str(), "image/", 6));
-        tt::TryBuf body;
-        j->ok = !forbidden && read_http_body_all(&req, body) >= 0;
-        if (j->ok && body.size()) j->body.assign(body.data(), body.size());
+        if (!forbidden) {
+            if (!j->picture) {
+                j->ok = true;
+            } else {
+                j->ok = read_http_body_all(&req, j->body) >= 0;
+                if (!j->ok) j->body = tt::TryBuf();
+            }
+        }
     }
     auto *t = new (std::nothrow) MshtmlPostedTask{ async_fetch_deliver, j, async_fetch_cancel };
     if (!t || !tt_post_native(j->hwnd, WM_MSHTML_TASK, 0, (LPARAM)t)) {
@@ -769,7 +774,7 @@ static void *async_fetch_worker(void *arg)
 }
 
 void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
-                               void (*cb)(bool ok, std::string body, void *ctx), void *ctx,
+                               void (*cb)(bool ok, tt::TryBuf body, void *ctx), void *ctx,
                                void (*cancel)(void *))
 {
     if (!cb) { if (cancel) cancel(ctx); return; }

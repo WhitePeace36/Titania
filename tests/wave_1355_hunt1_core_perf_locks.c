@@ -648,9 +648,14 @@ static void test_loader_and_datafiles(const WCHAR *dir)
         SetLastError(0);
         CHECK(GetProcAddress(dll, (LPCSTR)(uintptr_t)99) == NULL && GetLastError() == ERROR_INVALID_ORDINAL,
               "native PE missing ordinal -> ERROR_INVALID_ORDINAL (got %lu)", (unsigned long)GetLastError());
-        SetLastError(0);
-        CHECK(GetProcAddress(dll, (LPCSTR)(uintptr_t)0x123456) == NULL && GetLastError() == ERROR_NOACCESS,
-              "native PE bad name ptr -> ERROR_NOACCESS (got %lu)", (unsigned long)GetLastError());
+        void *bad_name = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_name != NULL && (uintptr_t)bad_name > 0xFFFF, "VirtualAlloc PAGE_NOACCESS bad_name=%p", bad_name);
+        if (bad_name) {
+            SetLastError(0);
+            CHECK(GetProcAddress(dll, (LPCSTR)bad_name) == NULL && GetLastError() == ERROR_NOACCESS,
+                  "native PE bad name ptr -> ERROR_NOACCESS (got %lu)", (unsigned long)GetLastError());
+            VirtualFree(bad_name, 0, MEM_RELEASE);
+        }
 
         CHECK(FreeLibrary(dll), "FreeLibrary(w1355_test.dll)");
         CHECK(GetModuleHandleW(L"w1355_test.dll") == NULL, "unloaded native DLL removed from hash index");
@@ -808,8 +813,13 @@ static void test_cpu_and_delay(void)
         st = pDelay(FALSE, &short_rel);
         CHECK(st == 0, "NtDelayExecution(FALSE, -1ms) = %#lx", (unsigned long)st);
 
-        st = pDelay(FALSE, (const LARGE_INTEGER *)(uintptr_t)0x123450);
-        CHECK(st == (NTSTATUS)0xC0000005, "NtDelayExecution(bad ptr) = %#lx want AV", (unsigned long)st);
+        void *bad_delay = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(bad_delay != NULL, "VirtualAlloc PAGE_NOACCESS bad_delay");
+        if (bad_delay) {
+            st = pDelay(FALSE, (const LARGE_INTEGER *)bad_delay);
+            CHECK(st == (NTSTATUS)0xC0000005, "NtDelayExecution(bad ptr) = %#lx want AV", (unsigned long)st);
+            VirtualFree(bad_delay, 0, MEM_RELEASE);
+        }
     }
 }
 
@@ -845,8 +855,13 @@ static void test_rtl_actctx_abi(const WCHAR *dir)
     st = pCreate(0, NULL, 0, NULL, NULL, &h);
     CHECK(st == (NTSTATUS)0xC000000D && h == NULL, "RtlCreateActivationContext(NULL data) = %#lx h=%p", (unsigned long)st, h);
 
-    st = pCreate(0, NULL, 0, NULL, NULL, (HANDLE *)(uintptr_t)0x123456);
-    CHECK(st == (NTSTATUS)0xC0000005, "RtlCreateActivationContext(bad out ptr) = %#lx", (unsigned long)st);
+    void *bad_out = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_out != NULL, "VirtualAlloc PAGE_NOACCESS bad_out");
+    if (bad_out) {
+        st = pCreate(0, NULL, 0, NULL, NULL, (HANDLE *)bad_out);
+        CHECK(st == (NTSTATUS)0xC0000005, "RtlCreateActivationContext(bad out ptr) = %#lx", (unsigned long)st);
+        VirtualFree(bad_out, 0, MEM_RELEASE);
+    }
 
     /* Valid ACTCTXW via 6-arg @24 call (if i386 still had @8, stack would corrupt immediately!) */
     ACTCTXW ac;

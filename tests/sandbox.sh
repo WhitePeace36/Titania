@@ -42,8 +42,9 @@ run=$(sh "$0" --run)
 vars=/sys/firmware/efi/efivars; efi=; sb=$vars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 [ ! -d $vars ] || { efi="--tmpfs $vars"; if [ -r $sb ]; then efi="$efi --ro-bind-data 7 $sb"; fi; efi="$efi --remount-ro $vars"; }
 [ -r $sb ] || sb=/dev/null
-box() { $x prlimit --core=1: bwrap --ro-bind / / --dev /dev --proc /proc $efi $run $dirs $binds --remount-ro /run $net --unshare-pid --die-with-parent --chdir "$PWD" \
-    --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET --unsetenv DISPLAY --unsetenv TT_SANDBOX_DIRS --unsetenv TT_SANDBOX_IDS \
+dri=; [ "${TITANIA_SANDBOX_DRI:-0}" = 1 ] && dri="--dev-bind-try /dev/dri /dev/dri"
+box() { $x prlimit --core=1: bwrap --ro-bind / / --dev /dev $dri --proc /proc $efi $run $dirs $binds --remount-ro /run $net --unshare-pid --die-with-parent --chdir "$PWD" \
+    --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET --unsetenv DISPLAY --unsetenv TT_SANDBOX_DIRS --unsetenv TT_SANDBOX_IDS --unsetenv TITANIA_SANDBOX_DRI \
     --setenv DBUS_SESSION_BUS_ADDRESS unix:path=/nonexistent --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/nonexistent \
     --setenv PIPEWIRE_REMOTE titania-no-such-server --setenv TITANIA_VCREDIST 0 --setenv TITANIA_PREFIX /tmp/pfx "$@" 7<$sb; }
 x=; box true || exit 125

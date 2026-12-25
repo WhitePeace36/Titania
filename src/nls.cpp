@@ -144,7 +144,8 @@ tt_nls_locale *add_locale(const char *icu, const WCHAR *name, DWORD lcid, bool n
     int n = nlocs.load(std::memory_order_relaxed);
     if (n >= (int)(sizeof locs / sizeof locs[0]) || (transient && ntransient >= MAX_TRANSIENT)) return nullptr;
     ntransient += transient;
-    tt_nls_locale *L = new tt_nls_locale();
+    tt_nls_locale *L = new (std::nothrow) tt_nls_locale();
+    if (!L) { ntransient -= transient; return nullptr; }
     L->lcid = lcid; L->neutral = neutral; L->invariant = invariant; L->transient = transient;
     snprintf(L->icu, sizeof L->icu, "%s", icu);
     /* up to the terminator: the caller's name may be shorter than the field (bug: the whole field was copied, a
@@ -251,10 +252,9 @@ const tt_nls_locale *env_locale(std::initializer_list<const char *> vars)
     for (; v[n] && v[n] != '.' && v[n] != '@' && n + 1 < sizeof buf; n++) buf[n] = v[n] == '_' ? '-' : v[n];
     buf[n] = 0;
     WCHAR w[86]; widen(buf, w, 86);
-#ifdef __x86_64__
     /* What from_icu finds for the usual ones, so that a program start does not load ICU for it (libicuuc, libicudata, libstdc++:
      * a tenth of the start of a small program). test_start_cost_1440 locales compares the two.
-     * Not in 32-bit programs: ICU needs 35 MB in one go, and without room for it hostlibs.cpp ends the process, at the start still sure to be there */
+     * Enabled on both x64 and i386 now that ST2-6 makes lazy hostlib open failure graceful. */
     static const struct { char name[6]; WORD lcid; } usual[] = {
         { "en-US", 0x409 }, { "en-GB", 0x809 }, { "en-CA", 0x1009 }, { "en-AU", 0xC09 }, { "de-DE", 0x407 }, { "de-AT", 0xC07 }, { "de-CH", 0x807 },
         { "fr-FR", 0x40C }, { "fr-CA", 0xC0C }, { "fr-BE", 0x80C }, { "fr-CH", 0x100C }, { "es-ES", 0xC0A }, { "es-MX", 0x80A }, { "es-AR", 0x2C0A },
@@ -264,10 +264,16 @@ const tt_nls_locale *env_locale(std::initializer_list<const char *> vars)
         { "zh-CN", 0x804 }, { "zh-TW", 0x404 }, { "th-TH", 0x41E }, { "vi-VN", 0x42A }, { "id-ID", 0x421 },
     };
     for (const auto &u : usual)
-        if (!strcmp(u.name, buf)) { buf[2] = '_'; return add_locale(buf, w, u.lcid, false, false); }
-#endif
+        if (!strcmp(u.name, buf)) { buf[2] = '_'; if (const tt_nls_locale *l = add_locale(buf, w, u.lcid, false, false)) return l; break; }
     const tt_nls_locale *l = tt_nls_from_name(w);
-    if (!l || l->invariant) { WCHAR us[] = { 'e', 'n', '-', 'U', 'S', 0 }; l = tt_nls_from_name(us); }
+    if (!l || l->invariant) {
+        static const WCHAR us[] = { 'e', 'n', '-', 'U', 'S', 0 };
+        l = add_locale("en_US", us, 0x409, false, false);
+    }
+    if (!l) {
+        static tt_nls_locale fallback_us = { 0x409, false, false, false, "en_US", { nullptr }, { 'e', 'n', '-', 'U', 'S', 0 }, {}, {}, { 0 }, {} };
+        l = &fallback_us;
+    }
     return l;
 }
 

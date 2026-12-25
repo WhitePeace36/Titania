@@ -2,6 +2,7 @@
 # faults_1440.sh TITANIA GROUP [ARGUMENT]
 #   view, lock, com  test_faults_1440.exe with a file that the host cuts to one page as soon as the program has mapped it
 #   held        the program ends at the fault under a lock that nobody gives back, and the log says why
+. "$(dirname "$0")/in_sandbox.sh"
 d=$(mktemp -d) || exit 1
 if [ "$2" = held ]; then
     TITANIA_LOG="$d/log" "$1" test_faults_1440.exe held >"$d/out" 2>/dev/null

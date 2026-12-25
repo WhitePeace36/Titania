@@ -12285,3 +12285,9 @@ tests/test_h8_w1c_dircache_ipc_1440.c ^test_h8_w1c_dircache_ipc_1440\b
 src/pipe.cpp            ^test_pipe_crs1_tpn7_1440\b
 tests/test_pipe_crs1_tpn7_1440.c    ^test_pipe_crs1_tpn7_1440\b
 tests/test_pipe_crs1_tpn7_1440.py   ^test_pipe_crs1_tpn7_1440\b
+# test_w2e_nls_fetch_1440: ST2-6-NLS i386 usual[] + static en-US fallback & H8P-16-FETCH TryBuf async fetch
+src/nls.cpp                          ^test_w2e_nls_fetch_1440 nls\b
+src/mshtml_xhr.cpp                   ^test_w2e_nls_fetch_1440 fetch\b
+src/mshtml_dom.cpp                   ^test_w2e_nls_fetch_1440 fetch\b
+src/mshtml_internal.h                ^test_w2e_nls_fetch_1440 fetch\b
+tests/test_w2e_nls_fetch_1440.c      ^test_w2e_nls_fetch_1440\b
