@@ -8,6 +8,8 @@
 #include "lnk.h"
 #include "nls.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
 
 #include <string.h>
 #include <wctype.h>
@@ -655,17 +657,25 @@ static DWORD answer(const Loc &l, DWORD asked)
 static bool bind_find_data(void *pbc, WIN32_FIND_DATAW_s32 &fd)
 {
     auto *bc = (IBindCtx_s32 *)pbc;
-    if (!bc || !can_read(bc, sizeof(void *))) return false;
+    if (!bc || !tt_probe_com_slots(bc, { 10 }, false)) return false;
     tt::IUnknown *u = nullptr;
     HRESULT ghr;
     { tt::AppCall app; ghr = bc->GetObjectParam(W(u"File System Bind Data"), &u); }
     if (ghr < 0 || !u) return false;
     IFileSystemBindData_s32 *d = nullptr;
-    { tt::AppCall app; u->QueryInterface(IID_IFileSystemBindData_, (void **)&d); u->Release(); }
-    if (!d) return false;
+    if (tt_probe_com_slots(u, { 0 }, false)) {
+        tt::AppCall app;
+        u->QueryInterface(IID_IFileSystemBindData_, (void **)&d);
+    }
+    tt::com_release_safe(u);
+    if (!d || !tt_probe_com_slots(d, { 4 }, false)) {
+        tt::com_release_safe(d);
+        return false;
+    }
     memset(&fd, 0, sizeof fd);
     HRESULT fhr;
-    { tt::AppCall app; fhr = d->GetFindData(&fd); d->Release(); }
+    { tt::AppCall app; fhr = d->GetFindData(&fd); }
+    tt::com_release_safe(d);
     if (fhr < 0) memset(&fd, 0, sizeof fd);   /* that the object is there is enough */
     return true;
 }

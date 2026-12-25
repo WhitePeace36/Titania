@@ -8,8 +8,12 @@
  */
 #include "shell32_ns.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 
+#include <pthread.h>
 #include <string.h>
 
 TT_GUID(IID_IContextMenu_, 0x000214e4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -122,7 +126,14 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
     IContextMenuCB_ *cb_obj_;
     IDataObject_s32 *data_ = nullptr;   /* the items', for the callback */
     UINT cb_count_ = 0;                 /* commands the callback added */
-    tt::IUnknown *site_ = nullptr;
+    pthread_mutex_t site_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    tt::ComBox<tt::IUnknown> site_;
+
+    struct SelfPin {
+        ContextMenu *s;
+        explicit SelfPin(ContextMenu *p) : s(p) { s->AddRef(); }
+        ~SelfPin() { s->Release(); }
+    };
 
     struct ExtInit final : IShellExtInit_ {
         ContextMenu *o;
@@ -138,15 +149,35 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI SetSite(tt::IUnknown *site) override
         {
-            if (site) site->AddRef();
-            if (tt::IUnknown *old = __atomic_exchange_n(&o->site_, site, __ATOMIC_ACQ_REL)) old->Release();
+            SelfPin pin(o);
+            tt::ComBox<tt::IUnknown> next;
+            if (site) {
+                if (!tt_probe_com_iface(site, 3, true)) return E_INVALIDARG;
+                next = tt::ComBox<tt::IUnknown>::retain(site);
+                if (!next) return E_OUTOFMEMORY;
+            }
+            {
+                tt::ScopedLock l(o->site_mu_);
+                o->site_.swap(next);
+            }
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **out) override
         {
             if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
-            return o->site_ ? o->site_->QueryInterface(riid, out) : E_FAIL;
+            GUID giid{};
+            if (!tt_probe_guid_ref(riid, &giid)) return E_POINTER;
+            SelfPin pin(o);
+            tt::ComBox<tt::IUnknown> cur;
+            {
+                tt::ScopedLock l(o->site_mu_);
+                cur = o->site_;
+            }
+            if (!cur) return E_FAIL;
+            if (!tt_probe_com_slots(cur.get(), { 0 }, false)) return E_FAIL;
+            tt::AppCall app;
+            return cur->QueryInterface(giid, out);
         }
     } object_site_;
     struct CbTearOff final : IContextMenuCB_ {
@@ -156,7 +187,11 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI CallBack(IShellFolder_s32 *psf, HWND hwnd, IDataObject_s32 *data, UINT msg, WPARAM w, LPARAM l) override
         {
-            return o->cb_obj_ ? o->cb_obj_->CallBack(psf, hwnd, data, msg, w, l) : E_NOTIMPL;
+            if (!o->cb_obj_) return E_NOTIMPL;
+            if (!tt_probe_com_slots(o->cb_obj_, { 3 }, false)) return E_INVALIDARG;
+            SelfPin pin(o);
+            tt::AppCall app;
+            return o->cb_obj_->CallBack(psf, hwnd, data, msg, w, l);
         }
     } cb_tearoff_;
 
@@ -166,15 +201,16 @@ public:
     {
         ext_init_.o = object_site_.o = cb_tearoff_.o = this;
         if (!psf_ && !folder_.empty()) psf_ = tt_shell::new_folder(folder_);
-        else if (psf_) psf_->AddRef();
-        if (cb_obj_) cb_obj_->AddRef();
+        else if (psf_) tt::com_addref_safe(psf_);
+        if (cb_obj_) tt::com_addref_safe(cb_obj_);
     }
     ~ContextMenu()
     {
-        if (site_) site_->Release();
-        if (data_) data_->Release();
-        if (psf_) psf_->Release();
-        if (cb_obj_) cb_obj_->Release();
+        site_.reset();
+        tt::com_release_safe(data_);
+        tt::com_release_safe(psf_);
+        tt::com_release_safe(cb_obj_);
+        pthread_mutex_destroy(&site_mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -190,6 +226,7 @@ public:
 
     HRESULT WINAPI QueryContextMenu(HANDLE menu, UINT index, UINT first, UINT last, UINT flags) override
     {
+        SelfPin pin(this);
         auto insert = TT_BUILTIN_FN("user32", InsertMenuW, BOOL, HANDLE, UINT, UINT, UINT_PTR, const WCHAR *);
         auto set_default = TT_BUILTIN_FN("user32", SetMenuDefaultItem, BOOL, HANDLE, UINT, UINT);
         if (!menu || !insert) return E_INVALIDARG;
@@ -230,6 +267,7 @@ public:
 
     HRESULT WINAPI InvokeCommand(CMINVOKECOMMANDINFO_ *ci) override
     {
+        SelfPin pin(this);
         if (!ci || !tt_shell::can_read(ci, sizeof *ci) || ci->cbSize < sizeof *ci) return E_INVALIDARG;
         UINT id = ID_NONE;
         if ((uintptr_t)ci->lpVerb < 0x10000) id = (UINT)(uintptr_t)ci->lpVerb;
@@ -287,10 +325,7 @@ private:
             tt::AppCall app;
             return cb_fn_(psf_, hwnd_, data_, msg, w, l);
         }
-        if (!cb_obj_ || !tt_mem_readable(cb_obj_, sizeof(void *))) return E_INVALIDARG;
-        void *const *vtbl = *(void *const *const *)cb_obj_;
-        if (!vtbl || !tt_mem_readable(vtbl, 4 * sizeof(void *)) || !vtbl[3] || !tt_mem_readable(vtbl[3], 1))
-            return E_INVALIDARG;
+        if (!cb_obj_ || !tt_probe_com_slots(cb_obj_, { 3 }, false)) return E_INVALIDARG;
         tt::AppCall app;
         return cb_obj_->CallBack(psf_, hwnd_, data_, msg, w, l);
     }
@@ -304,20 +339,31 @@ private:
     /* what can be done with all the items, or with the folder */
     DWORD attributes() const
     {
+        if (!psf_ || !tt_probe_com_slots(psf_, { 9 }, false)) return 0;
         ULONG a = CAN_COPY | CAN_MOVE | CAN_DELETE | HAS_PROPERTIES;
         auto p = pointers();
-        return psf_ && psf_->GetAttributesOf((UINT)p.size(), p.data(), &a) >= 0 ? a : 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = psf_->GetAttributesOf((UINT)p.size(), p.data(), &a); }
+        return hr >= 0 ? a : 0;
     }
     const Pidl &folder()
     {
-        IPersistFolder2_s32 *pf = nullptr;
-        if (folder_.empty() && psf_ && psf_->QueryInterface(IID_IPersistFolder2_s32, (void **)&pf) >= 0 && pf) {
-            void *p = nullptr;
-            if (pf->GetCurFolder(&p) >= 0 && p) {
-                folder_ = tt_shell::pidl_copy(p);
-                tt_CoTaskMemFree(p);
+        if (folder_.empty() && psf_ && tt_probe_com_slots(psf_, { 0 }, false)) {
+            IPersistFolder2_s32 *pf = nullptr;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = psf_->QueryInterface(IID_IPersistFolder2_s32, (void **)&pf); }
+            if (qhr >= 0 && pf) {
+                if (tt_probe_com_slots(pf, { 5 }, false)) {
+                    void *p = nullptr;
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = pf->GetCurFolder(&p); }
+                    if (ghr >= 0 && p) {
+                        folder_ = tt_shell::pidl_copy(p);
+                        tt_CoTaskMemFree(p);
+                    }
+                }
+                tt::com_release_safe(pf);
             }
-            pf->Release();
         }
         return folder_;
     }
@@ -362,9 +408,12 @@ private:
     }
     IDataObject_s32 *data_object(HWND hwnd) const
     {
+        if (!psf_ || !tt_probe_com_slots(psf_, { 10 }, false)) return nullptr;
         auto p = pointers();
         IDataObject_s32 *d = nullptr;
-        return psf_ && psf_->GetUIObjectOf(hwnd, (UINT)p.size(), p.data(), IID_IDataObject_s32, nullptr, (void **)&d) >= 0 ? d : nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = psf_->GetUIObjectOf(hwnd, (UINT)p.size(), p.data(), IID_IDataObject_s32, nullptr, (void **)&d); }
+        return hr >= 0 ? d : nullptr;
     }
 
     /* SHFileOperation's result */
@@ -408,16 +457,17 @@ private:
         auto set = TT_BUILTIN_FN("ole32", OleSetClipboard, HRESULT, IDataObject_s32 *);
         IDataObject_s32 *d = set ? data_object(hwnd) : nullptr;
         if (!d) return E_FAIL;
+        if (!tt_probe_com_slots(d, { 7 }, false)) { tt::com_release_safe(d); return E_FAIL; }
         FORMATETC_s32 f = format_of(drop_effect_format());
         STGMEDIUM_s32 m = { 1 /* TYMED_HGLOBAL */, tt_GlobalAlloc(0 /* GMEM_FIXED */, sizeof effect), nullptr };
         HRESULT hr = m.hGlobal ? S_OK : E_OUTOFMEMORY;
         if (m.hGlobal) {
             memcpy(m.hGlobal, &effect, sizeof effect);
-            hr = d->SetData(&f, &m, TRUE);
+            { tt::AppCall app; hr = d->SetData(&f, &m, TRUE); }
             if (hr < 0) tt_GlobalFree(m.hGlobal);
         }
         if (hr >= 0) hr = set(d);
-        d->Release();
+        tt::com_release_safe(d);
         return hr;
     }
     static bool clipboard_has_files()
@@ -439,13 +489,20 @@ private:
         IDataObject_s32 *d = nullptr;
         HRESULT hr = get && set && release && query && op ? get(&d) : E_FAIL;
         if (hr < 0 || !d) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_slots(d, { 3 }, false)) { tt::com_release_safe(d); return E_FAIL; }
         FORMATETC_s32 f = format_of(CF_HDROP_);
         STGMEDIUM_s32 m = {};
         bool good = true;
-        if (d->GetData(&f, &m) >= 0) {
+        HRESULT ghr;
+        { tt::AppCall app; ghr = d->GetData(&f, &m); }
+        if (ghr >= 0) {
             std::vector<WCHAR> name;
-            for (UINT i = 0, n = m.tymed == 1 /* TYMED_HGLOBAL */ ? query(m.hGlobal, ~0u, nullptr, 0) : 0; i < n; i++) {
-                name.resize(query(m.hGlobal, i, nullptr, 0) + 1);
+            UINT n = m.tymed == 1 /* TYMED_HGLOBAL */ ? query(m.hGlobal, ~0u, nullptr, 0) : 0;
+            if (n == ~0u || n > (1u << 20)) n = 0;
+            for (UINT i = 0; i < n; i++) {
+                UINT len = query(m.hGlobal, i, nullptr, 0);
+                if (len == 0 || len == ~0u || len > 32768) continue;
+                name.assign((size_t)len + 1, 0);
                 query(m.hGlobal, i, name.data(), (UINT)name.size());
                 wstr file(name.data());
                 if (file.empty()) continue;
@@ -455,16 +512,19 @@ private:
             }
             release(&m);
         }
-        if (!good) { d->Release(); return E_FAIL; }
+        if (!good) { tt::com_release_safe(d); return E_FAIL; }
         DWORD effect = EFFECT_COPY;
         f = format_of(drop_effect_format());
         m = {};
-        if (!from.empty() && d->GetData(&f, &m) >= 0) {
-            const void *p = m.tymed == 1 && tt_GlobalSize(m.hGlobal) >= sizeof effect ? tt_GlobalLock(m.hGlobal) : nullptr;
-            if (p) { memcpy(&effect, p, sizeof effect); tt_GlobalUnlock(m.hGlobal); }
-            release(&m);
+        if (!from.empty()) {
+            { tt::AppCall app; ghr = d->GetData(&f, &m); }
+            if (ghr >= 0) {
+                const void *p = m.tymed == 1 && tt_GlobalSize(m.hGlobal) >= sizeof effect ? tt_GlobalLock(m.hGlobal) : nullptr;
+                if (p) { memcpy(&effect, p, sizeof effect); tt_GlobalUnlock(m.hGlobal); }
+                release(&m);
+            }
         }
-        d->Release();
+        tt::com_release_safe(d);
         if (from.empty()) return S_OK;   /* nothing to paste */
         from += u'\0';
         const bool move = (effect & EFFECT_MOVE) && !(effect & EFFECT_COPY);
@@ -509,17 +569,10 @@ private:
 HRESULT make_menu(HWND hwnd, const void *folder, UINT n, const void **pidls, IShellFolder_s32 *psf, LPFNDFMCALLBACK_ fn, IContextMenuCB_ *cb,
                   const GUID &riid, void **out)
 {
-    if (psf && !tt_shell::can_read(psf, sizeof(void *))) return E_INVALIDARG;
+    if (psf && !tt_probe_com_slots(psf, { 9, 10 }, true)) return E_INVALIDARG;
     if (fn && !tt_mem_readable((const void *)fn, 1)) return E_INVALIDARG;
-    if (cb) {
-        if (!tt_shell::can_read(cb, sizeof(void *))) return E_INVALIDARG;
-        void *const *vtbl = *(void *const *const *)cb;
-        if (!vtbl || !tt_mem_readable(vtbl, 4 * sizeof(void *)) ||
-            !vtbl[1] || !tt_mem_readable(vtbl[1], 1) ||
-            !vtbl[2] || !tt_mem_readable(vtbl[2], 1) ||
-            !vtbl[3] || !tt_mem_readable(vtbl[3], 1))
-            return E_INVALIDARG;
-    }
+    if (cb && !tt_probe_com_slots(cb, { 1, 2, 3 }, false)) return E_INVALIDARG;
+    if (n > (1u << 20)) return E_INVALIDARG;
     Pidl dir = tt_shell::pidl_copy(folder);
     if (folder && dir.empty()) return E_INVALIDARG;
     size_t bytes = 0;

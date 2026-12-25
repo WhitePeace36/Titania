@@ -10,6 +10,7 @@
 #include "util/guid.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
+#include "util/com_slots.h"
 #include "util/readdir.h"
 #include "util/trash.h"
 
@@ -1629,7 +1630,7 @@ static WINAPI HRESULT tt_StgMakeUniqueName(tt::IUnknown *pstgParent, const WCHAR
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
-    if (!pstgParent || !tt_mem_readable(pstgParent, sizeof(void *)) || !pszFileSpec || !riid || !tt_mem_readable(riid, sizeof(GUID)))
+    if (!pstgParent || !pszFileSpec || !riid || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     struct IStgVtbl_fs {
         HRESULT (WINAPI *QI)(void *, const GUID &, void **);
@@ -1639,13 +1640,19 @@ static WINAPI HRESULT tt_StgMakeUniqueName(tt::IUnknown *pstgParent, const WCHAR
         HRESULT (WINAPI *OpenStream)(void *, const WCHAR *, void *, DWORD, DWORD, void **);
         HRESULT (WINAPI *CreateStorage)(void *, const WCHAR *, DWORD, DWORD, DWORD, void **);
     };
+    if (!tt_probe_com_iface(pstgParent, 6, false)) return E_INVALIDARG;
     IStgVtbl_fs *vt = nullptr;
     memcpy(&vt, pstgParent, sizeof(vt));
-    if (!vt || !tt_mem_readable(vt, sizeof(IStgVtbl_fs))) return E_INVALIDARG;
     size_t spec_len = 0;
     if (!tt_safe_cwcsnlen(pszFileSpec, 241, &spec_len) || spec_len == 0 || spec_len > 240) return E_INVALIDARG;
     static constexpr GUID kIStream = { 0x0000000c, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
     static constexpr GUID kIStorage = { 0x0000000b, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    GUID giid{};
+    memcpy(&giid, riid, sizeof(giid));
+    bool want_stream = (giid == kIStream);
+    bool want_storage = (giid == kIStorage);
+    if (!want_stream && !want_storage) return E_NOINTERFACE;
+    if (!tt_probe_com_slots(pstgParent, { want_stream ? 3u : 5u }, false)) return E_INVALIDARG;
     WCHAR name[260] = {};
     memcpy(name, pszFileSpec, spec_len * sizeof(WCHAR));
     size_t len = spec_len;
@@ -1660,44 +1667,47 @@ static WINAPI HRESULT tt_StgMakeUniqueName(tt::IUnknown *pstgParent, const WCHAR
             memcpy(cand, name, len * sizeof(WCHAR));
             for (size_t k = 0; sfx[k] && len + k < 259; k++) cand[len + k] = (WCHAR)sfx[k];
         }
-        HRESULT hr = E_NOINTERFACE;
-        if (*riid == kIStream && vt->CreateStream) hr = vt->CreateStream(pstgParent, cand, grfMode, 0, 0, ppv);
-        else if (*riid == kIStorage && vt->CreateStorage) hr = vt->CreateStorage(pstgParent, cand, grfMode, 0, 0, ppv);
-        else return E_NOINTERFACE;
+        HRESULT hr;
+        {
+            tt::AppCall app;
+            hr = want_stream ? vt->CreateStream(pstgParent, cand, grfMode, 0, 0, ppv)
+                             : vt->CreateStorage(pstgParent, cand, grfMode, 0, 0, ppv);
+        }
         if (hr >= 0) return hr;
         if (hr != (HRESULT)0x80030050u /* STG_E_FILEALREADYEXISTS */) return hr;
     }
     return (HRESULT)0x80030050u;
 }
-static WINAPI const char *tt_StrRStrA(const char *lpSource, const char *lpLast, const char *lpSrch)
+template <class C>
+static const C *str_rstr_impl(const C *lpSource, const C *lpLast, const C *lpSrch)
 {
     if (!lpSource || !lpSrch) return nullptr;
     size_t slen = 0;
-    if (!tt_safe_cstrnlen(lpSrch, 65536, &slen) || !slen || slen >= 65536) return nullptr;
-    if (lpLast && lpLast <= lpSource) return nullptr;
-    const char *hit = nullptr;
-    for (size_t i = 0; i < 65536; i++) {
-        const char *p = lpSource + i;
-        if (lpLast && p >= lpLast) break;
-        if (!tt_mem_readable(p, 1) || !*p) break;
-        if (tt_mem_readable(p, slen) && memcmp(p, lpSrch, slen) == 0) hit = p;
+    if (!tt_safe_strnlen(lpSrch, sizeof(C), 65536, &slen) || !slen || slen >= 65536) return nullptr;
+    size_t limit = 65536;
+    if (lpLast) {
+        if ((uintptr_t)lpLast <= (uintptr_t)lpSource) return nullptr;
+        size_t dist = ((uintptr_t)lpLast - (uintptr_t)lpSource) / sizeof(C);
+        if (!dist) return nullptr;
+        if (dist < limit) limit = dist;
     }
-    return hit;
+    size_t src_len = 0;
+    if (!tt_safe_strnlen(lpSource, sizeof(C), limit + slen - 1, &src_len) || src_len < slen)
+        return nullptr;
+    size_t max_start = src_len - slen;
+    if (limit - 1 < max_start) max_start = limit - 1;
+    for (size_t i = max_start + 1; i-- > 0;) {
+        if (memcmp(lpSource + i, lpSrch, slen * sizeof(C)) == 0) return lpSource + i;
+    }
+    return nullptr;
+}
+static WINAPI const char *tt_StrRStrA(const char *lpSource, const char *lpLast, const char *lpSrch)
+{
+    return str_rstr_impl(lpSource, lpLast, lpSrch);
 }
 static WINAPI const WCHAR *tt_StrRStrW(const WCHAR *lpSource, const WCHAR *lpLast, const WCHAR *lpSrch)
 {
-    if (!lpSource || !lpSrch) return nullptr;
-    size_t slen = 0;
-    if (!tt_safe_cwcsnlen(lpSrch, 65536, &slen) || !slen || slen >= 65536) return nullptr;
-    if (lpLast && lpLast <= lpSource) return nullptr;
-    const WCHAR *hit = nullptr;
-    for (size_t i = 0; i < 65536; i++) {
-        const WCHAR *p = lpSource + i;
-        if (lpLast && p >= lpLast) break;
-        if (!tt_mem_readable(p, sizeof(WCHAR)) || !*p) break;
-        if (tt_mem_readable(p, slen * sizeof(WCHAR)) && memcmp(p, lpSrch, slen * sizeof(WCHAR)) == 0) hit = p;
-    }
-    return hit;
+    return str_rstr_impl(lpSource, lpLast, lpSrch);
 }
 static WINAPI int tt_CallFileCopyHook(HWND, UINT, WORD, const WCHAR *, DWORD, const WCHAR *, DWORD) { return 6 /* IDYES */; }
 static WINAPI int tt_SHELL32_CallFileCopyHooks(HWND h, UINT f, WORD fl, const WCHAR *s, DWORD sa, const WCHAR *d, DWORD da)
