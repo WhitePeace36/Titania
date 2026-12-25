@@ -3447,7 +3447,7 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
     /* (tt_pe_ret_tramp: a return into the program that applies a pending SetThreadContext first, process.cpp) */
     const bool own = w->after == 1 && tt_code_is_titania((void *)ip);
     if (w->after == ip) w->after = 1;
-    if (own || program_code_addr(ip) || ip == (DWORD64)(uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((DWORD64)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
+    if (own || program_code_addr(ip) || ip == (DWORD64)(uintptr_t)tt_pe_ret_tramp || ip == (DWORD64)tt_stack_overflow_magic()) { if (w->frames > 1) w->slot = (void **)((DWORD64)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
     return _URC_NO_REASON;
 }
 static void **program_return_slot(tt_thread *t, DWORD64 sp, uintptr_t after = 0)
@@ -3464,7 +3464,7 @@ static void **program_return_slot(tt_thread *t, DWORD64 sp, uintptr_t after = 0)
         _Unwind_Backtrace(ret_frame, &w);
         /* on this thread's stack, above the interrupted code's frames, and what it holds is a return into the program */
         if (w.slot && (DWORD64)w.slot >= sp && (uint8_t *)w.slot < *(uint8_t **)(t->teb + TEB_StackBase) && !((DWORD64)w.slot & 7)) {
-            if (program_code_addr((DWORD64)*w.slot) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp) found = w.slot;
+            if (program_code_addr((DWORD64)*w.slot) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp || (*w.slot && *w.slot == (void *)tt_stack_overflow_magic())) found = w.slot;
         }
     }
     tt_unwind_guard = outer;

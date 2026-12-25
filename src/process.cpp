@@ -1093,10 +1093,11 @@ void tt_thread_enum_tids(std::vector<DWORD> &out)
 #define ALTSTACK_SIZE 0x10000
 #if !TT_64
 #define WOW_TEB64_SIZE 0x2000
+#define THREAD_BLOCK (SYSSTACK_TOTAL + ALTSTACK_SIZE)
 #else
 #define WOW_TEB64_SIZE 0
+#define THREAD_BLOCK (SYSSTACK_TOTAL + ALTSTACK_SIZE + TEB_SIZE)
 #endif
-#define THREAD_BLOCK (SYSSTACK_TOTAL + ALTSTACK_SIZE + WOW_TEB64_SIZE + TEB_SIZE)
 pthread_mutex_t tt_process::suspend_lock = PTHREAD_MUTEX_INITIALIZER;   /* SuspendThread/ResumeThread/TerminateThread */
 /* dead_lock: the threads that ended but whose host thread may still run, and a few mappings kept for the
  * next threads (a program that starts and ends threads all the time pays no mmap/munmap and page faults) */
@@ -1110,9 +1111,137 @@ static tt_thread *dead_threads;
 static uint8_t *block_pool[16];
 static int block_pool_n;
 #if !TT_64
+/* CORE-9: Win11 26100 x86 places TEB32+TEB64 pairs inside a shared reserved VM region (>=0x7E000 below main TEB,
+ * [main_teb-0x4000, main_teb+0x2000) committed RW, [main_teb-0x10000, main_teb-0x4000) MEM_RESERVE), separate from
+ * hidden SYSSTACK+ALTSTACK. Trailing private slot on tt_thread stores host_blk (avoids touching titania.h). */
+struct thread_teb_host { uint8_t *host_blk; };
+static_assert(sizeof(tt_win_stack) % alignof(thread_teb_host) == 0);
+static inline thread_teb_host *thread_teb_host_of(tt_thread *t) { return (thread_teb_host *)(tt_win_stack_of(t) + 1); }
+
+static constexpr size_t TEB_ARENA_PREF0 = 0x80000u;    /* 512 KiB reserved below main TEB's 0x6000 commit */
+static constexpr size_t TEB_ARENA_PREFN = 0x20000u;    /* 128 KiB reserved below extra-arena slots */
+static constexpr size_t TEB_SLOT_MAIN   = 0x6000u;     /* [teb-0x4000, teb+0x2000) */
+static constexpr size_t TEB_SLOT_STEP   = 0x4000u;     /* [teb-0x2000, teb+0x2000) */
+static constexpr int    TEB_MAX_ARENAS  = 32;
+struct teb_arena {
+    uint8_t *base;
+    size_t size, first_off;
+    unsigned slots;
+    bool is_primary;
+    uint64_t used[8];   /* up to 512 slots per 8 MiB arena */
+};
+static pthread_mutex_t teb_arena_lock = PTHREAD_MUTEX_INITIALIZER;
+static teb_arena teb_arenas[TEB_MAX_ARENAS];
+static int teb_arena_n;
+
+static uint8_t *teb_slot_alloc(void)
+{
+    for (;;) {
+        int ai = -1, si = -1;
+        uint8_t *cbase = NULL;
+        size_t csz = 0;
+        uint8_t *teb = NULL;
+        pthread_mutex_lock(&teb_arena_lock);
+        for (int i = 0; i < teb_arena_n && ai < 0; i++) {
+            teb_arena &a = teb_arenas[i];
+            unsigned words = (a.slots + 63u) / 64u;
+            for (unsigned w = 0; w < words; w++) {
+                uint64_t free_mask = ~a.used[w];
+                if (w == words - 1 && (a.slots & 63u)) free_mask &= (1ULL << (a.slots & 63u)) - 1ULL;
+                if (!free_mask) continue;
+                int b = __builtin_ctzll(free_mask);
+                unsigned idx = w * 64u + (unsigned)b;
+                a.used[w] |= 1ULL << b;
+                ai = i; si = (int)idx;
+                if (a.is_primary && idx == 0) {
+                    cbase = a.base + a.first_off;
+                    csz = TEB_SLOT_MAIN;
+                    teb = cbase + 0x4000u;
+                } else {
+                    size_t off = a.is_primary ? (a.first_off + TEB_SLOT_MAIN + (size_t)(idx - 1u) * TEB_SLOT_STEP)
+                                              : (a.first_off + (size_t)idx * TEB_SLOT_STEP);
+                    cbase = a.base + off;
+                    csz = TEB_SLOT_STEP;
+                    teb = cbase + WOW_TEB64_SIZE;
+                }
+                break;
+            }
+        }
+        bool full_limit = (ai < 0 && teb_arena_n >= TEB_MAX_ARENAS);
+        bool first_arena = (teb_arena_n == 0);
+        pthread_mutex_unlock(&teb_arena_lock);
+        if (ai >= 0) {
+            DWORD err = 0;
+            if (tt_virtual_alloc(cbase, csz, 0x1000u /* MEM_COMMIT */, 0x04u /* PAGE_READWRITE */, &err) == cbase) {
+                memset(cbase, 0, csz);
+                return teb;
+            }
+            pthread_mutex_lock(&teb_arena_lock);
+            teb_arenas[ai].used[(unsigned)si / 64u] &= ~(1ULL << ((unsigned)si & 63u));
+            pthread_mutex_unlock(&teb_arena_lock);
+            return NULL;
+        }
+        if (full_limit) return NULL;
+        static constexpr size_t try_sizes[] = { 4u << 20, 2u << 20, 1u << 20 };
+        uint8_t *base = NULL;
+        size_t got_sz = 0;
+        for (size_t idx = first_arena ? 0 : 1; idx < 3; idx++) {
+            DWORD err = 0;
+            base = (uint8_t *)tt_virtual_alloc(NULL, try_sizes[idx], 0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */, 0x04u /* PAGE_READWRITE */, &err);
+            if (base) { got_sz = try_sizes[idx]; break; }
+        }
+        if (!base) return NULL;
+        pthread_mutex_lock(&teb_arena_lock);
+        bool keep = teb_arena_n < TEB_MAX_ARENAS;
+        if (keep) {
+            bool prim = (teb_arena_n == 0);
+            size_t pref = prim ? TEB_ARENA_PREF0 : TEB_ARENA_PREFN;
+            unsigned slots = prim ? (1u + (unsigned)((got_sz - pref - TEB_SLOT_MAIN) / TEB_SLOT_STEP))
+                                  : (unsigned)((got_sz - pref) / TEB_SLOT_STEP);
+            if (slots > 512u) slots = 512u;
+            teb_arena &a = teb_arenas[teb_arena_n++];
+            memset(&a, 0, sizeof a);
+            a.base = base; a.size = got_sz; a.first_off = pref; a.slots = slots; a.is_primary = prim;
+        }
+        pthread_mutex_unlock(&teb_arena_lock);
+        if (!keep) { tt_virtual_free(base, 0, 0x8000u /* MEM_RELEASE */); return NULL; }
+    }
+}
+
+static void teb_slot_free(uint8_t *teb)
+{
+    if (!teb) return;
+    int ai = -1, si = -1;
+    uint8_t *cbase = NULL;
+    size_t csz = 0;
+    pthread_mutex_lock(&teb_arena_lock);
+    for (int i = 0; i < teb_arena_n; i++) {
+        teb_arena &a = teb_arenas[i];
+        if (teb < a.base || teb >= a.base + a.size) continue;
+        size_t rel = (size_t)(teb - a.base);
+        if (a.is_primary && rel == a.first_off + 0x4000u) {
+            ai = i; si = 0; cbase = a.base + a.first_off; csz = TEB_SLOT_MAIN;
+        } else {
+            size_t base_off = a.is_primary ? (a.first_off + TEB_SLOT_MAIN) : a.first_off;
+            if (rel >= base_off + WOW_TEB64_SIZE && ((rel - base_off - WOW_TEB64_SIZE) % TEB_SLOT_STEP) == 0) {
+                unsigned idx = (unsigned)((rel - base_off - WOW_TEB64_SIZE) / TEB_SLOT_STEP) + (a.is_primary ? 1u : 0u);
+                if (idx < a.slots) { ai = i; si = (int)idx; cbase = teb - WOW_TEB64_SIZE; csz = TEB_SLOT_STEP; }
+            }
+        }
+        break;
+    }
+    pthread_mutex_unlock(&teb_arena_lock);
+    if (ai < 0) return;
+    tt_virtual_free(cbase, csz, 0x4000u /* MEM_DECOMMIT */);
+    pthread_mutex_lock(&teb_arena_lock);
+    teb_arenas[ai].used[(unsigned)si / 64u] &= ~(1ULL << ((unsigned)si & 63u));
+    pthread_mutex_unlock(&teb_arena_lock);
+}
+
 uintptr_t tt_wow64_stack_top(tt_thread *t)
 {
-    return (t && t->teb) ? (uintptr_t)(t->teb - WOW_TEB64_SIZE - ALTSTACK_SIZE) : 0;
+    uint8_t *hb = t ? thread_teb_host_of(t)->host_blk : NULL;
+    return hb ? (uintptr_t)(hb + SYSSTACK_TOTAL) : 0;
 }
 #endif
 static uint8_t *thread_block_alloc(void)
@@ -1121,7 +1250,12 @@ static uint8_t *thread_block_alloc(void)
     dead_lock_enter();
     if (block_pool_n) blk = block_pool[--block_pool_n];
     dead_lock_leave();
-    if (blk) { memset(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE, 0, WOW_TEB64_SIZE + TEB_SIZE); return blk; }
+    if (blk) {
+#if TT_64
+        memset(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE, 0, TEB_SIZE);
+#endif
+        return blk;
+    }
     blk = (uint8_t *)tt_vm_mmap_user(THREAD_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (blk == MAP_FAILED) return NULL;
     mprotect(blk, SYSSTACK_GUARD, PROT_NONE);
@@ -1131,10 +1265,23 @@ static uint8_t *thread_block_alloc(void)
 /* NULL when out of memory */
 static tt_thread *thread_alloc(void)
 {
+#if !TT_64
+    size_t sz = (sizeof(tt_thread) + sizeof(tt_thread_end) + sizeof(tt_win_stack) + sizeof(thread_teb_host) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
+#else
     size_t sz = (sizeof(tt_thread) + sizeof(tt_thread_end) + sizeof(tt_win_stack) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
+#endif
     void *exp = tt_heap_alloc(TLS_EXPANSION_SLOTS * sizeof(void *), true);
     uint8_t *blk = exp ? thread_block_alloc() : NULL;
+#if !TT_64
+    uint8_t *teb_mem = blk ? teb_slot_alloc() : NULL;
+    if (!teb_mem) {
+        if (blk) { tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE); syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); }
+        tt_heap_free(exp);
+        return NULL;
+    }
+#else
     if (!blk) { tt_heap_free(exp); return NULL; }
+#endif
     pthread_mutex_lock(&thread_pool_lock);
     tt_thread *t = thread_pool;
     if (t) thread_pool = t->reap_next;
@@ -1145,11 +1292,19 @@ static tt_thread *thread_alloc(void)
         memset(t, 0, a); memset((uint8_t *)t + b, 0, sz - b);
     } else if ((t = (tt_thread *)aligned_alloc(64, sz))) memset(t, 0, sz);
     else {   /* (the block goes back the way thread_free_memory hands it on) */
+#if !TT_64
+        teb_slot_free(teb_mem);
+#endif
         tt_vm_unhide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
         syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); tt_heap_free(exp); return NULL;
     }
     t->serial = serial;
-    t->teb = blk + SYSSTACK_TOTAL + ALTSTACK_SIZE + WOW_TEB64_SIZE;
+#if !TT_64
+    thread_teb_host_of(t)->host_blk = blk;
+    t->teb = teb_mem;
+#else
+    t->teb = blk + SYSSTACK_TOTAL + ALTSTACK_SIZE;
+#endif
     *(void **)(t->teb + TEB_Self) = t->teb;
     *(void **)(t->teb + TEB_Peb) = tt_peb;
     *(void **)(t->teb + TEB_ExceptionList) = (void *)(intptr_t)(TT_64 ? 0 : -1);   /* x64 has no chain: 0, recorded */
@@ -1191,12 +1346,21 @@ static void thread_free_memory(tt_thread *t)
 {
     extern void tt_actctx_thread_cancel(uint64_t serial);
     tt_actctx_thread_cancel(t->serial);
-    uint8_t *blk = t->teb - WOW_TEB64_SIZE - ALTSTACK_SIZE - SYSSTACK_TOTAL;
-    tt_heap_free(*(void **)(t->teb + TEB_TlsExpansionSlots));
-    *(void **)(t->teb + TEB_TlsExpansionSlots) = NULL;
-    tt_heap_free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
-    *(void **)(t->teb + TEB_ReservedForOle) = NULL;
+    uint8_t *teb = t->teb;
+#if !TT_64
+    uint8_t *blk = thread_teb_host_of(t)->host_blk;
+    thread_teb_host_of(t)->host_blk = NULL;
+#else
+    uint8_t *blk = teb - ALTSTACK_SIZE - SYSSTACK_TOTAL;
+#endif
+    tt_heap_free(*(void **)(teb + TEB_TlsExpansionSlots));
+    *(void **)(teb + TEB_TlsExpansionSlots) = NULL;
+    tt_heap_free(*(void **)(teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
+    *(void **)(teb + TEB_ReservedForOle) = NULL;
     __atomic_store_n(&t->teb, (uint8_t *)NULL, __ATOMIC_RELEASE);
+#if !TT_64
+    teb_slot_free(teb);
+#endif
 #ifdef __x86_64__
     tt_fs_watch_end((tt_sig_top *)(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE) - 1);
 #endif
@@ -1349,7 +1513,11 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
      * holding suspend_lock (and ExitProcess with it). tt_current() is valid once GS is set. */
     bound_thread = t;
     /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
-    stack_t ss = {}; ss.ss_sp = t->teb - WOW_TEB64_SIZE - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
+#if !TT_64
+    stack_t ss = {}; ss.ss_sp = thread_teb_host_of(t)->host_blk + SYSSTACK_TOTAL; ss.ss_size = ALTSTACK_SIZE;
+#else
+    stack_t ss = {}; ss.ss_sp = t->teb - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
+#endif
     static_assert(TT_SIG_STACK_SIZE + sizeof(tt_sig_top) == ALTSTACK_SIZE);
     ss.ss_size = TT_SIG_STACK_SIZE;
     tt_sig_top *top = (tt_sig_top *)((uint8_t *)ss.ss_sp + ss.ss_size);

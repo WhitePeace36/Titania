@@ -15,33 +15,19 @@ static int fails;
 enum { MANY = 700, CODES = 40 };
 static HANDLE go, h[4000];
 static LONGLONG (WINAPI *hook)(int, DWORD);
+static DWORD (WINAPI *seh_hook)(void *, void *, DWORD);
 
-/* the host's kernel, as a program of its own would ask it: instructions that the calling thread runs outside the kernel */
-static int host(int nr, int a, int b, int c, int d, int e)
-{
-    int r;
-#ifdef _WIN64
-    (void)nr; (void)a; (void)b; (void)c; (void)d; (void)e;
-    r = -1;   /* (an access violation there, as on Windows) */
-#else
-    __asm__ volatile("int $0x80" : "=a"(r) : "a"(nr), "b"(a), "c"(b), "d"(c), "S"(d), "D"(e) : "memory");
-#endif
-    return r;
-}
+/* userspace instruction count via TITANIA_TEST_HOOKS perf_event_open helper (SUD32 forbids raw guest int 0x80) */
 static int counter = -1;
 static void counter_open(void)
 {
-    static DWORD attr[32];   /* struct perf_event_attr: PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS */
-    attr[1] = 112;           /* its size */
-    attr[2] = 1;
-    attr[10] = 1 << 5 | 1 << 6;   /* exclude_kernel, exclude_hv */
-    counter = host(336 /* perf_event_open */, (int)(ULONG_PTR)attr, 0, -1, -1, 0);
+    seh_hook = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+    if (seh_hook && seh_hook(NULL, (void *)3, 0x7E570008) == 1) counter = 1;
 }
 static ULONGLONG counted(void)
 {
-    static ULONGLONG n;
-    n = 0;
-    CHECK(host(3 /* read */, counter, (int)(ULONG_PTR)&n, 8, 0, 0) == 8, "the counter");
+    ULONGLONG n = 0;
+    CHECK(seh_hook && seh_hook(NULL, &n, 0x7E570008) == 1, "the counter");
     return n;
 }
 
@@ -188,6 +174,7 @@ int main(int argc, char **argv)
     codes_of_another_process();
     many();
     if (sizeof(void *) == 4) until_it_fails();
+    if (counter >= 0 && seh_hook) seh_hook(NULL, (void *)4, 0x7E570008);
     if (!fails) puts("TEST_THREAD_COST_1440 OK");
     return fails != 0;
 }

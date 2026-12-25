@@ -24,6 +24,7 @@
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
 #include <linux/membarrier.h>
+#include <linux/perf_event.h>
 #include "util/page_writes.h"
 #include "util/guest_copy.h"
 #include "util/mem_block.h"
@@ -3847,12 +3848,39 @@ static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
  * 9 ms, 18 ms for a view of 256 MB: a stutter). mremap moves the page tables elsewhere in microseconds and leaves the range
  * mapped and empty, so nothing else changes under the lock and nobody sees anything unfinished after it. (In those
  * microseconds a late access of another thread reads zeros; a late write is dropped with the range.) */
-/* (tests) how often a move was tried, in how many steps moved pages were freed, and the most address space taken beyond a range */
+/* (tests) how often a move was tried, in how many steps moved pages were freed, and the most address space taken beyond a range;
+ * 3/4/ptr (>=0x10000): per-test userspace instruction counter via perf_event_open (tests/test_thread_cost_1440.c, SUD32-safe) */
 static unsigned vm_away_count[3];
+static int test_perf_fd = -1;
 DWORD tt_test_vm_away(uintptr_t which)
 {
     const char *h = getenv("TITANIA_TEST_HOOKS");
-    return which < 3 && h && !strcmp(h, "1") ? __atomic_load_n(&vm_away_count[which], __ATOMIC_RELAXED) : 0xFFFFFFFF;
+    if (!h || strcmp(h, "1") != 0) return 0xFFFFFFFF;
+    if (which < 3) return __atomic_load_n(&vm_away_count[which], __ATOMIC_RELAXED);
+    if (which == 3) {
+        if (test_perf_fd >= 0) { close(test_perf_fd); test_perf_fd = -1; }
+        struct perf_event_attr attr = {};
+        attr.type = PERF_TYPE_HARDWARE;
+        attr.size = sizeof attr;
+        attr.config = PERF_COUNT_HW_INSTRUCTIONS;
+        attr.exclude_kernel = 1;
+        attr.exclude_hv = 1;
+        int fd = (int)syscall(SYS_perf_event_open, &attr, (pid_t)0, -1, -1, PERF_FLAG_FD_CLOEXEC);
+        if (fd < 0) return 0;
+        test_perf_fd = fd;
+        return 1;
+    }
+    if (which == 4) {
+        if (test_perf_fd >= 0) { close(test_perf_fd); test_perf_fd = -1; }
+        return 0;
+    }
+    if (which >= 0x10000 && test_perf_fd >= 0) {
+        uint64_t val = 0;
+        ssize_t r;
+        do { r = read(test_perf_fd, &val, sizeof val); } while (r < 0 && errno == EINTR);
+        return r == (ssize_t)sizeof val && tt_poke_copy((void *)which, &val, sizeof val) ? 1u : 0u;
+    }
+    return 0xFFFFFFFF;
 }
 /* TITANIA_VM_TEST (tests). 1: pause before the pages are freed, 2: refuse, as before Linux 5.7, 4: late: a move is counted late,
  * and an allocation that failed looks at the moves when they are over, 6: cowfull: cow_close_locked cannot protect pages again */
@@ -3862,8 +3890,9 @@ static int vm_away_test(void)
     return v;
 }
 static void vm_away_sleep(int ms) { timespec ts = { 0, ms * 1000000 }; nanosleep(&ts, NULL); }
-/* How many moves were begun (mem_lock) and how many are finished. i386: the pages take address space twice for a while */
-static uint32_t vm_away_begun, vm_away_done;
+/* How many moves were begun (mem_lock) and how many are finished. i386: the pages take address space twice for a while;
+ * vm_away_moving tracks off-lock take_mapped() calls between mremap() and vm_away_begun++. */
+static uint32_t vm_away_begun, vm_away_done, vm_away_moving;
 uint32_t tt_vm_away_seen(void) { return sizeof(void *) == 8 ? 0 : __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE); }
 bool tt_heap_give_room(bool taken);   /* kernel32_heap.cpp */
 /* An allocation found no room, and tt_vm_away_seen was called before it looked: true when a move ended since then (those that are
@@ -3874,6 +3903,8 @@ static bool vm_away_wait(uint32_t seen, bool taken)   /* taken: the address the 
     if (sizeof(void *) == 8) return false;
     const int e = errno;
     auto now = [](const uint32_t *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); };
+    for (uint32_t mv; (mv = now(&vm_away_moving)) != 0; )
+        syscall(SYS_futex, &vm_away_moving, FUTEX_WAIT_PRIVATE, mv, NULL, NULL, 0);
     if (vm_away_test() & 4) while (now(&vm_away_done) != now(&vm_away_begun)) vm_away_sleep(1);
     mem_lock_enter();   /* (who looked without it may have met pages that were moved but not counted yet) */
     const uint32_t begun = now(&vm_away_begun);
@@ -3885,13 +3916,41 @@ static bool vm_away_wait(uint32_t seen, bool taken)   /* taken: the address the 
     return room;
 }
 bool tt_vm_away_wait(uint32_t seen) { return vm_away_wait(seen, false); }
-/* are 256 MB free beside [lo, hi)? (false, too, when the kernel cannot tell: before Linux 6.11) */
+/* Are 256 MB contiguous free beside [lo, hi) or elsewhere in user VA (while [lo, hi) is mapped)?
+ * Fast path: 2 PROCMAP_QUERY checks adjacent to [lo, hi). Fallback: O(1) 128 MB stride scan across <=4 GiB
+ * (every >=256 MB gap must contain a 128 MB aligned block, at most 31 probes, zero VA reserved). */
 static bool vm_room_beside(uintptr_t lo, uintptr_t hi)
 {
-    constexpr uintptr_t NEED = 256u << 20;
+    constexpr uintptr_t NEED = 256u << 20, HALF = NEED / 2;
     uintptr_t a = 0, e = 0;
-    if (lo > NEED && host_vma_range_fast(lo - NEED, &a, &e) == 1 && a >= lo) return true;
-    return host_vma_range_fast(hi, &a, &e) == 1 && a > hi && a - hi >= NEED;
+    int r = lo > NEED ? host_vma_range_fast(lo - NEED, &a, &e) : 0;
+    if (r < 0) return false;
+    if (r == 1 && a >= lo) return true;
+    r = host_vma_range_fast(hi, &a, &e);
+    if (r < 0) return false;
+    if (r == 1 && a > hi && a - hi >= NEED) return true;
+    const uintptr_t top = tt_max_app_address() + 1;
+    for (uintptr_t p = HALF; p <= top - HALF; p += HALF) {
+        r = host_vma_range_fast(p, &a, &e);
+        if (r < 0) return false;
+        uintptr_t end = (r == 0 || a > top) ? top : a;
+        if (end < p + HALF) {
+            if (r == 1 && e > p) {
+                uintptr_t next = (e + HALF - 1) & ~(HALF - 1);
+                if (next <= p || next > top - HALF) break;
+                p = next - HALF;
+            }
+            continue;
+        }
+        if (end - p >= NEED) return true;
+        const uintptr_t below = NEED - (end - p);
+        if (p - below < 0x10000u) continue;
+        uintptr_t a2 = 0, e2 = 0;
+        int r2 = host_vma_range_fast(p - below, &a2, &e2);
+        if (r2 < 0) return false;
+        if (r2 == 0 || a2 >= p) return true;
+    }
+    return false;
 }
 struct vm_away {
     static constexpr size_t LARGE = 4u << 20, TABLE = 2u << 20;   /* below LARGE, freeing takes hardly longer than moving */
@@ -3932,11 +3991,15 @@ struct vm_away {
         munmap(room, ask);
         if (scarce) return;
         int had = n;
+        if (sizeof(void *) == 4) __atomic_fetch_add(&vm_away_moving, 1, __ATOMIC_ACQ_REL);
         move((uintptr_t)a, (uintptr_t)room + (((uintptr_t)a - (uintptr_t)room) & (TABLE - 1)), size);
-        if (had || !n) return;
-        tt_nosuspend_enter();   /* (a thread terminated before drop would leave the memory behind) */
-        if (vm_away_test() & 4) vm_away_sleep(100);
-        __atomic_fetch_add(&vm_away_begun, 1, __ATOMIC_RELEASE);
+        if (!had && n) {
+            tt_nosuspend_enter();   /* (a thread terminated before drop would leave the memory behind) */
+            if (vm_away_test() & 4) vm_away_sleep(100);
+            __atomic_fetch_add(&vm_away_begun, 1, __ATOMIC_RELEASE);
+        }
+        if (sizeof(void *) == 4 && __atomic_sub_fetch(&vm_away_moving, 1, __ATOMIC_ACQ_REL) == 0)
+            syscall(SYS_futex, &vm_away_moving, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
     }
 private:
     void move(uintptr_t a, uintptr_t to, size_t size)

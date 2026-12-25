@@ -84,7 +84,17 @@ static void lowest(void)
 static void highest(void)
 {
     const ULONG_PTR end = X64 ? 0x4FFFFFFFFFF : 0xBFFFFFFF;   /* (x64: from 6 TB on the runtime has its own memory) */
-    BYTE *a = top_down(MB, KB64, end), *b = top_down(MB, KB64, end), *p;
+    /* Win11 26100 (RUN21 sweep327): LowestStartingAddress must be a multiple of Alignment (0x10000 with 1 MiB -> 0xC000000D). */
+    {
+        LIMITS bad = { (void *)KB64, (void *)end, MB };
+        EXTENDED eb = { 1, { .pointer = &bad } };
+        void *bp = NULL;
+        SIZE_T bn = MB;
+        NTSTATUS bst = alloc_ex(SELF, &bp, &bn, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE, &eb, 1);
+        CHECK(bst == (NTSTATUS)0xC000000D && !bp, "misaligned lowest st=%#lx p=%p", (long)bst, bp);
+        if (bp) VirtualFree(bp, 0, MEM_RELEASE);
+    }
+    BYTE *a = top_down(MB, MB, end), *b = top_down(MB, MB, end), *p;
     CHECK(b < a && !((ULONG_PTR)a & (MB - 1)), "%p %p", a, b);
     int higher = 0;
     if (a) for (p = a + MB; p && (ULONG_PTR)p < end && higher < 4096; p += MB, higher++) {
@@ -92,7 +102,7 @@ static void highest(void)
         CHECK(!q, "%p was free above %p", q, a);
         if (q) { VirtualFree(q, 0, MEM_RELEASE); break; }
     }
-    CHECK(VirtualFree(a, 0, MEM_RELEASE) && (p = top_down(MB, KB64, end)) == a, "%p, free %p", p, a);
+    CHECK(VirtualFree(a, 0, MEM_RELEASE) && (p = top_down(MB, MB, end)) == a, "%p, free %p", p, a);
     VirtualFree(a, 0, MEM_RELEASE);
     VirtualFree(b, 0, MEM_RELEASE);
     /* the only free place lies at the lower end */

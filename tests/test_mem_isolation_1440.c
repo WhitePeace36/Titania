@@ -52,6 +52,42 @@ static ULONG_PTR find_host_stack(ULONG_PTR *hi_out)
     return (ULONG_PTR)lo;
 }
 
+#ifndef _WIN64
+/* CORE-9 separates i386 TEB arena from hidden SYSSTACK(0x1000 guard + 0x4000) + ALTSTACK(0x10000);
+ * locate the real hidden 0x14000 rw-p block above its 0x1000 ---p guard in /proc/self/maps. */
+static ULONG_PTR find_hidden_altstack(ULONG_PTR lim)
+{
+    char line[600];
+    unsigned long long guard_hi = 0;
+    ULONG_PTR found = 0;
+    FILE *f = fopen("Z:\\proc\\self\\maps", "r");
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = "";
+        int pos = 0;
+        if (sscanf(line, "%llx-%llx %7s %*x %*x:%*x %*u%n", &lo, &hi, perms, &pos) != 3) continue;
+        const char *tail = line + pos;
+        while (*tail == ' ' || *tail == '\t') tail++;
+        BOOL anon = (*tail == '\0' || *tail == '\n' || *tail == '\r');
+        if (anon && !strcmp(perms, "---p") && hi - lo == 0x1000u) {
+            guard_hi = hi;
+            continue;
+        }
+        if (anon && !strcmp(perms, "rw-p") && lo == guard_hi && hi - lo == 0x14000u && hi <= lim) {
+            MEMORY_BASIC_INFORMATION mbi;
+            memset(&mbi, 0, sizeof mbi);
+            if (VirtualQuery((void *)(ULONG_PTR)(lo + 0x4000u), &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_FREE) {
+                found = (ULONG_PTR)(lo + 0x4000u);
+                break;
+            }
+        }
+        guard_hi = 0;
+    }
+    if (f) fclose(f);
+    return found;
+}
+#endif
+
 static BOOL read_raw_mem(ULONG_PTR at, BYTE *buf, DWORD n)
 {
     HANDLE f = CreateFileW(L"Z:\\proc\\self\\mem", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
@@ -300,8 +336,15 @@ static void test_mli1_body(void)
     nt_copy_t nt_write = (nt_copy_t)(void *)GetProcAddress(nt, "NtWriteVirtualMemory");
     HANDLE self = GetCurrentProcess();
 
-    /* Test both host [stack] AND hidden ALTSTACK below NtCurrentTeb() (-0x4000 skips WOW_TEB64_SIZE=0x2000 on i386) */
-    void *targets[2] = { (void *)at, (void *)((ULONG_PTR)NtCurrentTeb() - 0x4000) };
+    /* Test both host [stack] AND hidden ALTSTACK (on x64 directly below TEB; on i386 separate per CORE-9) */
+#ifdef _WIN64
+    void *alt_p = (void *)((ULONG_PTR)NtCurrentTeb() - 0x4000);
+#else
+    ULONG_PTR alt_addr = find_hidden_altstack(lim);
+    CHECK(alt_addr != 0, "could not find hidden SYSSTACK+ALTSTACK in /proc/self/maps");
+    void *alt_p = (void *)alt_addr;
+#endif
+    void *targets[2] = { (void *)at, alt_p };
     const char *tnames[2] = { "host_stack", "hidden_altstack" };
     for (int t = 0; t < 2; t++) {
         void *p = targets[t];

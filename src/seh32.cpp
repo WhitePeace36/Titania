@@ -1223,7 +1223,7 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
     if (ip - (uintptr_t)seh32_nonret_start < (uintptr_t)(seh32_nonret_end - seh32_nonret_start)) return _URC_END_OF_STACK;
     const bool own = w->after == 1 && tt_code_is_titania((void *)ip);
     if (w->after == ip) w->after = 1;
-    if (own || program_code(ip) || ip == (uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
+    if (own || program_code(ip) || ip == (uintptr_t)tt_pe_ret_tramp || ip == tt_stack_overflow_magic()) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
     return _URC_NO_REASON;
 }
 static void **program_return_slot(tt_thread *t, uintptr_t sp, uintptr_t after = 0)
@@ -1239,7 +1239,7 @@ static void **program_return_slot(tt_thread *t, uintptr_t sp, uintptr_t after = 
         ret_walk w = { NULL, 0, after, false };
         _Unwind_Backtrace(ret_frame, &w);
         if (w.slot && (uintptr_t)w.slot >= sp && (uint8_t *)w.slot < *(uint8_t **)(t->teb + TEB_StackBase) && !((uintptr_t)w.slot & 3)
-            && (program_code((uintptr_t)*w.slot) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp)) found = w.slot;
+            && (program_code((uintptr_t)*w.slot) || (after && tt_code_is_titania(*w.slot)) || *w.slot == (void *)tt_pe_ret_tramp || (*w.slot && *w.slot == (void *)tt_stack_overflow_magic()))) found = w.slot;
     }
     tt_unwind_guard = outer;
     return found;

@@ -2448,7 +2448,7 @@ static void test_parity_vm_sections_ww(void)
                 CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_rsd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
                 rsd->Owner = 0; rsd->Dacl = 0x1000;
                 CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_rsd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
-                rsd->Dacl = 0x70000000u;
+                rsd->Dacl = 0x80000000u;   /* strictly above 2 GiB user limit on i386 non-LAA, unmapped on x64 */
                 CHECK_EQ((ULONG)pCreateSec(&h, SECTION_ALL_ACCESS, &oa_rsd, &maxsz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_AV);
                 VirtualFree(sd2, 0, MEM_RELEASE);
             }
