@@ -13212,3 +13212,5 @@ src/crypt_cert.cpp                         ^test_h11_w2e_wmi_cert_1440\b
 src/crypt_asn1.cpp                         ^test_h11_w2e_wmi_cert_1440\b
 src/schannel.cpp                           ^test_h11_w2e_wmi_cert_1440\b
 tests/test_h11_w2e_wmi_cert_1440.c         ^test_h11_w2e_wmi_cert_1440\b
+src/ddraw.cpp                        ^test_h12_w2a_ddraw_1440\b
+tests/test_h12_w2a_ddraw_1440.c      ^test_h12_w2a_ddraw_1440\b
