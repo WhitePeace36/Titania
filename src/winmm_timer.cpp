@@ -240,14 +240,14 @@ static WINAPI UINT tt_timeKillEvent(UINT id)
     return TIMERR_NOERROR;
 }
 
-extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
+extern "C" WINAPI uint64_t tt_tick_fast_ms(void);
 /* MMTIME in milliseconds since system start (timeGetTime); a short size leaves it alone */
 static WINAPI UINT tt_timeGetSystemTime(UINT *mmt, UINT size)
 {
     if (!mmt) return 11;   /* MMSYSERR_INVALPARAM */
     if (size >= 12 /* sizeof(MMTIME) */) {
         mmt[0] = 1;   /* TIME_MS */
-        mmt[1] = (DWORD)((tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000);
+        mmt[1] = (DWORD)tt_tick_fast_ms();
     }
     return 0;
 }

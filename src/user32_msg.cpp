@@ -1,5 +1,6 @@
 /* user32_msg.cpp: SendMessage, PostMessage, timers, PeekMessage/GetMessage, MsgWaitForMultipleObjects, DispatchMessage (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/muldiv64.h"
 #include "proclist.h"
 #include "util/rwlock.h"
 #include "util/k32_alloc.h"
@@ -36,6 +37,9 @@ struct tt_timer_store {
     std::unordered_map<void *, uint32_t> proc_refs;
     uint32_t sets;   /* SetTimer calls (tt_timer.set_no) */
 };
+
+extern "C" WINAPI uint64_t tt_tick_fast_ms(void);
+static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags);
 
 static void heap_sift_up(std::vector<tt_timer *> &h, uint32_t i)
 {
@@ -482,7 +486,7 @@ static inline __attribute__((always_inline)) BOOL queue_post_fast_ms(tt_thread *
         __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
         ref_held = true;
     }
-    DWORD ts = (DWORD)((tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000);
+    DWORD ts = (DWORD)tt_tick_fast_ms();
     POINT pt = cursor_pos_get();
     msgq_lock(q);
     int slot = q->tail, next = (slot + 1) & q->mask, posted = msgq_n(q, QS_POSTMESSAGE_);
@@ -1014,13 +1018,16 @@ static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
     bool want_t = range_matches(fmin, fmax, WM_TIMER), want_s = range_matches(fmin, fmax, 0x0118u /* WM_SYSTIMER */);
     if (!want_t && !want_s) return -1;
     uint64_t now = now_100ns();
-    if (!filter && want_t && want_s)
-        return earliest > now ? (int64_t)((earliest - now + 9999ull) / 10000ull) : 0;
+    if (!filter && want_t && want_s) {
+        uint32_t rem;
+        return earliest > now ? (int64_t)tt_div64_32(earliest - now + 9999ull, 10000u, &rem) : 0;
+    }
     uint64_t best = ~0ull;
     msgq_lock(q);
     if (q->timer_store) best = timer_soonest_locked(q->timer_store->heap, best, [&](const tt_timer *t) { return (t->sys ? want_s : want_t) && hwnd_matches(filter, t->hwnd); });
     msgq_unlock(q);
-    return best == ~0ull ? -1 : best > now ? (int64_t)((best - now + 9999ull) / 10000ull) : 0;
+    uint32_t rem;
+    return best == ~0ull ? -1 : best > now ? (int64_t)tt_div64_32(best - now + 9999ull, 10000u, &rem) : 0;
 }
 
 /* the QS bits of what is in the queue now (GetQueueStatus' low word); a timer that came due since
@@ -1053,7 +1060,8 @@ static int64_t next_unseen_timer_ms(struct tt_msgq *q)
     if (q->timer_store) best_due = timer_soonest_locked(q->timer_store->heap, best_due, [seen = q->timers_seen](const tt_timer *t) { return t->due >= seen; });
     msgq_unlock(q);
     if (best_due == ~0ull) return -1;
-    return best_due > now ? (int64_t)((best_due - now + 9999ull) / 10000ull) : 0;
+    uint32_t rem;
+    return best_due > now ? (int64_t)tt_div64_32(best_due - now + 9999ull, 10000u, &rem) : 0;
 }
 
 __thread DWORD tt_user32::last_msg_time;   /* GetMessageTime/GetMessagePos: the last message retrieved */
@@ -1628,9 +1636,8 @@ static void drain_internal(struct tt_msgq *q)
         run_internal(&m);
     }
 }
-static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags)
+static WINAPI __attribute__((noinline)) DWORD msg_wait_slow(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags)
 {
-    if (n > 63 || (n && !hs) || (flags & ~7u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }   /* MAXIMUM_WAIT_OBJECTS - 1 */
     tt_thread *me = tt_ensure_thread();
     struct tt_msgq *q = queue_of(me);
     __atomic_store_n(&q->last_pump_100ns, now_100ns(), __ATOMIC_RELEASE);
@@ -1665,7 +1672,8 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
         else if (ms == 0) wait = 0;
         else {
             uint64_t cur = now_100ns();
-            wait = deadline > cur ? (DWORD)((deadline - cur + 9999ull) / 10000ull) : 0;
+            uint32_t rem;
+            wait = deadline > cur ? (DWORD)tt_div64_32(deadline - cur + 9999ull, 10000u, &rem) : 0;
         }
         int64_t t = wait ? next_unseen_timer_ms(q) : -1;
         bool timer_cut = t >= 0 && (wait == INFINITE || (uint64_t)t < wait);
@@ -1703,7 +1711,41 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
     __atomic_store_n(&q->last_pump_100ns, now_100ns(), __ATOMIC_RELEASE);
     return r;
 }
-static WINAPI DWORD tt_MsgWaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, DWORD mask) { return tt_MsgWaitForMultipleObjectsEx(n, hs, ms, mask, all ? 1 : 0); }
+static WINAPI TT_NOSP DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags)
+{
+    if (__builtin_expect(n > 63 || (n && !hs) || (flags & ~7u), 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }   /* MAXIMUM_WAIT_OBJECTS - 1 */
+    tt_thread *me = tt_current();
+    struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
+    if (__builtin_expect(n == 0 && ms == 0 && q && q != &dead_queue && !(flags & 3u /* MWMO_WAITALL | MWMO_ALERTABLE */) &&
+                         msgq_n(q, QS_INTERNAL_) == 0, 1)) {
+        uint32_t eff = mask & 0xFFFFu & ~QS_INTERNAL_;
+        uint64_t now100 = now_100ns();
+        if (!eff) {
+            __atomic_store_n(&q->last_pump_100ns, now100, __ATOMIC_RELEASE);
+            return WAIT_TIMEOUT;
+        }
+        uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
+        if (due == ~0ull || now100 < due) {
+            uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE);
+            if (ch & eff) {
+                __atomic_store_n(&q->last_pump_100ns, now100, __ATOMIC_RELEASE);
+                return WAIT_OBJECT_0;
+            }
+            bool avail = (flags & 4u /* MWMO_INPUTAVAILABLE */) != 0;
+            if (!avail ||
+                (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
+                 !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
+                 !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
+                 !quit_qs_sticky &&
+                 (!(eff & QS_PAINT_) || !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)))) {
+                __atomic_store_n(&q->last_pump_100ns, now100, __ATOMIC_RELEASE);
+                return WAIT_TIMEOUT;
+            }
+        }
+    }
+    return msg_wait_slow(n, hs, ms, mask, flags);
+}
+static WINAPI TT_NOSP DWORD tt_MsgWaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, DWORD mask) { return tt_MsgWaitForMultipleObjectsEx(n, hs, ms, mask, all ? 1 : 0); }
 /* until something new arrives (as MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, 0)) */
 static WINAPI BOOL tt_WaitMessage(void) { tt_MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, 0x1CFF /* QS_ALLINPUT */, 0); return TRUE; }
 /* MAKELONG(new since the last look, in the queue now) for the classes asked; the new ones are reported once */

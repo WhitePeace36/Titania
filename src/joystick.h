@@ -9,7 +9,12 @@
  */
 #pragma once
 #include <linux/input.h>
+#include <stddef.h>
 #include <stdint.h>
+#ifdef __cplusplus
+#include <memory>
+#include <new>
+#endif
 
 struct tt_joy_axis { int min, max, fuzz, flat; bool present; };
 struct tt_joy_info {
@@ -28,6 +33,23 @@ static inline bool tt_joy_bit(const uint8_t *bits, int b) { return bits[b / 8] &
 
 /* connected devices (starts discovery on first use); returns the count, fills up to max */
 int tt_joy_list(tt_joy_info *out, int max);
+#ifdef __cplusplus
+/* heap-backed snapshot of up to max devices (avoids 32-66 KiB stack frames on 64 KiB fiber stacks) */
+struct tt_joy_list_buf {
+    std::unique_ptr<tt_joy_info[]> data;
+    int n = 0;
+    explicit tt_joy_list_buf(int max = 16)
+    {
+        if (max <= 0) return;
+        data.reset(new (std::nothrow) tt_joy_info[(size_t)max]);
+        if (!data) return;
+        n = tt_joy_list(data.get(), max);
+        if (n < 0) n = 0;
+        if (n > max) n = max;
+    }
+    const tt_joy_info &operator[](int i) const { return data[(size_t)i]; }
+};
+#endif
 bool tt_joy_info_of(uint32_t id, tt_joy_info *out);
 /* current raw values: abs[ABS_CNT] and key bits; false once the device is gone */
 bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys);
@@ -35,8 +57,11 @@ bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys);
 /* type EV_KEY / EV_ABS / EV_SYN (SYN_REPORT), TT_JOY_ADDED when a device connects (after the listener
  * registered; code 1 if it is a gamepad, BTN_GAMEPAD), or -1 when the device disconnects */
 #define TT_JOY_ADDED 0x100
+struct tt_joy_event { uint32_t id; int type, code, value; };
 typedef void (*tt_joy_listener)(void *ctx, uint32_t id, int type, int code, int value);
+typedef void (*tt_joy_batch_listener)(void *ctx, const struct tt_joy_event *evs, size_t n);
 void tt_joy_listen(tt_joy_listener fn, void *ctx);
+void tt_joy_listen_batch(tt_joy_batch_listener fn, void *ctx);
 /* devenum.cpp: the HID interface path of a controller's game collection, as SetupDi lists it
  * ("\\?\hid#vid_..&pid_..[&ig_00]#...#{hid class}"), stable for the physical device */
 void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n);

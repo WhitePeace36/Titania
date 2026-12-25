@@ -52,9 +52,8 @@ pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 /* assigns ids to controllers (lock held) */
 void refresh()
 {
-    tt_joy_info list[MAX_JOY * 2];
-    int n = tt_joy_list(list, MAX_JOY * 2);
-    if (n > (int)(MAX_JOY * 2)) n = MAX_JOY * 2;
+    tt_joy_list_buf list((int)(MAX_JOY * 2));
+    int n = list.n;
     for (Slot &s : slots) {
         if (!s.id || s.unplugged) continue;
         bool there = false;

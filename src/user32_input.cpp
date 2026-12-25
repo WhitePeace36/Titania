@@ -1139,10 +1139,10 @@ static int monitor_from_phys_point(int x, int y)
     }
     return best;
 }
-static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p)
+static bool g_phys_eq_pm;   /* monotonic true once process is per-monitor DPI aware (monitor_rect == monitor_phys_rect always) */
+static WINAPI __attribute__((noinline, cold)) BOOL get_physical_cursor_pos_slow(POINT *p)
 {
-    NTSTATUS pst = 0;
-    if (!p || !tt_probe_write_range(p, sizeof *p, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (proc_dpi_aware() == 2) __atomic_store_n(&g_phys_eq_pm, true, __ATOMIC_RELEASE);
     POINT lp = shm_cur_sync_local();
     uint32_t saved_ctx = thread_dpi_ctx;
     thread_dpi_ctx = 0;
@@ -1159,6 +1159,18 @@ static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p)
     p->x = lw > 0 ? pr.left + MulDiv_(lp.x - lr.left, pw, lw) : pr.left + (lp.x - lr.left);
     p->y = lh > 0 ? pr.top + MulDiv_(lp.y - lr.top, ph, lh) : pr.top + (lp.y - lr.top);
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetPhysicalCursorPos(POINT *p)
+{
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof *p, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    shm_input_state *s = __atomic_load_n(&shm_inp_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&g_phys_eq_pm, __ATOMIC_ACQUIRE) &&
+                         s && __atomic_load_n(&s->cur_seq, __ATOMIC_ACQUIRE) == __atomic_load_n(&local_cur_seq, __ATOMIC_ACQUIRE), 1)) {
+        *p = cursor_pos_get();
+        return TRUE;
+    }
+    return get_physical_cursor_pos_slow(p);
 }
 static WINAPI BOOL tt_SetPhysicalCursorPos(int x, int y)
 {
@@ -1259,7 +1271,7 @@ static void cursor_moved(POINT old, POINT cur)
     post_mouse(t, WM_MOUSEMOVE, 0);
     in_system_cursor_move = prev_sys;
 }
-WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
+static WINAPI __attribute__((noinline)) BOOL set_cursor_pos_slow(int x, int y)
 {
     /* the cursor stays on the virtual screen (Windows clamps, it never fails) */
     RECT v = monitor_rect(0);
@@ -1268,6 +1280,7 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     RECT shm_cr = {};
     bool have_shm_clip = shm_clip_read(&shm_ca, &shm_cr);
     POINT old, cur;
+    bool was_locked;
     pthread_mutex_lock(&input_state_lock);
     if (have_shm_clip) { clip_active = shm_ca; if (shm_ca) clip_rect = shm_cr; }
     old = cursor_pos_get();
@@ -1280,30 +1293,40 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
     cursor_pos_store(cur.x, cur.y);
     if (cur.x != old.x || cur.y != old.y) cursor_moved_by_program();   /* else the user's waiting motion still counts */
+    was_locked = pointer_locked;
     pthread_mutex_unlock(&input_state_lock);
     shm_cur_write(cur.x, cur.y);
     cursor_moved(old, cur);
     /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a
-     * virtual cursor (a warp each frame would race the user's motion) */
-    HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED);
-    bool hidden = cursor_hidden();
-    bool do_lock = false, ca = false, di = false;
-    pthread_mutex_lock(&input_state_lock);
-    if (!pointer_locked && hidden && act) {
-        lock_from_warp = true;
-        set_pointer_locked(true);
-        pointer_mode_cache_invalidate_locked();
-        do_lock = true;
-        ca = clip_active;
-        di = dinput_exclusive_mouse;
-    }
-    pthread_mutex_unlock(&input_state_lock);
-    if (do_lock) {
-        tt_wl_pointer_lock(true);
-        if (__builtin_expect(tt_debug, 0))
-            log_pointer_mode("SetCursorPos", false, true, false, true, ca, false, true, di, act);
+     * virtual cursor (a warp each frame would race the user's motion). Skip the second lock when
+     * already locked or when no lock transition is eligible. */
+    if (__builtin_expect(!was_locked, 0)) {
+        HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED);
+        bool hidden = cursor_hidden();
+        if (hidden && act) {
+            bool do_lock = false, ca = false, di = false;
+            pthread_mutex_lock(&input_state_lock);
+            if (!pointer_locked) {
+                lock_from_warp = true;
+                set_pointer_locked(true);
+                pointer_mode_cache_invalidate_locked();
+                do_lock = true;
+                ca = clip_active;
+                di = dinput_exclusive_mouse;
+            }
+            pthread_mutex_unlock(&input_state_lock);
+            if (do_lock) {
+                tt_wl_pointer_lock(true);
+                if (__builtin_expect(tt_debug, 0))
+                    log_pointer_mode("SetCursorPos", false, true, false, true, ca, false, true, di, act);
+            }
+        }
     }
     return TRUE;
+}
+WINAPI TT_NOSP BOOL tt_user32::tt_SetCursorPos(int x, int y)
+{
+    return set_cursor_pos_slow(x, y);
 }
 static WINAPI BOOL tt_ClipCursor(const RECT *r)
 {

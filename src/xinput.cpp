@@ -154,6 +154,7 @@ struct {
     int ino = -1, dir_wd = -1;
     int wake = -1;                   /* eventfd: a coalesced rumble value or filter watch update waits (input thread's poll) */
     std::string filter_watch_file;   /* SteamVirtualGamepadInfo file path last signalled to input_thread */
+    uint64_t filter_watch_gen = 0;   /* bumped under xi.lock whenever filter_watch_file changes */
     std::vector<Pad *> pads;
     Pad *slot[4] = {};
     bool enabled = true;
@@ -164,6 +165,7 @@ struct {
     bool xinput_off = false;         /* TITANIA_XINPUT=0: XInput sees no pads; DirectInput still does */
     uint32_t next_id = 0;
     std::vector<std::pair<tt_joy_listener, void *>> listeners;
+    std::vector<std::pair<tt_joy_batch_listener, void *>> batch_listeners;
 } xi;
 /* what XInputGetState(Ex) reads, per user index, published under xi.lock with a sequence count
  * (odd while written) so a poll takes no lock: games poll all four slots every frame, and the
@@ -203,8 +205,27 @@ void publish(int i)   /* xi.lock held */
     __atomic_store_n(&s.seq, q + 2, __ATOMIC_RELEASE);
     publish_key_masks();
 }
-/* xi.lock held: the listeners take their own locks inside it, so no caller of tt_joy_* holds one (src/joystick.h) */
-void notify(Pad &p, int type, int code, int v) { for (auto &l : xi.listeners) l.first(l.second, p.id, type, code, v); }
+/* xi.lock held: hotplug notifications (TT_JOY_ADDED / -1). High-rate input_thread EV_ABS/EV_KEY/EV_SYN
+ * batches are staged under xi.lock and dispatched after dropping xi.lock via dispatch_staged(). */
+void notify(Pad &p, int type, int code, int v)
+{
+    for (auto &l : xi.listeners) l.first(l.second, p.id, type, code, v);
+    if (!xi.batch_listeners.empty()) {
+        tt_joy_event ev = { p.id, type, code, v };
+        for (auto &b : xi.batch_listeners) b.first(b.second, &ev, 1);
+    }
+}
+void dispatch_staged(const std::vector<tt_joy_event> &evs,
+                     const std::pair<tt_joy_listener, void *> *ls, size_t nls,
+                     const std::pair<tt_joy_batch_listener, void *> *bls, size_t nbls)
+{
+    if (evs.empty()) return;
+    for (size_t i = 0; i < nls; i++)
+        for (const tt_joy_event &e : evs)
+            ls[i].first(ls[i].second, e.id, e.type, e.code, e.value);
+    for (size_t i = 0; i < nbls; i++)
+        bls[i].first(bls[i].second, evs.data(), evs.size());
+}
 
 UINT64 now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (UINT64)t.tv_sec * 1000u + (uint32_t)t.tv_nsec / 1000000u; }
 
@@ -383,12 +404,15 @@ void find_axes(Pad &p)
     if (p.gas_brake) p.analog_lt = p.analog_rt = true;
 }
 
-void apply(Pad &p, int type, int code, int v)
+void apply(Pad &p, int type, int code, int v, std::vector<tt_joy_event> *staged = nullptr)
 {
     if (type == EV_KEY && code >= 0 && code < KEY_CNT) p.down.set((size_t)code, v != 0);
     else if (type == EV_ABS && code >= 0 && code < ABS_CNT) p.absval[code] = v;
     else return;
-    if (p.id && !p.hidden) notify(p, type, code, v);
+    if (p.id && !p.hidden) {
+        if (staged) staged->push_back({ p.id, type, code, v });
+        else notify(p, type, code, v);
+    }
     if (type == EV_KEY) {
         if (p.seq_buttons) {
             if (p.keys.test(BTN_TL2) && p.keys.test(BTN_TR2)) {
@@ -465,7 +489,7 @@ void push_key(int slot, WORD vk, bool down)
     q.push_back({ vk, 0, (WORD)(down ? 1 : 2), (BYTE)slot, 0 });
 }
 
-void commit(Pad &p, bool syn = true)
+void commit(Pad &p, bool syn = true, std::vector<tt_joy_event> *staged = nullptr)
 {
     XINPUT_GAMEPAD n = p.pend;
     n.wButtons = p.pend_btn;
@@ -513,7 +537,10 @@ void commit(Pad &p, bool syn = true)
     }
     /* Notify listeners of SYN_REPORT even when XINPUT_GAMEPAD did not change, so non-XInput axes/buttons
      * on wheels and flight sticks are not starved. */
-    if (p.id && syn && !p.hidden) notify(p, EV_SYN, SYN_REPORT, 0);
+    if (p.id && syn && !p.hidden) {
+        if (staged) staged->push_back({ p.id, EV_SYN, SYN_REPORT, 0 });
+        else notify(p, EV_SYN, SYN_REPORT, 0);
+    }
 }
 
 /* ------------------------------------------------------------------ rumble */
@@ -711,20 +738,20 @@ bool probe_evdev(Pad &p)
 }
 
 /* current state of an evdev node, so pads held at startup report correctly */
-void sync_evdev(Pad &p)
+void sync_evdev(Pad &p, std::vector<tt_joy_event> *staged = nullptr)
 {
     if (p.synthetic) {   /* tests: lines "type code value" in <path>.state */
         FILE *f = fopen((p.path + ".state").c_str(), "re");
-        for (int t, c, v; f && fscanf(f, "%d %d %d", &t, &c, &v) == 3;) apply(p, t, c, v);
+        for (int t, c, v; f && fscanf(f, "%d %d %d", &t, &c, &v) == 3;) apply(p, t, c, v, staged);
         if (f) fclose(f);
         return;
     }
     uint8_t keys[KEY_CNT / 8 + 1] = {};
     if (evdev_ioctl(p.fd, EVIOCGKEY(sizeof keys), keys) >= 0)
-        for (int k = BTN_MISC; k < KEY_CNT; k++) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0);
+        for (int k = BTN_MISC; k < KEY_CNT; k++) if (p.keys.test(k)) apply(p, EV_KEY, k, TEST_BIT(keys, k) ? 1 : 0, staged);
     for (int a = 0; a < ABS_CNT; a++) {
         struct input_absinfo ai;
-        if (p.abs[a].present && evdev_ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) apply(p, EV_ABS, a, ai.value);
+        if (p.abs[a].present && evdev_ioctl(p.fd, EVIOCGABS(a), &ai) >= 0) apply(p, EV_ABS, a, ai.value, staged);
     }
 }
 
@@ -852,6 +879,7 @@ void publish_filter_meta_locked()   /* xi.lock held */
     std::string f = xi.filter ? xi.filter->file : std::string();
     if (f != xi.filter_watch_file) {
         xi.filter_watch_file = std::move(f);
+        xi.filter_watch_gen++;
         if (xi.wake >= 0) { uint64_t one = 1; (void)!write(xi.wake, &one, 8); }
     }
 }
@@ -1054,14 +1082,23 @@ void *input_thread(void *)
     std::vector<pollfd> pf;
     std::vector<Pad *> who;
     std::vector<std::pair<uint32_t, std::string>> resolve;
+    std::vector<tt_joy_event> ev_batch;
+    ev_batch.reserve(64);
     int filter_wd = -1;
     std::string filter_dir, filter_base;
+    uint64_t seen_filter_gen = 0;
     for (;;) {
         pf.clear(); who.clear(); resolve.clear();
         if (xi.ino >= 0) { pf.push_back({ xi.ino, POLLIN, 0 }); who.push_back(nullptr); }
+        bool filter_watch_dirty = false;
+        std::string cur_filter_file;
         pthread_mutex_lock(&xi.lock);
         for (Pad *p : xi.pads) { pf.push_back({ p->fd, POLLIN, 0 }); who.push_back(p); }
-        std::string cur_filter_file = xi.filter ? xi.filter->file : std::string();
+        if (__builtin_expect(xi.filter_watch_gen != seen_filter_gen, 0)) {
+            cur_filter_file = xi.filter_watch_file;
+            seen_filter_gen = xi.filter_watch_gen;
+            filter_watch_dirty = true;
+        }
         /* keep vibration going: effects are uploaded with a 65 s duration; send the coalesced rumble values due */
         UINT64 now = now_ms();
         int wait_ms = xi.pads.empty() || xi.wake >= 0 ? -1 : 250;   /* only pads have anything due; a new one comes through inotify */
@@ -1090,7 +1127,7 @@ void *input_thread(void *)
             if (p->vib.wLeftMotorSpeed || p->vib.wRightMotorSpeed) { xi.overlay_unwatched = false; due(now + 250); }
         }
         pthread_mutex_unlock(&xi.lock);
-        if (xi.ino >= 0) {   /* watch SteamVirtualGamepadInfo's directory so runtime VDF edits unhide/hide pads without polling */
+        if (__builtin_expect(filter_watch_dirty && xi.ino >= 0, 0)) {   /* watch SteamVirtualGamepadInfo's directory so runtime VDF edits unhide/hide pads without polling */
             std::string want_dir, want_base;
             size_t sl = cur_filter_file.rfind('/');
             if (sl != std::string::npos) { want_dir = sl ? cur_filter_file.substr(0, sl) : "/"; want_base = cur_filter_file.substr(sl + 1); }
@@ -1160,20 +1197,29 @@ void *input_thread(void *)
                 refresh_filter(false);
                 continue;
             }
+            ev_batch.clear();
+            std::pair<tt_joy_listener, void *> ls_snap[16];
+            std::pair<tt_joy_batch_listener, void *> bls_snap[16];
+            size_t nls = 0, nbls = 0;
             for (ssize_t k = 0; k < r / (ssize_t)sizeof *evs; k++) {
                 const input_event &e = evs[k];
-                if (e.type == EV_SYN && e.code == SYN_REPORT) commit(*p);
+                if (e.type == EV_SYN && e.code == SYN_REPORT) commit(*p, true, &ev_batch);
                 else if (e.type == EV_SYN && e.code == SYN_DROPPED) {
                     /* the rest of the queue is older than the state read now, and EVIOCGKEY takes the newer key events out of
                      * it: applied afterwards it left a button pressed */
                     while (read(p->fd, evs, sizeof evs) > 0) {}
-                    sync_evdev(*p);
-                    commit(*p);
+                    sync_evdev(*p, &ev_batch);
+                    commit(*p, true, &ev_batch);
                     break;
                 }
-                else apply(*p, e.type, e.code, e.value);
+                else apply(*p, e.type, e.code, e.value, &ev_batch);
+            }
+            if (!ev_batch.empty()) {
+                for (const auto &l : xi.listeners) if (nls < 16) ls_snap[nls++] = l;
+                for (const auto &b : xi.batch_listeners) if (nbls < 16) bls_snap[nbls++] = b;
             }
             pthread_mutex_unlock(&xi.lock);
+            if (!ev_batch.empty()) dispatch_staged(ev_batch, ls_snap, nls, bls_snap, nbls);
         }
     }
     return nullptr;
@@ -1779,6 +1825,13 @@ void tt_joy_listen(tt_joy_listener fn, void *ctx)
     pthread_once(&xi.once, start);
     pthread_mutex_lock(&xi.lock);
     xi.listeners.push_back({ fn, ctx });
+    pthread_mutex_unlock(&xi.lock);
+}
+void tt_joy_listen_batch(tt_joy_batch_listener fn, void *ctx)
+{
+    pthread_once(&xi.once, start);
+    pthread_mutex_lock(&xi.lock);
+    xi.batch_listeners.push_back({ fn, ctx });
     pthread_mutex_unlock(&xi.lock);
 }
 /* one force feedback call on pad id. locked(pad) runs under xi.lock and returns the result, or FF_OUTSIDE: then

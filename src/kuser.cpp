@@ -178,6 +178,32 @@ static bool sample_clock_bracketed(clockid_t clk, uint64_t *tsc_out, uint64_t *n
 }
 extern uint32_t tt_suspend_bias_epoch;
 static uint32_t tsc_last_epoch;
+static __attribute__((noinline, cold)) void qpc_tsc_calibrate_locked(uint64_t tsc_now, uint64_t boot_ns, uint64_t dns)
+{
+    uint64_t dtsc = tsc_now - tsc_cal0;
+    for (; dns >> 32; dns >>= 1) dtsc >>= 1;   /* (1 in 2^31 at worst; no 128-bit division on i386) */
+    uint64_t new_mul = dtsc ? (dns << 32) / dtsc : 0, hz = new_mul ? (1000000000ull << 32) / new_mul : 0;
+    if (hz >= 100000000ull && hz <= 20000000000ull) {
+        /* After stage 1, ignore windows spanning a host suspend (rate jump > 0.2%). */
+        uint32_t rem;
+        uint64_t tol = tt_div64_32(tsc_base_mul_ns, 500u, &rem);
+        bool sane = !tsc_base_mul_ns || !tsc_refine_stage ||   /* (stage 0 again: the rate was wrong) */
+            (new_mul <= tsc_base_mul_ns + tol &&
+             tsc_base_mul_ns <= new_mul + tol);
+        if (sane) {
+            tsc_base_mul_ns = new_mul;
+            uint64_t win_ms = (uint64_t)(default_us / 1000u) * 4u;
+            if (win_ms < 100) win_ms = 100;
+            if (win_ms > 2000) win_ms = 2000;
+            tsc_max_dtsc = tt_div64_32(hz, 1000u, &rem) * win_ms;
+            if (tsc_max_dtsc > UINT32_MAX) tsc_max_dtsc = UINT32_MAX;   /* the readers multiply 32 bits */
+            uint64_t br = tt_div64_32(hz, 100000u, &rem);   /* ~10 us bracket budget */
+            tsc_max_bracket = br < 4000 ? 4000 : br;
+        }
+    }
+    if (tsc_refine_stage < 4) tsc_refine_stage++;
+    else { tsc_cal0 = tsc_now; boot_ns_cal0 = boot_ns; }
+}
 static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32_t ep0)
 {
     if (!tsc_enabled || __atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) return boot_ns;
@@ -194,29 +220,8 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
     uint64_t target_dns = tsc_refine_stage < 4 ? stage_ns[tsc_refine_stage] : 4000000000ull;
     if (boot_ns > boot_ns_cal0 && tsc_now > tsc_cal0) {
         uint64_t dns = boot_ns - boot_ns_cal0;
-        if (dns >= target_dns) {
-            uint64_t dtsc = tsc_now - tsc_cal0;
-            for (; dns >> 32; dns >>= 1) dtsc >>= 1;   /* (1 in 2^31 at worst; no 128-bit division on i386) */
-            uint64_t new_mul = dtsc ? (dns << 32) / dtsc : 0, hz = new_mul ? (1000000000ull << 32) / new_mul : 0;
-            if (hz >= 100000000ull && hz <= 20000000000ull) {
-                /* After stage 1, ignore windows spanning a host suspend (rate jump > 0.2%). */
-                bool sane = !tsc_base_mul_ns || !tsc_refine_stage ||   /* (stage 0 again: the rate was wrong) */
-                    (new_mul <= tsc_base_mul_ns + tsc_base_mul_ns / 500 &&
-                     tsc_base_mul_ns <= new_mul + tsc_base_mul_ns / 500);
-                if (sane) {
-                    tsc_base_mul_ns = new_mul;
-                    uint64_t win_ms = (uint64_t)default_us / 1000 * 4;
-                    if (win_ms < 100) win_ms = 100;
-                    if (win_ms > 2000) win_ms = 2000;
-                    tsc_max_dtsc = (hz / 1000) * win_ms;
-                    if (tsc_max_dtsc > UINT32_MAX) tsc_max_dtsc = UINT32_MAX;   /* the readers multiply 32 bits */
-                    uint64_t br = hz / 100000;   /* ~10 us bracket budget */
-                    tsc_max_bracket = br < 4000 ? 4000 : br;
-                }
-            }
-            if (tsc_refine_stage < 4) tsc_refine_stage++;
-            else { tsc_cal0 = tsc_now; boot_ns_cal0 = boot_ns; }
-        }
+        if (__builtin_expect(dns >= target_dns, 0))
+            qpc_tsc_calibrate_locked(tsc_now, boot_ns, dns);
     }
     if (!tsc_base_mul_ns) return boot_ns;
     uint64_t new_boot0_ns = boot_ns;
@@ -279,10 +284,10 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
                 new_boot0_ns = pred_ns;
                 new_frac = pred_frac;
                 continuous = true;
-                int64_t ppm = err_ns / 200;   /* ~200 ms convergence time constant */
-                if (ppm > 500) ppm = 500;
-                if (ppm < -500) ppm = -500;
-                cur_mul_ns = tsc_base_mul_ns + (uint64_t)((int64_t)tsc_base_mul_ns * ppm / 1000000);   /* (the product: below 2^45) */
+                int32_t ppm = err_ns >= 100000 ? 500 : (err_ns <= -100000 ? -500 : (int32_t)err_ns / 200);   /* ~200 ms convergence time constant */
+                uint32_t prem;
+                uint64_t delta = tt_div64_32(tsc_base_mul_ns * (uint32_t)(ppm < 0 ? -ppm : ppm), 1000000u, &prem);   /* (the product: below 2^45) */
+                cur_mul_ns = ppm < 0 ? tsc_base_mul_ns - delta : tsc_base_mul_ns + delta;
                 if (tsc_unfit) cur_mul_ns = tsc_base_mul_ns / 2;   /* ahead: slower, 2 ms for each, until the exact clock is there; never back */
             }
         }
@@ -383,7 +388,8 @@ static void update_clocks_locked(bool by_program)
         uint64_t tsc_sample = 0, boot_ns = 0;
         if (sample_clock_bracketed(CLOCK_BOOTTIME, &tsc_sample, &boot_ns, tsc_max_bracket)) {
             uint64_t pub_ns = qpc_tsc_update_locked(tsc_sample, boot_ns, ep0);
-            it = pub_ns / 100 + tt_tick_offset_100ns;
+            uint32_t rem;
+            it = tt_div64_32(pub_ns, 100u, &rem) + tt_tick_offset_100ns;
         } else {
             it = tt_interrupt_time_precise_100ns();   /* (QPC's clock, too: CLOCK_BOOTTIME itself can be a little ahead of it) */
         }
@@ -394,7 +400,8 @@ static void update_clocks_locked(bool by_program)
     uint64_t est = it > ub ? it - ub : 0;
     if (est > bias_100ns + 1000 || est + 1000 < bias_100ns) {
         int64_t bias = tt_suspend_bias_ns();
-        uint64_t b100 = bias > 0 ? (uint64_t)bias / 100 : 0;   /* the page's bias is unsigned (a time namespace may make it negative) */
+        uint32_t brem;
+        uint64_t b100 = bias > 0 ? tt_div64_32((uint64_t)bias, 100u, &brem) : 0;   /* the page's bias is unsigned (a time namespace may make it negative) */
         if (b100 != bias_100ns) {   /* resumed */
             /* until this tick's InterruptTime is stored too, our readers get the last tick's unbiased time */
             __atomic_store_n(&tt_kuser_resume_unbiased, it_last > bias_100ns ? it_last - bias_100ns : 0, __ATOMIC_RELAXED);
@@ -415,7 +422,8 @@ static void update_clocks_locked(bool by_program)
         else st_raised = 0;
     }
     ks_write(0x014, st);                            /* SystemTime */
-    uint64_t ms = it / 10000;
+    uint32_t mrem;
+    uint64_t ms = tt_div64_32(it, 10000u, &mrem);
     __atomic_store_n((uint32_t *)(rw + 0x000), (uint32_t)ms, __ATOMIC_RELEASE);   /* TickCountLowDeprecated */
     ks_write(0x320, ms);                            /* TickCount / TickCountQuad */
     if (tz) {
@@ -607,9 +615,12 @@ static void *updater(void *)
         clock_state st = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
         if (st == CLOCK_NONE) return nullptr;
         /* the next point on the period grid of CLOCK_MONOTONIC: late wake-ups do not accumulate */
-        uint64_t per = (uint64_t)(st == CLOCK_SLOW ? slow_us : period_us) * 1000, now = tt_monotonic_100ns() * 100;
-        uint64_t next = (now / per + 1) * per;
-        struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
+        uint32_t per = (st == CLOCK_SLOW ? slow_us : period_us) * 1000u;
+        uint64_t now = tt_monotonic_100ns() * 100;
+        uint32_t prem, nsec;
+        uint64_t next = (tt_div64_32(now, per, &prem) + 1) * (uint64_t)per;
+        uint64_t sec = tt_div64_32(next, 1000000000u, &nsec);
+        struct timespec abs = { (time_t)sec, (long)nsec };
         syscall(SYS_futex, &period_wake, FUTEX_WAIT_BITSET_PRIVATE, seen, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
         update_clocks();
         if (__builtin_expect(__atomic_load_n(&tt_tp_starved, __ATOMIC_ACQUIRE), 0)) tt_tp_tick();   /* (the pool can make no thread: this one is there and awake) */

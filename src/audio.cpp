@@ -1437,12 +1437,54 @@ void session_volume_changed(Session *s, const GUID *ctx)
 pthread_mutex_t g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<AudioClient *> g_clients;
 
+#define TT_NOSP __attribute__((no_stack_protector))
+struct ClientLock {
+    uint32_t w = 0;   /* 0=free, 1=held, 2=contended */
+    static WINAPI __attribute__((noinline, cold)) void lock_slow(uint32_t *lk)
+    {
+        for (int spin = 0; spin < 40; spin++) {
+            uint32_t v = __atomic_load_n(lk, __ATOMIC_RELAXED);
+            if (v == 0u && __atomic_compare_exchange_n(lk, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return;
+            __builtin_ia32_pause();
+        }
+        for (;;) {
+            if (__atomic_exchange_n(lk, 2u, __ATOMIC_ACQUIRE) == 0u) return;
+            tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_futex_wait(lk, 2u, NULL);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        }
+    }
+    static WINAPI __attribute__((noinline, cold)) void unlock_wake(uint32_t *lk) { tt_futex_wake(lk, 1); }
+    static WINAPI __attribute__((noinline, cold)) void nosuspend_leave_slow(void) { tt_nosuspend_leave_slow(); }
+    __attribute__((always_inline)) void lock()
+    {
+        tt_nosuspend_enter();
+        uint32_t z = 0;
+        if (__builtin_expect(!__atomic_compare_exchange_n(&w, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+            lock_slow(&w);
+    }
+    __attribute__((always_inline)) void unlock()
+    {
+        if (__builtin_expect(__atomic_exchange_n(&w, 0u, __ATOMIC_RELEASE) != 1u, 0))
+            unlock_wake(&w);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0))
+            nosuspend_leave_slow();
+    }
+};
+struct ClientGuard {
+    ClientLock &l;
+    __attribute__((always_inline)) explicit ClientGuard(ClientLock &m) : l(m) { l.lock(); }
+    __attribute__((always_inline)) ~ClientGuard() { l.unlock(); }
+    ClientGuard(const ClientGuard &) = delete;
+    ClientGuard &operator=(const ClientGuard &) = delete;
+};
+
 class AudioClient final : public tt::Com<AudioClient, IAudioClient3> {
 public:
     AudioClient(Device *d, bool follow_default) : dev_(d), flow_(d->flow), follow_default_(follow_default)
     {
-        pthread_mutex_init(&lock_, nullptr);
-        pthread_cond_init(&cond_, nullptr);
         for (float &v : chvol_) v = 1.0f;
         if (const char *v = getenv("TITANIA_TEST_AUDIO_STALL")) {
             unsigned a, l;
@@ -1463,11 +1505,11 @@ public:
                 if (g_clients[i] == this) { g_clients.erase(g_clients.begin() + (long)i); break; }
         }
         if (thread_started_) {
-            pthread_mutex_lock(&lock_);
+            lock_.lock();
             quit_ = true;
-            pthread_cond_signal(&cond_);
+            cond_signal();
             if (stream_) stream_->wake();
-            pthread_mutex_unlock(&lock_);
+            lock_.unlock();
             pthread_join(thread_, nullptr);
         }
         if (session_) { set_session_running(false, true); session_release(session_); session_ = nullptr; }
@@ -1477,8 +1519,6 @@ public:
         free(ring_);
         tt_object *ev = __atomic_exchange_n(&event_, nullptr, __ATOMIC_ACQ_REL);
         if (ev) tt_object_release(ev);
-        pthread_cond_destroy(&cond_);
-        pthread_mutex_destroy(&lock_);
     }
     Device *device() const { return __atomic_load_n(&dev_, __ATOMIC_ACQUIRE); }
     int flow() const { return flow_; }
@@ -1488,13 +1528,13 @@ public:
     /* Called under g_clients_lock (leaf lock, zero nested locks): immediately invalidates and wakes a pinned client */
     void wake_for_invalidation()
     {
-        __atomic_store_n(&invalidated_, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&invalidated_, true, __ATOMIC_SEQ_CST);
         if (tt_audio_be::Stream *s = __atomic_load_n(&stream_, __ATOMIC_ACQUIRE)) s->wake();
-        pthread_cond_signal(&cond_);
+        cond_signal();
         if (tt_object *ev = __atomic_load_n(&event_, __ATOMIC_ACQUIRE)) tt_event_set(ev);
     }
     void wake() { if (tt_audio_be::Stream *s = __atomic_load_n(&stream_, __ATOMIC_ACQUIRE)) s->wake(); }   /* under g_clients_lock */
-    void set_rests() { tt::ScopedLock l(lock_); rests_ = true; pthread_cond_signal(&cond_); }   /* tt_audio_client_rests */
+    void set_rests() { ClientGuard l(lock_); rests_ = true; cond_signal(); }   /* tt_audio_client_rests */
 
     /* IAudioClockAdjustment is an interface of the client itself on Windows (one reference count) */
     class ClockAdjust final : public IAudioClockAdjustment {
@@ -1523,7 +1563,7 @@ public:
         if (!frames) return E_POINTER;
         UINT32 sz = 0;
         {
-            tt::ScopedLock l(lock_);
+            ClientGuard l(lock_);
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
             sz = bufsize_;
         }
@@ -1535,21 +1575,21 @@ public:
         if (!lat) return E_POINTER;
         REFERENCE_TIME v = 0;
         {
-            tt::ScopedLock l(lock_);
+            ClientGuard l(lock_);
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
             v = latency_;   /* bug: recomputed on every call, it changed once the stream ran; Windows reports one value */
         }
         *lat = v;
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentPadding(UINT32 *frames) override
+    HRESULT WINAPI TT_NOSP GetCurrentPadding(UINT32 *frames) override
     {
-        if (!frames) return E_POINTER;
+        if (__builtin_expect(!frames, 0)) return E_POINTER;
         UINT32 h = 0;
         {
-            tt::ScopedLock l(lock_);
-            if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-            if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;   /* bug: S_OK forever after an unplug (XAudio2 never noticed) */
+            ClientGuard l(lock_);
+            if (__builtin_expect(!initialized_, 0)) return AUDCLNT_E_NOT_INITIALIZED;
+            if (__builtin_expect(gone_fast_ms(), 0)) return AUDCLNT_E_DEVICE_INVALIDATED;   /* bug: S_OK forever after an unplug (XAudio2 never noticed) */
             h = held_;   /* render: queued for playback; capture: recorded, not yet read */
         }
         *frames = h;
@@ -1617,7 +1657,7 @@ public:
     HRESULT WINAPI Start() override
     {
         {
-            tt::ScopedLock l(lock_);
+            ClientGuard l(lock_);
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
             if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
             if (started_) return AUDCLNT_E_NOT_STOPPED;
@@ -1632,7 +1672,7 @@ public:
             if (!capture_ && stream_ && held_ > 0 && stream_->writable() > 0) tick(false);
             draining_ = false;
             cork(false);
-            pthread_cond_signal(&cond_);
+            cond_signal();
             if (stream_) stream_->wake();
         }
         set_session_running(true);
@@ -1642,7 +1682,7 @@ public:
     {
         bool was_running = false, inv = false;
         {
-            tt::ScopedLock l(lock_);
+            ClientGuard l(lock_);
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
             inv = gone();
             was_running = started_;
@@ -1660,7 +1700,7 @@ public:
     }
     HRESULT WINAPI Reset() override
     {
-        tt::ScopedLock l(lock_);
+        ClientGuard l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
         if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
         if (started_) return AUDCLNT_E_NOT_STOPPED;
@@ -1676,7 +1716,7 @@ public:
     HRESULT WINAPI SetEventHandle(HANDLE h) override
     {
         if (!h) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        ClientGuard l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
         if (!event_mode_) return AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
         if (event_) return E_UNEXPECTED_;   /* a second handle: Windows 10 refuses it (older versions ERROR_INVALID_NAME) */
@@ -1697,7 +1737,7 @@ public:
         if (p->cbSize != 12 && p->cbSize != sizeof(ACP)) return E_INVALIDARG;
         if (p->bIsOffload) return AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE;
         int options = p->cbSize == sizeof(ACP) ? p->Options : 0;
-        tt::ScopedLock l(lock_);
+        ClientGuard l(lock_);
         options_ = options;   /* read by Initialize */
         return S_OK;
     }
@@ -1745,7 +1785,7 @@ public:
         if (!x) return E_OUTOFMEMORY;
         UINT32 cur_p = (UINT32)((UINT64)m.rate * DEF_PERIOD / 10000000);
         {
-            tt::ScopedLock l(lock_);
+            ClientGuard l(lock_);
             if (initialized_ && shared_ && period_frames_) {
                 cur_p = fmt_.rate == m.rate ? period_frames_
                     : (UINT32)(((UINT64)period_frames_ * m.rate + fmt_.rate - 1) / fmt_.rate);
@@ -1770,42 +1810,57 @@ public:
     }
 
     /* ---- render (IAudioRenderClient) */
-    HRESULT get_buffer(UINT32 n, BYTE **data)
+    WINAPI __attribute__((noinline, cold)) BYTE *get_buffer_wrap_ms(UINT32 n)
     {
-        if (!data) return E_POINTER;
-        *data = nullptr;
-        BYTE *p;
-        {
-            tt::ScopedLock l(lock_);
-            if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
-            if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;
-            if (n > bufsize_ - held_) return AUDCLNT_E_BUFFER_TOO_LARGE;
-            if (!n) return S_OK;
-            if (wpos_ + n <= bufsize_) p = ring_ + (size_t)wpos_ * fmt_.block;
-            else { staging_.resize((size_t)n * fmt_.block); p = staging_.data(); }   /* wraps: hand out a contiguous copy */
-            getbuf_ptr_ = p;
-            getbuf_pending_ = true; getbuf_frames_ = n;
-        }
-        *data = p;   /* the program's memory: never under lock_ (a bad pointer must raise an ordinary exception) */
-        return S_OK;
+        staging_.resize((size_t)n * fmt_.block);
+        return staging_.data();
     }
-    HRESULT release_buffer(UINT32 n, DWORD flags)
+    WINAPI __attribute__((noinline, cold)) void release_buffer_copy_ms(UINT32 n, DWORD flags)
     {
-        tt::ScopedLock l(lock_);
-        if (gone()) { getbuf_pending_ = false; return AUDCLNT_E_DEVICE_INVALIDATED; }
-        if (!getbuf_pending_) return n ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
-        if (n > getbuf_frames_) return AUDCLNT_E_INVALID_SIZE;   /* bug: dropped the buffer; Windows keeps it for the next release */
-        getbuf_pending_ = false;
-        if (!n) return S_OK;
         if (flags & AUDCLNT_BUFFERFLAGS_SILENT) memset(getbuf_ptr_, silence(), (size_t)n * fmt_.block);
         if (getbuf_ptr_ == staging_.data()) {
             UINT32 first = bufsize_ - wpos_ < n ? bufsize_ - wpos_ : n;
             memcpy(ring_ + (size_t)wpos_ * fmt_.block, staging_.data(), (size_t)first * fmt_.block);
             if (n > first) memcpy(ring_, staging_.data() + (size_t)first * fmt_.block, (size_t)(n - first) * fmt_.block);
         }
-        wpos_ = (wpos_ + n) % bufsize_;
+    }
+    WINAPI __attribute__((noinline)) void release_buffer_wake_ms()
+    {
+        if (resting() || stream_->writable() > 0) stream_->wake();
+    }
+    HRESULT WINAPI TT_NOSP get_buffer(UINT32 n, BYTE **data)
+    {
+        if (__builtin_expect(!data, 0)) return E_POINTER;
+        *data = nullptr;
+        BYTE *p;
+        {
+            ClientGuard l(lock_);
+            if (__builtin_expect(gone_fast_ms(), 0)) return AUDCLNT_E_DEVICE_INVALIDATED;
+            if (__builtin_expect(getbuf_pending_, 0)) return AUDCLNT_E_OUT_OF_ORDER;
+            if (__builtin_expect(n > bufsize_ - held_, 0)) return AUDCLNT_E_BUFFER_TOO_LARGE;
+            if (__builtin_expect(!n, 0)) return S_OK;
+            if (__builtin_expect(wpos_ + n <= bufsize_, 1)) p = ring_ + (size_t)wpos_ * fmt_.block;
+            else p = get_buffer_wrap_ms(n);   /* wraps: hand out a contiguous copy */
+            getbuf_ptr_ = p;
+            getbuf_pending_ = true; getbuf_frames_ = n;
+        }
+        *data = p;   /* the program's memory: never under lock_ (a bad pointer must raise an ordinary exception) */
+        return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP release_buffer(UINT32 n, DWORD flags)
+    {
+        ClientGuard l(lock_);
+        if (__builtin_expect(gone_fast_ms(), 0)) { getbuf_pending_ = false; return AUDCLNT_E_DEVICE_INVALIDATED; }
+        if (__builtin_expect(!getbuf_pending_, 0)) return n ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
+        if (__builtin_expect(n > getbuf_frames_, 0)) return AUDCLNT_E_INVALID_SIZE;   /* bug: dropped the buffer; Windows keeps it for the next release */
+        getbuf_pending_ = false;
+        if (__builtin_expect(!n, 0)) return S_OK;
+        if (__builtin_expect((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || getbuf_ptr_ == staging_.data(), 0))
+            release_buffer_copy_ms(n, flags);
+        UINT32 nw = wpos_ + n;
+        wpos_ = nw >= bufsize_ ? nw - bufsize_ : nw;
         held_ += n;
-        if (started_ && !capture_ && stream_ && (resting() || stream_->writable() > 0)) stream_->wake();
+        if (__builtin_expect(started_ && !capture_ && stream_ != nullptr, 0)) release_buffer_wake_ms();
         empty_ticks_ = 0;
         return S_OK;
     }
@@ -1827,7 +1882,7 @@ public:
     }
     template <class O> HRESULT cap_packet(O &o)
     {
-        tt::ScopedLock l(lock_);
+        ClientGuard l(lock_);
         if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
         if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;
         if (held_ < period_frames_) return AUDCLNT_S_BUFFER_EMPTY;
@@ -1852,7 +1907,7 @@ public:
     }
     HRESULT cap_release_buffer(UINT32 n)
     {
-        tt::ScopedLock l(lock_);
+        ClientGuard l(lock_);
         if (gone()) { getbuf_pending_ = false; return AUDCLNT_E_DEVICE_INVALIDATED; }
         if (!getbuf_pending_) return n ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
         if (n && n != getbuf_frames_) return AUDCLNT_E_INVALID_SIZE;   /* a packet is released whole or not at all */
@@ -1870,7 +1925,7 @@ public:
         bool lost;
         UINT32 frames;
         {
-            tt::ScopedLock l(lock_);
+            ClientGuard l(lock_);
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
             lost = gone();
             frames = !lost && held_ >= period_frames_ ? period_frames_ : 0;
@@ -1890,7 +1945,7 @@ public:
     }
     HRESULT position(UINT64 *frames, UINT64 *qpc)   /* outputs: ours, not the program's */
     {
-        tt::ScopedLock l(lock_);
+        ClientGuard l(lock_);
         if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
         UINT64 now = tt_qpc_fast_100ns(), p;   /* shared monotonic QPC domain (zero vDSO call on invariant TSC) */
         if (capture_) p = captured_;
@@ -1909,12 +1964,12 @@ public:
         return S_OK;
     }
     unsigned channels() const { return fmt_.channels; }
-    bool started() { tt::ScopedLock l(lock_); return started_; }
+    bool started() { ClientGuard l(lock_); return started_; }
     bool capture() const { return capture_; }
-    bool initialized() { tt::ScopedLock l(lock_); return initialized_; }
+    bool initialized() { ClientGuard l(lock_); return initialized_; }
     Session *session() const { return session_; }
     float chvol_[32];
-    pthread_mutex_t lock_;
+    ClientLock lock_;
 
 private:
     HRESULT init(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period, const WAVEFORMATEX *wf, const GUID *session, bool explicit_period = false)
@@ -1935,7 +1990,7 @@ private:
         wf = &wx.Format;
         const GUID sess = session ? *session : GUID_NULL_;
         if (be.impl) be.impl->ensure_connected();
-        tt::ScopedLock l(lock_);
+        ClientGuard l(lock_);
         if (initialized_) return fail(AUDCLNT_E_ALREADY_INITIALIZED, "already initialized");
         Device *d = device();
         if (gone() || __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "device inactive");
@@ -2419,7 +2474,7 @@ private:
 public:
     HRESULT set_sample_rate(float rate)
     {
-        tt::ScopedLock l(lock_);
+        ClientGuard l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
         if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
         if (!rate_adjust_) return E_INVALIDARG;   /* only streams initialized with AUDCLNT_STREAMFLAGS_RATEADJUST */
@@ -2643,14 +2698,14 @@ private:
             clock_now(&until);
             until = ts_add_ns(until, since && gone_for < NO_DEFAULT_TIME ? (int64_t)(NO_DEFAULT_TIME - gone_for) * 100 + 1000000 : 3600000000000LL);
             stream_->rest(true);
-            pthread_mutex_unlock(&lock_);
+            lock_.unlock();
             stream_->wait_event(rt_seq, wseq, &until);
-            pthread_mutex_lock(&lock_);
+            lock_.lock();
             stream_->rest(false);
             clock_now(&next);
             rem_acc = 0;
         };
-        pthread_mutex_lock(&lock_);
+        lock_.lock();
         while (!quit_) {
             if (gone()) {
                 if (event_mode_ && event_) signal_event();
@@ -2664,7 +2719,11 @@ private:
                 /* an event-driven stream that ran once keeps signalling its event every period while
                  * stopped (also after Reset), like the Windows engine (bug: the event went quiet) */
                 if (!(was_started_ && event_mode_ && event_) && !draining_) {
-                    pthread_cond_wait(&cond_, &lock_);
+                    uint32_t seq = __atomic_load_n(&cond_seq_, __ATOMIC_SEQ_CST);
+                    if (__atomic_load_n(&invalidated_, __ATOMIC_SEQ_CST)) continue;
+                    lock_.unlock();
+                    syscall(SYS_futex, &cond_seq_, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0);
+                    lock_.lock();
                     clock_now(&next);
                     rem_acc = 0;
                     continue;
@@ -2672,10 +2731,17 @@ private:
                 int rc;
                 if (draining_) {
                     uint32_t wseq = stream_->wake_seq();
-                    pthread_mutex_unlock(&lock_);
+                    lock_.unlock();
                     rc = stream_->wait_event(rt_seq, wseq, &next) == 0 ? ETIMEDOUT : 0;
-                    pthread_mutex_lock(&lock_);
-                } else rc = pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &next);
+                    lock_.lock();
+                } else {
+                    uint32_t seq = __atomic_load_n(&cond_seq_, __ATOMIC_SEQ_CST);
+                    if (__atomic_load_n(&invalidated_, __ATOMIC_SEQ_CST)) continue;
+                    lock_.unlock();
+                    long fr = syscall(SYS_futex, &cond_seq_, FUTEX_WAIT_BITSET_PRIVATE, seq, &next, NULL, FUTEX_BITSET_MATCH_ANY);
+                    rc = (fr < 0 && errno == ETIMEDOUT) ? ETIMEDOUT : 0;
+                    lock_.lock();
+                }
                 if (rc == ETIMEDOUT) {
                     if (event_mode_ && event_ && !rests_) signal_event();
                     advance_next(next);
@@ -2697,14 +2763,14 @@ private:
                 struct timespec now;
                 clock_now(&now);
                 if (ts_diff_ns(now, next) > 4 * period_ns) { next = now; rem_acc = 0; }   /* fell far behind */
-                pthread_mutex_unlock(&lock_);
+                lock_.unlock();
                 while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr) == EINTR) {
-                    pthread_mutex_lock(&lock_);
+                    lock_.lock();
                     bool q = quit_;
-                    pthread_mutex_unlock(&lock_);
+                    lock_.unlock();
                     if (q) break;
                 }
-                pthread_mutex_lock(&lock_);
+                lock_.lock();
                 continue;
             }
 
@@ -2799,10 +2865,10 @@ private:
             uint32_t wseq = stream_->wake_seq();
             struct timespec wait_dl = overdue ? ts_add_ns(now, period_ns / 4) : next;
             if (waiting_prime_grace && ts_diff_ns(wait_dl, prime_ready_at) > 0) wait_dl = prime_ready_at;
-            pthread_mutex_unlock(&lock_);
+            lock_.unlock();
             if (give) signal_event();
             int w = stream_->wait_event(rt_seq, wseq, &wait_dl);
-            pthread_mutex_lock(&lock_);
+            lock_.lock();
             if (quit_) break;
             if (gone()) {
                 if (event_mode_ && event_) signal_event();
@@ -2837,13 +2903,19 @@ private:
                 drain_render();
             }
         }
-        pthread_mutex_unlock(&lock_);
+        lock_.unlock();
+    }
+
+    void cond_signal()
+    {
+        __atomic_add_fetch(&cond_seq_, 1u, __ATOMIC_SEQ_CST);
+        syscall(SYS_futex, &cond_seq_, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     }
 
     Device *dev_;
     int flow_;
     bool follow_default_;
-    pthread_cond_t cond_;
+    uint32_t cond_seq_ = 0;
     pthread_t thread_;
     bool thread_started_ = false, initialized_ = false, started_ = false, quit_ = false, event_mode_ = false, shared_ = true, low_latency_ = false, cap_full_ = false;
     /* TITANIA_TEST_AUDIO_STALL=start_ms:len_ms: the null endpoint consumes nothing from start_ms to
@@ -2852,6 +2924,15 @@ private:
     /* the endpoint was removed or the backend stream died (sticky as on Windows: the client stays
      * invalidated even when the same endpoint comes back, since Device objects are reused) */
     mutable bool invalidated_ = false;
+    WINAPI __attribute__((noinline, cold)) bool gone_ms() const { return gone(); }
+    __attribute__((always_inline)) bool gone_fast_ms() const
+    {
+        if (__builtin_expect(__atomic_load_n(&invalidated_, __ATOMIC_ACQUIRE), 0)) return true;
+        if (__builtin_expect(stream_ != nullptr || follow_default() ||
+                             __atomic_load_n(&device()->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE, 0))
+            return gone_ms();
+        return false;
+    }
     bool gone() const
     {
         if (__atomic_load_n(&invalidated_, __ATOMIC_ACQUIRE)) return true;
@@ -2979,8 +3060,8 @@ class RenderClient final : public Service<RenderClient, IAudioRenderClient> {
 public:
     using Service::Service;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioRenderClient }); }
-    HRESULT WINAPI GetBuffer(UINT32 n, BYTE **data) override { return c_->get_buffer(n, data); }
-    HRESULT WINAPI ReleaseBuffer(UINT32 n, DWORD flags) override { return c_->release_buffer(n, flags); }
+    HRESULT WINAPI TT_NOSP GetBuffer(UINT32 n, BYTE **data) override { return c_->get_buffer(n, data); }
+    HRESULT WINAPI TT_NOSP ReleaseBuffer(UINT32 n, DWORD flags) override { return c_->release_buffer(n, flags); }
 };
 
 class CaptureClient final : public Service<CaptureClient, IAudioCaptureClient> {
@@ -3159,14 +3240,14 @@ public:
     HRESULT WINAPI SetChannelVolume(UINT32 i, float v) override
     {
         if (i >= c_->channels() || !vol_ok(v)) return E_INVALIDARG;
-        tt::ScopedLock l(c_->lock_); c_->chvol_[i] = v; return S_OK;
+        ClientGuard l(c_->lock_); c_->chvol_[i] = v; return S_OK;
     }
     HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) override
     {
         if (!v) return E_POINTER;
         if (i >= c_->channels()) return E_INVALIDARG;
         float val;
-        { tt::ScopedLock l(c_->lock_); val = c_->chvol_[i]; }
+        { ClientGuard l(c_->lock_); val = c_->chvol_[i]; }
         *v = val;
         return S_OK;
     }
@@ -3179,7 +3260,7 @@ public:
             tmp[i] = v[i];
             if (!vol_ok(tmp[i])) return E_INVALIDARG;
         }
-        tt::ScopedLock l(c_->lock_);
+        ClientGuard l(c_->lock_);
         memcpy(c_->chvol_, tmp, n * sizeof(float));
         return S_OK;
     }
@@ -3188,7 +3269,7 @@ public:
         if (!v) return E_POINTER;
         if (n != c_->channels() || n > 32) return E_INVALIDARG;
         float tmp[32];
-        { tt::ScopedLock l(c_->lock_); memcpy(tmp, c_->chvol_, n * sizeof(float)); }
+        { ClientGuard l(c_->lock_); memcpy(tmp, c_->chvol_, n * sizeof(float)); }
         memcpy(v, tmp, n * sizeof(float));
         return S_OK;
     }
@@ -3293,7 +3374,7 @@ public:
         AudioClient *o = owner_;
         LONG r;
         {   /* the client hands this object out again under its lock: drop it from there first */
-            tt::ScopedLock l(o->lock_);
+            ClientGuard l(o->lock_);
             r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
             if (!r && o->session_ctl_ == this) o->session_ctl_ = nullptr;
         }
@@ -3460,18 +3541,18 @@ public:
             if (map[i] >= pv.channels) return E_INVALIDARG;
             for (UINT32 j = 0; j < i; j++) if (map[j] == map[i]) return E_INVALIDARG;   /* each ACN index once */
         }
-        tt::ScopedLock l(c_->lock_);
+        ClientGuard l(c_->lock_);
         if (pv.channels != c_->channels()) return E_INVALIDARG;   /* the stream's channels are the field's */
         memcpy(c_->amb_map_, map, pv.channels * sizeof *map);
         c_->amb_n3d_ = pv.normalization == 1;
         return S_OK;
     }
-    HRESULT WINAPI SetHeadTracking(BOOL on) override { tt::ScopedLock l(c_->lock_); c_->amb_head_ = on ? TRUE : FALSE; return S_OK; }
+    HRESULT WINAPI SetHeadTracking(BOOL on) override { ClientGuard l(c_->lock_); c_->amb_head_ = on ? TRUE : FALSE; return S_OK; }
     HRESULT WINAPI GetHeadTracking(BOOL *on) override
     {
         if (!on) return E_POINTER;
         BOOL val;
-        { tt::ScopedLock l(c_->lock_); val = c_->amb_head_; }
+        { ClientGuard l(c_->lock_); val = c_->amb_head_; }
         *on = val;
         return S_OK;
     }
@@ -3484,7 +3565,7 @@ public:
         float r[9] = { (float)(1 - 2 * (b * b + c * c)), (float)(2 * (a * b - c * d)), (float)(2 * (a * c + b * d)),
                        (float)(2 * (a * b + c * d)), (float)(1 - 2 * (a * a + c * c)), (float)(2 * (b * c - a * d)),
                        (float)(2 * (a * c - b * d)), (float)(2 * (b * c + a * d)), (float)(1 - 2 * (a * a + b * b)) };
-        tt::ScopedLock l(c_->lock_);
+        ClientGuard l(c_->lock_);
         memcpy(c_->amb_rot_, r, sizeof r);
         return S_OK;
     }
@@ -3499,7 +3580,7 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
     GUID riid = {};
     memcpy(&riid, piid, sizeof(riid));
     {
-        tt::ScopedLock l(lock_);
+        ClientGuard l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
     }
     tt::IUnknown *s = nullptr;
@@ -3521,7 +3602,7 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
     else if (riid == IID_IAudioSessionControl) {   /* the same object every time (IAudioSessionControl2 only through it) */
         IAudioSessionControl2 *ctl = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            ClientGuard l(lock_);
             if (session_ctl_) session_ctl_->addref_internal();
             else {
                 session_ctl_ = new (std::nothrow) SessionControl(session_, this);

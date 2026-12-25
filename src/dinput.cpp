@@ -37,6 +37,7 @@
 #ifndef FAILED
 #define FAILED(h) ((HRESULT)(h) < 0)
 #endif
+#define TT_NOSP __attribute__((no_stack_protector))
 
 /* hooks into user32.cpp */
 HWND tt_user_active_window(void);
@@ -329,6 +330,7 @@ struct Device;
 pthread_mutex_t di_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Device *> acquired;               /* devices receiving input; di_lock */
 uint32_t g_di_mouse_count = 0;                /* atomic count of acquired MOUSE devices (lock-free fast exit) */
+uint32_t g_di_joy_count = 0;                  /* atomic count of acquired JOY devices (lock-free fast exit) */
 BYTE g_keys[256];                             /* current DIK states */
 BYTE g_enter_keys[256];                       /* DIK states held at wl_keyboard.enter (Wayland); seeded on Acquire */
 BYTE g_buttons[8];                            /* current mouse buttons */
@@ -409,22 +411,22 @@ GUID joy_instance_guid(const tt_joy_info &j)
     uint32_t h = tt_joy_identity(&j);
     return GUID{ 0x9e573ed8 ^ h, 0x7734, 0x11d2, { 0x8d, 0x4a, 0x23, 0x90, 0x3f, 0xb6, 0xbd, 0xf7 } };
 }
-dev_desc desc_keyboard()
+void desc_keyboard_into(dev_desc &d)
 {
-    dev_desc d; d.kind = KBD; d.instance = d.product = GUID_SysKeyboard; d.inst_name = "Keyboard"; d.prod_name = "Keyboard";
+    d.kind = KBD; d.instance = d.product = GUID_SysKeyboard; d.inst_name = "Keyboard"; d.prod_name = "Keyboard";
     d.type8 = DI8DEVTYPE_KEYBOARD | (4 /* PCENH */ << 8); d.type7 = DIDEVTYPE_KEYBOARD | (4 << 8); d.page = 0; d.usage = 0;
-    return d;
 }
-dev_desc desc_mouse()
+dev_desc desc_keyboard() { dev_desc d; desc_keyboard_into(d); return d; }
+void desc_mouse_into(dev_desc &d)
 {
-    dev_desc d; d.kind = MOUSE; d.instance = d.product = GUID_SysMouse; d.inst_name = "Mouse"; d.prod_name = "Mouse";
+    d.kind = MOUSE; d.instance = d.product = GUID_SysMouse; d.inst_name = "Mouse"; d.prod_name = "Mouse";
     d.type8 = DI8DEVTYPE_MOUSE | (1 /* UNKNOWN */ << 8); d.type7 = DIDEVTYPE_MOUSE | (1 << 8); d.page = 0; d.usage = 0;
-    return d;
 }
+dev_desc desc_mouse() { dev_desc d; desc_mouse_into(d); return d; }
 DWORD joy_product(const tt_joy_info &j) { return (DWORD)j.vendor | ((DWORD)j.product << 16); }
-dev_desc desc_joy(const tt_joy_info &j)
+void desc_joy_into(dev_desc &d, const tt_joy_info &j)
 {
-    dev_desc d; d.kind = JOY; d.joy_id = j.id; d.info = j;
+    d.kind = JOY; d.joy_id = j.id; d.info = j;
     d.instance = joy_instance_guid(j);
     d.product = GUID{ joy_product(j), 0, 0, { 0, 0, 'P', 'I', 'D', 'V', 'I', 'D' } };
     d.inst_name = d.prod_name = j.name[0] ? j.name : "Game Controller";
@@ -438,8 +440,8 @@ dev_desc desc_joy(const tt_joy_info &j)
     else if (gamepad) { d.type8 = DI8DEVTYPE_GAMEPAD | (2 /* STANDARD */ << 8); d.type7 = DIDEVTYPE_JOYSTICK | (4 /* GAMEPAD */ << 8); d.usage = 5; }
     else { d.type8 = DI8DEVTYPE_JOYSTICK | (2 << 8); d.type7 = DIDEVTYPE_JOYSTICK | (2 /* TRADITIONAL */ << 8); d.usage = 4; }
     d.type8 |= DIDEVTYPE_HID; d.type7 |= DIDEVTYPE_HID; d.page = 1;
-    return d;
 }
+dev_desc desc_joy(const tt_joy_info &j) { dev_desc d; desc_joy_into(d, j); return d; }
 /* where a controller is, the same each time it is plugged in: its USB port and interface ("/sys/.../1-2:1.0" and what is
  * below, without the numbers that count connections), or its Bluetooth address. "": unknown, it is never found again */
 std::string joy_place(const tt_joy_info &j)
@@ -460,10 +462,12 @@ std::string joy_place(const tt_joy_info &j)
 }
 std::vector<dev_desc> all_devices()
 {
-    std::vector<dev_desc> v = { desc_mouse(), desc_keyboard() };
-    tt_joy_info js[16];
-    int n = tt_joy_list(js, 16);
-    for (int i = 0; i < n && i < 16; i++) v.push_back(desc_joy(js[i]));
+    tt_joy_list_buf js(16);
+    std::vector<dev_desc> v;
+    v.reserve((size_t)(2 + js.n));
+    desc_mouse_into(v.emplace_back());
+    desc_keyboard_into(v.emplace_back());
+    for (int i = 0; i < js.n; i++) desc_joy_into(v.emplace_back(), js[i]);
     return v;
 }
 
@@ -596,7 +600,7 @@ struct Device {
     [[nodiscard]] ff_stops unacquire_locked();          /* di_lock and lock held */
     bool find_joy(tt_joy_info *out) const;              /* NO locks held */
     void joy_returned_locked(uint32_t joy);             /* di_lock and lock held */
-    HRESULT handle_input_lost();                        /* NO locks held */
+    HRESULT WINAPI handle_input_lost();                 /* NO locks held */
 };
 
 void Device::build_objects()
@@ -852,8 +856,8 @@ bool Device::find_joy(tt_joy_info *out) const
 {
     uint32_t cur = __atomic_load_n(&d.joy_id, __ATOMIC_RELAXED);
     if (tt_joy_info_of(cur, out)) return true;
-    tt_joy_info js[16];
-    int n = std::min(tt_joy_list(js, 16), 16);
+    tt_joy_list_buf js(16);
+    int n = js.n;
     if (!place.empty()) {
         int before = 0;
         for (int i = 0; i < n; i++)
@@ -896,6 +900,7 @@ ff_stops Device::unacquire_locked()
     for (size_t i = 0; i < acquired.size(); i++) if (acquired[i] == this) {
         acquired.erase(acquired.begin() + (long)i);
         if (d.kind == MOUSE) __atomic_sub_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
+        else if (d.kind == JOY) __atomic_sub_fetch(&g_di_joy_count, 1, __ATOMIC_RELEASE);
         break;
     }
     return stops;
@@ -931,7 +936,7 @@ void update_raw_input_for(dev_kind kind, bool allow_create)
         return;
     }
 }
-HRESULT Device::handle_input_lost()
+HRESULT WINAPI Device::handle_input_lost()
 {
     bool drop_excl_mouse = false, update_raw = false;
     ff_stops stops;
@@ -971,57 +976,75 @@ void test_acquire_gap(LONG at)
     __atomic_store_n(g, at + 1, __ATOMIC_RELEASE);
     for (int t = 0; t < 10000 && __atomic_load_n(g, __ATOMIC_ACQUIRE) != at + 2; t++) usleep(1000);
 }
-void on_joy_event(void *, uint32_t id, int type, int code, int value)
+void on_joy_events(void *, const tt_joy_event *evs, size_t nevs)
 {
-    pthread_mutex_lock(&di_lock);
-    if (type == TT_JOY_ADDED) {
-        record_joy_stamp_locked(joy_added_log, id);
-        pthread_mutex_unlock(&di_lock);
-        return;
+    if (!nevs) return;
+    bool has_hotplug = false;
+    for (size_t k = 0; k < nevs; k++) {
+        if (evs[k].type == TT_JOY_ADDED || evs[k].type < 0) { has_hotplug = true; break; }
     }
-    if (type < 0) record_joy_stamp_locked(joy_gone_log, id);
-    for (Device *dv : acquired) {
-        if (dv->d.kind != JOY || dv->d.joy_id != id) continue;
-        pthread_mutex_lock(&dv->lock);
-        if (type < 0) {
-            __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
-            dv->publish_snap_locked();
+    if (!has_hotplug && !__atomic_load_n(&g_di_joy_count, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&di_lock);
+    bool has_input = false;
+    for (size_t k = 0; k < nevs; k++) {
+        const tt_joy_event &e = evs[k];
+        if (e.type == TT_JOY_ADDED) record_joy_stamp_locked(joy_added_log, e.id);
+        else if (e.type < 0) { record_joy_stamp_locked(joy_gone_log, e.id); has_input = true; }
+        else if (e.type == EV_ABS || e.type == EV_KEY) has_input = true;
+    }
+    if (has_input) {
+        for (Device *dv : acquired) {
+            if (dv->d.kind != JOY) continue;
+            bool match = false;
+            for (size_t k = 0; k < nevs; k++)
+                if (evs[k].id == dv->d.joy_id && (evs[k].type < 0 || evs[k].type == EV_ABS || evs[k].type == EV_KEY)) { match = true; break; }
+            if (!match) continue;
+            pthread_mutex_lock(&dv->lock);
+            for (size_t k = 0; k < nevs; k++) {
+                const tt_joy_event &e = evs[k];
+                if (e.id != dv->d.joy_id) continue;
+                int type = e.type, code = e.code, value = e.value;
+                if (type < 0) {
+                    __atomic_store_n(&dv->lost, true, __ATOMIC_RELEASE);
+                    dv->publish_snap_locked();
+                    break;
+                }
+                if (type != EV_ABS && type != EV_KEY) continue;
+                dv->joy_events++;
+                if (type == EV_ABS && dv->xbox_pad && (code == dv->lt_code || code == dv->rt_code)) {
+                    if (code == dv->lt_code) dv->lt_raw = value; else dv->rt_raw = value;
+                    int z = tt_pad_combined_z(dv->d.info, dv->lt_code, dv->rt_code, dv->lt_raw, dv->rt_raw);
+                    for (size_t i = 0; i < dv->objs.size(); i++)
+                        if ((dv->objs[i].type & DIDFT_AXIS) && dv->objs[i].src == TT_PAD_COMBINED_Z)
+                            dv->put((int)i, (DWORD)dv->scale_axis(dv->objs[i], z), false);
+                }
+                /* one of a window in the background too, as long as it is acquired (tt_dinput_foreground_lost): the state stays true */
+                for (size_t i = 0; i < dv->objs.size(); i++) {
+                    dobj &o = dv->objs[i];
+                    if (type == EV_ABS && (o.type & DIDFT_AXIS) && o.src == code) dv->put((int)i, (DWORD)dv->scale_axis(o, value), false);
+                    else if (type == EV_ABS && (o.type & DIDFT_POV) && o.src < 4 && (code == ABS_HAT0X + 2 * o.src || code == ABS_HAT0Y + 2 * o.src)) {
+                        int v = value < 0 ? -1 : value > 0;
+                        if (code == ABS_HAT0X + 2 * o.src) dv->hat[o.src][0] = v; else dv->hat[o.src][1] = v;
+                        dv->put((int)i, dv->pov_value(o.src), false);
+                    } else if (type == EV_KEY && (o.type & DIDFT_POV) && o.src == DPAD_POV && code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) {
+                        constexpr int pi = 4;
+                        if (code == BTN_DPAD_UP) dv->hat[pi][1] = value ? -1 : (dv->hat[pi][1] == -1 ? 0 : dv->hat[pi][1]);
+                        if (code == BTN_DPAD_DOWN) dv->hat[pi][1] = value ? 1 : (dv->hat[pi][1] == 1 ? 0 : dv->hat[pi][1]);
+                        if (code == BTN_DPAD_LEFT) dv->hat[pi][0] = value ? -1 : (dv->hat[pi][0] == -1 ? 0 : dv->hat[pi][0]);
+                        if (code == BTN_DPAD_RIGHT) dv->hat[pi][0] = value ? 1 : (dv->hat[pi][0] == 1 ? 0 : dv->hat[pi][0]);
+                        dv->put((int)i, dv->pov_value(pi), false);
+                    } else if (type == EV_KEY && (o.type & DIDFT_BUTTON) && o.src == code) dv->put((int)i, value ? 0x80 : 0, false);
+                }
+            }
             pthread_mutex_unlock(&dv->lock);
-            continue;
         }
-        dv->joy_events++;
-        if (type == EV_ABS && dv->xbox_pad && (code == dv->lt_code || code == dv->rt_code)) {
-            if (code == dv->lt_code) dv->lt_raw = value; else dv->rt_raw = value;
-            int z = tt_pad_combined_z(dv->d.info, dv->lt_code, dv->rt_code, dv->lt_raw, dv->rt_raw);
-            for (size_t i = 0; i < dv->objs.size(); i++)
-                if ((dv->objs[i].type & DIDFT_AXIS) && dv->objs[i].src == TT_PAD_COMBINED_Z)
-                    dv->put((int)i, (DWORD)dv->scale_axis(dv->objs[i], z), false);
-        }
-        /* one of a window in the background too, as long as it is acquired (tt_dinput_foreground_lost): the state stays true */
-        for (size_t i = 0; i < dv->objs.size(); i++) {
-            dobj &o = dv->objs[i];
-            if (type == EV_ABS && (o.type & DIDFT_AXIS) && o.src == code) dv->put((int)i, (DWORD)dv->scale_axis(o, value), false);
-            else if (type == EV_ABS && (o.type & DIDFT_POV) && o.src < 4 && (code == ABS_HAT0X + 2 * o.src || code == ABS_HAT0Y + 2 * o.src)) {
-                int v = value < 0 ? -1 : value > 0;
-                if (code == ABS_HAT0X + 2 * o.src) dv->hat[o.src][0] = v; else dv->hat[o.src][1] = v;
-                dv->put((int)i, dv->pov_value(o.src), false);
-            } else if (type == EV_KEY && (o.type & DIDFT_POV) && o.src == DPAD_POV && code >= BTN_DPAD_UP && code <= BTN_DPAD_RIGHT) {
-                constexpr int pi = 4;
-                if (code == BTN_DPAD_UP) dv->hat[pi][1] = value ? -1 : (dv->hat[pi][1] == -1 ? 0 : dv->hat[pi][1]);
-                if (code == BTN_DPAD_DOWN) dv->hat[pi][1] = value ? 1 : (dv->hat[pi][1] == 1 ? 0 : dv->hat[pi][1]);
-                if (code == BTN_DPAD_LEFT) dv->hat[pi][0] = value ? -1 : (dv->hat[pi][0] == -1 ? 0 : dv->hat[pi][0]);
-                if (code == BTN_DPAD_RIGHT) dv->hat[pi][0] = value ? 1 : (dv->hat[pi][0] == 1 ? 0 : dv->hat[pi][0]);
-                dv->put((int)i, dv->pov_value(pi), false);
-            } else if (type == EV_KEY && (o.type & DIDFT_BUTTON) && o.src == code) dv->put((int)i, value ? 0x80 : 0, false);
-        }
-        pthread_mutex_unlock(&dv->lock);
     }
     pthread_mutex_unlock(&di_lock);
 }
 void ensure_joy_listener()
 {
     if (__atomic_exchange_n(&joy_listening, true, __ATOMIC_ACQ_REL)) return;
-    tt_joy_listen(on_joy_event, nullptr);
+    tt_joy_listen_batch(on_joy_events, nullptr);
 }
 } // namespace
 
@@ -1645,6 +1668,7 @@ public:
                 dv->publish_snap_locked();
                 acquired.push_back(dv);
                 if (dv->d.kind == MOUSE) __atomic_add_fetch(&g_di_mouse_count, 1, __ATOMIC_RELEASE);
+                else if (dv->d.kind == JOY) __atomic_add_fetch(&g_di_joy_count, 1, __ATOMIC_RELEASE);
             }
         }
         bool joy = !hr && dv->d.kind == JOY;
@@ -2038,7 +2062,7 @@ public:
         return DI_OK;
     }
     HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
-    HRESULT WINAPI Poll() override
+    HRESULT WINAPI TT_NOSP Poll() override
     {
         Device *dv = v_;
         if (__builtin_expect(!__atomic_load_n(&dv->lost, __ATOMIC_ACQUIRE) &&
@@ -2229,9 +2253,8 @@ Device *make_device(const dev_desc &d, DWORD version)
     v->build_objects();
     v->number = d.joy_id - 1;
     if (d.kind == JOY && !(v->place = joy_place(d.info)).empty()) {
-        tt_joy_info js[16];
-        int n = std::min(tt_joy_list(js, 16), 16);
-        for (int i = 0; i < n; i++) if (js[i].id < d.joy_id && joy_product(js[i]) == d.product.d1 && joy_place(js[i]) == v->place) v->nth++;
+        tt_joy_list_buf js(16);
+        for (int i = 0; i < js.n; i++) if (js[i].id < d.joy_id && joy_product(js[i]) == d.product.d1 && joy_place(js[i]) == v->place) v->nth++;
     }
     return v;
 }
@@ -3194,7 +3217,7 @@ public:
     HRESULT WINAPI SendForceFeedbackCommand(DWORD c) override FWD(SendForceFeedbackCommand(c))
     HRESULT WINAPI EnumCreatedEffectObjects(BOOL (WINAPI *cb)(IDirectInputEffect *, void *), void *ctx, DWORD f) override FWD(EnumCreatedEffectObjects(cb, ctx, f))
     HRESULT WINAPI Escape(DIEFFESCAPE_ *e) override FWD(Escape(e))
-    HRESULT WINAPI Poll() override FWD(Poll())
+    HRESULT WINAPI TT_NOSP Poll() override FWD(Poll())
     HRESULT WINAPI SendDeviceData(DWORD sz, const DIDEVICEOBJECTDATA_ *d, DWORD *n, DWORD f) override FWD(SendDeviceData(sz, d, n, f))
     HRESULT WINAPI EnumEffectsInFile(const C *f, void *cb, void *ctx, DWORD fl) override FWD(EnumEffectsInFile(f, cb, ctx, fl))
     HRESULT WINAPI WriteEffectToFile(const C *f, DWORD n, void *e, DWORD fl) override FWD(WriteEffectToFile(f, n, e, fl))
@@ -3286,10 +3309,9 @@ void joy_type_name(const tt_joy_info &j, WCHAR *out)
 }
 bool joy_of_type(const WCHAR *type, tt_joy_info *out)
 {
-    tt_joy_info js[16];
-    int n = tt_joy_list(js, 16);
+    tt_joy_list_buf js(16);
     WCHAR t[256];
-    for (int i = 0; i < n && i < 16; i++) {
+    for (int i = 0; i < js.n; i++) {
         joy_type_name(js[i], t);
         if (wcs_ieq(t, type)) { *out = js[i]; return true; }
     }
@@ -3337,14 +3359,19 @@ public:
     HRESULT WINAPI EnumTypes(BOOL (WINAPI *cb)(const WCHAR *, void *), void *ctx) override
     {
         if (!cb) return DIERR_INVALIDPARAM;
-        tt_joy_info js[16];
-        int n = tt_joy_list(js, 16);
-        WCHAR t[16][256];
-        for (int i = 0; i < n && i < 16; i++) {
-            joy_type_name(js[i], t[i]);
+        tt_joy_list_buf js(16);
+        std::vector<std::u16string> seen;
+        seen.reserve((size_t)js.n);
+        WCHAR t[256];
+        for (int i = 0; i < js.n; i++) {
+            joy_type_name(js[i], t);
             bool dup = false;
-            for (int k = 0; k < i; k++) dup = dup || wcs_ieq(t[k], t[i]);
-            if (!dup && cb(t[i], ctx) == DIENUM_STOP) break;
+            for (const auto &prev : seen) {
+                if (wcs_ieq((const WCHAR *)prev.c_str(), t)) { dup = true; break; }
+            }
+            if (dup) continue;
+            seen.emplace_back((const char16_t *)t);
+            if (cb(t, ctx) == DIENUM_STOP) break;
         }
         return DI_OK;
     }
@@ -3356,11 +3383,13 @@ public:
         else if (sz == sizeof(DIJOYTYPEINFO_)) ok |= DITC_HARDWAREID | DITC_FLAGS1 | DITC_FLAGS2 | DITC_MAPFILE;
         else if (sz != JOYTYPEINFO_DX5) return DIERR_INVALIDPARAM;
         if (flags & ~ok) return DIERR_INVALIDPARAM;
-        tt_joy_info j;
-        if (!joy_of_type(type, &j)) return DIERR_NOTFOUND;
+        std::unique_ptr<tt_joy_info> jp(new (std::nothrow) tt_joy_info{});
+        if (!jp) return DIERR_OUTOFMEMORY;
+        if (!joy_of_type(type, jp.get())) return DIERR_NOTFOUND;
+        const tt_joy_info &j = *jp;
         if (flags & DITC_REGHWSETTINGS) joy_hw_settings(j, &info->hws_flags, &info->hws_buttons);
         if (flags & DITC_CLSIDCONFIG) info->clsidConfig = GUID{};
-        if (flags & DITC_DISPLAYNAME) copy_name(info->wszDisplayName, desc_joy(j).prod_name.c_str(), 256);
+        if (flags & DITC_DISPLAYNAME) copy_name(info->wszDisplayName, j.name[0] ? j.name : "Game Controller", 256);
         if (flags & DITC_CALLOUT) info->wszCallout[0] = 0;
         if (flags & DITC_HARDWAREID) {
             char h[64];

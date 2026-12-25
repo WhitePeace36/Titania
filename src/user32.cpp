@@ -101,7 +101,8 @@ WINAPI __attribute__((noinline, cold)) BOOL tt_user32::queue_post_slow_ms(tt_thr
 int tt_user32::q_lookups __attribute__((aligned(64)));   /* its own cache line: every poster to another thread writes it */
 static char q_lookups_pad[64 - sizeof(int)] __attribute__((unused));
 
-DWORD tt_user32::msg_time(void) { return (DWORD)((tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000); }   /* GetTickCount's clock */
+extern "C" WINAPI uint64_t tt_tick_fast_ms(void);
+DWORD tt_user32::msg_time(void) { return (DWORD)tt_tick_fast_ms(); }   /* GetTickCount's clock */
 /* GetLastInputInfo: the tick count of the session's last keyboard or mouse input (Wayland events, SendInput, the
  * compositor's idle notifier when it has one: ext_idle_notifier_v1, wayland.cpp), kept in a word every Titania
  * process of the user maps (/dev/shm/titania-<uid>-input; this process's own word without it). A process start

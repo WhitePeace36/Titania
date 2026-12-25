@@ -1,6 +1,7 @@
 #pragma once
 #include "titania.h"
 #include "filetime.h"
+#include "muldiv64.h"
 #include <stdint.h>
 
 extern "C" {
@@ -22,7 +23,9 @@ struct tt_clock_sample {
 static inline uint64_t tt_suspend_bias_100ns(void)
 {
     int64_t b = tt_suspend_bias_ns();
-    return b > 0 ? (uint64_t)b / 100 : 0;
+    if (b <= 0) return 0;
+    uint32_t rem;
+    return tt_div64_32((uint64_t)b, 100u, &rem);
 }
 
 static inline uint64_t tt_interrupt_time_precise_100ns(void)
@@ -42,12 +45,13 @@ static inline tt_clock_sample tt_clock_sample_now(bool signed_bias = false)
         if (__builtin_expect(b1 == b2 || tries >= 4, 1)) break;
     }
     uint64_t intr = qpc + tt_tick_offset_100ns;
-    uint64_t bias_100ns = bias_ns > 0 ? (uint64_t)bias_ns / 100 : 0;
+    uint32_t rem;
+    uint64_t bias_100ns = bias_ns > 0 ? tt_div64_32((uint64_t)bias_ns, 100u, &rem) : 0;
     uint64_t unbiased;
     if (bias_ns >= 0)
         unbiased = intr >= bias_100ns ? intr - bias_100ns : 0;
     else if (signed_bias)
-        unbiased = intr + (uint64_t)(-(bias_ns / 100));
+        unbiased = intr + tt_div64_32(0ull - (uint64_t)bias_ns, 100u, &rem);
     else
         unbiased = intr;
     return { qpc, intr, unbiased, bias_100ns, bias_ns };

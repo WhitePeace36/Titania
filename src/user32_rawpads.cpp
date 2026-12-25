@@ -141,8 +141,8 @@ static raw_pad_ref make_pad(const tt_joy_info &j)   /* null: it is open how the 
 static bool look_locked(void)                /* look_lock held; true: a pad is left out until it is known how it is read */
 {
     bool coming = false;
-    tt_joy_info js[16];
-    int n = std::min(tt_joy_list(js, 16), 16);
+    tt_joy_list_buf js(16);
+    int n = js.n;
     bool there[16];
     {
         tt::ScopedLock l(pads_lock);

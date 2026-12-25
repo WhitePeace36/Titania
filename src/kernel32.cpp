@@ -259,7 +259,8 @@ static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 
 /* GetTickCount, GetTickCount64 and timeGetTime derive milliseconds from the same CLOCK_BOOTTIME /
  * invariant-TSC clock plus tt_tick_offset_100ns: 1 ms resolution, zero XMM spills, zero vDSO calls. */
 static WINAPI TT_K32_NOSP DWORD tt_GetTickCount(void) { return (DWORD)tick_fast_ms(); }
-static WINAPI TT_K32_NOSP ULONGLONG tt_GetTickCount64(void) { return tick_fast_ms(); }
+static WINAPI __attribute__((noinline)) TT_K32_NOSP ULONGLONG tt_GetTickCount64(void) { return tick_fast_ms(); }
+extern "C" WINAPI TT_K32_NOSP uint64_t tt_tick_fast_ms(void) { return tt_GetTickCount64(); }
 static WINAPI TT_K32_NOSP DWORD tt_timeGetTime(void) { return (DWORD)tick_fast_ms(); }
 static WINAPI TT_K32_NOSP void tt_GetSystemTimeAsFileTime(FILETIME *ft)
 {

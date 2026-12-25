@@ -1,7 +1,9 @@
 /* xaudio2_voice.cpp: the voice interfaces and IXAudio2 (split from xaudio2.cpp) */
 #include "xaudio2_internal.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include <new>
+#define TT_NOSP __attribute__((no_stack_protector))
 
 namespace tt_xa2 {
 
@@ -499,18 +501,21 @@ template <class I> class SourceVoiceT : public VoiceImpl<I> {
 protected:
     using VoiceImpl<I>::v_;
     using VoiceImpl<I>::e;
-    void get_state(XAUDIO2_VOICE_STATE *st, UINT32 flags)
+    WINAPI __attribute__((noinline)) void get_state_locked(void **ctx_out, UINT32 *qsz_out, UINT64 *played_out)
     {
-        if (!st || !tt_mem_writable(st, sizeof *st)) return;
+        EngineHold l(e()->lock);
+        *ctx_out = v_->q.empty() ? nullptr : v_->q.front().b.pContext;
+        *qsz_out = (UINT32)v_->q.size();
+        *played_out = v_->played;
+    }
+    TT_NOSP void get_state(XAUDIO2_VOICE_STATE *st, UINT32 flags)
+    {
+        NTSTATUS pst = 0;
+        if (__builtin_expect(!st || !tt_probe_write_range(st, sizeof *st, &pst), 0)) return;
         void *ctx = nullptr;
         UINT32 qsz = 0;
         UINT64 played = 0;
-        {
-            EngineHold l(e()->lock);
-            ctx = v_->q.empty() ? nullptr : v_->q.front().b.pContext;
-            qsz = (UINT32)v_->q.size();
-            played = v_->played;
-        }
+        get_state_locked(&ctx, &qsz, &played);
         st->pCurrentBufferContext = ctx;
         st->BuffersQueued = qsz;
         if (!(flags & XAUDIO2_VOICE_NOSAMPLESPLAYED)) st->SamplesPlayed = played;
@@ -644,7 +649,7 @@ public:
 class SourceVoice final : public SourceVoiceT<IXAudio2SourceVoice> {
 public:
     using SourceVoiceT::SourceVoiceT;
-    void WINAPI GetState(XAUDIO2_VOICE_STATE *st, UINT32 flags) override { get_state(st, flags); }
+    void WINAPI TT_NOSP GetState(XAUDIO2_VOICE_STATE *st, UINT32 flags) override { get_state(st, flags); }
 };
 class SubmixVoice final : public VoiceImpl<IXAudio2SubmixVoice> { public: using VoiceImpl::VoiceImpl; };
 class MasteringVoice final : public VoiceImpl<IXAudio2MasteringVoice> {

@@ -3598,24 +3598,6 @@ static LONG open_iocp(HANDLE *out, DWORD access, const void *oa)
 
 static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *oa) { return tt_wow64_out(open_iocp(out, access, oa), out, oa); }
 
-static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf, ULONG len, ULONG *ret_len)
-{
-    if (info_class != 0 /* IoCompletionBasicInformation */) return (LONG)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
-    ULONG need = sizeof(ULONG);
-    if (len != need) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_aligned(buf, len, 4, &pst)) return (LONG)pst;
-    if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return (LONG)pst;   /* at any address, as on Windows */
-    tt::Ref o;
-    if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
-    port *p = port_of(o.get());
-    ULONG depth = p ? (ULONG)__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) : 0;
-    if (int n = 0; p && p->sh && !ioctl(p->sh->pipe, FIONREAD, &n)) depth += p->sh->more.count + (ULONG)n / (ULONG)sizeof(wire);
-    memcpy(buf, &depth, sizeof depth);
-    if (ret_len) memcpy(ret_len, &need, sizeof need);
-    return 0;
-}
-
 static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG type)
 {
     NTSTATUS pst = 0;
@@ -3663,6 +3645,29 @@ static TT_AI LONG iocp_ref_ms(HANDLE h, DWORD need_right, tt_object **out)
     if (__builtin_expect(o->type != TT_OBJ_IOCP, 0)) { iocp_oref_drop(o); return (LONG)0xC0000024; }
     if (need_right && __builtin_expect(rights && !(rights & need_right), 0)) { iocp_oref_drop(o); return (LONG)0xC0000022; }
     *out = o;
+    return 0;
+}
+static WINAPI __attribute__((noinline, cold)) ULONG iocp_query_shared_depth_ms(port *p)
+{
+    int n = 0;
+    return (!ioctl(p->sh->pipe, FIONREAD, &n)) ? (p->sh->more.count + (ULONG)n / (ULONG)sizeof(wire)) : 0u;
+}
+static WINAPI TT_NOSP LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf, ULONG len, ULONG *ret_len)
+{
+    if (__builtin_expect(info_class != 0 /* IoCompletionBasicInformation */, 0)) return (LONG)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
+    ULONG need = sizeof(ULONG);
+    if (__builtin_expect(len != need, 0)) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
+    NTSTATUS pst = 0;
+    if (__builtin_expect(!tt_probe_write_aligned(buf, len, 4, &pst), 0)) return (LONG)pst;
+    if (__builtin_expect(ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst), 0)) return (LONG)pst;   /* at any address, as on Windows */
+    tt_object *o = NULL;
+    if (LONG err = iocp_ref_ms(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, &o)) return err;
+    port *p = port_of(o);
+    ULONG depth = p ? (ULONG)__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) : 0;
+    if (__builtin_expect(p && p->sh != NULL, 0)) depth += iocp_query_shared_depth_ms(p);
+    iocp_oref_drop(o);
+    memcpy(buf, &depth, sizeof depth);
+    if (ret_len) memcpy(ret_len, &need, sizeof need);
     return 0;
 }
 static WINAPI TT_NOSP LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *ctx, LONG status, ULONG_PTR info)

@@ -10,6 +10,7 @@
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/host_clock.h"
+#include "util/muldiv64.h"
 #include "util/poll_eintr.h"
 #include "util/run_dir.h"
 #include "util/rwlock.h"
@@ -1527,7 +1528,10 @@ static WINAPI BOOL tt_GetLastInputInfo(DWORD *li)
 {
     if (!li || li[0] != 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint64_t last = __atomic_load_n(last_input_word(), __ATOMIC_RELAXED);   /* on GetTickCount's clock: */
-    li[1] = (DWORD)((last * 10000 + tt_tick_offset_100ns + (uint64_t)((int64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 10000)) / 10000);
+    uint32_t rem;
+    uint64_t t100 = last * 10000ull + tt_tick_offset_100ns +
+        (uint64_t)((int64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 10000ll);
+    li[1] = (DWORD)tt_div64_32(t100, 10000u, &rem);
     return TRUE;
 }
 /* MSGFLT_ADD 1 / MSGFLT_REMOVE 2: no UIPI between Titania processes, so nothing is filtered either way */
