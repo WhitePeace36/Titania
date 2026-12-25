@@ -40,6 +40,7 @@
 #include "util/guid.h"
 #include "util/unwind_undo.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+extern bool tt_process_is_terminating(void);   /* process_thread.cpp */
 #include "util/poll_eintr.h"
 #include "util/steam_input_filter.h"
 #include "util/uevent.h"
@@ -2704,7 +2705,8 @@ struct DriverState {
 struct DevSet {
     DWORD magic;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    int refs = 1;            /* 1 for membership in `sets`, +1 per active SetRef */
+    int refs = 1;            /* 1 for membership in `sets_head`, +1 per active SetRef */
+    DevSet *next = nullptr;
     GUID cls{};
     bool has_cls = false;
     bool has_ifaces = false;
@@ -2753,7 +2755,7 @@ std::vector<ClassImageList *> class_imagelists;
 /* live sets: a handle is checked against them, never dereferenced blindly.
  * Lock order: s->lock (Level 1) -> sets_lock (Level 2) -> nodes_lock (Level 3). */
 pthread_mutex_t sets_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<DevSet *> sets;
+DevSet *sets_head = nullptr;
 void retire_unregistered_custom_node(int ni)
 {
     std::string reg_path;
@@ -2828,7 +2830,8 @@ DevSet *new_set(const GUID *cls)
     s->has_cls = cls != NULL;
     if (cls) memcpy(&s->cls, cls, sizeof(GUID));
     tt::ScopedLock l(sets_lock);
-    sets.push_back(s);
+    s->next = sets_head;
+    sets_head = s;
     return s;
 }
 struct SetRef {
@@ -2838,7 +2841,7 @@ struct SetRef {
     {
         {
             tt::ScopedLock l(sets_lock);
-            for (DevSet *p : sets) if ((HANDLE)p == h) { s = p; s->refs++; break; }
+            for (DevSet *p = sets_head; p; p = p->next) if ((HANDLE)p == h) { s = p; s->refs++; break; }
         }
         if (!s) { tt_set_last_error(ERROR_INVALID_HANDLE); return; }
         pthread_mutex_lock(&s->lock);
@@ -2849,11 +2852,11 @@ struct SetRef {
         DevSet *p = new (std::nothrow) DevSet{};
         if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return r; }
         p->magic = SET_MAGIC;
-        p->refs = 2;   /* 1 for `sets`, 1 for this SetRef */
+        p->refs = 2;   /* 1 for `sets_head`, 1 for this SetRef */
         p->has_cls = cls != NULL;
         if (cls) memcpy(&p->cls, cls, sizeof(GUID));
         pthread_mutex_lock(&p->lock);
-        { tt::ScopedLock l(sets_lock); sets.push_back(p); }
+        { tt::ScopedLock l(sets_lock); p->next = sets_head; sets_head = p; }
         r.s = p;
         return r;
     }
@@ -3110,20 +3113,23 @@ static WINAPI BOOL tt_SetupDiDestroyDeviceInfoList(HANDLE h)
     GUID cls{};
     {
         tt::ScopedLock l(sets_lock);
-        auto it = std::find_if(sets.begin(), sets.end(), [&](DevSet *p) { return (HANDLE)p == h; });
-        if (it == sets.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        has_cls = (*it)->has_cls;
-        cls = (*it)->cls;
+        DevSet *found = nullptr;
+        for (DevSet *p = sets_head; p; p = p->next) if ((HANDLE)p == h) { found = p; break; }
+        if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        has_cls = found->has_cls;
+        cls = found->cls;
     }
     if (has_cls) invoke_destroy_private_data(h, has_cls, cls);
     DevSet *s = nullptr;
     bool dead = false;
     {
         tt::ScopedLock l(sets_lock);
-        auto it = std::find_if(sets.begin(), sets.end(), [&](DevSet *p) { return (HANDLE)p == h; });
-        if (it == sets.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        s = *it;
-        sets.erase(it);
+        DevSet **pp = &sets_head;
+        while (*pp && (HANDLE)*pp != h) pp = &(*pp)->next;
+        if (!*pp) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        s = *pp;
+        *pp = s->next;
+        s->next = nullptr;
         dead = (--s->refs == 0);
     }
     if (dead) destroy_devset(s);
@@ -7924,9 +7930,9 @@ unsigned uevents(int &fd)   /* closes fd (-1) when it is of no more use */
 }
 
 struct WatcherState { int in = -1, mount_fd = -1, nl_fd = -1; };
-void watcher_cleanup(void *p)
+void ensure_watcher();
+void watcher_cleanup_impl(WatcherState *ws, bool restart)
 {
-    auto *ws = static_cast<WatcherState *>(p);
     /* no more change events: back to sync_nodes' TTL, and rescan on the next call */
     __atomic_store_n(&watcher_active, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
@@ -7938,7 +7944,9 @@ void watcher_cleanup(void *p)
     }
     __atomic_store_n(&watcher_tid, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
+    if (restart && !tt_process_is_terminating()) ensure_watcher();
 }
+void watcher_cleanup_unwind(void *p) { watcher_cleanup_impl(static_cast<WatcherState *>(p), true); }
 
 WINAPI DWORD watcher(void *)
 {
@@ -7949,7 +7957,7 @@ WINAPI DWORD watcher(void *)
         __atomic_store_n(&watcher_started, false, __ATOMIC_RELEASE);
         return 0;
     }
-    tt::UnwindUndo watch_unwind(nullptr, watcher_cleanup, true);
+    tt::UnwindUndo watch_unwind(nullptr, watcher_cleanup_unwind, true);
     watch_unwind.held(ws);
     ws->in = watch_nodes();
     ws->mount_fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
@@ -7989,12 +7997,12 @@ WINAPI DWORD watcher(void *)
         if ((mounts || (got & EV_BLOCK)) && ws->mount_fd >= 0) {
             bool ok = false;
             std::string cur = read_fd_all(ws->mount_fd, &ok);
-            if (!ok) { close(ws->mount_fd); ws->mount_fd = -1; }
+            if (!ok) { int fd = ws->mount_fd; ws->mount_fd = -1; close(fd); }
             else rescan_mounts_text(cur, true, false);
         }
     }
     watch_unwind.end();
-    watcher_cleanup(ws);
+    watcher_cleanup_impl(ws, false);
     return 0;
 }
 /* (called without notif_lock) */

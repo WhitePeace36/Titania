@@ -610,7 +610,7 @@ $(BUILD)/tests/test_http_upload_1440.exe: TEST_LIBS += -lwininet -lwinhttp -lurl
 $(BUILD)/tests/test_wininet_1440.exe: TEST_LIBS += -lwininet -lwinhttp -lws2_32 -lcrypt32 -ladvapi32
 $(BUILD)/tests/test_h7_http_rpc_1440.exe: TEST_LIBS += -lwininet -lole32 -loleaut32 -luuid -lws2_32 -liphlpapi -lrpcrt4
 $(BUILD)/tests/test_h8_w2a_cbk_drain_1440.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lws2_32 -lsetupapi -lcfgmgr32
-$(BUILD)/tests/test_fix_t3_act_midi_1440.exe: TEST_LIBS += -lwinmm -lsetupapi -lcfgmgr32 -lm
+$(BUILD)/tests/test_fix_t3_act_midi_1440.exe: private TEST_LIBS += -lwinmm -lsetupapi -lcfgmgr32 -lm
 $(BUILD)/tests/test_fix_t3_act_midi_1440.exe: | $(BUILD)/tests/test_frame_trace_1440.exe
 $(BUILD)/tests/test_w2e_nls_fetch_1440.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lws2_32
 $(BUILD)/tests/test_file_saves_1440.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lvfw32 -lcrypt32 -lwininet -lgdi32 -lshell32 -ladvapi32

@@ -185,22 +185,30 @@ static int run_devenum_oom_child(void)
         if (p) slabs[nslabs++] = p;
         else sz >>= 1;
     }
-    /* Allocate DevSets until allocation fails; must return INVALID_HANDLE_VALUE cleanly. */
-    HDEVINFO handles[256];
+    /* Allocate DevSets until glibc's pre-mapped arena is exhausted and allocation fails;
+     * must return INVALID_HANDLE_VALUE with ERROR_NOT_ENOUGH_MEMORY (no std::bad_alloc abort). */
+    static HDEVINFO handles[65536];
     int nh = 0;
     int got_oom = 0;
-    for (int i = 0; i < 256; i++) {
+    DWORD oom_err = 0;
+    while (nh < 65536) {
         SetLastError(0);
         HDEVINFO h = SetupDiCreateDeviceInfoList(NULL, NULL);
         if (h == INVALID_HANDLE_VALUE) {
-            if (GetLastError() == ERROR_NOT_ENOUGH_MEMORY) got_oom = 1;
+            oom_err = GetLastError();
+            if (oom_err == ERROR_NOT_ENOUGH_MEMORY) got_oom = 1;
             break;
         }
         handles[nh++] = h;
     }
     for (int i = 0; i < nslabs; i++) VirtualFree(slabs[i], 0, MEM_RELEASE);
-    for (int i = 0; i < nh; i++) SetupDiDestroyDeviceInfoList(handles[i]);
-    return (got_oom || nh > 0) ? 0 : 3;
+    for (int i = nh - 1; i >= 0; i--) SetupDiDestroyDeviceInfoList(handles[i]);
+    if (!got_oom) {
+        fprintf(stderr, "devenum-oom-child: expected ERROR_NOT_ENOUGH_MEMORY after %d handles, got err=%lu\n",
+                nh, (unsigned long)oom_err);
+        return 3;
+    }
+    return 0;
 }
 
 static void test_devenum_oom(void)
@@ -300,22 +308,23 @@ static void test_devenum_restart(void)
     f.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
     f.u.DeviceInterface.ClassGuid = g_hid_guid;
 
-    HCMNOTIFICATION nh1 = NULL;
+    /* Register both nh1 (calls ExitThread(0) on arrival) and pre-existing sibling nh2 (listens for
+     * removal) BEFORE arrival, with zero post-ExitThread CM_Register_Notification calls.
+     * Watcher unwind must auto-restart so nh2 still receives the subsequent removal event. */
+    HCMNOTIFICATION nh1 = NULL, nh2 = NULL;
     CHECK(CM_Register_Notification(&f, NULL, cm_cb_exit, &nh1) == CR_SUCCESS && nh1, "CM_Register_Notification #1");
-    if (nh1) {
-        send_pad_cmd(pad, 0xAA); /* plug hidraw2 */
-        CHECK(WaitForSingleObject(g_ev1, 2500) == WAIT_OBJECT_0, "callback #1 fired on arrival");
-        Sleep(40);
-        CHECK(CM_Unregister_Notification(nh1) == CR_SUCCESS, "CM_Unregister_Notification #1 after ExitThread");
-    }
-
-    HCMNOTIFICATION nh2 = NULL;
     CHECK(CM_Register_Notification(&f, NULL, cm_cb_removal, &nh2) == CR_SUCCESS && nh2, "CM_Register_Notification #2");
-    if (nh2) {
-        Sleep(40); /* let restarted watcher establish inotify watch */
-        send_pad_cmd(pad, 0xBB); /* unplug hidraw2 */
-        CHECK(WaitForSingleObject(g_ev2, 2500) == WAIT_OBJECT_0, "callback #2 fired on removal after watcher restart");
+    if (nh1 && nh2) {
+        send_pad_cmd(pad, 0xAA); /* plug hidraw2 -> nh1 callback calls ExitThread(0) */
+        CHECK(WaitForSingleObject(g_ev1, 2500) == WAIT_OBJECT_0, "callback #1 fired on arrival");
+        CHECK(CM_Unregister_Notification(nh1) == CR_SUCCESS, "CM_Unregister_Notification #1 after ExitThread");
+        Sleep(80); /* let auto-restarted watcher establish inotify watch */
+        send_pad_cmd(pad, 0xBB); /* unplug hidraw2 -> pre-existing nh2 must still fire */
+        CHECK(WaitForSingleObject(g_ev2, 2500) == WAIT_OBJECT_0, "pre-existing callback #2 fired on removal after auto-restart");
         CHECK(CM_Unregister_Notification(nh2) == CR_SUCCESS, "CM_Unregister_Notification #2");
+    } else {
+        if (nh1) CM_Unregister_Notification(nh1);
+        if (nh2) CM_Unregister_Notification(nh2);
     }
 
     CloseHandle(g_ev1);
