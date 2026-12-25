@@ -99,14 +99,6 @@ uint8_t section_rwx_of(uint32_t ch)
     if (ch & 0x20000000u) m |= 4u;
     return m;
 }
-int linux_prot_of_rwx(uint8_t m)
-{
-    int p = 0;
-    if (m & 1u) p |= PROT_READ;
-    if (m & 2u) p |= PROT_READ | PROT_WRITE;
-    if (m & 4u) p |= PROT_READ | PROT_EXEC;
-    return p;
-}
 DWORD win_prot_of_rwx(uint8_t m)
 {
     if (m & 4u) return (m & 2u) ? 0x80 : ((m & 1u) ? 0x20 : 0x10);
@@ -365,20 +357,23 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
      * Tag SEC_IMAGE view regions with flags=8 atomically on registration so tt_memory_claim_view never claims them
      * (only image_view_take owns SEC_IMAGE unmapping). */
     if (l.align < 0x1000) {
-        int lp = no_exec ? (PROT_READ | PROT_WRITE) : (PROT_READ | PROT_WRITE | PROT_EXEC);
+        /* register_flags_locked arms the PROT_READ[/PROT_EXEC] CoW write-trap atomically under mem_lock. */
         tt_memory_register_flags(base, view_sz, no_exec ? 0x08 : 0x80, 0x1000000 /* MEM_IMAGE */, base, 8);
-        mprotect(base, view_sz, lp);
     } else {
-        tt_memory_register_flags(base, view_sz, 0x02, 0x1000000 /* MEM_IMAGE */, base, 8);
-        mprotect(base, view_sz, PROT_READ);
+        /* Register as PAGE_WRITECOPY (0x08) first: register_flags_locked atomically transitions base
+         * from PROT_NONE to PROT_READ under mem_lock (zero regions[]/PTE desync, no hnoacc[] pollution,
+         * and old_prot != PAGE_NOACCESS so ws_evict stays inactive); then apply exact per-slice
+         * protections atomically under mem_lock via tt_virtual_protect_nt(). */
+        tt_memory_register_flags(base, view_sz, 0x08, 0x1000000 /* MEM_IMAGE */, base, 8);
+        DWORD old_p = 0;
+        tt_virtual_protect_nt(base, view_sz, 0x02 /* PAGE_READONLY */, &old_p);
         size_t v_lo = (size_t)off, v_hi = v_lo + view_sz;
         auto apply_slice = [&](size_t s_lo, size_t s_hi, uint8_t m) {
             size_t a = std::max(s_lo, v_lo), b = std::min(s_hi, v_hi);
             if (b <= a) return;
             if (no_exec) m &= ~4u;
-            int lp = linux_prot_of_rwx(m);
-            mprotect(base + (a - v_lo), b - a, lp ? lp : PROT_NONE);
-            tt_memory_register_flags(base + (a - v_lo), b - a, win_prot_of_rwx(m), 0x1000000, base, 8);
+            DWORD op = 0;
+            tt_virtual_protect_nt(base + (a - v_lo), b - a, win_prot_of_rwx(m), &op);
         };
         size_t hsize = ((size_t)l.headers + 0xFFF) & ~(size_t)0xFFF;
         if (!hsize) hsize = 0x1000;

@@ -64,10 +64,38 @@ static int parse_pe_rvas(const BYTE *base, pe_rvas_t *out)
 typedef struct {
     volatile LONG stop;
     volatile LONG phase;
+    volatile LONG pause;
+    volatile LONG paused;
     BYTE *hole;
     pe_rvas_t rvas;
     HANDLE started_ev;
 } hammer_ctx_t;
+
+static volatile const BYTE *g_probe_addr = NULL;
+static volatile LONG g_probe_faults = 0;
+
+static LONG CALLBACK probe_load_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        g_probe_addr != NULL &&
+        (const BYTE *)ep->ExceptionRecord->ExceptionInformation[1] == g_probe_addr) {
+        InterlockedIncrement(&g_probe_faults);
+#ifdef _WIN64
+        ep->ContextRecord->Rip += 2;
+#else
+        ep->ContextRecord->Eip += 2;
+#endif
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static __declspec(noinline) BYTE probe_load_byte(const BYTE *p)
+{
+    BYTE v = 0;
+    __asm__ volatile(".byte 0x8a, 0x01" : "=a"(v) : "c"(p) : "memory");
+    return v;
+}
 
 static DWORD WINAPI prot_hammer_thread(void *arg)
 {
@@ -75,6 +103,13 @@ static DWORD WINAPI prot_hammer_thread(void *arg)
     SetEvent(c->started_ev);
     DWORD oldp = 0;
     while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        if (InterlockedCompareExchange(&c->pause, 0, 0)) {
+            InterlockedExchange(&c->paused, 1);
+            while (InterlockedCompareExchange(&c->pause, 0, 0) && !InterlockedCompareExchange(&c->stop, 0, 0))
+                SwitchToThread();
+            InterlockedExchange(&c->paused, 0);
+            continue;
+        }
         LONG ph = InterlockedCompareExchange(&c->phase, 0, 0);
         if (ph == 1) {
             /* Hammer all non-zero pages (.text, export dir, .data) in one call so H10K-11-SIB1 in
@@ -378,7 +413,8 @@ static void test_local_invariants_and_race(fn_NtCreateSection pCreateSec,
     }
 
     /* 3. Local guest-thread race: MapViewOfFileEx(ntdll SEC_IMAGE) at `hole` while local thread
-     *    hammers VirtualProtect(PAGE_NOACCESS) on non-zero pages of `hole`. */
+     *    hammers VirtualProtect(PAGE_NOACCESS) on non-zero pages of `hole`, plus regions[]/PTE
+     *    consistency verification (no PAGE_NOACCESS page readable, no readable page faulting). */
     if (parse_pe_rvas((const BYTE *)GetModuleHandleW(L"ntdll.dll"), &rvas)) {
         SIZE_T hole_sz = (SIZE_T)((rvas.img_size + 0x1FFFFu) & ~0xFFFFu);
         if (hole_sz < 0x400000u) hole_sz = 0x400000u;
@@ -396,15 +432,50 @@ static void test_local_invariants_and_race(fn_NtCreateSection pCreateSec,
             if (hHammer) {
                 WaitForSingleObject(ctx.started_ev, 3000);
                 VirtualFree(hole, 0, MEM_RELEASE);
+                void *veh = AddVectoredExceptionHandler(1, probe_load_veh);
                 int mapped = 0;
+                int desyncs = 0;
+                DWORD check_rvas[4] = {
+                    0x1000u,
+                    rvas.text_rva & ~0xFFFu,
+                    rvas.dir_rva & ~0xFFFu,
+                    rvas.data_rva & ~0xFFFu
+                };
                 for (int i = 0; i < 30; i++) {
                     void *p = MapViewOfFileEx(hNtdllSec, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0, hole);
                     if (p) {
                         mapped++;
+                        /* Pause hammer to inspect exact post-race regions[] vs live kernel PTE agreement */
+                        InterlockedExchange(&ctx.pause, 1);
+                        while (!InterlockedCompareExchange(&ctx.paused, 0, 0)) SwitchToThread();
+                        for (int k = 0; k < 4; k++) {
+                            DWORD rva = check_rvas[k];
+                            if (!rva || rva >= rvas.img_size) continue;
+                            const BYTE *pg = (const BYTE *)p + rva;
+                            MEMORY_BASIC_INFORMATION mbi;
+                            memset(&mbi, 0, sizeof mbi);
+                            if (VirtualQuery(pg, &mbi, sizeof mbi) == sizeof mbi) {
+                                g_probe_addr = pg;
+                                InterlockedExchange(&g_probe_faults, 0);
+                                (void)probe_load_byte(pg);
+                                LONG faulted = InterlockedCompareExchange(&g_probe_faults, 0, 0);
+                                g_probe_addr = NULL;
+                                DWORD base_p = mbi.Protect & 0xFFu;
+                                if (base_p == PAGE_NOACCESS && !faulted) desyncs++;
+                                if ((base_p == PAGE_READONLY || base_p == PAGE_EXECUTE_READ ||
+                                     base_p == PAGE_WRITECOPY || base_p == PAGE_EXECUTE_WRITECOPY ||
+                                     base_p == PAGE_READWRITE || base_p == PAGE_EXECUTE_READWRITE) && faulted)
+                                    desyncs++;
+                            }
+                        }
+                        InterlockedExchange(&ctx.pause, 0);
+                        while (InterlockedCompareExchange(&ctx.paused, 0, 0)) SwitchToThread();
                         UnmapViewOfFile(p);
                     }
                 }
+                if (veh) RemoveVectoredExceptionHandler(veh);
                 CHECK(mapped >= 15, "local race MapViewOfFileEx mapped=%d/30", mapped);
+                CHECK(desyncs == 0, "local race regions[]/PTE desyncs=%d", desyncs);
                 InterlockedExchange(&ctx.stop, 1);
                 WaitForSingleObject(hHammer, 3000);
                 CloseHandle(hHammer);
@@ -414,6 +485,116 @@ static void test_local_invariants_and_race(fn_NtCreateSection pCreateSec,
             CloseHandle(ctx.started_ev);
         }
     }
+}
+
+static void test_subpage_align_cow(fn_NtCreateSection pCreateSec,
+                                   fn_NtMapViewOfSection pMapView,
+                                   fn_NtUnmapViewOfSection pUnmapView)
+{
+    /* Build a minimal valid PE with SectionAlignment=0x200 (< 0x1000) to verify CoW write-trap:
+     * SEC_IMAGE must start PAGE_EXECUTE_WRITECOPY and transition to PAGE_EXECUTE_READWRITE on write;
+     * SEC_IMAGE_NO_EXECUTE must start PAGE_WRITECOPY and transition to PAGE_READWRITE on write. */
+    BYTE pe[0x400];
+    memset(pe, 0, sizeof pe);
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)pe;
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x40;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(pe + 0x40);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+#ifdef _WIN64
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt->OptionalHeader.ImageBase = 0x140000000ULL;
+#else
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+    nt->OptionalHeader.ImageBase = 0x10000000u;
+#endif
+    nt->FileHeader.NumberOfSections = 1;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(nt->OptionalHeader);
+    nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL;
+    nt->OptionalHeader.SectionAlignment = 0x200;
+    nt->OptionalHeader.FileAlignment = 0x200;
+    nt->OptionalHeader.MajorOperatingSystemVersion = 6;
+    nt->OptionalHeader.MajorSubsystemVersion = 6;
+    nt->OptionalHeader.SizeOfImage = 0x2000;
+    nt->OptionalHeader.SizeOfHeaders = 0x200;
+    nt->OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    nt->OptionalHeader.DllCharacteristics = IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
+    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    memcpy(sec->Name, ".text", 5);
+    sec->Misc.VirtualSize = 0x200;
+    sec->VirtualAddress = 0x200;
+    sec->SizeOfRawData = 0x200;
+    sec->PointerToRawData = 0x200;
+    sec->Characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+    pe[0x200] = 0xC3; /* ret */
+
+    WCHAR tdir[MAX_PATH], tpath[MAX_PATH];
+    DWORD tlen = GetTempPathW(MAX_PATH, tdir);
+    CHECK(tlen > 0 && tlen < MAX_PATH, "GetTempPathW");
+    if (!tlen || tlen >= MAX_PATH) return;
+    swprintf(tpath, MAX_PATH, L"%ls\\h10k11_subpage_%lu.dll", tdir, (unsigned long)GetCurrentProcessId());
+    HANDLE hf = CreateFileW(tpath, GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "create subpage PE temp file err=%lu", (unsigned long)GetLastError());
+    if (hf == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    CHECK(WriteFile(hf, pe, sizeof pe, &wr, NULL) && wr == sizeof pe, "write subpage PE");
+
+    /* (a) SEC_IMAGE: PAGE_EXECUTE_WRITECOPY -> write -> PAGE_EXECUTE_READWRITE */
+    HANDLE hSec = NULL;
+    NTSTATUS_ st = pCreateSec(&hSec, SECTION_MAP_READ | SECTION_MAP_EXECUTE, NULL, NULL,
+                              PAGE_EXECUTE_READWRITE, SEC_IMAGE, hf);
+    CHECK(st == ST_SUCCESS_ && hSec != NULL, "subpage NtCreateSection(SEC_IMAGE) st=0x%lx", (unsigned long)st);
+    if (hSec) {
+        void *v = NULL;
+        SIZE_T vsz = 0;
+        st = pMapView(hSec, GetCurrentProcess(), &v, 0, 0, NULL, &vsz, 2, 0, PAGE_EXECUTE_READ);
+        CHECK((st == ST_SUCCESS_ || st == ST_IMAGE_NOT_AT_BASE_) && v != NULL,
+              "subpage SEC_IMAGE map st=0x%lx", (unsigned long)st);
+        if (v) {
+            MEMORY_BASIC_INFORMATION mbi;
+            memset(&mbi, 0, sizeof mbi);
+            CHECK(VirtualQuery(v, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == PAGE_EXECUTE_WRITECOPY,
+                  "subpage SEC_IMAGE before write prot=0x%lx (expected 0x80)", (unsigned long)mbi.Protect);
+            ((BYTE *)v)[0x200] ^= 0x55;
+            memset(&mbi, 0, sizeof mbi);
+            CHECK(VirtualQuery(v, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == PAGE_EXECUTE_READWRITE,
+                  "subpage SEC_IMAGE after write prot=0x%lx (expected 0x40)", (unsigned long)mbi.Protect);
+            CHECK(pUnmapView(GetCurrentProcess(), v) == ST_SUCCESS_, "unmap subpage SEC_IMAGE");
+        }
+        CloseHandle(hSec);
+    }
+
+    /* (b) SEC_IMAGE_NO_EXECUTE (0x11000000): PAGE_WRITECOPY -> write -> PAGE_READWRITE */
+    HANDLE hSecNoEx = NULL;
+    st = pCreateSec(&hSecNoEx, SECTION_MAP_READ, NULL, NULL, PAGE_READONLY, 0x11000000u, hf);
+    CHECK(st == ST_SUCCESS_ && hSecNoEx != NULL, "subpage NtCreateSection(SEC_IMAGE_NO_EXECUTE) st=0x%lx", (unsigned long)st);
+    if (hSecNoEx) {
+        void *v = NULL;
+        SIZE_T vsz = 0;
+        st = pMapView(hSecNoEx, GetCurrentProcess(), &v, 0, 0, NULL, &vsz, 2, 0, PAGE_READONLY);
+        CHECK((st == ST_SUCCESS_ || st == ST_IMAGE_NOT_AT_BASE_) && v != NULL,
+              "subpage SEC_IMAGE_NO_EXECUTE map st=0x%lx", (unsigned long)st);
+        if (v) {
+            MEMORY_BASIC_INFORMATION mbi;
+            memset(&mbi, 0, sizeof mbi);
+            CHECK(VirtualQuery(v, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == PAGE_WRITECOPY,
+                  "subpage SEC_IMAGE_NO_EXECUTE before write prot=0x%lx (expected 0x08)", (unsigned long)mbi.Protect);
+            ((BYTE *)v)[0x200] ^= 0xAA;
+            memset(&mbi, 0, sizeof mbi);
+            CHECK(VirtualQuery(v, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == PAGE_READWRITE,
+                  "subpage SEC_IMAGE_NO_EXECUTE after write prot=0x%lx (expected 0x04)", (unsigned long)mbi.Protect);
+            CHECK(pUnmapView(GetCurrentProcess(), v) == ST_SUCCESS_, "unmap subpage SEC_IMAGE_NO_EXECUTE");
+        }
+        CloseHandle(hSecNoEx);
+    }
+
+    CloseHandle(hf);
+    DeleteFileW(tpath);
 }
 
 int main(int argc, char **argv)
@@ -437,6 +618,7 @@ int main(int argc, char **argv)
         test_local_invariants_and_race(pCreateSec, pMapView, pUnmapView, hNtdllSec);
         CloseHandle(hNtdllSec);
     }
+    test_subpage_align_cow(pCreateSec, pMapView, pUnmapView);
 
     if (g_fails) {
         fprintf(stderr, "TEST_H10K11_SIB_MAP_1440 FAILED (%d failures)\n", g_fails);
