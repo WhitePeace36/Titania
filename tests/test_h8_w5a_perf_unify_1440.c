@@ -147,6 +147,15 @@ static void WINAPI test_apc_cb(ULONG_PTR param)
     InterlockedExchangeAdd(&g_apc_hits, (LONG)param);
 }
 
+#ifdef __i386__
+/* On Win11 WOW64 i386, RtlCaptureContext walks EBP one frame up to its caller's caller. */
+static __attribute__((noinline, optimize("no-omit-frame-pointer")))
+void capture_ctx_i386(CONTEXT *c)
+{
+    RtlCaptureContext(c);
+}
+#endif
+
 static void test_cached_hotpaths(void)
 {
     /* 1. VarBstrCmp: exercise both first call and cached CompareStringW fast path */
@@ -193,7 +202,11 @@ static void test_cached_hotpaths(void)
             CHECK(QueueUserAPC(test_apc_cb, GetCurrentThread(), (ULONG_PTR)(round + 1)) != 0, "QueueUserAPC");
             CONTEXT ctx;
             memset(&ctx, 0, sizeof ctx);
+#ifdef __i386__
+            capture_ctx_i386(&ctx);
+#else
             RtlCaptureContext(&ctx);
+#endif
             if (!resumed) {
                 resumed = 1;
                 pNtContinue(&ctx, TRUE);
