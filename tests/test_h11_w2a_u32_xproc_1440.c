@@ -516,6 +516,177 @@ static void test_h11u8_popup_race(void)
     }
 }
 
+/* ================================================================== R1: stale guest-calling UnwindUndo + SENT_WINEVENT */
+struct my_reobject {
+    DWORD cbStruct;
+    LONG cp;
+    GUID clsid;
+    void *poleobj;
+    void *pstg;
+    void *polesite;
+    SIZE sizel;
+    DWORD dvaspect;
+    DWORD dwFlags;
+    DWORD dwUser;
+};
+
+static void *g_raw_jb[5];
+static jmp_buf g_r1_jb;
+static volatile int g_cb_release_arm;
+static volatile int g_cb_release_hits;
+static volatile LONG g_r1_probe_go;
+static volatile LONG g_r1_susp_done;
+static volatile LONG g_r1_susp_in_cb;
+static HANDLE g_r1_main_handle;
+
+static DWORD WINAPI r1_suspend_probe(LPVOID arg)
+{
+    HANDLE hTarget = (HANDLE)arg;
+    while (!InterlockedCompareExchange(&g_r1_probe_go, 0, 0)) Sleep(1);
+    if (SuspendThread(hTarget) != (DWORD)-1) {
+        ResumeThread(hTarget);
+        InterlockedExchange(&g_r1_susp_done, 1);
+    }
+    return 0;
+}
+
+static HRESULT WINAPI cb_qi(void *self, const GUID *iid, void **out) { (void)self; (void)iid; if (out) *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI cb_addref(void *self) { (void)self; return 2; }
+static ULONG WINAPI cb_release(void *self)
+{
+    (void)self;
+    if (g_cb_release_arm) {
+        g_cb_release_arm = 0;
+        g_cb_release_hits++;
+        /* Check tt_nosuspend == 0 WHILE inside the stale UnwindUndo callback (zero syscalls in spin):
+         * if process_sent drained cb_undo under tt::NoSuspend (tt_nosuspend == 1), SuspendThread blocks! */
+        InterlockedExchange(&g_r1_probe_go, 1);
+        ULONGLONG t0 = GetTickCount64();
+        while (!InterlockedCompareExchange(&g_r1_susp_done, 0, 0) && GetTickCount64() - t0 < 300) {
+            /* Pure user-space spin (no Sleep/CreateThread/tt_ns_blocked). */
+        }
+        g_r1_susp_in_cb = InterlockedCompareExchange(&g_r1_susp_done, 0, 0);
+        /* Also unwind out of the stale UnwindUndo: SENT_WINEVENT must still be queued (not yet popped). */
+        longjmp(g_r1_jb, 1);
+    }
+    return 1;
+}
+static HRESULT WINAPI cb_dummy(void *self) { (void)self; return E_NOTIMPL; }
+static HRESULT WINAPI cb_qio(void *self, const GUID *clsid, void *stg, LONG cp)
+{
+    (void)self; (void)clsid; (void)stg; (void)cp;
+    /* Raw jump (no RtlUnwind) leaves richedit's cb_undo (which calls cb_release) stale on tt_undos. */
+    g_cb_release_arm = 1;
+    __builtin_longjmp(g_raw_jb, 1);
+}
+
+static void *g_cb_vtbl[7] = {
+    (void *)cb_qi, (void *)cb_addref, (void *)cb_release,
+    (void *)cb_dummy, (void *)cb_dummy, (void *)cb_dummy,
+    (void *)cb_qio
+};
+struct mock_re_cb { void **vtbl; };
+
+typedef HRESULT (WINAPI *pInsertObject_t)(void *, struct my_reobject *);
+typedef ULONG (WINAPI *pRelease_t)(void *);
+
+static __attribute__((noinline)) void call_insert_deep(void *pOle, struct my_reobject *reo)
+{
+    volatile char pad[4096];
+    pad[0] = 1;
+    void **vtbl = *(void ***)pOle;
+    ((pInsertObject_t)vtbl[7])(pOle, reo);
+    pad[sizeof(pad) - 1] = 2;
+}
+
+static void test_r1_stale_undo_sent_winevent(HWND hMain)
+{
+    HMODULE hRe = LoadLibraryA("msftedit.dll");
+    CHECK(hRe != NULL, "R1: LoadLibraryA(msftedit.dll) failed");
+    if (!hRe) return;
+
+    HWND hEdit = CreateWindowExW(0, L"RICHEDIT50W", L"", WS_CHILD, 0, 0, 100, 40,
+                                 hMain, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(hEdit != NULL, "R1: CreateWindowExW(RICHEDIT50W) failed");
+    if (!hEdit) return;
+
+    void *pOle = NULL;
+    SendMessageW(hEdit, WM_USER + 60 /* EM_GETOLEINTERFACE */, 0, (LPARAM)&pOle);
+    CHECK(pOle != NULL, "R1: EM_GETOLEINTERFACE failed");
+    if (!pOle) { DestroyWindow(hEdit); return; }
+
+    struct mock_re_cb cb = { g_cb_vtbl };
+    SendMessageW(hEdit, WM_USER + 70 /* EM_SETOLECALLBACK */, 0, (LPARAM)&cb);
+
+    g_cb_release_arm = 0;
+    g_cb_release_hits = 0;
+    g_r1_probe_go = 0;
+    g_r1_susp_done = 0;
+    g_r1_susp_in_cb = 0;
+    g_r1_main_handle = NULL;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                    GetCurrentProcess(), &g_r1_main_handle,
+                    THREAD_SUSPEND_RESUME, FALSE, 0);
+    HANDLE hp = g_r1_main_handle ? CreateThread(NULL, 0, r1_suspend_probe, g_r1_main_handle, 0, NULL) : NULL;
+
+    g_wev_hits = 0;
+    g_wev_mode = 0;
+    HWINEVENTHOOK ho = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE,
+                                       NULL, wev_proc, GetCurrentProcessId(), GetCurrentThreadId(),
+                                       WINEVENT_OUTOFCONTEXT);
+    NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, hMain, OBJID_WINDOW, CHILDID_SELF);
+
+    /* Capture g_r1_jb BEFORE __builtin_longjmp so on i386 setjmp records the valid outer %fs:0 chain
+     * rather than the stale cb_undo record that tt_undo_left() will unlink before cb_release runs! */
+    volatile int jumped = 0;
+    volatile int unwound = 0;
+    if (setjmp(g_r1_jb) == 0) {
+        /* Leave richedit's cb_undo stale on tt_undos at a deeper stack frame via __builtin_longjmp. */
+        struct my_reobject reo;
+        memset(&reo, 0, sizeof reo);
+        reo.cbStruct = sizeof reo;
+        reo.cp = -1;
+        if (__builtin_setjmp(g_raw_jb) == 0) {
+            call_insert_deep(pOle, &reo);
+        } else {
+            jumped = 1;
+        }
+        /* Pump PeekMessageW -> process_sent immediately after __builtin_longjmp.
+         * Without tt_undo_left() before tt::NoSuspend taken, process_sent constructs on_unref under
+         * tt_nosuspend == 1 and drains cb_undo -> cb_release with tt_nosuspend == 1 and drops/leaks
+         * the already-popped SENT_WINEVENT! */
+        MSG msg;
+        PeekMessageW(&msg, NULL, 0, 0, PM_NOREMOVE);
+    } else {
+        unwound = 1;
+    }
+    CHECK(jumped == 1, "R1: __builtin_longjmp from QueryInsertObject did not fire");
+    CHECK(unwound == 1 && g_cb_release_hits == 1,
+          "R1: stale cb_undo did not drain & unwind via process_sent (unwound=%d hits=%d)",
+          unwound, g_cb_release_hits);
+    CHECK(g_r1_susp_in_cb == 1,
+          "R1: SuspendThread blocked inside stale cb_undo (drained under tt::NoSuspend!)");
+
+    InterlockedExchange(&g_r1_probe_go, 1);
+    if (hp) {
+        if (WaitForSingleObject(hp, 500) != WAIT_OBJECT_0) TerminateThread(hp, 1);
+        CloseHandle(hp);
+    }
+    if (g_r1_main_handle) { CloseHandle(g_r1_main_handle); g_r1_main_handle = NULL; }
+
+    /* The SENT_WINEVENT must still be delivered (since tt_undo_left ran before popping q->sent!). */
+    MSG msg2;
+    PeekMessageW(&msg2, NULL, 0, 0, PM_NOREMOVE);
+    UnhookWinEvent(ho);
+    CHECK(g_wev_hits == 1, "R1: SENT_WINEVENT lost or undelivered after stale undo unwind (wev=%d)", g_wev_hits);
+
+    g_cb_release_arm = 0;
+    SendMessageW(hEdit, WM_USER + 70 /* EM_SETOLECALLBACK */, 0, 0);
+    void **vtbl = *(void ***)pOle;
+    ((pRelease_t)vtbl[2])(pOle);
+    DestroyWindow(hEdit);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 4 && !strcmp(argv[1], "--child"))
@@ -552,6 +723,7 @@ int main(int argc, char **argv)
     if (hParent) {
         test_h11u13_endtask_wake(hParent);
         test_h11u9_winevent_unwind(hParent);
+        test_r1_stale_undo_sent_winevent(hParent);
     }
     if (hChild && hParent) {
         test_h11u2_xwatch_eintr(hChild);

@@ -956,6 +956,7 @@ void tt_user32::process_sent(struct tt_msgq *q)
     if (!__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) return;   /* fast path: PeekMessage polls this */
     tt::KernelCallback kernel;
     while (__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) {
+        tt_undo_left();   /* drain stale guest-calling UnwindUndo entries before entering tt::NoSuspend */
         tt::NoSuspend taken;   /* until the message is in a frame: terminated in between, the thread would leave the sender waiting */
         msgq_lock(q);
         tt_sent *s = q->sent;
