@@ -1932,6 +1932,8 @@ static WINAPI NTSTATUS tt_RtlUnlockCurrentThread(void) { return (NTSTATUS)0xC000
 static bool in_a_module(void *addr)
 {
     API(file_header, "ntdll", RtlPcToFileHeader, void *(WINAPI *RtlPcToFileHeader_t)(void *, void **));
+    static void *s_hk;
+    if (void *h = tt_ntdll_hooked(&s_hk, "RtlPcToFileHeader")) file_header = (RtlPcToFileHeader_t)h;   /* a program's hook on it */
     void *base;
     return file_header(addr, &base) != nullptr;
 }

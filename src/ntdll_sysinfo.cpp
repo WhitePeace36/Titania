@@ -28,6 +28,7 @@
 #include "builtin_image.h"
 #include "proclist.h"
 #include "fingerprint.h"
+#include "nt_hook_call.h"
 #include "util/endian.h"
 #include "util/guid.h"
 #include "util/pe_view.h"
@@ -962,6 +963,11 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
 /* the native view of the system; a 32-bit process here runs on a 64-bit CPU */
 static WINAPI NTSTATUS tt_RtlGetNativeSystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
 {
+#if TT_64
+    /* the native ntdll's is NtQuerySystemInformation: a program's hook on that runs (WoW64's goes to NtWow64*) */
+    static void *s_hk;
+    if (void *hk = tt_ntdll_hooked(&s_hk, "NtQuerySystemInformation")) return tt_hooked_nt(hk, cls, buf, len, ret);
+#endif
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;

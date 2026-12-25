@@ -349,8 +349,19 @@ void copy_exception(void *obj, void **dest, UINT catch_flags, const cxx_type_inf
 
 typedef void (WINAPI *unwind_ex_t)(void *, void *, EXCEPTION_RECORD *, void *, CONTEXT *, void *);
 typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
-unwind_ex_t unwind_ex() { static unwind_ex_t f; if (!f) f = api<unwind_ex_t>("kernel32", "RtlUnwindEx"); return f; }
-lookup_t lookup_fn() { static lookup_t f; if (!f) f = api<lookup_t>("kernel32", "RtlLookupFunctionEntry"); return f; }
+/* a program's inline hook on ntdll's export runs, as kernel32's stubs jump there (zero cost while ntdll is unpatched) */
+unwind_ex_t unwind_ex()
+{
+    static void *s_hk;
+    if (void *h = tt_ntdll_hooked(&s_hk, "RtlUnwindEx")) return (unwind_ex_t)h;
+    static unwind_ex_t f; if (!f) f = api<unwind_ex_t>("kernel32", "RtlUnwindEx"); return f;
+}
+lookup_t lookup_fn()
+{
+    static void *s_hk;
+    if (void *h = tt_ntdll_hooked(&s_hk, "RtlLookupFunctionEntry")) return (lookup_t)h;
+    static lookup_t f; if (!f) f = api<lookup_t>("kernel32", "RtlLookupFunctionEntry"); return f;
+}
 
 /* the catch block callback of a consolidated unwind: runs the funclet, finishes the exception */
 enum { CB_FH3 = 0x46483343, CB_FH4 = 0x46483443 };   /* parameter [10]: which handler built the record */

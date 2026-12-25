@@ -12,6 +12,7 @@
 #include "util/pe_view.h"
 #include "util/sd_probe.h"
 #include "fingerprint.h"
+#include "nt_hook_call.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1497,7 +1498,9 @@ static WINAPI BOOL tt_IsProcessCritical(HANDLE hProcess, BOOL *Critical)
     auto fn = (qip_t)tt_cached_builtin(&slot, "ntdll", "NtQueryInformationProcess");
     if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     ULONG break_on_term = 0;
-    NTSTATUS st = fn(hProcess, 29u /* ProcessBreakOnTermination */, &break_on_term, sizeof break_on_term, nullptr);
+    NTSTATUS st = 0;
+    if (!tt_ntdll_hooked_qip(hProcess, 29 /* ProcessBreakOnTermination */, &break_on_term, sizeof break_on_term, nullptr, &st))
+        st = fn(hProcess, 29u, &break_on_term, sizeof break_on_term, nullptr);
     if (st != 0) {
         tt_set_last_nt_error(st);
         return FALSE;
@@ -1608,7 +1611,9 @@ static WINAPI DWORD tt_Wow64SuspendThread(HANDLE hThread)
     auto fn = (fn_t)tt_cached_builtin(&slot, "ntdll", "RtlWow64SuspendThread");
     if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return (DWORD)-1; }
     ULONG prev = 0;
-    NTSTATUS st = fn(hThread, &prev);
+    static void *s_hk;
+    void *hk = tt_ntdll_hooked(&s_hk, "RtlWow64SuspendThread");   /* a program's hook on it */
+    NTSTATUS st = hk ? tt_hooked_nt(hk, hThread, &prev) : fn(hThread, &prev);
     if (st != 0) {
         tt_set_last_nt_error(st);
         return (DWORD)-1;
@@ -1648,7 +1653,9 @@ static WINAPI void tt_TerminateProcessOnMemoryExhaustion(SIZE_T FailedAllocation
     typedef NTSTATUS (WINAPI *tp_t)(HANDLE, NTSTATUS);
     static void *slot = nullptr;
     auto fn = (tp_t)tt_cached_builtin(&slot, "ntdll", "NtTerminateProcess");
-    if (fn) fn((HANDLE)(LONG_PTR)-1, (NTSTATUS)ST_COMMITMENT_LIMIT_KB1);
+    static void *s_hk;
+    if (void *hk = tt_ntdll_hooked(&s_hk, "NtTerminateProcess")) tt_hooked_nt(hk, (HANDLE)(LONG_PTR)-1, (NTSTATUS)ST_COMMITMENT_LIMIT_KB1);
+    else if (fn) fn((HANDLE)(LONG_PTR)-1, (NTSTATUS)ST_COMMITMENT_LIMIT_KB1);
     _exit((int)(ST_COMMITMENT_LIMIT_KB1 & 0xFFu));
 }
 

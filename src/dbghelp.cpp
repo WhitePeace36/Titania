@@ -94,6 +94,8 @@ namespace {
 constexpr DWORD ERROR_INVALID_ADDRESS_ = 487, ERROR_MOD_NOT_FOUND_ = 126, ERROR_INVALID_HANDLE_ = 6, ERROR_INVALID_PARAMETER_ = 87,
     ERROR_NOT_SUPPORTED_ = 50, ERROR_INSUFFICIENT_BUFFER_ = 122, ERROR_FILE_NOT_FOUND_ = 2, ERROR_NOT_FOUND_ = 1168;
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+/* kernel32's ntdll pass-through n: a program's inline hook on ntdll's export runs (zero cost while ntdll is unpatched) */
+template <class F> static F nt_api(void **slot, const char *n) { void *h = tt_ntdll_hooked(slot, n); return h ? (F)h : api<F>("kernel32", n); }
 
 struct sym { DWORD64 addr; std::string name; DWORD size = 0; DWORD flags = 0x200 /* SYMFLAG_EXPORT */; DWORD tag = 10 /* SymTagPublicSymbol */; };
 struct pdb_type {
@@ -1105,7 +1107,8 @@ static bool remote_lookup_rf(HANDLE process, read_mem_t rd, DWORD64 base, DWORD6
 static void *lookup_func_table_entry(DWORD64 addr)
 {
     DWORD64 base = 0;
-    return api<void *(WINAPI *)(DWORD64, DWORD64 *, void *)>("kernel32", "RtlLookupFunctionEntry")(addr, &base, nullptr);
+    static void *s_hk;
+    return nt_api<void *(WINAPI *)(DWORD64, DWORD64 *, void *)>(&s_hk, "RtlLookupFunctionEntry")(addr, &base, nullptr);
 }
 #endif
 static void *sym_func_table_access_impl(HANDLE process, DWORD64 addr, read_mem_t rd, gmb_t gmb)
@@ -1127,15 +1130,13 @@ static void *sym_func_table_access_impl(HANDLE process, DWORD64 addr, read_mem_t
         memcpy(func_entry_buf, &rf, sizeof func_entry_buf);
         return func_entry_buf;
     }
-    void *raw = nullptr;
     {
         tt::ScopedLock l(sym_lock);
-        sym_process *p = find_proc(process);
-        if (!p) return nullptr;
-        raw = lookup_func_table_entry(addr);
-        if (!raw) return nullptr;
-        memcpy(func_entry_buf, raw, sizeof func_entry_buf);
+        if (!find_proc(process)) return nullptr;
     }
+    void *raw = lookup_func_table_entry(addr);   /* no lock held: a program's hook on it may run */
+    if (!raw) return nullptr;
+    memcpy(func_entry_buf, raw, sizeof func_entry_buf);
     return func_entry_buf;
 #else
     (void)rd; (void)gmb; (void)addr; (void)func_entry_buf;
@@ -5726,11 +5727,12 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
             typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
             typedef void *(WINAPI *unwind_t)(DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
             DWORD64 base = 0, frame = 0; void *data = nullptr;
-            RUNTIME_FUNCTION *fe = api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(pc, &base, nullptr);
+            static void *s_lk, *s_vu;
+            RUNTIME_FUNCTION *fe = nt_api<lookup_t>(&s_lk, "RtlLookupFunctionEntry")(pc, &base, nullptr);
             DWORD64 probe = 0;
             if (fe && read_mem(process, rd, c.Rsp, &probe, 8)) {
                 CONTEXT tmp = c;
-                api<unwind_t>("kernel32", "RtlVirtualUnwind")(0, base, pc, fe, &tmp, &data, &frame, nullptr);
+                nt_api<unwind_t>(&s_vu, "RtlVirtualUnwind")(0, base, pc, fe, &tmp, &data, &frame, nullptr);
                 c = tmp;
             } else {
                 DWORD64 ret = 0;

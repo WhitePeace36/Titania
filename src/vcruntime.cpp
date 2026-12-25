@@ -387,6 +387,8 @@ static bool ti_slist_aligned(void *list)
 static void *(WINAPI *ti_slist_push_fn())(void *, void *)
 {
     typedef void *(WINAPI *fn_t)(void *, void *);
+    static void *s_hk;
+    if (void *h = tt_ntdll_hooked(&s_hk, "RtlInterlockedPushEntrySList")) return (fn_t)h;   /* a program's hook on it */
     static fn_t cached;
     fn_t f = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (!f) {
@@ -398,6 +400,8 @@ static void *(WINAPI *ti_slist_push_fn())(void *, void *)
 static void *(WINAPI *ti_slist_flush_fn())(void *)
 {
     typedef void *(WINAPI *fn_t)(void *);
+    static void *s_hk;
+    if (void *h = tt_ntdll_hooked(&s_hk, "RtlInterlockedFlushSList")) return (fn_t)h;
     static fn_t cached;
     fn_t f = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (!f) {
@@ -1517,10 +1521,14 @@ static CDECL void tt___telemetry_main_invoke_trigger(void *mod) { (void)mod; }
 static CDECL void tt___telemetry_main_return_trigger(void *mod) { (void)mod; }
 
 /* ---- loader wrappers vcruntime uses for itself ---- */
-static CDECL DWORD tt___vcrt_GetModuleFileNameW(HMODULE m, WCHAR *b, DWORD n) { return TT_BUILTIN_FN("kernel32", GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(m, b, n); }
-static CDECL HMODULE tt___vcrt_GetModuleHandleW(const WCHAR *n) { return TT_BUILTIN_FN("kernel32", GetModuleHandleW, HMODULE, const WCHAR *)(n); }
-static CDECL HMODULE tt___vcrt_LoadLibraryExW(const WCHAR *n, HANDLE f, DWORD fl) { return TT_BUILTIN_FN("kernel32", LoadLibraryExW, HMODULE, const WCHAR *, HANDLE, DWORD)(n, f, fl); }
-static CDECL BOOL tt___vcrt_InitializeCriticalSectionEx(void *cs, DWORD spin, DWORD fl) { return TT_BUILTIN_FN("kernel32", InitializeCriticalSectionEx, BOOL, void *, DWORD, DWORD)(cs, spin, fl); }
+/* kernel32's exports as vcruntime140's imports reach them: a program's inline hooks there (and on kernelbase) run */
+extern WINAPI void *tt_builtin_export_hookable(void **slot, const char *dll, const char *name);   /* loader.cpp */
+#define VCRT_K32(name, ret, ...) ((ret (WINAPI *)(__VA_ARGS__))[] { static void *s_; return tt_builtin_export_hookable(&s_, "kernel32", #name); }())
+static CDECL DWORD tt___vcrt_GetModuleFileNameW(HMODULE m, WCHAR *b, DWORD n) { return VCRT_K32(GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD)(m, b, n); }
+static CDECL HMODULE tt___vcrt_GetModuleHandleW(const WCHAR *n) { return VCRT_K32(GetModuleHandleW, HMODULE, const WCHAR *)(n); }
+static CDECL HMODULE tt___vcrt_LoadLibraryExW(const WCHAR *n, HANDLE f, DWORD fl) { return VCRT_K32(LoadLibraryExW, HMODULE, const WCHAR *, HANDLE, DWORD)(n, f, fl); }
+static CDECL BOOL tt___vcrt_InitializeCriticalSectionEx(void *cs, DWORD spin, DWORD fl) { return VCRT_K32(InitializeCriticalSectionEx, BOOL, void *, DWORD, DWORD)(cs, spin, fl); }
+#undef VCRT_K32
 
 /* type_info's vftable (data export "??_7type_info@@6B@"): the RTTI descriptors of every MSVC program point at
  * it. One virtual function, the scalar deleting destructor, which frees the cached undecorated name. */

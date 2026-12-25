@@ -62,6 +62,8 @@ static CDECL __attribute__((no_stack_protector)) int tt__set_errno(int e)
 }
 static __thread ULONG crt_doserrno;
 extern "C" ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
+/* kernel32's export as msvcrt's imports reach it: a program's inline hooks there (and on kernelbase) run */
+extern WINAPI void *tt_builtin_export_hookable(void **slot, const char *dll, const char *name);   /* loader.cpp */
 static CDECL ULONG *tt___doserrno(void) { return &crt_doserrno; }
 template <crt_dll D> static CDECL int tt__get_doserrno(ULONG *e)
 {
@@ -327,7 +329,8 @@ static void build_pgmptr(void)
     typedef DWORD (WINAPI *gmfn_t)(HMODULE, WCHAR *, DWORD);
     WCHAR *w = (WCHAR *)calloc(32768, sizeof(WCHAR));
     if (!w) return;
-    DWORD n = ((gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(NULL, w, 32768);
+    static void *s_gmfn;
+    DWORD n = ((gmfn_t)tt_builtin_export_hookable(&s_gmfn, "kernel32", "GetModuleFileNameW"))(NULL, w, 32768);
     w[n < 32768 ? n : 32767] = 0;
     char *a = tt_w2acp(w, -1);   /* _pgmptr: the ANSI code page */
     WCHAR *expected = NULL;
@@ -974,11 +977,11 @@ static CDECL __attribute__((no_stack_protector)) void *tt__calloc_crt(size_t n, 
     if (__builtin_expect(__builtin_mul_overflow(n, s, &b), 0)) return alloc_enomem_ms();
     return tt_heap_alloc_ms(b ? b : 1, true);
 }
-static CDECL void *tt__encoded_null(void) { return ((void *(WINAPI *)(void *))tt_builtin_lookup("kernel32", "EncodePointer"))(nullptr); }
+static CDECL void *tt__encoded_null(void) { static void *s; return ((void *(WINAPI *)(void *))tt_builtin_export_hookable(&s, "kernel32", "EncodePointer"))(nullptr); }
 static CDECL void tt___clean_type_info_names_internal(void *list) { (void)list; }
 static CDECL void tt_type_info_dtor_internal(void *self) { (void)self; }   /* thiscall on i386: 'this' arrives in ecx, no stack arguments */
 static CDECL int tt___CppXcptFilter(DWORD code, void *ptrs) { (void)ptrs; return code == 0xE06D7363 ? 1 /* EXECUTE_HANDLER */ : 0 /* CONTINUE_SEARCH */; }
-static CDECL LONG tt___crtUnhandledException(void *ptrs) { return ((LONG (WINAPI *)(void *))tt_builtin_lookup("kernel32", "UnhandledExceptionFilter"))(ptrs); }
+static CDECL LONG tt___crtUnhandledException(void *ptrs) { static void *s; return ((LONG (WINAPI *)(void *))tt_builtin_export_hookable(&s, "kernel32", "UnhandledExceptionFilter"))(ptrs); }
 static CDECL void tt___crtTerminateProcess(UINT code)
 {
     if (tt_debug) tt_trace_exit("__crtTerminateProcess", __builtin_return_address(0), NULL, (unsigned)code);
@@ -999,7 +1002,7 @@ template <class F> static inline __attribute__((always_inline)) F k32f_cached(vo
     if (__builtin_expect(!p, 0)) p = (void *)TT_COLD_CALL(k32f_resolve_cold, slot, n);
     return (F)p;
 }
-static CDECL void *tt___crtSetUnhandledExceptionFilter(void *f) { return k32f<void *(WINAPI *)(void *)>("SetUnhandledExceptionFilter")(f); }
+static CDECL void *tt___crtSetUnhandledExceptionFilter(void *f) { static void *s; return ((void *(WINAPI *)(void *))tt_builtin_export_hookable(&s, "kernel32", "SetUnhandledExceptionFilter"))(f); }
 /* the nCmdShow the program was started with: STARTUPINFO's wShowWindow when STARTF_USESHOWWINDOW, else SW_SHOWDEFAULT */
 static CDECL WORD tt___crtGetShowWindowMode(void)
 {

@@ -12217,3 +12217,15 @@ src/file_map.cpp        ^test_mem_isolation_1440\b
 src/loader_api.cpp      ^test_mem_isolation_1440\b
 src/share.cpp           ^test_mem_isolation_1440\b
 tests/test_mem_isolation_1440.c ^test_mem_isolation_1440\b
+# test_hook_bypass_1440: kernel32 -> kernelbase / ntdll slot chaining, host callers of hooked ntdll exports
+src/loader.cpp                       ^test_hook_bypass_1440\b
+src/ntdll_proc_rtl.cpp               ^test_hook_bypass_1440\b
+src/kernelbase_p3_ext.cpp            ^test_hook_bypass_1440\b
+src/dbghelp.cpp                      ^test_hook_bypass_1440\b
+src/cxx_eh64.cpp                     ^test_hook_bypass_1440\b
+src/vcruntime.cpp                    ^test_hook_bypass_1440\b
+src/msvcrt.cpp                       ^test_hook_bypass_1440\b
+src/kernelbase_win10_sec.cpp         ^test_hook_bypass_1440\b
+src/ntdll_syscalls_ext.cpp           ^test_hook_bypass_1440\b
+src/ntdll_sysinfo.cpp                ^test_hook_bypass_1440\b
+tests/test_hook_bypass_1440.c        ^test_hook_bypass_1440\b

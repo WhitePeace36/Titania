@@ -3179,6 +3179,9 @@ static WINAPI NTSTATUS tt_RtlWow64GetThreadContext(HANDLE thread_h, void *ctx)
     NTSTATUS st = 0;
     if (!ctx || !probe_wr(ctx, 716 /* sizeof(WOW64_CONTEXT) */, &st)) return ctx ? st : ST_ACCESS_VIOLATION;
     typedef NTSTATUS (WINAPI *qit_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    static void *s_hk;
+    if (void *hk = tt_ntdll_hooked(&s_hk, "NtQueryInformationThread"))   /* a program's hook on it */
+        return tt_hooked_nt(hk, thread_h, (ULONG)29, ctx, (ULONG)716, (ULONG *)nullptr);
     auto fn = (qit_t)tt_builtin_lookup("ntdll", "NtQueryInformationThread");
     if (!fn) return ST_NOT_IMPLEMENTED;
     return fn(thread_h, 29 /* ThreadWow64Context */, ctx, 716, nullptr);
@@ -3189,6 +3192,9 @@ static WINAPI NTSTATUS tt_RtlWow64SetThreadContext(HANDLE thread_h, const void *
     NTSTATUS st = 0;
     if (!ctx || !probe_rd(ctx, 716, &st)) return ctx ? st : ST_ACCESS_VIOLATION;
     typedef NTSTATUS (WINAPI *sit_t)(HANDLE, ULONG, const void *, ULONG);
+    static void *s_hk;
+    if (void *hk = tt_ntdll_hooked(&s_hk, "NtSetInformationThread"))
+        return tt_hooked_nt(hk, thread_h, (ULONG)29, ctx, (ULONG)716);
     auto fn = (sit_t)tt_builtin_lookup("ntdll", "NtSetInformationThread");
     if (!fn) return ST_NOT_IMPLEMENTED;
     return fn(thread_h, 29 /* ThreadWow64Context */, ctx, 716);
@@ -3323,7 +3329,10 @@ static NTSTATUS read_mem64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64
         typedef NTSTATUS (WINAPI *rvm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
         if (n == 0x100000000ull) return ST_ACCESS_VIOLATION;   /* no 32-bit buffer holds it */
         SIZE_T d = 0;
-        NTSTATUS st = ((rvm_t)tt_builtin_lookup("ntdll", "NtReadVirtualMemory"))(h, (const void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        static void *s_hk;
+        void *hk = tt_ntdll_hooked(&s_hk, "NtReadVirtualMemory");   /* a program's hook on it */
+        NTSTATUS st = hk ? tt_hooked_nt(hk, h, (const void *)(uintptr_t)addr, buf, (SIZE_T)n, &d)
+                         : ((rvm_t)tt_builtin_lookup("ntdll", "NtReadVirtualMemory"))(h, (const void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
         *got = d;
         return st;
     }
@@ -3365,7 +3374,10 @@ static NTSTATUS write_mem64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, 
         typedef NTSTATUS (WINAPI *wvm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
         if (n == 0x100000000ull) return ST_ACCESS_VIOLATION;
         SIZE_T d = 0;
-        NTSTATUS st = ((wvm_t)tt_builtin_lookup("ntdll", "NtWriteVirtualMemory"))(h, (void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        static void *s_hk;
+        void *hk = tt_ntdll_hooked(&s_hk, "NtWriteVirtualMemory");
+        NTSTATUS st = hk ? tt_hooked_nt(hk, h, (void *)(uintptr_t)addr, buf, (SIZE_T)n, &d)
+                         : ((wvm_t)tt_builtin_lookup("ntdll", "NtWriteVirtualMemory"))(h, (void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
         *written = d;
         return st;
     }
@@ -3405,6 +3417,8 @@ static WINAPI NTSTATUS tt_NtWow64WriteVirtualMemory64(HANDLE h, ULONG64 addr, co
 static WINAPI NTSTATUS tt_NtWow64GetNativeSystemInformation(ULONG cls, void *buf, ULONG len, ULONG *ret)
 {
     typedef NTSTATUS (WINAPI *gnsi_t)(ULONG, void *, ULONG, ULONG *);
+    static void *s_hk;
+    if (void *hk = tt_ntdll_hooked(&s_hk, "RtlGetNativeSystemInformation")) return tt_hooked_nt(hk, cls, buf, len, ret);
     return ((gnsi_t)tt_builtin_lookup("ntdll", "RtlGetNativeSystemInformation"))(cls, buf, len, ret);
 }
 #endif
@@ -3412,6 +3426,8 @@ static WINAPI NTSTATUS tt_NtWow64GetNativeSystemInformation(ULONG cls, void *buf
 static WINAPI NTSTATUS tt_RtlWow64SuspendThread(HANDLE thread_h, ULONG *prev_count)
 {
     typedef NTSTATUS (WINAPI *susp_t)(HANDLE, ULONG *);
+    static void *s_hk;
+    if (void *hk = tt_ntdll_hooked(&s_hk, "NtSuspendThread")) return tt_hooked_nt(hk, thread_h, prev_count);   /* a program's hook on it */
     auto fn = (susp_t)tt_builtin_lookup("ntdll", "NtSuspendThread");
     return fn ? fn(thread_h, prev_count) : ST_NOT_IMPLEMENTED;
 }

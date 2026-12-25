@@ -21,6 +21,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/win_id.h"
+#include "nt_hook_call.h"
 #include "codepage.h"
 #include "fingerprint.h"
 #include "module_lookup.h"
@@ -315,7 +316,10 @@ static WINAPI BOOL tt_VirtualProtectFromApp(void *addr, SIZE_T size, ULONG new_p
     if (!pNtPV) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
     void *base = addr;
     SIZE_T sz = size;
-    NTSTATUS st = pNtPV((HANDLE)(LONG_PTR)-1, &base, &sz, new_prot, old_prot);
+    static void *s_hk;
+    void *hk = tt_ntdll_hooked(&s_hk, "NtProtectVirtualMemory");   /* a program's hook on it */
+    NTSTATUS st = hk ? tt_hooked_nt(hk, (HANDLE)(LONG_PTR)-1, &base, &sz, new_prot, old_prot)
+                     : pNtPV((HANDLE)(LONG_PTR)-1, &base, &sz, new_prot, old_prot);
     if (st < 0) {
         tt_set_last_nt_error(st);
         return FALSE;
@@ -341,7 +345,9 @@ static WINAPI BOOL tt_UnmapViewOfFile2(HANDLE process, void *base, ULONG flags)
     DWORD perr = 0;
     if (!check_process_handle(process, 0x0008u /* PROCESS_VM_OPERATION */, true, &perr)) {
         if (perr == ERROR_NOT_SUPPORTED && !(flags & ~0x1u)) {   /* another process; its placeholders are not done */
-            NTSTATUS st = TT_BUILTIN_FN("ntdll", NtUnmapViewOfSection, NTSTATUS, HANDLE, void *)(process, base);
+            static void *s_hk;
+            void *hk = tt_ntdll_hooked(&s_hk, "NtUnmapViewOfSection");
+            NTSTATUS st = hk ? tt_hooked_nt(hk, process, base) : TT_BUILTIN_FN("ntdll", NtUnmapViewOfSection, NTSTATUS, HANDLE, void *)(process, base);
             if (st) tt_set_last_nt_error(st);
             return !st;
         }
