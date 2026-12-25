@@ -11,6 +11,8 @@
 #include "oaidl.h"
 #include "com_moniker.h"
 #include "util/guest_probe.h"
+#include "util/com_box.h"
+#include "util/unwind_undo.h"
 #include <memory>
 #include <new>
 #include <pthread.h>
@@ -497,11 +499,12 @@ static const VARIANT *disp_arg(DISPPARAMS *p, UINT idx)
 {
     if (!p || !p->rgvarg || idx >= p->cArgs) return nullptr;
     const VARIANT *v = &p->rgvarg[p->cArgs - 1 - idx];
-    for (int d = 0; d < 8 && v->vt == (VT_VARIANT | VT_BYREF); d++) {
-        if (!v->pvarVal) return nullptr;
+    for (int d = 0;; d++) {   /* every level of the program's by-ref chain is probed before it is read */
+        if (!tt_mem_readable(v, sizeof(VARIANT))) return nullptr;
+        if (v->vt != (VT_VARIANT | VT_BYREF)) break;
+        if (d == 8) return nullptr;
         v = v->pvarVal;
     }
-    if (v->vt == (VT_VARIANT | VT_BYREF)) return nullptr;
     if ((v->vt & VT_BYREF) && !v->byref) return nullptr;
     if (v->vt == VT_ERROR && (HRESULT)v->scode == DISP_E_PARAMNOTFOUND_) return nullptr;
     if (v->vt == VT_EMPTY) return nullptr;
@@ -1802,16 +1805,21 @@ static void release_disp_guarded(IDispatch *d)
 }
 
 class SWbemSinkBridge final : public tt::Com<SWbemSinkBridge, IWbemObjectSink> {
-    IDispatch *sink_;
-    IDispatch *ctx_;
+    IDispatch *sink_ = nullptr;
+    IDispatch *ctx_ = nullptr;
     IWbemServices *svc_;
+    explicit SWbemSinkBridge(IWbemServices *svc) : svc_(svc) { if (svc_) svc_->AddRef(); }
 public:
-    SWbemSinkBridge(IDispatch *sink, IDispatch *ctx, IWbemServices *svc)
-        : sink_(sink), ctx_(ctx), svc_(svc)
+    /* sink_/ctx_ are set once referenced: an exception out of the program's AddRef releases the bridge with what it holds */
+    static SWbemSinkBridge *make(IDispatch *sink, IDispatch *ctx, IWbemServices *svc)
     {
-        if (sink_ && tt_probe_com_iface(sink_, 3, true)) { tt::AppCall app; sink_->AddRef(); }
-        if (ctx_ && tt_probe_com_iface(ctx_, 3, true)) { tt::AppCall app; ctx_->AddRef(); }
-        if (svc_) svc_->AddRef();
+        auto *br = new (std::nothrow) SWbemSinkBridge(svc);
+        if (!br) return nullptr;
+        tt::UnwindUndo undo(br, [](void *p) { static_cast<SWbemSinkBridge *>(p)->Release(); });
+        if (tt::com_addref_safe(sink)) br->sink_ = sink;
+        if (tt::com_addref_safe(ctx)) br->ctx_ = ctx;
+        undo.end();
+        return br;
     }
     ~SWbemSinkBridge()
     {
@@ -2510,7 +2518,7 @@ public:
     HRESULT WINAPI GetAsync(IDispatch *sink, BSTR path, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
-        auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+        auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
         if (!br) return E_OUTOFMEMORY;
         IWbemContext *ctx = ctx_from_disp(nvs);
         HRESULT hr = svc_->GetObjectAsync(path, flags, ctx, br);
@@ -2528,7 +2536,7 @@ public:
     HRESULT WINAPI DeleteAsync(IDispatch *sink, BSTR path, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
-        auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+        auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
         if (!br) return E_OUTOFMEMORY;
         IWbemContext *ctx = ctx_from_disp(nvs);
         HRESULT hr = svc_->DeleteInstanceAsync(path, flags, ctx, br);
@@ -2552,7 +2560,7 @@ public:
     HRESULT WINAPI InstancesOfAsync(IDispatch *sink, BSTR cls, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
-        auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+        auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
         if (!br) return E_OUTOFMEMORY;
         IWbemContext *ctx = ctx_from_disp(nvs);
         HRESULT hr = svc_->CreateInstanceEnumAsync(cls, flags, ctx, br);
@@ -2576,7 +2584,7 @@ public:
     HRESULT WINAPI SubclassesOfAsync(IDispatch *sink, BSTR sup, LONG flags, IDispatch *nvs, IDispatch *ctx_d) override
     {
         if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
-        auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+        auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
         if (!br) return E_OUTOFMEMORY;
         IWbemContext *ctx = ctx_from_disp(nvs);
         HRESULT hr = svc_->CreateClassEnumAsync(sup, flags, ctx, br);
@@ -2623,7 +2631,7 @@ public:
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                               : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
         if (!q_safe || !wql) { tt_SysFreeString(q_safe); tt_SysFreeString(wql); return E_OUTOFMEMORY; }
-        auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+        auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(wql); tt_SysFreeString(q_safe); return E_OUTOFMEMORY; }
         IWbemContext *ctx = ctx_from_disp(nvs);
         HRESULT hr = svc_->ExecQueryAsync(wql, q_safe, flags, ctx, br);
@@ -2705,7 +2713,7 @@ public:
         BSTR wql = sl.empty() ? tt_SysAllocString((const WCHAR *)u"WQL")
                               : tt_SysAllocStringLen((const WCHAR *)sl.c_str(), (UINT)sl.size());
         if (!q_safe || !wql) { tt_SysFreeString(q_safe); tt_SysFreeString(wql); return E_OUTOFMEMORY; }
-        auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+        auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(wql); tt_SysFreeString(q_safe); return E_OUTOFMEMORY; }
         IWbemContext *ctx = ctx_from_disp(nvs);
         HRESULT hr = svc_->ExecNotificationQueryAsync(wql, q_safe, flags, ctx, br);
@@ -2752,7 +2760,7 @@ public:
         BSTR p_safe = tt_SysAllocStringLen((const WCHAR *)sp.c_str(), (UINT)sp.size());
         BSTR m_safe = tt_SysAllocStringLen((const WCHAR *)sm.c_str(), (UINT)sm.size());
         if (!p_safe || !m_safe) { tt_SysFreeString(p_safe); tt_SysFreeString(m_safe); return E_OUTOFMEMORY; }
-        auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+        auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
         if (!br) { tt_SysFreeString(p_safe); tt_SysFreeString(m_safe); return E_OUTOFMEMORY; }
         IWbemContext *ctx = ctx_from_disp(nvs);
         IWbemClassObject *in_co = nullptr;
@@ -2892,7 +2900,7 @@ HRESULT WINAPI SWbemObject::PutAsync_(IDispatch *sink, LONG flags, IDispatch *nv
 {
     if (!sink || !tt_probe_com_iface(sink, 7, true)) return WBEM_E_INVALID_PARAMETER;
     if (!svc_) return WBEM_E_ACCESS_DENIED;
-    auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+    auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
     if (!br) return E_OUTOFMEMORY;
     IWbemContext *ctx = ctx_from_disp(nvs);
     HRESULT hr = svc_->PutInstanceAsync(obj_, flags, ctx, br);
@@ -2907,7 +2915,7 @@ HRESULT WINAPI SWbemObject::DeleteAsync_(IDispatch *sink, LONG flags, IDispatch 
     if (!svc_) return WBEM_E_ACCESS_DENIED;
     BSTR p = self_path_or_class();
     if (!p) return WBEM_E_FAILED;
-    auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+    auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
     if (!br) { tt_SysFreeString(p); return E_OUTOFMEMORY; }
     IWbemContext *ctx = ctx_from_disp(nvs);
     HRESULT hr = svc_->DeleteInstanceAsync(p, flags, ctx, br);
@@ -2941,7 +2949,7 @@ HRESULT WINAPI SWbemObject::InstancesAsync_(IDispatch *sink, LONG flags, IDispat
     if (!svc_) return WBEM_E_FAILED;
     BSTR cls = self_path_or_class();
     if (!cls) return WBEM_E_FAILED;
-    auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+    auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
     if (!br) { tt_SysFreeString(cls); return E_OUTOFMEMORY; }
     IWbemContext *ctx = ctx_from_disp(nvs);
     HRESULT hr = svc_->CreateInstanceEnumAsync(cls, flags, ctx, br);
@@ -2975,7 +2983,7 @@ HRESULT WINAPI SWbemObject::SubclassesAsync_(IDispatch *sink, LONG flags, IDispa
     if (!svc_) return WBEM_E_FAILED;
     BSTR cls = self_path_or_class();
     if (!cls) return WBEM_E_FAILED;
-    auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+    auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
     if (!br) { tt_SysFreeString(cls); return E_OUTOFMEMORY; }
     IWbemContext *ctx = ctx_from_disp(nvs);
     HRESULT hr = svc_->CreateClassEnumAsync(cls, flags, ctx, br);
@@ -3022,7 +3030,7 @@ HRESULT WINAPI SWbemObject::AssociatorsAsync_(IDispatch *sink, BSTR a, BSTR rc, 
     HRESULT hr = build_assoc_wql(p, a, rc, rr, r, co, so, raq, rq, &q);
     tt_SysFreeString(p);
     if (FAILED(hr)) return hr;
-    auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+    auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
     if (!br) { tt_SysFreeString(q); return E_OUTOFMEMORY; }
     BSTR wql = tt_SysAllocString((const WCHAR *)u"WQL");
     IWbemContext *ctx = ctx_from_disp(nvs);
@@ -3070,7 +3078,7 @@ HRESULT WINAPI SWbemObject::ReferencesAsync_(IDispatch *sink, BSTR rc, BSTR r, V
     HRESULT hr = build_refs_wql(p, rc, r, co, so, rq, &q);
     tt_SysFreeString(p);
     if (FAILED(hr)) return hr;
-    auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+    auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
     if (!br) { tt_SysFreeString(q); return E_OUTOFMEMORY; }
     BSTR wql = tt_SysAllocString((const WCHAR *)u"WQL");
     IWbemContext *ctx = ctx_from_disp(nvs);
@@ -3122,7 +3130,7 @@ HRESULT WINAPI SWbemObject::ExecMethodAsync_(IDispatch *sink, BSTR method, IDisp
     if (!p) return WBEM_E_FAILED;
     BSTR m_safe = tt_SysAllocStringLen((const WCHAR *)sm.c_str(), (UINT)sm.size());
     if (!m_safe) { tt_SysFreeString(p); return E_OUTOFMEMORY; }
-    auto *br = new (std::nothrow) SWbemSinkBridge(sink, ctx_d, svc_);
+    auto *br = SWbemSinkBridge::make(sink, ctx_d, svc_);
     if (!br) { tt_SysFreeString(m_safe); tt_SysFreeString(p); return E_OUTOFMEMORY; }
     IWbemContext *ctx = ctx_from_disp(nvs);
     IWbemClassObject *in_co = nullptr;

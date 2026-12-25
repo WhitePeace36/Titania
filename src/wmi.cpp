@@ -17,6 +17,7 @@
 #include "util/filetime.h"
 #include "util/time64.h"
 #include "util/guest_probe.h"
+#include "util/com_box.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
 #include "util/tpm.h"
@@ -2651,7 +2652,7 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
 {
     VARIANT deref; tt_VariantInit(&deref);
     const VARIANT *v = v_in;
-    if (v && (v->vt & VT_BYREF)) {
+    if (v) {   /* a probed snapshot of the program's VARIANT (its BSTR too) */
         if (FAILED(variant_copy_ind(&deref, v))) return false;
         v = &deref;
     }
@@ -3214,13 +3215,9 @@ public:
         if (is_system_prop(n)) {
             if (ieq(n, "__CLASS") && val) {
                 VARIANT deref; tt_VariantInit(&deref);
-                const VARIANT *v = val;
-                if (v->vt & VT_BYREF) {
-                    if (SUCCEEDED(variant_copy_ind(&deref, v))) v = &deref;
-                    else return WBEM_E_TYPE_MISMATCH;
-                }
-                if (v->vt == VT_BSTR) {
-                    std::string new_cls = u8(v->bstrVal);
+                if (FAILED(variant_copy_ind(&deref, val))) return WBEM_E_TYPE_MISMATCH;   /* probed snapshot */
+                if (deref.vt == VT_BSTR) {
+                    std::string new_cls = u8(deref.bstrVal);
                     tt_VariantClear(&deref);
                     lock_obj();
                     o_.cls = std::move(new_cls);
@@ -4976,16 +4973,18 @@ public:
     }
     HRESULT WINAPI ExecNotificationQueryAsync(BSTR lang, BSTR text, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
-        std::u16string lang_u16;
-        if (!sink || !tt_probe_com_iface(sink, 5, true) ||
-            !lang || !tt_read_guest_wstr(lang, lang_u16, 4096) || lang_u16.empty())
-            return WBEM_E_INVALID_PARAMETER;
-        std::string t;
-        WqlProbe tp = probe_wql_text(text, t);
-        if (tp == WqlProbe::BadPtr || tp == WqlProbe::Empty) return WBEM_E_INVALID_PARAMETER;
-        if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
-        if (tp != WqlProbe::Ok || !parse_wql(t).ok) return WBEM_E_INVALID_QUERY;
-        { tt::AppCall app; sink->AddRef(); }
+        {   /* the strings end before the sink's AddRef: an exception out of it runs no destructor */
+            std::u16string lang_u16;
+            if (!sink || !tt_probe_com_iface(sink, 5, true) ||
+                !lang || !tt_read_guest_wstr(lang, lang_u16, 4096) || lang_u16.empty())
+                return WBEM_E_INVALID_PARAMETER;
+            std::string t;
+            WqlProbe tp = probe_wql_text(text, t);
+            if (tp == WqlProbe::BadPtr || tp == WqlProbe::Empty) return WBEM_E_INVALID_PARAMETER;
+            if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
+            if (tp != WqlProbe::Ok || !parse_wql(t).ok) return WBEM_E_INVALID_QUERY;
+        }
+        if (!tt::com_addref_safe(sink)) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&async_lock_);
         notif_sinks_.push_back(sink);
         pthread_mutex_unlock(&async_lock_);

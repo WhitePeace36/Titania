@@ -146,7 +146,11 @@ static void test_dwmapi_uxtheme_ws2_oledlg_msftedit_shdocvw(void)
     check_ord_table("oledlg.dll", oldlg, sizeof(oldlg) / sizeof(oldlg[0]));
 
     static const ord_case_t msft[] = {
+#ifdef _WIN64
         { 8, "DisableOleinitCheck" },
+#else
+        { 8, "_DisableOleinitCheck@0" },   /* Win11 x86 (q1440_exports_x86.tsv msftedit.dll #8) */
+#endif
         { 9, "RichEditANSIWndProc" },
         { 10, "RichEdit10ANSIWndProc" },
     };

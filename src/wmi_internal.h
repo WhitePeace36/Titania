@@ -474,19 +474,34 @@ inline HRESULT make_bstr_safearray(const std::vector<std::u16string> &items, SAF
     return S_OK;
 }
 
-/* Deep copy a VARIANT, dereferencing any VT_BYREF indirection safely. */
+/* Deep copy a program's VARIANT, dereferencing up to 8 levels of VT_VARIANT|VT_BYREF: every level and the BSTR are
+ * probed, and each level is read once (what is checked is what is copied) */
 inline HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src)
 {
-    if (!dst || !src) return E_INVALIDARG;
-    const VARIANT *cur = src;
-    for (int depth = 0; depth < 8 && cur->vt == (VT_VARIANT | VT_BYREF); depth++) {
-        if (!cur->pvarVal) return E_INVALIDARG;
-        cur = cur->pvarVal;
+    if (!dst || !src || !tt_mem_readable(src, sizeof(VARIANT))) return E_INVALIDARG;
+    VARIANT s;
+    memcpy(&s, src, sizeof s);
+    for (int depth = 0; s.vt == (VT_VARIANT | VT_BYREF); depth++) {
+        if (depth >= 8 || !s.pvarVal || !tt_mem_readable(s.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+        memcpy(&s, s.pvarVal, sizeof s);
     }
-    if (cur->vt == (VT_VARIANT | VT_BYREF)) return E_INVALIDARG;
-    if ((cur->vt & VT_BYREF) && !cur->byref) return E_INVALIDARG;
-    if (!(cur->vt & VT_BYREF)) return tt_VariantCopy(dst, cur);
-    return tt_VariantCopyInd(dst, cur);
+    if ((s.vt & VT_BYREF) && !s.byref) return E_INVALIDARG;
+    if ((s.vt & ~VT_BYREF) == VT_BSTR) {   /* VariantCopy reads the length before the string */
+        BSTR b = s.bstrVal;
+        if (s.vt & VT_BYREF) {
+            if (!tt_mem_readable(s.byref, sizeof b)) return E_INVALIDARG;
+            memcpy(&b, s.byref, sizeof b);
+            s.vt = VT_BSTR;
+            s.bstrVal = b;
+        }
+        if (b) {
+            UINT n;
+            if ((uintptr_t)b < 4 || !tt_mem_readable((const BYTE *)b - 4, 4)) return E_INVALIDARG;
+            memcpy(&n, (const BYTE *)b - 4, 4);
+            if (!tt_mem_readable(b, (size_t)n + sizeof(WCHAR))) return E_INVALIDARG;
+        }
+    }
+    return (s.vt & VT_BYREF) ? tt_VariantCopyInd(dst, &s) : tt_VariantCopy(dst, &s);
 }
 
 } // namespace ttwmi

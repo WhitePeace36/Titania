@@ -6,6 +6,7 @@
  */
 #include "mshtml_internal.h"
 #include "util/unwind_undo.h"
+#include "util/call_refs.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
 #include "util/locked_copy.h"
@@ -2198,6 +2199,16 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
     return !cancelled;
 }
 
+/* A handler's exception or longjmp runs no destructor of the caller's locals: what a dispatch keeps (the event, and with it
+ * its target) lives on the heap, held by refs */
+struct CallEvent { std::shared_ptr<EventData> ev; std::u16string name; };
+static CallEvent *hold_call_event(tt::CallRefs &refs)
+{
+    auto *c = new (std::nothrow) CallEvent();
+    if (c) refs.hold(c, [](void *p) { delete static_cast<CallEvent *>(p); });
+    return c;
+}
+
 HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
                                       BSTR bstrEventName, VARIANT *pvarEventObject,
                                       IMshtmlDocumentHost *host, bool ie9,
@@ -2207,11 +2218,14 @@ HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
         if (!tt_mem_writable(pfCancelled, sizeof(VARIANT_BOOL))) return E_POINTER;
         *pfCancelled = VARIANT_TRUE;
     }
-    std::u16string nm;
-    if (!read_bstr_ev(bstrEventName, nm) || nm.empty()) return E_INVALIDARG;
-    std::u16string ev_name = normalize_ev_name(nm, true);
+    tt::CallRefs refs;
+    CallEvent *c = hold_call_event(refs);
+    if (!c) return E_OUTOFMEMORY;
+    std::u16string &ev_name = c->name;
+    if (!read_bstr_ev(bstrEventName, ev_name) || ev_name.empty()) return E_INVALIDARG;
+    ev_name = normalize_ev_name(ev_name, true);
 
-    std::shared_ptr<EventData> ev;
+    std::shared_ptr<EventData> &ev = c->ev;
     if (pvarEventObject && tt_mem_readable(pvarEventObject, sizeof(VARIANT)) &&
         pvarEventObject->vt == VT_DISPATCH && pvarEventObject->pdispVal) {
         ev = tt_mshtml_extract_event_data(pvarEventObject->pdispVal);
@@ -2257,7 +2271,11 @@ HRESULT tt_mshtml_dispatch_dom_event_on_chain(const std::vector<EventChainNode> 
         *pfResult = VARIANT_TRUE;
     }
     if (!evt_unk) return E_INVALIDARG;
-    auto ev = tt_mshtml_extract_event_data(static_cast<tt::IUnknown *>(evt_unk));
+    tt::CallRefs refs;
+    CallEvent *c = hold_call_event(refs);
+    if (!c) return E_OUTOFMEMORY;
+    std::shared_ptr<EventData> &ev = c->ev;
+    ev = tt_mshtml_extract_event_data(static_cast<tt::IUnknown *>(evt_unk));
     if (!ev) return E_INVALIDARG;
     tt_undo_left();
     pthread_mutex_lock(&ev->mu_);

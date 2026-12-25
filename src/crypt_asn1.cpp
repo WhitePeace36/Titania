@@ -2355,6 +2355,7 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
         if (alloc_fn) { tt::AppCall app; b = (BYTE *)alloc_fn(alloc_sz); }
         else b = (BYTE *)tt_local_alloc(alloc_sz, false);
         if (!b) { if (len) *len = 0; return fail(14 /* ERROR_OUTOFMEMORY */); }
+        if (alloc_fn && !tt_mem_writable(b, alloc_sz)) { if (len) *len = 0; return fail(E_ACCESS_VIOLATION); }   /* the program's allocator */
         if (!o.empty()) memcpy(b, o.data(), o.size());
         *(BYTE **)out = b;
         if (len) *len = (DWORD)o.size();

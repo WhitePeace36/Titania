@@ -13420,3 +13420,13 @@ src/wic.cpp                          ^test_h13_w5c_wic_gdi_1440\b
 src/wic_codecs.cpp                   ^test_h13_w5c_wic_gdi_1440\b
 src/gdi.cpp                          ^test_h13_w5c_wic_gdi_1440\b
 tests/test_h13_w5c_wic_gdi_1440.c    ^test_h13_w5c_wic_gdi_1440\b
+# test_opus_wmi_mshtml_1440: H12S-11-SIB1, H11S-2E-P4, H11W-1I-P4b-SIB, WIN11-ORD-2
+src/wmi_internal.h                   ^test_opus_wmi_mshtml_1440\b
+src/wmi.cpp                          ^test_opus_wmi_mshtml_1440\b
+src/wbemdisp.cpp                     ^test_opus_wmi_mshtml_1440\b
+src/crypt_asn1.cpp                   ^test_opus_wmi_mshtml_1440\b
+src/mshtml_events.cpp                ^test_opus_wmi_mshtml_1440\b
+src/richedit.cpp                     ^test_opus_wmi_mshtml_1440\b
+src/ordinals.inc                     ^test_opus_wmi_mshtml_1440\b
+gen/gen_ordinals.py                  ^test_opus_wmi_mshtml_1440\b
+tests/test_opus_wmi_mshtml_1440.c    ^test_opus_wmi_mshtml_1440\b

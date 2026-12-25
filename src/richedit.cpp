@@ -7947,7 +7947,7 @@ TT_EXPORTS("msftedit", msftedit,
     TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEditWndProc),
     TT_X(RichEdit10ANSIWndProc), TT_X(DllGetVersion),
     { "DllGetActivationFactory", (void *)tt_msftedit_DllGetActivationFactory },
-    TT_X(ShutdownTextServices), TT_X(DisableOleinitCheck),
+    TT_X(ShutdownTextServices),
     TT_X(SetCustomTextOutHandlerEx), TT_X(SetTextServicesDpiCalculationOverride),
     TT_X(GetMathAlphanumeric), TT_X(GetMathAlphanumericCode),
     TT_X(MathBuildUp), TT_X(MathBuildDown), TT_X(MathTranslate),
@@ -7961,5 +7961,10 @@ TT_EXPORTS("msftedit", msftedit,
     { "IID_IRicheditUiaOverrides", (void *)&exp_IID_IRicheditUiaOverrides },
     { "IID_IRicheditUiaNotificationOverrides", (void *)&exp_IID_IRicheditUiaNotificationOverrides },
     { "IID_IRicheditWindowlessAccessibility", (void *)&exp_IID_IRicheditWindowlessAccessibility })
+#if TT_64
+TT_EXPORTS("msftedit", msftedit_oleinit, TT_X(DisableOleinitCheck))
+#else   /* Win11 x86 exports it stdcall-decorated (#8) */
+TT_EXPORTS("msftedit", msftedit_oleinit, { "_DisableOleinitCheck@0", (void *)tt_DisableOleinitCheck })
+#endif
 TT_EXPORTS("riched32", riched32,
     TT_X(DllGetVersion))

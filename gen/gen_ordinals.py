@@ -109,7 +109,7 @@ EXTRA = {
                (126, 'DwmGetGraphicsStreamClient'), (129, 'DwmGetGraphicsStreamTransformHint'),
                (130, 'DwmGetTransportAttributes'), (133, 'DwmGetUnmetTabRequirements'),
                (134, 'DwmGetWindowAttribute'), (183, 'DwmpUpdateProxyWindowForCapture')],
-    'msftedit': [(8, 'DisableOleinitCheck'), (9, 'RichEditANSIWndProc'), (10, 'RichEdit10ANSIWndProc')],
+    'msftedit': [(9, 'RichEditANSIWndProc'), (10, 'RichEdit10ANSIWndProc')],
     'oleaut32': [(o, None) for o in range(382, 400)] + [
                  (444, 'OaEnablePerUserTLibRegistration'), (500, 'OACleanup')],
     'oledlg': [(13, 'OleUIAddVerbMenuW'), (14, 'OleUIBusyW'), (15, 'OleUIChangeIconW'), (16, 'OleUIChangeSourceW'),
@@ -479,6 +479,7 @@ EXTRA_ARCH = {
          (380, 'VARIANT_UserSize64'), (381, 'VARIANT_UserUnmarshal64')],
         [(144, 'DllCanUnloadNow'), (301, 'OACreateTypeLib2')],
     ),
+    'msftedit': ([(8, 'DisableOleinitCheck')], [(8, '_DisableOleinitCheck@0')]),   # Win11 x86 exports it stdcall-decorated
     'shell32': (
         [(366, 'SHELL32_CDBurn_IsBlankDisc'), (367, 'SHELL32_CDBurn_IsBlankDisc2'),
          (424, 'SHELL32_GetThumbnailAdornerFromFactory'), (425, 'SHELL32_GetThumbnailAdornerFromFactory2')],

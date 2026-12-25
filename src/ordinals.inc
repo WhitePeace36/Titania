@@ -1913,7 +1913,11 @@
 { "msftedit", 5, "IID_ITextServices" },
 { "msftedit", 6, "IID_ITextHost" },
 { "msftedit", 7, "IID_ITextHost2" },
+#ifdef __x86_64__
 { "msftedit", 8, "DisableOleinitCheck" },
+#else
+{ "msftedit", 8, "_DisableOleinitCheck@0" },
+#endif
 { "msftedit", 9, "RichEditANSIWndProc" },
 { "msftedit", 10, "RichEdit10ANSIWndProc" },
 { "msftedit", 11, "SetCustomTextOutHandlerEx" },
