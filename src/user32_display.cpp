@@ -104,11 +104,8 @@ static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
     tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     return (f & 3) ? HMONITOR_OF(0) : NULL;
 }
-static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
+static HMONITOR monitor_from_rect_inner(const RECT *r, DWORD f)
 {
-    if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
-    NTSTATUS pst = 0;
-    if (!r || !tt_probe_read_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
     if (!is_interactive_winsta()) return monitor_by_flags(0, windisc_rect_on(r), f);
     return tt_one_monitor_list([&] {
         bool on_screen;
@@ -116,7 +113,21 @@ static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
         return monitor_by_flags(i, on_screen, f);
     });
 }
-static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { RECT r = { p.x, p.y, p.x, p.y }; return tt_MonitorFromRect(&r, f); }
+static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
+{
+    if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
+    NTSTATUS pst = 0;
+    if (!r || !tt_probe_read_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+    RECT rr;
+    memcpy(&rr, r, sizeof rr);
+    return monitor_from_rect_inner(&rr, f);
+}
+static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f)
+{
+    if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
+    RECT r = { p.x, p.y, p.x, p.y };
+    return monitor_from_rect_inner(&r, f);
+}
 /* MONITORINFO (40 bytes) or MONITORINFOEX: Windows validates the monitor handle first
  * (ERROR_INVALID_MONITOR_HANDLE), then accepts exactly sizeof(MONITORINFO) or the EX size of the
  * call's character set (GetMonitorInfoA passes anything but MONITORINFOEXA on to the W call). */

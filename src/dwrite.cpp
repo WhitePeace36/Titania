@@ -2485,7 +2485,7 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection3> {
 };
 pthread_once_t system_coll_once = PTHREAD_ONCE_INIT;
 Collection *system_coll;
-void build_system_coll(void) { auto *c = new (std::nothrow) Collection(); if (!c) return; c->data = system_collection(); system_coll = c; }
+void build_system_coll(void) { CollectionData *sd = system_collection(); if (!sd) return; auto *c = new (std::nothrow) Collection(); if (!c) return; c->data = sd; system_coll = c; }
 Collection *get_system_coll(void) { pthread_once(&system_coll_once, build_system_coll); return system_coll; }
 HRESULT WINAPI Font::GetFontFamily(IDWriteFontFamily **family)
 {
@@ -3055,7 +3055,7 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
         ws fam = ff->win32_family;
         if (fam.empty()) {
             IDWriteFont *font = NULL;
-            if (!FAILED(get_system_coll()->GetFontFromFontFace(face, &font)) && font) {
+            if (Collection *sc = get_system_coll(); sc && !FAILED(sc->GetFontFromFontFace(face, &font)) && font) {
                 if (auto f = as_font(font)) fam = f->e().family;
                 font->Release();
             }
@@ -3224,6 +3224,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG;
         *c = NULL;
         CollectionData *sd = system_collection();
+        if (!sd) return E_OUTOFMEMORY;
         Collection *res = nullptr;
         {
             tt::ScopedLock g(lock);
@@ -3795,6 +3796,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         }
         if (family_model != DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC_) return E_INVALIDARG;
         CollectionData *sd = system_collection();
+        if (!sd) return E_OUTOFMEMORY;
         Collection *res = nullptr;
         {
             tt::ScopedLock g(lock);
@@ -3888,6 +3890,7 @@ HRESULT WINAPI GdiInterop::CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFon
             }
         }
         if (!c) c = (IDWriteFontCollection *)get_system_coll();
+        if (!c) return E_OUTOFMEMORY;
     }
     UINT32 idx = 0; BOOL exists = FALSE;
     HRESULT hr = c->FindFamilyName(face, &idx, &exists);
@@ -4526,6 +4529,7 @@ FallbackList *make_fallback_list(CollectionData *d, const std::string &fam, cons
 int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, int weight, int style)
 {
     CollectionData *d = system_collection();
+    if (!d) return -1;
     if (cp >= 0x25A0 && cp <= 0x27BF) {
         int sfi = d->find_family(u"Segoe UI Symbol");
         if (sfi >= 0) {
@@ -4593,11 +4597,13 @@ int dwrite_fallback_index(const WCHAR *family, const WCHAR *locale, UINT32 cp, i
 IDWriteFont *dwrite_system_font(int index, int weight, int style)
 {
     CollectionData *d = system_collection();
+    Collection *sc = get_system_coll();
+    if (!d || !sc) return nullptr;
     const FontEntry &e = d->fonts[index];
     int sims = 0;
     if (weight >= 600 && e.weight <= 500) sims |= 1;
     if (style != 0 && e.style == 0) sims |= 2;
-    return new_font(get_system_coll(), d, index, sims);
+    return new_font(sc, d, index, sims);
 }
 HRESULT dwrite_fallback_font(const WCHAR *family, const WCHAR *locale, UINT32 cp, int weight, int style, int stretch, IDWriteFont **out)
 {

@@ -37,9 +37,15 @@ static int g_fails = 0;
 static void test_user32_display_monitor_info_a(void)
 {
     POINT pt = { 0, 0 };
+    SetLastError(0);
+    HMONITOR bad_f = MonitorFromPoint(pt, 3 /* invalid flags */);
+    CHECK(bad_f == NULL && GetLastError() == 1004 /* ERROR_INVALID_FLAGS */,
+          "MonitorFromPoint invalid flags hm=%p gle=%lu", bad_f, (unsigned long)GetLastError());
+
     HMONITOR hm = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
     CHECK(hm != NULL, "MonitorFromPoint returned NULL");
     if (!hm) return;
+    CHECK(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) == hm, "MonitorFromPoint nearest mismatch");
 
     MONITORINFOEXA exa;
     memset(&exa, 0, sizeof(exa));
