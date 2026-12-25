@@ -212,6 +212,8 @@ package() {
     install -Dm644 "$srcdir/dxvk/LICENSE" "$ldir/dxvk-LICENSE"
   elif [ -f "$srcdir/deps/dxvk/LICENSE" ]; then
     install -Dm644 "$srcdir/deps/dxvk/LICENSE" "$ldir/dxvk-LICENSE"
+  elif [ -f "$srcdir/deps/.work/dxvk/LICENSE" ]; then
+    install -Dm644 "$srcdir/deps/.work/dxvk/LICENSE" "$ldir/dxvk-LICENSE"
   elif [ -z "${TITANIA_LOCAL_DEPS:-}" ]; then
     echo "PKGBUILD: missing dxvk LICENSE" >&2; return 1
   fi

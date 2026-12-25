@@ -89,12 +89,12 @@ sudo make uninstall            # removes exactly what was installed
 **Distribution packages** (build any target independently; output goes to `build/pkg/` or `--out DIR`):
 
 ```sh
-make pkg-arch                  # Arch (.pkg.tar.zst): native makepkg (packaging/arch/PKGBUILD)
-make pkg-fedora                # Fedora (.rpm): native rpmbuild on Fedora, or via podman elsewhere
-make pkg-debian                # Debian (.deb): native dpkg-buildpackage on Debian/Ubuntu, or via podman elsewhere
+make arch                      # Arch (.pkg.tar.zst): native makepkg (packaging/arch/PKGBUILD)
+make fedora                    # Fedora (.rpm): native rpmbuild on Fedora, or via podman elsewhere
+make debian                    # Debian (.deb): native dpkg-buildpackage on Debian/Ubuntu, or via podman elsewhere
 ```
 
-Each target invokes `sh packaging/build-pkg.sh <arch|fedora|debian> [options]`. For fast local rebuilds from your working tree, pass `PKG_FLAGS="--local --reuse-deps"` (or `--local --reuse-deps[=DIR] --out DIR`; Fedora and Debian keep per-distro dependency caches under `build/pkg/<distro>-deps`).
+Each target builds directly from the local repository tree via `sh packaging/build-pkg.sh <arch|fedora|debian> [options]` (reusing `deps/` for Arch if present, or per-distro dependency caches under `build/pkg/<distro>-deps`). Pass `PKG_FLAGS="--out DIR --clean-deps"` (or `--deps DIR`) to change the output directory, select a dependency cache, or force a fresh dependency rebuild.
 
 Installed packages register `/usr/bin/titania`, a zero-duplication system-wide Steam compatibility tool at `/usr/share/steam/compatibilitytools.d/Titania` (restart Steam and select *Titania*; for Flatpak Steam, symlink it into `~/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d/`), and desktop MIME registration for `.exe`/`.msi`/`.lnk`/`.bat` ("Open With Titania").
 
