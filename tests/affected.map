@@ -13320,3 +13320,8 @@ src/mfformat.cpp                     ^test_h12_w3b_mf_wmv_1440\b
 src/mf_ext.cpp                       ^test_h12_w3b_mf_wmv_1440\b
 src/wmvcore.cpp                      ^test_h12_w3b_mf_wmv_1440\b
 tests/test_h12_w3b_mf_wmv_1440.c     ^test_h12_w3b_mf_wmv_1440\b
+# test_h12_w3c_avi_dmus_1440: Hunt-12 Wave 3C (H12M-6 avifil32, H12M-7/H12M-9 msvfw32, H12M-13 dmusic)
+src/avifil32.cpp                     ^test_h12_w3c_avi_dmus_1440\b
+src/msvfw32.cpp                      ^test_h12_w3c_avi_dmus_1440\b
+src/dmusic.cpp                       ^test_h12_w3c_avi_dmus_1440\b
+tests/test_h12_w3c_avi_dmus_1440.c   ^test_h12_w3c_avi_dmus_1440\b

@@ -25,6 +25,7 @@
 #include "util/k32_alloc.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -1882,29 +1883,45 @@ static HicEntry *find_hic_locked(HANDLE h)
     return nullptr;
 }
 
-static void teardown_hic(HicEntry *e)
+static void free_hic_entry(HicEntry *e)
 {
-    if (e->hdrv) {
-        if (e->owns_hdrv) {
-            auto close_drv = lookup_api<LRESULT (WINAPI *)(HANDLE, LPARAM, LPARAM)>("winmm", "CloseDriver");
-            if (close_drv) close_drv(e->hdrv, 0, 0);
-        }
-    } else if (e->proc) {
-        e->proc(e->drv_id, e->h, DRV_CLOSE_, 0, 0);
-        e->proc(0, e->h, DRV_DISABLE_, 0, 0);
-        e->proc(0, e->h, DRV_FREE_, 0, 0);
-    }
-    HMODULE mod = e->mod;
     {
         tt::ScopedLock l(g_ic_lock);
         auto it = std::find(g_hics.begin(), g_hics.end(), e);
         if (it != g_hics.end()) g_hics.erase(it);
     }
     delete e;
-    if (mod) {
-        auto free_lib = lookup_api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
-        if (free_lib) free_lib(mod);
+}
+
+static void free_hic_mod(void *p)
+{
+    HMODULE mod = (HMODULE)p;
+    if (!mod) return;
+    auto free_lib = lookup_api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
+    if (free_lib) free_lib(mod);
+}
+
+static void teardown_hic(HicEntry *e)
+{
+    HMODULE mod = e->mod;
+    /* at_end=false for FreeLibrary (calls guest DllMain); at_end=true for host g_hics/HicEntry cleanup */
+    tt::UnwindUndo undo_mod(mod, free_hic_mod);
+    tt::UnwindUndo undo_entry(e, [](void *p) { free_hic_entry(static_cast<HicEntry *>(p)); }, true);
+
+    if (e->hdrv) {
+        if (e->owns_hdrv) {
+            auto close_drv = lookup_api<LRESULT (WINAPI *)(HANDLE, LPARAM, LPARAM)>("winmm", "CloseDriver");
+            if (close_drv) close_drv(e->hdrv, 0, 0);
+        }
+    } else if (e->proc) {
+        { tt::AppCall app; e->proc(e->drv_id, e->h, DRV_CLOSE_, 0, 0); }
+        { tt::AppCall app; e->proc(0, e->h, DRV_DISABLE_, 0, 0); }
+        { tt::AppCall app; e->proc(0, e->h, DRV_FREE_, 0, 0); }
     }
+    undo_entry.end();
+    free_hic_entry(e);
+    undo_mod.end();
+    free_hic_mod(mod);
 }
 
 static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVERPROC_ proc,
@@ -1919,24 +1936,27 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     e->mod = mod;
     e->driver_name = drv_name;
     HANDLE h = nullptr;
+    tt::UnwindUndo undo_entry(nullptr, [](void *p) {
+        if (p) free_hic_entry(static_cast<HicEntry *>(p));
+    }, true);
     {
         tt::ScopedLock l(g_ic_lock);
         if ((g_next_hic += 4) == 0) g_next_hic = 0x40410000u;
         h = (HANDLE)g_next_hic;
         e->h = h;
         g_hics.push_back(e);
+        undo_entry.held(e);
     }
 
     /* Call driver lifecycle callbacks with g_ic_lock DROPPED */
-    LRESULT loaded = proc(0, h, DRV_LOAD_, 0, 0);
+    LRESULT loaded = 0;
+    { tt::AppCall app; loaded = proc(0, h, DRV_LOAD_, 0, 0); }
     if (!loaded) {
-        tt::ScopedLock l(g_ic_lock);
-        auto it = std::find(g_hics.begin(), g_hics.end(), e);
-        if (it != g_hics.end()) g_hics.erase(it);
-        delete e;
+        undo_entry.end();
+        free_hic_entry(e);
         return nullptr;
     }
-    proc(0, h, DRV_ENABLE_, 0, 0);
+    { tt::AppCall app; proc(0, h, DRV_ENABLE_, 0, 0); }
 
     ICOPEN_ ico{};
     ico.dwSize = sizeof(ico);
@@ -1944,16 +1964,13 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     ico.fccHandler = fccHandler;
     ico.dwVersion = ICVERSION_;
     ico.dwFlags = wMode;
-    DWORD_PTR drv_id = (DWORD_PTR)proc(0, h, DRV_OPEN_, 0, (LPARAM)&ico);
+    DWORD_PTR drv_id = 0;
+    { tt::AppCall app; drv_id = (DWORD_PTR)proc(0, h, DRV_OPEN_, 0, (LPARAM)&ico); }
     if (!drv_id) {
-        proc(0, h, DRV_DISABLE_, 0, 0);
-        proc(0, h, DRV_FREE_, 0, 0);
-        {
-            tt::ScopedLock l(g_ic_lock);
-            auto it = std::find(g_hics.begin(), g_hics.end(), e);
-            if (it != g_hics.end()) g_hics.erase(it);
-        }
-        delete e;
+        { tt::AppCall app; proc(0, h, DRV_DISABLE_, 0, 0); }
+        { tt::AppCall app; proc(0, h, DRV_FREE_, 0, 0); }
+        undo_entry.end();
+        free_hic_entry(e);
         return nullptr;
     }
 
@@ -1961,6 +1978,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
         tt::ScopedLock l(g_ic_lock);
         e->drv_id = drv_id;
         e->ready = true;
+        undo_entry.end();
     }
     return h;
 }
@@ -1970,17 +1988,23 @@ static HANDLE open_dll_driver(DWORD fccType, DWORD fccHandler, UINT wMode, const
     if (path.empty()) return nullptr;
     auto load_lib = lookup_api<HMODULE (WINAPI *)(const WCHAR *)>("kernel32", "LoadLibraryW");
     auto get_proc = lookup_api<void *(WINAPI *)(HMODULE, const char *)>("kernel32", "GetProcAddress");
-    auto free_lib = lookup_api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
-    if (!load_lib || !get_proc || !free_lib) return nullptr;
+    if (!load_lib || !get_proc) return nullptr;
     HMODULE mod = load_lib((const WCHAR *)path.c_str());
     if (!mod) return nullptr;
+    tt::UnwindUndo undo_mod(mod, free_hic_mod);   /* at_end=false: FreeLibrary runs guest DllMain */
     auto proc = (DRIVERPROC_)get_proc(mod, "DriverProc");
     if (!proc) {
-        free_lib(mod);
+        undo_mod.end();
+        free_hic_mod(mod);
         return nullptr;
     }
     HANDLE h = open_with_proc(fccType, fccHandler, wMode, proc, mod, path);
-    if (!h) free_lib(mod);
+    if (!h) {
+        undo_mod.end();
+        free_hic_mod(mod);
+        return nullptr;
+    }
+    undo_mod.end();
     return h;
 }
 
@@ -2444,8 +2468,11 @@ static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
     auto emit_item = [&](const InfoItem &it) -> BOOL {
         if (it.fn) {
             if (!is_exec_ptr((const void *)it.fn)) return FALSE;
-            tt::AppCall app;
-            it.fn(0, nullptr, ICM_GETINFO_, (LPARAM)lpicinfo, (LPARAM)sizeof(*lpicinfo));
+            LRESULT r = 0;
+            { tt::AppCall app; r = it.fn(0, nullptr, ICM_GETINFO_, (LPARAM)lpicinfo, (LPARAM)sizeof(*lpicinfo)); }
+            if (r <= 0) return FALSE;
+            if (!lpicinfo->fccType) lpicinfo->fccType = it.match_type;
+            if (!lpicinfo->fccHandler) lpicinfo->fccHandler = it.match_handler;
             return TRUE;
         }
         *lpicinfo = it.info;
@@ -2516,6 +2543,7 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
         for (DWORD idx = 0; ; idx++) {
             ICINFO_ info{};
             if (!tt_ICInfo(ft, idx, &info)) break;
+            if (!info.fccHandler) continue;
             HANDLE h = tt_ICOpen(ft, info.fccHandler, wMode);
             if (h) return h;
         }
@@ -2732,6 +2760,7 @@ static WINAPI HANDLE tt_ICLocate(DWORD fccType, DWORD fccHandler, BITMAPINFOHEAD
     for (DWORD idx = 0; ; idx++) {
         ICINFO_ info{};
         if (!tt_ICInfo(ft, idx, &info)) break;
+        if (!info.fccHandler) continue;
         if (HANDLE h = try_locate_handler(ft, info.fccHandler, wFlags, lpbiIn, lpbiOut)) return h;
     }
     return nullptr;
