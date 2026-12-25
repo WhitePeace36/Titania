@@ -303,6 +303,9 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "srw_acquire_excl_slow",
         "srw_acquire_shared_slow",
         "tt_InitializeCriticalSectionEx",   # H9A-12
+        "tt_GetHandleInformation",          # H9A-12-REST
+        "tt_CancelWaitableTimer",           # H9A-12-REST
+        "timer_cancel_ms",                  # H9A-12-REST
     ),
     "rtl_sync.o": (
         "tt_RtlInitBarrier",
@@ -337,17 +340,28 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
     ),
     "ntdll_obj.o": (
         "tt_NtWaitForAlertByThreadId",
+        "tt_NtWaitForKeyedEvent",           # H9A-12-REST
+        "tt_NtReleaseKeyedEvent",           # H9A-12-REST
+        "keyed_op",                         # H9A-12-REST
     ),
     "ntdll_proc_rtl.o": (   # H9A-12
         "tt_RtlGetSuiteMask",
         "tt_RtlGetActiveConsoleId",
         "tt_RtlSetThreadSubProcessTag",
+        "tt_RtlEncodeRemotePointer",        # H9A-12-REST
+        "tt_RtlDecodeRemotePointer",        # H9A-12-REST
     ),
     "ws2_32_sock.o": (
         "tt_WSAGetOverlappedResult",
     ),
     "seh.o": (
         "tt_RtlVirtualUnwind2",
+        "tt___C_specific_handler",          # H9A-12-REST
+        "crt___C_specific_handler",         # H9A-12-REST
+        "c_specific_handler",               # H9A-12-REST
+    ),
+    "cxx_eh64.o": (                         # H9A-12-REST
+        "tt_cxx_check_marks",
     ),
     "kernel32.o": (
         "tt_qpc_fast_100ns",

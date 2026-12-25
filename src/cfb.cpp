@@ -524,6 +524,71 @@ HRESULT File::alloc_mini(uint32_t *out)
 
 HRESULT File::write_sector_data(uint32_t s, const void *p, size_t n) { return bk->write(sec_off(s), p, n); }
 
+struct TailSnap {
+    size_t fat_secs, difat_secs, minifat_secs, dir_secs, root_chain;
+    uint64_t root_size;
+    bool hdr_dirty;
+};
+
+static TailSnap snap_tail(const std::vector<uint32_t> &fat_secs, const std::vector<uint32_t> &difat_secs,
+                          const std::vector<uint32_t> &minifat_secs, const std::vector<uint32_t> &dir_secs,
+                          const std::unordered_map<uint32_t, std::vector<uint32_t>> &chains,
+                          uint64_t root_size, bool hdr_dirty)
+{
+    auto it0 = chains.find(0);
+    return { fat_secs.size(), difat_secs.size(), minifat_secs.size(), dir_secs.size(),
+             it0 != chains.end() ? it0->second.size() : 0, root_size, hdr_dirty };
+}
+
+/* Reclaim unused tail growth of root mini-stream, mini FAT, and FAT/DIFAT after a failed grow/write. */
+static void trim_tail_meta(const TailSnap &s, uint32_t per, bool shadow,
+                           std::vector<Entry> &dir, std::vector<bool> &dir_dirty,
+                           std::unordered_map<uint32_t, std::vector<uint32_t>> &chains,
+                           std::vector<uint32_t> &fat, std::vector<uint32_t> &fat_secs,
+                           std::vector<uint32_t> &difat_secs, std::vector<bool> &fat_dirty,
+                           std::vector<uint32_t> &minifat, std::vector<uint32_t> &minifat_secs,
+                           std::vector<bool> &minifat_dirty, const std::vector<uint32_t> &dir_secs,
+                           uint64_t &file_secs, uint32_t &free_hint, uint32_t &mini_free_hint,
+                           bool &hdr_dirty, bool &modified)
+{
+    auto put_fat = [&](uint32_t sec, uint32_t v) {
+        fat[sec] = v; fat_dirty[sec / per] = true; modified = true;
+        if (v == FREESECT && sec < free_hint) free_hint = sec;
+    };
+    if (dir[0].size > s.root_size && std::all_of(minifat.begin() + (ptrdiff_t)std::min<uint64_t>(s.root_size / 64, minifat.size()), minifat.end(), [](uint32_t v) { return v == FREESECT; })) {
+        auto it0 = chains.find(0);
+        if (it0 != chains.end() && it0->second.size() > s.root_chain) {
+            auto &rc = it0->second;
+            for (size_t j = s.root_chain; j < rc.size(); j++) if (rc[j] < fat.size()) put_fat(rc[j], FREESECT);
+            rc.resize(s.root_chain);
+            if (s.root_chain) put_fat(rc.back(), ENDOFCHAIN);
+        }
+        if (!s.root_chain) dir[0].start = ENDOFCHAIN;
+        dir[0].size = s.root_size;
+        if (!dir_dirty.empty()) dir_dirty[0] = true;
+        modified = true;
+    }
+    if (minifat_secs.size() > s.minifat_secs && std::all_of(minifat.begin() + (ptrdiff_t)(s.minifat_secs * per), minifat.end(), [](uint32_t v) { return v == FREESECT; })) {
+        for (size_t j = s.minifat_secs; j < minifat_secs.size(); j++) if (minifat_secs[j] < fat.size()) put_fat(minifat_secs[j], FREESECT);
+        minifat_secs.resize(s.minifat_secs);
+        if (s.minifat_secs) put_fat(minifat_secs.back(), ENDOFCHAIN);
+        minifat.resize(s.minifat_secs * per);
+        minifat_dirty.resize(s.minifat_secs);
+        mini_free_hint = 0;
+    }
+    if (!shadow && fat_secs.size() > s.fat_secs && dir_secs.size() == s.dir_secs &&
+        std::all_of(fat.begin() + (ptrdiff_t)(s.fat_secs * per), fat.end(), [](uint32_t v) { return v == FREESECT || v == FATSECT || v == DIFSECT; })) {
+        fat_secs.resize(s.fat_secs); fat.resize(s.fat_secs * per); fat_dirty.resize(s.fat_secs);
+        difat_secs.resize(s.difat_secs); free_hint = 0;
+    }
+    uint64_t used = 0;
+    for (size_t i = fat.size(); i-- > 0;) if (fat[i] != FREESECT) { used = (uint64_t)i + 1; break; }
+    file_secs = used;
+    if (!s.hdr_dirty && fat_secs.size() == s.fat_secs && difat_secs.size() == s.difat_secs &&
+        minifat_secs.size() == s.minifat_secs && dir_secs.size() == s.dir_secs)
+        hdr_dirty = false;
+}
+
 /* chain of entry idx to n bytes; bytes in [zero_from, zero_to) are cleared */
 HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero_to)
 {
@@ -536,22 +601,52 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
     const std::vector<uint32_t> *cp;
     HRESULT hr = get_chain(idx, cp);
     if (hr < 0) return hr;
+    auto trim = [&](const TailSnap &s) {
+        trim_tail_meta(s, per, shadow, dir, dir_dirty, chains, fat, fat_secs, difat_secs, fat_dirty,
+                       minifat, minifat_secs, minifat_dirty, dir_secs, file_secs, free_hint, mini_free_hint, hdr_dirty, modified);
+    };
     bool omini = is_mini(idx, old), nmini = is_mini(idx, n);
     if (old && n && omini != nmini) {
         /* moving between the mini stream and the FAT: one side is below the cutoff */
         uint64_t keep = std::min(old, n);
         std::vector<uint8_t> tmp((size_t)keep);
         if ((hr = io(idx, 0, tmp.data(), tmp.size(), false)) < 0) return hr;
+        std::vector<uint32_t> old_chain = chains[idx];
+        uint32_t old_start = dir[idx].start;
+        TailSnap snap = snap_tail(fat_secs, difat_secs, minifat_secs, dir_secs, chains, dir[0].size, hdr_dirty);
+        if (omini) {
+            /* mini -> FAT: keep old mini sectors reserved & untouched until the new FAT copy succeeds */
+            chains[idx].clear(); dir[idx].start = ENDOFCHAIN; dir[idx].size = 0;
+            hr = resize(idx, n, keep, zero_to > keep ? zero_to : keep);
+            if (hr >= 0) hr = io(idx, 0, tmp.data(), tmp.size(), true);
+            if (hr < 0) {
+                if (idx < dir.size() && dir[idx].type == T_STREAM && (dir[idx].size == 0 || dir[idx].size == n)) {
+                    (void)resize(idx, 0, 0, 0); trim(snap);
+                    chains[idx] = std::move(old_chain); dir[idx].start = old_start; dir[idx].size = old; mark_dir(idx);
+                } else for (uint32_t s : old_chain) { set_minifat(s, FREESECT); if (s < mini_free_hint) mini_free_hint = s; }
+                return hr;
+            }
+            for (uint32_t s : old_chain) { set_minifat(s, FREESECT); if (s < mini_free_hint) mini_free_hint = s; }
+            return S_OK;
+        }
+        /* FAT -> mini (shrink): free old FAT first so alloc_mini can reuse its sectors on a tight disk */
         if ((hr = resize(idx, 0, 0, 0)) < 0) return hr;
         hr = resize(idx, n, keep, zero_to > keep ? zero_to : keep);
         if (hr >= 0) hr = io(idx, 0, tmp.data(), tmp.size(), true);
-        /* no room: back into the mini sectors that were just freed */
-        if (hr < 0 && old < n && resize(idx, 0, 0, 0) >= 0 && resize(idx, old, 0, 0) >= 0) (void)io(idx, 0, tmp.data(), tmp.size(), true);
+        if (hr < 0 && idx < dir.size() && dir[idx].type == T_STREAM && (dir[idx].size == 0 || dir[idx].size == n)) {
+            (void)resize(idx, 0, 0, 0); trim(snap);
+            if (std::all_of(old_chain.begin(), old_chain.end(), [&](uint32_t s) { return s < fat.size() && fat[s] == FREESECT; })) {
+                for (size_t k = 0; k < old_chain.size(); k++) set_fat(old_chain[k], k + 1 < old_chain.size() ? old_chain[k + 1] : ENDOFCHAIN);
+                chains[idx] = std::move(old_chain); dir[idx].start = old_start; dir[idx].size = old; mark_dir(idx);
+            }
+        }
         return hr;
     }
     bool mini = old ? omini : nmini;
     uint64_t unit = mini ? 64 : ss;
     uint64_t on = old / unit + (old % unit != 0), nn = n / unit + (n % unit != 0);
+    TailSnap snap = {};
+    if (nn > on) snap = snap_tail(fat_secs, difat_secs, minifat_secs, dir_secs, chains, dir[0].size, hdr_dirty);
     std::vector<uint32_t> &c = chains[idx];   /* (alloc_mini resizes entry 0 meanwhile, which moves no other chain) */
     if (nn < on) {
         for (uint64_t k = nn; k < on; k++) {
@@ -571,6 +666,8 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
                 for (uint64_t j = on; j < c.size(); j++) { if (mini) set_minifat(c[j], FREESECT); else set_fat(c[j], FREESECT); }
                 c.resize((size_t)on);
                 if (on) { if (mini) set_minifat(c.back(), ENDOFCHAIN); else set_fat(c.back(), ENDOFCHAIN); }
+                else dir[idx].start = ENDOFCHAIN;
+                trim(snap);
                 return hr;
             }
             if (c.empty()) dir[idx].start = s;
@@ -586,7 +683,13 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
         uint64_t at = zero_from, end = std::min(zero_to, n);
         while (at < end) {
             size_t k = (size_t)std::min<uint64_t>(sizeof zeros, end - at);
-            if ((hr = io(idx, at, (void *)zeros, k, true)) < 0) return hr;
+            if ((hr = io(idx, at, (void *)zeros, k, true)) < 0) {
+                if (n > old && idx < dir.size() && (dir[idx].type == T_STREAM || idx == 0) && dir[idx].size == n) {
+                    (void)resize(idx, old, 0, 0);
+                    if (nn > on) trim(snap);
+                }
+                return hr;
+            }
             at += k;
         }
     }
@@ -856,10 +959,49 @@ HRESULT File::write(uint32_t n, uint64_t off, const void *buf, size_t len)
     if (n == 0 || n >= dir.size() || dir[n].type != T_STREAM) return STG_E_FILENOTFOUND;
     if (!len) return S_OK;
     if (off + len < off) return STG_E_MEDIUMFULL;
-    HRESULT hr;
     uint64_t old = dir[n].size;
-    if (off + len > old && (hr = resize(n, off + len, old, off)) < 0) return hr;
-    return io(n, off, (void *)buf, len, true);
+    if (off + len <= old) return io(n, off, (void *)buf, len, true);
+    /* growing the stream: roll back all metadata mutations if backing I/O fails (e.g. STG_E_MEDIUMFULL) */
+    const std::vector<uint32_t> *cp;
+    HRESULT hr = get_chain(n, cp);
+    if (hr < 0) return hr;
+    TailSnap snap = snap_tail(fat_secs, difat_secs, minifat_secs, dir_secs, chains, dir[0].size, hdr_dirty);
+    auto trim = [&] {
+        trim_tail_meta(snap, per, shadow, dir, dir_dirty, chains, fat, fat_secs, difat_secs, fat_dirty,
+                       minifat, minifat_secs, minifat_dirty, dir_secs, file_secs, free_hint, mini_free_hint, hdr_dirty, modified);
+    };
+    if (old && is_mini(n, old) && !is_mini(n, off + len)) {
+        /* mini -> FAT growth: keep old mini sectors reserved & untouched until the full write succeeds */
+        uint64_t keep = std::min(old, off);
+        std::vector<uint8_t> tmp((size_t)keep);
+        if (keep && (hr = io(n, 0, tmp.data(), tmp.size(), false)) < 0) return hr;
+        std::vector<uint32_t> old_chain = chains[n];
+        uint32_t old_start = dir[n].start;
+        chains[n].clear(); dir[n].start = ENDOFCHAIN; dir[n].size = 0;
+        hr = resize(n, off + len, keep, off);
+        if (hr >= 0) hr = io(n, off, (void *)buf, len, true);
+        if (hr >= 0 && keep) hr = io(n, 0, tmp.data(), tmp.size(), true);
+        if (hr < 0) {
+            if (n < dir.size() && dir[n].type == T_STREAM && (dir[n].size == 0 || dir[n].size == off + len)) {
+                (void)resize(n, 0, 0, 0); trim();
+                chains[n] = std::move(old_chain); dir[n].start = old_start; dir[n].size = old; mark_dir(n);
+            } else for (uint32_t s : old_chain) { set_minifat(s, FREESECT); if (s < mini_free_hint) mini_free_hint = s; }
+            return hr;
+        }
+        for (uint32_t s : old_chain) { set_minifat(s, FREESECT); if (s < mini_free_hint) mini_free_hint = s; }
+        return S_OK;
+    }
+    if ((hr = resize(n, off + len, old, off)) < 0) return hr;
+    /* write the new tail [old, off+len) before overwriting existing [off, old) so full-disk keeps [0, old) intact */
+    if (off < old) {
+        size_t pre = (size_t)(old - off);
+        hr = io(n, old, (uint8_t *)buf + pre, len - pre, true);
+        if (hr >= 0) hr = io(n, off, (void *)buf, pre, true);
+    } else {
+        hr = io(n, off, (void *)buf, len, true);
+    }
+    if (hr < 0 && n < dir.size() && dir[n].type == T_STREAM && dir[n].size == off + len) { (void)resize(n, old, 0, 0); trim(); }
+    return hr;
 }
 
 HRESULT File::set_size(uint32_t n, uint64_t size)
@@ -1004,22 +1146,35 @@ HRESULT File::flush_once(bool last, size_t &wrote)
     wr32(&h[0x44], difat_secs.empty() ? ENDOFCHAIN : difat_secs[0]);
     wr32(&h[0x48], (uint32_t)difat_secs.size());
     for (int i = 0; i < 109; i++) wr32(&h[0x4C + i * 4], (size_t)i < fat_secs.size() ? fat_secs[i] : FREESECT);
+    /* whole sectors up to the last used one: pre-extend backing before writing any dirty metadata sector
+     * so STG_E_MEDIUMFULL leaves on-disk directory/FAT intact; write higher sectors first for sparse backings */
+    auto used = [&] { for (size_t s = fat.size(); s-- > 0;) if (fat[s] != FREESECT) return (uint64_t)s + 1; return (uint64_t)0; };
+    uint64_t snap_used = used();
+    std::vector<size_t> order(at.size());
+    for (size_t k = 0; k < at.size(); k++) order[k] = k;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return at[a].sec > at[b].sec; });
+    todo.resize(at.size());
+    for (size_t k = 0; k < order.size(); k++) todo[k] = at[order[k]];
     hdr_dirty = modified = false;
     wrote += at.size();
-    todo = at;
+    done = 0;
     /* after a whole flush in a WriteAt (a Commit there) all is written, the header too; only what that WriteAt then put is older */
     const unsigned seen = flushes;
-    for (size_t k = 0; k < at.size(); k++) {
-        done = k + 1;
-        if ((hr = write_sector_data(at[k].sec, &out[k * ss], ss)) < 0) return hr;
-        if (flushes != seen) { dirty_again(at[k]); return S_OK; }
-    }
-    /* whole sectors up to the last used one (a stream's last sector may be partly written) */
-    auto used = [&] { for (size_t s = fat.size(); s-- > 0;) if (fat[s] != FREESECT) return (uint64_t)s + 1; return (uint64_t)0; };
     uint64_t have = 0;
     if ((hr = bk->size(&have)) < 0) return hr;
-    uint64_t want = (used() + 1) << shift;
-    if (have < want && (hr = bk->set_size(want)) < 0) return hr;
+    if (flushes != seen) return S_OK;
+    uint64_t want = (snap_used + 1) << shift;
+    if (have < want) {
+        if ((hr = bk->set_size(want)) < 0) return hr;
+        if (flushes != seen) return S_OK;
+        have = want;
+    }
+    for (size_t k = 0; k < order.size(); k++) {
+        const Part &p = at[order[k]];
+        done = k + 1;
+        if ((hr = write_sector_data(p.sec, &out[order[k] * ss], ss)) < 0) return hr;
+        if (flushes != seen) { dirty_again(p); return S_OK; }
+    }
     /* everything the header points to is on the medium before the header changes */
     if ((hr = bk->flush()) < 0) return hr;
     if (flushes != seen || (sectors_dirty() && !last)) return S_OK;   /* (flush comes again when something is dirty) */

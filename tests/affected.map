@@ -12738,3 +12738,5 @@ src/gdi_internal.h                   ^test_pic1a_gdi_blit_1440\b
 src/gdi_blit.cpp                     ^test_pic1a_gdi_blit_1440\b
 src/gdi_region.cpp                   ^test_pic1a_gdi_blit_1440\b
 tests/test_pic1a_gdi_blit_1440.c     ^test_pic1a_gdi_blit_1440\b
+src/cfb.cpp                          ^test_p1_cfb_w18_1440\b
+tests/test_p1_cfb_w18_1440.c         ^test_p1_cfb_w18_1440\b
