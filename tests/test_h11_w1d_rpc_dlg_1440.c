@@ -54,7 +54,8 @@ static void __RPC_STUB IH11Test_Raise_Stub(IRpcStubBuffer *This, IRpcChannelBuff
 static BYTE g_nx_stub_data[64];
 static PRPC_STUB_FUNCTION g_h11_dispatch[] = {
     IH11Test_Raise_Stub,
-    (PRPC_STUB_FUNCTION)(void *)g_nx_stub_data
+    (PRPC_STUB_FUNCTION)(void *)g_nx_stub_data,
+    NULL /* populated at runtime with PAGE_NOACCESS pointer */
 };
 static CStdPSFactoryBuffer g_h11_factory = { 0, 0, 0, 0 };
 static ULONG WINAPI h11_stub_release(IRpcStubBuffer *This)
@@ -62,7 +63,7 @@ static ULONG WINAPI h11_stub_release(IRpcStubBuffer *This)
     return NdrCStdStubBuffer_Release(This, (IPSFactoryBuffer *)&g_h11_factory);
 }
 static CInterfaceStubVtbl g_h11_stub_vtbl = {
-    { &IID_IH11Test, NULL, 5, &g_h11_dispatch[-3] },
+    { &IID_IH11Test, NULL, 6, &g_h11_dispatch[-3] },
     {
         CStdStubBuffer_QueryInterface,
         CStdStubBuffer_AddRef,
@@ -76,10 +77,10 @@ static CInterfaceStubVtbl g_h11_stub_vtbl = {
         CStdStubBuffer_DebugServerRelease
     }
 };
-static CINTERFACE_PROXY_VTABLE(5) g_h11_proxy_vtbl = {
+static CINTERFACE_PROXY_VTABLE(6) g_h11_proxy_vtbl = {
     { NULL, &IID_IH11Test },
     { IUnknown_QueryInterface_Proxy, IUnknown_AddRef_Proxy, IUnknown_Release_Proxy,
-      (void *)(LONG_PTR)-1, (void *)(LONG_PTR)-1 }
+      (void *)(LONG_PTR)-1, (void *)(LONG_PTR)-1, (void *)(LONG_PTR)-1 }
 };
 static const CInterfaceProxyVtbl *const g_h11_proxies[] = { (const CInterfaceProxyVtbl *)&g_h11_proxy_vtbl, NULL };
 static const CInterfaceStubVtbl *const g_h11_stubs[] = { &g_h11_stub_vtbl, NULL };
@@ -354,7 +355,14 @@ static void test_h11o_4_rpcproxy_and_ext_probes(void)
         /* 3. CStdStubBuffer_Invoke with non-executable stub fn pointer must not jump to NX data */
         msg.iMethod = 4;
         hr = IRpcStubBuffer_Invoke(stub, &msg, NULL);
-        CHECK(FAILED(hr), "CStdStubBuffer_Invoke NX stub fn fails cleanly (got 0x%lx)", (unsigned long)hr);
+        CHECK(hr == (HRESULT)0xC0000005u, "CStdStubBuffer_Invoke NX stub fn -> 0xC0000005 (got 0x%lx)", (unsigned long)hr);
+
+        /* 4. CStdStubBuffer_Invoke with PAGE_NOACCESS dispatch entry must not fault in ndr::through_thunk */
+        g_h11_dispatch[2] = (PRPC_STUB_FUNCTION)noaccess;
+        msg.iMethod = 5;
+        hr = IRpcStubBuffer_Invoke(stub, &msg, NULL);
+        CHECK(hr == (HRESULT)0xC0000005u, "CStdStubBuffer_Invoke PAGE_NOACCESS stub fn -> 0xC0000005 (got 0x%lx)", (unsigned long)hr);
+        g_h11_dispatch[2] = NULL;
 
         IRpcStubBuffer_Disconnect(stub);
         IRpcStubBuffer_Release(stub);

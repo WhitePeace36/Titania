@@ -11,6 +11,7 @@
  * (it reaches the program's own handlers, as an unhandled one would).
  */
 #include "ndr_engine.h"
+#include "util/guest_copy.h"
 #include <new>
 
 extern "C" uintptr_t WINAPI tt_orpc_invoke(void *fn, const void *slots, size_t n);   /* src/orpc.cpp */
@@ -1148,19 +1149,18 @@ extern "C" const void *tt_builtin_thunk_target(const void *p);
 void *ndr::through_thunk(void *fn)
 {
     const uint8_t *b = (const uint8_t *)fn;
-    if (b && b[0] == 0xFF && b[1] == 0x25) {
+    uint8_t insn[6];
+    if (b && tt_peek_copy(insn, b, sizeof insn) && insn[0] == 0xFF && insn[1] == 0x25) {
 #if TT_64
         int32_t disp;
-        memcpy(&disp, b + 2, sizeof disp);
-        void *target;
-        memcpy(&target, b + 6 + disp, sizeof target);
-        fn = target;
+        memcpy(&disp, insn + 2, sizeof disp);
+        void *target = nullptr;
+        if (tt_peek_ptr(b + 6 + (intptr_t)disp, &target)) fn = target;
 #else
-        void **slot;
-        memcpy(&slot, b + 2, sizeof slot);
-        void *target;
-        memcpy(&target, slot, sizeof target);
-        fn = target;
+        void *slot = nullptr;
+        memcpy(&slot, insn + 2, sizeof slot);
+        void *target = nullptr;
+        if (slot && tt_peek_ptr(slot, &target)) fn = target;
 #endif
     }
     return (void *)tt_builtin_thunk_target(fn);
@@ -1174,7 +1174,9 @@ DWORD ndr::dispatch(RPC_MESSAGE_ *msg, RPC_DISPATCH_FUNCTION_ fn)
         return stub_call(nullptr, nullptr, msg);
     struct DispArg { RPC_DISPATCH_FUNCTION_ fn; RPC_MESSAGE_ *msg; } da = { fn, msg };
     DWORD code = 0;
-    if (!tt_seh_guard([](void *arg) { DispArg *a = (DispArg *)arg; a->fn(a->msg); }, &da, nullptr, nullptr, &code))
+    bool ok;
+    { tt::AppCall app; ok = tt_seh_guard([](void *arg) { DispArg *a = (DispArg *)arg; a->fn(a->msg); }, &da, nullptr, nullptr, &code); }
+    if (!ok)
         return code ? code : RPC_S_CALL_FAILED;
     return 0;
 }
