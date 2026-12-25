@@ -1540,10 +1540,22 @@ template <bool U> static CDECL size_t mbstrnlen_l_(const char *s, size_t max_byt
         unsigned char c = (unsigned char)s[i];
         size_t adv = 1u;
         if (cp == 65001u) {
-            adv = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u) ? 2u : ((c & 0xF0u) == 0xE0u) ? 3u : ((c & 0xF8u) == 0xF0u) ? 4u : 1u;
-            for (size_t k = 1; k < adv; k++) {
-                if (i + k >= max_bytes || !s[i + k]) { adv = k; break; }
+            if (c < 0x80u) { i++; chars++; continue; }
+            size_t len = (c >= 0xC2u && c <= 0xDFu) ? 2u : (c >= 0xE0u && c <= 0xEFu) ? 3u : (c >= 0xF0u && c <= 0xF4u) ? 4u : 0u;
+            if (!len || i + len > max_bytes) { errno = 42 /* EILSEQ */; return (size_t)-1; }
+            uint32_t u = c & (0x7Fu >> len);
+            for (size_t k = 1; k < len; k++) {
+                unsigned char t = (unsigned char)s[i + k];
+                if ((t & 0xC0u) != 0x80u) { errno = 42 /* EILSEQ */; return (size_t)-1; }
+                u = (u << 6) | (t & 0x3Fu);
             }
+            if ((len == 3u && (u < 0x800u || (u >= 0xD800u && u <= 0xDFFFu))) || (len == 4u && (u < 0x10000u || u > 0x10FFFFu))) {
+                errno = 42 /* EILSEQ */;
+                return (size_t)-1;
+            }
+            i += len;
+            chars++;
+            continue;
         } else if (tt_crt_cp_lead(cp, c)) {
             if (i + 1u < max_bytes && s[i + 1u]) adv = 2u;
             else break;

@@ -14,6 +14,9 @@
 #include "crt_refuse.h"
 #include "crt_x87.h"
 #include <math.h>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 extern "C" void tt_crt_invalid_parameter(void);
 
@@ -28,35 +31,35 @@ constexpr unsigned DN_FLUSH = 0x01000000, DN_FLUSH_OPERANDS_SAVE_RESULTS = 0x020
 constexpr unsigned EM_AMBIGUOUS = 0x80000000;
 constexpr unsigned SW_INEXACT = 0x1, SW_UNDERFLOW = 0x2, SW_OVERFLOW = 0x4, SW_ZERODIVIDE = 0x8, SW_INVALID = 0x10, SW_DENORMAL = 0x80000;
 
-unsigned get_mxcsr() { unsigned v; __asm__ __volatile__("stmxcsr %0" : "=m"(v)); return v; }
-void set_mxcsr(unsigned v) { __asm__ __volatile__("ldmxcsr %0" : : "m"(v)); }
+inline TT_NOSP unsigned get_mxcsr() { unsigned v; __asm__ __volatile__("stmxcsr %0" : "=m"(v)); return v; }
+inline TT_NOSP void set_mxcsr(unsigned v) { __asm__ __volatile__("ldmxcsr %0" : : "m"(v)); }
 /* the x87 and SSE exception bits share an order: invalid, denormal, zero divide, overflow, underflow, precision */
-unsigned ms_em_from_hw(unsigned m /* 6 mask bits, invalid first */)
+inline unsigned ms_em_from_hw(unsigned m /* 6 mask bits, invalid first */)
 {
     unsigned r = 0;
     if (m & 0x01) r |= EM_INVALID; if (m & 0x02) r |= EM_DENORMAL; if (m & 0x04) r |= EM_ZERODIVIDE;
     if (m & 0x08) r |= EM_OVERFLOW; if (m & 0x10) r |= EM_UNDERFLOW; if (m & 0x20) r |= EM_INEXACT;
     return r;
 }
-unsigned hw_from_ms_em(unsigned w)
+inline unsigned hw_from_ms_em(unsigned w)
 {
     unsigned m = 0;
     if (w & EM_INVALID) m |= 0x01; if (w & EM_DENORMAL) m |= 0x02; if (w & EM_ZERODIVIDE) m |= 0x04;
     if (w & EM_OVERFLOW) m |= 0x08; if (w & EM_UNDERFLOW) m |= 0x10; if (w & EM_INEXACT) m |= 0x20;
     return m;
 }
-unsigned ms_sw_from_hw(unsigned f) { unsigned em = ms_em_from_hw(f); return em; }   /* _SW_* use the _EM_* values */
-unsigned hw_rc_to_ms(unsigned rc) { return rc == 1 ? RC_DOWN : rc == 2 ? RC_UP : rc == 3 ? RC_CHOP : 0; }
-unsigned ms_rc_to_hw(unsigned w) { unsigned rc = w & MCW_RC; return rc == RC_DOWN ? 1 : rc == RC_UP ? 2 : rc == RC_CHOP ? 3 : 0; }
+inline unsigned ms_sw_from_hw(unsigned f) { unsigned em = ms_em_from_hw(f); return em; }   /* _SW_* use the _EM_* values */
+inline unsigned hw_rc_to_ms(unsigned rc) { return rc == 1 ? RC_DOWN : rc == 2 ? RC_UP : rc == 3 ? RC_CHOP : 0; }
+inline unsigned ms_rc_to_hw(unsigned w) { unsigned rc = w & MCW_RC; return rc == RC_DOWN ? 1 : rc == RC_UP ? 2 : rc == RC_CHOP ? 3 : 0; }
 
-unsigned sse_to_ms(unsigned x)
+inline unsigned sse_to_ms(unsigned x)
 {
     unsigned w = ms_em_from_hw((x >> 7) & 0x3f) | hw_rc_to_ms((x >> 13) & 3);
     bool ftz = x & 0x8000, daz = x & 0x40;
     if (ftz && daz) w |= DN_FLUSH; else if (daz) w |= DN_FLUSH_OPERANDS_SAVE_RESULTS; else if (ftz) w |= DN_SAVE_OPERANDS_FLUSH_RESULTS;
     return w;
 }
-unsigned ms_to_sse(unsigned w, unsigned x)
+inline unsigned ms_to_sse(unsigned w, unsigned x)
 {
     x &= ~(0x3fu << 7) & ~(3u << 13) & ~0x8040u;
     x |= hw_from_ms_em(w) << 7 | ms_rc_to_hw(w) << 13;
@@ -65,10 +68,10 @@ unsigned ms_to_sse(unsigned w, unsigned x)
     return x;
 }
 #ifndef __x86_64__
-unsigned short get_x87_cw() { unsigned short v; __asm__ __volatile__("fnstcw %0" : "=m"(v)); return v; }
-void set_x87_cw(unsigned short v) { __asm__ __volatile__("fldcw %0" : : "m"(v)); }
-unsigned short get_x87_sw() { unsigned short v; __asm__ __volatile__("fnstsw %0" : "=m"(v)); return v; }
-unsigned x87_to_ms(unsigned short cw)
+inline TT_NOSP unsigned short get_x87_cw() { unsigned short v; __asm__ __volatile__("fnstcw %0" : "=m"(v)); return v; }
+inline TT_NOSP void set_x87_cw(unsigned short v) { __asm__ __volatile__("fldcw %0" : : "m"(v)); }
+inline TT_NOSP unsigned short get_x87_sw() { unsigned short v; __asm__ __volatile__("fnstsw %0" : "=m"(v)); return v; }
+inline unsigned x87_to_ms(unsigned short cw)
 {
     unsigned w = ms_em_from_hw(cw & 0x3f) | hw_rc_to_ms((cw >> 10) & 3);
     unsigned pc = (cw >> 8) & 3;
@@ -76,7 +79,7 @@ unsigned x87_to_ms(unsigned short cw)
     if (cw & 0x1000) w |= IC_AFFINE;
     return w;
 }
-unsigned short ms_to_x87(unsigned w, unsigned short cw)
+inline unsigned short ms_to_x87(unsigned w, unsigned short cw)
 {
     cw &= ~0x1f3f;
     cw |= (unsigned short)(hw_from_ms_em(w) | ms_rc_to_hw(w) << 10);
@@ -88,7 +91,7 @@ unsigned short ms_to_x87(unsigned w, unsigned short cw)
 #endif
 
 /* __control87_2's core: change the masked bits of the x87 word and/or the SSE word */
-void control_both(unsigned nw, unsigned mask, unsigned *x87, unsigned *sse)
+CDECL TT_NOSP void control_both(unsigned nw, unsigned mask, unsigned *x87, unsigned *sse)
 {
 #ifndef __x86_64__
     if (x87) {
@@ -108,7 +111,7 @@ void control_both(unsigned nw, unsigned mask, unsigned *x87, unsigned *sse)
         *sse = cur;
     }
 }
-unsigned control87(unsigned nw, unsigned mask)
+inline TT_NOSP unsigned control87(unsigned nw, unsigned mask)
 {
 #ifdef __x86_64__
     unsigned s;
@@ -122,7 +125,7 @@ unsigned control87(unsigned nw, unsigned mask)
     return x | (s & MCW_DN);
 #endif
 }
-unsigned status_hw(unsigned *x87, unsigned *sse)
+CDECL TT_NOSP unsigned status_hw(unsigned *x87, unsigned *sse)
 {
     unsigned s = get_mxcsr() & 0x3f;
     if (sse) *sse = ms_sw_from_hw(s);
@@ -135,7 +138,7 @@ unsigned status_hw(unsigned *x87, unsigned *sse)
     return ms_sw_from_hw(s);
 #endif
 }
-void clear_hw()
+inline TT_NOSP void clear_hw()
 {
     set_mxcsr(get_mxcsr() & ~0x3fu);
 #ifndef __x86_64__
@@ -145,29 +148,31 @@ void clear_hw()
 } /* namespace */
 
 /* _control87: everything, denormal-exception mask included */
-static CDECL unsigned tt__control87(unsigned nw, unsigned mask) { return control87(nw, mask); }
+static CDECL TT_NOSP unsigned tt__control87(unsigned nw, unsigned mask) { return control87(nw, mask); }
 /* _controlfp: as _control87 without the denormal-exception mask */
-static CDECL unsigned tt__controlfp(unsigned nw, unsigned mask) { return control87(nw, mask & ~EM_DENORMAL); }
-static CDECL void tt__set_controlfp(unsigned nw, unsigned mask) { control87(nw, mask & ~EM_DENORMAL); }
+static CDECL TT_NOSP unsigned tt__controlfp(unsigned nw, unsigned mask) { return control87(nw, mask & ~EM_DENORMAL); }
+static CDECL TT_NOSP void tt__set_controlfp(unsigned nw, unsigned mask) { control87(nw, mask & ~EM_DENORMAL); }
 /* _controlfp_s: setting an invalid bit (and precision/infinity control on x64) is an invalid parameter; *cur
  * gets the word in any case. Only bits both masked and set count: (0, 0x00F00000) is fine (Windows 26100,
  * oracle p13.crt.controlfp.bad_mask) */
-template <crt_dll D> static CDECL int tt__controlfp_s(unsigned *cur, unsigned nw, unsigned mask)
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) int controlfp_s_bad_ms(unsigned *cur)
+{
+    if (cur) { unsigned v = tt__controlfp(0, 0); memcpy(cur, &v, sizeof v); }
+    crt_invalid<D>();
+    *((int *(CDECL *)(void))tt_builtin_lookup("msvcrt", "_errno"))() = 22;
+    return 22;
+}
+template <crt_dll D> static CDECL TT_NOSP int tt__controlfp_s(unsigned *cur, unsigned nw, unsigned mask)
 {
     unsigned valid = MCW_EM | MCW_RC | MCW_DN | (TT_64 ? 0 : MCW_PC | MCW_IC);
-    if (nw & mask & ~valid & ~EM_DENORMAL) {
-        if (cur) { unsigned v = tt__controlfp(0, 0); memcpy(cur, &v, sizeof v); }
-        crt_invalid<D>();
-        *((int *(CDECL *)(void))tt_builtin_lookup("msvcrt", "_errno"))() = 22;
-        return 22;
-    }
+    if (__builtin_expect((nw & mask & ~valid & ~EM_DENORMAL) != 0, 0)) return controlfp_s_bad_ms<D>(cur);
     unsigned v = tt__controlfp(nw, mask);
     if (cur) memcpy(cur, &v, sizeof v);
     return 0;
 }
 #ifndef __x86_64__
 /* __control87_2 (x86): the x87 and SSE2 words separately; either pointer may be NULL */
-static CDECL int tt___control87_2(unsigned nw, unsigned mask, unsigned *x87, unsigned *sse)
+static CDECL TT_NOSP int tt___control87_2(unsigned nw, unsigned mask, unsigned *x87, unsigned *sse)
 {
     unsigned x, s;
     control_both(nw, mask, x87 ? &x : nullptr, sse ? &s : nullptr);
@@ -176,9 +181,9 @@ static CDECL int tt___control87_2(unsigned nw, unsigned mask, unsigned *x87, uns
     return 1;
 }
 #endif
-static CDECL unsigned tt__statusfp(void) { return status_hw(nullptr, nullptr); }
+static CDECL TT_NOSP unsigned tt__statusfp(void) { return status_hw(nullptr, nullptr); }
 #ifndef __x86_64__
-static CDECL void tt__statusfp2(unsigned *x87, unsigned *sse)
+static CDECL TT_NOSP void tt__statusfp2(unsigned *x87, unsigned *sse)
 {
     unsigned x, s;
     status_hw(x87 ? &x : nullptr, sse ? &s : nullptr);
@@ -186,9 +191,9 @@ static CDECL void tt__statusfp2(unsigned *x87, unsigned *sse)
     if (sse) memcpy(sse, &s, sizeof s);
 }
 #endif
-static CDECL unsigned tt__clearfp(void) { unsigned s = status_hw(nullptr, nullptr); clear_hw(); return s; }
+static CDECL TT_NOSP unsigned tt__clearfp(void) { unsigned s = status_hw(nullptr, nullptr); clear_hw(); return s; }
 /* _fpreset: the state a Windows thread starts in (x87: all masked, 53-bit precision, 0x27F; MXCSR 0x1F80) */
-static CDECL void tt__fpreset(void)
+static CDECL TT_NOSP void tt__fpreset(void)
 {
 #ifndef __x86_64__
     __asm__ __volatile__("fninit");
@@ -201,10 +206,10 @@ static CDECL void tt__fpreset(void)
 struct ms_fenv { ULONG ctl, stat; };
 static_assert(sizeof(ms_fenv) == 8);
 static const unsigned FE_ALL = SW_INEXACT | SW_UNDERFLOW | SW_OVERFLOW | SW_ZERODIVIDE | SW_INVALID;
-static CDECL int tt_fegetround(void) { return (int)(tt__controlfp(0, 0) & MCW_RC); }
-static CDECL int tt_fesetround(int r) { if ((unsigned)r & ~MCW_RC) return 1; tt__controlfp((unsigned)r, MCW_RC); return 0; }
-static CDECL int tt_fetestexcept(int ex) { return (int)(tt__statusfp() & (unsigned)ex & FE_ALL); }
-static CDECL int tt_feclearexcept(int ex)
+static CDECL TT_NOSP int tt_fegetround(void) { return (int)(tt__controlfp(0, 0) & MCW_RC); }
+static CDECL TT_NOSP int tt_fesetround(int r) { if ((unsigned)r & ~MCW_RC) return 1; tt__controlfp((unsigned)r, MCW_RC); return 0; }
+static CDECL TT_NOSP int tt_fetestexcept(int ex) { return (int)(tt__statusfp() & (unsigned)ex & FE_ALL); }
+static CDECL TT_NOSP int tt_feclearexcept(int ex)
 {
     unsigned m = hw_from_ms_em((unsigned)ex & FE_ALL);
     set_mxcsr(get_mxcsr() & ~m);
@@ -217,7 +222,7 @@ static CDECL int tt_feclearexcept(int ex)
     return 0;
 }
 /* feraiseexcept: an operation that raises each, so unmasked ones trap as on Windows */
-static CDECL int tt_feraiseexcept(int ex)
+static CDECL TT_NOSP int tt_feraiseexcept(int ex)
 {
     volatile double zero = 0.0, one = 1.0, big = 1e308, tiny = 1e-308, r;
     if (ex & (int)SW_INVALID) r = zero / zero;
@@ -240,7 +245,7 @@ constexpr FenvBit fenv_bits[] = {
     { RC_UP, 0x00800200, 0x80000200 }, { RC_DOWN, 0x00400100, 0x40000100 }, { IC_AFFINE, 0x00004000, 0 },
     { PC_24, 0x00002000, 0 }, { PC_53, 0x00001000, 0 }, { DN_FLUSH, 0, 0x00000400 }, { DN_FLUSH_OPERANDS_SAVE_RESULTS, 0, 0x00000800 },
 };
-ULONG fenv_encode(unsigned x87, unsigned sse)
+CDECL TT_NOSP __attribute__((optimize("no-tree-vectorize"))) ULONG fenv_encode(unsigned x87, unsigned sse)
 {
     ULONG r = 0;
     for (const FenvBit &b : fenv_bits) {
@@ -249,7 +254,7 @@ ULONG fenv_encode(unsigned x87, unsigned sse)
     }
     return r;
 }
-bool fenv_decode(ULONG v, unsigned *x87, unsigned *sse)
+CDECL TT_NOSP __attribute__((optimize("no-tree-vectorize"))) bool fenv_decode(ULONG v, unsigned *x87, unsigned *sse)
 {
     *x87 = *sse = 0;
     for (const FenvBit &b : fenv_bits) {
@@ -259,7 +264,7 @@ bool fenv_decode(ULONG v, unsigned *x87, unsigned *sse)
     return fenv_encode(*x87, *sse) == v;
 }
 /* the flags of ex become x87 (x86) and sse, without trapping */
-void set_flags(unsigned ex, unsigned x87, unsigned sse)
+CDECL TT_NOSP void set_flags(unsigned ex, unsigned x87, unsigned sse)
 {
     set_mxcsr((get_mxcsr() & ~hw_from_ms_em(ex)) | hw_from_ms_em(sse & ex));
 #ifndef __x86_64__
@@ -272,7 +277,7 @@ void set_flags(unsigned ex, unsigned x87, unsigned sse)
 #endif
 }
 } /* namespace */
-static CDECL int ucrt_fegetenv(ms_fenv *e)
+static CDECL TT_NOSP int ucrt_fegetenv(ms_fenv *e)
 {
     if (!e) return 1;
     unsigned x = 0, s;
@@ -284,7 +289,7 @@ static CDECL int ucrt_fegetenv(ms_fenv *e)
     memcpy(e, &v, sizeof v);
     return 0;
 }
-static CDECL int ucrt_fesetenv(const ms_fenv *e)
+static CDECL TT_NOSP int ucrt_fesetenv(const ms_fenv *e)
 {
     if (!e) return 1;
     ms_fenv v;
@@ -297,7 +302,7 @@ static CDECL int ucrt_fesetenv(const ms_fenv *e)
     set_flags(FE_ALL | EM_DENORMAL, sx, ss);
     return 0;
 }
-static CDECL int ucrt_fegetexceptflag(ULONG *f, int ex)
+static CDECL TT_NOSP int ucrt_fegetexceptflag(ULONG *f, int ex)
 {
     if (!f) return 1;
     unsigned x, s;
@@ -306,7 +311,7 @@ static CDECL int ucrt_fegetexceptflag(ULONG *f, int ex)
     memcpy(f, &v, sizeof v);
     return 0;
 }
-static CDECL int ucrt_fesetexceptflag(const ULONG *f, int ex)
+static CDECL TT_NOSP int ucrt_fesetexceptflag(const ULONG *f, int ex)
 {
     unsigned m = (unsigned)ex & FE_ALL;
     if (!m) return 0;   /* f is not read (Windows: fesetexceptflag(NULL, 0) is 0) */
@@ -318,14 +323,14 @@ static CDECL int ucrt_fesetexceptflag(const ULONG *f, int ex)
     set_flags(m, x, s);
     return 0;
 }
-static CDECL int ucrt_feholdexcept(ms_fenv *e)
+static CDECL TT_NOSP int ucrt_feholdexcept(ms_fenv *e)
 {
     if (ucrt_fegetenv(e)) return 1;
     clear_hw();
     tt__controlfp(MCW_EM & ~EM_DENORMAL, MCW_EM & ~EM_DENORMAL);   /* non-stop: everything masked */
     return 0;
 }
-static CDECL int ucrt_feupdateenv(const ms_fenv *e)
+static CDECL TT_NOSP int ucrt_feupdateenv(const ms_fenv *e)
 {
     unsigned raised = tt__statusfp() & FE_ALL;
     if (ucrt_fesetenv(e)) return 1;
@@ -555,9 +560,10 @@ static CDECL short tt__dnorm(uint16_t *ps)
     memcpy(&u, ps, 8);
     uint64_t sign = u & (1ull << 63);
     uint64_t frac = u & ((1ull << 52) - 1ull);
-    if (!frac) return 0;
-    short shift = 0;
-    while (!(frac & (1ull << 52))) { frac <<= 1; shift--; }
+    short shift = 1;
+    if (frac) {
+        while (!(frac & (1ull << 52))) { frac <<= 1; shift--; }
+    }
     u = sign | (frac & ((1ull << 52) - 1ull));
     memcpy(ps, &u, 8);
     return shift;
@@ -672,9 +678,10 @@ static CDECL short tt__fdnorm(uint16_t *ps)
     memcpy(&u, ps, 4);
     uint32_t sign = u & (1u << 31);
     uint32_t frac = u & ((1u << 23) - 1u);
-    if (!frac) return 0;
-    short shift = 0;
-    while (!(frac & (1u << 23))) { frac <<= 1; shift--; }
+    short shift = 1;
+    if (frac) {
+        while (!(frac & (1u << 23))) { frac <<= 1; shift--; }
+    }
     u = sign | (frac & ((1u << 23) - 1u));
     memcpy(ps, &u, 4);
     return shift;

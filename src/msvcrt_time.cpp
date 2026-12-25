@@ -530,6 +530,28 @@ struct TimeDataU8 {
 };
 static_assert(offsetof(crt_lc_time_data, ww_caltype) == TimeDataU8::count * sizeof(char *), "narrow strings of __crt_lc_time_data");
 static_assert(offsetof(crt_lc_time_data, W_ww_locale_name) - offsetof(crt_lc_time_data, W_wday_abbr) == TimeDataU8::count * sizeof(WCHAR *), "wide strings of __crt_lc_time_data");
+struct TimeDataNarrowU8 {
+    crt_lc_time_data d;
+    std::vector<std::string> owned;
+    TimeDataNarrowU8(const crt_lc_time_data *s, unsigned cp)
+    {
+        memset(&d, 0, sizeof d);
+        d.ww_caltype = s->ww_caltype;
+        char **dst = (char **)&d;
+        char *const *src = (char *const *)s;
+        owned.reserve(TimeDataU8::count);
+        for (int i = 0; i < TimeDataU8::count; i++) {
+            const char *p = src[i];
+            if (!p) continue;
+            size_t len = strlen(p);
+            if (is_ascii(p, len)) { dst[i] = const_cast<char *>(p); continue; }
+            std::u16string w = crt_to_wide(cp, p, len);
+            owned.emplace_back(crt_to_narrow(65001, (const WCHAR *)w.data(), w.size()));
+            dst[i] = owned.back().data();
+        }
+    }
+    TimeDataNarrowU8(const TimeDataNarrowU8 &) = delete;
+};
 }
 /* msvcrt.dll (and msvcr*): the block's narrow strings. A caller's block never counts as the "C" locale's. */
 static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc)
@@ -542,7 +564,14 @@ static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *
     memcpy(b, out.c_str(), out.size() + 1);
     return out.size();
 }
-static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc) { return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc, true, lc ? crt_time_cp(nullptr) : 65001, false); }
+static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc)
+{
+    if (!lc || !b || !n || !f) return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc, true, 65001, false);
+    unsigned cp = crt_time_cp(nullptr);
+    if (cp == 65001) return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc, true, 65001, false);
+    TimeDataNarrowU8 td((const crt_lc_time_data *)lc, cp);
+    return wformat_time(b, n, f, t, &td.d, true, 65001, false);
+}
 static CDECL size_t ucrt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc)
 {
     if (!lc) return format_time_cp(b, n, f, t, nullptr, true, nullptr, true, CRT_SHARED, true);

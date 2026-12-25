@@ -806,17 +806,30 @@ int read_utf8(ioinfo *i, WCHAR *buf, unsigned count)
     DWORD pos = 0, got = 0;
     int64_t moved = 0;   /* how far this read moves the file pointer */
     for (int k = 0; k < 3 && i->lookahead[k] != '\n'; k++) { b[pos++] = i->lookahead[k]; i->lookahead[k] = '\n'; }
-    if (!rf(h, b + pos, size - pos, &got)) {
-        if (!pos) return read_fail(i);
-        got = 0;
-    } else if (!pos && !got) return 0;
-    pos += got;
-    moved = got;
+    DWORD k = 0;
+    for (;;) {
+        DWORD want = size - pos;
+        if (!want) { k = pos; break; }
+        if (!rf(h, b + pos, want, &got)) {
+            if (!pos) return read_fail(i);
+            if (GetLastError_p()() == 109 /* ERROR_BROKEN_PIPE */) i->wxflag |= WX_ATEOF;
+            k = pos;
+            break;
+        }
+        if (!got) {
+            if (!pos) return 0;
+            k = pos;
+            break;
+        }
+        pos += got;
+        moved += got;
+        /* an incomplete last character waits for the next read */
+        k = pos - 1;
+        while (k > 0 && k + 4 > pos && ((unsigned char)b[k] & 0xc0) == 0x80) k--;   /* bug: k > pos - 4 wrapped for pos < 4 */
+        if (k + (DWORD)utf8_len((unsigned char)b[k]) <= pos) k += (DWORD)utf8_len((unsigned char)b[k]);
+        if (k > 0) break;
+    }
     if (b[0] == '\n') i->wxflag |= WX_READNL; else i->wxflag &= ~WX_READNL;
-    /* an incomplete last character waits for the next read */
-    DWORD k = pos - 1;
-    while (k > 0 && k + 4 > pos && ((unsigned char)b[k] & 0xc0) == 0x80) k--;   /* bug: k > pos - 4 wrapped for pos < 4 */
-    if (k + (DWORD)utf8_len((unsigned char)b[k]) <= pos) k += (DWORD)utf8_len((unsigned char)b[k]);
     if (pipe) { for (DWORD t = 0; t < 3 && k + t < pos; t++) i->lookahead[t] = b[k + t]; }
     else if (k < pos) { seek_back(i, (int)(pos - k)); moved -= pos - k; }
     pos = k;
@@ -1486,23 +1499,42 @@ bool alloc_buffer(const FView &f)
     f.cnt() = 0;
     return true;
 }
-/* printf and friends on an unbuffered terminal stdout/stderr write once, through a temporary buffer */
-char std_buffers[2][STD_BUFSIZ];
-bool add_std_buffer(const FView &f)
-{
-    if ((f.file() != 1 && f.file() != 2) || (f.flag() & (f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf())) || !tt__isatty(f.file())) return false;
-    f.ptr() = f.base() = std_buffers[f.file() - 1];
-    f.bufsiz() = f.cnt() = STD_BUFSIZ;
-    f.flag() |= f.fl_userbuf();
-    return true;
-}
-void remove_std_buffer(const FView &f)
-{
-    flush_buffer(f);
-    f.ptr() = f.base() = nullptr;
-    f.bufsiz() = f.cnt() = 0;
-    f.flag() &= ~f.fl_userbuf();
-}
+/* printf and friends on an unbuffered terminal stdout/stderr write once, through a temporary stack buffer
+ * (per-call so streams sharing fd 1/2 cannot race, and unwind-guarded so a fault detaches it) */
+struct StdBufHold {
+    void *fp;
+    bool active;
+    char buf[STD_BUFSIZ];
+    explicit StdBufHold(void *p) : fp(p), active(false)
+    {
+        FView f(p);
+        if ((f.file() == 1 || f.file() == 2) && !(f.flag() & (f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf())) && tt__isatty(f.file())) {
+            f.ptr() = f.base() = buf;
+            f.bufsiz() = f.cnt() = STD_BUFSIZ;
+            f.flag() |= f.fl_userbuf();
+            active = true;
+        }
+    }
+    static void detach(void *p)
+    {
+        FView f(p);
+        f.ptr() = f.base() = nullptr;
+        f.bufsiz() = f.cnt() = 0;
+        f.flag() &= ~f.fl_userbuf();
+    }
+    ~StdBufHold()
+    {
+        if (!active) return;
+        FView f(fp);
+        flush_buffer(f);
+        detach(fp);
+    }
+};
+struct StdBufGuard : StdBufHold {
+    tt_unwind_entry unwind;
+    __attribute__((always_inline)) explicit StdBufGuard(void *p)
+        : StdBufHold(p), unwind(active ? p : nullptr, [](void *s) { if (s && !tt_unwind_ending) detach(s); }) {}
+};
 bool buffered(const FView &f) { return f.flag() & (f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf()); }
 }
 
@@ -1833,10 +1865,9 @@ static CDECL int tt_fputws(const WCHAR *s, void *fp)
     FLock l(fp);
     size_t n = tt_wcslen(s);
     if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, fp) == n ? 0 : EOF_;
-    bool tmp = add_std_buffer(f);
+    StdBufGuard tmp(fp);
     bool ok = true;
     for (size_t k = 0; k < n && ok; k++) ok = tt__fputwc_nolock(s[k], fp) != WEOF_;
-    if (tmp) remove_std_buffer(f);
     return ok ? 0 : (int)WEOF_;
 }
 static CDECL int tt_puts(const char *s)
@@ -1846,10 +1877,8 @@ static CDECL int tt_puts(const char *s)
     FView f(fp);
     FLock l(fp);
     size_t n = strlen(s);
-    bool tmp = add_std_buffer(f);
-    int r = tt__fwrite_nolock(s, 1, n, fp) == n && tt__fwrite_nolock("\n", 1, 1, fp) == 1 ? 0 : EOF_;
-    if (tmp) remove_std_buffer(f);
-    return r;
+    StdBufGuard tmp(fp);
+    return tt__fwrite_nolock(s, 1, n, fp) == n && tt__fwrite_nolock("\n", 1, 1, fp) == 1 ? 0 : EOF_;
 }
 static CDECL int tt__putws(const WCHAR *s)
 {
@@ -1927,10 +1956,8 @@ extern "C" int tt_crt_write_file(void *fp, const char *s, size_t n)
     if (!fp) return fail_pmt(EINVAL_);
     FView f(fp);
     FLock l(fp);
-    bool tmp = add_std_buffer(f);
-    int r = tt__fwrite_nolock(s, 1, n, fp) == n ? (int)n : -1;
-    if (tmp) remove_std_buffer(f);
-    return r;
+    StdBufGuard tmp(fp);
+    return tt__fwrite_nolock(s, 1, n, fp) == n ? (int)n : -1;
 }
 extern "C" int tt_crt_write_file_w(void *fp, const WCHAR *s, size_t n)
 {
@@ -1943,10 +1970,9 @@ extern "C" int tt_crt_write_file_w(void *fp, const WCHAR *s, size_t n)
         DWORD done = 0;
         return n && !WriteConsoleW_p()(i->handle, s, (DWORD)n, &done, nullptr) ? -1 : (int)n;
     }
-    bool tmp = add_std_buffer(f);
+    StdBufGuard tmp(fp);
     int r = (int)n;
     for (size_t k = 0; k < n; k++) if (tt__fputwc_nolock(s[k], fp) == WEOF_) { r = -1; break; }
-    if (tmp) remove_std_buffer(f);
     return r;
 }
 
@@ -2738,9 +2764,8 @@ TT_D int d_fputs(const char *s, void *f)
         FLock l(f);
         if (D == CRT_SHARED || v.cnt() > 0 || !is_ccs(f)) {
             size_t n = strlen(s);
-            bool tmp = add_std_buffer(v);
+            StdBufGuard tmp(f);
             r = tt__fwrite_nolock(s, 1, n, f) == n ? 0 : EOF_;
-            if (tmp) remove_std_buffer(v);
         }
     }
     return __builtin_expect(r == -2, 0) ? refuse<D>(EINVAL_) : r;

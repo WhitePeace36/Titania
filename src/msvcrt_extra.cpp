@@ -597,12 +597,25 @@ template <crt_dll D> static CDECL int tt__localtime64_s(ms_tm *out, const int64_
     return 0;
 }
 static CDECL int tt__localtime32_s(ms_tm *out, const int32_t *t) { if (!t) return tt__localtime64_s<CRT_SHARED>(out, nullptr); int64_t v = *t; return tt__localtime64_s<CRT_SHARED>(out, &v); }
-static CDECL char *tt__strdate(char *b) { time_t s = time(nullptr); struct tm lt; localtime_r(&s, &lt); strftime(b, 9, "%m/%d/%y", &lt); return b; }
-static CDECL char *tt__strtime(char *b) { time_t s = time(nullptr); struct tm lt; localtime_r(&s, &lt); strftime(b, 9, "%H:%M:%S", &lt); return b; }
+static void crt_now_local(ms_tm *lt) { tt_crt_local_breakdown(tt_ft100_to_unix_sec(tt_kuser_system_time()), lt); }
+static CDECL char *tt__strdate(char *b)
+{
+    if (!b) { invalid(EINVAL_); return nullptr; }
+    ms_tm lt; crt_now_local(&lt);
+    snprintf(b, 9, "%02d/%02d/%02d", lt.mon + 1, lt.mday, ((lt.year % 100) + 100) % 100);
+    return b;
+}
+static CDECL char *tt__strtime(char *b)
+{
+    if (!b) { invalid(EINVAL_); return nullptr; }
+    ms_tm lt; crt_now_local(&lt);
+    snprintf(b, 9, "%02d:%02d:%02d", lt.hour, lt.min, lt.sec);
+    return b;
+}
 template <crt_dll D> static CDECL int tt__strdate_s(char *b, size_t n) { if (!b || !n) return crt_refuse<D>(EINVAL_); if (n < 9) { b[0] = 0; return crt_refuse<D>(ERANGE_); } tt__strdate(b); return 0; }
 template <crt_dll D> static CDECL int tt__strtime_s(char *b, size_t n) { if (!b || !n) return crt_refuse<D>(EINVAL_); if (n < 9) { b[0] = 0; return crt_refuse<D>(ERANGE_); } tt__strtime(b); return 0; }
-static CDECL WCHAR *tt__wstrdate(WCHAR *b) { char a[9]; tt__strdate(a); for (int i = 0; i < 9; i++) b[i] = (unsigned char)a[i]; return b; }
-static CDECL WCHAR *tt__wstrtime(WCHAR *b) { char a[9]; tt__strtime(a); for (int i = 0; i < 9; i++) b[i] = (unsigned char)a[i]; return b; }
+static CDECL WCHAR *tt__wstrdate(WCHAR *b) { if (!b) { invalid(EINVAL_); return nullptr; } char a[9]; tt__strdate(a); for (int i = 0; i < 9; i++) b[i] = (unsigned char)a[i]; return b; }
+static CDECL WCHAR *tt__wstrtime(WCHAR *b) { if (!b) { invalid(EINVAL_); return nullptr; } char a[9]; tt__strtime(a); for (int i = 0; i < 9; i++) b[i] = (unsigned char)a[i]; return b; }
 template <crt_dll D> static CDECL int tt__wstrdate_s(WCHAR *b, size_t n) { if (!b || !n) return crt_refuse<D>(EINVAL_); if (n < 9) { b[0] = 0; return crt_refuse<D>(ERANGE_); } tt__wstrdate(b); return 0; }
 template <crt_dll D> static CDECL int tt__wstrtime_s(WCHAR *b, size_t n) { if (!b || !n) return crt_refuse<D>(EINVAL_); if (n < 9) { b[0] = 0; return crt_refuse<D>(ERANGE_); } tt__wstrtime(b); return 0; }
 
@@ -706,20 +719,27 @@ template <bool U> static CDECL int wcrtomb_s_(size_t *ret, char *dst, size_t n, 
     uint32_t *st = state ? state : &own;
     if (ret) *ret = (size_t)-1;
     if (!dst && n) return invalid(EINVAL_);
+    if (!dst) { *st = 0; if (ret) *ret = 1; return 0; }
     if (unsigned lcp = crt_ctype_cp(nullptr, U); lcp != 65001) {   /* bug: always UTF-8 */
         *st = 0;
         char b[4]; int k = crt_wc_char(lcp, wc, b);
-        if (k < 0) { if (dst && n) dst[0] = '?'; return fail(EILSEQ_); }
-        if (dst) { if ((size_t)k > n) { if (n) dst[0] = 0; return fail(ERANGE_); } memcpy(dst, b, (size_t)k); }
+        if (k < 0) { if (n) dst[0] = '?'; return fail(EILSEQ_); }
+        if ((size_t)k > n) { if (n) dst[0] = 0; return fail(ERANGE_); }
+        memcpy(dst, b, (size_t)k);
         if (ret) *ret = (size_t)k;
         return 0;
     }
     unsigned cp = wc;
-    if (wc >= 0xD800 && wc <= 0xDBFF) { *st = wc; if (ret) *ret = 0; return 0; }
-    if (wc >= 0xDC00 && wc <= 0xDFFF) {
-        if (!*st) return fail(EILSEQ_);
+    if (*st) {
+        if (wc < 0xDC00 || wc > 0xDFFF || *st < 0xD800 || *st > 0xDBFF) { *st = 0; return fail(EILSEQ_); }
         cp = 0x10000 + ((*st - 0xD800) << 10) + (wc - 0xDC00);
         *st = 0;
+    } else if (wc >= 0xD800 && wc <= 0xDBFF) {
+        *st = wc;
+        if (ret) *ret = 0;
+        return 0;
+    } else if (wc >= 0xDC00 && wc <= 0xDFFF) {
+        return fail(EILSEQ_);
     }
     char b[4]; size_t k;
     if (cp < 0x80) { b[0] = (char)cp; k = 1; }
@@ -801,9 +821,17 @@ template <bool U> static CDECL size_t mbstrlen_l_(const char *s, void *loc)
     }
     for (size_t i = 0; s[i];) {
         unsigned char c = (unsigned char)s[i];
-        int len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        if (c < 0x80u) { i++; n++; continue; }
+        int len = c >= 0xC2u && c <= 0xDFu ? 2 : c >= 0xE0u && c <= 0xEFu ? 3 : c >= 0xF0u && c <= 0xF4u ? 4 : 0;
         if (!len) return fail(EILSEQ_), (size_t)-1;
-        for (int k = 1; k < len; k++) if (((unsigned char)s[i + k] & 0xC0) != 0x80) return fail(EILSEQ_), (size_t)-1;
+        uint32_t u = c & (0x7Fu >> len);
+        for (int k = 1; k < len; k++) {
+            unsigned char t = (unsigned char)s[i + k];
+            if ((t & 0xC0u) != 0x80u) return fail(EILSEQ_), (size_t)-1;
+            u = (u << 6) | (t & 0x3Fu);
+        }
+        if ((len == 3 && (u < 0x800u || (u >= 0xD800u && u <= 0xDFFFu))) || (len == 4 && (u < 0x10000u || u > 0x10FFFFu)))
+            return fail(EILSEQ_), (size_t)-1;
         i += (size_t)len; n++;
     }
     return n;
