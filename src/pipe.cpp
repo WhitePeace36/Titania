@@ -828,6 +828,13 @@ static inline dir_stream *slot_ds(ns *n, int slot, int dir)
     return n && slot >= 0 ? &((ns_page_ext *)n->pg)->ds[slot][dir] : nullptr;
 }
 static inline dir_stream *slot_ds(tt_pipe *p, int dir) { return slot_ds(p->n, p->slot, dir); }
+static inline void slot_ext_reset(ns *n, int slot)
+{
+    if (!n || slot < 0) return;
+    __atomic_store_n(slot_qw_bytes(n, slot, 0), 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(slot_qw_bytes(n, slot, 1), 0u, __ATOMIC_RELEASE);
+    memset(slot_ds(n, slot, 0), 0, 2 * sizeof(dir_stream));
+}
 uint32_t slot_state(tt_pipe *p) { ns_slot *s = slot_of(p); return s ? __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) : (uint32_t)S_CONNECTED; }
 /* the client end whose connection DisconnectNamedPipe ended */
 bool client_dropped(tt_pipe *p)
@@ -1266,21 +1273,27 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
         if (rr >= 0 || errno != EAGAIN) { int e = errno; unguard(p->n); errno = e; return rr; }
     }
     std::string path = spill_path(p->n, p->slot, gen, dir);
-    int sfd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int sfd = open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (sfd < 0) { int e = errno; unguard(p->n); errno = e; return -1; }
     struct stat st = {};
     spill_hdr h = { sizeof(spill_hdr), sizeof(spill_hdr) };
-    bool fresh = true;
-    if (fstat(sfd, &st) == 0 && (size_t)st.st_size >= sizeof(spill_hdr)) {
-        fresh = false;
+    const bool st_ok = fstat(sfd, &st) == 0;
+    const bool fresh = !st_ok || st.st_size == 0;
+    if (st_ok && (size_t)st.st_size >= sizeof(spill_hdr)) {
         if (!tt_pread_all(sfd, &h, sizeof h, 0) || h.head < sizeof(spill_hdr) || h.tail < h.head)
             h = { sizeof(spill_hdr), sizeof(spill_hdr) };
     }
     uint64_t pos = h.tail;
-    uint64_t end_pos = pos + (msg ? sizeof(uint32_t) : 0) + n;
-    /* Back small tmpfs spill files with 4 KB pages instead of 2 MB huge pages (CRS-1). */
-    bool ok = end_pos <= (uint64_t)SIZE_MAX &&
-              (end_pos <= (uint64_t)st.st_size || tt_fd_fill(sfd, (size_t)end_pos));
+    const uint64_t hdr_len = msg ? (uint64_t)sizeof(uint32_t) : 0u;
+    bool ok = true;
+    if ((uint64_t)n > (uint64_t)SIZE_MAX - hdr_len || pos > (uint64_t)SIZE_MAX - hdr_len - (uint64_t)n) {
+        errno = EFBIG;
+        ok = false;
+    } else {
+        /* Back small tmpfs spill files with 4 KB pages instead of 2 MB huge pages (CRS-1);
+         * tt_fd_fill has a SEEK_HOLE fast path when already backed. */
+        ok = tt_fd_fill(sfd, (size_t)(pos + hdr_len + (uint64_t)n));
+    }
     if (ok && msg) {
         uint32_t mlen = (uint32_t)n;
         ok = tt_pwrite_all(sfd, &mlen, sizeof mlen, pos);
@@ -1295,6 +1308,7 @@ template <class F> ssize_t spill_put(tt_pipe *p, const void *buf, size_t n, bool
         ok = tt_pwrite_all(sfd, &h, sizeof h, 0);
     }
     int we = errno;
+    if (!ok && !fresh) (void)!ftruncate(sfd, st.st_size);
     close(sfd);
     if (!ok && fresh) unlink(path.c_str());
     if (ok) __atomic_or_fetch(&sl->c_sqos, sp_bit, __ATOMIC_SEQ_CST);
@@ -5250,6 +5264,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     __atomic_store_n(&s->pw_flags, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->s_rd_pend, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->c_rd_pend, 0u, __ATOMIC_RELEASE);
+    slot_ext_reset(n, slot);
     __atomic_store_n(&s->state, (uint32_t)S_LISTENING, __ATOMIC_RELEASE);
     bump(n);
     unguard(n);
@@ -5370,6 +5385,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     const bool rearmed = s->state == S_DISCONNECTED;
     if (rearmed) {   /* takes a client again, after the instances listening already */
         if (p->listen_fd < 0 && !server_bind_listen_locked(p)) { unguard(p->n); tt_set_last_error(ERROR_INVALID_FUNCTION_); return trace_ret(FALSE); }
+        slot_ext_reset(p->n, p->slot);
         s->listen_seq = __atomic_add_fetch(&p->n->pg->seq, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&s->state, (uint32_t)S_LISTENING, __ATOMIC_RELEASE);
         bump(p->n);
@@ -5490,8 +5506,7 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     __atomic_store_n(&s->pw_off, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->s_rd_pend, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&s->c_rd_pend, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(slot_qw_bytes(p, 0), 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(slot_qw_bytes(p, 1), 0u, __ATOMIC_RELEASE);
+    slot_ext_reset(p->n, p->slot);
     std::string stale_sp = pw_sidecar_path(p->n, p->slot, s->gen);
     unlink(stale_sp.c_str());
     unlink(tok_sidecar_path(p->n, p->slot, s->gen).c_str());
@@ -5671,9 +5686,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sl->s_rd_pend, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sl->c_rd_pend, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(slot_qw_bytes(n, slot, 0), 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(slot_qw_bytes(n, slot, 1), 0u, __ATOMIC_RELEASE);
-        memset(slot_ds(n, slot, 0), 0, 2 * sizeof(dir_stream));
+        slot_ext_reset(n, slot);
         /* PCP-6: publish client token sidecar before S_CONNECTED/connect() so an immediate
          * static-SQOS ImpersonateNamedPipeClient after accept4() always finds it. */
         const bool tok_xproc = given != 0 || __atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) != (uint32_t)tt_self_pid();

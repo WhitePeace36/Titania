@@ -12282,3 +12282,6 @@ src/safe_util.cpp                    ^test_huge_files_1440\b
 src/user32_xlate.cpp                 ^test_h8_w1c_dircache_ipc_1440\b
 src/util/cache_file.h                ^test_huge_files_1440\b
 tests/test_h8_w1c_dircache_ipc_1440.c ^test_h8_w1c_dircache_ipc_1440\b
+src/pipe.cpp            ^test_pipe_crs1_tpn7_1440\b
+tests/test_pipe_crs1_tpn7_1440.c    ^test_pipe_crs1_tpn7_1440\b
+tests/test_pipe_crs1_tpn7_1440.py   ^test_pipe_crs1_tpn7_1440\b
