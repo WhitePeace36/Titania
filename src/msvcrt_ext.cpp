@@ -714,7 +714,7 @@ static CDECL int tt__winput_s(void *stream, const WCHAR *fmt, void *ap)
 {
     auto fn = (int (CDECL *)(uint64_t, void *, const WCHAR *, void *, void *))
         tt_builtin_lookup("ucrtbase", "__stdio_common_vfwscanf");
-    return fn ? fn(1ull /* _CRT_INTERNAL_SCANF_SECURECRT */, stream, fmt, nullptr, ap) : -1;
+    return fn ? fn(3ull /* _CRT_INTERNAL_SCANF_SECURECRT | _CRT_INTERNAL_SCANF_LEGACY_WIDE_SPECIFIERS */, stream, fmt, nullptr, ap) : -1;
 }
 
 static CDECL WCHAR *tt_cgetws_fwd(WCHAR *s)

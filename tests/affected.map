@@ -13449,3 +13449,11 @@ src/file_reparse.cpp                 ^test_h13_w6a3_fs_reg_1440\b
 src/loader_api.cpp                   ^test_h13_w6a3_fs_reg_1440\b
 src/registry.cpp                     ^test_h13_w6a3_fs_reg_1440\b
 tests/test_h13_w6a3_fs_reg_1440.c    ^test_h13_w6a3_fs_reg_1440\b
+# test_h13_w6b1_scanf_eh_1440: Hunt-13 Wave 6B-1 (H13E-1, H13E-3, H13E-4, H13E-8, H13E-10)
+src/msvcrt_scanf.cpp                 ^test_h13_w6b1_scanf_eh_1440\b
+src/msvcrt_ext.cpp                   ^test_h13_w6b1_scanf_eh_1440\b
+src/vcruntime.cpp                    ^test_h13_w6b1_scanf_eh_1440\b
+src/msvcrt.cpp                       ^test_h13_w6b1_scanf_eh_1440\b
+src/cxx_eh64.cpp                     ^test_h13_w6b1_scanf_eh_1440\b
+src/msvcrt_eh32.cpp                  ^test_h13_w6b1_scanf_eh_1440\b
+tests/test_h13_w6b1_scanf_eh_1440.c  ^test_h13_w6b1_scanf_eh_1440\b

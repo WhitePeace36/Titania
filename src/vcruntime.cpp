@@ -10,6 +10,7 @@
  * from the vtable at obj + vfdelta, so classes whose vfptr is not at offset 0 cast correctly.
  */
 #include "titania.h"
+#include "util/peek_len.h"
 #ifdef __x86_64__
 #include "cxx_throw.h"
 #endif
@@ -217,11 +218,11 @@ bool peek_bytes(const void *p, void *out, size_t n)
 }
 template <class T> bool peek(const void *p, T *out) { static_assert(sizeof(T) >= sizeof(size_t), ""); return peek_bytes(p, out, sizeof(T)); }
 bool peek_ptr(const void *p, const void **out) { size_t w; if ((ULONG_PTR)p < 0x10000 || !peek_word(p, &w)) return false; *out = (const void *)w; return true; }
-/* a type descriptor that can be compared: its first word and the start of its name are readable */
+/* a type descriptor that can be compared: its first word and NUL-terminated name are readable */
 bool td_readable(const type_info_ *t)
 {
-    size_t w;
-    return (ULONG_PTR)t >= 0x10000 && peek_word(t, &w) && peek_word(t->data.decorated, &w);
+    size_t w, len;
+    return (ULONG_PTR)t >= 0x10000 && peek_word(t, &w) && tt_peek_len(t->data.decorated, &len);
 }
 /* The RTTI of a vftable is static data in its module: once its whole walk (locator, type descriptor,
  * hierarchy, base descriptors and their type descriptors) was read safely, the vftable goes into a small
@@ -266,8 +267,8 @@ static WINAPI __attribute__((noinline, cold)) bool validate_vftable(const void *
     for (UINT i = 0; i < h.count; i++) {
         base_desc_t bd;
 #ifdef __x86_64__
-        UINT rv[2];
-        if (!peek_bytes(bases + i, rv, sizeof(size_t)) || !peek(R<base_desc_t>(base, rv[0]), &bd) || !td_readable(R<type_info_>(base, bd.type_descriptor))) return false;
+        UINT rv;
+        if ((ULONG_PTR)(bases + i) < 0x10000 || !tt_peek_u32(bases + i, &rv) || !peek(R<base_desc_t>(base, rv), &bd) || !td_readable(R<type_info_>(base, bd.type_descriptor))) return false;
 #else
         const void *bp;
         if (!peek_ptr(h.bases + i, &bp) || !peek(bp, &bd) || !td_readable(bd.type_descriptor)) return false;
@@ -303,10 +304,11 @@ const type_info_ *col_type(const col_t *c)
 }
 static WINAPI __attribute__((noinline, cold)) bool checked_vbase_this_pointer(const this_ptr_offsets *off, char *complete, void **out)
 {
-    const void *vbt; int disp[2];
+    const void *vbt; uint32_t udisp;
     if (!peek_ptr(complete + off->vbase_descr, &vbt)) return false;
-    if (!peek_bytes((const char *)vbt + off->vbase_offset, disp, sizeof(size_t) > sizeof(int) ? sizeof(size_t) : sizeof(int))) return false;
-    *out = complete + off->vbase_descr + disp[0] + off->this_offset;
+    const char *dp = (const char *)vbt + off->vbase_offset;
+    if ((ULONG_PTR)vbt < 0x10000 || (ULONG_PTR)dp < 0x10000 || !tt_peek_u32(dp, &udisp)) return false;
+    *out = complete + off->vbase_descr + (int)udisp + off->this_offset;
     return true;
 }
 #ifdef __x86_64__

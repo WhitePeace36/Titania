@@ -1001,7 +1001,7 @@ static CDECL int tt___uncaught_exceptions(void) { return eh_tls.processing_throw
 /* a filter that tells whether ptrs is a C++ exception "type" catches (__CxxExceptionFilter) */
 static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ptrs, const type_info_ *ti, int flags, void **copy)
 {
-    if (!ptrs) return 0;
+    if (!ptrs || !ptrs->ExceptionRecord) return 0;
     EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
     if (rec->ExceptionCode == CXX_EXCEPTION && !rec->ExceptionInformation[1] && !rec->ExceptionInformation[2] && cdepth) rec = &cstack[cdepth - 1].rec;
     if (!is_cxx(rec)) return 0;
@@ -1015,7 +1015,7 @@ static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ptrs, const type_in
 }
 static CDECL BOOL tt___CxxDetectRethrow(EXCEPTION_POINTERS *ptrs)
 {
-    if (!ptrs) return FALSE;
+    if (!ptrs || !ptrs->ExceptionRecord) return FALSE;
     EXCEPTION_RECORD *rec = ptrs->ExceptionRecord;
     if (rec->ExceptionCode == CXX_EXCEPTION && rec->NumberParameters >= 3 && rec->ExceptionInformation[0] == MAGIC_VC6 && !rec->ExceptionInformation[2]) {
         if (cdepth) { cstack[cdepth - 1].rethrown = true; ptrs->ExceptionRecord = &cstack[cdepth - 1].rec; }

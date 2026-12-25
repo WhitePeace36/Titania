@@ -600,7 +600,7 @@ static CDECL BOOL tt___CxxDetectRethrow(EXCEPTION_POINTERS *ep)
 /* /EHa filters: does the exception match catch type 'ti' (NULL: any)? */
 static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ep, const type_info_ *ti, int flags, void **copy)
 {
-    if (!ep || !is_cxx(ep->ExceptionRecord)) return 0;
+    if (!ep || !ep->ExceptionRecord || !is_cxx(ep->ExceptionRecord)) return 0;
     const cxx_exception_type *exc = (const cxx_exception_type *)ep->ExceptionRecord->ExceptionInformation[2];
     if (!exc) return 0;
     catchblock_info cb = { (UINT)flags, ti, 0, NULL };
@@ -674,7 +674,7 @@ static CDECL se_translator_t tt__set_se_translator(se_translator_t f) { se_trans
 static CDECL int tt___FrameUnwindFilter(EXCEPTION_POINTERS *ep)
 {
     DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
-    if (code == CXX_EXCEPTION) { eh_tls.processing_throw = 0; tt_log("C++ exception thrown during unwinding: terminate\n"); tt_exit_process(3); }
+    if (code == CXX_EXCEPTION) { eh_tls.processing_throw = 0; tt_log("C++ exception thrown during unwinding: terminate\n"); crt_terminate(); }
     if ((code == 0xE0434F4Du || code == 0xE0434352u) && eh_tls.processing_throw > 0) eh_tls.processing_throw--;
     return 0;
 }

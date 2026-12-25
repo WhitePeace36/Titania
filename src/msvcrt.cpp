@@ -19,6 +19,7 @@
 #include "crt_locale.h"
 #include "crt_x87.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/leaf.h"
 #include "util/mem_block.h"
 #include "util/page_scan.h"
@@ -2010,11 +2011,25 @@ typedef void (CDECL *onexit_fn)(void);
 static CDECL onexit_fn tt___dllonexit(onexit_fn fn, onexit_fn **begin, onexit_fn **end)
 {
     if (!fn || !begin || !end) return NULL;
-    size_t n = *begin ? (size_t)(*end - *begin) : 0;
-    onexit_fn *t = (onexit_fn *)tt_heap_realloc(*begin, (n + 1) * sizeof *t, false);
-    if (!t) return NULL;
-    t[n] = fn; *begin = t; *end = t + n + 1;
-    return fn;
+    tt__lock(8);   /* _EXIT_LOCK1 */
+    onexit_fn ret = NULL;
+    void *b_raw = NULL, *e_raw = NULL;
+    if (tt_peek_ptr(begin, &b_raw) && tt_peek_ptr(end, &e_raw) &&
+        tt_mem_writable(begin, sizeof *begin) && tt_mem_writable(end, sizeof *end)) {
+        onexit_fn *b = (onexit_fn *)b_raw, *e = (onexit_fn *)e_raw;
+        if (!b || (e >= b && (((uintptr_t)e - (uintptr_t)b) % sizeof *b) == 0)) {
+            size_t n = b ? (size_t)(e - b) : 0;
+            if (n < SIZE_MAX / sizeof *b) {
+                onexit_fn *t = (onexit_fn *)tt_heap_realloc(b, (n + 1) * sizeof *t, false);
+                if (t) {
+                    t[n] = fn;
+                    if (tt_poke(begin, t) && tt_poke(end, t + n + 1)) ret = fn;
+                }
+            }
+        }
+    }
+    tt__unlock(8);
+    return ret;
 }
 template <crt_dll D> static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n)
 {
