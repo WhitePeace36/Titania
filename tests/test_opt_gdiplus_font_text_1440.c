@@ -714,9 +714,14 @@ static void test_placement_count(void)
     CHECK(GetCharacterPlacementW(d.dc, w, 4000, 0, &rw, 0) && rw.nGlyphs == 4000 && !memcmp(out, w, sizeof w));
     for (int i = 0; i < 20; i++) {
         char small[16];
+        memset(small, 0x5A, sizeof small);
         GCP_RESULTSA ra = { sizeof ra };
         ra.lpOutString = small;
-        CHECK(GetCharacterPlacementA(d.dc, a, 4000, 0, &ra, 0));
+        ra.nMaxFit = 77;
+        SetLastError(0);
+        /* Win11 26100 (sweep312): GetCharacterPlacementA with nGlyphs 0 returns 0, GLE 87, nothing written */
+        CHECK(!GetCharacterPlacementA(d.dc, a, 4000, 0, &ra, 0) && GetLastError() == ERROR_INVALID_PARAMETER &&
+              ra.nGlyphs == 0 && ra.nMaxFit == 77 && small[0] == 0x5A && small[15] == 0x5A);
     }
     dib_free(&d);
 }

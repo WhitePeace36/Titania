@@ -596,18 +596,27 @@ public:
     HRESULT WINAPI Clone(IEnumFilters_ **out) override;
 };
 
+static void release_com_safe_undo(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+static void unpin_filter_box_undo(void *p) { static_cast<FilterBox *>(p)->unpin(); }
+static void unpin_com_box_q_undo(void *p) { static_cast<ComBoxQ *>(p)->unpin(); }
+
 std::vector<IPin_ *> filter_pins(IBaseFilter_ *f, int dir /* -1: all */)
 {
     std::vector<IPin_ *> v;
     IEnumPins_ *e = nullptr;
     if (f->EnumPins(&e) < 0 || !e) return v;
-    IPin_ *p; ULONG got;
+    tt::CallRefs refs;
+    refs.hold(e, release_com_safe_undo);
+    IPin_ *p = nullptr; ULONG got = 0;
     while (e->Next(1, &p, &got) == S_OK && got == 1) {
+        if (!p) continue;
+        refs.hold(p, release_com_safe_undo);
         PIN_DIRECTION d;
         if (dir < 0 || (p->QueryDirection(&d) >= 0 && (int)d == dir)) v.push_back(p);
-        else p->Release();
+        else refs.undo(p);
+        p = nullptr;
     }
-    e->Release();
+    for (auto *kp : v) refs.give(kp);
     return v;
 }
 void release_all(std::vector<IPin_ *> &v) { for (auto *p : v) p->Release(); v.clear(); }
@@ -1931,21 +1940,22 @@ public:
         *f = nullptr;
         if (!moniker || !tt_probe_com_iface(moniker)) return E_POINTER;
         if (ctx && !tt_probe_com_iface(ctx)) return E_POINTER;
+        tt::CallRefs refs;
         IMoniker_q *mk = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall ac; hr = moniker->QueryInterface(IID_IMoniker_q, (void **)&mk); }
         if (hr < 0 || !mk) return hr < 0 ? hr : E_NOINTERFACE;
-        if (!tt_probe_com_iface(mk, 9, true)) { tt::com_release_safe(mk); return E_FAIL; }
+        refs.hold(mk, release_com_safe_undo);
+        if (!tt_probe_com_iface(mk, 9, true)) return E_FAIL;
         IBaseFilter_ *flt = nullptr;
         { tt::AppCall ac; hr = mk->BindToObject(ctx, nullptr, IID_IBaseFilter, (void **)&flt); }
-        tt::com_release_safe(mk);
+        refs.undo(mk);
         if (hr < 0 || !flt) return hr < 0 ? hr : E_FAIL;
+        refs.hold(flt, release_com_safe_undo);
         if (!tt_probe_com_iface(flt)) return E_FAIL;
         hr = AddFilter(flt, name);
-        if (hr < 0) {
-            tt::com_release_safe(flt);
-            return hr;
-        }
+        if (hr < 0) return hr;
+        refs.give(flt);
         *f = flt;
         return S_OK;
     }
@@ -3927,30 +3937,36 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
     if (pUsing && !tt_probe_com_iface(pUsing)) return E_POINTER;
     if (pmt && !tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
     if (hAbort && w32.WaitForSingleObject && w32.WaitForSingleObject(hAbort, 0) == 0) return E_ABORT;
+    tt::CallRefs refs;
     IPin_ *out = nullptr, *in = nullptr;
     if (pOut) {
         if (!tt::com_addref_safe(pOut)) return E_POINTER;
         out = pOut;
+        refs.hold(out, release_com_safe_undo);
     } else {
         HRESULT chr = VFW_E_NOT_CONNECTED;
         { tt::AppCall ac; chr = pIn->ConnectedTo(&out); }
-        if (chr < 0 || !out || !tt_probe_com_iface(out)) { tt::com_release_safe(out); return VFW_E_NOT_CONNECTED; }
+        if (out) refs.hold(out, release_com_safe_undo);
+        if (chr < 0 || !out || !tt_probe_com_iface(out)) return VFW_E_NOT_CONNECTED;
     }
     if (pIn) {
-        if (!tt::com_addref_safe(pIn)) { tt::com_release_safe(out); return E_POINTER; }
+        if (!tt::com_addref_safe(pIn)) return E_POINTER;
         in = pIn;
+        refs.hold(in, release_com_safe_undo);
     } else {
         HRESULT chr = VFW_E_NOT_CONNECTED;
         { tt::AppCall ac; chr = out->ConnectedTo(&in); }
-        if (chr < 0 || !in || !tt_probe_com_iface(in)) { tt::com_release_safe(in); tt::com_release_safe(out); return VFW_E_NOT_CONNECTED; }
+        if (in) refs.hold(in, release_com_safe_undo);
+        if (chr < 0 || !in || !tt_probe_com_iface(in)) return VFW_E_NOT_CONNECTED;
     }
-    auto disc_pin = [](IPin_ *p) {
+    auto disc_pin = [&](IPin_ *p) {
         IPin_ *peer = nullptr;
         HRESULT chr = E_FAIL;
         { tt::AppCall ac; chr = p->ConnectedTo(&peer); }
         if (chr >= 0 && peer) {
+            refs.hold(peer, release_com_safe_undo);
             if (tt_probe_com_iface(peer)) { tt::AppCall ac; peer->Disconnect(); }
-            tt::com_release_safe(peer);
+            refs.undo(peer);
         }
         { tt::AppCall ac; p->Disconnect(); }
     };
@@ -3962,10 +3978,12 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
         RemoveFilterFromCache(pUsing);
         if (!g->has_filter_locked(pUsing)) {
             hr = g->AddFilter(pUsing, nullptr);
-            if (hr < 0) { tt::com_release_safe(out); tt::com_release_safe(in); return hr; }
+            if (hr < 0) return hr;
         }
         std::vector<IPin_ *> ins = filter_pins(pUsing, PINDIR_INPUT);
+        for (auto *ip : ins) refs.hold(ip, release_com_safe_undo);
         std::vector<IPin_ *> outs = filter_pins(pUsing, PINDIR_OUTPUT);
+        for (auto *op : outs) refs.hold(op, release_com_safe_undo);
         hr = VFW_E_CANNOT_CONNECT;
         for (auto *ip : ins) {
             if (is_connected(ip)) continue;
@@ -3980,15 +3998,11 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
             if (ok2) break;
             disc_pin(out);
         }
-        release_all(ins);
-        release_all(outs);
     } else if (direct || pmt) {
         hr = g->ConnectDirect(out, in, pmt);
     } else {
         hr = g->Connect(out, in);
     }
-    tt::com_release_safe(out);
-    tt::com_release_safe(in);
     return hr;
 }
 HRESULT GraphConfigImpl::Reconfigure(void *pCb, void *pvCtx, DWORD flags, HANDLE hAbort)
@@ -4006,10 +4020,13 @@ HRESULT GraphConfigImpl::Reconfigure(void *pCb, void *pvCtx, DWORD flags, HANDLE
 HRESULT GraphConfigImpl::AddFilterToCache(IBaseFilter_ *pFilter)
 {
     if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
-    std::vector<IPin_ *> pins = filter_pins(pFilter, -1);
     bool any_conn = false;
-    for (auto *p : pins) if (is_connected(p)) { any_conn = true; break; }
-    release_all(pins);
+    {
+        tt::CallRefs refs;
+        std::vector<IPin_ *> pins = filter_pins(pFilter, -1);
+        for (auto *p : pins) refs.hold(p, release_com_safe_undo);
+        for (auto *p : pins) if (is_connected(p)) { any_conn = true; break; }
+    }
     if (any_conn) return VFW_E_ALREADY_CONNECTED;
     if (g->has_filter_locked(pFilter)) {
         HRESULT hr = g->RemoveFilter(pFilter);
@@ -4081,9 +4098,11 @@ HRESULT GraphConfigImpl::PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort
     HRESULT hr = E_FAIL;
     { tt::AppCall ac; hr = pOut->QueryDirection(&dir); }
     if (hr < 0 || dir != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
+    tt::CallRefs refs;
     IPin_ *peer = nullptr;
     { tt::AppCall ac; hr = pOut->ConnectedTo(&peer); }
-    if (hr < 0 || !peer || !tt_probe_com_iface(peer)) { tt::com_release_safe(peer); return VFW_E_NOT_CONNECTED; }
+    if (peer) refs.hold(peer, release_com_safe_undo);
+    if (hr < 0 || !peer || !tt_probe_com_iface(peer)) return VFW_E_NOT_CONNECTED;
     IPinConnection_q *pc = nullptr;
     bool owned_pc = false;
     if (pConn) {
@@ -4092,17 +4111,17 @@ HRESULT GraphConfigImpl::PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort
         HRESULT qhr = E_NOINTERFACE;
         { tt::AppCall ac; qhr = peer->QueryInterface(IID_IPinConnection_q, (void **)&pc); }
         if (qhr >= 0 && pc) {
+            refs.hold(pc, release_com_safe_undo);
             if (tt_probe_com_iface(pc, 5, true)) owned_pc = true;
-            else { tt::com_release_safe(pc); pc = nullptr; }
+            else { refs.undo(pc); pc = nullptr; }
         }
     }
     if (pc) {
         tt::AppCall ac;
         pc->NotifyEndOfStream(nullptr);
     }
-    if (owned_pc && pc) tt::com_release_safe(pc);
+    if (owned_pc && pc) refs.undo(pc);
     { tt::AppCall ac; peer->EndOfStream(); }
-    tt::com_release_safe(peer);
     return S_OK;
 }
 HRESULT GraphConfigImpl::SetFilterFlags(IBaseFilter_ *pFilter, DWORD dwFlags)
@@ -4131,6 +4150,7 @@ HRESULT GraphConfigImpl::RemoveFilterEx(IBaseFilter_ *pFilter, DWORD flags)
     if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
     if (flags & ~1u /* REMFILTERF_LEAVECONNECTED */) return E_INVALIDARG;
     if (!(flags & 1u)) return g->RemoveFilter(pFilter);
+    tt::CallRefs refs;
     FilterBox *pin_box = nullptr;
     {
         tt::CallLock l(&g->lock_);
@@ -4139,6 +4159,7 @@ HRESULT GraphConfigImpl::RemoveFilterEx(IBaseFilter_ *pFilter, DWORD flags)
         pin_box = e->box;
         if (pin_box) pin_box->pin();
     }
+    if (pin_box) refs.hold(pin_box, unpin_filter_box_undo);
     { tt::AppCall ac; pFilter->JoinFilterGraph(nullptr, nullptr); }
     FilterBox *drop = nullptr;
     ComBoxQ *seek = nullptr;
@@ -4153,9 +4174,9 @@ HRESULT GraphConfigImpl::RemoveFilterEx(IBaseFilter_ *pFilter, DWORD flags)
             __atomic_add_fetch(&g->version_, 1, __ATOMIC_RELEASE);
         }
     }
-    if (pin_box) pin_box->unpin();
-    if (seek) seek->unpin();
-    if (drop) drop->unpin();
+    if (drop) refs.hold(drop, unpin_filter_box_undo);
+    if (seek) refs.hold(seek, unpin_com_box_q_undo);
+    if (pin_box) refs.undo(pin_box);
     return S_OK;
 }
 

@@ -1388,10 +1388,11 @@ static bool w32_read_sfnt_names(const WCHAR *nt_path, size_t wlen, std::string &
 static WINAPI ULONG tt_NtGdiMakeFontDir(DWORD embed, BYTE *buffer, UINT size, const WCHAR *path, UINT len)
 {
     if (!buffer || size < sizeof(W32_FONTDIR) || !w32_probe_w(buffer, size)) return 0;
-    if (!path || len <= sizeof(WCHAR) || (len & 1u) || !w32_probe_r(path, len)) return 0;
+    if (!path || len <= sizeof(WCHAR) || (len & 1u) ||
+        len > W32_MAX_FONT_PATH_CHARS * sizeof(WCHAR) || !w32_probe_r(path, len)) return 0;
     size_t wlen = len / sizeof(WCHAR);
-    if (path[wlen - 1] != 0) return 0;
     std::u16string path_copy((const char16_t *)path, wlen);
+    if (path_copy.back() != 0) return 0;
     const WCHAR *lpath = (const WCHAR *)path_copy.data();
     W32_FN(INT, "gdi32", AddFontResourceExW, const WCHAR *, DWORD, void *);
     W32_FN2(BOOL, "gdi32", RemoveFontResourceExW, const WCHAR *, DWORD, void *);
@@ -3663,7 +3664,12 @@ static WINAPI WORD tt_NtUserRegisterClassExWOW(const W32_WNDCLASSEXW *wc, UNICOD
     if (name && !w32_probe_us(name, true, nbuf, &nw)) return 0;
     W32_WNDCLASSEXW copy = *wc;
     copy.cbSize = sizeof(copy);
-    if (nw) copy.lpszClassName = nw;
+    if (nw) {
+        copy.lpszClassName = nw;
+    } else if ((uintptr_t)copy.lpszClassName > 0xFFFFu) {
+        if (!w32_probe_wstr(copy.lpszClassName, nbuf)) return 0;
+        copy.lpszClassName = (const WCHAR *)nbuf.c_str();
+    }
     if (menu_name) {
         if ((uintptr_t)menu_name <= 0xFFFFu) {
             copy.lpszMenuName = (const WCHAR *)menu_name;
@@ -3671,6 +3677,9 @@ static WINAPI WORD tt_NtUserRegisterClassExWOW(const W32_WNDCLASSEXW *wc, UNICOD
             if (!w32_probe_wstr((const WCHAR *)menu_name, mbuf)) return 0;
             copy.lpszMenuName = (const WCHAR *)mbuf.c_str();
         }
+    } else if ((uintptr_t)copy.lpszMenuName > 0xFFFFu) {
+        if (!w32_probe_wstr(copy.lpszMenuName, mbuf)) return 0;
+        copy.lpszMenuName = (const WCHAR *)mbuf.c_str();
     }
     bool ansi = (flags & 1u /* CSF_ANSIPROC */) != 0;
     if (ansi) {

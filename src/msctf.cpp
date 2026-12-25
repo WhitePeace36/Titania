@@ -2911,19 +2911,29 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
             focus = o_->focus_;
             pthread_mutex_unlock(&o_->lock_);
 
-            if (focus && tt_probe_com_iface(focus->ptr, 7, true)) {
+            auto *sh = sink.release_holder();
+            tt::UnwindUndo sink_guard(sh, ComBox<ITfKeyEventSink_>::unref_holder);
+            auto *fh = focus.release_holder();
+            tt::UnwindUndo focus_guard(fh, ComBox<ITfDocumentMgr_>::unref_holder);
+            if (fh && tt_probe_com_iface(fh->ptr, 7, true)) {
                 tt::AppCall app;
-                focus->ptr->GetTop(&top);
+                fh->ptr->GetTop(&top);
             }
+            focus_guard.end();
+            ComBox<ITfDocumentMgr_>::unref_holder(fh);
+            tt::UnwindUndo top_guard(top, [](void *p) { com_safe_release(static_cast<ITfContext_ *>(p)); });
             HRESULT hr = S_OK;
-            if (sink && tt_probe_com_iface(sink->ptr, 8, true)) {
+            if (sh && tt_probe_com_iface(sh->ptr, 8, true)) {
                 tt::AppCall app;
                 if (is_test)
-                    hr = is_down ? sink->ptr->OnTestKeyDown(top, wp, lp, pfEaten) : sink->ptr->OnTestKeyUp(top, wp, lp, pfEaten);
+                    hr = is_down ? sh->ptr->OnTestKeyDown(top, wp, lp, pfEaten) : sh->ptr->OnTestKeyUp(top, wp, lp, pfEaten);
                 else
-                    hr = is_down ? sink->ptr->OnKeyDown(top, wp, lp, pfEaten) : sink->ptr->OnKeyUp(top, wp, lp, pfEaten);
+                    hr = is_down ? sh->ptr->OnKeyDown(top, wp, lp, pfEaten) : sh->ptr->OnKeyUp(top, wp, lp, pfEaten);
             }
+            top_guard.end();
             com_safe_release(top);
+            sink_guard.end();
+            ComBox<ITfKeyEventSink_>::unref_holder(sh);
             return hr;
         }
     public:
@@ -4040,10 +4050,18 @@ public:
         old_sink = std::move(sink_);
         pthread_mutex_unlock(&lock_);
         if (!was_ended && old_sink && tt_probe_com_iface(old_sink->ptr, 4, true)) {
+            auto *sh = old_sink.release_holder();
+            tt::UnwindUndo sink_guard(sh, ComBox<ITfCompositionSink_>::unref_holder);
             AddRef();
-            tt::ComPtr<CompositionImpl> pin(this);
-            tt::AppCall app;
-            old_sink->ptr->OnCompositionTerminated(ec, this);
+            tt::UnwindUndo self_guard(this, [](void *p) { static_cast<CompositionImpl *>(p)->Release(); });
+            {
+                tt::AppCall app;
+                sh->ptr->OnCompositionTerminated(ec, this);
+            }
+            self_guard.end();
+            Release();
+            sink_guard.end();
+            ComBox<ITfCompositionSink_>::unref_holder(sh);
         }
         old_sink.reset();
     }
@@ -4672,16 +4690,26 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
         if (owned_stm) com_safe_release(stm);
         return E_INVALIDARG;
     }
-    std::vector<BYTE> wire(hdr.cb);
+    BYTE *wire = hdr.cb > 0 ? (BYTE *)malloc(hdr.cb) : nullptr;
+    if (hdr.cb > 0 && !wire) {
+        if (owned_stm) com_safe_release(stm);
+        return E_OUTOFMEMORY;
+    }
     ULONG got = 0;
     HRESULT rhr = S_OK;
     if (hdr.cb > 0) {
-        tt::AppCall app;
-        rhr = stm->Read(wire.data(), hdr.cb, &got);
+        tt::UnwindUndo stm_guard(owned_stm ? (void *)stm : nullptr, [](void *p) { com_safe_release(static_cast<ISeqStream_ *>(p)); });
+        tt::UnwindUndo wire_guard(wire, free);
+        {
+            tt::AppCall app;
+            rhr = stm->Read(wire, hdr.cb, &got);
+        }
+        wire_guard.end();
+        stm_guard.end();
     }
     if (owned_stm) com_safe_release(stm);
-    if (rhr < 0) return rhr;
-    if (got < 2) return S_OK;
+    if (rhr < 0) { free(wire); return rhr; }
+    if (got < 2) { free(wire); return S_OK; }
 
     VARIANT val; tt_VariantInit(&val);
     uint16_t vt = (uint16_t)wire[0] | ((uint16_t)wire[1] << 8);
@@ -4696,16 +4724,24 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
         uint32_t blen = (uint32_t)wire[2] | ((uint32_t)wire[3] << 8) | ((uint32_t)wire[4] << 16) | ((uint32_t)wire[5] << 24);
         if (blen <= got - 6 && (blen & 1u) == 0) {
             val.vt = VT_BSTR;
-            val.bstrVal = tt_SysAllocStringLen((const WCHAR *)(wire.data() + 6), blen / 2u);
+            val.bstrVal = tt_SysAllocStringLen((const WCHAR *)(wire + 6), blen / 2u);
         }
     }
+    free(wire);
     TfEditCookie ec = ctx ? ctx->current_active_cookie() : 0;
     if (val.vt != VT_EMPTY && ctx && ec) {
         auto *r = new (std::nothrow) RangeImpl(ctx, hdr.ichStart, end);
         if (r) {
-            tt::AppCall app;
-            pProp->SetValue(ec, r, &val);
+            tt::UnwindUndo bstr_guard(val.vt == VT_BSTR ? (void *)val.bstrVal : nullptr,
+                                      [](void *p) { if (p) tt_SysFreeString((BSTR)p); });
+            tt::UnwindUndo range_guard(r, [](void *p) { static_cast<RangeImpl *>(p)->Release(); });
+            {
+                tt::AppCall app;
+                pProp->SetValue(ec, r, &val);
+            }
+            range_guard.end();
             r->Release();
+            bstr_guard.end();
         }
     }
     tt_VariantClear(&val);
@@ -6002,6 +6038,7 @@ public:
         if (!SinkTable::read_refguid(rguid, &g)) return E_INVALIDARG;
         std::vector<GUID> list;
         if (ulCount > 0) {
+            if (ulCount > 65536u) return E_INVALIDARG;
             size_t bytes = 0;
             if (!ppcatidList || __builtin_mul_overflow((size_t)ulCount, sizeof(const GUID *), &bytes) ||
                 !tt_mem_readable(ppcatidList, bytes))

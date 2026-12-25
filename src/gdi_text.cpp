@@ -65,7 +65,15 @@ void ft_init()
 
 /* Fonts the program added. A memory resource (AddFontMemResourceEx) keeps one copy of its data,
  * shared by its faces and by the open FT_Faces made from it. */
-struct mem_font { std::vector<uint8_t> data; int refs = 0; };
+struct mem_font {
+    uint8_t *buf = nullptr;
+    size_t len = 0;
+    int refs = 0;
+    mem_font() = default;
+    ~mem_font() { free(buf); }
+    mem_font(const mem_font &) = delete;
+    mem_font &operator=(const mem_font &) = delete;
+};
 struct private_font {
     std::string family, sec_family, full, style, path, res_path;   /* path: font file for FreeType; res_path: registered path (e.g. .fot) */
     int index;
@@ -322,8 +330,8 @@ ft_file *open_file(const std::string &path, int index, mem_font *mem, bool allow
     if (unlock) {
         /* Pin mem_font across unlocked FreeType parse so RemoveFontMemResourceEx cannot free it. */
         if (mem) mem->refs++;
-        const uint8_t *mdata = mem ? mem->data.data() : nullptr;
-        FT_Long msize = mem ? (FT_Long)mem->data.size() : 0;
+        const uint8_t *mdata = mem ? mem->buf : nullptr;
+        FT_Long msize = mem ? (FT_Long)mem->len : 0;
         FT_Error err = -1;
         {
             gdi_unlock_scope u;
@@ -348,12 +356,18 @@ ft_file *open_file(const std::string &path, int index, mem_font *mem, bool allow
     } else {
         /* Always use a dedicated FT_Library so every ft_file can rasterize concurrently off gdi_lock. */
         if (FT_Init_FreeType(&own_lib)) return nullptr;
-        FT_Error err = mem ? FT_New_Memory_Face(own_lib, mem->data.data(), (FT_Long)mem->data.size(), index, &face)
+        FT_Error err = mem ? FT_New_Memory_Face(own_lib, mem->buf, (FT_Long)mem->len, index, &face)
                            : FT_New_Face(own_lib, path.c_str(), index, &face);
         if (err) { FT_Done_FreeType(own_lib); return nullptr; }
         if (mem) mem->refs++;
     }
-    ft_file *f = new ft_file();
+    ft_file *f = new (std::nothrow) ft_file();
+    if (!f) {
+        FT_Done_Face(face);
+        if (own_lib) FT_Done_FreeType(own_lib);
+        if (mem && !--mem->refs) delete mem;
+        return nullptr;
+    }
     f->id = ++file_ids;
     f->key = key; f->path = path; f->index = index; f->own_lib = own_lib; f->face = face; f->mem = mem; f->refs = 1;
     files[key] = f;
@@ -1012,7 +1026,8 @@ gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_
     face_key k = { file, em, xscale, mono, tahoma_metrics, marlett_metrics, vdmx_kind, synth_bold, synth_italic, vertical, alias_family, alias_style };
     auto it = faces.find(k);
     if (it != faces.end()) { it->second->refs++; return it->second; }
-    gdi_face *f = new gdi_face();
+    gdi_face *f = new (std::nothrow) gdi_face();
+    if (!f) return nullptr;
     file->refs++;
     if (!impl_init(f->main, file)) { delete f; return nullptr; }
     f->main.mono_render = mono;
@@ -2507,7 +2522,7 @@ static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, 
         gdi_guard g;
         ft_file *f = instance_file(id);
         if (!f) return FALSE;
-        if (f->mem) out.size = f->mem->data.size();
+        if (f->mem) out.size = f->mem->len;
         path = f->path;
     }
     struct stat st;
@@ -3524,20 +3539,35 @@ static WINAPI DWORD tt_GetCharacterPlacementW(HDC h, LPCWSTR s, int n, int max, 
 {
     if (!h || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Win11: no characters too */
     if (n < 0 || n > 16 * 1024 * 1024) { gdi_has_dc(h, true); return 0; }
-    bool maxext = flags & 0x100000 /* GCP_MAXEXTENT */;   /* then nMaxExtent counts, 0 too: only what fits is placed */
-    SIZE sz; std::vector<int> part((size_t)n); int fit = n;
-    if (!extent(h, s, n, false, max, max || maxext ? &fit : nullptr, part.data(), &sz)) return 0;
+    if (!s || !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    GCP_RESULTSW_ snap{};
     if (r) {
-        if (!r->nGlyphs) { r->nMaxFit = 0; tt_set_last_error(0); return 0; }   /* no places: nothing is written, whatever arrays there are (sweep144) */
-        int cnt = (int)std::min<UINT>((UINT)n, r->nGlyphs);
+        if (!tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        memcpy(&snap, r, sizeof snap);
+    }
+    bool maxext = flags & 0x100000 /* GCP_MAXEXTENT */;   /* then nMaxExtent counts, 0 too: only what fits is placed */
+    SIZE sz; tt::guest_array<int, 256> part((size_t)n); int fit = n;
+    if (!part.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (!extent(h, s, n, false, max, max || maxext ? &fit : nullptr, part.p, &sz)) return 0;
+    if (r) {
+        if (!snap.nGlyphs) { r->nMaxFit = 0; tt_set_last_error(0); return 0; }   /* no places: nothing is written, whatever arrays there are (sweep144) */
+        int cnt = (int)std::min<UINT>((UINT)n, snap.nGlyphs);
         if (maxext) cnt = std::min(cnt, fit);
-        for (int i = 0; i < cnt; i++) {
-            if (r->lpDx) r->lpDx[i] = part[i] - (i ? part[i - 1] : 0);
-            if (r->lpCaretPos) r->lpCaretPos[i] = i ? part[i - 1] : 0;
-            if (r->lpOrder) r->lpOrder[i] = (UINT)i;
-            if (r->lpOutString) r->lpOutString[i] = s[i];
+        if (cnt > 0 && ((snap.lpDx && !tt_mem_writable(snap.lpDx, (size_t)cnt * sizeof(int))) ||
+                        (snap.lpCaretPos && !tt_mem_writable(snap.lpCaretPos, (size_t)cnt * sizeof(int))) ||
+                        (snap.lpOrder && !tt_mem_writable(snap.lpOrder, (size_t)cnt * sizeof(UINT))) ||
+                        (snap.lpOutString && !tt_mem_writable(snap.lpOutString, (size_t)cnt * sizeof(WCHAR))) ||
+                        (snap.lpGlyphs && !tt_mem_writable(snap.lpGlyphs, (size_t)cnt * sizeof(WORD))))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
         }
-        if (r->lpGlyphs) get_glyph_indices_w(h, s, cnt, (WORD *)r->lpGlyphs, 0);
+        for (int i = 0; i < cnt; i++) {
+            if (snap.lpDx) snap.lpDx[i] = part.p[i] - (i ? part.p[i - 1] : 0);
+            if (snap.lpCaretPos) snap.lpCaretPos[i] = i ? part.p[i - 1] : 0;
+            if (snap.lpOrder) snap.lpOrder[i] = (UINT)i;
+            if (snap.lpOutString) snap.lpOutString[i] = s[i];
+        }
+        if (snap.lpGlyphs) get_glyph_indices_w(h, s, cnt, (WORD *)snap.lpGlyphs, 0);
         r->nGlyphs = (UINT)cnt; r->nMaxFit = fit;
     }
     return (DWORD)(sz.cx | (sz.cy << 16));
@@ -4517,7 +4547,7 @@ static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, bool
         FT_Face f;
         face_record r;
         if (!mem) record_file(&r, load_path, i);
-        if (mem ? FT_New_Memory_Face(lib, mem->data.data(), (FT_Long)mem->data.size(), i, &f) : FT_New_Face(lib, load_path.c_str(), i, &f)) break;
+        if (mem ? FT_New_Memory_Face(lib, mem->buf, (FT_Long)mem->len, i, &f) : FT_New_Face(lib, load_path.c_str(), i, &f)) break;
         int count = (int)f->num_faces;
         if (f->family_name && FT_IS_SCALABLE(f)) {
             std::string fam, sec_fam, full, sty;
@@ -4673,7 +4703,10 @@ static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, 
     }
     mem_font *mem = new (std::nothrow) mem_font();
     if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    mem->data.assign((uint8_t *)data, (uint8_t *)data + size);
+    mem->buf = (uint8_t *)malloc(size);
+    if (!mem->buf) { delete mem; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    memcpy(mem->buf, data, size);
+    mem->len = size;
     uintptr_t id = 0;
     int added = add_faces(nullptr, mem, false, true, &id);   /* (its faces own mem from there on) */
     if (!added) { delete mem; tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
@@ -5183,19 +5216,32 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
 {
     if (!h || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (n < 0 || !s || n > 16 * 1024 * 1024) { gdi_has_dc(h, true); return 0; }
+    if (!tt_mem_readable(s, (size_t)n)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    GCP_RESULTSA_ ra{};
+    if (r) {
+        if (!tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        memcpy(&ra, r, sizeof ra);
+        if (!ra.nGlyphs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Win11 26100 sweep312: 0, GLE 87, nothing written */
+        if (ra.lpOutString && !tt_mem_writable(ra.lpOutString, 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    }
     std::u16string w = acp_to_w(s, n);
     if (!r) return tt_GetCharacterPlacementW(h, (LPCWSTR)w.c_str(), (int)w.size(), max, nullptr, flags);
-    GCP_RESULTSW_ rw; memcpy(&rw, r, sizeof rw);
+    GCP_RESULTSW_ rw; memcpy(&rw, &ra, sizeof rw);
     /* at most one glyph per character: a garbage nGlyphs zero-filled gigabytes (or, 0xFFFFFFFF,
      * wrapped to an empty buffer the W call wrote through) */
-    rw.nGlyphs = r->nGlyphs ? std::min<UINT>(r->nGlyphs, (UINT)w.size()) : (UINT)w.size();   /* (0 is not recorded for this form) */
-    std::vector<WCHAR> outw;
-    if (r->lpOutString) { outw.resize(w.size() + 1); rw.lpOutString = outw.data(); }
+    rw.nGlyphs = std::min<UINT>(ra.nGlyphs, (UINT)w.size());
+    tt::guest_array<WCHAR, 256> outw(ra.lpOutString ? (size_t)rw.nGlyphs + 1u : 0);
+    if (ra.lpOutString) {
+        if (!outw.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        rw.lpOutString = outw.p;
+    }
     DWORD ret = tt_GetCharacterPlacementW(h, (LPCWSTR)w.c_str(), (int)w.size(), max, &rw, flags);
     if (ret) {
-        if (r->lpOutString) {
-            std::string a = w_to_acp((const char16_t *)outw.data(), (int)std::min<UINT>(rw.nGlyphs, (UINT)w.size()));
-            memcpy(r->lpOutString, a.data(), std::min<size_t>(a.size(), r->nGlyphs));
+        if (ra.lpOutString) {
+            std::string a = w_to_acp((const char16_t *)outw.p, (int)std::min<UINT>(rw.nGlyphs, (UINT)w.size()));
+            size_t copy_n = std::min<size_t>(a.size(), ra.nGlyphs);
+            if (copy_n && !tt_mem_writable(ra.lpOutString, copy_n)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+            if (copy_n) memcpy(ra.lpOutString, a.data(), copy_n);
         }
         r->nGlyphs = rw.nGlyphs; r->nMaxFit = rw.nMaxFit;
     }
