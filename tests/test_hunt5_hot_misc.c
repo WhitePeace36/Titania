@@ -361,21 +361,23 @@ static void test_hot_win32_paths(void)
     CHECK(GlobalFree(gm) == NULL, "GlobalFree moveable");
     void *gf0 = GlobalAlloc(GMEM_FIXED, 0);
     CHECK(gf0 != NULL && GlobalFree(gf0) == NULL, "GlobalAlloc(FIXED, 0)");
-    SetLastError(0);
-    CHECK(LocalFree((void *)(uintptr_t)0x10000) == (void *)(uintptr_t)0x10000 &&
-          GetLastError() == ERROR_NOACCESS, "LocalFree bad ptr -> ERROR_NOACCESS (gle=%lu)", (unsigned long)GetLastError());
+    void *bad_page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    CHECK(bad_page != NULL, "VirtualAlloc bad_page");
+    if (bad_page) {
+        void *bad_local = (char *)bad_page + 64; /* keep p - sizeof(size_t) inside PAGE_NOACCESS */
+        SetLastError(0);
+        CHECK(LocalFree(bad_local) == bad_local &&
+              GetLastError() == ERROR_NOACCESS, "LocalFree bad ptr -> ERROR_NOACCESS (gle=%lu)", (unsigned long)GetLastError());
+    }
 
     /* GetProcessHeaps TEB.LastStatusValue on bad pointer */
     if (pLastNt) {
-        void *bad_heaps = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
-        CHECK(bad_heaps != NULL, "VirtualAlloc bad_heaps");
-        if (bad_heaps) {
+        if (bad_page) {
             SetLastError(0);
-            DWORD hn = GetProcessHeaps(64, (PHANDLE)bad_heaps);
+            DWORD hn = GetProcessHeaps(64, (PHANDLE)bad_page);
             CHECK(hn == 0 && GetLastError() == ERROR_NOACCESS && (DWORD)pLastNt() == 0xC0000005u,
                   "GetProcessHeaps bad ptr hn=%lu gle=%lu nt=%#lx",
                   (unsigned long)hn, (unsigned long)GetLastError(), (unsigned long)pLastNt());
-            VirtualFree(bad_heaps, 0, MEM_RELEASE);
         }
 
         /* Wow64Disable/Revert/EnableWow64FsRedirection TEB.LastStatusValue */
@@ -404,6 +406,7 @@ static void test_hot_win32_paths(void)
 #endif
         }
     }
+    if (bad_page) VirtualFree(bad_page, 0, MEM_RELEASE);
 
     /* VariantClear / VariantCopy / SafeArrayCreateVector */
     VARIANT v1, v2;

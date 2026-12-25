@@ -575,8 +575,9 @@ static void test_delayload_and_loader(void)
 
     /* C1 + Minor #7: crafted in-memory PE tests (wrong-arch magic, bogus ModuleHandleRVA, bogus INT name RVA, "*" wildcard, missing DLL) */
     BYTE *pe = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE, PAGE_NOACCESS);
-    CHECK(pe != NULL && VirtualAlloc(pe, 0x1000, MEM_COMMIT, PAGE_READWRITE) == pe, "VirtualAlloc crafted PE");
-    if (pe) {
+    BYTE *pe_rw = pe ? (BYTE *)VirtualAlloc(pe, 0x1000, MEM_COMMIT, PAGE_READWRITE) : NULL;
+    CHECK(pe != NULL && pe_rw == pe, "VirtualAlloc crafted PE");
+    if (pe_rw == pe && pe != NULL) {
         memset(pe, 0, 0x1000);
         pe[0] = 'M'; pe[1] = 'Z';
         *(DWORD *)(pe + 60) = 0x80;
@@ -620,8 +621,8 @@ static void test_delayload_and_loader(void)
         *(HMODULE *)(pe + 0x540) = NULL;
         *(void **)(pe + 0x580) = NULL;
         CHECK(pResDL(pe, "no_such_delay_542.dll", 0) == (LONG)0xC0000135, "Minor #7 missing DLL -> STATUS_DLL_NOT_FOUND");
-        VirtualFree(pe, 0, MEM_RELEASE);
     }
+    if (pe) VirtualFree(pe, 0, MEM_RELEASE);
     CHECK(GetLastError() == 0x12345678u, "ResolveDelayLoadsFromDll preserved LastError on all paths");
 
     CHECK(pFailL(NULL, "Foo") == NULL, "DelayLoadFailureHookLookup NULL dll");
