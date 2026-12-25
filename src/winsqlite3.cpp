@@ -571,54 +571,91 @@ enum : uint8_t {
     SQ_KIND_STR = 6, SQ_KIND_FNAME = 7, SQ_KIND_MUTEX_STATIC = 8, SQ_KIND_MUTEX_DB = 9, SQ_KIND_TABLE = 10,
     SQ_KIND_STMT = 11, SQ_KIND_BLOB = 12
 };
+struct SqLiveEntry { uint8_t kind; bool closing; uint64_t gen; };
 pthread_mutex_t g_sq_live_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<const void *, uint8_t> *g_sq_live;
+std::unordered_map<const void *, SqLiveEntry> *g_sq_live;
+uint64_t g_sq_gen;
 void sq_reg(const void *p, uint8_t kind)
 {
     if (!p) return;
-    pthread_mutex_lock(&g_sq_live_lock);
-    if (!g_sq_live) g_sq_live = new std::unordered_map<const void *, uint8_t>();
-    (*g_sq_live)[p] = kind;
-    pthread_mutex_unlock(&g_sq_live_lock);
+    tt::ScopedLock lk(g_sq_live_lock);
+    if (!g_sq_live) g_sq_live = new std::unordered_map<const void *, SqLiveEntry>();
+    (*g_sq_live)[p] = { kind, false, ++g_sq_gen };
 }
 bool sq_unreg(const void *p, uint8_t kind)
 {
     if (!p) return false;
-    pthread_mutex_lock(&g_sq_live_lock);
-    bool ok = false;
+    tt::ScopedLock lk(g_sq_live_lock);
     if (g_sq_live) {
         auto it = g_sq_live->find(p);
-        if (it != g_sq_live->end() && it->second == kind) { g_sq_live->erase(it); ok = true; }
+        if (it != g_sq_live->end() && it->second.kind == kind && !it->second.closing) {
+            g_sq_live->erase(it);
+            return true;
+        }
     }
-    pthread_mutex_unlock(&g_sq_live_lock);
-    return ok;
+    return false;
+}
+bool sq_begin_close(const void *p, uint64_t *out_gen)
+{
+    if (!p) return false;
+    tt::ScopedLock lk(g_sq_live_lock);
+    if (g_sq_live) {
+        auto it = g_sq_live->find(p);
+        if (it != g_sq_live->end() && it->second.kind == SQ_KIND_DB && !it->second.closing) {
+            it->second.closing = true;
+            *out_gen = it->second.gen;
+            return true;
+        }
+    }
+    return false;
+}
+uint64_t sq_get_gen(const void *p, uint8_t kind)
+{
+    if (!p) return 0;
+    tt::ScopedLock lk(g_sq_live_lock);
+    if (g_sq_live) {
+        auto it = g_sq_live->find(p);
+        if (it != g_sq_live->end() && it->second.kind == kind) return it->second.gen;
+    }
+    return 0;
+}
+void sq_end_close(const void *p, uint64_t gen, const void *dm, uint64_t dm_gen, bool closed)
+{
+    tt::ScopedLock lk(g_sq_live_lock);
+    if (!g_sq_live) return;
+    auto it = g_sq_live->find(p);
+    if (it != g_sq_live->end() && it->second.gen == gen) {
+        if (closed) g_sq_live->erase(it);
+        else it->second.closing = false;
+    }
+    if (closed && dm && dm_gen) {
+        auto dit = g_sq_live->find(dm);
+        if (dit != g_sq_live->end() && dit->second.kind == SQ_KIND_MUTEX_DB && dit->second.gen == dm_gen)
+            g_sq_live->erase(dit);
+    }
 }
 bool sq_valid(const void *p, uint8_t kind)
 {
     if (!p) return false;
-    pthread_mutex_lock(&g_sq_live_lock);
-    bool ok = false;
+    tt::ScopedLock lk(g_sq_live_lock);
     if (g_sq_live) {
         auto it = g_sq_live->find(p);
-        ok = (it != g_sq_live->end() && it->second == kind);
+        return (it != g_sq_live->end() && it->second.kind == kind);
     }
-    pthread_mutex_unlock(&g_sq_live_lock);
-    return ok;
+    return false;
 }
 bool sq_mutex_valid(const void *m)
 {
     if (!m) return false;
-    pthread_mutex_lock(&g_sq_live_lock);
-    bool ok = false;
+    tt::ScopedLock lk(g_sq_live_lock);
     if (g_sq_live) {
         auto it = g_sq_live->find(m);
         if (it != g_sq_live->end()) {
-            uint8_t k = it->second;
-            ok = (k == SQ_KIND_MUTEX || k == SQ_KIND_MUTEX_STATIC || k == SQ_KIND_MUTEX_DB);
+            uint8_t k = it->second.kind;
+            return (k == SQ_KIND_MUTEX || k == SQ_KIND_MUTEX_STATIC || k == SQ_KIND_MUTEX_DB);
         }
     }
-    pthread_mutex_unlock(&g_sq_live_lock);
-    return ok;
+    return false;
 }
 
 static inline bool probe_in_ptr(const void *p, size_t sz)
@@ -1758,7 +1795,7 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
             if (!flag_minus && pad > 0) append_chars(pad, ' ');
             append_bounded(src, slen);
             if (flag_minus && pad > 0) append_chars(pad, ' ');
-            if (spec == 'z' && valid_s) {
+            if (spec == 'z' && valid_s && sq_unreg(s, SQ_KIND_ALLOC)) {
                 if (sq()->free_fn) sq()->free_fn(s);
                 else free(s);
             }
@@ -1848,7 +1885,7 @@ static WINAPI int tt_sqlite3_auto_extension(void (WINAPI *xEntryPoint)(void))
 static WINAPI int tt_sqlite3_autovacuum_pages(sqlite3 *db, GuestAutovacCb xCallback, void *pArg, GuestDestructor xDestructor)
 {
     auto *h = sq();
-    if (!h->autovacuum_pages || !db) return SQLITE_MISUSE_;
+    if (!h->autovacuum_pages || !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     if (!xCallback) {
         return h->autovacuum_pages(db, nullptr, nullptr, nullptr);
     }
@@ -2131,16 +2168,13 @@ static WINAPI int tt_sqlite3_close(sqlite3 *db)
     auto *h = sq();
     if (!db) return SQLITE_OK_;
     if (!h->close) return SQLITE_OK_;
-    if (!sq_unreg(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
+    uint64_t gen = 0;
+    if (!sq_begin_close(db, &gen)) return SQLITE_MISUSE_;
     sqlite3_mutex *dm = h->db_mutex ? h->db_mutex(db) : nullptr;
-    bool dm_unreg = dm && sq_unreg(dm, SQ_KIND_MUTEX_DB);
+    uint64_t dm_gen = dm ? sq_get_gen(dm, SQ_KIND_MUTEX_DB) : 0;
     int r = h->close(db);
-    if (r == SQLITE_OK_) {
-        erase_db_hooks(db);
-    } else {
-        sq_reg(db, SQ_KIND_DB);
-        if (dm_unreg) sq_reg(dm, SQ_KIND_MUTEX_DB);
-    }
+    sq_end_close(db, gen, dm, dm_gen, r == SQLITE_OK_);
+    if (r == SQLITE_OK_) erase_db_hooks(db);
     return r;
 }
 
@@ -2704,10 +2738,10 @@ static WINAPI int tt_sqlite3_drop_modules(sqlite3 *db, const char **azKeep)
 }
 static WINAPI int tt_sqlite3_enable_load_extension(sqlite3 *db, int onoff) { auto *h = sq(); return (h->enable_load_extension && sq_valid(db, SQ_KIND_DB)) ? h->enable_load_extension(db, onoff) : SQLITE_MISUSE_; }
 static WINAPI int tt_sqlite3_enable_shared_cache(int onoff) { auto *h = sq(); return h->enable_shared_cache ? h->enable_shared_cache(onoff) : SQLITE_ERROR_; }
-static WINAPI int tt_sqlite3_errcode(sqlite3 *db) { auto *h = sq(); return h->errcode ? h->errcode(db) : SQLITE_NOMEM_; }
-static WINAPI const char *tt_sqlite3_errmsg(sqlite3 *db) { auto *h = sq(); return h->errmsg ? h->errmsg(db) : "libsqlite3 unavailable"; }
-static WINAPI const void *tt_sqlite3_errmsg16(sqlite3 *db) { auto *h = sq(); return h->errmsg16 ? h->errmsg16(db) : u"libsqlite3 unavailable"; }
-static WINAPI int tt_sqlite3_error_offset(sqlite3 *db) { auto *h = sq(); return h->error_offset ? h->error_offset(db) : -1; }
+static WINAPI int tt_sqlite3_errcode(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_; return h->errcode ? h->errcode(db) : SQLITE_NOMEM_; }
+static WINAPI const char *tt_sqlite3_errmsg(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return h->errstr ? h->errstr(SQLITE_MISUSE_) : "bad parameter or other API misuse"; return h->errmsg ? h->errmsg(db) : "libsqlite3 unavailable"; }
+static WINAPI const void *tt_sqlite3_errmsg16(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return u"bad parameter or other API misuse"; return h->errmsg16 ? h->errmsg16(db) : u"libsqlite3 unavailable"; }
+static WINAPI int tt_sqlite3_error_offset(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return -1; return h->error_offset ? h->error_offset(db) : -1; }
 static WINAPI const char *tt_sqlite3_errstr(int rc) { auto *h = sq(); return h->errstr ? h->errstr(rc) : "error"; }
 
 static WINAPI int tt_sqlite3_exec(sqlite3 *db, const char *sql, GuestExecCb cb, void *arg, char **errmsg)
@@ -2729,7 +2763,7 @@ static WINAPI char *tt_sqlite3_expanded_sql(sqlite3_stmt *s)
     return p;
 }
 static WINAPI int tt_sqlite3_expired(sqlite3_stmt *s) { auto *h = sq(); if (!s) return 1; return (h->expired && sq_valid(s, SQ_KIND_STMT)) ? h->expired(s) : 0; }
-static WINAPI int tt_sqlite3_extended_errcode(sqlite3 *db) { auto *h = sq(); return h->extended_errcode ? h->extended_errcode(db) : SQLITE_NOMEM_; }
+static WINAPI int tt_sqlite3_extended_errcode(sqlite3 *db) { auto *h = sq(); if (db && !sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_; return h->extended_errcode ? h->extended_errcode(db) : SQLITE_NOMEM_; }
 static WINAPI int tt_sqlite3_extended_result_codes(sqlite3 *db, int onoff) { auto *h = sq(); return (h->extended_result_codes && sq_valid(db, SQ_KIND_DB)) ? h->extended_result_codes(db, onoff) : SQLITE_MISUSE_; }
 static WINAPI int tt_sqlite3_file_control(sqlite3 *db, const char *zDbName, int op, void *pArg)
 {

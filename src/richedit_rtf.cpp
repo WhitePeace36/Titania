@@ -111,12 +111,11 @@ static bool utf8_valid(const char *s, size_t n)
     return true;
 }
 
-static std::u16string iconv_decode(const char *name, const char *s, size_t n)
+static void iconv_decode_with(iconv_t cd, const char *s, size_t n, std::vector<char> &buf, std::u16string &out)
 {
-    std::u16string out;
-    iconv_t cd = iconv_open("UTF-16LE", name);
-    if (cd == (iconv_t)-1) return out;
-    std::vector<char> buf(n * 4 + 8);
+    size_t need = n * 4 + 8;
+    if (buf.size() < need) buf.resize(need);
+    iconv(cd, nullptr, nullptr, nullptr, nullptr);
     char *in = (char *)s, *o = buf.data();
     size_t il = n, ol = buf.size();
     while (il) {
@@ -125,8 +124,16 @@ static std::u16string iconv_decode(const char *name, const char *s, size_t n)
             *o++ = '?'; *o++ = 0; ol -= 2; in++; il--;   /* an invalid byte becomes '?' */
         }
     }
-    iconv_close(cd);
     out.assign((const char16_t *)buf.data(), (size_t)(o - buf.data()) / 2);
+}
+static std::u16string iconv_decode(const char *name, const char *s, size_t n)
+{
+    std::u16string out;
+    iconv_t cd = iconv_open("UTF-16LE", name);
+    if (cd == (iconv_t)-1) return out;
+    std::vector<char> buf;
+    iconv_decode_with(cd, s, n, buf, out);
+    iconv_close(cd);
     return out;
 }
 static const char *iconv_name(unsigned cp, char *buf, size_t n)
@@ -292,8 +299,16 @@ struct reader {
     PF pn;                       /* \pn properties being read */
     size_t pn_depth = 0, label_depth = 0;
     bool have_pn = false;
+    iconv_t icd = (iconv_t)-1;
+    unsigned icd_cp = 0;
+    bool icd_bad = false;
+    std::vector<char> icd_buf;
+    std::u16string pending_u16;
+    uint16_t cached_cfi = 0;
+    bool cf_dirty = true;
 
     reader(const char *s, size_t n, const CF &b, const PF &bp, doc *out) : p(s), end(s + n), base(b), base_pf(bp), d(out) { st.cf = base; st.pf = base_pf; }
+    ~reader() { if (icd != (iconv_t)-1) iconv_close(icd); }
 
     font_entry *find_font(int num) { for (auto &f : fonts) if (f.num == num) return &f; return nullptr; }
     unsigned cur_cp()
@@ -312,13 +327,40 @@ struct reader {
         }
         return c;
     }
+    uint16_t current_cfi()
+    {
+        if (cf_dirty) {
+            cached_cfi = d->cf_index(effective_cf());
+            cf_dirty = false;
+        }
+        return cached_cfi;
+    }
+    void decode_pending(unsigned cp, const char *s, size_t n, std::u16string &out)
+    {
+        out.clear();
+        if (!n) return;
+        if (cp <= 3) cp = tt_cp_resolve(cp);
+        if (cp == 1200 || cp == 42 || cp == CP_WINGDINGS_INTERNAL || cp == 65001 ||
+            cp == 1252 || cp == 28591 || cp == 20127) {
+            out = cp_decode(cp, s, n);
+            return;
+        }
+        if (cp != icd_cp) {
+            if (icd != (iconv_t)-1) { iconv_close(icd); icd = (iconv_t)-1; }
+            icd_cp = cp;
+            char nb[16];
+            icd = iconv_open("UTF-16LE", iconv_name(cp, nb, sizeof nb));
+            icd_bad = (icd == (iconv_t)-1);
+        }
+        if (!icd_bad) iconv_decode_with(icd, s, n, icd_buf, out);
+        if (out.empty()) out = cp_decode(1252, s, n);
+    }
     void put(char16_t ch)
     {
         switch (st.dest) {
         case D_TEXT: {
             if (ch == 0) return;
-            CF c = effective_cf();
-            d->push(ch, d->cf_index(c), 0);
+            d->push(ch, current_cfi(), 0);
             return;
         }
         case D_FONTTBL: fontname.push_back(ch); return;
@@ -331,9 +373,9 @@ struct reader {
     void flush()
     {
         if (pending.empty()) return;
-        std::u16string u = cp_decode(pending_cp, pending.data(), pending.size());
+        decode_pending(pending_cp, pending.data(), pending.size(), pending_u16);
         pending.clear();
-        for (char16_t c : u) put(c);
+        for (char16_t c : pending_u16) put(c);
     }
     void byte(unsigned char b)
     {
@@ -353,6 +395,7 @@ struct reader {
             cur_font->face = fontname.substr(s);
             static const char16_t wd[] = u"Wingdings";
             cur_font->wingdings = cur_font->face.compare(0, 9, wd) == 0;
+            cf_dirty = true;
         }
         fontname.clear();
         cur_font = nullptr;
@@ -366,8 +409,7 @@ struct reader {
         else if (!label.empty() && !f.numbering) f.label = intern(label);
         label.clear();
         have_pn = false;
-        CF c = effective_cf();
-        d->push(mark, d->cf_index(c), d->pf_index(f));
+        d->push(mark, current_cfi(), d->pf_index(f));
     }
     /* Absurd nesting: past max_depth levels the contents are ignored, and the levels below are only
      * counted (a few MB of '{' must not cost ~220 bytes of saved state each) */
@@ -395,6 +437,7 @@ struct reader {
         if (was == D_COLORTBL && (cur_color.set)) { colors.push_back(cur_color); cur_color = {}; }
         st = stack.back();
         stack.pop_back();
+        cf_dirty = true;
         if (pn_depth && depth == pn_depth) {   /* \pn ends: its numbering belongs to the enclosing paragraph */
             pn_depth = 0;
             st.pf.numbering = pn.numbering; st.pf.numstyle = pn.numstyle; st.pf.numstart = pn.numstart; st.pf.numtab = pn.numtab;
@@ -446,7 +489,7 @@ struct reader {
             st.dest = D_TEXT;
             if (!fields.empty()) {
                 std::u16string url = hyperlink_target(fields.back().inst);
-                if (!url.empty()) { st.cf.effects |= CFE_LINK; st.cf.url = intern(url); }
+                if (!url.empty()) { st.cf.effects |= CFE_LINK; st.cf.url = intern(url); cf_dirty = true; }
             }
             return;
         }
@@ -467,15 +510,15 @@ struct reader {
             else if (IS("pnucrm")) pn.numbering = PFN_UCROMAN;
             else if (IS("pnstart")) pn.numstart = (uint16_t)a;
             else if (IS("pnindent")) pn.numtab = (uint16_t)a;
-            else if (IS("pnf")) { flush(); if (find_font(arg)) st.font = arg; }   /* the font of \pntxtb/\pntxta (Symbol bullets) */
+            else if (IS("pnf")) { flush(); if (find_font(arg)) { st.font = arg; cf_dirty = true; } }   /* the font of \pntxtb/\pntxta (Symbol bullets) */
             else if (IS("pntxtb")) { flush(); pntxt_before.clear(); pntxt_after_mode = false; st.dest = D_PNTXT; }
             else if (IS("pntxta")) { flush(); pntxt_after.clear(); pntxt_after_mode = true; st.dest = D_PNTXT; }
             if (st.dest == D_PNTXT) control_text(w, has_arg, arg);
             return;
         }
         if (st.dest == D_FONTTBL) {
-            if (IS("f")) { flush(); if (cur_font) end_font(); fonts.push_back({}); fonts.back().num = arg; cur_font = &fonts.back(); fontname.clear(); }
-            else if (IS("fcharset") && cur_font) cur_font->charset = arg;
+            if (IS("f")) { flush(); if (cur_font) end_font(); fonts.push_back({}); fonts.back().num = arg; cur_font = &fonts.back(); fontname.clear(); cf_dirty = true; }
+            else if (IS("fcharset") && cur_font) { cur_font->charset = arg; cf_dirty = true; }
             else if (IS("cpg") && cur_font) cur_font->cpg = (unsigned)arg;
             else control_text(w, has_arg, arg);
             return;
@@ -493,13 +536,13 @@ struct reader {
         if (IS("pc")) { ansicpg = 437; return; }
         if (IS("pca")) { ansicpg = 850; return; }
         if (IS("ansicpg")) { if (arg > 0) ansicpg = (unsigned)arg; return; }
-        if (IS("deff")) { deff = arg; return; }
+        if (IS("deff")) { deff = arg; cf_dirty = true; return; }
         if (IS("uc")) { st.uc = arg < 0 ? 0 : arg; return; }
         if (IS("u")) { flush(); put((char16_t)(arg < 0 ? arg + 65536 : arg)); skip = st.uc; return; }
 
         /* character formats */
         CF &c = st.cf;
-        auto eff = [&](DWORD bit, bool on) { if (on) c.effects |= bit; else c.effects &= ~bit; };
+        auto eff = [&](DWORD bit, bool on) { if (on) c.effects |= bit; else c.effects &= ~bit; cf_dirty = true; };
         if (IS("plain")) {
             flush();
             uint16_t url = c.url; bool lk = (c.effects & CFE_LINK) != 0;
@@ -509,6 +552,7 @@ struct reader {
             n.weight = 400; n.offset = 0; n.ultype = 1;
             if (lk) { n.effects |= CFE_LINK; n.url = url; }
             c = n;
+            cf_dirty = true;
             return;
         }
         if (IS("b")) { flush(); eff(CFE_BOLD, a != 0); c.weight = a ? 700 : 400; return; }
@@ -539,27 +583,29 @@ struct reader {
         if (IS("nosupersub")) { flush(); eff(CFE_SUBSCRIPT | CFE_SUPERSCRIPT, false); return; }
         /* half points to twips, saturated: a parameter goes up to 999999999 (bug: \\fs433333333 overflowed int) */
         auto x10 = [](long long v) { v *= 10; return (int)(v > 0x7fffffff ? 0x7fffffff : v < -0x7fffffff ? -0x7fffffff : v); };
-        if (IS("up")) { flush(); c.offset = x10(has_arg ? arg : 6); return; }
-        if (IS("dn")) { flush(); c.offset = x10(-(long long)(has_arg ? arg : 6)); return; }
-        if (IS("fs")) { flush(); c.height = x10(has_arg ? arg : 24); if (c.height <= 0) c.height = 240; return; }
+        if (IS("up")) { flush(); c.offset = x10(has_arg ? arg : 6); cf_dirty = true; return; }
+        if (IS("dn")) { flush(); c.offset = x10(-(long long)(has_arg ? arg : 6)); cf_dirty = true; return; }
+        if (IS("fs")) { flush(); c.height = x10(has_arg ? arg : 24); if (c.height <= 0) c.height = 240; cf_dirty = true; return; }
         if (IS("f")) {
             flush();
-            if (font_entry *f = find_font(arg)) { st.font = arg; c.face = intern(f->face); c.charset = (uint8_t)f->charset; }
+            if (font_entry *f = find_font(arg)) { st.font = arg; c.face = intern(f->face); c.charset = (uint8_t)f->charset; cf_dirty = true; }
             return;
         }
         if (IS("cf")) {
             flush();
             if (arg > 0 && arg < (int)colors.size() && colors[(size_t)arg].set) { c.color = colors[(size_t)arg].c; c.effects &= ~(DWORD)CFE_AUTOCOLOR; }
             else c.effects |= CFE_AUTOCOLOR;
+            cf_dirty = true;
             return;
         }
         if (IS("cb") || IS("highlight") || IS("chcbpat")) {
             flush();
             if (arg > 0 && arg < (int)colors.size() && colors[(size_t)arg].set) { c.back = colors[(size_t)arg].c; c.effects &= ~(DWORD)CFE_AUTOBACKCOLOR; }
             else c.effects |= CFE_AUTOBACKCOLOR;
+            cf_dirty = true;
             return;
         }
-        if (IS("lang")) { flush(); if (arg > 0) c.lcid = (uint32_t)arg; return; }
+        if (IS("lang")) { flush(); if (arg > 0) { c.lcid = (uint32_t)arg; cf_dirty = true; } return; }
 
         /* paragraph formats */
         PF &f = st.pf;

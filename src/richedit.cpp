@@ -43,6 +43,7 @@
 #include "util/ascii.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
+#include "util/try_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/file_save.h"
 #include <algorithm>
@@ -1960,19 +1961,20 @@ LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
     return 1;
 }
 
-struct stream_buf { std::string data; };
+static constexpr size_t MAX_STREAM_IN_BYTES = 64u * 1024u * 1024u;
 /* read the whole stream; tracks UTF-8 BOM split-chunk byte count (Win11 EM_STREAMIN parity) */
-void stream_read(EDITSTREAM_ *es, std::string *out, size_t *utf8_stream_bytes = nullptr)
+bool stream_read(EDITSTREAM_ *es, tt::TryBuf *out, size_t *utf8_stream_bytes = nullptr)
 {
-    std::vector<BYTE> chunk(4096);
+    BYTE chunk[4096];
     bool first_chunk = true, is_utf8_bom = false;
     size_t carry = 0, counted = 0;
     for (;;) {
         LONG got = 0;
-        DWORD r = es->callback(es->cookie, chunk.data(), (LONG)chunk.size(), &got);
+        DWORD r = es->callback(es->cookie, chunk, (LONG)sizeof(chunk), &got);
         if (r) { es->error = r; break; }
         if (got <= 0) break;
-        size_t n = (size_t)std::min<LONG>(got, (LONG)chunk.size());
+        size_t n = (size_t)std::min<LONG>(got, (LONG)sizeof(chunk));
+        if (n > MAX_STREAM_IN_BYTES - out->size()) { es->error = (DWORD)E_OUTOFMEMORY; return false; }
         if (first_chunk) {
             first_chunk = false;
             is_utf8_bom = (n >= 3 && chunk[0] == 0xEF && chunk[1] == 0xBB && chunk[2] == 0xBF);
@@ -1980,7 +1982,7 @@ void stream_read(EDITSTREAM_ *es, std::string *out, size_t *utf8_stream_bytes = 
         if (is_utf8_bom) {
             /* compute trailing incomplete UTF-8 sequence carried across this chunk boundary */
             size_t tail = 0;
-            size_t start = (out->empty() && n >= 3) ? 3 : 0;
+            size_t start = (!out->size() && n >= 3) ? 3 : 0;
             size_t i = start;
             if (carry) {
                 while (i < n && (chunk[i] & 0xC0) == 0x80 && carry > 0) { i++; carry--; }
@@ -1994,29 +1996,31 @@ void stream_read(EDITSTREAM_ *es, std::string *out, size_t *utf8_stream_bytes = 
             }
             counted += n - tail;
         }
-        out->append((const char *)chunk.data(), n);
+        if (!out->append(chunk, n)) { es->error = (DWORD)E_OUTOFMEMORY; return false; }
     }
     if (utf8_stream_bytes) *utf8_stream_bytes = is_utf8_bom ? counted : out->size();
+    return true;
 }
 LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
 {
     if (!es || !tt_mem_readable(es, sizeof *es) || !tt_mem_writable(es, sizeof *es) ||
         !es->callback || !tt_mem_readable((void *)es->callback, 1)) return 0;
     es->error = 0;
-    std::string data;
+    tt::TryBuf data;
     size_t counted = 0;
-    stream_read(es, &data, &counted);
+    if (!stream_read(es, &data, &counted)) return 0;
     if (e->dead) return 0;
+    const char *raw = data.size() ? data.data() : "";
     bool sel = (fmt & SFF_SELECTION) != 0;
     int kind = (int)(fmt & 0xF);
     if (kind == SF_RTF || kind == SF_RTFNOOBJS) {
         bool v1_brace = false;
-        if (e->version == 1 && !data.empty()) {
+        if (e->version == 1 && data.size()) {
             size_t i = 0;
-            while (i < data.size() && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n')) i++;
-            v1_brace = (i < data.size() && data[i] == '{');
+            while (i < data.size() && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n')) i++;
+            v1_brace = (i < data.size() && raw[i] == '{');
         }
-        if (!is_rtf(data.data(), data.size()) && !v1_brace) {
+        if (!is_rtf(raw, data.size()) && !v1_brace) {
             /* not RTF: an error, the text is gone (the selection, or everything) */
             es->error = (DWORD)-16;
             if (sel) delete_sel(e, true);
@@ -2024,15 +2028,15 @@ LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
             return 0;
         }
         bool eof_err = false;
-        int r = load_rtf(e, data.data(), data.size(), sel, false, &eof_err, v1_brace);
+        int r = load_rtf(e, raw, data.size(), sel, false, &eof_err, v1_brace);
         if (eof_err && !es->error) es->error = 0x80070026u; /* HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) */
         if (r >= 0) e->modified = true;   /* unlike WM_SETTEXT, a stream marks the text modified (Windows) */
         return r < 0 ? 0 : r;
     }
     std::u16string s;
-    if (fmt & SF_UNICODE) s.assign((const char16_t *)data.data(), data.size() / 2);
+    if (fmt & SF_UNICODE) s.assign((const char16_t *)raw, data.size() / 2);
     else {
-        const char *a = data.data();
+        const char *a = raw;
         size_t n = data.size();
         unsigned cp = tt_cp_resolve((fmt & SF_USECODEPAGE) ? (unsigned)((fmt >> 16) & 0xFFFFu) : 0);
         if (n >= 3 && (unsigned char)a[0] == 0xEF && (unsigned char)a[1] == 0xBB && (unsigned char)a[2] == 0xBF) { a += 3; n -= 3; cp = 65001; }
@@ -2127,10 +2131,22 @@ void copy_sel(re *e)
     EmptyClipboard_();
     std::u16string s = range_text(e, lo, hi, true, false);   /* the final paragraph mark is not copied as text (Windows) */
     HANDLE g = tt_GlobalAlloc(2, (s.size() + 1) * 2);
-    if (g) { memcpy(tt_GlobalLock(g), s.c_str(), (s.size() + 1) * 2); tt_GlobalUnlock(g); SetClipboardData_(13 /* CF_UNICODETEXT */, g); }
+    if (g) {
+        if (void *p = tt_GlobalLock(g)) {
+            memcpy(p, s.c_str(), (s.size() + 1) * 2);
+            tt_GlobalUnlock(g);
+            if (!SetClipboardData_(13 /* CF_UNICODETEXT */, g)) tt_GlobalFree(g);
+        } else tt_GlobalFree(g);
+    }
     std::string r = rtf_write(e->d, lo, hi);
     HANDLE g2 = tt_GlobalAlloc(2, r.size() + 1);
-    if (g2) { memcpy(tt_GlobalLock(g2), r.c_str(), r.size() + 1); tt_GlobalUnlock(g2); SetClipboardData_(rtf_format(), g2); }
+    if (g2) {
+        if (void *p = tt_GlobalLock(g2)) {
+            memcpy(p, r.c_str(), r.size() + 1);
+            tt_GlobalUnlock(g2);
+            if (!SetClipboardData_(rtf_format(), g2)) tt_GlobalFree(g2);
+        } else tt_GlobalFree(g2);
+    }
     CloseClipboard_();
 }
 bool can_paste()
@@ -2152,7 +2168,16 @@ void paste(re *e, UINT format)
         if (HANDLE g = GetClipboardData_(rtf_format())) if (const char *p = (const char *)tt_GlobalLock(g)) { rtf.assign(p, strnlen(p, tt_GlobalSize(g))); tt_GlobalUnlock(g); }
     }
     if (rtf.empty()) {
-        if (HANDLE g = GetClipboardData_(13)) if (const char16_t *p = (const char16_t *)tt_GlobalLock(g)) { text = p; have_text = true; tt_GlobalUnlock(g); }
+        if (HANDLE g = GetClipboardData_(13)) {
+            SIZE_T bytes = tt_GlobalSize(g);
+            if (const char16_t *p = (const char16_t *)tt_GlobalLock(g)) {
+                size_t wmax = bytes / sizeof(char16_t), wlen = 0;
+                while (wlen < wmax && p[wlen]) wlen++;
+                text.assign(p, wlen);
+                have_text = true;
+                tt_GlobalUnlock(g);
+            }
+        }
     }
     CloseClipboard_();
     if (!rtf.empty() && is_rtf(rtf.data(), rtf.size())) { load_rtf(e, rtf.data(), rtf.size(), true, true); e->modified = true; return; }
@@ -7170,7 +7195,7 @@ HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
         cb->Release();
         if (qhr != S_OK) return qhr;
         e = iface->ed;
-        if (!e) return E_CO_RELEASED;
+        if (!e || e->dead) return E_CO_RELEASED;
     }
     /* Acquire guest refs on a local before mutating editor state so re-entrant AddRef cannot UAF ole_objs */
     re_ole_item item;
@@ -7456,7 +7481,7 @@ HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DW
             return hr;
         }
         e = iface->ed;
-        if (!e) return E_CO_RELEASED;
+        if (!e || e->dead) return E_CO_RELEASED;
         n = len(e);
         lo = std::min(lo, n);
         hi = std::min(hi, n);
@@ -7476,7 +7501,7 @@ HRESULT WINAPI ole_ImportDataObject(re_IRichEditOle *iface, void *lpdataobj, WOR
 {
     if (!iface || !lpdataobj || !tt_probe_com_iface(lpdataobj, 4, true)) return E_INVALIDARG;
     re *e = iface->ed;
-    if (!e) return E_CO_RELEASED;
+    if (!e || e->dead) return E_CO_RELEASED;
     tt::CtlRef<re> pin = tom_pin(e);
     auto *dobj = static_cast<tt_tom::IDataObject_ *>(lpdataobj);
     UINT cfr = rtf_format();
@@ -7489,37 +7514,44 @@ HRESULT WINAPI ole_ImportDataObject(re_IRichEditOle *iface, void *lpdataobj, WOR
         tt_tom::STGMEDIUM_ stg = {};
         HRESULT hr;
         { tt::AppCall app; hr = dobj->GetData(&fe, &stg); }
-        if (hr < 0) continue;
+        if (hr < 0) {
+            if (e->dead) return E_CO_RELEASED;
+            continue;
+        }
+        bool dead = e->dead;
         if (stg.tymed == 1 /* TYMED_HGLOBAL */ && stg.h) {
-            SIZE_T bytes = tt_GlobalSize(stg.h);
-            void *p = tt_GlobalLock(stg.h);
-            if (p && bytes > 0) {
-                if (cfr && fmt_id == (WORD)cfr) {
-                    size_t slen = strnlen((const char *)p, bytes);
-                    load_rtf(e, (const char *)p, slen, true, false);
-                } else if (fmt_id == 13 /* CF_UNICODETEXT */) {
-                    size_t wmax = bytes / 2;
-                    const char16_t *ws = (const char16_t *)p;
-                    size_t wlen = 0;
-                    while (wlen < wmax && ws[wlen]) wlen++;
-                    insert_text(e, std::u16string(ws, wlen), true, false, false);
-                } else if (fmt_id == 1 /* CF_TEXT */) {
-                    size_t slen = strnlen((const char *)p, bytes);
-                    insert_text(e, cp_decode(0, (const char *)p, slen), true, false, false);
+            if (!dead) {
+                SIZE_T bytes = tt_GlobalSize(stg.h);
+                void *p = tt_GlobalLock(stg.h);
+                if (p && bytes > 0) {
+                    if (cfr && fmt_id == (WORD)cfr) {
+                        size_t slen = strnlen((const char *)p, bytes);
+                        load_rtf(e, (const char *)p, slen, true, false);
+                    } else if (fmt_id == 13 /* CF_UNICODETEXT */) {
+                        size_t wmax = bytes / 2;
+                        const char16_t *ws = (const char16_t *)p;
+                        size_t wlen = 0;
+                        while (wlen < wmax && ws[wlen]) wlen++;
+                        insert_text(e, std::u16string(ws, wlen), true, false, false);
+                    } else if (fmt_id == 1 /* CF_TEXT */) {
+                        size_t slen = strnlen((const char *)p, bytes);
+                        insert_text(e, cp_decode(0, (const char *)p, slen), true, false, false);
+                    }
                 }
+                if (p) tt_GlobalUnlock(stg.h);
             }
-            if (p) tt_GlobalUnlock(stg.h);
             if (stg.pUnkForRelease) {
                 if (tt_probe_com_iface(stg.pUnkForRelease, 3, true)) { tt::AppCall app; stg.pUnkForRelease->Release(); }
             } else {
                 tt_GlobalFree(stg.h);
             }
-            return S_OK;
+            return dead ? E_CO_RELEASED : S_OK;
         }
         if (stg.pUnkForRelease && tt_probe_com_iface(stg.pUnkForRelease, 3, true)) {
             tt::AppCall app;
             stg.pUnkForRelease->Release();
         }
+        if (dead) return E_CO_RELEASED;
     }
     return (HRESULT)0x80040064 /* DV_E_FORMATETC */;
 }

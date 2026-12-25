@@ -15,6 +15,7 @@
 #include "msi.h"
 #include "util/close_error.h"
 #include "util/fd_io.h"
+#include "util/flock_ns.h"
 #include "util/random.h"
 #include "util/readdir.h"
 #include "util/xattr_copy.h"
@@ -295,6 +296,16 @@ struct ExecuteLock {
     ExecuteLock(const ExecuteLock &) = delete;
     ExecuteLock &operator=(const ExecuteLock &) = delete;
 };
+/* zero-cost test hook (TITANIA_TEST_HOOKS=1 + TITANIA_TEST_MSI_FLOCK_FAIL=1) to force backup_dir flock failure */
+static inline bool msi_test_flock_fail()
+{
+    static const bool fail = []() __attribute__((noinline, cold)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        const char *f = getenv("TITANIA_TEST_MSI_FLOCK_FAIL");
+        return h && !strcmp(h, "1") && f && !strcmp(f, "1");
+    }();
+    return __builtin_expect(fail, 0);
+}
 /* a run's own folder (bug, review 182 F2: tt<pid>-<n> was reused after a crash, pids repeat), locked while the
  * run lives: the lock goes with a run that dies, and the next installation sweeps the folder */
 static std::string backup_dir(Journal *j)   /* j: the outermost one */
@@ -342,9 +353,16 @@ static std::string backup_dir(Journal *j)   /* j: the outermost one */
         }
         if (errno != EEXIST) break;
     }
+    if (fd < 0) { close(cfg_fd); return std::string(); }
+    if (msi_test_flock_fail() || tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB) != 0) {
+        int e = errno;
+        close(fd);
+        if (msi_test_flock_fail() || (e != EWOULDBLOCK && e != EAGAIN))
+            unlinkat(cfg_fd, sub.c_str(), AT_REMOVEDIR);
+        close(cfg_fd);
+        return std::string();
+    }
     close(cfg_fd);
-    if (fd < 0) return std::string();
-    flock(fd, LOCK_EX | LOCK_NB);
     j->lock = fd;
     j->list = openat(fd, "list", O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_CLOEXEC, 0600);
     while (!c_root.empty() && c_root.back() == '/') c_root.pop_back();
@@ -853,7 +871,7 @@ void rb_sweep(Package *log)
         if (strncmp(e->d_name, "tt", 2)) continue;
         int fd = openat(rfd, e->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
-        if (!flock(fd, LOCK_EX | LOCK_NB)) {
+        if (tt_flock_eintr_blocked(fd, LOCK_EX | LOCK_NB) == 0) {
             keep_backups(fd, root + "/" + e->d_name);
             unlinkat(rfd, e->d_name, AT_REMOVEDIR);
         }

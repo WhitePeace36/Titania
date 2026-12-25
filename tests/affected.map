@@ -12533,3 +12533,9 @@ src/xaudio2_internal.h               ^test_h9_w1d_input_abi_clk_1440\b
 src/xaudio2_voice.cpp                ^test_h9_w1d_input_abi_clk_1440\b
 src/xinput.cpp                       ^test_h9_w1d_input_abi_clk_1440\b
 tests/test_h9_w1d_input_abi_clk_1440.c ^test_h9_w1d_input_abi_clk_1440\b
+src/richedit.cpp                     ^test_h9_w2e_richedit_sql_cfb_1440\b
+src/richedit_rtf.cpp                 ^test_h9_w2e_richedit_sql_cfb_1440\b
+src/winsqlite3.cpp                   ^test_h9_w2e_richedit_sql_cfb_1440\b
+src/cfb.cpp                          ^test_h9_w2e_richedit_sql_cfb_1440\b
+src/msi_rollback.cpp                 ^test_h9_w2e_richedit_sql_cfb_1440\b
+tests/test_h9_w2e_richedit_sql_cfb_1440.c ^test_h9_w2e_richedit_sql_cfb_1440\b
