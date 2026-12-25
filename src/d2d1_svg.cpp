@@ -8,6 +8,7 @@
  * hold the shared DocLife (factory reference, weak document pointer), so an element the program keeps outlives its
  * document safely (GetDocument then gives NULL). Everything runs under the factory lock. */
 #include "d2d1_internal.h"
+#include "util/try_alloc.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <new>
@@ -446,8 +447,17 @@ static bool pod_format(Kind k, UINT32 type, const void *v, std::string &s)
 }
 
 /* the values of the attribute objects */
-struct PaintVal { UINT32 type = PAINT_NONE; D2D1_COLOR_F color = { 0, 0, 0, 1 }; std::string id; };
-struct PathVal { std::vector<float> d; std::vector<UINT32> c; };
+struct PaintVal {
+    UINT32 type = PAINT_NONE;
+    D2D1_COLOR_F color = { 0, 0, 0, 1 };
+    std::string id;
+    bool copy_from(const PaintVal &o) { *this = o; return true; }
+};
+struct PathVal {
+    FallibleVec<float> d;
+    FallibleVec<UINT32> c;
+    bool copy_from(const PathVal &o) { return d.copy_from(o.d) && c.copy_from(o.c); }
+};
 static bool parse_paint(const std::string &s, PaintVal &v)
 {
     Scan sc(s);
@@ -485,7 +495,7 @@ static std::string fmt_paint(const PaintVal &v)
     else put_color(s, v.color);
     return s;
 }
-static bool parse_dashes(const std::string &s, std::vector<D2D1_SVG_LENGTH> &v)
+static bool parse_dashes(const std::string &s, FallibleVec<D2D1_SVG_LENGTH> &v)
 {
     Scan sc(s);
     v.clear();
@@ -495,18 +505,18 @@ static bool parse_dashes(const std::string &s, std::vector<D2D1_SVG_LENGTH> &v)
         if (!sc.num(f) || f < 0 || v.size() >= MAX_ITEMS) return false;
         bool pct = sc.lit("%");
         if (!pct) sc.lit("px");
-        v.push_back({ f, pct ? 1u : 0u });
+        if (!v.push_back({ f, pct ? 1u : 0u })) return false;
         sc.sep();
     }
     return true;
 }
-static std::string fmt_dashes(const std::vector<D2D1_SVG_LENGTH> &v)
+static std::string fmt_dashes(const FallibleVec<D2D1_SVG_LENGTH> &v)
 {
     std::string s;
     for (const auto &d : v) { if (!s.empty()) s += ' '; put_num(s, d.value); if (d.units) s += '%'; }
     return s.empty() ? "none" : s;
 }
-static bool parse_points(const std::string &s, std::vector<D2D1_POINT_2F> &v)   /* false: an error (v: the points before it) */
+static bool parse_points(const std::string &s, FallibleVec<D2D1_POINT_2F> &v)   /* false: an error (v: the points before it) */
 {
     Scan sc(s);
     v.clear();
@@ -515,12 +525,12 @@ static bool parse_points(const std::string &s, std::vector<D2D1_POINT_2F> &v)   
         if (!sc.num(p.x)) return false;
         sc.sep();
         if (!sc.num(p.y) || v.size() >= MAX_ITEMS) return false;
-        v.push_back(p);
+        if (!v.push_back(p)) return false;
         sc.sep();
     }
     return true;
 }
-static std::string fmt_points(const std::vector<D2D1_POINT_2F> &v)
+static std::string fmt_points(const FallibleVec<D2D1_POINT_2F> &v)
 {
     std::string s;
     for (const auto &p : v) { if (!s.empty()) s += ' '; put_num(s, p.x); s += ','; put_num(s, p.y); }
@@ -540,7 +550,7 @@ static bool parse_path(const std::string &s, PathVal &v)   /* false: an error (v
         if (*sc.p && l) {
             sc.p++;
             cur = (int)(l - cmd_letter);
-            if (!cur) { if (v.c.empty()) return false; v.c.push_back(0); cur = -1; sc.sep(); continue; }
+            if (!cur) { if (v.c.empty() || !v.c.push_back(0)) return false; cur = -1; sc.sep(); continue; }
         } else if (cur < 0) return false;
         if (v.c.empty() && cur != 1 && cur != 2) return false;   /* a path starts with a moveto */
         float a[7];
@@ -549,8 +559,7 @@ static bool parse_path(const std::string &s, PathVal &v)   /* false: an error (v
             if (!((cur == 9 || cur == 10) && (i == 3 || i == 4) ? sc.flag(a[i]) : sc.num(a[i]))) return false;
         }
         if (v.d.size() + 7 > MAX_ITEMS) return false;
-        v.c.push_back((UINT32)cur);
-        v.d.insert(v.d.end(), a, a + cmd_args[cur]);
+        if (!v.c.push_back((UINT32)cur) || !v.d.append(a, cmd_args[cur])) return false;
         sc.sep();
         if (cur == 1 || cur == 2) cur += 2;   /* more pairs after a moveto are linetos */
     }
@@ -677,7 +686,7 @@ template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
             FLock l(life->f);
             c = new (std::nothrow) D(life);
             if (!c) return E_OUTOFMEMORY;
-            c->val = static_cast<D *>(this)->val;
+            if (!c->val.copy_from(static_cast<D *>(this)->val)) { c->Release(); return E_OUTOFMEMORY; }
         }
         c->publish();
         *out = c;
@@ -685,37 +694,39 @@ template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
     }
 };
 /* vectors of the attribute objects: start may be the end (appends) */
-template <class T> static HRESULT vec_update(Factory *f, std::vector<T> &v, const T *src, UINT32 n, UINT32 start)
+template <class T> static HRESULT vec_update(Factory *f, FallibleVec<T> &v, const T *src, UINT32 n, UINT32 start)
 {
     if (n && !src) return E_INVALIDARG;
     if (n > MAX_ITEMS) return E_OUTOFMEMORY;
-    if (n && !tt_mem_readable(src, (size_t)n * sizeof(T))) return E_INVALIDARG;
-    std::vector<T> tmp(n);
-    if (n) memcpy(tmp.data(), src, (size_t)n * sizeof(T));
+    size_t bytes = 0;
+    if (n && (!tt::checked_mul((size_t)n, sizeof(T), &bytes) || !tt_mem_readable(src, bytes))) return E_INVALIDARG;
+    FallibleVec<T> tmp;
+    if (n && !tmp.assign(src, n)) return E_OUTOFMEMORY;
     FLock l(f);
     if (start > v.size()) return E_INVALIDARG;
     if ((uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
-    if ((size_t)start + n > v.size()) v.resize((size_t)start + n);
-    if (n) memcpy(v.data() + start, tmp.data(), (size_t)n * sizeof(T));
+    if ((size_t)start + n > v.size() && !v.resize((size_t)start + n)) return E_OUTOFMEMORY;
+    if (n) memcpy(v.data() + start, tmp.data(), bytes);
     return S_OK;
 }
-template <class T> static HRESULT vec_get(Factory *f, const std::vector<T> &v, T *dst, UINT32 n, UINT32 start)
+template <class T> static HRESULT vec_get(Factory *f, const FallibleVec<T> &v, T *dst, UINT32 n, UINT32 start)
 {
     if (n && !dst) return E_INVALIDARG;
-    if (n > MAX_ITEMS || (n && !tt_mem_writable(dst, (size_t)n * sizeof(T)))) return E_INVALIDARG;
-    std::vector<T> tmp;
+    size_t bytes = 0;
+    if (n > MAX_ITEMS || (n && (!tt::checked_mul((size_t)n, sizeof(T), &bytes) || !tt_mem_writable(dst, bytes)))) return E_INVALIDARG;
+    FallibleVec<T> tmp;
     {
         FLock l(f);
         if (start > v.size() || n > v.size() - start) return E_INVALIDARG;
-        if (n) tmp.assign(v.begin() + start, v.begin() + start + n);
+        if (n && !tmp.assign(v.data() + start, n)) return E_OUTOFMEMORY;
     }
-    if (n) memcpy(dst, tmp.data(), (size_t)n * sizeof(T));
+    if (n) memcpy(dst, tmp.data(), bytes);
     return S_OK;
 }
-template <class T> static HRESULT vec_remove(std::vector<T> &v, UINT32 n)
+template <class T> static HRESULT vec_remove(FallibleVec<T> &v, UINT32 n)
 {
     if (n > v.size()) return E_INVALIDARG;
-    v.resize(v.size() - n);
+    v.shrink_to(v.size() - n);
     return S_OK;
 }
 
@@ -759,29 +770,33 @@ struct Paint final : AttrT<Paint, ID2D1SvgPaint> {
 };
 struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
     static constexpr const GUID &iid = IID_ID2D1SvgStrokeDashArray;
-    std::vector<D2D1_SVG_LENGTH> val;
+    FallibleVec<D2D1_SVG_LENGTH> val;
     explicit Dashes(DocLife *l) : AttrT(l, K_DASH) {}
     HRESULT WINAPI RemoveDashesAtEnd(UINT32 n) override { FLock l(life->f); return vec_remove(val, n); }
     HRESULT WINAPI UpdateDashesL(const D2D1_SVG_LENGTH *d, UINT32 n, UINT32 start) override
     {
         if (n && !d) return E_INVALIDARG;
         if (n > MAX_ITEMS) return E_OUTOFMEMORY;
-        if (n && !tt_mem_readable(d, (size_t)n * sizeof *d)) return E_INVALIDARG;
-        std::vector<D2D1_SVG_LENGTH> in(n);
-        if (n) memcpy(in.data(), d, (size_t)n * sizeof *d);
+        size_t bytes = 0;
+        if (n && (!tt::checked_mul((size_t)n, sizeof *d, &bytes) || !tt_mem_readable(d, bytes))) return E_INVALIDARG;
+        FallibleVec<D2D1_SVG_LENGTH> in;
+        if (n && !in.assign(d, n)) return E_OUTOFMEMORY;
         for (UINT32 i = 0; i < n; i++)
             if (!(in[i].value >= 0) || !isfinite(in[i].value) || in[i].units > 1) return E_INVALIDARG;
         FLock l(life->f);
         if (start > val.size()) return E_INVALIDARG;
         if ((uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
-        if ((size_t)start + n > val.size()) val.resize((size_t)start + n);
-        if (n) memcpy(val.data() + start, in.data(), (size_t)n * sizeof *d);
+        if ((size_t)start + n > val.size() && !val.resize((size_t)start + n)) return E_OUTOFMEMORY;
+        if (n) memcpy(val.data() + start, in.data(), bytes);
         return S_OK;
     }
     HRESULT WINAPI UpdateDashesF(const FLOAT *d, UINT32 n, UINT32 start) override
     {
-        if (n > MAX_ITEMS || (n && (!d || !tt_mem_readable(d, (size_t)n * sizeof *d)))) return n > MAX_ITEMS ? E_OUTOFMEMORY : E_INVALIDARG;
-        std::vector<D2D1_SVG_LENGTH> t(n);
+        if (n > MAX_ITEMS) return E_OUTOFMEMORY;
+        size_t bytes = 0;
+        if (n && (!d || !tt::checked_mul((size_t)n, sizeof *d, &bytes) || !tt_mem_readable(d, bytes))) return E_INVALIDARG;
+        FallibleVec<D2D1_SVG_LENGTH> t;
+        if (n && !t.resize(n)) return E_OUTOFMEMORY;
         for (UINT32 i = 0; i < n; i++) t[i] = { d[i], 0 };
         return UpdateDashesL(t.data(), n, start);
     }
@@ -789,22 +804,23 @@ struct Dashes final : AttrT<Dashes, ID2D1SvgStrokeDashArray> {
     HRESULT WINAPI GetDashesF(FLOAT *d, UINT32 n, UINT32 start) override
     {
         if (n && !d) return E_INVALIDARG;
-        if (n > MAX_ITEMS || (n && !tt_mem_writable(d, (size_t)n * sizeof *d))) return E_INVALIDARG;
-        std::vector<FLOAT> tmp;
+        size_t bytes = 0;
+        if (n > MAX_ITEMS || (n && (!tt::checked_mul((size_t)n, sizeof *d, &bytes) || !tt_mem_writable(d, bytes)))) return E_INVALIDARG;
+        FallibleVec<FLOAT> tmp;
         {
             FLock l(life->f);
             if (start > val.size() || n > val.size() - start) return E_INVALIDARG;
-            tmp.resize(n);
+            if (n && !tmp.resize(n)) return E_OUTOFMEMORY;
             for (UINT32 i = 0; i < n; i++) tmp[i] = val[start + i].value;
         }
-        if (n) memcpy(d, tmp.data(), (size_t)n * sizeof *d);
+        if (n) memcpy(d, tmp.data(), bytes);
         return S_OK;
     }
     UINT32 WINAPI GetDashesCount() override { FLock l(life->f); return (UINT32)val.size(); }
 };
 struct Points final : AttrT<Points, ID2D1SvgPointCollection> {
     static constexpr const GUID &iid = IID_ID2D1SvgPointCollection;
-    std::vector<D2D1_POINT_2F> val;
+    FallibleVec<D2D1_POINT_2F> val;
     explicit Points(DocLife *l) : AttrT(l, K_POINTS) {}
     HRESULT WINAPI RemovePointsAtEnd(UINT32 n) override { FLock l(life->f); return vec_remove(val, n); }
     HRESULT WINAPI UpdatePoints(const D2D1_POINT_2F *p, UINT32 n, UINT32 start) override { return vec_update(life->f, val, p, n, start); }
@@ -824,15 +840,16 @@ struct PathData final : AttrT<PathData, ID2D1SvgPathData> {
     {
         if (n && !c) return E_INVALIDARG;
         if (n > MAX_ITEMS) return E_OUTOFMEMORY;
-        if (n && !tt_mem_readable(c, (size_t)n * sizeof *c)) return E_INVALIDARG;
-        std::vector<UINT32> in(n);
-        if (n) memcpy(in.data(), c, (size_t)n * sizeof *c);
+        size_t bytes = 0;
+        if (n && (!tt::checked_mul((size_t)n, sizeof *c, &bytes) || !tt_mem_readable(c, bytes))) return E_INVALIDARG;
+        FallibleVec<UINT32> in;
+        if (n && !in.assign(c, n)) return E_OUTOFMEMORY;
         for (UINT32 i = 0; i < n; i++) if (in[i] > CMD_MAX) return E_INVALIDARG;
         FLock l(life->f);
         if (start > val.c.size()) return E_INVALIDARG;
         if ((uint64_t)start + n > MAX_ITEMS) return E_OUTOFMEMORY;
-        if ((size_t)start + n > val.c.size()) val.c.resize((size_t)start + n);
-        if (n) memcpy(val.c.data() + start, in.data(), (size_t)n * sizeof *c);
+        if ((size_t)start + n > val.c.size() && !val.c.resize((size_t)start + n)) return E_OUTOFMEMORY;
+        if (n) memcpy(val.c.data() + start, in.data(), bytes);
         return S_OK;
     }
     HRESULT WINAPI GetCommands(UINT32 *c, UINT32 n, UINT32 start) override { return vec_get(life->f, val.c, c, n, start); }
@@ -875,8 +892,8 @@ static bool attr_parse(AttrBase *a, const std::string &s, bool strict)
 {
     switch (a->kind) {
     case K_PAINT: { PaintVal v; if (!parse_paint(s, v)) return false; static_cast<Paint *>(a)->val = std::move(v); return true; }
-    case K_DASH: { std::vector<D2D1_SVG_LENGTH> v; if (!parse_dashes(s, v)) return false; static_cast<Dashes *>(a)->val.swap(v); return true; }
-    case K_POINTS: { std::vector<D2D1_POINT_2F> v; if (!parse_points(s, v) && strict) return false; static_cast<Points *>(a)->val.swap(v); return true; }
+    case K_DASH: { FallibleVec<D2D1_SVG_LENGTH> v; if (!parse_dashes(s, v)) return false; static_cast<Dashes *>(a)->val.swap(v); return true; }
+    case K_POINTS: { FallibleVec<D2D1_POINT_2F> v; if (!parse_points(s, v) && strict) return false; static_cast<Points *>(a)->val.swap(v); return true; }
     default: { PathVal v; if (!parse_path(s, v) && (strict || v.c.empty())) return false; static_cast<PathData *>(a)->val = std::move(v); return true; }
     }
 }
@@ -1503,22 +1520,41 @@ HRESULT WINAPI Elem::CreateChild(const WCHAR *tag_, ID2D1SvgElement **c)
 }
 
 /* ---- XML ---- */
-/* the program's stream, read without the lock */
-static HRESULT read_stream(tt::IUnknown *u, std::string &out)
+TT_GUID(IID_SvgSeqStream_, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+TT_GUID(IID_SvgIStream_, 0x0000000c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+static SvgStream *qi_svg_stream(tt::IUnknown *u)
 {
-    if (!safe_com_vtable(u)) return E_INVALIDARG;
-    SvgStream *s = (SvgStream *)u;
-    for (;;) {
-        size_t o = out.size();
-        if (o >= MAX_XML) return E_OUTOFMEMORY;
-        out.resize(o + 65536);
-        ULONG got = 0;
-        HRESULT hr = s->Read(out.data() + o, 65536, &got);
-        if (got > 65536) got = 0;
-        out.resize(o + got);
-        if (FAILED(hr)) return hr;
-        if (hr != S_OK || !got) return S_OK;
+    if (!u || !tt_probe_com_iface(u, 3, true)) return nullptr;
+    SvgStream *s = nullptr;
+    tt::AppCall ac;
+    if (FAILED(u->QueryInterface(IID_SvgSeqStream_, (void **)&s)) || !s) {
+        s = nullptr;
+        if (FAILED(u->QueryInterface(IID_SvgIStream_, (void **)&s)) || !s) return nullptr;
     }
+    if (!tt_probe_com_iface(s, 5, true)) { s->Release(); return nullptr; }
+    return s;
+}
+/* the program's stream, read without the lock into a fallible buffer */
+static HRESULT read_stream(tt::IUnknown *u, tt::TryBuf &out)
+{
+    SvgStream *s = qi_svg_stream(u);
+    if (!s) return E_INVALIDARG;
+    char chunk[65536];
+    HRESULT hr = S_OK;
+    {
+        tt::AppCall ac;
+        for (;;) {
+            if (out.size() >= MAX_XML) { hr = E_OUTOFMEMORY; break; }
+            ULONG got = 0;
+            hr = s->Read(chunk, (ULONG)sizeof(chunk), &got);
+            if (got > sizeof(chunk)) got = 0;
+            if (got && (out.size() > MAX_XML - got || !out.append(chunk, got))) { hr = E_OUTOFMEMORY; break; }
+            if (FAILED(hr)) break;
+            if (hr != S_OK || !got) { hr = S_OK; break; }
+        }
+        s->Release();
+    }
+    return hr;
 }
 static const char SVG_NS[] = "http://www.w3.org/2000/svg", XLINK_NS[] = "http://www.w3.org/1999/xlink";
 struct Builder { DocLife *life; size_t nodes = 0; bool over = false; };
@@ -1546,11 +1582,11 @@ static Elem *build(Builder &b, xmlNode *x, size_t depth)
     e->publish();
     return e;
 }
-static HRESULT parse_xml(DocLife *life, const std::string &xml, Elem **out)
+static HRESULT parse_xml(DocLife *life, const char *xml, size_t xml_len, Elem **out)
 {
     *out = nullptr;
     /* no XML_PARSE_NOENT / DTDLOAD: external entities and DTDs are never fetched; libxml2 limits entity amplification */
-    xmlDocPtr d = xmlReadMemory(xml.data(), (int)xml.size(), nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    xmlDocPtr d = xmlReadMemory(xml ? xml : "", (int)xml_len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
     if (!d) return E_INVALIDARG;
     Builder b{ life };
     xmlNode *r = xmlDocGetRootElement(d);
@@ -1593,42 +1629,50 @@ static void serialize(const Elem *e, std::string &o, bool top, size_t depth = 0)
 }
 HRESULT WINAPI Doc::Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree)
 {
-    if (!stream || !safe_com_vtable(stream)) return E_INVALIDARG;
+    SvgStream *s = qi_svg_stream(stream);
+    if (!s) return E_INVALIDARG;
     ElemPin ep(subtree ? elem_of_ref(subtree) : nullptr);
     std::string xml;
+    HRESULT hr = S_OK;
     {
         FLock l(life->f);
         Elem *e = subtree ? ep.p : root;
-        if (!e || e->life != life) return E_INVALIDARG;
-        serialize(e, xml, true);
+        if (!e || e->life != life) hr = E_INVALIDARG;
+        else serialize(e, xml, true);
     }
-    SvgStream *s = (SvgStream *)stream;
-    for (size_t o = 0; o < xml.size();) {
-        ULONG n = (ULONG)std::min(xml.size() - o, (size_t)1 << 30), put = 0;
-        HRESULT hr = s->Write(xml.data() + o, n, &put);
-        if (FAILED(hr)) return hr;
-        if (!put || put > n) return E_FAIL;   /* a stream that takes nothing would loop forever */
-        o += put;
+    if (FAILED(hr)) { { tt::AppCall ac; s->Release(); } return hr; }
+    {
+        tt::AppCall ac;
+        for (size_t o = 0; o < xml.size();) {
+            ULONG n = (ULONG)std::min(xml.size() - o, (size_t)1 << 30), put = 0;
+            hr = s->Write(xml.data() + o, n, &put);
+            if (FAILED(hr)) break;
+            if (!put || put > n) { hr = E_FAIL; break; }   /* a stream that takes nothing would loop forever */
+            o += put;
+        }
+        s->Release();
     }
-    return S_OK;
+    return hr;
 }
 HRESULT WINAPI Doc::Deserialize(tt::IUnknown *stream, ID2D1SvgElement **subtree)
 {
     if (!subtree || !tt_mem_writable(subtree, sizeof *subtree)) return E_POINTER;
     *subtree = nullptr;
     if (!stream) return E_INVALIDARG;
-    std::string xml;
+    tt::TryBuf xml;
     HRESULT hr = read_stream(stream, xml);
     Elem *e = nullptr;
-    if (SUCCEEDED(hr)) hr = parse_xml(life, xml, &e);
+    if (SUCCEEDED(hr)) hr = parse_xml(life, xml.data(), xml.size(), &e);
     if (SUCCEEDED(hr)) *subtree = e;
     return hr;
 }
 
 HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt::IUnknown **out)
 {
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
     if (!(vp.width > 0 && vp.height > 0) || !isfinite(vp.width) || !isfinite(vp.height)) return E_INVALIDARG;   /* Win11: {0,0} too */
-    std::string xml;
+    tt::TryBuf xml;
     HRESULT hr = stream ? read_stream(stream, xml) : S_OK;
     if (FAILED(hr)) return hr;
     DocLife *life = new (std::nothrow) DocLife{ 1, nullptr, f };
@@ -1638,7 +1682,7 @@ HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt
     Elem *root = nullptr;
     if (!stream && !(root = new (std::nothrow) Elem(d->life, "svg"))) hr = E_OUTOFMEMORY;
     else if (!stream) root->publish();
-    else if (stream && SUCCEEDED(hr = parse_xml(d->life, xml, &root)) && root->tag != "svg") hr = E_INVALIDARG;
+    else if (stream && SUCCEEDED(hr = parse_xml(d->life, xml.data(), xml.size(), &root)) && root->tag != "svg") hr = E_INVALIDARG;
     if (FAILED(hr)) { if (root) root->Release(); d->Release(); return hr; }
     d->root = root;
     d->publish();
@@ -1650,7 +1694,7 @@ HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt
 static const PaintVal black_paint = { PAINT_COLOR, { 0, 0, 0, 1 }, {} }, no_paint;
 struct Style {   /* the inherited properties */
     const PaintVal *fill = &black_paint, *stroke = &no_paint;
-    const std::vector<D2D1_SVG_LENGTH> *dashes = nullptr;
+    const FallibleVec<D2D1_SVG_LENGTH> *dashes = nullptr;
     float fill_op = 1, stroke_op = 1, width = 1, miter = 4, dash_off = 0;
     UINT32 fill_rule = D2D1_FILL_MODE_WINDING, cap = D2D1_CAP_STYLE_FLAT, join = D2D1_LINE_JOIN_MITER_OR_BEVEL;
     bool visible = true;
@@ -1841,18 +1885,25 @@ static ID2D1Geometry *shape(Draw &d, const Elem *e, const Style &s)
         const Attr *a = e->get("d");
         if (a && a->obj) build_path(d.f, static_cast<const PathData *>(a->obj)->val, s.fill_rule, (ID2D1PathGeometry1 **)&g);
     } else if (t == "line" || t == "polyline" || t == "polygon") {
-        std::vector<D2D1_POINT_2F> line;
-        const std::vector<D2D1_POINT_2F> *pts = &line;
-        if (t == "line") line = { { num(d, e, "x1", 0), num(d, e, "y1", 0) }, { num(d, e, "x2", 0), num(d, e, "y2", 0) } };
-        else if (const Attr *a = e->get("points"); a && a->obj) pts = &static_cast<const Points *>(a->obj)->val;
-        if (pts->size() < 2) return nullptr;
+        D2D1_POINT_2F line_pts[2];
+        const D2D1_POINT_2F *pts_data = nullptr;
+        size_t pts_n = 0;
+        if (t == "line") {
+            line_pts[0] = { num(d, e, "x1", 0), num(d, e, "y1", 0) };
+            line_pts[1] = { num(d, e, "x2", 0), num(d, e, "y2", 0) };
+            pts_data = line_pts; pts_n = 2;
+        } else if (const Attr *a = e->get("points"); a && a->obj) {
+            const auto &pv = static_cast<const Points *>(a->obj)->val;
+            pts_data = pv.data(); pts_n = pv.size();
+        }
+        if (pts_n < 2) return nullptr;
         ID2D1PathGeometry1 *pg = nullptr;
         ID2D1GeometrySink *sink = nullptr;
         if (FAILED(create_path_geometry(d.f, &pg))) return nullptr;
         if (SUCCEEDED(pg->Open(&sink))) {
             sink->SetFillMode(s.fill_rule);
-            sink->BeginFigure((*pts)[0], D2D1_FIGURE_BEGIN_FILLED);
-            sink->AddLines(pts->data() + 1, (UINT32)pts->size() - 1);
+            sink->BeginFigure(pts_data[0], D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLines(pts_data + 1, (UINT32)pts_n - 1);
             sink->EndFigure(t == "polygon" ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
             HRESULT hr = sink->Close();
             sink->Release();

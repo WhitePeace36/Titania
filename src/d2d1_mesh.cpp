@@ -5,7 +5,8 @@
  * number of layers is enough.
  * Design: docs/arch/graphics.md, "Direct2D".
  */
-#include "d2d1.h"
+#include "d2d1_internal.h"
+#include "util/guest_array.h"
 #include <algorithm>
 #include <new>
 
@@ -32,13 +33,14 @@ struct Mesh final : Com<Mesh, ID2D1Mesh> {
         if (n > MAX_TRIANGLES - count) return false;
         if (count + n > capacity) {
             size_t want = std::max(count + n, std::min(capacity * 2, MAX_TRIANGLES));
-            void *p = realloc(triangles, want * sizeof *t);
-            if (!p && want > count + n) p = realloc(triangles, (want = count + n) * sizeof *t);
+            size_t bytes = 0;
+            void *p = tt::checked_mul(want, sizeof *t, &bytes) ? realloc(triangles, bytes) : nullptr;
+            if (!p && want > count + n && tt::checked_mul((want = count + n), sizeof *t, &bytes)) p = realloc(triangles, bytes);
             if (!p) return false;
             triangles = (D2D1_TRIANGLE *)p;
             capacity = want;
         }
-        memcpy(triangles + count, t, n * sizeof *t);
+        memcpy(triangles + count, t, (size_t)n * sizeof *t);
         count += n;
         return true;
     }
@@ -61,16 +63,46 @@ struct MeshSink final : tt::Com<MeshSink, ID2D1TessellationSink> {
     explicit MeshSink(Mesh *m) : mesh(m) { m->AddRef(); }
     ~MeshSink()
     {
-        if (!closed) { mesh->state = Mesh::BROKEN; mesh->drop(); }
+        {
+            FLock l(mesh->factory);
+            if (!closed) { mesh->state = Mesh::BROKEN; mesh->drop(); }
+        }
         mesh->Release();
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1TessellationSink }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        return qi(*piid, out, { &IID_ID2D1TessellationSink });
+    }
     void WINAPI AddTriangles(const D2D1_TRIANGLE *t, UINT32 n) override
     {
-        if (!closed && t && n && SUCCEEDED(error) && !mesh->add(t, n)) error = E_OUTOFMEMORY;
+        if (!t || !n) return;
+        size_t bytes = 0;
+        if (n > MAX_TRIANGLES || !tt::checked_mul((size_t)n, sizeof(*t), &bytes) || !tt_mem_readable(t, bytes)) {
+            FLock l(mesh->factory);
+            if (!closed && SUCCEEDED(error)) error = n > MAX_TRIANGLES ? E_OUTOFMEMORY : E_INVALIDARG;
+            return;
+        }
+        tt::guest_array<D2D1_TRIANGLE, 64> tmp(n);
+        if (!tmp.p) {
+            FLock l(mesh->factory);
+            if (!closed && SUCCEEDED(error)) error = E_OUTOFMEMORY;
+            return;
+        }
+        if (!tmp.read(t, n)) {
+            FLock l(mesh->factory);
+            if (!closed && SUCCEEDED(error)) error = E_INVALIDARG;
+            return;
+        }
+        FLock l(mesh->factory);
+        if (!closed && SUCCEEDED(error) && !mesh->add(tmp.p, n)) error = E_OUTOFMEMORY;
     }
     HRESULT WINAPI Close() override
     {
+        FLock l(mesh->factory);
         if (closed) return D2DERR_WRONG_STATE;
         closed = true;
         mesh->state = SUCCEEDED(error) ? Mesh::CLOSED : Mesh::BROKEN;
@@ -81,21 +113,28 @@ struct MeshSink final : tt::Com<MeshSink, ID2D1TessellationSink> {
 
 HRESULT WINAPI Mesh::Open(ID2D1TessellationSink **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (state != NEW) return D2DERR_WRONG_STATE;
-    auto *ms = new (std::nothrow) MeshSink(this);
-    if (!ms) return E_OUTOFMEMORY;
-    state = OPEN;
-    *out = ms;
+    ID2D1TessellationSink *res = nullptr;
+    {
+        FLock l(factory);
+        if (state != NEW) return D2DERR_WRONG_STATE;
+        auto *ms = new (std::nothrow) MeshSink(this);
+        if (!ms) return E_OUTOFMEMORY;
+        state = OPEN;
+        res = ms;
+    }
+    *out = res;
     return S_OK;
 }
 }
 
 HRESULT create_mesh(Factory *f, tt::IUnknown **out)
 {
-    if (!out) return E_POINTER;
-    auto *m = new Mesh(f);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    auto *m = new (std::nothrow) Mesh(f);
+    if (!m) return E_OUTOFMEMORY;
     m->publish();
     *out = m;
     return S_OK;
@@ -103,13 +142,19 @@ HRESULT create_mesh(Factory *f, tt::IUnknown **out)
 
 HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, MeshTriangles &out)
 {
+    out = {};
     auto p = live_pin<Mesh>(mesh, ObjKind::Mesh);
     if (!p) return E_INVALIDARG;
-    Mesh *m = p.detach();
-    out.keep = tt::ComPtr<tt::IUnknown>(m);
-    out.t = m->triangles;
-    out.n = m->count;
-    return f && m->factory != f ? D2DERR_WRONG_FACTORY : m->state != Mesh::CLOSED ? D2DERR_WRONG_STATE : S_OK;
+    if (f && p->factory != f) return D2DERR_WRONG_FACTORY;
+    {
+        FLock l(p->factory);
+        if (p->state != Mesh::CLOSED) return D2DERR_WRONG_STATE;
+        /* Once CLOSED, Mesh::triangles and count are immutable for the rest of Mesh's lifetime. */
+        out.t = p->triangles;
+        out.n = p->count;
+    }
+    out.keep = tt::ComPtr<tt::IUnknown>(p.detach());
+    return S_OK;
 }
 
 /* the corners on the target; false: not all of them are finite */

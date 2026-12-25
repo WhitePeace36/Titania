@@ -12679,3 +12679,13 @@ src/seh.cpp                          ^test_backlog_gaming_1440\b
 src/seh32.cpp                        ^test_backlog_gaming_1440\b
 src/cxx_eh64.cpp                     ^test_backlog_gaming_1440\b
 tests/test_backlog_gaming_1440.c     ^test_backlog_gaming_1440\b
+# test_h9_w2b_d2d1_1440: H9G-3, H9G-6, H9G-7, H9G-13, H9G-14
+src/d2d1.cpp                         ^test_h9_w2b_d2d1_1440\b
+src/d2d1_internal.h                  ^test_h9_w2b_d2d1_1440\b
+src/d2d1_target.cpp                  ^test_h9_w2b_d2d1_1440\b
+src/d2d1_ink.cpp                     ^test_h9_w2b_d2d1_1440\b
+src/d2d1_effect.cpp                  ^test_h9_w2b_d2d1_1440\b
+src/d2d1_svg.cpp                     ^test_h9_w2b_d2d1_1440\b
+src/d2d1_mesh.cpp                    ^test_h9_w2b_d2d1_1440\b
+src/d2d1_geom.cpp                    ^test_h9_w2b_d2d1_1440\b
+tests/test_h9_w2b_d2d1_1440.c        ^test_h9_w2b_d2d1_1440\b

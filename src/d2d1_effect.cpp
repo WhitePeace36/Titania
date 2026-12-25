@@ -333,6 +333,7 @@ Effect::~Effect()
 }
 ULONG Effect::Release()
 {
+    if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(&output);
     ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     if (r) return r;
     unpublish();
@@ -355,6 +356,7 @@ HRESULT Effect::QueryInterface(const GUID &iid, void **out)
     else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
     else return E_NOINTERFACE;
     AddRef();
+    if (*piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = &output; t_qi_top->net_refs = 1; }
     return S_OK;
 }
 /* a value of the program: only numbers, fields that exist, and the documented range */
@@ -420,14 +422,19 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
 }
 void Effect::SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate)
 {
-    ID2D1Image *old;
+    /* Validate/unwrap and AddRef off FLock so delegating COM wrappers never deadlock or fail on t_flock_factory. */
+    ID2D1Image *next = img ? image_retain_or_qi(img) : nullptr;
+    if (img && !next) return;
+    ID2D1Image *old = nullptr;
     {
         FLock l(dev->factory);
-        if (frozen || i >= inputs.size() || (img && !is_image(img))) return;
-        if (img) img->AddRef();
-        old = inputs[i];
-        inputs[i] = img;
-        if (invalidate) { dirty_all = true; dirty.clear(); }
+        if (frozen || i >= inputs.size()) {
+            old = next;
+        } else {
+            old = inputs[i];
+            inputs[i] = next;
+            if (invalidate) { dirty_all = true; dirty.clear(); }
+        }
     }
     if (old) old->Release();
 }
@@ -954,8 +961,8 @@ public:
 class ResourceTextureImpl final : public tt::Com<ResourceTextureImpl, ID2D1ResourceTexture> {
 public:
     UINT32 dims_ = 1, extents_[3] = { 1, 1, 1 }, bpp_ = 4, precision_ = 0, depth_ = 0, filter_ = 0, extend_[3] = {};
-    std::vector<BYTE> data_;
-    ResourceTextureImpl(UINT32 dims, const UINT32 ext[3], UINT32 bpp, UINT32 prec, UINT32 depth, UINT32 filter, const UINT32 em[3], std::vector<BYTE> &&buf)
+    FallibleVec<BYTE> data_;
+    ResourceTextureImpl(UINT32 dims, const UINT32 ext[3], UINT32 bpp, UINT32 prec, UINT32 depth, UINT32 filter, const UINT32 em[3], FallibleVec<BYTE> &&buf)
         : dims_(dims), bpp_(bpp), precision_(prec), depth_(depth), filter_(filter), data_(std::move(buf))
     {
         for (int i = 0; i < 3; i++) { extents_[i] = ext[i]; extend_[i] = em[i]; }
@@ -1497,8 +1504,8 @@ public:
 
 class VertexBufferImpl final : public tt::Com<VertexBufferImpl, ID2D1VertexBuffer_> {
 public:
-    std::vector<BYTE> data_;
-    explicit VertexBufferImpl(std::vector<BYTE> d) : data_(std::move(d)) {}
+    FallibleVec<BYTE> data_;
+    explicit VertexBufferImpl(FallibleVec<BYTE> d) : data_(std::move(d)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1VertexBuffer_ }); }
     HRESULT WINAPI Map(BYTE **out, UINT32 size) override
     {
@@ -1517,11 +1524,16 @@ public:
     EffectContextImpl(Device *d, std::shared_ptr<VertexBufferCache> vbc) : dev_(d), vb_cache_(std::move(vbc)) { dev_->AddRef(); }
     ~EffectContextImpl() { dev_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1EffectContext_ }); }
-    void WINAPI GetDpi(float *dx, float *dy) override { if (dx) *dx = 96.0f; if (dy) *dy = 96.0f; }
+    void WINAPI GetDpi(float *dx, float *dy) override
+    {
+        if (dx && tt_mem_writable(dx, sizeof(*dx))) *dx = 96.0f;
+        if (dy && tt_mem_writable(dy, sizeof(*dy))) *dy = 96.0f;
+    }
     HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override { return effect_create(dev_, clsid, effect, vb_cache_); }
     HRESULT WINAPI GetMaximumSupportedFeatureLevel(const UINT32 *levels, UINT32 count, UINT32 *max_level) override
     {
-        if (!max_level || (count && !levels)) return E_INVALIDARG;
+        if (!max_level || !tt_mem_writable(max_level, sizeof(*max_level))) return E_INVALIDARG;
+        if (count && (!levels || count > 65536u || !tt_probe_read_array(levels, count, sizeof(*levels)))) return E_INVALIDARG;
         UINT32 best = 0;
         for (UINT32 i = 0; i < count; i++) if (levels[i] <= 0xb000u && levels[i] > best) best = levels[i];
         *max_level = best;
@@ -1580,7 +1592,8 @@ public:
             FLock l(dev_->factory);
             for (const auto &s : dev_->loaded_shaders) if (s.id == g) return S_OK;
         }
-        std::vector<BYTE> copy(buf, buf + size);
+        FallibleVec<BYTE> copy;
+        if (!copy.assign(buf, size)) return E_OUTOFMEMORY;
         if (!dxbc_is_stage(copy.data(), size, stage)) return E_INVALIDARG;
         void *ps = nullptr;
         if (stage == 0 && dev_->dev) {
@@ -1646,7 +1659,8 @@ public:
         UINT32 bpp = bpc * ch;
         uint64_t total = (uint64_t)ext[0] * ext[1] * ext[2] * bpp;
         if (!total || total > (64u << 20)) return E_INVALIDARG;
-        std::vector<BYTE> buf((size_t)total, 0);
+        FallibleVec<BYTE> buf;
+        if (!buf.resize_zero((size_t)total)) return E_OUTOFMEMORY;
         auto *rt = new (std::nothrow) ResourceTextureImpl(p.dimensions, ext, bpp, p.bufferPrecision, p.channelDepth, p.filter, em, std::move(buf));
         if (!rt) return E_OUTOFMEMORY;
         if (data) {
@@ -1706,8 +1720,9 @@ public:
             if (found) { *out = found; return S_OK; }
         }
         if (props.data && !tt_mem_readable(props.data, props.byteWidth)) return E_INVALIDARG;
-        std::vector<BYTE> buf(props.byteWidth, 0);
-        if (props.data) memcpy(buf.data(), props.data, props.byteWidth);
+        FallibleVec<BYTE> buf;
+        if (props.data ? !buf.assign(static_cast<const BYTE *>(props.data), props.byteWidth) : !buf.resize_zero(props.byteWidth))
+            return E_OUTOFMEMORY;
         auto *vb = new (std::nothrow) VertexBufferImpl(std::move(buf));
         if (!vb) return E_OUTOFMEMORY;
         if (has_id) {
@@ -1869,11 +1884,17 @@ public:
         else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
         else return E_NOINTERFACE;
         AddRef();
+        if (*piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = &output; t_qi_top->net_refs = 1; }
         return S_OK;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI AddRef() override
+    {
+        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_addref(&output);
+        return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+    }
     ULONG WINAPI Release() override
     {
+        if (__builtin_expect(t_qi_top != nullptr, 0)) qi_note_release(&output);
         ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) { unpublish(); delete this; }
         return r;
@@ -2078,7 +2099,7 @@ public:
         }
     }
     UINT32 WINAPI GetInputCount() override { FLock l(dev->factory); return (UINT32)inputs.size(); }
-    void WINAPI GetOutput(ID2D1Image **img) override { if (!img) return; AddRef(); *img = &output; }
+    void WINAPI GetOutput(ID2D1Image **img) override { if (!img || !tt_mem_writable(img, sizeof(*img))) return; AddRef(); *img = &output; }
 };
 
 void custom_effects_destroy(void *p) { delete static_cast<CustomRegistry *>(p); }

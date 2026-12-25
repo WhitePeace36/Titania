@@ -429,7 +429,8 @@ void *Device::sampler(bool linear, UINT ex, UINT ey)
 HRESULT make_device(Factory *f, void *d3d_dev, bool own, Device **out)
 {
     *out = nullptr;
-    auto *d = new Device(f, own);
+    auto *d = new (std::nothrow) Device(f, own);
+    if (!d) return E_OUTOFMEMORY;
     HRESULT hr = d->init(d3d_dev);
     if (FAILED(hr)) { d->Release(); return hr; }
     *out = d;
@@ -688,6 +689,32 @@ Pin<BrushCore> brush_core(ID2D1Brush *b)
 }
 /* a brush of its own with the same properties (the application may change or release the original) */
 bool is_image(ID2D1Image *img) { return bitmap_of(img) || list_of(img) || effect_of(img) || is_custom_effect(img) || image_source_bitmap(img, nullptr, nullptr) == S_OK; }
+ID2D1Image *image_retain_or_qi(ID2D1Image *img)
+{
+    if (!img) return nullptr;
+    if (is_image(img)) { img->AddRef(); return img; }
+    if (t_flock_factory || !tt_probe_com_iface(img, 3, true)) return nullptr;
+    QiScope scope{ nullptr, nullptr, nullptr, 0 };
+    void *raw = nullptr;
+    HRESULT qhr;
+    {
+        tt::UnwindUndo on_unwind([&] { return (void *)(scope.prev = t_qi_top); }, [](void *p) { t_qi_top = (QiScope *)p; });
+        t_qi_top = &scope;
+        tt::AppCall ac;
+        qhr = img->QueryInterface(IID_ID2D1Image, &raw);
+    }
+    t_qi_top = scope.prev;
+    if (FAILED(qhr) || !raw) return nullptr;
+    if (raw == scope.token && is_image(static_cast<ID2D1Image *>(raw)))
+        return static_cast<ID2D1Image *>(raw);
+    if (raw == scope.token) {
+        static_cast<tt::IUnknown *>(raw)->Release();
+    } else if (raw != scope.released && !live_contains(raw) && tt_probe_com_iface(raw, 3, true)) {
+        tt::AppCall ac;
+        static_cast<tt::IUnknown *>(raw)->Release();
+    }
+    return nullptr;
+}
 ID2D1Brush *brush_clone(const BrushCore &c)
 {
     D2D1_BRUSH_PROPERTIES p = { c.opacity, c.xf };
@@ -700,24 +727,43 @@ ID2D1Brush *brush_clone(const BrushCore &c)
     }
 }
 /* ---- colour contexts ---- */
-HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out)
+static HRESULT color_context_adopt(Factory *f, UINT32 space, std::unique_ptr<BYTE[]> p, UINT32 n, ID2D1ColorContext **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    std::vector<BYTE> p;
     if (space == D2D1_COLOR_SPACE_CUSTOM) {
-        if (!profile || n < 128 || n > (256u << 20)) return E_INVALIDARG;   /* no ICC header / oversized */
-        if (!tt_mem_readable(profile, n) || memcmp(profile + 36, "acsp", 4)) return E_INVALIDARG;
-        p.assign(profile, profile + n);
+        if (!p || n < 128 || n > (256u << 20)) return E_INVALIDARG;   /* no ICC header / oversized */
+        if (memcmp(p.get() + 36, "acsp", 4)) return E_INVALIDARG;
         /* documented: the header's model field tells sRGB and scRGB profiles. 'sRGB' is what the usual sRGB profile
          * has there; what Windows takes for scRGB is not documented, so such a profile stays custom */
-        if (!memcmp(p.data() + 52, "sRGB", 4)) space = D2D1_COLOR_SPACE_SRGB;
-    } else if (space > D2D1_COLOR_SPACE_SCRGB) return E_INVALIDARG;   /* the others ignore the profile */
-    auto *c = new (std::nothrow) ColorContext(f, space, std::move(p));
+        if (!memcmp(p.get() + 52, "sRGB", 4)) space = D2D1_COLOR_SPACE_SRGB;
+    } else if (space > D2D1_COLOR_SPACE_SCRGB) {
+        return E_INVALIDARG;
+    } else {
+        p.reset();
+        n = 0;
+    }
+    auto *c = new (std::nothrow) ColorContext(f, space, std::move(p), n);
     if (!c) return E_OUTOFMEMORY;
     c->publish();
     *out = c;
     return S_OK;
+}
+HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::unique_ptr<BYTE[]> p;
+    UINT32 pn = 0;
+    if (space == D2D1_COLOR_SPACE_CUSTOM) {
+        if (!profile || n < 128 || n > (256u << 20)) return E_INVALIDARG;   /* no ICC header / oversized */
+        if (!tt_mem_readable(profile, n) || memcmp(profile + 36, "acsp", 4)) return E_INVALIDARG;
+        p.reset(new (std::nothrow) BYTE[n]);
+        if (!p) return E_OUTOFMEMORY;
+        memcpy(p.get(), profile, n);
+        pn = n;
+    } else if (space > D2D1_COLOR_SPACE_SCRGB) return E_INVALIDARG;   /* the others ignore the profile */
+    return color_context_adopt(f, space, std::move(p), pn, out);
 }
 /* ID2D1DeviceContext5: colour contexts without an ICC profile (GetProfileSize 0); drawing ignores them like the others */
 HRESULT color_context_from_dxgi(Factory *f, UINT32 space, ID2D1ColorContext1 **out)
@@ -755,9 +801,10 @@ HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2
 }
 HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!name) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!name || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
     auto create = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_builtin_lookup("kernel32", "CreateFileW");
     auto size_of = (BOOL (WINAPI *)(HANDLE, int64_t *))tt_builtin_lookup("kernel32", "GetFileSizeEx");
     auto read = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "ReadFile");
@@ -769,36 +816,42 @@ HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext
     int64_t n = 0;
     DWORD got = 0;
     HRESULT hr = S_OK;
-    std::vector<BYTE> p;
+    std::unique_ptr<BYTE[]> p;
     if (!size_of(h, &n)) hr = failure();
-    else if (n < 128 || n > 256 << 20) hr = E_INVALIDARG;   /* no profile */
+    else if (n < 128 || n > (256 << 20)) hr = E_INVALIDARG;   /* no profile */
     else {
-        p.resize((size_t)n);
-        if (!read(h, p.data(), (DWORD)n, &got, nullptr)) hr = failure();
+        p.reset(new (std::nothrow) BYTE[(size_t)n]);
+        if (!p) hr = E_OUTOFMEMORY;
+        else if (!read(h, p.get(), (DWORD)n, &got, nullptr)) hr = failure();
     }
     close(h);
-    return FAILED(hr) ? hr : color_context_create(f, D2D1_COLOR_SPACE_CUSTOM, p.data(), got, out);
+    return FAILED(hr) ? hr : color_context_adopt(f, D2D1_COLOR_SPACE_CUSTOM, std::move(p), got, out);
 }
 HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorContext **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!wic) return E_INVALIDARG;
+    if (!wic || !tt_probe_com_iface(wic, 9, true)) return E_INVALIDARG;
     DWORD type = 0;
-    HRESULT hr = wic->GetType(&type);
+    HRESULT hr;
+    { tt::AppCall ac; hr = wic->GetType(&type); }
     if (FAILED(hr)) return hr;
     if (type == 1 /* WICColorContextProfile */) {
         UINT n = 0, got = 0;
-        if (FAILED(hr = wic->GetProfileBytes(0, nullptr, &n))) return hr;
-        if (n < 128 || n > 256u << 20) return E_INVALIDARG;
-        std::vector<BYTE> p(n);
-        if (FAILED(hr = wic->GetProfileBytes(n, p.data(), &got))) return hr;
-        return color_context_create(f, D2D1_COLOR_SPACE_CUSTOM, p.data(), std::min(n, got), out);
+        { tt::AppCall ac; hr = wic->GetProfileBytes(0, nullptr, &n); }
+        if (FAILED(hr)) return hr;
+        if (n < 128 || n > (256u << 20)) return E_INVALIDARG;
+        std::unique_ptr<BYTE[]> p(new (std::nothrow) BYTE[n]);
+        if (!p) return E_OUTOFMEMORY;
+        { tt::AppCall ac; hr = wic->GetProfileBytes(n, p.get(), &got); }
+        if (FAILED(hr)) return hr;
+        return color_context_adopt(f, D2D1_COLOR_SPACE_CUSTOM, std::move(p), std::min(n, got), out);
     }
     UINT exif = 0;
     if (type != 2 /* WICColorContextExifColorSpace */) return E_INVALIDARG;
-    if (FAILED(hr = wic->GetExifColorSpace(&exif))) return hr;
-    if (exif == 1) return color_context_create(f, D2D1_COLOR_SPACE_SRGB, nullptr, 0, out);
+    { tt::AppCall ac; hr = wic->GetExifColorSpace(&exif); }
+    if (FAILED(hr)) return hr;
+    if (exif == 1) return color_context_adopt(f, D2D1_COLOR_SPACE_SRGB, {}, 0, out);
     TT_FIXME("d2d1: no colour context for EXIF colour space %u\n", exif);   /* 2, Adobe RGB, needs a profile of it */
     return E_INVALIDARG;
 }
@@ -821,24 +874,36 @@ Pin<StateBlock> state_block_of(ID2D1DrawingStateBlock *b)
 }
 HRESULT WINAPI Factory::CreateDrawingStateBlock(const D2D1_DRAWING_STATE_DESCRIPTION *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    D2D1_DRAWING_STATE_DESCRIPTION dv;
+    if (d) {
+        if (!tt_mem_readable(d, sizeof(*d))) return E_INVALIDARG;
+        memcpy(&dv, d, sizeof dv);
+    }
+    if (p && !tt_probe_com_iface(p, 3, true)) return E_INVALIDARG;
     auto *s = new (std::nothrow) StateBlock(this);
     if (!s) return E_OUTOFMEMORY;
-    s->SetDescription(d);
-    s->SetTextRenderingParams(p);
+    if (d) s->SetDescription(&dv);
+    if (p) s->SetTextRenderingParams(p);
     s->publish();
     *out = s;
     return S_OK;
 }
 HRESULT WINAPI Factory::CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRIPTION1 *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock1 **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    D2D1_DRAWING_STATE_DESCRIPTION1 dv;
+    if (d) {
+        if (!tt_mem_readable(d, sizeof(*d))) return E_INVALIDARG;
+        memcpy(&dv, d, sizeof dv);
+    }
+    if (p && !tt_probe_com_iface(p, 3, true)) return E_INVALIDARG;
     auto *s = new (std::nothrow) StateBlock(this);
     if (!s) return E_OUTOFMEMORY;
-    s->SetDescription1(d);
-    s->SetTextRenderingParams(p);
+    if (d) s->SetDescription1(&dv);
+    if (p) s->SetTextRenderingParams(p);
     s->publish();
     *out = s;
     return S_OK;
@@ -1085,11 +1150,11 @@ struct D2DStream_ : tt::IUnknown {
 struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
     struct Rec { size_t off; DWORD type, size; };
     Factory *factory;
-    std::vector<BYTE> data;
-    std::vector<Rec> recs;
+    FallibleVec<BYTE> data;
+    FallibleVec<Rec> recs;
     D2D1_RECT_F bounds = {};
     float dpix = 96.0f, dpiy = 96.0f;
-    GdiMetafile(Factory *f, std::vector<BYTE> &&d, std::vector<Rec> &&r, D2D1_RECT_F b, float dx, float dy)
+    GdiMetafile(Factory *f, FallibleVec<BYTE> &&d, FallibleVec<Rec> &&r, D2D1_RECT_F b, float dx, float dy)
         : factory(f), data(std::move(d)), recs(std::move(r)), bounds(b), dpix(dx), dpiy(dy) { f->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1GdiMetafile1 *>(this), this, this, ObjKind::GdiMetafile); }
     void unpublish() { live_unreg(static_cast<ID2D1GdiMetafile1 *>(this)); }
@@ -1148,7 +1213,7 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!stream || !safe_com_vtable(stream)) return E_INVALIDARG;
-    std::vector<BYTE> raw;
+    FallibleVec<BYTE> raw;
     HRESULT read_hr = S_OK;
     {
         tt::AppCall ac;
@@ -1157,15 +1222,15 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
             s = nullptr;
             if (FAILED(stream->QueryInterface(IID_IStream_, (void **)&s)) || !s) return E_INVALIDARG;
         }
+        if (!tt_probe_com_iface(s, 5, true)) { s->Release(); return E_INVALIDARG; }
+        BYTE chunk[65536];
         for (;;) {
             if (raw.size() >= (64u << 20)) { read_hr = E_OUTOFMEMORY; break; }
-            size_t o = raw.size();
-            raw.resize(o + 65536);
             ULONG got = 0;
-            read_hr = s->Read(raw.data() + o, 65536, &got);
+            read_hr = s->Read(chunk, (ULONG)sizeof(chunk), &got);
             if (FAILED(read_hr)) break;
-            if (got > 65536) { read_hr = E_FAIL; break; }
-            raw.resize(o + got);
+            if (got > sizeof(chunk)) { read_hr = E_FAIL; break; }
+            if (got && (raw.size() > (64u << 20) - got || !raw.append(chunk, got))) { read_hr = E_OUTOFMEMORY; break; }
             if (!got) break;
         }
         s->Release();
@@ -1178,7 +1243,7 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
     memcpy(&sig, raw.data() + 40, 4);
     if (htype != 1u /* EMR_HEADER */ || hsize < 88u || (hsize & 3u) || hsize > raw.size() || sig != 0x464d4520u /* " EMF" */)
         return E_INVALIDARG;
-    std::vector<GdiMetafile::Rec> recs;
+    FallibleVec<GdiMetafile::Rec> recs;
     size_t pos = 0;
     while (pos < raw.size()) {
         if (raw.size() - pos < 8) return E_INVALIDARG;
@@ -1186,7 +1251,7 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
         memcpy(&rtype, raw.data() + pos, 4);
         memcpy(&rsize, raw.data() + pos + 4, 4);
         if (rsize < 8u || (rsize & 3u) || rsize > raw.size() - pos) return E_INVALIDARG;
-        recs.push_back({ pos, rtype, rsize });
+        if (!recs.push_back({ pos, rtype, rsize })) return E_OUTOFMEMORY;
         pos += rsize;
         if (rtype == 14u /* EMR_EOF */) break;
     }

@@ -5,7 +5,8 @@
  * device-space polygons into an 8-bit antialiased mask (exact area coverage, accumulated per row).
  * Design: docs/arch/graphics.md, "Direct2D".
  */
-#include "d2d1.h"
+#include "d2d1_internal.h"
+#include "util/guest_array.h"
 #include <algorithm>
 #include <float.h>
 #include <new>
@@ -758,11 +759,12 @@ struct GeometryImpl {
     tt::IUnknown *self = nullptr;
     Factory *factory = nullptr;
     Path path;
-    bool ready = true;   /* a path geometry: closed without error */
+    bool ready = true;   /* a path geometry: closed without error (published via atomic release/acquire) */
     bool simple = false; /* one figure that cannot cross itself (rectangle, ellipse, rounded rectangle, also transformed) */
     uint64_t id = 0;     /* never reused: the key of cached coverage masks (the path never changes once ready) */
     void (*sync_fn)(GeometryImpl *) = nullptr;
     void sync() { if (sync_fn) sync_fn(this); }
+    bool is_ready() const { return __atomic_load_n(&ready, __ATOMIC_ACQUIRE); }
 };
 static uint64_t next_geometry_id = 1;
 GeometryImpl *geometry_impl(ID2D1Geometry *g)
@@ -774,7 +776,7 @@ GeometryImpl *geometry_impl(ID2D1Geometry *g)
     return r;
 }
 const Path &geometry_path(GeometryImpl *g) { return g->path; }
-uint64_t geometry_id(GeometryImpl *g) { return g->ready ? g->id : 0; }
+uint64_t geometry_id(GeometryImpl *g) { return g->is_ready() ? g->id : 0; }
 Factory *geometry_factory(GeometryImpl *g) { return g->factory; }
 void geometry_release(GeometryImpl *g) { pin_release(g->self); }
 
@@ -864,6 +866,7 @@ namespace {
 static void emit_path(const Path &path, const Mat *xf, bool lines_only, float tol, ID2D1SimplifiedGeometrySink *sink, bool widen_fill = false)
 {
     Mat m = xf ? *xf : IDENTITY;
+    tt::AppCall ac;
     sink->SetFillMode(widen_fill ? D2D1_FILL_MODE_WINDING : path.fill_mode);
     UINT32 cur_flags = 0;
     for (const Figure &f : path.figs) {
@@ -908,6 +911,7 @@ static void emit_path(const Path &path, const Mat *xf, bool lines_only, float to
 /* the result of combine(); the caller closes the sink */
 void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySink *sink)
 {
+    tt::AppCall ac;
     sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
     for (const Poly &p : loops) {
         sink->BeginFigure({ p.p[0].x, p.p[0].y }, D2D1_FIGURE_BEGIN_FILLED);
@@ -930,9 +934,10 @@ template <class D, class I> struct Geom : Com<D, I> {
     ~Geom() { unpublish(); factory_release(core.factory); }
     HRESULT geo_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> extra)
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_ID2D1Resource || *piid == IID_ID2D1Geometry) { this->AddRef(); *out = static_cast<I *>(this); return S_OK; }
         return this->qi(*piid, out, extra);
     }
@@ -940,7 +945,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI GetBounds(const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *bounds) override
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!bounds) return E_INVALIDARG;
         std::vector<Poly> polys;
         flatten(core.path, xf ? *xf : IDENTITY, 0.05f, polys, false);
@@ -950,7 +955,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT widened(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, std::vector<Poly> &out)
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         StrokeProps sp;
         if (style && !stroke_props_of(style, &sp)) return E_INVALIDARG;
         Mat m = xf ? *xf : IDENTITY;
@@ -990,7 +995,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI FillContainsPoint(D2D1_POINT_2F p, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, BOOL *contains) override
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!contains) return E_INVALIDARG;
         std::vector<Poly> polys;
         flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, false);
@@ -1007,7 +1012,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         GeometryImpl *gi = geometry_impl(g);
         if (!gi) return E_INVALIDARG;
-        HRESULT hr = gi->factory != core.factory ? D2DERR_WRONG_FACTORY : !gi->ready ? D2DERR_WRONG_STATE : S_OK;
+        HRESULT hr = gi->factory != core.factory ? D2DERR_WRONG_FACTORY : !gi->is_ready() ? D2DERR_WRONG_STATE : S_OK;
         if (hr == S_OK) area(*gi, xf, tol, out);
         geometry_release(gi);
         return hr;
@@ -1016,7 +1021,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     {
         core.sync();
         if (rel) *rel = D2D1_GEOMETRY_RELATION_UNKNOWN;
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!rel) return E_INVALIDARG;
         Filled a, b;
         HRESULT hr = other_area(g, xf, tol, b);
@@ -1027,7 +1032,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI Simplify(UINT32 option, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink || option > 1) return E_INVALIDARG;
         emit_path(core.path, xf, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
         return S_OK;
@@ -1035,7 +1040,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI Tessellate(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1TessellationSink *sink) override
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink) return E_INVALIDARG;
         Filled a;
         std::vector<D2D1_TRIANGLE> t;
@@ -1049,7 +1054,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI CombineWithGeometry(ID2D1Geometry *g, UINT32 mode, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink || mode > D2D1_COMBINE_MODE_EXCLUDE) return E_INVALIDARG;
         Filled a, b;
         std::vector<Poly> loops;
@@ -1064,7 +1069,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI Outline(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink) return E_INVALIDARG;
         Filled a;
         std::vector<Poly> loops;
@@ -1077,7 +1082,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI ComputeArea(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *area) override
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!area) return E_INVALIDARG;
         Filled a;
         std::vector<Poly> loops;
@@ -1096,7 +1101,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI ComputeLength(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *length) override
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!length) return E_INVALIDARG;
         std::vector<Poly> polys;
         flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, true);
@@ -1111,7 +1116,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI ComputePointAtLength(FLOAT length, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_POINT_2F *point, D2D1_POINT_2F *tangent) override
     {
         core.sync();
-        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!point && !tangent) return E_INVALIDARG;
         std::vector<Poly> polys;
         flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, true);
@@ -1162,20 +1167,20 @@ struct RectGeometry final : Geom<RectGeometry, ID2D1RectangleGeometry> {
     D2D1_RECT_F r;
     RectGeometry(Factory *f, const D2D1_RECT_F &r_) : Geom(f), r(r_) { path_rect(core.path, r); core.simple = true; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RectangleGeometry }); }
-    void WINAPI GetRect(D2D1_RECT_F *out) override { *out = r; }
+    void WINAPI GetRect(D2D1_RECT_F *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = r; }
     float stroke_hit_tol(float tol) const override { return fabsf(tol); }
 };
 struct RoundedRectGeometry final : Geom<RoundedRectGeometry, ID2D1RoundedRectangleGeometry> {
     D2D1_ROUNDED_RECT r;
     RoundedRectGeometry(Factory *f, const D2D1_ROUNDED_RECT &r_) : Geom(f), r(r_) { path_rounded_rect(core.path, r); core.simple = true; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RoundedRectangleGeometry }); }
-    void WINAPI GetRoundedRect(D2D1_ROUNDED_RECT *out) override { *out = r; }
+    void WINAPI GetRoundedRect(D2D1_ROUNDED_RECT *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = r; }
 };
 struct EllipseGeometry final : Geom<EllipseGeometry, ID2D1EllipseGeometry> {
     D2D1_ELLIPSE e;
     EllipseGeometry(Factory *f, const D2D1_ELLIPSE &e_) : Geom(f), e(e_) { path_ellipse(core.path, e); core.simple = true; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1EllipseGeometry }); }
-    void WINAPI GetEllipse(D2D1_ELLIPSE *out) override { *out = e; }
+    void WINAPI GetEllipse(D2D1_ELLIPSE *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = e; }
 };
 struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
     std::vector<ID2D1Geometry *> src;
@@ -1187,7 +1192,7 @@ struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
     UINT32 WINAPI GetSourceGeometryCount() override { return (UINT32)src.size(); }
     void WINAPI GetSourceGeometries(ID2D1Geometry **g, UINT32 n) override
     {
-        if (!g) return;
+        if (!g || !n || !tt_probe_write_array(g, n, sizeof(*g))) return;
         for (UINT32 i = 0; i < n; i++) { g[i] = i < src.size() ? src[i] : nullptr; if (g[i]) g[i]->AddRef(); }
     }
 };
@@ -1204,7 +1209,7 @@ struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
         if (__atomic_load_n(&self->synced, __ATOMIC_RELAXED)) return;
         GeometryImpl *gi = geometry_impl(self->src);
         if (!gi) return;
-        if (gi->ready && !gi->path.figs.empty()) {
+        if (gi->is_ready() && !gi->path.figs.empty()) {
             self->core.path = gi->path;
             self->core.simple = gi->simple;
             path_transform(self->core.path, self->m);
@@ -1220,20 +1225,30 @@ struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
     }
     ~XformGeometry() { src->Release(); pthread_mutex_destroy(&sync_lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1TransformedGeometry }); }
-    void WINAPI GetSourceGeometry(ID2D1Geometry **g) override { *g = src; src->AddRef(); }
-    void WINAPI GetTransform(D2D1_MATRIX_3X2_F *out) override { *out = m; }
+    void WINAPI GetSourceGeometry(ID2D1Geometry **g) override { if (!g || !tt_mem_writable(g, sizeof *g)) return; *g = src; src->AddRef(); }
+    void WINAPI GetTransform(D2D1_MATRIX_3X2_F *out) override { if (out && tt_mem_writable(out, sizeof *out)) *out = m; }
 };
 
 struct PathGeometry;
+constexpr UINT32 MAX_SINK_ELEMS = 1u << 22;
+constexpr UINT32 MAX_GROUP_GEOMS = 1u << 16;
 /* ID2D1GeometrySink: builds a Path; for a path geometry it hands the result over on Close */
 struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     PathGeometry *owner = nullptr;   /* referenced */
+    Factory *factory = nullptr;      /* owner's factory (non-owning, owner holds ref); NULL for standalone PathSink */
     Path own, *path = &own;
     HRESULT error = S_OK;
     bool in_figure = false, closed = false;
     UINT32 seg_flags = 0, segments = 0;
     ~Sink();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1SimplifiedGeometrySink, &IID_ID2D1GeometrySink }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        return qi(*piid, out, { &IID_ID2D1SimplifiedGeometrySink, &IID_ID2D1GeometrySink });
+    }
     bool check_open()
     {
         if (closed) return false;
@@ -1242,14 +1257,24 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     }
     Figure &fig() { return path->figs.back(); }
     uint8_t flag() const { return seg_flags & D2D1_PATH_SEGMENT_FORCE_UNSTROKED ? SEG_UNSTROKED : 0; }
+    void add_bezier_locked(const D2D1_BEZIER_SEGMENT &b)
+    {
+        fig().pts.push_back({ b.point1.x, b.point1.y });
+        fig().pts.push_back({ b.point2.x, b.point2.y });
+        fig().pts.push_back({ b.point3.x, b.point3.y });
+        fig().segs.push_back(SEG_BEZIER | flag());
+        segments++;
+    }
     void WINAPI SetFillMode(UINT32 mode) override
     {
+        FLock l(factory);
         if (closed) return;
         if (mode > 1) { if (error == S_OK) error = E_INVALIDARG; return; }
         path->fill_mode = mode;
     }
     void WINAPI SetSegmentFlags(UINT32 flags) override
     {
+        FLock l(factory);
         if (closed) return;
         if (flags & ~(D2D1_PATH_SEGMENT_FORCE_UNSTROKED | D2D1_PATH_SEGMENT_FORCE_ROUND_LINE_JOIN)) {
             if (error == S_OK) error = E_INVALIDARG;
@@ -1259,6 +1284,7 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     }
     void WINAPI BeginFigure(D2D1_POINT_2F p, UINT32 begin) override
     {
+        FLock l(factory);
         if (closed) return;
         if (in_figure) { if (error == S_OK) error = D2DERR_WRONG_STATE; return; }
         Figure f;
@@ -1269,19 +1295,43 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     }
     void WINAPI AddLines(const D2D1_POINT_2F *pts, UINT32 n) override
     {
-        if (!check_open() || !pts) return;
-        for (UINT32 i = 0; i < n; i++) { fig().pts.push_back({ pts[i].x, pts[i].y }); fig().segs.push_back(SEG_LINE | flag()); segments++; }
+        if (!pts || !n) return;
+        if (n > MAX_SINK_ELEMS || !tt_probe_read_array(pts, n, sizeof(*pts))) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = n > MAX_SINK_ELEMS ? E_OUTOFMEMORY : E_INVALIDARG;
+            return;
+        }
+        tt::guest_array<D2D1_POINT_2F, 64> tmp(n);
+        if (!tmp.p || !tmp.read(pts, n)) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = !tmp.p ? E_OUTOFMEMORY : E_INVALIDARG;
+            return;
+        }
+        FLock l(factory);
+        if (!check_open()) return;
+        for (UINT32 i = 0; i < n; i++) { fig().pts.push_back({ tmp.p[i].x, tmp.p[i].y }); fig().segs.push_back(SEG_LINE | flag()); segments++; }
     }
     void WINAPI AddBeziers(const D2D1_BEZIER_SEGMENT *b, UINT32 n) override
     {
-        if (!check_open() || !b) return;
-        for (UINT32 i = 0; i < n; i++) {
-            fig().pts.push_back({ b[i].point1.x, b[i].point1.y }); fig().pts.push_back({ b[i].point2.x, b[i].point2.y });
-            fig().pts.push_back({ b[i].point3.x, b[i].point3.y }); fig().segs.push_back(SEG_BEZIER | flag()); segments++;
+        if (!b || !n) return;
+        if (n > MAX_SINK_ELEMS || !tt_probe_read_array(b, n, sizeof(*b))) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = n > MAX_SINK_ELEMS ? E_OUTOFMEMORY : E_INVALIDARG;
+            return;
         }
+        tt::guest_array<D2D1_BEZIER_SEGMENT, 32> tmp(n);
+        if (!tmp.p || !tmp.read(b, n)) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = !tmp.p ? E_OUTOFMEMORY : E_INVALIDARG;
+            return;
+        }
+        FLock l(factory);
+        if (!check_open()) return;
+        for (UINT32 i = 0; i < n; i++) add_bezier_locked(tmp.p[i]);
     }
     void WINAPI EndFigure(UINT32 end) override
     {
+        FLock l(factory);
         if (!check_open()) return;
         fig().closed = end == D2D1_FIGURE_END_CLOSED;
         if (fig().closed) segments++;
@@ -1292,20 +1342,42 @@ struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
     void WINAPI AddBezier(const D2D1_BEZIER_SEGMENT *b) override { AddBeziers(b, 1); }
     void WINAPI AddQuadraticBeziers(const D2D1_QUADRATIC_BEZIER_SEGMENT *q, UINT32 n) override
     {
-        if (!check_open() || !q) return;
+        if (!q || !n) return;
+        if (n > MAX_SINK_ELEMS || !tt_probe_read_array(q, n, sizeof(*q))) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = n > MAX_SINK_ELEMS ? E_OUTOFMEMORY : E_INVALIDARG;
+            return;
+        }
+        tt::guest_array<D2D1_QUADRATIC_BEZIER_SEGMENT, 32> tmp(n);
+        if (!tmp.p || !tmp.read(q, n)) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = !tmp.p ? E_OUTOFMEMORY : E_INVALIDARG;
+            return;
+        }
+        FLock l(factory);
+        if (!check_open()) return;
         for (UINT32 i = 0; i < n; i++) {
-            Pt p0 = fig().pts.back(), p1 = { q[i].point1.x, q[i].point1.y }, p2 = { q[i].point2.x, q[i].point2.y };
+            Pt p0 = fig().pts.back(), p1 = { tmp.p[i].point1.x, tmp.p[i].point1.y }, p2 = { tmp.p[i].point2.x, tmp.p[i].point2.y };
             Pt c1 = p0 + (p1 - p0) * (2.0f / 3), c2 = p2 + (p1 - p2) * (2.0f / 3);
             D2D1_BEZIER_SEGMENT b = { { c1.x, c1.y }, { c2.x, c2.y }, { p2.x, p2.y } };
-            AddBeziers(&b, 1);
+            add_bezier_locked(b);
         }
     }
     void WINAPI AddQuadraticBezier(const D2D1_QUADRATIC_BEZIER_SEGMENT *q) override { AddQuadraticBeziers(q, 1); }
     void WINAPI AddArc(const D2D1_ARC_SEGMENT *a) override
     {
-        if (!check_open() || !a) return;
+        if (!a) return;
+        if (!tt_mem_readable(a, sizeof(*a))) {
+            FLock l(factory);
+            if (!closed && error == S_OK) error = E_INVALIDARG;
+            return;
+        }
+        D2D1_ARC_SEGMENT av;
+        memcpy(&av, a, sizeof av);
+        FLock l(factory);
+        if (!check_open()) return;
         size_t before = fig().segs.size();
-        path_arc(fig(), fig().pts.back(), *a);
+        path_arc(fig(), fig().pts.back(), av);
         for (size_t i = before; i < fig().segs.size(); i++) fig().segs[i] |= flag();
         segments++;
     }
@@ -1318,42 +1390,48 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1PathGeometry, &IID_ID2D1PathGeometry1 }); }
     HRESULT WINAPI Open(ID2D1GeometrySink **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (state != 0) return D2DERR_WRONG_STATE;
-        auto *s = new (std::nothrow) Sink();
-        if (!s) return E_OUTOFMEMORY;
-        s->owner = this; AddRef();
-        s->path = &core.path;
-        state = 1;
-        *out = s;
+        ID2D1GeometrySink *res = nullptr;
+        {
+            FLock l(core.factory);
+            if (state != 0) return D2DERR_WRONG_STATE;
+            auto *s = new (std::nothrow) Sink();
+            if (!s) return E_OUTOFMEMORY;
+            s->owner = this; AddRef();
+            s->factory = core.factory;
+            s->path = &core.path;
+            state = 1;
+            res = s;
+        }
+        *out = res;
         return S_OK;
     }
     HRESULT WINAPI Stream(ID2D1GeometrySink *sink) override
     {
-        if (!core.ready) return D2DERR_WRONG_STATE;
-        if (!sink) return E_INVALIDARG;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
+        if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
         emit_path(core.path, nullptr, false, 0, sink);
         return S_OK;
     }
     HRESULT WINAPI GetSegmentCount(UINT32 *n) override
     {
-        if (!core.ready) return D2DERR_WRONG_STATE;
-        if (!n) return E_INVALIDARG;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
         *n = segments;
         return S_OK;
     }
     HRESULT WINAPI GetFigureCount(UINT32 *n) override
     {
-        if (!core.ready) return D2DERR_WRONG_STATE;
-        if (!n) return E_INVALIDARG;
+        if (!core.is_ready()) return D2DERR_WRONG_STATE;
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
         *n = (UINT32)core.path.figs.size();
         return S_OK;
     }
     HRESULT WINAPI ComputePointAndSegmentAtLength(FLOAT len_, UINT32 start, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_POINT_DESCRIPTION *d) override
     {
         (void)start;
-        if (!d) return E_INVALIDARG;
+        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
         memset(d, 0, sizeof *d);
         return ComputePointAtLength(len_, xf, tol, &d->point, &d->unitTangentVector);
     }
@@ -1362,12 +1440,16 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
 Sink::~Sink()
 {
     if (owner) {
-        if (!closed) { owner->core.path.figs.clear(); owner->state = 2; }   /* released unclosed: the geometry stays unusable */
+        {
+            FLock l(factory);
+            if (!closed) { owner->core.path.figs.clear(); owner->state = 2; }   /* released unclosed: the geometry stays unusable */
+        }
         owner->Release();
     }
 }
 HRESULT WINAPI Sink::Close()
 {
+    FLock l(factory);
     if (closed) return D2DERR_WRONG_STATE;
     if (in_figure) {
         if (error == S_OK) error = D2DERR_WRONG_STATE;
@@ -1376,29 +1458,57 @@ HRESULT WINAPI Sink::Close()
     if (owner) {
         owner->state = 2;
         owner->segments = segments;
-        owner->core.ready = error == S_OK;
+        __atomic_store_n(&owner->core.ready, error == S_OK, __ATOMIC_RELEASE);
     }
     return error;
 }
 }
 
-HRESULT create_rect_geometry(Factory *f, const D2D1_RECT_F &r, ID2D1RectangleGeometry **out) { auto *g = new RectGeometry(f, r); g->publish(); *out = g; return S_OK; }
-HRESULT create_rounded_rect_geometry(Factory *f, const D2D1_ROUNDED_RECT &r, ID2D1RoundedRectangleGeometry **out) { auto *g = new RoundedRectGeometry(f, r); g->publish(); *out = g; return S_OK; }
-HRESULT create_ellipse_geometry(Factory *f, const D2D1_ELLIPSE &e, ID2D1EllipseGeometry **out) { auto *g = new EllipseGeometry(f, e); g->publish(); *out = g; return S_OK; }
-HRESULT create_path_geometry(Factory *f, ID2D1PathGeometry1 **out) { auto *g = new PathGeometry(f); g->publish(); *out = g; return S_OK; }
+HRESULT create_rect_geometry(Factory *f, const D2D1_RECT_F &r, ID2D1RectangleGeometry **out)
+{
+    auto *g = new (std::nothrow) RectGeometry(f, r);
+    if (!g) return E_OUTOFMEMORY;
+    g->publish(); *out = g; return S_OK;
+}
+HRESULT create_rounded_rect_geometry(Factory *f, const D2D1_ROUNDED_RECT &r, ID2D1RoundedRectangleGeometry **out)
+{
+    auto *g = new (std::nothrow) RoundedRectGeometry(f, r);
+    if (!g) return E_OUTOFMEMORY;
+    g->publish(); *out = g; return S_OK;
+}
+HRESULT create_ellipse_geometry(Factory *f, const D2D1_ELLIPSE &e, ID2D1EllipseGeometry **out)
+{
+    auto *g = new (std::nothrow) EllipseGeometry(f, e);
+    if (!g) return E_OUTOFMEMORY;
+    g->publish(); *out = g; return S_OK;
+}
+HRESULT create_path_geometry(Factory *f, ID2D1PathGeometry1 **out)
+{
+    auto *g = new (std::nothrow) PathGeometry(f);
+    if (!g) return E_OUTOFMEMORY;
+    g->publish(); *out = g; return S_OK;
+}
 HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32 n, ID2D1GeometryGroup **out)
 {
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (fill > 1 || (n && !g)) return E_INVALIDARG;
-    auto *grp = new GroupGeometry(f, fill);
+    if (n > MAX_GROUP_GEOMS) return E_OUTOFMEMORY;
+    if (n && !tt_probe_read_array(g, n, sizeof(*g))) return E_INVALIDARG;
+    tt::guest_array<ID2D1Geometry *, 32> tmp(n);
+    if (n && (!tmp.p || !tmp.read(g, n))) return !tmp.p ? E_OUTOFMEMORY : E_INVALIDARG;
+    auto *grp = new (std::nothrow) GroupGeometry(f, fill);
+    if (!grp) return E_OUTOFMEMORY;
     for (UINT32 i = 0; i < n; i++) {
-        GeometryImpl *gi = geometry_impl(g[i]);
+        GeometryImpl *gi = geometry_impl(tmp.p[i]);
         if (!gi) { grp->Release(); return E_INVALIDARG; }
         if (gi->factory != f) { geometry_release(gi); grp->Release(); return D2DERR_WRONG_FACTORY; }
-        for (const Figure &fig : gi->path.figs) grp->core.path.figs.push_back(fig);
+        if (gi->is_ready()) {
+            for (const Figure &fig : gi->path.figs) grp->core.path.figs.push_back(fig);
+        }
         geometry_release(gi);
-        g[i]->AddRef();
-        grp->src.push_back(g[i]);
+        tmp.p[i]->AddRef();
+        grp->src.push_back(tmp.p[i]);
     }
     grp->publish();
     *out = grp;
@@ -1406,12 +1516,14 @@ HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32
 }
 HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_MATRIX_3X2_F &m, ID2D1TransformedGeometry **out)
 {
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     GeometryImpl *gi = geometry_impl(src);
     if (!gi) return E_INVALIDARG;
     if (gi->factory != f) { geometry_release(gi); return D2DERR_WRONG_FACTORY; }
-    auto *x = new XformGeometry(f, src, m);
-    if (gi->ready && !gi->path.figs.empty()) {
+    auto *x = new (std::nothrow) XformGeometry(f, src, m);
+    if (!x) { geometry_release(gi); return E_OUTOFMEMORY; }
+    if (gi->is_ready() && !gi->path.figs.empty()) {
         x->core.path = gi->path;
         x->core.simple = gi->simple;
         path_transform(x->core.path, m);

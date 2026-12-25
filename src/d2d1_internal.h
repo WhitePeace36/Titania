@@ -7,12 +7,94 @@
 #include "user.h"
 #include <algorithm>
 #include <list>
+#include <memory>
+#include <new>
+#include <type_traits>
 #include <unordered_map>
 #include <pthread.h>
+#include "util/com_box.h"
 #include "util/fnv1a.h"
+#include "util/guest_probe.h"
 
 
 namespace d2d {
+
+/* Fallible growable array for large guest-sized buffers (returns false on OOM instead of aborting under -fno-exceptions). */
+template <class T> struct FallibleVec {
+    static_assert(std::is_trivially_copyable_v<T>);
+    T *p_ = nullptr;
+    size_t n_ = 0, cap_ = 0;
+    FallibleVec() = default;
+    ~FallibleVec() { free(p_); }
+    FallibleVec(const FallibleVec &) = delete;
+    FallibleVec &operator=(const FallibleVec &) = delete;
+    FallibleVec(FallibleVec &&o) noexcept : p_(o.p_), n_(o.n_), cap_(o.cap_) { o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+    FallibleVec &operator=(FallibleVec &&o) noexcept
+    {
+        if (this != &o) { free(p_); p_ = o.p_; n_ = o.n_; cap_ = o.cap_; o.p_ = nullptr; o.n_ = o.cap_ = 0; }
+        return *this;
+    }
+    void swap(FallibleVec &o) noexcept { std::swap(p_, o.p_); std::swap(n_, o.n_); std::swap(cap_, o.cap_); }
+    T *data() { return p_; }
+    const T *data() const { return p_; }
+    size_t size() const { return n_; }
+    bool empty() const { return n_ == 0; }
+    T *begin() { return p_; }
+    T *end() { return p_ + n_; }
+    const T *begin() const { return p_; }
+    const T *end() const { return p_ + n_; }
+    T &operator[](size_t i) { return p_[i]; }
+    const T &operator[](size_t i) const { return p_[i]; }
+    T &back() { return p_[n_ - 1]; }
+    const T &back() const { return p_[n_ - 1]; }
+    void clear() { n_ = 0; }
+    void shrink_to(size_t n) { if (n < n_) n_ = n; }
+    bool reserve(size_t need)
+    {
+        if (need <= cap_) return true;
+        size_t c = need;
+        if (cap_ && cap_ <= SIZE_MAX / 2 && cap_ * 2 > c) c = cap_ * 2;
+        size_t bytes = 0;
+        void *q = tt::checked_mul(c, sizeof(T), &bytes) ? realloc(p_, bytes) : nullptr;
+        if (!q && c > need && tt::checked_mul(need, sizeof(T), &bytes)) { c = need; q = realloc(p_, bytes); }
+        if (!q) return false;
+        p_ = static_cast<T *>(q);
+        cap_ = c;
+        return true;
+    }
+    bool resize(size_t n) { if (!reserve(n)) return false; n_ = n; return true; }
+    bool resize_zero(size_t n)
+    {
+        if (!reserve(n)) return false;
+        if (n > n_) memset(p_ + n_, 0, (n - n_) * sizeof(T));
+        n_ = n;
+        return true;
+    }
+    bool push_back(const T &v)
+    {
+        size_t need = 0;
+        if (!tt::checked_add(n_, (size_t)1, &need) || !reserve(need)) return false;
+        p_[n_++] = v;
+        return true;
+    }
+    bool append(const T *src, size_t k)
+    {
+        if (!k) return true;
+        size_t need = 0;
+        if (!tt::checked_add(n_, k, &need) || !reserve(need)) return false;
+        memcpy(p_ + n_, src, k * sizeof(T));
+        n_ = need;
+        return true;
+    }
+    bool assign(const T *src, size_t k)
+    {
+        if (!reserve(k)) return false;
+        if (k) memcpy(p_, src, k * sizeof(T));
+        n_ = k;
+        return true;
+    }
+    bool copy_from(const FallibleVec &o) { return assign(o.p_, o.n_); }
+};
 
 /* ---- GUIDs ---- */
 #define D2D_GUID(n, a, b, c) TT_GUID(IID_##n, a, b, c, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9)
@@ -661,17 +743,17 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     HRESULT WINAPI ReloadSystemMetrics() override { return S_OK; }
     void WINAPI GetDesktopDpi(FLOAT *x, FLOAT *y) override;
     HRESULT WINAPI CreateRectangleGeometry(const D2D1_RECT_F *r, ID2D1RectangleGeometry **out) override
-    { if (!out) return E_POINTER; if (!r) return E_INVALIDARG; *out = nullptr; return create_rect_geometry(this, *r, out); }
+    { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = nullptr; if (!r || !tt_mem_readable(r, sizeof(*r))) return E_INVALIDARG; D2D1_RECT_F v; memcpy(&v, r, sizeof v); return create_rect_geometry(this, v, out); }
     HRESULT WINAPI CreateRoundedRectangleGeometry(const D2D1_ROUNDED_RECT *r, ID2D1RoundedRectangleGeometry **out) override
-    { if (!out) return E_POINTER; if (!r) return E_INVALIDARG; *out = nullptr; return create_rounded_rect_geometry(this, *r, out); }
+    { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = nullptr; if (!r || !tt_mem_readable(r, sizeof(*r))) return E_INVALIDARG; D2D1_ROUNDED_RECT v; memcpy(&v, r, sizeof v); return create_rounded_rect_geometry(this, v, out); }
     HRESULT WINAPI CreateEllipseGeometry(const D2D1_ELLIPSE *e, ID2D1EllipseGeometry **out) override
-    { if (!out) return E_POINTER; if (!e) return E_INVALIDARG; *out = nullptr; return create_ellipse_geometry(this, *e, out); }
+    { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = nullptr; if (!e || !tt_mem_readable(e, sizeof(*e))) return E_INVALIDARG; D2D1_ELLIPSE v; memcpy(&v, e, sizeof v); return create_ellipse_geometry(this, v, out); }
     HRESULT WINAPI CreateGeometryGroup(UINT32 fill, ID2D1Geometry **g, UINT32 n, ID2D1GeometryGroup **out) override
-    { if (!out) return E_POINTER; if (n && !g) return E_INVALIDARG; *out = nullptr; return create_geometry_group(this, fill, g, n, out); }
+    { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = nullptr; if (n && !g) return E_INVALIDARG; return create_geometry_group(this, fill, g, n, out); }
     HRESULT WINAPI CreateTransformedGeometry(ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *m, ID2D1TransformedGeometry **out) override
-    { if (!out) return E_POINTER; if (!g || !m) return E_INVALIDARG; *out = nullptr; return create_transformed_geometry(this, g, *m, out); }
+    { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = nullptr; if (!g || !m || !tt_mem_readable(m, sizeof(*m))) return E_INVALIDARG; D2D1_MATRIX_3X2_F v; memcpy(&v, m, sizeof v); return create_transformed_geometry(this, g, v, out); }
     HRESULT WINAPI CreatePathGeometry(ID2D1PathGeometry **out) override
-    { if (!out) return E_POINTER; return create_path_geometry(this, (ID2D1PathGeometry1 **)out); }
+    { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = nullptr; return create_path_geometry(this, (ID2D1PathGeometry1 **)out); }
     HRESULT WINAPI CreateStrokeStyle(const D2D1_STROKE_STYLE_PROPERTIES *p, const FLOAT *dashes, UINT32 n, ID2D1StrokeStyle **out) override
     {
         if (!out) return E_POINTER;
@@ -1077,29 +1159,32 @@ enum { MAX_BITMAP = 16384 };
 struct ColorContext final : Com<ColorContext, ID2D1ColorContext1> {
     Factory *factory;
     UINT32 space;
-    std::vector<BYTE> profile;   /* when it was made from one */
+    std::unique_ptr<BYTE[]> profile;   /* when it was made from one (fallible new(nothrow)) */
+    UINT32 profile_size = 0;
     UINT32 type = D2D1_COLOR_CONTEXT_TYPE_ICC, dxgi = DXGI_COLOR_SPACE_CUSTOM_;
     D2D1_SIMPLE_COLOR_PROFILE simple = {};
-    ColorContext(Factory *f, UINT32 s, std::vector<BYTE> &&p) : factory(f), space(s), profile(std::move(p)) { f->AddRef(); }
+    ColorContext(Factory *f, UINT32 s, std::unique_ptr<BYTE[]> p = {}, UINT32 n = 0)
+        : factory(f), space(s), profile(std::move(p)), profile_size(n) { f->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1ColorContext1 *>(this), this, this, ObjKind::ColorContext); }
     void unpublish() { live_unreg(static_cast<ID2D1ColorContext1 *>(this)); }
     ~ColorContext() { unpublish(); factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1ColorContext, &IID_ID2D1ColorContext1 });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     UINT32 WINAPI GetColorSpace() override { return space; }
-    UINT32 WINAPI GetProfileSize() override { return (UINT32)profile.size(); }
+    UINT32 WINAPI GetProfileSize() override { return profile_size; }
     HRESULT WINAPI GetProfile(BYTE *out, UINT32 n) override
     {
-        if (n < profile.size()) return D2DERR_INSUFFICIENT_BUFFER;
-        if (profile.empty()) return S_OK;
-        if (!out) return E_INVALIDARG;
-        memcpy(out, profile.data(), profile.size());
+        if (n < profile_size) return D2DERR_INSUFFICIENT_BUFFER;
+        if (!profile_size) return S_OK;
+        if (!out || !tt_mem_writable(out, profile_size)) return E_INVALIDARG;
+        memcpy(out, profile.get(), profile_size);
         return S_OK;
     }
     UINT32 WINAPI GetColorContextType() override { return type; }
@@ -1135,10 +1220,13 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1Bitmap, &IID_ID2D1Bitmap1 });
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        HRESULT hr = qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1Bitmap, &IID_ID2D1Bitmap1 });
+        if (SUCCEEDED(hr) && *piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = *out; t_qi_top->net_refs = 1; }
+        return hr;
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
     D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *r) override { *r = { w * 96.f / dpix, h * 96.f / dpiy }; return r; }
@@ -1355,6 +1443,8 @@ struct BitmapBrush final : BrushT<BitmapBrush, ID2D1BitmapBrush1> {
 };
 /* an image Titania can draw: a bitmap, a command list or an effect */
 bool is_image(ID2D1Image *img);
+/* AddRef'd live Titania image (directly or unwrapped from a valid COM wrapper via IID_ID2D1Image off FLock) */
+ID2D1Image *image_retain_or_qi(ID2D1Image *img);
 struct ImageBrush final : BrushT<ImageBrush, ID2D1ImageBrush> {
     ImageBrush(Factory *f, ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES &ip, const D2D1_BRUSH_PROPERTIES *p) : BrushT(f, BR_IMAGE, p)
     { core.img = img; if (img) img->AddRef(); core.src = ip.sourceRectangle; core.exx = ip.extendModeX; core.exy = ip.extendModeY; core.interp = ip.interpolationMode; }
@@ -1369,12 +1459,12 @@ struct ImageBrush final : BrushT<ImageBrush, ID2D1ImageBrush> {
     void WINAPI SetExtendModeX(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exx = m; }
     void WINAPI SetExtendModeY(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exy = m; }
     void WINAPI SetInterpolationMode(UINT32 m) override { if (core.frozen) return; if (m <= 5) core.interp = m; }
-    void WINAPI SetSourceRectangle(const D2D1_RECT_F *r) override { if (core.frozen) return; if (r) core.src = *r; }
-    void WINAPI GetImage(ID2D1Image **img) override { *img = core.img; if (core.img) core.img->AddRef(); }
+    void WINAPI SetSourceRectangle(const D2D1_RECT_F *r) override { if (core.frozen || !r || !tt_mem_readable(r, sizeof *r)) return; memcpy(&core.src, r, sizeof core.src); }
+    void WINAPI GetImage(ID2D1Image **img) override { if (!img || !tt_mem_writable(img, sizeof *img)) return; *img = core.img; if (core.img) core.img->AddRef(); }
     UINT32 WINAPI GetExtendModeX() override { return core.exx; }
     UINT32 WINAPI GetExtendModeY() override { return core.exy; }
     UINT32 WINAPI GetInterpolationMode() override { return core.interp; }
-    void WINAPI GetSourceRectangle(D2D1_RECT_F *r) override { if (r) *r = core.src; }
+    void WINAPI GetSourceRectangle(D2D1_RECT_F *r) override { if (r && tt_mem_writable(r, sizeof *r)) *r = core.src; }
 };
 
 struct Layer final : Com<Layer, ID2D1Layer> {
@@ -1398,25 +1488,65 @@ struct Layer final : Com<Layer, ID2D1Layer> {
 struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
     Factory *factory;
     D2D1_DRAWING_STATE_DESCRIPTION1 d = { 0, 0, 0, 0, IDENTITY, 0, 0 };
-    IDWriteRenderingParams *params = nullptr;
+    tt::ComBox<IDWriteRenderingParams> params;
     explicit StateBlock(Factory *f) : factory(f) { f->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1DrawingStateBlock1 *>(this), this, this, ObjKind::StateBlock); }
     void unpublish() { live_unreg(static_cast<ID2D1DrawingStateBlock1 *>(this)); }
-    ~StateBlock() { unpublish(); if (params) params->Release(); factory->Release(); }
+    ~StateBlock() { unpublish(); params.reset(); factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1DrawingStateBlock, &IID_ID2D1DrawingStateBlock1 });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
-    void WINAPI GetDescription(D2D1_DRAWING_STATE_DESCRIPTION *o) override { if (o) memcpy(o, &d, sizeof *o); }
-    void WINAPI SetDescription(const D2D1_DRAWING_STATE_DESCRIPTION *i) override { if (i) memcpy(&d, i, sizeof *i); }
-    void WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) override { if (p) p->AddRef(); if (params) params->Release(); params = p; }
-    void WINAPI GetTextRenderingParams(IDWriteRenderingParams **p) override { if (!p) return; *p = params; if (params) params->AddRef(); }
-    void WINAPI GetDescription1(D2D1_DRAWING_STATE_DESCRIPTION1 *o) override { if (o) *o = d; }
-    void WINAPI SetDescription1(const D2D1_DRAWING_STATE_DESCRIPTION1 *i) override { if (i) d = *i; }
+    void WINAPI GetDescription(D2D1_DRAWING_STATE_DESCRIPTION *o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof *o)) return;
+        D2D1_DRAWING_STATE_DESCRIPTION v;
+        { FLock l(factory); memcpy(&v, &d, sizeof v); }
+        memcpy(o, &v, sizeof v);
+    }
+    void WINAPI SetDescription(const D2D1_DRAWING_STATE_DESCRIPTION *i) override
+    {
+        if (!i || !tt_mem_readable(i, sizeof *i)) return;
+        D2D1_DRAWING_STATE_DESCRIPTION v;
+        memcpy(&v, i, sizeof v);
+        FLock l(factory);
+        memcpy(&d, &v, sizeof v);
+    }
+    void WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) override
+    {
+        auto next = p ? tt::ComBox<IDWriteRenderingParams>::retain(p) : tt::ComBox<IDWriteRenderingParams>{};
+        tt::ComBox<IDWriteRenderingParams> old;
+        { FLock l(factory); old = std::move(params); params = std::move(next); }
+    }
+    void WINAPI GetTextRenderingParams(IDWriteRenderingParams **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof *p)) return;
+        tt::ComBox<IDWriteRenderingParams> cur;
+        { FLock l(factory); cur = params; }
+        IDWriteRenderingParams *raw = cur.get();
+        if (raw) tt::com_addref_safe(raw);
+        *p = raw;
+    }
+    void WINAPI GetDescription1(D2D1_DRAWING_STATE_DESCRIPTION1 *o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof *o)) return;
+        D2D1_DRAWING_STATE_DESCRIPTION1 v;
+        { FLock l(factory); v = d; }
+        *o = v;
+    }
+    void WINAPI SetDescription1(const D2D1_DRAWING_STATE_DESCRIPTION1 *i) override
+    {
+        if (!i || !tt_mem_readable(i, sizeof *i)) return;
+        D2D1_DRAWING_STATE_DESCRIPTION1 v;
+        memcpy(&v, i, sizeof v);
+        FLock l(factory);
+        d = v;
+    }
 };
 /* A geometry and how to draw it. The pixels are realised by the mask cache, at the scale they are drawn with
  * (so the flattening tolerance does not matter); geometries do not change. */
@@ -1480,10 +1610,13 @@ struct CommandList final : Com<CommandList, ID2D1CommandList> {
     ~CommandList();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1CommandList });
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        HRESULT hr = qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1CommandList });
+        if (SUCCEEDED(hr) && *piid == IID_ID2D1Image && t_qi_top) { t_qi_top->token = *out; t_qi_top->net_refs = 1; }
+        return hr;
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = dev->factory; dev->factory->AddRef(); }
     HRESULT WINAPI Stream(ID2D1CommandSink *sink) override;
