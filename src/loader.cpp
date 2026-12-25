@@ -128,7 +128,9 @@ static int tls_module_count;
 static uint16_t dyn_tls_align[0xFFFF];   /* by index: the alignment its module had when it was loaded (untouched pages cost nothing) */
 static std::unordered_map<tt_thread *, std::vector<void **>> &tls_retired_map()
 {
-    static auto *m = new std::unordered_map<tt_thread *, std::vector<void **>>();
+    using M = std::unordered_map<tt_thread *, std::vector<void **>>;
+    alignas(M) static unsigned char buf[sizeof(M)];
+    static auto *m = new (buf) M();
     return *m;
 }
 static PEB_LDR_DATA *ldr_data;
@@ -6507,7 +6509,9 @@ void *tt_dll_dir_add(const char *unix_dir)
 {
     if (!unix_dir) return NULL;
     tt::ScopedLock l(tt_loader_lock);
-    return user_dll_dirs = new user_dll_dir{ user_dll_dirs, unix_dir };
+    user_dll_dir *d = new (std::nothrow) user_dll_dir{ user_dll_dirs, unix_dir };
+    if (!d) return NULL;
+    return user_dll_dirs = d;
 }
 bool tt_dll_dir_remove(void *cookie)
 {
@@ -7228,7 +7232,8 @@ static void image_imports(tt_module *m, std::vector<std::string> &out)
 static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>> &todo, std::vector<scan_file> &files,
                          std::vector<std::string> &missing)
 {
-    if (!scan_hits) scan_hits = new std::vector<scan_hit>;
+    if (!scan_hits) scan_hits = new (std::nothrow) std::vector<scan_hit>;
+    if (!scan_hits) return;
     for (size_t i = 0; i < todo.size(); i++) {
         const std::string name = todo[i].first;
         const int from = todo[i].second;
@@ -7654,30 +7659,32 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             std::vector<std::string> missing;
             std::vector<scan_file> files;
             std::vector<std::pair<std::string, int>> todo;
-            scan_hits = new std::vector<scan_hit>;
-            scan_owner.on = true;
-            if (have_file) {
-                char *rp = realpath(path, nullptr);
-                files.push_back({ rp ? rp : path, "" });
-                free(rp);
-                std::vector<std::string> imps;
-                file_scan(path, imps, files[0].manifest);
-                for (const std::string &n : imps) todo.push_back({ n, 0 });
-                scan_closure(nullptr, todo, files, missing);
-            } else if (!by_path && !has_builtin && tt_redist_is_trigger(lname)) missing.push_back(lname);
-            if (!missing.empty()) {
-                bool installed = scan_install(missing, false);
-                /* the lock was free: another thread may have loaded it meanwhile, also when nothing was installed (a
-                 * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
-                if (!by_path) m = find_live_module_by_name_locked(name, from_apiset);
-                else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
-                if (m && !module_dying(m)) return take(m);
-                m = NULL;
-                if (installed && !have_file) {
-                    char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
-                    have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
-                                               : find_dll(name, path, sizeof path)) &&
-                                !(in_system_dir(path) && tt_builtin_stub_file(path));
+            scan_hits = new (std::nothrow) std::vector<scan_hit>;
+            if (scan_hits) {
+                scan_owner.on = true;
+                if (have_file) {
+                    char *rp = realpath(path, nullptr);
+                    files.push_back({ rp ? rp : path, "" });
+                    free(rp);
+                    std::vector<std::string> imps;
+                    file_scan(path, imps, files[0].manifest);
+                    for (const std::string &n : imps) todo.push_back({ n, 0 });
+                    scan_closure(nullptr, todo, files, missing);
+                } else if (!by_path && !has_builtin && tt_redist_is_trigger(lname)) missing.push_back(lname);
+                if (!missing.empty()) {
+                    bool installed = scan_install(missing, false);
+                    /* the lock was free: another thread may have loaded it meanwhile, also when nothing was installed (a
+                     * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
+                    if (!by_path) m = find_live_module_by_name_locked(name, from_apiset);
+                    else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
+                    if (m && !module_dying(m)) return take(m);
+                    m = NULL;
+                    if (installed && !have_file) {
+                        char bn[tt::module_name_max]; base_name_lower(name, bn, sizeof bn, false);
+                        have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
+                                                   : find_dll(name, path, sizeof path)) &&
+                                    !(in_system_dir(path) && tt_builtin_stub_file(path));
+                    }
                 }
             }
         }
@@ -8247,7 +8254,9 @@ static void *relay_count_wrap(void *target, const char *dll, const char *name, W
     if (!relay_alloc_slot(32, &sl)) return target;
     char label[160];
     if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
-    relay_counter *rc = new relay_counter{ strdup(label), 0 };
+    char *dup = strdup(label);
+    relay_counter *rc = dup ? new (std::nothrow) relay_counter{ dup, 0 } : nullptr;
+    if (!rc) { free(dup); munmap(sl.wmap, sl.wlen); return target; }
     relay_counters.push_back(rc);
     uint8_t *t = sl.rx;
     uint8_t *c = sl.w;

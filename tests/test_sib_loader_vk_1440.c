@@ -521,6 +521,10 @@ static void test_vk_imported_win32_handle_requery(VkInstance inst, PFN_vkGetInst
                 VkResult r2 = pAlloc2(dev2, &mai2, NULL, &mem2);
                 CHECK(r2 == VK_SUCCESS && mem2 != VK_NULL_HANDLE, "dev2 KMT import failed r=%d", (int)r2);
                 if (r2 == VK_SUCCESS && mem2) {
+                    /* R1-1: producer frees mem1 BEFORE dev2 re-queries KMT handle -> handle must stay live & importable! */
+                    pFree1(dev1, mem1, NULL);
+                    mem1 = VK_NULL_HANDLE;
+
                     VkMemoryGetWin32HandleInfoKHR ghi2 = {
                         VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, NULL, mem2,
                         VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT
@@ -528,7 +532,21 @@ static void test_vk_imported_win32_handle_requery(VkInstance inst, PFN_vkGetInst
                     HANDLE h_kmt2 = NULL;
                     VkResult rq = pGetH2(dev2, &ghi2, &h_kmt2);
                     CHECK(rq == VK_SUCCESS && h_kmt2 == h_kmt,
-                          "dev2 KMT re-query failed rq=%d h2=%p expected=%p", (int)rq, h_kmt2, h_kmt);
+                          "dev2 KMT re-query after mem1 free failed rq=%d h2=%p expected=%p", (int)rq, h_kmt2, h_kmt);
+
+                    /* Verify re-queried KMT handle is genuinely live by importing it on dev1! */
+                    if (rq == VK_SUCCESS && h_kmt2) {
+                        VkImportMemoryWin32HandleInfoKHR imp3 = {
+                            VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR, NULL,
+                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT, h_kmt2, NULL
+                        };
+                        VkMemoryAllocateInfo mai3 = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp3, 4096, mt };
+                        VkDeviceMemory mem3 = VK_NULL_HANDLE;
+                        VkResult r3 = pAlloc1(dev1, &mai3, NULL, &mem3);
+                        CHECK(r3 == VK_SUCCESS && mem3 != VK_NULL_HANDLE,
+                              "dev1 re-import of dev2 KMT handle after mem1 free failed r3=%d", (int)r3);
+                        if (mem3) pFree1(dev1, mem3, NULL);
+                    }
 
                     /* Mismatched handle type (NT on KMT-imported memory) must fail */
                     VkMemoryGetWin32HandleInfoKHR ghi_bad = {
@@ -541,7 +559,7 @@ static void test_vk_imported_win32_handle_requery(VkInstance inst, PFN_vkGetInst
                     pFree2(dev2, mem2, NULL);
                 }
             }
-            pFree1(dev1, mem1, NULL);
+            if (mem1) pFree1(dev1, mem1, NULL);
         }
     }
 
@@ -721,7 +739,9 @@ static void test_vulkan_debug_and_locks(void)
                 }
             }
 
-            /* (c) LT-C3-05: Unwritable *out must fail cleanly without crashing under vk_lock */
+            /* (c) LT-C3-05 & R1-3: NULL / unwritable *out must fail cleanly without crashing host ICD or vk_lock */
+            CHECK(pCreate(inst, &mci, NULL, NULL) != VK_SUCCESS,
+                  "vkCreateDebugUtilsMessengerEXT(NULL out) unexpectedly succeeded");
             if (ro_out) {
                 VkResult r_ro = pCreate(inst, &mci, NULL, (VkDebugUtilsMessengerEXT *)ro_out);
                 CHECK(r_ro != VK_SUCCESS, "vkCreateDebugUtilsMessengerEXT(RO out) unexpectedly succeeded");
@@ -765,7 +785,9 @@ static void test_vulkan_debug_and_locks(void)
                 }
             }
 
-            /* (c) LT-C3-05: Unwritable *out must fail cleanly without crashing under vk_lock */
+            /* (c) LT-C3-05 & R1-3: NULL / unwritable *out must fail cleanly without crashing host ICD or vk_lock */
+            CHECK(pCreate(inst, &rci, NULL, NULL) != VK_SUCCESS,
+                  "vkCreateDebugReportCallbackEXT(NULL out) unexpectedly succeeded");
             if (ro_out) {
                 VkResult r_ro = pCreate(inst, &rci, NULL, (VkDebugReportCallbackEXT *)ro_out);
                 CHECK(r_ro != VK_SUCCESS, "vkCreateDebugReportCallbackEXT(RO out) unexpectedly succeeded");
