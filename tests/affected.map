@@ -13214,3 +13214,5 @@ src/schannel.cpp                           ^test_h11_w2e_wmi_cert_1440\b
 tests/test_h11_w2e_wmi_cert_1440.c         ^test_h11_w2e_wmi_cert_1440\b
 src/ddraw.cpp                        ^test_h12_w2a_ddraw_1440\b
 tests/test_h12_w2a_ddraw_1440.c      ^test_h12_w2a_ddraw_1440\b
+src/msctf.cpp                        ^test_h12_w2b_msctf_1440\b
+tests/test_h12_w2b_msctf_1440.c      ^test_h12_w2b_msctf_1440\b
