@@ -638,12 +638,14 @@ static DWORD WINAPI sigign_worker(void *p)
 static void test_h11c16_xcpt_filter(void)
 {
     HMODULE ms = LoadLibraryA("msvcrt.dll");
+    HMODULE ucrt = LoadLibraryA("ucrtbase.dll");
     int (__cdecl *p_xcpt)(DWORD, void *) = (int (__cdecl *)(DWORD, void *))(void *)GetProcAddress(ms, "_XcptFilter");
+    int (__cdecl *p_sehf)(unsigned, void *) = (int (__cdecl *)(unsigned, void *))(void *)GetProcAddress(ucrt, "_seh_filter_exe");
     void *(__cdecl *p_signal)(int, void *) = (void *(__cdecl *)(int, void *))(void *)GetProcAddress(ms, "signal");
     g_ms_fpecode = (int *(__cdecl *)(void))(void *)GetProcAddress(ms, "__fpecode");
     g_ms_pxcpt = (void **(__cdecl *)(void))(void *)GetProcAddress(ms, "__pxcptinfoptrs");
-    CHECK(p_xcpt && p_signal && g_ms_fpecode && g_ms_pxcpt, "H11C-16: msvcrt exports");
-    if (!p_xcpt || !p_signal || !g_ms_fpecode || !g_ms_pxcpt) return;
+    CHECK(p_xcpt && p_sehf && p_signal && g_ms_fpecode && g_ms_pxcpt, "H11C-16: msvcrt/ucrtbase exports");
+    if (!p_xcpt || !p_sehf || !p_signal || !g_ms_fpecode || !g_ms_pxcpt) return;
 
     static const struct { DWORD code; int sub; const char *name; } fpe_cases[] = {
         { 0xC000008Du, 0x82, "DENORMAL" },
@@ -653,8 +655,6 @@ static void test_h11c16_xcpt_filter(void)
         { 0xC0000091u, 0x84, "OVERFLOW" },
         { 0xC0000092u, 0x8A, "STACKOVERFLOW" },
         { 0xC0000093u, 0x85, "UNDERFLOW" },
-        { 0xC00002B4u, 0x81, "MULTIPLE_FAULTS" },
-        { 0xC00002B5u, 0x81, "MULTIPLE_TRAPS" },
     };
 
     void *sentinel_ep = (void *)(uintptr_t)0x12345678u;
@@ -675,6 +675,36 @@ static void test_h11c16_xcpt_filter(void)
               "H11C-16: %s: r=%d sub=%#x(want %#x) tls=%#x ep_ok=%d rest_fpe=%#x rest_ep=%p",
               fpe_cases[i].name, r, g_fpe_sub, fpe_cases[i].sub, g_fpe_tls,
               g_xcpt_seen_ep == &ep, *g_ms_fpecode(), *g_ms_pxcpt());
+    }
+
+    /* Win11 26100 (sweep365): 0xC00002B4/0xC00002B5 -> msvcrt _XcptFilter ignores SIGFPE (keeps handler, delegates to UEF);
+     * ucrtbase _seh_filter_exe maps them to SIGFPE subcodes 0x8E (_FPE_MULTIPLE_FAULTS) / 0x8D (_FPE_MULTIPLE_TRAPS). */
+    static const struct { DWORD code; int sub; const char *name; } multi_fpe[] = {
+        { 0xC00002B4u, 0x8E, "MULTIPLE_FAULTS" },
+        { 0xC00002B5u, 0x8D, "MULTIPLE_TRAPS" },
+    };
+    for (size_t i = 0; i < sizeof multi_fpe / sizeof *multi_fpe; i++) {
+        EXCEPTION_RECORD er; CONTEXT ctx;
+        memset(&er, 0, sizeof er); memset(&ctx, 0, sizeof ctx);
+        er.ExceptionCode = multi_fpe[i].code;
+        EXCEPTION_POINTERS ep = { &er, &ctx };
+        p_signal(SIGFPE, (void *)on_fpe_16);
+        LPTOP_LEVEL_EXCEPTION_FILTER old_uef = SetUnhandledExceptionFilter(on_uef_16);
+        g_fpe_calls = 0; g_uef_calls = 0;
+        int r_ms = p_xcpt(multi_fpe[i].code, &ep);
+        SetUnhandledExceptionFilter(old_uef);
+        void *still_installed = p_signal(SIGFPE, (void *)on_fpe_16);
+        CHECK(r_ms == EXCEPTION_EXECUTE_HANDLER && g_fpe_calls == 0 && g_uef_calls == 1 && still_installed == (void *)on_fpe_16,
+              "H11C-16: msvcrt %s skips SIGFPE: r=%d fpe=%d uef=%d kept=%d",
+              multi_fpe[i].name, r_ms, g_fpe_calls, g_uef_calls, still_installed == (void *)on_fpe_16);
+
+        g_fpe_calls = 0; g_fpe_sig = 0; g_fpe_sub = 0; g_fpe_tls = 0; g_xcpt_seen_ep = NULL;
+        int r_u = p_sehf(multi_fpe[i].code, &ep);
+        CHECK(r_u == -1 && g_fpe_calls == 1 && g_fpe_sig == SIGFPE &&
+              g_fpe_sub == multi_fpe[i].sub && g_fpe_tls == multi_fpe[i].sub &&
+              g_xcpt_seen_ep == &ep && *g_ms_fpecode() == 0x777 && *g_ms_pxcpt() == sentinel_ep,
+              "H11C-16: ucrtbase %s: r=%d sub=%#x(want %#x) tls=%#x ep_ok=%d",
+              multi_fpe[i].name, r_u, g_fpe_sub, multi_fpe[i].sub, g_fpe_tls, g_xcpt_seen_ep == &ep);
     }
 
     /* SIGSEGV updates and restores __pxcptinfoptrs */

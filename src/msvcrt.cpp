@@ -745,6 +745,8 @@ static int seh_fpe_subcode(unsigned code)
     case 0xC0000091u: return 0x84; /* _FPE_OVERFLOW */
     case 0xC0000092u: return 0x8A; /* _FPE_STACKOVERFLOW */
     case 0xC0000093u: return 0x85; /* _FPE_UNDERFLOW */
+    case 0xC00002B4u: return 0x8E; /* _FPE_MULTIPLE_FAULTS */
+    case 0xC00002B5u: return 0x8D; /* _FPE_MULTIPLE_TRAPS */
     default:          return 0x81; /* _FPE_INVALID */
     }
 }
@@ -774,9 +776,12 @@ int crt_seh_filter(unsigned code, void *ep, bool fallback_unhandled)
         break;
     case 0xC000008Du: case 0xC000008Eu: case 0xC000008Fu: case 0xC0000090u:
     case 0xC0000091u: case 0xC0000092u: case 0xC0000093u:
-    case 0xC00002B4u: case 0xC00002B5u:
         sig = 8; /* SIGFPE */
         break;
+    case 0xC00002B4u: case 0xC00002B5u:
+        /* Win11 26100 (sweep365): ucrtbase _seh_filter_exe maps 2B4/2B5 -> SIGFPE (0x8E/0x8D); msvcrt _XcptFilter does not */
+        if (!fallback_unhandled) { sig = 8; break; }
+        [[fallthrough]];
     default:
         return fallback_unhandled ? (int)((LONG (WINAPI *)(void *))tt_builtin_lookup("kernel32", "UnhandledExceptionFilter"))(ep) : 0;
     }
