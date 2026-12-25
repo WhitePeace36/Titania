@@ -50,7 +50,18 @@ static tt_object *std_host_twin[3];
 static pthread_mutex_t mode_extra_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<tt_object *, DWORD> *mode_extra_map;
 static uint32_t mode_extra_count = 0;
+static std::unordered_set<tt_object *> *dyn_wt_set;
+static uint32_t dyn_wt_count = 0;
+static bool regular_fd(int fd);
 
+static bool file_needs_dyn_wt(tt_object *o)
+{
+    if (!o || o->u.file.fd <= 2 || o->u.file.is_dir || o->u.file.pipe || o->u.file.sock ||
+        o->u.file.comm || o->u.file.hid || o->u.file.disk || !regular_fd(o->u.file.fd))
+        return false;
+    int fl = fcntl(o->u.file.fd, F_GETFL);
+    return fl >= 0 && !(fl & (O_DSYNC | O_PATH));
+}
 static void file_set_mode_extra(tt_object *o, DWORD extra)
 {
     if (!o || !extra) return;
@@ -63,13 +74,77 @@ static void file_set_mode_extra(tt_object *o, DWORD extra)
 }
 static void file_clear_mode_extra(tt_object *o)
 {
-    if (!o || !__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE)) return;
+    if (!o || (!__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE) && !__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE))) return;
     tt::ScopedLock l(mode_extra_lock);
     if (mode_extra_map && mode_extra_map->erase(o)) __atomic_sub_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
+    if (dyn_wt_set && dyn_wt_set->erase(o)) __atomic_sub_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
 }
 extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra)
 {
     file_set_mode_extra(o, extra);
+    if ((extra & 0x02u /* FILE_WRITE_THROUGH */) && file_needs_dyn_wt(o)) {
+        tt::ScopedLock l(mode_extra_lock);
+        if (!dyn_wt_set) dyn_wt_set = new (std::nothrow) std::unordered_set<tt_object *>();
+        if (dyn_wt_set && dyn_wt_set->insert(o).second) __atomic_add_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
+    }
+}
+void tt_file_update_mode_flags(tt_object *o, DWORD mode)
+{
+    if (!o) return;
+    DWORD want = mode & 0x16u;   /* WRITE_THROUGH (0x02), SEQUENTIAL_ONLY (0x04), SYNCHRONOUS_IO_ALERT (0x10) */
+    bool need_dyn = (want & 0x02u) && file_needs_dyn_wt(o);
+    {
+        tt::ScopedLock l(mode_extra_lock);
+        if (mode_extra_map) {
+            auto it = mode_extra_map->find(o);
+            DWORD keep = it != mode_extra_map->end() ? (it->second & 0x08u) : 0u;   /* preserve FILE_NO_INTERMEDIATE_BUFFERING */
+            DWORD nv = keep | want;
+            if (nv) {
+                if (it != mode_extra_map->end()) it->second = nv;
+                else { mode_extra_map->emplace(o, nv); __atomic_add_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE); }
+            } else if (it != mode_extra_map->end()) {
+                mode_extra_map->erase(it);
+                __atomic_sub_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
+            }
+        } else if (want) {
+            mode_extra_map = new (std::nothrow) std::unordered_map<tt_object *, DWORD>();
+            if (mode_extra_map) {
+                mode_extra_map->emplace(o, want);
+                __atomic_add_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
+            }
+        }
+        if (need_dyn) {
+            if (!dyn_wt_set) dyn_wt_set = new (std::nothrow) std::unordered_set<tt_object *>();
+            if (dyn_wt_set && dyn_wt_set->insert(o).second) __atomic_add_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
+        } else if (dyn_wt_set && dyn_wt_set->erase(o)) {
+            __atomic_sub_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
+        }
+    }
+    if (o->u.file.pipe) {
+        extern void tt_pipe_set_alertable(tt_pipe *p, bool on);
+        tt_pipe_set_alertable(o->u.file.pipe, (want & 0x10u) != 0);
+    }
+}
+static __attribute__((noinline)) bool file_is_dyn_wt_slow(tt_object *o)
+{
+    tt::ScopedLock l(mode_extra_lock);
+    return dyn_wt_set && dyn_wt_set->count(o) != 0;
+}
+static inline bool file_is_dyn_wt(tt_object *o)
+{
+    if (__builtin_expect(!__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE), 1)) return false;
+    return file_is_dyn_wt_slow(o);
+}
+static __attribute__((noinline)) int file_dyn_wt_sync(tt_object *o, int fd)
+{
+    return file_is_dyn_wt_slow(o) ? tt_fd_sync(fd, true) : 0;
+}
+static int open_maybe_dsync(const char *path, int of, mode_t mode)
+{
+    int fd = open(path, of | O_CLOEXEC, mode);
+    if (__builtin_expect(fd < 0 && errno == EINVAL && (of & O_DSYNC), 0))
+        fd = open(path, (of & ~O_DSYNC) | O_CLOEXEC, mode);
+    return fd;
 }
 /* what FileModeInformation shows of the FILE_FLAG_* an object was opened with, whatever it is (a directory, a link, a
  * device, by name or by file id), besides u.file.overlapped */
@@ -1156,7 +1231,9 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return INVALID_HANDLE_VALUE;
     }
     bool fifo_meta = existed && ((S_ISFIFO(st.st_mode) && !rd && !wr && !max_allow && !truncate) || S_ISSOCK(st.st_mode));
-    int fd = existed && disp == CREATE_NEW ? (errno = EEXIST, -1) : open(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT)) | O_PATH : of, 0644);
+    if ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) && (!existed || S_ISREG(st.st_mode)))
+        of |= O_DSYNC;
+    int fd = existed && disp == CREATE_NEW ? (errno = EEXIST, -1) : open_maybe_dsync(up, fifo_meta ? (of & ~(O_ACCMODE | O_CREAT | O_DSYNC)) | O_PATH : of, 0644);
     if (fd < 0 && decided && errno == (existed ? ENOENT : EEXIST)) {
         extern void tt_ci_cache_invalidate_dir(const char *unix_path);
         tt_ci_cache_invalidate_dir(up);
@@ -1165,7 +1242,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     if (fd < 0 && (errno == EACCES || errno == EROFS || errno == ETXTBSY) && max_allow && !wr && !truncate && (!(of & O_CREAT) || existed) && !fifo_meta) {
         /* MAXIMUM_ALLOWED on a read-only file or ROFS: fall back from O_RDWR to O_RDONLY and drop write rights */
-        fd = open(up, (of & ~(O_ACCMODE | O_CREAT)) | O_RDONLY, 0644);
+        fd = open_maybe_dsync(up, (of & ~(O_ACCMODE | O_CREAT)) | O_RDONLY, 0644);
         if (fd >= 0) {
             rights &= ~0x00000116u;   /* strip FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES */
             granted &= ~0x00000116u;
@@ -1177,7 +1254,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
     }
     if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) {
-        fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
+        fd = open(up, (of & ~(O_ACCMODE | O_DSYNC)) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
         if (fd >= 0 && max_allow) {
             rights &= ~0x00000117u;
             granted &= ~0x00000117u;
@@ -1483,14 +1560,16 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
     bool append = (rights & 6) == 4;   /* FILE_APPEND_DATA only: O_APPEND, as CreateFile */
     int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | (max_allow && !append ? O_RDWR : (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY) | (append ? O_APPEND : 0);
+    if ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) && S_ISREG(st.st_mode))
+        of |= O_DSYNC;
     if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && !(st.st_mode & S_IWUSR)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
-    int fd = open(up, S_ISFIFO(st.st_mode) && !rd && !wr && !max_allow ? (of & ~O_ACCMODE) | O_PATH : of, 0644);   /* (a FIFO: as above) */
+    int fd = open_maybe_dsync(up, S_ISFIFO(st.st_mode) && !rd && !wr && !max_allow ? (of & ~(O_ACCMODE | O_DSYNC)) | O_PATH : of, 0644);   /* (a FIFO: as above) */
     if (fd < 0 && (errno == EACCES || errno == EROFS || errno == ETXTBSY) && max_allow && !wr) {
-        fd = open(up, (of & ~O_ACCMODE) | O_RDONLY, 0644);
+        fd = open_maybe_dsync(up, (of & ~(O_ACCMODE | O_CREAT)) | O_RDONLY, 0644);
         if (fd >= 0) { rights &= ~0x00000116u; granted &= ~0x00000116u; }
     }
     if (fd < 0 && errno == EACCES && !rd && !wr) {
-        fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);
+        fd = open(up, (of & ~(O_ACCMODE | O_DSYNC)) | O_PATH, 0644);
         if (fd >= 0 && max_allow) { rights &= ~0x00000117u; granted &= ~0x00000117u; }
     }
     if (fd < 0) {
@@ -2198,7 +2277,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n, true, o->u.file.append)) { if (written) *written = 0; set_file_win_err(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; set_file_win_err(ERROR_LOCK_VIOLATION); return FALSE; }
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
-    if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
+    if (ov && seek && o->u.file.overlapped && !o->u.file.append && !to_end && !file_is_dyn_wt(o.get())) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
     int64_t r;
     DWORD first = n > 1 && fd > 2 && sync_wfail_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek && !o->u.file.append && !to_end) {
@@ -2224,6 +2303,13 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         set_file_win_err(e);
         if (written) *written = 0;
         return FALSE;
+    }
+    if (__builtin_expect(__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) != 0, 0) && r > 0) {
+        if (int se = file_dyn_wt_sync(o.get(), fd)) {
+            set_file_win_err(tt_errno_to_win(se));
+            if (written) *written = 0;
+            return FALSE;
+        }
     }
     if (written) *written = (DWORD)r;
     if (fd >= 1 && fd <= 2) { extern void tt_console_written(int, const void *, size_t); tt_console_written(fd, buf, (size_t)r); }   /* the screen buffer model */
@@ -2344,7 +2430,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         if (told) return ex_ends(ov, cb, (NTSTATUS)0xC0000054 /* STATUS_FILE_LOCK_CONFLICT */, ERROR_LOCK_VIOLATION, 0);
         tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE;   /* no routine */
     }
-    if (o->u.file.overlapped && !(write && o->u.file.append)) {
+    if (o->u.file.overlapped && !(write && o->u.file.append) && !(write && file_is_dyn_wt(o.get()))) {
         int u = tt_uring_file_io(h, o.get(), ov, b, n, write, NULL, (io_completion_t)cb);
         if (u == 1 || u == -1) { tt_set_last_error(last); return TRUE; }
         if (u == 0) return FALSE;
@@ -2357,6 +2443,9 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         r = write ? write_rest(fd, b, n, r, off) : read_rest(fd, b, n, r, off);   /* (as file_read/file_write) */
     }
     if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (write && __builtin_expect(__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) != 0, 0) && r > 0) {
+        if (int se = file_dyn_wt_sync(o.get(), fd)) { tt_set_last_error(tt_errno_to_win(se)); return FALSE; }
+    }
     if (!r && n && !write) return ex_ends(ov, cb, (NTSTATUS)0xC0000011 /* STATUS_END_OF_FILE */, 38 /* ERROR_HANDLE_EOF */, 0);   /* past the end: the routine reports it */
     return ex_ends(ov, cb, 0, 0, (DWORD)r);
 }
@@ -2428,6 +2517,9 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
         skip = left;
     }
     if (write && (DWORD)r < n) { tt_set_last_error(112 /* ERROR_DISK_FULL */); return FALSE; }
+    if (write && __builtin_expect(__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) != 0, 0) && r > 0) {
+        if (int se = file_dyn_wt_sync(o.get(), fd)) { tt_set_last_error(tt_errno_to_win(se)); return FALSE; }
+    }
     bool eof = !write && !r && n;
     tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, false);   /* (an overlapped handle: pending) */
     tt_set_last_error(997 /* ERROR_IO_PENDING */);

@@ -93,6 +93,7 @@ DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct 
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path, tt_btime *birth);   /* file.cpp */
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
 extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra);   /* file.cpp */
+extern void tt_file_update_mode_flags(tt_object *o, DWORD mode);   /* file.cpp */
 extern bool tt_fd_path(int fd, std::string *out);   /* share.cpp */
 int tt_wtf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen);   /* process.cpp: round-trip unpaired UTF-16 surrogates in host filenames */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
@@ -2106,8 +2107,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
          * (Win11 IopSetModeInformation): a synchronous handle needs a sync bit, an overlapped one none */
         ULONG m = 0; memcpy(&m, b, 4);
         if ((m & ~0x36u) || (m & 0x30u) == 0x30u || ((m & 0x30u) != 0) == (bool)o->u.file.overlapped) return io->Status = ST_INVALID_PARAMETER;
-        /* shortcut: WRITE_THROUGH/SEQUENTIAL_ONLY/ALERT are accepted but not stored (file.cpp's mode extras only add);
-         * store them if a program reads FileModeInformation back after changing it */
+        tt_file_update_mode_flags(o.get(), m);
         break;
     }
     case 43: {                                                                                                                 /* FileIoPriorityHintInformation */
