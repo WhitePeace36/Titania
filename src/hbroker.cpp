@@ -1049,13 +1049,16 @@ int serve(int c, bool need_pidfd)
                     a.ntst = 0x40000003u /* STATUS_IMAGE_NOT_AT_BASE */;
                 } else if (mapped_sz >= 0x40) {
                     const uint8_t *b = (const uint8_t *)p;
-                    uint32_t pe = 0; memcpy(&pe, b + 0x3C, 4);
-                    if (mapped_sz >= 56 && pe <= mapped_sz - 56) {
-                        uint16_t magic = 0; memcpy(&magic, b + pe + 24, 2);
-                        uint64_t ib = 0;
-                        if (magic == 0x20B) memcpy(&ib, b + pe + 24 + 24, 8);
-                        else { uint32_t v = 0; memcpy(&v, b + pe + 24 + 28, 4); ib = v; }
-                        if (ib != (uint64_t)(uintptr_t)p) a.ntst = 0x40000003u;
+                    uint32_t pe = 0;
+                    if (tt_peek_u32(b + 0x3C, &pe) && mapped_sz >= 56 && pe <= mapped_sz - 56) {
+                        uint16_t magic = 0;
+                        if (tt_peek_u16(b + pe + 24, &magic)) {
+                            uint64_t ib = 0;
+                            bool got_ib = false;
+                            if (magic == 0x20B) { int64_t v = 0; got_ib = tt_peek_i64(b + pe + 24 + 24, &v); ib = (uint64_t)v; }
+                            else { uint32_t v = 0; got_ib = tt_peek_u32(b + pe + 24 + 28, &v); ib = v; }
+                            if (got_ib && ib != (uint64_t)(uintptr_t)p) a.ntst = 0x40000003u;
+                        }
                     }
                 }
             }

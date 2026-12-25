@@ -17,6 +17,7 @@
 #include "console_session.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/host_name.h"
 #include "util/pe_view.h"
 #include "util/pe_res.h"
@@ -667,16 +668,26 @@ bool parse_pe_buffer(const uint8_t *b, size_t len, tt_pe_view *pe, bool probe_gu
     if (probe_guest) {
         NTSTATUS pst = 0;
         if (!b || len < 0x40u || !tt_probe_read_range(b, 0x40u, &pst)) return false;
-        uint32_t e = tt_pe_rd32(b + 0x3Cu);
-        size_t opt_off = 0, sec_off = 0, sec_bytes = 0;
+        uint8_t dos[0x40];
+        if (!tt_peek_copy(dos, b, sizeof dos)) return false;
+        uint32_t e = tt_pe_rd32(dos + 0x3Cu);
+        size_t opt_off = 0, sec_off = 0, sec_bytes = 0, hdr_end = 0;
         if (!e || __builtin_add_overflow((size_t)e, (size_t)24u, &opt_off) || opt_off > len || len - opt_off < 2u ||
             !tt_probe_read_range(b + e, 24u + 2u, &pst)) return false;
-        uint16_t nsec = tt_pe_rd16(b + e + 6u), opt_sz = tt_pe_rd16(b + e + 20u);
+        uint8_t coff[26];
+        if (!tt_peek_copy(coff, b + e, sizeof coff)) return false;
+        uint16_t nsec = tt_pe_rd16(coff + 6u), opt_sz = tt_pe_rd16(coff + 20u);
         if (__builtin_add_overflow(opt_off, (size_t)opt_sz, &sec_off) ||
             __builtin_mul_overflow((size_t)nsec, (size_t)40u, &sec_bytes) ||
-            sec_off > len || sec_bytes > len - sec_off ||
-            !tt_probe_read_range(b + opt_off, (size_t)opt_sz + sec_bytes, &pst))
+            __builtin_add_overflow(sec_off, sec_bytes, &hdr_end) ||
+            hdr_end > len || hdr_end > 4u * 1024u * 1024u ||
+            !tt_probe_read_range(b, hdr_end, &pst))
             return false;
+        std::vector<uint8_t> snap(hdr_end);
+        if (!tt_peek_copy(snap.data(), b, hdr_end)) return false;
+        if (!tt_pe_parse(snap.data(), snap.size(), pe)) return false;
+        pe->base = nullptr;
+        return true;
     }
     return tt_pe_parse(b, len, pe);
 }
@@ -1064,7 +1075,7 @@ static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process
     if (!tt_probe_read_range(base, hdr_sz, &pst)) return ST_INVALID_IMAGE_FORMAT;
     uint8_t *copy = (uint8_t *)malloc(hdr_sz);
     if (!copy) return ST_NO_MEMORY;
-    memcpy(copy, base, hdr_sz);
+    if (!tt_peek_copy(copy, base, hdr_sz)) { free(copy); return ST_INVALID_IMAGE_FORMAT; }
     { tt::ScopedLock l(g_oop_img_lock); g_oop_img_bufs.insert(copy); }
 
     memset(image, 0, sizeof(*image));

@@ -12932,3 +12932,12 @@ tests/test_h10_w2d_ole32_1440.c      ^test_h10_w2d_ole32_1440\b
 src/process_thread.cpp               ^test_p2_own1_proc_1440\b
 src/process_env.cpp                  ^test_p2_own1_proc_1440\b
 tests/test_p2_own1_proc_1440.c       ^test_p2_own1_proc_1440\b
+# test_h10_w1e_core_1440: H10K-1/2/3/4/5/11 core/ntdll/kernel32/security/ldr/hbroker P1s
+src/process.cpp                      ^test_h10_w1e_core_1440\b
+src/ntdll_thread.cpp                 ^test_h10_w1e_core_1440\b
+src/kernel32_ext.cpp                 ^test_h10_w1e_core_1440\b
+src/security_aclapi.cpp              ^test_h10_w1e_core_1440\b
+src/ntdll_csr.cpp                    ^test_h10_w1e_core_1440\b
+src/ntdll_ldr.cpp                    ^test_h10_w1e_core_1440\b
+src/hbroker.cpp                      ^test_h10_w1e_core_1440\b
+tests/test_h10_w1e_core_1440.c       ^test_h10_w1e_core_1440\b

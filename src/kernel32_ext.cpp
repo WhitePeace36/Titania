@@ -2111,8 +2111,9 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
                                                                                  : (NTSTATUS)0xC000000B /* STATUS_INVALID_CID */);
             return NULL;
         }
+        tt::Ref pinned = tt::handle(h, TT_OBJ_THREAD);
         if (DWORD e = tt_rthread_open_check(h, access, &rights)) {   /* bug: its descriptor was not asked */
-            tt_handle_close(h);
+            if (pinned) tt_handle_close_if(h, pinned.get());
             tt_set_last_nt_error(e == 1314 ? (NTSTATUS)0xC0000061 : (NTSTATUS)0xC0000022);
             return NULL;
         }

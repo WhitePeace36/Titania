@@ -657,10 +657,11 @@ static WINAPI NTSTATUS tt_ApiSetQuerySchema(const void *schema, const US_CSR_ *a
         if (found) {
             size_t bytes = host.size() * 2;
             if (out.Buffer && out.MaximumLength >= bytes) {
-                if (!tt_probe_write_range(out.Buffer, bytes, &pst)) return pst;
+                const bool add_nul = out.MaximumLength >= bytes + 2;
+                if (!tt_probe_write_range(out.Buffer, add_nul ? bytes + 2 : bytes, &pst)) return pst;
                 memcpy(out.Buffer, host.data(), bytes);
                 out.Length = (USHORT)bytes;
-                if (out.MaximumLength >= bytes + 2) {
+                if (add_nul) {
                     WCHAR z = 0;
                     memcpy((uint8_t *)out.Buffer + bytes, &z, 2);
                 }

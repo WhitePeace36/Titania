@@ -185,11 +185,12 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
             tt_hbroker_new_thread(rpid, (DWORD)rtid, false);
             return ST_NO_MEMORY;
         }
-        if (sa) if (tt::Ref r = tt::handle(h, TT_OBJ_THREAD)) tt_object_created(r.get(), sa);   /* before it runs */
+        tt::Ref pinned = tt::handle(h, TT_OBJ_THREAD);
+        if (sa && pinned) tt_object_created(pinned.get(), sa);   /* before it runs */
         if (!suspended && tt_hbroker_new_thread(rpid, (DWORD)rtid, true)) {   /* (the process is gone, or refuses) */
             KeepLastError keep;
             tt_hbroker_new_thread(rpid, (DWORD)rtid, false);
-            tt_handle_close(h);
+            if (pinned) tt_handle_close_if(h, pinned.get());
             return ST_ACCESS_DENIED;
         }
         if (inherit) tt_handle_set_flags(h, 1, 1);
@@ -651,8 +652,12 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
                 if (tt_get_last_error() == ERROR_NOT_ENOUGH_MEMORY) return ST_NO_MEMORY;
                 continue;   /* exited concurrently */
             }
+            tt::Ref pinned = tt::handle(h, TT_OBJ_THREAD);
             const DWORD before = granted;
-            if (tt_rthread_open_check(h, access, &granted)) { tt_handle_close(h); continue; }   /* denied by its descriptor (RUN30 sweep474) */
+            if (tt_rthread_open_check(h, access, &granted)) {
+                if (pinned) tt_handle_close_if(h, pinned.get());
+                continue;
+            }   /* denied by its descriptor (RUN30 sweep474) */
             if (granted != before) tt_handle_set_access(h, granted);
         }
         if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);

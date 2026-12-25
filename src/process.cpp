@@ -3079,7 +3079,7 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
         tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);
         if (t->counted) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
         thread_list_remove(t);
-        tt_handle_close(h);
+        tt_handle_close_if(h, o);
         tt_object_release(o);   /* the reference the thread would have held */
         thread_free_memory(t); tt_thread_unref(t);
         tt_nosuspend_leave();

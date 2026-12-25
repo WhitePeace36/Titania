@@ -1,5 +1,6 @@
 /* security_aclapi.cpp: descriptor parts, descriptor -> SDDL, trustees and explicit access (split from security.cpp) */
 #include "security_internal.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 
 /* ------------------------------------------------------------------ descriptor parts (absolute or self-relative) */
@@ -523,26 +524,21 @@ bool decompile(const BYTE *b, size_t n, std::string &out)
 }   /* namespace cond */
 /* slack: what Windows' W length counts beyond the text (one per ACE; hex rights as their 10-character maximum) */
 static bool sddl_put_acl(std::string &o, ULONG &slack, const ACL_ *acl, WORD ctrl, bool sacl, bool labels_only = false)
-{   /* the program's own ACL, not probed: the header and each ACE are read once */
+{
     if (ctrl & (sacl ? 0x2000 : 0x1000)) o += "P";
     if (ctrl & (sacl ? 0x0200 : 0x0100)) o += "AR";
     if (ctrl & (sacl ? 0x0800 : 0x0400)) o += "AI";
     if (!acl) { o += "NO_ACCESS_CONTROL"; return true; }
-    ACL_ h;
-    tt_read_once(h, acl);
-    if (h.AclRevision < 2 || h.AclRevision > 4 || h.AclSize < sizeof(ACL_)) return false;
-    const BYTE *next = (const BYTE *)(acl + 1), *end = (const BYTE *)acl + h.AclSize;
-    std::vector<BYTE> ace;
-    for (WORD i = 0; i < h.AceCount; i++) {
+    std::vector<BYTE> own;
+    if (!acl_copy(own, acl)) return false;
+    const ACL_ *a = (const ACL_ *)own.data();
+    const BYTE *next = (const BYTE *)(a + 1), *end = own.data() + a->AclSize;
+    for (WORD i = 0; i < a->AceCount; i++) {
         if (end - next < 4) return false;
-        BYTE head[4];
-        tt_read_once(head, next);
-        const WORD size = tt_rd16_le(head + 2);
+        const WORD size = tt_rd16_le(next + 2);
         if (size < 16 || size > end - next) return false;
-        ace.assign(next, next + size);
+        const BYTE *p = next, type = p[0], flags = p[1];
         next += size;
-        memcpy(ace.data(), head, 4);
-        const BYTE *p = ace.data(), type = p[0], flags = p[1];
         bool callback = is_callback_ace_type(type);
         const char *tn = NULL;
         for (auto &t : sddl_ace_types) if (t.v == type) tn = t.n;
@@ -589,10 +585,11 @@ static bool sd_to_sddl(const SD_ *sd, DWORD what, std::string &o, DWORD *err, UL
 {
     void *part[4] = {};
     BYTE rev = 0; WORD ctrl = 0;
-    probe_sd_hdr(sd, &rev, &ctrl, part);
+    if (!probe_sd_hdr(sd, &rev, &ctrl, part)) { *err = ERROR_NOACCESS; return false; }
+    if (rev != 1) { *err = ERROR_INVALID_SECURITY_DESCR; return false; }
     sid_buf sid;
-    if ((what & 1) && part[0]) { if (!sid_valid(part[0]) || !sid_copy(sid, part[0])) { *err = ERROR_INVALID_SID; return false; } o += "O:"; sddl_put_sid(o, sid.b); }
-    if ((what & 2) && part[1]) { if (!sid_valid(part[1]) || !sid_copy(sid, part[1])) { *err = ERROR_INVALID_SID; return false; } o += "G:"; sddl_put_sid(o, sid.b); }
+    if ((what & 1) && part[0]) { if (!sid_copy(sid, part[0]) || !sid_valid(sid.b)) { *err = ERROR_INVALID_SID; return false; } o += "O:"; sddl_put_sid(o, sid.b); }
+    if ((what & 2) && part[1]) { if (!sid_copy(sid, part[1]) || !sid_valid(sid.b)) { *err = ERROR_INVALID_SID; return false; } o += "G:"; sddl_put_sid(o, sid.b); }
     if ((what & 4) && (ctrl & 0x4)) { o += "D:"; if (!sddl_put_acl(o, slack, (const ACL_ *)part[3], ctrl, false)) { *err = ERROR_INVALID_ACL; return false; } }
     if ((what & 0x18) && (ctrl & 0x10)) {   /* the SACL, or only its labels (LABEL_SECURITY_INFORMATION) */
         o += "S:";
@@ -600,11 +597,13 @@ static bool sd_to_sddl(const SD_ *sd, DWORD what, std::string &o, DWORD *err, UL
     }
     return true;
 }
-static bool sd_to_sddl_checked(const SD_ *sd, DWORD rev, DWORD what, const void *out, std::string &o, ULONG &slack)
+static bool sd_to_sddl_checked(const SD_ *sd, DWORD rev, DWORD what, void *out, ULONG *len, std::string &o, ULONG &slack)
 {
     if (!sd || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return false; }
-    if (sd->Revision != 1) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return false; }
+    if (!tt_mem_writable(out, sizeof(void *)) || (len && !tt_mem_writable(len, sizeof(*len)))) {
+        tt_set_last_error(ERROR_NOACCESS); return false;
+    }
     DWORD err = 0;
     if (!sd_to_sddl(sd, what, o, &err, slack)) { tt_set_last_error(err); return false; }
     return true;
@@ -613,7 +612,7 @@ static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorW(const
 {
     std::string o;
     ULONG slack = 0;
-    if (!sd_to_sddl_checked(sd, rev, what, out, o, slack)) return FALSE;
+    if (!sd_to_sddl_checked(sd, rev, what, out, len, o, slack)) return FALSE;
     /* sized from the reported estimate below, as Windows, so a caller copying *len characters stays inside the block */
     WCHAR *w = (WCHAR *)tt_local_alloc((o.size() + std::max<ULONG>(slack, 1)) * 2, true);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -629,7 +628,7 @@ static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorA(const
 {
     std::string o;
     ULONG slack = 0;
-    if (!sd_to_sddl_checked(sd, rev, what, out, o, slack)) return FALSE;
+    if (!sd_to_sddl_checked(sd, rev, what, out, len, o, slack)) return FALSE;
     char *a = (char *)tt_local_alloc(o.size() + 1, false);
     if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(a, o.c_str(), o.size() + 1);
@@ -676,20 +675,21 @@ static WINAPI int tt_GetTrusteeTypeA(TRUSTEE_W_ *t) { return tt_GetTrusteeTypeW(
 /* the SID a trustee names: a SID, "CURRENT_USER", or an account name */
 static bool trustee_sid(const TRUSTEE_W_ *trustee, sid_buf &out)
 {
-    if (!trustee) return false;
+    if (!trustee || !tt_mem_readable(trustee, sizeof(*trustee))) return false;
     TRUSTEE_W_ copy, *t = &copy;
     tt_read_once(copy, trustee);
     if (!t->ptstrName) return false;
     if (t->TrusteeForm == TRUSTEE_IS_SID) return sid_copy(out, t->ptstrName);
     if (t->TrusteeForm != TRUSTEE_IS_NAME) return false;
     size_t nlen = 0;
-    if (!tt_safe_wcsnlen(t->ptstrName, 4096, &nlen)) return false;
+    if (!tt_safe_cwcsnlen(t->ptstrName, 4096, &nlen)) return false;
+    std::vector<WCHAR> name(nlen + 1);
+    if (nlen && !tt_peek_copy(name.data(), t->ptstrName, nlen * sizeof(WCHAR))) return false;
+    name[nlen] = 0;
     static const WCHAR cu[] = { 'C','U','R','R','E','N','T','_','U','S','E','R',0 };
-    bool is_cu = true;
-    for (int i = 0; cu[i] || t->ptstrName[i]; i++) if (cu[i] != t->ptstrName[i]) { is_cu = false; break; }
-    if (is_cu) { out = user_sid(); return true; }
-    DWORD sl = sizeof out.b, dl = 0; WCHAR dom[64]; int use; dl = 64;
-    return tt_LookupAccountNameW(NULL, t->ptstrName, out.b, &sl, dom, &dl, &use);
+    if (nlen == 12 && memcmp(name.data(), cu, 12 * sizeof(WCHAR)) == 0) { out = user_sid(); return true; }
+    DWORD sl = sizeof out.b, dl = 64; WCHAR dom[64]; int use;
+    return tt_LookupAccountNameW(NULL, name.data(), out.b, &sl, dom, &dl, &use);
 }
 /* Windows' merge: REVOKE and SET drop the trustee's existing explicit ACEs; new denies go first,
  * then the kept explicit ACEs, new grants, and finally the inherited ACEs */
