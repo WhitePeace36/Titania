@@ -3826,11 +3826,11 @@ public:
     HRESULT WINAPI EndFinalize(IMFAsyncResult_ *result) override
     {
         if (!result) return E_POINTER;
-        if (!tt_probe_com_iface(result, 5, true)) return E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
+        if (!tt_probe_com_iface(result, 5, true)) return E_INVALIDARG;
         tt::AppCall app;
         return result->GetStatus();
     }
@@ -3844,12 +3844,12 @@ HRESULT WINAPI ArchiveTypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMF
 {
     if (closest) *closest = nullptr;
     if (!type) return E_POINTER;
-    if (!tt_probe_com_iface(type, 11, true)) return E_INVALIDARG;
     {
         tt::ScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
         if (stream_->removed_) return MF_E_STREAMSINK_REMOVED;
     }
+    if (!tt_probe_com_iface(type, 11, true)) return E_INVALIDARG;
     return archive_type_supported(stream_->sink_->kind_, stream_->major_, type) ? S_OK : MF_E_INVALIDMEDIATYPE;
 }
 HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeCount(DWORD *n)
@@ -4038,13 +4038,13 @@ HRESULT WINAPI ArchiveStreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out
 HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
 {
     if (!sample) return E_POINTER;
-    if (!tt_probe_com_iface(sample, 42, true)) return E_INVALIDARG;
     {
         tt::ScopedLock l(sink_->lock_);
         if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
         if (sink_->finalized_ || sink_->state_ == ArchiveMediaSink::STOPPED) return MF_E_INVALIDREQUEST;
         if (!current_) return MF_E_INVALIDMEDIATYPE;
     }
+    if (!tt_probe_com_iface(sample, 42, true)) return E_INVALIDARG;
     /* Extract sample payload & metadata unlocked before acquiring I/O serialization */
     ArchiveSampleData data;
     IMFMediaBuffer_ *buf = nullptr;

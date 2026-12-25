@@ -844,11 +844,11 @@ static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
     if (!tt_window_get(h)) return DRAGDROP_E_INVALIDHWND;
     if (!tt_ole_dragdrop_ready()) return E_OUTOFMEMORY;   /* CoInitialize is not enough, as on Windows */
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
-    if (!tt_probe_com_iface(target, 3, true)) return E_INVALIDARG;
     {
         tt::ScopedLock l(drop_lock);
         for (auto &d : drop_targets) if (d.first == h) return DRAGDROP_E_ALREADYREGISTERED;
     }
+    if (!tt_probe_com_iface(target, 3, true)) return E_INVALIDARG;
     { tt::AppCall app; target->AddRef(); }
     DropBox *box = new (std::nothrow) DropBox((IDropTarget_ *)target);
     if (!box) { tt::com_release_safe(target); return E_OUTOFMEMORY; }

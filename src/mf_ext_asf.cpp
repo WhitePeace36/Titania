@@ -1518,11 +1518,11 @@ public:
     HRESULT WINAPI GenerateHeader(IMFMediaBuffer_ *buf, DWORD *size) override
     {
         if (!size) return E_POINTER;
-        if (buf && !tt_probe_com_iface(buf, 7, true)) return E_INVALIDARG;
         std::vector<uint8_t> h;
         HRESULT hr = build_header(&h);
         if (hr < 0) return hr;
         if (h.size() > 0xFFFFFFFFu) return E_OUTOFMEMORY;
+        if (buf && !tt_probe_com_iface(buf, 7, true)) return E_INVALIDARG;
         *size = (DWORD)h.size();
         if (!buf) return S_OK;
         BYTE *data = nullptr;
@@ -2400,11 +2400,11 @@ public:
         if (!bss) return E_POINTER;
         if (n != 1 || !tt_mem_readable(bss, sizeof *bss) || !bss[0]) return E_INVALIDARG;
         IMFByteStream_ *bs = bss[0];
-        if (!tt_probe_com_iface(bs, 10, true)) return E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
             if (!init_) return MF_E_NOT_INITIALIZED;
         }
+        if (!tt_probe_com_iface(bs, 10, true)) return E_INVALIDARG;
         QWORD len = 0, pos = 0;
         HRESULT hr;
         { tt::AppCall app; hr = bs->GetLength(&len); }

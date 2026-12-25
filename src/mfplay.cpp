@@ -2204,7 +2204,6 @@ public:
     {
         if (ppMediaItem) *ppMediaItem = nullptr;
         if (!pIUnknownObj) return E_POINTER;
-        if (!tt_probe_com_iface(pIUnknownObj, 3, true)) return E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
@@ -2212,6 +2211,7 @@ public:
         }
         if (fSync && !ppMediaItem) return E_POINTER;
         if (!fSync && ppMediaItem) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pIUnknownObj, 3, true)) return E_INVALIDARG;
         if (fSync) {
             MediaItem *item = nullptr;
             HRESULT hr = create_item_sync(nullptr, pIUnknownObj, dwUserData, &item);

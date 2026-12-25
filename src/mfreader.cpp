@@ -486,6 +486,10 @@ public:
     {
         (void)reserved;
         if (!type) return E_POINTER;
+        {
+            tt::ScopedLock l(lock_);
+            if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
+        }
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         tt::CallRefs refs;
         IMFMediaType_ *drop = nullptr;
@@ -1050,8 +1054,8 @@ public:
     {
         if (res) return E_INVALIDARG;
         if (!type) return E_POINTER;
-        if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         if (!match_stream(idx)) return MF_E_INVALIDSTREAMNUMBER;
+        if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         GUID maj = {}, sub = {};
         HRESULT mhr, shr = E_FAIL;
         { tt::AppCall app; mhr = type->GetGUID(MF_MT_MAJOR_TYPE, &maj); if (mhr >= 0) shr = type->GetGUID(MF_MT_SUBTYPE, &sub); }
@@ -1247,8 +1251,8 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttrib
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!url) return E_INVALIDARG;
-    if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
     if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
+    if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
     char *u = tt_mf_unix_url(url);
     if (!u || !*u) { free(u); return E_INVALIDARG; }
     if (!strstr(u, "://")) {
@@ -1268,9 +1272,9 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromByteStream(IMFByteStream_ *bs, 
 {
     if (!bs || !out) return E_POINTER;
     *out = nullptr;
+    if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
     if (!tt_probe_com_iface(bs, 10, true)) return E_INVALIDARG;
     if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
-    if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
     return create_reader("", bs, attrs, out);
 }
 /* Outside anonymous namespace (prevent GCC IPA devirtualization on guest/DXVA2 COM objects) */
@@ -1736,7 +1740,6 @@ public:
     {
         if (reserved) return E_INVALIDARG;
         if (!type) return E_POINTER;
-        if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         IMFMediaType_ *nat = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1744,6 +1747,7 @@ public:
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
             nat = s->native;   /* immutable after init() */
         }
+        if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         IMFMediaType_ *t = nullptr;
         GUID nmajor_saved = {}, nsub_saved = {}, major_saved = {}, sub_saved = {};
         bool want_dec_mft = false;

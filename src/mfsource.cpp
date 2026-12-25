@@ -2020,7 +2020,7 @@ public:
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
     {
         static const GUID null = {};
-        if (!pd || !tt_probe_com_iface(pd, 35, true)) return E_INVALIDARG;
+        if (!pd) return E_INVALIDARG;
         if (format) {
             if (!tt_mem_readable(format, sizeof(*format))) return E_POINTER;
             if (!guid_eq(*format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
@@ -2035,6 +2035,11 @@ public:
             if (pos_snap.vt != VT_EMPTY && pos_snap.vt != VT_I8) return MF_E_UNSUPPORTED_TIME_FORMAT;
             if (pos_snap.vt == VT_I8) { has_pos = true; start = pos_snap.hVal; }
         }
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+        }
+        if (!tt_probe_com_iface(pd, 35, true)) return E_INVALIDARG;
         HRESULT start_hr = S_OK;
         tt::CallRefs refs;
         {

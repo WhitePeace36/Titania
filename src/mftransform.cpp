@@ -3025,7 +3025,6 @@ public:
         if (bufs[0].dwStreamID) return MF_E_INVALIDSTREAMNUMBER;
         bufs[0].dwStatus = 0;
         IMFSample_ *dst = bufs[0].pSample;
-        if (dst && !tt_probe_com_iface(dst, 42, true)) return E_INVALIDARG;
         tt::CallRefs refs;
         HRESULT res = S_OK;
         if (info_->video) {
@@ -3038,6 +3037,7 @@ public:
                 if (d3d_mgr_) { snap_mgr = d3d_mgr_; snap_mgr->pin(); refs.hold(snap_mgr, [](void *m) { ((tt::ComBoxNode<IMFDXGIDeviceManager_> *)m)->release(); }); }
                 if (out_) out_->GetGUID(MF_MT_SUBTYPE, &snap_out_sub);
             }
+            if (dst && !tt_probe_com_iface(dst, 42, true)) return E_INVALIDARG;
             IMFMediaBuffer_ *dst_buf = nullptr;
             IMF2DBuffer_ *dst_2d = nullptr;
             BYTE *dst_scan0 = nullptr, *dst_2d_start = nullptr; LONG dst_pitch = 0; DWORD dst_2d_cap = 0;
@@ -3251,6 +3251,11 @@ public:
             }
         } else {
             bool own = !dst;
+            {
+                tt::ScopedLock l(lock_);
+                if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            }
+            if (dst && !tt_probe_com_iface(dst, 42, true)) return E_INVALIDARG;
             UINT32 align = 1, rate = 1;
             size_t min_bytes = 1u, avail = 0;
             HRESULT prep_hr = S_OK;
@@ -4137,12 +4142,12 @@ public:
     {
         if (idx) return (HRESULT)0x80040201;
         if (!buf) return E_POINTER;
-        if (!tt_probe_com_iface(buf, 6, true)) return E_INVALIDARG;
         if (t_->is_mp3dec()) {
             tt::ScopedLock l(mp3_lock_);
             if (mp3_in_buf_ || mp3_frame_idx_ < mp3_frames_.size())
                 return (HRESULT)0x80040204;
         }
+        if (!tt_probe_com_iface(buf, 6, true)) return E_INVALIDARG;
         BYTE *p = nullptr; DWORD len = 0;
         HRESULT hr;
         { tt::AppCall app; hr = buf->GetBufferAndLength(&p, &len); }

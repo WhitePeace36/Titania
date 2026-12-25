@@ -1517,12 +1517,13 @@ public:
     }
     HRESULT WINAPI AddStream(IMFMediaType_ *type, DWORD *index) override
     {
-        if (!type || !tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
+        if (!type) return E_INVALIDARG;
         if (!index || !tt_mem_writable(index, sizeof(*index))) return E_POINTER;
         {
             tt::ScopedLock l(lock_);
             if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
         }
+        if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
         GUID major, sub;
         HRESULT mhr, shr = E_FAIL;
         { tt::AppCall app; mhr = type->GetGUID(MF_MT_MAJOR_TYPE, &major); if (mhr >= 0) shr = type->GetGUID(MF_MT_SUBTYPE, &sub); }
