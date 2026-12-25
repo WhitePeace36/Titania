@@ -12343,3 +12343,10 @@ src/file_lock.cpp                    ^test_h8_w3c_hid_cp_con_1440\b
 src/gdi_text.cpp                     ^test_h8_w3c_hid_cp_con_1440\b
 src/scrollbar.cpp                    ^test_h8_w3c_hid_cp_con_1440\b
 tests/test_h8_w3c_hid_cp_con_1440.c  ^test_h8_w3c_hid_cp_con_1440\b
+src/ntdll_ldr.cpp                    ^test_h8_w4c_ldr_ntdll_fs_1440\b
+src/loader_api.cpp                   ^test_h8_w4c_ldr_ntdll_fs_1440\b
+src/util/pe_res.h                    ^test_h8_w4c_ldr_ntdll_fs_1440\b
+src/ntdll.cpp                        ^test_h8_w4c_ldr_ntdll_fs_1440\b
+src/shell32_fs.cpp                   ^test_h8_w4c_ldr_ntdll_fs_1440\b
+src/ntdll_vm.cpp                     ^test_h8_w4c_ldr_ntdll_fs_1440\b
+tests/test_h8_w4c_ldr_ntdll_fs_1440.c ^test_h8_w4c_ldr_ntdll_fs_1440\b

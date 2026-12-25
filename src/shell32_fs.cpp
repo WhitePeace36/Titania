@@ -787,17 +787,20 @@ static WINAPI BOOL tt_PathIsExe(const WCHAR *szfile)
             ends_with_ci(s, (const WCHAR *)u".pif")) ? TRUE : FALSE;
 }
 
-static WINAPI BOOL tt_PathYetAnotherMakeUniqueName(WCHAR *pszUniqueName, const WCHAR *pszPath, const WCHAR *pszShort, const WCHAR *pszFileSpec)
+static bool make_unique_path_impl(WCHAR *pszUniqueName, UINT cchMax, const WCHAR *pszDir, const WCHAR *pszShort, const WCHAR *pszLong)
 {
-    if (!pszUniqueName || !pszPath || !tt_mem_writable(pszUniqueName, 260 * sizeof(WCHAR))) return FALSE;
+    size_t bytes = 0;
+    if (!pszUniqueName || !cchMax || !pszDir || !tt::checked_mul((size_t)cchMax, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszUniqueName, bytes))
+        return false;
+    size_t read_lim = (size_t)cchMax < 32760u ? (size_t)cchMax : 32760u;
     wstr dir, sname, lname;
-    if (!safe_read_w(pszPath, dir, 260)) return FALSE;
-    if (pszFileSpec && safe_read_w(pszFileSpec, lname, 260) && !lname.empty()) {
+    if (!safe_read_w(pszDir, dir, read_lim)) return false;
+    if (pszLong && safe_read_w(pszLong, lname, read_lim) && !lname.empty()) {
         /* prefer long name */
-    } else if (pszShort && safe_read_w(pszShort, sname, 260) && !sname.empty()) {
+    } else if (pszShort && safe_read_w(pszShort, sname, read_lim) && !sname.empty()) {
         lname = sname;
     } else {
-        return FALSE;
+        return false;
     }
     wstr base = dir;
     if (!base.empty() && base.back() != u'\\' && base.back() != u'/') base.push_back(u'\\');
@@ -805,29 +808,27 @@ static WINAPI BOOL tt_PathYetAnotherMakeUniqueName(WCHAR *pszUniqueName, const W
     wstr stem = (dot != wstr::npos && dot > 0) ? lname.substr(0, dot) : lname;
     wstr ext  = (dot != wstr::npos && dot > 0) ? lname.substr(dot) : wstr{};
     wstr cand = base + lname;
+    if (cand.size() >= (size_t)cchMax) return false;
     for (int idx = 2; file_exists_w(cand) && idx < 10000; idx++) {
         char num[32];
         snprintf(num, sizeof(num), " (%d)", idx);
         wstr wnum;
         for (char *c = num; *c; c++) wnum.push_back((WCHAR)(unsigned char)*c);
         cand = base + stem + wnum + ext;
+        if (cand.size() >= (size_t)cchMax) return false;
     }
-    if (cand.size() >= 260) return FALSE;
     memcpy(pszUniqueName, cand.c_str(), (cand.size() + 1) * sizeof(WCHAR));
-    return TRUE;
+    return true;
+}
+
+static WINAPI BOOL tt_PathYetAnotherMakeUniqueName(WCHAR *pszUniqueName, const WCHAR *pszPath, const WCHAR *pszShort, const WCHAR *pszFileSpec)
+{
+    return make_unique_path_impl(pszUniqueName, 260u, pszPath, pszShort, pszFileSpec) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_PathMakeUniqueName(WCHAR *pszUniqueName, UINT cchMax, const WCHAR *pszTemplate, const WCHAR *pszLongPlate, const WCHAR *pszDir)
 {
-    size_t bytes = 0;
-    if (!pszUniqueName || !cchMax || !pszDir || !tt::checked_mul((size_t)cchMax, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszUniqueName, bytes))
-        return FALSE;
-    WCHAR tmp[260] = { 0 };
-    if (!tt_PathYetAnotherMakeUniqueName(tmp, pszDir, pszTemplate, pszLongPlate)) return FALSE;
-    size_t n = tt_wcslen(tmp);
-    if (n + 1 > cchMax) return FALSE;
-    memcpy(pszUniqueName, tmp, (n + 1) * sizeof(WCHAR));
-    return TRUE;
+    return make_unique_path_impl(pszUniqueName, cchMax, pszDir, pszTemplate, pszLongPlate) ? TRUE : FALSE;
 }
 
 static WINAPI void tt_PathQualify(WCHAR *psz)

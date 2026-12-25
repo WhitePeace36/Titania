@@ -652,6 +652,7 @@ NTSTATUS_ reg_status(LONG e)
     case 5: return ST_ACCESS_DENIED;
     case 6: return ST_INVALID_HANDLE;
     case 19: return (NTSTATUS_)0xC00000A2;     /* ERROR_WRITE_PROTECT: STATUS_MEDIA_WRITE_PROTECTED */
+    case 32: return (NTSTATUS_)0xC0000043;     /* ERROR_SHARING_VIOLATION: STATUS_SHARING_VIOLATION */
     case 87: return ST_INVALID_PARAMETER;
     case 112: return (NTSTATUS_)0xC000007F;    /* ERROR_DISK_FULL: STATUS_DISK_FULL */
     case 122: return ST_BUFFER_TOO_SMALL;
@@ -7493,9 +7494,9 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         case 2: {
 #ifdef __x86_64__
             if ((uintptr_t)base >= UINT64_C(0x100000000)) {
-                WCHAR wpath[260];
-                if (tt_k32_wow64_host_mod_at(p, pid, base, nullptr, nullptr, wpath, 260, nullptr)) {
-                    std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)wpath));
+                std::vector<WCHAR> wpath(4096);
+                if (tt_k32_wow64_host_mod_at(p, pid, base, nullptr, nullptr, wpath.data(), wpath.size(), nullptr)) {
+                    std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)wpath.data()));
                     if (nt.empty()) return INVALID_ADDRESS;
                     SIZE_T n = nt.size();
                     SIZE_T need = sizeof(UNICODE_STRING) + (n + 1) * sizeof(WCHAR);
@@ -8510,9 +8511,29 @@ static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTE
     if (flags & 0x10u /* REG_APP_HIVE */) {
         std::u16string path;
         if (NTSTATUS_ st = nt_to_win32(file, path)) return st;
+        DWORD app_opts = (flags & 0x20u /* REG_PROCESS_PRIVATE */) ? 1u /* REG_PROCESS_APPKEY */ : 0u;
+        DWORD eff_access = access;
+        if (flags & 0x2000u /* REG_APP_HIVE_OPEN_READ_ONLY */) {
+            char *u = tt_win_to_unix(utf8(path).c_str());
+            struct stat st{};
+            bool exists = u && stat(u, &st) == 0;
+            int e = exists ? 0 : (u ? errno : ENOENT);
+            if (!exists) {
+                DWORD err = u ? tt_path_error(u, e) : 3u /* ERROR_PATH_NOT_FOUND */;
+                free(u);
+                return reg_status((LONG)err);
+            }
+            free(u);
+            constexpr DWORD WRITE_BITS = 0x0002u /* KEY_SET_VALUE */ | 0x0004u /* KEY_CREATE_SUB_KEY */
+                | 0x00010000u /* DELETE */ | 0x00040000u /* WRITE_DAC */ | 0x00080000u /* WRITE_OWNER */
+                | 0x40000000u /* GENERIC_WRITE */ | 0x10000000u /* GENERIC_ALL */;
+            if (eff_access & WRITE_BITS) return ST_ACCESS_DENIED;
+            if (eff_access & 0x02000000u /* MAXIMUM_ALLOWED */)
+                eff_access = (eff_access & ~0x02000000u) | 0x00020019u /* KEY_READ */;
+        }
         FN(rlak, "advapi32", RegLoadAppKeyW, LONG (WINAPI *RegLoadAppKeyW_t)(const WCHAR *, HANDLE *, DWORD, DWORD, DWORD));
         HANDLE ah = NULL;
-        LONG r = rlak((const WCHAR *)path.c_str(), &ah, access, 0, 0);
+        LONG r = rlak((const WCHAR *)path.c_str(), &ah, eff_access, app_opts, 0);
         if (r) return reg_status(r);
         if (out) memcpy(out, &ah, sizeof ah);
         else tt_handle_close(ah);
@@ -8534,11 +8555,13 @@ static WINAPI NTSTATUS_ tt_NtUnloadKey(OBJECT_ATTRIBUTES_ *key)
 static WINAPI NTSTATUS_ tt_NtUnloadKey2(OBJECT_ATTRIBUTES_ *key, ULONG flags) { (void)flags; return tt_NtUnloadKey(key); }
 static WINAPI NTSTATUS_ tt_NtUnloadKeyEx(OBJECT_ATTRIBUTES_ *key, HANDLE event)
 {
+    tt::Ref ev_ref;
     if (event) {
-        tt::Ref ev_ref;
         if (NTSTATUS_ st = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return st;
     }
-    return tt_NtUnloadKey(key);
+    NTSTATUS_ st = tt_NtUnloadKey(key);
+    if (st == ST_SUCCESS && ev_ref) tt_event_set(ev_ref.get());
+    return st;
 }
 static WINAPI NTSTATUS_ tt_NtReplaceKey(OBJECT_ATTRIBUTES_ *newfile, HANDLE k, OBJECT_ATTRIBUTES_ *oldfile)
 {
@@ -8588,8 +8611,12 @@ static WINAPI NTSTATUS_ tt_NtRestoreKey(HANDLE k, HANDLE file, ULONG flags)
     std::vector<char> b(65536);
     DWORD got;
     LONG e = 0;
-    for (bool some = false; !e; some = true) {
-        if (!rf(file, b.data(), (DWORD)b.size(), &got, NULL)) { if (some) e = (LONG)tt_get_last_error(); break; }   /* (bug: half a file replaced the key) */
+    for (; !e; ) {
+        if (!rf(file, b.data(), (DWORD)b.size(), &got, NULL)) {
+            DWORD err = tt_get_last_error();
+            if (err != 38 /* ERROR_HANDLE_EOF */) e = err ? (LONG)err : 1117 /* ERROR_IO_DEVICE */;
+            break;
+        }
         if (!got) break;
         if (!tt_write_all_fd(fd, b.data(), got)) e = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     }

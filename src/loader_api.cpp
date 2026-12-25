@@ -7,7 +7,7 @@
 #include "fingerprint.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
-#include "util/res_lang.h"
+#include "util/pe_res.h"
 #include "util/traced.h"
 #include "util/guest_raise.h"
 #include "util/share_map.h"
@@ -2434,68 +2434,15 @@ static WINAPI __attribute__((no_stack_protector)) PVOID tt_RtlImageNtHeader(HMOD
     return rtl_image_nt_header_ex_impl(1u /* RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK */, h, 0, &nt, false) == 0 ? nt : NULL;
 }
 
-/* Resource APIs: PE resources are parsed directly from the image. */
-typedef struct { DWORD Characteristics, TimeDateStamp; WORD MajorVersion, MinorVersion, NumberOfNamedEntries, NumberOfIdEntries; } RES_DIR;
-typedef struct { DWORD Name, OffsetToData; } RES_ENTRY;
-typedef struct { DWORD OffsetToData, Size, CodePage, Reserved; } RES_DATA;
-
-/* The resource tree as the image has it, every offset checked against the image (review R1: a malformed
- * directory was read past the image end). base/size: the image; root: the root directory, lim: the bytes
- * from it to the image end. Offsets in the tree are from the root, data entries hold RVAs. A directory,
- * name or data entry that does not fit is treated as missing; the tree is only descended to a fixed
- * depth, so a directory that points back at itself cannot loop. */
-namespace { struct res_ctx { uint8_t *base, *root; size_t size, lim; bool raw_file; }; }
-/* Translate an RVA to a raw file offset inside a file-backed LOAD_LIBRARY_AS_DATAFILE mapping. */
-static bool res_rva_to_off(const uint8_t *base, size_t size, uint32_t rva, uint32_t need, size_t *off_out)
-{
-    if (!base || size < sizeof(IMAGE_DOS_HEADER) || !pe_readable_range(base, sizeof(IMAGE_DOS_HEADER))) return false;
-    uint32_t e = 0;
-    if (!tt_peek_u32(base + offsetof(IMAGE_DOS_HEADER, e_lfanew), &e) || (int32_t)e <= 0 || !rva_in(size, e, 24u)) return false;
-    if (!pe_readable_range(base + e, 24u)) return false;
-    uint16_t nsec = 0, opt_sz = 0;
-    if (!tt_peek_u16(base + e + 6u, &nsec) || !tt_peek_u16(base + e + 20u, &opt_sz)) return false;
-    size_t hdr_end = (size_t)e + 24u + (size_t)opt_sz + (size_t)nsec * 40u;
-    if (hdr_end > size || !pe_readable_range(base, hdr_end)) return false;
-    tt_pe_view pv{};
-    if (!tt_pe_parse(base, size, &pv, true)) return false;
-    size_t off = tt_pe_rva_to_off(&pv, rva, need);
-    if (off == TT_PE_NO_OFF || !rva_in(size, off, need)) return false;
-    if (off_out) *off_out = off;
-    return true;
-}
-static RES_DIR *res_dir(const res_ctx &c, DWORD off, int *n)
-{
-    if (off > c.lim || c.lim - off < sizeof(RES_DIR)) return NULL;
-    if (!pe_readable_range(c.root + off, sizeof(RES_DIR))) return NULL;
-    RES_DIR *d = (RES_DIR *)(c.root + off);
-    int k = d->NumberOfNamedEntries + d->NumberOfIdEntries;
-    if ((c.lim - off - sizeof(RES_DIR)) / sizeof(RES_ENTRY) < (size_t)k) return NULL;
-    if (k > 0 && !pe_readable_range(c.root + off + sizeof(RES_DIR), (size_t)k * sizeof(RES_ENTRY))) return NULL;
-    *n = k;
-    return d;
-}
-/* a string id's counted string, NULL when it does not fit */
-static const WORD *res_name(const res_ctx &c, DWORD name)
-{
-    size_t off = name & 0x7FFFFFFF;
-    if (off > c.lim || c.lim - off < 2) return NULL;
-    uint16_t len = 0;
-    if (!tt_peek_u16(c.root + off, &len)) return NULL;
-    if ((c.lim - off - 2) / 2 < len) return NULL;
-    if (len && !pe_readable_range(c.root + off + 2, (size_t)len * 2)) return NULL;
-    return (const WORD *)(c.root + off);
-}
-/* Fault-safe length of a caller-supplied LPCWSTR resource ID (PE resource name length fits in WORD).
- * Returns false if any character faults (unmapped/unreadable pointer). */
-static bool res_wstr_len(LPCWSTR id, size_t *out_len)
-{
-    for (size_t i = 0; i <= 0xFFFF; i++) {
-        uint16_t ch = 0;
-        if (!tt_peek_u16(id + i, &ch)) return false;
-        if (!ch) { *out_len = i; return true; }
-    }
-    return false;
-}
+/* Resource APIs: PE resources are parsed directly from the image via src/util/pe_res.h. */
+using RES_DIR = tt_pe_res_dir;
+using RES_ENTRY = tt_pe_res_entry;
+using RES_DATA = tt_pe_res_data;
+using res_ctx = tt_pe_res_ctx;
+static inline bool res_rva_to_off(const uint8_t *base, size_t size, uint32_t rva, uint32_t need, size_t *off_out)
+{ return tt_pe_res_rva_to_off(base, size, rva, need, off_out); }
+static inline RES_DIR *res_dir(const res_ctx &c, DWORD off, int *n)
+{ uint32_t k = 0; RES_DIR *d = tt_pe_res_dir_at(c, off, &k); if (d) *n = (int)k; return d; }
 /* Fault-safe check for a caller-supplied LPCSTR resource ID before passing to tt_acp2w. */
 static bool res_astr_readable(LPCSTR s)
 {
@@ -2512,45 +2459,8 @@ static bool res_astr_readable(LPCSTR s)
     }
     return false;
 }
-static RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id, bool *faulted = nullptr)
-{
-    if (faulted) *faulted = false;
-    int n;
-    RES_DIR *dir = res_dir(c, dir_off, &n);
-    if (!dir) return NULL;
-    bool is_str = ((uintptr_t)id >> 16) != 0;
-    size_t len = 0;
-    if (is_str && !res_wstr_len(id, &len)) {
-        if (faulted) *faulted = true;
-        return NULL;
-    }
-    uint16_t c0 = 0;
-    if (is_str && len > 1 && tt_peek_u16(id, &c0) && c0 == '#') {   /* "#16": the numeric id 16, as on Windows */
-        uint32_t v = 0;
-        for (size_t k = 1; k < len; k++) {
-            uint16_t ch = 0;
-            if (!tt_peek_u16(id + k, &ch) || ch < '0' || ch > '9' || (v = v * 10 + (ch - '0')) > 0xFFFF) return NULL;
-        }
-        id = (LPCWSTR)(uintptr_t)v;
-        is_str = false;
-    }
-    RES_ENTRY *e = (RES_ENTRY *)(dir + 1);
-    for (int i = 0; i < n; i++) {
-        if (is_str) {
-            if (!(e[i].Name & 0x80000000)) continue;
-            const WORD *s = res_name(c, e[i].Name);
-            if (!s || s[0] != len) continue;
-            bool eq = true;
-            for (size_t k = 0; k < len; k++) {
-                uint16_t ch = 0;
-                if (!tt_peek_u16(id + k, &ch)) { if (faulted) *faulted = true; return NULL; }
-                if (tt_upcase16(s[1 + k]) != tt_upcase16(ch)) { eq = false; break; }
-            }
-            if (eq) return &e[i];
-        } else if (!(e[i].Name & 0x80000000) && (e[i].Name & 0xFFFF) == (uintptr_t)id) return &e[i];
-    }
-    return NULL;
-}
+static inline RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id, bool *faulted = nullptr)
+{ return tt_pe_res_find(c, dir_off, id, faulted); }
 /* the image base of a module or datafile handle and its size */
 static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
 {
@@ -2585,85 +2495,36 @@ static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
     }
     return NULL;
 }
-static bool res_root_at(uint8_t *base, size_t size, res_ctx *c, bool raw_file = false);
+static inline bool res_root_at(uint8_t *base, size_t size, res_ctx *c, bool raw_file = false)
+{ return tt_pe_res_root_at(base, size, c, raw_file); }
 static bool res_root(HMODULE h, res_ctx *c)
 {
     size_t size = 0;
     uint8_t *base = res_image(h, &size);
     return base && res_root_at(base, size, c, ((uintptr_t)h & 3u) == 1u);
 }
-/* the tree of an image of size bytes at base (tests/fuzz/pe_fuzz.cpp: any image) */
-static bool res_root_at(uint8_t *base, size_t size, res_ctx *c, bool raw_file)
+extern "C" bool tt_res_resolve_module(HMODULE h, uint8_t **base_out, size_t *size_out, bool *raw_file_out)
 {
-    /* a datafile may be of the other architecture (a .NET Framework assembly is PE32 in any process; the
-     * .NET runtime reads its version resource this way): its directories are where its own optional header
-     * has them. Bug: the PE32+ layout was assumed, a PE32 file's resources were looked up at a wrong RVA and
-     * the search ran off the image (System.Windows.Forms crashed the process). */
-    if (!base || size < sizeof(IMAGE_DOS_HEADER) || !pe_readable_range(base, sizeof(IMAGE_DOS_HEADER))) return false;
-    uint16_t mz = 0;
-    uint32_t raw_lfanew = 0;
-    if (!tt_peek_u16(base, &mz) || mz != 0x5A4Du) return false;
-    if (!tt_peek_u32(base + offsetof(IMAGE_DOS_HEADER, e_lfanew), &raw_lfanew)) return false;
-    int32_t lfanew = (int32_t)raw_lfanew;
-    if (lfanew <= 0 || !rva_in(size, (uint32_t)lfanew, 4u + sizeof(IMAGE_FILE_HEADER) + 96u)) return false;
-    uint8_t *nt = base + (uint32_t)lfanew;
-    uint32_t sig = 0;
-    if (!tt_peek_u32(nt, &sig) || sig != 0x00004550u) return false;
-    uint16_t opt_sz = 0, opt_magic = 0;
-    if (!tt_peek_u16(nt + 20u, &opt_sz) || !tt_peek_u16(nt + 24u, &opt_magic)) return false;
-    bool pe64 = (opt_magic == 0x020Bu);
-    if (!pe64 && opt_magic != 0x010Bu) return false;
-    size_t min_opt = pe64 ? 112u : 96u;
-    if (opt_sz < min_opt + 24u || !rva_in(size, (uint64_t)(uint32_t)lfanew + 24u, opt_sz)) return false;
-    uint8_t *opt = nt + 24u;
-    uint32_t ndirs = 0;
-    if (!tt_peek_u32(opt + (pe64 ? 108u : 92u), &ndirs) || ndirs <= 2u) return false;   /* NumberOfRvaAndSizes */
-    uint32_t rva = 0, rsz = 0;
-    if (!tt_peek_u32(opt + min_opt + 16u, &rva) || !tt_peek_u32(opt + min_opt + 20u, &rsz)) return false;
-    if (!rva || !rsz) return false;   /* VA 0: none (F6) */
-    size_t rsrc_off = rva;
-    if (raw_file) {
-        if (!res_rva_to_off(base, size, rva, sizeof(RES_DIR), &rsrc_off)) return false;
-    } else if (!rva_in(size, rva, sizeof(RES_DIR))) return false;
-    *c = { base, base + rsrc_off, size, size - rsrc_off, raw_file };
-    int n;
-    return res_dir(*c, 0, &n) != NULL;   /* a root whose entries run off the image: no resources */
+    if (!h) return false;
+    size_t sz = 0;
+    uint8_t *b = res_image(h, &sz);
+    if (!b || !sz) return false;
+    if (base_out) *base_out = b;
+    if (size_out) *size_out = sz;
+    if (raw_file_out) *raw_file_out = (((uintptr_t)h & 3u) == 1u);
+    return true;
 }
-constexpr NTSTATUS RES_DATA_NOT_FOUND = (NTSTATUS)0xC0000089, RES_TYPE_NOT_FOUND = (NTSTATUS)0xC000008A,
-    RES_NAME_NOT_FOUND = (NTSTATUS)0xC000008B, RES_LANG_NOT_FOUND = (NTSTATUS)0xC0000204;
-/* levels as LdrFindResource(Directory)_U: 0 the root directory, 1 the type's directory, 2 the name's
- * directory, 3 the language's data entry (dir: a directory wanted, so 3 is invalid) */
-static NTSTATUS res_locate(const res_ctx *c, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
+extern "C" bool tt_res_root(HMODULE h, tt_pe_res_ctx *out)
 {
-    if (!c) return RES_DATA_NOT_FOUND;
-    if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-    if (level == 0) { *out = c->root; return 0; }
-    int n;
-    bool faulted = false;
-    RES_ENTRY *e = res_find(*c, 0, type, &faulted);
-    if (faulted) return (NTSTATUS)0xC0000005;
-    if (!e || !(e->OffsetToData & 0x80000000) || !res_dir(*c, e->OffsetToData & 0x7FFFFFFF, &n)) return RES_TYPE_NOT_FOUND;
-    if (level == 1) { *out = c->root + (e->OffsetToData & 0x7FFFFFFF); return 0; }
-    e = res_find(*c, e->OffsetToData & 0x7FFFFFFF, name, &faulted);
-    if (faulted) return (NTSTATUS)0xC0000005;
-    RES_DIR *ld = e && (e->OffsetToData & 0x80000000) ? res_dir(*c, e->OffsetToData & 0x7FFFFFFF, &n) : NULL;
-    if (!ld) return RES_NAME_NOT_FOUND;
-    if (level == 2) { *out = ld; return 0; }
-    RES_ENTRY *le = (RES_ENTRY *)(ld + 1);
-    if (!n) return RES_LANG_NOT_FOUND;
-    const RES_ENTRY *hit = tt::res_pick_language(le, (uint32_t)n, lang);
-    if (!hit) return RES_LANG_NOT_FOUND;
-    if (hit->OffsetToData & 0x80000000) return RES_DATA_NOT_FOUND;   /* a directory where data belongs */
-    /* the data entry, and the data it names, inside the image */
-    if (hit->OffsetToData > c->lim || c->lim - hit->OffsetToData < sizeof(RES_DATA)) return RES_DATA_NOT_FOUND;
-    if (!pe_readable_range(c->root + hit->OffsetToData, sizeof(RES_DATA))) return RES_DATA_NOT_FOUND;
-    const RES_DATA *d = (const RES_DATA *)(c->root + hit->OffsetToData);
-    if (c->raw_file) {
-        if (!res_rva_to_off(c->base, c->size, d->OffsetToData, d->Size, nullptr)) return RES_DATA_NOT_FOUND;
-    } else if (!rva_in(c->size, d->OffsetToData, d->Size)) return RES_DATA_NOT_FOUND;
-    *out = c->root + hit->OffsetToData;
-    return 0;
+    uint8_t *base = nullptr;
+    size_t size = 0;
+    bool raw_file = false;
+    return tt_res_resolve_module(h, &base, &size, &raw_file) && tt_pe_res_root_at(base, size, out, raw_file);
 }
+constexpr NTSTATUS RES_DATA_NOT_FOUND = TT_RES_DATA_NOT_FOUND, RES_TYPE_NOT_FOUND = TT_RES_TYPE_NOT_FOUND,
+    RES_NAME_NOT_FOUND = TT_RES_NAME_NOT_FOUND, RES_LANG_NOT_FOUND = TT_RES_LANG_NOT_FOUND;
+static inline NTSTATUS res_locate(const res_ctx *c, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
+{ return tt_pe_res_locate(c, type, name, lang, level, dir, false, out); }
 /* the program's manifest (RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID) for codepage.cpp, or NULL */
 const char *tt_main_manifest(size_t *len)
 {
@@ -2884,15 +2745,8 @@ typedef BOOL (WINAPI *enum_types_w)(HMODULE, LPWSTR, LONG_PTR);
 typedef BOOL (WINAPI *enum_names_w)(HMODULE, LPCWSTR, LPWSTR, LONG_PTR);
 typedef BOOL (WINAPI *enum_langs_w)(HMODULE, LPCWSTR, LPCWSTR, WORD, LONG_PTR);
 /* NULL for a string id that does not fit inside the image (the entry is skipped) */
-static WCHAR *res_id(const res_ctx &c, const RES_ENTRY *e, WCHAR *buf, size_t n)
-{
-    if (!(e->Name & 0x80000000)) return (WCHAR *)(uintptr_t)(e->Name & 0xFFFF);
-    const WORD *s = res_name(c, e->Name);
-    if (!s) return NULL;
-    size_t len = s[0] < n - 1 ? s[0] : n - 1;
-    memcpy(buf, s + 1, len * 2); buf[len] = 0;
-    return buf;
-}
+static inline WCHAR *res_id(const res_ctx &c, const RES_ENTRY *e, WCHAR *buf, size_t n)
+{ return tt_pe_res_id_copy(c, e, buf, n); }
 /* a callback that returns FALSE ends the enumeration: FALSE, ERROR_RESOURCE_ENUM_USER_STOP */
 static BOOL enum_user_stop() { tt_set_last_error(15106 /* ERROR_RESOURCE_ENUM_USER_STOP */); return FALSE; }
 /* An exception in the callback of Types and Names (not of Languages) ends the enumeration, no handler of the program sees
