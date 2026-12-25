@@ -12949,3 +12949,10 @@ src/ntdll_ktm_syscalls.cpp           ^test_h10_w1f_core_io_1440\b
 src/ntdll_sysadmin_syscalls.cpp      ^test_h10_w1f_core_io_1440\b
 src/ntdll_sec_syscalls.cpp           ^test_h10_w1f_core_io_1440\b
 tests/test_h10_w1f_core_io_1440.c    ^test_h10_w1f_core_io_1440\b
+# test_h10_w2e_msi_1440: Hunt-10 Wave 2E (H10S-4 oleaut32/msi, H10S-6, H10S-8 msi_product)
+src/oleaut32_ext.cpp                 ^test_h10_w2e_msi_1440\b
+src/oleaut32_record.cpp              ^test_h10_w2e_msi_1440\b
+src/oleaut32_typelib.cpp             ^test_h10_w2e_msi_1440\b
+src/msi_package.cpp                  ^test_h10_w2e_msi_1440\b
+src/msi_product.cpp                  ^test_h10_w2e_msi_1440\b
+tests/test_h10_w2e_msi_1440.c        ^test_h10_w2e_msi_1440\b

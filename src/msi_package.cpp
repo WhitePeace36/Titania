@@ -16,6 +16,9 @@
 #include "util/pe_view.h"
 #include "util/reg_list.h"
 #include "util/oleaut_decl.h"
+#include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/unwind_undo.h"
 #include "cab.h"
 #include "com_server.h"
 #include "oaidl.h"
@@ -3706,7 +3709,7 @@ static WORD pe_machine(const ustr &path)
 }
 
 thread_local int ca_depth = 0;
-bool in_custom_action() { return ca_depth > 0 || remote_client_active(); }
+bool in_custom_action() { tt_undo_left(); return ca_depth > 0 || remote_client_active(); }
 
 static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ignore)
 {
@@ -4092,20 +4095,35 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
     auto cci = api<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
     if (!cci) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
     MsiActiveScript *as = nullptr;
-    HRESULT hr = cci(is_vbs ? &MSI_CLSID_VBScript : &MSI_CLSID_JScript, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &MSI_IID_ActiveScript, (void **)&as);
+    HRESULT hr;
+    { tt::AppCall app; hr = cci(is_vbs ? &MSI_CLSID_VBScript : &MSI_CLSID_JScript, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &MSI_IID_ActiveScript, (void **)&as); }
     if (hr < 0 || !as) return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
+    if (!tt_probe_com_slots(as, { 3, 5, 7, 8 })) { tt::com_release_safe(as); return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE; }
     MsiActiveScriptParse *asp = nullptr;
-    hr = as->QueryInterface(MSI_IID_ActiveScriptParse, (void **)&asp);
-    if (hr < 0 || !asp) { as->Release(); return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE; }
+    { tt::AppCall app; hr = as->QueryInterface(MSI_IID_ActiveScriptParse, (void **)&asp); }
+    if (hr < 0 || !asp || !tt_probe_com_slots(asp, { 3, 5 })) {
+        tt::com_release_safe(asp);
+        tt::com_release_safe(as);
+        return ignore ? ERROR_SUCCESS : E_INSTALL_FAILURE;
+    }
     DWORD hi = handle_new(p);
     MsiScriptSession *sess = new (std::nothrow) MsiScriptSession(p, hi);
     MsiScriptHostSite *site = sess ? new (std::nothrow) MsiScriptHostSite(sess) : nullptr;
     UINT ret = E_INSTALL_FAILURE;
     if (sess && site) {
-        struct CaDepthGuard { CaDepthGuard() { ++ca_depth; } ~CaDepthGuard() { --ca_depth; } } ca_guard;
-        hr = as->SetScriptSite(site);
-        if (hr >= 0) hr = asp->InitNew();
-        if (hr >= 0) hr = as->AddNamedItem((const WCHAR *)u"Session", 0x02 /* SCRIPTITEM_ISVISIBLE */);
+        tt_undo_left();
+        int saved_ca_depth = 0;
+        tt::UnwindUndo ca_undo(
+            [&] { return (void *)(uintptr_t)(saved_ca_depth = ca_depth); },
+            [](void *up) { ca_depth = (int)(uintptr_t)up; });
+        struct CaDepthGuard {
+            int &d; int saved; tt::UnwindUndo &u;
+            CaDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { ++d; }
+            ~CaDepthGuard() { u.back(); d = saved; }
+        } ca_guard(ca_depth, saved_ca_depth, ca_undo);
+        { tt::AppCall app; hr = as->SetScriptSite(site); }
+        if (hr >= 0) { tt::AppCall app; hr = asp->InitNew(); }
+        if (hr >= 0) { tt::AppCall app; hr = as->AddNamedItem((const WCHAR *)u"Session", 0x02 /* SCRIPTITEM_ISVISIBLE */); }
         auto free_excep = [](EXCEPINFO &ei) {
             if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
             if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
@@ -4113,44 +4131,50 @@ static UINT run_script_ca(Package *p, int base, const ustr &source, const ustr &
         };
         if (hr >= 0) {
             EXCEPINFO ei = {};
-            hr = asp->ParseScriptText(wc(code), nullptr, nullptr, nullptr, 0, 0, 0, nullptr, &ei);
+            { tt::AppCall app; hr = asp->ParseScriptText(wc(code), nullptr, nullptr, nullptr, 0, 0, 0, nullptr, &ei); }
             free_excep(ei);
         }
-        if (hr >= 0) hr = as->SetScriptState(2 /* SCRIPTSTATE_CONNECTED */);
+        if (hr >= 0) { tt::AppCall app; hr = as->SetScriptState(2 /* SCRIPTSTATE_CONNECTED */); }
         if (hr >= 0 && !site->had_error) {
             ret = ERROR_SUCCESS;
             if (!entry.empty()) {
                 IDispatch *disp = nullptr;
-                if (as->GetScriptDispatch(nullptr, &disp) >= 0 && disp) {
-                    WCHAR *nm = (WCHAR *)wc(entry);
-                    DISPID did = -1;
-                    if (disp->GetIDsOfNames(MSI_GUID_NULL, &nm, 1, 0x0409, &did) >= 0) {
-                        DISPPARAMS dp = {};
-                        VARIANT vr = {};
-                        EXCEPINFO ei = {};
-                        hr = disp->Invoke(did, MSI_GUID_NULL, 0x0409, 1 /* DISPATCH_METHOD */, &dp, &vr, &ei, nullptr);
-                        free_excep(ei);
-                        if (hr < 0 || site->had_error) ret = E_INSTALL_FAILURE;
-                        else {
-                            int rv = 1;
-                            if (MsiScriptSession::var_to_i4(vr, rv)) {
-                                if (rv == 0 || rv == 1) ret = ERROR_SUCCESS;
-                                else if (rv == 2) ret = E_INSTALL_USEREXIT;
-                                else if (rv == 4) ret = E_INSTALL_SUSPEND;
-                                else ret = E_INSTALL_FAILURE;
+                HRESULT ghr = E_FAIL;
+                if (tt_probe_com_slots(as, { 10 })) { tt::AppCall app; ghr = as->GetScriptDispatch(nullptr, &disp); }
+                if (ghr >= 0 && disp) {
+                    if (tt_probe_com_slots(disp, { 5, 6 })) {
+                        WCHAR *nm = (WCHAR *)wc(entry);
+                        DISPID did = -1;
+                        HRESULT idhr;
+                        { tt::AppCall app; idhr = disp->GetIDsOfNames(MSI_GUID_NULL, &nm, 1, 0x0409, &did); }
+                        if (idhr >= 0) {
+                            DISPPARAMS dp = {};
+                            VARIANT vr = {};
+                            EXCEPINFO ei = {};
+                            { tt::AppCall app; hr = disp->Invoke(did, MSI_GUID_NULL, 0x0409, 1 /* DISPATCH_METHOD */, &dp, &vr, &ei, nullptr); }
+                            free_excep(ei);
+                            if (hr < 0 || site->had_error) ret = E_INSTALL_FAILURE;
+                            else {
+                                int rv = 1;
+                                if (MsiScriptSession::var_to_i4(vr, rv)) {
+                                    if (rv == 0 || rv == 1) ret = ERROR_SUCCESS;
+                                    else if (rv == 2) ret = E_INSTALL_USEREXIT;
+                                    else if (rv == 4) ret = E_INSTALL_SUSPEND;
+                                    else ret = E_INSTALL_FAILURE;
+                                }
+                                tt_VariantClear(&vr);
                             }
-                            tt_VariantClear(&vr);
-                        }
+                        } else ret = E_INSTALL_FAILURE;
                     } else ret = E_INSTALL_FAILURE;
-                    disp->Release();
+                    tt::com_release_safe(disp);
                 } else ret = E_INSTALL_FAILURE;
             }
         }
     }
-    as->Close();
+    if (tt_probe_com_slots(as, { 7 }, false)) { tt::AppCall app; as->Close(); }
     if (sess) { sess->p = nullptr; sess->hpkg = 0; }
-    asp->Release();
-    as->Release();
+    tt::com_release_safe(asp);
+    tt::com_release_safe(as);
     if (site) site->Release();
     if (sess) sess->Release();
     handle_close(hi);

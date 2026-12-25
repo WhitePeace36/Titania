@@ -862,23 +862,7 @@ void publish_product(Package *p)
                     if (!blob) continue;
                     std::string up = unix_path(base + iname);
                     if (up.empty()) continue;
-                    int fd;
-                    do { fd = open(up.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
-                    if (fd >= 0) {
-                        struct stat st;
-                        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); fd = -1; }
-                        else { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-                    }
-                    if (fd >= 0) {
-                        size_t done = 0;
-                        while (done < blob->data.size()) {
-                            ssize_t w = write(fd, blob->data.data() + done, blob->data.size() - done);
-                            if (w < 0 && errno == EINTR) continue;
-                            if (w <= 0) break;
-                            done += (size_t)w;
-                        }
-                        close(fd);
-                    }
+                    tt_write_file_atomic(up.c_str(), blob->data.data(), blob->data.size(), 0644, false);
                 }
             }
         }

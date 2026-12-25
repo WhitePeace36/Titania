@@ -24,7 +24,10 @@
 #include "util/reg_list.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 #include <pthread.h>
 #include <sys/stat.h>
 #include <deque>
@@ -1016,19 +1019,33 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
                 a->cbAlignment = sizeof(void *);
             } else if (avt == VT_USERDEFINED) {
                 static __thread int alias_depth = 0;
+                tt_undo_left();
                 if (alias_depth < 16) {
-                    alias_depth++;
+                    int saved_depth = 0;
+                    tt::UnwindUndo depth_undo(
+                        [&] { return (void *)(uintptr_t)(saved_depth = alias_depth); },
+                        [](void *p) { alias_depth = (int)(uintptr_t)p; });
+                    struct AliasDepthGuard {
+                        int &d; int saved; tt::UnwindUndo &u;
+                        AliasDepthGuard(int &x, int s, tt::UnwindUndo &uu) : d(x), saved(s), u(uu) { d++; }
+                        ~AliasDepthGuard() { u.back(); d = saved; }
+                    } dg(alias_depth, saved_depth, depth_undo);
                     ITypeInfo *ref = nullptr;
                     TYPEATTR *ra = nullptr;
                     if (GetRefTypeInfo(t->alias.hreftype, &ref) >= 0 && ref) {
-                        if (ref->GetTypeAttr(&ra) >= 0 && ra) {
-                            a->cbSizeInstance = ra->cbSizeInstance;
-                            a->cbAlignment = ra->cbAlignment;
-                            ref->ReleaseTypeAttr(ra);
+                        if (tt_probe_com_slots(ref, { 3, 19 })) {
+                            HRESULT ghr;
+                            { tt::AppCall app; ghr = ref->GetTypeAttr(&ra); }
+                            if (ghr >= 0 && ra) {
+                                if (tt_mem_readable(ra, sizeof(TYPEATTR))) {
+                                    a->cbSizeInstance = ra->cbSizeInstance;
+                                    a->cbAlignment = ra->cbAlignment;
+                                }
+                                { tt::AppCall app; ref->ReleaseTypeAttr(ra); }
+                            }
                         }
-                        ref->Release();
+                        tt::com_release_safe(ref);
                     }
-                    alias_depth--;
                 }
             }
         }
@@ -1161,7 +1178,12 @@ HRESULT WINAPI TypeInfoImpl::GetNames(MEMBERID id, BSTR *names, UINT max, UINT *
     BaseCall bc;
     if (bc.ok && kind == TKIND_INTERFACE && !t->impls.empty()) {   /* inherited */
         HREFTYPE h; ITypeInfo *b = nullptr;
-        if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0) { HRESULT hr = b->GetNames(id, names, max, got); b->Release(); return hr; }
+        if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0 && b) {
+            HRESULT hr = TYPE_E_ELEMENTNOTFOUND;
+            if (tt_probe_com_slots(b, { 7 })) { tt::AppCall app; hr = b->GetNames(id, names, max, got); }
+            tt::com_release_safe(b);
+            return hr;
+        }
     }
     return TYPE_E_ELEMENTNOTFOUND;
 }
@@ -1188,7 +1210,12 @@ HRESULT WINAPI TypeInfoImpl::GetIDsOfNames(WCHAR **names, UINT n, MEMBERID *ids)
     BaseCall bc;
     if (bc.ok && kind == TKIND_INTERFACE && !t->impls.empty()) {
         HREFTYPE h; ITypeInfo *b = nullptr;
-        if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0) { HRESULT hr = b->GetIDsOfNames(names, n, ids); b->Release(); return hr; }
+        if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0 && b) {
+            HRESULT hr = DISP_E_UNKNOWNNAME;
+            if (tt_probe_com_slots(b, { 10 })) { tt::AppCall app; hr = b->GetIDsOfNames(names, n, ids); }
+            tt::com_release_safe(b);
+            return hr;
+        }
     }
     return DISP_E_UNKNOWNNAME;
 }
@@ -1205,7 +1232,12 @@ HRESULT WINAPI TypeInfoImpl::GetDocumentation(MEMBERID id, BSTR *name, BSTR *doc
         BaseCall bc;
         if (bc.ok && kind == TKIND_INTERFACE && !t->impls.empty()) {
             HREFTYPE h; ITypeInfo *b = nullptr;
-            if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0) { HRESULT hr = b->GetDocumentation(id, name, doc, ctx, file); b->Release(); return hr; }
+            if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0 && b) {
+                HRESULT hr = TYPE_E_ELEMENTNOTFOUND;
+                if (tt_probe_com_slots(b, { 12 })) { tt::AppCall app; hr = b->GetDocumentation(id, name, doc, ctx, file); }
+                tt::com_release_safe(b);
+                return hr;
+            }
         }
         return TYPE_E_ELEMENTNOTFOUND;
     }
@@ -1433,10 +1465,16 @@ HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG h, WORD flags, ITypeInfo **
     BaseCall bc;
     if (bc.ok && ti->kind == TKIND_INTERFACE && !ti->t->impls.empty()) {   /* inherited */
         HREFTYPE href; ITypeInfo *b = nullptr; ITypeComp *c = nullptr;
-        if (ti->GetRefTypeOfImplType(0, &href) >= 0 && ti->GetRefTypeInfo(href, &b) >= 0) {
-            HRESULT hr = b->GetTypeComp(&c);
-            b->Release();
-            if (hr >= 0) { hr = c->Bind(name, h, flags, ti_out, kind, bp); c->Release(); return hr; }
+        if (ti->GetRefTypeOfImplType(0, &href) >= 0 && ti->GetRefTypeInfo(href, &b) >= 0 && b) {
+            HRESULT hr = E_FAIL;
+            if (tt_probe_com_slots(b, { 4 })) { tt::AppCall app; hr = b->GetTypeComp(&c); }
+            tt::com_release_safe(b);
+            if (hr >= 0 && c) {
+                if (tt_probe_com_slots(c, { 3 })) { tt::AppCall app; hr = c->Bind(name, h, flags, ti_out, kind, bp); }
+                else hr = E_FAIL;
+                tt::com_release_safe(c);
+                return hr;
+            }
         }
     }
     return S_OK;
@@ -1578,13 +1616,17 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
 {
     r.iface = false; r.iid = IID_IUnknown;
     if (depth > MAX_DEPTH) return TYPE_E_ELEMENTNOTFOUND;
-    if (td.vt == VT_PTR && td.lptdesc->vt == VT_USERDEFINED) {   /* IFoo *: the interface */
-        HRESULT hr = resolve(owner, *td.lptdesc, r, depth + 1);
-        if (hr < 0 || r.iface) return hr;
-        r.vt = VT_PTR; r.iface = false;
-        return S_OK;
+    if (td.vt == VT_PTR) {
+        if (!td.lptdesc || !tt_mem_readable(td.lptdesc, sizeof(TYPEDESC))) return DISP_E_BADVARTYPE;
+        if (td.lptdesc->vt == VT_USERDEFINED) {   /* IFoo *: the interface */
+            HRESULT hr = resolve(owner, *td.lptdesc, r, depth + 1);
+            if (hr < 0 || r.iface) return hr;
+            r.vt = VT_PTR; r.iface = false;
+            return S_OK;
+        }
     }
     if (td.vt == VT_SAFEARRAY) {   /* SAFEARRAY(T): VT_ARRAY | T, as a VARIANT carries it (review 110-2 F3) */
+        if (!td.lptdesc || !tt_mem_readable(td.lptdesc, sizeof(TYPEDESC))) return DISP_E_BADVARTYPE;
         RType e;
         HRESULT hr = resolve(owner, *td.lptdesc, e, depth + 1);
         if (hr < 0) return hr;
@@ -1597,11 +1639,20 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
         if (td.vt == VT_UNKNOWN || td.vt == VT_DISPATCH) { r.iface = true; if (td.vt == VT_DISPATCH) r.iid = IID_IDispatch_; }
         return S_OK;
     }
+    if (!owner || !tt_probe_com_slots(owner, { 14 })) return E_INVALIDARG;
     ITypeInfo *ref = nullptr;
-    HRESULT hr = owner->GetRefTypeInfo(td.hreftype, &ref);
-    if (hr < 0) return hr;
+    HRESULT hr;
+    { tt::AppCall app; hr = owner->GetRefTypeInfo(td.hreftype, &ref); }
+    if (hr < 0 || !ref) return hr < 0 ? hr : TYPE_E_ELEMENTNOTFOUND;
+    if (!tt_probe_com_slots(ref, { 3, 19 })) { tt::com_release_safe(ref); return E_INVALIDARG; }
     TYPEATTR *a = nullptr;
-    if ((hr = ref->GetTypeAttr(&a)) < 0) { ref->Release(); return hr; }
+    { tt::AppCall app; hr = ref->GetTypeAttr(&a); }
+    if (hr < 0 || !a) { tt::com_release_safe(ref); return hr < 0 ? hr : E_FAIL; }
+    if (!tt_mem_readable(a, sizeof(TYPEATTR))) {
+        { tt::AppCall app; ref->ReleaseTypeAttr(a); }
+        tt::com_release_safe(ref);
+        return E_POINTER;
+    }
     switch (a->typekind) {
     case TKIND_ALIAS: hr = resolve(ref, a->tdescAlias, r, depth + 1, rec); break;
     case TKIND_ENUM: r.vt = VT_I4; break;
@@ -1611,37 +1662,50 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
         r.vt = VT_UNKNOWN; r.iface = true;
         HREFTYPE def_hr = 0, first_hr = 0;
         bool has_def = false, has_first = false;
-        for (UINT i = 0; i < a->cImplTypes; i++) {
-            INT fl = 0;
-            if (ref->GetImplTypeFlags(i, &fl) < 0) continue;
-            if (fl & 2 /* IMPLTYPEFLAG_FSOURCE */) continue;
-            HREFTYPE ih = 0;
-            if (ref->GetRefTypeOfImplType(i, &ih) < 0) continue;
-            if (!has_first) { first_hr = ih; has_first = true; }
-            if (fl & 1 /* IMPLTYPEFLAG_FDEFAULT */) { def_hr = ih; has_def = true; break; }
+        if (a->cImplTypes && tt_probe_com_slots(ref, { 8, 9 }, false)) {
+            for (UINT i = 0; i < a->cImplTypes; i++) {
+                INT fl = 0;
+                HRESULT fhr;
+                { tt::AppCall app; fhr = ref->GetImplTypeFlags(i, &fl); }
+                if (fhr < 0) continue;
+                if (fl & 2 /* IMPLTYPEFLAG_FSOURCE */) continue;
+                HREFTYPE ih = 0;
+                { tt::AppCall app; fhr = ref->GetRefTypeOfImplType(i, &ih); }
+                if (fhr < 0) continue;
+                if (!has_first) { first_hr = ih; has_first = true; }
+                if (fl & 1 /* IMPLTYPEFLAG_FDEFAULT */) { def_hr = ih; has_def = true; break; }
+            }
         }
-        if (has_def || has_first) {
+        if ((has_def || has_first) && tt_probe_com_slots(ref, { 14 }, false)) {
             ITypeInfo *iti = nullptr;
-            if (ref->GetRefTypeInfo(has_def ? def_hr : first_hr, &iti) >= 0 && iti) {
-                TYPEATTR *ia = nullptr;
-                if (iti->GetTypeAttr(&ia) >= 0 && ia) {
-                    r.iid = ia->guid;
-                    r.vt = (ia->typekind == TKIND_DISPATCH || (ia->wTypeFlags & TYPEFLAG_FDISPATCHABLE)) ? VT_DISPATCH : VT_UNKNOWN;
-                    iti->ReleaseTypeAttr(ia);
+            HRESULT ihr;
+            { tt::AppCall app; ihr = ref->GetRefTypeInfo(has_def ? def_hr : first_hr, &iti); }
+            if (ihr >= 0 && iti) {
+                if (tt_probe_com_slots(iti, { 3, 19 })) {
+                    TYPEATTR *ia = nullptr;
+                    HRESULT ahr;
+                    { tt::AppCall app; ahr = iti->GetTypeAttr(&ia); }
+                    if (ahr >= 0 && ia) {
+                        if (tt_mem_readable(ia, sizeof(TYPEATTR))) {
+                            r.iid = ia->guid;
+                            r.vt = (ia->typekind == TKIND_DISPATCH || (ia->wTypeFlags & TYPEFLAG_FDISPATCHABLE)) ? VT_DISPATCH : VT_UNKNOWN;
+                        }
+                        { tt::AppCall app; iti->ReleaseTypeAttr(ia); }
+                    }
                 }
-                iti->Release();
+                tt::com_release_safe(iti);
             }
         }
         break;
     }
     case TKIND_RECORD: case TKIND_UNION:
         r.vt = VT_RECORD;
-        if (rec && a->typekind == TKIND_RECORD && !*rec) { ref->AddRef(); *rec = ref; }   /* the record's type, for IRecordInfo */
+        if (rec && a->typekind == TKIND_RECORD && !*rec && tt::com_addref_safe(ref)) *rec = ref;   /* the record's type, for IRecordInfo */
         break;
     default: hr = DISP_E_BADVARTYPE; break;
     }
-    ref->ReleaseTypeAttr(a);
-    ref->Release();
+    { tt::AppCall app; ref->ReleaseTypeAttr(a); }
+    tt::com_release_safe(ref);
     return hr;
 }
 struct Slot {
@@ -1680,7 +1744,7 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv,
     if (td.vt == VT_PTR) {
         ITypeInfo *rti = nullptr;
         hr = resolve(owner, *td.lptdesc, r, 0, &rti);
-        tt::ComPtr<ITypeInfo> rti_ref(rti);
+        struct SafeTiRel { ITypeInfo *&p; ~SafeTiRel() { tt::com_release_safe(p); } } rti_ref{rti};
         if (hr < 0) return hr;
         if (!(r.iface && td.lptdesc->vt == VT_USERDEFINED)) {   /* (IFoo * is the interface itself, below) */
             VARTYPE want = r.vt;
@@ -1714,11 +1778,10 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv,
                 if (is_in) {
                     tt::IUnknown *orig = *caller_pp;
                     if (orig) {
-                        void *orig_vt = nullptr;
-                        if (!tt_mem_readable(orig, sizeof(void *))) return DISP_E_TYPEMISMATCH;
-                        memcpy(&orig_vt, orig, sizeof orig_vt);
-                        if (!orig_vt || !tt_mem_readable(orig_vt, 3 * sizeof(void *))) return DISP_E_TYPEMISMATCH;
-                        if (orig->QueryInterface(r.iid, (void **)&s.iface_cell) < 0) return DISP_E_TYPEMISMATCH;
+                        if (!tt_probe_com_slots(orig, { 0 })) return DISP_E_TYPEMISMATCH;
+                        HRESULT qhr;
+                        { tt::AppCall app; qhr = orig->QueryInterface(r.iid, (void **)&s.iface_cell); }
+                        if (qhr < 0) return DISP_E_TYPEMISMATCH;
                         s.iface_in = s.iface_cell;
                     }
                 }
@@ -1746,7 +1809,10 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv,
         if (!unk_of(sv, &u)) return DISP_E_TYPEMISMATCH;
         vt = VT_UNKNOWN;
         if (u && !(r.iid == IID_IUnknown)) {
-            if (u->QueryInterface(r.iid, (void **)&s.qi) < 0) return DISP_E_TYPEMISMATCH;
+            if (!tt_probe_com_slots(u, { 0 })) return DISP_E_TYPEMISMATCH;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = u->QueryInterface(r.iid, (void **)&s.qi); }
+            if (qhr < 0) return DISP_E_TYPEMISMATCH;
             u = s.qi;
         }
         s.v.punkVal = u;
@@ -1801,11 +1867,14 @@ void fill_excepinfo(EXCEPINFO *ei, HRESULT code)
     tt::IUnknown *u = nullptr;
     if (fn<gei_t>("oleaut32", "GetErrorInfo")(0, &u) != S_OK || !u) return;
     IErrorInfo *e = (IErrorInfo *)u;   /* GetErrorInfo hands out an IErrorInfo */
-    e->GetSource(&ei->bstrSource);
-    e->GetDescription(&ei->bstrDescription);
-    e->GetHelpFile(&ei->bstrHelpFile);
-    e->GetHelpContext(&ei->dwHelpContext);
-    e->Release();
+    if (tt_probe_com_slots(e, { 4, 5, 6, 7 })) {
+        tt::AppCall app;
+        e->GetSource(&ei->bstrSource);
+        e->GetDescription(&ei->bstrDescription);
+        e->GetHelpFile(&ei->bstrHelpFile);
+        e->GetHelpContext(&ei->dwHelpContext);
+    }
+    tt::com_release_safe(e);
 }
 } // namespace
 
@@ -1839,9 +1908,11 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         BaseCall bc;
         if (bc.ok && !seen && ti->kind == TKIND_INTERFACE && !ti->t->impls.empty()) {   /* inherited */
             HREFTYPE h; ITypeInfo *b = nullptr;
-            if (ti->GetRefTypeOfImplType(0, &h) >= 0 && ti->GetRefTypeInfo(h, &b) >= 0) {
-                HRESULT hr = b->Invoke(inst, id, wflags, dp, res, ei, argerr);
-                b->Release();
+            if (ti->GetRefTypeOfImplType(0, &h) >= 0 && ti->GetRefTypeInfo(h, &b) >= 0 && b) {
+                HRESULT hr;
+                if (!tt_probe_com_slots(b, { 11 })) hr = DISP_E_MEMBERNOTFOUND;
+                else { tt::AppCall app; hr = b->Invoke(inst, id, wflags, dp, res, ei, argerr); }
+                tt::com_release_safe(b);
                 return hr;
             }
         }
@@ -1986,7 +2057,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
                 hr = rti ? tt_GetRecordInfoFromTypeInfo(rti, &rv_rec) : DISP_E_BADVARTYPE;   /* (a union has none) */
                 if (hr >= 0 && !(rv.rec.pvRecord = rv_rec->RecordCreate())) hr = E_OUTOFMEMORY;
             }
-            if (rti) rti->Release();
+            tt::com_release_safe(rti);
             if (hr < 0) break;
             has_rv = true;
             vts[a] = VT_BYREF | VT_I4;
@@ -2035,23 +2106,32 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             for (Slot &s : sl) {
                 if (!s.iface_wb) continue;
                 if (s.iface_in_flag && s.iface_cell == s.iface_in) {
-                    if (s.iface_in) s.iface_in->Release();
+                    tt::com_release_safe(s.iface_in);
                 } else {
                     if (s.iface_out_flag) {
-                        if (s.iface_in_flag && *s.iface_wb) (*s.iface_wb)->Release();
-                        *s.iface_wb = nullptr;
+                        if (s.iface_in_flag) {
+                            tt::IUnknown *old_u = nullptr;
+                            if (tt_peek_copy(&old_u, s.iface_wb, sizeof(old_u)) && old_u)
+                                tt::com_release_safe(old_u);
+                        }
+                        tt_poke(s.iface_wb, (tt::IUnknown *)nullptr);
                         if (s.iface_cell) {
                             const GUID &back_iid = s.iface_want_disp ? IID_IDispatch_ : IID_IUnknown;
                             tt::IUnknown *wb = nullptr;
-                            if (s.iface_cell->QueryInterface(back_iid, (void **)&wb) >= 0 && wb) {
-                                *s.iface_wb = wb;
-                                s.iface_cell->Release();
+                            HRESULT qhr = E_FAIL;
+                            if (tt_probe_com_slots(s.iface_cell, { 0 })) {
+                                tt::AppCall app;
+                                qhr = s.iface_cell->QueryInterface(back_iid, (void **)&wb);
+                            }
+                            if (qhr >= 0 && wb) {
+                                tt_poke(s.iface_wb, wb);
+                                tt::com_release_safe(s.iface_cell);
                             } else {
-                                *s.iface_wb = s.iface_cell;
+                                tt_poke(s.iface_wb, s.iface_cell);
                             }
                         }
                     } else if (s.iface_cell) {
-                        s.iface_cell->Release();
+                        tt::com_release_safe(s.iface_cell);
                     }
                 }
                 s.iface_in = nullptr;
@@ -2082,8 +2162,8 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
     }
     for (Slot &s : sl) {
         tt_VariantClear(&s.tmp);
-        if (s.qi) s.qi->Release();
-        if (s.iface_in) s.iface_in->Release();
+        tt::com_release_safe(s.qi);
+        tt::com_release_safe(s.iface_in);
     }
     if (vararg_sa) fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy")(vararg_sa);
     return hr;
@@ -2610,13 +2690,13 @@ static WINAPI void tt_ClearCustData(CUSTDATA *c)
 }
 static WINAPI HRESULT tt_DispGetIDsOfNames(ITypeInfo *ti, WCHAR **names, UINT n, DISPID *ids)
 {
-    if (!ti || !tt_probe_com_iface(ti, 11, true)) return E_INVALIDARG;
+    if (!ti || !tt_probe_com_slots(ti, { 10 })) return E_INVALIDARG;
     tt::AppCall app;
     return ti->GetIDsOfNames(names, n, ids);
 }
 static WINAPI HRESULT tt_DispInvoke(void *self, ITypeInfo *ti, DISPID id, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
-    if (!ti || !tt_probe_com_iface(ti, 12, true)) return E_INVALIDARG;
+    if (!ti || !tt_probe_com_slots(ti, { 11 })) return E_INVALIDARG;
     tt::AppCall app;
     return ti->Invoke(self, id, flags, dp, res, ei, argerr);
 }
@@ -2682,7 +2762,7 @@ public:
 /* *out: the object's own (inner) IUnknown; its IDispatch calls ptinfo->Invoke on pvThis */
 static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITypeInfo *ti, tt::IUnknown **out)
 {
-    if (!self || !ti || !out || !tt_probe_com_iface(ti, 12, true) || (outer && !tt_probe_com_iface(outer, 3, true)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;   /* *out is left alone */
+    if (!self || !ti || !out || !tt_probe_com_slots(ti, { 10, 11 }) || (outer && !tt_probe_com_iface(outer, 3, true)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;   /* *out is left alone */
     StdDispatch *d = new (std::nothrow) StdDispatch(outer, self, ti);
     if (!d) { *out = nullptr; return E_OUTOFMEMORY; }
     /* Win11 always returns the separate inner IUnknown (distinct from IDispatch), even when outer == NULL. */
