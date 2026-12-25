@@ -3502,11 +3502,15 @@ public:
         memcpy(&fn_ar, (const uint8_t *)vt + sizeof(void *), sizeof(fn_ar));
         memcpy(&fn_rel, (const uint8_t *)vt + 2 * sizeof(void *), sizeof(fn_rel));
         if (!tt_code_callable(fn_ar) || !tt_code_callable(fn_rel)) return E_INVALIDARG_;
-        auto *raw = new (std::nothrow) InstallCbRef(cb);
-        if (!raw) return E_OUTOFMEMORY_;
         {
             tt::AppCall app;
             ((ULONG (WINAPI *)(void *))fn_ar)(cb);
+        }
+        auto *raw = new (std::nothrow) InstallCbRef(cb);
+        if (!raw) {
+            tt::AppCall app;
+            ((ULONG (WINAPI *)(void *))fn_rel)(cb);
+            return E_OUTOFMEMORY_;
         }
         std::shared_ptr<InstallCbRef> nref(raw);
         std::shared_ptr<InstallCbRef> old;

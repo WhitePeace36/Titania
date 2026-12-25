@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
+#include "util/wipe.h"
 #include "util/sid.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
@@ -580,11 +581,20 @@ static WINAPI void tt_ADsSetLastError(DWORD err, const WCHAR *text, const WCHAR 
     LastError *le = last_error_get(true);
     if (!le) return;
     le->err = err;
-    std::u16string t, pr;
-    if (text && tt_read_guest_wstr(text, t, 256)) copy_trunc(le->text, 256, (const WCHAR *)t.c_str());
-    else le->text[0] = 0;
-    if (provider && tt_read_guest_wstr(provider, pr, 64)) copy_trunc(le->provider, 64, (const WCHAR *)pr.c_str());
-    else le->provider[0] = 0;
+    size_t n = 0;
+    if (text && tt_safe_wcsnlen(text, 255, &n)) {
+        if (n) memcpy(le->text, text, n * sizeof(WCHAR));
+        le->text[n] = 0;
+    } else {
+        le->text[0] = 0;
+    }
+    n = 0;
+    if (provider && tt_safe_wcsnlen(provider, 63, &n)) {
+        if (n) memcpy(le->provider, provider, n * sizeof(WCHAR));
+        le->provider[n] = 0;
+    } else {
+        le->provider[0] = 0;
+    }
 }
 static WINAPI HRESULT tt_ADsGetLastError(DWORD *err, WCHAR *text, DWORD text_len, WCHAR *provider, DWORD provider_len)
 {
@@ -1095,6 +1105,11 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
         if (bu) open_refs.hold(bu, [](void *p) { tt_SysFreeString((BSTR_)p); });
         BSTR_ bw = password ? tt_SysAllocStringLen((const WCHAR *)wpass.c_str(), (UINT)wpass.size()) : nullptr;
         if (bw) open_refs.hold(bw, [](void *p) { tt_SysFreeString((BSTR_)p); });
+        tt_wipe(wpass);
+        std::u16string().swap(wpath);
+        std::u16string().swap(wuser);
+        std::u16string().swap(wpass);
+        if (!bp || (user && !bu) || (password && !bw)) return E_OUTOFMEMORY;
         /* IADsOpenDSObject::OpenDSObject (slot 7, after IDispatch) */
         tt::AppCall app;
         hr = ((HRESULT (WINAPI *)(void *, BSTR_, BSTR_, BSTR_, LONG, void **))fn7)(opener, bp, bu, bw, (LONG)flags, &disp);

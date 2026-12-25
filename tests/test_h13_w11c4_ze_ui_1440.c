@@ -213,6 +213,12 @@ static ULONG WINAPI mock_ins_release(void *self)
     InterlockedIncrement(&((MockInsCb *)self)->rel_calls);
     return (ULONG)InterlockedDecrement(&((MockInsCb *)self)->ref);
 }
+static ULONG WINAPI mock_ins_addref_throw(void *self)
+{
+    (void)self;
+    RaiseException(H13_CUSTOM_SEH, 0, 0, NULL);
+    return 1;
+}
 static HRESULT WINAPI mock_ins_noop3(void *self, DWORD a, DWORD b) { (void)self; (void)a; (void)b; return S_OK; }
 static HRESULT WINAPI mock_ins_throw_start(void *self, DWORD a, DWORD b)
 {
@@ -313,6 +319,19 @@ static void test_olethk_and_inseng(void)
                 hr = pReg(eng, &nx_cb);
                 CHECK(hr == E_INVALIDARG && nx_cb.rel_calls == 0,
                       "H13Z-24: RegisterInstallEngineCallback rejects non-exec AddRef (hr=0x%lx)", (unsigned long)hr);
+
+                /* R1 #3: RegisterInstallEngineCallback AddRef SEH unwind does not corrupt or leak */
+                void *throw_ar_vt[9] = { (void *)mock_ins_qi, (void *)mock_ins_addref_throw, (void *)mock_ins_release, NULL, NULL, NULL, NULL, NULL, NULL };
+                MockInsCb throw_ar_cb = { throw_ar_vt, 1, 0 };
+                PVOID veh_ar = AddVectoredExceptionHandler(1, veh_catch);
+                g_seh_code = 0;
+                if (setjmp(g_seh_jb) == 0) {
+                    pReg(eng, &throw_ar_cb);
+                }
+                RemoveVectoredExceptionHandler(veh_ar);
+                CHECK(g_seh_code == H13_CUSTOM_SEH && throw_ar_cb.rel_calls == 0,
+                      "R1 #3: RegisterInstallEngineCallback AddRef SEH unwind clean (code=0x%lx rel=%ld)",
+                      (unsigned long)g_seh_code, (long)throw_ar_cb.rel_calls);
 
                 /* H13Z-24: SEH unwind from OnStartInstall must restore status_=READY(1) and not leak callback ref */
                 void *throw_vt[9] = {
@@ -536,12 +555,39 @@ typedef struct {
 } T_COLORMATCHSETUPW;
 
 static HANDLE g_captured_cpsui_h = NULL;
+static HANDLE g_captured_child_h = NULL;
 static LONG_PTR (WINAPI *g_captured_cpsui_fn)(HANDLE, UINT, LPARAM, LPARAM) = NULL;
+
+static LONG WINAPI cpsui_child_destroy_throw_cb(T_PROPSHEETUI_INFO *info, LPARAM lp)
+{
+    (void)lp;
+    if (info->Reason == 0 /* PROPSHEETUI_REASON_INIT */) {
+        g_captured_child_h = info->hComPropSheet;
+        g_captured_cpsui_fn = info->pfnComPropSheet;
+        return 1;
+    }
+    if (info->Reason == 2 /* PROPSHEETUI_REASON_DESTROY */) {
+        RaiseException(H13_CUSTOM_SEH, 0, 0, NULL);
+    }
+    return 1;
+}
+
+static LONG WINAPI cpsui_root_add_child_then_fail_cb(T_PROPSHEETUI_INFO *info, LPARAM lp)
+{
+    (void)lp;
+    if (info->Reason == 5 /* PROPSHEETUI_REASON_BEFORE_INIT */) return 1;
+    if (info->Reason == 0 /* PROPSHEETUI_REASON_INIT */ && info->hComPropSheet && info->pfnComPropSheet) {
+        /* CPSFUNC_ADD_PFNPROPSHEETUIW = 5 */
+        info->pfnComPropSheet(info->hComPropSheet, 5, (LPARAM)(void *)cpsui_child_destroy_throw_cb, 0);
+        return -1; /* trigger destroy_all -> child PROPSHEETUI_REASON_DESTROY */
+    }
+    return 1;
+}
 
 static LONG WINAPI cpsui_throwing_cb(T_PROPSHEETUI_INFO *info, LPARAM lp)
 {
     (void)lp;
-    if (info->Reason == 4 /* PROPSHEETUI_REASON_BEFORE_INIT */) {
+    if (info->Reason == 5 /* PROPSHEETUI_REASON_BEFORE_INIT */) {
         return 1;
     }
     if (info->Reason == 0 /* PROPSHEETUI_REASON_INIT */ && info->hComPropSheet && info->pfnComPropSheet) {
@@ -627,6 +673,22 @@ static void test_ui_satellites_and_svcs(void)
                 /* CPSFUNC_GET_PAGECOUNT (8) on unwound root handle must return 0 because magic was killed */
                 LONG_PTR cnt = g_captured_cpsui_fn(g_captured_cpsui_h, 8, 0, 0);
                 CHECK(cnt == 0, "H13Z-26: stale hComPropSheet rejected after SEH unwind (cnt=%ld)", (long)cnt);
+            }
+
+            /* R1 #1: SEH unwind from child PROPSHEETUI_REASON_DESTROY must destroy cur_destroy & kill child magic */
+            g_captured_child_h = NULL;
+            g_captured_cpsui_fn = NULL;
+            veh = AddVectoredExceptionHandler(1, veh_catch);
+            g_seh_code = 0;
+            if (setjmp(g_seh_jb) == 0) {
+                pCPS(NULL, (void *)cpsui_root_add_child_then_fail_cb, 0, &res);
+            }
+            RemoveVectoredExceptionHandler(veh);
+            CHECK(g_seh_code == H13_CUSTOM_SEH && g_captured_child_h && g_captured_cpsui_fn,
+                  "R1 #1: child DESTROY SEH unwind delivered (code=0x%lx)", (unsigned long)g_seh_code);
+            if (g_captured_child_h && g_captured_cpsui_fn) {
+                LONG_PTR cnt = g_captured_cpsui_fn(g_captured_child_h, 8, 0, 0);
+                CHECK(cnt == 0, "R1 #1: stale child hComPropSheet rejected after DESTROY SEH unwind (cnt=%ld)", (long)cnt);
             }
         }
     }
@@ -945,6 +1007,7 @@ static void test_activeds(void)
 
     typedef WCHAR *(WINAPI *alloc_str_fn)(const WCHAR *);
     typedef BOOL (WINAPI *realloc_str_fn)(WCHAR **, const WCHAR *);
+    typedef void (WINAPI *set_err_fn)(DWORD, const WCHAR *, const WCHAR *);
     typedef HRESULT (WINAPI *get_err_fn)(DWORD *, WCHAR *, DWORD, WCHAR *, DWORD);
     typedef HRESULT (WINAPI *build_en_fn)(void *, void **);
     typedef HRESULT (WINAPI *free_en_fn)(void *);
@@ -954,6 +1017,7 @@ static void test_activeds(void)
 
     alloc_str_fn pAllocStr = (alloc_str_fn)(void *)GetProcAddress(hm, "AllocADsStr");
     realloc_str_fn pReallocStr = (realloc_str_fn)(void *)GetProcAddress(hm, "ReallocADsStr");
+    set_err_fn pSetErr = (set_err_fn)(void *)GetProcAddress(hm, "ADsSetLastError");
     get_err_fn pGetErr = (get_err_fn)(void *)GetProcAddress(hm, "ADsGetLastError");
     build_en_fn pBuildEn = (build_en_fn)(void *)GetProcAddress(hm, "ADsBuildEnumerator");
     free_en_fn pFreeEn = (free_en_fn)(void *)GetProcAddress(hm, "ADsFreeEnumerator");
@@ -969,6 +1033,22 @@ static void test_activeds(void)
     DWORD err = 0;
     CHECK(FAILED(pGetErr((DWORD *)(uintptr_t)0x1000, NULL, 0, NULL, 0)), "H13Z-29: ADsGetLastError rejects bad err ptr");
     CHECK(FAILED(pGetErr(&err, (WCHAR *)(uintptr_t)0x1000, 16, NULL, 0)), "H13Z-29: ADsGetLastError rejects bad text ptr");
+
+    /* R1 #2: ADsSetLastError truncates >=256 WCHAR text to 255 and >=64 WCHAR provider to 63 */
+    if (pSetErr) {
+        WCHAR long_txt[301], long_prov[81], out_txt[300], out_prov[100];
+        for (int i = 0; i < 300; i++) long_txt[i] = L'A';
+        long_txt[300] = 0;
+        for (int i = 0; i < 80; i++) long_prov[i] = L'P';
+        long_prov[80] = 0;
+        pSetErr(0x1234, long_txt, long_prov);
+        err = 0; out_txt[0] = 0; out_prov[0] = 0;
+        HRESULT hr = pGetErr(&err, out_txt, 300, out_prov, 100);
+        CHECK(hr == S_OK && err == 0x1234 && wcslen(out_txt) == 255 && wcslen(out_prov) == 63 &&
+              out_txt[0] == L'A' && out_txt[254] == L'A' && out_prov[0] == L'P' && out_prov[62] == L'P',
+              "R1 #2: ADsSetLastError truncates 300/80 WCHARs to 255/63 (hr=0x%lx tlen=%u plen=%u)",
+              (unsigned long)hr, (unsigned)wcslen(out_txt), (unsigned)wcslen(out_prov));
+    }
 
     void *out = NULL;
     CHECK(FAILED(pBuildEn((void *)(uintptr_t)0x1000, &out)), "H13Z-29: ADsBuildEnumerator rejects bad container");

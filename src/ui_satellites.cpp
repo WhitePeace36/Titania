@@ -562,7 +562,9 @@ void cpsui_destroy_pages_from(cpsui_ctx *ctx, size_t start_idx)
     UI("comctl32", DestroyPropertySheetPage, BOOL (WINAPI *)(HANDLE));
     if (DestroyPropertySheetPage_) {
         for (size_t i = start_idx; i < ctx->hpages.size(); i++) {
-            if (ctx->hpages[i]) DestroyPropertySheetPage_(ctx->hpages[i]);
+            HANDLE hp = ctx->hpages[i];
+            ctx->hpages[i] = nullptr;
+            if (hp) DestroyPropertySheetPage_(hp);
         }
     }
     ctx->hpages.resize(start_idx);
@@ -632,10 +634,11 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
         struct AddGuard {
             cpsui_ctx *ctx;
             cpsui_node *child;
+            std::unique_ptr<cpsui_node> cur_destroy;
             size_t pages_before, ids_before, children_before;
             bool depth_inc;
         };
-        auto *ag = new (std::nothrow) AddGuard{ ctx, nullptr, ctx->hpages.size(), ctx->page_ids.size(), ctx->children.size(), false };
+        auto *ag = new (std::nothrow) AddGuard{ ctx, nullptr, nullptr, ctx->hpages.size(), ctx->page_ids.size(), ctx->children.size(), false };
         if (!ag) return 0;
         auto *child = new (std::nothrow) cpsui_node();
         if (!child) { delete ag; return 0; }
@@ -666,13 +669,14 @@ WINAPI LONG_PTR cpsui_com_proc(HANDLE hComPropSheet, UINT func, LPARAM lp1, LPAR
         ag->depth_inc = false;
         if (r <= 0) {
             while (ctx->children.size() > ag->children_before) {
-                auto sub = std::move(ctx->children.back());
+                ag->cur_destroy = std::move(ctx->children.back());
                 ctx->children.pop_back();
-                if (sub && sub->cb) {
-                    sub->info.Reason = PROPSHEETUI_REASON_DESTROY_;
+                if (ag->cur_destroy && ag->cur_destroy->cb) {
+                    ag->cur_destroy->info.Reason = PROPSHEETUI_REASON_DESTROY_;
                     tt::AppCall app;
-                    sub->cb(&sub->info, FALSE);
+                    ag->cur_destroy->cb(&ag->cur_destroy->info, FALSE);
                 }
+                ag->cur_destroy.reset();
             }
             child->info.Reason = PROPSHEETUI_REASON_DESTROY_;
             { tt::AppCall app; child->cb(&child->info, FALSE); }
@@ -751,6 +755,7 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
     struct CpsuiRunState {
         cpsui_ctx ctx;
         cpsui_node root;
+        std::unique_ptr<cpsui_node> cur_destroy;
         bool sheet_invoked = false;
     };
     auto *rs = new (std::nothrow) CpsuiRunState();
@@ -777,13 +782,14 @@ LONG common_propsheet_ui_impl(HWND hwnd, void *cb_ptr, LPARAM lparam, DWORD *pRe
 
     auto destroy_all = [&](BOOL ok_flag) {
         while (!ctx.children.empty()) {
-            auto ch = std::move(ctx.children.back());
+            rs->cur_destroy = std::move(ctx.children.back());
             ctx.children.pop_back();
-            if (ch && ch->cb) {
-                ch->info.Reason = PROPSHEETUI_REASON_DESTROY_;
+            if (rs->cur_destroy && rs->cur_destroy->cb) {
+                rs->cur_destroy->info.Reason = PROPSHEETUI_REASON_DESTROY_;
                 tt::AppCall app;
-                ch->cb(&ch->info, ok_flag);
+                rs->cur_destroy->cb(&rs->cur_destroy->info, ok_flag);
             }
+            rs->cur_destroy.reset();
         }
         root.info.Reason = PROPSHEETUI_REASON_DESTROY_;
         { tt::AppCall app; root.cb(&root.info, ok_flag); }

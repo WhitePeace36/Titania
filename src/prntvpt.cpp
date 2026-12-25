@@ -45,19 +45,19 @@ constexpr HRESULT HR_E_PRINTTICKET_FORMAT = (HRESULT)0x80040003;
 constexpr HRESULT HR_E_DELTA_PRINTTICKET_FORMAT = (HRESULT)0x80040005;
 constexpr HRESULT HR_E_INVALID_PRINTER = (HRESULT)0x80070709; /* HRESULT_FROM_WIN32(ERROR_INVALID_PRINTER_NAME) */
 
-bool probe_istream_slot(IStream_pt *s, size_t slot)
+void *probe_istream_slot(IStream_pt *s, size_t slot)
 {
-    if (!s || !tt_mem_readable(s, sizeof(void *))) return false;
+    if (!s || !tt_mem_readable(s, sizeof(void *))) return nullptr;
     void *vtbl = nullptr;
     memcpy(&vtbl, s, sizeof(vtbl));
-    if (!vtbl || !tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return false;
+    if (!vtbl || !tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return nullptr;
     void *fn = nullptr;
     memcpy(&fn, (const uint8_t *)vtbl + slot * sizeof(void *), sizeof(fn));
-    return tt_code_callable(fn);
+    return tt_code_callable(fn) ? fn : nullptr;
 }
 
-bool probe_istream_readable(IStream_pt *s) { return probe_istream_slot(s, 3); }
-bool probe_istream_writable(IStream_pt *s) { return probe_istream_slot(s, 4); }
+bool probe_istream_readable(IStream_pt *s) { return probe_istream_slot(s, 3) != nullptr; }
+bool probe_istream_writable(IStream_pt *s) { return probe_istream_slot(s, 4) != nullptr; }
 
 enum : DWORD {
     DM_ORIENTATION_ = 0x1, DM_PAPERSIZE_ = 0x2, DM_PAPERLENGTH_ = 0x4, DM_PAPERWIDTH_ = 0x8,
@@ -115,10 +115,12 @@ void normalize_xml_bytes(const uint8_t *raw, size_t n, std::string &out)
 
 bool read_stream_all(IStream_pt *stm, std::string &out)
 {
-    if (!probe_istream_readable(stm)) return false;
+    void *fn = probe_istream_slot(stm, 3);
+    if (!fn) return false;
     auto *raw = new (std::nothrow) std::vector<uint8_t>();
     if (!raw) return false;
     tt::UnwindUndo undo(raw, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+    auto read_fn = (HRESULT (WINAPI *)(IStream_pt *, void *, ULONG, ULONG *))fn;
     uint8_t buf[4096];
     bool ok = true;
     for (;;) {
@@ -126,7 +128,7 @@ bool read_stream_all(IStream_pt *stm, std::string &out)
         HRESULT hr;
         {
             tt::AppCall app;
-            hr = stm->Read(buf, sizeof buf, &got);
+            hr = read_fn(stm, buf, sizeof buf, &got);
         }
         if (hr < 0) { ok = false; break; }
         if (got == 0) break;
@@ -142,7 +144,9 @@ bool read_stream_all(IStream_pt *stm, std::string &out)
 
 bool write_stream_all(IStream_pt *stm, const std::string &data)
 {
-    if (!probe_istream_writable(stm)) return false;
+    void *fn = probe_istream_slot(stm, 4);
+    if (!fn) return false;
+    auto write_fn = (HRESULT (WINAPI *)(IStream_pt *, const void *, ULONG, ULONG *))fn;
     size_t off = 0;
     while (off < data.size()) {
         size_t rem = data.size() - off;
@@ -150,7 +154,7 @@ bool write_stream_all(IStream_pt *stm, const std::string &data)
         HRESULT hr;
         {
             tt::AppCall app;
-            hr = stm->Write(data.data() + off, (ULONG)rem, &written);
+            hr = write_fn(stm, data.data() + off, (ULONG)rem, &written);
         }
         if (hr < 0 || written == 0 || written > rem) return false;
         off += written;
