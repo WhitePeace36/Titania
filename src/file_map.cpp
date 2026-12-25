@@ -232,7 +232,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
     bool already_loaded = loaded_base != 0;
     if (want) {
         if ((uintptr_t)want & 0xFFFF) { *err = 1132 /* ERROR_MAPPED_ALIGNMENT */; return NULL; }
-        base = (uint8_t *)tt_vm_map(want, view_sz, PROT_READ | PROT_WRITE, 0);
+        base = (uint8_t *)tt_vm_map(want, view_sz, PROT_NONE, 0);
         if (!base) { *err = 487; return NULL; }
     } else {
         /* If this PE image is already loaded in the current process (e.g. ntdll.dll/kernel32.dll whose on-disk
@@ -253,20 +253,20 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
             }
         }
         if (!off && !already_loaded && !(pref_base & 0xFFFF) && pref_base >= 0x10000 && pref_base <= cap && view_sz - 1 <= cap - pref_base)
-            base = (uint8_t *)tt_vm_map((void *)(uintptr_t)pref_base, view_sz, PROT_READ | PROT_WRITE, 0);
+            base = (uint8_t *)tt_vm_map((void *)(uintptr_t)pref_base, view_sz, PROT_NONE, 0);
         if (!base && hi_limit && hi_limit < tt_max_app_address()) {
             for (int tries = 0; tries < 8 && !base; tries++) {
                 uintptr_t at = tt_vm_find(view_sz, 0, cap, 0x10000, false);
                 if (at == (uintptr_t)-1) break;
                 if (!at) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
-                base = (uint8_t *)tt_vm_map((void *)at, view_sz, PROT_READ | PROT_WRITE, 0);
+                base = (uint8_t *)tt_vm_map((void *)at, view_sz, PROT_NONE, 0);
                 if (!base && errno != EEXIST) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
             }
         }
         if (!base) {
-            base = (uint8_t *)tt_vm_map(NULL, view_sz, PROT_READ | PROT_WRITE, 0);
+            base = (uint8_t *)tt_vm_map(NULL, view_sz, PROT_NONE, 0);
             if (base && already_loaded && (uint64_t)(uintptr_t)base == l.image_base) {
-                uint8_t *alt = (uint8_t *)tt_vm_map(NULL, view_sz, PROT_READ | PROT_WRITE, 0);
+                uint8_t *alt = (uint8_t *)tt_vm_map(NULL, view_sz, PROT_NONE, 0);
                 if (alt && (!hi_limit || (uintptr_t)alt + view_sz - 1 <= cap)) {
                     tt_vm_unmap(base, view_sz);
                     base = alt;
@@ -342,28 +342,35 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         }
         return true;
     };
-    if (!off && view_sz == img_size) {
-        if (!fill_image(base)) { rollback_sec_base(); tt_vm_unmap(base, view_sz); return NULL; }
-    } else {
-        /* Non-zero offset or partial image view: materialize full image transiently and copy requested slice. */
-        uint8_t *tmp = (uint8_t *)mmap(NULL, img_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (tmp == MAP_FAILED) { rollback_sec_base(); tt_vm_unmap(base, view_sz); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
-        bool ok = fill_image(tmp);
-        if (ok) memcpy(base, tmp + off, view_sz);
-        munmap(tmp, img_size);
-        if (!ok) { rollback_sec_base(); tt_vm_unmap(base, view_sz); return NULL; }
-    }
+    /* Stage in a private anonymous mapping and publish onto base via zero-copy mremap: base stays
+     * PROT_NONE until regions[] is registered, so concurrent VirtualProtect/UnmapViewOfFile on base
+     * cannot fault fill_image() (e.g. on TEB-less tt-hbroker) or pollute hnoacc[]. */
+    uint8_t *tmp = (uint8_t *)mmap(NULL, img_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tmp == MAP_FAILED) { rollback_sec_base(); tt_vm_unmap(base, view_sz); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    bool ok = fill_image(tmp);
     if (reloc_failed) rollback_sec_base();
+    if (!ok) { munmap(tmp, img_size); rollback_sec_base(); tt_vm_unmap(base, view_sz); return NULL; }
+    size_t off_sz = (size_t)off;
+    if (mprotect(tmp + off_sz, view_sz, PROT_NONE) != 0 ||
+        mremap(tmp + off_sz, view_sz, view_sz, MREMAP_MAYMOVE | MREMAP_FIXED, base) == MAP_FAILED) {
+        munmap(tmp, img_size);
+        rollback_sec_base();
+        tt_vm_unmap(base, view_sz);
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return NULL;
+    }
+    if (off_sz) munmap(tmp, off_sz);
+    if (off_sz + view_sz < img_size) munmap(tmp + off_sz + view_sz, img_size - off_sz - view_sz);
     /* protections: an image with sections below the page size is one copy-on-write executable block, as on Windows.
      * Tag SEC_IMAGE view regions with flags=8 atomically on registration so tt_memory_claim_view never claims them
      * (only image_view_take owns SEC_IMAGE unmapping). */
     if (l.align < 0x1000) {
         int lp = no_exec ? (PROT_READ | PROT_WRITE) : (PROT_READ | PROT_WRITE | PROT_EXEC);
-        mprotect(base, view_sz, lp);
         tt_memory_register_flags(base, view_sz, no_exec ? 0x08 : 0x80, 0x1000000 /* MEM_IMAGE */, base, 8);
+        mprotect(base, view_sz, lp);
     } else {
-        mprotect(base, view_sz, PROT_READ);
         tt_memory_register_flags(base, view_sz, 0x02, 0x1000000 /* MEM_IMAGE */, base, 8);
+        mprotect(base, view_sz, PROT_READ);
         size_t v_lo = (size_t)off, v_hi = v_lo + view_sz;
         auto apply_slice = [&](size_t s_lo, size_t s_hi, uint8_t m) {
             size_t a = std::max(s_lo, v_lo), b = std::min(s_hi, v_hi);
