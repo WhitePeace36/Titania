@@ -498,26 +498,28 @@ void load_symbols(sym_process *p, module_info &mi)
     if (!(mi.slm_flags & 1 /* SLMFLAG_VIRTUAL */)) load_pdb(p, mi);
     if (mi.loaded_syms) return;
     mi.loaded_syms = true;
-    DWORD size = 0;
-    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)dir_data((void *)mi.base, 0, &size);
-    const uint8_t *b = (const uint8_t *)mi.base;
-    /* the loader does not validate export tables (packed/protected modules): every array and name must lie in
-     * the image and be readable, else the module's exports are skipped instead of faulting under sym_lock */
-    auto in_image = [&](DWORD rva, uint64_t bytes) {
-        return (uint64_t)rva + bytes <= mi.size && (!bytes || tt_mem_readable(b + rva, (size_t)bytes));
-    };
-    if (ed && in_image((DWORD)((const uint8_t *)ed - b), sizeof *ed) && in_image(ed->AddressOfFunctions, 4ull * ed->NumberOfFunctions) &&
-        in_image(ed->AddressOfNames, 4ull * ed->NumberOfNames) && in_image(ed->AddressOfNameOrdinals, 2ull * ed->NumberOfNames)) {
-        const DWORD *funcs = (const DWORD *)(b + ed->AddressOfFunctions), *names = (const DWORD *)(b + ed->AddressOfNames);
-        const WORD *ords = (const WORD *)(b + ed->AddressOfNameOrdinals);
-        DWORD lo = (DWORD)((const uint8_t *)ed - b), hi = lo + size;
-        for (DWORD i = 0; i < ed->NumberOfNames; i++) {
-            if (ords[i] >= ed->NumberOfFunctions) continue;
-            DWORD rva = funcs[ords[i]];
-            if (!rva || rva >= mi.size || (rva >= lo && rva < hi)) continue;   /* forwarders or out-of-image */
-            size_t len = 0;
-            if (names[i] >= mi.size || !tt_safe_cstrnlen((const char *)(b + names[i]), std::min<size_t>(mi.size - names[i], 4096), &len)) continue;
-            mi.syms.push_back({ mi.base + rva, std::string((const char *)(b + names[i]), len) });
+    if (is_self(p->handle) && mi.base && mi.base <= (DWORD64)UINTPTR_MAX) {
+        DWORD size = 0;
+        const uint8_t *b = (const uint8_t *)(uintptr_t)mi.base;
+        const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)dir_data(b, 0, &size);
+        /* the loader does not validate export tables (packed/protected modules): every array and name must lie in
+         * the image and be readable, else the module's exports are skipped instead of faulting under sym_lock */
+        auto in_image = [&](DWORD rva, uint64_t bytes) {
+            return (uint64_t)rva + bytes <= mi.size && (!bytes || tt_mem_readable(b + rva, (size_t)bytes));
+        };
+        if (ed && in_image((DWORD)((const uint8_t *)ed - b), sizeof *ed) && in_image(ed->AddressOfFunctions, 4ull * ed->NumberOfFunctions) &&
+            in_image(ed->AddressOfNames, 4ull * ed->NumberOfNames) && in_image(ed->AddressOfNameOrdinals, 2ull * ed->NumberOfNames)) {
+            const DWORD *funcs = (const DWORD *)(b + ed->AddressOfFunctions), *names = (const DWORD *)(b + ed->AddressOfNames);
+            const WORD *ords = (const WORD *)(b + ed->AddressOfNameOrdinals);
+            DWORD lo = (DWORD)((const uint8_t *)ed - b), hi = lo + size;
+            for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+                if (ords[i] >= ed->NumberOfFunctions) continue;
+                DWORD rva = funcs[ords[i]];
+                if (!rva || rva >= mi.size || (rva >= lo && rva < hi)) continue;   /* forwarders or out-of-image */
+                size_t len = 0;
+                if (names[i] >= mi.size || !tt_safe_cstrnlen((const char *)(b + names[i]), std::min<size_t>(mi.size - names[i], 4096), &len)) continue;
+                mi.syms.push_back({ mi.base + rva, std::string((const char *)(b + names[i]), len) });
+            }
         }
     }
     std::sort(mi.syms.begin(), mi.syms.end(), [](const sym &a, const sym &b) { return a.addr < b.addr; });
@@ -636,9 +638,14 @@ static std::basic_string<WCHAR> default_search_path(bool *had_env = nullptr)
 }
 static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL invade)
 {
-    if (path && !tt_mem_readable(path, sizeof(WCHAR))) {
-        tt_set_last_error(0);
-        return FALSE;
+    std::basic_string<WCHAR> path_copy;
+    if (path) {
+        size_t plen = 0;
+        if (!tt_safe_cwcsnlen(path, 32768, &plen)) {
+            tt_set_last_error(0);
+            return FALSE;
+        }
+        path_copy.assign(path, plen);
     }
     if (invade && process != (HANDLE)(LONG_PTR)-1 && !api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(process)) {
         tt_set_last_error(0xC000000Bu /* STATUS_INVALID_CID */);
@@ -660,7 +667,7 @@ static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL inv
     p->handle = process;
     p->options = global_options;
     bool had_env = false;
-    if (path) p->search = path;
+    if (path) p->search = std::move(path_copy);
     else p->search = default_search_path(&had_env);
     if (invade) {
         if (is_self(process)) refresh_modules(p);
@@ -762,10 +769,15 @@ static WINAPI BOOL tt_SymGetSearchPathW(HANDLE process, WCHAR *out, DWORD n)
 static WINAPI BOOL tt_SymGetSearchPath(HANDLE process, char *out, DWORD n)
 {
     if (!n || n >= 0x40000000u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    WCHAR w[1024];
-    if (!tt_SymGetSearchPathW(process, w, 1024)) return FALSE;
+    std::basic_string<WCHAR> snap;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        snap = p->search;
+    }
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::A8 a(w, -1, tt_file_cp());
+    tt::A8 a(snap.c_str(), -1, tt_file_cp());
     const char *s = a.c_str();
     size_t slen = s ? strlen(s) : 0;
     size_t wbytes = (slen + 1 > n) ? 1u : (slen + 1);
@@ -1080,7 +1092,7 @@ static WINAPI BOOL tt_SymGetModuleInfoW64(HANDLE process, DWORD64 addr, IMAGEHLP
 }
 template <class C> static BOOL module_info32_t(HANDLE process, DWORD addr, IMAGEHLP_MODULE_T<C> *mi)
 {
-    if (!mi || mi->SizeOfStruct != sizeof *mi) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!mi || !tt_mem_writable(mi, sizeof *mi) || mi->SizeOfStruct != sizeof *mi) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     IMAGEHLP_MODULE64_T<C> m64 = {};
     m64.SizeOfStruct = sizeof m64;
     if (!module_info_t(process, (DWORD64)addr, &m64)) return FALSE;
@@ -1168,7 +1180,7 @@ template <class C> bool fill_symbol(SYMBOL_INFO_T<C> *si, const std::string &nam
 }
 template <class C> static BOOL sym_from_addr(HANDLE process, DWORD64 addr, DWORD64 *disp, SYMBOL_INFO_T<C> *si)
 {
-    /* a wrong SizeOfStruct is refused before the address is looked up (Windows) */
+    /* a wrong SizeOfStruct is refused before the address is looked up (Windows); bad guest pointers raise AV off sym_lock */
     if (!si || si->SizeOfStruct != sizeof(SYMBOL_INFO_T<C>)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     std::string name; DWORD64 start, base; ULONG idx = 0;
     DWORD size = 0, flags = 0x200, tag = 10;   /* fill_symbol's own */
@@ -1215,35 +1227,38 @@ static WINAPI BOOL tt_SymFromInlineContextW(HANDLE process, DWORD64 addr, ULONG 
 static BOOL find_by_name(HANDLE process, const char *spec, std::string *name, DWORD64 *addr, DWORD64 *modbase,
                          ULONG *sym_idx = nullptr, DWORD *sym_size = nullptr, DWORD *sym_flags = nullptr, DWORD *sym_tag = nullptr)
 {
-    const std::string s(spec ? spec : "");   /* a bad pointer faults here, not under the lock */
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
+    const std::string s(spec ? spec : "");   /* a bad pointer faults here off sym_lock (Win11 AV parity, test_locked_reads_1440) */
     std::string mod, fn = s;
     size_t bang = s.find('!');
     if (bang != std::string::npos) { mod = s.substr(0, bang); fn = s.substr(bang + 1); }
-    for (auto &m : p->mods) {
-        if (!mod.empty() && strcasecmp(m.name.c_str(), mod.c_str()) &&
-            (m.alias.empty() || strcasecmp(m.alias.c_str(), mod.c_str()))) continue;
-        if (m.deferred) {
-            m.deferred = false;
-            if (m.slm_flags & 1) { m.sym_type = 8; m.loaded_image = m.image; }
-            else resolve_module_debug_info(p, m);
-        }
-        load_symbols(p, m);
-        ensure_sym_name_map(m, p->options);
-        auto it = m.syms_by_name.find(fn);
-        if (it != m.syms_by_name.end()) {
-            size_t i = it->second;
-            *name = it->first; *addr = m.syms[i].addr; *modbase = m.base;
-            if (sym_idx) *sym_idx = (ULONG)(i + 1);
-            if (sym_size) *sym_size = m.syms[i].size;
-            if (sym_flags) *sym_flags = m.syms[i].flags;
-            if (sym_tag) *sym_tag = m.syms[i].tag;
-            return TRUE;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        for (auto &m : p->mods) {
+            if (!mod.empty() && strcasecmp(m.name.c_str(), mod.c_str()) &&
+                (m.alias.empty() || strcasecmp(m.alias.c_str(), mod.c_str()))) continue;
+            if (m.deferred) {
+                m.deferred = false;
+                if (m.slm_flags & 1) { m.sym_type = 8; m.loaded_image = m.image; }
+                else resolve_module_debug_info(p, m);
+            }
+            load_symbols(p, m);
+            ensure_sym_name_map(m, p->options);
+            auto it = m.syms_by_name.find(fn);
+            if (it != m.syms_by_name.end()) {
+                size_t i = it->second;
+                *name = it->first; *addr = m.syms[i].addr; *modbase = m.base;
+                if (sym_idx) *sym_idx = (ULONG)(i + 1);
+                if (sym_size) *sym_size = m.syms[i].size;
+                if (sym_flags) *sym_flags = m.syms[i].flags;
+                if (sym_tag) *sym_tag = m.syms[i].tag;
+                return TRUE;
+            }
         }
     }
-    if (!mod.empty() && is_self(process)) {                            /* builtin DLLs: their exports by name */
+    /* Off sym_lock: GetProcAddress acquires tt_loader_lock (and may run DllMain) on forwarded exports. */
+    if (!mod.empty() && is_self(process)) {
         std::string dll = mod + ".dll";
         HMODULE hmod = tt::with_module_by_name(dll.c_str(), [](tt_module *t) -> HMODULE {
             return t ? (HMODULE)t->base : nullptr;
@@ -1273,8 +1288,11 @@ static WINAPI BOOL tt_SymFromNameW(HANDLE process, const WCHAR *spec, SYMBOL_INF
         tt::ScopedLock l(sym_lock);
         if (!find_proc(process)) return FALSE;
     }
-    if (!si || !spec) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::U8 u(spec);
+    if (!si || !spec || !tt_mem_writable(si, sizeof(*si))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    size_t slen = 0;
+    if (!tt_safe_cwcsnlen(spec, 4096, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::basic_string<WCHAR> wspec(spec, slen);
+    tt::U8 u(wspec.c_str());
     std::string n; DWORD64 a, b; ULONG idx = 0; DWORD sz = 0, fl = 0x200, tag = 10;
     return find_by_name(process, u.c_str(), &n, &a, &b, &idx, &sz, &fl, &tag) && fill_symbol(si, n, a, b, idx, sz, fl, tag);
 }
@@ -1430,15 +1448,15 @@ template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const 
 {
     if (!process && !cb) return TRUE;
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::string m(mask ? mask : "*"), modpat = "*", fnpat = m;
+    size_t bang = m.find('!');
+    if (bang != std::string::npos) { modpat = m.substr(0, bang); fnpat = m.substr(bang + 1); }
     struct hit_sym { sym s; uint64_t modbase; ULONG idx; };
     std::vector<hit_sym> hits;   /* uint64_t: the i386 DWORD64 has an alignment attribute */
     {
         tt::ScopedLock l(sym_lock);
         sym_process *p = find_proc(process);
         if (!p) return FALSE;
-        std::string m(mask ? mask : "*"), modpat = "*", fnpat = m;
-        size_t bang = m.find('!');
-        if (bang != std::string::npos) { modpat = m.substr(0, bang); fnpat = m.substr(bang + 1); }
         for (auto &mod : p->mods) {
             if (base && mod.base != base) continue;
             if (!base && !wild_match(modpat.c_str(), mod.name.c_str())) continue;
@@ -1459,7 +1477,21 @@ template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const 
     }
     return TRUE;
 }
-static WINAPI BOOL tt_SymEnumSymbols(HANDLE process, DWORD64 base, const char *mask, enum_sym_cb<char> cb, void *ctx) { return enum_symbols(process, base, mask, cb, ctx); }
+static WINAPI BOOL tt_SymEnumSymbols(HANDLE process, DWORD64 base, const char *mask, enum_sym_cb<char> cb, void *ctx)
+{
+    if (!process && !cb) return TRUE;
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    {
+        tt::ScopedLock l(sym_lock);
+        if (!find_proc(process)) return FALSE;
+    }
+    if (!mask) return enum_symbols(process, base, nullptr, cb, ctx);
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(mask, 4096, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::string raw(mask, len);
+    tt::AU u(raw.c_str(), tt_file_cp());
+    return enum_symbols(process, base, u.c_str() ? u.c_str() : raw.c_str(), cb, ctx);
+}
 static WINAPI BOOL tt_SymEnumSymbolsW(HANDLE process, DWORD64 base, const WCHAR *mask, enum_sym_cb<WCHAR> cb, void *ctx)
 {
     if (!process && !cb) return TRUE;
@@ -1470,8 +1502,9 @@ static WINAPI BOOL tt_SymEnumSymbolsW(HANDLE process, DWORD64 base, const WCHAR 
     }
     if (!mask) return enum_symbols(process, base, nullptr, cb, ctx);
     size_t len = 0;
-    if (!tt_safe_wcsnlen(mask, 4096, &len) || len >= 4096) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::U8 u(mask);
+    if (!tt_safe_cwcsnlen(mask, 4096, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::basic_string<WCHAR> wcopy(mask, len);
+    tt::U8 u(wcopy.c_str());
     return enum_symbols(process, base, u.c_str(), cb, ctx);
 }
 namespace {
@@ -2324,7 +2357,7 @@ static bool read_file_snap(const char *unix_path, bool nofollow, size_t min_sz, 
     return true;
 }
 
-bool parse_pdb_file(const char *unix_path, module_info &mi)
+bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
 {
     FileSnap snap;
     if (!read_file_snap(unix_path, false, 56u, 256u * 1024u * 1024u, snap)) return false;
@@ -2488,13 +2521,39 @@ bool parse_pdb_file(const char *unix_path, module_info &mi)
                             }
                         }
                     }
-                    if (sec_rvas.empty() && !mi.builtin && mi.base && mi.base <= (DWORD64)UINTPTR_MAX) {
-                        uint16_t nsec = 0;
-                        const uint8_t *nt = tt_pe_probe_nt((const void *)(uintptr_t)mi.base);
-                        const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)tt_pe_probe_sections(nt, &nsec);
-                        if (sec && nsec <= 1024) {
-                            for (WORD si = 0; si < nsec; si++)
-                                sec_rvas.push_back(sec[si].VirtualAddress);
+                    if (sec_rvas.empty() && !mi.builtin && mi.base) {
+                        const bool self_proc = is_self(proc_handle);
+                        const bool real_remote = !self_proc && api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(proc_handle) != 0;
+                        if (real_remote) {
+                            uint8_t hdr[4096];
+                            tt_pe_view pev{};
+                            typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+                            SIZE_T got = 0;
+                            DWORD saved_err = tt_get_last_error();
+                            BOOL rok = mi.base <= (DWORD64)UINTPTR_MAX &&
+                                api<rpm_t>("kernel32", "ReadProcessMemory")(proc_handle, (const void *)(uintptr_t)mi.base, hdr, sizeof hdr, &got) &&
+                                got >= 1024;
+                            tt_set_last_error(saved_err);
+                            if (rok && tt_pe_parse(hdr, got, &pev, true) && pev.num_sections <= 1024) {
+                                for (uint16_t si = 0; si < pev.num_sections; si++) {
+                                    IMAGE_SECTION_HEADER sh = {};
+                                    memcpy(&sh, hdr + pev.sections_off + (size_t)si * sizeof sh, sizeof sh);
+                                    sec_rvas.push_back(sh.VirtualAddress);
+                                }
+                            }
+                        } else if (mi.base <= (DWORD64)UINTPTR_MAX) {
+                            bool allow_local = self_proc || !tt::with_module_by_addr((void *)(uintptr_t)mi.base, [](tt_module *m) {
+                                return m && m->base;
+                            });
+                            if (allow_local) {
+                                uint16_t nsec = 0;
+                                const uint8_t *nt = tt_pe_probe_nt((const void *)(uintptr_t)mi.base);
+                                const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)tt_pe_probe_sections(nt, &nsec);
+                                if (sec && nsec <= 1024) {
+                                    for (WORD si = 0; si < nsec; si++)
+                                        sec_rvas.push_back(sec[si].VirtualAddress);
+                                }
+                            }
                         }
                     }
 
@@ -2732,8 +2791,9 @@ void load_pdb(sym_process *p, module_info &mi)
         }
     };
 
-    /* Extract RSDS PDB path from PE debug directory when base is a readable PE image */
-    if (!mi.builtin && mi.base && mi.base <= (DWORD64)UINTPTR_MAX && tt_mem_readable((void *)(uintptr_t)mi.base, 0x40)) {
+    /* Extract RSDS PDB path from PE debug directory when base is a readable local PE image */
+    const bool self_proc = is_self(p->handle);
+    if (self_proc && !mi.builtin && mi.base && mi.base <= (DWORD64)UINTPTR_MAX && tt_mem_readable((void *)(uintptr_t)mi.base, 0x40)) {
         const uint8_t *peb = (const uint8_t *)(uintptr_t)mi.base;
         WORD mz = 0; LONG lfanew = 0;
         memcpy(&mz, peb, 2); memcpy(&lfanew, peb + 0x3C, 4);
@@ -2783,7 +2843,7 @@ void load_pdb(sym_process *p, module_info &mi)
         DWORD cage = 0;
         uint8_t cguid[16];
         bool match = !need_match || (u && read_pdb_sig_info(u, nullptr, &cage, cguid) && !memcmp(cguid, rsds_guid, 16) && cage == rsds_age);
-        bool parsed = u && match && parse_pdb_file(u, mi);
+        bool parsed = u && match && parse_pdb_file(u, mi, p->handle);
         free(u);
         if (parsed) {
             mi.pdb_path = win_cand;
@@ -2829,11 +2889,12 @@ struct VARIANT_MINI_ { WORD vt, r1, r2, r3; uint64_t val; };
 
 static WINAPI BOOL tt_SymGetTypeFromName(HANDLE process, ULONG64 base, const char *name, SYMBOL_INFO_T<char> *si)
 {
-    if (!name || !*name || !si || si->SizeOfStruct != sizeof(SYMBOL_INFO_T<char>)) {
+    std::string name_copy;
+    if (!read_guest_cstr(name, 1024, name_copy) || name_copy.empty() || !si || !tt_mem_writable(si, sizeof(*si)) ||
+        si->SizeOfStruct != sizeof(SYMBOL_INFO_T<char>)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    std::string name_copy(name);
     ULONG max = si->MaxNameLen;
     ULONG tid = 0, tsz = 0, ttag = 0;
     ULONG64 mbase = 0;
@@ -2853,6 +2914,15 @@ static WINAPI BOOL tt_SymGetTypeFromName(HANDLE process, ULONG64 base, const cha
         mbase = m->base;
         ttag = t.tag;
         tname = t.name;
+    }
+    if (max > 0) {
+        tt::UA a(tname.c_str(), tt_file_cp());
+        const char *as = a.c_str() ? a.c_str() : "";
+        size_t write_bytes = std::min<size_t>(strlen(as), (size_t)(max - 1)) + 1;
+        if (!tt_mem_writable(si->Name, write_bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
     }
     si->TypeIndex = tid;
     si->Index = tid;
@@ -2888,6 +2958,19 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
             tt_set_last_error(ERROR_INVALID_PARAMETER_);
             return FALSE;
         }
+    } else {
+        size_t out_bytes = 0;
+        switch (get_type) {
+        case 0: case 3: case 4: case 5: case 6: case 8: case 10:
+        case 12: case 13: case 14: case 20: case 24: case 26:
+            out_bytes = sizeof(DWORD); break;
+        case 1: out_bytes = sizeof(WCHAR *); break;
+        case 2: out_bytes = sizeof(DWORD64); break;
+        case 11: out_bytes = TT_64 ? 24 : 16; break;
+        case 31: out_bytes = sizeof(BOOL); break;
+        default: tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE;
+        }
+        if (!tt_mem_writable(info, out_bytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     }
     DWORD out_dw = 0;
     DWORD64 out_u64 = 0;
@@ -3013,9 +3096,16 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
         }
     }
     switch (out_kind) {
-    case 1: *(DWORD *)info = out_dw; break;
-    case 2: *(WCHAR **)info = out_w; break;
-    case 3: *(DWORD64 *)info = out_u64; break;
+    case 1: memcpy(info, &out_dw, sizeof out_dw); break;
+    case 2:
+        if (!tt_mem_writable(info, sizeof out_w)) {
+            tt_LocalFree(out_w);
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
+        }
+        memcpy(info, &out_w, sizeof out_w);
+        break;
+    case 3: memcpy(info, &out_u64, sizeof out_u64); break;
     case 4:
         if (fc_count > 0) {
             ULONG *dst = ((TI_FINDCHILDREN_PARAMS_ *)info)->ChildId;
@@ -3029,7 +3119,7 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
         memset(info, 0, TT_64 ? 24 : 16); /* full VARIANT size: 24 B on x64, 16 B on i386 */
         memcpy(info, &out_var, sizeof out_var);
         break;
-    case 6: *(BOOL *)info = out_bool; break;
+    case 6: memcpy(info, &out_bool, sizeof out_bool); break;
     }
     return TRUE;
 }
@@ -3037,7 +3127,8 @@ static WINAPI BOOL tt_SymGetTypeInfo(HANDLE process, DWORD64 mod_base, ULONG typ
 static WINAPI BOOL tt_SymGetSourceFileToken(HANDLE process, ULONG64 base, const char *src, void **token, DWORD *size)
 {
     std::string src_copy;
-    if (!src || !read_guest_cstr(src, 1024, src_copy) || src_copy.empty() || !token || !size) {
+    if (!src || !read_guest_cstr(src, 1024, src_copy) || src_copy.empty() ||
+        !token || !size || !tt_mem_writable(token, sizeof(*token)) || !tt_mem_writable(size, sizeof(*size))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -3065,8 +3156,12 @@ static WINAPI BOOL tt_SymGetSourceFileToken(HANDLE process, ULONG64 base, const 
 
 static WINAPI BOOL tt_SymGetSourceFileTokenW(HANDLE process, ULONG64 base, const WCHAR *src, void **token, DWORD *size)
 {
-    if (!src || !*src || !token || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::U8 u(src);
+    std::string src_copy;
+    if (!src || !read_guest_wstr(src, 1024, src_copy) || src_copy.empty() ||
+        !token || !size || !tt_mem_writable(token, sizeof(*token)) || !tt_mem_writable(size, sizeof(*size))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     *token = nullptr; *size = 0;
     void *tok_out = nullptr; DWORD sz_out = 0;
     {
@@ -3077,7 +3172,7 @@ static WINAPI BOOL tt_SymGetSourceFileTokenW(HANDLE process, ULONG64 base, const
         if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
         load_pdb(p, *m);
         for (auto &e : m->srcsrv) {
-            if (paths_match_srcsrv(e.file, u.c_str())) {
+            if (paths_match_srcsrv(e.file, src_copy.c_str())) {
                 tok_out = (void *)e.token_w.c_str();
                 sz_out = (DWORD)((e.token_w.size() + 1) * sizeof(WCHAR));
                 break;
@@ -3207,15 +3302,15 @@ bool read_pdb_sig_info(const char *unix_path, DWORD *out_sig, DWORD *out_age, ui
         DWORD sig = 0, age = 0;
         memcpy(&sig, s1.data() + 4, 4);
         memcpy(&age, s1.data() + 8, 4);
-        if (nstreams > 3 && !s3_blks.empty() && ssizes[3] != 0xFFFFFFFFu && ssizes[3] >= 12) {
-            std::vector<uint8_t> s3;
-            if (read_msf_stream(file, fsz, block_size, num_blocks, ssizes[3], s3_blks, s3, 4u * 1024u * 1024u) && s3.size() >= 12) {
-                uint32_t dbi_sig = 0, dbi_ver = 0, dbi_age = 0;
-                memcpy(&dbi_sig, s3.data(), 4);
-                memcpy(&dbi_ver, s3.data() + 4, 4);
-                memcpy(&dbi_age, s3.data() + 8, 4);
-                if (dbi_sig == 0xFFFFFFFFu && dbi_ver == 19990903u) age = dbi_age;
-            }
+        /* Read only the 12-byte DBI header from block 0 so >4 MiB AAA PDB DBI streams work without huge allocs. */
+        if (nstreams > 3 && !s3_blks.empty() && ssizes[3] != 0xFFFFFFFFu && ssizes[3] >= 12 &&
+            s3_blks[0] < num_blocks && block_size >= 12) {
+            size_t b0_off = (size_t)s3_blks[0] * (size_t)block_size;
+            uint32_t dbi_sig = 0, dbi_ver = 0, dbi_age = 0;
+            memcpy(&dbi_sig, file + b0_off, 4);
+            memcpy(&dbi_ver, file + b0_off + 4, 4);
+            memcpy(&dbi_age, file + b0_off + 8, 4);
+            if (dbi_sig == 0xFFFFFFFFu && dbi_ver == 19990903u) age = dbi_age;
         }
         if (out_sig) *out_sig = sig;
         if (out_age) *out_age = age;
@@ -5253,31 +5348,45 @@ static WINAPI void tt_WinDbgExtensionDllInit(void *ext_apis, WORD major, WORD mi
 static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n, DWORD flags)
 {
     size_t nlen = 0;
-    if (!name || !out || n < 2 || !tt_safe_cstrnlen(name, 65536, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!name || !out || n < 2 || !tt_safe_cstrnlen(name, 65536, &nlen) || !tt_mem_writable(out, 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return 0;
+    }
+    std::string in_name(name, nlen);
+    DWORD cap = n > 65536u ? 65536u : n;
+    std::vector<char> tmp(cap, 0);
     size_t rlen = 0;
+    bool done = false;
     /* Windows hands the undecorator n - 1 (at most n - 2 characters come back); "" undecorates to " ?? " */
-    if (!*name) name = " ?? ";
-    else if (name[0] == '?') {
+    if (in_name.empty()) {
+        snprintf(tmp.data(), cap - 1, "%s", " ?? ");
+        done = true;
+    } else if (in_name[0] == '?') {
         typedef char *(CDECL *und_t)(char *, const char *, int, void *, void *, unsigned short);
         und_t und = (und_t)tt_builtin_lookup("msvcrt", "__unDName");
         if (und) {
-            if (!und(out, name, (int)n - 1, nullptr, nullptr, (unsigned short)flags)) {
+            if (!und(tmp.data(), in_name.c_str(), (int)cap - 1, nullptr, nullptr, (unsigned short)flags)) {
                 tt_set_last_error(ERROR_INVALID_PARAMETER_);
                 return 0;
             }
-            tt_safe_strnlen(out, 1, (size_t)n, &rlen);
+            rlen = strnlen(tmp.data(), cap);
             /* dbghelp prefixes truncated single-segment "?name" (no '@') with " ?? " (Win11 26100) */
             if (!(flags & (0x1000u /* UNDNAME_NAME_ONLY */ | 0x2000u /* UNDNAME_NO_ARGUMENTS */)) &&
-                nlen > 1 && name[1] != '?' && !memchr(name + 1, '@', nlen - 1) &&
-                rlen == nlen && !memcmp(out, name, nlen)) {
-                snprintf(out, n - 1, " ?? %s", name + 1);
-                tt_safe_strnlen(out, 1, (size_t)n, &rlen);
+                nlen > 1 && in_name[1] != '?' && !memchr(in_name.data() + 1, '@', nlen - 1) &&
+                rlen == nlen && !memcmp(tmp.data(), in_name.data(), nlen)) {
+                snprintf(tmp.data(), cap - 1, " ?? %s", in_name.c_str() + 1);
             }
-            return (DWORD)rlen;
+            done = true;
         }
     }
-    snprintf(out, n - 1, "%s", name);
-    tt_safe_strnlen(out, 1, (size_t)n, &rlen);
+    if (!done) snprintf(tmp.data(), cap - 1, "%s", in_name.c_str());
+    rlen = strnlen(tmp.data(), cap);
+    if (rlen >= cap) { rlen = cap - 1; tmp[rlen] = 0; }
+    if (!tt_mem_writable(out, rlen + 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return 0;
+    }
+    memcpy(out, tmp.data(), rlen + 1);
     return (DWORD)rlen;
 }
 static WINAPI DWORD tt_UnDecorateSymbolNameW(const WCHAR *name, WCHAR *out, DWORD n, DWORD flags)
@@ -5626,7 +5735,10 @@ static bool remote_lookup_rf(HANDLE process, read_mem_t rd, DWORD64 base, DWORD6
 static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f, void *ctxp, read_mem_t rd, void *fta_p = nullptr, void *gmb_p = nullptr)
 {
     (void)thread;
-    if (!f || !ctxp) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!f || !ctxp || !tt_mem_writable(f, sizeof *f) || !tt_mem_writable(ctxp, sizeof(CONTEXT))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     const bool self = is_self(process);
     const bool remote = !self || rd != nullptr;
     gmb_t gmb = (gmb_t)gmb_p;
@@ -5850,7 +5962,10 @@ static WINAPI BOOL tt_StackWalk64(DWORD machine, HANDLE process, HANDLE thread, 
 static WINAPI BOOL tt_StackWalkEx(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME_EX_ *f, void *ctx, read_mem_t rd, void *fta, void *gmb, void *tr, DWORD flags)
 {
     (void)tr; (void)flags;
-    if (!f || !ctx) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!f || !ctx || !tt_mem_writable(f, sizeof *f) || !tt_mem_writable(ctx, sizeof(CONTEXT))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
 #ifdef __x86_64__
     if (machine != 0x8664) { f->f.AddrReturn.Offset = 0; tt_set_last_error(0); return FALSE; }
 #else
@@ -5869,9 +5984,23 @@ struct KDHELP_ { DWORD Thread, ThCallbackStack, NextCallback, FramePointer, KiCa
 struct STACKFRAME_ { ADDRESS_ AddrPC, AddrReturn, AddrFrame, AddrStack; void *FuncTableEntry; DWORD Params[4]; BOOL Far, Virtual; DWORD Reserved[3]; KDHELP_ KdHelp; ADDRESS_ AddrBStore; };
 static_assert(sizeof(STACKFRAME_) == 164, "STACKFRAME ABI");
 typedef BOOL (WINAPI *read_mem32_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
+typedef void *(WINAPI *fta32_t)(HANDLE, DWORD);
+typedef DWORD (WINAPI *gmb32_t)(HANDLE, DWORD);
+static thread_local read_mem32_t g_sw32_rd = nullptr;
+static thread_local gmb32_t g_sw32_gmb = nullptr;
+static WINAPI BOOL sw32_rd_thunk(HANDLE process, DWORD64 addr, void *buf, DWORD n, DWORD *got)
+{
+    if (!g_sw32_rd || addr > 0xFFFFFFFFull) return FALSE;
+    return g_sw32_rd(process, (DWORD)addr, buf, n, got);
+}
+static WINAPI DWORD64 sw32_gmb_thunk(HANDLE process, DWORD64 addr)
+{
+    if (!g_sw32_gmb || addr > 0xFFFFFFFFull) return 0;
+    return (DWORD64)g_sw32_gmb(process, (DWORD)addr);
+}
 static WINAPI BOOL tt_StackWalk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME_ *f, void *ctx, read_mem32_t rd, void *fta, void *gmb, void *tr)
 {
-    (void)fta; (void)gmb; (void)tr; (void)rd;
+    (void)tr;
     if (!f) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (!tt_mem_writable(f, sizeof *f) || (ctx && !tt_mem_writable(ctx, sizeof(CONTEXT)))) {
         tt_set_last_error(0);
@@ -5880,9 +6009,18 @@ static WINAPI BOOL tt_StackWalk(DWORD machine, HANDLE process, HANDLE thread, ST
     STACKFRAME64_ f64 = {};
     f64.AddrPC.Offset = f->AddrPC.Offset; f64.AddrFrame.Offset = f->AddrFrame.Offset; f64.AddrStack.Offset = f->AddrStack.Offset;
     f64.Reserved[0] = f->Reserved[0];
-    BOOL r = walk(machine, process, thread, &f64, ctx, nullptr);
+    read_mem32_t prev_rd = g_sw32_rd;
+    gmb32_t prev_gmb = g_sw32_gmb;
+    g_sw32_rd = rd;
+    g_sw32_gmb = (gmb32_t)gmb;
+    BOOL r = walk(machine, process, thread, &f64, ctx,
+                  rd ? sw32_rd_thunk : nullptr, nullptr,
+                  gmb ? (void *)sw32_gmb_thunk : nullptr);
+    g_sw32_rd = prev_rd;
+    g_sw32_gmb = prev_gmb;
     f->AddrPC.Offset = (DWORD)f64.AddrPC.Offset; f->AddrFrame.Offset = (DWORD)f64.AddrFrame.Offset; f->AddrStack.Offset = (DWORD)f64.AddrStack.Offset;
     f->AddrReturn.Offset = (DWORD)f64.AddrReturn.Offset; f->AddrPC.Mode = f->AddrFrame.Mode = f->AddrStack.Mode = f->AddrReturn.Mode = 3;
+    f->FuncTableEntry = (r && fta) ? ((fta32_t)fta)(process, (DWORD)f64.AddrPC.Offset) : nullptr;
     for (int i = 0; i < 4; i++) f->Params[i] = (DWORD)f64.Params[i];
     f->Reserved[0] = (DWORD)f64.Reserved[0]; f->Far = FALSE; f->Virtual = TRUE;
     return r;
@@ -6329,18 +6467,74 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         invoke_cb(6 /* CancelCallback */, pid, process, in, out);
         if (out.Cancel) return fail(1223 /* ERROR_CANCELLED */);
     }
-    /* the exception: our pointers, or (ClientPointers) pointers in the dumped process */
+    /* Snapshot guest exception info and user streams upfront (probed, single-read, overflow-safe). */
+    bool has_exc = false;
+    MINIDUMP_EXCEPTION_INFORMATION_ exc_snap = {};
     EXCEPTION_RECORD exc_rec = {};
     alignas(16) CONTEXT exc_ctx = {};
     const EXCEPTION_RECORD *exc_recp = nullptr; const CONTEXT *exc_ctxp = nullptr;
-    if (exc && exc->ExceptionPointers) {
-        if (remote && exc->ClientPointers) {
-            EXCEPTION_POINTERS ep;
-            if (rread(process, (ULONG64)(uintptr_t)exc->ExceptionPointers, &ep, sizeof ep)) {
-                if (rread(process, (ULONG64)(uintptr_t)ep.ExceptionRecord, &exc_rec, sizeof exc_rec)) exc_recp = &exc_rec;
-                if (rread(process, (ULONG64)(uintptr_t)ep.ContextRecord, &exc_ctx, sizeof exc_ctx)) exc_ctxp = &exc_ctx;
+    if (exc) {
+        if (!tt_mem_readable(exc, sizeof exc_snap)) return fail(ERROR_INVALID_PARAMETER_);
+        memcpy(&exc_snap, exc, sizeof exc_snap);
+        has_exc = true;
+        if (exc_snap.ExceptionPointers) {
+            if (remote && exc_snap.ClientPointers) {
+                EXCEPTION_POINTERS ep = {};
+                if (rread(process, (ULONG64)(uintptr_t)exc_snap.ExceptionPointers, &ep, sizeof ep)) {
+                    if (ep.ExceptionRecord && rread(process, (ULONG64)(uintptr_t)ep.ExceptionRecord, &exc_rec, sizeof exc_rec)) exc_recp = &exc_rec;
+                    if (ep.ContextRecord && rread(process, (ULONG64)(uintptr_t)ep.ContextRecord, &exc_ctx, sizeof exc_ctx)) exc_ctxp = &exc_ctx;
+                }
+            } else {
+                if (!tt_mem_readable(exc_snap.ExceptionPointers, sizeof(EXCEPTION_POINTERS))) return fail(ERROR_INVALID_PARAMETER_);
+                EXCEPTION_POINTERS ep = {};
+                memcpy(&ep, exc_snap.ExceptionPointers, sizeof ep);
+                if (ep.ExceptionRecord) {
+                    if (!tt_mem_readable(ep.ExceptionRecord, sizeof exc_rec)) return fail(ERROR_INVALID_PARAMETER_);
+                    memcpy(&exc_rec, ep.ExceptionRecord, sizeof exc_rec);
+                    exc_recp = &exc_rec;
+                }
+                if (ep.ContextRecord) {
+                    if (!tt_mem_readable(ep.ContextRecord, sizeof exc_ctx)) return fail(ERROR_INVALID_PARAMETER_);
+                    memcpy(&exc_ctx, ep.ContextRecord, sizeof exc_ctx);
+                    exc_ctxp = &exc_ctx;
+                }
             }
-        } else { exc_recp = exc->ExceptionPointers->ExceptionRecord; exc_ctxp = exc->ExceptionPointers->ContextRecord; }
+        }
+    }
+    struct user_stream_snap { ULONG32 type; std::vector<uint8_t> data; };
+    std::vector<user_stream_snap> user_streams;
+    if (user) {
+        if (!tt_mem_readable(user, sizeof(*user))) return fail(ERROR_INVALID_PARAMETER_);
+        MINIDUMP_USER_STREAM_INFORMATION_ ui = {};
+        memcpy(&ui, user, sizeof ui);
+        if (ui.UserStreamCount > 4096u) return fail(ERROR_INVALID_PARAMETER_);
+        if (ui.UserStreamCount > 0) {
+            size_t arr_bytes = 0;
+            if (!ui.UserStreamArray || !tt::checked_mul((size_t)ui.UserStreamCount, sizeof(MINIDUMP_USER_STREAM_), &arr_bytes) ||
+                !tt_mem_readable(ui.UserStreamArray, arr_bytes))
+                return fail(ERROR_INVALID_PARAMETER_);
+            std::vector<MINIDUMP_USER_STREAM_> arr(ui.UserStreamCount);
+            memcpy(arr.data(), ui.UserStreamArray, arr_bytes);
+            size_t total_user_bytes = 0;
+            user_streams.reserve(ui.UserStreamCount);
+            for (ULONG i = 0; i < ui.UserStreamCount; i++) {
+                const MINIDUMP_USER_STREAM_ &u = arr[i];
+                if (u.BufferSize > 0) {
+                    if (!u.Buffer || u.BufferSize > (64u << 20) ||
+                        !tt::checked_add(total_user_bytes, (size_t)u.BufferSize, &total_user_bytes) ||
+                        total_user_bytes > (256u << 20) ||
+                        !tt_mem_readable(u.Buffer, u.BufferSize))
+                        return fail(ERROR_INVALID_PARAMETER_);
+                }
+                user_stream_snap s;
+                s.type = u.Type;
+                if (u.BufferSize > 0) {
+                    s.data.resize(u.BufferSize);
+                    memcpy(s.data.data(), u.Buffer, u.BufferSize);
+                }
+                user_streams.push_back(std::move(s));
+            }
+        }
     }
     typedef DWORD (WINAPI *gct_t)(void);
     DWORD self_tid = api<gct_t>("kernel32", "GetCurrentThreadId")();
@@ -6483,8 +6677,11 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     std::vector<MD_DIR> dirs;
     bool want_thread_info = (type & 0x1000 /* MiniDumpWithThreadInfo */) != 0;
     bool want_token = (type & 0x40000 /* MiniDumpWithTokenInformation */) != 0;
-    int nstreams = 8 + (want_thread_info ? 1 : 0) + (want_token ? 1 : 0) + (exc ? 1 : 0) + (user ? (int)user->UserStreamCount : 0);
-    ULONG32 dir_rva = w.add(std::vector<uint8_t>(sizeof(MD_DIR) * (size_t)nstreams).data(), sizeof(MD_DIR) * (size_t)nstreams);
+    size_t nstreams = 8u + (want_thread_info ? 1u : 0u) + (want_token ? 1u : 0u) + (has_exc ? 1u : 0u) + user_streams.size();
+    size_t dir_bytes = 0;
+    if (!tt::checked_mul(nstreams, sizeof(MD_DIR), &dir_bytes)) return fail(ERROR_INVALID_PARAMETER_);
+    std::vector<uint8_t> dir_pad(dir_bytes, 0);
+    ULONG32 dir_rva = w.add(dir_pad.data(), dir_bytes);
     /* system info */
     {
         MD_SYSINFO si = {};
@@ -6548,7 +6745,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             MD_THREAD r = {};
             r.ThreadId = t.id; r.PriorityClass = 0x20; r.Teb = t.teb;
             r.ThreadContext.Rva = w.add(&t.ctx, sizeof t.ctx); r.ThreadContext.DataSize = sizeof t.ctx;
-            if (exc && exc->ThreadId == t.id) exc_ctx_rva = r.ThreadContext.Rva;
+            if (has_exc && exc_snap.ThreadId == t.id) exc_ctx_rva = r.ThreadContext.Rva;
             if (!t.stack.empty()) {
                 r.Stack.Start = t.stack_lo;
                 r.Stack.Memory.Rva = w.add(t.stack.data(), t.stack.size()); r.Stack.Memory.DataSize = (ULONG32)t.stack.size();
@@ -6629,9 +6826,9 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         ULONG32 rva = w.add(&tok, sizeof tok);
         dirs.push_back({ 19 /* TokenStream */, { (ULONG32)sizeof tok, rva } });
     }
-    if (exc) {
+    if (has_exc) {
         MD_EXC_STREAM es = {};
-        es.ThreadId = exc->ThreadId;
+        es.ThreadId = exc_snap.ThreadId;
         if (exc_recp) {
             const EXCEPTION_RECORD *er = exc_recp;
             es.ExceptionRecord.ExceptionCode = er->ExceptionCode; es.ExceptionRecord.ExceptionFlags = er->ExceptionFlags;
@@ -6644,12 +6841,11 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         ULONG32 rva = w.add(&es, sizeof es);
         dirs.push_back({ 6 /* ExceptionStream */, { (ULONG32)sizeof es, rva } });
     }
-    if (user)
-        for (ULONG i = 0; i < user->UserStreamCount; i++) {
-            const MINIDUMP_USER_STREAM_ &u = user->UserStreamArray[i];
-            ULONG32 rva = u.BufferSize ? w.add(u.Buffer, u.BufferSize) : (ULONG32)w.buf.size();
-            dirs.push_back({ u.Type, { u.BufferSize, rva } });
-        }
+    for (const user_stream_snap &u : user_streams) {
+        ULONG32 rva = !u.data.empty() ? w.add(u.data.data(), u.data.size()) : (ULONG32)w.buf.size();
+        dirs.push_back({ u.type, { (ULONG32)u.data.size(), rva } });
+    }
+    if (dirs.size() > nstreams || w.buf.size() > 0xFFFFFFFFu) return fail(ERROR_INVALID_PARAMETER_);
     MD_HEADER *h = w.at<MD_HEADER>(0);
     h->NumberOfStreams = (ULONG32)dirs.size(); h->StreamDirectoryRva = dir_rva;
     memcpy(w.buf.data() + dir_rva, dirs.data(), dirs.size() * sizeof(MD_DIR));
@@ -6661,20 +6857,56 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
 }
 static WINAPI BOOL tt_MiniDumpReadDumpStream(void *base, ULONG type, MD_DIR **dir, void **stream, ULONG *size)
 {
-    if (!base) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    const MD_HEADER *h = (const MD_HEADER *)base;
-    if (h->Signature != 0x504D444D) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); return FALSE; }
-    MD_DIR *d = (MD_DIR *)((uint8_t *)base + h->StreamDirectoryRva);
-    for (ULONG32 i = 0; i < h->NumberOfStreams; i++)
-        if (d[i].StreamType == type) {
+    if ((dir && !tt_mem_writable(dir, sizeof(*dir))) ||
+        (stream && !tt_mem_writable(stream, sizeof(*stream))) ||
+        (size && !tt_mem_writable(size, sizeof(*size)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    auto clear_out = [&]() {
+        if (dir) *dir = nullptr;
+        if (stream) *stream = nullptr;
+        if (size) *size = 0;
+    };
+    if (!base || !tt_mem_readable(base, sizeof(MD_HEADER))) {
+        clear_out();
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    MD_HEADER hdr = {};
+    memcpy(&hdr, base, sizeof hdr);
+    if (hdr.Signature != 0x504D444D) {
+        clear_out();
+        tt_set_last_error(13 /* ERROR_INVALID_DATA */);
+        return FALSE;
+    }
+    uintptr_t baddr = (uintptr_t)base;
+    uintptr_t daddr = baddr + (uintptr_t)hdr.StreamDirectoryRva;
+    size_t dir_bytes = 0;
+    if (daddr < baddr || !tt::checked_mul((size_t)hdr.NumberOfStreams, sizeof(MD_DIR), &dir_bytes) ||
+        (dir_bytes > 0 && (daddr + dir_bytes < daddr || !tt_mem_readable((const void *)daddr, dir_bytes)))) {
+        clear_out();
+        tt_set_last_error(13 /* ERROR_INVALID_DATA */);
+        return FALSE;
+    }
+    MD_DIR *d = (MD_DIR *)daddr;
+    for (ULONG32 i = 0; i < hdr.NumberOfStreams; i++) {
+        MD_DIR cur = {};
+        memcpy(&cur, &d[i], sizeof cur);
+        if (cur.StreamType == type) {
+            uintptr_t saddr = baddr + (uintptr_t)cur.Location.Rva;
+            if (saddr < baddr) {
+                clear_out();
+                tt_set_last_error(13 /* ERROR_INVALID_DATA */);
+                return FALSE;
+            }
             if (dir) *dir = &d[i];
-            if (stream) *stream = (uint8_t *)base + d[i].Location.Rva;
-            if (size) *size = d[i].Location.DataSize;
+            if (stream) *stream = (void *)saddr;
+            if (size) *size = cur.Location.DataSize;
             return TRUE;
         }
-    if (dir) *dir = nullptr;
-    if (stream) *stream = nullptr;
-    if (size) *size = 0;
+    }
+    clear_out();
     return FALSE;
 }
 
@@ -6684,7 +6916,13 @@ static WINAPI BOOL tt_MiniDumpReadDumpStream(void *base, ULONG type, MD_DIR **di
  * image's (HeaderSum = the checksum they carry), else NULL with HeaderSum 0 (CheckSum is computed either way) */
 static WINAPI void *tt_CheckSumMappedFile(void *base, DWORD len, DWORD *header_sum, DWORD *check_sum)
 {
-    if (!base || !len || !header_sum || !check_sum) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (!base || !len || !header_sum || !check_sum ||
+        !tt_mem_writable(header_sum, sizeof(*header_sum)) ||
+        !tt_mem_writable(check_sum, sizeof(*check_sum)) ||
+        !tt_mem_readable(base, len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return nullptr;
+    }
     const uint8_t *b = (const uint8_t *)base;
     uint32_t stored = 0;
     *header_sum = 0;
@@ -6785,7 +7023,9 @@ static DWORD map_file_and_checksum_u8(const char *u8_path, DWORD *header_sum, DW
 }
 static WINAPI DWORD tt_MapFileAndCheckSumA(const char *file, DWORD *header_sum, DWORD *check_sum)
 {
-    if (!file || !header_sum || !check_sum) return 1;
+    if (!file || !header_sum || !check_sum ||
+        !tt_mem_writable(header_sum, sizeof(*header_sum)) ||
+        !tt_mem_writable(check_sum, sizeof(*check_sum))) return 1;
     size_t l = 0;
     if (!tt_safe_cstrnlen(file, 32768, &l)) return 1;
     std::string raw(file, l);
@@ -6794,8 +7034,13 @@ static WINAPI DWORD tt_MapFileAndCheckSumA(const char *file, DWORD *header_sum, 
 }
 static WINAPI DWORD tt_MapFileAndCheckSumW(const WCHAR *file, DWORD *header_sum, DWORD *check_sum)
 {
-    if (!file || !header_sum || !check_sum) return 1;
-    char *a = tt_w2u(file, -1);
+    if (!file || !header_sum || !check_sum ||
+        !tt_mem_writable(header_sum, sizeof(*header_sum)) ||
+        !tt_mem_writable(check_sum, sizeof(*check_sum))) return 1;
+    size_t l = 0;
+    if (!tt_safe_cwcsnlen(file, 32768, &l)) return 1;
+    std::basic_string<WCHAR> raw(file, l);
+    char *a = tt_w2u(raw.c_str(), (int)l);
     DWORD r = map_file_and_checksum_u8(a, header_sum, check_sum);
     free(a);
     return r;
@@ -7767,27 +8012,37 @@ static WINAPI BOOL tt_SymGetUnwindInfo(HANDLE process, DWORD64 addr, void *buf, 
     struct rf_t { DWORD Begin, End, UnwindData; };
     const rf_t *rf = (const rf_t *)tt_SymFunctionTableAccess64(process, addr);
     if (rf && rf->UnwindData) {
+        const bool self_proc = is_self(process);
+        auto rd_target = [&](DWORD64 a, void *dst, ULONG n) -> bool {
+            if (!self_proc) return read_mem(process, nullptr, a, dst, n);
+            if (a > (DWORD64)UINTPTR_MAX || !tt_mem_readable((const void *)(uintptr_t)a, n)) return false;
+            memcpy(dst, (const void *)(uintptr_t)a, n);
+            return true;
+        };
         DWORD ud = rf->UnwindData;
         for (int hop = 0; hop < 8 && (ud & 1u); hop++) {
-            const rf_t *primary = (const rf_t *)(uintptr_t)(mod_base + (ud & ~1u));
-            if (!tt_mem_readable(primary, sizeof(rf_t))) { ud = 0; break; }
-            ud = primary->UnwindData;
+            rf_t primary = {};
+            if (!rd_target(mod_base + (ud & ~1u), &primary, sizeof(rf_t))) { ud = 0; break; }
+            ud = primary.UnwindData;
         }
-        if (ud && !(ud & 1u)) {
-            const BYTE *uw = (const BYTE *)(uintptr_t)(mod_base + ud);
-            if (tt_mem_readable(uw, 4)) {
-                BYTE flags = (BYTE)(uw[0] >> 3);
-                BYTE codes = uw[2];
-                ULONG uw_sz = 4u + ((ULONG)((codes + 1u) & ~1u) * 2u);
-                if (flags & 0x4u /* UNW_FLAG_CHAININFO */) uw_sz += 12u; /* RUNTIME_FUNCTION */
-                else if (flags & 0x3u /* UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER */) uw_sz += 4u; /* ExceptionHandler RVA */
-                if (!buf) { *size = uw_sz; return TRUE; }
-                if (*size < uw_sz) { *size = uw_sz; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-                if (!tt_mem_writable(buf, uw_sz) || !tt_mem_readable(uw, uw_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-                memcpy(buf, uw, uw_sz);
-                *size = uw_sz;
-                return TRUE;
+        BYTE uw_hdr[4] = {};
+        if (ud && !(ud & 1u) && rd_target(mod_base + ud, uw_hdr, sizeof uw_hdr)) {
+            BYTE flags = (BYTE)(uw_hdr[0] >> 3);
+            BYTE codes = uw_hdr[2];
+            ULONG uw_sz = 4u + ((ULONG)((codes + 1u) & ~1u) * 2u);
+            if (flags & 0x4u /* UNW_FLAG_CHAININFO */) uw_sz += 12u; /* RUNTIME_FUNCTION */
+            else if (flags & 0x3u /* UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER */) uw_sz += 4u; /* ExceptionHandler RVA */
+            if (!buf) { *size = uw_sz; return TRUE; }
+            if (*size < uw_sz) { *size = uw_sz; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+            if (!tt_mem_writable(buf, uw_sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+            BYTE tmp[528]; /* max uw_sz: 4 + 256*2 + 12 = 528 */
+            if (uw_sz > sizeof tmp || !rd_target(mod_base + ud, tmp, uw_sz)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER_);
+                return FALSE;
             }
+            memcpy(buf, tmp, uw_sz);
+            *size = uw_sz;
+            return TRUE;
         }
     }
 #else
@@ -8467,7 +8722,7 @@ static WINAPI void tt_wdbg_fptr(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cp
     DWORD64 addr = wdbg_eval_addr(a, pc);
     void *fte = addr ? tt_SymFunctionTableAccess64(proc, addr) : nullptr;
     ULONG uw_sz = 0;
-    BOOL has_uw = addr ? tt_SymGetUnwindInfo(proc, addr, &uw_sz, nullptr) : FALSE;
+    BOOL has_uw = addr ? tt_SymGetUnwindInfo(proc, addr, nullptr, &uw_sz) : FALSE;
     char msg[192];
     snprintf(msg, sizeof(msg), "fptr: addr=0x%llx fte=%p unwind_bytes=%u\n",
              (unsigned long long)addr, fte, has_uw ? (unsigned)uw_sz : 0u);

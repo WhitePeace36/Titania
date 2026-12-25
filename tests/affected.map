@@ -13236,3 +13236,5 @@ tests/test_h12_w2e_ui_ctrl_1440.c    ^test_h12_w2e_ui_ctrl_1440\b
 src/dshow_base.cpp                   ^test_h12_w3a_dshow_1440\b
 src/dshow_classes.cpp                ^test_h12_w3a_dshow_1440\b
 tests/test_h12_w3a_dshow_1440.c      ^test_h12_w3a_dshow_1440\b
+src/dbghelp.cpp                      ^test_h12_w4a_dbghelp_1440\b
+tests/test_h12_w4a_dbghelp_1440.c    ^test_h12_w4a_dbghelp_1440\b
