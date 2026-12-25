@@ -17,6 +17,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "oleauto.h"
 #include <png.h>
@@ -1409,7 +1410,8 @@ public:
         UINT sw, sh;
         { tt::AppCall app; hr = s->GetSize(&sw, &sh); }
         if (FAILED(hr)) return hr;
-        WICRect r = rc ? *rc : WICRect{ 0, 0, (INT)sw, (INT)sh };
+        WICRect r = { 0, 0, (INT)sw, (INT)sh };
+        if (rc && !tt_peek_copy(&r, rc, sizeof r)) return E_INVALIDARG;
         if (r.X < 0 || r.Y < 0 || r.Width <= 0 || r.Height <= 0 || (uint64_t)r.X + r.Width > sw || (uint64_t)r.Y + r.Height > sh) return E_INVALIDARG;
         if (!f->pf) {
             GUID g;
@@ -1421,8 +1423,9 @@ public:
         if ((UINT)r.Width != f->w) return E_INVALIDARG;
         if (f->lines + (uint64_t)r.Height > f->h) return WINCODEC_ERR_CODECTOOMANYSCANLINES;
         /* source pixels in the frame's format */
-        GUID g;
-        { tt::AppCall app; s->GetPixelFormat(&g); }
+        GUID g = {};
+        { tt::AppCall app; hr = s->GetPixelFormat(&g); }
+        if (FAILED(hr)) return hr;
         const wic_pf *spf = wic_pf_find(g);
         if (!spf) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
         wic_buf px; UINT w, h, st; std::vector<WICColor> spal;
@@ -1437,12 +1440,29 @@ public:
                 if (f->pal.empty()) return E_OUTOFMEMORY;
                 f->has_pal = true;
             }
-            IWICFormatConverter_ *c; wic_create_converter(&c);
+            IWICFormatConverter_ *c = nullptr;
+            if (FAILED(hr = wic_create_converter(&c)) || !c) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+            tt::UnwindUndo c_undo(c, [](void *x) { ((IWICFormatConverter_ *)x)->Release(); });
             IWICPalette_ *p = nullptr;
-            if (f->has_pal) { wic_create_palette(&p); p->InitializeCustom(f->pal.data(), (UINT)f->pal.size()); }
+            tt::UnwindUndo p_undo(nullptr, [](void *x) { if (x) ((IWICPalette_ *)x)->Release(); });
+            if (f->has_pal) {
+                if (FAILED(hr = wic_create_palette(&p)) || !p) {
+                    c_undo.end(); c->Release();
+                    return FAILED(hr) ? hr : E_OUTOFMEMORY;
+                }
+                p_undo.held(p);
+                hr = p->InitializeCustom(f->pal.data(), (UINT)f->pal.size());
+                if (FAILED(hr)) {
+                    p_undo.end(); p->Release();
+                    c_undo.end(); c->Release();
+                    return hr;
+                }
+            }
             hr = c->Initialize(s, f->pf->guid, 0, p, 0, WICBitmapPaletteTypeCustom);
-            if (p) p->Release();
+            p_undo.end();
+            if (p) { p->Release(); p = nullptr; }
             if (SUCCEEDED(hr)) hr = wic_read_source(c, f->pf, px, w, h, st, nullptr, &r);
+            c_undo.end();
             c->Release();
             if (FAILED(hr)) return hr == WINCODEC_ERR_UNSUPPORTEDOPERATION ? WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT : hr;
         }

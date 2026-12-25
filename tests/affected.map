@@ -13415,3 +13415,8 @@ src/user32_ext.cpp                   ^test_h13_w5b_menu_u32_1440\b
 src/clipboard.cpp                    ^test_h13_w5b_menu_u32_1440\b
 src/user32_xproc.cpp                 ^test_h13_w5b_menu_u32_1440\b
 tests/test_h13_w5b_menu_u32_1440.c   ^test_h13_w5b_menu_u32_1440\b
+# test_h13_w5c_wic_gdi_1440: Hunt-13 Wave 5C (H13U-12, H13U-13)
+src/wic.cpp                          ^test_h13_w5c_wic_gdi_1440\b
+src/wic_codecs.cpp                   ^test_h13_w5c_wic_gdi_1440\b
+src/gdi.cpp                          ^test_h13_w5c_wic_gdi_1440\b
+tests/test_h13_w5c_wic_gdi_1440.c    ^test_h13_w5c_wic_gdi_1440\b

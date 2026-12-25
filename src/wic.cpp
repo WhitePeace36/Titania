@@ -14,7 +14,10 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/fd_io.h"
+#include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include "com_server.h"
+#include <new>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -474,10 +477,15 @@ static WicStream *wic_stream_try_pin(IStream_ *s)
     WicStream *ws = static_cast<WicStream *>(static_cast<IWICStream_ *>(s));
     return ws->try_addref() ? ws : nullptr;
 }
+namespace {
+struct wic_bytes_buf : wic_bytes {
+    tt::TryBuf buf;
+};
+}
 HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exact_size)
 {
     if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
-    auto b = std::make_shared<wic_bytes>();
+    auto b = std::make_shared<wic_bytes_buf>();
     if (WicStream *ws = wic_stream_try_pin(s)) {
         if (ws->kind == WicStream::MEM || ws->kind == WicStream::FILEMAP) {
             b->p = ws->mem; b->n = ws->size; b->keep = (tt::IUnknown *)(IWICStream_ *)ws;   /* keeps the reference */
@@ -488,37 +496,38 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
     }
     uint64_t np;
     { tt::AppCall app; s->Seek(0, 0, &np); }
-    /* the size the stream claims is only a hint: reserved up to 64 MiB (review R2: a claimed 3 GiB terminated a
-     * 32-bit process in reserve); the data read decides */
     /* With a known size, no Read at the end: the parts stop at the size, as Windows' decoders never read at or past
      * the end of the stream (bug: Reads until one returned nothing, which is a Read at the end; Guild Wars 2's own
      * IStream over an array asserts on it: "Index: 332324, Count: 332324" decoding its splash image). Without one
      * (no end position, Stat fails or says 0), until a Read returns nothing. Windows' decoders ignore Stat and read
      * what the format needs: the end position comes first (a Stat claiming less or more than there is), and data that
      * ends short of its format's end at the size (a growing or lazily sized stream) goes on to the end of the stream
-     * as without a size (stream_data_incomplete). */
+     * as without a size (stream_data_incomplete). Cap total bytes read at kMaxStream and grow via fallible TryBuf so
+     * huge or endless streams return E_OUTOFMEMORY instead of std::terminate. */
+    constexpr size_t kMaxStream = sizeof(size_t) > 4 ? (512u << 20) : (256u << 20);
     uint64_t size = 0;
-    if (stream_length(s, &size) && size) b->own.reserve((size_t)std::min<uint64_t>(size, 64u << 20));
-    std::vector<BYTE> tmp(65536);
+    if (!stream_length(s, &size)) size = 0;
+    wic_buf tmp;
+    if (!tmp.alloc(65536)) return E_OUTOFMEMORY;
     bool lazy = false;
     for (;;) {
-        ULONG got = 0, ask = tmp.size();
+        ULONG got = 0, ask = (ULONG)tmp.n;
         if (size) {
-            uint64_t left = size > b->own.size() ? size - b->own.size() : 0;
-            if (!left && (exact_size || !stream_data_incomplete(b->own.data(), b->own.size()))) break;
+            uint64_t left = size > b->buf.size() ? size - b->buf.size() : 0;
+            if (!left && (exact_size || !stream_data_incomplete((const BYTE *)b->buf.data(), b->buf.size()))) break;
             if (!left) { size = 0; lazy = true; continue; }
             if (left < ask) ask = (ULONG)left;
         }
         HRESULT hr;
-        { tt::AppCall app; hr = s->Read(tmp.data(), ask, &got); }
+        { tt::AppCall app; hr = s->Read(tmp.p, ask, &got); }
         if (got > ask) got = ask;   /* a stream that reports more than it was asked for */
         if (FAILED(hr) && lazy) break;   /* past the claimed size: an error is the end */
         if (FAILED(hr)) return hr;
         if (!got) break;
-        b->own.insert(b->own.end(), tmp.data(), tmp.data() + got);
+        if (got > kMaxStream - b->buf.size() || !b->buf.append(tmp.p, got)) return E_OUTOFMEMORY;
         if (hr == S_FALSE) break;
     }
-    b->p = b->own.data(); b->n = b->own.size();
+    b->p = (const BYTE *)b->buf.data(); b->n = b->buf.size();
     out = b;
     return S_OK;
 }
@@ -704,7 +713,12 @@ public:
 };
 }
 
-HRESULT wic_create_palette(IWICPalette_ **out) { if (!out) return E_INVALIDARG; *out = new Palette(); return S_OK; }
+HRESULT wic_create_palette(IWICPalette_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = new (std::nothrow) Palette();
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
 HRESULT wic_palette_set(IWICPalette_ *p, const WICColor *c, UINT n, DWORD type)
 {
     if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG;
@@ -751,10 +765,13 @@ HRESULT wic_read_source(IWICBitmapSource_ *src, const wic_pf *want, wic_buf &out
     if (!spf || !spf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     std::vector<WICColor> spal;
     if (spf->flags & PF_INDEXED) {
-        IWICPalette_ *p; wic_create_palette(&p);
+        IWICPalette_ *p = nullptr;
+        if (FAILED(hr = wic_create_palette(&p)) || !p) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        tt::UnwindUndo p_undo(p, [](void *x) { ((IWICPalette_ *)x)->Release(); });
         HRESULT phr;
         { tt::AppCall app; phr = src->CopyPalette(p); }
         if (phr == S_OK) spal = wic_palette_get(p);
+        p_undo.end();
         p->Release();
     }
     if (!want) want = spf;
@@ -1077,7 +1094,9 @@ public:
             init_attempted = true;
         }
         { tt::AppCall app; s->AddRef(); }
+        tt::UnwindUndo s_undo(s, [](void *x) { tt::AppCall app; ((IWICBitmapSource_ *)x)->Release(); });
         IWICPalette_ *p = nullptr;
+        tt::UnwindUndo p_undo(nullptr, [](void *x) { if (x) ((IWICPalette_ *)x)->Release(); });
         const wic_pf *a = nullptr, *b = nullptr;
         std::vector<WICColor> local_spal, local_dpal;
         DWORD local_dpal_type = WICBitmapPaletteTypeCustom;
@@ -1089,11 +1108,16 @@ public:
             else if (a != b && !wic_can_convert(a, b)) res = WINCODEC_ERR_UNSUPPORTEDOPERATION;
         }
         if (SUCCEEDED(res) && (a->flags & PF_INDEXED)) {
-            wic_create_palette(&p);
-            HRESULT hr;
-            { tt::AppCall app; hr = s->CopyPalette(p); }
-            if (SUCCEEDED(hr)) local_spal = wic_palette_get(p);
-            if (FAILED(hr) && a != b) res = hr;
+            res = wic_create_palette(&p);
+            if (SUCCEEDED(res) && p) {
+                p_undo.held(p);
+                HRESULT hr;
+                { tt::AppCall app; hr = s->CopyPalette(p); }
+                if (SUCCEEDED(hr)) local_spal = wic_palette_get(p);
+                if (FAILED(hr) && a != b) res = hr;
+            } else if (SUCCEEDED(res)) {
+                res = E_OUTOFMEMORY;
+            }
         }
         if (SUCCEEDED(res) && (b->flags & PF_INDEXED)) {
             if (pal) local_dpal = wic_palette_get(pal, &local_dpal_type);
@@ -1115,6 +1139,7 @@ public:
             }
             if (SUCCEEDED(res) && local_dpal.size() > (1u << b->bpp)) local_dpal.resize(1u << b->bpp);
         }
+        p_undo.end();
         if (p) p->Release();
         if (SUCCEEDED(res)) {
             tt::ScopedLock l(lock);
@@ -1123,7 +1148,9 @@ public:
             dpal_type = local_dpal_type;
             spf = a; dpf = b; thr = threshold;
             src = s;
+            s_undo.end();
         } else {
+            s_undo.end();
             tt::AppCall app; s->Release();
         }
         return res;
@@ -1146,7 +1173,12 @@ public:
 };
 }
 
-HRESULT wic_create_converter(IWICFormatConverter_ **out) { if (!out) return E_INVALIDARG; *out = new Converter(); return S_OK; }
+HRESULT wic_create_converter(IWICFormatConverter_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = new (std::nothrow) Converter();
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
 
 /* ===================================================================== source caching helper */
 namespace {
@@ -1662,8 +1694,10 @@ public:
     {
         if (!tt_probe_com_iface(s, 8, true) || !tt_probe_com_iface(from, 3, true) || !tt_probe_com_iface(to, 3, true) || !fmt) return E_INVALIDARG;
         if (conv) return WINCODEC_ERR_WRONGSTATE;
-        IWICFormatConverter_ *c; wic_create_converter(&c);
-        HRESULT hr = c->Initialize(s, fmt, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
+        IWICFormatConverter_ *c = nullptr;
+        HRESULT hr = wic_create_converter(&c);
+        if (FAILED(hr) || !c) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+        hr = c->Initialize(s, fmt, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
         if (FAILED(hr)) { c->Release(); return hr; }
         conv = c;
         return S_OK;
@@ -2006,10 +2040,13 @@ public:
         { tt::AppCall app; hr = s->CopyPixels(&r, bm->stride, bm->stride * h, bm->data); }
         if (FAILED(hr)) { bm->Release(); return hr; }
         if (bm->pf->flags & PF_INDEXED) {
-            IWICPalette_ *p; wic_create_palette(&p);
+            IWICPalette_ *p = nullptr;
+            if (FAILED(hr = wic_create_palette(&p)) || !p) { bm->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
+            tt::UnwindUndo p_undo(p, [](void *x) { ((IWICPalette_ *)x)->Release(); });
             HRESULT phr;
             { tt::AppCall app; phr = s->CopyPalette(p); }
             if (phr == S_OK) bm->SetPalette(p);
+            p_undo.end();
             p->Release();
         }
         double dx, dy;
@@ -2086,7 +2123,9 @@ public:
             IWICBitmap_ *out;
             hr = wic_create_bitmap_mem(w, h, *fmt, (UINT)dstride64, dst.p, dst.n, &out);
             if (FAILED(hr)) return hr;
-            IWICPalette_ *p; wic_create_palette(&p); p->InitializeCustom(pal.data(), (UINT)pal.size()); out->SetPalette(p); p->Release();
+            IWICPalette_ *p = nullptr;
+            if (FAILED(hr = wic_create_palette(&p)) || !p) { out->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
+            p->InitializeCustom(pal.data(), (UINT)pal.size()); out->SetPalette(p); p->Release();
             *b = out;
             return S_OK;
         }
@@ -2103,7 +2142,11 @@ public:
         IWICBitmap_ *out;
         hr = wic_create_bitmap_mem(w, h, *fmt, stride, px.p, px.n, &out);
         if (FAILED(hr)) return hr;
-        if (!pal.empty()) { IWICPalette_ *p; wic_create_palette(&p); p->InitializeCustom(pal.data(), (UINT)pal.size()); out->SetPalette(p); p->Release(); }
+        if (!pal.empty()) {
+            IWICPalette_ *p = nullptr;
+            if (FAILED(hr = wic_create_palette(&p)) || !p) { out->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
+            p->InitializeCustom(pal.data(), (UINT)pal.size()); out->SetPalette(p); p->Release();
+        }
         *b = out;
         return S_OK;
     }
@@ -2278,7 +2321,8 @@ static WINAPI HRESULT tt_WICConvertBitmapSource(const GUID *dst, IWICBitmapSourc
     { tt::AppCall app; hr = src->GetPixelFormat(&g); }
     if (FAILED(hr)) return hr;
     if (g == *dst) { { tt::AppCall app; src->AddRef(); } *out = src; return S_OK; }
-    IWICFormatConverter_ *c; wic_create_converter(&c);
+    IWICFormatConverter_ *c = nullptr;
+    if (FAILED(hr = wic_create_converter(&c)) || !c) return FAILED(hr) ? hr : E_OUTOFMEMORY;
     hr = c->Initialize(src, dst, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
     if (FAILED(hr)) {
         c->Release();

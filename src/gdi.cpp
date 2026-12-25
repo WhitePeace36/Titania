@@ -1734,6 +1734,7 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     }
     if (!core) { hdr.biClrUsed = 0; hdr.biClrImportant = 0; if (comp == 0 || comp == 3 || comp == 6) hdr.biSizeImage = (DWORD)(stride64 * H); if (!tt_poke_copy(bi, &hdr, sizeof hdr)) return 0; }
     if (!bits) return 1;
+    if (lines <= 0) return 0;
     /* the rows: buffer row j is DIB scan line start + j (bottom-up) or row j + off (top-down) */
     gdi_bitmap b_snap;
     snapshot_bitmap(b, &b_snap);
@@ -1741,33 +1742,54 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     blit_pin pin;
     if (can_unlock) pin.pin(b, nullptr, nullptr);
     long long copied = 0;
+    bool oom = false;
     {
         gdi_unlock_scope unlock(can_unlock);
-        std::vector<uint32_t> row((size_t)std::max(b_snap.w, 1));
-        std::vector<uint8_t> line((size_t)stride);
         int cw = (int)std::min<long long>(b_snap.w, w);
-        out.top = line.data(); out.pitch = stride;
-        /* into its own bits: Windows clears the target first and copies then, from the top of the picture down. Recorded for 32 bpp with a
-         * shift only (sweep147, dibits.*): to where the lines already are the picture stays */
-        bool own = lines > 0 && bpp == 32 && b_snap.bgra32() && out.bgra32() &&
-                   bits != b_snap.top + (h > 0 ? H - 1 - start : off) * b_snap.pitch && bitmap_overlaps(&b_snap, bits, (size_t)lines * (size_t)stride);
-        if (own) for (long long j = 0; j < lines; j++) tt_copy_short((uint8_t *)bits + j * (long long)stride, line.data(), (size_t)stride);
-        for (long long k = 0; k < lines; k++) {
-            long long j = own && h > 0 ? lines - 1 - k : k;
-            long long src_y = h > 0 ? H - 1 - (start + j) : j + off;   /* the bitmap row (top-down) */
-            uint8_t *dst = (uint8_t *)bits + j * (long long)stride;
-            bool have = src_y >= 0 && src_y < b_snap.h, same = have && bpp == 32 && b_snap.bgra32() && out.bgra32();
-            copied += have;
-            if (same && cw == w) { tt_copy_short(dst, b_snap.top + src_y * b_snap.pitch, (size_t)cw * 4); continue; }   /* keep alpha */
-            if (cw < w || bpp < 32 || !have) memset(line.data(), 0, (size_t)stride);
-            if (same) tt_copy_short(line.data(), b_snap.top + src_y * b_snap.pitch, (size_t)cw * 4);
-            else if (have && bitmap_to32(&b_snap, 0, (int)src_y, cw, 1, row.data(), cw)) bitmap_from32(&out, 0, 0, cw, 1, row.data(), cw);
-            tt_copy_short(dst, line.data(), (size_t)stride);
+        bool same_fmt = bpp == 32 && b_snap.bgra32() && out.bgra32();
+        uint64_t cw_stride64 = 0;
+        if (!tt_dib_stride((uint64_t)std::max(cw, 0), bpp, &cw_stride64)) oom = true;
+        size_t cw_bytes = (size_t)(((uint64_t)std::max(cw, 0) * bpp + 7) / 8);
+        gdi_buf<uint32_t> row;
+        gdi_buf<uint8_t> line;
+        if (!oom && !same_fmt && cw > 0) {
+            if (!row.alloc((size_t)cw) || !line.alloc((size_t)cw_stride64, /*zero=*/true)) oom = true;
         }
-        out.top = nullptr;
+        if (!oom) {
+            out.top = line.data(); out.pitch = (int)cw_stride64;
+            /* into its own bits: Windows clears the target first and copies then, from the top of the picture down. Recorded for 32 bpp with a
+             * shift only (sweep147, dibits.*): to where the lines already are the picture stays */
+            bool own = same_fmt &&
+                       bits != b_snap.top + (h > 0 ? H - 1 - start : off) * b_snap.pitch && bitmap_overlaps(&b_snap, bits, (size_t)lines * (size_t)stride);
+            if (own) for (long long j = 0; j < lines; j++) tt_poke_zero((uint8_t *)bits + j * (long long)stride, (size_t)stride);
+            for (long long k = 0; k < lines; k++) {
+                long long j = own && h > 0 ? lines - 1 - k : k;
+                long long src_y = h > 0 ? H - 1 - (start + j) : j + off;   /* the bitmap row (top-down) */
+                uint8_t *dst = (uint8_t *)bits + j * (long long)stride;
+                bool have = src_y >= 0 && src_y < b_snap.h, same = have && same_fmt;
+                copied += have;
+                if (same && cw == w) { tt_copy_short(dst, b_snap.top + src_y * b_snap.pitch, (size_t)cw * 4); continue; }   /* keep alpha */
+                if (same) {
+                    tt_copy_short(dst, b_snap.top + src_y * b_snap.pitch, (size_t)cw * 4);
+                    tt_poke_zero(dst + (size_t)cw * 4, (size_t)stride - (size_t)cw * 4);
+                } else if (have && cw > 0) {
+                    if (bpp < 8) memset(line.data(), 0, cw_bytes);
+                    if (bitmap_to32(&b_snap, 0, (int)src_y, cw, 1, row.data(), cw)) {
+                        bitmap_from32(&out, 0, 0, cw, 1, row.data(), cw);
+                        tt_copy_short(dst, line.data(), (size_t)cw_stride64);
+                        if ((size_t)stride > (size_t)cw_stride64) tt_poke_zero(dst + (size_t)cw_stride64, (size_t)stride - (size_t)cw_stride64);
+                    } else {
+                        tt_poke_zero(dst, (size_t)stride);
+                    }
+                } else {
+                    tt_poke_zero(dst, (size_t)stride);
+                }
+            }
+            out.top = nullptr;
+        }
     }
     b_snap.top = nullptr;
-    return (int)copied;
+    return oom ? 0 : (int)copied;
 }
 extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint8_t **out_buf, uint8_t **out_mask)
 {
@@ -1855,11 +1877,13 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
         bool can_unlock = (tt_gdi_lock_depth() == 1) && mem_bitmap_pinnable(b);
         blit_pin pin;
         if (can_unlock) pin.pin(b, nullptr, nullptr);
+        bool oom = false;
         {
             gdi_unlock_scope unlock(can_unlock);
             int cw = std::min(d.w, b_snap.w);
-            std::vector<uint32_t> row((size_t)std::max(cw, 1));
-            for (long long py = 0; py < H; py++) {
+            gdi_buf<uint32_t> row;
+            if (cw > 0 && !row.alloc((size_t)cw)) oom = true;
+            for (long long py = 0; !oom && py < H; py++) {
                 long long y = H - 1 - py;
                 if (y < 0 || y >= b_snap.h) continue;
                 bitmap_to32(&b_snap, 0, (int)y, cw, 1, row.data(), cw);
@@ -1875,7 +1899,7 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
             free(rle_buf); free(rle_mask);
         }
         b_snap.top = nullptr;
-        return (int)H;
+        return oom ? 0 : (int)H;
     }
     long long H = d.h < 0 ? -(long long)d.h : d.h, lines = n, off;
     if (d.h > 0) { lines = std::min<long long>(lines, H - start); if (lines <= 0) return 0; off = 0; }
@@ -1897,20 +1921,23 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
     bool can_unlock = (tt_gdi_lock_depth() == 1) && mem_bitmap_pinnable(b);
     blit_pin pin;
     if (can_unlock) pin.pin(b, nullptr, nullptr);
+    bool oom = false;
     {
         gdi_unlock_scope unlock(can_unlock);
-        std::vector<uint32_t> row((size_t)std::max(cw, 1));
-        for (long long j = jlo; j < jhi; j++) {
+        bool same_fmt = view.bgra32() && b_snap.bgra32();
+        gdi_buf<uint32_t> row;
+        if (jlo < jhi && !same_fmt && cw > 0 && !row.alloc((size_t)cw)) oom = true;
+        for (long long j = jlo; !oom && j < jhi; j++) {
             long long y = d.h > 0 ? H - 1 - (start + j) : j + off;
             if (y < 0 || y >= b_snap.h) continue;
             view.top = (uint8_t *)bits + j * (long long)d.stride;
-            if (view.bgra32() && b_snap.bgra32()) tt_copy_short(b_snap.top + y * b_snap.pitch, view.top, (size_t)std::max(cw, 0) * 4);
-            else if (bitmap_to32(&view, 0, 0, cw, 1, row.data(), cw)) bitmap_from32(&b_snap, 0, (int)y, cw, 1, row.data(), cw);
+            if (same_fmt) tt_copy_short(b_snap.top + y * b_snap.pitch, view.top, (size_t)std::max(cw, 0) * 4);
+            else if (cw > 0 && bitmap_to32(&view, 0, 0, cw, 1, row.data(), cw)) bitmap_from32(&b_snap, 0, (int)y, cw, 1, row.data(), cw);
         }
         view.top = nullptr;
     }
     b_snap.top = nullptr;
-    return (int)lines;
+    return oom ? 0 : (int)lines;
 }
 extern "C" void tt_gdi_brush_resolve_pal(gdi_dc *dc, gdi_brush *b)
 {
