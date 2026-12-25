@@ -19,6 +19,7 @@
 #include "mf_ext.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <pthread.h>
 #include <time.h>
 #include <deque>
@@ -1954,12 +1955,13 @@ class Splitter final : public tt::Com<Splitter, IMFASFSplitter_> {
     struct Assembly { bool active = false; uint32_t object = 0, size = 0, pres = 0; bool key = false; std::vector<uint8_t> data; };
     struct Ready { WORD stream; LONGLONG time; bool key; std::vector<uint8_t> data; };
     static constexpr uint32_t MAX_OBJECT = 64u << 20;
+    static constexpr size_t MAX_PENDING = 64u << 20;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     bool init_ = false;
     DWORD flags_ = 0, psize_ = 0;
     QWORD preroll_ = 0;
     std::vector<WORD> all_, selected_;
-    std::vector<uint8_t> pending_;
+    tt::TryBuf pending_;
     std::map<WORD, Assembly> asm_;
     std::deque<Ready> ready_;
     uint32_t last_send_ = 0;
@@ -2007,7 +2009,7 @@ public:
         preroll_ = fp.preroll;
         all_ = nums;
         selected_ = nums;
-        pending_.clear(); asm_.clear(); ready_.clear();
+        pending_ = tt::TryBuf(); asm_.clear(); ready_.clear();
         return S_OK;
     }
     HRESULT WINAPI SetFlags(DWORD flags) override
@@ -2019,7 +2021,7 @@ public:
     }
     HRESULT WINAPI GetFlags(DWORD *flags) override
     {
-        if (!flags) return E_POINTER;
+        if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         DWORD fl;
         { tt::ScopedLock l(lock_); fl = flags_; }
         *flags = fl;
@@ -2044,7 +2046,8 @@ public:
     }
     HRESULT WINAPI GetSelectedStreams(WORD *nums, WORD *n) override
     {
-        if (!n) return E_POINTER;
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+        WORD cap = *n;
         std::vector<WORD> sel;
         {
             tt::ScopedLock l(lock_);
@@ -2052,7 +2055,7 @@ public:
             sel = selected_;
         }
         WORD need = (WORD)sel.size();
-        if (!nums || *n < need) { *n = need; return nums ? MF_E_BUFFERTOOSMALL : S_OK; }
+        if (!nums || cap < need) { *n = need; return nums ? MF_E_BUFFERTOOSMALL : S_OK; }
         if (need && !tt_mem_writable(nums, need * sizeof(WORD))) return E_INVALIDARG;
         if (need) memcpy(nums, sel.data(), need * sizeof(WORD));
         *n = need;
@@ -2061,42 +2064,48 @@ public:
     HRESULT WINAPI ParseData(IMFMediaBuffer_ *buf, DWORD offset, DWORD length) override
     {
         if (!buf) return E_POINTER;
+        if (!tt_probe_com_iface(buf, 5, true)) return E_INVALIDARG;
         {
             tt::ScopedLock l(lock_);
             if (!init_) return MF_E_NOT_INITIALIZED;
         }
         BYTE *data = nullptr;
         DWORD max = 0, cur = 0;
-        HRESULT hr = buf->Lock(&data, &max, &cur);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = buf->Lock(&data, &max, &cur); }
         if (hr < 0) return hr;
-        std::vector<uint8_t> copy;
+        tt::TryBuf copy;
         if (offset > cur || (length && length > cur - offset)) hr = E_INVALIDARG;
         else {
             DWORD n = length ? length : cur - offset;
-            if (n && (!data || !tt_mem_readable(data + offset, n))) hr = E_INVALIDARG;
-            else if (n) copy.assign(data + offset, data + offset + n);
+            if (n > MAX_PENDING) hr = E_OUTOFMEMORY;
+            else if (n && (!data || !tt_mem_readable(data + offset, n))) hr = E_INVALIDARG;
+            else if (n && !copy.append(data + offset, n)) hr = E_OUTOFMEMORY;
         }
-        buf->Unlock();
+        { tt::AppCall app; buf->Unlock(); }
         if (hr < 0) return hr;
         tt::ScopedLock l(lock_);
-        pending_.insert(pending_.end(), copy.begin(), copy.end());
+        if (!init_) return MF_E_NOT_INITIALIZED;
+        if (copy.size() > MAX_PENDING - pending_.size()) return E_OUTOFMEMORY;
+        if (!pending_.append(copy.data(), copy.size())) return E_OUTOFMEMORY;
         size_t at = 0;
         std::vector<Payload> payloads;
-        while (pending_.size() - at >= psize_) {
+        while (psize_ && pending_.size() - at >= psize_) {
             payloads.clear();
             uint32_t send = 0;
-            if (parse_packet(pending_.data() + at, psize_, &payloads, &send)) {   /* a bad packet is skipped, as Windows' */
+            if (parse_packet((const uint8_t *)pending_.data() + at, psize_, &payloads, &send)) {   /* a bad packet is skipped, as Windows' */
                 last_send_ = send;
                 for (const Payload &p : payloads) deliver(p);
             } else hr = MF_E_ASF_INVALIDDATA_;
             at += psize_;
         }
-        pending_.erase(pending_.begin(), pending_.begin() + (long)at);
+        if (at) pending_.drop_front(at);
         return hr;
     }
     HRESULT WINAPI GetNextSample(DWORD *status, WORD *num, IMFSample_ **out) override
     {
-        if (!status || !out) return E_POINTER;
+        if (!status || !tt_mem_writable(status, sizeof(*status)) || !tt_probe_out_ptr((void **)out)) return E_POINTER;
+        if (num && !tt_mem_writable(num, sizeof(*num))) return E_POINTER;
         *out = nullptr;
         *status = 0;
         Ready r;
@@ -2118,12 +2127,12 @@ public:
     HRESULT WINAPI Flush() override
     {
         tt::ScopedLock l(lock_);
-        pending_.clear(); asm_.clear(); ready_.clear();
+        pending_ = tt::TryBuf(); asm_.clear(); ready_.clear();
         return S_OK;
     }
     HRESULT WINAPI GetLastSendTime(DWORD *ms) override
     {
-        if (!ms) return E_POINTER;
+        if (!ms || !tt_mem_writable(ms, sizeof(*ms))) return E_POINTER;
         DWORD t;
         { tt::ScopedLock l(lock_); t = last_send_; }
         *ms = t;

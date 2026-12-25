@@ -1973,13 +1973,15 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     return ok ? 0 : 1;
 }
 
-bool job_running(const std::string &prefix)
+int try_lock_prefix(const std::string &prefix)
 {
-    int lk = open(lock_path(prefix).c_str(), O_RDWR | O_CLOEXEC);
-    if (lk < 0) return false;
-    bool busy = flock(lk, LOCK_EX | LOCK_NB) != 0;
-    close(lk);
-    return busy;
+    int lk;
+    do { lk = open(lock_path(prefix).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644); } while (lk < 0 && errno == EINTR);
+    if (lk < 0) return -1;
+    int r;
+    do { r = flock(lk, LOCK_EX | LOCK_NB); } while (r < 0 && errno == EINTR);
+    if (r != 0) { close(lk); return -1; }
+    return lk;
 }
 
 /* `titania --vcredist-job PREFIX [ID]`, detached from this process and from whatever it runs in: it
@@ -2148,15 +2150,21 @@ void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
             continue;
         }
         if (!exists(state_path(e, p))) continue;   /* prefixes from before: titania --install-vcredist */
+        State s0 = load_state(e, p);
+        if (!retry_due(s0, time(nullptr))) continue;
+        int lk = try_lock_prefix(p);
+        if (lk < 0) continue;   /* another installer or startup hook owns the prefix lock */
         State s = load_state(e, p);
         time_t now = time(nullptr);
-        if (!retry_due(s, now) || job_running(p)) continue;
-        bool first = s.state == "pending" && !s.time;   /* a new prefix's install that a Steam helper left (tt_redist_start) */
-        s.time = now;   /* other processes starting now do not retry as well */
-        save_state(e, p, s);
-        deferred[&e - ENTRIES] = first ? std::string("installing ") + e.poss + " into this new prefix in the background (TITANIA_VCREDIST=0 turns this off)"
-                                       : std::string("retrying the install of ") + e.poss + " into this prefix in the background";
-        deferred_set = true;
+        if (retry_due(s, now)) {
+            bool first = s.state == "pending" && !s.time;   /* a new prefix's install that a Steam helper left (tt_redist_start) */
+            s.time = now;   /* other processes starting now do not retry as well */
+            save_state(e, p, s);
+            deferred[&e - ENTRIES] = first ? std::string("installing ") + e.poss + " into this new prefix in the background (TITANIA_VCREDIST=0 turns this off)"
+                                           : std::string("retrying the install of ") + e.poss + " into this prefix in the background";
+            deferred_set = true;
+        }
+        close(lk);
     }
 }
 
@@ -2451,8 +2459,12 @@ int tt_redist_start(const char *const *names, int n, int at_start)
         for (int i = 0; i < N_ENTRIES; i++) {
             if (deferred[i].empty()) continue;
             if (helper) {
-                State s = load_state(ENTRIES[i], tt_prefix);
-                if (s.state == "pending" || s.state == "failed") { s.time = 0; save_state(ENTRIES[i], tt_prefix, s); }   /* not one done meanwhile */
+                int lk = try_lock_prefix(tt_prefix);
+                if (lk >= 0) {
+                    State s = load_state(ENTRIES[i], tt_prefix);
+                    if (s.state == "pending" || s.state == "failed") { s.time = 0; save_state(ENTRIES[i], tt_prefix, s); }   /* not one done meanwhile */
+                    close(lk);
+                }
                 TT_TRACE("redist %s: not started from Steam's helper %s\n", ENTRIES[i].id, tt_main_module->unix_path);
             } else spawn_job(ENTRIES[i], tt_prefix, deferred[i].c_str());
             deferred[i].clear();

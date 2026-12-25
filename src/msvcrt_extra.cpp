@@ -560,11 +560,13 @@ struct timeb32_ { int32_t time_; uint16_t millitm; int16_t timezone_, dstflag; }
 /* page: msvcrt.dll reads GetSystemTimeAsFileTime's clock, the UCRT the exact one (recorded, 26100) */
 static void now_timeb(int64_t *t, uint16_t *ms, int16_t *tz, int16_t *dst, bool page)
 {
-    struct timespec ts = tt_ft100_to_unix_timespec(page ? tt_kuser_system_time() : tt_now_ft100());
-    *t = ts.tv_sec; *ms = (uint16_t)(ts.tv_nsec / 1000000);
+    uint64_t ft = page ? tt_kuser_system_time() : tt_now_ft100();
+    int64_t sec = tt_ft100_to_unix_sec(ft);
+    *t = sec;
+    *ms = (uint16_t)((ft % (uint64_t)TT_FT_TICKS_PER_SEC) / 10000ULL);
     /* _timezone / 60 (minutes west, standard time) and the CRT's summer-time flag (bug: the host zone was
      * asked, so a TZ set by the program was ignored, and a 30-minute summer shift counted as 60) */
-    tt_crt_ftime_zone(ts.tv_sec, tz, dst);
+    tt_crt_ftime_zone(sec, tz, dst);
 }
 template <crt_dll D, class T, bool page> static CDECL int ftime_s(T *b)
 {

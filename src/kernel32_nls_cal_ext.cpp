@@ -104,7 +104,6 @@ constexpr DWORD MUI_LANGUAGE_ID_K2   = 0x00000004u;
 constexpr DWORD MUI_LANGUAGE_NAME_K2 = 0x00000008u;
 
 /* LZ errors */
-constexpr int LZERROR_BADINHANDLE_K2 = -1;
 
 /* Structs matching Windows ABI */
 struct SYSTEMTIME_K2 {
@@ -2861,74 +2860,6 @@ static WINAPI DWORD tt_GetProductName(WCHAR *lpProductName, DWORD *lpcchProductN
     return ERR_SUCCESS_K2;
 }
 
-static WINAPI int tt_LZCreateFileW(const WCHAR *lpszFileName, DWORD dwDesiredAccess,
-                                   DWORD dwShareMode, DWORD dwCreationDisposition,
-                                   WCHAR *lpszExpandedName)
-{
-    if (!lpszFileName) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
-        return LZERROR_BADINHANDLE_K2;
-    }
-    std::u16string fname;
-    if (!read_guest_wstr(lpszFileName, 32768, fname)) {
-        tt_set_last_error(ERR_NOACCESS_K2);
-        return LZERROR_BADINHANDLE_K2;
-    }
-    if (lpszExpandedName && !tt_probe_write(lpszExpandedName, (fname.size() + 1u) * sizeof(WCHAR))) {
-        tt_set_last_error(ERR_NOACCESS_K2);
-        return LZERROR_BADINHANDLE_K2;
-    }
-
-    static void *s_cf, *s_lzinit;
-    auto pCreate = k32_fn<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(&s_cf, "CreateFileW");
-    auto pLZInit = k32_fn<int (WINAPI *)(int)>(&s_lzinit, "LZInit");
-    if (!pCreate) {
-        tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED_K2);
-        return LZERROR_BADINHANDLE_K2;
-    }
-
-    HANDLE h = pCreate(lpszFileName, dwDesiredAccess, dwShareMode, nullptr,
-                       dwCreationDisposition, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (h == (HANDLE)(intptr_t)-1 && (dwDesiredAccess & 0x80000000u) && dwCreationDisposition == 3u /* OPEN_EXISTING */) {
-        /* Try packed name ("foo.txt" -> "foo.tx_", "foo" -> "foo._") in guest-heap scratch */
-        std::u16string packed = fname;
-        size_t base = packed.find_last_of(u"\\/:");
-        base = (base == std::u16string::npos) ? 0 : base + 1;
-        size_t dot = packed.rfind(u'.');
-        if (dot == std::u16string::npos || dot < base) packed += u"._";
-        else if (packed.size() - dot - 1 < 3) packed += u'_';
-        else packed.back() = u'_';
-
-        GuestBuf gp((packed.size() + 1u) * sizeof(WCHAR), true);
-        if (gp.ptr) {
-            memcpy(gp.ptr, packed.data(), packed.size() * sizeof(WCHAR));
-            h = pCreate((LPCWSTR)gp.ptr, dwDesiredAccess, dwShareMode, nullptr,
-                        dwCreationDisposition, 0x80u, nullptr);
-        }
-    }
-    if (h == (HANDLE)(intptr_t)-1) return LZERROR_BADINHANDLE_K2;
-
-    if (lpszExpandedName) {
-        memcpy(lpszExpandedName, fname.data(), fname.size() * sizeof(WCHAR));
-        lpszExpandedName[fname.size()] = 0;
-    }
-
-    int fd = (int)(intptr_t)h;
-    if ((dwDesiredAccess & 0x80000000u) && !(dwDesiredAccess & 0x40000000u) && pLZInit) {
-        int lzh = pLZInit(fd);
-        if (lzh >= 0) return lzh;
-    }
-    return fd;
-}
-
-static WINAPI void tt_LZCloseFile(int hFile)
-{
-    SaveLastError sle;
-    static void *s_lzc;
-    auto pLZClose = k32_fn<void (WINAPI *)(int)>(&s_lzc, "LZClose");
-    if (pLZClose) pLZClose(hFile);
-}
-
 static WINAPI BOOL tt_QueryNumberOfEventLogRecords(HANDLE hEventLog, DWORD *NumberOfRecords)
 {
     if (!NumberOfRecords) {
@@ -3039,8 +2970,6 @@ TT_EXPORTS("kernel32", kernel32_nls_cal_ext,
     TT_X(EnumerateLocalComputerNamesW),
     TT_X(GetComPlusPackageInstallStatus),
     TT_X(GetProductName),
-    TT_X(LZCloseFile),
-    TT_X(LZCreateFileW),
     TT_X(QueryNumberOfEventLogRecords),
     TT_X(QueryOldestEventLogRecord),
     TT_X(QueryWin31IniFilesMappedToRegistry),

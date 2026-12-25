@@ -1872,6 +1872,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
     const int look = tt_session_look_ms();
     while (!stop_requested.load(std::memory_order_acquire)) {
         int64_t now = time(nullptr), mono = mono_s(), now_m = mono_ms();
+        if (last_tick > now && last_tick - now > 1) { reload(now); last_tick = now; }
         /* sleep on descriptors (listen_fd, stop_ev_fd, running task pidfds) until next trigger, limit, or session look */
         int64_t wait_ms = idle ? look : 2 * look;
         for (Watch &w : watched) for (int64_t x : w.next) if (x < TS_NEVER) {
@@ -1907,6 +1908,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
             }
         }
         now = time(nullptr);
+        if (last_tick > now && last_tick - now > 1) reload(now);
         reap();
         fire_due(now);
         last_tick = now;

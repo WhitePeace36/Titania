@@ -1577,8 +1577,8 @@ public:
         HRESULT WINAPI OwningDoc(void **ppDoc) override { return e_->host_->host_qi_doc(IID_IHTMLDocument2_dc, ppDoc); }
         HRESULT WINAPI CreateChangeLog(tt::IUnknown *, void **p, BOOL, BOOL) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI RegisterForDirtyRange(tt::IUnknown *, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return E_NOTIMPL; }
-        HRESULT WINAPI UnRegisterForDirtyRange(DWORD) override { return S_OK; }
-        HRESULT WINAPI GetAndClearDirtyRange(DWORD, void *, void *) override { return S_OK; }
+        HRESULT WINAPI UnRegisterForDirtyRange(DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetAndClearDirtyRange(DWORD, void *, void *) override { return E_NOTIMPL; }
         LONG    WINAPI GetVersionNumber() override { return 1; }
         HRESULT WINAPI GetMasterElement(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
     };

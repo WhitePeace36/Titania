@@ -4232,6 +4232,13 @@ struct D3DExecBufDesc_ {
     DWORD dwSize, dwFlags, dwCaps, dwBufferSize;
     void *lpData;
 };
+struct D3DExecuteData_ {
+    DWORD dwSize, dwVertexOffset, dwVertexCount, dwInstructionOffset, dwInstructionLength, dwHVertexOffset;
+    DWORD dsFlags, dsStatus;
+    LONG  drExtent[4];
+};
+static_assert(sizeof(D3DExecuteData_) == 48, "D3DEXECUTEDATA layout");
+
 struct ID3DExecBuf_ : tt::IUnknown {
     virtual HRESULT WINAPI Initialize(void *, void *) = 0;
     virtual HRESULT WINAPI Lock(D3DExecBufDesc_ *desc) = 0;
@@ -4243,9 +4250,12 @@ struct ID3DExecBuf_ : tt::IUnknown {
 };
 class D3DExecBufImpl final : public tt::Com<D3DExecBufImpl, ID3DExecBuf_> {
 public:
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<BYTE> data_;
     DWORD caps_ = 1;
-    D3DExecBufImpl(size_t sz, DWORD caps) : data_(sz, 0), caps_(caps) {}
+    D3DExecuteData_ exec_data_{};
+    D3DExecBufImpl(size_t sz, DWORD caps) : data_(sz, 0), caps_(caps) { exec_data_.dwSize = sizeof(D3DExecuteData_); }
+    ~D3DExecBufImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         static constexpr GUID IID_ID3DExecBuf_ = { 0x4417c145, 0x33ad, 0x11cf, { 0x81, 0x6f, 0x00, 0x00, 0xc0, 0x20, 0x15, 0x6e } };
@@ -4262,9 +4272,34 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Unlock() override { return S_OK; }
-    HRESULT WINAPI SetExecuteData(void *) override { return S_OK; }
-    HRESULT WINAPI GetExecuteData(void *) override { return S_OK; }
-    HRESULT WINAPI Validate(DWORD *, void *, void *, DWORD) override { return S_OK; }
+    HRESULT WINAPI SetExecuteData(void *data) override
+    {
+        if (!data || !tt_mem_readable(data, sizeof(D3DExecuteData_))) return E_INVALIDARG;
+        D3DExecuteData_ ed{};
+        memcpy(&ed, data, sizeof(ed));
+        if (ed.dwSize < sizeof(D3DExecuteData_)) return E_INVALIDARG;
+        ed.dwSize = sizeof(D3DExecuteData_);
+        tt::ScopedLock l(mu_);
+        exec_data_ = ed;
+        return S_OK;
+    }
+    HRESULT WINAPI GetExecuteData(void *data) override
+    {
+        if (!data || !tt_mem_writable(data, sizeof(D3DExecuteData_))) return E_INVALIDARG;
+        DWORD sz = 0;
+        memcpy(&sz, data, sizeof(sz));
+        if (sz && sz < sizeof(D3DExecuteData_)) return E_INVALIDARG;
+        D3DExecuteData_ ed{};
+        { tt::ScopedLock l(mu_); ed = exec_data_; }
+        memcpy(data, &ed, sizeof(ed));
+        return S_OK;
+    }
+    HRESULT WINAPI Validate(DWORD *off, void *, void *, DWORD) override
+    {
+        if (off && !tt_mem_writable(off, sizeof(*off))) return E_INVALIDARG;
+        if (off) *off = 0;
+        return S_OK;
+    }
     HRESULT WINAPI Optimize(DWORD) override { return S_OK; }
 };
 
@@ -4355,10 +4390,79 @@ class D3DRM_D3DDevice1 final {
             }
         }
     };
+    struct Mat4_ { float m[16]; };
+    struct D3DClipStatus_ { DWORD dwFlags, dwStatus; float minx, maxx, miny, maxy, minz, maxz; };
+    struct DDPixelFormat_ { DWORD dwSize, dwFlags, dwFourCC, dwRGBBitCount, dwRBitMask, dwGBitMask, dwBBitMask, dwRGBAlphaBitMask; };
+    struct DDSurfDesc_ {
+        DWORD dwSize, dwFlags, dwHeight, dwWidth;
+        LONG  lPitch;
+        DWORD dwBackBufferCount, dwMipMapCount, dwAlphaBitDepth, dwReserved;
+        void *lpSurface;
+        DWORD ck[8];
+        DDPixelFormat_ ddpfPixelFormat;
+        DWORD ddsCaps;
+    };
+    static_assert(sizeof(D3DClipStatus_) == 32, "D3DCLIPSTATUS layout");
+    static_assert(sizeof(DDPixelFormat_) == 32, "DDPIXELFORMAT layout");
+    static_assert(sizeof(DDSurfDesc_) == (TT_64 ? 120 : 108), "DDSURFACEDESC layout");
+
+    static Mat4_ identity_mat4()
+    {
+        Mat4_ r{};
+        r.m[0] = r.m[5] = r.m[10] = r.m[15] = 1.0f;
+        return r;
+    }
+    static Mat4_ mul_mat4(const Mat4_ &a, const Mat4_ &b)
+    {
+        Mat4_ r{};
+        for (int row = 0; row < 4; ++row)
+            for (int col = 0; col < 4; ++col) {
+                float s = 0.0f;
+                for (int k = 0; k < 4; ++k) s += a.m[row * 4 + k] * b.m[k * 4 + col];
+                r.m[row * 4 + col] = s;
+            }
+        return r;
+    }
+
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     SurfHolder *surf_ = nullptr;
     std::vector<ComBox<tt::IUnknown>> vps_;
     ComBox<tt::IUnknown> cur_vp_;
+    std::unordered_map<DWORD, Mat4_> matrices_;
+    std::unordered_map<DWORD, Mat4_> transforms_;
+    D3DClipStatus_ clip_status_{};
+
+    HRESULT enum_tex_formats(void *cb_p, void *ctx, bool pf_only)
+    {
+        if (!cb_p || !tt_mem_readable(cb_p, 1)) return E_INVALIDARG;
+        static constexpr DDPixelFormat_ fmts[] = {
+            { sizeof(DDPixelFormat_), 0x40u,        0, 32, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0 },
+            { sizeof(DDPixelFormat_), 0x41u,        0, 32, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u },
+            { sizeof(DDPixelFormat_), 0x40u,        0, 16, 0xF800u,     0x07E0u,     0x001Fu,     0 },
+            { sizeof(DDPixelFormat_), 0x41u,        0, 16, 0x7C00u,     0x03E0u,     0x001Fu,     0x8000u },
+            { sizeof(DDPixelFormat_), 0x41u,        0, 16, 0x0F00u,     0x00F0u,     0x000Fu,     0xF000u },
+            { sizeof(DDPixelFormat_), 0x40u,        0, 24, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0 },
+        };
+        grab_ref();
+        for (const auto &pf : fmts) {
+            HRESULT r = 0;
+            if (pf_only) {
+                typedef HRESULT (WINAPI *cb_pf_t)(DDPixelFormat_ *, void *);
+                DDPixelFormat_ local = pf;
+                { tt::AppCall app; r = ((cb_pf_t)cb_p)(&local, ctx); }
+            } else {
+                typedef HRESULT (WINAPI *cb_sd_t)(DDSurfDesc_ *, void *);
+                DDSurfDesc_ sd{};
+                sd.dwSize = sizeof(DDSurfDesc_);
+                sd.dwFlags = 0x1000u /* DDSD_PIXELFORMAT */;
+                sd.ddpfPixelFormat = pf;
+                { tt::AppCall app; r = ((cb_sd_t)cb_p)(&sd, ctx); }
+            }
+            if (r == 0 /* D3DENUMRET_CANCEL */) break;
+        }
+        release();
+        return S_OK;
+    }
 
     SurfHolder *get_surf_holder()
     {
@@ -4596,16 +4700,45 @@ public:
         HRESULT WINAPI NextViewport(void *ref, void **out, DWORD fl) override { return p->next_vp(ref, out, fl); }
         HRESULT WINAPI Pick(void *eb, void *vp, DWORD, void *rect) override { return (eb && vp && rect && tt_mem_readable(rect, 16)) ? S_OK : E_INVALIDARG; }
         HRESULT WINAPI GetPickRecords(DWORD *cnt, void *) override { if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG; *cnt = 0; return S_OK; }
-        HRESULT WINAPI EnumTextureFormats(void *, void *) override { return S_OK; }
+        HRESULT WINAPI EnumTextureFormats(void *cb, void *ctx) override { return p->enum_tex_formats(cb, ctx, false); }
         HRESULT WINAPI CreateMatrix(DWORD *h) override
         {
             if (!h || !tt_mem_writable(h, sizeof(*h))) return E_INVALIDARG;
-            *h = p->next_mat_.fetch_add(1, std::memory_order_relaxed);
+            DWORD id = p->next_mat_.fetch_add(1, std::memory_order_relaxed);
+            if (!id) id = p->next_mat_.fetch_add(1, std::memory_order_relaxed);
+            { tt::ScopedLock l(p->mu_); p->matrices_[id] = identity_mat4(); }
+            *h = id;
             return S_OK;
         }
-        HRESULT WINAPI SetMatrix(DWORD, void *) override { return S_OK; }
-        HRESULT WINAPI GetMatrix(DWORD, void *) override { return S_OK; }
-        HRESULT WINAPI DeleteMatrix(DWORD) override { return S_OK; }
+        HRESULT WINAPI SetMatrix(DWORD h, void *mat) override
+        {
+            if (!mat || !tt_mem_readable(mat, sizeof(Mat4_))) return E_INVALIDARG;
+            Mat4_ m{};
+            memcpy(&m, mat, sizeof(m));
+            tt::ScopedLock l(p->mu_);
+            auto it = p->matrices_.find(h);
+            if (it == p->matrices_.end()) return E_INVALIDARG;
+            it->second = m;
+            return S_OK;
+        }
+        HRESULT WINAPI GetMatrix(DWORD h, void *mat) override
+        {
+            if (!mat || !tt_mem_writable(mat, sizeof(Mat4_))) return E_INVALIDARG;
+            Mat4_ m{};
+            {
+                tt::ScopedLock l(p->mu_);
+                auto it = p->matrices_.find(h);
+                if (it == p->matrices_.end()) return E_INVALIDARG;
+                m = it->second;
+            }
+            memcpy(mat, &m, sizeof(m));
+            return S_OK;
+        }
+        HRESULT WINAPI DeleteMatrix(DWORD h) override
+        {
+            tt::ScopedLock l(p->mu_);
+            return p->matrices_.erase(h) ? S_OK : E_INVALIDARG;
+        }
         HRESULT WINAPI BeginScene() override { return S_OK; }
         HRESULT WINAPI EndScene() override { return S_OK; }
         HRESULT WINAPI GetDirect3D(void **out) override { return p->get_d3d(out); }
@@ -4622,7 +4755,7 @@ public:
         HRESULT WINAPI AddViewport(void *vp) override { return p->add_vp(vp); }
         HRESULT WINAPI DeleteViewport(void *vp) override { return p->del_vp(vp); }
         HRESULT WINAPI NextViewport(void *ref, void **out, DWORD fl) override { return p->next_vp(ref, out, fl); }
-        HRESULT WINAPI EnumTextureFormats(void *, void *) override { return S_OK; }
+        HRESULT WINAPI EnumTextureFormats(void *cb, void *ctx) override { return p->enum_tex_formats(cb, ctx, false); }
         HRESULT WINAPI BeginScene() override { return S_OK; }
         HRESULT WINAPI EndScene() override { return S_OK; }
         HRESULT WINAPI GetDirect3D(void **out) override { return p->get_d3d(out); }
@@ -4639,13 +4772,57 @@ public:
         HRESULT WINAPI SetRenderState(DWORD, DWORD) override { return S_OK; }
         HRESULT WINAPI GetLightState(DWORD, DWORD *v) override { if (v && tt_mem_writable(v, 4)) *v = 0; return S_OK; }
         HRESULT WINAPI SetLightState(DWORD, DWORD) override { return S_OK; }
-        HRESULT WINAPI SetTransform(DWORD, void *) override { return S_OK; }
-        HRESULT WINAPI GetTransform(DWORD, void *) override { return S_OK; }
-        HRESULT WINAPI MultiplyTransform(DWORD, void *) override { return S_OK; }
+        HRESULT WINAPI SetTransform(DWORD state, void *mat) override
+        {
+            if (!mat || !tt_mem_readable(mat, sizeof(Mat4_))) return E_INVALIDARG;
+            Mat4_ m{};
+            memcpy(&m, mat, sizeof(m));
+            tt::ScopedLock l(p->mu_);
+            p->transforms_[state] = m;
+            return S_OK;
+        }
+        HRESULT WINAPI GetTransform(DWORD state, void *mat) override
+        {
+            if (!mat || !tt_mem_writable(mat, sizeof(Mat4_))) return E_INVALIDARG;
+            Mat4_ m{};
+            {
+                tt::ScopedLock l(p->mu_);
+                auto it = p->transforms_.find(state);
+                m = (it != p->transforms_.end()) ? it->second : identity_mat4();
+            }
+            memcpy(mat, &m, sizeof(m));
+            return S_OK;
+        }
+        HRESULT WINAPI MultiplyTransform(DWORD state, void *mat) override
+        {
+            if (!mat || !tt_mem_readable(mat, sizeof(Mat4_))) return E_INVALIDARG;
+            Mat4_ rhs{};
+            memcpy(&rhs, mat, sizeof(rhs));
+            tt::ScopedLock l(p->mu_);
+            auto it = p->transforms_.find(state);
+            Mat4_ cur = (it != p->transforms_.end()) ? it->second : identity_mat4();
+            p->transforms_[state] = mul_mat4(rhs, cur);
+            return S_OK;
+        }
         HRESULT WINAPI DrawPrimitive(DWORD, DWORD, void *, DWORD, DWORD) override { return S_OK; }
         HRESULT WINAPI DrawIndexedPrimitive(DWORD, DWORD, void *, DWORD, WORD *, DWORD, DWORD) override { return S_OK; }
-        HRESULT WINAPI SetClipStatus(void *) override { return S_OK; }
-        HRESULT WINAPI GetClipStatus(void *) override { return S_OK; }
+        HRESULT WINAPI SetClipStatus(void *cs) override
+        {
+            if (!cs || !tt_mem_readable(cs, sizeof(D3DClipStatus_))) return E_INVALIDARG;
+            D3DClipStatus_ v{};
+            memcpy(&v, cs, sizeof(v));
+            tt::ScopedLock l(p->mu_);
+            p->clip_status_ = v;
+            return S_OK;
+        }
+        HRESULT WINAPI GetClipStatus(void *cs) override
+        {
+            if (!cs || !tt_mem_writable(cs, sizeof(D3DClipStatus_))) return E_INVALIDARG;
+            D3DClipStatus_ v{};
+            { tt::ScopedLock l(p->mu_); v = p->clip_status_; }
+            memcpy(cs, &v, sizeof(v));
+            return S_OK;
+        }
     } i2;
 
     struct V3 final : ID3DDevice3_ {
@@ -4658,7 +4835,7 @@ public:
         HRESULT WINAPI AddViewport(void *vp) override { return p->add_vp(vp); }
         HRESULT WINAPI DeleteViewport(void *vp) override { return p->del_vp(vp); }
         HRESULT WINAPI NextViewport(void *ref, void **out, DWORD fl) override { return p->next_vp(ref, out, fl); }
-        HRESULT WINAPI EnumTextureFormats(void *, void *) override { return S_OK; }
+        HRESULT WINAPI EnumTextureFormats(void *cb, void *ctx) override { return p->enum_tex_formats(cb, ctx, true); }
         HRESULT WINAPI BeginScene() override { return S_OK; }
         HRESULT WINAPI EndScene() override { return S_OK; }
         HRESULT WINAPI GetDirect3D(void **out) override { return p->get_d3d(out); }

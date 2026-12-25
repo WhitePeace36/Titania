@@ -3,6 +3,7 @@
  * Trusted Domain, SAFER, EFS raw backup/restore, WCT, and SHA-1/MD4 APIs.
  */
 #include "security_internal.h"
+#include "file_internal.h"
 #include "util/actrl.h"
 #include "util/ascii.h"
 #include "util/filetime.h"
@@ -3430,10 +3431,16 @@ static BOOL encrypt_file_utf8(const char *f)
 {
     if (!f || !*f) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     char *u = tt_win_to_unix(f);
+    if (!u) { tt_set_last_error(ERR_PATH_NOT_FOUND_); return FALSE; }
     struct stat st{};
-    bool ok = u && stat(u, &st) == 0;
+    if (stat(u, &st) != 0) {
+        int e = errno;
+        DWORD err = tt_path_error(u, e);
+        free(u);
+        tt_set_last_error(err);
+        return FALSE;
+    }
     free(u);
-    if (!ok) { tt_set_last_error(errno == ENOTDIR ? ERR_PATH_NOT_FOUND_ : ERR_FILE_NOT_FOUND_); return FALSE; }
     /* Matches FileEncryptionStatusW reporting FILE_SYSTEM_NOT_SUPPORT on Linux drives. */
     tt_set_last_error(ERR_NOT_SUPPORTED_);
     return FALSE;

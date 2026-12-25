@@ -1881,9 +1881,121 @@ struct MimeBodyImpl final : IMimeBody_sat {
         pthread_mutex_unlock(&mu_);
         return erased ? S_OK : MIME_E_NOT_FOUND_;
     }
-    HRESULT WINAPI CopyProps(ULONG, LPCSTR *, void *) override { return S_OK; }
-    HRESULT WINAPI MoveProps(ULONG, LPCSTR *, void *) override { return S_OK; }
-    HRESULT WINAPI DeleteExcept(ULONG, LPCSTR *) override { return S_OK; }
+    HRESULT copy_props_impl(ULONG cNames, LPCSTR *prgszName, void *pPropertySet, std::vector<std::string> *moved_out) {
+        if (!pPropertySet || !tt_probe_com_iface(pPropertySet, 13, true)) return E_INVALIDARG;
+        if (cNames > 4096) return E_INVALIDARG;
+        std::vector<std::pair<std::string, DWORD>> req;
+        if (cNames > 0) {
+            if (!prgszName || !tt_mem_readable(prgszName, (size_t)cNames * sizeof(LPCSTR))) return E_INVALIDARG;
+            req.reserve(cNames);
+            for (ULONG i = 0; i < cNames; i++) {
+                LPCSTR raw = nullptr;
+                memcpy(&raw, prgszName + i, sizeof(raw));
+                std::string name;
+                DWORD pid = 0;
+                HRESULT err = E_INVALIDARG;
+                if (!mime_resolve_prop_name(raw, name, &pid, &err)) return err;
+                req.emplace_back(std::move(name), pid);
+            }
+        }
+        std::vector<std::pair<std::string, std::string>> to_copy;
+        pthread_mutex_lock(&mu_);
+        if (cNames == 0) {
+            to_copy = headers_;
+            auto has_hdr = [&](const char *n) {
+                for (const auto &kv : to_copy) if (!strcasecmp(kv.first.c_str(), n)) return true;
+                return false;
+            };
+            if (!has_hdr("Content-Type") && !pri_type_.empty() && !sub_type_.empty())
+                to_copy.emplace_back("Content-Type", pri_type_ + "/" + sub_type_);
+            if (!has_hdr("Content-Transfer-Encoding") && !cte_str_.empty())
+                to_copy.emplace_back("Content-Transfer-Encoding", cte_str_);
+        } else {
+            for (const auto &r : req) {
+                bool found = false;
+                for (const auto &kv : headers_) {
+                    if (!strcasecmp(kv.first.c_str(), r.first.c_str())) {
+                        to_copy.push_back(kv);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && r.second == 18 && !pri_type_.empty() && !sub_type_.empty())
+                    to_copy.emplace_back("Content-Type", pri_type_ + "/" + sub_type_);
+                else if (!found && r.second == 19 && !cte_str_.empty())
+                    to_copy.emplace_back("Content-Transfer-Encoding", cte_str_);
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        auto *dst = static_cast<IMimePropertySet_sat *>(pPropertySet);
+        for (const auto &kv : to_copy) {
+            MIME_PROPVARIANT_ pv{};
+            pv.vt = 30; /* VT_LPSTR */
+            pv.pszVal = const_cast<LPSTR>(kv.second.c_str());
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = dst->SetProp(kv.first.c_str(), 0, &pv); }
+            if (FAILED(hr)) return hr;
+            if (moved_out) moved_out->push_back(kv.first);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI CopyProps(ULONG cNames, LPCSTR *prgszName, void *pPropertySet) override {
+        return copy_props_impl(cNames, prgszName, pPropertySet, nullptr);
+    }
+    HRESULT WINAPI MoveProps(ULONG cNames, LPCSTR *prgszName, void *pPropertySet) override {
+        std::vector<std::string> moved;
+        HRESULT hr = copy_props_impl(cNames, prgszName, pPropertySet, &moved);
+        if (FAILED(hr)) return hr;
+        if (!moved.empty()) {
+            pthread_mutex_lock(&mu_);
+            for (const auto &name : moved) {
+                for (auto it = headers_.begin(); it != headers_.end(); ) {
+                    if (!strcasecmp(it->first.c_str(), name.c_str())) { it = headers_.erase(it); dirty_ = true; }
+                    else ++it;
+                }
+                if (!strcasecmp(name.c_str(), "Content-Type")) { pri_type_.clear(); sub_type_.clear(); dirty_ = true; }
+                else if (!strcasecmp(name.c_str(), "Content-Transfer-Encoding")) { cte_str_.clear(); dirty_ = true; }
+            }
+            pthread_mutex_unlock(&mu_);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI DeleteExcept(ULONG cNames, LPCSTR *prgszName) override {
+        if (cNames > 4096) return E_INVALIDARG;
+        std::vector<std::pair<std::string, DWORD>> keep;
+        if (cNames > 0) {
+            if (!prgszName || !tt_mem_readable(prgszName, (size_t)cNames * sizeof(LPCSTR))) return E_INVALIDARG;
+            keep.reserve(cNames);
+            for (ULONG i = 0; i < cNames; i++) {
+                LPCSTR raw = nullptr;
+                memcpy(&raw, prgszName + i, sizeof(raw));
+                std::string name;
+                DWORD pid = 0;
+                HRESULT err = E_INVALIDARG;
+                if (!mime_resolve_prop_name(raw, name, &pid, &err)) return err;
+                keep.emplace_back(std::move(name), pid);
+            }
+        }
+        auto kept = [&](const char *n, DWORD pid) {
+            for (const auto &k : keep) {
+                if ((pid && k.second == pid) || !strcasecmp(k.first.c_str(), n)) return true;
+            }
+            return false;
+        };
+        pthread_mutex_lock(&mu_);
+        for (auto it = headers_.begin(); it != headers_.end(); ) {
+            if (!kept(it->first.c_str(), 0)) { it = headers_.erase(it); dirty_ = true; }
+            else ++it;
+        }
+        if (!kept("Content-Type", 18) && (!pri_type_.empty() || !sub_type_.empty())) {
+            pri_type_.clear(); sub_type_.clear(); dirty_ = true;
+        }
+        if (!kept("Content-Transfer-Encoding", 19) && !cte_str_.empty()) {
+            cte_str_.clear(); dirty_ = true;
+        }
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI QueryProp(LPCSTR, LPCSTR, BYTE, BYTE) override { return S_FALSE; }
     HRESULT WINAPI GetCharset(HANDLE *ph) override {
         if (!ph || !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
@@ -2149,7 +2261,36 @@ struct MimeBodyImpl final : IMimeBody_sat {
         old.reset();
         return S_OK;
     }
-    HRESULT WINAPI CopyTo(void *) override { return S_OK; }
+    HRESULT WINAPI CopyTo(void *pBody) override {
+        if (!pBody || !tt_probe_com_iface(pBody, 39, true)) return E_INVALIDARG;
+        if (pBody == static_cast<void *>(this)) return S_OK;
+        HRESULT hr = CopyProps(0, nullptr, pBody);
+        if (FAILED(hr)) return hr;
+        bool has_d = false;
+        DWORD enc = 4;
+        std::string pri, sub;
+        pthread_mutex_lock(&mu_);
+        has_d = has_data_;
+        enc = encoding_;
+        pri = pri_type_;
+        sub = sub_type_;
+        pthread_mutex_unlock(&mu_);
+        auto *dst = static_cast<IMimeBody_sat *>(pBody);
+        if (has_d) {
+            IStream_sat *stm = nullptr;
+            hr = GetData(enc, &stm);
+            if (FAILED(hr)) return hr;
+            {
+                tt::AppCall app;
+                hr = dst->SetData(enc, pri.empty() ? nullptr : pri.c_str(),
+                                  sub.empty() ? nullptr : sub.c_str(), IID_IStream_, stm);
+            }
+            stm->Release();
+            return hr;
+        }
+        { tt::AppCall app; hr = dst->EmptyData(); }
+        return hr;
+    }
     HRESULT WINAPI GetTransmitInfo(void *pTransmitInfo) override {
         if (!pTransmitInfo || !tt_mem_writable(pTransmitInfo, sizeof(MIMETRANSMITINFO_))) return E_INVALIDARG;
         MIMETRANSMITINFO_ ti{};
@@ -3478,7 +3619,16 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return S_OK;
     }
     HRESULT WINAPI GetSender(void *) override { return MIME_E_NOT_FOUND_; }
-    HRESULT WINAPI GetAddressTypes(DWORD, DWORD, void *) override { return S_OK; }
+    HRESULT WINAPI GetAddressTypes(DWORD dwAdrTypes, DWORD dwProps, void *pList) override {
+        if (!pList || !tt_mem_writable(pList, sizeof(ADDRESSLIST_SAT))) return E_INVALIDARG;
+        void *tbl_v = nullptr;
+        HRESULT hr = GetAddressTable(&tbl_v);
+        if (FAILED(hr)) return hr;
+        auto *tbl = static_cast<IMimeAddressTable_sat *>(tbl_v);
+        hr = tbl->GetTypes(dwAdrTypes, dwProps, static_cast<ADDRESSLIST_SAT *>(pList));
+        tbl->Release();
+        return hr;
+    }
     HRESULT WINAPI GetAddressFormat(DWORD, DWORD, LPSTR *p) override { if (p) *p = nullptr; return MIME_E_NO_DATA_; }
     HRESULT WINAPI EnumAddressTypes(DWORD dwAdrTypes, DWORD dwProps, void **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;

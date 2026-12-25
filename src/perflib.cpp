@@ -404,19 +404,22 @@ static void fill_perf_timestamps(PerfDataHeader &hdr)
 {
     hdr.PerfTimeStamp = (LONGLONG)tt_qpc_fast_100ns();
     hdr.PerfFreq = 10000000LL;
-    hdr.PerfTime100NSec = (LONGLONG)tt_kuser_system_time();
-    struct timespec ts = tt_ft100_to_unix_timespec((uint64_t)hdr.PerfTime100NSec);
-    struct tm tm_utc = {};
-    if (gmtime_r(&ts.tv_sec, &tm_utc)) {
-        hdr.SystemTime.wYear = (WORD)(tm_utc.tm_year + 1900);
-        hdr.SystemTime.wMonth = (WORD)(tm_utc.tm_mon + 1);
-        hdr.SystemTime.wDayOfWeek = (WORD)tm_utc.tm_wday;
-        hdr.SystemTime.wDay = (WORD)tm_utc.tm_mday;
-        hdr.SystemTime.wHour = (WORD)tm_utc.tm_hour;
-        hdr.SystemTime.wMinute = (WORD)tm_utc.tm_min;
-        hdr.SystemTime.wSecond = (WORD)tm_utc.tm_sec;
-    }
-    hdr.SystemTime.wMilliseconds = (WORD)(ts.tv_nsec / 1000000);
+    uint64_t ft = tt_kuser_system_time();
+    hdr.PerfTime100NSec = (LONGLONG)ft;
+    int64_t sec = tt_ft100_to_unix_sec(ft);
+    int64_t days = sec >= 0 ? sec / 86400LL : (sec - 86399LL) / 86400LL;
+    int64_t rem = sec - days * 86400LL;
+    int64_t y = 0;
+    int m = 0, d = 0;
+    tt_civil_from_days(days, &y, &m, &d);
+    hdr.SystemTime.wYear = (WORD)y;
+    hdr.SystemTime.wMonth = (WORD)m;
+    hdr.SystemTime.wDayOfWeek = (WORD)(((days % 7) + 11) % 7); /* 1970-01-01 = Thursday (4) */
+    hdr.SystemTime.wDay = (WORD)d;
+    hdr.SystemTime.wHour = (WORD)(rem / 3600);
+    hdr.SystemTime.wMinute = (WORD)((rem % 3600) / 60);
+    hdr.SystemTime.wSecond = (WORD)(rem % 60);
+    hdr.SystemTime.wMilliseconds = (WORD)((ft % (uint64_t)TT_FT_TICKS_PER_SEC) / 10000ULL);
 }
 
 } /* anonymous namespace */

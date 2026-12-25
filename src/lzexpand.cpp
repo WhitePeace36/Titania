@@ -472,6 +472,22 @@ static WINAPI int tt_LZOpenFileW(const WCHAR *fn, OFSTRUCT_ *ofs, WORD mode)
     if (!fn || !ofs) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LZERROR_BADINHANDLE; }
     return lz_open((const char16_t *)fn, ofs, mode);
 }
+static void apply_expanded_char(std::u16string &name, char last)
+{
+    bool lower = true;                                  /* Win32 MakeExpandedName: lowercase only if no uppercase letters in path */
+    for (char16_t c : name) if (c >= u'A' && c <= u'Z') { lower = false; break; }
+    if (isalpha((unsigned char)last)) last = (char)(lower ? tolower((unsigned char)last) : toupper((unsigned char)last));
+    size_t dot = name.rfind(u'.');
+    if (dot != std::u16string::npos && dot >= name_base(name)) {
+        if (dot + 1 == name.size()) name.erase(dot);
+        else if (name.back() == u'_') {
+            char16_t c = 0;
+            if (last) tt_mb_to_utf16(tt_file_cp(), &last, 1, (WCHAR *)&c, 1);
+            if (c) name.back() = c;
+            else name.erase(dot + 2 == name.size() ? dot : name.size() - 1);   /* "x._" -> "x" */
+        }
+    }
+}
 /* name: the packed file's, changed to the unpacked one's */
 static int expanded_name(std::u16string &name)
 {
@@ -481,21 +497,7 @@ static int expanded_name(std::u16string &name)
     char last = 0; DWORD len = 0;
     int r = read_header(fd, &last, &len);
     api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(fd));
-    if (r > 0) {
-        bool lower = true;                                  /* Win32 MakeExpandedName: lowercase only if no uppercase letters in path */
-        for (char16_t c : name) if (c >= u'A' && c <= u'Z') { lower = false; break; }
-        if (isalpha((unsigned char)last)) last = (char)(lower ? tolower((unsigned char)last) : toupper((unsigned char)last));
-        size_t dot = name.rfind(u'.');
-        if (dot != std::u16string::npos && dot >= name_base(name)) {
-            if (dot + 1 == name.size()) name.erase(dot);
-            else if (name.back() == u'_') {
-                char16_t c = 0;
-                if (last) tt_mb_to_utf16(tt_file_cp(), &last, 1, (WCHAR *)&c, 1);
-                if (c) name.back() = c;
-                else name.erase(dot + 2 == name.size() ? dot : name.size() - 1);   /* "x._" -> "x" */
-            }
-        }
-    }
+    if (r > 0) apply_expanded_char(name, last);
     return 1;
 }
 static WINAPI int tt_GetExpandedNameA(const char *in, char *out)
@@ -519,20 +521,46 @@ static WINAPI int tt_GetExpandedNameW(const WCHAR *in, WCHAR *out)
 static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share, DWORD disp, WCHAR *out_name)
 {
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LZERROR_BADINHANDLE; }
-    if (out_name && !tt_mem_writable(out_name, 260 * sizeof(WCHAR))) return LZERROR_BADVALUE;
-    typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    HANDLE h = api<cfw_t>("CreateFileW")(name, access, share, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
-    if (h == (HANDLE)(LONG_PTR)-1) return LZERROR_BADINHANDLE;
+    size_t nlen = 0;
+    if (!tt_safe_cwcsnlen(name, 32768, &nlen) || nlen >= 32768) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return LZERROR_BADINHANDLE;
+    }
+    std::u16string fname((const char16_t *)name, nlen);
+    std::u16string opened = fname;
+    HANDLE h = create(W(fname), access, share, disp);
+    if (h == INVALID_HANDLE_VALUE && tt_get_last_error() == ERROR_FILE_NOT_FOUND_ &&
+        (access & 0x80000001u /* GENERIC_READ | FILE_READ_DATA */) && disp == 3u /* OPEN_EXISTING */) {
+        std::u16string packed = packed_name(fname);
+        HANDLE h2 = create(W(packed), access, share, disp);
+        if (h2 != INVALID_HANDLE_VALUE) { h = h2; opened = std::move(packed); }
+    }
+    if (h == INVALID_HANDLE_VALUE) return LZERROR_BADINHANDLE;
     int fd = (int)(INT_PTR)h;
-    int lz = (access & 0x80000001u /* GENERIC_READ | FILE_READ_DATA */) ? tt_LZInit(fd) : fd;
-    if (lz < 0) { api<ch_t>("CloseHandle")(h); return lz; }
+    int lz = fd;
+    bool packed_szdd = false;
+    char last = 0;
+    if (access & 0x80000001u /* GENERIC_READ | FILE_READ_DATA */) {
+        lz = tt_LZInit(fd);
+        if (lz < 0) {
+            api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
+            return lz;
+        }
+        if (lz != fd) {
+            LZLock g;
+            if (lzstate *s = state(lz)) { packed_szdd = true; last = s->lastchar; }
+        }
+    }
     if (out_name) {
-        size_t len = 0;
-        if (tt_safe_cwcsnlen(name, 260, &len) && len < 260) {
-            memcpy(out_name, name, len * sizeof(WCHAR));
-            out_name[len] = 0;
-        } else out_name[0] = 0;
+        std::u16string exp = opened;
+        if (packed_szdd) apply_expanded_char(exp, last);
+        size_t bytes = (exp.size() + 1u) * sizeof(WCHAR);
+        if (!tt_mem_writable(out_name, bytes)) {
+            tt_LZClose(lz);
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return LZERROR_BADVALUE;
+        }
+        memcpy(out_name, exp.c_str(), bytes);
     }
     return lz;
 }
@@ -540,9 +568,9 @@ static WINAPI void tt_LZCloseFile(int h)
 {
     tt_LZClose(h);
 }
-TT_EXPORTS("kernel32", lzexpand, TT_X(OpenFile), TT_X(LZStart), TT_X(LZDone), TT_X(LZInit), TT_X(LZClose), TT_X(LZRead),
-    TT_X(LZSeek), TT_X(LZCopy), { "CopyLZFile", (void *)tt_LZCopy }, TT_X(LZOpenFileA), TT_X(LZOpenFileW),
-    TT_X(GetExpandedNameA), TT_X(GetExpandedNameW))
+TT_EXPORTS("kernel32", lzexpand, TT_X(OpenFile), TT_X(LZStart), TT_X(LZDone), TT_X(LZInit), TT_X(LZClose), TT_X(LZCloseFile),
+    TT_X(LZCreateFileW), TT_X(LZRead), TT_X(LZSeek), TT_X(LZCopy), { "CopyLZFile", (void *)tt_LZCopy },
+    TT_X(LZOpenFileA), TT_X(LZOpenFileW), TT_X(GetExpandedNameA), TT_X(GetExpandedNameW))
 TT_EXPORTS("lz32", lz32_dll, TT_X(LZStart), TT_X(LZDone), TT_X(LZInit), TT_X(LZClose), TT_X(LZCloseFile), TT_X(LZCreateFileW),
     TT_X(LZRead), TT_X(LZSeek), TT_X(LZCopy), { "CopyLZFile", (void *)tt_LZCopy }, TT_X(LZOpenFileA), TT_X(LZOpenFileW),
     TT_X(GetExpandedNameA), TT_X(GetExpandedNameW))

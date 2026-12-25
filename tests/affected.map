@@ -12384,3 +12384,19 @@ src/wayland_surface.cpp                 ^test_h8_w5a_perf_unify_1440\b
 src/ntdll_vm.cpp                        ^test_h8_w5a_perf_unify_1440\b
 src/ntdll_ktm_syscalls.cpp              ^test_h8_w5a_perf_unify_1440\b
 tests/test_h8_w5a_perf_unify_1440.c     ^test_h8_w5a_perf_unify_1440\b
+
+# test_h8_w3d_opc_y2038_com_1440: Hunt-8 Wave 3D OPC/ASF/Y2038/EFS/LZ32/COM stubs
+src/opcservices.cpp                  ^test_h8_w3d_opc_y2038_com_1440\b
+src/mf_ext_asf.cpp                   ^test_h8_w3d_opc_y2038_com_1440\b
+src/msvcrt_extra.cpp                 ^test_h8_w3d_opc_y2038_com_1440\b
+src/perflib.cpp                      ^test_h8_w3d_opc_y2038_com_1440\b
+src/taskschd_engine.cpp              ^test_h8_w3d_opc_y2038_com_1440\b
+src/redist.cpp                       ^test_h8_w3d_opc_y2038_com_1440\b
+src/advapi32_ext.cpp                 ^test_h8_w3d_opc_y2038_com_1440\b
+src/security_objects.cpp             ^test_h8_w3d_opc_y2038_com_1440\b
+src/lzexpand.cpp                     ^test_h8_w3d_opc_y2038_com_1440\b
+src/kernel32_nls_cal_ext.cpp         ^test_h8_w3d_opc_y2038_com_1440\b
+src/d3drm.cpp                        ^test_h8_w3d_opc_y2038_com_1440\b
+src/p4_satellites.cpp                ^test_h8_w3d_opc_y2038_com_1440\b
+src/mshtml_doc.cpp                   ^test_h8_w3d_opc_y2038_com_1440\b
+tests/test_h8_w3d_opc_y2038_com_1440.c ^test_h8_w3d_opc_y2038_com_1440\b

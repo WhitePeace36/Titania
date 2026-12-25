@@ -1597,10 +1597,15 @@ static BOOL efs_target(const char *f)
 {
     if (!f || !*f) { tt_set_last_error(f ? 3 /* ERROR_PATH_NOT_FOUND */ : ERROR_INVALID_PARAMETER); return FALSE; }
     char *u = tt_win_to_unix(f);
+    if (!u) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
     struct stat st;
-    bool ok = u && !stat(u, &st);
+    if (stat(u, &st) != 0) {
+        int e = errno;
+        free(u);
+        tt_set_last_error(tt_errno_to_win(e));
+        return FALSE;
+    }
     free(u);
-    if (!ok) { tt_set_last_error(errno == ENOTDIR ? 3 : 2 /* ERROR_FILE_NOT_FOUND */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_DecryptFileA(const char *f, DWORD reserved) { (void)reserved; return efs_target(tt::AU(f, tt_file_cp())); }
