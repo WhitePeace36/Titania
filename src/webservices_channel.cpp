@@ -127,6 +127,8 @@ struct WS_MESSAGE {
     int linkDir = 0;
     bool freed = false;                    /* WsFreeMessage came while a call used it: that call deletes it (g_links) */
     pid_t resetting = 0;                   /* the thread inside WsResetMessage (g_links) */
+    pid_t busyTid = 0;                     /* the thread inside a WS_MESSAGE API call (g_links) */
+    uint32_t busyDepth = 0;                /* reentrant nesting depth on busyTid (g_links) */
 
     ~WS_MESSAGE() {
         if (ownedReader) WsFreeReader(ownedReader);
@@ -139,18 +141,74 @@ static bool valid_message(const WS_MESSAGE *m) {
     return ws_obj_valid(m, MAGIC_MSG);
 }
 
-/* Which message a channel is busy with, and the way back: WS_CHANNEL::msg and owner, WS_MESSAGE::linked, linkDir, freed and
- * startedOn. After WS_CHANNEL::lock, before nothing.
- * shortcut: the calls of a channel, WsResetMessage and WsFreeMessage look at it; WsSetHeader, WsWriteBody and the like do not, a
- * program may not use those on one message in two threads. Let them look as well when a program does. */
+/* Which message a channel or message API call is busy with, and the way back: WS_CHANNEL::msg and owner,
+ * WS_MESSAGE::linked, linkDir, freed, startedOn, resetting, busyTid, and busyDepth. After WS_CHANNEL::lock, before nothing. */
 static pthread_mutex_t g_links = PTHREAD_MUTEX_INITIALIZER;
 static bool message_in_call_locked(const WS_MESSAGE *m);
 static void message_unlink_locked(WS_MESSAGE *m);
 static bool message_left_to_call_locked(WS_MESSAGE *m);
+static pid_t message_channel_owner_locked(const WS_MESSAGE *m);
+static WS_MESSAGE *message_reclaim_if_freed_locked(WS_MESSAGE *m);
 static void message_gone_locked(WS_MESSAGE *m) {   /* nobody finds it any more: to be deleted */
     ws_obj_unregister(m, MAGIC_MSG);
     m->magic = 0;
 }
+
+/* Guards a WS_MESSAGE against concurrent multi-thread access while permitting same-thread reentrancy
+ * (e.g. WsAddressMessage -> WsSetHeader, or guest callbacks inside WsSendMessage/WsReceiveMessage). */
+struct MessageUse {
+    WS_MESSAGE *m = nullptr;
+    pid_t tid = 0;
+
+    HRESULT enter(WS_MESSAGE *msg) {
+        WS_MESSAGE *gone = nullptr;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(g_links);
+            if (!valid_message(msg)) return E_INVALIDARG;
+            const pid_t me = tt_current()->tid;
+            if (msg->busyTid && tt_thread_tid_stopped(msg->busyTid, false)) {
+                msg->busyTid = 0;
+                msg->busyDepth = 0;
+            }
+            const pid_t chOwner = message_channel_owner_locked(msg);
+            if (msg->freed && chOwner != me && msg->busyTid != me) {
+                gone = message_reclaim_if_freed_locked(msg);
+                hr = E_INVALIDARG;
+            } else if ((chOwner && chOwner != me && !tt_thread_tid_stopped(chOwner, false)) ||
+                       (msg->resetting && msg->resetting != me && !tt_thread_tid_stopped(msg->resetting, false)) ||
+                       (msg->busyTid && msg->busyTid != me)) {
+                hr = WS_E_INVALID_OPERATION;
+            } else {
+                msg->busyTid = me;
+                msg->busyDepth++;
+                m = msg;
+                tid = me;
+            }
+        }
+        delete gone;
+        return hr;
+    }
+
+    void release() {
+        if (!m) return;
+        WS_MESSAGE *gone = nullptr;
+        {
+            tt::ScopedLock l(g_links);
+            if (m->busyTid == tid && m->busyDepth > 0 && --m->busyDepth == 0) {
+                m->busyTid = 0;
+                gone = message_reclaim_if_freed_locked(m);
+            }
+            m = nullptr;
+        }
+        delete gone;
+    }
+
+    ~MessageUse() { release(); }
+    MessageUse() = default;
+    MessageUse(const MessageUse &) = delete;
+    MessageUse &operator=(const MessageUse &) = delete;
+};
 
 static bool valid_heap(const WS_HEAP *h) {
     return ws_obj_valid(h, MAGIC_HEAP);
@@ -274,12 +332,21 @@ void WINAPI WsFreeMessage(WS_MESSAGE *message) {
 }
 
 HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
+    WS_MESSAGE *gone = nullptr;
     {
         tt::ScopedLock l(g_links);
         if (!valid_message(message)) return E_INVALIDARG;
         if (message_in_call_locked(message)) return WS_E_INVALID_OPERATION;
-        message_unlink_locked(message);
-        message->resetting = tt_current()->tid;
+        if (message->freed) {
+            gone = message_reclaim_if_freed_locked(message);
+        } else {
+            message_unlink_locked(message);
+            message->resetting = tt_current()->tid;
+        }
+    }
+    if (gone) {
+        delete gone;
+        return E_INVALIDARG;
     }
     message->state = WS_MESSAGE_STATE_EMPTY;
     message->headerBuffer = nullptr;
@@ -295,20 +362,20 @@ HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
     message->mappedHeaders.clear();
     message->understoodHeaders.clear();
     if (message->heap) WsResetHeap(message->heap, error);
-    bool freed;
     {
         tt::ScopedLock l(g_links);
         message->resetting = 0;
-        freed = message->freed;
-        if (freed) message_gone_locked(message);
+        gone = message_reclaim_if_freed_locked(message);
     }
-    if (freed) delete message;
+    delete gone;
     return S_OK;
 }
 
 HRESULT WINAPI WsGetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID id,
                                     void *value, ULONG valueSize, WS_ERROR *error) {
-    if (!valid_message(message) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
+    if (!value || !probe_write(value, valueSize)) return E_INVALIDARG;
     switch (id) {
         case WS_MESSAGE_PROPERTY_STATE:
             if (valueSize != sizeof(WS_MESSAGE_STATE)) return E_INVALIDARG;
@@ -370,7 +437,9 @@ HRESULT WINAPI WsGetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID 
 
 HRESULT WINAPI WsSetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID id,
                                     const void *value, ULONG valueSize, WS_ERROR *error) {
-    if (!valid_message(message) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
+    if (!value || !probe_read(value, valueSize)) return E_INVALIDARG;
     switch (id) {
         case WS_MESSAGE_PROPERTY_IS_FAULT:
             if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
@@ -430,7 +499,8 @@ static HRESULT msg_find_header_nodes(WS_MESSAGE *m, const WS_XML_STRING *localNa
 HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TYPE valueType,
                            WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
                            WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     const char *lname = header_local_name(headerType);
     if (!lname) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED && message->state != WS_MESSAGE_STATE_WRITING)
@@ -549,7 +619,8 @@ HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
 HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TYPE valueType,
                            WS_READ_OPTION readOption, WS_HEAP *heap, void *value,
                            ULONG valueSize, WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     const char *lname = header_local_name(headerType);
     if (!lname) return E_INVALIDARG;
     if (valueType == 0 || readOption < WS_READ_REQUIRED_VALUE || readOption > WS_READ_NILLABLE_POINTER)
@@ -653,7 +724,8 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
 }
 
 HRESULT WINAPI WsRemoveHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
     const char *lname = header_local_name(headerType);
     if (!lname) return E_INVALIDARG;
@@ -676,7 +748,9 @@ HRESULT WINAPI WsRemoveHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS
 HRESULT WINAPI WsAddCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *headerDescription,
                                  WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
                                  ULONG headerAttributes, WS_ERROR *error) {
-    if (!valid_message(message) || !probe_read_t(headerDescription)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
+    if (!probe_read_t(headerDescription)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
 
     HRESULT hr = msg_ensure_header_buffer(message, error);
@@ -725,9 +799,11 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
                                  WS_REPEATING_HEADER_OPTION repeatingOption, ULONG headerIndex,
                                  WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
                                  ULONG *headerAttributes, WS_ERROR *error) {
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     WS_ELEMENT_DESCRIPTION hd;
     WS_XML_STRING nameCopy, nsCopy;
-    if (!valid_message(message) || !ws_take(headerDescription, &hd) || !value || !probe_write(value, valueSize))
+    if (!ws_take(headerDescription, &hd) || !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
     const WS_XML_STRING *name = hd.elementLocalName, *ns = hd.elementNs;
     if (!take_xml_string(name, nameCopy) || (ns && !take_xml_string(ns, nsCopy))) return E_INVALIDARG;
@@ -774,8 +850,10 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
 
 HRESULT WINAPI WsRemoveCustomHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName,
                                     const WS_XML_STRING *headerNs, WS_ERROR *error) {
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     WS_XML_STRING nameCopy, nsCopy;
-    if (!valid_message(message) || !take_xml_string(headerName, nameCopy) || !take_xml_string(headerNs, nsCopy))
+    if (!take_xml_string(headerName, nameCopy) || !take_xml_string(headerNs, nsCopy))
         return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
     return msg_remove_header_nodes(message, headerName, headerNs);
@@ -784,8 +862,10 @@ HRESULT WINAPI WsRemoveCustomHeader(WS_MESSAGE *message, const WS_XML_STRING *he
 HRESULT WINAPI WsAddMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName,
                                  WS_TYPE valueType, WS_WRITE_OPTION writeOption,
                                  const void *value, ULONG valueSize, WS_ERROR *error) {
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     WS_XML_STRING nameCopy;
-    if (!valid_message(message) || !take_xml_string(headerName, nameCopy))
+    if (!take_xml_string(headerName, nameCopy))
         return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
     if (!value || !probe_read(value, valueSize)) return E_INVALIDARG;
@@ -828,8 +908,10 @@ HRESULT WINAPI WsGetMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *heade
                                  WS_REPEATING_HEADER_OPTION repeatingOption, ULONG headerIndex,
                                  WS_TYPE valueType, WS_READ_OPTION readOption, WS_HEAP *heap,
                                  void *value, ULONG valueSize, WS_ERROR *error) {
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     WS_XML_STRING nameCopy;
-    if (!valid_message(message) || !take_xml_string(headerName, nameCopy) || !value || !probe_write(value, valueSize))
+    if (!take_xml_string(headerName, nameCopy) || !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
     std::string target(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
     std::vector<const MappedHeaderEntry *> matches;
@@ -863,8 +945,10 @@ HRESULT WINAPI WsGetMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *heade
 }
 
 HRESULT WINAPI WsRemoveMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName, WS_ERROR *error) {
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     WS_XML_STRING nameCopy;
-    if (!valid_message(message) || !take_xml_string(headerName, nameCopy)) return E_INVALIDARG;
+    if (!take_xml_string(headerName, nameCopy)) return E_INVALIDARG;
     if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
     std::string target(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
     message->mappedHeaders.erase(
@@ -879,7 +963,9 @@ HRESULT WINAPI WsRemoveMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *he
 
 HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader,
                                      ULONG *headerAttributes, WS_ERROR *error) {
-    if (!valid_message(message) || !valid_reader(reader) || !probe_write_t(headerAttributes)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
+    if (!valid_reader(reader) || !probe_write_t(headerAttributes)) return E_INVALIDARG;
     *headerAttributes = 0;
     const char *sNs = envelope_ns(message->envelopeVersion);
     if (!sNs[0]) return S_OK;
@@ -911,7 +997,9 @@ HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader,
 
 HRESULT WINAPI WsMarkHeaderAsUnderstood(WS_MESSAGE *message, const WS_XML_NODE_POSITION *headerPosition,
                                         WS_ERROR *error) {
-    if (!valid_message(message) || !probe_read_t(headerPosition)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
+    if (!probe_read_t(headerPosition)) return E_INVALIDARG;
     if (!message->headerBuffer || headerPosition->buffer != message->headerBuffer || !headerPosition->node ||
         !xmlbuf_owns_node(message->headerBuffer, (const XmlNode *)headerPosition->node))
         return E_INVALIDARG;
@@ -920,7 +1008,8 @@ HRESULT WINAPI WsMarkHeaderAsUnderstood(WS_MESSAGE *message, const WS_XML_NODE_P
 }
 
 HRESULT WINAPI WsCheckMustUnderstandHeaders(WS_MESSAGE *message, WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     XmlNode *root = msg_header_root(message);
     if (!root) return S_OK;
 
@@ -957,11 +1046,14 @@ HRESULT WINAPI WsCheckMustUnderstandHeaders(WS_MESSAGE *message, WS_ERROR *error
 
 HRESULT WINAPI WsInitializeMessage(WS_MESSAGE *message, WS_MESSAGE_INITIALIZATION initialization,
                                    WS_MESSAGE *sourceMessage, WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use, useSrc;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     if (message->state != WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
     if (initialization > WS_FAULT_MESSAGE) return E_INVALIDARG;
-    if ((initialization == WS_DUPLICATE_MESSAGE) && !valid_message(sourceMessage)) return E_INVALIDARG;
-    if (sourceMessage && !valid_message(sourceMessage)) return E_INVALIDARG;
+    if ((initialization == WS_DUPLICATE_MESSAGE) && !sourceMessage) return E_INVALIDARG;
+    if (sourceMessage) {
+        if (HRESULT uhr = useSrc.enter(sourceMessage); FAILED(uhr)) return uhr;
+    }
 
     HRESULT hr = msg_ensure_header_buffer(message, error);
     if (FAILED(hr)) return hr;
@@ -1020,7 +1112,8 @@ HRESULT WINAPI WsInitializeMessage(WS_MESSAGE *message, WS_MESSAGE_INITIALIZATIO
 }
 
 HRESULT WINAPI WsAddressMessage(WS_MESSAGE *message, const WS_ENDPOINT_ADDRESS *address, WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
     if (!address) {
         message->isAddressed = TRUE;
@@ -1054,7 +1147,9 @@ HRESULT WINAPI WsAddressMessage(WS_MESSAGE *message, const WS_ENDPOINT_ADDRESS *
 HRESULT WINAPI WsWriteEnvelopeStart(WS_MESSAGE *message, WS_XML_WRITER *writer,
                                     WS_MESSAGE_DONE_CALLBACK doneCallback, void *doneCallbackState,
                                     WS_ERROR *error) {
-    if (!valid_message(message) || !valid_writer(writer)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
+    if (!valid_writer(writer)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
 
     message->bodyWriter = writer;
@@ -1119,7 +1214,8 @@ HRESULT WINAPI WsWriteEnvelopeStart(WS_MESSAGE *message, WS_XML_WRITER *writer,
 }
 
 HRESULT WINAPI WsWriteEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     if (message->state != WS_MESSAGE_STATE_WRITING || !message->bodyWriter)
         return WS_E_INVALID_OPERATION;
 
@@ -1133,6 +1229,7 @@ HRESULT WINAPI WsWriteEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
     void *cbState = message->doneCallbackState;
     message->doneCallback = nullptr;
     message->doneCallbackState = nullptr;
+    use.release();
     if (cb) cb(cbState);
     return hr;
 }
@@ -1140,7 +1237,9 @@ HRESULT WINAPI WsWriteEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
 HRESULT WINAPI WsWriteBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bodyDescription,
                            WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
                            WS_ERROR *error) {
-    if (!valid_message(message) || !probe_read_t(bodyDescription)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
+    if (!probe_read_t(bodyDescription)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_WRITING || !message->bodyWriter)
         return WS_E_INVALID_OPERATION;
     WS_ELEMENT_DESCRIPTION localDesc = *bodyDescription;
@@ -1170,7 +1269,8 @@ HRESULT WINAPI WsWriteBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bo
 
 HRESULT WINAPI WsFlushBody(WS_MESSAGE *message, ULONG minSize, const WS_ASYNC_CONTEXT *asyncContext,
                            WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     if (message->state != WS_MESSAGE_STATE_WRITING || !message->bodyWriter)
         return WS_E_INVALID_OPERATION;
     return WsFlushWriter(message->bodyWriter, minSize, asyncContext, error);
@@ -1179,7 +1279,9 @@ HRESULT WINAPI WsFlushBody(WS_MESSAGE *message, ULONG minSize, const WS_ASYNC_CO
 HRESULT WINAPI WsReadEnvelopeStart(WS_MESSAGE *message, WS_XML_READER *reader,
                                    WS_MESSAGE_DONE_CALLBACK doneCallback, void *doneCallbackState,
                                    WS_ERROR *error) {
-    if (!valid_message(message) || !valid_reader(reader)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
+    if (!valid_reader(reader)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
 
     message->bodyReader = reader;
@@ -1232,7 +1334,8 @@ HRESULT WINAPI WsReadEnvelopeStart(WS_MESSAGE *message, WS_XML_READER *reader,
 }
 
 HRESULT WINAPI WsReadEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     if (message->state != WS_MESSAGE_STATE_READING || !message->bodyReader)
         return WS_E_INVALID_OPERATION;
 
@@ -1255,6 +1358,7 @@ HRESULT WINAPI WsReadEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
     void *cbState = message->doneCallbackState;
     message->doneCallback = nullptr;
     message->doneCallbackState = nullptr;
+    use.release();
     if (cb) cb(cbState);
     return hr;
 }
@@ -1262,7 +1366,9 @@ HRESULT WINAPI WsReadEnvelopeEnd(WS_MESSAGE *message, WS_ERROR *error) {
 HRESULT WINAPI WsReadBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bodyDescription,
                           WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
                           WS_ERROR *error) {
-    if (!valid_message(message) || !probe_read_t(bodyDescription)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
+    if (!probe_read_t(bodyDescription)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_READING || !message->bodyReader)
         return WS_E_INVALID_OPERATION;
     WS_ELEMENT_DESCRIPTION localDesc = *bodyDescription;
@@ -1293,7 +1399,8 @@ HRESULT WINAPI WsReadBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bod
 
 HRESULT WINAPI WsFillBody(WS_MESSAGE *message, ULONG minSize, const WS_ASYNC_CONTEXT *asyncContext,
                           WS_ERROR *error) {
-    if (!valid_message(message)) return E_INVALIDARG;
+    MessageUse use;
+    if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
     if (message->state != WS_MESSAGE_STATE_READING || !message->bodyReader)
         return WS_E_INVALID_OPERATION;
     return WsFillReader(message->bodyReader, minSize, asyncContext, error);
@@ -1969,25 +2076,42 @@ static void channel_wake_locked(WS_CHANNEL *ch) {
     pthread_cond_broadcast(&ch->cond);
 }
 
+static pid_t message_channel_owner_locked(const WS_MESSAGE *m) {
+    return m->linked ? m->linked->owner[m->linkDir] : 0;
+}
 /* a call that is not over uses it (one that TerminateThread ended does not count) */
 static bool message_in_call_locked(const WS_MESSAGE *m) {
-    const pid_t tid = m->linked ? m->linked->owner[m->linkDir] : 0;
-    return (tid && !tt_thread_tid_stopped(tid, false)) || (m->resetting && !tt_thread_tid_stopped(m->resetting, false));
+    const pid_t tid = message_channel_owner_locked(m);
+    return (tid && !tt_thread_tid_stopped(tid, false)) ||
+           (m->resetting && !tt_thread_tid_stopped(m->resetting, false)) ||
+           (m->busyTid && !tt_thread_tid_stopped(m->busyTid, false));
 }
 /* freed while a call uses it: the end of the call (or whoever clears up behind its thread) deletes it */
 static bool message_left_to_call_locked(WS_MESSAGE *m) {
-    if (!(m->linked && m->linked->owner[m->linkDir]) && !(m->resetting && !tt_thread_tid_stopped(m->resetting, false))) return false;
+    if (!message_channel_owner_locked(m) &&
+        !(m->resetting && !tt_thread_tid_stopped(m->resetting, false)) &&
+        !(m->busyTid && !tt_thread_tid_stopped(m->busyTid, false)))
+        return false;
     return m->freed = true;
 }
 static void message_unlink_locked(WS_MESSAGE *m) {
     if (m->linked) m->linked->msg[m->linkDir] = nullptr;
     m->linked = nullptr;
 }
+static WS_MESSAGE *message_reclaim_if_freed_locked(WS_MESSAGE *m) {
+    if (!m->freed || message_in_call_locked(m)) return nullptr;
+    message_unlink_locked(m);
+    message_gone_locked(m);
+    return m;
+}
 /* The direction's message goes. The result, if any, is for the caller to delete: its WsFreeMessage came during the call. */
 static WS_MESSAGE *channel_unlink_locked(WS_CHANNEL *ch, int dir) {
     WS_MESSAGE *m = ch->msg[dir];
     if (m) message_unlink_locked(m);
-    if (!m || !m->freed) return nullptr;
+    if (!m || !m->freed ||
+        (m->resetting && !tt_thread_tid_stopped(m->resetting, false)) ||
+        (m->busyTid && !tt_thread_tid_stopped(m->busyTid, false)))
+        return nullptr;
     message_gone_locked(m);
     return m;
 }
@@ -4109,12 +4233,22 @@ HRESULT WINAPI WsAbandonMessage(WS_CHANNEL *channel, WS_MESSAGE *message, WS_ERR
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
     if (channel_is_foreign(channel, (const void *)channel->customCbs.abandonMessageCallback))
         return channel->customCbs.abandonMessageCallback(channel->customInstance, message, error);
-    tt::ScopedLock l(g_links);
-    if (!valid_message(message)) return E_INVALIDARG;
-    if (message_in_call_locked(message)) return WS_E_INVALID_OPERATION;
-    if (message->linked == channel) message_unlink_locked(message);
-    message->state = WS_MESSAGE_STATE_DONE;
-    return S_OK;
+    WS_MESSAGE *gone = nullptr;
+    HRESULT hr = S_OK;
+    {
+        tt::ScopedLock l(g_links);
+        if (!valid_message(message)) return E_INVALIDARG;
+        if (message_in_call_locked(message)) return WS_E_INVALID_OPERATION;
+        if (message->freed) {
+            gone = message_reclaim_if_freed_locked(message);
+            hr = E_INVALIDARG;
+        } else {
+            if (message->linked == channel) message_unlink_locked(message);
+            message->state = WS_MESSAGE_STATE_DONE;
+        }
+    }
+    delete gone;
+    return hr;
 }
 
 /* A whole message goes out in the call io. An empty one is initialized as `init` first. */

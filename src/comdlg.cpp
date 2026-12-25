@@ -1656,6 +1656,7 @@ struct CustomCtrl {
     wstr text;
     DWORD state = CDCS_ENABLEDVISIBLE;
     BOOL checked = FALSE;
+    HWND hwnd = nullptr;
     std::map<DWORD, CustomItem> items;
     bool has_sel = false;
     DWORD sel_item = 0;
@@ -1969,12 +1970,14 @@ protected:
                 auto rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
                 auto dtw = (dtw_t)tt_builtin_lookup("user32", "DrawTextW");
                 HDC hdc = gdc ? gdc(sink) : nullptr;
+                auto ew = (BOOL (WINAPI *)(HWND, BOOL))tt_builtin_lookup("user32", "EnableWindow");
                 for (auto &[cid, c] : ctrls_) {
-                    if (!(c.state & CDCS_VISIBLE)) continue;
+                    c.hwnd = nullptr;
+                    const DWORD vis = (c.state & CDCS_VISIBLE) ? 0x10000000u /* WS_VISIBLE */ : 0u;
                     HANDLE hid = (HANDLE)(uintptr_t)cid;
                     if (c.kind == CtrlKind::PushButton) {
-                        cw(0, (const WCHAR *)u"Button", c.label.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE|BS_PUSHBUTTON */,
-                           4, cy, 160, 24, sink, hid, nullptr, nullptr);
+                        c.hwnd = cw(0, (const WCHAR *)u"Button", c.label.c_str(), 0x40000000u | vis /* WS_CHILD|BS_PUSHBUTTON */,
+                                    4, cy, 160, 24, sink, hid, nullptr, nullptr);
                         cy += 28;
                     } else if (c.kind == CtrlKind::CheckButton) {
                         int h = 20;
@@ -1985,23 +1988,25 @@ protected:
                         } else if (c.label.size() > 28) {
                             h = 20 * (int)((c.label.size() + 27) / 28);
                         }
-                        cw(0, (const WCHAR *)u"Button", c.label.c_str(), 0x50002003u /* WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|BS_MULTILINE */,
-                           4, cy, 180, h, sink, hid, nullptr, nullptr);
+                        c.hwnd = cw(0, (const WCHAR *)u"Button", c.label.c_str(), 0x40002003u | vis /* WS_CHILD|BS_AUTOCHECKBOX|BS_MULTILINE */,
+                                    4, cy, 180, h, sink, hid, nullptr, nullptr);
+                        if (c.hwnd && c.checked && smw) smw(c.hwnd, 0x00F1 /* BM_SETCHECK */, 1, 0);
                         cy += h + 4;
                     } else if (c.kind == CtrlKind::Text) {
                         const wstr &txt = !c.label.empty() ? c.label : c.text;
-                        cw(0, (const WCHAR *)u"Static", txt.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */,
-                           4, cy, 200, 20, sink, hid, nullptr, nullptr);
+                        c.hwnd = cw(0, (const WCHAR *)u"Static", txt.c_str(), 0x40000000u | vis /* WS_CHILD */,
+                                    4, cy, 200, 20, sink, hid, nullptr, nullptr);
                         cy += 24;
                     } else if (c.kind == CtrlKind::EditBox) {
-                        cw(0, (const WCHAR *)u"Edit", c.text.c_str(), 0x50000000u /* WS_CHILD|WS_VISIBLE */,
-                           4, cy, 200, 22, sink, hid, nullptr, nullptr);
+                        c.hwnd = cw(0, (const WCHAR *)u"Edit", c.text.c_str(), 0x40000000u | vis /* WS_CHILD */,
+                                    4, cy, 200, 22, sink, hid, nullptr, nullptr);
                         cy += 26;
                     } else if (c.kind == CtrlKind::RadioButtonList) {
                         int rh = (int)c.items.size() * 22;
                         if (rh < 22) rh = 22;
-                        HWND rl = cw(0, cls_radio, (const WCHAR *)u"", 0x50000000u /* WS_CHILD|WS_VISIBLE */,
+                        HWND rl = cw(0, cls_radio, (const WCHAR *)u"", 0x40000000u | vis /* WS_CHILD */,
                                      4, cy, 200, rh, sink, hid, nullptr, nullptr);
+                        c.hwnd = rl;
                         if (rl) {
                             int ry = 0;
                             for (auto &[iid, item] : c.items) {
@@ -2013,6 +2018,7 @@ protected:
                         }
                         cy += rh + 4;
                     }
+                    if (c.hwnd && !(c.state & CDCS_ENABLED) && ew) ew(c.hwnd, FALSE);
                 }
                 if (hdc && rdc) rdc(sink, hdc);
             }
@@ -2126,6 +2132,7 @@ protected:
             if (now_ms - start_ms >= 2000) { out_hr = HR_CANCELLED; break; }
             if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
         }
+        for (auto &[cid, c] : ctrls_) c.hwnd = nullptr;
         active_state_ = nullptr;
         hwnd_ = nullptr;
         if (!st.destroyed) {
@@ -2313,7 +2320,15 @@ public:
         *name = co_str(name_);
         return *name ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI SetTitle(const WCHAR *title) override { title_ = title ? title : (const WCHAR *)u""; return S_OK; }
+    HRESULT WINAPI SetTitle(const WCHAR *title) override
+    {
+        title_ = title ? title : (const WCHAR *)u"";
+        if (active_state_ && !active_state_->destroyed && hwnd_) {
+            if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW"))
+                swt(hwnd_, title_.c_str());
+        }
+        return S_OK;
+    }
     HRESULT WINAPI SetOkButtonLabel(const WCHAR *text) override { ok_label_ = text ? text : (const WCHAR *)u""; return S_OK; }
     HRESULT WINAPI SetFileNameLabel(const WCHAR *) override { return S_OK; }
     HRESULT WINAPI GetResult(IShellItem_ **si) override
@@ -2371,6 +2386,12 @@ public:
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind == CtrlKind::OpenDropDown) return E_NOTIMPL;
         it->second.label = label ? label : (const WCHAR *)u"";
+        if (it->second.kind == CtrlKind::Text) it->second.text = it->second.label;
+        if (active_state_ && !active_state_->destroyed && it->second.hwnd &&
+            (it->second.kind == CtrlKind::PushButton || it->second.kind == CtrlKind::CheckButton || it->second.kind == CtrlKind::Text)) {
+            if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW"))
+                swt(it->second.hwnd, it->second.label.c_str());
+        }
         return S_OK;
     }
     HRESULT WINAPI GetControlState(DWORD id, DWORD *state) override
@@ -2388,6 +2409,12 @@ public:
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind == CtrlKind::OpenDropDown) return E_NOTIMPL;
         it->second.state = state;
+        if (active_state_ && !active_state_->destroyed && it->second.hwnd) {
+            if (auto ew = (BOOL (WINAPI *)(HWND, BOOL))tt_builtin_lookup("user32", "EnableWindow"))
+                ew(it->second.hwnd, (state & CDCS_ENABLED) ? TRUE : FALSE);
+            if (auto sw = (BOOL (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "ShowWindow"))
+                sw(it->second.hwnd, (state & CDCS_VISIBLE) ? 5 /* SW_SHOW */ : 0 /* SW_HIDE */);
+        }
         return S_OK;
     }
     HRESULT WINAPI GetEditBoxText(DWORD id, WCHAR **text) override
@@ -2397,6 +2424,19 @@ public:
         auto it = ctrls_.find(id);
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind != CtrlKind::EditBox) return E_NOINTERFACE;
+        if (active_state_ && !active_state_->destroyed && it->second.hwnd) {
+            auto gwtl = (int (WINAPI *)(HWND))tt_builtin_lookup("user32", "GetWindowTextLengthW");
+            auto gwt  = (int (WINAPI *)(HWND, WCHAR *, int))tt_builtin_lookup("user32", "GetWindowTextW");
+            if (gwtl && gwt) {
+                int len = gwtl(it->second.hwnd);
+                if (len >= 0 && len < 65536) {
+                    wstr live((size_t)len + 1, 0);
+                    int got = gwt(it->second.hwnd, live.data(), len + 1);
+                    live.resize(got >= 0 ? (size_t)got : 0);
+                    it->second.text = std::move(live);
+                }
+            }
+        }
         *text = co_str(it->second.text);
         return *text ? S_OK : E_OUTOFMEMORY;
     }
@@ -2406,6 +2446,10 @@ public:
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind != CtrlKind::EditBox) return E_NOINTERFACE;
         it->second.text = text ? text : (const WCHAR *)u"";
+        if (active_state_ && !active_state_->destroyed && it->second.hwnd) {
+            if (auto swt = (BOOL (WINAPI *)(HWND, const WCHAR *))tt_builtin_lookup("user32", "SetWindowTextW"))
+                swt(it->second.hwnd, it->second.text.c_str());
+        }
         return S_OK;
     }
     HRESULT WINAPI GetCheckButtonState(DWORD id, BOOL *checked) override
@@ -2423,6 +2467,10 @@ public:
         if (it == ctrls_.end()) return E_INVALIDARG;
         if (it->second.kind != CtrlKind::CheckButton) return E_NOINTERFACE;
         it->second.checked = checked ? TRUE : FALSE;
+        if (active_state_ && !active_state_->destroyed && it->second.hwnd) {
+            if (auto smw = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
+                smw(it->second.hwnd, 0x00F1 /* BM_SETCHECK */, it->second.checked ? 1 : 0, 0);
+        }
         return S_OK;
     }
     HRESULT WINAPI AddControlItem(DWORD id, DWORD item_id, const WCHAR *label) override

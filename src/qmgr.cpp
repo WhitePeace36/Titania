@@ -66,8 +66,9 @@ static constexpr HRESULT BG_E_INVALID_RANGE_                  = (HRESULT)0x80200
 static constexpr HRESULT BG_E_OVERLAPPING_RANGES_             = (HRESULT)0x8020002C;
 static constexpr HRESULT BG_E_INVALID_PROXY_INFO_             = (HRESULT)0x8020003F;
 static constexpr HRESULT BG_E_TOO_MANY_RANGES_IN_FILE_        = (HRESULT)0x80200052;
-static constexpr HRESULT BG_E_MAXDOWNLOAD_TIMEOUT_            = (HRESULT)0x80200054;
-static constexpr HRESULT BG_E_HTTP_ERROR_0_                   = (HRESULT)0x80190000;   /* + the status */
+static constexpr HRESULT BG_E_MAXDOWNLOAD_TIMEOUT_             = (HRESULT)0x80200054;
+static constexpr HRESULT BG_E_MAX_DOWNLOAD_SIZE_LIMIT_REACHED_ = (HRESULT)0x80200064;
+static constexpr HRESULT BG_E_HTTP_ERROR_0_                    = (HRESULT)0x80190000;   /* + the status */
 static constexpr uint64_t BG_SIZE_UNKNOWN_                   = ~(uint64_t)0;
 static constexpr uint64_t BG_LENGTH_TO_EOF_                  = ~(uint64_t)0;
 static constexpr DWORD BG_ERROR_CONTEXT_LOCAL_FILE_  = 4;
@@ -426,11 +427,11 @@ struct JobData {
     DWORD acl_flags = 0;
     DWORD peer_caching_flags = 0;
     ULONG max_download_time = 7776000; /* 90 days (BITS default) */
-    DWORD cost_flags = 0x80000013u;    /* BITS_COST_STATE_DEFAULT */
+    DWORD cost_flags = 0x80000013u;    /* BITS_COST_STATE_DEFAULT (stored hint; no Linux metered-network policy) */
     GUID notification_clsid = {};
     BOOL dynamic_content = FALSE;
-    BOOL high_performance = FALSE;
-    uint64_t max_download_size = 0;
+    BOOL high_performance = FALSE;     /* stored scheduling hint */
+    uint64_t max_download_size = 0;    /* 0 = unlimited; enforced across download job bytes */
     DWORD use_stored_credentials = 0;
     DWORD min_notification_interval_ms = 500;
     BOOL on_demand_mode = FALSE;
@@ -1060,6 +1061,7 @@ static const char16_t *error_text(HRESULT hr)
     if (hr == BG_E_NOT_FOUND_) return u"The requested job was not found.";
     if (hr == BG_E_EMPTY_) return u"There are currently no files in the job.";
     if (hr == BG_E_INVALID_STATE_) return u"The requested action is not allowed in the current job state.";
+    if (hr == BG_E_MAX_DOWNLOAD_SIZE_LIMIT_REACHED_) return u"BITS has stopped downloading because the job hit the maximum download size limit.";
     return u"Background Intelligent Transfer Service error.";
 }
 
@@ -2188,14 +2190,18 @@ static HANDLE open_temp(JobData &job, FileData &f, const std::u16string &local, 
     return h;
 }
 
-static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *request, uint64_t length, uint64_t *done)
+static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *request, uint64_t length, uint64_t *done, uint64_t max_file_bytes)
 {
     auto write = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
     std::vector<BYTE> buf(65536);
     while (length) {
+        if (max_file_bytes != UINT64_MAX && *done > max_file_bytes)
+            return remote_error(BG_E_MAX_DOWNLOAD_SIZE_LIMIT_REACHED_);
         DWORD n = 0, put = 0;
         if (!winhttp().ReadData(request, buf.data(), (DWORD)std::min<uint64_t>(length, buf.size()), &n)) return http_error(t);
         if (!n) return length == BG_SIZE_UNKNOWN_ ? TransferError{} : remote_error((HRESULT)0x80072EFE /* ERROR_WINHTTP_CONNECTION_ERROR */, true);
+        if (max_file_bytes != UINT64_MAX && (uint64_t)n > max_file_bytes - *done)
+            return remote_error(BG_E_MAX_DOWNLOAD_SIZE_LIMIT_REACHED_);
         if (!write(file, buf.data(), n, &put, nullptr)) return local_error();
         if (put != n) return { (HRESULT)0x80070070 /* ERROR_DISK_FULL */, BG_ERROR_CONTEXT_LOCAL_FILE_, false };
         if (length != BG_SIZE_UNKNOWN_) length -= n;
@@ -2209,12 +2215,23 @@ static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *requ
     return {};
 }
 
+static uint64_t job_max_file_bytes_locked(const JobData &job, const FileData &cur)
+{
+    if (!job.max_download_size) return UINT64_MAX;
+    uint64_t prior = 0;
+    for (const auto &x : job.files) {
+        if (x.get() == &cur) continue;
+        if (__builtin_add_overflow(prior, x->bytes_transferred, &prior)) return 0;
+    }
+    return prior >= job.max_download_size ? 0 : job.max_download_size - prior;
+}
+
 static TransferError transfer_http(Transfer &t, FileData &f, const std::u16string &url, const std::u16string &local, bool dynamic)
 {
     auto seek = api<BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD)>("kernel32", "SetFilePointerEx");
     std::vector<BG_FILE_RANGE_> ranges;
     std::u16string cur_etag, cur_date;
-    uint64_t done = 0, cur_total = BG_SIZE_UNKNOWN_;
+    uint64_t done = 0, cur_total = BG_SIZE_UNKNOWN_, max_file_bytes = UINT64_MAX;
     bool has_tmp = false;
     {
         tt::ScopedLock l(t.job.mu);
@@ -2303,9 +2320,16 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
                 f.bytes_total = sum;
                 cur_total = sum;
             }
+            max_file_bytes = job_max_file_bytes_locked(t.job, f);
+            if (max_file_bytes != UINT64_MAX) {
+                if ((cur_total != BG_SIZE_UNKNOWN_ && cur_total > max_file_bytes) ||
+                    done > max_file_bytes ||
+                    (length != BG_SIZE_UNKNOWN_ && length > max_file_bytes - done))
+                    return remote_error(BG_E_MAX_DOWNLOAD_SIZE_LIMIT_REACHED_);
+            }
         }
         bits_persist_job_data(t.job);
-        e = copy_body(t, f, file, r.h, length, &done);
+        e = copy_body(t, f, file, r.h, length, &done, max_file_bytes);
         if (e.code != S_OK) return e;
         i++;
     }
@@ -2601,6 +2625,19 @@ static TransferError transfer_file(Transfer &t, FileData &f)
     if (t.job.type != 0 /* BG_JOB_TYPE_DOWNLOAD */) return remote_error(BG_E_PROTOCOL_NOT_AVAILABLE_);
     std::u16string src;
     if (!tt_file_url_to_win_path(url, &src) || src.empty()) return remote_error(BG_E_PROTOCOL_NOT_AVAILABLE_);
+    uint64_t max_file_bytes = UINT64_MAX;
+    {
+        tt::ScopedLock l(t.job.mu);
+        max_file_bytes = job_max_file_bytes_locked(t.job, f);
+    }
+    if (max_file_bytes != UINT64_MAX) {
+        if (char *sp = tt_win_to_unix(tt_u16_to_utf8(src).c_str())) {
+            struct stat st;
+            bool over = (stat(sp, &st) == 0 && st.st_size >= 0 && (uint64_t)st.st_size > max_file_bytes);
+            free(sp);
+            if (over) return remote_error(BG_E_MAX_DOWNLOAD_SIZE_LIMIT_REACHED_);
+        }
+    }
     bool resume = false;
     std::u16string tmp;
     HANDLE file = open_temp(t.job, f, local, &resume, 0, &tmp);

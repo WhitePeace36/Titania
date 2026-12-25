@@ -6469,6 +6469,7 @@ run "test_p1_cfb_w18_1440 (W18-1: direct-mode CFB full-disk/capped-ILockBytes ro
 run "test_bdo_crt_perf_1440 (BDO CRT printf inline-buffer + libm fast-path parity)" "TEST_BDO_CRT_PERF_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_bdo_crt_perf_1440.exe
 run "test_wwm_sock_lfh_1440 (WWM P1 perf: tt-sockets rel_quiescent/nested-epoll wakeups + LFH lfh_mag_scattered/lfh_trim)" "TEST_WWM_SOCK_LFH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_wwm_sock_lfh_1440.exe
 run "test_p2_se2_rem_1440 (SE-2 rem: comctl32 call_chain/subclass, file_path copy_file, gdiplus_metafile enumerate, treeview in_scroll/deleting callback unwind)" "TEST_P2_SE2_REM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_se2_rem_1440.exe
+run "test_p2_sh_ws_zm_snu3_1440 (P2 Batch 15a: S-H shdocvw Resolve & comdlg SetControlLabel live HWND, WS-2 WS_MESSAGE multi-thread guard, ZM-1 ZoneMap Domains/Ranges/ProtocolDefaults/Policies/HKLM_only, SNU-3 BITS max_download_size)" "TEST_P2_SH_WS_ZM_SNU3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_sh_ws_zm_snu3_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

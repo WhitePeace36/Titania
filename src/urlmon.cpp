@@ -3690,8 +3690,21 @@ static void ensure_ie_zones_reg_once()
         fn_set(hk, (const WCHAR *)name, 0, 4 /* REG_DWORD */, (const BYTE *)&val, sizeof(DWORD));
     };
 
+    /* Seed ZoneMap\Domains only on initial prefix creation (when Zones\0 is absent);
+     * if a caller explicitly deletes ZoneMap later, Windows does not recreate it (RUN18 AM). */
+    auto fn_open = (pRegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    bool zones_existed = false;
+    if (fn_open) {
+        HANDLE z0 = nullptr;
+        if (fn_open(HKEY_CU_UM, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\0",
+                    0, KEY_READ_UM, &z0) == 0 && z0) {
+            zones_existed = true;
+            fn_close(z0);
+        }
+    }
     HANDLE hk = nullptr;
-    if (fn_create(HKEY_CU_UM, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap\\Domains",
+    if (!zones_existed &&
+        fn_create(HKEY_CU_UM, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap\\Domains",
                   0, nullptr, 0, KEY_READ_UM | KEY_WRITE_UM, nullptr, &hk, nullptr) == 0 && hk) {
         fn_close(hk);
     }
@@ -3728,6 +3741,22 @@ static void ensure_ie_zones_reg()
     pthread_once(&g_ie_zones_once, ensure_ie_zones_reg_once);
 }
 
+static bool ie_security_hklm_only()
+{
+    auto fn_open  = (pRegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto fn_query = (pRegQueryValueExW_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto fn_close = (pRegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!fn_open || !fn_query || !fn_close) return false;
+    HANDLE hk = nullptr;
+    if (fn_open(HKEY_LM_UM, (const WCHAR *)u"Software\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+                0, KEY_READ_UM, &hk) != 0 || !hk)
+        return false;
+    DWORD ty = 0, val = 0, cb = sizeof(val);
+    LONG r = fn_query(hk, (const WCHAR *)u"Security_HKLM_only", nullptr, &ty, (BYTE *)&val, &cb);
+    fn_close(hk);
+    return r == 0 && ty == 4 /* REG_DWORD */ && cb == sizeof(val) && val != 0;
+}
+
 static bool reg_read_zone_policy(DWORD zone, DWORD action, DWORD urlZoneReg, DWORD *out_pol)
 {
     if (action == 0x1401 /* URLACTION_SCRIPT_OVERRIDE_SAFETY */ ||
@@ -3744,16 +3773,30 @@ static bool reg_read_zone_policy(DWORD zone, DWORD action, DWORD urlZoneReg, DWO
     char zbuf[32], abuf[16];
     snprintf(zbuf, sizeof zbuf, "%u", (unsigned)zone);
     snprintf(abuf, sizeof abuf, "%X", (unsigned)action);
-    std::u16string sub = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\" + tt_ascii_to_u16(zbuf);
+    std::u16string znum = tt_ascii_to_u16(zbuf);
+    std::u16string pol_sub = u"Software\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\" + znum;
+    std::u16string std_sub = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\" + znum;
     std::u16string vname = tt_ascii_to_u16(abuf);
 
-    HANDLE roots[2] = {};
-    int nroots = 0;
-    if (urlZoneReg != 2 /* URLZONEREG_HKLM */) roots[nroots++] = HKEY_CU_UM;
-    if (urlZoneReg != 1 /* URLZONEREG_HKCU */) roots[nroots++] = HKEY_LM_UM;
-    for (int i = 0; i < nroots; i++) {
+    const bool hklm_only = ie_security_hklm_only();
+    struct Probe { HANDLE root; const std::u16string *sub; };
+    Probe probes[4];
+    int nprobes = 0;
+    if (urlZoneReg == 2 /* URLZONEREG_HKLM */) {
+        probes[nprobes++] = { HKEY_LM_UM, &pol_sub };
+        probes[nprobes++] = { HKEY_LM_UM, &std_sub };
+    } else if (urlZoneReg == 1 /* URLZONEREG_HKCU */) {
+        probes[nprobes++] = { HKEY_CU_UM, &pol_sub };
+        probes[nprobes++] = { HKEY_CU_UM, &std_sub };
+    } else {
+        probes[nprobes++] = { HKEY_LM_UM, &pol_sub };
+        if (!hklm_only) probes[nprobes++] = { HKEY_CU_UM, &pol_sub };
+        if (!hklm_only) probes[nprobes++] = { HKEY_CU_UM, &std_sub };
+        probes[nprobes++] = { HKEY_LM_UM, &std_sub };
+    }
+    for (int i = 0; i < nprobes; i++) {
         HANDLE hk = nullptr;
-        if (fn_open(roots[i], (const WCHAR *)sub.c_str(), 0, KEY_READ_UM, &hk) == 0 && hk) {
+        if (fn_open(probes[i].root, (const WCHAR *)probes[i].sub->c_str(), 0, KEY_READ_UM, &hk) == 0 && hk) {
             DWORD ty = 0, val = 0, cb = sizeof(DWORD);
             LONG r = fn_query(hk, (const WCHAR *)vname.c_str(), nullptr, &ty, (BYTE *)&val, &cb);
             fn_close(hk);
@@ -3777,23 +3820,110 @@ struct ZoneMapDomainEntry {
     std::unordered_map<std::string, std::unordered_map<std::string, DWORD>> subs;
 };
 
+struct ZoneMapRangeEntry {
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    std::unordered_map<std::string, DWORD> schemes;
+};
+
+struct ZoneMapStore {
+    std::unordered_map<std::string, ZoneMapDomainEntry> domains;
+    std::vector<ZoneMapRangeEntry> ranges;
+    std::unordered_map<std::string, DWORD> proto_defaults;
+    bool has_intranet_name = false;
+    bool intranet_name = true;
+    void clear() {
+        domains.clear();
+        ranges.clear();
+        proto_defaults.clear();
+        has_intranet_name = false;
+        intranet_name = true;
+    }
+};
+
+static bool parse_ipv4_pattern(std::string_view s, bool allow_wild, uint32_t *lo_out, uint32_t *hi_out)
+{
+    uint32_t lo = 0, hi = 0;
+    size_t pos = 0;
+    bool seen_wild = false;
+    for (int i = 0; i < 4; i++) {
+        size_t dot = (i < 3) ? s.find('.', pos) : s.size();
+        if (i < 3 && dot == std::string_view::npos) return false;
+        std::string_view part = s.substr(pos, dot - pos);
+        if (part.empty()) return false;
+        uint32_t olo = 0, ohi = 0;
+        if (allow_wild && part == "*") {
+            seen_wild = true;
+            olo = 0; ohi = 255;
+        } else {
+            if (seen_wild) return false;
+            if (part.size() > 3) return false;
+            uint32_t v = 0;
+            for (char c : part) {
+                if (c < '0' || c > '9') return false;
+                v = v * 10u + (uint32_t)(c - '0');
+            }
+            if (v > 255) return false;
+            olo = ohi = v;
+        }
+        lo = (lo << 8) | olo;
+        hi = (hi << 8) | ohi;
+        pos = dot + 1;
+    }
+    if (pos != s.size() + 1) return false;
+    *lo_out = lo;
+    *hi_out = hi;
+    return true;
+}
+
+static bool parse_zonemap_ipv4_range(const std::string &s, uint32_t *lo_out, uint32_t *hi_out)
+{
+    std::string_view sv(s);
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+    size_t dash = sv.find('-');
+    if (dash != std::string_view::npos) {
+        std::string_view a = sv.substr(0, dash), b = sv.substr(dash + 1);
+        while (!a.empty() && (a.back() == ' ' || a.back() == '\t')) a.remove_suffix(1);
+        while (!b.empty() && (b.front() == ' ' || b.front() == '\t')) b.remove_prefix(1);
+        uint32_t a1 = 0, a2 = 0, b1 = 0, b2 = 0;
+        if (!parse_ipv4_pattern(a, false, &a1, &a2) || !parse_ipv4_pattern(b, false, &b1, &b2) || a1 > b1)
+            return false;
+        *lo_out = a1;
+        *hi_out = b1;
+        return true;
+    }
+    return parse_ipv4_pattern(sv, true, lo_out, hi_out);
+}
+
 static pthread_mutex_t g_zonemap_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool g_zonemap_loaded = false;
+static bool g_zonemap_hklm_only = false;
 static uint64_t g_ns_generation = 0;
-static auto &g_zonemap_cache = *new std::array<std::unordered_map<std::string, ZoneMapDomainEntry>, 2>();
+/* [0]=HKLM Policies, [1]=HKCU Policies, [2]=HKCU User, [3]=HKLM Machine */
+static auto &g_zonemap_cache = *new std::array<ZoneMapStore, 4>();
 static bool g_zonemap_refused = false;      /* a key of it could not be read ... */
 static uint64_t g_zonemap_refused_gen = 0;  /* ... when the registry was at this change (tt_reg_generation) */
 
 /* 0 or why the key cannot be read */
-static LONG load_zonemap_values(HANDLE hk, std::unordered_map<std::string, DWORD> &dst)
+static LONG load_zonemap_values(HANDLE hk, std::unordered_map<std::string, DWORD> &dst, std::string *range_out = nullptr)
 {
     std::vector<tt_reg_item> items;
     LONG err = tt_reg_list_values(hk, items);
     for (const auto &it : items) {
+        if (it.name.empty()) continue;
+        std::string low = ascii_lower((const WCHAR *)it.name.c_str(), it.name.size());
+        if (range_out && low == ":range" && (it.type == 1 /* REG_SZ */ || it.type == 2 /* REG_EXPAND_SZ */) && it.data.size() >= sizeof(WCHAR)) {
+            size_t wc = it.data.size() / sizeof(WCHAR);
+            std::u16string rs((const char16_t *)it.data.data(), wc);
+            while (!rs.empty() && rs.back() == 0) rs.pop_back();
+            *range_out = tt_u16_to_utf8(rs);
+            continue;
+        }
         DWORD val;
-        if (it.type != 4 /* REG_DWORD */ || it.data.size() != sizeof val || it.name.empty()) continue;
+        if (it.type != 4 /* REG_DWORD */ || it.data.size() != sizeof val) continue;
         memcpy(&val, it.data.data(), sizeof val);
-        dst[ascii_lower((const WCHAR *)it.name.c_str(), it.name.size())] = val;
+        dst[std::move(low)] = val;
     }
     return err;
 }
@@ -3840,35 +3970,99 @@ static void ensure_zonemap_cache_loaded_locked()
     g_zonemap_refused = false;
     g_zonemap_refused_gen = tt_reg_generation();   /* before the reading */
     auto fn_open     = (pRegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto fn_query    = (pRegQueryValueExW_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
     auto fn_close    = (pRegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     g_zones_access = zones_access();
     if (g_zones_access != ZONES_ALL) g_zonemap_refused = true;
+    g_zonemap_hklm_only = ie_security_hklm_only();
     auto ok = [](LONG err) { if (err && !tt_reg_gone(err)) g_zonemap_refused = true; return !err; };
 
-    const HANDLE roots[2] = { HKEY_CU_UM, HKEY_LM_UM };
-    const char16_t *kDomPath = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap\\Domains";
-    for (int ri = 0; ri < 2; ri++) {
-        g_zonemap_cache[ri].clear();
+    /* Check IEHarden (ESC) to select EscDomains vs Domains */
+    auto read_dw = [&](HANDLE root, const char16_t *sub, const char16_t *name, DWORD *out) -> bool {
+        HANDLE hk = nullptr;
+        if (!fn_open || !fn_query || !fn_close || fn_open(root, (const WCHAR *)sub, 0, KEY_READ_UM, &hk) != 0 || !hk)
+            return false;
+        DWORD ty = 0, val = 0, cb = sizeof(val);
+        LONG r = fn_query(hk, (const WCHAR *)name, nullptr, &ty, (BYTE *)&val, &cb);
+        fn_close(hk);
+        if (r == 0 && ty == 4 && cb == sizeof(val)) { *out = val; return true; }
+        return false;
+    };
+    DWORD ieh = 0;
+    bool esc_on = false;
+    if (!g_zonemap_hklm_only && read_dw(HKEY_CU_UM, TT_IE_SETTINGS u"\\ZoneMap", u"IEHarden", &ieh))
+        esc_on = (ieh != 0);
+    else if (read_dw(HKEY_LM_UM, TT_IE_SETTINGS u"\\ZoneMap", u"IEHarden", &ieh))
+        esc_on = (ieh != 0);
+    const std::u16string dom_sub = esc_on ? u"\\EscDomains" : u"\\Domains";
+
+    static const struct { HANDLE root; const char16_t *base; } stores[4] = {
+        { HKEY_LM_UM, u"Software\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap" },
+        { HKEY_CU_UM, u"Software\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap" },
+        { HKEY_CU_UM, u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap" },
+        { HKEY_LM_UM, u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap" },
+    };
+    for (int ri = 0; ri < 4; ri++) {
+        auto &st = g_zonemap_cache[ri];
+        st.clear();
+        const std::u16string base = stores[ri].base;
+        DWORD iname = 0;
+        if (read_dw(stores[ri].root, base.c_str(), u"IntranetName", &iname)) {
+            st.has_intranet_name = true;
+            st.intranet_name = (iname != 0);
+        }
+
+        /* Domains (or EscDomains when IEHarden != 0) */
         HANDLE hdoms = nullptr;
         std::vector<std::u16string> domains, subs;
-        if (!ok(fn_open(roots[ri], (const WCHAR *)kDomPath, 0, KEY_READ_UM, &hdoms))) continue;
-        ok(tt_reg_list_keys(hdoms, domains));
-        for (const auto &dname : domains) {
-            HANDLE hd = nullptr;
-            if (!ok(fn_open(hdoms, (const WCHAR *)dname.c_str(), 0, KEY_READ_UM, &hd))) continue;
-            ZoneMapDomainEntry entry;
-            ok(load_zonemap_values(hd, entry.schemes));
-            ok(tt_reg_list_keys(hd, subs));
-            for (const auto &sname : subs) {
-                HANDLE hs = nullptr;
-                if (!ok(fn_open(hd, (const WCHAR *)sname.c_str(), 0, KEY_READ_UM, &hs))) continue;
-                ok(load_zonemap_values(hs, entry.subs[ascii_lower((const WCHAR *)sname.c_str(), sname.size())]));
-                fn_close(hs);
+        std::u16string dpath = base + dom_sub;
+        if (ok(fn_open(stores[ri].root, (const WCHAR *)dpath.c_str(), 0, KEY_READ_UM, &hdoms))) {
+            ok(tt_reg_list_keys(hdoms, domains));
+            for (const auto &dname : domains) {
+                HANDLE hd = nullptr;
+                if (!ok(fn_open(hdoms, (const WCHAR *)dname.c_str(), 0, KEY_READ_UM, &hd))) continue;
+                ZoneMapDomainEntry entry;
+                ok(load_zonemap_values(hd, entry.schemes));
+                subs.clear();
+                ok(tt_reg_list_keys(hd, subs));
+                for (const auto &sname : subs) {
+                    HANDLE hs = nullptr;
+                    if (!ok(fn_open(hd, (const WCHAR *)sname.c_str(), 0, KEY_READ_UM, &hs))) continue;
+                    ok(load_zonemap_values(hs, entry.subs[ascii_lower((const WCHAR *)sname.c_str(), sname.size())]));
+                    fn_close(hs);
+                }
+                fn_close(hd);
+                st.domains[ascii_lower((const WCHAR *)dname.c_str(), dname.size())] = std::move(entry);
             }
-            fn_close(hd);
-            g_zonemap_cache[ri][ascii_lower((const WCHAR *)dname.c_str(), dname.size())] = std::move(entry);
+            fn_close(hdoms);
         }
-        fn_close(hdoms);
+
+        /* Ranges (IPv4 ranges under ZoneMap\Ranges\*) */
+        HANDLE hrng = nullptr;
+        std::u16string rpath = base + u"\\Ranges";
+        if (fn_open(stores[ri].root, (const WCHAR *)rpath.c_str(), 0, KEY_READ_UM, &hrng) == 0 && hrng) {
+            std::vector<std::u16string> rkeys;
+            tt_reg_list_keys(hrng, rkeys);
+            for (const auto &rk : rkeys) {
+                HANDLE hr = nullptr;
+                if (fn_open(hrng, (const WCHAR *)rk.c_str(), 0, KEY_READ_UM, &hr) != 0 || !hr) continue;
+                ZoneMapRangeEntry re;
+                std::string rstr;
+                load_zonemap_values(hr, re.schemes, &rstr);
+                fn_close(hr);
+                if (!rstr.empty() && !re.schemes.empty() && parse_zonemap_ipv4_range(rstr, &re.lo, &re.hi))
+                    st.ranges.push_back(std::move(re));
+            }
+            fn_close(hrng);
+        }
+
+        /* ProtocolDefaults */
+        HANDLE hpd = nullptr;
+        std::u16string ppath = base + u"\\ProtocolDefaults";
+        if (fn_open(stores[ri].root, (const WCHAR *)ppath.c_str(), 0, KEY_READ_UM, &hpd) == 0 && hpd) {
+            load_zonemap_values(hpd, st.proto_defaults);
+            fn_close(hpd);
+        }
     }
 }
 
@@ -3900,55 +4094,105 @@ static ZonesAccess caller_zones_access()
     return g_zones_access;
 }
 
-static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::string &host, DWORD *out_zone, ZonesAccess *access)
+static bool reg_lookup_zonemap_domain(const std::string &scheme, const std::string &host, DWORD *out_zone,
+                                      ZonesAccess *access, bool *out_intranet_name = nullptr,
+                                      bool *out_has_proto_def = nullptr, DWORD *out_proto_def = nullptr)
 {
-    if (host.empty() || !is_known_zonemap_scheme(scheme)) return false;
+    if (out_intranet_name) *out_intranet_name = true;
+    if (out_has_proto_def) *out_has_proto_def = false;
+    if (scheme == "file" && host.empty()) return false;
     ensure_ie_zones_reg();
     const bool imp = impersonates();
     if (imp) *access = impersonated_zones_access();
     pthread_mutex_lock(&g_zonemap_mu);
     ensure_zonemap_cache_loaded_locked();
     if (!imp) *access = g_zones_access;
-    for (int ri = *access == ZONES_NO_MAP; ri < 2; ri++) {
-        const auto &doms = g_zonemap_cache[ri];
-        if (doms.empty()) continue;
 
-        /* 1. Exact domain key match */
-        auto it_exact = doms.find(host);
-        if (it_exact != doms.end() && lookup_scheme_in_map(it_exact->second.schemes, scheme, out_zone)) {
-            pthread_mutex_unlock(&g_zonemap_mu);
-            return true;
+    const bool known = !host.empty() && is_known_zonemap_scheme(scheme);
+    uint32_t ip = 0, ip_hi = 0;
+    const bool is_ip = known && parse_ipv4_pattern(host, false, &ip, &ip_hi);
+    bool got_iname = false, got_pdef = false;
+
+    for (int ri = 0; ri < 4; ri++) {
+        if (g_zonemap_hklm_only && (ri == 1 || ri == 2)) continue;
+        if (*access == ZONES_NO_MAP && ri == 2) continue;
+        const auto &st = g_zonemap_cache[ri];
+        if (!got_iname && st.has_intranet_name) {
+            got_iname = true;
+            if (out_intranet_name) *out_intranet_name = st.intranet_name;
         }
-
-        /* 2. Split host = sub + "." + dom */
-        for (size_t pos = host.find('.'); pos != std::string::npos; pos = host.find('.', pos + 1)) {
-            std::string dom = host.substr(pos + 1);
-            if (dom.empty()) continue;
-            auto it_dom = doms.find(dom);
-            if (it_dom == doms.end()) continue;
-            const ZoneMapDomainEntry &entry = it_dom->second;
-
-            /* 2a. Exact subdomain subkey */
-            std::string sub;
-            if (!entry.subs.empty()) sub.assign(host, 0, pos);
-            auto it_sub = sub.empty() ? entry.subs.end() : entry.subs.find(sub);
-            if (it_sub != entry.subs.end() && lookup_scheme_in_map(it_sub->second, scheme, out_zone)) {
-                pthread_mutex_unlock(&g_zonemap_mu);
-                return true;
+        if (!got_pdef && !scheme.empty() && !st.proto_defaults.empty()) {
+            auto pit = st.proto_defaults.find(scheme);
+            if (pit != st.proto_defaults.end()) {
+                got_pdef = true;
+                if (out_has_proto_def) *out_has_proto_def = true;
+                if (out_proto_def) *out_proto_def = pit->second;
             }
-            /* 2b. Wildcard subdomain subkeys ("*.rest") */
-            for (size_t sp = sub.find('.'); sp != std::string::npos; sp = sub.find('.', sp + 1)) {
-                std::string wpat = "*." + sub.substr(sp + 1);
-                auto it_w = entry.subs.find(wpat);
-                if (it_w != entry.subs.end() && lookup_scheme_in_map(it_w->second, scheme, out_zone)) {
+        }
+        if (!known) continue;
+
+        const auto &doms = st.domains;
+        if (!doms.empty()) {
+            /* 1. Exact domain key match (direct scheme or explicit '*' subkey) */
+            auto it_exact = doms.find(host);
+            if (it_exact != doms.end()) {
+                if (lookup_scheme_in_map(it_exact->second.schemes, scheme, out_zone)) {
+                    pthread_mutex_unlock(&g_zonemap_mu);
+                    return true;
+                }
+                auto it_star = it_exact->second.subs.find("*");
+                if (it_star != it_exact->second.subs.end() && lookup_scheme_in_map(it_star->second, scheme, out_zone)) {
                     pthread_mutex_unlock(&g_zonemap_mu);
                     return true;
                 }
             }
-            /* 2c. Implicit wildcard on 2-label domain keys (e.g. "yabadaba.do" matches "google.yabadaba.do") */
-            size_t d1 = dom.find('.');
-            if (d1 != std::string::npos && dom.find('.', d1 + 1) == std::string::npos) {
-                if (lookup_scheme_in_map(entry.schemes, scheme, out_zone)) {
+
+            /* 2. Split host = sub + "." + dom */
+            for (size_t pos = host.find('.'); pos != std::string::npos; pos = host.find('.', pos + 1)) {
+                std::string dom = host.substr(pos + 1);
+                if (dom.empty()) continue;
+                auto it_dom = doms.find(dom);
+                if (it_dom == doms.end()) continue;
+                const ZoneMapDomainEntry &entry = it_dom->second;
+
+                /* 2a. Exact subdomain subkey */
+                std::string sub;
+                if (!entry.subs.empty()) sub.assign(host, 0, pos);
+                auto it_sub = sub.empty() ? entry.subs.end() : entry.subs.find(sub);
+                if (it_sub != entry.subs.end() && lookup_scheme_in_map(it_sub->second, scheme, out_zone)) {
+                    pthread_mutex_unlock(&g_zonemap_mu);
+                    return true;
+                }
+                /* 2b. Wildcard subdomain subkeys ("*.rest") */
+                for (size_t sp = sub.find('.'); sp != std::string::npos; sp = sub.find('.', sp + 1)) {
+                    std::string wpat = "*." + sub.substr(sp + 1);
+                    auto it_w = entry.subs.find(wpat);
+                    if (it_w != entry.subs.end() && lookup_scheme_in_map(it_w->second, scheme, out_zone)) {
+                        pthread_mutex_unlock(&g_zonemap_mu);
+                        return true;
+                    }
+                }
+                /* 2c. Explicit wildcard "*" subkey under domain (e.g. Domains\example.com\*) */
+                auto it_star = entry.subs.find("*");
+                if (it_star != entry.subs.end() && lookup_scheme_in_map(it_star->second, scheme, out_zone)) {
+                    pthread_mutex_unlock(&g_zonemap_mu);
+                    return true;
+                }
+                /* 2d. Implicit wildcard on 2-label domain keys (e.g. "yabadaba.do" matches "google.yabadaba.do") */
+                size_t d1 = dom.find('.');
+                if (d1 != std::string::npos && dom.find('.', d1 + 1) == std::string::npos) {
+                    if (lookup_scheme_in_map(entry.schemes, scheme, out_zone)) {
+                        pthread_mutex_unlock(&g_zonemap_mu);
+                        return true;
+                    }
+                }
+            }
+        }
+
+        /* 3. IPv4 Ranges under ZoneMap\Ranges */
+        if (is_ip && !st.ranges.empty()) {
+            for (const auto &re : st.ranges) {
+                if (ip >= re.lo && ip <= re.hi && lookup_scheme_in_map(re.schemes, scheme, out_zone)) {
                     pthread_mutex_unlock(&g_zonemap_mu);
                     return true;
                 }
@@ -4109,7 +4353,17 @@ class SecurityManager final : public tt::Com<SecurityManager, IInternetSecurityM
         bool mapped = match_mapping_locked(scheme, host, &z);
         pthread_mutex_unlock(&lock_);
         ZonesAccess access = ZONES_ALL;
-        if (!mapped) mapped = reg_lookup_zonemap_domain(scheme, host, &z, &access);
+        bool intranet_name = true, has_proto_def = false;
+        DWORD proto_def = URLZONE_INTERNET_;
+        if (!mapped) {
+            mapped = reg_lookup_zonemap_domain(scheme, host, &z, &access, &intranet_name, &has_proto_def, &proto_def);
+            if (!mapped) {
+                if (z == URLZONE_INTRANET_ && scheme != "file" && !intranet_name)
+                    z = URLZONE_INTERNET_;
+                if (has_proto_def && z == URLZONE_INTERNET_ && scheme != "file")
+                    z = proto_def;
+            }
+        }
         *out_zone = zone_for(access, mapped, scheme, z, refused);
 
         if (out_secid || secid_valid) {
@@ -11970,8 +12224,12 @@ static WINAPI HRESULT tt_Extract(void *dest, const char *szCabName)
 static WINAPI BOOL tt_IsInternetESCEnabledLocal(void)
 {
     DWORD val = 0;
-    return read_reg_dword_um((HANDLE)(ULONG_PTR)0x80000001u /* HKCU */,
-                             u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap", u"IEHarden", &val) && val != 0;
+    const HANDLE hkcu = (HANDLE)(ULONG_PTR)0x80000001u;
+    const HANDLE hklm = (HANDLE)(ULONG_PTR)0x80000002u;
+    static const char16_t kZoneMap[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap";
+    if (!ie_security_hklm_only() && read_reg_dword_um(hkcu, kZoneMap, u"IEHarden", &val))
+        return val != 0;
+    return read_reg_dword_um(hklm, kZoneMap, u"IEHarden", &val) && val != 0;
 }
 
 /* IsProtectedModeURL (-noname #111): Win11 26100 (no Internet Explorer) keeps only a stub that ignores its URL and

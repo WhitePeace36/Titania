@@ -1425,7 +1425,56 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             pthread_mutex_unlock(&owner->lock_);
             return S_OK;
         }
-        HRESULT WINAPI Resolve(HWND, DWORD) override { return S_OK; }
+        HRESULT WINAPI Resolve(HWND, DWORD) override
+        {
+            std::u16string u, rel, cur;
+            pthread_mutex_lock(&owner->lock_);
+            u = owner->data_.url;
+            rel = owner->rel_path_;
+            cur = owner->cur_file_;
+            pthread_mutex_unlock(&owner->lock_);
+            if (u.empty()) return (HRESULT)0x80070002; /* ERROR_FILE_NOT_FOUND */
+
+            std::u16string win_path;
+            bool is_file_url = false;
+            if (!tt_file_url_to_win_path(u, &win_path, nullptr, &is_file_url))
+                return url_scheme_len(u) > 0 ? S_OK : (HRESULT)0x80070002;
+
+            typedef DWORD (WINAPI *gfa_fn)(LPCWSTR);
+            typedef DWORD (WINAPI *gfp_fn)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
+            static void *gfa_s, *gfp_s;
+            auto gfa = shdoc_fn<gfa_fn>(&gfa_s, "kernel32", "GetFileAttributesW");
+            if (!gfa) return E_FAIL;
+            if (gfa((LPCWSTR)win_path.c_str()) != 0xFFFFFFFFu) return S_OK;
+            DWORD err = tt_get_last_error();
+
+            /* If the local target moved with the .url file, try the stored relative path */
+            if (!rel.empty() && !cur.empty()) {
+                size_t sl = cur.find_last_of(u"\\/");
+                if (sl != std::u16string::npos) {
+                    std::u16string cand = cur.substr(0, sl + 1) + rel;
+                    if (auto gfp = shdoc_fn<gfp_fn>(&gfp_s, "kernel32", "GetFullPathNameW")) {
+                        WCHAR full[4096];
+                        DWORD n = gfp((LPCWSTR)cand.c_str(), 4096, full, nullptr);
+                        if (n > 0 && n < 4096) cand.assign((const char16_t *)full, n);
+                    }
+                    if (gfa((LPCWSTR)cand.c_str()) != 0xFFFFFFFFu) {
+                        std::u16string updated = cand;
+                        if (is_file_url) {
+                            for (auto &ch : updated) if (ch == u'\\') ch = u'/';
+                            updated = (updated.size() >= 2 && updated[0] == u'/' && updated[1] == u'/')
+                                ? (u"file:" + updated) : (u"file:///" + updated);
+                        }
+                        pthread_mutex_lock(&owner->lock_);
+                        owner->data_.url = std::move(updated);
+                        owner->dirty_ = true;
+                        pthread_mutex_unlock(&owner->lock_);
+                        return S_OK;
+                    }
+                }
+            }
+            return err == 3 /* ERROR_PATH_NOT_FOUND */ ? (HRESULT)0x80070003 : (HRESULT)0x80070002;
+        }
         HRESULT WINAPI SetPath(LPCWSTR pszFile) override { return owner->SetURL(pszFile, 0); }
     } slw_;
 
