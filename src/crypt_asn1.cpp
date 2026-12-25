@@ -2406,7 +2406,7 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
         if (alloc_fn && !tt_mem_writable(b, alloc_sz)) { if (len) tt_poke(len, (DWORD)0); return fail(E_ACCESS_VIOLATION); }   /* the program's allocator */
         if (!o.empty()) memcpy(b, o.data(), o.size());
         size_t osz = o.size();
-        o = {};
+        std::vector<BYTE>().swap(o);
         if (!tt_poke_copy(out, &b, sizeof b)) {
             if (!alloc_fn) tt_heap_free(b);
             else if (free_fn) { tt::AppCall app; free_fn(b); }

@@ -454,6 +454,41 @@ static void *WINAPI throw_alloc(size_t sz)
     return NULL;
 }
 
+static void *g_protect_out_page = NULL;
+static void *WINAPI protect_out_and_alloc(size_t sz)
+{
+    if (g_protect_out_page) {
+        DWORD old = 0;
+        VirtualProtect(g_protect_out_page, 0x1000, PAGE_READONLY, &old);
+    }
+    return HeapAlloc(GetProcessHeap(), 0, sz ? sz : 1);
+}
+
+static void WINAPI free_and_throw(void *p)
+{
+    if (p) HeapFree(GetProcessHeap(), 0, p);
+    RaiseException(0xE0130013u, 0, 0, NULL);
+}
+
+struct crypt_enc_rawout_args {
+    LPCSTR type;
+    const void *info;
+    DWORD flags;
+    CRYPT_ENCODE_PARA *para;
+    void *out_ptr;
+    DWORD len;
+    BOOL ok;
+    DWORD err;
+};
+
+static void call_crypt_enc_rawout(void *p)
+{
+    struct crypt_enc_rawout_args *a = (struct crypt_enc_rawout_args *)p;
+    a->len = 0;
+    a->ok = CryptEncodeObjectEx(X509_ASN_ENCODING, a->type, a->info, a->flags, a->para, a->out_ptr, &a->len);
+    a->err = GetLastError();
+}
+
 static BOOL WINAPI custom_nonex_enc_throw(DWORD enc, LPCSTR type, const void *info, BYTE *out, DWORD *len)
 {
     (void)enc; (void)type; (void)info;
@@ -662,6 +697,40 @@ static void test_h13s_18_crypt_asn1(void)
                       "OPWMI-SIB-2: CryptDecodeObjectEx heap_snap SEH unwind caught=%d/14 rss_delta=%lu KiB",
                       dec_caught, (unsigned long)(delta_dec / 1024));
                 LocalFree(der);
+            }
+
+            /* R1 #1: pfnAlloc protects *out read-only so tt_poke_copy fails and calls pfnFree, which throws SEH.
+             * std::vector<BYTE>().swap(o) must release o's 2 MiB backing buffer before pfnFree runs. */
+            {
+                void *out_pg = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                CHECK(out_pg != NULL, "OPWMI-SIB-2 R1#1: VirtualAlloc out_pg");
+                if (out_pg) {
+                    g_protect_out_page = out_pg;
+                    CRYPT_ENCODE_PARA fthrow_para = { sizeof(fthrow_para), protect_out_and_alloc, free_and_throw };
+                    DWORD old = 0;
+                    /* Warmup 1 iteration */
+                    {
+                        struct crypt_enc_rawout_args ea = { X509_OCTET_STRING, &blob, CRYPT_ENCODE_ALLOC_FLAG, &fthrow_para, out_pg, 0, FALSE, 0 };
+                        struct seh_node sn = { 0 };
+                        seh_run(call_crypt_enc_rawout, &ea, &sn);
+                        VirtualProtect(out_pg, 0x1000, PAGE_READWRITE, &old);
+                    }
+                    SIZE_T frss0 = current_rss_bytes();
+                    int fcaught = 0;
+                    for (int i = 0; i < 14; i++) {
+                        struct crypt_enc_rawout_args ea = { X509_OCTET_STRING, &blob, CRYPT_ENCODE_ALLOC_FLAG, &fthrow_para, out_pg, 0, FALSE, 0 };
+                        struct seh_node sn = { 0 };
+                        if (seh_run(call_crypt_enc_rawout, &ea, &sn) && sn.code == 0xE0130013u) fcaught++;
+                        VirtualProtect(out_pg, 0x1000, PAGE_READWRITE, &old);
+                    }
+                    SIZE_T frss1 = current_rss_bytes();
+                    SIZE_T fdelta = (frss1 > frss0) ? (frss1 - frss0) : 0;
+                    CHECK(fcaught == 14 && fdelta < 14u * 1024u * 1024u,
+                          "OPWMI-SIB-2 R1#1: CryptEncodeObjectEx o buffer freed before pfnFree SEH caught=%d/14 rss_delta=%lu KiB",
+                          fcaught, (unsigned long)(fdelta / 1024));
+                    g_protect_out_page = NULL;
+                    VirtualFree(out_pg, 0, MEM_RELEASE);
+                }
             }
             free(raw);
         }
