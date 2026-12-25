@@ -126,13 +126,30 @@ if [ ! -d "$deps_dir" ] || [ -w "$deps_dir" ]; then
         JOBS=%{_smp_build_ncpus} sh packaging/deps.sh "$deps_dir"
 fi
 
+%if 0%{?_titania_build_cache:1}
+for b in build build32; do
+    if [ -d "%{_titania_build_cache}/$b" ]; then
+        rm -rf "$b"
+        mv "%{_titania_build_cache}/$b" "$b"
+    fi
+done
+%endif
+
+# Keep DEPS=deps so reused build/build32 objects match .deps-mode and .d paths
+if [ -L deps ] || [ ! -e deps ]; then
+    ln -sfn "$deps_dir" deps
+    deps_arg=deps
+else
+    deps_arg=$deps_dir
+fi
+
 # Build 64- and 32-bit runtimes with Titania's own flags (ms_abi / Windows stack signal handlers)
 env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS \
-    make -j%{_smp_build_ncpus} runtime DEPS="$deps_dir"
+    make -j%{_smp_build_ncpus} runtime DEPS="$deps_arg"
 # Fedora's 32-bit .pc Requires.private entries (libffi, bzip2, harfbuzz, brotli, libxml2) are
 # satisfied by x86_64 -devel packages; keep /usr/lib/pkgconfig first so all direct 32-bit libs use /usr/lib.
 env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS \
-    make -j%{_smp_build_ncpus} all32 DEPS="$deps_dir" \
+    make -j%{_smp_build_ncpus} all32 DEPS="$deps_arg" \
     PKGLIBS='PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR=/usr/lib/pkgconfig:/usr/lib64/pkgconfig:/usr/share/pkgconfig pkg-config'
 
 # Verify both runtimes linked the bundled static libxkbcommon/OpenSSL rather than the host's
@@ -144,8 +161,24 @@ for f in build/titania build32/titania; do
     fi
 done
 
+%if 0%{?_titania_build_cache:1}
+mkdir -p "%{_titania_build_cache}"
+for b in build build32; do
+    if [ -d "$b" ]; then
+        rm -rf "%{_titania_build_cache}/$b"
+        cp -a --reflink=auto "$b" "%{_titania_build_cache}/$b"
+    fi
+done
+%endif
+
 %install
 deps_dir="%{?_titania_local_deps}%{!?_titania_local_deps:%{_builddir}/titania-deps}"
+if [ -L deps ] || [ ! -e deps ]; then
+    ln -sfn "$deps_dir" deps
+    deps_arg=deps
+else
+    deps_arg=$deps_dir
+fi
 
 # Strip debug info before install.sh creates wine64-preloader/wine-preloader hardlinks
 for f in build/titania build/ntdll.so build32/titania build32/ntdll.so; do
@@ -153,7 +186,7 @@ for f in build/titania build/ntdll.so build32/titania build32/ntdll.so; do
 done
 
 env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS \
-    make DESTDIR=%{buildroot} PREFIX=/usr LIBDIR=/usr/lib DEPS="$deps_dir" install
+    make DESTDIR=%{buildroot} PREFIX=/usr LIBDIR=/usr/lib DEPS="$deps_arg" install
 rm -f %{buildroot}/usr/lib/titania/install-manifest
 
 desktop-file-validate %{buildroot}%{_datadir}/applications/titania.desktop

@@ -15,14 +15,18 @@ UNENV := env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS
 	dh $@
 
 override_dh_auto_clean:
-	rm -rf build build32 debian/titania-deps
+	rm -rf debian/titania-deps
+	if [ -L deps ]; then rm -f deps; fi
+	if [ "$(TITANIA_KEEP_BUILD)" != "1" ]; then rm -rf build build32; fi
 
 override_dh_auto_build:
 	if [ ! -d "$(DEPS_DIR)" ] || [ -w "$(DEPS_DIR)" ]; then \
 		$(UNENV) JOBS=$(JOBS) sh packaging/deps.sh "$(DEPS_DIR)"; \
 	fi
-	$(UNENV) $(MAKE) -j$(JOBS) runtime DEPS="$(DEPS_DIR)"
-	$(UNENV) $(MAKE) -j$(JOBS) all32 DEPS="$(DEPS_DIR)"
+	if [ -L deps ] || [ ! -e deps ]; then ln -sfn "$(DEPS_DIR)" deps; fi
+	deps_arg=$$(if [ -L deps ]; then echo deps; else echo "$(DEPS_DIR)"; fi); \
+	$(UNENV) $(MAKE) -j$(JOBS) runtime DEPS="$$deps_arg" && \
+	$(UNENV) $(MAKE) -j$(JOBS) all32 DEPS="$$deps_arg"
 	# Verify both runtimes linked the bundled static libxkbcommon/OpenSSL rather than the host's
 	set -e; for f in build/titania build32/titania; do \
 		host=$$(readelf -d "$$f" | sed -n 's/.*(NEEDED).*\[\(lib\(xkbcommon\|ssl\|crypto\)\.so[^]]*\)\].*/\1/p' | tr '\n' ' '); \
@@ -35,11 +39,13 @@ override_dh_auto_build:
 override_dh_auto_test:
 
 override_dh_auto_install:
+	if [ -L deps ] || [ ! -e deps ]; then ln -sfn "$(DEPS_DIR)" deps; fi
 	# Strip debug info before install.sh creates wine64-preloader/wine-preloader hardlinks
 	set -e; for f in build/titania build/ntdll.so build32/titania build32/ntdll.so; do \
 		strip --strip-debug "$$f"; \
 	done
-	$(UNENV) $(MAKE) DESTDIR="$(CURDIR)/debian/titania" PREFIX=/usr LIBDIR=/usr/lib DEPS="$(DEPS_DIR)" install
+	deps_arg=$$(if [ -L deps ]; then echo deps; else echo "$(DEPS_DIR)"; fi); \
+	$(UNENV) $(MAKE) DESTDIR="$(CURDIR)/debian/titania" PREFIX=/usr LIBDIR=/usr/lib DEPS="$$deps_arg" install
 	rm -f "$(CURDIR)/debian/titania/usr/lib/titania/install-manifest"
 	desktop-file-validate "$(CURDIR)/debian/titania/usr/share/applications/titania.desktop"
 	# System-wide Steam compatibility tool (symlinks to /usr/lib/titania: zero duplication)

@@ -94,7 +94,7 @@ make fedora                    # Fedora (.rpm): native rpmbuild on Fedora, or vi
 make debian                    # Debian (.deb): native dpkg-buildpackage on Debian/Ubuntu, or via podman elsewhere
 ```
 
-Each target builds directly from the local repository tree via `sh packaging/build-pkg.sh <arch|fedora|debian> [options]` (reusing `deps/` for Arch if present, or per-distro dependency caches under `build/pkg/<distro>-deps`). Pass `PKG_FLAGS="--out DIR --clean-deps"` (or `--deps DIR`) to change the output directory, select a dependency cache, or force a fresh dependency rebuild.
+Each target builds directly from the local repository tree via `sh packaging/build-pkg.sh <arch|fedora|debian> [options]`, reusing existing runtime build objects (`build/`/`build32/` on native builds and per-distro caches under `build/pkg/<distro>-build`) and dependencies (`deps/` on native builds, or `build/pkg/<distro>-deps`) by default. Pass `PKG_FLAGS="--out DIR --clean-build --clean-deps"` (or `--deps DIR`) to change the output directory, select a dependency cache, or force a fresh compile or dependency rebuild.
 
 Installed packages register `/usr/bin/titania`, a zero-duplication system-wide Steam compatibility tool at `/usr/share/steam/compatibilitytools.d/Titania` (restart Steam and select *Titania*; for Flatpak Steam, symlink it into `~/.var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d/`), and desktop MIME registration for `.exe`/`.msi`/`.lnk`/`.bat` ("Open With Titania").
 

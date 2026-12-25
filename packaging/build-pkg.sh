@@ -1,25 +1,27 @@
 #!/bin/sh
 # Build a Titania package for a single Linux distribution from the local tree.
 #
-#   sh packaging/build-pkg.sh <arch|fedora|debian> [--out DIR] [--deps DIR] [--clean-deps]
+#   sh packaging/build-pkg.sh <arch|fedora|debian> [--out DIR] [--deps DIR] [--clean-deps] [--clean-build]
 #
 # Options:
 #   --out DIR          Write the resulting package into DIR (default: build/pkg).
 #   --deps DIR         Use/populate dependency cache in DIR (alias: --reuse-deps[=DIR]).
 #   --clean-deps       Force a fresh deps rebuild into build/pkg/<distro>-deps.
+#   --clean-build      Force a fresh runtime compile instead of reusing build objects.
 set -eu
 
 orig_pwd=$(pwd)
 top=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 die() { echo "build-pkg.sh: $*" >&2; exit 1; }
 usage() {
-    echo "usage: sh packaging/build-pkg.sh <arch|fedora|debian> [--out DIR] [--deps DIR] [--clean-deps]" >&2
+    echo "usage: sh packaging/build-pkg.sh <arch|fedora|debian> [--out DIR] [--deps DIR] [--clean-deps] [--clean-build]" >&2
 }
 
 distro=
 deps_dir=
 out_dir=
 clean_deps=0
+clean_build=0
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -37,6 +39,8 @@ while [ $# -gt 0 ]; do
         --reuse-deps) ;;
         --clean-deps)
             clean_deps=1 ;;
+        --clean-build)
+            clean_build=1 ;;
         --out)
             [ $# -ge 2 ] || die "--out requires a directory"
             shift
@@ -121,11 +125,11 @@ stage_local_tree() {
             | sed -n 's/^[HhM?] //p' | LC_ALL=C sort -u >"$flist"
         git -c core.quotePath=false -C "$top" ls-files -d | LC_ALL=C sort -u >"$dlist"
         LC_ALL=C comm -23 "$flist" "$dlist" \
-            | tar -C "$top" --no-recursion --verbatim-files-from -cf - -T - \
+            | tar -C "$top" --format=posix --no-recursion --verbatim-files-from -cf - -T - \
             | tar -C "$dst" -xf -
         rm -f "$flist" "$dlist"
     else
-        tar -C "$top" \
+        tar -C "$top" --format=posix \
             --exclude='./.git' \
             --exclude='./deps' \
             --exclude='./build' \
@@ -135,6 +139,73 @@ stage_local_tree() {
             -cf - . | tar -C "$dst" -xf -
     fi
     [ -f "$dst/Makefile" ] || die "failed to stage local source tree into $dst"
+}
+
+# Copy only runtime build artifacts (never tests/, pkg/, logs/, etc.), preserving nanosecond mtimes.
+copy_build_artifacts() {
+    _src=$1
+    _dst=$2
+    [ -d "$_src" ] || return 0
+    mkdir -p "$_dst"
+    find "$_src" -maxdepth 1 -mindepth 1 \( \
+        -type f \( -name '*.o' -o -name '*.d' -o -name '*.inc' -o -name '*.S' -o -name '*.hint' \
+                   -o -name '.deps-mode' -o -name 'titania' -o -name 'ntdll.so' \
+                   -o -name 'wine64-preloader' -o -name 'wine-preloader' \) \
+        -o -type d \( -name 'proto' -o -name 'glu' \) \
+    \) -exec cp -a --reflink=auto -t "$_dst" -- {} +
+}
+
+build_dir_usable() {
+    [ -f "$1/.deps-mode" ] || return 1
+    case $(cat "$1/.deps-mode" 2>/dev/null) in
+        '|||deps/'*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Seed dst_root/{build,build32} from a single coherent source per arch (cache or native local build).
+seed_build_dir() {
+    _dst_root=$1
+    _cache_root=$2
+    _use_local=$3
+    for _b in build build32; do
+        _c=$_cache_root/$_b
+        _l=$top/$_b
+        _pick=
+        if build_dir_usable "$_c"; then
+            _pick=$_c
+        fi
+        if [ "$_use_local" = 1 ] && build_dir_usable "$_l"; then
+            if [ -z "$_pick" ]; then
+                _pick=$_l
+            elif [ -f "$_l/titania" ] && [ -f "$_c/titania" ]; then
+                if [ "$_l/titania" -nt "$_c/titania" ]; then _pick=$_l; fi
+            elif [ -f "$_l/titania" ]; then
+                _pick=$_l
+            elif [ ! -f "$_c/titania" ] && [ "$_l/.deps-mode" -nt "$_c/.deps-mode" ]; then
+                _pick=$_l
+            fi
+        fi
+        if [ -n "$_pick" ]; then
+            copy_build_artifacts "$_pick" "$_dst_root/$_b"
+        fi
+    done
+}
+
+save_build_cache() {
+    _src_root=$1
+    _cache_root=$2
+    _tmp="${_cache_root}.tmp.$$"
+    rm_tree "$_tmp"
+    for _b in build build32; do
+        if build_dir_usable "$_src_root/$_b"; then
+            copy_build_artifacts "$_src_root/$_b" "$_tmp/$_b"
+        fi
+    done
+    if [ -d "$_tmp" ]; then
+        rm_tree "$_cache_root"
+        command mv -f "$_tmp" "$_cache_root"
+    fi
 }
 
 resolve_cached_deps() {
@@ -154,6 +225,8 @@ resolve_cached_deps() {
 build_arch() {
     command -v makepkg >/dev/null 2>&1 || die "makepkg not found: run on Arch Linux (or inside an archlinux container)"
     stage=$top/build/pkg/arch
+    build_cache=$top/build/pkg/arch-build
+    if [ "$clean_build" = 1 ]; then rm_tree "$build_cache"; fi
     rm_tree "$stage"
     mkdir -p "$stage"
     command cp -f "$top/packaging/arch/PKGBUILD" "$top/packaging/arch/titania.install" "$stage/"
@@ -170,6 +243,7 @@ build_arch() {
     fi
 
     stage_local_tree "$stage/src/titania"
+    if [ "$clean_build" = 0 ]; then seed_build_dir "$stage/src/titania" "$build_cache" 1; fi
     pkgver=$(local_version "")
     (cd "$stage" && \
         TITANIA_LOCAL_DEPS="$deps_dir" \
@@ -181,6 +255,7 @@ build_arch() {
 
     pkgfile=$(cd "$stage" && TITANIA_PKGVER="$pkgver" BUILDDIR="$stage" PKGDEST="$out_dir" makepkg --packagelist | head -n1)
     [ -f "$pkgfile" ] || die "expected package not found at $pkgfile"
+    save_build_cache "$stage/src/titania" "$build_cache"
     size=$(du -h "$pkgfile" | cut -f1)
     echo "built $pkgfile ($size)"
 }
@@ -190,25 +265,39 @@ build_fedora() {
     cfile=$top/packaging/fedora/Containerfile
     [ -f "$spec" ] || die "fedora packaging recipe ($spec) not found"
 
+    native_fedora=0
+    if command -v rpmbuild >/dev/null 2>&1 && [ -r /etc/os-release ] && grep -qE '^(ID|ID_LIKE)=.*fedora' /etc/os-release; then
+        native_fedora=1
+    fi
+
     stage=$top/build/pkg/fedora
     rpmtop=$stage/rpmbuild
+    build_cache=$top/build/pkg/fedora-build
+    work_cache=$rpmtop/.titania-cache
+    if [ "$clean_build" = 1 ]; then rm_tree "$build_cache"; fi
     rm_tree "$stage"
     mkdir -p "$rpmtop/BUILD" "$rpmtop/BUILDROOT" "$rpmtop/RPMS" "$rpmtop/SOURCES" "$rpmtop/SPECS" "$rpmtop/SRPMS"
     command cp -f "$spec" "$rpmtop/SPECS/titania.spec"
 
     ver=$(local_version "0.")
     stage_local_tree "$stage/titania-$ver"
-    tar -C "$stage" -czf "$rpmtop/SOURCES/titania-$ver.tar.gz" "titania-$ver"
+    tar -C "$stage" --format=posix -czf "$rpmtop/SOURCES/titania-$ver.tar.gz" "titania-$ver"
     rm_tree "$stage/titania-$ver"
 
-    resolve_cached_deps "$top/build/pkg/fedora-deps"
+    if [ "$native_fedora" = 1 ] && [ "$clean_deps" = 0 ] && [ -z "$deps_dir" ] && deps_ready "$top/deps"; then
+        deps_dir=$(CDPATH= cd -- "$top/deps" && pwd -P)
+    else
+        resolve_cached_deps "$top/build/pkg/fedora-deps"
+    fi
+    if [ "$clean_build" = 0 ]; then seed_build_dir "$work_cache" "$build_cache" "$native_fedora"; fi
 
-    if command -v rpmbuild >/dev/null 2>&1 && [ -r /etc/os-release ] && grep -qE '^(ID|ID_LIKE)=.*fedora' /etc/os-release; then
+    if [ "$native_fedora" = 1 ]; then
         rpmbuild -bb \
             --define "_topdir $rpmtop" \
             --define "_titania_ver $ver" \
             --define "_smp_build_ncpus $jobs" \
             --define "_titania_local_deps $deps_dir" \
+            --define "_titania_build_cache $work_cache" \
             "$rpmtop/SPECS/titania.spec"
     else
         command -v podman >/dev/null 2>&1 || die "neither native Fedora rpmbuild nor podman found"
@@ -227,11 +316,13 @@ build_fedora() {
             --define "_titania_ver $ver" \
             --define "_smp_build_ncpus $jobs" \
             --define "_titania_local_deps /work/deps" \
+            --define "_titania_build_cache /work/rpmbuild/.titania-cache" \
             /work/rpmbuild/SPECS/titania.spec
     fi
 
     rpmfile=$(find "$rpmtop/RPMS" -name "titania-${ver}-*.x86_64.rpm" -print | head -n1)
     [ -f "$rpmfile" ] || die "expected RPM not found under $rpmtop/RPMS"
+    save_build_cache "$work_cache" "$build_cache"
     pkgfile=$out_dir/$(basename "$rpmfile")
     command cp -f "$rpmfile" "$pkgfile"
     size=$(du -h "$pkgfile" | cut -f1)
@@ -243,7 +334,14 @@ build_debian() {
     cfile=$debdir/Containerfile
     [ -f "$debdir/rules" ] && [ -f "$debdir/control" ] || die "debian packaging recipe ($debdir) not found"
 
+    native_debian=0
+    if command -v dpkg-buildpackage >/dev/null 2>&1 && [ -r /etc/os-release ] && grep -qE '^(ID|ID_LIKE)=.*(debian|ubuntu)' /etc/os-release; then
+        native_debian=1
+    fi
+
     stage=$top/build/pkg/debian
+    build_cache=$top/build/pkg/debian-build
+    if [ "$clean_build" = 1 ]; then rm_tree "$build_cache"; fi
     rm_tree "$stage"
     mkdir -p "$stage"
 
@@ -256,12 +354,18 @@ build_debian() {
     chmod 755 "$src/debian/rules"
     sed "1s/^titania ([^)]*)/titania (${ver}-1)/" "$debdir/changelog" >"$src/debian/changelog"
 
-    resolve_cached_deps "$top/build/pkg/debian-deps"
+    if [ "$native_debian" = 1 ] && [ "$clean_deps" = 0 ] && [ -z "$deps_dir" ] && deps_ready "$top/deps"; then
+        deps_dir=$(CDPATH= cd -- "$top/deps" && pwd -P)
+    else
+        resolve_cached_deps "$top/build/pkg/debian-deps"
+    fi
+    if [ "$clean_build" = 0 ]; then seed_build_dir "$src" "$build_cache" "$native_debian"; fi
 
-    if command -v dpkg-buildpackage >/dev/null 2>&1 && [ -r /etc/os-release ] && grep -qE '^(ID|ID_LIKE)=.*(debian|ubuntu)' /etc/os-release; then
+    if [ "$native_debian" = 1 ]; then
         (cd "$src" && \
             DEB_BUILD_OPTIONS="parallel=$jobs" \
             TITANIA_LOCAL_DEPS="$deps_dir" \
+            TITANIA_KEEP_BUILD=1 \
             dpkg-buildpackage -b -uc -us)
     else
         command -v podman >/dev/null 2>&1 || die "neither native Debian dpkg-buildpackage nor podman found"
@@ -278,11 +382,13 @@ build_debian() {
             -w "/work/titania-$ver" \
             -e "DEB_BUILD_OPTIONS=parallel=$jobs" \
             -e "TITANIA_LOCAL_DEPS=/work/deps" \
+            -e "TITANIA_KEEP_BUILD=1" \
             "$image" dpkg-buildpackage -b -uc -us
     fi
 
     debfile=$stage/titania_${ver}-1_amd64.deb
     [ -f "$debfile" ] || die "expected .deb not found at $debfile"
+    save_build_cache "$src" "$build_cache"
     pkgfile=$out_dir/$(basename "$debfile")
     command cp -f "$debfile" "$pkgfile"
     size=$(du -h "$pkgfile" | cut -f1)

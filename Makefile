@@ -1827,7 +1827,7 @@ steam-tool-install: steam-tool
 steam-tool-uninstall:
 	$(STEAM_ENV) sh packaging/steam/build.sh uninstall $(if $(STEAM_TOOLS_DIR),"$(STEAM_TOOLS_DIR)")
 
-# Distro packages (packaging/build-pkg.sh): builds directly from the local tree; pass PKG_FLAGS="--out DIR --clean-deps" etc.
+# Distro packages (packaging/build-pkg.sh): builds directly from the local tree; pass PKG_FLAGS="--out DIR --clean-build --clean-deps" etc.
 arch fedora debian:
 	sh packaging/build-pkg.sh $@ $(PKG_FLAGS)
 

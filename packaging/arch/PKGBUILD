@@ -150,10 +150,16 @@ build() {
   fi
 
   # Titania (64- and 32-bit runtimes) with its own flags: they are what it is tested with (ms_abi
-  # code, signal handlers on Windows stacks), makepkg's hardening flags are not
+  # code, signal handlers on Windows stacks), makepkg's hardening flags are not.
+  # Keep DEPS=deps so reused local build/build32 objects match .deps-mode and .d paths.
   cd "$srcdir/titania"
-  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make runtime DEPS="$srcdir/deps"
-  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make all32 DEPS="$srcdir/deps"
+  local deps_arg="$srcdir/deps"
+  if [ -L deps ] || [ ! -e deps ]; then
+    ln -sfn "$srcdir/deps" deps
+    deps_arg=deps
+  fi
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make runtime DEPS="$deps_arg"
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make all32 DEPS="$deps_arg"
 
   # verify both runtimes linked the bundled static libxkbcommon/OpenSSL rather than the host's
   local f host
@@ -201,7 +207,12 @@ build() {
 
 package() {
   cd "$srcdir/titania"
-  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make DESTDIR="$pkgdir" PREFIX=/usr DEPS="$srcdir/deps" install
+  local deps_arg="$srcdir/deps"
+  if [ -L deps ] || [ ! -e deps ]; then
+    ln -sfn "$srcdir/deps" deps
+    deps_arg=deps
+  fi
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make DESTDIR="$pkgdir" PREFIX=/usr DEPS="$deps_arg" install
   # pacman tracks the files itself: the manifest is for make uninstall only
   rm "$pkgdir/usr/lib/titania/install-manifest"
   # system-wide Steam compatibility tool (symlinks to /usr/lib/titania: zero duplication)
