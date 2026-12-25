@@ -2147,9 +2147,9 @@ public:
         MFVideoNormalizedRect_ src_c;
         RECT dst_c;
         MFARGB_ border_c;
-        if (src) { if (!tt_mem_readable(src, sizeof(*src))) return E_POINTER; src_c = *src; src = &src_c; }
-        if (dst) { if (!tt_mem_readable(dst, sizeof(*dst))) return E_POINTER; dst_c = *dst; dst = &dst_c; }
-        if (border) { if (!tt_mem_readable(border, sizeof(*border))) return E_POINTER; border_c = *border; border = &border_c; }
+        if (src) { src_c = *src; src = &src_c; }
+        if (dst) { dst_c = *dst; dst = &dst_c; }
+        if (border) { border_c = *border; border = &border_c; }
         void *tex = nullptr;
         HRESULT qhr;
         { tt::AppCall app; qhr = surface->QueryInterface(IID_ID3D11Texture2D, &tex); }
@@ -2509,7 +2509,7 @@ public:
     }
     HRESULT WINAPI CreateInstance(DWORD flags, IMFAttributes_ *attrs, IMFMediaEngine_ **out) override
     {
-        if (!attrs || !out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!attrs || !out) return E_POINTER;
         *out = nullptr;
         if (!tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
         IMFMediaEngineNotify_ *cb = nullptr;
