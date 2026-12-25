@@ -98,7 +98,8 @@ struct dc_tls_pool {
                 return dc;
             }
         }
-        gdi_dc *dc = new gdi_dc();
+        gdi_dc *dc = new (std::nothrow) gdi_dc();
+        if (!dc) return nullptr;
         dc->type = G_MEMDC;
         dc->kind = 0;
         state_init(dc->s);
@@ -153,7 +154,9 @@ static void state_release(gdi_dcstate &s)
 gdi_region *tt_gdi::region_copy(const gdi_region *r)
 {
     if (!r) return nullptr;
-    gdi_region *c = new gdi_region(); c->type = G_REGION;
+    gdi_region *c = new (std::nothrow) gdi_region();
+    if (!c) return nullptr;
+    c->type = G_REGION;
     pixman_region32_copy(&c->r, &r->r);
     return c;   /* not in the handle table: owned by the DC state */
 }
@@ -209,7 +212,8 @@ gdi_dc *tt_gdi::new_dc(int kind)
         dc->win_dc_prev = nullptr;
         reset_windc_in_place(dc);
     } else {
-        dc = new gdi_dc();
+        dc = new (std::nothrow) gdi_dc();
+        if (!dc) return nullptr;
         dc->type = kind == 0 ? G_MEMDC : kind == 4 ? G_ENHMETADC : kind == 5 ? G_METADC : G_DC;
         dc->kind = kind;
         state_init(dc->s);
@@ -249,6 +253,7 @@ static __attribute__((noinline)) HDC create_compatible_dc(HDC ref)
         }
     }
     gdi_dc *dc = g_dc_pool.alloc_slow();
+    if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     HDC h = nullptr;
     {
         gdi_lock_hold g;
@@ -278,6 +283,7 @@ HDC tt_gdi::screen_dc(int kind, int monitor)
 {
     gdi_guard g;
     gdi_dc *dc = new_dc(kind);
+    if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     dc->monitor = monitor;
     dc->surface = get_screen_surface();
     dc->vis = { 0, 0, dc->surface->w, dc->surface->h };
@@ -338,13 +344,15 @@ static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide, 
     }
     if (bad_printer_name) { tt_set_last_error(1801 /* ERROR_INVALID_PRINTER_NAME */); return nullptr; }
     tt_printer_desc pd;
-    gdi_print *p = new gdi_print();
+    gdi_print *p = new (std::nothrow) gdi_print();
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!tt_printer_find(name, &pd) || !tt_printer_devmode(name, dm, wide, &p->dm)) { delete p; tt_set_last_error(1801 /* ERROR_INVALID_PRINTER_NAME */); return nullptr; }
     p->printer = pd.name;
     tt_devmode_metrics(&p->dm, &p->m);
     if (!(p->idle = new_bitmap(1, 1, 32))) { delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     gdi_guard g;
     gdi_dc *dc = new_dc(ic ? 3 : 6);
+    if (!dc) { destroy(p->idle); delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     dc->print = p;
     dc->surface = p->idle;
     print_set_vis(dc);
@@ -590,6 +598,7 @@ void tt_gdi::dc_free(gdi_dc *dc, gdi_late_bits *late)
 gdi_dc *gdi_new_metadc(bool emf)
 {
     gdi_dc *dc = new_dc(emf ? 4 : 5);
+    if (!dc) return nullptr;
     dc->surface = default_bitmap;
     if (emf) {
         tt_monitor *m = tt_wl_monitor(0);
@@ -723,10 +732,16 @@ static WINAPI int tt_SaveDC(HDC h)
     gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (dc->type == G_METADC) { if (dc->mf) tt_mf_int(dc, MF_SAVEDC, 0); return 1; }
-    if (dc->mf) tt_mf_int(dc, MF_SAVEDC, 0);
     gdi_dcstate c = dc->s;
     c.clip = region_copy(dc->s.clip);
     c.meta = region_copy(dc->s.meta);
+    if ((dc->s.clip && !c.clip) || (dc->s.meta && !c.meta)) {
+        delete c.clip;
+        delete c.meta;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    if (dc->mf) tt_mf_int(dc, MF_SAVEDC, 0);
     for (HGDIOBJ o : { c.pen, c.brush, c.font, c.palette }) select_ref(o);
     dc->saved.push_back(c);
     dc_saved_paths[dc].push_back(dc->path);

@@ -764,6 +764,7 @@ static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, v
     if (src.fail()) return FALSE;
     if ((ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     token *n = token_copy(src.t, src->kind);
+    if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
     const bool was_plain = !n->filtered || n->lua;
     if ((flags & ~2u /* SANDBOX_INERT: sweep434 */) || ndis || ndel || nres) n->filtered = true;   /* (sweep168, refused.token.restricted.no_SID: nothing done, no restrictions) */
@@ -1128,6 +1129,12 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
             caps_tmp[i].attrs = attrs;
         }
     }
+    std::vector<BYTE> *nd = nullptr;
+    if (b.flags & TB_DACL) {
+        const uint8_t *dp = buf + base_off + ac_extra;
+        nd = new (std::nothrow) std::vector<BYTE>(dp, dp + b.dacl_len);
+        if (!nd) return false;
+    }
     tt::ScopedLock l(t->lock);
     t->nprivs = (int)b.nprivs;
     for (int i = 0; i < t->nprivs; i++) { memcpy(&t->p[i].luid, p, 4); memcpy(&t->p[i].attrs, p + 4, 4); p += 8; }
@@ -1148,7 +1155,7 @@ bool token_unblob(token *t, const uint8_t *buf, uint32_t size)
     if (t->acct > TOK_ACCT_NETWORK_SERVICE) t->acct = TOK_ACCT_USER;
     if (b.id_lo || b.id_hi) t->id = { b.id_lo, b.id_hi };
     if (b.mod_lo || b.mod_hi) t->modified = { b.mod_lo, b.mod_hi };
-    delete t->dacl; t->dacl = (b.flags & TB_DACL) ? new std::vector<BYTE>(p, p + b.dacl_len) : nullptr;
+    delete t->dacl; t->dacl = nd;
     return true;
 }
 /* a token that differs from the default one a child would get: restricted, relabelled, missing removed privileges,
@@ -1248,6 +1255,7 @@ void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
         return;
     }
     token *t = token_new(imp_kind(2));
+    if (!t) return;
     if (!token_unblob(t, blob, size)) { TT_TRACE("spawn: the impersonation token blob is not valid\n"); token_unref(t); return; }
     tok_blob hdr;
     memcpy(&hdr, blob, sizeof hdr);
@@ -1296,6 +1304,7 @@ tt_object *tt_token_import_fd(int fd, uint32_t size)
     memcpy(&hdr, buf.data(), sizeof hdr);
     if (hdr.magic != TOK_BLOB_MAGIC || hdr.size != size) return NULL;
     token *t = token_new(hdr.kind ? hdr.kind : KIND_PRIMARY);
+    if (!t) return NULL;
     if (!token_unblob(t, buf.data(), size)) { token_unref(t); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { token_unref(t); return NULL; }

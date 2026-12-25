@@ -13620,3 +13620,12 @@ src/kernelbase_nls_ext.cpp           ^test_h13_w10a2_rtl_pwr_1440\b
 src/fusion.cpp                       ^test_h13_w10a2_rtl_pwr_1440\b
 src/kernel32_console_vdm_ext.cpp     ^test_h13_w10a2_rtl_pwr_1440\b
 tests/test_h13_w10a2_rtl_pwr_1440.c  ^test_h13_w10a2_rtl_pwr_1440\b
+# test_h13_w10a3_gdi_sec_1440: Hunt-13 Wave 10A-3 (H13P-16, H13P-19)
+src/gdiplus_metafile.cpp             ^test_h13_w10a3_gdi_sec_1440\b
+src/metafile.cpp                     ^test_h13_w10a3_gdi_sec_1440\b
+src/gdi_dc.cpp                       ^test_h13_w10a3_gdi_sec_1440\b
+src/gdiplus_draw.cpp                 ^test_h13_w10a3_gdi_sec_1440\b
+src/security.cpp                     ^test_h13_w10a3_gdi_sec_1440\b
+src/security_access.cpp              ^test_h13_w10a3_gdi_sec_1440\b
+src/xwindow.cpp                      ^test_h13_w10a3_gdi_sec_1440\b
+tests/test_h13_w10a3_gdi_sec_1440.c  ^test_h13_w10a3_gdi_sec_1440\b

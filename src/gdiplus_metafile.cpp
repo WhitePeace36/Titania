@@ -946,6 +946,7 @@ GpStatus read_stream(IStream_ *s, wic_buf &v)
     if (hr < 0) return GenericError;
     size_t n = (size_t)st.cbSize, head = std::min<size_t>(n, 44);
     if (!v.alloc(n)) return OutOfMemory;
+    tt::UnwindUndo buf_undo(v.p, [](void *p) { free(p); });
     ULONG got = 0;
     { tt::AppCall app; hr = s->Read(v.p, (ULONG)head, &got); }
     if (hr < 0 || got != head) return GenericError;
@@ -1691,8 +1692,10 @@ void gp_meta_free(GpMeta *m)
         if (h) gdi().DeleteEnhMetaFile(h);
     }
     if (m->emf) gdi().DeleteEnhMetaFile(m->emf);
-    if (m->stream) { IStream_ *ms = m->stream; m->stream = nullptr; tt::AppCall app; ms->Release(); }
+    IStream_ *ms = m->stream;
+    m->stream = nullptr;
     delete m;
+    if (ms) { tt::AppCall app; ms->Release(); }
 }
 void gp_meta_end_recording(GpBitmap *b)
 {
@@ -1758,13 +1761,18 @@ void gp_meta_end_recording(GpBitmap *b)
     }
     b->dpix = (REAL)(m->hdr.DpiX * (b->w / fw));
     b->dpiy = (REAL)(m->hdr.DpiY * (b->h / fh));
+    b->flags |= 0x40000;
+    b->dirty();
     if (m->stream && m->emf) {
         UINT n = g.GetEnhMetaFileBits(m->emf, 0, nullptr);
         HeapBytes v(n);
-        if (n && v.p && g.GetEnhMetaFileBits(m->emf, n, v.p) == n) { ULONG put = 0; tt::AppCall app; m->stream->Write(v.p, n, &put); }
+        if (n && v.p && g.GetEnhMetaFileBits(m->emf, n, v.p) == n) {
+            tt::UnwindUndo buf_undo(v.p, [](void *p) { free(p); });
+            ULONG put = 0;
+            tt::AppCall app;
+            m->stream->Write(v.p, n, &put);
+        }
     }
-    b->flags |= 0x40000;
-    b->dirty();
 }
 bool gp_meta_recording(const GpBitmap *b) { return b->meta && b->meta->recording; }
 REAL gp_meta_rec_dpix(const GpBitmap *b) { return b->meta ? b->meta->rec_dpix : b->dpix; }
@@ -1905,7 +1913,11 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
     m->recording = true; m->emf_type = type; m->have_frame = (fr != nullptr);
     m->rec_dc = rec_dc; m->frame = frame;
     m->rec_dpix = lpx > 0 ? (REAL)lpx : dpix; m->rec_dpiy = lpy > 0 ? (REAL)lpy : dpiy;
-    if (stream) { { tt::AppCall app; stream->AddRef(); } m->stream = stream; }
+    if (stream) {
+        tt::UnwindUndo rec_undo(b, [](void *p) { delete (GpBitmap *)p; });
+        { tt::AppCall app; stream->AddRef(); }
+        m->stream = stream;
+    }
     if (type != EmfTypeEmfOnly) {
         Buf hb;
         hb.u32(kEmfPlusVer); hb.u32(is_disp ? 1u : 0u);
@@ -2105,21 +2117,26 @@ static WINAPI GpStatus tt_GdipConvertToEmfPlusToFile(const GpGraphics *g, GpImag
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlusToStream(const GpGraphics *g, GpImage *img, INT *failed, IStream_ *s, INT type, const WCHAR *desc, GpBitmap **out)
 {
-    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !s || !out || !tt_probe_com_iface(s, 14, true)) return InvalidParameter;
-    GpStatus st = convert(img, failed, type, desc, out);
+    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !s || !out || !tt_mem_writable(out, sizeof(*out)) || !tt_probe_com_iface(s, 14, true)) return InvalidParameter;
+    *out = nullptr;
+    GpBitmap *res = nullptr;
+    GpStatus st = convert(img, failed, type, desc, &res);
     if (st != Ok) return st;
-    UINT n = gdi().GetEnhMetaFileBits((*out)->meta->emf, 0, nullptr);
+    UINT n = gdi().GetEnhMetaFileBits(res->meta->emf, 0, nullptr);
     HeapBytes v(n);
     ULONG put = 0;
     HRESULT whr = E_FAIL;
-    if (n && v.p && gdi().GetEnhMetaFileBits((*out)->meta->emf, n, v.p) == n) {
+    if (n && v.p && gdi().GetEnhMetaFileBits(res->meta->emf, n, v.p) == n) {
+        tt::UnwindUndo res_undo(res, [](void *p) { delete (GpBitmap *)p; });
+        tt::UnwindUndo buf_undo(v.p, [](void *p) { free(p); });
         tt::AppCall app;
         whr = s->Write(v.p, n, &put);
     }
     if (whr < 0 || put != n) {
-        delete *out; *out = nullptr;
+        delete res;
         return !v.p && n ? OutOfMemory : Win32Error;
     }
+    *out = res;
     return Ok;
 }
 

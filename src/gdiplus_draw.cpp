@@ -321,7 +321,9 @@ REAL gp_blend_factor(const GpBrush *b, REAL t)
 /* 257 premultiplied colours of a gradient from a (t = 0) to e (t = 1): Blend, InterpolationColors, gamma */
 std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
 {
-    std::shared_ptr<uint32_t[]> lut(new uint32_t[1025]);
+    uint32_t *raw = new (std::nothrow) uint32_t[1025];
+    if (!raw) return nullptr;
+    std::shared_ptr<uint32_t[]> lut(raw);
     auto lin = [](UINT v) { return powf(v / 255.f, 2.2f); };
     auto mix = [&](ARGB p, ARGB q, REAL k) {
         ARGB r = 0;
@@ -529,7 +531,7 @@ struct Paint {
             }
             double pos = 1 - std::min(s, 1.0);   /* blend position: 0 on the boundary, 1 at the centre */
             UINT k10 = (UINT)(pos * 1024 + 0.5);
-            if (!b->preset_c.empty()) return lut[k10 > 1024 ? 1024 : k10];
+            if (!b->preset_c.empty()) return lut ? lut[k10 > 1024 ? 1024 : k10] : 0;
             /* the boundary colour between the two vertices, then towards the centre by the blend factor */
             ARGB ca = pgc[e], cb = pgc[f];
             UINT ku = (UINT)(u * 256 + 0.5);
@@ -644,6 +646,7 @@ struct Paint {
             for (INT i = 0; i < n; i++) out[i] = solid;
             return;
         }
+        if (!lut) { memset(out, 0, (size_t)n * 4); return; }
         for (INT i = 0; i < n; i++) {
             INT x = x0 + i;
             REAL t = (x + gsh) * gx + (y + gsh) * gy + g0;
@@ -1350,7 +1353,8 @@ GpStatus stroke_ring(GpGraphics *g, const GpPen *pen, REAL x, REAL y, REAL w, RE
 namespace {
 GpGraphics *new_hdc_graphics(HDC hdc)
 {
-    GpGraphics *g = new GpGraphics();
+    GpGraphics *g = new (std::nothrow) GpGraphics();
+    if (!g) return nullptr;
     g->hdc = hdc;
     const Gdi &f = gdi();
     INT dx = f.GetDeviceCaps(hdc, 88 /* LOGPIXELSX */), dy = f.GetDeviceCaps(hdc, 90 /* LOGPIXELSY */);
@@ -1400,7 +1404,9 @@ static WINAPI GpStatus tt_GdipCreateFromHDC(HDC hdc, GpGraphics **out)
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!hdc) return OutOfMemory;   /* Windows */
-    *out = new_hdc_graphics(hdc);
+    GpGraphics *g = new_hdc_graphics(hdc);
+    if (!g) return OutOfMemory;
+    *out = g;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCreateFromHDC2(HDC hdc, HANDLE dev, GpGraphics **out) { if (!gp_initialized()) return GdiplusNotInitialized; (void)dev; return tt_GdipCreateFromHDC(hdc, out); }
@@ -1412,6 +1418,7 @@ static WINAPI GpStatus tt_GdipCreateFromHWND(HWND hwnd, GpGraphics **out)
     HDC dc = gdi().GetDC(hwnd);
     if (!dc) return OutOfMemory;
     GpGraphics *g = new_hdc_graphics(dc);
+    if (!g) { gdi().ReleaseDC(hwnd, dc); return OutOfMemory; }
     g->hwnd = hwnd ? hwnd : (HWND)-1;   /* a GetDC(NULL) screen DC is released too */
     *out = g;
     return Ok;
@@ -1454,8 +1461,9 @@ static WINAPI GpStatus tt_GdipDeleteGraphics(GpGraphics *g)
     if (g->dib) f.DeleteObject(g->dib);
     if (g->outdc) { f.SelectObject(g->outdc, g->outold); f.DeleteDC(g->outdc); f.DeleteObject(g->outdib); }
     if (g->hwnd) f.ReleaseDC(g->hwnd == (HWND)-1 ? nullptr : g->hwnd, g->hdc);
-    if (g->bmp && g->bmp->meta) gp_meta_end_recording(g->bmp);   /* the recording ends */
+    GpBitmap *rec_bmp = (g->bmp && g->bmp->meta) ? g->bmp : nullptr;
     delete g;
+    if (rec_bmp) gp_meta_end_recording(rec_bmp);   /* the recording ends */
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
@@ -1757,7 +1765,8 @@ static void line_transform(GpBrush *b, const GpPointF &a, const GpPointF &e)
 }
 static GpBrush *new_line_brush(const GpRectF &r, ARGB c1, ARGB c2, INT wrap)
 {
-    GpBrush *b = new GpBrush();
+    GpBrush *b = new (std::nothrow) GpBrush();
+    if (!b) return nullptr;
     b->type = BrushTypeLinearGradient; b->rect = r; b->color = c1; b->color2 = c2; b->wrap = wrap;
     gp_obj_reg(b, GP_KIND_BRUSH);
     return b;
@@ -1771,6 +1780,7 @@ static WINAPI GpStatus tt_GdipCreateLineBrush(const GpPointF *p1, const GpPointF
     if (r.Width == 0) { r.X -= r.Height / 2; r.Width = r.Height; }
     else if (r.Height == 0) { r.Y -= r.Width / 2; r.Height = r.Width; }
     GpBrush *b = new_line_brush(r, c1, c2, wrap);
+    if (!b) return OutOfMemory;
     line_transform(b, *p1, *p2);
     *out = b;
     return Ok;
@@ -1803,6 +1813,7 @@ static WINAPI GpStatus tt_GdipCreateLineBrushFromRectWithAngle(const GpRectF *r,
     else if (sc >= 0) { st = { std::min(r->X, fx), std::min(r->Y, fy) }; en = { std::max(r->X, fx), std::max(r->Y, fy) }; }
     else { st = { std::max(r->X, fx), std::min(r->Y, fy) }; en = { std::min(r->X, fx), std::max(r->Y, fy) }; }
     GpBrush *b = new_line_brush(*r, c1, c2, wrap);
+    if (!b) return OutOfMemory;
     if (a != 0) {
         REAL ex, ey;
         if (sc >= 0) { ex = r->Height * sc + r->Width * ca * ca; ey = r->Height * sa * sa + r->Width * sc; }
@@ -2494,7 +2505,8 @@ static GpStatus new_texture(GpImage *img, const GpImageAttributes *a, INT wrap, 
         st = gp_bitmap_clone_area(src, rc, &copy);
         if (st != Ok) return st;
     }
-    GpBrush *b = new GpBrush();
+    GpBrush *b = new (std::nothrow) GpBrush();
+    if (!b) { delete copy; return OutOfMemory; }
     b->type = BrushTypeTextureFill; b->wrap = wrap;
     b->tex.reset(copy);
     gp_obj_reg(b, GP_KIND_BRUSH);

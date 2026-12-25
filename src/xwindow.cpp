@@ -24,6 +24,7 @@
 #include "util/fd_pass.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <new>
 #include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
@@ -510,8 +511,8 @@ int tt_xm_acquire(pid_t pid, bool enumerate, int *err)
     }
     if (enumerate) return fd;
     tt::ScopedLock l(xm_pool_lock);
-    if (!xm_pool) xm_pool = new std::vector<xm_conn>();
-    xm_pool->push_back({ pid, fd, true, ++xm_pool_clock });
+    if (!xm_pool) xm_pool = new (std::nothrow) std::vector<xm_conn>();
+    if (xm_pool) xm_pool->push_back({ pid, fd, true, ++xm_pool_clock });
     return fd;
 }
 void tt_xm_release(int fd, bool ok)
@@ -780,11 +781,16 @@ bool tt_xwin_serve_messages(int sock)   /* (admitted) */
     pid_t peer = sock_peer(sock);
     xm_srv *s = new (std::nothrow) xm_srv{ peer, sock, false, false, true, 0 };
     if (!s) { tt_xwin_msg_unadmit(sock); return false; }
+    bool oom = false;
     {
         tt::ScopedLock l(xm_peer_lock);
-        if (!xm_srvs) xm_srvs = new std::vector<xm_srv *>();
-        xm_srvs->push_back(s);
+        if (!xm_srvs) xm_srvs = new (std::nothrow) std::vector<xm_srv *>();
+        if (!xm_srvs) {
+            if (s->counted) { s->counted = false; peer_drop_locked(peer); }
+            oom = true;
+        } else xm_srvs->push_back(s);
     }
+    if (oom) { delete s; return false; }
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
     bool ok = pthread_create(&t, &at, xm_thread, s) == 0;
@@ -1074,8 +1080,8 @@ bool show(channel *c, const frame &f)
     tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
     bool timed = f.stamp != 0;   /* TITANIA_XP_STATS in the presenter */
     bool need_cb = timed || f.want_feedback;
-    shown_frame *sf = need_cb ? new shown_frame{ c, f.id, f.stamp, f.present_id, f.want_feedback } : NULL;   /* frame_shown's, once the buffer is committed */
-    if (need_cb) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
+    shown_frame *sf = need_cb ? new (std::nothrow) shown_frame{ c, f.id, f.stamp, f.present_id, f.want_feedback } : NULL;   /* frame_shown's, once the buffer is committed */
+    if (sf) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
     channel_ref(c);   /* frame_done's ref */
     c->generation++;
     if (!tt_wl_present_buffer(w, b->buf, b->w, b->h, frame_done, (void *)c, &wf)) {
@@ -1167,8 +1173,8 @@ bool show_embed(channel *c, const frame &f)
     tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
     bool timed = f.stamp != 0;
     bool need_cb = timed || f.want_feedback;
-    shown_frame *sf = need_cb ? new shown_frame{ c, f.id, f.stamp, f.present_id, f.want_feedback } : NULL;
-    if (need_cb) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
+    shown_frame *sf = need_cb ? new (std::nothrow) shown_frame{ c, f.id, f.stamp, f.present_id, f.want_feedback } : NULL;
+    if (sf) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
     channel_ref(c);   /* frame_done's ref */
     c->generation++;
     if (!tt_wl_embed_present(c->ctl ? e->surf : e->over, b->buf, b->w, b->h, c->ctl ? &f.dmg : NULL, frame_done, (void *)c, &wf)) {
@@ -1501,7 +1507,7 @@ void ctl_buffer(channel *c, const tt_xp_msg &m)
     size_t len = (size_t)m.stride * m.h;
     int fd = ok ? memfd_create("titania-embed", MFD_CLOEXEC | MFD_ALLOW_SEALING) : -1;
     ok = fd >= 0 && tt_fd_fill(fd, len) && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0;
-    remote_buf *b = ok ? new remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c, true, NULL } : NULL;
+    remote_buf *b = ok ? new (std::nothrow) remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c, true, NULL } : NULL;
     if (b && !(b->buf = tt_wl_shm_create(fd, (int)m.w, (int)m.h, (int)m.stride, m.format, buffer_released, b))) { delete b; b = NULL; }
     if (b && test_hooks()) {   /* tt_xembed_test reads the pixels; nothing else of ours ever maps them (review 104b L1) */
         void *p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
@@ -1644,7 +1650,8 @@ void *channel_thread(void *arg)
                 if (fd >= 0) close(fd);
                 break;
             }
-            remote_buf *b = new remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c, true, NULL };
+            remote_buf *b = new (std::nothrow) remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c, true, NULL };
+            if (!b) { if (fd >= 0) close(fd); break; }
             if (fd >= 0 && !(m.flags & XPB_SHM)) b->buf = tt_wl_dmabuf_create(fd, (int)m.w, (int)m.h, m.format, m.modifier, m.offset, m.stride, buffer_released, b);
             if (fd >= 0) close(fd);
             tt_wl_lock(); channel_ref(c); c->bufs.push_back(b); c->modifier = m.modifier; tt_wl_unlock();
@@ -1782,7 +1789,8 @@ static embed *embed_of(HWND child)
 }
 bool tt_xwin_serve_present(int sock, uint32_t hwnd)
 {
-    channel *c = new channel{ sock, (HWND)(uintptr_t)hwnd, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false };
+    channel *c = new (std::nothrow) channel{ sock, (HWND)(uintptr_t)hwnd, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false };
+    if (!c) return false;
     if (!tt_window_get(c->hwnd)) c->e = embed_of(c->hwnd);   /* a swapchain on a child of another process embedded here */
     bool ok = start_channel(c);
     if (!ok) delete c;
@@ -1949,8 +1957,9 @@ bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint
     }
     if (sock < 0) return true;
     struct tt_wl_embed *s = tt_wl_embed_create();   /* NULL without a compositor: placement, input and coordinates still work */
-    embed *e = new embed{ ch, ph, owner, s, NULL, {}, false, NULL, {}, {}, {}, {}, false, 0, false, false, false, false, NULL, 0, 0 };
-    channel *c = new channel{ sock, ch, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false };
+    embed *e = new (std::nothrow) embed{ ch, ph, owner, s, NULL, {}, false, NULL, {}, {}, {}, {}, false, 0, false, false, false, false, NULL, 0, 0 };
+    channel *c = new (std::nothrow) channel{ sock, ch, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false };
+    if (!e || !c) { tt_wl_embed_destroy(s); delete c; delete e; return false; }
     c->e = e; c->ctl = true; e->ctl = c;
     tt_wl_lock();
     if (via && (!outer || outer->dead)) { tt_wl_unlock(); tt_wl_embed_destroy(s); delete c; delete e; return false; }
@@ -2338,7 +2347,8 @@ void *wev_thread(void *)
 void tt_wev_send(const std::vector<pid_t> &pids, const tt_xm_hdr &h)
 {
     tt::ScopedLock l(wev_qlock);
-    if (!wev_queue) wev_queue = new std::deque<wev_item>;
+    if (!wev_queue) wev_queue = new (std::nothrow) std::deque<wev_item>;
+    if (!wev_queue) return;
     if (!wev_thread_up) {
         pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);

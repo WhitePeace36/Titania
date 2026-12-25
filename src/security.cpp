@@ -388,7 +388,8 @@ static uint64_t next_serial(void) { static uint64_t n; return __atomic_add_fetch
 void token_changed(token *t) { t->modified = { next_luid(), 0 }; __atomic_store_n(&t->serial, next_serial(), __ATOMIC_RELEASE); }
 token *token_new(DWORD kind)
 {
-    token *t = new token();
+    token *t = new (std::nothrow) token();
+    if (!t) return nullptr;
     t->refs = 1; t->kind = kind; t->il = -1;
     t->id = { next_luid(), 0 }; t->modified = t->id; t->serial = next_serial();
     pthread_mutex_init(&t->lock, NULL);
@@ -404,13 +405,21 @@ void token_unref(token *t)
 token *token_copy(token *src, DWORD kind)
 {
     token *t = token_new(kind);
-    tt::ScopedLock l(src->lock);
-    t->nprivs = src->nprivs; memcpy(t->p, src->p, sizeof t->p);
-    t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
-    t->filtered = src->filtered; t->write_restricted = src->write_restricted; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
-    t->other_session = src->other_session; t->acct = src->acct; t->src_advapi = src->src_advapi;
-    t->lua = src->lua; t->appcontainer = src->appcontainer; t->pkg_sid = src->pkg_sid; t->caps = src->caps;
-    if (src->dacl) t->dacl = new std::vector<BYTE>(*src->dacl);
+    if (!t) return nullptr;
+    bool oom = false;
+    {
+        tt::ScopedLock l(src->lock);
+        t->nprivs = src->nprivs; memcpy(t->p, src->p, sizeof t->p);
+        t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
+        t->filtered = src->filtered; t->write_restricted = src->write_restricted; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
+        t->other_session = src->other_session; t->acct = src->acct; t->src_advapi = src->src_advapi;
+        t->lua = src->lua; t->appcontainer = src->appcontainer; t->pkg_sid = src->pkg_sid; t->caps = src->caps;
+        if (src->dacl) {
+            t->dacl = new (std::nothrow) std::vector<BYTE>(*src->dacl);
+            if (!t->dacl) oom = true;
+        }
+    }
+    if (oom) { token_unref(t); return nullptr; }
     return t;
 }
 /* a copy of our token that stands for a user/client: a service's own SeDebugPrivilege is not on in it (TKR-1, TKS-2) */
@@ -809,7 +818,11 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
         for (token *e : evict) token_unref(e);
         /* a service's view of a program, or a program's of a service: the other session's, as ProcessIdToSessionId says (a
          * launcher service checks the token's session before CreateProcessAsUser) */
-        if (!owned && tt_process_session(pid) != tt_session_id()) { tk = token_copy(tk, tk->kind); tk->other_session = true; token_of_user(tk); owned = true; }
+        if (!owned && tt_process_session(pid) != tt_session_id()) {
+            tk = token_copy(tk, tk->kind);
+            if (!tk) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            tk->other_session = true; token_of_user(tk); owned = true;
+        }
     }
     /* no access / invalid bits / ACCESS_SYSTEM_SECURITY check (Win11 26100), after process handle checks */
     if (DWORD ae = token_open_check(access)) { if (owned) token_unref(tk); tt_set_last_error(ae); return FALSE; }
@@ -876,6 +889,7 @@ DWORD duplicate_token_sa(HANDLE src, DWORD access, int level, int type, bool eff
     if ((k >> 8 & 0xFF) == 2 && ((type == 2 && level > (int)(k & 0xFF)) || (type == 1 && (k & 0xFF) < 2))) return ERROR_BAD_IMPERSONATION_LEVEL_;
     /* a primary token keeps the requested level too (TokenStatistics reports it, Win11) */
     token *n = token_copy(s, (type == 1 ? KIND_PRIMARY | (DWORD)level : imp_kind(level)) | (k & IMP_ANONYMOUS));
+    if (!n) return ERROR_NOT_ENOUGH_MEMORY;
     { tt::ScopedLock l(s->lock); n->modified = s->modified; }   /* a duplicate keeps the source's ModifiedId (Win11) */
     if (effective_only) {
         int m = 0;
@@ -918,6 +932,7 @@ static WINAPI BOOL tt_ImpersonateSelf(int level)
 {
     if (level < 0 || level > 3) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
     token *t = token_copy(process_token(), imp_kind(level));
+    if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     token_of_user(t);   /* TKS-2: ImpersonateSelf/RPC/ALPC give SeDebugPrivilege no more than golden */
     set_thread_token(tt_current(), t);
     return TRUE;
@@ -972,13 +987,17 @@ static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t)
     if (granted && (granted & need) != need) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     token *imp;
     if (token_type_imp(k.t)) { imp = k.t; token_ref(imp); }
-    else imp = token_copy(k.t, imp_kind(2) | (k->kind & IMP_ANONYMOUS));
+    else {
+        imp = token_copy(k.t, imp_kind(2) | (k->kind & IMP_ANONYMOUS));
+        if (!imp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
     set_thread_token(tt_current(), imp);
     return TRUE;
 }
 void tt_sec::impersonate_anonymous_on(tt_thread *thr)
 {
     token *k = token_new(imp_kind(2) | IMP_ANONYMOUS);
+    if (!k) return;
     k->group = make_sid(5, { 7 });
     set_thread_token(thr, k);
 }
@@ -1013,6 +1032,7 @@ extern "C++" void *tt_sec_capture_pipe_token(int level, bool effective_only)
     if (!src) src = process_token();
     token *t = token_copy(src, imp_kind(level) | (src->kind & IMP_ANONYMOUS));
     if (from_thread) token_unref(src);
+    if (!t) return nullptr;
     if (effective_only) {
         int dst = 0;
         for (int i = 0; i < t->nprivs; i++)
@@ -1041,6 +1061,7 @@ extern "C++" void *tt_sec_pipe_token_from_blob(const uint8_t *buf, size_t size, 
     memcpy(&raw_kind, buf + 8, 4);   /* offsetof(tok_blob, kind) == 8 */
     DWORD kind = imp_kind(level) | (raw_kind & IMP_ANONYMOUS);
     token *t = token_new(kind);
+    if (!t) return nullptr;
     if (!token_unblob(t, buf, (uint32_t)size)) { token_unref(t); return nullptr; }
     t->kind = kind;
     return t;
@@ -1072,6 +1093,7 @@ static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)
     }
     token *t = token_copy((token *)ctok, ((token *)ctok)->kind);
     token_unref((token *)ctok);
+    if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     set_thread_token(tt_current(), t);
     return TRUE;
 }
@@ -1243,6 +1265,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE), sizeof(HANDLE));
         if (v) {   /* a fresh token: privilege changes of this one do not carry over */
             token *n = token_new(tt_session0 ? KIND_PRIMARY : imp_kind(1));
+            if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             n->elevated = !tk->elevated; n->other_session = tk->other_session;
             n->nprivs = n->elevated ? ADMIN_PRIVS : STANDARD_PRIVS;
             for (int i = 0; i < n->nprivs; i++) { n->p[i].luid = privs[i].luid; n->p[i].attrs = privs[i].attrs; }

@@ -23,6 +23,7 @@
 #include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_array.h"
+#include <new>
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -1181,7 +1182,9 @@ struct mf_obj : gdi_obj {
 };
 gdi_mf *new_recorder(bool emf, HDC ref)
 {
-    gdi_mf *m = new gdi_mf(); m->emf = emf;
+    gdi_mf *m = new (std::nothrow) gdi_mf();
+    if (!m) return nullptr;
+    m->emf = emf;
     G32(GetDeviceCaps, int (WINAPI *)(HDC, int));
     G32(GetDC, HDC (WINAPI *)(HWND));
     HDC r = ref ? ref : api<HDC (WINAPI *)(HWND)>("user32", "GetDC")(nullptr);
@@ -1198,14 +1201,26 @@ gdi_mf *new_recorder(bool emf, HDC ref)
 extern "C" void tt_gdi_copy_ref_caps(HDC dst, HDC ref);
 HDC make_dc(gdi_mf *m, HDC ref = nullptr)
 {
-    gdi_guard g;
-    gdi_dc *dc = gdi_new_metadc(m->emf);
-    dc->mf = m;
-    HDC h = (HDC)gdi_add(dc);
-    if (!h) return nullptr;   /* gdi_add freed the DC and m with it (tt_mf_discard) */
-    if (m->emf && ref) tt_gdi_copy_ref_caps(h, ref);
-    m->hdc = h;
-    live.push_back(m);
+    HDC h = nullptr;
+    HANDLE fh = (HANDLE)(intptr_t)-1;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_new_metadc(m->emf);
+        if (!dc) {
+            fh = m->fh; m->fh = (HANDLE)(intptr_t)-1;
+            delete m;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        } else {
+            dc->mf = m;
+            h = (HDC)gdi_add(dc);
+            if (h) {   /* on failure gdi_add freed the DC and m with it (tt_mf_discard) */
+                if (m->emf && ref) tt_gdi_copy_ref_caps(h, ref);
+                m->hdc = h;
+                live.push_back(m);
+            }
+        }
+    }
+    if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
     return h;
 }
 bool write_file(const std::u16string &file, const bytes &d)
@@ -1225,8 +1240,14 @@ bool read_file(const WCHAR *file, bytes *out)
 }
 HGDIOBJ add_mf(int type, bytes d, HANDLE fh = (HANDLE)(intptr_t)-1)
 {
+    mf_obj *o = new (std::nothrow) mf_obj();
+    if (!o) {
+        if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    o->type = type; o->data = std::move(d); o->fh = fh;
     gdi_guard g;
-    mf_obj *o = new mf_obj(); o->type = type; o->data = std::move(d); o->fh = fh;
     return gdi_add(o);
 }
 mf_obj *get_mf(HGDIOBJ h, int type) { gdi_guard g; return static_cast<mf_obj *>(gdi_get(h, type)); }
@@ -1391,6 +1412,11 @@ static WINAPI HDC tt_CreateMetaFileW(const WCHAR *file)
         if (fh == (HANDLE)(intptr_t)-1) return nullptr;
     }
     gdi_mf *m = new_recorder(false, nullptr);
+    if (!m) {
+        if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     m->file = std::move(fname);
     m->fh = fh;
     return make_dc(m);
@@ -1415,6 +1441,11 @@ static WINAPI HDC tt_CreateEnhMetaFileW(HDC ref, const WCHAR *file, const RECT *
         if (fh == (HANDLE)(intptr_t)-1) return nullptr;
     }
     gdi_mf *m = new_recorder(true, ref);
+    if (!m) {
+        if (fh != (HANDLE)(intptr_t)-1 && fh != nullptr) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(fh);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     m->file = std::move(fname);
     m->fh = fh;
     if (r) { memcpy(&m->frame, r, sizeof m->frame); m->have_frame = true; }
@@ -1917,30 +1948,49 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
  * while an enhanced metafile's records go to it (then for good if an exception left the program's procedure); a metafile DC never */
 static void dc_playing(HDC h, int d) { gdi_guard g; if (gdi_dc *dc = h ? gdi_get_dc(h) : nullptr; dc && dc->type != G_METADC) dc->playing += d; }
 typedef int (WINAPI *mfenumproc_t)(HDC, HGDIOBJ *, const BYTE *, int, LPARAM);
+struct wmf_enum_state {
+    bytes d;
+    std::vector<HGDIOBJ> table;
+    HDC h = nullptr;
+    HGDIOBJ before[3] = {};   /* pen, brush, font: the records' own are deleted below */
+};
+static void wmf_enum_cleanup(void *p)
+{
+    auto *s = (wmf_enum_state *)p;
+    const gdi_fns &g = fns();
+    for (HGDIOBJ o : s->before) if (o) g.SelectObject(s->h, o);
+    for (HGDIOBJ o : s->table) if (o) g.DeleteObject(o);
+    delete s;
+}
 /* no SaveDC (recorded on Windows 11): a level that the records save or restore stays so */
 static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp, bool put_back = true)
 {
-    bytes d;
-    { gdi_guard g; mf_obj *m = get_mf(hmf, G_METAFILE); if (!m) return FALSE; d = m->data; }
-    UINT nobjs = get16(&d[10]);
-    std::vector<HGDIOBJ> table(nobjs + 1, nullptr);
+    auto *s = new (std::nothrow) wmf_enum_state();
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    { gdi_guard g; mf_obj *m = get_mf(hmf, G_METAFILE); if (!m) { delete s; return FALSE; } s->d = m->data; }
+    UINT nobjs = get16(&s->d[10]);
+    s->table.assign(nobjs + 1, nullptr);
+    s->h = h;
     const gdi_fns &g = fns();
     if (h && put_back) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); put_back = !(dc && dc->type == G_METADC); }
-    HGDIOBJ before[3] = {};   /* pen, brush, font: the records' own are deleted below */
-    if (h && put_back) for (int i = 0; i < 3; i++) before[i] = g.GetCurrentObject(h, i < 2 ? i + 1 : 6 /* OBJ_FONT */);
+    if (h && put_back) for (int i = 0; i < 3; i++) s->before[i] = g.GetCurrentObject(h, i < 2 ? i + 1 : 6 /* OBJ_FONT */);
     dc_playing(h, 1);
-    size_t n; const uint8_t *r = wmf_records(d, &n);
+    size_t n; const uint8_t *r = wmf_records(s->d, &n);
     BOOL ok = TRUE;
-    for (size_t off = 0; n - off >= 6; ) {
-        uint32_t words = get32(r + off);
-        if (words < 3 || words > (n - off) / 2) break;
-        size_t sz = (size_t)words * 2;
-        if (get16(r + off + 4) == 0) break;   /* the end record is not told (recorded on Windows 11) */
-        if (!fn(h, table.data(), r + off, (int)nobjs, lp)) { ok = FALSE; break; }
-        off += sz;
+    {
+        tt::UnwindUndo state_undo(s, wmf_enum_cleanup);
+        for (size_t off = 0; n - off >= 6; ) {
+            uint32_t words = get32(r + off);
+            if (words < 3 || words > (n - off) / 2) break;
+            size_t sz = (size_t)words * 2;
+            if (get16(r + off + 4) == 0) break;   /* the end record is not told (recorded on Windows 11) */
+            int cont;
+            { tt::AppCall app; cont = fn(h, s->table.data(), r + off, (int)nobjs, lp); }
+            if (!cont) { ok = FALSE; break; }
+            off += sz;
+        }
     }
-    for (HGDIOBJ o : before) if (o) g.SelectObject(h, o);
-    for (HGDIOBJ o : table) if (o) g.DeleteObject(o);
+    wmf_enum_cleanup(s);
     return ok;
 }
 static WINAPI int play_wmf_proc(HDC h, HGDIOBJ *t, const BYTE *rec, int n, LPARAM) { tt_PlayMetaFileRecord(h, t, rec, (UINT)n); return 1; }
@@ -2269,18 +2319,34 @@ static XFORM_ frame_transform(const uint8_t *hdr, const RECT *r)
     x.eDx = (float)(r->left - sl * x.eM11); x.eDy = (float)(r->top - st * x.eM22);
     return x;
 }
+struct emf_enum_state {
+    bytes d;
+    std::vector<HGDIOBJ> table;
+    HDC h = nullptr;
+    int saved = 0;
+    emf_play_state st{};
+    bool pushed = false;
+};
+/* On SEH unwind, Win11 keeps dc_playing incremented and SaveDC un-restored (callback_exceptions_1440),
+ * so unwind only deletes table objects (marking selected ones doomed) and frees heap buffers. */
+static void emf_enum_unwind(void *p)
+{
+    auto *s = (emf_enum_state *)p;
+    const gdi_fns &g = fns();
+    for (HGDIOBJ o : s->table) if (o) g.DeleteObject(o);
+    delete s;
+}
 static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const RECT *r)
 {
-    bytes d;
-    { gdi_guard g; mf_obj *m = get_mf(hemf, G_ENHMETAFILE); if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } d = m->data; }
-    UINT nobjs = get16(&d[56]);
-    std::vector<HGDIOBJ> table(nobjs + 1, nullptr);
+    auto *s = new (std::nothrow) emf_enum_state();
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    { gdi_guard g; mf_obj *m = get_mf(hemf, G_ENHMETAFILE); if (!m) { delete s; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } s->d = m->data; }
+    UINT nobjs = get16(&s->d[56]);
+    s->table.assign(nobjs + 1, nullptr);
+    s->h = h;
     const gdi_fns &g = fns();
-    int saved = 0;
-    emf_play_state st;
-    bool pushed = false;
     if (h) {
-        saved = g.SaveDC(h);
+        s->saved = g.SaveDC(h);
         g.SetTextAlign(h, 0);
         g.SetBkColor(h, 0xFFFFFF);
         g.SetTextColor(h, 0);
@@ -2289,33 +2355,36 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
         g.SetPolyFillMode(h, 1 /* ALTERNATE */);
         g.SetStretchBltMode(h, 1 /* BLACKONWHITE */);
         g.SetGraphicsMode(h, 2 /* GM_ADVANCED */);
-        XFORM_ cur, f = frame_transform(d.data(), r), comb;
+        XFORM_ cur, f = frame_transform(s->d.data(), r), comb;
         g.GetWorldTransform(h, &cur);
         g.CombineTransform(&comb, &f, &cur);
         g.SetWorldTransform(h, &comb);
-        st.hdc = h;
-        st.init_xf = comb;
-        st.dev_px = { s32(d.data() + 72), s32(d.data() + 76) };
-        st.dev_mm = { s32(d.data() + 80), s32(d.data() + 84) };
-        pushed = true;
+        s->st.hdc = h;
+        s->st.init_xf = comb;
+        s->st.dev_px = { s32(s->d.data() + 72), s32(s->d.data() + 76) };
+        s->st.dev_mm = { s32(s->d.data() + 80), s32(s->d.data() + 84) };
+        s->pushed = true;
     }
     dc_playing(h, 1);
     BOOL ok = TRUE;
     {
-        tt::UnwindUndo cur_unwind([&] { return (void *)(st.prev = emf_cur); }, [](void *p) { emf_cur = (emf_play_state *)p; });
-        if (pushed) emf_cur = &st;
-        for (size_t off = 0; d.size() - off >= 8; ) {
-            DWORD sz = get32(&d[off + 4]);
-            if (sz < 8 || sz > d.size() - off) break;
-            if (!fn(h, table.data(), &d[off], (int)nobjs, lp)) { ok = FALSE; break; }
-            if (get32(&d[off]) == 14) break;
+        tt::UnwindUndo state_undo(s, emf_enum_unwind);
+        tt::UnwindUndo cur_unwind([&] { return (void *)(s->st.prev = emf_cur); }, [](void *p) { emf_cur = (emf_play_state *)p; });
+        if (s->pushed) emf_cur = &s->st;
+        for (size_t off = 0; s->d.size() - off >= 8; ) {
+            DWORD sz = get32(&s->d[off + 4]);
+            if (sz < 8 || sz > s->d.size() - off) break;
+            int cont;
+            { tt::AppCall app; cont = fn(h, s->table.data(), &s->d[off], (int)nobjs, lp); }
+            if (!cont) { ok = FALSE; break; }
+            if (get32(&s->d[off]) == 14) break;
             off += sz;
         }
     }
     dc_playing(h, -1);
-    if (pushed) emf_cur = st.prev;
-    if (h) g.RestoreDC(h, saved);
-    for (HGDIOBJ o : table) if (o) g.DeleteObject(o);
+    if (s->pushed) emf_cur = s->st.prev;
+    if (h) g.RestoreDC(h, s->saved);
+    emf_enum_unwind(s);
     return ok;
 }
 /* Windows plays on past a failing record; PlayEnhMetaFile then returns FALSE */
