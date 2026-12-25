@@ -554,6 +554,7 @@ struct StubMgr {
     int weak_refs = 0;
     bool has_ec = false;
     bool disconnected = false;
+    uint32_t disconnecting = 0;
     LONG cpp_refs = 1;
     tt_io_threads pinners;            /* threads in a call of the identity: it is not released meanwhile */
     std::vector<StubIface> ifaces;    /* cached QI'd pointers owned by the stub until disconnected */
@@ -813,7 +814,7 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes, bool asyn
             id = sm->identity;
             vtbl = sm->orig_vtbl;
             for (;;) {
-                bool destroy = !sm->disconnected && (sm->ext_strong_refs == 0) &&
+                bool destroy = !sm->disconnected && !sm->disconnecting && (sm->ext_strong_refs == 0) &&
                                (sm->weak_refs == 0 || (last_release_closes && !sm->has_ec));
                 if (!destroy) break;
                 if (stub_has_other_pinner_locked(sm)) {
@@ -840,7 +841,7 @@ static void stub_release_weak(StubMgr *sm)
         if (!sm->disconnected) {
             if (sm->weak_refs > 0) sm->weak_refs--;
             for (;;) {
-                if (sm->disconnected || sm->ext_strong_refs != 0 || sm->weak_refs != 0) break;
+                if (sm->disconnected || sm->disconnecting || sm->ext_strong_refs != 0 || sm->weak_refs != 0) break;
                 if (stub_has_other_pinner_locked(sm)) {
                     table_cv_wait_locked();
                     continue;
@@ -2033,6 +2034,7 @@ void disconnect(tt::IUnknown *identity)
     if (!identity) return;
     long apt = tt_com_apartment();
     StubTeardown td;
+    std::vector<StubMgr *> waited_refs;
     {
         tt::ScopedLock l(table_lock);
         for (;;) {
@@ -2040,7 +2042,11 @@ void disconnect(tt::IUnknown *identity)
             /* (the made-up apartment stands for one that is not known, the caller's own perhaps: a registered class object) */
             if (!sm || (sm->apt != apt && sm->apt != kSyntheticHostStaApt)) break;
             if (stub_has_other_pinner_locked(sm)) {
+                sm->addref_cpp();
+                waited_refs.push_back(sm);
+                sm->disconnecting++;
                 table_cv_wait_locked();
+                sm->disconnecting--;
                 continue;
             }
             uint64_t oid = sm->oid;
@@ -2055,6 +2061,7 @@ void disconnect(tt::IUnknown *identity)
             break;
         }
     }
+    for (StubMgr *r : waited_refs) r->release_cpp();
     stub_finish_teardown(td);
     tt_orpc_disconnect_object(identity, apt);
 }
@@ -2099,7 +2106,9 @@ void tt_marshal_revoke_apartment(long apt)
                 if (stub_has_other_pinner_locked(target)) {
                     target->addref_cpp();
                     waited_refs.push_back(target);
+                    target->disconnecting++;
                     table_cv_wait_locked();
+                    target->disconnecting--;
                     break;   /* the lock was free: the other targets may be gone */
                 }
                 int rem = target->ext_strong_refs;

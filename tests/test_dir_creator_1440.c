@@ -96,9 +96,21 @@ int main(int argc, char **argv)
         GetExitCodeProcess(pi.hProcess, &code);
     }
     CHECK(!code, "the second process: %lu", (unsigned long)code);
+    SECURITY_DESCRIPTOR rsd;
+    DWORD racl[64];
+    InitializeSecurityDescriptor(&rsd, SECURITY_DESCRIPTOR_REVISION);
+    InitializeAcl((ACL *)racl, sizeof racl, ACL_REVISION);
+    AddAccessAllowedAce((ACL *)racl, ACL_REVISION, DELETE | SYNCHRONIZE, me);
+    SetSecurityDescriptorDacl(&rsd, TRUE, (ACL *)racl, FALSE);
     for (int d = 0; d < 4; d++) for (int by = 0; by < 2; by++) {
         WCHAR name[40];
         wsprintfW(name, L"dircreator-%d-%d", d, by);
+        if (d < 3) {
+            /* Win11 26100 (run20/p34_sweep306:139, W19-98): RemoveDirectoryW requires SYNCHRONIZE on the dir SD */
+            SetLastError(0xdeadbeef);
+            CHECK(!RemoveDirectoryW(name) && GetLastError() == ERROR_ACCESS_DENIED, "%s: expected ACCESS_DENIED: %lu", what[d], (unsigned long)GetLastError());
+            CHECK(SetFileSecurityW(name, DACL_SECURITY_INFORMATION, &rsd), "%s: restore DACL: %lu", what[d], (unsigned long)GetLastError());
+        }
         CHECK(RemoveDirectoryW(name), "%s: not deleted: %lu", what[d], (unsigned long)GetLastError());
     }
     printf(fails ? "TEST_DIR_CREATOR_1440 FAILED: %d\n" : "TEST_DIR_CREATOR_1440 OK\n", fails);

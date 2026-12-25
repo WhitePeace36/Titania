@@ -236,6 +236,7 @@ static HANDLE dw_open(const char *dir)
                        FILE_FLAG_BACKUP_SEMANTICS, NULL);
 }
 /* how: 0 CancelIoEx(h, NULL), 1 CancelSynchronousIo(thread), 2 CloseHandle(h) */
+static DWORD WINAPI dw_close_thread(void *arg) { return CloseHandle((HANDLE)arg) ? 1 : 0; }
 static void dw_cancel_case(const char *dir, int how, int nt)
 {
     dw_h = dw_open(dir);
@@ -247,8 +248,30 @@ static void dw_cancel_case(const char *dir, int how, int nt)
     CHECK(t != NULL && WaitForSingleObject(dw_started, 5000) == WAIT_OBJECT_0);
     BOOL done = FALSE;
     if (how == 2) {
-        Sleep(300);   /* (into its wait) */
-        CHECK(CloseHandle(dw_h));
+        /* Win11 26100 (run4/sweep116:660 q1440.broken.ReadDirectoryChangesW.own_handle_closed, PIP-2):
+         * CloseHandle on a synchronous handle waits for the in-flight ReadDirectoryChangesW until cancelled,
+         * while CloseHandle on an overlapped handle returns immediately with STATUS_NOTIFY_CLEANUP (0x10B). */
+        Sleep(100);
+        HANDLE cl = CreateThread(NULL, 0, dw_close_thread, dw_h, 0, NULL);
+        CHECK(cl != NULL);
+        CHECK(WaitForSingleObject(cl, 150) == WAIT_TIMEOUT);
+        CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);
+        CHECK(CancelSynchronousIo(t));
+        DWORD cl_code = 0;
+        CHECK(WaitForSingleObject(cl, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(cl, &cl_code) && cl_code == 1);
+        if (cl) CloseHandle(cl);
+        HANDLE ov_h = CreateFileA(dir, FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+        CHECK(ov_h != INVALID_HANDLE_VALUE);
+        if (ov_h != INVALID_HANDLE_VALUE) {
+            static DWORD ov_buf[256];
+            OVERLAPPED ov = { 0 };
+            ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+            CHECK(ReadDirectoryChangesW(ov_h, ov_buf, sizeof ov_buf, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, NULL, &ov, NULL));
+            CHECK(CloseHandle(ov_h));
+            CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 && ov.Internal == 0x10Bu && ov.InternalHigh == 0);
+            CloseHandle(ov.hEvent);
+        }
         done = TRUE;
     } else {
         /* nothing pending yet: ERROR_NOT_FOUND until the request is queued */

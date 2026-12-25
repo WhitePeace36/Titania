@@ -1913,7 +1913,15 @@ static void test_creation_sd_r2(void)
             DeleteFileA(f2); LocalFree(sd);
         }
     }
-    DeleteFileA(f);
+    /* W19-98: empty DACL on f with no FILE_DELETE_CHILD on sub denies DeleteFileA; owner grants DELETE via WRITE_DAC to clean up */
+    SetLastError(0xdeadbeef);
+    CHECK(!DeleteFileA(f) && GetLastError() == ERROR_ACCESS_DENIED);
+    {
+        PSECURITY_DESCRIPTOR dsd = sddl_sd("D:(A;;SD;;;WD)");
+        CHECK(SetFileSecurityA(f, DACL_SECURITY_INFORMATION, dsd));
+        LocalFree(dsd);
+    }
+    CHECK(DeleteFileA(f));
     /* SetNamedSecurityInfo: explicit ACEs (mapped) plus what the parent passes on, AI; SetFileSecurity: as given;
      * PROTECTED_DACL_SECURITY_INFORMATION: as given, P */
     h = CreateFileA(f, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h);
@@ -1940,7 +1948,15 @@ static void test_creation_sd_r2(void)
         CHECK(SetNamedSecurityInfoA(f, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sys, NULL, NULL, NULL) == ERROR_INVALID_OWNER);
         LocalFree(dsd); LocalFree(sd);
     }
-    DeleteFileA(f);
+    /* W19-98: after sub is restricted to RD-only, f lacks DELETE and sub lacks FILE_DELETE_CHILD -> ERROR_ACCESS_DENIED */
+    SetLastError(0xdeadbeef);
+    CHECK(!DeleteFileA(f) && GetLastError() == ERROR_ACCESS_DENIED);
+    {
+        PSECURITY_DESCRIPTOR dsd = sddl_sd("D:(A;;SD;;;WD)");
+        CHECK(SetFileSecurityA(f, DACL_SECURITY_INFORMATION, dsd));
+        LocalFree(dsd);
+    }
+    CHECK(DeleteFileA(f));
     /* NtCreateFile: ObjectAttributes' descriptor */
     {
         NTSTATUS (WINAPI *ntcf)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG) =
@@ -1952,7 +1968,12 @@ static void test_creation_sd_r2(void)
         memset(&oa, 0, sizeof oa); oa.Length = sizeof oa; oa.ObjectName = &us; oa.Attributes = OBJ_CASE_INSENSITIVE; oa.SecurityDescriptor = sd;
         CHECK(ntcf && ntcf(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, &io, NULL, 0, 0, 2 /* FILE_CREATE */, 0x20 /* SYNCHRONOUS_IO_NONALERT */, NULL, 0) == 0);
         CHECK(SDDL_IS(handle_sd_str(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION), "D:(A;;FR;;;WD)"));
-        CloseHandle(h); LocalFree(sd); DeleteFileA(f);
+        CloseHandle(h); LocalFree(sd);
+        PSECURITY_DESCRIPTOR dsd = sddl_sd("D:(A;;FA;;;WD)");
+        SetFileSecurityA(f, DACL_SECURITY_INFORMATION, dsd);
+        DeleteFileA(f);
+        SetFileSecurityA(sub, DACL_SECURITY_INFORMATION, dsd);
+        LocalFree(dsd);
     }
     RemoveDirectoryA(sub);
     RemoveDirectoryA(dir);

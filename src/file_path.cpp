@@ -582,8 +582,8 @@ static DWORD delete_access_check(const char *u, bool dir)
     std::string par(u);
     while (par.size() > 1 && par.back() == '/') par.pop_back();
     size_t sl = par.rfind('/');
-    if (sl == std::string::npos) return ERROR_ACCESS_DENIED;
-    par.resize(sl ? sl : 1);
+    if (sl == std::string::npos) par = ".";
+    else par.resize(sl ? sl : 1);
     bool has_p_sd = false;
     if (file_mic_blocks_delete(par.c_str(), caller_il, &has_p_sd)) return ERROR_ACCESS_DENIED;
     if (!has_p_sd) return 0;   /* default folder: Medium label (checked above), grants FILE_DELETE_CHILD */
@@ -1133,21 +1133,29 @@ static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a,
 /* the creation time that the file shows, as what is kept */
 static uint64_t created_of(const tt_dos_attrib &d, const tt_btime &birth) { return d.created ? d.created : (uint64_t)tt_unix_ft64(&birth); }
 /* the descriptor, the attributes (with ARCHIVE: run26 p57_sweep410 q1440.over.*) and the creation time of the replaced file stay */
-static bool keep_merged(HANDLE from, HANDLE to)
+static bool keep_merged(HANDLE from, HANDLE to, const char *to_unix)
 {
+    extern std::string tt_dirwatch_quiet_attrib(const char *path);
+    extern void tt_dirwatch_quiet_attrib_end(const std::string &p);
     tt::Ref f = tt::handle(from, TT_OBJ_FILE), t = tt::handle(to, TT_OBJ_FILE);
     struct stat st; tt_btime birth;
     if (!f || !t || tt_sd_file_copy(f->u.file.fd, t->u.file.fd) || tt_stat_birth(f->u.file.fd, "", AT_EMPTY_PATH, &st, &birth)) return false;
-    tt_dos_attrib d;
+    tt_dos_attrib d, cur{ FILE_ATTRIBUTE_ARCHIVE };
     const bool stored = tt_dos_attrib_get(f->u.file.fd, &d);
+    tt_dos_attrib_get(t->u.file.fd, &cur);
     d.attrs |= FILE_ATTRIBUTE_ARCHIVE;
     d.created = created_of(d, birth);
-    if (!tt_dos_attrib_set(t->u.file.fd, d)) {
+    /* Writing user.DOSATTRIB purely to keep creation time must not fire a spurious MODIFIED:a.txt before ReplaceFile renames it */
+    std::string qa = (cur.attrs == d.attrs) ? tt_dirwatch_quiet_attrib(to_unix) : std::string();
+    const int sr = tt_dos_attrib_set(t->u.file.fd, d);
+    const int se = errno;
+    tt_dirwatch_quiet_attrib_end(qa);
+    if (!sr) {
         extern void tt_dir_mark_dosattrib_fd(int fd);
         tt_dir_mark_dosattrib_fd(t->u.file.fd);
         return true;
     }
-    return errno == ENOTSUP || !stored;   /* (a full disk: the time alone is no reason to fail) */
+    return se == ENOTSUP || !stored;   /* (a full disk: the time alone is no reason to fail) */
 }
 extern DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share);   /* share.cpp */
 /* an older backup that is open or read-only stays, as for a rename over it (sweep113 link.ReplaceFile.backup_open; bug: it was replaced).
@@ -1258,7 +1266,7 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     else if (ub && folder_dev(us) != folder_dev(ud)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
     else if (tt_is_stream(us)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);   /* sweep237 from.old-s_to_there.* (bug: it became the file) */
     /* directly before the moves: a call refused above leaves the replacement's descriptor alone */
-    else if (!keep_merged(hd, hs) && !(flags & 6 /* REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS */)) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
+    else if (!keep_merged(hd, hs, us) && !(flags & 6 /* REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS */)) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
     else {
         if ((e = replace_moves(ud, us, ub)) != 0) tt_set_last_error(e);
         else {

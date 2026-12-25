@@ -150,6 +150,7 @@ struct tt_dirwatch {
     size_t queued_bytes = 0;
     size_t cap = 0;                /* bytes of records kept between requests: the first request's buffer size */
     std::vector<std::string> replacing;   /* names (relative to root) that renames of this process are about to replace */
+    std::vector<std::string> quiet_attrib; /* names whose internal DOSATTRIB creation-time write should not emit NF_ATTRIBUTES */
     bool overflow = false;
     bool deleted = false;           /* the watched directory itself was removed: requests fail STATUS_DELETE_PENDING */
     bool zero_buf = false;          /* latched when watch is created with a 0-length buffer */
@@ -924,7 +925,9 @@ static bool handle_events(tt_dirwatch *w, std::vector<dw_completion> *comps, std
             }
         } else if (e->mask & IN_MODIFY) push_locked(w, comps, ACT_MODIFIED, NF_SIZE | NF_LAST_WRITE, rel, e->name);
         else if (e->mask & IN_ATTRIB) {
-            push_locked(w, comps, ACT_MODIFIED, NF_ATTRIBUTES | NF_SECURITY | NF_LAST_WRITE, rel, e->name);
+            const bool quiet = !w->quiet_attrib.empty() &&
+                std::find(w->quiet_attrib.begin(), w->quiet_attrib.end(), join(rel, e->name)) != w->quiet_attrib.end();
+            push_locked(w, comps, ACT_MODIFIED, quiet ? NF_CREATION : (NF_ATTRIBUTES | NF_SECURITY | NF_LAST_WRITE), rel, e->name);
             if (dir && w->unwatched.count({ e->wd, e->name })) w->to_watch.push_back({ e->wd, e->name });   /* it may be read now */
         }
         else if ((e->mask & IN_ACCESS) && !dir) push_locked(w, comps, ACT_MODIFIED, NF_LAST_ACCESS, rel, e->name);
@@ -1157,36 +1160,41 @@ static std::string below_root(const tt_dirwatch *w, const std::string &p)   /* r
     const size_t n = w->root == "/" ? 0 : w->root.size();
     return p.size() > n + 1 && p[n] == '/' && !p.compare(0, n, w->root, 0, n) ? p.substr(n + 1) : std::string();
 }
-/* share.cpp, around a rename that replaces dst: the watches that see it report dst as REMOVED first. Both flush, so that
- * neither an earlier nor a later rename to dst is taken for this one. The result goes to tt_dirwatch_replaced. */
-std::string tt_dirwatch_replacing(const char *dst)
+static std::string dirwatch_mark_begin(const char *path, std::vector<std::string> tt_dirwatch::*field)
 {
-    if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return {};
-    const char *sl = strrchr(dst, '/');
-    tt::Malloc<char> dir(realpath(!sl ? "." : sl == dst ? "/" : std::string(dst, (size_t)(sl - dst)).c_str(), nullptr));
+    if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED) || !path) return {};
+    const char *sl = strrchr(path, '/');
+    tt::Malloc<char> dir(realpath(!sl ? "." : sl == path ? "/" : std::string(path, (size_t)(sl - path)).c_str(), nullptr));
     if (!dir) return {};
-    const std::string p = std::string(strcmp(dir.get(), "/") ? dir.get() : "") + "/" + (sl ? sl + 1 : dst);
+    const std::string p = std::string(strcmp(dir.get(), "/") ? dir.get() : "") + "/" + (sl ? sl + 1 : path);
     pthread_mutex_lock(&dw_lock);
     const bool seen = std::any_of(live.begin(), live.end(), [&](const auto &kv) { return !below_root(kv.second, p).empty(); });
     pthread_mutex_unlock(&dw_lock);
     if (!seen) return {};   /* (both flushes read every watch) */
     tt_dirwatch_flush(true);
     pthread_mutex_lock(&dw_lock);
-    for (auto &kv : live) if (std::string rel = below_root(kv.second, p); !rel.empty()) kv.second->replacing.push_back(rel);
+    for (auto &kv : live) if (std::string rel = below_root(kv.second, p); !rel.empty()) (kv.second->*field).push_back(rel);
     pthread_mutex_unlock(&dw_lock);
     return p;
 }
-void tt_dirwatch_replaced(const std::string &p)
+static void dirwatch_mark_end(const std::string &p, std::vector<std::string> tt_dirwatch::*field)
 {
     if (p.empty()) return;
     tt_dirwatch_flush(true);
     pthread_mutex_lock(&dw_lock);
     for (auto &kv : live) {
-        auto &r = kv.second->replacing;
+        auto &r = kv.second->*field;
         if (auto it = std::find(r.begin(), r.end(), below_root(kv.second, p)); it != r.end()) r.erase(it);
     }
     pthread_mutex_unlock(&dw_lock);
 }
+/* share.cpp, around a rename that replaces dst: the watches that see it report dst as REMOVED first. Both flush, so that
+ * neither an earlier nor a later rename to dst is taken for this one. The result goes to tt_dirwatch_replaced. */
+std::string tt_dirwatch_replacing(const char *dst) { return dirwatch_mark_begin(dst, &tt_dirwatch::replacing); }
+void tt_dirwatch_replaced(const std::string &p) { dirwatch_mark_end(p, &tt_dirwatch::replacing); }
+/* file_path.cpp, around ReplaceFile's creation-time-only DOSATTRIB copy on the replacement file before rename. */
+std::string tt_dirwatch_quiet_attrib(const char *path) { return dirwatch_mark_begin(path, &tt_dirwatch::quiet_attrib); }
+void tt_dirwatch_quiet_attrib_end(const std::string &p) { dirwatch_mark_end(p, &tt_dirwatch::quiet_attrib); }
 /* a new request: what has changed so far is reported before what changes later, or was too much for the buffer */
 static void catch_up(tt_object *o)
 {

@@ -41,11 +41,20 @@ def operand(r, b, after):   # the memory address of instruction b (without prefi
     elif mod == 2 or base == 5 and mod == 0: at += struct.unpack_from("<i", b, i)[0]
     return at & (0xffffffffffffffff if r[CS] == 0x33 else 0xffffffff)
 
-def not_counted(tid):   # the addresses of what STEP_NO_VDSO leaves out
-    if not os.environ.get("STEP_NO_VDSO"): return []
-    names = ("[vdso]\n", "/libc.so.6\n") if regs[CS] == 0x33 else "[vdso]\n"
+def not_counted(tid):   # vDSO always runs at full speed (kvm-clock seqlock loops forever if stepped); STEP_NO_VDSO also skips libc
+    names = ("[vdso]\n", "/libc.so.6\n") if os.environ.get("STEP_NO_VDSO") and regs[CS] == 0x33 else "[vdso]\n"
     with open("/proc/%d/maps" % tid) as f:
         return [range(*(int(x, 16) for x in l.split()[0].split("-"))) for l in f if l.endswith(names) and l.split()[1][2] == "x"]
+
+def wait_tid(tid):   # wait for tid while continuing any peer thread that hits a ptrace stop meanwhile
+    while True:
+        w, st = os.waitpid(-1, WALL)
+        if w == tid: return st
+        if not os.WIFSTOPPED(st): continue
+        s, sig = os.WSTOPSIG(st), 0
+        if w not in known: known.add(w)
+        elif s != signal.SIGTRAP: sig = s
+        libc.ptrace(CONT, w, None, sig)
 
 def run_to_return(tid, mem):   # tid has just entered a function; False: it ended meanwhile
     size = 8 if regs[CS] == 0x33 else 4
@@ -55,7 +64,7 @@ def run_to_return(tid, mem):   # tid has just entered a function; False: it ende
     libc.ptrace(POKEUSER, tid, DEBUGREG + 7 * 8, 1)
     while True:
         libc.ptrace(CONT, tid, None, sig)
-        _, st = os.waitpid(tid, WALL)
+        st = wait_tid(tid)
         if not os.WIFSTOPPED(st): return False
         libc.ptrace(GETREGS, tid, None, regs)
         if os.WSTOPSIG(st) == signal.SIGTRAP and regs[RIP] == back: break
@@ -70,7 +79,7 @@ def count(tid):   # tid stands behind the first mark: steps until the second one
     mem, fast = os.open("/proc/%d/mem" % tid, os.O_RDONLY), not_counted(tid)
     while True:
         libc.ptrace(SINGLESTEP, tid, None, sig)
-        _, st = os.waitpid(tid, WALL)
+        st = wait_tid(tid)
         if not os.WIFSTOPPED(st): os.close(mem); return st
         sig = 0 if os.WSTOPSIG(st) == signal.SIGTRAP else os.WSTOPSIG(st)
         if sig: continue

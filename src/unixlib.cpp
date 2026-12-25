@@ -29,6 +29,7 @@
  */
 #include "stack_room.h"
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/host_name.h"
 #include "module_lookup.h"
 #include "util/unwind_undo.h"
@@ -258,12 +259,13 @@ static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, vo
     if (!handle) return ST_DLL_NOT_FOUND;
     if (handle != (UINT64)(ULONG_PTR)handle) return ST_INVALID_PARAMETER;
     const unixlib_entry_t *table = (const unixlib_entry_t *)(ULONG_PTR)handle;
-    if (!is_valid_unixlib_table(table)) return ST_INVALID_PARAMETER;
     if ((size_t)code > (UINTPTR_MAX - (uintptr_t)table) / sizeof(unixlib_entry_t)) return ST_INVALID_PARAMETER;
+    const bool known = is_valid_unixlib_table(table);
     unixlib_entry_t fn = nullptr;
     NTSTATUS pst = 0;
-    if (!tt_probe_read_val(&table[code], &fn, &pst)) return pst;
-    if (!fn) return ST_NOT_IMPLEMENTED;
+    if (!tt_probe_read_val(&table[code], &fn, &pst)) return known ? pst : ST_INVALID_PARAMETER;
+    if (!fn) return known ? ST_NOT_IMPLEMENTED : ST_INVALID_PARAMETER;
+    if (!known && !tt_code_executable((const void *)fn)) return ST_INVALID_PARAMETER;
     uintptr_t sp = (uintptr_t)&handle;
     ucall_push(sp, tt_unix_call_depth + 1);
     NTSTATUS st = fn(args);

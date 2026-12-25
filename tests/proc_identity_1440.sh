@@ -36,7 +36,7 @@ strangers() {
     for s in s1 s2; do r=$(end "$(id $s)"); ck "OpenProcess of a stranger with a stale entry ($s): $r" '[ "$r" = "REFUSED 87" ]'; done
     if [ "$4" != no-open ]; then r=$(end "$(id other)"); ck "OpenProcess and TerminateProcess of a program of the prefix: $r" '[ "$r" = ENDED ] && ended other'; fi
     kill_prefix; rc=$?
-    for s in s1 s2 s3; do ck "a stranger was ended ($s)" "lives $s HUP"; done
+    for s in s1 s2 s3; do ck "a stranger was ended ($s)" "lives $s USR1"; done   # USR1 (never ignored by nohup/SigIgn=1) differs from --kill-prefix's TERM/KILL
     if [ "$proven" = 1 ]; then ck "--kill-prefix left the prefix's program ($rc)" '[ $rc = 0 ] && ended live'
     else ck "--kill-prefix ended what it cannot prove, or did not say so ($rc: $(cat "$T/kill.out"))" '[ $rc = 1 ] && grep -q "still running" "$T/kill.out" && lives live KILL'; fi
     exit $((fails > 0))

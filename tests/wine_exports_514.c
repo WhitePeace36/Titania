@@ -276,7 +276,7 @@ int main(void)
                 { L"C:\\windows\\system32",              L"C:\\windows\\syswow64",              L"C:\\windows\\system32" },
                 { L"C:\\windows\\system32\\no514.txt",  L"C:\\windows\\syswow64\\no514.txt",  L"C:\\windows\\system32\\no514.txt" },
                 { L"C:\\windows\\syswow64",              L"C:\\windows\\syswow64",              L"C:\\windows\\syswow64" },
-                { L"C:\\windows\\sysnative",             L"C:\\windows\\system32",              L"C:\\windows\\system32" },
+                { L"C:\\windows\\sysnative",             L"C:\\windows\\sysnative",             L"C:\\windows\\system32" }, /* KL-28: i386 64-bit system32 -> Sysnative while redirection is on */
             };
             for (int off = 0; off < 2; off++) {
                 PVOID old = NULL;
