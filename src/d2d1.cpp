@@ -25,6 +25,7 @@
  * (their ID2D1DeviceContext2..6 methods say E_NOTIMPL).
  */
 #include "d2d1_effect.h"
+#include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include <unordered_map>
@@ -923,15 +924,15 @@ HRESULT WINAPI Factory::CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRI
 /* ---- ID2D1SvgGlyphStyle ---- */
 struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     Factory *factory;
-    ID2D1Brush *fill = nullptr;
-    ID2D1Brush *stroke = nullptr;
+    tt::ComBox<ID2D1Brush> fill;
+    tt::ComBox<ID2D1Brush> stroke;
     float stroke_width = 1.0f;
     std::vector<float> dashes;
     float dash_offset = 0.0f;
     explicit SvgGlyphStyle(Factory *f) : factory(f) { f->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1SvgGlyphStyle *>(this), this, this, ObjKind::SvgGlyphStyle); }
     void unpublish() { live_unreg(static_cast<ID2D1SvgGlyphStyle *>(this)); }
-    ~SvgGlyphStyle() { unpublish(); if (fill) fill->Release(); if (stroke) stroke->Release(); factory->Release(); }
+    ~SvgGlyphStyle() { unpublish(); fill.reset(); stroke.reset(); factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -943,27 +944,25 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     HRESULT WINAPI SetFill(ID2D1Brush *b) override
     {
+        tt::ComBox<ID2D1Brush> next, old;
         if (b) {
             auto c = brush_core(b);
             if (!c) return E_INVALIDARG;
             if (c->factory != factory) return D2DERR_WRONG_FACTORY;
-            b->AddRef();
+            next = tt::ComBox<ID2D1Brush>::retain(b);
+            if (!next) return E_OUTOFMEMORY;
         }
-        ID2D1Brush *old = nullptr;
-        { FLock l(factory); old = fill; fill = b; }
-        if (old) old->Release();
+        { FLock l(factory); old = std::move(fill); fill = std::move(next); }
         return S_OK;
     }
     void WINAPI GetFill(ID2D1Brush **b) override
     {
         if (!b || !tt_mem_writable(b, sizeof(*b))) return;
-        ID2D1Brush *cur = nullptr;
-        {
-            FLock l(factory);
-            cur = fill;
-            if (cur) { tt::AppCall ac; cur->AddRef(); }
-        }
-        *b = cur;
+        tt::ComBox<ID2D1Brush> cur;
+        { FLock l(factory); cur = fill; }
+        ID2D1Brush *raw = cur.get();
+        if (raw) tt::com_addref_safe(raw);
+        *b = raw;
     }
     HRESULT WINAPI SetStroke(ID2D1Brush *b, FLOAT w, const FLOAT *d, UINT32 n, FLOAT off) override
     {
@@ -975,22 +974,22 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
             memcpy(nd.data(), d, (size_t)n * sizeof(FLOAT));
             for (float v : nd) if (!(v >= 0.0f) || !isfinite(v)) return E_INVALIDARG;
         }
+        tt::ComBox<ID2D1Brush> next, old;
         if (b) {
             auto c = brush_core(b);
             if (!c) return E_INVALIDARG;
             if (c->factory != factory) return D2DERR_WRONG_FACTORY;
-            b->AddRef();
+            next = tt::ComBox<ID2D1Brush>::retain(b);
+            if (!next) return E_OUTOFMEMORY;
         }
-        ID2D1Brush *old = nullptr;
         {
             FLock l(factory);
-            old = stroke;
-            stroke = b;
+            old = std::move(stroke);
+            stroke = std::move(next);
             stroke_width = w;
             dashes = std::move(nd);
             dash_offset = off;
         }
-        if (old) old->Release();
         return S_OK;
     }
     UINT32 WINAPI GetStrokeDashesCount() override
@@ -1005,17 +1004,21 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
         bool write_b = b && tt_mem_writable(b, sizeof(*b));
         bool write_w = w && tt_mem_writable(w, sizeof(*w));
         bool write_off = off && tt_mem_writable(off, sizeof(*off));
-        ID2D1Brush *cur = nullptr;
+        tt::ComBox<ID2D1Brush> cur;
         float sw = 1.0f, doff = 0.0f;
         std::vector<float> ds;
         {
             FLock l(factory);
-            if (write_b) { cur = stroke; if (cur) { tt::AppCall ac; cur->AddRef(); } }
+            if (write_b) cur = stroke;
             if (write_w) sw = stroke_width;
             if (write_d) ds = dashes;
             if (write_off) doff = dash_offset;
         }
-        if (write_b) *b = cur;
+        if (write_b) {
+            ID2D1Brush *raw = cur.get();
+            if (raw) tt::com_addref_safe(raw);
+            *b = raw;
+        }
         if (write_w) *w = sw;
         if (write_d) {
             UINT32 copy = std::min(n, (UINT32)ds.size());
@@ -1181,13 +1184,23 @@ struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     HRESULT WINAPI Stream(ID2D1GdiMetafileSink *sink) override
     {
-        if (!sink || !safe_com_vtable(sink)) return E_INVALIDARG;
+        if (!sink || !tt_probe_com_iface(sink, 4, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         AddRef();
+        refs.hold(static_cast<ID2D1GdiMetafile1 *>(this));
         HRESULT hr = S_OK;
         {
             tt::AppCall ac;
             ID2D1GdiMetafileSink1 *sink1 = nullptr;
-            if (FAILED(sink->QueryInterface(IID_ID2D1GdiMetafileSink1, (void **)&sink1))) sink1 = nullptr;
+            if (SUCCEEDED(sink->QueryInterface(IID_ID2D1GdiMetafileSink1, (void **)&sink1)) && sink1) {
+                if (!tt_probe_com_iface(sink1, 5, true)) {
+                    if (tt_probe_com_iface(sink1, 3, true)) sink1->Release();
+                    return E_INVALIDARG;
+                }
+                refs.hold(sink1, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((ID2D1GdiMetafileSink1 *)p)->Release(); } });
+            } else {
+                sink1 = nullptr;
+            }
             for (const Rec &rec : recs) {
                 DWORD payload_sz = rec.size > 8 ? rec.size - 8 : 0;
                 const void *payload = payload_sz ? (const void *)(data.data() + rec.off + 8) : nullptr;
@@ -1195,9 +1208,7 @@ struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
                            : sink->ProcessRecord(rec.type, payload, payload_sz);
                 if (FAILED(hr)) break;
             }
-            if (sink1) sink1->Release();
         }
-        Release();
         return hr;
     }
     HRESULT WINAPI GetBounds(D2D1_RECT_F *b) override
@@ -1227,13 +1238,18 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
     FallibleVec<BYTE> raw;
     HRESULT read_hr = S_OK;
     {
+        tt::CallRefs refs;
         tt::AppCall ac;
         D2DStream_ *s = nullptr;
         if (FAILED(stream->QueryInterface(IID_ISequentialStream_, (void **)&s)) || !s) {
             s = nullptr;
             if (FAILED(stream->QueryInterface(IID_IStream_, (void **)&s)) || !s) return E_INVALIDARG;
         }
-        if (!tt_probe_com_iface(s, 5, true)) { s->Release(); return E_INVALIDARG; }
+        if (!tt_probe_com_iface(s, 5, true)) {
+            if (tt_probe_com_iface(s, 3, true)) s->Release();
+            return E_INVALIDARG;
+        }
+        refs.hold(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((D2DStream_ *)p)->Release(); } });
         BYTE chunk[4096];
         for (;;) {
             if (raw.size() >= (64u << 20)) { read_hr = E_OUTOFMEMORY; break; }
@@ -1244,7 +1260,6 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
             if (got && (raw.size() > (64u << 20) - got || !raw.append(chunk, got))) { read_hr = E_OUTOFMEMORY; break; }
             if (!got) break;
         }
-        s->Release();
     }
     if (FAILED(read_hr)) return read_hr;
     if (raw.size() < 88) return E_INVALIDARG;

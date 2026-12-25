@@ -7,6 +7,8 @@
  * Only closed lists can be drawn and nothing is added to a closed one: lists cannot contain themselves. */
 #include "d2d1_effect.h"
 #include "util/call_refs.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include <float.h>
 
 namespace d2d {
@@ -18,7 +20,10 @@ Pin<CommandList> list_of(ID2D1Image *img)
 CommandList::~CommandList()
 {
     live_unreg(static_cast<ID2D1CommandList *>(this));
-    for (tt::IUnknown *o : refs) o->Release();
+    {
+        FUnlock u(dev->factory);
+        for (tt::IUnknown *o : refs) tt::com_release_safe(o);
+    }
     for (void *b : blocks) free(b);
     dev->Release();
 }
@@ -124,17 +129,12 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
 {
     if (!run || !run->fontFace || !run->glyphCount) return S_OK;   /* like drawing it */
     if (!run->glyphIndices) return E_INVALIDARG;
-    void *br;
-    TRY(brush(b, &br));
+    IDWriteFontFace *face = run->fontFace;
+    if (!tt_probe_com_slots(face, { 8, 10, 14 }, true)) return E_INVALIDARG;
     /* the runs and their arrays in one block, the arrays by falling alignment */
     struct Block { DWRITE_GLYPH_RUN run; DWRITE_GLYPH_RUN_DESCRIPTION desc; };
     size_t n = run->glyphCount, chars = desc && desc->string ? desc->stringLength : 0, map = desc && desc->clusterMap ? desc->stringLength : 0, loc = 0;
     if (n > (1u << 24) || chars > (1u << 24) || map > (1u << 24)) return E_OUTOFMEMORY;
-    if (!tt_mem_readable(run->glyphIndices, n * sizeof(UINT16))) return E_INVALIDARG;
-    if (run->glyphAdvances && !tt_mem_readable(run->glyphAdvances, n * sizeof(FLOAT))) return E_INVALIDARG;
-    if (run->glyphOffsets && !tt_mem_readable(run->glyphOffsets, n * sizeof(DWRITE_GLYPH_OFFSET))) return E_INVALIDARG;
-    if (chars && !tt_mem_readable(desc->string, chars * sizeof(WCHAR))) return E_INVALIDARG;
-    if (map && !tt_mem_readable(desc->clusterMap, map * sizeof(UINT16))) return E_INVALIDARG;
     if (desc && desc->localeName) {
         size_t slen = 0;
         if (!tt_safe_cwcsnlen(desc->localeName, 256, &slen)) return E_INVALIDARG;
@@ -144,29 +144,44 @@ HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, c
         + (uint64_t)n * (sizeof(DWRITE_GLYPH_OFFSET) + sizeof(FLOAT) + sizeof(UINT16))
         + ((uint64_t)chars + map + loc) * sizeof(WCHAR);
     if (size64 > SIZE_MAX) return E_OUTOFMEMORY;
-    uint8_t *p = (uint8_t *)malloc((size_t)size64);
-    if (!p) return E_OUTOFMEMORY;
-    blocks.push_back(p);
+    uint8_t *raw = (uint8_t *)malloc((size_t)size64);
+    if (!raw) return E_OUTOFMEMORY;
+    uint8_t *p = raw;
     Block *k = (Block *)p;
     p += sizeof *k;
-    auto copy = [&p](auto *&field, size_t count) {
-        if (!field) return;
+    auto copy = [&p](auto *&field, size_t count) -> bool {
+        if (!field) return true;
         size_t bytes = count * sizeof *field;
-        memcpy(p, field, bytes);
+        if (bytes && !tt_peek_copy(p, field, bytes)) return false;
         field = (decltype(+field))p;
         p += bytes;
+        return true;
     };
     k->run = *run;
-    copy(k->run.glyphOffsets, n);
-    copy(k->run.glyphAdvances, n);
-    copy(k->run.glyphIndices, n);
-    if (desc) {
+    bool ok = copy(k->run.glyphOffsets, n) && copy(k->run.glyphAdvances, n) && copy(k->run.glyphIndices, n);
+    if (ok && desc) {
         k->desc = *desc;
-        copy(k->desc.clusterMap, map);
-        copy(k->desc.string, chars);
-        copy(k->desc.localeName, loc);
+        ok = copy(k->desc.clusterMap, map) && copy(k->desc.string, chars) && copy(k->desc.localeName, loc);
+        if (ok && loc) ((WCHAR *)k->desc.localeName)[loc - 1] = 0;
     }
-    keep(run->fontFace);
+    if (!ok) { free(raw); return E_INVALIDARG; }
+    {
+        FUnlock u(dev->factory);
+        tt::CallRefs crefs;
+        crefs.hold(raw, free);
+        { tt::AppCall ac; face->AddRef(); }
+        crefs.give(raw);
+    }
+    void *br = nullptr;
+    HRESULT hr = closed ? D2DERR_WRONG_STATE : brush(b, &br);
+    if (FAILED(hr)) {
+        free(raw);
+        FUnlock u(dev->factory);
+        tt::com_release_safe(face);
+        return hr;
+    }
+    blocks.push_back(raw);
+    refs.push_back(face);
     ListOp &o = add_draw(ListOp::GLYPHS);
     o.p[0] = origin;
     o.u = measuring;
@@ -649,9 +664,21 @@ struct Measure final : SinkT<Measure> {
     }
     HRESULT WINAPI DrawGlyphRun(D2D1_POINT_2F o, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *, ID2D1Brush *, UINT32) override
     {
+        if (!run || !run->fontFace || !tt_probe_com_slots(run->fontFace, { 8, 10, 14 }, true)) return E_INVALIDARG;
         PathSink *ps = path_sink_create();
-        HRESULT hr = run->fontFace->GetGlyphRunOutline(run->fontEmSize, run->glyphIndices, run->glyphAdvances, run->glyphOffsets, run->glyphCount,
+        if (!ps) return E_OUTOFMEMORY;
+        HRESULT hr;
+        {
+            FUnlock u(factory);
+            tt::CallRefs crefs;
+            crefs.hold(ps, [](void *p) { path_sink_release((PathSink *)p); });
+            {
+                tt::AppCall ac;
+                hr = run->fontFace->GetGlyphRunOutline(run->fontEmSize, run->glyphIndices, run->glyphAdvances, run->glyphOffsets, run->glyphCount,
                                                       run->isSideways, run->bidiLevel & 1, path_sink_iface(ps));
+            }
+            crefs.give(ps);
+        }
         if (SUCCEEDED(hr)) {
             std::vector<Poly> polys;
             flatten(path_sink_path(ps), mul(Mat{ 1, 0, 0, 1, o.x, o.y }, xf()), 0.1f, polys, false);

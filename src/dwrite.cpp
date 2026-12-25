@@ -196,6 +196,46 @@ public:
     explicit operator bool() const { return p_ != nullptr; }
 };
 
+static HRESULT dwrite_params_modes(IDWriteRenderingParams *params, bool try_v3, int *mode, int *grid_fit)
+{
+    if (!params) return S_OK;
+    if (!tt_probe_com_slots(params, { 7 }, true)) return E_INVALIDARG;
+    if (try_v3) {
+        void *p3 = NULL;
+        HRESULT qhr;
+        { tt::CallOut app; qhr = params->QueryInterface(IID_IDWriteRenderingParams3, &p3); }
+        if (!FAILED(qhr) && p3) {
+            if (!tt_probe_com_slots(p3, { 9, 10 }, true)) {
+                dwrite_release_safe(static_cast<tt::IUnknown *>(p3));
+                return E_INVALIDARG;
+            }
+            CallOutPtr<IDWriteRenderingParams3> r3(static_cast<IDWriteRenderingParams3 *>(p3));
+            tt::UnwindUndo r3_undo(p3, [](void *p) { dwrite_release_safe(static_cast<IDWriteRenderingParams3 *>(p)); });
+            {
+                tt::CallOut app;
+                *mode = (int)r3->GetRenderingMode1();
+                *grid_fit = r3->GetGridFitMode();
+            }
+            r3_undo.end();
+            return S_OK;
+        }
+    }
+    { tt::CallOut app; *mode = params->GetRenderingMode(); }
+    void *p2 = NULL;
+    HRESULT qhr;
+    { tt::CallOut app; qhr = params->QueryInterface(IID_IDWriteRenderingParams2, &p2); }
+    if (!FAILED(qhr) && p2) {
+        if (!tt_probe_com_slots(p2, { 9 }, true)) {
+            dwrite_release_safe(static_cast<tt::IUnknown *>(p2));
+            return E_INVALIDARG;
+        }
+        CallOutPtr<IDWriteRenderingParams2> r2(static_cast<IDWriteRenderingParams2 *>(p2));
+        tt::UnwindUndo r2_undo(p2, [](void *p) { dwrite_release_safe(static_cast<IDWriteRenderingParams2 *>(p)); });
+        { tt::CallOut app; *grid_fit = r2->GetGridFitMode(); }
+        r2_undo.end();
+    }
+    return S_OK;
+}
 /* copies the n bytes at p (a program's stream, GDI font data); n comes from the program (up to 2 GiB), so the copy is a
  * checked malloc: a vector would abort the process on OOM under -fno-exceptions */
 std::shared_ptr<FaceData> open_face_memory(const void *p, size_t n, int index, HRESULT *out_hr = nullptr)
@@ -1301,14 +1341,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         if (!mode || !grid_fit) return E_INVALIDARG;
         *mode = *grid_fit = 0;
         if (threshold < 0 || threshold > 1 || measuring < 0 || measuring > 2) return E_INVALIDARG;
-        if (params) {
-            *mode = params->GetRenderingMode();
-            void *p2 = NULL;
-            if (!params->QueryInterface(IID_IDWriteRenderingParams2, &p2) && p2) {
-                *grid_fit = static_cast<IDWriteRenderingParams2 *>(p2)->GetGridFitMode();
-                static_cast<IDWriteRenderingParams2 *>(p2)->Release();
-            }
-        }
+        if (FAILED(dwrite_params_modes(params, false, mode, grid_fit))) return E_INVALIDARG;
         double ppem = (double)em * std::max(dpi_x, dpi_y) / 96;
         if (t) ppem *= std::max(axis_scale(1, t->m11, t->m12), axis_scale(1, t->m21, t->m22));
         dwrite_recommended_mode(data.get(), ppem, threshold == 1, measuring, mode, grid_fit);
@@ -1491,22 +1524,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         *mode = DWRITE_RENDERING_MODE1_DEFAULT_; *grid_fit = 0;
         if (threshold < 0 || threshold > 1 || measuring < 0 || measuring > 2) return E_INVALIDARG;
         int m = 0;
-        if (params) {
-            void *p3 = NULL;
-            if (!params->QueryInterface(IID_IDWriteRenderingParams3, &p3) && p3) {
-                auto *r3 = static_cast<IDWriteRenderingParams3 *>(p3);
-                m = (int)r3->GetRenderingMode1();
-                *grid_fit = r3->GetGridFitMode();
-                r3->Release();
-            } else {
-                m = params->GetRenderingMode();
-                void *p2 = NULL;
-                if (!params->QueryInterface(IID_IDWriteRenderingParams2, &p2) && p2) {
-                    *grid_fit = static_cast<IDWriteRenderingParams2 *>(p2)->GetGridFitMode();
-                    static_cast<IDWriteRenderingParams2 *>(p2)->Release();
-                }
-            }
-        }
+        if (FAILED(dwrite_params_modes(params, true, &m, grid_fit))) return E_INVALIDARG;
         double ppem = (double)em * std::max(dpi_x, dpi_y) / 96;
         if (t) ppem *= std::max(axis_scale(1, t->m11, t->m12), axis_scale(1, t->m21, t->m22));
         dwrite_recommended_mode(data.get(), ppem, threshold == 1, measuring, &m, grid_fit);
@@ -2788,7 +2806,9 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
         /* Windows returns S_OK early on a zero-sized render target before validating params/measuring */
         if (sz.cx == 0 || sz.cy == 0 || !bits) return S_OK;
         if (!run || !params || measuring < 0 || measuring > 2) return E_INVALIDARG;
-        int mode = params->GetRenderingMode();
+        if (!tt_probe_com_slots(params, { 7 }, true)) return E_INVALIDARG;
+        int mode;
+        { tt::CallOut app; mode = params->GetRenderingMode(); }
         if (mode < 1 || mode > 5) mode = 4 /* DWRITE_RENDERING_MODE_NATURAL */;
         IDWriteGlyphRunAnalysis *analysis = nullptr;
         HRESULT hr = build_analysis(run, ppd, &xform, mode, measuring, aa_mode == 1, x, y, &analysis);

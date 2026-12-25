@@ -31,6 +31,7 @@
 #include "dwrite.h"
 #include "util/guest_probe.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/read_once.h"
 #include <math.h>
 #include <map>
@@ -1658,6 +1659,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (!r || !tt_probe_com_iface(r, 10, true)) return E_INVALIDARG;
         AddRef();   /* the renderer may release the program's last reference */
         tt::ComPtr<TextLayout> self(this);
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<TextLayout *>(p)->Release(); });
         HRESULT hr;
         Laid *held;
         {
@@ -1668,6 +1670,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             held->refs.fetch_add(1, std::memory_order_relaxed);
         }
         LaidRef L(held);   /* this call's: shadows the layout's */
+        tt::UnwindUndo laid_undo(held, [](void *p) { LaidRef::drop(static_cast<Laid *>(p)); });
         auto &runs = L->runs;
         auto &cl = L->cl;
         auto &lines = L->lines;
@@ -1703,6 +1706,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         bool vertical = reading >= 2;
         int base_angle = reading == 3 ? 3 /* 270 */ : 1 /* 90: the lines' direction on the page */;
         AppPtr<IDWriteTextRenderer1> r1;
+        tt::UnwindUndo r1_undo((void *)nullptr, [](void *p) {
+            if (p && tt_probe_com_iface(p, 3, true)) release(static_cast<IDWriteTextRenderer1 *>(p));
+        });
         if (vertical) {
             void *p1 = NULL; HRESULT qhr;
             { tt::CallOut app; qhr = r->QueryInterface(IID_IDWriteTextRenderer1, &p1); }
@@ -1712,6 +1718,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
                     return E_INVALIDARG;
                 }
                 r1 = AppPtr<IDWriteTextRenderer1>(static_cast<IDWriteTextRenderer1 *>(p1));
+                r1_undo.held(p1);
             }
         }
         const Line *cur = nullptr;

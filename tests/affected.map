@@ -13403,3 +13403,9 @@ src/msacm.cpp                        ^test_h13_w4d_winmm_1440\b
 src/winmm_joy.cpp                    ^test_h13_w4d_winmm_1440\b
 src/midi_synth.cpp                   ^test_h13_w4d_winmm_1440\b
 tests/test_h13_w4d_winmm_1440.c      ^test_h13_w4d_winmm_1440\b
+src/d2d1.cpp                         ^test_h13_w5a_d2d_dw_1440\b
+src/d2d1_list.cpp                    ^test_h13_w5a_d2d_dw_1440\b
+src/d2d1_target.cpp                  ^test_h13_w5a_d2d_dw_1440\b
+src/dwrite.cpp                       ^test_h13_w5a_d2d_dw_1440\b
+src/dwrite_layout.cpp                ^test_h13_w5a_d2d_dw_1440\b
+tests/test_h13_w5a_d2d_dw_1440.c     ^test_h13_w5a_d2d_dw_1440\b
