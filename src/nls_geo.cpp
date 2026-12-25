@@ -184,7 +184,7 @@ LONG locale_nation()
     const geo *g = by_name(region);
     return g && g->cls == GEOCLASS_NATION ? g->id : WORLD;
 }
-/* Nation or Region, and Name as Windows writes it: the ISO code, a region's (or a nation without one) UN number */
+/* Nation or Region; Win11 26100 writes Name only for alpha-2 nations, preserving Name when setting a region */
 BOOL set_geo(const geo &g)
 {
     char v[16]; snprintf(v, sizeof v, "%ld", (long)g.id);

@@ -435,7 +435,7 @@ static CDECL size_t tt__mbscspn(const unsigned char *s, const unsigned char *set
 {
     if (!s || !set) { fail_null(EINVAL_); return 0; }
     const unsigned char *p, *q;
-    for (p = s; *p; p++)
+    for (p = s; *p; p++) {
         for (q = set; *q; q++) {
             if (lead(*q)) {
                 if (!q[1]) return 0;
@@ -443,6 +443,8 @@ static CDECL size_t tt__mbscspn(const unsigned char *s, const unsigned char *set
                 q++;
             } else if (p[0] == q[0]) return (size_t)(p - s);
         }
+        if (lead(*p) && !*++p) break;
+    }
     return (size_t)(p - s);
 }
 static CDECL unsigned char *tt__mbsspnp(const unsigned char *s, const unsigned char *set)
@@ -690,7 +692,7 @@ static CDECL unsigned char *tt__mbsnbcat(unsigned char *d, const unsigned char *
 }
 static CDECL unsigned char *tt__mbsncat_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsncat(d, s, n); }
 static CDECL unsigned char *tt__mbsnbcat_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsnbcat(d, s, n); }
-template <crt_dll D> static CDECL int tt__mbsnbcat_s(unsigned char *d, size_t size, const unsigned char *s, size_t n)
+template <crt_dll D, bool AllowTrunc = (D != CRT_SHARED)> static CDECL int tt__mbsnbcat_s(unsigned char *d, size_t size, const unsigned char *s, size_t n)
 {
     if (!d && !size && !s && !n) return 0;
     if (!d || !size) { fail_null<D>(EINVAL_); return EINVAL_; }
@@ -699,7 +701,7 @@ template <crt_dll D> static CDECL int tt__mbsnbcat_s(unsigned char *d, size_t si
     if (a == size) { *d = 0; fail_null<D>(EINVAL_); return EINVAL_; }
     if (!n) return 0;
     size_t l = strnlen((const char *)s, n), room = size - a - 1;
-    if (l > room && n == (size_t)-1 && D != CRT_SHARED) { mbsnbcat_at(d, d + a, s, room, room); return 80 /* STRUNCATE */; }
+    if (l > room && n == (size_t)-1 && AllowTrunc) { mbsnbcat_at(d, d + a, s, room, room); return 80 /* STRUNCATE */; }
     if (l > room) {
         /* MSVC copies bytes up to buffer full before clearing d[0] on ERANGE */
         memcpy(d + a, s, size - a);
@@ -710,7 +712,7 @@ template <crt_dll D> static CDECL int tt__mbsnbcat_s(unsigned char *d, size_t si
     mbsnbcat_at(d, d + a, s, n, l);
     return 0;
 }
-static CDECL int tt__mbsnbcat_s_l(unsigned char *d, size_t sz, const unsigned char *s, size_t n, void *) { return tt__mbsnbcat_s<CRT_SHARED>(d, sz, s, n); }
+static CDECL int tt__mbsnbcat_s_l(unsigned char *d, size_t sz, const unsigned char *s, size_t n, void *) { return tt__mbsnbcat_s<CRT_SHARED, true>(d, sz, s, n); }
 
 /* ---- in place */
 namespace {
@@ -791,7 +793,7 @@ bool sb(unsigned c) { return c < 0x100; }
 bool is932() { return mb_cp == 932; }
 }
 #define MBC_CLASS(name, single, dbl)                                                                       \
-    static CDECL int tt_##name(unsigned c) { return (sb(c) ? (single) : (dbl)) ? 1 : 0; }         \
+    static CDECL int tt_##name(unsigned c) { return (sb(c) ? (single) : (c <= 0xffff && (dbl))) ? 1 : 0; } \
     static CDECL int tt_##name##_l(unsigned c, void *) { return tt_##name(c); }
 MBC_CLASS(_ismbcalpha, (c < 0x80 && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) || (ctype(c) & (M_SBUP | M_SBLOW)),
           is932() && ((c >= 0x8260 && c <= 0x8279) || (c >= 0x8281 && c <= 0x829a)))

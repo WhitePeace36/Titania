@@ -18,7 +18,6 @@ extern void tt_rt_throw(int what, const char *msg);   /* src/msvcrt_cxx.cpp */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unordered_map>
 #include "util/measured_copy.h"
 #include "util/unwind_undo.h"
 
@@ -173,8 +172,82 @@ int crt_assert_busy = -1;
 LONG crt_break_alloc = -1;
 int crt_dbg_flag = DBG_FLAG_ALLOC_MEM_DF;
 
+struct DbgBlockMap {
+    struct Slot {
+        void *key;
+        uint8_t state; /* 0 = empty, 1 = occupied, 2 = tombstone */
+        dbg_block_rec rec;
+    };
+    Slot *slots = nullptr;
+    size_t cap = 0;
+    size_t count = 0;
+    size_t tombs = 0;
+
+    static inline size_t hash_ptr(void *p)
+    {
+        uintptr_t x = (uintptr_t)p >> 4;
+        x ^= x >> 16;
+        x *= (sizeof(uintptr_t) == 8) ? (uintptr_t)0x9E3779B97F4A7C15ULL : (uintptr_t)0x9E3779B1u;
+        return (size_t)(x ^ (x >> 16));
+    }
+    Slot *find(void *p) const
+    {
+        if (!cap || !p) return nullptr;
+        size_t mask = cap - 1;
+        size_t idx = hash_ptr(p) & mask;
+        for (size_t step = 0; step < cap; step++) {
+            Slot &s = slots[(idx + step) & mask];
+            if (s.state == 0) return nullptr;
+            if (s.state == 1 && s.key == p) return &s;
+        }
+        return nullptr;
+    }
+    void erase(Slot *s)
+    {
+        s->state = 2;
+        s->key = nullptr;
+        count--;
+        tombs++;
+    }
+    bool rehash(size_t new_cap)
+    {
+        if (!new_cap || new_cap > SIZE_MAX / sizeof(Slot)) return false;
+        Slot *ns = (Slot *)calloc(new_cap, sizeof(Slot));
+        if (!ns) return false;
+        size_t mask = new_cap - 1;
+        for (size_t i = 0; i < cap; i++) {
+            if (slots[i].state != 1) continue;
+            size_t idx = hash_ptr(slots[i].key) & mask;
+            while (ns[idx].state == 1) idx = (idx + 1) & mask;
+            ns[idx] = slots[i];
+        }
+        free(slots);
+        slots = ns;
+        cap = new_cap;
+        tombs = 0;
+        return true;
+    }
+    bool set(void *p, const dbg_block_rec &r)
+    {
+        if (Slot *e = find(p)) { e->rec = r; return true; }
+        if (!cap || (count + tombs + 1) * 10 >= cap * 7) {
+            size_t next_cap = !cap ? 64 : ((count + 1) * 2 >= cap ? cap * 2 : cap);
+            if (next_cap < cap || !rehash(next_cap)) return false;
+        }
+        size_t mask = cap - 1;
+        size_t idx = hash_ptr(p) & mask;
+        while (slots[idx].state == 1) idx = (idx + 1) & mask;
+        if (slots[idx].state == 2) tombs--;
+        slots[idx].key = p;
+        slots[idx].state = 1;
+        slots[idx].rec = r;
+        count++;
+        return true;
+    }
+};
+
 pthread_mutex_t dbg_heap_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<void *, dbg_block_rec> dbg_blocks;
+DbgBlockMap dbg_blocks;
 LONG dbg_next_request = 1;
 size_t dbg_live_bytes = 0;
 size_t dbg_high_water = 0;
@@ -256,13 +329,13 @@ void dbg_report_emit(int report_type, const char *msg)
 /* Remove entries that were freed directly through regular free()/HeapFree() rather than _free_dbg(). */
 void dbg_prune_freed_locked(void)
 {
-    for (auto it = dbg_blocks.begin(); it != dbg_blocks.end(); ) {
-        if (tt_heap_size(it->first) == (size_t)-1) {
-            if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+    for (size_t i = 0; i < dbg_blocks.cap; i++) {
+        DbgBlockMap::Slot &s = dbg_blocks.slots[i];
+        if (s.state != 1) continue;
+        if (tt_heap_size(s.key) == (size_t)-1) {
+            if (dbg_live_bytes >= s.rec.size) dbg_live_bytes -= s.rec.size;
             else dbg_live_bytes = 0;
-            it = dbg_blocks.erase(it);
-        } else {
-            ++it;
+            dbg_blocks.erase(&s);
         }
     }
 }
@@ -271,9 +344,8 @@ void dbg_record_remove(void *p)
 {
     if (!p) return;
     pthread_mutex_lock(&dbg_heap_lock);
-    auto it = dbg_blocks.find(p);
-    if (it != dbg_blocks.end()) {
-        if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+    if (DbgBlockMap::Slot *it = dbg_blocks.find(p)) {
+        if (dbg_live_bytes >= it->rec.size) dbg_live_bytes -= it->rec.size;
         else dbg_live_bytes = 0;
         dbg_blocks.erase(it);
     }
@@ -290,15 +362,15 @@ void dbg_record_alloc(void *p, size_t size, int block_type, LONG req, const char
         return;
     }
     pthread_mutex_lock(&dbg_heap_lock);
-    auto prev = dbg_blocks.find(p);
-    if (prev != dbg_blocks.end()) {
-        if (dbg_live_bytes >= prev->second.size) dbg_live_bytes -= prev->second.size;
+    if (DbgBlockMap::Slot *prev = dbg_blocks.find(p)) {
+        if (dbg_live_bytes >= prev->rec.size) dbg_live_bytes -= prev->rec.size;
         else dbg_live_bytes = 0;
     }
-    dbg_blocks[p] = { size, block_type, req, filename, linenumber };
-    dbg_live_bytes += size;
-    dbg_total_bytes += size;
-    if (dbg_live_bytes > dbg_high_water) dbg_high_water = dbg_live_bytes;
+    if (dbg_blocks.set(p, { size, block_type, req, filename, linenumber })) {
+        dbg_live_bytes += size;
+        dbg_total_bytes += size;
+        if (dbg_live_bytes > dbg_high_water) dbg_high_water = dbg_live_bytes;
+    }
     pthread_mutex_unlock(&dbg_heap_lock);
 }
 
@@ -360,10 +432,9 @@ void *dbg_realloc_impl(void *user_data, size_t new_size, int block_type, const c
     bool had_old = false;
     LONG old_req = 0;
     pthread_mutex_lock(&dbg_heap_lock);
-    auto old_it = dbg_blocks.find(user_data);
-    if (old_it != dbg_blocks.end()) {
+    if (DbgBlockMap::Slot *old_it = dbg_blocks.find(user_data)) {
         had_old = true;
-        old_req = old_it->second.request_num;
+        old_req = old_it->rec.request_num;
     }
     pthread_mutex_unlock(&dbg_heap_lock);
 
@@ -374,21 +445,20 @@ void *dbg_realloc_impl(void *user_data, size_t new_size, int block_type, const c
                  dbg_block_bucket(block_type) != DBG_IGNORE_BLOCK;
     pthread_mutex_lock(&dbg_heap_lock);
     if (q == user_data || had_old) {
-        auto it = dbg_blocks.find(user_data);
-        if (it != dbg_blocks.end() && (q == user_data || it->second.request_num == old_req)) {
-            if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
-            else dbg_live_bytes = 0;
-            dbg_blocks.erase(it);
+        if (DbgBlockMap::Slot *it = dbg_blocks.find(user_data)) {
+            if (q == user_data || it->rec.request_num == old_req) {
+                if (dbg_live_bytes >= it->rec.size) dbg_live_bytes -= it->rec.size;
+                else dbg_live_bytes = 0;
+                dbg_blocks.erase(it);
+            }
         }
     }
-    auto qit = dbg_blocks.find(q);
-    if (qit != dbg_blocks.end()) {
-        if (dbg_live_bytes >= qit->second.size) dbg_live_bytes -= qit->second.size;
+    if (DbgBlockMap::Slot *qit = dbg_blocks.find(q)) {
+        if (dbg_live_bytes >= qit->rec.size) dbg_live_bytes -= qit->rec.size;
         else dbg_live_bytes = 0;
         dbg_blocks.erase(qit);
     }
-    if (track) {
-        dbg_blocks[q] = { new_size, block_type, req, filename, linenumber };
+    if (track && dbg_blocks.set(q, { new_size, block_type, req, filename, linenumber })) {
         dbg_live_bytes += new_size;
         dbg_total_bytes += new_size;
         if (dbg_live_bytes > dbg_high_water) dbg_high_water = dbg_live_bytes;
@@ -414,16 +484,15 @@ void *dbg_expand_impl(void *user_data, size_t new_size, int block_type, const ch
     bool track = (__atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) &&
                  dbg_block_bucket(block_type) != DBG_IGNORE_BLOCK;
     pthread_mutex_lock(&dbg_heap_lock);
-    auto it = dbg_blocks.find(user_data);
+    DbgBlockMap::Slot *it = dbg_blocks.find(user_data);
     size_t old_size = 0;
-    if (it != dbg_blocks.end()) {
-        old_size = it->second.size;
+    if (it) {
+        old_size = it->rec.size;
         if (dbg_live_bytes >= old_size) dbg_live_bytes -= old_size;
         else dbg_live_bytes = 0;
         if (!track) dbg_blocks.erase(it);
     }
-    if (track) {
-        dbg_blocks[user_data] = { new_size, block_type, req, filename, linenumber };
+    if (track && dbg_blocks.set(user_data, { new_size, block_type, req, filename, linenumber })) {
         dbg_live_bytes += new_size;
         if (new_size > old_size) dbg_total_bytes += (new_size - old_size);
         if (dbg_live_bytes > dbg_high_water) dbg_high_water = dbg_live_bytes;
@@ -451,15 +520,14 @@ size_t dbg_msize_impl(void *user_data, int block_type)
         return (size_t)-1;
     }
     pthread_mutex_lock(&dbg_heap_lock);
-    auto it = dbg_blocks.find(user_data);
-    if (it != dbg_blocks.end()) {
-        if (it->second.size == hsz || (it->second.size == 0 && hsz == 1)) {
-            size_t sz = it->second.size;
+    if (DbgBlockMap::Slot *it = dbg_blocks.find(user_data)) {
+        if (it->rec.size == hsz || (it->rec.size == 0 && hsz == 1)) {
+            size_t sz = it->rec.size;
             pthread_mutex_unlock(&dbg_heap_lock);
             return sz;
         }
         /* Stale record after cross-free + regular malloc/realloc reuse at same address. */
-        if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+        if (dbg_live_bytes >= it->rec.size) dbg_live_bytes -= it->rec.size;
         else dbg_live_bytes = 0;
         dbg_blocks.erase(it);
     }
@@ -989,14 +1057,13 @@ static CDECL int tt__CrtIsMemoryBlock(const void *user_data, unsigned int n_byte
     bool found = false;
     dbg_block_rec rec = {};
     pthread_mutex_lock(&dbg_heap_lock);
-    auto it = dbg_blocks.find((void *)user_data);
-    if (it != dbg_blocks.end()) {
-        if (it->second.size == hsz || (it->second.size == 0 && hsz == 1)) {
-            rec = it->second;
+    if (DbgBlockMap::Slot *it = dbg_blocks.find((void *)user_data)) {
+        if (it->rec.size == hsz || (it->rec.size == 0 && hsz == 1)) {
+            rec = it->rec;
             found = true;
         } else {
             /* Stale entry from cross-free + regular malloc/realloc reuse at the same address. */
-            if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+            if (dbg_live_bytes >= it->rec.size) dbg_live_bytes -= it->rec.size;
             else dbg_live_bytes = 0;
             dbg_blocks.erase(it);
         }
@@ -1028,22 +1095,35 @@ static CDECL void tt__CrtSetDbgBlockType(void *user_data, int block_type)
 {
     if (!user_data) return;
     pthread_mutex_lock(&dbg_heap_lock);
-    auto it = dbg_blocks.find(user_data);
-    if (it != dbg_blocks.end()) it->second.block_type = block_type;
+    if (DbgBlockMap::Slot *it = dbg_blocks.find(user_data)) it->rec.block_type = block_type;
     pthread_mutex_unlock(&dbg_heap_lock);
 }
 
 static CDECL void tt__CrtDoForAllClientObjects(void (CDECL *pfn)(void *, void *), void *context)
 {
     if (!pfn) return;
-    std::vector<void *> clients;
+    void **clients = nullptr;
+    size_t n = 0;
     pthread_mutex_lock(&dbg_heap_lock);
     dbg_prune_freed_locked();
-    for (const auto &kv : dbg_blocks) {
-        if (dbg_block_bucket(kv.second.block_type) == DBG_CLIENT_BLOCK) clients.push_back(kv.first);
+    for (size_t i = 0; i < dbg_blocks.cap; i++)
+        if (dbg_blocks.slots[i].state == 1 && dbg_block_bucket(dbg_blocks.slots[i].rec.block_type) == DBG_CLIENT_BLOCK) n++;
+    if (n > 0 && n <= SIZE_MAX / sizeof(void *)) {
+        clients = (void **)malloc(n * sizeof(void *));
+        if (clients) {
+            size_t k = 0;
+            for (size_t i = 0; i < dbg_blocks.cap; i++)
+                if (dbg_blocks.slots[i].state == 1 && dbg_block_bucket(dbg_blocks.slots[i].rec.block_type) == DBG_CLIENT_BLOCK)
+                    clients[k++] = dbg_blocks.slots[i].key;
+        } else {
+            n = 0;
+        }
+    } else {
+        n = 0;
     }
     pthread_mutex_unlock(&dbg_heap_lock);
-    for (void *ptr : clients) pfn(ptr, context);
+    for (size_t i = 0; i < n; i++) pfn(clients[i], context);
+    free(clients);
 }
 
 static CDECL void tt__CrtMemCheckpoint(crt_mem_state *state)
@@ -1053,10 +1133,11 @@ static CDECL void tt__CrtMemCheckpoint(crt_mem_state *state)
     pthread_mutex_lock(&dbg_heap_lock);
     dbg_prune_freed_locked();
     tmp.pBlockHeader = (void *)(uintptr_t)__atomic_load_n(&dbg_next_request, __ATOMIC_RELAXED);
-    for (const auto &kv : dbg_blocks) {
-        int b = dbg_block_bucket(kv.second.block_type);
+    for (size_t i = 0; i < dbg_blocks.cap; i++) {
+        if (dbg_blocks.slots[i].state != 1) continue;
+        int b = dbg_block_bucket(dbg_blocks.slots[i].rec.block_type);
         tmp.lCounts[b]++;
-        tmp.lSizes[b] += kv.second.size;
+        tmp.lSizes[b] += dbg_blocks.slots[i].rec.size;
     }
     tmp.lHighWaterCount = dbg_high_water;
     tmp.lTotalCount = dbg_total_bytes;
@@ -1115,18 +1196,38 @@ static CDECL void tt__CrtMemDumpAllObjectsSince(const crt_mem_state *state)
 {
     LONG min_req = state ? (LONG)(uintptr_t)state->pBlockHeader : 0;
     struct dump_item { void *ptr; dbg_block_rec rec; };
-    std::vector<dump_item> items;
+    dump_item *items = nullptr;
+    size_t n = 0;
     pthread_mutex_lock(&dbg_heap_lock);
     dbg_prune_freed_locked();
-    for (const auto &kv : dbg_blocks) {
-        int b = dbg_block_bucket(kv.second.block_type);
+    for (size_t i = 0; i < dbg_blocks.cap; i++) {
+        if (dbg_blocks.slots[i].state != 1) continue;
+        int b = dbg_block_bucket(dbg_blocks.slots[i].rec.block_type);
         if (b == DBG_CRT_BLOCK || b == DBG_IGNORE_BLOCK || b == DBG_FREE_BLOCK) continue;
-        if (kv.second.request_num >= min_req) items.push_back({ kv.first, kv.second });
+        if (dbg_blocks.slots[i].rec.request_num >= min_req) n++;
+    }
+    if (n > 0 && n <= SIZE_MAX / sizeof(dump_item)) {
+        items = (dump_item *)malloc(n * sizeof(dump_item));
+        if (items) {
+            size_t k = 0;
+            for (size_t i = 0; i < dbg_blocks.cap; i++) {
+                if (dbg_blocks.slots[i].state != 1) continue;
+                int b = dbg_block_bucket(dbg_blocks.slots[i].rec.block_type);
+                if (b == DBG_CRT_BLOCK || b == DBG_IGNORE_BLOCK || b == DBG_FREE_BLOCK) continue;
+                if (dbg_blocks.slots[i].rec.request_num >= min_req)
+                    items[k++] = { dbg_blocks.slots[i].key, dbg_blocks.slots[i].rec };
+            }
+        } else {
+            n = 0;
+        }
+    } else {
+        n = 0;
     }
     pthread_mutex_unlock(&dbg_heap_lock);
 
     crt_dump_client_t dump_fn = __atomic_load_n(&dbg_dump_client, __ATOMIC_ACQUIRE);
-    for (const auto &it : items) {
+    for (size_t i = 0; i < n; i++) {
+        const dump_item &it = items[i];
         char line[512];
         size_t flen = 0;
         if (it.rec.filename && tt_safe_strnlen(it.rec.filename, 1, 260, &flen) && flen > 0) {
@@ -1143,6 +1244,7 @@ static CDECL void tt__CrtMemDumpAllObjectsSince(const crt_mem_state *state)
         if (dump_fn && dbg_block_bucket(it.rec.block_type) == DBG_CLIENT_BLOCK)
             dump_fn(it.ptr, it.rec.size);
     }
+    free(items);
 }
 
 static CDECL int tt__CrtDumpMemoryLeaks(void)
@@ -1150,8 +1252,9 @@ static CDECL int tt__CrtDumpMemoryLeaks(void)
     bool has_leaks = false;
     pthread_mutex_lock(&dbg_heap_lock);
     dbg_prune_freed_locked();
-    for (const auto &kv : dbg_blocks) {
-        int b = dbg_block_bucket(kv.second.block_type);
+    for (size_t i = 0; i < dbg_blocks.cap; i++) {
+        if (dbg_blocks.slots[i].state != 1) continue;
+        int b = dbg_block_bucket(dbg_blocks.slots[i].rec.block_type);
         if (b == DBG_NORMAL_BLOCK || b == DBG_CLIENT_BLOCK) { has_leaks = true; break; }
     }
     pthread_mutex_unlock(&dbg_heap_lock);
@@ -1305,8 +1408,8 @@ static CDECL int tt__CrtReportBlockType(const void *p)
 {
     if (!p) return -1;
     pthread_mutex_lock(&dbg_heap_lock);
-    auto it = dbg_blocks.find((void *)p);
-    int bt = (it != dbg_blocks.end()) ? it->second.block_type : 1 /* _NORMAL_BLOCK */;
+    DbgBlockMap::Slot *it = dbg_blocks.find((void *)p);
+    int bt = it ? it->rec.block_type : 1 /* _NORMAL_BLOCK */;
     pthread_mutex_unlock(&dbg_heap_lock);
     return bt;
 }

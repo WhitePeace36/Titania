@@ -546,6 +546,8 @@ const uint8_t *ext_sb_table(const ext_cp_entry *e)
     if (!m) return nullptr;
     memset(m, 0, 0x10000);
     for (int b = 255; b >= 0; b--) m[e->sb[b]] = (uint8_t)b;
+    /* Preserve byte-identity mappings (e.g. CP55000..55004 '?'=0x3F over GSM ESC 0x1B->0x003F). */
+    for (int b = 0; b < 256; b++) if (e->sb[b] == (uint16_t)b) m[b] = (uint8_t)b;
     uint8_t *expected = nullptr;
     if (!ext_sb_rev[idx].compare_exchange_strong(expected, m, std::memory_order_acq_rel)) { free(m); m = expected; }
     return m;
@@ -646,6 +648,14 @@ static __attribute__((noinline)) WINAPI int ext_cp_mbstowcs(const cp_table *t, D
     if (e->kind == 2 && (flags & ~MB_ERR_INVALID_CHARS)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     const bool strict = (flags & MB_ERR_INVALID_CHARS) != 0;
     if (e->sb) {
+        if (strict) {
+            for (int i = 0; i < srclen; i++) {
+                unsigned char b = (unsigned char)src[i];
+                WCHAR c = e->sb[b];
+                if ((c == 0 && b != 0) || is_pua(c) || (c == t->defwc && b != t->defmb))
+                    return -2;
+            }
+        }
         if (!dstlen) return srclen;
         int k = srclen <= dstlen ? srclen : dstlen;
         for (int i = 0; i < k; i++) dst[i] = e->sb[(unsigned char)src[i]];
@@ -744,7 +754,7 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
     if (!defchar) {
         if (t->defmb >> 8) { fctx.def[0] = (char)(t->defmb >> 8); fctx.def[1] = (char)(t->defmb & 0xFF); fctx.def_len = 2; }
         else { fctx.def[0] = (char)(t->defmb & 0xFF); fctx.def_len = 1; }
-    } else if (t->maxchar == 2 && defchar[0] && defchar[1]) {
+    } else if (t->maxchar == 2 && tt_cp_lead(t, (unsigned char)defchar[0]) && defchar[1]) {
         fctx.def[0] = defchar[0]; fctx.def[1] = defchar[1]; fctx.def_len = 2;
     } else {
         fctx.def[0] = defchar[0]; fctx.def_len = 1;
@@ -759,13 +769,15 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
                 uint8_t b = rev[w];
                 if (e->sb[b] == w) found = b;
             } else {
-                for (int b = 0; b < 256; b++) if (e->sb[b] == w) { found = b; break; }
+                if (w < 256 && e->sb[w] == w) found = (int)w;
+                else for (int b = 0; b < 256; b++) if (e->sb[b] == w) { found = b; break; }
             }
-            char outb = found >= 0 ? (char)found : (fctx.used = true, fctx.def[0]);
+            char outb = found >= 0 ? (char)found : fctx.def[0];
             if (dstlen) {
-                if (k >= dstlen) return -1;
+                if (k >= dstlen) { if (used) *used = fctx.used ? TRUE : FALSE; return -1; }
                 dst[k] = outb;
             }
+            if (found < 0) fctx.used = true;
             k++;
         }
         if (used) *used = fctx.used ? TRUE : FALSE;
@@ -803,7 +815,7 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
             uerr = U_ZERO_ERROR;
             ucnv_fromUnicode(cnv, &tp, te, &s, se, nullptr, TRUE, &uerr);
             total = (int)(tp - dst);
-            if (uerr == U_BUFFER_OVERFLOW_ERROR) { if (owned) ucnv_close(cnv); return -1; }
+            if (uerr == U_BUFFER_OVERFLOW_ERROR) { if (owned) ucnv_close(cnv); if (used) *used = fctxp->used ? TRUE : FALSE; return -1; }
             if (U_FAILURE(uerr)) { if (owned) ucnv_close(cnv); tt_set_last_error(1113 /* ERROR_NO_UNICODE_TRANSLATION */); return 0; }
         }
         if (owned) ucnv_close(cnv);
@@ -832,14 +844,18 @@ static __attribute__((noinline)) WINAPI int ext_cp_wcstombs(const cp_table *t, D
             total += (int)(out - out0);
             if (r != (size_t)-1) break;
             if (errno == E2BIG) {
-                if (dstlen) { if (owned) iconv_close(cd); return -1; }
+                if (dstlen) { if (owned) iconv_close(cd); if (used) *used = fctx.used ? TRUE : FALSE; return -1; }
                 continue;
             }
             if (errno == EILSEQ || errno == EINVAL) {
                 if (strict) { if (owned) iconv_close(cd); tt_set_last_error(1113 /* ERROR_NO_UNICODE_TRANSLATION */); return 0; }
+                if (dstlen && dstlen - total < fctx.def_len) {
+                    if (owned) iconv_close(cd);
+                    if (used) *used = fctx.used ? TRUE : FALSE;
+                    return -1;
+                }
                 fctx.used = true;
-                for (int di = 0; di < fctx.def_len; di++)
-                    if (!emit_b(fctx.def[di])) { if (owned) iconv_close(cd); return -1; }
+                for (int di = 0; di < fctx.def_len; di++) emit_b(fctx.def[di]);
                 size_t adv = 2;
                 if (inleft >= 4) {
                     WCHAR h = 0, l = 0;
@@ -925,7 +941,7 @@ static WINAPI __attribute__((noinline)) int wcstombs_slow(const cp_table *t, con
 {
     unsigned def;
     if (!defchar) def = t->defmb;
-    else if (t->maxchar == 2 && defchar[0] && defchar[1]) def = (unsigned char)defchar[0] << 8 | (unsigned char)defchar[1];
+    else if (t->maxchar == 2 && tt_cp_lead(t, (unsigned char)defchar[0]) && defchar[1]) def = (unsigned char)defchar[0] << 8 | (unsigned char)defchar[1];
     else def = (unsigned char)defchar[0];
     bool u = false;
     int k = 0;
@@ -1500,12 +1516,11 @@ static BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
     }
     NTSTATUS pst = 0;
     size_t src_bytes = (to_oem && wide) ? wbytes : (size_t)n;
-    size_t dst_bytes = (!to_oem && wide) ? wbytes : (size_t)n;
-    if (!tt_probe_read_range(s, src_bytes, &pst) || !tt_probe_write_range(d, dst_bytes, &pst))
-        return FALSE;
+    if (!tt_probe_read_range(s, src_bytes, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     WCHAR *w = (WCHAR *)malloc(wbytes);
-    if (!w) return FALSE;
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     int wn;
+    BOOL ok = TRUE;
     if (to_oem) {
         if (wide) { memcpy(w, s, wbytes); wn = (int)n; }
         else wn = tt_mb_to_utf16(tt_acp, (const char *)s, (int)n, w, (int)n);
@@ -1515,20 +1530,38 @@ static BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
         if (wide) { const cp_table *ot = tt_cp_is_utf8(tt_oemcp) ? nullptr : tt_cp_find(tt_oemcp); lim = (int)n * (ot ? ot->maxchar : 3); }
         /* CharToOem*W writes '_' for what the OEM code page lacks (Wine user32:text test_CharToOem_OemToChar) */
         const cp_table *ot = wide ? conv_table(tt_oemcp) : nullptr;
-        if (wn > 0 && ot) tt_cp_wcstombs(ot, 0, w, wn, (char *)d, lim, "_", nullptr);
-        else if (wn > 0) tt_utf16_to_mb(tt_oemcp, w, wn, (char *)d, lim);
+        if (wn > 0) {
+            int need = ot ? tt_cp_wcstombs(ot, 0, w, wn, nullptr, 0, "_", nullptr)
+                          : tt_utf16_to_mb(tt_oemcp, w, wn, nullptr, 0);
+            if (need > 0) {
+                size_t out_bytes = (size_t)(need < lim ? need : lim);
+                if (!tt_probe_write_range(d, out_bytes, &pst)) { tt_set_last_nt_error(pst); ok = FALSE; }
+                else if (ot) tt_cp_wcstombs(ot, 0, w, wn, (char *)d, lim, "_", nullptr);
+                else tt_utf16_to_mb(tt_oemcp, w, wn, (char *)d, lim);
+            }
+        }
     } else {
         /* OemToChar*W gives the glyphs of the control codes (01 is U+263A), the A functions do not */
         const cp_table *ot = wide ? conv_table(tt_oemcp) : nullptr;
         wn = ot ? tt_cp_mbstowcs(ot, MB_USEGLYPHCHARS, (const char *)s, (int)n, w, (int)n)
                 : tt_mb_to_utf16(tt_oemcp, (const char *)s, (int)n, w, (int)n);
         if (wn > 0) {
-            if (wide) memcpy(d, w, (size_t)wn * sizeof(WCHAR));
-            else tt_utf16_to_mb(tt_acp, w, wn, (char *)d, (int)n);
+            if (wide) {
+                size_t out_bytes = (size_t)wn * sizeof(WCHAR);
+                if (!tt_probe_write_range(d, out_bytes, &pst)) { tt_set_last_nt_error(pst); ok = FALSE; }
+                else memcpy(d, w, out_bytes);
+            } else {
+                int need = tt_utf16_to_mb(tt_acp, w, wn, nullptr, 0);
+                if (need > 0) {
+                    size_t out_bytes = (size_t)(need < (int)n ? need : (int)n);
+                    if (!tt_probe_write_range(d, out_bytes, &pst)) { tt_set_last_nt_error(pst); ok = FALSE; }
+                    else tt_utf16_to_mb(tt_acp, w, wn, (char *)d, (int)n);
+                }
+            }
         }
     }
     free(w);
-    return TRUE;
+    return ok;
 }
 static WINAPI BOOL tt_CharToOemBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, true, false); }
 static WINAPI BOOL tt_CharToOemA(LPCSTR s, LPSTR d)
@@ -1541,7 +1574,7 @@ static WINAPI BOOL tt_CharToOemBuffW(LPCWSTR s, LPSTR d, DWORD n) { return oem_c
 static WINAPI BOOL tt_CharToOemW(LPCWSTR s, LPSTR d)
 {
     size_t len = 0;
-    if (!s || !tt_safe_cwcsnlen(s, 0x1000000, &len)) return FALSE;
+    if (!s || !tt_safe_cwcsnlen(s, 0x1000000, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return oem_conv(s, d, (DWORD)len + 1, true, true);
 }
 static WINAPI BOOL tt_OemToCharBuffA(LPCSTR s, LPSTR d, DWORD n) { return oem_conv(s, d, n, false, false); }

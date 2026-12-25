@@ -197,19 +197,36 @@ bool windows_name(const char *icu, WCHAR *out, size_t cap)
     return true;
 }
 
-/* the ICU locale list, sorted, for validating names */
-std::atomic<std::vector<std::string> *> avail_list;
-const std::vector<std::string> &available()
+/* the ICU locale list, sorted, for validating names (nothrow flat array of ICU static strings) */
+struct avail_vec {
+    const char **items;
+    size_t count;
+    const char *const *begin() const { return items; }
+    const char *const *end() const { return items + count; }
+};
+std::atomic<avail_vec *> avail_list;
+const avail_vec &available()
 {
     if (auto *v = avail_list.load(std::memory_order_acquire)) return *v;
-    auto *v = new std::vector<std::string>();
-    for (int32_t i = 0, n = uloc_countAvailable(); i < n; i++) v->push_back(uloc_getAvailable(i));
-    std::sort(v->begin(), v->end());
-    std::vector<std::string> *exp = nullptr;
-    if (!avail_list.compare_exchange_strong(exp, v)) { delete v; return *exp; }
+    static const avail_vec empty = { nullptr, 0 };
+    int32_t n = uloc_countAvailable();
+    if (n <= 0) return empty;
+    auto *v = (avail_vec *)malloc(sizeof(avail_vec));
+    const char **items = (const char **)malloc((size_t)n * sizeof(const char *));
+    if (!v || !items) { free(v); free(items); return empty; }
+    for (int32_t i = 0; i < n; i++) items[i] = uloc_getAvailable(i);
+    std::sort(items, items + n, [](const char *a, const char *b) { return strcmp(a, b) < 0; });
+    v->items = items;
+    v->count = (size_t)n;
+    avail_vec *exp = nullptr;
+    if (!avail_list.compare_exchange_strong(exp, v, std::memory_order_acq_rel)) { free(items); free(v); return *exp; }
     return *v;
 }
-bool is_available(const char *id) { const auto &v = available(); return std::binary_search(v.begin(), v.end(), std::string(id)); }
+bool is_available(const char *id)
+{
+    const auto &v = available();
+    return std::binary_search(v.begin(), v.end(), id, [](const char *a, const char *b) { return strcmp(a, b) < 0; });
+}
 bool known_language(const tt_nls_locale *L)
 {
     char lang[16]; UErrorCode e = U_ZERO_ERROR;
@@ -282,12 +299,18 @@ __thread unsigned thread_acp_cache;
 __thread struct { DWORD lcid; const tt_nls_locale *l; } lcid_cache;
 }
 
-const tt_nls_locale *tt_nls_user(void)
+static WINAPI __attribute__((noinline, cold)) const tt_nls_locale *nls_user_slow(void)
 {
-    const tt_nls_locale *l = user_loc.load(std::memory_order_acquire);
-    if (!l) { l = env_locale({ "TITANIA_LOCALE", "LC_ALL", "LC_TIME", "LANG" }); user_loc.store(l, std::memory_order_release); }
+    const tt_nls_locale *l = env_locale({ "TITANIA_LOCALE", "LC_ALL", "LC_TIME", "LANG" });
+    user_loc.store(l, std::memory_order_release);
     return l;
 }
+static inline const tt_nls_locale *nls_user_fast(void)
+{
+    const tt_nls_locale *l = user_loc.load(std::memory_order_acquire);
+    return __builtin_expect(l != nullptr, 1) ? l : nls_user_slow();
+}
+const tt_nls_locale *tt_nls_user(void) { return nls_user_fast(); }
 /* the display (UI) language: TITANIA_UI_LANGUAGE, then LC_ALL, LC_MESSAGES and LANG, as a Linux desktop
  * picks its message language (an English desktop with German formats: en-US UI, de-AT user locale) */
 const tt_nls_locale *tt_nls_ui(void)
@@ -980,23 +1003,23 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
     for (const auto &a : ctry_aliases) if (ctry[0] && !strcasecmp(a.alias, ctry)) want_region = a.region;
     const auto &av = available();
     const tt_nls_locale *lang_only = nullptr;
-    for (const std::string &id : av) {
+    for (const char *id : av) {
         char base_lang[16], reg[16]; UErrorCode e = U_ZERO_ERROR;
-        uloc_getLanguage(id.c_str(), base_lang, sizeof base_lang, &e);
-        e = U_ZERO_ERROR; uloc_getCountry(id.c_str(), reg, sizeof reg, &e);
-        char script[16]; e = U_ZERO_ERROR; uloc_getScript(id.c_str(), script, sizeof script, &e);
+        uloc_getLanguage(id, base_lang, sizeof base_lang, &e);
+        e = U_ZERO_ERROR; uloc_getCountry(id, reg, sizeof reg, &e);
+        char script[16]; e = U_ZERO_ERROR; uloc_getScript(id, script, sizeof script, &e);
         if (script[0] && strcmp(base_lang, "zh") && strcmp(base_lang, "sr")) continue;
         char eng[256]; UChar u[128]; e = U_ZERO_ERROR;
-        int32_t n = uloc_getDisplayLanguage(id.c_str(), "en", u, 128, &e);
+        int32_t n = uloc_getDisplayLanguage(id, "en", u, 128, &e);
         if (U_FAILURE(e) || n <= 0) continue;
         int u8n = tt_utf16_to_utf8((const WCHAR *)u, n, eng, (int)sizeof eng - 1);
         if (u8n < 0) continue;
         eng[u8n] = 0;
-        const char *iso3 = uloc_getISO3Language(id.c_str());
+        const char *iso3 = uloc_getISO3Language(id);
         bool lang_match = !strcasecmp(eng, lang) || (strlen(lang) == 3 && (!strcasecmp(iso3, lang)));
         if (!lang_match && strlen(lang) == 3) {
             /* Windows' own abbreviations ("deu", "enu", "esn") */
-            WCHAR wn[86]; if (reg[0] && windows_name(id.c_str(), wn, 86)) {
+            WCHAR wn[86]; if (reg[0] && windows_name(id, wn, 86)) {
                 char nn[90]; tt_utf16_to_utf8(wn, -1, nn, sizeof nn);
                 for (const auto &a : abbrevs) if (!strcasecmp(a.abbr, lang) && !strcasecmp(a.name, nn)) lang_match = true;
             }
@@ -1004,7 +1027,7 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
         if (!lang_match) continue;
         if (!ctry[0]) {
             if (!reg[0]) {
-                char full[100]; e = U_ZERO_ERROR; uloc_addLikelySubtags(id.c_str(), full, sizeof full, &e);
+                char full[100]; e = U_ZERO_ERROR; uloc_addLikelySubtags(id, full, sizeof full, &e);
                 WCHAR wn[86]; if (windows_name(full, wn, 86)) if ((loc = tt_nls_from_name(wn))) return cache_put(loc);
             }
             continue;
@@ -1013,16 +1036,16 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
         bool rmatch = want_region ? !strcmp(reg, want_region) : false;
         if (!rmatch) {
             UChar cu[128]; e = U_ZERO_ERROR;
-            int32_t cn = uloc_getDisplayCountry(id.c_str(), "en", cu, 128, &e);
+            int32_t cn = uloc_getDisplayCountry(id, "en", cu, 128, &e);
             char ce[256];
             if (!U_FAILURE(e) && cn > 0) {
                 int cu8 = tt_utf16_to_utf8((const WCHAR *)cu, cn, ce, (int)sizeof ce - 1);
                 if (cu8 >= 0) { ce[cu8] = 0; rmatch = !strcasecmp(ce, ctry); }
             }
-            if (!rmatch && strlen(ctry) == 3) rmatch = !strcasecmp(uloc_getISO3Country(id.c_str()), ctry);
+            if (!rmatch && strlen(ctry) == 3) rmatch = !strcasecmp(uloc_getISO3Country(id), ctry);
             if (!rmatch && strlen(ctry) == 2) rmatch = !strcasecmp(reg, ctry);
         }
-        if (rmatch) { WCHAR wn[86]; if (windows_name(id.c_str(), wn, 86)) if ((loc = tt_nls_from_name(wn))) return cache_put(loc); }
+        if (rmatch) { WCHAR wn[86]; if (windows_name(id, wn, 86)) if ((loc = tt_nls_from_name(wn))) return cache_put(loc); }
     }
     (void)lang_only;
     return cache_put(nullptr);
@@ -1911,25 +1934,32 @@ static const tt_nls_locale *name_or_transient(const WCHAR *name)
     return l;
 }
 
-extern "C" DWORD tt_nls_user_lcid(void) { return tt_nls_user()->lcid; }
-static WINAPI DWORD tt_GetUserDefaultLCID(void) { return tt_nls_user()->lcid; }
-static WINAPI DWORD tt_GetSystemDefaultLCID(void) { return tt_nls_user()->lcid; }
-static WINAPI WORD tt_GetUserDefaultLangID(void) { return (WORD)tt_nls_user()->lcid; }
-static WINAPI WORD tt_GetSystemDefaultLangID(void) { return (WORD)tt_nls_user()->lcid; }
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);   /* process_thread.cpp: 0-spill ms_abi leaf */
+static WINAPI __attribute__((noinline, cold)) const tt_nls_locale *nls_from_lcid_ms(DWORD lcid)
+{
+    return tt_nls_from_lcid(lcid);
+}
+extern "C" DWORD tt_nls_user_lcid(void) { return nls_user_fast()->lcid; }
+static WINAPI DWORD tt_GetUserDefaultLCID(void) { return nls_user_fast()->lcid; }
+static WINAPI DWORD tt_GetSystemDefaultLCID(void) { return nls_user_fast()->lcid; }
+static WINAPI WORD tt_GetUserDefaultLangID(void) { return (WORD)nls_user_fast()->lcid; }
+static WINAPI WORD tt_GetSystemDefaultLangID(void) { return (WORD)nls_user_fast()->lcid; }
 static WINAPI DWORD tt_GetThreadLocale(void)
 {
-    if (tt_thread_has_teb())
+    if (__builtin_expect(tt_thread_has_teb_ms(), 1))
         return *(const volatile ULONG *)(tt_teb() + (TT_64 ? 0x108 : 0xC4));
-    return thread_lcid ? thread_lcid : tt_nls_user()->lcid;
+    return thread_lcid ? thread_lcid : nls_user_fast()->lcid;
 }
 static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
 {
-    const tt_nls_locale *l = tt_nls_from_lcid(lcid);
-    if (!l || lcid == 0x7F) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (lcid == 0x7F) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (lcid != 0 && lcid != 0x400 && lcid != 0x800 && !(lcid_cache.lcid == lcid && lcid_cache.l)) {
+        if (!nls_from_lcid_ms(lcid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     thread_lcid = (lcid == 0x400 || lcid == 0x800 || lcid == 0) ? 0 : lcid;
     thread_acp_cache = 0;
-    if (tt_thread_has_teb())
-        *(ULONG *)(tt_teb() + (TT_64 ? 0x108 : 0xC4)) = thread_lcid ? thread_lcid : tt_nls_user()->lcid;
+    if (__builtin_expect(tt_thread_has_teb_ms(), 1))
+        *(ULONG *)(tt_teb() + (TT_64 ? 0x108 : 0xC4)) = thread_lcid ? thread_lcid : nls_user_fast()->lcid;
     return TRUE;
 }
 /* the ANSI code page of a locale's A-function strings: its own, the process's for the system locale, a Unicode-only
@@ -1954,7 +1984,7 @@ static __thread DWORD thread_acp_lcid;
 WINAPI __attribute__((noinline)) unsigned tt_thread_acp(void)
 {
     DWORD lcid = tt_GetThreadLocale();
-    if (!lcid || lcid == tt_nls_user()->lcid) return tt_acp;
+    if (!lcid || lcid == nls_user_fast()->lcid) return tt_acp;
     if (thread_acp_cache && thread_acp_lcid == lcid) return thread_acp_cache;
     thread_acp_lcid = lcid;
     return compute_thread_acp(lcid);
@@ -2437,23 +2467,37 @@ static WINAPI BOOL tt_IsNLSDefinedString(DWORD func, DWORD flags, void *ver, con
     return TRUE;
 }
 
-/* the locales ICU has, in the order of its names; the list is made once (19 million instructions) */
+/* the locales ICU has, in the order of its names; the list is made once (19 million instructions, nothrow flat array) */
 struct listed_locale { const tt_nls_locale *l; bool region; };
-static std::atomic<std::vector<listed_locale> *> locale_list;
-static const std::vector<listed_locale> &listed_locales()
+struct listed_vec {
+    listed_locale *items;
+    size_t count;
+    const listed_locale *begin() const { return items; }
+    const listed_locale *end() const { return items + count; }
+};
+static std::atomic<listed_vec *> locale_list;
+static const listed_vec &listed_locales()
 {
     if (auto *v = locale_list.load(std::memory_order_acquire)) return *v;
-    auto *v = new std::vector<listed_locale>();
-    for (const std::string &id : available()) {
-        if (id.find('@') != std::string::npos) continue;
+    static const listed_vec empty = { nullptr, 0 };
+    const auto &av = available();
+    if (!av.count) return empty;
+    auto *v = (listed_vec *)malloc(sizeof(listed_vec));
+    auto *items = (listed_locale *)malloc(av.count * sizeof(listed_locale));
+    if (!v || !items) { free(v); free(items); return empty; }
+    size_t cnt = 0;
+    for (const char *id : av) {
+        if (strchr(id, '@')) continue;
         char region[16]; UErrorCode e = U_ZERO_ERROR;
-        uloc_getCountry(id.c_str(), region, sizeof region, &e);
+        uloc_getCountry(id, region, sizeof region, &e);
         WCHAR n[86];
-        if (!windows_name(id.c_str(), n, 86)) continue;
-        if (const tt_nls_locale *l = tt_nls_from_name(n)) v->push_back({ l, region[0] != 0 });
+        if (!windows_name(id, n, 86)) continue;
+        if (const tt_nls_locale *l = tt_nls_from_name(n)) items[cnt++] = { l, region[0] != 0 };
     }
-    std::vector<listed_locale> *was = nullptr;
-    if (!locale_list.compare_exchange_strong(was, v)) { delete v; return *was; }
+    v->items = items;
+    v->count = cnt;
+    listed_vec *was = nullptr;
+    if (!locale_list.compare_exchange_strong(was, v, std::memory_order_acq_rel)) { free(items); free(v); return *was; }
     return *v;
 }
 static void each_locale(bool neutrals, bool specifics, bool (*fn)(const tt_nls_locale *, void *), void *ctx)
@@ -2612,18 +2656,17 @@ static const WORD ascii_ctype1[128] = {
     0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x210, 0x210, 0x210, 0x210, 0x210,
     0x210, 0x382, 0x382, 0x382, 0x382, 0x382, 0x382, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302,
     0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x210, 0x210, 0x210, 0x210, 0x220 };
-static WINAPI BOOL tt_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *out)
+static WINAPI __attribute__((noinline, cold)) BOOL get_string_type_w_err(DWORD err)
 {
-    uint16_t u0;
-    if (!s || !out || !n || (const void *)s == (const void *)out || !tt_peek_u16(s, &u0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (type != 1 && type != 2 && type != 4) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    tt_set_last_error(err);
+    return FALSE;
+}
+static WINAPI __attribute__((noinline)) BOOL get_string_type_w_slow(DWORD type, const WCHAR *s, int n, int start, WORD *out)
+{
     if (n < 0) n = (int)tt_wcslen(s) + 1;
-    for (int i = 0; i < n; i++) {
+    for (int i = start; i < n; i++) {
         WCHAR u = s[i];
-        if (type == 1 && u < 0x80) {   /* the common case */
+        if (type == 1 && u < 0x80) {
             out[i] = ascii_ctype1[u];
             continue;
         }
@@ -2631,6 +2674,33 @@ static WINAPI BOOL tt_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *ou
         if (U16_IS_LEAD(u) && i + 1 < n && U16_IS_TRAIL(s[i + 1])) c = U16_GET_SUPPLEMENTARY(u, s[i + 1]);
         else if (U16_IS_TRAIL(u) && i > 0 && U16_IS_LEAD(s[i - 1])) c = U16_GET_SUPPLEMENTARY(s[i - 1], u);
         out[i] = type == 1 ? (U16_IS_SURROGATE(u) ? 0 : ctype1(c)) : type == 2 ? ctype2(c) : ctype3(c, u);
+    }
+    return TRUE;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *out)
+{
+    uint16_t u0;
+    if (__builtin_expect(!s || !out || !n || (const void *)s == (const void *)out ||
+                         !tt_peek_u16(s, &u0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1), 0))
+        return get_string_type_w_err(ERROR_INVALID_PARAMETER);
+    if (__builtin_expect(type != 1, 0)) {
+        if (type != 2 && type != 4) return get_string_type_w_err(ERROR_INVALID_FLAGS);
+        return get_string_type_w_slow(type, s, n, 0, out);
+    }
+    if (n < 0) {
+        for (int i = 0;; i++) {
+            WCHAR u = s[i];
+            if (__builtin_expect(u >= 0x80, 0))
+                return get_string_type_w_slow(type, s, n, i, out);
+            out[i] = ascii_ctype1[u];
+            if (!u) return TRUE;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        WCHAR u = s[i];
+        if (__builtin_expect(u >= 0x80, 0))
+            return get_string_type_w_slow(type, s, n, i, out);
+        out[i] = ascii_ctype1[u];
     }
     return TRUE;
 }

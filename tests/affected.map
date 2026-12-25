@@ -13457,3 +13457,9 @@ src/msvcrt.cpp                       ^test_h13_w6b1_scanf_eh_1440\b
 src/cxx_eh64.cpp                     ^test_h13_w6b1_scanf_eh_1440\b
 src/msvcrt_eh32.cpp                  ^test_h13_w6b1_scanf_eh_1440\b
 tests/test_h13_w6b1_scanf_eh_1440.c  ^test_h13_w6b1_scanf_eh_1440\b
+# test_h13_w6b2_cp_mbcs_1440: Hunt-13 Wave 6B-2 (H13E-2, H13E-5, H13E-12, H13E-16, H13E-18, H13E-23, H13E-24, H13E-25)
+src/codepage.cpp                     ^test_h13_w6b2_cp_mbcs_1440\b
+src/msvcrt_mbcs.cpp                  ^test_h13_w6b2_cp_mbcs_1440\b
+src/nls.cpp                          ^test_h13_w6b2_cp_mbcs_1440\b
+src/crt_legacy.cpp                   ^test_h13_w6b2_cp_mbcs_1440\b
+tests/test_h13_w6b2_cp_mbcs_1440.c   ^test_h13_w6b2_cp_mbcs_1440\b
