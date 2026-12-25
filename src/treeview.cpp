@@ -25,6 +25,7 @@
 #include "ui.h"
 #include "controls_ref.h"
 #include "merge_sort.h"
+#include "util/code_ptr.h"
 #include "util/take_msg.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -729,7 +730,8 @@ node *insert(treeview *t, const TVINSERTSTRUCTW_ *is, bool ansi)
     node *parent = !is->hParent || is->hParent == TVI_ROOT_ ? &t->root : item_of(t, is->hParent);
     tt_undo_left();
     if (!parent || parent->deleting) return nullptr;
-    node *n = new node();
+    node *n = new (std::nothrow) node();
+    if (!n) return nullptr;
     UI("kernel32", GetCurrentThreadId, DWORD (WINAPI *)(void));
     n->owner_tid = GetCurrentThreadId_();
     n->children = -2;
@@ -897,7 +899,7 @@ node *next_item(treeview *t, UINT flag, node *n)
 void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
 {
     if (t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
-    if (cmp && !tt_mem_readable((const void *)cmp, 1)) return;
+    if (cmp && !tt_code_callable((const void *)cmp)) return;
     std::vector<node *> snap; kids_snapshot(p, snap);
     if (snap.size() > 1) {
         std::vector<node *> ordered;
@@ -1625,7 +1627,7 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!s || !tt_mem_readable(s, sizeof(*s))) return FALSE;
         TVSORTCB_ scb;
         memcpy(&scb, s, sizeof(scb));
-        if (!scb.lpfnCompare || !tt_mem_readable((const void *)scb.lpfnCompare, 1)) return FALSE;
+        if (!scb.lpfnCompare || !tt_code_callable((const void *)scb.lpfnCompare)) return FALSE;
         node *p = !scb.hParent || scb.hParent == TVI_ROOT_ ? &t->root : item_of(t, scb.hParent);
         if (!p || !p->first_child) return FALSE;
         sort_kids(t, p, scb.lpfnCompare, scb.lParam, wp != 0);

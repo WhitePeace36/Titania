@@ -1216,14 +1216,12 @@ void destroy(void *p)
  * the console answered (sweep125 conbuf, sweep119 concount). No lock held */
 template <class T> bool put(T *p, const T &v)
 {
-    if (!p || !tt_mem_writable(p, sizeof v)) { tt_raise_av(true, p); return false; }
-    *p = v;
+    if (!p || !tt_mem_writable(p, sizeof v) || !tt_poke_copy(p, &v, sizeof v)) { tt_raise_av(true, p); return false; }
     return true;
 }
 template <class T> bool take(const T *p, T *v)
 {
-    if (!p || !tt_mem_readable(p, sizeof *v)) { tt_raise_av(false, p); return false; }
-    *v = *p;
+    if (!p || !tt_mem_readable(p, sizeof *v) || !tt_peek_copy(v, p, sizeof *v)) { tt_raise_av(false, p); return false; }
     return true;
 }
 /* a console A function's text, or bytes written to the terminal: the console output code page */
@@ -1807,12 +1805,15 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
         return FALSE;
     }
     int bw = 0, bh = 0;
+    bool found = false;
     {
         tt::ScopedLock l(lock);
-        Buffer *b = get(h);
-        if (!b) { *r = want; return FALSE; }
-        bw = b->w; bh = b->h;
+        if (Buffer *b = get(h)) {
+            found = true;
+            bw = b->w; bh = b->h;
+        }
     }
+    if (!found) { put(r, want); return FALSE; }
     int l0 = want.Left < 0 ? 0 : want.Left, t0 = want.Top < 0 ? 0 : want.Top;
     int r0 = want.Right >= bw ? bw - 1 : want.Right, b0 = want.Bottom >= bh ? bh - 1 : want.Bottom;
     if (r0 < l0 || b0 < t0) {

@@ -19,6 +19,7 @@
 #include "util/stdcall_takes.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "util/com_slots.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
@@ -4100,7 +4101,7 @@ static LRESULT td_send(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 static LONG td_notify(td_state *st, HWND h, UINT n, WPARAM wp, LPARAM lp)
 {
-    if (!st || !st->cfg.callback || !tt_mem_readable((const void *)st->cfg.callback, 1)) return 0;
+    if (!st || !st->cfg.callback || !tt_code_callable((const void *)st->cfg.callback)) return 0;
     tt::AppCall app;
     return st->cfg.callback(h, n, wp, lp, st->cfg.callback_data);
 }
@@ -6630,7 +6631,7 @@ int mru_find_match_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn, bo
         const WCHAR *cw = c.data.size() >= sizeof(WCHAR) ? (const WCHAR *)c.data.data() : (const WCHAR *)u"";
         bool eq = false;
         if (cmp_fn) {
-            if (!tt_mem_readable(cmp_fn, 1)) return -1;
+            if (!tt_code_callable(cmp_fn)) return -1;
             if (unicode) {
                 typedef int (WINAPI *cmpw_t)(LPCWSTR, LPCWSTR);
                 int r;
@@ -6664,7 +6665,7 @@ int mru_find_bin_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn,
     for (const auto &c : cands) {
         bool eq = false;
         if (cmp_fn) {
-            if (!tt_mem_readable(cmp_fn, 1)) return -1;
+            if (!tt_code_callable(cmp_fn)) return -1;
             typedef int (WINAPI *cmpb_t)(const void *, const void *, UINT);
             UINT min_cb = std::min<UINT>(cb, (UINT)c.data.size());
             const void *b_ptr = c.data.empty() ? (const void *)&empty_byte : (const void *)c.data.data();
@@ -7309,7 +7310,7 @@ static WINAPI void tt_DoReaderMode(const READERMODEINFO_cc *prmi)
         tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return;
     }
-    if (!prmi->pfnScroll || !tt_mem_readable(prmi->pfnScroll, 1)) {
+    if (!prmi->pfnScroll || !tt_code_callable(prmi->pfnScroll)) {
         ULONG_PTR info[2] = { 0u, (ULONG_PTR)prmi->pfnScroll };
         tt_RaiseException(0xC0000005u, 0, 2, info);
         return;

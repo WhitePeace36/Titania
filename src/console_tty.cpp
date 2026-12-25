@@ -140,7 +140,10 @@ void adapt(tt_console_shm *s, uint32_t what, struct termios *t)
         t->c_cc[VMIN] = what == TT_TTY_KEYS ? 0 : 1; t->c_cc[VTIME] = 0;
     }
 }
-int held() { int n = 0; return ioctl(0, FIONREAD, &n) || n < 0 ? 0 : n; }   /* bytes; in canonical mode of whole lines */
+int tty_tcgetattr(int fd, struct termios *t) { int r; do { r = tcgetattr(fd, t); } while (r < 0 && errno == EINTR); return r; }
+int tty_tcsetattr(int fd, int act, const struct termios *t) { int r; do { r = tcsetattr(fd, act, t); } while (r < 0 && errno == EINTR); return r; }
+int tty_poll0(struct pollfd *p) { int r; do { r = poll(p, 1, 0); } while (r < 0 && errno == EINTR); return r; }
+int held() { int n = 0, r; do { r = ioctl(0, FIONREAD, &n); } while (r < 0 && errno == EINTR); return r || n < 0 ? 0 : n; }   /* bytes; in canonical mode of whole lines */
 bool raw(const struct termios &t) { return !(t.c_lflag & (ICANON | ECHO)); }
 int test_wait_ms;                              /* test hook: bytes come between the change of the mode and the count; a child reads while its parent ends */
 void test_wait() { if (test_wait_ms) { const struct timespec w = { test_wait_ms / 1000, test_wait_ms % 1000 * 1000000L }; nanosleep(&w, nullptr); } }
@@ -155,22 +158,22 @@ uint32_t count(tt_console_tty *t, bool to_raw, uint32_t before)
 bool set_mode(tt_console_tty *t, const struct termios &now, const struct termios &m)
 {
     if (!memcmp(&now, &m, sizeof m)) return true;
-    if (raw(now) == raw(m)) return !tcsetattr(0, TCSANOW, &m);
+    if (raw(now) == raw(m)) return !tty_tcsetattr(0, TCSANOW, &m);
     /* '\r' says which bytes were typed in raw mode while they are counted (tt_tty_took): without ICRNL then */
     struct termios step = raw(m) ? m : now;
     const bool two = step.c_iflag & ICRNL;
     step.c_iflag &= ~(tcflag_t)ICRNL;
-    if (!raw(m) && two && tcsetattr(0, TCSANOW, &step)) return false;
+    if (!raw(m) && two && tty_tcsetattr(0, TCSANOW, &step)) return false;
     const uint32_t before = raw(m) ? 0 : (uint32_t)held();
-    if (tcsetattr(0, TCSANOW, raw(m) ? &step : &m)) return false;
+    if (tty_tcsetattr(0, TCSANOW, raw(m) ? &step : &m)) return false;
     count(t, raw(m), before);
-    return !raw(m) || !two || !tcsetattr(0, TCSANOW, &m);
+    return !raw(m) || !two || !tty_tcsetattr(0, TCSANOW, &m);
 }
 /* the user's mode, whatever is claimed; Lock held */
 void give_back(tt_console_shm *s)
 {
     struct termios now = {};
-    if (s->tty.ours && tt_tty_fg() && !tcgetattr(0, &now) && set_mode(&s->tty, now, s->tty.user)) s->tty.ours = 0;
+    if (s->tty.ours && tt_tty_fg() && !tty_tcgetattr(0, &now) && set_mode(&s->tty, now, s->tty.user)) s->tty.ours = 0;
 }
 /* has the job ended for the shell? Its leader did, which was the console's first process: the shell takes the terminal back, a
  * moment later, and a mode that a child sets until then stays for it (bug: the shell was without echo). over: the leader is on
@@ -190,7 +193,7 @@ bool apply(tt_console_shm *s)
     if (back && !t->ours) return true;
     if (job_over(s)) { give_back(s); return false; }
     struct termios now = {};
-    if (!tt_tty_fg() || tcgetattr(0, &now)) return false;
+    if (!tt_tty_fg() || tty_tcgetattr(0, &now)) return false;
     if (!t->ours) t->user = now;
     struct termios m = t->user;
     if (!back) adapt(s, what, &m);
@@ -242,7 +245,8 @@ void handle(int sig, void (*fn)(int, siginfo_t *, void *))   /* a tt_sig_entry<>
 /* may this process change the terminal: not a job in the background, which that would stop */
 bool tt_tty_fg(void)
 {
-    const pid_t fg = tcgetpgrp(0);
+    pid_t fg;
+    do { fg = tcgetpgrp(0); } while (fg < 0 && errno == EINTR);
     return fg < 0 ? isatty(0) : fg == (group ? group : getpgrp());
 }
 void tt_tty_signals(void)
@@ -341,7 +345,7 @@ bool tt_tty_look(void)
     if (!s) return false;
     tt_console_tty *t = &s->tty;
     struct pollfd p = { 0, POLLIN, 0 };
-    const bool there = poll(&p, 1, 0) > 0;                               /* (Ctrl+D too, which FIONREAD does not count) */
+    const bool there = tty_poll0(&p) > 0;                                /* (Ctrl+D too, which FIONREAD does not count) */
     if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;         /* closed: the end of the input; it has no foreground */
     const uint32_t ms = now_ms();
     if (!there && (ms - __atomic_load_n(&t->looked, __ATOMIC_RELAXED) < 10 || !may_look(s))) return false;
@@ -350,13 +354,13 @@ bool tt_tty_look(void)
     Lock l(s);
     __atomic_store_n(&t->looked, ms, __ATOMIC_RELAXED);
     struct termios now = {};
-    if (!console() || claimed(t, l.me) >= TT_TTY_ASK || job_over(s) || !tt_tty_fg() || tcgetattr(0, &now) || !(now.c_lflag & ICANON)) return false;
+    if (!console() || claimed(t, l.me) >= TT_TTY_ASK || job_over(s) || !tt_tty_fg() || tty_tcgetattr(0, &now) || !(now.c_lflag & ICANON)) return false;
     struct termios m = now;
     m.c_lflag &= ~(tcflag_t)ICANON;                                      /* (a key typed now is shown as before) */
     const bool mine = !t->ours;
     if (mine) { t->user = now; t->ours = 1; }                            /* killed here: the next process puts it back */
-    const int n = tcsetattr(0, TCSANOW, &m) ? 0 : held();
-    if (!tcsetattr(0, TCSANOW, &now) && mine) t->ours = 0;
+    const int n = tty_tcsetattr(0, TCSANOW, &m) ? 0 : held();
+    if (!tty_tcsetattr(0, TCSANOW, &now) && mine) t->ours = 0;
     return n > 0;
 }
 /* a wait (keys: WATCH_KEYS) has to look again and again for a line that is not finished: the terminal is not raw */

@@ -13550,3 +13550,11 @@ src/winrt.cpp                        ^test_h13_w8c_sh_wrt_1440\b
 src/winrt_net.cpp                    ^test_h13_w8c_sh_wrt_1440\b
 src/winrt_classes_ext.cpp            ^test_h13_w8c_sh_wrt_1440\b
 tests/test_h13_w8c_sh_wrt_1440.c     ^test_h13_w8c_sh_wrt_1440\b
+# test_h13_w8d_ctl_con_1440: Hunt-13 Wave 8D (H13O-5, H13O-10, H13O-12, H13O-16, H13O-18)
+src/listview.cpp                     ^test_h13_w8d_ctl_con_1440\b
+src/treeview.cpp                     ^test_h13_w8d_ctl_con_1440\b
+src/comctl32.cpp                     ^test_h13_w8d_ctl_con_1440\b
+src/comdlg.cpp                       ^test_h13_w8d_ctl_con_1440\b
+src/console_output.cpp               ^test_h13_w8d_ctl_con_1440\b
+src/console_tty.cpp                  ^test_h13_w8d_ctl_con_1440\b
+tests/test_h13_w8d_ctl_con_1440.c    ^test_h13_w8d_ctl_con_1440\b

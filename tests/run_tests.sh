@@ -6739,6 +6739,47 @@ run "test_h13_w7d_rpc_1440 (Hunt-13 Wave 7D: H13S-9 orpc off-lock *out & ndr_pro
 run "test_h13_w8a_com_mar_1440 (Hunt-13 Wave 8A: H13O-3 marshal AppCall/probes/unwind/NX, H13O-7 com_runtime probes/unwind/MULTI_QI TOCTOU, H13O-11 InternalCAggIdRelease/SetHandler, H13O-14 GetFuncDescs/ReleaseFuncDescs/Ro* unwind)" "TEST_H13_W8A_COM_MAR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w8a_com_mar_1440.exe
 run "test_h13_w8b_ole_aut_1440 (Hunt-13 Wave 8B: H13O-1 SNB TOCTOU/probes, H13O-8 PropSetStg probes+CallOut+unwind, H13O-13/15 OLE/OLEAut unwinds, H13O-16 NX callbacks, H13O-18 CreateTypeInfo probes)" "TEST_H13_W8B_OLE_AUT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w8b_ole_aut_1440.exe
 run "test_h13_w8c_sh_wrt_1440 (Hunt-13 Wave 8C: H13O-2 shell32_folder PIDL TOCTOU+BindToObject, H13O-6 winrt_net bounds+unwind, H13O-9 shell32_fs COM probes+unwind, H13O-15/16 menu+winrt unwind+NX, H13O-17/18 alignas8+nothrow)" "TEST_H13_W8C_SH_WRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w8c_sh_wrt_1440.exe
+run "test_h13_w8d_ctl_con_1440 (Hunt-13 Wave 8D: H13O-5 sparse LVS_OWNERDATA 100M, H13O-10 console rect_io off-lock, H13O-16 NX callback probes + DoReaderMode sibling, H13O-18 comdlg/treeview nothrow)" "TEST_H13_W8D_CTL_CON_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h13_w8d_ctl_con_1440.exe
+run "test_h13_w8d_ctl_con_1440 tty (H13O-12: console_tty EINTR-safe tcgetattr/tcsetattr/poll restores PTY termios under signals)" "TEST_H13_W8D_TTY OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I -c '
+import fcntl, os, pty, select, struct, subprocess, termios, time
+m, s = pty.openpty()
+fcntl.ioctl(m, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 80, 0, 0))
+before = termios.tcgetattr(s)
+def preexec():
+    os.setsid()
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(["../titania", "test_h13_w8d_ctl_con_1440.exe", "tty"], stdin=s, stdout=s, stderr=s, preexec_fn=preexec, close_fds=True)
+buf = bytearray()
+answered = 0
+cols = 80
+dead = time.monotonic() + 4.0
+while time.monotonic() < dead:
+    r, _, _ = select.select([m], [], [], 0.01)
+    if r:
+        try: d = os.read(m, 4096)
+        except OSError: break
+        if not d: break
+        buf.extend(d)
+        while buf.count(b"\x1b[6n") > answered:
+            answered += 1
+            os.write(m, b"\x1b[1;1R")
+    if p.poll() is not None:
+        while select.select([m], [], [], 0.02)[0]:
+            try: d = os.read(m, 4096)
+            except OSError: break
+            if not d: break
+            buf.extend(d)
+        break
+    cols = 81 if cols == 80 else 80
+    fcntl.ioctl(m, termios.TIOCSWINSZ, struct.pack("HHHH", 25, cols, 0, 0))
+p.wait(timeout=3)
+after = termios.tcgetattr(s)
+os.close(m); os.close(s)
+assert p.returncode == 0 and b"TEST_H13_W8D_TTY_CHILD OK" in buf, (p.returncode, buf)
+assert (after[0] & termios.ICRNL) == (before[0] & termios.ICRNL), (before[0], after[0])
+assert (after[3] & (termios.ICANON | termios.ECHO | termios.ISIG)) == (before[3] & (termios.ICANON | termios.ECHO | termios.ISIG)), (before[3], after[3])
+print("TEST_H13_W8D_TTY OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

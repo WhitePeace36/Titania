@@ -11,6 +11,7 @@
 #include "com.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "util/host_name.h"
 #include "util/win_path.h"
 #include "util/locked_copy.h"
@@ -1645,7 +1646,7 @@ TT_IMAGE_PROCS("shell32", wndproc_browse_shell32, (void *)browse_dlg_wndproc)
 
 void *browse_headless(BROWSEINFO_ *bi, const void *root_pidl, const wstr &root, bool wide)
 {
-    if (!bi || !bi->lpfn || !tt_mem_readable(bi->lpfn, 1)) return nullptr;
+    if (!bi || !bi->lpfn || !tt_code_callable(bi->lpfn)) return nullptr;
     static bool sh32_loaded;
     if (!__atomic_load_n(&sh32_loaded, __ATOMIC_ACQUIRE) && tt_load_library("shell32.dll", nullptr))
         __atomic_store_n(&sh32_loaded, true, __ATOMIC_RELEASE);
@@ -3001,8 +3002,8 @@ public:
     }
 };
 
-HRESULT create_open(const GUID &iid, void **out) { OpenDialog *d = new OpenDialog; HRESULT hr = d->QueryInterface(iid, out); d->Release(); return hr; }
-HRESULT create_save(const GUID &iid, void **out) { SaveDialog *d = new SaveDialog; HRESULT hr = d->QueryInterface(iid, out); d->Release(); return hr; }
+HRESULT create_open(const GUID &iid, void **out) { OpenDialog *d = new (std::nothrow) OpenDialog; if (!d) return E_OUTOFMEMORY; HRESULT hr = d->QueryInterface(iid, out); d->Release(); return hr; }
+HRESULT create_save(const GUID &iid, void **out) { SaveDialog *d = new (std::nothrow) SaveDialog; if (!d) return E_OUTOFMEMORY; HRESULT hr = d->QueryInterface(iid, out); d->Release(); return hr; }
 }   /* namespace */
 
 TT_COM_CLASS(FileOpenDialog, CLSID_FileOpenDialog, create_open)

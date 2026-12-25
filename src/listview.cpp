@@ -25,6 +25,7 @@
 #include "nls.h"
 #include "controls_ref.h"
 #include "merge_sort.h"
+#include "util/code_ptr.h"
 #include "util/sent_text.h"
 #include <algorithm>
 #include <string>
@@ -530,7 +531,8 @@ struct listview : tt::ctl_base {
     HANDLE hot_cursor = nullptr, bk_hbm = nullptr;
     std::vector<lv_item> items;
     int od_count = 0;                  /* LVS_OWNERDATA: the item count */
-    std::vector<UINT> od_state;        /* LVS_OWNERDATA: states (selection, focus, check) */
+    UINT od_default = 0;               /* LVS_OWNERDATA: implicit state for items absent from od_state */
+    std::unordered_map<int, UINT> od_state;   /* LVS_OWNERDATA: non-default item states (selection, focus, check) */
     std::vector<lv_col> cols;
     HANDLE font = nullptr, il[3] = {};
     COLORREF bk = CLR_DEFAULT_, fg = CLR_DEFAULT_, textbk = CLR_DEFAULT_;
@@ -562,13 +564,33 @@ int view(listview *v) { return v->view_mode >= 0 ? v->view_mode : (int)(lv_style
 bool owner_data(listview *v) { return lv_style(v) & LVS_OWNERDATA; }
 int count(listview *v) { return owner_data(v) ? v->od_count : (int)v->items.size(); }
 bool valid(listview *v, int i) { return i >= 0 && i < count(v); }
-UINT &state_ref(listview *v, int i) { return owner_data(v) ? v->od_state[(size_t)i] : v->items[(size_t)i].state; }
+UINT od_state_get(listview *v, int i) { auto it = v->od_state.find(i); return it != v->od_state.end() ? it->second : v->od_default; }
+void od_state_set(listview *v, int i, UINT st)
+{
+    if (st == v->od_default) v->od_state.erase(i);
+    else v->od_state[i] = st;
+}
+void state_set(listview *v, int i, UINT st)
+{
+    if (owner_data(v)) od_state_set(v, i, st);
+    else v->items[(size_t)i].state = st;
+}
+void od_apply_all(listview *v, UINT mask, UINT st)
+{
+    UINT val = st & mask;
+    v->od_default = (v->od_default & ~mask) | val;
+    for (auto it = v->od_state.begin(); it != v->od_state.end(); ) {
+        UINT ns = (it->second & ~mask) | val;
+        if (ns == v->od_default) it = v->od_state.erase(it);
+        else { it->second = ns; ++it; }
+    }
+}
 /* the state of item i; false: there is no such item. One look at the window style for both */
 bool state_at(listview *v, int i, UINT *st)
 {
     bool od = owner_data(v);
     if (i < 0 || i >= (od ? v->od_count : (int)v->items.size())) return false;
-    *st = od ? v->od_state[(size_t)i] : v->items[(size_t)i].state;
+    *st = od ? od_state_get(v, i) : v->items[(size_t)i].state;
     return true;
 }
 UINT state_of(listview *v, int i) { UINT s; return state_at(v, i, &s) ? s : 0; }
@@ -1182,26 +1204,39 @@ void ensure_visible(listview *v, int i, bool partial)
 bool set_state(listview *v, int i, UINT st, UINT mask, POINT pt = { 0, 0 })
 {
     if (!valid(v, i)) return false;
-    UINT old = state_ref(v, i), nw = (old & ~mask) | (st & mask);
+    UINT old = state_of(v, i), nw = (old & ~mask) | (st & mask);
     NMLISTVIEW_ nm = {};
     nm.iItem = i; nm.uNewState = nw; nm.uOldState = old; nm.uChanged = LVIF_STATE; nm.ptAction = pt;
     nm.lParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
     if (!owner_data(v) && lv_notify(v, &nm.hdr, LVN_ITEMCHANGING)) return false;
     if (v->dead || !valid(v, i)) return false;
     if (nw == old) return false;
-    state_ref(v, i) = nw;
+    state_set(v, i, nw);
     if ((nw & LVIS_FOCUSED) && !(old & LVIS_FOCUSED)) {
         if (v->focus < 0 && v->mark < 0) v->mark = i;   /* the first focus starts the selection mark (Windows) */
         int of = v->focus; v->focus = i;
         if (of != i && valid(v, of)) { set_state(v, of, 0, LVIS_FOCUSED); if (v->dead) return true; }
     } else if (!(nw & LVIS_FOCUSED) && (old & LVIS_FOCUSED) && v->focus == i) v->focus = -1;
     if ((nw & LVIS_SELECTED) && !(old & LVIS_SELECTED) && (lv_style(v) & LVS_SINGLESEL)) {
-        for (int k = 0; k < count(v); k++) {
-            if (k != i && (state_ref(v, k) & LVIS_SELECTED)) { set_state(v, k, 0, LVIS_SELECTED); if (v->dead) return true; }
+        if (owner_data(v)) {
+            if (v->od_default & LVIS_SELECTED) {
+                od_apply_all(v, LVIS_SELECTED, 0);
+                od_state_set(v, i, nw);
+            } else {
+                std::vector<int> sel;
+                for (const auto &kv : v->od_state)
+                    if (kv.first != i && kv.first >= 0 && kv.first < v->od_count && (kv.second & LVIS_SELECTED)) sel.push_back(kv.first);
+                std::sort(sel.begin(), sel.end());
+                for (int k : sel) { set_state(v, k, 0, LVIS_SELECTED); if (v->dead) return true; }
+            }
+        } else {
+            for (int k = 0; k < count(v); k++) {
+                if (k != i && (state_of(v, k) & LVIS_SELECTED)) { set_state(v, k, 0, LVIS_SELECTED); if (v->dead) return true; }
+            }
         }
     }
     if (!valid(v, i)) return true;
-    nm.uNewState = state_ref(v, i);
+    nm.uNewState = state_of(v, i);
     lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
     if (!v->dead && owner_data(v) && valid(v, i) && ((nw ^ old) & (LVIS_SELECTED | LVIS_FOCUSED)))
         dispinfo(v, i, 0, LVIF_TEXT, nullptr, nullptr, nullptr, nullptr);
@@ -1212,12 +1247,27 @@ void od_deselect_all(listview *v)
 {
     bool any = false;
     int n = count(v), lo = n, hi = -1;
-    for (int k = 0; k < n; k++) {
-        if (state_ref(v, k) & LVIS_SELECTED) {
-            state_ref(v, k) &= ~LVIS_SELECTED;
-            if (k < lo) lo = k;
-            if (k > hi) hi = k;
-            any = true;
+    if (n <= 0) return;
+    if (v->od_default & LVIS_SELECTED) {
+        int a = 0, b = n - 1;
+        while (a < n && !(od_state_get(v, a) & LVIS_SELECTED)) a++;
+        while (b >= a && !(od_state_get(v, b) & LVIS_SELECTED)) b--;
+        if (a <= b) {
+            lo = a; hi = b; any = true;
+            od_apply_all(v, LVIS_SELECTED, 0);
+        }
+    } else {
+        for (auto it = v->od_state.begin(); it != v->od_state.end(); ) {
+            int k = it->first;
+            if (k >= 0 && k < n && (it->second & LVIS_SELECTED)) {
+                UINT ns = it->second & ~(UINT)LVIS_SELECTED;
+                if (k < lo) lo = k;
+                if (k > hi) hi = k;
+                any = true;
+                if (ns == v->od_default) { it = v->od_state.erase(it); continue; }
+                it->second = ns;
+            }
+            ++it;
         }
     }
     if (!any) return;
@@ -1238,7 +1288,7 @@ void select_only(listview *v, int i)
         return;
     }
     for (int k = 0; k < count(v); k++) {
-        if (k != i && (state_ref(v, k) & LVIS_SELECTED)) { set_state(v, k, 0, LVIS_SELECTED); if (v->dead) return; }
+        if (k != i && (state_of(v, k) & LVIS_SELECTED)) { set_state(v, k, 0, LVIS_SELECTED); if (v->dead) return; }
     }
     if (valid(v, i)) set_state(v, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
 }
@@ -1252,7 +1302,8 @@ void select_range(listview *v, int a, int b)
         a = std::max(0, a); b = std::min(n - 1, b);
         if (a > b) return;
         if (a == b) { set_state(v, a, LVIS_SELECTED, LVIS_SELECTED); return; }
-        for (int k = a; k <= b; k++) state_ref(v, k) |= LVIS_SELECTED;
+        if (a == 0 && b == n - 1) od_apply_all(v, LVIS_SELECTED, LVIS_SELECTED);
+        else for (int k = a; k <= b; k++) od_state_set(v, k, od_state_get(v, k) | LVIS_SELECTED);
         struct { NMHDR_ hdr; int iFrom, iTo; UINT uNewState, uOldState; } od = {};
         od.iFrom = a; od.iTo = b; od.uNewState = LVIS_SELECTED; od.uOldState = 0;
         lv_notify(v, &od.hdr, (UINT)-115 /* LVN_ODSTATECHANGED */);
@@ -1261,10 +1312,25 @@ void select_range(listview *v, int a, int b)
     }
     for (int k = 0; k < count(v); k++) {
         UINT want = k >= a && k <= b ? LVIS_SELECTED : 0;
-        if ((state_ref(v, k) & LVIS_SELECTED) != want) { set_state(v, k, want, LVIS_SELECTED); if (v->dead) return; }
+        if ((state_of(v, k) & LVIS_SELECTED) != want) { set_state(v, k, want, LVIS_SELECTED); if (v->dead) return; }
     }
 }
-int selected_count(listview *v) { int n = 0; for (int k = 0; k < count(v); k++) if (state_ref(v, k) & LVIS_SELECTED) n++; return n; }
+int selected_count(listview *v)
+{
+    if (owner_data(v)) {
+        if (v->od_default & LVIS_SELECTED) {
+            int n = v->od_count;
+            for (const auto &kv : v->od_state)
+                if (kv.first >= 0 && kv.first < v->od_count && !(kv.second & LVIS_SELECTED)) n--;
+            return n;
+        }
+        int n = 0;
+        for (const auto &kv : v->od_state)
+            if (kv.first >= 0 && kv.first < v->od_count && (kv.second & LVIS_SELECTED)) n++;
+        return n;
+    }
+    int n = 0; for (int k = 0; k < count(v); k++) if (v->items[(size_t)k].state & LVIS_SELECTED) n++; return n;
+}
 /* indices after an insertion at i (+1) or a deletion at i (-1) */
 void shift_index(int &x, int i, int d) { if (x < 0) return; if (d > 0 && x >= i) x++; else if (d < 0) { if (x == i) x = -1; else if (x > i) x--; } }
 
@@ -1285,9 +1351,18 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     if (owner_data(v)) {
         int n = v->od_count;
         int at = li->iItem < 0 ? n : (li->iItem > n ? n : li->iItem);
-        v->od_count++;
         UINT ist = (v->ex & LVS_EX_CHECKBOXES) ? 0x1000u : 0u;
-        v->od_state.insert(v->od_state.begin() + at, ist);
+        if (n == 0) {
+            v->od_state.clear();
+            v->od_default = ist;
+        } else if (!v->od_state.empty()) {
+            std::unordered_map<int, UINT> shifted;
+            shifted.reserve(v->od_state.size());
+            for (const auto &kv : v->od_state) shifted[kv.first >= at ? kv.first + 1 : kv.first] = kv.second;
+            v->od_state.swap(shifted);
+        }
+        v->od_count++;
+        od_state_set(v, at, ist);
         v->cached_list_cx = -1;
         shift_index(v->focus, at, 1); shift_index(v->mark, at, 1); shift_index(v->hot, at, 1);
         if ((li->mask & LVIF_STATE) && (li->state & li->stateMask)) {
@@ -1360,11 +1435,23 @@ bool delete_item(listview *v, int i)
     bool was_focused = (v->focus == i) || ((state_of(v, i) & LVIS_FOCUSED) != 0);
     set_state(v, i, 0, LVIS_SELECTED | LVIS_FOCUSED);
     if (v->dead || !valid(v, i)) return false;
-    state_ref(v, i) &= ~(UINT)LVIS_FOCUSED;
+    state_set(v, i, state_of(v, i) & ~(UINT)LVIS_FOCUSED);
     NMLISTVIEW_ nm = {}; nm.iItem = i; nm.lParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
     lv_notify(v, &nm.hdr, LVN_DELETEITEM);
     if (v->dead || !valid(v, i)) return false;
-    if (owner_data(v)) { v->od_state.erase(v->od_state.begin() + i); v->od_count--; }
+    if (owner_data(v)) {
+        if (!v->od_state.empty()) {
+            std::unordered_map<int, UINT> shifted;
+            shifted.reserve(v->od_state.size());
+            for (const auto &kv : v->od_state) {
+                if (kv.first == i) continue;
+                shifted[kv.first > i ? kv.first - 1 : kv.first] = kv.second;
+            }
+            v->od_state.swap(shifted);
+        }
+        v->od_count--;
+        if (v->od_count == 0) v->od_default = 0;
+    }
     else v->items.erase(v->items.begin() + i);
     v->cached_list_cx = -1; v->gl_dirty = true;
     shift_index(v->focus, i, -1); shift_index(v->mark, i, -1); shift_index(v->hot, i, -1);
@@ -1391,7 +1478,7 @@ bool delete_all(listview *v, bool in_ncdestroy = false)
             if (!in_ncdestroy && v->dead) return true;
         }
     }
-    v->items.clear(); v->od_state.clear(); v->od_count = 0;
+    v->items.clear(); v->od_state.clear(); v->od_count = 0; v->od_default = 0;
     v->cached_list_cx = -1; v->gl_dirty = true; v->any_placed = false;
     v->focus = v->mark = v->hot = -1; v->top = 0; v->xoff = v->yoff = 0;
     if (!in_ncdestroy && !v->dead) {
@@ -1441,7 +1528,7 @@ bool get_item(listview *v, LVITEMW_ *li, bool ansi)
     if (li->mask & LVIF_STATE) {
         UINT ask = v->cbmask & li->stateMask;
         UINT st = 0;
-        if (sub == 0) st = state_ref(v, i);
+        if (sub == 0) st = state_of(v, i);
         else if (!owner_data(v) && (size_t)sub <= v->items[(size_t)i].subs.size()) st = v->items[(size_t)i].subs[(size_t)(sub - 1)].state;
         if (ask) {
             UINT cs = 0;
@@ -1537,7 +1624,14 @@ int next_item(listview *v, int start, UINT flags)
         return !v->dead && valid(v, best) ? best : -1;
     }
     if (start >= n) return -1;
-    for (int i = start < 0 ? 0 : start + step; i >= 0 && i < n; i += step) if (ok(state_ref(v, i))) return i;
+    int first = start < 0 ? 0 : start + step;
+    if (owner_data(v) && !ok(v->od_default)) {
+        int best = -1;
+        for (const auto &kv : v->od_state)
+            if (kv.first >= first && kv.first < n && ok(kv.second) && (best < 0 || kv.first < best)) best = kv.first;
+        return best;
+    }
+    for (int i = first; i >= 0 && i < n; i += step) if (ok(state_of(v, i))) return i;
     return -1;
 }
 int find_item(listview *v, int start, const LVFINDINFOW_ *arg, bool ansi)
@@ -1752,7 +1846,7 @@ void draw_check(HDC dc, RECT r, bool on)
 void paint_item(listview *v, HDC dc, int i, bool cd_items)
 {
     gdi g(dc);
-    UINT st = state_ref(v, i);
+    UINT st = state_of(v, i);
     bool sel = (st & LVIS_SELECTED) && (v->focused || (lv_style(v) & LVS_SHOWSELALWAYS) || (st & LVIS_DROPHILITED));
     COLORREF fg = real(v->fg, COLOR_WINDOWTEXT), bk = v->textbk == CLR_DEFAULT_ ? CLR_NONE_ : v->textbk;
     NMLVCUSTOMDRAW_ cd = {};
@@ -1946,7 +2040,7 @@ void activate(listview *v, int i, int sub, POINT pt, UINT code)
 }
 void toggle_check(listview *v, int i)
 {
-    UINT s = state_ref(v, i), img = (s & LVIS_STATEIMAGEMASK) >> 12;
+    UINT s = state_of(v, i), img = (s & LVIS_STATEIMAGEMASK) >> 12;
     set_state(v, i, (img == 2 ? 1u : 2u) << 12, LVIS_STATEIMAGEMASK);
 }
 void click(listview *v, POINT pt, bool right)
@@ -1954,10 +2048,16 @@ void click(listview *v, POINT pt, bool right)
     UINT f; int sub;
     int i = hittest(v, pt, &f, &sub);
     bool multi = !(lv_style(v) & LVS_SINGLESEL), ctrl = key_down(0x11), shift = key_down(0x10);
-    if (i < 0) { if (!ctrl || !multi) for (int k = 0; k < count(v); k++) if (state_ref(v, k) & LVIS_SELECTED) { set_state(v, k, 0, LVIS_SELECTED); if (v->dead) return; } return; }
+    if (i < 0) {
+        if (!ctrl || !multi) {
+            if (owner_data(v)) od_deselect_all(v);
+            else for (int k = 0; k < count(v); k++) if (state_of(v, k) & LVIS_SELECTED) { set_state(v, k, 0, LVIS_SELECTED); if (v->dead) return; }
+        }
+        return;
+    }
     if (!right && (f & LVHT_ONITEMSTATEICON) && (v->ex & LVS_EX_CHECKBOXES)) { toggle_check(v, i); return; }
-    if (right) { if (!(state_ref(v, i) & LVIS_SELECTED)) select_only(v, i); else set_state(v, i, LVIS_FOCUSED, LVIS_FOCUSED); v->mark = i; return; }
-    if (multi && ctrl) { set_state(v, i, (state_ref(v, i) & LVIS_SELECTED) ? LVIS_FOCUSED : LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED); v->mark = i; }
+    if (right) { if (!(state_of(v, i) & LVIS_SELECTED)) select_only(v, i); else set_state(v, i, LVIS_FOCUSED, LVIS_FOCUSED); v->mark = i; return; }
+    if (multi && ctrl) { set_state(v, i, (state_of(v, i) & LVIS_SELECTED) ? LVIS_FOCUSED : LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED); v->mark = i; }
     else if (multi && shift && valid(v, v->mark)) { select_range(v, v->mark, i); set_state(v, i, LVIS_FOCUSED, LVIS_FOCUSED); }
     else { select_only(v, i); v->mark = i; }
 }
@@ -2124,12 +2224,39 @@ void key(listview *v, WPARAM vk)
     case 0x22: nw = cur < 0 ? 0 : cur + pp - (vw == LV_REPORT ? 1 : 0); break;   /* VK_NEXT */
     case 0x20:                                                         /* VK_SPACE */
         if (!valid(v, cur)) return;
-        if (v->ex & LVS_EX_CHECKBOXES) { bool on = ((state_ref(v, cur) & LVIS_STATEIMAGEMASK) >> 12) != 2; for (int k = 0; !v->dead && k < count(v); k++) if (k == cur || (state_ref(v, k) & LVIS_SELECTED)) set_state(v, k, (on ? 2u : 1u) << 12, LVIS_STATEIMAGEMASK); }
-        else if (ctrl && multi) set_state(v, cur, state_ref(v, cur) ^ LVIS_SELECTED, LVIS_SELECTED);
+        if (v->ex & LVS_EX_CHECKBOXES) {
+            UINT nimg = (((state_of(v, cur) & LVIS_STATEIMAGEMASK) >> 12) != 2 ? 2u : 1u) << 12;
+            if (owner_data(v)) {
+                if (v->od_default & LVIS_SELECTED) {
+                    od_apply_all(v, LVIS_STATEIMAGEMASK, nimg);
+                    redraw(v);
+                } else {
+                    std::vector<int> targets = { cur };
+                    for (const auto &kv : v->od_state)
+                        if (kv.first != cur && kv.first >= 0 && kv.first < v->od_count && (kv.second & LVIS_SELECTED)) targets.push_back(kv.first);
+                    std::sort(targets.begin(), targets.end());
+                    for (int k : targets) { set_state(v, k, nimg, LVIS_STATEIMAGEMASK); if (v->dead) return; }
+                }
+            } else {
+                for (int k = 0; !v->dead && k < count(v); k++) if (k == cur || (state_of(v, k) & LVIS_SELECTED)) set_state(v, k, nimg, LVIS_STATEIMAGEMASK);
+            }
+        }
+        else if (ctrl && multi) set_state(v, cur, state_of(v, cur) ^ LVIS_SELECTED, LVIS_SELECTED);
         else set_state(v, cur, LVIS_SELECTED, LVIS_SELECTED);
         return;
     case 0x0D: { NMHDR_ nm = {}; lv_notify(v, &nm, NM_RETURN); if (!v->dead && valid(v, cur)) activate(v, cur, 0, { 0, 0 }, LVN_ITEMACTIVATE); return; }   /* VK_RETURN */
-    case 'A': if (ctrl && multi) { for (int k = 0; k < count(v); k++) if (!(state_ref(v, k) & LVIS_SELECTED)) { set_state(v, k, LVIS_SELECTED, LVIS_SELECTED); if (v->dead) return; } } return;
+    case 'A': if (ctrl && multi) {
+        if (owner_data(v)) {
+            if (count(v) > 0) {
+                od_apply_all(v, LVIS_SELECTED, LVIS_SELECTED);
+                NMLISTVIEW_ nm = {}; nm.iItem = -1; nm.uNewState = LVIS_SELECTED; nm.uOldState = 0; nm.uChanged = LVIF_STATE;
+                lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
+                if (!v->dead) redraw(v);
+            }
+        } else {
+            for (int k = 0; k < count(v); k++) if (!(state_of(v, k) & LVIS_SELECTED)) { set_state(v, k, LVIS_SELECTED, LVIS_SELECTED); if (v->dead) return; }
+        }
+    } return;
     default: return;
     }
     if (nw < 0) nw = 0;
@@ -2173,7 +2300,7 @@ int set_view(listview *v, int nv)
 typedef int (WINAPI *compare_t)(LPARAM, LPARAM, LPARAM);
 bool sort_items(listview *v, compare_t cmp, LPARAM data, bool by_index)
 {
-    if (!cmp || !tt_mem_readable((const void *)cmp, 1) || owner_data(v)) return false;
+    if (!cmp || !tt_code_callable((const void *)cmp) || owner_data(v)) return false;
     std::vector<int> idx(v->items.size());
     for (size_t k = 0; k < idx.size(); k++) idx[k] = (int)k;
     /* the items stay where they are while the callback runs: LVM_SORTITEMSEX passes their indices */
@@ -2234,7 +2361,7 @@ int insert_group(listview *v, int at, const void *p, group_compare_t cmp = nullp
     lv_group gr; gr.id = g.iGroupId;
     apply_group(gr, g, n == sizeof g);
     if (cmp) {   /* before the first group that sorts after it; the callbacks may change the groups */
-        if (!tt_mem_readable((const void *)cmp, 1)) return -1;
+        if (!tt_code_callable((const void *)cmp)) return -1;
         int before = 0; bool found = false;
         for (size_t k = 0; k < v->groups.size() && !found; k++) {
             int other = v->groups[k].id;
@@ -2316,7 +2443,7 @@ int remove_group(listview *v, int id)
 }
 bool sort_groups(listview *v, group_compare_t cmp, void *data)
 {
-    if (!cmp || !tt_mem_readable((const void *)cmp, 1) || !v->group_list) return false;   /* Win11: no group list yet, or freed by LVM_REMOVEALLGROUPS */
+    if (!cmp || !tt_code_callable((const void *)cmp) || !v->group_list) return false;   /* Win11: no group list yet, or freed by LVM_REMOVEALLGROUPS */
     std::vector<int> ids;
     for (const lv_group &g : v->groups) ids.push_back(g.id);
     bool ok = tt::merge_sort(ids.data(), ids.size(), [&](int a, int b) {
@@ -2419,7 +2546,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0002: {   /* WM_DESTROY */
         if (!owner_data(v)) delete_all(v, true);
-        else { v->items.clear(); v->od_state.clear(); v->od_count = 0; }
+        else { v->items.clear(); v->od_state.clear(); v->od_count = 0; v->od_default = 0; }
         return defproc(h, m, wp, lp);
     }
     case 0x0018: {   /* WM_SHOWWINDOW */
@@ -2867,7 +2994,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                     if (st & LVIS_SELECTED) {
                         int n = count(v);
                         if (n > 0) {
-                            for (int k = 0; k < n; k++) state_ref(v, k) |= LVIS_SELECTED;
+                            od_apply_all(v, LVIS_SELECTED, LVIS_SELECTED);
                             NMLISTVIEW_ nm = {};
                             nm.iItem = -1; nm.uNewState = LVIS_SELECTED; nm.uOldState = 0; nm.uChanged = LVIF_STATE;
                             lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
@@ -2894,7 +3021,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                     int n = count(v);
                     if (n > 0) {
                         UINT other_st = st & other_mask;
-                        for (int k = 0; k < n; k++) state_ref(v, k) = (state_ref(v, k) & ~other_mask) | other_st;
+                        od_apply_all(v, other_mask, other_st);
                         NMLISTVIEW_ nm = {};
                         nm.iItem = -1; nm.uNewState = other_st; nm.uOldState = other_st ? 0 : other_mask; nm.uChanged = LVIF_STATE;
                         lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
@@ -2905,7 +3032,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                 return TRUE;
             }
             for (int k = 0; k < count(v); k++) {
-                if (li->state == 0 && (state_ref(v, k) & li->stateMask) == 0) continue;
+                if (li->state == 0 && (state_of(v, k) & li->stateMask) == 0) continue;
                 set_state(v, k, li->state, li->stateMask);
                 if (v->dead) return TRUE;
             }
@@ -2941,8 +3068,33 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x102F: {                                                                             /* LVM_SETITEMCOUNT */
         if (!owner_data(v)) { v->items.reserve(std::min<size_t>(wp, 0x10000)); return TRUE; }   /* a hint: never std::terminate on a huge count */
         int n = (int)wp, prev = v->od_count;
-        if (n < 0 || n > 100000000) return FALSE;   /* od_state holds a UINT per item; shortcut: 400 MB may still abort on i386, store states sparsely to upgrade */
-        v->od_count = n; v->cached_list_cx = -1; v->od_state.resize((size_t)n, (v->ex & LVS_EX_CHECKBOXES) ? 0x1000u : 0u);
+        if (n < 0 || n > 100000000) return FALSE;
+        UINT def = (v->ex & LVS_EX_CHECKBOXES) ? 0x1000u : 0u;
+        if (n == 0) {
+            v->od_state.clear();
+            v->od_default = def;
+        } else if (n < prev) {
+            for (auto it = v->od_state.begin(); it != v->od_state.end(); )
+                it = (it->first >= n) ? v->od_state.erase(it) : std::next(it);
+        } else if (n > prev) {
+            if (prev == 0) {
+                v->od_state.clear();
+                v->od_default = def;
+            } else if (v->od_default != def) {
+                if (prev <= n - prev && prev <= 65536) {
+                    UINT old_def = v->od_default;
+                    v->od_default = def;
+                    for (int k = 0; k < prev; k++) {
+                        auto it = v->od_state.find(k);
+                        if (it == v->od_state.end()) v->od_state[k] = old_def;
+                        else if (it->second == def) v->od_state.erase(it);
+                    }
+                } else if (n - prev <= 65536) {
+                    for (int k = prev; k < n; k++) v->od_state[k] = def;
+                }
+            }
+        }
+        v->od_count = n; v->cached_list_cx = -1;
         if (v->focus >= n) v->focus = -1;
         if (v->mark >= n) v->mark = -1;
         if (n > prev) hd_winevent(h, 0x8000 /* EVENT_OBJECT_CREATE */, n);
@@ -3009,8 +3161,10 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (v->dead) return old;
         }
         if ((v->ex ^ old) & LVS_EX_CHECKBOXES) v->cached_list_cx = -1;
-        if ((v->ex & LVS_EX_CHECKBOXES) && !(old & LVS_EX_CHECKBOXES))   /* enabling resets every item to unchecked (0x1000) */
-            for (int k = 0; k < count(v); k++) { UINT &s = state_ref(v, k); s = (s & ~(UINT)LVIS_STATEIMAGEMASK) | 0x1000; }
+        if ((v->ex & LVS_EX_CHECKBOXES) && !(old & LVS_EX_CHECKBOXES)) {   /* enabling resets every item to unchecked (0x1000) */
+            if (owner_data(v)) od_apply_all(v, LVIS_STATEIMAGEMASK, 0x1000u);
+            else for (lv_item &it : v->items) it.state = (it.state & ~(UINT)LVIS_STATEIMAGEMASK) | 0x1000u;
+        }
         update_scroll(v); redraw(v);
         return old;
     }
