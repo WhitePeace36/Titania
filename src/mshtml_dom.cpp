@@ -5998,15 +5998,24 @@ public:
             LONG len = 0; get_length(&len);
             res->vt = VT_I4; res->lVal = len; return S_OK;
         }
-        if (id == 0 && (flags & 2) && (!dp || dp->cArgs == 0) && res) {
+        DISPPARAMS ldp{};
+        bool has_dp = false;
+        if (dp) {
+            if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
+            memcpy(&ldp, dp, sizeof(ldp));
+            has_dp = true;
+        }
+        if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
             if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
             return hr;
         }
-        if (id == 0 && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
-            dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
+        if (id == 0 && has_dp && ldp.cArgs >= 1) {
+            if (!ldp.rgvarg || !tt_mem_readable(ldp.rgvarg, sizeof(VARIANT))) return E_POINTER;
+            VARIANT arg0{};
+            memcpy(&arg0, &ldp.rgvarg[0], sizeof(VARIANT));
             LONG idx = -1;
-            if (!variant_to_long(dp->rgvarg[0], idx)) return kDispEType;
+            if (!variant_to_long(arg0, idx)) return kDispEType;
             IDispatch *it = nullptr;
             HRESULT hr = item(idx, &it);
             if (hr >= 0 && res) { if (it) { res->vt = VT_DISPATCH; res->pdispVal = it; } else res->vt = VT_NULL; }
@@ -6331,16 +6340,27 @@ public:
             LONG len = 0; get_length(&len);
             res->vt = VT_I4; res->lVal = len; return S_OK;
         }
-        if (id == 0 && (flags & 2) && (!dp || dp->cArgs == 0) && res) {
+        DISPPARAMS ldp{};
+        bool has_dp = false;
+        if (dp) {
+            if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
+            memcpy(&ldp, dp, sizeof(ldp));
+            has_dp = true;
+        }
+        if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
             if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
             return hr;
         }
-        if (id == 0 && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
-            dp->rgvarg && tt_mem_readable(dp->rgvarg, (size_t)dp->cArgs * sizeof(VARIANT))) {
-            VARIANT vname = dp->rgvarg[dp->cArgs - 1];
-            VARIANT vidx; tt_VariantInit(&vidx);
-            if (dp->cArgs >= 2) vidx = dp->rgvarg[dp->cArgs - 2];
+        if (id == 0 && has_dp && ldp.cArgs >= 1) {
+            size_t arg_bytes = 0;
+            if (!ldp.rgvarg || !tt::checked_mul((size_t)ldp.cArgs, sizeof(VARIANT), &arg_bytes))
+                return E_INVALIDARG;
+            if (!tt_mem_readable(ldp.rgvarg, arg_bytes)) return E_POINTER;
+            VARIANT vname{}, vidx{};
+            memcpy(&vname, &ldp.rgvarg[ldp.cArgs - 1], sizeof(VARIANT));
+            tt_VariantInit(&vidx);
+            if (ldp.cArgs >= 2) memcpy(&vidx, &ldp.rgvarg[ldp.cArgs - 2], sizeof(VARIANT));
             IDispatch *it = nullptr;
             HRESULT hr = item(vname, vidx, &it);
             if (hr >= 0 && res) { if (it) { res->vt = VT_DISPATCH; res->pdispVal = it; } else res->vt = VT_NULL; }
@@ -6747,14 +6767,22 @@ public:
             LONG len = 0; get_length(&len);
             res->vt = VT_I4; res->lVal = len; return S_OK;
         }
-        if (id == 0 && (flags & 2) && (!dp || dp->cArgs == 0) && res) {
+        DISPPARAMS ldp{};
+        bool has_dp = false;
+        if (dp) {
+            if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
+            memcpy(&ldp, dp, sizeof(ldp));
+            has_dp = true;
+        }
+        if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
             if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
             return hr;
         }
-        if (id == 0 && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
-            dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
-            VARIANT arg = dp->rgvarg[0];
+        if (id == 0 && has_dp && ldp.cArgs >= 1) {
+            if (!ldp.rgvarg || !tt_mem_readable(ldp.rgvarg, sizeof(VARIANT))) return E_POINTER;
+            VARIANT arg{};
+            memcpy(&arg, &ldp.rgvarg[0], sizeof(VARIANT));
             IDispatch *d = nullptr;
             HRESULT hr = item(&arg, &d);
             if (hr >= 0 && res) { if (d) { res->vt = VT_DISPATCH; res->pdispVal = d; } else res->vt = VT_NULL; }
@@ -10248,6 +10276,7 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
         std::u16string tname = to_upper_u16(html.substr(st, j - st));
 
         std::vector<std::pair<std::u16string, std::u16string>> attrs;
+        std::unordered_set<std::u16string> seen_attrs;
         auto set_attrs = [&](DomNode *to) {
             for (const auto &kv : attrs) if (to->attrs_.size() < tree->max_attrs_) to->set_attr_locked(kv.first, kv.second);
         };
@@ -10264,7 +10293,14 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
             }
             size_t ast = j;
             while (j < n && !is_html_space(html[j]) && html[j] != u'=' && html[j] != u'>' && html[j] != u'/') j++;
-            std::u16string aname = to_lower_u16(html.substr(ast, j - ast));
+            size_t alen = j - ast;
+            /* Cap parsed attrs at max_attrs_ and keep the first occurrence of duplicate names (HTML5). */
+            bool keep = alen > 0 && attrs.size() < tree->max_attrs_;
+            std::u16string aname;
+            if (keep) {
+                aname = to_lower_u16(html.substr(ast, alen));
+                if (!seen_attrs.insert(aname).second) keep = false;
+            }
             std::u16string aval;
             while (j < n && is_html_space(html[j])) j++;
             if (j < n && html[j] == u'=') {
@@ -10274,15 +10310,15 @@ static void parse_html_into_parent_locked(const std::shared_ptr<DomTree> &tree, 
                     char16_t q = html[j++];
                     size_t vst = j;
                     while (j < n && html[j] != q) j++;
-                    aval = decode_html_entities(html.substr(vst, j - vst));
+                    if (keep) aval = decode_html_entities(html.substr(vst, j - vst));
                     if (j < n && html[j] == q) j++;
                 } else {
                     size_t vst = j;
                     while (j < n && !is_html_space(html[j]) && html[j] != u'>') j++;
-                    aval = decode_html_entities(html.substr(vst, j - vst));
+                    if (keep) aval = decode_html_entities(html.substr(vst, j - vst));
                 }
             }
-            if (!aname.empty() && tree->max_attrs_) attrs.emplace_back(std::move(aname), std::move(aval));
+            if (keep) attrs.emplace_back(std::move(aname), std::move(aval));
         }
         i = j;
 
@@ -11099,7 +11135,14 @@ public:
     {
         if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
         if (id == 1500 && (flags & 2) && res) { res->vt = VT_I4; res->lVal = (LONG)items_.size(); return S_OK; }
-        if (id == 0 && (flags & 2) && (!dp || dp->cArgs == 0) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        DISPPARAMS ldp{};
+        bool has_dp = false;
+        if (dp) {
+            if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
+            memcpy(&ldp, dp, sizeof(ldp));
+            has_dp = true;
+        }
+        if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
         return kDispEMember;
     }
     HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = (LONG)items_.size(); return S_OK; }

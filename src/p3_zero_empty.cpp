@@ -22,6 +22,7 @@
 #include "util/com_alloc.h"
 #include "util/file_url.h"
 #include "util/file_save.h"
+#include "util/pe_view.h"
 #include <openssl/evp.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -1453,31 +1454,27 @@ static bool delta_compute_hash(DWORD alg_id, const uint8_t *data, size_t len, DE
 
 static DELTA_FILE_TYPE_ detect_pe_filetype(const uint8_t *buf, size_t len, DELTA_FILE_TYPE_ allowed)
 {
-    if ((allowed & ~DELTA_FILE_TYPE_RAW_) && len >= 0x40 && buf[0] == 'M' && buf[1] == 'Z') {
-        uint32_t pe_off = 0;
-        memcpy(&pe_off, buf + 0x3C, 4);
-        if (pe_off <= len - 24 && memcmp(buf + pe_off, "PE\0\0", 4) == 0) {
-            uint16_t mach = 0;
-            memcpy(&mach, buf + pe_off + 4, 2);
-            if (mach == 0x014Cu && (allowed & DELTA_FILE_TYPE_I386_)) return DELTA_FILE_TYPE_I386_;
-            if (mach == 0x8664u && (allowed & DELTA_FILE_TYPE_AMD64_)) return DELTA_FILE_TYPE_AMD64_;
-        }
+    uint16_t mach = 0;
+    if ((allowed & ~DELTA_FILE_TYPE_RAW_) && tt_pe_parse_coff(buf, len, nullptr, &mach)) {
+        if (mach == 0x014Cu && (allowed & DELTA_FILE_TYPE_I386_)) return DELTA_FILE_TYPE_I386_;
+        if (mach == 0x8664u && (allowed & DELTA_FILE_TYPE_AMD64_)) return DELTA_FILE_TYPE_AMD64_;
     }
     return DELTA_FILE_TYPE_RAW_;
 }
 
 static void normalize_pe_inplace(uint8_t *buf, size_t len, DELTA_FILE_TYPE_ ftype)
 {
-    if (ftype == DELTA_FILE_TYPE_RAW_ || len < 0x40 || buf[0] != 'M' || buf[1] != 'Z') return;
+    if (ftype == DELTA_FILE_TYPE_RAW_) return;
     uint32_t pe_off = 0;
-    memcpy(&pe_off, buf + 0x3C, 4);
-    if (pe_off > len - 0x60 || memcmp(buf + pe_off, "PE\0\0", 4) != 0) return;
+    uint16_t opt_sz = 0;
+    if (!tt_pe_parse_coff(buf, len, &pe_off, nullptr, nullptr, &opt_sz)) return;
     /* Zero COFF TimeDateStamp (+8) and OptionalHeader CheckSum (+24+64 = +88) */
     memset(buf + pe_off + 8, 0, 4);
-    uint16_t opt_sz = 0;
-    memcpy(&opt_sz, buf + pe_off + 20, 2);
-    if (opt_sz >= 68 && pe_off + 24 + 68 <= len)
-        memset(buf + pe_off + 24 + 64, 0, 4);
+    size_t cksum_end = 0;
+    if (opt_sz >= 68u &&
+        !__builtin_add_overflow(static_cast<size_t>(pe_off), static_cast<size_t>(24u + 68u), &cksum_end) &&
+        cksum_end <= len)
+        memset(buf + pe_off + 24u + 64u, 0, 4);
 }
 
 /* Compact PA30 container header (128 bytes) */

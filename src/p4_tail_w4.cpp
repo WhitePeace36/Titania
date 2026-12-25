@@ -329,9 +329,11 @@ struct WIA_PROPVARIANT_ {
         struct { ULONG cElems; FLOAT *pElems; } caflt;
         struct { ULONG cElems; BSTR *pElems; } cabstr;
         struct { ULONG cElems; GUID *pElems; } cauuid;
-        uint64_t raw[2];
+        uint64_t uhVal;
     };
 };
+static_assert(sizeof(WIA_PROPVARIANT_) == (TT_64 ? 24 : 16), "WIA_PROPVARIANT_ size");
+static_assert(offsetof(WIA_PROPVARIANT_, lVal) == 8, "WIA_PROPVARIANT_ payload offset");
 
 struct WIA_PROPERTY_CONTEXT_ {
     ULONG cProps;
@@ -3584,9 +3586,11 @@ struct MIME_PV_W4_ {
         LPSTR pszVal;
         LPWSTR pwszVal;
         DWORD ulVal;
-        uint64_t raw[2];
+        struct { ULONG cb; BYTE *p; } blob;
     };
 };
+static_assert(sizeof(MIME_PV_W4_) == (TT_64 ? 24 : 16), "MIME_PV_W4_ size");
+static_assert(offsetof(MIME_PV_W4_, pszVal) == 8, "MIME_PV_W4_ payload offset");
 
 struct IMimeInternational_w4 : tt::IUnknown {
     virtual HRESULT WINAPI SetDefaultCharset(HANDLE hCharset) = 0;

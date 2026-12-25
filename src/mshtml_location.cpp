@@ -1798,10 +1798,17 @@ public:
         if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
         if (id == 0 && (flags & (1 | 0x4000))) {
             VARIANT a[4]; for (int i = 0; i < 4; i++) tt_VariantInit(&a[i]);
-            if (dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs > 0 && dp->rgvarg) {
-                UINT n = dp->cArgs > 4 ? 4 : dp->cArgs;
-                if (tt_mem_readable(dp->rgvarg, (size_t)dp->cArgs * sizeof(VARIANT))) {
-                    for (UINT i = 0; i < n; i++) a[i] = dp->rgvarg[dp->cArgs - 1 - i];
+            if (dp) {
+                if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
+                DISPPARAMS ldp{};
+                memcpy(&ldp, dp, sizeof(ldp));
+                if (ldp.cArgs > 0) {
+                    size_t arg_bytes = 0;
+                    if (!ldp.rgvarg || !tt::checked_mul((size_t)ldp.cArgs, sizeof(VARIANT), &arg_bytes))
+                        return E_INVALIDARG;
+                    if (!tt_mem_readable(ldp.rgvarg, arg_bytes)) return E_POINTER;
+                    UINT n = ldp.cArgs > 4 ? 4 : ldp.cArgs;
+                    for (UINT i = 0; i < n; i++) memcpy(&a[i], &ldp.rgvarg[ldp.cArgs - 1 - i], sizeof(VARIANT));
                 }
             }
             void *opt = nullptr;
@@ -1872,10 +1879,17 @@ public:
         if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
         if (id == 0 && (flags & (1 | 0x4000))) {
             VARIANT a[2]; for (int i = 0; i < 2; i++) tt_VariantInit(&a[i]);
-            if (dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs > 0 && dp->rgvarg) {
-                UINT n = dp->cArgs > 2 ? 2 : dp->cArgs;
-                if (tt_mem_readable(dp->rgvarg, (size_t)dp->cArgs * sizeof(VARIANT))) {
-                    for (UINT i = 0; i < n; i++) a[i] = dp->rgvarg[dp->cArgs - 1 - i];
+            if (dp) {
+                if (!tt_mem_readable(dp, sizeof(DISPPARAMS))) return E_POINTER;
+                DISPPARAMS ldp{};
+                memcpy(&ldp, dp, sizeof(ldp));
+                if (ldp.cArgs > 0) {
+                    size_t arg_bytes = 0;
+                    if (!ldp.rgvarg || !tt::checked_mul((size_t)ldp.cArgs, sizeof(VARIANT), &arg_bytes))
+                        return E_INVALIDARG;
+                    if (!tt_mem_readable(ldp.rgvarg, arg_bytes)) return E_POINTER;
+                    UINT n = ldp.cArgs > 2 ? 2 : ldp.cArgs;
+                    for (UINT i = 0; i < n; i++) memcpy(&a[i], &ldp.rgvarg[ldp.cArgs - 1 - i], sizeof(VARIANT));
                 }
             }
             void *img = nullptr;

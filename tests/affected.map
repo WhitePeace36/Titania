@@ -12229,3 +12229,10 @@ src/kernelbase_win10_sec.cpp         ^test_hook_bypass_1440\b
 src/ntdll_syscalls_ext.cpp           ^test_hook_bypass_1440\b
 src/ntdll_sysinfo.cpp                ^test_hook_bypass_1440\b
 tests/test_hook_bypass_1440.c        ^test_hook_bypass_1440\b
+# test_h8_w2d_abi_bits_1440: H8P-1, H8P-2, H8P-15, H8U-2, H8S-1/H8I-2, H8-C-8
+src/p4_tail_w4.cpp                   ^test_h8_w2d_abi_bits_1440\b
+src/mshtml_location.cpp              ^test_h8_w2d_abi_bits_1440\b
+src/mshtml_dom.cpp                   ^test_h8_w2d_abi_bits_1440\b
+src/p3_zero_empty.cpp                ^test_h8_w2d_abi_bits_1440\b
+src/qmgr.cpp                         ^test_h8_w2d_abi_bits_1440\b
+tests/test_h8_w2d_abi_bits_1440.c    ^test_h8_w2d_abi_bits_1440\b
