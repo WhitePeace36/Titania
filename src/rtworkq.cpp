@@ -16,11 +16,15 @@
 #include "rtworkq.h"
 #include "mmcss.h"
 #include "com_server.h"
+#include "util/com_slots.h"
+#include "util/far_call.h"
 #include "util/guest_probe.h"
+#include "util/random.h"
 #include "util/sent_messages.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <limits.h>
+#include <new>
 #include <deque>
 #include <unordered_set>
 #include <vector>
@@ -49,6 +53,7 @@ public:
     LONG refs_ = 1;
     tt::IUnknown *object = nullptr, *state = nullptr;
     bool tracked_lock = false;
+    uint64_t own_tag_ = 0;
     AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s);
     ~AsyncResult();
     void publish();
@@ -62,20 +67,12 @@ public:
         }
         return false;
     }
+    static TT_FAR_FN uintptr_t destroy_self(uintptr_t p, uintptr_t);
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         ULONG n = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!n) {
-            unreg();
-            tt::IUnknown *o = object; object = nullptr;
-            tt::IUnknown *s = state; state = nullptr;
-            IMFAsyncCallback_ *cb = pCallback; pCallback = nullptr;
-            delete this;
-            if (o) { tt::AppCall app; o->Release(); }
-            if (s) { tt::AppCall app; s->Release(); }
-            if (cb) { tt::AppCall app; cb->Release(); }
-        }
+        if (__builtin_expect(!n, 0)) TT_COLD_CALL(destroy_self, this, 0);
         return n;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -94,7 +91,8 @@ public:
         if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
         *s = state;
         if (!state) return E_POINTER;
-        state->AddRef();
+        if (!tt_probe_com_slots(state, { 1 }, false)) { *s = nullptr; return E_INVALIDARG; }
+        { tt::AppCall app; state->AddRef(); }
         return S_OK;
     }
     HRESULT WINAPI GetStatus() override { return __atomic_load_n(&hrStatusResult, __ATOMIC_ACQUIRE); }
@@ -104,7 +102,8 @@ public:
         if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
         *o = object;
         if (!object) return E_POINTER;
-        object->AddRef();
+        if (!tt_probe_com_slots(object, { 1 }, false)) { *o = nullptr; return E_INVALIDARG; }
+        { tt::AppCall app; object->AddRef(); }
         return S_OK;
     }
     tt::IUnknown *WINAPI GetStateNoAddRef() override { return state; }
@@ -131,24 +130,53 @@ static_assert(offsetof(AsyncResult, dwBytesTransferred) == offsetof(RTWQASYNCRES
 static_assert(offsetof(AsyncResult, hEvent) == offsetof(RTWQASYNCRESULT_, hEvent), "AsyncResult hEvent offset");
 #pragma GCC diagnostic pop
 
-pthread_mutex_t async_result_live_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_set<const void *> live_async_results_set;
-
-AsyncResult *acquire_own_async_result(IMFAsyncResult_ *r)
+/* Lock-free, spoof-resistant AsyncResult identification: checks both the class vtable pointer
+ * and an address-bound keyed 64-bit tag (initialized from OS randomness, cleared before delete). */
+struct ArSecret { uint64_t k0, k1; };
+const ArSecret &ar_secret()
 {
-    if (!r) return nullptr;
-    tt::ScopedLock l(async_result_live_lock);
-    if (!live_async_results_set.count(r)) return nullptr;
-    AsyncResult *own = static_cast<AsyncResult *>(r);
-    return own->try_addref() ? own : nullptr;
+    static const ArSecret s = [] {
+        ArSecret r = { 0x9e3779b97f4a7c15ull, 0xbf58476d1ce4e5b9ull };
+        uint64_t rnd[2] = {};
+        if (tt_getrandom_full(rnd, sizeof(rnd))) { r.k0 ^= rnd[0]; r.k1 ^= rnd[1]; }
+        if (!r.k0) r.k0 = 1;
+        return r;
+    }();
+    return s;
+}
+inline uint64_t ar_tag(const void *p)
+{
+    const ArSecret &s = ar_secret();
+    uint64_t x = (uint64_t)(uintptr_t)p ^ s.k1;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    uint64_t t = (x ^ (x >> 31)) ^ s.k0;
+    return t ? t : 1ull;
+}
+void *async_result_vtbl = nullptr;
+
+enum OwnArKind { AR_FOREIGN = 0, AR_OWN = 1, AR_INVALID = 2 };
+OwnArKind classify_async_result(IMFAsyncResult_ *r)
+{
+    if (!r) return AR_INVALID;
+    void *vtbl = nullptr;
+    if (!tt_peek_ptr(r, &vtbl)) return AR_INVALID;
+    void *own_vtbl = __atomic_load_n(&async_result_vtbl, __ATOMIC_ACQUIRE);
+    if (own_vtbl && vtbl == own_vtbl) {
+        int64_t tag = 0;
+        if (!tt_peek_i64(&static_cast<const AsyncResult *>(r)->own_tag_, &tag)) return AR_INVALID;
+        return (uint64_t)tag == ar_tag(r) ? AR_OWN : AR_INVALID;
+    }
+    return AR_FOREIGN;
 }
 
 IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
 {
-    if (!r) return nullptr;
-    if (AsyncResult *own = acquire_own_async_result(r)) {
-        IMFAsyncCallback_ *cb = own->pCallback;
-        own->Release();
+    OwnArKind kind = classify_async_result(r);
+    if (kind == AR_INVALID) return nullptr;
+    if (kind == AR_OWN) {
+        IMFAsyncCallback_ *cb = static_cast<AsyncResult *>(r)->pCallback;
+        if (!cb || !tt_probe_com_iface(cb, 5, true)) return nullptr;
         return cb;
     }
     if (!tt_probe_read(r, sizeof(RTWQASYNCRESULT_)) || !tt_probe_com_iface(r, 8, true)) return nullptr;
@@ -158,12 +186,28 @@ IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
     return cb;
 }
 
+TT_FAR_FN uintptr_t AsyncResult::destroy_self(uintptr_t p, uintptr_t)
+{
+    AsyncResult *self = (AsyncResult *)p;
+    self->unreg();
+    tt::IUnknown *o = self->object; self->object = nullptr;
+    tt::IUnknown *s = self->state; self->state = nullptr;
+    IMFAsyncCallback_ *cb = self->pCallback; self->pCallback = nullptr;
+    delete self;
+    if (o && tt_probe_com_slots(o, { 2 }, false)) { tt::AppCall app; o->Release(); }
+    if (s && tt_probe_com_slots(s, { 2 }, false)) { tt::AppCall app; s->Release(); }
+    if (cb && tt_probe_com_slots(cb, { 2 }, false)) { tt::AppCall app; cb->Release(); }
+    return 0;
+}
+
 struct Work { void (*fn)(void *); void *ctx; };
 WINAPI DWORD work_thunk(void *p)
 {
     Work *w = (Work *)p;
-    w->fn(w->ctx);
+    void (*fn)(void *) = w->fn;
+    void *ctx = w->ctx;
     delete w;
+    fn(ctx);
     return 0;
 }
 
@@ -171,7 +215,8 @@ bool queue_work(void (*fn)(void *), void *ctx)
 {
     typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(void *), void *, ULONG);
     static const quwi_t quwi = (quwi_t)tt_builtin_lookup("kernel32", "QueueUserWorkItem");
-    Work *w = new Work{ fn, ctx };
+    Work *w = new (std::nothrow) Work{ fn, ctx };
+    if (!w) return false;
     if (quwi && quwi(work_thunk, w, 0)) return true;
     delete w;
     return false;
@@ -180,8 +225,8 @@ bool queue_work(void (*fn)(void *), void *ctx)
 void invoke_result(void *p)
 {
     IMFAsyncResult_ *r = (IMFAsyncResult_ *)p;
-    if (IMFAsyncCallback_ *cb = result_callback(r)) cb->Invoke(r);
-    r->Release();
+    if (IMFAsyncCallback_ *cb = result_callback(r)) { tt::AppCall app; cb->Invoke(r); }
+    if (tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
 }
 
 /* ================================================================== platform state & events */
@@ -190,21 +235,27 @@ pthread_mutex_t platform_lock_m = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t platform_cv = PTHREAD_COND_INITIALIZER;
 int startup_count = 0;
 int platform_lock_count = 0;
+uint32_t platform_active_flag = 0;   /* atomic mirror of (startup_count > 0 && platform_lock_count > 0) */
 int live_async_results = 0;
 int async_result_locks = 0;
 bool platform_starting_up = false;
 bool platform_shutting_down = false;
 
+inline void sync_platform_active_locked(void)
+{
+    __atomic_store_n(&platform_active_flag, (startup_count > 0 && platform_lock_count > 0) ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
 void AsyncResult::publish()
 {
-    tt::ScopedLock l(async_result_live_lock);
-    live_async_results_set.insert(static_cast<IMFAsyncResult_ *>(this));
+    if (__builtin_expect(!__atomic_load_n(&async_result_vtbl, __ATOMIC_RELAXED), 0))
+        __atomic_store_n(&async_result_vtbl, *(void *const *)this, __ATOMIC_RELEASE);
+    __atomic_store_n(&own_tag_, ar_tag(this), __ATOMIC_RELEASE);
 }
 
 void AsyncResult::unreg()
 {
-    tt::ScopedLock l(async_result_live_lock);
-    live_async_results_set.erase(static_cast<IMFAsyncResult_ *>(this));
+    __atomic_store_n(&own_tag_, 0, __ATOMIC_RELEASE);
 }
 
 AsyncResult::AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s)
@@ -226,6 +277,7 @@ AsyncResult::~AsyncResult()
             async_result_locks = live_async_results;
             platform_lock_count -= drop;
         }
+        sync_platform_active_locked();
     }
     if (hEvent) {
         typedef BOOL (WINAPI *close_t)(HANDLE);
@@ -234,9 +286,9 @@ AsyncResult::~AsyncResult()
         if (fn) fn(hEvent);
         hEvent = nullptr;
     }
-    if (object) { tt::AppCall app; object->Release(); }
-    if (state) { tt::AppCall app; state->Release(); }
-    if (pCallback) { tt::AppCall app; pCallback->Release(); }
+    if (object && tt_probe_com_slots(object, { 2 }, false)) { tt::AppCall app; object->Release(); }
+    if (state && tt_probe_com_slots(state, { 2 }, false)) { tt::AppCall app; state->Release(); }
+    if (pCallback && tt_probe_com_slots(pCallback, { 2 }, false)) { tt::AppCall app; pCallback->Release(); }
 }
 __thread int in_platform_transition = 0;
 struct PlatformEvBox {
@@ -249,16 +301,15 @@ struct PlatformEvBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             IRtwqPlatformEvents_ *ev = p;
             delete this;
-            if (ev) { tt::AppCall app; ev->Release(); }
+            if (ev && tt_probe_com_slots(ev, { 2 }, false)) { tt::AppCall app; ev->Release(); }
         }
     }
 };
 std::vector<PlatformEvBox *> platform_events;
 
-bool platform_active(void)
+inline bool platform_active(void)
 {
-    tt::ScopedLock l(platform_lock_m);
-    return startup_count > 0 && platform_lock_count > 0;
+    return __atomic_load_n(&platform_active_flag, __ATOMIC_ACQUIRE) != 0;
 }
 
 /* ================================================================== MMCSS helpers */
@@ -475,7 +526,8 @@ void unref_queue(UserQueue *q)
 {
     if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
     DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
-    for (WorkEntry &e : q->items) if (e.r) e.r->Release();
+    for (WorkEntry &e : q->items)
+        if (e.r && tt_probe_com_slots(e.r, { 2 }, false)) { tt::AppCall app; e.r->Release(); }
     q->items.clear();
     if (q->wake) w32().CloseHandle(q->wake);
     pthread_cond_destroy(&q->idle);
@@ -532,11 +584,17 @@ bool call_item(UserQueue *q, IMFAsyncResult_ *r)
     }
     MmcssInfo info;
     void *mmcss_tok = snapshot_queue_mmcss(q, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
-    ActiveQueueFrame frame{ q, active_queues };
-    active_queues = &frame;
-    invoke_result(r);
-    active_queues = frame.prev;
-    if (mmcss_tok) tt_mmcss_end(mmcss_tok);
+    tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end, true);
+    ActiveQueueFrame frame{ q, nullptr };
+    {
+        tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues); },
+                               [](void *p) { active_queues = (ActiveQueueFrame *)p; });
+        active_queues = &frame;
+        invoke_result(r);
+        aq_undo.back();
+        active_queues = frame.prev;
+    }
+    if (mmcss_tok) { mmcss_undo.end(); tt_mmcss_end(mmcss_tok); }
     tt::ScopedLock l(q->m);
     done(q);
     ended.end();
@@ -552,8 +610,9 @@ void run_sys(void *p)
     delete it;
     MmcssInfo info;
     void *mmcss_tok = snapshot_sys_mmcss(queue, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
+    tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end, true);
     invoke_result(r);
-    if (mmcss_tok) tt_mmcss_end(mmcss_tok);
+    if (mmcss_tok) { mmcss_undo.end(); tt_mmcss_end(mmcss_tok); }
 }
 
 struct MtItem { UserQueue *q; IMFAsyncResult_ *r; };
@@ -564,7 +623,7 @@ void run_mt(void *p)
     IMFAsyncResult_ *r = it->r;
     delete it;
     tt::UnwindUndo ended(q, [](void *p) { unref_queue((UserQueue *)p); }, true);
-    if (!call_item(q, r)) r->Release();
+    if (!call_item(q, r) && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
     ended.end();
     unref_queue(q);
 }
@@ -609,7 +668,7 @@ bool start_window_thread(UserQueue *q)
 }
 
 HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority = 0);
-void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority);
+HRESULT dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority, bool release_on_fail);
 /* an item of the serial queue sq is over: the next one's turn. ended: ends with the count, under the lock */
 void serial_done(UserQueue *sq, tt::UnwindUndo *ended)
 {
@@ -629,7 +688,7 @@ void serial_done(UserQueue *sq, tt::UnwindUndo *ended)
         }
         if (ended) ended->end();
     }
-    if (next.r) dispatch_serial_item(sq, next.r, next.priority);
+    if (next.r) (void)dispatch_serial_item(sq, next.r, next.priority, true);
 }
 
 /* Serial-queue bridge: executes one serial item on the serial queue's target queue, then
@@ -640,13 +699,15 @@ class SerialStepCallback final : public tt::Com<SerialStepCallback, IMFAsyncCall
     IMFAsyncResult_ *inner_;
 public:
     SerialStepCallback(UserQueue *sq, IMFAsyncResult_ *inner) : sq_(sq), inner_(inner) {}
+    void detach_inner() { inner_ = nullptr; }
     ~SerialStepCallback()
     {
         /* If the target queue was shut down before Invoke ran, release the inner item and
          * clear the serial queue's draining flag cleanly. */
         if (inner_) {
-            inner_->Release();
+            IMFAsyncResult_ *drop = inner_;
             inner_ = nullptr;
+            if (tt_probe_com_slots(drop, { 2 }, false)) { tt::AppCall app; drop->Release(); }
             tt::ScopedLock l(sq_->m);
             sq_->draining = false;
             if (sq_->dead) pthread_cond_broadcast(&sq_->idle);
@@ -680,30 +741,57 @@ public:
             else { sq_->draining = false; pthread_cond_broadcast(&sq_->idle); }
         }
         if (dead) {
-            inner->Release();
+            if (tt_probe_com_slots(inner, { 2 }, false)) { tt::AppCall app; inner->Release(); }
             return S_OK;
         }
         MmcssInfo info;
         void *mmcss_tok = snapshot_queue_mmcss(sq_, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
-        ActiveQueueFrame frame{ sq_, active_queues };
-        active_queues = &frame;
-        invoke_result(inner);
-        active_queues = frame.prev;
-        if (mmcss_tok) tt_mmcss_end(mmcss_tok);
+        tt::UnwindUndo mmcss_undo(mmcss_tok, tt_mmcss_end, true);
+        ActiveQueueFrame frame{ sq_, nullptr };
+        {
+            tt::UnwindUndo aq_undo([&] { return (void *)(frame.prev = active_queues); },
+                                   [](void *p) { active_queues = (ActiveQueueFrame *)p; });
+            active_queues = &frame;
+            invoke_result(inner);
+            aq_undo.back();
+            active_queues = frame.prev;
+        }
+        if (mmcss_tok) { mmcss_undo.end(); tt_mmcss_end(mmcss_tok); }
         serial_done(sq_, &ended);
         return S_OK;
     }
 };
 
 /* Caller already incremented sq->refs and owns `inner`. */
-void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority)
+HRESULT dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority, bool release_on_fail)
 {
-    SerialStepCallback *cb = new SerialStepCallback(sq, inner);
-    AsyncResult *wrap = new AsyncResult(nullptr, cb, nullptr);
+    SerialStepCallback *cb = new (std::nothrow) SerialStepCallback(sq, inner);
+    if (!cb) {
+        {
+            tt::ScopedLock l(sq->m);
+            sq->draining = false;
+            if (sq->dead) pthread_cond_broadcast(&sq->idle);
+        }
+        unref_queue(sq);
+        if (release_on_fail && inner && tt_probe_com_slots(inner, { 2 }, false)) { tt::AppCall app; inner->Release(); }
+        return E_OUTOFMEMORY;
+    }
+    AsyncResult *wrap = new (std::nothrow) AsyncResult(nullptr, cb, nullptr);
+    if (!wrap) {
+        if (!release_on_fail) {
+            cb->detach_inner();
+            tt::ScopedLock l(sq->m);
+            sq->draining = false;
+            if (sq->dead) pthread_cond_broadcast(&sq->idle);
+        }
+        cb->Release();
+        return E_OUTOFMEMORY;
+    }
     wrap->publish();
     cb->Release();   /* wrap holds cb */
     HRESULT hr = put_result(sq->target_id, wrap, priority);
     if (hr < 0) wrap->Release();   /* ~SerialStepCallback releases inner & clears draining */
+    return S_OK;
 }
 
 HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority)
@@ -724,7 +812,9 @@ HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority)
         if (q->dead) { l.unlock(); unref_queue(q); return RTWQ_E_INVALID_WORKQUEUE; }
         if (q->type == WQ_MULTITHREADED) {
             l.unlock();
-            tt_mf_queue_work(run_mt, new MtItem{ q, r });
+            MtItem *mi = new (std::nothrow) MtItem{ q, r };
+            if (!mi) { unref_queue(q); return E_OUTOFMEMORY; }
+            tt_mf_queue_work(run_mt, mi);
             return S_OK;
         }
         if (q->type == WQ_SERIAL) {
@@ -743,21 +833,24 @@ HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority)
             }
         }
     }
-    if (serial_first) dispatch_serial_item(q, serial_first, priority);
+    HRESULT hr = S_OK;
+    if (serial_first) hr = dispatch_serial_item(q, serial_first, priority, false);
     else if (start) tt_mf_queue_work(drain_queue, q);
     else if (q->type == WQ_WINDOW) w32().SetEvent(q->wake);
     unref_queue(q);
-    return S_OK;
+    return hr;
 }
 
-void invoke_async_take(IMFAsyncResult_ *r, LONG priority = 0)
+void invoke_async_take(IMFAsyncResult_ *r, LONG priority = 0, IMFAsyncCallback_ *cb_hint = nullptr)
 {
     DWORD flags = 0, queue = 1 /* RTWQ_CALLBACK_QUEUE_STANDARD */;
-    IMFAsyncCallback_ *cb = result_callback(r);
+    IMFAsyncCallback_ *cb = cb_hint ? cb_hint : result_callback(r);
     HRESULT hr = E_FAIL;
     if (cb) { tt::AppCall app; hr = cb->GetParameters(&flags, &queue); }   /* callers can hold their own locks */
     if (hr < 0) queue = 1;
-    if (put_result(queue, r, priority) < 0) put_result(1, r, priority);
+    if (put_result(queue, r, priority) < 0 && put_result(1, r, priority) < 0) {
+        if (tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
+    }
 }
 
 void destroy_queue(UserQueue *q, bool drop_items = true)
@@ -778,7 +871,9 @@ void destroy_queue(UserQueue *q, bool drop_items = true)
         dropped.swap(q->items);
         if (q->wake) w32().SetEvent(q->wake);
     }
-    for (WorkEntry &e : dropped) e.r->Release();
+    for (WorkEntry &e : dropped)
+        if (e.r && tt_probe_com_slots(e.r, { 2 }, false)) { tt::AppCall app; e.r->Release(); }
+    tt_undo_left();
     {
         tt::ScopedLock l(q->m);
         while (q->running > (is_current_queue(q) ? 1 : 0) && !tt_process_is_shutting_down())
@@ -863,8 +958,8 @@ bool take_item(TimedItem *it)
 
 void free_item(TimedItem *it)
 {
-    if (it->r) it->r->Release();
-    if (it->ctx) it->ctx->Release();
+    if (it->r && tt_probe_com_slots(it->r, { 2 }, false)) { tt::AppCall app; it->r->Release(); }
+    if (it->ctx && tt_probe_com_slots(it->ctx, { 2 }, false)) { tt::AppCall app; it->ctx->Release(); }
     delete it;
 }
 
@@ -917,36 +1012,50 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
 {
     DWORD k = (DWORD)(uintptr_t)ctx;
     TimedItem *it = nullptr;
-    /* the callback ended the thread (bug: RtwqShutdown waited for it for ever). A removed item stays: freeing it calls the program */
-    tt::UnwindUndo ended(nullptr, [](void *p) {
+    /* the callback or ctx->Release ended the thread (bug: RtwqShutdown waited for it for ever). A removed item stays: freeing it calls the program */
+    tt::UnwindUndo active_undo(nullptr, [](void *p) {
+        if (!p) return;
+        tt::ScopedLock l(timed_lock);
+        --active_periodic;
+        pthread_cond_broadcast(&periodic_idle);
+    }, true);
+    tt::UnwindUndo ref_undo(nullptr, [](void *p) {
         if (!p) return;
         tt::ScopedLock l(timed_lock);
         --((TimedItem *)p)->refs;
-        --active_periodic;
-        pthread_cond_broadcast(&periodic_idle);
     }, true);
     {
         tt::ScopedLock l(timed_lock);
         for (TimedItem *t : timed_items)
-            if ((t->key & KEY_PERIODIC) && (DWORD)t->key == k) { it = t; it->refs++; active_periodic++; ended.held(it); break; }
+            if ((t->key & KEY_PERIODIC) && (DWORD)t->key == k) {
+                it = t; it->refs++; active_periodic++;
+                active_undo.held(it); ref_undo.held(it);
+                break;
+            }
     }
     if (!it) return;
-    PeriodicFrame frame{ it, periodic_frames };
-    periodic_frames = &frame;
-    invoke_periodic_callback(it->cb, it->ctx);
-    bool free_now = false;
+    PeriodicFrame frame{ it, nullptr };
     {
-        tt::ScopedLock l(timed_lock);
-        free_now = (--it->refs == 0);
-        ended.end();
+        tt::UnwindUndo pf_undo([&] { return (void *)(frame.prev = periodic_frames); },
+                               [](void *p) { periodic_frames = (PeriodicFrame *)p; });
+        periodic_frames = &frame;
+        { tt::AppCall app; invoke_periodic_callback(it->cb, it->ctx); }
+        bool free_now = false;
+        {
+            tt::ScopedLock l(timed_lock);
+            free_now = (--it->refs == 0);
+            ref_undo.end();
+        }
+        /* Release it->ctx before signaling RtwqShutdown() so callers can inspect/free ctx immediately after Shutdown. */
+        if (free_now) free_item(it);
+        pf_undo.back();
+        periodic_frames = frame.prev;
     }
-    /* Release it->ctx before signaling RtwqShutdown() so callers can inspect/free ctx immediately after Shutdown. */
-    if (free_now) free_item(it);
-    periodic_frames = frame.prev;
     {
         tt::ScopedLock l(timed_lock);
         --active_periodic;
         pthread_cond_broadcast(&periodic_idle);
+        active_undo.end();
     }
 }
 
@@ -987,7 +1096,7 @@ HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLONG key)
         IMFAsyncResult_ *r = it->r;
         LONG prio = it->priority;
         it->r = nullptr;
-        r->SetStatus(RTWQ_E_OPERATION_CANCELLED);
+        if (tt_probe_com_slots(r, { 5 }, false)) { tt::AppCall app; r->SetStatus(RTWQ_E_OPERATION_CANCELLED); }
         invoke_async_take(r, prio);
     }
     drop_item(it);
@@ -1009,6 +1118,7 @@ void cancel_all_timed_items(void)
         drop_item(it);
     }
     /* Also wait for any periodic callback that was removed just before Shutdown and is still running. */
+    tt_undo_left();
     int mine = current_thread_periodic_depth();
     tt::ScopedLock l(timed_lock);
     while (active_periodic > mine && !tt_process_is_shutting_down()) tt::cond_wait_answering(&periodic_idle, &timed_lock);
@@ -1055,6 +1165,7 @@ bool tt_rtwq_started(void) { return platform_active(); }
 
 HRESULT tt_rtwq_startup(void)
 {
+    tt_undo_left();
     std::vector<PlatformEvBox *> listeners;
     bool set_starting = false;
     {
@@ -1073,18 +1184,29 @@ HRESULT tt_rtwq_startup(void)
             listeners = platform_events;
             for (auto *ev : listeners) ev->pin();
         }
+        sync_platform_active_locked();
     }
     if (!listeners.empty() || set_starting) {
+        tt::UnwindUndo start_undo(set_starting ? (void *)1 : nullptr, [](void *p) {
+            if (!p) return;
+            tt::ScopedLock l(platform_lock_m);
+            platform_starting_up = false;
+            pthread_cond_broadcast(&platform_cv);
+        }, true);
+        tt::UnwindUndo tr_undo([]() -> void * { return (void *)(intptr_t)in_platform_transition; },
+                               [](void *p) { in_platform_transition = (int)(intptr_t)p; });
         in_platform_transition++;
         for (auto *ev : listeners) {
-            ev->p->InitializationComplete();
+            if (tt_probe_com_slots(ev->p, { 3 }, false)) { tt::AppCall app; ev->p->InitializationComplete(); }
             ev->unpin();
         }
+        tr_undo.back();
         in_platform_transition--;
         if (set_starting) {
             tt::ScopedLock l(platform_lock_m);
             platform_starting_up = false;
             pthread_cond_broadcast(&platform_cv);
+            start_undo.end();
         }
     }
     return S_OK;
@@ -1092,6 +1214,7 @@ HRESULT tt_rtwq_startup(void)
 
 HRESULT tt_rtwq_shutdown(void)
 {
+    tt_undo_left();
     std::vector<PlatformEvBox *> listeners;
     bool set_shutting = false;
     {
@@ -1108,6 +1231,7 @@ HRESULT tt_rtwq_shutdown(void)
             async_result_locks = live_async_results;
             platform_lock_count -= drop;
         }
+        sync_platform_active_locked();
         if (!platform_shutting_down) {
             platform_shutting_down = true;
             set_shutting = true;
@@ -1115,43 +1239,56 @@ HRESULT tt_rtwq_shutdown(void)
         listeners = platform_events;
         for (auto *ev : listeners) ev->pin();
     }
-    in_platform_transition++;
-    for (auto *ev : listeners) ev->p->ShutdownStart();
-    bool still_down = false;
     {
-        tt::ScopedLock l(platform_lock_m);
-        still_down = (startup_count == 0);
-    }
-    if (still_down) {
-        cancel_all_timed_items();
+        tt::UnwindUndo shut_undo(set_shutting ? (void *)1 : nullptr, [](void *p) {
+            if (!p) return;
+            tt::ScopedLock l(platform_lock_m);
+            platform_shutting_down = false;
+            pthread_cond_broadcast(&platform_cv);
+        }, true);
+        tt::UnwindUndo tr_undo([]() -> void * { return (void *)(intptr_t)in_platform_transition; },
+                               [](void *p) { in_platform_transition = (int)(intptr_t)p; });
+        in_platform_transition++;
+        for (auto *ev : listeners)
+            if (tt_probe_com_slots(ev->p, { 4 }, false)) { tt::AppCall app; ev->p->ShutdownStart(); }
+        bool still_down = false;
         {
-            tt::ScopedLock al(aux_lock);
-            join_entries.clear();
-            deadline_entries.clear();
+            tt::ScopedLock l(platform_lock_m);
+            still_down = (startup_count == 0);
         }
-        std::vector<UserQueue *> remaining;
-        {
-            tt::ScopedLock l(queues_lock);
-            remaining.swap(user_queues);
-            platform_mmcss = {};
-            platform_mmcss_refs = 0;
-            for (int i = 0; i < 8; i++) {
-                sys_mmcss[i] = {};
-                __atomic_store_n(&sys_mmcss_active[i], 0, __ATOMIC_RELEASE);
-                sys_long_running_refs[i] = 0;
+        if (still_down) {
+            cancel_all_timed_items();
+            {
+                tt::ScopedLock al(aux_lock);
+                join_entries.clear();
+                deadline_entries.clear();
             }
+            std::vector<UserQueue *> remaining;
+            {
+                tt::ScopedLock l(queues_lock);
+                remaining.swap(user_queues);
+                platform_mmcss = {};
+                platform_mmcss_refs = 0;
+                for (int i = 0; i < 8; i++) {
+                    sys_mmcss[i] = {};
+                    __atomic_store_n(&sys_mmcss_active[i], 0, __ATOMIC_RELEASE);
+                    sys_long_running_refs[i] = 0;
+                }
+            }
+            for (UserQueue *q : remaining) destroy_queue(q);
         }
-        for (UserQueue *q : remaining) destroy_queue(q);
-    }
-    for (auto *ev : listeners) {
-        ev->p->ShutdownComplete();
-        ev->unpin();
-    }
-    in_platform_transition--;
-    if (set_shutting) {
-        tt::ScopedLock l(platform_lock_m);
-        platform_shutting_down = false;
-        pthread_cond_broadcast(&platform_cv);
+        for (auto *ev : listeners) {
+            if (tt_probe_com_slots(ev->p, { 5 }, false)) { tt::AppCall app; ev->p->ShutdownComplete(); }
+            ev->unpin();
+        }
+        tr_undo.back();
+        in_platform_transition--;
+        if (set_shutting) {
+            tt::ScopedLock l(platform_lock_m);
+            platform_shutting_down = false;
+            pthread_cond_broadcast(&platform_cv);
+            shut_undo.end();
+        }
     }
     tt_com_mta_usage(-1);
     return S_OK;
@@ -1161,6 +1298,7 @@ HRESULT tt_rtwq_lock_platform(void)
 {
     tt::ScopedLock l(platform_lock_m);
     platform_lock_count++;
+    sync_platform_active_locked();
     return S_OK;
 }
 
@@ -1168,6 +1306,7 @@ HRESULT tt_rtwq_unlock_platform(void)
 {
     tt::ScopedLock l(platform_lock_m);
     platform_lock_count--;
+    sync_platform_active_locked();
     return S_OK;
 }
 
@@ -1186,6 +1325,7 @@ HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt
                 async_result_locks++;
                 platform_lock_count++;
             }
+            sync_platform_active_locked();
         }
     }
     r->publish();
@@ -1195,13 +1335,17 @@ HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt
 
 void tt_rtwq_set_async_object_take(IMFAsyncResult_ *r, tt::IUnknown *obj)
 {
-    if (AsyncResult *own = acquire_own_async_result(r)) {
-        if (own->object) own->object->Release();
-        own->object = obj;   /* takes ownership of caller's reference */
-        own->Release();
-    } else if (obj) {
-        obj->Release();
+    if (classify_async_result(r) == AR_OWN) {
+        AsyncResult *own = static_cast<AsyncResult *>(r);
+        if (own->try_addref()) {
+            tt::IUnknown *old = own->object;
+            own->object = obj;   /* takes ownership of caller's reference */
+            own->Release();
+            if (old && tt_probe_com_slots(old, { 2 }, false)) { tt::AppCall app; old->Release(); }
+            return;
+        }
     }
+    if (obj && tt_probe_com_slots(obj, { 2 }, false)) { tt::AppCall app; obj->Release(); }
 }
 
 void tt_rtwq_invoke_callback_take(IMFAsyncResult_ *r)
@@ -1214,9 +1358,10 @@ HRESULT tt_rtwq_invoke_callback(IMFAsyncResult_ *result)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_INVALIDARG;
-    if (!result_callback(result)) return E_INVALIDARG;
-    result->AddRef();
-    invoke_async_take(result);
+    IMFAsyncCallback_ *cb = result_callback(result);
+    if (!cb) return E_INVALIDARG;
+    { tt::AppCall app; result->AddRef(); }
+    invoke_async_take(result, 0, cb);
     return S_OK;
 }
 
@@ -1225,9 +1370,9 @@ HRESULT tt_rtwq_put_work_item(DWORD queue, LONG priority, IMFAsyncResult_ *resul
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_INVALIDARG;
     if (!result_callback(result)) return E_INVALIDARG;
-    result->AddRef();
+    { tt::AppCall app; result->AddRef(); }
     HRESULT hr = put_result(queue, result, priority);
-    if (hr < 0) result->Release();
+    if (hr < 0 && tt_probe_com_slots(result, { 2 }, false)) { tt::AppCall app; result->Release(); }
     return hr;
 }
 
@@ -1235,7 +1380,8 @@ HRESULT tt_rtwq_put_work_item_cb(DWORD queue, LONG priority, IMFAsyncCallback_ *
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!cb) return E_INVALIDARG;
-    AsyncResult *r = new AsyncResult(nullptr, cb, state);
+    AsyncResult *r = new (std::nothrow) AsyncResult(nullptr, cb, state);
+    if (!r) return E_OUTOFMEMORY;
     r->publish();
     HRESULT hr = put_result(queue, r, priority);
     if (hr < 0) r->Release();
@@ -1247,7 +1393,8 @@ HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!queue) return E_POINTER;
     if (type < WQ_STANDARD || type > WQ_MULTITHREADED) return E_INVALIDARG;
-    UserQueue *q = new UserQueue;
+    UserQueue *q = new (std::nothrow) UserQueue;
+    if (!q) return E_OUTOFMEMORY;
     q->type = type;
     if (type == WQ_WINDOW) {
         q->wake = w32().CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1264,7 +1411,8 @@ HRESULT tt_rtwq_allocate_serial_work_queue(DWORD target_queue, DWORD *queue)
     if (!queue) return E_POINTER;
     HRESULT hr = tt_rtwq_lock_work_queue(target_queue);
     if (hr < 0) return hr;
-    UserQueue *q = new UserQueue;
+    UserQueue *q = new (std::nothrow) UserQueue;
+    if (!q) { tt_rtwq_unlock_work_queue(target_queue); return E_OUTOFMEMORY; }
     q->type = WQ_SERIAL;
     q->target_id = target_queue;
     *queue = publish_queue(q);
@@ -1320,7 +1468,8 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
             break;
         }
         if (!id) {
-            UserQueue *q = new UserQueue;
+            UserQueue *q = new (std::nothrow) UserQueue;
+            if (!q) return E_OUTOFMEMORY;
             q->type = WQ_MULTITHREADED;
             q->is_shared = true;
             q->shared_class = cls;
@@ -1346,10 +1495,12 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_POINTER;
+    if (!tt_probe_com_slots(result, { 1, 2 }, false)) return E_INVALIDARG;
     const ULONGLONG k = KEY_SCHEDULED | alloc_timed_seq();
     if (key) *key = k;   /* before anything is made: a bad pointer raises here */
-    TimedItem *it = new TimedItem{ k, result, nullptr, nullptr, nullptr, 1, 0 };
-    result->AddRef();
+    TimedItem *it = new (std::nothrow) TimedItem{ k, result, nullptr, nullptr, nullptr, 1, 0 };
+    if (!it) return E_OUTOFMEMORY;
+    { tt::AppCall app; result->AddRef(); }
     it->tp = tp().create_timer((void *)timer_cb, it, nullptr);
     if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
 
@@ -1376,7 +1527,8 @@ HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!cb) return E_INVALIDARG;
-    AsyncResult *r = new AsyncResult(nullptr, cb, state);
+    AsyncResult *r = new (std::nothrow) AsyncResult(nullptr, cb, state);
+    if (!r) return E_OUTOFMEMORY;
     r->publish();
     HRESULT hr = tt_rtwq_schedule_work_item(r, timeout, key);
     r->Release();
@@ -1387,10 +1539,12 @@ HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResul
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!result) return E_POINTER; /* (sweep157 regwait.MFPutWaitingWorkItem.*) */
+    if (!tt_probe_com_slots(result, { 1, 2 }, false)) return E_INVALIDARG;
     const ULONGLONG k = KEY_WAITING | alloc_timed_seq();
     if (key) *key = k;
-    TimedItem *it = new TimedItem{ k, result, nullptr, nullptr, nullptr, 1, priority };
-    result->AddRef();
+    TimedItem *it = new (std::nothrow) TimedItem{ k, result, nullptr, nullptr, nullptr, 1, priority };
+    if (!it) return E_OUTOFMEMORY;
+    { tt::AppCall app; result->AddRef(); }
     if (event) {
         it->tp = tp().create_wait((void *)wait_cb, it, nullptr);
         if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
@@ -1419,9 +1573,11 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
 {
     if (!cb) return E_POINTER;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (ctx && !tt_probe_com_slots(ctx, { 1, 2 }, false)) return E_INVALIDARG;
     DWORD seq = alloc_timed_seq();
-    TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0 };
-    if (ctx) ctx->AddRef();
+    TimedItem *it = new (std::nothrow) TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0 };
+    if (!it) return E_OUTOFMEMORY;
+    if (ctx) { tt::AppCall app; ctx->AddRef(); }
     it->tp = tp().create_timer((void *)periodic_cb, (void *)(uintptr_t)seq, nullptr);
     if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
     LONGLONG due = -10 * 10000;
@@ -1552,12 +1708,18 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
     copy_wstr_trunc(cls, MMCSS_CLASS_MAX, mmcss_class);
     if (!cls[0]) return (HRESULT)0x8007060Eu; /* HRESULT_FROM_WIN32(ERROR_INVALID_TASK_NAME) */
     if (!cb) return E_INVALIDARG;
+    if (!valid_queue_id(queue)) return RTWQ_E_INVALID_WORKQUEUE;
+    MmcssOp *op = new (std::nothrow) MmcssOp(0, true);
+    if (!op) return E_OUTOFMEMORY;
+    AsyncResult *r = new (std::nothrow) AsyncResult(op, cb, state);
+    if (!r) { op->Release(); return E_OUTOFMEMORY; }
     DWORD tid = taskid;
     {
         tt::ScopedLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
-        if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+        if (!info) { l.unlock(); op->Release(); r->Release(); return RTWQ_E_INVALID_WORKQUEUE; }
         if (!tid) tid = alloc_mmcss_task_id();
+        op->task_id = tid;
         copy_wstr_trunc(info->cls, MMCSS_CLASS_MAX, cls);
         info->task_id = tid;
         info->priority = priority;
@@ -1565,8 +1727,6 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
         if (queue <= 7) __atomic_store_n(&sys_mmcss_active[queue], 1, __ATOMIC_RELEASE);
         else if (UserQueue *uq = find_queue_locked(queue)) __atomic_store_n(&uq->mmcss_active, 1, __ATOMIC_RELEASE);
     }
-    MmcssOp *op = new MmcssOp(tid, true);
-    AsyncResult *r = new AsyncResult(op, cb, state);
     op->Release();
     r->SetStatus(S_OK);
     r->publish();
@@ -1601,12 +1761,19 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
         MmcssInfo *info = queue_mmcss_locked(queue, false);
         if (!info || !info->registered) return (HRESULT)0xC00D36B6u; /* MF_E_NOT_INITIALIZED */
         if (!cb) return E_INVALIDARG;
+    }
+    MmcssOp *op = new (std::nothrow) MmcssOp(0, false);
+    if (!op) return E_OUTOFMEMORY;
+    AsyncResult *r = new (std::nothrow) AsyncResult(op, cb, state);
+    if (!r) { op->Release(); return E_OUTOFMEMORY; }
+    {
+        tt::ScopedLock l(queues_lock);
+        MmcssInfo *info = queue_mmcss_locked(queue, false);
+        if (!info || !info->registered) { l.unlock(); op->Release(); r->Release(); return (HRESULT)0xC00D36B6u; }
         *info = {};
         if (queue <= 7) __atomic_store_n(&sys_mmcss_active[queue], 0, __ATOMIC_RELEASE);
         else if (UserQueue *uq = find_queue_locked(queue)) __atomic_store_n(&uq->mmcss_active, 0, __ATOMIC_RELEASE);
     }
-    MmcssOp *op = new MmcssOp(0, false);
-    AsyncResult *r = new AsyncResult(op, cb, state);
     op->Release();
     r->SetStatus(S_OK);
     r->publish();
@@ -1725,9 +1892,10 @@ HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
         tt::ScopedLock l(platform_lock_m);
         if (startup_count > 0) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED: platform already started */
     }
+    if (!tt_probe_com_slots(events, { 1, 2, 3, 4, 5 }, false)) return E_INVALIDARG;
     PlatformEvBox *box = new (std::nothrow) PlatformEvBox(events);
     if (!box) return E_OUTOFMEMORY;
-    events->AddRef();
+    { tt::AppCall app; events->AddRef(); }
     bool dup = false;
     bool started = false;
     {
@@ -1765,17 +1933,77 @@ HRESULT tt_rtwq_unregister_platform_events(IRtwqPlatformEvents_ *events)
 
 /* ================================================================== rtworkq.dll exports */
 
+static TT_FAR_FN uintptr_t rtwq_invoke_callback_slow(uintptr_t r, uintptr_t) { return (uintptr_t)(uint32_t)tt_rtwq_invoke_callback((IMFAsyncResult_ *)r); }
+static TT_FAR_FN uintptr_t rtwq_lock_work_queue_slow(uintptr_t q, uintptr_t) { return (uintptr_t)(uint32_t)tt_rtwq_lock_work_queue((DWORD)q); }
+static TT_FAR_FN uintptr_t rtwq_unlock_work_queue_slow(uintptr_t q, uintptr_t) { return (uintptr_t)(uint32_t)tt_rtwq_unlock_work_queue((DWORD)q); }
+#ifdef __x86_64__
+static TT_FAR_FN HRESULT rtwq_create_async_result_slow(tt::IUnknown *o, IMFAsyncCallback_ *c, tt::IUnknown *s, IMFAsyncResult_ **out)
+{
+    return tt_rtwq_create_async_result(o, c, s, out);
+}
+static TT_FAR_FN HRESULT rtwq_put_work_item_slow(DWORD q, LONG p, IMFAsyncResult_ *r)
+{
+    return tt_rtwq_put_work_item(q, p, r);
+}
+#else
+struct CreateArArgs { tt::IUnknown *o; IMFAsyncCallback_ *c; tt::IUnknown *s; };
+struct PutWiArgs { DWORD q; LONG p; };
+static TT_FAR_FN uintptr_t rtwq_create_async_result_slow(uintptr_t a, uintptr_t out)
+{
+    const auto *x = (const CreateArArgs *)a;
+    return (uintptr_t)(uint32_t)tt_rtwq_create_async_result(x->o, x->c, x->s, (IMFAsyncResult_ **)out);
+}
+static TT_FAR_FN uintptr_t rtwq_put_work_item_slow(uintptr_t a, uintptr_t r)
+{
+    const auto *x = (const PutWiArgs *)a;
+    return (uintptr_t)(uint32_t)tt_rtwq_put_work_item(x->q, x->p, (IMFAsyncResult_ *)r);
+}
+#endif
+
 static WINAPI HRESULT tt_RtwqStartup(void) { return tt_rtwq_startup(); }
 static WINAPI HRESULT tt_RtwqShutdown(void) { return tt_rtwq_shutdown(); }
 static WINAPI HRESULT tt_RtwqLockPlatform(void) { return tt_rtwq_lock_platform(); }
 static WINAPI HRESULT tt_RtwqUnlockPlatform(void) { return tt_rtwq_unlock_platform(); }
-static WINAPI HRESULT tt_RtwqCreateAsyncResult(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out) { return tt_rtwq_create_async_result(obj, cb, state, out); }
-static WINAPI HRESULT tt_RtwqInvokeCallback(IMFAsyncResult_ *result) { return tt_rtwq_invoke_callback(result); }
-static WINAPI HRESULT tt_RtwqPutWorkItem(DWORD queue, LONG priority, IMFAsyncResult_ *result) { return tt_rtwq_put_work_item(queue, priority, result); }
+static WINAPI HRESULT tt_RtwqCreateAsyncResult(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
+{
+    if (__builtin_expect(!out, 0)) return E_POINTER;
+#ifdef __x86_64__
+    return rtwq_create_async_result_slow(obj, cb, state, out);
+#else
+    CreateArArgs a = { obj, cb, state };
+    return (HRESULT)TT_COLD_CALL(rtwq_create_async_result_slow, &a, out);
+#endif
+}
+static WINAPI HRESULT tt_RtwqInvokeCallback(IMFAsyncResult_ *result)
+{
+    if (__builtin_expect(!platform_active(), 0)) return RTWQ_E_SHUTDOWN;
+    if (__builtin_expect(!result, 0)) return E_INVALIDARG;
+    return (HRESULT)TT_COLD_CALL(rtwq_invoke_callback_slow, result, 0);
+}
+static WINAPI HRESULT tt_RtwqPutWorkItem(DWORD queue, LONG priority, IMFAsyncResult_ *result)
+{
+    if (__builtin_expect(!platform_active(), 0)) return RTWQ_E_SHUTDOWN;
+    if (__builtin_expect(!result, 0)) return E_INVALIDARG;
+#ifdef __x86_64__
+    return rtwq_put_work_item_slow(queue, priority, result);
+#else
+    PutWiArgs a = { queue, priority };
+    return (HRESULT)TT_COLD_CALL(rtwq_put_work_item_slow, &a, result);
+#endif
+}
 static WINAPI HRESULT tt_RtwqAllocateWorkQueue(int queue_type, DWORD *queue) { return tt_rtwq_allocate_work_queue(queue_type, queue); }
 static WINAPI HRESULT tt_RtwqAllocateSerialWorkQueue(DWORD target_queue, DWORD *queue) { return tt_rtwq_allocate_serial_work_queue(target_queue, queue); }
-static WINAPI HRESULT tt_RtwqLockWorkQueue(DWORD queue) { return tt_rtwq_lock_work_queue(queue); }
-static WINAPI HRESULT tt_RtwqUnlockWorkQueue(DWORD queue) { return tt_rtwq_unlock_work_queue(queue); }
+static WINAPI HRESULT tt_RtwqLockWorkQueue(DWORD queue)
+{
+    if (__builtin_expect(!platform_active(), 0)) return RTWQ_E_SHUTDOWN;
+    if (__builtin_expect(queue <= 7, 1)) return S_OK;
+    return (HRESULT)TT_COLD_CALL(rtwq_lock_work_queue_slow, queue, 0);
+}
+static WINAPI HRESULT tt_RtwqUnlockWorkQueue(DWORD queue)
+{
+    if (__builtin_expect(queue <= 7, 1)) return S_OK;
+    return (HRESULT)TT_COLD_CALL(rtwq_unlock_work_queue_slow, queue, 0);
+}
 static WINAPI HRESULT tt_RtwqLockSharedWorkQueue(const WCHAR *usageclass, LONG priority, DWORD *taskid, DWORD *queue) { return tt_rtwq_lock_shared_work_queue(usageclass, priority, taskid, queue); }
 static WINAPI HRESULT tt_RtwqScheduleWorkItem(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key) { return tt_rtwq_schedule_work_item(result, timeout, key); }
 static WINAPI HRESULT tt_RtwqPutWaitingWorkItem(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key) { return tt_rtwq_put_waiting_work_item(event, priority, result, key); }
