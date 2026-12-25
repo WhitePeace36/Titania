@@ -42,6 +42,7 @@
 #include "controls_ref.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
 #include "util/oleaut_decl.h"
@@ -282,19 +283,13 @@ struct re {
     HANDLE doc_file = (HANDLE)(INT_PTR)-1; /* ITextDocument::Open held share-locked file */
 };
 
-void re_ole_addref_item(const re_ole_item &it)
-{
-    if (it.poleobj) it.poleobj->AddRef();
-    if (it.pstg) it.pstg->AddRef();
-    if (it.polesite) it.polesite->AddRef();
-}
 void re_ole_release_item(re_ole_item &it)
 {
     tt::IUnknown *o = it.poleobj, *s = it.pstg, *site = it.polesite;
     it.poleobj = it.pstg = it.polesite = nullptr;
-    if (o) o->Release();
-    if (s) s->Release();
-    if (site) site->Release();
+    if (o && tt_probe_com_iface(o, 3, true)) { tt::AppCall app; o->Release(); }
+    if (s && tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); }
+    if (site && tt_probe_com_iface(site, 3, true)) { tt::AppCall app; site->Release(); }
 }
 void re_ole_entry_addref(re_ole_entry *en) { if (en) en->ref++; }
 void re_ole_entry_drop(re_ole_entry *en, std::vector<re_ole_item> &dead)
@@ -341,7 +336,7 @@ void re_ole_trim_undo(re *e)
 }
 LRESULT re_get_ole_interface(re *e, void **out);
 void re_ole_cleanup(re *e);
-void re_ole_set_callback(re *e, void *cb);
+BOOL re_ole_set_callback(re *e, void *cb);
 LRESULT re_selection_type(re *e);
 void tom_on_replace(re *e, int lo, int hi, int ins_len);
 void re_ole_draw(re *e, HDC dc, int char_idx, int x, int y);
@@ -3285,7 +3280,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         return 0;
     }
     case EM_GETOLEINTERFACE_: return lp ? re_get_ole_interface(e, (void **)lp) : 0;
-    case EM_SETOLECALLBACK_: re_ole_set_callback(e, (void *)lp); return TRUE;
+    case EM_SETOLECALLBACK_: return re_ole_set_callback(e, (void *)lp);
     case EM_SETPALETTE_: return 0;
     case EM_SETLANGOPTIONS_: return 1;
     case EM_GETLANGOPTIONS_: return 0;
@@ -4430,8 +4425,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         }
         break;
     case EM_SETOLECALLBACK_:
-        re_ole_set_callback(&s->editor, (void *)lp);
-        res = TRUE;
+        res = re_ole_set_callback(&s->editor, (void *)lp);
         break;
     case EM_GETCHARFORMAT_: res = get_char_format(e, wp, (void *)lp); break;
     case EM_SETCHARFORMAT_: res = set_char_format(e, wp, (const void *)lp); break;
@@ -7128,17 +7122,19 @@ LONG WINAPI ole_GetLinkCount(re_IRichEditOle *iface)
 }
 HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD flags)
 {
-    if (!p) return E_INVALIDARG;
-    auto *reo = (tt_tom::REOBJECT_ *)p;
-    if (reo->cbStruct != sizeof(tt_tom::REOBJECT_)) return E_INVALIDARG;
+    if (!p || !tt_mem_readable(p, sizeof(tt_tom::REOBJECT_)) || !tt_mem_writable(p, sizeof(tt_tom::REOBJECT_)))
+        return E_INVALIDARG;
+    tt_tom::REOBJECT_ in_reo = {};
+    memcpy(&in_reo, p, sizeof(in_reo));
+    if (in_reo.cbStruct != sizeof(tt_tom::REOBJECT_)) return E_INVALIDARG;
     re *e = iface->ed;
-    if (!e) return E_CO_RELEASED;
+    if (!e || e->dead) return E_CO_RELEASED;
     LONG idx = -1, cp = 0;
     if (iob == -2 /* REO_IOB_USE_CP */) {
         LONG cur = 0;
         for (int i = 0; i < len(e); i++) {
             if (e->d.text[(size_t)i] == 0xFFFC) {
-                if (i == reo->cp) { idx = cur; cp = i; break; }
+                if (i == in_reo.cp) { idx = cur; cp = i; break; }
                 cur++;
             }
         }
@@ -7163,69 +7159,117 @@ HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD fl
     }
     if (idx < 0 || (size_t)idx >= e->ole_objs.size()) return E_INVALIDARG;
     re_ole_item it = e->ole_objs[(size_t)idx] ? e->ole_objs[(size_t)idx]->item : re_ole_item{};
-    reo->cp = cp;
-    reo->clsid = it.clsid;
-    reo->poleobj = (flags & 1 /* REO_GETOBJ_POLEOBJ */) ? it.poleobj : nullptr;
-    reo->pstg = (flags & 2 /* REO_GETOBJ_PSTG */) ? it.pstg : nullptr;
-    reo->polesite = (flags & 4 /* REO_GETOBJ_POLESITE */) ? it.polesite : nullptr;
-    reo->sizel.cx = it.cx;
-    reo->sizel.cy = it.cy;
-    reo->dvaspect = it.dvaspect;
-    reo->dwFlags = it.flags;
-    reo->dwUser = it.user;
-    if (reo->poleobj) ((tt::IUnknown *)reo->poleobj)->AddRef();
-    if (reo->pstg) ((tt::IUnknown *)reo->pstg)->AddRef();
-    if (reo->polesite) ((tt::IUnknown *)reo->polesite)->AddRef();
+    tt_tom::REOBJECT_ out = in_reo;
+    out.cp = cp;
+    out.clsid = it.clsid;
+    out.poleobj = (flags & 1 /* REO_GETOBJ_POLEOBJ */) ? it.poleobj : nullptr;
+    out.pstg = (flags & 2 /* REO_GETOBJ_PSTG */) ? it.pstg : nullptr;
+    out.polesite = (flags & 4 /* REO_GETOBJ_POLESITE */) ? it.polesite : nullptr;
+    out.sizel.cx = it.cx;
+    out.sizel.cy = it.cy;
+    out.dvaspect = it.dvaspect;
+    out.dwFlags = it.flags;
+    out.dwUser = it.user;
+    memcpy(p, &out, sizeof(out));
+    if (out.poleobj && tt_probe_com_iface(out.poleobj, 3, true)) { tt::AppCall app; ((tt::IUnknown *)out.poleobj)->AddRef(); }
+    if (out.pstg && tt_probe_com_iface(out.pstg, 3, true)) { tt::AppCall app; ((tt::IUnknown *)out.pstg)->AddRef(); }
+    if (out.polesite && tt_probe_com_iface(out.polesite, 3, true)) { tt::AppCall app; ((tt::IUnknown *)out.polesite)->AddRef(); }
     return S_OK;
+}
+void re_ole_unwind_release(void *p)
+{
+    if (p && tt_probe_com_slots(p, { 2 }, false)) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); }
 }
 HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
 {
-    if (!p) return E_INVALIDARG;
-    auto *reo = (const tt_tom::REOBJECT_ *)p;
-    if (reo->cbStruct != sizeof(tt_tom::REOBJECT_)) return E_INVALIDARG;
+    if (!p || !tt_mem_readable(p, sizeof(tt_tom::REOBJECT_))) return E_INVALIDARG;
+    tt_tom::REOBJECT_ reo = {};
+    memcpy(&reo, p, sizeof(reo));
+    if (reo.cbStruct != sizeof(tt_tom::REOBJECT_)) return E_INVALIDARG;
     re *e = iface->ed;
-    if (!e) return E_CO_RELEASED;
-    bool at_sel = (reo->cp == -1 /* REO_CP_SELECTION */);
-    if (!at_sel && (reo->cp < 0 || reo->cp > len(e))) return E_INVALIDARG;
+    if (!e || e->dead) return E_CO_RELEASED;
+    bool at_sel = (reo.cp == -1 /* REO_CP_SELECTION */);
+    if (!at_sel && (reo.cp < 0 || reo.cp > len(e))) return E_INVALIDARG;
     if (e->ole_cb) {
         auto *cb = static_cast<tt_tom::IRichEditOleCallback_ *>(e->ole_cb);
-        cb->AddRef();
-        GUID clsid_copy = reo->clsid;
-        HRESULT qhr = cb->QueryInsertObject(&clsid_copy, reo->pstg, -1 /* REO_CP_SELECTION */);
-        cb->Release();
+        if (!tt_probe_com_slots(cb, { 6 })) return E_INVALIDARG;
+        { tt::AppCall app; cb->AddRef(); }
+        HRESULT qhr;
+        {
+            tt::UnwindUndo cb_undo(cb, re_ole_unwind_release);
+            GUID clsid_copy = reo.clsid;
+            { tt::AppCall app; qhr = cb->QueryInsertObject(&clsid_copy, reo.pstg, -1 /* REO_CP_SELECTION */); }
+        }
+        if (tt_probe_com_iface(cb, 3, true)) { tt::AppCall app; cb->Release(); }
         if (qhr != S_OK) return qhr;
         e = iface->ed;
         if (!e || e->dead) return E_CO_RELEASED;
     }
     /* Acquire guest refs on a local before mutating editor state so re-entrant AddRef cannot UAF ole_objs */
     re_ole_item item;
-    item.clsid = reo->clsid;
-    item.poleobj = (tt::IUnknown *)reo->poleobj;
-    item.pstg = (tt::IUnknown *)reo->pstg;
-    item.polesite = (tt::IUnknown *)reo->polesite;
-    item.cx = reo->sizel.cx; item.cy = reo->sizel.cy;
-    item.dvaspect = reo->dvaspect; item.flags = reo->dwFlags; item.user = reo->dwUser;
-    re_ole_addref_item(item);
-    if (item.cx == 0 && item.cy == 0 && item.poleobj) {
-        tt_tom::IOleObject_ *oo = nullptr;
-        if (item.poleobj->QueryInterface(tt_tom::IID_IOleObject_, (void **)&oo) >= 0 && oo) {
-            if (tt_mem_readable(oo, sizeof(void *))) {
-                void *const *vt = *(void *const *const *)oo;
-                if (vt && tt_mem_readable(vt, sizeof(void *) * 3)) {
-                    if (tt_mem_readable(vt, sizeof(void *) * 19) && vt[18]) {
+    item.clsid = reo.clsid;
+    item.poleobj = (tt::IUnknown *)reo.poleobj;
+    item.pstg = (tt::IUnknown *)reo.pstg;
+    item.polesite = (tt::IUnknown *)reo.polesite;
+    item.cx = reo.sizel.cx; item.cy = reo.sizel.cy;
+    item.dvaspect = reo.dvaspect; item.flags = reo.dwFlags; item.user = reo.dwUser;
+    if ((item.poleobj && !tt_probe_com_iface(item.poleobj, 3, true)) ||
+        (item.pstg && !tt_probe_com_iface(item.pstg, 3, true)) ||
+        (item.polesite && !tt_probe_com_iface(item.polesite, 3, true)))
+        return E_INVALIDARG;
+    {
+        tt::UnwindUndo obj_undo(nullptr, re_ole_unwind_release);
+        tt::UnwindUndo stg_undo(nullptr, re_ole_unwind_release);
+        tt::UnwindUndo site_undo(nullptr, re_ole_unwind_release);
+        if (item.poleobj) {
+            { tt::AppCall app; item.poleobj->AddRef(); }
+            obj_undo.held(item.poleobj);
+        }
+        if (item.pstg && tt_probe_com_iface(item.pstg, 3, true)) {
+            { tt::AppCall app; item.pstg->AddRef(); }
+            stg_undo.held(item.pstg);
+        }
+        if (item.polesite && tt_probe_com_iface(item.polesite, 3, true)) {
+            { tt::AppCall app; item.polesite->AddRef(); }
+            site_undo.held(item.polesite);
+        }
+        e = iface->ed;
+        if (!e || e->dead) {
+            site_undo.end(); stg_undo.end(); obj_undo.end();
+            re_ole_release_item(item);
+            return E_CO_RELEASED;
+        }
+        if (item.cx == 0 && item.cy == 0 && item.poleobj && tt_probe_com_iface(item.poleobj, 3, true)) {
+            tt_tom::IOleObject_ *oo = nullptr;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = item.poleobj->QueryInterface(tt_tom::IID_IOleObject_, (void **)&oo); }
+            if (qhr >= 0 && oo) {
+                {
+                    tt::UnwindUndo oo_undo(oo, re_ole_unwind_release);
+                    if (tt_probe_com_slots(oo, { 18 }, false)) {
                         SIZE sz = { 0, 0 };
-                        if (oo->GetExtent(item.dvaspect ? item.dvaspect : 1u, &sz) >= 0) {
+                        HRESULT ghr;
+                        { tt::AppCall app; ghr = oo->GetExtent(item.dvaspect ? item.dvaspect : 1u, &sz); }
+                        if (ghr >= 0) {
                             item.cx = sz.cx;
                             item.cy = sz.cy;
                         }
                     }
+                    oo_undo.end();
+                }
+                if (tt_probe_com_slots(oo, { 2 }, false)) {
+                    tt::AppCall app;
                     oo->Release();
                 }
             }
         }
+        e = iface->ed;
+        if (!e || e->dead) {
+            site_undo.end(); stg_undo.end(); obj_undo.end();
+            re_ole_release_item(item);
+            return E_CO_RELEASED;
+        }
     }
-    e = iface->ed;
-    if (!e) { re_ole_release_item(item); return E_CO_RELEASED; }
     tt::CtlRef<re> pin = tom_pin(e);
     int n = len(e);
     int lo, hi;
@@ -7233,8 +7277,8 @@ HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
         lo = std::min(sel_lo(e), n);
         hi = std::min(sel_hi(e), n);
     } else {
-        if (reo->cp < 0 || reo->cp > n) { re_ole_release_item(item); return E_INVALIDARG; }
-        lo = hi = reo->cp;
+        if (reo.cp < 0 || reo.cp > n) { re_ole_release_item(item); return E_INVALIDARG; }
+        lo = hi = reo.cp;
     }
     auto *entry = new (std::nothrow) re_ole_entry{ 1, item };
     if (!entry) { re_ole_release_item(item); return E_OUTOFMEMORY; }
@@ -7458,7 +7502,7 @@ HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DW
     *pp = nullptr;
     if (chrg && !tt_mem_readable(chrg, sizeof(*chrg))) return E_INVALIDARG;
     re *e = iface->ed;
-    if (!e) return E_CO_RELEASED;
+    if (!e || e->dead) return E_CO_RELEASED;
     int n = len(e);
     int lo, hi;
     if (chrg) {
@@ -7471,11 +7515,16 @@ HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DW
     }
     if (e->ole_cb) {
         auto *cb = static_cast<tt_tom::IRichEditOleCallback_ *>(e->ole_cb);
-        cb->AddRef();
+        if (!tt_probe_com_slots(cb, { 10 })) return E_INVALIDARG;
+        { tt::AppCall app; cb->AddRef(); }
         CHARRANGE_ cr = { lo, hi };
         void *cb_obj = nullptr;
-        HRESULT hr = cb->GetClipboardData(&cr, reco, &cb_obj);
-        cb->Release();
+        HRESULT hr;
+        {
+            tt::UnwindUndo cb_undo(cb, re_ole_unwind_release);
+            { tt::AppCall app; hr = cb->GetClipboardData(&cr, reco, &cb_obj); }
+        }
+        if (tt_probe_com_iface(cb, 3, true)) { tt::AppCall app; cb->Release(); }
         if (hr != E_NOTIMPL) {
             if (hr >= 0) *pp = cb_obj;
             return hr;
@@ -7625,19 +7674,28 @@ LRESULT re_get_ole_interface(re *e, void **out)
     return 1;
 }
 
-void re_ole_set_callback(re *e, void *cb)
+BOOL re_ole_set_callback(re *e, void *cb)
 {
-    if (!e) return;
+    if (!e || e->dead) return FALSE;
     tt::IUnknown *n = (tt::IUnknown *)cb;
-    if (n) n->AddRef();
+    if (n) {
+        if (!tt_probe_com_iface(n, 3, true)) return FALSE;
+        { tt::AppCall app; n->AddRef(); }
+        if (e->dead) {
+            if (tt_probe_com_iface(n, 3, true)) { tt::AppCall app; n->Release(); }
+            return FALSE;
+        }
+    }
     tt::IUnknown *old = e->ole_cb;
     e->ole_cb = n;
-    if (old) old->Release();
+    if (old && tt_probe_com_iface(old, 3, true)) { tt::AppCall app; old->Release(); }
+    return TRUE;
 }
 
 void re_ole_cleanup(re *e)
 {
     if (!e) return;
+    e->dead = true;
     tom_close_doc_file(e);
     auto children = std::move(e->tom_children);
     e->tom_children.clear();
@@ -7660,7 +7718,7 @@ void re_ole_cleanup(re *e)
     e->msg_filter = nullptr;
     if (sel) sel->Release();
     re_ole_release_items(dead);
-    if (cb) cb->Release();
+    if (cb && tt_probe_com_iface(cb, 3, true)) { tt::AppCall app; cb->Release(); }
     if (mf) { tt::AppCall app; mf->Release(); }
     if (h) h->unk.lpVtbl->Release(&h->unk);
 }

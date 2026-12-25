@@ -12918,3 +12918,8 @@ src/comdlg.cpp                       ^test_h10_w1g_ui_1440\b
 src/ieframe_webbrowser.cpp           ^test_h10_w1g_ui_1440\b
 src/shdocvw.cpp                      ^test_h10_w1g_ui_1440\b
 tests/test_h10_w1g_ui_1440.c         ^test_h10_w1g_ui_1440\b
+src/richedit.cpp                     ^test_h10_w2b_controls_1440\b
+src/comctl32.cpp                     ^test_h10_w2b_controls_1440\b
+src/treeview.cpp                     ^test_h10_w2b_controls_1440\b
+src/listview.cpp                     ^test_h10_w2b_controls_1440\b
+tests/test_h10_w2b_controls_1440.c   ^test_h10_w2b_controls_1440\b

@@ -897,6 +897,7 @@ node *next_item(treeview *t, UINT flag, node *n)
 void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
 {
     if (t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
+    if (cmp && !tt_mem_readable((const void *)cmp, 1)) return;
     std::vector<node *> snap; kids_snapshot(p, snap);
     if (snap.size() > 1) {
         std::vector<node *> ordered;
@@ -905,7 +906,9 @@ void sort_kids(treeview *t, node *p, compare_t cmp, LPARAM data, bool recurse)
             pairs.reserve(snap.size());
             for (node *k : snap) pairs.push_back({ k, k->lparam });
             bool ok = tt::merge_sort(pairs.data(), pairs.size(), [&](const auto &a, const auto &b) {
-                return t->dead ? false : cmp(a.second, b.second, data) < 0;
+                if (t->dead) return false;
+                tt::AppCall app;
+                return cmp(a.second, b.second, data) < 0;
             });
             if (!ok || t->dead || (p != &t->root && (!item_of(t, p) || p->deleting))) return;
             ordered.reserve(pairs.size());
@@ -1619,10 +1622,13 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1114: { node *n = item_of(t, (void *)lp); if (!n) return FALSE; ensure_visible(t, n); return TRUE; }   /* TVM_ENSUREVISIBLE */
     case 0x1115: {                                                                                    /* TVM_SORTCHILDRENCB */
         const TVSORTCB_ *s = (const TVSORTCB_ *)lp;
-        if (!s || !s->lpfnCompare) return FALSE;
-        node *p = !s->hParent || s->hParent == TVI_ROOT_ ? &t->root : item_of(t, s->hParent);
+        if (!s || !tt_mem_readable(s, sizeof(*s))) return FALSE;
+        TVSORTCB_ scb;
+        memcpy(&scb, s, sizeof(scb));
+        if (!scb.lpfnCompare || !tt_mem_readable((const void *)scb.lpfnCompare, 1)) return FALSE;
+        node *p = !scb.hParent || scb.hParent == TVI_ROOT_ ? &t->root : item_of(t, scb.hParent);
         if (!p || !p->first_child) return FALSE;
-        sort_kids(t, p, s->lpfnCompare, s->lParam, wp != 0);
+        sort_kids(t, p, scb.lpfnCompare, scb.lParam, wp != 0);
         if (!t->dead) changed(t);
         return TRUE;
     }

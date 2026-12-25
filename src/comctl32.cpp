@@ -19,6 +19,8 @@
 #include "util/stdcall_takes.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
+#include "util/str_conv.h"
 #include "util/unwind_undo.h"
 #include <string>
 #include <vector>
@@ -1871,21 +1873,18 @@ static LRESULT WINAPI datetime_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x1005: /* DTM_SETFORMATA */ {
         if (!lp) st->fmt.clear();
         else {
-            const char *s = (const char *)lp;
             size_t n = 0;
-            while (n < 512 && tt_mem_readable(s + n, 1) && s[n]) n++;
-            st->fmt.clear();
-            for (size_t i = 0; i < n; i++) st->fmt.push_back((char16_t)(unsigned char)s[i]);
+            if (!tt_safe_strnlen((const char *)lp, 1, 512, &n)) return FALSE;
+            if (!tt_acp_to_u16((const char *)lp, n, st->fmt)) return FALSE;
         }
         return TRUE;   /* no EVENT_OBJECT_VALUECHANGE (Win11 26100) */
     }
     case 0x1032: /* DTM_SETFORMATW */ {
         if (!lp) st->fmt.clear();
         else {
-            const WCHAR *s = (const WCHAR *)lp;
             size_t n = 0;
-            while (n < 512 && tt_mem_readable(s + n, sizeof(WCHAR)) && s[n]) n++;
-            st->fmt.assign((const char16_t *)s, n);
+            if (!tt_safe_wcsnlen((const WCHAR *)lp, 512, &n)) return FALSE;
+            st->fmt.assign((const char16_t *)lp, n);
         }
         return TRUE;   /* no EVENT_OBJECT_VALUECHANGE (Win11 26100) */
     }
@@ -4101,7 +4100,8 @@ static LRESULT td_send(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 static LONG td_notify(td_state *st, HWND h, UINT n, WPARAM wp, LPARAM lp)
 {
-    if (!st || !st->cfg.callback) return 0;
+    if (!st || !st->cfg.callback || !tt_mem_readable((const void *)st->cfg.callback, 1)) return 0;
+    tt::AppCall app;
     return st->cfg.callback(h, n, wp, lp, st->cfg.callback_data);
 }
 
@@ -4944,7 +4944,8 @@ HRESULT stm_write_all_hr(com_IStream *s, const void *buf, ULONG cb)
     const uint8_t *p = (const uint8_t *)buf;
     while (cb > 0) {
         ULONG wr = 0;
-        HRESULT hr = s->lpVtbl->Write(s, p, cb, &wr);
+        HRESULT hr;
+        { tt::AppCall app; hr = s->lpVtbl->Write(s, p, cb, &wr); }
         if (hr < 0) return hr;
         if (wr == 0 || wr > cb) return E_FAIL;
         p += wr; cb -= wr;
@@ -4957,7 +4958,8 @@ HRESULT stm_read_all_hr(com_IStream *s, void *buf, ULONG cb)
     uint8_t *p = (uint8_t *)buf;
     while (cb > 0) {
         ULONG rd = 0;
-        HRESULT hr = s->lpVtbl->Read(s, p, cb, &rd);
+        HRESULT hr;
+        { tt::AppCall app; hr = s->lpVtbl->Read(s, p, cb, &rd); }
         if (hr < 0) return hr;
         if (rd == 0 || rd > cb) return E_FAIL;
         p += rd; cb -= rd;
@@ -5698,10 +5700,12 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
         if (hr < 0) return hr;
     }
     uint64_t pad = bmfh.bfOffBits - min_off;
-    if (pad > 0) {
-        std::vector<uint8_t> skip((size_t)pad);
-        hr = stm_read_all_hr(stm, skip.data(), (ULONG)pad);
+    while (pad > 0) {
+        uint8_t skip[256];
+        ULONG chunk = pad > sizeof(skip) ? (ULONG)sizeof(skip) : (ULONG)pad;
+        hr = stm_read_all_hr(stm, skip, chunk);
         if (hr < 0) return hr;
+        pad -= chunk;
     }
 
     uint64_t row_bits = 0, img_bytes64 = 0;
@@ -5710,8 +5714,12 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
     if (!tt::checked_mul(stride64, (uint64_t)h64, &img_bytes64) || img_bytes64 == 0 || img_bytes64 > 64ull * 1024ull * 1024ull)
         return E_FAIL;
 
-    std::vector<uint8_t> raw((size_t)img_bytes64);
-    hr = stm_read_all_hr(stm, raw.data(), (ULONG)img_bytes64);
+    std::unique_ptr<uint8_t[]> raw(new (std::nothrow) uint8_t[(size_t)img_bytes64]);
+    if (!raw) return E_OUTOFMEMORY;
+    {
+        tt::UnwindUndo raw_undo(raw.get(), [](void *p) { delete[] (uint8_t *)p; });
+        hr = stm_read_all_hr(stm, raw.get(), (ULONG)img_bytes64);
+    }
     if (hr < 0) return hr;
 
     typedef HDC (WINAPI *ccdc_t)(HDC);
@@ -5729,20 +5737,30 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, b
     HANDLE dib = dc ? pCdib(dc, &bmi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0) : NULL;
     if (dc) pDd(dc);
     if (!dib || !bits) { if (dib) pDo(dib); return E_OUTOFMEMORY; }
-    memcpy(bits, raw.data(), (size_t)img_bytes64);
+    memcpy(bits, raw.get(), (size_t)img_bytes64);
     *out_dib = dib;
     *out_w = bmih.biWidth;
     *out_h = (int)h64;
     return S_OK;
 }
 
+void il_unwind_del_obj(void *h)
+{
+    if (!h) return;
+    typedef BOOL (WINAPI *do_t)(HANDLE);
+    if (auto pDo = g32<do_t>("DeleteObject")) pDo((HANDLE)h);
+}
+
+void il_unwind_release_iml(void *p)
+{
+    if (p) iml_Release((com_IImageList *)p);
+}
+
 HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
 {
     if (dwFlags != ILP_NORMAL_ && dwFlags != ILP_DOWNLEVEL_) return E_INVALIDARG;
     com_IStream *stm = (com_IStream *)pstm_ptr;
-    if (!stm || !tt_mem_readable(stm, sizeof(com_IStream)) ||
-        !stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(com_IStreamVtbl)) || !stm->lpVtbl->Write)
-        return E_INVALIDARG;
+    if (!tt_probe_com_slots(stm, { 4 }, false)) return E_INVALIDARG;
     imagelist *p = il(h);
     if (!p) return E_INVALIDARG;
 
@@ -5852,7 +5870,10 @@ HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
     hdr.flags = (uint16_t)(p->flags & 0xFFFFu);
     for (int i = 0; i < 4; i++) hdr.overlay[i] = (int16_t)p->overlay[i + 1];
 
+    tt::UnwindUndo color_undo(color_dib, il_unwind_del_obj);
+    tt::UnwindUndo mask_undo(mask_dib, il_unwind_del_obj);
     com_IImageList *keep = iml_retain_handle(h);   /* the stream is the program's: its Write can destroy the list */
+    tt::UnwindUndo keep_undo(keep, il_unwind_release_iml);
     HRESULT hr = stm_write_all_hr(stm, &hdr, sizeof(hdr));
     if (hr >= 0) {
         uint16_t out_bpp = (uint16_t)il_effective_bpp(p->flags);
@@ -5867,9 +5888,11 @@ HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
         for (int i = 0; i < 11; i++) ext.overlay[i] = (int16_t)p->overlay[i + 5];
         hr = stm_write_all_hr(stm, &ext, sizeof(ext));
     }
+    keep_undo.end();
     if (keep) iml_Release(keep);
-
+    mask_undo.end();
     if (mask_dib) pDo(mask_dib);
+    color_undo.end();
     pDo(color_dib);
     return hr;
 }
@@ -5879,9 +5902,7 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
     *out_himl = nullptr;
     if (dwFlags != ILP_NORMAL_ && dwFlags != ILP_DOWNLEVEL_) return E_INVALIDARG;
     com_IStream *stm = (com_IStream *)pstm_ptr;
-    if (!stm || !tt_mem_readable(stm, sizeof(com_IStream)) ||
-        !stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(com_IStreamVtbl)) || !stm->lpVtbl->Read)
-        return E_INVALIDARG;
+    if (!tt_probe_com_slots(stm, { 3 }, false)) return E_INVALIDARG;
 
     il_stream_hdr hdr = {};
     HRESULT hr = stm_read_all_hr(stm, &hdr, sizeof(hdr));
@@ -5898,12 +5919,15 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
     int cw = 0, ch = 0, mw = 0, mh = 0;
     hr = il_read_dib(stm, &color_dib, &cw, &ch);
     if (hr < 0) return hr;
+    tt::UnwindUndo color_undo(color_dib, il_unwind_del_obj);
 
     bool has_mask = (hdr.flags & ILC_MASK) != 0;
+    tt::UnwindUndo mask_undo(nullptr, il_unwind_del_obj);
     if (has_mask) {
         hr = il_read_dib(stm, &mask_dib, &mw, &mh, true);
-        if (hr < 0) { pDo(color_dib); return hr; }
-        if (mw < cw || mh < ch) { pDo(mask_dib); pDo(color_dib); return E_FAIL; }
+        if (hr < 0) { color_undo.end(); pDo(color_dib); return hr; }
+        mask_undo.held(mask_dib);
+        if (mw < cw || mh < ch) { mask_undo.end(); pDo(mask_dib); color_undo.end(); pDo(color_dib); return E_FAIL; }
     }
 
     il_stream_v6_ext ext = {};
@@ -5911,11 +5935,15 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
     if (has_v6_ext) {
         hr = stm_read_all_hr(stm, &ext, sizeof(ext));
         if (hr < 0 || (ext.flags & 0xFFFFu) != (uint32_t)hdr.flags) {
+            mask_undo.end();
             if (mask_dib) pDo(mask_dib);
+            color_undo.end();
             pDo(color_dib);
             return hr < 0 ? hr : E_FAIL;
         }
     }
+    mask_undo.end();
+    color_undo.end();
 
     UINT final_flags = (has_v6_ext && dwFlags == ILP_NORMAL_) ? ext.flags : (UINT)hdr.flags;
     int init_cap = hdr.max_count > 0 ? (int)hdr.max_count - 1 : 0;
@@ -6602,13 +6630,18 @@ int mru_find_match_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn, bo
         const WCHAR *cw = c.data.size() >= sizeof(WCHAR) ? (const WCHAR *)c.data.data() : (const WCHAR *)u"";
         bool eq = false;
         if (cmp_fn) {
+            if (!tt_mem_readable(cmp_fn, 1)) return -1;
             if (unicode) {
                 typedef int (WINAPI *cmpw_t)(LPCWSTR, LPCWSTR);
-                eq = ((cmpw_t)cmp_fn)((LPCWSTR)sw.c_str(), cw) == 0;
+                int r;
+                { tt::AppCall app; r = ((cmpw_t)cmp_fn)((LPCWSTR)sw.c_str(), cw); }
+                eq = (r == 0);
             } else {
                 typedef int (WINAPI *cmpa_t)(LPCSTR, LPCSTR);
                 tt::A8 ca(cw);
-                eq = ((cmpa_t)cmp_fn)(sa.c_str(), ca.c_str()) == 0;
+                int r;
+                { tt::AppCall app; r = ((cmpa_t)cmp_fn)(sa.c_str(), ca.c_str()); }
+                eq = (r == 0);
             }
         } else {
             const char16_t *a = sw.c_str(), *b = (const char16_t *)cw;
@@ -6631,10 +6664,13 @@ int mru_find_bin_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn,
     for (const auto &c : cands) {
         bool eq = false;
         if (cmp_fn) {
+            if (!tt_mem_readable(cmp_fn, 1)) return -1;
             typedef int (WINAPI *cmpb_t)(const void *, const void *, UINT);
             UINT min_cb = std::min<UINT>(cb, (UINT)c.data.size());
             const void *b_ptr = c.data.empty() ? (const void *)&empty_byte : (const void *)c.data.data();
-            eq = ((cmpb_t)cmp_fn)(a_ptr, b_ptr, min_cb) == 0;
+            int r;
+            { tt::AppCall app; r = ((cmpb_t)cmp_fn)(a_ptr, b_ptr, min_cb); }
+            eq = (r == 0);
         } else {
             eq = (c.data.size() == cb) && (cb == 0 || memcmp(c.data.data(), a_ptr, cb) == 0);
         }
@@ -6871,10 +6907,10 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
 {
     if (!hMRU || !lpData || cbData > MRU_MAX_DATA_) return -1;
     if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
-    BYTE *in_buf = cbData ? (BYTE *)malloc(cbData) : nullptr;
+    std::unique_ptr<BYTE, decltype(&free)> in_buf(cbData ? (BYTE *)malloc(cbData) : nullptr, free);
     if (cbData && !in_buf) return -1;
-    if (cbData) memcpy(in_buf, lpData, cbData);
-    const void *cmp_in = cbData ? (const void *)in_buf : lpData;
+    if (cbData) memcpy(in_buf.get(), lpData, cbData);
+    const void *cmp_in = cbData ? (const void *)in_buf.get() : lpData;
 
     std::vector<mru_cand> cands;
     int result = -1;
@@ -6885,9 +6921,9 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
         {
             tt::ScopedLock l(g_mru_lock);
             auto it = g_mrus.find(hMRU);
-            if (it == g_mrus.end()) { free(in_buf); return -1; }
+            if (it == g_mrus.end()) return -1;
             mru_list *m = it->second;
-            if (m->max_items == 0) { free(in_buf); return -1; }
+            if (m->max_items == 0) return -1;
             snap_gen = m->gen;
             cmp_fn = m->cmp_fn;
             for (size_t i = 0; i < m->order.size(); i++) {
@@ -6896,13 +6932,17 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
             }
         }
         size_t found_pos = 0;
-        int found_slot = mru_find_bin_unlocked(cands, cmp_fn, cmp_in, cbData, &found_pos);
+        int found_slot;
+        {
+            tt::UnwindUndo buf_undo(in_buf.get(), free);
+            found_slot = mru_find_bin_unlocked(cands, cmp_fn, cmp_in, cbData, &found_pos);
+        }
 
         tt::ScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
-        if (it == g_mrus.end()) { free(in_buf); return -1; }
+        if (it == g_mrus.end()) return -1;
         mru_list *m = it->second;
-        if (m->max_items == 0) { free(in_buf); return -1; }
+        if (m->max_items == 0) return -1;
         if (m->gen != snap_gen && attempt + 1 < 4) continue;
 
         int slot = -1;
@@ -6921,13 +6961,13 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
                 }
             }
             if (slot < 0) {
-                if (m->order.empty()) { free(in_buf); return -1; }
+                if (m->order.empty()) return -1;
                 slot = m->order.back() - 'a';
                 m->order.pop_back();
-                if (slot < 0 || slot >= 29) { free(in_buf); return -1; }
+                if (slot < 0 || slot >= 29) return -1;
             }
             m->slots[slot].used = true;
-            if (cbData) m->slots[slot].data.assign(in_buf, in_buf + cbData);
+            if (cbData) m->slots[slot].data.assign(in_buf.get(), in_buf.get() + cbData);
             else m->slots[slot].data.clear();
             m->order.insert(m->order.begin(), (char)('a' + slot));
             mru_write_slot(m, slot);
@@ -6938,7 +6978,6 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
         result = slot;
         break;
     }
-    free(in_buf);
     return result;
 }
 
@@ -6946,17 +6985,17 @@ static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, i
 {
     if (!hMRU || !lpData || cbData > MRU_MAX_DATA_) return -1;
     if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
-    BYTE *in_buf = cbData ? (BYTE *)malloc(cbData) : nullptr;
+    std::unique_ptr<BYTE, decltype(&free)> in_buf(cbData ? (BYTE *)malloc(cbData) : nullptr, free);
     if (cbData && !in_buf) return -1;
-    if (cbData) memcpy(in_buf, lpData, cbData);
-    const void *cmp_in = cbData ? (const void *)in_buf : lpData;
+    if (cbData) memcpy(in_buf.get(), lpData, cbData);
+    const void *cmp_in = cbData ? (const void *)in_buf.get() : lpData;
 
     std::vector<mru_cand> cands;
     void *cmp_fn = nullptr;
     {
         tt::ScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
-        if (it == g_mrus.end()) { free(in_buf); return -1; }
+        if (it == g_mrus.end()) return -1;
         mru_list *m = it->second;
         cmp_fn = m->cmp_fn;
         for (size_t i = 0; i < m->order.size(); i++) {
@@ -6965,8 +7004,11 @@ static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, i
         }
     }
     size_t pos = 0;
-    int slot = mru_find_bin_unlocked(cands, cmp_fn, cmp_in, cbData, &pos);
-    free(in_buf);
+    int slot;
+    {
+        tt::UnwindUndo buf_undo(in_buf.get(), free);
+        slot = mru_find_bin_unlocked(cands, cmp_fn, cmp_in, cbData, &pos);
+    }
     if (slot < 0) return -1;
     if (lpRegNum && tt_mem_writable(lpRegNum, sizeof(int))) *lpRegNum = slot;
     return (int)pos;

@@ -2173,13 +2173,16 @@ int set_view(listview *v, int nv)
 typedef int (WINAPI *compare_t)(LPARAM, LPARAM, LPARAM);
 bool sort_items(listview *v, compare_t cmp, LPARAM data, bool by_index)
 {
-    if (!cmp || owner_data(v)) return false;
+    if (!cmp || !tt_mem_readable((const void *)cmp, 1) || owner_data(v)) return false;
     std::vector<int> idx(v->items.size());
     for (size_t k = 0; k < idx.size(); k++) idx[k] = (int)k;
     /* the items stay where they are while the callback runs: LVM_SORTITEMSEX passes their indices */
     bool ok = tt::merge_sort(idx.data(), idx.size(), [&](int a, int b) {
         if (v->dead || (size_t)a >= v->items.size() || (size_t)b >= v->items.size()) return a < b;
-        return by_index ? cmp((LPARAM)a, (LPARAM)b, data) < 0 : cmp(v->items[(size_t)a].lparam, v->items[(size_t)b].lparam, data) < 0;
+        LPARAM la = by_index ? (LPARAM)a : v->items[(size_t)a].lparam;
+        LPARAM lb = by_index ? (LPARAM)b : v->items[(size_t)b].lparam;
+        tt::AppCall app;
+        return cmp(la, lb, data) < 0;
     });
     if (!ok || v->dead || idx.size() != v->items.size()) return false;
     std::vector<lv_item> sorted; sorted.reserve(idx.size());
@@ -2231,10 +2234,13 @@ int insert_group(listview *v, int at, const void *p, group_compare_t cmp = nullp
     lv_group gr; gr.id = g.iGroupId;
     apply_group(gr, g, n == sizeof g);
     if (cmp) {   /* before the first group that sorts after it; the callbacks may change the groups */
+        if (!tt_mem_readable((const void *)cmp, 1)) return -1;
         int before = 0; bool found = false;
         for (size_t k = 0; k < v->groups.size() && !found; k++) {
             int other = v->groups[k].id;
-            if (cmp(gr.id, other, data) < 0) { before = other; found = true; }
+            int r;
+            { tt::AppCall app; r = cmp(gr.id, other, data); }
+            if (r < 0) { before = other; found = true; }
             if (v->dead) return -1;
         }
         at = found ? group_index(v, before) : -1;
@@ -2310,10 +2316,14 @@ int remove_group(listview *v, int id)
 }
 bool sort_groups(listview *v, group_compare_t cmp, void *data)
 {
-    if (!cmp || !v->group_list) return false;   /* Win11: no group list yet, or freed by LVM_REMOVEALLGROUPS */
+    if (!cmp || !tt_mem_readable((const void *)cmp, 1) || !v->group_list) return false;   /* Win11: no group list yet, or freed by LVM_REMOVEALLGROUPS */
     std::vector<int> ids;
     for (const lv_group &g : v->groups) ids.push_back(g.id);
-    bool ok = tt::merge_sort(ids.data(), ids.size(), [&](int a, int b) { return !v->dead && cmp(a, b, data) < 0; });
+    bool ok = tt::merge_sort(ids.data(), ids.size(), [&](int a, int b) {
+        if (v->dead) return false;
+        tt::AppCall app;
+        return cmp(a, b, data) < 0;
+    });
     if (!ok || v->dead) return false;
     /* the callbacks may have added or removed groups: the survivors in sorted order, new ones after them */
     std::vector<lv_group> out;
