@@ -35,6 +35,7 @@
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
 #include "util/veh_common.h"
+#include "util/vdso.h"
 #include "crt_o.h"
 #include "util/sig_entry.h"
 #include "util/tls_pointer.h"
@@ -1166,19 +1167,7 @@ static void host_ranges_init(void)
         titania_lo = (uintptr_t)o.dlfo_map_start;
         titania_len = (uintptr_t)o.dlfo_map_end - titania_lo;
     }
-    const uint8_t *b = (const uint8_t *)getauxval(AT_SYSINFO_EHDR);
-    if (!b) return;
-    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)b;
-    const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(b + eh->e_phoff);
-    uintptr_t load = 0, lo = 0, hi = 0;
-    for (int i = 0; i < eh->e_phnum; i++) if (ph[i].p_type == PT_LOAD) { load = (uintptr_t)b - ph[i].p_vaddr + ph[i].p_offset; break; }
-    for (int i = 0; i < eh->e_phnum; i++) {
-        if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
-        uintptr_t l = load + ph[i].p_vaddr, h = l + ph[i].p_memsz;
-        if (!lo || l < lo) lo = l;
-        if (h > hi) hi = h;
-    }
-    vdso_lo = lo; vdso_len = hi - lo;
+    tt_vdso_exec_range(&vdso_lo, &vdso_len);
 }
 __thread unsigned short tt_x87_libm_word;   /* crt_x87.h */
 static bool in_host_code(uintptr_t pc)
@@ -2356,8 +2345,8 @@ static ULONG walk_frame_chain_from_impl(void *ctxp, void **callers, ULONG count,
         size_t next_w = 0, pc_w = 0;
         if (!tt_peek_word((const size_t *)ebp, &next_w) || !tt_peek_word((const size_t *)(ebp + 4), &pc_w)) break;
         if (next_w <= ebp) break;
+        pc = (ULONG_PTR)tt_real_return(pc_w, ebp + 4);
         ebp = (ULONG_PTR)next_w;
-        pc = (ULONG_PTR)pc_w;
     }
     return got;
 }

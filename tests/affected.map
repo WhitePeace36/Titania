@@ -12422,3 +12422,12 @@ src/safe_util.cpp                    ^test_h8_w4a_fair_clk_conpty_1440\b
 src/services.cpp                     ^test_h8_w4a_fair_clk_conpty_1440\b
 src/dstorage.cpp                     ^test_h8_w4a_fair_clk_conpty_1440\b
 tests/test_h8_w4a_fair_clk_conpty_1440.c ^test_h8_w4a_fair_clk_conpty_1440\b
+
+# test_h8_w4b_pipe_vdso_1440: Hunt-8 Wave 4B refcounted PipeConnFd, i386 tt_real_return stack walks, unified tt_vdso_exec_range
+src/iocp.cpp                            ^test_h8_w4b_pipe_vdso_1440\b
+src/pipe.cpp                            ^test_h8_w4b_pipe_vdso_1440\b
+src/seh32.cpp                           ^test_h8_w4b_pipe_vdso_1440\b
+src/kernel32.cpp                        ^test_h8_w4b_pipe_vdso_1440\b
+src/syscall.cpp                         ^test_h8_w4b_pipe_vdso_1440\b
+src/util/vdso.h                         ^test_h8_w4b_pipe_vdso_1440\b
+tests/test_h8_w4b_pipe_vdso_1440.c      ^test_h8_w4b_pipe_vdso_1440\b

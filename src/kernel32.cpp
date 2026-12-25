@@ -1923,7 +1923,7 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
         if (!tt_peek_word((const size_t *)ebp, &next_w) || !tt_peek_word((const size_t *)(ebp + 4), &pc_w)) { pc = 0; continue; }
         cur_sp = ebp;
         if (next_w <= ebp) { pc = 0; continue; }            /* frames grow upwards */
-        pc = (ULONG_PTR)pc_w;
+        pc = (ULONG_PTR)tt_real_return(pc_w, ebp + 4);
         ebp = (ULONG_PTR)next_w;
     }
 #endif

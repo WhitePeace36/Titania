@@ -69,6 +69,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include "util/vdso.h"
 #include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -1831,19 +1832,7 @@ static int seg_cb(struct dl_phdr_info *info, size_t, void *arg)
 /* the vDSO's executable segment (its fallback system calls are host code) */
 static void vdso_range(void)
 {
-    const uint8_t *b = (const uint8_t *)getauxval(AT_SYSINFO_EHDR);
-    if (!b) return;
-    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)b;
-    const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(b + eh->e_phoff);
-    uintptr_t load = 0, lo = 0, hi = 0;
-    for (int i = 0; i < eh->e_phnum; i++) if (ph[i].p_type == PT_LOAD) { load = (uintptr_t)b - ph[i].p_vaddr + ph[i].p_offset; break; }
-    for (int i = 0; i < eh->e_phnum; i++) {
-        if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
-        uintptr_t l = load + ph[i].p_vaddr, h = l + ph[i].p_memsz;
-        if (!lo || l < lo) lo = l;
-        if (h > hi) hi = h;
-    }
-    vdso_lo = lo; vdso_len = hi - lo;
+    tt_vdso_exec_range(&vdso_lo, &vdso_len);
 }
 static void sud_init(const char *exe)
 {
@@ -2179,22 +2168,7 @@ static void sud32_init(const char *exe)
     if (const char *env = getenv("TITANIA_SYSCALL_DISPATCH"); env && !strcmp(env, "0")) return;
     extern int tt_anticheat_main_launcher(void);   /* anticheat.cpp: process.cpp named the program's kind already */
     if (tt_anticheat_main_launcher() == 2) { TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n"); return; }
-    const uint8_t *b = (const uint8_t *)getauxval(AT_SYSINFO_EHDR);
-    if (!b) return;
-    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)b;
-    const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(b + eh->e_phoff);
-    uintptr_t load = 0, lo = 0, hi = 0;
-    for (int i = 0; i < eh->e_phnum; i++)
-        if (ph[i].p_type == PT_LOAD) { load = (uintptr_t)b - ph[i].p_vaddr + ph[i].p_offset; break; }
-    for (int i = 0; i < eh->e_phnum; i++) {
-        if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
-        uintptr_t l = load + ph[i].p_vaddr, h = l + ph[i].p_memsz;
-        if (!lo || l < lo) lo = l;
-        if (h > hi) hi = h;
-    }
-    if (hi <= lo) return;
-    vdso32_lo = lo;
-    vdso32_len = hi - lo;
+    if (!tt_vdso_exec_range(&vdso32_lo, &vdso32_len)) return;
     vdso32_vsyscall = (uintptr_t)getauxval(AT_SYSINFO);
     if (sud_probe_prctl(vdso32_lo, vdso32_len) != 0)
         return;

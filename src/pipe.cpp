@@ -754,7 +754,22 @@ static void pipe_complete_apc(OVERLAPPED_ *ov, NTSTATUS st, DWORD bytes, pipe_ap
 }
 }
 
-/* one end of a named pipe (o->u.file.pipe); o->u.file.fd is the connected socket */
+/* refcounted host socket for a pipe connection (H8HP-8): swapped only on connect/disconnect so
+ * overlapped async I/O pins the FD with an atomic refcount instead of per-op fcntl(F_DUPFD_CLOEXEC)+close. */
+struct PipeConnFd {
+    int fd;
+    uint32_t refs;
+};
+void tt_pipe_conn_fd_release(PipeConnFd *cf)
+{
+    if (!cf) return;
+    if (__atomic_sub_fetch(&cf->refs, 1u, __ATOMIC_ACQ_REL) == 0) {
+        if (cf->fd > 2) close(cf->fd);
+        delete cf;
+    }
+}
+
+/* one end of a named pipe (o->u.file.pipe); o->u.file.fd mirrors conn_fd->fd while connected */
 struct tt_pipe {
     ns *n = nullptr;
     int slot = -1;
@@ -803,8 +818,9 @@ struct tt_pipe {
     uint64_t read_gen = 0;           /* atomic, server: slot gen on which a read succeeded (ImpersonateNamedPipeClient) */
     uint64_t cap_tok_serial = 0, cap_tok_gen = 0;   /* client: cached effective token serial for dynamic SQOS */
     pthread_mutex_t fd_lock = PTHREAD_MUTEX_INITIALIZER;
+    PipeConnFd *conn_fd = nullptr;   /* refcounted connected socket (written under fd_lock, read under fd_inflight or fd_lock) */
     uint32_t fd_inflight = 0;        /* threads using a borrowed connected fd (atomic, SEQ_CST) */
-    std::vector<int> fd_retired;     /* disconnected fds deferred until fd_inflight == 0 (under fd_lock) */
+    std::vector<PipeConnFd *> fd_retired; /* disconnected conn_fds deferred until fd_inflight == 0 (under fd_lock) */
     uint32_t fd_nretired = 0;        /* non-zero while fd_retired is non-empty (atomic, SEQ_CST) */
     std::map<std::pair<DWORD, std::string>, std::vector<uint8_t>> attrs; /* Set/GetNamedPipeAttribute, guarded by rl */
     pipe_conn *conn = nullptr;                       /* in-process NPFS pending-write/read coordinator (guarded by fd_lock) */
@@ -885,33 +901,59 @@ void pipe_fd_unref(tt_pipe *p)
 {
     if (__atomic_sub_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST) != 0) return;
     if (!__atomic_load_n(&p->fd_nretired, __ATOMIC_SEQ_CST)) return;
-    std::vector<int> to_close;
+    std::vector<PipeConnFd *> to_release;
     {
         tt::ScopedLock l(p->fd_lock);
         if (!__atomic_load_n(&p->fd_inflight, __ATOMIC_SEQ_CST) && !p->fd_retired.empty()) {
-            to_close.swap(p->fd_retired);
+            to_release.swap(p->fd_retired);
             __atomic_store_n(&p->fd_nretired, 0u, __ATOMIC_SEQ_CST);
         }
     }
-    for (int rfd : to_close) close(rfd);
+    for (PipeConnFd *rcf : to_release) tt_pipe_conn_fd_release(rcf);
 }
-void pipe_retire_fd(tt_pipe *p, int fd)
+void pipe_retire_conn_fd(tt_pipe *p, PipeConnFd *cf)
 {
-    if (fd < 0) return;
-    shutdown(fd, SHUT_RDWR);   /* wake any concurrent poll/recv/send before retiring */
-    if (!__atomic_load_n(&p->fd_inflight, __ATOMIC_SEQ_CST)) { close(fd); return; }
-    std::vector<int> to_close;
+    if (!cf) return;
+    if (cf->fd >= 0) shutdown(cf->fd, SHUT_RDWR);   /* wake any concurrent poll/recv/send before retiring */
+    if (!__atomic_load_n(&p->fd_inflight, __ATOMIC_SEQ_CST)) { tt_pipe_conn_fd_release(cf); return; }
+    std::vector<PipeConnFd *> to_release;
+    bool release_now = false;
     {
         tt::ScopedLock l(p->fd_lock);
-        if (!__atomic_load_n(&p->fd_inflight, __ATOMIC_SEQ_CST)) { close(fd); return; }
-        p->fd_retired.push_back(fd);
-        __atomic_store_n(&p->fd_nretired, (uint32_t)p->fd_retired.size(), __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&p->fd_inflight, __ATOMIC_SEQ_CST)) {
-            to_close.swap(p->fd_retired);
-            __atomic_store_n(&p->fd_nretired, 0u, __ATOMIC_SEQ_CST);
+            release_now = true;
+        } else {
+            p->fd_retired.push_back(cf);
+            __atomic_store_n(&p->fd_nretired, (uint32_t)p->fd_retired.size(), __ATOMIC_SEQ_CST);
+            if (!__atomic_load_n(&p->fd_inflight, __ATOMIC_SEQ_CST)) {
+                to_release.swap(p->fd_retired);
+                __atomic_store_n(&p->fd_nretired, 0u, __ATOMIC_SEQ_CST);
+            }
         }
     }
-    for (int rfd : to_close) close(rfd);
+    if (release_now) tt_pipe_conn_fd_release(cf);
+    for (PipeConnFd *rcf : to_release) tt_pipe_conn_fd_release(rcf);
+}
+int pipe_install_conn_fd(tt_object *o, tt_pipe *p, int fd)
+{
+    if (fd < 0) return -1;
+    PipeConnFd *cf = new (std::nothrow) PipeConnFd{ fd, 1u };
+    if (!cf) { if (fd > 2) close(fd); return -1; }
+    int res = fd;
+    {
+        tt::ScopedLock l(p->fd_lock);
+        PipeConnFd *cur = __atomic_load_n(&p->conn_fd, __ATOMIC_RELAXED);
+        if (cur) {
+            res = cur->fd;
+            delete cf;
+            cf = nullptr;
+        } else {
+            __atomic_store_n(&o->u.file.fd, fd, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&p->conn_fd, cf, __ATOMIC_SEQ_CST);
+        }
+    }
+    if (!cf && fd > 2) close(fd);
+    return res;
 }
 struct PipeFdPin {
     tt_pipe *p = nullptr;
@@ -966,12 +1008,7 @@ int server_fd(tt_object *o, tt_pipe *p)
         if (c >= 0) {
             ns_slot *sl = slot_of(p);
             pipe_apply_bufsize(c, p->message, sl ? sl->out_size : 0);
-            int expected = -1;
-            if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, c, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-                close(c);
-                return expected;
-            }
-            return c;
+            return pipe_install_conn_fd(o, p, c);
         }
         if (errno != EAGAIN && errno != EINTR) break;
         cur = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
@@ -2932,9 +2969,13 @@ void tt_pipe_accept_done(tt_object *o, int fd)
 {
     tt_pipe *p = o->u.file.pipe;
     if (fd >= 0) {
-        if (p) { ns_slot *sl = slot_of(p); pipe_apply_bufsize(fd, p->message, sl ? sl->out_size : 0); }
-        int expected = -1;
-        if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, fd, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) close(fd);
+        if (p) {
+            ns_slot *sl = slot_of(p);
+            pipe_apply_bufsize(fd, p->message, sl ? sl->out_size : 0);
+            pipe_install_conn_fd(o, p, fd);
+        } else {
+            close(fd);
+        }
     }
     if (!p) return;
     if (fd >= 0 && __atomic_load_n(&p->closed, __ATOMIC_SEQ_CST)) end_disconnect(o, p);   /* a connect that completed after the last CloseHandle */
@@ -2973,8 +3014,56 @@ static void wait_accepted(ns *n, int slot, uint64_t gen, uint32_t pending)
         syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
     }
 }
-/* iocp.cpp: pin/unpin a pipe end's connected fd across non-blocking transfers and F_DUPFD_CLOEXEC */
-int tt_pipe_fd_acquire(tt_object *o, DWORD *err_out = nullptr)
+/* iocp.cpp: pin a pipe end's connected socket via refcounted PipeConnFd (zero fcntl/close per async op) */
+PipeConnFd *tt_pipe_conn_fd_acquire(tt_object *o, int *fd_out, DWORD *err_out = nullptr)
+{
+    tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
+    if (!p) return nullptr;
+    auto fail = [&](NTSTATUS st) -> PipeConnFd * {
+        DWORD e = status_error(st ? st : ST_PIPE_DISCONNECTED);
+        if (err_out) *err_out = e;
+        else if (tt_thread_has_teb()) tt_set_last_error(e);
+        return nullptr;
+    };
+    __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
+    PipeConnFd *cf = __atomic_load_n(&p->conn_fd, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(cf != nullptr, 1)) {
+        if (!p->server && client_dropped(p)) {
+            pipe_fd_unref(p);
+            return fail(ST_PIPE_DISCONNECTED);
+        }
+        __atomic_add_fetch(&cf->refs, 1u, __ATOMIC_ACQ_REL);
+        int fd = cf->fd;
+        pipe_fd_unref(p);
+        if (fd_out) *fd_out = fd;
+        return cf;
+    }
+    int fd = -1;   /* a server end takes its connected client here, as ReadFile does (ReadFileEx came first) */
+    NTSTATUS st = end_fd(o, p, &fd);
+    if (!st && fd >= 0) {
+        int cfd = -1;
+        {
+            tt::ScopedLock l(p->fd_lock);
+            cf = p->conn_fd;
+            if (cf && (p->server || !client_dropped(p))) {
+                __atomic_add_fetch(&cf->refs, 1u, __ATOMIC_ACQ_REL);
+                cfd = cf->fd;
+            } else {
+                cf = nullptr;
+            }
+        }
+        pipe_fd_unref(p);
+        if (cf) {
+            if (fd_out) *fd_out = cfd;
+            return cf;
+        }
+        return fail(ST_PIPE_DISCONNECTED);
+    }
+    pipe_fd_unref(p);
+    return fail(st);
+}
+/* internal short-query pin/unpin for pipe_nt_state / tt_pipe_std_info / tt_pipe_query_info */
+static int tt_pipe_fd_acquire(tt_object *o, DWORD *err_out = nullptr)
 {
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
     if (!p) return -1;
@@ -2990,7 +3079,7 @@ int tt_pipe_fd_acquire(tt_object *o, DWORD *err_out = nullptr)
     }
     return fd;
 }
-void tt_pipe_fd_release(tt_object *o)
+static void tt_pipe_fd_release(tt_object *o)
 {
     tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
     if (p) pipe_fd_unref(p);
@@ -5135,7 +5224,10 @@ void tt_pipe_release(tt_object *o)
     p->xpw_q.clear();
     o->u.file.pipe = NULL;
     release_instance(p);
-    for (int rfd : p->fd_retired) close(rfd);
+    PipeConnFd *cf = __atomic_exchange_n(&p->conn_fd, (PipeConnFd *)nullptr, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&o->u.file.fd, -1, __ATOMIC_SEQ_CST);
+    tt_pipe_conn_fd_release(cf);
+    for (PipeConnFd *rcf : p->fd_retired) tt_pipe_conn_fd_release(rcf);
     p->fd_retired.clear();
     if (p->inst_fd >= 0) {
         if (p->n && p->slot >= 0) {
@@ -5430,21 +5522,11 @@ static int install_accepted_fd(tt_object *o, tt_pipe *p, int c)
             return -1;
         }
         pipe_apply_bufsize(c, p->message, s ? s->out_size : 0);
-        int expected = -1;
-        if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, c, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-            unguard(p->n);
-            close(c);
-            return expected;
-        }
+        int res = pipe_install_conn_fd(o, p, c);
         unguard(p->n);
-        return c;
+        return res;
     }
-    int expected = -1;
-    if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, c, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-        close(c);
-        return expected;
-    }
-    return c;
+    return pipe_install_conn_fd(o, p, c);
 }
 static bool server_bind_listen_locked(tt_pipe *p)
 {
@@ -5601,9 +5683,14 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE) & ~ACCEPT_WAIT) wait_accepts(p, NULL);
     guard(p->n);
     if (__atomic_load_n(&p->released, __ATOMIC_ACQUIRE) || s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* another thread's DisconnectNamedPipe */
-    int fd = __atomic_exchange_n(&ref->u.file.fd, -1, __ATOMIC_SEQ_CST);
+    PipeConnFd *disc_cf = nullptr;
+    {
+        tt::ScopedLock fl(p->fd_lock);
+        disc_cf = __atomic_exchange_n(&p->conn_fd, (PipeConnFd *)nullptr, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&ref->u.file.fd, -1, __ATOMIC_SEQ_CST);
+    }
     int queued_fd = -1;
-    if (fd < 0 && s->state == S_CONNECTED && p->listen_fd >= 0) do { queued_fd = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC); } while (queued_fd < 0 && errno == EINTR);   /* queued, never accepted */
+    if (!disc_cf && s->state == S_CONNECTED && p->listen_fd >= 0) do { queued_fd = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC); } while (queued_fd < 0 && errno == EINTR);   /* queued, never accepted */
     /* the client is marked dropped before its connection closes: a read it has waiting wakes to
      * ERROR_PIPE_NOT_CONNECTED, as on Windows (bug: it could see the closed socket first, ERROR_BROKEN_PIPE) */
     __atomic_store_n(&s->disc_gen, s->gen, __ATOMIC_RELEASE);
@@ -5646,7 +5733,7 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
         tt::ScopedLock l(p->fd_lock);
         if (p->conn) { conn_unref(p->conn); p->conn = nullptr; }
     }
-    if (fd >= 0) pipe_retire_fd(p, fd);
+    if (disc_cf) pipe_retire_conn_fd(p, disc_cf);
     if (queued_fd >= 0) { shutdown(queued_fd, SHUT_RDWR); close(queued_fd); }
     { tt::ScopedLock l(p->rl); p->left_drop(); }
     return TRUE;
@@ -5849,13 +5936,18 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(s, F_SETFL, fl & ~O_NONBLOCK);
     pipe_apply_bufsize(s, message, in_size);
     wait_accepted(n, slot, gen, pending);
-    o->u.file.fd = s;
+    o->u.file.fd = -1;
     o->u.file.overlapped = (flags & 0x40000000) != 0;
     o->u.file.access = granted;
     tt_pipe *p = new tt_pipe();
     p->n = n; p->slot = slot; p->gen = gen; p->message = message; p->name = name;   /* byte read mode until SetNamedPipeHandleState */
     p->conn = stashed_conn;
     o->u.file.pipe = p;
+    if (pipe_install_conn_fd(o, p, s) < 0) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     live_pipe_add(o);
     if (stashed_conn) { tt::ScopedLock cl(stashed_conn->mu); stashed_conn->ends[1] = o; }
     HANDLE h = tt_handle_alloc_access(o, granted | (access & 0x01000000u) | 0x00800000u);
@@ -7131,7 +7223,8 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
             }
         }
     } else {
-        o->u.file.fd = conn_fd;
+        o->u.file.fd = -1;
+        if (conn_fd >= 0) pipe_install_conn_fd(o, p, conn_fd);
         if (bundled_inst_fd >= 0) {
             p->inst_fd = bundled_inst_fd;
         } else if (p->server && p->n && p->slot >= 0) {

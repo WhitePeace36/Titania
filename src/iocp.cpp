@@ -1630,8 +1630,9 @@ extern void tt_pipe_accept_done(tt_object *o, int fd);
 extern void tt_pipe_transfer_pends(tt_object *o);
 extern void tt_pipe_transfer_done(tt_object *o);
 extern bool tt_pipe_is_shared(const tt_object *o);
-extern int tt_pipe_fd_acquire(tt_object *o, DWORD *err_out = nullptr);
-extern void tt_pipe_fd_release(tt_object *o);
+struct PipeConnFd;
+extern PipeConnFd *tt_pipe_conn_fd_acquire(tt_object *o, int *fd_out, DWORD *err_out = nullptr);
+extern void tt_pipe_conn_fd_release(PipeConnFd *cf);
 extern uint64_t tt_pipe_read_pend_begin(tt_object *o, DWORD n);
 extern void tt_pipe_read_pend_end(tt_object *o, DWORD n, uint64_t gen);
 extern bool tt_pipe_has_xpw(tt_object *o);
@@ -1647,9 +1648,11 @@ extern PipePeerSync tt_pipe_peer_sync_begin(tt_object *o);
 extern void tt_pipe_peer_sync_end(PipePeerSync &s, bool wrote_any);
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
-/* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
- * a new client brings another; transfers on the object's current fd took the next client's data. */
+/* fd: for named pipes, borrowed from refcounted conn_fd (zero per-op fcntl/close, H8HP-8);
+ * for other handles, the operation's own dup'd fd. DisconnectNamedPipe swaps conn_fd so
+ * transfers on the old connection never read/write the next client's socket. */
 struct pending { tt_object *o; OVERLAPPED_ *ov; void *buf; DWORD n; bool write; int cancel; HANDLE h; int listen_fd = -1; int fd = -1; int accepted = -1;
+                 PipeConnFd *conn_fd = nullptr;
                  completion_t apc = nullptr; tt_thread *thread = nullptr; uint64_t issuer = 0 /* tt_issuer() */; bool cancelled = false;
                  bool finishing = false; /* pend_lock: worker() completes it; it stays listed until the last use of o, ov and the thread */
                  DWORD cancel_status = ST_CANCELLED; /* set with cancelled (pend_lock): a pipe end's last close says PIPE_BROKEN */
@@ -1955,6 +1958,17 @@ inline void clear_busy(pending *p)
     if (__atomic_sub_fetch(&p->o->nt_busy, 1u, __ATOMIC_ACQ_REL) == 0) tt_obj_wake_locked(p->o);
     tt_obj_unlock(p->o);
 }
+inline void release_pending_fd(pending *p)
+{
+    if (p->conn_fd) {
+        tt_pipe_conn_fd_release(p->conn_fd);
+        p->conn_fd = nullptr;
+        p->fd = -1;
+    } else if (p->fd >= 0) {
+        close(p->fd);
+        p->fd = -1;
+    }
+}
 void uring_done(void *ctx)
 {
     pending *p = (pending *)ctx;
@@ -1966,7 +1980,7 @@ void uring_done(void *ctx)
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o, p->n, p->pipe_rd_gen);
     }
     clear_busy(p);
-    if (p->fd >= 0) close(p->fd);
+    release_pending_fd(p);
     delete p;
 }
 void *worker(void *arg)
@@ -2085,7 +2099,7 @@ void *worker(void *arg)
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(p->o, p->n, p->pipe_rd_gen);
     }
     close(p->cancel);
-    if (p->fd >= 0) close(p->fd);
+    release_pending_fd(p);
     inflight_end(p);
     tt_test_io_pause(1);
     tt_object_release(p->o);
@@ -2121,15 +2135,14 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         else if (tt_thread_has_teb()) tt_set_last_error(e);
     };
     struct PipePin {
-        tt_object *o;
-        bool on;
-        ~PipePin() { if (on) tt_pipe_fd_release(o); }
-    } pipe_pin = { o, false };
-    int fd;
+        PipeConnFd *cf = nullptr;
+        ~PipePin() { if (cf) tt_pipe_conn_fd_release(cf); }
+        PipeConnFd *take() { PipeConnFd *r = cf; cf = nullptr; return r; }
+    } pipe_pin;
+    int fd = -1;
     if (is_pipe) {
-        fd = tt_pipe_fd_acquire(o, err_out);
-        if (fd < 0) return 0;   /* error set: listening, disconnected */
-        pipe_pin.on = true;
+        pipe_pin.cf = tt_pipe_conn_fd_acquire(o, &fd, err_out);
+        if (!pipe_pin.cf) return 0;   /* error set: listening, disconnected */
     } else {
         fd = o->u.file.fd;
     }
@@ -2238,7 +2251,12 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (!pipe_quota_wait && !pend_queued(o, write) && (behind || !(is_pipe && write && tt_pipe_xpw_write_busy(o)))) {
         pending *u = new (std::nothrow) pending(probe);
         if (u) {
-            u->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (pipe_pin.cf) {
+                u->conn_fd = pipe_pin.take();
+                u->fd = fd;
+            } else {
+                u->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            }
             if (u->fd >= 0) {
                 if (evless) {
                     __atomic_and_fetch(&o->port_flags, (uint8_t)~0x20u, __ATOMIC_RELEASE);
@@ -2251,7 +2269,8 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                     return -1;
                 }
                 clear_busy(u);
-                close(u->fd);
+                if (u->conn_fd) { pipe_pin.cf = u->conn_fd; u->conn_fd = nullptr; u->fd = -1; }
+                else close(u->fd);
             }
             delete u;
         }
@@ -2265,13 +2284,18 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         set_err(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
-    p->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (pipe_pin.cf) {
+        p->conn_fd = pipe_pin.take();
+        p->fd = fd;
+    } else {
+        p->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    }
     p->cancel = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (p->fd < 0 || p->cancel < 0) {
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("iocp async io: dup/eventfd failed fd=%d cancel=%d errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", p->fd, p->cancel, errno);
         if (p->cancel >= 0) close(p->cancel);
-        if (p->fd >= 0) close(p->fd);
+        release_pending_fd(p);
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
         delete p;
         transfer_done(o, skip_pipe_done);
@@ -2310,7 +2334,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         clear_busy(p);
         transfer_done(o, skip_pipe_done);
         if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen);
-        close(p->cancel); close(p->fd);
+        close(p->cancel); release_pending_fd(p);
         inflight_end(p);
         tt_cancel_finishing(false);
         tt_object_release(o); delete p;
@@ -2332,7 +2356,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         ov_wake_if_needed(ov);
         clear_busy(p);
         if (p->pipe_qw_bytes) { tt_pipe_qw_sub(o, p->pipe_qw_bytes, p->pipe_qw_gen); p->pipe_qw_bytes = 0; }
-        close(p->cancel); close(p->fd); transfer_done(o, skip_pipe_done); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen); inflight_end(p); tt_object_release(o); delete p;
+        close(p->cancel); release_pending_fd(p); transfer_done(o, skip_pipe_done); if (p->pipe_rd_pend) tt_pipe_read_pend_end(o, p->n, p->pipe_rd_gen); inflight_end(p); tt_object_release(o); delete p;
         tt_nosuspend_leave();
         set_err(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
