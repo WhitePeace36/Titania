@@ -19,7 +19,8 @@ static int g_fails;
 #define DIR_RW (STGM_DIRECT | STGM_READWRITE | STGM_SHARE_EXCLUSIVE)
 #define DIR_RD (STGM_DIRECT | STGM_READ | STGM_SHARE_EXCLUSIVE)
 
-typedef struct {
+typedef struct cap_disk cap_disk;
+struct cap_disk {
     ILockBytes iface;
     LONG refs;
     BYTE *buf;
@@ -27,7 +28,8 @@ typedef struct {
     ULONG alloc;
     ULONG cap;
     int sparse_setsize; /* 1: SetSize succeeds like Linux sparse ftruncate, WriteAt enforces cap */
-} cap_disk;
+    HRESULT (*on_write)(cap_disk *d, ULONGLONG at, ULONG n);
+};
 
 static cap_disk *cd(ILockBytes *i) { return (cap_disk *)i; }
 
@@ -77,6 +79,10 @@ static HRESULT WINAPI cd_write(ILockBytes *i, ULARGE_INTEGER at, const void *b, 
 {
     cap_disk *d = cd(i);
     if (put) *put = 0;
+    if (d->on_write) {
+        HRESULT hr = d->on_write(d, at.QuadPart, n);
+        if (FAILED(hr)) return hr;
+    }
     if (at.QuadPart + n < at.QuadPart || at.QuadPart + n > d->cap) return STG_E_MEDIUMFULL;
     if (at.LowPart + n > d->size) {
         HRESULT hr = cd_grow(d, at.LowPart + n);
@@ -341,6 +347,179 @@ static void test_recover_and_commit_small_after_full(void)
     free(d.buf);
 }
 
+/* Review Finding 1: direct-mode v3 FAT -> mini shrink (4096 -> 4095) with no mini-streams yet and 0 free bytes
+ * must NOT overwrite old FAT sectors before mini copy completes. */
+static void test_fat_to_mini_shrink_full(void)
+{
+    cap_disk d;
+    IStorage *root = NULL, *r = NULL;
+    IStream *s = NULL;
+    BYTE blk[4096];
+    ULARGE_INTEGER sz = { { 4095, 0 } };
+    unsigned i;
+    for (i = 0; i < 4096; i++) blk[i] = (BYTE)(((i / 512) + 1) * 31 + (i & 31));
+    disk_init(&d, 0);
+    HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | DIR_RW, 0, &root), S_OK);
+    put_stream(root, L"only4k", blk, sizeof blk);
+    HR(IStorage_Commit(root, STGC_DEFAULT), S_OK);
+    d.cap = d.size; /* 0 free bytes, no minifat_secs or dir[0] mini stream yet */
+    HR(IStorage_OpenStream(root, L"only4k", NULL, DIR_RW, 0, &s), S_OK);
+    HR(IStream_SetSize(s, sz), STG_E_MEDIUMFULL);
+    check_open_stream_eq(s, blk, sizeof blk, "fat_to_mini_shrink_in_session");
+    IStream_Release(s);
+    IStorage_Release(root);
+    HR(StgOpenStorageOnILockBytes(&d.iface, NULL, DIR_RD, NULL, 0, &r), S_OK);
+    if (r) {
+        check_stream_eq(r, L"only4k", blk, sizeof blk, "fat_to_mini_shrink_reopen");
+        IStorage_Release(r);
+    }
+    r = NULL;
+    HR(StgOpenStorageOnILockBytes(&d.iface, NULL, DIR_RW, NULL, 0, &r), S_OK);
+    if (r) IStorage_Release(r);
+    free(d.buf);
+}
+
+/* Review Finding 2: reentrant WriteAt destroying + recreating stream in the same directory slot (ABA)
+ * must NOT cause rollback to attach the destroyed stream's old_chain onto the brand-new stream. */
+static IStorage *g_aba_root;
+static int g_aba_fired;
+static HRESULT aba_on_write(cap_disk *d, ULONGLONG at, ULONG n)
+{
+    (void)d; (void)at; (void)n;
+    if (!g_aba_fired) {
+        IStream *fresh = NULL;
+        g_aba_fired = 1;
+        HR(IStorage_DestroyElement(g_aba_root, L"victim"), S_OK);
+        HR(IStorage_CreateStream(g_aba_root, L"fresh", STGM_CREATE | DIR_RW, 0, 0, &fresh), S_OK);
+        if (fresh) IStream_Release(fresh);
+        return STG_E_MEDIUMFULL;
+    }
+    return S_OK;
+}
+
+static void test_reentrant_destroy_recreate_aba(void)
+{
+    cap_disk d;
+    IStorage *root = seed_doc(&d, 0, 0);
+    IStream *s = NULL;
+    ULONG w = 0;
+    put_stream(root, L"victim", g_small, sizeof g_small);
+    HR(IStorage_Commit(root, STGC_DEFAULT), S_OK);
+    HR(IStorage_OpenStream(root, L"victim", NULL, DIR_RW, 0, &s), S_OK);
+    g_aba_root = root;
+    g_aba_fired = 0;
+    d.on_write = aba_on_write;
+    /* mini -> FAT growth triggers WriteAt -> reentrantly destroys victim & creates empty fresh in same slot -> fails */
+    HR(IStream_Write(s, g_junk, 5000, &w), STG_E_MEDIUMFULL);
+    d.on_write = NULL;
+    CHECK(g_aba_fired == 1, "aba_on_write did not fire");
+    IStream_Release(s);
+    HR(IStorage_Commit(root, STGC_DEFAULT), S_OK);
+    IStorage_Release(root);
+    {
+        IStorage *r = NULL;
+        HR(StgOpenStorageOnILockBytes(&d.iface, NULL, DIR_RD, NULL, 0, &r), S_OK);
+        if (r) {
+            check_stream_eq(r, L"small", g_small, sizeof g_small, "aba_reopen");
+            check_stream_eq(r, L"big", g_big, sizeof g_big, "aba_reopen");
+            check_stream_eq(r, L"fresh", g_tiny, 0, "aba_fresh_must_stay_empty");
+            IStorage_Release(r);
+        }
+        r = NULL;
+        HR(StgOpenStorageOnILockBytes(&d.iface, NULL, DIR_RW, NULL, 0, &r), S_OK);
+        if (r) IStorage_Release(r);
+    }
+    free(d.buf);
+}
+
+/* Review Finding 3: reentrant Commit() during growth that added a DIFAT sector, followed by STG_E_MEDIUMFULL
+ * rollback, must keep hdr_dirty = true so the next flush rewrites DIFAT[0]'s next pointer without leaving
+ * a dangling DIFAT sector on disk. */
+static IStorage *g_difat_root;
+static int g_difat_phase;
+static HRESULT difat_on_write(cap_disk *d, ULONGLONG at, ULONG n)
+{
+    (void)d; (void)at; (void)n;
+    if (g_difat_phase == 1) {
+        g_difat_phase = 2;
+        HR(IStorage_Commit(g_difat_root, STGC_DEFAULT), S_OK);
+        g_difat_phase = 3;
+        return S_OK;
+    }
+    if (g_difat_phase == 3) {
+        g_difat_phase = 4;
+        return STG_E_MEDIUMFULL;
+    }
+    return S_OK;
+}
+
+static void test_reentrant_commit_difat_rollback(void)
+{
+    cap_disk d;
+    IStorage *root = NULL, *r = NULL;
+    IStream *s = NULL;
+    /* 236 FAT sectors (109 header + 127 in difat_secs[0]) * 128 sectors/FAT * 512 B ~= 15.46 MB;
+     * fill 235 FAT sectors (~15.3 MB) first so growing by 256 KB crosses into difat_secs[1]. */
+    const ULONG base_len = 235u * 127u * 512u;
+    const ULONG grow_len = 256u * 1024u;
+    BYTE *buf = (BYTE *)calloc(1, base_len);
+    ULONG w = 0;
+    CHECK(buf != NULL, "oom");
+    if (!buf) return;
+    buf[0] = 0x5A;
+    buf[base_len - 1] = 0xA5;
+    disk_init(&d, 0);
+    HR(StgCreateDocfileOnILockBytes(&d.iface, STGM_CREATE | DIR_RW, 0, &root), S_OK);
+    HR(IStorage_CreateStream(root, L"huge_base", STGM_CREATE | DIR_RW, 0, 0, &s), S_OK);
+    HR(IStream_Write(s, buf, base_len, &w), S_OK);
+    CHECK(w == base_len, "base write short");
+    HR(IStorage_Commit(root, STGC_DEFAULT), S_OK);
+    /* Grow by 256 KB to push fat_secs past 236 (allocating difat_secs[1]); first WriteAt commits, next fails */
+    g_difat_root = root;
+    g_difat_phase = 1;
+    d.on_write = difat_on_write;
+    HR(IStream_Write(s, buf, grow_len, &w), STG_E_MEDIUMFULL);
+    d.on_write = NULL;
+    CHECK(g_difat_phase == 4, "difat_on_write phase=%d", g_difat_phase);
+    IStream_Release(s);
+    HR(IStorage_Commit(root, STGC_DEFAULT), S_OK);
+    IStorage_Release(root);
+    /* Verify DIFAT[0]'s next pointer on disk was rewritten to ENDOFCHAIN (0xFFFFFFFE), not left dangling */
+    {
+        DWORD difat0 = 0, difat0_next = 0;
+        memcpy(&difat0, d.buf + 0x44, 4);
+        CHECK(difat0 < 0xFFFFFFF0u && ((ULONGLONG)(difat0 + 2) * 512u) <= d.size, "difat0=%lu out of bounds (size=%lu)", (unsigned long)difat0, (unsigned long)d.size);
+        if (difat0 < 0xFFFFFFF0u && ((ULONGLONG)(difat0 + 2) * 512u) <= d.size) {
+            memcpy(&difat0_next, d.buf + (difat0 + 1) * 512u + 508u, 4);
+            CHECK(difat0_next == 0xFFFFFFFEu, "difat0 next=0x%08lx, want ENDOFCHAIN (0xFFFFFFFE)", (unsigned long)difat0_next);
+        }
+    }
+    HR(StgOpenStorageOnILockBytes(&d.iface, NULL, DIR_RD, NULL, 0, &r), S_OK);
+    if (r) {
+        IStream *rs = NULL;
+        STATSTG st = { 0 };
+        BYTE first = 0, last = 0;
+        LARGE_INTEGER pos;
+        HR(IStorage_OpenStream(r, L"huge_base", NULL, DIR_RD, 0, &rs), S_OK);
+        if (rs) {
+            HR(IStream_Stat(rs, &st, STATFLAG_NONAME), S_OK);
+            CHECK(st.cbSize.QuadPart == base_len, "difat_rollback size=%llu want=%lu", (unsigned long long)st.cbSize.QuadPart, (unsigned long)base_len);
+            HR(IStream_Read(rs, &first, 1, &w), S_OK);
+            pos.QuadPart = base_len - 1;
+            HR(IStream_Seek(rs, pos, STREAM_SEEK_SET, NULL), S_OK);
+            HR(IStream_Read(rs, &last, 1, &w), S_OK);
+            CHECK(first == 0x5A && last == 0xA5, "difat_rollback sentinel %02x/%02x", first, last);
+            IStream_Release(rs);
+        }
+        IStorage_Release(r);
+    }
+    r = NULL;
+    HR(StgOpenStorageOnILockBytes(&d.iface, NULL, DIR_RW, NULL, 0, &r), S_OK);
+    if (r) IStorage_Release(r);
+    free(buf);
+    free(d.buf);
+}
+
 int main(void)
 {
     init_patterns();
@@ -354,6 +533,9 @@ int main(void)
     test_flush_new_dir_sector_full(0);
     test_flush_new_dir_sector_full(1);
     test_recover_and_commit_small_after_full();
+    test_fat_to_mini_shrink_full();
+    test_reentrant_destroy_recreate_aba();
+    test_reentrant_commit_difat_rollback();
 
     CoUninitialize();
     if (g_fails) {
