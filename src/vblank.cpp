@@ -336,9 +336,10 @@ void tt_vblank_wait(int mon, int64_t after_ns)
 }
 
 /* Unified vertical timing + scanline computation (TIME-11: shared by D3DKMTGetScanLine and DirectDraw).
- * The vblank grid's instant (v.last_ns, where tt_vblank_wait returns) is the start of vertical blank:
- * lines [0..blank) of the period are in vertical blank (reported as vactive + pos), and [blank..vtotal)
- * are the visible active lines [0..vactive). Packed timing cache: vactive 16 | vtotal 16 | mhz 20 | name hash 12. */
+ * The vblank grid's instant (v.last_ns, where tt_vblank_wait returns) fires inside vertical blank with
+ * post_vsync lines remaining before active line 0: [0..post_vsync) maps to [vtotal - post_vsync..vtotal)
+ * (in_vb = true), then [0..vactive) active scan and [vactive..vtotal - post_vsync) front porch (in_vb = true).
+ * Packed timing cache: vactive 16 | vtotal 16 | mhz 20 | name hash 12. */
 static uint64_t vtiming_cache[16];
 static void vblank_vtiming(int mon, uint32_t vactive_override, uint32_t *vactive, uint32_t *vtotal)
 {
@@ -379,9 +380,17 @@ void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool
     tt_vblank_info v;
     int64_t now = mono_ns();
     tt_vblank_query(mon, now, &v);
-    uint64_t pos = v.period_ns > 0 ? (uint64_t)(now - v.last_ns) * vtotal / (uint64_t)v.period_ns : 0;
+    uint64_t pos = (v.period_ns > 0 && now > v.last_ns) ? (uint64_t)(now - v.last_ns) * vtotal / (uint64_t)v.period_ns : 0;
     if (pos >= vtotal) pos = vtotal - 1;
     uint32_t blank = vtotal - vactive;
-    if (pos < blank) { *in_vb = true; *line = vactive + (uint32_t)pos; }
-    else { *in_vb = false; *line = (uint32_t)pos - blank; }
+    uint32_t post_vsync = vtotal / 60;
+    if (post_vsync < 1) post_vsync = 1;
+    if (post_vsync > blank) post_vsync = blank;
+    if (pos < post_vsync) {
+        *in_vb = true;
+        *line = vtotal - post_vsync + (uint32_t)pos;
+    } else {
+        *line = (uint32_t)pos - post_vsync;
+        *in_vb = (*line >= vactive);
+    }
 }

@@ -2585,6 +2585,28 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
     if (!code) return null_arg_fault(1);   /* Win11: unchecked, like GetEvent, GetRate, GetCapabilities */
     *code = 0;
     Graph::Pin pin(g);
+    struct timespec ts = {};
+    if (ms != -1) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t add_ns = (uint64_t)(DWORD)ms * 1000000ULL + (uint64_t)ts.tv_nsec;
+        ts.tv_sec += (time_t)(add_ns / 1000000000ULL);
+        ts.tv_nsec = (long)(add_ns % 1000000000ULL);
+    }
+    if (g->is_run_pending() && ms != 0) {
+        /* Wait briefly for fast local-file filters to finish cueing after Run() without answering
+         * sent messages (PLY-1); a never-cueing graph still returns VFW_E_WRONG_STATE promptly. */
+        struct timespec cue_ts = {};
+        clock_gettime(CLOCK_MONOTONIC, &cue_ts);
+        uint64_t cue_ms = (ms == -1 || (DWORD)ms > 150u) ? 150u : (DWORD)ms;
+        uint64_t cue_ns = cue_ms * 1000000ULL + (uint64_t)cue_ts.tv_nsec;
+        cue_ts.tv_sec += (time_t)(cue_ns / 1000000000ULL);
+        cue_ts.tv_nsec = (long)(cue_ns % 1000000000ULL);
+        tt::ScopedLock al(g->async_lock_);
+        while (g->run_pending_ && __atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) == State_Running) {
+            if (pthread_cond_clockwait(&g->async_cond_, &g->async_lock_, CLOCK_MONOTONIC, &cue_ts) == ETIMEDOUT)
+                break;
+        }
+    }
     {
         tt::CallLock l(&g->lock_);
         if (g->state_ != State_Running || g->is_run_pending()) return VFW_E_WRONG_STATE;
@@ -2594,13 +2616,6 @@ HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
     if (g->completion_consumed_ && !nonotify0) {
         pthread_mutex_unlock(&g->ev_lock_);
         return VFW_E_WRONG_STATE;
-    }
-    struct timespec ts = {};
-    if (ms != -1) {
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t add_ns = (uint64_t)(DWORD)ms * 1000000ULL + (uint64_t)ts.tv_nsec;
-        ts.tv_sec += (time_t)(add_ns / 1000000000ULL);
-        ts.tv_nsec = (long)(add_ns % 1000000000ULL);
     }
     while (!g->completion_) {
         if (__atomic_load_n(&g->state_, __ATOMIC_ACQUIRE) != State_Running) break;

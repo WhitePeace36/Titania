@@ -2329,7 +2329,7 @@ public:
         else if (sub == MEDIASUBTYPE_UYVY_r) { fmt = D3DFMT_UYVY; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; }
         else if (sub == MEDIASUBTYPE_YUY2) { fmt = D3DFMT_YUY2; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; }
         else if (sub == MEDIASUBTYPE_YV12) { fmt = D3DFMT_YV12; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; }
-        else { fmt = D3DFMT_X8R8G8B8; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; try_flags[ntry++] = VMR9AllocFlag_TextureSurface; try_flags[ntry++] = VMR9AllocFlag_3DRenderTarget; }
+        else { fmt = D3DFMT_X8R8G8B8; try_flags[ntry++] = VMR9AllocFlag_3DRenderTarget; try_flags[ntry++] = VMR9AllocFlag_OffscreenSurface; try_flags[ntry++] = VMR9AllocFlag_TextureSurface; }
         info.Format = fmt;
         auto *a9 = static_cast<IVMRSurfaceAllocator9_ *>(alloc_b->p);
         if (need_pres) {

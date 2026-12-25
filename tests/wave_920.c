@@ -18,6 +18,8 @@ static int g_fail = 0;
 #define MF_E_NOT_FOUND_                ((HRESULT)0xC00D36D5u)
 #define MF_E_INVALIDREQUEST_           ((HRESULT)0xC00D36B2u)
 #define MF_E_INVALIDSTREAMNUMBER_      ((HRESULT)0xC00D36B3u)
+#define MF_E_INVALIDMEDIATYPE_         ((HRESULT)0xC00D36B4u)
+#define MF_E_NOT_INITIALIZED_          ((HRESULT)0xC00D36B6u)
 #define MF_E_TRANSFORM_TYPE_NOT_SET_   ((HRESULT)0xC00D6D60u)
 #define CO_E_NOTINITIALIZED_           ((HRESULT)0x800401F0u)
 
@@ -32,6 +34,8 @@ static const GUID IID_IMFVideoDisplayControl_ = { 0xa490b1e4, 0xab84, 0x4d31, { 
 static const GUID IID_IMFClockStateSink_ = { 0xf6696e82, 0x74f7, 0x4f3d, { 0xa1, 0x78, 0x8a, 0x5e, 0x09, 0xc3, 0x65, 0x9f } };
 static const GUID IID_IMFMediaSource_ = { 0x279a808d, 0xaec7, 0x40c8, { 0x9c, 0x6b, 0xa6, 0xb4, 0x92, 0xc7, 0x8a, 0x66 } };
 static const GUID IID_IDirect3DDevice9_ = { 0xd0223b96, 0xbf7a, 0x43fd, { 0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb } };
+static const GUID IID_IDirect3DDeviceManager9_ = { 0xa0cade0f, 0x06d5, 0x4cf4, { 0xa1, 0xc7, 0xf3, 0xcd, 0xd7, 0x25, 0xaa, 0x75 } };
+static const GUID MR_VIDEO_ACCELERATION_SERVICE_ = { 0xefef5175, 0x5c7d, 0x4ce2, { 0xbb, 0xbd, 0x34, 0xff, 0x8b, 0xca, 0x65, 0x54 } };
 
 static const GUID CLSID_VideoProcessorMFT_ = { 0x88753b26, 0x5b24, 0x49bd, { 0xb2, 0xe7, 0x0c, 0x44, 0x5c, 0x78, 0xc9, 0x82 } };
 static const GUID CLSID_CColorConvertDMO_ = { 0x98230571, 0x0087, 0x4204, { 0xb0, 0x20, 0x32, 0x82, 0x53, 0x8e, 0x57, 0xd3 } };
@@ -341,7 +345,21 @@ static void test_mf_topology_and_types(void)
     com_release(vmt);
 
     /* 6. EVR mixer GetOutputAvailableType + presenter checks + MFGetService */
-    void *mixer = NULL, *pres = NULL, *vdc = NULL, *imt = NULL, *omt = NULL;
+    void *mixer = NULL, *pres = NULL, *vdc = NULL, *dm9 = NULL, *imt = NULL, *omt = NULL;
+    CHECK(pCreatePres(NULL, &IID_IDirect3DDevice9_, &IID_IMFVideoPresenter_, &pres) == S_OK, "MFCreateVideoPresenter");
+    CHECK(VT_CALL(pres, 8, HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR), 1 /* INVALIDATEMEDIATYPE */, 0) == MF_E_INVALIDREQUEST_,
+          "Presenter INVALIDATEMEDIATYPE without mixer");
+    void *svc_probe = (void *)(uintptr_t)0xdeadbeef;
+    CHECK(pGetSvc(pres, NULL, NULL, &svc_probe) == E_INVALIDARG && svc_probe == NULL, "MFGetService(pres, NULL, NULL, &out) -> E_INVALIDARG");
+    CHECK(com_qi(pres, &IID_IMFVideoDisplayControl_, &vdc) == S_OK, "QI IMFVideoDisplayControl");
+    RECT drc = { 0, 0, 10, 10 }, bad_drc = { 20, 20, 10, 10 };
+    struct { float l, t, r, b; } good_src = { 0.0f, 0.0f, 1.0f, 1.0f };
+    CHECK(VT_CALL(vdc, 5, HRESULT (WINAPI *)(void *, const void *, const RECT *), NULL, &drc) == E_POINTER,
+          "SetVideoPosition(NULL, &rc) before SetVideoWindow");
+    CHECK(VT_CALL(vdc, 5, HRESULT (WINAPI *)(void *, const void *, const RECT *), &good_src, &bad_drc) == E_POINTER,
+          "SetVideoPosition(&src, &bad_dst) before SetVideoWindow checks hwnd first");
+    com_release(vdc);
+
     CHECK(pCreateMixer(NULL, &IID_IDirect3DDevice9_, &IID_IMFTransform_, &mixer) == S_OK, "MFCreateVideoMixer");
     CHECK(VT_CALL(mixer, 14, HRESULT (WINAPI *)(void *, DWORD, DWORD, void **), 0, 0, &omt) == MF_E_TRANSFORM_TYPE_NOT_SET_,
           "Mixer GetOutputAvailableType before SetInputType");
@@ -351,6 +369,18 @@ static void test_mf_topology_and_types(void)
     CHECK(VT_CALL(imt, 22, HRESULT (WINAPI *)(void *, const GUID *, UINT64), &MF_MT_FRAME_SIZE_, ((UINT64)640 << 32) | 480) == S_OK, "in 640x480");
     struct { int16_t fx, x, fy, y; LONG cx, cy; } ap = { 0, 0, 0, 0, 100, 200 };
     CHECK(VT_CALL(imt, 26, HRESULT (WINAPI *)(void *, const GUID *, const BYTE *, UINT32), &MF_MT_GEOMETRIC_APERTURE_, (const BYTE *)&ap, sizeof ap) == S_OK, "in aperture");
+    CHECK(VT_CALL(mixer, 15, HRESULT (WINAPI *)(void *, DWORD, void *, DWORD), 0, imt, 0) == MF_E_NOT_INITIALIZED_,
+          "Mixer SetInputType before MFT_MESSAGE_SET_D3D_MANAGER");
+    CHECK(pGetSvc(pres, &MR_VIDEO_ACCELERATION_SERVICE_, &IID_IDirect3DDeviceManager9_, &dm9) == S_OK && dm9,
+          "Presenter GetService IDirect3DDeviceManager9");
+    if (dm9) {
+        CHECK(VT_CALL(mixer, 23, HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR), 2 /* MFT_MESSAGE_SET_D3D_MANAGER */, (ULONG_PTR)dm9) == S_OK,
+              "Mixer MFT_MESSAGE_SET_D3D_MANAGER");
+        com_release(dm9);
+    }
+    CHECK(VT_CALL(mixer, 15, HRESULT (WINAPI *)(void *, DWORD, void *, DWORD), 0, imt, 0) == MF_E_INVALIDMEDIATYPE_,
+          "Mixer SetInputType without MF_MT_ALL_SAMPLES_INDEPENDENT");
+    CHECK(VT_CALL(imt, 21, HRESULT (WINAPI *)(void *, const GUID *, UINT32), &MF_MT_ALL_SAMPLES_INDEPENDENT_, 1) == S_OK, "in ALL_SAMPLES_INDEPENDENT");
     CHECK(VT_CALL(mixer, 15, HRESULT (WINAPI *)(void *, DWORD, void *, DWORD), 0, imt, 0) == S_OK, "Mixer SetInputType");
     CHECK(VT_CALL(mixer, 14, HRESULT (WINAPI *)(void *, DWORD, DWORD, void **), 0, 0, &omt) == S_OK && omt, "Mixer GetOutputAvailableType");
     if (omt) {
@@ -364,24 +394,10 @@ static void test_mf_topology_and_types(void)
         CHECK(VT_CALL(omt, 7, HRESULT (WINAPI *)(void *, const GUID *, UINT32 *), &MF_MT_INTERLACE_MODE_, &oil) == S_OK && oil == 2, "Mixer INTERLACE_MODE");
         com_release(omt);
     }
-    void *svc_probe = (void *)(uintptr_t)0xdeadbeef;
+    svc_probe = (void *)(uintptr_t)0xdeadbeef;
     CHECK(pGetSvc(mixer, NULL, NULL, NULL) == E_POINTER, "MFGetService(mixer, NULL, NULL, NULL) -> E_POINTER");
     CHECK(pGetSvc(mixer, NULL, NULL, &svc_probe) == E_INVALIDARG && svc_probe == NULL, "MFGetService(mixer, NULL, NULL, &out) -> E_INVALIDARG");
-    com_release(imt); com_release(mixer);
-
-    CHECK(pCreatePres(NULL, &IID_IDirect3DDevice9_, &IID_IMFVideoPresenter_, &pres) == S_OK, "MFCreateVideoPresenter");
-    CHECK(VT_CALL(pres, 8, HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR), 1 /* INVALIDATEMEDIATYPE */, 0) == MF_E_INVALIDREQUEST_,
-          "Presenter INVALIDATEMEDIATYPE without mixer");
-    svc_probe = (void *)(uintptr_t)0xdeadbeef;
-    CHECK(pGetSvc(pres, NULL, NULL, &svc_probe) == E_INVALIDARG && svc_probe == NULL, "MFGetService(pres, NULL, NULL, &out) -> E_INVALIDARG");
-    CHECK(com_qi(pres, &IID_IMFVideoDisplayControl_, &vdc) == S_OK, "QI IMFVideoDisplayControl");
-    RECT drc = { 0, 0, 10, 10 }, bad_drc = { 20, 20, 10, 10 };
-    struct { float l, t, r, b; } good_src = { 0.0f, 0.0f, 1.0f, 1.0f };
-    CHECK(VT_CALL(vdc, 5, HRESULT (WINAPI *)(void *, const void *, const RECT *), NULL, &drc) == E_POINTER,
-          "SetVideoPosition(NULL, &rc) before SetVideoWindow");
-    CHECK(VT_CALL(vdc, 5, HRESULT (WINAPI *)(void *, const void *, const RECT *), &good_src, &bad_drc) == E_POINTER,
-          "SetVideoPosition(&src, &bad_dst) before SetVideoWindow checks hwnd first");
-    com_release(vdc); com_release(pres);
+    com_release(imt); com_release(mixer); com_release(pres);
 
     void *svc_out = (void *)(uintptr_t)0xdeadbeef;
     CHECK(pGetSvc(NULL, NULL, NULL, &svc_out) == E_POINTER && svc_out == (void *)(uintptr_t)0xdeadbeef, "MFGetService(NULL) preserves out");

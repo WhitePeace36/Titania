@@ -30,6 +30,7 @@
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
 #include "util/v4l2_cam.h"
+#include "util/win_id.h"
 #include <algorithm>
 #include <deque>
 #include <new>
@@ -161,7 +162,7 @@ public:
 ULONGLONG next_node_id(void)
 {
     static ULONGLONG counter;
-    return ((ULONGLONG)(DWORD)getpid() << 32) | __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+    return ((ULONGLONG)tt_win_id(tt_self_pid()) << 32) | __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
 }
 ULONGLONG next_topo_id(void)
 {
