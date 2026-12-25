@@ -2484,10 +2484,14 @@ bool compact(int hive)
     destroy_children(&fresh);
     /* the new log is written before the snapshot is replaced, so that only renames are left then: they need no space */
     std::string next = lpath + ".new";
+    FileId new_snap;
     if (ok) {
         if (reg.gen) __atomic_store_n(&reg.gen[3 + hive], 1, __ATOMIC_RELEASE);
         ok = tt_write_file_atomic(next.c_str(), body.data(), body.size(), 0644, false) && tt_write_file_atomic(path.c_str(), sbuf, slen, 0644, true);
-        if (!ok) { err = errno; unlink(next.c_str()); }
+        /* Capture the snapshot's FileId right after its rename, before log rename / reg_wrlock, so an
+         * external rewrite (e.g. Lutris) in between is never stamped as our own compaction (REGSP-7). */
+        if (ok) new_snap = file_id(path);
+        else { err = errno; unlink(next.c_str()); }
     }
     int log_err = ok && rename(next.c_str(), lpath.c_str()) ? errno : 0;
     free(sbuf);
@@ -2502,7 +2506,7 @@ bool compact(int hive)
 
     if (!ok) { tt_log("registry: cannot write %s: %s\n", path.c_str(), strerror(err ? err : ENOMEM)); return false; }
     if (!log_err && reg.gen) __atomic_store_n(&reg.gen[3 + hive], 0, __ATOMIC_RELEASE);
-    h.snap = file_id(path); h.epoch = epoch;
+    h.snap = new_snap; h.epoch = epoch;
     if (reg.gen) __atomic_store_n(&reg.gen[9 + hive], stamp(h.snap), __ATOMIC_RELEASE);
     if (!log_err) log_err = open_log(hive);
     set_limit(h, (off_t)body.size());   /* (a loaded hive's keys may fill more than COMPACT_AT) */

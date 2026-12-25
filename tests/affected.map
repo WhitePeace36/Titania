@@ -12651,3 +12651,8 @@ src/ole32_ext.cpp                    ^test_h9_w4a1_com_lock_1440\b
 src/combase_winrt_co_ext.cpp         ^test_h9_w4a1_com_lock_1440\b
 src/winrt_classes_ext.cpp            ^test_h9_w4a1_com_lock_1440\b
 tests/test_h9_w4a1_com_lock_1440.c   ^test_h9_w4a1_com_lock_1440\b
+# test_backlog_p1_perf_1440: RSL2-9, REGSP-7, STREAM-6, PRACE-2(uring)
+src/p2_web_script_classes.cpp        ^test_backlog_p1_perf_1440\b
+src/registry.cpp                     ^test_backlog_p1_perf_1440\b
+src/uring.cpp                        ^test_backlog_p1_perf_1440\b
+tests/test_backlog_p1_perf_1440.c    ^test_backlog_p1_perf_1440\b

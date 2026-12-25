@@ -252,11 +252,17 @@ struct cs_range { uint64_t off, len; };
 struct cs_stat { uint64_t nr_cache, nr_dirty, nr_writeback, nr_evicted, nr_recently_evicted; };
 bool no_cachestat;   /* the kernel has no cachestat (ENOSYS) */
 
-/* Is [off, off + n), clipped at the end of the file, in the page cache? whole false: asks for its last page only (a range is
- * read ahead from its start on). -1: cannot tell. off + n fits off_t, n is not 0. */
+/* Is [off, off + n), clipped at the end of the file, in the page cache? whole false: probes the last page first,
+ * and when present also the first and middle pages (STREAM-6: a neighbouring block sharing only the last page
+ * must not stall the caller thread). -1: cannot tell. off + n fits off_t, n is not 0. */
 [[gnu::noinline]] int in_page_cache(int fd, uint64_t off, uint64_t n, bool whole)
 {
     if (__atomic_load_n(&no_cachestat, __ATOMIC_RELAXED)) return -1;
+    auto probe_one = [&](uint64_t at) -> int {
+        cs_range cr = { at, 1 }; cs_stat cs = {};
+        if (syscall(__NR_cachestat, fd, &cr, &cs, 0) < 0) return -1;
+        return cs.nr_cache ? 1 : 0;
+    };
     for (uint64_t end = off + n;;) {
         uint64_t from = whole ? off : end - 1;
         cs_range cr = { from, end - from }; cs_stat cs = {};
@@ -264,7 +270,20 @@ bool no_cachestat;   /* the kernel has no cachestat (ENOSYS) */
             if (errno == ENOSYS) __atomic_store_n(&no_cachestat, true, __ATOMIC_RELAXED);
             return -1;
         }
-        if (cs.nr_cache >= (end - 1) / page_size - from / page_size + 1) return 1;
+        if (cs.nr_cache >= (end - 1) / page_size - from / page_size + 1) {
+            if (whole) return 1;
+            const uint64_t first_pg = off / page_size, last_pg = (end - 1) / page_size;
+            if (first_pg < last_pg) {
+                int r = probe_one(off);
+                if (r <= 0) return r;
+                const uint64_t mid = off + (end - off) / 2, mid_pg = mid / page_size;
+                if (mid_pg > first_pg && mid_pg < last_pg) {
+                    r = probe_one(mid);
+                    if (r <= 0) return r;
+                }
+            }
+            return 1;
+        }
         if (whole && !cs.nr_cache) return 0;   /* (also behind the end of the file: the ring finds that out) */
         struct stat st;
         if (fstat(fd, &st) < 0) return -1;
@@ -478,25 +497,20 @@ void *tt_uring_reaper(void *arg)
             DWORD stop = 0;   /* the transfer ended part way: cancelled, or the rest could not be queued */
             if (cow_retry) {
                 x->cow_retried = true;
-                if (tt_vm_cow_materialize(x->buf + x->got, x->n - x->got)) {
-                    submit_res sr;
-                    {
-                        tt::ScopedLock l(R.sq_lock);
-                        sr = submit_locked(R, IORING_OP_READ, x->fd, (uint64_t)(uintptr_t)(x->buf + x->got),
-                                           part(x->n - x->got, false), x->off + x->got, x->id, 0, x, &cqe_buf);
-                    }
-                    if (sr == SUBMIT_OK) continue;
-                    {
-                        tt::ScopedLock l(pending_lock);
-                        erase_pending_locked(x);
-                        if ((cancelled = (sr == SUBMIT_CANCELLED || __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)))) tt_cancel_finishing(true);
-                    }
-                    stop = cancelled ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
-                } else {
+                (void)tt_vm_cow_materialize(x->buf + x->got, x->n - x->got);   /* PRACE-2: retry once even if another thread materialized first */
+                submit_res sr;
+                {
+                    tt::ScopedLock l(R.sq_lock);
+                    sr = submit_locked(R, IORING_OP_READ, x->fd, (uint64_t)(uintptr_t)(x->buf + x->got),
+                                       part(x->n - x->got, false), x->off + x->got, x->id, 0, x, &cqe_buf);
+                }
+                if (sr == SUBMIT_OK) continue;
+                {
                     tt::ScopedLock l(pending_lock);
                     erase_pending_locked(x);
-                    if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
+                    if ((cancelled = (sr == SUBMIT_CANCELLED || __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)))) tt_cancel_finishing(true);
                 }
+                stop = cancelled ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
             }
             if (cont && !x->write && (x->off + x->got + (DWORD)c.res) % page_size != 0) {
                 struct stat st;
@@ -558,7 +572,8 @@ void *tt_uring_reaper(void *arg)
         ssize_t k;
         if (rfail_hook) { k = -1; errno = EIO; }
         else do k = pread(fd, buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
-        if (k < 0 && errno == EFAULT && tt_vm_cow_materialize(buf + (DWORD)r, n - (DWORD)r)) {
+        if (k < 0 && errno == EFAULT) {
+            (void)tt_vm_cow_materialize(buf + (DWORD)r, n - (DWORD)r);   /* PRACE-2 */
             do k = pread(fd, buf + (DWORD)r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
         }
         if (k < 0) return -1;
@@ -600,7 +615,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     else if (!always) {
         do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
         while (r < 0 && errno == EINTR);
-        if (r < 0 && !write && errno == EFAULT && tt_vm_cow_materialize(buf, iov.iov_len)) {
+        if (r < 0 && !write && errno == EFAULT) {
+            (void)tt_vm_cow_materialize(buf, iov.iov_len);   /* PRACE-2 */
             do r = preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT); while (r < 0 && errno == EINTR);
         }
     }
@@ -625,7 +641,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         if (!(waits & tt::SyncIo::NO_NOWAIT)) waits = learn_no_nowait(o, fd);
         if ((waits & FILE_IN_MEMORY) || !fits() || in_page_cache(fd, off, n, true) > 0) {
             do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
-            if (r < 0 && errno == EFAULT && tt_vm_cow_materialize(buf, iov.iov_len)) {
+            if (r < 0 && errno == EFAULT) {
+                (void)tt_vm_cow_materialize(buf, iov.iov_len);   /* PRACE-2 */
                 do r = pread(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR);
             }
             if (r > 0 && (DWORD)r < n) r = rest_of_read(fd, (char *)buf, n, r, off);

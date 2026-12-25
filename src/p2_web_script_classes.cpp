@@ -36113,11 +36113,15 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
                    1 | 2 | 4 /* FILE_SHARE_READ|WRITE|DELETE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (hf == (HANDLE)(LONG_PTR)-1) return false;
     std::vector<uint8_t> file;
-    uint8_t tmp[16384];
-    DWORD got = 0;
-    while (rf(hf, tmp, sizeof(tmp), &got, nullptr) && got > 0) {
-        if (file.size() + got > kMaxXmlBytes) { ch(hf); return false; }
-        file.insert(file.end(), tmp, tmp + got);
+    {
+        /* Heap-allocate I/O scratch buffer so chm_read_object stays far under SCRIPT_STACK_KEEP (RSL2-9). */
+        std::unique_ptr<uint8_t[]> tmp(new (std::nothrow) uint8_t[16384]);
+        if (!tmp) { ch(hf); return false; }
+        DWORD got = 0;
+        while (rf(hf, tmp.get(), 16384, &got, nullptr) && got > 0) {
+            if (file.size() + got > kMaxXmlBytes) { ch(hf); return false; }
+            file.insert(file.end(), tmp.get(), tmp.get() + got);
+        }
     }
     ch(hf);
 
@@ -36245,7 +36249,8 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     if (end_frame - aligned_start >= 4096) return false;
     out->clear();
     out->reserve((size_t)ent.sz);
-    uint8_t fbuf[32768];
+    std::unique_ptr<uint8_t[]> fbuf(new (std::nothrow) uint8_t[32768]);
+    if (!fbuf) return false;
     tt_lzx lzx;
     for (uint64_t fi = aligned_start; fi <= end_frame; fi++) {
         uint64_t comp_off = 0;
@@ -36261,11 +36266,11 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
         uint64_t frame_pos = fi * frame_len;
         size_t ulen = (size_t)std::min<uint64_t>(frame_len, uncomp_len - frame_pos);
         if ((fi % reset_frames) == 0 && !lzx.init(win_bits)) return false;
-        if (!lzx.frame(ct_p + comp_off, comp_len, fbuf, ulen)) return false;
+        if (!lzx.frame(ct_p + comp_off, comp_len, fbuf.get(), ulen)) return false;
         if (fi >= start_frame) {
             size_t slice_lo = (ent.off > frame_pos) ? (size_t)(ent.off - frame_pos) : 0;
             size_t slice_hi = (size_t)std::min<uint64_t>(ulen, ent.off + ent.sz - frame_pos);
-            out->insert(out->end(), fbuf + slice_lo, fbuf + slice_hi);
+            out->insert(out->end(), fbuf.get() + slice_lo, fbuf.get() + slice_hi);
         }
     }
     return out->size() == (size_t)ent.sz;
