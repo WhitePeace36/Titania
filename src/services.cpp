@@ -61,8 +61,9 @@
 #include "util/known_wait.h"
 #include "util/win_id.h"
 #include "util/guest_probe.h"
-#include "util/sd_probe.h"
+#include "util/read_once.h"
 #include "util/unwind_undo.h"
+#include "security_internal.h"
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
 
 #define ERROR_INSUFFICIENT_BUFFER_ 122
@@ -3769,6 +3770,8 @@ struct disp_state {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     bool wide = true;
     int stop_fd = -1;
+    int ls = -1;
+    std::string sun_path;
     std::vector<std::pair<std::string, void *>> table;
     std::vector<running *> active;
     std::vector<running *> retired;
@@ -3868,18 +3871,19 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     DWORD svc_type = cfg.type ? cfg.type : 0x10;
     __atomic_store_n(&g_disp, d, __ATOMIC_RELEASE);
     socklen_t al; sockaddr_un a;
-    int ls = -1;
     if (!proc_control_addr((DWORD)getpid(), tt_proc_start(getpid()), &a, &al)) tt_log("service %s: no private runtime directory: it cannot be controlled\n", me.c_str());
-    else if ((ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) >= 0) {
-        unlink(a.sun_path);   /* (the name is this process's alone: at most a file from before a reboot) */
+    else if ((d->ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) >= 0) {
+        d->sun_path = a.sun_path;
+        unlink(d->sun_path.c_str());   /* (the name is this process's alone: at most a file from before a reboot) */
         mode_t um = umask(077);
-        bool bound = !bind(ls, (sockaddr *)&a, al);
+        bool bound = !bind(d->ls, (sockaddr *)&a, al);
         umask(um);
-        if (!bound || listen(ls, 8)) {
+        if (!bound || listen(d->ls, 8)) {
             tt_log("service %s: control channel: %s\n", me.c_str(), strerror(errno));
-            close(ls);
-            if (bound) unlink(a.sun_path);
-            ls = -1;
+            close(d->ls);
+            if (bound) unlink(d->sun_path.c_str());
+            d->ls = -1;
+            d->sun_path.clear();
         }
     }
     if (DWORD err = disp_start_service(d, me, svc_type, true)) {
@@ -3887,7 +3891,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             status st; st.type = svc_type; st.state = SVC_STOPPED; st.exit = ERROR_SERVICE_NOT_IN_EXE;
             (void)write_status(me, st);
         }
-        if (ls >= 0) { unlink(a.sun_path); close(ls); }
+        if (d->ls >= 0) { unlink(d->sun_path.c_str()); close(d->ls); d->ls = -1; }
         if (d->stop_fd >= 0) close(d->stop_fd);
         __atomic_store_n(&g_disp, nullptr, __ATOMIC_RELEASE);
         delete d;
@@ -3895,33 +3899,35 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         return FALSE;
     }
     auto has_active = [&] { tt::ScopedLock dl(d->lock); return !d->active.empty(); };
-    struct DispGuard { disp_state *d; int *ls; const char *sun_path; int *c; };
-    int cur_c = -1;
-    DispGuard disp_guard = { d, &ls, a.sun_path, &cur_c };
-    tt::UnwindUndo disp_undo(&disp_guard, [](void *p) {
-        auto *g = (DispGuard *)p;
-        if (*g->c >= 0) { close(*g->c); *g->c = -1; }
-        if (*g->ls >= 0) { unlink(g->sun_path); close(*g->ls); *g->ls = -1; }
-        int old_sfd = -1;
-        { tt::ScopedLock dl(g->d->lock); old_sfd = g->d->stop_fd; g->d->stop_fd = -1; }
+    tt::UnwindUndo disp_undo(d, [](void *p) {
+        auto *ds = (disp_state *)p;
+        int old_ls = -1, old_sfd = -1;
+        std::string sp;
+        {
+            tt::ScopedLock dl(ds->lock);
+            old_ls = ds->ls; ds->ls = -1;
+            sp = std::move(ds->sun_path);
+            old_sfd = ds->stop_fd; ds->stop_fd = -1;
+        }
+        if (old_ls >= 0) { if (!sp.empty()) unlink(sp.c_str()); close(old_ls); }
         if (old_sfd >= 0) close(old_sfd);
     });
     /* control and shared-process start requests until every started service reports SERVICE_STOPPED */
     while (has_active()) {
         int sfd = __atomic_load_n(&d->stop_fd, __ATOMIC_RELAXED);
-        pollfd p[2] = { { ls, POLLIN, 0 }, { sfd, POLLIN, 0 } };
+        pollfd p[2] = { { d->ls, POLLIN, 0 }, { sfd, POLLIN, 0 } };
         int n;
         { tt_known_wait known; n = tt_poll_eintr(p, 2, sfd < 0 ? 200 : -1); }
         if (n <= 0) continue;   /* (200 ms: no descriptor left for the eventfd) */
-        if (p[0].revents & ~POLLIN) { unlink(a.sun_path); ls = -1; }   /* closed under us: always "ready", and not ours to close any more */
+        if (p[0].revents & ~POLLIN) { if (!d->sun_path.empty()) unlink(d->sun_path.c_str()); d->ls = -1; }   /* closed under us: always "ready", and not ours to close any more */
         if (p[1].revents & ~POLLIN) __atomic_store_n(&d->stop_fd, -1, __ATOMIC_RELAXED);   /* the same: not ours to write to */
         if (sfd >= 0 && (p[1].revents & POLLIN)) { uint64_t v; (void)tt_read_some_fd(sfd, &v, sizeof v); }
         if (!has_active()) break;
-        if (ls < 0 || !(p[0].revents & POLLIN)) continue;
+        if (d->ls < 0 || !(p[0].revents & POLLIN)) continue;
         int c;
-        do { c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
+        do { c = accept4(d->ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
         if (c < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000); continue; }   /* out of fds: the socket stays readable, no spin */
-        cur_c = c;
+        tt::UnwindUndo c_undo((void *)(intptr_t)c, [](void *p) { close((int)(intptr_t)p); });
         std::string line;
         if (!tt_hb_peer_ok(c)) TT_TRACE("service %s: a control request from another user or a program that is not Titania refused\n", me.c_str());
         else if (ctl_read_line(c, &line, 512, 2000)) {
@@ -3939,7 +3945,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
                     /* If caller already timed out and closed the socket while we were busy, drop the stale start. */
                     char peek = 0;
                     ssize_t pr = recv(c, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
-                    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) { close(c); cur_c = -1; continue; }
+                    if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) { c_undo.end(); close(c); continue; }
                     config tc;
                     load_config(target, tc);
                     registry_overlay(target, tc, nullptr, nullptr);
@@ -3981,11 +3987,11 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
                 }
             }
         }
+        c_undo.end();
         close(c);
-        cur_c = -1;
     }
     disp_undo.end();
-    if (ls >= 0) { unlink(a.sun_path); close(ls); ls = -1; }
+    if (d->ls >= 0) { if (!d->sun_path.empty()) unlink(d->sun_path.c_str()); close(d->ls); d->ls = -1; }
     {
         int old_sfd = -1;
         { tt::ScopedLock dl(d->lock); old_sfd = d->stop_fd; d->stop_fd = -1; }
@@ -4121,32 +4127,10 @@ static WINAPI BOOL tt_SetServiceObjectSecurity(HANDLE h, DWORD what, void *sd)
     if (!scm && !service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!sd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!sd_rights(scm ? granted : s.access, what, true)) return FALSE;
-    /* a copy, self-relative: the caller's memory is not read under the lock */
-    NTSTATUS pst = 0;
-    if (!tt_probe_sd_read(sd, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (!adv<BOOL (WINAPI *)(void *)>("IsValidSecurityDescriptor")(sd)) return FALSE;
-    WORD control = 0;
-    tt_read_once(control, (const BYTE *)sd + 2);
-    DWORD len = adv<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength")(sd);
-    if (len < 20 || len > (1u << 20)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return FALSE; }
-    struct FreeDeleter { void operator()(BYTE *p) const { free(p); } };
-    std::unique_ptr<BYTE, FreeDeleter> mine((BYTE *)malloc(len));
-    if (!mine) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (control & 0x8000 /* SE_SELF_RELATIVE */) {
-        if (!tt_mem_readable(sd, len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        memcpy(mine.get(), sd, len);
-        WORD copied_ctrl = 0;
-        memcpy(&copied_ctrl, mine.get() + 2, 2);
-        if (!(copied_ctrl & 0x8000) ||
-            !adv<BOOL (WINAPI *)(void *)>("IsValidSecurityDescriptor")(mine.get()) ||
-            adv<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength")(mine.get()) > len) {
-            tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */);
-            return FALSE;
-        }
-    } else {
-        DWORD sr_len = len;
-        if (!adv<BOOL (WINAPI *)(void *, void *, DWORD *)>("MakeSelfRelativeSD")(sd, mine.get(), &sr_len)) return FALSE;
-    }
+    /* a copy, self-relative: the caller's memory is not read under the lock; non-clamped so host-heap SDs on non-LAA i386 work */
+    sd_snap snap;
+    if (!tt_sec::sd_copy(snap, (const SD_ *)sd)) { tt_set_last_error(snap.err); return FALSE; }
+    std::vector<BYTE> mine = tt_sec::build_sd(snap, 0xF);
     db_lock lk;
     if (!lk.ok) return FALSE;
     config c;
@@ -4156,7 +4140,7 @@ static WINAPI BOOL tt_SetServiceObjectSecurity(HANDLE h, DWORD what, void *sd)
     if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(obj, cur.data(), cur.size());
     HANDLE tok = caller_token();
-    BOOL ok = adv<BOOL (WINAPI *)(DWORD, void *, void **, const DWORD *, HANDLE)>("SetPrivateObjectSecurity")(what, mine.get(), &obj, scm ? scm_mapping : svc_mapping, tok);
+    BOOL ok = adv<BOOL (WINAPI *)(DWORD, void *, void **, const DWORD *, HANDLE)>("SetPrivateObjectSecurity")(what, mine.data(), &obj, scm ? scm_mapping : svc_mapping, tok);
     if (tok) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
     if (!ok) { tt_heap_free(obj); return FALSE; }
     std::string hex = to_hex((BYTE *)obj, adv<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength")(obj));

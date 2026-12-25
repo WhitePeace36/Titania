@@ -2735,13 +2735,8 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
     if (!cab.open()) { close(fd); set_error(ERR_INVALID_DATA); return FALSE; }
     if (!file_cb_readable(cb, ctx)) { close(fd); set_error(ERR_INVALID_PARAMETER); return FALSE; }
     HANDLE out = (HANDLE)-1;
-    struct CabGuard { int *fd; HANDLE *out; };
-    CabGuard cab_guard = { &fd, &out };
-    tt::UnwindUndo cab_undo(&cab_guard, [](void *p) {
-        auto *g = (CabGuard *)p;
-        if (*g->out != (HANDLE)-1) { tt_handle_close(*g->out); *g->out = (HANDLE)-1; }
-        if (*g->fd >= 0) { close(*g->fd); *g->fd = -1; }
-    });
+    tt::UnwindUndo fd_undo((void *)(intptr_t)fd, [](void *p) { close((int)(intptr_t)p); });
+    tt::UnwindUndo out_undo(nullptr, [](void *p) { if (p) tt_handle_close((HANDLE)p); });
     ustr full = full_path(cabw), dir = dir_of(full);
     if (!dir.empty() && dir.back() != u'\\') dir += u'\\';
     CABINET_INFO_W ci = { wc(dir), W(u""), W(u""), cab.set_id, cab.index };
@@ -2768,6 +2763,7 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         if (tt_handle_close_error(out)) write_err = true;
         HANDLE h = out;
         out = (HANDLE)-1;
+        out_undo.held(nullptr);
         k32<ch_t>("CloseHandle")(h);
         k32<sfa_t>("SetFileAttributesW")(wc(target), f.attribs & 0x27 ? f.attribs & 0x27 : 0x80);
         FILEPATHS_W fp = { wc(target), wc(cabw), write_err ? (UINT)ERR_FILE_CORRUPT : 0u, 0 };
@@ -2793,6 +2789,7 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         /* HIDDEN | SYSTEM: CREATE_ALWAYS refuses a file that has one the call does not name (bug: a hidden member could be extracted only once).
          * finish sets the member's own */
         out = k32<cf_t>("CreateFileW")(wc(target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 6, nullptr);
+        if (out != (HANDLE)-1) out_undo.held(out);
         if (out == (HANDLE)-1) {
             FILEPATHS_W fp = { wc(target), wc(cabw), last_error(), 0 };
             UINT e = call_file_cb(cb, ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
@@ -2868,7 +2865,8 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         if (last) { cur = (size_t)-1; if (!finish(idx)) return false; return drain(); }
         return true;
     });
-    cab_undo.end();
+    out_undo.end();
+    fd_undo.end();
     if (out != (HANDLE)-1) { HANDLE h = out; out = (HANDLE)-1; k32<ch_t>("CloseHandle")(h); k32<sfa_t>("SetFileAttributesW")(wc(target), 0x80); }   /* a damaged cabinet: the part of the file that came out */
     if (fd >= 0) { close(fd); fd = -1; }
     if (aborted) { set_error(abort_err ? abort_err : ERR_CANCELLED); return FALSE; }

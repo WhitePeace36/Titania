@@ -6021,24 +6021,22 @@ static WINAPI BOOL tt_StackWalk(DWORD machine, HANDLE process, HANDLE thread, ST
     STACKFRAME64_ f64 = {};
     f64.AddrPC.Offset = f->AddrPC.Offset; f64.AddrFrame.Offset = f->AddrFrame.Offset; f64.AddrStack.Offset = f->AddrStack.Offset;
     f64.Reserved[0] = f->Reserved[0];
-    struct Sw32Saved { read_mem32_t rd; gmb32_t gmb; };
-    Sw32Saved saved;
-    tt::UnwindUndo sw32_undo(
-        [&]() -> void * { saved = { g_sw32_rd, g_sw32_gmb }; return &saved; },
-        [](void *p) {
-            auto *s = (Sw32Saved *)p;
-            g_sw32_rd = s->rd;
-            g_sw32_gmb = s->gmb;
-        });
+    read_mem32_t prev_rd = nullptr;
+    gmb32_t prev_gmb = nullptr;
+    tt::UnwindUndo rd_undo([&]() -> void * { return (void *)(prev_rd = g_sw32_rd); },
+                           [](void *p) { g_sw32_rd = (read_mem32_t)p; });
+    tt::UnwindUndo gmb_undo([&]() -> void * { return (void *)(prev_gmb = g_sw32_gmb); },
+                            [](void *p) { g_sw32_gmb = (gmb32_t)p; });
     g_sw32_rd = rd;
     g_sw32_gmb = (gmb32_t)gmb;
     BOOL r = walk(machine, process, thread, &f64, ctx,
                   rd ? sw32_rd_thunk : nullptr, nullptr,
                   gmb ? (void *)sw32_gmb_thunk : nullptr);
-    sw32_undo.back();
-    g_sw32_rd = saved.rd;
-    g_sw32_gmb = saved.gmb;
-    sw32_undo.end();
+    gmb_undo.back();
+    g_sw32_gmb = prev_gmb;
+    g_sw32_rd = prev_rd;
+    gmb_undo.end();
+    rd_undo.end();
     f->AddrPC.Offset = (DWORD)f64.AddrPC.Offset; f->AddrFrame.Offset = (DWORD)f64.AddrFrame.Offset; f->AddrStack.Offset = (DWORD)f64.AddrStack.Offset;
     f->AddrReturn.Offset = (DWORD)f64.AddrReturn.Offset; f->AddrPC.Mode = f->AddrFrame.Mode = f->AddrStack.Mode = f->AddrReturn.Mode = 3;
     if (r && fta) { tt::AppCall ac; f->FuncTableEntry = ((fta32_t)fta)(process, (DWORD)f64.AddrPC.Offset); }

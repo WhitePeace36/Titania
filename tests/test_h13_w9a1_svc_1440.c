@@ -131,6 +131,14 @@ static void write_file_bytes(const WCHAR *path, const void *data, DWORD len)
     }
 }
 
+static __attribute__((noinline)) void clobber_stack(void)
+{
+    volatile BYTE junk[8192];
+    for (size_t i = 0; i < sizeof(junk); i++) junk[i] = 0xA5;
+}
+
+static void *g_lj_buf[5];
+
 /* ================================================================== H13D-4 child service mode */
 static HANDLE g_svc_stop_ev = NULL;
 static HANDLE g_svc_exited_ev = NULL;
@@ -141,6 +149,9 @@ static DWORD WINAPI sehsvc_handler_ex(DWORD ctrl, DWORD ev_type, LPVOID ev_data,
     (void)ev_type; (void)ev_data; (void)ctx;
     if (ctrl == 128) {
         RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    }
+    if (ctrl == 129) {
+        __builtin_longjmp(g_lj_buf, 1);
     }
     if (ctrl == SERVICE_CONTROL_STOP) {
         SERVICE_STATUS st = { SERVICE_WIN32_OWN_PROCESS, SERVICE_STOPPED, 0, 0, 0, 0, 0 };
@@ -205,6 +216,77 @@ static int run_sehsvc_child(const char *res_path)
     CloseHandle(g_svc_stop_ev);
     CloseHandle(g_svc_exited_ev);
     VirtualFree(noaccess, 0, MEM_RELEASE);
+    return ok ? 0 : 1;
+}
+
+static volatile LONG g_noop_find_hits = 0;
+static BOOL WINAPI noop_find_dbg_cb(HANDLE h, const WCHAR *path, void *ctx)
+{
+    (void)h; (void)path; (void)ctx;
+    InterlockedIncrement(&g_noop_find_hits);
+    return FALSE;
+}
+
+static __attribute__((noinline)) BYTE run_dispatcher_longjmp_child(SERVICE_TABLE_ENTRYW *table)
+{
+    volatile BYTE pad[4096];
+    pad[0] = (BYTE)StartServiceCtrlDispatcherW(table);
+    return pad[0];
+}
+
+static __attribute__((noinline)) int do_dispatcher_longjmp(SERVICE_TABLE_ENTRYW *table)
+{
+    if (__builtin_setjmp(g_lj_buf) == 0) {
+        run_dispatcher_longjmp_child(table);
+        return 0;
+    }
+    return 1;
+}
+
+static int run_ljmpsvc_child(const char *res_path)
+{
+    g_svc_stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_svc_exited_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+    /* Load dbghelp + warm up dummy file so FindDebugInfoFileExW triggers tt_undo_grow without adding new DLL FDs */
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    typedef BOOL (WINAPI *pfn_fdcb)(HANDLE, const WCHAR *, void *);
+    typedef HANDLE (WINAPI *pfn_fdi)(const WCHAR *, const WCHAR *, WCHAR *, pfn_fdcb, void *);
+    pfn_fdi fnFind = dh ? (pfn_fdi)GetProcAddress(dh, "FindDebugInfoFileExW") : NULL;
+    WCHAR tmp_dir[MAX_PATH], dummy_path[MAX_PATH], dummy_name[64], out_p[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp_dir);
+    size_t tl = wcslen(tmp_dir);
+    while (tl > 0 && (tmp_dir[tl - 1] == L'\\' || tmp_dir[tl - 1] == L'/')) tmp_dir[--tl] = 0;
+    swprintf(dummy_name, 64, L"h13_lj_%lu.dbg", (unsigned long)GetCurrentProcessId());
+    swprintf(dummy_path, MAX_PATH, L"%ls\\%ls", tmp_dir, dummy_name);
+    write_file_bytes(dummy_path, "LJ", 2);
+    g_noop_find_hits = 0;
+    if (fnFind) fnFind(dummy_name, tmp_dir, out_p, noop_find_dbg_cb, NULL);
+
+    int fds_before = count_open_fds();
+    SERVICE_TABLE_ENTRYW table[] = { { (LPWSTR)L"", sehsvc_main }, { NULL, NULL } };
+    int jumped = do_dispatcher_longjmp(table);
+    clobber_stack();
+    /* Trigger tt_undo_grow at an outer frame so delayed disp_undo + c_undo execute after stack clobber */
+    if (fnFind) fnFind(dummy_name, tmp_dir, out_p, noop_find_dbg_cb, NULL);
+    SetEvent(g_svc_stop_ev);
+    WaitForSingleObject(g_svc_exited_ev, 3000);
+    int fds_after = count_open_fds();
+    DeleteFileW(dummy_path);
+
+    char msg[256];
+    int ok = (jumped == 1 && g_noop_find_hits == 2 && fds_before > 0 && fds_after > 0 && fds_after <= fds_before);
+    snprintf(msg, sizeof(msg), "%s jumped=%d hits=%ld fds=%d->%d\n",
+             ok ? "OK" : "FAIL", jumped, (long)g_noop_find_hits, fds_before, fds_after);
+    HANDLE hf = CreateFileA(res_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(hf, msg, (DWORD)strlen(msg), &w, NULL);
+        FlushFileBuffers(hf);
+        CloseHandle(hf);
+    }
+    CloseHandle(g_svc_stop_ev);
+    CloseHandle(g_svc_exited_ev);
     return ok ? 0 : 1;
 }
 
@@ -322,6 +404,26 @@ static void test_services(void *noaccess, void *ro_page, const WCHAR *tmp_dir)
         CHECK(!ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE,
                                     (LPCWSTR)noaccess, NULL, NULL, NULL, NULL, NULL, NULL),
               "ChangeServiceConfigW bad binary");
+        /* Valid self-relative & absolute SetServiceObjectSecurity round-trip (x64 & non-LAA i386) */
+        {
+            SECURITY_DESCRIPTOR abs_sd;
+            CHECK(InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION) &&
+                  SetSecurityDescriptorDacl(&abs_sd, TRUE, NULL, FALSE), "init abs SD");
+            CHECK(SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, &abs_sd),
+                  "SetServiceObjectSecurity valid absolute SD");
+            BYTE qbuf[256];
+            DWORD qneed = 0;
+            CHECK(QueryServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, qbuf, sizeof(qbuf), &qneed) && qneed >= 20,
+                  "QueryServiceObjectSecurity after absolute SD");
+            BYTE sr_buf[256];
+            DWORD sr_len = sizeof(sr_buf);
+            CHECK(MakeSelfRelativeSD(&abs_sd, sr_buf, &sr_len), "MakeSelfRelativeSD");
+            CHECK(SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, sr_buf),
+                  "SetServiceObjectSecurity valid self-relative SD");
+            qneed = 0;
+            CHECK(QueryServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, qbuf, sizeof(qbuf), &qneed) && qneed >= 20,
+                  "QueryServiceObjectSecurity after self-relative SD");
+        }
         DeleteService(svc);
         CloseServiceHandle(svc);
     }
@@ -429,6 +531,65 @@ static void test_services(void *noaccess, void *ro_page, const WCHAR *tmp_dir)
         DeleteFileA(res_path);
     }
 
+    /* H13D-4 R1 #2: StartServiceCtrlDispatcher non-SEH longjmp + stack clobber cleanup */
+    {
+        WCHAR self_exe[MAX_PATH], cmd[MAX_PATH * 2], sname[64];
+        char res_path[MAX_PATH];
+        GetModuleFileNameW(NULL, self_exe, MAX_PATH);
+        char tmp_a[MAX_PATH];
+        WideCharToMultiByte(CP_ACP, 0, tmp_dir, -1, tmp_a, MAX_PATH, NULL, NULL);
+        snprintf(res_path, sizeof(res_path), "%s\\h13_ljmpsvc_%lu.txt", tmp_a, (unsigned long)GetCurrentProcessId());
+        DeleteFileA(res_path);
+        WCHAR res_w[MAX_PATH];
+        MultiByteToWideChar(CP_ACP, 0, res_path, -1, res_w, MAX_PATH);
+        swprintf(cmd, MAX_PATH * 2, L"\"%ls\" ljmpsvc \"%ls\"", self_exe, res_w);
+        swprintf(sname, 64, L"h13_w9a1_lj_%lu", (unsigned long)GetCurrentProcessId());
+        SC_HANDLE sh = CreateServiceW(scm, sname, sname, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+                                      SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd,
+                                      NULL, NULL, NULL, NULL, NULL);
+        CHECK(sh != NULL, "CreateServiceW ljmpsvc");
+        if (sh) {
+            BOOL started = StartServiceW(sh, 0, NULL);
+            CHECK(started, "StartServiceW ljmpsvc");
+            if (started) {
+                SERVICE_STATUS_PROCESS ssp;
+                DWORD need = 0;
+                DWORD dl = GetTickCount() + 3000;
+                memset(&ssp, 0, sizeof(ssp));
+                while (GetTickCount() < dl) {
+                    if (QueryServiceStatusEx(sh, SC_STATUS_PROCESS_INFO, (BYTE *)&ssp, sizeof(ssp), &need) &&
+                        ssp.dwCurrentState == SERVICE_RUNNING && ssp.dwProcessId)
+                        break;
+                    Sleep(15);
+                }
+                CHECK(ssp.dwCurrentState == SERVICE_RUNNING && ssp.dwProcessId != 0,
+                      "ljmpsvc reached SERVICE_RUNNING");
+                HANDLE hproc = ssp.dwProcessId ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_INFORMATION, FALSE, ssp.dwProcessId) : NULL;
+                SERVICE_STATUS cst;
+                ControlService(sh, 129, &cst); /* triggers __builtin_longjmp inside HandlerEx */
+                if (hproc) {
+                    DWORD wr = WaitForSingleObject(hproc, 4000);
+                    DWORD ec = 99;
+                    GetExitCodeProcess(hproc, &ec);
+                    CHECK(wr == WAIT_OBJECT_0 && ec == 0, "ljmpsvc exited cleanly (wr=%lu ec=%lu)",
+                          (unsigned long)wr, (unsigned long)ec);
+                    CloseHandle(hproc);
+                }
+                HANDLE hf = CreateFileA(res_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                char rbuf[256] = { 0 };
+                DWORD rd = 0;
+                if (hf != INVALID_HANDLE_VALUE) {
+                    ReadFile(hf, rbuf, sizeof(rbuf) - 1, &rd, NULL);
+                    CloseHandle(hf);
+                }
+                CHECK(strncmp(rbuf, "OK ", 3) == 0, "H13D-4 ljmpsvc result: %s", rbuf[0] ? rbuf : "<missing>");
+            }
+            DeleteService(sh);
+            CloseServiceHandle(sh);
+        }
+        DeleteFileA(res_path);
+    }
+
     CloseServiceHandle(scm);
 }
 
@@ -523,6 +684,74 @@ static BOOL WINAPI outer_rd32(HANDLE proc, DWORD addr, void *buf, DWORD sz, DWOR
         /* Nested StackWalk whose rd callback unwinds via SEH; must restore g_sw32_rd back to outer_rd32! */
         struct seh_node sn = { 0, 0 };
         seh_call(call_inner_stackwalk, NULL, &sn);
+    }
+    if (addr >= g_sw_fake_base && addr + sz <= g_sw_fake_base + sizeof(g_sw_fake_stack)) {
+        memcpy(buf, (const BYTE *)g_sw_fake_stack + (addr - g_sw_fake_base), sz);
+        if (got) *got = sz;
+        return TRUE;
+    }
+    if (got) *got = 0;
+    return FALSE;
+}
+
+static volatile LONG g_lj_rd_calls = 0;
+static BOOL WINAPI inner_longjmp_rd32(HANDLE proc, DWORD addr, void *buf, DWORD sz, DWORD *got)
+{
+    (void)proc; (void)addr; (void)buf; (void)sz; (void)got;
+    InterlockedIncrement(&g_lj_rd_calls);
+    __builtin_longjmp(g_lj_buf, 1);
+}
+
+static __attribute__((noinline)) void call_inner_stackwalk_lj(void)
+{
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.Eip = 0x40100000u;
+    ctx.Esp = g_sw_fake_base;
+    ctx.Ebp = g_sw_fake_base;
+    SF32_ sf;
+    memset(&sf, 0, sizeof(sf));
+    sf.AddrPC.Offset = ctx.Eip; sf.AddrPC.Mode = 3;
+    sf.AddrFrame.Offset = ctx.Ebp; sf.AddrFrame.Mode = 3;
+    sf.AddrStack.Offset = ctx.Esp; sf.AddrStack.Mode = 3;
+    g_fnStackWalk(IMAGE_FILE_MACHINE_I386, (HANDLE)(ULONG_PTR)0x55AA7777u, (HANDLE)1,
+                  &sf, &ctx, (void *)inner_longjmp_rd32, NULL, NULL, NULL);
+}
+
+static BOOL WINAPI dummy_rd32(HANDLE proc, DWORD addr, void *buf, DWORD sz, DWORD *got)
+{
+    (void)proc; (void)addr; (void)buf; (void)sz;
+    if (got) *got = 0;
+    return FALSE;
+}
+
+static __attribute__((noinline)) int do_inner_stackwalk_lj(void)
+{
+    if (__builtin_setjmp(g_lj_buf) == 0) {
+        call_inner_stackwalk_lj();
+        return 0;
+    }
+    return 1;
+}
+
+static BOOL WINAPI outer_rd32_lj(HANDLE proc, DWORD addr, void *buf, DWORD sz, DWORD *got)
+{
+    (void)proc;
+    LONG call_no = InterlockedIncrement(&g_outer_rd_calls);
+    if (call_no == 1) {
+        (void)do_inner_stackwalk_lj();
+        clobber_stack();
+        /* Follow-up StackWalk triggers tt_undo_grow on the delayed inner rd_undo/gmb_undo after stack clobber */
+        CONTEXT ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.Eip = 0x40100000u; ctx.Esp = g_sw_fake_base; ctx.Ebp = g_sw_fake_base;
+        SF32_ sf;
+        memset(&sf, 0, sizeof(sf));
+        sf.AddrPC.Offset = ctx.Eip; sf.AddrPC.Mode = 3;
+        sf.AddrFrame.Offset = ctx.Ebp; sf.AddrFrame.Mode = 3;
+        sf.AddrStack.Offset = ctx.Esp; sf.AddrStack.Mode = 3;
+        g_fnStackWalk(IMAGE_FILE_MACHINE_I386, (HANDLE)(ULONG_PTR)0x55AA7777u, (HANDLE)1,
+                      &sf, &ctx, (void *)dummy_rd32, NULL, NULL, NULL);
     }
     if (addr >= g_sw_fake_base && addr + sz <= g_sw_fake_base + sizeof(g_sw_fake_stack)) {
         memcpy(buf, (const BYTE *)g_sw_fake_stack + (addr - g_sw_fake_base), sz);
@@ -636,6 +865,21 @@ static void test_dbghelp(void *noaccess, void *ro_page, const WCHAR *tmp_dir)
         CHECK(ok && sf.AddrReturn.Offset == 0x40123456u && g_inner_rd_calls == 1 && g_outer_rd_calls >= 2,
               "H13D-6 i386 StackWalk restored g_sw32_rd after inner SEH unwind (ok=%d inner=%ld outer=%ld)",
               (int)ok, (long)g_inner_rd_calls, (long)g_outer_rd_calls);
+
+        /* Non-SEH longjmp + stack clobber test for i386 StackWalk UnwindUndo */
+        g_lj_rd_calls = 0;
+        g_outer_rd_calls = 0;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.Eip = 0x40100000u; ctx.Esp = g_sw_fake_base; ctx.Ebp = g_sw_fake_base;
+        memset(&sf, 0, sizeof(sf));
+        sf.AddrPC.Offset = ctx.Eip; sf.AddrPC.Mode = 3;
+        sf.AddrFrame.Offset = ctx.Ebp; sf.AddrFrame.Mode = 3;
+        sf.AddrStack.Offset = ctx.Esp; sf.AddrStack.Mode = 3;
+        BOOL ok_lj = g_fnStackWalk(IMAGE_FILE_MACHINE_I386, (HANDLE)(ULONG_PTR)0x55AA7777u, (HANDLE)1,
+                                   &sf, &ctx, (void *)outer_rd32_lj, NULL, NULL, NULL);
+        CHECK(ok_lj && sf.AddrReturn.Offset == 0x40123456u && g_lj_rd_calls == 1 && g_outer_rd_calls >= 2,
+              "H13D-6 i386 StackWalk restored g_sw32_rd after non-SEH longjmp + stack clobber (ok=%d lj=%ld outer=%ld)",
+              (int)ok_lj, (long)g_lj_rd_calls, (long)g_outer_rd_calls);
     }
 #endif
 }
@@ -695,7 +939,25 @@ static UINT WINAPI cab_seh_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
     if (mode == 1 && n == 19 /* SPFILENOTIFY_FILEEXTRACTED */) {
         RaiseException(TEST_SEH_CODE, 0, 0, NULL);
     }
+    if (mode == 2 && n == 19 /* SPFILENOTIFY_FILEEXTRACTED */) {
+        __builtin_longjmp(g_lj_buf, 1);
+    }
     return 0;
+}
+
+static __attribute__((noinline)) void call_iter_cab_lj(pfn_SetupIterateCabinetW fn, const WCHAR *cab_path, int *mode)
+{
+    fn(cab_path, 0, cab_seh_cb, mode);
+}
+
+static __attribute__((noinline)) int do_iter_cab_longjmp(pfn_SetupIterateCabinetW fn, const WCHAR *cab_path)
+{
+    int lj_mode = 2;
+    if (__builtin_setjmp(g_lj_buf) == 0) {
+        call_iter_cab_lj(fn, cab_path, &lj_mode);
+        return 0;
+    }
+    return 1;
 }
 
 struct cab_call_arg {
@@ -745,6 +1007,16 @@ static void test_setupapi(void *noaccess, void *ro_page, const WCHAR *tmp_dir)
         }
         int fds_after = count_open_fds();
         CHECK(fds_after == fds_before, "H13D-8 SetupIterateCabinetW no FD leak (%d -> %d)", fds_before, fds_after);
+
+        /* Non-SEH longjmp + stack clobber + follow-up SetupIterateCabinetW triggers delayed fd_undo/out_undo */
+        {
+            int jumped = do_iter_cab_longjmp(fnCab, cab_path);
+            clobber_stack();
+            CHECK(jumped == 1, "H13D-8 non-SEH longjmp escaped SetupIterateCabinetW");
+            CHECK(fnCab(cab_path, 0, cab_seh_cb, &normal_mode), "H13D-8 follow-up SetupIterateCabinetW after longjmp");
+            int fds_lj = count_open_fds();
+            CHECK(fds_lj == fds_before, "H13D-8 SetupIterateCabinetW no FD leak after non-SEH longjmp (%d -> %d)", fds_before, fds_lj);
+        }
         HANDLE hexcl = CreateFileW(g_cab_extract_path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         CHECK(hexcl != INVALID_HANDLE_VALUE, "H13D-8 extracted file unlocked after SEH unwind");
         if (hexcl != INVALID_HANDLE_VALUE) CloseHandle(hexcl);
@@ -868,6 +1140,9 @@ int main(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "sehsvc") == 0) {
         return run_sehsvc_child(argv[2]);
+    }
+    if (argc >= 3 && strcmp(argv[1], "ljmpsvc") == 0) {
+        return run_ljmpsvc_child(argv[2]);
     }
 
     void *noaccess = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
