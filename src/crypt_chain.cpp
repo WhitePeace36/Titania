@@ -18,6 +18,7 @@
 #include "http.h"
 #include "util/file_url.h"
 #include "util/host_clock.h"
+#include "util/reg_internal.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -435,13 +436,11 @@ void *auto_store()
 }
 uint64_t mono_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 uint64_t boottime_ms() { return tt_host_boottime_100ns() / 10000ull; }
-typedef LONG (WINAPI *reg_get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 bool auto_update_disabled()
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     DWORD v = 0, n = sizeof v;
-    return !api<reg_get_t>("advapi32", "RegGetValueW")((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Policies\\Microsoft\\SystemCertificates\\AuthRoot",
-                                                     (const WCHAR *)u"DisableRootAutoUpdate", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) && v;
+    return !tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000002, u"Software\\Policies\\Microsoft\\SystemCertificates\\AuthRoot",
+                                      u"DisableRootAutoUpdate", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) && v;
 }
 /* put a listed root into the process's set and, unless Microsoft has disabled it by now (the caller's
  * pTime plays no part), the machine's AuthRoot store with the list's usages */
@@ -466,11 +465,10 @@ void auto_install(const BYTE *der, size_t n, const authroot_entry *a)
 /* RootDirUrl, without a trailing separator */
 std::string root_dir_url()
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     WCHAR dir[1024]; DWORD n = sizeof dir;
     std::string base = "http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en";
-    if (!api<reg_get_t>("advapi32", "RegGetValueW")((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate",
-                                                  (const WCHAR *)u"RootDirUrl", 0x2 /* RRF_RT_REG_SZ */, nullptr, dir, &n) && dir[0]) base = w2u(dir);
+    if (!tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000002, u"Software\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate",
+                                   u"RootDirUrl", 0x2 /* RRF_RT_REG_SZ */, nullptr, dir, &n) && dir[0]) base = w2u(dir);
     while (!base.empty() && (base.back() == '/' || base.back() == '\\')) base.pop_back();
     return base;
 }
@@ -735,11 +733,10 @@ int weak_hash(const CERT_CONTEXT *c)   /* 0, 2 (MD2/MD4), 5 (MD5) */
  * authentication / code signing flag when the chain asks for that usage */
 int md5_weak_everywhere(const CHAIN_PARA *para)
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     DWORD v = 0, n = sizeof v;
-    if (api<reg_get_t>("advapi32", "RegGetValueW")((HANDLE)(ULONG_PTR)0x80000002,
-            (const WCHAR *)u"Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CertDllCreateCertificateChainEngine\\Config\\Default",
-            (const WCHAR *)u"WeakMd5AllFlags", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) || !(v & 0x80000000)) return 0;
+    if (tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000002,
+            u"Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CertDllCreateCertificateChainEngine\\Config\\Default",
+            u"WeakMd5AllFlags", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) || !(v & 0x80000000)) return 0;
     return (v & 0x10000) || ((v & 0x100000) && usage_wants(para, "1.3.6.1.5.5.7.3.1")) || ((v & 0x400000) && usage_wants(para, "1.3.6.1.5.5.7.3.3"));
 }
 

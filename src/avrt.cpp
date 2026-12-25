@@ -15,6 +15,7 @@
  * Handles may be used from any thread of the process.
  */
 #include "titania.h"
+#include "util/reg_internal.h"
 #include "com.h"
 #include "mmcss.h"
 #include <errno.h>
@@ -110,27 +111,27 @@ Entry *find(HANDLE h)   /* mm_lock held */
 /* the task's registry key (Windows reads the same one); false: no such task */
 bool read_task(const WCHAR *name, Task *t)
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     if (!*name) return false;
     for (const WCHAR *p = name; *p; p++) if (*p == '\\') return false;   /* a name, never a path below Tasks */
     std::u16string path = u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\";
     path += (const char16_t *)name;
-    auto open = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-    auto query = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
-    auto close = api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
-    HANDLE k;
     /* the 64-bit view in a 32-bit process too: Windows' MMCSS service reads it */
-    if (open((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */, (LPCWSTR)path.c_str(), 0, 0x20019 /* KEY_READ */ | 0x100 /* KEY_WOW64_64KEY */, &k)) return false;
+    const HANDLE hklm = (HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */;
+    if (!tt_reg_internal_key_exists(hklm, path.c_str(), 0x100 /* KEY_WOW64_64KEY */)) return false;
     WCHAR cat[16] = {};
-    DWORD type, size = sizeof cat - sizeof(WCHAR), prio = 0;
+    DWORD type = 0, size = sizeof cat, prio = 0;
     t->category = CAT_MEDIUM;
-    if (!query(k, (LPCWSTR)u"Scheduling Category", nullptr, &type, (BYTE *)cat, &size) && type == REG_SZ) {
+    if (!tt_reg_internal_get_value(hklm, path.c_str(), u"Scheduling Category",
+                                   0x2 /* RRF_RT_REG_SZ */ | 0x10000000 /* RRF_NOEXPAND */ | 0x10000 /* RRF_SUBKEY_WOW6464KEY */,
+                                   &type, cat, &size)) {
         if (ascii_ieq((const char16_t *)cat, "High")) t->category = CAT_HIGH;
         else if (ascii_ieq((const char16_t *)cat, "Low")) t->category = CAT_LOW;
     }
     size = sizeof prio;
-    t->priority = !query(k, (LPCWSTR)u"Priority", nullptr, &type, (BYTE *)&prio, &size) && type == REG_DWORD ? clampi((int)prio, 1, 8) : 1;
-    close(k);
+    t->priority = !tt_reg_internal_get_value(hklm, path.c_str(), u"Priority",
+                                             0x10 /* RRF_RT_REG_DWORD */ | 0x10000 /* RRF_SUBKEY_WOW6464KEY */,
+                                             &type, &prio, &size)
+                  ? clampi((int)prio, 1, 8) : 1;
     t->rt = is_rt_task((const char16_t *)name, t->category);
     return true;
 }
@@ -272,9 +273,10 @@ static WINAPI BOOL tt_AvQuerySystemResponsiveness(HANDLE h, ULONG *value)
     }
     if (!value) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD v = 20, size = sizeof v, type = 0;
-    auto get = api<LONG (WINAPI *)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
-    if (get((HANDLE)(LONG_PTR)(LONG)0x80000002, (LPCWSTR)u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
-            (LPCWSTR)u"SystemResponsiveness", 0x10 /* RRF_RT_REG_DWORD */ | 0x10000 /* RRF_SUBKEY_WOW6464KEY: the service's view */, &type, &v, &size)) v = 20;
+    if (tt_reg_internal_get_value((HANDLE)(LONG_PTR)(LONG)0x80000002,
+            u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
+            u"SystemResponsiveness", 0x10 /* RRF_RT_REG_DWORD */ | 0x10000 /* RRF_SUBKEY_WOW6464KEY: the service's view */,
+            &type, &v, &size)) v = 20;
     *value = v < 10 || v > 100 ? 20 : v / 10 * 10;
     return TRUE;
 }

@@ -1980,24 +1980,26 @@ bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
 /* registry calls of the program: every Reg* and Nt*Key export is checked (Titania's wrappers that act for the program,
  * SHSetValue, setupapi, msi's queries, are its calls too). Titania's own lookups that stand for the kernel and the
  * system's services (fonts, COM activation, time zones, the SCM, the msi service) opt out with a scoped tt_reg_system
- * around the registry calls alone (never around a call into the program's code); the outermost call is still the
- * program's when its return address is outside Titania's code (registry.cpp) */
+ * around the registry calls alone (never around a call into the program's code), or call tt_reg_internal_* directly
+ * (src/util/reg_internal.h). */
 extern __thread int tt_reg_depth;
 extern __thread int tt_reg_sys;
 extern __thread bool tt_reg_app;
 extern bool tt_reg_checks;   /* registry.cpp: a key has a stored descriptor (checked for the full administrator too) */
 bool tt_code_is_titania(const void *p);   /* loader.cpp: p is in Titania's own code */
 struct tt_reg_call {   /* (kept always: the registry is loaded, and descriptors found, inside the first call) */
-    explicit tt_reg_call(const void *ra) { if (!tt_reg_depth++) tt_reg_app = !tt_reg_sys || !tt_code_is_titania(ra); }
+    tt_reg_call() { if (!tt_reg_depth++) tt_reg_app = !tt_reg_sys; }
     ~tt_reg_call() { tt_reg_depth--; }
 };
 struct tt_reg_system {
-    tt_reg_system() { tt_reg_sys++; }
-    ~tt_reg_system() { tt_reg_sys--; }
+    int prev_depth;
+    bool prev_app;
+    tt_reg_system() : prev_depth(tt_reg_depth), prev_app(tt_reg_app) { tt_reg_sys++; tt_reg_depth = 0; tt_reg_app = false; }
+    ~tt_reg_system() { tt_reg_sys--; tt_reg_depth = prev_depth; tt_reg_app = prev_app; }
     tt_reg_system(const tt_reg_system &) = delete;
     tt_reg_system &operator=(const tt_reg_system &) = delete;
 };
-#define TT_REG_CALL tt_reg_call tt_reg_call_(__builtin_return_address(0))
+#define TT_REG_CALL tt_reg_call tt_reg_call_
 extern __thread bool tt_spawn_elevate;   /* set around CreateProcess by ShellExecute("runas") */
 extern __thread bool tt_spawn_deelevate; /* set around CreateProcess of Explorer (src/orpc.cpp): the filtered token */
 /* an inherited handle: fd-backed objects arrive at fd 4 + fd_slot in the child */

@@ -12893,3 +12893,13 @@ src/mfengine.cpp                     ^test_h10_w1b_media_1440\b
 src/mfplay.cpp                       ^test_h10_w1b_media_1440\b
 src/xaudio2_fx.cpp                   ^test_h10_w1b_media_1440\b
 tests/test_h10_w1b_media_1440.c      ^test_h10_w1b_media_1440\b
+src/util/reg_internal.h             ^test_p2_batch6_reg_1440\b
+src/registry.cpp                    ^test_p2_batch6_reg_1440\b
+src/com_runtime.cpp                 ^test_p2_batch6_reg_1440\b
+src/misc.cpp                        ^test_p2_batch6_reg_1440\b
+src/appmodel.cpp                    ^test_p2_batch6_reg_1440\b
+src/avrt.cpp                        ^test_p2_batch6_reg_1440\b
+src/crypt_chain.cpp                 ^test_p2_batch6_reg_1440\b
+src/eventlog.cpp                    ^test_p2_batch6_reg_1440\b
+src/fingerprint.cpp                 ^test_p2_batch6_reg_1440\b
+tests/test_p2_batch6_reg_1440.c     ^test_p2_batch6_reg_1440\b

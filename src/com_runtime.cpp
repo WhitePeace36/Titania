@@ -31,6 +31,10 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/memory_fault.h"
+#include "util/ascii.h"
+#include "util/guid_hash.h"
+#include "util/reg_internal.h"
+#include <unordered_set>
 #include <pthread.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -433,17 +437,13 @@ void guid_key(const GUID &g, WCHAR *out, const char *prefix, const char *suffix)
     snprintf(b, sizeof b, "%s%s%s", prefix, gbuf, suffix);
     for (int i = 0;; i++) { out[i] = (WCHAR)(unsigned char)b[i]; if (!b[i]) break; }
 }
-typedef LONG (WINAPI *reggetvalue_t)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 /* the default value of HKCR\CLSID\{clsid}\<sub>: the merged view, per-user registrations first (src/registry.cpp) */
 bool class_value_view(const GUID &clsid, const char *sub, DWORD rrf_view, WCHAR *out, DWORD bytes)
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    static reggetvalue_t rgv;
-    if (!rgv) rgv = api<reggetvalue_t>("advapi32", "RegGetValueW");
     WCHAR key[160];
     guid_key(clsid, key, "CLSID\\", sub);
     DWORD n = bytes;
-    return !rgv((HKEY)(ULONG_PTR)0x80000000 /* HKCR */, key, nullptr, 0x2u | rrf_view, nullptr, out, &n) && out[0];
+    return !tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000000 /* HKCR */, (const char16_t *)key, nullptr, 0x2u | rrf_view, nullptr, out, &n) && out[0];
 }
 bool class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes)
 {
@@ -454,13 +454,10 @@ static bool wcs_ieq_ascii(const WCHAR *w, const char *a);
 namespace {
 uint8_t class_threading_model(const GUID &clsid)
 {
-    tt_reg_system reg_sys_;
-    static reggetvalue_t rgv;
-    if (!rgv) rgv = api<reggetvalue_t>("advapi32", "RegGetValueW");
     WCHAR key[160], tm[32] = {};
     guid_key(clsid, key, "CLSID\\", "\\InprocServer32");
     DWORD n = sizeof tm;
-    if (rgv((HKEY)(ULONG_PTR)0x80000000 /* HKCR */, key, (const WCHAR *)u"ThreadingModel", 0x2u, nullptr, tm, &n) || !tm[0])
+    if (tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000000 /* HKCR */, (const char16_t *)key, u"ThreadingModel", 0x2u, nullptr, tm, &n) || !tm[0])
         return SRV_MOD_STA;
     if (wcs_ieq_ascii(tm, "free")) return SRV_MOD_FREE;
     if (wcs_ieq_ascii(tm, "both") || wcs_ieq_ascii(tm, "neutral")) return SRV_MOD_BOTH;
@@ -917,7 +914,7 @@ static bool wcs_ieq_ascii(const WCHAR *w, const char *a)
     return *w == 0;
 }
 
-static bool is_sta_only_class(const GUID &clsid)
+static bool is_sta_only_builtin(const GUID &clsid)
 {
     /* Windows 11 (26100) builtin in-proc classes registered with ThreadingModel="Apartment":
      * activated in a host STA and returned via a standard-marshaler proxy when called from an MTA. */
@@ -1037,21 +1034,183 @@ static bool is_sta_only_class(const GUID &clsid)
     };
     for (const GUID &g : k_sta_only)
         if (g.d1 == clsid.d1 && g == clsid) return true;
+    return false;
+}
+
+static bool is_sta_only_class(const GUID &clsid)
+{
+    if (is_sta_only_builtin(clsid)) return true;
     if (tt_com_is_builtin(clsid)) return false;
     /* Non-builtin registry inproc server: check InprocServer32\ThreadingModel (missing or "Apartment" => STA-only). */
-    tt_reg_system reg_sys_;
-    static const reggetvalue_t rgv = api<reggetvalue_t>("advapi32", "RegGetValueW");
-    if (!rgv) return false;
     WCHAR key[160], tm[32] = {};
     guid_key(clsid, key, "CLSID\\", "\\InprocServer32");
     DWORD pn = 0;
-    if (rgv((HKEY)(ULONG_PTR)0x80000000, key, nullptr, 0x2, nullptr, nullptr, &pn) || pn <= sizeof(WCHAR))
+    if (tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000000, (const char16_t *)key, nullptr, 0x2, nullptr, nullptr, &pn) || pn <= sizeof(WCHAR))
         return false;
-    static const WCHAR k_tm[] = { 'T','h','r','e','a','d','i','n','g','M','o','d','e','l',0 };
     DWORD n = sizeof tm;
-    LONG rc = rgv((HKEY)(ULONG_PTR)0x80000000, key, k_tm, 0x2, nullptr, tm, &n);
+    LONG rc = tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000000, (const char16_t *)key, u"ThreadingModel", 0x2, nullptr, tm, &n);
     if (rc || !tm[0]) return true;
     return wcs_ieq_ascii(tm, "apartment");
+}
+
+/* Register WMPlayer.OCX / WMPlayer.OCX.7 ProgIDs for built-in CLSID_WindowsMediaPlayer (LOGIC-4). */
+extern void tt_com_register_progid(const char *progid, const GUID *clsid);
+__attribute__((constructor)) static void register_wmp_progids(void)
+{
+    static const GUID kWmpClsid = { 0x6bf52a52, 0x394a, 0x11d3, { 0xb1, 0x53, 0x00, 0xc0, 0x4f, 0x79, 0xfa, 0xa6 } };
+    tt_com_register_progid("WMPlayer.OCX", &kWmpClsid);
+    tt_com_register_progid("WMPlayer.OCX.7", &kWmpClsid);
+}
+
+static const char *builtin_local_server(const GUID &c)
+{
+    static const struct { GUID clsid; const char *cmd; } k[] = {
+        { { 0x0002df01, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } }, "C:\\Program Files\\Internet Explorer\\iexplore.exe" },
+        { { 0xdf4fcc34, 0x067a, 0x4e0a, { 0x83, 0x52, 0x4a, 0x1a, 0x50, 0x95, 0x34, 0x6e } }, "C:\\Program Files\\Internet Explorer\\iexplore.exe" },
+        { { 0xc08afd90, 0xf2a1, 0x11d1, { 0x84, 0x55, 0x00, 0xa0, 0xc9, 0x1f, 0x38, 0x80 } }, "C:\\windows\\explorer.exe" },
+        { { 0x000c101c, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } }, "C:\\windows\\system32\\msiexec.exe /V" },
+        { { 0x49bd2028, 0x1523, 0x11d1, { 0xad, 0x79, 0x00, 0xc0, 0x4f, 0xd8, 0xfd, 0xff } }, "C:\\windows\\system32\\wbem\\unsecapp.exe" },
+        { { 0x4991d34b, 0x80a1, 0x4291, { 0x83, 0xb6, 0x33, 0x28, 0x36, 0x6b, 0x90, 0x97 } }, "C:\\windows\\system32\\svchost.exe -k netsvcs" },
+        { { 0xf087771f, 0xd74f, 0x4c1a, { 0xbb, 0x8a, 0xe1, 0x6a, 0xca, 0x91, 0x24, 0xea } }, "C:\\windows\\system32\\svchost.exe -k netsvcs" },
+        { { 0x6d18ad12, 0xbde3, 0x4393, { 0xb3, 0x11, 0x09, 0x9c, 0x34, 0x6e, 0x6d, 0xf9 } }, "C:\\windows\\system32\\svchost.exe -k netsvcs" },
+        { { 0x03ca98d6, 0xff5d, 0x49b8, { 0xab, 0xc6, 0x03, 0xdd, 0x84, 0x12, 0x70, 0x20 } }, "C:\\windows\\system32\\svchost.exe -k netsvcs" },
+        { { 0x659cdea7, 0x489e, 0x11d9, { 0xa9, 0xcd, 0x00, 0x0d, 0x56, 0x96, 0x52, 0x51 } }, "C:\\windows\\system32\\svchost.exe -k netsvcs" },
+        { { 0x45ba127d, 0x10a8, 0x46ea, { 0x8a, 0xb7, 0x56, 0xea, 0x90, 0x78, 0x94, 0x3c } }, "C:\\windows\\explorer.exe" },
+    };
+    for (const auto &e : k) if (e.clsid.d1 == c.d1 && e.clsid == c) return e.cmd;
+    return nullptr;
+}
+
+static const char *builtin_class_dll(const char *name)
+{
+    if (!name || !*name) return "ole32.dll";
+    auto pfx = [&](const char *p) { return tt_ascii_strncasecmp(name, p, strlen(p)) == 0; };
+    if (pfx("msxml6_") || (pfx("msxml_") && strstr(name, "60"))) return "msxml6.dll";
+    if (pfx("msxml")) return "msxml3.dll";
+    if (pfx("mshtml")) return "mshtml.dll";
+    if (pfx("WindowsMediaPlayer")) return "wmp.dll";
+    if (pfx("FilterGraph") || pfx("VideoRenderer") || pfx("VideoMixingRenderer") || pfx("SystemClock") ||
+        pfx("AsyncReader") || pfx("MemoryAllocator") || pfx("AMAudio") || pfx("AMDirectDraw") || pfx("dshow")) return "quartz.dll";
+    if (pfx("SampleGrabber")) return "qedit.dll";
+    if (pfx("DirectInput8") || pfx("DirectInputDevice8")) return "dinput8.dll";
+    if (pfx("DirectInput")) return "dinput.dll";
+    if (pfx("DirectSound") || pfx("DSFX_")) return "dsound.dll";
+    if (pfx("DirectMusic")) return "dmusic.dll";
+    if (pfx("dpnet_") || pfx("dp_DirectPlay8")) return "dpnet.dll";
+    if (pfx("dp_")) return "dplayx.dll";
+    if (pfx("wic_")) return "windowscodecs.dll";
+    if (pfx("MMDeviceEnumerator")) return "mmdevapi.dll";
+    if (pfx("urlmon_")) return "urlmon.dll";
+    if (pfx("winhttp_")) return "winhttp.dll";
+    if (pfx("ieframe_")) return "ieframe.dll";
+    if (pfx("shdocvw_")) return "shdocvw.dll";
+    if (pfx("scrrun_")) return "scrrun.dll";
+    if (pfx("wshom_")) return "wshom.ocx";
+    if (pfx("vbscript_")) return "vbscript.dll";
+    if (pfx("jscript_")) return "jscript.dll";
+    if (pfx("SWbem") || pfx("WinMGMTS")) return "wbemdisp.dll";
+    if (pfx("Wbem")) return "wbemprox.dll";
+    if (pfx("TF_")) return "msctf.dll";
+    if (pfx("NetFw") || pfx("UPnPNAT")) return "firewallapi.dll";
+    if (pfx("UPnP")) return "upnp.dll";
+    if (pfx("TaskScheduler") || pfx("CTaskScheduler")) return "taskschd.dll";
+    if (pfx("MF")) return "mf.dll";
+    if (pfx("BackgroundCopyManager")) return "qmgr.dll";
+    if (pfx("oleaut32_") || pfx("StdFont") || pfx("StdPicture") || pfx("PSOAInterface") || pfx("PSDispatch")) return "oleaut32.dll";
+    if (pfx("atl_")) return "atl.dll";
+    if (pfx("hhctrl_")) return "hhctrl.ocx";
+    if (pfx("msi_")) return "msi.dll";
+    if (pfx("FileOpenDialog") || pfx("FileSaveDialog")) return "comdlg32.dll";
+    if (pfx("ImageList")) return "comctl32.dll";
+    if (pfx("Shell") || pfx("MyComputer") || pfx("MyDocuments") || pfx("RecycleBin") || pfx("TaskbarList") ||
+        pfx("FileOperation") || pfx("DragDropHelper") || pfx("AutoComplete") || pfx("VirtualDesktop")) return "shell32.dll";
+    if (pfx("QueryAssociations")) return "shlwapi.dll";
+    if (pfx("InMemoryPropertyStore") || pfx("PropertySystem")) return "propsys.dll";
+    if (pfx("CMultiLanguage") || pfx("CMLang")) return "mlang.dll";
+    if (pfx("hlink_")) return "hlink.dll";
+    if (pfx("NetworkListManager")) return "netprofm.dll";
+    if (pfx("CUIAutomation")) return "uiautomationcore.dll";
+    if (pfx("AVIFile") || pfx("WAVFile") || pfx("ICMStream") || pfx("ACMStream")) return "avifil32.dll";
+    if (pfx("OpcFactory")) return "opcservices.dll";
+    if (pfx("comsvcs_")) return "comsvcs.dll";
+    if (pfx("ApplicationActivationManager")) return "twinui.dll";
+    return "ole32.dll";
+}
+
+extern const tt_com_class *tt_com_classes_head(void);
+extern void tt_com_progids_visit(void (*cb)(const char *progid, const GUID *clsid, void *ctx), void *ctx);
+
+void tt_com_builtin_reg_entries(std::vector<tt_com_builtin_reg_class> &classes,
+                                std::vector<tt_com_builtin_reg_progid> &progids)
+{
+    classes.clear();
+    progids.clear();
+    struct RawProg { const char *progid; const GUID *clsid; };
+    std::vector<RawProg> raw_progids;
+    tt_com_progids_visit([](const char *p, const GUID *g, void *ctx) {
+        if (p && *p && g) static_cast<std::vector<RawProg> *>(ctx)->push_back({ p, g });
+    }, &raw_progids);
+
+    /* Deduplicate ProgIDs case-insensitively and group by CLSID to detect CurVer pairs. */
+    std::unordered_set<std::string> seen_pid;
+    std::unordered_map<GUID, std::vector<const char *>, tt::GuidHash> by_clsid;
+    std::vector<RawProg> uniq_progids;
+    for (const auto &rp : raw_progids) {
+        std::string lp = tt_ascii_lower_str(rp.progid);
+        if (!seen_pid.insert(lp).second) continue;
+        uniq_progids.push_back(rp);
+        by_clsid[*rp.clsid].push_back(rp.progid);
+    }
+
+    auto find_curver = [](const char *pid, const std::vector<const char *> &group) -> const char * {
+        size_t len = strlen(pid);
+        const char *best = nullptr;
+        for (const char *cand : group) {
+            size_t clen = strlen(cand);
+            if (clen > len + 1 && cand[len] == '.' && cand[len + 1] >= '0' && cand[len + 1] <= '9' &&
+                tt_ascii_strncasecmp(cand, pid, len) == 0) {
+                if (!best || strlen(cand) > strlen(best) || (strlen(cand) == strlen(best) && tt_ascii_strcasecmp(cand, best) > 0))
+                    best = cand;
+            }
+        }
+        return best;
+    };
+
+    progids.reserve(uniq_progids.size());
+    for (const auto &rp : uniq_progids) {
+        const char *cv = find_curver(rp.progid, by_clsid[*rp.clsid]);
+        tt_com_builtin_reg_progid entry = {};
+        entry.progid = rp.progid;
+        tt_guid_format_a(*rp.clsid, entry.clsid, sizeof entry.clsid, true, true);
+        entry.curver = cv;
+        progids.push_back(entry);
+    }
+
+    std::unordered_set<GUID, tt::GuidHash> seen_clsid;
+    for (const tt_com_class *c = tt_com_classes_head(); c; c = c->next) {
+        if (!c->clsid || !seen_clsid.insert(*c->clsid).second) continue;
+        DWORD ctx = builtin_contexts(*c->clsid);
+        const bool has_inproc = (ctx & CLSCTX_INPROC_SERVER) != 0;
+        const bool has_local = (ctx & CLSCTX_LOCAL_SERVER) != 0;
+        const char *best_pid = nullptr;
+        const char *vi_pid = nullptr;
+        auto pit = by_clsid.find(*c->clsid);
+        if (pit != by_clsid.end()) {
+            for (const char *p : pit->second) {
+                if (!best_pid || strlen(p) > strlen(best_pid)) best_pid = p;
+                if (!vi_pid && find_curver(p, pit->second)) vi_pid = p;
+            }
+        }
+        tt_com_builtin_reg_class entry = {};
+        tt_guid_format_a(*c->clsid, entry.clsid, sizeof entry.clsid, true, true);
+        entry.name = c->name;
+        entry.dll = has_inproc ? builtin_class_dll(c->name) : nullptr;
+        entry.local_server = has_local ? builtin_local_server(*c->clsid) : nullptr;
+        entry.threading_model = has_inproc ? (is_sta_only_builtin(*c->clsid) ? "Apartment" : "Both") : nullptr;
+        entry.progid = best_pid;
+        entry.ver_indep_progid = vi_pid;
+        classes.push_back(entry);
+    }
 }
 
 static bool is_registered_in_mta(const GUID &clsid, DWORD ctx)

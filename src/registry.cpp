@@ -26,6 +26,7 @@
 #include "util/handle_rights.h"
 #include "nt_io.h"
 #include "util/reg_name.h"
+#include "util/reg_internal.h"
 #include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/drive_links.h"
@@ -56,6 +57,7 @@ extern const char tt_amd_software_version[];   /* src/amd_gpu.cpp */
 #include <functional>
 #include <initializer_list>
 #include <set>
+#include <unordered_set>
 #include <map>
 #include <memory>
 #include <optional>
@@ -286,6 +288,7 @@ struct Key {
     uint64_t write_time = 0;
     uint32_t user_flags = 0;
     bool deleted = false;
+    bool builtin = false;                /* synthesized in-memory COM class/ProgID layer (LOGIC-4): not logged, not in snapshot */
     bool vol = false;                    /* REG_OPTION_VOLATILE: never written to the hive file */
     bool mounted = false;                /* loaded via RegLoadKey: volatile in system.reg, persists in its own hive file */
     bool link = false;                   /* REG_OPTION_CREATE_LINK: opens go on at its SymbolicLinkValue (locate) */
@@ -517,6 +520,7 @@ struct Registry {
     pthread_cond_t init_cv = PTHREAD_COND_INITIALIZER;
     bool no_seed = false;                /* titania --check-prefix: the registry as it is, no defaults written */
     bool loading = false;                /* building a tree from files, applying other processes' changes, seeding volatile keys: nothing logged */
+    bool classes_builtin_loaded = false; /* LOGIC-4: lazy in-memory built-in COM classes/ProgIDs synthesized below Software\Classes */
     /* "<prefix>/registry.gen", shared by the prefix's processes: a change counter per hive that
      * every write bumps (checking for other processes' changes costs no system call), and at [2]
      * a futex word bumped with them (RegNotifyChangeKeyValue across processes); [3 + hive]: a compaction is replacing the
@@ -1173,7 +1177,7 @@ bool parse_sd(const char *p, std::vector<uint8_t> &sd, bool *dyn)
  * hive snapshot): "#titania-epoch=N", so the log still matches the snapshot after such a rewrite. */
 void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t epoch = 0)
 {
-    if (k->vol && !(keep_vol && k->mounted)) return;   /* volatile keys (and their subkeys, which must be volatile too) */
+    if (k->builtin || (k->vol && !(keep_vol && k->mounted))) return;   /* builtin / volatile keys (and their subkeys) */
     ensure_values(k);
     if (epoch || !k->values.empty() || k->children.empty() || !k->sd.empty() || !k->cls.empty() || k->link) {
         fprintf(f, "\n[%s] %llu\n", escape(path).c_str(), (unsigned long long)k->write_time);
@@ -1229,6 +1233,7 @@ bool parse_op(const char *p, Op &op)
     return true;
 }
 
+void strip_builtin_for_apply(Key *hit);
 /* replay one record onto a tree: the live one (handles keep their nodes, watchers are told) or a
  * private one (a snapshot being built); reg.loading is set */
 void apply(Key *root, const Op &op, bool live)
@@ -1237,8 +1242,28 @@ void apply(Key *root, const Op &op, bool live)
     const char16_t *p = path.c_str();
     const size_t users = std::char_traits<char16_t>::length(USERS_KEY);
     if (live && root == &reg.machine && path.starts_with(USERS_KEY) && (!p[users] || p[users] == u'\\')) { root = &reg.users; p += users; }
+    if (live && root == &reg.machine && reg.classes_builtin_loaded && op.kind != OP_DELKEY) {
+        /* If another process wrote a real hive key over a synthesized builtin entry (e.g. via
+         * tt_reg_system without materializing siblings), strip the builtin overlay on that entry
+         * before replaying so stale synthesized values/subkeys cannot survive alongside real data. */
+        Key *hit = root;
+        for (const char16_t *s = p; *s;) {
+            while (*s == u'\\') s++;
+            if (!*s) break;
+            const char16_t *e = s;
+            while (*e && *e != u'\\') e++;
+            Key *c = child(hit, std::u16string_view(s, (size_t)(e - s)), false);
+            if (!c) break;
+            hit = c;
+            s = e;
+        }
+        if (hit && hit->builtin) strip_builtin_for_apply(hit);
+    }
     Key *k = walk(root, p, op.kind == OP_CREATE || op.kind == OP_SET, nullptr, op.vol, live, op.mounted);
     if (!k) return;
+    if (op.kind != OP_DELKEY) {
+        for (Key *a = k; a && a->builtin; a = a->parent) a->builtin = false;
+    }
     switch (op.kind) {
     case OP_CREATE: break;
     case OP_CLASS: k->cls = op.val.name; break;
@@ -2035,6 +2060,7 @@ void sync(Key *live, Key *fresh, bool keep_vol = false)   /* keep_vol: live's vo
     if (!same_values(live, fresh)) { drop_raw_values(live); ensure_values(fresh); live->values.assign(fresh->values); notify(live, NOTIFY_LAST_SET); }
     if (fresh->write_time) live->write_time = fresh->write_time;
     live->vol = fresh->vol;
+    live->builtin = fresh->builtin;
     live->mounted = fresh->mounted;
     live->cls = fresh->cls;
     live->link = fresh->link;
@@ -2079,6 +2105,14 @@ void sync_machine(Key *fresh)
 }
 void seed_volatile(Key *m);
 void seed_volatile_user(Key *u);
+void synthesize_classes_builtin(Key *machine_root);
+void ensure_classes_builtin_locked();
+bool in_machine_classes(const Key *k);
+bool path_reaches_machine_classes(Key *p, const char16_t *sub, int view);
+void materialize_builtin(Key *k);
+void mark_deleted_builtin(Key *k);
+void strip_builtin_for_apply(Key *hit);
+void undo_from_files(Key *k);
 
 /* follow the log this process has just written (exclusive lock held); 0 or errno */
 int open_log(int hive)
@@ -2125,8 +2159,10 @@ void reload(int hive)
     set_limit(h, l.base);
     bool was = reg.loading;
     reg.loading = true;
-    if (hive == 0) seed_volatile(&fresh);
-    else seed_volatile_user(&fresh);
+    if (hive == 0) {
+        seed_volatile(&fresh);
+        if (reg.classes_builtin_loaded) synthesize_classes_builtin(&fresh);
+    } else seed_volatile_user(&fresh);
     if (hive == 0) sync_machine(&fresh);
     else sync(reg.current_user, &fresh);
     reg.loading = was;
@@ -4231,6 +4267,8 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
     if (access_out) *access_out = 0;
     refresh_all();   /* other processes' changes first */
     if (predefined(h) == HKEY_CLASSES_ROOT && !hkcr_overridden()) {
+        if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed, 0))
+            ensure_classes_builtin_locked();
         if (view) *view = NATIVE_VIEW;
         Key *u = classes_of(1), *m = classes_of(0);
         if (u) ensure_values(u);
@@ -4249,7 +4287,11 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
     }
     if (o->u.key.pend) {   /* a key handle from another process (tt_key_import): its key, now that the registry is here */
         const char *p = o->u.key.pend;
-        Key *k = walk(p[0] == 'M' ? &reg.machine : &reg.users, utf16(p + 1).c_str(), false);   /* (a NUL in a name travels as NAME_NUL) */
+        u16 wpath = utf16(p + 1);
+        if (p[0] == 'M' && !reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed &&
+            path_reaches_machine_classes(&reg.machine, wpath.c_str(), 64))
+            ensure_classes_builtin_locked();
+        Key *k = walk(p[0] == 'M' ? &reg.machine : &reg.users, wpath.c_str(), false);   /* (a NUL in a name travels as NAME_NUL) */
         free(o->u.key.pend); o->u.key.pend = nullptr;
         if (k) { key_ref(k); o->u.key.watched = true; mount_handle_acquire(o.get(), k); }
         if (o->u.key.cr_user || !o->u.key.cr) o->u.key.node = k; else o->u.key.mnode = k;
@@ -4258,6 +4300,8 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
     if (view) *view = o->u.key.view ? o->u.key.view : NATIVE_VIEW;
     Key *k = (Key *)o->u.key.node;
     if (o->u.key.cr) {
+        if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed, 0))
+            ensure_classes_builtin_locked();
         /* the half the handle was opened on decides whether the key is deleted; the other half is
          * looked for again when it is missing or deleted (re-registered: deleted, then created again) */
         Key *m = (Key *)o->u.key.mnode;
@@ -4281,6 +4325,8 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false
     }
     if (!k || k->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
     if (k == &top_key && !top_ok) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
+    if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed && in_machine_classes(k), 0))
+        ensure_classes_builtin_locked();
     ensure_values(k);
     return k;
 }
@@ -4296,6 +4342,10 @@ Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bo
     key_err = ERROR_INVALID_HANDLE;
     HANDLE ph = predefined(h);
     if (ph == HKEY_CLASSES_ROOT && !hkcr_overridden()) {
+        if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed, 0)) {
+            l.upgrade();
+            return key_of(h, view, cr, top_ok, want_access, access_out);
+        }
         Key *m = classes_cache[0];
         if (!m || m->deleted || m->raw_len) { l.upgrade(); return key_of(h, view, cr, top_ok, want_access, access_out); }
         Key *u = (classes_cache[1] && !classes_cache[1]->deleted) ? classes_cache[1]
@@ -4332,6 +4382,9 @@ Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bo
             if (view) *view = o->u.key.view ? o->u.key.view : NATIVE_VIEW;
             Key *k = (Key *)o->u.key.node;
             if (o->u.key.cr) {
+                if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed, 0)) {
+                    need_upgrade = true;
+                } else {
                 Key *m = (Key *)o->u.key.mnode;
                 Key *prim = o->u.key.cr_user ? k : m;
                 if (!prim || prim->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
@@ -4348,10 +4401,12 @@ Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bo
                         ret = k ? k : m;
                     }
                 }
+                }
             } else {
                 if (!k || k->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
                 if (k == &top_key && !top_ok) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
-                if (k->raw_len) need_upgrade = true;
+                if (k->raw_len || (!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed && in_machine_classes(k)))
+                    need_upgrade = true;
                 else ret = k;
             }
         }
@@ -4465,6 +4520,307 @@ const SharedNode sh_ms[] = { SN("COM3"), SNK("Cryptography", sh_crypto), SNK("CT
 const SharedNode sh_software[] = { SN("Clients"), SNK("Microsoft", sh_ms), SN("Policies"), SN("RegisteredApplications") };
 #undef SN
 #undef SNK
+/* ---- LOGIC-4: lazy in-memory built-in COM classes & ProgIDs below HKLM\Software\Classes ---- */
+std::unordered_set<u16> builtin_classes_rels;
+
+Key *machine_classes_ro()
+{
+    Key *c = classes_cache[0];
+    if (c && !c->deleted) return c;
+    return walk(&reg.machine, u"Software\\Classes", false);
+}
+
+bool in_machine_classes(const Key *k)
+{
+    Key *c = machine_classes_ro();
+    if (!c || !k || k->hive != 0) return false;
+    for (const Key *a = k; a; a = a->parent) if (a == c) return true;
+    return false;
+}
+
+bool path_reaches_machine_classes(Key *p, const char16_t *sub, int view)
+{
+    (void)view;
+    if (!p) return false;
+    if (in_machine_classes(p)) return true;
+    if (!sub || !*sub) return false;
+    const bool is_soft = p->parent == &reg.machine && comp_is({ p->name.data(), p->name.size() }, "Software", 8);
+    const bool is_wow = p->parent && p->parent->parent == &reg.machine &&
+                        comp_is({ p->parent->name.data(), p->parent->name.size() }, "Software", 8) &&
+                        comp_is({ p->name.data(), p->name.size() }, "Wow6432Node", 11);
+    if (p != &reg.machine && p != &top_key && !is_soft && !is_wow) return false;
+    auto next_comp = [](const char16_t *&s) -> Comp {
+        while (*s == u'\\') s++;
+        const char16_t *b = s;
+        while (*s && *s != u'\\') s++;
+        return { b, (size_t)(s - b) };
+    };
+    const char16_t *s = sub;
+    if (p == &top_key) {
+        if (!comp_is(next_comp(s), "MACHINE", 7)) return false;
+        p = &reg.machine;
+    }
+    if (p == &reg.machine) {
+        if (!comp_is(next_comp(s), "Software", 8)) return false;
+    }
+    Comp c = next_comp(s);
+    if (comp_is(c, "Classes", 7)) return true;
+    if (!is_wow && comp_is(c, "Wow6432Node", 11))
+        return comp_is(next_comp(s), "Classes", 7);
+    return false;
+}
+
+bool is_classes_container(const Key *k)
+{
+    Key *cls = machine_classes_ro();
+    if (!cls || !k) return false;
+    if (k == cls) return true;
+    if (k->parent == cls) {
+        Comp c = { k->name.data(), k->name.size() };
+        return comp_is(c, "CLSID", 5) || comp_is(c, "Wow6432Node", 11);
+    }
+    if (k->parent && k->parent->parent == cls &&
+        comp_is({ k->parent->name.data(), k->parent->name.size() }, "Wow6432Node", 11) &&
+        comp_is({ k->name.data(), k->name.size() }, "CLSID", 5))
+        return true;
+    return false;
+}
+
+bool classes_rel_path(const Key *k, u16 *out)
+{
+    Key *cls = machine_classes_ro();
+    if (!cls || !k || k->hive != 0) return false;
+    std::vector<const u16 *> parts;
+    const Key *a = k;
+    for (; a && a != cls; a = a->parent) parts.push_back(&a->name);
+    if (a != cls || parts.empty()) return false;
+    out->clear();
+    for (size_t i = parts.size(); i-- > 0;) {
+        if (!out->empty()) *out += u'\\';
+        *out += lower(*parts[i]);
+    }
+    return true;
+}
+
+void record_builtin_classes_rels(const std::vector<tt_com_builtin_reg_class> &classes,
+                                 const std::vector<tt_com_builtin_reg_progid> &progids)
+{
+    if (!builtin_classes_rels.empty()) return;
+    static const char16_t *const pfxs[2] = { u"clsid\\", u"wow6432node\\clsid\\" };
+    for (const char16_t *pfx : pfxs) {
+        for (const auto &c : classes) {
+            u16 entry_rel = u16(pfx) + lower(utf16(c.clsid));
+            builtin_classes_rels.insert(entry_rel);
+            if (c.dll) builtin_classes_rels.insert(entry_rel + u"\\inprocserver32");
+            if (c.local_server) builtin_classes_rels.insert(entry_rel + u"\\localserver32");
+            if (c.progid) builtin_classes_rels.insert(entry_rel + u"\\progid");
+            if (c.ver_indep_progid) builtin_classes_rels.insert(entry_rel + u"\\versionindependentprogid");
+        }
+    }
+    for (const auto &p : progids) {
+        u16 entry_rel = lower(utf16(p.progid));
+        builtin_classes_rels.insert(entry_rel);
+        builtin_classes_rels.insert(entry_rel + u"\\clsid");
+        if (p.curver) builtin_classes_rels.insert(entry_rel + u"\\curver");
+    }
+}
+
+void ensure_builtin_classes_rels()
+{
+    if (!builtin_classes_rels.empty()) return;
+    std::vector<tt_com_builtin_reg_class> classes;
+    std::vector<tt_com_builtin_reg_progid> progids;
+    tt_com_builtin_reg_entries(classes, progids);
+    record_builtin_classes_rels(classes, progids);
+}
+
+void synthesize_classes_builtin(Key *machine_root)
+{
+    if (!machine_root || reg.no_seed) return;
+    std::vector<tt_com_builtin_reg_class> classes;
+    std::vector<tt_com_builtin_reg_progid> progids;
+    tt_com_builtin_reg_entries(classes, progids);
+    record_builtin_classes_rels(classes, progids);
+
+    std::unordered_set<u16> deleted;
+    if (Key *dk = walk(machine_root, u"SECURITY\\Runtime\\ClassesDeleted", false)) {
+        ensure_values(dk);
+        for (auto &kv : dk->values) deleted.insert(kv.first);
+    }
+    auto is_deleted = [&](const u16 &rel) -> bool {
+        if (deleted.empty()) return false;
+        if (deleted.count(rel)) return true;
+        for (size_t pos = rel.find(u'\\'); pos != u16::npos; pos = rel.find(u'\\', pos + 1))
+            if (deleted.count(rel.substr(0, pos))) return true;
+        return false;
+    };
+
+    bool was_loading = reg.loading;
+    reg.loading = true;
+    Key *cls_root = walk(machine_root, u"Software\\Classes", true);
+    if (cls_root && machine_root == &reg.machine) classes_cache[0] = cls_root;
+    if (cls_root) {
+        auto mk_b = [](Key *parent, const u16 &name) -> Key * {
+            Key *k = child(parent, name, true);
+            if (k) k->builtin = true;
+            return k;
+        };
+        struct ViewSpec { const char16_t *clsid_path; const char16_t *rel_pfx; const char *sys_dir; };
+        static const ViewSpec views[2] = {
+            { u"CLSID", u"clsid\\", "C:\\windows\\system32\\" },
+            { u"Wow6432Node\\CLSID", u"wow6432node\\clsid\\", "C:\\windows\\SysWOW64\\" },
+        };
+        for (const auto &v : views) {
+            Key *clsid_parent = walk(cls_root, v.clsid_path, false);
+            if (!clsid_parent) {
+                if (v.clsid_path[0] == u'W') {
+                    Key *wn = child(cls_root, u"Wow6432Node", false);
+                    if (!wn) wn = mk_b(cls_root, u"Wow6432Node");
+                    clsid_parent = wn ? mk_b(wn, u"CLSID") : nullptr;
+                } else {
+                    clsid_parent = mk_b(cls_root, u"CLSID");
+                }
+            }
+            if (!clsid_parent) continue;
+            for (const auto &c : classes) {
+                u16 guid_w = utf16(c.clsid);
+                u16 entry_rel = u16(v.rel_pfx) + lower(guid_w);
+                if (child(clsid_parent, guid_w, false) != nullptr) continue;   /* real hive key wins whole */
+                if (is_deleted(entry_rel)) continue;
+                Key *ck = mk_b(clsid_parent, guid_w);
+                if (!ck) continue;
+                const char *desc = c.progid ? c.progid : c.name;
+                if (desc && *desc) set_sz(ck, u"", desc);
+                if (c.dll) {
+                    u16 sub_rel = entry_rel + u"\\inprocserver32";
+                    if (!is_deleted(sub_rel)) {
+                        if (Key *inproc = mk_b(ck, u"InprocServer32")) {
+                            set_sz(inproc, u"", std::string(v.sys_dir) + c.dll);
+                            if (c.threading_model) set_sz(inproc, u"ThreadingModel", c.threading_model);
+                        }
+                    }
+                }
+                if (c.local_server) {
+                    u16 sub_rel = entry_rel + u"\\localserver32";
+                    if (!is_deleted(sub_rel)) {
+                        if (Key *loc = mk_b(ck, u"LocalServer32")) set_sz(loc, u"", c.local_server);
+                    }
+                }
+                if (c.progid) {
+                    u16 sub_rel = entry_rel + u"\\progid";
+                    if (!is_deleted(sub_rel)) {
+                        if (Key *pk = mk_b(ck, u"ProgID")) set_sz(pk, u"", c.progid);
+                    }
+                }
+                if (c.ver_indep_progid) {
+                    u16 sub_rel = entry_rel + u"\\versionindependentprogid";
+                    if (!is_deleted(sub_rel)) {
+                        if (Key *vk = mk_b(ck, u"VersionIndependentProgID")) set_sz(vk, u"", c.ver_indep_progid);
+                    }
+                }
+            }
+        }
+        for (const auto &p : progids) {
+            u16 pid_w = utf16(p.progid);
+            u16 entry_rel = lower(pid_w);
+            if (child(cls_root, pid_w, false) != nullptr) continue;   /* real hive key wins whole */
+            if (is_deleted(entry_rel)) continue;
+            Key *pk = mk_b(cls_root, pid_w);
+            if (!pk) continue;
+            set_sz(pk, u"", p.progid);
+            if (!is_deleted(entry_rel + u"\\clsid")) {
+                if (Key *ck = mk_b(pk, u"CLSID")) set_sz(ck, u"", p.clsid);
+            }
+            if (p.curver && !is_deleted(entry_rel + u"\\curver")) {
+                if (Key *cv = mk_b(pk, u"CurVer")) set_sz(cv, u"", p.curver);
+            }
+        }
+    }
+    reg.loading = was_loading;
+}
+
+void ensure_classes_builtin_locked()
+{
+    refresh_all();
+    if (reg.classes_builtin_loaded || reg.no_seed) return;
+    synthesize_classes_builtin(&reg.machine);
+    reg.classes_builtin_loaded = true;
+    key_births++;
+    __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);
+}
+
+void strip_builtin_for_apply(Key *hit)
+{
+    if (!hit || !hit->builtin) return;
+    Key *top = hit;
+    while (top->parent && top->parent->builtin && !is_classes_container(top->parent))
+        top = top->parent;
+    for (Key *a = top->parent; a && a->builtin; a = a->parent) a->builtin = false;
+    top->builtin = false;
+    if (is_classes_container(top)) return;
+    drop_raw_values(top);
+    top->values.clear();
+    top->cls.clear();
+    for (auto it = top->children.begin(); it != top->children.end();) {
+        if (it->second->builtin) {
+            Key *c = it->second;
+            it = top->children.erase(it);
+            free_tree(c);
+        } else {
+            ++it;
+        }
+    }
+    notify(top, NOTIFY_NAME | NOTIFY_LAST_SET);
+}
+
+void materialize_builtin_tree(Key *k)
+{
+    if (!k || !k->builtin) return;
+    k->builtin = false;
+    record(OP_CREATE, k);
+    if (!k->cls.empty()) { Value cv; cv.name = k->cls; record(OP_CLASS, k, &cv); }
+    ensure_values(k);
+    for (const Value *v : in_order(k->values)) record(OP_SET, k, v);
+    for (auto &c : k->children) materialize_builtin_tree(c.second);
+}
+
+void materialize_builtin(Key *k)
+{
+    if (!k || !k->builtin) return;
+    Key *top = k;
+    while (top->parent && top->parent->builtin && !is_classes_container(top->parent))
+        top = top->parent;
+    std::vector<Key *> anc;
+    for (Key *a = top->parent; a && a->builtin; a = a->parent) anc.push_back(a);
+    for (size_t i = anc.size(); i-- > 0;) {
+        anc[i]->builtin = false;
+        record(OP_CREATE, anc[i]);
+    }
+    if (is_classes_container(top)) {
+        top->builtin = false;
+        record(OP_CREATE, top);
+        return;
+    }
+    materialize_builtin_tree(top);
+}
+
+void mark_deleted_builtin(Key *k)
+{
+    if (!k || k->hive != 0 || reg.loading) return;
+    u16 rel;
+    if (!classes_rel_path(k, &rel)) return;
+    if (!k->builtin) {
+        ensure_builtin_classes_rels();
+        if (!builtin_classes_rels.count(rel)) {
+            if (!is_classes_container(k)) return;
+            for (auto &c : k->children) mark_deleted_builtin(c.second);
+            return;
+        }
+    }
+    Key *dk = walk(&reg.machine, u"SECURITY\\Runtime\\ClassesDeleted", true);
+    if (dk && !has(dk, rel.c_str())) set_dword(dk, rel.c_str(), 1);
+}
+
 /* the parents of shared keys exist in both views on Windows: a 32-bit program opening
  * Microsoft\Cryptography and then Calais below it must find the first one in Wow6432Node */
 void seed_shared_parents_below(Key *k, const SharedNode *level, size_t count)
@@ -5113,6 +5469,8 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
         if (a != p0 || !ph || is_predefined(ph) || need(ph, a, ph_acc, KEY_CREATE_SUB))
             if (LONG e = need_key(a, KEY_CREATE_SUB)) return e;
     if (opt & OPT_NO_NEW) return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    const bool parent_was_builtin = a->builtin;
+    if (parent_was_builtin) materialize_builtin(a);
     Key *k = walk(p, sub, true, created, vol);
     if (!k) return ERROR_FILE_NOT_FOUND;
     if (*created) {
@@ -5139,6 +5497,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
             a->children.take(lower(top->name));
             free_tree(top);
             notify(a, NOTIFY_NAME);
+            if (parent_was_builtin) undo_from_files(a);
             *created = false;
             return e;
         }
@@ -5234,6 +5593,20 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         }
     }
     if (!create && (!sub || !*sub) && is_predefined(parent)) { *out = parent; return ERROR_SUCCESS; }
+    if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed &&
+                         (cr.on || path_reaches_machine_classes(p, sub, view)), 0)) {
+        l.upgrade();
+        ensure_classes_builtin_locked();
+        if (cr.on) {
+            if (cr.user && cr.user->deleted) cr.user = nullptr;
+            if (cr.mach && cr.mach->deleted) cr.mach = nullptr;
+            p = cr.user ? cr.user : cr.mach;
+            if (!p) { *out = nullptr; return ERROR_KEY_DELETED; }
+        } else if (p->deleted) {
+            *out = nullptr;
+            return ERROR_KEY_DELETED;
+        }
+    }
     Key *k = nullptr;
     bool created = false;
     LONG r;
@@ -5692,13 +6065,19 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     Txn t(k->hive);
     if (k->deleted) return ERROR_KEY_DELETED;
     if (k->link && (type != REG_LINK || ln != LINK_VALUE)) return ERROR_ACCESS_DENIED;   /* a link holds where it leads, nothing else */
+    const bool was_builtin = k->builtin;
+    if (was_builtin) materialize_builtin(k);
     /* stored as given, also without a terminator (Windows); readers that need one (RegGetValue) add it */
     uint64_t was = k->write_time;
     const bool same = value_is(k, ln, type, v.data.data(), v.data.size());
     record(OP_SET, k, &v);   /* also when it is the same: memory can be older than the files (another tool wrote them, they cannot be read) */
     std::optional<Value> old = k->values.set(ln, std::move(v));
     touch(k);
-    if (LONG e = t.commit()) { k->values.put_back(ln, std::move(old)); k->write_time = was; return e; }
+    if (LONG e = t.commit()) {
+        k->values.put_back(ln, std::move(old)); k->write_time = was;
+        if (was_builtin) undo_from_files(k);
+        return e;
+    }
     notify(k, NOTIFY_LAST_SET, same);
     return ERROR_SUCCESS;
 }
@@ -5736,7 +6115,113 @@ bool type_allowed(DWORD flags, DWORD type)
     }
 }
 
-LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags, DWORD *type, void *data, DWORD *len, bool ansi, bool pad_small = true)
+Key *internal_root_key_ro(RegRdLock &l, HANDLE h, int *view, Cr *cr)
+{
+    if (l.wr || reg_needs_write_refresh()) {
+        l.upgrade();
+        refresh_all();
+    }
+    HANDLE ph = predefined(h);
+    if (ph == HKEY_CLASSES_ROOT) {
+        auto resolve_cr = [&]() -> std::pair<Key *, Key *> {
+            Key *m = (classes_cache[0] && !classes_cache[0]->deleted) ? classes_cache[0]
+                                                                      : walk(&reg.machine, u"Software\\Classes", false);
+            Key *u = (classes_cache[1] && !classes_cache[1]->deleted) ? classes_cache[1]
+                                                                      : (reg.current_user ? walk(reg.current_user, u"Software\\Classes", false) : nullptr);
+            if (m && m->builtin) m = nullptr;
+            if (u && u->builtin) u = nullptr;
+            return { u, m };
+        };
+        auto [u, m] = resolve_cr();
+        if ((m && m->raw_len) || (u && u->raw_len)) {
+            l.upgrade();
+            refresh_all();
+            std::tie(u, m) = resolve_cr();
+            if (m) ensure_values(m);
+            if (u) ensure_values(u);
+        }
+        if (view) *view = NATIVE_VIEW;
+        if (cr) { cr->on = true; cr->user = u; cr->mach = m; }
+        return u ? u : m;
+    }
+    auto resolve_predef = [&]() -> Key * {
+        if (ph == HKEY_LOCAL_MACHINE) return &reg.machine;
+        if (ph == HKEY_CURRENT_USER) return reg.current_user;
+        if (ph == HKEY_USERS) return &reg.users;
+        if (ph == HKEY_CURRENT_CONFIG) return walk(&reg.machine, u"System\\ControlSet001\\Hardware Profiles\\Current", false);
+        return nullptr;
+    };
+    if (ph == HKEY_LOCAL_MACHINE || ph == HKEY_CURRENT_USER || ph == HKEY_USERS || ph == HKEY_CURRENT_CONFIG) {
+        Key *r = resolve_predef();
+        if (r && r->raw_len) {
+            l.upgrade();
+            refresh_all();
+            r = resolve_predef();
+            if (r && !r->deleted) ensure_values(r);
+        }
+        if (!r || r->deleted) return nullptr;
+        if (view) *view = NATIVE_VIEW;
+        return r;
+    }
+    key_err = ERROR_INVALID_HANDLE;
+    Key *k = key_of_ro(l, h, view, cr, true, 0u);
+    if (!k) return nullptr;
+    if (cr && cr->on) {
+        if (cr->user && cr->user->builtin) cr->user = nullptr;
+        if (cr->mach && cr->mach->builtin) cr->mach = nullptr;
+        return cr->user ? cr->user : cr->mach;
+    }
+    return k->builtin ? nullptr : k;
+}
+
+Key *internal_find_ro(RegRdLock &l, HANDLE root, const char16_t *sub, DWORD sam, Cr *cr_out)
+{
+    int pview = NATIVE_VIEW;
+    Cr cr;
+    Key *p = internal_root_key_ro(l, root, &pview, &cr);
+    if (!p) return nullptr;
+    if (!sub || !*sub) {
+        if (cr_out) *cr_out = cr;
+        return p;
+    }
+    const char16_t *s = sub;
+    if (*s == u'\\') {
+        if (predefined(root) != HKEY_CLASSES_ROOT) return nullptr;
+        while (*s == u'\\') s++;
+        if (!*s) { if (cr_out) *cr_out = cr; return p; }
+    }
+    int view = open_view(sam, pview);
+    if (cr.on) {
+        Key *u = nullptr, *m = nullptr; bool cr_unused = false;
+        if (cr.user) find_key(cr.user, s, view, false, 0, &u, &cr_unused);
+        if (cr.mach) find_key(cr.mach, s, view, false, 0, &m, &cr_unused);
+        if (u && u->builtin) u = nullptr;
+        if (m && m->builtin) m = nullptr;
+        if (!u && !m) return nullptr;
+        if ((u && u->raw_len) || (m && m->raw_len)) {
+            l.upgrade();
+            if (u && u->deleted) u = nullptr;
+            if (m && m->deleted) m = nullptr;
+            if (u) ensure_values(u);
+            if (m) ensure_values(m);
+            if (!u && !m) return nullptr;
+        }
+        if (cr_out) *cr_out = { true, u, m };
+        return u ? u : m;
+    }
+    Key *target = nullptr; bool cr_unused = false;
+    if (find_key(p, s, view, false, 0, &target, &cr_unused, false) != ERROR_SUCCESS || !target || target->builtin)
+        return nullptr;
+    if (target->raw_len) {
+        l.upgrade();
+        if (target->deleted) return nullptr;
+        ensure_values(target);
+    }
+    if (cr_out) *cr_out = Cr{};
+    return target;
+}
+
+LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags, DWORD *type, void *data, DWORD *len, bool ansi, bool pad_small = true, bool internal = false)
 {
     /* RRF_SUBKEY_WOW6464KEY / RRF_SUBKEY_WOW6432KEY: the view of sub; both at once is invalid (Windows 10) */
     if (!(flags & 0xFFFFu)) return ERROR_INVALID_PARAMETER;
@@ -5747,7 +6232,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     /* RRF_ZEROONFAILURE clears the buffer also when sub is missing (Windows) */
     auto zero_fail = [&, room = len ? *len : 0](LONG e) -> LONG {
         if (e && data && (flags & 0x20000000)) {
-            if (!mem_out(data, room)) return ERROR_NOACCESS;
+            if (!internal && !mem_out(data, room)) return ERROR_NOACCESS;
             memset(data, 0, room);
         }
         return e;
@@ -5761,7 +6246,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     LONG r = ERROR_SUCCESS;
     bool sub_failed = false;
     bool perf_fallback = false;
-    if (is_performance(h)) {
+    if (!internal && is_performance(h)) {
         if (sub && *sub) return zero_fail(performance_key(h, ERROR_INVALID_HANDLE));
         DWORD n = 0;
         r = query_value(h, name, &t, nullptr, &n, ansi);
@@ -5773,7 +6258,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
         if (r == ERROR_SUCCESS) { hbuf.resize(n); vptr = hbuf.data(); vlen = n; using_heap = true; }
     } else {
         bool has_sub = sub && *sub;
-        if (has_sub) {
+        if (!internal && has_sub) {
             mmdevices_open(h, sub);
             pnp_enum_open(h, sub);
             fonts_open(h, sub);
@@ -5784,15 +6269,16 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
             int pview = NATIVE_VIEW;
             Cr cr;
             DWORD h_acc = 0;
-            Key *p = key_of_ro(l, h, &pview, &cr, has_sub, has_sub ? 0u : KEY_QUERY, &h_acc);
+            Key *p = internal ? internal_root_key_ro(l, h, &pview, &cr)
+                              : key_of_ro(l, h, &pview, &cr, has_sub, has_sub ? 0u : KEY_QUERY, &h_acc);
             if (!p) {
-                r = no_key();
+                r = internal ? ERROR_FILE_NOT_FOUND : no_key();
                 sub_failed = has_sub;
             } else {
                 Key *target = p;
                 Cr target_cr = cr;
                 if (has_sub) {
-                    if (tt_reg_depth > 0 && tt_reg_app) {
+                    if (!internal && tt_reg_depth > 0 && tt_reg_app) {
                         tt_thread *cur_t = tt_current();
                         if (__builtin_expect(cur_t && __atomic_load_n(&cur_t->imp_token, __ATOMIC_ACQUIRE) != nullptr, 0)) {
                             int imp = tt_thread_impersonation_level();
@@ -5809,19 +6295,41 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
                     }
                     if (!r && *s) {
                         int view = open_view(sam, pview);
-                        if (cr.on) {
+                        if (!internal && __builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed &&
+                                                          (cr.on || path_reaches_machine_classes(p, s, view)), 0)) {
+                            l.upgrade();
+                            ensure_classes_builtin_locked();
+                            if (cr.on) {
+                                if (cr.user && cr.user->deleted) cr.user = nullptr;
+                                if (cr.mach && cr.mach->deleted) cr.mach = nullptr;
+                                p = cr.user ? cr.user : cr.mach;
+                                if (!p) { r = ERROR_KEY_DELETED; sub_failed = true; }
+                            } else if (p->deleted) {
+                                r = ERROR_KEY_DELETED;
+                                sub_failed = true;
+                            }
+                        }
+                        if (!r && cr.on) {
                             Key *u = nullptr, *m = nullptr; bool cr_unused = false;
                             if (cr.user) find_key(cr.user, s, view, false, 0, &u, &cr_unused);
                             if (cr.mach) find_key(cr.mach, s, view, false, 0, &m, &cr_unused);
-                            if (!u && !m) { r = ERROR_FILE_NOT_FOUND; sub_failed = true; sub_not_found = true; }
+                            if (internal) {
+                                if (u && u->builtin) u = nullptr;
+                                if (m && m->builtin) m = nullptr;
+                            }
+                            if (!u && !m) { r = ERROR_FILE_NOT_FOUND; sub_failed = true; sub_not_found = !internal; }
                             else { target = u ? u : m; target_cr = { true, u, m }; }
-                        } else {
+                        } else if (!r) {
                             bool cr_unused = false;
                             r = find_key(p, s, view, false, 0, &target, &cr_unused, false);
+                            if (!r && internal && target && target->builtin) {
+                                r = ERROR_FILE_NOT_FOUND;
+                                target = nullptr;
+                            }
                             if (r) {
                                 sub_failed = true;
-                                sub_not_found = (r == ERROR_FILE_NOT_FOUND);
-                            } else if (target->hive == 0 &&
+                                sub_not_found = !internal && (r == ERROR_FILE_NOT_FOUND);
+                            } else if (!internal && target->hive == 0 &&
                                 ((target->name.size() == 3 && comp_is({ target->name.data(), 3 }, "009", 3)) ||
                                  (target->name.size() == 15 && comp_is({ target->name.data(), 15 }, "currentlanguage", 15)))) {
                                 int hv = 0; u16 kp;
@@ -5836,10 +6344,10 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
                             }
                         }
                     }
-                    if (!r) {
+                    if (!r && !internal) {
                         if (LONG e = need_key(target, KEY_QUERY)) { r = e; sub_failed = true; }
                     }
-                } else {
+                } else if (!internal) {
                     if (LONG e = need(h, p, h_acc, KEY_QUERY)) r = e;
                 }
                 if (!r) {
@@ -5976,7 +6484,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     }
     /* need (what is copied) can exceed ret_need when a refused type reports the raw size */
     if (data && *len < std::max(ret_need, need)) { *len = ret_need; return done(bad ? bad : ERROR_MORE_DATA); }
-    if (data && !mem_out(data, need)) return ERROR_NOACCESS;
+    if (data && !internal && !mem_out(data, need)) return ERROR_NOACCESS;
     if (data && need) memcpy(data, vptr, need);
     *len = ret_need;
     return bad ? done(bad) : ERROR_SUCCESS;
@@ -6146,6 +6654,7 @@ LONG delete_below(Key *k, Key *mach, bool again, bool *some, Key *round = nullpt
             else if (!c->link && ((u && m) || round || !free_below(c)) && (e = delete_below(c, u && m && !m->link ? m : nullptr, again, some, round))) err = e;
             else {
                 Key *from = u ? k : mach;
+                mark_deleted_builtin(c);
                 record(OP_DELKEY, c); from->children.erase(n); free_tree(c);
                 gone[!u] = *some = true;
                 if (again && u && m) continue;
@@ -6182,6 +6691,9 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
     /* HKEY_CLASSES_ROOT itself (Win11 26100, q1440.names.*.empty, .--; NULL as "", which the other root keys do not tell apart) */
     if (cr.on && is_predefined(h) && !(sub && tt_reg_names_a_key(sub))) return tree ? ERROR_NOT_ENOUGH_MEMORY : ERROR_ACCESS_DENIED;
     /* HKCR: the user's key if there is one, else the machine's */
+    if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed &&
+                         (cr.on || path_reaches_machine_classes(p, sub, open_view(sam, view))), 0))
+        ensure_classes_builtin_locked();
     std::optional<Txn> tm, t;
     if (tree && cr.on) { tm.emplace(0); cr_recheck(cr, 0); }   /* both parts change */
     Key *k;
@@ -6243,10 +6755,16 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
     if (!k->parent || is_builtin_user_hive(k)) return ERROR_ACCESS_DENIED;
     Key *parent = k->parent;
     uint64_t was = parent->write_time;
+    const bool track_del = k->hive == 0 && (k->builtin || in_machine_classes(k));
+    if (track_del) mark_deleted_builtin(k);
     record(OP_DELKEY, k);
     u16 name = lower(k->name);
     auto node = parent->children.take(name);
-    if (LONG e = w.commit()) { parent->children.put_back(name, node); parent->write_time = was; return e; }
+    if (LONG e = w.commit()) {
+        parent->children.put_back(name, node); parent->write_time = was;
+        if (track_del) undo_from_files(k);
+        return e;
+    }
     free_tree(k);
     touch(parent);
     notify(parent, NOTIFY_NAME);
@@ -6299,6 +6817,7 @@ static size_t tree_depth(const Key *k)
 /* false: a subkey would pass the depth limit (left out) */
 bool copy_into(Key *dst, const Key *src, bool vol, bool copy_sd = false)
 {
+    if (dst->builtin) materialize_builtin(dst);
     if (!src->cls.empty() && dst->cls != src->cls) set_class(dst, src->cls);
     if (src->link && !dst->link) set_link(dst);
     if (copy_sd && !src->sd.empty()) {
@@ -6348,7 +6867,7 @@ LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill)
     if (k == &reg.users || (k == &reg.machine && !test_hooks())) {
         for (auto it = k->children.begin(); it != k->children.end();)
             if (guarded(it->second)) ++it;
-            else { record(OP_DELKEY, it->second); free_tree(it->second); it = k->children.erase(it); }
+            else { mark_deleted_builtin(it->second); record(OP_DELKEY, it->second); free_tree(it->second); it = k->children.erase(it); }
         for (auto &v : k->values) record(OP_DELVAL, k, &v.second);
         k->values.clear(); touch(k);
         bool ok = !refill || refill();
@@ -6356,6 +6875,11 @@ LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill)
         if (e) undo_from_files(k);
         notify(k, NOTIFY_NAME | NOTIFY_LAST_SET);
         return e ? e : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
+    }
+    const bool had_builtin = k->builtin || (k->hive == 0 && in_machine_classes(k));
+    if (had_builtin) {
+        for (auto &c : k->children) mark_deleted_builtin(c.second);
+        if (k->builtin) materialize_builtin(k);
     }
     Key old;   /* what k held, set aside until the change is saved */
     auto swap = [&] {
@@ -6370,7 +6894,7 @@ LONG clear_key(Key *k, Txn &t, const std::function<bool()> &refill)
     k->children.gone(); k->values.gone();
     bool ok = !refill || refill();
     LONG e = t.commit();
-    if (e) swap();
+    if (e) { swap(); if (had_builtin) undo_from_files(k); }
     for (auto &c : old.children) free_tree(c.second);
     notify(k, NOTIFY_NAME | NOTIFY_LAST_SET);
     return e ? e : ok ? ERROR_SUCCESS : ERROR_FILENAME_EXCED_RANGE;
@@ -6648,6 +7172,9 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     if (!s) return ERROR_INVALID_HANDLE;
     if (sub && *sub == u'\\' && predefined(hsrc) != HKEY_CLASSES_ROOT) return ERROR_BAD_PATHNAME;
     if (closed(s, sub)) return ERROR_ACCESS_DENIED;
+    if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed &&
+                         (cr.on || path_reaches_machine_classes(s, sub, view)), 0))
+        ensure_classes_builtin_locked();
     if (LONG e = need(hsrc, s, s_acc, sub && *sub ? 0 : KEY_QUERY | KEY_ENUM)) return e;
     if (sub && *sub && !(s = sub_key(s, cr, view, sub))) return ERROR_FILE_NOT_FOUND;
     if (sub && *sub) if (LONG e = need_key(s, KEY_QUERY | KEY_ENUM)) return e;
@@ -6685,6 +7212,9 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     Key *p = key_of(h, &view, &cr, false, (sub && *sub) ? 0u : 0x20006u, &h_acc);
     if (!p) return no_key();
     if (sub && *sub == u'\\' && predefined(h) != HKEY_CLASSES_ROOT) return ERROR_BAD_PATHNAME;
+    if (__builtin_expect(!reg.classes_builtin_loaded && tt_reg_depth > 0 && tt_reg_app && !reg.no_seed &&
+                         (cr.on || path_reaches_machine_classes(p, sub, view)), 0))
+        ensure_classes_builtin_locked();
     std::optional<Txn> t;
     Key *k;
     if (LONG r = locked_sub(p, cr, view, sub, t, &k)) return r;
@@ -6698,6 +7228,8 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     Key *parent = k->parent;
     u16 from = lower(k->name), nl = lower(name);
     if (parent->children.count(nl)) return ERROR_ALREADY_EXISTS;   /* its own name too */
+    const bool track_b = k->hive == 0 && (k->builtin || in_machine_classes(k));
+    if (track_b) { mark_deleted_builtin(k); materialize_builtin(k); }
     Value v; v.name = name;
     uint64_t was = k->write_time;
     record(OP_RENAME, k, &v);
@@ -6710,6 +7242,7 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
         std::swap(k->name, name);
         parent->children.set(from, k);
         k->write_time = was;
+        if (track_b) undo_from_files(k);
         return e;
     }
     notify(parent, NOTIFY_NAME);
@@ -7357,12 +7890,14 @@ LONG tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
     if (!key) return no_key();
     Txn t(key->hive);
     if (key->deleted) return ERROR_KEY_DELETED;
+    const bool was_builtin = key->builtin;
+    if (was_builtin) materialize_builtin(key);
     std::vector<BYTE> old = std::exchange(key->sd, sd);
     bool old_dyn = std::exchange(key->sd_dyn, dyn);
     if (!sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     Value v; v.type = dyn; v.data.assign(sd.begin(), sd.end());
     record(OP_SD, key, &v);
-    if (LONG e = t.commit()) { key->sd = old; key->sd_dyn = old_dyn; return e; }
+    if (LONG e = t.commit()) { key->sd = old; key->sd_dyn = old_dyn; if (was_builtin) undo_from_files(key); return e; }
     notify(key, NOTIFY_SECURITY);
     return ERROR_SUCCESS;
 }
@@ -7447,6 +7982,44 @@ LONG tt_reg_load_error(HANDLE h)
     RegRdLock l;
     Key *k = key_of_ro(l, h);
     return k ? unread(k) : ERROR_SUCCESS;
+}
+
+LONG tt_reg_internal_get_value(HANDLE root, const char16_t *sub, const char16_t *name,
+                               DWORD flags, DWORD *type, void *data, DWORD *len)
+{
+    return get_value(root, sub, name, flags, type, data, len, false, true, true);
+}
+
+bool tt_reg_internal_key_exists(HANDLE root, const char16_t *sub, DWORD sam)
+{
+    RegRdLock l;
+    return internal_find_ro(l, root, sub, sam, nullptr) != nullptr;
+}
+
+LONG tt_reg_internal_list_keys(HANDLE root, const char16_t *sub, DWORD sam, std::vector<u16> &names)
+{
+    names.clear();
+    RegRdLock l;
+    Cr cr;
+    Key *k = internal_find_ro(l, root, sub, sam, &cr);
+    if (!k) return ERROR_FILE_NOT_FOUND;
+    const TrackedMap<Key *> *mach = cr.on && cr.mach ? &cr.mach->children : nullptr;
+    for (size_t i = 0; Key *const *c = merged_at(k->children, mach, i); i++)
+        if (!(*c)->builtin) names.push_back((*c)->name);
+    return ERROR_SUCCESS;
+}
+
+LONG tt_reg_internal_list_values(HANDLE root, const char16_t *sub, DWORD sam, std::vector<tt_reg_item> &items)
+{
+    items.clear();
+    RegRdLock l;
+    Cr cr;
+    Key *k = internal_find_ro(l, root, sub, sam, &cr);
+    if (!k) return ERROR_FILE_NOT_FOUND;
+    const TrackedMap<Value> *mach = cr.on && cr.mach ? &cr.mach->values : nullptr;
+    for (size_t i = 0; const Value *v = merged_at(k->values, mach, i); i++)
+        items.push_back({ v->name, v->type, v->data });
+    return ERROR_SUCCESS;
 }
 LONG tt_reg_list_keys(HANDLE h, std::vector<u16> &names)
 {
@@ -8328,13 +8901,20 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
     const u16 ln = lower(gone.name);
     /* HKEY_CLASSES_ROOT: the machine's value when the user has none of that name (Win11 26100, q1440.hkcr.*_m0.both) */
     if (tm && cr.mach && !key->values.count(ln) && cr.mach->values.count(ln)) { key = cr.mach; if (LONG e = need_key(key, KEY_SET)) return e; }
+    if (!key->values.count(ln)) return ERROR_FILE_NOT_FOUND;
+    const bool was_builtin = key->builtin;
+    if (was_builtin) materialize_builtin(key);
     std::optional<Value> old = key->values.take(ln);
     if (!old) return ERROR_FILE_NOT_FOUND;
     uint64_t was = key->write_time;
     record(OP_DELVAL, key, &gone);
     if (off_t &big = reg.hv[key->hive].big; 3 * (off_t)old->data.size() >= big / 2) big = 0;   /* the log holds nothing large any more */
     touch(key);
-    if (LONG e = (key->hive == 0 && tm ? *tm : t).commit()) { key->values.put_back(ln, std::move(old)); key->write_time = was; return e; }
+    if (LONG e = (key->hive == 0 && tm ? *tm : t).commit()) {
+        key->values.put_back(ln, std::move(old)); key->write_time = was;
+        if (was_builtin) undo_from_files(key);
+        return e;
+    }
     notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { StrA sn(n); TT_REG_CALL_ARGS(sn.ok); return tt_RegDeleteValueW(k, (LPCWSTR)sn.s); }

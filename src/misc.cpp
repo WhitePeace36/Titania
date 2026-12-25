@@ -28,6 +28,7 @@
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/dos_attrib.h"
+#include "util/reg_internal.h"
 #include "util/sd_tail.h"
 #include "util/volume.h"
 #include "util/service_profile.h"
@@ -158,14 +159,11 @@ static void ensure_dir(const char *winpath)
  * expands the REG_EXPAND_SZ value. */
 static bool shell_folder_value(bool common, const char *name, char *out, size_t n)
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    auto rgv = TT_BUILTIN_FN("advapi32", RegGetValueW, LONG, HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
-    if (!rgv) return false;
     WCHAR *wn = tt_u2w(name, -1), buf[MAX_PATH];
     if (!wn) return false;
     DWORD len = sizeof buf;
-    LONG r = rgv((HANDLE)(ULONG_PTR)(common ? 0x80000002 : 0x80000001),
-                 (LPCWSTR)u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", wn,
+    LONG r = tt_reg_internal_get_value((HANDLE)(ULONG_PTR)(common ? 0x80000002 : 0x80000001),
+                 u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders", (const char16_t *)wn,
                  0x6 /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ */, nullptr, buf, &len);
     free(wn);
     if (r || !buf[0]) return false;
@@ -1223,6 +1221,7 @@ bool tt_ole_dragdrop_ready(void) { return ole_dd_init; }
 /* builtin COM classes register themselves with TT_COM_CLASS (com.h) */
 static tt_com_class *com_classes;
 void tt_com_register(tt_com_class *c) { c->next = com_classes; com_classes = c; }
+const tt_com_class *tt_com_classes_head(void) { return __atomic_load_n(&com_classes, __ATOMIC_ACQUIRE); }
 struct com_hash_tab {
     tt_com_class *head;
     uint32_t mask;
@@ -2939,21 +2938,20 @@ void tt_com_register_progid(const char *progid, const GUID *clsid)
     if (!e) return;
     e->progid = progid; e->clsid = clsid; e->next = progids; progids = e;
 }
+void tt_com_progids_visit(void (*cb)(const char *progid, const GUID *clsid, void *ctx), void *ctx)
+{
+    for (progid_entry *e = __atomic_load_n(&progids, __ATOMIC_ACQUIRE); e; e = e->next)
+        cb(e->progid, e->clsid, ctx);
+}
 bool tt_com_class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes);   /* src/com_runtime.cpp */
 static bool hkcr_string(const std::u16string &key, WCHAR *out, DWORD bytes)
 {
-    auto rgv = TT_BUILTIN_FN("advapi32", RegGetValueW, LONG, void *, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
-    return rgv && !rgv((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, (LPCWSTR)key.c_str(), NULL, 0x2 /* RRF_RT_REG_SZ */, NULL, out, &bytes) && out[0];
+    return !tt_reg_internal_get_value((HANDLE)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */,
+                                      key.c_str(), nullptr, 0x2 /* RRF_RT_REG_SZ */, nullptr, out, &bytes) && out[0];
 }
 static bool hkcr_key_exists(const std::u16string &key)
 {
-    auto rop = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, void *, LPCWSTR, DWORD, DWORD, void **);
-    auto rcl = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, void *);
-    void *hk = nullptr;
-    if (!rop || rop((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, (LPCWSTR)key.c_str(), 0, 0x20019 /* KEY_READ */, &hk) != 0)
-        return false;
-    if (rcl && hk) rcl(hk);
-    return true;
+    return tt_reg_internal_key_exists((HANDLE)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, key.c_str());
 }
 static HRESULT clsid_from_progid(LPCWSTR progid, GUID *out, bool check_sxs)
 {

@@ -23,6 +23,7 @@
 #include "util/handle_rights.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
+#include "util/reg_internal.h"
 #include "util/reg_list.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -51,32 +52,18 @@ template <class F> F lookup(const char *dll, const char *name) { return (F)tt_bu
 std::u16string lower(std::u16string s) { for (auto &c : s) if (c >= 'A' && c <= 'Z') c = (char16_t)(c + 32); return s; }
 
 /* ------------------------------------------------------------------ which log */
-typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 const char16_t *const SVC = u"SYSTEM\\CurrentControlSet\\Services\\EventLog";
 HANDLE HKLM_() { return (HANDLE)(intptr_t)(int32_t)0x80000002; }
 std::vector<std::u16string> registry_logs()
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     std::vector<std::u16string> out;
-    auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto close = lookup<RegCloseKey_t>("advapi32", "RegCloseKey");
-    HANDLE k = nullptr;
-    if (!open || !close || open(HKLM_(), (const WCHAR *)SVC, 0, 0x20019 /* KEY_READ */, &k)) return out;
-    tt_reg_list_keys(k, out);
-    close(k);
+    tt_reg_internal_list_keys(HKLM_(), SVC, 0, out);
     return out;
 }
 bool log_has_source(const std::u16string &log, const std::u16string &src)
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto close = lookup<RegCloseKey_t>("advapi32", "RegCloseKey");
     std::u16string path = std::u16string(SVC) + u"\\" + log + u"\\" + src;
-    HANDLE k = nullptr;
-    if (!open || !close || open(HKLM_(), (const WCHAR *)path.c_str(), 0, 0x20019, &k)) return false;
-    close(k);
-    return true;
+    return tt_reg_internal_key_exists(HKLM_(), path.c_str());
 }
 /* the log a name (a source or a log) writes to and reads from, as its canonical file name */
 std::string log_of(const std::u16string &name)
@@ -106,22 +93,13 @@ bool local_server(const char16_t *s)
  * (offsets in the file are DWORDs) */
 void log_limits(const std::string &log, DWORD *max, DWORD *retention)
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     *max = 20u << 20; *retention = 0;
-    typedef LONG (WINAPI *qv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, void *, DWORD *);
-    auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
-    auto qv = lookup<qv_t>("advapi32", "RegQueryValueExW");
-    auto close = lookup<RegCloseKey_t>("advapi32", "RegCloseKey");
     tt::U16 l(log.c_str());
     std::u16string path = std::u16string(SVC) + u"\\" + (const char16_t *)l.c_str();
-    HANDLE k = nullptr;
-    if (open && qv && close && !open(HKLM_(), (const WCHAR *)path.c_str(), 0, 0x20019, &k)) {
-        DWORD v, t, n = 4;
-        if (!qv(k, (const WCHAR *)u"MaxSize", NULL, &t, &v, &n) && t == 4 /* REG_DWORD */ && n == 4) *max = v;
-        n = 4;
-        if (!qv(k, (const WCHAR *)u"Retention", NULL, &t, &v, &n) && t == 4 && n == 4) *retention = v;
-        close(k);
-    }
+    DWORD v = 0, n = 4;
+    if (!tt_reg_internal_get_value(HKLM_(), path.c_str(), u"MaxSize", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) && n == 4) *max = v;
+    n = 4;
+    if (!tt_reg_internal_get_value(HKLM_(), path.c_str(), u"Retention", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) && n == 4) *retention = v;
     *max &= ~0xFFFFu;
     if (*max < 0x10000) *max = 0x10000;
     if (*max > (1u << 30)) *max = 1u << 30;

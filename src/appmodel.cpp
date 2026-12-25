@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/reg_internal.h"
 #include "util/reg_list.h"
 #include <openssl/sha.h>
 #include <string>
@@ -169,23 +170,18 @@ LONG give(const std::u16string &s, UINT32 *len, WCHAR *buf)
 const char16_t packages_key[] =
     u"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\PackageRepository\\Packages";
 
-typedef LONG (WINAPI *RegGetValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 #define HKLM_ ((HANDLE)(ULONG_PTR)(LONG_PTR)(LONG)0x80000002)
 
 /* the installed package's path from the package repository; false if it is not installed */
 bool installed_path(const std::u16string &full, std::u16string &path)
 {
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    auto get = (RegGetValueW_t)tt_builtin_lookup("advapi32", "RegGetValueW");
     std::u16string sub = packages_key;
     sub += u'\\';
     sub += full;
     WCHAR buf[1024];
     DWORD n = sizeof buf;
     /* RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ; expansion is on by default */
-    if (!get || get(HKLM_, (const WCHAR *)sub.c_str(), (const WCHAR *)u"Path", 0x2 | 0x4, nullptr, buf, &n) != ERROR_SUCCESS) return false;
+    if (tt_reg_internal_get_value(HKLM_, sub.c_str(), u"Path", 0x2 | 0x4, nullptr, buf, &n) != ERROR_SUCCESS) return false;
     path.assign((const char16_t *)buf);
     return true;
 }
@@ -302,14 +298,8 @@ static WINAPI LONG tt_GetPackagesByPackageFamily(const WCHAR *family, UINT32 *co
     for (size_t i = 0; i < fn; i++) if (fam[i] == '_') { if (us) return ERROR_INVALID_PARAMETER; us = fam + i; }
     if (!us || fn - (size_t)(us - fam) - 1 != PUBLISHERID_LEN) return ERROR_INVALID_PARAMETER;
     size_t name_len = (size_t)(us - fam);
-    std::vector<std::u16string> found;
-    auto open = (RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto close = (RegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    HANDLE key;
-    if (open && close) {
-        std::vector<std::u16string> all;
-        /* (a key that may not be read: no packages; Windows' answer is not recorded) */
-        if (!open(HKLM_, (const WCHAR *)packages_key, 0, 0x20019 /* KEY_READ */, &key)) { tt_reg_list_keys(key, all); close(key); }
+    std::vector<std::u16string> found, all;
+    if (!tt_reg_internal_list_keys(HKLM_, packages_key, 0, all)) {
         for (const auto &full : all) {
             const WCHAR *k = (const WCHAR *)full.c_str();
             size_t n = full.size();
