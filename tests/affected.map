@@ -12700,6 +12700,7 @@ src/hbroker.cpp                      ^test_h9_w2a_handle_aba_1440\b
 src/imagehlp.cpp                     ^test_h9_w2a_handle_aba_1440\b
 src/iocp.cpp                         ^test_h9_w2a_handle_aba_1440\b
 src/kernel32_ext.cpp                 ^test_h9_w2a_handle_aba_1440\b
+src/kernel32_vm.cpp                  ^test_h9_w2a_handle_aba_1440\b
 src/kernelbase_win10_sec.cpp         ^test_h9_w2a_handle_aba_1440\b
 src/misc.cpp                         ^test_h9_w2a_handle_aba_1440\b
 src/pdh.cpp                          ^test_h9_w2a_handle_aba_1440\b
@@ -12710,8 +12711,10 @@ src/security_access.cpp              ^test_h9_w2a_handle_aba_1440\b
 src/security_objects.cpp             ^test_h9_w2a_handle_aba_1440\b
 src/services.cpp                     ^test_h9_w2a_handle_aba_1440\b
 src/shobj.cpp                        ^test_h9_w2a_handle_aba_1440\b
+src/spawn.cpp                        ^test_h9_w2a_handle_aba_1440\b
 src/sync.cpp                         ^test_h9_w2a_handle_aba_1440\b
 src/threadpool.cpp                   ^test_h9_w2a_handle_aba_1440\b
+src/util/handle_rights.h             ^test_h9_w2a_handle_aba_1440\b
 src/vulkan.cpp                       ^test_h9_w2a_handle_aba_1440\b
 src/wnf.cpp                          ^test_h9_w2a_handle_aba_1440\b
 tests/test_h9_w2a_handle_aba_1440.c  ^test_h9_w2a_handle_aba_1440\b

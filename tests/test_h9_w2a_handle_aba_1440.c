@@ -306,9 +306,35 @@ static void test_registry_aba(void)
     LONG qr = RegQueryValueExW(hCreate, L"MustNotWrite", NULL, &qtype, NULL, &qsize);
     CHECK(qr == ERROR_FILE_NOT_FOUND, "MustNotWrite value leaked into key (qr=%ld)", qr);
 
+    /* Pin key_of_ro paths (RegGetValueW / RegQueryInfoKeyW) under concurrent close on KEY_NOTIFY-only handle */
+    DWORD seed_val = 0xCAFEBABEu;
+    CHECK(RegSetValueExW(hCreate, L"Seed", 0, REG_DWORD, (const BYTE *)&seed_val, sizeof seed_val) == ERROR_SUCCESS,
+          "RegSetValueExW Seed");
+    int ro_bypass = 0;
+    for (int i = 0; i < 1500; i++) {
+        HKEY hk = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, sub, 0, KEY_NOTIFY, &hk) != ERROR_SUCCESS || !hk)
+            continue;
+        race_arm((HANDLE)hk, 1);
+
+        LONG rr;
+        if ((i & 1) == 0) {
+            DWORD out_v = 0, out_sz = sizeof out_v;
+            rr = RegGetValueW(hk, NULL, L"Seed", RRF_RT_REG_DWORD, NULL, &out_v, &out_sz);
+        } else {
+            DWORD subkeys = 0, values = 0;
+            rr = RegQueryInfoKeyW(hk, NULL, NULL, NULL, &subkeys, NULL, NULL, &values, NULL, NULL, NULL, NULL);
+        }
+        if (rr == ERROR_SUCCESS || (rr != ERROR_ACCESS_DENIED && rr != ERROR_INVALID_HANDLE))
+            ro_bypass++;
+
+        race_cleanup(1);
+    }
+
     RegCloseKey(hCreate);
     RegDeleteKeyW(HKEY_CURRENT_USER, sub);
     CHECK(reg_bypass == 0, "RegSetValueExW bypassed KEY_QUERY_VALUE %d/%d times!", reg_bypass, ITERS);
+    CHECK(ro_bypass == 0, "RegGetValueW/RegQueryInfoKeyW bypassed KEY_NOTIFY %d/1500 times!", ro_bypass);
 }
 
 /* ---- 4. SCM / IOCP / Pipe / SecurityInfo / Dirwatch / WNF ---- */

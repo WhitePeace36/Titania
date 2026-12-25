@@ -4358,7 +4358,7 @@ Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bo
     }
     if (need_upgrade) {
         l.upgrade();
-        return key_of(h, view, cr, top_ok, want_access);
+        return key_of(h, view, cr, top_ok, want_access, access_out);
     }
     return ret;
 }
