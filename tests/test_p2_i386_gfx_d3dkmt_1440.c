@@ -153,6 +153,7 @@ static void test_vulkan_i386_mem_props_and_devices(void)
     typedef void (WINAPI *pUnmapMem)(VkDevice, VkDeviceMemory);
 
     pCreateInst create_inst = (pCreateInst)gipa(NULL, "vkCreateInstance");
+    CHECK(create_inst != NULL, "vkGetInstanceProcAddr(vkCreateInstance)");
     if (!create_inst) { FreeLibrary(vk); return; }
     VkInstanceCreateInfo_ ici;
     memset(&ici, 0, sizeof(ici));
