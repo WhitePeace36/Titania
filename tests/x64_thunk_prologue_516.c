@@ -290,20 +290,41 @@ int main(void)
     CHECK(pGdi && VirtualQuery(pGdi, &mbi, sizeof mbi) == sizeof mbi &&
           mbi.Type == MEM_IMAGE && mbi.AllocationBase == (void *)gdi && mbi.Protect == PAGE_EXECUTE_READ);
 
-    /* 4. tt_builtin_thunk_target unwrapping: CallWindowProcW(DefWindowProcA, ...) / CallWindowProcA(DefWindowProcW, ...)
-     * only translates A<->W text when tt_builtin_thunk_target recognizes the new 14-byte prologue. */
+    /* 4. Win11 26100 raw DefWindowProcA/W non-translating CallWindowProc (run17/p16_sweep209:468-471,
+     * own-tests/classified.tsv:24314-24316) + tt_builtin_thunk_target unwrapping via SendMessageW/A
+     * on classes whose lpfnWndProc is the in-image DefWindowProcA/W thunk. */
     if (pDefA && pDefW) {
         HINSTANCE inst = GetModuleHandleA(NULL);
-        HWND hw = CreateWindowExW(0, L"STATIC", L"init", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
-        HWND ha = CreateWindowExA(0, "STATIC", "init", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+        WNDCLASSA wca = { 0 }; wca.lpfnWndProc = (WNDPROC)pDefA; wca.hInstance = inst; wca.lpszClassName = "Thunk516DefA";
+        WNDCLASSW wcw = { 0 }; wcw.lpfnWndProc = (WNDPROC)pDefW; wcw.hInstance = inst; wcw.lpszClassName = L"Thunk516DefW";
+        CHECK(RegisterClassA(&wca) && RegisterClassW(&wcw));
+        HWND hw = CreateWindowExW(0, L"Thunk516DefW", L"init", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+        HWND ha = CreateWindowExA(0, "Thunk516DefA", "init", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
         CHECK(hw && ha);
         if (hw && ha) {
+            static const char raw_a[] = "Thunk516\0";
             WCHAR wbuf[32] = { 0 };
-            CHECK(CallWindowProcW((WNDPROC)pDefA, hw, WM_SETTEXT, 0, (LPARAM)L"Thunk516W") != 0);
-            CHECK(GetWindowTextW(hw, wbuf, 32) == 9 && !lstrcmpW(wbuf, L"Thunk516W"));
+            /* SendMessageW/A translates across in-image DefWindowProcA/W thunks (exercises tt_builtin_thunk_target) */
+            CHECK(SendMessageW(ha, WM_SETTEXT, 0, (LPARAM)L"Thunk516W") != 0);
+            CHECK(GetWindowTextW(ha, wbuf, 32) == 9 && !lstrcmpW(wbuf, L"Thunk516W"));
             memset(wbuf, 0, sizeof wbuf);
-            CHECK(CallWindowProcA((WNDPROC)pDefW, ha, WM_SETTEXT, 0, (LPARAM)"Thunk516A") != 0);
-            CHECK(GetWindowTextW(ha, wbuf, 32) == 9 && !lstrcmpW(wbuf, L"Thunk516A"));
+            CHECK(SendMessageA(hw, WM_SETTEXT, 0, (LPARAM)"Thunk516A") != 0);
+            CHECK(GetWindowTextW(hw, wbuf, 32) == 9 && !lstrcmpW(wbuf, L"Thunk516A"));
+            /* Raw CallWindowProcA/W invokes DefWindowProcA/W in its own A/W kind without translation */
+            memset(wbuf, 0, sizeof wbuf);
+            CHECK(CallWindowProcA((WNDPROC)pDefA, hw, WM_SETTEXT, 0, (LPARAM)"Thunk516A") != 0);
+            CHECK(GetWindowTextW(hw, wbuf, 32) == 9 && !lstrcmpW(wbuf, L"Thunk516A"));
+            memset(wbuf, 0, sizeof wbuf);
+            CHECK(CallWindowProcW((WNDPROC)pDefA, hw, WM_SETTEXT, 0, (LPARAM)L"Thunk516W") != 0);
+            CHECK(GetWindowTextW(hw, wbuf, 32) == 1 && wbuf[0] == L'T');
+            memset(wbuf, 0, sizeof wbuf);
+            CHECK(CallWindowProcW((WNDPROC)pDefW, ha, WM_SETTEXT, 0, (LPARAM)L"Thunk516W") != 0);
+            CHECK(GetWindowTextW(ha, wbuf, 32) == 9 && !lstrcmpW(wbuf, L"Thunk516W"));
+            memset(wbuf, 0, sizeof wbuf);
+            CHECK(CallWindowProcA((WNDPROC)pDefW, hw, WM_SETTEXT, 0, (LPARAM)raw_a) != 0);
+            CHECK(GetWindowTextW(hw, wbuf, 32) == 4 &&
+                  wbuf[0] == (WCHAR)('T' | ('h' << 8)) && wbuf[1] == (WCHAR)('u' | ('n' << 8)) &&
+                  wbuf[2] == (WCHAR)('k' | ('5' << 8)) && wbuf[3] == (WCHAR)('1' | ('6' << 8)));
         }
         if (hw) DestroyWindow(hw);
         if (ha) DestroyWindow(ha);

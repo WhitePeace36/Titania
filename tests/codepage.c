@@ -1261,9 +1261,16 @@ static int test_awmsg(UINT cp, WCHAR ch)
         HWND ukw = CreateWindowExW(0, L"AwAutoHelperW_375", L"w", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
         CHECK(uka && (WNDPROC)GetWindowLongPtrA(uka, GWLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefWindowProcA"));
         CHECK(ukw && (WNDPROC)GetWindowLongPtrW(ukw, GWLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefWindowProcW"));
-        if (uka) DestroyWindow(uka);
-        if (ukw) DestroyWindow(ukw);
-        /* DefWindowProc/DefDlgProc/DefMDIChildProc in-image thunks translate A<->W through CallWindowProc */
+        if (uka) {
+            CHECK(SendMessageW(uka, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(uka, w, 64) == 2 && !lstrcmpW(w, tw));
+            DestroyWindow(uka);
+        }
+        if (ukw) {
+            CHECK(SendMessageA(ukw, WM_SETTEXT, 0, (LPARAM)ta) && GetWindowTextW(ukw, w, 64) == 2 && !lstrcmpW(w, tw));
+            DestroyWindow(ukw);
+        }
+        /* Win11 26100 (run17/p16_sweep209:468-475): raw DefWindowProc/DefMDIChildProc addresses run in
+         * their own A/W kind under CallWindowProcA/W with no translation. */
         HMODULE u32 = GetModuleHandleA("user32.dll");
         WNDPROC uDefA = (WNDPROC)GetProcAddress(u32, "DefWindowProcA");
         WNDPROC uDefW = (WNDPROC)GetProcAddress(u32, "DefWindowProcW");
@@ -1271,10 +1278,18 @@ static int test_awmsg(UINT cp, WCHAR ch)
         WNDPROC uMdiW = (WNDPROC)GetProcAddress(u32, "DefMDIChildProcW");
         CHECK(uDefA && uDefW && uMdiA && uMdiW);
         if (uDefA && uDefW && uMdiA && uMdiW) {
-            CHECK(CallWindowProcW(uDefA, hw, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(hw, w, 64) == 2 && !lstrcmpW(w, tw));
-            CHECK(CallWindowProcA(uDefW, ha, WM_SETTEXT, 0, (LPARAM)ta) && GetWindowTextW(ha, w, 64) == 2 && !lstrcmpW(w, tw));
-            CHECK(CallWindowProcW(uMdiA, hw, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(hw, w, 64) == 2 && !lstrcmpW(w, tw));
-            CHECK(CallWindowProcA(uMdiW, ha, WM_SETTEXT, 0, (LPARAM)ta) && GetWindowTextW(ha, w, 64) == 2 && !lstrcmpW(w, tw));
+            WCHAR raw_a[8] = { 0 }, raw_w[4] = { 0 };
+            int raw_al = MultiByteToWideChar(CP_ACP, 0, (const char *)tw, -1, raw_a, 8) - 1;
+            memcpy(raw_w, ta, (size_t)nb + 1);
+            int raw_wl = lstrlenW(raw_w);
+            CHECK(CallWindowProcA(uDefA, hw, WM_SETTEXT, 0, (LPARAM)ta) && GetWindowTextW(hw, w, 64) == 2 && !lstrcmpW(w, tw));
+            CHECK(CallWindowProcW(uDefW, ha, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(ha, w, 64) == 2 && !lstrcmpW(w, tw));
+            CHECK(CallWindowProcA(uMdiA, hw, WM_SETTEXT, 0, (LPARAM)ta) && GetWindowTextW(hw, w, 64) == 2 && !lstrcmpW(w, tw));
+            CHECK(CallWindowProcW(uMdiW, ha, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(ha, w, 64) == 2 && !lstrcmpW(w, tw));
+            CHECK(CallWindowProcW(uDefA, hw, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(hw, w, 64) == raw_al && !lstrcmpW(w, raw_a));
+            CHECK(CallWindowProcA(uDefW, hw, WM_SETTEXT, 0, (LPARAM)raw_w) && GetWindowTextW(hw, w, 64) == raw_wl && !lstrcmpW(w, raw_w));
+            CHECK(CallWindowProcW(uMdiA, hw, WM_SETTEXT, 0, (LPARAM)tw) && GetWindowTextW(hw, w, 64) == raw_al && !lstrcmpW(w, raw_a));
+            CHECK(CallWindowProcA(uMdiW, hw, WM_SETTEXT, 0, (LPARAM)raw_w) && GetWindowTextW(hw, w, 64) == raw_wl && !lstrcmpW(w, raw_w));
         }
     }
     aw_n = 0;

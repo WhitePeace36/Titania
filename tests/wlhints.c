@@ -1302,8 +1302,9 @@ static void test_proto_owned(void)
     SetWindowLongPtrW(b, GWLP_HWNDPARENT, (LONG_PTR)ctl2); pump_for(200);   /* again: now b's link is left out */
     expect("owned mapped=1 parent=none");
     expect("owner mapped=1 parent=owned");
-    DestroyWindow(a);   /* its control takes b, b takes a again: once (it recursed forever) */
-    CHECK(!IsWindow(a) && !IsWindow(b));
+    DestroyWindow(a);   /* Win11 26100 (sweep128 / wave_1132:410): child-owned popup b survives DestroyWindow(a) */
+    CHECK(!IsWindow(a) && IsWindow(b));
+    CHECK(DestroyWindow(b) && !IsWindow(b));
     pump_for(100);
 }
 
@@ -2144,19 +2145,34 @@ static void test_base_dll_defproc_xlate(void)
     if (!dlg) return;
     WNDPROC ansi_procs[5] = { ntDefA, ntDlgA, uDefA, uDlgA, uMdiA };
     WNDPROC wide_procs[5] = { ntDefW, ntDlgW, uDefW, uDlgW, uMdiW };
+    /* Win11 26100 (run17/p16_sweep209:468-475, own-tests/classified.tsv:24245-24246): raw Def*ProcA/W
+     * addresses run in their own A/W kind under CallWindowProcA/W with no translation. */
+    static const char raw_ok[] = "ok\xE9!\0";
     for (int i = 0; i < 5; i++) {
         WCHAR title[32] = { 0 };
         if (ansi_procs[i]) {
-            CallWindowProcW(ansi_procs[i], dlg, WM_SETTEXT, 0, (LPARAM)L"caf\x00E9");
+            CallWindowProcA(ansi_procs[i], dlg, WM_SETTEXT, 0, (LPARAM)"ok\xE9!");
             CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
-                  title[0] == L'c' && title[1] == L'a' && title[2] == L'f' && title[3] == 0x00E9);
+                  title[0] == L'o' && title[1] == L'k' && title[2] == 0x00E9 && title[3] == L'!');
+            memset(title, 0, sizeof title);
+            CallWindowProcW(ansi_procs[i], dlg, WM_SETTEXT, 0, (LPARAM)L"caf\x00E9");
+            CHECK(GetWindowTextW(dlg, title, 32) == 1 && title[0] == L'c');
         }
         memset(title, 0, sizeof title);
         if (wide_procs[i]) {
-            CallWindowProcA(wide_procs[i], dlg, WM_SETTEXT, 0, (LPARAM)"ok\xE9!");
+            CallWindowProcW(wide_procs[i], dlg, WM_SETTEXT, 0, (LPARAM)L"caf\x00E9");
             CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
-                  title[0] == L'o' && title[1] == L'k' && title[2] == 0x00E9 && title[3] == L'!');
+                  title[0] == L'c' && title[1] == L'a' && title[2] == L'f' && title[3] == 0x00E9);
+            memset(title, 0, sizeof title);
+            CallWindowProcA(wide_procs[i], dlg, WM_SETTEXT, 0, (LPARAM)raw_ok);
+            CHECK(GetWindowTextW(dlg, title, 32) == 2 && title[0] == 0x6B6F && title[1] == 0x21E9);
         }
+    }
+    {
+        WCHAR title[32] = { 0 };
+        SendMessageA(dlg, WM_SETTEXT, 0, (LPARAM)"ok\xE9!");
+        CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
+              title[0] == L'o' && title[1] == L'k' && title[2] == 0x00E9 && title[3] == L'!');
     }
     DestroyWindow(dlg);
 }

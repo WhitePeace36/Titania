@@ -278,9 +278,15 @@ static void test_sorted_ownerdraw(void)
     CHECK(SendMessageW(c, CB_GETITEMHEIGHT, (WPARAM)-1, 0) == 20 && SendMessageW(c, CB_GETITEMHEIGHT, 0, 0) == 15);
     CHECK(SendMessageW(c, CB_ADDSTRING, 0, 0xABCD) == 0 && SendMessageW(c, CB_GETITEMDATA, 0, 0) == 0xABCD);
     SendMessageW(c, CB_SETCURSEL, 0, 0);
+    /* Win11 26100 (p3_sweep147:26 / own-tests/table.tsv:1414): hidden parent suppresses child UpdateWindow */
+    InvalidateRect(c, NULL, TRUE);
+    UpdateWindow(c);
+    CHECK(drawn_field == 0);
+    ShowWindow(parent, SW_SHOW);
     InvalidateRect(c, NULL, TRUE);
     UpdateWindow(c);
     CHECK(drawn_field >= 1 && drawn_data == 0xABCD);
+    ShowWindow(parent, SW_HIDE);
     CHECK(SendMessageW(c, CB_DELETESTRING, 0, 0) == 0 && deleted == 1);
     DestroyWindow(c);
 }

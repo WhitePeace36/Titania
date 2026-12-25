@@ -993,11 +993,15 @@ void tt_user_bind_popup_parent(HWND h, HWND tool_hwnd)
     else tt_wl_set_popup_parent(w->wl, owl);
 }
 
-/* on screen: the window and every ancestor it is a child of are visible (IsWindowVisible) */
-bool tt_user32::paintable_on_screen(const tt_window *w)
+/* on screen: the window and every ancestor it is a child of are visible (IsWindowVisible),
+ * and no ancestor is minimized (a minimized window itself still paints its icon/frame).
+ * When allow_no_redraw is true, WM_SETREDRAW FALSE (no_redraw) keeps invalidations. */
+static bool tree_paintable(const tt_window *w, bool allow_no_redraw)
 {
     for (int d = 0; w && d < 64; d++) {
-        if (!w->visible || !(w->style & WS_VISIBLE) || w->minimized || w->no_redraw || w->message_only) return false;
+        bool vis_style = (w->style & WS_VISIBLE) != 0 || (allow_no_redraw && w->no_redraw);
+        if (!w->visible || !vis_style || (d > 0 && w->minimized) || (!allow_no_redraw && w->no_redraw) || w->message_only)
+            return false;
         if (!w->parent) return true;
         const tt_window *p = tt_window_get(w->parent);
         if (!p) return tt_xembed_parent_shown(w->hwnd) != 0;
@@ -1005,6 +1009,7 @@ bool tt_user32::paintable_on_screen(const tt_window *w)
     }
     return w == nullptr || (w->visible && !w->minimized);
 }
+bool tt_user32::paintable_on_screen(const tt_window *w) { return tree_paintable(w, false); }
 bool tt_user32::shown_on_screen(const tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {
@@ -1233,8 +1238,9 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
 {
     if (!w || w->destroying || w->destroyed || depth > 64) return;
     /* Win11 26100 (sweep147 paint): hidden windows and descendants of hidden/minimized parents get no update region
-     * (preserve explicit dirty rects on hidden unredirected ULW windows per test_arc_ulw_paint_1440). */
-    if ((f & RDW_INVALIDATE_) && !(f & RDW_INTERNALPAINT_) && !paintable_on_screen(w) &&
+     * (preserve explicit dirty rects on hidden unredirected ULW windows per test_arc_ulw_paint_1440,
+     * and across WM_SETREDRAW FALSE / on minimized windows themselves). */
+    if ((f & RDW_INVALIDATE_) && !(f & RDW_INTERNALPAINT_) && !tree_paintable(w, true) &&
         !tt_window_is_unredirected_layered(w)) return;
     RECT wr = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
@@ -1775,6 +1781,19 @@ static tt_window *next_active_zorder(tt_window *skip, bool allow_other_thread, b
     pthread_mutex_unlock(&win_lock);
     return next_w ? next_w : fallback;
 }
+static void clear_warp_lock(bool reset_clip)
+{
+    bool had = false;
+    pthread_mutex_lock(&input_state_lock);
+    if (lock_from_warp) {
+        lock_from_warp = false;
+        pointer_mode_cache_invalidate_locked();
+        had = true;
+    }
+    pthread_mutex_unlock(&input_state_lock);
+    if (reset_clip) clip_cursor_reset();
+    if (had) update_pointer_mode();
+}
 BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
 {
     HWND h = w->hwnd;
@@ -1826,7 +1845,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
             }
         } else {
             if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
-                clip_cursor_reset();
+                clear_warp_lock(true);
                 tt_window *next_w = nullptr;
                 if (messages && w->owner) {
                     tt_window *ow = tt_window_get(w->owner);
@@ -1838,9 +1857,6 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                 activate_change(next_w);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
                 if (!__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
-                    pthread_mutex_lock(&input_state_lock);
-                    lock_from_warp = false;
-                    pthread_mutex_unlock(&input_state_lock);
                     tt_wnf_foreground(false);
                     update_pointer_mode();
                 }
@@ -2133,7 +2149,8 @@ static void apply_create_minmax(tt_window *w, int cmd)
     if (to_min) {
         w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
         tt_wl_set_minimized(w->wl);
-        redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
+        for (tt_window *c : visible_children(w))
+            redraw_locked(c, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
     }
     else { w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE; tt_wl_set_maximized(w->wl, true); }
     placement_on_show(w, false, false, cmd);
@@ -2317,6 +2334,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
                 }
             } else if (!tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+                clear_warp_lock(false);
                 tt_window *next_w = nullptr;
                 if (w->owner) {
                     tt_window *ow = tt_window_get(w->owner);
@@ -2380,7 +2398,10 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (new_min) {
         w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
         tt_wl_set_minimized(w->wl);
-        if (!was_min) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
+        if (!was_min) {
+            for (tt_window *c : visible_children(w))
+                redraw_locked(c, nullptr, RDW_VALIDATE_ | RDW_NOFRAME_ | RDW_NOERASE_ | RDW_ALLCHILDREN_);
+        }
     } else if (new_max) {
         w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE;
         tt_wl_set_maximized(w->wl, true);
@@ -2445,7 +2466,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 }
             }
             if (owned_active) {
-                clip_cursor_reset();
+                clear_warp_lock(true);
                 if (cmd == SW_MINIMIZE || cmd == 7 || cmd == 11) {
                     if (!(w->exstyle & 0x8u)) set_zorder(w, (HWND)1 /* HWND_BOTTOM */, false, nullptr);
                     tt_window *next_w = next_active_zorder(w, true, true);

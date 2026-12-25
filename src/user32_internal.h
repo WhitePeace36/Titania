@@ -525,6 +525,7 @@ void redraw_tree(tt_window *root);
 void erase_now(HWND h);
 bool focus_within(HWND top);
 ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual = false, int fixed = -1);
+bool is_defproc(const void *p, bool *is_w = nullptr);
 __attribute__((noinline)) bool runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m);
 LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res);

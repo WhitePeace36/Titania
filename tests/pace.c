@@ -279,6 +279,18 @@ static void draw(HWND h)
 {
     frame_no++;
     frame_color = blue_frames ? RGB(0, 0, 255) : RGB(frame_no * 37 & 255, frame_no * 91 & 255, frame_no * 53 & 255);
+    if (IsIconic(h)) {
+        /* Win11 26100 (wave_1132:328): minimized windows have a 0x0 client rect, so paint the
+         * non-zero iconic window surface via GetWindowDC to exercise minimized Wayland commits. */
+        HDC dc = GetWindowDC(h);
+        RECT wr; GetWindowRect(h, &wr);
+        RECT r = { 0, 0, wr.right - wr.left, wr.bottom - wr.top };
+        HBRUSH b = CreateSolidBrush(frame_color);
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+        ReleaseDC(h, dc);
+        return;
+    }
     InvalidateRect(h, NULL, FALSE);
     UpdateWindow(h);
 }

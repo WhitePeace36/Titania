@@ -1370,6 +1370,11 @@ retry:
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed) { nw = nullptr; nh = NULL; }
     }
+    HWND nw_prev_local_act = NULL;
+    if (nw && nw->thread == me) {
+        if (struct tt_msgq *mq = my_queue(); mq && mq != &dead_queue)
+            nw_prev_local_act = __atomic_load_n(&mq->active_hwnd, __ATOMIC_ACQUIRE);
+    }
     /* Atomically commit active_hwnd from prev -> nh so an async cross-thread activation cannot
      * clobber a concurrent synchronous foreground change without deactivating it. */
     if (!set_active_cas(nw, prev)) {
@@ -1393,11 +1398,6 @@ retry:
             if (__atomic_compare_exchange_n(&focus_hwnd, &fh, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 bg_focus_swap_queue(prev_tid, fh);
         }
-    }
-    HWND nw_prev_local_act = NULL;
-    if (nw && nw->thread == me) {
-        if (struct tt_msgq *mq = my_queue(); mq && mq != &dead_queue)
-            nw_prev_local_act = __atomic_load_n(&mq->active_hwnd, __ATOMIC_ACQUIRE);
     }
     HWND nw_prev_bg_foc = (nw && nw->thread == me) ? bg_focus_swap_queue((DWORD)me->tid, NULL) : NULL;
     if (nw) {

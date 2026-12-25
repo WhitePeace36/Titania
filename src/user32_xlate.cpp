@@ -121,14 +121,24 @@ static __attribute__((noinline)) void defproc_targets_init(void)
     pthread_mutex_unlock(&defprocs_lock);
 }
 extern const void *const tt_comctl32_subclass_proc;   /* comctl32.cpp: SetWindowSubclass's master procedure */
+static bool is_defproc_target(const void *t, bool *is_w)
+{
+    if (!__atomic_load_n(&defproc_targets_state, __ATOMIC_ACQUIRE)) defproc_targets_init();
+    for (int i = 0; i < 4; i++) {
+        if (defproc_targets[0][i] && t == defproc_targets[0][i]) { if (is_w) *is_w = false; return true; }
+        if (defproc_targets[1][i] && t == defproc_targets[1][i]) { if (is_w) *is_w = true; return true; }
+    }
+    return false;
+}
+bool tt_user32::is_defproc(const void *p, bool *is_w)
+{
+    return is_defproc_target(tt_builtin_thunk_target(p), is_w);
+}
 __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m)
 {
     const void *t = tt_builtin_thunk_target(p);
-    if (!__atomic_load_n(&defproc_targets_state, __ATOMIC_ACQUIRE)) defproc_targets_init();
-    for (int i = 0; i < 4; i++) {
-        if (defproc_targets[0][i] && t == defproc_targets[0][i]) return false;
-        if (defproc_targets[1][i] && t == defproc_targets[1][i]) return true;
-    }
+    bool def_w = false;
+    if (is_defproc_target(t, &def_w)) return def_w;
     if (!runtime_proc_elf(t)) return unicode;
     /* SetWindowSubclass's procedure is Unicode on any window (Windows installs it with SetWindowLongPtrW; SUBCLASSPROCs
      * take W messages). Bug: on an ANSI EDIT it took the window's kind, so DefSubclassProc's CallWindowProcW turned

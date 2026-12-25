@@ -162,14 +162,19 @@ static void test_wm_paint_scaling(void)
     CHECK(g_child_paint_count == N_VIS, "expected %d child paints, got %d", N_VIS, g_child_paint_count);
     CHECK(dt < 3000, "WM_PAINT drain of %d+%d windows took %lu ms", N_VIS, N_HID, (unsigned long)dt);
 
-    /* Hidden window invalidated earlier -> showing via SetWindowLong(WS_VISIBLE) should paint it */
+    /* Win11 26100 (p3_sweep147:23 / own-tests/table.tsv:21444): InvalidateRect on never-shown hid[0]
+     * leaves no update region, so SetWindowLongW(WS_VISIBLE) alone paints nothing; invalidating after
+     * WS_VISIBLE is set paints it. */
     g_child_paint_count = 0;
     InvalidateRect(hid[0], NULL, FALSE);
     while (PeekMessageW(&msg, NULL, WM_PAINT, WM_PAINT, PM_REMOVE)) DispatchMessageW(&msg);
     CHECK(g_child_paint_count == 0, "hidden child should not paint");
     SetWindowLongW(hid[0], GWL_STYLE, GetWindowLongW(hid[0], GWL_STYLE) | WS_VISIBLE);
     while (PeekMessageW(&msg, NULL, WM_PAINT, WM_PAINT, PM_REMOVE)) DispatchMessageW(&msg);
-    CHECK(g_child_paint_count == 1, "hidden dirty child should paint when WS_VISIBLE set, got %d", g_child_paint_count);
+    CHECK(g_child_paint_count == 0, "never-shown child invalidated while hidden should not paint on WS_VISIBLE alone, got %d", g_child_paint_count);
+    InvalidateRect(hid[0], NULL, FALSE);
+    while (PeekMessageW(&msg, NULL, WM_PAINT, WM_PAINT, PM_REMOVE)) DispatchMessageW(&msg);
+    CHECK(g_child_paint_count == 1, "shown child invalidated after WS_VISIBLE should paint, got %d", g_child_paint_count);
 
     DestroyWindow(parent);
     UnregisterClassW(L"W1398PaintCls", wc.hInstance);

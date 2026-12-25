@@ -64,6 +64,16 @@ static int count(const char *what) { int n = 0; for (const char *p = logs[0]; (p
 static HWND make(DWORD ex, DWORD style, int x, int y, int w, int h) { return CreateWindowExW(ex, L"act1440", L"act", style, x, y, w, h, NULL, NULL, GetModuleHandleW(NULL), NULL); }
 
 static HANDLE up, gone;
+static volatile LONG u10_race_stop;
+static DWORD CALLBACK u10_focus_race_thread(void *p)
+{
+    HWND h = (HWND)p;
+    while (!InterlockedCompareExchange(&u10_race_stop, 0, 0)) {
+        wlfocus(h, TRUE);
+        SwitchToThread();
+    }
+    return 0;
+}
 static DWORD CALLBACK other_thread(void *p)
 {
     MSG m; (void)p;
@@ -96,6 +106,26 @@ static void messages(void)
     wlfocus(win[0], FALSE); wlfocus(win[1], TRUE); pump();   /* the compositor follows what the program did */
     is(0, "", "a change the program made itself comes back from the compositor");
     CHECK(GetForegroundWindow() == win[1] && GetFocus() == win[1], "the second window is not active any more");
+
+    /* U10 regression: concurrent wlfocus(win[1], TRUE) while win[1] is activating must not clobber focus_hwnd */
+    {
+        InterlockedExchange(&u10_race_stop, 0);
+        HANDLE rth = CreateThread(NULL, 0, u10_focus_race_thread, win[1], 0, NULL);
+        CHECK(rth != NULL, "u10 race thread");
+        int clobbered = 0;
+        for (int i = 0; i < 200; i++) {
+            SetActiveWindow(win[0]);
+            SetActiveWindow(win[1]);
+            pump();
+            if (GetForegroundWindow() != win[1] || GetFocus() != win[1]) clobbered++;
+        }
+        InterlockedExchange(&u10_race_stop, 1);
+        if (rth) { WaitForSingleObject(rth, 5000); CloseHandle(rth); }
+        SetActiveWindow(win[1]); pump();
+        CHECK(clobbered == 0, "concurrent wlfocus(had==true) clobbered focus/active %d/200 times", clobbered);
+        CHECK(GetForegroundWindow() == win[1] && GetFocus() == win[1], "post-race focus lost");
+        logs[0][0] = 0;
+    }
 
     wlfocus(win[1], FALSE); pump();
     is(0, "B:NC(0) B:ACT(0) B:APP(0) A:APP(0) D:APP(0) B:KILL(0) ", "another program takes the foreground");

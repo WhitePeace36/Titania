@@ -724,11 +724,21 @@ static WINAPI LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPA
         } else {
             WNDPROC in = proc_in(p);
             if (!dual_thunk_base(in) && runtime_proc((const void *)in)) {
-                /* Raw non-dual runtime proc (RichEdit20W/A, comctl32, DefWindowProcA/W): runs in its
-                 * own A/W kind regardless of CallWindowProcA/W; only host-control char messages convert. */
-                bool own = win && win->cls && in == win->cls->proc ? win->cls->unicode : takes_unicode(win, (const void *)in, unicode, WM_GETTEXT);
-                bool to = takes_unicode(win, (const void *)in, own, m);
-                if (to != own) return translate(win, m, wp, lp, to, MAP_CALL, call);
+                if (is_defproc((const void *)p)) {
+                    /* Win11 26100 (run17/p16_sweep209:468-475): raw Def*ProcA/W addresses run in their
+                     * own A/W kind under CallWindowProcA/W with no translation. */
+                } else if (win && win->cls && !win->cls->dual && in == win->cls->proc) {
+                    /* Raw non-dual control class proc (RichEdit20W/A, comctl32): runs in its own
+                     * class A/W kind regardless of CallWindowProcA/W; only host-control char msgs convert. */
+                    bool own = win->cls->unicode;
+                    bool to = takes_unicode(win, (const void *)in, own, m);
+                    if (to != own) return translate(win, m, wp, lp, to, MAP_CALL, call);
+                } else {
+                    /* Runtime subclass thunks (AutoComplete, ole32, etc.): translate between caller's
+                     * CallWindowProcA/W encoding and target's expected kind. */
+                    bool to = takes_unicode(win, (const void *)p, unicode, m);
+                    if (to != unicode) return translate(win, m, wp, lp, to, MAP_CALL, call);
+                }
             }
         }
     }
@@ -1080,7 +1090,7 @@ static void keys_lost(tt_window *w, bool all)
     __atomic_store_n(&input_dead, (WCHAR)0, __ATOMIC_RELAXED);
     __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
 }
-static void focus_event(tt_window *w, bool focused)
+static void focus_event(tt_window *w, bool focused, bool reset_clip = false)
 {
     auto set_q_active = [](tt_window *tw, HWND val) {
         if (!tw || !tw->thread) return;
@@ -1107,17 +1117,22 @@ static void focus_event(tt_window *w, bool focused)
             if (tt_window *pw = tt_window_get(prev_act)) clear_q_active(pw, prev_act);
         }
         set_active(w);
-        set_q_active(w, w->hwnd);
-        __atomic_store_n(&focus_hwnd, keep, __ATOMIC_SEQ_CST);   /* before the second look at `destroyed` below */
+        if (!had) {
+            set_q_active(w, w->hwnd);
+            __atomic_store_n(&focus_hwnd, keep, __ATOMIC_SEQ_CST);   /* before the second look at `destroyed` below */
+        }
         tt_wnf_foreground(true);   /* the session's foreground process (wnf.cpp: GameInput's focus policy) */
         /* a child of another process embedded under it had the focus when it was deactivated: it gets it back */
         HWND back = tt_xembed_activate(w->hwnd, true);
         if (back) __atomic_store_n(&focus_hwnd, back, __ATOMIC_SEQ_CST);
         if (!alive(w)) {   /* destroyed meanwhile: destroy_window may have looked before all this was set */
-            HWND a = w->hwnd, k = back ? back : keep;
+            HWND a = w->hwnd;
             __atomic_compare_exchange_n(&active_hwnd, &a, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
             clear_q_active(w, w->hwnd);
-            __atomic_compare_exchange_n(&focus_hwnd, &k, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+            if (back || !had) {
+                HWND k = back ? back : keep;
+                __atomic_compare_exchange_n(&focus_hwnd, &k, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+            }
             if (!__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED)) tt_wnf_foreground(false);
             return;
         }
@@ -1158,12 +1173,12 @@ static void focus_event(tt_window *w, bool focused)
         HWND exp_a = w->hwnd;
         if (__atomic_compare_exchange_n(&active_hwnd, &exp_a, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || !exp_a) {   /* no active window (left): also when the program gave it up before */
             pthread_mutex_lock(&input_state_lock);
-            clip_active = false;
+            if (reset_clip) clip_active = false;
             lock_from_warp = false;
             set_pointer_locked(false);
             pointer_mode_cache_invalidate_locked();
             pthread_mutex_unlock(&input_state_lock);
-            clip_cursor_reset_owned();   /* owner-checked SHM clear; safe from Wayland/xmsg threads */
+            if (reset_clip) clip_cursor_reset_owned();   /* owner-checked SHM clear; safe from Wayland/xmsg threads */
             tt_wl_pointer_unlock_nowarp();
             tt_wnf_foreground(false);
             tt_dinput_foreground_lost();
@@ -1197,7 +1212,7 @@ void tt_user32::xproc_focus_lost(void)
 {
     tt_window *a = alive(tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)));
     if (a) {
-        focus_event(a, false);
+        focus_event(a, false, true);
         return;
     }
     /* No local active window: clear local clip_active + owner-checked SHM (never clobbers a newer

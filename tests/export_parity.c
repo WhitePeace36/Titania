@@ -197,16 +197,29 @@ static void test_cross_dll_forwarders(void)
         CHECK(pDefWW(NULL, WM_NULL, 0, 0) == 0);
         CHECK(pDefDA(NULL, WM_NULL, 0, 0) == 0);
         CHECK(pDefDW(NULL, WM_NULL, 0, 0) == 0);
-        /* verify CallWindowProcW/A recognize NtdllDialogWndProc_A/W's ANSI/Unicode kind */
+        /* Win11 26100 (run17/p16_sweep209:468-475, own-tests/table.tsv:3873-3874): raw
+         * NtdllDialogWndProc_A/W addresses run in their own A/W kind under CallWindowProcA/W
+         * with no translation; SendMessageA translates across the Unicode #32770 window. */
         HWND dlg = CreateWindowExW(0, L"#32770", L"init", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
         CHECK(dlg != NULL);
         if (dlg) {
+            static const char raw_ok[] = "ok\xE9!\0";
             WCHAR title[32] = { 0 };
+            CallWindowProcA((WNDPROC)pDefDA, dlg, WM_SETTEXT, 0, (LPARAM)"ok\xE9!");
+            CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
+                  title[0] == L'o' && title[1] == L'k' && title[2] == 0x00E9 && title[3] == L'!');
+            memset(title, 0, sizeof title);
             CallWindowProcW((WNDPROC)pDefDA, dlg, WM_SETTEXT, 0, (LPARAM)L"caf\x00E9");
+            CHECK(GetWindowTextW(dlg, title, 32) == 1 && title[0] == L'c');
+            memset(title, 0, sizeof title);
+            CallWindowProcW((WNDPROC)pDefDW, dlg, WM_SETTEXT, 0, (LPARAM)L"caf\x00E9");
             CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
                   title[0] == L'c' && title[1] == L'a' && title[2] == L'f' && title[3] == 0x00E9);
             memset(title, 0, sizeof title);
-            CallWindowProcA((WNDPROC)pDefDW, dlg, WM_SETTEXT, 0, (LPARAM)"ok\xE9!");
+            CallWindowProcA((WNDPROC)pDefDW, dlg, WM_SETTEXT, 0, (LPARAM)raw_ok);
+            CHECK(GetWindowTextW(dlg, title, 32) == 2 && title[0] == 0x6B6F && title[1] == 0x21E9);
+            memset(title, 0, sizeof title);
+            SendMessageA(dlg, WM_SETTEXT, 0, (LPARAM)"ok\xE9!");
             CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
                   title[0] == L'o' && title[1] == L'k' && title[2] == 0x00E9 && title[3] == L'!');
             DestroyWindow(dlg);
