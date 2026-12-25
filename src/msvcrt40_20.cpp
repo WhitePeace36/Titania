@@ -21,6 +21,8 @@ static CDECL unsigned int *tt_crt4020__p__amblksiz(void)
     return &crt_amblksiz;
 }
 
+extern "C" CDECL unsigned int *tt___p__amblksiz(void);   /* crt_legacy.cpp */
+
 static CDECL void tt_crt4020__longjmpex(void *env, int val)
 {
     auto fn = TT_BUILTIN_CDECL("msvcrt", longjmp, void, void *, int);
@@ -294,7 +296,7 @@ static CDECL unsigned char *tt_msvcrt20__tcsupr(unsigned char *s)
 using namespace tt_msvcrt40_20;
 
 TT_EXPORTS("msvcrt40", msvcrt40_extra,
-    { "__p__amblksiz", (void *)tt_crt4020__p__amblksiz },
+    { "__p__amblksiz", (void *)tt___p__amblksiz },
     { "_longjmpex", (void *)tt_crt4020__longjmpex }
 #ifndef __x86_64__
     ,

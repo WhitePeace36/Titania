@@ -579,7 +579,7 @@ static CDECL char *tt__strspnp(const char *str1, const char *str2)
 
 /* ------------------------------------------------------------------ shared legacy msvcrt exports */
 
-static CDECL unsigned int *tt___p__amblksiz(void) { return &crt_amblksiz; }
+extern "C" CDECL unsigned int *tt___p__amblksiz(void) { return &crt_amblksiz; }
 static CDECL int *tt___p__fileinfo(void) { return &crt_fileinfo; }
 static CDECL int tt__get_fileinfo(int *out)
 {

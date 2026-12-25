@@ -134,11 +134,18 @@ static const GUID IID_IActivationFactory_t = { 0x00000035, 0x0000, 0x0000, { 0xC
 static const GUID IID_IAgileObject_t       = { 0x94EA2B94, 0xE9CC, 0x49E0, { 0xC0,0xFF,0xEE,0x64,0xCA,0x8F,0x5B,0x90 } };
 static const GUID IID_IGameBarStatics_t    = { 0x1DB9A292, 0xCC78, 0x4173, { 0xBE,0x45,0xB6,0x1E,0x67,0x28,0x3E,0xA7 } };
 
+typedef struct DummyHandlerVtbl {
+    HRESULT (WINAPI *QueryInterface)(IUnknown *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IUnknown *);
+    ULONG   (WINAPI *Release)(IUnknown *);
+    HRESULT (WINAPI *Invoke)(IUnknown *, IUnknown *, IUnknown *);
+} DummyHandlerVtbl;
 static LONG g_dummy_refs = 1;
 static HRESULT WINAPI dummy_qi(IUnknown *u, REFIID r, void **o) { (void)r; *o = u; InterlockedIncrement(&g_dummy_refs); return S_OK; }
 static ULONG WINAPI dummy_ar(IUnknown *u) { (void)u; return (ULONG)InterlockedIncrement(&g_dummy_refs); }
 static ULONG WINAPI dummy_rl(IUnknown *u) { (void)u; return (ULONG)InterlockedDecrement(&g_dummy_refs); }
-static const IUnknownVtbl g_dummy_vtbl = { dummy_qi, dummy_ar, dummy_rl };
+static HRESULT WINAPI dummy_inv(IUnknown *u, IUnknown *s, IUnknown *a) { (void)u; (void)s; (void)a; return S_OK; }
+static const DummyHandlerVtbl g_dummy_vtbl = { dummy_qi, dummy_ar, dummy_rl, dummy_inv };
 static IUnknown g_dummy_handler = { (IUnknownVtbl *)&g_dummy_vtbl };
 
 static void test_gamebar(void)

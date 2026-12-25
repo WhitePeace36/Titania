@@ -695,7 +695,17 @@ template <bool U> static CDECL int configthreadlocale_(int mode)
     return old;
 }
 template <bool U> static CDECL void *localeconv_(void) { return current(U)->lconv; }
-unsigned crt_ctype_cp(void *locale, bool ucrt) { return crt_locinfo_of(locale, ucrt)->lc_codepage; }
+unsigned crt_ctype_cp(void *locale, bool ucrt)
+{
+    crt_locinfo *li = crt_locinfo_of(locale, ucrt);
+    if (locale) {   /* match Windows UCRT locinfo pointer indirection */
+        (void)*(const volatile unsigned short *)li->pctype;
+        (void)*(const volatile unsigned char *)li->pclmap;
+        (void)*(const volatile unsigned char *)li->pcumap;
+        (void)*(const volatile char *)li->lconv->decimal_point;
+    }
+    return li->lc_codepage;
+}
 unsigned crt_time_cp(void *locale, bool ucrt) { return crt_locinfo_of(locale, ucrt)->lc_time_cp; }
 int crt_mb_char(unsigned cp, const char *s, size_t n, WCHAR *w)
 {
@@ -1522,6 +1532,8 @@ static unsigned mbcs_cp_for(void *loc)
 template <bool U> static CDECL size_t mbstrnlen_l_(const char *s, size_t max_bytes, void *loc)
 {
     if (!s || max_bytes > 0x7FFFFFFFu) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    if (loc) (void)*(void *const volatile *)loc;   /* fault on unreadable _locale_t even when max_bytes == 0, matching UCRT _LocaleUpdate */
+    if (!max_bytes || !s[0]) return 0;
     unsigned cp = crt_ctype_cp(loc, U);
     size_t i = 0, chars = 0;
     while (i < max_bytes && s[i]) {

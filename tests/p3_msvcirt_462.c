@@ -495,15 +495,27 @@ static void test_msvcrt40(void)
     CHECK(h != NULL);
     if (!h) return;
 
+#ifndef _WIN64
+    HMODULE hms = LoadLibraryA("msvcrt.dll");
+    unsigned int *(__cdecl *p_ms_amblksiz)(void) = hms ? (unsigned int *(__cdecl *)(void))gp(hms, "__p__amblksiz") : NULL;
+#endif
     unsigned int *(__cdecl *p_amblksiz)(void) = (unsigned int *(__cdecl *)(void))gp(h, "__p__amblksiz");
     CHECK(p_amblksiz != NULL);
     if (p_amblksiz) {
         unsigned int *p = p_amblksiz();
-        CHECK(p != NULL && *p == 8192);
+        /* Win11 26100 (run13/q1440_exports_x86.tsv:24236, own-tests/table.tsv:9497):
+         * msvcrt40!__p__amblksiz forwards to msvcrt.__p__amblksiz (default 16). */
+        CHECK(p != NULL && *p == 16);
+#ifndef _WIN64
+        CHECK(p_ms_amblksiz != NULL && p == p_ms_amblksiz());
+#endif
         *p = 4096;
         CHECK(*p_amblksiz() == 4096);
-        *p = 8192;
+        *p = 16;
     }
+#ifndef _WIN64
+    if (hms) FreeLibrary(hms);
+#endif
 
     void *p_longjmpex = gp(h, "_longjmpex");
     CHECK(p_longjmpex != NULL);
