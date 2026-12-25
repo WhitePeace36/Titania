@@ -13325,3 +13325,6 @@ src/avifil32.cpp                     ^test_h12_w3c_avi_dmus_1440\b
 src/msvfw32.cpp                      ^test_h12_w3c_avi_dmus_1440\b
 src/dmusic.cpp                       ^test_h12_w3c_avi_dmus_1440\b
 tests/test_h12_w3c_avi_dmus_1440.c   ^test_h12_w3c_avi_dmus_1440\b
+# test_h13_w1a_vulkan_1440: Hunt-13 Wave 1A Vulkan & WSI (H13G-1/5/6/7/12)
+src/vulkan.cpp                       ^test_h13_w1a_vulkan_1440\b
+tests/test_h13_w1a_vulkan_1440.c     ^test_h13_w1a_vulkan_1440\b
