@@ -1,5 +1,6 @@
 /* gdi_region.cpp: the scanline rasteriser, regions, clipping, window surfaces and window DCs (split from gdi.cpp) */
 #include "gdi_internal.h"
+#include "util/guest_array.h"
 #include "xwindow.h"
 #include <memory>
 #include <new>
@@ -171,28 +172,39 @@ static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, 
 }
 static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *counts, int n, int mode)
 {
+    static constexpr int MAX_POLY_RGN_VERTS = 1 << 22;
     if (!pts || !counts || n <= 0 || (mode != 1 && mode != 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (n > (1 << 26)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (n > MAX_POLY_RGN_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!tt_mem_readable(counts, (size_t)n * sizeof(INT))) return nullptr;
-    std::vector<int> cnt(counts, counts + n);   /* read once: a racing program thread must not grow them after the check */
+    tt::guest_array<int, 256> cnt((size_t)n);   /* read once: a racing program thread must not grow them after the check */
+    if (!cnt.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!cnt.read(counts, (size_t)n)) return nullptr;
     long long total = 0;
-    for (int c : cnt) { if (c < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; } total += c; }
+    for (int i = 0; i < n; i++) { if (cnt.p[i] < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; } total += cnt.p[i]; }
     if (total < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (total > (1 << 26)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    if (total > 0 && !tt_mem_readable(pts, (size_t)total * sizeof(POINT))) return nullptr;
-    std::vector<double> x((size_t)total), y((size_t)total);
+    if (total > MAX_POLY_RGN_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!tt_mem_readable(pts, (size_t)total * sizeof(POINT))) return nullptr;
+    tt::guest_array<double, 256> x((size_t)total), y((size_t)total);
+    if (!x.p || !y.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     bool outside = false;   /* points beyond Windows' 27-bit coordinate space give an empty region */
-    for (long long i = 0; i < total; i++) {
-        x[i] = pts[i].x; y[i] = pts[i].y;
-        if (x[i] < -(1 << 27) || x[i] > (1 << 27) || y[i] < -(1 << 27) || y[i] > (1 << 27)) outside = true;
+    POINT pbuf[256];
+    for (long long off = 0; off < total; ) {
+        size_t k = (size_t)std::min<long long>(256, total - off);
+        if (!tt_peek_copy(pbuf, pts + off, k * sizeof(POINT))) return nullptr;
+        for (size_t j = 0; j < k; j++) {
+            double px = pbuf[j].x, py = pbuf[j].y;
+            x.p[off + (long long)j] = px; y.p[off + (long long)j] = py;
+            if (px < -(1 << 27) || px > (1 << 27) || py < -(1 << 27) || py > (1 << 27)) outside = true;
+        }
+        off += (long long)k;
     }
     if (outside) return gdi_add(new_region());
     /* one box per row: a polygon of more rows than memory allows fails like the ellipse does
      * (a triangle 2^26 rows tall aborted with std::bad_alloc on i386) */
-    if (!gdi_region_rows_ok(y.data(), y.size())) return nullptr;
+    if (!gdi_region_rows_ok(y.p, (size_t)total)) return nullptr;
     gdi_region *g = new_region();
     std::vector<pixman_box32_t> spans;
-    rasterize_poly(x.data(), y.data(), cnt.data(), n, mode == 2, push_span, &spans, -1e300, 1e300, true);
+    rasterize_poly(x.p, y.p, cnt.p, n, mode == 2, push_span, &spans, -1e300, 1e300, true);
     gdi_region_from_spans(&g->r, spans);
     return gdi_add(g);
 }

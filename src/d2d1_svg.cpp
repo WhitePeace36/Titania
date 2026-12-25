@@ -1531,7 +1531,10 @@ static SvgStream *qi_svg_stream(tt::IUnknown *u)
         s = nullptr;
         if (FAILED(u->QueryInterface(IID_SvgIStream_, (void **)&s)) || !s) return nullptr;
     }
-    if (!tt_probe_com_iface(s, 5, true)) { s->Release(); return nullptr; }
+    if (!tt_probe_com_iface(s, 5, true)) {
+        if (tt_probe_com_iface(s, 3, true)) s->Release();
+        return nullptr;
+    }
     return s;
 }
 /* the program's stream, read without the lock into a fallible buffer */

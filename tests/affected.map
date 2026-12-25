@@ -12908,3 +12908,8 @@ src/shell32_ui.cpp                   ^test_h10_w1h_shell_1440\b
 src/shell32_folder.cpp               ^test_h10_w1h_shell_1440\b
 src/shell32_fs.cpp                   ^test_h10_w1h_shell_1440\b
 tests/test_h10_w1h_shell_1440.c      ^test_h10_w1h_shell_1440\b
+# Hunt-10 Wave 2A: H10G-6, H10G-7, H10G-8, H10G-9, H10G-11
+src/dwrite.cpp                       ^test_h10_w2a_d2d_1440\b
+src/d2d1_svg.cpp                     ^test_h10_w2a_d2d_1440\b
+src/d2d1_list.cpp                    ^test_h10_w2a_d2d_1440\b
+src/gdi_region.cpp                   ^test_h10_w2a_d2d_1440\b

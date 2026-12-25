@@ -6,6 +6,7 @@
  * The drawing state is recorded when a drawing call finds it changed, so the setters cost nothing.
  * Only closed lists can be drawn and nothing is added to a closed one: lists cannot contain themselves. */
 #include "d2d1_effect.h"
+#include "util/call_refs.h"
 #include <float.h>
 
 namespace d2d {
@@ -362,94 +363,160 @@ bool CommandList::balance()
 }
 
 /* ---- replay ---- */
+static void release_sink_guest(void *p) { tt::AppCall ac; ((tt::IUnknown *)p)->Release(); }
 /* blend modes the first sink version does not know go to the version that does; without it source over */
-static HRESULT sink_blend(ID2D1CommandSink *sink, UINT32 b)
+static HRESULT sink_blend(ID2D1CommandSink *sink, UINT32 b, tt::CallRefs *refs)
 {
-    if (b <= D2D1_PRIMITIVE_BLEND_COPY) return sink->SetPrimitiveBlend(b);
+    if (b <= D2D1_PRIMITIVE_BLEND_COPY) {
+        if (refs) { tt::AppCall ac; return sink->SetPrimitiveBlend(b); }
+        return sink->SetPrimitiveBlend(b);
+    }
     HRESULT hr;
     void *s = nullptr;
+    auto qi_call = [&](const GUID &iid) {
+        if (refs) { tt::AppCall ac; return sink->QueryInterface(iid, &s); }
+        return sink->QueryInterface(iid, &s);
+    };
     if (b == D2D1_PRIMITIVE_BLEND_MAX) {
-        if (SUCCEEDED(sink->QueryInterface(IID_ID2D1CommandSink4, &s)) && s) {
-            hr = ((ID2D1CommandSink4 *)s)->SetPrimitiveBlend2(b);
-            ((ID2D1CommandSink4 *)s)->Release();
+        if (SUCCEEDED(qi_call(IID_ID2D1CommandSink4)) && s) {
+            if (refs) {
+                if (!tt_probe_com_iface(s, 34, true)) {
+                    if (tt_probe_com_iface(s, 3, true)) release_sink_guest(s);
+                    return E_INVALIDARG;
+                }
+                refs->hold(s, release_sink_guest);
+                { tt::AppCall ac; hr = ((ID2D1CommandSink4 *)s)->SetPrimitiveBlend2(b); }
+                refs->undo(s);
+            } else {
+                hr = ((ID2D1CommandSink4 *)s)->SetPrimitiveBlend2(b);
+                ((ID2D1CommandSink4 *)s)->Release();
+            }
             return hr;
         }
-    } else if (SUCCEEDED(sink->QueryInterface(IID_ID2D1CommandSink1, &s)) && s) {
-        hr = ((ID2D1CommandSink1 *)s)->SetPrimitiveBlend1(b);
-        ((ID2D1CommandSink1 *)s)->Release();
+    } else if (SUCCEEDED(qi_call(IID_ID2D1CommandSink1)) && s) {
+        if (refs) {
+            if (!tt_probe_com_iface(s, 29, true)) {
+                if (tt_probe_com_iface(s, 3, true)) release_sink_guest(s);
+                return E_INVALIDARG;
+            }
+            refs->hold(s, release_sink_guest);
+            { tt::AppCall ac; hr = ((ID2D1CommandSink1 *)s)->SetPrimitiveBlend1(b); }
+            refs->undo(s);
+        } else {
+            hr = ((ID2D1CommandSink1 *)s)->SetPrimitiveBlend1(b);
+            ((ID2D1CommandSink1 *)s)->Release();
+        }
         return hr;
     }
+    if (refs) { tt::AppCall ac; return sink->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER); }
     return sink->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
 }
 /* a drawing call of a later sink version; shortcut: a sink without that version is not given it */
-template <class S, class F> static HRESULT sink_later(ID2D1CommandSink *k, const GUID &iid, F call)
+template <class S, size_t Slots, class F> static HRESULT sink_later(ID2D1CommandSink *k, const GUID &iid, tt::CallRefs *refs, F call)
 {
     void *s = nullptr;
-    if (FAILED(k->QueryInterface(iid, &s)) || !s) return S_OK;
-    HRESULT hr = call((S *)s);
-    ((S *)s)->Release();
+    HRESULT qhr;
+    if (refs) { tt::AppCall ac; qhr = k->QueryInterface(iid, &s); }
+    else qhr = k->QueryInterface(iid, &s);
+    if (FAILED(qhr) || !s) return S_OK;
+    HRESULT hr;
+    if (refs) {
+        if (!tt_probe_com_iface(s, Slots, true)) {
+            if (tt_probe_com_iface(s, 3, true)) release_sink_guest(s);
+            return E_INVALIDARG;
+        }
+        refs->hold(s, release_sink_guest);
+        { tt::AppCall ac; hr = call((S *)s); }
+        refs->undo(s);
+    } else {
+        hr = call((S *)s);
+        ((S *)s)->Release();
+    }
     return hr;
 }
-static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o)
+static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o, tt::CallRefs *refs)
 {
     const D2D1_RECT_F *r0 = o.has0 ? &o.r[0] : nullptr, *r1 = o.has1 ? &o.r[1] : nullptr;
     auto *b1 = (ID2D1Brush *)o.o[1];
     auto *s2 = (ID2D1StrokeStyle *)o.o[2];
     switch (o.op) {
-    case ListOp::AA: return k->SetAntialiasMode(o.u);
-    case ListOp::TEXT_AA: return k->SetTextAntialiasMode(o.u);
-    case ListOp::TAGS: return k->SetTags(o.t[0], o.t[1]);
-    case ListOp::PARAMS: return k->SetTextRenderingParams((IDWriteRenderingParams *)o.o[0]);
-    case ListOp::TRANSFORM: return k->SetTransform(&o.m);
-    case ListOp::BLEND: return sink_blend(k, o.u);
-    case ListOp::UNIT: return k->SetUnitMode(o.u);
-    case ListOp::CLEAR: return k->Clear(&o.c);
-    case ListOp::GLYPHS: return k->DrawGlyphRun(o.p[0], (DWRITE_GLYPH_RUN *)o.o[0], (DWRITE_GLYPH_RUN_DESCRIPTION *)o.o[1], (ID2D1Brush *)o.o[2], o.u);
-    case ListOp::LINE: return k->DrawLine(o.p[0], o.p[1], b1, o.f, s2);
-    case ListOp::GEOMETRY: return k->DrawGeometry((ID2D1Geometry *)o.o[0], b1, o.f, s2);
-    case ListOp::RECTANGLE: return k->DrawRectangle(&o.r[0], b1, o.f, s2);
-    case ListOp::BITMAP: return k->DrawBitmap((ID2D1Bitmap *)o.o[0], r0, o.f, o.u, r1, (D2D1_MATRIX_4X4_F *)o.o[1]);
-    case ListOp::IMAGE: return k->DrawImage((ID2D1Image *)o.o[0], o.has0 ? &o.p[0] : nullptr, r1, o.u, o.u2);
-    case ListOp::OPACITY_MASK: return k->FillOpacityMask((ID2D1Bitmap *)o.o[0], b1, r0, r1);
-    case ListOp::MESH: return k->FillMesh((tt::IUnknown *)o.o[0], b1);
-    case ListOp::FILL_GEOMETRY: return k->FillGeometry((ID2D1Geometry *)o.o[0], b1, (ID2D1Brush *)o.o[2]);
-    case ListOp::FILL_RECTANGLE: return k->FillRectangle(&o.r[0], b1);
-    case ListOp::PUSH_CLIP: return k->PushAxisAlignedClip(&o.r[0], o.u);
-    case ListOp::PUSH_LAYER: return k->PushLayer((D2D1_LAYER_PARAMETERS *)o.o[0], (ID2D1Layer *)o.o[1]);
-    case ListOp::POP_CLIP: return k->PopAxisAlignedClip();
-    case ListOp::POP_LAYER: return k->PopLayer();
+    case ListOp::BLEND: return sink_blend(k, o.u, refs);
     case ListOp::INK:
-        return sink_later<ID2D1CommandSink2>(k, IID_ID2D1CommandSink2, [&](ID2D1CommandSink2 *s) { return s->DrawInk((tt::IUnknown *)o.o[0], b1, (tt::IUnknown *)o.o[2]); });
+        return sink_later<ID2D1CommandSink2, 32>(k, IID_ID2D1CommandSink2, refs, [&](ID2D1CommandSink2 *s) { return s->DrawInk((tt::IUnknown *)o.o[0], b1, (tt::IUnknown *)o.o[2]); });
     case ListOp::SPRITES:
-        return sink_later<ID2D1CommandSink3>(k, IID_ID2D1CommandSink3, [&](ID2D1CommandSink3 *s) {
+        return sink_later<ID2D1CommandSink3, 33>(k, IID_ID2D1CommandSink3, refs, [&](ID2D1CommandSink3 *s) {
             return s->DrawSpriteBatch((tt::IUnknown *)o.o[0], o.n[0], o.n[1], (ID2D1Bitmap *)o.o[1], o.u, o.u2);
         });
     case ListOp::GRADIENT_MESH:
-        return sink_later<ID2D1CommandSink2>(k, IID_ID2D1CommandSink2, [&](ID2D1CommandSink2 *s) {
+        return sink_later<ID2D1CommandSink2, 32>(k, IID_ID2D1CommandSink2, refs, [&](ID2D1CommandSink2 *s) {
             return s->DrawGradientMesh((tt::IUnknown *)o.o[0]);
         });
-    case ListOp::GDI_METAFILE:
-        return k->DrawGdiMetafile((tt::IUnknown *)o.o[0], o.has0 ? &o.p[0] : nullptr);
     case ListOp::GDI_METAFILE1:
-        return sink_later<ID2D1CommandSink2>(k, IID_ID2D1CommandSink2, [&](ID2D1CommandSink2 *s) {
+        return sink_later<ID2D1CommandSink2, 32>(k, IID_ID2D1CommandSink2, refs, [&](ID2D1CommandSink2 *s) {
             return s->DrawGdiMetafile1((tt::IUnknown *)o.o[0], r0, r1);
         });
+    default: break;
     }
-    return D2DERR_INTERNAL_ERROR;
+    auto run_direct = [&]() -> HRESULT {
+        switch (o.op) {
+        case ListOp::AA: return k->SetAntialiasMode(o.u);
+        case ListOp::TEXT_AA: return k->SetTextAntialiasMode(o.u);
+        case ListOp::TAGS: return k->SetTags(o.t[0], o.t[1]);
+        case ListOp::PARAMS: return k->SetTextRenderingParams((IDWriteRenderingParams *)o.o[0]);
+        case ListOp::TRANSFORM: return k->SetTransform(&o.m);
+        case ListOp::UNIT: return k->SetUnitMode(o.u);
+        case ListOp::CLEAR: return k->Clear(&o.c);
+        case ListOp::GLYPHS: return k->DrawGlyphRun(o.p[0], (DWRITE_GLYPH_RUN *)o.o[0], (DWRITE_GLYPH_RUN_DESCRIPTION *)o.o[1], (ID2D1Brush *)o.o[2], o.u);
+        case ListOp::LINE: return k->DrawLine(o.p[0], o.p[1], b1, o.f, s2);
+        case ListOp::GEOMETRY: return k->DrawGeometry((ID2D1Geometry *)o.o[0], b1, o.f, s2);
+        case ListOp::RECTANGLE: return k->DrawRectangle(&o.r[0], b1, o.f, s2);
+        case ListOp::BITMAP: return k->DrawBitmap((ID2D1Bitmap *)o.o[0], r0, o.f, o.u, r1, (D2D1_MATRIX_4X4_F *)o.o[1]);
+        case ListOp::IMAGE: return k->DrawImage((ID2D1Image *)o.o[0], o.has0 ? &o.p[0] : nullptr, r1, o.u, o.u2);
+        case ListOp::OPACITY_MASK: return k->FillOpacityMask((ID2D1Bitmap *)o.o[0], b1, r0, r1);
+        case ListOp::MESH: return k->FillMesh((tt::IUnknown *)o.o[0], b1);
+        case ListOp::FILL_GEOMETRY: return k->FillGeometry((ID2D1Geometry *)o.o[0], b1, (ID2D1Brush *)o.o[2]);
+        case ListOp::FILL_RECTANGLE: return k->FillRectangle(&o.r[0], b1);
+        case ListOp::PUSH_CLIP: return k->PushAxisAlignedClip(&o.r[0], o.u);
+        case ListOp::PUSH_LAYER: return k->PushLayer((D2D1_LAYER_PARAMETERS *)o.o[0], (ID2D1Layer *)o.o[1]);
+        case ListOp::POP_CLIP: return k->PopAxisAlignedClip();
+        case ListOp::POP_LAYER: return k->PopLayer();
+        case ListOp::GDI_METAFILE:
+            return k->DrawGdiMetafile((tt::IUnknown *)o.o[0], o.has0 ? &o.p[0] : nullptr);
+        default: return D2DERR_INTERNAL_ERROR;
+        }
+    };
+    if (refs) { tt::AppCall ac; return run_direct(); }
+    return run_direct();
+}
+/* internal replay onto Titania's own Player/Measure sinks (may run under FLock, so no AppCall) */
+static HRESULT stream_internal(CommandList *cl, ID2D1CommandSink *sink)
+{
+    {
+        FLock l(cl->dev->factory);
+        TRY(cl->usable());
+    }
+    cl->AddRef();
+    HRESULT hr = sink->BeginDraw();
+    for (size_t i = 0; SUCCEEDED(hr) && i < cl->ops.size(); i++) hr = sink_op(sink, cl->ops[i], nullptr);
+    if (SUCCEEDED(hr)) hr = sink->EndDraw();
+    cl->Release();
+    return hr;
 }
 /* a closed list does not change any more: no lock while the application's sink runs */
 HRESULT WINAPI CommandList::Stream(ID2D1CommandSink *sink)
 {
-    if (!sink) return E_INVALIDARG;
+    if (!sink || !tt_probe_com_iface(sink, 28, true)) return E_INVALIDARG;
     {
         FLock l(dev->factory);
         TRY(usable());
     }
-    AddRef();   /* the sink may release the list */
-    HRESULT hr = sink->BeginDraw();
-    for (size_t i = 0; SUCCEEDED(hr) && i < ops.size(); i++) hr = sink_op(sink, ops[i]);
-    if (SUCCEEDED(hr)) hr = sink->EndDraw();
-    Release();
+    tt::CallRefs refs;
+    AddRef();   /* the sink may release the list; CallRefs releases even on SEH unwind */
+    refs.hold(static_cast<ID2D1CommandList *>(this));
+    HRESULT hr;
+    { tt::AppCall ac; hr = sink->BeginDraw(); }
+    for (size_t i = 0; SUCCEEDED(hr) && i < ops.size(); i++) hr = sink_op(sink, ops[i], &refs);
+    if (SUCCEEDED(hr)) { tt::AppCall ac; hr = sink->EndDraw(); }
     return hr;
 }
 
@@ -526,7 +593,7 @@ struct Player final : SinkT<Player> {
 HRESULT list_play(CommandList *l, ID2D1DeviceContext3 *dc, const Mat base[2])
 {
     auto *p = new Player(dc, base);
-    HRESULT hr = l->Stream(p);
+    HRESULT hr = stream_internal(l, p);
     p->Release();
     return hr;
 }
@@ -727,7 +794,7 @@ HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2
 {
     const Mat base[2] = { world, mul(Mat{ 96 / dpix, 0, 0, 96 / dpiy, 0, 0 }, world) };
     auto *p = new Measure(base, dpix, dpiy, l->dev->factory);
-    HRESULT hr = l->Stream(p);
+    HRESULT hr = stream_internal(l, p);
     if (SUCCEEDED(hr)) *out = p->acc.left < p->acc.right ? p->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
     p->Release();
     return hr;
