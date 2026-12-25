@@ -20,6 +20,12 @@
 #include "oleauto.h"
 #include "com_moniker.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
+#include "util/com_box.h"
+#include "util/guest_copy.h"
+#include "util/guest_array.h"
+#include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include "util/com_alloc.h"
 #include "util/fnv1a.h"
 #include "util/k32_alloc.h"
@@ -284,8 +290,25 @@ const InverseCmapTables &inverse_cmap()
 /* ------------------------------------------------------------------ SHCreateStreamWrapper */
 struct WrapperStreamBuf {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<BYTE> data;
-    ~WrapperStreamBuf() { pthread_mutex_destroy(&mu); }
+    BYTE *data = nullptr;
+    size_t len = 0, cap = 0;
+    ~WrapperStreamBuf() { free(data); pthread_mutex_destroy(&mu); }
+    bool resize(size_t n)
+    {
+        if (n > cap) {
+            size_t nc = cap ? cap : 256u;
+            while (nc < n) nc = nc < (0x10000000u / 2u) ? nc * 2u : n;
+            if (nc > 0x10000000u) nc = n;
+            BYTE *q = (BYTE *)realloc(data, nc);
+            if (!q && nc > n) q = (BYTE *)realloc(data, nc = n);
+            if (!q) return false;
+            data = q;
+            cap = nc;
+        }
+        if (n > len) memset(data + len, 0, n - len);
+        len = n;
+        return true;
+    }
 };
 
 struct WrapperStream final : IStream_ {
@@ -294,10 +317,7 @@ struct WrapperStream final : IStream_ {
     pthread_mutex_t pos_mu = PTHREAD_MUTEX_INITIALIZER;
     uint64_t pos = 0;
 
-    WrapperStream(const BYTE *init, DWORD len) : shared(std::make_shared<WrapperStreamBuf>())
-    {
-        if (init && len) shared->data.assign(init, init + len);
-    }
+    WrapperStream() : shared(std::make_shared<WrapperStreamBuf>()) {}
     WrapperStream(std::shared_ptr<WrapperStreamBuf> buf, uint64_t start_pos)
         : shared(std::move(buf)), pos(start_pos) {}
     ~WrapperStream() { pthread_mutex_destroy(&pos_mu); }
@@ -326,35 +346,63 @@ struct WrapperStream final : IStream_ {
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
         if (pcbRead) {
-            if (!tt_mem_writable(pcbRead, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
-            *pcbRead = 0;
+            if (!tt_mem_writable(pcbRead, sizeof(ULONG)) || !tt_poke(pcbRead, (ULONG)0))
+                return STG_E_INVALIDPOINTER_;
         }
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
-        if (pos >= shared->data.size()) return cb ? S_FALSE : S_OK;
-        uint64_t avail = shared->data.size() - pos;
-        ULONG take = (ULONG)((uint64_t)cb < avail ? cb : avail);
-        if (take) memcpy(pv, shared->data.data() + pos, take);
-        pos += take;
-        if (pcbRead) *pcbRead = take;
+        BYTE stack_tmp[4096];
+        BYTE *heap_tmp = nullptr;
+        BYTE *tmp = stack_tmp;
+        ULONG take = 0;
+        {
+            tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
+            if (pos < shared->len) {
+                uint64_t avail = shared->len - pos;
+                take = (ULONG)((uint64_t)cb < avail ? cb : avail);
+                if (take) {
+                    if (take > sizeof(stack_tmp)) {
+                        heap_tmp = (BYTE *)malloc(take);
+                        if (!heap_tmp) return E_OUTOFMEMORY;
+                        tmp = heap_tmp;
+                    }
+                    memcpy(tmp, shared->data + pos, take);
+                    pos += take;
+                }
+            }
+        }
+        if (take) {
+            bool copied = tt_poke_copy(pv, tmp, take);
+            free(heap_tmp);
+            if (!copied) return STG_E_INVALIDPOINTER_;
+        }
+        if (pcbRead && !tt_poke(pcbRead, take)) return STG_E_INVALIDPOINTER_;
         return take < cb ? S_FALSE : S_OK;
     }
 
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
     {
         if (pcbWritten) {
-            if (!tt_mem_writable(pcbWritten, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
-            *pcbWritten = 0;
+            if (!tt_mem_writable(pcbWritten, sizeof(ULONG)) || !tt_poke(pcbWritten, (ULONG)0))
+                return STG_E_INVALIDPOINTER_;
         }
+        if (cb > 0x10000000u) return E_OUTOFMEMORY;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
-        tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
-        uint64_t end = 0;
-        if (!tt::checked_add(pos, (uint64_t)cb, &end) || end > 0x10000000ULL /* 256 MiB cap */)
-            return E_OUTOFMEMORY;
-        if (end > shared->data.size()) shared->data.resize((size_t)end, 0);
-        if (cb) memcpy(shared->data.data() + pos, pv, cb);
-        pos = end;
-        if (pcbWritten) *pcbWritten = cb;
+        tt::guest_array<BYTE, 4096> tmp(cb);
+        if (cb) {
+            if (!tmp.p) return E_OUTOFMEMORY;
+            if (!tmp.read(pv, cb)) return STG_E_INVALIDPOINTER_;
+        }
+        {
+            tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
+            uint64_t end = 0;
+            if (!tt::checked_add(pos, (uint64_t)cb, &end) || end > 0x10000000ULL /* 256 MiB cap */)
+                return E_OUTOFMEMORY;
+            if (end > shared->len && !shared->resize((size_t)end))
+                return E_OUTOFMEMORY;
+            if (cb) memcpy(shared->data + pos, tmp.p, cb);
+            pos = end;
+        }
+        if (pcbWritten && !tt_poke(pcbWritten, cb)) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
 
@@ -362,17 +410,22 @@ struct WrapperStream final : IStream_ {
     {
         if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(uint64_t)))
             return STG_E_INVALIDPOINTER_;
-        tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
-        int64_t base = 0;
-        if (dwOrigin == 0 /* STREAM_SEEK_SET */) base = 0;
-        else if (dwOrigin == 1 /* STREAM_SEEK_CUR */) base = (int64_t)pos;
-        else if (dwOrigin == 2 /* STREAM_SEEK_END */) base = (int64_t)shared->data.size();
-        else return STG_E_INVALIDFUNCTION_;
-        int64_t target = 0;
-        if (__builtin_add_overflow(base, dlibMove, &target) || target < 0)
-            return STG_E_INVALIDFUNCTION_;
-        pos = (uint64_t)target;
-        if (plibNewPosition) *plibNewPosition = pos;
+        uint64_t new_pos = 0;
+        {
+            tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
+            int64_t base = 0;
+            if (dwOrigin == 0 /* STREAM_SEEK_SET */) base = 0;
+            else if (dwOrigin == 1 /* STREAM_SEEK_CUR */) base = (int64_t)pos;
+            else if (dwOrigin == 2 /* STREAM_SEEK_END */) base = (int64_t)shared->len;
+            else return STG_E_INVALIDFUNCTION_;
+            int64_t target = 0;
+            if (__builtin_add_overflow(base, dlibMove, &target) || target < 0)
+                return STG_E_INVALIDFUNCTION_;
+            pos = (uint64_t)target;
+            new_pos = pos;
+        }
+        if (plibNewPosition && !tt_poke_copy(plibNewPosition, &new_pos, sizeof(new_pos)))
+            return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
 
@@ -380,39 +433,48 @@ struct WrapperStream final : IStream_ {
     {
         if (libNewSize > 0x10000000ULL) return E_OUTOFMEMORY;
         tt::ScopedLock g(shared->mu);
-        shared->data.resize((size_t)libNewSize, 0);
-        return S_OK;
+        return shared->resize((size_t)libNewSize) ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT WINAPI CopyTo(IStream_ *pstm, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
     {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
-        if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
-        std::vector<BYTE> chunk;
-        {
-            tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
-            if (pos < shared->data.size()) {
-                uint64_t avail = shared->data.size() - pos;
-                uint64_t take = cb < avail ? cb : avail;
-                if (take > 0x10000000ULL) take = 0x10000000ULL;
-                chunk.assign(shared->data.data() + pos, shared->data.data() + pos + (size_t)take);
-                pos += take;
-            }
-        }
-        uint64_t written = 0;
+        if (!tt_probe_com_slots(pstm, {4}, false)) return STG_E_INVALIDPOINTER_;
+        BYTE stack_buf[4096];
+        BYTE *heap_buf = cb > sizeof(stack_buf) ? (BYTE *)malloc(65536u) : nullptr;
+        BYTE *buf = heap_buf ? heap_buf : stack_buf;
+        size_t cap = heap_buf ? 65536u : sizeof(stack_buf);
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        if (heap_buf) refs.hold(heap_buf, free);
+        uint64_t rem = cb > 0x10000000ULL ? 0x10000000ULL : cb;
+        uint64_t total_read = 0, written = 0;
         HRESULT hr = S_OK;
-        size_t off = 0;
-        while (off < chunk.size()) {
-            ULONG step = (ULONG)std::min<size_t>(chunk.size() - off, 65536u);
+        while (rem > 0) {
+            ULONG take = 0;
+            {
+                tt::ScopedLock lk_pos(pos_mu), lk_buf(shared->mu);
+                if (pos < shared->len) {
+                    uint64_t avail = shared->len - pos;
+                    uint64_t want = rem < avail ? rem : avail;
+                    if (want > cap) want = cap;
+                    take = (ULONG)want;
+                    memcpy(buf, shared->data + pos, take);
+                    pos += take;
+                }
+            }
+            if (!take) break;
+            total_read += take;
+            rem -= take;
             ULONG w = 0;
-            hr = pstm->Write(chunk.data() + off, step, &w);
+            { tt::AppCall app; hr = pstm->Write(buf, take, &w); }
             written += w;
-            off += step;
-            if (hr < 0 || w < step) break;
+            if (hr < 0 || w < take) break;
         }
-        if (pcbRead) *pcbRead = (uint64_t)chunk.size();
-        if (pcbWritten) *pcbWritten = written;
+        if (pcbRead && !tt_poke_copy(pcbRead, &total_read, sizeof(total_read))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_poke_copy(pcbWritten, &written, sizeof(written))) return STG_E_INVALIDPOINTER_;
         return hr < 0 ? hr : S_OK;
     }
 
@@ -424,44 +486,59 @@ struct WrapperStream final : IStream_ {
     HRESULT WINAPI Stat(STATSTG_ *pstatstg, DWORD) override
     {
         if (!pstatstg || !tt_mem_writable(pstatstg, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_;
-        memset(pstatstg, 0, sizeof(STATSTG_));
-        pstatstg->type = 2 /* STGTY_STREAM */;
-        pstatstg->grfMode = STGM_READWRITE_;
-        uint64_t sz = 0;
+        STATSTG_ st{};
+        st.type = 2 /* STGTY_STREAM */;
+        st.grfMode = STGM_READWRITE_;
         {
             tt::ScopedLock g(shared->mu);
-            sz = (uint64_t)shared->data.size();
+            st.cbSize = (uint64_t)shared->len;
         }
-        pstatstg->cbSize = sz;
+        if (!tt_poke_copy(pstatstg, &st, sizeof(st))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
 
     HRESULT WINAPI Clone(IStream_ **ppstm) override
     {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
-        *ppstm = nullptr;
+        if (!tt_poke(ppstm, (IStream_ *)nullptr)) return STG_E_INVALIDPOINTER_;
         uint64_t cur = 0;
         {
             tt::ScopedLock g(pos_mu);
             cur = pos;
         }
-        *ppstm = new (std::nothrow) WrapperStream(shared, cur);
-        return *ppstm ? S_OK : E_OUTOFMEMORY;
+        WrapperStream *c = new (std::nothrow) WrapperStream(shared, cur);
+        if (!c) return E_OUTOFMEMORY;
+        if (!tt_poke(ppstm, static_cast<IStream_ *>(c))) { c->Release(); return STG_E_INVALIDPOINTER_; }
+        return S_OK;
     }
 };
 
 /* ------------------------------------------------------------------ PropertyBag (Memory & Registry) */
+struct VariantBox {
+    std::atomic<LONG> refs{1};
+    VARIANT val{};
+    void addref() { refs.fetch_add(1, std::memory_order_relaxed); }
+    void release()
+    {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            VARIANT v = val;
+            delete this;
+            tt_VariantClear(&v);
+        }
+    }
+};
+
 struct PropertyBag final : IPropertyBag_ {
     std::atomic<LONG> refs{1};
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     HKEY reg_key = nullptr;
     DWORD mode = STGM_READWRITE_;
-    std::map<wstr, VARIANT> mem;
+    std::map<wstr, VariantBox *> mem;
 
     PropertyBag(HKEY k, DWORD m) : reg_key(k), mode(m) {}
     ~PropertyBag()
     {
-        for (auto &kv : mem) tt_VariantClear(&kv.second);
+        for (auto &kv : mem) kv.second->release();
         if (reg_key) ADV(RegCloseKey, LONG, HKEY)(reg_key);
         pthread_mutex_destroy(&mu);
     }
@@ -490,7 +567,7 @@ struct PropertyBag final : IPropertyBag_ {
         return (ULONG)r;
     }
 
-    HRESULT read_reg_locked(const wstr &name, VARTYPE want, VARIANT *out)
+    HRESULT read_reg(const wstr &name, VARTYPE want, VARIANT *out)
     {
         DWORD type = 0, cb = 0;
         LONG rc = ADV(RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)(
@@ -560,55 +637,67 @@ struct PropertyBag final : IPropertyBag_ {
     HRESULT WINAPI Read(const WCHAR *pszPropName, VARIANT *pVar, void *) override
     {
         if (!pVar || !tt_mem_writable(pVar, sizeof(VARIANT))) return E_POINTER;
+        VARTYPE want = 0;
+        if (!tt_peek_copy(&want, &pVar->vt, sizeof(want))) return E_POINTER;
         wstr name;
         if (!read_guest_wstr(pszPropName, 4096, name) || name.empty()) return E_INVALIDARG;
         if (!can_read()) return E_ACCESSDENIED_;
-        VARTYPE want = pVar->vt;
-        tt::ScopedLock g(mu);
         if (reg_key) {
-            VARIANT res;
-            memset(&res, 0, sizeof(res));
-            HRESULT hr = read_reg_locked(name, want, &res);
-            if (hr >= 0) {
-                *pVar = res;
-                return S_OK;
+            VARIANT res{};
+            HRESULT hr = read_reg(name, want, &res);
+            if (hr < 0) return hr;
+            if (!tt_poke_copy(pVar, &res, sizeof(res))) {
+                tt_VariantClear(&res);
+                return E_POINTER;
             }
-            return hr;
+            return S_OK;
         }
-        auto it = mem.find(wlower(name));
-        if (it == mem.end()) return E_INVALIDARG;
-        VARIANT copy;
-        memset(&copy, 0, sizeof(copy));
-        HRESULT hr = (want == VT_EMPTY || want == it->second.vt)
-            ? tt_VariantCopy(&copy, &it->second)
-            : tt_VariantChangeType(&copy, &it->second, 0, want);
-        if (hr >= 0) *pVar = copy;
-        return hr;
+        VariantBox *box = nullptr;
+        {
+            tt::ScopedLock g(mu);
+            auto it = mem.find(wlower(name));
+            if (it == mem.end()) return E_INVALIDARG;
+            box = it->second;
+            box->addref();
+        }
+        tt::UnwindUndo box_undo(box, [](void *p) { static_cast<VariantBox *>(p)->release(); });
+        VARIANT copy{};
+        HRESULT hr = (want == VT_EMPTY || want == box->val.vt)
+            ? tt_VariantCopy(&copy, &box->val)
+            : tt_VariantChangeType(&copy, &box->val, 0, want);
+        box_undo.end();
+        box->release();
+        if (hr < 0) return hr;
+        if (!tt_poke_copy(pVar, &copy, sizeof(copy))) {
+            tt_VariantClear(&copy);
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI Write(const WCHAR *pszPropName, VARIANT *pVar) override
     {
         if (!pVar || !tt_mem_readable(pVar, sizeof(VARIANT))) return E_INVALIDARG;
+        VARIANT in{};
+        if (!tt_peek_copy(&in, pVar, sizeof(in))) return E_INVALIDARG;
         wstr name;
         if (!read_guest_wstr(pszPropName, 4096, name) || name.empty()) return E_INVALIDARG;
         if (!can_write()) return E_ACCESSDENIED_;
-        tt::ScopedLock g(mu);
         if (reg_key) {
             LONG rc = 0;
-            if (pVar->vt == VT_EMPTY || pVar->vt == VT_NULL) {
+            if (in.vt == VT_EMPTY || in.vt == VT_NULL) {
                 rc = ADV(RegDeleteValueW, LONG, HKEY, const WCHAR *)(reg_key, name.c_str());
                 return (rc == 0 || rc == 2 /* ERROR_FILE_NOT_FOUND */) ? S_OK : hr_from_win32((DWORD)rc);
             }
-            if (pVar->vt == VT_BOOL) {
-                DWORD v = pVar->boolVal ? 1u : 0u;
+            if (in.vt == VT_BOOL) {
+                DWORD v = in.boolVal ? 1u : 0u;
                 rc = ADV(RegSetValueExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)(
                     reg_key, name.c_str(), 0, REG_DWORD_, (const BYTE *)&v, sizeof(v));
                 return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
             }
-            if (pVar->vt == VT_I4 || pVar->vt == VT_INT || pVar->vt == VT_I2 || pVar->vt == VT_I1) {
-                VARIANT conv;
-                memset(&conv, 0, sizeof(conv));
-                HRESULT hr = tt_VariantChangeType(&conv, pVar, 0, VT_I4);
+            if (in.vt == VT_I4 || in.vt == VT_INT || in.vt == VT_I2 || in.vt == VT_I1) {
+                VARIANT conv{};
+                HRESULT hr = tt_VariantChangeType(&conv, &in, 0, VT_I4);
                 if (hr < 0) return hr;
                 DWORD v = (DWORD)conv.lVal;
                 tt_VariantClear(&conv);
@@ -616,10 +705,9 @@ struct PropertyBag final : IPropertyBag_ {
                     reg_key, name.c_str(), 0, REG_DWORD_, (const BYTE *)&v, sizeof(v));
                 return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
             }
-            if (pVar->vt == VT_UI4 || pVar->vt == VT_UINT || pVar->vt == VT_UI2 || pVar->vt == VT_UI1) {
-                VARIANT conv;
-                memset(&conv, 0, sizeof(conv));
-                HRESULT hr = tt_VariantChangeType(&conv, pVar, 0, VT_UI4);
+            if (in.vt == VT_UI4 || in.vt == VT_UINT || in.vt == VT_UI2 || in.vt == VT_UI1) {
+                VARIANT conv{};
+                HRESULT hr = tt_VariantChangeType(&conv, &in, 0, VT_UI4);
                 if (hr < 0) return hr;
                 DWORD v = conv.ulVal;
                 tt_VariantClear(&conv);
@@ -627,15 +715,14 @@ struct PropertyBag final : IPropertyBag_ {
                     reg_key, name.c_str(), 0, REG_DWORD_, (const BYTE *)&v, sizeof(v));
                 return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
             }
-            if (pVar->vt == VT_I8 || pVar->vt == VT_UI8) {
-                ULONGLONG v = pVar->ullVal;
+            if (in.vt == VT_I8 || in.vt == VT_UI8) {
+                ULONGLONG v = in.ullVal;
                 rc = ADV(RegSetValueExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)(
                     reg_key, name.c_str(), 0, REG_QWORD_, (const BYTE *)&v, sizeof(v));
                 return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
             }
-            VARIANT strv;
-            memset(&strv, 0, sizeof(strv));
-            HRESULT hr = tt_VariantChangeType(&strv, pVar, 0, VT_BSTR);
+            VARIANT strv{};
+            HRESULT hr = tt_VariantChangeType(&strv, &in, 0, VT_BSTR);
             if (hr < 0) return hr;
             const WCHAR *ws = strv.bstrVal ? strv.bstrVal : W_("");
             DWORD bytes = (DWORD)((slen(ws) + 1) * sizeof(WCHAR));
@@ -645,17 +732,27 @@ struct PropertyBag final : IPropertyBag_ {
             return rc == 0 ? S_OK : hr_from_win32((DWORD)rc);
         }
         wstr key = wlower(name);
-        VARIANT copy;
-        memset(&copy, 0, sizeof(copy));
-        HRESULT hr = tt_VariantCopy(&copy, pVar);
-        if (hr < 0) return hr;
-        auto it = mem.find(key);
-        if (it != mem.end()) {
-            tt_VariantClear(&it->second);
-            it->second = copy;
-        } else {
-            mem.emplace(std::move(key), copy);
+        VariantBox *nb = new (std::nothrow) VariantBox();
+        if (!nb) return E_OUTOFMEMORY;
+        tt::UnwindUndo nb_undo(nb, [](void *p) { delete static_cast<VariantBox *>(p); });
+        HRESULT hr = tt_VariantCopy(&nb->val, &in);
+        nb_undo.end();
+        if (hr < 0) {
+            delete nb;
+            return hr;
         }
+        VariantBox *old = nullptr;
+        {
+            tt::ScopedLock g(mu);
+            auto it = mem.find(key);
+            if (it != mem.end()) {
+                old = it->second;
+                it->second = nb;
+            } else {
+                mem.emplace(std::move(key), nb);
+            }
+        }
+        if (old) old->release();
         return S_OK;
     }
 };
@@ -939,33 +1036,45 @@ static WINAPI HRESULT tt_SHCreateStreamWrapper(BYTE *lpbData, DWORD dwDataLen, D
     if (!lppStream || !tt_mem_writable(lppStream, sizeof(void *))) return E_INVALIDARG;
     *lppStream = nullptr;
     if (dwReserved != 0) return E_INVALIDARG;
-    if (dwDataLen > 0) {
-        if (!lpbData || !tt_mem_readable(lpbData, dwDataLen)) return E_INVALIDARG;
-    }
-    auto *s = new (std::nothrow) WrapperStream(lpbData, dwDataLen);
+    if (dwDataLen > 0x10000000u) return E_OUTOFMEMORY;
+    if (dwDataLen > 0 && (!lpbData || !tt_mem_readable(lpbData, dwDataLen))) return E_INVALIDARG;
+    auto *s = new (std::nothrow) WrapperStream();
     if (!s) return E_OUTOFMEMORY;
+    if (dwDataLen > 0) {
+        if (!s->shared->resize(dwDataLen)) { s->Release(); return E_OUTOFMEMORY; }
+        if (!tt_peek_copy(s->shared->data, lpbData, dwDataLen)) { s->Release(); return E_INVALIDARG; }
+    }
     *lppStream = s;
     return S_OK;
 }
 
 static WINAPI BOOL tt_SHSkipJunction(ttcom::IBindCtx *pbc, const GUID *pclsid)
 {
-    if (!pbc || !pclsid) return FALSE;
-    if (!tt_mem_readable(pbc, sizeof(void *)) || !tt_mem_readable(pclsid, sizeof(GUID))) return FALSE;
+    GUID want{};
+    if (!pbc || !tt_probe_read_guid(pclsid, &want)) return FALSE;
+    if (!tt_probe_com_slots(pbc, {10}, false)) return FALSE;
     const WCHAR *key = W_("Skip Binding CLSID");
     tt::IUnknown *unk = nullptr;
-    HRESULT hr = pbc->GetObjectParam(const_cast<WCHAR *>(key), &unk);
+    HRESULT hr;
+    { tt::AppCall app; hr = pbc->GetObjectParam(const_cast<WCHAR *>(key), &unk); }
     if (hr < 0 || !unk) return FALSE;
+    tt::CallRefs refs;
+    refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     BOOL skip = FALSE;
-    void *pers = nullptr;
-    if (unk->QueryInterface(shl_ext::IID_IPersist, &pers) >= 0 && pers) {
-        GUID clsid;
-        memset(&clsid, 0, sizeof(clsid));
-        if (static_cast<IPersist_ *>(pers)->GetClassID(&clsid) >= 0 && clsid == *pclsid)
-            skip = TRUE;
-        static_cast<tt::IUnknown *>(pers)->Release();
+    if (tt_probe_com_slots(unk, {0}, false)) {
+        void *pers = nullptr;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = unk->QueryInterface(shl_ext::IID_IPersist, &pers); }
+        if (qhr >= 0 && pers) {
+            refs.hold(pers, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            if (tt_probe_com_slots(pers, {3}, false)) {
+                GUID clsid{};
+                HRESULT ghr;
+                { tt::AppCall app; ghr = static_cast<IPersist_ *>(pers)->GetClassID(&clsid); }
+                if (ghr >= 0 && clsid == want) skip = TRUE;
+            }
+        }
     }
-    unk->Release();
     return skip;
 }
 
@@ -1043,12 +1152,15 @@ static WINAPI HRESULT tt_SHGetViewStatePropertyBag(const void *pidl, const WCHAR
 static WINAPI HRESULT tt_SHLoadFromPropertyBag(tt::IUnknown *punk, IPropertyBag_ *pbag)
 {
     if (!punk || !pbag) return E_INVALIDARG;
-    if (!tt_mem_readable(punk, sizeof(void *)) || !tt_mem_readable(pbag, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_slots(punk, {0}, false) || !tt_probe_com_slots(pbag, {3}, false)) return E_INVALIDARG;
     void *ppb = nullptr;
-    HRESULT hr = punk->QueryInterface(shl_ext::IID_IPersistPropertyBag, &ppb);
+    HRESULT hr;
+    { tt::AppCall app; hr = punk->QueryInterface(shl_ext::IID_IPersistPropertyBag, &ppb); }
     if (hr < 0 || !ppb) return hr < 0 ? hr : E_NOINTERFACE;
-    hr = static_cast<IPersistPropertyBag_ *>(ppb)->Load(pbag, nullptr);
-    static_cast<tt::IUnknown *>(ppb)->Release();
+    tt::CallRefs refs;
+    refs.hold(ppb, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    if (!tt_probe_com_slots(ppb, {5}, false)) return E_FAIL;
+    { tt::AppCall app; hr = static_cast<IPersistPropertyBag_ *>(ppb)->Load(pbag, nullptr); }
     return hr;
 }
 
@@ -1616,12 +1728,13 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WC
 {
     if (!ppszValue || !tt_mem_writable(ppszValue, sizeof(void *))) return E_POINTER;
     *ppszValue = nullptr;
-    if (!ppb || !tt_mem_readable(ppb, sizeof(void *)) || !pszPropName) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ppb, {3}, false) || !pszPropName) return E_INVALIDARG;
     size_t nlen = 0;
     if (!tt_safe_wcsnlen(pszPropName, 4096, &nlen)) return E_INVALIDARG;
     VARIANT var{};
     var.vt = VT_BSTR;
-    HRESULT hr = ppb->Read(pszPropName, &var, nullptr);
+    HRESULT hr;
+    { tt::AppCall app; hr = ppb->Read(pszPropName, &var, nullptr); }
     if (hr < 0) return hr;
     static void *s_vct;
     auto pVct = (HRESULT (WINAPI *)(VARIANT *, VARIANT *, USHORT, VARTYPE))tt_cached_builtin(&s_vct, "oleaut32", "VariantChangeType");
@@ -1631,13 +1744,26 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WC
             return hr < 0 ? hr : E_FAIL;
         }
     }
+    size_t cch = 0;
+    if (var.bstrVal && !tt_safe_wcsnlen(var.bstrVal, 0x3ffffffeu, &cch)) {
+        tt_VariantClear(&var);
+        return E_FAIL;
+    }
     const WCHAR *src = var.bstrVal ? var.bstrVal : W_("");
-    size_t cch = tt_wcslen(src);
-    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc((cch + 1u) * sizeof(WCHAR));
+    size_t bytes = 0;
+    if (!tt::checked_mul(cch + 1u, sizeof(WCHAR), &bytes)) {
+        tt_VariantClear(&var);
+        return E_OUTOFMEMORY;
+    }
+    WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (out) {
-        memcpy(out, src, (cch + 1u) * sizeof(WCHAR));
-        *ppszValue = out;
-        hr = S_OK;
+        memcpy(out, src, bytes);
+        if (tt_poke(ppszValue, out)) {
+            hr = S_OK;
+        } else {
+            tt_CoTaskMemFree(out);
+            hr = E_POINTER;
+        }
     } else {
         hr = E_OUTOFMEMORY;
     }
@@ -1647,12 +1773,13 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WC
 
 static WINAPI HRESULT tt_SHPropertyBag_WriteBSTR(IPropertyBag_ *ppb, const WCHAR *pszPropName, const WCHAR *bstrVal)
 {
-    if (!ppb || !tt_mem_readable(ppb, sizeof(void *)) || !pszPropName) return E_INVALIDARG;
+    if (!tt_probe_com_slots(ppb, {4}, false) || !pszPropName) return E_INVALIDARG;
     size_t nlen = 0;
     if (!tt_safe_wcsnlen(pszPropName, 4096, &nlen)) return E_INVALIDARG;
     VARIANT var{};
     var.vt = VT_BSTR;
     var.bstrVal = (BSTR)bstrVal;
+    tt::AppCall app;
     return ppb->Write(pszPropName, &var);
 }
 

@@ -321,7 +321,6 @@ static WINAPI BOOL tt_SHIsEmptyStream(IStream_ *s)
 namespace {
 struct DBH { DWORD size, sig; };
 constexpr DWORD DB_CONTAINER = ~0u;
-inline DBH *db_next(DBH *p) { return (DBH *)((BYTE *)p + p->size); }
 /* the bytes in use up to (not including) the terminator; returns false on corrupt/unreadable chain */
 bool db_used_safe(DBH *l, size_t *out)
 {
@@ -333,11 +332,18 @@ bool db_used_safe(DBH *l, size_t *out)
         memcpy(&sz, p, 4);
         if (!sz) { *out = n; return true; }
         if (sz < sizeof(DBH) || sz > 0x7fffff00u || !tt_mem_readable(p, sz)) return false;
+        DWORD sig = 0;
+        memcpy(&sig, p + 4, 4);
+        if (sig == DB_CONTAINER) {
+            if (sz < 2 * sizeof(DBH)) return false;
+            DWORD inner_sz = 0;
+            memcpy(&inner_sz, p + sizeof(DBH), 4);
+            if (inner_sz < sizeof(DBH) || inner_sz > sz - sizeof(DBH)) return false;
+        }
         if (!tt::checked_add(n, (size_t)sz, &n) || n > 0x7fffffffu) return false;
         p += sz;
     }
 }
-size_t db_used(DBH *l) { size_t n = 0; return db_used_safe(l, &n) ? n : 0; }
 bool db_matches(DBH *p, DWORD sig) { return p->sig == sig || (p->sig == DB_CONTAINER && p[1].sig == sig); }
 } // namespace
 
@@ -371,38 +377,56 @@ static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
 }
 static WINAPI DBH *tt_SHFindDataBlock(DBH *list, DWORD sig)
 {
-    if (!list) return nullptr;
-    for (DBH *p = list; p->size; p = db_next(p))
+    size_t used = 0;
+    if (!list || !db_used_safe(list, &used)) return nullptr;
+    for (size_t off = 0; off < used; ) {
+        DBH *p = (DBH *)((BYTE *)list + off);
+        DWORD sz = p->size;
         if (db_matches(p, sig)) return p->sig == DB_CONTAINER ? p + 1 : p;
+        off += sz;
+    }
     return nullptr;
 }
 /* removes the first item with that signature; the list is freed (and NULL) when it becomes empty */
 static WINAPI BOOL tt_SHRemoveDataBlock(DBH **list, DWORD sig)
 {
-    if (!list || !*list) return FALSE;
-    DBH *p = *list;
-    while (p->size && !db_matches(p, sig)) p = db_next(p);
-    if (!p->size) return FALSE;
-    size_t used = db_used(*list), gone = p->size;
-    BYTE *next = (BYTE *)db_next(p);
-    memmove(p, next, (size_t)((BYTE *)*list + used + 4 - next));
-    if (used - gone == 0) { tt_LocalFree(*list); *list = nullptr; return TRUE; }
-    if (DBH *l = (DBH *)tt_LocalReAlloc(*list, used - gone + 4, 0x42)) *list = l;
-    return TRUE;
+    if (!list || !tt_mem_writable(list, sizeof(*list))) return FALSE;
+    DBH *cur = *list;
+    size_t used = 0;
+    if (!cur || !db_used_safe(cur, &used) || !tt_mem_writable(cur, used + 4)) return FALSE;
+    for (size_t off = 0; off < used; ) {
+        DBH *p = (DBH *)((BYTE *)cur + off);
+        DWORD gone = p->size;
+        if (db_matches(p, sig)) {
+            size_t tail = used + 4 - (off + gone);
+            memmove((BYTE *)cur + off, (BYTE *)cur + off + gone, tail);
+            if (used - gone == 0) { tt_LocalFree(cur); *list = nullptr; return TRUE; }
+            if (DBH *l = (DBH *)tt_LocalReAlloc(cur, used - gone + 4, 0x42)) *list = l;
+            return TRUE;
+        }
+        off += gone;
+    }
+    return FALSE;
 }
 static WINAPI void tt_SHFreeDataBlockList(DBH *list) { if (list) tt_LocalFree(list); }
 /* each item as is (a contained item without its container), then a zero DWORD; a short write is E_FAIL (Win7..Win11 26100) */
 static WINAPI HRESULT tt_SHWriteDataBlockList(IStream_ *s, DBH *list)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
+    size_t used = 0;
+    if (list && !db_used_safe(list, &used)) return E_INVALIDARG;
     ULONG put_ = 0;
     if (list)
-        for (DBH *p = list; p->size; p = db_next(p)) {
+        for (size_t off = 0; off < used; ) {
+            DBH *p = (DBH *)((BYTE *)list + off);
+            DWORD outer_sz = p->size;
             DBH *it = p->sig == DB_CONTAINER ? p + 1 : p;
+            DWORD it_sz = it->size;
             HRESULT hr;
-            { tt::AppCall app; hr = s->Write(it, it->size, &put_); }
+            { tt::AppCall app; hr = s->Write(it, it_sz, &put_); }
             if (FAILED(hr)) return hr;
-            if (put_ != it->size) return E_FAIL;
+            if (put_ != it_sz) return E_FAIL;
+            off += outer_sz;
         }
     DWORD zero = 0;
     HRESULT hr;

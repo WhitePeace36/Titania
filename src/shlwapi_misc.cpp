@@ -6,11 +6,15 @@
 #include "shlwapi_int.h"
 #include "util/stdcall_takes.h"
 #include "util/k32_alloc.h"
+#include "util/com_slots.h"
+#include "util/com_box.h"
+#include "util/unwind_undo.h"
 #include <new>
 #include <unordered_set>
 
 using namespace shl;
 using tt::IUnknown;
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace {
 #define K32(name, ret, ...) SHL_API("kernel32", name, ret, __VA_ARGS__)
@@ -37,21 +41,50 @@ std::unordered_set<void *> g_sh_locked_views;
 
 /* the thread reference (SHSetThreadRef) of each thread and the process reference (SetProcessReference) */
 __thread IUnknown *thread_ref;
-IUnknown *process_ref;
+pthread_mutex_t g_pref_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t g_pref_cv = PTHREAD_COND_INITIALIZER;
+IUnknown *g_process_ref;
+uint32_t g_pref_readers;
+uint32_t g_pref_waiters;
 constexpr DWORD CTF_INSIST_ = 0x1, CTF_THREAD_REF_ = 0x2, CTF_PROCESS_REF_ = 0x4, CTF_COINIT_ = 0x8;
 
 HRESULT get_thread_ref(IUnknown **out)
 {
-    *out = thread_ref;
-    if (!*out) return E_NOINTERFACE;
-    (*out)->AddRef();
+    *out = nullptr;
+    IUnknown *p = thread_ref;
+    if (!p || !tt::com_addref_safe(p)) return E_NOINTERFACE;
+    *out = p;
     return S_OK;
 }
 HRESULT get_process_ref(IUnknown **out)
 {
-    *out = __atomic_load_n(&process_ref, __ATOMIC_ACQUIRE);
-    if (!*out) return E_FAIL;
-    (*out)->AddRef();
+    *out = nullptr;
+    tt::UnwindUndo pin_undo(nullptr, [](void *arg) {
+        if (!arg) return;
+        tt::ScopedLock l(g_pref_mu);
+        tt_pin_drop(&g_process_ref);
+        --g_pref_readers;
+        if (g_pref_waiters) pthread_cond_broadcast(&g_pref_cv);
+    }, /*at_end=*/true);
+    IUnknown *p = nullptr;
+    {
+        tt::ScopedLock l(g_pref_mu);
+        p = g_process_ref;
+        if (!p) return E_FAIL;
+        if (!tt_pin_add(&g_process_ref)) return E_OUTOFMEMORY;
+        ++g_pref_readers;
+        pin_undo.held(&g_process_ref);
+    }
+    bool ok = tt::com_addref_safe(p);
+    {
+        tt::ScopedLock l(g_pref_mu);
+        tt_pin_drop(&g_process_ref);
+        --g_pref_readers;
+        if (g_pref_waiters) pthread_cond_broadcast(&g_pref_cv);
+        pin_undo.end();
+    }
+    if (!ok) return E_FAIL;
+    *out = p;
     return S_OK;
 }
 
@@ -66,12 +99,13 @@ DWORD WINAPI thread_main(void *p)
         co = coinit(nullptr, 2 /* COINIT_APARTMENTTHREADED */ | 4 /* COINIT_DISABLE_OLE1DDE */);
         if (co < 0) co = coinit(nullptr, 4 /* COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE */);
     }
-    if (t.sync) t.sync(t.data);
+    if (t.sync) { tt::AppCall app; t.sync(t.data); }
     K32(SetEvent, BOOL, HANDLE)(t.ready);   /* p is gone after this */
-    DWORD r = t.proc ? t.proc(t.data) : 0;
+    DWORD r = 0;
+    if (t.proc) { tt::AppCall app; r = t.proc(t.data); }
     /* the references are held for the duration of the procedure */
-    if (t.tref) t.tref->Release();
-    if (t.pref) t.pref->Release();
+    if (t.tref) tt::com_release_safe(t.tref);
+    if (t.pref) tt::com_release_safe(t.pref);
     if (co >= 0) SHL_API("ole32", CoUninitialize, void, void)();
     return r;
 }
@@ -103,17 +137,20 @@ static WINAPI void *tt_SHLockShared(HANDLE m, DWORD pid)
     K32(CloseHandle, BOOL, HANDLE)(local);
     if (!h) return nullptr;
     void *user_ptr = (void *)(h + 1);
-    pthread_mutex_lock(&g_sh_views_lock);
-    g_sh_locked_views.insert(user_ptr);
-    pthread_mutex_unlock(&g_sh_views_lock);
+    {
+        tt::ScopedLock l(g_sh_views_lock);
+        g_sh_locked_views.insert(user_ptr);
+    }
     return user_ptr;
 }
 static WINAPI BOOL tt_SHUnlockShared(void *p)
 {
     if (!p) return FALSE;
-    pthread_mutex_lock(&g_sh_views_lock);
-    bool tracked = g_sh_locked_views.erase(p) > 0;
-    pthread_mutex_unlock(&g_sh_views_lock);
+    bool tracked = false;
+    {
+        tt::ScopedLock l(g_sh_views_lock);
+        tracked = g_sh_locked_views.erase(p) > 0;
+    }
     if (!tracked) return FALSE;
     return K32(UnmapViewOfFile, BOOL, const void *)((SharedHeader *)p - 1);
 }
@@ -266,18 +303,19 @@ static WINAPI BOOL tt_SHCreateThread(DWORD (WINAPI *proc)(void *), void *data, D
     if (flags & CTF_PROCESS_REF_) get_process_ref(&t.pref);
     HANDLE th = t.ready ? K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)(nullptr, 0, thread_main, &t, 0, nullptr) : nullptr;
     if (th) {
-        K32(WaitForSingleObject, DWORD, HANDLE, DWORD)(t.ready, 0xFFFFFFFF);
+        HANDLE hs[2] = { t.ready, th };
+        K32(WaitForMultipleObjects, DWORD, DWORD, const HANDLE *, BOOL, DWORD)(2, hs, FALSE, 0xFFFFFFFF);
         K32(CloseHandle, BOOL, HANDLE)(th);
         K32(CloseHandle, BOOL, HANDLE)(t.ready);
         return TRUE;
     }
     if (t.ready) K32(CloseHandle, BOOL, HANDLE)(t.ready);
     /* no thread: the references are not needed (the synchronous fallback runs on the caller's thread) */
-    if (t.tref) t.tref->Release();
-    if (t.pref) t.pref->Release();
+    if (t.tref) tt::com_release_safe(t.tref);
+    if (t.pref) tt::com_release_safe(t.pref);
     if (!(flags & CTF_INSIST_) || !proc) return FALSE;
-    if (sync) sync(data);
-    proc(data);
+    if (sync) { tt::AppCall app; sync(data); }
+    { tt::AppCall app; proc(data); }
     return TRUE;
 }
 /* thread references: an object whose reference count lives in the caller's LONG */
@@ -305,7 +343,7 @@ struct ThreadRef final : IUnknown {
 } // namespace
 static WINAPI HRESULT tt_SHCreateThreadRef(LONG *count, IUnknown **out)
 {
-    if (!count || !out) return E_INVALIDARG;
+    if (!count || !out || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     ThreadRef *r = new (std::nothrow) ThreadRef(count);
     if (!r) return E_OUTOFMEMORY;
@@ -316,7 +354,7 @@ static WINAPI HRESULT tt_SHCreateThreadRef(LONG *count, IUnknown **out)
 /* SHGetThreadRef: the calling thread's reference, AddRef'd */
 static WINAPI HRESULT tt_SHGetThreadRef(IUnknown **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     HRESULT hr = get_thread_ref(out);
     if (hr == E_NOINTERFACE) tt_set_last_error(0);
     return hr;
@@ -334,15 +372,32 @@ static WINAPI HRESULT tt_SHReleaseThreadRef(void)
     thread_ref = nullptr;
     tt_set_last_error(0);
     if (!r) return S_FALSE;
-    r->Release();
+    tt::com_release_safe(r);
     return S_OK;
 }
 /* the process reference (shell32's SHSetInstanceExplorer/SHGetInstanceExplorer, shcore's
  * Set/GetProcessReference): stored without AddRef, handed out AddRef'd; E_FAIL when there is none */
-static WINAPI void tt_SetProcessReference(IUnknown *obj) { __atomic_store_n(&process_ref, obj, __ATOMIC_RELEASE); }
+static WINAPI void tt_SetProcessReference(IUnknown *obj)
+{
+    tt_undo_left();
+    tt::ScopedLock l(g_pref_mu);
+    IUnknown *prev = g_process_ref;
+    g_process_ref = obj;
+    if (!prev || prev == obj) return;
+    uint32_t own = tt_pin_count(&g_process_ref);
+    g_pref_waiters++;
+    while (g_pref_readers > own && !tt_process_only_exiter()) {
+        tt_nosuspend_enter();
+        tt_ns_blocked++;
+        pthread_cond_wait(&g_pref_cv, &g_pref_mu);
+        tt_ns_blocked--;
+        tt_nosuspend_leave();
+    }
+    g_pref_waiters--;
+}
 static WINAPI HRESULT tt_GetProcessReference(IUnknown **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     return get_process_ref(out);
 }
 static WINAPI BOOL tt_SHQueueUserWorkItem(DWORD (WINAPI *proc)(void *), void *ctx, LONG prio, DWORD_PTR tag, DWORD_PTR *id, const char *module, DWORD flags)
@@ -462,9 +517,8 @@ struct IShellFolder_ord404 {
 };
 static WINAPI HRESULT tt_IShellFolder_EnumObjects(IShellFolder_ord404 *psf, HWND hwnd, DWORD flags, void **ppenum)
 {
-    if (!psf || !tt_mem_readable(psf, sizeof(void *))) return E_INVALIDARG;
-    void *const *vt = *(void *const *const *)psf;
-    if (!vt || !tt_mem_readable(vt, 5 * sizeof(void *)) || !vt[4]) return E_INVALIDARG;
+    if (!tt_probe_com_slots(psf, {4}, false)) return E_INVALIDARG;
+    tt::AppCall app;
     return psf->EnumObjects(hwnd, flags, ppenum);
 }
 struct SHELL_USER_SID_ { BYTE auth[6]; DWORD group_id, user_id; };

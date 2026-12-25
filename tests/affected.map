@@ -13032,3 +13032,10 @@ src/security.cpp               ^test_h11_w1a_sec_1440\b
 src/security_access.cpp        ^test_h11_w1a_sec_1440\b
 src/security_objects.cpp       ^test_h11_w1a_sec_1440\b
 tests/test_h11_w1a_sec_1440.c  ^test_h11_w1a_sec_1440\b
+src/shlwapi.cpp                      ^test_h11_w1b_shlwapi_1440\b
+src/shlwapi_ext.cpp                  ^test_h11_w1b_shlwapi_1440\b
+src/shlwapi_ui.cpp                   ^test_h11_w1b_shlwapi_1440\b
+src/shlwapi_com.cpp                  ^test_h11_w1b_shlwapi_1440\b
+src/shlwapi_stream.cpp               ^test_h11_w1b_shlwapi_1440\b
+src/shlwapi_misc.cpp                 ^test_h11_w1b_shlwapi_1440\b
+tests/test_h11_w1b_shlwapi_1440.c    ^test_h11_w1b_shlwapi_1440\b

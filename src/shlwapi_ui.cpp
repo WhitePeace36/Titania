@@ -9,6 +9,8 @@
 #include "shlwapi_int.h"
 #include "util/k32_alloc.h"
 #include "util/guid.h"
+#include "util/com_slots.h"
+#include "util/com_box.h"
 #include <memory>
 #include <new>
 #include <vector>
@@ -545,16 +547,25 @@ static WINAPI DWORD tt_SHGetObjectCompatFlags(IUnknown *obj, const GUID *clsid)
         { "NOTAFILESYSTEM", 0x20 }, { "CTXMENU_NOVERBS", 0x40 }, { "CTXMENU_LIMITEDQI", 0x80 }, { "COCREATESHELLFOLDERONLY", 0x100 },
         { "NEEDSSTORAGEANCESTOR", 0x200 }, { "NOLEGACYWEBVIEW", 0x400 }, { "CTXMENU_XPQCMFLAGS", 0x1000 }, { "NOIPROPERTYSTORE", 0x2000 },
     };
-    GUID g;
+    GUID g{};
     if (!clsid) {
-        if (!obj) return 0;
+        if (!tt_probe_com_slots(obj, {0}, false)) return 0;
         static const GUID IID_IPersist_ = { 0x0000010c, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
         void *p = nullptr;
-        if (obj->QueryInterface(IID_IPersist_, &p) < 0 || !p) return 0;
-        typedef HRESULT (WINAPI *get_t)(void *, GUID *);
-        HRESULT hr = (*(get_t **)p)[3](p, &g);   /* IPersist::GetClassID */
-        ((IUnknown *)p)->Release();
+        HRESULT qhr;
+        { tt::AppCall app; qhr = obj->QueryInterface(IID_IPersist_, &p); }
+        if (qhr < 0 || !p) return 0;
+        HRESULT hr = E_FAIL;
+        if (tt_probe_com_slots(p, {3}, false)) {
+            typedef HRESULT (WINAPI *get_t)(void *, GUID *);
+            tt::AppCall app;
+            hr = (*(get_t **)p)[3](p, &g);   /* IPersist::GetClassID */
+        }
+        tt::com_release_safe((IUnknown *)p);
         if (hr < 0) return 0;
+        clsid = &g;
+    } else {
+        if (!tt_probe_read_guid(clsid, &g)) return 0;
         clsid = &g;
     }
     char gbuf[40], path[160];

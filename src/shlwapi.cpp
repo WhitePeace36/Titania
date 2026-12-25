@@ -8,6 +8,7 @@
 #include "istream.h"
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/com_slots.h"
 #include "util/guest_array.h"
 #include "util/sized_read.h"
 #include "util/call_refs.h"
@@ -421,13 +422,38 @@ static WINAPI LONG tt_SHStrDupA(const char *s, WCHAR **out) { if (!out) return E
 struct QITAB_ { const GUID *piid; DWORD dwOffset; };
 static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = NULL;
-    if (!self || !iid) return E_INVALIDARG;
+    GUID want{};
+    if (!self || !tt_probe_read_guid(iid, &want)) return E_INVALIDARG;
+    if (!tab) return E_NOINTERFACE;
     static const GUID iunk = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
-    for (const QITAB_ *t = tab; t && t->piid; t++)
-        if (*t->piid == *iid) { tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + t->dwOffset); u->AddRef(); *out = u; return S_OK; }
-    if (*iid == iunk && tab && tab->piid) { tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + tab->dwOffset); u->AddRef(); *out = u; return S_OK; }
+    bool have_first = false;
+    DWORD first_off = 0;
+    for (size_t i = 0; i < 4096; i++) {
+        const QITAB_ *t = tab + i;
+        if (!tt_mem_readable(t, sizeof(*t))) return E_INVALIDARG;
+        QITAB_ ent{};
+        memcpy(&ent, t, sizeof(ent));
+        if (!ent.piid) break;
+        GUID entry_iid{};
+        if (!tt_probe_read_guid(ent.piid, &entry_iid)) return E_INVALIDARG;
+        if (!have_first) { have_first = true; first_off = ent.dwOffset; }
+        if (entry_iid == want) {
+            tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + ent.dwOffset);
+            if (!tt_probe_com_slots(u, {1}, false)) return E_INVALIDARG;
+            { tt::AppCall app; u->AddRef(); }
+            *out = u;
+            return S_OK;
+        }
+    }
+    if (want == iunk && have_first) {
+        tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + first_off);
+        if (!tt_probe_com_slots(u, {1}, false)) return E_INVALIDARG;
+        { tt::AppCall app; u->AddRef(); }
+        *out = u;
+        return S_OK;
+    }
     return E_NOINTERFACE;
 }
 /* "@dll,-id" resource strings are not loaded; plain strings are copied */
@@ -807,7 +833,7 @@ struct Stream final : IStream_ {
                 out_pos = pos;
             }
         }
-        if (newpos) *newpos = out_pos;
+        if (newpos && !tt_poke_copy(newpos, &out_pos, sizeof out_pos)) return (HRESULT)0x80030009;
         return hr;
     }
     HRESULT WINAPI SetSize(uint64_t n) override
@@ -852,6 +878,7 @@ struct Stream final : IStream_ {
             if (wr && !tt_poke_copy(wr, &n, sizeof n)) return (HRESULT)0x80030009;
             return S_OK;
         }
+        if (!tt_probe_com_slots(dst, {4}, false)) return (HRESULT)0x80030009;
         if (*(void **)dst == *(void **)static_cast<IStream_ *>(this)) {   /* one of ours on the same memory? A clone or a second one on the HGLOBAL */
             if (same_memory(static_cast<Stream *>(dst))) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
         } else if (IStream_ *in = tt_stream_inside(dst)) {   /* or a stream over a random access stream on it */
@@ -866,12 +893,13 @@ struct Stream final : IStream_ {
             ULONG want = (ULONG)(n - total < buf.size() ? n - total : buf.size()), got = 0, put_ = 0;
             Read(buf.data(), want, &got);
             if (!got) break;
-            hr = dst->Write(buf.data(), got, &put_);
+            { tt::AppCall app; hr = dst->Write(buf.data(), got, &put_); }
             total += got;
             written += put_;
             if (hr < 0 || got < want) break;
         }
-        if (rd) *rd = total; if (wr) *wr = written;
+        if (rd && !tt_poke_copy(rd, &total, sizeof total)) return (HRESULT)0x80030009;
+        if (wr && !tt_poke_copy(wr, &written, sizeof written)) return (HRESULT)0x80030009;
         return hr < 0 ? hr : S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }

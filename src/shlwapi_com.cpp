@@ -9,6 +9,7 @@
 #include "shlwapi_int.h"
 #include "oleauto.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
 
 using namespace shl;
 
@@ -661,7 +662,13 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStream(IUnknown *bag, const WCHAR *na
     VARIANT v;
     HRESULT hr = bag_read(bag, name, &v, VT_UNKNOWN);
     if (failed(hr)) return hr;
-    hr = v.punkVal ? v.punkVal->QueryInterface(IID_IStream_, out) : E_FAIL;
+    if (v.punkVal && tt_probe_com_slots(v.punkVal, {0}, false)) {
+        tt::AppCall app;
+        hr = v.punkVal->QueryInterface(IID_IStream_, out);
+    } else {
+        hr = E_FAIL;
+        if (v.punkVal && !tt_probe_com_slots(v.punkVal, {2}, false)) v.vt = VT_EMPTY;
+    }
     tt_VariantClear(&v);
     return hr;
 }
