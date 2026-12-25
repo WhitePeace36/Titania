@@ -81,8 +81,34 @@ static __thread uintptr_t mem_stack_own[8];       /* committed pages of its stac
 static uint8_t mem_warn_kind;            /* (mem_lock) deferred vm warning emitted after unlock */
 static uintptr_t mem_warn_lo, mem_warn_hi;
 extern WINAPI void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);   /* sync.cpp */
-static WINAPI __attribute__((noinline, cold)) void mem_lock_slow_ms(void) { tt_count_lock_acquire_slow(&mem_lock, 64); }
-static WINAPI __attribute__((noinline, cold)) void mem_lock_wake_ms(void) { syscall(SYS_futex, &mem_lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+extern __thread int tt_in_fault_handler;   /* seh.cpp / seh32.cpp */
+static WINAPI __attribute__((noinline, cold)) void mem_lock_slow_ms(void)
+{
+    int se = errno;
+    if (__builtin_expect(tt_in_fault_handler != 0, 0)) {
+        /* Async-signal-safe waiter-count acquire inside SIGSEGV/SIGBUS (SIG_SUSPEND already masked):
+         * avoids getenv(), tt_kuser_wait/update_lock, frame_trace, and tt_count_lock_wait clobber. */
+        uint32_t v = __atomic_add_fetch(&mem_lock, 2u, __ATOMIC_RELAXED);
+        for (;;) {
+            if (!(v & 1u)) {
+                if (__atomic_compare_exchange_n(&mem_lock, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                    break;
+                continue;
+            }
+            syscall(SYS_futex, &mem_lock, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
+            v = __atomic_load_n(&mem_lock, __ATOMIC_RELAXED);
+        }
+    } else {
+        tt_count_lock_acquire_slow(&mem_lock, 64);
+    }
+    errno = se;
+}
+static WINAPI __attribute__((noinline, cold)) void mem_lock_wake_ms(void)
+{
+    int se = errno;
+    syscall(SYS_futex, &mem_lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    errno = se;
+}
 static WINAPI __attribute__((noinline, cold)) void mem_nosuspend_slow_ms(void) { tt_nosuspend_leave_slow(); }
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void);
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_post(void);

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
 
 typedef LONG NTSTATUS;
 #ifndef STATUS_SUCCESS
@@ -601,6 +602,93 @@ static void test_h13k12_vm_xmm_and_parity(void)
     }
 }
 
+/* ================================================================ H13K-12 review: mem_lock fault-handler contention & errno */
+
+static volatile LONG g_guard_hits = 0;
+static volatile LONG g_mlock_stop = 0;
+
+static LONG CALLBACK guard_veh(PEXCEPTION_POINTERS ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) {
+        InterlockedIncrement(&g_guard_hits);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+typedef struct {
+    uint8_t *page;
+    DWORD_PTR proc_mask;
+} mlock_hammer_ctx;
+
+static DWORD WINAPI mem_lock_hammer_thread(LPVOID arg)
+{
+    mlock_hammer_ctx *ctx = (mlock_hammer_ctx *)arg;
+    DWORD old = 0;
+    int iter = 0;
+    while (!InterlockedCompareExchange(&g_mlock_stop, 0, 0)) {
+        VirtualProtect(ctx->page, 4096, (iter & 1) ? PAGE_READONLY : PAGE_READWRITE, &old);
+        if ((iter & 63) == 0 && ctx->proc_mask) {
+            /* Resets wait_spin (<0) in sync.cpp to exercise startup/affinity-reset path under fault contention */
+            SetProcessAffinityMask(GetCurrentProcess(), ctx->proc_mask);
+        }
+        if ((iter & 31) == 0) {
+            void *p = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (p) VirtualFree(p, 0, MEM_RELEASE);
+        }
+        iter++;
+    }
+    return 0;
+}
+
+static void test_h13k12_mem_lock_fault_contention(void)
+{
+    uint8_t *guard_pg = (uint8_t *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    uint8_t *hammer_pg = (uint8_t *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(guard_pg && hammer_pg, "H13K-12-fault: VirtualAlloc failed");
+    if (!guard_pg || !hammer_pg) return;
+
+    DWORD_PTR pm = 0, sm = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm);
+    mlock_hammer_ctx hctx = { hammer_pg, pm };
+    g_guard_hits = 0;
+    g_mlock_stop = 0;
+
+    PVOID veh = AddVectoredExceptionHandler(1, guard_veh);
+    CHECK(veh != NULL, "H13K-12-fault: AddVectoredExceptionHandler failed");
+    HANDLE th = CreateThread(NULL, 0, mem_lock_hammer_thread, &hctx, 0, NULL);
+    CHECK(th != NULL, "H13K-12-fault: CreateThread failed");
+
+    if (veh && th) {
+        DWORD t0 = GetTickCount();
+        int armed = 0;
+        for (int i = 0; i < 400 && (GetTickCount() - t0) < 250; i++) {
+            DWORD old = 0;
+            errno = EACCES;
+            if (!VirtualProtect(guard_pg, 4096, PAGE_READWRITE | PAGE_GUARD, &old)) {
+                CHECK(0, "H13K-12-fault: VirtualProtect PAGE_GUARD failed err=%lu", (unsigned long)GetLastError());
+                break;
+            }
+            CHECK(errno == EACCES, "H13K-12-fault: errno clobbered during contended VirtualProtect (%d)", errno);
+            armed++;
+            volatile uint8_t v = *guard_pg;
+            (void)v;
+        }
+        InterlockedExchange(&g_mlock_stop, 1);
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+        RemoveVectoredExceptionHandler(veh);
+        CHECK(armed > 0 && g_guard_hits == armed,
+              "H13K-12-fault: guard hits=%ld expected=%d", (long)g_guard_hits, armed);
+    } else {
+        if (th) { InterlockedExchange(&g_mlock_stop, 1); WaitForSingleObject(th, 5000); CloseHandle(th); }
+        if (veh) RemoveVectoredExceptionHandler(veh);
+    }
+
+    VirtualFree(hammer_pg, 0, MEM_RELEASE);
+    VirtualFree(guard_pg, 0, MEM_RELEASE);
+}
+
 int main(void)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -620,6 +708,7 @@ int main(void)
     test_h13k2_awe_alloc_lock_fault();
     test_h13k3_awe_huge_and_racy();
     test_h13k12_vm_xmm_and_parity();
+    test_h13k12_mem_lock_fault_contention();
 
     if (g_fails) {
         fprintf(stderr, "TEST_H13_W6A1_VM_SYNC_1440 FAILED (%d)\n", g_fails);
