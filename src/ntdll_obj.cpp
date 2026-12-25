@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "frame_trace.h"
 #include "util/muldiv64.h"
+#include "util/count_lock.h"
 #include "util/handle_rights.h"
 #include "util/sa_copy.h"
 #include "util/filetime.h"
@@ -62,6 +63,8 @@ extern bool tt_privilege_enabled(DWORD luid);
 extern WINAPI NTSTATUS tt_nt_event_op(HANDLE h, int op, LONG *prev);
 extern WINAPI NTSTATUS tt_nt_release_mutant(HANDLE h, LONG *prev);
 extern WINAPI NTSTATUS tt_nt_release_semaphore(HANDLE h, LONG n, LONG *prev);
+extern WINAPI void tt_object_destroy_ms(tt_object *o);
+extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 #define TT_NOSP __attribute__((no_stack_protector))
 
 static inline bool obj_pseudo_handle(HANDLE h)
@@ -2591,29 +2594,60 @@ namespace {
 constexpr size_t KEYED_SHARDS = 64;
 struct keyed_entry { keyed_entry *next; const void *key; tt_thread *t; bool releaser; uint32_t done; uint64_t serial; };
 struct alignas(64) keyed_bucket {
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t lock = 0;   /* bit 0: held, bits 1..31: waiter count (+2 each; count_lock.h) */
     keyed_entry *head = nullptr, *tail = nullptr;
 };
 struct keyed_event { keyed_bucket buckets[KEYED_SHARDS]; };
 keyed_event global_keyed;   /* the NULL handle's keyed event */
-void keyed_destroy(void *p)
+void keyed_destroy(void *p) { delete (keyed_event *)p; }
+static WINAPI int keyed_futex_wait(uint32_t *u, uint32_t v, const struct timespec *ts)
+{ return (int)syscall(SYS_futex, u, FUTEX_WAIT_PRIVATE, v, ts, NULL, 0); }
+static WINAPI __attribute__((noinline, cold)) void keyed_lock_slow(uint32_t *l) { tt_count_lock_sleep(l, keyed_futex_wait); }
+static WINAPI __attribute__((noinline, cold)) void keyed_unlock_slow(uint32_t *l) { tt_wake_syscall(SYS_futex, l, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0); }
+static WINAPI __attribute__((noinline, cold)) void keyed_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
+static WINAPI __attribute__((noinline, cold)) void keyed_wake_peer_slow(uint32_t *seq) { tt_futex_wake(seq, 1); }
+static WINAPI __attribute__((noinline, cold)) void keyed_wake_non_teb_slow(uint32_t *done) { futex_wake(done); }
+static WINAPI __attribute__((noinline, cold)) void keyed_thread_unref_slow(tt_thread *t) { tt_thread_unref(t); }
+static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_pseudo_slow(HANDLE h)
 {
-    keyed_event *k = (keyed_event *)p;
-    for (size_t i = 0; i < KEYED_SHARDS; i++) pthread_mutex_destroy(&k->buckets[i].lock);
-    delete k;
+    tt::Ref ref; DWORD rights = 0;
+    NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_CUSTOM, ref, &rights);
+    return st ? st : ST_OBJECT_TYPE_MISMATCH;
 }
-static inline keyed_bucket *keyed_shard(keyed_event *k, const void *key)
+static inline __attribute__((always_inline)) void keyed_oref_drop(tt_object *o)
+{ if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) tt_object_destroy_ms(o); }
+static inline __attribute__((always_inline)) void keyed_bucket_lock(keyed_bucket *b)
+{
+    tt_nosuspend_enter();
+    uint32_t z = 0;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&b->lock, &z, 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+        keyed_lock_slow(&b->lock);
+}
+static inline __attribute__((always_inline)) void keyed_bucket_unlock(keyed_bucket *b)
+{
+    if (__builtin_expect(__atomic_sub_fetch(&b->lock, 1u, __ATOMIC_RELEASE) != 0, 0))
+        keyed_unlock_slow(&b->lock);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) keyed_nosuspend_slow();
+}
+static inline __attribute__((always_inline)) void keyed_thread_unref_ms(tt_thread *t)
+{
+    int r = __atomic_load_n(&t->refs, __ATOMIC_RELAXED);
+    if (__builtin_expect(r > 1 && __atomic_compare_exchange_n(&t->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED), 1)) return;
+    keyed_thread_unref_slow(t);
+}
+static inline __attribute__((always_inline)) keyed_bucket *keyed_shard(keyed_event *k, const void *key)
 {
     uintptr_t h = (uintptr_t)key >> 3;
     h ^= h >> 6;
     return &k->buckets[h & (KEYED_SHARDS - 1)];
 }
-static inline void wake_keyed_thread(tt_thread *t)
+static inline __attribute__((always_inline)) void wake_keyed_thread(tt_thread *t)
 {
     __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST))
-        tt_futex_wake(&t->wake_seq, 1);
-    tt_thread_unref(t);
+    if (__builtin_expect(__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST) != 0, 0))
+        keyed_wake_peer_slow(&t->wake_seq);
+    keyed_thread_unref_ms(t);
 }
 constexpr ACCESS_MASK KEYEDEVENT_WAIT = 1, KEYEDEVENT_WAKE = 2, GENERIC_READ_ = 0x80000000, GENERIC_WRITE_ = 0x40000000,
     GENERIC_EXECUTE_ = 0x20000000, GENERIC_ALL_ = 0x10000000, MAXIMUM_ALLOWED_ = 0x02000000;
@@ -2632,84 +2666,31 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
     a &= 0x1F0003;
     return a ? a : 0x00800000 /* TT_ACCESS_NONE */;
 }
-/* meet a thread of the other kind waiting on key, or wait for one */
-NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout, bool release)
+/* Blocking wait / alertable slow path of keyed_op (entered with b locked and caller owning ref o if non-NULL). */
+static WINAPI __attribute__((noinline, cold)) NTSTATUS keyed_wait_slow(keyed_bucket *b, tt_object *o, const void *key,
+                                                                       BOOLEAN alertable, bool has_timeout, int64_t tv,
+                                                                       bool release, tt_thread *me_t)
 {
-    /* Windows 10/11 ntoskrnl!NtWaitForKeyedEvent/NtReleaseKeyedEvent precedence:
-     * 1. Odd key -> STATUS_INVALID_PARAMETER_1
-     * 2. Optional Timeout != NULL -> ProbeForRead (STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION)
-     * 3. Non-NULL KeyedEventHandle -> ObReferenceObjectByHandle (INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED) */
-    if ((ULONG_PTR)key & 1) return ST_INVALID_PARAMETER_1;
-    int64_t tv = 0;
-    if (timeout) {
-        NTSTATUS st = 0;
-        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
-    }
-    tt::Ref ref;
-    keyed_event *k = &global_keyed;
-    if (h) {
-        DWORD rights; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_CUSTOM, ref, &rights);
-        if (st == ST_SUCCESS && ref->u.custom.kind != KEYED_KIND) st = ST_OBJECT_TYPE_MISMATCH;
-        if (st) return st;
-        if (rights && !(rights & (release ? KEYEDEVENT_WAKE : KEYEDEVENT_WAIT))) return ST_ACCESS_DENIED;
-        k = (keyed_event *)ref->u.custom.data;
-    }
-    keyed_bucket *b = keyed_shard(k, key);
-    tt_thread *me_t = tt_thread_has_teb() ? tt_current() : nullptr;
-    pthread_mutex_lock(&b->lock);
-    keyed_entry *prev = nullptr;
-    for (keyed_entry **pp = &b->head; *pp; ) {
-        keyed_entry *e = *pp;
-        if (e->t && (__atomic_load_n(&e->t->finished, __ATOMIC_ACQUIRE) || e->t->serial != e->serial)) {
-            /* a terminated waiter (TerminateThread; its tt_thread may be recycled already, process.cpp thread_pool): its
-             * entry is never matched (bug: it took the partner of a live thread, which then waited for good); its
-             * parked stack stays mapped and tt_threads are never freed, so both are safe to read */
-            *pp = e->next;
-            if (b->tail == e) b->tail = prev;
-            continue;
-        }
-        if (e->key == key && e->releaser != release) {
-            *pp = e->next;
-            if (b->tail == e) b->tail = prev;
-            tt_thread *peer = e->t;
-            if (peer) {
-                tt_thread_ref(peer);
-                tt_nosuspend_enter();   /* stay non-suspendable across unlock + wake + unref */
-            }
-            __atomic_store_n(&e->done, 1, __ATOMIC_SEQ_CST);
-            if (!peer) futex_wake(&e->done);   /* non-TEB fallback: wake while still under lock */
-            pthread_mutex_unlock(&b->lock);
-            if (peer) {
-                wake_keyed_thread(peer);
-                tt_nosuspend_leave();
-            }
-            return ST_SUCCESS;
-        }
-        prev = e;
-        pp = &e->next;
-    }
     if (alertable && me_t) {
         if (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE)) {
-            pthread_mutex_unlock(&b->lock);
+            keyed_bucket_unlock(b);
+            if (o) keyed_oref_drop(o);
             __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
             return ST_ALERTED;
         }
         if (tt_apc_due(me_t)) {
-            pthread_mutex_unlock(&b->lock);
+            keyed_bucket_unlock(b);
+            if (o) keyed_oref_drop(o);
             tt_run_apcs();
             return ST_USER_APC;
         }
     }
-    if (timeout && tv == 0) {
-        pthread_mutex_unlock(&b->lock);
-        return ST_TIMEOUT;
-    }
     keyed_entry me = { nullptr, key, me_t, release, 0, me_t ? me_t->serial : 0 };
     if (b->tail) b->tail->next = &me; else b->head = &me;
     b->tail = &me;   /* O(1) FIFO append */
-    pthread_mutex_unlock(&b->lock);
+    keyed_bucket_unlock(b);
     auto unlink_if_unmatched = [&]() -> bool {
-        pthread_mutex_lock(&b->lock);
+        keyed_bucket_lock(b);
         bool matched = __atomic_load_n(&me.done, __ATOMIC_ACQUIRE);
         if (!matched) {
             keyed_entry *p2 = nullptr;
@@ -2723,10 +2704,11 @@ NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *
                 pp = &(*pp)->next;
             }
         }
-        pthread_mutex_unlock(&b->lock);
+        keyed_bucket_unlock(b);
         return matched;
     };
-    obj_deadline deadline = timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
+    obj_deadline deadline = has_timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
+    NTSTATUS res = ST_SUCCESS;
     while (!__atomic_load_n(&me.done, __ATOMIC_ACQUIRE)) {
         bool ok;
         if (me_t) {
@@ -2735,7 +2717,8 @@ NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *
                 bool got_alert = __atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) != 0;
                 bool got_apc = !got_alert && tt_apc_due(me_t);
                 if (got_alert || got_apc) {
-                    if (unlink_if_unmatched()) return ST_SUCCESS;
+                    if (unlink_if_unmatched()) break;
+                    if (o) keyed_oref_drop(o);
                     if (got_alert) {
                         __atomic_exchange_n(&me_t->user_alerted, 0, __ATOMIC_ACQ_REL);
                         return ST_ALERTED;
@@ -2757,9 +2740,91 @@ NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *
         } else {
             ok = futex_wait_until(&me.done, 0, deadline);
         }
-        if (!ok) return unlink_if_unmatched() ? ST_SUCCESS : ST_TIMEOUT;
+        if (!ok) { res = unlink_if_unmatched() ? ST_SUCCESS : ST_TIMEOUT; break; }
     }
-    return ST_SUCCESS;
+    if (o) keyed_oref_drop(o);
+    return res;
+}
+/* meet a thread of the other kind waiting on key, or wait for one (0-spill ms_abi fast path) */
+static WINAPI TT_NOSP NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout, bool release)
+{
+    /* Windows 10/11 ntoskrnl!NtWaitForKeyedEvent/NtReleaseKeyedEvent precedence:
+     * 1. Odd key -> STATUS_INVALID_PARAMETER_1
+     * 2. Optional Timeout != NULL -> ProbeForRead (STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION)
+     * 3. Non-NULL KeyedEventHandle -> ObReferenceObjectByHandle (INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED) */
+    if (__builtin_expect((ULONG_PTR)key & 1, 0)) return ST_INVALID_PARAMETER_1;
+    int64_t tv = 0;
+    if (timeout) {
+        NTSTATUS st = 0;
+        if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) return st;
+    }
+    tt_object *o = nullptr;
+    keyed_event *k = &global_keyed;
+    if (h) {
+        if (__builtin_expect(tt_is_pseudo_handle(h), 0)) return keyed_pseudo_slow(h);
+        DWORD rights = 0;
+        o = tt_handle_get_ms(h, 0, &rights);
+        if (__builtin_expect(!o, 0)) return ST_INVALID_HANDLE;
+        if (__builtin_expect(o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KEYED_KIND, 0)) {
+            keyed_oref_drop(o);
+            return ST_OBJECT_TYPE_MISMATCH;
+        }
+        if (__builtin_expect(rights && !(rights & (release ? KEYEDEVENT_WAKE : KEYEDEVENT_WAIT)), 0)) {
+            keyed_oref_drop(o);
+            return ST_ACCESS_DENIED;
+        }
+        k = (keyed_event *)o->u.custom.data;
+    }
+    keyed_bucket *b = keyed_shard(k, key);
+    tt_thread *me_t = __builtin_expect(tt_thread_has_teb_ms(), 1) ? tt_current() : nullptr;
+    keyed_bucket_lock(b);
+    keyed_entry *prev = nullptr;
+    for (keyed_entry **pp = &b->head; *pp; ) {
+        keyed_entry *e = *pp;
+        if (__builtin_expect(e->t && (__atomic_load_n(&e->t->finished, __ATOMIC_ACQUIRE) || e->t->serial != e->serial), 0)) {
+            /* a terminated waiter (TerminateThread; its tt_thread may be recycled already, process.cpp thread_pool): its
+             * entry is never matched (bug: it took the partner of a live thread, which then waited for good); its
+             * parked stack stays mapped and tt_threads are never freed, so both are safe to read */
+            *pp = e->next;
+            if (b->tail == e) b->tail = prev;
+            continue;
+        }
+        if (e->key == key && e->releaser != release) {
+            *pp = e->next;
+            if (b->tail == e) b->tail = prev;
+            tt_thread *peer = e->t;
+            if (__builtin_expect(peer != nullptr, 1)) {
+                __atomic_add_fetch(&peer->refs, 1, __ATOMIC_RELAXED);
+                tt_nosuspend_enter();   /* stay non-suspendable across unlock + wake + unref */
+            }
+            __atomic_store_n(&e->done, 1, __ATOMIC_SEQ_CST);
+            if (__builtin_expect(!peer, 0)) keyed_wake_non_teb_slow(&e->done);   /* non-TEB fallback: wake while still under lock */
+            keyed_bucket_unlock(b);
+            if (__builtin_expect(peer != nullptr, 1)) {
+                wake_keyed_thread(peer);
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) keyed_nosuspend_slow();
+            }
+            if (o) keyed_oref_drop(o);
+            return ST_SUCCESS;
+        }
+        prev = e;
+        pp = &e->next;
+    }
+    if (timeout && tv == 0 && !(alertable && me_t)) {
+        keyed_bucket_unlock(b);
+        if (o) keyed_oref_drop(o);
+        return ST_TIMEOUT;
+    }
+    if (timeout && tv == 0) {
+        /* alertable && me_t && timeout == 0: check alert/APC before returning timeout */
+        if (__atomic_load_n(&me_t->user_alerted, __ATOMIC_ACQUIRE) || tt_apc_due(me_t))
+            return keyed_wait_slow(b, o, key, alertable, true, 0, release, me_t);
+        keyed_bucket_unlock(b);
+        if (o) keyed_oref_drop(o);
+        return ST_TIMEOUT;
+    }
+    return keyed_wait_slow(b, o, key, alertable, timeout != nullptr, tv, release, me_t);
 }
 } // namespace
 
@@ -2878,11 +2943,11 @@ static __attribute__((noinline, cold)) void trace_direct_keyed_wait(NTSTATUS st,
     TT_TRACE("NtWaitForKeyedEvent(h=%p, key=%p, alertable=%u, t=%p) -> %#x from %s\n",
              h, key, (unsigned)alertable, (const void *)timeout, (unsigned)st, c);
 }
-static WINAPI NTSTATUS tt_NtWaitForKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
+static WINAPI TT_NOSP NTSTATUS tt_NtWaitForKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
 {
     return TT_TRACED(keyed_op, trace_direct_keyed_wait, h, key, alertable, timeout, false);
 }
-static WINAPI NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
+static WINAPI TT_NOSP NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
 {
     return keyed_op(h, key, alertable, timeout, true);
 }

@@ -1853,6 +1853,21 @@ static WINAPI NTSTATUS tt_RtlSetEnvironmentVar(void **env, const WCHAR *name, SI
 
 /* kernelbase's EncodeRemotePointer and DecodeRemotePointer are forwarders to these: an HRESULT (HRESULT_FROM_NT), and nobody
  * checks the result pointer (recorded on Windows 26100: C0000005 raised) */
+static uint32_t g_remote_self_cookie;
+static inline __attribute__((always_inline)) void *remote_encode_inline(void *p, uint32_t c)
+{
+    constexpr unsigned bits = (unsigned)(sizeof(uintptr_t) * 8u);
+    unsigned s = c & (bits - 1u);
+    uintptr_t v = (uintptr_t)p ^ (uintptr_t)c;
+    return (void *)(s ? ((v >> s) | (v << (bits - s))) : v);
+}
+static inline __attribute__((always_inline)) void *remote_decode_inline(void *p, uint32_t c)
+{
+    constexpr unsigned bits = (unsigned)(sizeof(uintptr_t) * 8u);
+    unsigned s = c & (bits - 1u);
+    uintptr_t v = (uintptr_t)p;
+    return (void *)((s ? ((v << s) | (v >> (bits - s))) : v) ^ (uintptr_t)c);
+}
 static NTSTATUS remote_cookie(HANDLE proc, ULONG *cookie)
 {
     NTSTATUS st = 0;
@@ -1860,19 +1875,36 @@ static NTSTATUS remote_cookie(HANDLE proc, ULONG *cookie)
         st = ::tt_nt_query_info_process_internal(proc, 36 /* ProcessCookie */, cookie, sizeof *cookie, nullptr);
     return st ? (NTSTATUS)(st | 0x10000000 /* FACILITY_NT_BIT */) : 0;
 }
-static WINAPI NTSTATUS tt_RtlEncodeRemotePointer(HANDLE proc, void *ptr, void **encoded)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS remote_pointer_slow(HANDLE proc, void *ptr, void **out, bool decode)
 {
     ULONG cookie = 0;
     if (NTSTATUS hr = remote_cookie(proc, &cookie)) return hr;
-    *encoded = ::tt_encode_pointer_with(ptr, cookie);
+    if (proc == (HANDLE)(LONG_PTR)-1 && !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) && cookie != 0)
+        __atomic_store_n(&g_remote_self_cookie, (uint32_t)cookie, __ATOMIC_RELEASE);
+    *out = decode ? remote_decode_inline(ptr, (uint32_t)cookie) : remote_encode_inline(ptr, (uint32_t)cookie);
     return 0;
 }
-static WINAPI NTSTATUS tt_RtlDecodeRemotePointer(HANDLE proc, void *ptr, void **decoded)
+static WINAPI TT_NOSP NTSTATUS tt_RtlEncodeRemotePointer(HANDLE proc, void *ptr, void **encoded)
 {
-    ULONG cookie = 0;
-    if (NTSTATUS hr = remote_cookie(proc, &cookie)) return hr;
-    *decoded = ::tt_decode_pointer_with(ptr, cookie);
-    return 0;
+    uint32_t c;
+    if (__builtin_expect(proc == (HANDLE)(LONG_PTR)-1 &&
+                         !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) &&
+                         (c = __atomic_load_n(&g_remote_self_cookie, __ATOMIC_ACQUIRE)) != 0, 1)) {
+        *encoded = remote_encode_inline(ptr, c);
+        return 0;
+    }
+    return remote_pointer_slow(proc, ptr, encoded, false);
+}
+static WINAPI TT_NOSP NTSTATUS tt_RtlDecodeRemotePointer(HANDLE proc, void *ptr, void **decoded)
+{
+    uint32_t c;
+    if (__builtin_expect(proc == (HANDLE)(LONG_PTR)-1 &&
+                         !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_RELAXED) &&
+                         (c = __atomic_load_n(&g_remote_self_cookie, __ATOMIC_ACQUIRE)) != 0, 1)) {
+        *decoded = remote_decode_inline(ptr, c);
+        return 0;
+    }
+    return remote_pointer_slow(proc, ptr, decoded, true);
 }
 
 static pthread_mutex_t g_rtl_dbg_mu = PTHREAD_MUTEX_INITIALIZER;

@@ -51,6 +51,10 @@ static unsigned nostop_slot;
 static pthread_mutex_t nostop_refresh_lock = PTHREAD_MUTEX_INITIALIZER;
 static pc_range memcalls[16], libc_text[4], ldso_text[4];
 static int nlibc_text, nldso_text;
+#ifdef __x86_64__
+static pc_range self_text[4];
+static int nself_text;
+#endif
 static uintptr_t vdso_lo, vdso_hi;
 #ifndef __x86_64__
 static uintptr_t vsyscall_stub;   /* __kernel_vsyscall */
@@ -63,6 +67,15 @@ static int nostop_collect(struct dl_phdr_info *info, size_t, void *arg)
     nostop_collect_ctx *ctx = (nostop_collect_ctx *)arg;
     nostop_tab *t = ctx->tab;
     const char *n = info->dlpi_name ? info->dlpi_name : "";
+#ifdef __x86_64__
+    if (ctx->collect_libc && !n[0]) {
+        for (int i = 0; i < info->dlpi_phnum && nself_text < (int)(sizeof self_text / sizeof self_text[0]); i++) {
+            const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+            if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X))
+                self_text[nself_text++] = { info->dlpi_addr + ph->p_vaddr, info->dlpi_addr + ph->p_vaddr + ph->p_memsz };
+        }
+    }
+#endif
     const char *b = strrchr(n, '/'); b = b ? b + 1 : n;
     static const char *const libs[] = {
         "libc.so", "ld-linux", "libstdc++.so", "libgcc_s.so", "libpthread.so",
@@ -438,6 +451,37 @@ static bool in_waiting_syscall(void *uc)
     if (!syscall_insn(pc) && rv >= 0) return false;
     return true;
 }
+#ifdef __x86_64__
+/* GCC x86-64 DRAP epilogues (-mincoming-stack-boundary=3) emit `pop %rbp`/`leave` followed by
+ * `lea -0x8(%r10), %rsp` (49 8d 62 f8) ... `ret` (c3) without DW_CFA_restore(rbp), so
+ * _Unwind_Backtrace dereferences the caller's %rbp if a suspend signal lands in that window (SDT-3). */
+static inline bool in_drap_epilogue(uintptr_t pc)
+{
+    for (int i = 0; i < nself_text; i++) {
+        if (pc < self_text[i].lo || pc >= self_text[i].hi) continue;
+        uintptr_t lo = pc - self_text[i].lo >= 16 ? pc - 16 : self_text[i].lo;
+        uintptr_t hi = self_text[i].hi - pc >= 16 ? pc + 16 : self_text[i].hi;
+        if (hi - lo < 4) return false;
+        /* At or after `lea -0x8(%r10), %rsp` up to `ret` (never cross an earlier `ret`). */
+        for (uintptr_t a = pc; ; a--) {
+            if (a + 4 <= self_text[i].hi) {
+                const uint8_t *p = (const uint8_t *)a;
+                if (p[0] == 0x49 && p[1] == 0x8D && p[2] == 0x62 && p[3] == 0xF8) return true;
+            }
+            if (a == lo || *(const uint8_t *)(a - 1) == 0xC3) break;
+        }
+        /* Between `pop %rbp`/`leave` and `lea -0x8(%r10), %rsp` (never cross a `ret`). */
+        uintptr_t fhi = self_text[i].hi - pc >= 16 ? pc + 12 : (self_text[i].hi > 4 ? self_text[i].hi - 4 : 0);
+        for (uintptr_t a = pc + 1; a <= fhi; a++) {
+            if (*(const uint8_t *)(a - 1) == 0xC3) break;
+            const uint8_t *p = (const uint8_t *)a;
+            if (p[0] == 0x49 && p[1] == 0x8D && p[2] == 0x62 && p[3] == 0xF8) return true;
+        }
+        return false;
+    }
+    return false;
+}
+#endif
 static bool pc_no_stop(void *uc)
 {
     const nostop_tab *ns = nostop_snapshot();
@@ -445,7 +489,7 @@ static bool pc_no_stop(void *uc)
 #ifdef __x86_64__
     /* non-CFI register capture/restore helpers (tt_RtlCaptureContext..tt_restore_context_iret_end) cannot be unwound by pe_find (SAV-1) */
     extern const char cap0[] __asm__("tt_RtlCaptureContext"), cap1[] __asm__("tt_restore_context_iret_end");
-    if (tt_seh_leaving(pc) || tt_sud_leaving(pc) || (pc - (uintptr_t)cap0 < (uintptr_t)(cap1 - cap0))) return true;   /* a few instructions: a context set there would come too late (tt_pe_new) */
+    if (tt_seh_leaving(pc) || tt_sud_leaving(pc) || (pc - (uintptr_t)cap0 < (uintptr_t)(cap1 - cap0)) || in_drap_epilogue(pc)) return true;   /* a few instructions: a context set there would come too late (tt_pe_new) */
 #endif
     /* busy: the calls malloc makes under its arena lock, and every call of the dynamic linker (it reads and maps
      * files under its load lock when a host library calls dlopen: the Vulkan loader's ICDs, NSS and gconv
@@ -1562,9 +1606,9 @@ extern "C" uintptr_t tt_pe_take(CONTEXT *c, uint8_t *ymmh, bool *ymm)
     /* (the view stands for a thread inside the call: with its program counter left as shown, the call goes on. Bug: it ended there) */
     if (CTX_PC(&r->set.c) == CTX_PC(&r->shown.c)) return 0;
     if (!pe_rec_take(r, v, 1)) return 0;
+    *w.slot = r->orig_slot;   /* restore return address before memcpy so a concurrent stop unwinds cleanly */
     memcpy(c, &r->set.c, sizeof *c);
     if ((*ymm = r->ymm)) memcpy(ymmh, r->ymmh, 256);
-    *w.slot = r->orig_slot;   /* (the program may go on below it) */
     const uintptr_t at = r->at;
     __atomic_store_n(&r->state, v & ~3u, __ATOMIC_RELEASE);
     return at;

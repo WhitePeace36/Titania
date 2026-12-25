@@ -1648,7 +1648,7 @@ static inline bool is_pseudo_handle(HANDLE h)
     return h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 ||
            h == (HANDLE)(LONG_PTR)-4 || h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6;
 }
-static WINAPI BOOL tt_GetHandleInformation(HANDLE h, DWORD *f)
+static WINAPI __attribute__((noinline, cold)) BOOL get_handle_info_slow(HANDLE h, DWORD *f)
 {
     if (!f) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) { *f = 0; return TRUE; }   /* not the tokens, -4 to -6 (q1440.close.plain.*) */
@@ -1659,6 +1659,14 @@ static WINAPI BOOL tt_GetHandleInformation(HANDLE h, DWORD *f)
         return FALSE;
     }
     *f = tt_handle_flags(h);
+    return TRUE;
+}
+static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetHandleInformation(HANDLE h, DWORD *f)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (__builtin_expect(!f || v < 4 || v / 4 >= MAX_HANDLES, 0)) return get_handle_info_slow(h, f);
+    if (__builtin_expect(!__atomic_load_n(&handles[v / 4], __ATOMIC_ACQUIRE), 0)) return get_handle_info_slow(h, f);
+    *f = __atomic_load_n(&handle_flags[v / 4], __ATOMIC_RELAXED) & 3u;
     return TRUE;
 }
 static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
@@ -5253,27 +5261,36 @@ static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG per
 /* disarms it and takes back a due routine that has not run; the signaled state stays as it is. The state NtCancelTimer
  * reports: signaled, but not for a running periodic timer with a routine, whatever it had expired (sweep114
  * timer.NtSetTimer.periodic5_cancel_after100; without one sweep157 timer.NtCancelTimer.*.periodic.fired) */
-bool tt_timer_cancel(tt_object *o)
+static WINAPI __attribute__((noinline, cold)) void timer_sched_unlink_ms(tt_object *o) { timer_sched_locked(o); }
+static WINAPI __attribute__((noinline, cold)) void timer_apc_dequeue_ms(timer_apc *k) { timer_apc_dequeue(k); }
+static WINAPI TT_NOSP bool timer_cancel_ms(tt_object *o)
 {
-    timer_look(o);
-    tt_obj_lock(o); tt_shobj_lock(o);
+    if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE), 0)) timer_look(o);
+    olock(o); plock(o);
     tt_timer_state *s = tt_tms(o);
     bool state = s->signaled && !(s->armed && s->period > 0 && o->u.timer.apc);
     s->armed = false;
     s->gen++;
-    timer_sched_locked(o);
-    if (timer_apc *k = (timer_apc *)o->u.timer.apc) timer_apc_dequeue(k);
-    tt_shobj_unlock(o);
-    tt_shobj_notify(o);
-    tt_obj_unlock(o);
+    __atomic_store_n(&o->sock_ev_dirty, false, __ATOMIC_RELEASE);
+    if (__builtin_expect(__atomic_load_n(&o->u.timer.listed, __ATOMIC_ACQUIRE), 0)) timer_sched_unlink_ms(o);
+    if (__builtin_expect(o->u.timer.apc != NULL, 0)) timer_apc_dequeue_ms((timer_apc *)o->u.timer.apc);
+    punlock(o);
+    if (__builtin_expect(o->sh != NULL, 0)) ms_page_notify(o);
+    ounlock(o);
     return state;
 }
-static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
+bool tt_timer_cancel(tt_object *o) { return timer_cancel_ms(o); }
+static WINAPI TT_NOSP BOOL tt_CancelWaitableTimer(HANDLE h)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
-    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
-    if (!handle_has_right(h, 0x2u /* TIMER_MODIFY_STATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
-    tt_timer_cancel(o.get());
+    DWORD rights = 0;
+    tt_object *o = tt_handle_get_ms(h, TT_OBJ_TIMER, &rights);
+    if (__builtin_expect(!o, 0)) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
+    if (__builtin_expect(rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */), 0)) {
+        oref_drop(o);
+        return ms_bool_fail_nt((NTSTATUS)0xC0000022);
+    }
+    timer_cancel_ms(o);
+    oref_drop(o);
     return TRUE;
 }
 

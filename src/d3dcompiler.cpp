@@ -1405,9 +1405,11 @@ static WINAPI HRESULT tt_D3DGetBlobPart(const void *d, SIZE_T n, int part, UINT 
 {
     /* Windows leaves *out untouched on failure and returns D3DERR_INVALIDCALL on invalid args/DXBC; a container
      * without chunks is E_FAIL even before the part and flags are checked (Win11 26100, as D3DStripShader) */
-    if (!out || !d || n < 32) return D3DERR_INVALIDCALL_;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return D3DERR_INVALIDCALL_;
+    DxbcBuf snap;
     std::vector<chunk> cs;
-    if (!parse_dxbc(d, n, cs)) return D3DERR_INVALIDCALL_;
+    HRESULT shr = snapshot_dxbc(d, n, snap, &cs, D3DERR_INVALIDCALL_);
+    if (shr < 0) return shr;
     if (cs.empty()) return E_FAIL_;
     if (flags || !valid_blob_part(part)) return D3DERR_INVALIDCALL_;
     if (part == BLOB_PRIVATE_DATA) {                       /* the PRIV chunk's bytes as they are */
@@ -1416,7 +1418,7 @@ static WINAPI HRESULT tt_D3DGetBlobPart(const void *d, SIZE_T n, int part, UINT 
     }
     if (!load() || !vk.blob_part) return MOD_NOT_FOUND;
     ID3DBlob_ *res = nullptr;
-    HRESULT hr = vk.blob_part(d, n, part, flags, &res);
+    HRESULT hr = vk.blob_part(snap.data(), snap.size(), part, flags, &res);
     if (hr >= 0) *out = res;
     else if (res) res->Release();
     return hr;
@@ -1425,11 +1427,15 @@ static WINAPI HRESULT tt_D3DGetBlobPart(const void *d, SIZE_T n, int part, UINT 
  * chunk is replaced, otherwise one is added at the end */
 static WINAPI HRESULT tt_D3DSetBlobPart(const void *d, SIZE_T n, int part, UINT flags, const void *data, SIZE_T size, ID3DBlob_ **out)
 {
-    if (!out) return E_INVALIDARG_;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
     if (part != BLOB_PRIVATE_DATA) return E_NOTIMPL;
+    if (flags || (!data && size) || size > 0x7fffffff) return E_INVALIDARG_;
+    if (size && !tt_mem_readable(data, size)) return E_INVALIDARG_;
+    DxbcBuf snap;
     std::vector<chunk> cs;
-    if (flags || (!data && size) || size > 0x7fffffff || !parse_dxbc(d, n, cs)) return E_INVALIDARG_;
+    HRESULT shr = snapshot_dxbc(d, n, snap, &cs, E_INVALIDARG_);
+    if (shr < 0) return shr;
     std::erase_if(cs, [](const chunk &c) { return c.tag == TAG_PRIV; });
     cs.push_back({ TAG_PRIV, (const unsigned char *)data, (uint32_t)size });
     return build_dxbc(cs, out);

@@ -1413,8 +1413,9 @@ extern "C" bool tt_seh_leaving(uintptr_t pc)
 /* for a language handler of Titania's (ret: its return address, sp: the stack pointer there): what its own calls into the
  * program store. Called by another handler of the program, that one's frame is in between: nothing, unless that frame has no
  * handler a walk would have to ask (__GSHandlerCheck_SEH; bug: /GS code paid for a DWARF walk per exception). */
-static bool eh_wrapped(const void *ret, uintptr_t sp);
-extern "C" uintptr_t *tt_eh_low(void) { uintptr_t *l = ddepth > 0 ? &dstack_low_at(ddepth - 1) : &dstack_low_none; return *l == ~(uintptr_t)0 ? &dstack_low_none : l; }
+static WINAPI bool eh_wrapped(const void *ret, uintptr_t sp);
+static inline __attribute__((always_inline)) uintptr_t *eh_low_inline(void) { uintptr_t *l = ddepth > 0 ? &dstack_low_at(ddepth - 1) : &dstack_low_none; return *l == ~(uintptr_t)0 ? &dstack_low_none : l; }
+extern "C" uintptr_t *tt_eh_low(void) { return eh_low_inline(); }
 extern "C" void tt_eh_entered(const void *ret, uintptr_t sp) { if (__builtin_expect(ret != tt_eh_call_ret, 0) && ddepth > 0 && !eh_wrapped(ret, sp)) dstack_low_at(ddepth - 1) = ~(uintptr_t)0; }
 struct unwind_frame { CONTEXT ctx; DISPATCHER_CONTEXT *dc; };
 struct dispatch_frame { CONTEXT raise_ctx; CONTEXT *p1_caller; DWORD64 nested_frame; bool nested_in; };
@@ -3138,11 +3139,23 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
 
 typedef struct { DWORD Count; struct { DWORD BeginAddress, EndAddress, HandlerAddress, JumpTarget; } ScopeRecord[]; } SCOPE_TABLE;
 
-extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame);   /* cxx_eh64.cpp */
+extern "C" WINAPI void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame);   /* cxx_eh64.cpp */
 extern "C" void tt_cxx_destroy_thrown(const EXCEPTION_RECORD *rec);
+static WINAPI __attribute__((noinline, cold)) void cxx_destroy_thrown_ms(const EXCEPTION_RECORD *rec) { tt_cxx_destroy_thrown(rec); }
+static WINAPI __attribute__((noinline, cold)) void log_c_specific_handler(SCOPE_TABLE *t, DWORD count, DWORD64 pc, const EXCEPTION_RECORD *rec, const DISPATCHER_CONTEXT *dc)
+{
+    if (tt_exc_suppressed(rec)) return;
+    tt_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, count, dc->ScopeIndex);
+    for (DWORD i = 0; i < count; i++) {
+        DWORD beg = 0, end = 0, hnd = 0, jmp = 0;
+        if (!tt_peek_u32(&t->ScopeRecord[i].BeginAddress, &beg) || !tt_peek_u32(&t->ScopeRecord[i].EndAddress, &end) ||
+            !tt_peek_u32(&t->ScopeRecord[i].HandlerAddress, &hnd) || !tt_peek_u32(&t->ScopeRecord[i].JumpTarget, &jmp)) break;
+        tt_log("   [%u] %#x-%#x h=%#x j=%#x\n", i, beg, end, hnd, jmp);
+    }
+}
 /* compilers (clang) split one __try into several records, one per code range, all with its handler and jump target: the
  * target lies in this __try when any record of it holds the target (MS CRT chandler.c) */
-static bool target_in_scope(SCOPE_TABLE *t, DWORD count, DWORD64 target, DWORD hnd, DWORD jmp)
+static WINAPI __attribute__((no_stack_protector)) bool target_in_scope(SCOPE_TABLE *t, DWORD count, DWORD64 target, DWORD hnd, DWORD jmp)
 {
     for (DWORD j = 0; j < count; j++) {
         DWORD beg = 0, end = 0, h = 0, k = 0;
@@ -3154,7 +3167,7 @@ static bool target_in_scope(SCOPE_TABLE *t, DWORD count, DWORD64 target, DWORD h
 }
 /* The program's function that called a language handler of Titania's (ret, sp: the call) is itself the handler the dispatcher
  * called, and no walk has to stop at it. */
-static __attribute__((noinline, cold)) bool eh_wrapped(const void *ret, uintptr_t sp)
+static WINAPI __attribute__((noinline, cold)) bool eh_wrapped(const void *ret, uintptr_t sp)
 {
     CONTEXT c = {};
     DWORD64 base = 0, frame;
@@ -3165,22 +3178,14 @@ static __attribute__((noinline, cold)) bool eh_wrapped(const void *ret, uintptr_
     return fe && !virtual_unwind(UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER, base, c.Rip, fe, &c, &data, &frame, NULL, NULL, &ok) && ok && c.Rip == (DWORD64)tt_eh_call_ret;
 }
 /* crt: the C runtime's export, which destroys a C++ exception object before it unwinds to an __except; ntdll's does not */
-static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc, bool crt, const void *ret, uintptr_t sp)
+static WINAPI __attribute__((no_stack_protector)) EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc, bool crt, const void *ret, uintptr_t sp)
 {
-    uintptr_t *low = ret == tt_eh_call_ret || eh_wrapped(ret, sp) ? tt_eh_low() : &dstack_low_none;   /* else: the program's own handler called this one */
+    uintptr_t *low = __builtin_expect(ret == tt_eh_call_ret, 1) || eh_wrapped(ret, sp) ? eh_low_inline() : &dstack_low_none;   /* else: the program's own handler called this one */
     SCOPE_TABLE *t = ((SCOPE_TABLE*)dc->HandlerData);
     DWORD count = 0;
     if (!t || !tt_peek_u32(&t->Count, &count)) return ExceptionContinueSearch;
     DWORD64 base = dc->ImageBase, pc = dc->ControlPc - base;
-    if (tt_debug > 1 && !tt_exc_suppressed(rec)) {
-        tt_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, count, dc->ScopeIndex);
-        for (DWORD i = 0; i < count; i++) {
-            DWORD beg = 0, end = 0, hnd = 0, jmp = 0;
-            if (!tt_peek_u32(&t->ScopeRecord[i].BeginAddress, &beg) || !tt_peek_u32(&t->ScopeRecord[i].EndAddress, &end) ||
-                !tt_peek_u32(&t->ScopeRecord[i].HandlerAddress, &hnd) || !tt_peek_u32(&t->ScopeRecord[i].JumpTarget, &jmp)) break;
-            tt_log("   [%u] %#x-%#x h=%#x j=%#x\n", i, beg, end, hnd, jmp);
-        }
-    }
+    if (__builtin_expect(tt_debug > 1, 0)) log_c_specific_handler(t, count, pc, rec, dc);
     tt_cxx_check_marks(rec, (ULONG64)frame);
     if (rec->ExceptionFlags & EXCEPTION_UNWIND) {
         DWORD64 target = dc->TargetIp - base;
@@ -3210,15 +3215,15 @@ static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *fra
         else { EXCEPTION_POINTERS ep = { rec, ctx }; f = (LONG)(intptr_t)tt_eh_call(&ep, frame, NULL, NULL, (void *)(base + hnd), low); }
         if (f < 0) return ExceptionContinueExecution;
         if (f > 0) {
-            if (crt) tt_cxx_destroy_thrown(rec);
+            if (crt) cxx_destroy_thrown_ms(rec);
             *low = 1;   /* no more calls into the program from here */
             tt_RtlUnwindEx(frame, (void *)(base + jmp), rec, (void *)(uintptr_t)rec->ExceptionCode, dc->ContextRecord, dc->HistoryTable);
         }
     }
     return ExceptionContinueSearch;
 }
-static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, false, __builtin_return_address(0), (uintptr_t)__builtin_dwarf_cfa()); }
-static CDECL EXCEPTION_DISPOSITION crt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, true, __builtin_return_address(0), (uintptr_t)__builtin_dwarf_cfa()); }
+static CDECL __attribute__((no_stack_protector)) EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, false, __builtin_return_address(0), (uintptr_t)__builtin_dwarf_cfa()); }
+static CDECL __attribute__((no_stack_protector)) EXCEPTION_DISPOSITION crt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, true, __builtin_return_address(0), (uintptr_t)__builtin_dwarf_cfa()); }
 
 /* ------------------------------------------------------------------ hardware faults */
 

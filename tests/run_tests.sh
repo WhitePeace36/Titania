@@ -6376,6 +6376,7 @@ fi
 echo "TEST_H9_W1C_STARTUP_LOADER_1440 STAMP OK"
 '
 run "test_h9_w3b_audio_dsp_div_1440 (H9A-6, H9P-11, H9A-8: XAudio2/DSound DSP x87/div64, XAudio2 cached sync & on_engine_thread, MulDiv/LsLwMultDivR divl, RtlUniform/RtlRandom* Mersenne mod)" "TEST_H9_W3B_AUDIO_DSP_DIV_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_h9_w3b_audio_dsp_div_1440.exe
+run "test_fix_t3_int3_rest_1440 (T3#8, H9A-12-REST, H9G-2-P4-BLOBPART: x64 DRAP suspend, 0-spill KeyedEvent/SEH/RemotePtr/HandleInfo/TimerCancel, D3DGet/SetBlobPart probes)" "TEST_FIX_T3_INT3_REST_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_fix_t3_int3_rest_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

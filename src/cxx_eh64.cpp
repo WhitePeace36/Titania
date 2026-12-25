@@ -208,16 +208,20 @@ void call_se_translator(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame)
     ((void (WINAPI *)(unsigned, EXCEPTION_POINTERS *))t)(rec->ExceptionCode, &ep);
     tmark = prev;
 }
-/* a structured exception raised inside the translator, reaching a marked frame (the translator's own
- * frames are below the mark) */
-void check_translator_mark(const EXCEPTION_RECORD *rec, ULONG64 frame)
+static WINAPI __attribute__((noinline, cold, noreturn)) void translator_mark_fatal(DWORD code)
 {
-    if (!tmark.hi || frame <= tmark.lo || frame > tmark.hi) return;
-    if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) { if (frame == tmark.hi) tmark = {}; return; }   /* the frame is left */
-    if (rec->ExceptionCode == CXX_EXCEPTION || rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE) return;
-    tt_log("structured exception %#x raised in an exception translator: terminate\n", rec->ExceptionCode);
+    tt_log("structured exception %#x raised in an exception translator: terminate\n", code);
     tmark = {};
     terminate_now();
+}
+/* a structured exception raised inside the translator, reaching a marked frame (the translator's own
+ * frames are below the mark) */
+static inline __attribute__((always_inline)) void check_translator_mark(const EXCEPTION_RECORD *rec, ULONG64 frame)
+{
+    if (__builtin_expect(!tmark.hi || frame <= tmark.lo || frame > tmark.hi, 1)) return;
+    if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) { if (frame == tmark.hi) tmark = {}; return; }   /* the frame is left */
+    if (rec->ExceptionCode == CXX_EXCEPTION || rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE) return;
+    translator_mark_fatal(rec->ExceptionCode);
 }
 
 void set_current()
@@ -949,7 +953,7 @@ static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler3(EXCEPTION_RECORD *rec, 
 static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { tt_eh_entered(__builtin_return_address(0), (uintptr_t)__builtin_dwarf_cfa()); return frame_handler4(rec, frame, ctx, dc); }
 /* __C_specific_handler (seh.cpp): an __except frame above a translator that is running terminates
  * as an FH frame does (vcruntime's guards catch it first; bug: the __except caught it) */
-extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame) { check_translator_mark(rec, frame); }
+extern "C" WINAPI __attribute__((no_stack_protector)) void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame) { check_translator_mark(rec, frame); }
 
 /* the current exception, for exception_ptr (Microsoft's msvcp140) and the CRT */
 static CDECL void **tt___current_exception(void) { set_current(); return (void **)&eh_tls.cur_rec; }

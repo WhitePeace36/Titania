@@ -12602,3 +12602,11 @@ src/user32_display.cpp                 ^test_h9_w3b_audio_dsp_div_1440\b
 src/msls31.cpp                         ^test_h9_w3b_audio_dsp_div_1440\b
 src/rtl.cpp                            ^test_h9_w3b_audio_dsp_div_1440\b
 tests/test_h9_w3b_audio_dsp_div_1440.c ^test_h9_w3b_audio_dsp_div_1440\b
+src/cxx_eh64.cpp                     ^test_fix_t3_int3_rest_1440\b
+src/d3dcompiler.cpp                  ^test_fix_t3_int3_rest_1440\b
+src/ntdll_obj.cpp                    ^test_fix_t3_int3_rest_1440\b
+src/ntdll_proc_rtl.cpp               ^test_fix_t3_int3_rest_1440\b
+src/process_suspend.cpp              ^test_fix_t3_int3_rest_1440\b
+src/seh.cpp                          ^test_fix_t3_int3_rest_1440\b
+src/sync.cpp                         ^test_fix_t3_int3_rest_1440\b
+tests/test_fix_t3_int3_rest_1440.c   ^test_fix_t3_int3_rest_1440\b
