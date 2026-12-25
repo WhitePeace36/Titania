@@ -1,5 +1,6 @@
 /* ws2_32_ext.cpp: extension functions (AcceptEx & co, WSAIoctl), WSAEventSelect, the catalog (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/guest_array.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "netlist.h"
@@ -30,7 +31,6 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
     if (not_started()) return FALSE;
     if (!ov) { set_wsa(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     sref l, a;
     if (!l.get(ls) || !a.get(as)) return FALSE;
     if (!buf) { set_wsa(WSAEFAULT); return FALSE; }
@@ -44,15 +44,17 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
         !user_writable_noww((char *)buf + rlen + llen, rmlen)) {
         set_wsa(WSAEFAULT); return FALSE;
     }
+    sock_op *op = new_op(l.o.get(), ov, nullptr);
+    if (!op) { set_wsa(WSAENOBUFS); return FALSE; }
     pthread_mutex_lock(&a.s->m);
     bool a_closed = a.s->closed;
     if (a_closed || a.s->state != ST_FRESH || __atomic_exchange_n(&a.s->accept_pending, true, __ATOMIC_ACQ_REL)) {
         pthread_mutex_unlock(&a.s->m);
+        discard(op);
         set_wsa(a_closed ? WSAENOTSOCK : WSAEINVAL);
         return FALSE;
     }
     pthread_mutex_unlock(&a.s->m);
-    sock_op *op = new_op(l.o.get(), ov, nullptr);
     op->kind = OP_ACCEPT;
     op->acc = a.o.release(); op->abuf = (char *)buf; op->rlen = rlen; op->llen = llen; op->rmlen = rmlen;
     return submit(l.s, op, true, bytes) == 0;
@@ -154,6 +156,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
             update_interest(r.s);
             pthread_mutex_unlock(&r.s->m);
             sock_op *op = new_op(r.o.get(), ov, nullptr);
+            if (!op) { set_wsa(WSAENOBUFS); return FALSE; }
             op->kind = OP_CONNECT;
             tt_overlapped_start(ov);
             ov->InternalHigh = 0;
@@ -166,8 +169,9 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
         errno = e; fail(); return FALSE;   /* a wrong argument or state: no completion */
     }
     if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true);
-    set_state(r.s, ST_CONNECTING);
     sock_op *op = new_op(r.o.get(), ov, nullptr);
+    if (!op) { free(sbuf); set_wsa(WSAENOBUFS); return FALSE; }
+    set_state(r.s, ST_CONNECTING);
     op->kind = OP_CONNECT;
     if (sbuf) {
         op->send_buf = sbuf;
@@ -264,7 +268,10 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
     if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->kind = OP_XMIT; op->xflags = flags;
-    if (has_b && bsnap.Head && bsnap.HeadLength) { xmit_seg x; x.buf = (const char *)bsnap.Head; x.len = bsnap.HeadLength; op->segs.push_back(x); }
+    if (has_b && bsnap.Head && bsnap.HeadLength) {
+        xmit_seg x; x.buf = (const char *)bsnap.Head; x.len = bsnap.HeadLength;
+        if (!op->segs_push(x)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+    }
     if (file) {
         xmit_seg x;
         int64_t off = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : -1;
@@ -279,9 +286,12 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
             set_wsa(WSA_IO_PENDING);
             return FALSE;
         }
-        op->segs.push_back(x);
+        if (!op->segs_push(x)) { close(x.fd); if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
     }
-    if (has_b && bsnap.Tail && bsnap.TailLength) { xmit_seg x; x.buf = (const char *)bsnap.Tail; x.len = bsnap.TailLength; op->segs.push_back(x); }
+    if (has_b && bsnap.Tail && bsnap.TailLength) {
+        xmit_seg x; x.buf = (const char *)bsnap.Tail; x.len = bsnap.TailLength;
+        if (!op->segs_push(x)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
+    }
     if (ov) return submit_pending(r.s, op) == 0;
     return xmit_sync(r, op);
 }
@@ -310,6 +320,7 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
     if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (count && !op->segs_reserve(count)) { if (ov) discard(op); else delete op; set_wsa(WSAENOBUFS); return FALSE; }
     op->kind = OP_XMIT; op->xflags = flags;
     for (DWORD i = 0; i < count; i++) {
         WS_TP_ELEMENT e;
@@ -323,7 +334,7 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
         }
         else if (!xmit_file_seg(e.hFile, e.nFileOffset, e.cLength, &x)) { if (ov) discard(op); else delete op; return FALSE; }
         x.eop = e.dwElFlags & TP_ELEMENT_EOP;
-        op->segs.push_back(x);
+        op->segs_push(x);
     }
     if (ov) return submit_pending(r.s, op) == 0;
     return xmit_sync(r, op);
@@ -337,13 +348,14 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     sockaddr_storage ss; socklen_t l = sizeof ss;
     if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &l)) { set_wsa(WSAENOTCONN); return FALSE; }   /* bug: succeeded */
+    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : nullptr;
+    if (ov && !op) { set_wsa(WSAENOBUFS); return FALSE; }
     pthread_mutex_lock(&r.s->m);
-    if (r.s->closed) { pthread_mutex_unlock(&r.s->m); set_wsa(WSAENOTSOCK); return FALSE; }
+    if (r.s->closed) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); set_wsa(WSAENOTSOCK); return FALSE; }
     if (r.s->snd_buf || !r.s->wq.empty()) {
         __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
         qlen_wake(r.s, &r.s->wq_waiting);
         if (ov) {
-            sock_op *op = new_op(r.o.get(), ov, nullptr);
             op->kind = OP_XMIT;
             op->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
             tt_overlapped_start(ov);
@@ -355,18 +367,19 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
             return queued_unlock(r.s) == 0;
         }
         pthread_mutex_unlock(&r.s->m);
-        sock_op *op = new (std::nothrow) sock_op();
-        if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        op->kind = OP_XMIT;
-        op->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
-        return xmit_sync(r, op);
+        sock_op *sop = new (std::nothrow) sock_op();
+        if (!sop) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        sop->kind = OP_XMIT;
+        sop->xflags = TF_DISCONNECT | (flags & TF_REUSE_SOCKET);
+        return xmit_sync(r, sop);
     }
-    if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { pthread_mutex_unlock(&r.s->m); fail(); return FALSE; }
+    if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); fail(); return FALSE; }
     __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELAXED);
     if (flags & TF_REUSE_SOCKET) {
-        if (!reuse_locked(r.s)) { pthread_mutex_unlock(&r.s->m); fail(); return FALSE; }
+        if (!reuse_locked(r.s)) { pthread_mutex_unlock(&r.s->m); if (op) discard(op); fail(); return FALSE; }
     }
     pthread_mutex_unlock(&r.s->m);
+    if (op) discard(op);
     if (ov) {
         ov->InternalHigh = 0;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
@@ -658,6 +671,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     case 0x2000747A:   /* SIO_IDEAL_SEND_BACKLOG_CHANGE: stays pending until cancelled or closed (bug: un-queued, un-cancellable) */
         if (ov) {
             sock_op *op = new_op(r.o.get(), ov, cb);
+            if (!op) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             op->xflags = 0x2000747A;
             pthread_mutex_lock(&r.s->m);
             if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
@@ -678,6 +692,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     case 0x28000017: {   /* SIO_ADDRESS_LIST_CHANGE: completes at the next address change (bug: never) */
         if (ov) {
             sock_op *op = new_op(r.o.get(), ov, cb);
+            if (!op) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             pthread_mutex_lock(&r.s->m);
             if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
             if (!cb) tt_overlapped_start(ov);
@@ -1402,32 +1417,43 @@ static void psn_level_pump(tt_object *port)
 }
 static void psn_level_dequeued(tt_object *port, const OverlappedEntry_ *entries, ULONG removed)
 {
+    if (!removed) return;
     std::vector<tt_sock *> socks;
     {
         tt::ScopedLock pl(g_psn_mu);
         auto it = g_psn_level.find(port);
-        if (it == g_psn_level.end()) return;
+        if (it == g_psn_level.end() || it->second.empty()) return;
         socks = it->second;
         for (tt_sock *s : socks) __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL);
     }
-    uint8_t used_s[64];
-    std::vector<uint8_t> used_h;
-    uint8_t *used = removed <= 64 ? used_s : (used_h.assign(removed, 0), used_h.data());
-    if (removed <= 64) memset(used_s, 0, removed);
+    /* Snapshot guest entries off-lock via fault-safe copy + fallible alloc so a concurrent unmap
+     * never faults under s->m and large removed counts never abort on OOM. */
+    tt::guest_array<OverlappedEntry_, 32> snap(removed);
+    ULONG snap_n = 0;
+    if (snap.p) {
+        size_t copied = 0;
+        tt_peek_copy(snap.p, entries, (size_t)removed * sizeof(OverlappedEntry_), &copied);
+        snap_n = (ULONG)(copied / sizeof(OverlappedEntry_));
+    }
+    bool truncated = snap_n < removed;
     for (tt_sock *s : socks) {
         pthread_mutex_lock(&s->m);
         sock_notify *n = s->notify;
         if (n && n->enabled && n->port == port && !s->closed) {
             sock_notify_ext *ex = psn_ext(n);
             if (ex->level_queued) {
-                for (ULONG i = 0; i < removed; i++) {
-                    if (!used[i] && entries[i].overlapped == nullptr && entries[i].completion_key == n->key &&
-                        entries[i].bytes_transferred == ex->queued_ev) {
-                        used[i] = 1;
-                        ex->level_queued = false;
-                        ex->queued_ev = 0;
+                bool matched = false;
+                for (ULONG i = 0; i < snap_n; i++) {
+                    if (snap.p[i].overlapped == nullptr && snap.p[i].completion_key == n->key &&
+                        snap.p[i].bytes_transferred == ex->queued_ev) {
+                        snap.p[i].overlapped = (WSAOV *)(uintptr_t)1;
+                        matched = true;
                         break;
                     }
+                }
+                if (matched || truncated) {
+                    ex->level_queued = false;
+                    ex->queued_ev = 0;
                 }
             }
         }

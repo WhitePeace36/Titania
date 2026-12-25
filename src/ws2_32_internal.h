@@ -121,14 +121,20 @@ struct sock_op {
     bool cb_ex = false;                        /* ReadFileEx/WriteFileEx 3-arg completion routine */
     uint64_t issuer = 0;                      /* tt_issuer(): CancelIo cancels only the calling thread's operations */
     iovec iov_inline[4] = {}; size_t iov_n = 0;
-    std::vector<iovec> iov; size_t total = 0, done = 0;
-    iovec *iov_data() { return iov.empty() ? iov_inline : iov.data(); }
-    size_t iov_size() const { return iov.empty() ? iov_n : iov.size(); }
-    void iov_push(iovec v)
+    iovec *iov_heap = nullptr; size_t iov_heap_n = 0; size_t total = 0, done = 0;
+    iovec *iov_data() { return iov_heap ? iov_heap : iov_inline; }
+    size_t iov_size() const { return iov_heap ? iov_heap_n : iov_n; }
+    bool iov_push(iovec v)
     {
-        if (iov.empty() && iov_n < 4) { iov_inline[iov_n++] = v; return; }
-        if (iov.empty()) iov.assign(iov_inline, iov_inline + iov_n);
-        iov.push_back(v);
+        if (!iov_heap && iov_n < 4) { iov_inline[iov_n++] = v; return true; }
+        size_t cur = iov_heap ? iov_heap_n : iov_n;
+        if (cur >= SIZE_MAX / sizeof(iovec)) return false;
+        iovec *p = (iovec *)realloc(iov_heap, (cur + 1) * sizeof(iovec));
+        if (!p) return false;
+        if (!iov_heap) memcpy(p, iov_inline, iov_n * sizeof(iovec));
+        p[cur] = v;
+        iov_heap = p; iov_heap_n = cur + 1; iov_n = 0;
+        return true;
     }
     int flags = 0;
     void *from = nullptr; int *fromlen = nullptr;      /* WSARecvFrom */
@@ -136,9 +142,39 @@ struct sock_op {
     tt_object *acc = nullptr; char *abuf = nullptr; DWORD rlen = 0, llen = 0, rmlen = 0; bool accepted = false, tracked = false;   /* AcceptEx */
     bool late = false;   /* completes through the OVERLAPPED even when it is done at once (AcceptEx taking a deferred connection) */
     bool busy_owner = false;   /* incremented owner->nt_busy for event-less overlapped I/O */
-    WSAMSG_ *msg = nullptr; std::vector<char> ctl; char *send_buf = nullptr;   /* WSARecvMsg/WSASendMsg control data; ConnectEx initial payload */
-    std::vector<xmit_seg> segs; size_t seg = 0; uint64_t seg_done = 0; DWORD xflags = 0;   /* OP_XMIT */
-    ~sock_op() { free(send_buf); for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
+    WSAMSG_ *msg = nullptr; char *ctl_buf = nullptr; size_t ctl_len = 0; char *send_buf = nullptr;   /* WSARecvMsg/WSASendMsg control data; ConnectEx initial payload */
+    bool set_ctl(const char *ctl, size_t len)
+    {
+        free(ctl_buf); ctl_buf = nullptr; ctl_len = 0;
+        if (!len) return true;
+        char *p = (char *)malloc(len);
+        if (!p) return false;
+        memcpy(p, ctl, len);
+        ctl_buf = p; ctl_len = len;
+        return true;
+    }
+    xmit_seg *segs_buf = nullptr; size_t segs_n = 0, segs_cap = 0; size_t seg = 0; uint64_t seg_done = 0; DWORD xflags = 0;   /* OP_XMIT */
+    bool segs_reserve(size_t n)
+    {
+        if (n <= segs_cap) return true;
+        if (n > SIZE_MAX / sizeof(xmit_seg)) return false;
+        xmit_seg *p = (xmit_seg *)realloc(segs_buf, n * sizeof(xmit_seg));
+        if (!p) return false;
+        segs_buf = p; segs_cap = n;
+        return true;
+    }
+    bool segs_push(const xmit_seg &x)
+    {
+        if (segs_n == segs_cap && !segs_reserve(segs_cap ? segs_cap * 2 : 4)) return false;
+        segs_buf[segs_n++] = x;
+        return true;
+    }
+    ~sock_op()
+    {
+        free(iov_heap); free(ctl_buf); free(send_buf);
+        for (size_t i = 0; i < segs_n; i++) if (segs_buf[i].fd >= 0) close(segs_buf[i].fd);
+        free(segs_buf);
+    }
 };
 struct done_op { sock_op *op; DWORD status; };
 struct afd_ent; struct afd_poll;
@@ -424,7 +460,7 @@ bool reuse_locked(tt_sock *s);
 void tcp_defaults(int fd);
 void ttl_default(int fd, int family);
 bool selected(const tt_sock *s);
-void set_bufs(sock_op *op, const WSABUF *b, DWORD n);
+bool set_bufs(sock_op *op, const WSABUF *b, DWORD n);
 void set_connected(tt_sock *s);
 int connect_result_locked(tt_sock *s);
 int finish_connecting(tt_sock *s, uint32_t revents);

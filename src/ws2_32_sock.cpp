@@ -2458,7 +2458,11 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
     sock_waiter wsmall[32]; std::unique_ptr<sock_waiter[]> wbig; sock_waiter *w = wsmall;
     if (me) {
         open = sockwake_open_mask();
-        if (n > 32) { wbig.reset(new sock_waiter[n]); w = wbig.get(); }
+        if (n > 32) {
+            wbig.reset(new (std::nothrow) sock_waiter[n]);
+            if (!wbig) { errno = ENOBUFS; return -1; }
+            w = wbig.get();
+        }
     }
     auto unregister = [&](size_t k) { for (size_t i = 0; i < k; i++) if (sk(i)) waiter_remove(sk(i), &w[i]); };
     auto rem_ts = [&](timespec &ts) -> timespec * {

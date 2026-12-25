@@ -13335,3 +13335,10 @@ src/wayland_surface.cpp              ^test_h13_w1b_dcomp_wl_1440\b
 src/wayland_foreign.cpp              ^test_h13_w1b_dcomp_wl_1440\b
 src/wayland_internal.h               ^test_h13_w1b_dcomp_wl_1440\b
 tests/test_h13_w1b_dcomp_wl_1440.c   ^test_h13_w1b_dcomp_wl_1440\b
+# test_h13_w3b_winsock_1440: Hunt-13 Wave 3B Winsock (H13C-3/5/10/13/17)
+src/ws2_32.cpp                       ^test_h13_w3b_winsock_1440\b
+src/ws2_32_sock.cpp                  ^test_h13_w3b_winsock_1440\b
+src/ws2_32_ext.cpp                   ^test_h13_w3b_winsock_1440\b
+src/ws2_32_dns.cpp                   ^test_h13_w3b_winsock_1440\b
+src/ws2_32_internal.h                ^test_h13_w3b_winsock_1440\b
+tests/test_h13_w3b_winsock_1440.c    ^test_h13_w3b_winsock_1440\b

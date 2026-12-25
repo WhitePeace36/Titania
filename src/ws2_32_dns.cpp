@@ -1,5 +1,6 @@
 /* ws2_32_dns.cpp: name resolution, protocols, WSAAsyncGetXByY, GetAddrInfoExW, address strings (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/guest_array.h"
 #include "iphlpapi_shared.h"
 #include "rpc_server_flag.h"
 #include "util/host_clock.h"
@@ -1064,27 +1065,30 @@ static void *async_worker(void *p)
     case DB_PROTO: e.err = proto_lookup(q->op ? nullptr : q->a.c_str(), q->num, &e); break;
     }
     size_t need = 0;
-    std::vector<char> tmp;
+    char *tmp = nullptr;
     if (!e.err) {
         need = db_size(q->kind, e);
         if (q->buflen >= 0 && need <= (size_t)q->buflen) {
-            tmp.resize(need);
-            db_write(q->kind, e, tmp.data(), q->buf);
+            tmp = (char *)malloc(need ? need : 1);
+            if (tmp) db_write(q->kind, e, tmp, q->buf);
         }
     }
+    bool do_post = false;
+    HWND hwnd = q->hwnd; UINT msg = q->msg; uintptr_t handle = q->handle; ULONG lp = 0;
     pthread_mutex_lock(&async_lock);   /* held while copying: after a successful cancel the buffer is never touched */
     async_unlist(q);
-    async_done[async_done_n++ % 32] = q->handle;
+    async_done[async_done_n++ % 32] = handle;
     if (!q->cancelled) {
-        ULONG lp;
         if (e.err) lp = (ULONG)e.err << 16;
-        else if (tmp.empty()) lp = (ULONG)(need & 0xFFFF) | ((ULONG)WSAENOBUFS << 16);
-        else if (!tt_poke_copy(q->buf, tmp.data(), need)) lp = (ULONG)(need & 0xFFFF) | ((ULONG)WSAEFAULT << 16);
+        else if (!tmp) lp = (ULONG)(need & 0xFFFF) | ((ULONG)WSAENOBUFS << 16);
+        else if (!tt_poke_copy(q->buf, tmp, need)) lp = (ULONG)(need & 0xFFFF) | ((ULONG)WSAEFAULT << 16);
         else lp = (ULONG)(need & 0xFFFF);
-        post_msg(q->hwnd, q->msg, (WPARAM)q->handle, (LPARAM)lp);
+        do_post = true;
     }
     pthread_mutex_unlock(&async_lock);
+    free(tmp);
     delete q;
+    if (do_post) post_msg(hwnd, msg, (WPARAM)handle, (LPARAM)lp);
     return nullptr;
 }
 static HANDLE async_start(async_req *q)
@@ -1110,7 +1114,8 @@ static HANDLE async_start(async_req *q)
 }
 static async_req *async_new(HWND hwnd, UINT msg, char *buf, int buflen, db_kind k, int op)
 {
-    async_req *q = new async_req();
+    async_req *q = new (std::nothrow) async_req();
+    if (!q) { set_wsa(WSAENOBUFS); return nullptr; }
     q->hwnd = hwnd; q->msg = msg; q->buf = buf; q->buflen = buflen; q->kind = k; q->op = op;
     return q;
 }
@@ -1119,14 +1124,18 @@ static WINAPI HANDLE tt_WSAAsyncGetHostByName(HWND hwnd, UINT msg, const char *n
     if (not_started()) return nullptr;
     size_t nlen = 0;
     if (!name || !tt_safe_cstrnlen(name, 1024, &nlen)) { set_wsa(WSAEFAULT); return nullptr; }
-    async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 0); q->a.assign(name, nlen);
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 0);
+    if (!q) return nullptr;
+    q->a.assign(name, nlen);
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetHostByAddr(HWND hwnd, UINT msg, const char *addr, int len, int type, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
     if (!addr || len <= 0 || len > 16 || !user_readable(addr, (size_t)len)) { set_wsa(WSAEFAULT); return nullptr; }
-    async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 1); q->a.assign(addr, (size_t)len); q->alen = len; q->atype = type;
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_HOST, 1);
+    if (!q) return nullptr;
+    q->a.assign(addr, (size_t)len); q->alen = len; q->atype = type;
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetServByName(HWND hwnd, UINT msg, const char *name, const char *proto, char *buf, int buflen)
@@ -1134,7 +1143,9 @@ static WINAPI HANDLE tt_WSAAsyncGetServByName(HWND hwnd, UINT msg, const char *n
     if (not_started()) return nullptr;
     size_t nlen = 0, plen = 0;
     if (!name || !tt_safe_cstrnlen(name, 256, &nlen) || (proto && !tt_safe_cstrnlen(proto, 256, &plen))) { set_wsa(WSAEFAULT); return nullptr; }
-    async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 0); q->a.assign(name, nlen);
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 0);
+    if (!q) return nullptr;
+    q->a.assign(name, nlen);
     if (proto) { q->b.assign(proto, plen); q->has_b = true; }
     return async_start(q);
 }
@@ -1143,7 +1154,9 @@ static WINAPI HANDLE tt_WSAAsyncGetServByPort(HWND hwnd, UINT msg, int port, con
     if (not_started()) return nullptr;
     size_t plen = 0;
     if (proto && !tt_safe_cstrnlen(proto, 256, &plen)) { set_wsa(WSAEFAULT); return nullptr; }
-    async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 1); q->num = port;   /* network byte order, as getservbyport */
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_SERV, 1);
+    if (!q) return nullptr;
+    q->num = port;   /* network byte order, as getservbyport */
     if (proto) { q->b.assign(proto, plen); q->has_b = true; }
     return async_start(q);
 }
@@ -1152,13 +1165,17 @@ static WINAPI HANDLE tt_WSAAsyncGetProtoByName(HWND hwnd, UINT msg, const char *
     if (not_started()) return nullptr;
     size_t nlen = 0;
     if (!name || !tt_safe_cstrnlen(name, 256, &nlen)) { set_wsa(WSAEFAULT); return nullptr; }
-    async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 0); q->a.assign(name, nlen);
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 0);
+    if (!q) return nullptr;
+    q->a.assign(name, nlen);
     return async_start(q);
 }
 static WINAPI HANDLE tt_WSAAsyncGetProtoByNumber(HWND hwnd, UINT msg, int num, char *buf, int buflen)
 {
     if (not_started()) return nullptr;
-    async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 1); q->num = num;
+    async_req *q = async_new(hwnd, msg, buf, buflen, DB_PROTO, 1);
+    if (!q) return nullptr;
+    q->num = num;
     return async_start(q);
 }
 static WINAPI int tt_WSACancelAsyncRequest(HANDLE h)
@@ -1215,14 +1232,14 @@ typedef void (WINAPI *gai_cb)(DWORD err, DWORD bytes, WSAOV *ov);
  * interrupted); a Windows thread waits for it, the timeout or GetAddrInfoExCancel, whichever
  * comes first, and completes the request. A lookup that lost the race frees its own result. */
 struct gai_req {
-    std::u16string name, service; bool has_name, has_service, has_hints;
+    WCHAR *name = nullptr, *service = nullptr; size_t name_len = 0; bool has_hints = false;
     ws_addrinfoexw hints; ws_addrinfoexw **result; WSAOV *ov; gai_cb cb; uintptr_t id;
     int64_t timeout_ms;                       /* -1: none */
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; pthread_cond_t c = PTHREAD_COND_INITIALIZER;
-    bool looked_up = false, cancelled = false, abandoned = false;
+    bool looked_up = false, cancelled = false, abandoned = false, ov_done = false;
     int err = 0; ws_addrinfoexw *res = nullptr;
     int refs = 2;                             /* the lookup thread and the waiter */
-    ~gai_req() { pthread_cond_destroy(&c); pthread_mutex_destroy(&m); }
+    ~gai_req() { free(name); free(service); pthread_cond_destroy(&c); pthread_mutex_destroy(&m); }
 };
 pthread_mutex_t gai_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<gai_req *> gai_pending;
@@ -1236,9 +1253,12 @@ static void *gai_lookup(void *p)   /* native thread: no TEB */
     /* the test hook (TITANIA_TEST_HOOKS=1): "slow.titania.invalid" takes 3 s to look up, so a
      * timeout can be seen firing */
     static const char16_t slow[] = u"slow.titania.invalid";
-    if (q->has_name && q->name == slow) { const char *e = getenv("TITANIA_TEST_HOOKS"); if (e && *e == '1') usleep(3000000); }
-    int r = gai_ex(q->has_name ? (const WCHAR *)q->name.c_str() : nullptr, q->has_service ? (const WCHAR *)q->service.c_str() : nullptr,
-                   q->has_hints ? &q->hints : nullptr, &res);
+    constexpr size_t slow_len = (sizeof slow / sizeof slow[0]) - 1;
+    if (q->name && q->name_len == slow_len && memcmp(q->name, slow, slow_len * sizeof(WCHAR)) == 0) {
+        const char *e = getenv("TITANIA_TEST_HOOKS");
+        if (e && *e == '1') usleep(3000000);
+    }
+    int r = gai_ex(q->name, q->service, q->has_hints ? &q->hints : nullptr, &res);
     pthread_mutex_lock(&q->m);
     if (q->abandoned) { pthread_mutex_unlock(&q->m); tt_FreeAddrInfoExW(res); gai_unref(q); return nullptr; }
     q->looked_up = true; q->err = r; q->res = res;
@@ -1281,21 +1301,40 @@ static WINAPI DWORD gai_thread(void *p)
     }
     pthread_mutex_unlock(&q->m);
     { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
-    *q->result = res;
-    /* Snapshot hEvent before publishing Internal (the caller may free or reuse ov once
-     * Internal leaves WSAEINPROGRESS); ignore hEvent when a completion routine is set. */
+    /* Fault-safe guest writes + completion fence: GetAddrInfoExCancel waits for ov_done before
+     * returning 0 so the caller can safely free/unmap result and ov immediately after cancel. */
+    tt_nosuspend_enter();
+    if (!tt_poke(q->result, res) && res) tt_FreeAddrInfoExW(res);
     tt::Ref ev;
     if (!q->cb) {
-        HANDLE h = (HANDLE)((uintptr_t)q->ov->hEvent & ~(uintptr_t)1);
-        if (h) ev = tt::handle(h, TT_OBJ_EVENT);
+        void *hevp = nullptr;
+        if (tt_peek_ptr(&q->ov->hEvent, &hevp)) {
+            HANDLE h = (HANDLE)((uintptr_t)hevp & ~(uintptr_t)1);
+            if (h) ev = tt::handle(h, TT_OBJ_EVENT);
+        }
     }
-    __atomic_store_n(&q->ov->Internal, (ULONG_PTR)r, __ATOMIC_SEQ_CST);
+    tt_poke<true>(&q->ov->Internal, (ULONG_PTR)r);
     tt_ov_wake_if_needed(q->ov);
     gai_cb cb = q->cb;
     WSAOV *ov = q->ov;
     if (ev) tt_event_set(ev.get());
+    ev = tt::Ref();
+    pthread_mutex_lock(&q->m);
+    q->ov_done = true;
+    pthread_cond_broadcast(&q->c);
+    pthread_mutex_unlock(&q->m);
+    tt_nosuspend_leave();
     gai_unref(q);
     if (cb) { tt::AppCall app; cb((DWORD)r, 0, ov); }
+    return 0;
+}
+static int copy_guest_wstr(const WCHAR *src, size_t len, WCHAR **out)
+{
+    WCHAR *p = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
+    if (!p) return ERROR_NOT_ENOUGH_MEMORY;
+    if (len && !tt_peek_copy(p, src, len * sizeof(WCHAR))) { free(p); return WSAEFAULT; }
+    p[len] = 0;
+    *out = p;
     return 0;
 }
 typedef struct { LONG tv_sec, tv_usec; } WS_GAI_TIMEVAL;
@@ -1306,8 +1345,9 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     (void)nsid;
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
     if (!user_writable(result, sizeof *result)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-    if (name && !tt_safe_cwcsnlen(name, 4096, nullptr)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
-    if (service && !tt_safe_cwcsnlen(service, 4096, nullptr)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
+    size_t nlen = 0, slen = 0;
+    if (name && !tt_safe_cwcsnlen(name, 4096, &nlen)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (service && !tt_safe_cwcsnlen(service, 4096, &slen)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
     ws_addrinfoexw hints_snap = {};
     if (hints) {
         if (!user_readable(hints, sizeof *hints)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
@@ -1325,21 +1365,27 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         set_wsa(10108 /* WSASERVICE_NOT_FOUND */);
         return 10108;
     }
+    WCHAR *name_snap = nullptr, *serv_snap = nullptr;
+    if (name) {
+        if (int ce = copy_guest_wstr(name, nlen, &name_snap)) { *result = nullptr; set_wsa(ce); return ce; }
+    }
+    if (service) {
+        if (int ce = copy_guest_wstr(service, slen, &serv_snap)) { free(name_snap); *result = nullptr; set_wsa(ce); return ce; }
+    }
     if (!ov) {
-        int r = gai_ex(name, service, hints ? &hints_snap : nullptr, result);
+        int r = gai_ex(name_snap, serv_snap, hints ? &hints_snap : nullptr, result);
+        free(name_snap); free(serv_snap);
         set_wsa(r);   /* 0 on success, as Windows */
         return r;
     }
-    if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (!user_writable(ov, sizeof *ov)) { free(name_snap); free(serv_snap); set_wsa(WSAEFAULT); return WSAEFAULT; }
     HANDLE ov_ev = ov->hEvent;
-    if (cb && ov_ev) { set_wsa(WSAEINVAL); return WSAEINVAL; }   /* a completion routine or an event, not both (documented) */
+    if (cb && ov_ev) { free(name_snap); free(serv_snap); set_wsa(WSAEINVAL); return WSAEINVAL; }   /* a completion routine or an event, not both (documented) */
     if (!name && !service) { *result = nullptr; set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }   /* nothing to look up: fails at once, no completion */
     ov->Pointer = result;   /* as Windows leaves it */
     gai_req *q = new (std::nothrow) gai_req();
-    if (!q) { *result = nullptr; set_wsa(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
-    q->has_name = name; q->has_service = service; q->has_hints = hints;
-    if (name) q->name = (const char16_t *)name;
-    if (service) q->service = (const char16_t *)service;
+    if (!q) { free(name_snap); free(serv_snap); *result = nullptr; set_wsa(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+    q->name = name_snap; q->name_len = nlen; q->service = serv_snap; q->has_hints = hints;
     if (hints) q->hints = hints_snap;
     q->result = result; q->ov = ov; q->cb = cb;
     q->timeout_ms = timeout ? (int64_t)to_snap.tv_sec * 1000 + to_snap.tv_usec / 1000 : -1;
@@ -1359,8 +1405,13 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
         __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAENOBUFS, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
-        if (pr) delete q;
-        else { pthread_mutex_lock(&q->m); q->abandoned = true; pthread_mutex_unlock(&q->m); gai_unref(q); }
+        pthread_mutex_lock(&q->m);
+        q->abandoned = true;
+        q->ov_done = true;
+        pthread_cond_broadcast(&q->c);
+        pthread_mutex_unlock(&q->m);
+        if (pr) gai_unref(q);
+        gai_unref(q);
         set_wsa(WSAENOBUFS);
         return WSAENOBUFS;
     }
@@ -1373,10 +1424,26 @@ static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
     if (!h) return 6 /* WSA_INVALID_HANDLE */;
     HANDLE hv = nullptr;
     if (!tt_poke_copy(&hv, h, sizeof hv)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-    tt::ScopedLock l(gai_lock);
-    for (gai_req *q : gai_pending)
-        if (q->id == (uintptr_t)hv) { pthread_mutex_lock(&q->m); q->cancelled = true; pthread_cond_broadcast(&q->c); pthread_mutex_unlock(&q->m); return 0; }
-    return 6 /* WSA_INVALID_HANDLE */;   /* already finished */
+    gai_req *found = nullptr;
+    {
+        tt::ScopedLock l(gai_lock);
+        for (size_t i = 0; i < gai_pending.size(); i++) {
+            if (gai_pending[i]->id == (uintptr_t)hv) {
+                found = gai_pending[i];
+                __atomic_add_fetch(&found->refs, 1, __ATOMIC_ACQ_REL);
+                gai_pending.erase(gai_pending.begin() + (long)i);
+                break;
+            }
+        }
+    }
+    if (!found) return 6 /* WSA_INVALID_HANDLE */;   /* already finished or cancelled */
+    pthread_mutex_lock(&found->m);
+    found->cancelled = true;
+    pthread_cond_broadcast(&found->c);
+    while (!found->ov_done) pthread_cond_wait(&found->c, &found->m);
+    pthread_mutex_unlock(&found->m);
+    gai_unref(found);
+    return 0;
 }
 /* GetAddrInfoExA: synchronous only, as on Windows; ADDRINFOEXA has the same layout with char names */
 static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD ns, WS_GUID *nsid, const ws_addrinfoexw *hints,
@@ -1388,8 +1455,9 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
     if (!user_writable(result, sizeof *result)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     *result = nullptr;
     if (ov || timeout || cb || cancel) { set_wsa(WSAEINVAL); return WSAEINVAL; }
-    if (name && !tt_safe_cstrnlen(name, 4096, nullptr)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-    if (service && !tt_safe_cstrnlen(service, 4096, nullptr)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    size_t nlen = 0, slen = 0;
+    if (name && !tt_safe_cstrnlen(name, 4096, &nlen)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (service && !tt_safe_cstrnlen(service, 4096, &slen)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     ws_addrinfoexw hints_snap = {};
     if (hints) {
         if (!user_readable(hints, sizeof *hints)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
@@ -1399,7 +1467,17 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
         set_wsa(10108 /* WSASERVICE_NOT_FOUND */);
         return 10108;
     }
-    tt::A16 n(name), s(service);
+    tt::guest_array<char, 256> nb(name ? nlen + 1 : 0), sb(service ? slen + 1 : 0);
+    if ((name && !nb.p) || (service && !sb.p)) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (name) {
+        if (nlen && !tt_peek_copy(nb.p, name, nlen)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+        nb.p[nlen] = 0;
+    }
+    if (service) {
+        if (slen && !tt_peek_copy(sb.p, service, slen)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+        sb.p[slen] = 0;
+    }
+    tt::A16 n(name ? nb.p : nullptr), s(service ? sb.p : nullptr);
     ws_addrinfoexw *w = nullptr;
     int r = gai_ex(name ? n.c_str() : nullptr, service ? s.c_str() : nullptr, hints ? &hints_snap : nullptr, &w);
     if (r) { set_wsa(r); return r; }
