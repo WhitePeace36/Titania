@@ -17,6 +17,7 @@
 #include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/guest_probe.h"
+#include "util/read_once.h"
 #include "util/fd_io.h"
 #include "util/guid.h"
 #include "util/filetime.h"
@@ -3703,15 +3704,18 @@ static WINAPI DWORD tt_GetVirtualDiskInformation(HANDLE h, ULONG *info_size, voi
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!info_size || !tt_mem_writable(info_size, sizeof(ULONG)) || !info || *info_size < sizeof(DWORD) ||
-        !tt_mem_writable(info, *info_size))
+    if (!info_size || !tt_mem_writable(info_size, sizeof(ULONG)))
+        return ERROR_INVALID_PARAMETER;
+    ULONG cap = 0;
+    tt_read_once(cap, info_size);
+    if (!info || cap < sizeof(DWORD) || !tt_mem_writable(info, cap))
         return ERROR_INVALID_PARAMETER;
     DWORD ver = 0;
     memcpy(&ver, info, sizeof(ver));
     if (ver == 6 /* GET_VIRTUAL_DISK_INFO_VIRTUAL_STORAGE_TYPE */) {
         ULONG need = sizeof(GET_VIRTUAL_DISK_INFO_HDR_);
         if (size_used && tt_mem_writable(size_used, sizeof(ULONG))) *size_used = need;
-        if (*info_size < need) { *info_size = need; return ERROR_INSUFFICIENT_BUFFER; }
+        if (cap < need) { *info_size = need; return ERROR_INSUFFICIENT_BUFFER; }
         GET_VIRTUAL_DISK_INFO_HDR_ out = {};
         out.Version = 6;
         out.VirtualStorageType = obj->type;
@@ -4649,13 +4653,17 @@ static WINAPI BOOL tt_VDMModuleNext(HANDLE hProcess, HANDLE hThread, void *lpMod
 }
 static WINAPI BOOL tt_VDMProcessException(void *lpDebugEvent)
 {
-    if (!lpDebugEvent || !tt_mem_readable(lpDebugEvent, 16)) {
+    /* DEBUG_EVENT: dwDebugEventCode (0), dwProcessId (4), dwThreadId (8),
+     * 4B pad on x64 before u.Exception.ExceptionRecord.ExceptionCode (x64: 16, i386: 12). */
+    constexpr size_t kExcOff = TT_64 ? 16u : 12u;
+    if (!lpDebugEvent || !tt_mem_readable(lpDebugEvent, kExcOff + sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    const DWORD *ev = (const DWORD *)lpDebugEvent;
-    /* DEBUG_EVENT: dwDebugEventCode (0), dwProcessId (1), dwThreadId (2), ExceptionCode (3) */
-    if (ev[0] == 1u /* EXCEPTION_DEBUG_EVENT */ && ev[3] == 0x40000005u /* STATUS_VDM_EVENT */)
+    DWORD dwCode = 0, dwExc = 0;
+    memcpy(&dwCode, lpDebugEvent, sizeof(dwCode));
+    memcpy(&dwExc, (const BYTE *)lpDebugEvent + kExcOff, sizeof(dwExc));
+    if (dwCode == 1u /* EXCEPTION_DEBUG_EVENT */ && dwExc == 0x40000005u /* STATUS_VDM_EVENT */)
         tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
@@ -4879,11 +4887,12 @@ static WINAPI HRESULT tt_WofIsExternalFile(const WCHAR *filepath, BOOL *is_exter
                                            void *ext_info, ULONG *buf_len)
 {
     (void)ext_info;
-    if (!filepath || !tt_mem_readable(filepath, sizeof(WCHAR)) || !filepath[0]) return E_INVALIDARG;
+    std::u16string wpath;
+    if (!tt_read_guest_wstr(filepath, wpath) || wpath.empty()) return E_INVALIDARG;
     if (is_external && !tt_mem_writable(is_external, sizeof(*is_external))) return E_POINTER;
     if (provider && !tt_mem_writable(provider, sizeof(*provider))) return E_POINTER;
     if (buf_len && !tt_mem_writable(buf_len, sizeof(*buf_len))) return E_POINTER;
-    tt::U8 u(filepath);
+    tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     char *up = tt_win_to_unix(u.c_str());
     if (!up) return (HRESULT)0x80070002u;
     struct stat st;

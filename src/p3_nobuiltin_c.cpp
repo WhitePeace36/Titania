@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/com_box.h"
 #include "util/crc32.h"
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
@@ -15,6 +16,8 @@
 #include "util/file_save.h"
 #include "util/str_conv.h"
 #include "util/reg_list.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
@@ -195,7 +198,7 @@ struct JsPropSlot {
 struct JsPropIdObj {
     uint32_t magic = kJsPropIdMagic;
     JsRuntimeObj *rt = nullptr;
-    uint32_t ext_ref = 0;
+    std::atomic<uint32_t> ext_ref{0};
     JsPropertyIdType id_type = JsPropertyIdTypeString;
     std::u16string name;
     WCHAR *guest_name = nullptr;
@@ -212,7 +215,7 @@ struct JsValueObj {
     JsRuntimeObj *rt = nullptr;
     JsContextObj *ctx = nullptr;
     JsValueType type = JsUndefined;
-    uint32_t ext_ref = 0;
+    std::atomic<uint32_t> ext_ref{0};
 
     bool bool_val = false;
     double num_val = 0.0;
@@ -274,7 +277,7 @@ struct JsValueObj {
 struct JsContextObj {
     uint32_t magic = kJsContextMagic;
     JsRuntimeObj *rt = nullptr;
-    uint32_t ext_ref = 0;
+    std::atomic<uint32_t> ext_ref{0};
     void *context_data = nullptr;
 
     JsValueObj *val_undef = nullptr;
@@ -435,7 +438,8 @@ static bool js_account_alloc(JsRuntimeObj *rt, size_t bytes)
     bool over_limit = false;
     {
         tt::ScopedLock lk(rt->mu);
-        if (rt->mem_limit != (size_t)-1 && rt->mem_usage + bytes > rt->mem_limit)
+        if (rt->mem_limit != (size_t)-1 &&
+            (bytes > rt->mem_limit || rt->mem_usage > rt->mem_limit - bytes))
             over_limit = true;
         cb = rt->mem_cb;
         cb_state = rt->mem_cb_state;
@@ -449,8 +453,23 @@ static bool js_account_alloc(JsRuntimeObj *rt, size_t bytes)
         { tt::AppCall ac; allow = cb(cb_state, JsMemoryAllocate, bytes); }
         if (!allow) return false;
     }
-    tt::ScopedLock lk(rt->mu);
-    rt->mem_usage += bytes;
+    {
+        tt::ScopedLock lk(rt->mu);
+        if (rt->mem_limit != (size_t)-1 &&
+            (bytes > rt->mem_limit || rt->mem_usage > rt->mem_limit - bytes)) {
+            over_limit = true;
+            cb = rt->mem_cb;
+            cb_state = rt->mem_cb_state;
+        } else if (bytes > (size_t)-1 - rt->mem_usage) {
+            return false;
+        } else {
+            rt->mem_usage += bytes;
+        }
+    }
+    if (over_limit) {
+        if (cb) { tt::AppCall ac; cb(cb_state, JsMemoryFailure, bytes); }
+        return false;
+    }
     return true;
 }
 
@@ -473,7 +492,7 @@ static JsValueObj *js_alloc_value(JsContextObj *ctx, JsValueType type)
     if (!ctx || !ctx->rt) return nullptr;
     if (!js_account_alloc(ctx->rt, sizeof(JsValueObj))) return nullptr;
     auto *v = new (std::nothrow) JsValueObj();
-    if (!v) return nullptr;
+    if (!v) { js_account_free(ctx->rt, sizeof(JsValueObj)); return nullptr; }
     v->rt = ctx->rt;
     v->ctx = ctx;
     v->type = type;
@@ -835,10 +854,12 @@ static JsValueObj *js_make_error_obj(JsContextObj *ctx, const std::u16string &er
 
 /* Forward declaration for recursive script execution + function invocation */
 static JsErrorCode js_invoke_fn(JsContextObj *ctx, JsValueObj *fn, bool is_construct,
-                                JsValueObj **argv, uint16_t argc, JsValueObj **out_res);
+                                JsValueObj **argv, uint16_t argc, JsValueObj **out_res,
+                                int call_depth = 0);
 
 /* ---- Compact Recursive-Descent JS Evaluator ---- */
 struct JsEval {
+    static constexpr int kMaxDepth = 128;
     JsContextObj *ctx = nullptr;
     std::u16string src;
     size_t pos = 0;
@@ -847,6 +868,14 @@ struct JsEval {
     JsValueObj *ret_val = nullptr;
     std::vector<std::unordered_map<std::u16string, JsValueObj *>> scopes;
     int depth = 0;
+
+    JsValueObj *chk(JsValueObj *v) {
+        if (!v) {
+            if (err == JsNoError) err = JsErrorOutOfMemory;
+            return ctx->val_undef;
+        }
+        return v;
+    }
 
     void skip_ws() {
         while (pos < src.size()) {
@@ -930,13 +959,15 @@ struct JsEval {
     JsValueObj *lookup_var(const std::u16string &name) {
         for (int i = (int)scopes.size() - 1; i >= 0; i--) {
             auto it = scopes[i].find(name);
-            if (it != scopes[i].end()) return it->second;
+            if (it != scopes[i].end()) return it->second ? it->second : ctx->val_undef;
         }
         JsPropIdObj *pid = js_intern_prop_name(ctx->rt, name);
-        return js_obj_get_prop(ctx, ctx->global_obj, pid);
+        if (!pid) { err = JsErrorOutOfMemory; return ctx->val_undef; }
+        return chk(js_obj_get_prop(ctx, ctx->global_obj, pid));
     }
 
     void assign_var(const std::u16string &name, JsValueObj *val, bool declare_local) {
+        if (!val) val = ctx->val_undef;
         if (declare_local && !scopes.empty()) {
             scopes.back()[name] = val;
             return;
@@ -946,6 +977,7 @@ struct JsEval {
             if (it != scopes[i].end()) { it->second = val; return; }
         }
         JsPropIdObj *pid = js_intern_prop_name(ctx->rt, name);
+        if (!pid) { err = JsErrorOutOfMemory; return; }
         js_obj_set_prop(ctx->global_obj, pid, val);
     }
 
@@ -1134,6 +1166,8 @@ struct JsEval {
     JsValueObj *eval_expr() { return eval_assign(); }
 
     JsValueObj *eval_assign() {
+        if (++depth > kMaxDepth) { err = JsErrorScriptException; return ctx->val_undef; }
+        struct Guard { int &d; ~Guard() { d--; } } g{depth};
         size_t save = pos;
         std::u16string nm;
         if (read_ident(&nm)) {
@@ -1148,13 +1182,16 @@ struct JsEval {
                 char16_t op = src[pos];
                 pos += 2;
                 JsValueObj *cur = lookup_var(nm);
+                if (err != JsNoError) return ctx->val_undef;
                 JsValueObj *rhs = eval_assign();
                 if (err != JsNoError) return ctx->val_undef;
-                JsValueObj *res = (op == u'+' && (cur->type == JsString || rhs->type == JsString))
+                if (!cur) cur = ctx->val_undef;
+                if (!rhs) rhs = ctx->val_undef;
+                JsValueObj *res = chk((op == u'+' && (cur->type == JsString || rhs->type == JsString))
                     ? js_make_string(ctx, js_to_string_internal(cur) + js_to_string_internal(rhs))
                     : js_make_number(ctx, op == u'+' ? (js_to_number_internal(cur) + js_to_number_internal(rhs))
-                                                     : (js_to_number_internal(cur) - js_to_number_internal(rhs)));
-                assign_var(nm, res, false);
+                                                     : (js_to_number_internal(cur) - js_to_number_internal(rhs))));
+                if (err == JsNoError) assign_var(nm, res, false);
                 return res;
             }
         }
@@ -1223,14 +1260,18 @@ struct JsEval {
             if (pos < src.size() && src[pos] == u'+' && (pos + 1 >= src.size() || (src[pos + 1] != u'+' && src[pos + 1] != u'='))) {
                 pos++;
                 JsValueObj *r = eval_mul();
+                if (err != JsNoError) return ctx->val_undef;
+                if (!l) l = ctx->val_undef;
+                if (!r) r = ctx->val_undef;
                 if (l->type == JsString || r->type == JsString)
-                    l = js_make_string(ctx, js_to_string_internal(l) + js_to_string_internal(r));
+                    l = chk(js_make_string(ctx, js_to_string_internal(l) + js_to_string_internal(r)));
                 else
-                    l = js_make_number(ctx, js_to_number_internal(l) + js_to_number_internal(r));
+                    l = chk(js_make_number(ctx, js_to_number_internal(l) + js_to_number_internal(r)));
             } else if (pos < src.size() && src[pos] == u'-' && (pos + 1 >= src.size() || (src[pos + 1] != u'-' && src[pos + 1] != u'='))) {
                 pos++;
                 JsValueObj *r = eval_mul();
-                l = js_make_number(ctx, js_to_number_internal(l) - js_to_number_internal(r));
+                if (err != JsNoError) return ctx->val_undef;
+                l = chk(js_make_number(ctx, js_to_number_internal(l) - js_to_number_internal(r)));
             } else break;
         }
         return l;
@@ -1239,17 +1280,20 @@ struct JsEval {
     JsValueObj *eval_mul() {
         JsValueObj *l = eval_unary();
         while (err == JsNoError) {
-            if (match(u"*")) { JsValueObj *r = eval_unary(); l = js_make_number(ctx, js_to_number_internal(l) * js_to_number_internal(r)); }
-            else if (match(u"/")) { JsValueObj *r = eval_unary(); l = js_make_number(ctx, js_to_number_internal(l) / js_to_number_internal(r)); }
-            else if (match(u"%")) { JsValueObj *r = eval_unary(); l = js_make_number(ctx, fmod(js_to_number_internal(l), js_to_number_internal(r))); }
+            if (match(u"*")) { JsValueObj *r = eval_unary(); if (err != JsNoError) return ctx->val_undef; l = chk(js_make_number(ctx, js_to_number_internal(l) * js_to_number_internal(r))); }
+            else if (match(u"/")) { JsValueObj *r = eval_unary(); if (err != JsNoError) return ctx->val_undef; l = chk(js_make_number(ctx, js_to_number_internal(l) / js_to_number_internal(r))); }
+            else if (match(u"%")) { JsValueObj *r = eval_unary(); if (err != JsNoError) return ctx->val_undef; l = chk(js_make_number(ctx, fmod(js_to_number_internal(l), js_to_number_internal(r)))); }
             else break;
         }
         return l;
     }
 
     JsValueObj *eval_unary() {
+        if (++depth > kMaxDepth) { err = JsErrorScriptException; return ctx->val_undef; }
+        struct Guard { int &d; ~Guard() { d--; } } g{depth};
         if (match_kw(u"typeof")) {
             JsValueObj *v = eval_unary();
+            if (err != JsNoError) return ctx->val_undef;
             const char16_t *ts = u"object";
             if (!v || v->type == JsUndefined) ts = u"undefined";
             else if (v->type == JsBoolean) ts = u"boolean";
@@ -1257,11 +1301,11 @@ struct JsEval {
             else if (v->type == JsString) ts = u"string";
             else if (v->type == JsFunction) ts = u"function";
             else if (v->type == JsSymbol) ts = u"symbol";
-            return js_make_string(ctx, ts);
+            return chk(js_make_string(ctx, ts));
         }
-        if (match(u"!")) return js_to_bool_internal(eval_unary()) ? ctx->val_false : ctx->val_true;
-        if (match(u"-")) return js_make_number(ctx, -js_to_number_internal(eval_unary()));
-        if (match(u"+")) return js_make_number(ctx, js_to_number_internal(eval_unary()));
+        if (match(u"!")) { JsValueObj *v = eval_unary(); if (err != JsNoError) return ctx->val_undef; return js_to_bool_internal(v) ? ctx->val_false : ctx->val_true; }
+        if (match(u"-")) { JsValueObj *v = eval_unary(); if (err != JsNoError) return ctx->val_undef; return chk(js_make_number(ctx, -js_to_number_internal(v))); }
+        if (match(u"+")) { JsValueObj *v = eval_unary(); if (err != JsNoError) return ctx->val_undef; return chk(js_make_number(ctx, js_to_number_internal(v))); }
         if (match_kw(u"new")) {
             std::u16string nm;
             if (read_ident(&nm) && (nm == u"Error" || nm == u"TypeError" || nm == u"RangeError" ||
@@ -1272,21 +1316,24 @@ struct JsEval {
                     if (pos < src.size() && src[pos] != u')') msg = eval_expr();
                     match(u")");
                 }
-                return js_make_error_obj(ctx, nm, msg);
+                if (err != JsNoError) return ctx->val_undef;
+                return chk(js_make_error_obj(ctx, nm, msg));
             }
             JsValueObj *ctor = lookup_var(nm);
+            if (err != JsNoError) return ctx->val_undef;
             std::vector<JsValueObj *> args;
             args.push_back(ctx->val_undef);
             if (match(u"(")) {
                 skip_ws();
                 if (pos < src.size() && src[pos] != u')') {
-                    do { args.push_back(eval_expr()); } while (match(u","));
+                    do { args.push_back(eval_expr()); } while (err == JsNoError && match(u","));
                 }
                 match(u")");
             }
+            if (err != JsNoError) return ctx->val_undef;
             JsValueObj *res = ctx->val_undef;
             if (ctor && ctor->type == JsFunction)
-                err = js_invoke_fn(ctx, ctor, true, args.data(), (uint16_t)args.size(), &res);
+                err = js_invoke_fn(ctx, ctor, true, args.data(), (uint16_t)args.size(), &res, depth + 1);
             return res;
         }
         return eval_postfix();
@@ -1302,29 +1349,32 @@ struct JsEval {
                 std::u16string prop;
                 if (!read_ident(&prop)) { err = JsErrorScriptCompile; return ctx->val_undef; }
                 JsPropIdObj *pid = js_intern_prop_name(ctx->rt, prop);
+                if (!pid) { err = JsErrorOutOfMemory; return ctx->val_undef; }
                 skip_ws();
                 if (pos < src.size() && src[pos] == u'=' && (pos + 1 >= src.size() || src[pos + 1] != u'=')) {
                     pos++;
                     JsValueObj *rhs = eval_assign();
-                    if (err == JsNoError && is_object_type(v->type)) js_obj_set_prop(v, pid, rhs);
+                    if (err == JsNoError && v && is_object_type(v->type)) js_obj_set_prop(v, pid, rhs);
                     return rhs;
                 }
                 this_obj = v;
-                v = js_obj_get_prop(ctx, v, pid);
+                v = chk(js_obj_get_prop(ctx, v, pid));
             } else if (pos < src.size() && src[pos] == u'[') {
                 pos++;
                 JsValueObj *idx = eval_expr();
                 if (!match(u"]")) { err = JsErrorScriptCompile; return ctx->val_undef; }
+                if (err != JsNoError) return ctx->val_undef;
                 JsPropIdObj *pid = js_intern_prop_name(ctx->rt, js_to_string_internal(idx));
+                if (!pid) { err = JsErrorOutOfMemory; return ctx->val_undef; }
                 skip_ws();
                 if (pos < src.size() && src[pos] == u'=' && (pos + 1 >= src.size() || src[pos + 1] != u'=')) {
                     pos++;
                     JsValueObj *rhs = eval_assign();
-                    if (err == JsNoError && is_object_type(v->type)) js_obj_set_prop(v, pid, rhs);
+                    if (err == JsNoError && v && is_object_type(v->type)) js_obj_set_prop(v, pid, rhs);
                     return rhs;
                 }
                 this_obj = v;
-                v = js_obj_get_prop(ctx, v, pid);
+                v = chk(js_obj_get_prop(ctx, v, pid));
             } else if (pos < src.size() && src[pos] == u'(') {
                 pos++;
                 std::vector<JsValueObj *> args;
@@ -1337,12 +1387,13 @@ struct JsEval {
                 if (err != JsNoError) return ctx->val_undef;
                 if (!v || v->type != JsFunction) {
                     ctx->has_exception = true;
-                    ctx->exception = js_make_error_obj(ctx, u"TypeError", js_make_string(ctx, u"Function expected"));
+                    JsValueObj *eobj = js_make_error_obj(ctx, u"TypeError", js_make_string(ctx, u"Function expected"));
+                    ctx->exception = eobj ? eobj : ctx->val_undef;
                     err = JsErrorScriptException;
                     return ctx->val_undef;
                 }
                 JsValueObj *res = ctx->val_undef;
-                err = js_invoke_fn(ctx, v, false, args.data(), (uint16_t)args.size(), &res);
+                err = js_invoke_fn(ctx, v, false, args.data(), (uint16_t)args.size(), &res, depth + 1);
                 v = res;
                 this_obj = ctx->global_obj;
             } else {
@@ -1353,17 +1404,19 @@ struct JsEval {
     }
 
     JsValueObj *eval_primary() {
+        if (++depth > kMaxDepth) { err = JsErrorScriptException; return ctx->val_undef; }
+        struct Guard { int &d; ~Guard() { d--; } } g{depth};
         skip_ws();
         if (pos >= src.size()) { err = JsErrorScriptCompile; return ctx->val_undef; }
         if (match(u"(")) {
             JsValueObj *v = eval_expr();
-            if (!match(u")")) err = JsErrorScriptCompile;
+            if (err == JsNoError && !match(u")")) err = JsErrorScriptCompile;
             return v;
         }
         if (src[pos] == u'"' || src[pos] == u'\'') {
             std::u16string s;
             if (!read_string(&s)) return ctx->val_undef;
-            return js_make_string(ctx, s);
+            return chk(js_make_string(ctx, s));
         }
         if (src[pos] == u'[') {
             pos++;
@@ -1375,7 +1428,7 @@ struct JsEval {
                     arr->array_elems.push_back(eval_expr());
                 } while (err == JsNoError && match(u","));
             }
-            if (!match(u"]")) err = JsErrorScriptCompile;
+            if (err == JsNoError && !match(u"]")) err = JsErrorScriptCompile;
             return arr;
         }
         if (src[pos] == u'{') {
@@ -1394,11 +1447,13 @@ struct JsEval {
                 if (!match(u":")) { err = JsErrorScriptCompile; break; }
                 JsValueObj *val = eval_expr();
                 if (err != JsNoError) break;
-                js_obj_set_prop(obj, js_intern_prop_name(ctx->rt, key), val);
+                JsPropIdObj *pid = js_intern_prop_name(ctx->rt, key);
+                if (!pid) { err = JsErrorOutOfMemory; break; }
+                js_obj_set_prop(obj, pid, val);
                 if (!match(u",")) break;
                 skip_ws();
             }
-            if (!match(u"}")) err = JsErrorScriptCompile;
+            if (err == JsNoError && !match(u"}")) err = JsErrorScriptCompile;
             return obj;
         }
         if ((src[pos] >= u'0' && src[pos] <= u'9') || (src[pos] == u'.' && pos + 1 < src.size() && src[pos + 1] >= u'0' && src[pos + 1] <= u'9')) {
@@ -1407,7 +1462,7 @@ struct JsEval {
                 pos += 2;
                 while (pos < src.size() && isxdigit((unsigned char)src[pos])) pos++;
                 std::string hex = tt_u16_to_utf8(src.substr(start, pos - start));
-                return js_make_number(ctx, (double)strtoull(hex.c_str(), nullptr, 16));
+                return chk(js_make_number(ctx, (double)strtoull(hex.c_str(), nullptr, 16)));
             }
             while (pos < src.size() && ((src[pos] >= u'0' && src[pos] <= u'9') || src[pos] == u'.')) pos++;
             if (pos < src.size() && (src[pos] == u'e' || src[pos] == u'E')) {
@@ -1416,17 +1471,17 @@ struct JsEval {
                 while (pos < src.size() && src[pos] >= u'0' && src[pos] <= u'9') pos++;
             }
             std::string num = tt_u16_to_utf8(src.substr(start, pos - start));
-            return js_make_number(ctx, strtod(num.c_str(), nullptr));
+            return chk(js_make_number(ctx, strtod(num.c_str(), nullptr)));
         }
         if (match_kw(u"true"))      return ctx->val_true;
         if (match_kw(u"false"))     return ctx->val_false;
         if (match_kw(u"null"))      return ctx->val_null;
         if (match_kw(u"undefined")) return ctx->val_undef;
-        if (match_kw(u"function"))  return parse_fn_literal(false);
+        if (match_kw(u"function"))  { JsValueObj *fn = parse_fn_literal(false); return fn ? fn : ctx->val_undef; }
         std::u16string id;
         if (read_ident(&id)) {
-            if (id == u"NaN") return js_make_number(ctx, std::numeric_limits<double>::quiet_NaN());
-            if (id == u"Infinity") return js_make_number(ctx, std::numeric_limits<double>::infinity());
+            if (id == u"NaN") return chk(js_make_number(ctx, std::numeric_limits<double>::quiet_NaN()));
+            if (id == u"Infinity") return chk(js_make_number(ctx, std::numeric_limits<double>::infinity()));
             return lookup_var(id);
         }
         err = JsErrorScriptCompile;
@@ -1435,11 +1490,13 @@ struct JsEval {
 };
 
 static JsErrorCode js_invoke_fn(JsContextObj *ctx, JsValueObj *fn, bool is_construct,
-                                JsValueObj **argv, uint16_t argc, JsValueObj **out_res)
+                                JsValueObj **argv, uint16_t argc, JsValueObj **out_res,
+                                int call_depth)
 {
     if (!ctx || !fn || fn->type != JsFunction) return JsErrorInvalidArgument;
     if (ctx->rt->exec_disabled) return JsErrorInDisabledState;
     if (ctx->has_exception) return JsErrorInExceptionState;
+    if (call_depth > JsEval::kMaxDepth) return JsErrorScriptException;
 
     if (fn->native_fn) {
         std::vector<JsValueRef> gargs(argc);
@@ -1458,6 +1515,7 @@ static JsErrorCode js_invoke_fn(JsContextObj *ctx, JsValueObj *fn, bool is_const
     if (fn->is_script_fn) {
         JsEval ev;
         ev.ctx = ctx;
+        ev.depth = call_depth + 1;
         ev.src = fn->script_body;
         ev.scopes.emplace_back();
         if (argc > 0 && argv[0]) ev.scopes.back()[u"this"] = argv[0];
@@ -1550,7 +1608,7 @@ static WINAPI JsErrorCode tt_JsCollectGarbage(JsRuntimeHandle runtime)
         bc = rt->before_collect_cb;
         bc_state = rt->before_collect_state;
         for (JsValueObj *v : rt->values) {
-            if (v->before_collect_cb && v->ext_ref == 0)
+            if (v->before_collect_cb && v->ext_ref.load(std::memory_order_relaxed) == 0)
                 obj_cbs.push_back({v->before_collect_cb, {(JsRef)v, v->before_collect_state}});
         }
     }
@@ -1562,69 +1620,116 @@ static WINAPI JsErrorCode tt_JsCollectGarbage(JsRuntimeHandle runtime)
     return JsNoError;
 }
 
-static WINAPI JsErrorCode tt_JsDisposeRuntime(JsRuntimeHandle runtime)
-{
+struct JsDisposeState {
     JsRuntimeObj *rt = nullptr;
-    if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
-    if (rt->active_ctx_count.load() > 0) return JsErrorRuntimeInUse;
-
-    /* Run before-collect and finalizers outside any lock, wrapped in AppCall. */
     std::vector<std::pair<JsObjectBeforeCollectCallback, std::pair<JsRef, void *>>> obj_bc;
     std::vector<std::pair<JsFinalizeCallback, void *>> fins;
     std::vector<IUnknown *> releases;
+    size_t rel_idx = 0;
     std::vector<JsValueObj *> vals;
     std::vector<JsContextObj *> ctxs;
     std::vector<JsPropIdObj *> pids;
+};
+
+static void js_dispose_cleanup(void *p)
+{
+    auto *ds = static_cast<JsDisposeState *>(p);
+    if (!ds) return;
+    for (JsValueObj *v : ds->vals) delete v;
+    ds->vals.clear();
+    for (JsContextObj *c : ds->ctxs) delete c;
+    ds->ctxs.clear();
+    for (JsPropIdObj *pid : ds->pids) delete pid;
+    ds->pids.clear();
+    delete ds->rt;
+    ds->rt = nullptr;
+    while (!tt_unwind_ending && ds->rel_idx < ds->releases.size()) {
+        IUnknown *u = ds->releases[ds->rel_idx++];
+        if (u) tt::com_release_safe(u);
+    }
+    delete ds;
+}
+
+static WINAPI JsErrorCode tt_JsDisposeRuntime(JsRuntimeHandle runtime)
+{
+    if (!runtime) return JsErrorInvalidArgument;
+    auto *ds = new (std::nothrow) JsDisposeState();
+    if (!ds) return JsErrorOutOfMemory;
+    auto *rt = (JsRuntimeObj *)runtime;
     {
         JsState &st = js_state();
         tt::ScopedLock lk(st.mu);
-        if (st.runtimes.find(rt) == st.runtimes.end()) return JsErrorInvalidArgument;
+        if (st.runtimes.find(rt) == st.runtimes.end() || rt->magic != kJsRuntimeMagic) {
+            delete ds;
+            return JsErrorInvalidArgument;
+        }
+        if (rt->active_ctx_count.load() > 0) {
+            delete ds;
+            return JsErrorRuntimeInUse;
+        }
         st.runtimes.erase(rt);
         tt::ScopedLock rlk(rt->mu);
-        vals.swap(rt->values);
-        ctxs.swap(rt->contexts);
-        pids.swap(rt->prop_ids);
+        ds->rt = rt;
+        ds->vals.swap(rt->values);
+        ds->ctxs.swap(rt->contexts);
+        ds->pids.swap(rt->prop_ids);
         rt->str_prop_map.clear();
         rt->sym_prop_map.clear();
-        for (JsValueObj *v : vals) st.values.erase(v);
-        for (JsContextObj *c : ctxs) st.contexts.erase(c);
-        for (JsPropIdObj *p : pids) st.prop_ids.erase(p);
+        for (JsValueObj *v : ds->vals) st.values.erase(v);
+        for (JsContextObj *c : ds->ctxs) st.contexts.erase(c);
+        for (JsPropIdObj *p : ds->pids) st.prop_ids.erase(p);
     }
-    for (JsValueObj *v : vals) {
-        if (v->before_collect_cb) obj_bc.push_back({v->before_collect_cb, {(JsRef)v, v->before_collect_state}});
-        if (v->finalize_cb) fins.push_back({v->finalize_cb, v->finalize_state ? v->finalize_state : v->ext_data});
-        if (v->inspectable) releases.push_back(v->inspectable);
+    for (JsValueObj *v : ds->vals) {
+        if (v->before_collect_cb) ds->obj_bc.push_back({v->before_collect_cb, {(JsRef)v, v->before_collect_state}});
+        if (v->finalize_cb) ds->fins.push_back({v->finalize_cb, v->finalize_state ? v->finalize_state : v->ext_data});
+        if (v->inspectable) ds->releases.push_back(v->inspectable);
     }
-    for (JsContextObj *c : ctxs) {
-        if (c->profiler_cb) releases.push_back(c->profiler_cb);
+    for (JsContextObj *c : ds->ctxs) {
+        if (c->profiler_cb) ds->releases.push_back(c->profiler_cb);
     }
-    for (auto &b : obj_bc) { tt::AppCall ac; b.first(b.second.first, b.second.second); }
-    for (auto &f : fins) { tt::AppCall ac; f.first(f.second); }
-    for (IUnknown *u : releases) { tt::AppCall ac; u->Release(); }
-    for (JsValueObj *v : vals) delete v;
-    for (JsContextObj *c : ctxs) delete c;
-    for (JsPropIdObj *p : pids) delete p;
-    delete rt;
+    tt::UnwindUndo undo(ds, js_dispose_cleanup, true);
+    for (auto &b : ds->obj_bc) { tt::AppCall ac; b.first(b.second.first, b.second.second); }
+    for (auto &f : ds->fins) { tt::AppCall ac; f.first(f.second); }
+    while (ds->rel_idx < ds->releases.size()) {
+        IUnknown *u = ds->releases[ds->rel_idx++];
+        if (u) tt::com_release_safe(u);
+    }
+    undo.end();
+    js_dispose_cleanup(ds);
     return JsNoError;
+}
+
+static void js_rt_unpin(void *p)
+{
+    if (p) static_cast<JsRuntimeObj *>(p)->active_ctx_count.fetch_sub(1);
 }
 
 static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextRef *newContext)
 {
     if (!newContext || !tt_mem_writable(newContext, sizeof(*newContext))) return JsErrorNullArgument;
     *newContext = nullptr;
+    if (!runtime) return JsErrorInvalidArgument;
     JsRuntimeObj *rt = nullptr;
-    if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
-    auto *ctx = new (std::nothrow) JsContextObj();
-    if (!ctx) return JsErrorOutOfMemory;
-    ctx->rt = rt;
-    {
-        tt::ScopedLock lk(rt->mu);
-        rt->contexts.push_back(ctx);
-    }
     {
         JsState &st = js_state();
         tt::ScopedLock lk(st.mu);
-        st.contexts.insert(ctx);
+        auto *cand = (JsRuntimeObj *)runtime;
+        if (st.runtimes.find(cand) == st.runtimes.end() || cand->magic != kJsRuntimeMagic)
+            return JsErrorInvalidArgument;
+        cand->active_ctx_count.fetch_add(1);
+        rt = cand;
+    }
+    tt::UnwindUndo pin_undo(rt, js_rt_unpin, true);
+    auto *ctx = new (std::nothrow) JsContextObj();
+    if (!ctx) {
+        pin_undo.end();
+        rt->active_ctx_count.fetch_sub(1);
+        return JsErrorOutOfMemory;
+    }
+    ctx->rt = rt;
+    {
+        tt::ScopedLock rlk(rt->mu);
+        rt->contexts.push_back(ctx);
     }
     ctx->val_undef = js_alloc_value(ctx, JsUndefined);
     ctx->val_null  = js_alloc_value(ctx, JsNull);
@@ -1637,6 +1742,8 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
     ctx->global_obj = js_alloc_value(ctx, JsObject);
     if (!ctx->val_undef || !ctx->val_null || !ctx->val_true || !ctx->val_false ||
         !ctx->obj_proto || !ctx->arr_proto || !ctx->fn_proto || !ctx->err_proto || !ctx->global_obj) {
+        pin_undo.end();
+        rt->active_ctx_count.fetch_sub(1);
         return JsErrorOutOfMemory;
     }
     ctx->val_true->bool_val = true;
@@ -1646,7 +1753,14 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
     ctx->fn_proto->prototype  = ctx->obj_proto;
     ctx->err_proto->prototype = ctx->obj_proto;
     ctx->global_obj->prototype = ctx->obj_proto;
+    {
+        JsState &st = js_state();
+        tt::ScopedLock lk(st.mu);
+        st.contexts.insert(ctx);
+    }
     *newContext = (JsContextRef)ctx;
+    pin_undo.end();
+    rt->active_ctx_count.fetch_sub(1);
     return JsNoError;
 }
 
@@ -1665,13 +1779,24 @@ static WINAPI JsErrorCode tt_JsGetCurrentContext(JsContextRef *currentContext)
 
 static WINAPI JsErrorCode tt_JsSetCurrentContext(JsContextRef context)
 {
+    JsState &st = js_state();
+    tt::ScopedLock lk(st.mu);
     JsContextObj *next = nullptr;
-    if (context != nullptr && !is_valid_context(context, &next)) return JsErrorInvalidArgument;
-    JsContextObj *prev = nullptr;
-    if (t_js_cur_ctx && is_valid_context(t_js_cur_ctx, &prev)) {
-        if (prev == next) return JsNoError;
-        prev->rt->active_ctx_count.fetch_sub(1);
+    if (context != nullptr) {
+        auto *c = (JsContextObj *)context;
+        if (st.contexts.find(c) == st.contexts.end() || c->magic != kJsContextMagic)
+            return JsErrorInvalidArgument;
+        next = c;
     }
+    JsContextObj *prev = nullptr;
+    if (t_js_cur_ctx) {
+        if (st.contexts.find(t_js_cur_ctx) != st.contexts.end() && t_js_cur_ctx->magic == kJsContextMagic)
+            prev = t_js_cur_ctx;
+        else
+            t_js_cur_ctx = nullptr;
+    }
+    if (prev == next) return JsNoError;
+    if (prev) prev->rt->active_ctx_count.fetch_sub(1);
     t_js_cur_ctx = next;
     if (next) next->rt->active_ctx_count.fetch_add(1);
     return JsNoError;
@@ -1833,18 +1958,35 @@ static WINAPI JsErrorCode tt_JsIdle(uint32_t *nextIdleTick)
 
 /* ---- Ref Counting ---- */
 
+static uint32_t atomic_dec_clamp(std::atomic<uint32_t> &a)
+{
+    uint32_t cur = a.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        if (a.compare_exchange_weak(cur, cur - 1u, std::memory_order_relaxed))
+            return cur - 1u;
+    }
+    return 0u;
+}
+
 static WINAPI JsErrorCode tt_JsAddRef(JsRef ref, uint32_t *count)
 {
     if (!ref) return JsErrorNullArgument;
     if (count && !tt_mem_writable(count, sizeof(*count))) return JsErrorInvalidArgument;
     uint32_t c = 0;
-    JsValueObj *v = nullptr;
-    JsContextObj *ctx = nullptr;
-    JsPropIdObj *pid = nullptr;
-    if (is_valid_value(ref, &v)) c = ++v->ext_ref;
-    else if (is_valid_context(ref, &ctx)) c = ++ctx->ext_ref;
-    else if (is_valid_prop_id(ref, &pid)) c = ++pid->ext_ref;
-    else return JsErrorInvalidArgument;
+    {
+        JsState &st = js_state();
+        tt::ScopedLock lk(st.mu);
+        auto *v = (JsValueObj *)ref;
+        auto *ctx = (JsContextObj *)ref;
+        auto *pid = (JsPropIdObj *)ref;
+        if (st.values.find(v) != st.values.end() && v->magic == kJsValueMagic)
+            c = v->ext_ref.fetch_add(1, std::memory_order_relaxed) + 1u;
+        else if (st.contexts.find(ctx) != st.contexts.end() && ctx->magic == kJsContextMagic)
+            c = ctx->ext_ref.fetch_add(1, std::memory_order_relaxed) + 1u;
+        else if (st.prop_ids.find(pid) != st.prop_ids.end() && pid->magic == kJsPropIdMagic)
+            c = pid->ext_ref.fetch_add(1, std::memory_order_relaxed) + 1u;
+        else return JsErrorInvalidArgument;
+    }
     if (count) *count = c;
     return JsNoError;
 }
@@ -1854,13 +1996,20 @@ static WINAPI JsErrorCode tt_JsRelease(JsRef ref, uint32_t *count)
     if (!ref) return JsErrorNullArgument;
     if (count && !tt_mem_writable(count, sizeof(*count))) return JsErrorInvalidArgument;
     uint32_t c = 0;
-    JsValueObj *v = nullptr;
-    JsContextObj *ctx = nullptr;
-    JsPropIdObj *pid = nullptr;
-    if (is_valid_value(ref, &v)) { if (v->ext_ref > 0) --v->ext_ref; c = v->ext_ref; }
-    else if (is_valid_context(ref, &ctx)) { if (ctx->ext_ref > 0) --ctx->ext_ref; c = ctx->ext_ref; }
-    else if (is_valid_prop_id(ref, &pid)) { if (pid->ext_ref > 0) --pid->ext_ref; c = pid->ext_ref; }
-    else return JsErrorInvalidArgument;
+    {
+        JsState &st = js_state();
+        tt::ScopedLock lk(st.mu);
+        auto *v = (JsValueObj *)ref;
+        auto *ctx = (JsContextObj *)ref;
+        auto *pid = (JsPropIdObj *)ref;
+        if (st.values.find(v) != st.values.end() && v->magic == kJsValueMagic)
+            c = atomic_dec_clamp(v->ext_ref);
+        else if (st.contexts.find(ctx) != st.contexts.end() && ctx->magic == kJsContextMagic)
+            c = atomic_dec_clamp(ctx->ext_ref);
+        else if (st.prop_ids.find(pid) != st.prop_ids.end() && pid->magic == kJsPropIdMagic)
+            c = atomic_dec_clamp(pid->ext_ref);
+        else return JsErrorInvalidArgument;
+    }
     if (count) *count = c;
     return JsNoError;
 }
@@ -3283,11 +3432,16 @@ static WINAPI JsErrorCode tt_JsStartProfiling(IUnknown *callback, uint32_t event
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     if (ctx->profiling) return JsErrorAlreadyProfilingContext;
-    { tt::AppCall ac; callback->AddRef(); }
-    ctx->profiler_cb = callback;
-    ctx->profiler_mask = eventMask;
-    ctx->profiler_ctx = context;
-    ctx->profiling = true;
+    if (!tt::com_addref_safe(callback)) return JsErrorInvalidArgument;
+    JsContextObj *valid = nullptr;
+    if (!is_valid_context(ctx, &valid) || valid->profiling) {
+        tt::com_release_safe(callback);
+        return valid ? JsErrorAlreadyProfilingContext : JsErrorInvalidArgument;
+    }
+    valid->profiler_cb = callback;
+    valid->profiler_mask = eventMask;
+    valid->profiler_ctx = context;
+    valid->profiling = true;
     return JsNoError;
 }
 
@@ -3379,9 +3533,10 @@ static WINAPI JsErrorCode tt_JsValueToVariant(JsValueRef object, VARIANT *varian
         break;
     }
     default: {
+        IUnknown *unk = v->inspectable;
+        if (unk) tt::com_addref_safe(unk);
         variant->vt = VT_UNKNOWN;
-        variant->punkVal = v->inspectable;
-        if (v->inspectable) { tt::AppCall ac; v->inspectable->AddRef(); }
+        variant->punkVal = unk;
         break;
     }
     }
@@ -3420,10 +3575,14 @@ static WINAPI JsErrorCode tt_JsVariantToValue(VARIANT *variant, JsValueRef *valu
     }
     case VT_UNKNOWN:
     case VT_DISPATCH: {
+        IUnknown *unk = (IUnknown *)variant->punkVal;
+        if (unk && !tt::com_addref_safe(unk)) return JsErrorInvalidArgument;
         JsValueObj *ov = js_alloc_value(ctx, JsObject);
-        if (!ov) return JsErrorOutOfMemory;
-        ov->inspectable = (IUnknown *)variant->punkVal;
-        if (ov->inspectable) { tt::AppCall ac; ov->inspectable->AddRef(); }
+        if (!ov) {
+            if (unk) tt::com_release_safe(unk);
+            return JsErrorOutOfMemory;
+        }
+        ov->inspectable = unk;
         *value = (JsValueRef)ov;
         return JsNoError;
     }
@@ -3615,7 +3774,7 @@ struct MemProtectHeapObj {
 
 struct MemProtectRegistry {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    std::unordered_set<MemProtectHeapObj *> heaps;
+    std::unordered_map<HANDLE, std::shared_ptr<MemProtectHeapObj>> heaps;
     ~MemProtectRegistry() { pthread_mutex_destroy(&mu); }
 };
 
@@ -3625,52 +3784,53 @@ static MemProtectRegistry &mph_reg()
     return *r;
 }
 
-static bool get_mph(HANDLE h, MemProtectHeapObj **out)
+static std::shared_ptr<MemProtectHeapObj> get_mph(HANDLE h)
 {
-    if (!h) return false;
+    if (!h) return nullptr;
     MemProtectRegistry &r = mph_reg();
     tt::ScopedLock lk(r.mu);
-    auto *obj = (MemProtectHeapObj *)h;
-    if (r.heaps.find(obj) == r.heaps.end() || obj->magic != MemProtectHeapObj::kMagic) return false;
-    *out = obj;
-    return true;
+    auto it = r.heaps.find(h);
+    if (it == r.heaps.end() || !it->second || it->second->magic != MemProtectHeapObj::kMagic)
+        return nullptr;
+    return it->second;
 }
 
 static WINAPI HRESULT tt_MemProtectHeapCreate(HANDLE *phHeap, DWORD flags)
 {
     if (!phHeap || !tt_mem_writable(phHeap, sizeof(*phHeap))) return E_POINTER;
     *phHeap = nullptr;
-    auto *h = new (std::nothrow) MemProtectHeapObj();
+    auto h = std::shared_ptr<MemProtectHeapObj>(new (std::nothrow) MemProtectHeapObj());
     if (!h) return E_OUTOFMEMORY;
     h->flags = flags;
+    HANDLE handle = (HANDLE)h.get();
     {
         MemProtectRegistry &r = mph_reg();
         tt::ScopedLock lk(r.mu);
-        r.heaps.insert(h);
+        r.heaps[handle] = std::move(h);
     }
-    *phHeap = (HANDLE)h;
+    *phHeap = handle;
     return S_OK;
 }
 
 static WINAPI BOOL tt_MemProtectHeapDestroy(HANDLE hHeap)
 {
-    MemProtectHeapObj *h = nullptr;
+    std::shared_ptr<MemProtectHeapObj> h;
     {
         MemProtectRegistry &r = mph_reg();
         tt::ScopedLock lk(r.mu);
-        auto *obj = (MemProtectHeapObj *)hHeap;
-        if (!obj || r.heaps.find(obj) == r.heaps.end()) return FALSE;
-        r.heaps.erase(obj);
-        h = obj;
+        auto it = r.heaps.find(hHeap);
+        if (it == r.heaps.end()) return FALSE;
+        h = std::move(it->second);
+        r.heaps.erase(it);
     }
-    delete h;
+    h.reset();
     return TRUE;
 }
 
 static void *mph_alloc_common(HANDLE hHeap, size_t size)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!get_mph(hHeap, &h) || size > kMaxJsBufBytes) return nullptr;
+    auto h = get_mph(hHeap);
+    if (!h || size > kMaxJsBufBytes) return nullptr;
     void *p = tt_heap_alloc(size ? size : 1u, true);
     if (!p) return nullptr;
     tt::ScopedLock lk(h->mu);
@@ -3681,8 +3841,8 @@ static void *mph_alloc_common(HANDLE hHeap, size_t size)
 
 static void *mph_realloc_common(HANDLE hHeap, void *ptr, size_t size)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!get_mph(hHeap, &h) || size > kMaxJsBufBytes) return nullptr;
+    auto h = get_mph(hHeap);
+    if (!h || size > kMaxJsBufBytes) return nullptr;
     if (!ptr) return mph_alloc_common(hHeap, size);
     size_t old_sz = 0;
     {
@@ -3690,13 +3850,18 @@ static void *mph_realloc_common(HANDLE hHeap, void *ptr, size_t size)
         auto it = h->allocs.find(ptr);
         if (it == h->allocs.end()) return nullptr;
         old_sz = it->second;
+        h->allocs.erase(it);
+        h->total_bytes = (h->total_bytes >= old_sz) ? (h->total_bytes - old_sz) : 0;
     }
     void *np = tt_heap_realloc(ptr, size ? size : 1u, true);
-    if (!np) return nullptr;
     tt::ScopedLock lk(h->mu);
-    h->allocs.erase(ptr);
+    if (!np) {
+        h->allocs[ptr] = old_sz;
+        h->total_bytes += old_sz;
+        return nullptr;
+    }
     h->allocs[np] = size;
-    h->total_bytes = (h->total_bytes >= old_sz ? h->total_bytes - old_sz : 0) + size;
+    h->total_bytes += size;
     return np;
 }
 
@@ -3707,8 +3872,8 @@ static WINAPI void *tt_MemProtectHeapRootReallocLeaf(HANDLE hHeap, void *ptr, si
 
 static WINAPI BOOL tt_MemProtectHeapUnrootAndZero(HANDLE hHeap, void *ptr)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!ptr || !get_mph(hHeap, &h)) return FALSE;
+    auto h = ptr ? get_mph(hHeap) : nullptr;
+    if (!h) return FALSE;
     size_t sz = 0;
     {
         tt::ScopedLock lk(h->mu);
@@ -3725,16 +3890,16 @@ static WINAPI BOOL tt_MemProtectHeapUnrootAndZero(HANDLE hHeap, void *ptr)
 
 static WINAPI BOOL tt_MemProtectHeapIsValidObject(HANDLE hHeap, void *ptr)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!ptr || !get_mph(hHeap, &h)) return FALSE;
+    auto h = ptr ? get_mph(hHeap) : nullptr;
+    if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
     return h->allocs.find(ptr) != h->allocs.end() ? TRUE : FALSE;
 }
 
 static WINAPI size_t tt_MemProtectHeapMemSize(HANDLE hHeap, void *ptr)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!ptr || !get_mph(hHeap, &h)) return 0;
+    auto h = ptr ? get_mph(hHeap) : nullptr;
+    if (!h) return 0;
     tt::ScopedLock lk(h->mu);
     auto it = h->allocs.find(ptr);
     return (it != h->allocs.end()) ? it->second : 0;
@@ -3743,8 +3908,8 @@ static WINAPI size_t tt_MemProtectHeapMemSize(HANDLE hHeap, void *ptr)
 static WINAPI BOOL tt_MemProtectHeapCollect(HANDLE hHeap, DWORD flags)
 {
     (void)flags;
-    MemProtectHeapObj *h = nullptr;
-    if (!get_mph(hHeap, &h)) return FALSE;
+    auto h = get_mph(hHeap);
+    if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
     if (!h->collection_disabled) h->collect_count++;
     return TRUE;
@@ -3752,8 +3917,8 @@ static WINAPI BOOL tt_MemProtectHeapCollect(HANDLE hHeap, DWORD flags)
 
 static WINAPI BOOL tt_MemProtectHeapDisableCollection(HANDLE hHeap)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!get_mph(hHeap, &h)) return FALSE;
+    auto h = get_mph(hHeap);
+    if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
     h->collection_disabled = true;
     return TRUE;
@@ -3761,8 +3926,8 @@ static WINAPI BOOL tt_MemProtectHeapDisableCollection(HANDLE hHeap)
 
 static WINAPI BOOL tt_MemProtectHeapSynchronizeWithCollector(HANDLE hHeap)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!get_mph(hHeap, &h)) return FALSE;
+    auto h = get_mph(hHeap);
+    if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
     h->collect_count++;
     return TRUE;
@@ -3770,8 +3935,8 @@ static WINAPI BOOL tt_MemProtectHeapSynchronizeWithCollector(HANDLE hHeap)
 
 static WINAPI BOOL tt_MemProtectHeapAddRootSection(HANDLE hHeap, void *start, size_t size)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!start || !get_mph(hHeap, &h)) return FALSE;
+    auto h = start ? get_mph(hHeap) : nullptr;
+    if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
     h->root_sections[start] = size;
     return TRUE;
@@ -3779,8 +3944,8 @@ static WINAPI BOOL tt_MemProtectHeapAddRootSection(HANDLE hHeap, void *start, si
 
 static WINAPI BOOL tt_MemProtectHeapRemoveRootSection(HANDLE hHeap, void *start)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!start || !get_mph(hHeap, &h)) return FALSE;
+    auto h = start ? get_mph(hHeap) : nullptr;
+    if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
     return h->root_sections.erase(start) > 0 ? TRUE : FALSE;
 }
@@ -3789,8 +3954,8 @@ static WINAPI BOOL tt_MemProtectHeapReportHeapSize(HANDLE hHeap, size_t *outSize
 {
     if (!outSize || !tt_mem_writable(outSize, sizeof(*outSize))) return FALSE;
     *outSize = 0;
-    MemProtectHeapObj *h = nullptr;
-    if (!get_mph(hHeap, &h)) return FALSE;
+    auto h = get_mph(hHeap);
+    if (!h) return FALSE;
     size_t total = 0;
     {
         tt::ScopedLock lk(h->mu);
@@ -3802,8 +3967,8 @@ static WINAPI BOOL tt_MemProtectHeapReportHeapSize(HANDLE hHeap, size_t *outSize
 
 static WINAPI BOOL tt_MemProtectHeapProtectCurrentThread(HANDLE hHeap)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!get_mph(hHeap, &h)) return FALSE;
+    auto h = get_mph(hHeap);
+    if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
     h->protected_threads.insert((uintptr_t)pthread_self());
     return TRUE;
@@ -3811,8 +3976,8 @@ static WINAPI BOOL tt_MemProtectHeapProtectCurrentThread(HANDLE hHeap)
 
 static WINAPI BOOL tt_MemProtectHeapUnprotectCurrentThread(HANDLE hHeap)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!get_mph(hHeap, &h)) return FALSE;
+    auto h = get_mph(hHeap);
+    if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
     h->protected_threads.erase((uintptr_t)pthread_self());
     return TRUE;
@@ -3820,8 +3985,8 @@ static WINAPI BOOL tt_MemProtectHeapUnprotectCurrentThread(HANDLE hHeap)
 
 static WINAPI BOOL tt_MemProtectHeapNotifyCurrentThreadDetach(HANDLE hHeap)
 {
-    MemProtectHeapObj *h = nullptr;
-    if (!get_mph(hHeap, &h)) return FALSE;
+    auto h = get_mph(hHeap);
+    if (!h) return FALSE;
     tt::ScopedLock lk(h->mu);
     h->protected_threads.erase((uintptr_t)pthread_self());
     return TRUE;
@@ -3900,16 +4065,31 @@ static WINAPI BOOL tt_RecyclerNativeHeapAddExternalMemoryUsage(void *heap, intpt
     return TRUE;
 }
 
+struct RnhCollectState {
+    std::vector<std::pair<void *, void (WINAPI *)(void *)>> to_free;
+};
+
+static void rnh_collect_cleanup(void *p)
+{
+    auto *cs = static_cast<RnhCollectState *>(p);
+    if (!cs) return;
+    for (auto &item : cs->to_free) {
+        if (item.first) tt_heap_free(item.first);
+    }
+    delete cs;
+}
+
 static WINAPI BOOL tt_RecyclerNativeHeapCollectGarbageInThread(void *heap)
 {
     (void)heap;
-    std::vector<std::pair<void *, void (WINAPI *)(void *)>> to_free;
+    auto *cs = new (std::nothrow) RnhCollectState();
+    if (!cs) return FALSE;
     {
         RecyclerNativeState &s = rnh_state();
         tt::ScopedLock lk(s.mu);
         for (auto it = s.allocs.begin(); it != s.allocs.end(); ) {
             if (it->second.root_ref == 0) {
-                to_free.push_back({it->first, it->second.finalizer});
+                cs->to_free.push_back({it->first, it->second.finalizer});
                 for (RecyclerWeakRefObj *w : s.weaks) {
                     if (w->target == it->first) { w->target = nullptr; w->cleaned_up = true; }
                 }
@@ -3919,10 +4099,15 @@ static WINAPI BOOL tt_RecyclerNativeHeapCollectGarbageInThread(void *heap)
             }
         }
     }
-    for (auto &item : to_free) {
+    tt::UnwindUndo undo(cs, rnh_collect_cleanup, true);
+    for (auto &item : cs->to_free) {
         if (item.second) { tt::AppCall ac; item.second(item.first); }
-        tt_heap_free(item.first);
+        void *ptr = item.first;
+        item.first = nullptr;
+        if (ptr) tt_heap_free(ptr);
     }
+    undo.end();
+    delete cs;
     return TRUE;
 }
 
@@ -5488,13 +5673,17 @@ static WINAPI void *tt_NmHeapAllocate(DWORD dwBytes)
     NppToolsState &s = npp_state();
     {
         tt::ScopedLock lk(s.mu);
-        if (dwBytes > s.heap_max_size || s.heap_cur_size + dwBytes > s.heap_max_size) return nullptr;
+        if (dwBytes > s.heap_max_size || (size_t)dwBytes > s.heap_max_size - s.heap_cur_size)
+            return nullptr;
+        s.heap_cur_size += dwBytes;
     }
     void *p = tt_heap_alloc(dwBytes ? dwBytes : 1u, true);
-    if (!p) return nullptr;
     tt::ScopedLock lk(s.mu);
+    if (!p) {
+        s.heap_cur_size = (s.heap_cur_size >= dwBytes) ? (s.heap_cur_size - dwBytes) : 0;
+        return nullptr;
+    }
     s.heap_allocs[p] = dwBytes;
-    s.heap_cur_size += dwBytes;
     return p;
 }
 
@@ -5524,14 +5713,18 @@ static WINAPI void *tt_NmHeapReallocate(void *lpMem, DWORD dwBytes)
         if (it == s.heap_allocs.end()) return nullptr;
         old_sz = it->second;
         size_t base = (s.heap_cur_size >= old_sz) ? (s.heap_cur_size - old_sz) : 0;
-        if (dwBytes > s.heap_max_size || base + dwBytes > s.heap_max_size) return nullptr;
+        if (dwBytes > s.heap_max_size || (size_t)dwBytes > s.heap_max_size - base) return nullptr;
+        s.heap_allocs.erase(it);
+        s.heap_cur_size = base + dwBytes;
     }
     void *np = tt_heap_realloc(lpMem, dwBytes ? dwBytes : 1u, true);
-    if (!np) return nullptr;
     tt::ScopedLock lk(s.mu);
-    s.heap_allocs.erase(lpMem);
+    if (!np) {
+        s.heap_allocs[lpMem] = old_sz;
+        s.heap_cur_size = (s.heap_cur_size >= dwBytes ? s.heap_cur_size - dwBytes : 0) + old_sz;
+        return nullptr;
+    }
     s.heap_allocs[np] = dwBytes;
-    s.heap_cur_size = (s.heap_cur_size >= old_sz ? s.heap_cur_size - old_sz : 0) + dwBytes;
     return np;
 }
 

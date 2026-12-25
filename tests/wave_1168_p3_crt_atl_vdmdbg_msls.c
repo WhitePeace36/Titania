@@ -286,13 +286,14 @@ static void test_vdmdbg(void)
     SetLastError(0);
     CHECK(!fMNext(hp, ht, &me, NULL, NULL) && GetLastError() == ERROR_NO_MORE_FILES, "VDMModuleNext valid");
 
-    DWORD dbg_ev[8];
-    memset(dbg_ev, 0, sizeof(dbg_ev));
+    DEBUG_EVENT dbg_ev;
+    memset(&dbg_ev, 0, sizeof(dbg_ev));
     SetLastError(0);
     CHECK(!fProcExc(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "VDMProcessException NULL");
-    dbg_ev[0] = 1; dbg_ev[3] = 0x40000005u; /* EXCEPTION_DEBUG_EVENT + STATUS_VDM_EVENT */
+    dbg_ev.dwDebugEventCode = EXCEPTION_DEBUG_EVENT;
+    dbg_ev.u.Exception.ExceptionRecord.ExceptionCode = 0x40000005u; /* STATUS_VDM_EVENT */
     SetLastError(0);
-    CHECK(!fProcExc(dbg_ev) && GetLastError() == ERROR_NOT_SUPPORTED, "VDMProcessException STATUS_VDM_EVENT");
+    CHECK(!fProcExc(&dbg_ev) && GetLastError() == ERROR_NOT_SUPPORTED, "VDMProcessException STATUS_VDM_EVENT");
 
     char cmd[] = "notepad.exe";
     SetLastError(0);

@@ -313,6 +313,8 @@ struct ScKeyObj {
     DWORD     eff_keylen = 0;
     std::vector<BYTE> key_bytes;
     std::vector<BYTE> iv;
+    std::vector<BYTE> cbc_iv;
+    bool      cbc_active = false;
     std::vector<BYTE> salt;
     std::vector<BYTE> cert;
     EVP_PKEY *pkey = nullptr;
@@ -327,6 +329,7 @@ struct ScKeyObj {
     {
         if (!key_bytes.empty()) explicit_bzero(key_bytes.data(), key_bytes.size());
         if (!iv.empty()) explicit_bzero(iv.data(), iv.size());
+        if (!cbc_iv.empty()) explicit_bzero(cbc_iv.data(), cbc_iv.size());
         if (!salt.empty()) explicit_bzero(salt.data(), salt.size());
         explicit_bzero(rc4_s, sizeof(rc4_s));
         if (pkey) EVP_PKEY_free(pkey);
@@ -348,6 +351,8 @@ struct ScKeyObj {
         c->eff_keylen = eff_keylen;
         c->key_bytes = key_bytes;
         c->iv = iv;
+        c->cbc_iv = cbc_iv;
+        c->cbc_active = cbc_active;
         c->salt = salt;
         c->cert = cert;
         memcpy(c->rc4_s, rc4_s, sizeof(rc4_s));
@@ -455,6 +460,37 @@ static DWORD sc_sym_default_bytes(DWORD algid)
     default:               return 0u;
     }
 }
+
+static bool sc_sym_key_len_valid(DWORD algid, size_t len)
+{
+    DWORD need = sc_sym_default_bytes(algid);
+    if (!need) return false;
+    if (algid == SC_CALG_RC2 || algid == SC_CALG_RC4)
+        return len >= 5u && len <= 16u;
+    return len == need;
+}
+
+struct ScWipedBuf {
+    BYTE *p = nullptr;
+    size_t n = 0;
+    bool alloc(size_t sz)
+    {
+        reset();
+        if (!sz) return true;
+        p = static_cast<BYTE *>(malloc(sz));
+        if (!p) return false;
+        n = sz;
+        return true;
+    }
+    void reset()
+    {
+        if (p) { explicit_bzero(p, n); free(p); p = nullptr; n = 0; }
+    }
+    ~ScWipedBuf() { reset(); }
+    ScWipedBuf() = default;
+    ScWipedBuf(const ScWipedBuf &) = delete;
+    ScWipedBuf &operator=(const ScWipedBuf &) = delete;
+};
 
 static DWORD sc_block_bytes(DWORD algid)
 {
@@ -1180,7 +1216,12 @@ static WINAPI BOOL tt_sc_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dw
         DWORD v = 0;
         memcpy(&v, pbData, sizeof(DWORD));
         tt::ScopedLock lk(g_sc_lock);
-        if (dwParam == SC_KP_MODE) k->mode = v;
+        if (dwParam == SC_KP_MODE) {
+            k->mode = v;
+            if (!k->cbc_iv.empty()) explicit_bzero(k->cbc_iv.data(), k->cbc_iv.size());
+            k->cbc_iv.clear();
+            k->cbc_active = false;
+        }
         else if (dwParam == SC_KP_PADDING) k->padding = v;
         else if (dwParam == SC_KP_PERMISSIONS) k->permissions = v;
         else k->eff_keylen = v;
@@ -1194,6 +1235,9 @@ static WINAPI BOOL tt_sc_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dw
         memcpy(iv_in.data(), pbData, bl);
         tt::ScopedLock lk(g_sc_lock);
         k->iv = std::move(iv_in);
+        if (!k->cbc_iv.empty()) explicit_bzero(k->cbc_iv.data(), k->cbc_iv.size());
+        k->cbc_iv.clear();
+        k->cbc_active = false;
         return TRUE;
     }
     case SC_KP_SALT: {
@@ -1348,10 +1392,11 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
         !tt_mem_readable(pbData, dwDataLen))
         return sc_fail(SC_NTE_BAD_DATA);
 
-    std::vector<BYTE> buf(dwDataLen);
-    memcpy(buf.data(), pbData, dwDataLen);
+    ScWipedBuf buf;
+    if (!buf.alloc(dwDataLen)) return sc_fail(ERROR_OUTOFMEMORY_);
+    memcpy(buf.p, pbData, dwDataLen);
     ScPublicKeyStruc hdr{};
-    memcpy(&hdr, buf.data(), sizeof(hdr));
+    memcpy(&hdr, buf.p, sizeof(hdr));
     if (hdr.bVersion != SC_CUR_BLOB_VER) return sc_fail(SC_NTE_BAD_DATA);
 
     auto k = std::shared_ptr<ScKeyObj>(new (std::nothrow) ScKeyObj());
@@ -1361,41 +1406,47 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
     k->flags = dwFlags;
 
     if (hdr.bType == SC_BLOB_PLAINTEXTKEY || hdr.bType == SC_BLOB_OPAQUEKEY) {
+        if (!sc_sym_default_bytes(hdr.aiKeyAlg)) return sc_fail(SC_NTE_BAD_ALGID);
         if (dwDataLen < sizeof(hdr) + sizeof(DWORD)) return sc_fail(SC_NTE_BAD_DATA);
         DWORD klen = 0;
-        memcpy(&klen, buf.data() + sizeof(hdr), sizeof(DWORD));
-        if (klen == 0 || klen > dwDataLen - (sizeof(hdr) + sizeof(DWORD)))
+        memcpy(&klen, buf.p + sizeof(hdr), sizeof(DWORD));
+        if (klen == 0 || klen > dwDataLen - (sizeof(hdr) + sizeof(DWORD)) ||
+            !sc_sym_key_len_valid(hdr.aiKeyAlg, klen))
             return sc_fail(SC_NTE_BAD_DATA);
-        k->key_bytes.assign(buf.begin() + sizeof(hdr) + sizeof(DWORD),
-                            buf.begin() + sizeof(hdr) + sizeof(DWORD) + klen);
+        k->key_bytes.assign(buf.p + sizeof(hdr) + sizeof(DWORD),
+                            buf.p + sizeof(hdr) + sizeof(DWORD) + klen);
         k->eff_keylen = klen * 8u;
         DWORD bl = sc_block_bytes(k->algid);
         if (bl) k->iv.assign(bl, 0);
     } else if (hdr.bType == SC_BLOB_SIMPLE) {
+        if (!sc_sym_default_bytes(hdr.aiKeyAlg)) return sc_fail(SC_NTE_BAD_ALGID);
         if (dwDataLen <= sizeof(hdr) + sizeof(DWORD)) return sc_fail(SC_NTE_BAD_DATA);
         auto priv = sc_get_key(hProv, hPubKey);
         if (!priv || !priv->is_rsa() || !priv->pkey) return sc_fail(SC_NTE_BAD_KEY);
-        std::vector<BYTE> enc(buf.begin() + sizeof(hdr) + sizeof(DWORD), buf.end());
-        std::reverse(enc.begin(), enc.end());
+        size_t enc_len = dwDataLen - (sizeof(hdr) + sizeof(DWORD));
+        ScWipedBuf enc;
+        if (!enc.alloc(enc_len)) return sc_fail(ERROR_OUTOFMEMORY_);
+        memcpy(enc.p, buf.p + sizeof(hdr) + sizeof(DWORD), enc_len);
+        std::reverse(enc.p, enc.p + enc_len);
         EVP_PKEY_CTX *dctx = EVP_PKEY_CTX_new(priv->pkey, nullptr);
         if (!dctx) return sc_fail(SC_NTE_FAIL);
         size_t out_len = 0;
         bool ok = EVP_PKEY_decrypt_init(dctx) > 0 &&
                   EVP_PKEY_CTX_set_rsa_padding(dctx, RSA_PKCS1_PADDING) > 0 &&
-                  EVP_PKEY_decrypt(dctx, nullptr, &out_len, enc.data(), enc.size()) > 0;
-        std::vector<BYTE> raw(ok ? out_len : 0);
-        if (ok) ok = EVP_PKEY_decrypt(dctx, raw.data(), &out_len, enc.data(), enc.size()) > 0;
+                  EVP_PKEY_decrypt(dctx, nullptr, &out_len, enc.p, enc_len) > 0;
+        ScWipedBuf raw;
+        if (ok && (!out_len || !raw.alloc(out_len))) { EVP_PKEY_CTX_free(dctx); return sc_fail(out_len ? ERROR_OUTOFMEMORY_ : SC_NTE_BAD_DATA); }
+        if (ok) ok = EVP_PKEY_decrypt(dctx, raw.p, &out_len, enc.p, enc_len) > 0;
         EVP_PKEY_CTX_free(dctx);
-        if (!ok || out_len == 0) return sc_fail(SC_NTE_BAD_DATA);
-        raw.resize(out_len);
-        k->key_bytes = std::move(raw);
+        if (!ok || !sc_sym_key_len_valid(hdr.aiKeyAlg, out_len)) return sc_fail(SC_NTE_BAD_DATA);
+        k->key_bytes.assign(raw.p, raw.p + out_len);
         k->eff_keylen = (DWORD)k->key_bytes.size() * 8u;
         DWORD bl = sc_block_bytes(k->algid);
         if (bl) k->iv.assign(bl, 0);
     } else if (hdr.bType == SC_BLOB_PUBLICKEY || hdr.bType == SC_BLOB_PRIVATEKEY) {
         if (dwDataLen < sizeof(hdr) + sizeof(ScRsaPubKey)) return sc_fail(SC_NTE_BAD_DATA);
         ScRsaPubKey rpk{};
-        memcpy(&rpk, buf.data() + sizeof(hdr), sizeof(rpk));
+        memcpy(&rpk, buf.p + sizeof(hdr), sizeof(rpk));
         if ((hdr.bType == SC_BLOB_PUBLICKEY && rpk.magic != 0x31415352u) ||
             (hdr.bType == SC_BLOB_PRIVATEKEY && rpk.magic != 0x32415352u))
             return sc_fail(SC_NTE_BAD_DATA);
@@ -1407,7 +1458,7 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
                       (hdr.bType == SC_BLOB_PRIVATEKEY ? (mod_bytes + half * 5u) : 0u);
         if (dwDataLen < need) return sc_fail(SC_NTE_BAD_DATA);
         size_t off = sizeof(hdr) + sizeof(rpk);
-        BIGNUM *n = BN_lebin2bn(buf.data() + off, (int)mod_bytes, nullptr); off += mod_bytes;
+        BIGNUM *n = BN_lebin2bn(buf.p + off, (int)mod_bytes, nullptr); off += mod_bytes;
         BIGNUM *e = BN_new();
         if (e) BN_set_word(e, rpk.pubexp);
         OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
@@ -1416,12 +1467,12 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
                   OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_N, n) &&
                   OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_E, e);
         if (ok && hdr.bType == SC_BLOB_PRIVATEKEY) {
-            p1  = BN_lebin2bn(buf.data() + off, (int)half, nullptr); off += half;
-            q1  = BN_lebin2bn(buf.data() + off, (int)half, nullptr); off += half;
-            dp1 = BN_lebin2bn(buf.data() + off, (int)half, nullptr); off += half;
-            dq1 = BN_lebin2bn(buf.data() + off, (int)half, nullptr); off += half;
-            iq1 = BN_lebin2bn(buf.data() + off, (int)half, nullptr); off += half;
-            d1  = BN_lebin2bn(buf.data() + off, (int)mod_bytes, nullptr);
+            p1  = BN_lebin2bn(buf.p + off, (int)half, nullptr); off += half;
+            q1  = BN_lebin2bn(buf.p + off, (int)half, nullptr); off += half;
+            dp1 = BN_lebin2bn(buf.p + off, (int)half, nullptr); off += half;
+            dq1 = BN_lebin2bn(buf.p + off, (int)half, nullptr); off += half;
+            iq1 = BN_lebin2bn(buf.p + off, (int)half, nullptr); off += half;
+            d1  = BN_lebin2bn(buf.p + off, (int)mod_bytes, nullptr);
             ok = p1 && q1 && dp1 && dq1 && iq1 && d1 &&
                  OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_D, d1) &&
                  OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_FACTOR1, p1) &&
@@ -1442,16 +1493,13 @@ static WINAPI BOOL tt_sc_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD 
         BN_free(n); BN_free(e);
         BN_clear_free(p1); BN_clear_free(q1); BN_clear_free(dp1);
         BN_clear_free(dq1); BN_clear_free(iq1); BN_clear_free(d1);
-        explicit_bzero(buf.data(), buf.size());
         if (!pkey) return sc_fail(SC_NTE_BAD_DATA);
         k->pkey = pkey;
         k->eff_keylen = rpk.bitlen;
         k->key_spec = (hdr.aiKeyAlg == SC_CALG_RSA_SIGN) ? SC_AT_SIGNATURE : SC_AT_KEYEXCHANGE;
     } else {
-        explicit_bzero(buf.data(), buf.size());
         return sc_fail(SC_NTE_BAD_TYPE);
     }
-    explicit_bzero(buf.data(), buf.size());
 
     ULONG_PTR kh = 0;
     {
@@ -1517,46 +1565,48 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
             return sc_fail(ERROR_MORE_DATA_);
         }
         if (!tt_mem_writable(pbData, mod_bytes)) return sc_fail(ERROR_INVALID_PARAM_);
-        std::vector<BYTE> plain(in_len);
-        if (in_len) memcpy(plain.data(), pbData, in_len);
-        if (h && !sc_hash_data_sync(*h, plain.data(), in_len)) return FALSE;
+        ScWipedBuf plain, out;
+        if (!plain.alloc(in_len) || !out.alloc(mod_bytes)) return sc_fail(ERROR_OUTOFMEMORY_);
+        if (in_len) memcpy(plain.p, pbData, in_len);
+        if (h && !sc_hash_data_sync(*h, plain.p, in_len)) return FALSE;
         EVP_PKEY_CTX *ectx = EVP_PKEY_CTX_new(k->pkey, nullptr);
         if (!ectx) return sc_fail(SC_NTE_FAIL);
         size_t out_len = mod_bytes;
-        std::vector<BYTE> out(mod_bytes);
         bool ok = EVP_PKEY_encrypt_init(ectx) > 0 &&
                   EVP_PKEY_CTX_set_rsa_padding(ectx, RSA_PKCS1_PADDING) > 0 &&
-                  EVP_PKEY_encrypt(ectx, out.data(), &out_len, plain.data(), plain.size()) > 0;
+                  EVP_PKEY_encrypt(ectx, out.p, &out_len, plain.p, in_len) > 0;
         EVP_PKEY_CTX_free(ectx);
-        if (!ok) return sc_fail(SC_NTE_BAD_LEN);
-        out.resize(out_len);
-        std::reverse(out.begin(), out.end());
-        DWORD dl = (DWORD)out.size();
-        memcpy(pbData, out.data(), dl);
+        if (!ok || out_len > mod_bytes) return sc_fail(SC_NTE_BAD_LEN);
+        std::reverse(out.p, out.p + out_len);
+        DWORD dl = (DWORD)out_len;
+        memcpy(pbData, out.p, dl);
         memcpy(pdwDataLen, &dl, sizeof(DWORD));
         return TRUE;
     }
 
     if (k->algid == SC_CALG_RC4) {
+        if (!sc_sym_key_len_valid(k->algid, k->key_bytes.size())) return sc_fail(SC_NTE_BAD_KEY);
         if (!pbData) return TRUE;
         if (in_len) {
+            if (dwBufLen < in_len) return sc_fail(ERROR_MORE_DATA_);
             if (!tt_mem_readable(pbData, in_len) || !tt_mem_writable(pbData, in_len))
                 return sc_fail(ERROR_INVALID_PARAM_);
-            if (dwBufLen < in_len) return sc_fail(ERROR_MORE_DATA_);
-            std::vector<BYTE> tmp(in_len);
-            memcpy(tmp.data(), pbData, in_len);
-            if (h && !sc_hash_data_sync(*h, tmp.data(), in_len)) return FALSE;
+            ScWipedBuf tmp;
+            if (!tmp.alloc(in_len)) return sc_fail(ERROR_OUTOFMEMORY_);
+            memcpy(tmp.p, pbData, in_len);
+            if (h && !sc_hash_data_sync(*h, tmp.p, in_len)) return FALSE;
             {
                 tt::ScopedLock lk(g_sc_lock);
-                sc_rc4_crypt(*k, tmp.data(), in_len, Final != FALSE);
+                sc_rc4_crypt(*k, tmp.p, in_len, Final != FALSE);
             }
-            memcpy(pbData, tmp.data(), in_len);
+            memcpy(pbData, tmp.p, in_len);
         }
         return TRUE;
     }
 
     DWORD bl = sc_block_bytes(k->algid);
     if (!bl) return sc_fail(SC_NTE_BAD_ALGID);
+    if (!sc_sym_key_len_valid(k->algid, k->key_bytes.size())) return sc_fail(SC_NTE_BAD_KEY);
     DWORD req = Final ? ((in_len / bl) + 1u) * bl : in_len;
     if (!Final && (in_len % bl) != 0) return sc_fail(SC_NTE_BAD_LEN);
     if (!pbData) {
@@ -1570,13 +1620,18 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     if (in_len && !tt_mem_readable(pbData, in_len)) return sc_fail(ERROR_INVALID_PARAM_);
     if (req && !tt_mem_writable(pbData, req)) return sc_fail(ERROR_INVALID_PARAM_);
 
-    std::vector<BYTE> plain(in_len);
-    if (in_len) memcpy(plain.data(), pbData, in_len);
-    if (h && !sc_hash_data_sync(*h, plain.data(), in_len)) return FALSE;
+    ScWipedBuf plain, out;
+    if (!plain.alloc(in_len) || !out.alloc((size_t)req + bl)) return sc_fail(ERROR_OUTOFMEMORY_);
+    if (in_len) memcpy(plain.p, pbData, in_len);
+    if (h && !sc_hash_data_sync(*h, plain.p, in_len)) return FALSE;
 
     DWORD mode_local = 1u;
     std::vector<BYTE> iv_local;
-    { tt::ScopedLock lk(g_sc_lock); mode_local = k->mode; iv_local = k->iv; }
+    {
+        tt::ScopedLock lk(g_sc_lock);
+        mode_local = k->mode;
+        iv_local = (mode_local != 2u && k->cbc_active && k->cbc_iv.size() == bl) ? k->cbc_iv : k->iv;
+    }
     if (iv_local.size() < bl) iv_local.resize(bl, 0);
 
     EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, mode_local);
@@ -1584,15 +1639,14 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
     if (!cctx) { EVP_CIPHER_free(ciph); return sc_fail(SC_NTE_FAIL); }
 
-    std::vector<BYTE> out(req + bl);
     int out1 = 0, out2 = 0;
     bool ok = EVP_EncryptInit_ex(cctx, ciph, nullptr, nullptr, nullptr) == 1;
     if (ok && k->algid == SC_CALG_RC2)
         ok = EVP_CIPHER_CTX_set_key_length(cctx, (int)k->key_bytes.size()) == 1;
     if (ok) ok = EVP_EncryptInit_ex(cctx, nullptr, nullptr, k->key_bytes.data(), iv_local.data()) == 1;
     if (ok) ok = EVP_CIPHER_CTX_set_padding(cctx, Final ? 1 : 0) == 1;
-    if (ok && in_len) ok = EVP_EncryptUpdate(cctx, out.data(), &out1, plain.data(), (int)in_len) == 1;
-    if (ok && Final) ok = EVP_EncryptFinal_ex(cctx, out.data() + out1, &out2) == 1;
+    if (ok && in_len) ok = EVP_EncryptUpdate(cctx, out.p, &out1, plain.p, (int)in_len) == 1;
+    if (ok && Final) ok = EVP_EncryptFinal_ex(cctx, out.p + out1, &out2) == 1;
     EVP_CIPHER_CTX_free(cctx);
     EVP_CIPHER_free(ciph);
     if (!ok) return sc_fail(SC_NTE_FAIL);
@@ -1602,7 +1656,18 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
         memcpy(pdwDataLen, &total, sizeof(DWORD));
         return sc_fail(ERROR_MORE_DATA_);
     }
-    if (total) memcpy(pbData, out.data(), total);
+    {
+        tt::ScopedLock lk(g_sc_lock);
+        if (Final) {
+            if (!k->cbc_iv.empty()) explicit_bzero(k->cbc_iv.data(), k->cbc_iv.size());
+            k->cbc_iv.clear();
+            k->cbc_active = false;
+        } else if (mode_local != 2u && total >= bl) {
+            k->cbc_iv.assign(out.p + total - bl, out.p + total);
+            k->cbc_active = true;
+        }
+    }
+    if (total) memcpy(pbData, out.p, total);
     memcpy(pdwDataLen, &total, sizeof(DWORD));
     return TRUE;
 }
@@ -1629,49 +1694,57 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
 
     if (k->is_rsa()) {
         if (!k->pkey || !in_len) return sc_fail(SC_NTE_BAD_DATA);
-        std::vector<BYTE> enc(in_len);
-        memcpy(enc.data(), pbData, in_len);
-        std::reverse(enc.begin(), enc.end());
+        ScWipedBuf enc, out;
+        if (!enc.alloc(in_len) || !out.alloc(in_len)) return sc_fail(ERROR_OUTOFMEMORY_);
+        memcpy(enc.p, pbData, in_len);
+        std::reverse(enc.p, enc.p + in_len);
         EVP_PKEY_CTX *dctx = EVP_PKEY_CTX_new(k->pkey, nullptr);
         if (!dctx) return sc_fail(SC_NTE_FAIL);
         size_t out_len = in_len;
-        std::vector<BYTE> out(in_len);
         bool ok = EVP_PKEY_decrypt_init(dctx) > 0 &&
                   EVP_PKEY_CTX_set_rsa_padding(dctx, RSA_PKCS1_PADDING) > 0 &&
-                  EVP_PKEY_decrypt(dctx, out.data(), &out_len, enc.data(), enc.size()) > 0;
+                  EVP_PKEY_decrypt(dctx, out.p, &out_len, enc.p, in_len) > 0;
         EVP_PKEY_CTX_free(dctx);
         if (!ok) return sc_fail(SC_NTE_BAD_DATA);
         DWORD dl = (DWORD)out_len;
-        if (dl) memcpy(pbData, out.data(), dl);
+        if (dl) memcpy(pbData, out.p, dl);
         memcpy(pdwDataLen, &dl, sizeof(DWORD));
-        if (h && !sc_hash_data_sync(*h, out.data(), dl)) return FALSE;
+        if (h && !sc_hash_data_sync(*h, out.p, dl)) return FALSE;
         return TRUE;
     }
 
     if (k->algid == SC_CALG_RC4) {
+        if (!sc_sym_key_len_valid(k->algid, k->key_bytes.size())) return sc_fail(SC_NTE_BAD_KEY);
         if (in_len) {
-            std::vector<BYTE> tmp(in_len);
-            memcpy(tmp.data(), pbData, in_len);
+            ScWipedBuf tmp;
+            if (!tmp.alloc(in_len)) return sc_fail(ERROR_OUTOFMEMORY_);
+            memcpy(tmp.p, pbData, in_len);
             {
                 tt::ScopedLock lk(g_sc_lock);
-                sc_rc4_crypt(*k, tmp.data(), in_len, Final != FALSE);
+                sc_rc4_crypt(*k, tmp.p, in_len, Final != FALSE);
             }
-            memcpy(pbData, tmp.data(), in_len);
-            if (h && !sc_hash_data_sync(*h, tmp.data(), in_len)) return FALSE;
+            memcpy(pbData, tmp.p, in_len);
+            if (h && !sc_hash_data_sync(*h, tmp.p, in_len)) return FALSE;
         }
         return TRUE;
     }
 
     DWORD bl = sc_block_bytes(k->algid);
     if (!bl) return sc_fail(SC_NTE_BAD_ALGID);
+    if (!sc_sym_key_len_valid(k->algid, k->key_bytes.size())) return sc_fail(SC_NTE_BAD_KEY);
     if (in_len == 0 || (in_len % bl) != 0) return sc_fail(SC_NTE_BAD_LEN);
 
-    std::vector<BYTE> enc(in_len);
-    memcpy(enc.data(), pbData, in_len);
+    ScWipedBuf enc, out;
+    if (!enc.alloc(in_len) || !out.alloc((size_t)in_len + bl)) return sc_fail(ERROR_OUTOFMEMORY_);
+    memcpy(enc.p, pbData, in_len);
 
     DWORD mode_local = 1u;
     std::vector<BYTE> iv_local;
-    { tt::ScopedLock lk(g_sc_lock); mode_local = k->mode; iv_local = k->iv; }
+    {
+        tt::ScopedLock lk(g_sc_lock);
+        mode_local = k->mode;
+        iv_local = (mode_local != 2u && k->cbc_active && k->cbc_iv.size() == bl) ? k->cbc_iv : k->iv;
+    }
     if (iv_local.size() < bl) iv_local.resize(bl, 0);
 
     EVP_CIPHER *ciph = sc_fetch_cipher(k->algid, mode_local);
@@ -1679,23 +1752,34 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     EVP_CIPHER_CTX *cctx = EVP_CIPHER_CTX_new();
     if (!cctx) { EVP_CIPHER_free(ciph); return sc_fail(SC_NTE_FAIL); }
 
-    std::vector<BYTE> out(in_len + bl);
     int out1 = 0, out2 = 0;
     bool ok = EVP_DecryptInit_ex(cctx, ciph, nullptr, nullptr, nullptr) == 1;
     if (ok && k->algid == SC_CALG_RC2)
         ok = EVP_CIPHER_CTX_set_key_length(cctx, (int)k->key_bytes.size()) == 1;
     if (ok) ok = EVP_DecryptInit_ex(cctx, nullptr, nullptr, k->key_bytes.data(), iv_local.data()) == 1;
     if (ok) ok = EVP_CIPHER_CTX_set_padding(cctx, Final ? 1 : 0) == 1;
-    if (ok) ok = EVP_DecryptUpdate(cctx, out.data(), &out1, enc.data(), (int)in_len) == 1;
-    if (ok && Final) ok = EVP_DecryptFinal_ex(cctx, out.data() + out1, &out2) == 1;
+    if (ok) ok = EVP_DecryptUpdate(cctx, out.p, &out1, enc.p, (int)in_len) == 1;
+    if (ok && Final) ok = EVP_DecryptFinal_ex(cctx, out.p + out1, &out2) == 1;
     EVP_CIPHER_CTX_free(cctx);
     EVP_CIPHER_free(ciph);
     if (!ok) return sc_fail(SC_NTE_BAD_DATA);
 
+    {
+        tt::ScopedLock lk(g_sc_lock);
+        if (Final) {
+            if (!k->cbc_iv.empty()) explicit_bzero(k->cbc_iv.data(), k->cbc_iv.size());
+            k->cbc_iv.clear();
+            k->cbc_active = false;
+        } else if (mode_local != 2u && in_len >= bl) {
+            k->cbc_iv.assign(enc.p + in_len - bl, enc.p + in_len);
+            k->cbc_active = true;
+        }
+    }
+
     DWORD total = (DWORD)(out1 + out2);
-    if (total) memcpy(pbData, out.data(), total);
+    if (total) memcpy(pbData, out.p, total);
     memcpy(pdwDataLen, &total, sizeof(DWORD));
-    if (h && !sc_hash_data_sync(*h, out.data(), total)) return FALSE;
+    if (h && !sc_hash_data_sync(*h, out.p, total)) return FALSE;
     return TRUE;
 }
 
@@ -1745,9 +1829,10 @@ static WINAPI BOOL tt_sc_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE
     if (dwDataLen == 0) return sc_hash_data_sync(*h, nullptr, 0);
     if (!pbData || !tt_mem_readable(pbData, dwDataLen))
         return sc_fail(ERROR_INVALID_PARAM_);
-    std::vector<BYTE> tmp(dwDataLen);
-    memcpy(tmp.data(), pbData, dwDataLen);
-    return sc_hash_data_sync(*h, tmp.data(), dwDataLen);
+    ScWipedBuf tmp;
+    if (!tmp.alloc(dwDataLen)) return sc_fail(ERROR_OUTOFMEMORY_);
+    memcpy(tmp.p, pbData, dwDataLen);
+    return sc_hash_data_sync(*h, tmp.p, dwDataLen);
 }
 
 static WINAPI BOOL tt_sc_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_PTR hKey, DWORD dwFlags)

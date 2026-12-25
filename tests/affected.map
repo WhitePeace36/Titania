@@ -13764,3 +13764,9 @@ src/p4_tail_w4.cpp                   ^test_h13_w11c2_p4_sat_1440\b
 src/p4_tail_w2.cpp                   ^test_h13_w11c2_p4_sat_1440\b
 src/p4_tail_w1.cpp                   ^test_h13_w11c2_p4_sat_1440\b
 tests/test_h13_w11c2_p4_sat_1440.c   ^test_h13_w11c2_p4_sat_1440\b
+# test_h13_w11c3_p3_nb_1440: Hunt-13 Wave 11C-3 (H13Z-10..16, H13Z-39..48, H13Z-64)
+src/p3_nobuiltin_a.cpp               ^test_h13_w11c3_p3_nb_1440\b
+src/p3_nobuiltin_b.cpp               ^test_h13_w11c3_p3_nb_1440\b
+src/p3_nobuiltin_c.cpp               ^test_h13_w11c3_p3_nb_1440\b
+src/p3_kernel_sat.cpp                ^test_h13_w11c3_p3_nb_1440\b
+tests/test_h13_w11c3_p3_nb_1440.c    ^test_h13_w11c3_p3_nb_1440\b
