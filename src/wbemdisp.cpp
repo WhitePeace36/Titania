@@ -560,32 +560,42 @@ static bool disp_arg_bstr(const DispSnap &s, UINT idx, BSTR *out, bool *owned)
     *out = nullptr; *owned = false;
     VARIANT v;
     if (!disp_arg(s, idx, &v)) return true;
-    if (v.vt == VT_BSTR) {
+    if (v.vt == VT_BSTR || v.vt == (VT_BSTR | VT_BYREF)) {
+        BSTR b = v.bstrVal;
+        if (v.vt == (VT_BSTR | VT_BYREF)) {
+            void *p;
+            if (!tt_peek_ptr(v.pbstrVal, &p)) return false;
+            b = (BSTR)p;
+        }
+        if (!b) return true;
         size_t len = 0;
-        if (v.bstrVal && !tt_safe_wcsnlen(v.bstrVal, MAX_WQL_BSTR_CHARS, &len)) return false;
-        *out = v.bstrVal;
+        if (!tt_safe_cwcsnlen(b, MAX_WQL_BSTR_CHARS, &len)) return false;
+        BSTR copy = tt_SysAllocStringLen(b, (UINT)len);
+        if (!copy) return false;
+        *out = copy;
+        *owned = true;
         return true;
     }
-    if (v.vt == (VT_BSTR | VT_BYREF)) {
-        void *b;
-        if (!tt_peek_ptr(v.pbstrVal, &b)) return false;
-        size_t len = 0;
-        if (b && !tt_safe_wcsnlen((const WCHAR *)b, MAX_WQL_BSTR_CHARS, &len)) return false;
-        *out = (BSTR)b;
-        return true;
-    }
+    VARIANT ind; tt_VariantInit(&ind);
+    if (FAILED(variant_copy_ind(&ind, &v))) return false;
     VARIANT tmp; tt_VariantInit(&tmp);
-    if (SUCCEEDED(tt_VariantChangeType(&tmp, &v, 0, VT_BSTR))) { *out = tmp.bstrVal; *owned = true; return true; }
-    return false;
+    bool ok = SUCCEEDED(tt_VariantChangeType(&tmp, &ind, 0, VT_BSTR));
+    tt_VariantClear(&ind);
+    if (ok) { *out = tmp.bstrVal; *owned = true; }
+    return ok;
 }
 
 static LONG disp_arg_long(const DispSnap &s, UINT idx, LONG def = 0)
 {
     VARIANT v;
     if (!disp_arg(s, idx, &v)) return def;
+    if (v.vt == VT_I4 || v.vt == VT_INT) return v.lVal;
+    VARIANT ind; tt_VariantInit(&ind);
+    if (FAILED(variant_copy_ind(&ind, &v))) return def;
     VARIANT tmp; tt_VariantInit(&tmp);
-    if (SUCCEEDED(tt_VariantChangeType(&tmp, &v, 0, VT_I4))) return tmp.lVal;
-    return def;
+    LONG out = SUCCEEDED(tt_VariantChangeType(&tmp, &ind, 0, VT_I4)) ? tmp.lVal : def;
+    tt_VariantClear(&ind);
+    return out;
 }
 
 static IDispatch *disp_arg_disp(const DispSnap &s, UINT idx)

@@ -138,6 +138,38 @@ static void test_wbemdisp_dispparams(void)
 
     /* SWbemLocator: bad DISPPARAMS + valid NULL DISPPARAMS on Security_ */
     check_bad_invoke(loc, 1 /* ConnectServer */, DISPATCH_METHOD, noacc, ro, "Locator::ConnectServer");
+
+    /* R1 #1: Unterminated 2 MiB (MAX_WQL_BSTR_CHARS) WCHAR buffer followed by PAGE_NOACCESS guard page */
+    {
+        SIZE_T bstr_bytes = (SIZE_T)(1024u * 1024u) * sizeof(WCHAR);
+        BYTE *base = (BYTE *)VirtualAlloc(NULL, bstr_bytes + 4096, MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(base != NULL, "VirtualAlloc 2MiB+4KiB reserve");
+        if (base) {
+            void *rw = VirtualAlloc(base, bstr_bytes, MEM_COMMIT, PAGE_READWRITE);
+            void *gd = VirtualAlloc(base + bstr_bytes, 4096, MEM_COMMIT, PAGE_NOACCESS);
+            CHECK(rw != NULL && gd != NULL, "VirtualAlloc 2MiB rw + guard");
+            if (rw && gd) {
+                WCHAR *w = (WCHAR *)rw;
+                for (SIZE_T i = 0; i < 1024u * 1024u; i++) w[i] = L'A';
+                VARIANT v1, v2, vres;
+                VariantInit(&v1); VariantInit(&v2); VariantInit(&vres);
+                v1.vt = VT_BSTR;
+                v1.bstrVal = (BSTR)w;
+                DISPPARAMS d1 = { &v1, NULL, 1, 0 };
+                hr = IDispatch_Invoke(loc, 1 /* ConnectServer */, &IID_NULL, 0, DISPATCH_METHOD, &d1, &vres, NULL, NULL);
+                CHECK(hr == DISP_E_TYPEMISMATCH, "Locator unterminated 2MiB VT_BSTR -> 0x%08lx", (unsigned long)hr);
+
+                BSTR bp = (BSTR)w;
+                v2.vt = VT_BSTR | VT_BYREF;
+                v2.pbstrVal = &bp;
+                DISPPARAMS d2 = { &v2, NULL, 1, 0 };
+                hr = IDispatch_Invoke(loc, 1 /* ConnectServer */, &IID_NULL, 0, DISPATCH_METHOD, &d2, &vres, NULL, NULL);
+                CHECK(hr == DISP_E_TYPEMISMATCH, "Locator unterminated 2MiB VT_BSTR|BYREF -> 0x%08lx", (unsigned long)hr);
+            }
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
+    }
+
     {
         VARIANT res;
         VariantInit(&res);
@@ -157,6 +189,43 @@ static void test_wbemdisp_dispparams(void)
             DISPPARAMS dput = { &v, &pp, 1, 1 };
             hr = IDispatch_Invoke(sec, 1, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &dput, NULL, NULL, NULL);
             CHECK(hr == S_OK, "Security::put_ImpersonationLevel hr=0x%08lx", (unsigned long)hr);
+
+            /* R1 #2: Bad VT_BSTR / VT_BSTR|VT_BYREF / page-offset-0 WCHAR* passed to disp_arg_long */
+            {
+                VARIANT vb1, vb2, vb3, vchk;
+                VariantInit(&vb1); VariantInit(&vb2); VariantInit(&vb3); VariantInit(&vchk);
+                vb1.vt = VT_BSTR;
+                vb1.bstrVal = (BSTR)noacc;
+                DISPPARAMS db1 = { &vb1, &pp, 1, 1 };
+                hr = IDispatch_Invoke(sec, 1, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &db1, NULL, NULL, NULL);
+                CHECK(hr == S_OK, "Security::put_Imp bad VT_BSTR no crash hr=0x%08lx", (unsigned long)hr);
+
+                BSTR bad_bp = (BSTR)noacc;
+                vb2.vt = VT_BSTR | VT_BYREF;
+                vb2.pbstrVal = &bad_bp;
+                DISPPARAMS db2 = { &vb2, &pp, 1, 1 };
+                hr = IDispatch_Invoke(sec, 1, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &db2, NULL, NULL, NULL);
+                CHECK(hr == S_OK, "Security::put_Imp bad VT_BSTR|BYREF no crash hr=0x%08lx", (unsigned long)hr);
+
+                BYTE *pg2 = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+                if (pg2) {
+                    VirtualAlloc(pg2, 4096, MEM_COMMIT, PAGE_NOACCESS);
+                    WCHAR *p0 = (WCHAR *)VirtualAlloc(pg2 + 4096, 4096, MEM_COMMIT, PAGE_READWRITE);
+                    if (p0) {
+                        p0[0] = L'2'; p0[1] = 0;
+                        vb3.vt = VT_BSTR;
+                        vb3.bstrVal = (BSTR)p0; /* p0 - 4 lies in PAGE_NOACCESS */
+                        DISPPARAMS db3 = { &vb3, &pp, 1, 1 };
+                        hr = IDispatch_Invoke(sec, 1, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &db3, NULL, NULL, NULL);
+                        CHECK(hr == S_OK, "Security::put_Imp page0 BSTR (prefix unmapped) no crash hr=0x%08lx", (unsigned long)hr);
+                    }
+                    VirtualFree(pg2, 0, MEM_RELEASE);
+                }
+                /* Verify imp_ remained 4 (default preserved on bad BSTR args) */
+                hr = IDispatch_Invoke(sec, 1, &IID_NULL, 0, DISPATCH_PROPERTYGET, NULL, &vchk, NULL, NULL);
+                CHECK(hr == S_OK && vchk.vt == VT_I4 && vchk.lVal == 4, "Security::Imp stayed 4 after bad BSTR args (%ld)", (long)vchk.lVal);
+            }
+
             DISPPARAMS dget = { &v, NULL, 1, 0 };
             hr = IDispatch_Invoke(sec, 1, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dget, &v, NULL, NULL);
             CHECK(hr == S_OK && v.vt == VT_I4 && v.lVal == 4, "Security::get_ImpersonationLevel -> 4");

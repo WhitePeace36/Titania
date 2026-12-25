@@ -355,16 +355,17 @@ bool notify_guess()
     pthread_cond_signal(&nq.cond);
     return true;
 }
-template <class F> void notify_post(F f)
+template <class F> bool notify_post(F f)
 {
     Job *j = new (std::nothrow) FnJob<F>(f);
-    if (!j) return;
+    if (!j) return false;
     pthread_mutex_lock(&nq.lock);
-    if (!nq.started) { pthread_mutex_unlock(&nq.lock); delete j; return; }   /* nobody listens */
+    if (!nq.started) { pthread_mutex_unlock(&nq.lock); delete j; return false; }   /* nobody listens */
     if (nq.tail) nq.tail->next = j; else nq.head = j;
     nq.tail = j;
     pthread_cond_signal(&nq.cond);
     pthread_mutex_unlock(&nq.lock);
+    return true;
 }
 
 /* ------------------------------------------------------------------ devices (fed by the backend) */
@@ -1436,7 +1437,7 @@ template <class F> void session_notify(Session *s, F f)
         if (s->events.empty()) return;
     }
     session_addref(s);
-    notify_post([s, f]() {
+    if (!notify_post([s, f]() {
         std::vector<AudioComRef<IAudioSessionEvents>> cbs;
         pthread_mutex_lock(&sess_lock);
         cbs.reserve(s->events.size());
@@ -1444,7 +1445,7 @@ template <class F> void session_notify(Session *s, F f)
         pthread_mutex_unlock(&sess_lock);
         for (auto &b : cbs) { tt::AppCall app; f(b->p); }
         session_release(s);
-    });
+    })) session_release(s);
 }
 void session_volume_changed(Session *s, const GUID *ctx)
 {
