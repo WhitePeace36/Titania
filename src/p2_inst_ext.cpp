@@ -26,6 +26,7 @@
 #include "util/file_save.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
 #include "com.h"
 #include "util/k32_alloc.h"
 
@@ -1645,11 +1646,14 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
     HRESULT WINAPI IsEqual(IAssemblyName_ *other, DWORD flags) override
     {
         (void)flags;
-        if (!other) return E_INVALIDARG;
+        if (!other || !tt_probe_com_slots(other, {6}, false)) return E_INVALIDARG;
         WCHAR b1[1024] = {}, b2[1024] = {};
         DWORD c1 = 1024, c2 = 1024;
-        if (failed_hr(GetDisplayName(b1, &c1, 0)) || failed_hr(other->GetDisplayName(b2, &c2, 0)))
-            return S_FALSE;
+        if (failed_hr(GetDisplayName(b1, &c1, 0))) return S_FALSE;
+        HRESULT hr2;
+        { tt::AppCall app; hr2 = other->GetDisplayName(b2, &c2, 0); }
+        if (failed_hr(hr2)) return S_FALSE;
+        b2[1023] = 0;
         return ieq_u16(u16str((const char16_t *)b1), u16str((const char16_t *)b2)) ? S_OK : S_FALSE;
     }
 
@@ -3377,7 +3381,10 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
 
 static HRESULT create_mstask_scheduler(const GUID &iid, void **out)
 {
-    auto *s = new MsTaskSchedulerImpl();
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    auto *s = new (std::nothrow) MsTaskSchedulerImpl();
+    if (!s) return E_OUTOFMEMORY;
     HRESULT hr = s->QueryInterface(iid, out);
     s->Release();
     return hr;

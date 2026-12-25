@@ -14,6 +14,7 @@
 #include "oleauto.h"
 #include "com_moniker.h"
 #include "util/com_alloc.h"
+#include "util/com_slots.h"
 #include "util/fnv1a.h"
 #include <cstring>
 #include <pthread.h>
@@ -1135,7 +1136,7 @@ static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, v
         WORD vt_empty = 0;
         memcpy(pvarArgOut, &vt_empty, sizeof vt_empty);
     }
-    if (!pMk) return E_INVALIDARG_;
+    if (!pMk || !tt_probe_com_slots(pMk, {20}, false)) return E_INVALIDARG_;
     if (pchOptions) {
         std::u16string opts;
         if (!read_guest_wstr_web(pchOptions, opts)) return E_INVALIDARG_;
@@ -1145,7 +1146,8 @@ static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, v
     ttcom::IBindCtx *bc = nullptr;
     if (cbc) cbc(0, &bc);
     WCHAR *dn = nullptr;
-    HRESULT hr = pMk->GetDisplayName(bc, nullptr, &dn);
+    HRESULT hr;
+    { tt::AppCall app; hr = pMk->GetDisplayName(bc, nullptr, &dn); }
     if (dn) tt_CoTaskMemFree(dn);
     if (bc) bc->Release();
     if (FAILED(hr)) return hr;

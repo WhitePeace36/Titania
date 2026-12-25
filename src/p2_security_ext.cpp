@@ -2442,71 +2442,147 @@ static bool rdn_needs_escape(char16_t ch)
            ch == u'<' || ch == u'>' || ch == u';' || ch == u'=' || ch == u'\n' || ch == u'\r';
 }
 
+static constexpr DWORD kMaxRdnChars_ = 65536u;
+
+struct RdnFreeBuf {
+    void *p = nullptr;
+    ~RdnFreeBuf() { free(p); }
+    void *alloc(size_t n) { free(p); p = n ? malloc(n) : nullptr; return p; }
+};
+
+static bool rdn_ranges_overlap(const void *a, size_t alen, const void *b, size_t blen)
+{
+    if (!alen || !blen) return false;
+    uintptr_t a0 = (uintptr_t)a, b0 = (uintptr_t)b;
+    return a0 < b0 + blen && b0 < a0 + alen;
+}
+
 static WINAPI DWORD tt_DsQuoteRdnValueW(DWORD cUnquoted, const WCHAR *psUnquoted,
                                         DWORD *pcQuoted, WCHAR *psQuoted)
 {
     if (!pcQuoted || !tt_mem_writable(pcQuoted, sizeof(*pcQuoted))) return ERROR_INVALID_PARAMETER;
+    if (cUnquoted > kMaxRdnChars_) return ERROR_INVALID_PARAMETER;
+    size_t rbytes = 0;
     if (cUnquoted > 0) {
-        size_t rbytes = 0;
         if (!psUnquoted || !tt::checked_mul((size_t)cUnquoted, sizeof(WCHAR), &rbytes) ||
             !tt_mem_readable(psUnquoted, rbytes))
             return ERROR_INVALID_PARAMETER;
     }
-    std::u16string out;
-    out.reserve((size_t)cUnquoted + 8);
     bool needs_quote = false;
     if (cUnquoted > 0 && (psUnquoted[0] == u' ' || psUnquoted[0] == u'#' || psUnquoted[cUnquoted - 1] == u' '))
         needs_quote = true;
-    for (DWORD i = 0; i < cUnquoted && !needs_quote; i++) {
-        if (rdn_needs_escape(psUnquoted[i])) needs_quote = true;
+    size_t extra = 0;
+    for (DWORD i = 0; i < cUnquoted; i++) {
+        char16_t ch = psUnquoted[i];
+        if (!needs_quote && rdn_needs_escape(ch)) needs_quote = true;
+        if (ch == u'"' || ch == u'\\') extra++;
     }
-    if (!needs_quote) {
-        if (cUnquoted > 0) out.assign((const char16_t *)psUnquoted, cUnquoted);
-    } else {
-        out.push_back(u'"');
-        for (DWORD i = 0; i < cUnquoted; i++) {
-            char16_t ch = psUnquoted[i];
-            if (ch == u'"' || ch == u'\\') out.push_back(u'\\');
-            out.push_back(ch);
-        }
-        out.push_back(u'"');
-    }
-    DWORD need = (DWORD)out.size();
+    size_t need_sz = cUnquoted;
+    if (needs_quote && !tt::checked_add(need_sz, extra + 2, &need_sz)) return ERROR_NOT_ENOUGH_MEMORY;
+    if (need_sz > (size_t)UINT32_MAX) return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD need = (DWORD)need_sz;
     if (!psQuoted || *pcQuoted < need) {
         *pcQuoted = need;
         return ERR_BUFFER_OVERFLOW_;
     }
+    if (need == 0) {
+        *pcQuoted = 0;
+        return ERROR_SUCCESS;
+    }
     size_t wbytes = 0;
-    if (need > 0 && (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes) || !tt_mem_writable(psQuoted, wbytes)))
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes) || !tt_mem_writable(psQuoted, wbytes))
         return ERROR_INVALID_PARAMETER;
-    if (need > 0) memcpy(psQuoted, out.data(), wbytes);
-    *pcQuoted = need;
+
+    WCHAR sbuf[256];
+    RdnFreeBuf heap;
+    bool overlap = rdn_ranges_overlap(psUnquoted, rbytes, psQuoted, wbytes);
+    WCHAR *dst = psQuoted;
+    if (overlap) {
+        if (need <= 256) dst = sbuf;
+        else {
+            dst = (WCHAR *)heap.alloc(wbytes);
+            if (!dst) return ERROR_NOT_ENOUGH_MEMORY;
+        }
+    }
+
+    DWORD pos = 0;
+    if (!needs_quote) {
+        memcpy(dst, psUnquoted, rbytes);
+        pos = cUnquoted;
+    } else {
+        dst[pos++] = u'"';
+        for (DWORD i = 0; i < cUnquoted && pos + 1 < need; i++) {
+            char16_t ch = psUnquoted[i];
+            if ((ch == u'"' || ch == u'\\') && pos + 2 < need) dst[pos++] = u'\\';
+            dst[pos++] = ch;
+        }
+        if (pos < need) dst[pos++] = u'"';
+    }
+    if (overlap) memcpy(psQuoted, dst, (size_t)pos * sizeof(WCHAR));
+    *pcQuoted = pos;
+    return ERROR_SUCCESS;
+}
+
+static DWORD ds_rdn_convert_a(DWORD cIn, const char *psIn, DWORD *pcOut, char *psOut,
+                              DWORD (WINAPI *wfn)(DWORD, const WCHAR *, DWORD *, WCHAR *))
+{
+    if (!pcOut || !tt_mem_writable(pcOut, sizeof(*pcOut))) return ERROR_INVALID_PARAMETER;
+    if (cIn > kMaxRdnChars_) return ERROR_INVALID_PARAMETER;
+    if (cIn > 0 && (!psIn || !tt_mem_readable(psIn, cIn))) return ERROR_INVALID_PARAMETER;
+    if (cIn == 0) {
+        *pcOut = 0;
+        return psOut ? ERROR_SUCCESS : ERR_BUFFER_OVERFLOW_;
+    }
+    int wlen = tt_acp_to_utf16(psIn, (int)cIn, nullptr, 0);
+    if (wlen < 0) return ERROR_INVALID_PARAMETER;
+    RdnFreeBuf win_buf, wout_buf, aout_buf;
+    WCHAR *wbuf = nullptr;
+    int wgot = 0;
+    if (wlen > 0) {
+        size_t wb = 0;
+        if (!tt::checked_mul((size_t)wlen, sizeof(WCHAR), &wb)) return ERROR_NOT_ENOUGH_MEMORY;
+        wbuf = (WCHAR *)win_buf.alloc(wb);
+        if (!wbuf) return ERROR_NOT_ENOUGH_MEMORY;
+        wgot = tt_acp_to_utf16(psIn, (int)cIn, wbuf, wlen);
+        if (wgot < 0) return ERROR_INVALID_PARAMETER;
+    }
+    DWORD wout_len = 0;
+    DWORD rc = wfn((DWORD)wgot, wbuf, &wout_len, nullptr);
+    if (rc != ERROR_SUCCESS && rc != ERR_BUFFER_OVERFLOW_) return rc;
+    WCHAR *wout = nullptr;
+    if (wout_len > 0) {
+        size_t qbytes = 0;
+        if (!tt::checked_mul((size_t)wout_len, sizeof(WCHAR), &qbytes)) return ERROR_NOT_ENOUGH_MEMORY;
+        wout = (WCHAR *)wout_buf.alloc(qbytes);
+        if (!wout) return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    WCHAR dummy = 0;
+    rc = wfn((DWORD)wgot, wbuf, &wout_len, wout ? wout : &dummy);
+    if (rc != ERROR_SUCCESS) return rc;
+    int alen = wout_len ? tt_utf16_to_acp(wout, (int)wout_len, nullptr, 0) : 0;
+    if (alen < 0) return ERROR_INVALID_PARAMETER;
+    DWORD need = (DWORD)alen;
+    if (!psOut || *pcOut < need) {
+        *pcOut = need;
+        return ERR_BUFFER_OVERFLOW_;
+    }
+    if (need > 0) {
+        if (!tt_mem_writable(psOut, need)) return ERROR_INVALID_PARAMETER;
+        char *aout = (char *)aout_buf.alloc(need);
+        if (!aout) return ERROR_NOT_ENOUGH_MEMORY;
+        int agot = tt_utf16_to_acp(wout, (int)wout_len, aout, alen);
+        if (agot < 0) return ERROR_INVALID_PARAMETER;
+        memcpy(psOut, aout, (size_t)agot);
+        need = (DWORD)agot;
+    }
+    *pcOut = need;
     return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_DsQuoteRdnValueA(DWORD cUnquoted, const char *psUnquoted,
                                         DWORD *pcQuoted, char *psQuoted)
 {
-    if (!pcQuoted || !tt_mem_writable(pcQuoted, sizeof(*pcQuoted))) return ERROR_INVALID_PARAMETER;
-    if (cUnquoted > 0 && (!psUnquoted || !tt_mem_readable(psUnquoted, cUnquoted)))
-        return ERROR_INVALID_PARAMETER;
-    std::u16string u = cUnquoted ? tt_acp_to_u16(std::string(psUnquoted, cUnquoted)) : std::u16string{};
-    DWORD qlen = 0;
-    DWORD rc = tt_DsQuoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &qlen, nullptr);
-    if (rc != ERROR_SUCCESS && rc != ERR_BUFFER_OVERFLOW_) return rc;
-    std::vector<WCHAR> wout(qlen ? qlen : 1);
-    rc = tt_DsQuoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &qlen, wout.data());
-    if (rc != ERROR_SUCCESS) return rc;
-    std::string aout = tt_u16_to_acp(std::u16string((const char16_t *)wout.data(), qlen));
-    DWORD need = (DWORD)aout.size();
-    if (!psQuoted || *pcQuoted < need) {
-        *pcQuoted = need;
-        return ERR_BUFFER_OVERFLOW_;
-    }
-    if (need > 0 && !tt_mem_writable(psQuoted, need)) return ERROR_INVALID_PARAMETER;
-    if (need > 0) memcpy(psQuoted, aout.data(), need);
-    *pcQuoted = need;
-    return ERROR_SUCCESS;
+    return ds_rdn_convert_a(cUnquoted, psUnquoted, pcQuoted, psQuoted, tt_DsQuoteRdnValueW);
 }
 
 static int hex_val_u16(char16_t ch)
@@ -2521,70 +2597,77 @@ static WINAPI DWORD tt_DsUnquoteRdnValueW(DWORD cQuoted, const WCHAR *psQuoted,
                                           DWORD *pcUnquoted, WCHAR *psUnquoted)
 {
     if (!pcUnquoted || !tt_mem_writable(pcUnquoted, sizeof(*pcUnquoted))) return ERROR_INVALID_PARAMETER;
+    if (cQuoted > kMaxRdnChars_) return ERROR_INVALID_PARAMETER;
+    size_t rbytes = 0;
     if (cQuoted > 0) {
-        size_t rbytes = 0;
         if (!psQuoted || !tt::checked_mul((size_t)cQuoted, sizeof(WCHAR), &rbytes) ||
             !tt_mem_readable(psQuoted, rbytes))
             return ERROR_INVALID_PARAMETER;
     }
-    std::u16string out;
-    out.reserve(cQuoted);
-    DWORD i = 0, end = cQuoted;
+    DWORD start = 0, end = cQuoted;
     if (cQuoted >= 2 && psQuoted[0] == u'"' && psQuoted[cQuoted - 1] == u'"') {
-        i = 1;
+        start = 1;
         end = cQuoted - 1;
     }
-    while (i < end) {
+    DWORD need = 0;
+    for (DWORD i = start; i < end; ) {
+        char16_t ch = psQuoted[i++];
+        if (ch == u'\\' && i < end) {
+            int h1 = hex_val_u16(psQuoted[i]);
+            int h2 = (i + 1 < end) ? hex_val_u16(psQuoted[i + 1]) : -1;
+            i += (h1 >= 0 && h2 >= 0) ? 2u : 1u;
+        }
+        need++;
+    }
+    if (!psUnquoted || *pcUnquoted < need) {
+        *pcUnquoted = need;
+        return ERR_BUFFER_OVERFLOW_;
+    }
+    if (need == 0) {
+        *pcUnquoted = 0;
+        return ERROR_SUCCESS;
+    }
+    size_t wbytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes) || !tt_mem_writable(psUnquoted, wbytes))
+        return ERROR_INVALID_PARAMETER;
+
+    WCHAR sbuf[256];
+    RdnFreeBuf heap;
+    bool overlap = rdn_ranges_overlap(psQuoted, rbytes, psUnquoted, wbytes);
+    WCHAR *dst = psUnquoted;
+    if (overlap) {
+        if (need <= 256) dst = sbuf;
+        else {
+            dst = (WCHAR *)heap.alloc(wbytes);
+            if (!dst) return ERROR_NOT_ENOUGH_MEMORY;
+        }
+    }
+
+    DWORD pos = 0;
+    for (DWORD i = start; i < end && pos < need; ) {
         char16_t ch = psQuoted[i++];
         if (ch == u'\\' && i < end) {
             int h1 = hex_val_u16(psQuoted[i]);
             int h2 = (i + 1 < end) ? hex_val_u16(psQuoted[i + 1]) : -1;
             if (h1 >= 0 && h2 >= 0) {
-                out.push_back((char16_t)((h1 << 4) | h2));
+                dst[pos++] = (WCHAR)((h1 << 4) | h2);
                 i += 2;
             } else {
-                out.push_back(psQuoted[i++]);
+                dst[pos++] = psQuoted[i++];
             }
         } else {
-            out.push_back(ch);
+            dst[pos++] = ch;
         }
     }
-    DWORD need = (DWORD)out.size();
-    if (!psUnquoted || *pcUnquoted < need) {
-        *pcUnquoted = need;
-        return ERR_BUFFER_OVERFLOW_;
-    }
-    size_t wbytes = 0;
-    if (need > 0 && (!tt::checked_mul((size_t)need, sizeof(WCHAR), &wbytes) || !tt_mem_writable(psUnquoted, wbytes)))
-        return ERROR_INVALID_PARAMETER;
-    if (need > 0) memcpy(psUnquoted, out.data(), wbytes);
-    *pcUnquoted = need;
+    if (overlap) memcpy(psUnquoted, dst, (size_t)pos * sizeof(WCHAR));
+    *pcUnquoted = pos;
     return ERROR_SUCCESS;
 }
 
 static WINAPI DWORD tt_DsUnquoteRdnValueA(DWORD cQuoted, const char *psQuoted,
                                           DWORD *pcUnquoted, char *psUnquoted)
 {
-    if (!pcUnquoted || !tt_mem_writable(pcUnquoted, sizeof(*pcUnquoted))) return ERROR_INVALID_PARAMETER;
-    if (cQuoted > 0 && (!psQuoted || !tt_mem_readable(psQuoted, cQuoted)))
-        return ERROR_INVALID_PARAMETER;
-    std::u16string u = cQuoted ? tt_acp_to_u16(std::string(psQuoted, cQuoted)) : std::u16string{};
-    DWORD ulen = 0;
-    DWORD rc = tt_DsUnquoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &ulen, nullptr);
-    if (rc != ERROR_SUCCESS && rc != ERR_BUFFER_OVERFLOW_) return rc;
-    std::vector<WCHAR> wout(ulen ? ulen : 1);
-    rc = tt_DsUnquoteRdnValueW((DWORD)u.size(), (const WCHAR *)u.data(), &ulen, wout.data());
-    if (rc != ERROR_SUCCESS) return rc;
-    std::string aout = tt_u16_to_acp(std::u16string((const char16_t *)wout.data(), ulen));
-    DWORD need = (DWORD)aout.size();
-    if (!psUnquoted || *pcUnquoted < need) {
-        *pcUnquoted = need;
-        return ERR_BUFFER_OVERFLOW_;
-    }
-    if (need > 0 && !tt_mem_writable(psUnquoted, need)) return ERROR_INVALID_PARAMETER;
-    if (need > 0) memcpy(psUnquoted, aout.data(), need);
-    *pcUnquoted = need;
-    return ERROR_SUCCESS;
+    return ds_rdn_convert_a(cQuoted, psQuoted, pcUnquoted, psUnquoted, tt_DsUnquoteRdnValueW);
 }
 
 static WINAPI DWORD tt_DsGetRdnW(const WCHAR **ppDN, DWORD *pcDN,

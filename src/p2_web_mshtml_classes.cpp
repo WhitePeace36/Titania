@@ -2089,7 +2089,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             auto keep = o_->cur_moniker_;
             pthread_mutex_unlock(&o_->mu_);
             if (!keep) return E_UNEXPECTED_m;
-            keep->AddRef();
+            { tt::AppCall app; keep->AddRef(); }
             *ppimkName = keep.get();
             return S_OK;
         }
@@ -2122,7 +2122,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             pthread_mutex_lock(&o_->mu_);
             auto keep = o_->client_site_;
             pthread_mutex_unlock(&o_->mu_);
-            if (keep) { keep->AddRef(); *ppClientSite = keep.get(); }
+            if (keep) { { tt::AppCall app; keep->AddRef(); } *ppClientSite = keep.get(); }
             return S_OK;
         }
         HRESULT WINAPI SetHostNames(const WCHAR *app, const WCHAR *obj) override
@@ -2479,7 +2479,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             auto keep = o_->site_;
             pthread_mutex_unlock(&o_->mu_);
             if (!keep) return E_FAIL;
-            return keep->QueryInterface(giid, ppvSite);
+            HRESULT hr;
+            { tt::AppCall app; hr = keep->QueryInterface(giid, ppvSite); }
+            return hr;
         }
     };
 
@@ -4705,7 +4707,10 @@ class HtmlPopupObj final : public IHTMLPopup_m {
             pthread_mutex_lock(&o_->mu_);
             auto keep = o_->site_;
             pthread_mutex_unlock(&o_->mu_);
-            return keep ? keep->QueryInterface(giid, ppv) : E_FAIL;
+            if (!keep) return E_FAIL;
+            HRESULT hr;
+            { tt::AppCall app; hr = keep->QueryInterface(giid, ppv); }
+            return hr;
         }
     };
     SiteSub site_sub_;
@@ -7662,7 +7667,10 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_); auto keep = o_->site_; pthread_mutex_unlock(&o_->mu_);
-            return keep ? keep->QueryInterface(giid, ppv) : E_FAIL;
+            if (!keep) return E_FAIL;
+            HRESULT hr;
+            { tt::AppCall app; hr = keep->QueryInterface(giid, ppv); }
+            return hr;
         }
     };
     PersistSub persist_;
@@ -7760,7 +7768,10 @@ class GenericWebObj final : public IDispatch {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_); auto keep = o_->site_; pthread_mutex_unlock(&o_->mu_);
-            return keep ? keep->QueryInterface(giid, ppv) : E_FAIL;
+            if (!keep) return E_FAIL;
+            HRESULT hr;
+            { tt::AppCall app; hr = keep->QueryInterface(giid, ppv); }
+            return hr;
         }
     };
     struct CmdSub final : public IOleCommandTarget_m {

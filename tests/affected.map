@@ -13107,3 +13107,10 @@ src/ole32_comcat.cpp                 ^test_h11_w3a_msi_ole_1440\b
 src/ole32_ext.cpp                    ^test_h11_w3a_msi_ole_1440\b
 src/ole32_ole.cpp                    ^test_h11_w3a_msi_ole_1440\b
 tests/test_h11_w3a_msi_ole_1440.c    ^test_h11_w3a_msi_ole_1440\b
+# test_h11_w2b_p2_sats_1440: Hunt-11 Wave 2B P2 satellites (H11O-4, H11O-5, H11O-8)
+src/p2_security_ext.cpp              ^test_h11_w2b_p2_sats_1440\b
+src/p2_inst_ext.cpp                  ^test_h11_w2b_p2_sats_1440\b
+src/p2_web_ext.cpp                   ^test_h11_w2b_p2_sats_1440\b
+src/p2_web_ifaces.cpp                ^test_h11_w2b_p2_sats_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_h11_w2b_p2_sats_1440\b
+tests/test_h11_w2b_p2_sats_1440.c    ^test_h11_w2b_p2_sats_1440\b

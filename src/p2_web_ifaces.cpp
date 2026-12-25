@@ -29,6 +29,8 @@
 #include "p2_web_ifaces.h"
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/com_slots.h"
+#include "util/com_box.h"
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "com.h"
@@ -176,7 +178,7 @@ template <class T>
 struct ComHolder {
     T *ptr;
     explicit ComHolder(T *p) : ptr(p) {}
-    ~ComHolder() { if (ptr) { tt::AppCall app; ptr->Release(); } }
+    ~ComHolder() { tt::com_release_safe(ptr); }
 };
 
 template <class T>
@@ -1089,17 +1091,8 @@ public:
         return fn(nullptr, reinterpret_cast<const WCHAR *>(name.c_str()), ppmk);
     }
 
-    HRESULT WINAPI MonikerBindToStorage(ttcom::IMoniker *pMk, ttcom::IBindCtx *pBC,
-                                        IUnknown *pBSC, const GUID &riid, void **ppvObj) override
+    static HRESULT prepare_bind_ctx(ttcom::IBindCtx *pBC, IUnknown *pBSC, ComRef<ttcom::IBindCtx> &bc)
     {
-        if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_POINTER_;
-        *ppvObj = nullptr;
-        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_POINTER_;
-        if (!probe_vtable(pMk, 10)) return E_INVALIDARG_;
-        if (pBC && !probe_vtable(pBC, 13)) return E_INVALIDARG_;
-        if (pBSC && !probe_vtable(pBSC, 3)) return E_INVALIDARG_;
-
-        ComRef<ttcom::IBindCtx> bc;
         if (pBC) {
             bc.reset(pBC, true);
             if (pBSC) {
@@ -1107,14 +1100,41 @@ public:
                     tt_builtin_lookup("urlmon", "RegisterBindStatusCallback"));
                 if (reg) reg(bc.get(), pBSC, nullptr, 0);
             }
-        } else {
+            return S_OK;
+        }
+        ttcom::IBindCtx *nbc = nullptr;
+        if (pBSC) {
             auto create_bc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IUnknown *, IUnknown *, ttcom::IBindCtx **)>(
                 tt_builtin_lookup("urlmon", "CreateAsyncBindCtx"));
-            ttcom::IBindCtx *nbc = nullptr;
             if (!create_bc || create_bc(0, pBSC, nullptr, &nbc) < 0 || !nbc) return E_FAIL_;
-            bc.reset(nbc, false);
+        } else {
+            auto create_bc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>(
+                tt_builtin_lookup("ole32", "CreateBindCtx"));
+            if (!create_bc || create_bc(0, &nbc) < 0 || !nbc) return E_FAIL_;
         }
-        return pMk->BindToStorage(bc.get(), nullptr, riid, ppvObj);
+        bc.reset(nbc, false);
+        return S_OK;
+    }
+
+    HRESULT WINAPI MonikerBindToStorage(ttcom::IMoniker *pMk, ttcom::IBindCtx *pBC,
+                                        IUnknown *pBSC, const GUID &riid, void **ppvObj) override
+    {
+        if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_POINTER_;
+        *ppvObj = nullptr;
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
+        GUID giid{};
+        memcpy(&giid, piid, sizeof(GUID));
+        if (!tt_probe_com_slots(pMk, {9}, false)) return E_INVALIDARG_;
+        if (pBC && !tt_probe_com_slots(pBC, {9, 10})) return E_INVALIDARG_;
+        if (pBSC && !tt_probe_com_slots(pBSC, {})) return E_INVALIDARG_;
+
+        ComRef<ttcom::IBindCtx> bc;
+        HRESULT bhr = prepare_bind_ctx(pBC, pBSC, bc);
+        if (bhr < 0) return bhr;
+        HRESULT hr;
+        { tt::AppCall app; hr = pMk->BindToStorage(bc.get(), nullptr, giid, ppvObj); }
+        return hr;
     }
 
     HRESULT WINAPI MonikerBindToObject(ttcom::IMoniker *pMk, ttcom::IBindCtx *pBC,
@@ -1122,27 +1142,20 @@ public:
     {
         if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_POINTER_;
         *ppvObj = nullptr;
-        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_POINTER_;
-        if (!probe_vtable(pMk, 10)) return E_INVALIDARG_;
-        if (pBC && !probe_vtable(pBC, 13)) return E_INVALIDARG_;
-        if (pBSC && !probe_vtable(pBSC, 3)) return E_INVALIDARG_;
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
+        GUID giid{};
+        memcpy(&giid, piid, sizeof(GUID));
+        if (!tt_probe_com_slots(pMk, {8}, false)) return E_INVALIDARG_;
+        if (pBC && !tt_probe_com_slots(pBC, {9, 10})) return E_INVALIDARG_;
+        if (pBSC && !tt_probe_com_slots(pBSC, {})) return E_INVALIDARG_;
 
         ComRef<ttcom::IBindCtx> bc;
-        if (pBC) {
-            bc.reset(pBC, true);
-            if (pBSC) {
-                auto reg = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IBindCtx *, IUnknown *, IUnknown **, DWORD)>(
-                    tt_builtin_lookup("urlmon", "RegisterBindStatusCallback"));
-                if (reg) reg(bc.get(), pBSC, nullptr, 0);
-            }
-        } else {
-            auto create_bc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IUnknown *, IUnknown *, ttcom::IBindCtx **)>(
-                tt_builtin_lookup("urlmon", "CreateAsyncBindCtx"));
-            ttcom::IBindCtx *nbc = nullptr;
-            if (!create_bc || create_bc(0, pBSC, nullptr, &nbc) < 0 || !nbc) return E_FAIL_;
-            bc.reset(nbc, false);
-        }
-        return pMk->BindToObject(bc.get(), nullptr, riid, ppvObj);
+        HRESULT bhr = prepare_bind_ctx(pBC, pBSC, bc);
+        if (bhr < 0) return bhr;
+        HRESULT hr;
+        { tt::AppCall app; hr = pMk->BindToObject(bc.get(), nullptr, giid, ppvObj); }
+        return hr;
     }
 };
 
@@ -1490,7 +1503,10 @@ public:
 
 static HRESULT create_softdist_ext(const GUID &iid, void **out)
 {
-    auto *obj = new SoftDistExtObj(nullptr);
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+    *out = nullptr;
+    auto *obj = new (std::nothrow) SoftDistExtObj(nullptr);
+    if (!obj) return E_OUTOFMEMORY_;
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
     return hr;
@@ -3168,7 +3184,7 @@ public:
         auto finish_get = [&](IDispatch *h, HRESULT hr) -> HRESULT {
             if (hr >= 0) {
                 if (res) { res->vt = VT_DISPATCH; res->pdispVal = h; }
-                else if (h) h->Release();
+                else if (h) tt::com_release_safe(h);
             }
             return hr;
         };
@@ -3225,8 +3241,10 @@ public:
                 pValue->pdispVal = nullptr;
             } else if (probe_vtable(pValue->punkVal, 3)) {
                 IDispatch *disp = nullptr;
-                if (pValue->punkVal->QueryInterface(IID_IDispatch_, reinterpret_cast<void **>(&disp)) >= 0 && disp) {
-                    pValue->punkVal->Release();
+                HRESULT qhr = E_NOINTERFACE_;
+                { tt::AppCall app; qhr = pValue->punkVal->QueryInterface(IID_IDispatch_, reinterpret_cast<void **>(&disp)); }
+                if (qhr >= 0 && disp) {
+                    tt::com_release_safe(pValue->punkVal);
                     pValue->vt = VT_DISPATCH;
                     pValue->pdispVal = disp;
                 }
@@ -3487,7 +3505,9 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
                 qname = utf8_to_u16(reinterpret_cast<const char *>(cur->ns->prefix)) + u":" + local;
             }
             if (vb_ch) {
-                ComRef<StandaloneSAXAttributes> bag(new StandaloneSAXAttributes(), false);
+                auto *bag_raw = new (std::nothrow) StandaloneSAXAttributes();
+                if (!bag_raw) return E_OUTOFMEMORY_;
+                ComRef<StandaloneSAXAttributes> bag(bag_raw, false);
                 if (ns_prefixes) {
                     for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
                         std::u16string aq = ns->prefix ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(ns->prefix))) : u"xmlns";
@@ -5039,7 +5059,7 @@ public:
         if (index >= 0 && (size_t)index < items_.size()) raw = items_[(size_t)index].get();
         pthread_mutex_unlock(&mu_);
         if (!raw) return S_FALSE;
-        raw->AddRef();
+        if (!tt::com_addref_safe(raw)) return E_FAIL_;
         *error = raw;
         return S_OK;
     }
@@ -5059,7 +5079,7 @@ public:
         if (pos_ < items_.size()) raw = items_[pos_++].get();
         pthread_mutex_unlock(&mu_);
         if (!raw) return S_FALSE;
-        raw->AddRef();
+        if (!tt::com_addref_safe(raw)) return E_FAIL_;
         *error = raw;
         return S_OK;
     }
@@ -5078,7 +5098,11 @@ public:
         std::vector<ComRef<IDispatch>> disp;
         for (auto *u : raw) {
             IDispatch *d = nullptr;
-            if (u && u->QueryInterface(IID_IDispatch_, (void **)&d) >= 0 && d) disp.emplace_back(d, false);
+            if (u && probe_vtable(u, 3)) {
+                HRESULT qhr = E_NOINTERFACE_;
+                { tt::AppCall app; qhr = u->QueryInterface(IID_IDispatch_, (void **)&d); }
+                if (qhr >= 0 && d) disp.emplace_back(d, false);
+            }
         }
         auto *e = new (std::nothrow) DispatchVariantEnum(std::move(disp));
         if (!e) { *ppunk = nullptr; return E_OUTOFMEMORY_; }
@@ -5193,10 +5217,22 @@ public:
 
 static HRESULT create_dso_control(const GUID &iid, void **out)
 {
-    auto *obj = new DSOControlObj(nullptr);
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+    *out = nullptr;
+    auto *obj = new (std::nothrow) DSOControlObj(nullptr);
+    if (!obj) return E_OUTOFMEMORY_;
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
     return hr;
+}
+
+template <class Iface, class Impl, class... Args>
+static HRESULT qi_make(void **out, Args &&...args)
+{
+    auto *o = new (std::nothrow) Impl(std::forward<Args>(args)...);
+    if (!o) return E_OUTOFMEMORY_;
+    *out = static_cast<Iface *>(o);
+    return S_OK;
 }
 
 } // namespace tt_p2_web_ifaces
@@ -5222,10 +5258,7 @@ HRESULT tt_p2_web_uri_qi(tt::IUnknown *owner, void *iuri_or_null, const GUID &ii
     HRESULT hr = S_OK;
     GUID giid{};
     if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
-    if (giid == IID_IUriBuilderFactory) {
-        *out = static_cast<IUriBuilderFactory *>(new UriBuilderFactoryObj(owner, iuri_or_null));
-        return S_OK;
-    }
+    if (giid == IID_IUriBuilderFactory) return qi_make<IUriBuilderFactory, UriBuilderFactoryObj>(out, owner, iuri_or_null);
     return E_NOINTERFACE_;
 }
 
@@ -5234,18 +5267,9 @@ HRESULT tt_p2_web_secmgr_qi(tt::IUnknown *owner, const WCHAR *origin_url, const 
     HRESULT hr = S_OK;
     GUID giid{};
     if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
-    if (giid == IID_IInternetHostSecurityManager) {
-        *out = static_cast<IInternetHostSecurityManager *>(new HostSecurityManagerObj(owner, origin_url));
-        return S_OK;
-    }
-    if (giid == IID_IWindowForBindingUI || giid == IID_IHttpSecurity) {
-        *out = static_cast<IHttpSecurity *>(new HttpSecurityObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_IBindHost) {
-        *out = static_cast<IBindHost *>(new BindHostObj(owner));
-        return S_OK;
-    }
+    if (giid == IID_IInternetHostSecurityManager) return qi_make<IInternetHostSecurityManager, HostSecurityManagerObj>(out, owner, origin_url);
+    if (giid == IID_IWindowForBindingUI || giid == IID_IHttpSecurity) return qi_make<IHttpSecurity, HttpSecurityObj>(out, owner);
+    if (giid == IID_IBindHost) return qi_make<IBindHost, BindHostObj>(out, owner);
     return E_NOINTERFACE_;
 }
 
@@ -5256,22 +5280,10 @@ HRESULT tt_p2_web_moniker_proto_qi(tt::IUnknown *owner, const WCHAR *url, DWORD 
     HRESULT hr = S_OK;
     GUID giid{};
     if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
-    if (giid == IID_IBindHost) {
-        *out = static_cast<IBindHost *>(new BindHostObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_IMonikerProp) {
-        *out = static_cast<IMonikerProp *>(new MonikerPropObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_IBindProtocol) {
-        *out = static_cast<IBindProtocol *>(new BindProtocolObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_ISoftDistExt) {
-        *out = static_cast<ISoftDistExt *>(new SoftDistExtObj(owner));
-        return S_OK;
-    }
+    if (giid == IID_IBindHost) return qi_make<IBindHost, BindHostObj>(out, owner);
+    if (giid == IID_IMonikerProp) return qi_make<IMonikerProp, MonikerPropObj>(out, owner);
+    if (giid == IID_IBindProtocol) return qi_make<IBindProtocol, BindProtocolObj>(out, owner);
+    if (giid == IID_ISoftDistExt) return qi_make<ISoftDistExt, SoftDistExtObj>(out, owner);
     return tt_p2_web_binding_qi(owner, url, status_code, content_type, raw_headers, giid, out);
 }
 
@@ -5282,22 +5294,10 @@ HRESULT tt_p2_web_binding_qi(tt::IUnknown *owner, const WCHAR *url, DWORD status
     HRESULT hr = S_OK;
     GUID giid{};
     if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
-    if (giid == IID_IWinInetInfo || giid == IID_IWinInetHttpInfo) {
-        *out = static_cast<IWinInetHttpInfo *>(new WinInetHttpInfoObj(owner, url, status_code, content_type, raw_headers));
-        return S_OK;
-    }
-    if (giid == IID_IWinInetHttpTimeouts) {
-        *out = static_cast<IWinInetHttpTimeouts *>(new WinInetHttpTimeoutsObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_IGetBindHandle) {
-        *out = static_cast<IGetBindHandle *>(new GetBindHandleObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_IBindHost) {
-        *out = static_cast<IBindHost *>(new BindHostObj(owner));
-        return S_OK;
-    }
+    if (giid == IID_IWinInetInfo || giid == IID_IWinInetHttpInfo) return qi_make<IWinInetHttpInfo, WinInetHttpInfoObj>(out, owner, url, status_code, content_type, raw_headers);
+    if (giid == IID_IWinInetHttpTimeouts) return qi_make<IWinInetHttpTimeouts, WinInetHttpTimeoutsObj>(out, owner);
+    if (giid == IID_IGetBindHandle) return qi_make<IGetBindHandle, GetBindHandleObj>(out, owner);
+    if (giid == IID_IBindHost) return qi_make<IBindHost, BindHostObj>(out, owner);
     return E_NOINTERFACE_;
 }
 
@@ -5307,37 +5307,22 @@ HRESULT tt_p2_web_bsc_qi(tt::IUnknown *owner, DWORD bindf, const WCHAR *url,
     HRESULT hr = S_OK;
     GUID giid{};
     if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
-    if (giid == IID_IBindStatusCallbackEx) {
-        *out = static_cast<IBindStatusCallbackEx *>(new BindStatusCallbackExObj(owner, bindf));
-        return S_OK;
-    }
-    if (giid == IID_IAuthenticate || giid == IID_IAuthenticateEx) {
-        *out = static_cast<IAuthenticateEx *>(new AuthenticateExObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_IHttpNegotiate || giid == IID_IHttpNegotiate2) {
-        *out = static_cast<IHttpNegotiate2 *>(new HttpNegotiate2Obj(owner, url));
-        return S_OK;
-    }
-    if (giid == IID_IWindowForBindingUI || giid == IID_IHttpSecurity) {
-        *out = static_cast<IHttpSecurity *>(new HttpSecurityObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_IBindCallbackRedirect) {
-        *out = static_cast<IBindCallbackRedirect *>(new BindCallbackRedirectObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_IWinInetHttpTimeouts) {
-        *out = static_cast<IWinInetHttpTimeouts *>(new WinInetHttpTimeoutsObj(owner));
-        return S_OK;
-    }
+    if (giid == IID_IBindStatusCallbackEx) return qi_make<IBindStatusCallbackEx, BindStatusCallbackExObj>(out, owner, bindf);
+    if (giid == IID_IAuthenticate || giid == IID_IAuthenticateEx) return qi_make<IAuthenticateEx, AuthenticateExObj>(out, owner);
+    if (giid == IID_IHttpNegotiate || giid == IID_IHttpNegotiate2) return qi_make<IHttpNegotiate2, HttpNegotiate2Obj>(out, owner, url);
+    if (giid == IID_IWindowForBindingUI || giid == IID_IHttpSecurity) return qi_make<IHttpSecurity, HttpSecurityObj>(out, owner);
+    if (giid == IID_IBindCallbackRedirect) return qi_make<IBindCallbackRedirect, BindCallbackRedirectObj>(out, owner);
+    if (giid == IID_IWinInetHttpTimeouts) return qi_make<IWinInetHttpTimeouts, WinInetHttpTimeoutsObj>(out, owner);
     return E_NOINTERFACE_;
 }
 
 HRESULT tt_p2_web_create_ns_prefixes(const std::vector<std::u16string> &prefixes, IDispatch **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-    *out = new MXNamespacePrefixesObj(prefixes);
+    *out = nullptr;
+    auto *obj = new (std::nothrow) MXNamespacePrefixesObj(prefixes);
+    if (!obj) return E_OUTOFMEMORY_;
+    *out = obj;
     return S_OK;
 }
 
@@ -5350,8 +5335,9 @@ HRESULT tt_p2_web_create_vbsax_attributes(tt::IUnknown *owner, const GUID &iid, 
     ISAXAttributes *sax = nullptr;
     if (!owner || owner->QueryInterface(IID_ISAXAttributes, reinterpret_cast<void **>(&sax)) < 0 || !sax)
         return E_NOINTERFACE_;
-    auto *w = new VBSAXAttributesWrapper(owner, sax);
+    auto *w = new (std::nothrow) VBSAXAttributesWrapper(owner, sax);
     sax->Release();
+    if (!w) return E_OUTOFMEMORY_;
     *out = static_cast<IVBSAXAttributes *>(w);
     return S_OK;
 }
@@ -5362,7 +5348,8 @@ HRESULT tt_p2_web_create_sax_locator(int32_t line, int32_t col, const WCHAR *pub
     HRESULT hr = S_OK;
     GUID giid{};
     if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
-    auto *loc = new SAXLocatorObj(nullptr, line, col, pub_id, sys_id, giid == IID_IVBSAXLocator);
+    auto *loc = new (std::nothrow) SAXLocatorObj(nullptr, line, col, pub_id, sys_id, giid == IID_IVBSAXLocator);
+    if (!loc) return E_OUTOFMEMORY_;
     hr = loc->QueryInterface(giid, out);
     loc->Release();
     return hr;
@@ -5377,8 +5364,9 @@ HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out
         ISAXXMLReader *sax = nullptr;
         if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
             return E_NOINTERFACE_;
-        auto *vb = new VBSAXXMLReaderObj(owner, sax);
+        auto *vb = new (std::nothrow) VBSAXXMLReaderObj(owner, sax);
         sax->Release();
+        if (!vb) return E_OUTOFMEMORY_;
         *out = static_cast<IVBSAXXMLReader *>(vb);
         return S_OK;
     }
@@ -5386,8 +5374,9 @@ HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out
         ISAXXMLReader *sax = nullptr;
         if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
             return E_NOINTERFACE_;
-        auto *flt = new SAXXMLFilterObj(owner, sax);
+        auto *flt = new (std::nothrow) SAXXMLFilterObj(owner, sax);
         sax->Release();
+        if (!flt) return E_OUTOFMEMORY_;
         *out = static_cast<ISAXXMLFilter *>(flt);
         return S_OK;
     }
@@ -5395,23 +5384,22 @@ HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out
         ISAXXMLReader *sax = nullptr;
         if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
             return E_NOINTERFACE_;
-        auto *flt = new VBSAXXMLFilterObj(owner, sax);
+        auto *flt = new (std::nothrow) VBSAXXMLFilterObj(owner, sax);
         sax->Release();
+        if (!flt) return E_OUTOFMEMORY_;
         *out = static_cast<IVBSAXXMLFilter *>(flt);
         return S_OK;
     }
-    if (giid == IID_IMXXMLFilter) {
-        *out = static_cast<IMXXMLFilter *>(new MXXMLFilterObj(owner));
-        return S_OK;
-    }
+    if (giid == IID_IMXXMLFilter) return qi_make<IMXXMLFilter, MXXMLFilterObj>(out, owner);
     if (giid == IID_ISAXLocator || giid == IID_IVBSAXLocator) {
         return E_NOINTERFACE_;
     }
     if (giid == IID_ISAXEntityResolver || giid == IID_IVBSAXEntityResolver) {
-        auto *er = new SAXEntityResolverObj(owner);
-        HRESULT hr = er->QueryInterface(giid, out);
+        auto *er = new (std::nothrow) SAXEntityResolverObj(owner);
+        if (!er) return E_OUTOFMEMORY_;
+        HRESULT qhr = er->QueryInterface(giid, out);
         er->Release();
-        return hr;
+        return qhr;
     }
     return E_NOINTERFACE_;
 }
@@ -5454,7 +5442,9 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
     if (!vb_ch && !sax_lex && !vb_lex && !sax_decl && !vb_decl && !sax_dtd && !vb_dtd)
         return S_OK;
 
-    ComRef<SAXLocatorObj> loc(new SAXLocatorObj(nullptr, 0, 0, nullptr, sys_id, true), false);
+    auto *loc_raw = new (std::nothrow) SAXLocatorObj(nullptr, 0, 0, nullptr, sys_id, true);
+    if (!loc_raw) return E_OUTOFMEMORY_;
+    ComRef<SAXLocatorObj> loc(loc_raw, false);
     if (vb_ch) {
         IVBSAXLocator *vb_loc = nullptr;
         if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) >= 0 && vb_loc) {
@@ -5611,7 +5601,9 @@ void tt_p2_web_sax_report_vb_error(tt::IUnknown *vb_err_handler, int32_t line, i
 {
     if (!vb_err_handler || !probe_vtable(vb_err_handler, 10)) return;
     auto *eh = reinterpret_cast<IVBSAXErrorHandler *>(vb_err_handler);
-    ComRef<SAXLocatorObj> loc(new SAXLocatorObj(nullptr, line, col, nullptr, sys_id, true), false);
+    auto *loc_raw = new (std::nothrow) SAXLocatorObj(nullptr, line, col, nullptr, sys_id, true);
+    if (!loc_raw) return;
+    ComRef<SAXLocatorObj> loc(loc_raw, false);
     IVBSAXLocator *vb_loc = nullptr;
     if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) < 0 || !vb_loc) return;
     std::u16string m;
@@ -5627,24 +5619,20 @@ HRESULT tt_p2_web_mx_writer_qi(tt::IUnknown *owner, const GUID &iid, void **out)
     GUID giid{};
     if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid == IID_ISAXErrorHandler || giid == IID_IVBSAXErrorHandler) {
-        auto *o = new MXWriterErrorObj(owner);
-        HRESULT hr = o->QueryInterface(giid, out);
+        auto *o = new (std::nothrow) MXWriterErrorObj(owner);
+        if (!o) return E_OUTOFMEMORY_;
+        HRESULT qhr = o->QueryInterface(giid, out);
         o->Release();
-        return hr;
+        return qhr;
     }
-    if (giid == IID_IMXXMLFilter) {
-        *out = static_cast<IMXXMLFilter *>(new MXXMLFilterObj(owner));
-        return S_OK;
-    }
-    if (giid == IID_IMXSchemaDeclHandler) {
-        *out = static_cast<IMXSchemaDeclHandler *>(new MXSchemaDeclHandlerObj(owner));
-        return S_OK;
-    }
+    if (giid == IID_IMXXMLFilter) return qi_make<IMXXMLFilter, MXXMLFilterObj>(out, owner);
+    if (giid == IID_IMXSchemaDeclHandler) return qi_make<IMXSchemaDeclHandler, MXSchemaDeclHandlerObj>(out, owner);
     if (giid == IID_ISAXEntityResolver || giid == IID_IVBSAXEntityResolver) {
-        auto *o = new SAXEntityResolverObj(owner);
-        HRESULT hr = o->QueryInterface(giid, out);
+        auto *o = new (std::nothrow) SAXEntityResolverObj(owner);
+        if (!o) return E_OUTOFMEMORY_;
+        HRESULT qhr = o->QueryInterface(giid, out);
         o->Release();
-        return hr;
+        return qhr;
     }
     return E_NOINTERFACE_;
 }
@@ -5654,10 +5642,8 @@ HRESULT tt_p2_web_xhr_callback_qi(tt::IUnknown *owner, const GUID &iid, void **o
     HRESULT hr = S_OK;
     GUID giid{};
     if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
-    if (giid == IID_IXMLHTTPRequest2Callback || giid == IID_IXMLHTTPRequest3Callback) {
-        *out = static_cast<IXMLHTTPRequest3Callback *>(new XMLHTTPRequest3CallbackObj(owner));
-        return S_OK;
-    }
+    if (giid == IID_IXMLHTTPRequest2Callback || giid == IID_IXMLHTTPRequest3Callback)
+        return qi_make<IXMLHTTPRequest3Callback, XMLHTTPRequest3CallbackObj>(out, owner);
     return E_NOINTERFACE_;
 }
 
@@ -5665,21 +5651,28 @@ HRESULT tt_p2_web_xhr_notify_callback(tt::IUnknown *guest_cb, tt::IUnknown *xhr,
                                       DWORD status, const WCHAR *status_text,
                                       tt::IUnknown *resp_stream, HRESULT err_hr)
 {
-    if (!guest_cb || !probe_vtable(guest_cb, 3)) return S_OK;
+    if (!guest_cb || !tt_probe_com_slots(guest_cb, {})) return S_OK;
     IXMLHTTPRequest2Callback *cb2 = nullptr;
-    if (guest_cb->QueryInterface(IID_IXMLHTTPRequest2Callback, reinterpret_cast<void **>(&cb2)) < 0 || !cb2)
+    HRESULT qhr = E_NOINTERFACE_;
+    { tt::AppCall app; qhr = guest_cb->QueryInterface(IID_IXMLHTTPRequest2Callback, reinterpret_cast<void **>(&cb2)); }
+    if (qhr < 0 || !cb2)
         return S_OK;
-    if (!probe_vtable(cb2, 8)) {
-        if (probe_vtable(cb2, 3)) cb2->Release();
+    bool ok = (err_hr < 0) ? tt_probe_com_slots(cb2, {7}) : tt_probe_com_slots(cb2, {4, 6});
+    if (!ok) {
+        tt::com_release_safe(cb2);
         return S_OK;
     }
     ComRef<IXMLHTTPRequest2Callback> guard(cb2, false);
     if (err_hr < 0) {
-        return cb2->OnError(xhr, err_hr);
+        HRESULT hr;
+        { tt::AppCall app; hr = cb2->OnError(xhr, err_hr); }
+        return hr;
     }
-    HRESULT hr = cb2->OnHeadersAvailable(xhr, status, status_text ? status_text : reinterpret_cast<const WCHAR *>(u"OK"));
+    HRESULT hr;
+    { tt::AppCall app; hr = cb2->OnHeadersAvailable(xhr, status, status_text ? status_text : reinterpret_cast<const WCHAR *>(u"OK")); }
     if (hr < 0) return hr;
-    return cb2->OnResponseReceived(xhr, resp_stream);
+    { tt::AppCall app; hr = cb2->OnResponseReceived(xhr, resp_stream); }
+    return hr;
 }
 
 HRESULT tt_p2_web_build_schema_som(xmlDocPtr xsd_doc, const char *target_ns,
@@ -5744,7 +5737,8 @@ HRESULT tt_p2_web_create_parse_error_collection(tt::IUnknown *err_item_or_null,
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
     *out = nullptr;
-    auto *col = new ParseErrorCollectionObj(err_item_or_null);
+    auto *col = new (std::nothrow) ParseErrorCollectionObj(err_item_or_null);
+    if (!col) return E_OUTOFMEMORY_;
     HRESULT hr = col->QueryInterface(iid, out);
     col->Release();
     return hr;
@@ -5754,7 +5748,8 @@ HRESULT tt_p2_web_create_dso_control_for_doc(tt::IUnknown *doc_owner, const GUID
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
     *out = nullptr;
-    auto *dso = new DSOControlObj(doc_owner);
+    auto *dso = new (std::nothrow) DSOControlObj(doc_owner);
+    if (!dso) return E_OUTOFMEMORY_;
     HRESULT hr = dso->QueryInterface(iid, out);
     dso->Release();
     return hr;
