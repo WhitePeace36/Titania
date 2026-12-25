@@ -243,34 +243,44 @@ static void test_h13c1_fin_timer_disassoc_exit(void)
     CloseThreadpool(pool);
 }
 
-/* H13C-1d: finalization_cb on line 527 path (after last SetThreadpoolCallbackLibrary DLL ref drops) */
+/* H13C-1d: finalization_cb on line 527 path (after last SetThreadpoolCallbackLibrary DLL ref drops),
+ * calling CallbackMayRunLong(inst) inside post-DllMain finalization_cb before exiting (R1 finding #2). */
+static volatile LONG g_post_dll_may_long;
+static volatile LONG g_post_dll_unloaded;
+static const char *g_post_dll_name = "cabinet.dll";
 static VOID CALLBACK dll_work_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK work)
 {
-    (void)work; (void)ctx;
-    CallbackMayRunLong(inst);
+    (void)inst; (void)work; (void)ctx;
     SetEvent(g_ev_work_in);
     WaitForSingleObject(g_ev_work_go, 2000);
 }
 
 static VOID CALLBACK fin_dll_exit_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx)
 {
-    (void)inst; (void)ctx;
+    (void)ctx;
+    if (!GetModuleHandleA(g_post_dll_name)) InterlockedIncrement(&g_post_dll_unloaded);
+    if (CallbackMayRunLong(inst)) InterlockedIncrement(&g_post_dll_may_long);
     InterlockedIncrement(&g_fin_hits);
     SetEvent(g_ev_fin_entered);
     g_nt_term_thread((HANDLE)(LONG_PTR)-2, 0);
 }
 
+static VOID CALLBACK probe_work_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK work)
+{
+    (void)inst; (void)work;
+    SetEvent((HANDLE)ctx);
+}
+
 static void test_h13c1_fin_dll_last(void)
 {
-    HMODULE dll = LoadLibraryA("lz32.dll");
-    if (!dll) dll = LoadLibraryA("version.dll");
-    CHECK(dll != NULL, "LoadLibrary gle=%lu", GetLastError());
+    HMODULE dll = LoadLibraryA(g_post_dll_name);
+    CHECK(dll != NULL, "LoadLibrary(%s) gle=%lu", g_post_dll_name, GetLastError());
     if (!dll) return;
 
     PTP_POOL pool = CreateThreadpool(NULL);
     CHECK(pool != NULL, "create pool gle=%lu", GetLastError());
     if (!pool) { FreeLibrary(dll); return; }
-    SetThreadpoolThreadMaximum(pool, 2);
+    SetThreadpoolThreadMaximum(pool, 4);
     SetThreadpoolThreadMinimum(pool, 1);
 
     TP_CALLBACK_ENVIRON env;
@@ -283,6 +293,8 @@ static void test_h13c1_fin_dll_last(void)
     ResetEvent(g_ev_work_go);
     ResetEvent(g_ev_fin_entered);
     g_fin_hits = 0;
+    g_post_dll_may_long = 0;
+    g_post_dll_unloaded = 0;
 
     PTP_WORK w = CreateThreadpoolWork(dll_work_cb, NULL, &env);
     CHECK(w != NULL, "CreateThreadpoolWork gle=%lu", GetLastError());
@@ -292,11 +304,28 @@ static void test_h13c1_fin_dll_last(void)
         FreeLibrary(dll); /* callback now holds the last reference */
         SetEvent(g_ev_work_go);
         CHECK(WaitForSingleObject(g_ev_fin_entered, 2000) == WAIT_OBJECT_0, "line-527 finalization_cb did not run");
+        CHECK(g_post_dll_unloaded == 1, "expected post-DllMain line-527 path (unloaded=%ld)", g_post_dll_unloaded);
+        CHECK(g_post_dll_may_long == 1, "CallbackMayRunLong inside post-DllMain finalization_cb=%ld", g_post_dll_may_long);
         WaitForThreadpoolWorkCallbacks(w, FALSE);
         CloseThreadpoolWork(w);
     } else {
         FreeLibrary(dll);
     }
+    DestroyThreadpoolEnvironment(&env);
+
+    /* Verify pool still runs follow-up work cleanly after post-DllMain long_undo unwind */
+    InitializeThreadpoolEnvironment(&env);
+    SetThreadpoolCallbackPool(&env, pool);
+    HANDLE ev_probe = CreateEventW(NULL, TRUE, FALSE, NULL);
+    PTP_WORK wp = CreateThreadpoolWork(probe_work_cb, ev_probe, &env);
+    CHECK(wp != NULL, "probe work gle=%lu", GetLastError());
+    if (wp) {
+        SubmitThreadpoolWork(wp);
+        CHECK(WaitForSingleObject(ev_probe, 2000) == WAIT_OBJECT_0, "follow-up pool work hung");
+        WaitForThreadpoolWorkCallbacks(wp, FALSE);
+        CloseThreadpoolWork(wp);
+    }
+    CloseHandle(ev_probe);
     DestroyThreadpoolEnvironment(&env);
     CloseThreadpool(pool);
 }
@@ -429,6 +458,94 @@ static void test_h13c1_cancel_cb_unwind(void)
     DestroyThreadpoolEnvironment(&env);
     CloseThreadpoolCleanupGroup(g);
     CloseThreadpool(pool);
+}
+
+/* H13C-1f (R1 finding #1): armed TP_TIMER & TP_WAIT members released via release_claimed_async
+ * during cancel_cb unwind / TerminateThread must disarm cleanly with zero timer_main/waiter_main UAF. */
+static volatile LONG g_spurious_timer_wait;
+static VOID CALLBACK armed_timer_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_TIMER t)
+{
+    (void)inst; (void)ctx; (void)t;
+    InterlockedIncrement(&g_spurious_timer_wait);
+}
+static VOID CALLBACK armed_wait_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WAIT w, TP_WAIT_RESULT r)
+{
+    (void)inst; (void)ctx; (void)w; (void)r;
+    InterlockedIncrement(&g_spurious_timer_wait);
+}
+static void test_h13c1_armed_timer_wait_unwind(void)
+{
+    HANDLE ev_wait = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ev_nap = CreateEventW(NULL, TRUE, FALSE, NULL);
+    PTP_POOL pool = CreateThreadpool(NULL);
+    PTP_CLEANUP_GROUP g = CreateThreadpoolCleanupGroup();
+    CHECK(ev_wait && ev_nap && pool && g, "setup gle=%lu", GetLastError());
+    if (!ev_wait || !ev_nap || !pool || !g) return;
+    SetThreadpoolThreadMaximum(pool, 2);
+    SetThreadpoolThreadMinimum(pool, 1);
+
+    TP_CALLBACK_ENVIRON env;
+    InitializeThreadpoolEnvironment(&env);
+    SetThreadpoolCallbackPool(&env, pool);
+    SetThreadpoolCallbackCleanupGroup(&env, g, cancel_throw_cb);
+
+    g_spurious_timer_wait = 0;
+    g_cancel_hits = 0;
+    PTP_WORK w0 = CreateThreadpoolWork(noop_work_cb, NULL, &env);
+    PTP_TIMER ts[4] = { 0 };
+    PTP_WAIT ws[4] = { 0 };
+    FILETIME due;
+    LONGLONG rel = -200000LL; /* 20 ms */
+    due.dwLowDateTime = (DWORD)rel;
+    due.dwHighDateTime = (DWORD)(rel >> 32);
+    for (int i = 0; i < 4; i++) {
+        ts[i] = CreateThreadpoolTimer(armed_timer_cb, NULL, &env);
+        ws[i] = CreateThreadpoolWait(armed_wait_cb, NULL, &env);
+        if (ts[i]) SetThreadpoolTimer(ts[i], &due, 0, 0);
+        if (ws[i]) SetThreadpoolWait(ws[i], ev_wait, NULL);
+    }
+    CHECK(w0 != NULL && ts[3] != NULL && ws[3] != NULL, "create armed members gle=%lu", GetLastError());
+
+    struct seh_node n = { 0, 0xE13C0001u };
+    int caught = seh_call(call_close_members_cancel, g, &n);
+    CHECK(caught == 1 && n.code == 0xE13C0001u, "armed SEH caught=%d code=%#lx", caught, (unsigned long)n.code);
+
+    /* Signal wait event and wait past timer due time: disarmed timers/waits must not UAF or fire */
+    SetEvent(ev_wait);
+    WaitForSingleObject(ev_nap, 40);
+    CHECK(g_spurious_timer_wait == 0, "spurious armed timer/wait fired=%ld", g_spurious_timer_wait);
+
+    CloseThreadpoolCleanupGroupMembers(g, TRUE, NULL);
+    DestroyThreadpoolEnvironment(&env);
+    CloseThreadpoolCleanupGroup(g);
+
+    /* Part 2: TerminateThread a thread running CloseThreadpoolCleanupGroupMembers with armed timers/waits */
+    ResetEvent(ev_wait);
+    g = CreateThreadpoolCleanupGroup();
+    InitializeThreadpoolEnvironment(&env);
+    SetThreadpoolCallbackPool(&env, pool);
+    SetThreadpoolCallbackCleanupGroup(&env, g, NULL);
+    for (int i = 0; i < 8; i++) {
+        PTP_TIMER t = CreateThreadpoolTimer(armed_timer_cb, NULL, &env);
+        PTP_WAIT w = CreateThreadpoolWait(armed_wait_cb, NULL, &env);
+        if (t) SetThreadpoolTimer(t, &due, 0, 0);
+        if (w) SetThreadpoolWait(w, ev_wait, NULL);
+    }
+    HANDLE ht = CreateThread(NULL, 0, close_members_exit_thread, g, 0, NULL);
+    CHECK(ht != NULL, "CreateThread term gle=%lu", GetLastError());
+    if (ht) {
+        TerminateThread(ht, 0x43);
+        WaitForSingleObject(ht, 2000);
+        CloseHandle(ht);
+    }
+    SetEvent(ev_wait);
+    WaitForSingleObject(ev_nap, 40);
+    CloseThreadpoolCleanupGroupMembers(g, TRUE, NULL);
+    DestroyThreadpoolEnvironment(&env);
+    CloseThreadpoolCleanupGroup(g);
+    CloseThreadpool(pool);
+    CloseHandle(ev_wait);
+    CloseHandle(ev_nap);
 }
 
 /* ================================================================== H13C-2 (x64 NTB fiber park) */
@@ -760,6 +877,7 @@ int main(void)
     test_h13c1_fin_timer_disassoc_exit();
     test_h13c1_fin_dll_last();
     test_h13c1_cancel_cb_unwind();
+    test_h13c1_armed_timer_wait_unwind();
 #ifdef _WIN64
     test_h13c2_fiber_ntb_delete();
 #endif

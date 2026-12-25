@@ -177,6 +177,7 @@ struct instance {
     struct cleanup_group *disassoc_group = nullptr;
     disassoc_frame *disassoc_node = nullptr;
     fin_unwind *fin_guard = nullptr;
+    tt::UnwindUndo *long_undo = nullptr;
     void *finalization_cb = nullptr;
     void *finalization_ctx = nullptr;
     bool disassociated = false;
@@ -601,12 +602,14 @@ bool run_counted(item_owner *o, void *arg, tp_pool *p)
                     pool->long_running--;
                     pthread_mutex_unlock(&pool->lock);
                 }, /*at_end=*/true);
+                in.long_undo = &long_undo;
                 {
                     tt::AppCall ac;
                     ((void (WINAPI *)(instance *, void *))in.finalization_cb)(&in, in.finalization_ctx);   /* as recorded: after DllMain */
                 }
                 long_undo.back();
                 tt_nosuspend_enter();
+                in.long_undo = nullptr;
                 long_undo.end();
                 tt_nosuspend_leave();
             }
@@ -1888,6 +1891,7 @@ static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
     pthread_mutex_lock(&p->lock);
     p->long_running++;   /* until it returns (worker_main): later submits start workers past it */
     if (in->fin_guard) in->fin_guard->long_pool = p;
+    else if (in->long_undo) in->long_undo->held(p);
     bool ok = (DWORD)p->workers < p->max || (p->idle && (DWORD)p->workers == p->max);   /* workers above it are leaving */
     int spawn = !p->idle && !p->jobs.empty() ? reserve_workers_locked(p, 1) : 0;
     pthread_mutex_unlock(&p->lock);
@@ -2574,9 +2578,30 @@ static int group_claim(item_owner *o)
     pthread_mutex_unlock(&o->lock);
     return r;
 }
-/* Non-blocking release of a claimed member on unwind/thread-end (safe in at_end=true). */
+/* Non-blocking release of a claimed member on unwind/thread-end (safe in at_end=true).
+ * Disarms TP_TIMER/TP_WAIT non-blockingly so unwinding or termination during Pass 1
+ * cannot destroy a timer/wait still linked in timers[] or waiter::ents[]. */
 static void release_claimed_async(item_owner *o, int claim)
 {
+    if (o->kind == 'T') {
+        tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner));
+        timer_arm(&t->entry, 0, 0, false);
+        timer_forget(&t->entry);
+    } else if (o->kind == 'A') {
+        wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner));
+        pthread_mutex_lock(&wq_lock);
+        w->dead = true;
+        if (waiter *t = w->wt) {
+            for (int i = 0; i < t->n; i++)
+                if (t->ents[i] == w) { memmove(&t->ents[i], &t->ents[i + 1], (t->n - i - 1) * sizeof *t->ents); t->n--; break; }
+            if (w->handle) t->stale.push_back(w->handle);
+            w->handle = nullptr;
+            w->wt = nullptr;
+            tt::Ref ev = tt::handle(t->wake, TT_OBJ_EVENT);
+            if (ev) tt_event_set_own(ev.get());
+        }
+        pthread_mutex_unlock(&wq_lock);
+    }
     if (claim != CLAIM_WAIT) {
         close_async(o);
         return;
