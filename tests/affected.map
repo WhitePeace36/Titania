@@ -13168,3 +13168,9 @@ src/combase_ext.cpp                  ^test_h11_w3d_shl_com_1440\b
 src/combase_proxy_ext.cpp            ^test_h11_w3d_shl_com_1440\b
 src/security_objects.cpp             ^test_h11_w3d_shl_com_1440\b
 tests/test_h11_w3d_shl_com_1440.c    ^test_h11_w3d_shl_com_1440\b
+# test_h12_w1a_http_sql_1440: Hunt-12 Wave 1A (H12N-1, H12N-2, H12N-3, H12N-4, H12N-12, H12N-13)
+src/httpapi.cpp                      ^test_h12_w1a_http_sql_1440\b
+src/odbc32.cpp                       ^test_h12_w1a_http_sql_1440\b
+src/mapi32.cpp                       ^test_h12_w1a_http_sql_1440\b
+src/winsqlite3.cpp                   ^test_h12_w1a_http_sql_1440\b
+tests/test_h12_w1a_http_sql_1440.c   ^test_h12_w1a_http_sql_1440\b

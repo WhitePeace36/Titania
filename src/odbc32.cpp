@@ -14,10 +14,10 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/str_conv.h"
 #include "util/guest_probe.h"
-#include "util/str_conv.h"
 #include <ctype.h>
 #include <dlfcn.h>
 #include <stdio.h>
@@ -25,7 +25,6 @@
 #include <string.h>
 #include <algorithm>
 #include <deque>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <new>
@@ -4833,6 +4832,21 @@ static WINAPI BOOL tt_SQLRemoveDefaultDataSource(void)
     return tt_SQLRemoveDSNFromIniW(reinterpret_cast<LPCWSTR>(u"Default"));
 }
 
+static constexpr size_t MAX_FILE_DSN_BYTES = 1u << 20; /* 1 MiB cap for File DSN INI files */
+
+static void split_dsn_lines(const std::string &raw, std::vector<std::string> &lines)
+{
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t nl = raw.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? raw.size() : nl;
+        size_t trim_end = (end > pos && raw[end - 1] == '\r') ? end - 1 : end;
+        lines.emplace_back(raw.data() + pos, trim_end - pos);
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+}
+
 static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName, LPCWSTR lpszKeyName, LPCWSTR lpszString)
 {
     inst_clear_errors();
@@ -4853,19 +4867,18 @@ static WINAPI BOOL tt_SQLWriteFileDSNW(LPCWSTR lpszFileName, LPCWSTR lpszAppName
     tt::Malloc<char> unix_path(tt_win_to_unix(win_path.c_str()));
     if (!unix_path.get()) { inst_push_error(ODBC_ERROR_INVALID_PATH_, u"Invalid path"); return FALSE; }
 
-    /* Read existing lines */
+    /* Read existing lines via O_NONBLOCK + S_ISREG bounded helper (no FIFO hang / OOM). */
     std::vector<std::string> lines;
     {
-        std::ifstream ifs(unix_path.get());
-        if (!ifs && !access(unix_path.get(), F_OK)) {   /* there but not readable: not taken for empty */
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Failed to read file DSN");
-            return FALSE;
-        }
-        std::string ln;
-        while (std::getline(ifs, ln)) {
-            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
-            lines.push_back(ln);
+        std::string raw;
+        if (!tt_read_regular_file(unix_path.get(), raw, MAX_FILE_DSN_BYTES)) {
+            if (errno != ENOENT) {
+                tt_set_last_error(errno == EACCES ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno));
+                inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Failed to read file DSN");
+                return FALSE;
+            }
+        } else {
+            split_dsn_lines(raw, lines);
         }
     }
 
@@ -4952,9 +4965,9 @@ static bool read_file_dsn_u16(const std::u16string &fname, const std::u16string 
         return false;
     }
 
-    std::ifstream ifs(unix_path.get());
-    if (!ifs.is_open()) {
-        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+    std::string raw;
+    if (!tt_read_regular_file(unix_path.get(), raw, MAX_FILE_DSN_BYTES)) {
+        tt_set_last_error((errno == ENOENT || errno == ENOTDIR) ? 3u /* ERROR_PATH_NOT_FOUND */ : tt_errno_to_win(errno));
         inst_push_error(ODBC_ERROR_INVALID_PATH_, u"File DSN not found");
         return false;
     }
@@ -4962,9 +4975,9 @@ static bool read_file_dsn_u16(const std::u16string &fname, const std::u16string 
     std::string sec_u8 = tt_u16_to_utf8(app);
     std::string key_u8 = tt_u16_to_utf8(key);
     bool in_sec = false;
-    std::string ln;
-    while (std::getline(ifs, ln)) {
-        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+    std::vector<std::string> lines;
+    split_dsn_lines(raw, lines);
+    for (const auto &ln : lines) {
         std::string t = trim_ws(ln);
         if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
             in_sec = ieq_ascii(trim_ws(t.substr(1, t.size() - 2)), sec_u8);

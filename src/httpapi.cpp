@@ -20,6 +20,7 @@
  */
 #include "titania.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t addr6[16], uint16_t port_host);
 
 #include <arpa/inet.h>
@@ -84,6 +85,7 @@ constexpr ULONG ERR_REVISION_MISMATCH   = 1306;
 
 constexpr DWORD ST_PENDING                  = 0x00000103u;
 constexpr DWORD ST_BUFFER_OVERFLOW          = 0x80000005u;
+constexpr DWORD ST_ACCESS_VIOLATION         = 0xC0000005u;
 constexpr DWORD ST_END_OF_FILE              = 0xC0000011u;
 constexpr DWORD ST_CANCELLED                = 0xC0000120u;
 constexpr DWORD ST_CONNECTION_DISCONNECTED  = 0xC000020Cu;
@@ -1273,6 +1275,21 @@ void wait_flush_barrier_locked()
     }
 }
 
+bool init_pending_ov_locked(void *ov)
+{
+    auto *ovp = (OVERLAPPED_ *)ov;
+    void *ev_raw = nullptr;
+    if (!tt_peek_ptr(&ovp->hEvent, &ev_raw)) return false;
+    HANDLE ev = (HANDLE)((uintptr_t)ev_raw & ~(uintptr_t)1);
+    if (ev) {
+        tt::Ref e = tt::handle(ev, TT_OBJ_EVENT);
+        if (e) tt_event_reset(e.get());
+    }
+    if (!tt_poke(&ovp->InternalHigh, (ULONG_PTR)0)) return false;
+    if (!tt_poke<true>(&ovp->Internal, (ULONG_PTR)ST_PENDING)) return false;
+    return true;
+}
+
 void complete_op_locked(PendingOp *op, ULONG win_err, DWORD nt_status, ULONG bytes, std::vector<AsyncDone> &done)
 {
     if (op->ov) {
@@ -1587,17 +1604,33 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
 
     if (out_len < base_needed) {
         size_t zlen = std::min<size_t>(out_len, sizeof(HTTP_REQUEST_V2_));
-        memset(out_buf, 0, zlen);
-        HTTP_REQUEST_V1_ partial = {};
-        partial.ConnectionId = conn->conn_id;
-        partial.RequestId = conn->req_id;
-        memcpy(out_buf, &partial, std::min<size_t>(out_len, sizeof partial));
+        HTTP_REQUEST_V2_ partial = {};
+        partial.v1.ConnectionId = conn->conn_id;
+        partial.v1.RequestId = conn->req_id;
+        if (!tt_poke_copy(out_buf, &partial, zlen)) return ERR_NOACCESS;
         bytes_out = (ULONG)base_needed;
         conn->req_state = ReqState::PendingRetry;
         return ERR_MORE_DATA;
     }
 
-    BYTE *base = (BYTE *)out_buf;
+    size_t total_written = base_needed;
+    size_t chunk_off = 0, data_off = 0, take = 0;
+    if ((flags & (HTTP_RECV_REQ_COPY_BODY | HTTP_RECV_REQ_FLUSH_BODY)) && conn->decoded_avail() > 0) {
+        chunk_off = align_up(base_needed, alignof(HTTP_DATA_CHUNK_));
+        data_off = chunk_off + sizeof(HTTP_DATA_CHUNK_);
+        if (out_len > data_off) {
+            take = std::min<size_t>(conn->decoded_avail(), out_len - data_off);
+            total_written = data_off + take;
+        }
+    }
+
+    /* Pack into a host bounce buffer and publish via fault-safe tt_poke_copy so a guest
+     * unmap/protect on the native I/O thread or under g_mu cannot trigger tt_host_fault_fatal. */
+    std::unique_ptr<BYTE[]> bounce(new (std::nothrow) BYTE[total_written]());
+    if (!bounce) return ERR_NOT_ENOUGH_MEMORY;
+    BYTE *dst = bounce.get();
+    BYTE *guest_base = (BYTE *)out_buf;
+
     HTTP_REQUEST_V2_ req = {};
     req.v1.ConnectionId = conn->conn_id;
     req.v1.RequestId = conn->req_id;
@@ -1608,91 +1641,99 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
 
     if (conn->req_verb == VerbUnknown && !conn->req_verb_str.empty()) {
         req.v1.UnknownVerbLength = (USHORT)std::min<size_t>(conn->req_verb_str.size(), UINT16_MAX);
-        req.v1.pUnknownVerb = (const char *)(base + unk_verb_off);
-        memcpy(base + unk_verb_off, conn->req_verb_str.data(), conn->req_verb_str.size());
-        base[unk_verb_off + conn->req_verb_str.size()] = 0;
+        req.v1.pUnknownVerb = (const char *)(guest_base + unk_verb_off);
+        memcpy(dst + unk_verb_off, conn->req_verb_str.data(), conn->req_verb_str.size());
+        dst[unk_verb_off + conn->req_verb_str.size()] = 0;
     }
 
     req.v1.RawUrlLength = (USHORT)std::min<size_t>(conn->req_raw_url.size(), UINT16_MAX);
-    req.v1.pRawUrl = (const char *)(base + raw_url_off);
-    memcpy(base + raw_url_off, conn->req_raw_url.data(), conn->req_raw_url.size());
-    base[raw_url_off + conn->req_raw_url.size()] = 0;
+    req.v1.pRawUrl = (const char *)(guest_base + raw_url_off);
+    memcpy(dst + raw_url_off, conn->req_raw_url.data(), conn->req_raw_url.size());
+    dst[raw_url_off + conn->req_raw_url.size()] = 0;
 
     req.v1.CookedUrl.FullUrlLength     = (USHORT)(cooked_w.size() * sizeof(WCHAR));
     req.v1.CookedUrl.HostLength        = (USHORT)(host_chars * sizeof(WCHAR));
     req.v1.CookedUrl.AbsPathLength     = (USHORT)(path_chars * sizeof(WCHAR));
     req.v1.CookedUrl.QueryStringLength = (USHORT)(query_chars * sizeof(WCHAR));
-    const WCHAR *full_ptr = (const WCHAR *)(base + cooked_off);
+    const WCHAR *full_ptr = (const WCHAR *)(guest_base + cooked_off);
     req.v1.CookedUrl.pFullUrl     = full_ptr;
     req.v1.CookedUrl.pHost        = full_ptr + 7;
     req.v1.CookedUrl.pAbsPath     = full_ptr + 7 + host_chars;
     req.v1.CookedUrl.pQueryString = query_chars ? (full_ptr + 7 + host_chars + path_chars) : nullptr;
-    if (!cooked_w.empty()) memcpy(base + cooked_off, cooked_w.data(), cooked_w.size() * sizeof(WCHAR));
+    if (!cooked_w.empty()) memcpy(dst + cooked_off, cooked_w.data(), cooked_w.size() * sizeof(WCHAR));
     WCHAR nul_w = 0;
-    memcpy(base + cooked_off + cooked_w.size() * sizeof(WCHAR), &nul_w, sizeof nul_w);
+    memcpy(dst + cooked_off + cooked_w.size() * sizeof(WCHAR), &nul_w, sizeof nul_w);
 
-    req.v1.Address.pRemoteAddress = base + remote_addr_off;
-    memcpy(base + remote_addr_off, remote_sa, remote_sa_len);
-    req.v1.Address.pLocalAddress = base + local_addr_off;
-    memcpy(base + local_addr_off, local_sa, local_sa_len);
+    req.v1.Address.pRemoteAddress = guest_base + remote_addr_off;
+    memcpy(dst + remote_addr_off, remote_sa, remote_sa_len);
+    req.v1.Address.pLocalAddress = guest_base + local_addr_off;
+    memcpy(dst + local_addr_off, local_sa, local_sa_len);
 
     for (uint32_t i = 0; i < HdrRequestMaximum; i++) {
         if (conn->req_known_present[i]) {
             const std::string &v = conn->req_known_headers[i];
             req.v1.Headers.KnownHeaders[i].RawValueLength = (USHORT)std::min<size_t>(v.size(), UINT16_MAX);
-            req.v1.Headers.KnownHeaders[i].pRawValue = (const char *)(base + known_off[i]);
-            memcpy(base + known_off[i], v.data(), v.size());
-            base[known_off[i] + v.size()] = 0;
+            req.v1.Headers.KnownHeaders[i].pRawValue = (const char *)(guest_base + known_off[i]);
+            memcpy(dst + known_off[i], v.data(), v.size());
+            dst[known_off[i] + v.size()] = 0;
         }
     }
 
     if (!conn->req_unknown_headers.empty()) {
         req.v1.Headers.UnknownHeaderCount = (USHORT)conn->req_unknown_headers.size();
-        req.v1.Headers.pUnknownHeaders = (HTTP_UNKNOWN_HEADER_ *)(base + unk_arr_off);
+        req.v1.Headers.pUnknownHeaders = (HTTP_UNKNOWN_HEADER_ *)(guest_base + unk_arr_off);
         for (size_t i = 0; i < conn->req_unknown_headers.size(); i++) {
             const std::string &nm = conn->req_unknown_headers[i].first;
             const std::string &vl = conn->req_unknown_headers[i].second;
             HTTP_UNKNOWN_HEADER_ uh = {};
             uh.NameLength = (USHORT)std::min<size_t>(nm.size(), UINT16_MAX);
             uh.RawValueLength = (USHORT)std::min<size_t>(vl.size(), UINT16_MAX);
-            uh.pName = (const char *)(base + unk_name_off[i]);
-            uh.pRawValue = (const char *)(base + unk_val_off[i]);
-            memcpy(base + unk_name_off[i], nm.data(), nm.size());
-            base[unk_name_off[i] + nm.size()] = 0;
-            memcpy(base + unk_val_off[i], vl.data(), vl.size());
-            base[unk_val_off[i] + vl.size()] = 0;
-            memcpy(base + unk_arr_off + i * sizeof uh, &uh, sizeof uh);
+            uh.pName = (const char *)(guest_base + unk_name_off[i]);
+            uh.pRawValue = (const char *)(guest_base + unk_val_off[i]);
+            memcpy(dst + unk_name_off[i], nm.data(), nm.size());
+            dst[unk_name_off[i] + nm.size()] = 0;
+            memcpy(dst + unk_val_off[i], vl.data(), vl.size());
+            dst[unk_val_off[i] + vl.size()] = 0;
+            memcpy(dst + unk_arr_off + i * sizeof uh, &uh, sizeof uh);
         }
     }
 
-    size_t total_written = base_needed;
-    if ((flags & (HTTP_RECV_REQ_COPY_BODY | HTTP_RECV_REQ_FLUSH_BODY)) && conn->decoded_avail() > 0) {
-        size_t chunk_off = align_up(base_needed, alignof(HTTP_DATA_CHUNK_));
-        size_t data_off = chunk_off + sizeof(HTTP_DATA_CHUNK_);
-        if (out_len > data_off) {
-            size_t take = std::min<size_t>(conn->decoded_avail(), out_len - data_off);
-            HTTP_DATA_CHUNK_ ch = {};
-            ch.DataChunkType = ChunkFromMemory;
-            ch.FromMemory.pBuffer = base + data_off;
-            ch.FromMemory.BufferLength = (ULONG)take;
-            memcpy(base + chunk_off, &ch, sizeof ch);
-            memcpy(base + data_off, conn->decoded_data(), take);
-            conn->decoded_consume(take);
-            req.v1.EntityChunkCount = 1;
-            req.v1.pEntityChunks = (HTTP_DATA_CHUNK_ *)(base + chunk_off);
-            total_written = data_off + take;
-            /* Decode any remaining bytes sitting in rx_buf now that decoded_body has space (H2) */
-            std::vector<AsyncDone> no_ops;
-            feed_body_from_rx_locked(conn, no_ops);
-            wake_io_locked();
-        }
+    if (take > 0) {
+        HTTP_DATA_CHUNK_ ch = {};
+        ch.DataChunkType = ChunkFromMemory;
+        ch.FromMemory.pBuffer = guest_base + data_off;
+        ch.FromMemory.BufferLength = (ULONG)take;
+        memcpy(dst + chunk_off, &ch, sizeof ch);
+        memcpy(dst + data_off, conn->decoded_data(), take);
+        req.v1.EntityChunkCount = 1;
+        req.v1.pEntityChunks = (HTTP_DATA_CHUNK_ *)(guest_base + chunk_off);
     }
 
-    if (conn->has_entity_body && (!conn->body_eof || conn->decoded_avail() > 0))
-        req.v1.Flags |= HTTP_REQ_FLAG_MORE_ENTITY_BODY_EXISTS;
-
+    bool prov_more = conn->has_entity_body && (!conn->body_eof || conn->decoded_avail() > take);
+    if (prov_more) req.v1.Flags |= HTTP_REQ_FLAG_MORE_ENTITY_BODY_EXISTS;
     req.v1.BytesReceived = conn->req_bytes_received;
-    memcpy(base, &req, sizeof req);
+    memcpy(dst, &req, sizeof req);
+
+    if (!tt_poke_copy(out_buf, dst, total_written)) return ERR_NOACCESS;
+
+    if (take > 0) {
+        conn->decoded_consume(take);
+        /* Decode any remaining bytes sitting in rx_buf now that decoded_body has space (H2) */
+        std::vector<AsyncDone> no_ops;
+        feed_body_from_rx_locked(conn, no_ops);
+        wake_io_locked();
+        bool final_more = conn->has_entity_body && (!conn->body_eof || conn->decoded_avail() > 0);
+        if (final_more != prov_more) {
+            if (final_more) req.v1.Flags |= HTTP_REQ_FLAG_MORE_ENTITY_BODY_EXISTS;
+            else req.v1.Flags &= ~HTTP_REQ_FLAG_MORE_ENTITY_BODY_EXISTS;
+            req.v1.BytesReceived = conn->req_bytes_received;
+            if (!tt_poke_copy(out_buf, &req, sizeof req)) {
+                conn->decoded_body.insert(conn->decoded_off, reinterpret_cast<const char *>(dst + data_off), take);
+                return ERR_NOACCESS;
+            }
+        }
+    }
+
     bytes_out = (ULONG)total_written;
     conn->req_state = ReqState::Active;
     return NO_ERROR;
@@ -1920,7 +1961,11 @@ void feed_body_from_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
             bool fill = (op->flags & HTTP_RECV_BODY_FILL_BUFFER) != 0;
             if (conn->decoded_avail() > 0 && op->buf_written < op->buf_len) {
                 size_t take = std::min<size_t>(conn->decoded_avail(), op->buf_len - op->buf_written);
-                memcpy((BYTE *)op->buf + op->buf_written, conn->decoded_data(), take);
+                if (!tt_poke_copy((BYTE *)op->buf + op->buf_written, conn->decoded_data(), take)) {
+                    conn->body_ops.pop_front();
+                    complete_op_locked(op, ERR_NOACCESS, ST_ACCESS_VIOLATION, 0, done);
+                    continue;
+                }
                 conn->decoded_consume(take);
                 op->buf_written += take;
                 if (!fill || op->buf_written == op->buf_len || conn->body_eof) {
@@ -2012,16 +2057,20 @@ void deliver_to_queue_locked(HttpConn *conn, HttpQueue *q, std::vector<AsyncDone
 {
     conn->queue = q;
     conn->req_state = ReqState::Queued;
-    if (!q->recv_ops.empty()) {
+    while (!q->recv_ops.empty()) {
         PendingOp *op = q->recv_ops.front();
         q->recv_ops.pop_front();
         ULONG bytes = 0;
         ULONG err = pack_http_request_locked(conn, op->flags, op->buf, op->buf_len, bytes);
+        if (err == ERR_NOACCESS) {
+            complete_op_locked(op, ERR_NOACCESS, ST_ACCESS_VIOLATION, 0, done);
+            continue;
+        }
         DWORD nt = (err == ERR_MORE_DATA) ? ST_BUFFER_OVERFLOW : (err ? ST_CONNECTION_INVALID : 0);
         complete_op_locked(op, err, nt, bytes, done);
-    } else {
-        q->queued_conns.push_back(conn);
+        return;
     }
+    q->queued_conns.push_back(conn);
 }
 
 /* Incremental HTTP/1.1 request parser.
@@ -2915,8 +2964,15 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, std::string &out_
                 size_t prev = out_body.size();
                 out_body.resize(prev + (size_t)len);
                 ssize_t got = tt_pread_some(fd, &out_body[prev], (size_t)len, off);
-                if (got < 0) return tt_errno_to_win(errno);
-                if ((size_t)got < (size_t)len) out_body.resize(prev + (size_t)got);
+                if (got < 0) {
+                    int e = errno;
+                    out_body.resize(prev);
+                    return tt_errno_to_win(e);
+                }
+                if ((size_t)got < (size_t)len) {
+                    out_body.resize(prev);
+                    return ERR_HANDLE_EOF;
+                }
             }
         } else {
             return ERR_NOT_SUPPORTED;
@@ -4040,6 +4096,7 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
         ULONG bytes = 0;
         ULONG err = pack_http_request_locked(conn, flags, req_buf, req_buf_len, bytes);
         pthread_mutex_unlock(&g_mu);
+        if (err == ERR_NOACCESS) return ERR_NOACCESS;
         if (bytes_returned) memcpy(bytes_returned, &bytes, sizeof bytes);
         if (ov) {
             if (err == NO_ERROR) {
@@ -4059,6 +4116,11 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
         q->queued_conns.pop_front();
         ULONG bytes = 0;
         ULONG err = pack_http_request_locked(conn, flags, req_buf, req_buf_len, bytes);
+        if (err == ERR_NOACCESS) {
+            q->queued_conns.push_front(conn);
+            pthread_mutex_unlock(&g_mu);
+            return ERR_NOACCESS;
+        }
         pthread_mutex_unlock(&g_mu);
         if (bytes_returned) memcpy(bytes_returned, &bytes, sizeof bytes);
         if (ov) {
@@ -4080,10 +4142,11 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
             pthread_mutex_unlock(&g_mu);
             return ERR_OUTOFMEMORY;
         }
-        tt_overlapped_start(ov);
-        auto *ovp = (OVERLAPPED_ *)ov;
-        ovp->InternalHigh = 0;
-        __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+        if (!init_pending_ov_locked(ov)) {
+            delete op;
+            pthread_mutex_unlock(&g_mu);
+            return ERR_NOACCESS;
+        }
         op->kind = OpKind::RecvReq;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -4178,7 +4241,11 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     if (conn->body_ops.empty()) {
         while (conn->decoded_avail() > 0 && pre_written < buf_len) {
             size_t take = std::min<size_t>(conn->decoded_avail(), buf_len - pre_written);
-            memcpy((BYTE *)buf + pre_written, conn->decoded_data(), take);
+            if (!tt_poke_copy((BYTE *)buf + pre_written, conn->decoded_data(), take)) {
+                wake_io_locked();
+                unlock_and_flush_done(done);
+                return ERR_NOACCESS;
+            }
             conn->decoded_consume(take);
             pre_written += take;
             /* Immediately pull more from rx_buf into decoded_body so keep-alive >256KB never stalls (H2) */
@@ -4215,11 +4282,12 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
     /* Wait for more body bytes from the client socket (incremental FILL_BUFFER keeps pre_written, H2) */
     if (ov) {
+        if (!init_pending_ov_locked(ov)) {
+            wake_io_locked();
+            unlock_and_flush_done(done);
+            return ERR_NOACCESS;
+        }
         PendingOp *op = pending_op.release();
-        tt_overlapped_start(ov);
-        auto *ovp = (OVERLAPPED_ *)ov;
-        ovp->InternalHigh = 0;
-        __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
         op->kind = OpKind::RecvBody;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -4443,11 +4511,12 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
 
     /* Remaining bytes queued for POLLOUT on I/O thread */
     if (ov) {
+        if (!init_pending_ov_locked(ov)) {
+            wake_io_locked();
+            unlock_and_flush_done(done);
+            return ERR_NOACCESS;
+        }
         PendingOp *op = pending_op.release();
-        tt_overlapped_start(ov);
-        auto *ovp = (OVERLAPPED_ *)ov;
-        ovp->InternalHigh = 0;
-        __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
         op->kind = OpKind::SendTx;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -4567,11 +4636,12 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     }
 
     if (ov) {
+        if (!init_pending_ov_locked(ov)) {
+            wake_io_locked();
+            unlock_and_flush_done(done);
+            return ERR_NOACCESS;
+        }
         PendingOp *op = pending_op.release();
-        tt_overlapped_start(ov);
-        auto *ovp = (OVERLAPPED_ *)ov;
-        ovp->InternalHigh = 0;
-        __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
         op->kind = OpKind::SendTx;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -4869,10 +4939,11 @@ static WINAPI ULONG tt_HttpWaitForDisconnectEx(HANDLE queue, uint64_t conn_id, U
     if (ov) {
         auto *op = new (std::nothrow) PendingOp();
         if (!op) { pthread_mutex_unlock(&g_mu); return ERR_OUTOFMEMORY; }
-        tt_overlapped_start(ov);
-        auto *ovp = (OVERLAPPED_ *)ov;
-        ovp->InternalHigh = 0;
-        __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+        if (!init_pending_ov_locked(ov)) {
+            delete op;
+            pthread_mutex_unlock(&g_mu);
+            return ERR_NOACCESS;
+        }
         op->kind = OpKind::WaitDisc;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);

@@ -10,6 +10,7 @@
 #include "titania.h"
 #include "util/guest_probe.h"
 #include "util/file_url.h"
+#include "util/unwind_undo.h"
 #include "util/url_pct.h"
 #include <ctype.h>
 #include <dlfcn.h>
@@ -716,7 +717,7 @@ template <size_t I>
 static void sysv_dtor_slot(void *p)
 {
     GuestDestructor fn = __atomic_load_n(&g_dtor_slots[I], __ATOMIC_ACQUIRE);
-    if (fn) fn(p);
+    if (fn) { tt::AppCall app; fn(p); }
 }
 
 template <size_t... Is>
@@ -855,7 +856,9 @@ static int sysv_busy_tramp(void *p, int count)
             arg = it->second->busy_arg;
         }
     }
-    return cb ? cb(arg, count) : 0;
+    if (!cb) return 0;
+    tt::AppCall app;
+    return cb(arg, count);
 }
 
 static int sysv_auth_tramp(void *p, int action, const char *a, const char *b, const char *c, const char *d)
@@ -871,7 +874,9 @@ static int sysv_auth_tramp(void *p, int action, const char *a, const char *b, co
             arg = it->second->auth_arg;
         }
     }
-    return cb ? cb(arg, action, a, b, c, d) : 0;
+    if (!cb) return 0;
+    tt::AppCall app;
+    return cb(arg, action, a, b, c, d);
 }
 
 static void sysv_trace_tramp(void *p, const char *sql)
@@ -887,7 +892,7 @@ static void sysv_trace_tramp(void *p, const char *sql)
             arg = it->second->trace_arg;
         }
     }
-    if (cb) cb(arg, sql);
+    if (cb) { tt::AppCall app; cb(arg, sql); }
 }
 
 static int sysv_trace_v2_tramp(unsigned mask, void *p, void *x, void *y)
@@ -903,7 +908,9 @@ static int sysv_trace_v2_tramp(unsigned mask, void *p, void *x, void *y)
             arg = it->second->trace_v2_arg;
         }
     }
-    return cb ? cb(mask, arg, x, y) : 0;
+    if (!cb) return 0;
+    tt::AppCall app;
+    return cb(mask, arg, x, y);
 }
 
 static void sysv_profile_tramp(void *p, const char *sql, sqlite3_uint64 ns)
@@ -919,7 +926,7 @@ static void sysv_profile_tramp(void *p, const char *sql, sqlite3_uint64 ns)
             arg = it->second->profile_arg;
         }
     }
-    if (cb) cb(arg, sql, ns);
+    if (cb) { tt::AppCall app; cb(arg, sql, ns); }
 }
 
 static int sysv_commit_tramp(void *p)
@@ -935,7 +942,9 @@ static int sysv_commit_tramp(void *p)
             arg = it->second->commit_arg;
         }
     }
-    return cb ? cb(arg) : 0;
+    if (!cb) return 0;
+    tt::AppCall app;
+    return cb(arg);
 }
 
 static void sysv_rollback_tramp(void *p)
@@ -951,7 +960,7 @@ static void sysv_rollback_tramp(void *p)
             arg = it->second->rollback_arg;
         }
     }
-    if (cb) cb(arg);
+    if (cb) { tt::AppCall app; cb(arg); }
 }
 
 static void sysv_update_tramp(void *p, int op, const char *dbname, const char *tbl, sqlite3_int64 rowid)
@@ -967,7 +976,7 @@ static void sysv_update_tramp(void *p, int op, const char *dbname, const char *t
             arg = it->second->update_arg;
         }
     }
-    if (cb) cb(arg, op, dbname, tbl, rowid);
+    if (cb) { tt::AppCall app; cb(arg, op, dbname, tbl, rowid); }
 }
 
 static int sysv_progress_tramp(void *p)
@@ -983,7 +992,9 @@ static int sysv_progress_tramp(void *p)
             arg = it->second->progress_arg;
         }
     }
-    return cb ? cb(arg) : 0;
+    if (!cb) return 0;
+    tt::AppCall app;
+    return cb(arg);
 }
 
 static int sysv_wal_tramp(void *p, sqlite3 *db, const char *dbname, int pages)
@@ -999,7 +1010,9 @@ static int sysv_wal_tramp(void *p, sqlite3 *db, const char *dbname, int pages)
             arg = it->second->wal_arg;
         }
     }
-    return cb ? cb(arg, db, dbname, pages) : SQLITE_OK_;
+    if (!cb) return SQLITE_OK_;
+    tt::AppCall app;
+    return cb(arg, db, dbname, pages);
 }
 
 static void sysv_coll_needed_tramp(void *p, sqlite3 *db, int enc, const char *name)
@@ -1015,7 +1028,7 @@ static void sysv_coll_needed_tramp(void *p, sqlite3 *db, int enc, const char *na
             arg = it->second->coll_needed_arg;
         }
     }
-    if (cb) cb(arg, db, enc, name);
+    if (cb) { tt::AppCall app; cb(arg, db, enc, name); }
 }
 
 static void sysv_coll_needed16_tramp(void *p, sqlite3 *db, int enc, const void *name)
@@ -1031,7 +1044,7 @@ static void sysv_coll_needed16_tramp(void *p, sqlite3 *db, int enc, const void *
             arg = it->second->coll_needed16_arg;
         }
     }
-    if (cb) cb(arg, db, enc, name);
+    if (cb) { tt::AppCall app; cb(arg, db, enc, name); }
 }
 
 /* ---- Autovacuum pages trampoline ---- */
@@ -1044,7 +1057,9 @@ struct AutovacCtx {
 static unsigned int sysv_autovac_tramp(void *p, const char *zSchema, unsigned int nPages, unsigned int nFree, unsigned int szPage)
 {
     auto *ctx = static_cast<AutovacCtx *>(p);
-    return ctx && ctx->fn ? ctx->fn(ctx->arg, zSchema, nPages, nFree, szPage) : 0;
+    if (!ctx || !ctx->fn) return 0;
+    tt::AppCall app;
+    return ctx->fn(ctx->arg, zSchema, nPages, nFree, szPage);
 }
 
 static void sysv_autovac_dtor(void *p)
@@ -1054,7 +1069,7 @@ static void sysv_autovac_dtor(void *p)
     GuestDestructor d = ctx->dtor;
     void *a = ctx->arg;
     delete ctx;
-    if (d) d(a);
+    if (d) { tt::AppCall app; d(a); }
 }
 
 /* ---- Custom function / window function / collation trampolines ---- */
@@ -1077,35 +1092,35 @@ static void sysv_func_xFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv
 {
     void *raw = sq()->user_data ? sq()->user_data(ctx) : nullptr;
     auto *fc = static_cast<FuncCtx *>(raw);
-    if (fc && fc->xFunc) fc->xFunc(ctx, argc, argv);
+    if (fc && fc->xFunc) { tt::AppCall app; fc->xFunc(ctx, argc, argv); }
 }
 
 static void sysv_func_xStep(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 {
     void *raw = sq()->user_data ? sq()->user_data(ctx) : nullptr;
     auto *fc = static_cast<FuncCtx *>(raw);
-    if (fc && fc->xStep) fc->xStep(ctx, argc, argv);
+    if (fc && fc->xStep) { tt::AppCall app; fc->xStep(ctx, argc, argv); }
 }
 
 static void sysv_func_xFinal(sqlite3_context *ctx)
 {
     void *raw = sq()->user_data ? sq()->user_data(ctx) : nullptr;
     auto *fc = static_cast<FuncCtx *>(raw);
-    if (fc && fc->xFinal) fc->xFinal(ctx);
+    if (fc && fc->xFinal) { tt::AppCall app; fc->xFinal(ctx); }
 }
 
 static void sysv_func_xValue(sqlite3_context *ctx)
 {
     void *raw = sq()->user_data ? sq()->user_data(ctx) : nullptr;
     auto *fc = static_cast<FuncCtx *>(raw);
-    if (fc && fc->xValue) fc->xValue(ctx);
+    if (fc && fc->xValue) { tt::AppCall app; fc->xValue(ctx); }
 }
 
 static void sysv_func_xInverse(sqlite3_context *ctx, int argc, sqlite3_value **argv)
 {
     void *raw = sq()->user_data ? sq()->user_data(ctx) : nullptr;
     auto *fc = static_cast<FuncCtx *>(raw);
-    if (fc && fc->xInverse) fc->xInverse(ctx, argc, argv);
+    if (fc && fc->xInverse) { tt::AppCall app; fc->xInverse(ctx, argc, argv); }
 }
 
 static void sysv_func_xDestroy(void *p)
@@ -1117,10 +1132,10 @@ static void sysv_func_xDestroy(void *p)
         g_func_ctx_set.erase(fc);
     }
     GuestDestructor d = fc->xDestroy;
-    void *app = fc->guest_pApp;
+    void *gapp = fc->guest_pApp;
     tt::kill_magic(fc->magic);
     delete fc;
-    if (d) d(app);
+    if (d) { tt::AppCall app; d(gapp); }
 }
 
 struct CollCtx {
@@ -1132,7 +1147,9 @@ struct CollCtx {
 static int sysv_coll_cmp(void *p, int lenA, const void *a, int lenB, const void *b)
 {
     auto *cc = static_cast<CollCtx *>(p);
-    return cc && cc->cmp ? cc->cmp(cc->arg, lenA, a, lenB, b) : 0;
+    if (!cc || !cc->cmp) return 0;
+    tt::AppCall app;
+    return cc->cmp(cc->arg, lenA, a, lenB, b);
 }
 
 static void sysv_coll_dtor(void *p)
@@ -1142,7 +1159,7 @@ static void sysv_coll_dtor(void *p)
     GuestDestructor d = cc->dtor;
     void *a = cc->arg;
     delete cc;
-    if (d) d(a);
+    if (d) { tt::AppCall app; d(a); }
 }
 
 /* ---- R-Tree callback trampolines ---- */
@@ -1167,6 +1184,22 @@ static void wrap_rtree_del_user(RtreeCommonHdr *hdr)
     }
 }
 
+struct RtreeCtxRestore {
+    RtreeCommonHdr *hdr;
+    void *saved;
+};
+
+static void rtree_restore_unwind(void *p)
+{
+    auto *st = static_cast<RtreeCtxRestore *>(p);
+    if (!st) return;
+    if (st->hdr) {
+        wrap_rtree_del_user(st->hdr);
+        st->hdr->pContext = st->saved;
+    }
+    delete st;
+}
+
 static int sysv_rtree_geom_tramp(sqlite3_rtree_geometry *g, int nCoord, sqlite3_rtree_dbl *aCoord, int *pRes)
 {
     if (!g) return SQLITE_ERROR_;
@@ -1174,10 +1207,16 @@ static int sysv_rtree_geom_tramp(sqlite3_rtree_geometry *g, int nCoord, sqlite3_
     auto *rc = static_cast<RtreeGeomCtx *>(hdr->pContext);
     if (!rc || !rc->fn) return SQLITE_ERROR_;
     void *saved = hdr->pContext;
+    auto *undo_st = new (std::nothrow) RtreeCtxRestore{ hdr, saved };
+    if (!undo_st) return SQLITE_NOMEM_;
+    tt::UnwindUndo restore(undo_st, rtree_restore_unwind);
     hdr->pContext = rc->ctx;
-    int r = rc->fn(g, nCoord, aCoord, pRes);
+    int r;
+    { tt::AppCall app; r = rc->fn(g, nCoord, aCoord, pRes); }
+    restore.end();
     wrap_rtree_del_user(hdr);
     hdr->pContext = saved;
+    delete undo_st;
     return r;
 }
 
@@ -1195,10 +1234,16 @@ static int sysv_rtree_query_tramp(sqlite3_rtree_query_info *info)
     auto *rc = static_cast<RtreeQueryCtx *>(hdr->pContext);
     if (!rc || !rc->fn) return SQLITE_ERROR_;
     void *saved = hdr->pContext;
+    auto *undo_st = new (std::nothrow) RtreeCtxRestore{ hdr, saved };
+    if (!undo_st) return SQLITE_NOMEM_;
+    tt::UnwindUndo restore(undo_st, rtree_restore_unwind);
     hdr->pContext = rc->ctx;
-    int r = rc->fn(info);
+    int r;
+    { tt::AppCall app; r = rc->fn(info); }
+    restore.end();
     wrap_rtree_del_user(hdr);
     hdr->pContext = saved;
+    delete undo_st;
     return r;
 }
 
@@ -1210,7 +1255,7 @@ static void sysv_rtree_query_dtor(void *p)
     GuestDestructor d = rc->dtor;
     void *c = rc->ctx;
     delete rc;
-    if (d) d(c);
+    if (d) { tt::AppCall app; d(c); }
 }
 
 /* ---- Virtual table module wrapper ---- */
@@ -1224,7 +1269,9 @@ template <size_t I>
 static int sysv_shadow_slot(const char *zName)
 {
     GuestShadowNameCb fn = __atomic_load_n(&g_shadow_slots[I], __ATOMIC_ACQUIRE);
-    return fn ? fn(zName) : 0;
+    if (!fn) return 0;
+    tt::AppCall app;
+    return fn(zName);
 }
 
 template <size_t... Is>
@@ -1264,7 +1311,8 @@ static int sysv_vtab_create(sqlite3 *db, void *pAux, int argc, const char *const
 {
     auto *mw = static_cast<ModWrap *>(pAux);
     if (!mw || !mw->guest_mod.xCreate) return SQLITE_ERROR_;
-    int r = mw->guest_mod.xCreate(db, mw->guest_client, argc, argv, ppVTab, pzErr);
+    int r;
+    { tt::AppCall app; r = mw->guest_mod.xCreate(db, mw->guest_client, argc, argv, ppVTab, pzErr); }
     if (r == SQLITE_OK_ && ppVTab && *ppVTab) {
         tt::ScopedLock lk(g_vtab_mutex);
         g_vtab_map[*ppVTab] = mw;
@@ -1276,7 +1324,8 @@ static int sysv_vtab_connect(sqlite3 *db, void *pAux, int argc, const char *cons
 {
     auto *mw = static_cast<ModWrap *>(pAux);
     if (!mw || !mw->guest_mod.xConnect) return SQLITE_ERROR_;
-    int r = mw->guest_mod.xConnect(db, mw->guest_client, argc, argv, ppVTab, pzErr);
+    int r;
+    { tt::AppCall app; r = mw->guest_mod.xConnect(db, mw->guest_client, argc, argv, ppVTab, pzErr); }
     if (r == SQLITE_OK_ && ppVTab && *ppVTab) {
         tt::ScopedLock lk(g_vtab_mutex);
         g_vtab_map[*ppVTab] = mw;
@@ -1301,7 +1350,9 @@ static ModWrap *lookup_cursor_wrap(sqlite3_vtab_cursor *cur)
 static int sysv_vtab_best_index(sqlite3_vtab *vt, sqlite3_index_info *info)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xBestIndex) ? mw->guest_mod.xBestIndex(vt, info) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xBestIndex) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xBestIndex(vt, info);
 }
 
 static int sysv_vtab_disconnect(sqlite3_vtab *vt)
@@ -1312,7 +1363,9 @@ static int sysv_vtab_disconnect(sqlite3_vtab *vt)
         auto it = g_vtab_map.find(vt);
         if (it != g_vtab_map.end()) { mw = it->second; g_vtab_map.erase(it); }
     }
-    return (mw && mw->guest_mod.xDisconnect) ? mw->guest_mod.xDisconnect(vt) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xDisconnect) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xDisconnect(vt);
 }
 
 static int sysv_vtab_destroy(sqlite3_vtab *vt)
@@ -1323,14 +1376,17 @@ static int sysv_vtab_destroy(sqlite3_vtab *vt)
         auto it = g_vtab_map.find(vt);
         if (it != g_vtab_map.end()) { mw = it->second; g_vtab_map.erase(it); }
     }
-    return (mw && mw->guest_mod.xDestroy) ? mw->guest_mod.xDestroy(vt) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xDestroy) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xDestroy(vt);
 }
 
 static int sysv_vtab_open(sqlite3_vtab *vt, sqlite3_vtab_cursor **ppCur)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
     if (!mw || !mw->guest_mod.xOpen) return SQLITE_ERROR_;
-    int r = mw->guest_mod.xOpen(vt, ppCur);
+    int r;
+    { tt::AppCall app; r = mw->guest_mod.xOpen(vt, ppCur); }
     if (r == SQLITE_OK_ && ppCur && *ppCur) {
         tt::ScopedLock lk(g_vtab_mutex);
         g_vtab_cursor_map[*ppCur] = mw;
@@ -1346,91 +1402,121 @@ static int sysv_vtab_close(sqlite3_vtab_cursor *cur)
         auto it = g_vtab_cursor_map.find(cur);
         if (it != g_vtab_cursor_map.end()) { mw = it->second; g_vtab_cursor_map.erase(it); }
     }
-    return (mw && mw->guest_mod.xClose) ? mw->guest_mod.xClose(cur) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xClose) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xClose(cur);
 }
 
 static int sysv_vtab_filter(sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr, int argc, sqlite3_value **argv)
 {
     ModWrap *mw = lookup_cursor_wrap(cur);
-    return (mw && mw->guest_mod.xFilter) ? mw->guest_mod.xFilter(cur, idxNum, idxStr, argc, argv) : SQLITE_ERROR_;
+    if (!mw || !mw->guest_mod.xFilter) return SQLITE_ERROR_;
+    tt::AppCall app;
+    return mw->guest_mod.xFilter(cur, idxNum, idxStr, argc, argv);
 }
 
 static int sysv_vtab_next(sqlite3_vtab_cursor *cur)
 {
     ModWrap *mw = lookup_cursor_wrap(cur);
-    return (mw && mw->guest_mod.xNext) ? mw->guest_mod.xNext(cur) : SQLITE_ERROR_;
+    if (!mw || !mw->guest_mod.xNext) return SQLITE_ERROR_;
+    tt::AppCall app;
+    return mw->guest_mod.xNext(cur);
 }
 
 static int sysv_vtab_eof(sqlite3_vtab_cursor *cur)
 {
     ModWrap *mw = lookup_cursor_wrap(cur);
-    return (mw && mw->guest_mod.xEof) ? mw->guest_mod.xEof(cur) : 1;
+    if (!mw || !mw->guest_mod.xEof) return 1;
+    tt::AppCall app;
+    return mw->guest_mod.xEof(cur);
 }
 
 static int sysv_vtab_column(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int col)
 {
     ModWrap *mw = lookup_cursor_wrap(cur);
-    return (mw && mw->guest_mod.xColumn) ? mw->guest_mod.xColumn(cur, ctx, col) : SQLITE_ERROR_;
+    if (!mw || !mw->guest_mod.xColumn) return SQLITE_ERROR_;
+    tt::AppCall app;
+    return mw->guest_mod.xColumn(cur, ctx, col);
 }
 
 static int sysv_vtab_rowid(sqlite3_vtab_cursor *cur, sqlite3_int64 *pRowid)
 {
     ModWrap *mw = lookup_cursor_wrap(cur);
-    return (mw && mw->guest_mod.xRowid) ? mw->guest_mod.xRowid(cur, pRowid) : SQLITE_ERROR_;
+    if (!mw || !mw->guest_mod.xRowid) return SQLITE_ERROR_;
+    tt::AppCall app;
+    return mw->guest_mod.xRowid(cur, pRowid);
 }
 
 static int sysv_vtab_update(sqlite3_vtab *vt, int argc, sqlite3_value **argv, sqlite3_int64 *pRowid)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xUpdate) ? mw->guest_mod.xUpdate(vt, argc, argv, pRowid) : SQLITE_ERROR_;
+    if (!mw || !mw->guest_mod.xUpdate) return SQLITE_ERROR_;
+    tt::AppCall app;
+    return mw->guest_mod.xUpdate(vt, argc, argv, pRowid);
 }
 
 static int sysv_vtab_begin(sqlite3_vtab *vt)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xBegin) ? mw->guest_mod.xBegin(vt) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xBegin) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xBegin(vt);
 }
 
 static int sysv_vtab_sync(sqlite3_vtab *vt)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xSync) ? mw->guest_mod.xSync(vt) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xSync) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xSync(vt);
 }
 
 static int sysv_vtab_commit(sqlite3_vtab *vt)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xCommit) ? mw->guest_mod.xCommit(vt) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xCommit) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xCommit(vt);
 }
 
 static int sysv_vtab_rollback(sqlite3_vtab *vt)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xRollback) ? mw->guest_mod.xRollback(vt) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xRollback) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xRollback(vt);
 }
 
 static int sysv_vtab_rename(sqlite3_vtab *vt, const char *zNew)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xRename) ? mw->guest_mod.xRename(vt, zNew) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xRename) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xRename(vt, zNew);
 }
 
 static int sysv_vtab_savepoint(sqlite3_vtab *vt, int n)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xSavepoint) ? mw->guest_mod.xSavepoint(vt, n) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xSavepoint) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xSavepoint(vt, n);
 }
 
 static int sysv_vtab_release(sqlite3_vtab *vt, int n)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xRelease) ? mw->guest_mod.xRelease(vt, n) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xRelease) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xRelease(vt, n);
 }
 
 static int sysv_vtab_rollback_to(sqlite3_vtab *vt, int n)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xRollbackTo) ? mw->guest_mod.xRollbackTo(vt, n) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xRollbackTo) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xRollbackTo(vt, n);
 }
 
 static int sysv_vtab_find_function(
@@ -1441,7 +1527,8 @@ static int sysv_vtab_find_function(
     if (!mw || !mw->guest_mod.xFindFunction) return 0;
     GuestFuncCb gfn = nullptr;
     void *garg = nullptr;
-    int r = mw->guest_mod.xFindFunction(vt, nArg, zName, &gfn, &garg);
+    int r;
+    { tt::AppCall app; r = mw->guest_mod.xFindFunction(vt, nArg, zName, &gfn, &garg); }
     if (r && gfn) {
         auto *fc = new (std::nothrow) FuncCtx();
         if (!fc) return 0;
@@ -1467,7 +1554,9 @@ static int sysv_vtab_find_function(
 static int sysv_vtab_integrity(sqlite3_vtab *vt, const char *zSchema, const char *zTabName, int mFlags, char **pzErr)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
-    return (mw && mw->guest_mod.xIntegrity) ? mw->guest_mod.xIntegrity(vt, zSchema, zTabName, mFlags, pzErr) : SQLITE_OK_;
+    if (!mw || !mw->guest_mod.xIntegrity) return SQLITE_OK_;
+    tt::AppCall app;
+    return mw->guest_mod.xIntegrity(vt, zSchema, zTabName, mFlags, pzErr);
 }
 
 static void sysv_vtab_mod_dtor(void *p)
@@ -1498,7 +1587,7 @@ static void sysv_vtab_mod_dtor(void *p)
     GuestDestructor d = mw->guest_dtor;
     void *c = mw->guest_client;
     delete mw;
-    if (d) d(c);
+    if (d) { tt::AppCall app; d(c); }
 }
 
 /* ---- Known host VFS registry ---- */
@@ -1519,7 +1608,9 @@ static int sysv_auto_ext_tramp(sqlite3 *db, char **pzErr, const sqlite3_api_rout
         tt::ScopedLock lk(g_global_cb_mutex);
         fn = g_auto_ext_slots[I];
     }
-    return fn ? fn(db, pzErr, pApi) : SQLITE_OK_;
+    if (!fn) return SQLITE_OK_;
+    tt::AppCall app;
+    return fn(db, pzErr, pApi);
 }
 
 using HostAutoExtEntry = void (*)(void);
@@ -1543,7 +1634,7 @@ static void sysv_mem_alarm_tramp(void *p, sqlite3_int64 used, int type)
         cb = g_mem_alarm_cb;
         arg = g_mem_alarm_arg;
     }
-    if (cb) cb(arg, used, type);
+    if (cb) { tt::AppCall app; cb(arg, used, type); }
 }
 
 GuestLogCb g_log_cb = nullptr;
@@ -1559,7 +1650,7 @@ static void sysv_log_tramp(void *p, int err, const char *msg)
         cb = g_log_cb;
         arg = g_log_arg;
     }
-    if (cb) cb(arg, err, msg);
+    if (cb) { tt::AppCall app; cb(arg, err, msg); }
 }
 
 /* ---- Stack-scoped sqlite3_exec trampoline ---- */
@@ -1571,7 +1662,9 @@ struct ExecCtx {
 static int sysv_exec_tramp(void *p, int cols, char **vals, char **names)
 {
     auto *ec = static_cast<ExecCtx *>(p);
-    return ec && ec->cb ? ec->cb(ec->arg, cols, vals, names) : 0;
+    if (!ec || !ec->cb) return 0;
+    tt::AppCall app;
+    return ec->cb(ec->arg, cols, vals, names);
 }
 
 /* ---- Safe guest-va_list SQLite printf formatter ----
@@ -2484,7 +2577,7 @@ static WINAPI int tt_sqlite3_create_function_v2(
     if (!h->create_function_v2 || !sq_valid(db, SQ_KIND_DB) || !zFuncName || !probe_cstr_opt(zFuncName)) return SQLITE_MISUSE_;
     if (!xFunc && !xStep && !xFinal) {
         int r = h->create_function_v2(db, zFuncName, nArg, eTextRep, nullptr, nullptr, nullptr, nullptr, nullptr);
-        if (xDestroy) xDestroy(pApp);
+        if (xDestroy) { tt::AppCall app; xDestroy(pApp); }
         return r;
     }
     auto *fc = new (std::nothrow) FuncCtx();
@@ -2531,7 +2624,7 @@ static WINAPI int tt_sqlite3_create_module_v2(sqlite3 *db, const char *zName, co
     if (!h->create_module_v2 || !sq_valid(db, SQ_KIND_DB) || !zName || !probe_cstr_opt(zName)) return SQLITE_MISUSE_;
     if (!p) {
         int r = h->create_module_v2(db, zName, nullptr, nullptr, nullptr);
-        if (xDestroy) xDestroy(pClientData);
+        if (xDestroy) { tt::AppCall app; xDestroy(pClientData); }
         return r;
     }
     if (!tt_mem_readable(p, offsetof(GuestSqlite3Module, xRename) + sizeof(void *))) return SQLITE_MISUSE_;
@@ -2595,7 +2688,7 @@ static WINAPI int tt_sqlite3_create_window_function(
     if (!h->create_window_function || !sq_valid(db, SQ_KIND_DB) || !zFuncName || !probe_cstr_opt(zFuncName)) return SQLITE_MISUSE_;
     if (!xStep && !xFinal && !xValue && !xInverse) {
         int r = h->create_window_function(db, zFuncName, nArg, eTextRep, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-        if (xDestroy) xDestroy(pApp);
+        if (xDestroy) { tt::AppCall app; xDestroy(pApp); }
         return r;
     }
     auto *fc = new (std::nothrow) FuncCtx();

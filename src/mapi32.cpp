@@ -11,11 +11,14 @@
 #include "util/base64.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/random.h"
 #include "util/call_refs.h"
 #include "util/stream_copy.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
@@ -1638,38 +1641,59 @@ struct MapiMemoryStream final : IStream_ {
     bool writable_ = true;
     tt::ComBox<IStream_> rtf_backing_; /* non-null when opened with WrapCompressedRTFStream(MAPI_MODIFY) */
     bool rtf_dirty_ = false;
+    uint64_t rtf_gen_ = 0;
 
-    HRESULT flush_rtf_locked() {
-        if (!rtf_backing_ || !rtf_dirty_) return S_OK;
-        std::vector<uint8_t> copy = data_;
-        tt::ComBox<IStream_> back = rtf_backing_;
-        rtf_dirty_ = false;
-        pthread_mutex_unlock(&mu_);
+    struct RtfFlushCtx {
+        std::vector<uint8_t> copy;
+        tt::ComBox<IStream_> back;
+    };
+
+    static HRESULT flush_rtf_ctx(RtfFlushCtx *ctx) {
+        tt::UnwindUndo undo(ctx, [](void *p) { delete static_cast<RtfFlushCtx *>(p); });
+        IStream_ *raw = ctx->back.get();
         HRESULT hr = S_OK;
-        if (copy.size() <= UINT32_MAX - 16u) {
-            uint32_t raw_sz = (uint32_t)copy.size();
+        if (raw && ctx->copy.size() <= UINT32_MAX - 16u) {
+            if (!tt_probe_com_slots(raw, {4, 5}, false)) {
+                undo.end();
+                delete ctx;
+                return E_POINTER;
+            }
+            uint32_t raw_sz = (uint32_t)ctx->copy.size();
             uint32_t hdr[4] = { raw_sz + 12u, raw_sz, 0x414C454Du /* 'MELA' */, 0u };
             ULONGLONG newp = 0;
-            back->Seek(0, 0, &newp);
+            { tt::AppCall app; hr = raw->Seek(0, 0, &newp); }
             ULONG wr = 0;
-            hr = back->Write(hdr, sizeof(hdr), &wr);
-            if (SUCCEEDED(hr) && raw_sz) hr = back->Write(copy.data(), raw_sz, &wr);
-            if (SUCCEEDED(hr)) back->SetSize((ULONGLONG)sizeof(hdr) + raw_sz);
+            if (SUCCEEDED(hr)) { tt::AppCall app; hr = raw->Write(hdr, sizeof(hdr), &wr); }
+            if (SUCCEEDED(hr) && raw_sz) { tt::AppCall app; hr = raw->Write(ctx->copy.data(), raw_sz, &wr); }
+            if (SUCCEEDED(hr) && tt_probe_com_slots(raw, {6}, false)) {
+                tt::AppCall app;
+                (void)raw->SetSize((ULONGLONG)sizeof(hdr) + raw_sz);
+            }
         }
-        back.reset();
-        pthread_mutex_lock(&mu_);
+        undo.end();
+        delete ctx;
+        return hr;
+    }
+
+    HRESULT flush_rtf() {
+        RtfFlushCtx *ctx = nullptr;
+        uint64_t snap_gen = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!rtf_backing_ || !rtf_dirty_) return S_OK;
+            ctx = new (std::nothrow) RtfFlushCtx{ data_, rtf_backing_ };
+            if (!ctx) return E_OUTOFMEMORY;
+            snap_gen = rtf_gen_;
+        }
+        HRESULT hr = flush_rtf_ctx(ctx);
+        if (SUCCEEDED(hr)) {
+            tt::ScopedLock lk(mu_);
+            if (rtf_gen_ == snap_gen) rtf_dirty_ = false;
+        }
         return hr;
     }
 
     ~MapiMemoryStream() {
-        tt::ComBox<IStream_> drop_back;
-        pthread_mutex_lock(&mu_);
-        if (rtf_backing_) {
-            (void)flush_rtf_locked();
-            drop_back = std::move(rtf_backing_);
-        }
-        pthread_mutex_unlock(&mu_);
-        drop_back.reset();
         if (fd_ >= 0) close(fd_);
         if (delete_on_close_ && !path_.empty()) unlink(path_.c_str());
         pthread_mutex_destroy(&mu_);
@@ -1691,7 +1715,23 @@ struct MapiMemoryStream final : IStream_ {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
+        if (r == 0) {
+            /* Move guest RTF backing out and destroy `this` before running any guest COM calls
+             * so SEH/longjmp unwinds in Seek/Write/SetSize/Release never leak `this` or `mu_`. */
+            RtfFlushCtx *flush_ctx = nullptr;
+            tt::ComBox<IStream_> drop_back;
+            if (rtf_backing_) {
+                if (rtf_dirty_) {
+                    flush_ctx = new (std::nothrow) RtfFlushCtx{ std::move(data_), std::move(rtf_backing_) };
+                    if (!flush_ctx) drop_back = std::move(rtf_backing_);
+                } else {
+                    drop_back = std::move(rtf_backing_);
+                }
+            }
+            delete this;
+            if (flush_ctx) (void)flush_rtf_ctx(flush_ctx);
+            else drop_back.reset();
+        }
         return r;
     }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
@@ -1728,7 +1768,14 @@ struct MapiMemoryStream final : IStream_ {
         } else {
             size_t avail = pos_ < data_.size() ? data_.size() - pos_ : 0;
             size_t n = std::min<size_t>(cb, avail);
-            if (n) { memcpy(pv, data_.data() + pos_, n); pos_ += n; }
+            if (n) {
+                if (!tt_poke_copy(pv, data_.data() + pos_, n)) {
+                    hr = E_POINTER;
+                    n = 0;
+                } else {
+                    pos_ += n;
+                }
+            }
             got = (ULONG)n;
         }
         pthread_mutex_unlock(&mu_);
@@ -1740,6 +1787,12 @@ struct MapiMemoryStream final : IStream_ {
         if (!writable_) return (HRESULT)0x80030005; /* STG_E_ACCESSDENIED */
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return E_POINTER;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
+        std::vector<uint8_t> bounce;
+        if (fd_ < 0 && cb) {
+            if (cb > MAX_MAPI_STREAM_BYTES) return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
+            bounce.resize(cb);
+            if (!tt_peek_copy(bounce.data(), pv, cb)) return E_POINTER;
+        }
         pthread_mutex_lock(&mu_);
         ULONG put = 0;
         HRESULT hr = S_OK;
@@ -1780,10 +1833,11 @@ struct MapiMemoryStream final : IStream_ {
                 return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
             }
             if (end > data_.size()) data_.resize(end);
-            if (cb) memcpy(data_.data() + pos_, pv, cb);
+            if (cb) memcpy(data_.data() + pos_, bounce.data(), cb);
             pos_ = end;
             put = cb;
             rtf_dirty_ = true;
+            rtf_gen_++;
         }
         pthread_mutex_unlock(&mu_);
         if (pcbWritten) *pcbWritten = put;
@@ -1802,8 +1856,9 @@ struct MapiMemoryStream final : IStream_ {
             return (HRESULT)0x80030019; /* STG_E_SEEKERROR */
         }
         pos_ = (size_t)target;
-        if (plibNewPos) *plibNewPos = pos_;
+        ULONGLONG new_pos = pos_;
         pthread_mutex_unlock(&mu_);
+        if (plibNewPos) *plibNewPos = new_pos;
         return S_OK;
     }
     HRESULT WINAPI SetSize(ULONGLONG libNewSize) override {
@@ -1812,10 +1867,13 @@ struct MapiMemoryStream final : IStream_ {
         pthread_mutex_lock(&mu_);
         HRESULT hr = S_OK;
         if (fd_ >= 0) {
-            if (ftruncate(fd_, (off_t)libNewSize) < 0) hr = (HRESULT)0x8003001D;
+            int rc;
+            do { rc = ftruncate(fd_, (off_t)libNewSize); } while (rc < 0 && errno == EINTR);
+            if (rc < 0) hr = (HRESULT)0x8003001D;
         } else {
             data_.resize((size_t)libNewSize);
             rtf_dirty_ = true;
+            rtf_gen_++;
         }
         pthread_mutex_unlock(&mu_);
         return hr;
@@ -1825,6 +1883,7 @@ struct MapiMemoryStream final : IStream_ {
         if (pstm == this)   /* Windows 11 never comes back from this (sweep218 stream2.OpenStreamOnFile); here every byte arrives */
             return tt_copy_in_stream<IStream_>(this, this, cb, tt_mem_writable(pcbRead, sizeof(ULONGLONG)) ? pcbRead : nullptr,
                                                tt_mem_writable(pcbWritten, sizeof(ULONGLONG)) ? pcbWritten : nullptr);
+        if (!tt_probe_com_slots(pstm, {4}, false)) return E_POINTER;
         uint8_t buf[4096];
         ULONGLONG tot_r = 0, tot_w = 0;
         HRESULT hr = S_OK;
@@ -1844,22 +1903,25 @@ struct MapiMemoryStream final : IStream_ {
         return FAILED(hr) ? hr : S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override {
-        pthread_mutex_lock(&mu_);
-        HRESULT hr = flush_rtf_locked();
-        pthread_mutex_unlock(&mu_);
-        return hr;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        return flush_rtf();
     }
     HRESULT WINAPI Revert() override { return S_OK; }
     HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI Stat(STATSTG_ *pstat, DWORD) override {
         if (!pstat || !tt_mem_writable(pstat, sizeof(STATSTG_))) return E_POINTER;
-        memset(pstat, 0, sizeof(*pstat));
-        pstat->type = 2; /* STGTY_STREAM */
+        ULONGLONG sz = 0;
         pthread_mutex_lock(&mu_);
-        if (fd_ >= 0) { struct stat st{}; if (!fstat(fd_, &st)) pstat->cbSize = (ULONGLONG)st.st_size; }
-        else pstat->cbSize = data_.size();
+        if (fd_ >= 0) { struct stat st{}; if (!fstat(fd_, &st)) sz = (ULONGLONG)st.st_size; }
+        else sz = data_.size();
         pthread_mutex_unlock(&mu_);
+        STATSTG_ stg = {};
+        stg.type = 2; /* STGTY_STREAM */
+        stg.cbSize = sz;
+        if (!tt_poke_copy(pstat, &stg, sizeof stg)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream_ **ppstm) override {
@@ -1938,13 +2000,10 @@ struct IMAPIProgress_ : tt::IUnknown {
 
 struct MapiProgressWrapper final : IMAPIProgress_ {
     std::atomic<ULONG> ref_{1};
-    IMAPIProgress_ *inner_;
+    tt::ComBox<IMAPIProgress_> inner_;
     ULONG flags_, min_, max_;
-    MapiProgressWrapper(ULONG fl, IMAPIProgress_ *in, ULONG mn, ULONG mx)
-        : inner_(in), flags_(fl), min_(mn), max_(mx) {
-        if (inner_) inner_->AddRef();
-    }
-    ~MapiProgressWrapper() { if (inner_) inner_->Release(); }
+    MapiProgressWrapper(ULONG fl, tt::ComBox<IMAPIProgress_> in, ULONG mn, ULONG mx)
+        : inner_(std::move(in)), flags_(fl), min_(mn), max_(mx) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
@@ -1963,7 +2022,10 @@ struct MapiProgressWrapper final : IMAPIProgress_ {
         return r;
     }
     HRESULT WINAPI Progress(ULONG v, ULONG c, ULONG t) override {
-        return inner_ ? inner_->Progress(v, c, t) : S_OK;
+        if (!inner_) return S_OK;
+        if (!tt_probe_com_slots(inner_.get(), {3}, false)) return E_POINTER;
+        tt::AppCall app;
+        return inner_->Progress(v, c, t);
     }
     HRESULT WINAPI GetFlags(ULONG *p) override { if (!p) return MAPI_E_INVALID_PARAMETER; *p = flags_; return S_OK; }
     HRESULT WINAPI GetMax(ULONG *p) override { if (!p) return MAPI_E_INVALID_PARAMETER; *p = max_; return S_OK; }
@@ -1982,9 +2044,8 @@ struct IMAPIAdviseSink_ : tt::IUnknown {
 
 struct MapiAdviseSinkWrapper final : IMAPIAdviseSink_ {
     std::atomic<ULONG> ref_{1};
-    IMAPIAdviseSink_ *inner_;
-    explicit MapiAdviseSinkWrapper(IMAPIAdviseSink_ *in) : inner_(in) { if (inner_) inner_->AddRef(); }
-    ~MapiAdviseSinkWrapper() { if (inner_) inner_->Release(); }
+    tt::ComBox<IMAPIAdviseSink_> inner_;
+    explicit MapiAdviseSinkWrapper(tt::ComBox<IMAPIAdviseSink_> in) : inner_(std::move(in)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
@@ -2002,7 +2063,12 @@ struct MapiAdviseSinkWrapper final : IMAPIAdviseSink_ {
         if (r == 0) delete this;
         return r;
     }
-    ULONG WINAPI OnNotify(ULONG c, void *n) override { return inner_ ? inner_->OnNotify(c, n) : 0; }
+    ULONG WINAPI OnNotify(ULONG c, void *n) override {
+        if (!inner_) return 0;
+        if (!tt_probe_com_slots(inner_.get(), {3}, false)) return 0;
+        tt::AppCall app;
+        return inner_->OnNotify(c, n);
+    }
 };
 
 /* ==================================================================
@@ -2140,7 +2206,9 @@ static WINAPI HRESULT tt_WrapProgress(ULONG ulFlags, void *lpProgress, ULONG ulM
         return MAPI_E_INVALID_PARAMETER;
     *lppProgress = nullptr;
     if (!lpProgress) return MAPI_E_INVALID_PARAMETER;
-    MapiProgressWrapper *w = new (std::nothrow) MapiProgressWrapper(ulFlags, (IMAPIProgress_ *)lpProgress, ulMin, ulMax);
+    auto box = tt::ComBox<IMAPIProgress_>::retain((IMAPIProgress_ *)lpProgress);
+    if (!box) return MAPI_E_INVALID_PARAMETER;
+    MapiProgressWrapper *w = new (std::nothrow) MapiProgressWrapper(ulFlags, std::move(box), ulMin, ulMax);
     if (!w) return MAPI_E_NOT_ENOUGH_MEMORY;
     *lppProgress = static_cast<IMAPIProgress_ *>(w);
     return S_OK;
@@ -2151,7 +2219,9 @@ static WINAPI HRESULT tt_HrThisThreadAdviseSink(void *lpAdviseSink, void **lppAd
     if (!lpAdviseSink || !lppAdviseSink || !tt_mem_writable(lppAdviseSink, sizeof(void *)))
         return MAPI_E_INVALID_PARAMETER;
     *lppAdviseSink = nullptr;
-    MapiAdviseSinkWrapper *w = new (std::nothrow) MapiAdviseSinkWrapper((IMAPIAdviseSink_ *)lpAdviseSink);
+    auto box = tt::ComBox<IMAPIAdviseSink_>::retain((IMAPIAdviseSink_ *)lpAdviseSink);
+    if (!box) return MAPI_E_INVALID_PARAMETER;
+    MapiAdviseSinkWrapper *w = new (std::nothrow) MapiAdviseSinkWrapper(std::move(box));
     if (!w) return MAPI_E_NOT_ENOUGH_MEMORY;
     *lppAdviseSink = static_cast<IMAPIAdviseSink_ *>(w);
     return S_OK;
@@ -2189,17 +2259,28 @@ static WINAPI HRESULT tt_OpenStreamOnFile(PFN_ALLOCATEBUFFER lpAlloc, PFN_FREEBU
     MapiMemoryStream *stm = new (std::nothrow) MapiMemoryStream();
     if (!stm) return MAPI_E_NOT_ENOUGH_MEMORY;
     if (!upath.empty()) {
-        int oflags = O_RDWR | O_CLOEXEC;
+        int oflags = O_RDWR | O_NONBLOCK | O_CLOEXEC;
         if (create || (ulFlags & 0x00001000u)) oflags |= O_CREAT;
-        int fd = open(upath.c_str(), oflags, 0644);
-        if (fd < 0 && !(ulFlags & 0x00000001u)) {
-            fd = open(upath.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd;
+        do { fd = open(upath.c_str(), oflags, 0644); } while (fd < 0 && errno == EINTR);
+        int open_err = errno;
+        if (fd < 0 && !(ulFlags & 0x00000001u) && open_err != EISDIR) {
+            do { fd = open(upath.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            open_err = errno;
             if (fd >= 0) stm->writable_ = false;
         }
         if (fd < 0) {
             delete stm;
-            return MAPI_E_NOT_FOUND;
+            return (open_err == EACCES || open_err == EPERM || open_err == EISDIR) ? MAPI_E_NO_ACCESS : MAPI_E_NOT_FOUND;
         }
+        struct stat st = {};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            delete stm;
+            return MAPI_E_NO_ACCESS;
+        }
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
         stm->fd_ = fd;
         stm->path_ = upath;
         stm->delete_on_close_ = (ulFlags & 0x00000010u) != 0; /* STGM_DELETEONRELEASE */
@@ -2212,16 +2293,22 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
 {
     if (!lpCompressed || !lppUncompressed || !tt_mem_writable(lppUncompressed, sizeof(void *)))
         return MAPI_E_INVALID_PARAMETER;
-    if (!tt_mem_readable(lpCompressed, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
     *lppUncompressed = nullptr;
     IStream_ *src = (IStream_ *)lpCompressed;
-    std::vector<uint8_t> raw;
     bool modify = (ulFlags & 0x00000001u) != 0; /* MAPI_MODIFY */
+    if (modify) {
+        if (!tt_probe_com_slots(src, {4, 5}, true)) return MAPI_E_INVALID_PARAMETER;
+    } else {
+        if (!tt_probe_com_slots(src, {3}, false)) return MAPI_E_INVALID_PARAMETER;
+    }
+    std::vector<uint8_t> raw;
     if (!modify) {
         uint8_t buf[4096];
         for (;;) {
             ULONG got = 0;
-            HRESULT hr = src->Read(buf, sizeof(buf), &got);
+            HRESULT hr;
+            { tt::AppCall app; hr = src->Read(buf, sizeof(buf), &got); }
+            if (got > sizeof(buf)) got = sizeof(buf);
             if (got) {
                 if (raw.size() + got > MAX_MAPI_STREAM_BYTES) return MAPI_E_NOT_ENOUGH_MEMORY;
                 raw.insert(raw.end(), buf, buf + got);
@@ -2233,6 +2320,10 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
     if (!out) return MAPI_E_NOT_ENOUGH_MEMORY;
     if (modify) {
         out->rtf_backing_ = tt::ComBox<IStream_>::retain(src);
+        if (!out->rtf_backing_) {
+            delete out;
+            return MAPI_E_INVALID_PARAMETER;
+        }
     } else if (!raw.empty()) {
         if (!decompress_lzfu(raw.data(), raw.size(), out->data_)) {
             delete out;
