@@ -442,7 +442,11 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         UINT idx = (UINT)wp;
         V4lDriverInfo info;
         int fd = -1;
-        if (query_v4l_driver(idx, info)) {
+        const char *hooks = getenv("TITANIA_TEST_HOOKS");
+        if (idx == 0 && hooks && !strcmp(hooks, "1") && getenv("TITANIA_TEST_AVICAP_MOCK")) {
+            info.name = "TestCapture";
+            info.version = "1.0";
+        } else if (query_v4l_driver(idx, info)) {
             fd = open(info.dev_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
             if (fd < 0) return FALSE;
             struct stat sb {};
@@ -450,10 +454,6 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 close(fd);
                 return FALSE;
             }
-        } else if (idx == 0 && getenv("TITANIA_TEST_HOOKS") && !strcmp(getenv("TITANIA_TEST_HOOKS"), "1") &&
-                   getenv("TITANIA_TEST_AVICAP_MOCK")) {
-            info.name = "TestCapture";
-            info.version = "1.0";
         } else {
             return FALSE;
         }

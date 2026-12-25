@@ -762,11 +762,54 @@ typedef struct {
     IAsyncReader iface;
     IAsyncReaderVtbl vtbl;
     LONG ref;
+    int throw_on_addref;
+    int null_rel_in_length;
+    int fail_length;
+    int throw_on_release;
 } SparseReader;
 
 static HRESULT WINAPI sr_qi(IAsyncReader *s, REFIID iid, void **out) { (void)s; (void)iid; *out = NULL; return E_NOINTERFACE; }
-static ULONG WINAPI sr_addref(IAsyncReader *s) { return (ULONG)InterlockedIncrement(&((SparseReader *)s)->ref); }
-static ULONG WINAPI sr_release(IAsyncReader *s) { return (ULONG)InterlockedDecrement(&((SparseReader *)s)->ref); }
+static ULONG WINAPI sr_addref(IAsyncReader *s)
+{
+    SparseReader *r = (SparseReader *)s;
+    if (r->throw_on_addref && r->ref >= 2) {
+        r->throw_on_addref = 0;
+        RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    }
+    return (ULONG)InterlockedIncrement(&r->ref);
+}
+static ULONG WINAPI sr_release(IAsyncReader *s)
+{
+    SparseReader *r = (SparseReader *)s;
+    if (r->throw_on_release) {
+        r->throw_on_release = 0;
+        RaiseException(TEST_EXC_CODE, 0, 0, NULL);
+    }
+    return (ULONG)InterlockedDecrement(&r->ref);
+}
+static HRESULT WINAPI sr_length_ok(IAsyncReader *s, LONGLONG *total, LONGLONG *avail)
+{
+    SparseReader *r = (SparseReader *)s;
+    if (r->null_rel_in_length) {
+        r->vtbl.Release = NULL;
+        return E_FAIL;
+    }
+    if (r->fail_length) return E_FAIL;
+    if (total) *total = 64;
+    if (avail) *avail = 64;
+    return S_OK;
+}
+static HRESULT WINAPI sr_syncread_fail(IAsyncReader *s, LONGLONG pos, LONG len, BYTE *buf)
+{ (void)s; (void)pos; (void)len; (void)buf; return E_FAIL; }
+
+static HRESULT WINAPI msink_disc_null_rel(IPin *s)
+{
+    MockSink *m = (MockSink *)s;
+    InterlockedIncrement(&m->disc_calls);
+    m->peer = NULL;
+    m->pin_vtbl_copy.Release = NULL;
+    return S_OK;
+}
 
 static void test_h13m19_dshow_source_com_probes(void)
 {
@@ -847,6 +890,102 @@ static void test_h13m19_dshow_source_com_probes(void)
                 hr = IPin_Disconnect(ipin);
                 CHECK(SUCCEEDED(hr), "H13M-19d remove_outputs survived NULL peer Disconnect (hr=0x%08lx)", (unsigned long)hr);
                 CHECK(sink.ref == 1, "H13M-19d peer released cleanly (ref=%ld)", (long)sink.ref);
+            }
+            if (apin) IPin_Release(apin);
+            if (ipin) IPin_Release(ipin);
+            destroy_mock_sink(&sink);
+            IBaseFilter_Release(spl);
+        }
+        free(wav);
+    }
+
+    /* 4D (R1 #1): IAsyncReader::AddRef raises SEH in Splitter::open -> reader_ must NOT be stored,
+     * so ~Splitter()->close() does not over-release sr.ref below 1. */
+    {
+        IBaseFilter *spl = NULL;
+        HRESULT hr = CoCreateInstance(&T_CLSID_TtFFmpegSplitter, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&spl);
+        if (spl) {
+            SparseReader sr;
+            memset(&sr, 0, sizeof sr);
+            sr.vtbl = g_msr_vtbl;
+            sr.vtbl.QueryInterface = sr_qi;
+            sr.vtbl.AddRef = sr_addref;
+            sr.vtbl.Release = sr_release;
+            sr.vtbl.Length = sr_length_ok;
+            sr.vtbl.SyncRead = sr_syncread_fail;
+            sr.iface.lpVtbl = &sr.vtbl;
+            sr.ref = 1;
+            sr.throw_on_addref = 1;
+
+            MockSrcPin src;
+            init_mock_src(&src, NULL, 0);
+            src.custom_reader = &sr.iface;
+            int caught = CATCH_EXC(connect_splitter_source(spl, &src));
+            CHECK(caught && g_caught_code == TEST_EXC_CODE,
+                  "H13M-19e AddRef SEH caught via AppCall (caught=%d code=0x%08lx)", caught, (unsigned long)g_caught_code);
+            CHECK(sr.ref == 1, "H13M-19e CallRefs released on_connect ref (ref=%ld)", (long)sr.ref);
+            IBaseFilter_Release(spl);
+            CHECK(sr.ref == 1, "H13M-19e ~Splitter must not over-release unretained reader_ (ref=%ld)", (long)sr.ref);
+        }
+    }
+
+    /* 4E (R1 #2): CallRefs in SplitIn::on_connect uses com_release_safe (survives nulled Release & catches SEH) */
+    {
+        IBaseFilter *spl = NULL;
+        HRESULT hr = CoCreateInstance(&T_CLSID_TtFFmpegSplitter, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&spl);
+        if (spl) {
+            SparseReader sr;
+            memset(&sr, 0, sizeof sr);
+            sr.vtbl = g_msr_vtbl;
+            sr.vtbl.QueryInterface = sr_qi;
+            sr.vtbl.AddRef = sr_addref;
+            sr.vtbl.Release = sr_release;
+            sr.vtbl.Length = sr_length_ok;
+            sr.vtbl.SyncRead = sr_syncread_fail;
+            sr.iface.lpVtbl = &sr.vtbl;
+            sr.ref = 1;
+            sr.null_rel_in_length = 1;
+
+            MockSrcPin src;
+            init_mock_src(&src, NULL, 0);
+            src.custom_reader = &sr.iface;
+            hr = connect_splitter_source(spl, &src);
+            CHECK(FAILED(hr), "H13M-19f CallRefs survived nulled IAsyncReader::Release (hr=0x%08lx)", (unsigned long)hr);
+
+            /* Also test throwing Release() inside CallRefs destructor caught via com_release_safe AppCall */
+            sr.vtbl.Release = sr_release;
+            sr.null_rel_in_length = 0;
+            sr.fail_length = 1;
+            sr.throw_on_release = 1;
+            int caught = CATCH_EXC(connect_splitter_source(spl, &src));
+            CHECK(caught && g_caught_code == TEST_EXC_CODE,
+                  "H13M-19f throwing IAsyncReader::Release caught via AppCall (caught=%d code=0x%08lx)",
+                  caught, (unsigned long)g_caught_code);
+            IBaseFilter_Release(spl);
+        }
+    }
+
+    /* 4F (R1 #2): CallRefs in Splitter::remove_outputs uses com_release_safe (survives peer nulling Release in Disconnect) */
+    {
+        DWORD wav_len = 0;
+        BYTE *wav = make_wav(44100, 1, 16, 441, &wav_len);
+        IBaseFilter *spl = NULL;
+        HRESULT hr = CoCreateInstance(&T_CLSID_TtFFmpegSplitter, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&spl);
+        if (wav && spl) {
+            MockSrcPin src;
+            init_mock_src(&src, wav, wav_len);
+            CHECK(SUCCEEDED(connect_splitter_source(spl, &src)), "H13M-19g connect src");
+            IPin *apin = find_pin(spl, L"Audio");
+            IPin *ipin = find_pin(spl, L"Input");
+            MockSink sink;
+            init_mock_sink(&sink, NULL, S_OK);
+            if (apin && ipin) {
+                CHECK(SUCCEEDED(IPin_Connect(apin, &sink.pin, NULL)), "H13M-19g connect Audio");
+                sink.pin_vtbl_copy.Disconnect = msink_disc_null_rel;
+                hr = IPin_Disconnect(ipin);
+                CHECK(SUCCEEDED(hr) && sink.disc_calls == 1,
+                      "H13M-19g remove_outputs CallRefs survived nulled Release (hr=0x%08lx disc=%ld)",
+                      (unsigned long)hr, (long)sink.disc_calls);
             }
             if (apin) IPin_Release(apin);
             if (ipin) IPin_Release(ipin);

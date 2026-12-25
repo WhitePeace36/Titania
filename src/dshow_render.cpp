@@ -5375,12 +5375,14 @@ public:
             buf_->Unlock(p1, n1, p2, n2);
             write_ = (write_ + k) % size_; written_ += k; p += k; n -= k;
             /* silence after the data: a late sample or the end plays nothing old */
-            DWORD free_after = (DWORD)(size_ - (written_ - played_));
-            DWORD z = free_after < silence ? free_after : silence;
-            if (z && buf_->Lock(write_, z, &p1, &n1, &p2, &n2, 0) >= 0) {
-                memset(p1, wf_.wBitsPerSample == 8 ? 0x80 : 0, n1);
-                if (p2) memset(p2, wf_.wBitsPerSample == 8 ? 0x80 : 0, n2);
-                buf_->Unlock(p1, n1, p2, n2);
+            if (!n || space - k < min_space) {
+                DWORD free_after = (DWORD)(size_ - (written_ - played_));
+                DWORD z = free_after < silence ? free_after : silence;
+                if (z && buf_->Lock(write_, z, &p1, &n1, &p2, &n2, 0) >= 0) {
+                    memset(p1, wf_.wBitsPerSample == 8 ? 0x80 : 0, n1);
+                    if (p2) memset(p2, wf_.wBitsPerSample == 8 ? 0x80 : 0, n2);
+                    buf_->Unlock(p1, n1, p2, n2);
+                }
             }
         }
     }

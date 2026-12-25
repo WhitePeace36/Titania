@@ -741,7 +741,7 @@ public:
         tt_av_close(&fmt_, &io_);
         if (IAsyncReader_ *r = reader_) {
             reader_ = nullptr;
-            if (tt_probe_com_slots(r, {})) { tt::AppCall app; r->Release(); }
+            tt::com_release_safe(r);
         }
     }
     static int io_read(void *opaque, uint8_t *buf, int n)
@@ -776,8 +776,8 @@ public:
         HRESULT lhr = E_FAIL;
         { tt::AppCall app; lhr = r->Length(&io_len_, &avail); }
         if (lhr < 0 || io_len_ < 0) return VFW_E_TYPE_NOT_ACCEPTED;
-        reader_ = r;
         { tt::AppCall app; r->AddRef(); }
+        reader_ = r;
         io_pos_ = 0;
         fmt_ = av.avformat_alloc_context();
         unsigned char *buf = fmt_ ? (unsigned char *)av.av_malloc(65536) : nullptr;
@@ -827,12 +827,11 @@ public:
                 o->Disconnect();
                 if (ok) {
                     tt::CallRefs refs;
-                    refs.hold(peer);
+                    refs.hold(peer, [](void *p) { tt::com_release_safe((IPin_ *)p); });
                     tt::AppCall app;
                     peer->Disconnect();
-                } else if (tt_probe_com_slots(peer, {})) {
-                    tt::AppCall app;
-                    peer->Release();
+                } else {
+                    tt::com_release_safe(peer);
                 }
             }
             o->reset();
@@ -1541,11 +1540,11 @@ HRESULT SplitIn::on_connect(IPin_ *peer)
     { tt::AppCall app; qhr = peer->QueryInterface(IID_IAsyncReader, (void **)&r); }
     if (qhr < 0 || !r) return E_NOINTERFACE;
     if (!tt_probe_com_slots(r, { 7, 8 })) {
-        if (tt_probe_com_slots(r, {})) { tt::AppCall app; r->Release(); }
+        tt::com_release_safe(r);
         return VFW_E_TYPE_NOT_ACCEPTED;
     }
     tt::CallRefs refs;
-    refs.hold(r);
+    refs.hold(r, [](void *p) { tt::com_release_safe((IAsyncReader_ *)p); });
     return ((Splitter *)filter_)->open(r);
 }
 void SplitIn::on_disconnect() { ((Splitter *)filter_)->remove_outputs(); }
