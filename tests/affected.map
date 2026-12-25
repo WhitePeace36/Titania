@@ -13216,3 +13216,5 @@ src/ddraw.cpp                        ^test_h12_w2a_ddraw_1440\b
 tests/test_h12_w2a_ddraw_1440.c      ^test_h12_w2a_ddraw_1440\b
 src/msctf.cpp                        ^test_h12_w2b_msctf_1440\b
 tests/test_h12_w2b_msctf_1440.c      ^test_h12_w2b_msctf_1440\b
+src/uiautomation.cpp                 ^test_h12_w2c_uia_1440\b
+tests/test_h12_w2c_uia_1440.c        ^test_h12_w2c_uia_1440\b
