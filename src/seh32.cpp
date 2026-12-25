@@ -2116,6 +2116,17 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT
            (unsigned)ctx->Eax, (unsigned)ctx->Ecx,
            (unsigned)ctx->Edx, (unsigned)ctx->Ebx, got, hex);
 }
+static inline void nt_continue_test_alert(void)
+{
+    typedef NTSTATUS (WINAPI *test_t)(void);
+    static test_t cached;
+    test_t t = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) {
+        t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert");
+        if (t) __atomic_store_n(&cached, t, __ATOMIC_RELEASE);
+    }
+    if (t) t();
+}
 static __attribute__((noinline)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, bool live_gp)
 {
     alignas(64) uint8_t xs512[1664];
@@ -2128,7 +2139,7 @@ static __attribute__((noinline)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool 
     if (test_alert || deliver_apc) {
         extern __attribute__((visibility("hidden"))) char tt_instr_apc_resume[];
         if (local_ctx.Eip == (DWORD)(uintptr_t)tt_instr_apc_resume) local_ctx.Eax = 1;
-        else if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+        else if (test_alert) nt_continue_test_alert();
         else tt_run_apcs();
     }
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
@@ -2150,7 +2161,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     if (test_alert || deliver_apc) {
         extern __attribute__((visibility("hidden"))) char tt_instr_apc_resume[];
         if (local_ctx.Eip == (DWORD)(uintptr_t)tt_instr_apc_resume) local_ctx.Eax = 1;   /* the end of an APC: the next one comes from sync.cpp's loop, not nested in here */
-        else if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+        else if (test_alert) nt_continue_test_alert();
         else tt_run_apcs();
     }
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))

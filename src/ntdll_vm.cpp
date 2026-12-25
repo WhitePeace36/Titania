@@ -18,6 +18,7 @@
 #include "util/iosb_store.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
+#include "util/pe_view.h"
 #include "util/oa_probe.h"
 #include "util/sa_copy.h"
 #include "util/sd_tail.h"
@@ -987,14 +988,7 @@ static void minimal_pe32_image(std::vector<uint8_t> &out)
     w32(oh + 56, 0x1000); w32(oh + 60, TT_BUILTIN_HEADERS_SIZE);
     w16(oh + 68, 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */); w16(oh + 70, 0x0140 /* DYNAMIC_BASE | NX_COMPAT */);
     w32(oh + 92, 16);
-    uint32_t sum = 0;
-    for (size_t i = 0; i < out.size(); i += 2) {
-        uint16_t w = (uint16_t)b[i] | ((uint16_t)b[i + 1] << 8);
-        sum += w;
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-    }
-    sum = (sum & 0xFFFFu) + (sum >> 16);
-    w32(oh + 64, (sum & 0xFFFFu) + (uint32_t)out.size());
+    w32(oh + 64, tt_pe_checksum(b, out.size()));
 }
 static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, const std::string &dll, bool wow64)
 {

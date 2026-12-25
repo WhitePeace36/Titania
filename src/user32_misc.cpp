@@ -3304,13 +3304,19 @@ static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out,
     int n = to_unicode_ex_impl(vk, scan, state, w, 4, flags, layout);
     if (n < 0) { *out = w[0] < 0x80 ? w[0] : 0; return n; }   /* a dead key */
     if (n == 0) return 0;
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    static w2m_t w2m_cache;
     int got = 0; BYTE b[2] = { 0, 0 };
     for (int i = 0; i < n && got < 2; i++) {
         if (w[i] < 0x80) b[got++] = (BYTE)w[i];
         else {
             char tmp[8]; BOOL lossy = FALSE;
-            typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-            int k = ((w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte"))(0 /* CP_ACP */, 0, &w[i], 1, tmp, sizeof tmp, NULL, &lossy);
+            w2m_t w2m = __atomic_load_n(&w2m_cache, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(!w2m, 0)) {
+                w2m = (w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte");
+                if (w2m) __atomic_store_n(&w2m_cache, w2m, __ATOMIC_RELEASE);
+            }
+            int k = w2m ? w2m(0 /* CP_ACP */, 0, &w[i], 1, tmp, sizeof tmp, NULL, &lossy) : 0;
             if (k == 1 && !lossy) b[got++] = (BYTE)tmp[0];
         }
     }

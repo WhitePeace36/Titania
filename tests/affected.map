@@ -12365,3 +12365,22 @@ src/ws2_32.cpp                      ^test_h8_w3b_pipe_ws2_net_1440\b
 src/wininet.cpp                     ^test_h8_w3b_pipe_ws2_net_1440\b
 src/webservices_channel.cpp         ^test_h8_w3b_pipe_ws2_net_1440\b
 tests/test_h8_w3b_pipe_ws2_net_1440.c ^test_h8_w3b_pipe_ws2_net_1440\b
+
+# test_h8_w5a_perf_unify_1440: MESA-ALLOW-GLSL-MIDSHADER-STDERR, H8HP-13, H8E-9, H8U-15
+src/process.cpp                         ^test_processes_2_1440 quiet\b
+src/process.cpp                         ^test_h8_w5a_perf_unify_1440\b
+src/oleaut32.cpp                        ^test_h8_w5a_perf_unify_1440\b
+src/dhcpcsvc.cpp                        ^test_h8_w5a_perf_unify_1440\b
+src/ws2_32_ws1.cpp                      ^test_h8_w5a_perf_unify_1440\b
+src/qwave.cpp                           ^test_h8_w5a_perf_unify_1440\b
+src/util/svc_main.h                     ^test_h8_w5a_perf_unify_1440\b
+src/seh.cpp                             ^test_h8_w5a_perf_unify_1440\b
+src/seh32.cpp                           ^test_h8_w5a_perf_unify_1440\b
+src/user32_misc.cpp                     ^test_h8_w5a_perf_unify_1440\b
+src/user32_window.cpp                   ^test_h8_w5a_perf_unify_1440\b
+src/vulkan.cpp                          ^test_h8_w5a_perf_unify_1440\b
+src/wayland.cpp                         ^test_h8_w5a_perf_unify_1440\b
+src/wayland_surface.cpp                 ^test_h8_w5a_perf_unify_1440\b
+src/ntdll_vm.cpp                        ^test_h8_w5a_perf_unify_1440\b
+src/ntdll_ktm_syscalls.cpp              ^test_h8_w5a_perf_unify_1440\b
+tests/test_h8_w5a_perf_unify_1440.c     ^test_h8_w5a_perf_unify_1440\b

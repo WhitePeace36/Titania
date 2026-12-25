@@ -804,28 +804,12 @@ int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
 
 /* which outputs the toplevel surface is on */
 extern void tt_user_on_window_monitor(HWND h, int mon_id);
+namespace tt_wl { bool resize_for_scale_locked(struct tt_wl_window *ww, double ds); }
 static void output_scale_changed_locked(struct tt_wl_window *ww, int oi, bool *need_flush, tt_window **notify_win, uint32_t *notify_dpi)
 {
     if (ww->is_popup || ww->is_layer || !tt_user32::proc_dpi_aware()) return;
     double ds = dpi_scale_locked(ww);
-    if (!ww->cfg_fullscreen && !ww->cfg_maximized) {
-        int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
-        int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
-        if (nw != ww->surf_w || nh != ww->surf_h) {
-            ww->surf_w = nw; ww->surf_h = nh;
-            size_limits(ww);
-            if (ww->configured && ww->shown && ww->surface) {
-                prepare_background_locked(ww);
-                if (ww->configured && ww->shown && ww->surface) {
-                    update_vk_viewport(ww);
-                    attach_background(ww);
-                    update_constraint(ww);
-                    wl_surface_commit(ww->surface);
-                    *need_flush = true;
-                }
-            }
-        }
-    }
+    if (resize_for_scale_locked(ww, ds)) *need_flush = true;
     if (ww->win && ww->shown) {
         tt_monitor *m = wl.monitors[oi];
         uint32_t s120 = (m && m->scale120) ? m->scale120 : ww->scale120;

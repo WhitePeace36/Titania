@@ -1236,11 +1236,17 @@ static void compute_placement(struct tt_wl_window *ww)
     ww->vk_x = ww->vk_y = 0; ww->vk_w = ww->surf_w; ww->vk_h = ww->surf_h;
     if (ww->app_w == ww->surf_w && ww->app_h == ww->surf_h) { ww->vk_x = ww->content_x; ww->vk_y = ww->content_y; return; }
     if (ww->app_w <= 0 || ww->app_h <= 0 || ww->surf_w <= 0 || ww->surf_h <= 0) return;
-    const char *mode = getenv("TITANIA_SCALING");
-    if (mode && !strcmp(mode, "stretch")) return;
+    static int scaling_mode;   /* 0 = unset, 1 = aspect (default), 2 = stretch, 3 = integer */
+    int sm = __atomic_load_n(&scaling_mode, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!sm, 0)) {
+        const char *mode = getenv("TITANIA_SCALING");
+        sm = (mode && !strcmp(mode, "stretch")) ? 2 : (mode && !strcmp(mode, "integer")) ? 3 : 1;
+        __atomic_store_n(&scaling_mode, sm, __ATOMIC_RELEASE);
+    }
+    if (sm == 2) return;
     /* aspect-preserving fit (the default GPU-scaling mode on Windows drivers) */
     double sx = (double)ww->surf_w / ww->app_w, sy = (double)ww->surf_h / ww->app_h, s = sx < sy ? sx : sy;
-    if (mode && !strcmp(mode, "integer") && s >= 1.0) s = floor(s);
+    if (sm == 3 && s >= 1.0) s = floor(s);
     ww->vk_w = (int)lround(ww->app_w * s); ww->vk_h = (int)lround(ww->app_h * s);
     if (ww->vk_w < 1) ww->vk_w = 1;
     if (ww->vk_h < 1) ww->vk_h = 1;
@@ -2108,6 +2114,29 @@ void tt_wl::dpi_cb_after(void)
     for (const auto &n : todo) tt_user_on_dpi_changed(n.win, n.dpi);
 }
 
+namespace tt_wl {
+bool resize_for_scale_locked(struct tt_wl_window *ww, double ds)
+{
+    if (ww->cfg_fullscreen || ww->cfg_maximized) return false;
+    int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
+    int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
+    if (nw == ww->surf_w && nh == ww->surf_h) return false;
+    ww->surf_w = nw; ww->surf_h = nh;
+    size_limits(ww);
+    if (ww->configured && ww->shown && ww->surface) {
+        prepare_background_locked(ww);
+        if (ww->configured && ww->shown && ww->surface) {
+            update_vk_viewport(ww);
+            attach_background(ww);
+            update_constraint(ww);
+            wl_surface_commit(ww->surface);
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace tt_wl
+
 static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale120)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
@@ -2122,24 +2151,7 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
             if (wl.pointer_focus == ww) cursor_scale_changed();
             if (!ww->is_popup && !ww->is_layer && tt_user32::proc_dpi_aware()) {
                 double ds = dpi_scale_locked(ww);
-                if (!ww->cfg_fullscreen && !ww->cfg_maximized) {
-                    int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
-                    int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
-                    if (nw != ww->surf_w || nh != ww->surf_h) {
-                        ww->surf_w = nw; ww->surf_h = nh;
-                        size_limits(ww);
-                        if (ww->configured && ww->shown && ww->surface) {
-                            prepare_background_locked(ww);
-                            if (ww->configured && ww->shown && ww->surface) {
-                                update_vk_viewport(ww);
-                                attach_background(ww);
-                                update_constraint(ww);
-                                wl_surface_commit(ww->surface);
-                                need_flush = true;
-                            }
-                        }
-                    }
-                }
+                if (resize_for_scale_locked(ww, ds)) need_flush = true;
                 if (ww->win && ww->shown && ww->out_last) {
                     uint32_t dpi = (scale120 * 4u + 2u) / 5u;
                     pending_dpi_notes.push_back({ ww->win, dpi ? dpi : 96u });

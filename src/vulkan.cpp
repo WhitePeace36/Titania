@@ -6220,7 +6220,8 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
 {
     if (!r->d || r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
-    uint64_t start = (tt_monotonic_100ns() * 100), asked = 0;
+    uint64_t start = 0, asked = 0;
+    bool have_start = false;
     for (;;) {
         if (r->sync) sync_collect(r);
         int picked = -1; bool sub = false;
@@ -6284,6 +6285,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
         }
         if (!timeout) return VK_NOT_READY;
         uint64_t now_ns = tt_monotonic_100ns() * 100;
+        if (!have_start) { start = now_ns; have_start = true; }
         uint64_t spent = now_ns >= start ? now_ns - start : 0;
         if (timeout != UINT64_MAX && spent >= timeout) return VK_TIMEOUT;
         uint64_t rem = timeout == UINT64_MAX ? 250000000ull : (timeout - spent);

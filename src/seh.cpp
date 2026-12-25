@@ -5523,6 +5523,17 @@ static __attribute__((noinline, cold)) void trace_veh_ntcontinue(const CONTEXT *
            (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rcx,
            (unsigned long long)ctx->Rdx, (unsigned long long)ctx->Rbx, got, hex);
 }
+static inline void nt_continue_test_alert(void)
+{
+    typedef NTSTATUS (WINAPI *test_t)(void);
+    static test_t cached;
+    test_t t = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!t, 0)) {
+        t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert");
+        if (t) __atomic_store_n(&cached, t, __ATOMIC_RELEASE);
+    }
+    if (t) t();
+}
 static __attribute__((noinline)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool test_alert, bool deliver_apc, const CONTEXT *caller, uintptr_t cur_sp)
 {
     alignas(64) uint8_t xs512[2688];
@@ -5537,7 +5548,7 @@ static __attribute__((noinline)) NTSTATUS nt_continue_avx512(CONTEXT *ctx, bool 
     }
     CONTEXT *prev_apc_ctx = nt_continue_apc_ctx;
     nt_continue_apc_ctx = &local_ctx;
-    if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+    if (test_alert) nt_continue_test_alert();
     else if (deliver_apc) tt_run_apcs();
     nt_continue_apc_ctx = prev_apc_ctx;
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
@@ -5561,7 +5572,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     }
     CONTEXT *prev_apc_ctx = nt_continue_apc_ctx;
     nt_continue_apc_ctx = &local_ctx;
-    if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+    if (test_alert) nt_continue_test_alert();
     else if (deliver_apc) tt_run_apcs();
     nt_continue_apc_ctx = prev_apc_ctx;
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))

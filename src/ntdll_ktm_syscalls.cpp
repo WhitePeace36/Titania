@@ -30,6 +30,7 @@
 #include "util/sd_tail.h"
 #include "nt_internal.h"
 #include "util/fd_io.h"
+#include "util/fd_sync.h"
 #include "util/host_move.h"
 #include "util/random.h"
 #include "util/readdir.h"
@@ -577,12 +578,12 @@ tt_object *reg_find_addref_locked(std::unordered_map<KtmGuidKey, tt_object *, Kt
 
 static int sync_file(const std::string &n)
 {
-    int fd, e = 0;
+    int fd;
     while ((fd = open(n.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)) < 0 && errno == EINTR) {}
     if (fd < 0) return errno;
-    while (fsync(fd) && (e = errno) == EINTR) e = 0;
+    int e = tt_fd_sync(fd, false);
     close(fd);
-    return e == EINVAL ? 0 : e;   /* (a file system without it) */
+    return e;
 }
 /* what a name stands for; st_ino 0: nothing */
 static struct stat named(const std::string &n)
@@ -671,9 +672,7 @@ static int journal_write(const std::vector<CommitTodo> &todo, std::string &path)
         unlink(tmp.c_str());
         return -1;
     }
-    int se = 0;
-    while (fsync(fd) && (se = errno) == EINTR) se = 0;
-    if ((se && se != EINVAL) || rename(tmp.c_str(), fin.c_str())) {
+    if (tt_fd_sync(fd, false) || rename(tmp.c_str(), fin.c_str())) {
         close(fd);
         unlink(tmp.c_str());
         return -1;

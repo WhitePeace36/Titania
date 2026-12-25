@@ -260,7 +260,13 @@ static WINAPI HRESULT tt_VarBstrCmp(BSTR a, BSTR b, LCID lcid, ULONG flags)
     if (!la && !lb) return VARCMP_EQ;
     if (!la) return VARCMP_LT;
     if (!lb) return VARCMP_GT;
-    auto csw = (int (WINAPI *)(LCID, DWORD, const WCHAR *, int, const WCHAR *, int))tt_builtin_lookup("kernel32", "CompareStringW");
+    using csw_t = int (WINAPI *)(LCID, DWORD, const WCHAR *, int, const WCHAR *, int);
+    static csw_t csw_cache;
+    csw_t csw = __atomic_load_n(&csw_cache, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!csw, 0)) {
+        csw = (csw_t)tt_builtin_lookup("kernel32", "CompareStringW");
+        if (csw) __atomic_store_n(&csw_cache, csw, __ATOMIC_RELEASE);
+    }
     if (csw) {
         int r = csw(lcid, flags, a, (int)la, b, (int)lb);
         if (r == 1) return VARCMP_LT;
@@ -319,7 +325,7 @@ static WINAPI INT tt_SystemTimeToVariantTime(const SYSTEMTIME_ *st, DATE *out)
 }
 static WINAPI INT tt_VariantTimeToSystemTime(DATE v, SYSTEMTIME_ *st)
 {
-    if (!st || v < -657434.0 || v >= 2958466.0) return FALSE;   /* 100-01-01 .. 9999-12-31 */
+    if (!st || !(v >= -657434.0 && v < 2958466.0)) return FALSE;   /* 100-01-01 .. 9999-12-31; rejects NaN/Inf */
     double ip = trunc(v), frac = fabs(v - ip);
     long long ms = (long long)(frac * 86400000.0 + 0.5);
     long secs = (long)(ms / 1000), days = (long)ip;

@@ -904,8 +904,14 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
          * the owner's surface (TITANIA_XDG_POPUP=0 forces that). Menus require a visible owner so hidden-owner
          * tray menus keep the layer-shell/toplevel fallback; tooltips may be created before their owner is
          * shown, inside the owner's WM_CREATE, or unowned with tools bound later via TTM_ADDTOOL. */
-        const char *env = getenv("TITANIA_XDG_POPUP");
-        bool allow_popup = !(env && env[0] == '0');
+        static int xdg_popup_cached;   /* 0 = unset, 1 = disabled, 2 = enabled */
+        int xp = __atomic_load_n(&xdg_popup_cached, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!xp, 0)) {
+            const char *env = getenv("TITANIA_XDG_POPUP");
+            xp = (env && env[0] == '0') ? 1 : 2;
+            __atomic_store_n(&xdg_popup_cached, xp, __ATOMIC_RELEASE);
+        }
+        bool allow_popup = xp == 2;
         tt_window *o = (w->owner && tt_window_get(w->owner)) ? tt_window_get(tt_GetAncestor(w->owner, 2 /* GA_ROOT */)) : NULL;
         struct tt_wl_window *owl = o ? __atomic_load_n(&o->wl, __ATOMIC_ACQUIRE) : NULL;
         if (o && allow_popup && (is_tip ? (owl || (o->in_create && !o->message_only && tt_wl_available())) : (o->visible && owl))) {
