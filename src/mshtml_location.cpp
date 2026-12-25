@@ -3681,8 +3681,10 @@ public:
         *p = nullptr;
         auto *h = lock_host();
         if (!h) return S_OK;
+        tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
         IDocHostUIHandler_loc *uih = nullptr;
         HRESULT got = h->host_get_client_site(IID_IDocHostUIHandler_loc, reinterpret_cast<void **>(&uih));
+        h_u.end();
         h->host_release_inner();
         if (got < 0 || !uih) return S_OK;
         tt::UnwindUndo uih_u(uih, [](void *x) { tt::com_release_safe(static_cast<IDocHostUIHandler_loc *>(x)); });
@@ -3701,14 +3703,25 @@ public:
     void deliver_message(const std::u16string &data, const std::u16string &origin, IDispatch *source_win)
     {
         auto *h = lock_host();
+        tt::UnwindUndo h_u(h, [](void *x) { if (x) static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
         bool ie9 = h ? (h->host_get_document_mode() >= 9.0f) : true;
         auto ev = tt_mshtml_make_message_event_data(data, origin, source_win);
         if (ev) {
-            tt_mshtml_event_set_src_and_target(ev, nullptr, static_cast<IDispatch *>(this));
-            std::vector<EventChainNode> chain;
-            chain.push_back(EventChainNode{ ev_store_, static_cast<IDispatch *>(this), false });
-            tt_mshtml_dispatch_event(ev, chain, h, false, ie9);
+            struct MsgState {
+                std::shared_ptr<EventData> ev;
+                std::vector<EventChainNode> chain;
+            };
+            auto *st = new (std::nothrow) MsgState{ std::move(ev), {} };
+            if (st) {
+                tt::UnwindUndo st_u(st, [](void *p) { delete static_cast<MsgState *>(p); });
+                tt_mshtml_event_set_src_and_target(st->ev, nullptr, static_cast<IDispatch *>(this));
+                st->chain.push_back(EventChainNode{ ev_store_, static_cast<IDispatch *>(this), false });
+                tt_mshtml_dispatch_event(st->ev, st->chain, h, false, ie9);
+                st_u.end();
+                delete st;
+            }
         }
+        h_u.end();
         if (h) h->host_release_inner();
     }
 };

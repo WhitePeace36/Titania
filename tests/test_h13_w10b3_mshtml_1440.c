@@ -243,25 +243,62 @@ static void call_set_timeout(void *p) {
     IHTMLWindow3_Release(w3);
 }
 
-/* Sparse sink with valid IUnknown (0..2) but NULL Invoke (slot 6) for fire_doc_cp_event */
+/* Mutable-vtable valid IDispatch sink for fire_doc_cp_event tests (H13Q-6 slot-6 zeroing + H13Q-16 EXCEPINFO & SEH snap_u) */
 typedef struct {
     void **lpVtbl;
     LONG refs;
-} NullInvokeSink;
+    int invoke_calls;
+    int fill_excepinfo;
+    DWORD throw_code;
+} DocCpSink;
 
-static HRESULT WINAPI nis_qi(void *p, REFIID riid, void **ppv)
+static HRESULT WINAPI dcs_qi(void *p, REFIID riid, void **ppv)
 {
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDispatch) || IsEqualIID(riid, &kDIID_HTMLDocEvents2)) {
-        InterlockedIncrement(&((NullInvokeSink *)p)->refs);
+        InterlockedIncrement(&((DocCpSink *)p)->refs);
         *ppv = p;
         return S_OK;
     }
     *ppv = NULL;
     return E_NOINTERFACE;
 }
-static ULONG WINAPI nis_ar(void *p) { return (ULONG)InterlockedIncrement(&((NullInvokeSink *)p)->refs); }
-static ULONG WINAPI nis_rl(void *p) { return (ULONG)InterlockedDecrement(&((NullInvokeSink *)p)->refs); }
-static void *g_nis_vtbl[7] = { nis_qi, nis_ar, nis_rl, NULL, NULL, NULL, NULL };
+static ULONG WINAPI dcs_ar(void *p) { return (ULONG)InterlockedIncrement(&((DocCpSink *)p)->refs); }
+static ULONG WINAPI dcs_rl(void *p) { return (ULONG)InterlockedDecrement(&((DocCpSink *)p)->refs); }
+static HRESULT WINAPI dcs_tic(void *p, UINT *n) { (void)p; if (n) *n = 0; return S_OK; }
+static HRESULT WINAPI dcs_ti(void *p, UINT i, LCID l, ITypeInfo **t) { (void)p;(void)i;(void)l; if (t) *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI dcs_ids(void *p, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)p;(void)r;(void)n;(void)c;(void)l;(void)d; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI dcs_inv(void *p, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae)
+{
+    (void)id;(void)r;(void)l;(void)f;(void)dp;(void)vr;(void)ae;
+    DocCpSink *s = p;
+    s->invoke_calls++;
+    if (s->fill_excepinfo && ei) {
+        ei->bstrSource = SysAllocString(L"cp_src");
+        ei->bstrDescription = SysAllocString(L"cp_desc");
+        ei->bstrHelpFile = SysAllocString(L"cp_help");
+    }
+    if (s->throw_code) RaiseException(s->throw_code, 0, 0, NULL);
+    return S_OK;
+}
+
+struct psi_load_args { IPersistStreamInit *psi; };
+static void call_psi_load_empty(void *p)
+{
+    struct psi_load_args *a = p;
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, 16);
+    IStream *stm = NULL;
+    if (hg) {
+        void *mem = GlobalLock(hg);
+        if (mem) memcpy(mem, "<html></html>", 13);
+        GlobalUnlock(hg);
+        if (SUCCEEDED(CreateStreamOnHGlobal(hg, TRUE, &stm)) && stm) {
+            IPersistStreamInit_Load(a->psi, stm);
+            IStream_Release(stm);
+        } else {
+            GlobalFree(hg);
+        }
+    }
+}
 
 static void test_h13q6_weak_probes(void)
 {
@@ -327,24 +364,33 @@ static void test_h13q6_weak_probes(void)
         CHECK(caught == 0 && ctx.hr == E_INVALIDARG, "H13Q-6: setTimeout(zero_vtbl) caught=%d hr=0x%08lx", caught, (unsigned long)ctx.hr);
     }
 
-    /* Advise a sink with NULL slot 6 (Invoke) on HTMLDocumentEvents2 and trigger fire_doc_cp_event */
+    /* Advise a valid 7-slot sink on HTMLDocumentEvents2, then zero slot 6 (Invoke) before firing readystatechange -> fire_doc_cp_event must skip safely */
     IConnectionPointContainer *cpc = NULL;
-    if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &IID_IConnectionPointContainer, (void **)&cpc)) && cpc) {
+    IPersistStreamInit *psi = NULL;
+    if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &IID_IConnectionPointContainer, (void **)&cpc)) && cpc &&
+        SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &IID_IPersistStreamInit, (void **)&psi)) && psi) {
         IConnectionPoint *cp = NULL;
-        if (SUCCEEDED(IConnectionPointContainer_FindConnectionPoint(cpc, &kDIID_HTMLDocEvents2, &cp)) && cp) {
-            NullInvokeSink nis = { g_nis_vtbl, 1 };
+        CHECK(SUCCEEDED(IConnectionPointContainer_FindConnectionPoint(cpc, &kDIID_HTMLDocEvents2, &cp)) && cp, "H13Q-6: FindConnectionPoint HTMLDocumentEvents2");
+        if (cp) {
+            void *mut_vtbl[7] = { dcs_qi, dcs_ar, dcs_rl, dcs_tic, dcs_ti, dcs_ids, dcs_inv };
+            DocCpSink dcs = { mut_vtbl, 1, 0, 0, 0 };
             DWORD cookie = 0;
-            HRESULT ahr = IConnectionPoint_Advise(cp, (IUnknown *)&nis, &cookie);
+            HRESULT ahr = IConnectionPoint_Advise(cp, (IUnknown *)&dcs, &cookie);
+            CHECK(SUCCEEDED(ahr), "H13Q-6: Advise DocCpSink hr=0x%08lx", (unsigned long)ahr);
             if (SUCCEEDED(ahr)) {
-                /* Trigger document event via IHTMLDocument2::write or fire_readystatechange */
-                IHTMLDocument2_close(doc);
+                mut_vtbl[6] = NULL; /* zero Invoke slot after Advise */
+                struct psi_load_args la = { psi };
+                memset(&sn, 0, sizeof(sn));
+                caught = seh_run(call_psi_load_empty, &la, &sn);
+                CHECK(caught == 0 && dcs.invoke_calls == 0, "H13Q-6: fire_doc_cp_event skipped NULL slot 6 safely (caught=%d calls=%d)", caught, dcs.invoke_calls);
                 IConnectionPoint_Unadvise(cp, cookie);
-                CHECK(nis.refs == 1, "H13Q-6: NullInvokeSink refs balanced (%ld)", (long)nis.refs);
+                CHECK(dcs.refs == 1, "H13Q-6: DocCpSink refs balanced (%ld)", (long)dcs.refs);
             }
             IConnectionPoint_Release(cp);
         }
-        IConnectionPointContainer_Release(cpc);
     }
+    if (psi) IPersistStreamInit_Release(psi);
+    if (cpc) IConnectionPointContainer_Release(cpc);
 
     if (ctx.win) IHTMLWindow2_Release(ctx.win);
     if (ctx.cf) IClassFactory_Release(ctx.cf);
@@ -635,6 +681,21 @@ static void test_h13q19_sparse_com_mocks(void)
     IHTMLDocument2_Release(doc);
 }
 
+typedef struct {
+    void **lpVtbl;
+    LONG refs;
+} SehQiRefNode;
+
+static HRESULT WINAPI sqr_qi(void *p, REFIID riid, void **ppv)
+{
+    (void)p;(void)riid;(void)ppv;
+    RaiseException(0xE0001450u, 0, 0, NULL);
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI sqr_ar(void *p) { return (ULONG)InterlockedIncrement(&((SehQiRefNode *)p)->refs); }
+static ULONG WINAPI sqr_rl(void *p) { return (ULONG)InterlockedDecrement(&((SehQiRefNode *)p)->refs); }
+static void *g_sqr_vtbl[3] = { sqr_qi, sqr_ar, sqr_rl };
+
 /* ================================================================== H13Q-16: SEH unwind COM leaks */
 typedef struct {
     void **lpVtbl;
@@ -732,15 +793,17 @@ static void test_h13q16_seh_unwind_leaks(void)
         CHECK(sde.refs == 1, "H13Q-16: XHR handler final refs=%ld", (long)sde.refs);
     }
 
-    /* (b) importNode: SEH inside cloneNode (dn leak) & inside cloned->QI(Node3) (cloned leak) */
+    /* (b) importNode: SEH inside cloneNode (dn & doc host pin leak) & inside cloned->QI(Node3) (cloned & doc host pin leak) */
     void *doc7 = NULL;
     if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &kIID_IHTMLDocument7, &doc7)) && doc7) {
+        LONG doc_base_refs = get_com_refcount((IUnknown *)doc);
         SparseDomNode src1 = { g_sdn_vtbl, 1, NULL, 1, 0 };
         struct call_imp_args ia1 = { doc7, &src1 };
         memset(&sn, 0, sizeof(sn));
         caught = seh_run(call_doc7_imp, &ia1, &sn);
         CHECK(caught == 1 && sn.code == 0xE0001453u, "H13Q-16: importNode cloneNode SEH caught=%d", caught);
         CHECK(src1.refs == 1, "H13Q-16: importNode dn leaked on SEH (refs=%ld)", (long)src1.refs);
+        CHECK(get_com_refcount((IUnknown *)doc) == doc_base_refs, "H13Q-16: importNode cloneNode SEH leaked doc inner ref (%ld vs %ld)", (long)get_com_refcount((IUnknown *)doc), (long)doc_base_refs);
 
         SparseDomNode cl2 = { g_sdn_vtbl, 1, NULL, 0, 1 };
         SparseDomNode src2 = { g_sdn_vtbl, 1, (IUnknown *)&cl2, 0, 0 };
@@ -749,15 +812,17 @@ static void test_h13q16_seh_unwind_leaks(void)
         caught = seh_run(call_doc7_imp, &ia2, &sn);
         CHECK(caught == 1 && sn.code == 0xE0001454u, "H13Q-16: importNode cloned QI SEH caught=%d", caught);
         CHECK(src2.refs == 1 && cl2.refs == 1, "H13Q-16: importNode cloned leaked on SEH (src=%ld cl=%ld)", (long)src2.refs, (long)cl2.refs);
+        CHECK(get_com_refcount((IUnknown *)doc) == doc_base_refs, "H13Q-16: importNode cloned QI SEH leaked doc inner ref (%ld vs %ld)", (long)get_com_refcount((IUnknown *)doc), (long)doc_base_refs);
 
         IUnknown_Release((IUnknown *)doc7);
     }
 
-    /* (c) get_external: SEH inside IDocHostUIHandler::GetExternal (uih leak) */
+    /* (c) get_external: SEH inside IDocHostUIHandler::GetExternal (uih leak) AND inside client-site QI (doc lock_host leak) */
     IOleObject *oo = NULL;
     IHTMLWindow2 *win = NULL;
     if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &IID_IOleObject, (void **)&oo)) && oo &&
         SUCCEEDED(IHTMLDocument2_get_parentWindow(doc, &win)) && win) {
+        LONG doc_base_refs = get_com_refcount((IUnknown *)doc);
         SparseUiHandler sui = { g_sui_vtbl, 1, NULL, 1 };
         IOleObject_SetClientSite(oo, (IOleClientSite *)&sui);
         LONG base_refs = sui.refs;
@@ -766,11 +831,56 @@ static void test_h13q16_seh_unwind_leaks(void)
         caught = seh_run(call_win_ext, &ea, &sn);
         CHECK(caught == 1 && sn.code == 0xE0001455u, "H13Q-16: get_external SEH caught=%d", caught);
         CHECK(sui.refs == base_refs, "H13Q-16: get_external leaked uih refs (%ld vs %ld)", (long)sui.refs, (long)base_refs);
+        CHECK(get_com_refcount((IUnknown *)doc) == doc_base_refs, "H13Q-16: get_external SEH leaked doc refs (%ld vs %ld)", (long)get_com_refcount((IUnknown *)doc), (long)doc_base_refs);
         IOleObject_SetClientSite(oo, NULL);
         CHECK(sui.refs == 1, "H13Q-16: get_external final uih refs=%ld", (long)sui.refs);
+
+        /* Client site whose QI(IDocHostUIHandler) raises SEH inside host_get_client_site while lock_host() is held */
+        SehQiRefNode bad_cs = { g_sqr_vtbl, 1 };
+        IOleObject_SetClientSite(oo, (IOleClientSite *)&bad_cs);
+        memset(&sn, 0, sizeof(sn));
+        caught = seh_run(call_win_ext, &ea, &sn);
+        CHECK(caught == 1 && sn.code == 0xE0001450u, "H13Q-16: get_external client-site QI SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
+        CHECK(get_com_refcount((IUnknown *)doc) == doc_base_refs, "H13Q-16: get_external client-site QI SEH leaked doc lock_host ref (%ld vs %ld)", (long)get_com_refcount((IUnknown *)doc), (long)doc_base_refs);
+        IOleObject_SetClientSite(oo, NULL);
     }
     if (win) IHTMLWindow2_Release(win);
     if (oo) IOleObject_Release(oo);
+
+    /* (e) fire_doc_cp_event: EXCEPINFO BSTR freeing & snap_u SEH unwind (sink + doc refcount balanced) */
+    IConnectionPointContainer *cpc = NULL;
+    IPersistStreamInit *psi = NULL;
+    if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &IID_IConnectionPointContainer, (void **)&cpc)) && cpc &&
+        SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &IID_IPersistStreamInit, (void **)&psi)) && psi) {
+        IConnectionPoint *cp = NULL;
+        if (SUCCEEDED(IConnectionPointContainer_FindConnectionPoint(cpc, &kDIID_HTMLDocEvents2, &cp)) && cp) {
+            void *cp_vtbl[7] = { dcs_qi, dcs_ar, dcs_rl, dcs_tic, dcs_ti, dcs_ids, dcs_inv };
+            DocCpSink dcs = { cp_vtbl, 1, 0, 1, 0 };
+            DWORD cookie = 0;
+            HRESULT ahr = IConnectionPoint_Advise(cp, (IUnknown *)&dcs, &cookie);
+            CHECK(SUCCEEDED(ahr), "H13Q-16: Advise DocCpSink for EXCEPINFO/SEH hr=0x%08lx", (unsigned long)ahr);
+            if (SUCCEEDED(ahr)) {
+                struct psi_load_args la = { psi };
+                LONG doc_base_refs = get_com_refcount((IUnknown *)doc);
+                LONG sink_base_refs = dcs.refs;
+                /* First load: fills EXCEPINFO BSTRs without throwing */
+                call_psi_load_empty(&la);
+                CHECK(dcs.invoke_calls >= 1 && dcs.refs == sink_base_refs, "H13Q-16: fire_doc_cp_event EXCEPINFO normal call (calls=%d refs=%ld vs %ld)", dcs.invoke_calls, (long)dcs.refs, (long)sink_base_refs);
+                /* Second load: raises SEH inside Invoke -> snap_u & UnwindHostPinM must balance both sink & doc refs */
+                dcs.throw_code = 0xE0001457u;
+                memset(&sn, 0, sizeof(sn));
+                caught = seh_run(call_psi_load_empty, &la, &sn);
+                CHECK(caught == 1 && sn.code == 0xE0001457u, "H13Q-16: fire_doc_cp_event SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
+                CHECK(dcs.refs == sink_base_refs, "H13Q-16: fire_doc_cp_event SEH leaked snap_u sink refs (%ld vs %ld)", (long)dcs.refs, (long)sink_base_refs);
+                CHECK(get_com_refcount((IUnknown *)doc) == doc_base_refs, "H13Q-16: fire_doc_cp_event SEH leaked doc host pin (%ld vs %ld)", (long)get_com_refcount((IUnknown *)doc), (long)doc_base_refs);
+                IConnectionPoint_Unadvise(cp, cookie);
+                CHECK(dcs.refs == 1, "H13Q-16: DocCpSink final refs=%ld", (long)dcs.refs);
+            }
+            IConnectionPoint_Release(cp);
+        }
+    }
+    if (psi) IPersistStreamInit_Release(psi);
+    if (cpc) IConnectionPointContainer_Release(cpc);
 
     /* (d) QueryCustomPolicy(CONFIRMSAFETY): SEH inside IObjectSafety::GetInterfaceSafetyOptions (os leak) */
     IInternetHostSecurityManager *sm = NULL;
@@ -953,21 +1063,6 @@ static void test_h13q9_sync_xhr_seh_unwind(void)
 typedef struct {
     void **lpVtbl;
     LONG refs;
-} SehQiRefNode;
-
-static HRESULT WINAPI sqr_qi(void *p, REFIID riid, void **ppv)
-{
-    (void)p;(void)riid;(void)ppv;
-    RaiseException(0xE0001450u, 0, 0, NULL);
-    return E_NOINTERFACE;
-}
-static ULONG WINAPI sqr_ar(void *p) { return (ULONG)InterlockedIncrement(&((SehQiRefNode *)p)->refs); }
-static ULONG WINAPI sqr_rl(void *p) { return (ULONG)InterlockedDecrement(&((SehQiRefNode *)p)->refs); }
-static void *g_sqr_vtbl[3] = { sqr_qi, sqr_ar, sqr_rl };
-
-typedef struct {
-    void **lpVtbl;
-    LONG refs;
 } SehAxCF;
 
 static HRESULT WINAPI sax_qi(void *p, REFIID riid, void **ppv)
@@ -1017,6 +1112,25 @@ static DWORD WINAPI reparent_worker(void *arg)
         IHTMLDOMNode *out = NULL;
         HRESULT hr = IHTMLDOMNode_insertBefore(dst, rc->nodes[i & 3], empty, &out);
         if (SUCCEEDED(hr) && out) IHTMLDOMNode_Release(out);
+    }
+    return 0;
+}
+
+static DWORD WINAPI dom_reader_worker(void *arg)
+{
+    struct race_ctx *rc = arg;
+    WaitForSingleObject(rc->start_ev, 5000);
+    for (int i = 0; i < 80; i++) {
+        IHTMLDOMNode *n = rc->nodes[i & 3];
+        IHTMLDOMNode *par = NULL;
+        if (SUCCEEDED(IHTMLDOMNode_get_parentNode(n, &par)) && par) IHTMLDOMNode_Release(par);
+        IHTMLDOMNode *cl = NULL;
+        if (SUCCEEDED(IHTMLDOMNode_cloneNode(n, VARIANT_FALSE, &cl)) && cl) IHTMLDOMNode_Release(cl);
+        VARIANT_BOOL has = VARIANT_FALSE;
+        IHTMLDOMNode_hasChildNodes(n, &has);
+        IHTMLDOMNode *rem = NULL;
+        if (SUCCEEDED(IHTMLDOMNode_removeChild((i & 1) ? rc->frag_a : rc->frag_b, n, &rem)) && rem)
+            IHTMLDOMNode_Release(rem);
     }
     return 0;
 }
@@ -1083,6 +1197,7 @@ static void test_h13q10_insertbefore_unwind_and_race(void)
             IHTMLElement_Release(eobj);
         }
         if (nobj) {
+            LONG base_doc = get_com_refcount((IUnknown *)doc);
             LONG base_nobj = get_com_refcount((IUnknown *)nobj);
             LONG base_ref = get_com_refcount((IUnknown *)ndiv);
             struct ib_args ia;
@@ -1098,8 +1213,10 @@ static void test_h13q10_insertbefore_unwind_and_race(void)
             /* nobj is now attached to body (+1 parent ref), so refcount must be base_nobj + 1 (not +3 from nc + inserted_for_exec leaks!) */
             LONG after_nobj = get_com_refcount((IUnknown *)nobj);
             LONG after_ref = get_com_refcount((IUnknown *)ndiv);
+            LONG after_doc = get_com_refcount((IUnknown *)doc);
             CHECK(after_nobj == base_nobj + 1, "H13Q-10: insertBefore leaked nobj refs on activate SEH (%ld vs %ld)", (long)after_nobj, (long)(base_nobj + 1));
             CHECK(after_ref == base_ref, "H13Q-10: insertBefore leaked refChild refs on activate SEH (%ld vs %ld)", (long)after_ref, (long)base_ref);
+            CHECK(after_doc == base_doc, "H13Q-10: insertBefore leaked doc host ref on activate SEH (%ld vs %ld)", (long)after_doc, (long)base_doc);
 
             IHTMLDOMNode *rem = NULL;
             IHTMLDOMNode_removeChild(body, nobj, &rem);
@@ -1135,11 +1252,13 @@ static void test_h13q10_insertbefore_unwind_and_race(void)
             rc.start_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
             HANDLE t1 = CreateThread(NULL, 0, reparent_worker, &rc, 0, NULL);
             HANDLE t2 = CreateThread(NULL, 0, reparent_worker, &rc, 0, NULL);
+            HANDLE t3 = CreateThread(NULL, 0, dom_reader_worker, &rc, 0, NULL);
             SetEvent(rc.start_ev);
             if (t1) { WaitForSingleObject(t1, 5000); CloseHandle(t1); }
             if (t2) { WaitForSingleObject(t2, 5000); CloseHandle(t2); }
+            if (t3) { WaitForSingleObject(t3, 5000); CloseHandle(t3); }
             CloseHandle(rc.start_ev);
-            CHECK(1, "H13Q-10: concurrent cross-fragment insertBefore completed cleanly");
+            CHECK(1, "H13Q-10: concurrent cross-fragment insertBefore + get_parentNode/cloneNode/removeChild completed cleanly");
         }
         for (int i = 0; i < 4; i++) if (rc.nodes[i]) IHTMLDOMNode_Release(rc.nodes[i]);
         if (rc.frag_a) IHTMLDOMNode_Release(rc.frag_a);

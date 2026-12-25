@@ -354,6 +354,23 @@ static inline void free_excepinfo_m(EXCEPINFO &ei)
     if (ei.bstrHelpFile) { tt_SysFreeString(ei.bstrHelpFile); ei.bstrHelpFile = nullptr; }
 }
 
+struct UnwindHostPinM {
+    tt_mshtml::IMshtmlDocumentHost *h_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit UnwindHostPinM(tt_mshtml::IMshtmlDocumentHost *h)
+        : h_(h), undo_(h, [](void *p) { if (p) static_cast<tt_mshtml::IMshtmlDocumentHost *>(p)->host_release_inner(); })
+    {
+        if (h_) h_->host_addref_inner();
+    }
+    __attribute__((always_inline)) ~UnwindHostPinM()
+    {
+        undo_.end();
+        if (h_) h_->host_release_inner();
+    }
+    UnwindHostPinM(const UnwindHostPinM &) = delete;
+    UnwindHostPinM &operator=(const UnwindHostPinM &) = delete;
+};
+
 inline bool extract_variant_bstr(const VARIANT &v, BSTR *out)
 {
     if (v.vt == VT_BSTR) { *out = v.bstrVal; return true; }
@@ -1856,7 +1873,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI Load(IStream_m *pStm) override
         {
             if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
-            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
+            UnwindHostPinM pin(&o_->host_bridge_);
             std::vector<uint8_t> raw;
             uint8_t chunk[4096];
             while (raw.size() < MAX_DOC_BYTES) {
@@ -1886,7 +1903,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI Save(IStream_m *pStm, BOOL fClearDirty) override
         {
             if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
-            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
+            UnwindHostPinM pin(&o_->host_bridge_);
             std::string utf8 = tt_mshtml::tt_mshtml_encode_html(o_->serialize_html());
             ULONG written = 0;
             HRESULT hr;
@@ -1941,7 +1958,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!probe_com_obj(pimkName, 21)) return E_INVALIDARG;
             if (pibc && !probe_com_obj(pibc, 11)) return E_INVALIDARG;
-            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
+            UnwindHostPinM pin(&o_->host_bridge_);
             if (pibc) {
                 pthread_mutex_lock(&o_->mu_);
                 bool need_cs = !o_->client_site_;
@@ -2429,7 +2446,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI GetElementTagId(IHTMLElement_m *pElem, DWORD *ptagId) override
         {
             if (!tt_probe_com_iface(pElem, 15, true) || !ptagId || !tt_mem_writable(ptagId, sizeof(DWORD))) return E_INVALIDARG;
-            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
+            UnwindHostPinM pin(&o_->host_bridge_);
             BSTR tag = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = pElem->get_tagName(&tag); }
@@ -2535,7 +2552,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI LoadHistory(IStream_m *pStream, ttcom::IBindCtx *) override
         {
-            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
+            UnwindHostPinM pin(&o_->host_bridge_);
             if (pStream) {
                 if (!tt_probe_com_slots(pStream, {3})) return E_INVALIDARG;
                 uint32_t len = 0;
@@ -2560,7 +2577,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI SaveHistory(IStream_m *pStream) override
         {
-            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
+            UnwindHostPinM pin(&o_->host_bridge_);
             if (pStream) {
                 if (!tt_probe_com_slots(pStream, {4})) return E_INVALIDARG;
                 pthread_mutex_lock(&o_->mu_); std::u16string u = o_->url_; pthread_mutex_unlock(&o_->mu_);
@@ -3818,10 +3835,19 @@ public:
         bool ie9 = tt_mshtml::tt_mshtml_dom_get_document_mode(dom_tree_) >= 9.0f;
         auto ev = tt_mshtml::tt_mshtml_make_event_data(u"readystatechange", tt_mshtml::EventKind::Event, false, false, true);
         if (ev) {
-            tt_mshtml::tt_mshtml_event_set_src_and_target(ev, nullptr, static_cast<IDispatch *>(this));
-            std::vector<tt_mshtml::EventChainNode> chain;
-            chain.push_back(tt_mshtml::EventChainNode{ doc_ev_store_, static_cast<IDispatch *>(this), true });
-            tt_mshtml::tt_mshtml_dispatch_event(ev, chain, &host_bridge_, false, ie9);
+            struct RsState {
+                std::shared_ptr<tt_mshtml::EventData> ev;
+                std::vector<tt_mshtml::EventChainNode> chain;
+            };
+            auto *st = new (std::nothrow) RsState{ std::move(ev), {} };
+            if (st) {
+                tt::UnwindUndo st_u(st, [](void *p) { delete static_cast<RsState *>(p); });
+                tt_mshtml::tt_mshtml_event_set_src_and_target(st->ev, nullptr, static_cast<IDispatch *>(this));
+                st->chain.push_back(tt_mshtml::EventChainNode{ doc_ev_store_, static_cast<IDispatch *>(this), true });
+                tt_mshtml::tt_mshtml_dispatch_event(st->ev, st->chain, &host_bridge_, false, ie9);
+                st_u.end();
+                delete st;
+            }
         } else {
             fire_doc_cp_event(-609 /* DISPID_HTMLDOCUMENTEVENTS2_ONREADYSTATECHANGE */, nullptr);
         }

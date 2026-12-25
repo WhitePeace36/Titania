@@ -585,6 +585,23 @@ static inline void safe_guest_release_dc(tt::IUnknown *u)
     if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
 }
 
+struct UnwindHostPinDc {
+    IMshtmlDocumentHost *h_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit UnwindHostPinDc(IMshtmlDocumentHost *h)
+        : h_(h), undo_(h, [](void *p) { if (p) static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); })
+    {
+        if (h_) h_->host_addref_inner();
+    }
+    __attribute__((always_inline)) ~UnwindHostPinDc()
+    {
+        undo_.end();
+        if (h_) h_->host_release_inner();
+    }
+    UnwindHostPinDc(const UnwindHostPinDc &) = delete;
+    UnwindHostPinDc &operator=(const UnwindHostPinDc &) = delete;
+};
+
 static std::shared_ptr<tt::IUnknown> wrap_guest_unk(tt::IUnknown *u)
 {
     if (!u || !tt_probe_com_slots(u, {})) return {};
@@ -674,7 +691,7 @@ public:
         }
         HRESULT WINAPI fireEvent(BSTR bstrEventName, VARIANT *pvarEventObject, VARIANT_BOOL *p) override
         {
-            HostInnerPin pin(e_->host_);
+            UnwindHostPinDc pin(e_->host_);
             bool ie9 = tt_mshtml_dom_get_document_mode(e_->tree_) >= 9.0f;
             std::vector<EventChainNode> chain;
             chain.push_back(EventChainNode{ e_->host_->host_doc_event_store(), e_->host_->host_raw_dispatch(), true });
@@ -806,7 +823,7 @@ public:
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
             *out = nullptr;
             if (!src || !tt_probe_com_slots(src, {})) return E_INVALIDARG;
-            HostInnerPin pin(e_->host_);
+            UnwindHostPinDc pin(e_->host_);
             IHTMLDOMNode_dc *dn = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = static_cast<tt::IUnknown *>(src)->QueryInterface(IID_IHTMLDOMNode_dc, reinterpret_cast<void **>(&dn)); }
@@ -897,7 +914,7 @@ public:
         }
         HRESULT WINAPI dispatchEvent(void *evt, VARIANT_BOOL *p) override
         {
-            HostInnerPin pin(e_->host_);
+            UnwindHostPinDc pin(e_->host_);
             bool ie9 = tt_mshtml_dom_get_document_mode(e_->tree_) >= 9.0f;
             std::vector<EventChainNode> chain;
             chain.push_back(EventChainNode{ e_->host_->host_doc_event_store(), e_->host_->host_raw_dispatch(), true });
@@ -1207,7 +1224,7 @@ public:
         }
         HRESULT WINAPI Navigate(DWORD, const WCHAR *loc) override
         {
-            HostInnerPin pin(e_->host_);
+            UnwindHostPinDc pin(e_->host_);
             if (loc) {
                 std::u16string u;
                 if (tt_read_guest_wstr(loc, u, 65536) && !u.empty()) e_->host_->host_set_url(u);
@@ -1514,7 +1531,7 @@ public:
             if (gsvc == IID_IHTMLDocument2_dc || gsvc == IID_IHTMLDocument3_dc || gsvc == IID_IOleCommandTarget_dc)
                 return e_->host_->host_qi_doc(giid, ppv);
             /* Forward unknown services to client site's IServiceProvider if set */
-            HostInnerPin pin(e_->host_);
+            UnwindHostPinDc pin(e_->host_);
             IServiceProvider_dc *csp = nullptr;
             if (e_->host_->host_get_client_site(IID_IServiceProvider_dc, reinterpret_cast<void **>(&csp)) >= 0 && csp) {
                 HRESULT hr = E_NOINTERFACE;
@@ -1905,7 +1922,7 @@ public:
 
     HRESULT activate_me() override
     {
-        HostInnerPin pin(host_);
+        UnwindHostPinDc pin(host_);
         IOleDocumentSite_dc *doc_site = nullptr;
         if (host_->host_get_client_site(IID_IOleDocumentSite_dc, reinterpret_cast<void **>(&doc_site)) >= 0 && doc_site) {
             HRESULT hr = E_FAIL;
