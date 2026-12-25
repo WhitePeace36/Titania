@@ -508,7 +508,7 @@ static void test_prace2(void)
 
 static void test_prace2_pause(void)
 {
-    /* Deterministic PRACE-2 trigger using existing TITANIA_TEST_IO_PAUSE=0,0,20 + TITANIA_IO_URING=always:
+    /* Deterministic PRACE-2 trigger using existing TITANIA_TEST_IO_PAUSE=0,0,50 + TITANIA_IO_URING=always:
      * 4 worker threads pass tt_mem_writable and pause at tt_test_io_pause(2) just before submit_locked;
      * while paused, main re-maps base as fresh armed PAGE_WRITECOPY (FILE_MAP_COPY). All 4 SQEs then
      * hit -EFAULT in io_uring across rings[0..3], so only the first reaper sees tt_vm_cow_materialize()==true. */
@@ -561,8 +561,8 @@ static void test_prace2_pause(void)
         for (int r = 0; r < ROUNDS; r++) {
             while (InterlockedCompareExchange(&ready, 0, 0) < (LONG)(r + 1) * THS) {}
             InterlockedIncrement(&go);
-            /* All 4 workers enter ReadFile, pass tt_mem_writable, and pause 20ms at tt_test_io_pause(2). */
-            Sleep(6);
+            /* All 4 workers enter ReadFile, pass tt_mem_writable, and pause 50ms at tt_test_io_pause(2). */
+            Sleep(15);
             CHECK(UnmapViewOfFile(base), "UnmapViewOfFile r=%d", r);
             BYTE *re = (BYTE *)MapViewOfFileEx(m, FILE_MAP_COPY, 0, 0, 4096, base);
             CHECK(re == base, "MapViewOfFileEx r=%d got=%p want=%p", r, re, base);

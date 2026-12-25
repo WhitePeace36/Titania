@@ -855,7 +855,7 @@ UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)
 UNIXCC   := $(CC) $(if $(filter i386,$(ARCH)),-m32,)
 $(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so $(BUILD)/tests/$(UNIXARCH)-unix/oncelib.so $(BUILD)/tests/forkprobe.so | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
-$(BUILD)/tests/test_registry_save_1440.exe $(BUILD)/tests/test_registry_speed_1440.exe: $(BUILD)/tests/regfault.so
+$(BUILD)/tests/test_registry_save_1440.exe $(BUILD)/tests/test_registry_speed_1440.exe $(BUILD)/tests/test_backlog_p1_perf_1440.exe: $(BUILD)/tests/regfault.so
 # a Vulkan driver that looks at the structures it is given
 $(BUILD)/tests/test_vk32_layout_1440.exe: tests/vk32_layout.h $(BUILD)/vk_thunks.inc | $(BUILD)/tests/vk32_layout_icd.so
 $(BUILD)/tests/test_vk32_layout_1440.exe: TEST_LIBS += -I$(BUILD)
