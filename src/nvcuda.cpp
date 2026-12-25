@@ -29,6 +29,7 @@
 #include <vector>
 
 extern void tt_set_driver_exe_name(void); /* opengl.cpp */
+extern "C" void tt_nostop_refresh(void);
 
 namespace {
 
@@ -261,6 +262,7 @@ static void cu_load_host_impl(void)
         TT_TRACE("nvcuda: host libcuda.so.1 not available (%s)\n", dlerror());
         return;
     }
+    tt_nostop_refresh();
 
 #define LOAD_CU(name) host_##name = (pfn_##name)dlsym(g_cu_lib, #name)
 #define LOAD_CU_FALLBACK(name, fallback) do { \
@@ -911,15 +913,81 @@ static WINAPI CUresult tt_cuModuleLoadDataEx(CUmodule *module, const void *image
 {
     if (!tt_probe_write_obj(module) || !image || !tt_mem_readable(image, 4))
         return CUDA_ERROR_INVALID_VALUE;
+    if (numOptions > 1024u)
+        return CUDA_ERROR_INVALID_VALUE;
+    std::vector<int> opts;
+    std::vector<void *> vals;
     if (numOptions > 0) {
         if (!tt_probe_read_array(options, numOptions, sizeof(int)) ||
             !tt_probe_read_array(optionValues, numOptions, sizeof(void *)))
             return CUDA_ERROR_INVALID_VALUE;
+        opts.resize(numOptions);
+        vals.resize(numOptions);
+        memcpy(opts.data(), options, (size_t)numOptions * sizeof(int));
+        memcpy(vals.data(), optionValues, (size_t)numOptions * sizeof(void *));
+
+        /* Validate JIT log buffer pointers and output optionValues slots before host libcuda.so.1 */
+        constexpr int CU_JIT_THREADS_PER_BLOCK = 1;
+        constexpr int CU_JIT_WALL_TIME = 2;
+        constexpr int CU_JIT_INFO_LOG_BUFFER = 3;
+        constexpr int CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES = 4;
+        constexpr int CU_JIT_ERROR_LOG_BUFFER = 5;
+        constexpr int CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6;
+        constexpr int CU_JIT_GLOBAL_SYMBOL_NAMES = 17;
+        constexpr int CU_JIT_GLOBAL_SYMBOL_ADDRESSES = 18;
+        constexpr int CU_JIT_GLOBAL_SYMBOL_COUNT = 19;
+
+        void *info_buf = nullptr, *err_buf = nullptr;
+        size_t info_sz = 0, err_sz = 0;
+        bool has_info_buf = false, has_err_buf = false;
+        const char **sym_names = nullptr;
+        void **sym_addrs = nullptr;
+        size_t sym_cnt = 0;
+
+        for (unsigned int i = 0; i < numOptions; i++) {
+            int o = opts[i];
+            if (o == CU_JIT_THREADS_PER_BLOCK || o == CU_JIT_WALL_TIME ||
+                o == CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES || o == CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES) {
+                if (!tt_mem_writable(optionValues + i, sizeof(void *)))
+                    return CUDA_ERROR_INVALID_VALUE;
+            }
+            if (o == CU_JIT_INFO_LOG_BUFFER) { has_info_buf = true; info_buf = vals[i]; }
+            else if (o == CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES) info_sz = (size_t)(uintptr_t)vals[i];
+            else if (o == CU_JIT_ERROR_LOG_BUFFER) { has_err_buf = true; err_buf = vals[i]; }
+            else if (o == CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES) err_sz = (size_t)(uintptr_t)vals[i];
+            else if (o == CU_JIT_GLOBAL_SYMBOL_NAMES) sym_names = (const char **)vals[i];
+            else if (o == CU_JIT_GLOBAL_SYMBOL_ADDRESSES) sym_addrs = (void **)vals[i];
+            else if (o == CU_JIT_GLOBAL_SYMBOL_COUNT) sym_cnt = (size_t)(uintptr_t)vals[i];
+        }
+        if (has_info_buf) {
+            if (!info_buf && info_sz > 0) return CUDA_ERROR_INVALID_VALUE;
+            if (info_buf && !tt_mem_writable(info_buf, info_sz > 0 ? info_sz : 1))
+                return CUDA_ERROR_INVALID_VALUE;
+        }
+        if (has_err_buf) {
+            if (!err_buf && err_sz > 0) return CUDA_ERROR_INVALID_VALUE;
+            if (err_buf && !tt_mem_writable(err_buf, err_sz > 0 ? err_sz : 1))
+                return CUDA_ERROR_INVALID_VALUE;
+        }
+        if (sym_cnt > 0) {
+            if (sym_cnt > 65536u) return CUDA_ERROR_INVALID_VALUE;
+            if (sym_names && !tt_probe_read_array(sym_names, sym_cnt, sizeof(const char *)))
+                return CUDA_ERROR_INVALID_VALUE;
+            if (sym_addrs && !tt_probe_read_array(sym_addrs, sym_cnt, sizeof(void *)))
+                return CUDA_ERROR_INVALID_VALUE;
+        }
     }
     cu_ensure_host();
     if (!host_cuModuleLoadDataEx) return cu_no_host_err();
     CUmodule mod = nullptr;
-    CUresult r = host_cuModuleLoadDataEx(&mod, image, numOptions, options, optionValues);
+    CUresult r = host_cuModuleLoadDataEx(&mod, image, numOptions,
+                                         numOptions ? opts.data() : nullptr,
+                                         numOptions ? vals.data() : nullptr);
+    for (unsigned int i = 0; i < numOptions; i++) {
+        int o = opts[i];
+        if ((o == 1 || o == 2 || o == 4 || o == 6) && tt_mem_writable(optionValues + i, sizeof(void *)))
+            memcpy(optionValues + i, &vals[i], sizeof(void *));
+    }
     if (r == CUDA_SUCCESS) memcpy(module, &mod, sizeof(mod));
     return r;
 }
@@ -976,6 +1044,7 @@ static WINAPI CUresult tt_cuModuleGetGlobal(CUdeviceptr_v1 *dptr, uint32_t *byte
     CUresult r = tt_cuModuleGetGlobal_v2(dptr ? &dp : nullptr, bytes ? &sz : nullptr, hmod, name);
     if (r == CUDA_SUCCESS) {
         if (dptr) {
+            if (dp > UINT32_MAX) return CUDA_ERROR_OUT_OF_MEMORY;
             CUdeviceptr_v1 dp32 = (CUdeviceptr_v1)dp;
             memcpy(dptr, &dp32, sizeof(dp32));
         }

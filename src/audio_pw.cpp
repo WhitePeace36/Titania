@@ -22,6 +22,7 @@
 #include <limits.h>
 #include <linux/futex.h>
 #include <math.h>
+#include <new>
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <pthread.h>
@@ -355,7 +356,8 @@ void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, 
     if (!strcmp(cls, "Audio/Sink") || !strcmp(cls, "Audio/Sink/Virtual")) flow = 0;
     else if (!strcmp(cls, "Audio/Source") || !strcmp(cls, "Audio/Source/Virtual")) flow = 1;
     else return;
-    Node *n = new Node();
+    Node *n = new (std::nothrow) Node();
+    if (!n) return;
     n->id = id; n->flow = flow; n->name = name;
     const char *d = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION);
     n->desc = d ? d : name;
@@ -1016,7 +1018,11 @@ public:
         if (!follow_default && !device.empty()) pw.p_pw_properties_set(props, PW_KEY_TARGET_OBJECT, device.c_str());
         pw_stream *ps = pw.p_pw_stream_new(core, "WASAPI", props);
         if (!ps) return nullptr;
-        PwStream *s = new PwStream(capture, f, period, low_latency);
+        PwStream *s = new (std::nothrow) PwStream(capture, f, period, low_latency);
+        if (!s) {
+            pw.p_pw_stream_destroy(ps);
+            return nullptr;
+        }
         __atomic_store_n(&s->s_, ps, __ATOMIC_RELEASE);
         s->flow_ = flow;
         s->follow_default_ = follow_default;
@@ -1073,4 +1079,4 @@ public:
 
 } // namespace
 
-Backend *tt_audio_be::make_pipewire_backend() { return new PwBackend(); }
+Backend *tt_audio_be::make_pipewire_backend() { return new (std::nothrow) PwBackend(); }

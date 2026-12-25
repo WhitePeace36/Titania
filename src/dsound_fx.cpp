@@ -2,6 +2,7 @@
 #include "dsound_internal.h"
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
+#include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/unwind_lock.h"
 #include <atomic>
@@ -581,15 +582,16 @@ struct DmoState {
     HRESULT (*clone)(tt::IUnknown *owner, tt::IUnknown **out) = nullptr;   /* a new effect with the same parameters */
     const ParamDesc *params = nullptr;   /* the parameters, in the order of the DSFX structure */
     DWORD nparams = 0;
-    void (*get)(tt::IUnknown *owner, uint32_t *words) = nullptr;            /* the DSFX structure */
-    HRESULT (*set)(tt::IUnknown *owner, const uint32_t *words) = nullptr;   /* SetAllParameters */
+    void (WINAPI *get)(tt::IUnknown *owner, uint32_t *words) = nullptr;            /* the DSFX structure (caller holds pm) */
+    HRESULT (WINAPI *set)(tt::IUnknown *owner, const uint32_t *words) = nullptr;   /* SetAllParameters (caller holds pm) */
     void (*flush)(FxCore *core, unsigned rate, unsigned ch) = nullptr;      /* allocates delay lines off dev->dsp_lock, swaps under it */
     pthread_mutex_t m = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* recursive: the effect runs on the program's buffers under it, see UnwindLock */
     WAVEFORMATEX in = {}, out = {};
     bool in_set = false, out_set = false;
+    bool in_float = false;   /* IEEE float (tag 3 or WAVEFORMATEXTENSIBLE KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) */
     bool attached = false;   /* on a buffer: the types are the buffer's format and stay */
     unsigned mix_rate = 0;   /* device mixing rate while attached to a buffer */
-    pthread_mutex_t pm = PTHREAD_MUTEX_INITIALIZER;           /* parameter changes: SetParam's read-modify-write is atomic against SetAllParameters */
+    DsLock pm;               /* parameter changes: 0-spill lock serializing SetParam/SetAllParameters/GetAllParameters */
     struct HeldPin { uint64_t gen; IMediaBuffer *buf; unsigned pins; bool drop; };
     IMediaBuffer *held = nullptr;   /* ProcessInput's buffer until ProcessOutput used it up */
     DWORD held_pos = 0;
@@ -598,8 +600,9 @@ struct DmoState {
     std::vector<float> scratch;
     ~DmoState()
     {
-        if (held) held->Release();
-        for (const HeldPin &p : held_pins) if (p.drop && p.buf) p.buf->Release();
+        if (held && tt_probe_com_slots(held, { 2 }, false)) { tt::AppCall a; held->Release(); }
+        for (const HeldPin &p : held_pins)
+            if (p.drop && p.buf && tt_probe_com_slots(p.buf, { 2 }, false)) { tt::AppCall a; p.buf->Release(); }
     }
     void pin_held_locked()   /* m held, held != nullptr */
     {
@@ -610,7 +613,8 @@ struct DmoState {
     {
         IMediaBuffer *b = held;
         uint64_t g = held_gen;
-        held = nullptr; held_pos = 0; held_gen = 0;
+        __atomic_store_n(&held, (IMediaBuffer *)nullptr, __ATOMIC_RELEASE);
+        held_pos = 0; held_gen = 0;
         if (!b) return nullptr;
         for (HeldPin &p : held_pins) if (p.gen == g) { p.drop = true; return nullptr; }
         return b;
@@ -665,7 +669,7 @@ struct DmoState {
     void run(BYTE *data, DWORD bytes, bool zero = false)
     {
         const WAVEFORMATEX &f = in;
-        bool is_float = f.wFormatTag == 3 || (f.wFormatTag == 0xFFFE && f.wBitsPerSample == 32);
+        bool is_float = in_float;
         if (!(f.wBitsPerSample == 8 || f.wBitsPerSample == 16 || (f.wBitsPerSample == 32 && is_float))) return;   /* a buffer format the DSP does not read */
         UINT32 bps = f.wBitsPerSample / 8, ch = f.nChannels ? f.nChannels : 1, frames = bytes / (bps * ch);
         if (!frames) return;
@@ -697,9 +701,16 @@ void dmo_attach(DmoState *d, const BYTE *wfx, size_t n, unsigned mix_rate)
         tt::ScopedLock l(d->m);
         WAVEFORMATEX f = {};
         memcpy(&f, wfx, n < sizeof f ? n : sizeof f);
+        bool is_flt = (f.wFormatTag == 3);
+        if (f.wFormatTag == 0xFFFE && n >= 40) {
+            GUID sub;
+            memcpy(&sub, wfx + 24, sizeof sub);
+            is_flt = (sub == MEDIASUBTYPE_IEEE_FLOAT_);
+        }
         f.cbSize = 0;
         old_held = d->drop_held_locked();
         d->in = d->out = f;
+        d->in_float = is_flt;
         d->mix_rate = mix_rate;
         d->in_set = d->out_set = d->attached = true;
     }
@@ -708,7 +719,7 @@ void dmo_attach(DmoState *d, const BYTE *wfx, size_t n, unsigned mix_rate)
 void dmo_detach(DmoState *d)
 {
     tt::ScopedLock l(d->m);
-    d->attached = d->in_set = d->out_set = false;
+    d->attached = d->in_set = d->out_set = d->in_float = false;
     d->mix_rate = 0;
     d->in = d->out = {};
 }
@@ -774,7 +785,7 @@ public:
                 tt::ScopedLock l(st->m);
                 if (st->attached) return DMO_E_TYPE_NOT_ACCEPTED;   /* a buffer's effect keeps the buffer's format */
                 old_held = st->drop_held_locked();
-                st->in_set = st->out_set = false;   /* the output type depends on the input type */
+                st->in_set = st->out_set = st->in_float = false;   /* the output type depends on the input type */
                 st->in = st->out = {};
             }
             if (old_held) { tt::AppCall a; old_held->Release(); }
@@ -792,7 +803,7 @@ public:
             if (flags & DMO_SET_TYPEF_TEST_ONLY) return S_OK;
             old_held = st->drop_held_locked();
             if (st->out_set && memcmp(&st->out, &f, sizeof f)) { st->out_set = false; st->out = {}; }   /* no longer the same format */
-            st->in = f; st->in_set = true;
+            st->in = f; st->in_float = (f.wFormatTag == 3); st->in_set = true;
             st->flush(st->core, f.nSamplesPerSec, f.nChannels);
         }
         if (old_held) { tt::AppCall a; old_held->Release(); }
@@ -891,22 +902,17 @@ public:
     HRESULT WINAPI Discontinuity(DWORD i) override { return i ? DMO_E_INVALIDSTREAMINDEX : S_OK; }
     HRESULT WINAPI AllocateStreamingResources() override { return S_OK; }
     HRESULT WINAPI FreeStreamingResources() override { return S_OK; }
-    HRESULT WINAPI GetInputStatus(DWORD i, DWORD *flags) override
+    HRESULT WINAPI TT_NOSP GetInputStatus(DWORD i, DWORD *flags) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!flags) return E_POINTER;
-        DWORD f;
-        {
-            tt::ScopedLock l(st->m);
-            f = st->held ? 0 : DMO_INPUT_STATUSF_ACCEPT_DATA;
-        }
-        *flags = f;
+        *flags = __atomic_load_n(&st->held, __ATOMIC_ACQUIRE) ? 0 : DMO_INPUT_STATUSF_ACCEPT_DATA;
         return S_OK;
     }
     HRESULT WINAPI ProcessInput(DWORD i, IMediaBuffer *buf, DWORD flags, REFERENCE_TIME, REFERENCE_TIME) override
     {
         if (i) return DMO_E_INVALIDSTREAMINDEX;
-        if (!buf) return E_POINTER;
+        if (!buf || !tt_probe_com_iface(buf, 6, true)) return E_POINTER;
         if (flags & ~DMO_INPUT_DATA_BUFFERF_ALL) return E_INVALIDARG;
         {
             tt::ScopedLock l(st->m);
@@ -927,7 +933,7 @@ public:
             tt::ScopedLock l(st->m);
             if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
             else if (st->held) hr = DMO_E_NOTACCEPTING;
-            else { st->held = buf; st->held_pos = 0; st->held_gen = ++st->next_held_gen; refs.give(buf); }
+            else { __atomic_store_n(&st->held, buf, __ATOMIC_RELEASE); st->held_pos = 0; st->held_gen = ++st->next_held_gen; refs.give(buf); }
         }
         return hr;
     }
@@ -935,10 +941,10 @@ public:
     HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER *bufs, DWORD *status) override
     {
         (void)flags;
-        if (!status) return E_POINTER;
+        if (!status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
         *status = 0;
         if (count != 1) return E_INVALIDARG;
-        if (!bufs) return E_POINTER;
+        if (!bufs || !tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
         bufs[0].dwStatus = 0;
         IMediaBuffer *in_buf = nullptr, *out_buf = bufs[0].pBuffer;
         uint64_t gen = 0;
@@ -968,6 +974,7 @@ public:
             st->pin_held_locked();
             tok->gen = gen;
         }
+        if (!tt_probe_com_iface(out_buf, 6, true)) return E_POINTER;
         BYTE *src = nullptr, *dst = nullptr;
         DWORD slen = 0, dlen = 0, dmax = 0;
         HRESULT hr = S_OK;
@@ -1078,29 +1085,29 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
     ULONG WINAPI Release() override { return st->owner->Release(); }
-    HRESULT WINAPI GetParam(DWORD i, float *v) override
+    HRESULT WINAPI TT_NOSP GetParam(DWORD i, float *v) override
     {
         if (!v) return E_POINTER;
         if (i >= st->nparams) return E_INVALIDARG;
         uint32_t w[16];
         {
-            tt::ScopedLock l(st->pm);
+            DsGuard l(st->pm);
             st->get(st->owner, w);
         }
         if (st->params[i].type == MPT_FLOAT_) memcpy(v, &w[i], 4);
         else *v = (float)(int32_t)w[i];
         return S_OK;
     }
-    HRESULT WINAPI SetParam(DWORD i, float v) override
+    HRESULT WINAPI TT_NOSP SetParam(DWORD i, float v) override
     {
         if (i >= st->nparams) return E_INVALIDARG;
         const ParamDesc &d = st->params[i];
         if (!(v >= d.min && v <= d.max)) return E_INVALIDARG;
         uint32_t w[16];
-        tt::ScopedLock l(st->pm);   /* bug: a SetAllParameters in between was lost */
+        DsGuard l(st->pm);   /* bug: a SetAllParameters in between was lost */
         st->get(st->owner, w);
         if (d.type == MPT_FLOAT_) memcpy(&w[i], &v, 4);
-        else w[i] = (uint32_t)(int32_t)lrintf(v);
+        else w[i] = (uint32_t)(v >= 0.0f ? (int32_t)(v + 0.5f) : (int32_t)(v - 0.5f));
         return st->set(st->owner, w);
     }
     /* curves over time: not supported by these effects here (parameters change at once with SetParam) */
@@ -1190,21 +1197,23 @@ public:
     HRESULT WINAPI Load(void *pStm) override
     {
         if (!pStm) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pStm, 4, true)) return E_POINTER;
         uint32_t w[16];
         ULONG n = 0, size = st->nparams * 4;
         HRESULT hr;
         { tt::AppCall a; hr = ((tt_stg::IStream *)pStm)->Read(w, size, &n); }
         if (hr < 0) return hr;
         if (n != size) return E_FAIL;
-        tt::ScopedLock l(st->pm);
+        DsGuard l(st->pm);
         return st->set(st->owner, w);
     }
     HRESULT WINAPI Save(void *pStm, BOOL) override
     {
         if (!pStm) return E_INVALIDARG;
+        if (!tt_probe_com_iface(pStm, 5, true)) return E_POINTER;
         uint32_t w[16];
         ULONG n = 0, size = st->nparams * 4;
-        { tt::ScopedLock l(st->pm); st->get(st->owner, w); }
+        { DsGuard l(st->pm); st->get(st->owner, w); }
         HRESULT hr;
         { tt::AppCall a; hr = ((tt_stg::IStream *)pStm)->Write(w, size, &n); }
         return hr < 0 ? hr : n == size ? S_OK : E_FAIL;
@@ -1264,24 +1273,22 @@ public:
         dmo.st.owner = this; dmo.st.core = &core; dmo.st.clsid = clsid; core.dmo = &dmo.st;
         static_assert(sizeof(P) % 4 == 0 && sizeof(P) <= 64);
         dmo.st.params = param_table<P>(clsid, &dmo.st.nparams);
-        dmo.st.get = [](tt::IUnknown *o, uint32_t *w) {
+        dmo.st.get = [](tt::IUnknown *o, uint32_t *w) WINAPI {
             auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
-            P p;
-            self->GetAllParameters(&p);
-            memcpy(w, &p, sizeof p);
+            memcpy(w, &self->core.p, sizeof(P));   /* caller holds dmo.st.pm */
         };
-        dmo.st.set = [](tt::IUnknown *o, const uint32_t *w) -> HRESULT {
+        dmo.st.set = [](tt::IUnknown *o, const uint32_t *w) WINAPI -> HRESULT {
             auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
             P p;
             memcpy(&p, w, sizeof p);
-            return self->apply(&p);   /* the caller holds dmo.st.pm */
+            return self->apply(&p);   /* caller holds dmo.st.pm */
         };
         dmo.st.flush = [](FxCore *c, unsigned r, unsigned ch) { static_cast<Core *>(c)->flush(r, ch); };
         dmo.st.clone = [](tt::IUnknown *o, tt::IUnknown **out) -> HRESULT {
             auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
             FxCore *c;
             HRESULT hr = create_fx(self->dmo.st.clsid, out, &c);
-            if (hr == S_OK) { pthread_mutex_t *l = self->core.dev_lock(); if (l) pthread_mutex_lock(l); P p = self->core.p; if (l) pthread_mutex_unlock(l);
+            if (hr == S_OK) { P p; { DsGuard g(self->dmo.st.pm); p = self->core.p; }
                               static_cast<Core *>(c)->p = p; static_cast<Core *>(c)->update(); }
             return hr;
         };
@@ -1296,34 +1303,39 @@ public:
         if (hr != E_NOINTERFACE) return hr;
         return this->qi(*pid, out, { iid });
     }
-    HRESULT apply(const P *p)
+    static WINAPI __attribute__((noinline)) void commit_dsp_ms(Core *c, pthread_mutex_t *l, const P *copy)
+    {
+        if (l) pthread_mutex_lock(l);
+        c->p = *copy;
+        c->update();
+        if (l) pthread_mutex_unlock(l);
+    }
+    HRESULT WINAPI TT_NOSP apply(const P *p)
     {
         if (!p) return E_POINTER;
         P copy = *p;
         if (!Core::valid(copy)) return E_INVALIDARG;
-        pthread_mutex_t *l = core.dev_lock();
-        if (l) pthread_mutex_lock(l);
-        core.p = copy;
-        core.update();
-        if (l) pthread_mutex_unlock(l);
+        commit_dsp_ms(&core, core.dev_lock(), &copy);
         return S_OK;
     }
-    HRESULT WINAPI SetAllParameters(const P *p) override
+    HRESULT WINAPI TT_NOSP SetAllParameters(const P *p) override
     {
         if (!p) return E_POINTER;
         P copy = *p;
+        __asm__("" : "+m"(copy));
         if (!Core::valid(copy)) return E_INVALIDARG;
-        tt::ScopedLock g(dmo.st.pm);
-        return apply(&copy);
+        DsGuard g(dmo.st.pm);
+        commit_dsp_ms(&core, core.dev_lock(), &copy);
+        return S_OK;
     }
-    HRESULT WINAPI GetAllParameters(P *p) override
+    HRESULT WINAPI TT_NOSP GetAllParameters(P *p) override
     {
         if (!p) return E_POINTER;
         P copy;
-        pthread_mutex_t *l = core.dev_lock();
-        if (l) pthread_mutex_lock(l);
-        copy = core.p;
-        if (l) pthread_mutex_unlock(l);
+        {
+            DsGuard g(dmo.st.pm);
+            copy = core.p;
+        }
         *p = copy;
         return S_OK;
     }
@@ -1336,12 +1348,11 @@ public:
     {
         dmo.st.owner = this; dmo.st.core = &core; dmo.st.clsid = GUID_DSFX_STANDARD_I3DL2REVERB; core.dmo = &dmo.st;
         dmo.st.params = param_table<DSFXI3DL2Reverb>(GUID_DSFX_STANDARD_I3DL2REVERB, &dmo.st.nparams);
-        dmo.st.get = [](tt::IUnknown *o, uint32_t *w) {
-            DSFXI3DL2Reverb p;
-            static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o))->GetAllParameters(&p);
-            memcpy(w, &p, sizeof p);
+        dmo.st.get = [](tt::IUnknown *o, uint32_t *w) WINAPI {
+            auto *self = static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o));
+            memcpy(w, &self->core.p, sizeof(DSFXI3DL2Reverb));   /* caller holds dmo.st.pm */
         };
-        dmo.st.set = [](tt::IUnknown *o, const uint32_t *w) -> HRESULT {
+        dmo.st.set = [](tt::IUnknown *o, const uint32_t *w) WINAPI -> HRESULT {
             DSFXI3DL2Reverb p;
             memcpy(&p, w, sizeof p);
             return static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o))->apply(&p);   /* under dmo.st.pm */
@@ -1351,7 +1362,7 @@ public:
             auto *self = static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o));
             auto *n = new (std::nothrow) I3DL2Obj();
             if (!n) return E_OUTOFMEMORY;
-            self->locked([&] { n->core.p = self->core.p; n->core.preset = self->core.preset; });
+            { DsGuard g(self->dmo.st.pm); n->core.p = self->core.p; n->core.preset = self->core.preset; }
             n->core.quality = self->core.quality;
             n->core.update();
             *out = n;
@@ -1368,39 +1379,58 @@ public:
         if (hr != E_NOINTERFACE) return hr;
         return qi(*pid, out, { &IID_IDirectSoundFXI3DL2Reverb });
     }
-    template <class F> void locked(F f) { pthread_mutex_t *l = core.dev_lock(); if (l) pthread_mutex_lock(l); f(); if (l) pthread_mutex_unlock(l); }
-    HRESULT apply(const DSFXI3DL2Reverb *p)
+    static WINAPI __attribute__((noinline)) void commit_dsp_ms(I3DL2Core *c, pthread_mutex_t *l, const DSFXI3DL2Reverb *copy, int preset)
+    {
+        if (l) pthread_mutex_lock(l);
+        c->p = *copy;
+        if (preset >= 0) c->preset = (DWORD)preset;
+        c->update();
+        if (l) pthread_mutex_unlock(l);
+    }
+    HRESULT WINAPI TT_NOSP apply(const DSFXI3DL2Reverb *p)
     {
         if (!p) return E_POINTER;
         DSFXI3DL2Reverb copy = *p;
         if (!I3DL2Core::valid(copy)) return E_INVALIDARG;
-        locked([&] { core.p = copy; core.update(); });
+        commit_dsp_ms(&core, core.dev_lock(), &copy, -1);
         return S_OK;
     }
-    HRESULT WINAPI SetAllParameters(const DSFXI3DL2Reverb *p) override
+    HRESULT WINAPI TT_NOSP SetAllParameters(const DSFXI3DL2Reverb *p) override
     {
         if (!p) return E_POINTER;
         DSFXI3DL2Reverb copy = *p;
+        __asm__("" : "+m"(copy));
         if (!I3DL2Core::valid(copy)) return E_INVALIDARG;
-        tt::ScopedLock g(dmo.st.pm);
-        return apply(&copy);
+        DsGuard g(dmo.st.pm);
+        commit_dsp_ms(&core, core.dev_lock(), &copy, -1);
+        return S_OK;
     }
-    HRESULT WINAPI GetAllParameters(DSFXI3DL2Reverb *p) override
+    HRESULT WINAPI TT_NOSP GetAllParameters(DSFXI3DL2Reverb *p) override
     {
         if (!p) return E_POINTER;
         DSFXI3DL2Reverb copy;
-        locked([&] { copy = core.p; });
+        {
+            DsGuard g(dmo.st.pm);
+            copy = core.p;
+        }
         *p = copy;
         return S_OK;
     }
-    HRESULT WINAPI SetPreset(DWORD preset) override
+    HRESULT WINAPI TT_NOSP SetPreset(DWORD preset) override
     {
         if (preset >= sizeof i3dl2_presets / sizeof *i3dl2_presets) return E_INVALIDARG;
-        tt::ScopedLock g(dmo.st.pm);
-        locked([&] { core.p = i3dl2_presets[preset]; core.preset = preset; core.update(); });
+        DsGuard g(dmo.st.pm);
+        commit_dsp_ms(&core, core.dev_lock(), &i3dl2_presets[preset], (int)preset);
         return S_OK;
     }
-    HRESULT WINAPI GetPreset(DWORD *preset) override { if (!preset) return E_POINTER; *preset = core.preset; return S_OK; }
+    HRESULT WINAPI TT_NOSP GetPreset(DWORD *preset) override
+    {
+        if (!preset) return E_POINTER;
+        DWORD v;
+        { DsGuard g(dmo.st.pm); v = core.preset; }
+        *preset = v;
+        return S_OK;
+    }
     HRESULT WINAPI SetQuality(LONG q) override { if (q < 0 || q > 3) return E_INVALIDARG; core.quality = q; return S_OK; }
     HRESULT WINAPI GetQuality(LONG *q) override { if (!q) return E_POINTER; *q = core.quality; return S_OK; }
 };
@@ -1467,6 +1497,11 @@ HRESULT app_dmo_create(const GUID &clsid, const BYTE *wfx, size_t n, tt::IUnknow
     IMediaObject *mo = nullptr;
     HRESULT hr = cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IMediaObject_, (void **)&mo);
     if (hr < 0 || !mo) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_slots(mo, { 0, 2, 8, 9 }, false)) return E_NOINTERFACE;
+    tt::CallRefs refs;
+    refs.hold(mo, [](void *p) {
+        if (tt_probe_com_slots(p, { 2 }, false)) { tt::AppCall a; ((tt::IUnknown *)p)->Release(); }
+    });
     WAVEFORMATEX f;
     memcpy(&f, wfx, sizeof f);
     GUID sub = MEDIASUBTYPE_PCM_;
@@ -1474,20 +1509,32 @@ HRESULT app_dmo_create(const GUID &clsid, const BYTE *wfx, size_t n, tt::IUnknow
     else sub.d1 = f.wFormatTag;
     DMO_MEDIA_TYPE mt = { MEDIATYPE_Audio_, sub, TRUE, FALSE, f.nBlockAlign, FORMAT_WaveFormatEx_, nullptr,
                           (ULONG)n, const_cast<BYTE *>(wfx) };
-    hr = mo->SetInputType(0, &mt, 0);
+    { tt::AppCall a; hr = mo->SetInputType(0, &mt, 0); }
     if (hr >= 0) {
         mt.lSampleSize = 1;   /* Windows gives the output type a sample size of 1 (Wine's dsound8.c) */
+        tt::AppCall a;
         hr = mo->SetOutputType(0, &mt, 0);
     }
     IMediaObjectInPlace *ip = nullptr;
-    if (hr >= 0) hr = mo->QueryInterface(IID_IMediaObjectInPlace_, (void **)&ip);
-    if (hr < 0 || !ip) { mo->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+    if (hr >= 0) { tt::AppCall a; hr = mo->QueryInterface(IID_IMediaObjectInPlace_, (void **)&ip); }
+    if (hr < 0 || !ip || !tt_probe_com_slots(ip, { 2, 3 }, false)) return hr < 0 ? hr : E_NOINTERFACE;
+    refs.give(mo);
     *mo_out = mo;
     *ip_out = ip;
     return S_OK;
 }
-void app_dmo_discontinuity(tt::IUnknown *mo) { static_cast<IMediaObject *>(mo)->Discontinuity(0); }
-void app_dmo_process(tt::IUnknown *ip, BYTE *data, ULONG bytes) { static_cast<IMediaObjectInPlace *>(ip)->Process(bytes, data, 0, 0); }
+void app_dmo_discontinuity(tt::IUnknown *mo)
+{
+    if (!tt_probe_com_slots(mo, { 17 }, false)) return;
+    tt::AppCall a;
+    static_cast<IMediaObject *>(mo)->Discontinuity(0);
+}
+void app_dmo_process(tt::IUnknown *ip, BYTE *data, ULONG bytes)
+{
+    if (!tt_probe_com_slots(ip, { 3 }, false)) return;
+    tt::AppCall a;
+    static_cast<IMediaObjectInPlace *>(ip)->Process(bytes, data, 0, 0);
+}
 } // namespace tt_ds
 
 /* the standard effects as COM classes (dsdmo.dll on Windows: their GUIDs are the CLSIDs) */

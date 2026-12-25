@@ -49,8 +49,10 @@
  * IKsPropertySet is answered honestly: no property sets (no EAX), as on Windows since Vista.
  */
 #include "dsound_internal.h"
+#include "util/call_refs.h"
 #include "util/clock_sync.h"
 #include "util/com_alloc.h"
+#include "util/com_slots.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/muldiv64.h"
@@ -61,6 +63,16 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 namespace tt_ds {
 namespace {
 thread_local Device *t_mixer_dev;   /* this thread's device if it is a mixer thread (application effects run on it) */
+inline void release_fx_ref(FxRef &r)
+{
+    if (r && !r->core) { tt::AppCall a; r.reset(); }
+    else r.reset();
+}
+inline void release_fx_slots(std::vector<FxSlot> &v)
+{
+    for (FxSlot &s : v) release_fx_ref(s.box);
+    v.clear();
+}
 }
 
 /* ------------------------------------------------------------------ kernel32 */
@@ -1001,7 +1013,7 @@ static WINAPI __attribute__((noinline, cold)) void play_dmos_and_unlock_ms(Buffe
         if (s.inplace() && s.obj()) dmos.push_back(s.box);
     b->fx_lock.unlock();
     /* application effects: a new Play is a discontinuity; their code runs outside the buffer and device locks */
-    for (FxRef &r : dmos) app_dmo_discontinuity(r->obj);
+    for (FxRef &r : dmos) { app_dmo_discontinuity(r->obj); release_fx_ref(r); }
 }
 
 HRESULT WINAPI TT_NOSP Buffer::GetCaps(DSBCAPS *caps)
@@ -1352,11 +1364,16 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         FxRef box(r == S_OK && obj ? new (std::nothrow) FxBox(obj, core, inplace) : nullptr);
         if (r == S_OK && !box) {
             if (core && core->dmo) dmo_detach(core->dmo);
-            if (inplace) inplace->Release();
-            if (obj) obj->Release();
+            if (!core) {
+                if (inplace && tt_probe_com_slots(inplace, { 2 }, false)) { tt::AppCall a; inplace->Release(); }
+                if (obj && tt_probe_com_slots(obj, { 2 }, false)) { tt::AppCall a; obj->Release(); }
+            } else {
+                if (inplace) inplace->Release();
+                if (obj) obj->Release();
+            }
             r = DSERR_OUTOFMEMORY;
         }
-        if (r == S_OK && (desc[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { box.reset(); r = DSERR_FXUNAVAILABLE; }
+        if (r == S_OK && (desc[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { release_fx_ref(box); r = DSERR_FXUNAVAILABLE; }
         if (r != S_OK) {
             if (hr == DS_OK_) hr = r;
             if (results) results[i] = (r == REGDB_E_CLASSNOTREG || r == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */) ? DSFXR_UNKNOWN : DSFXR_FAILED;
@@ -1370,7 +1387,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         /* none are created: the effects that would have worked report DSFXR_PRESENT, the failed ones keep their
          * reason; the buffer is left without effects, its previous ones are gone too (Windows; bug: they stayed) */
         for (DWORD i = 0; results && i < count; i++) if (results[i] == DSFXR_LOCSOFTWARE) results[i] = DSFXR_PRESENT;
-        slots.clear();
+        release_fx_slots(slots);
     }
     std::vector<FxSlot> old;
     std::vector<BYTE> copy;
@@ -1388,7 +1405,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         dev->lock.unlock();
         fx_lock.unlock();
         if (t_mixer_dev == dev) {   /* from an effect's own code on the mixer thread: waiting would never end */
-            slots.clear();
+            release_fx_slots(slots);
             return DSERR_INVALIDCALL;
         }
         uint32_t v = 1;   /* (a thread that is ended or stopped in this wait leaves only the mark, which the next wake takes away) */
@@ -1398,7 +1415,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     if (playing || data->locked > 0) {   /* played or locked since the check above */
         dev->lock.unlock();
         fx_lock.unlock();
-        slots.clear();
+        release_fx_slots(slots);
         return DSERR_INVALIDCALL;
     }
     {
@@ -1421,7 +1438,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         dev->lock.unlock();
     }
     fx_lock.unlock();
-    old.clear();   /* unpins outside all locks; concurrent GetObjectInPath/Play keep their own FxRef */
+    release_fx_slots(old);   /* unpins outside all locks; concurrent GetObjectInPath/Play keep their own FxRef */
     return hr;
 }
 
@@ -1445,15 +1462,28 @@ HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID 
     const GUID *piid = tt_refiid_ptr(iid);
     if (!pobj || !piid) { *out = nullptr; return DSERR_INVALIDPARAM; }
     const GUID want = *pobj;   /* the program's memory: read without the lock */
-    FxRef found;
+    FxBox *raw = nullptr;
     {
         DsGuard l(dev->lock);
         DWORD k = 0;
         for (FxSlot &s : fx)
-            if ((want == GUID_All_Objects || s.clsid == want) && k++ == index) { found = s.box; break; }
+            if ((want == GUID_All_Objects || s.clsid == want) && k++ == index) {
+                if (s.box) { s.box->pin(); raw = s.box.b; }
+                break;
+            }
     }
-    if (!found || !found->obj) return DSERR_OBJECTNOTFOUND;
-    return found->obj->QueryInterface(*piid, out);
+    if (!raw || !raw->obj) {
+        if (raw) { if (!raw->core) { tt::AppCall a; raw->unpin(); } else raw->unpin(); }
+        return DSERR_OBJECTNOTFOUND;
+    }
+    tt::CallRefs refs;
+    refs.hold(raw, [](void *p) { auto *b = (FxBox *)p; if (!b->core) { tt::AppCall a; b->unpin(); } else b->unpin(); });
+    if (!raw->core) {
+        if (!tt_probe_com_slots(raw->obj, { 0 }, false)) { *out = nullptr; return E_NOINTERFACE; }
+        tt::AppCall a;
+        return raw->obj->QueryInterface(*piid, out);
+    }
+    return raw->obj->QueryInterface(*piid, out);
 }
 
 /* ------------------------------------------------------------------ DirectSoundBufferConfig */
@@ -1656,7 +1686,8 @@ static HRESULT create_buf_cfg(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    BufferConfig *c = new BufferConfig();
+    BufferConfig *c = new (std::nothrow) BufferConfig();
+    if (!c) return E_OUTOFMEMORY;
     HRESULT hr = c->QueryInterface(iid, out);
     c->Release();
     return hr;

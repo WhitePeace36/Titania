@@ -73,7 +73,10 @@ static WINAPI HRESULT tt_GameInputCreate(void **out)
     DWORD err = 0;
     auto f = (HRESULT (WINAPI *)(void **))target("GameInputCreate", &err);
     if (!f) {
-        if (out) *out = nullptr;
+        if (out) {
+            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+        }
         return hr_win32(err);
     }
     return f(out);
@@ -85,7 +88,10 @@ static WINAPI HRESULT tt_GameInputInitialize(const GUID *iid, void **out)
     DWORD err = 0;
     auto f = (HRESULT (WINAPI *)(const GUID *, void **))target("GameInputInitialize", &err);
     if (!f) {
-        if (out) *out = nullptr;
+        if (out) {
+            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+        }
         return hr_win32(err);
     }
     return f(iid, out);

@@ -31,6 +31,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "proclist.h"
+#include "util/fd_io.h"
 #include "util/poll_eintr.h"
 #include "util/runtime_exe.h"
 #include "util/task_children.h"
@@ -101,20 +102,22 @@ DWORD steam_pid(void)
     int fd = open((std::string(h) + "/.steam/steam.pid").c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat st;
-    ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) ? read(fd, buf, sizeof buf - 1) : -1;
+    size_t got = 0;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && tt_read_all_fd(fd, buf, sizeof buf - 1, &got) && got > 0;
     close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
+    if (!ok) return 0;
+    buf[got] = 0;
     char *end; long pid = strtol(buf, &end, 10);
     while (*end == '\n' || *end == ' ') end++;
     if (*end || pid <= 1 || pid > 0x3FFFFFFF) return 0;
     snprintf(buf, sizeof buf, "/proc/%ld/comm", pid);
     fd = open(buf, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
-    n = read(fd, buf, sizeof buf - 1);
+    got = 0;
+    ok = tt_read_all_fd(fd, buf, sizeof buf - 1, &got) && got > 0;
     close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
+    if (!ok) return 0;
+    buf[got] = 0;
     return !strcmp(buf, "steam\n") ? (DWORD)pid : 0;
 }
 
@@ -267,10 +270,9 @@ DWORD reg_active_pid(void)
 
 void cache_presented_steam(DWORD pid, uint64_t st)
 {
-    pthread_mutex_lock(&presented_lock);
+    tt::ScopedLock lk(presented_lock);
     __atomic_store_n(&presented_start, st, __ATOMIC_RELAXED);
     __atomic_store_n(&presented_steam, st ? pid : 0, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&presented_lock);
 }
 
 void steam_bridge_setup_impl(const char *unix_exe, bool force)
@@ -663,7 +665,7 @@ int tt_steam_launcher_main(int argc, char **argv)
             if (getsid(end.si_pid) == end.si_pid) {}
             else if (end.si_code == CLD_EXITED) tt_log("steam: a program it left behind (pid %d) ended: the lowest byte of its exit code is %#x\n", (int)end.si_pid, (unsigned)end.si_status & 0xFF);
             else tt_log("steam: a program it left behind (pid %d) ended: killed by signal %d (%s)\n", (int)end.si_pid, end.si_status, strsignal(end.si_status));
-            waitpid(end.si_pid, NULL, 0);
+            while (waitpid(end.si_pid, NULL, 0) < 0 && errno == EINTR) {}
             reaped++;
             continue;
         }

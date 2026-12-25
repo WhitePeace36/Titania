@@ -33,6 +33,7 @@
 #include <vector>
 
 extern void tt_set_driver_exe_name(void);   /* opengl.cpp */
+extern "C" void tt_nostop_refresh(void);
 
 namespace {
 
@@ -684,6 +685,7 @@ static void cl_load_host_impl(void)
         TT_TRACE("opencl: host libOpenCL.so.1 not available (%s)\n", dlerror());
         return;
     }
+    tt_nostop_refresh();
 
 #define LOAD_CL(name) host_##name.store((pfn_##name)dlsym(cl_lib, #name))
     LOAD_CL(clGetPlatformIDs);
@@ -1051,6 +1053,9 @@ static WINAPI cl_int tt_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *pl
         return r;
     }
     if (r == CL_SUCCESS) {
+        static std::atomic<bool> icds_refreshed{false};
+        if (!icds_refreshed.exchange(true, std::memory_order_acq_rel))
+            tt_nostop_refresh();
         if (num_platforms) memcpy(num_platforms, &n, sizeof(n));
         cl_uint copy_n = n < num_entries ? n : num_entries;
         if (platforms && copy_n > 0)
@@ -2377,6 +2382,62 @@ static WINAPI cl_int tt_clEnqueueReadBuffer(cl_command_queue command_queue, cl_m
     return r;
 }
 
+static bool probe_rect_host_ptr(const void *ptr, const size_t host_offset[3], const size_t region[3],
+                                size_t host_row_pitch, size_t host_slice_pitch, bool for_write)
+{
+    if (!ptr || region[0] == 0 || region[1] == 0 || region[2] == 0) return false;
+    size_t hrp = host_row_pitch ? host_row_pitch : region[0];
+    if (hrp < region[0]) return false;
+    size_t min_slice = 0;
+    if (__builtin_mul_overflow(region[1], hrp, &min_slice)) return false;
+    size_t hsp = host_slice_pitch ? host_slice_pitch : min_slice;
+    if (hsp < min_slice) return false;
+
+    size_t off_z = 0, off_y = 0, off_zy = 0, start_off = 0;
+    if (__builtin_mul_overflow(host_offset[2], hsp, &off_z) ||
+        __builtin_mul_overflow(host_offset[1], hrp, &off_y) ||
+        __builtin_add_overflow(off_z, off_y, &off_zy) ||
+        __builtin_add_overflow(off_zy, host_offset[0], &start_off))
+        return false;
+
+    size_t span_z = 0, span_y = 0, span_zy = 0, span = 0;
+    if (__builtin_mul_overflow(region[2] - 1, hsp, &span_z) ||
+        __builtin_mul_overflow(region[1] - 1, hrp, &span_y) ||
+        __builtin_add_overflow(span_z, span_y, &span_zy) ||
+        __builtin_add_overflow(span_zy, region[0], &span))
+        return false;
+
+    uintptr_t base = (uintptr_t)ptr;
+    if (__builtin_add_overflow(base, start_off, &base)) return false;
+    return for_write ? tt_mem_writable((void *)base, span) : tt_mem_readable((const void *)base, span);
+}
+
+static bool probe_image_host_ptr(cl_mem image, const void *ptr, const size_t region[3],
+                                 size_t row_pitch, size_t slice_pitch, bool for_write)
+{
+    constexpr cl_uint CL_IMAGE_ELEMENT_SIZE_ = 0x1111;
+    size_t elem_sz = 0;
+    if (!host_clGetImageInfo ||
+        host_clGetImageInfo(image, CL_IMAGE_ELEMENT_SIZE_, sizeof(elem_sz), &elem_sz, nullptr) != CL_SUCCESS ||
+        elem_sz == 0)
+        return true; /* 1-byte probe already succeeded; let host validate image format */
+    size_t row_bytes = 0;
+    if (__builtin_mul_overflow(region[0], elem_sz, &row_bytes)) return false;
+    size_t rp = row_pitch ? row_pitch : row_bytes;
+    if (rp < row_bytes) return false;
+    size_t min_slice = 0;
+    if (__builtin_mul_overflow(region[1], rp, &min_slice)) return false;
+    size_t sp = slice_pitch ? slice_pitch : min_slice;
+    if (sp < min_slice) return false;
+    size_t span_z = 0, span_y = 0, span_zy = 0, span = 0;
+    if (__builtin_mul_overflow(region[2] - 1, sp, &span_z) ||
+        __builtin_mul_overflow(region[1] - 1, rp, &span_y) ||
+        __builtin_add_overflow(span_z, span_y, &span_zy) ||
+        __builtin_add_overflow(span_zy, row_bytes, &span))
+        return false;
+    return for_write ? tt_mem_writable(const_cast<void *>(ptr), span) : tt_mem_readable(ptr, span);
+}
+
 static WINAPI cl_int tt_clEnqueueReadBufferRect(cl_command_queue command_queue, cl_mem buffer, cl_bool blocking_read,
                                                 const size_t *buffer_offset, const size_t *host_offset,
                                                 const size_t *region, size_t buffer_row_pitch,
@@ -2390,11 +2451,17 @@ static WINAPI cl_int tt_clEnqueueReadBufferRect(cl_command_queue command_queue, 
         !tt_probe_read_array(host_offset, 3, sizeof(size_t)) ||
         !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
+    size_t boff[3], hoff[3], reg[3];
+    memcpy(boff, buffer_offset, sizeof(boff));
+    memcpy(hoff, host_offset, sizeof(hoff));
+    memcpy(reg, region, sizeof(reg));
+    if (!probe_rect_host_ptr(ptr, hoff, reg, host_row_pitch, host_slice_pitch, true))
+        return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueReadBufferRect || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
     if (!valid_cl_obj(buffer)) return CL_INVALID_MEM_OBJECT;
     cl_event ev = nullptr;
-    cl_int r = host_clEnqueueReadBufferRect(command_queue, buffer, blocking_read, buffer_offset, host_offset, region,
+    cl_int r = host_clEnqueueReadBufferRect(command_queue, buffer, blocking_read, boff, hoff, reg,
                                             buffer_row_pitch, buffer_slice_pitch, host_row_pitch, host_slice_pitch,
                                             ptr, num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
     if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
@@ -2432,11 +2499,17 @@ static WINAPI cl_int tt_clEnqueueWriteBufferRect(cl_command_queue command_queue,
         !tt_probe_read_array(host_offset, 3, sizeof(size_t)) ||
         !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
+    size_t boff[3], hoff[3], reg[3];
+    memcpy(boff, buffer_offset, sizeof(boff));
+    memcpy(hoff, host_offset, sizeof(hoff));
+    memcpy(reg, region, sizeof(reg));
+    if (!probe_rect_host_ptr(ptr, hoff, reg, host_row_pitch, host_slice_pitch, false))
+        return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueWriteBufferRect || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
     if (!valid_cl_obj(buffer)) return CL_INVALID_MEM_OBJECT;
     cl_event ev = nullptr;
-    cl_int r = host_clEnqueueWriteBufferRect(command_queue, buffer, blocking_write, buffer_offset, host_offset, region,
+    cl_int r = host_clEnqueueWriteBufferRect(command_queue, buffer, blocking_write, boff, hoff, reg,
                                              buffer_row_pitch, buffer_slice_pitch, host_row_pitch, host_slice_pitch,
                                              ptr, num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
     if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
@@ -2508,13 +2581,19 @@ static WINAPI cl_int tt_clEnqueueReadImage(cl_command_queue command_queue, cl_me
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!origin || !region || !ptr ||
         !tt_probe_read_array(origin, 3, sizeof(size_t)) ||
-        !tt_probe_read_array(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(region, 3, sizeof(size_t)) ||
+        !tt_mem_writable(ptr, 1))
         return CL_INVALID_VALUE;
+    size_t org[3], reg[3];
+    memcpy(org, origin, sizeof(org));
+    memcpy(reg, region, sizeof(reg));
+    if (reg[0] == 0 || reg[1] == 0 || reg[2] == 0) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueReadImage || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
     if (!valid_cl_obj(image)) return CL_INVALID_MEM_OBJECT;
+    if (!probe_image_host_ptr(image, ptr, reg, row_pitch, slice_pitch, true)) return CL_INVALID_VALUE;
     cl_event ev = nullptr;
-    cl_int r = host_clEnqueueReadImage(command_queue, image, blocking_read, origin, region, row_pitch, slice_pitch,
+    cl_int r = host_clEnqueueReadImage(command_queue, image, blocking_read, org, reg, row_pitch, slice_pitch,
                                        ptr, num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
     if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
     return r;
@@ -2529,13 +2608,19 @@ static WINAPI cl_int tt_clEnqueueWriteImage(cl_command_queue command_queue, cl_m
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
     if (!origin || !region || !ptr ||
         !tt_probe_read_array(origin, 3, sizeof(size_t)) ||
-        !tt_probe_read_array(region, 3, sizeof(size_t)))
+        !tt_probe_read_array(region, 3, sizeof(size_t)) ||
+        !tt_mem_readable(ptr, 1))
         return CL_INVALID_VALUE;
+    size_t org[3], reg[3];
+    memcpy(org, origin, sizeof(org));
+    memcpy(reg, region, sizeof(reg));
+    if (reg[0] == 0 || reg[1] == 0 || reg[2] == 0) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueWriteImage || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
     if (!valid_cl_obj(image)) return CL_INVALID_MEM_OBJECT;
+    if (!probe_image_host_ptr(image, ptr, reg, input_row_pitch, input_slice_pitch, false)) return CL_INVALID_VALUE;
     cl_event ev = nullptr;
-    cl_int r = host_clEnqueueWriteImage(command_queue, image, blocking_write, origin, region, input_row_pitch,
+    cl_int r = host_clEnqueueWriteImage(command_queue, image, blocking_write, org, reg, input_row_pitch,
                                         input_slice_pitch, ptr, num_events_in_wait_list, event_wait_list,
                                         event ? &ev : nullptr);
     if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
@@ -2763,7 +2848,7 @@ static WINAPI cl_int tt_clEnqueueNativeKernel(cl_command_queue command_queue, wi
                                               cl_event *event)
 {
     if (!probe_wait_list(num_events_in_wait_list, event_wait_list, event)) return CL_INVALID_EVENT_WAIT_LIST;
-    if (!user_func) return CL_INVALID_VALUE;
+    if (!user_func || !tt_mem_readable((const void *)user_func, 1)) return CL_INVALID_VALUE;
     if ((!args && (cb_args > 0 || num_mem_objects > 0)) || (args && cb_args == 0)) return CL_INVALID_VALUE;
     if (num_mem_objects > 0 && (!mem_list || !args_mem_loc)) return CL_INVALID_VALUE;
     if (num_mem_objects == 0 && (mem_list || args_mem_loc)) return CL_INVALID_VALUE;
@@ -2772,6 +2857,8 @@ static WINAPI cl_int tt_clEnqueueNativeKernel(cl_command_queue command_queue, wi
         (!tt_probe_read_array(mem_list, num_mem_objects, sizeof(cl_mem)) ||
          !tt_probe_read_array(args_mem_loc, num_mem_objects, sizeof(const void *))))
         return CL_INVALID_VALUE;
+    if (num_mem_objects > 0 && !probe_obj_array(mem_list, num_mem_objects))
+        return CL_INVALID_MEM_OBJECT;
 
     cl_ensure_host();
     if (!host_clEnqueueNativeKernel || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -3120,6 +3207,79 @@ static WINAPI cl_int tt_clEnqueueReleaseGLObjects(cl_command_queue command_queue
     return r;
 }
 
+/* Per-platform fallback table for vendor-private pointers returned only via
+ * clGetExtensionFunctionAddressForPlatform (never overwrites ICD-dispatched slots). */
+enum ExtPlatId : uint8_t {
+    EXT_NONE = 0,
+    EXT_CREATE_SUB_DEVICES = 1,
+    EXT_RETAIN_DEVICE = 2,
+    EXT_RELEASE_DEVICE = 3,
+    EXT_CREATE_EVENT_GLSYNC = 4,
+    EXT_GET_KERNEL_SUBGROUP = 5,
+};
+struct PlatExtKey {
+    cl_platform_id plat;
+    uint8_t id;
+    bool operator==(const PlatExtKey &o) const { return plat == o.plat && id == o.id; }
+};
+struct PlatExtHash {
+    size_t operator()(const PlatExtKey &k) const
+    {
+        return std::hash<void *>{}(k.plat) ^ ((size_t)k.id * 0x9e3779b9u);
+    }
+};
+std::unordered_map<PlatExtKey, void *, PlatExtHash> cl_plat_exts;
+
+static void record_plat_ext(cl_platform_id plat, uint8_t id, void *fn)
+{
+    tt::ScopedLock lk(cl_cb_lock);
+    cl_plat_exts[PlatExtKey{ plat, id }] = fn;
+}
+
+static void *lookup_plat_ext(cl_platform_id plat, uint8_t id)
+{
+    if (!plat) return nullptr;
+    tt::ScopedLock lk(cl_cb_lock);
+    auto it = cl_plat_exts.find(PlatExtKey{ plat, id });
+    return it != cl_plat_exts.end() ? it->second : nullptr;
+}
+
+static cl_platform_id platform_of_device(cl_device_id dev)
+{
+    constexpr cl_device_info CL_DEVICE_PLATFORM_ = 0x1031;
+    cl_platform_id plat = nullptr;
+    if (dev && host_clGetDeviceInfo &&
+        host_clGetDeviceInfo(dev, CL_DEVICE_PLATFORM_, sizeof(plat), &plat, nullptr) == CL_SUCCESS)
+        return plat;
+    return nullptr;
+}
+
+static cl_platform_id platform_of_context(cl_context ctx)
+{
+    constexpr cl_context_info CL_CONTEXT_DEVICES_ = 0x1081;
+    size_t sz = 0;
+    if (!ctx || !host_clGetContextInfo ||
+        host_clGetContextInfo(ctx, CL_CONTEXT_DEVICES_, 0, nullptr, &sz) != CL_SUCCESS ||
+        sz < sizeof(cl_device_id))
+        return nullptr;
+    cl_device_id dev = nullptr;
+    std::vector<cl_device_id> devs(sz / sizeof(cl_device_id), nullptr);
+    if (host_clGetContextInfo(ctx, CL_CONTEXT_DEVICES_, devs.size() * sizeof(cl_device_id), devs.data(), nullptr) == CL_SUCCESS)
+        dev = devs[0];
+    return platform_of_device(dev);
+}
+
+static cl_platform_id platform_of_kernel(cl_kernel kernel, cl_device_id dev)
+{
+    if (dev) return platform_of_device(dev);
+    constexpr cl_kernel_info CL_KERNEL_CONTEXT_ = 0x1193;
+    cl_context ctx = nullptr;
+    if (kernel && host_clGetKernelInfo &&
+        host_clGetKernelInfo(kernel, CL_KERNEL_CONTEXT_, sizeof(ctx), &ctx, nullptr) == CL_SUCCESS)
+        return platform_of_context(ctx);
+    return nullptr;
+}
+
 /* Additional WINAPI extension thunks (returned via clGetExtensionFunctionAddress*) */
 
 static WINAPI cl_int tt_ext_clIcdGetPlatformIDsKHR(cl_uint num_entries, cl_platform_id *platforms, cl_uint *num_platforms)
@@ -3136,6 +3296,7 @@ static WINAPI cl_int tt_ext_clCreateSubDevicesEXT(cl_device_id in_device, const 
     cl_ensure_host();
     if (!valid_cl_obj(in_device)) return CL_INVALID_DEVICE;
     auto fn = host_clCreateSubDevicesEXT.load();
+    if (!fn) fn = (pfn_clCreateSubDevicesEXT)lookup_plat_ext(platform_of_device(in_device), EXT_CREATE_SUB_DEVICES);
     if (!fn) return CL_INVALID_OPERATION;
     cl_uint n = 0;
     cl_int r = fn(in_device, props, num_entries, out_devices, num_devices ? &n : nullptr);
@@ -3148,6 +3309,7 @@ static WINAPI cl_int tt_ext_clRetainDeviceEXT(cl_device_id device)
     cl_ensure_host();
     if (!valid_cl_obj(device)) return CL_INVALID_DEVICE;
     auto fn = host_clRetainDeviceEXT.load();
+    if (!fn) fn = (pfn_clRetainDeviceEXT)lookup_plat_ext(platform_of_device(device), EXT_RETAIN_DEVICE);
     if (!fn) return CL_INVALID_OPERATION;
     return fn(device);
 }
@@ -3157,6 +3319,7 @@ static WINAPI cl_int tt_ext_clReleaseDeviceEXT(cl_device_id device)
     cl_ensure_host();
     if (!valid_cl_obj(device)) return CL_INVALID_DEVICE;
     auto fn = host_clReleaseDeviceEXT.load();
+    if (!fn) fn = (pfn_clReleaseDeviceEXT)lookup_plat_ext(platform_of_device(device), EXT_RELEASE_DEVICE);
     if (!fn) return CL_INVALID_OPERATION;
     return fn(device);
 }
@@ -3177,6 +3340,7 @@ static WINAPI cl_event tt_ext_clCreateEventFromGLsyncKHR(cl_context context, cl_
     cl_ensure_host();
     if (!valid_cl_obj(context)) { set_err_safe(errcode_ret, CL_INVALID_CONTEXT); return nullptr; }
     auto fn = host_clCreateEventFromGLsyncKHR.load();
+    if (!fn) fn = (pfn_clCreateEventFromGLsyncKHR)lookup_plat_ext(platform_of_context(context), EXT_CREATE_EVENT_GLSYNC);
     if (!fn) { set_err_safe(errcode_ret, CL_INVALID_OPERATION); return nullptr; }
     cl_int err = CL_SUCCESS;
     cl_event ev = fn(context, sync, &err);
@@ -3195,6 +3359,7 @@ static WINAPI cl_int tt_ext_clGetKernelSubGroupInfoKHR(cl_kernel kernel, cl_devi
     if (!valid_cl_obj(kernel)) return CL_INVALID_KERNEL;
     if (device && !valid_cl_obj(device)) return CL_INVALID_DEVICE;
     auto fn = host_clGetKernelSubGroupInfoKHR.load();
+    if (!fn) fn = (pfn_clGetKernelSubGroupInfoKHR)lookup_plat_ext(platform_of_kernel(kernel, device), EXT_GET_KERNEL_SUBGROUP);
     if (!fn) return CL_INVALID_OPERATION;
     size_t sz_ret = 0;
     cl_int r = fn(kernel, device, param_name, input_value_size, input_value,
@@ -3207,29 +3372,28 @@ static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id p
 
 namespace {
 
-/* Invariant: every entry in this allowlist is an ICD-loader-dispatched entry point
- * (not a vendor-private non-dispatched pointer), so a single process-wide AtomicFn
- * slot safely serves all platforms without cross-ICD misdispatch. */
 struct ExtThunkEntry {
     const char *name;
     void       *win_fn;
     void       *host_slot;
     void     *(*load_fn)(void *);
     void      (*bind_fn)(void *, void *);
+    uint8_t     plat_ext_id;
 };
 
-#define EXT_ENTRY(name, win_fn) { #name, (void *)(win_fn), (void *)&host_##name, AtomicFn<pfn_##name>::load_raw, AtomicFn<pfn_##name>::bind_raw }
+#define EXT_ENTRY_ID(name, win_fn, pid) { #name, (void *)(win_fn), (void *)&host_##name, AtomicFn<pfn_##name>::load_raw, AtomicFn<pfn_##name>::bind_raw, (pid) }
+#define EXT_ENTRY(name, win_fn) EXT_ENTRY_ID(name, win_fn, EXT_NONE)
 
 static const ExtThunkEntry *lookup_known_ext_entry(const char *name)
 {
     static const ExtThunkEntry table[] = {
-        { "clIcdGetPlatformIDsKHR", (void *)tt_ext_clIcdGetPlatformIDsKHR, nullptr, nullptr, nullptr },
-        EXT_ENTRY(clCreateSubDevicesEXT,                    tt_ext_clCreateSubDevicesEXT),
-        EXT_ENTRY(clRetainDeviceEXT,                        tt_ext_clRetainDeviceEXT),
-        EXT_ENTRY(clReleaseDeviceEXT,                       tt_ext_clReleaseDeviceEXT),
+        { "clIcdGetPlatformIDsKHR", (void *)tt_ext_clIcdGetPlatformIDsKHR, nullptr, nullptr, nullptr, EXT_NONE },
+        EXT_ENTRY_ID(clCreateSubDevicesEXT,                 tt_ext_clCreateSubDevicesEXT,      EXT_CREATE_SUB_DEVICES),
+        EXT_ENTRY_ID(clRetainDeviceEXT,                     tt_ext_clRetainDeviceEXT,          EXT_RETAIN_DEVICE),
+        EXT_ENTRY_ID(clReleaseDeviceEXT,                    tt_ext_clReleaseDeviceEXT,         EXT_RELEASE_DEVICE),
         EXT_ENTRY(clGetGLContextInfoKHR,                    tt_ext_clGetGLContextInfoKHR),
-        EXT_ENTRY(clCreateEventFromGLsyncKHR,               tt_ext_clCreateEventFromGLsyncKHR),
-        EXT_ENTRY(clGetKernelSubGroupInfoKHR,               tt_ext_clGetKernelSubGroupInfoKHR),
+        EXT_ENTRY_ID(clCreateEventFromGLsyncKHR,            tt_ext_clCreateEventFromGLsyncKHR, EXT_CREATE_EVENT_GLSYNC),
+        EXT_ENTRY_ID(clGetKernelSubGroupInfoKHR,            tt_ext_clGetKernelSubGroupInfoKHR, EXT_GET_KERNEL_SUBGROUP),
         EXT_ENTRY(clCreateFromGLBuffer,                     tt_clCreateFromGLBuffer),
         EXT_ENTRY(clCreateFromGLRenderbuffer,               tt_clCreateFromGLRenderbuffer),
         EXT_ENTRY(clCreateFromGLTexture,                    tt_clCreateFromGLTexture),
@@ -3287,6 +3451,7 @@ static const ExtThunkEntry *lookup_known_ext_entry(const char *name)
 }
 
 #undef EXT_ENTRY
+#undef EXT_ENTRY_ID
 
 } /* anonymous namespace */
 
@@ -3333,10 +3498,24 @@ static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id p
     cl_ensure_host();
     if (!host_clGetExtensionFunctionAddressForPlatform)
         return nullptr;
-    void *host_fn = host_clGetExtensionFunctionAddressForPlatform(platform, name.c_str());
-    if (!host_fn) return nullptr;
-    entry->bind_fn(entry->host_slot, host_fn);
-    return entry->win_fn;
+    void *plat_fn = host_clGetExtensionFunctionAddressForPlatform(platform, name.c_str());
+    if (!plat_fn) return nullptr;
+
+    /* Never overwrite the shared ICD-dispatched host slot with a vendor-private pointer. */
+    if (entry->load_fn(entry->host_slot))
+        return entry->win_fn;
+    void *icd_fn = cl_lib ? dlsym(cl_lib, name.c_str()) : nullptr;
+    if (!icd_fn && host_clGetExtensionFunctionAddress)
+        icd_fn = host_clGetExtensionFunctionAddress(name.c_str());
+    if (icd_fn) {
+        entry->bind_fn(entry->host_slot, icd_fn);
+        return entry->win_fn;
+    }
+    if (entry->plat_ext_id != EXT_NONE) {
+        record_plat_ext(platform, entry->plat_ext_id, plat_fn);
+        return entry->win_fn;
+    }
+    return nullptr;
 }
 
 /* ==================================================================
