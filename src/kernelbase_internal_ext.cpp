@@ -51,6 +51,7 @@
  * symbols automatically resolve on both kernelbase.dll and kernel32.dll.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "nt_internal.h"
@@ -2327,25 +2328,39 @@ static WINAPI HRESULT tt_WerpNotifyUseStringResource(LPCWSTR lp_string)
 }
 
 typedef void (CDECL *kb5_onexit_fn)(void);
+extern "C" void tt_crt_lock(int n);
+extern "C" void tt_crt_unlock(int n);
 
 static CDECL kb5_onexit_fn tt___dllonexit3(kb5_onexit_fn fn, kb5_onexit_fn **begin,
                                            kb5_onexit_fn **end)
 {
     SaveLastError save_le;
     if (!fn || !begin || !end) return nullptr;
-    if (!tt_probe_write(begin, sizeof(*begin)) || !tt_probe_write(end, sizeof(*end))) return nullptr;
-    kb5_onexit_fn *b = *begin;
-    kb5_onexit_fn *e = *end;
-    if ((b == nullptr) != (e == nullptr)) return nullptr;
-    if (b && (e < b || (((uintptr_t)e - (uintptr_t)b) % sizeof(*b)) != 0u)) return nullptr;
-    size_t n = b ? (size_t)(e - b) : 0u;
-    if (n >= MAX_DLLONEXIT_SLOTS_) return nullptr;
-    kb5_onexit_fn *t = (kb5_onexit_fn *)tt_heap_realloc(b, (n + 1u) * sizeof(*t), false);
-    if (!t) return nullptr;
-    t[n] = fn;
-    *begin = t;
-    *end = t + n + 1u;
-    return fn;
+    tt_crt_lock(8);   /* _EXIT_LOCK1 */
+    kb5_onexit_fn ret = nullptr;
+    void *b_raw = nullptr, *e_raw = nullptr;
+    if (tt_peek_ptr(begin, &b_raw) && tt_peek_ptr(end, &e_raw) &&
+        tt_mem_writable(begin, sizeof(*begin)) && tt_mem_writable(end, sizeof(*end))) {
+        kb5_onexit_fn *b = (kb5_onexit_fn *)b_raw;
+        kb5_onexit_fn *e = (kb5_onexit_fn *)e_raw;
+        if ((b == nullptr) == (e == nullptr) &&
+            (!b || (e >= b && (((uintptr_t)e - (uintptr_t)b) % sizeof(*b)) == 0u))) {
+            size_t n = b ? (size_t)(e - b) : 0u;
+            if (n < MAX_DLLONEXIT_SLOTS_ && n < SIZE_MAX / sizeof(*b)) {
+                kb5_onexit_fn *t = (kb5_onexit_fn *)tt_heap_realloc(b, (n + 1u) * sizeof(*t), false);
+                if (t) {
+                    t[n] = fn;
+                    if (tt_poke(begin, t)) {
+                        if (tt_poke(end, t + n + 1u)) ret = fn;
+                    } else if (!b) {
+                        tt_heap_free(t);
+                    }
+                }
+            }
+        }
+    }
+    tt_crt_unlock(8);
+    return ret;
 }
 
 static CDECL WCHAR *tt_hgets(WCHAR *buf, int max_count, HANDLE h_file)

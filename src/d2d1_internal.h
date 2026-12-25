@@ -728,7 +728,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
         std::vector<tt::IUnknown *> v;
         v.swap(dropped_faces);
         pthread_mutex_unlock(&lock);
-        for (tt::IUnknown *p : v) p->Release();
+        for (tt::IUnknown *p : v) tt::com_release_safe(p);
     }
     explicit Factory(bool multi) : mt(multi)
     {
@@ -1043,10 +1043,16 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     void atlas_reset()
     {
         glyph_slots.clear();
-        if (factory->mt && factory->flock_depth) factory->dropped_faces.insert(factory->dropped_faces.end(), faces.begin(), faces.end());
-        else for (tt::IUnknown *f : faces) f->Release();
-        faces.clear();
-        shelf_x = shelf_y = shelf_h = 0;
+        if (factory->mt && factory->flock_depth) {
+            factory->dropped_faces.insert(factory->dropped_faces.end(), faces.begin(), faces.end());
+            faces.clear();
+            shelf_x = shelf_y = shelf_h = 0;
+        } else {
+            std::vector<tt::IUnknown *> v;
+            v.swap(faces);
+            shelf_x = shelf_y = shelf_h = 0;
+            for (tt::IUnknown *f : v) tt::com_release_safe(f);
+        }
     }
     int tiles = 0;   /* image brush tiles being drawn: for a draw that may already have picked its mask */
     void masks_trim(size_t budget)

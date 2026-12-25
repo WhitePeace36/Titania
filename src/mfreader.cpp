@@ -379,11 +379,11 @@ public:
         tt::com_release_safe(dxgi_);
         pthread_mutex_destroy(&tex_lock_);
     }
-    HRESULT open(const std::string &url, IMFByteStream_ *bs, IMFAttributes_ *attrs)
+    HRESULT open(const char *url, IMFByteStream_ *bs, IMFAttributes_ *attrs)
     {
         if (attrs) {
+            { tt::AppCall app; attrs->AddRef(); }
             attrs_ = attrs;
-            { tt::AppCall app; attrs_->AddRef(); }
             { tt::AppCall app; attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_); }
             if (callback_ && !tt_probe_com_iface(callback_, 6, true)) {
                 tt::com_release_safe(callback_);
@@ -403,8 +403,9 @@ public:
         /* an IDirect3DDeviceManager9 (D3D9 surfaces) is not taken: those readers get memory samples */
         if (attrs) { tt::AppCall app; attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IMFDXGIDeviceManager, (void **)&dxgi_); }
         if (attrs) { tt::AppCall app; attrs->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind_extra_); }   /* the textures' bind flags (default: shader resource, + render target for RGB) */
-        if (bs) { bytes_ = bs; tt::AppCall app; bs->AddRef(); }
-        HRESULT hr = tt_av_open(url.c_str(), bs, &fmt_, &io_);
+        if (bs) { { tt::AppCall app; bs->AddRef(); } bytes_ = bs; }
+        HRESULT hr;
+        { tt::AppCall app; hr = tt_av_open(url, bs, &fmt_, &io_); }
         if (hr < 0) return hr;
         for (unsigned i = 0; i < fmt_->nb_streams; i++) {
             AVStream *st = fmt_->streams[i];
@@ -941,23 +942,25 @@ public:
     {
         if (native_) native_->Release();
         if (current_) current_->Release();
-        if (bs_) bs_->Release();
+        tt::com_release_safe(bs_);
     }
-    bool open(const std::string &url, IMFByteStream_ *bs)
+    bool open(const char *url, IMFByteStream_ *bs)
     {
         std::vector<BYTE> raw;
         if (bs) {
-            bs->SetCurrentPosition(0);
+            { tt::AppCall app; bs->SetCurrentPosition(0); }
             BYTE tmp[8192];
             for (;;) {
                 ULONG got = 0;
-                if (bs->Read(tmp, sizeof tmp, &got) < 0 || !got) break;
+                HRESULT rhr;
+                { tt::AppCall app; rhr = bs->Read(tmp, sizeof tmp, &got); }
+                if (rhr < 0 || !got) break;
                 if (got > sizeof tmp) return false;
                 raw.insert(raw.end(), tmp, tmp + got);
                 if (raw.size() > (64u << 20)) return false;
             }
-        } else if (!url.empty()) {
-            FILE *f = fopen(url.c_str(), "rbe");
+        } else if (url && *url) {
+            FILE *f = fopen(url, "rbe");
             if (!f) return false;
             BYTE tmp[8192];
             size_t got;
@@ -1198,23 +1201,28 @@ public:
     }
 };
 
-static HRESULT create_wav_reader(const std::string &url, IMFByteStream_ *bs, IMFSourceReader_ **out)
+static HRESULT create_wav_reader(const char *url, IMFByteStream_ *bs, IMFSourceReader_ **out)
 {
     WavSourceReader *wr = new (std::nothrow) WavSourceReader;
     if (!wr) return E_OUTOFMEMORY;
-    if (wr->open(url, bs)) { *out = wr; return S_OK; }
-    wr->Release();
+    tt::CallRefs refs;
+    refs.hold(wr);
+    if (wr->open(url, bs)) { refs.give(wr); *out = wr; return S_OK; }
     return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
 }
 }   /* namespace */
 
-static HRESULT create_reader(const std::string &url, IMFByteStream_ *bs, IMFAttributes_ *attrs, IMFSourceReader_ **out)
+static HRESULT create_reader(const char *url, IMFByteStream_ *bs, IMFAttributes_ *attrs, IMFSourceReader_ **out)
 {
 #ifdef TT_HAVE_FFMPEG
     if (tt_av_load()) {
-        SourceReader *r = new SourceReader;
+        SourceReader *r = new (std::nothrow) SourceReader;
+        if (!r) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        refs.hold(r);
         HRESULT hr = r->open(url, bs, attrs);
-        if (hr < 0) { r->Release(); return hr; }
+        if (hr < 0) return hr;
+        refs.give(r);
         *out = r;
         return S_OK;
     }
@@ -1255,18 +1263,16 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttrib
     if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
     char *u = tt_mf_unix_url(url);
     if (!u || !*u) { free(u); return E_INVALIDARG; }
+    tt::CallRefs refs;
+    refs.hold(u, free);
     if (!strstr(u, "://")) {
         IMFByteStream_ *bs = nullptr;
         HRESULT hr = tt_mf_open_media_url(url, &bs);
-        if (hr < 0) { free(u); return hr; }
-        hr = create_reader(u, bs, attrs, out);
-        bs->Release();
-        free(u);
-        return hr;
+        if (hr < 0) return hr;
+        refs.hold(bs);
+        return create_reader(u, bs, attrs, out);
     }
-    HRESULT hr = create_reader(u, nullptr, attrs, out);
-    free(u);
-    return hr;
+    return create_reader(u, nullptr, attrs, out);
 }
 static WINAPI HRESULT tt_MFCreateSourceReaderFromByteStream(IMFByteStream_ *bs, IMFAttributes_ *attrs, IMFSourceReader_ **out)
 {

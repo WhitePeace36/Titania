@@ -500,7 +500,7 @@ HANDLE tt_afd_open(bool inherit)
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { close(fd); return nullptr; }
     o->u.file.fd = fd;
-    sock_new(o, 0, 0, 0);
+    if (!sock_new(o, 0, 0, 0)) { o->u.file.fd = -1; close(fd); tt_object_release(o); return nullptr; }
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return nullptr; }
     if (inherit) tt_handle_set_flags(h, 1, 1);

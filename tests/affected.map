@@ -13593,3 +13593,9 @@ tests/test_h13_w9b3_web_1440.c       ^test_h13_w9b3_web_1440\b
 # test_h13_w9b4_lnch_1440: Hunt-13 Wave 9B-4 (H13W-10)
 src/p2_launcher_ui_classes.cpp       ^test_h13_w9b4_lnch_1440\b
 tests/test_h13_w9b4_lnch_1440.c      ^test_h13_w9b4_lnch_1440\b
+# test_h13_sib_pack1_1440: Hunt-12/13 out-of-scope sibling pack 1 (H13C-3-SIB, H13E-4-SIB, H12M-2-SIB1, H13U-3-SIB)
+src/ws2_32_afd.cpp                   ^test_h13_sib_pack1_1440\b
+src/kernelbase_internal_ext.cpp      ^test_h13_sib_pack1_1440\b
+src/mfreader.cpp                     ^test_h13_sib_pack1_1440\b
+src/d2d1_internal.h                  ^test_h13_sib_pack1_1440\b
+tests/test_h13_sib_pack1_1440.c      ^test_h13_sib_pack1_1440\b
