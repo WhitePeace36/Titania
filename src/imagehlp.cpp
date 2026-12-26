@@ -11,11 +11,13 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/guest_copy.h"
 #include "util/pe_view.h"
 #include "util/unwind_undo.h"
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
 
 #include <algorithm>
+#include <memory>
 #include <new>
 #include <cctype>
 #include <cerrno>
@@ -380,6 +382,14 @@ static inline void wr16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
 static inline void wr32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
 static inline void wr64(uint8_t *p, uint64_t v) { tt_wr64_le(p, v); }
 
+/* Fault-safe (SIGSEGV/SIGBUS) reads/writes for live file-mapped PE views. */
+static inline bool peek_rd16(const uint8_t *p, uint16_t &v) { uint8_t b[2]; if (!tt_peek_copy(b, p, 2)) return false; v = rd16(b); return true; }
+static inline bool peek_rd32(const uint8_t *p, uint32_t &v) { uint8_t b[4]; if (!tt_peek_copy(b, p, 4)) return false; v = rd32(b); return true; }
+static inline bool peek_rd64(const uint8_t *p, uint64_t &v) { uint8_t b[8]; if (!tt_peek_copy(b, p, 8)) return false; v = rd64(b); return true; }
+static inline bool poke_wr16(uint8_t *p, uint16_t v) { uint8_t b[2]; wr16(b, v); return tt_poke_copy(p, b, 2); }
+static inline bool poke_wr32(uint8_t *p, uint32_t v) { uint8_t b[4]; wr32(b, v); return tt_poke_copy(p, b, 4); }
+static inline bool poke_wr64(uint8_t *p, uint64_t v) { uint8_t b[8]; wr64(b, v); return tt_poke_copy(p, b, 8); }
+
 static inline BOOL fail(DWORD err)
 {
     tt_set_last_error(err);
@@ -663,8 +673,7 @@ static bool parse_pe_mem(const uint8_t *base, uint64_t file_size, PeInfo &pe, bo
     if (!base) return false;
     return parse_pe_from(file_size, [&](uint64_t off, void *dst, size_t n) {
         if (off > file_size || n > file_size - off) return false;
-        memcpy(dst, base + off, n);
-        return true;
+        return tt_peek_copy(dst, base + off, n);
     }, pe, load_sections);
 }
 
@@ -706,10 +715,19 @@ static bool update_pe_checksum_fd(int fd, uint64_t file_size, uint32_t cks_off)
     return pwrite_exact(fd, cks_off, raw, 4);
 }
 
-static uint32_t compute_pe_checksum_mem(const uint8_t *base, uint64_t file_size, uint32_t cks_off)
+static bool compute_pe_checksum_mem(const uint8_t *base, uint64_t file_size, uint32_t cks_off, uint32_t &out_cks)
 {
-    uint32_t sum = tt_pe_checksum_update_skip(0u, 0u, base, (size_t)file_size, cks_off, 4u);
-    return tt_pe_checksum_finalize(sum, (size_t)file_size);
+    uint8_t buf[4096];
+    uint32_t sum = 0;
+    uint64_t pos = 0;
+    while (pos < file_size) {
+        size_t chunk = (size_t)std::min<uint64_t>(file_size - pos, sizeof buf);
+        if (!tt_peek_copy(buf, base + pos, chunk)) return false;
+        sum = tt_pe_checksum_update_skip(sum, (size_t)pos, buf, chunk, cks_off, 4u);
+        pos += chunk;
+    }
+    out_cks = tt_pe_checksum_finalize(sum, (size_t)file_size);
+    return true;
 }
 
 /* ---- Certificate Table Walking ---- */
@@ -881,10 +899,11 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
     if (padded_len64 > UINT32_MAX) return fail(ERROR_INVALID_PARAMETER);
     uint32_t padded_len = (uint32_t)padded_len64;
 
-    /* Copy caller's certificate up front and pin dwLength to prevent TOCTOU */
-    std::vector<uint8_t> entry(padded_len, 0);
-    memcpy(entry.data(), Certificate, cert_len);
-    wr32(entry.data(), cert_len);
+    /* Copy caller's certificate up front and pin dwLength to prevent TOCTOU (non-throwing alloc up to 256 MiB). */
+    std::unique_ptr<uint8_t[], decltype(&free)> entry((uint8_t *)calloc(1, padded_len), &free);
+    if (!entry) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (!tt_peek_copy(entry.get(), Certificate, cert_len)) return fail(ERROR_INVALID_PARAMETER);
+    wr32(entry.get(), cert_len);
 
     PeInfo pe;
     if (!parse_pe_fd(fd, fsize, pe, false)) return fail(ERROR_INVALID_PARAMETER);
@@ -902,7 +921,8 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
     auto reserve = [&](uint64_t end) {
         int e = tt_file_grow(fd, fsize, end);
         if (!e) return true;
-        if (ftruncate(fd, (off_t)fsize) != 0) {}
+        int tr;
+        do { tr = ftruncate(fd, (off_t)fsize); } while (tr < 0 && errno == EINTR);
         tt_set_last_error(tt_errno_to_win(e));   /* (inferred) */
         return false;
     };
@@ -917,7 +937,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
         if (!reserve(write_off + padded_len)) return FALSE;
         if (pad_pre && !pwrite_exact(fd, fsize, zeros, (size_t)pad_pre))
             return fail(ERROR_ACCESS_DENIED);
-        if (!pwrite_exact(fd, write_off, entry.data(), entry.size()))
+        if (!pwrite_exact(fd, write_off, entry.get(), padded_len))
             return fail(ERROR_ACCESS_DENIED);
         new_sec_off = (uint32_t)write_off;
         new_sec_size = padded_len;
@@ -936,7 +956,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
         if (!reserve(write_off + padded_len)) return FALSE;
         if (pad_mid && !pwrite_exact(fd, fsize, zeros, (size_t)pad_mid))
             return fail(ERROR_ACCESS_DENIED);
-        if (!pwrite_exact(fd, write_off, entry.data(), entry.size()))
+        if (!pwrite_exact(fd, write_off, entry.get(), padded_len))
             return fail(ERROR_ACCESS_DENIED);
         new_sec_off = pe.sec_table_off;
         new_sec_size = (uint32_t)total_sec;
@@ -960,7 +980,7 @@ static WINAPI BOOL tt_ImageAddCertificate(HANDLE FileHandle, WIN_CERTIFICATE_ *C
             return fail(ERROR_ACCESS_DENIED);
         if (pad_mid && !pwrite_exact(fd, reloc_off + pe.sec_table_size, zeros, (size_t)pad_mid))
             return fail(ERROR_ACCESS_DENIED);
-        if (!pwrite_exact(fd, append_off, entry.data(), entry.size()))
+        if (!pwrite_exact(fd, append_off, entry.get(), padded_len))
             return fail(ERROR_ACCESS_DENIED);
         new_sec_off = (uint32_t)reloc_off;
         new_sec_size = (uint32_t)total_sec;
@@ -1437,7 +1457,8 @@ static WINAPI BOOL tt_MapAndLoad(const char *ImageName, const char *DllPath,
     PeInfo pe;
     if (!parse_pe_mem(base, fsize, pe, false)) {
         /* Check if it's a pure DOS MZ image */
-        if (rd16(base) == IMAGE_DOS_SIG_) {
+        uint16_t mz = 0;
+        if (peek_rd16(base, mz) && mz == IMAGE_DOS_SIG_) {
             char *mname = (char *)tt_heap_alloc(resolved.size() + 1, false);
             if (!mname) {
                 k32_UnmapViewOfFile(base);
@@ -1507,8 +1528,9 @@ static WINAPI BOOL tt_UnMapAndLoad(LOADED_IMAGE_ *LoadedImage)
                 PeInfo pe;
                 if (parse_pe_mem(LoadedImage->MappedAddress, LoadedImage->SizeOfImage, pe, false) &&
                     (uint64_t)pe.checksum_off + 4u <= LoadedImage->SizeOfImage) {
-                    uint32_t cks = compute_pe_checksum_mem(LoadedImage->MappedAddress, LoadedImage->SizeOfImage, pe.checksum_off);
-                    wr32(LoadedImage->MappedAddress + pe.checksum_off, cks);
+                    uint32_t cks = 0;
+                    if (compute_pe_checksum_mem(LoadedImage->MappedAddress, LoadedImage->SizeOfImage, pe.checksum_off, cks))
+                        poke_wr32(LoadedImage->MappedAddress + pe.checksum_off, cks);
                 }
             }
             k32_FlushViewOfFile(LoadedImage->MappedAddress, 0);
@@ -1741,16 +1763,18 @@ static WINAPI BOOL tt_GetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
 
     if (sec_end - file_off < 4u) return fail(ERROR_INVALID_DATA);
 
-    uint32_t stored_sz = rd32(LoadedImage->MappedAddress + file_off);
+    uint32_t stored_sz = 0;
+    if (!peek_rd32(LoadedImage->MappedAddress + file_off, stored_sz))
+        return fail(ERROR_INVALID_DATA);
     uint32_t avail_sz = (uint32_t)std::min<uint64_t>(sec_end - file_off, sizeof(IMAGE_LOAD_CONFIG_DIRECTORY_));
     uint32_t src_sz = stored_sz >= 4u ? std::min<uint32_t>(stored_sz, avail_sz)
                                       : std::min<uint32_t>(pe.dirs[DIR_LOAD_CONFIG_].Size, avail_sz);
     if (src_sz < 4u) return fail(ERROR_INVALID_DATA);
 
     /* Read caller-supplied Size first so smaller legacy SDK structs are never overwritten past their end */
-    if (!tt_mem_readable(ImageConfigInformation, 4))
+    DWORD caller_sz = 0;
+    if (!tt_mem_readable(ImageConfigInformation, 4) || !tt_peek_copy(&caller_sz, ImageConfigInformation, 4))
         return fail(ERROR_INVALID_PARAMETER);
-    DWORD caller_sz = ImageConfigInformation->Size;
     size_t dst_sz = sizeof(IMAGE_LOAD_CONFIG_DIRECTORY_);
     if (caller_sz != 0) {
         if (caller_sz < 4u || caller_sz > sizeof(IMAGE_LOAD_CONFIG_DIRECTORY_))
@@ -1761,10 +1785,13 @@ static WINAPI BOOL tt_GetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
         return fail(ERROR_INVALID_PARAMETER);
 
     size_t copy_sz = std::min<size_t>(src_sz, dst_sz);
-    memset(ImageConfigInformation, 0, dst_sz);
-    memcpy(ImageConfigInformation, LoadedImage->MappedAddress + file_off, copy_sz);
-    if (ImageConfigInformation->Size > dst_sz)
-        ImageConfigInformation->Size = (DWORD)copy_sz;
+    IMAGE_LOAD_CONFIG_DIRECTORY_ cfg = {};
+    if (!tt_peek_copy(&cfg, LoadedImage->MappedAddress + file_off, copy_sz))
+        return fail(ERROR_INVALID_DATA);
+    if (cfg.Size > dst_sz)
+        cfg.Size = (DWORD)copy_sz;
+    if (!tt_poke_copy(ImageConfigInformation, &cfg, dst_sz))
+        return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -1792,11 +1819,15 @@ static WINAPI BOOL tt_SetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
         return fail(ERROR_INVALID_DATA);
     if (sec_end - file_off < 4u) return fail(ERROR_INVALID_DATA);
 
-    uint32_t stored_sz = rd32(LoadedImage->MappedAddress + file_off);
+    uint32_t stored_sz = 0;
+    if (!peek_rd32(LoadedImage->MappedAddress + file_off, stored_sz))
+        return fail(ERROR_INVALID_DATA);
     uint32_t slot_sz = std::max<uint32_t>(pe.dirs[DIR_LOAD_CONFIG_].Size, stored_sz);
     slot_sz = (uint32_t)std::min<uint64_t>(slot_sz, sec_end - file_off);
 
-    DWORD write_sz = ImageConfigInformation->Size;
+    DWORD write_sz = 0;
+    if (!tt_peek_copy(&write_sz, ImageConfigInformation, 4))
+        return fail(ERROR_INVALID_PARAMETER);
     if (write_sz == 0) write_sz = sizeof(IMAGE_LOAD_CONFIG_DIRECTORY_);
     if (write_sz < 4u || write_sz > sizeof(IMAGE_LOAD_CONFIG_DIRECTORY_))
         return fail(ERROR_INVALID_PARAMETER);
@@ -1807,13 +1838,17 @@ static WINAPI BOOL tt_SetImageConfigInformation(LOADED_IMAGE_ *LoadedImage,
     if (!tt_mem_writable(LoadedImage->MappedAddress + file_off, write_sz))
         return fail(ERROR_ACCESS_DENIED);
 
-    memcpy(LoadedImage->MappedAddress + file_off, ImageConfigInformation, write_sz);
+    IMAGE_LOAD_CONFIG_DIRECTORY_ cfg = {};
+    if (!tt_peek_copy(&cfg, ImageConfigInformation, write_sz))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_poke_copy(LoadedImage->MappedAddress + file_off, &cfg, write_sz))
+        return fail(ERROR_ACCESS_DENIED);
     /* Update directory size if the config grew within its allocated slot */
     uint32_t dir_entry_off = pe.dir_off + DIR_LOAD_CONFIG_ * 8u;
     if (pe.dirs[DIR_LOAD_CONFIG_].Size < write_sz &&
         (uint64_t)dir_entry_off + 8u <= LoadedImage->SizeOfImage &&
         tt_mem_writable(LoadedImage->MappedAddress + dir_entry_off + 4u, 4)) {
-        wr32(LoadedImage->MappedAddress + dir_entry_off + 4u, write_sz);
+        poke_wr32(LoadedImage->MappedAddress + dir_entry_off + 4u, write_sz);
     }
     return TRUE;
 }
@@ -1849,11 +1884,15 @@ static bool read_bounded_cstr(const uint8_t *base, uint64_t limit, uint64_t off,
     out.clear();
     if (off >= limit) return false;
     uint64_t max_len = std::min<uint64_t>(limit - off, 1024u);
+    char buf[1024];
     for (uint64_t i = 0; i < max_len; i++) {
-        if (base[off + i] == 0) {
-            out.assign((const char *)(base + off), (size_t)i);
+        uint8_t ch = 0;
+        if (!tt_peek_u8(base + off + i, &ch)) return false;
+        if (ch == 0) {
+            out.assign(buf, (size_t)i);
             return true;
         }
+        buf[i] = (char)ch;
     }
     return false;
 }
@@ -1927,7 +1966,10 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
 
             for (uint64_t i = 0; i < max_descs; i++) {
                 IMAGE_IMPORT_DESCRIPTOR_ d;
-                memcpy(&d, li.MappedAddress + imp_off + i * sizeof(IMAGE_IMPORT_DESCRIPTOR_), sizeof d);
+                if (!tt_peek_copy(&d, li.MappedAddress + imp_off + i * sizeof(IMAGE_IMPORT_DESCRIPTOR_), sizeof d)) {
+                    li.fReadOnly = TRUE;
+                    return fail(ERROR_BAD_FORMAT_);
+                }
                 if (!d.OriginalFirstThunk && !d.TimeDateStamp && !d.ForwarderChain && !d.Name && !d.FirstThunk)
                     break;
                 uint64_t name_off = 0, name_end = 0;
@@ -1972,7 +2014,7 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                         user_max - (mod_addr + (uintptr_t)exp_rva) >= 20u) {
                         const uint8_t *exp_dir = (const uint8_t *)(mod_addr + (uintptr_t)exp_rva);
                         if (tt_mem_readable(exp_dir + 16, 4))
-                            exp_base = rd32(exp_dir + 16);
+                            (void)peek_rd32(exp_dir + 16, exp_base);
                     }
                 }
 
@@ -1983,7 +2025,20 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                     uint64_t limit = std::min<uint64_t>(thunk_end, thunk_off + (uint64_t)16384u * thunk_size);
                     uint64_t idx = 0;
                     while (cur + thunk_size <= limit) {
-                        uint64_t tv = pe.is_pe64 ? rd64(li.MappedAddress + cur) : (uint64_t)rd32(li.MappedAddress + cur);
+                        uint64_t tv = 0;
+                        bool ok_tv = false;
+                        if (pe.is_pe64) ok_tv = peek_rd64(li.MappedAddress + cur, tv);
+                        else { uint32_t v32 = 0; ok_tv = peek_rd32(li.MappedAddress + cur, v32); tv = v32; }
+                        if (!ok_tv) {
+                            if (bs->dep_loaded && bs->dep_mod && k32_fl) {
+                                HMODULE to_free = bs->dep_mod;
+                                bs->dep_mod = nullptr;
+                                bs->dep_loaded = false;
+                                k32_fl(to_free);
+                            }
+                            li.fReadOnly = TRUE;
+                            return fail(ERROR_BAD_FORMAT_);
+                        }
                         cur += thunk_size;
                         if (tv == 0) break;
                         char ord_buf[32];
@@ -2052,7 +2107,7 @@ static bool process_pe_relocations(uint8_t *base, uint64_t fsize, const PeInfo &
     uint64_t pos = 0;
     while (pos + sizeof(IMAGE_BASE_RELOCATION_) <= rel_size) {
         IMAGE_BASE_RELOCATION_ blk;
-        memcpy(&blk, base + rel_off + pos, sizeof blk);
+        if (!tt_peek_copy(&blk, base + rel_off + pos, sizeof blk)) return false;
         if (blk.SizeOfBlock == 0) break;
         if (blk.SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION_) || blk.SizeOfBlock > rel_size - pos)
             return false;
@@ -2060,7 +2115,8 @@ static bool process_pe_relocations(uint8_t *base, uint64_t fsize, const PeInfo &
         uint32_t count = (blk.SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION_)) / 2u;
         uint64_t entries_off = rel_off + pos + sizeof(IMAGE_BASE_RELOCATION_);
         for (uint32_t i = 0; i < count; i++) {
-            uint16_t entry = rd16(base + entries_off + i * 2u);
+            uint16_t entry = 0;
+            if (!peek_rd16(base + entries_off + i * 2u, entry)) return false;
             uint16_t type = entry >> 12;
             uint32_t off = entry & 0x0FFFu;
             if (type == 0 /* IMAGE_REL_BASED_ABSOLUTE */) continue;
@@ -2075,14 +2131,16 @@ static bool process_pe_relocations(uint8_t *base, uint64_t fsize, const PeInfo &
             if (type == 3 /* IMAGE_REL_BASED_HIGHLOW */) {
                 if (target_sec_end - target_off < 4u) return false;
                 if (apply) {
-                    uint32_t v = rd32(base + target_off);
-                    wr32(base + target_off, (uint32_t)(v + (uint32_t)delta));
+                    uint32_t v = 0;
+                    if (!peek_rd32(base + target_off, v) || !poke_wr32(base + target_off, (uint32_t)(v + (uint32_t)delta)))
+                        return false;
                 }
             } else if (type == 10 /* IMAGE_REL_BASED_DIR64 */) {
                 if (target_sec_end - target_off < 8u) return false;
                 if (apply) {
-                    uint64_t v = rd64(base + target_off);
-                    wr64(base + target_off, v + delta);
+                    uint64_t v = 0;
+                    if (!peek_rd64(base + target_off, v) || !poke_wr64(base + target_off, v + delta))
+                        return false;
                 }
             } else {
                 return false;
@@ -2166,10 +2224,11 @@ static BOOL rebase_image_impl(const char *CurrentImageName, const char *SymbolPa
         uint64_t delta = target_base - pe.image_base;
         if (!apply_pe_relocations(li.MappedAddress, li.SizeOfImage, pe, delta))
             return abort_unmodified(ERROR_INVALID_DATA);
-        if (pe.is_pe64) wr64(li.MappedAddress + pe.opt_off + 24u, target_base);
-        else wr32(li.MappedAddress + pe.opt_off + 28u, (uint32_t)target_base);
-        if (TimeStamp != 0)
-            wr32(li.MappedAddress + pe.e_lfanew + 8u, TimeStamp);
+        bool wr_ok = pe.is_pe64 ? poke_wr64(li.MappedAddress + pe.opt_off + 24u, target_base)
+                                : poke_wr32(li.MappedAddress + pe.opt_off + 28u, (uint32_t)target_base);
+        if (wr_ok && TimeStamp != 0)
+            wr_ok = poke_wr32(li.MappedAddress + pe.e_lfanew + 8u, TimeStamp);
+        if (!wr_ok) return abort_unmodified(ERROR_INVALID_DATA);
     }
 
     *OldImageSize = pe.size_of_image;
@@ -2258,16 +2317,22 @@ static WINAPI void tt_RemoveRelocations(char *ImageName)
         return;
     }
     /* Clear base relocation data directory entry and mark IMAGE_FILE_RELOCS_STRIPPED */
+    bool ok = true;
     if (pe.num_rva > DIR_BASERELOC_) {
         uint64_t dd_off = pe.opt_off + (pe.is_pe64 ? 112u : 96u) + DIR_BASERELOC_ * 8u;
         if (dd_off + 8u <= li.SizeOfImage) {
-            wr32(li.MappedAddress + dd_off, 0);
-            wr32(li.MappedAddress + dd_off + 4u, 0);
+            ok = poke_wr32(li.MappedAddress + dd_off, 0) &&
+                 poke_wr32(li.MappedAddress + dd_off + 4u, 0);
         }
     }
-    uint16_t chars = rd16(li.MappedAddress + pe.e_lfanew + 22u);
-    chars |= IMAGE_FILE_RELOCS_STRIPPED_;
-    wr16(li.MappedAddress + pe.e_lfanew + 22u, chars);
+    uint16_t chars = 0;
+    if (ok && peek_rd16(li.MappedAddress + pe.e_lfanew + 22u, chars)) {
+        chars |= IMAGE_FILE_RELOCS_STRIPPED_;
+        ok = poke_wr16(li.MappedAddress + pe.e_lfanew + 22u, chars);
+    } else {
+        ok = false;
+    }
+    if (!ok) li.fReadOnly = TRUE;
     tt_UnMapAndLoad(&li);
     tt_set_last_error(saved_gle);
 }
@@ -2285,36 +2350,43 @@ static bool is_private_cv_subsection(uint16_t sst)
     }
 }
 
-static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugData, ULONG *NewDebugSize)
+static BOOL remove_private_cv_impl(char *DebugData, bool has_size, ULONG DebugSize,
+                                   char **NewDebugData, ULONG *NewDebugSize)
 {
     if (!DebugData || !NewDebugData || !NewDebugSize ||
-        !tt_mem_writable(NewDebugData, sizeof(char *)) || !tt_mem_writable(NewDebugSize, sizeof(ULONG)) ||
-        !tt_mem_readable(DebugData, 8)) {
+        !tt_mem_writable(NewDebugData, sizeof(char *)) || !tt_mem_writable(NewDebugSize, sizeof(ULONG))) {
         return FALSE;
     }
     *NewDebugData = nullptr;
     *NewDebugSize = 0;
+    if ((has_size && DebugSize < 8u) || !tt_mem_readable(DebugData, 8))
+        return FALSE;
 
     const uint8_t *base = (const uint8_t *)DebugData;
+    uint8_t sig_hdr[8];
+    if (!tt_peek_copy(sig_hdr, base, 8)) return FALSE;
     /* Recognize NB09 / NB11 CodeView OMF directory blobs */
-    if (memcmp(base, "NB09", 4) != 0 && memcmp(base, "NB11", 4) != 0)
+    if (memcmp(sig_hdr, "NB09", 4) != 0 && memcmp(sig_hdr, "NB11", 4) != 0)
         return FALSE;
 
     constexpr uint64_t MAX_CV_SPAN = 64u * 1024u * 1024u;
     auto cv_range_readable = [&](uint64_t off, uint64_t len) -> bool {
         if (off > MAX_CV_SPAN || len > MAX_CV_SPAN) return false;
+        if (has_size && (off > (uint64_t)DebugSize || len > (uint64_t)DebugSize - off)) return false;
         uintptr_t addr = 0, end = 0;
         if (!tt::checked_add<uintptr_t>((uintptr_t)base, (uintptr_t)off, &addr)) return false;
         if (!tt::checked_add<uintptr_t>(addr, (uintptr_t)len, &end)) return false;
         return len == 0 || tt_mem_readable((const void *)addr, (size_t)len);
     };
 
-    uint32_t lfo_dir = rd32(base + 4);
+    uint32_t lfo_dir = rd32(sig_hdr + 4);
     if (lfo_dir < 8 || !cv_range_readable(lfo_dir, 16)) return fail(ERROR_INVALID_DATA);
 
-    uint16_t cb_dir_hdr = rd16(base + lfo_dir);
-    uint16_t cb_dir_entry = rd16(base + lfo_dir + 2);
-    uint32_t c_dir = rd32(base + lfo_dir + 4);
+    uint8_t dir_hdr[16];
+    if (!tt_peek_copy(dir_hdr, base + lfo_dir, 16)) return fail(ERROR_INVALID_DATA);
+    uint16_t cb_dir_hdr = rd16(dir_hdr);
+    uint16_t cb_dir_entry = rd16(dir_hdr + 2);
+    uint32_t c_dir = rd32(dir_hdr + 4);
     if (cb_dir_hdr < 16 || cb_dir_entry < 12 || c_dir > 65536u)
         return fail(ERROR_INVALID_DATA);
 
@@ -2330,8 +2402,10 @@ static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugDa
     kept.reserve(c_dir);
     uint64_t payload_total = 0;
     for (uint32_t i = 0; i < c_dir; i++) {
-        const uint8_t *ep = base + (size_t)dir_entries_off + (size_t)i * cb_dir_entry;
-        SubEntry e = { rd16(ep), rd16(ep + 2), rd32(ep + 4), rd32(ep + 8) };
+        uint8_t eb[12];
+        if (!tt_peek_copy(eb, base + (size_t)dir_entries_off + (size_t)i * cb_dir_entry, 12))
+            return fail(ERROR_INVALID_DATA);
+        SubEntry e = { rd16(eb), rd16(eb + 2), rd32(eb + 4), rd32(eb + 8) };
         if (is_private_cv_subsection(e.sst)) continue;
         if (!cv_range_readable(e.lfo, e.cb))
             return fail(ERROR_INVALID_DATA);
@@ -2350,18 +2424,23 @@ static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugDa
         return fail(ERROR_INVALID_DATA);
 
     typedef void *(WINAPI *valloc_t)(void *, SIZE_T, DWORD, DWORD);
+    typedef BOOL  (WINAPI *vfree_t)(void *, SIZE_T, DWORD);
     auto pVAlloc = (valloc_t)tt_builtin_lookup("kernel32", "VirtualAlloc");
+    auto pVFree  = (vfree_t)tt_builtin_lookup("kernel32", "VirtualFree");
     uint8_t *out = pVAlloc ? (uint8_t *)pVAlloc(nullptr, (SIZE_T)new_total, 0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x04 /* PAGE_READWRITE */) : nullptr;
     if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
 
-    memcpy(out, base, 4);
+    memcpy(out, sig_hdr, 4);
     wr32(out + 4, (uint32_t)new_dir_off);
     uint32_t cur = 8;
     std::vector<uint32_t> new_lfos;
     new_lfos.reserve(kept.size());
     for (const auto &e : kept) {
         new_lfos.push_back(cur);
-        if (e.cb) memcpy(out + cur, base + e.lfo, e.cb);
+        if (e.cb && !tt_peek_copy(out + cur, base + e.lfo, e.cb)) {
+            if (pVFree) pVFree(out, 0, 0x8000 /* MEM_RELEASE */);
+            return fail(ERROR_INVALID_DATA);
+        }
         cur = (cur + e.cb + 3u) & ~3u;
     }
     wr16(out + new_dir_off + 0, 16);
@@ -2379,6 +2458,11 @@ static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugDa
     *NewDebugData = (char *)out;
     *NewDebugSize = (ULONG)new_total;
     return TRUE;
+}
+
+static WINAPI BOOL tt_RemovePrivateCvSymbolic(char *DebugData, char **NewDebugData, ULONG *NewDebugSize)
+{
+    return remove_private_cv_impl(DebugData, false, 0, NewDebugData, NewDebugSize);
 }
 
 static std::string base_filename_a(const std::string &path)
@@ -2442,7 +2526,8 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
             if (cnt > 64) cnt = 64;
             for (uint32_t i = 0; i < cnt; i++) {
                 IMAGE_DEBUG_DIRECTORY_ d;
-                memcpy(&d, li.MappedAddress + dbg_off + (size_t)i * sizeof(d), sizeof d);
+                if (!tt_peek_copy(&d, li.MappedAddress + dbg_off + (size_t)i * sizeof(d), sizeof d))
+                    return abort_unmod(ERROR_BAD_FORMAT_);
                 std::vector<uint8_t> payload;
                 if (d.SizeOfData && d.PointerToRawData &&
                     (uint64_t)d.PointerToRawData <= li.SizeOfImage &&
@@ -2450,8 +2535,9 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
                     if (!tt::checked_add(total_dbg_payload, (uint64_t)d.SizeOfData, &total_dbg_payload) ||
                         total_dbg_payload > MAX_DBG_PAYLOAD_TOTAL)
                         return abort_unmod(ERROR_INVALID_DATA);
-                    payload.assign(li.MappedAddress + d.PointerToRawData,
-                                   li.MappedAddress + d.PointerToRawData + d.SizeOfData);
+                    payload.resize(d.SizeOfData);
+                    if (!tt_peek_copy(payload.data(), li.MappedAddress + d.PointerToRawData, d.SizeOfData))
+                        return abort_unmod(ERROR_BAD_FORMAT_);
                 }
                 dbg_dirs.push_back(d);
                 dbg_payloads.push_back(std::move(payload));
@@ -2476,21 +2562,32 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
     IMAGE_SEPARATE_DEBUG_HEADER_ hdr = {};
     hdr.Signature = IMAGE_SEPARATE_DEBUG_SIG_;
     hdr.Flags = 0;
-    hdr.Machine = rd16(li.MappedAddress + pe.e_lfanew + 4u);
+    uint16_t machine = 0, opt_hdr_sz = 0;
+    uint32_t ts = 0, cks = 0, sec_align = 0;
+    if (!peek_rd16(li.MappedAddress + pe.e_lfanew + 4u, machine) ||
+        !peek_rd32(li.MappedAddress + pe.e_lfanew + 8u, ts) ||
+        !peek_rd32(li.MappedAddress + pe.opt_off + 64u, cks) ||
+        !peek_rd32(li.MappedAddress + pe.opt_off + 32u, sec_align) ||
+        !peek_rd16(li.MappedAddress + pe.e_lfanew + 20u, opt_hdr_sz))
+        return abort_unmod(ERROR_BAD_FORMAT_);
+    hdr.Machine = machine;
     hdr.Characteristics = pe.characteristics;
-    hdr.TimeDateStamp = rd32(li.MappedAddress + pe.e_lfanew + 8u);
-    hdr.CheckSum = rd32(li.MappedAddress + pe.opt_off + 64u);
+    hdr.TimeDateStamp = ts;
+    hdr.CheckSum = cks;
     hdr.ImageBase = (DWORD)pe.image_base;
     hdr.SizeOfImage = pe.size_of_image;
     hdr.NumberOfSections = (DWORD)pe.sections.size();
     hdr.ExportedNamesSize = 0;
     hdr.DebugDirectorySize = (DWORD)(dbg_dirs.size() * sizeof(IMAGE_DEBUG_DIRECTORY_));
-    hdr.SectionAlignment = rd32(li.MappedAddress + pe.opt_off + 32u);
+    hdr.SectionAlignment = sec_align;
 
-    uint64_t sec_table_off = pe.opt_off + rd16(li.MappedAddress + pe.e_lfanew + 20u);
+    uint64_t sec_table_off = pe.opt_off + opt_hdr_sz;
     uint32_t sec_bytes = 0;
     if (!tt::checked_mul<uint32_t>((uint32_t)pe.sections.size(), 40u, &sec_bytes) ||
         sec_table_off > li.SizeOfImage || sec_bytes > li.SizeOfImage - sec_table_off)
+        return abort_unmod(ERROR_BAD_FORMAT_);
+    std::vector<uint8_t> sec_raw(sec_bytes);
+    if (sec_bytes && !tt_peek_copy(sec_raw.data(), li.MappedAddress + sec_table_off, sec_bytes))
         return abort_unmod(ERROR_BAD_FORMAT_);
 
     uint32_t data_off = 0;
@@ -2519,7 +2616,7 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
     };
     append_raw(&hdr, sizeof hdr);
     if (sec_bytes)
-        append_raw(li.MappedAddress + sec_table_off, sec_bytes);
+        append_raw(sec_raw.data(), sec_bytes);
     for (const auto &d : dbg_dirs) append_raw(&d, sizeof d);
     for (const auto &pl : dbg_payloads) if (!pl.empty()) append_raw(pl.data(), pl.size());
 
@@ -2529,9 +2626,10 @@ static WINAPI BOOL tt_SplitSymbols(char *ImageName, const char *SymbolsPath, cha
         return abort_unmod(e == ERROR_FILE_NOT_FOUND ? ERROR_PATH_NOT_FOUND : e);   /* (inferred) */
 
     if (!(Flags & SPLITSYM_SYMBOLPATH_IS_SRC_)) {
-        uint16_t chars = rd16(li.MappedAddress + pe.e_lfanew + 22u);
-        chars |= IMAGE_FILE_DEBUG_STRIPPED_;
-        wr16(li.MappedAddress + pe.e_lfanew + 22u, chars);
+        uint16_t chars = 0;
+        if (!peek_rd16(li.MappedAddress + pe.e_lfanew + 22u, chars) ||
+            !poke_wr16(li.MappedAddress + pe.e_lfanew + 22u, (uint16_t)(chars | IMAGE_FILE_DEBUG_STRIPPED_)))
+            return abort_unmod(ERROR_BAD_FORMAT_);
     } else {
         li.fReadOnly = TRUE;
     }
@@ -2680,8 +2778,7 @@ static WINAPI BOOL tt_IsBufferCleanOfInvalidMarkers(const void *buf, DWORD size,
 }
 static WINAPI BOOL tt_RemovePrivateCvSymbolicEx(char *DebugData, ULONG DebugSize, char **NewDebugData, ULONG *NewDebugSize)
 {
-    (void)DebugSize;
-    return tt_RemovePrivateCvSymbolic(DebugData, NewDebugData, NewDebugSize);
+    return remove_private_cv_impl(DebugData, true, DebugSize, NewDebugData, NewDebugSize);
 }
 
 } /* namespace */

@@ -24,6 +24,7 @@
 #include <cctype>
 #include <cstdarg>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <pthread.h>
 #include <string>
@@ -458,12 +459,19 @@ static ULONG obj_release(DebugClientObj *o)
             tt::ScopedLock l(o->lock);
             close_target_locked(o);
         }
-        cb_holder_release(o->input_cb);
-        cb_holder_release(o->output_cb);
-        cb_holder_release(o->output_cb_w);
-        cb_holder_release(o->event_cb);
-        cb_holder_release(o->event_cb_w);
+        CbHolder *cbs[5] = { o->input_cb, o->output_cb, o->output_cb_w, o->event_cb, o->event_cb_w };
+        o->input_cb = o->output_cb = o->output_cb_w = o->event_cb = o->event_cb_w = nullptr;
         delete o;
+        tt::UnwindUndo u4(cbs[4], cb_holder_undo);
+        tt::UnwindUndo u3(cbs[3], cb_holder_undo);
+        tt::UnwindUndo u2(cbs[2], cb_holder_undo);
+        tt::UnwindUndo u1(cbs[1], cb_holder_undo);
+        tt::UnwindUndo u0(cbs[0], cb_holder_undo);
+        u0.end(); cb_holder_release(cbs[0]);
+        u1.end(); cb_holder_release(cbs[1]);
+        u2.end(); cb_holder_release(cbs[2]);
+        u3.end(); cb_holder_release(cbs[3]);
+        u4.end(); cb_holder_release(cbs[4]);
     }
     return (ULONG)r;
 }
@@ -1258,6 +1266,9 @@ static WINAPI HRESULT sym_GetModuleVersionInformation(void *s, ULONG index, uint
 {
     size_t ilen = 0;
     if (!tt_safe_cstrnlen(item, 512, &ilen) || !ilen) return E_INVALIDARG;
+    char item_buf[513];
+    if (!tt_peek_copy(item_buf, item, ilen)) return E_INVALIDARG;
+    item_buf[ilen] = '\0';
     if (ver_sz && !tt_mem_writable(ver_sz, sizeof *ver_sz)) return E_INVALIDARG;
     if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_INVALIDARG;
     std::string path;
@@ -1280,15 +1291,17 @@ static WINAPI HRESULT sym_GetModuleVersionInformation(void *s, ULONG index, uint
     DWORD dummy = 0;
     DWORD sz = pgvsz(path.c_str(), &dummy);
     if (!sz) return hr_from_win32(tt_get_last_error());
-    std::vector<BYTE> data(sz);
-    if (!pgvi(path.c_str(), 0, sz, data.data())) return hr_from_win32(tt_get_last_error());
+    std::unique_ptr<BYTE[]> data(new (std::nothrow) BYTE[sz]);
+    if (!data) return E_OUTOFMEMORY;
+    if (!pgvi(path.c_str(), 0, sz, data.get())) return hr_from_win32(tt_get_last_error());
     void *val = nullptr;
     UINT vlen = 0;
-    if (!pvqv(data.data(), item, &val, &vlen)) return E_NOINTERFACE;
-    if (ver_sz) *ver_sz = vlen;
+    if (!pvqv(data.get(), item_buf, &val, &vlen)) return E_NOINTERFACE;
+    ULONG out_len = vlen;
+    if (ver_sz && !tt_poke_copy(ver_sz, &out_len, sizeof out_len)) return E_INVALIDARG;
     if (!buf) return S_OK;
     if (buf_sz < vlen) return S_FALSE;
-    memcpy(buf, val, vlen);
+    if (vlen && !tt_poke_copy(buf, val, vlen)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -1448,7 +1461,10 @@ static WINAPI HRESULT sym_GetModuleVersionInformationWide(void *s, ULONG index, 
 {
     size_t ilen = 0;
     if (!tt_safe_cwcsnlen(item, 512, &ilen) || !ilen) return E_INVALIDARG;
-    std::u16string item_local((const char16_t *)item, ilen);
+    WCHAR item_buf[513];
+    if (!tt_peek_copy(item_buf, item, ilen * sizeof(WCHAR))) return E_INVALIDARG;
+    item_buf[ilen] = 0;
+    std::u16string item_local((const char16_t *)item_buf, ilen);
     if (ver_sz && !tt_mem_writable(ver_sz, sizeof *ver_sz)) return E_INVALIDARG;
     if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_INVALIDARG;
     std::string path;
@@ -1473,12 +1489,13 @@ static WINAPI HRESULT sym_GetModuleVersionInformationWide(void *s, ULONG index, 
     DWORD dummy = 0;
     DWORD sz = pgvsz(wpath, &dummy);
     if (!sz) { free(wpath); return hr_from_win32(tt_get_last_error()); }
-    std::vector<BYTE> data(sz);
-    if (!pgvi(wpath, 0, sz, data.data())) { free(wpath); return hr_from_win32(tt_get_last_error()); }
+    std::unique_ptr<BYTE[]> data(new (std::nothrow) BYTE[sz]);
+    if (!data) { free(wpath); return E_OUTOFMEMORY; }
+    if (!pgvi(wpath, 0, sz, data.get())) { free(wpath); return hr_from_win32(tt_get_last_error()); }
     free(wpath);
     void *val = nullptr;
     UINT vlen = 0;
-    if (!pvqv(data.data(), (const WCHAR *)item_local.c_str(), &val, &vlen)) return E_NOINTERFACE;
+    if (!pvqv(data.get(), (const WCHAR *)item_local.c_str(), &val, &vlen)) return E_NOINTERFACE;
     ULONG byte_len = vlen;
     if (item_local.size() == 1 && item_local[0] == u'\\') {
         byte_len = vlen; /* VS_FIXEDFILEINFO bytes */
@@ -1492,10 +1509,10 @@ static WINAPI HRESULT sym_GetModuleVersionInformationWide(void *s, ULONG index, 
         }
         if (is_sfi) byte_len = vlen * sizeof(WCHAR); /* StringFileInfo wide chars */
     }
-    if (ver_sz) *ver_sz = byte_len;
+    if (ver_sz && !tt_poke_copy(ver_sz, &byte_len, sizeof byte_len)) return E_INVALIDARG;
     if (!buf) return S_OK;
     if (buf_sz < byte_len) return S_FALSE;
-    memcpy(buf, val, byte_len);
+    if (byte_len && !tt_poke_copy(buf, val, byte_len)) return E_INVALIDARG;
     return S_OK;
 }
 

@@ -1307,8 +1307,7 @@ class ClassFactory final : public tt::Com<ClassFactory, IClassFactory> {
     tt_com_class *cls_;
 public:
     explicit ClassFactory(tt_com_class *c) : cls_(c) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
-    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -1316,11 +1315,25 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         GUID g;
         memcpy(&g, piid, sizeof g);
+        return qi(g, out, { &IID_IClassFactory });
+    }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (out) {
+            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+        }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g;
+        memcpy(&g, piid, sizeof g);
         if (cls_->create_agg) {
+            if (!out) return E_POINTER;
             if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
             return cls_->create_agg(outer, g, out);
         }
         if (outer) return CLASS_E_NOAGGREGATION;
+        /* Defer NULL-out HRESULT to cls_->create (dsound returns DSERR_INVALIDPARAM=E_INVALIDARG, others E_POINTER). */
         return cls_->create(g, out);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }

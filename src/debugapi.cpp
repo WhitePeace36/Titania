@@ -43,6 +43,7 @@
 #include "nt_due.h"
 #include "util/named_object.h"
 #include "util/nosuspend.h"
+#include "util/guest_copy.h"
 #include "util/sa_copy.h"
 #include "util/exit_code.h"
 #include "console_session.h"
@@ -143,6 +144,7 @@ HANDLE tt_spawn_open(DWORD pid);   /* spawn.cpp */
 HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max = false);
 DWORD tt_spawn_pid(HANDLE h);
 bool tt_spawn_ended(HANDLE h);
+bool tt_spawn_obj_ended(tt_object *o);
 int tt_process_is_32bit(HANDLE h);
 bool tt_pid_alive(pid_t pid);
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: CreateThread without a TEB, no DLL hears of it */
@@ -2652,6 +2654,8 @@ static BOOL wait_event_win(DEBUG_EVENT_ *ev, DWORD ms, bool ex)
         tt_set_last_nt_error(st);
         return FALSE;
     }
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ev, sizeof *ev, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     bool has_timeout = ms != 0xFFFFFFFFu;
     uint64_t now = has_timeout ? tt_monotonic_100ns() : 0;
     uint64_t rel = (uint64_t)ms * 10000ull;
@@ -2660,9 +2664,7 @@ static BOOL wait_event_win(DEBUG_EVENT_ *ev, DWORD ms, bool ex)
     NTSTATUS st = wait_dbg_obj(dr.get(), d, end, has_timeout, false, &out, ex, nullptr);
     if (st == DBG_ST_TIMEOUT) { tt_set_last_nt_error(st); tt_set_last_error(121 /* ERROR_SEM_TIMEOUT */); return FALSE; }
     if (st != DBG_ST_SUCCESS) { tt_set_last_nt_error(st); return FALSE; }
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(ev, sizeof *ev, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
-    memcpy(ev, &out, sizeof out);
+    if (!tt_poke_copy(ev, &out, sizeof out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_WaitForDebugEvent(DEBUG_EVENT_ *ev, DWORD ms) { return wait_event_win(ev, ms, false); }
@@ -2736,10 +2738,25 @@ static WINAPI BOOL tt_DebugSetProcessKillOnExit(BOOL kill)
 }
 static WINAPI BOOL tt_DebugBreakProcess(HANDLE h)
 {
-    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
-    if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD pid = 0;
+    if (h == (HANDLE)(LONG_PTR)-1) {
+        pid = (DWORD)getpid();
+    } else {
+        tt::Ref pr;
+        DWORD rights = 0;
+        if (NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_PROCESS, pr, &rights)) {
+            tt_set_last_nt_error(st);
+            return FALSE;
+        }
+        if (!tt_rights_any(rights, 0x0002 /* PROCESS_CREATE_THREAD */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        pid = (DWORD)pr->u.process.pid;
+        if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (tt_spawn_obj_ended(pr.get())) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
     if (pid == (DWORD)getpid()) { if (DWORD e = breakin()) { tt_set_last_error(e); return FALSE; } return TRUE; }
-    if (h != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(h)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint32_t out;
     DWORD err = tt_hbroker_debug((pid_t)pid, HD_BREAK, 0, -1, &out);
     if (err) { tt_set_last_error(err); return FALSE; }

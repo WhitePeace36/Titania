@@ -141,6 +141,7 @@ struct WerDumpEntry {
 };
 
 struct WerReport {
+    LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::u16string event_type;
     int report_type = 0;
@@ -168,6 +169,7 @@ struct WerReport {
 };
 
 struct WerStoreObj {
+    LONG refs = 1;
     DWORD store_type = 0; /* 0=UserQueue, 1=UserArchive, 2=MachineQueue, 3=MachineArchive */
     DWORD enum_idx = 0;
     std::vector<std::string> keys;   /* WerStoreGetFirst/NextReportKey snapshot (wer_table_lock) */
@@ -175,19 +177,52 @@ struct WerStoreObj {
     bool keys_valid = false;
 };
 
+template <class T>
+class WerRef {
+    T *p_ = nullptr;
+public:
+    WerRef() = default;
+    explicit WerRef(T *p) : p_(p) {}
+    WerRef(const WerRef &o) : p_(o.p_) { if (p_) __atomic_add_fetch(&p_->refs, 1, __ATOMIC_RELAXED); }
+    WerRef(WerRef &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
+    ~WerRef() { reset(); }
+    WerRef &operator=(const WerRef &o)
+    {
+        if (this != &o) {
+            if (o.p_) __atomic_add_fetch(&o.p_->refs, 1, __ATOMIC_RELAXED);
+            reset();
+            p_ = o.p_;
+        }
+        return *this;
+    }
+    WerRef &operator=(WerRef &&o) noexcept
+    {
+        if (this != &o) { reset(); p_ = o.p_; o.p_ = nullptr; }
+        return *this;
+    }
+    void reset()
+    {
+        if (p_ && __atomic_sub_fetch(&p_->refs, 1, __ATOMIC_ACQ_REL) == 0) delete p_;
+        p_ = nullptr;
+    }
+    T *operator->() const { return p_; }
+    explicit operator bool() const { return p_ != nullptr; }
+};
+
 struct WerStringObj {
     std::u16string data;
 };
 
 pthread_mutex_t wer_table_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<uintptr_t, std::shared_ptr<WerReport>> wer_table;
-std::unordered_map<uintptr_t, std::shared_ptr<WerStoreObj>> wer_store_table;
+std::unordered_map<uintptr_t, WerRef<WerReport>> wer_table;
+std::unordered_map<uintptr_t, WerRef<WerStoreObj>> wer_store_table;
 std::unordered_map<uintptr_t, std::unique_ptr<WerStringObj>> wer_string_table;
 uint64_t wer_next_id = 1;
 
 HANDLE alloc_wer_string(const std::u16string &s)
 {
-    auto obj = std::make_unique<WerStringObj>();
+    std::unique_ptr<WerStringObj> obj(new (std::nothrow) WerStringObj());
+    if (!obj) return nullptr;
     obj->data = s;
     pthread_mutex_lock(&wer_table_lock);
     uintptr_t hval = 0;
@@ -205,12 +240,12 @@ HANDLE alloc_wer_string(const std::u16string &s)
     return (HANDLE)hval;
 }
 
-std::shared_ptr<WerStoreObj> lookup_wer_store(HANDLE h)
+WerRef<WerStoreObj> lookup_wer_store(HANDLE h)
 {
-    if (!h) return nullptr;
+    if (!h) return {};
     pthread_mutex_lock(&wer_table_lock);
     auto it = wer_store_table.find((uintptr_t)h);
-    std::shared_ptr<WerStoreObj> st;
+    WerRef<WerStoreObj> st;
     if (it != wer_store_table.end()) st = it->second;
     pthread_mutex_unlock(&wer_table_lock);
     return st;
@@ -219,7 +254,8 @@ std::shared_ptr<WerStoreObj> lookup_wer_store(HANDLE h)
 LONG open_wer_store(DWORD store_type, HANDLE *phStore)
 {
     if (!phStore || !tt_mem_writable(phStore, sizeof(HANDLE))) return WER_E_INVALIDARG;
-    auto st = std::make_shared<WerStoreObj>();
+    WerRef<WerStoreObj> st(new (std::nothrow) WerStoreObj());
+    if (!st) return WER_E_OUTOFMEMORY_;
     st->store_type = store_type;
     pthread_mutex_lock(&wer_table_lock);
     uintptr_t hval = 0;
@@ -238,12 +274,12 @@ LONG open_wer_store(DWORD store_type, HANDLE *phStore)
     return WER_S_OK;
 }
 
-std::shared_ptr<WerReport> lookup_wer_report(HANDLE h)
+WerRef<WerReport> lookup_wer_report(HANDLE h)
 {
-    if (!h) return nullptr;
+    if (!h) return {};
     pthread_mutex_lock(&wer_table_lock);
     auto it = wer_table.find((uintptr_t)h);
-    std::shared_ptr<WerReport> rep;
+    WerRef<WerReport> rep;
     if (it != wer_table.end()) rep = it->second;
     pthread_mutex_unlock(&wer_table_lock);
     return rep;
@@ -470,7 +506,8 @@ static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
     /* 64 characters pass the length check but not the copy into WCHAR[64] (Win11: STRSAFE_E_INSUFFICIENT_BUFFER) */
     if (ev.size() == WER_MAX_EVENT_NAME_LEN) return (LONG)0x8007007Au;
 
-    auto rep = std::make_shared<WerReport>();
+    WerRef<WerReport> rep(new (std::nothrow) WerReport());
+    if (!rep) return WER_E_OUTOFMEMORY_;
     rep->event_type = std::move(ev);
     rep->report_type = repType;
     if (pReportInformation) {
@@ -636,7 +673,7 @@ static WINAPI LONG tt_WerReportSubmit(HANDLE hReportHandle, int consent, DWORD d
 static WINAPI LONG tt_WerReportCloseHandle(HANDLE hReportHandle)
 {
     if (!hReportHandle) return WER_E_INVALIDARG;
-    std::shared_ptr<WerReport> doomed;
+    WerRef<WerReport> doomed;
     pthread_mutex_lock(&wer_table_lock);
     auto it = wer_table.find((uintptr_t)hReportHandle);
     if (it != wer_table.end()) {
@@ -745,7 +782,7 @@ static WINAPI LONG tt_WerpOpenMachineArchive(DWORD flags, HANDLE *phStore) { (vo
 static WINAPI LONG tt_WerpCloseStore(HANDLE hStore)
 {
     if (!hStore) return WER_E_INVALIDARG;
-    std::shared_ptr<WerStoreObj> doomed;
+    WerRef<WerStoreObj> doomed;
     pthread_mutex_lock(&wer_table_lock);
     auto it = wer_store_table.find((uintptr_t)hStore);
     if (it != wer_store_table.end()) {
@@ -929,7 +966,7 @@ static ULONGLONG parse_u64(const std::u16string &v)
 }
 
 /* the report folder of key in the store (unix path), empty when the store has no such report */
-static std::string store_report_dir(const std::shared_ptr<WerStoreObj> &st, const std::string &key)
+static std::string store_report_dir(const WerRef<WerStoreObj> &st, const std::string &key)
 {
     std::string dir = store_unix_dir(st->store_type);
     if (dir.empty()) return {};
@@ -1190,7 +1227,9 @@ static WINAPI LONG tt_WerpGetTextFromReport(HANDLE hReport, const WCHAR *pwzKey,
     if (it != rep->texts.end()) { val = it->second; found = true; }
     pthread_mutex_unlock(&rep->lock);
     if (!found) return hresult_from_win32(ERROR_FILE_NOT_FOUND);
-    *phStr = alloc_wer_string(val);
+    HANDLE h = alloc_wer_string(val);
+    if (!h) return WER_E_OUTOFMEMORY_;
+    *phStr = h;
     return WER_S_OK;
 }
 
@@ -1202,7 +1241,9 @@ static WINAPI LONG tt_WerpGetEventType(HANDLE hReport, HANDLE *phStr)
     pthread_mutex_lock(&rep->lock);
     ev = rep->event_type;
     pthread_mutex_unlock(&rep->lock);
-    *phStr = alloc_wer_string(ev);
+    HANDLE h = alloc_wer_string(ev);
+    if (!h) return WER_E_OUTOFMEMORY_;
+    *phStr = h;
     return WER_S_OK;
 }
 
@@ -1265,7 +1306,9 @@ static WINAPI LONG tt_WerpGetFileByIndex(HANDLE hReport, DWORD idx, HANDLE *phPa
     if (idx >= rep->files.size()) { pthread_mutex_unlock(&rep->lock); return WER_E_INVALIDARG; }
     e = rep->files[idx];
     pthread_mutex_unlock(&rep->lock);
-    *phPath = alloc_wer_string(e.path);
+    HANDLE h = alloc_wer_string(e.path);
+    if (!h) return WER_E_OUTOFMEMORY_;
+    *phPath = h;
     if (pType) *pType = e.type;
     if (pFlags) *pFlags = e.flags;
     return WER_S_OK;
@@ -1287,8 +1330,12 @@ static WINAPI LONG tt_WerpGetSecParamByIndex(HANDLE hReport, DWORD idx, HANDLE *
     if (idx >= rep->sec_params.size()) { pthread_mutex_unlock(&rep->lock); return WER_E_INVALIDARG; }
     kv = rep->sec_params[idx];
     pthread_mutex_unlock(&rep->lock);
-    *phName = alloc_wer_string(kv.first);
-    *phVal = alloc_wer_string(kv.second);
+    HANDLE hn = alloc_wer_string(kv.first);
+    if (!hn) return WER_E_OUTOFMEMORY_;
+    HANDLE hv = alloc_wer_string(kv.second);
+    if (!hv) { tt_WerpDestroyWerString(hn); return WER_E_OUTOFMEMORY_; }
+    *phName = hn;
+    *phVal = hv;
     return WER_S_OK;
 }
 
@@ -1304,8 +1351,12 @@ static WINAPI LONG tt_WerpGetSigParamByIndex(HANDLE hReport, DWORD idx, HANDLE *
     p = rep->params[idx];
     pthread_mutex_unlock(&rep->lock);
     if (!p.set) return hresult_from_win32(ERROR_FILE_NOT_FOUND);
-    *phName = alloc_wer_string(p.name);
-    *phVal = alloc_wer_string(p.value);
+    HANDLE hn = alloc_wer_string(p.name);
+    if (!hn) return WER_E_OUTOFMEMORY_;
+    HANDLE hv = alloc_wer_string(p.value);
+    if (!hv) { tt_WerpDestroyWerString(hn); return WER_E_OUTOFMEMORY_; }
+    *phName = hn;
+    *phVal = hv;
     return WER_S_OK;
 }
 
@@ -1317,7 +1368,9 @@ static WINAPI LONG tt_WerpGetUIParamByIndex(HANDLE hReport, DWORD idx, HANDLE *p
     pthread_mutex_lock(&rep->lock);
     v = rep->ui_options[idx];
     pthread_mutex_unlock(&rep->lock);
-    *phVal = alloc_wer_string(v);
+    HANDLE h = alloc_wer_string(v);
+    if (!h) return WER_E_OUTOFMEMORY_;
+    *phVal = h;
     return WER_S_OK;
 }
 

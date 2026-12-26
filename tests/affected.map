@@ -14124,3 +14124,12 @@ src/winbio.cpp                       ^test_h14_syscbk_1440\b
 src/advapi32_ext.cpp                 ^test_h14_syscbk_1440\b
 src/bluetooth_bth.cpp                ^test_h14_syscbk_1440\b
 tests/test_h14_syscbk_1440.c         ^test_h14_syscbk_1440\b
+
+# test_h14i_dbg_1440: SIB-MISC-CF-NULLOUT, H14I-2/9/14/15/16/31/32/33/34
+src/misc.cpp                         ^test_h14i_dbg_1440\b
+src/debugapi.cpp                     ^test_h14i_dbg_1440\b
+src/dbgeng.cpp                       ^test_h14i_dbg_1440\b
+src/imagehlp.cpp                     ^test_h14i_dbg_1440\b
+src/wer.cpp                          ^test_h14i_dbg_1440\b
+src/actctx.cpp                       ^test_h14i_dbg_1440\b
+tests/test_h14i_dbg_1440.c           ^test_h14i_dbg_1440\b

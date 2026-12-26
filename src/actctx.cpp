@@ -39,6 +39,7 @@
 #include "util/pe_view.h"
 #include "util/fd_io.h"
 #include "util/file_sources.h"
+#include "util/guest_copy.h"
 #include "nt_internal.h"
 #include "sxs_com.h"
 #include "module_lookup.h"
@@ -188,7 +189,8 @@ static pthread_mutex_t inherit_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t inherit_count = 0;
 static std::unordered_map<uint64_t, actctx *> &inherit_map()
 {
-    static auto *m = new std::unordered_map<uint64_t, actctx *>;
+    alignas(std::unordered_map<uint64_t, actctx *>) static unsigned char buf[sizeof(std::unordered_map<uint64_t, actctx *>)];
+    static auto *m = new (buf) std::unordered_map<uint64_t, actctx *>;
     return *m;
 }
 extern bool tt_tp_owns_thread(const tt_thread *t);   /* threadpool.cpp */
@@ -332,7 +334,8 @@ void tt_actctx_fiber_free(void *state)
 static pthread_rwlock_t live_lock = PTHREAD_RWLOCK_INITIALIZER;
 static std::unordered_set<const actctx *> &live()
 {
-    static std::unordered_set<const actctx *> *s = new std::unordered_set<const actctx *>;
+    alignas(std::unordered_set<const actctx *>) static unsigned char buf[sizeof(std::unordered_set<const actctx *>)];
+    static auto *s = new (buf) std::unordered_set<const actctx *>;
     return *s;
 }
 static actctx *ctx_unused;   /* under live_lock */
@@ -1019,7 +1022,8 @@ static std::string mkdir_ci(const std::string &dir, const char *name)
 }
 static void write_new(const std::string &path, const std::string &body)
 {
-    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    int fd;
+    do { fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return;
     size_t off = 0;
     while (off < body.size()) {
@@ -1940,7 +1944,12 @@ static void build_sxs_sections(sxs_set &set)
     }
 }
 /* Records retired by tt_sxs_flush stay alive so lpData previously returned by FindActCtxSectionGuid never dangles (under sxs_lock). */
-static std::vector<std::vector<BYTE>> &retired_sxs_records() { static auto *v = new std::vector<std::vector<BYTE>>; return *v; }
+static std::vector<std::vector<BYTE>> &retired_sxs_records()
+{
+    alignas(std::vector<std::vector<BYTE>>) static unsigned char buf[sizeof(std::vector<std::vector<BYTE>>)];
+    static auto *v = new (buf) std::vector<std::vector<BYTE>>;
+    return *v;
+}
 
 /* a new set in the place of an old one (sxs_lock held for writing) */
 static void put_set(sxs_set &set, sxs_set &&fresh)
@@ -2023,7 +2032,12 @@ static std::string dir_of(const char *unix_path)
 static sxs_set process_set;
 static int sxs_proc_has_classes = -1;   /* -1 unresolved, 0 resolved & empty, 1 resolved & non-empty (atomic fast-path for CoCreateInstance) */
 struct module_set { std::string path; sxs_set set; };
-static std::map<const void *, module_set> &module_sets() { static auto *m = new std::map<const void *, module_set>; return *m; }
+static std::map<const void *, module_set> &module_sets()
+{
+    alignas(std::map<const void *, module_set>) static unsigned char buf[sizeof(std::map<const void *, module_set>)];
+    static auto *m = new (buf) std::map<const void *, module_set>;
+    return *m;
+}
 /* tt_sxs_flush counts it up: created contexts resolve again */
 static unsigned sxs_generation;
 alignas(8) static uint64_t sxs_proc_names;
@@ -2067,13 +2081,14 @@ static void process_flags(const sxs_set &set)
 }
 /* A set that is not there yet, or not since the last flush, is made with no lock held (bug: every LoadLibrary of the other threads waited
  * while manifests were read), then put in its place. Another thread may do the same meanwhile: the first one's stays. */
-static void ctx_sxs_make(actctx *c)
+static bool ctx_sxs_make(actctx *c)
 {
     {
         tt::ScopedRdLock rl(sxs_lock);
-        if (ctx_sxs_ready(c)) return;
+        if (ctx_sxs_ready(c)) return true;
     }
-    sxs_set *fresh = new sxs_set;
+    sxs_set *fresh = new (std::nothrow) sxs_set;
+    if (!fresh) return false;
     fresh->generation = __atomic_load_n(&sxs_generation, __ATOMIC_ACQUIRE);
     static const WCHAR none[1] = { 0 };
     tt::U8 src(c->source ? c->source : none);
@@ -2103,13 +2118,14 @@ static void ctx_sxs_make(actctx *c)
         }
     }
     delete fresh;
+    return true;
 }
-static void process_sxs_make()
+static bool process_sxs_make()
 {
     if (actctx *pd = __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE)) return ctx_sxs_make(pd);
     {
         tt::ScopedRdLock rl(sxs_lock);
-        if (process_sxs_ready()) return;
+        if (process_sxs_ready()) return true;
     }
     sxs_set fresh;
     fresh.generation = __atomic_load_n(&sxs_generation, __ATOMIC_ACQUIRE);
@@ -2125,9 +2141,10 @@ static void process_sxs_make()
     }
     resolve_set(fresh, xml, len, tt_main_module ? dir_of(tt_main_module->unix_path) : "", mwin);
     tt::ScopedWrLock wl(sxs_lock);
-    if (process_sxs_ready() || __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE)) return;
+    if (process_sxs_ready() || __atomic_load_n(&process_default_ctx, __ATOMIC_ACQUIRE)) return true;
     put_set(process_set, std::move(fresh));
     process_flags(process_set);
+    return true;
 }
 static void module_sxs_make(const tt_module *m)
 {
@@ -2151,8 +2168,8 @@ template <class F> static bool with_sxs_sets(actctx *c, bool want_proc, F &&fn)
             if ((!c || ctx_sxs_ready(c)) && (!want_proc || process_sxs_ready()))
                 return fn(c ? &ctx_sxs_rd(c) : nullptr, want_proc ? &process_sxs_rd() : nullptr);
         }
-        if (c) ctx_sxs_make(c);
-        if (want_proc) process_sxs_make();
+        if (c && !ctx_sxs_make(c)) return false;
+        if (want_proc && !process_sxs_make()) return false;
     }
 }
 
@@ -2196,8 +2213,8 @@ extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name, bool *mi
             }
         }
         if (!imp_ready) module_sxs_make(importer);
-        if (c) ctx_sxs_make(c);
-        if (tt_main_module) process_sxs_make();
+        if (c && !ctx_sxs_make(c)) return NULL;
+        if (tt_main_module && !process_sxs_make()) return NULL;
     }
     const bool found = find_in_dirs(dirs, lname, &path);
     if (found) TT_TRACE("sxs: %s -> %s\n", name, path.c_str());
@@ -2238,7 +2255,8 @@ extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *uni
     tt::ScopedLock l(lock);
     if (!kept || kept->path != unix_path || kept->xml.compare(0, std::string::npos, xml, len) || !kept->from.current()) {
         delete kept;
-        kept = new scan_set{ unix_path, std::string(xml, len), {}, {} };
+        kept = new (std::nothrow) scan_set{ unix_path, std::string(xml, len), {}, {} };
+        if (!kept) return false;
         sxs_note = &kept->from;
         resolve_set(kept->set, xml, len, dir_of(unix_path));
         sxs_note = nullptr;
@@ -2407,7 +2425,7 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
         if (d) xmlFreeDoc(d);
         if (!ok) return fail(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
     }
-    ctx_sxs_make(c);   /* now, while the manifests it needs are still on the disk (Windows reads them in CreateActCtx) */
+    if (!ctx_sxs_make(c)) return fail(ERROR_NOT_ENOUGH_MEMORY);   /* now, while the manifests it needs are still on the disk (Windows reads them in CreateActCtx) */
     if (c->sxs->dep_failed) return fail(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
     if (set_proc_default) {   /* (its handle is never given to the program) */
         ctx_publish(c, 0);
@@ -2455,55 +2473,85 @@ template <class T> static size_t actctx_min_size(DWORD flags)
     if (flags & 0x80 /* HMODULE_VALID */)                need(sizeof(T));
     return req;
 }
+static bool snap_guest_wstr(LPCWSTR p, size_t max_chars, std::u16string &out)
+{
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(p, max_chars, &len)) return false;
+    out.resize(len);
+    if (len && !tt_peek_copy(&out[0], p, len * sizeof(WCHAR))) return false;
+    return true;
+}
+static bool snap_guest_cstr(LPCSTR p, size_t max_chars, std::string &out)
+{
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(p, max_chars, &len)) return false;
+    out.resize(len);
+    if (len && !tt_peek_copy(&out[0], p, len)) return false;
+    return true;
+}
 static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     ULONG cb = 0;
-    memcpy(&cb, a, sizeof cb);
+    if (!tt_peek_copy(&cb, a, sizeof cb)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     if (cb < offsetof(ACTCTXW_, lpSource) + sizeof(a->lpSource)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     size_t probe_sz = cb < sizeof(ACTCTXW_) ? cb : sizeof(ACTCTXW_);
     if (!tt_mem_readable(a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     ACTCTXW_ snap = {};
-    memcpy(&snap, a, probe_sz);
+    if (!tt_peek_copy(&snap, a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     snap.cbSize = cb;
     if ((snap.dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) || cb < actctx_min_size<ACTCTXW_>(snap.dwFlags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = cb >= sizeof(ACTCTXW_) && (snap.dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!snap.lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (snap.lpSource && !tt_safe_cwcsnlen(snap.lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    std::u16string src_s, adir_s, res_s;
+    if (snap.lpSource && !snap_guest_wstr(snap.lpSource, 4096, src_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCWSTR adir = (snap.dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && cb >= offsetof(ACTCTXW_, lpAssemblyDirectory) + sizeof(snap.lpAssemblyDirectory) ? snap.lpAssemblyDirectory : nullptr;
-    if (adir && !tt_safe_cwcsnlen(adir, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (adir && !snap_guest_wstr(adir, 4096, adir_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCWSTR res = (snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && cb >= offsetof(ACTCTXW_, lpResourceName) + sizeof(snap.lpResourceName) ? snap.lpResourceName : nullptr;
     if ((snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && !res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (res && ((uintptr_t)res >> 16) && !tt_safe_cwcsnlen(res, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    return create(snap.lpSource, mod, mod ? snap.hModule : nullptr, res, adir, (snap.dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
+    bool res_is_str = res && ((uintptr_t)res >> 16);
+    if (res_is_str && !snap_guest_wstr(res, 256, res_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    return create(snap.lpSource ? (LPCWSTR)src_s.c_str() : nullptr, mod, mod ? snap.hModule : nullptr,
+                  res_is_str ? (LPCWSTR)res_s.c_str() : res,
+                  adir ? (LPCWSTR)adir_s.c_str() : nullptr,
+                  (snap.dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
 }
 static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!tt_mem_readable(a, sizeof(ULONG))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     ULONG cb = 0;
-    memcpy(&cb, a, sizeof cb);
+    if (!tt_peek_copy(&cb, a, sizeof cb)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     if (cb < offsetof(ACTCTXA_, lpSource) + sizeof(a->lpSource)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     size_t probe_sz = cb < sizeof(ACTCTXA_) ? cb : sizeof(ACTCTXA_);
     if (!tt_mem_readable(a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     ACTCTXA_ snap = {};
-    memcpy(&snap, a, probe_sz);
+    if (!tt_peek_copy(&snap, a, probe_sz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     snap.cbSize = cb;
     if ((snap.dwFlags & ~0xFFu /* ACTCTX_FLAGS_ALL */) || cb < actctx_min_size<ACTCTXA_>(snap.dwFlags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = cb >= sizeof(ACTCTXA_) && (snap.dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     if (!snap.lpSource && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (snap.lpSource && !tt_safe_cstrnlen(snap.lpSource, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    std::string src_s, adir_s, res_s;
+    if (snap.lpSource && !snap_guest_cstr(snap.lpSource, 4096, src_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCSTR adira = (snap.dwFlags & ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID) && cb >= offsetof(ACTCTXA_, lpAssemblyDirectory) + sizeof(snap.lpAssemblyDirectory) ? snap.lpAssemblyDirectory : nullptr;
-    if (adira && !tt_safe_cstrnlen(adira, 4096, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    if (adira && !snap_guest_cstr(adira, 4096, adir_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     LPCSTR resa = (snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && cb >= offsetof(ACTCTXA_, lpResourceName) + sizeof(snap.lpResourceName) ? snap.lpResourceName : nullptr;
     if ((snap.dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && !resa) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (resa && ((uintptr_t)resa >> 16) && !tt_safe_cstrnlen(resa, 256, nullptr)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
-    WCHAR *src = snap.lpSource ? tt_acp2w(snap.lpSource, -1) : nullptr;
-    WCHAR *adir = adira ? tt_acp2w(adira, -1) : nullptr;
-    WCHAR *res = resa && ((uintptr_t)resa >> 16) ? tt_acp2w(resa, -1) : (WCHAR *)resa;
+    bool res_is_str = resa && ((uintptr_t)resa >> 16);
+    if (res_is_str && !snap_guest_cstr(resa, 256, res_s)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    WCHAR *src = snap.lpSource ? tt_acp2w(src_s.c_str(), -1) : nullptr;
+    WCHAR *adir = adira ? tt_acp2w(adir_s.c_str(), -1) : nullptr;
+    WCHAR *res = res_is_str ? tt_acp2w(res_s.c_str(), -1) : (WCHAR *)resa;
+    if ((snap.lpSource && !src) || (adira && !adir) || (res_is_str && !res)) {
+        if (res_is_str) free(res);
+        free(adir);
+        free(src);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     HANDLE h = create(src, mod, mod ? snap.hModule : nullptr, res, adir, (snap.dwFlags & ACTCTX_FLAG_SET_PROCESS_DEFAULT) != 0);
-    if (resa && ((uintptr_t)resa >> 16)) free(res);
+    if (res_is_str) free(res);
     free(adir);
     free(src);
     return h;
@@ -3040,6 +3088,7 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
     if (!v) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
     WCHAR *w = tt_u2w(v, -1);
     free(v);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     SIZE_T n = tt_wcslen(w);
     if (written) *written = n + 1;
     /* Win11 26100 accepts size == n and writes the NUL at buf[n]; probe full (n + 1) WCHARs so page-end/bad buf never crashes host. */
