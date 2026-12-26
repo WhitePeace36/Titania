@@ -66,13 +66,13 @@ bool parse(const void *p, Format *f)
     case TAG_ALAW: case TAG_MULAW:
         return w.bits == 8 && w.ch <= 2 && w.align == w.ch;
     case TAG_IMA: {
-        if (!tt_peek_copy(&w, p, sizeof w)) return false;
+        if (!tt_peek_copy(&w.cb, (const BYTE *)p + 16, 2)) return false;
         if (w.bits != 4 || w.ch > 2 || w.cb < 2 || w.align <= 4 * w.ch || (w.align - 4 * w.ch) % (4 * w.ch)) return false;
         if (!tt_peek_copy(&f->spb, (const BYTE *)p + 18, 2)) return false;
         return f->spb == (w.align - 4 * w.ch) * 8 / (4 * w.ch) + 1;
     }
     case TAG_MSADPCM: {
-        if (!tt_peek_copy(&w, p, sizeof w)) return false;
+        if (!tt_peek_copy(&w.cb, (const BYTE *)p + 16, 2)) return false;
         if (w.bits != 4 || w.ch > 2 || w.cb < 4 || w.align <= 7 * w.ch) return false;
         if (!tt_peek_copy(&f->spb, (const BYTE *)p + 18, 2) || !tt_peek_copy(&f->ncoef, (const BYTE *)p + 20, 2)) return false;
         if (!f->ncoef || f->ncoef > 32 || w.cb < 4 + 4 * f->ncoef) return false;

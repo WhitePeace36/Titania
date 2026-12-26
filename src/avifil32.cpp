@@ -4366,8 +4366,8 @@ HRESULT EditableStreamImpl::edit_paste(LONG *plPos, LONG *plLength, IAVIStream_ 
         return lock_err;
     }
     release_segs(to_release);
-    *plPos = out_pos;
-    if (plLength) *plLength = (LONG)paste_len;
+    if (!tt_poke(plPos, out_pos)) return AVIERR_BADPARAM_;
+    if (plLength && !tt_poke(plLength, (LONG)paste_len)) return AVIERR_BADPARAM_;
     return AVIERR_OK_;
 }
 

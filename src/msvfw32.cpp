@@ -1039,13 +1039,18 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         if (!dib_image_bytes(icc->lpbiInput, &in_bytes, &in_stride, &iw, &ih)) return ICERR_BADFORMAT_;
         uint64_t max_rle = 2ull * (uint64_t)iw * (uint64_t)ih + 2ull * (uint64_t)ih + 4ull;
         if (max_rle > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
-        if (!tt_mem_readable(icc->lpInput, in_bytes) || !tt_mem_writable(icc->lpOutput, (size_t)max_rle))
+        if (!icc->lpOutput || !tt_mem_readable(icc->lpInput, in_bytes))
             return ICERR_BADPARAM_;
+        uint8_t *tmp = (uint8_t *)malloc((size_t)max_rle);
+        if (!tmp) return ICERR_MEMORY_;
         bool in_td = icc->lpbiInput->biHeight < 0;
-        size_t written = encode_rle8((const uint8_t *)icc->lpInput, iw, ih, in_stride, in_td, (uint8_t *)icc->lpOutput);
+        size_t written = encode_rle8((const uint8_t *)icc->lpInput, iw, ih, in_stride, in_td, tmp);
+        bool ok = tt_poke_copy(icc->lpOutput, tmp, written);
+        free(tmp);
+        if (!ok) return ICERR_BADPARAM_;
         if (tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) tt_poke(&biOut->biSizeImage, (DWORD)written);
-        if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_ | 0x00000002u /* AVIIF_TWOCC */;
-        if (icc->lpckid) *icc->lpckid = mk_fourcc('0', '0', 'd', 'c');
+        if (icc->lpdwFlags) (void)tt_poke(icc->lpdwFlags, (DWORD)(AVIIF_KEYFRAME_ | 0x00000002u /* AVIIF_TWOCC */));
+        if (icc->lpckid) (void)tt_poke(icc->lpckid, mk_fourcc('0', '0', 'd', 'c'));
         return ICERR_OK_;
     }
     default:

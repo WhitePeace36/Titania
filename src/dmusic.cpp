@@ -7036,8 +7036,8 @@ public:
                 }
             }
         }
+        if (!tt_poke(ppNewPath, static_cast<IDirectMusicAudioPath_ *>(ap))) return E_POINTER;
         ap_refs.give(ap);
-        *ppNewPath = ap;
         return S_OK;
     }
     HRESULT WINAPI SetDefaultAudioPath(IDirectMusicAudioPath_ *pAudioPath) override

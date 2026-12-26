@@ -568,10 +568,11 @@ class D3DRMArray final : public ID3DRMArray {
     GUID iid_;
     std::vector<tt::IUnknown *> items_;
 public:
-    D3DRMArray(const GUID &iid, std::vector<tt::IUnknown *> items) : iid_(iid), items_(std::move(items))
+    D3DRMArray(const GUID &iid, std::vector<tt::IUnknown *> &&items) : iid_(iid), items_(std::move(items))
     {
         g_dll_objects.fetch_add(1, std::memory_order_relaxed);
     }
+    const std::vector<tt::IUnknown *> &items() const { return items_; }
     ~D3DRMArray()
     {
         for (auto *p : items_) if (p) tt::com_release_safe(p);
@@ -620,9 +621,9 @@ static HRESULT d3drm_make_array(const GUID &iid, const std::vector<ComBox<T>> &s
             raw.push_back(e->ptr);
         }
     }
-    auto *a = new (std::nothrow) D3DRMArray(iid, raw);
+    auto *a = new (std::nothrow) D3DRMArray(iid, std::move(raw));
     if (!a) return E_OUTOFMEMORY;
-    for (auto *p : raw) refs.give(p);
+    for (auto *p : a->items()) refs.give(p);
     if (!tt_poke(out, static_cast<ID3DRMArray *>(a))) { a->Release(); return E_INVALIDARG; }
     return D3DRM_OK_;
 }
@@ -661,11 +662,12 @@ class D3DRMPickedArray final : public ID3DRMPickedArray {
     bool is_v2_;
     std::vector<D3DRMPickEntry> entries_;
 public:
-    D3DRMPickedArray(const GUID &iid, bool is_v2, std::vector<D3DRMPickEntry> entries)
+    D3DRMPickedArray(const GUID &iid, bool is_v2, std::vector<D3DRMPickEntry> &&entries)
         : iid_(iid), is_v2_(is_v2), entries_(std::move(entries))
     {
         g_dll_objects.fetch_add(1, std::memory_order_relaxed);
     }
+    const std::vector<D3DRMPickEntry> &entries() const { return entries_; }
     ~D3DRMPickedArray()
     {
         for (auto &e : entries_) {
@@ -710,9 +712,9 @@ public:
                 refs.hold(e.frame, d3drm_rel_unk);
                 fitems.push_back(e.frame);
             }
-            farr = new (std::nothrow) D3DRMArray(IID_IDirect3DRMFrameArray_, fitems);
+            farr = new (std::nothrow) D3DRMArray(IID_IDirect3DRMFrameArray_, std::move(fitems));
             if (!farr) return E_OUTOFMEMORY;
-            for (auto *p : fitems) refs.give(p);
+            for (auto *p : static_cast<D3DRMArray *>(farr)->items()) refs.give(p);
             refs.hold(farr, d3drm_rel_unk);
         }
         tt::IUnknown *vis_out = nullptr;
@@ -720,15 +722,14 @@ public:
             refs.hold(e.visual, d3drm_rel_unk);
             vis_out = e.visual;
         }
-        if (visual && vis_out) {
-            if (!tt_poke(visual, vis_out)) return E_INVALIDARG;
-            refs.give(vis_out);
-        }
-        if (frame_array && farr) {
-            if (!tt_poke(frame_array, farr)) return E_INVALIDARG;
-            refs.give(farr);
-        }
         if (pick_desc && !tt_poke_copy(pick_desc, &e.desc, dsz)) return E_INVALIDARG;
+        if (visual && vis_out && !tt_poke(visual, vis_out)) return E_INVALIDARG;
+        if (frame_array && farr && !tt_poke(frame_array, farr)) {
+            if (visual && vis_out) (void)tt_poke(visual, (tt::IUnknown *)nullptr);
+            return E_INVALIDARG;
+        }
+        if (vis_out) refs.give(vis_out);
+        if (farr) refs.give(farr);
         return D3DRM_OK_;
     }
 };
@@ -4534,9 +4535,9 @@ public:
                     hits.push_back(e);
                 }
             }
-            auto *arr = new (std::nothrow) D3DRMPickedArray(IID_IDirect3DRMPicked2Array_, true, hits);
+            auto *arr = new (std::nothrow) D3DRMPickedArray(IID_IDirect3DRMPicked2Array_, true, std::move(hits));
             if (!arr) return E_OUTOFMEMORY;
-            for (const auto &e : hits) { refs.give(e.frame); refs.give(e.visual); }
+            for (const auto &e : arr->entries()) { refs.give(e.frame); refs.give(e.visual); }
             if (!tt_poke(out, static_cast<ID3DRMPickedArray *>(arr))) { arr->Release(); return D3DRMERR_BADVALUE_; }
             return D3DRM_OK_;
         }
@@ -5192,10 +5193,14 @@ class D3DRM_D3DDevice1 final {
         if (h) {
             tt::UnwindUndo h_undo(h, [](void *p) { static_cast<SurfHolder *>(p)->drop(); });
             if (h->ptr) {
-                HRESULT hr = d3drm_qi_safe(h->ptr, IID_IDirect3D1_, out);
+                void *q = nullptr;
+                HRESULT hr = d3drm_qi_safe(h->ptr, IID_IDirect3D1_, &q);
                 h_undo.end();
                 h->drop();
-                if (SUCCEEDED(hr) && *out) return S_OK;
+                if (SUCCEEDED(hr) && q) {
+                    if (!tt_poke(out, q)) { tt::com_release_safe((tt::IUnknown *)q); return E_POINTER; }
+                    return S_OK;
+                }
             } else {
                 h_undo.end();
                 h->drop();
@@ -5529,6 +5534,8 @@ public:
         {
             if (!clip || !tt_probe_com_iface(clip, 3, true) || w <= 0 || h <= 0) return D3DRMERR_BADVALUE_;
             tt::CallRefs refs;
+            d->addref();
+            refs.hold(d, [](void *p) { static_cast<D3DRMDevice *>(p)->release(); });
             tt::IUnknown *dd = nullptr, *prim = nullptr, *rt = nullptr;
             typedef HRESULT (WINAPI *ddc_t)(GUID *, void **, void *);
             static void *s_ddc = nullptr;
@@ -5650,6 +5657,8 @@ public:
             if (!dd || !surf || !tt_probe_com_iface(dd, 3, true) || !tt_probe_com_iface(surf, 3, true))
                 return D3DRMERR_BADDEVICE_;
             tt::CallRefs refs;
+            d->addref();
+            refs.hold(d, [](void *p) { static_cast<D3DRMDevice *>(p)->release(); });
             D3DRM_DDSD1_ sd{};
             sd.dwSize = D3DRM_SD1_SIZE;
             DWORD w = 0, h = 0;

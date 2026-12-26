@@ -501,6 +501,37 @@ static void test_vfw(void)
         CHECK(fnSend(h_mrle, 0x501E /* ICM_GETDEFAULTQUALITY */, (DWORD_PTR)bad, 0) != 0, "H15M-7 MRLE GETDEFAULTQUALITY bad");
         CHECK(fnSend(h_mrle, 0x400D /* ICM_DECOMPRESS */, (DWORD_PTR)bad, 64) != 0, "H15M-7 MRLE DECOMPRESS bad");
         CHECK(fnSend(h_mrle, 0x4008 /* ICM_COMPRESS */, (DWORD_PTR)bad, 64) != 0, "H15M-7 MRLE COMPRESS bad");
+        /* Review fix #1: MRLE ICM_COMPRESS must allow output buffer smaller than worst-case max_rle when compressed output fits */
+        {
+            struct { BITMAPINFOHEADER h; RGBQUAD pal[256]; } bi_in, bi_out;
+            memset(&bi_in, 0, sizeof(bi_in));
+            bi_in.h.biSize = sizeof(BITMAPINFOHEADER);
+            bi_in.h.biWidth = 32; bi_in.h.biHeight = 1; bi_in.h.biPlanes = 1; bi_in.h.biBitCount = 8;
+            bi_in.h.biCompression = BI_RGB; bi_in.h.biSizeImage = 32;
+            bi_out = bi_in;
+            bi_out.h.biCompression = BI_RLE8;
+            bi_out.h.biSizeImage = 0;
+            BYTE src_pix[32];
+            memset(src_pix, 7, sizeof(src_pix));
+            /* 64-byte output buffer immediately before NOACCESS page (max_rle = 70 > 64, actual RLE8 = 4 bytes) */
+            BYTE *small_out = guard_pair + 4096 - 64;
+            DWORD flags = 0, ckid = 0;
+            struct {
+                DWORD dwFlags;
+                BITMAPINFOHEADER *lpbiOutput; void *lpOutput;
+                BITMAPINFOHEADER *lpbiInput;  void *lpInput;
+                DWORD *lpckid; DWORD *lpdwFlags;
+                LONG lFrameNum; DWORD dwFrameSize; DWORD dwQuality;
+                BITMAPINFOHEADER *lpbiPrev; void *lpPrev;
+            } icc;
+            memset(&icc, 0, sizeof(icc));
+            icc.lpbiOutput = &bi_out.h; icc.lpOutput = small_out;
+            icc.lpbiInput = &bi_in.h;   icc.lpInput = src_pix;
+            icc.lpckid = &ckid;         icc.lpdwFlags = &flags;
+            LRESULT mr = fnSend(h_mrle, 0x4008 /* ICM_COMPRESS */, (DWORD_PTR)&icc, sizeof(icc));
+            CHECK(mr == 0 && bi_out.h.biSizeImage > 0 && bi_out.h.biSizeImage <= 64,
+                  "R1-1 MRLE small output buf mr=%ld sz=%u", (long)mr, bi_out.h.biSizeImage);
+        }
         CHECK(fnImgComp(h_mrle, 0, bad, NULL, NULL, 7500, NULL) == NULL, "H15M-7 ICImageCompress bad lpbiIn");
         fnClose(h_mrle);
     }
@@ -793,6 +824,44 @@ static void CDECL d3drm_load_cb_unmap(void *obj, GUID *iid, void *arg)
     }
 }
 
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    void *dev_to_release;
+    int desc_called;
+} FakeDdSurf;
+static HRESULT WINAPI fdds_QI(FakeDdSurf *s, const GUID *r, void **o) { (void)s;(void)r; if(o)*o=NULL; return E_NOINTERFACE; }
+static ULONG WINAPI fdds_AddRef(FakeDdSurf *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI fdds_Release(FakeDdSurf *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static HRESULT WINAPI fdds_GetAttached(FakeDdSurf *s, void *c, void **o) { (void)s;(void)c; if(o)*o=NULL; return E_FAIL; }
+typedef struct {
+    DWORD dwSize, dwFlags, dwHeight, dwWidth;
+    LONG lPitch;
+    DWORD dwBackBufferCount, dwMipMapCount, dwAlphaBitDepth, dwReserved;
+    void *lpSurface;
+    DWORD ck[8];
+    DWORD pf[8];
+    DWORD caps[4];
+    DWORD dwTextureStage;
+} D3DRM_DDSD1_T;
+static HRESULT WINAPI fdds_GetDesc(FakeDdSurf *s, D3DRM_DDSD1_T *sd)
+{
+    s->desc_called++;
+    if (s->dev_to_release) {
+        void *d = s->dev_to_release;
+        s->dev_to_release = NULL;
+        typedef ULONG (WINAPI *pRel)(void *);
+        void **dvt = *(void ***)d;
+        ((pRel)dvt[2])(d);
+    }
+    if (sd) {
+        sd->dwFlags = 7; sd->dwHeight = 16; sd->dwWidth = 16;
+        sd->caps[0] = 0x00002000u; /* DDSCAPS_3DDEVICE */
+    }
+    return S_OK;
+}
+static void *g_fdds_vtbl[32];
+
 static void test_d3drm(void)
 {
     HMODULE hm = LoadLibraryA("d3drm.dll");
@@ -851,6 +920,28 @@ static void test_d3drm(void)
             typedef HRESULT (WINAPI *pCreateDevSurf)(void *, GUID *, void *, void *, void **);
             hr = ((pCreateDevSurf)vt1[15])(drm1, NULL, &fake_obj, &fake_obj, &dev);
             CHECK(FAILED(hr) && dev == NULL, "H15M-14 CreateDeviceFromSurface non-exec vtable hr=0x%lx", (unsigned long)hr);
+
+            /* Review fix #5: D3DRMDevice::InitFromSurface self-pin when GetSurfaceDesc releases device */
+            {
+                typedef HRESULT (WINAPI *pCreateDev)(void *, DWORD, DWORD, void **);
+                typedef HRESULT (WINAPI *pInitFromSurf)(void *, GUID *, void *, void *);
+                void *sdev = NULL;
+                if (SUCCEEDED(((pCreateDev)vt1[14])(drm1, 16, 16, &sdev)) && sdev) {
+                    memset(g_fdds_vtbl, 0, sizeof(g_fdds_vtbl));
+                    g_fdds_vtbl[0] = (void *)fdds_QI;
+                    g_fdds_vtbl[1] = (void *)fdds_AddRef;
+                    g_fdds_vtbl[2] = (void *)fdds_Release;
+                    g_fdds_vtbl[12] = (void *)fdds_GetAttached;
+                    g_fdds_vtbl[22] = (void *)fdds_GetDesc;
+                    FakeDdSurf fsurf = { g_fdds_vtbl, 1, sdev, 0 };
+                    void **sdvt = *(void ***)sdev;
+                    /* ID3DRMDevice3::InitFromSurface is slot 35 */
+                    hr = ((pInitFromSurf)sdvt[35])(sdev, NULL, &fsurf, &fsurf);
+                    CHECK(SUCCEEDED(hr) && fsurf.desc_called == 1 && fsurf.refs == 1,
+                          "R1-5 InitFromSurface self-pin hr=0x%lx called=%d refs=%ld",
+                          (unsigned long)hr, fsurf.desc_called, (long)fsurf.refs);
+                }
+            }
 
             /* H15M-32: D3DViewportImpl::GetBackground / GetBackgroundDepth unprobed out-ptrs */
             typedef HRESULT (WINAPI *pCreateDev)(void *, DWORD, DWORD, void **);
