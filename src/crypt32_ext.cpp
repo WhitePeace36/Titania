@@ -1985,11 +1985,10 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
     if (mtype == 2 /* CMSG_SIGNED */ && pVerifyPara) {
         auto ver_sig = api<BOOL (WINAPI *)(void *, DWORD, const BYTE *, DWORD, BYTE *, DWORD *, const CERT_CONTEXT **)>("crypt32", "CryptVerifyMessageSignature");
         if (ver_sig) {
-            BOOL ok = ver_sig(pVerifyPara, dwSignerIndex, pbEncodedBlob, cbEncodedBlob, pbDecoded, pcbDecoded, ppSignerCert);
-            DWORD e = tt_get_last_error();
-            if (ok && pdwInnerContentType) *pdwInnerContentType = query_inner_type();
+            DWORD inner_type = pdwInnerContentType ? query_inner_type() : 0;
             close_msg(hmsg);
-            tt_set_last_error(ok ? 0 : e);
+            BOOL ok = ver_sig(pVerifyPara, dwSignerIndex, pbEncodedBlob, cbEncodedBlob, pbDecoded, pcbDecoded, ppSignerCert);
+            if (ok && pdwInnerContentType) *pdwInnerContentType = inner_type;
             return ok;
         }
     }
@@ -1997,11 +1996,10 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
     if (mtype == 3 /* CMSG_ENVELOPED */ && pDecryptPara) {
         auto dec_env = api<BOOL (WINAPI *)(void *, const BYTE *, DWORD, BYTE *, DWORD *, const CERT_CONTEXT **)>("crypt32", "CryptDecryptMessage");
         if (dec_env) {
-            BOOL ok = dec_env(pDecryptPara, pbEncodedBlob, cbEncodedBlob, pbDecoded, pcbDecoded, ppXchgCert);
-            DWORD e = tt_get_last_error();
-            if (ok && pdwInnerContentType) *pdwInnerContentType = query_inner_type();
+            DWORD inner_type = pdwInnerContentType ? query_inner_type() : 0;
             close_msg(hmsg);
-            tt_set_last_error(ok ? 0 : e);
+            BOOL ok = dec_env(pDecryptPara, pbEncodedBlob, cbEncodedBlob, pbDecoded, pcbDecoded, ppXchgCert);
+            if (ok && pdwInnerContentType) *pdwInnerContentType = inner_type;
             return ok;
         }
     }

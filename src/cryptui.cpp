@@ -965,67 +965,70 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
             }
             if (!pw_copy.empty()) explicit_bzero(pw_copy.data(), pw_copy.size() * sizeof(WCHAR));
         } else {
-            auto pQuery = c32_fn<query_obj_t>("CryptQueryObject");
-            bool queried = false;
-            if (pQuery) {
-                DWORD ct = 0;
-                void *qstore = nullptr;
-                const void *qctx = nullptr;
-                constexpr DWORD CERT_QUERY_OBJ_BLOB_ = 2u;
-                constexpr DWORD CERT_QUERY_CONTENT_ALL_ = 0x3FFFu;
-                constexpr DWORD CERT_QUERY_FORMAT_ALL_  = 0x000Eu;
-                if (pQuery(CERT_QUERY_OBJ_BLOB_, &blob, CERT_QUERY_CONTENT_ALL_, CERT_QUERY_FORMAT_ALL_,
-                           0, nullptr, &ct, nullptr, &qstore, nullptr, &qctx)) {
-                    queried = true;
-                    bool allowed = true;
-                    if (allow) {
-                        if (qstore && !store_matches_allow_flags(qstore, allow)) allowed = false;
-                        if (qctx && ((ct == 1 /* CERT */ && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CERT_)) ||
-                                     (ct == 3 /* CRL */  && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CRL_)) ||
-                                     (ct == 2 /* CTL */  && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CTL_))))
-                            allowed = false;
-                    }
-                    if (!allowed) {
-                        tt_set_last_error(E_INVALIDARG_U32_);
-                    } else {
-                        if (qstore) ok = copy_store_contents(qstore, dest) ? TRUE : FALSE;
+            using mk_crl_t = const cr::CRL_CONTEXT *(WINAPI *)(DWORD, const BYTE *, DWORD);
+            using mk_ctl_t = const cr::CTL_CONTEXT *(WINAPI *)(DWORD, const BYTE *, DWORD);
+            auto pMkCtl = c32_fn<mk_ctl_t>("CertCreateCTLContext");
+            if (const cr::CTL_CONTEXT *ctl = pMkCtl ? pMkCtl(0x00010001u, blob.pbData, blob.cbData) : nullptr) {
+                /* Check CTL before CryptQueryObject because DER CTLs are PKCS#7 SignedData (ct == 8) */
+                if (allow && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CTL_))
+                    tt_set_last_error(E_INVALIDARG_U32_);
+                else
+                    ok = pAddCtl && pAddCtl(dest, ctl, CERT_ADD_REPLACE_EXISTING_, nullptr);
+                if (auto pF = c32_fn<free_ctl_t>("CertFreeCTLContext")) pF(ctl);
+            } else {
+                auto pQuery = c32_fn<query_obj_t>("CryptQueryObject");
+                bool queried = false;
+                if (pQuery) {
+                    DWORD ct = 0;
+                    void *qstore = nullptr;
+                    const void *qctx = nullptr;
+                    constexpr DWORD CERT_QUERY_OBJ_BLOB_ = 2u;
+                    constexpr DWORD CERT_QUERY_CONTENT_ALL_ = 0x3FFFu;
+                    constexpr DWORD CERT_QUERY_FORMAT_ALL_  = 0x000Eu;
+                    if (pQuery(CERT_QUERY_OBJ_BLOB_, &blob, CERT_QUERY_CONTENT_ALL_, CERT_QUERY_FORMAT_ALL_,
+                               0, nullptr, &ct, nullptr, &qstore, nullptr, &qctx)) {
+                        queried = true;
+                        bool allowed = true;
+                        if (allow) {
+                            if (qstore && !store_matches_allow_flags(qstore, allow)) allowed = false;
+                            if (qctx && ((ct == 1 /* CERT */ && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CERT_)) ||
+                                         (ct == 3 /* CRL */  && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CRL_)) ||
+                                         (ct == 2 /* CTL */  && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CTL_))))
+                                allowed = false;
+                        }
+                        if (!allowed) {
+                            tt_set_last_error(E_INVALIDARG_U32_);
+                        } else {
+                            if (qstore) ok = copy_store_contents(qstore, dest) ? TRUE : FALSE;
+                            if (qctx) {
+                                if (ct == 1 /* CERT */)
+                                    ok = pAddCert(dest, (const cr::CERT_CONTEXT *)qctx, CERT_ADD_REPLACE_EXISTING_, nullptr);
+                                else if (ct == 3 /* CRL */)
+                                    ok = pAddCrl && pAddCrl(dest, (const cr::CRL_CONTEXT *)qctx, CERT_ADD_REPLACE_EXISTING_, nullptr);
+                                else if (ct == 2 /* CTL */)
+                                    ok = pAddCtl && pAddCtl(dest, (const cr::CTL_CONTEXT *)qctx, CERT_ADD_REPLACE_EXISTING_, nullptr);
+                            }
+                        }
+                        if (qstore) pCloseStore(qstore, 0);
                         if (qctx) {
-                            if (ct == 1 /* CERT */)
-                                ok = pAddCert(dest, (const cr::CERT_CONTEXT *)qctx, CERT_ADD_REPLACE_EXISTING_, nullptr);
-                            else if (ct == 3 /* CRL */)
-                                ok = pAddCrl && pAddCrl(dest, (const cr::CRL_CONTEXT *)qctx, CERT_ADD_REPLACE_EXISTING_, nullptr);
-                            else if (ct == 2 /* CTL */)
-                                ok = pAddCtl && pAddCtl(dest, (const cr::CTL_CONTEXT *)qctx, CERT_ADD_REPLACE_EXISTING_, nullptr);
+                            if (ct == 1) { if (auto pF = c32_fn<free_cert_t>("CertFreeCertificateContext")) pF((const cr::CERT_CONTEXT *)qctx); }
+                            else if (ct == 3) { if (auto pF = c32_fn<free_crl_t>("CertFreeCRLContext")) pF((const cr::CRL_CONTEXT *)qctx); }
+                            else if (ct == 2) { if (auto pF = c32_fn<free_ctl_t>("CertFreeCTLContext")) pF((const cr::CTL_CONTEXT *)qctx); }
                         }
                     }
-                    if (qstore) pCloseStore(qstore, 0);
-                    if (qctx) {
-                        if (ct == 1) { if (auto pF = c32_fn<free_cert_t>("CertFreeCertificateContext")) pF((const cr::CERT_CONTEXT *)qctx); }
-                        else if (ct == 3) { if (auto pF = c32_fn<free_crl_t>("CertFreeCRLContext")) pF((const cr::CRL_CONTEXT *)qctx); }
-                        else if (ct == 2) { if (auto pF = c32_fn<free_ctl_t>("CertFreeCTLContext")) pF((const cr::CTL_CONTEXT *)qctx); }
-                    }
                 }
-            }
-            if (!queried) {
-                DWORD qerr = tt_get_last_error();
-                using mk_crl_t = const cr::CRL_CONTEXT *(WINAPI *)(DWORD, const BYTE *, DWORD);
-                using mk_ctl_t = const cr::CTL_CONTEXT *(WINAPI *)(DWORD, const BYTE *, DWORD);
-                auto pMkCrl = c32_fn<mk_crl_t>("CertCreateCRLContext");
-                auto pMkCtl = c32_fn<mk_ctl_t>("CertCreateCTLContext");
-                if (const cr::CRL_CONTEXT *crl = pMkCrl ? pMkCrl(X509_ASN_ENCODING_, blob.pbData, blob.cbData) : nullptr) {
-                    if (allow && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CRL_))
-                        tt_set_last_error(E_INVALIDARG_U32_);
-                    else
-                        ok = pAddCrl && pAddCrl(dest, crl, CERT_ADD_REPLACE_EXISTING_, nullptr);
-                    if (auto pF = c32_fn<free_crl_t>("CertFreeCRLContext")) pF(crl);
-                } else if (const cr::CTL_CONTEXT *ctl = pMkCtl ? pMkCtl(0x00010001u, blob.pbData, blob.cbData) : nullptr) {
-                    if (allow && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CTL_))
-                        tt_set_last_error(E_INVALIDARG_U32_);
-                    else
-                        ok = pAddCtl && pAddCtl(dest, ctl, CERT_ADD_REPLACE_EXISTING_, nullptr);
-                    if (auto pF = c32_fn<free_ctl_t>("CertFreeCTLContext")) pF(ctl);
-                } else {
-                    tt_set_last_error(qerr);
+                if (!queried) {
+                    DWORD qerr = tt_get_last_error();
+                    auto pMkCrl = c32_fn<mk_crl_t>("CertCreateCRLContext");
+                    if (const cr::CRL_CONTEXT *crl = pMkCrl ? pMkCrl(X509_ASN_ENCODING_, blob.pbData, blob.cbData) : nullptr) {
+                        if (allow && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CRL_))
+                            tt_set_last_error(E_INVALIDARG_U32_);
+                        else
+                            ok = pAddCrl && pAddCrl(dest, crl, CERT_ADD_REPLACE_EXISTING_, nullptr);
+                        if (auto pF = c32_fn<free_crl_t>("CertFreeCRLContext")) pF(crl);
+                    } else {
+                        tt_set_last_error(qerr);
+                    }
                 }
             }
         }

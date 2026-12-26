@@ -423,6 +423,21 @@ static void test_h15h_14_enum_stop_false(void)
 /* ==================================================================
  * 5. H15H-15 (crypt32_ext.cpp): CryptDecodeMessage pdwInnerContentType & CMSG_ENVELOPED ppXchgCert
  * ================================================================== */
+static PCCERT_CONTEXT WINAPI decode_msg_signer_seh_cb(void *pvArg, DWORD enc, PCERT_INFO pInfo, HCERTSTORE hStore)
+{
+    (void)pvArg; (void)enc; (void)pInfo; (void)hStore;
+    RaiseException(0xE0001515u, 0, 0, NULL);
+    return NULL;
+}
+
+struct dec_msg_seh_arg { CRYPT_VERIFY_MESSAGE_PARA *vp; const BYTE *blob; DWORD cb; };
+static void call_decode_msg_seh(void *p)
+{
+    struct dec_msg_seh_arg *a = (struct dec_msg_seh_arg *)p;
+    DWORD mt = 0, it = 0, dcb = 0;
+    CryptDecodeMessage(CMSG_SIGNED_FLAG, NULL, a->vp, 0, a->blob, a->cb, 0, &mt, &it, NULL, &dcb, NULL, NULL);
+}
+
 static void test_h15h_15_crypt_decode_message(PCCERT_CONTEXT cert)
 {
     /* Case A: verified CMSG_SIGNED with embedded cert & inner CMSG_DATA */
@@ -460,6 +475,19 @@ static void test_h15h_15_crypt_decode_message(PCCERT_CONTEXT cert)
           ok, (unsigned long)mtype, (unsigned long)inner, (unsigned long)dec_cb, (unsigned long)GetLastError());
     if (xchg) CertFreeCertificateContext(xchg);
     if (signer) CertFreeCertificateContext(signer);
+
+    /* Case A2 (R1): SEH unwind out of pfnGetSignerCertificate must close hmsg before calling ver_sig */
+    {
+        CRYPT_VERIFY_MESSAGE_PARA vp_seh;
+        memset(&vp_seh, 0, sizeof(vp_seh));
+        vp_seh.cbSize = sizeof(vp_seh);
+        vp_seh.dwMsgAndCertEncodingType = PKCS_7_ASN_ENCODING | X509_ASN_ENCODING;
+        vp_seh.pfnGetSignerCertificate = decode_msg_signer_seh_cb;
+        struct dec_msg_seh_arg darg = { &vp_seh, signed_buf, signed_cb };
+        struct seh_ctx sctx = { 0 };
+        CHECK(seh_call(call_decode_msg_seh, &darg, &sctx) == 1 && sctx.code == 0xE0001515u,
+              "H15H-15 SEH unwind out of pfnGetSignerCertificate code=0x%lx", (unsigned long)sctx.code);
+    }
 
     /* Case B: unverified CMSG_SIGNED with non-CMSG_DATA inner OID (szOID_RSA_digestedData = CMSG_HASHED = 5) */
     CMSG_SIGNED_ENCODE_INFO sei;
@@ -857,11 +885,12 @@ static void test_h15h_25_cryptui_import_allow(PCCERT_CONTEXT cert)
     CHECK(pImp != NULL, "GetProcAddress(CryptUIWizImport)");
     if (!pImp) return;
 
-    WCHAR tdir[MAX_PATH], cer_path[MAX_PATH], crl_path[MAX_PATH], pfx_path[MAX_PATH];
+    WCHAR tdir[MAX_PATH], cer_path[MAX_PATH], crl_path[MAX_PATH], ctl_path[MAX_PATH], pfx_path[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, tdir);
     if (!n) return;
     swprintf(cer_path, MAX_PATH, L"%ls\\h15h25.cer", tdir);
     swprintf(crl_path, MAX_PATH, L"%ls\\h15h25.crl", tdir);
+    swprintf(ctl_path, MAX_PATH, L"%ls\\h15h25.ctl", tdir);
     swprintf(pfx_path, MAX_PATH, L"%ls\\h15h25.pfx", tdir);
 
     CHECK(write_file_bytes(cer_path, cert->pbCertEncoded, cert->cbCertEncoded), "H15H-25 write .cer");
@@ -880,6 +909,40 @@ static void test_h15h_25_cryptui_import_allow(PCCERT_CONTEXT cert)
     BOOL crl_ready = (chk_crl != NULL) && write_file_bytes(crl_path, minimal_crl_der, sizeof(minimal_crl_der));
     if (chk_crl) CertFreeCRLContext(chk_crl);
     CHECK(crl_ready, "H15H-25 write .crl");
+
+    /* Build minimal DER CTL via CryptMsgEncodeAndSignCTL (R1: must not be shadowed by CryptQueryObject ct==8) */
+    BOOL ctl_ready = FALSE;
+    {
+        static BYTE ctl_hash[20] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+        CTL_ENTRY ent;
+        memset(&ent, 0, sizeof(ent));
+        ent.SubjectIdentifier.cbData = sizeof(ctl_hash);
+        ent.SubjectIdentifier.pbData = ctl_hash;
+        LPSTR usage_oid = (LPSTR)szOID_PKIX_KP_SERVER_AUTH;
+        CTL_INFO ci;
+        memset(&ci, 0, sizeof(ci));
+        ci.dwVersion = CTL_V1;
+        ci.SubjectUsage.cUsageIdentifier = 1;
+        ci.SubjectUsage.rgpszUsageIdentifier = &usage_oid;
+        GetSystemTimeAsFileTime(&ci.ThisUpdate);
+        ci.SubjectAlgorithm.pszObjId = (LPSTR)szOID_OIWSEC_sha1;
+        ci.cCTLEntry = 1;
+        ci.rgCTLEntry = &ent;
+        CMSG_SIGNED_ENCODE_INFO sei;
+        memset(&sei, 0, sizeof(sei));
+        sei.cbSize = sizeof(sei);
+        CERT_BLOB cb_c = { cert->cbCertEncoded, cert->pbCertEncoded };
+        sei.cCertEncoded = 1;
+        sei.rgCertEncoded = &cb_c;
+        BYTE ctl_der[4096];
+        DWORD ctl_cb = sizeof(ctl_der);
+        if (CryptMsgEncodeAndSignCTL(PKCS_7_ASN_ENCODING | X509_ASN_ENCODING, &ci, &sei, 0, ctl_der, &ctl_cb)) {
+            PCCTL_CONTEXT chk_ctl = CertCreateCTLContext(PKCS_7_ASN_ENCODING | X509_ASN_ENCODING, ctl_der, ctl_cb);
+            ctl_ready = (chk_ctl != NULL) && write_file_bytes(ctl_path, ctl_der, ctl_cb);
+            if (chk_ctl) CertFreeCTLContext(chk_ctl);
+        }
+    }
+    CHECK(ctl_ready, "H15H-25 write .ctl");
 
     /* Build PFX containing cert */
     BOOL pfx_ready = FALSE;
@@ -932,6 +995,20 @@ static void test_h15h_25_cryptui_import_allow(PCCERT_CONTEXT cert)
             if (got_crl) CertFreeCRLContext(got_crl);
         }
 
+        /* .ctl with ALLOW_CERT only -> must FAIL and import 0 CTLs; with ALLOW_CTL -> must SUCCEED */
+        if (ctl_ready) {
+            src.pwszFileName = ctl_path;
+            CHECK(!pImp(1 | 0x00020000u /* ALLOW_CERT */, NULL, NULL, &src, dst),
+                  "H15H-25 .ctl with ALLOW_CERT only should fail");
+            CHECK(CertEnumCTLsInStore(dst, NULL) == NULL, "H15H-25 .ctl leaked into dst");
+
+            CHECK(pImp(1 | 0x00080000u /* ALLOW_CTL */, NULL, NULL, &src, dst),
+                  "H15H-25 .ctl with ALLOW_CTL failed gle=0x%lx", (unsigned long)GetLastError());
+            PCCTL_CONTEXT got_ctl = CertEnumCTLsInStore(dst, NULL);
+            CHECK(got_ctl != NULL, "H15H-25 .ctl not imported");
+            if (got_ctl) CertFreeCTLContext(got_ctl);
+        }
+
         /* .pfx (contains cert) with ALLOW_CRL only -> must FAIL */
         if (pfx_ready) {
             HCERTSTORE dst2 = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
@@ -946,13 +1023,31 @@ static void test_h15h_25_cryptui_import_allow(PCCERT_CONTEXT cert)
         }
         CertCloseStore(dst, 0);
     }
-    DeleteFileW(cer_path); DeleteFileW(crl_path); DeleteFileW(pfx_path);
+    DeleteFileW(cer_path); DeleteFileW(crl_path); DeleteFileW(ctl_path); DeleteFileW(pfx_path);
 }
 
 /* ==================================================================
  * 10. H15H-4 (crypt_chain.cpp): CertVerifyCertificateChainPolicy EV empty chain & bad guest chain
  * ================================================================== */
-static void test_h15h_4_chain_policy_ev_and_probe(void)
+struct chain_toctou_ctx {
+    volatile LONG stop;
+    CERT_CHAIN_CONTEXT *chain;
+    PCERT_SIMPLE_CHAIN *good_rgp;
+    PCERT_SIMPLE_CHAIN *bad_rgp;
+};
+static DWORD WINAPI chain_toctou_mutator(void *p)
+{
+    struct chain_toctou_ctx *ctx = (struct chain_toctou_ctx *)p;
+    DWORD iter = 0;
+    while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
+        ctx->chain->rgpChain = (iter & 1u) ? ctx->bad_rgp : ctx->good_rgp;
+        iter++;
+    }
+    ctx->chain->rgpChain = ctx->good_rgp;
+    return 0;
+}
+
+static void test_h15h_4_chain_policy_ev_and_probe(PCCERT_CONTEXT cert)
 {
     void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
     CHECK(noacc != NULL, "VirtualAlloc NOACCESS");
@@ -1019,6 +1114,71 @@ static void test_h15h_4_chain_policy_ev_and_probe(void)
               GetLastError() == (DWORD)E_INVALIDARG,
               "H15H-4 NOACCESS rgpElement gle=0x%lx", (unsigned long)GetLastError());
 
+        /* Case F (R1): Guest-constructed chain under SSL / EV / MICROSOFT_ROOT + concurrent TOCTOU mutation */
+        if (cert) {
+            CERT_CHAIN_ELEMENT el;
+            memset(&el, 0, sizeof(el));
+            el.cbSize = sizeof(el);
+            el.pCertContext = cert;
+            PCERT_CHAIN_ELEMENT elp = &el;
+            CERT_SIMPLE_CHAIN gsc;
+            memset(&gsc, 0, sizeof(gsc));
+            gsc.cbSize = sizeof(gsc);
+            gsc.cElement = 1;
+            gsc.rgpElement = &elp;
+            PCERT_SIMPLE_CHAIN gscp = &gsc;
+            CERT_CHAIN_CONTEXT gchain = empty;
+            gchain.cChain = 1;
+            gchain.rgpChain = &gscp;
+
+            /* SSL with matching & mismatching server name on guest-constructed chain */
+            SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl_ex;
+            memset(&ssl_ex, 0, sizeof(ssl_ex));
+            ssl_ex.cbSize = sizeof(ssl_ex);
+            ssl_ex.dwAuthType = AUTHTYPE_SERVER;
+            ssl_ex.pwszServerName = (WCHAR *)L"H15H-NoEKU";
+            CERT_CHAIN_POLICY_PARA ssl_p = para;
+            ssl_p.pvExtraPolicyPara = &ssl_ex;
+            memset(&st, 0, sizeof(st));
+            st.cbSize = sizeof(st);
+            CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, &gchain, &ssl_p, &st) && st.dwError == 0,
+                  "H15H-4 guest chain SSL match dwError=0x%lx", (unsigned long)st.dwError);
+
+            ssl_ex.pwszServerName = (WCHAR *)L"wrong.example.com";
+            memset(&st, 0, sizeof(st));
+            st.cbSize = sizeof(st);
+            CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, &gchain, &ssl_p, &st) &&
+                  st.dwError == (DWORD)CERT_E_CN_NO_MATCH,
+                  "H15H-4 guest chain SSL mismatch dwError=0x%lx", (unsigned long)st.dwError);
+
+            /* MICROSOFT_ROOT on guest-constructed chain */
+            memset(&st, 0, sizeof(st));
+            st.cbSize = sizeof(st);
+            CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, &gchain, &para, &st) &&
+                  st.dwError == (DWORD)CERT_E_UNTRUSTEDROOT,
+                  "H15H-4 guest chain MS_ROOT dwError=0x%lx", (unsigned long)st.dwError);
+
+            /* Concurrent TOCTOU mutation between valid rgpChain and NOACCESS rgpChain must never fault */
+            struct chain_toctou_ctx tctx;
+            tctx.stop = 0;
+            tctx.chain = &gchain;
+            tctx.good_rgp = &gscp;
+            tctx.bad_rgp = (PCERT_SIMPLE_CHAIN *)noacc;
+            HANDLE th = CreateThread(NULL, 0, chain_toctou_mutator, &tctx, 0, NULL);
+            CHECK(th != NULL, "H15H-4 TOCTOU CreateThread");
+            if (th) {
+                for (int i = 0; i < 200; i++) {
+                    memset(&st, 0, sizeof(st));
+                    st.cbSize = sizeof(st);
+                    CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_EV, &gchain, &para, &st);
+                    CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, &gchain, &ssl_p, &st);
+                }
+                InterlockedExchange(&tctx.stop, 1);
+                WaitForSingleObject(th, 5000);
+                CloseHandle(th);
+            }
+        }
+
         VirtualFree(noacc, 0, MEM_RELEASE);
     }
 }
@@ -1040,7 +1200,7 @@ int main(void)
     test_h15h_16_and_23_crypt_cert(cert_no_eku, cert_with_eku, cert_corrupt_eku);
     test_h15h_17_18_19_wintrust();
     test_h15h_24_universal_surrogate();
-    test_h15h_4_chain_policy_ev_and_probe();
+    test_h15h_4_chain_policy_ev_and_probe(cert_no_eku);
 
     if (cert_no_eku) CertFreeCertificateContext(cert_no_eku);
     if (cert_with_eku) CertFreeCertificateContext(cert_with_eku);
