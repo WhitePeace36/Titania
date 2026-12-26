@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <termios.h>
 #include <time.h>
@@ -142,6 +143,7 @@ struct tt_comm {
     pthread_t th; bool th_started = false, stop = false;
     pthread_t modem_th; pthread_cond_t modem_cv;
     bool modem_started = false, modem_stop = false, modem_exited = false, modem_wait_ok = true, modem_want = false;
+    bool modem_waiting = false, modem_kicked = false;
     bool gone = false;       /* the device hung up and all it sent is read: nothing more comes from it (engine only) */
     bool hup = false;        /* POLLHUP seen while the input ring was full; stop polling fd until space opens */
     uint8_t *ring = nullptr; size_t ring_cap = 0, head = 0, count = 0;
@@ -362,10 +364,14 @@ void *modem_watcher(void *arg)
             pthread_cond_wait(&c->modem_cv, &c->m);
         if (c->modem_stop) break;
         int fd = c->fd;
+        c->modem_waiting = true;
+        c->modem_kicked = false;
         pthread_mutex_unlock(&c->m);
         int r = ioctl(fd, TIOCMIWAIT, TIOCM_CTS | TIOCM_DSR | TIOCM_CD | TIOCM_RNG);
         int err = errno;
         pthread_mutex_lock(&c->m);
+        c->modem_waiting = false;
+        c->modem_kicked = false;
         if (c->modem_stop) break;
         if (r == 0) {
             wake_engine(c);
@@ -401,7 +407,13 @@ void *engine(void *arg)
         } else if (c->modem_started && c->modem_want != need_lines) {
             c->modem_want = need_lines;
             pthread_cond_broadcast(&c->modem_cv);
-            if (!need_lines && !c->modem_exited) pthread_kill(c->modem_th, SIG_IOWAKE);
+            if (!need_lines && !c->modem_exited && c->modem_waiting && !c->modem_kicked) {
+                for (int tries = 0; tries < 8; tries++) {
+                    int r = pthread_kill(c->modem_th, SIG_IOWAKE);
+                    if (r == 0 || r != EAGAIN) { c->modem_kicked = (r == 0); break; }
+                    sched_yield();
+                }
+            }
         }
         const DWORD ic_ev = c->mask & (EV_BREAK | EV_ERR);
         const bool need_ic = !c->gone && c->have_ic && (((ic_ev & ~c->history) != 0) || (c->kept.fAbortOnError && (!c->reads.empty() || !c->writes.empty())));
@@ -728,7 +740,13 @@ void tt_comm_release(tt_object *o)
         c->modem_stop = true;
         pthread_cond_broadcast(&c->modem_cv);
         while (!c->modem_exited) {
-            pthread_kill(c->modem_th, SIG_IOWAKE);
+            if (c->modem_waiting) {
+                for (int tries = 0; tries < 8; tries++) {
+                    int r = pthread_kill(c->modem_th, SIG_IOWAKE);
+                    if (r == 0 || r != EAGAIN) break;
+                    sched_yield();
+                }
+            }
             struct timespec ts;
             clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_nsec += 5000000;

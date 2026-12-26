@@ -6846,11 +6846,33 @@ HRESULT WINAPI tt_DirectDrawCreateClipper(DWORD flags, void **out, void *outer)
     *out = static_cast<IClip *>(c);
     return DD_OK;
 }
-static char dd_desc_a[] = "Primary Display Driver", dd_name_a[] = "display";
+struct dd_enum_strings_a {
+    char desc[sizeof("Primary Display Driver")];
+    char name[sizeof("display")];
+};
+static dd_enum_strings_a *dd_alloc_enum_strings_a(void)
+{
+    dd_enum_strings_a *s = (dd_enum_strings_a *)tt_heap_alloc(sizeof *s, false);
+    if (!s) return nullptr;
+    memcpy(s->desc, "Primary Display Driver", sizeof s->desc);
+    memcpy(s->name, "display", sizeof s->name);
+    return s;
+}
+static void dd_free_enum_strings_a(void *p) { if (p) tt_heap_free(p); }
 HRESULT WINAPI tt_DirectDrawEnumerateA(ENUMDDA cb, void *ctx)
 {
     if (!dd_code_ptr_ok((const void *)cb)) return DDERR_INVALIDPARAMS;
-    { tt::AppCall app; cb(nullptr, dd_desc_a, dd_name_a, ctx); }
+    tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a, true);
+    tt_nosuspend_enter();
+    dd_enum_strings_a *s = dd_alloc_enum_strings_a();
+    if (s) undo.held(s);
+    tt_nosuspend_leave();
+    if (!s) return DDERR_OUTOFMEMORY;
+    { tt::AppCall app; cb(nullptr, s->desc, s->name, ctx); }
+    tt_nosuspend_enter();
+    undo.end();
+    tt_heap_free(s);
+    tt_nosuspend_leave();
     return DD_OK;
 }
 /* DirectDrawEnumerateW is not implemented on Windows: checks callback first, then returns DDERR_UNSUPPORTED. */
@@ -6863,7 +6885,17 @@ static const DWORD enum_ex_flags = DDENUM_ATTACHEDSECONDARYDEVICES | DDENUM_DETA
 HRESULT WINAPI tt_DirectDrawEnumerateExA(ENUMDDEXA cb, void *ctx, DWORD flags)
 {
     if ((flags & ~enum_ex_flags) || !dd_code_ptr_ok((const void *)cb)) return DDERR_INVALIDPARAMS;
-    { tt::AppCall app; cb(nullptr, dd_desc_a, dd_name_a, ctx, nullptr); }
+    tt::UnwindUndo undo(nullptr, dd_free_enum_strings_a, true);
+    tt_nosuspend_enter();
+    dd_enum_strings_a *s = dd_alloc_enum_strings_a();
+    if (s) undo.held(s);
+    tt_nosuspend_leave();
+    if (!s) return DDERR_OUTOFMEMORY;
+    { tt::AppCall app; cb(nullptr, s->desc, s->name, ctx, nullptr); }
+    tt_nosuspend_enter();
+    undo.end();
+    tt_heap_free(s);
+    tt_nosuspend_leave();
     return DD_OK;
 }
 /* DirectDrawEnumerateExW is not implemented on Windows: returns DDERR_UNSUPPORTED without calling back. */

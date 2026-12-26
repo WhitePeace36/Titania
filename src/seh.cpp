@@ -17,6 +17,7 @@
 #include "util/rwlock.h"
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include "stack_room.h"
 #include "util/after_call.h"
 #include "util/apc_due.h"
@@ -529,6 +530,7 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         __atomic_fetch_sub(&dyn_reader_stripes[stripe].n, 1, __ATOMIC_RELEASE);
         if (!fe && allow_cb) {
             for (size_t i = 0; i < ncbs; i++) {
+                if (!tt_code_callable((const void *)cbs[i].cb)) continue;
                 { tt::AppCall app; fe = cbs[i].cb(pc, cbs[i].ctx); }   /* guest JIT callback: never in signal context or under dyn_lock */
                 if (fe) { *base = cbs[i].base; break; }
             }
@@ -725,7 +727,7 @@ static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD
 static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 base, DWORD len, void *cb, void *ctx, LPCWSTR dll)
 {
     (void)dll;
-    if ((id & 3) != 3) return FALSE;   /* both low bits must be set (they tell callback ids from tables) */
+    if ((id & 3) != 3 || !tt_code_callable(cb)) return FALSE;   /* both low bits must be set (they tell callback ids from tables) */
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
     if (!d) return FALSE;
     d->table = (RUNTIME_FUNCTION *)id; d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (WINAPI *)(DWORD64, void*))cb); d->ctx = ctx;
@@ -4358,7 +4360,13 @@ static uint64_t fault_mask;   /* the signals that wait while a fault is handled 
     if (tcb && was_tcb0 != top->base) tcb[0] = top->base;
     if (tcb && was_tcb2 != top->base) tcb[2] = top->base;
     const int saved_errno = errno;
-    while (syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), sig, si) < 0 && errno == EAGAIN) {}   /* (another process of the user took the place this one just left) */
+    const pid_t pid = getpid(), tid = (pid_t)syscall(SYS_gettid);
+    for (int tries = 0; tries < 256; tries++) {
+        if (syscall(SYS_rt_tgsigqueueinfo, pid, tid, sig, si) == 0 || errno != EAGAIN) break;
+        if (si && si->si_code == SI_TIMER) break;
+        if (tries < 16) __builtin_ia32_pause();
+        else syscall(SYS_sched_yield);
+    }
     errno = saved_errno;
     if (tcb && was_tcb2 != top->base) tcb[2] = was_tcb2;
     if (tcb && was_tcb0 != top->base) tcb[0] = was_tcb0;

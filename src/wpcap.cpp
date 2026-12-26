@@ -15,6 +15,8 @@
 #include "util/code_ptr.h"
 #include "util/file_save.h"
 #include "util/file_url.h"
+#include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include <arpa/inet.h>
 #include <atomic>
 #include <ctype.h>
@@ -589,6 +591,8 @@ struct PcapHandle {
     bool activated = false;
     std::atomic<bool> break_loop{false};
     std::atomic<bool> host_break_pending{false};
+    std::atomic<uint32_t> refs{1};
+    std::atomic<bool> closed{false};
     bool swapped = false;
     bool nano = false;
     bool live_dump_active = false;
@@ -1310,17 +1314,59 @@ static CDECL int tt_pcap_activate(PcapHandle *p)
     return PCAP_ERROR_PERM_DENIED;
 }
 
-static CDECL void tt_pcap_close(PcapHandle *p)
+static void pcap_handle_destroy(PcapHandle *p)
 {
-    if (!p) return;
-    { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_handles.erase(p)) return; }
     HostPcapApi &h = host_pcap();
     if (p->host && h.close_fn) h.close_fn(p->host);
-    if (p->win_fp) close_guest_fp(p->win_fp);
+    if (p->win_fp && tt_thread_has_teb()) close_guest_fp(p->win_fp);
     if (p->fp) fclose(p->fp);
     if (p->owned_osfd) tt_handle_close(p->owned_osfd);
     if (p->event_handle) tt_handle_close(p->event_handle);
     delete p;
+}
+
+static void pcap_handle_release(void *vp)
+{
+    PcapHandle *p = (PcapHandle *)vp;
+    if (!p) return;
+    if (p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        pcap_handle_destroy(p);
+}
+
+static bool pcap_handle_pin(PcapHandle *p, tt::UnwindUndo &pin)
+{
+    if (!p) return false;
+    tt::ScopedLock l(g_pcap_lock);
+    if (g_pcap_handles.find(p) == g_pcap_handles.end()) return false;
+    p->refs.fetch_add(1, std::memory_order_relaxed);
+    pin.held(p);
+    return true;
+}
+
+struct PcapReleaseOnReturn {
+    tt::UnwindUndo &undo;
+    PcapHandle *p;
+    ~PcapReleaseOnReturn() {
+        tt_nosuspend_enter();
+        undo.end();
+        bool last = p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1;
+        tt_nosuspend_leave();
+        if (last) pcap_handle_destroy(p);
+    }
+};
+
+static CDECL void tt_pcap_close(PcapHandle *p)
+{
+    if (!p) return;
+    { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_handles.erase(p)) return; }
+    p->closed.store(true, std::memory_order_release);
+    p->break_loop.store(true, std::memory_order_release);
+    HostPcapApi &h = host_pcap();
+    if (p->host && h.breakloop) {
+        p->host_break_pending.store(true, std::memory_order_release);
+        h.breakloop(p->host);
+    }
+    pcap_handle_release(p);
 }
 
 static CDECL void tt_pcap_breakloop(PcapHandle *p)
@@ -1367,9 +1413,13 @@ static CDECL int tt_pcap_set_datalink(PcapHandle *p, int dlt)
 
 static CDECL int tt_pcap_datalink_name_to_val(const char *name)
 {
-    if (!name) return PCAP_ERROR;
+    size_t nlen = 0;
+    char buf[256];
+    if (!name || !tt_safe_cstrnlen(name, sizeof(buf), &nlen) || !tt_peek_copy(buf, name, nlen))
+        return PCAP_ERROR;
+    buf[nlen] = '\0';
     for (const auto &d : kDatalinks)
-        if (!strcasecmp(d.name, name)) return d.val;
+        if (!tt_ascii_strcasecmp(d.name, buf)) return d.val;
     return PCAP_ERROR;
 }
 
@@ -1451,9 +1501,13 @@ static CDECL void tt_pcap_free_tstamp_types(int *tstamp_types)
 
 static CDECL int tt_pcap_tstamp_type_name_to_val(const char *name)
 {
-    if (!name) return PCAP_ERROR;
+    size_t nlen = 0;
+    char buf[256];
+    if (!name || !tt_safe_cstrnlen(name, sizeof(buf), &nlen) || !tt_peek_copy(buf, name, nlen))
+        return PCAP_ERROR;
+    buf[nlen] = '\0';
     for (const auto &t : kTstampTypes)
-        if (!strcasecmp(t.name, name)) return t.val;
+        if (!tt_ascii_strcasecmp(t.name, buf)) return t.val;
     return PCAP_ERROR;
 }
 
@@ -1749,20 +1803,24 @@ static CDECL const uint8_t *tt_pcap_next(PcapHandle *p, win_pcap_pkthdr *h)
 static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callback, uint8_t *user)
 {
     if (!p || !tt_code_callable((const void *)callback)) return PCAP_ERROR;
+    tt::UnwindUndo pin(nullptr, pcap_handle_release, true);
+    if (!pcap_handle_pin(p, pin)) return PCAP_ERROR;
+    PcapReleaseOnReturn rel{ pin, p };
     p->break_loop.store(false, std::memory_order_release);
+    if (p->closed.load(std::memory_order_acquire)) return PCAP_ERROR;
     HostPcapApi &h = host_pcap();
     if (p->host && h.next_ex) {
         int n = 0;
         int limit = cnt > 0 ? cnt : 64;
         while (n < limit) {
-            if (p->break_loop.load(std::memory_order_acquire))
+            if (p->break_loop.load(std::memory_order_acquire) || p->closed.load(std::memory_order_acquire))
                 return n > 0 ? n : PCAP_ERROR_BREAK;
             host_pcap_pkthdr *hh = nullptr;
             const uint8_t *hd = nullptr;
             int r = h.next_ex(p->host, &hh, &hd);
             if (r == 0) break;
             if (r == -2) {
-                if (p->break_loop.load(std::memory_order_acquire)) {
+                if (p->break_loop.load(std::memory_order_acquire) || p->closed.load(std::memory_order_acquire)) {
                     p->host_break_pending.store(false, std::memory_order_release);
                     return n > 0 ? n : PCAP_ERROR_BREAK;
                 }
@@ -1790,7 +1848,7 @@ static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callb
     if (p->is_offline) {
         int n = 0;
         while (cnt <= 0 || n < cnt) {
-            if (p->break_loop.load(std::memory_order_acquire))
+            if (p->break_loop.load(std::memory_order_acquire) || p->closed.load(std::memory_order_acquire))
                 return n > 0 ? n : PCAP_ERROR_BREAK;
             win_pcap_pkthdr *hp = nullptr;
             const uint8_t *data = nullptr;
@@ -1808,18 +1866,22 @@ static CDECL int tt_pcap_dispatch(PcapHandle *p, int cnt, win_pcap_handler callb
 static CDECL int tt_pcap_loop(PcapHandle *p, int cnt, win_pcap_handler callback, uint8_t *user)
 {
     if (!p || !tt_code_callable((const void *)callback)) return PCAP_ERROR;
+    tt::UnwindUndo pin(nullptr, pcap_handle_release, true);
+    if (!pcap_handle_pin(p, pin)) return PCAP_ERROR;
+    PcapReleaseOnReturn rel{ pin, p };
     p->break_loop.store(false, std::memory_order_release);
+    if (p->closed.load(std::memory_order_acquire)) return PCAP_ERROR;
     HostPcapApi &h = host_pcap();
     if (p->host && h.next_ex) {
         int n = 0;
         while (cnt <= 0 || n < cnt) {
-            if (p->break_loop.load(std::memory_order_acquire)) return PCAP_ERROR_BREAK;
+            if (p->break_loop.load(std::memory_order_acquire) || p->closed.load(std::memory_order_acquire)) return PCAP_ERROR_BREAK;
             host_pcap_pkthdr *hh = nullptr;
             const uint8_t *hd = nullptr;
             int r = h.next_ex(p->host, &hh, &hd);
             if (r == 0) continue;
             if (r == -2) {
-                if (p->break_loop.load(std::memory_order_acquire)) {
+                if (p->break_loop.load(std::memory_order_acquire) || p->closed.load(std::memory_order_acquire)) {
                     p->host_break_pending.store(false, std::memory_order_release);
                     return PCAP_ERROR_BREAK;
                 }
@@ -1847,7 +1909,7 @@ static CDECL int tt_pcap_loop(PcapHandle *p, int cnt, win_pcap_handler callback,
     if (p->is_offline) {
         int n = 0;
         while (cnt <= 0 || n < cnt) {
-            if (p->break_loop.load(std::memory_order_acquire)) return PCAP_ERROR_BREAK;
+            if (p->break_loop.load(std::memory_order_acquire) || p->closed.load(std::memory_order_acquire)) return PCAP_ERROR_BREAK;
             win_pcap_pkthdr *hp = nullptr;
             const uint8_t *data = nullptr;
             int r = read_offline_packet(p, &hp, &data);

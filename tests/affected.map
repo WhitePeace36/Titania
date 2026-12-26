@@ -15647,3 +15647,12 @@ src/ole32_propset.cpp                ^test_h16_winrt_1440\b
 src/oleaut32_ext.cpp                 ^test_h16_winrt_1440\b
 src/oleaut32_var.cpp                 ^test_h16_winrt_1440\b
 src/oleaut32_typelib.cpp             ^test_h16_winrt_1440\b
+# test_h16_sib_seh_1440: Hunt-16 SIB-SIGQ-5/6, SIB-H16CB2-10/11/13, SIB-H16P-7, H16P-5, SIB-H16P13-CLIP
+tests/test_h16_sib_seh_1440.c        ^test_h16_sib_seh_1440\b
+src/seh.cpp                          ^test_h16_sib_seh_1440\b
+src/sync.cpp                         ^test_h16_sib_seh_1440\b
+src/wpcap.cpp                        ^test_h16_sib_seh_1440\b
+src/file_lock.cpp                    ^test_h16_sib_seh_1440\b
+src/comm.cpp                         ^test_h16_sib_seh_1440\b
+src/clipboard.cpp                    ^test_h16_sib_seh_1440\b
+src/ddraw.cpp                        ^test_h16_sib_seh_1440\b

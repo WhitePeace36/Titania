@@ -32,6 +32,7 @@
 #include "util/dib.h"
 #include "util/acp_cut.h"
 #include "util/guest_raise.h"
+#include "util/guest_copy.h"
 #include "util/host_name.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
@@ -2761,14 +2762,34 @@ static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)
 static WINAPI UINT tt_RegisterClipboardFormatW(LPCWSTR name)
 {
     if (!name) { tt_set_last_error(87); return 0; }
-    if ((uintptr_t)name >= 0x10000 && !*name) return 0;
-    return tt_user_atom_add(name);
+    if ((uintptr_t)name < 0x10000) return tt_user_atom_add(name);
+    WCHAR first = 0;
+    if (!tt_peek_u16(name, &first)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    if (!first) return 0;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(name, 256, &len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    if (len > 255) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
+    WCHAR snap[256];
+    if (!tt_peek_copy(snap, name, len * sizeof(WCHAR))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    snap[len] = 0;
+    return tt_user_atom_add(snap);
 }
 static WINAPI UINT tt_RegisterClipboardFormatA(LPCSTR name)
 {
     if (!name) { tt_set_last_error(87); return 0; }
     if ((uintptr_t)name < 0x10000) return tt_RegisterClipboardFormatW((LPCWSTR)name);
-    tt::A16 w(name); return tt_RegisterClipboardFormatW(w.c_str());
+    char first = 0;
+    if (!tt_peek_u8(name, (uint8_t *)&first)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    if (!first) return 0;
+    size_t len = 0;
+    if (!tt_safe_strnlen(name, 1, 1025, &len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    if (len >= 1025) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
+    char snap[1025];
+    if (!tt_peek_copy(snap, name, len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    snap[len] = '\0';
+    tt::A16 w(snap);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    return tt_RegisterClipboardFormatW(w.c_str());
 }
 extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out);
 static WINAPI int tt_GetClipboardFormatNameW(UINT fmt, LPWSTR buf, int n)

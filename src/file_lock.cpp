@@ -183,11 +183,16 @@ static int fl_dummy(void)
  * thread that is only about to wait does not (and one that sleeps already leaves with EINTR). */
 static void fl_kick(tt_flocks *l, bool shared_only = false)
 {
+    const pid_t pid = getpid();
     for (fl_kwait *w : l->kw) {
         if (w->kicked || (shared_only && w->excl)) continue;
-        w->kicked = true;
         dup3(fl_dummy(), w->fd, O_CLOEXEC);
-        syscall(SYS_tgkill, getpid(), w->tid, SIG_IOWAKE);
+        bool sent = false;
+        for (int tries = 0; tries < 8; tries++) {
+            if (syscall(SYS_tgkill, pid, w->tid, SIG_IOWAKE) == 0 || errno != EAGAIN) { sent = true; break; }
+            syscall(SYS_sched_yield);
+        }
+        if (sent) w->kicked = true;
     }
 }
 static void fl_unlist(tt_flocks *l, fl_kwait &w)   /* flocks_m held */

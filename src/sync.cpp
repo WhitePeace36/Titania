@@ -23,6 +23,7 @@
 #include "util/rwlock.h"
 #include "util/sa_copy.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include "util/plain_lock.h"
 #include "util/handle_rights.h"
 #include "util/named_object.h"
@@ -7015,16 +7016,18 @@ TT_COLD_FN static uintptr_t init_once_bad_pending(uintptr_t p, uintptr_t st)
     return FALSE;
 }
 
-static inline BOOL init_once_store_pending(BOOL *pending, BOOL val)
+static inline BOOL init_once_store_pending(BOOL *pending, BOOL val, bool probe_pending)
 {
-    NTSTATUS st = 0;
-    if (__builtin_expect(!pending || !tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
-        return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)st);
+    if (probe_pending) {
+        NTSTATUS st = 0;
+        if (__builtin_expect(!pending || !tt_probe_write_range(pending, sizeof(BOOL), &st), 0))
+            return (BOOL)TT_COLD_CALL(init_once_bad_pending, pending, (uintptr_t)st);
+    }
     *pending = val;
     return TRUE;
 }
 
-static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx)
+static WINAPI BOOL init_once_begin_impl(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx, bool probe_pending)
 {
     if (!once || (flags & ~3u) || (flags & 3u) == 3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t *p = (uintptr_t *)&once->Ptr;
@@ -7032,14 +7035,14 @@ static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
         if ((v & 3) != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE: STATUS_UNSUCCESSFUL */); return FALSE; }
         if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
-        return init_once_store_pending(pending, FALSE);
+        return init_once_store_pending(pending, FALSE, probe_pending);
     }
     for (;;) {
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
         switch (v & 3) {
         case 0:
             if (__atomic_compare_exchange_n(p, &v, (flags & 2) ? 3 : 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-                return init_once_store_pending(pending, TRUE);
+                return init_once_store_pending(pending, TRUE, probe_pending);
             continue;
         case 1:   /* a synchronous initialisation in progress: wait for it */
             if (flags & 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -7047,12 +7050,17 @@ static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL
             continue;
         case 2:
             if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
-            return init_once_store_pending(pending, FALSE);
+            return init_once_store_pending(pending, FALSE, probe_pending);
         default:  /* an asynchronous one: only async callers may join */
             if (!(flags & 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            return init_once_store_pending(pending, TRUE);
+            return init_once_store_pending(pending, TRUE, probe_pending);
         }
     }
+}
+
+static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx)
+{
+    return init_once_begin_impl(once, flags, pending, ctx, true);
 }
 static WINAPI BOOL tt_InitOnceComplete(INIT_ONCE *once, DWORD flags, void *ctx)
 {
@@ -7084,10 +7092,16 @@ TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done
 {
     const init_once_call *c = (const init_once_call *)a;
     BOOL pending;
-    if (!tt_InitOnceBeginInitialize(c->once, 0, &pending, c->ctx)) return FALSE;
+    if (!init_once_begin_impl(c->once, 0, &pending, c->ctx, false)) return FALSE;
     if (!pending) return TRUE;
+    if (!tt_code_callable((const void *)c->fn)) {
+        tt_InitOnceComplete(c->once, 4, NULL);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     void *v = c->ctx ? *c->ctx : NULL;
-    BOOL ok = c->fn(c->once, c->param, &v);
+    BOOL ok;
+    { tt::AppCall app; ok = c->fn(c->once, c->param, &v); }
     if (ok) {
         if ((uintptr_t)v & 3) {
             /* Win11 26100: low 2 bits reserved (INIT_ONCE_CTX_RESERVED_BITS == 2); RtlRunOnceComplete
@@ -7340,6 +7354,7 @@ static WINAPI __attribute__((noinline, cold)) void **ms_fls_chunk_new(TEB_FLS_DA
 
 static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
 {
+    if (cb && !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFF; }
     for (;;) {
         pthread_mutex_lock(&tls_lock);
         if (!g_fls_data.fls_callback_chunks[0]) {
@@ -7528,7 +7543,11 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
         return TRUE;
     }
     pthread_mutex_unlock(&tls_lock);
-    for (size_t k = 0; k < n; k++) { tt::AppCall app; cb(ctx->vals[k]); }
+    for (size_t k = 0; k < n; k++) {
+        if (!tt_code_callable((const void *)cb)) break;
+        tt::AppCall app;
+        cb(ctx->vals[k]);
+    }
     undo.back();
     pthread_mutex_lock(&tls_lock);
     undo.end();
@@ -7626,7 +7645,7 @@ static void fls_run_callbacks(TEB_FLS_DATA_ *d)
             if (!cb || cb == (void *)~(ULONG_PTR)0 || cb == (void *)FLS_CB_FREEING_) continue;
             fls_run_begin((0x10u << c) - 0x10u + j);
             pthread_mutex_unlock(&tls_lock);
-            { tt::AppCall app; ((fls_cb_t)cb)(v); }   /* (at the process's end the loader lock is held: a fault it handles was fatal) */
+            if (tt_code_callable(cb)) { tt::AppCall app; ((fls_cb_t)cb)(v); }   /* (at the process's end the loader lock is held: a fault it handles was fatal) */
             pthread_mutex_lock(&tls_lock);
             fls_run_end(tt_current()->serial, false);
         }
@@ -7790,7 +7809,7 @@ static __attribute__((fastcall)) SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_
 static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { TT_LEAF(); return raw_first(raw_load(h)); }
 
 /* Direct WINAPI internal bridges for src/rtl_sync.cpp (avoids tt_cached_builtin / SysV XMM spills on hot ntdll paths). */
-extern "C" WINAPI BOOL tt_sync_init_once_begin(void *once, DWORD flags, BOOL *pending, void **ctx) { return tt_InitOnceBeginInitialize((INIT_ONCE *)once, flags, pending, ctx); }
+extern "C" WINAPI BOOL tt_sync_init_once_begin(void *once, DWORD flags, BOOL *pending, void **ctx) { return init_once_begin_impl((INIT_ONCE *)once, flags, pending, ctx, false); }
 extern "C" WINAPI BOOL tt_sync_init_once_complete(void *once, DWORD flags, void *ctx) { return tt_InitOnceComplete((INIT_ONCE *)once, flags, ctx); }
 extern "C" WINAPI TT_NOSP BOOL tt_sync_init_once_execute(void *once, void *fn, void *param, void **ctx) { return tt_InitOnceExecuteOnce((INIT_ONCE *)once, (init_once_fn)fn, param, ctx); }
 extern "C" WINAPI void tt_sync_init_cs(void *cs) { tt_InitializeCriticalSection((CRITICAL_SECTION *)cs); }
