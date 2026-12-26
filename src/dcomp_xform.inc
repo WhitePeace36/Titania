@@ -27,8 +27,10 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
 };
 HRESULT core_animation(Core *c, void **out)
 {
-    if (!out) return E_INVALIDARG;
-    auto *a = new Animation(c);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = NULL;
+    auto *a = new (std::nothrow) Animation(c);
+    if (!a) return E_OUTOFMEMORY;
     a->publish();
     *out = static_cast<IDCompAnimation *>(a);
     return S_OK;
@@ -200,8 +202,10 @@ struct EffectGroup final : Obj<IDCompEffectGroup, DCompKind::EffectGroup> {
 };
 HRESULT core_effect_group(Core *c, void **out)
 {
-    if (!out) return E_INVALIDARG;
-    auto *eg = new EffectGroup(c);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = NULL;
+    auto *eg = new (std::nothrow) EffectGroup(c);
+    if (!eg) return E_OUTOFMEMORY;
     eg->publish();
     *out = static_cast<IDCompEffectGroup *>(eg);
     return S_OK;
@@ -216,13 +220,15 @@ EffectGroup *as_effect_group_ref(tt::IUnknown *o, Core *c)
 
 template <class T> IDCompTransform *make_xform(Core *c)
 {
-    T *o = new T(c);
+    T *o = new (std::nothrow) T(c);
+    if (!o) return NULL;
     o->publish();
     return o;
 }
 HRESULT core_xform(Core *c, XKind kind, bool d3, void **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = NULL;
     IDCompTransform *x = NULL;
     switch (kind) {
     case X_TRANSLATE: x = d3 ? make_xform<Translate3>(c) : make_xform<Translate2>(c); break;
@@ -230,10 +236,11 @@ HRESULT core_xform(Core *c, XKind kind, bool d3, void **out)
     case X_ROTATE:    x = d3 ? make_xform<Rotate3>(c)    : make_xform<Rotate2>(c);    break;
     case X_SKEW:      x = make_xform<Skew2>(c); break;
     case X_MATRIX:    x = d3 ? make_xform<Matrix3>(c)    : make_xform<Matrix2>(c);    break;
-    case X_GROUP: break;   /* core_xform_group */
+    case X_GROUP: return E_NOTIMPL;   /* core_xform_group */
     }
+    if (!x) return E_OUTOFMEMORY;
     *out = x;
-    return x ? S_OK : E_NOTIMPL;
+    return S_OK;
 }
 HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out)
 {
@@ -255,7 +262,11 @@ HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out
         depth = std::max(depth, x->depth + 1);
         m.push_back(x);
     }
-    Group *g = new Group(c, d3);
+    Group *g = new (std::nothrow) Group(c, d3);
+    if (!g) {
+        for (Xform *prev : m) prev->self->Release();
+        return E_OUTOFMEMORY;
+    }
     g->members = std::move(m); g->depth = depth;
     g->publish();
     *out = static_cast<IDCompTransform *>(g);

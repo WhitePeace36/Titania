@@ -14025,3 +14025,10 @@ src/user32_ext.cpp                   ^test_h14b_u32win_1440\b
 src/user32_xproc.cpp                 ^test_h14b_u32win_1440\b
 src/user32_misc.cpp                  ^test_h14b_u32win_1440\b
 tests/test_h14b_u32win_1440.c        ^test_h14b_u32win_1440\b
+# test_h14b_dcompgl_1440: Hunt-14 P1B DComp & OpenGL fixes (H14B-3/6/7/8/24/25/26/27/28/29/36/37)
+src/dcomp.cpp                        ^test_h14b_dcompgl_1440\b
+src/dcomp_clock.cpp                  ^test_h14b_dcompgl_1440\b
+src/dcomp_animator.inc               ^test_h14b_dcompgl_1440\b
+src/dcomp_xform.inc                  ^test_h14b_dcompgl_1440\b
+src/opengl.cpp                       ^test_h14b_dcompgl_1440\b
+tests/test_h14b_dcompgl_1440.c       ^test_h14b_dcompgl_1440\b

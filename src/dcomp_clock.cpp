@@ -65,14 +65,18 @@ static WINAPI DWORD tt_DCompositionWaitForCompositorClock(UINT count, const HAND
     static void *wait_slot, *delay_slot;
     auto wait = (wait_t)tt_cached_builtin(&wait_slot, "ntdll", "NtWaitForMultipleObjects");
     auto delay = (delay_t)tt_cached_builtin(&delay_slot, "ntdll", "NtDelayExecution");
+    tt::GuestScratch<long long> due_sc;
+    if (!due_sc) return 0xC0000017u /* STATUS_NO_MEMORY */;
     tt_vblank_info v;
     tt_vblank_query(mon, now, &v);
     const uint64_t begun = v.count;
     for (;;) {   /* once, or again when the monitor's grid moved meanwhile */
         const int64_t until = std::min(end, v.last_ns + v.period_ns);
         LONGLONG due = until > now ? -((until - now + 99) / 100) : 0;
-        LONG st = count ? wait(count, handles, 1 /* WaitAny */, FALSE, &due) : due ? delay(FALSE, &due) : 0;
+        *due_sc.get() = due;
+        LONG st = count ? wait(count, handles, 1 /* WaitAny */, FALSE, (const LONGLONG *)due_sc.get()) : due ? delay(FALSE, (const LONGLONG *)due_sc.get()) : 0;
         if (count && st != 0x102 /* STATUS_TIMEOUT */) return (DWORD)st;
+        if (!count && st < 0) return (DWORD)st;
         now = tt_vblank_now();
         tt_vblank_query(mon, now, &v);
         if (v.count > begun) return count;

@@ -120,7 +120,7 @@ void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
      * in the Present inside it, where the program's threads would wait as well; first for those of program threads that
      * could not take theirs. Not this frame after two refreshes. */
     HANDLE self = (HANDLE)(intptr_t)-1, wait = NULL;
-    { Lock l; if (t->latency && !t->dead) k32_dup(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */); }
+    { Lock l; if (t->latency && !t->dead) tt_duplicate_handle_internal(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */); }
     if (wait) {
         int64_t until = (int64_t)tt_monotonic_100ns() + std::max<int64_t>(100000, period * 2);
         for (bool own = false; !own;) {
