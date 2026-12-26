@@ -936,6 +936,19 @@ typedef struct {
     GUID AuditCategoryGuid;
 } AUDIT_POL_INFO_;
 
+/* R2 #1: EncodeAttributeName Pass-1 -> Pass-2 concurrent TOCTOU flipper */
+static volatile LONG g_enc_flip_stop = 0;
+static WCHAR g_enc_flip_buf[1024];
+static DWORD WINAPI enc_flip_thread(void *arg)
+{
+    (void)arg;
+    while (!InterlockedCompareExchange(&g_enc_flip_stop, 0, 0)) {
+        for (int i = 0; i < 1024; i++) g_enc_flip_buf[i] = L'!';
+        for (int i = 0; i < 1024; i++) g_enc_flip_buf[i] = L'A';
+    }
+    return 0;
+}
+
 static void test_eat_grouped_sat_caps(void)
 {
     HMODULE hsec = LoadLibraryW(L"sechost.dll");
@@ -1062,6 +1075,29 @@ static void test_eat_grouped_sat_caps(void)
             LocalFree(enc);
         }
         free(src);
+
+        /* R2 #1: Concurrent mutation during EncodeAttributeName must never overflow LocalAlloc */
+        for (int i = 0; i < 1024; i++) g_enc_flip_buf[i] = L'A';
+        InterlockedExchange(&g_enc_flip_stop, 0);
+        HANDLE fth = CreateThread(NULL, 0, enc_flip_thread, NULL, 0, NULL);
+        if (fth) {
+            int ok_toctou = 1;
+            for (int iter = 0; iter < 200; iter++) {
+                WCHAR *e2 = NULL;
+                DWORD l2 = 0;
+                DWORD r2 = fnEnc(g_enc_flip_buf, 1024, &e2, &l2);
+                if (r2 == 0) {
+                    if (!e2 || e2[l2] != 0) ok_toctou = 0;
+                    if (e2) LocalFree(e2);
+                } else if (r2 != ERROR_INVALID_PARAMETER || e2 != NULL) {
+                    ok_toctou = 0;
+                }
+            }
+            InterlockedExchange(&g_enc_flip_stop, 1);
+            WaitForSingleObject(fth, 3000);
+            CloseHandle(fth);
+            CHECK(ok_toctou, "R2 #1 EncodeAttributeName concurrent TOCTOU bounds check");
+        }
     }
 }
 

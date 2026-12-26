@@ -2211,13 +2211,13 @@ static WINAPI BOOL tt_CredProtectW(BOOL f_as_self, WCHAR *psz_cred, DWORD cch_cr
         return FALSE;
     }
     /* Genuine Win32 DWORD *pcch_max output bound + upfront OOM check (base64 expands by 4/3 + prefix + NUL). */
-    size_t est_b64 = ((in_bytes / 3u) + 64u) * 4u + strlen(kCredProtPrefixA) + 1u;
+    uint64_t est_b64 = (((uint64_t)in_bytes / 3u) + 64u) * 4u + strlen(kCredProtPrefixA) + 1u;
     size_t est_wbytes = 0;
-    if (est_b64 > UINT32_MAX || !tt::checked_mul(est_b64, sizeof(WCHAR), &est_wbytes)) {
+    if (est_b64 > UINT32_MAX || !tt::checked_mul((size_t)est_b64, sizeof(WCHAR), &est_wbytes)) {
         tt_set_last_error(ERR_OUTOFMEMORY_);
         return FALSE;
     }
-    if (void *probe = malloc(est_b64)) { free(probe); } else { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    if (void *probe = malloc((size_t)est_b64)) { free(probe); } else { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     std::vector<BYTE> sealed;
     static const BYTE kAadW[] = "CredProtectW";
     if (!tt_dpapi_seal((const BYTE *)psz_cred, in_bytes, sealed, kAadW, sizeof(kAadW) - 1)) {
@@ -2262,12 +2262,12 @@ static WINAPI BOOL tt_CredProtectA(BOOL f_as_self, char *psz_cred, DWORD cch_cre
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    size_t est_b64 = (((size_t)cch_cred / 3u) + 64u) * 4u + strlen(kCredProtPrefixA) + 1u;
+    uint64_t est_b64 = (((uint64_t)cch_cred / 3u) + 64u) * 4u + strlen(kCredProtPrefixA) + 1u;
     if (est_b64 > UINT32_MAX) {
         tt_set_last_error(ERR_OUTOFMEMORY_);
         return FALSE;
     }
-    if (void *probe = malloc(est_b64)) { free(probe); } else { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
+    if (void *probe = malloc((size_t)est_b64)) { free(probe); } else { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     std::vector<BYTE> sealed;
     static const BYTE kAadA[] = "CredProtectA";
     if (!tt_dpapi_seal((const BYTE *)psz_cred, cch_cred, sealed, kAadA, sizeof(kAadA) - 1)) {
@@ -3657,7 +3657,10 @@ static WINAPI DWORD tt_EncodeAttributeName(const WCHAR *name, DWORD len, WCHAR *
     size_t pos = 0;
     for (DWORD i = 0; i < len; i++) {
         WCHAR c = name[i];
-        if (is_plain(c)) {
+        bool plain = is_plain(c);
+        size_t add = plain ? 1u : 5u;
+        if (pos + add > out_chars) { sechost_local_free(p); return ERR_INVALID_PARAM_; }
+        if (plain) {
             p[pos++] = c;
         } else {
             p[pos++] = '%';
