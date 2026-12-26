@@ -4095,7 +4095,7 @@ static void test_parser_and_cab_safety(void)
         sql(db, "INSERT INTO `T` (`K`, `V`) VALUES (1, 'one')");
         sql(db, "INSERT INTO `T` (`K`, `V`) VALUES (2, 'two')");
 
-        /* 100 nested parentheses -> ERROR_BAD_QUERY_SYNTAX (no stack overflow) */
+        /* 100 nested parentheses -> succeeds without arbitrary depth cap */
         char qbuf[8192];
         size_t pos = (size_t)snprintf(qbuf, sizeof qbuf, "SELECT `V` FROM `T` WHERE ");
         for (int i = 0; i < 100; i++) qbuf[pos++] = '(';
@@ -4103,16 +4103,34 @@ static void test_parser_and_cab_safety(void)
         for (int i = 0; i < 100; i++) qbuf[pos++] = ')';
         qbuf[pos] = 0;
         MSIHANDLE v = 0;
-        CHECKR(MsiDatabaseOpenViewA(db, qbuf, &v), ERROR_BAD_QUERY_SYNTAX);
-        if (v) MsiCloseHandle(v);
+        CHECKR(MsiDatabaseOpenViewA(db, qbuf, &v), 0);
+        if (v) {
+            CHECKR(MsiViewExecute(v, 0), 0);
+            MSIHANDLE rec = 0;
+            CHECKR(MsiViewFetch(v, &rec), 0);
+            char val[32] = { 0 }; DWORD vl = sizeof val;
+            CHECKR(MsiRecordGetStringA(rec, 1, val, &vl), 0);
+            CHECK(!strcmp(val, "one"));
+            MsiCloseHandle(rec);
+            MsiCloseHandle(v);
+        }
 
-        /* 100 nested NOTs -> ERROR_BAD_QUERY_SYNTAX */
+        /* 100 nested NOTs (even count) -> succeeds without arbitrary depth cap */
         pos = (size_t)snprintf(qbuf, sizeof qbuf, "SELECT `V` FROM `T` WHERE ");
         for (int i = 0; i < 100; i++) pos += (size_t)snprintf(qbuf + pos, sizeof qbuf - pos, "NOT ");
         snprintf(qbuf + pos, sizeof qbuf - pos, "`K` = 1");
         v = 0;
-        CHECKR(MsiDatabaseOpenViewA(db, qbuf, &v), ERROR_BAD_QUERY_SYNTAX);
-        if (v) MsiCloseHandle(v);
+        CHECKR(MsiDatabaseOpenViewA(db, qbuf, &v), 0);
+        if (v) {
+            CHECKR(MsiViewExecute(v, 0), 0);
+            MSIHANDLE rec = 0;
+            CHECKR(MsiViewFetch(v, &rec), 0);
+            char val[32] = { 0 }; DWORD vl = sizeof val;
+            CHECKR(MsiRecordGetStringA(rec, 1, val, &vl), 0);
+            CHECK(!strcmp(val, "one"));
+            MsiCloseHandle(rec);
+            MsiCloseHandle(v);
+        }
 
         /* 500-term flat OR chain -> iterative resolve_expr / eval / ~Expr succeed cleanly */
         char *bigq = (char *)malloc(16384);

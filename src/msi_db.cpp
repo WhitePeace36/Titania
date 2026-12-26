@@ -10,10 +10,14 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/random.h"
+#include "util/stack_room.h"
 #include "util/str_conv.h"
 #include "util/save_beside.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -122,8 +126,44 @@ bool ieq(const ustr &a, const ustr &b)
     for (size_t i = 0; i < a.size(); i++) if (up(a[i]) != up(b[i])) return false;
     return true;
 }
-bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars) { return tt_read_guest_wstr(s, out, max_chars); }
-bool probe_astr(const char *s, std::string &out, size_t max_chars) { return tt_read_guest_astr(s, out, max_chars); }
+bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars)
+{
+    (void)max_chars;
+    out.clear();
+    if (!s) return false;
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(s, &len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    if (!len) return true;
+    tt::TryBuf tb;
+    uint8_t chunk[65536];
+    size_t done = 0;
+    while (done < bytes) {
+        size_t take = std::min(sizeof(chunk), bytes - done);
+        if (!tt_peek_copy(chunk, (const uint8_t *)s + done, take) || !tb.append(chunk, take)) return false;
+        done += take;
+    }
+    out.assign((const char16_t *)tb.data(), len);
+    return true;
+}
+bool probe_astr(const char *s, std::string &out, size_t max_chars)
+{
+    (void)max_chars;
+    out.clear();
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_peek_len(s, &len)) return false;
+    if (!len) return true;
+    tt::TryBuf tb;
+    uint8_t chunk[65536];
+    size_t done = 0;
+    while (done < len) {
+        size_t take = std::min(sizeof(chunk), len - done);
+        if (!tt_peek_copy(chunk, (const uint8_t *)s + done, take) || !tb.append(chunk, take)) return false;
+        done += take;
+    }
+    out.assign(tb.data(), len);
+    return true;
+}
 UINT copy_out_w(const ustr &s, WCHAR *buf, DWORD *len)
 {
     if (!len) { if (buf) return ERROR_INVALID_PARAMETER; return ERROR_SUCCESS; }
@@ -337,9 +377,10 @@ bool Storage::detach()
     return true;
 }
 
-static bool copy_cfb_children(cfb::File &dst, uint32_t dst_parent, const Storage &src, uint32_t src_parent, int depth)
+static bool copy_cfb_children(cfb::File &dst, uint32_t dst_parent, const Storage &src, uint32_t src_parent,
+                              std::unordered_set<uint32_t> &seen)
 {
-    if (depth > 32) return false;
+    if (tt_stack_ends(16384) || !seen.insert(src_parent).second) return false;
     for (uint32_t ci : src.children(src_parent)) {
         const auto &de = src.dir[ci];
         if (de.type == cfb::T_STREAM) {
@@ -354,7 +395,7 @@ static bool copy_cfb_children(cfb::File &dst, uint32_t dst_parent, const Storage
             cfb::InfoSet is;
             is.clsid = de.clsid;
             if (dst.set_info(di, is) < 0) return false;
-            if (!copy_cfb_children(dst, di, src, ci, depth + 1)) return false;
+            if (!copy_cfb_children(dst, di, src, ci, seen)) return false;
         }
     }
     return true;
@@ -394,7 +435,8 @@ static bool storage_image_ex(cfb::VecBacking &img, const std::vector<std::pair<u
             cfb::InfoSet is;
             if (sub.root_idx < sub.src->dir.size()) is.clsid = sub.src->dir[sub.root_idx].clsid;
             if (is.clsid && f.set_info(di, is) < 0) return false;
-            if (!copy_cfb_children(f, di, *sub.src, sub.root_idx, 0)) return false;
+            std::unordered_set<uint32_t> seen;
+            if (!copy_cfb_children(f, di, *sub.src, sub.root_idx, seen)) return false;
         }
     }
     cfb::InfoSet is;
@@ -1186,10 +1228,15 @@ Table *Database::table(const ustr &name)
             for (size_t c = 0; c < w.size(); c++) alt += is_string(t->cols[c].type) && !is_binary(t->cols[c].type) ? 2 : w[c];
             if (d.size() % alt == 0) { rs = alt; ref = 2; for (size_t c = 0; c < w.size(); c++) if (is_string(t->cols[c].type) && !is_binary(t->cols[c].type)) w[c] = 2; }
         }
-        constexpr size_t MAX_TABLE_ROWS = 1u << 20;
         size_t nrows = rs ? d.size() / rs : 0;
-        if (nrows > MAX_TABLE_ROWS) return nullptr;
-        t->rows.reserve(nrows);
+        size_t row_vec_bytes = 0;
+        if (!tt::checked_mul(nrows, sizeof(std::shared_ptr<Row>), &row_vec_bytes)) return nullptr;
+        if (row_vec_bytes) {
+            void *chk = std::malloc(row_vec_bytes);
+            if (!chk) return nullptr;
+            std::free(chk);
+            t->rows.reserve(nrows);
+        }
         for (size_t r = 0; r < nrows; r++) { auto row = try_shared<Row>(); if (!row) return nullptr; row->v.resize(t->cols.size()); t->rows.push_back(row); }
         size_t base = 0;
         for (size_t c = 0; c < t->cols.size(); c++) {
@@ -1600,20 +1647,12 @@ struct Query {
 
 namespace {
 struct Parser {
-    static constexpr int MAX_EXPR_DEPTH = 64;
-    static constexpr size_t MAX_EXPR_NODES = 4096;
     std::vector<Token> t;
     size_t p = 0;
-    int depth = 0;
-    size_t nodes = 0;
     Query *q;
     std::unique_ptr<Expr> make_expr()
     {
-        if (nodes >= MAX_EXPR_NODES) return nullptr;
-        std::unique_ptr<Expr> e(new (std::nothrow) Expr());
-        if (!e) return nullptr;
-        nodes++;
-        return e;
+        return std::unique_ptr<Expr>(new (std::nothrow) Expr());
     }
     const Token &peek() { return t[p]; }
     bool kw(const char *k)
@@ -1682,18 +1721,14 @@ struct Parser {
     std::unique_ptr<Expr> primary()
     {
         if (sym("(")) {
-            if (depth >= MAX_EXPR_DEPTH) return nullptr;
-            depth++;
+            if (tt_stack_ends(16384)) return nullptr;
             auto e = expr();
-            depth--;
             if (!e || !sym(")")) return nullptr;
             return e;
         }
         if (kw("NOT")) {
-            if (depth >= MAX_EXPR_DEPTH) return nullptr;
-            depth++;
+            if (tt_stack_ends(16384)) return nullptr;
             auto sub = primary();
-            depth--;
             if (!sub) return nullptr;
             auto e = make_expr();
             if (!e) return nullptr;

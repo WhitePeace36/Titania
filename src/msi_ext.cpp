@@ -13,6 +13,7 @@
 #include "com.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -37,7 +38,6 @@ using namespace msi;
 namespace {
 
 const ustr SUMINFO_STREAM = u"\005SummaryInformation";
-constexpr size_t MAX_IDT_BYTES = 64u * 1024u * 1024u;
 constexpr DWORD ERR_NO_DATA = 232;
 
 template <class T>
@@ -73,10 +73,82 @@ template <class T> Ptr<T> get_obj(DWORD h, ObjType t)
     return Ptr<T>(static_cast<T *>(handle_get(h, t)));
 }
 
-bool read_unix_file_safe(const std::string &path, std::vector<uint8_t> &out, size_t max_bytes)
+/* Stream a regular file in 64 KiB chunks into a fallible TryBuf (optional max_bytes for API/wire limits). */
+bool stream_unix_file(const std::string &path, tt::TryBuf &out, uint64_t max_bytes, UINT *err_out)
 {
-    if (path.empty()) { out.clear(); return false; }
-    return tt_read_regular_file(path.c_str(), out, max_bytes, true);
+    if (err_out) *err_out = E_FUNCTION_FAILED;
+    if (path.empty()) return false;
+    struct stat st{};
+    int fd = tt_open_regular_ro(path.c_str(), &st, true);
+    if (fd < 0) return false;
+    if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+        close(fd);
+        if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+    uint8_t chunk[65536];
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
+        if (r < 0) { close(fd); return false; }
+        if (r == 0) break;
+        if ((uint64_t)r > max_bytes - (uint64_t)out.size()) {
+            close(fd);
+            if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+            return false;
+        }
+        if (!out.append(chunk, (size_t)r)) {
+            close(fd);
+            if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+            return false;
+        }
+    }
+    close(fd);
+    return true;
+}
+
+bool read_idt_lines(const std::string &path, std::vector<std::string> &lines, UINT *err_out)
+{
+    lines.clear();
+    if (err_out) *err_out = E_FUNCTION_FAILED;
+    if (path.empty()) return false;
+    struct stat st{};
+    int fd = tt_open_regular_ro(path.c_str(), &st, true);
+    if (fd < 0) return false;
+    uint8_t chunk[65536];
+    tt::TryBuf cur;
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
+        if (r < 0) { close(fd); lines.clear(); return false; }
+        if (r == 0) break;
+        size_t pos = 0, len = (size_t)r;
+        while (pos < len) {
+            const uint8_t *nl = (const uint8_t *)memchr(chunk + pos, '\n', len - pos);
+            size_t seg = nl ? (size_t)(nl - (chunk + pos)) : (len - pos);
+            if (seg && !cur.append(chunk + pos, seg)) {
+                close(fd); lines.clear();
+                if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                return false;
+            }
+            if (nl) {
+                size_t end = cur.size();
+                if (end > 0 && cur.data()[end - 1] == '\r') end--;
+                if (end) lines.emplace_back(cur.data(), end);
+                else lines.emplace_back();
+                cur.drop_front(cur.size());
+                pos += seg + 1;
+            } else {
+                pos = len;
+            }
+        }
+    }
+    close(fd);
+    if (cur.size() > 0) {
+        size_t end = cur.size();
+        if (end > 0 && cur.data()[end - 1] == '\r') end--;
+        if (end) lines.emplace_back(cur.data(), end);
+        else lines.emplace_back();
+    }
+    return true;
 }
 
 ustr join_win_path(const ustr &folder, const ustr &file)
@@ -334,20 +406,9 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     if (db->read_only) return E_FUNCTION_FAILED;
 
     std::string file_unix = unix_path(join_win_path(folder, filename));
-    std::vector<uint8_t> raw;
-    if (!read_unix_file_safe(file_unix, raw, MAX_IDT_BYTES)) return E_FUNCTION_FAILED;
-
-    /* Split into CRLF/LF lines */
     std::vector<std::string> lines;
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        size_t nl = pos;
-        while (nl < raw.size() && raw[nl] != '\n') nl++;
-        size_t end = nl;
-        if (end > pos && raw[end - 1] == '\r') end--;
-        lines.emplace_back((const char *)raw.data() + pos, end - pos);
-        pos = (nl < raw.size()) ? (nl + 1) : raw.size();
-    }
+    UINT read_err = E_FUNCTION_FAILED;
+    if (!read_idt_lines(file_unix, lines, &read_err)) return read_err;
     if (lines.size() < 3) return E_FUNCTION_FAILED;
 
     auto header_parts = split_tabs(lines[2]);
@@ -444,7 +505,6 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     if (nt->nkeys() == 0) return E_FUNCTION_FAILED;
 
     std::vector<std::pair<ustr, std::shared_ptr<Blob>>> pending_streams;
-    size_t total_stream_bytes = 0;
     ustr file_stem = filename;
     size_t dot = file_stem.rfind(u'.');
     if (dot != ustr::npos && dot > 0) file_stem.resize(dot);
@@ -464,19 +524,28 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
             if (is_binary(type)) {
                 ustr fname = cp_decode(idt_unescape(fields[c]), cp);
                 if (!is_safe_filename_component(fname)) return E_FUNCTION_FAILED;
-                size_t budget = MAX_IDT_BYTES - total_stream_bytes;
-                std::vector<uint8_t> sbytes;
+                tt::TryBuf sbuf;
+                UINT serr = E_FUNCTION_FAILED;
                 std::string p0 = unix_path(join_win_path(join_win_path(folder, file_stem), fname));
                 std::string p1 = unix_path(join_win_path(join_win_path(folder, table_name), fname));
                 std::string p2 = unix_path(join_win_path(folder, fname));
-                if (!read_unix_file_safe(p0, sbytes, budget) &&
-                    !read_unix_file_safe(p1, sbytes, budget) &&
-                    !read_unix_file_safe(p2, sbytes, budget))
-                    return E_FUNCTION_FAILED;
-                total_stream_bytes += sbytes.size();
+                /* MSI MsiRecordDataSize returns DWORD -> single stream wire limit is UINT32_MAX */
+                bool got_stream = stream_unix_file(p0, sbuf, (uint64_t)UINT32_MAX, &serr);
+                if (!got_stream && serr != ERROR_NOT_ENOUGH_MEMORY) {
+                    sbuf = tt::TryBuf();
+                    got_stream = stream_unix_file(p1, sbuf, (uint64_t)UINT32_MAX, &serr);
+                }
+                if (!got_stream && serr != ERROR_NOT_ENOUGH_MEMORY) {
+                    sbuf = tt::TryBuf();
+                    got_stream = stream_unix_file(p2, sbuf, (uint64_t)UINT32_MAX, &serr);
+                }
+                if (!got_stream) return serr;
                 auto b = msi_make_shared<Blob>();
                 if (!b) return ERROR_NOT_ENOUGH_MEMORY;
-                b->data = std::move(sbytes);
+                if (sbuf.size()) {
+                    const uint8_t *p = (const uint8_t *)sbuf.data();
+                    b->data.assign(p, p + sbuf.size());
+                }
                 /* Store placeholder; stream name uses primary keys (resolved right after loop) */
                 row->v[c] = Field::of(fname);
                 pending_streams.push_back({ ustr(), b });

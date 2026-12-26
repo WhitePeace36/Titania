@@ -12,6 +12,9 @@
 #include "titania.h"
 #include "cfb.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
+#include <climits>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -81,8 +84,6 @@ struct MSISIP_ADD_NEWPROVIDER {
 };
 #pragma pack(pop)
 
-constexpr uint64_t MAX_SIG_STREAM_BYTES = 64u * 1024u * 1024u;
-
 struct FdBacking final : cfb::Backing {
     int fd;
     uint64_t sz;
@@ -113,7 +114,7 @@ struct SubjectFd {
 
     bool open_wname(const WCHAR *wname) {
         size_t wlen = 0;
-        if (!tt_safe_wcsnlen(wname, 32768, &wlen) || !wlen) return false;
+        if (!wname || !tt_peek_len(wname, &wlen) || !wlen || wlen > (size_t)INT_MAX) return false;
         char *u8 = tt_w2u(wname, (int)wlen);
         if (!u8) return false;
         char *upath = tt_win_to_unix(u8);
@@ -188,12 +189,14 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
         return FALSE;
     }
 
+    MSISIP_SUBJECTINFO subj{};
+    memcpy(&subj, pSubjectInfo, sizeof subj);
     SubjectFd sf;
     bool loaded = false;
-    if (pSubjectInfo->hFile && pSubjectInfo->hFile != (HANDLE)(intptr_t)-1)
-        loaded = sf.open_handle(pSubjectInfo->hFile);
-    if (!loaded && pSubjectInfo->pwsFileName)
-        loaded = sf.open_wname(pSubjectInfo->pwsFileName);
+    if (subj.hFile && subj.hFile != (HANDLE)(intptr_t)-1)
+        loaded = sf.open_handle(subj.hFile);
+    if (!loaded && subj.pwsFileName)
+        loaded = sf.open_wname(subj.pwsFileName);
     if (!loaded) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
@@ -213,7 +216,7 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
     }
 
     cfb::Info si{};
-    if (cf.info(sig_node, si) < 0 || si.type != cfb::T_STREAM || si.size < 2 || si.size > MAX_SIG_STREAM_BYTES) {
+    if (cf.info(sig_node, si) < 0 || si.type != cfb::T_STREAM || si.size < 2) {
         tt_set_last_error(TRUST_E_NOSIGNATURE_);
         return FALSE;
     }
@@ -264,10 +267,20 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
         return FALSE;
     }
 
-    size_t read_got = 0;
-    if (cf.read(sig_node, 0, pbSignedDataMsg, total, &read_got) < 0 || read_got != total) {
-        tt_set_last_error(TRUST_E_NOSIGNATURE_);
-        return FALSE;
+    BYTE chunk[65536];
+    DWORD off = 0;
+    while (off < total) {
+        size_t want = (total - off) < sizeof(chunk) ? (size_t)(total - off) : sizeof(chunk);
+        size_t read_got = 0;
+        if (cf.read(sig_node, off, chunk, want, &read_got) < 0 || read_got != want) {
+            tt_set_last_error(TRUST_E_NOSIGNATURE_);
+            return FALSE;
+        }
+        if (!tt_poke_copy(pbSignedDataMsg + off, chunk, read_got)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        off += (DWORD)read_got;
     }
     if (pdwEncodingType) *pdwEncodingType = X509_PKCS7_ENCODING_;
     *pcbSignedDataMsg = total;
@@ -323,12 +336,14 @@ static WINAPI BOOL tt_MsiSIPVerifyIndirectData(MSISIP_SUBJECTINFO *pSubjectInfo,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    MSISIP_SUBJECTINFO subj{};
+    memcpy(&subj, pSubjectInfo, sizeof subj);
     SubjectFd sf;
     bool loaded = false;
-    if (pSubjectInfo->hFile && pSubjectInfo->hFile != (HANDLE)(intptr_t)-1)
-        loaded = sf.open_handle(pSubjectInfo->hFile);
-    if (!loaded && pSubjectInfo->pwsFileName)
-        loaded = sf.open_wname(pSubjectInfo->pwsFileName);
+    if (subj.hFile && subj.hFile != (HANDLE)(intptr_t)-1)
+        loaded = sf.open_handle(subj.hFile);
+    if (!loaded && subj.pwsFileName)
+        loaded = sf.open_wname(subj.pwsFileName);
     tt_set_last_error(loaded ? TRUST_E_NOSIGNATURE_ : ERROR_FILE_NOT_FOUND);
     return FALSE;
 }

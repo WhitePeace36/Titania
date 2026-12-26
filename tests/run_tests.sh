@@ -7540,6 +7540,7 @@ run "test_h18_oleiid_1440 core (Bug Hunt 18 H18E-3 stack IIDs + H18E-12 combase/
 run "test_h18_oleiid_1440 typelib (Bug Hunt 18 H18E-12 >32MiB tlb, >65536 typeinfos & >65536 WinRT activation factories)" "TEST_H18_OLEIID_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_oleiid_1440.exe --typelib
 run "test_h18_oleiid_1440 scale (Bug Hunt 18 H18E-3 qmgr callback IID + H18E-12 BITS >65536/>4MiB & record >1M fields)" "TEST_H18_OLEIID_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_oleiid_1440.exe --scale
 run "test_h18_secvmp1_1440 (H18 sec/vm/k32p3 artificial cap removals & fallible alloc: NtFilterToken, I_ScRegisterDeviceNotification, k32 probe caps)" "TEST_H18_SECVMP1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_secvmp1_1440.exe
+run "test_h18_msiadv_1440 (Hunt-18 H18E-12 MSI & Advapi32 artificial cap removals: msi_api/msi_db/msi_ext/msisip/advapi32_etw_elf_reg/advapi32_ext)" "TEST_H18_MSIADV_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_msiadv_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

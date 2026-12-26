@@ -15,14 +15,25 @@
  *      Wow64Win32ApiEntry
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
+#include "util/str_conv.h"
+#include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "com.h"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <memory>
+#include <new>
 #include <pthread.h>
 #include <string>
+#include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 extern std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type); /* pdh.cpp */
@@ -94,9 +105,7 @@ constexpr ULONG REG_SZ_       = 1;
 constexpr ULONG REG_BINARY_   = 3;
 constexpr ULONG REG_MULTI_SZ_ = 7;
 
-constexpr ULONG MAX_ETW_DATA_DESCS_ = 128;
-constexpr size_t MAX_STR_CHARS_     = 32768;
-constexpr size_t MAX_ETL_FILE_BYTES_ = 64u << 20;
+constexpr ULONG MAX_ETW_DATA_DESCS_ = 128; /* [MS-ETW] MAX_EVENT_DATA_DESCRIPTORS (evntprov.h) */
 
 template <typename Fn>
 static Fn lookup_api(const char *dll, const char *name)
@@ -375,8 +384,32 @@ struct OpRecord {
     LONGLONG start_qpc;
 };
 static pthread_mutex_t op_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<OpRecord> active_ops;
-constexpr size_t MAX_ACTIVE_OPS_ = 256;
+struct OpTable {
+    OpRecord *data = nullptr;
+    size_t size = 0;
+    size_t cap = 0;
+    bool push(const OpRecord &rec)
+    {
+        if (size == cap) {
+            size_t next = cap ? (cap + cap / 2) : 16;
+            size_t bytes = 0;
+            if (next < size + 1) next = size + 1;
+            if (!tt::checked_mul(next, sizeof(OpRecord), &bytes)) return false;
+            OpRecord *q = static_cast<OpRecord *>(realloc(data, bytes));
+            if (!q) return false;
+            data = q;
+            cap = next;
+        }
+        data[size++] = rec;
+        return true;
+    }
+    void erase_at(size_t idx)
+    {
+        if (idx + 1 < size) memmove(data + idx, data + idx + 1, (size - idx - 1) * sizeof(OpRecord));
+        size--;
+    }
+};
+static OpTable active_ops;
 
 static LONGLONG query_qpc_now()
 {
@@ -426,79 +459,72 @@ static std::vector<BYTE> perf_query_payload(const char16_t *name, DWORD *out_typ
 
 /* ================================================================== 2b. WMI Trace Cursor Table */
 
-constexpr ULONG MAX_TRACE_CURSORS_ = 256;
 constexpr ULONG WMI_BUFFER_HDR_SIZE_ = 0x48u; /* sizeof(WMI_BUFFER_HEADER) */
 constexpr ULONGLONG INVALID_TRACE_HANDLE_ = ~0ULL;
+constexpr size_t ETL_EVENT_BUF_BYTES_ = 65536u; /* ETW_EVENT_TRACE_HEADER_.Size is USHORT (<= 65535) */
 
 struct TraceCursorSlot {
-    uint32_t gen = 0;
     ULONG buf_size = 65536;
     ULONG first_offset = WMI_BUFFER_HDR_SIZE_;
-    ULONG cursor_pos = WMI_BUFFER_HDR_SIZE_;
+    uint64_t cursor_pos = WMI_BUFFER_HDR_SIZE_;
     LONGLONG perf_freq = 10000000LL;
     LONGLONG start_time = 0;
-    BYTE *etl_data = nullptr; /* Guest Win32 heap allocation (tt_heap_alloc / tt_heap_free) */
-    size_t etl_size = 0;
+    int etl_fd = -1;
+    uint64_t etl_size = 0;
+    BYTE *event_buf = nullptr; /* Guest Win32 heap allocation (64 KiB streaming window) */
+    pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
+    ~TraceCursorSlot()
+    {
+        if (etl_fd >= 0) close(etl_fd);
+        if (event_buf) tt_heap_free(event_buf);
+        pthread_mutex_destroy(&io_lock);
+    }
 };
 
 static pthread_mutex_t cursor_lock = PTHREAD_MUTEX_INITIALIZER;
-static TraceCursorSlot trace_cursors[MAX_TRACE_CURSORS_];
-static uint32_t cursor_gen_seq = 1;
+static std::unordered_map<uint64_t, std::shared_ptr<TraceCursorSlot>> trace_cursors;
+static uint64_t cursor_handle_seq = 1;
 
-static TraceCursorSlot *find_cursor_locked(ULONGLONG h)
+static std::shared_ptr<TraceCursorSlot> find_cursor(ULONGLONG h)
 {
-    if (h == 0 || h == INVALID_TRACE_HANDLE_) return nullptr;
-    uint32_t idx = (uint32_t)(h & 0xFFFFu);
-    uint32_t gen = (uint32_t)(h >> 16);
-    if (idx >= MAX_TRACE_CURSORS_ || gen == 0) return nullptr;
-    if ((h >> 48) != 0) return nullptr;
-    if (trace_cursors[idx].gen != gen) return nullptr;
-    return &trace_cursors[idx];
+    if (h == 0 || h == INVALID_TRACE_HANDLE_) return {};
+    tt::ScopedLock l(cursor_lock);
+    auto it = trace_cursors.find(h);
+    return it != trace_cursors.end() ? it->second : std::shared_ptr<TraceCursorSlot>{};
 }
 
-static bool load_etl_file_if_present(const WCHAR *path, BYTE **out_buf, size_t *out_size)
+static bool open_etl_file_if_present(const WCHAR *path, int *out_fd, uint64_t *out_size)
 {
-    *out_buf = nullptr;
+    *out_fd = -1;
     *out_size = 0;
     if (!path) return false;
-    size_t plen = 0;
-    if (!tt_safe_cwcsnlen(path, MAX_STR_CHARS_, &plen) || plen == 0) return false;
-    typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *gfs_t)(HANDLE, LONGLONG *);
-    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto cf  = lookup_api<cf_t>("kernel32", "CreateFileW");
-    auto gfs = lookup_api<gfs_t>("kernel32", "GetFileSizeEx");
-    auto rf  = lookup_api<rf_t>("kernel32", "ReadFile");
-    auto ch  = lookup_api<ch_t>("kernel32", "CloseHandle");
-    if (!cf || !gfs || !rf || !ch) return false;
-    HANDLE f = cf(path, 0x80000000u /* GENERIC_READ */, 7 /* FILE_SHARE_R/W/D */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
-    if (f == (HANDLE)(intptr_t)-1 || !f) return false;
-    LONGLONG fsz = 0;
-    bool ok = false;
-    if (gfs(f, &fsz) && fsz > 0 && (uint64_t)fsz <= MAX_ETL_FILE_BYTES_) {
-        BYTE *buf = static_cast<BYTE *>(tt_heap_alloc((size_t)fsz, false));
-        if (buf) {
-            DWORD total = 0;
-            ok = true;
-            while (total < (DWORD)fsz) {
-                DWORD chunk = 0;
-                if (!rf(f, buf + total, (DWORD)fsz - total, &chunk, nullptr) || chunk == 0) {
-                    ok = false;
-                    break;
-                }
-                total += chunk;
-            }
-            if (ok) {
-                *out_buf = buf;
-                *out_size = (size_t)fsz;
-            } else {
-                tt_heap_free(buf);
-            }
-        }
+    size_t plen = 0, pbytes = 0;
+    if (!tt_peek_len(path, &plen) || plen == 0 || !tt::checked_mul(plen, sizeof(WCHAR), &pbytes))
+        return false;
+    tt::TryBuf wbuf;
+    uint8_t chunk[65536];
+    size_t done = 0;
+    while (done < pbytes) {
+        size_t take = std::min(sizeof(chunk), pbytes - done);
+        if (!tt_peek_copy(chunk, reinterpret_cast<const uint8_t *>(path) + done, take) ||
+            !wbuf.append(chunk, take))
+            return false;
+        done += take;
     }
-    ch(f);
-    return ok;
+    std::string u8 = tt_u16_to_utf8(reinterpret_cast<const char16_t *>(wbuf.data()), plen);
+    char *upath = tt_win_to_unix(u8.c_str());
+    if (!upath) return false;
+    struct stat st{};
+    int fd = tt_open_regular_ro(upath, &st);
+    free(upath);
+    if (fd < 0) return false;
+    if (st.st_size <= 0) {
+        close(fd);
+        return false;
+    }
+    *out_fd = fd;
+    *out_size = (uint64_t)st.st_size;
+    return true;
 }
 
 static ULONG parse_event_from_buffer(const BYTE *buf, ULONG buf_size, ULONG offset, ETW_EVENT_TRACE_ *out_ev, ULONG *out_event_size)
@@ -535,17 +561,15 @@ static bool wmi_handle_is_valid(HANDLE h)
 
 /* ================================================================== 6. Idle Task Registry */
 
-constexpr ULONG MAX_IDLE_TASKS_ = 256;
 struct IdleTaskSlot {
-    uint32_t gen = 0;
     DWORD task_id = 0;
     HANDLE own_start_ev = nullptr;
     HANDLE caller_start_ev = nullptr;
     HANDLE caller_stop_ev = nullptr;
 };
 static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
-static IdleTaskSlot idle_slots[MAX_IDLE_TASKS_];
-static uint32_t idle_gen_seq = 1;
+static std::unordered_map<HANDLE, IdleTaskSlot> idle_tasks;
+static uintptr_t idle_handle_seq = 1;
 
 } /* anonymous namespace */
 
@@ -567,10 +591,12 @@ static WINAPI BOOL tt_OperationStart(OPERATION_START_PARAMETERS_ *params)
     }
     DWORD tid = (p.Flags & OPERATION_START_TRACE_CUR_THREAD_) ? current_tid() : 0;
     LONGLONG now = query_qpc_now();
+    bool oom = false;
     {
         tt::ScopedLock l(op_lock);
         bool updated = false;
-        for (auto &rec : active_ops) {
+        for (size_t i = 0; i < active_ops.size; i++) {
+            OpRecord &rec = active_ops.data[i];
             if (rec.id == p.OperationId && rec.tid == tid) {
                 rec.flags = p.Flags;
                 rec.start_qpc = now;
@@ -579,9 +605,12 @@ static WINAPI BOOL tt_OperationStart(OPERATION_START_PARAMETERS_ *params)
             }
         }
         if (!updated) {
-            if (active_ops.size() >= MAX_ACTIVE_OPS_) active_ops.erase(active_ops.begin());
-            active_ops.push_back({ p.OperationId, tid, p.Flags, now });
+            if (!active_ops.push({ p.OperationId, tid, p.Flags, now })) oom = true;
         }
+    }
+    if (oom) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return FALSE;
     }
     tt_set_last_error(ERR_SUCCESS_);
     return TRUE;
@@ -602,9 +631,9 @@ static WINAPI BOOL tt_OperationEnd(OPERATION_END_PARAMETERS_ *params)
     DWORD tid = current_tid();
     {
         tt::ScopedLock l(op_lock);
-        for (auto it = active_ops.begin(); it != active_ops.end(); ++it) {
-            if (it->id == p.OperationId && (it->tid == 0 || it->tid == tid)) {
-                active_ops.erase(it);
+        for (size_t i = 0; i < active_ops.size; i++) {
+            if (active_ops.data[i].id == p.OperationId && (active_ops.data[i].tid == 0 || active_ops.data[i].tid == tid)) {
+                active_ops.erase_at(i);
                 break;
             }
         }
@@ -620,7 +649,7 @@ static WINAPI LONG tt_RegDeleteKeyTransactedA(
     if (Reserved != 0 || pExtendedParameter != nullptr) return (LONG)ERR_INVALID_PARAMETER_;
     if (lpSubKey) {
         size_t slen = 0;
-        if (!tt_safe_cstrnlen(lpSubKey, MAX_STR_CHARS_, &slen)) return (LONG)ERR_INVALID_PARAMETER_;
+        if (!tt_peek_len(lpSubKey, &slen)) return (LONG)ERR_INVALID_PARAMETER_;
     }
     typedef LONG (WINAPI *rdka_t)(HANDLE, LPCSTR, DWORD, DWORD);
     auto fn = lookup_api<rdka_t>("advapi32", "RegDeleteKeyExA");
@@ -992,20 +1021,29 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
     ETW_TRACE_LOGFILE_ lf{};
     memcpy(&lf, Logfile, sizeof(lf));
 
-    BYTE *file_bytes = nullptr;
-    size_t file_size = 0;
+    int etl_fd = -1;
+    uint64_t etl_size = 0;
+    BYTE *ev_buf = nullptr;
     if (lf.LogFileName) {
         size_t flen = 0;
-        if (!tt_safe_cwcsnlen(reinterpret_cast<const WCHAR *>(lf.LogFileName), MAX_STR_CHARS_, &flen)) {
+        if (!tt_peek_len(reinterpret_cast<const WCHAR *>(lf.LogFileName), &flen)) {
             tt_set_last_error(ERR_INVALID_PARAMETER_);
             return INVALID_TRACE_HANDLE_;
         }
-        load_etl_file_if_present(reinterpret_cast<const WCHAR *>(lf.LogFileName), &file_bytes, &file_size);
+        if (open_etl_file_if_present(reinterpret_cast<const WCHAR *>(lf.LogFileName), &etl_fd, &etl_size)) {
+            ev_buf = static_cast<BYTE *>(tt_heap_alloc(ETL_EVENT_BUF_BYTES_, false));
+            if (!ev_buf) {
+                close(etl_fd);
+                tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+                return INVALID_TRACE_HANDLE_;
+            }
+        }
     }
     if (lf.LoggerName) {
         size_t llen = 0;
-        if (!tt_safe_cwcsnlen(reinterpret_cast<const WCHAR *>(lf.LoggerName), MAX_STR_CHARS_, &llen)) {
-            if (file_bytes) tt_heap_free(file_bytes);
+        if (!tt_peek_len(reinterpret_cast<const WCHAR *>(lf.LoggerName), &llen)) {
+            if (etl_fd >= 0) close(etl_fd);
+            if (ev_buf) tt_heap_free(ev_buf);
             tt_set_last_error(ERR_INVALID_PARAMETER_);
             return INVALID_TRACE_HANDLE_;
         }
@@ -1016,30 +1054,33 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
     if (auto gsft = lookup_api<gsft_t>("kernel32", "GetSystemTimeAsFileTime")) gsft(&ft);
     LONGLONG now_ft = ((LONGLONG)ft.dwHighDateTime << 32) | (LONGLONG)ft.dwLowDateTime;
 
+    auto slot = tt::try_make_shared<TraceCursorSlot>();
+    if (!slot) {
+        if (etl_fd >= 0) close(etl_fd);
+        if (ev_buf) tt_heap_free(ev_buf);
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return INVALID_TRACE_HANDLE_;
+    }
+    slot->buf_size = lf.LogfileHeader.BufferSize ? lf.LogfileHeader.BufferSize : 65536u;
+    slot->first_offset = WMI_BUFFER_HDR_SIZE_;
+    slot->cursor_pos = WMI_BUFFER_HDR_SIZE_;
+    slot->perf_freq = 10000000LL;
+    slot->start_time = now_ft;
+    slot->etl_fd = etl_fd;
+    slot->etl_size = etl_size;
+    slot->event_buf = ev_buf;
+
     ULONGLONG handle = INVALID_TRACE_HANDLE_;
     {
         tt::ScopedLock l(cursor_lock);
-        for (ULONG i = 0; i < MAX_TRACE_CURSORS_; i++) {
-            if (trace_cursors[i].gen == 0) {
-                uint32_t g = cursor_gen_seq++;
-                if (g == 0) g = cursor_gen_seq++;
-                trace_cursors[i].gen = g;
-                trace_cursors[i].buf_size = lf.LogfileHeader.BufferSize ? lf.LogfileHeader.BufferSize : 65536u;
-                trace_cursors[i].first_offset = WMI_BUFFER_HDR_SIZE_;
-                trace_cursors[i].cursor_pos = WMI_BUFFER_HDR_SIZE_;
-                trace_cursors[i].perf_freq = 10000000LL;
-                trace_cursors[i].start_time = now_ft;
-                trace_cursors[i].etl_data = file_bytes;
-                trace_cursors[i].etl_size = file_size;
-                handle = ((ULONGLONG)g << 16) | (ULONGLONG)i;
+        for (;;) {
+            ULONGLONG cand = (cursor_handle_seq++ << 16) | 1ULL;
+            if (cand != 0 && cand != INVALID_TRACE_HANDLE_ && !trace_cursors.count(cand)) {
+                trace_cursors.emplace(cand, std::move(slot));
+                handle = cand;
                 break;
             }
         }
-    }
-    if (handle == INVALID_TRACE_HANDLE_) {
-        if (file_bytes) tt_heap_free(file_bytes);
-        tt_set_last_error(ERR_NO_SYSTEM_RESOURCES_);
-        return INVALID_TRACE_HANDLE_;
     }
 
     lf.LogfileHeader.BufferSize = lf.LogfileHeader.BufferSize ? lf.LogfileHeader.BufferSize : 65536u;
@@ -1057,24 +1098,22 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
 
 static WINAPI ULONG tt_WmiCloseTraceWithCursor(ULONGLONG TraceHandle)
 {
-    BYTE *old_buf = nullptr;
+    if (TraceHandle == 0 || TraceHandle == INVALID_TRACE_HANDLE_) return ERR_INVALID_HANDLE_;
+    std::shared_ptr<TraceCursorSlot> gone;
     {
         tt::ScopedLock l(cursor_lock);
-        TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
-        if (!slot) return ERR_INVALID_HANDLE_;
-        old_buf = slot->etl_data;
-        slot->gen = 0;
-        slot->etl_data = nullptr;
-        slot->etl_size = 0;
+        auto it = trace_cursors.find(TraceHandle);
+        if (it == trace_cursors.end()) return ERR_INVALID_HANDLE_;
+        gone = std::move(it->second);
+        trace_cursors.erase(it);
     }
-    if (old_buf) tt_heap_free(old_buf);
+    /* `gone` destructs off `cursor_lock` so tt_heap_free(event_buf) never runs under a host lock. */
     return ERR_SUCCESS_;
 }
 
 static WINAPI ULONG tt_WmiGetFirstTraceOffset(ULONGLONG TraceHandle)
 {
-    tt::ScopedLock l(cursor_lock);
-    TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
+    auto slot = find_cursor(TraceHandle);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_);
         return 0;
@@ -1087,19 +1126,19 @@ static WINAPI ULONG tt_WmiGetTraceHeader(ULONGLONG TraceHandle, ULONG BufferOffs
 {
     if (!EventHeader || !tt_mem_writable(EventHeader, sizeof(ETW_EVENT_TRACE_HEADER_)))
         return ERR_INVALID_PARAMETER_;
+    auto slot = find_cursor(TraceHandle);
+    if (!slot) return ERR_INVALID_HANDLE_;
+    uint64_t off = (uint64_t)BufferOffset;
+    if (slot->etl_fd < 0 || off >= slot->etl_size ||
+        slot->etl_size - off < sizeof(ETW_EVENT_TRACE_HEADER_))
+        return ERR_NO_MORE_ITEMS_;
     ETW_EVENT_TRACE_HEADER_ hdr{};
-    {
-        tt::ScopedLock l(cursor_lock);
-        TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
-        if (!slot) return ERR_INVALID_HANDLE_;
-        if (!slot->etl_data || BufferOffset >= slot->etl_size ||
-            slot->etl_size - BufferOffset < sizeof(ETW_EVENT_TRACE_HEADER_))
-            return ERR_NO_MORE_ITEMS_;
-        memcpy(&hdr, slot->etl_data + BufferOffset, sizeof(hdr));
-        if (hdr.Size < sizeof(ETW_EVENT_TRACE_HEADER_) || hdr.Size > slot->etl_size - BufferOffset)
-            return ERR_INVALID_DATA_;
-    }
-    memcpy(EventHeader, &hdr, sizeof(hdr));
+    if (!tt_pread_all(slot->etl_fd, &hdr, sizeof(hdr), off))
+        return ERR_INVALID_DATA_;
+    if (hdr.Size < sizeof(ETW_EVENT_TRACE_HEADER_) || (uint64_t)hdr.Size > slot->etl_size - off)
+        return ERR_INVALID_DATA_;
+    if (!tt_poke_copy(EventHeader, &hdr, sizeof(hdr)))
+        return ERR_INVALID_PARAMETER_;
     return ERR_SUCCESS_;
 }
 
@@ -1124,7 +1163,7 @@ static WINAPI void tt_WdmWmiServiceMain(DWORD dwArgc, LPWSTR *lpszArgv)
         LPWSTR svc_name = nullptr;
         memcpy(&svc_name, lpszArgv, sizeof(svc_name));
         size_t len = 0;
-        if (svc_name) tt_safe_wcsnlen(svc_name, 260, &len);
+        if (svc_name) (void)tt_peek_len(svc_name, &len);
     }
 }
 
@@ -1162,26 +1201,39 @@ static WINAPI ULONG tt_WmiGetNextEvent(ULONGLONG TraceHandle, void *EventTrace)
 {
     if (!EventTrace || !tt_mem_writable(EventTrace, sizeof(ETW_EVENT_TRACE_)))
         return ERR_INVALID_PARAMETER_;
+    auto slot = find_cursor(TraceHandle);
+    if (!slot) return ERR_INVALID_HANDLE_;
     ETW_EVENT_TRACE_ ev{};
     {
-        tt::ScopedLock l(cursor_lock);
-        TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
-        if (!slot) return ERR_INVALID_HANDLE_;
-        if (!slot->etl_data || slot->cursor_pos >= slot->etl_size ||
+        tt::ScopedLock l(slot->io_lock);
+        if (slot->etl_fd < 0 || !slot->event_buf || slot->cursor_pos >= slot->etl_size ||
             slot->etl_size - slot->cursor_pos < sizeof(ETW_EVENT_TRACE_HEADER_))
             return ERR_NO_MORE_ITEMS_;
 
-        ULONG ev_size = 0;
-        ULONG st = parse_event_from_buffer(slot->etl_data, (ULONG)slot->etl_size,
-                                           slot->cursor_pos, &ev, &ev_size);
-        if (st != ERR_SUCCESS_) return st;
-        ULONG step = (ev_size + 7u) & ~7u;
+        ETW_EVENT_TRACE_HEADER_ hdr{};
+        if (!tt_pread_all(slot->etl_fd, &hdr, sizeof(hdr), slot->cursor_pos))
+            return ERR_INVALID_DATA_;
+        if (hdr.Size < sizeof(ETW_EVENT_TRACE_HEADER_)) return ERR_INVALID_DATA_;
+        if ((uint64_t)hdr.Size > slot->etl_size - slot->cursor_pos) return ERR_MORE_DATA_;
+
+        ULONG mof_len = (ULONG)hdr.Size - (ULONG)sizeof(ETW_EVENT_TRACE_HEADER_);
+        if (mof_len > 0) {
+            if (!tt_pread_all(slot->etl_fd, slot->event_buf, mof_len,
+                              slot->cursor_pos + sizeof(ETW_EVENT_TRACE_HEADER_)))
+                return ERR_INVALID_DATA_;
+        }
+        ev.Header = hdr;
+        ev.MofLength = mof_len;
+        ev.MofData = mof_len ? slot->event_buf : nullptr;
+
+        uint64_t step = ((uint64_t)hdr.Size + 7u) & ~7ull;
         if (step == 0 || step > slot->etl_size - slot->cursor_pos)
-            slot->cursor_pos = (ULONG)slot->etl_size;
+            slot->cursor_pos = slot->etl_size;
         else
             slot->cursor_pos += step;
     }
-    memcpy(EventTrace, &ev, sizeof(ev));
+    if (!tt_poke_copy(EventTrace, &ev, sizeof(ev)))
+        return ERR_INVALID_PARAMETER_;
     return ERR_SUCCESS_;
 }
 
@@ -1233,7 +1285,7 @@ static WINAPI ULONG tt_WmiQuerySingleInstanceMultipleA(
         LPCSTR nm = nullptr;
         memcpy(&nm, InstanceNames + i, sizeof(nm));
         size_t len = 0;
-        if (!nm || !tt_safe_cstrnlen(nm, MAX_STR_CHARS_, &len)) return ERR_INVALID_PARAMETER_;
+        if (!nm || !tt_peek_len(nm, &len)) return ERR_INVALID_PARAMETER_;
     }
     for (ULONG i = 0; i < HandleCount; i++) {
         HANDLE h = nullptr;
@@ -1262,7 +1314,7 @@ static WINAPI ULONG tt_WmiQuerySingleInstanceMultipleW(
         LPCWSTR nm = nullptr;
         memcpy(&nm, InstanceNames + i, sizeof(nm));
         size_t len = 0;
-        if (!nm || !tt_safe_cwcsnlen(nm, MAX_STR_CHARS_, &len)) return ERR_INVALID_PARAMETER_;
+        if (!nm || !tt_peek_len(nm, &len)) return ERR_INVALID_PARAMETER_;
     }
     for (ULONG i = 0; i < HandleCount; i++) {
         HANDLE h = nullptr;
@@ -1764,8 +1816,7 @@ static WINAPI LONG tt_BaseRegCreateKey(
             rsa.RpcSecurityDescriptor.cbInSecurityDescriptor != 0) {
             if (!rsa.RpcSecurityDescriptor.lpSecurityDescriptor)
                 return (LONG)ERR_INVALID_PARAMETER_;
-            if (rsa.RpcSecurityDescriptor.cbInSecurityDescriptor < 20 ||
-                rsa.RpcSecurityDescriptor.cbInSecurityDescriptor > (1u << 20))
+            if (rsa.RpcSecurityDescriptor.cbInSecurityDescriptor < 20)
                 return (LONG)ERR_INVALID_SEC_DESCR_;
             if (!tt_mem_readable(rsa.RpcSecurityDescriptor.lpSecurityDescriptor,
                                  rsa.RpcSecurityDescriptor.cbInSecurityDescriptor))
@@ -1899,7 +1950,6 @@ static WINAPI LONG tt_BaseRegSetKeySecurity(
         RPC_SECURITY_DESCRIPTOR_ rsd{};
         memcpy(&rsd, pSecurityDescriptor, sizeof(rsd));
         if (rsd.lpSecurityDescriptor && rsd.cbInSecurityDescriptor >= 20 &&
-            rsd.cbInSecurityDescriptor <= (1u << 20) &&
             tt_mem_readable(rsd.lpSecurityDescriptor, rsd.cbInSecurityDescriptor) &&
             rsd.lpSecurityDescriptor[0] == 1 && rsd.lpSecurityDescriptor[1] == 0) {
             return fn(hKey, SecurityInformation, rsd.lpSecurityDescriptor);
@@ -1941,7 +1991,7 @@ static WINAPI LONG tt_RegConnectRegistryExA(LPCSTR lpMachineName, HANDLE hKey, U
         return (LONG)ERR_INVALID_PARAMETER_;
     if (lpMachineName) {
         size_t len = 0;
-        if (!tt_safe_cstrnlen(lpMachineName, MAX_STR_CHARS_, &len)) return (LONG)ERR_INVALID_PARAMETER_;
+        if (!tt_peek_len(lpMachineName, &len)) return (LONG)ERR_INVALID_PARAMETER_;
     }
     typedef LONG (WINAPI *rcra_t)(LPCSTR, HANDLE, HANDLE *);
     auto fn = lookup_api<rcra_t>("advapi32", "RegConnectRegistryA");
@@ -1956,7 +2006,7 @@ static WINAPI LONG tt_RegConnectRegistryExW(LPCWSTR lpMachineName, HANDLE hKey, 
         return (LONG)ERR_INVALID_PARAMETER_;
     if (lpMachineName) {
         size_t len = 0;
-        if (!tt_safe_cwcsnlen(lpMachineName, MAX_STR_CHARS_, &len)) return (LONG)ERR_INVALID_PARAMETER_;
+        if (!tt_peek_len(lpMachineName, &len)) return (LONG)ERR_INVALID_PARAMETER_;
     }
     typedef LONG (WINAPI *rcrw_t)(LPCWSTR, HANDLE, HANDLE *);
     auto fn = lookup_api<rcrw_t>("advapi32", "RegConnectRegistryW");
@@ -2053,9 +2103,9 @@ static WINAPI BOOL tt_CreateProcessAsUserSecure(
         return FALSE;
     }
     size_t slen = 0;
-    if ((lpApplicationName && !tt_safe_cwcsnlen(lpApplicationName, MAX_STR_CHARS_, &slen)) ||
-        (lpCommandLine && !tt_safe_cwcsnlen(lpCommandLine, MAX_STR_CHARS_, &slen)) ||
-        (lpCurrentDirectory && !tt_safe_cwcsnlen(lpCurrentDirectory, MAX_STR_CHARS_, &slen))) {
+    if ((lpApplicationName && !tt_peek_len(lpApplicationName, &slen)) ||
+        (lpCommandLine && !tt_peek_len(lpCommandLine, &slen)) ||
+        (lpCurrentDirectory && !tt_peek_len(lpCurrentDirectory, &slen))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -2091,7 +2141,7 @@ static WINAPI BOOL tt_EnumServiceGroupA(
         return FALSE;
     }
     size_t glen = 0;
-    if (pszGroupName && !tt_safe_cstrnlen(pszGroupName, MAX_STR_CHARS_, &glen)) {
+    if (pszGroupName && !tt_peek_len(pszGroupName, &glen)) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -2120,7 +2170,7 @@ static WINAPI BOOL tt_EnumServiceGroupW(
         return FALSE;
     }
     size_t glen = 0;
-    if (pszGroupName && !tt_safe_cwcsnlen(pszGroupName, MAX_STR_CHARS_, &glen)) {
+    if (pszGroupName && !tt_peek_len(pszGroupName, &glen)) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -2136,7 +2186,7 @@ static WINAPI DWORD tt_I_ScGetCurrentGroupStateW(HANDLE hSCManager, LPWSTR pszGr
         return ERR_INVALID_PARAMETER_;
     if (pszGroupName) {
         size_t glen = 0;
-        if (!tt_safe_cwcsnlen(pszGroupName, MAX_STR_CHARS_, &glen))
+        if (!tt_peek_len(pszGroupName, &glen))
             return ERR_INVALID_PARAMETER_;
     }
 
@@ -2187,9 +2237,9 @@ static WINAPI DWORD tt_ProcessIdleTasks(void)
     typedef BOOL (WINAPI *se_t)(HANDLE);
     auto se = lookup_api<se_t>("kernel32", "SetEvent");
     tt::ScopedLock l(idle_lock);
-    for (ULONG i = 0; i < MAX_IDLE_TASKS_; i++) {
-        if (idle_slots[i].gen != 0 && idle_slots[i].own_start_ev && se) {
-            se(idle_slots[i].own_start_ev);
+    for (const auto &kv : idle_tasks) {
+        if (kv.second.own_start_ev && se) {
+            se(kv.second.own_start_ev);
         }
     }
     return ERR_SUCCESS_;
@@ -2233,26 +2283,15 @@ static WINAPI DWORD tt_RegisterIdleTask(
     HANDLE h_out = nullptr;
     {
         tt::ScopedLock l(idle_lock);
-        for (ULONG i = 0; i < MAX_IDLE_TASKS_; i++) {
-            if (idle_slots[i].gen == 0) {
-                uint32_t g = (idle_gen_seq++) & 0x7FFFu;
-                if (g == 0) g = (idle_gen_seq++) & 0x7FFFu;
-                if (g == 0) g = 1;
-                idle_slots[i].gen = g;
-                idle_slots[i].task_id = TaskId;
-                idle_slots[i].own_start_ev = own_start;
-                idle_slots[i].caller_start_ev = ev_start;
-                idle_slots[i].caller_stop_ev = ev_stop;
-                h_out = reinterpret_cast<HANDLE>((uintptr_t)(((uintptr_t)g << 16) | i));
+        for (;;) {
+            uintptr_t raw = 0x20000u + (idle_handle_seq++ << 2);
+            HANDLE cand = reinterpret_cast<HANDLE>(raw);
+            if (cand && cand != (HANDLE)(intptr_t)-1 && !idle_tasks.count(cand)) {
+                idle_tasks.emplace(cand, IdleTaskSlot{ TaskId, own_start, ev_start, ev_stop });
+                h_out = cand;
                 break;
             }
         }
-    }
-    if (!h_out) {
-        ch(own_start);
-        ch(ev_stop);
-        ch(ev_start);
-        return ERR_NO_SYSTEM_RESOURCES_;
     }
 
     memcpy(ItHandle, &h_out, sizeof(h_out));
@@ -2267,16 +2306,12 @@ static WINAPI void tt_UnregisterIdleTask(HANDLE ItHandle, HANDLE StartEvent, HAN
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     auto ch = lookup_api<ch_t>("kernel32", "CloseHandle");
     HANDLE own_ev = nullptr;
-    uintptr_t v = (uintptr_t)ItHandle;
-    if (v != 0 && ((uint64_t)v >> 31) == 0) {
-        uint32_t idx = (uint32_t)(v & 0xFFFFu);
-        uint32_t gen = (uint32_t)(v >> 16);
-        if (idx < MAX_IDLE_TASKS_ && gen != 0) {
-            tt::ScopedLock l(idle_lock);
-            if (idle_slots[idx].gen == gen) {
-                own_ev = idle_slots[idx].own_start_ev;
-                idle_slots[idx] = IdleTaskSlot{};
-            }
+    if (ItHandle && ItHandle != (HANDLE)(intptr_t)-1) {
+        tt::ScopedLock l(idle_lock);
+        auto it = idle_tasks.find(ItHandle);
+        if (it != idle_tasks.end()) {
+            own_ev = it->second.own_start_ev;
+            idle_tasks.erase(it);
         }
     }
     if (ch) {

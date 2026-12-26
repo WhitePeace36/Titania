@@ -6,6 +6,8 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -904,7 +906,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
 static WINAPI UINT tt_MsiGetSummaryInformationW(DWORD hdb, const WCHAR *path, UINT updates, DWORD *ph)
 {
     ustr wp;
-    if (path && !tt_read_guest_wstr(path, wp)) return ERROR_INVALID_PARAMETER;
+    if (path && !probe_wstr(path, wp)) return ERROR_INVALID_PARAMETER;
     return get_suminfo(hdb, wp, updates, ph);
 }
 static WINAPI UINT tt_MsiGetSummaryInformationA(DWORD hdb, const char *path, UINT updates, DWORD *ph)
@@ -912,7 +914,7 @@ static WINAPI UINT tt_MsiGetSummaryInformationA(DWORD hdb, const char *path, UIN
     ustr wp;
     if (path) {
         std::string ap;
-        if (!tt_read_guest_astr(path, ap)) return ERROR_INVALID_PARAMETER;
+        if (!probe_astr(path, ap)) return ERROR_INVALID_PARAMETER;
         wp = ansi_to_u16(ap.c_str());
     }
     return get_suminfo(hdb, wp, updates, ph);
@@ -996,7 +998,59 @@ static WINAPI UINT tt_MsiSummaryInfoGetPropertyA(DWORD h, UINT pid, UINT *type, 
     if (r || !str) return r;
     return copy_out_a_rpc(s, buf, len, ca);
 }
-static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *ft, const ustr *s)
+static UINT stage_guest_suminfo_bytes(const void *src, size_t nbytes, tt::TryBuf &out)
+{
+    uint8_t chunk[65536];
+    size_t done = 0;
+    while (done < nbytes) {
+        size_t take = std::min(sizeof(chunk), nbytes - done);
+        if (!tt_peek_copy(chunk, (const uint8_t *)src + done, take)) return ERROR_INVALID_PARAMETER;
+        if (!out.append(chunk, take)) return 14 /* ERROR_OUTOFMEMORY */;
+        done += take;
+    }
+    return ERROR_SUCCESS;
+}
+static bool encode_suminfo_w_to_buf(const char16_t *w, size_t wlen, UINT cp, tt::TryBuf &out)
+{
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    w2m_t w2m = nullptr;
+    size_t pos = 0;
+    char tmp[65536];
+    while (pos < wlen) {
+        size_t take = std::min<size_t>(32768u, wlen - pos);
+        /* Avoid splitting a UTF-16 surrogate pair across chunk boundary */
+        if (pos + take < wlen && w[pos + take - 1] >= 0xD800u && w[pos + take - 1] <= 0xDBFFu) take--;
+        if (!take) take = 1;
+        bool ascii = true;
+        for (size_t i = 0; i < take; i++) {
+            if (w[pos + i] >= 0x80u) { ascii = false; break; }
+            tmp[i] = (char)w[pos + i];
+        }
+        if (ascii) {
+            if (!out.append(tmp, take)) return false;
+        } else {
+            if (!w2m) w2m = api<w2m_t>("kernel32", "WideCharToMultiByte");
+            int n = w2m ? w2m(cp, 0, (const WCHAR *)(w + pos), (int)take, nullptr, 0, nullptr, nullptr) : 0;
+            if (n > 0) {
+                if ((size_t)n <= sizeof(tmp)) {
+                    w2m(cp, 0, (const WCHAR *)(w + pos), (int)take, tmp, n, nullptr, nullptr);
+                    if (!out.append(tmp, (size_t)n)) return false;
+                } else {
+                    char *dyn = (char *)malloc((size_t)n);
+                    if (!dyn) return false;
+                    w2m(cp, 0, (const WCHAR *)(w + pos), (int)take, dyn, n, nullptr, nullptr);
+                    bool ok = out.append(dyn, (size_t)n);
+                    free(dyn);
+                    if (!ok) return false;
+                }
+            }
+        }
+        pos += take;
+    }
+    return true;
+}
+static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *ft,
+                        const tt::TryBuf *raw_str, bool is_wide)
 {
     if (remote_of(h, O_SUMINFO)) return E_FUNCTION_FAILED;
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
@@ -1011,7 +1065,7 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     else if (type != want) return E_DATATYPE_MISMATCH;
     FILETIME_ ft_val = { 0, 0 };
     if (want == 64 && (!ft || !tt_peek_copy(&ft_val, ft, sizeof ft_val))) return ERROR_INVALID_PARAMETER;
-    if (want == 30 && !s) return ERROR_INVALID_PARAMETER;
+    if (want == 30 && !raw_str) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock sl(g_suminfo_mu);
     if (!si->si->props.count(pid)) {
         size_t base = 0;
@@ -1028,30 +1082,64 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (want == 2 || want == 3) p.i = want == 2 ? (int16_t)iv : iv;
     else if (want == 64) p.ft = ft_val.lo | (uint64_t)ft_val.hi << 32;
     else {
-        auto cp = si->si->props.find(1);
-        p.s = cp_encode(*s, cp != si->si->props.end() ? (UINT)(uint16_t)cp->second.i : 0);
+        auto cp_it = si->si->props.find(1);
+        UINT cp = cp_it != si->si->props.end() ? (UINT)(uint16_t)cp_it->second.i : 0;
+        tt::TryBuf enc;
+        const char *src_p = nullptr;
+        size_t src_n = 0;
+        if (is_wide) {
+            if (!encode_suminfo_w_to_buf((const char16_t *)raw_str->data(), raw_str->size() / sizeof(WCHAR), cp, enc))
+                return 14 /* ERROR_OUTOFMEMORY */;
+            src_p = enc.data();
+            src_n = enc.size();
+        } else {
+            bool ascii = true;
+            for (size_t i = 0; i < raw_str->size(); i++) {
+                if ((unsigned char)raw_str->data()[i] >= 0x80u) { ascii = false; break; }
+            }
+            if (ascii || cp == 0) {
+                src_p = raw_str->data();
+                src_n = raw_str->size();
+            } else {
+                std::string a(raw_str->data(), raw_str->size());
+                ustr u = ansi_to_u16(a.c_str());
+                if (!encode_suminfo_w_to_buf(u.data(), u.size(), cp, enc))
+                    return 14 /* ERROR_OUTOFMEMORY */;
+                src_p = enc.data();
+                src_n = enc.size();
+            }
+        }
+        /* [MS-OLEPS] VT_LPSTR count includes NUL and is a 32-bit DWORD */
+        if (src_n >= (size_t)UINT32_MAX) return 14 /* ERROR_OUTOFMEMORY */;
+        if (src_n) p.s.assign(src_p, src_n);
     }
     si->si->props[pid] = std::move(p);
     return ERROR_SUCCESS;
 }
-static constexpr size_t MAX_SUMINFO_STR = 64u << 20;
 static WINAPI UINT tt_MsiSummaryInfoSetPropertyW(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const WCHAR *s)
 {
     if (!remote_of(h, O_SUMINFO) && !get<SumInfoObj>(h, O_SUMINFO)) return ERROR_INVALID_HANDLE;
-    ustr v;
-    if (s && type == 30 && !tt_read_guest_wstr(s, v, MAX_SUMINFO_STR)) return ERROR_INVALID_PARAMETER;
-    return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &v : nullptr);
+    tt::TryBuf raw;
+    if (s && type == 30) {
+        size_t len = 0, bytes = 0;
+        if (!tt_peek_len(s, &len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes))
+            return ERROR_INVALID_PARAMETER;
+        UINT sr = stage_guest_suminfo_bytes(s, bytes, raw);
+        if (sr != ERROR_SUCCESS) return sr;
+    }
+    return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &raw : nullptr, true);
 }
 static WINAPI UINT tt_MsiSummaryInfoSetPropertyA(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const char *s)
 {
     if (!remote_of(h, O_SUMINFO) && !get<SumInfoObj>(h, O_SUMINFO)) return ERROR_INVALID_HANDLE;
-    ustr v;
+    tt::TryBuf raw;
     if (s && type == 30) {
-        std::string a;
-        if (!tt_read_guest_astr(s, a, MAX_SUMINFO_STR)) return ERROR_INVALID_PARAMETER;
-        v = ansi_to_u16(a.c_str());
+        size_t len = 0;
+        if (!tt_peek_len(s, &len)) return ERROR_INVALID_PARAMETER;
+        UINT sr = stage_guest_suminfo_bytes(s, len, raw);
+        if (sr != ERROR_SUCCESS) return sr;
     }
-    return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &v : nullptr);
+    return suminfo_set(h, pid, type, iv, ft, (s && type == 30) ? &raw : nullptr, false);
 }
 static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
 {
