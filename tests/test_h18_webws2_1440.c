@@ -314,6 +314,100 @@ static void test_jsproxy(void)
         }
         free(script);
     }
+
+    /* Regression: while (true) s += s; must abort cleanly via watchdog/fallible alloc in <1s without OOM */
+    {
+        const char *grow_pac =
+            "function FindProxyForURL(u, h) {\n"
+            "  var s = \"aaaaaaaaaaaaaaaa\";\n"
+            "  while (true) s += s;\n"
+            "  return s;\n"
+            "}\n";
+        AUTOPROXY_BUF_T ab = { sizeof(ab), (char *)grow_pac, (DWORD)strlen(grow_pac) + 1 };
+        CHECK(pInit(0, NULL, NULL, NULL, &ab) != FALSE, "jsproxy Init(while s+=s)");
+        char *out_p = NULL;
+        DWORD out_l = 0;
+        ULONGLONG t0 = GetTickCount64();
+        SetLastError(0);
+        BOOL gok = pInfo("http://x/", 9, (char *)"x", 1, &out_p, &out_l);
+        ULONGLONG dt = GetTickCount64() - t0;
+        CHECK(!gok && GetLastError() == ERROR_CAN_NOT_COMPLETE && dt < 1000 && out_p == NULL,
+              "jsproxy while(true) s+=s ok=%d gle=%lu dt=%llu out=%p",
+              gok, GetLastError(), (unsigned long long)dt, (void *)out_p);
+        if (out_p) GlobalFree(out_p);
+        pDeinit(NULL, 0);
+    }
+
+    /* Regression: pure infinite loop while (true) {} must abort via watchdog in <1s */
+    {
+        const char *spin_pac =
+            "function FindProxyForURL(u, h) {\n"
+            "  while (true) {}\n"
+            "  return \"DIRECT\";\n"
+            "}\n";
+        AUTOPROXY_BUF_T ab = { sizeof(ab), (char *)spin_pac, (DWORD)strlen(spin_pac) + 1 };
+        CHECK(pInit(0, NULL, NULL, NULL, &ab) != FALSE, "jsproxy Init(while true)");
+        char *out_p = NULL;
+        DWORD out_l = 0;
+        ULONGLONG t0 = GetTickCount64();
+        SetLastError(0);
+        BOOL gok = pInfo("http://x/", 9, (char *)"x", 1, &out_p, &out_l);
+        ULONGLONG dt = GetTickCount64() - t0;
+        CHECK(!gok && GetLastError() == ERROR_CAN_NOT_COMPLETE && dt < 1000 && out_p == NULL,
+              "jsproxy while(true){} ok=%d gle=%lu dt=%llu",
+              gok, GetLastError(), (unsigned long long)dt);
+        if (out_p) GlobalFree(out_p);
+        pDeinit(NULL, 0);
+    }
+
+    /* Regression: catastrophic backtracking regex finishes cleanly in <1s (NFA) and huge NFA regex hits watchdog in <1s */
+    {
+        const char *redos_pac =
+            "function FindProxyForURL(u, h) {\n"
+            "  if (/a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+b/.test(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac\")) return \"PROXY bad:1\";\n"
+            "  return \"DIRECT\";\n"
+            "}\n";
+        AUTOPROXY_BUF_T ab = { sizeof(ab), (char *)redos_pac, (DWORD)strlen(redos_pac) + 1 };
+        CHECK(pInit(0, NULL, NULL, NULL, &ab) != FALSE, "jsproxy Init(ReDoS)");
+        char *out_p = NULL;
+        DWORD out_l = 0;
+        ULONGLONG t0 = GetTickCount64();
+        BOOL gok = pInfo("http://x/", 9, (char *)"x", 1, &out_p, &out_l);
+        ULONGLONG dt = GetTickCount64() - t0;
+        CHECK(gok != FALSE && out_p && strcmp(out_p, "DIRECT") == 0 && dt < 1000,
+              "jsproxy ReDoS NFA ok=%d dt=%llu out=%s",
+              gok, (unsigned long long)dt, out_p ? out_p : "(null)");
+        if (out_p) GlobalFree(out_p);
+        pDeinit(NULL, 0);
+
+        /* Huge M*N regex (4096 atoms x 262144-char text) must abort cleanly via watchdog in <1s */
+        const size_t pat_atoms = 4096u;
+        const size_t text_len = 262144u;
+        char *huge_pac = (char *)malloc(pat_atoms * 2u + 128u);
+        char *huge_url = (char *)malloc(text_len + 2u);
+        if (huge_pac && huge_url) {
+            size_t p = (size_t)sprintf(huge_pac, "function FindProxyForURL(u, h) { if (/^");
+            for (size_t k = 0; k < pat_atoms; k++) { huge_pac[p++] = 'a'; huge_pac[p++] = '+'; }
+            p += (size_t)sprintf(huge_pac + p, "b/.test(u)) return \"PROXY bad:2\"; return \"DIRECT\"; }");
+            memset(huge_url, 'a', text_len);
+            huge_url[text_len] = 'c';
+            huge_url[text_len + 1] = '\0';
+            AUTOPROXY_BUF_T ab2 = { sizeof(ab2), huge_pac, (DWORD)(p + 1) };
+            CHECK(pInit(0, NULL, NULL, NULL, &ab2) != FALSE, "jsproxy Init(huge NFA)");
+            out_p = NULL; out_l = 0;
+            t0 = GetTickCount64();
+            SetLastError(0);
+            gok = pInfo(huge_url, (DWORD)(text_len + 1), (char *)"x", 1, &out_p, &out_l);
+            dt = GetTickCount64() - t0;
+            CHECK(!gok && GetLastError() == ERROR_CAN_NOT_COMPLETE && dt < 1000 && out_p == NULL,
+                  "jsproxy huge NFA watchdog ok=%d gle=%lu dt=%llu",
+                  gok, GetLastError(), (unsigned long long)dt);
+            if (out_p) GlobalFree(out_p);
+            pDeinit(NULL, 0);
+        }
+        free(huge_pac);
+        free(huge_url);
+    }
     FreeLibrary(h);
 }
 

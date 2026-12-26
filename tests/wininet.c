@@ -1647,7 +1647,7 @@ static void jsproxy_tests(void)
               "H1 ReDoS PAC bounded '%s'", proxy ? proxy : "(null)");
         if (proxy) GlobalFree(proxy);
 
-        /* H2a: deep nested parens & skipped if-chain must not overflow stack */
+        /* H2a: depth 200 succeeds (no artificial MAX_EVAL_DEPTH=128 cap), while genuine stack-exhaustion depth aborts cleanly */
         char deep_pac[4096];
         int dp = snprintf(deep_pac, sizeof deep_pac, "function FindProxyForURL(u,h){ var x = ");
         for (int k = 0; k < 200; k++) deep_pac[dp++] = '(';
@@ -1656,20 +1656,66 @@ static void jsproxy_tests(void)
         snprintf(deep_pac + dp, sizeof deep_pac - (size_t)dp, "; return \"DIRECT\"; }");
         sb.lpszScriptBuffer = deep_pac;
         sb.dwScriptBufferSize = (DWORD)strlen(deep_pac) + 1;
-        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2a init deep parens PAC");
+        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2a init depth-200 parens PAC");
         proxy = NULL; plen = 0;
-        CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
-              "H2a deep parens aborted cleanly");
+        CHECK(pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
+              "H2a depth-200 parens succeeded '%s'", proxy ? proxy : "(null)");
+        if (proxy) GlobalFree(proxy);
+
+        {
+            const int stack_depth = 40000;
+            size_t cap = (size_t)stack_depth * 2u + 128u;
+            char *huge_parens = (char *)malloc(cap);
+            CHECK(huge_parens != NULL, "H2a alloc stack-exhaustion parens PAC");
+            if (huge_parens) {
+                size_t p = (size_t)sprintf(huge_parens, "function FindProxyForURL(u,h){ var x = ");
+                memset(huge_parens + p, '(', (size_t)stack_depth); p += (size_t)stack_depth;
+                huge_parens[p++] = '1';
+                memset(huge_parens + p, ')', (size_t)stack_depth); p += (size_t)stack_depth;
+                p += (size_t)sprintf(huge_parens + p, "; return \"DIRECT\"; }");
+                sb.lpszScriptBuffer = huge_parens;
+                sb.dwScriptBufferSize = (DWORD)(p + 1);
+                CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2a init stack-exhaustion parens PAC");
+                proxy = NULL; plen = 0;
+                SetLastError(0);
+                CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
+                      "H2a stack-exhaustion parens aborted cleanly");
+                if (proxy) GlobalFree(proxy);
+                free(huge_parens);
+            }
+        }
 
         dp = snprintf(deep_pac, sizeof deep_pac, "function FindProxyForURL(u,h){ ");
         for (int k = 0; k < 200; k++) dp += snprintf(deep_pac + dp, sizeof deep_pac - (size_t)dp, "if(0)");
         snprintf(deep_pac + dp, sizeof deep_pac - (size_t)dp, " return \"BAD\"; return \"DIRECT\"; }");
         sb.lpszScriptBuffer = deep_pac;
         sb.dwScriptBufferSize = (DWORD)strlen(deep_pac) + 1;
-        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2b init deep skip_stmt PAC");
+        CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2b init depth-200 skip_stmt PAC");
         proxy = NULL; plen = 0;
-        CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
-              "H2b deep skip_stmt aborted cleanly");
+        CHECK(pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && proxy && !strcmp(proxy, "DIRECT"),
+              "H2b depth-200 skip_stmt succeeded '%s'", proxy ? proxy : "(null)");
+        if (proxy) GlobalFree(proxy);
+
+        {
+            const int stack_depth = 40000;
+            size_t cap = (size_t)stack_depth * 5u + 128u;
+            char *huge_ifs = (char *)malloc(cap);
+            CHECK(huge_ifs != NULL, "H2b alloc stack-exhaustion skip_stmt PAC");
+            if (huge_ifs) {
+                size_t p = (size_t)sprintf(huge_ifs, "function FindProxyForURL(u,h){ ");
+                for (int k = 0; k < stack_depth; k++) { memcpy(huge_ifs + p, "if(0)", 5); p += 5; }
+                p += (size_t)sprintf(huge_ifs + p, " return \"BAD\"; return \"DIRECT\"; }");
+                sb.lpszScriptBuffer = huge_ifs;
+                sb.dwScriptBufferSize = (DWORD)(p + 1);
+                CHECK(pInit(0, NULL, NULL, NULL, &sb), "H2b init stack-exhaustion skip_stmt PAC");
+                proxy = NULL; plen = 0;
+                SetLastError(0);
+                CHECK(!pGetInfo("http://x/", 9, (LPSTR)"x", 1, &proxy, &plen) && GetLastError() == ERROR_CAN_NOT_COMPLETE,
+                      "H2b stack-exhaustion skip_stmt aborted cleanly");
+                if (proxy) GlobalFree(proxy);
+                free(huge_ifs);
+            }
+        }
 
         /* H2c: unbounded string doubling must abort cleanly without OOM */
         const char *grow_pac =
