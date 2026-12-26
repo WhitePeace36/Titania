@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "util/rwlock.h"
 #include "util/byte_lock.h"
+#include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -603,7 +604,10 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
     }
     if (activate) {
         thread_hkl_set(ser, h, for_proc);
-        if (h != prev) layout_changed(h);
+        if (h != prev) {
+            tt_imm_on_layout_activated(prev, h);
+            layout_changed(h);
+        }
     }
     return h;
 }
@@ -1825,11 +1829,14 @@ static HANDLE core_to_bitmap(const BYTE *bi, size_t avail, bool dib_section, siz
     if (bpp <= 8 || planes != 1) return NULL;
     size_t off = bits_off >= 12 ? bits_off : 12;
     if (off > avail) return NULL;
-    std::vector<BYTE> v(40 + (avail - off), 0);
+    BYTE hdr[40] = {};
     DWORD hsz = 40; LONG w = cw, h = ch;
-    memcpy(&v[0], &hsz, 4); memcpy(&v[4], &w, 4); memcpy(&v[8], &h, 4); memcpy(&v[12], &planes, 2); memcpy(&v[14], &bpp, 2);
-    if (avail > off) memcpy(&v[40], bi + off, avail - off);
-    return dib_to_bitmap(v.data(), v.size(), dib_section);
+    memcpy(hdr + 0, &hsz, 4); memcpy(hdr + 4, &w, 4); memcpy(hdr + 8, &h, 4);
+    memcpy(hdr + 12, &planes, 2); memcpy(hdr + 14, &bpp, 2);
+    tt::TryBuf v;
+    if (!v.append(hdr, sizeof hdr) || (avail > off && !v.append(bi + off, avail - off)))
+        return NULL;
+    return dib_to_bitmap((const BYTE *)v.data(), v.size(), dib_section);
 }
 /* bits_off: where the pixels start (a file's bfOffBits), 0: right after the header and colour table */
 static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section, size_t bits_off)
@@ -1922,7 +1929,8 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
     if (flags & 0x10 /* LR_LOADFROMFILE */) {
         extern char *tt_image_file_path(LPCWSTR name);   /* cursoricon.cpp */
         char *p = name ? tt_image_file_path(name) : NULL;
-        int fd = p ? open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+        int fd = -1;
+        if (p) { do { fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR); }
         free(p);
         if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
         struct stat st{};

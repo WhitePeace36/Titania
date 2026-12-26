@@ -233,6 +233,7 @@ DWORD current_tid();
 std::atomic<bool> has_deferred_imm{false};
 std::vector<imc *> deferred_del_imcs;
 std::vector<std::pair<DWORD, HINSTANCE>> deferred_unload_imes;
+std::vector<HINSTANCE> deferred_free_libs;
 
 void imc_unref_unwind(void *p)
 {
@@ -445,21 +446,24 @@ void report_cursor(HWND h)
             have_pos = true;
         }
     }
+    tt::GuestScratch<POINT> ps;
+    if (!ps) return;
+    *ps.get() = p;
     if (!have_pos) {
         HWND ch = nullptr; RECT cr = {}; bool vis = false;
         if (tt_caret_info(&ch, &cr, &vis) && ch == h) {
-            p.x = cr.left; p.y = cr.top;
+            ps->x = cr.left; ps->y = cr.top;
             if (cr.right > cr.left) width = cr.right - cr.left;
             if (cr.bottom > cr.top) height = cr.bottom - cr.top;
         } else {
-            api<BOOL (WINAPI *)(POINT *)>("user32", "GetCaretPos")(&p);
+            api<BOOL (WINAPI *)(POINT *)>("user32", "GetCaretPos")(ps.get());
         }
     }
-    api<BOOL (WINAPI *)(HWND, POINT *)>("user32", "ClientToScreen")(h, &p);
+    api<BOOL (WINAPI *)(HWND, POINT *)>("user32", "ClientToScreen")(h, ps.get());
     tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */));
     if (!top) return;
     RECT sr; tt_window_surface_rect(top, &sr);
-    tt_wl_text_input_cursor(top->wl, p.x - sr.left, p.y - sr.top, width > 0 ? width : 1, height > 0 ? height : 1);
+    tt_wl_text_input_cursor(top->wl, ps->x - sr.left, ps->y - sr.top, width > 0 ? width : 1, height > 0 ? height : 1);
 }
 
 /* builtin text-input controls (EDIT, RichEdit*, Msftedit) accept text without an explicit Imm* opt-in */
@@ -929,6 +933,7 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
         ref_undo.held(c);
     }
     if (sel_kl) unselect_ime_for_imc(sel_kl, c);
+    std::vector<DWORD> sync_ui_tids;
     {
         tt::ScopedLock l(imm_lock);
         ref_undo.end();
@@ -936,11 +941,22 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
         if (live_imcs.erase(c)) {
             imc *def = default_imc_for_locked(cur_tid);
             for (auto &a : assoc) if (a.second == c) { a.second = def; reassoc = true; }
+            for (auto &kv : ime_windows) {
+                if (kv.second.ui_himc == c) {
+                    kv.second.ui_himc = (kv.first == cur_tid) ? def : default_imc_for_locked(kv.first);
+                    sync_ui_tids.push_back(kv.first);
+                }
+            }
             if (c->used) reassoc = true;
             if (--c->refs == 0) del = c;
         } else if (c->refs == 0) {
             del = c;
         }
+    }
+    if (!sync_ui_tids.empty()) {
+        DWORD saved_err = tt_get_last_error();
+        for (DWORD stid : sync_ui_tids) sync_ui_himc(stid);
+        tt_set_last_error(saved_err);
     }
     if (del) delete_imc(del);
     /* its windows went back to the default context, or it was ever used: ERROR_SUCCESS (Win11 26100) */
@@ -1789,7 +1805,10 @@ struct ime_mod_guard {
     static void free_mod_unwind(void *p)
     {
         if (!p) return;
-        if (auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary")) fl((HINSTANCE)p);
+        tt_mutex_lock_plain(&imm_lock);
+        deferred_free_libs.push_back((HINSTANCE)p);
+        has_deferred_imm.store(true, std::memory_order_release);
+        tt_mutex_unlock_plain(&imm_lock);
     }
 
     static void unload_mod(HINSTANCE m)
@@ -1797,10 +1816,10 @@ struct ime_mod_guard {
         if (!m) return;
         auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
         auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
-        tt::UnwindUndo fl_undo(m, free_mod_unwind);
+        tt::UnwindUndo fl_undo(m, free_mod_unwind, /*at_end=*/true);
         if (gpa) {
             auto destroy = (BOOL (WINAPI *)(UINT))gpa(m, "ImeDestroy");
-            if (destroy) destroy(0);
+            if (destroy && tt_code_callable((const void *)destroy)) { tt::AppCall ac; destroy(0); }
         }
         fl_undo.end();
         if (fl) fl(m);
@@ -1831,17 +1850,21 @@ struct ime_mod_guard {
         auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
         auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
         if (!llw || !gpa) return false;
-        tt::UnwindUndo mod_undo(nullptr, free_mod_unwind);
+        tt::UnwindUndo mod_undo(nullptr, free_mod_unwind, /*at_end=*/true);
         HINSTANCE m = llw((LPCWSTR)path.c_str());
         if (!m) return false;
         mod_undo.held(m);
         IMEINFO_ ii = {};
         WCHAR uic[64] = {};
         auto inquire = (BOOL (WINAPI *)(IMEINFO_ *, WCHAR *, DWORD))gpa(m, "ImeInquire");
-        if (inquire && !inquire(&ii, uic, 0)) {
-            mod_undo.end();
-            if (fl) fl(m);
-            return false;
+        if (inquire && tt_code_callable((const void *)inquire)) {
+            BOOL ok;
+            { tt::AppCall ac; ok = inquire(&ii, uic, 0); }
+            if (!ok) {
+                mod_undo.end();
+                if (fl) fl(m);
+                return false;
+            }
         }
         std::u16string ui_cls;
         if (ii.fdwProperty & IME_PROP_UNICODE_) {
@@ -1894,7 +1917,8 @@ struct ime_mod_guard {
     {
         if (!mod) return nullptr;
         auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
-        return gpa ? gpa(mod, name) : nullptr;
+        void *fn = gpa ? gpa(mod, name) : nullptr;
+        return tt_code_callable(fn) ? fn : nullptr;
     }
 
     ~ime_mod_guard()
@@ -1918,20 +1942,27 @@ static void drain_deferred_imm()
 {
     if (__builtin_expect(!has_deferred_imm.load(std::memory_order_acquire), 1)) return;
     std::vector<imc *> imcs;
+    std::vector<HINSTANCE> free_libs;
     {
         tt::ScopedLock l(imm_lock);
         imcs.swap(deferred_del_imcs);
+        free_libs.swap(deferred_free_libs);
         if (deferred_unload_imes.empty())
             has_deferred_imm.store(false, std::memory_order_release);
     }
     for (imc *d : imcs) delete_imc(d);
+    if (!free_libs.empty()) {
+        if (auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary")) {
+            for (HINSTANCE m : free_libs) fl(m);
+        }
+    }
     for (;;) {
         DWORD kl = 0;
         HINSTANCE m = nullptr;
         {
             tt::ScopedLock l(imm_lock);
             if (deferred_unload_imes.empty()) {
-                if (deferred_del_imcs.empty())
+                if (deferred_del_imcs.empty() && deferred_free_libs.empty())
                     has_deferred_imm.store(false, std::memory_order_release);
                 break;
             }
@@ -1950,7 +1981,10 @@ static void unselect_ime_for_imc(DWORD sel_kl, void *himc)
     void *sel_hkl = (void *)(intptr_t)(int32_t)sel_kl;
     ime_mod_guard g;
     if (g.acquire(sel_hkl)) {
-        if (auto sfn = (BOOL (WINAPI *)(void *, BOOL))g.proc("ImeSelect")) sfn(himc, FALSE);
+        if (auto sfn = (BOOL (WINAPI *)(void *, BOOL))g.proc("ImeSelect")) {
+            tt::AppCall ac;
+            sfn(himc, FALSE);
+        }
     }
 }
 
@@ -1972,7 +2006,9 @@ BOOL notify_active_ime(void *himc, DWORD action, DWORD index, DWORD value)
     ime_mod_guard g;
     if (!g.acquire(hkl)) return -1;
     auto fn = (BOOL (WINAPI *)(void *, DWORD, DWORD, DWORD))g.proc("NotifyIME");
-    return fn ? fn(himc, action, index, value) : FALSE;
+    if (!fn) return FALSE;
+    tt::AppCall ac;
+    return fn(himc, action, index, value);
 }
 
 /* the input context the thread's IME user interface window works on; then sync_ui_himc(tid) without imm_lock */
@@ -2084,7 +2120,7 @@ static BOOL call_ime_set_comp(void *himc, DWORD index, const void *comp, DWORD c
     if (!fn) return FALSE;
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
     bool caller_u = !ansi;
-    if (caller_u == ime_u) return fn(himc, index, comp, clen, read, rlen);
+    if (caller_u == ime_u) { tt::AppCall ac; return fn(himc, index, comp, clen, read, rlen); }
     if (index == SCS_SETSTR) {
         if (caller_u && !ime_u) {
             std::string ca, ra;
@@ -2096,6 +2132,7 @@ static BOOL call_ime_set_comp(void *himc, DWORD index, const void *comp, DWORD c
                 if (!tt_mem_readable(read, rlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
                 ra = to_acp(std::u16string((const char16_t *)read, rlen / 2));
             }
+            tt::AppCall ac;
             return fn(himc, index, comp ? ca.data() : nullptr, (DWORD)ca.size(), read ? ra.data() : nullptr, (DWORD)ra.size());
         } else {
             std::u16string cw, rw;
@@ -2107,9 +2144,11 @@ static BOOL call_ime_set_comp(void *himc, DWORD index, const void *comp, DWORD c
                 if (!tt_mem_readable(read, rlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
                 rw = from_acp((const char *)read, (int)rlen);
             }
+            tt::AppCall ac;
             return fn(himc, index, comp ? cw.data() : nullptr, (DWORD)(cw.size() * 2), read ? rw.data() : nullptr, (DWORD)(rw.size() * 2));
         }
     }
+    tt::AppCall ac;
     return fn(himc, index, comp, clen, read, rlen);
 }
 
@@ -2297,7 +2336,9 @@ static WINAPI BOOL tt_ImmConfigureIMEW(void *hkl, HWND hwnd, DWORD dwMode, void 
     ime_mod_guard g;
     if (g.acquire(hkl)) {
         auto fn = (BOOL (WINAPI *)(void *, HWND, DWORD, void *))g.proc("ImeConfigure");
-        return fn ? fn(hkl, hwnd, dwMode, lpData) : FALSE;
+        if (!fn) return FALSE;
+        tt::AppCall ac;
+        return fn(hkl, hwnd, dwMode, lpData);
     }
     return FALSE;
 }
@@ -2346,7 +2387,9 @@ static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPA
     }
     BOOL ret = TRUE;
     for (size_t i = 0; i < snap->size(); i++) {
-        if (!lpfn((*snap)[i], lParam)) { ret = FALSE; break; }
+        BOOL cont;
+        { tt::AppCall ac; cont = lpfn((*snap)[i], lParam); }
+        if (!cont) { ret = FALSE; break; }
     }
     std::vector<imc *> to_del;
     {
@@ -2368,7 +2411,7 @@ static BOOL call_ime_reg_word(void *hkl, const void *reading, DWORD style, const
     auto fn = (BOOL (WINAPI *)(const void *, DWORD, const void *))g.proc(unregister ? "ImeUnregisterWord" : "ImeRegisterWord");
     if (!fn) return FALSE;
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
-    if (wide == ime_u) return fn(reading, style, word);
+    if (wide == ime_u) { tt::AppCall ac; return fn(reading, style, word); }
     if (wide && !ime_u) {
         std::string r_a, w_a;
         if (reading) {
@@ -2381,6 +2424,7 @@ static BOOL call_ime_reg_word(void *hkl, const void *reading, DWORD style, const
             if (!tt_safe_wcsnlen((const WCHAR *)word, 65536, &n)) return FALSE;
             w_a = to_acp(std::u16string((const char16_t *)word, n));
         }
+        tt::AppCall ac;
         return fn(reading ? r_a.c_str() : nullptr, style, word ? w_a.c_str() : nullptr);
     }
     std::u16string r_w, w_w;
@@ -2394,6 +2438,7 @@ static BOOL call_ime_reg_word(void *hkl, const void *reading, DWORD style, const
         if (!tt_safe_cstrnlen((const char *)word, 65536, &n)) return FALSE;
         w_w = from_acp((const char *)word, (int)n);
     }
+    tt::AppCall ac;
     return fn(reading ? r_w.c_str() : nullptr, style, word ? w_w.c_str() : nullptr);
 }
 
@@ -2473,6 +2518,7 @@ static int WINAPI enum_regword_a2w_cb(LPCSTR reading, DWORD style, LPCSTR word, 
     std::u16string r, w;
     if (reading) { size_t n = 0; if (tt_safe_cstrnlen(reading, 65536, &n)) r = from_acp(reading, (int)n); }
     if (word)    { size_t n = 0; if (tt_safe_cstrnlen(word, 65536, &n))    w = from_acp(word, (int)n); }
+    tt::AppCall ac;
     return ctx->cb(reading ? (LPCWSTR)r.c_str() : nullptr, style, word ? (LPCWSTR)w.c_str() : nullptr, ctx->user);
 }
 struct enum_regword_thunk_w2a { REGWORDENUMA_ cb; void *user; };
@@ -2482,6 +2528,7 @@ static int WINAPI enum_regword_w2a_cb(LPCWSTR reading, DWORD style, LPCWSTR word
     std::string r, w;
     if (reading) { size_t n = 0; if (tt_safe_wcsnlen(reading, 65536, &n)) r = to_acp(std::u16string((const char16_t *)reading, n)); }
     if (word)    { size_t n = 0; if (tt_safe_wcsnlen(word, 65536, &n))    w = to_acp(std::u16string((const char16_t *)word, n)); }
+    tt::AppCall ac;
     return ctx->cb(reading ? r.c_str() : nullptr, style, word ? w.c_str() : nullptr, ctx->user);
 }
 
@@ -2494,18 +2541,20 @@ static UINT call_ime_enum_reg_word(void *hkl, void *proc, const void *reading, D
     auto fn = (UINT (WINAPI *)(void *, const void *, DWORD, const void *, void *))g.proc("ImeEnumRegisterWord");
     if (!fn) return 0;
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
-    if (wide == ime_u) return fn(proc, reading, style, word, data);
+    if (wide == ime_u) { tt::AppCall ac; return fn(proc, reading, style, word, data); }
     if (wide && !ime_u) {
         std::string r_a, w_a;
         if (reading) { size_t n = 0; if (!tt_safe_wcsnlen((const WCHAR *)reading, 65536, &n)) return 0; r_a = to_acp(std::u16string((const char16_t *)reading, n)); }
         if (word)    { size_t n = 0; if (!tt_safe_wcsnlen((const WCHAR *)word, 65536, &n)) return 0;    w_a = to_acp(std::u16string((const char16_t *)word, n)); }
         enum_regword_thunk_a2w thunk{ (REGWORDENUMW_)proc, data };
+        tt::AppCall ac;
         return fn((void *)enum_regword_a2w_cb, reading ? r_a.c_str() : nullptr, style, word ? w_a.c_str() : nullptr, &thunk);
     }
     std::u16string r_w, w_w;
     if (reading) { size_t n = 0; if (!tt_safe_cstrnlen((const char *)reading, 65536, &n)) return 0; r_w = from_acp((const char *)reading, (int)n); }
     if (word)    { size_t n = 0; if (!tt_safe_cstrnlen((const char *)word, 65536, &n)) return 0;    w_w = from_acp((const char *)word, (int)n); }
     enum_regword_thunk_w2a thunk{ (REGWORDENUMA_)proc, data };
+    tt::AppCall ac;
     return fn((void *)enum_regword_w2a_cb, reading ? r_w.c_str() : nullptr, style, word ? w_w.c_str() : nullptr, &thunk);
 }
 
@@ -2535,7 +2584,7 @@ static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc
     }
     UINT ret = 0;
     for (const auto &rw : matches) {
-        ret = (UINT)lpfnEnumProc((LPCWSTR)rw.reading.c_str(), rw.style, (LPCWSTR)rw.word.c_str(), lpData);
+        { tt::AppCall ac; ret = (UINT)lpfnEnumProc((LPCWSTR)rw.reading.c_str(), rw.style, (LPCWSTR)rw.word.c_str(), lpData); }
         if (!ret) break;
     }
     return ret;
@@ -2568,7 +2617,7 @@ static WINAPI UINT tt_ImmEnumRegisterWordA(void *hkl, REGWORDENUMA_ lpfnEnumProc
     UINT ret = 0;
     for (const auto &rw : matches) {
         std::string ard = to_acp(rw.reading), awd = to_acp(rw.word);
-        ret = (UINT)lpfnEnumProc(ard.c_str(), rw.style, awd.c_str(), lpData);
+        { tt::AppCall ac; ret = (UINT)lpfnEnumProc(ard.c_str(), rw.style, awd.c_str(), lpData); }
         if (!ret) break;
     }
     return ret;
@@ -2583,10 +2632,11 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleW(void *hkl, UINT nItem, STYLEBUFW_
         auto fn = (UINT (WINAPI *)(UINT, void *))g.proc("ImeGetRegisterWordStyle");
         if (!fn) return 0;
         bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
-        if (!lpStyleBuf || nItem == 0 || ime_u) return fn(nItem, lpStyleBuf);
+        if (!lpStyleBuf || nItem == 0 || ime_u) { tt::AppCall ac; return fn(nItem, lpStyleBuf); }
         if (nItem > 65536) return 0;
         std::vector<STYLEBUFA_> tmp(nItem);
-        UINT r = fn(nItem, tmp.data());
+        UINT r;
+        { tt::AppCall ac; r = fn(nItem, tmp.data()); }
         if (r > 0 && r <= nItem && tt_mem_writable(lpStyleBuf, (size_t)r * sizeof(STYLEBUFW_))) {
             for (UINT i = 0; i < r; i++) {
                 lpStyleBuf[i].dwStyle = tmp[i].dwStyle;
@@ -2614,10 +2664,11 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleA(void *hkl, UINT nItem, STYLEBUFA_
         auto fn = (UINT (WINAPI *)(UINT, void *))g.proc("ImeGetRegisterWordStyle");
         if (!fn) return 0;
         bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
-        if (!lpStyleBuf || nItem == 0 || !ime_u) return fn(nItem, lpStyleBuf);
+        if (!lpStyleBuf || nItem == 0 || !ime_u) { tt::AppCall ac; return fn(nItem, lpStyleBuf); }
         if (nItem > 65536) return 0;
         std::vector<STYLEBUFW_> tmp(nItem);
-        UINT r = fn(nItem, tmp.data());
+        UINT r;
+        { tt::AppCall ac; r = fn(nItem, tmp.data()); }
         if (r > 0 && r <= nItem && tt_mem_writable(lpStyleBuf, (size_t)r * sizeof(STYLEBUFA_))) {
             for (UINT i = 0; i < r; i++) {
                 lpStyleBuf[i].dwStyle = tmp[i].dwStyle;
@@ -2648,7 +2699,7 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
     auto fn = (LRESULT (WINAPI *)(void *, UINT, void *))g.proc("ImeEscape");
     if (!fn) return 0;
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
-    if (wide == ime_u || !lpData) return fn(himc, uEscape, lpData);
+    if (wide == ime_u || !lpData) { tt::AppCall ac; return fn(himc, uEscape, lpData); }
     switch (uEscape) {
     case 0x1003 /* IME_ESC_GET_EUDC_DICTIONARY */:
     case 0x1006 /* IME_ESC_IME_NAME */:
@@ -2658,7 +2709,8 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
                                : 260u /* MAX_PATH */;
         if (wide) {
             char abuf[512] = {};
-            LRESULT r = fn(himc, uEscape, abuf);
+            LRESULT r;
+            { tt::AppCall ac; r = fn(himc, uEscape, abuf); }
             if (r) {
                 abuf[sizeof(abuf) - 1] = 0;
                 std::u16string w = from_acp(abuf, (int)strlen(abuf));
@@ -2673,7 +2725,8 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
             return r;
         } else {
             WCHAR wbuf[512] = {};
-            LRESULT r = fn(himc, uEscape, wbuf);
+            LRESULT r;
+            { tt::AppCall ac; r = fn(himc, uEscape, wbuf); }
             if (r) {
                 wbuf[511] = 0;
                 size_t wlen = 0;
@@ -2696,6 +2749,7 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
             char abuf[512] = {};
             size_t cp = std::min(a.size(), sizeof(abuf) - 1);
             memcpy(abuf, a.data(), cp);
+            tt::AppCall ac;
             return fn(himc, uEscape, abuf);
         } else {
             std::u16string w;
@@ -2704,10 +2758,11 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
             WCHAR wbuf[512] = {};
             size_t cp = std::min(w.size(), (size_t)511);
             memcpy(wbuf, w.data(), cp * sizeof(WCHAR));
+            tt::AppCall ac;
             return fn(himc, uEscape, wbuf);
         }
     default:
-        return fn(himc, uEscape, lpData);
+        { tt::AppCall ac; return fn(himc, uEscape, lpData); }
     }
 }
 
@@ -3235,7 +3290,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
                 auto select_fn = (BOOL (WINAPI *)(void *, BOOL))g.proc("ImeSelect");
                 tt_user_set_thread_hkl(old_hkl);
                 if (notify_fn) {
-                    for (imc *c : snap) notify_fn(c, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                    for (imc *c : snap) { tt::AppCall ac; notify_fn(c, NI_COMPOSITIONSTR, CPS_CANCEL, 0); }
                 }
                 if (has_ime_wnd) {
                     HWND ui = nullptr;
@@ -3265,7 +3320,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
                             tt::ScopedLock l(imm_lock);
                             if (c->selected_hkl == old_kl) { c->selected_hkl = 0; do_unselect = true; }
                         }
-                        if (do_unselect) select_fn(c, FALSE);
+                        if (do_unselect) { tt::AppCall ac; select_fn(c, FALSE); }
                     }
                 }
             }
@@ -3320,7 +3375,7 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
                                 if (nh) { tt::ScopedLock l(imm_lock); c->ic.hPrivate = nh; }
                             }
                         }
-                        select_fn(c, TRUE);
+                        { tt::AppCall ac; select_fn(c, TRUE); }
                     }
                 }
             }
@@ -3602,8 +3657,10 @@ static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
                 if (p->selected_hkl != cur_kl) { p->selected_hkl = cur_kl; do_select = true; }
             }
             if (do_select) {
-                if (auto sfn = (BOOL (WINAPI *)(void *, BOOL))g.proc("ImeSelect"))
+                if (auto sfn = (BOOL (WINAPI *)(void *, BOOL))g.proc("ImeSelect")) {
+                    tt::AppCall ac;
                     sfn(p, TRUE);
+                }
             }
         }
     }
@@ -3787,7 +3844,8 @@ static WINAPI BOOL tt_ImmProcessKey(HWND hWnd, void *hKL, UINT vKey, LPARAM lKey
         memset(ks->kstate, 0, sizeof(ks->kstate));
         tt::UnwindUndo ks_undo(ks.heap ? (void *)ks.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         if (auto gks = api<BOOL (WINAPI *)(BYTE *)>("user32", "GetKeyboardState")) gks(ks->kstate);
-        r = fn(c.get(), vKey, lKeyData, ks->kstate);
+        { tt::AppCall ac; r = fn(c.get(), vKey, lKeyData, ks->kstate); }
+        ks_undo.end();
     }
     if (r) {
         tt::ScopedLock l(imm_lock);
@@ -3835,11 +3893,15 @@ static WINAPI BOOL tt_ImmSetActiveContext(HWND hWnd, void *himc, BOOL fFlag)
                 if (c->selected_hkl != kl) { c->selected_hkl = kl; do_select = true; }
             }
             if (do_select) {
-                if (auto sfn = (BOOL (WINAPI *)(void *, BOOL))g.proc("ImeSelect"))
+                if (auto sfn = (BOOL (WINAPI *)(void *, BOOL))g.proc("ImeSelect")) {
+                    tt::AppCall ac;
                     sfn(c.get(), TRUE);
+                }
             }
-            if (auto afn = (BOOL (WINAPI *)(void *, BOOL))g.proc("ImeSetActiveContext"))
+            if (auto afn = (BOOL (WINAPI *)(void *, BOOL))g.proc("ImeSetActiveContext")) {
+                tt::AppCall ac;
                 afn(c.get(), fFlag ? TRUE : FALSE);
+            }
         }
     }
     if (hWnd) send_notify(hWnd, WM_IME_SETCONTEXT, fFlag ? 1 : 0, (LPARAM)ISC_SHOWUIALL);
@@ -3895,8 +3957,9 @@ static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LP
         }
     }
     sc->list.uMsgCount = 256;
-    UINT count = fn(vkey, vsc, sc->kstate, &sc->list, 0, c.get());
-    if (count == 0 || count == ~0u || count > 256u) return FALSE;
+    UINT count;
+    { tt::AppCall ac; count = fn(vkey, vsc, sc->kstate, &sc->list, 0, c.get()); }
+    if (count == 0 || count == ~0u || count > 256u) { sc_undo.end(); return FALSE; }
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
     auto post_w = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW");
     auto post_a = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageA");
@@ -3904,6 +3967,7 @@ static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LP
         if (ime_u || !post_a) post_w(hWnd, sc->list.TransMsg[i].message, sc->list.TransMsg[i].wParam, sc->list.TransMsg[i].lParam);
         else post_a(hWnd, sc->list.TransMsg[i].message, sc->list.TransMsg[i].wParam, sc->list.TransMsg[i].lParam);
     }
+    sc_undo.end();
     return TRUE;
 }
 

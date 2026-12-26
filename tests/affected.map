@@ -14739,3 +14739,12 @@ src/d2d1_geom.cpp                    ^test_h15b_d2d_1440\b
 src/d2d1_target.cpp                  ^test_h15b_d2d_1440\b
 src/d2d1_svg.cpp                     ^test_h15b_d2d_1440\b
 tests/test_h15b_d2d_1440.c           ^test_h15b_d2d_1440\b
+src/hid.cpp                          ^test_h15d_input_1440\b
+src/dinput.cpp                       ^test_h15d_input_1440\b
+src/imm.cpp                          ^test_h15d_input_1440\b
+src/wgi.cpp                          ^test_h15d_input_1440\b
+src/wgi_ff.cpp                       ^test_h15d_input_1440\b
+src/cursoricon.cpp                   ^test_h15d_input_1440\b
+src/ninput.cpp                       ^test_h15d_input_1440\b
+src/user32_input.cpp                 ^test_h15d_input_1440\b
+tests/test_h15d_input_1440.c         ^test_h15d_input_1440\b

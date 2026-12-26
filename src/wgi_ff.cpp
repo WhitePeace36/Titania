@@ -20,7 +20,9 @@
  */
 #include "winrt.h"
 #include "joystick.h"
+#include "util/com_slots.h"
 #include "util/locked_copy.h"
+#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <math.h>
 #include <unordered_map>
@@ -162,12 +164,19 @@ public:
         static UINT32 next;
         id_ = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
     }
+    static void release_handler_safe(void *p)
+    {
+        if (p && !tt_unwind_ending && tt_probe_com_slots(p, { 2 }, false)) {
+            tt::AppCall ac;
+            ((IAsyncOpHandler *)p)->Release();
+        }
+    }
     ~AsyncOp()
     {
         IAsyncOpHandler *h = handler_;
         handler_ = nullptr;
         pthread_mutex_destroy(&lock_);
-        if (h) { tt::AppCall ac; h->Release(); }
+        release_handler_safe(h);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid_in, void **out) override
     {
@@ -195,9 +204,8 @@ public:
             handler_set_ = true;
             return S_OK;
         }
-        tt::UnwindUndo undo_store((void *)nullptr, [](void *p) {
-            if (p) { tt::AppCall ac; ((IAsyncOpHandler *)p)->Release(); }
-        });
+        if (!tt_probe_com_slots(h, { 1, 2, 3 }, false)) return E_INVALIDARG;
+        tt::UnwindUndo undo_store((void *)nullptr, release_handler_safe);
         { tt::AppCall ac; h->AddRef(); }
         undo_store.held(h);
         HRESULT hr = S_OK;
@@ -209,7 +217,7 @@ public:
         }
         if (hr != S_OK) {
             undo_store.end();
-            { tt::AppCall ac; h->Release(); }
+            release_handler_safe(h);
             return hr;
         }
         tt::UnwindUndo undo_self((void *)nullptr, [](void *p) {
@@ -217,15 +225,13 @@ public:
         });
         AddRef();
         undo_self.held(this);
-        tt::UnwindUndo undo_call((void *)nullptr, [](void *p) {
-            if (p) { tt::AppCall ac; ((IAsyncOpHandler *)p)->Release(); }
-        });
+        tt::UnwindUndo undo_call((void *)nullptr, release_handler_safe);
         { tt::AppCall ac; h->AddRef(); }
         undo_call.held(h);
         { tt::AppCall ac; h->Invoke(static_cast<IAsyncOp *>(this), status()); }
         undo_call.back();
         undo_call.end();
-        { tt::AppCall ac; h->Release(); }
+        release_handler_safe(h);
         undo_self.back();
         undo_self.end();
         Release();
@@ -240,10 +246,8 @@ public:
             if (closed()) return E_ILLEGAL_METHOD_CALL;
             cur = handler_;
         }
-        if (cur) {
-            tt::UnwindUndo undo_h((void *)nullptr, [](void *p) {
-                if (p) { tt::AppCall ac; ((IAsyncOpHandler *)p)->Release(); }
-            });
+        if (cur && tt_probe_com_slots(cur, { 1, 2 }, false)) {
+            tt::UnwindUndo undo_h((void *)nullptr, release_handler_safe);
             { tt::AppCall ac; cur->AddRef(); }
             undo_h.held(cur);
             *h = cur;
@@ -489,7 +493,9 @@ public:
     }
     /* evdev's play count of one start: conditions play until stopped */
     int count() const { return type == T_CONDITION || !p.repeat ? 1 : (int)(p.repeat > 0x7FFFFFFF ? 0x7FFFFFFF : p.repeat); }
-    bool over() const { uint64_t t = total(); return t && tt_qpc_fast_100ns() - started >= t; }   /* the last start's time is up */
+    uint64_t paused_at = 0;   /* 100 ns QPC timestamp when paused, 0 when running/stopped (under lock) */
+    bool over_at(uint64_t now) const { uint64_t t = total(); return t && now >= started && now - started >= t; }
+    bool over() const { return over_at(tt_qpc_fast_100ns()); }   /* the last start's time is up */
     HRESULT upload_locked();   /* a loaded effect's new parameters into its slot */
     HRESULT set(const Params &n) { tt::ScopedLock l(lock); p = n; return upload_locked(); }
 
@@ -577,6 +583,7 @@ public:
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* the fields below; before the effects' locks */
     std::vector<Effect *> loaded;     /* referenced */
     alignas(8) double master = 1;                /* master and paused: written atomically, loaded effects read them */
+    alignas(8) uint64_t paused_at = 0;           /* 100 ns QPC timestamp when PauseAllEffects ran */
     bool paused = false, enabled = true;
 
     Motor(uint32_t id, const tt_joy_info &j, bool wheel) : joy(id), axes(wheel || !j.abs[ABS_Y].present ? 1 : 3)
@@ -598,15 +605,17 @@ public:
         pthread_mutex_destroy(&lock);
     }
     void set_master(double v) { __atomic_store(&master, &v, __ATOMIC_RELAXED); }
-    void set_paused(bool v) { __atomic_store_n(&paused, v, __ATOMIC_RELAXED); }
+    void set_paused(bool v) { __atomic_store_n(&paused, v, __ATOMIC_RELEASE); }
+    void set_paused_at(uint64_t v) { __atomic_store(&paused_at, &v, __ATOMIC_RELEASE); }
     double master_now() { double v; __atomic_load(&master, &v, __ATOMIC_RELAXED); return v; }
-    bool paused_now() { return __atomic_load_n(&paused, __ATOMIC_RELAXED); }
+    bool paused_now() { return __atomic_load_n(&paused, __ATOMIC_ACQUIRE); }
+    uint64_t paused_at_now() { uint64_t v; __atomic_load(&paused_at, &v, __ATOMIC_ACQUIRE); return v; }
     void unload(Effect *e)   /* lock held */
     {
         tt::ScopedLock l(e->lock);
         tt_joy_ff_play(joy, e->slot, 0);
         tt_joy_ff_erase(joy, e->slot);
-        e->motor = nullptr; e->slot = -1; e->playing = false;
+        e->motor = nullptr; e->slot = -1; e->playing = false; e->paused_at = 0;
     }
     bool supports(const Effect *e) const
     {
@@ -692,21 +701,44 @@ public:
     HRESULT pause(bool on)
     {
         tt::ScopedLock l(lock);
-        if (!has_gain()) {
-            /* evdev has no pause: the playing effects stop, and start again from their beginning on resume */
-            if (on == paused) return S_OK;
-            set_paused(on);
+        if (on == paused) {
+            if (has_gain() && device_gain_locked() < 0) return E_DEVICE_NOT_CONNECTED;
+            return S_OK;
+        }
+        uint64_t now = tt_qpc_fast_100ns();
+        if (on) {
+            set_paused_at(now);
+            set_paused(true);
+            if (has_gain() && device_gain_locked() < 0) {
+                set_paused(false);
+                set_paused_at(0);
+                return E_DEVICE_NOT_CONNECTED;
+            }
             for (Effect *e : loaded) {
                 tt::ScopedLock el(e->lock);
-                if (!e->playing || e->over()) continue;
-                tt_joy_ff_play(joy, e->slot, on ? 0 : e->count());
-                if (!on) e->started = tt_qpc_fast_100ns();
+                if (!e->playing) continue;
+                if (e->over_at(now)) { e->playing = false; e->paused_at = 0; continue; }
+                e->paused_at = now;
+                if (!has_gain()) tt_joy_ff_play(joy, e->slot, 0);
             }
             return S_OK;
         }
-        bool was = paused;
-        set_paused(on);
-        if (device_gain_locked() < 0) { set_paused(was); return E_DEVICE_NOT_CONNECTED; }
+        uint64_t m_pat = paused_at;
+        set_paused(false);
+        if (has_gain() && device_gain_locked() < 0) {
+            set_paused(true);
+            return E_DEVICE_NOT_CONNECTED;
+        }
+        set_paused_at(0);
+        for (Effect *e : loaded) {
+            tt::ScopedLock el(e->lock);
+            uint64_t pat = e->paused_at ? e->paused_at : m_pat;
+            e->paused_at = 0;
+            if (!e->playing) continue;
+            if (pat && now > pat) e->started += (now - pat);
+            if (e->over_at(now)) { e->playing = false; continue; }
+            if (!has_gain()) tt_joy_ff_play(joy, e->slot, e->count());
+        }
         return S_OK;
     }
     HRESULT WINAPI PauseAllEffects() override { return pause(true); }
@@ -714,7 +746,7 @@ public:
     HRESULT WINAPI StopAllEffects() override
     {
         tt::ScopedLock l(lock);
-        for (Effect *e : loaded) { tt::ScopedLock el(e->lock); tt_joy_ff_play(joy, e->slot, 0); e->playing = false; }
+        for (Effect *e : loaded) { tt::ScopedLock el(e->lock); tt_joy_ff_play(joy, e->slot, 0); e->playing = false; e->paused_at = 0; }
         return S_OK;
     }
     HRESULT enable(IAsyncOp **op, bool on)
@@ -744,7 +776,7 @@ public:
             tt::ScopedLock l(lock);
             for (Effect *e : loaded) unload(e);
             drop.swap(loaded);
-            set_master(1); set_paused(false); enabled = true;
+            set_master(1); set_paused(false); set_paused_at(0); enabled = true;
             ok = !has_gain() || device_gain_locked() >= 0;
         }
         for (Effect *e : drop) e->Release();
@@ -769,7 +801,7 @@ public:
 };
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
-static_assert(alignof(Motor) >= 8 && (offsetof(Motor, master) % 8) == 0, "Motor::master 8-byte aligned");
+static_assert(alignof(Motor) >= 8 && (offsetof(Motor, master) % 8) == 0 && (offsetof(Motor, paused_at) % 8) == 0, "Motor atomic fields 8-byte aligned");
 #pragma GCC diagnostic pop
 
 HRESULT Effect::upload_locked()
@@ -787,8 +819,12 @@ HRESULT WINAPI Effect::get_State(int *v)
     {
         tt::ScopedLock l(lock);
         if (!motor || !playing) st = FX_STOPPED;
-        else if (motor->paused_now()) st = FX_PAUSED;
-        else st = over() ? FX_STOPPED : FX_RUNNING;
+        else if (motor->paused_now()) {
+            uint64_t t = paused_at ? paused_at : motor->paused_at_now();
+            st = (t && over_at(t)) ? FX_STOPPED : FX_PAUSED;
+        } else {
+            st = over_at(tt_qpc_fast_100ns()) ? FX_STOPPED : FX_RUNNING;
+        }
     }
     *v = st;
     return S_OK;
@@ -797,11 +833,14 @@ HRESULT WINAPI Effect::Start()
 {
     tt::ScopedLock l(lock);
     if (!motor) return E_UNEXPECTED_;   /* not loaded on a motor */
+    bool p = motor->paused_now();
     /* paused without a device gain: it plays when the motor resumes */
-    int r = motor->paused_now() && !motor->has_gain() ? 0 : tt_joy_ff_play(motor->joy, slot, count());
+    int r = p && !motor->has_gain() ? 0 : tt_joy_ff_play(motor->joy, slot, count());
     if (r < 0) return r == -ENODEV ? E_DEVICE_NOT_CONNECTED : E_FAIL;
+    uint64_t now = tt_qpc_fast_100ns();
     playing = true;
-    started = tt_qpc_fast_100ns();
+    started = now;
+    paused_at = p ? now : 0;
     return S_OK;
 }
 HRESULT WINAPI Effect::Stop()
@@ -810,6 +849,7 @@ HRESULT WINAPI Effect::Stop()
     if (!motor) return E_UNEXPECTED_;
     int r = tt_joy_ff_play(motor->joy, slot, 0);
     playing = false;
+    paused_at = 0;
     return r < 0 && r != -ENODEV ? E_FAIL : S_OK;   /* a device that is gone plays nothing */
 }
 

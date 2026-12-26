@@ -327,8 +327,15 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
     {
-        if (!n || (cap && !out)) return E_POINTER;
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         *n = 0;
+        if (cap) {
+            size_t bytes = 0;
+            if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
+                return E_POINTER;
+            memset(out, 0, bytes);
+        }
+        /* Win11 26100 WGI IVectorView::GetMany returns E_BOUNDS when start >= size (commit 51fd6394e). */
         if (start >= items.size()) return E_BOUNDS;
         UINT32 k = 0;
         for (; k < cap && start + k < items.size(); k++) (out[k] = items[start + k])->AddRef();
@@ -366,7 +373,10 @@ HRESULT WINAPI Iterator::MoveNext(BYTE *v)
 }
 HRESULT WINAPI Iterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
 {
-    if (!n || (cap && !out)) return E_POINTER;
+    if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+    size_t bytes = 0;
+    if (cap && (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes)))
+        return E_POINTER;
     UINT32 k = 0;
     for (; k < cap && i_ < v_->items.size(); k++, i_++) (out[k] = v_->items[i_])->AddRef();
     *n = k;

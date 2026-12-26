@@ -21,6 +21,7 @@
 #include "com.h"
 #include "user.h"
 #include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include <float.h>
 #include <math.h>
 #include <pthread.h>
@@ -818,14 +819,29 @@ void process_single_packet_locked(InteractionContext *ctx, const POINTER_INFO_ &
     }
 }
 
-void dispatch_outputs(INTERACTION_CONTEXT_OUTPUT_CALLBACK_ cb, void *client_data,
-                      const std::vector<INTERACTION_CONTEXT_OUTPUT_> &outputs)
+void ctx_release_unwind(void *p)
 {
-    if (!cb || !tt_code_callable((const void *)cb)) return;
-    for (const auto &ev : outputs) {
-        tt::AppCall app;
-        cb(client_data, &ev);
+    if (p) ((InteractionContext *)p)->release();
+}
+
+void dispatch_outputs_and_release(InteractionContext *ctx, INTERACTION_CONTEXT_OUTPUT_CALLBACK_ cb,
+                                  void *client_data, std::vector<INTERACTION_CONTEXT_OUTPUT_> &outputs)
+{
+    tt::UnwindUndo ctx_undo(ctx, ctx_release_unwind, /*at_end=*/true);
+    if (!outputs.empty() && cb && tt_code_callable((const void *)cb)) {
+        auto *owned = new (std::nothrow) std::vector<INTERACTION_CONTEXT_OUTPUT_>(std::move(outputs));
+        if (owned) {
+            tt::UnwindUndo out_undo(owned, [](void *p) { delete (std::vector<INTERACTION_CONTEXT_OUTPUT_> *)p; }, /*at_end=*/true);
+            for (const auto &ev : *owned) {
+                tt::AppCall app;
+                cb(client_data, &ev);
+            }
+            out_undo.end();
+            delete owned;
+        }
     }
+    ctx_undo.end();
+    ctx->release();
 }
 
 } // namespace
@@ -1352,24 +1368,25 @@ static WINAPI HRESULT tt_ProcessBufferedPacketsInteractionContext(HANDLE interac
     INTERACTION_CONTEXT_OUTPUT_CALLBACK_ cb = nullptr;
     void *client_data = nullptr;
 
-    pthread_mutex_lock(&ctx->lock);
-    std::vector<POINTER_INFO_> batch;
-    batch.swap(ctx->buffered);
-    for (const auto &pkt : batch) {
-        if (!pkt.sourceDevice || pkt.pointerId == 0 || pkt.pointerType == 0 || pkt.pointerType > 5u) {
-            pthread_mutex_unlock(&ctx->lock);
-            ctx->release();
-            return INPUT_E_PACKET_;
+    {
+        pthread_mutex_lock(&ctx->lock);
+        std::vector<POINTER_INFO_> batch;
+        batch.swap(ctx->buffered);
+        for (const auto &pkt : batch) {
+            if (!pkt.sourceDevice || pkt.pointerId == 0 || pkt.pointerType == 0 || pkt.pointerType > 5u) {
+                pthread_mutex_unlock(&ctx->lock);
+                ctx->release();
+                return INPUT_E_PACKET_;
+            }
         }
+        for (const auto &pkt : batch)
+            process_single_packet_locked(ctx, pkt, outputs);
+        cb = ctx->callback;
+        client_data = ctx->client_data;
+        pthread_mutex_unlock(&ctx->lock);
     }
-    for (const auto &pkt : batch)
-        process_single_packet_locked(ctx, pkt, outputs);
-    cb = ctx->callback;
-    client_data = ctx->client_data;
-    pthread_mutex_unlock(&ctx->lock);
 
-    dispatch_outputs(cb, client_data, outputs);
-    ctx->release();
+    dispatch_outputs_and_release(ctx, cb, client_data, outputs);
     return S_OK_;
 }
 
@@ -1393,32 +1410,33 @@ static WINAPI HRESULT tt_ProcessPointerFramesInteractionContext(
         return E_POINTER_;
     }
 
-    std::vector<POINTER_INFO_> copy(total);
-    memcpy(copy.data(), pointerInfo, bytes);
-    for (size_t i = 0; i < total; ++i) {
-        if (!copy[i].sourceDevice || copy[i].pointerId == 0 || copy[i].pointerType == 0 || copy[i].pointerType > 5u) {
-            ctx->release();
-            return INPUT_E_PACKET_;
-        }
-    }
-
     std::vector<INTERACTION_CONTEXT_OUTPUT_> outputs;
     INTERACTION_CONTEXT_OUTPUT_CALLBACK_ cb = nullptr;
     void *client_data = nullptr;
 
-    pthread_mutex_lock(&ctx->lock);
-    /* Frames are ordered newest-first; process oldest frame first */
-    for (UINT32 f = entriesCount; f > 0; --f) {
-        size_t base = (size_t)(f - 1) * (size_t)pointerCount;
-        for (UINT32 p = 0; p < pointerCount; ++p)
-            process_single_packet_locked(ctx, copy[base + p], outputs);
-    }
-    cb = ctx->callback;
-    client_data = ctx->client_data;
-    pthread_mutex_unlock(&ctx->lock);
+    {
+        std::vector<POINTER_INFO_> copy(total);
+        memcpy(copy.data(), pointerInfo, bytes);
+        for (size_t i = 0; i < total; ++i) {
+            if (!copy[i].sourceDevice || copy[i].pointerId == 0 || copy[i].pointerType == 0 || copy[i].pointerType > 5u) {
+                ctx->release();
+                return INPUT_E_PACKET_;
+            }
+        }
 
-    dispatch_outputs(cb, client_data, outputs);
-    ctx->release();
+        pthread_mutex_lock(&ctx->lock);
+        /* Frames are ordered newest-first; process oldest frame first */
+        for (UINT32 f = entriesCount; f > 0; --f) {
+            size_t base = (size_t)(f - 1) * (size_t)pointerCount;
+            for (UINT32 p = 0; p < pointerCount; ++p)
+                process_single_packet_locked(ctx, copy[base + p], outputs);
+        }
+        cb = ctx->callback;
+        client_data = ctx->client_data;
+        pthread_mutex_unlock(&ctx->lock);
+    }
+
+    dispatch_outputs_and_release(ctx, cb, client_data, outputs);
     return S_OK_;
 }
 
@@ -1511,8 +1529,7 @@ static WINAPI HRESULT tt_ProcessInertiaInteractionContext(HANDLE interactionCont
     client_data = ctx->client_data;
     pthread_mutex_unlock(&ctx->lock);
 
-    dispatch_outputs(cb, client_data, outputs);
-    ctx->release();
+    dispatch_outputs_and_release(ctx, cb, client_data, outputs);
     return S_OK_;
 }
 
@@ -1532,8 +1549,7 @@ static WINAPI HRESULT tt_StopInteractionContext(HANDLE interactionContext)
     client_data = ctx->client_data;
     pthread_mutex_unlock(&ctx->lock);
 
-    dispatch_outputs(cb, client_data, outputs);
-    ctx->release();
+    dispatch_outputs_and_release(ctx, cb, client_data, outputs);
     return S_OK_;
 }
 

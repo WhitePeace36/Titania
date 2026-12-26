@@ -20,6 +20,7 @@
 #include "joystick.h"
 #include "com.h"
 #include "nt_io.h"
+#include "util/code_ptr.h"
 #include "util/completing.h"
 #include "util/fnv1a.h"
 #include "util/guest_probe.h"
@@ -27,6 +28,7 @@
 #include "util/io_closed.h"
 #include "util/mem_block.h"
 #include "util/steam_input_filter.h"
+#include "util/unwind_undo.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -1203,23 +1205,51 @@ typedef BOOLEAN (WINAPI *InsertScanCodes)(void *ctx, char *codes, ULONG len);
 /* hidpi.h gives the callback no calling convention: on i386 keep esp across the call so a cdecl
  * callback works as well as a stdcall one. noipa prevents GCC IPA-modref from treating the inline
  * asm as opaque to guest side effects and dead-storing state across callback execution. */
+static WINAPI [[gnu::noinline]] bool hid_code_callable(const void *fn)
+{
+    return tt_code_callable(fn);
+}
+
 #ifdef __x86_64__
+static WINAPI [[gnu::noinline]] BOOLEAN insert_codes_app(InsertScanCodes fn, void *ctx, uint8_t *codes, ULONG n)
+{
+    struct CodesBuf { uint8_t b[16]; };
+    tt::GuestScratch<CodesBuf> sc;
+    if (!sc) return FALSE;
+    tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    memcpy(sc->b, codes, n <= 16 ? n : 16);
+    BOOLEAN res;
+    { tt::AppCall app; res = fn(ctx, (char *)sc->b, n); }
+    sc_undo.end();
+    return res;
+}
 WINAPI TT_NOSP
 #endif
 [[gnu::noinline, gnu::noipa]] BOOLEAN insert_codes(InsertScanCodes fn, void *ctx, uint8_t *codes, ULONG n)
 {
 #if defined(__i386__)
-    struct { InsertScanCodes fn; void *ctx; uint8_t *codes; ULONG n; } a = { fn, ctx, codes, n };
-    ULONG r;
-    __asm__ volatile("movl %%esp, %%esi\n\t"
-                     "andl $-16, %%esp\n\tsubl $4, %%esp\n\t"
-                     "pushl 12(%1)\n\tpushl 8(%1)\n\tpushl 4(%1)\n\t"
-                     "call *(%1)\n\t"
-                     "movl %%esi, %%esp"
-                     : "=a"(r) : "D"(&a) : "esi", "ecx", "edx", "memory", "cc");
-    return (BOOLEAN)r;
+    struct CodesBuf { uint8_t b[16]; };
+    tt::GuestScratch<CodesBuf> sc;
+    if (!sc) return FALSE;
+    tt::UnwindUndo sc_undo(sc.heap ? (void *)sc.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    memcpy(sc->b, codes, n <= 16 ? n : 16);
+    BOOLEAN res;
+    {
+        tt::AppCall app;
+        struct { InsertScanCodes fn; void *ctx; uint8_t *codes; ULONG n; } a = { fn, ctx, sc->b, n };
+        ULONG r;
+        __asm__ volatile("movl %%esp, %%esi\n\t"
+                         "andl $-16, %%esp\n\tsubl $4, %%esp\n\t"
+                         "pushl 12(%1)\n\tpushl 8(%1)\n\tpushl 4(%1)\n\t"
+                         "call *(%1)\n\t"
+                         "movl %%esi, %%esp"
+                         : "=a"(r) : "D"(&a) : "esi", "ecx", "edx", "memory", "cc");
+        res = (BOOLEAN)r;
+    }
+    sc_undo.end();
+    return res;
 #else
-    return fn(ctx, (char *)codes, n);
+    return insert_codes_app(fn, ctx, codes, n);
 #endif
 }
 
@@ -1314,7 +1344,7 @@ static inline __attribute__((always_inline)) NTSTATUS translate_list(ULONG len, 
 static WINAPI TT_NOSP NTSTATUS tt_HidP_TranslateUsagesToI8042ScanCodes(USAGE *list, ULONG len, int action, ULONG *mods,
                                                                InsertScanCodes fn, void *ctx)
 {
-    if (len && (!list || !mods || !fn || (uint64_t)len * sizeof(USAGE) > SIZE_MAX ||
+    if (len && (!list || !mods || !hid_code_callable((const void *)fn) || (uint64_t)len * sizeof(USAGE) > SIZE_MAX ||
                 !hid_readable(list, (size_t)len * sizeof(USAGE)) || !hid_writable(mods, sizeof *mods)))
         return (NTSTATUS)0xC000000D;
     return translate_list(len, action, mods, fn, ctx, [list](ULONG i, USAGE *page, USAGE *u) { *page = 0x07; *u = list[i]; });
@@ -1322,7 +1352,7 @@ static WINAPI TT_NOSP NTSTATUS tt_HidP_TranslateUsagesToI8042ScanCodes(USAGE *li
 static WINAPI TT_NOSP NTSTATUS tt_HidP_TranslateUsageAndPagesToI8042ScanCodes(USAGE_AND_PAGE *list, ULONG len, int action,
                                                                       ULONG *mods, InsertScanCodes fn, void *ctx)
 {
-    if (len && (!list || !mods || !fn || (uint64_t)len * sizeof(USAGE_AND_PAGE) > SIZE_MAX ||
+    if (len && (!list || !mods || !hid_code_callable((const void *)fn) || (uint64_t)len * sizeof(USAGE_AND_PAGE) > SIZE_MAX ||
                 !hid_readable(list, (size_t)len * sizeof(USAGE_AND_PAGE)) || !hid_writable(mods, sizeof *mods)))
         return (NTSTATUS)0xC000000D;
     return translate_list(len, action, mods, fn, ctx, [list](ULONG i, USAGE *page, USAGE *u) { *page = list[i].UsagePage; *u = list[i].Usage; });
@@ -1345,7 +1375,8 @@ const char *tt_hid_dev_dir(void) { pthread_once(&root_once, root_init); return r
 
 static bool read_text(const std::string &path, char *out, size_t n)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     ssize_t r;
     do { r = read(fd, out, n - 1); } while (r < 0 && errno == EINTR);
@@ -1438,7 +1469,8 @@ static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
 
     /* the report descriptor */
     std::vector<uint8_t> desc;
-    int fd = open((dev + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
+    int fd;
+    do { fd = open((dev + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         constexpr size_t MAX_REPORT_DESC = 65536;
         uint8_t buf[4096]; ssize_t r;
@@ -1897,7 +1929,8 @@ static void hid_stop_writer(tt_hidh *h)
 
 static int open_node(const char *node, int mode)
 {
-    int fd = open(node, mode | O_CLOEXEC);
+    int fd;
+    do { fd = open(node, mode | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd >= 0 || errno != ENXIO) return fd;
     struct stat st;   /* test roots: a SOCK_SEQPACKET socket stands in for the hidraw node */
     if (stat(node, &st) || !S_ISSOCK(st.st_mode)) { errno = ENXIO; return -1; }
@@ -2466,13 +2499,13 @@ static BOOL put_string(const char *s, void *out, DWORD out_len, DWORD *ret)
     return TRUE;
 }
 
-static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret)
+static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, bool probe_in = true)
 {
     *ret = 0;
     /* the I/O manager probes the buffers before hidclass sees the request: a bad one is ERROR_NOACCESS (bug: a fault
      * inside Titania); a missing one gets each request's own error below */
     NTSTATUS pst = 0;
-    if ((in && in_len && !tt_probe_read_range(in, in_len, &pst)) || (out && out_len && !tt_probe_write_range(out, out_len, &pst))) {
+    if ((probe_in && in && in_len && !tt_probe_read_range(in, in_len, &pst)) || (out && out_len && !tt_probe_write_range(out, out_len, &pst))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
     }
     tt_hid_coll *c = nullptr;
@@ -2528,7 +2561,7 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         HID_DRIVER_CONFIG cfg;
         if (!in || in_len < sizeof cfg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         memcpy(&cfg, in, sizeof cfg);
-        return hid_ioctl(h, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &cfg.RingBufferSize, 4, NULL, 0, ret);
+        return hid_ioctl(h, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &cfg.RingBufferSize, 4, NULL, 0, ret, false);
     }
     case IOCTL_HID_FLUSH_QUEUE:
         pthread_mutex_lock(&h->m); h->count = 0; h->head = 0; pthread_mutex_unlock(&h->m);
@@ -2619,12 +2652,12 @@ static tt::Ref hid_handle(HANDLE h)
     if (!o->u.file.hid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return tt::Ref(); }   /* a HID IOCTL on a plain file, as Windows */
     return o;
 }
-static BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len)
+static BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, bool probe_in = true)
 {
     tt::Ref o = hid_handle(file);
     if (!o) return FALSE;
     DWORD r;
-    return hid_ioctl(o->u.file.hid, code, in, in_len, out, out_len, &r);
+    return hid_ioctl(o->u.file.hid, code, in, in_len, out, out_len, &r, probe_in);
 }
 
 static WINAPI void tt_HidD_GetHidGuid(GUID *g)
@@ -2652,7 +2685,7 @@ static WINAPI BOOLEAN tt_HidD_GetPreparsedData(HANDLE file, void **pd)
     if (!pd || !tt_mem_writable(pd, sizeof *pd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_hid_coll *c = nullptr;
     if (!hid_dev_of(o->u.file.hid, &c) || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    void *p = malloc(c->pp_len);
+    void *p = tt_heap_alloc(c->pp_len, false);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(p, c->pp, c->pp_len);
     { tt::ScopedLock l(g_hid_pp_lock); g_hid_pp_bufs.insert(p); }
@@ -2667,7 +2700,7 @@ static WINAPI BOOLEAN tt_HidD_FreePreparsedData(void *pd)
         if (!g_hid_pp_bufs.erase(pd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     memset(pd, 0, 8);
-    free(pd);
+    tt_heap_free(pd);
     return TRUE;
 }
 static WINAPI BOOLEAN tt_HidD_GetFeature(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_FEATURE, NULL, 0, b, n); }
@@ -2677,10 +2710,10 @@ static WINAPI BOOLEAN tt_HidD_SetOutputReport(HANDLE f, void *b, ULONG n) { retu
 static WINAPI BOOLEAN tt_HidD_GetManufacturerString(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_MANUFACTURER_STRING, NULL, 0, b, n); }
 static WINAPI BOOLEAN tt_HidD_GetProductString(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_PRODUCT_STRING, NULL, 0, b, n); }
 static WINAPI BOOLEAN tt_HidD_GetSerialNumberString(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_SERIALNUMBER_STRING, NULL, 0, b, n); }
-static WINAPI BOOLEAN tt_HidD_GetIndexedString(HANDLE f, ULONG i, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_INDEXED_STRING, &i, 4, b, n); }
+static WINAPI BOOLEAN tt_HidD_GetIndexedString(HANDLE f, ULONG i, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_INDEXED_STRING, &i, 4, b, n, false); }
 static WINAPI BOOLEAN tt_HidD_GetPhysicalDescriptor(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_GET_PHYSICAL_DESCRIPTOR, NULL, 0, b, n); }
 static WINAPI BOOLEAN tt_HidD_GetNumInputBuffers(HANDLE f, ULONG *n) { return hidd_ioctl(f, IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS, NULL, 0, n, 4); }
-static WINAPI BOOLEAN tt_HidD_SetNumInputBuffers(HANDLE f, ULONG n) { return hidd_ioctl(f, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &n, 4, NULL, 0); }
+static WINAPI BOOLEAN tt_HidD_SetNumInputBuffers(HANDLE f, ULONG n) { return hidd_ioctl(f, IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS, &n, 4, NULL, 0, false); }
 static WINAPI BOOLEAN tt_HidD_FlushQueue(HANDLE f) { return hidd_ioctl(f, IOCTL_HID_FLUSH_QUEUE, NULL, 0, NULL, 0); }
 static WINAPI BOOLEAN tt_HidD_GetMsGenreDescriptor(HANDLE f, void *b, ULONG n) { return hidd_ioctl(f, IOCTL_HID_GET_MS_GENRE_DESCRIPTOR, NULL, 0, b, n); }
 /* HIDD_CONFIGURATION is { cookie, HID_DRIVER_CONFIG }: hidclass sees the part after the cookie */
