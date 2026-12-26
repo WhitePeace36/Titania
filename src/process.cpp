@@ -4237,6 +4237,8 @@ int main(int argc, char **argv)
         tt_no_z_register_exe_dir(exe_path);
         tt_no_z_ensure_safe_cwd();
     }
+    /* before the first thread and the EOS game's first prctl: its dlsym/dl_iterate_phdr scans stay out of the traced window */
+    tt_suspend_init();
     { extern void tt_anticheat_name_prepare(void); tt_anticheat_name_prepare(); }   /* before the main thread reads it */
     const size_t main_ss = TT_64 ? 8u << 20 : 4u << 20;   /* (the loader's; the program has a stack of its own: tt_main_stack_start) */
     void *main_stk = NULL;
@@ -4295,7 +4297,6 @@ int main(int argc, char **argv)
      * debuggers, anti-cheat-free tools), as same-user processes can on Windows; under Yama
      * ptrace_scope 1 that otherwise works only from an ancestor */
     prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
-    tt_suspend_init();
     peb_init();
     tt_spawn_child_init();
     { extern void tt_proclist_handles_ready(void); tt_proclist_handles_ready(); }

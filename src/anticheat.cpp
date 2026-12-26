@@ -482,26 +482,16 @@ static void *game_main_teb;   /* main thread's TEB, published before game_image 
 static bool eos_on;   /* set once by the original thread before the main thread starts (review 207 L2) */
 static bool eos_game(void) { return eos_on; }
 bool tt_anticheat_eos_game(void) { return eos_on; }   /* syscall.cpp: where to probe */
-/* The original thread, before PR_SET_PTRACER: Wine's preloader names the process after itself first (the name does
- * not matter, the call does: it keeps the current one, read from /proc rather than with a prctl), so the call
- * after the image is mapped is the third prctl of the traced thread, the one the module acts on (it counts them; one
+/* The original thread, before PR_SET_PTRACER: Wine's preloader names the process after the loader it runs first
+ * ("wine64", 32-bit "wine": the basename of its argv[1]), so the call after the image is mapped is the third prctl
+ * of the traced thread, the one the module acts on (it counts them; one
  * fewer and it never sets up, one more and it reads /proc/<pid>/maps before the image is there: the game loops on
  * /tmp/eac_wine_pid_*). No other prctl on this thread before that one (syscall.cpp probes on a thread of its own;
  * process_thread.cpp's timer slack and kernel32_vm.cpp's region pool do without). */
 void tt_anticheat_name_prepare(void)
 {
     eos_on = tt_eac_enabled() && getenv("EAC_LAUNCHERDIR");
-    if (!eos_on) return;
-    char name[16] = "";
-    int fd;
-    do { fd = open("/proc/thread-self/comm", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-    if (fd >= 0) {
-        ssize_t n;
-        do { n = read(fd, name, sizeof name - 1); } while (n < 0 && errno == EINTR);
-        close(fd);
-        if (n > 0 && name[n - 1] == '\n') name[n - 1] = 0;
-    }
-    prctl(PR_SET_NAME, name[0] ? name : program_invocation_short_name, 0, 0, 0);
+    if (eos_on) prctl(PR_SET_NAME, TT_64 ? "wine64" : "wine", 0, 0, 0);
 }
 void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loaded (or not) */
 {

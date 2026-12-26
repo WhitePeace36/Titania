@@ -326,6 +326,11 @@ ck "EOS game: the process is named after its program" 'printf "%s" "$out" | grep
 #     module read the game's maps before the image was there (bug: BattleBit looped on /tmp/eac_wine_pid_*)
 out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere python3 -I ../../tests/prctl_trace.py "$R" anticheat.exe comm 2>"$T/err" | tr -d '\r')
 ck "EOS game: the traced thread's prctl calls are Wine's (name, ptracer, the program's name)" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
+#     The first name is the loader's, as Wine's preloader sets it (bug: the runtime's own, "wine64-preloade"), and
+#     SuspendThread's libc scan (dlsym, dl_iterate_phdr) is done before it (bug: after it, in the traced window)
+LDR=wine64; [ "$WARCH" = x86_64 ] || LDR=wine
+out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TITANIA_DEBUG=1 TITANIA_LOG="$T/prctl.log" python3 -I ../../tests/prctl_trace.py "$R" anticheat.exe comm 2>"$T/err" | tr -d '\r')
+ck "EOS game: the first name is $LDR, the third the program's, SuspendThread's setup before them" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^NAMES $LDR anticheat.exe$" && printf "%s" "$out" | grep -q "^LOG@NAME1 1$"'
 out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
 ck "EOS game, no variable set: named after its program" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
 out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
