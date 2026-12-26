@@ -3081,23 +3081,26 @@ public:
             }
             matched.push_back(d);
         }
+        tt::GuestScratch<DIDEVICEINSTANCE_T<C>> inst;
+        if (!inst) return DIERR_OUTOFMEMORY;
+        tt::UnwindUndo inst_undo(inst.heap ? (void *)inst.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         for (size_t i = 0; i < matched.size(); i++) {
             const dev_desc &d = matched[i];
-            DIDEVICEINSTANCE_T<C> inst;
-            DeviceT<C>::fill_instance(&inst, (DWORD)sizeof inst, d, 0x800);
+            DeviceT<C>::fill_instance(inst.get(), (DWORD)sizeof(*inst.get()), d, 0x800);
             Device *v = make_device(d, 0x800);
-            if (!v) return DIERR_OUTOFMEMORY;
+            if (!v) { inst_undo.end(); return DIERR_OUTOFMEMORY; }
             DeviceT<C> *t = new (std::nothrow) DeviceT<C>(v);
-            if (!t) { v->release(); return DIERR_OUTOFMEMORY; }
+            if (!t) { v->release(); inst_undo.end(); return DIERR_OUTOFMEMORY; }
             if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
             DWORD rem = (DWORD)(matched.size() - 1 - i);
             tt::UnwindUndo undo(t, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
             BOOL cont;
-            { tt::AppCall app; cont = cb(&inst, t, DIEDBS_MAPPEDPRI1, rem, ctx); }
+            { tt::AppCall app; cont = cb(inst.get(), t, DIEDBS_MAPPEDPRI1, rem, ctx); }
             undo.end();
             t->Release();
             if (cont == DIENUM_STOP) break;
         }
+        inst_undo.end();
         return DI_OK;
     }
     HRESULT WINAPI ConfigureDevices(void *, void *, DWORD, void *) override { return DIERR_UNSUPPORTED; }

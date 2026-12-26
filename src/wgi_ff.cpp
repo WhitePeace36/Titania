@@ -705,15 +705,12 @@ public:
             if (has_gain() && device_gain_locked() < 0) return E_DEVICE_NOT_CONNECTED;
             return S_OK;
         }
+        if (has_gain() && tt_joy_ff_set(joy, FF_GAIN, (on || !enabled) ? 0 : 0xFFFF) < 0)
+            return E_DEVICE_NOT_CONNECTED;
         uint64_t now = tt_qpc_fast_100ns();
         if (on) {
             set_paused_at(now);
             set_paused(true);
-            if (has_gain() && device_gain_locked() < 0) {
-                set_paused(false);
-                set_paused_at(0);
-                return E_DEVICE_NOT_CONNECTED;
-            }
             for (Effect *e : loaded) {
                 tt::ScopedLock el(e->lock);
                 if (!e->playing) continue;
@@ -723,19 +720,14 @@ public:
             }
             return S_OK;
         }
-        uint64_t m_pat = paused_at;
         set_paused(false);
-        if (has_gain() && device_gain_locked() < 0) {
-            set_paused(true);
-            return E_DEVICE_NOT_CONNECTED;
-        }
         set_paused_at(0);
         for (Effect *e : loaded) {
             tt::ScopedLock el(e->lock);
-            uint64_t pat = e->paused_at ? e->paused_at : m_pat;
+            uint64_t pat = e->paused_at;
             e->paused_at = 0;
-            if (!e->playing) continue;
-            if (pat && now > pat) e->started += (now - pat);
+            if (!e->playing || !pat) continue;
+            if (now > pat) e->started += (now - pat);
             if (e->over_at(now)) { e->playing = false; continue; }
             if (!has_gain()) tt_joy_ff_play(joy, e->slot, e->count());
         }
@@ -819,11 +811,14 @@ HRESULT WINAPI Effect::get_State(int *v)
     {
         tt::ScopedLock l(lock);
         if (!motor || !playing) st = FX_STOPPED;
-        else if (motor->paused_now()) {
-            uint64_t t = paused_at ? paused_at : motor->paused_at_now();
-            st = (t && over_at(t)) ? FX_STOPPED : FX_PAUSED;
-        } else {
-            st = over_at(tt_qpc_fast_100ns()) ? FX_STOPPED : FX_RUNNING;
+        else {
+            uint64_t t = paused_at;
+            if (t || motor->paused_now()) {
+                if (!t) t = motor->paused_at_now();
+                st = (t && over_at(t)) ? FX_STOPPED : FX_PAUSED;
+            } else {
+                st = over_at(tt_qpc_fast_100ns()) ? FX_STOPPED : FX_RUNNING;
+            }
         }
     }
     *v = st;

@@ -1942,19 +1942,27 @@ static void drain_deferred_imm()
 {
     if (__builtin_expect(!has_deferred_imm.load(std::memory_order_acquire), 1)) return;
     std::vector<imc *> imcs;
-    std::vector<HINSTANCE> free_libs;
     {
         tt::ScopedLock l(imm_lock);
         imcs.swap(deferred_del_imcs);
-        free_libs.swap(deferred_free_libs);
-        if (deferred_unload_imes.empty())
+        if (deferred_unload_imes.empty() && deferred_free_libs.empty())
             has_deferred_imm.store(false, std::memory_order_release);
     }
     for (imc *d : imcs) delete_imc(d);
-    if (!free_libs.empty()) {
-        if (auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary")) {
-            for (HINSTANCE m : free_libs) fl(m);
+    auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
+    for (;;) {
+        HINSTANCE m = nullptr;
+        {
+            tt::ScopedLock l(imm_lock);
+            if (deferred_free_libs.empty()) {
+                if (deferred_del_imcs.empty() && deferred_unload_imes.empty())
+                    has_deferred_imm.store(false, std::memory_order_release);
+                break;
+            }
+            m = deferred_free_libs.back();
+            deferred_free_libs.pop_back();
         }
+        if (fl && m) fl(m);
     }
     for (;;) {
         DWORD kl = 0;

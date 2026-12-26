@@ -307,6 +307,28 @@ static BOOL CALLBACK enum_dev_cb(LPCDIDEVICEINSTANCEW inst, LPVOID ref)
     return DIENUM_CONTINUE;
 }
 
+static BOOL CALLBACK enum_sem_cb(LPCDIDEVICEINSTANCEW inst, LPDIRECTINPUTDEVICE8W dev, DWORD flags, DWORD rem, LPVOID ref)
+{
+    (void)dev; (void)flags; (void)rem;
+    DiEnumCtx *c = (DiEnumCtx *)ref;
+    if ((inst->dwDevType & 0xFF) >= DI8DEVTYPE_JOYSTICK) {
+#ifdef __i386__
+        if ((uintptr_t)inst > 0x7FFEFFFFu) return DIENUM_STOP;
+#endif
+        IDirectInputDevice8W *shell = NULL;
+        HRESULT hr = CoCreateInstance(&CLSID_DirectInputDevice8, NULL, CLSCTX_INPROC_SERVER,
+                                      &IID_IDirectInputDevice8W, (void **)&shell);
+        if (SUCCEEDED(hr) && shell) {
+            hr = IDirectInputDevice8_Initialize(shell, GetModuleHandleW(NULL), DIRECTINPUT_VERSION,
+                                                &inst->guidInstance);
+            if (SUCCEEDED(hr)) c->init_ok = 1;
+            IDirectInputDevice8_Release(shell);
+        }
+        return DIENUM_STOP;
+    }
+    return DIENUM_CONTINUE;
+}
+
 typedef struct {
     IDirectInputDevice8W *dev;
     int effect_seen;
@@ -354,6 +376,18 @@ static void test_dinput(void)
     hr = IDirectInput8_EnumDevices(di, DI8DEVCLASS_GAMECTRL, enum_dev_cb, &ec, DIEDFL_ATTACHEDONLY);
     CHECK(SUCCEEDED(hr) && ec.got_joy, "H15D-2: EnumDevices found joystick");
     CHECK(ec.init_ok, "H15D-2: DevShell::Initialize(&inst->guidInstance) succeeded on non-LAA i386");
+
+    /* Review #1: EnumDevicesBySemantics -> DevShell::Initialize(&inst->guidInstance) on non-LAA i386 */
+    DiEnumCtx sem_ec = { di, {0}, 0, 0 };
+    DIACTIONFORMATW af;
+    memset(&af, 0, sizeof af);
+    af.dwSize = sizeof af;
+    af.dwActionSize = sizeof(DIACTIONW);
+    af.dwGenre = 0x01000000u; /* DIVIRTUAL_FIGHTING_HAND2HAND */
+    af.guidActionMap.Data1 = 0x12345678u;
+    hr = IDirectInput8_EnumDevicesBySemantics(di, NULL, &af, enum_sem_cb, &sem_ec, DIEDBSFL_ATTACHEDONLY);
+    CHECK(SUCCEEDED(hr) && sem_ec.init_ok, "H15D-2/Rev1: EnumDevicesBySemantics GuestScratch hr=0x%08lx ok=%d",
+          (unsigned long)hr, sem_ec.init_ok);
 
     if (ec.got_joy) {
         IDirectInputDevice8W *dev = NULL;
@@ -478,6 +512,27 @@ static HRESULT WINAPI mh_invoke(void *self, IInspectable *op, int status)
 }
 static void *g_mh_vtbl[4] = { (void *)mh_qi, (void *)mh_addref, (void *)mh_release, (void *)mh_invoke };
 
+typedef struct {
+    IForceFeedbackEffect *fx_poll;
+    IForceFeedbackEffect *fx_start;
+    volatile LONG stop_flag;
+    volatile LONG saw_stopped;
+    volatile LONG start_now;
+} PauseRaceCtx;
+
+static DWORD WINAPI pause_race_thread(LPVOID p)
+{
+    PauseRaceCtx *c = (PauseRaceCtx *)p;
+    while (!InterlockedCompareExchange(&c->stop_flag, 0, 0)) {
+        ForceFeedbackEffectState st = ForceFeedbackEffectState_Running;
+        if (SUCCEEDED(IForceFeedbackEffect_get_State(c->fx_poll, &st)) && st == ForceFeedbackEffectState_Stopped)
+            InterlockedIncrement(&c->saw_stopped);
+        if (InterlockedExchange(&c->start_now, 0))
+            IForceFeedbackEffect_Start(c->fx_start);
+    }
+    return 0;
+}
+
 static void test_motor_pause(IForceFeedbackMotor *motor, const char *label)
 {
     IInspectable *fx_insp = NULL;
@@ -531,6 +586,56 @@ static void test_motor_pause(IForceFeedbackMotor *motor, const char *label)
     IForceFeedbackEffect_get_State(fx, &st);
     CHECK(st == ForceFeedbackEffectState_Stopped, "H15D-13(%s): expired effect stays Stopped when paused (got %d)", label, (int)st);
     IForceFeedbackMotor_ResumeAllEffects(motor);
+
+    /* Review #2 & #3: concurrent get_State() & Start() across ResumeAllEffects() */
+    IInspectable *fx2_insp = NULL;
+    HSTRING cls2 = NULL;
+    WindowsCreateString(L"Windows.Gaming.Input.ForceFeedback.ConstantForceEffect", 54, &cls2);
+    if (SUCCEEDED(RoActivateInstance(cls2, &fx2_insp)) && fx2_insp) {
+        IForceFeedbackEffect *fx2 = NULL;
+        IConstantForceEffect *cfx2 = NULL;
+        IInspectable_QueryInterface(fx2_insp, &IID_IForceFeedbackEffect, (void **)&fx2);
+        IInspectable_QueryInterface(fx2_insp, &IID_IConstantForceEffect, (void **)&cfx2);
+        IInspectable_Release(fx2_insp);
+        if (fx2 && cfx2) {
+            TimeSpan dur35 = { 35 * 10000LL };
+            IConstantForceEffect_SetParameters(cfx, v, dur80);
+            IConstantForceEffect_SetParameters(cfx2, v, dur35);
+            IAsyncOperation_ForceFeedbackLoadEffectResult *op2 = NULL;
+            if (SUCCEEDED(IForceFeedbackMotor_LoadEffectAsync(motor, fx2, &op2)) && op2)
+                IAsyncOperation_ForceFeedbackLoadEffectResult_Release(op2);
+
+            IForceFeedbackEffect_Start(fx);
+            Sleep(10);
+            IForceFeedbackMotor_PauseAllEffects(motor);
+            Sleep(95); /* > 80ms duration of fx */
+            PauseRaceCtx rc = { fx, fx2, 0, 0, 0 };
+            HANDLE rth = CreateThread(NULL, 0, pause_race_thread, &rc, 0, NULL);
+            Sleep(2);
+            InterlockedExchange(&rc.start_now, 1);
+            IForceFeedbackMotor_ResumeAllEffects(motor);
+            Sleep(5);
+            InterlockedExchange(&rc.stop_flag, 1);
+            WaitForSingleObject(rth, 5000);
+            CloseHandle(rth);
+            CHECK(rc.saw_stopped == 0, "H15D-13/Rev3(%s): get_State must not spuriously see Stopped during resume (saw=%ld)",
+                  label, (long)rc.saw_stopped);
+            /* fx2 was started with 35ms duration concurrently with ResumeAllEffects: must NOT have started shifted +95ms! */
+            Sleep(60);
+            ForceFeedbackEffectState st2 = ForceFeedbackEffectState_Running;
+            IForceFeedbackEffect_get_State(fx2, &st2);
+            CHECK(st2 == ForceFeedbackEffectState_Stopped,
+                  "H15D-13/Rev2(%s): concurrently started 35ms effect expired on time (st2=%d)", label, (int)st2);
+            IForceFeedbackEffect_Stop(fx);
+            IForceFeedbackEffect_Stop(fx2);
+            IAsyncOperation_boolean *uop2 = NULL;
+            if (SUCCEEDED(IForceFeedbackMotor_TryUnloadEffectAsync(motor, fx2, &uop2)) && uop2)
+                IAsyncOperation_boolean_Release(uop2);
+        }
+        if (cfx2) IConstantForceEffect_Release(cfx2);
+        if (fx2) IForceFeedbackEffect_Release(fx2);
+    }
+    WindowsDeleteString(cls2);
 
     IAsyncOperation_boolean *uop = NULL;
     if (SUCCEEDED(IForceFeedbackMotor_TryUnloadEffectAsync(motor, fx, &uop)) && uop)
