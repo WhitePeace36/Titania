@@ -311,9 +311,8 @@ HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat 
                 Pt q = apply(nib, u * p->radius);
                 pts.push_back(apply(m, { p->x + q.x, p->y + q.y }));
             }
-        if (!hull(pts, piece) && (!flat || piece.p.empty())) return true;
+        if (!hull(pts, piece) && (!flat || piece.p.empty())) return;
         out->push_back(piece);
-        return true;
     };
     D2D1_INK_POINT from = k->start;
     if (k->segs.empty()) sweep(from, from);   /* a dot */
@@ -323,7 +322,7 @@ HRESULT ink_polys(tt::IUnknown *ink, tt::IUnknown *style, Factory *f, const Mat 
         D2D1_INK_POINT a = from;
         for (int j = 1; j <= n; j++) {
             D2D1_INK_POINT b = j == n ? s.point3 : bezier(c, (float)j / n);
-            if (!sweep(a, b)) { out->clear(); return E_OUTOFMEMORY; }
+            sweep(a, b);
             a = b;
         }
         from = s.point3;

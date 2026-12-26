@@ -752,7 +752,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
 }
 
 bool preprocess_asm(const char *src, size_t len, const char *filename, const SHADER_MACRO *defs, ID3DInclude_ *inc,
-                    bool is_guest_inc, std::string &out, std::string &errors)
+                    bool is_guest_inc, tt::TryBuf &out, std::string &errors)
 {
     std::unordered_map<std::string, std::string> macros;
     if (defs) {
@@ -772,14 +772,7 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
         }
     }
     size_t steps = 0;
-    tt::TryBuf pp_buf;
-    if (!preprocess_asm_impl(src, len, filename, macros, inc, is_guest_inc, pp_buf, errors, steps, 0))
-        return false;
-    void *volatile sp = malloc(pp_buf.size() + 1);
-    if (!sp) { errors += "error: out of memory\n"; return false; }
-    free(sp);
-    out.assign((const char *)pp_buf.data(), pp_buf.size());
-    return true;
+    return preprocess_asm_impl(src, len, filename, macros, inc, is_guest_inc, out, errors, steps, 0);
 }
 
 bool parse_int_expr(const char *&p, int &out)
@@ -1216,17 +1209,17 @@ const asm_op_info *find_asm_op(const std::string &name)
     return nullptr;
 }
 
-HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **shader, ID3DBlob_ **errors)
+HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename, ID3DBlob_ **shader, ID3DBlob_ **errors)
 {
     asm_state st;
     st.file = filename ? filename : "";
     size_t pos = 0;
 
-    while (pos < src.size()) {
-        size_t nl = src.find('\n', pos);
-        if (nl == std::string::npos) nl = src.size();
-        std::string line = src.substr(pos, nl - pos);
-        pos = nl < src.size() ? nl + 1 : nl;
+    while (pos < src_len) {
+        const char *nlp = (const char *)memchr(src_data + pos, '\n', src_len - pos);
+        size_t nl = nlp ? (size_t)(nlp - src_data) : src_len;
+        std::string line(src_data + pos, nl - pos);
+        pos = nl < src_len ? nl + 1 : nl;
 
         size_t s = 0;
         while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) s++;
@@ -1515,18 +1508,45 @@ struct parsed_type {
     std::vector<member> members;
 };
 
+template <class T> struct FallibleArr {
+    std::unique_ptr<T[]> p;
+    size_t n = 0;
+    void clear() { p.reset(); n = 0; }
+    bool alloc(size_t cnt)
+    {
+        clear();
+        if (!cnt) return true;
+        size_t bytes = 0;
+        if (!tt::checked_mul(cnt, sizeof(T), &bytes)) return false;
+        p.reset(new (std::nothrow) T[cnt]());
+        if (!p) return false;
+        n = cnt;
+        return true;
+    }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    T *data() { return p.get(); }
+    const T *data() const { return p.get(); }
+    T *begin() { return p.get(); }
+    T *end() { return p.get() + n; }
+    const T *begin() const { return p.get(); }
+    const T *end() const { return p.get() + n; }
+    T &operator[](size_t i) { return p[i]; }
+    const T &operator[](size_t i) const { return p[i]; }
+};
+
 struct parsed_var {
     std::string name;
     UINT start_offset = 0, size = 0, flags = 0;
     UINT start_tex = 0xffffffffu, tex_size = 0, start_samp = 0xffffffffu, samp_size = 0;
-    std::vector<unsigned char> default_val;
+    tt::TryBuf default_val;
     std::shared_ptr<parsed_type> type;
 };
 
 struct parsed_cb {
     std::string name;
     UINT type = 0, size = 0, flags = 0;
-    std::vector<parsed_var> vars;
+    FallibleArr<parsed_var> vars;
 };
 
 struct parsed_binding {
@@ -1539,8 +1559,8 @@ struct parsed_binding {
 struct parsed_rdef {
     uint32_t target = 0, flags = 0;
     std::string creator;
-    std::vector<parsed_cb> cbs;
-    std::vector<parsed_binding> bindings;
+    FallibleArr<parsed_cb> cbs;
+    FallibleArr<parsed_binding> bindings;
 };
 
 struct parsed_param {
@@ -1628,10 +1648,10 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
     if (res_count) {
         size_t res_bytes = 0;
         if (!tt::checked_mul((size_t)res_count, (size_t)res_stride, &res_bytes) || res_off > n || res_bytes > n - res_off) return false;
-        out.bindings.reserve(res_count);
+        if (!out.bindings.alloc(res_count)) return false;
         for (uint32_t i = 0; i < res_count; i++) {
             size_t o = res_off + (size_t)i * res_stride;
-            parsed_binding b{};
+            parsed_binding &b = out.bindings[i];
             read_cstr(d, n, rd32(d + o + 0), b.name);
             b.type = rd32(d + o + 4);
             b.return_type = rd32(d + o + 8);
@@ -1641,7 +1661,6 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
             b.bind_count = rd32(d + o + 24);
             b.flags = rd32(d + o + 28);
             b.rdef_bindpoint_off = (uint32_t)(o + 20);
-            out.bindings.push_back(std::move(b));
         }
     }
 
@@ -1652,10 +1671,10 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
     if (cb_count) {
         size_t cb_bytes = 0;
         if (!tt::checked_mul((size_t)cb_count, (size_t)24u, &cb_bytes) || cb_off > n || cb_bytes > n - cb_off) return false;
-        out.cbs.reserve(cb_count);
+        if (!out.cbs.alloc(cb_count)) return false;
         for (uint32_t i = 0; i < cb_count; i++) {
             size_t o = cb_off + (size_t)i * 24;
-            parsed_cb cb{};
+            parsed_cb &cb = out.cbs[i];
             read_cstr(d, n, rd32(d + o + 0), cb.name);
             uint32_t vcount = rd32(d + o + 4), voff = rd32(d + o + 8);
             cb.size = rd32(d + o + 12);
@@ -1664,10 +1683,10 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
             if (vcount) {
                 size_t var_bytes = 0;
                 if (!tt::checked_mul((size_t)vcount, (size_t)var_stride, &var_bytes) || voff > n || var_bytes > n - voff) return false;
-                cb.vars.reserve(vcount);
+                if (!cb.vars.alloc(vcount)) return false;
                 for (uint32_t j = 0; j < vcount; j++) {
                     size_t vo = voff + (size_t)j * var_stride;
-                    parsed_var v{};
+                    parsed_var &v = cb.vars[j];
                     read_cstr(d, n, rd32(d + vo + 0), v.name);
                     v.start_offset = rd32(d + vo + 4);
                     v.size = rd32(d + vo + 8);
@@ -1679,7 +1698,7 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
                     }
                     uint32_t def_off = rd32(d + vo + 20);
                     if (def_off && v.size && def_off <= n && v.size <= n - def_off) {
-                        v.default_val.assign(d + def_off, d + def_off + v.size);
+                        if (!v.default_val.append(d + def_off, v.size)) return false;
                     }
                     if (target_ver >= 0x500) {
                         v.start_tex = rd32(d + vo + 24);
@@ -1687,10 +1706,8 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
                         v.start_samp = rd32(d + vo + 32);
                         v.samp_size = rd32(d + vo + 36);
                     }
-                    cb.vars.push_back(std::move(v));
                 }
             }
-            out.cbs.push_back(std::move(cb));
         }
     }
     return true;
@@ -1915,7 +1932,7 @@ struct LibReflVar final : ID3D11ShaderReflectionVariable_ {
         desc->StartOffset = v->start_offset;
         desc->Size = v->size;
         desc->uFlags = v->flags;
-        desc->DefaultValue = v->default_val.empty() ? nullptr : (void *)v->default_val.data();
+        desc->DefaultValue = v->default_val.size() == 0 ? nullptr : (void *)v->default_val.data();
         desc->StartTexture = v->start_tex;
         desc->TextureSize = v->tex_size;
         desc->StartSampler = v->start_samp;
@@ -3333,7 +3350,8 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
     include = std_inc.resolve(include, fn_ptr);
     bool is_guest_inc = include && !std_inc.impl;
 
-    std::string pp, pp_err;
+    tt::TryBuf pp;
+    std::string pp_err;
     ID3DBlob_ *loc_err = nullptr;
     if (!preprocess_asm((const char *)data, data_size, fn_ptr, defines, include, is_guest_inc, pp, pp_err)) {
         if (error_messages && !pp_err.empty() && new_blob(pp_err.c_str(), pp_err.size() + 1, &loc_err) == S_OK) {
@@ -3342,7 +3360,7 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
         return D3DXERR_INVALIDDATA_;
     }
     ID3DBlob_ *loc_sh = nullptr;
-    HRESULT hr = assemble_sm13(pp, fn_ptr, shader ? &loc_sh : nullptr, error_messages ? &loc_err : nullptr);
+    HRESULT hr = assemble_sm13(pp.data() ? pp.data() : "", pp.size(), fn_ptr, shader ? &loc_sh : nullptr, error_messages ? &loc_err : nullptr);
     if (loc_err && !tt_poke(error_messages, loc_err)) loc_err->Release();
     if (loc_sh && !tt_poke(shader, loc_sh)) {
         loc_sh->Release();

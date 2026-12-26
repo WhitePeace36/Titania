@@ -13,6 +13,7 @@
 #include "util/dib.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/handle_rights.h"
 #include "util/fd_io.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -28,6 +29,9 @@
 #include <limits.h>
 #include <pthread.h>
 #include <algorithm>
+
+extern bool tt_vm_ws_materialize(const void *addr, size_t len);
+extern bool tt_vm_cow_materialize(void *addr, size_t len);
 #include <unordered_set>
 
 namespace {
@@ -147,7 +151,7 @@ struct SelfPin {
 
 class WicStream final : public PinCom<WicStream, IWICStream_> {
 public:
-    enum Kind { NONE, MEM, FILEMAP, FILEFD, INNER, REGION } kind = NONE;
+    enum Kind { NONE, MEM, FILEFD, INNER, REGION } kind = NONE;
     BYTE *mem = nullptr; size_t size = 0, pos = 0;
     int fd = -1; uint64_t fsize = 0, fpos = 0;
     IStream_ *inner = nullptr; uint64_t off = 0, max = 0, rpos = 0;
@@ -179,7 +183,7 @@ public:
         SelfPin self_pin(static_cast<IWICStream_ *>(this));
         switch (kind) {
         case NONE: return WINCODEC_ERR_NOTINITIALIZED;
-        case MEM: case FILEMAP: {
+        case MEM: {
             if (!buf) return E_INVALIDARG;   /* STG_E_INVALIDPOINTER on Windows */
             size_t k = pos < size ? std::min<size_t>(n, size - pos) : 0;
             if (k) memcpy(buf, mem + pos, k);
@@ -192,10 +196,18 @@ public:
             uint64_t avail = fpos < fsize ? fsize - fpos : 0;
             size_t want = (size_t)std::min<uint64_t>(n, avail);
             if (!want) { if (got) *got = 0; return S_OK; }
-            ssize_t r = tt_pread_some(fd, buf, want, fpos);
-            if (r < 0) return WIC_HR_WIN32(tt_errno_to_win(errno));
-            fpos += (uint64_t)r;
-            if (got) *got = (ULONG)r;
+            tt_vm_ws_materialize(buf, want);
+            tt_vm_cow_materialize(buf, want);
+            size_t done = 0;
+            while (done < want) {
+                size_t ask = std::min<size_t>(want - done, 0x40000000u);
+                ssize_t r = tt_pread_some(fd, (BYTE *)buf + done, ask, fpos + done);
+                if (r < 0) return WIC_HR_WIN32(tt_errno_to_win(errno));
+                if (r == 0) break;
+                done += (size_t)r;
+            }
+            fpos += (uint64_t)done;
+            if (got) *got = (ULONG)done;
             return S_OK;
         }
         case INNER: { tt::AppCall app; return inner->Read(buf, n, got); }
@@ -225,7 +237,7 @@ public:
         SelfPin self_pin(static_cast<IWICStream_ *>(this));
         switch (kind) {
         case NONE: return WINCODEC_ERR_NOTINITIALIZED;
-        case FILEMAP: case FILEFD: return E_ACCESSDENIED_;   /* STG_E_ACCESSDENIED for a read-only file */
+        case FILEFD: return E_ACCESSDENIED_;   /* STG_E_ACCESSDENIED for a read-only file */
         case MEM:
             if (!buf) return E_INVALIDARG;
             if ((uint64_t)pos + n > UINT32_MAX) return WIC_E_OVERFLOW;
@@ -513,7 +525,7 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
 {
     if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
     if (WicStream *ws = wic_stream_try_pin(s)) {
-        if (ws->kind == WicStream::MEM || ws->kind == WicStream::FILEMAP) {
+        if (ws->kind == WicStream::MEM) {
             auto b = tt::try_make_shared<wic_bytes_buf>();
             if (!b) { ws->Release(); return E_OUTOFMEMORY; }
             b->p = ws->mem; b->n = ws->size; b->keep = (tt::IUnknown *)(IWICStream_ *)ws;   /* keeps the reference */
@@ -524,16 +536,19 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
             auto b = tt::try_make_shared<wic_bytes_buf>();
             if (!b || ws->fsize > SIZE_MAX) { ws->Release(); return E_OUTOFMEMORY; }
             if (ws->fsize) {
+                constexpr size_t kChunk = 65536;
+                BYTE *chunk = (BYTE *)malloc(kChunk);
+                if (!chunk) { ws->Release(); return E_OUTOFMEMORY; }
                 uint64_t off = 0;
-                BYTE chunk[65536];
                 while (off < ws->fsize) {
-                    size_t ask = (size_t)std::min<uint64_t>(sizeof chunk, ws->fsize - off);
+                    size_t ask = (size_t)std::min<uint64_t>(kChunk, ws->fsize - off);
                     ssize_t r = tt_pread_some(ws->fd, chunk, ask, off);
-                    if (r < 0) { int e = errno; ws->Release(); return WIC_HR_WIN32(tt_errno_to_win(e)); }
+                    if (r < 0) { int e = errno; free(chunk); ws->Release(); return WIC_HR_WIN32(tt_errno_to_win(e)); }
                     if (r == 0) break;
-                    if (!b->buf.append(chunk, (size_t)r)) { ws->Release(); return E_OUTOFMEMORY; }
+                    if (!b->buf.append(chunk, (size_t)r)) { free(chunk); ws->Release(); return E_OUTOFMEMORY; }
                     off += (uint64_t)r;
                 }
+                free(chunk);
             }
             ws->Release();
             b->p = (const BYTE *)b->buf.data(); b->n = b->buf.size();
@@ -2200,8 +2215,13 @@ public:
         if (!gfs((HANDLE)h, &size) || !sfp((HANDLE)h, 0, &pos, 0)) return WIC_HR_WIN32(tt_get_last_error());
         if (size < 0) return E_OUTOFMEMORY;
         IWICStream_ *s = nullptr;
-        if (tt::Ref obj = tt::handle((HANDLE)h, TT_OBJ_FILE);
-            obj && obj->u.file.fd >= 0 && !obj->u.file.pipe && !obj->u.file.sock && !obj->u.file.hid && !obj->u.file.comm) {
+        DWORD ha = 0;
+        if (tt::Ref obj = tt_ref_rights((HANDLE)h, TT_OBJ_FILE, &ha);
+            obj && obj->u.file.fd >= 0 && !obj->u.file.pipe && !obj->u.file.sock &&
+            !obj->u.file.hid && !obj->u.file.comm && !obj->u.file.overlapped &&
+            !obj->u.file.is_dir && obj->u.file.link != TT_FILE_LINK &&
+            !obj->u.file.disk && !obj->u.file.xusb && !obj->u.file.watch) {
+            if (ha && !(ha & 1u /* FILE_READ_DATA */)) return WIC_HR_WIN32(5 /* ERROR_ACCESS_DENIED */);
             struct stat st = {};
             if (fstat(obj->u.file.fd, &st) == 0 && S_ISREG(st.st_mode)) {
                 int dupfd = fcntl(obj->u.file.fd, F_DUPFD_CLOEXEC, 0);

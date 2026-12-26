@@ -959,6 +959,41 @@ struct SamplerView final : VarMixin<ID3D10EffectSamplerVariable_> {
     HRESULT WINAPI GetBackingStore(UINT index, void *d) override;
 };
 
+struct FxBuf {
+    BYTE *p = nullptr;
+    size_t n = 0;
+    FxBuf() = default;
+    FxBuf(FxBuf &&o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    FxBuf &operator=(FxBuf &&o) noexcept { if (this != &o) { free(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; } return *this; }
+    FxBuf(const FxBuf &) = delete;
+    FxBuf &operator=(const FxBuf &) = delete;
+    ~FxBuf() { free(p); }
+    void clear() { free(p); p = nullptr; n = 0; }
+    bool alloc_zero(size_t sz)
+    {
+        clear();
+        if (!sz) return true;
+        p = (BYTE *)calloc(1, sz);
+        if (!p) return false;
+        n = sz;
+        return true;
+    }
+    bool assign(const BYTE *src, size_t sz)
+    {
+        clear();
+        if (!sz) return true;
+        p = (BYTE *)malloc(sz);
+        if (!p) return false;
+        memcpy(p, src, sz);
+        n = sz;
+        return true;
+    }
+    BYTE *data() { return p; }
+    const BYTE *data() const { return p; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+};
+
 struct EffectVarImpl final : ID3D10EffectVariable_ {
     bool valid = false;
     bool is_cb = false, is_tbuffer = false, is_inline = false;
@@ -967,7 +1002,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     EffectTypeImpl *type = nullptr;
     std::string name, semantic;
     UINT flags = 0, buf_offset = 0, bind_point = 0;
-    std::vector<BYTE> data;        /* backing store for cbuffer or standalone annotation */
+    FxBuf data;                    /* backing store for cbuffer or standalone annotation */
     std::vector<std::string> strings;
     UINT shader_base = 0;          /* starting index in EffectImpl::shaders */
     UINT state_base = 0;           /* starting index in EffectImpl's flat state array */
@@ -1127,11 +1162,11 @@ struct FxDynAssign {
     UINT prop = 0, aidx = 0, aty = 0; /* 2=var, 3=var_elem, 6=expr */
     EffectVarImpl *var = nullptr;
     UINT dword_off = 0;
-    std::vector<BYTE> expr_blob;
+    FxBuf expr_blob;
 };
 
 static bool eval_dyn_assign(const EffectImpl *fx, const FxDynAssign &da, uint32_t out[4], UINT *out_cnt);
-static UINT eval_idx_expr(const EffectImpl *fx, const EffectVarImpl *v, const std::vector<BYTE> &expr_blob, UINT fallback);
+static UINT eval_idx_expr(const EffectImpl *fx, const EffectVarImpl *v, const FxBuf &expr_blob, UINT fallback);
 
 struct EffectPassImpl final : ID3D10EffectPass_ {
     bool valid = false;
@@ -1141,12 +1176,12 @@ struct EffectPassImpl final : ID3D10EffectPass_ {
     bool has_shader[3] = {};            /* 0=VS, 1=GS, 2=PS */
     EffectVarImpl *shader_var[3] = {};
     UINT shader_idx[3] = {};
-    std::vector<BYTE> shader_idx_expr[3];
+    FxBuf shader_idx_expr[3];
     bool has_blend = false, has_ds = false, has_rs = false;
     bool has_stencil_ref = false, has_blend_factor = false, has_sample_mask = false;
     EffectVarImpl *blend_var = nullptr, *ds_var = nullptr, *rs_var = nullptr;
     UINT blend_idx = 0, ds_idx = 0, rs_idx = 0;
-    std::vector<BYTE> blend_idx_expr, ds_idx_expr, rs_idx_expr;
+    FxBuf blend_idx_expr, ds_idx_expr, rs_idx_expr;
     UINT stencil_ref = 0, sample_mask = 0;
     float blend_factor[4] = {};
     std::vector<FxDynAssign> dyn_assigns;
@@ -1251,7 +1286,7 @@ struct FxRdefBind {
 };
 
 struct FxShaderEntry {
-    std::vector<BYTE> blob;
+    FxBuf blob;
     std::vector<BYTE> input_sig_blob;
     std::vector<FxRdefBind> rdef_binds;
     std::string so_decl;
@@ -1741,7 +1776,7 @@ static bool find_dxbc_chunk(const BYTE *data, SIZE_T len, const char tag[4], con
     }
     return false;
 }
-static HRESULT read_sig_elem(const std::vector<BYTE> &blob, const char tag[4], UINT elem, void *out)
+static HRESULT read_sig_elem(const FxBuf &blob, const char tag[4], UINT elem, void *out)
 {
     struct SigDesc10 { const char *SemanticName; UINT SemanticIndex, Register, SystemValueType, ComponentType; BYTE Mask, ReadWriteMask; };
     if (!out || !user_writable(out, sizeof(SigDesc10))) return E_INVALIDARG;
@@ -1994,7 +2029,7 @@ HRESULT WINAPI EffectImpl::Optimize()
 }
 
 /* ---- FXLC preshader VM & dynamic assignment evaluation ---- */
-static bool eval_fxlc(const EffectImpl *fx, const std::vector<BYTE> &blob, uint32_t out_regs[16], UINT *out_max)
+static bool eval_fxlc(const EffectImpl *fx, const FxBuf &blob, uint32_t out_regs[16], UINT *out_max)
 {
     if (!fx || blob.size() < 36) return false;
     const BYTE *ctab = nullptr, *cli4 = nullptr, *fxlc = nullptr;
@@ -2229,7 +2264,7 @@ static bool eval_dyn_assign(const EffectImpl *fx, const FxDynAssign &da, uint32_
     return false;
 }
 
-static UINT eval_idx_expr(const EffectImpl *fx, const EffectVarImpl *v, const std::vector<BYTE> &expr_blob, UINT fallback)
+static UINT eval_idx_expr(const EffectImpl *fx, const EffectVarImpl *v, const FxBuf &expr_blob, UINT fallback)
 {
     uint32_t regs[16] = {};
     UINT cnt = 0;
@@ -2803,7 +2838,7 @@ static bool parse_annotations(FxReader &r, EffectImpl *fx, UINT count, std::vect
             UINT vo = 0;
             if (!r.rd32(vo)) return false;
             if (ty->unpacked_size && ty->unpacked_size <= 0x100000u && vo <= r.unstruct_len && ty->unpacked_size <= r.unstruct_len - vo) {
-                av->data.assign(r.unstruct + vo, r.unstruct + vo + ty->unpacked_size);
+                if (!av->data.assign(r.unstruct + vo, ty->unpacked_size)) return false;
             }
         }
         out.push_back(av);
@@ -2964,7 +2999,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         if (pool_fx) for (auto *g : pool_fx->globals) if (g->name == vn) return g;
         return nullptr;
     };
-    auto parse_dyn_assign = [&](UINT prop, UINT aidx, UINT aty, UINT rhs, std::vector<FxDynAssign> &dst) {
+    auto parse_dyn_assign = [&](UINT prop, UINT aidx, UINT aty, UINT rhs, std::vector<FxDynAssign> &dst) -> bool {
         FxDynAssign da{};
         da.prop = prop; da.aidx = aidx; da.aty = aty;
         if (aty == 2) {
@@ -2981,10 +3016,11 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
             UINT elen = 0;
             if (rhs <= r.unstruct_len && r.unstruct_len - rhs >= 4 && r.rd32_u(rhs, elen) &&
                 elen <= r.unstruct_len - rhs - 4) {
-                da.expr_blob.assign(r.unstruct + rhs + 4, r.unstruct + rhs + 4 + elen);
+                if (!da.expr_blob.assign(r.unstruct + rhs + 4, elen)) return false;
                 dst.push_back(std::move(da));
             }
         }
+        return true;
     };
 
     /* 1. Constant buffers */
@@ -2997,9 +3033,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         UINT alloc_sz = std::max<UINT>(16u, (cb_sz + 15u) & ~15u);
         auto *cb = new (std::nothrow) EffectVarImpl();
         auto *cb_ty = new (std::nothrow) EffectTypeImpl();
-        void *volatile cb_probe = malloc(alloc_sz);
-        if (!cb || !cb_ty || !cb_probe) { free(cb_probe); delete cb; delete cb_ty; fx->Release(); return E_OUTOFMEMORY; }
-        free(cb_probe);
+        if (!cb || !cb_ty || !cb->data.alloc_zero(alloc_sz)) { delete cb; delete cb_ty; fx->Release(); return E_OUTOFMEMORY; }
         fx->all_vars.push_back(cb);
         fx->all_types.push_back(cb_ty);
         cb->valid = true; cb->is_cb = true; cb->is_tbuffer = (cb_flags & 1u) != 0;
@@ -3007,7 +3041,6 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         cb->name = r.str_u(name_off);
         cb->bind_point = (bind_pt != 0xffffffffu) ? bind_pt : 0u;
         cb->flags = (bind_pt != 0xffffffffu ? 4u /* EXPLICIT_BIND_POINT */ : 0u);
-        cb->data.assign(alloc_sz, 0);
         cb_ty->valid = true;
         cb_ty->type_name = cb->is_tbuffer ? "tbuffer" : "cbuffer";
         cb_ty->cls = 4; /* D3D10_SVC_OBJECT */
@@ -3081,7 +3114,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                 }
                 UINT blen = 0;
                 if (bo && bo <= r.unstruct_len && r.unstruct_len - bo >= 4 && r.rd32_u(bo, blen) && blen <= r.unstruct_len - bo - 4) {
-                    se.blob.assign(r.unstruct + bo + 4, r.unstruct + bo + 4 + blen);
+                    if (!se.blob.assign(r.unstruct + bo + 4, blen)) { fx->Release(); return E_OUTOFMEMORY; }
                     build_shader_sig_cache(se);
                 }
                 fx->shaders.push_back(std::move(se));
@@ -3127,7 +3160,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                             }
                         }
                     } else if (aty == 2 || aty == 3 || aty == 6) {
-                        parse_dyn_assign(prop, aidx, aty, rhs, dyns);
+                        if (!parse_dyn_assign(prop, aidx, aty, rhs, dyns)) { fx->Release(); return E_OUTOFMEMORY; }
                     }
                 }
                 if (is_fx41 && !indep_ok) {
@@ -3176,7 +3209,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                         default: break;
                         }
                     } else if (aty == 2 || aty == 3 || aty == 6) {
-                        parse_dyn_assign(prop, aidx, aty, rhs, dyns);
+                        if (!parse_dyn_assign(prop, aidx, aty, rhs, dyns)) { fx->Release(); return E_OUTOFMEMORY; }
                     }
                 }
                 fx->ds_descs.push_back(ds);
@@ -3207,7 +3240,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                         default: break;
                         }
                     } else if (aty == 2 || aty == 3 || aty == 6) {
-                        parse_dyn_assign(prop, aidx, aty, rhs, dyns);
+                        if (!parse_dyn_assign(prop, aidx, aty, rhs, dyns)) { fx->Release(); return E_OUTOFMEMORY; }
                     }
                 }
                 fx->rs_descs.push_back(rs);
@@ -3244,7 +3277,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                         default: break;
                         }
                     } else if (aty == 2 || aty == 3 || aty == 6) {
-                        parse_dyn_assign(prop, aidx, aty, rhs, dyns);
+                        if (!parse_dyn_assign(prop, aidx, aty, rhs, dyns)) { fx->Release(); return E_OUTOFMEMORY; }
                     }
                 }
                 fx->sampler_descs.push_back(ss);
@@ -3284,7 +3317,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         fx->null_anon_shader[st] = av;
         return av;
     };
-    auto make_anon_shader = [&](UINT ty_code, std::vector<BYTE> blob, std::string so_decl) -> EffectVarImpl * {
+    auto make_anon_shader = [&](UINT ty_code, FxBuf blob, std::string so_decl) -> EffectVarImpl * {
         if (fx->shaders.size() >= 16384u || fx->all_vars.size() >= 65536u || fx->all_types.size() >= 16384u) return nullptr;
         auto *av = new (std::nothrow) EffectVarImpl();
         auto *aty = new (std::nothrow) EffectTypeImpl();
@@ -3325,7 +3358,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
             for (UINT a = 0; a < nassign; a++) {
                 UINT prop = 0, aidx = 0, aty = 0, rhs = 0;
                 if (!r.rd32(prop) || !r.rd32(aidx) || !r.rd32(aty) || !r.rd32(rhs)) break;
-                auto resolve_var = [&](EffectVarImpl *&out_v, UINT &out_i, std::vector<BYTE> &out_expr) {
+                auto resolve_var = [&](EffectVarImpl *&out_v, UINT &out_i, FxBuf &out_expr) -> bool {
                     out_expr.clear();
                     if (aty == 1) { out_v = nullptr; out_i = 0; }
                     else if (aty == 2) {
@@ -3340,15 +3373,16 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                                 UINT elen = 0;
                                 if (u1 <= r.unstruct_len && r.unstruct_len - u1 >= 4 && r.rd32_u(u1, elen) &&
                                     elen <= r.unstruct_len - u1 - 4) {
-                                    out_expr.assign(r.unstruct + u1 + 4, r.unstruct + u1 + 4 + elen);
+                                    if (!out_expr.assign(r.unstruct + u1 + 4, elen)) return false;
                                 }
                             }
                         }
                     }
+                    return true;
                 };
-                if (prop == 0) { pass->has_rs = true; resolve_var(pass->rs_var, pass->rs_idx, pass->rs_idx_expr); continue; }
-                if (prop == 1) { pass->has_ds = true; resolve_var(pass->ds_var, pass->ds_idx, pass->ds_idx_expr); continue; }
-                if (prop == 2) { pass->has_blend = true; resolve_var(pass->blend_var, pass->blend_idx, pass->blend_idx_expr); continue; }
+                if (prop == 0) { pass->has_rs = true; if (!resolve_var(pass->rs_var, pass->rs_idx, pass->rs_idx_expr)) { fx->Release(); return E_OUTOFMEMORY; } continue; }
+                if (prop == 1) { pass->has_ds = true; if (!resolve_var(pass->ds_var, pass->ds_idx, pass->ds_idx_expr)) { fx->Release(); return E_OUTOFMEMORY; } continue; }
+                if (prop == 2) { pass->has_blend = true; if (!resolve_var(pass->blend_var, pass->blend_idx, pass->blend_idx_expr)) { fx->Release(); return E_OUTOFMEMORY; } continue; }
                 if (prop == 9 || prop == 10 || prop == 11) {
                     if (prop == 9) pass->has_stencil_ref = true;
                     else if (prop == 10) pass->has_blend_factor = true;
@@ -3366,7 +3400,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                                     pass->blend_factor[j] = fx_const_float(cty, cval);
                         }
                     } else if (aty == 2 || aty == 3 || aty == 6) {
-                        parse_dyn_assign(prop, aidx, aty, rhs, pass->dyn_assigns);
+                        if (!parse_dyn_assign(prop, aidx, aty, rhs, pass->dyn_assigns)) { fx->Release(); return E_OUTOFMEMORY; }
                     }
                     continue;
                 }
@@ -3379,15 +3413,15 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                     pass->shader_idx[st] = 0;
                     pass->shader_idx_expr[st].clear();
                 } else if (aty == 2 || aty == 3 || aty == 5) {
-                    resolve_var(pass->shader_var[st], pass->shader_idx[st], pass->shader_idx_expr[st]);
+                    if (!resolve_var(pass->shader_var[st], pass->shader_idx[st], pass->shader_idx_expr[st])) { fx->Release(); return E_OUTOFMEMORY; }
                 } else if (aty == 7) { /* inline shader */
                     UINT bo = 0, so_off = 0, blen = 0;
-                    std::vector<BYTE> blob;
+                    FxBuf blob;
                     std::string so_decl;
                     if (r.rd32_u(rhs, bo)) {
                         if (r.rd32_u((uint64_t)rhs + 4u, so_off) && so_off) so_decl = r.str_u(so_off);
                         if (bo && bo <= r.unstruct_len && r.unstruct_len - bo >= 4 && r.rd32_u(bo, blen) && blen <= r.unstruct_len - bo - 4) {
-                            blob.assign(r.unstruct + bo + 4, r.unstruct + bo + 4 + blen);
+                            if (!blob.assign(r.unstruct + bo + 4, blen)) { fx->Release(); return E_OUTOFMEMORY; }
                         }
                     }
                     pass->shader_var[st] = make_anon_shader(ty_code, std::move(blob), std::move(so_decl));

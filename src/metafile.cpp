@@ -96,9 +96,14 @@ void end(gdi_mf *m, size_t start)
  * shortcut: another thread can take the memory between free and reserve; an allocator that can fail, once that is seen */
 bool room(bytes &d, size_t n)
 {
-    const size_t want = d.size() + n + 4;
+    size_t want = 0;
+    if (!tt::checked_add(d.size(), n, &want) || !tt::checked_add(want, (size_t)4u, &want)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
     if (want <= d.capacity()) return true;
-    for (size_t cap : { std::max(want, 2 * d.capacity()), want }) {
+    size_t dbl = d.capacity() <= SIZE_MAX / 2 ? 2 * d.capacity() : want;
+    for (size_t cap : { std::max(want, dbl), want }) {
         void *volatile p = malloc(cap);   /* volatile: GCC removes a malloc that is only freed */
         if (p) { free(p); d.reserve(cap); return true; }
     }
@@ -1234,11 +1239,35 @@ bool write_file(const std::u16string &file, const bytes &d)
 }
 bool read_file(const WCHAR *file, bytes *out)
 {
+    out->clear();
     tt::U8 u(file);
     char *p = tt_win_to_unix(u.c_str());
-    bool ok = p && tt_read_regular_file(p, *out, (size_t)INT32_MAX);
+    if (!p) return false;
+    struct stat st = {};
+    int fd = tt_open_regular_ro(p, &st);
     free(p);
-    return ok;
+    if (fd < 0) return false;
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)INT32_MAX || (uint64_t)st.st_size > SIZE_MAX) {
+        close(fd);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    size_t fsz = (size_t)st.st_size;
+    if (fsz && !room(*out, fsz)) { close(fd); return false; }
+    uint8_t buf[4096];
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, buf, sizeof buf);
+        if (r < 0) { close(fd); out->clear(); return false; }
+        if (r == 0) break;
+        if ((uint64_t)out->size() + (uint64_t)r > (uint64_t)INT32_MAX || !room(*out, (size_t)r)) {
+            close(fd);
+            out->clear();
+            return false;
+        }
+        out->insert(out->end(), buf, buf + r);
+    }
+    close(fd);
+    return true;
 }
 HGDIOBJ add_mf(int type, bytes d, HANDLE fh = (HANDLE)(intptr_t)-1)
 {
@@ -2513,20 +2542,21 @@ bool extract_wmfc_emf(const BYTE *bits, UINT n, bytes *out)
         return false;
     uint16_t nchunks = get16(bits + off + 28);
     uint32_t total = get32(bits + off + 40);
-    if (!nchunks || !total || total > n || !room(*out, total)) return false;
+    if (!nchunks || !total || total > n) return false;
     out->clear();
-    out->reserve(total);
+    if (!room(*out, total)) return false;
     for (uint16_t c = 0; c < nchunks; c++) {
         if (off + 44 > n) return false;
         uint32_t rdsize = get32(bits + off);
-        if (rdsize < 22 || off + (size_t)rdsize * 2 > n) return false;
+        uint64_t rec_bytes = (uint64_t)rdsize * 2u;
+        if (rdsize < 22 || rec_bytes > n - off) return false;
         if (get16(bits + off + 4) != 0x0626 || get16(bits + off + 6) != 0x000F ||
             get16(bits + off + 10) != 0x4d57 || get16(bits + off + 12) != 0x4346)
             return false;
         uint16_t csz = get16(bits + off + 32);
-        if (44u + csz > (size_t)rdsize * 2) return false;
+        if (44ull + csz > rec_bytes || csz > total - out->size()) return false;
         out->insert(out->end(), bits + off + 44, bits + off + 44 + csz);
-        off += (size_t)rdsize * 2;
+        off += (size_t)rec_bytes;
     }
     return out->size() == total;
 }

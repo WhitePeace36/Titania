@@ -171,7 +171,7 @@ static void test_vm_tables(void)
     if (h2.ready) CloseHandle(h2.ready);
     if (h2.done) CloseHandle(h2.done);
 
-    /* 1c. >256 ws_evict ranges via VirtualProtect(PAGE_NOACCESS -> PAGE_READWRITE) */
+    /* 1c. >256 ws_evict ranges via VirtualProtect(PAGE_NOACCESS -> PAGE_READWRITE) + concurrent VirtualQuery */
     {
         enum { N = 300, PAGES = N * 2 };
         BYTE *va = (BYTE *)VirtualAlloc(NULL, PAGES * 0x1000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -183,6 +183,18 @@ static void test_vm_tables(void)
                 BYTE *pg = va + (SIZE_T)(i * 2) * 0x1000u;
                 CHECK(VirtualProtect(pg, 0x1000u, PAGE_NOACCESS, &old), "ws_evict noacc %d", i);
                 CHECK(VirtualProtect(pg, 0x1000u, PAGE_READWRITE, &old), "ws_evict rw %d", i);
+            }
+            /* R1 #1/#2: Force middle-split inside SIGSEGV fault handler while nws_evict == 300 (>256)
+             * on a 3-page evicted range so ws_evict_remove_locked grows/splits from SIGSEGV cleanly */
+            BYTE *tri = (BYTE *)VirtualAlloc(NULL, 0x3000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (tri) {
+                tri[0] = 1; tri[0x1000] = 2; tri[0x2000] = 3;
+                CHECK(VirtualProtect(tri, 0x3000u, PAGE_NOACCESS, &old), "ws_evict tri noacc");
+                CHECK(VirtualProtect(tri, 0x3000u, PAGE_READWRITE, &old), "ws_evict tri rw");
+                volatile BYTE mid = tri[0x1000]; /* fault handler middle-split */
+                (void)mid;
+                CHECK(mid == 2 && tri[0] == 1 && tri[0x2000] == 3, "ws_evict tri fault split");
+                VirtualFree(tri, 0, MEM_RELEASE);
             }
             PSAPI_WORKING_SET_EX_INFORMATION ws[N];
             memset(ws, 0, sizeof(ws));
@@ -317,6 +329,22 @@ static void test_wic_streaming(void)
                 ULONG wr = 0;
                 hr = ((pWrite)svt[4])(strm, "X", 1, &wr);
                 CHECK(FAILED(hr), "IWICStream::Write on RO file fails hr=0x%lx", (unsigned long)hr);
+
+                /* R1 #5: WicStream::Read(FILEFD) into a WS-evicted buffer must materialize and succeed (not EFAULT) */
+                BYTE *ws_buf = (BYTE *)VirtualAlloc(NULL, 0x1000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                CHECK(ws_buf != NULL, "VirtualAlloc ws_buf");
+                if (ws_buf) {
+                    ws_buf[0] = 0x11;
+                    DWORD wold = 0;
+                    CHECK(VirtualProtect(ws_buf, 0x1000u, PAGE_NOACCESS, &wold), "ws_buf noacc");
+                    CHECK(VirtualProtect(ws_buf, 0x1000u, PAGE_READWRITE, &wold), "ws_buf rw (evicted)");
+                    hr = ((pSeek)svt[5])(strm, tail_off, 0, &np);
+                    ULONG got2 = 0;
+                    hr = ((pRead)svt[3])(strm, ws_buf, 8, &got2);
+                    CHECK(hr == S_OK && got2 == 8 && memcmp(ws_buf, "WIC_TAIL", 8) == 0,
+                          "IWICStream::Read(FILEFD) into ws_evict buf hr=0x%lx got=%lu", (unsigned long)hr, (unsigned long)got2);
+                    VirtualFree(ws_buf, 0, MEM_RELEASE);
+                }
             }
             ((pRel)svt[2])(strm);
         }
@@ -327,6 +355,51 @@ static void test_wic_streaming(void)
         CHECK(hr == (HRESULT)0x88982f50u && dec == NULL,
               "CreateDecoderFromFileHandle(600MiB) hr=0x%lx (want 0x88982f50)", (unsigned long)hr);
         if (dec) ((pRel)(*(void ***)dec)[2])(dec);
+
+        /* R1 #4: CreateDecoderFromFileHandle on a FILE_READ_ATTRIBUTES-only handle must fail with ACCESS_DENIED */
+        HANDLE h_no_read = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(h_no_read != INVALID_HANDLE_VALUE, "CreateFileW FILE_READ_ATTRIBUTES");
+        if (h_no_read != INVALID_HANDLE_VALUE) {
+            void *dec2 = NULL;
+            hr = ((pCreateDecFH)fvt[5])(fac, (ULONG_PTR)h_no_read, NULL, 0, &dec2);
+            CHECK(hr == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) && dec2 == NULL,
+                  "CreateDecoderFromFileHandle(no FILE_READ_DATA) hr=0x%lx (want 0x%lx)",
+                  (unsigned long)hr, (unsigned long)HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED));
+            if (dec2) ((pRel)(*(void ***)dec2)[2])(dec2);
+            CloseHandle(h_no_read);
+        }
+
+        /* R1 #3: Decode a valid 1x1 BMP via CreateDecoderFromFilename on a fresh thread (default small committed stack
+         * so a 64 KiB stack array in wic_stream_bytes would jump past STACK_GUARD and crash with AV) */
+        {
+            WCHAR bpath[MAX_PATH];
+            GetTempFileNameW(dir, L"bmp", 0, bpath);
+            HANDLE hb = CreateFileW(bpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
+                                    NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hb != INVALID_HANDLE_VALUE) {
+                BYTE bmp[58];
+                memset(bmp, 0, sizeof(bmp));
+                bmp[0] = 'B'; bmp[1] = 'M';
+                *(uint32_t *)(bmp + 2) = sizeof(bmp);
+                *(uint32_t *)(bmp + 10) = 54u;
+                *(uint32_t *)(bmp + 14) = 40u;
+                *(int32_t *)(bmp + 18) = 1;
+                *(int32_t *)(bmp + 22) = 1;
+                *(uint16_t *)(bmp + 26) = 1;
+                *(uint16_t *)(bmp + 28) = 32;
+                bmp[54] = 0x11; bmp[55] = 0x22; bmp[56] = 0x33; bmp[57] = 0xFF;
+                WriteFile(hb, bmp, sizeof(bmp), &bw, NULL);
+                CloseHandle(hb);
+                /* IWICImagingFactory::CreateDecoderFromFilename is slot 3 */
+                typedef HRESULT (WINAPI *pCreateDecFn)(void *, const WCHAR *, const GUID *, DWORD, DWORD, void **);
+                void *bdec = NULL;
+                hr = ((pCreateDecFn)fvt[3])(fac, bpath, NULL, GENERIC_READ, 1 /* WICDecodeMetadataCacheOnLoad */, &bdec);
+                CHECK(hr == S_OK && bdec != NULL, "CreateDecoderFromFilename(1x1 BMP via FILEFD) hr=0x%lx", (unsigned long)hr);
+                if (bdec) ((pRel)(*(void ***)bdec)[2])(bdec);
+                DeleteFileW(bpath);
+            }
+        }
 
         CloseHandle(hf);
         DeleteFileW(path);
@@ -433,6 +506,29 @@ static void test_metafile_records(void)
     CHECK(ok, "PlayMetaFileRecord(260MiB META_EOF)");
     DeleteDC(dc);
     VirtualFree(buf, 0, MEM_RELEASE);
+
+    /* R1 #7: SetWinMetaFileBits with crafted WMFC rdsize >= 0x80000000 (i386 *2 overflow) must fail cleanly */
+    {
+        BYTE bad[64];
+        memset(bad, 0, sizeof(bad));
+        *(uint16_t *)(bad + 0) = 1;       /* mtType */
+        *(uint16_t *)(bad + 2) = 9;       /* mtHeaderSize */
+        *(uint16_t *)(bad + 4) = 0x0300;  /* mtVersion */
+        *(uint32_t *)(bad + 6) = 32;      /* mtSize (words) */
+        *(uint32_t *)(bad + 18) = 0x80000016u; /* rdsize: *2 wraps to 44 on i386 */
+        *(uint16_t *)(bad + 22) = 0x0626; /* META_ESCAPE */
+        *(uint16_t *)(bad + 24) = 0x000F; /* MFCOMMENT */
+        *(uint16_t *)(bad + 28) = 0x4d57; /* "WM" */
+        *(uint16_t *)(bad + 30) = 0x4346; /* "FC" */
+        *(uint16_t *)(bad + 46) = 1;      /* nchunks */
+        *(uint16_t *)(bad + 50) = 4;      /* csz */
+        *(uint32_t *)(bad + 58) = 4;      /* total */
+        uint16_t sum = 0;
+        for (int i = 0; i < 62; i += 2) sum = (uint16_t)(sum + *(uint16_t *)(bad + i));
+        *(uint16_t *)(bad + 62) = (uint16_t)(0u - sum);
+        HENHMETAFILE hemf = SetWinMetaFileBits(sizeof(bad), bad, NULL, NULL);
+        if (hemf) DeleteEnhMetaFile(hemf); /* either fails or falls back to WMF conversion; must never crash/OOB */
+    }
 }
 
 /* ---- 8. SIB-ALIM-8 D2D1: ID2D1Ink past MAX_ITEMS & ComputeArea past 256K i386 MAX_CLIP_POINTS ---- */
