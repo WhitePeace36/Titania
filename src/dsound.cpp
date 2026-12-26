@@ -1487,17 +1487,17 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         st->res_buf[i] = DSFXR_LOCSOFTWARE;
         st->slots.push_back(FxSlot{ st->descs[i].guidDSFXClass, std::move(box) });
     }
-    undo.end();
-    std::vector<FxSlot> slots;
-    slots.swap(st->slots);
     if (hr != DS_OK_) {
         /* none are created: the effects that would have worked report DSFXR_PRESENT, the failed ones keep their
          * reason; the buffer is left without effects, its previous ones are gone too (Windows; bug: they stayed) */
         for (DWORD i = 0; i < count; i++) if (st->res_buf[i] == DSFXR_LOCSOFTWARE) st->res_buf[i] = DSFXR_PRESENT;
-        release_fx_slots(slots);
     }
     if (results && count) memcpy(results, st->res_buf, res_bytes);
+    undo.end();
+    std::vector<FxSlot> slots;
+    slots.swap(st->slots);
     delete st;
+    if (hr != DS_OK_) release_fx_slots(slots);
     std::vector<FxSlot> old;
     BYTE *copy = nullptr;
     for (FxSlot &s : slots) {
@@ -1565,7 +1565,9 @@ HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *result
 {
     (void)aflags;
     if (primary || !(flags & DSBCAPS_LOCDEFER)) return DSERR_INVALIDCALL;
-    if (count && (!results || !tt_mem_writable(results, (size_t)count * sizeof(DWORD)))) return DSERR_INVALIDPARAM;
+    size_t res_bytes = 0;
+    if (__builtin_mul_overflow((size_t)count, sizeof(DWORD), &res_bytes)) return DSERR_INVALIDPARAM;
+    if (count && (!results || !tt_mem_writable(results, res_bytes))) return DSERR_INVALIDPARAM;
     {
         DsGuard l(dev->lock);
         if (count != fx.size()) return DSERR_INVALIDPARAM;

@@ -263,14 +263,13 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
     if (!tt_mem_readable(path, sizeof(WCHAR)) || !tt_mem_readable(iid, sizeof(GUID)) ||
         !tt_mem_readable(handler, sizeof(void *)))
         return E_POINTER;
-    std::u16string path_copy;
+    char16_t path_buf[4096];
     size_t plen = 0;
     while (plen < 4096) {
         WCHAR ch = 0;
         if (!tt_peek_copy(&ch, path + plen, sizeof(ch))) return E_POINTER;
         if (!ch) break;
-        path_copy.push_back((char16_t)ch);
-        plen++;
+        path_buf[plen++] = (char16_t)ch;
     }
     if (plen == 4096) return E_INVALIDARG;
     if (!tt_probe_com_slots(handler, { 1, 2, 3 }, false)) return E_POINTER;
@@ -279,7 +278,7 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
     if (!hbox) return E_OUTOFMEMORY;
     GUID iid_copy;
     memcpy(&iid_copy, iid, sizeof(iid_copy));
-    AsyncOp *op = new (std::nothrow) AsyncOp(std::move(path_copy), iid_copy, std::move(hbox));
+    AsyncOp *op = new (std::nothrow) AsyncOp(std::u16string(path_buf, plen), iid_copy, std::move(hbox));
     if (!op) return E_OUTOFMEMORY;
     if (params) {
         /* the activation runs later: keep a copy of the parameters (a blob, such as

@@ -138,10 +138,12 @@ struct H14Dmo {
     H14DmoIP ip;
     LONG refs;
     int raise_in_settype;
+    int raise_in_release;
 };
 
 static volatile LONG g_dmo_alive;
 static volatile LONG g_dmo_created;
+static volatile LONG g_dmo_mode; /* 0: idx==2 raises in SetInputType; 1: raises in final Release */
 
 static ULONG WINAPI dmo_addref(IMediaObject *This)
 {
@@ -153,8 +155,11 @@ static ULONG WINAPI dmo_release(IMediaObject *This)
     H14Dmo *d = (H14Dmo *)This;
     ULONG r = (ULONG)InterlockedDecrement(&d->refs);
     if (!r) {
+        int do_raise = d->raise_in_release;
         InterlockedDecrement(&g_dmo_alive);
         free(d);
+        if (do_raise)
+            RaiseException(EXC_H14C_SEH, 0, 0, NULL);
     }
     return r;
 }
@@ -253,7 +258,9 @@ static HRESULT WINAPI cf_create(IClassFactory *This, IUnknown *outer, REFIID rii
     d->ip.parent = d;
     d->refs = 1;
     LONG idx = InterlockedIncrement(&g_dmo_created);
-    d->raise_in_settype = (idx == 2); /* 2nd instance unwinds via SEH */
+    LONG mode = InterlockedCompareExchange(&g_dmo_mode, 0, 0);
+    d->raise_in_settype = (mode == 0 && idx == 2); /* 2nd instance unwinds via SEH */
+    d->raise_in_release = (mode == 1);             /* unwinds via SEH on final Release */
     InterlockedIncrement(&g_dmo_alive);
     HRESULT hr = dmo_qi((IMediaObject *)d, riid, out);
     dmo_release((IMediaObject *)d);
@@ -477,12 +484,44 @@ static void test_h14c12_setfx(void)
         two[1].guidDSFXClass = MY_CLSID_H14C_DMO;
         InterlockedExchange(&g_dmo_alive, 0);
         InterlockedExchange(&g_dmo_created, 0);
+        InterlockedExchange(&g_dmo_mode, 0);
 
         caught = CATCH_EXC(IDirectSoundBuffer8_SetFX(b8, 2, two, two_res));
         CHECK(caught && g_last_exc == EXC_H14C_SEH, "H14C-12: SetFX SEH unwind caught=%d exc=0x%08lx", caught, (unsigned long)g_last_exc);
         CHECK(InterlockedCompareExchange(&g_dmo_alive, 0, 0) == 0,
               "H14C-12: SetFX SEH unwind leaked DMO COM ref (alive=%ld)", (long)g_dmo_alive);
+
+        /* Failure-cleanup SEH unwind: effect #0 raises SEH in Release when effect #1 is unknown CLSID */
+        two[1].guidDSFXClass = GUID_NULL;
+        two_res[0] = two_res[1] = 0;
+        InterlockedExchange(&g_dmo_alive, 0);
+        InterlockedExchange(&g_dmo_created, 0);
+        InterlockedExchange(&g_dmo_mode, 1);
+        caught = CATCH_EXC(IDirectSoundBuffer8_SetFX(b8, 2, two, two_res));
+        CHECK(caught && g_last_exc == EXC_H14C_SEH && two_res[0] == DSFXR_PRESENT && two_res[1] == DSFXR_UNKNOWN,
+              "H14C-12: SetFX failure-cleanup Release SEH caught=%d exc=0x%08lx r0=%lu r1=%lu",
+              caught, (unsigned long)g_last_exc, (unsigned long)two_res[0], (unsigned long)two_res[1]);
+        CHECK(InterlockedCompareExchange(&g_dmo_alive, 0, 0) == 0,
+              "H14C-12: SetFX failure-cleanup alive=%ld", (long)g_dmo_alive);
+        InterlockedExchange(&g_dmo_mode, 0);
         CoRevokeClassObject(reg_cookie);
+    }
+
+    /* AcquireResources probes & i386 count*sizeof(DWORD) overflow guard on LOCDEFER buffer */
+    DSBUFFERDESC ld = d;
+    ld.dwFlags = DSBCAPS_CTRLFX | DSBCAPS_LOCDEFER;
+    IDirectSoundBuffer *lb = NULL;
+    IDirectSoundBuffer8 *lb8 = NULL;
+    if (IDirectSound8_CreateSoundBuffer(ds, &ld, &lb, NULL) == DS_OK && lb) {
+        if (IDirectSoundBuffer_QueryInterface(lb, &MY_IID_IDirectSoundBuffer8, (void **)&lb8) == DS_OK && lb8) {
+            CHECK(IDirectSoundBuffer8_SetFX(lb8, 1, &ed, &res) == DS_OK, "H14C-12: LOCDEFER SetFX");
+            caught = CATCH_EXC(hr = IDirectSoundBuffer8_AcquireResources(lb8, 0, 1, (DWORD *)g_noaccess));
+            CHECK(!caught && hr == DSERR_INVALIDPARAM, "H14C-12: AcquireResources(NOACCESS results) caught=%d hr=0x%08lx", caught, (unsigned long)hr);
+            hr = IDirectSoundBuffer8_AcquireResources(lb8, 0, 0x40000001u, &res);
+            CHECK(hr == DSERR_INVALIDPARAM, "H14C-12: AcquireResources(overflow count) hr=0x%08lx", (unsigned long)hr);
+            IDirectSoundBuffer8_Release(lb8);
+        }
+        IDirectSoundBuffer_Release(lb);
     }
 
     IDirectSoundBuffer8_Release(b8);
@@ -776,9 +815,13 @@ static void test_h14c9_mmdevapi(void)
             caught = CATCH_EXC(hr = IActivateAudioInterfaceAsyncOperation_GetActivateResult(op, &r2, (IUnknown **)g_noaccess));
             CHECK(!caught && hr == E_POINTER, "H14C-9: GetActivateResult(NOACCESS out) caught=%d hr=0x%08lx", caught, (unsigned long)hr);
 
-            /* Wait until worker releases its op ref (or just test Release with mode=2) */
-            for (int i = 0; i < 50 && ah.refs > 2; i++) Sleep(5);
-            ah.mode = 2; /* Raise SEH when Release drops refs from 2 -> 1 */
+            /* Wait until worker thread drops its reference on op (op refcount reaches 1) before arming mode=2 */
+            for (int i = 0; i < 200; i++) {
+                IActivateAudioInterfaceAsyncOperation_AddRef(op);
+                if (IActivateAudioInterfaceAsyncOperation_Release(op) == 1) break;
+                Sleep(5);
+            }
+            ah.mode = 2; /* Raise SEH when Release drops ah.refs from 2 -> 1 */
             caught = CATCH_EXC(IActivateAudioInterfaceAsyncOperation_Release(op));
             CHECK(caught && g_last_exc == EXC_H14C_SEH && ah.refs == 1,
                   "H14C-9: AsyncOp::Release(handler SEH) caught=%d exc=0x%08lx refs=%ld",
