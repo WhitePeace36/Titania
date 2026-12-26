@@ -4902,11 +4902,13 @@ HRESULT WINAPI AviGetFrameImpl::SetFormat(BITMAPINFOHEADER_ *lpbi, void *lpBits,
     { tt::AppCall app; hr = st->ReadFormat((LONG)si.dwStart, nullptr, &fmt_sz); }
     if (hr != AVIERR_OK_ || fmt_sz < (LONG)sizeof(BITMAPINFOHEADER_) || (size_t)fmt_sz > MAX_FORMAT_SIZE)
         return AVIERR_BADFORMAT_;
-    uint8_t *fmt_raw = (uint8_t *)malloc((size_t)fmt_sz);
+    const LONG alloc_sz = fmt_sz;
+    uint8_t *fmt_raw = (uint8_t *)malloc((size_t)alloc_sz);
     if (!fmt_raw) return AVIERR_MEMORY_;
     self_refs.hold(fmt_raw, free);
     { tt::AppCall app; hr = st->ReadFormat((LONG)si.dwStart, fmt_raw, &fmt_sz); }
-    if (hr != AVIERR_OK_ || fmt_sz < (LONG)sizeof(BITMAPINFOHEADER_)) return hr != AVIERR_OK_ ? hr : AVIERR_BADFORMAT_;
+    if (hr != AVIERR_OK_ || fmt_sz < (LONG)sizeof(BITMAPINFOHEADER_) || fmt_sz > alloc_sz)
+        return hr != AVIERR_OK_ ? hr : AVIERR_BADFORMAT_;
     std::vector<uint8_t> fmt(fmt_raw, fmt_raw + (size_t)fmt_sz);
     self_refs.undo(fmt_raw);
 

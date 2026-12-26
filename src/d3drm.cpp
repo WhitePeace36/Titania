@@ -2660,19 +2660,46 @@ public:
         size_t nverts = 0;
         if (nums.size() < 2 || !x_to_count(nums[0], 0x100000u, nverts)) return D3DRMERR_BADFILE_;
         if (nverts > (nums.size() - 2u) / 3u) return D3DRMERR_BADFILE_;
-        std::vector<D3DVECTOR_> verts(nverts);
+        struct LoadXState {
+            std::vector<D3DVECTOR_> verts;
+            std::vector<LoadedFace> lfaces;
+            std::vector<D3DVECTOR_> norms;
+            std::vector<UvPair> uvs;
+            std::vector<LoadedMat> lmats;
+            ~LoadXState()
+            {
+                for (auto &lm : lmats) {
+                    if (lm.mat) lm.mat->Release();
+                    if (lm.tex) lm.tex->dec();
+                }
+            }
+        };
+        auto *xs = new (std::nothrow) LoadXState();
+        if (!xs) return E_OUTOFMEMORY;
+        tt::UnwindUndo xs_undo(xs, [](void *p) { delete static_cast<LoadXState *>(p); });
+        auto &verts = xs->verts;
+        auto &lfaces = xs->lfaces;
+        auto &norms = xs->norms;
+        auto &uvs = xs->uvs;
+        auto &lmats = xs->lmats;
+        auto finish = [&](HRESULT r) -> HRESULT {
+            xs_undo.end();
+            delete xs;
+            return r;
+        };
+        verts.resize(nverts);
         for (size_t i = 0; i < nverts; i++) {
             verts[i] = { (D3DVALUE)nums[1u + i * 3u], (D3DVALUE)nums[1u + i * 3u + 1u], (D3DVALUE)nums[1u + i * 3u + 2u] };
         }
         size_t pos = 1u + nverts * 3u;
         size_t nfaces = 0;
-        if (pos >= nums.size() || !x_to_count(nums[pos++], 0x100000u, nfaces)) return D3DRMERR_BADFILE_;
-        if (nfaces > nums.size() - pos) return D3DRMERR_BADFILE_;
-        std::vector<LoadedFace> lfaces(nfaces);
+        if (pos >= nums.size() || !x_to_count(nums[pos++], 0x100000u, nfaces)) return finish(D3DRMERR_BADFILE_);
+        if (nfaces > nums.size() - pos) return finish(D3DRMERR_BADFILE_);
+        lfaces.resize(nfaces);
         for (size_t f = 0; f < nfaces; f++) {
             size_t nv = 0;
-            if (pos >= nums.size() || !x_to_count(nums[pos++], 0x10000u, nv)) return D3DRMERR_BADFILE_;
-            if (nv > nums.size() - pos) return D3DRMERR_BADFILE_;
+            if (pos >= nums.size() || !x_to_count(nums[pos++], 0x10000u, nv)) return finish(D3DRMERR_BADFILE_);
+            if (nv > nums.size() - pos) return finish(D3DRMERR_BADFILE_);
             lfaces[f].vidx.resize(nv);
             for (size_t k = 0; k < nv; k++) {
                 DWORD vi = 0;
@@ -2680,14 +2707,8 @@ public:
             }
         }
         /* Optional child blocks: MeshNormals, MeshTextureCoords, MeshMaterialList */
-        std::vector<D3DVECTOR_> norms;
         bool has_norms = false;
-        std::vector<UvPair> uvs(nverts, { 0.0f, 0.0f });
-        std::vector<LoadedMat> lmats;
-        auto cleanup_lmats = [&]() {
-            for (auto &lm : lmats) { if (lm.mat) lm.mat->Release(); if (lm.tex) lm.tex->dec(); }
-            lmats.clear();
-        };
+        uvs.assign(nverts, { 0.0f, 0.0f });
         for (const auto &ch : node.children) {
             if (ch.is_ref) continue;
             if (strcasecmp(ch.type.c_str(), "MeshNormals") == 0) {
@@ -2733,7 +2754,7 @@ public:
                             lm.color = make_rgba((D3DVALUE)mn[0], (D3DVALUE)mn[1], (D3DVALUE)mn[2], (D3DVALUE)mn[3]);
                         D3DVALUE power = mn.size() >= 5 ? (D3DVALUE)mn[4] : 0.0f;
                         auto *mat = new (std::nothrow) D3DRMMaterial(power);
-                        if (!mat) { cleanup_lmats(); return E_OUTOFMEMORY; }
+                        if (!mat) return finish(E_OUTOFMEMORY);
                         if (mn.size() >= 8) mat->SetSpecular((D3DVALUE)mn[5], (D3DVALUE)mn[6], (D3DVALUE)mn[7]);
                         if (mn.size() >= 11) mat->SetEmissive((D3DVALUE)mn[8], (D3DVALUE)mn[9], (D3DVALUE)mn[10]);
                         lm.mat = mat;
@@ -2752,7 +2773,7 @@ public:
                                     mat_undo.end();
                                     if (SUCCEEDED(thr) && tex) {
                                         lm.tex = new (std::nothrow) RefBox(tex);
-                                        if (!lm.tex) tex->Release();
+                                        if (!lm.tex) tt::com_release_safe(tex);
                                     }
                                     break;
                                 }
@@ -2819,8 +2840,7 @@ public:
             auto *face = new (std::nothrow) D3DRMFace();
             if (!face) {
                 for (auto *f : new_faces) f->Release();
-                cleanup_lmats();
-                return E_OUTOFMEMORY;
+                return finish(E_OUTOFMEMORY);
             }
             for (size_t k = 0; k < lf.vidx.size(); k++) {
                 DWORD vi = lf.vidx[k], ni = k < lf.nidx.size() ? lf.nidx[k] : vi;
@@ -2888,45 +2908,48 @@ public:
         if (oom) {
             for (auto *f : new_faces) if (f) f->Release();
             new_face_boxes.clear();
-            cleanup_lmats();
-            return E_OUTOFMEMORY;
+            return finish(E_OUTOFMEMORY);
         }
         if (!node.name.empty()) st_.set_name(node.name.c_str());
-        return D3DRM_OK_;
+        return finish(D3DRM_OK_);
     }
 
     HRESULT load_impl(void *source, void *obj_id, D3DRMLOADOPTIONS flags, void *tex_cb, void *tex_ctx)
     {
         if (tex_cb && !tt_code_callable(tex_cb)) return D3DRMERR_BADVALUE_;
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMMeshBuilder *>(p)->release(); });
         addref();
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMMeshBuilder *>(p)->release(); });
         auto *roots = new (std::nothrow) std::vector<XNode>();
         if (!roots) { self_undo.end(); release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
         HRESULT hr;
         {
             XBuf buf;
             hr = xfile_read_source(source, flags, buf);
             if (SUCCEEDED(hr)) hr = xfile_parse(buf.data, buf.len, *roots);
         }
-        if (FAILED(hr)) { delete roots; self_undo.end(); release(); return hr; }
+        if (FAILED(hr)) { roots_undo.end(); delete roots; self_undo.end(); release(); return hr; }
         const char *by_name = nullptr;
         std::string name_buf;
         bool by_pos = false;
         DWORD pos_rem = 0;
         if ((flags & D3DRMLOAD_BYNAME_) && obj_id) {
             size_t n = 0;
-            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) { delete roots; self_undo.end(); release(); return E_INVALIDARG; }
+            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) {
+                roots_undo.end(); delete roots; self_undo.end(); release(); return E_INVALIDARG;
+            }
             name_buf.assign((const char *)obj_id, n);
             by_name = name_buf.c_str();
         } else if ((flags & D3DRMLOAD_BYPOSITION_) && obj_id) {
-            if (!tt_mem_readable(obj_id, sizeof(DWORD))) { delete roots; self_undo.end(); release(); return E_INVALIDARG; }
+            if (!tt_mem_readable(obj_id, sizeof(DWORD))) {
+                roots_undo.end(); delete roots; self_undo.end(); release(); return E_INVALIDARG;
+            }
             pos_rem = *(const DWORD *)obj_id;
             by_pos = true;
         }
         const XNode *hit = xfile_find_node(*roots, "Mesh", by_name, by_pos, pos_rem);
         name_buf.clear(); name_buf.shrink_to_fit();
-        if (!hit) { delete roots; self_undo.end(); release(); return D3DRMERR_NOTFOUND_; }
-        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
+        if (!hit) { roots_undo.end(); delete roots; self_undo.end(); release(); return D3DRMERR_NOTFOUND_; }
         hr = load_xnode(*hit, (D3DRMLOADTEXTURECALLBACK_)tex_cb, tex_ctx);
         roots_undo.end();
         delete roots;
@@ -4077,15 +4100,19 @@ public:
             } else if (strcasecmp(ch.type.c_str(), "Mesh") == 0) {
                 auto *mb = new (std::nothrow) D3DRMMeshBuilder();
                 if (!mb) return E_OUTOFMEMORY;
+                tt::UnwindUndo mb_undo(mb, [](void *p) { static_cast<D3DRMMeshBuilder *>(p)->release(); });
                 HRESULT hr = mb->load_xnode(ch, tex_cb, tex_ctx);
                 if (SUCCEEDED(hr)) add_visual(&mb->i2);
+                mb_undo.end();
                 mb->release();
                 if (FAILED(hr)) return hr;
             } else if (strcasecmp(ch.type.c_str(), "Frame") == 0) {
                 auto *cf = new (std::nothrow) D3DRMFrame();
                 if (!cf) return E_OUTOFMEMORY;
+                tt::UnwindUndo cf_undo(cf, [](void *p) { static_cast<D3DRMFrame *>(p)->release(); });
                 HRESULT hr = cf->load_xnode(ch, tex_cb, tex_ctx, named, depth + 1);
                 if (SUCCEEDED(hr)) add_child(&cf->i2);
+                cf_undo.end();
                 cf->release();
                 if (FAILED(hr)) return hr;
             }
@@ -4095,28 +4122,33 @@ public:
     HRESULT load_impl(void *source, void *obj_id, D3DRMLOADOPTIONS flags, void *tex_cb, void *tex_ctx)
     {
         if (tex_cb && !tt_code_callable(tex_cb)) return D3DRMERR_BADVALUE_;
-        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMFrame *>(p)->release(); });
         addref();
+        tt::UnwindUndo self_undo(this, [](void *p) { static_cast<D3DRMFrame *>(p)->release(); });
         auto *roots = new (std::nothrow) std::vector<XNode>();
         if (!roots) { self_undo.end(); release(); return E_OUTOFMEMORY; }
+        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
         HRESULT hr;
         {
             XBuf buf;
             hr = xfile_read_source(source, flags, buf);
             if (SUCCEEDED(hr)) hr = xfile_parse(buf.data, buf.len, *roots);
         }
-        if (FAILED(hr)) { delete roots; self_undo.end(); release(); return hr; }
+        if (FAILED(hr)) { roots_undo.end(); delete roots; self_undo.end(); release(); return hr; }
         const char *by_name = nullptr;
         std::string name_buf;
         bool by_pos = false;
         DWORD orig_pos = 0, pos_rem = 0;
         if ((flags & D3DRMLOAD_BYNAME_) && obj_id) {
             size_t n = 0;
-            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) { delete roots; self_undo.end(); release(); return E_INVALIDARG; }
+            if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) {
+                roots_undo.end(); delete roots; self_undo.end(); release(); return E_INVALIDARG;
+            }
             name_buf.assign((const char *)obj_id, n);
             by_name = name_buf.c_str();
         } else if ((flags & D3DRMLOAD_BYPOSITION_) && obj_id) {
-            if (!tt_mem_readable(obj_id, sizeof(DWORD))) { delete roots; self_undo.end(); release(); return E_INVALIDARG; }
+            if (!tt_mem_readable(obj_id, sizeof(DWORD))) {
+                roots_undo.end(); delete roots; self_undo.end(); release(); return E_INVALIDARG;
+            }
             orig_pos = *(const DWORD *)obj_id;
             pos_rem = orig_pos;
             by_pos = true;
@@ -4125,7 +4157,6 @@ public:
         DWORD pos2 = orig_pos;
         const XNode *ms = fr ? nullptr : xfile_find_node(*roots, "Mesh", by_name, by_pos, pos2);
         name_buf.clear(); name_buf.shrink_to_fit();
-        tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
         if (fr) {
             hr = load_xnode(*fr, (D3DRMLOADTEXTURECALLBACK_)tex_cb, tex_ctx, nullptr);
         } else if (ms) {
@@ -7410,21 +7441,25 @@ public:
         auto *roots = new (std::nothrow) std::vector<XNode>();
         auto *named = new (std::nothrow) std::vector<std::pair<std::string, tt::IUnknown *>>();
         if (!roots || !named) { delete roots; delete named; return E_OUTOFMEMORY; }
-        HRESULT hr;
-        {
-            XBuf buf;
-            hr = xfile_read_source(source, flags, buf);
-            if (SUCCEEDED(hr)) hr = xfile_parse(buf.data, buf.len, *roots);
-        }
-        if (FAILED(hr)) { delete roots; delete named; return hr; }
-        auto load_cb = (D3DRMLOADCALLBACK_)load_cb_raw;
-        auto tex_cb = (D3DRMLOADTEXTURECALLBACK_)tex_cb_raw;
         tt::UnwindUndo roots_undo(roots, [](void *p) { delete static_cast<std::vector<XNode> *>(p); }, true);
         tt::UnwindUndo named_undo(named, [](void *p) {
             auto *v = static_cast<std::vector<std::pair<std::string, tt::IUnknown *>> *>(p);
             for (auto &kv : *v) if (kv.second) kv.second->Release();
             delete v;
         });
+        HRESULT hr;
+        {
+            XBuf buf;
+            hr = xfile_read_source(source, flags, buf);
+            if (SUCCEEDED(hr)) hr = xfile_parse(buf.data, buf.len, *roots);
+        }
+        if (FAILED(hr)) {
+            named_undo.end(); delete named;
+            roots_undo.end(); delete roots;
+            return hr;
+        }
+        auto load_cb = (D3DRMLOADCALLBACK_)load_cb_raw;
+        auto tex_cb = (D3DRMLOADTEXTURECALLBACK_)tex_cb_raw;
         for (const auto &node : *roots) {
             if (node.is_ref) continue;
             if (strcasecmp(node.type.c_str(), "Mesh") == 0) {

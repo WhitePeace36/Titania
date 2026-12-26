@@ -1307,11 +1307,11 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
             desc_copy->fixup();
             DP8AddressObj *sender = dp8addr_create_obj();
             DP8AddressObj *dev = dp8addr_create_obj();
-            tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });
             dp8net_AddRef(s);
+            tt::UnwindUndo self_undo(s, [](void *p) { dp8net_Release((DP8NetObj *)p); });
             tt::UnwindUndo desc_undo(desc_copy, [](void *p) { delete static_cast<DP8AppDescCopy *>(p); }, true);
-            tt::UnwindUndo snd_undo(sender, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); }, true);
-            tt::UnwindUndo dev_undo(dev, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); }, true);
+            tt::UnwindUndo snd_undo(sender, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); });
+            tt::UnwindUndo dev_undo(dev, [](void *p) { if (p) dp8addr_Release((DP8AddressObj *)p); });
             if (sender && dev) {
                 static const char16_t k_lo[] = u"127.0.0.1";
                 dp8addr_add_comp_locked(sender, "provider", &CLSID_DP8SP_TCPIP_, sizeof(GUID), DPNA_DATATYPE_GUID_);

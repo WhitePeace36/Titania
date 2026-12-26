@@ -295,8 +295,12 @@ typedef struct {
     ULONG   (WINAPI *Release)(MockAviStream_t *);
     HRESULT (WINAPI *Create)(MockAviStream_t *, LPARAM, LPARAM);
     HRESULT (WINAPI *Info)(MockAviStream_t *, AVISTREAMINFOW_t *, LONG);
+    LONG    (WINAPI *FindSample)(MockAviStream_t *, LONG, LONG);
+    HRESULT (WINAPI *ReadFormat)(MockAviStream_t *, LONG, void *, LONG *);
+    HRESULT (WINAPI *SetFormat)(MockAviStream_t *, LONG, void *, LONG);
+    HRESULT (WINAPI *Read)(MockAviStream_t *, LONG, LONG, void *, LONG, LONG *, LONG *);
 } MockAviStreamVtbl_t;
-struct MockAviStream_t { const MockAviStreamVtbl_t *lpVtbl; LONG ref; IAVIFile_t *parent_to_drop; int info_calls; };
+struct MockAviStream_t { const MockAviStreamVtbl_t *lpVtbl; LONG ref; IAVIFile_t *parent_to_drop; int info_calls; int grow_fmt; int read_fmt_calls; };
 
 static HRESULT WINAPI mas_qi(MockAviStream_t *s, REFIID iid, void **o) { (void)iid; *o = s; InterlockedIncrement(&s->ref); return S_OK; }
 static ULONG WINAPI mas_ar(MockAviStream_t *s) { return (ULONG)InterlockedIncrement(&s->ref); }
@@ -317,7 +321,31 @@ static HRESULT WINAPI mas_info(MockAviStream_t *s, AVISTREAMINFOW_t *psi, LONG s
     }
     return S_OK;
 }
-static const MockAviStreamVtbl_t g_mas_vtbl = { mas_qi, mas_ar, mas_rel, mas_create, mas_info };
+static LONG WINAPI mas_find_sample(MockAviStream_t *s, LONG pos, LONG flags) { (void)s; (void)flags; return pos; }
+static HRESULT WINAPI mas_read_format(MockAviStream_t *s, LONG pos, void *buf, LONG *pcb)
+{
+    (void)pos;
+    s->read_fmt_calls++;
+    if (!pcb) return E_POINTER;
+    if (!buf) {
+        *pcb = (LONG)sizeof(BITMAPINFOHEADER);
+        return S_OK;
+    }
+    BITMAPINFOHEADER bih;
+    memset(&bih, 0, sizeof(bih));
+    bih.biSize = sizeof(bih);
+    bih.biWidth = 16;
+    bih.biHeight = 16;
+    bih.biPlanes = 1;
+    bih.biBitCount = 24;
+    if (*pcb >= (LONG)sizeof(bih)) memcpy(buf, &bih, sizeof(bih));
+    /* Adversarial guest stream reports a much larger format size on the second call */
+    if (s->grow_fmt) *pcb = 4096;
+    return S_OK;
+}
+static HRESULT WINAPI mas_set_format(MockAviStream_t *s, LONG pos, void *buf, LONG cb) { (void)s; (void)pos; (void)buf; (void)cb; return E_NOTIMPL; }
+static HRESULT WINAPI mas_read(MockAviStream_t *s, LONG a, LONG b, void *c, LONG d, LONG *e, LONG *f) { (void)s; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return E_NOTIMPL; }
+static const MockAviStreamVtbl_t g_mas_vtbl = { mas_qi, mas_ar, mas_rel, mas_create, mas_info, mas_find_sample, mas_read_format, mas_set_format, mas_read };
 
 static void test_avifil32(void)
 {
@@ -327,13 +355,15 @@ static void test_avifil32(void)
     typedef void (WINAPI *pAVIFileInit)(void);
     typedef void (WINAPI *pAVIFileExit)(void);
     typedef HRESULT (WINAPI *pAVIMakeFileFromStreams)(IAVIFile_t **, int, void **);
+    typedef void *(WINAPI *pAVIStreamGetFrameOpen)(void *, void *);
     pAVIFileInit init_fn = (pAVIFileInit)GetProcAddress(hm, "AVIFileInit");
     pAVIFileExit exit_fn = (pAVIFileExit)GetProcAddress(hm, "AVIFileExit");
     pAVIMakeFileFromStreams mk_fn = (pAVIMakeFileFromStreams)GetProcAddress(hm, "AVIMakeFileFromStreams");
+    pAVIStreamGetFrameOpen gfo_fn = (pAVIStreamGetFrameOpen)GetProcAddress(hm, "AVIStreamGetFrameOpen");
     if (!init_fn || !mk_fn) return;
     init_fn();
-    MockAviStream_t s1 = { &g_mas_vtbl, 1, NULL, 0 };
-    MockAviStream_t s2 = { &g_mas_vtbl, 1, NULL, 0 };
+    MockAviStream_t s1 = { &g_mas_vtbl, 1, NULL, 0, 0, 0 };
+    MockAviStream_t s2 = { &g_mas_vtbl, 1, NULL, 0, 0, 0 };
     void *arr[2] = { &s1, &s2 };
     IAVIFile_t *f = NULL;
     HRESULT hr = mk_fn(&f, 2, arr);
@@ -347,6 +377,13 @@ static void test_avifil32(void)
         CHECK(hr == S_OK && s1.info_calls == 1 && s2.info_calls == 1,
               "TmpFileImpl::Info self-pin: hr=%#lx s1=%d s2=%d", (unsigned long)hr, s1.info_calls, s2.info_calls);
         CHECK(s1.ref == 1 && s2.ref == 1, "TmpFileImpl released cleanly: s1.ref=%ld s2.ref=%ld", s1.ref, s2.ref);
+    }
+    if (gfo_fn) {
+        /* Review fix: GetFrameImpl::SetFormat must reject fmt_sz > alloc_sz from 2nd ReadFormat */
+        MockAviStream_t gs = { &g_mas_vtbl, 1, NULL, 0, 1, 0 };
+        void *gf = gfo_fn(&gs, NULL);
+        CHECK(gf == NULL && gs.read_fmt_calls == 2 && gs.ref == 1,
+              "avifil32 SetFormat fmt_sz growth rejected: gf=%p calls=%d ref=%ld", gf, gs.read_fmt_calls, gs.ref);
     }
     if (exit_fn) exit_fn();
 }
@@ -860,6 +897,51 @@ static void test_dplay(void)
 static const GUID kIID_ID3DRM3 = { 0x4516ec83, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
 static const GUID kIID_ID3DRMMeshBuilder3 = { 0x4516ec82, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
 
+static jmp_buf g_d3drm_jb;
+static volatile int g_d3drm_armed = 0;
+static volatile DWORD g_d3drm_exc = 0;
+static LONG CALLBACK d3drm_veh(EXCEPTION_POINTERS *ep)
+{
+    if (g_d3drm_armed && (ep->ExceptionRecord->ExceptionCode == 0xE0140001u ||
+                          ep->ExceptionRecord->ExceptionCode == 0xE0140002u)) {
+        g_d3drm_exc = ep->ExceptionRecord->ExceptionCode;
+        g_d3drm_armed = 0;
+        longjmp(g_d3drm_jb, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+typedef struct UnwindStream_t UnwindStream_t;
+typedef struct {
+    HRESULT (WINAPI *QI)(UnwindStream_t *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(UnwindStream_t *);
+    ULONG   (WINAPI *Release)(UnwindStream_t *);
+    HRESULT (WINAPI *Read)(UnwindStream_t *, void *, ULONG, ULONG *);
+} UnwindStreamVtbl_t;
+struct UnwindStream_t { const UnwindStreamVtbl_t *lpVtbl; LONG ref; int read_calls; };
+static HRESULT WINAPI us_qi(UnwindStream_t *s, REFIID iid, void **o) { (void)iid; *o = s; InterlockedIncrement(&s->ref); return S_OK; }
+static ULONG WINAPI us_ar(UnwindStream_t *s) { return (ULONG)InterlockedIncrement(&s->ref); }
+static ULONG WINAPI us_rel(UnwindStream_t *s) { return (ULONG)InterlockedDecrement(&s->ref); }
+static HRESULT WINAPI us_read(UnwindStream_t *s, void *pv, ULONG cb, ULONG *got)
+{
+    (void)pv; (void)cb;
+    s->read_calls++;
+    if (got) *got = 0;
+    RaiseException(0xE0140001u, 0, 0, NULL);
+    return E_FAIL;
+}
+static const UnwindStreamVtbl_t g_us_vtbl = { us_qi, us_ar, us_rel, us_read };
+
+static int g_d3drm_texcb_calls = 0;
+static HRESULT WINAPI d3drm_unwind_tex_cb(char *name, void *ctx, void **tex_out)
+{
+    (void)name; (void)ctx;
+    g_d3drm_texcb_calls++;
+    if (tex_out) *tex_out = NULL;
+    RaiseException(0xE0140002u, 0, 0, NULL);
+    return E_FAIL;
+}
+
 static void test_d3drm(BYTE *nx_buf)
 {
     HMODULE hm = LoadLibraryA("d3drm.dll");
@@ -900,6 +982,44 @@ static void test_d3drm(BYTE *nx_buf)
         /* Non-executable tex_cb must be rejected cleanly */
         hr = drm3->lpVtbl->Load(drm3, &mem, NULL, iids, 1, 2 /* D3DRMLOAD_FROMMEMORY */, NULL, NULL, nx_buf, NULL, NULL);
         CHECK(FAILED(hr), "H14P6B-31 d3drm Load must reject NX tex_cb hr=%#lx", (unsigned long)hr);
+
+        /* Review fix: SEH unwind out of IStream::Read & tex_cb must unwind roots/named/load_xnode cleanly */
+        PVOID veh = AddVectoredExceptionHandler(1, d3drm_veh);
+        if (veh) {
+            UnwindStream_t us = { &g_us_vtbl, 1, 0 };
+            int unwound = 0;
+            g_d3drm_exc = 0;
+            if (setjmp(g_d3drm_jb) == 0) {
+                g_d3drm_armed = 1;
+                (void)drm3->lpVtbl->Load(drm3, &us, NULL, iids, 1, 4 /* D3DRMLOAD_FROMSTREAM */, NULL, NULL, NULL, NULL, NULL);
+                g_d3drm_armed = 0;
+            } else {
+                unwound = 1;
+            }
+            CHECK(unwound && g_d3drm_exc == 0xE0140001u && us.read_calls == 1,
+                  "d3drm Load FROMSTREAM unwind: u=%d exc=%#lx calls=%d", unwound, (unsigned long)g_d3drm_exc, us.read_calls);
+
+            const char xmat[] =
+                "xof 0302txt 0032\n"
+                "Frame f { Mesh m { 3; 0.0;0.0;0.0;, 1.0;0.0;0.0;, 0.0;1.0;0.0;; 1; 3;0,1,2;; "
+                "MeshMaterialList { 1; 1; 0; Material { 1.0;1.0;1.0;1.0;; 0.0; 0.0;0.0;0.0;; 0.0;0.0;0.0;; "
+                "TextureFilename { \"tex.bmp\"; } } } } }\n";
+            struct { const void *ptr; DWORD size; } mem2 = { xmat, (DWORD)(sizeof(xmat) - 1) };
+            unwound = 0;
+            g_d3drm_exc = 0;
+            g_d3drm_texcb_calls = 0;
+            if (setjmp(g_d3drm_jb) == 0) {
+                g_d3drm_armed = 1;
+                (void)drm3->lpVtbl->Load(drm3, &mem2, NULL, iids, 1, 2 /* D3DRMLOAD_FROMMEMORY */,
+                                         NULL, NULL, (void *)d3drm_unwind_tex_cb, NULL, NULL);
+                g_d3drm_armed = 0;
+            } else {
+                unwound = 1;
+            }
+            CHECK(unwound && g_d3drm_exc == 0xE0140002u && g_d3drm_texcb_calls == 1,
+                  "d3drm Load tex_cb unwind: u=%d exc=%#lx calls=%d", unwound, (unsigned long)g_d3drm_exc, g_d3drm_texcb_calls);
+            RemoveVectoredExceptionHandler(veh);
+        }
         drm3->lpVtbl->Release(drm3);
     }
     IUnknown_Release(drm1);
