@@ -457,9 +457,19 @@ static LONG WINAPI trap_veh(EXCEPTION_POINTERS *ep)
 
 static DWORD WINAPI trap_worker(void *arg)
 {
-    (void)arg;
+    int zero_gs = (int)(intptr_t)arg;
     while (!InterlockedCompareExchange(&g_trap_stop, 0, 0)) {
+#ifdef __x86_64__
+        if (zero_gs) {
+            /* Zero %gs base via push/pop %gs before int3 so tt_trap_entry/tt_sig_wait run with %gs=0 (rev R1 #1) */
+            __asm__ volatile("push %%gs; pop %%gs; int3" ::: "memory");
+        } else {
+            __asm__ volatile("int3");
+        }
+#else
+        (void)zero_gs;
         __asm__ volatile("int3");
+#endif
     }
     return 0;
 }
@@ -468,27 +478,32 @@ static void test_h18b2_sig_suspend_under_trap(void)
 {
     PVOID vh = AddVectoredExceptionHandler(1, trap_veh);
     CHECK(vh != NULL, "AddVectoredExceptionHandler trap_veh");
-    g_trap_stop = 0;
-    g_trap_hits = 0;
-    HANDLE th = CreateThread(NULL, 0, trap_worker, NULL, 0, NULL);
-    CHECK(th != NULL, "CreateThread trap_worker");
-    if (th) {
-        while (InterlockedCompareExchange(&g_trap_hits, 0, 0) < 10) Sleep(1);
-        for (int i = 0; i < 40; i++) {
-            DWORD sc = SuspendThread(th);
-            CHECK(sc != (DWORD)-1, "SuspendThread during int3 traps");
-            CONTEXT ctx;
-            memset(&ctx, 0, sizeof ctx);
-            ctx.ContextFlags = CONTEXT_CONTROL;
-            CHECK(GetThreadContext(th, &ctx), "GetThreadContext during int3 traps");
-            CHECK(ResumeThread(th) != (DWORD)-1, "ResumeThread during int3 traps");
+    for (int mode = 0; mode < 2; mode++) {
+#ifndef __x86_64__
+        if (mode == 1) break;
+#endif
+        g_trap_stop = 0;
+        g_trap_hits = 0;
+        HANDLE th = CreateThread(NULL, 0, trap_worker, (void *)(intptr_t)mode, 0, NULL);
+        CHECK(th != NULL, "CreateThread trap_worker");
+        if (th) {
+            while (InterlockedCompareExchange(&g_trap_hits, 0, 0) < 10) Sleep(1);
+            for (int i = 0; i < 40; i++) {
+                DWORD sc = SuspendThread(th);
+                CHECK(sc != (DWORD)-1, "SuspendThread during int3 traps");
+                CONTEXT ctx;
+                memset(&ctx, 0, sizeof ctx);
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                CHECK(GetThreadContext(th, &ctx), "GetThreadContext during int3 traps");
+                CHECK(ResumeThread(th) != (DWORD)-1, "ResumeThread during int3 traps");
+            }
+            InterlockedExchange(&g_trap_stop, 1);
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "trap_worker exited cleanly");
+            CloseHandle(th);
         }
-        InterlockedExchange(&g_trap_stop, 1);
-        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "trap_worker exited cleanly");
-        CloseHandle(th);
+        CHECK(g_trap_hits >= 10, "trap_worker hit int3 traps");
     }
     if (vh) RemoveVectoredExceptionHandler(vh);
-    CHECK(g_trap_hits >= 10, "trap_worker hit int3 traps");
 }
 
 int main(void)

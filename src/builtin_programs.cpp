@@ -1065,7 +1065,8 @@ void remove_stale_temps(const char *prefix)
         if (*tt_prefix_path(dir, sizeof dir, prefix, rel)) clean_dir(dir);
     }
     char sxs[4096];
-    if (*tt_prefix_path(sxs, sizeof sxs, prefix, "drive_c/windows/winsxs")) {
+    struct stat sst;
+    if (*tt_prefix_path(sxs, sizeof sxs, prefix, "drive_c/windows/winsxs") && !lstat(sxs, &sst) && S_ISDIR(sst.st_mode)) {
         for (int arch64 = 0; arch64 < 2; arch64++) {
             char key[192], dir[4096];
             comctl32_v6_sxs_key(key, sizeof key, arch64 != 0);

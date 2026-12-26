@@ -4386,12 +4386,13 @@ static uint64_t fault_mask;   /* the signals that wait while a fault is handled 
         if (tries < 16) __builtin_ia32_pause();
         else syscall(SYS_sched_yield);
     }
-    /* H18B-2: if SIG_SUSPEND could not be re-queued (e.g. RT signal queue full), clear its pending coalescing bit
-     * so future suspend_signal / stop_signal / suspend_wait kicks are not suppressed forever. */
-    if (!requeued && sig == SIG_SUSPEND && tt_thread_has_teb()) {
-        if (tt_thread *t = tt_current()) {
-            const bool self_susp = si && si->si_code == SI_QUEUE && si->si_value.sival_int == 0x5455 /* SUSP_SELF */;
-            const bool force = si && si->si_code == SI_QUEUE && si->si_value.sival_int == 0x5454 /* SUSP_FORCE */;
+    /* H18B-2: if Titania's own SIG_SUSPEND could not be re-queued (e.g. RT signal queue full), clear its pending
+     * coalescing bit via host-FS bound_thread (never %gs/tt_current before tt_sig_teb) so future kicks aren't suppressed. */
+    const bool own_sig = si && (si->si_code == SI_TKILL || si->si_code == SI_QUEUE) && si->si_pid == pid;
+    if (!requeued && sig == SIG_SUSPEND && own_sig) {
+        if (tt_thread *t = tt_process::bound_thread) {
+            const bool self_susp = si->si_code == SI_QUEUE && si->si_value.sival_int == 0x5455 /* SUSP_SELF */;
+            const bool force = si->si_code == SI_QUEUE && si->si_value.sival_int == 0x5454 /* SUSP_FORCE */;
             if (!self_susp)
                 __atomic_and_fetch(&t->susp_sig_pending, ~(force ? 2u : 1u), __ATOMIC_SEQ_CST);
         }
