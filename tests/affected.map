@@ -14270,3 +14270,19 @@ src/richedit.cpp                     ^test_h14k_ctrls_1440\b
 src/richedit_rtf.cpp                 ^test_h14k_ctrls_1440\b
 src/comdlg.cpp                       ^test_h14k_ctrls_1440\b
 tests/test_h14k_ctrls_1440.c         ^test_h14k_ctrls_1440\b
+# test_h14l_svcmsi_1440: Hunt-14 P5C services/etw/wevtapi/powrprof/wmi/wbemdisp/msi/cab/lzx/version
+src/services.cpp                     ^test_h14l_svcmsi_1440\b
+src/etw.cpp                          ^test_h14l_svcmsi_1440\b
+src/wevtapi.cpp                      ^test_h14l_svcmsi_1440\b
+src/powrprof.cpp                     ^test_h14l_svcmsi_1440\b
+src/power_events.cpp                 ^test_h14l_svcmsi_1440\b
+src/wmi.cpp                          ^test_h14l_svcmsi_1440\b
+src/wbemdisp.cpp                     ^test_h14l_svcmsi_1440\b
+src/msi_api.cpp                      ^test_h14l_svcmsi_1440\b
+src/msi_db.cpp                       ^test_h14l_svcmsi_1440\b
+src/msi_package.cpp                  ^test_h14l_svcmsi_1440\b
+src/cab.cpp                          ^test_h14l_svcmsi_1440\b
+src/cabinet.cpp                      ^test_h14l_svcmsi_1440\b
+src/lzx.cpp                          ^test_h14l_svcmsi_1440\b
+src/version.cpp                      ^test_h14l_svcmsi_1440\b
+tests/test_h14l_svcmsi_1440.c        ^test_h14l_svcmsi_1440\b

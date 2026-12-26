@@ -51,15 +51,6 @@ bool read_sz(tt_cab &c, uint64_t &off, std::string &out)
     }
     return false;
 }
-std::string latin1_to_utf8(const std::string &s)
-{
-    std::string o;
-    for (unsigned char ch : s) {
-        if (ch < 0x80) o += (char)ch;
-        else { o += (char)(0xC0 | ch >> 6); o += (char)(0x80 | (ch & 0x3F)); }
-    }
-    return o;
-}
 } // namespace
 
 bool tt_cab::open()
@@ -97,7 +88,7 @@ bool tt_cab::open()
         f.size = rd32(r); f.offset = rd32(r + 4); f.folder = rd16(r + 8); f.date = rd16(r + 10); f.time = rd16(r + 12); f.attribs = rd16(r + 14);
         off += 16;
         if (!read_sz(*this, off, f.name)) { error = "truncated file name"; return false; }
-        if (!(f.attribs & 0x80 /* _A_NAME_IS_UTF */)) f.name = latin1_to_utf8(f.name);
+        if (!(f.attribs & 0x80 /* _A_NAME_IS_UTF */)) f.name = tt::AU(f.name.c_str(), tt_file_cp()).c_str();
     }
     folder_segs.clear();
     folder_segs.resize(folders.size());

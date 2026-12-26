@@ -249,8 +249,9 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
     auto announce = [&](size_t i) {
         started[i] = true;
         const tt_cab_file &cf = c.files[i];
+        std::string disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
         FDINOTIFICATION_ m = {};
-        m.cb = (LONG)cf.size; m.psz1 = (char *)cf.name.c_str(); m.pv = user;
+        m.cb = (LONG)cf.size; m.psz1 = (char *)disp_name.c_str(); m.pv = user;
         m.date = cf.date; m.time = cf.time; m.attribs = cf.attribs; m.iFolder = cf.folder; m.setID = c.set_id; m.iCabinet = c.index;
         INT_PTR r;
         { tt::AppCall ac; r = notify(fdintCOPY_FILE, &m); }
@@ -269,8 +270,9 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         }
         if (last && fh) {
             const tt_cab_file &cf = c.files[i];
+            std::string disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
             FDINOTIFICATION_ m = {};
-            m.cb = 0; m.psz1 = (char *)cf.name.c_str(); m.pv = user; m.hf = fh;
+            m.cb = 0; m.psz1 = (char *)disp_name.c_str(); m.pv = user; m.hf = fh;
             m.date = cf.date; m.time = cf.time; m.attribs = cf.attribs & ~0x80; m.iFolder = cf.folder; m.setID = c.set_id; m.iCabinet = c.index;
             if (cf.attribs & 0x80) m.cb = 1;   /* _A_NAME_IS_UTF: cb is TRUE when the name is UTF-8 */
             cc->handles[i] = 0;   /* callback owns closing m.hf */
@@ -424,6 +426,9 @@ struct FCIState {
     uint16_t                  cab_index = 0;   /* the header's iCabinet: this context's cabinets from 0, whatever CCAB.iCab says */
     INT_PTR                   temp_hf = -1;
     std::string               temp_path;
+    struct FCIHandle         *fh = nullptr;
+    int                       in_call = 0;
+    bool                      destroyed = false;
 };
 
 struct FCIHandle {
@@ -433,7 +438,7 @@ struct FCIHandle {
 
 static inline void fci_set_erf(FCIState *st, int oper, int type)
 {
-    if (!st || !st->erf || !tt_mem_writable(st->erf, sizeof(ERF_))) return;
+    if (!st || st->destroyed || !st->erf || !tt_mem_writable(st->erf, sizeof(ERF_))) return;
     st->erf->oper = oper;
     st->erf->type = type;
     st->erf->error = TRUE;
@@ -494,6 +499,54 @@ static void fci_unwind_free(void *p)
         fn(fh);
     }
 }
+
+static void fci_finish_destroy(FCIState *st)
+{
+    if (!st) return;
+    FCIHandle *fh = st->fh;
+    fci_free_t fn_free = st->free;
+    fci_close_t fn_close = st->close;
+    fci_delete_t fn_del = st->del;
+    INT_PTR temp_hf = st->temp_hf;
+    std::string temp_path = std::move(st->temp_path);
+    void *pv = st->pv;
+    delete st;
+
+    auto *fc = new (std::nothrow) FciFreeCleanup{ fn_free, fh };
+    {
+        tt::UnwindUndo free_undo(fc, fci_unwind_free);
+        if (temp_hf != -1 && tt_code_callable((const void *)fn_close)) {
+            int io_err = 0;
+            tt::AppCall ac;
+            fn_close(temp_hf, &io_err, pv);
+        }
+        if (!temp_path.empty() && tt_code_callable((const void *)fn_del)) {
+            int io_err = 0;
+            tt::AppCall ac;
+            fn_del((char *)temp_path.c_str(), &io_err, pv);
+        }
+        free_undo.end();
+    }
+    delete fc;
+    if (fh && tt_code_callable((const void *)fn_free)) {
+        tt::AppCall ac;
+        fn_free(fh);
+    }
+}
+
+/* defers FCIDestroy's free until active FCIAddFile/FCIFlushFolder/FCIFlushCabinet callbacks unwind */
+static void fci_release_use(void *p)
+{
+    FCIState *st = (FCIState *)p;
+    if (!st) return;
+    if (--st->in_call == 0 && st->destroyed)
+        fci_finish_destroy(st);
+}
+struct FciUseDone {
+    FCIState *st;
+    tt::UnwindUndo &u;
+    ~FciUseDone() { u.end(); fci_release_use(st); }
+};
 
 static FCIHandle *fci_of(void *h)
 {
@@ -1070,6 +1123,7 @@ static CDECL void *tt_FCICreate(ERF_ *perf, fci_file_placed_t pfnfcifp, fci_allo
     delete cc;
     st->temp_hf = tmp_hf;
     st->temp_path = tmp_name;
+    st->fh = fh;
 
     fh->magic = FCI_MAGIC;
     fh->st = st;
@@ -1084,6 +1138,9 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
     FCIHandle *fh = fci_of(hfci);
     if (!fh) return FALSE;
     FCIState *st = fh->st;
+    st->in_call++;
+    tt::UnwindUndo use_undo(st, fci_release_use);
+    FciUseDone use_done{ st, use_undo };
 
     if (!pszSourceFile || !pszFileName || !tt_code_callable((const void *)pfnfcigoi) ||
         !tt_code_callable((const void *)st->read) || !tt_code_callable((const void *)st->close)) {
@@ -1196,14 +1253,22 @@ static CDECL BOOL tt_FCIFlushFolder(void *hfci, fci_get_next_cab_t pfnfcignc, fc
 {
     FCIHandle *fh = fci_of(hfci);
     if (!fh) return FALSE;
-    return fci_flush_folder_impl(fh->st, pfnfcignc, pfnfcis) ? TRUE : FALSE;
+    FCIState *st = fh->st;
+    st->in_call++;
+    tt::UnwindUndo use_undo(st, fci_release_use);
+    FciUseDone use_done{ st, use_undo };
+    return fci_flush_folder_impl(st, pfnfcignc, pfnfcis) ? TRUE : FALSE;
 }
 
 static CDECL BOOL tt_FCIFlushCabinet(void *hfci, BOOL fGetNextCab, fci_get_next_cab_t pfnfcignc, fci_status_t pfnfcis)
 {
     FCIHandle *fh = fci_of(hfci);
     if (!fh) return FALSE;
-    return fci_flush_cabinet_impl(fh->st, fGetNextCab, pfnfcignc, pfnfcis) ? TRUE : FALSE;
+    FCIState *st = fh->st;
+    st->in_call++;
+    tt::UnwindUndo use_undo(st, fci_release_use);
+    FciUseDone use_done{ st, use_undo };
+    return fci_flush_cabinet_impl(st, fGetNextCab, pfnfcignc, pfnfcis) ? TRUE : FALSE;
 }
 
 static CDECL BOOL tt_FCIDestroy(void *hfci)
@@ -1212,36 +1277,13 @@ static CDECL BOOL tt_FCIDestroy(void *hfci)
     FCIHandle *fh = fci_of(hfci);
     if (!fh) return FALSE;
     FCIState *st = fh->st;
-    fci_free_t fn_free = st->free;
-    fci_close_t fn_close = st->close;
-    fci_delete_t fn_del = st->del;
-    INT_PTR temp_hf = st->temp_hf;
-    std::string temp_path = std::move(st->temp_path);
-    void *pv = st->pv;
     tt::kill_magic(fh->magic);
     fh->st = nullptr;
-    delete st;
-
-    auto *fc = new (std::nothrow) FciFreeCleanup{ fn_free, fh };
-    {
-        tt::UnwindUndo free_undo(fc, fci_unwind_free);
-        if (temp_hf != -1 && tt_code_callable((const void *)fn_close)) {
-            int io_err = 0;
-            tt::AppCall ac;
-            fn_close(temp_hf, &io_err, pv);
-        }
-        if (!temp_path.empty() && tt_code_callable((const void *)fn_del)) {
-            int io_err = 0;
-            tt::AppCall ac;
-            fn_del((char *)temp_path.c_str(), &io_err, pv);
-        }
-        free_undo.end();
+    if (st->in_call > 0) {
+        st->destroyed = true;
+        return TRUE;
     }
-    delete fc;
-    if (tt_code_callable((const void *)fn_free)) {
-        tt::AppCall ac;
-        fn_free(fh);
-    }
+    fci_finish_destroy(st);
     return TRUE;
 }
 
@@ -1451,10 +1493,13 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     std::vector<FILELIST_ *> fnodes(cab.files.size(), nullptr);
     bool any_want = false;
 
+    std::vector<std::string> acp_names(cab.files.size());
     for (size_t i = 0; i < cab.files.size(); i++) {
         const std::string &nm = cab.files[i].name;
-        FILELIST_ *node = do_fill ? nullptr : flist_find(dest->FileList, nm.c_str());
-        FILELIST_ *fnode = flist_find(dest->FilterList, nm.c_str());
+        acp_names[i] = tt::UA(nm.c_str(), tt_file_cp()).c_str();
+        const std::string &nm_a = acp_names[i];
+        FILELIST_ *node = do_fill ? nullptr : flist_find(dest->FileList, nm_a.c_str());
+        FILELIST_ *fnode = flist_find(dest->FilterList, nm_a.c_str());
         nodes[i] = node;
         fnodes[i] = fnode;
         /* Extract if (EXTRACT_EXTRACTFILES or in FilterList) AND (not in FileList or DoExtract==TRUE) */
@@ -1475,18 +1520,18 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     };
 
     auto visit_file = [&](size_t i) -> bool {
-        const std::string &nm = cab.files[i].name;
-        std::string full_win = make_full_win(nm);
+        const std::string &nm_a = acp_names[i];
+        std::string full_win = make_full_win(nm_a);
         snprintf(dest->CurrentFile, sizeof(dest->CurrentFile), "%s", full_win.c_str());
         if (do_fill) {
             FILELIST_ *node = (FILELIST_ *)tt_heap_alloc(sizeof(FILELIST_), true);
-            char *fn = (char *)tt_heap_alloc(nm.size() + 1, false);
+            char *fn = (char *)tt_heap_alloc(nm_a.size() + 1, false);
             if (!node || !fn) {
                 tt_heap_free(node);
                 tt_heap_free(fn);
                 return false;
             }
-            memcpy(fn, nm.c_str(), nm.size() + 1);
+            memcpy(fn, nm_a.c_str(), nm_a.size() + 1);
             node->FileName = fn;
             /* Windows cabinet!Extract prepends each file (LIFO singly-linked list) */
             node->next = dest->FileList;
@@ -2665,7 +2710,15 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
         }
     }
 
-    auto obj = std::make_shared<CompObj>();
+    std::shared_ptr<CompObj> obj(new (std::nothrow) CompObj());
+    if (!obj) {
+        if (scratch && ffn && tt_code_callable((const void *)ffn)) {
+            tt::AppCall ac;
+            ffn(actx, scratch);
+        }
+        tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     obj->is_compressor = is_compressor;
     obj->algo = base_algo;
     obj->raw = raw;

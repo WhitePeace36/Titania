@@ -226,7 +226,8 @@ static WINAPI UINT tt_MsiViewExecute(DWORD hv, DWORD hrec)
     if (hrec) { params = get<Record>(hrec, O_RECORD); if (!params) return ERROR_INVALID_HANDLE; }
     std::unique_ptr<Record> pcopy;
     if (params) {
-        pcopy = std::make_unique<Record>(params->count());
+        pcopy.reset(new (std::nothrow) Record(params->count()));
+        if (!pcopy) return 14 /* ERROR_OUTOFMEMORY */;
         snapshot_record_fields(*params.get(), *pcopy);
     }
     std::vector<Ptr<Record>> new_results;

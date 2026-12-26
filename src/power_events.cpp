@@ -1,5 +1,6 @@
 /* Power events for windows and callbacks (power_events.h). */
 #include "power_events.h"
+#include "util/code_ptr.h"
 #include "util/nosuspend.h"
 #include "util/sent_messages.h"
 #include <algorithm>
@@ -35,7 +36,7 @@ void call_back(uint32_t id, ULONG pbt, void *setting)
         if (!sub.cb) return;   /* unregistered meanwhile */
         running = id;
     }
-    { tt::AppCall app; sub.cb(sub.ctx, pbt, setting); }
+    if (tt_code_callable((const void *)sub.cb)) { tt::AppCall app; sub.cb(sub.ctx, pbt, setting); }
     tt::NoSuspend region;
     tt::ScopedLock l(lock);
     running = 0;

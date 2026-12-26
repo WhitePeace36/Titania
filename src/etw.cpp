@@ -9,6 +9,7 @@
  * EventAccessControl/Query/Remove security descriptors. */
 #include "titania.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/read_once.h"
@@ -655,8 +656,11 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
 
         if (!classic) {
             etw_event_filter_descriptor f = c.filter_copy;
-            ((etw_enable_cb_t)cb)(&c.source_id, c.control, c.level, c.match_any, c.match_all,
-                                  c.has_filter ? &f : nullptr, ctx);
+            if (tt_code_callable(cb)) {
+                tt::AppCall app;
+                ((etw_enable_cb_t)cb)(&c.source_id, c.control, c.level, c.match_any, c.match_all,
+                                      c.has_filter ? &f : nullptr, ctx);
+            }
         } else {
             ActiveClassicCb prev_classic, *outer;
             tt::UnwindUndo classic_unwind([&] {
@@ -677,7 +681,10 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             ULONG req = c.control == ETW_CTRL_DISABLE ? WMI_REQ_DISABLE_EVENTS
                       : c.control == ETW_CTRL_CAPTURE_STATE ? WMI_REQ_CAPTURE_STATE
                       : WMI_REQ_ENABLE_EVENTS;
-            ((etw_wmi_request_t)cb)(req, ctx, &len, &w);
+            if (tt_code_callable(cb)) {
+                tt::AppCall app;
+                ((etw_wmi_request_t)cb)(req, ctx, &len, &w);
+            }
 
             classic_unwind.back();
             tls_classic_cb = prev_classic;
@@ -970,7 +977,8 @@ static std::string read_prop_string(const void *props_ptr, ULONG total_sz, ULONG
 
 static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *ctx, ULONGLONG *h)
 {
-    if (!guid || !h || !tt_mem_readable(guid, sizeof(*guid)) || !tt_mem_writable(h, sizeof(*h)))
+    if (!guid || !h || !tt_mem_readable(guid, sizeof(*guid)) || !tt_mem_writable(h, sizeof(*h)) ||
+        (cb && !tt_code_callable(cb)))
         return ERROR_INVALID_PARAMETER;
     GUID g = *guid;
     std::vector<PendingCallback> pending;
@@ -1536,6 +1544,11 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
     etw_trace_logfile copy, *const program_lf = lf;
     tt_read_once(copy, lf);   /* the program's struct is not read under the lock */
     lf = &copy;
+    if ((lf->BufferCallback && !tt_code_callable(lf->BufferCallback)) ||
+        (lf->EventCallback && !tt_code_callable(lf->EventCallback))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_PROCESSTRACE;
+    }
     if (lf->ProcessTraceMode & ETW_PROC_REAL_TIME) {
         if (!tt_mem_writable(program_lf, sizeof *lf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_PROCESSTRACE; }
         std::string lname;
@@ -2100,13 +2113,17 @@ static WINAPI ULONG tt_EnumerateTraceGuids(etw_trace_guid_properties **arr, ULON
         }
     }
     ULONG n = (ULONG)list.size() < count ? (ULONG)list.size() : count;
-    if (n && !tt_mem_readable(arr, (size_t)n * sizeof(*arr))) return ERROR_INVALID_PARAMETER;
+    std::vector<etw_trace_guid_properties *> snap(n);
+    if (n) {
+        if (!tt_mem_readable(arr, (size_t)n * sizeof(*arr))) return ERROR_INVALID_PARAMETER;
+        memcpy(snap.data(), arr, (size_t)n * sizeof(*arr));
+    }
     for (ULONG i = 0; i < n; i++) {
-        if (!arr[i] || !tt_mem_writable(arr[i], sizeof(etw_trace_guid_properties))) return ERROR_INVALID_PARAMETER;
+        if (!snap[i] || !tt_mem_writable(snap[i], sizeof(etw_trace_guid_properties))) return ERROR_INVALID_PARAMETER;
     }
     *ret = (ULONG)list.size();
     for (ULONG i = 0; i < n; i++) {
-        memcpy(arr[i], &list[i], sizeof(etw_trace_guid_properties));
+        memcpy(snap[i], &list[i], sizeof(etw_trace_guid_properties));
     }
     return list.size() > count ? ERROR_MORE_DATA : ERROR_SUCCESS;
 }
@@ -2348,17 +2365,35 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         etw_trace_logfile lf;
         std::vector<BufferedEvent> events;
     };
+    struct ProcessTraceUndo { std::vector<TraceConsumer *> cs; };
+    auto *ptu = new (std::nothrow) ProcessTraceUndo();
+    if (!ptu) return ERROR_NOT_ENOUGH_MEMORY;
+    ptu->cs.reserve(count);
+    tt::UnwindUndo proc_undo(nullptr, [](void *p) {
+        auto *u = (ProcessTraceUndo *)p;
+        if (!u) return;
+        {
+            tt::ScopedLock lock(etw_lock);
+            for (TraceConsumer *c : u->cs) {
+                c->in_process--;
+                if (c->closing && c->in_process == 0)
+                    clear_consumer_slot_locked(*c);
+            }
+        }
+        delete u;
+    }, true);
     std::vector<ConsumerBatch> batches;
     batches.reserve(count);
     {
         tt::ScopedLock lock(etw_lock);
         /* Pre-validate ALL handles before draining any session. */
         for (ULONG i = 0; i < count; i++) {
-            if (!find_consumer_by_handle_locked(hcopy[i])) return ERROR_INVALID_HANDLE;
+            if (!find_consumer_by_handle_locked(hcopy[i])) { delete ptu; return ERROR_INVALID_HANDLE; }
         }
         for (ULONG i = 0; i < count; i++) {
             TraceConsumer *c = find_consumer_by_handle_locked(hcopy[i]);
             c->in_process++;
+            ptu->cs.push_back(c);
             ConsumerBatch b = {};
             b.consumer = c;
             b.session_handle = c->session_handle;
@@ -2374,6 +2409,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
             b.lf = c->logfile_copy;
             batches.push_back(std::move(b));
         }
+        proc_undo.held(ptu);
     }
     /* Fix up owned string pointers after batches vector stops moving. */
     for (auto &b : batches) {
@@ -2439,7 +2475,11 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
                     if (b.process_mode & ETW_PROC_REAL_TIME) continue;
                     if (__atomic_load_n(&b.consumer->closing, __ATOMIC_ACQUIRE)) { rc = ERROR_CANCELLED; break; }
                     b.lf.BuffersRead++;
-                    if (b.buffer_cb && !((etw_buffer_cb_t)b.buffer_cb)(&b.lf)) { rc = ERROR_CANCELLED; break; }
+                    if (b.buffer_cb && tt_code_callable(b.buffer_cb)) {
+                        ULONG cont;
+                        { tt::AppCall app; cont = ((etw_buffer_cb_t)b.buffer_cb)(&b.lf); }
+                        if (!cont) { rc = ERROR_CANCELLED; break; }
+                    }
                 }
             }
             break;
@@ -2454,7 +2494,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
                 if (end && ev.hdr.TimeStamp > ts_end) continue;
                 b.lf.CurrentTime = ev.hdr.TimeStamp;
                 if (b.process_mode & ETW_PROC_EVENT_RECORD) {
-                    if (b.event_cb) {
+                    if (b.event_cb && tt_code_callable(b.event_cb)) {
                         etw_event_record rec = {};
                         rec.EventHeader = ev.hdr;
                         rec.BufferContext.Alignment = 8;
@@ -2462,12 +2502,13 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
                         rec.UserDataLength = (USHORT)(ev.data.size() > 65535 ? 65535 : ev.data.size());
                         rec.UserData = ev.data.empty() ? nullptr : ev.data.data();
                         rec.UserContext = b.context;
+                        tt::AppCall app;
                         ((etw_record_cb_t)b.event_cb)(&rec);
                     }
                 } else {
                     void *cb = lookup_trace_cb(ev.hdr.ProviderId);
                     if (!cb) cb = b.event_cb;
-                    if (cb) {
+                    if (cb && tt_code_callable(cb)) {
                         etw_event_trace et = {};
                         et.Header.Size = sizeof et.Header;
                         et.Header.ThreadId = ev.hdr.ThreadId;
@@ -2476,6 +2517,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
                         et.Header.Guid = ev.hdr.ProviderId;
                         et.MofData = ev.data.empty() ? nullptr : ev.data.data();
                         et.MofLength = (ULONG)ev.data.size();
+                        tt::AppCall app;
                         ((etw_event_cb_t)cb)(&et);
                     }
                 }
@@ -2484,8 +2526,10 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
             if (rc != ERROR_SUCCESS) break;
             if (__atomic_load_n(&b.consumer->closing, __ATOMIC_ACQUIRE)) { rc = ERROR_CANCELLED; break; }
             b.lf.BuffersRead++;
-            if (b.buffer_cb) {
-                if (!((etw_buffer_cb_t)b.buffer_cb)(&b.lf)) { rc = ERROR_CANCELLED; break; }
+            if (b.buffer_cb && tt_code_callable(b.buffer_cb)) {
+                ULONG cont;
+                { tt::AppCall app; cont = ((etw_buffer_cb_t)b.buffer_cb)(&b.lf); }
+                if (!cont) { rc = ERROR_CANCELLED; break; }
             }
         }
         if (rc != ERROR_SUCCESS || !any_rt_active) break;
@@ -2502,12 +2546,15 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
             if (c->closing && c->in_process == 0)
                 clear_consumer_slot_locked(*c);
         }
+        proc_undo.end();
     }
+    delete ptu;
     return rc;
 }
 
 static WINAPI ULONG tt_CloseTrace(ULONG64 h)
 {
+    tt_undo_left();
     tt::ScopedLock lock(etw_lock);
     TraceConsumer *c = find_consumer_by_handle_locked(h);
     if (!c) return ERROR_INVALID_HANDLE;
@@ -2783,7 +2830,7 @@ static bool write_wli_session(const TraceSessionMeta &s, void *out_buf, ULONG ou
 {
     if (out_len < sizeof(etw_wmi_logger_info)) return false;
     etw_wmi_logger_info wli;
-    memcpy(&wli, out_buf, sizeof wli);
+    if (!tt_peek_copy(&wli, out_buf, sizeof wli)) return false;
     etw_wli_ustr caller_log = wli.LogFileName;
     etw_wli_ustr caller_name = wli.LoggerName;
     memset(&wli, 0, sizeof wli);
@@ -3072,7 +3119,7 @@ static WINAPI ULONG tt_TraceEventInstance(ULONG64 logger, void *hdr, void *inst,
 
 static WINAPI ULONG tt_SetTraceCallback(const GUID *guid, void *cb)
 {
-    if (!guid || !cb || !tt_mem_readable(guid, sizeof(*guid))) return ERROR_INVALID_PARAMETER;
+    if (!guid || !cb || !tt_mem_readable(guid, sizeof(*guid)) || !tt_code_callable(cb)) return ERROR_INVALID_PARAMETER;
     GUID g = *guid;
     tt::ScopedLock lock(trace_cb_lock);
     for (auto &e : trace_cbs) {

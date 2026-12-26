@@ -102,6 +102,12 @@ uint64_t tt_pidns_id(void);          /* hbroker.cpp */
 uint64_t tt_ns_cookie(void);         /* hbroker.cpp: boot + pid1 start time, 0 = unknown */
 static DWORD shared_host_pid(const char *group_cmd, bool wait);
 static DWORD host_pid(int g, bool wait);   /* -1: services.exe */
+static int open_eintr(const char *path, int flags, mode_t mode = 0)
+{
+    int fd;
+    do { fd = open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
 namespace {
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
@@ -386,7 +392,7 @@ bool resolve_driver_unix_path(const std::string &raw, std::string &out_unix, DWO
  * Returns 0 if valid PE32+ x64 image, else Win32 error (ERROR_BAD_EXE_FORMAT / ERROR_ACCESS_DENIED). */
 DWORD validate_driver_pe(const std::string &unix_path)
 {
-    int fd = open(unix_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = open_eintr(unix_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return errno == EACCES ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_ACCESS_DENIED; }
@@ -570,7 +576,7 @@ struct db_lock {
     bool ok;
     db_lock()
     {
-        int fd = in_dir([] { return open((dir() + "/scm.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
+        int fd = in_dir([] { return open_eintr((dir() + "/scm.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
         f.reset(fd);
         ok = fd >= 0 && !f.lock_for(LOCK_EX, (unsigned)std::min(answer_ms(), 5000));
         if (!ok) tt_set_last_error(errno == EWOULDBLOCK ? ERROR_SERVICE_DATABASE_LOCKED : tt_errno_to_win(errno));
@@ -716,7 +722,7 @@ DWORD write_status(const std::string &name, const status &s)
     std::string p = state_path(name);
     DWORD err = write_atomic(p, std::string(b, SIZE));
     if (!err || p.empty()) return err;
-    int fd = open(p.c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open_eintr(p.c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return err;
     ssize_t w;
     do { w = pwrite(fd, b, SIZE, 0); } while (w < 0 && errno == EINTR);
@@ -1075,7 +1081,7 @@ void cancel_svc_watches_locked(svc_handle *sh);
 void kick_watches(void);   /* something NotifyServiceStatusChange reports may have changed in this process */
 /* Which services some program has a handle to: each process holds the byte at the name's place in <prefix>/services/handles.lock
  * shared while it has one, so that a program that ends without CloseServiceHandle counts no longer */
-int open_handles_lock(void) { return in_dir([] { return open((dir() + "/handles.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); }); }
+int open_handles_lock(void) { return in_dir([] { return open_eintr((dir() + "/handles.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); }); }
 off_t handles_at(const std::string &key) { return (off_t)(tt_fnv1a_64(key.data(), key.size()) >> 2); }
 int handles_fd(void) { static const int fd = open_handles_lock(); return fd; }
 /* a new handle to `name`; false: the service has just been removed */
@@ -1562,7 +1568,7 @@ static WINAPI BOOL tt_DeleteService(HANDLE h)
         if (!lk.ok) return FALSE;
         config c;
         if (!load_config(s.name, c) || c.deleted) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
-        const int fd = open(conf_path(s.name).c_str(), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);   /* (a line more: hardly ever needs room on a full disk) */
+        const int fd = open_eintr(conf_path(s.name).c_str(), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);   /* (a line more: hardly ever needs room on a full disk) */
         const bool ok = fd >= 0 && tt_write_all_fd(fd, DELETED, sizeof DELETED - 1);
         const DWORD err = ok ? 0 : tt_errno_to_win(errno);
         if (fd >= 0) close(fd);
@@ -1911,7 +1917,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     const size_t size = level == 1 || level == 6 ? sizeof(void *) : level == 2 ? sizeof(failure_actions_) : level == 8 ? sizeof(trigger_info_) : 4;
     if (!info || !tt_mem_readable(info, size)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     /* the caller's memory is read before the lock is taken */
-    auto text = [&](const void *p) { return wide ? w8((const WCHAR *)p) : a8((const char *)p); };
+    auto read_text = [&](const void *p, std::string &out) { return wide ? probe_w8((const WCHAR *)p, out) : probe_a8((const char *)p, out); };
     config in;
     DWORD num = 0;
     const void *ptr = nullptr;
@@ -1919,7 +1925,7 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
     if (level == 1 || level == 6) memcpy(&ptr, info, sizeof ptr);
     else if (level != 2 && level != 8) memcpy(&num, info, 4);
     switch (level) {
-    case 1: if (ptr) in.description = text(ptr); break;
+    case 1: if (ptr && !read_text(ptr, in.description)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; } break;
     case 2: {
         memcpy(&f, info, sizeof f);
         if (f.actions && f.count > 1024 /* [MS-SCMR] 2.2.39 */) { tt_set_last_error(1734 /* RPC_S_INVALID_BOUND: Windows 26100, run14 sweep146 */); return FALSE; }
@@ -1933,14 +1939,15 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
             if ((a.type == 1 || a.type == 4) && !service_has(s, 0x10 /* SERVICE_START */)) return FALSE;   /* a restart needs that right too (review 162 L3) */
             in.fail_actions += std::to_string(a.type) + "," + std::to_string(a.delay) + ";";
         }
-        if (f.reboot) in.fail_reboot = text(f.reboot);
-        if (f.command) in.fail_command = text(f.command);
+        if (f.reboot && !read_text(f.reboot, in.fail_reboot)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        if (f.command && !read_text(f.command, in.fail_command)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         break;
     }
     case 3: if (num > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } break;
     case 6: {
-        const BYTE *p = (const BYTE *)ptr;
-        while (p && (wide ? *(const WCHAR *)p : *p)) { in.privileges += text(p) + ";"; p += wide ? (tt_wcslen((const WCHAR *)p) + 1) * 2 : strlen((const char *)p) + 1; }
+        bool ok = wide ? probe_multi_sz_w((const WCHAR *)ptr, in.privileges)
+                       : probe_multi_sz_a((const char *)ptr, in.privileges);
+        if (!ok) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
         break;
     }
     case 8: if (DWORD err = pack_triggers(info, &in.triggers)) { tt_set_last_error(err); return FALSE; } break;
@@ -2013,7 +2020,7 @@ static bool keep_env(const char *e)
 /* dir()/name opened for flock, at fd 10 or above (never a child's 0-4), close-on-exec; -1 */
 static int open_lock(const std::string &name)
 {
-    int fd = in_dir([&] { return open((dir() + "/" + name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
+    int fd = in_dir([&] { return open_eintr((dir() + "/" + name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); });
     if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }
     return fd;
 }
@@ -2223,7 +2230,7 @@ DWORD tt_services_explorer_pid(void) { return tt_prefix && *tt_prefix ? listed("
  * versions replace it with a new one, never a link */
 static void list_host(const std::string &name, pid_t child)
 {
-    const int fd = in_dir([&] { return open((dir() + "/" + name + ".pid").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644); });
+    const int fd = in_dir([&] { return open_eintr((dir() + "/" + name + ".pid").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644); });
     if (fd < 0) return;
     char e[64];
     const int n = snprintf(e, sizeof e, "%-10u %-20llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
@@ -2467,7 +2474,7 @@ static void record_started_service(DWORD pid, uint64_t start)
     char line[96];
     int n = snprintf(line, sizeof line, "%llu %u %llu\n", (unsigned long long)cookie, (unsigned)pid, (unsigned long long)start);
     if (n <= 0 || n >= (int)sizeof line) return;
-    int fd = in_dir([] { return open(started_path().c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600); });
+    int fd = in_dir([] { return open_eintr(started_path().c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600); });
     if (fd < 0) return;
     (void)tt_write_all_fd(fd, line, (size_t)n);
     close(fd);
@@ -2637,7 +2644,7 @@ extern bool tt_prefix_live_try(int fd);
 static bool session_starting(void)
 {
     const char *rd = tt_prefix_run_dir();
-    const int fd = rd && *rd ? open((std::string(rd) + "/prefix-live.lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW) : -1;
+    const int fd = rd && *rd ? open_eintr((std::string(rd) + "/prefix-live.lock").c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW) : -1;
     if (fd < 0) return false;
     const bool none = tt_prefix_live_try(fd);
     if (none) tt_flock_close_ns(fd);

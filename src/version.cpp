@@ -11,6 +11,7 @@
 #include "nls.h"
 #include "fingerprint.h"
 #include "util/fd_io.h"
+#include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/told_version.h"
 #include "util/traced.h"
@@ -608,15 +609,33 @@ static __attribute__((noinline, cold)) void trace_version_size(DWORD r, const vo
 static __attribute__((noinline, cold)) void trace_version_info(BOOL r, const void *, LPCWSTR file, DWORD, void *, const tt_version3 *) { trace_version("GetFileVersionInfo", file, (DWORD)r); }
 static DWORD version_info_size(LPCWSTR file, DWORD *handle)
 {
-    if (handle) *handle = 0;
+    if (handle) {
+        if (!tt_mem_writable(handle, sizeof(*handle))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        *handle = 0;
+    }
+    std::u16string wf;
+    if (!file || !tt_read_guest_wstr(file, wf, 32768, false)) {
+        tt_set_last_error(file ? (DWORD)ERROR_NOACCESS : 1812u /* ERROR_RESOURCE_DATA_NOT_FOUND */);
+        return 0;
+    }
     std::vector<uint8_t> b;
-    if (!block_of(file, b)) return 0;
+    if (!block_of((LPCWSTR)wf.c_str(), b)) return 0;
     /* Windows Win2k+: (wLength * 2) + 4 (raw VS_VERSIONINFO + 4-byte "FE2X" tag + wLength ANSI scratch tail) */
     size_t raw = version_raw_len(b);
     return (DWORD)(raw * 2 + 4);
 }
 static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle) { return TT_TRACED(version_info_size, trace_version_size, file, handle); }
-static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::A16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
+static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle)
+{
+    std::string af;
+    if (file && !tt_read_guest_astr(file, af, 32768, false)) {
+        if (handle && tt_mem_writable(handle, sizeof(*handle))) *handle = 0;
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    tt::A16 w(file ? af.c_str() : nullptr);
+    return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle);
+}
 /* one of Windows' own files of version 10.0, however its path is written: not a copy under another name or in another folder, nor a
  * name without its .dll (recorded: q1440vers, run21 q1440.files) */
 static bool file_of_windows(LPCWSTR file)
@@ -665,9 +684,18 @@ static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *t
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
+    if (!tt_mem_writable(data, n)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    std::u16string wf;
+    if (!file || !tt_read_guest_wstr(file, wf, 32768, false)) {
+        tt_set_last_error(file ? (DWORD)ERROR_NOACCESS : 1812u /* ERROR_RESOURCE_DATA_NOT_FOUND */);
+        return FALSE;
+    }
     std::vector<uint8_t> b;
-    if (!block_of(file, b)) return FALSE;
-    if (told) told_file_version(file, b, told);
+    if (!block_of((LPCWSTR)wf.c_str(), b)) return FALSE;
+    if (told) told_file_version((LPCWSTR)wf.c_str(), b, told);
     memset(data, 0, n);
     size_t raw = version_raw_len(b);
     size_t copied = std::min<size_t>(n, std::min(b.size(), raw));
@@ -687,11 +715,23 @@ static BOOL version_info(LPCWSTR file, DWORD n, void *data, const tt_version3 *t
 }
 static BOOL info_told(LPCWSTR file, DWORD n, void *data, const tt_version3 *told) { return TT_TRACED(version_info, trace_version_info, file, n, data, told); }
 static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD, DWORD n, void *data) { return info_told(file, n, data, tt_version_told_to(__builtin_return_address(0))); }
-static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD, DWORD n, void *data) { tt::A16 w(file); return info_told(file ? w.c_str() : nullptr, n, data, tt_version_told_to(__builtin_return_address(0))); }
+static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD, DWORD n, void *data)
+{
+    std::string af;
+    if (file && !tt_read_guest_astr(file, af, 32768, false)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    tt::A16 w(file ? af.c_str() : nullptr);
+    return info_told(file ? w.c_str() : nullptr, n, data, tt_version_told_to(__builtin_return_address(0)));
+}
 static WINAPI DWORD tt_GetFileVersionInfoSizeExW(DWORD fl, LPCWSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeW(f, h); }
 static WINAPI BOOL tt_GetFileVersionInfoExW(DWORD, LPCWSTR f, DWORD, DWORD n, void *d) { return info_told(f, n, d, tt_version_told_to(__builtin_return_address(0))); }
 static WINAPI DWORD tt_GetFileVersionInfoSizeExA(DWORD fl, LPCSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeA(f, h); }
-static WINAPI BOOL tt_GetFileVersionInfoExA(DWORD, LPCSTR f, DWORD, DWORD n, void *d) { tt::A16 w(f); return info_told(f ? w.c_str() : nullptr, n, d, tt_version_told_to(__builtin_return_address(0))); }
+static WINAPI BOOL tt_GetFileVersionInfoExA(DWORD, LPCSTR f, DWORD, DWORD n, void *d)
+{
+    std::string af;
+    if (f && !tt_read_guest_astr(f, af, 32768, false)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    tt::A16 w(f ? af.c_str() : nullptr);
+    return info_told(f ? w.c_str() : nullptr, n, d, tt_version_told_to(__builtin_return_address(0)));
+}
 /* undocumented (version.dll, kernelbase): GetFileVersionInfo on an open file handle, in a block it allocates. Every program is told the
  * real version; every failure is 1812 (recorded: run22 q1440.byhandle) */
 static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD, HANDLE file, void **block, DWORD *length)
@@ -963,7 +1003,12 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
         !tt_mem_writable(puCurDirLen, sizeof(*puCurDirLen)) ||
         !tt_mem_writable(puDestDirLen, sizeof(*puDestDirLen)))
         return 0;
-    std::string fn = tt::U8(szFileName).c_str();
+    std::u16string wfn, wwin, wapp;
+    if (!tt_read_guest_wstr(szFileName, wfn, 32768, false) ||
+        !tt_read_guest_wstr(szWinDir, wwin, 32768, true) ||
+        !tt_read_guest_wstr(szAppDir, wapp, 32768, true))
+        return 0;
+    std::string fn = tt_u16_to_utf8(wfn);
     auto get_dir = [](const char *api_name, const char *fallback) -> std::string {
         typedef UINT (WINAPI *gd_t)(LPWSTR, UINT);
         auto p = (gd_t)tt_builtin_lookup("kernel32", api_name);
@@ -974,9 +1019,9 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
         }
         return fallback;
     };
-    std::string win_dir = (szWinDir && szWinDir[0]) ? tt::U8(szWinDir).c_str() : get_dir("GetWindowsDirectoryW", "C:\\windows");
+    std::string win_dir = !wwin.empty() ? tt_u16_to_utf8(wwin) : get_dir("GetWindowsDirectoryW", "C:\\windows");
     std::string sys_dir = get_dir("GetSystemDirectoryW", "C:\\windows\\system32");
-    std::string app_dir = (szAppDir && szAppDir[0]) ? tt::U8(szAppDir).c_str() : "";
+    std::string app_dir = !wapp.empty() ? tt_u16_to_utf8(wapp) : "";
     bool shared = (uFlags & 1u /* VFFF_ISSHAREDFILE */) != 0;
     std::string dest = shared ? sys_dir : app_dir;
 
@@ -1040,7 +1085,12 @@ static WINAPI DWORD tt_VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWi
         !tt_mem_writable(puCurDirLen, sizeof(*puCurDirLen)) ||
         !tt_mem_writable(puDestDirLen, sizeof(*puDestDirLen)))
         return 0;
-    tt::A16 wfn(szFileName), wwin(szWinDir ? szWinDir : ""), wapp(szAppDir ? szAppDir : "");
+    std::string afn, awin, aapp;
+    if (!tt_read_guest_astr(szFileName, afn, 32768, false) ||
+        !tt_read_guest_astr(szWinDir, awin, 32768, true) ||
+        !tt_read_guest_astr(szAppDir, aapp, 32768, true))
+        return 0;
+    tt::A16 wfn(afn.c_str()), wwin(awin.c_str()), wapp(aapp.c_str());
     std::vector<WCHAR> wcur(MAX_PATH, 0), wdest(MAX_PATH, 0);
     UINT wclen = (UINT)wcur.size(), wdlen = (UINT)wdest.size();
     DWORD ret = tt_VerFindFileW(uFlags, wfn.c_str(), szWinDir ? wwin.c_str() : nullptr,
@@ -1125,11 +1175,20 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     }
     if (puTmpFileLen && !tt_mem_writable(puTmpFileLen, sizeof(*puTmpFileLen)))
         return VIF_BUFFTOOSMALL_;
-    if (!ver_is_safe_filename(szSrcFileName)) {
+    std::u16string wsrc_fn, wdst_fn, wsrc_dir, wdst_dir, wcur_dir;
+    if (!tt_read_guest_wstr(szSrcFileName, wsrc_fn, 32768, false) ||
+        !tt_read_guest_wstr(szDestFileName, wdst_fn, 32768, false) ||
+        !tt_read_guest_wstr(szSrcDir, wsrc_dir, 32768, false) ||
+        !tt_read_guest_wstr(szDestDir, wdst_dir, 32768, false) ||
+        !tt_read_guest_wstr(szCurDir, wcur_dir, 32768, true)) {
         tt_set_last_error(0);
         return VIF_CANNOTREADSRC_;
     }
-    if (!ver_is_safe_filename(szDestFileName))
+    if (!ver_is_safe_filename((LPCWSTR)wsrc_fn.c_str())) {
+        tt_set_last_error(0);
+        return VIF_CANNOTREADSRC_;
+    }
+    if (!ver_is_safe_filename((LPCWSTR)wdst_fn.c_str()))
         return VIF_CANNOTCREATE_;
     auto join_utf8 = [](const std::string &dir, const std::string &file) {
         std::string s = dir;
@@ -1137,10 +1196,10 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
         s += file;
         return s;
     };
-    std::string src_dir_u8 = tt::U8(szSrcDir).c_str();
-    std::string dst_dir_u8 = tt::U8(szDestDir).c_str();
-    std::string src_fn_u8  = tt::U8(szSrcFileName).c_str();
-    std::string dst_fn_u8  = tt::U8(szDestFileName).c_str();
+    std::string src_dir_u8 = tt_u16_to_utf8(wsrc_dir);
+    std::string dst_dir_u8 = tt_u16_to_utf8(wdst_dir);
+    std::string src_fn_u8  = tt_u16_to_utf8(wsrc_fn);
+    std::string dst_fn_u8  = tt_u16_to_utf8(wdst_fn);
     std::string src_win = join_utf8(src_dir_u8, src_fn_u8);
     std::string dst_win = join_utf8(dst_dir_u8, dst_fn_u8);
     char *src_u = tt_win_to_unix(src_win.c_str());
@@ -1246,8 +1305,8 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
             if (e == ERROR_ACCESS_DENIED || e == 32 /* ERROR_SHARING_VIOLATION */ || e == 1224 /* ERROR_USER_MAPPED_FILE */) ret = VIF_FILEINUSE_;
             else { unlink(tmp_u); ret = VIF_CANNOTRENAME_; }
         }
-        if (!ret && szCurDir && szCurDir[0] && !(uFlags & VIFF_DONTDELETEOLD_)) {
-            std::string cur_win = join_utf8(tt::U8(szCurDir).c_str(), dst_fn_u8);
+        if (!ret && !wcur_dir.empty() && !(uFlags & VIFF_DONTDELETEOLD_)) {
+            std::string cur_win = join_utf8(tt_u16_to_utf8(wcur_dir), dst_fn_u8);
             char *cur_u = tt_win_to_unix(cur_win.c_str());
             struct stat cst, dst_st;
             if (cur_u && stat(cur_u, &cst) == 0 && S_ISREG(cst.st_mode) &&
@@ -1287,7 +1346,14 @@ static WINAPI DWORD tt_VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCST
     if (!szSrcFileName || !szDestFileName || !szSrcDir || !szDestDir) return 0x00010000u;
     if (puTmpFileLen && !tt_mem_writable(puTmpFileLen, sizeof(*puTmpFileLen)))
         return 0x00040000u /* VIF_BUFFTOOSMALL */;
-    tt::A16 ws(szSrcFileName), wd(szDestFileName), wsd(szSrcDir), wdd(szDestDir), wcd(szCurDir ? szCurDir : "");
+    std::string as, ad, asd, add, acd;
+    if (!tt_read_guest_astr(szSrcFileName, as, 32768, false) ||
+        !tt_read_guest_astr(szDestFileName, ad, 32768, false) ||
+        !tt_read_guest_astr(szSrcDir, asd, 32768, false) ||
+        !tt_read_guest_astr(szDestDir, add, 32768, false) ||
+        !tt_read_guest_astr(szCurDir, acd, 32768, true))
+        return 0x00010000u;
+    tt::A16 ws(as.c_str()), wd(ad.c_str()), wsd(asd.c_str()), wdd(add.c_str()), wcd(acd.c_str());
     WCHAR wtmp[MAX_PATH] = {};
     UINT wlen = MAX_PATH;
     DWORD r = tt_VerInstallFileW(uFlags, ws.c_str(), wd.c_str(), wsd.c_str(), wdd.c_str(),

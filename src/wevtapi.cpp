@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -537,7 +538,6 @@ bool write_variant_string(const std::u16string &s, bool is_null, DWORD buf_bytes
     WCHAR nul = 0;
     memcpy(str_dst + s.size(), &nul, sizeof(WCHAR));
     evt_variant v = {};
-    memcpy(&v, buf, sizeof(evt_variant));
     v.StringVal = str_dst;
     v.Type = EVT_VAR_TYPE_STRING;
     memcpy(buf, &v, sizeof(evt_variant));
@@ -923,7 +923,10 @@ void set_extended_status(const std::u16string &msg)
 {
     pid_t tid = cur_tid();
     pthread_mutex_lock(&g_status_lock);
-    if (!g_ext_status) g_ext_status = new std::vector<ext_status_slot>();
+    if (!g_ext_status) {
+        g_ext_status = new (std::nothrow) std::vector<ext_status_slot>();
+        if (!g_ext_status) { pthread_mutex_unlock(&g_status_lock); return; }
+    }
     for (auto &s : *g_ext_status) {
         if (s.tid == tid) {
             s.msg = msg;
@@ -1447,13 +1450,20 @@ std::string classic_evt_path(const std::u16string &canonical)
     return std::string(tt_prefix) + "/eventlog/" + fname + ".evt";
 }
 
+int open_eintr(const char *path, int flags, mode_t mode = 0)
+{
+    int fd;
+    do { fd = ::open(path, flags | O_CLOEXEC, mode); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
 DWORD write_empty_evtx_file(const std::u16string &win_path)
 {
     std::string u8 = u16_to_utf8(win_path);
     if (u8.empty()) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return ERROR_PATH_NOT_FOUND;
-    int fd = ::open(up, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = open_eintr(up, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         int e = errno;
         free(up);
@@ -1491,7 +1501,7 @@ DWORD inspect_evtx_file(const std::u16string &win_path, LogInfoData &info)
     if (u8.empty()) return ERROR_INVALID_PARAMETER;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return ERROR_PATH_NOT_FOUND;
-    int fd = ::open(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = open_eintr(up, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     int open_err = errno;
     free(up);
     if (fd < 0) {
@@ -1559,7 +1569,7 @@ void inspect_channel_log(const std::u16string &canonical, LogInfoData &info)
     /* If classic eventlog.cpp has a backing .evt file for this channel, reflect its live metadata. */
     std::string path = classic_evt_path(canonical);
     for (int tries = 0; tries < 8; tries++) {
-        tt::ScopedFlockFd lk(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        tt::ScopedFlockFd lk(open_eintr(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         if (lk.fd() < 0) return;
         if (lk.lock(LOCK_SH) != 0) return;
         struct stat st = {}, ps = {};
@@ -1587,7 +1597,7 @@ DWORD clear_classic_evt_log(const std::u16string &canonical)
 {
     std::string path = classic_evt_path(canonical);
     for (int tries = 0; tries < 8; tries++) {
-        tt::ScopedFlockFd lk(::open(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        tt::ScopedFlockFd lk(open_eintr(path.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         if (lk.fd() < 0) {
             if (errno == ENOENT) return ERROR_SUCCESS;
             return ERROR_ACCESS_DENIED;
@@ -1714,7 +1724,7 @@ void load_classic_evt_records(const std::u16string &canonical, bool reverse, std
     tt::ScopedFlockFd lk;
     struct stat st = {};
     for (int tries = 0; tries < 8; tries++) {
-        lk.reset(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        lk.reset(open_eintr(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         if (lk.fd() < 0) return;
         if (lk.lock(LOCK_SH) != 0) return;
         struct stat ps = {};
@@ -1847,10 +1857,20 @@ bool decode_handle(HANDLE h, uint32_t &id)
     return true;
 }
 
+std::shared_ptr<EvtObj> make_evt_obj(EvtKind k)
+{
+    EvtObj *p = new (std::nothrow) EvtObj(k);
+    return p ? std::shared_ptr<EvtObj>(p) : nullptr;
+}
+
 HANDLE alloc_handle(std::shared_ptr<EvtObj> obj)
 {
+    if (!obj) return nullptr;
     pthread_mutex_lock(&g_evt_lock);
-    if (!g_handles) g_handles = new std::unordered_map<uint32_t, std::shared_ptr<EvtObj>>();
+    if (!g_handles) {
+        g_handles = new (std::nothrow) std::unordered_map<uint32_t, std::shared_ptr<EvtObj>>();
+        if (!g_handles) { pthread_mutex_unlock(&g_evt_lock); return nullptr; }
+    }
     uint32_t id = g_next_id;
     for (uint32_t tries = 0; tries < 0xFFFFu; tries++) {
         if (!id) id = 1;
@@ -2141,7 +2161,7 @@ static WINAPI HANDLE tt_EvtOpenSession(DWORD login_class, void *login, DWORD tim
         if (l.Domain && !read_guest_wstr(l.Domain, 1024, tmp, &err)) { tt_set_last_error(err); return nullptr; }
         if (l.Password && !read_guest_wstr(l.Password, 1024, tmp, &err)) { tt_set_last_error(err); return nullptr; }
     }
-    HANDLE h = alloc_handle(std::make_shared<EvtObj>(EvtKind::Session));
+    HANDLE h = alloc_handle(make_evt_obj(EvtKind::Session));
     if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
     return h;
 }
@@ -2179,7 +2199,8 @@ static WINAPI HANDLE tt_EvtOpenChannelEnum(HANDLE session, DWORD flags)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    auto obj = std::make_shared<EvtObj>(EvtKind::ChannelEnum);
+    auto obj = make_evt_obj(EvtKind::ChannelEnum);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     obj->items = enumerate_all_channels();
     HANDLE h = alloc_handle(std::move(obj));
     if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
@@ -2270,7 +2291,8 @@ static WINAPI HANDLE tt_EvtOpenChannelConfig(HANDLE session, const WCHAR *channe
         tt_set_last_error(ERROR_EVT_CHANNEL_NOT_FOUND_);
         return nullptr;
     }
-    auto obj = std::make_shared<EvtObj>(EvtKind::ChannelConfig);
+    auto obj = make_evt_obj(EvtKind::ChannelConfig);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     load_channel_config(canonical, obj->ch_cfg);
     HANDLE h = alloc_handle(std::move(obj));
     tt_set_last_error(h ? ERROR_SUCCESS : ERROR_OUTOFMEMORY);
@@ -2577,7 +2599,8 @@ static WINAPI HANDLE tt_EvtOpenLog(HANDLE session, const WCHAR *path, DWORD flag
         return nullptr;
     }
 
-    auto obj = std::make_shared<EvtObj>(EvtKind::Log);
+    auto obj = make_evt_obj(EvtKind::Log);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     if (flags == EVT_OPEN_CHANNEL_PATH) {
         if (!is_valid_channel_path(p)) {
             tt_set_last_error(ERROR_EVT_INVALID_CHANNEL_PATH_);
@@ -2881,7 +2904,8 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
         }
     }
 
-    auto obj = std::make_shared<EvtObj>(EvtKind::Query);
+    auto obj = make_evt_obj(EvtKind::Query);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     obj->flags = flags;
     if (path) {
         std::u16string p;
@@ -2979,9 +3003,12 @@ static WINAPI BOOL tt_EvtNext(HANDLE result_set, DWORD event_array_size, HANDLE 
     std::vector<HANDLE> out_handles;
     out_handles.reserve(batch.size());
     for (auto &ev : batch) {
-        auto eo = std::make_shared<EvtObj>(EvtKind::Event);
-        eo->ev_data = std::move(ev);
-        HANDLE eh = alloc_handle(std::move(eo));
+        auto eo = make_evt_obj(EvtKind::Event);
+        HANDLE eh = nullptr;
+        if (eo) {
+            eo->ev_data = std::move(ev);
+            eh = alloc_handle(std::move(eo));
+        }
         if (!eh) {
             for (HANDLE ch : out_handles) close_handle(ch);
             pthread_mutex_lock(&obj->lock);
@@ -3202,7 +3229,8 @@ static WINAPI HANDLE tt_EvtCreateRenderContext(DWORD value_paths_count, const WC
         }
     }
 
-    auto obj = std::make_shared<EvtObj>(EvtKind::RenderContext);
+    auto obj = make_evt_obj(EvtKind::RenderContext);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     obj->rc_flags = flags;
     obj->rc_paths = std::move(paths);
     HANDLE h = alloc_handle(std::move(obj));
@@ -3212,7 +3240,8 @@ static WINAPI HANDLE tt_EvtCreateRenderContext(DWORD value_paths_count, const WC
 
 static WINAPI HANDLE tt_EvtCreateBookmark(const WCHAR *bookmark_xml)
 {
-    auto obj = std::make_shared<EvtObj>(EvtKind::Bookmark);
+    auto obj = make_evt_obj(EvtKind::Bookmark);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     if (bookmark_xml) {
         std::u16string xml;
         DWORD err = 0;
@@ -3413,7 +3442,8 @@ static WINAPI HANDLE tt_EvtSubscribe(HANDLE session, HANDLE signal_event, const 
         canonical = u"Application";
     }
 
-    auto obj = std::make_shared<EvtObj>(EvtKind::Subscription);
+    auto obj = make_evt_obj(EvtKind::Subscription);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     obj->query_names.push_back(canonical);
     obj->query_statuses.push_back(ERROR_SUCCESS);
     obj->signal_event = signal_event;
@@ -3446,7 +3476,8 @@ static WINAPI HANDLE tt_EvtOpenPublisherEnum(HANDLE session, DWORD flags)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    auto obj = std::make_shared<EvtObj>(EvtKind::PublisherEnum);
+    auto obj = make_evt_obj(EvtKind::PublisherEnum);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     obj->items = enumerate_all_publishers();
     HANDLE h = alloc_handle(std::move(obj));
     tt_set_last_error(h ? ERROR_SUCCESS : ERROR_OUTOFMEMORY);
@@ -3504,7 +3535,8 @@ static WINAPI HANDLE tt_EvtOpenPublisherMetadata(HANDLE session, const WCHAR *pu
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return nullptr;
     }
-    auto obj = std::make_shared<EvtObj>(EvtKind::PublisherMetadata);
+    auto obj = make_evt_obj(EvtKind::PublisherMetadata);
+    if (!obj) { tt_set_last_error(ERROR_OUTOFMEMORY); return nullptr; }
     obj->pub_info = std::move(info);
     obj->locale = locale;
     HANDLE h = alloc_handle(std::move(obj));
@@ -3567,7 +3599,7 @@ static WINAPI BOOL tt_EvtGetPublisherMetadataProperty(HANDLE pub_meta, DWORD pro
             ok = false;
             break;
         }
-        HANDLE ah = alloc_handle(std::make_shared<EvtObj>(EvtKind::ObjectArray));
+        HANDLE ah = alloc_handle(make_evt_obj(EvtKind::ObjectArray));
         if (!ah) {
             err = ERROR_OUTOFMEMORY;
             ok = false;
@@ -3787,7 +3819,9 @@ static WINAPI HANDLE tt_EvtOpenEventMetadataEnum(HANDLE pub_meta, DWORD flags)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    return alloc_handle(std::make_shared<EvtObj>(EvtKind::EventMetadataEnum));
+    HANDLE h = alloc_handle(make_evt_obj(EvtKind::EventMetadataEnum));
+    if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
+    return h;
 }
 
 static WINAPI HANDLE tt_EvtNextEventMetadata(HANDLE enum_handle, DWORD flags)

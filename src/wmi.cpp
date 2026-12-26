@@ -68,11 +68,14 @@ struct VarBox {
     {
         VARIANT c; tt_VariantInit(&c);
         tt_VariantCopy(&c, &src);
-        return std::make_shared<VarBox>(std::move(c));
+        VarBox *vb = new (std::nothrow) VarBox(std::move(c));
+        if (!vb) { tt_VariantClear(&c); return {}; }
+        return std::shared_ptr<const VarBox>(vb);
     }
     static std::shared_ptr<const VarBox> take(VARIANT &own)
     {
-        return std::make_shared<VarBox>(std::move(own));
+        VarBox *vb = new (std::nothrow) VarBox(std::move(own));
+        return vb ? std::shared_ptr<const VarBox>(vb) : nullptr;
     }
 };
 struct qual_item {
@@ -1974,14 +1977,17 @@ struct query {
     bool ok = false;
 };
 }
-static void add_where_eq(std::unique_ptr<expr> &w, const std::string &prop, const std::string &val, bool is_str)
+static bool add_where_eq(std::unique_ptr<expr> &w, const std::string &prop, const std::string &val, bool is_str)
 {
-    auto c = std::make_unique<expr>();
+    std::unique_ptr<expr> c(new (std::nothrow) expr());
+    if (!c) return false;
     c->kind = expr::E_CMP; c->prop = prop; c->op = "="; c->value = val; c->is_str = is_str;
-    if (!w) { w = std::move(c); return; }
-    auto a = std::make_unique<expr>();
+    if (!w) { w = std::move(c); return true; }
+    std::unique_ptr<expr> a(new (std::nothrow) expr());
+    if (!a) return false;
     a->kind = expr::E_AND; a->lhs = std::move(w); a->rhs = std::move(c);
     w = std::move(a);
+    return true;
 }
 static bool parse_assoc_object_path(const std::string &raw, std::string &cls_out, std::unique_ptr<expr> &where_out)
 {
@@ -2044,8 +2050,7 @@ static bool parse_assoc_object_path(const std::string &raw, std::string &cls_out
         if (!read_val(p, vp, false, val, is_str) || vp != p.size()) return false;
         const char *kp = primary_key_prop(cls_out);
         if (!kp) return false;
-        add_where_eq(where_out, kp, val, is_str);
-        return true;
+        return add_where_eq(where_out, kp, val, is_str);
     }
 
     std::string rest = p.substr(sep + 1);
@@ -2063,7 +2068,7 @@ static bool parse_assoc_object_path(const std::string &raw, std::string &cls_out
         std::string val;
         bool is_str = false;
         if (!read_val(rest, vp, true, val, is_str)) return false;
-        add_where_eq(where_out, k, val, is_str);
+        if (!add_where_eq(where_out, k, val, is_str)) return false;
         if (vp < rest.size()) {
             if (rest[vp] != ',') return false;
             vp++;
@@ -2196,7 +2201,9 @@ static query parse_wql(const std::string &q)
         auto new_expr = [&]() -> std::unique_ptr<expr> {
             if (nodes >= MAX_WQL_NODES) { bad = true; return nullptr; }
             nodes++;
-            return std::make_unique<expr>();
+            std::unique_ptr<expr> e(new (std::nothrow) expr());
+            if (!e) bad = true;
+            return e;
         };
         auto parse_primary = [&](auto &self_or, int depth) -> std::unique_ptr<expr> {
             if (depth > 64) { bad = true; return nullptr; }
@@ -4447,11 +4454,14 @@ class Services final : public tt::Com<Services, IWbemServices> {
         std::vector<object> out;
         HRESULT hr = run_objects(q, out);
         if (hr != S_OK) {
-            if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) { *e = new Enumerator(hr); return S_OK; }
+            if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) {
+                *e = new (std::nothrow) Enumerator(hr);
+                return *e ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
             return hr;
         }
-        *e = new Enumerator(std::move(out));
-        return S_OK;
+        *e = new (std::nothrow) Enumerator(std::move(out));
+        return *e ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
     HRESULT resolve_object_path(BSTR path, ClassObject **out_obj)
     {
@@ -4521,7 +4531,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     std::string val;
                     if (!parse_val(p, vp, false, val) || vp != p.size()) return WBEM_E_INVALID_OBJECT_PATH;
                     const char *kp = primary_key_prop(q.cls);
-                    if (kp) add_where_eq(q.where, kp, val, true);
+                    if (kp) { if (!add_where_eq(q.where, kp, val, true)) return WBEM_E_OUT_OF_MEMORY; }
                     else implied_unknown_key = true;
                 }
             } else {
@@ -4538,7 +4548,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     size_t vp = eq + 1;
                     std::string unesc;
                     if (!parse_val(rest, vp, true, unesc)) return WBEM_E_INVALID_OBJECT_PATH;
-                    add_where_eq(q.where, k, unesc, true);
+                    if (!add_where_eq(q.where, k, unesc, true)) return WBEM_E_OUT_OF_MEMORY;
                     if (vp < rest.size()) {
                         if (rest[vp] != ',') return WBEM_E_INVALID_OBJECT_PATH;
                         vp++;
@@ -4560,8 +4570,8 @@ class Services final : public tt::Com<Services, IWbemServices> {
             objs[0].genus = WBEM_GENUS_CLASS;
             for (prop &pr : objs[0].props) set_null(pr);
         }
-        *out_obj = new ClassObject(std::move(objs[0]));
-        return S_OK;
+        *out_obj = new (std::nothrow) ClassObject(std::move(objs[0]));
+        return *out_obj ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
     void unlink_async_op(const std::shared_ptr<async_op> &op)
     {
@@ -4575,7 +4585,8 @@ class Services final : public tt::Com<Services, IWbemServices> {
         if (!sink || !tt_probe_com_iface(sink, 5, true)) return;
         com_hold<Services> self(this);
         if (!sink_addref_guarded(sink)) return;
-        auto op = std::make_shared<async_op>(async_op{ sink, false });
+        std::shared_ptr<async_op> op(new (std::nothrow) async_op{ sink, false });
+        if (!op) { sink_release_guarded(sink); return; }
         pthread_mutex_lock(&async_lock_);
         active_ops_.push_back(op);
         pthread_mutex_unlock(&async_lock_);
@@ -4603,7 +4614,8 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     bool cancelled = (*c->op)->cancelled;
                     pthread_mutex_unlock(&c->svc->async_lock_);
                     if (cancelled) { c->final_hr = WBEM_E_CALL_CANCELLED; break; }
-                    c->cur = new ClassObject(std::move((*c->objs)[i]));
+                    c->cur = new (std::nothrow) ClassObject(std::move((*c->objs)[i]));
+                    if (!c->cur) { c->final_hr = WBEM_E_OUT_OF_MEMORY; break; }
                     IWbemClassObject *o = c->cur;
                     { tt::AppCall app; c->sink->Indicate(1, &o); }
                     c->cur->Release();
@@ -4761,7 +4773,8 @@ public:
             hr = resolve_object_path(path, &co);
         }
         if (!sink_addref_guarded(sink)) { if (co) co->Release(); return S_OK; }
-        auto op = std::make_shared<async_op>(async_op{ sink, false });
+        std::shared_ptr<async_op> op(new (std::nothrow) async_op{ sink, false });
+        if (!op) { if (co) co->Release(); sink_release_guarded(sink); return WBEM_E_OUT_OF_MEMORY; }
         pthread_mutex_lock(&async_lock_);
         active_ops_.push_back(op);
         pthread_mutex_unlock(&async_lock_);
@@ -6286,7 +6299,8 @@ template <class T>
 HRESULT create_com(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    T *obj = new T();
+    T *obj = new (std::nothrow) T();
+    if (!obj) { *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
     return hr;
@@ -6295,7 +6309,8 @@ HRESULT create_empty_class_object(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
     object o; o.genus = WBEM_GENUS_CLASS;
-    ClassObject *obj = new ClassObject(std::move(o));
+    ClassObject *obj = new (std::nothrow) ClassObject(std::move(o));
+    if (!obj) { *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
     return hr;

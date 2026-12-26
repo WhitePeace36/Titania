@@ -1308,8 +1308,9 @@ UINT Database::commit()
         for (size_t i = 1; i < pool_end; i++) {
             if (refs[i] == 0) { put16(p, 0); put16(p, 0); continue; }
             std::string e = cp_encode(strings[i], codepage);
-            if (e.size() > 0xFFFF) { put16(p, 0); put16(p, refs[i] & 0xFFFF); put16(p, (uint32_t)e.size() & 0xFFFF); put16(p, (uint32_t)(e.size() >> 16)); }
-            else { put16(p, (uint32_t)e.size()); put16(p, refs[i] & 0xFFFF); }
+            uint32_t rc = refs[i] > 0xFFFFu ? 0xFFFFu : refs[i];
+            if (e.size() > 0xFFFF) { put16(p, 0); put16(p, rc); put16(p, (uint32_t)e.size() & 0xFFFF); put16(p, (uint32_t)(e.size() >> 16)); }
+            else { put16(p, (uint32_t)e.size()); put16(p, rc); }
             d.insert(d.end(), e.begin(), e.end());
         }
         out.push_back({ stream_encode(u"_StringPool", true), p });
@@ -2548,6 +2549,54 @@ UINT view_modify(View *v, int mode, Record *rec)
         return ERROR_SUCCESS;
     }
     case 1: case 7: case 3: case 4: case 5: {   /* INSERT, INSERT_TEMPORARY, ASSIGN, REPLACE, MERGE */
+        if (streams || storages) {
+            if (db->read_only) return E_FUNCTION_FAILED;
+            ustr name;
+            std::shared_ptr<Blob> b;
+            for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
+                if (q.sel[i].literal || q.sel[i].ci < 0) continue;
+                const Field &f = rec->f[i + 1];
+                if (q.sel[i].ci == 0) name = f.str();
+                else if (q.sel[i].ci == 1) {
+                    if (f.k == Field::STREAM) b = f.blob ? f.blob : db->stream(f.s);
+                    else if (f.k == Field::STORAGE) {
+                        if (f.blob) b = f.blob;
+                        else {
+                            auto it = db->new_storages.find(f.s);
+                            if (it != db->new_storages.end()) b = it->second;
+                        }
+                    }
+                }
+            }
+            if (name.empty() || !b) return E_FUNCTION_FAILED;
+            if (streams) {
+                bool exists = db->stream_exists(name);
+                if (exists) {
+                    if (mode == 1 || mode == 7) return E_FUNCTION_FAILED;
+                    if (mode == 5) return ERROR_SUCCESS;
+                } else if (mode == 4) {
+                    return E_FUNCTION_FAILED;
+                }
+                db->set_stream(name, b);
+                return ERROR_SUCCESS;
+            }
+            if (name.size() > 31 || ieq(name, SUMINFO_NAME)) return E_FUNCTION_FAILED;
+            bool exists = db->storage_exists(name);
+            if (exists) {
+                if (mode == 1 || mode == 7) return E_FUNCTION_FAILED;
+                if (mode == 5) return ERROR_SUCCESS;
+            } else if (mode == 4) {
+                return E_FUNCTION_FAILED;
+            }
+            for (const auto &sn : db->stream_names())
+                if (ieq(sn, name) || ieq(stream_encode(sn, false), name)) return E_FUNCTION_FAILED;
+            for (const auto &kv : db->ext_streams)
+                if (ieq(kv.first, name) || ieq(stream_encode(kv.first, false), name)) return E_FUNCTION_FAILED;
+            Storage sub;
+            if (!sub.open_mem(b->data.data(), b->data.size())) return E_FUNCTION_FAILED;
+            db->set_storage(name, b);
+            return ERROR_SUCCESS;
+        }
         if (mode == 4 && (db->virtual_table(t->name) || !own_row())) return E_FUNCTION_FAILED;   /* REPLACE: a fetched record (Win11 26100) */
         auto r = std::make_shared<Row>();
         r->v.resize(t->cols.size());

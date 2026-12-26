@@ -984,7 +984,7 @@ static WINAPI BOOLEAN tt_WriteProcessorPwrScheme(UINT uiID, MACHINE_PROCESSOR_PO
 
 static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
 {
-    if (!lpfn) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!lpfn || !tt_code_callable((const void *)lpfn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<LegacyScheme> snapshot;
     {
         tt::ScopedLock lk(g_pwr_lock);
@@ -996,6 +996,7 @@ static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
         std::vector<WCHAR> desc(s.desc.begin(), s.desc.end()); desc.push_back(0);
         POWER_POLICY_ pol = s.policy;
         BOOLEAN cont;
+        if (!tt_code_callable((const void *)lpfn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         {
             tt::AppCall app;
             cont = lpfn(s.id, (DWORD)(name.size() * sizeof(WCHAR)), name.data(),
@@ -1031,9 +1032,10 @@ static WINAPI DWORD tt_PowerGetActiveScheme(HANDLE root, GUID **out)
         tt::ScopedLock lk(g_pwr_lock);
         cur = g_active_scheme_guid;
     }
-    *out = (GUID *)tt_local_alloc(sizeof(GUID), false);
-    if (!*out) return ERROR_NOT_ENOUGH_MEMORY;
-    **out = cur;
+    GUID *p = (GUID *)tt_local_alloc(sizeof(GUID), false);
+    if (!p) return ERROR_NOT_ENOUGH_MEMORY;
+    *p = cur;
+    *out = p;
     return ERROR_SUCCESS;
 }
 
@@ -1191,7 +1193,7 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
     if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
         if (!tt_mem_readable(recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
         memcpy(&sub, recipient, sizeof sub);
-        if (!sub.cb) return ERROR_INVALID_PARAMETER;
+        if (!sub.cb || !tt_code_callable((const void *)sub.cb)) return ERROR_INVALID_PARAMETER;
     }
     auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, tt_power_new_id() };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;
@@ -1233,7 +1235,7 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
     if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
         if (!tt_mem_readable(recipient, sizeof sub)) return ERROR_INVALID_PARAMETER;
         memcpy(&sub, recipient, sizeof sub);
-        if (!sub.cb) return ERROR_INVALID_PARAMETER;
+        if (!sub.cb || !tt_code_callable((const void *)sub.cb)) return ERROR_INVALID_PARAMETER;
     }
     auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, tt_power_new_id() };
     if (!e) return ERROR_NOT_ENOUGH_MEMORY;

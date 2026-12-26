@@ -18,6 +18,7 @@
 #include "util/oleaut_decl.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include "cab.h"
@@ -3745,13 +3746,13 @@ static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ig
     std::string e = u8(entry);
     void *fn = k32<void *(WINAPI *)(void *, const char *)>("GetProcAddress")(h, e.c_str());
     UINT r = E_INSTALL_FAILURE;
-    if (fn) {
+    if (fn && tt_code_callable(fn)) {
         DWORD hi = handle_new(p);
         struct CaCall { UINT (WINAPI *fn)(DWORD); DWORD hi; UINT r; };
         CaCall cc = { (UINT (WINAPI *)(DWORD))fn, hi, E_INSTALL_FAILURE };
         DWORD ex = 0;
         struct CaDepthGuard { CaDepthGuard() { ++ca_depth; } ~CaDepthGuard() { --ca_depth; } } ca_guard;
-        if (tt_seh_guard([](void *a) { CaCall *c = (CaCall *)a; c->r = c->fn(c->hi); }, &cc, nullptr, nullptr, &ex)) {
+        if (tt_seh_guard([](void *a) { tt::AppCall app; CaCall *c = (CaCall *)a; c->r = c->fn(c->hi); }, &cc, nullptr, nullptr, &ex)) {
             r = cc.r;
             p->log("Custom action: %s!%s returned %u", u8(dll_path).c_str(), e.c_str(), r);
         } else {

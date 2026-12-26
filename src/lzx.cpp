@@ -18,6 +18,7 @@
  */
 #include "cab.h"
 #include <algorithm>
+#include <new>
 
 namespace {
 constexpr int NUM_CHARS = 256, PRETREE_SYMS = 20, ALIGNED_SYMS = 8, LENGTH_SYMS = 249, MAX_SLOTS = 50;
@@ -109,7 +110,8 @@ bool tt_lzx::init(int window_bits)
 {
     if (window_bits < 15 || window_bits > 21) return false;
     delete s;
-    s = new state();
+    s = new (std::nothrow) state();
+    if (!s) return false;
     s->wsize = 1u << window_bits;
     s->win.assign(s->wsize, 0);
     int slots = window_bits == 21 ? 50 : window_bits == 20 ? 42 : window_bits * 2;
