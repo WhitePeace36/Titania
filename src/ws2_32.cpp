@@ -4058,7 +4058,7 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
                 if (!more || cancel_blocking) break;
             }
             if (cancel_blocking) { errno = EINTR; break; }
-            pollfd p = { q ? -1 : -1, ev, 0 };
+            pollfd p = { -1, ev, 0 };
             {
                 SockWaitQGuard wg(s, &w, nullptr, false, &in_blocking);
                 int fd = waiter_add(s, &w, cfd);

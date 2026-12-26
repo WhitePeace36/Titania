@@ -1090,8 +1090,6 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
             if (removed) {
                 *c->sw_listed = false;
                 fl_update_nwaits();
-            }
-            {
                 FLock g(w->l);
                 fl_unlist(w->l, w->kw);
                 if (w->kw.fd >= 0) {

@@ -1589,7 +1589,9 @@ bool tt_dirwatch_cancel_sync(uint64_t serial)
     bool hit = false;
     pthread_mutex_lock(&dw_lock);
     for (auto &e : live)
-        hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.sync && r.issuer == serial; }, true);
+        hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) {
+            return r.sync && !(__atomic_load_n(&r.sync->state, __ATOMIC_ACQUIRE) & 4u) && r.issuer == serial;
+        }, true);
     if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);

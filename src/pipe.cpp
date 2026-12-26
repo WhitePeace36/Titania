@@ -791,7 +791,14 @@ static void pipe_complete_apc(OVERLAPPED_ *ov, NTSTATUS st, DWORD bytes, pipe_ap
 struct PipeConnFd {
     int fd;
     uint32_t refs;
+    PipeConnFd *next_free = nullptr;
 };
+static PipeConnFd *g_pipe_cf_retire = nullptr;
+static void pipe_cf_reap()
+{
+    PipeConnFd *list = __atomic_exchange_n(&g_pipe_cf_retire, (PipeConnFd *)nullptr, __ATOMIC_ACQ_REL);
+    while (list) { PipeConnFd *nx = list->next_free; delete list; list = nx; }
+}
 void tt_pipe_conn_fd_release(PipeConnFd *cf)
 {
     if (!cf) return;
@@ -951,6 +958,23 @@ void pipe_fd_unref(tt_pipe *p)
         }
     }
     for (PipeConnFd *rcf : to_release) tt_pipe_conn_fd_release(rcf);
+}
+void pipe_fd_unref_async(tt_pipe *p)
+{
+    if (__atomic_sub_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST) != 0) return;
+    if (!__atomic_load_n(&p->fd_nretired, __ATOMIC_SEQ_CST)) return;
+    tt::ScopedLock l(p->fd_lock);
+    if (__atomic_load_n(&p->fd_inflight, __ATOMIC_SEQ_CST) != 0 || p->fd_retired.empty()) return;
+    for (PipeConnFd *rcf : p->fd_retired) {
+        if (rcf && __atomic_sub_fetch(&rcf->refs, 1u, __ATOMIC_ACQ_REL) == 0) {
+            if (rcf->fd > 2) { close(rcf->fd); rcf->fd = -1; }
+            PipeConnFd *head = __atomic_load_n(&g_pipe_cf_retire, __ATOMIC_RELAXED);
+            do { rcf->next_free = head; }
+            while (!__atomic_compare_exchange_n(&g_pipe_cf_retire, &head, rcf, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+    }
+    p->fd_retired.clear();
+    __atomic_store_n(&p->fd_nretired, 0u, __ATOMIC_SEQ_CST);
 }
 void pipe_retire_conn_fd(tt_pipe *p, PipeConnFd *cf)
 {
@@ -2176,6 +2200,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
         tt_wait_q_hook *h; bool *on;
         ~PollWhPop() { if (*on) { *on = false; tt_wait_q_pop(h); } }
     } poll_wh_pop = { &poll_wh, &poll_wh_on };
+    auto pop_poll_wh = [&]() { if (poll_wh_on) { poll_wh_on = false; tt_wait_q_pop(&poll_wh); } };
     bool alert_early = false;
     {
         tt::NoSuspend ns;
@@ -2213,7 +2238,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
             if (now_ns >= deadline_ns) {
                 for (size_t i = 0; i < nfds; i++) pfs[i].revents = 0;
-                { tt::NoSuspend ns; hold.reset(); disarm(false); }
+                { tt::NoSuspend ns; pop_poll_wh(); hold.reset(); disarm(false); }
                 return 0;
             }
             uint64_t diff_ms = (deadline_ns - now_ns + 999999ull) / 1000000ull;
@@ -2233,7 +2258,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             uint64_t v = 0;
             (void)!read(efd, &v, sizeof v);
             if (has_alert()) {
-                { tt::NoSuspend ns; hold.reset(); disarm(false); }
+                { tt::NoSuspend ns; pop_poll_wh(); hold.reset(); disarm(false); }
                 consume_alert();
                 errno = ECANCELED;
                 return -1;
@@ -2242,7 +2267,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             if (prev > 0) { uint64_t one = 1; (void)!write(prev - 1, &one, sizeof one); }
             continue;
         }
-        { tt::NoSuspend ns; hold.reset(); disarm(r >= 0 && (apfs[nfds].revents & POLLIN)); }
+        { tt::NoSuspend ns; pop_poll_wh(); hold.reset(); disarm(r >= 0 && (apfs[nfds].revents & POLLIN)); }
         if ((r >= 0 ? !any_user : (saved_err == EINTR && !sio.cancelled())) && consume_alert()) {
             errno = ECANCELED;
             return -1;
@@ -2550,6 +2575,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     struct MsgQwGuard { decltype(msg_qw_clear) &qw; decltype(msg_wq_leave) &wq; ~MsgQwGuard() { qw(); wq(); } } msg_qw_guard{ msg_qw_clear, msg_wq_leave };
     std::optional<PipeHold<decltype(undo)>> hold;
     bool mqw_wh_on = false;
+    tt_thread *self_th = tt_thread_has_teb() ? tt_current() : nullptr;
     /* Async-signal-safe wait_q cancel for SetThreadContext / SEH / longjmp / TerminateThread in pipe_write (SIB-H16W-7). */
     auto mqw_unwind = [&]() {
         msg_qw_clear();
@@ -2562,10 +2588,12 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
             if (mqw.efd >= 0) { close(mqw.efd); mqw.efd = -1; }
         }
         ds_abort();
+        m.take_back(p);
+        m.drop();
         bool dropped_hold = hold && hold_unlink(&*hold);
         tt_sio_on_unlink(&on);
-        if (sio_on && tt_thread_has_teb()) tt_sio_drop(tt_current());
-        if (dropped_hold) __atomic_sub_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
+        if (sio_on && self_th) tt_sio_drop(self_th);
+        if (dropped_hold) pipe_fd_unref_async(p);
     };
     struct MqwWhCtx { void (*fn)(void *); void *env; } mqw_wh_ctx = {
         [](void *e) { (*static_cast<decltype(mqw_unwind) *>(e))(); }, &mqw_unwind
@@ -3475,6 +3503,14 @@ static void conn_efd_back(pipe_conn *c, int d, int fd, bool signaled = false)
             dq.sync_rd_efd_pool.push_back(fd);
             return;
         }
+    }
+    close(fd);
+}
+static void conn_efd_back_async(pipe_conn *c, int d, int fd)
+{
+    {
+        tt::ScopedLock l(c->mu);
+        conn_efd_unlist_locked(c->dir[d], fd);   /* in-place vector::erase: zero alloc/free */
     }
     close(fd);
 }
@@ -4789,15 +4825,33 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
             if (__atomic_load_n(&g_pipe_pw_retire, __ATOMIC_ACQUIRE)) pipe_pw_reap();
             if (__atomic_load_n(&g_pipe_conn_retire, __ATOMIC_ACQUIRE)) pipe_conn_reap();
+            if (__atomic_load_n(&g_pipe_cf_retire, __ATOMIC_ACQUIRE)) pipe_cf_reap();
+            tt_thread *self_th4 = tt_thread_has_teb() ? tt_current() : nullptr;
             auto unwind4 = [&]() {
                 bool dropped = hold && hold_unlink(&*hold);
+                uint32_t drop_shares = 1u;
+                if (dropped) {
+                    tt::ScopedLock l(c->mu);
+                    if (!__atomic_load_n(&sync_pw->sync_done, __ATOMIC_ACQUIRE)) {
+                        auto &wqs = c->dir[d].writes;
+                        auto it = std::find(wqs.begin(), wqs.end(), sync_pw);
+                        if (it != wqs.end()) {
+                            pipe_pw_dec_bytes(c->dir[d], sync_pw->len - sync_pw->off);
+                            dq_erase_pw(c->dir[d], it);
+                            conn_wake_flush(c->dir[d]);
+                            sync_pw->sync_st = ST_CANCELLED;
+                            __atomic_store_n(&sync_pw->sync_done, 1u, __ATOMIC_RELEASE);
+                            drop_shares = 2u;
+                        }
+                    }
+                }
                 tt_sio_on_unlink(&sio_on_g);
-                if (!o->u.file.overlapped && tt_thread_has_teb()) tt_sio_drop(tt_current());
+                if (!o->u.file.overlapped && self_th4) tt_sio_drop(self_th4);
                 if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
                 if (dropped) {
-                    pipe_pw_drop_async(sync_pw, 1u);
+                    pipe_pw_drop_async(sync_pw, drop_shares);
                     conn_unref_async(c);
-                    __atomic_sub_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
+                    pipe_fd_unref_async(p);
                 }
             };
             tt_wait_q_hook wh4;
@@ -4867,15 +4921,16 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 pipe_fd_unref(p);   /* (the caller's pin) */
             };
             std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
+            tt_thread *self_th3w = tt_thread_has_teb() ? tt_current() : nullptr;
             auto unwind3w = [&]() {
-                if (efd >= 0) { int f = efd; efd = -1; conn_efd_back(c, d, f); }
+                if (efd >= 0) { int f = efd; efd = -1; conn_efd_back_async(c, d, f); }
                 bool dropped = hold && hold_unlink(&*hold);
                 tt_sio_on_unlink(&sio_on_g);
-                if (tt_thread_has_teb()) tt_sio_drop(tt_current());
+                if (self_th3w) tt_sio_drop(self_th3w);
                 if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
                 if (dropped) {
                     conn_unref_async(c);
-                    __atomic_sub_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
+                    pipe_fd_unref_async(p);
                 }
             };
             tt_wait_q_hook wh3w;
@@ -4883,7 +4938,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 [](void *e) { (*static_cast<decltype(unwind3w) *>(e))(); }, &unwind3w
             };
             tt_wait_q_push(&wh3w, [](void *cp) { auto *c = (Wh3wCtx *)cp; c->fn(c->env); }, &wh3w_ctx);
-            struct Wh3wPop { tt_wait_q_hook *h; ~Wh3wPop() { tt_wait_q_pop(h); } } wh3w_pop = { &wh3w };
+            struct Wh3wPop { tt_wait_q_hook *h; bool on = true; ~Wh3wPop() { if (on) tt_wait_q_pop(h); } } wh3w_pop = { &wh3w };
             if (!o->u.file.overlapped) { tt::NoSuspend ns; tt_pipe_transfer_pends(o); marked_busy = true; }
             while (woff < n) {
                 uint32_t fseq = 0;
@@ -4974,6 +5029,8 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             }
             {
                 tt::NoSuspend ns;
+                wh3w_pop.on = false;
+                tt_wait_q_pop(&wh3w);
                 hold.reset();
                 if (efd >= 0) { int f = efd; efd = -1; conn_efd_back(c, d, f); }
                 if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
@@ -4995,13 +5052,13 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         done.flush();
         conn_unref(c);
         if (action == 2) {
-            if (done_out) *done_out = 0;
+            if (done_out) (void)tt_poke(done_out, (DWORD)0);
             tt_set_last_error(ERROR_IO_PENDING);
             return 0;
         }
         if (action == -2 && !transact_write) {
             int xr = xpw_start_write(o, p, buf, n, ov, apc);
-            if (xr != 0) { if (done_out) *done_out = 0; return 0; }
+            if (xr != 0) { if (done_out) (void)tt_poke(done_out, (DWORD)0); return 0; }
         }
         return -1;   /* shared/cross-process write falls through to pipe_send */
     }
@@ -5102,15 +5159,16 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         done.flush();
         tt_sio_on sio_on_g(!o->u.file.overlapped ? o : nullptr);
         tt::SyncIo sio(!o->u.file.overlapped);
+        tt_thread *self_th3r = tt_thread_has_teb() ? tt_current() : nullptr;
         auto unwind3r = [&]() {
-            if (rd_efd >= 0) { int f = rd_efd; rd_efd = -1; conn_efd_back(c, d, f); }
+            if (rd_efd >= 0) { int f = rd_efd; rd_efd = -1; conn_efd_back_async(c, d, f); }
             bool dropped = hold && hold_unlink(&*hold);
             tt_sio_on_unlink(&sio_on_g);
-            if (!o->u.file.overlapped && tt_thread_has_teb()) tt_sio_drop(tt_current());
+            if (!o->u.file.overlapped && self_th3r) tt_sio_drop(self_th3r);
             if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
             if (dropped) {
                 conn_unref_async(c);
-                __atomic_sub_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
+                pipe_fd_unref_async(p);
             }
         };
         tt_wait_q_hook wh3r;
@@ -5118,7 +5176,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             [](void *e) { (*static_cast<decltype(unwind3r) *>(e))(); }, &unwind3r
         };
         tt_wait_q_push(&wh3r, [](void *cp) { auto *c = (Wh3rCtx *)cp; c->fn(c->env); }, &wh3r_ctx);
-        struct Wh3rPop { tt_wait_q_hook *h; ~Wh3rPop() { tt_wait_q_pop(h); } } wh3r_pop = { &wh3r };
+        struct Wh3rPop { tt_wait_q_hook *h; bool on = true; ~Wh3rPop() { if (on) tt_wait_q_pop(h); } } wh3r_pop = { &wh3r };
         struct SyncBusyGuard {
             tt_object *obj; bool *on;
             ~SyncBusyGuard() { if (*on && obj) { *on = false; tt_pipe_transfer_done(obj); } }
@@ -5181,6 +5239,8 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         }
         {
             tt::NoSuspend ns;
+            wh3r_pop.on = false;
+            tt_wait_q_pop(&wh3r);
             hold.reset();
             if (rd_efd >= 0) { int f = rd_efd; rd_efd = -1; conn_efd_back(c, d, f, need_drain); }
             if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
@@ -5196,7 +5256,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
     done.flush();
     conn_unref(c);
     if (action == 2) {
-        if (done_out) *done_out = 0;
+        if (done_out) (void)tt_poke(done_out, (DWORD)0);
         tt_set_last_error(ERROR_IO_PENDING);
         return 0;
     }
@@ -5498,6 +5558,7 @@ void tt_pipe_thread_gone(tt_thread *t)
 {
     if (__atomic_load_n(&g_pipe_pw_retire, __ATOMIC_ACQUIRE)) pipe_pw_reap();
     if (__atomic_load_n(&g_pipe_conn_retire, __ATOMIC_ACQUIRE)) pipe_conn_reap();
+    if (__atomic_load_n(&g_pipe_cf_retire, __ATOMIC_ACQUIRE)) pipe_cf_reap();
     if (t && t->serial) hold_thread_gone(t->serial);
     if (t && t->serial && __atomic_load_n(&side_count, __ATOMIC_ACQUIRE)) side_drop(-1, t->serial);
     if (!t || !t->serial || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE) || !pipe_issuer_has(t->serial)) return;

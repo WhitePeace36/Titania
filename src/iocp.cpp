@@ -2915,10 +2915,13 @@ void tt::SyncIo::end()
 {
     if ((__atomic_fetch_and(&t_->sio, ~3u, __ATOMIC_ACQ_REL) & 3) == 2) sio_drain();   /* cancelled: take the kick */
 }
-/* t is the caller: an unwind left the frame of the SyncIo that owns the mark, or the thread exits */
+/* t is the caller (or terminated victim on TerminateThread): clear sio mark; only drain SIG_IOWAKE on t's own thread. */
 void tt_sio_drop(tt_thread *t)
 {
-    if ((__atomic_fetch_and(&t->sio, ~3u, __ATOMIC_ACQ_REL) & 3) == 2) sio_drain();
+    if (!t) return;
+    if ((__atomic_fetch_and(&t->sio, ~3u, __ATOMIC_ACQ_REL) & 3) == 2 &&
+        tt_thread_has_teb() && t == tt_current())
+        sio_drain();
 }
 int tt::SyncIo::poll(struct pollfd *p, unsigned long n, int ms)
 {

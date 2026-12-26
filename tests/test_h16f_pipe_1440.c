@@ -521,17 +521,17 @@ static void WINAPI redirect_landing(void)
 
 static int redirect_waiting_thread_ex(HANDLE th, const RawCallArgs *args, BYTE fill, int wait_immediate)
 {
-    for (int i = 0; i < 100 && !args->saved_sp; i++) Sleep(1);
-    Sleep(20);
-    if (!args->saved_sp) return 0;
+    for (int i = 0; i < 1000 && !args->saved_sp; i++) Sleep(1);
+    Sleep(25);
+    if (!args->saved_sp) { printf("  [redirect: saved_sp==0]\n"); return 0; }
     g_clobber_byte = fill;
     ResetEvent(g_land_ev);
     ResetEvent(g_exit_ev);
-    if (SuspendThread(th) == (DWORD)-1) return 0;
+    if (SuspendThread(th) == (DWORD)-1) { printf("  [redirect: SuspendThread err=%lu]\n", (unsigned long)GetLastError()); return 0; }
     CONTEXT __attribute__((aligned(16))) ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.ContextFlags = CONTEXT_FULL;
-    if (!GetThreadContext(th, &ctx)) { ResumeThread(th); return 0; }
+    if (!GetThreadContext(th, &ctx)) { printf("  [redirect: GetThreadContext err=%lu]\n", (unsigned long)GetLastError()); ResumeThread(th); return 0; }
     /* Restore top-of-frame SP saved on entry to the RWX stub (strictly above any builtin waiter frame
      * and safely inside the thread's committed stack). */
 #ifdef _WIN64
@@ -541,9 +541,12 @@ static int redirect_waiting_thread_ex(HANDLE th, const RawCallArgs *args, BYTE f
     ctx.Eip = (ULONG_PTR)redirect_landing;
     ctx.Esp = (args->saved_sp & ~(ULONG_PTR)15) - 4;
 #endif
-    if (!SetThreadContext(th, &ctx)) { ResumeThread(th); return 0; }
+    if (!SetThreadContext(th, &ctx)) { printf("  [redirect: SetThreadContext err=%lu]\n", (unsigned long)GetLastError()); ResumeThread(th); return 0; }
     ResumeThread(th);
-    return wait_immediate ? (WaitForSingleObject(g_land_ev, 2000) == WAIT_OBJECT_0) : 1;
+    if (!wait_immediate) return 1;
+    DWORD w = WaitForSingleObject(g_land_ev, 2000);
+    if (w != WAIT_OBJECT_0) { printf("  [redirect: land wait=%lu]\n", (unsigned long)w); return 0; }
+    return 1;
 }
 static int redirect_waiting_thread(HANDLE th, const RawCallArgs *args, BYTE fill)
 {
@@ -609,6 +612,11 @@ static void test_sib_h16w_stack_waiters(void)
             HANDLE th = CreateThread(NULL, 65536, tramp, &args, 0, NULL);
             CHECK(th != NULL, "SIB-H16W-2: CreateThread");
             CHECK(redirect_waiting_thread(th, &args, 0xA5), "SIB-H16W-2: redirect ReadDirectoryChangesW");
+            /* Review #7: abandoned sync dirwatch must NOT match CancelSynchronousIo while worker is still alive! */
+            BOOL csio = CancelSynchronousIo(th);
+            DWORD csio_err = GetLastError();
+            CHECK(!csio && csio_err == ERROR_NOT_FOUND,
+                  "SIB-H16W-2: CancelSynchronousIo on redirected dirwatch csio=%d err=%lu", csio, (unsigned long)csio_err);
             /* Trigger directory change so watcher thread delivers/discards abandoned sync request */
             snprintf(fpath, sizeof fpath, "%s\\ping.txt", dir);
             HANDLE f = CreateFileA(fpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -752,6 +760,43 @@ static void test_sib_h16w_stack_waiters(void)
             CHECK(WaitForSingleObject(t2, 2000) == WAIT_OBJECT_0, "SIB-H16W-7(%d): writer 2 exit", shared_mode);
             CloseHandle(t1);
             CloseHandle(t2);
+        }
+    }
+
+    /* 5e. Review #1/#2: TerminateThread on blocked sync in-process WriteFile (conn_try_io action==4)
+     * must unlink sync_pw from c->dir[d].writes AND not clobber the caller's sio state;
+     * a subsequent write+read on the same pipe must drain cleanly without hanging! */
+    {
+        WCHAR pname[128];
+        swprintf(pname, 128, L"\\\\.\\pipe\\titania_h16w7_term_%lu", (unsigned long)GetCurrentProcessId());
+        HANDLE srv = CreateNamedPipeW(pname, PIPE_ACCESS_DUPLEX,
+                                      PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                      2, 64, 64, 1000, NULL);
+        HANDLE cli = CreateFileW(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE, "R1-#2: pipe");
+        if (srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE) {
+            static char bigmsg2[128 * 1024];
+            memset(bigmsg2, 'T', sizeof bigmsg2);
+            DWORD w1 = 0;
+            RawCallArgs a1;
+            memset(&a1, 0, sizeof a1);
+            a1.fn = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "WriteFile");
+            a1.a[0] = (uintptr_t)srv; a1.a[1] = (uintptr_t)bigmsg2; a1.a[2] = sizeof bigmsg2; a1.a[3] = (uintptr_t)&w1; a1.a[4] = 0; a1.nargs = 5;
+            HANDLE t1 = CreateThread(NULL, 65536, tramp, &a1, 0, NULL);
+            for (int i = 0; i < 100 && !a1.saved_sp; i++) Sleep(1);
+            Sleep(25);
+            CHECK(TerminateThread(t1, 77), "R1-#2: TerminateThread blocked sync pipe writer");
+            CHECK(WaitForSingleObject(t1, 2000) == WAIT_OBJECT_0, "R1-#2: terminated writer exited");
+            CloseHandle(t1);
+            /* Now write a small message on srv and read it from cli: if sync_pw was NOT unlinked,
+             * cli would either read stale bigmsg2 or srv would block behind abandoned write_bytes! */
+            DWORD sw = 0, sr = 0;
+            char rbuf[32] = { 0 };
+            CHECK(WriteFile(srv, "NEXT", 4, &sw, NULL) && sw == 4, "R1-#2: write after TerminateThread sw=%lu err=%lu", (unsigned long)sw, (unsigned long)GetLastError());
+            CHECK(ReadFile(cli, rbuf, sizeof rbuf, &sr, NULL) && sr == 4 && memcmp(rbuf, "NEXT", 4) == 0,
+                  "R1-#2: read after TerminateThread sr=%lu buf=%.4s err=%lu", (unsigned long)sr, rbuf, (unsigned long)GetLastError());
+            CloseHandle(cli);
+            CloseHandle(srv);
         }
     }
 
