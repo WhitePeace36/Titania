@@ -15072,3 +15072,8 @@ src/wayland_surface.cpp              ^(test_t3_gpu_1440|test_ww_layered_noredir_
 src/wayland_input.cpp                ^test_t3_gpu_1440\b
 src/display.cpp                      ^(test_gfx_d3d_gdi_1440|wave_1075_aion2_services_wmi|test_start_files_1440)\b
 tests/test_t3_gpu_1440.c             ^test_t3_gpu_1440\b
+src/anticheat.cpp                    ^test_nw_eac_hooks_1440\b
+src/loader.cpp                       ^test_nw_eac_hooks_1440\b
+src/process.cpp                      ^test_nw_eac_hooks_1440\b
+src/kernelbase_win10_sec.cpp         ^test_nw_eac_hooks_1440\b
+tests/test_nw_eac_hooks_1440.c       ^test_nw_eac_hooks_1440\b

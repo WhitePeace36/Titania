@@ -354,6 +354,8 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
     tt_unix_env_set(descs[kind].env, root.c_str());
     tt_log("anticheat: %s.dll is served by the %s (%s)\n", lname, descs[kind].what, bridge.c_str());
     anticheat_notice(eac ? "Easy Anti-Cheat" : "BattlEye");
+    extern void tt_note_native_hooks(void);   /* loader.cpp */
+    tt_note_native_hooks();
     return true;
 }
 
@@ -551,6 +553,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             pthread_sigmask(SIG_SETMASK, &mask, NULL);
         }
 #endif
+        extern void tt_note_native_hooks(void);   /* loader.cpp */
+        tt_note_native_hooks();
     }
     __atomic_store_n(&game_named, 1u, __ATOMIC_RELEASE);
     tt_futex_wake(&game_named, 1);

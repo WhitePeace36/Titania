@@ -39,6 +39,7 @@ extern bool tt_is_wine_name(const char *n);
 extern bool tt_wine_name_allowed(const void *caller);
 extern bool tt_is_builtin_dll(const char *lname);
 extern bool tt_kuser_page(void);
+extern WINAPI void *tt_builtin_export_hookable(void **slot, const char *dll, const char *name);
 
 extern "C" void *tt_encode_pointer(void *);
 extern "C" void *tt_decode_pointer(void *);
@@ -1167,7 +1168,7 @@ static __attribute__((noinline)) WINAPI void *tt_GetProcAddressForCaller(HMODULE
     }
     typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
     static void *s_gpa = nullptr;
-    auto pGPA = (gpa_t)tt_cached_builtin(&s_gpa, "kernel32", "GetProcAddress");
+    auto pGPA = (gpa_t)tt_builtin_export_hookable(&s_gpa, "kernelbase", "GetProcAddress");
     if (!pGPA) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return nullptr; }
     if (((uintptr_t)lpProcName >> 16) != 0) {
         std::string pname;
@@ -1182,7 +1183,8 @@ static __attribute__((noinline)) WINAPI void *tt_GetProcAddressForCaller(HMODULE
             tt_set_last_error(ERROR_PROC_NOT_FOUND);
             return nullptr;
         }
-        return pGPA(hModule, pname.c_str());
+        const bool hooked = !tt_code_is_titania(tt_builtin_thunk_target((const void *)pGPA));
+        return pGPA(hModule, hooked ? lpProcName : pname.c_str());
     }
     return pGPA(hModule, lpProcName);
 }

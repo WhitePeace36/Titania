@@ -1,0 +1,557 @@
+/* Regression test for New World live-game EAC hook-chain & file-back parity:
+ *   1. HOOK-BYPASS-EOS-1: native Linux mprotect() inline hooks on kernelbase/ntdll under EAC_LAUNCHERDIR
+ *      must fire when called through kernel32!GetProcAddress (including 0xe08 binary IPC sentinel),
+ *      kernel32!GetTickCount, and kernel32!HeapFree without prior Win32 VirtualProtect/WriteProcessMemory.
+ *   2. GetProcAddressForCaller sibling: must route through kernelbase!GetProcAddress's in-image export
+ *      and pass lpProcName directly (preserving non-string binary payloads past leading NUL).
+ *   3. FILEBACK-CLOBBER-EOS-1 (x64): early inline patches written into kernel32!GetProcAddress (k32_body),
+ *      kernelbase!GetProcAddress, and user32!IsWindow before tt_builtin_file_back_base_dlls() runs on a
+ *      proof==1 run must survive intact AND remain file-backed in /proc/self/maps. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#include <winver.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "linux_id.h"
+
+static int g_fail;
+#define CHECK(cond, fmt, ...) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL %s:%d: " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__); g_fail++; } \
+} while (0)
+
+/* Raw Linux syscalls (with TITANIA_SYSCALL_DISPATCH=0) — simulates native Linux EAC mprotect() bypassing Win32 */
+static long linux_mprotect(void *addr, size_t len, int prot)
+{
+    long ret;
+#ifdef _WIN64
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(10L /* __NR_mprotect */), "D"(addr), "S"(len), "d"((long)prot)
+                     : "rcx", "r11", "memory");
+#else
+    __asm__ volatile("push %%ebx\n\tmov %1, %%ebx\n\tint $0x80\n\tpop %%ebx"
+                     : "=a"(ret)
+                     : "r"(addr), "0"(125 /* __NR_mprotect */), "c"(len), "d"(prot)
+                     : "memory");
+#endif
+    return ret;
+}
+
+#ifdef _WIN64
+static long linux_openat(const char *path, long flags)
+{
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(257L /* __NR_openat */), "D"(-100L /* AT_FDCWD */), "S"(path), "d"(flags)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+static long linux_openat_ro(const char *path) { return linux_openat(path, 0L /* O_RDONLY */); }
+static long linux_pread64(long fd, void *buf, size_t len, uint64_t off)
+{
+    long ret;
+    register uint64_t r10 __asm__("r10") = off;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(17L /* __NR_pread64 */), "D"(fd), "S"(buf), "d"(len), "r"(r10)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+static long linux_pwrite64(long fd, const void *buf, size_t len, uint64_t off)
+{
+    long ret;
+    register uint64_t r10 __asm__("r10") = off;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(18L /* __NR_pwrite64 */), "D"(fd), "S"(buf), "d"(len), "r"(r10)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+static long linux_read(long fd, void *buf, size_t len)
+{
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(0L /* __NR_read */), "D"(fd), "S"(buf), "d"(len)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+static long linux_close(long fd)
+{
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "0"(3L /* __NR_close */), "D"(fd)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+#endif
+
+typedef struct {
+    BYTE *addr;
+    BYTE orig[16];
+    size_t len;
+    int use_vp;
+    DWORD old_prot;
+} hook_state;
+
+static int patch_fn_raw(FARPROC target, void *detour, hook_state *st, int use_vp)
+{
+    st->addr = (BYTE *)target;
+    st->use_vp = use_vp;
+#ifdef _WIN64
+    st->len = 14;
+    BYTE jmp[14] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+    uint64_t dst = (uint64_t)(uintptr_t)detour;
+    memcpy(jmp + 6, &dst, 8);
+#else
+    st->len = 5;
+    BYTE jmp[5] = { 0xE9 };
+    int32_t rel = (int32_t)((uintptr_t)detour - ((uintptr_t)st->addr + 5));
+    memcpy(jmp + 1, &rel, 4);
+#endif
+    if (!target) return 0;
+    if (use_vp) {
+        if (!VirtualProtect(st->addr, st->len, PAGE_EXECUTE_READWRITE, &st->old_prot)) return 0;
+    } else {
+        uintptr_t lo = (uintptr_t)st->addr & ~(uintptr_t)0xFFF;
+        uintptr_t hi = ((uintptr_t)st->addr + st->len + 0xFFF) & ~(uintptr_t)0xFFF;
+        if (linux_mprotect((void *)lo, hi - lo, 7 /* PROT_READ|PROT_WRITE|PROT_EXEC */) != 0) return 0;
+    }
+    memcpy(st->orig, st->addr, st->len);
+    memcpy(st->addr, jmp, st->len);
+    __builtin___clear_cache((char *)st->addr, (char *)st->addr + st->len);
+    if (!use_vp) {
+        uintptr_t lo = (uintptr_t)st->addr & ~(uintptr_t)0xFFF;
+        uintptr_t hi = ((uintptr_t)st->addr + st->len + 0xFFF) & ~(uintptr_t)0xFFF;
+        linux_mprotect((void *)lo, hi - lo, 5 /* PROT_READ|PROT_EXEC */);
+    }
+    return 1;
+}
+
+static void unpatch_fn_raw(const hook_state *st)
+{
+    if (st->use_vp) {
+        DWORD dummy = 0;
+        memcpy(st->addr, st->orig, st->len);
+        __builtin___clear_cache((char *)st->addr, (char *)st->addr + st->len);
+        VirtualProtect(st->addr, st->len, st->old_prot, &dummy);
+    } else {
+        uintptr_t lo = (uintptr_t)st->addr & ~(uintptr_t)0xFFF;
+        uintptr_t hi = ((uintptr_t)st->addr + st->len + 0xFFF) & ~(uintptr_t)0xFFF;
+        linux_mprotect((void *)lo, hi - lo, 7);
+        memcpy(st->addr, st->orig, st->len);
+        __builtin___clear_cache((char *)st->addr, (char *)st->addr + st->len);
+        linux_mprotect((void *)lo, hi - lo, 5);
+    }
+}
+
+typedef struct {
+    uint8_t leading_nul;
+    uint32_t magic;
+    uint32_t out_cookie;
+} eos_ipc_buf;
+
+static volatile int g_hits;
+static volatile const void *g_arg;
+static void *g_ra;
+
+static FARPROC WINAPI hk_gpa(HMODULE m, const char *n)
+{
+    if (m == (HMODULE)(uintptr_t)0xe08 && n != NULL) {
+        eos_ipc_buf *buf = (eos_ipc_buf *)(void *)n;
+        if (buf->leading_nul == 0 && buf->magic == 0x5150EAC1u) {
+            buf->out_cookie = 0xCAFEBABEu;
+            g_hits++;
+            g_ra = __builtin_return_address(0);
+            return (FARPROC)(uintptr_t)0x5150;
+        }
+    }
+    return NULL;
+}
+
+static DWORD WINAPI hk_tick(void)
+{
+    g_hits++;
+    return 0xC0FFEEu;
+}
+
+static BOOLEAN WINAPI hk_rfree(HANDLE h, ULONG f, void *p)
+{
+    (void)h; (void)f;
+    if (p == g_arg) { g_hits++; return TRUE; }
+    return FALSE;
+}
+
+typedef FARPROC (WINAPI *gpa_t)(HMODULE, const char *);
+typedef void *(WINAPI *gpac_t)(HMODULE, const char *, void *);
+
+static __attribute__((noinline)) FARPROC call_gpa(gpa_t gpa, HMODULE m, const char *n)
+{
+    FARPROC r = gpa(m, n);
+    __asm__ volatile("" ::: "memory");
+    return r;
+}
+
+static void test_eos_raw_mprotect_hooks(HMODULE k32, HMODULE kb, HMODULE nt)
+{
+    gpa_t k32_gpa = (gpa_t)GetProcAddress(k32, "GetProcAddress");
+    FARPROC kb_gpa = GetProcAddress(kb, "GetProcAddress");
+    gpac_t kb_gpac = (gpac_t)GetProcAddress(kb, "GetProcAddressForCaller");
+    DWORD (WINAPI *k32_tick)(void) = (DWORD (WINAPI *)(void))GetProcAddress(k32, "GetTickCount");
+    FARPROC kb_tick = GetProcAddress(kb, "GetTickCount");
+    BOOL (WINAPI *k32_hfree)(HANDLE, DWORD, void *) = (BOOL (WINAPI *)(HANDLE, DWORD, void *))GetProcAddress(k32, "HeapFree");
+    FARPROC nt_rfree = GetProcAddress(nt, "RtlFreeHeap");
+    CHECK(k32_gpa && kb_gpa && kb_gpac && k32_tick && kb_tick && k32_hfree && nt_rfree, "resolve base exports");
+    if (!k32_gpa || !kb_gpa || !kb_gpac) return;
+
+    /* 1. Raw Linux mprotect() inline hook on kernelbase!GetProcAddress (NO VirtualProtect!) */
+    hook_state st;
+    CHECK(patch_fn_raw(kb_gpa, (void *)hk_gpa, &st, 0), "raw mprotect patch kernelbase!GetProcAddress");
+    if (st.addr) {
+        eos_ipc_buf ipc = { 0, 0x5150EAC1u, 0 };
+        g_hits = 0;
+        g_ra = NULL;
+        FARPROC r = call_gpa(k32_gpa, (HMODULE)(uintptr_t)0xe08, (const char *)&ipc);
+        HMODULE exe = GetModuleHandleA(NULL);
+        IMAGE_NT_HEADERS *nh = (IMAGE_NT_HEADERS *)((BYTE *)exe + ((IMAGE_DOS_HEADER *)exe)->e_lfanew);
+        uintptr_t lo = (uintptr_t)exe, hi = lo + nh->OptionalHeader.SizeOfImage;
+        CHECK(g_hits == 1 && r == (FARPROC)(uintptr_t)0x5150 && ipc.out_cookie == 0xCAFEBABEu,
+              "KERNEL32!GetProcAddress(0xe08) bypassed raw-mprotect kernelbase hook (hits=%d r=%p out=%#x)",
+              g_hits, (void *)r, ipc.out_cookie);
+        CHECK((uintptr_t)g_ra >= lo && (uintptr_t)g_ra < hi,
+              "KERNEL32!GetProcAddress lost caller return address (ra=%p exe=%p..%p)", g_ra, (void *)lo, (void *)hi);
+
+        /* 2. GetProcAddressForCaller must ALSO hit kernelbase!GetProcAddress hook with raw pointer intact */
+        eos_ipc_buf ipc2 = { 0, 0x5150EAC1u, 0 };
+        g_hits = 0;
+        void *r2 = kb_gpac((HMODULE)(uintptr_t)0xe08, (const char *)&ipc2, (void *)&test_eos_raw_mprotect_hooks);
+        CHECK(g_hits == 1 && r2 == (void *)(uintptr_t)0x5150 && ipc2.out_cookie == 0xCAFEBABEu,
+              "GetProcAddressForCaller(0xe08) bypassed kernelbase hook or mangled binary payload (hits=%d r=%p out=%#x)",
+              g_hits, r2, ipc2.out_cookie);
+
+        unpatch_fn_raw(&st);
+    }
+
+    /* Post-unpatch sanity on GetProcAddressForCaller */
+    void *tk = kb_gpac(k32, "GetTickCount", (void *)&test_eos_raw_mprotect_hooks);
+    CHECK(tk != NULL, "GetProcAddressForCaller normal lookup after unpatch");
+    SetLastError(0);
+    void *np = kb_gpac(k32, NULL, NULL);
+    CHECK(np == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+          "GetProcAddressForCaller(NULL) error=%lu", (unsigned long)GetLastError());
+
+    /* 3. Raw Linux mprotect() hook on kernelbase!GetTickCount -> kernel32!GetTickCount */
+    g_hits = 0;
+    if (patch_fn_raw(kb_tick, (void *)hk_tick, &st, 0)) {
+        DWORD t = k32_tick();
+        unpatch_fn_raw(&st);
+        CHECK(g_hits == 1 && t == 0xC0FFEEu,
+              "KERNEL32!GetTickCount bypassed raw-mprotect kernelbase hook (hits=%d t=%#lx)", g_hits, (unsigned long)t);
+    } else CHECK(0, "raw mprotect patch kernelbase!GetTickCount");
+
+    /* 4. Raw Linux mprotect() hook on ntdll!RtlFreeHeap -> kernel32!HeapFree */
+    void *p = HeapAlloc(GetProcessHeap(), 0, 16);
+    CHECK(p != NULL, "HeapAlloc");
+    if (p) {
+        g_hits = 0;
+        g_arg = p;
+        if (patch_fn_raw(nt_rfree, (void *)hk_rfree, &st, 0)) {
+            BOOL ok = k32_hfree(GetProcessHeap(), 0, p);
+            unpatch_fn_raw(&st);
+            CHECK(g_hits == 1 && ok,
+                  "KERNEL32!HeapFree bypassed raw-mprotect ntdll!RtlFreeHeap hook (hits=%d ok=%d)", g_hits, ok);
+            if (g_hits == 1) HeapFree(GetProcessHeap(), 0, p);
+        } else {
+            HeapFree(GetProcessHeap(), 0, p);
+            CHECK(0, "raw mprotect patch ntdll!RtlFreeHeap");
+        }
+    }
+}
+
+/* Ordinary (non-AC) process test for GetProcAddressForCaller hook chaining via VirtualProtect */
+static int run_child_gpac(void)
+{
+    HMODULE kb = GetModuleHandleA("kernelbase.dll");
+    FARPROC kb_gpa = GetProcAddress(kb, "GetProcAddress");
+    gpac_t kb_gpac = (gpac_t)GetProcAddress(kb, "GetProcAddressForCaller");
+    CHECK(kb && kb_gpa && kb_gpac, "child-gpac resolve");
+    if (kb_gpa && kb_gpac) {
+        hook_state st;
+        CHECK(patch_fn_raw(kb_gpa, (void *)hk_gpa, &st, 1), "child-gpac VirtualProtect patch");
+        if (st.addr) {
+            eos_ipc_buf ipc = { 0, 0x5150EAC1u, 0 };
+            g_hits = 0;
+            void *r = kb_gpac((HMODULE)(uintptr_t)0xe08, (const char *)&ipc, (void *)&run_child_gpac);
+            unpatch_fn_raw(&st);
+            CHECK(g_hits == 1 && r == (void *)(uintptr_t)0x5150 && ipc.out_cookie == 0xCAFEBABEu,
+                  "non-AC GetProcAddressForCaller bypassed VirtualProtect kernelbase hook (hits=%d r=%p out=%#x)",
+                  g_hits, r, ipc.out_cookie);
+        }
+    }
+    return g_fail != 0;
+}
+
+#ifdef _WIN64
+/* FILEBACK-CLOBBER-EOS-1 test: parent patches child's kernel32!GetProcAddress+14, kernelbase!GetProcAddress,
+ * and user32 .text (u32_kcb+0x80) while child is inside tt_load_exe() (TITANIA_TEST_SLOW_DLL=version.dll) BEFORE
+ * tt_builtin_file_back_base_dlls() runs on a proof==1 run. Child verifies patches survive AND stay file-backed. */
+static uintptr_t self_u32_kcb_rva(void)
+{
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    uint8_t *peb = NULL;
+    __asm__ volatile("mov %%gs:0x60, %0" : "=r"(peb));
+    if (!u32 || !peb) return 0;
+    void **kcb = *(void ***)(peb + 0x58);
+    if (!kcb || !kcb[0]) return 0;
+    return (uintptr_t)kcb[0] - (uintptr_t)u32;
+}
+static int proc_mem_read(long fd, uintptr_t addr, void *buf, size_t n)
+{
+    return fd >= 0 && linux_pread64(fd, buf, n, (uint64_t)addr) == (long)n;
+}
+static int proc_mem_patch_nops(long fd, uintptr_t addr, size_t n)
+{
+    if (fd < 0) return 0;
+    BYTE nops[16];
+    memset(nops, 0x90, sizeof nops);
+    return linux_pwrite64(fd, nops, n, (uint64_t)addr) == (long)n;
+}
+
+static int maps_has_vma(const char *maps, uintptr_t addr, const char *perm, const char *suffix)
+{
+    size_t slen = strlen(suffix);
+    for (const char *p = maps; p && *p; ) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = "";
+        if (sscanf(p, "%llx-%llx %7s", &lo, &hi, perms) == 3 && addr >= (uintptr_t)lo && addr < (uintptr_t)hi) {
+            if (strncmp(perms, perm, strlen(perm)) != 0) return 0;
+            return len >= slen && _strnicmp(p + len - slen, suffix, slen) == 0;
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    return 0;
+}
+
+static int check_all_nops(const BYTE *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) if (p[i] != 0x90) return 0;
+    return 1;
+}
+
+static int run_child_fb(void)
+{
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    HMODULE kb = GetModuleHandleA("kernelbase.dll");
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    const BYTE *k32_gpa = (const BYTE *)GetProcAddress(k32, "GetProcAddress");
+    const BYTE *kb_gpa = (const BYTE *)GetProcAddress(kb, "GetProcAddress");
+    uintptr_t kcb_rva = self_u32_kcb_rva();
+    const BYTE *u32_kcb = kcb_rva ? (const BYTE *)u32 + kcb_rva + 0x80 : NULL;
+    CHECK(k32_gpa && kb_gpa && u32_kcb, "child-fb resolve exports");
+    if (!k32_gpa || !kb_gpa || !u32_kcb) return 1;
+
+    CHECK(check_all_nops(k32_gpa + 14, 10),
+          "FILEBACK-CLOBBER: kernel32!GetProcAddress+14 patch was overwritten (first=%02x %02x)",
+          k32_gpa[14], k32_gpa[15]);
+    CHECK(check_all_nops(kb_gpa, 6),
+          "FILEBACK-CLOBBER: kernelbase!GetProcAddress patch was overwritten (first=%02x %02x)",
+          kb_gpa[0], kb_gpa[1]);
+    CHECK(check_all_nops(u32_kcb, 6),
+          "FILEBACK-CLOBBER: user32 .text (u32_kcb+0x80) patch was overwritten (first=%02x %02x)",
+          u32_kcb[0], u32_kcb[1]);
+
+    char *mbuf = (char *)malloc(512 * 1024);
+    long fd = mbuf ? linux_openat_ro("/proc/self/maps") : -1;
+    CHECK(fd >= 0, "child-fb open /proc/self/maps");
+    if (fd >= 0) {
+        size_t mlen = 0;
+        long r;
+        while (mlen + 1 < 512 * 1024 && (r = linux_read(fd, mbuf + mlen, 512 * 1024 - 1 - mlen)) > 0) mlen += (size_t)r;
+        linux_close(fd);
+        mbuf[mlen] = 0;
+        CHECK(maps_has_vma(mbuf, (uintptr_t)k32_gpa, "r-x", "/kernel32.dll"),
+              "kernel32!GetProcAddress not file-backed after early patch");
+        CHECK(maps_has_vma(mbuf, (uintptr_t)kb_gpa, "r-x", "/kernelbase.dll"),
+              "kernelbase!GetProcAddress not file-backed after early patch");
+        CHECK(maps_has_vma(mbuf, (uintptr_t)u32_kcb, "r-x", "/user32.dll"),
+              "user32 .text not file-backed after early patch");
+    }
+    free(mbuf);
+    return g_fail != 0;
+}
+
+static int match_builtin_hdr(long mfd, uintptr_t base, HMODULE local)
+{
+    IMAGE_DOS_HEADER ldos, rdos;
+    memcpy(&ldos, local, sizeof ldos);
+    if (!proc_mem_read(mfd, base, &rdos, sizeof rdos) || rdos.e_magic != 0x5A4Du || rdos.e_lfanew != ldos.e_lfanew)
+        return 0;
+    IMAGE_NT_HEADERS64 lnt, rnt;
+    memcpy(&lnt, (const BYTE *)local + ldos.e_lfanew, sizeof lnt);
+    if (!proc_mem_read(mfd, base + (uintptr_t)rdos.e_lfanew, &rnt, sizeof rnt)) return 0;
+    return rnt.Signature == IMAGE_NT_SIGNATURE &&
+           rnt.OptionalHeader.SizeOfImage == lnt.OptionalHeader.SizeOfImage &&
+           rnt.OptionalHeader.CheckSum == lnt.OptionalHeader.CheckSum &&
+           rnt.OptionalHeader.DataDirectory[0].VirtualAddress == lnt.OptionalHeader.DataDirectory[0].VirtualAddress &&
+           rnt.OptionalHeader.DataDirectory[0].Size == lnt.OptionalHeader.DataDirectory[0].Size;
+}
+
+static void find_child_builtins_via_maps(unsigned long lpid, long mfd, HMODULE pk32, HMODULE pkb, HMODULE pu32,
+                                         uintptr_t *out_k32, uintptr_t *out_kb, uintptr_t *out_u32)
+{
+    char p[64];
+    snprintf(p, sizeof p, "/proc/%lu/maps", lpid);
+    long fd = linux_openat_ro(p);
+    if (fd < 0) return;
+    char *mbuf = (char *)malloc(512 * 1024);
+    if (!mbuf) { linux_close(fd); return; }
+    size_t mlen = 0;
+    long r;
+    while (mlen + 1 < 512 * 1024 && (r = linux_read(fd, mbuf + mlen, 512 * 1024 - 1 - mlen)) > 0) mlen += (size_t)r;
+    linux_close(fd);
+    mbuf[mlen] = 0;
+    for (const char *q = mbuf; q && *q; ) {
+        const char *nl = strchr(q, '\n');
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = "";
+        if (sscanf(q, "%llx-%llx %7s", &lo, &hi, perms) == 3 &&
+            perms[0] == 'r' && perms[1] == '-' && perms[2] == '-' &&
+            hi - lo == 0x1000ull && lo >= 0x100000000ull) {
+            uintptr_t b = (uintptr_t)lo;
+            if (!*out_k32 && match_builtin_hdr(mfd, b, pk32)) *out_k32 = b;
+            else if (!*out_kb && match_builtin_hdr(mfd, b, pkb)) *out_kb = b;
+            else if (!*out_u32 && match_builtin_hdr(mfd, b, pu32)) *out_u32 = b;
+            if (*out_k32 && *out_kb && *out_u32) break;
+        }
+        q = nl ? nl + 1 : NULL;
+    }
+    free(mbuf);
+}
+
+static void test_fileback_clobber(void)
+{
+    HMODULE pk32 = GetModuleHandleA("kernel32.dll");
+    HMODULE pkb = GetModuleHandleA("kernelbase.dll");
+    HMODULE pu32 = GetModuleHandleA("user32.dll");
+    CHECK(pk32 && pkb && pu32, "parent base handles");
+    if (!pk32 || !pkb || !pu32) return;
+
+    char self[MAX_PATH] = "";
+    CHECK(GetModuleFileNameA(NULL, self, sizeof self) > 0, "GetModuleFileNameA");
+    char cmd[MAX_PATH + 32];
+    snprintf(cmd, sizeof cmd, "\"%s\" child-fb", self);
+
+    SetEnvironmentVariableA("TITANIA_TEST_HOOKS", "1");
+    SetEnvironmentVariableA("TITANIA_TEST_SLOW_DLL", "version.dll");
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si); si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    SetEnvironmentVariableA("TITANIA_TEST_SLOW_DLL", NULL);
+    CHECK(ok, "spawn child-fb (err=%lu)", (unsigned long)GetLastError());
+    if (!ok) return;
+
+    unsigned long lpid = linux_id((unsigned long)pi.dwProcessId);
+    char mem_path[64];
+    snprintf(mem_path, sizeof mem_path, "/proc/%lu/mem", lpid);
+    long mfd = lpid ? linux_openat(mem_path, 2L /* O_RDWR */) : -1;
+    CHECK(mfd >= 0, "open %s", mem_path);
+
+    uintptr_t r_k32 = 0, r_kb = 0, r_u32 = 0;
+    DWORD t0 = GetTickCount();
+    while (mfd >= 0 && (!r_k32 || !r_kb || !r_u32) && GetTickCount() - t0 < 2000) {
+        find_child_builtins_via_maps(lpid, mfd, pk32, pkb, pu32, &r_k32, &r_kb, &r_u32);
+        if (!r_k32 || !r_kb || !r_u32) Sleep(5);
+    }
+    DWORD found_ms = GetTickCount() - t0;
+    CHECK(r_k32 && r_kb && r_u32 && found_ms < 450,
+          "found child modules during tt_load_exe before file-back (ms=%lu k32=%p kb=%p u32=%p)",
+          (unsigned long)found_ms, (void *)r_k32, (void *)r_kb, (void *)r_u32);
+    if (mfd >= 0 && r_k32 && r_kb && r_u32) {
+        uintptr_t rva_k32 = (uintptr_t)GetProcAddress(pk32, "GetProcAddress") - (uintptr_t)pk32;
+        uintptr_t rva_kb = (uintptr_t)GetProcAddress(pkb, "GetProcAddress") - (uintptr_t)pkb;
+        uintptr_t rva_u32_kcb = self_u32_kcb_rva();
+        CHECK(rva_u32_kcb != 0, "resolve parent user32 kcb rva");
+        CHECK(proc_mem_patch_nops(mfd, r_k32 + rva_k32 + 14, 10), "early /proc/pid/mem patch kernel32!GetProcAddress+14");
+        CHECK(proc_mem_patch_nops(mfd, r_kb + rva_kb, 6), "early /proc/pid/mem patch kernelbase!GetProcAddress");
+        if (rva_u32_kcb) CHECK(proc_mem_patch_nops(mfd, r_u32 + rva_u32_kcb + 0x80, 6), "early /proc/pid/mem patch user32 .text (u32_kcb+0x80)");
+    }
+    if (mfd >= 0) linux_close(mfd);
+
+    DWORD w = WaitForSingleObject(pi.hProcess, 10000);
+    DWORD ec = 99;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CHECK(w == WAIT_OBJECT_0 && ec == 0, "child-fb failed (wait=%lu ec=%lu)", (unsigned long)w, (unsigned long)ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+#endif
+
+static void test_non_ac_gpac_child(void)
+{
+    char self[MAX_PATH] = "";
+    CHECK(GetModuleFileNameA(NULL, self, sizeof self) > 0, "GetModuleFileNameA");
+    char cmd[MAX_PATH + 32];
+    snprintf(cmd, sizeof cmd, "\"%s\" child-gpac", self);
+    char saved_eac[256] = "";
+    DWORD had_eac = GetEnvironmentVariableA("EAC_LAUNCHERDIR", saved_eac, sizeof saved_eac);
+    SetEnvironmentVariableA("EAC_LAUNCHERDIR", NULL);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si); si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    if (had_eac) SetEnvironmentVariableA("EAC_LAUNCHERDIR", saved_eac);
+    CHECK(ok, "spawn child-gpac");
+    if (!ok) return;
+    DWORD w = WaitForSingleObject(pi.hProcess, 10000);
+    DWORD ec = 99;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CHECK(w == WAIT_OBJECT_0 && ec == 0, "child-gpac failed (wait=%lu ec=%lu)", (unsigned long)w, (unsigned long)ec);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
+int main(int argc, char **argv)
+{
+    /* Force static imports: shell32 (pulls user32/gdi32/win32u) BEFORE version.dll (slow DLL for child-fb). */
+    volatile int never = 0;
+    if (never) {
+        int n = 0;
+        CommandLineToArgvW(L"a", &n);
+        IsWindow(NULL);
+        GetFileVersionInfoSizeA("x", NULL);
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "child-gpac")) return run_child_gpac();
+#ifdef _WIN64
+    if (argc > 1 && !strcmp(argv[1], "child-fb")) return run_child_fb();
+#endif
+
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    HMODULE kb = GetModuleHandleA("kernelbase.dll");
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    CHECK(k32 && kb && nt, "base handles");
+
+    /* Run EOS raw-mprotect hook test BEFORE anything calls VirtualProtect on kernelbase/ntdll */
+    if (k32 && kb && nt) test_eos_raw_mprotect_hooks(k32, kb, nt);
+#ifdef _WIN64
+    test_fileback_clobber();
+#endif
+    test_non_ac_gpac_child();
+
+    if (g_fail) {
+        fprintf(stderr, "TEST_NW_EAC_HOOKS_1440 FAILED (%d failures)\n", g_fail);
+        return 1;
+    }
+    printf("TEST_NW_EAC_HOOKS_1440 OK\n");
+    return 0;
+}

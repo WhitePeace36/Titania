@@ -1702,6 +1702,7 @@ struct lazy_dir {
     uint8_t *table;
     builtin_layout layout;
     int state;   /* state: 0 reserved, 1 building, 2 built */
+    bool file_back_tried;
     char lname[96];
 };
 static lazy_dir lazy_dirs[LAZY_DIR_MAX];
@@ -1866,6 +1867,17 @@ void tt_note_ntdll_write(const void *addr, size_t size)
     }
     pthread_mutex_unlock(&chain_lock);
     tt_nosuspend_leave();
+}
+/* Native Linux modules (EOS EAC, Proton EAC/BattlEye bridges) patch ntdll/kernelbase via raw Linux mprotect(),
+ * bypassing Win32 VirtualProtect/WriteProcessMemory: activate upper->lower hook chaining directly. */
+void tt_note_native_hooks(void)
+{
+    for (size_t i = 0; i < sizeof chain_lowers / sizeof chain_lowers[0]; i++) {
+        if (!(chain_lowers[i].bit & (CHAIN_NTDLL | CHAIN_KERNELBASE))) continue;
+        uintptr_t lo = __atomic_load_n(&chain_lower_ranges[i].lo, __ATOMIC_ACQUIRE);
+        if (lo && chain_lower_ranges[i].hi > lo)
+            tt_note_ntdll_write((const void *)lo, chain_lower_ranges[i].hi - lo);
+    }
 }
 static void *builtin_export_in_image(void **slot, const char *dll, const char *name)
 {
@@ -5410,12 +5422,215 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 }
 
 #ifdef __x86_64__
+struct saved_text_page {
+    uint32_t rva;
+    uint8_t bytes[0x1000];
+};
+/* Snapshot any 4 KiB .text page in [rva_lo, rva_hi) that already differs from the on-disk system32 image
+ * (e.g. early inline hooks written by an injected native Linux module) so MAP_FIXED never clobbers them. */
+static void save_modified_text_pages(const uint8_t *base, int fd, uint32_t rva_lo, uint32_t rva_hi,
+                                     std::vector<saved_text_page> &saved)
+{
+    uint8_t disk_pg[0x1000];
+    for (uint32_t pg = rva_lo & ~0xFFFu; pg < rva_hi; pg += 0x1000u) {
+        if (pread_eintr(fd, disk_pg, sizeof disk_pg, (off_t)pg) != (ssize_t)sizeof disk_pg) continue;
+        if (memcmp(disk_pg, base + pg, sizeof disk_pg) != 0) {
+            saved.emplace_back();
+            saved.back().rva = pg;
+            memcpy(saved.back().bytes, base + pg, sizeof disk_pg);
+        }
+    }
+}
+static void save_prebuilt_text_pages(const uint8_t *base, int fd, const builtin_layout &L,
+                                     std::vector<saved_text_page> &saved)
+{
+    if (L.body) save_modified_text_pages(base, fd, L.body_rva, L.body_rva + 0x1000u, saved);
+    if (L.stubs && L.stubs_span) save_modified_text_pages(base, fd, L.stubs_rva, L.stubs_rva + L.stubs_span, saved);
+    if (L.nt_body) save_modified_text_pages(base, fd, L.nt_body_rva, L.nt_body_rva + 0x1000u, saved);
+    if (L.raise) save_modified_text_pages(base, fd, L.raise_rva, L.raise_rva + 0x1000u, saved);
+    if (L.u32_data) save_modified_text_pages(base, fd, L.u32_kcb_rva, L.u32_kcb_rva + 0x1000u, saved);
+}
+static void restore_saved_text_pages(uint8_t *base, const std::vector<saved_text_page> &saved)
+{
+    for (const saved_text_page &p : saved) {
+        uint8_t *at = base + p.rva;
+        if (mprotect(at, sizeof p.bytes, PROT_READ | PROT_WRITE) == 0) {
+            memcpy(at, p.bytes, sizeof p.bytes);
+            __builtin___clear_cache((char *)at, (char *)at + sizeof p.bytes);
+            mprotect(at, sizeof p.bytes, PROT_READ | PROT_EXEC);
+        }
+    }
+}
+static __attribute__((noinline, cold)) void log_file_back_skip(const char *n, const char *path, const char *why)
+{
+    extern bool tt_anticheat_eos_game(void);
+    if (tt_debug || tt_anticheat_eos_game())
+        tt_log("file-back %s.dll from %s skipped: %s\n", n, path[0] ? path : "(no prefix)", why);
+}
+static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size, bool published)
+{
+    if (__atomic_exchange_n(&d.file_back_tried, true, __ATOMIC_ACQ_REL)) return;
+    if (!d.layout.dir) return;
+    const char *n = d.lname;
+    const builtin_layout L = d.layout;
+    const size_t map_len = L.data_rva ? L.data_rva : L.size;
+    int fd = -1;
+    struct stat st = {};
+    char path[PATH_MAX] = "";
+    if (tt_prefix && *tt_prefix && map_len > L.text_end && mod_size >= map_len) {
+        char rel[64];
+        snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
+        if (*tt_prefix_path(path, sizeof path, NULL, rel)) {
+            fd = tt_open_regular_ro(path, &st);
+            /* the file holds the whole image (.data's sentinels last, Topic 525); only [0, map_len) is compared and mapped,
+             * .data stays this module's filled table */
+            if (fd < 0) {
+                log_file_back_skip(n, path, "file not openable");
+            } else if ((size_t)st.st_size != L.size) {
+                log_file_back_skip(n, path, "size mismatch");
+                close(fd);
+                fd = -1;
+            }
+        }
+    }
+    extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
+    const int proof = fd >= 0 ? tt_builtin_image_proof(n, fd, st, false) : -1;   /* 1: compared before, not changed since */
+    /* Fast path: verified system32 image on disk + unbuilt lazy dir + pre-built table -> fill ONLY .data table
+     * and mmap [0, map_len) directly from fd (skips building & discarding ~2 MiB of .text/.rdata/.pdata). */
+    const base_eat_dll *pre = (proof == 1 && !relay_enabled() && (!dir_race[0] || strcmp(dir_race, n)))
+                              ? base_eat_find(n) : nullptr;
+    const int sidx = L.stubs ? 1 : 0;
+    if (pre && L.stubs == (stub_set(n) >= 0) &&
+        L.dir_rva == pre->dir_rva[sidx] && L.data_rva == pre->data_rva[sidx] && L.table_rva == pre->table_rva[sidx] &&
+        __atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 0) {
+        void *probe = mmap(NULL, 0x1000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, LAZY_TEXT_AT);
+        if (probe != MAP_FAILED) {
+            munmap(probe, 0x1000);
+            tt_nosuspend_enter();
+            int zero = 0;
+            if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                uint8_t hdr[0x1000];
+                memcpy(hdr, d.base, sizeof hdr);
+                std::vector<saved_text_page> saved_text;
+                if (published) save_prebuilt_text_pages(d.base, fd, L, saved_text);
+                bool ok = mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0;
+                if (ok) {
+                    const base_eat_tbl *te = (const base_eat_tbl *)(const void *)(tt_base_eat_blob + pre->tbl_off);
+                    for (uint32_t k = 0; k < pre->n_tbl; k++) {
+                        void *fn = base_eat_fn(te[k].fn_off);
+                        memcpy(d.table + sizeof(void *) * te[k].idx, &fn, sizeof fn);
+                    }
+                    void *r = mmap(d.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
+                    int e = r != d.base ? errno : 0;
+                    close(fd);
+                    fd = -1;
+                    if (r != d.base) {
+                        tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
+                        ok = false;
+                    } else {
+                        const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
+                        if (iat_lo) {
+                            uint64_t iat[KB_NT_SLOTS + 1] = {};
+                            for (uint32_t i = 0; i < KB_NT_SLOTS; i++) iat[i] = (uint64_t)(uintptr_t)kb_iat_addr(i);
+                            uint8_t *iat_pg = d.base + (iat_lo & ~0xFFFu);
+                            if (mprotect(iat_pg, 0x1000, PROT_READ | PROT_WRITE) == 0)
+                                memcpy(d.base + iat_lo, iat, sizeof iat);
+                        }
+                        if (mprotect(d.base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(d.base, hdr, sizeof hdr);
+                        mprotect(d.base, 0x1000, PROT_READ);
+                        if (map_len > L.dir_rva) mprotect(d.base + L.dir_rva, map_len - L.dir_rva, PROT_READ);
+                        if (!saved_text.empty()) restore_saved_text_pages(d.base, saved_text);
+                    }
+                }
+                if (!ok) lazy_dir_build(d, false);
+                chain_late(d);
+                __atomic_store_n(&d.state, 2, __ATOMIC_RELEASE);
+                __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
+                syscall(SYS_futex, &d.state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+                tt_nosuspend_leave();
+                if (fd >= 0) close(fd);
+                return;
+            }
+            tt_nosuspend_leave();
+        }
+    }
+    const bool was_built = (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 2);
+    tt_lazy_export_dir(d.base + L.dir_rva, 1);
+    if (fd < 0) return;
+    /* The file may be another runtime's or stale (write_image failed, kept or renamed one in between): its thunks
+     * would jump through this table's wrong slots. Compare everything mapped but page 0 (restored from memory below)
+     * and kernelbase's snapped read-only .rdata IAT slots (disk holds ILT RVAs, memory holds resolved ntdll VAs),
+     * then map this same fd: write_image only renames, so what was compared is what gets mapped. */
+    uint64_t saved_iat[KB_NT_SLOTS + 1] = {};
+    const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
+    const uint32_t iat_hi = iat_lo ? (iat_lo + (uint32_t)sizeof saved_iat) : 0u;
+    if (iat_lo) memcpy(saved_iat, d.base + iat_lo, sizeof saved_iat);
+    bool same = true;
+    static uint8_t buf[0x10000];   /* main PE thread only, once per process */
+    for (size_t at = LAZY_TEXT_AT; proof <= 0 && same && at < map_len; at += sizeof buf) {
+        size_t len = std::min(sizeof buf, map_len - at);
+        if (pread_eintr(fd, buf, len, (off_t)at) != (ssize_t)len) { same = false; break; }
+        if (iat_lo && at < iat_hi && at + len > iat_lo) {
+            size_t s0 = std::max(at, (size_t)iat_lo) - at;
+            size_t s1 = std::min(at + len, (size_t)iat_hi) - at;
+            same = (!s0 || !memcmp(buf, d.base + at, s0)) &&
+                   (s1 == len || !memcmp(buf + s1, d.base + at + s1, len - s1));
+        } else {
+            same = !memcmp(buf, d.base + at, len);
+        }
+    }
+    if (!same) {
+        static bool told;
+        extern bool tt_anticheat_eos_game(void);
+        if (!told && (tt_debug || tt_anticheat_eos_game()))
+            tt_log("%s differs from this runtime's %s.dll: not mapped from it\n", path, n);
+        told = true;
+        close(fd);
+        return;
+    }
+    if (!proof) tt_builtin_image_proof(n, fd, st, true);
+    /* Probe an executable mapping first so a noexec mount cannot leave the module unmapped. */
+    void *probe = mmap(NULL, 0x1000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, LAZY_TEXT_AT);
+    if (probe == MAP_FAILED) {
+        log_file_back_skip(n, path, "PROT_EXEC mmap failed (noexec mount?)");
+        close(fd);
+        return;
+    }
+    munmap(probe, 0x1000);
+    /* When proof==1 skipped the full memcmp and the DLL was already published/built, preserve any patched
+     * .text pages (e.g. early inline hooks) across MAP_FIXED so they stay intact and file-backed. */
+    std::vector<saved_text_page> saved_text;
+    if (proof == 1 && published) {
+        if (was_built && L.text_end <= map_len) save_modified_text_pages(d.base, fd, LAZY_TEXT_AT, L.text_end, saved_text);
+        else save_prebuilt_text_pages(d.base, fd, L, saved_text);
+    }
+    uint8_t hdr[0x1000];
+    memcpy(hdr, d.base, sizeof hdr);
+    void *r = mmap(d.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
+    int e = r != d.base ? errno : 0;
+    close(fd);
+    if (r != d.base) {
+        /* MAP_FIXED may already have unmapped the old range: the next call into it crashes, say why */
+        tt_log("file-back %s from %s failed: %s\n", mod_name, path, strerror(e));
+        return;
+    }
+    /* Restore kernelbase's snapped .rdata IAT (COW on one page), page 0 (live ImageBase), and drop execute from non-.text. */
+    if (iat_lo) {
+        uint8_t *iat_pg = d.base + (iat_lo & ~0xFFFu);
+        if (mprotect(iat_pg, 0x1000, PROT_READ | PROT_WRITE) == 0)
+            memcpy(d.base + iat_lo, saved_iat, sizeof saved_iat);
+    }
+    if (mprotect(d.base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(d.base, hdr, sizeof hdr);
+    mprotect(d.base, 0x1000, PROT_READ);
+    if (map_len > L.dir_rva) mprotect(d.base + L.dir_rva, map_len - L.dir_rva, PROT_READ);
+    if (!saved_text.empty()) restore_saved_text_pages(d.base, saved_text);
+}
 /* Materialise loaded core/GUI builtin DLLs' (ntdll, kernelbase, kernel32, win32u, user32, gdi32) export directories
  * and back their headers, .text, .rdata, .pdata, and .rsrc with their system32 files (byte-for-byte identical except
  * ImageBase on page 0; .data's function table stays in memory untouched) so /proc/self/maps shows file-backed system
- * DLLs instead of anonymous r-xp regions (needed by EOS EAC, Denuvo Anti-Cheat, and other memory-map scanners). Called
- * on the main PE thread for all x64 processes after tt_load_exe and before any program code runs; skips cleanly on
- * unloaded/missing/mismatched files or noexec mounts. */
+ * DLLs instead of anonymous r-xp regions (needed by EOS EAC, Denuvo Anti-Cheat, and other memory-map scanners). Core
+ * base DLLs (ntdll, kernelbase, kernel32) are file-backed immediately in builtin_module() before entering PEB->Ldr;
+ * this pass covers GUI DLLs loaded during tt_load_exe() while preserving any already-patched .text pages. */
 void tt_builtin_file_back_base_dlls(void)
 {
     for (const char *n : { "ntdll", "kernelbase", "kernel32", "win32u", "user32", "gdi32" }) {
@@ -5427,140 +5642,7 @@ void tt_builtin_file_back_base_dlls(void)
         lazy_dir *ld = nullptr;
         for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !ld; i++)
             if (lazy_dirs[i].base == loc.base) ld = &lazy_dirs[i];
-        if (!ld || !ld->layout.dir) continue;
-        const builtin_layout L = ld->layout;
-        size_t map_len = L.data_rva ? L.data_rva : L.size;
-        int fd = -1;
-        struct stat st = {};
-        char path[PATH_MAX] = "";
-        if (tt_prefix && *tt_prefix && map_len > L.text_end && loc.size >= map_len) {
-            char rel[64];
-            snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
-            if (*tt_prefix_path(path, sizeof path, NULL, rel)) {
-                fd = tt_open_regular_ro(path, &st);
-                /* the file holds the whole image (.data's sentinels last, Topic 525); only [0, map_len) is compared and mapped,
-                 * .data stays this module's filled table */
-                if (fd >= 0 && (size_t)st.st_size != L.size) {
-                    close(fd);
-                    fd = -1;
-                }
-            }
-        }
-        extern int tt_builtin_image_proof(const char *lname, int fd, const struct stat &st, bool store);   /* builtin_programs.cpp */
-        const int proof = fd >= 0 ? tt_builtin_image_proof(n, fd, st, false) : -1;   /* 1: compared before, not changed since */
-        /* Fast path: verified system32 image on disk + unbuilt lazy dir + pre-built table -> fill ONLY .data table
-         * and mmap [0, map_len) directly from fd (skips building & discarding ~2 MiB of .text/.rdata/.pdata). */
-        const base_eat_dll *pre = (proof == 1 && !relay_enabled() && (!dir_race[0] || strcmp(dir_race, n)))
-                                  ? base_eat_find(n) : nullptr;
-        const int sidx = L.stubs ? 1 : 0;
-        if (pre && L.stubs == (stub_set(n) >= 0) &&
-            L.dir_rva == pre->dir_rva[sidx] && L.data_rva == pre->data_rva[sidx] && L.table_rva == pre->table_rva[sidx] &&
-            __atomic_load_n(&ld->state, __ATOMIC_ACQUIRE) == 0) {
-            void *probe = mmap(NULL, 0x1000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, LAZY_TEXT_AT);
-            if (probe != MAP_FAILED) {
-                munmap(probe, 0x1000);
-                tt_nosuspend_enter();
-                int zero = 0;
-                if (__atomic_compare_exchange_n(&ld->state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    uint8_t hdr[0x1000];
-                    memcpy(hdr, loc.base, sizeof hdr);
-                    bool ok = mprotect(ld->table, L.table_span, PROT_READ | PROT_WRITE) == 0;
-                    if (ok) {
-                        const base_eat_tbl *te = (const base_eat_tbl *)(const void *)(tt_base_eat_blob + pre->tbl_off);
-                        for (uint32_t k = 0; k < pre->n_tbl; k++) {
-                            void *fn = base_eat_fn(te[k].fn_off);
-                            memcpy(ld->table + sizeof(void *) * te[k].idx, &fn, sizeof fn);
-                        }
-                        void *r = mmap(loc.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
-                        int e = r != loc.base ? errno : 0;
-                        close(fd);
-                        fd = -1;
-                        if (r != loc.base) {
-                            tt_log("file-back %s from %s failed: %s\n", loc.name, path, strerror(e));
-                            ok = false;
-                        } else {
-                            const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
-                            if (iat_lo) {
-                                uint64_t iat[KB_NT_SLOTS + 1] = {};
-                                for (uint32_t i = 0; i < KB_NT_SLOTS; i++) iat[i] = (uint64_t)(uintptr_t)kb_iat_addr(i);
-                                uint8_t *iat_pg = loc.base + (iat_lo & ~0xFFFu);
-                                if (mprotect(iat_pg, 0x1000, PROT_READ | PROT_WRITE) == 0)
-                                    memcpy(loc.base + iat_lo, iat, sizeof iat);
-                            }
-                            if (mprotect(loc.base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(loc.base, hdr, sizeof hdr);
-                            mprotect(loc.base, 0x1000, PROT_READ);
-                            if (map_len > L.dir_rva) mprotect(loc.base + L.dir_rva, map_len - L.dir_rva, PROT_READ);
-                        }
-                    }
-                    if (!ok) lazy_dir_build(*ld, false);
-                    chain_late(*ld);
-                    __atomic_store_n(&ld->state, 2, __ATOMIC_RELEASE);
-                    __atomic_sub_fetch(&lazy_unbuilt_count, 1, __ATOMIC_ACQ_REL);
-                    syscall(SYS_futex, &ld->state, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
-                    tt_nosuspend_leave();
-                    if (fd >= 0) close(fd);
-                    continue;
-                }
-                tt_nosuspend_leave();
-            }
-        }
-        tt_lazy_export_dir(loc.base + L.dir_rva, 1);
-        if (fd < 0) continue;
-        /* The file may be another runtime's or stale (write_image failed, kept or renamed one in between): its thunks
-         * would jump through this table's wrong slots. Compare everything mapped but page 0 (restored from memory below)
-         * and kernelbase's snapped read-only .rdata IAT slots (disk holds ILT RVAs, memory holds resolved ntdll VAs),
-         * then map this same fd: write_image only renames, so what was compared is what gets mapped. */
-        uint64_t saved_iat[KB_NT_SLOTS + 1] = {};
-        const uint32_t iat_lo = L.kb_imp_rva ? (L.kb_imp_rva + KB_IMP_IAT_OFF) : 0u;
-        const uint32_t iat_hi = iat_lo ? (iat_lo + (uint32_t)sizeof saved_iat) : 0u;
-        if (iat_lo) memcpy(saved_iat, loc.base + iat_lo, sizeof saved_iat);
-        bool same = true;
-        static uint8_t buf[0x10000];   /* main PE thread only, once per process */
-        for (size_t at = LAZY_TEXT_AT; proof <= 0 && same && at < map_len; at += sizeof buf) {
-            size_t len = std::min(sizeof buf, map_len - at);
-            if (pread_eintr(fd, buf, len, (off_t)at) != (ssize_t)len) { same = false; break; }
-            if (iat_lo && at < iat_hi && at + len > iat_lo) {
-                size_t s0 = std::max(at, (size_t)iat_lo) - at;
-                size_t s1 = std::min(at + len, (size_t)iat_hi) - at;
-                same = (!s0 || !memcmp(buf, loc.base + at, s0)) &&
-                       (s1 == len || !memcmp(buf + s1, loc.base + at + s1, len - s1));
-            } else {
-                same = !memcmp(buf, loc.base + at, len);
-            }
-        }
-        if (!same) {
-            static bool told;
-            extern bool tt_anticheat_eos_game(void);
-            if (!told && (tt_debug || tt_anticheat_eos_game()))
-                tt_log("%s differs from this runtime's %s.dll: not mapped from it\n", path, n);
-            told = true;
-            close(fd);
-            continue;
-        }
-        if (!proof) tt_builtin_image_proof(n, fd, st, true);
-        /* Probe an executable mapping first so a noexec mount cannot leave the module unmapped. */
-        void *probe = mmap(NULL, 0x1000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, LAZY_TEXT_AT);
-        if (probe == MAP_FAILED) { close(fd); continue; }
-        munmap(probe, 0x1000);
-        uint8_t hdr[0x1000];
-        memcpy(hdr, loc.base, sizeof hdr);
-        void *r = mmap(loc.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
-        int e = r != loc.base ? errno : 0;
-        close(fd);
-        if (r != loc.base) {
-            /* MAP_FIXED may already have unmapped the old range: the next call into it crashes, say why */
-            tt_log("file-back %s from %s failed: %s\n", loc.name, path, strerror(e));
-            continue;
-        }
-        /* Restore kernelbase's snapped .rdata IAT (COW on one page), page 0 (live ImageBase), and drop execute from non-.text. */
-        if (iat_lo) {
-            uint8_t *iat_pg = loc.base + (iat_lo & ~0xFFFu);
-            if (mprotect(iat_pg, 0x1000, PROT_READ | PROT_WRITE) == 0)
-                memcpy(loc.base + iat_lo, saved_iat, sizeof saved_iat);
-        }
-        if (mprotect(loc.base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(loc.base, hdr, sizeof hdr);
-        mprotect(loc.base, 0x1000, PROT_READ);
-        if (map_len > L.dir_rva) mprotect(loc.base + L.dir_rva, map_len - L.dir_rva, PROT_READ);
+        if (ld) file_back_one_dll(*ld, loc.name, loc.size, /*published=*/true);
     }
 }
 #endif
@@ -6433,6 +6515,12 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         builtin_nt(m->base)->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, L.size);
     }
     mprotect(m->base, 0x1000, PROT_READ);
+#ifdef __x86_64__
+    /* File-back core base DLLs before module_link() publishes them in PEB->Ldr so early-injected native threads
+     * see file-backed images immediately and later file-backing never clobbers early inline hooks. */
+    if (dir && (!strcmp(lname_noext, "ntdll") || !strcmp(lname_noext, "kernelbase") || !strcmp(lname_noext, "kernel32")))
+        file_back_one_dll(lazy_dirs[lazy_dir_count - 1], m->name, m->size, /*published=*/false);
+#endif
     char wp[MAX_PATH];
     /* Win11 26100 reports C:\windows\system32\... for system DLLs even in WoW64 processes (kernel32:module/loader/toolhelp). */
     extern bool tt_builtin_in_wbem(const char *lname);   /* builtin_programs.cpp: WMI's in system32\wbem, as on Windows */
