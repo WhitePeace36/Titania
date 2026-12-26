@@ -1896,11 +1896,22 @@ public:
             }
             return S_OK;
         }
-        if (cidl > 65536) return E_INVALIDARG;
         if (!tt_probe_read_array(apidl, cidl, sizeof(const void *))) return E_INVALIDARG;
         if (apt && !tt_probe_read_array(apt, cidl, sizeof(POINT_u32))) return E_INVALIDARG;
+        size_t pvec_bytes = 0, ptvec_bytes = 0, probe_total = 0;
+        if (!tt::checked_mul((size_t)cidl, sizeof(std::vector<uint8_t>), &pvec_bytes) ||
+            (apt && !tt::checked_mul((size_t)cidl, sizeof(POINT_u32), &ptvec_bytes)) ||
+            !tt::checked_add(pvec_bytes, ptvec_bytes, &probe_total))
+            return E_OUTOFMEMORY;
+        {
+            void *volatile pr = malloc(probe_total);
+            if (!pr) return E_OUTOFMEMORY;
+            free(pr);
+        }
         std::vector<std::vector<uint8_t>> pidls;
+        pidls.reserve(cidl);
         std::vector<POINT_u32> pts;
+        if (apt) pts.reserve(cidl);
         for (UINT i = 0; i < cidl; i++) {
             const void *raw = nullptr;
             memcpy(&raw, apidl + i, sizeof(raw));
@@ -2886,22 +2897,26 @@ static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT 
     size_t len = 0, bytes = 0;
     if (!pszHashItem || !tt_peek_len(pszHashItem, &len) || len == 0 ||
         !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return;
+    char suffix[48];
+    int slen = snprintf(suffix, sizeof(suffix), "|%d|%u", iIndex, uFlags);
+    if (slen < 0 || (size_t)slen >= sizeof(suffix)) return;
+    size_t total = 0;
+    if (!tt::checked_add(len, (size_t)slen, &total)) return;
     std::u16string key;
-    if (len > key.capacity()) {
-        size_t cap = len < 14 ? 14 : len, ac = 0, ab = 0;
+    if (total > key.max_size()) return;
+    if (total > key.capacity()) {
+        size_t cap = total < 14 ? 14 : total, ac = 0, ab = 0;
         if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(char16_t), &ab)) return;
         void *volatile pr = malloc(ab);
         if (!pr) return;
         free(pr);
     }
-    key.resize(len);
+    key.resize(total);
     if (!tt_peek_copy(&key[0], pszHashItem, bytes)) return;
-    char suffix[48];
-    snprintf(suffix, sizeof(suffix), "|%d|%u", iIndex, uFlags);
-    for (const char *p = suffix; *p; p++) key.push_back((char16_t)(unsigned char)*p);
+    for (int i = 0; i < slen; i++) key[len + (size_t)i] = (char16_t)(unsigned char)suffix[i];
     {
         tt::ScopedLock lk(g_sh_img_lock);
-        g_sh_img_cache[key] = iImageIndex;
+        g_sh_img_cache.insert_or_assign(std::move(key), iImageIndex);
     }
     auto notify = (void (WINAPI *)(LONG, UINT, const void *, const void *))tt_builtin_lookup("shell32", "SHChangeNotify");
     if (notify) {

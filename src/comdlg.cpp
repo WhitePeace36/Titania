@@ -1017,6 +1017,51 @@ wstr str_in(const void *p, bool wide)
     std::string tmp;
     return tt_read_guest_astr((const char *)p, tmp, 65536, false) ? to_wa(tmp) : wstr();
 }
+/* Fallible guest string copy (returns 1 ok, 0 invalid/unreadable, -1 OOM) */
+static int try_peek_wstr_c(const WCHAR *p, wstr &dst, bool allow_null, size_t *out_len = nullptr)
+{
+    dst.clear();
+    if (out_len) *out_len = 0;
+    if (!p) return allow_null ? 1 : 0;
+    size_t len = 0, bytes = 0;
+    if (!tt_peek_len(p, &len)) return 0;
+    if (!len) return 1;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > dst.max_size()) return -1;
+    if (len > dst.capacity()) {
+        wstr().swap(dst);
+        size_t cap = len < 14 ? 14 : len, ac = 0, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(WCHAR), &ab)) return -1;
+        void *volatile pr = malloc(ab);
+        if (!pr) return -1;
+        free(pr);
+    }
+    dst.resize(len);
+    if (!tt_peek_copy(&dst[0], p, bytes)) { dst.clear(); return 0; }
+    if (out_len) *out_len = len;
+    return 1;
+}
+static int try_peek_astr_c(const char *p, std::string &dst, size_t *out_len = nullptr)
+{
+    dst.clear();
+    if (out_len) *out_len = 0;
+    if (!p) return 0;
+    size_t len = 0;
+    if (!tt_peek_len(p, &len)) return 0;
+    if (!len) return 1;
+    if (len > dst.max_size()) return -1;
+    if (len > dst.capacity()) {
+        std::string().swap(dst);
+        size_t cap = len < 30 ? 30 : len, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ab)) return -1;
+        void *volatile pr = malloc(ab);
+        if (!pr) return -1;
+        free(pr);
+    }
+    dst.resize(len);
+    if (!tt_peek_copy(&dst[0], p, len)) { dst.clear(); return 0; }
+    if (out_len) *out_len = len;
+    return 1;
+}
 /* "Name\0spec\0Name\0spec\0\0" */
 std::vector<std::pair<wstr, wstr>> filter_pairs(const void *p, bool wide)
 {
@@ -1024,24 +1069,30 @@ std::vector<std::pair<wstr, wstr>> filter_pairs(const void *p, bool wide)
     if (!p) return out;
     if (wide) {
         const WCHAR *s = (const WCHAR *)p;
-        while (tt_mem_readable(s, sizeof(WCHAR)) && *s) {
+        for (;;) {
+            WCHAR ch = 0;
+            if (!tt_peek_copy(&ch, s, sizeof(ch)) || !ch) break;
+            wstr n, sp;
             size_t n1 = 0, n2 = 0;
-            if (!tt_peek_len(s, &n1)) break;
-            wstr n(s, n1); s += n1 + 1;
-            if (!tt_mem_readable(s, sizeof(WCHAR)) || !*s) break;
-            if (!tt_peek_len(s, &n2)) break;
-            wstr sp(s, n2); s += n2 + 1;
+            if (try_peek_wstr_c(s, n, false, &n1) <= 0) break;
+            s += n1 + 1;
+            if (!tt_peek_copy(&ch, s, sizeof(ch)) || !ch) break;
+            if (try_peek_wstr_c(s, sp, false, &n2) <= 0) break;
+            s += n2 + 1;
             out.push_back({ std::move(n), std::move(sp) });
         }
     } else {
         const char *s = (const char *)p;
-        while (tt_mem_readable(s, 1) && *s) {
+        for (;;) {
+            char ch = 0;
+            if (!tt_peek_copy(&ch, s, 1) || !ch) break;
+            std::string n, sp;
             size_t n1 = 0, n2 = 0;
-            if (!tt_peek_len(s, &n1)) break;
-            std::string n(s, n1); s += n1 + 1;
-            if (!tt_mem_readable(s, 1) || !*s) break;
-            if (!tt_peek_len(s, &n2)) break;
-            std::string sp(s, n2); s += n2 + 1;
+            if (try_peek_astr_c(s, n, &n1) <= 0) break;
+            s += n1 + 1;
+            if (!tt_peek_copy(&ch, s, 1) || !ch) break;
+            if (try_peek_astr_c(s, sp, &n2) <= 0) break;
+            s += n2 + 1;
             out.push_back({ to_wa(n), to_wa(sp) });
         }
     }
@@ -2658,27 +2709,10 @@ public:
         for (UINT i = 0; i < n; i++) {
             COMDLG_FILTERSPEC_ sp{};
             memcpy(&sp, &specs[i], sizeof(sp));
-            auto read_opt = [](const WCHAR *p, wstr &dst) -> int {
-                dst.clear();
-                if (!p) return 1;
-                size_t len = 0, bytes = 0;
-                if (!tt_peek_len(p, &len)) return 0;
-                if (!len) return 1;
-                if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || len > dst.max_size()) return -1;
-                size_t cap = len < 14 ? 14 : len;
-                size_t ac = 0, ab = 0;
-                if (!tt::checked_add(cap, (size_t)1, &ac) || !tt::checked_mul(ac, sizeof(WCHAR), &ab)) return -1;
-                void *volatile pr = malloc(ab);
-                if (!pr) return -1;
-                free(pr);
-                dst.resize(len);
-                if (!tt_peek_copy(&dst[0], p, bytes)) { dst.clear(); return 0; }
-                return 1;
-            };
             wstr name, spec;
-            int r1 = read_opt(sp.pszName, name);
+            int r1 = try_peek_wstr_c(sp.pszName, name, true);
             if (r1 <= 0) return r1 < 0 ? E_OUTOFMEMORY : E_INVALIDARG;
-            int r2 = read_opt(sp.pszSpec, spec);
+            int r2 = try_peek_wstr_c(sp.pszSpec, spec, true);
             if (r2 <= 0) return r2 < 0 ? E_OUTOFMEMORY : E_INVALIDARG;
             tmp.emplace_back(std::move(name), std::move(spec));
         }

@@ -601,7 +601,8 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
         if (!w || !h || !bpp || bpp > 32) return false;
         uint64_t stride64 = (((uint64_t)w * (uint64_t)bpp + 31u) / 32u) * 4u;
         uint64_t nbits64 = 0;
-        if (!tt::checked_mul(stride64, (uint64_t)h, &nbits64) || nbits64 > (uint64_t)SIZE_MAX) return false;
+        if (!tt::checked_mul(stride64, (uint64_t)h, &nbits64) ||
+            nbits64 > (uint64_t)UINT32_MAX || nbits64 > (uint64_t)SIZE_MAX) return false;
         size_t pal_src_bytes = 0;
         uint32_t nc = (bpp <= 8 && usage != 2) ? (1u << bpp) : 0u;
         if (nc) {
@@ -642,7 +643,8 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
     uint32_t colors = (bi.biBitCount > 0 && bi.biBitCount <= 8) ? (bi.biClrUsed && bi.biClrUsed <= max_clr ? bi.biClrUsed : max_clr) : 0u;
     uint64_t entry = usage == 2 ? 0u : (usage == 1 ? 2u : 4u);
     uint64_t bmi64 = 0;
-    if (!tt::checked_add(table, (uint64_t)colors * entry, &bmi64) || bmi64 > (uint64_t)SIZE_MAX) return false;
+    if (!tt::checked_add(table, (uint64_t)colors * entry, &bmi64) ||
+        bmi64 > (uint64_t)UINT32_MAX || bmi64 > (uint64_t)SIZE_MAX) return false;
     uint64_t stride64 = (((uint64_t)bi.biWidth * (uint64_t)bi.biBitCount + 31u) / 32u) * 4u;
     uint64_t ah = (uint64_t)(bi.biHeight < 0 ? -(int64_t)bi.biHeight : (int64_t)bi.biHeight);
     uint64_t nbits64 = 0;
@@ -651,7 +653,7 @@ static bool mf_dib_snapshot(const void *bih, UINT usage, bool for_emf, bytes *ou
     } else {
         if (!tt::checked_mul(stride64, ah, &nbits64)) return false;
     }
-    if (nbits64 > (uint64_t)SIZE_MAX) return false;
+    if (nbits64 > (uint64_t)UINT32_MAX || nbits64 > (uint64_t)SIZE_MAX) return false;
     if (!put_guest(*out_bmi, bih, (size_t)bmi64)) return false;
     memcpy(out_bmi->data(), &bi, sizeof bi);
     *out_stride = (size_t)stride64;
@@ -667,7 +669,15 @@ bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, i
     if (!mf_dib_snapshot(bih, usage, m->emf, &bmibuf, &nbits, &stride, nullptr)) return false;
     bmi = bmibuf.size();
     if (m->emf) {
-        size_t bmi_pad = (bmi + 3u) & ~3u;
+        size_t bmi_pad = 0;
+        if (!tt::checked_add(bmi, (size_t)3u, &bmi_pad)) return false;
+        bmi_pad &= ~(size_t)3u;
+        uint64_t rec_sz = 0;
+        if (!tt::checked_add((uint64_t)80u, (uint64_t)bmi_pad, &rec_sz) ||
+            !tt::checked_add(rec_sz, (uint64_t)nbits, &rec_sz) ||
+            rec_sz > (uint64_t)UINT32_MAX || rec_sz > (uint64_t)SIZE_MAX ||
+            !room(m->d, (size_t)rec_sz))
+            return false;
         begin(m, 81, 0, &s);
         for (int v : { x, y, x + w - 1, y + h - 1, x, y, sx, sy, sw, sh }) put32(m->d, (uint32_t)v);
         put32(m->d, 80); put32(m->d, (uint32_t)bmi); put32(m->d, (uint32_t)(80 + bmi_pad)); put32(m->d, (uint32_t)nbits);
@@ -675,6 +685,12 @@ bool tt_mf_dib_checked(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, i
         m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
         while (m->d.size() % 4) m->d.push_back(0);
     } else {
+        uint64_t rec_sz = 0;
+        if (!tt::checked_add((uint64_t)28u, (uint64_t)bmi, &rec_sz) ||
+            !tt::checked_add(rec_sz, (uint64_t)nbits, &rec_sz) ||
+            rec_sz > (uint64_t)UINT32_MAX || rec_sz > (uint64_t)SIZE_MAX ||
+            !room(m->d, (size_t)rec_sz))
+            return false;
         begin(m, 0, 0x0F43, &s);
         put32(m->d, rop); put16(m->d, usage); put16(m->d, sh); put16(m->d, sw); put16(m->d, sy); put16(m->d, sx);
         put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x);
@@ -717,7 +733,15 @@ bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx,
             uint64_t lbytes = (uint64_t)stride * (uint64_t)rec_lines;
             if (lbytes < nbits) nbits = (size_t)lbytes;
         }
-        size_t bmi_pad = (bmi + 3u) & ~3u;
+        size_t bmi_pad = 0;
+        if (!tt::checked_add(bmi, (size_t)3u, &bmi_pad)) return false;
+        bmi_pad &= ~(size_t)3u;
+        uint64_t rec_sz = 0;
+        if (!tt::checked_add((uint64_t)76u, (uint64_t)bmi_pad, &rec_sz) ||
+            !tt::checked_add(rec_sz, (uint64_t)nbits, &rec_sz) ||
+            rec_sz > (uint64_t)UINT32_MAX || rec_sz > (uint64_t)SIZE_MAX ||
+            !room(m->d, (size_t)rec_sz))
+            return false;
         begin(m, 80, 0, &s);
         for (int v : { x, y, x + (int)w - 1, y + (int)h - 1, x, y, sx, sy, (int)w, (int)h }) put32(m->d, (uint32_t)v);
         put32(m->d, 76); put32(m->d, (uint32_t)bmi); put32(m->d, (uint32_t)(76 + bmi_pad)); put32(m->d, (uint32_t)nbits);
@@ -729,6 +753,12 @@ bool tt_mf_setdibits_checked(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx,
             uint64_t lbytes = (uint64_t)stride * (uint64_t)lines;
             if (lbytes < nbits) nbits = (size_t)lbytes;
         }
+        uint64_t rec_sz = 0;
+        if (!tt::checked_add((uint64_t)24u, (uint64_t)bmi, &rec_sz) ||
+            !tt::checked_add(rec_sz, (uint64_t)nbits, &rec_sz) ||
+            rec_sz > (uint64_t)UINT32_MAX || rec_sz > (uint64_t)SIZE_MAX ||
+            !room(m->d, (size_t)rec_sz))
+            return false;
         begin(m, 0, 0x0D33, &s);
         put16(m->d, usage); put16(m->d, lines); put16(m->d, start); put16(m->d, sy); put16(m->d, sx);
         put16(m->d, (int)h); put16(m->d, (int)w); put16(m->d, y); put16(m->d, x);

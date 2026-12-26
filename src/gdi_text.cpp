@@ -689,14 +689,21 @@ template <class F> void enum_hklm_values(const char16_t *path, F fn)
 }
 std::string utf8_view(std::u16string_view s)
 {
-    if (s.empty()) return {};
-    if (s.size() > (size_t)INT_MAX) return {};
+    if (s.empty() || s.size() > (size_t)(INT_MAX / 3)) return {};
     int need = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
     if (need <= 0) return {};
-    std::unique_ptr<char[]> tmp(new (std::nothrow) char[(size_t)need]);
-    if (!tmp) return {};
-    tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), tmp.get(), need);
-    return std::string(tmp.get(), (size_t)need);
+    std::string out;
+    size_t n = (size_t)need;
+    if (n > out.capacity()) {
+        size_t cap = n < 30 ? 30 : n, ab = 0;
+        if (!tt::checked_add(cap, (size_t)1, &ab)) return {};
+        void *volatile pr = malloc(ab);
+        if (!pr) return {};
+        free(pr);
+    }
+    out.resize(n);
+    tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), &out[0], need);
+    return out;
 }
 /* "Face,charset" -> face and charset (-1 without one) */
 void split_charset(const std::string &v, std::string *face, int *cs)

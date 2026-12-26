@@ -2083,27 +2083,33 @@ public:
             }
         }
 
+        auto read_opt_cred = [](const VARIANT &v, std::string &dst) -> HRESULT {
+            if (v.vt == VT_EMPTY || v.vt == VT_ERROR || v.vt == VT_NULL) return S_OK;
+            BSTR src = nullptr;
+            VARIANT c; tt_VariantInit(&c);
+            bool own = false;
+            if (v.vt == VT_BSTR) {
+                src = v.bstrVal;
+            } else {
+                HRESULT chr = tt_VariantChangeType(&c, &v, 0, VT_BSTR);
+                if (chr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+                if (chr < 0) return S_OK;
+                src = c.bstrVal;
+                own = true;
+            }
+            HRESULT hr = S_OK;
+            if (src) {
+                tt::TryBuf tmp;
+                hr = append_bstr_utf8_x(src, tmp);
+                if (hr >= 0 && !try_assign_str_x(dst, tmp.data(), tmp.size())) hr = E_OUTOFMEMORY;
+                else if (hr != E_OUTOFMEMORY) hr = S_OK;
+            }
+            if (own) tt_VariantClear(&c);
+            return hr;
+        };
         std::string user, pass;
-        if (varUser.vt != VT_EMPTY && varUser.vt != VT_ERROR && varUser.vt != VT_NULL) {
-            VARIANT c; tt_VariantInit(&c);
-            if (tt_VariantChangeType(&c, &varUser, 0, VT_BSTR) >= 0 && c.bstrVal) {
-                tt::TryBuf tmp;
-                if (append_bstr_utf8_x(c.bstrVal, tmp) >= 0) {
-                    if (!try_assign_str_x(user, tmp.data(), tmp.size())) { tt_VariantClear(&c); return E_OUTOFMEMORY; }
-                }
-            }
-            tt_VariantClear(&c);
-        }
-        if (varPassword.vt != VT_EMPTY && varPassword.vt != VT_ERROR && varPassword.vt != VT_NULL) {
-            VARIANT c; tt_VariantInit(&c);
-            if (tt_VariantChangeType(&c, &varPassword, 0, VT_BSTR) >= 0 && c.bstrVal) {
-                tt::TryBuf tmp;
-                if (append_bstr_utf8_x(c.bstrVal, tmp) >= 0) {
-                    if (!try_assign_str_x(pass, tmp.data(), tmp.size())) { tt_VariantClear(&c); return E_OUTOFMEMORY; }
-                }
-            }
-            tt_VariantClear(&c);
-        }
+        if (read_opt_cred(varUser, user) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+        if (read_opt_cred(varPassword, pass) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
 
         std::u16string base = host_ ? host_->host_get_url() : std::u16string();
         tt::TryBuf res_u8;

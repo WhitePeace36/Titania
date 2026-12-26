@@ -685,7 +685,7 @@ static void test_h10u5_u9_u16_ui(HMODULE sh32)
         }
     }
 
-    /* H10U-5 (5): SelectAndPositionItems uncapped cidl (> 65536) */
+    /* H10U-5 (5): SelectAndPositionItems uncapped cidl (> 65536 succeeds; huge unreadable still fails) */
     if (fv2) {
         const IFolderView2Vtbl *fvt = (const IFolderView2Vtbl *)fv2->lpVtbl;
         UINT over_n = 65537;
@@ -695,7 +695,7 @@ static void test_h10u5_u9_u16_ui(HMODULE sh32)
             static const uint16_t empty_pidl = 0;
             for (UINT i = 0; i < over_n; i++) arr[i] = &empty_pidl;
             hr = fvt->SelectAndPositionItems(fv2, over_n, arr, NULL, 1);
-            CHECK(hr == E_INVALIDARG, "H10U-5 SelectAndPositionItems(65537) == E_INVALIDARG (got 0x%lx)", (unsigned long)hr);
+            CHECK(hr == S_OK, "H10U-5 SelectAndPositionItems(65537) == S_OK (got 0x%lx)", (unsigned long)hr);
             VirtualFree(arr, 0, MEM_RELEASE);
         }
         hr = fvt->SelectAndPositionItems(fv2, 0x3FFFFFFFu, (const void **)g_noaccess, NULL, 1);

@@ -708,13 +708,23 @@ static void test_h18f11_oom(void)
     CHECK(hr == S_OK && doc != NULL, "CoCreateInstance HTMLDocument");
     IHTMLXMLHttpRequest *xhr = doc ? create_xhr(doc) : NULL;
     CHECK(xhr != NULL, "create_xhr");
+    IFileOpenDialog *fd = NULL;
+    hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&fd);
+    CHECK(hr == S_OK && fd != NULL, "CoCreateInstance FileOpenDialog (oom)");
 
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
+    HMODULE sh32 = LoadLibraryA("shell32.dll");
     typedef HANDLE (WINAPI *fn_convv5)(const void *, DWORD, HPALETTE, UINT);
+    typedef void   (WINAPI *fn_shupd)(LPCWSTR, int, UINT, int);
     fn_convv5 pConvV5 = (fn_convv5)GetProcAddress(gdi, "GdiConvertBitmapV5");
+    fn_shupd pUpd = sh32 ? (fn_shupd)GetProcAddress(sh32, "SHUpdateImageW") : NULL;
     HDC dc = CreateCompatibleDC(NULL);
     HBITMAP bm = CreateCompatibleBitmap(dc, 4, 4);
     HGDIOBJ old = SelectObject(dc, bm);
+    HDC emfdc = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    CHECK(emfdc != NULL, "CreateEnhMetaFileW (oom)");
+    BSTR get_bstr = SysAllocString(L"GET");
+    BSTR url_bstr = SysAllocString(L"http://127.0.0.1/");
 
     /* Reserve 4 MiB cushion, then drain remaining address space under prlimit --as */
     void *cushion = VirtualAlloc(NULL, 4u << 20, MEM_RESERVE, PAGE_NOACCESS);
@@ -739,26 +749,52 @@ static void test_h18f11_oom(void)
               "GdiConvertBitmapV5 OOM h=%p gle=%lu", h, (unsigned long)gle);
     }
 
-    /* 6b: metafile wmf_dib_bmi OOM (20 MiB bmi_sz) -> FALSE, no SIGABRT */
+    /* 6b: metafile wmf_dib_bmi OOM (80 MiB bmi_sz) & EMF tt_mf_dib_checked OOM (R1 #3) -> no SIGABRT */
     {
         BOOL ok = PlayMetaFileRecord(dc, NULL, (LPMETARECORD)big_wmf, 0);
         CHECK(!ok, "PlayMetaFileRecord OOM must return FALSE");
+        if (emfdc) {
+            /* big_wmf + 28 holds BITMAPINFOHEADER with biSize = 80 MiB */
+            int r = StretchDIBits(emfdc, 0, 0, 1, 1, 0, 0, 1, 1, big_wmf + 28 + 80u * 1024u * 1024u,
+                                  (const BITMAPINFO *)(big_wmf + 28), DIB_RGB_COLORS, SRCCOPY);
+            (void)r;
+        }
     }
 
-    /* 6c: mshtml_dom read_bstr_d OOM (32 MiB BSTR) -> FAILED, no SIGABRT */
+    /* 6c: mshtml_dom read_bstr_d OOM (80 MiB BSTR) -> FAILED, no SIGABRT */
     if (doc) {
         hr = IHTMLDocument2_put_title(doc, big_bstr);
         CHECK(FAILED(hr), "mshtml_dom put_title OOM hr=0x%08lx", (unsigned long)hr);
     }
 
-    /* 6d: mshtml_xhr read_bstr_x OOM (32 MiB BSTR) -> FAILED, no SIGABRT */
+    /* 6d: mshtml_xhr read_bstr_x OOM (80 MiB BSTR) + varUser/varPassword OOM (R1 #5) -> E_OUTOFMEMORY, no SIGABRT */
     if (xhr) {
         BSTR out = NULL;
         hr = IHTMLXMLHttpRequest_getResponseHeader(xhr, big_bstr, &out);
-        CHECK(FAILED(hr) && out == NULL, "mshtml_xhr getResponseHeader OOM hr=0x%08lx", (unsigned long)hr);
-        VARIANT ve; VariantInit(&ve);
+        CHECK(hr == E_OUTOFMEMORY && out == NULL, "mshtml_xhr getResponseHeader OOM hr=0x%08lx", (unsigned long)hr);
+        VARIANT ve, vbig;
+        VariantInit(&ve);
+        VariantInit(&vbig);
+        vbig.vt = VT_BSTR;
+        vbig.bstrVal = big_bstr;
         hr = IHTMLXMLHttpRequest_open(xhr, big_bstr, big_bstr, ve, ve, ve);
-        CHECK(FAILED(hr), "mshtml_xhr open OOM hr=0x%08lx", (unsigned long)hr);
+        CHECK(hr == E_OUTOFMEMORY, "mshtml_xhr open(big) OOM hr=0x%08lx", (unsigned long)hr);
+        hr = IHTMLXMLHttpRequest_open(xhr, get_bstr, url_bstr, ve, vbig, ve);
+        CHECK(hr == E_OUTOFMEMORY, "mshtml_xhr open(varUser=big) OOM hr=0x%08lx", (unsigned long)hr);
+        hr = IHTMLXMLHttpRequest_open(xhr, get_bstr, url_bstr, ve, ve, vbig);
+        CHECK(hr == E_OUTOFMEMORY, "mshtml_xhr open(varPassword=big) OOM hr=0x%08lx", (unsigned long)hr);
+    }
+
+    /* 6e: shell32_ui SHUpdateImageW OOM (R1 #2: 80 MiB hash + suffix) -> returns cleanly, no SIGABRT */
+    if (pUpd) {
+        pUpd(big_bstr, 0, 0, 1);
+    }
+
+    /* 6f: comdlg SetFileTypes OOM (R1 #4: try_peek_wstr_c 80 MiB spec) -> E_OUTOFMEMORY, no SIGABRT */
+    if (fd) {
+        COMDLG_FILTERSPEC big_spec = { big_bstr, L"*.*" };
+        hr = IFileOpenDialog_SetFileTypes(fd, 1, &big_spec);
+        CHECK(hr == E_OUTOFMEMORY, "comdlg SetFileTypes OOM hr=0x%08lx", (unsigned long)hr);
     }
 
     /* Release drained VA and confirm clean recovery */
@@ -769,6 +805,13 @@ static void test_h18f11_oom(void)
         SysFreeString(ok_s);
     }
 
+    if (emfdc) {
+        HENHMETAFILE hemf = CloseEnhMetaFile(emfdc);
+        if (hemf) DeleteEnhMetaFile(hemf);
+    }
+    SysFreeString(get_bstr);
+    SysFreeString(url_bstr);
+    if (fd) IFileOpenDialog_Release(fd);
     SelectObject(dc, old);
     DeleteObject(bm);
     DeleteDC(dc);
