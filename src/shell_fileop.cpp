@@ -1325,9 +1325,9 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
     int r = fileop::file_operation(&w, true);
     u_t.end();
     u_f.end();
+    free(t); free(f);
     op->fAnyOperationsAborted = w.fAnyOperationsAborted;
     if (w.fFlags & FOF_WANTMAPPINGHANDLE) op->hNameMappings = w.hNameMappings;
-    free(t); free(f);
     return r;
 }
 static WINAPI void tt_SHFreeNameMappings(void *h)

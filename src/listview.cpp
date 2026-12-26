@@ -102,7 +102,9 @@ bool hd_read_item(const HDITEMW_ *it, HDITEMW_ *out, bool is_insert)
     if (!it || !tt_peek_u32(&it->mask, &mask)) return false;
     size_t need = hd_item_bytes(mask, is_insert);
     *out = {};
-    return tt_mem_readable(it, need) && tt_peek_copy(out, it, need);
+    if (!tt_mem_readable(it, need) || !tt_peek_copy(out, it, need)) return false;
+    out->mask = mask;
+    return true;
 }
 enum { HDF_RIGHT = 1, HDF_CENTER = 2, HDF_SORTDOWN = 0x200, HDF_SORTUP = 0x400, HDF_IMAGE = 0x800, HDF_BITMAP = 0x2000, HDF_STRING = 0x4000 };
 enum { HHT_NOWHERE = 1, HHT_ONHEADER = 2, HHT_ONDIVIDER = 4, HHT_ONDIVOPEN = 8, HHT_ABOVE = 0x100, HHT_BELOW = 0x200, HHT_TORIGHT = 0x400, HHT_TOLEFT = 0x800 };
@@ -1438,7 +1440,9 @@ bool lv_read_item(const LVITEMW_ *li, bool v6, LVITEMW_ *out)
     if (!li || !tt_peek_u32(&li->mask, &mask)) return false;
     size_t need = lv_item_bytes(mask, v6, false);
     *out = {};
-    return tt_mem_readable(li, need) && tt_peek_copy(out, li, need);
+    if (!tt_mem_readable(li, need) || !tt_peek_copy(out, li, need)) return false;
+    out->mask = mask;
+    return true;
 }
 size_t lv_col_bytes(UINT mask, bool v6, bool for_get)
 {
@@ -1461,7 +1465,9 @@ bool lv_read_col(const LVCOLUMNW_ *lc, bool v6, LVCOLUMNW_ *out)
     if (!lc || !tt_peek_u32(&lc->mask, &mask)) return false;
     size_t need = lv_col_bytes(mask, v6, false);
     *out = {};
-    return tt_mem_readable(lc, need) && tt_peek_copy(out, lc, need);
+    if (!tt_mem_readable(lc, need) || !tt_peek_copy(out, lc, need)) return false;
+    out->mask = mask;
+    return true;
 }
 
 void apply_item(listview *v, lv_item &it, const LVITEMW_ *li, bool ansi)
@@ -1645,6 +1651,7 @@ bool get_item(listview *v, LVITEMW_ *li, bool ansi)
     if (!tt_mem_writable(li, need)) return false;
     LVITEMW_ snap{};
     if (!tt_peek_copy(&snap, li, need) || !valid(v, snap.iItem)) return false;
+    snap.mask = mask;
     int i = snap.iItem, sub = snap.iSubItem;
     if (sub < 0) return false;
     if (snap.mask & LVIF_TEXT) {
@@ -1919,6 +1926,7 @@ bool get_column(listview *v, int i, LVCOLUMNW_ *lc, bool ansi)
     if (!tt_mem_writable(lc, need)) return false;
     LVCOLUMNW_ snap{};
     if (!tt_peek_copy(&snap, lc, need)) return false;
+    snap.mask = mask;
     lv_col &c = v->cols[(size_t)i];
     if (snap.mask & LVCF_FMT) lc->fmt = c.fmt;
     if (snap.mask & LVCF_WIDTH) lc->cx = c.cx;
@@ -1951,13 +1959,17 @@ bool set_column(listview *v, int i, const LVCOLUMNW_ *lc_in, bool ansi, bool qui
     if (v->v6 && (lc->mask & LVCF_IDEALWIDTH)) c.cx_ideal = lc->cxIdeal;
     if (v->header && hi.mask) {
         static_assert(alignof(listview) >= 2, "listview alignment for tagged UnwindUndo");
-        bool prev = v->hdr_quiet;   /* LVM_SETCOLUMN from a header notification nests */
-        tt::UnwindUndo q_undo((void *)((uintptr_t)v | (prev ? 1u : 0u)), [](void *p) {
+        bool prev = false;   /* LVM_SETCOLUMN from a header notification nests */
+        tt::UnwindUndo q_undo([&]() -> void * {
+            prev = v->hdr_quiet;
+            return (void *)((uintptr_t)v | (prev ? 1u : 0u));
+        }, [](void *p) {
             auto u = (uintptr_t)p;
             ((listview *)(u & ~(uintptr_t)1u))->hdr_quiet = (u & 1u) != 0;
         });
         v->hdr_quiet = quiet;
         send(v->header, 0x120C /* HDM_SETITEMW */, (WPARAM)i, (LPARAM)&hi);
+        q_undo.back();
         q_undo.end();
         v->hdr_quiet = prev;
         if (v->dead) return true;
@@ -2256,6 +2268,7 @@ LRESULT WINAPI lv_edit_subclass(HWND h, UINT m, WPARAM wp, LPARAM lp, UINT_PTR i
 }
 void end_edit(listview *v, bool cancel)
 {
+    tt_undo_left();
     if (!v->edit || v->ending_edit) return;
     tt::UnwindUndo e_undo(v, [](void *p) { ((listview *)p)->ending_edit = false; });
     v->ending_edit = true;
@@ -2286,6 +2299,7 @@ void end_edit(listview *v, bool cancel)
         if (!v->dead && had_focus) set_focus(v->hwnd);
         DestroyWindow_(e);
     }
+    e_undo.back();
     e_undo.end();
     v->ending_edit = false;
 }

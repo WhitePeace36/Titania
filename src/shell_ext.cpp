@@ -4544,6 +4544,7 @@ static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r
     slot.org_set = true;
     pSendMessageW(parent, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
     pSendMessageW(parent, 0x0318 /* WM_PRINTCLIENT */, (WPARAM)dc, 4 /* PRF_CLIENT */);
+    on_unwind.back();
     on_unwind.end();
     dtpb_restore(&slot);
     return 0;

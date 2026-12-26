@@ -411,11 +411,27 @@ static void test_h14k29_dde(void)
  * ========================================================================= */
 static volatile int g_dtpb_raise;
 static volatile int g_dtpb_erase_seen;
+static volatile int g_dtpb_nested_mode; /* 1=outer calls inner; 2=inner __builtin_longjmp back to outer */
+static pfn_DrawThemeParentBackground g_dtpb_fn;
+static HWND g_dtpb_child2;
+static void *g_dtpb_jb[5];
 static LRESULT CALLBACK dtpb_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_ERASEBKGND) {
         g_dtpb_erase_seen++;
         if (g_dtpb_raise) RaiseException(0xE0001441u, 0, 0, NULL);
+        if (g_dtpb_nested_mode == 1) {
+            g_dtpb_nested_mode = 2;
+            if (__builtin_setjmp(g_dtpb_jb) == 0) {
+                RECT r2 = { 1, 1, 9, 9 };
+                g_dtpb_fn(g_dtpb_child2, (HDC)w, &r2);
+            }
+            g_dtpb_nested_mode = 0;
+            return 1;
+        }
+        if (g_dtpb_nested_mode == 2) {
+            __builtin_longjmp(g_dtpb_jb, 1);
+        }
         return 1;
     }
     return DefWindowProcW(h, m, w, l);
@@ -624,6 +640,26 @@ static void test_h14k30_unwind(void)
         g_dtpb_erase_seen = 0;
         CHECK(pDTPB(ch, dc, &sub) == S_OK && g_dtpb_erase_seen == 1,
               "DTPB subsequent call blocked (dtpb_depth stuck?): seen=%d", g_dtpb_erase_seen);
+
+        /* 3b2 (R1 #2): Nested DrawThemeParentBackground with inner __builtin_longjmp back to outer
+         * must drain inner dtpb_restore BEFORE outer dtpb_restore (on_unwind.back() ordering). */
+        HWND ch2 = CreateWindowExW(0, L"STATIC", L"C2", WS_CHILD | WS_VISIBLE, 50, 60, 40, 30, par, NULL, wc.hInstance, NULL);
+        SetViewportOrgEx(dc, 13, 17, NULL);
+        HRGN c2 = CreateRectRgn(0, 0, 140, 140);
+        SelectClipRgn(dc, c2);
+        DeleteObject(c2);
+        g_dtpb_fn = pDTPB;
+        g_dtpb_child2 = ch2;
+        g_dtpb_nested_mode = 1;
+        CHECK(pDTPB(ch, dc, &sub) == S_OK, "DTPB nested longjmp failed");
+        g_dtpb_nested_mode = 0;
+        org.x = org.y = -1;
+        GetViewportOrgEx(dc, &org);
+        CHECK(org.x == 13 && org.y == 17, "DTPB nested longjmp clobbered org: (%ld,%ld) want (13,17)", org.x, org.y);
+        GetClipBox(dc, &cbox);
+        CHECK(cbox.right >= 100 && cbox.bottom >= 100,
+              "DTPB nested longjmp clobbered clip box: (%ld,%ld,%ld,%ld)", cbox.left, cbox.top, cbox.right, cbox.bottom);
+        DestroyWindow(ch2);
 
         SelectObject(dc, old);
         DeleteObject(bmp);
@@ -888,18 +924,26 @@ static void test_h14k28_fileop(void)
  * 7. H14K-44: listview.cpp probes, V1 LVITEM, ending_edit/hdr_quiet SEH, v->dead
  * ========================================================================= */
 static volatile int g_lv_raise_end_edit;
+static volatile int g_lv_longjmp_end_edit;
+static void *g_lv_edit_jb[5];
 static volatile int g_lv_end_edit_seen;
 static volatile int g_lv_hdr_changed_seen;
 static volatile int g_lv_destroy_in_disp;
 static HWND g_lv_target;
 static WNDPROC g_orig_hdr_proc;
 static volatile int g_hdr_raise_setitem;
+static volatile int g_hdr_longjmp_setitem;
+static void *g_hdr_jb[5];
 
 static LRESULT CALLBACK hdr_sub_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == HDM_SETITEMW && g_hdr_raise_setitem) {
         g_hdr_raise_setitem = 0;
         RaiseException(0xE0001446u, 0, 0, NULL);
+    }
+    if (m == HDM_SETITEMW && g_hdr_longjmp_setitem) {
+        g_hdr_longjmp_setitem = 0;
+        __builtin_longjmp(g_hdr_jb, 1);
     }
     return CallWindowProcW(g_orig_hdr_proc, h, m, w, l);
 }
@@ -913,6 +957,10 @@ static LRESULT CALLBACK lv_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (g_lv_raise_end_edit) {
                 g_lv_raise_end_edit = 0;
                 RaiseException(0xE0001445u, 0, 0, NULL);
+            }
+            if (g_lv_longjmp_end_edit) {
+                g_lv_longjmp_end_edit = 0;
+                __builtin_longjmp(g_lv_edit_jb, 1);
             }
             return TRUE;
         }
@@ -933,6 +981,21 @@ static void send_call(void *p)
 {
     struct send_arg *a = (struct send_arg *)p;
     a->r = SendMessageW(a->h, a->m, a->w, a->l);
+}
+
+struct mask_flip_ctx {
+    volatile UINT *mask_ptr;
+    UINT hi_mask;
+    volatile LONG stop;
+};
+static DWORD WINAPI mask_flip_thread(void *arg)
+{
+    struct mask_flip_ctx *c = (struct mask_flip_ctx *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        *c->mask_ptr = 0;
+        *c->mask_ptr = c->hi_mask;
+    }
+    return 0;
 }
 
 static void test_h14k44_listview(void)
@@ -1039,6 +1102,70 @@ static void test_h14k44_listview(void)
         hi.cxy = 110;
         SendMessageW(hdr, HDM_SETITEMW, 0, (LPARAM)&hi);
         CHECK(g_lv_hdr_changed_seen >= 1, "hdr_quiet stuck true after SEH unwind (HDN_ITEMCHANGED seen=%d)", g_lv_hdr_changed_seen);
+
+        /* R1 #2: __builtin_longjmp out of HDM_SETITEMW during LVM_SETCOLUMNW leaves stale hdr_quiet=true;
+         * next LVM_SETCOLUMNW must drain it BEFORE reading prev (via getter lambda) so hdr_quiet returns false! */
+        g_orig_hdr_proc = (WNDPROC)SetWindowLongPtrW(hdr, GWLP_WNDPROC, (LONG_PTR)hdr_sub_proc);
+        g_hdr_longjmp_setitem = 1;
+        if (__builtin_setjmp(g_hdr_jb) == 0) {
+            SendMessageW(lv, LVM_SETCOLUMNW, 0, (LPARAM)&sc);
+        }
+        SetWindowLongPtrW(hdr, GWLP_WNDPROC, (LONG_PTR)g_orig_hdr_proc);
+        sc.cx = 115;
+        SendMessageW(lv, LVM_SETCOLUMNW, 0, (LPARAM)&sc);
+        g_lv_hdr_changed_seen = 0;
+        hi.cxy = 105;
+        SendMessageW(hdr, HDM_SETITEMW, 0, (LPARAM)&hi);
+        CHECK(g_lv_hdr_changed_seen >= 1, "hdr_quiet stuck true after __builtin_longjmp (seen=%d)", g_lv_hdr_changed_seen);
+    }
+
+    /* R1 #2: __builtin_longjmp out of LVN_ENDLABELEDITW leaves stale ending_edit=true;
+     * subsequent end_edit must call tt_undo_left() BEFORE checking ending_edit! */
+    SetFocus(lv);
+    HWND ed2 = (HWND)SendMessageW(lv, LVM_EDITLABELW, 0, 0);
+    CHECK(ed2 != NULL, "LVM_EDITLABELW (longjmp test) failed");
+    if (ed2) {
+        g_lv_longjmp_end_edit = 1;
+        g_lv_end_edit_seen = 0;
+        if (__builtin_setjmp(g_lv_edit_jb) == 0) {
+            SendMessageW(lv, LVM_EDITLABELW, (WPARAM)-1, 0);
+        }
+        g_lv_end_edit_seen = 0;
+        SendMessageW(lv, LVM_EDITLABELW, (WPARAM)-1, 0);
+        CHECK(g_lv_end_edit_seen == 1, "ending_edit stuck true after __builtin_longjmp (seen=%d)", g_lv_end_edit_seen);
+    }
+
+    /* R1 #1: mask TOCTOU on short LVITEMW/LVCOLUMNW at PAGE_NOACCESS boundary must NOT OOB-write */
+    {
+        /* 12-byte LVITEMW (mask, iItem, iSubItem) at page edge; mutator flips mask 0 <-> LVIF_PARAM|LVIF_INDENT */
+        LVITEMW *edge_li = (LVITEMW *)(g_guard_rw + 4096 - 12);
+        edge_li->mask = 0;
+        edge_li->iItem = 0;
+        edge_li->iSubItem = 0;
+        struct mask_flip_ctx fc = { &edge_li->mask, LVIF_PARAM | LVIF_INDENT | LVIF_STATE, 0 };
+        HANDLE th = CreateThread(NULL, 0, mask_flip_thread, &fc, 0, NULL);
+        int toctou_fault = 0;
+        for (int iter = 0; iter < 3000; iter++) {
+            struct send_arg ga = { lv, LVM_GETITEMW, 0, (LPARAM)edge_li, 0 };
+            if (run_seh(send_call, &ga, &code)) { toctou_fault = 1; break; }
+        }
+        InterlockedExchange(&fc.stop, 1);
+        if (th) { WaitForSingleObject(th, 1000); CloseHandle(th); }
+        CHECK(!toctou_fault, "LVM_GETITEMW mask TOCTOU caused OOB fault code=0x%lx", (unsigned long)code);
+
+        /* 4-byte LVCOLUMNW (mask only) at page edge; mutator flips mask 0 <-> LVCF_WIDTH|LVCF_IMAGE|LVCF_SUBITEM */
+        LVCOLUMNW *edge_lc = (LVCOLUMNW *)(g_guard_rw + 4096 - 4);
+        edge_lc->mask = 0;
+        struct mask_flip_ctx fc2 = { &edge_lc->mask, LVCF_WIDTH | LVCF_IMAGE | LVCF_SUBITEM, 0 };
+        th = CreateThread(NULL, 0, mask_flip_thread, &fc2, 0, NULL);
+        toctou_fault = 0;
+        for (int iter = 0; iter < 3000; iter++) {
+            struct send_arg ga = { lv, LVM_GETCOLUMNW, 0, (LPARAM)edge_lc, 0 };
+            if (run_seh(send_call, &ga, &code)) { toctou_fault = 1; break; }
+        }
+        InterlockedExchange(&fc2.stop, 1);
+        if (th) { WaitForSingleObject(th, 1000); CloseHandle(th); }
+        CHECK(!toctou_fault, "LVM_GETCOLUMNW mask TOCTOU caused OOB fault code=0x%lx", (unsigned long)code);
     }
 
     /* v->dead after bounds() via LVN_GETDISPINFO destroying window during LVM_GETITEMPOSITION */
