@@ -21,6 +21,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
 #include "util/host_clock.h"
+#include "util/peek_len.h"
 #include "util/reg_internal.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -496,11 +497,10 @@ enum fetch_result { FETCH_OK, FETCH_FAILED, FETCH_UNREACHABLE };
 /* a file from RootDirUrl within the deadline (absolute, mono_ms): http(s) through the host's libcurl, a
  * redirect followed at most twice and only on the same scheme and host; otherwise a path (file:// URL
  * or Windows path) */
-fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::vector<BYTE> &out)
+fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, tt::TryBuf &out)
 {
-    constexpr size_t MAX = 64 * 1024;
-    out.clear();
-    char buf[2048];
+    out = {};
+    char buf[65536];
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("fetch_root_file: %s\n", url0.c_str());
     if (!strncasecmp(url0.c_str(), "http://", 7) || !strncasecmp(url0.c_str(), "https://", 8)) {
         std::string url = url0, origin = url_host(url0);
@@ -529,7 +529,9 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
             }
             bool ok = st == 200;
             long got = 0;
-            while (ok && (got = tt_http_read(&r, buf, sizeof buf, false)) > 0) { out.insert(out.end(), buf, buf + got); if (out.size() > MAX) ok = false; }
+            while (ok && (got = tt_http_read(&r, buf, sizeof buf, false)) > 0) {
+                if (!out.append(buf, (size_t)got)) ok = false;
+            }
             bool timed_out = got < 0 && tt_http_get_err(&r) == TT_HTTP_TIMEOUT;
             tt_http_stop(&r);
             if (ok && got == 0) return FETCH_OK;
@@ -549,20 +551,21 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
     free(u);
     if (fd < 0) return FETCH_FAILED;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > MAX) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         close(fd);
         return FETCH_FAILED;
     }
     { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
     ssize_t got = 0;
-    while (out.size() <= MAX) {
+    bool ok = true;
+    while (ok) {
         got = read(fd, buf, sizeof buf);
         if (got < 0 && errno == EINTR) continue;
         if (got <= 0) break;
-        out.insert(out.end(), (const BYTE *)buf, (const BYTE *)buf + got);
+        if (!out.append(buf, (size_t)got)) ok = false;
     }
     close(fd);
-    return got == 0 && out.size() <= MAX ? FETCH_OK : FETCH_FAILED;
+    return ok && got == 0 ? FETCH_OK : FETCH_FAILED;
 }
 /* the compiled-in copy of a listed root (base64 in src/authroot_certs.h) */
 bool authroot_cert(const authroot_entry *a, std::vector<BYTE> &der)
@@ -637,8 +640,9 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         if (base.empty()) base = root_dir_url();
         std::string url = base + "/" + hex + ".crt";
         auto_resolv_stamp pre_resolv = stat_auto_resolv();
-        fetch_result fr = fetch_root_file(url, deadline, der);
-        if (fr == FETCH_OK && authroot_match(der.data(), der.size(), &a)) { auto_install(der.data(), der.size(), &a); added = true; continue; }
+        tt::TryBuf fetched;
+        fetch_result fr = fetch_root_file(url, deadline, fetched);
+        if (fr == FETCH_OK && fetched.size() && authroot_match((const BYTE *)fetched.data(), fetched.size(), &a)) { auto_install((const BYTE *)fetched.data(), fetched.size(), &a); added = true; continue; }
         TT_TRACE("crypt32: automatic root update: %s not retrieved or not the listed certificate\n", url.c_str());
         tt::ScopedLock l(auto_lock);
         if (fr == FETCH_UNREACHABLE) { auto_offline_until = boottime_ms() + 5 * 60 * 1000; auto_offline_resolv = pre_resolv; break; }
@@ -663,37 +667,43 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
                     if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), url) != auto_failed->end()) continue;
                 }
                 ++tries;
-                std::vector<BYTE> der;
+                tt::TryBuf der;
                 fetch_result fr = fetch_root_file(url, deadline, der);
-                if (fr == FETCH_OK && !der.empty() && pCCC && pAdd) {
+                if (fr == FETCH_OK && der.size() && pCCC && pAdd) {
                     /* Strip PEM armor if present */
-                    if (der.size() > 15 && !memcmp(der.data(), "-----BEGIN ", 11)) {
+                    if (der.size() > 15 && der.size() <= (size_t)INT_MAX && !memcmp(der.data(), "-----BEGIN ", 11)) {
                         if (BIO *b = BIO_new_mem_buf(der.data(), (int)der.size())) {
                             char *nm = nullptr, *hd = nullptr; unsigned char *d = nullptr; long l = 0;
-                            if (PEM_read_bio(b, &nm, &hd, &d, &l) == 1 && d && l > 0) der.assign(d, d + l);
+                            if (PEM_read_bio(b, &nm, &hd, &d, &l) == 1 && d && l > 0) {
+                                tt::TryBuf dec_der;
+                                if (dec_der.append(d, (size_t)l)) der = std::move(dec_der);
+                            }
                             OPENSSL_free(nm); OPENSSL_free(hd); OPENSSL_free(d); BIO_free(b);
                         }
                     }
-                    if (const CERT_CONTEXT *cand = pCCC(1 /* X509_ASN_ENCODING */, der.data(), (DWORD)der.size())) {
-                        if (issuer_match(top, cand) && !store_has_cert(auto_store(), cand)) {
-                            pAdd(auto_store(), 1, der.data(), (DWORD)der.size(), 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
-                            added = true;
-                        }
-                        cert_free(cand);
-                        if (added) break;
-                    } else if (auto pOpen = api<void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *)>("crypt32", "CertOpenStore")) {
-                        /* RFC 5280 §4.2.2.1: AIA caIssuers may serve a certs-only PKCS#7 (.p7c/.p7b) bag */
-                        BLOB pb = { (DWORD)der.size(), der.data() };
-                        if (void *p7st = pOpen((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &pb)) {
-                            for (const CERT_CONTEXT *cand : store_certs(p7st)) {
-                                if (!added && issuer_match(top, cand) && !store_has_cert(auto_store(), cand)) {
-                                    pAdd(auto_store(), 1, cand->pbCertEncoded, cand->cbCertEncoded, 3, nullptr);
-                                    added = true;
-                                }
-                                cert_free(cand);
+                    if (der.size() <= UINT32_MAX) {
+                        const BYTE *dp = (const BYTE *)der.data();
+                        if (const CERT_CONTEXT *cand = pCCC(1 /* X509_ASN_ENCODING */, dp, (DWORD)der.size())) {
+                            if (issuer_match(top, cand) && !store_has_cert(auto_store(), cand)) {
+                                pAdd(auto_store(), 1, dp, (DWORD)der.size(), 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
+                                added = true;
                             }
-                            store_close(p7st);
+                            cert_free(cand);
                             if (added) break;
+                        } else if (auto pOpen = api<void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *)>("crypt32", "CertOpenStore")) {
+                            /* RFC 5280 §4.2.2.1: AIA caIssuers may serve a certs-only PKCS#7 (.p7c/.p7b) bag */
+                            BLOB pb = { (DWORD)der.size(), (BYTE *)dp };
+                            if (void *p7st = pOpen((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &pb)) {
+                                for (const CERT_CONTEXT *cand : store_certs(p7st)) {
+                                    if (!added && issuer_match(top, cand) && !store_has_cert(auto_store(), cand)) {
+                                        pAdd(auto_store(), 1, cand->pbCertEncoded, cand->cbCertEncoded, 3, nullptr);
+                                        added = true;
+                                    }
+                                    cert_free(cand);
+                                }
+                                store_close(p7st);
+                                if (added) break;
+                            }
                         }
                     }
                 }
@@ -1263,21 +1273,29 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
     ENGINE_CONFIG snap = {};
     memcpy(&snap, cfg, cb);
     snap.cbSize = cb;
-    std::vector<void *> add_stores;
+    tt::TryBuf add_stores;
     if (snap.cAdditionalStore) {
         size_t sbytes = 0;
-        if (snap.cAdditionalStore > 65536u || !snap.rghAdditionalStore ||
+        if (!snap.rghAdditionalStore ||
             !tt::checked_mul((size_t)snap.cAdditionalStore, sizeof(void *), &sbytes) ||
             !tt_mem_readable(snap.rghAdditionalStore, sbytes)) {
             *out = nullptr;
             return fail(E_INVALIDARG_);
         }
-        add_stores.resize(snap.cAdditionalStore);
-        if (!tt_peek_copy(add_stores.data(), snap.rghAdditionalStore, sbytes)) {
-            *out = nullptr;
-            return fail(E_INVALIDARG_);
+        BYTE chunk[65536];
+        for (size_t off = 0; off < sbytes;) {
+            size_t take = std::min<size_t>(sbytes - off, sizeof chunk);
+            if (!tt_peek_copy(chunk, (const BYTE *)snap.rghAdditionalStore + off, take)) {
+                *out = nullptr;
+                return fail(E_INVALIDARG_);
+            }
+            if (!add_stores.append(chunk, take)) {
+                *out = nullptr;
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            off += take;
         }
-        snap.rghAdditionalStore = add_stores.data();
+        snap.rghAdditionalStore = (void **)add_stores.data();
     }
     if (snap.hRestrictedRoot && store_is(snap.hRestrictedRoot)) {
         void *sys_root = system_store_open_loc("Root", snap.dwFlags & 8);
@@ -1343,25 +1361,34 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
     CHAIN_PARA para_snap{};
     if (para_copy && !tt_peek_copy(&para_snap, para, para_copy)) return fail(E_INVALIDARG_);
     para_snap.cbSize = para_cb;
-    std::vector<std::string> req_oids;
-    std::vector<char *> req_ptrs;
+    std::unique_ptr<tt::TryBuf[]> req_oids;
+    tt::TryBuf req_ptrs;
     if (para_cb >= offsetof(CHAIN_PARA, RequestedIssuancePolicy) && para_snap.RequestedUsage.Usage.cUsageIdentifier) {
         DWORD nu = para_snap.RequestedUsage.Usage.cUsageIdentifier;
         size_t ub = 0;
-        if (nu > 1024u || !para_snap.RequestedUsage.Usage.rgpszUsageIdentifier ||
+        if (!para_snap.RequestedUsage.Usage.rgpszUsageIdentifier ||
             !tt::checked_mul((size_t)nu, sizeof(char *), &ub) ||
             !tt_mem_readable(para_snap.RequestedUsage.Usage.rgpszUsageIdentifier, ub)) return fail(E_INVALIDARG_);
-        req_oids.reserve(nu);
+        req_oids.reset(new (std::nothrow) tt::TryBuf[nu]);
+        if (!req_oids) return fail(ERROR_NOT_ENOUGH_MEMORY);
         for (DWORD i = 0; i < nu; i++) {
             const char *op = nullptr;
             size_t olen = 0;
             if (!tt_peek_copy(&op, para_snap.RequestedUsage.Usage.rgpszUsageIdentifier + i, sizeof op) ||
-                !op || !tt_safe_cstrnlen(op, 256, &olen) || olen >= 256) return fail(E_INVALIDARG_);
-            req_oids.emplace_back(op, olen);
+                !op || !tt_peek_len(op, &olen)) return fail(E_INVALIDARG_);
+            char chunk[4096];
+            for (size_t off = 0; off < olen;) {
+                size_t take = std::min<size_t>(olen - off, sizeof chunk);
+                if (!tt_peek_copy(chunk, op + off, take)) return fail(E_INVALIDARG_);
+                if (!req_oids[i].append(chunk, take)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                off += take;
+            }
+            char z = 0;
+            if (!req_oids[i].append(&z, 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            char *p = (char *)req_oids[i].data();
+            if (!req_ptrs.append(&p, sizeof p)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         }
-        req_ptrs.reserve(nu);
-        for (auto &s : req_oids) req_ptrs.push_back((char *)s.c_str());
-        para_snap.RequestedUsage.Usage.rgpszUsageIdentifier = req_ptrs.data();
+        para_snap.RequestedUsage.Usage.rgpszUsageIdentifier = (char **)req_ptrs.data();
     }
     FT time_snap{};
     if (time && !tt_peek_copy(&time_snap, time, sizeof time_snap)) return fail(E_INVALIDARG_);
@@ -1491,112 +1518,133 @@ struct GuestChainSnap {
         CERT_INFO info{};
         tt::TryBuf encoded;
         tt::TryBuf subject;
-        std::vector<EXT> exts;
-        std::vector<std::string> oids;
-        std::vector<tt::TryBuf> ext_vals;
+        std::unique_ptr<EXT[]> exts;
+        std::unique_ptr<tt::TryBuf[]> oids;
+        std::unique_ptr<tt::TryBuf[]> ext_vals;
+    };
+    struct SimpleSnap {
+        std::unique_ptr<ELEMENT[]> elems;
+        std::unique_ptr<ELEMENT *[]> elem_ptrs;
+        std::unique_ptr<std::unique_ptr<CertSnap>[]> certs;
     };
     CHAIN ctx{};
-    std::vector<SIMPLE> simples;
-    std::vector<SIMPLE *> simple_ptrs;
-    std::vector<std::vector<ELEMENT>> elems;
-    std::vector<std::vector<ELEMENT *>> elem_ptrs;
-    std::vector<std::unique_ptr<CertSnap>> certs;
+    std::unique_ptr<SIMPLE[]> simples;
+    std::unique_ptr<SIMPLE *[]> simple_ptrs;
+    std::unique_ptr<SimpleSnap[]> chain_snaps;
 };
-bool snapshot_guest_blob(const BYTE *src, DWORD len, size_t &total, tt::TryBuf &dst)
+DWORD snapshot_guest_blob(const BYTE *src, DWORD len, tt::TryBuf &dst)
 {
-    constexpr size_t MAX_SNAP_BYTES = 16u << 20;
-    if (!len) return true;
-    if (!src || len > MAX_SNAP_BYTES - total) return false;
-    std::unique_ptr<BYTE, decltype(&free)> tmp((BYTE *)malloc(len), free);
-    if (!tmp) return false;
-    if (!tt_peek_copy(tmp.get(), src, len)) return false;
-    if (!dst.append(tmp.get(), len)) return false;
-    total += len;
-    return true;
+    if (!len) return 0;
+    if (!src) return E_INVALIDARG_;
+    BYTE chunk[65536];
+    for (DWORD off = 0; off < len;) {
+        size_t take = std::min<size_t>((size_t)(len - off), sizeof chunk);
+        if (!tt_peek_copy(chunk, src + off, take)) return E_INVALIDARG_;
+        if (!dst.append(chunk, take)) return ERROR_NOT_ENOUGH_MEMORY;
+        off += (DWORD)take;
+    }
+    return 0;
 }
-bool snapshot_chain_context(const CHAIN *c, GuestChainSnap &snap)
+DWORD snapshot_chain_context(const CHAIN *c, GuestChainSnap &snap)
 {
-    if (!tt_peek_copy(&snap.ctx, c, sizeof snap.ctx)) return false;
+    if (!tt_peek_copy(&snap.ctx, c, sizeof snap.ctx)) return E_INVALIDARG_;
     if (snap.ctx.cChain == 0) {
         snap.ctx.rgpChain = nullptr;
-        return true;
+        return 0;
     }
-    if (snap.ctx.cChain > 256u || !snap.ctx.rgpChain) return false;
+    size_t chain_bytes = 0;
+    if (!snap.ctx.rgpChain ||
+        !tt::checked_mul((size_t)snap.ctx.cChain, sizeof(SIMPLE *), &chain_bytes) ||
+        !tt_mem_readable(snap.ctx.rgpChain, chain_bytes)) return E_INVALIDARG_;
     SIMPLE **guest_chains = snap.ctx.rgpChain;
-    size_t total_bytes = 0, total_elems = 0, total_exts = 0;
-    snap.simples.resize(snap.ctx.cChain);
-    snap.simple_ptrs.resize(snap.ctx.cChain);
-    snap.elems.resize(snap.ctx.cChain);
-    snap.elem_ptrs.resize(snap.ctx.cChain);
+    snap.simples.reset(new (std::nothrow) SIMPLE[snap.ctx.cChain]);
+    snap.simple_ptrs.reset(new (std::nothrow) SIMPLE *[snap.ctx.cChain]);
+    snap.chain_snaps.reset(new (std::nothrow) GuestChainSnap::SimpleSnap[snap.ctx.cChain]);
+    if (!snap.simples || !snap.simple_ptrs || !snap.chain_snaps) return ERROR_NOT_ENOUGH_MEMORY;
     for (DWORD i = 0; i < snap.ctx.cChain; i++) {
         SIMPLE *sp = nullptr;
-        if (!tt_peek_copy(&sp, guest_chains + i, sizeof sp) || !sp) return false;
-        if (!tt_peek_copy(&snap.simples[i], sp, sizeof(SIMPLE))) return false;
+        if (!tt_peek_copy(&sp, guest_chains + i, sizeof sp) || !sp) return E_INVALIDARG_;
+        if (!tt_peek_copy(&snap.simples[i], sp, sizeof(SIMPLE))) return E_INVALIDARG_;
         snap.simple_ptrs[i] = &snap.simples[i];
         DWORD nel = snap.simples[i].cElement;
         if (nel == 0) {
             snap.simples[i].rgpElement = nullptr;
             continue;
         }
-        if (nel > 256u || nel > 4096u - total_elems || !snap.simples[i].rgpElement) return false;
-        total_elems += nel;
+        size_t el_bytes = 0;
+        if (!snap.simples[i].rgpElement ||
+            !tt::checked_mul((size_t)nel, sizeof(ELEMENT *), &el_bytes) ||
+            !tt_mem_readable(snap.simples[i].rgpElement, el_bytes)) return E_INVALIDARG_;
         ELEMENT **guest_els = snap.simples[i].rgpElement;
-        snap.elems[i].resize(nel);
-        snap.elem_ptrs[i].resize(nel);
+        auto &csnap = snap.chain_snaps[i];
+        csnap.elems.reset(new (std::nothrow) ELEMENT[nel]);
+        csnap.elem_ptrs.reset(new (std::nothrow) ELEMENT *[nel]);
+        csnap.certs.reset(new (std::nothrow) std::unique_ptr<GuestChainSnap::CertSnap>[nel]);
+        if (!csnap.elems || !csnap.elem_ptrs || !csnap.certs) return ERROR_NOT_ENOUGH_MEMORY;
         for (DWORD j = 0; j < nel; j++) {
             ELEMENT *ep = nullptr;
-            if (!tt_peek_copy(&ep, guest_els + j, sizeof ep) || !ep) return false;
-            if (!tt_peek_copy(&snap.elems[i][j], ep, sizeof(ELEMENT))) return false;
-            snap.elem_ptrs[i][j] = &snap.elems[i][j];
-            const CERT_CONTEXT *gcc = snap.elems[i][j].pCertContext;
+            if (!tt_peek_copy(&ep, guest_els + j, sizeof ep) || !ep) return E_INVALIDARG_;
+            if (!tt_peek_copy(&csnap.elems[j], ep, sizeof(ELEMENT))) return E_INVALIDARG_;
+            csnap.elem_ptrs[j] = &csnap.elems[j];
+            const CERT_CONTEXT *gcc = csnap.elems[j].pCertContext;
             if (!gcc) continue;
             auto cs = std::unique_ptr<GuestChainSnap::CertSnap>(new (std::nothrow) GuestChainSnap::CertSnap());
-            if (!cs || !tt_peek_copy(&cs->ctx, gcc, sizeof cs->ctx)) return false;
-            if (!snapshot_guest_blob(cs->ctx.pbCertEncoded, cs->ctx.cbCertEncoded, total_bytes, cs->encoded))
-                return false;
+            if (!cs) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!tt_peek_copy(&cs->ctx, gcc, sizeof cs->ctx)) return E_INVALIDARG_;
+            if (DWORD e = snapshot_guest_blob(cs->ctx.pbCertEncoded, cs->ctx.cbCertEncoded, cs->encoded))
+                return e;
             cs->ctx.pbCertEncoded = cs->ctx.cbCertEncoded ? (BYTE *)cs->encoded.data() : nullptr;
             cs->ctx.hCertStore = nullptr;
             if (cs->ctx.pCertInfo) {
-                if (!tt_peek_copy(&cs->info, cs->ctx.pCertInfo, sizeof cs->info)) return false;
-                if (!snapshot_guest_blob(cs->info.Subject.pbData, cs->info.Subject.cbData, total_bytes, cs->subject))
-                    return false;
+                if (!tt_peek_copy(&cs->info, cs->ctx.pCertInfo, sizeof cs->info)) return E_INVALIDARG_;
+                if (DWORD e = snapshot_guest_blob(cs->info.Subject.pbData, cs->info.Subject.cbData, cs->subject))
+                    return e;
                 cs->info.Subject.pbData = cs->info.Subject.cbData ? (BYTE *)cs->subject.data() : nullptr;
                 cs->info.Issuer = {};
                 DWORD next = cs->info.cExtension;
                 if (next) {
-                    if (next > 4096u || next > 8192u - total_exts || !cs->info.rgExtension) return false;
-                    total_exts += next;
+                    size_t ext_bytes = 0;
+                    if (!cs->info.rgExtension ||
+                        !tt::checked_mul((size_t)next, sizeof(EXT), &ext_bytes) ||
+                        !tt_mem_readable(cs->info.rgExtension, ext_bytes)) return E_INVALIDARG_;
                     EXT *guest_exts = cs->info.rgExtension;
-                    cs->exts.resize(next);
-                    cs->oids.resize(next);
-                    cs->ext_vals.resize(next);
+                    cs->exts.reset(new (std::nothrow) EXT[next]);
+                    cs->oids.reset(new (std::nothrow) tt::TryBuf[next]);
+                    cs->ext_vals.reset(new (std::nothrow) tt::TryBuf[next]);
+                    if (!cs->exts || !cs->oids || !cs->ext_vals) return ERROR_NOT_ENOUGH_MEMORY;
                     for (DWORD k = 0; k < next; k++) {
-                        if (!tt_peek_copy(&cs->exts[k], guest_exts + k, sizeof(EXT))) return false;
+                        if (!tt_peek_copy(&cs->exts[k], guest_exts + k, sizeof(EXT))) return E_INVALIDARG_;
                         if (cs->exts[k].pszObjId) {
                             size_t ol = 0;
-                            if (!tt_safe_cstrnlen(cs->exts[k].pszObjId, 256, &ol) || ol >= 256) return false;
-                            char obuf[256];
-                            if (ol && !tt_peek_copy(obuf, cs->exts[k].pszObjId, ol)) return false;
-                            cs->oids[k].assign(obuf, ol);
-                            cs->exts[k].pszObjId = (char *)cs->oids[k].c_str();
+                            if (!tt_peek_len(cs->exts[k].pszObjId, &ol)) return E_INVALIDARG_;
+                            char obuf[4096];
+                            for (size_t off = 0; off < ol;) {
+                                size_t take = std::min<size_t>(ol - off, sizeof obuf);
+                                if (!tt_peek_copy(obuf, cs->exts[k].pszObjId + off, take)) return E_INVALIDARG_;
+                                if (!cs->oids[k].append(obuf, take)) return ERROR_NOT_ENOUGH_MEMORY;
+                                off += take;
+                            }
+                            char z = 0;
+                            if (!cs->oids[k].append(&z, 1)) return ERROR_NOT_ENOUGH_MEMORY;
+                            cs->exts[k].pszObjId = (char *)cs->oids[k].data();
                         }
-                        if (!snapshot_guest_blob(cs->exts[k].Value.pbData, cs->exts[k].Value.cbData, total_bytes, cs->ext_vals[k]))
-                            return false;
+                        if (DWORD e = snapshot_guest_blob(cs->exts[k].Value.pbData, cs->exts[k].Value.cbData, cs->ext_vals[k]))
+                            return e;
                         cs->exts[k].Value.pbData = cs->exts[k].Value.cbData ? (BYTE *)cs->ext_vals[k].data() : nullptr;
                     }
-                    cs->info.rgExtension = cs->exts.data();
+                    cs->info.rgExtension = cs->exts.get();
                 } else {
                     cs->info.rgExtension = nullptr;
                 }
                 cs->ctx.pCertInfo = &cs->info;
             }
-            snap.elems[i][j].pCertContext = &cs->ctx;
-            snap.certs.push_back(std::move(cs));
+            csnap.elems[j].pCertContext = &cs->ctx;
+            csnap.certs[j] = std::move(cs);
         }
-        snap.simples[i].rgpElement = snap.elem_ptrs[i].data();
+        snap.simples[i].rgpElement = csnap.elem_ptrs.get();
     }
-    snap.ctx.rgpChain = snap.simple_ptrs.data();
-    return true;
+    snap.ctx.rgpChain = snap.simple_ptrs.get();
+    return 0;
 }
 void base_policy(const CHAIN *c, DWORD flags, POLICY_STATUS *st)
 {
@@ -1755,7 +1803,9 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
     chain_holder *holder = holder_of_safe(c);
     struct ChainPin { const CHAIN *p; ~ChainPin() { if (p) tt_CertFreeCertificateChain(p); } } chain_pin{ holder ? c : nullptr };
     GuestChainSnap gsnap;
-    if (!holder && !snapshot_chain_context(c, gsnap)) return fail(E_INVALIDARG_);
+    if (!holder) {
+        if (DWORD serr = snapshot_chain_context(c, gsnap)) return fail(serr);
+    }
     const CHAIN *use_c = holder ? c : &gsnap.ctx;
     POLICY_PARA para_snap{};
     const POLICY_PARA *para_use = nullptr;
@@ -1931,9 +1981,9 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     FIND_BY_ISSUER fbi = {};
     memcpy(&fbi, para, copy_n);
     struct FindIssuerSnap {
-        std::string usage_s;
-        std::vector<std::vector<BYTE>> issuer_bufs;
-        std::vector<BLOB> issuer_blobs;
+        tt::TryBuf usage_s;
+        std::unique_ptr<tt::TryBuf[]> issuer_bufs;
+        std::unique_ptr<BLOB[]> issuer_blobs;
     };
     auto *snap = new (std::nothrow) FindIssuerSnap();
     if (!snap) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY); }
@@ -1941,47 +1991,58 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     auto free_snap = [&]() { snap_undo.end(); delete snap; };
     if (fbi.pszUsageIdentifier) {
         size_t ulen = 0;
-        if (!tt_safe_cstrnlen(fbi.pszUsageIdentifier, 256, &ulen) || ulen >= 256) {
+        if (!tt_peek_len(fbi.pszUsageIdentifier, &ulen)) {
             free_snap(); if (start) cert_free(start);
             return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
         }
-        char ubuf[256];
-        if (ulen && !tt_peek_copy(ubuf, fbi.pszUsageIdentifier, ulen)) {
-            free_snap(); if (start) cert_free(start);
-            return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+        char ubuf[4096];
+        for (size_t off = 0; off < ulen;) {
+            size_t take = std::min<size_t>(ulen - off, sizeof ubuf);
+            if (!tt_peek_copy(ubuf, fbi.pszUsageIdentifier + off, take)) {
+                free_snap(); if (start) cert_free(start);
+                return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+            }
+            if (!snap->usage_s.append(ubuf, take)) {
+                free_snap(); if (start) cert_free(start);
+                return (const CHAIN *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
+            off += take;
         }
-        snap->usage_s.assign(ubuf, ulen);
+        char z = 0;
+        if (!snap->usage_s.append(&z, 1)) {
+            free_snap(); if (start) cert_free(start);
+            return (const CHAIN *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
     }
     if (fbi.cIssuer) {
-        constexpr DWORD MAX_ISSUERS = 4096u;
-        constexpr size_t MAX_TOTAL_ISSUER_BYTES = 4u << 20;
-        size_t ib = 0, tot_bytes = 0;
-        if (fbi.cIssuer > MAX_ISSUERS || !fbi.rgIssuer ||
+        size_t ib = 0;
+        if (!fbi.rgIssuer ||
             !tt::checked_mul((size_t)fbi.cIssuer, sizeof(BLOB), &ib) ||
             !tt_mem_readable(fbi.rgIssuer, ib)) {
             free_snap(); if (start) cert_free(start);
             return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
         }
-        snap->issuer_bufs.resize(fbi.cIssuer);
-        snap->issuer_blobs.resize(fbi.cIssuer);
+        snap->issuer_bufs.reset(new (std::nothrow) tt::TryBuf[fbi.cIssuer]);
+        snap->issuer_blobs.reset(new (std::nothrow) BLOB[fbi.cIssuer]);
+        if (!snap->issuer_bufs || !snap->issuer_blobs) {
+            free_snap(); if (start) cert_free(start);
+            return (const CHAIN *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
         for (DWORD k = 0; k < fbi.cIssuer; k++) {
             BLOB b{};
             if (!tt_peek_copy(&b, fbi.rgIssuer + k, sizeof b) ||
-                (b.cbData && (b.cbData > MAX_TOTAL_ISSUER_BYTES - tot_bytes ||
-                              !b.pbData || !tt_mem_readable(b.pbData, b.cbData)))) {
+                (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData)))) {
                 free_snap(); if (start) cert_free(start);
                 return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
             }
             if (b.cbData) {
-                snap->issuer_bufs[k].resize(b.cbData);
-                if (!tt_peek_copy(snap->issuer_bufs[k].data(), b.pbData, b.cbData)) {
+                if (DWORD e = snapshot_guest_blob(b.pbData, b.cbData, snap->issuer_bufs[k])) {
                     free_snap(); if (start) cert_free(start);
-                    return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
+                    return (const CHAIN *)(intptr_t)fail(e);
                 }
-                tot_bytes += b.cbData;
             }
             snap->issuer_blobs[k] = { (DWORD)snap->issuer_bufs[k].size(),
-                                      snap->issuer_bufs[k].empty() ? nullptr : snap->issuer_bufs[k].data() };
+                                      snap->issuer_bufs[k].size() ? (BYTE *)snap->issuer_bufs[k].data() : nullptr };
         }
     }
     if (!store_is(s)) { free_snap(); if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
@@ -2007,7 +2068,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
             }
         }
         CHAIN_PARA cp; memset(&cp, 0, sizeof cp); cp.cbSize = offsetof(CHAIN_PARA, RequestedIssuancePolicy);
-        char *usage = fbi.pszUsageIdentifier ? (char *)snap->usage_s.c_str() : nullptr;
+        char *usage = fbi.pszUsageIdentifier ? (char *)snap->usage_s.data() : nullptr;
         if (usage) { cp.RequestedUsage.Usage.cUsageIdentifier = 1; cp.RequestedUsage.Usage.rgpszUsageIdentifier = &usage; }
         const CHAIN *ch = nullptr;
         DWORD cflags = flags & 0x8 ? 8 : 0;

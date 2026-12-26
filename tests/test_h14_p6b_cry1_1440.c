@@ -668,7 +668,7 @@ static void test_h14p6b_22_probes(PCCERT_CONTEXT cert, PCCERT_CONTEXT cdp_cert)
                       ro_unwound, (unsigned long)ro_ctx.code);
             }
 
-            /* Oversized total issuer bytes (> 4 MiB cap) rejected cleanly without OOM abort */
+            /* 5 MiB issuer list accepted cleanly without artificial 4 MiB cap or OOM abort */
             BYTE *big_iss = (BYTE *)VirtualAlloc(NULL, 1u << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (big_iss) {
                 CERT_NAME_BLOB big_blobs[5];
@@ -679,8 +679,8 @@ static void test_h14p6b_22_probes(PCCERT_CONTEXT cert, PCCERT_CONTEXT cdp_cert)
                 fp.rgIssuer = big_blobs;
                 CHECK(CertFindChainInStore(ms, X509_ASN_ENCODING, CERT_CHAIN_FIND_BY_ISSUER_NO_KEY_FLAG,
                                            CERT_CHAIN_FIND_BY_ISSUER, &fp, NULL) == NULL &&
-                      GetLastError() == (DWORD)E_INVALIDARG,
-                      "CertFindChainInStore oversized total issuer bytes gle=0x%lx", (unsigned long)GetLastError());
+                      GetLastError() == (DWORD)CRYPT_E_NOT_FOUND,
+                      "CertFindChainInStore 5 MiB non-matching issuer list gle=0x%lx", (unsigned long)GetLastError());
                 VirtualFree(big_iss, 0, MEM_RELEASE);
             }
 

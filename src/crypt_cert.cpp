@@ -8,6 +8,9 @@
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
+#include <limits.h>
 #include <openssl/rsa.h>
 #include <openssl/ec.h>
 #include <openssl/core_names.h>
@@ -41,6 +44,165 @@ bool blob_eq(const BLOB &a, const BLOB &b)
 /* Canonical X.509 Name comparison (RFC 5280 via OpenSSL X509_NAME_cmp), with byte-exact fast path.
  * Ensures CertCompareCertificateName / CertGetSubjectCertificateFromStore match OpenSSL's PKCS#7
  * signer resolution even across PrintableString/UTF8String, case, or whitespace differences. */
+static bool canon_append_utf8(tt::TryBuf &out, uint32_t cp)
+{
+    BYTE b[4];
+    size_t n = 0;
+    if (cp < 0x80) { b[0] = (BYTE)cp; n = 1; }
+    else if (cp < 0x800) { b[0] = (BYTE)(0xC0 | (cp >> 6)); b[1] = (BYTE)(0x80 | (cp & 0x3F)); n = 2; }
+    else if (cp < 0x10000) { b[0] = (BYTE)(0xE0 | (cp >> 12)); b[1] = (BYTE)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (BYTE)(0x80 | (cp & 0x3F)); n = 3; }
+    else if (cp <= 0x10FFFF) { b[0] = (BYTE)(0xF0 | (cp >> 18)); b[1] = (BYTE)(0x80 | ((cp >> 12) & 0x3F)); b[2] = (BYTE)(0x80 | ((cp >> 6) & 0x3F)); b[3] = (BYTE)(0x80 | (cp & 0x3F)); n = 4; }
+    else return false;
+    return out.append(b, n);
+}
+
+static bool canon_dir_string(const tlv &val, tt::TryBuf &out, size_t *off_out, size_t *len_out)
+{
+    /* Convert DirectoryString (UTF8/Printable/T61/BMP/Universal) to UTF-8 with RFC 5280 / OpenSSL canonicalization:
+     * trim leading/trailing ASCII spaces, collapse internal ASCII whitespace to single ' ', ASCII lowercase. */
+    tt::TryBuf utf8;
+    if (val.tag == 0x1E /* BMPString */) {
+        if (val.len & 1u) return false;
+        for (size_t i = 0; i < val.len; i += 2) {
+            uint32_t cp = ((uint32_t)val.v[i] << 8) | val.v[i + 1];
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 3 < val.len) {
+                uint32_t lo = ((uint32_t)val.v[i + 2] << 8) | val.v[i + 3];
+                if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); i += 2; }
+            }
+            if (!canon_append_utf8(utf8, cp)) return false;
+        }
+    } else if (val.tag == 0x1C /* UniversalString */) {
+        if (val.len & 3u) return false;
+        for (size_t i = 0; i < val.len; i += 4) {
+            uint32_t cp = ((uint32_t)val.v[i] << 24) | ((uint32_t)val.v[i + 1] << 16) |
+                          ((uint32_t)val.v[i + 2] << 8) | val.v[i + 3];
+            if (!canon_append_utf8(utf8, cp)) return false;
+        }
+    } else if (val.tag == 0x14 /* T61String: Latin-1 as OpenSSL ASN1_STRING_to_UTF8 */) {
+        for (size_t i = 0; i < val.len; i++) {
+            if (!canon_append_utf8(utf8, val.v[i])) return false;
+        }
+    } else {
+        if (!utf8.append(val.v, val.len)) return false;
+    }
+    const BYTE *p = (const BYTE *)utf8.data();
+    size_t n = utf8.size();
+    auto is_sp = [](BYTE c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
+    size_t i = 0;
+    while (i < n && is_sp(p[i])) i++;
+    while (n > i && is_sp(p[n - 1])) n--;
+    *off_out = out.size();
+    BYTE chunk[4096];
+    size_t cn = 0;
+    bool prev_sp = false;
+    for (; i < n; i++) {
+        BYTE c = p[i];
+        if (is_sp(c)) {
+            if (prev_sp) continue;
+            prev_sp = true;
+            c = ' ';
+        } else {
+            prev_sp = false;
+            c = (BYTE)tt_ascii_tolower(c);
+        }
+        chunk[cn++] = c;
+        if (cn == sizeof chunk) {
+            if (!out.append(chunk, cn)) return false;
+            cn = 0;
+        }
+    }
+    if (cn && !out.append(chunk, cn)) return false;
+    *len_out = out.size() - *off_out;
+    return true;
+}
+
+static bool is_dir_str_tag(BYTE tag)
+{
+    return tag == 0x0C || tag == 0x13 || tag == 0x14 || tag == 0x1C || tag == 0x1E;
+}
+
+static bool name_eq_canon_der(const BLOB &a, const BLOB &b)
+{
+    tlv sa, sb;
+    DWORD err = 0;
+    if (!der_read(a.pbData, a.cbData, sa, &err) || sa.tag != 0x30 || sa.total != a.cbData) return false;
+    if (!der_read(b.pbData, b.cbData, sb, &err) || sb.tag != 0x30 || sb.total != b.cbData) return false;
+    der_reader ra(sa.v, sa.len), rb(sb.v, sb.len);
+    struct Atv {
+        const BYTE *oid;
+        size_t oid_len;
+        bool dir_str;
+        BYTE tag;
+        const BYTE *raw;
+        size_t val_off;
+        size_t val_len;
+    };
+    auto parse_rdn = [](const tlv &rdn, tt::TryBuf &atvs, tt::TryBuf &pool) -> bool {
+        atvs = {};
+        pool = {};
+        der_reader rr(rdn.v, rdn.len);
+        tlv seq, oid, val;
+        while (rr.more()) {
+            if (!rr.expect(0x30, seq)) return false;
+            der_reader rs(seq.v, seq.len);
+            if (!rs.expect(0x06, oid) || !rs.next(val) || rs.more()) return false;
+            Atv at{};
+            at.oid = oid.v;
+            at.oid_len = oid.len;
+            at.dir_str = is_dir_str_tag(val.tag);
+            at.tag = val.tag;
+            if (at.dir_str) {
+                if (!canon_dir_string(val, pool, &at.val_off, &at.val_len)) return false;
+            } else {
+                at.raw = val.v;
+                at.val_len = val.len;
+            }
+            if (!atvs.append(&at, sizeof at)) return false;
+        }
+        return true;
+    };
+    auto val_ptr = [](const Atv &x, const tt::TryBuf &pool) -> const BYTE * {
+        return x.dir_str ? ((const BYTE *)pool.data() + x.val_off) : x.raw;
+    };
+    auto sort_rdn = [&](Atv *arr, size_t cnt, const tt::TryBuf &pool) {
+        std::sort(arr, arr + cnt, [&](const Atv &x, const Atv &y) {
+            size_t mo = std::min(x.oid_len, y.oid_len);
+            int c = mo ? memcmp(x.oid, y.oid, mo) : 0;
+            if (c != 0) return c < 0;
+            if (x.oid_len != y.oid_len) return x.oid_len < y.oid_len;
+            if (x.dir_str != y.dir_str) return x.dir_str < y.dir_str;
+            if (!x.dir_str && x.tag != y.tag) return x.tag < y.tag;
+            size_t mv = std::min(x.val_len, y.val_len);
+            c = mv ? memcmp(val_ptr(x, pool), val_ptr(y, pool), mv) : 0;
+            if (c != 0) return c < 0;
+            return x.val_len < y.val_len;
+        });
+    };
+    while (ra.more() && rb.more()) {
+        tlv rdna, rdnb;
+        if (!ra.expect(0x31, rdna) || !rb.expect(0x31, rdnb)) return false;
+        tt::TryBuf atva, atvb, poola, poolb;
+        if (!parse_rdn(rdna, atva, poola) || !parse_rdn(rdnb, atvb, poolb)) return false;
+        size_t cnt = atva.size() / sizeof(Atv);
+        if (cnt != atvb.size() / sizeof(Atv)) return false;
+        Atv *va = (Atv *)atva.data();
+        Atv *vb = (Atv *)atvb.data();
+        if (cnt > 1) {
+            sort_rdn(va, cnt, poola);
+            sort_rdn(vb, cnt, poolb);
+        }
+        for (size_t i = 0; i < cnt; i++) {
+            if (va[i].oid_len != vb[i].oid_len || (va[i].oid_len && memcmp(va[i].oid, vb[i].oid, va[i].oid_len)))
+                return false;
+            if (va[i].dir_str != vb[i].dir_str) return false;
+            if (!va[i].dir_str && va[i].tag != vb[i].tag) return false;
+            if (va[i].val_len != vb[i].val_len ||
+                (va[i].val_len && memcmp(val_ptr(va[i], poola), val_ptr(vb[i], poolb), va[i].val_len)))
+                return false;
+        }
+    }
+    return !ra.more() && !rb.more();
+}
 } // namespace
 namespace cr {
 bool name_eq_canon(const BLOB &a, const BLOB &b)
@@ -48,17 +210,21 @@ bool name_eq_canon(const BLOB &a, const BLOB &b)
     if (a.cbData && (!a.pbData || !tt_mem_readable(a.pbData, a.cbData))) return false;
     if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return false;
     if (a.cbData == b.cbData && (!a.cbData || !memcmp(a.pbData, b.pbData, a.cbData))) return true;
-    if (!a.cbData || !b.cbData || a.cbData > 0x100000 || b.cbData > 0x100000) return false;
-    const unsigned char *pa = a.pbData, *pb = b.pbData;
-    X509_NAME *na = d2i_X509_NAME(nullptr, &pa, (long)a.cbData);
-    if (!na) return false;
-    if ((size_t)(pa - a.pbData) != a.cbData) { X509_NAME_free(na); return false; }
-    X509_NAME *nb = d2i_X509_NAME(nullptr, &pb, (long)b.cbData);
-    if (!nb) { X509_NAME_free(na); return false; }
-    bool eq = (size_t)(pb - b.pbData) == b.cbData && X509_NAME_cmp(na, nb) == 0;
-    X509_NAME_free(na);
-    X509_NAME_free(nb);
-    return eq;
+    if (!a.cbData || !b.cbData) return false;
+    if (a.cbData <= 0x100000 && b.cbData <= 0x100000) {
+        const unsigned char *pa = a.pbData, *pb = b.pbData;
+        X509_NAME *na = d2i_X509_NAME(nullptr, &pa, (long)a.cbData);
+        if (!na) return false;
+        if ((size_t)(pa - a.pbData) != a.cbData) { X509_NAME_free(na); return false; }
+        X509_NAME *nb = d2i_X509_NAME(nullptr, &pb, (long)b.cbData);
+        if (!nb) { X509_NAME_free(na); return false; }
+        bool eq = (size_t)(pb - b.pbData) == b.cbData && X509_NAME_cmp(na, nb) == 0;
+        X509_NAME_free(na);
+        X509_NAME_free(nb);
+        return eq;
+    }
+    /* OpenSSL enforces internal X509_NAME_MAX (1 MiB) inside d2i_X509_NAME; handle larger names directly */
+    return name_eq_canon_der(a, b);
 }
 } // namespace cr
 namespace {
@@ -263,8 +429,7 @@ static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, co
         size_t wn = want.Value.cbData;
         if (unicode && !wn && want.Value.pbData) {
             size_t wl = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)want.Value.pbData, 32768, &wl)) { all = false; break; }
-            wn = wl * 2;
+            if (!tt_peek_len((const WCHAR *)want.Value.pbData, &wl) || !tt::checked_mul(wl, sizeof(WCHAR), &wn)) { all = false; break; }
         }
         if (wn && (!want.Value.pbData || !tt_mem_readable(want.Value.pbData, wn))) { all = false; break; }
         bool found = false;
@@ -978,17 +1143,37 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
         if (cmp == 7) {
             if (para) {
                 size_t nl = 0;
-                if (!tt_safe_cstrnlen((const char *)para, 32768, &nl)) return false;
-                std::string sa((const char *)para, nl);
-                tt::A16 na(sa.c_str());
+                if (!tt_peek_len((const char *)para, &nl)) return false;
+                tt::TryBuf sb;
+                char chunk[65536];
+                size_t off = 0;
+                while (off < nl) {
+                    size_t take = std::min<size_t>(nl - off, sizeof chunk);
+                    if (!tt_peek_copy(chunk, (const char *)para + off, take) || !sb.append(chunk, take)) return false;
+                    off += take;
+                }
+                char z = 0;
+                if (!sb.append(&z, 1)) return false;
+                tt::A16 na(sb.data());
                 const WCHAR *w = na.c_str();
                 while (w && *w) needle.push_back(*w++);
             }
         } else if (para) {
-            size_t wl = 0;
-            if (!tt_safe_cwcsnlen((const WCHAR *)para, 32768, &wl)) return false;
-            needle.resize(wl);
-            if (wl && !tt_peek_copy(needle.data(), para, wl * sizeof(WCHAR))) return false;
+            size_t wl = 0, wb = 0;
+            if (!tt_peek_len((const WCHAR *)para, &wl) || !tt::checked_mul(wl, sizeof(WCHAR), &wb)) return false;
+            tt::TryBuf nb;
+            WCHAR chunk[32768];
+            size_t off = 0;
+            while (off < wl) {
+                size_t take = std::min<size_t>(wl - off, sizeof(chunk) / sizeof(WCHAR));
+                if (!tt_peek_copy(chunk, (const WCHAR *)para + off, take * sizeof(WCHAR)) ||
+                    !nb.append(chunk, take * sizeof(WCHAR))) return false;
+                off += take;
+            }
+            if (wl) {
+                const WCHAR *wp = (const WCHAR *)nb.data();
+                needle.assign(wp, wp + wl);
+            }
         }
         std::vector<WCHAR> hay = name_to_str(name, 1 /* CERT_SIMPLE_NAME_STR */);
         if (wcontains(lower(hay), lower(needle))) return true;

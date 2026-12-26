@@ -13,6 +13,7 @@
 #include "util/endian.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/reg_list.h"
 #include "util/reg_set.h"
 #include "util/try_alloc.h"
@@ -31,7 +32,6 @@ using namespace cr;
 namespace {
 
 constexpr DWORD MAX_PATH_ = 260;
-constexpr DWORD MAX_SIP_BLOB_BYTES = 256u * 1024u * 1024u;
 constexpr DWORD ERROR_INSUFFICIENT_BUFFER_ = 122;
 constexpr DWORD ERROR_FILE_NOT_FOUND_ = 2;
 constexpr DWORD TRUST_E_SUBJECT_FORM_UNKNOWN_ = 0x800B0003;
@@ -226,7 +226,6 @@ bool open_subject_source(const SIP_SUBJECTINFO_ *sis, SubjectFd &sf, FileView &o
         if (!tt_peek_copy(&blob, sis->psBlob, sizeof blob) ||
             blob.cbStruct < sizeof blob ||
             !blob.pbMemObject || !blob.cbMemObject ||
-            blob.cbMemObject > MAX_SIP_BLOB_BYTES ||
             !tt_mem_readable(blob.pbMemObject, blob.cbMemObject)) return false;
         out.borrow(Bytes(blob.pbMemObject, blob.cbMemObject));
         return true;
@@ -236,7 +235,7 @@ bool open_subject_source(const SIP_SUBJECTINFO_ *sis, SubjectFd &sf, FileView &o
         return sf.open_handle(sis->hFile);
     }
     size_t fn_len = 0;
-    if (sis->pwsFileName && tt_safe_cwcsnlen(sis->pwsFileName, 32768, &fn_len) && fn_len > 0) {
+    if (sis->pwsFileName && tt_peek_len(sis->pwsFileName, &fn_len) && fn_len > 0) {
         *is_fd = true;
         return sf.open_w(sis->pwsFileName);
     }
@@ -269,17 +268,31 @@ HANDLE open_subject_rw(const SIP_SUBJECTINFO_ *si, bool *opened)
     *opened = false;
     if (si->hFile && si->hFile != (HANDLE)(intptr_t)-1) return si->hFile;
     size_t fn_len = 0;
-    if (!si->pwsFileName || !tt_safe_cwcsnlen(si->pwsFileName, 32768, &fn_len) || fn_len == 0) {
+    if (!si->pwsFileName || !tt_peek_len(si->pwsFileName, &fn_len) || fn_len == 0) {
         tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
         return nullptr;
     }
-    std::vector<WCHAR> path_snap(fn_len + 1, 0);
-    if (!tt_peek_copy(path_snap.data(), si->pwsFileName, fn_len * sizeof(WCHAR))) {
-        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+    tt::TryBuf path_snap;
+    WCHAR chunk[32768];
+    for (size_t off = 0; off < fn_len;) {
+        size_t take = std::min<size_t>(fn_len - off, sizeof(chunk) / sizeof(WCHAR));
+        if (!tt_peek_copy(chunk, si->pwsFileName + off, take * sizeof(WCHAR))) {
+            tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+            return nullptr;
+        }
+        if (!path_snap.append(chunk, take * sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        off += take;
+    }
+    WCHAR z = 0;
+    if (!path_snap.append(&z, sizeof z)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    HANDLE h = ((cf_t)tt_builtin_lookup("kernel32", "CreateFileW"))(path_snap.data(), 0xC0000000 /* GENERIC_READ|GENERIC_WRITE */,
+    HANDLE h = ((cf_t)tt_builtin_lookup("kernel32", "CreateFileW"))((const WCHAR *)path_snap.data(), 0xC0000000 /* GENERIC_READ|GENERIC_WRITE */,
                                                                     3 /* FILE_SHARE_READ|FILE_SHARE_WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (!h || h == (HANDLE)(intptr_t)-1) return nullptr;
     *opened = true;
@@ -521,7 +534,7 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
     memset(pgSubject, 0, sizeof *pgSubject);
     bool have_handle = hFileIn && hFileIn != (HANDLE)(intptr_t)-1;
     size_t fn_len = 0;
-    bool have_name = fileName && tt_safe_cwcsnlen(fileName, 32768, &fn_len) && fn_len > 0;
+    bool have_name = fileName && tt_peek_len(fileName, &fn_len) && fn_len > 0;
     if (!have_handle && !have_name) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return false;
@@ -540,13 +553,20 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
     }
     if (is_pe_fd(sf.fd, sf.size)) { *pgSubject = GUID_SIP_PE; return true; }
 
-    FileView data;   /* the type is in the head; only a catalog is read whole, and it is at most MAX_CAT_FILE_BYTES */
+    FileView data;   /* sniff head without mapping multi-GB non-catalogs on i386 */
     if (!data.map_fd(sf.fd, MAX_CAT_FILE_BYTES)) {
         tt_set_last_error(have_handle ? ERROR_INVALID_PARAMETER : ERROR_FILE_NOT_FOUND_);
         return false;
     }
     if (is_cab_file(data) || (data.size() >= 4 && !memcmp(data.data(), "MSCF", 4))) { *pgSubject = GUID_SIP_CAB; return true; }
-    if (!for_catalog && data.file_size <= MAX_CAT_FILE_BYTES && is_catalog_bytes(data)) { *pgSubject = GUID_SIP_CAT; return true; }
+    if (!for_catalog) {
+        if (data.file_size <= data.size()) {
+            if (is_catalog_bytes(data)) { *pgSubject = GUID_SIP_CAT; return true; }
+        } else if (data.size() >= 2 && data[0] == 0x30) {
+            FileView full;
+            if (full.map_fd(sf.fd) && is_catalog_bytes(full)) { *pgSubject = GUID_SIP_CAT; return true; }
+        }
+    }
     if (is_cfb_file(data)) { *pgSubject = GUID_SIP_MSI; return true; }
 
     /* Custom SIP providers */
@@ -794,7 +814,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
                 return fail(E_NO_MATCH);
             } else if (!f.map_fd(sf.fd)) {
                 has_file = false;
-            } else if (f.size() <= MAX_CAT_FILE_BYTES && is_catalog_bytes(f)) {
+            } else if (is_catalog_bytes(f)) {
                 if (!blob_sig.append(f.data(), f.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
                 has_sig = true;
             } else {
@@ -808,7 +828,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
             if (!has_sig) return fail(has_table && dwIndex > 0 ? E_NO_MATCH : TRUST_E_NOSIGNATURE_);
         } else if (dwIndex != 0) {
             return fail(E_NO_MATCH);
-        } else if (f.size() <= MAX_CAT_FILE_BYTES && is_catalog_bytes(f)) {
+        } else if (is_catalog_bytes(f)) {
             if (!blob_sig.append(f.data(), f.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
             has_sig = true;
         } else {
@@ -817,20 +837,21 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     } else if (dwIndex != 0) {
         return fail(E_NO_MATCH);
     }
+    const BYTE *borrowed_sig = nullptr;
+    size_t borrowed_sz = 0;
     if (!has_sig && sis.dwUnionChoice == 3 /* MSSIP_ADDINFO_BLOB */ && sis.psBlob) {
         MS_ADDINFO_BLOB_ blob{};
         if (tt_peek_copy(&blob, sis.psBlob, sizeof blob) &&
             blob.cbStruct >= sizeof blob &&
             blob.pbMemSignedMsg && blob.cbMemSignedMsg &&
-            blob.cbMemSignedMsg <= MAX_SIP_BLOB_BYTES &&
             tt_mem_readable(blob.pbMemSignedMsg, blob.cbMemSignedMsg)) {
-            if (!blob_sig.append(blob.pbMemSignedMsg, blob.cbMemSignedMsg))
-                return fail(ERROR_NOT_ENOUGH_MEMORY);
+            borrowed_sig = blob.pbMemSignedMsg;
+            borrowed_sz = blob.cbMemSignedMsg;
             has_sig = true;
         }
     }
-    const BYTE *sig_ptr = blob_sig.size() ? (const BYTE *)blob_sig.data() : sig.data();
-    size_t sig_sz = blob_sig.size() ? blob_sig.size() : sig.size();
+    const BYTE *sig_ptr = borrowed_sig ? borrowed_sig : (blob_sig.size() ? (const BYTE *)blob_sig.data() : sig.data());
+    size_t sig_sz = borrowed_sig ? borrowed_sz : (blob_sig.size() ? blob_sig.size() : sig.size());
     if (!has_file && !has_sig) return fail(ERROR_FILE_NOT_FOUND_);
     if (!has_sig || !sig_sz) return fail(TRUST_E_NOSIGNATURE_);
 
@@ -847,7 +868,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     }
     if (!tt_mem_writable(pbSignedDataMsg, need)) return fail(ERROR_INVALID_PARAMETER);
     *pdwEncodingType = 0x10001; /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
-    memcpy(pbSignedDataMsg, sig_ptr, need);
+    memmove(pbSignedDataMsg, sig_ptr, need);
     *pcbSignedDataMsg = need;
     return TRUE;
 }
@@ -859,7 +880,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     if (!pSubjectInfo || !tt_peek_copy(&sis, pSubjectInfo, sizeof sis) ||
         sis.cbSize < sizeof sis || sis.cbSize > 4096 ||
         !pdwIndex || !tt_mem_writable(pdwIndex, sizeof *pdwIndex) ||
-        !cbSignedDataMsg || cbSignedDataMsg > MAX_SIP_BLOB_BYTES ||
+        !cbSignedDataMsg ||
         !pbSignedDataMsg || !tt_mem_readable(pbSignedDataMsg, cbSignedDataMsg))
         return fail(ERROR_INVALID_PARAMETER);
 
@@ -958,7 +979,7 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 
     FileView f;
     bool is_cat = (has_subj && guid_eq(subj, GUID_SIP_CAT)) ||
-                  (sf.size <= MAX_CAT_FILE_BYTES && f.map_fd(sf.fd) && is_catalog_bytes(f));
+                  (f.map_fd(sf.fd) && is_catalog_bytes(f));
     sf.reset();
     if (is_cat) {
         /* a catalog is the signed message itself */

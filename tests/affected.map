@@ -16460,3 +16460,12 @@ src/audio.cpp                        ^test_h18_mfaud_1440\b
 src/dshow_render.cpp                 ^test_h18_mfaud_1440\b
 src/dsound.cpp                       ^test_h18_mfaud_1440\b
 tests/test_h18_mfaud_1440.c          ^test_h18_mfaud_1440\b
+# test_h18_crycap_1440: Hunt-18 Slice 5 H18E-12 remaining Crypto artificial cap removals
+src/crypt_cert.cpp                   ^test_h18_crycap_1440\b
+src/crypt_asn1.cpp                   ^test_h18_crycap_1440\b
+src/crypt_chain.cpp                  ^test_h18_crycap_1440\b
+src/crypt_sip.cpp                    ^test_h18_crycap_1440\b
+src/cryptnet.cpp                     ^test_h18_crycap_1440\b
+src/cryptui.cpp                      ^test_h18_crycap_1440\b
+src/crypto_ssl.inc                   ^test_h18_crycap_1440\b
+tests/test_h18_crycap_1440.c         ^test_h18_crycap_1440\b

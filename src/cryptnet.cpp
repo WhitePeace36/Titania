@@ -13,9 +13,12 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/url_pct.h"
 #include "util/k32_alloc.h"
+#include <limits.h>
 #include <cstring>
 #include <new>
 #include <dirent.h>
@@ -39,8 +42,6 @@ constexpr DWORD ERROR_CANCELLED_ = 1223;
 constexpr DWORD ERROR_INTERNET_TIMEOUT_ = 12002;
 constexpr DWORD ERROR_INTERNET_CANNOT_CONNECT_ = 12029;
 constexpr DWORD DEFAULT_TIMEOUT_MS = 15000;
-constexpr size_t DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
-constexpr size_t MAX_RETRIEVAL_BYTES = 64 * 1024 * 1024;
 
 /* CryptGetObjectUrl flags */
 constexpr DWORD CRYPT_GET_URL_FROM_PROPERTY_        = 0x1;
@@ -190,9 +191,16 @@ bool ext_oid_eq(const EXT &ex, const char *want_oid)
     return ex.pszObjId && tt_safe_cstrnlen(ex.pszObjId, 128, &olen) && strcmp(ex.pszObjId, want_oid) == 0;
 }
 
+bool fits_long_len(size_t n)
+{
+    if constexpr (sizeof(long) >= 8) return true;
+    else return n <= (size_t)LONG_MAX;
+}
+
 bool ext_value_readable(const EXT &ex)
 {
-    return ex.Value.pbData && ex.Value.cbData && ex.Value.cbData <= MAX_RETRIEVAL_BYTES &&
+    return ex.Value.pbData && ex.Value.cbData &&
+           fits_long_len(ex.Value.cbData) &&
            tt_mem_readable(ex.Value.pbData, ex.Value.cbData);
 }
 
@@ -341,14 +349,42 @@ std::string cache_path_for_url(const std::string &url)
     return dir + "/" + hex;
 }
 
-bool cache_read(const std::string &url, const FT *resync, size_t max_bytes, std::vector<BYTE> &out)
+bool read_fd_try(int fd, tt::TryBuf &out, size_t max_bytes, DWORD *err_out = nullptr)
+{
+    out = {};
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
+        if (err_out) *err_out = ERROR_INVALID_DATA;
+        return false;
+    }
+    BYTE buf[65536];
+    for (;;) {
+        ssize_t r = tt_read_some_fd(fd, buf, sizeof buf);
+        if (r < 0) { if (err_out) *err_out = ERROR_INVALID_DATA; out = {}; return false; }
+        if (r == 0) break;
+        size_t next = 0;
+        if (!tt::checked_add(out.size(), (size_t)r, &next) || next > max_bytes) {
+            if (err_out) *err_out = ERROR_INVALID_DATA;
+            out = {};
+            return false;
+        }
+        if (!out.append(buf, (size_t)r)) {
+            if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+            out = {};
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cache_read(const std::string &url, const FT *resync, size_t max_bytes, tt::TryBuf &out)
 {
     std::string p = cache_path_for_url(url);
     if (p.empty()) return false;
     struct stat st;
     int fd = tt_open_regular_ro(p.c_str(), &st, true);
     if (fd < 0) return false;
-    if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_bytes) {
         close(fd);
         return false;
     }
@@ -360,12 +396,12 @@ bool cache_read(const std::string &url, const FT *resync, size_t max_bytes, std:
             return false;
         }
     }
-    bool ok = read_all_fd(fd, out, max_bytes);
+    bool ok = read_fd_try(fd, out, max_bytes);
     close(fd);
     return ok;
 }
 
-void cache_write(const std::string &url, const std::vector<BYTE> &data)
+void cache_write(const std::string &url, const tt::TryBuf &data)
 {
     std::string p = cache_path_for_url(url);
     if (p.empty()) return;
@@ -438,7 +474,7 @@ void cache_delete(const std::string &url)
     neg_cache_erase("ocsp:" + url);
 }
 
-bool fetch_file_url(const std::string &url, size_t max_bytes, std::vector<BYTE> &out, DWORD &err_out)
+bool fetch_file_url(const std::string &url, size_t max_bytes, tt::TryBuf &out, DWORD &err_out)
 {
     /* Reject raw or percent-encoded NUL/control bytes (< 0x20) before conversion */
     size_t qf = url.find_first_of("?#");
@@ -469,13 +505,14 @@ bool fetch_file_url(const std::string &url, size_t max_bytes, std::vector<BYTE> 
     do { fd = open(u, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     free(u);
     if (fd < 0) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
-    bool ok = read_all_fd(fd, out, max_bytes);
+    DWORD rerr = ERROR_INVALID_DATA;
+    bool ok = read_fd_try(fd, out, max_bytes, &rerr);
     close(fd);
-    if (!ok) { err_out = ERROR_INVALID_DATA; return false; }
+    if (!ok) { err_out = rerr; return false; }
     return true;
 }
 
-bool fetch_http_url(const std::string &url, DWORD timeout_ms, size_t max_bytes, std::vector<BYTE> &out, DWORD *http_status, DWORD &err_out)
+bool fetch_http_url(const std::string &url, DWORD timeout_ms, size_t max_bytes, tt::TryBuf &out, DWORD *http_status, DWORD &err_out)
 {
     if (!tt_http_available()) { err_out = ERROR_INTERNET_CANNOT_CONNECT_; return false; }
     tt_http_req *r = new (std::nothrow) tt_http_req();
@@ -503,14 +540,15 @@ bool fetch_http_url(const std::string &url, DWORD timeout_ms, size_t max_bytes, 
         err_out = ERROR_FILE_NOT_FOUND_;
         return false;
     }
-    out.clear();
-    char buf[2048];
+    out = {};
+    char buf[65536];
     long got = 0;
     bool ok = true;
     while ((got = tt_http_read(r, buf, sizeof buf, false)) > 0) {
         if (is_cancelled()) { ok = false; err_out = ERROR_CANCELLED_; break; }
-        if (out.size() + (size_t)got > max_bytes) { ok = false; err_out = ERROR_INVALID_DATA; break; }
-        out.insert(out.end(), (const BYTE *)buf, (const BYTE *)buf + got);
+        size_t next = 0;
+        if (!tt::checked_add(out.size(), (size_t)got, &next) || next > max_bytes) { ok = false; err_out = ERROR_INVALID_DATA; break; }
+        if (!out.append(buf, (size_t)got)) { ok = false; err_out = ERROR_NOT_ENOUGH_MEMORY; break; }
     }
     if (ok && got < 0) {
         ok = false;
@@ -520,52 +558,59 @@ bool fetch_http_url(const std::string &url, DWORD timeout_ms, size_t max_bytes, 
     return ok;
 }
 
-/* Strip PEM armor if present, returning DER bytes */
-bool maybe_pem_to_der(const std::vector<BYTE> &in, std::vector<BYTE> &der)
+/* Strip PEM armor if present, returning DER bytes (or borrowing `in` without copying when already DER) */
+bool maybe_pem_to_der(const tt::TryBuf &in, tt::TryBuf &pem_out, const BYTE **ptr_out, size_t *len_out, DWORD &err_out)
 {
-    if (in.size() > 15 && !memcmp(in.data(), "-----BEGIN ", 11)) {
+    pem_out = {};
+    if (in.size() > 15 && in.size() <= (size_t)INT_MAX && !memcmp(in.data(), "-----BEGIN ", 11)) {
         BIO *b = BIO_new_mem_buf(in.data(), (int)in.size());
-        if (!b) return false;
+        if (!b) { err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
         char *name = nullptr, *header = nullptr;
         unsigned char *data = nullptr;
         long len = 0;
         bool ok = PEM_read_bio(b, &name, &header, &data, &len) == 1 && data && len > 0;
-        if (ok) der.assign(data, data + len);
+        if (ok) {
+            if (!pem_out.append(data, (size_t)len)) { ok = false; err_out = ERROR_NOT_ENOUGH_MEMORY; }
+            else { *ptr_out = (const BYTE *)pem_out.data(); *len_out = pem_out.size(); }
+        } else {
+            err_out = E_NO_MATCH;
+        }
         OPENSSL_free(name);
         OPENSSL_free(header);
         OPENSSL_free(data);
         BIO_free(b);
         return ok;
     }
-    der = in;
+    *ptr_out = (const BYTE *)in.data();
+    *len_out = in.size();
     return true;
 }
 
-void *alloc_blob_array(const std::vector<BYTE> &data)
+void *alloc_blob_array(const tt::TryBuf &data)
 {
-    auto build = [&](packer &pk) -> size_t {
-        CRYPT_BLOB_ARRAY_ *arr = pk.alloc<CRYPT_BLOB_ARRAY_>();
-        BLOB *bl = pk.alloc<BLOB>();
-        BYTE *d = pk.bytes(data.data(), data.size());
-        if (arr && bl) {
-            arr->cBlob = 1;
-            arr->rgBlob = bl;
-            bl->cbData = (DWORD)data.size();
-            bl->pbData = d;
-        }
-        return pk.pos;
-    };
+    if (data.size() > UINT32_MAX) return nullptr;
+    size_t len = data.size();
     packer sz{ nullptr, 0 };
-    size_t need = build(sz);
+    (void)sz.alloc<CRYPT_BLOB_ARRAY_>();
+    (void)sz.alloc<BLOB>();
+    size_t hdr_sz = sz.pos, need = 0;
+    if (!tt::checked_add(hdr_sz, len, &need)) return nullptr;
     void *mem = heap_alloc(need);
     if (!mem) return nullptr;
-    memset(mem, 0, need);
+    memset(mem, 0, hdr_sz);
     packer pk{ (BYTE *)mem, need };
-    build(pk);
+    CRYPT_BLOB_ARRAY_ *arr = pk.alloc<CRYPT_BLOB_ARRAY_>();
+    BLOB *bl = pk.alloc<BLOB>();
+    BYTE *d = len ? ((BYTE *)mem + hdr_sz) : nullptr;
+    if (len) memcpy(d, data.data(), len);
+    arr->cBlob = 1;
+    arr->rgBlob = bl;
+    bl->cbData = (DWORD)len;
+    bl->pbData = d;
     return mem;
 }
 
-bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYTE> &raw, void **ppvObject, DWORD &err_out)
+bool decode_retrieved_object(const char *oid, DWORD flags, const tt::TryBuf &raw, void **ppvObject, DWORD &err_out)
 {
     if (!oid) {
         void *ba = alloc_blob_array(raw);
@@ -584,9 +629,11 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
         return true;
     }
 
-    std::vector<BYTE> der;
-    if (!maybe_pem_to_der(raw, der) || der.empty()) {
-        err_out = E_NO_MATCH;
+    tt::TryBuf pem_der;
+    const BYTE *der_ptr = nullptr;
+    size_t der_len = 0;
+    if (!maybe_pem_to_der(raw, pem_der, &der_ptr, &der_len, err_out) || !der_len || der_len > UINT32_MAX) {
+        if (!err_out) err_out = E_NO_MATCH;
         return false;
     }
 
@@ -603,23 +650,23 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
             void *st = store_new_memory();
             if (!st) { err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
             auto padd = (add_cert_t)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
-            if (padd(st, 1, der.data(), (DWORD)der.size(), 4 /* REPLACE */, nullptr)) {
+            if (padd(st, 1, der_ptr, (DWORD)der_len, 4 /* REPLACE */, nullptr)) {
                 *ppvObject = st;
                 return true;
             }
             store_close(st);
             /* Try PKCS#7 certificate bag */
-            BLOB b = { (DWORD)der.size(), der.data() };
+            BLOB b = { (DWORD)der_len, (BYTE *)der_ptr };
             void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5 /* PKCS7 */, 0x10001, 0, 0, &b);
             if (p7st) { *ppvObject = p7st; return true; }
             err_out = E_NO_MATCH;
             return false;
         }
         auto pmk = (mk_cert_t)tt_builtin_lookup("crypt32", "CertCreateCertificateContext");
-        const CERT_CONTEXT *cc = pmk(1, der.data(), (DWORD)der.size());
+        const CERT_CONTEXT *cc = pmk(1, der_ptr, (DWORD)der_len);
         if (cc) { *ppvObject = (void *)cc; return true; }
         /* Fallback: PKCS#7 cert bag -> return first cert */
-        BLOB b = { (DWORD)der.size(), der.data() };
+        BLOB b = { (DWORD)der_len, (BYTE *)der_ptr };
         void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5, 0x10001, 0, 0, &b);
         if (p7st) {
             auto certs = store_certs(p7st);
@@ -639,13 +686,13 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
             void *st = store_new_memory();
             if (!st) { err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
             auto padd = (add_crl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCRLToStore");
-            if (padd(st, 1, der.data(), (DWORD)der.size(), 4, nullptr)) { *ppvObject = st; return true; }
+            if (padd(st, 1, der_ptr, (DWORD)der_len, 4, nullptr)) { *ppvObject = st; return true; }
             store_close(st);
             err_out = E_NO_MATCH;
             return false;
         }
         auto pmk = (mk_crl_t)tt_builtin_lookup("crypt32", "CertCreateCRLContext");
-        const CRL_CONTEXT *crl = pmk(1, der.data(), (DWORD)der.size());
+        const CRL_CONTEXT *crl = pmk(1, der_ptr, (DWORD)der_len);
         if (!crl) { err_out = E_NO_MATCH; return false; }
         *ppvObject = (void *)crl;
         return true;
@@ -656,20 +703,20 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
             void *st = store_new_memory();
             if (!st) { err_out = ERROR_NOT_ENOUGH_MEMORY; return false; }
             auto padd = (add_ctl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCTLToStore");
-            if (padd(st, 0x10001, der.data(), (DWORD)der.size(), 4, nullptr)) { *ppvObject = st; return true; }
+            if (padd(st, 0x10001, der_ptr, (DWORD)der_len, 4, nullptr)) { *ppvObject = st; return true; }
             store_close(st);
             err_out = E_NO_MATCH;
             return false;
         }
         auto pmk = (mk_ctl_t)tt_builtin_lookup("crypt32", "CertCreateCTLContext");
-        const CTL_CONTEXT *ctl = pmk(0x10001, der.data(), (DWORD)der.size());
+        const CTL_CONTEXT *ctl = pmk(0x10001, der_ptr, (DWORD)der_len);
         if (!ctl) { err_out = E_NO_MATCH; return false; }
         *ppvObject = (void *)ctl;
         return true;
     }
 
     if (id == 4 /* CONTEXT_OID_PKCS7 */) {
-        BLOB b = { (DWORD)der.size(), der.data() };
+        BLOB b = { (DWORD)der_len, (BYTE *)der_ptr };
         void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5 /* CERT_STORE_PROV_PKCS7 */, 0x10001, 0, 0, &b);
         if (!p7st) { err_out = E_NO_MATCH; return false; }
         *ppvObject = p7st;
@@ -682,14 +729,14 @@ bool decode_retrieved_object(const char *oid, DWORD flags, const std::vector<BYT
         auto padd_c = (add_cert_t)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
         auto padd_r = (add_crl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCRLToStore");
         auto padd_t = (add_ctl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCTLToStore");
-        if (padd_c(st, 1, der.data(), (DWORD)der.size(), 4, nullptr) ||
-            padd_r(st, 1, der.data(), (DWORD)der.size(), 4, nullptr) ||
-            padd_t(st, 0x10001, der.data(), (DWORD)der.size(), 4, nullptr)) {
+        if (padd_c(st, 1, der_ptr, (DWORD)der_len, 4, nullptr) ||
+            padd_r(st, 1, der_ptr, (DWORD)der_len, 4, nullptr) ||
+            padd_t(st, 0x10001, der_ptr, (DWORD)der_len, 4, nullptr)) {
             *ppvObject = st;
             return true;
         }
         store_close(st);
-        BLOB b = { (DWORD)der.size(), der.data() };
+        BLOB b = { (DWORD)der_len, (BYTE *)der_ptr };
         void *p7st = ((open_st_t)tt_builtin_lookup("crypt32", "CertOpenStore"))((const char *)5, 0x10001, 0, 0, &b);
         if (p7st) { *ppvObject = p7st; return true; }
         err_out = E_NO_MATCH;
@@ -877,7 +924,7 @@ uint64_t asn1_time_to_ft(const ASN1_TIME *t)
     return tt_unix_sec_to_ft100(sec);
 }
 
-bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DWORD timeout_ms, std::vector<BYTE> &out)
+bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DWORD timeout_ms, tt::TryBuf &out)
 {
     if (!tt_http_available() || req_der.empty()) return false;
     tt_http_req *r = new (std::nothrow) tt_http_req();
@@ -903,28 +950,26 @@ bool post_http_ocsp(const std::string &url, const std::vector<BYTE> &req_der, DW
         finish();
         return false;
     }
-    out.clear();
-    char buf[2048];
+    out = {};
+    char buf[65536];
     long got = 0;
     bool ok = true;
-    constexpr size_t MAX_OCSP = 1024 * 1024;
     while ((got = tt_http_read(r, buf, sizeof buf, false)) > 0) {
-        if (is_cancelled() || out.size() + (size_t)got > MAX_OCSP) { ok = false; break; }
-        out.insert(out.end(), (const BYTE *)buf, (const BYTE *)buf + got);
+        if (is_cancelled() || !out.append(buf, (size_t)got)) { ok = false; break; }
     }
     if (got < 0) ok = false;
     finish();
-    return ok && !out.empty();
+    return ok && out.size() > 0;
 }
 
 /* Verify DER OCSPResponse for cid under issuer (allows CA-signed and delegated OCSPSigning responders):
  *   1 = revoked (at or before `when`), 0 = good & fresh at `crl_now`, -2 = verified but stale, -1 = invalid/unknown */
-int verify_ocsp_resp(const std::vector<BYTE> &resp_der, OCSP_CERTID *cid, X509 *x_issuer,
+int verify_ocsp_resp(const tt::TryBuf &resp_der, OCSP_CERTID *cid, X509 *x_issuer,
                      uint64_t when, uint64_t crl_now, DWORD *reason_out, bool *cacheable_out = nullptr)
 {
     if (cacheable_out) *cacheable_out = false;
-    if (resp_der.empty() || !cid || !x_issuer) return -1;
-    const unsigned char *p = resp_der.data();
+    if (!resp_der.size() || !fits_long_len(resp_der.size()) || !cid || !x_issuer) return -1;
+    const unsigned char *p = (const unsigned char *)resp_der.data();
     OCSP_RESPONSE *resp = d2i_OCSP_RESPONSE(nullptr, &p, (long)resp_der.size());
     if (!resp) return -1;
     int ret = -1;
@@ -984,12 +1029,12 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
 {
     CERT_CONTEXT cs{}, is{};
     if (!cert || !issuer || !tt_peek_copy(&cs, cert, sizeof cs) || !tt_peek_copy(&is, issuer, sizeof is) ||
-        !cs.pbCertEncoded || !cs.cbCertEncoded || cs.cbCertEncoded > MAX_RETRIEVAL_BYTES ||
+        !cs.pbCertEncoded || !cs.cbCertEncoded || !fits_long_len(cs.cbCertEncoded) ||
         !tt_mem_readable(cs.pbCertEncoded, cs.cbCertEncoded) ||
-        !is.pbCertEncoded || !is.cbCertEncoded || is.cbCertEncoded > MAX_RETRIEVAL_BYTES ||
+        !is.pbCertEncoded || !is.cbCertEncoded || !fits_long_len(is.cbCertEncoded) ||
         !tt_mem_readable(is.pbCertEncoded, is.cbCertEncoded))
         return -1;
-    struct OcspBufs { UrlCollection col; std::vector<BYTE> req_der, resp_der; std::string req_hex, url, ckey, nkey; };
+    struct OcspBufs { UrlCollection col; std::vector<BYTE> req_der; tt::TryBuf resp_der; std::string req_hex, url, ckey, nkey; };
     auto *ob = new (std::nothrow) OcspBufs();
     if (!ob) return -1;
     tt::UnwindUndo ob_undo(ob, [](void *p) { delete (OcspBufs *)p; });
@@ -1035,8 +1080,8 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
         if (strncasecmp(ob->url.c_str(), "http://", 7) != 0 && strncasecmp(ob->url.c_str(), "https://", 8) != 0)
             continue;
         ob->ckey = "ocsp:" + ob->url + ":" + ob->req_hex;
-        ob->resp_der.clear();
-        if (cache_read(ob->ckey, nullptr, 1024 * 1024, ob->resp_der)) {
+        ob->resp_der = {};
+        if (cache_read(ob->ckey, nullptr, SIZE_MAX, ob->resp_der)) {
             int r = verify_ocsp_resp(ob->resp_der, cid, xi, when, crl_now, reason_out);
             if (r >= 0) { verdict = r; break; }
             if (r == -2) saw_stale = true;
@@ -1048,7 +1093,7 @@ int check_cert_via_ocsp(const CERT_CONTEXT *cert, const CERT_CONTEXT *issuer,
         if (now >= deadline) break;
         uint64_t rem = deadline - now;
         DWORD rem_ms = rem > (uint64_t)INT_MAX ? (DWORD)INT_MAX : (DWORD)rem;
-        ob->resp_der.clear();
+        ob->resp_der = {};
         if (post_http_ocsp(ob->url, ob->req_der, rem_ms, ob->resp_der)) {
             neg_cache_erase(ob->nkey);
             bool cacheable = false;
@@ -1079,22 +1124,30 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
     if (from_cache_out) *from_cache_out = false;
     if (ppvObject && tt_mem_writable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
     size_t url_len = 0;
-    if (!pszUrl || !tt_safe_cwcsnlen(pszUrl, 32768, &url_len) || !url_len || !ppvObject || !tt_mem_writable(ppvObject, sizeof *ppvObject))
+    if (!pszUrl || !tt_peek_len(pszUrl, &url_len) || !url_len || !ppvObject || !tt_mem_writable(ppvObject, sizeof *ppvObject))
         return fail(ERROR_INVALID_PARAMETER);
 
     if (is_cancelled()) return fail(ERROR_CANCELLED_);
 
-    struct RetrieveBufs { std::string url; std::vector<BYTE> raw; };
+    struct RetrieveBufs { std::string url; tt::TryBuf raw; };
     auto *rb = new (std::nothrow) RetrieveBufs();
     if (!rb) return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt::UnwindUndo raw_undo(rb, [](void *p) { delete (RetrieveBufs *)p; });
     auto free_raw = [&]() { raw_undo.end(); delete rb; };
     {
-        std::vector<WCHAR> url_w(url_len + 1, 0);
-        if (!tt_peek_copy(url_w.data(), pszUrl, url_len * sizeof(WCHAR))) { free_raw(); return fail(ERROR_INVALID_PARAMETER); }
-        rb->url = w2u(url_w.data());
+        tt::TryBuf url_w;
+        WCHAR chunk[32768];
+        for (size_t off = 0; off < url_len;) {
+            size_t take = std::min<size_t>(url_len - off, sizeof(chunk) / sizeof(WCHAR));
+            if (!tt_peek_copy(chunk, pszUrl + off, take * sizeof(WCHAR))) { free_raw(); return fail(ERROR_INVALID_PARAMETER); }
+            if (!url_w.append(chunk, take * sizeof(WCHAR))) { free_raw(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+            off += take;
+        }
+        WCHAR z = 0;
+        if (!url_w.append(&z, sizeof z)) { free_raw(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        rb->url = w2u((const WCHAR *)url_w.data());
     }
-    size_t max_bytes = DEFAULT_MAX_BYTES;
+    size_t max_bytes = SIZE_MAX;
     FT resync_val{};
     const FT *resync = nullptr;
     FT *last_sync_ptr = nullptr;
@@ -1108,7 +1161,7 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
         if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD) &&
             tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD)) &&
             pAuxInfo->dwMaxUrlRetrievalByteCount)
-            max_bytes = std::min<size_t>(pAuxInfo->dwMaxUrlRetrievalByteCount, MAX_RETRIEVAL_BYTES);
+            max_bytes = (size_t)pAuxInfo->dwMaxUrlRetrievalByteCount;
         if (aux_cb >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *) &&
             tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *)) &&
             pAuxInfo->pftCacheResync && tt_peek_copy(&resync_val, pAuxInfo->pftCacheResync, sizeof(FT)))
@@ -1307,7 +1360,7 @@ static WINAPI BOOL tt_CryptRetrieveObjectByUrlA(const char *pszUrl, const char *
 {
     if (ppvObject && tt_mem_writable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
     size_t url_len = 0;
-    if (!pszUrl || !tt_safe_cstrnlen(pszUrl, 32768, &url_len) || !url_len) return fail(ERROR_INVALID_PARAMETER);
+    if (!pszUrl || !tt_peek_len(pszUrl, &url_len) || !url_len) return fail(ERROR_INVALID_PARAMETER);
     WCHAR *w = tt_acp2w(pszUrl, -1);
     if (!w) return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt::UnwindUndo w_undo(w, free, true);
@@ -1493,7 +1546,7 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
         return fail(E_NO_REVOCATION_CHECK);
     }
     size_t ctx_bytes = 0;
-    if (!rgpvContext || cContext > 65536u || !tt::checked_mul((size_t)cContext, sizeof(void *), &ctx_bytes) ||
+    if (!rgpvContext || !tt::checked_mul((size_t)cContext, sizeof(void *), &ctx_bytes) ||
         !tt_mem_readable(rgpvContext, ctx_bytes))
         return fail(ERROR_INVALID_PARAMETER);
 
@@ -1513,7 +1566,7 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
         size_t st_bytes = 0;
         if (ps >= offsetof(CERT_REVOCATION_PARA_, hCrlStore) &&
             tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, hCrlStore)) &&
-            pRevPara->cCertStore && pRevPara->cCertStore <= 65536u && pRevPara->rgCertStore &&
+            pRevPara->cCertStore && pRevPara->rgCertStore &&
             tt::checked_mul((size_t)pRevPara->cCertStore, sizeof(void *), &st_bytes) &&
             tt_mem_readable(pRevPara->rgCertStore, st_bytes)) {
             cCertStore = pRevPara->cCertStore;
@@ -1681,16 +1734,16 @@ static WINAPI BOOL tt_LdapProvOpenStore(const char *lpszStoreProvider, DWORD dwE
     bool ok_url = false;
     if (prov_id == 15u) {
         size_t len = 0;
-        ok_url = tt_safe_cstrnlen((const char *)pvPara, 4096, &len) &&
+        ok_url = tt_peek_len((const char *)pvPara, &len) &&
                  is_ldap_scheme_ascii((const char *)pvPara, len);
     } else {
         size_t wlen = 0;
-        if (tt_safe_cwcsnlen((const WCHAR *)pvPara, 4096, &wlen) &&
+        if (tt_peek_len((const WCHAR *)pvPara, &wlen) &&
             is_ldap_scheme_wide((const WCHAR *)pvPara, wlen)) {
             ok_url = true;
         } else {
             size_t len = 0;
-            ok_url = tt_safe_cstrnlen((const char *)pvPara, 4096, &len) &&
+            ok_url = tt_peek_len((const char *)pvPara, &len) &&
                      is_ldap_scheme_ascii((const char *)pvPara, len);
         }
     }
@@ -1733,7 +1786,7 @@ static WINAPI BOOL tt_I_CryptNetEnumUrlCacheEntry(DWORD dwFlags, const WCHAR *pw
     (void)dwFlags; (void)pvArg;
     if (pwszScheme) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(pwszScheme, 4096, &n)) {
+        if (!tt_peek_len(pwszScheme, &n)) {
             tt_raise_av(0, pwszScheme);
             return fail(ERROR_INVALID_PARAMETER);
         }
@@ -1752,9 +1805,17 @@ static WINAPI BOOL tt_I_CryptNetGetHostNameFromUrl(const WCHAR *pwszUrl, DWORD c
     if (!tt::checked_mul((size_t)cchHostName, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(pwszHostName, out_bytes))
         return fail(ERROR_INVALID_PARAMETER);
     size_t ulen = 0;
-    if (!tt_safe_wcsnlen(pwszUrl, 4096, &ulen) || ulen == 0 || ulen >= 4096)
+    if (!tt_peek_len(pwszUrl, &ulen) || ulen == 0)
         return fail(ERROR_INVALID_PARAMETER);
-    std::u16string u((const char16_t *)pwszUrl, ulen);
+    tt::TryBuf ubuf;
+    WCHAR chunk[32768];
+    for (size_t off = 0; off < ulen;) {
+        size_t take = std::min<size_t>(ulen - off, sizeof(chunk) / sizeof(WCHAR));
+        if (!tt_peek_copy(chunk, pwszUrl + off, take * sizeof(WCHAR))) return fail(ERROR_INVALID_PARAMETER);
+        if (!ubuf.append(chunk, take * sizeof(WCHAR))) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        off += take;
+    }
+    std::u16string_view u((const char16_t *)ubuf.data(), ulen);
     size_t sep = u.find(u"://");
     size_t start = (sep == std::u16string::npos) ? 0 : sep + 3;
     if (start >= u.size()) return fail(ERROR_INVALID_PARAMETER);
@@ -1786,7 +1847,7 @@ static WINAPI BOOL tt_I_CryptNetGetUserDsStoreUrl(WCHAR *pwszUserAttribute, WCHA
     if (!pwszUserAttribute || !ppwszUrl || !tt_mem_writable(ppwszUrl, sizeof *ppwszUrl))
         return fail(ERROR_INVALID_PARAMETER);
     size_t n = 0;
-    if (!tt_safe_wcsnlen(pwszUserAttribute, 1024, &n) || n == 0 || n >= 1024)
+    if (!tt_peek_len(pwszUserAttribute, &n) || n == 0)
         return fail(ERROR_INVALID_PARAMETER);
     *ppwszUrl = nullptr;
     return fail(1355u /* ERROR_NO_SUCH_DOMAIN */);
@@ -1810,14 +1871,20 @@ static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, 
     }
     *ppwszOutput = nullptr;
     if (!pwszInput) return fail(ERROR_INVALID_PARAMETER);
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(pwszInput, 32768, &len)) {
+    size_t len = 0, out_chars = 0, out_bytes = 0;
+    if (!tt_peek_len(pwszInput, &len)) {
         tt_raise_av(0, pwszInput);
         return fail(ERROR_INVALID_PARAMETER);
     }
-    WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, (len + 1u) * sizeof(WCHAR));
+    if (!tt::checked_add(len, (size_t)1, &out_chars) || !tt::checked_mul(out_chars, sizeof(WCHAR), &out_bytes))
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    WCHAR *out = (WCHAR *)tt_LocalAlloc(0x0040u /* LPTR */, out_bytes);
     if (!out) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    if (len) memcpy(out, pwszInput, len * sizeof(WCHAR));
+    if (len && !tt_peek_copy(out, pwszInput, len * sizeof(WCHAR))) {
+        tt_LocalFree(out);
+        tt_raise_av(0, pwszInput);
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     out[len] = 0;
     *ppwszOutput = out;
     return TRUE;
@@ -1838,7 +1905,7 @@ static WINAPI BOOL tt_I_CryptNetFlushOfflineUrl(const WCHAR *pwszUrl, DWORD dwFl
     (void)dwFlags;
     if (pwszUrl) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(pwszUrl, 4096, &n)) return fail(ERROR_INVALID_PARAMETER);
+        if (!tt_peek_len(pwszUrl, &n)) return fail(ERROR_INVALID_PARAMETER);
     }
     return TRUE;
 }
@@ -1855,7 +1922,7 @@ static WINAPI BOOL tt_I_CryptNetSetUrlCacheFlushInfo(const WCHAR *pwszUrl, DWORD
     (void)dwFlags; (void)pFlushInfo; (void)dwReserved1; (void)pvReserved2;
     if (!pwszUrl) return fail(ERROR_INVALID_PARAMETER);
     size_t n = 0;
-    if (!tt_safe_wcsnlen(pwszUrl, 4096, &n) || n == 0) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_peek_len(pwszUrl, &n) || n == 0) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -1866,7 +1933,7 @@ static WINAPI BOOL tt_I_CryptNetSetUrlCachePreFetchInfo(const WCHAR *pwszUrl, DW
     (void)dwFlags; (void)pPreFetchInfo; (void)dwReserved1; (void)pvReserved2;
     if (!pwszUrl) return fail(ERROR_INVALID_PARAMETER);
     size_t n = 0;
-    if (!tt_safe_wcsnlen(pwszUrl, 4096, &n) || n == 0) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_peek_len(pwszUrl, &n) || n == 0) return fail(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 

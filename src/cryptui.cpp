@@ -10,6 +10,8 @@
 #include "util/code_ptr.h"
 #include "util/fd_io.h"
 #include "util/file_save.h"
+#include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "crypt_int.h"
@@ -332,16 +334,22 @@ static Fn c32_fn(const char *name)
     return (Fn)tt_builtin_lookup("crypt32", name);
 }
 
-static bool read_wstr_utf8(const WCHAR *w, std::string &out, size_t max_chars = 4096)
+static bool read_wstr_utf8(const WCHAR *w, std::string &out)
 {
     out.clear();
     if (!w) return false;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(w, max_chars, &n) || n == 0 || n >= max_chars) return false;
-    std::vector<WCHAR> tmp(n + 1);
-    memcpy(tmp.data(), w, n * sizeof(WCHAR));
-    tmp[n] = 0;
-    out = cr::w2u(tmp.data());
+    if (!tt_peek_len(w, &n) || n == 0) return false;
+    tt::TryBuf tmp;
+    WCHAR chunk[32768];
+    for (size_t off = 0; off < n;) {
+        size_t take = std::min<size_t>(n - off, sizeof(chunk) / sizeof(WCHAR));
+        if (!tt_peek_copy(chunk, w + off, take * sizeof(WCHAR)) || !tmp.append(chunk, take * sizeof(WCHAR))) return false;
+        off += take;
+    }
+    WCHAR z = 0;
+    if (!tmp.append(&z, sizeof z)) return false;
+    out = cr::w2u((const WCHAR *)tmp.data());
     return !out.empty();
 }
 
@@ -350,10 +358,18 @@ static bool copy_opt_guest_pw(const WCHAR *pw, std::vector<WCHAR> &out)
     out.clear();
     if (!pw) return true;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(pw, 1024, &n) || n >= 1024) return false;
-    out.resize(n + 1);
-    if (n) memcpy(out.data(), pw, n * sizeof(WCHAR));
-    out[n] = 0;
+    if (!tt_peek_len(pw, &n)) return false;
+    tt::TryBuf tmp;
+    WCHAR chunk[32768];
+    for (size_t off = 0; off < n;) {
+        size_t take = std::min<size_t>(n - off, sizeof(chunk) / sizeof(WCHAR));
+        if (!tt_peek_copy(chunk, pw + off, take * sizeof(WCHAR)) || !tmp.append(chunk, take * sizeof(WCHAR))) return false;
+        off += take;
+    }
+    WCHAR z = 0;
+    if (!tmp.append(&z, sizeof z)) return false;
+    const WCHAR *wp = (const WCHAR *)tmp.data();
+    out.assign(wp, wp + n + 1);
     return true;
 }
 
@@ -386,16 +402,14 @@ static bool read_host_file_try(const WCHAR *win_path, tt::TryBuf &out)
     int fd = tt_open_regular_ro(up, &st, false);
     free(up);
     if (fd < 0) return false;
-    if (st.st_size < 0 || (uint64_t)st.st_size > (64u << 20)) { close(fd); return false; }
-    BYTE chunk[2048];
-    size_t total = 0;
+    if (st.st_size < 0) { close(fd); return false; }
+    BYTE chunk[65536];
     bool ok = true;
     for (;;) {
         ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
         if (r < 0) { ok = false; break; }
         if (r == 0) break;
-        if (total + (size_t)r > (64u << 20) || !out.append(chunk, (size_t)r)) { ok = false; break; }
-        total += (size_t)r;
+        if (!out.append(chunk, (size_t)r)) { ok = false; break; }
     }
     close(fd);
     return ok;
@@ -477,14 +491,14 @@ static WINAPI BOOL tt_CryptUIDlgCertMgr(const CRYPTUI_CERT_MGR_STRUCT_ *info)
     }
     if (s.pwszTitle) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(s.pwszTitle, 1024, &n) || n >= 1024) {
+        if (!tt_peek_len(s.pwszTitle, &n)) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
     }
     if (s.pszInitUsageOID) {
         size_t n = 0;
-        if (!tt_safe_strnlen(s.pszInitUsageOID, 1, 256, &n) || n >= 256) {
+        if (!tt_peek_len(s.pszInitUsageOID, &n)) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
@@ -616,19 +630,31 @@ static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateW(const CRYP
     }
     CRYPTUI_SELECTCERTIFICATE_STRUCTW_ s{};
     memcpy(&s, pcsc, sz);
-    if (s.cDisplayStores > 256 || (s.cDisplayStores && (!s.rghDisplayStores ||
-        !tt_mem_readable(s.rghDisplayStores, s.cDisplayStores * sizeof(void *))))) {
+    size_t ds_bytes = 0;
+    if (s.cDisplayStores && (!s.rghDisplayStores ||
+        !tt::checked_mul((size_t)s.cDisplayStores, sizeof(void *), &ds_bytes) ||
+        !tt_mem_readable(s.rghDisplayStores, ds_bytes))) {
         tt_set_last_error(E_INVALIDARG_U32_);
         return nullptr;
     }
-    /* Snapshot display store handles onto the stack before invoking guest filter callback */
+    /* Snapshot display store handles before invoking guest filter callback */
     if (s.pFilterCallback && s.cDisplayStores) {
         if (!tt_code_callable((const void *)s.pFilterCallback)) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return nullptr;
         }
-        void *stores[256];
-        memcpy(stores, s.rghDisplayStores, s.cDisplayStores * sizeof(void *));
+        void **stores = (void **)malloc(ds_bytes);
+        if (!stores) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        tt::UnwindUndo st_undo(stores, free, true);
+        if (!tt_peek_copy(stores, s.rghDisplayStores, ds_bytes)) {
+            st_undo.end();
+            free(stores);
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return nullptr;
+        }
         using enum_cert_t = const cr::CERT_CONTEXT *(WINAPI *)(void *, const cr::CERT_CONTEXT *);
         using free_cert_t = BOOL (WINAPI *)(const cr::CERT_CONTEXT *);
         auto pEnum = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
@@ -646,6 +672,8 @@ static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateW(const CRYP
                 }
             }
         }
+        st_undo.end();
+        free(stores);
     }
     tt_set_last_error(ERR_CANCELLED_);
     return nullptr;
@@ -1265,15 +1293,23 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         }
         CRYPTUI_WIZ_DIGITAL_SIGN_BLOB_INFO_ bi{};
         memcpy(&bi, info.pSignBlobInfo, sizeof(bi));
-        constexpr DWORD MAX_SIGN_BLOB_BYTES_ = 64u * 1024u * 1024u;
-        if (bi.dwSize != sizeof(bi) || !bi.cbBlob || bi.cbBlob > MAX_SIGN_BLOB_BYTES_ ||
+        if (bi.dwSize != sizeof(bi) || !bi.cbBlob ||
             !bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
-        if (!subject_data.append(bi.pbBlob, bi.cbBlob)) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
+        BYTE chunk[65536];
+        for (DWORD off = 0; off < bi.cbBlob;) {
+            size_t take = std::min<size_t>((size_t)(bi.cbBlob - off), sizeof chunk);
+            if (!tt_peek_copy(chunk, bi.pbBlob + off, take)) {
+                tt_set_last_error(E_INVALIDARG_U32_);
+                return FALSE;
+            }
+            if (!subject_data.append(chunk, take)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            off += (DWORD)take;
         }
     } else if (info.dwSubjectChoice == CRYPTUI_WIZ_DS_FILE_) {
         subject_fd = info.pwszFileName ? open_host_file_ro(info.pwszFileName) : -1;
@@ -1311,8 +1347,10 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         }
         CRYPTUI_WIZ_DIGITAL_SIGN_STORE_INFO_ si{};
         memcpy(&si, info.pSigningCertStore, sizeof(si));
-        if (si.dwSize != sizeof(si) || !si.cCertStore || si.cCertStore > 256 ||
-            !si.rghCertStore || !tt_mem_readable(si.rghCertStore, si.cCertStore * sizeof(void *))) {
+        size_t st_bytes = 0;
+        if (si.dwSize != sizeof(si) || !si.cCertStore ||
+            !si.rghCertStore || !tt::checked_mul((size_t)si.cCertStore, sizeof(void *), &st_bytes) ||
+            !tt_mem_readable(si.rghCertStore, st_bytes)) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
@@ -1324,13 +1362,25 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         auto pDup  = c32_fn<dup_cert_t>("CertDuplicateCertificateContext");
         auto pFree = c32_fn<free_cert_t>("CertFreeCertificateContext");
         if (pEnum && pDup) {
-            void *stores[256];
-            memcpy(stores, si.rghCertStore, si.cCertStore * sizeof(void *));
+            void **stores = (void **)malloc(st_bytes);
+            if (!stores) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            tt::UnwindUndo stores_undo(stores, free, true);
+            if (!tt_peek_copy(stores, si.rghCertStore, st_bytes)) {
+                stores_undo.end();
+                free(stores);
+                tt_set_last_error(E_INVALIDARG_U32_);
+                return FALSE;
+            }
             struct SavedSubj { tt::TryBuf buf; int fd = -1; ~SavedSubj() { if (fd >= 0) close(fd); } };
             SavedSubj *saved_subj = nullptr;
             if (si.pFilterCallback) {
                 saved_subj = new (std::nothrow) SavedSubj{ std::move(subject_data), subj_fd_guard.fd };
-                if (!saved_subj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!saved_subj) {
+                    stores_undo.end();
+                    free(stores);
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
                 subj_fd_guard.fd = -1;
             }
             tt::UnwindUndo subj_undo(saved_subj, [](void *p) { delete (SavedSubj *)p; }, true);
@@ -1365,6 +1415,8 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 saved_subj->fd = -1;
                 delete saved_subj;
             }
+            stores_undo.end();
+            free(stores);
         }
     } else {
         tt_set_last_error(E_INVALIDARG_U32_);
@@ -1688,11 +1740,11 @@ static WINAPI void tt_CryptUIStartCertMgr(HWND hwnd, HANDLE hinst, char *cmdline
     cm.hwndParent = hwnd;
     if (cmdline) {
         size_t len = 0;
-        if (!tt_safe_strnlen(cmdline, 1, 1024, &len) || len >= 1024) {
+        if (!tt_peek_len(cmdline, &len)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return;
         }
-        if (len > 0 && len < 256) cm.pszInitUsageOID = cmdline;
+        if (len > 0) cm.pszInitUsageOID = cmdline;
     }
     tt_CryptUIDlgCertMgr(&cm);
 }

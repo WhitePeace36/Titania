@@ -16,6 +16,7 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
 #include "util/k32_alloc.h"
 #include "util/reg_set.h"
 #include "util/rwlock.h"
@@ -806,10 +807,9 @@ DEC(dec_attrs) { if (t.tag != T_SET) return c.fail(E_ASN1_BADTAG); return d_attr
 /* the content of an OCTET STRING, BER constructed form (segments, possibly nested) concatenated */
 static bool gather_octets(const tlv &t, tt::TryBuf &out, DWORD *err, int depth)
 {
-    constexpr size_t kMaxOctets = 16u * 1024u * 1024u;
     if (t.tag == T_OCTETS) {
         size_t next = 0;
-        if (!tt::checked_add(out.size(), t.len, &next) || next > kMaxOctets) { *err = E_ASN1_LARGE; return false; }
+        if (!tt::checked_add(out.size(), t.len, &next) || next > UINT32_MAX) { *err = E_ASN1_LARGE; return false; }
         if (!out.append(t.v, t.len)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
         return true;
     }
@@ -1348,7 +1348,7 @@ bool wlen_ok(ectx &c, const BLOB &b, size_t *out)
     if (b.cbData) { *out = b.cbData / 2; return true; }
     if (!b.pbData) { *out = 0; return true; }
     size_t n = 0;
-    if (!tt_safe_wcsnlen((const WCHAR *)b.pbData, 1u << 20, &n)) return c.fail(E_ACCESS_VIOLATION);
+    if (!tt_peek_len((const WCHAR *)b.pbData, &n)) return c.fail(E_ACCESS_VIOLATION);
     *out = n;
     return true;
 }
@@ -1463,7 +1463,7 @@ bool e_ia5w(ectx &c, BYTE tag, const WCHAR *s, bytes &o, DWORD entry)
     bytes v;
     if (s) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(s, 1u << 20, &n)) return c.fail(E_ACCESS_VIOLATION);
+        if (!tt_peek_len(s, &n)) return c.fail(E_ACCESS_VIOLATION);
         for (size_t i = 0; i < n; i++) { if (s[i] > 0x7F) return c.fail(E_INVALID_IA5, (entry << 16) | (DWORD)i); v.push_back((BYTE)s[i]); }
     }
     der_put(o, tag, v);
@@ -1541,7 +1541,6 @@ ENC(enc_cert, SIGNED_CONTENT)
                    tt_safe_cstrnlen(s.SignatureAlgorithm.pszObjId, 256, &oid_len) && oid_len > 0;
     if (!e_algid(c, s.SignatureAlgorithm, v, has_oid)) return false;
     BITBLOB sig = s.Signature;
-    if (sig.cbData > (16u << 20)) return c.fail(E_ASN1_LARGE);
     std::unique_ptr<BYTE, decltype(&free)> rev(sig.cbData ? (BYTE *)malloc(sig.cbData) : nullptr, free);
     if (sig.cbData && !rev) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
     for (DWORD i = 0; i < sig.cbData; i++) rev.get()[i] = sig.pbData[sig.cbData - 1 - i];
@@ -1704,7 +1703,6 @@ ENC(enc_rsa_pub, BYTE)
     if (b[0] != 6 /* PUBLICKEYBLOB */) return c.fail(E_INVALIDARG_);
     if (magic != 0x31415352) return c.fail(E_ASN1_BADARGS);
     size_t ml = bits / 8, total = 0;
-    if (ml > (1u << 20)) return c.fail(E_ASN1_LARGE);
     if (!tt::checked_add((size_t)20, ml, &total) || !tt_mem_readable(b, total)) return c.fail(E_ACCESS_VIOLATION);
     std::unique_ptr<BYTE, decltype(&free)> mbe(ml ? (BYTE *)malloc(ml) : nullptr, free);
     if (ml && !mbe) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -1918,7 +1916,7 @@ ENC(enc_user_notice, USER_NOTICE)
         if (!arr_ok(c, s.pNoticeReference->cNoticeNumbers, s.pNoticeReference->rgNoticeNumbers)) return false;
         bytes r, n;
         size_t orglen = 0;
-        if (s.pNoticeReference->pszOrganization && !tt_safe_strnlen(s.pNoticeReference->pszOrganization, 1, 1u << 16, &orglen))
+        if (s.pNoticeReference->pszOrganization && !tt_peek_len(s.pNoticeReference->pszOrganization, &orglen))
             return c.fail(E_ACCESS_VIOLATION);
         const char *org = s.pNoticeReference->pszOrganization ? s.pNoticeReference->pszOrganization : "";
         der_put(r, T_IA5, (const BYTE *)org, orglen);
@@ -1947,7 +1945,6 @@ ENC(enc_rsa_priv, BYTE)
     DWORD magic, bits, exp; memcpy(&magic, b + 8, 4); memcpy(&bits, b + 12, 4); memcpy(&exp, b + 16, 4);
     if (b[0] != 7 || magic != 0x32415352) return c.fail(E_ASN1_BADARGS);
     size_t ml = bits / 8, hl = (ml + 1) / 2, total = 0, five_hl = 0, two_ml = 0;
-    if (ml > (1u << 20)) return c.fail(E_ASN1_LARGE);
     if (!tt::checked_mul(ml, (size_t)2, &two_ml) || !tt::checked_mul(hl, (size_t)5, &five_hl) ||
         !tt::checked_add((size_t)20, two_ml, &total) || !tt::checked_add(total, five_hl, &total) ||
         !tt_mem_readable(b, total))
@@ -2941,7 +2938,7 @@ static WINAPI BOOL tt_CryptRegisterOIDInfo(const OID_INFO_ *info, DWORD flags)
     if (in.pwszName && (!tt_safe_wcsnlen(in.pwszName, 512, &nlen) || nlen >= 512)) return fail(E_INVALIDARG_);
     if (in.pwszCNGAlgid && (!tt_safe_wcsnlen(in.pwszCNGAlgid, 256, &cng_len) || cng_len >= 256)) return fail(E_INVALIDARG_);
     if (in.pwszCNGExtraAlgid && (!tt_safe_wcsnlen(in.pwszCNGExtraAlgid, 256, &cng2_len) || cng2_len >= 256)) return fail(E_INVALIDARG_);
-    if (in.ExtraInfo.cbData > 65536 || (in.ExtraInfo.cbData && (!in.ExtraInfo.pbData || !tt_mem_readable(in.ExtraInfo.pbData, in.ExtraInfo.cbData))))
+    if (in.ExtraInfo.cbData && (!in.ExtraInfo.pbData || !tt_mem_readable(in.ExtraInfo.pbData, in.ExtraInfo.cbData)))
         return fail(E_INVALIDARG_);
 
     /* Persist in HKLM\Software\Microsoft\Cryptography\OID\EncodingType 0\CryptDllFindOIDInfo\<oid>!<group>.
@@ -3121,7 +3118,6 @@ static bool probe_guest_blob(const BLOB *in, BLOB &out)
 {
     if (!in) return false;
     if (!tt_peek_copy(&out, in, sizeof out)) return false;
-    if (out.cbData > (16u << 20)) return false;
     if (out.cbData && (!out.pbData || !tt_mem_readable(out.pbData, out.cbData))) return false;
     return true;
 }
@@ -3200,13 +3196,26 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
     if (err_at && !tt_mem_writable(err_at, sizeof(*err_at))) return fail(ERROR_INVALID_PARAMETER);
     if (err_at) *err_at = nullptr;
     if (!len || !tt_mem_writable(len, sizeof(*len))) return fail(ERROR_INVALID_PARAMETER);
-    std::u16string x500_snap;
+    tt::TryBuf x500_snap;
     if (x500) {
-        if (!tt_read_guest_wstr(x500, x500_snap, 65536)) return fail(E_ACCESS_VIOLATION);
+        size_t n = 0;
+        if (!tt_peek_len(x500, &n)) return fail(E_ACCESS_VIOLATION);
+        WCHAR chunk[32768];
+        size_t off = 0;
+        while (off < n) {
+            size_t take = std::min<size_t>(n - off, sizeof(chunk) / sizeof(WCHAR));
+            if (!tt_peek_copy(chunk, x500 + off, take * sizeof(WCHAR))) return fail(E_ACCESS_VIOLATION);
+            if (!x500_snap.append(chunk, take * sizeof(WCHAR))) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            off += take;
+        }
+        WCHAR z = 0;
+        if (!x500_snap.append(&z, sizeof z)) return fail(ERROR_NOT_ENOUGH_MEMORY);
     } else {
         x500 = (const WCHAR *)u"";   /* Win11 26100: a NULL string is the empty name */
+        WCHAR z = 0;
+        if (!x500_snap.append(&z, sizeof z)) return fail(ERROR_NOT_ENOUGH_MEMORY);
     }
-    const WCHAR *base = (const WCHAR *)x500_snap.c_str();
+    const WCHAR *base = (const WCHAR *)x500_snap.data();
     auto map_err = [&](const WCHAR *pos) { return x500 + (pos - base); };
     DWORD fmt = type & 0xFFFF;
     if (fmt == STR_SIMPLE && *base) return fail(E_INVALIDARG_);   /* Win11 26100: CERT_SIMPLE_NAME_STR cannot be parsed back (but "" is an empty name) */
@@ -3306,9 +3315,19 @@ static WINAPI BOOL tt_CertStrToNameA(DWORD enc, const char *x500, DWORD type, vo
     if (err && !tt_mem_writable(err, sizeof(*err))) return fail(ERROR_INVALID_PARAMETER);
     if (err) *err = nullptr;
     if (!x500) return fail(ERROR_INVALID_PARAMETER);
-    std::string x500_a;
-    if (!tt_read_guest_astr(x500, x500_a, 65536)) return fail(E_ACCESS_VIOLATION);
-    tt::A16 w(x500_a.c_str());   /* the ANSI code page (bug: UTF-8) */
+    size_t an = 0;
+    if (!tt_peek_len(x500, &an)) return fail(E_ACCESS_VIOLATION);
+    tt::TryBuf x500_a;
+    char achunk[65536];
+    for (size_t off = 0; off < an;) {
+        size_t take = std::min<size_t>(an - off, sizeof achunk);
+        if (!tt_peek_copy(achunk, x500 + off, take)) return fail(E_ACCESS_VIOLATION);
+        if (!x500_a.append(achunk, take)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        off += take;
+    }
+    char az = 0;
+    if (!x500_a.append(&az, 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    tt::A16 w(x500_a.data());   /* the ANSI code page (bug: UTF-8) */
     const WCHAR *e = nullptr;
     BOOL r = str_to_name(enc, w.c_str(), type, out, len, &e);
     if (!r && err && e) {   /* map the error position back to the narrow string */
@@ -3332,12 +3351,6 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
     }
     std::vector<WCHAR> s;
     bool multi = fstr & 1;
-    auto hex = [&]() -> bool {
-        if (n > (4u << 20)) return false;
-        static const char hx[] = "0123456789abcdef";
-        for (DWORD i = 0; i < n; i++) { if (i) s.push_back(' '); s.push_back(hx[d[i] >> 4]); s.push_back(hx[d[i] & 15]); }
-        return true;
-    };
     DWORD err = 0;
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);   /* no formatter for any other encoding */
     const coder *cd = safe_type ? find_coder(safe_type) : nullptr;
@@ -3378,7 +3391,36 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
         char x[48]; if (b->fPathLenConstraint) snprintf(x, sizeof x, "Path Length Constraint=%u", (unsigned)b->dwPathLenConstraint); else snprintf(x, sizeof x, "Path Length Constraint=None");
         append_str(s, x);
         tt_heap_free(b);
-    } else if (!hex()) return fail(ERROR_NOT_ENOUGH_MEMORY);   /* anything else: hex bytes, as Windows does for unknown types */
+    } else {   /* anything else: hex bytes, as Windows does for unknown types */
+        size_t chars = 0, need_chars = 0, need_bytes = 0;
+        if (n) {
+            if (!tt::checked_mul((size_t)n, (size_t)3, &chars)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            chars -= 1;
+        }
+        size_t extra = (multi && chars ? 2 : 0) + 1;
+        if (!tt::checked_add(chars, extra, &need_chars) ||
+            !tt::checked_mul(need_chars, sizeof(WCHAR), &need_bytes) ||
+            need_bytes > UINT32_MAX)
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!out) { *len = (DWORD)need_bytes; return TRUE; }
+        if (*len < need_bytes) { *len = (DWORD)need_bytes; return fail(ERROR_MORE_DATA); }
+        if (!tt_mem_writable(out, need_bytes)) return fail(E_ACCESS_VIOLATION);
+        WCHAR *wbuf = (WCHAR *)malloc(need_bytes);
+        if (!wbuf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        static const char hx[] = "0123456789abcdef";
+        size_t pos = 0;
+        for (DWORD i = 0; i < n; i++) {
+            if (i) wbuf[pos++] = ' ';
+            wbuf[pos++] = (WCHAR)hx[d[i] >> 4];
+            wbuf[pos++] = (WCHAR)hx[d[i] & 15];
+        }
+        if (multi && chars) { wbuf[pos++] = '\r'; wbuf[pos++] = '\n'; }
+        wbuf[pos++] = 0;
+        memcpy(out, wbuf, need_bytes);
+        free(wbuf);
+        *len = (DWORD)need_bytes;
+        return TRUE;
+    }
     if (multi && !s.empty()) append_str(s, "\r\n");
     s.push_back(0);
     return put_bytes(s.data(), s.size() * 2, out, len);
@@ -3523,11 +3565,12 @@ std::vector<std::u16string> read_default_dlls(DWORD enc, const char *func)
     HANDLE hk = nullptr;
     if (ropen((HANDLE)(LONG_PTR)(int)0x80000002, wkey.data(), 0, 0x20019, &hk) != 0 || !hk) return out;
     DWORD type = 0, cb = 0;
-    if (rquery(hk, (const WCHAR *)u"Dll", nullptr, &type, nullptr, &cb) == 0 && cb >= 2 && cb <= 65536 && (type == 1 || type == 7)) {
-        std::vector<WCHAR> buf(cb / 2 + 2, 0);
-        if (rquery(hk, (const WCHAR *)u"Dll", nullptr, &type, (BYTE *)buf.data(), &cb) == 0) {
-            const WCHAR *p = buf.data();
-            const WCHAR *end = buf.data() + cb / 2;
+    if (rquery(hk, (const WCHAR *)u"Dll", nullptr, &type, nullptr, &cb) == 0 && cb >= 2 && (type == 1 || type == 7)) {
+        size_t wcnt = (size_t)(cb / 2) + 2;
+        std::unique_ptr<WCHAR, decltype(&free)> buf((WCHAR *)calloc(wcnt, sizeof(WCHAR)), free);
+        if (buf && rquery(hk, (const WCHAR *)u"Dll", nullptr, &type, (BYTE *)buf.get(), &cb) == 0) {
+            const WCHAR *p = buf.get();
+            const WCHAR *end = buf.get() + cb / 2;
             while (p < end && *p) {
                 const WCHAR *q = p;
                 while (q < end && *q) q++;
