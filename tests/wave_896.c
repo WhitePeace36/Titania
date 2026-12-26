@@ -202,7 +202,8 @@ static int run_xproc_child(HWND top, HWND ctrl)
     int slo = -1, shi = -1;
     SetLastError(0);
     BOOL ok_sr = GetScrollRange(top, SB_VERT, &slo, &shi);
-    CHECK(ok_sr && slo == 0 && shi == 0 && GetLastError() != ERROR_INVALID_WINDOW_HANDLE, "GetScrollRange(foreign)");
+    /* top has WS_VSCROLL: Win11 26100 default range is 0..100 (user32:scroll; xproc IPC added in 68d798cd4) */
+    CHECK(ok_sr && slo == 0 && shi == 100 && GetLastError() != ERROR_INVALID_WINDOW_HANDLE, "GetScrollRange(foreign)");
 
     SCROLLBARINFO sbi;
     memset(&sbi, 0, sizeof sbi);
