@@ -92,7 +92,7 @@ static bool canon_dir_string(const tlv &val, tt::TryBuf &out, size_t *off_out, s
     while (i < n && is_sp(p[i])) i++;
     while (n > i && is_sp(p[n - 1])) n--;
     *off_out = out.size();
-    BYTE chunk[4096];
+    BYTE chunk[2048];
     size_t cn = 0;
     bool prev_sp = false;
     for (; i < n; i++) {
@@ -1147,7 +1147,7 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
                 size_t nl = 0;
                 if (!tt_peek_len((const char *)para, &nl) || nl > (size_t)INT_MAX) return false;
                 tt::TryBuf sb;
-                char chunk[2048];
+                char chunk[1024];
                 for (size_t off = 0; off < nl;) {
                     size_t take = std::min<size_t>(nl - off, sizeof chunk);
                     if (!tt_peek_copy(chunk, (const char *)para + off, take) || !sb.append(chunk, take)) return false;
@@ -1158,7 +1158,7 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
                 tt::A16 na(sb.data());
                 const WCHAR *w = na.c_str();
                 if (!w) return false;
-                WCHAR wchunk[1024];
+                WCHAR wchunk[512];
                 while (*w) {
                     size_t take = 0;
                     while (take < sizeof(wchunk) / sizeof(WCHAR) && w[take]) { wchunk[take] = w[take]; take++; }
@@ -1171,7 +1171,7 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
         } else if (para) {
             size_t wl = 0, wb = 0;
             if (!tt_peek_len((const WCHAR *)para, &wl) || !tt::checked_mul(wl, sizeof(WCHAR), &wb)) return false;
-            WCHAR chunk[1024];
+            WCHAR chunk[512];
             for (size_t off = 0; off < wl;) {
                 size_t take = std::min<size_t>(wl - off, sizeof(chunk) / sizeof(WCHAR));
                 if (!tt_peek_copy(chunk, (const WCHAR *)para + off, take * sizeof(WCHAR))) return false;

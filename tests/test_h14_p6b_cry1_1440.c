@@ -855,7 +855,7 @@ static void test_h14p6b_25_crypto_ssl_hmac(void)
               "CryptImportKey valid 32B HMAC key gle=0x%lx", (unsigned long)GetLastError());
         if (hk) CryptDestroyKey(hk);
 
-        /* Oversized (> 1 MiB) HMAC key rejected cleanly without abort */
+        /* > 1 MiB HMAC key succeeds cleanly (no artificial cap) */
         DWORD big_kl = (2u << 20);
         BYTE *big = (BYTE *)VirtualAlloc(NULL, 12 + big_kl, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (big) {
@@ -864,7 +864,8 @@ static void test_h14p6b_25_crypto_ssl_hmac(void)
             memcpy(big + 8, &big_kl, 4);
             hk = 0;
             BOOL ok = CryptImportKey(hp, big, 12 + big_kl, 0, CRYPT_IPSEC_HMAC_KEY, &hk);
-            CHECK(!ok && hk == 0, "H14P6B-25: oversized 2 MiB HMAC key must be rejected");
+            CHECK(ok && hk != 0, "H14P6B-25: 2 MiB HMAC key succeeds gle=0x%lx", (unsigned long)GetLastError());
+            if (hk) CryptDestroyKey(hk);
             VirtualFree(big, 0, MEM_RELEASE);
         }
         CryptReleaseContext(hp, 0);

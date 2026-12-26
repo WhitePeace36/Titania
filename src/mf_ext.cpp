@@ -297,7 +297,7 @@ template <class Src> HRESULT pv_read_chunked(Src &s, size_t cb, tt::TryBuf &out)
     auto *tmp = new (std::nothrow) tt::TryBuf();
     if (!tmp) return E_OUTOFMEMORY;
     tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
-    uint8_t buf[4096];
+    uint8_t buf[2048];
     size_t rem = cb;
     HRESULT hr = S_OK;
     while (rem) {

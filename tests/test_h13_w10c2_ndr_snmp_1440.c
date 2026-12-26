@@ -535,7 +535,7 @@ static void test_h13r18_p2_inst_caps_toctou(void)
         VirtualFree(big_buf, 0, MEM_RELEASE);
     }
 
-    /* 18b: AssemblyNameImpl::SetProperty caps huge cb (128 KiB -> E_OUTOFMEMORY) */
+    /* 18b: AssemblyNameImpl::SetProperty accepts large cb (128 KiB -> S_OK, no artificial cap) */
     struct asm_name_obj *an = NULL;
     HRESULT hr = pCreateAsm((void **)&an, L"TestAsm,version=\"1.0.0.0\"", 1 /* CANOF_PARSE_DISPLAY_NAME */, NULL);
     CHECK(hr == S_OK && an != NULL, "CreateAssemblyNameObject hr=0x%lx", (unsigned long)hr);
@@ -546,7 +546,7 @@ static void test_h13r18_p2_inst_caps_toctou(void)
         if (sbuf) {
             memset(sbuf, 'A', huge_cb);
             hr = an->vtbl->SetProperty(an, 3 /* ASM_NAME_NAME */, sbuf, huge_cb);
-            CHECK(hr == E_OUTOFMEMORY, "SetProperty 128KiB hr=0x%lx (want E_OUTOFMEMORY)", (unsigned long)hr);
+            CHECK(hr == S_OK, "SetProperty 128KiB hr=0x%lx (want S_OK)", (unsigned long)hr);
             VirtualFree(sbuf, 0, MEM_RELEASE);
         }
 

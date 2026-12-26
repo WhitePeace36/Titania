@@ -1049,7 +1049,7 @@ public:
     bool open(const char *url, IMFByteStream_ *bs)
     {
         tt::TryBuf raw;
-        BYTE tmp[4096];
+        BYTE tmp[2048];
         if (bs) {
             if (!tt_probe_com_slots(bs, { 7, 9 })) return false;
             auto *rawp = new (std::nothrow) tt::TryBuf();

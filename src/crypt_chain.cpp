@@ -1376,7 +1376,7 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
             size_t olen = 0;
             if (!tt_peek_copy(&op, para_snap.RequestedUsage.Usage.rgpszUsageIdentifier + i, sizeof op) ||
                 !op || !tt_peek_len(op, &olen)) return fail(E_INVALIDARG_);
-            char chunk[4096];
+            char chunk[2048];
             for (size_t off = 0; off < olen;) {
                 size_t take = std::min<size_t>(olen - off, sizeof chunk);
                 if (!tt_peek_copy(chunk, op + off, take)) return fail(E_INVALIDARG_);
@@ -1617,7 +1617,7 @@ DWORD snapshot_chain_context(const CHAIN *c, GuestChainSnap &snap)
                         if (cs->exts[k].pszObjId) {
                             size_t ol = 0;
                             if (!tt_peek_len(cs->exts[k].pszObjId, &ol)) return E_INVALIDARG_;
-                            char obuf[4096];
+                            char obuf[1024];
                             for (size_t off = 0; off < ol;) {
                                 size_t take = std::min<size_t>(ol - off, sizeof obuf);
                                 if (!tt_peek_copy(obuf, cs->exts[k].pszObjId + off, take)) return E_INVALIDARG_;
@@ -1868,7 +1868,7 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
                 size_t sn = 0;
                 if (!tt_peek_len(ssl_x.pwszServerName, &sn)) return fail(E_INVALIDARG_);
                 tt::TryBuf sname;
-                WCHAR chunk[1024];
+                WCHAR chunk[512];
                 for (size_t off = 0; off < sn;) {
                     size_t take = std::min<size_t>(sn - off, sizeof(chunk) / sizeof(WCHAR));
                     if (!tt_peek_copy(chunk, ssl_x.pwszServerName + off, take * sizeof(WCHAR))) return fail(E_INVALIDARG_);
@@ -2003,7 +2003,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
             free_snap(); if (start) cert_free(start);
             return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_);
         }
-        char ubuf[4096];
+        char ubuf[2048];
         for (size_t off = 0; off < ulen;) {
             size_t take = std::min<size_t>(ulen - off, sizeof ubuf);
             if (!tt_peek_copy(ubuf, fbi.pszUsageIdentifier + off, take)) {

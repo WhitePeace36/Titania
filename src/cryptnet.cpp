@@ -357,7 +357,7 @@ bool read_fd_try(int fd, tt::TryBuf &out, size_t max_bytes, DWORD *err_out = nul
         if (err_out) *err_out = ERROR_INVALID_DATA;
         return false;
     }
-    BYTE buf[2048];
+    BYTE buf[1024];
     for (;;) {
         ssize_t r = tt_read_some_fd(fd, buf, sizeof buf);
         if (r < 0) { if (err_out) *err_out = ERROR_INVALID_DATA; out = {}; return false; }
@@ -1136,7 +1136,7 @@ BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, 
     auto free_raw = [&]() { raw_undo.end(); delete rb; };
     {
         tt::TryBuf url_w;
-        WCHAR chunk[1024];
+        WCHAR chunk[512];
         for (size_t off = 0; off < url_len;) {
             size_t take = std::min<size_t>(url_len - off, sizeof(chunk) / sizeof(WCHAR));
             if (!tt_peek_copy(chunk, pszUrl + off, take * sizeof(WCHAR))) { free_raw(); return fail(ERROR_INVALID_PARAMETER); }
