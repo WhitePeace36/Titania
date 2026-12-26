@@ -691,7 +691,7 @@ public:
     virtual void buffer_props(ALLOCATOR_PROPERTIES *p) { p->cBuffers = 1; p->cbBuffer = mt_.lSampleSize ? (LONG)mt_.lSampleSize : 65536; p->cbAlign = 1; p->cbPrefix = 0; }
     HRESULT on_connect(IPin_ *peer) override;   /* allocator negotiation */
     HRESULT try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt);
-    bool adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a);
+    bool adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a, tt::CallRefs &refs);
     bool connected_locked();
     IMemAllocator_ *pin_alloc();
     IMemInputPin_ *pin_input();
@@ -882,18 +882,18 @@ inline OutputPin::~OutputPin()
 {
     IMemAllocator_ *alloc = alloc_; alloc_ = nullptr;
     IMemInputPin_ *input = input_; input_ = nullptr;
+    tt::CallRefs refs;
+    if (input) refs.hold(input, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
     if (alloc) {
         weak_drain(&alloc_);
-        tt::CallRefs refs;
         refs.hold(alloc, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
         if (tt_probe_com_slots(alloc, { 6 })) {
             tt::AppCall app;
             alloc->Decommit();
         }
     }
-    tt::com_release_safe(input);
 }
-inline bool OutputPin::adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a)
+inline bool OutputPin::adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a, tt::CallRefs &refs)
 {
     IMemInputPin_ *old_in = nullptr;
     IMemAllocator_ *old_a = nullptr;
@@ -906,9 +906,16 @@ inline bool OutputPin::adopt_conn(IMemInputPin_ *in, IMemAllocator_ *a)
             ok = true;
         }
     }
-    if (old_a) { weak_drain(&alloc_); tt::com_release_safe(old_a); }
-    tt::com_release_safe(old_in);
-    return ok;
+    if (!ok) return false;
+    refs.give(in);
+    refs.give(a);
+    tt::CallRefs old_refs;
+    if (old_in) old_refs.hold(old_in, [](void *p) { tt::com_release_safe(static_cast<IMemInputPin_ *>(p)); });
+    if (old_a) {
+        weak_drain(&alloc_);
+        old_refs.hold(old_a, [](void *p) { tt::com_release_safe(static_cast<IMemAllocator_ *>(p)); });
+    }
+    return true;
 }
 inline bool OutputPin::connected_locked()
 {

@@ -567,8 +567,9 @@ struct ComBoxQ {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (p) p->Release();
+            tt::IUnknown *u = p;
             delete this;
+            tt::com_release_safe(u);
         }
     }
 };
@@ -943,7 +944,7 @@ public:
         if (!box) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         if (!tt::com_addref_safe(filter)) { delete box; return E_POINTER; }
-        refs.hold(box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+        refs.hold(box, unpin_filter_box_undo);
         HRESULT ret = S_OK;
         bool already = false;
         bool rename = false;
@@ -981,7 +982,7 @@ public:
                 clk = clock_;
                 if (clk) {
                     clk->pin();
-                    refs.hold(clk, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
+                    refs.hold(clk, unpin_com_box_q_undo);
                 }
             }
         }
@@ -1045,7 +1046,7 @@ public:
             pin_box = e->box;
             if (pin_box) {
                 pin_box->pin();
-                refs.hold(pin_box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+                refs.hold(pin_box, unpin_filter_box_undo);
             }
         }
         /* Windows leaves the filter's state alone, and keeps it in the graph when a pin cannot be disconnected
@@ -1067,8 +1068,8 @@ public:
                 __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
             }
         }
-        if (seek) refs.hold(seek, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
-        if (drop) refs.hold(drop, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+        if (seek) refs.hold(seek, unpin_com_box_q_undo);
+        if (drop) refs.hold(drop, unpin_filter_box_undo);
         return S_OK;
     }
     void snapshot_filter_boxes(std::vector<FilterBox *> &out, LONG *ver)
@@ -1196,14 +1197,14 @@ public:
         ComBoxQ *nb = new (std::nothrow) ComBoxQ(c);
         if (!nb) { c->Release(); return E_OUTOFMEMORY; }
         tt::CallRefs refs;
-        refs.hold(nb, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
+        refs.hold(nb, unpin_com_box_q_undo);
         ComBoxQ *old = nullptr;
         bool changed = false;
         {
             tt::UnwindLock l(lock_);   /* calls the program's filters */
             if (state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; }   /* Win11 26100 */
             else {
-                hr = set_clock_locked(nb, &old, &changed);
+                hr = set_clock_locked(nb, &old, refs, &changed);
                 refs.give(nb);
             }
         }
@@ -1211,17 +1212,16 @@ public:
         if (changed) post(EC_CLOCK_CHANGED, 0, 0);
         return hr;
     }
-    HRESULT set_clock_locked(ComBoxQ *nb, ComBoxQ **old_out, bool *changed_out = nullptr)
+    HRESULT set_clock_locked(ComBoxQ *nb, ComBoxQ **old_out, tt::CallRefs &refs, bool *changed_out = nullptr)
     {
         IReferenceClock_ *c = nb ? static_cast<IReferenceClock_ *>(nb->p) : nullptr;
         bool changed = (clock_ ? clock_->p : nullptr) != (nb ? nb->p : nullptr);
-        tt::CallRefs frefs;
         std::vector<FilterBox *> snap;
         snap.reserve(filters_.size());
         for (auto &e : filters_) {
             if (e.box) {
                 e.box->pin();
-                frefs.hold(e.box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+                refs.hold(e.box, unpin_filter_box_undo);
                 snap.push_back(e.box);
             }
         }
@@ -1316,7 +1316,8 @@ public:
         for (const auto &x : v) if (x == g) return true;
         return false;
     }
-    void render_outputs(IBaseFilter_ *f, RenderResult *r, int depth, std::vector<IBaseFilter_ *> &visited, std::vector<GUID> &visited_clsids)
+    void render_outputs(IBaseFilter_ *f, RenderResult *r, int depth, std::vector<IBaseFilter_ *> &visited,
+                        std::vector<GUID> &visited_clsids, tt::CallRefs &refs)
     {
         bool pushed = false;
         if (f && !has_filter(visited, f)) { visited.push_back(f); pushed = true; }
@@ -1328,7 +1329,7 @@ public:
                 if (pi.pFilter) pi.pFilter->Release();
                 if (pi.achName[0] == '~') continue;   /* "~" pin name (not ID) is not rendered (Windows) */
             }
-            render_pin(o, r, depth, visited, visited_clsids);
+            render_pin(o, r, depth, visited, visited_clsids, refs);
         }
         release_all(outs);
         if (pushed) visited.pop_back();
@@ -1357,7 +1358,7 @@ public:
         return ok;
     }
     bool try_mapper_render(IPin_ *out, const GUID &major, const GUID &sub, RenderResult *r, int depth,
-                           std::vector<IBaseFilter_ *> &visited, std::vector<GUID> &visited_clsids)
+                           std::vector<IBaseFilter_ *> &visited, std::vector<GUID> &visited_clsids, tt::CallRefs &refs)
     {
         if (depth >= 4 || major == GUID_NULL_) return false;
         tt::IUnknown *mu = ensure_mapper();
@@ -1386,7 +1387,7 @@ public:
                         } else {
                             if (have_clsid) visited_clsids.push_back(clsid);
                             RenderResult subr;
-                            render_outputs(f, &subr, depth + 1, visited, visited_clsids);
+                            render_outputs(f, &subr, depth + 1, visited, visited_clsids, refs);
                             if (have_clsid) visited_clsids.pop_back();
                             if (subr.ok) {
                                 r->ok += subr.ok; r->failed += subr.failed;
@@ -1455,7 +1456,8 @@ public:
         return linked;
     }
     /* renders the output pin `out`: filters already in the graph (LIFO), then Titania's built-ins, then FilterMapper2 */
-    void render_pin(IPin_ *out, RenderResult *r, int depth, std::vector<IBaseFilter_ *> &visited, std::vector<GUID> &visited_clsids)
+    void render_pin(IPin_ *out, RenderResult *r, int depth, std::vector<IBaseFilter_ *> &visited,
+                    std::vector<GUID> &visited_clsids, tt::CallRefs &refs)
     {
         GUID major = {}, sub = {};
         pin_major(out, &major, &sub);
@@ -1464,14 +1466,13 @@ public:
         IBaseFilter_ *self = pin_filter(out);
         bool pushed_self = false;
         if (self && !has_filter(visited, self)) { visited.push_back(self); pushed_self = true; }
-        /* filters in the graph (LIFO: most recently added first), pinned via FilterBox */
-        tt::CallRefs existing_refs;
+        /* filters in the graph (LIFO: most recently added first), pinned via FilterBox on caller's outer CallRefs */
         std::vector<FilterBox *> existing;
         existing.reserve(filters_.size());
         for (size_t idx = filters_.size(); idx-- > 0; ) {
             if (filters_[idx].box && !has_filter(visited, filters_[idx].f)) {
                 filters_[idx].box->pin();
-                existing_refs.hold(filters_[idx].box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+                refs.hold(filters_[idx].box, unpin_filter_box_undo);
                 existing.push_back(filters_[idx].box);
             }
         }
@@ -1481,7 +1482,7 @@ public:
             if (connect_to_filter(out, f, nullptr) < 0) continue;
             if (!has_free_out(f)) { r->ok++; if (pushed_self) visited.pop_back(); return; }
             RenderResult subr;
-            render_outputs(f, &subr, depth + 1, visited, visited_clsids);
+            render_outputs(f, &subr, depth + 1, visited, visited_clsids, refs);
             if (subr.ok) {
                 r->ok += subr.ok; r->failed += subr.failed;
                 r->failed_audio += subr.failed_audio; r->failed_video += subr.failed_video;
@@ -1540,7 +1541,7 @@ public:
             release_all(outs);
             if (!has_outputs) { f->Release(); r->ok++; if (pushed_self) visited.pop_back(); return; }
             RenderResult sub;
-            render_outputs(f, &sub, depth + 1, visited, visited_clsids);
+            render_outputs(f, &sub, depth + 1, visited, visited_clsids, refs);
             if (!sub.ok) { disconnect_all(f); remove_new(f); r->failed += sub.failed ? sub.failed : 1; continue; }
             r->ok += sub.ok; r->failed += sub.failed; r->failed_audio += sub.failed_audio; r->failed_video += sub.failed_video;
             f->Release();
@@ -1548,7 +1549,7 @@ public:
             return;
         }
         for (auto &t : pin_types(out)) {
-            if (!try_mapper_render(out, t.first, t.second, r, depth, visited, visited_clsids)) continue;
+            if (!try_mapper_render(out, t.first, t.second, r, depth, visited, visited_clsids, refs)) continue;
             if (pushed_self) visited.pop_back();
             return;
         }
@@ -1600,7 +1601,8 @@ public:
         std::vector<FilterBox *> existing;
         LONG ver = 0;
         snapshot_filter_boxes(existing, &ver);
-        struct Guard { std::vector<FilterBox *> &v; ~Guard() { for (auto *b : v) if (b) b->unpin(); } } eg{ existing };
+        tt::CallRefs eg;
+        for (auto *b : existing) if (b) eg.hold(b, unpin_filter_box_undo);
         for (auto *box : existing) {
             IBaseFilter_ *mid = box ? box->f : nullptr;
             if (!mid || mid == fo || mid == fi || !has_filter_locked(mid)) continue;
@@ -1689,6 +1691,7 @@ public:
     HRESULT WINAPI Render(IPin_ *out) override
     {
         if (!out) return E_POINTER;
+        tt::CallRefs refs;
         UnwindLock l(lock_);
         if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         PIN_DIRECTION d;
@@ -1697,7 +1700,7 @@ public:
         RenderResult r;
         std::vector<IBaseFilter_ *> visited;
         std::vector<GUID> visited_clsids;
-        render_pin(out, &r, 0, visited, visited_clsids);
+        render_pin(out, &r, 0, visited, visited_clsids, refs);
         return result_of(r);
     }
     HRESULT WINAPI RenderEx(IPin_ *pin, DWORD flags, DWORD *ctx) override
@@ -1706,15 +1709,15 @@ public:
         if (flags & ~1u) return E_INVALIDARG;
         if (!(flags & 1 /* AM_RENDEREX_RENDERTOEXISTINGRENDERERS */)) return Render(pin);
         if (!pin) return E_POINTER;
+        tt::CallRefs frefs;
         UnwindLock l(lock_);
         IBaseFilter_ *self = pin_filter(pin);
-        tt::CallRefs frefs;
         std::vector<FilterBox *> snap;
         snap.reserve(filters_.size());
         for (auto &e : filters_) {
             if (e.box && e.f != self) {
                 e.box->pin();
-                frefs.hold(e.box, [](void *p) { static_cast<FilterBox *>(p)->unpin(); });
+                frefs.hold(e.box, unpin_filter_box_undo);
                 snap.push_back(e.box);
             }
         }
@@ -1967,7 +1970,7 @@ public:
             RenderResult r;
             std::vector<IBaseFilter_ *> visited;
             std::vector<GUID> visited_clsids;
-            render_outputs(src, &r, 0, visited, visited_clsids);
+            render_outputs(src, &r, 0, visited, visited_clsids, refs);
             hr = result_of(r);
             if (hr < 0) { disconnect_all(src); RemoveFilter(src); }
         }
@@ -2184,7 +2187,7 @@ public:
     void settle(ComBoxQ *clk, REFERENCE_TIME st)
     {
         tt::CallRefs refs;
-        refs.hold(clk, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
+        refs.hold(clk, unpin_com_box_q_undo);
         REFERENCE_TIME t = now_100ns();
         static_cast<IReferenceClock_ *>(clk->p)->GetTime(&t);
         refs.undo(clk);
@@ -2246,7 +2249,7 @@ public:
         REFERENCE_TIME now = 0;
         if (clk) {
             tt::CallRefs refs;
-            refs.hold(clk, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
+            refs.hold(clk, unpin_com_box_q_undo);
             now = now_100ns();
             static_cast<IReferenceClock_ *>(clk->p)->GetTime(&now);
         }
@@ -2399,7 +2402,7 @@ public:
         }
         tt::CallRefs app_refs;
         if (!on_worker) {
-            for (auto *b : fs) app_refs.hold(b, [](void *bp) { static_cast<FilterBox *>(bp)->unpin(); });
+            for (auto *b : fs) app_refs.hold(b, unpin_filter_box_undo);
         }
         auto drop_worker = [&] {
             if (!on_worker) return;
@@ -2959,7 +2962,7 @@ HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
         nb = new (std::nothrow) ComBoxQ(clock);
         if (!nb) return E_OUTOFMEMORY;
         if (!tt::com_addref_safe(clock)) { delete nb; return E_POINTER; }
-        refs.hold(nb, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
+        refs.hold(nb, unpin_com_box_q_undo);
     }
     ComBoxQ *old = nullptr;
     HRESULT hr = S_OK;
@@ -2969,7 +2972,7 @@ HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
         IReferenceClock_ *cur = g->clock_ ? static_cast<IReferenceClock_ *>(g->clock_->p) : nullptr;
         if (g->state_ != State_Stopped) { hr = clock && clock == cur ? S_OK : VFW_E_NOT_STOPPED; }   /* the same clock: S_OK (Win11 26100) */
         else {
-            hr = g->set_clock_locked(nb, &old, &changed);
+            hr = g->set_clock_locked(nb, &old, refs, &changed);
             if (nb) refs.give(nb);
         }
     }
@@ -3267,7 +3270,7 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
         REFERENCE_TIME st = pause_st;
         if (run_clock && clk) {
             tt::CallRefs refs;
-            refs.hold(clk, [](void *p) { static_cast<ComBoxQ *>(p)->unpin(); });
+            refs.hold(clk, unpin_com_box_q_undo);
             REFERENCE_TIME now = now_100ns();
             static_cast<IReferenceClock_ *>(clk->p)->GetTime(&now);
             st = now - start_t;

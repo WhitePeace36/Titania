@@ -373,9 +373,7 @@ HRESULT GrabOut::on_connect(IPin_ *peer)
         HRESULT nhr;
         { tt::AppCall app; nhr = in->NotifyAllocator(up_alloc, up_ro); }
         if (nhr >= 0) {
-            if (!adopt_conn(in, up_alloc)) return VFW_E_NOT_CONNECTED;
-            refs.give(in);
-            refs.give(up_alloc);
+            if (!adopt_conn(in, up_alloc, refs)) return VFW_E_NOT_CONNECTED;
             return S_OK;
         }
     }

@@ -3810,9 +3810,7 @@ public:
                 HRESULT nhr = E_FAIL;
                 if (a->SetProperties(&req, &act) >= 0) { tt::AppCall app; nhr = in->NotifyAllocator(a, TRUE); }
                 if (nhr >= 0) {
-                    if (!adopt_conn(in, a)) return VFW_E_NOT_CONNECTED;
-                    refs.give(a);
-                    refs.give(in);
+                    if (!adopt_conn(in, a, refs)) return VFW_E_NOT_CONNECTED;
                     sync_conn_refs();
                     return S_OK;
                 }
@@ -3835,9 +3833,7 @@ public:
                 HRESULT nhr;
                 { tt::AppCall app; nhr = in->NotifyAllocator(a, FALSE); }
                 if (nhr >= 0) {
-                    if (!adopt_conn(in, a)) return VFW_E_NOT_CONNECTED;
-                    refs.give(a);
-                    refs.give(in);
+                    if (!adopt_conn(in, a, refs)) return VFW_E_NOT_CONNECTED;
                     sync_conn_refs();
                     return S_OK;
                 }
@@ -3863,9 +3859,7 @@ public:
                 HRESULT nhr = E_FAIL;
                 if (a->SetProperties(&req, &act) >= 0) { tt::AppCall app; nhr = in->NotifyAllocator(a, FALSE); }
                 if (nhr >= 0) {
-                    if (!adopt_conn(in, a)) return VFW_E_NOT_CONNECTED;
-                    refs.give(a);
-                    refs.give(in);
+                    if (!adopt_conn(in, a, refs)) return VFW_E_NOT_CONNECTED;
                     sync_conn_refs();
                     return S_OK;
                 }
@@ -20338,9 +20332,18 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this, [](void *x) { static_cast<WmpEnumStatData *>(x)->Release(); });
+        size_t rem = items_.size() - idx_;
+        ULONG want = (ULONG)std::min<size_t>(celt, rem);
+        STATDATA_wmp stack_buf[16];
+        STATDATA_wmp *staged = stack_buf;
+        if (want > 16) {
+            staged = (STATDATA_wmp *)malloc((size_t)want * sizeof(STATDATA_wmp));
+            if (!staged) return E_OUTOFMEMORY;
+            refs.hold(staged, free);
+        }
         ULONG got = 0;
-        while (got < celt && idx_ < items_.size()) {
-            auto entry = items_[idx_];
+        while (got < want) {
+            const auto &entry = items_[idx_ + got];
             STATDATA_wmp sd{};
             sd.dwConnection = entry.cookie;
             sd.pAdvSink = entry.sink.get();
@@ -20349,12 +20352,12 @@ public:
                     refs.hold(sd.pAdvSink, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
                 else sd.pAdvSink = nullptr;
             }
-            memcpy(rgelt + got, &sd, sizeof(sd));
-            ++idx_;
-            ++got;
+            staged[got++] = sd;
         }
-        for (ULONG i = 0; i < got; ++i) if (rgelt[i].pAdvSink) refs.give(rgelt[i].pAdvSink);
-        if (pceltFetched) *pceltFetched = got;
+        if (got && !tt_poke_copy(rgelt, staged, (size_t)got * sizeof(STATDATA_wmp))) return E_POINTER;
+        if (pceltFetched && !tt_poke_copy(pceltFetched, &got, sizeof(got))) return E_POINTER;
+        for (ULONG i = 0; i < got; ++i) if (staged[i].pAdvSink) refs.give(staged[i].pAdvSink);
+        idx_ += got;
         return got == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -20383,7 +20386,7 @@ HRESULT WINAPI WmpOleObjectTearOff::SetMoniker(DWORD, void *pmk)
     std::shared_ptr<tt::IUnknown> old;
     pthread_mutex_lock(&owner_->lock_);
     old.swap(owner_->moniker_);
-    owner_->moniker_ = next;
+    owner_->moniker_ = std::move(next);
     pthread_mutex_unlock(&owner_->lock_);
     old.reset();
     return S_OK;
@@ -20401,9 +20404,11 @@ HRESULT WINAPI WmpOleObjectTearOff::GetMoniker(DWORD, DWORD, void **o)
     pthread_mutex_unlock(&owner_->lock_);
     if (!cur) return (HRESULT)0x800401E3u /* MK_E_UNAVAILABLE */;
     tt::IUnknown *raw = cur.get();
+    auto *held = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(cur));
+    if (!held) return E_OUTOFMEMORY;
+    refs.hold(held, [](void *x) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(x); });
     if (!tt::com_addref_safe(raw)) return E_POINTER;
-    *o = raw;
-    cur.reset();
+    if (!tt_poke_copy(o, &raw, sizeof(raw))) { tt::com_release_safe(raw); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI WmpOleObjectTearOff::EnumVerbs(void **o)

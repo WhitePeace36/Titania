@@ -22,6 +22,7 @@
 #include <initguid.h>
 #include <windows.h>
 #include <objbase.h>
+#include <oleidl.h>
 #include <dshow.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -114,6 +115,7 @@ static const GUID CLSID_VideoRenderer_t        = { 0x70e102b0, 0x5556, 0x11ce, {
 static const GUID CLSID_SystemDeviceEnum_t     = { 0x62be5d10, 0x60eb, 0x11d0, { 0xbd,0x3b,0x00,0xa0,0xc9,0x11,0xce,0x86 } };
 static const GUID CLSID_AudioRendererCategory_t = { 0xe0f158e1, 0xcb04, 0x11d0, { 0xbd,0x4e,0x00,0xa0,0xc9,0x11,0xce,0x86 } };
 static const GUID IID_IPersistPropertyBag_t    = { 0x37d84f60, 0x42cb, 0x11ce, { 0x81,0x35,0x00,0xaa,0x00,0x4b,0xb8,0x51 } };
+static const GUID CLSID_WindowsMediaPlayer_t   = { 0x6bf52a52, 0x394a, 0x11d3, { 0xb1,0x53,0x00,0xc0,0x4f,0x79,0xfa,0xa6 } };
 
 /* Minimal manual interface definitions for interfaces not in mingw dshow.h */
 typedef struct T_IAMMultiMediaStream T_IAMMultiMediaStream;
@@ -533,7 +535,18 @@ typedef struct {
     IFilterGraph *reenter_graph;
     int reenter_done;
     int clock_calls;
+    IFilterGraph *probe_graph_on_zero;
+    int release_off_lock_ok;
 } MockFilter;
+
+static DWORD WINAPI graph_find_worker(void *arg)
+{
+    IFilterGraph *g = (IFilterGraph *)arg;
+    IBaseFilter *tmp = NULL;
+    IFilterGraph_FindFilterByName(g, L"NoSuchFilter_H14G", &tmp);
+    if (tmp) IBaseFilter_Release(tmp);
+    return 0;
+}
 
 static HRESULT WINAPI mflt_qi(IBaseFilter *t, REFIID r, void **o)
 {
@@ -544,7 +557,20 @@ static HRESULT WINAPI mflt_qi(IBaseFilter *t, REFIID r, void **o)
     *o = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI mflt_addref(IBaseFilter *t) { return (ULONG)InterlockedIncrement(&((MockFilter *)t)->refs); }
-static ULONG WINAPI mflt_release(IBaseFilter *t) { return (ULONG)InterlockedDecrement(&((MockFilter *)t)->refs); }
+static ULONG WINAPI mflt_release(IBaseFilter *t)
+{
+    MockFilter *f = (MockFilter *)t;
+    LONG r = InterlockedDecrement(&f->refs);
+    if (r == 0 && f->probe_graph_on_zero) {
+        /* If Graph::lock_ were still held during FilterBox::unpin, FindFilterByName on worker would deadlock */
+        HANDLE th = CreateThread(NULL, 0, graph_find_worker, f->probe_graph_on_zero, 0, NULL);
+        if (th) {
+            if (WaitForSingleObject(th, 2000) == WAIT_OBJECT_0) f->release_off_lock_ok = 1;
+            CloseHandle(th);
+        }
+    }
+    return (ULONG)r;
+}
 static HRESULT WINAPI mflt_clsid(IBaseFilter *t, CLSID *c) { (void)t; memset(c, 0, sizeof *c); return S_OK; }
 static HRESULT WINAPI mflt_stop(IBaseFilter *t) { (void)t; return S_OK; }
 static HRESULT WINAPI mflt_pause(IBaseFilter *t) { (void)t; return S_OK; }
@@ -593,6 +619,8 @@ static HRESULT WINAPI mflt_set_clk(IBaseFilter *t, IReferenceClock *c)
 typedef struct {
     const IMediaSampleVtbl *lpVtbl;
     LONG refs;
+    HRESULT get_ptr_hr;
+    LONG actual_len;
 } DirtySample;
 static HRESULT WINAPI dsmp_qi(IMediaSample *t, REFIID r, void **o)
 {
@@ -601,15 +629,15 @@ static HRESULT WINAPI dsmp_qi(IMediaSample *t, REFIID r, void **o)
 }
 static ULONG WINAPI dsmp_addref(IMediaSample *t) { return (ULONG)InterlockedIncrement(&((DirtySample *)t)->refs); }
 static ULONG WINAPI dsmp_release(IMediaSample *t) { return (ULONG)InterlockedDecrement(&((DirtySample *)t)->refs); }
-static HRESULT WINAPI dsmp_get_ptr(IMediaSample *t, BYTE **p) { (void)t; *p = (BYTE *)(uintptr_t)0x1000; return E_FAIL; }
-static LONG WINAPI dsmp_get_size(IMediaSample *t) { (void)t; return 64; }
+static HRESULT WINAPI dsmp_get_ptr(IMediaSample *t, BYTE **p) { *p = (BYTE *)(uintptr_t)0x1000; return ((DirtySample *)t)->get_ptr_hr; }
+static LONG WINAPI dsmp_get_size(IMediaSample *t) { return ((DirtySample *)t)->actual_len; }
 static HRESULT WINAPI dsmp_get_time(IMediaSample *t, REFERENCE_TIME *a, REFERENCE_TIME *b) { (void)t; *a = 0; *b = 1000; return S_OK; }
 static HRESULT WINAPI dsmp_set_time(IMediaSample *t, REFERENCE_TIME *a, REFERENCE_TIME *b) { (void)t; (void)a; (void)b; return S_OK; }
 static HRESULT WINAPI dsmp_is_sync(IMediaSample *t) { (void)t; return S_OK; }
 static HRESULT WINAPI dsmp_set_sync(IMediaSample *t, BOOL v) { (void)t; (void)v; return S_OK; }
 static HRESULT WINAPI dsmp_is_pre(IMediaSample *t) { (void)t; return S_FALSE; }
 static HRESULT WINAPI dsmp_set_pre(IMediaSample *t, BOOL v) { (void)t; (void)v; return S_OK; }
-static LONG WINAPI dsmp_get_act(IMediaSample *t) { (void)t; return 16; }
+static LONG WINAPI dsmp_get_act(IMediaSample *t) { return ((DirtySample *)t)->actual_len; }
 static HRESULT WINAPI dsmp_set_act(IMediaSample *t, LONG n) { (void)t; (void)n; return S_OK; }
 static HRESULT WINAPI dsmp_get_mt(IMediaSample *t, AM_MEDIA_TYPE **m) { (void)t; *m = NULL; return S_FALSE; }
 static HRESULT WINAPI dsmp_set_mt(IMediaSample *t, AM_MEDIA_TYPE *m) { (void)t; (void)m; return S_OK; }
@@ -649,7 +677,7 @@ static void test_dirty_out_and_reentrant_graph(void)
     }
 
     /* disconnect_all via RemoveFilter */
-    MockFilter mf = { &g_mflt_vtbl, 1, (IPin *)&dp, NULL, 0, 0 };
+    MockFilter mf = { &g_mflt_vtbl, 1, (IPin *)&dp, NULL, 0, 0, NULL, 0 };
     IFilterGraph_AddFilter((IFilterGraph *)gb, (IBaseFilter *)&mf, L"DirtyFlt");
     g_dirty_releases = 0;
     hr = IFilterGraph_RemoveFilter((IFilterGraph *)gb, (IBaseFilter *)&mf);
@@ -687,7 +715,7 @@ static void test_dirty_out_and_reentrant_graph(void)
             SUCCEEDED(IPin_QueryInterface(sgin, &IID_IMemInputPin, (void **)&sgmem))) {
             sg->lpVtbl->SetBufferSamples(sg, TRUE);
             IBaseFilter_Pause(sgf);
-            DirtySample dsmp = { &g_dsmp_vtbl, 1 };
+            DirtySample dsmp = { &g_dsmp_vtbl, 1, E_FAIL, 16 };
             g_seh_caught = 0;
             InterlockedExchange(&g_seh_armed, 1);
             if (setjmp(g_seh_jb) == 0) {
@@ -705,12 +733,15 @@ static void test_dirty_out_and_reentrant_graph(void)
         IBaseFilter_Release(sgf);
     }
 
-    /* H14G-19: Graph filters_ iterator invalidation on re-entrant SetSyncSource */
+    /* H14G-19 + R1#5: Graph filters_ iterator invalidation & off-lock FilterBox Release on re-entrant SetSyncSource */
     g_wd_stage = "graph_reenter";
-    MockFilter f1 = { &g_mflt_vtbl, 1, NULL, (IFilterGraph *)gb, 0, 0 };
-    MockFilter f2 = { &g_mflt_vtbl, 1, NULL, NULL, 0, 0 };
+    MockFilter f1 = { &g_mflt_vtbl, 1, NULL, (IFilterGraph *)gb, 0, 0, (IFilterGraph *)gb, 0 };
+    MockFilter f2 = { &g_mflt_vtbl, 1, NULL, NULL, 0, 0, NULL, 0 };
     IFilterGraph_AddFilter((IFilterGraph *)gb, (IBaseFilter *)&f1, L"F1");
     IFilterGraph_AddFilter((IFilterGraph *)gb, (IBaseFilter *)&f2, L"F2");
+    /* Drop caller's own ref on f1 so Graph::FilterBox is its last reference; when f1 removes itself inside
+     * SetSyncSource, set_clock_locked's outer CallRefs must unpin f1 AFTER Graph::lock_ is released. */
+    IBaseFilter_Release((IBaseFilter *)&f1);
     IMediaFilter *gmf = NULL;
     hr = IGraphBuilder_QueryInterface(gb, &IID_IMediaFilter, (void **)&gmf);
     if (SUCCEEDED(hr) && gmf) {
@@ -718,6 +749,9 @@ static void test_dirty_out_and_reentrant_graph(void)
         CHECK(SUCCEEDED(hr) && f1.clock_calls == 1 && f2.clock_calls == 1,
               "H14G-19 re-entrant SetSyncSource mutated filters_ cleanly (hr=0x%lx f1=%d f2=%d)",
               (unsigned long)hr, f1.clock_calls, f2.clock_calls);
+        CHECK(f1.refs == 0 && f1.release_off_lock_ok == 1,
+              "R1#5 Graph::set_clock_locked must release FilterBox off lock_ (refs=%ld off_lock=%d)",
+              (long)f1.refs, f1.release_off_lock_ok);
         IMediaFilter_Release(gmf);
     }
     IGraphBuilder_Release(gb);
@@ -730,6 +764,7 @@ typedef struct {
     const IMemAllocatorVtbl *lpVtbl;
     LONG refs;
     int decommits;
+    int raise_in_decommit;
     ALLOCATOR_PROPERTIES props;
 } TrackAlloc;
 
@@ -752,7 +787,13 @@ static HRESULT WINAPI talloc_set_props(IMemAllocator *t, ALLOCATOR_PROPERTIES *r
 }
 static HRESULT WINAPI talloc_get_props(IMemAllocator *t, ALLOCATOR_PROPERTIES *p) { *p = ((TrackAlloc *)t)->props; return S_OK; }
 static HRESULT WINAPI talloc_commit(IMemAllocator *t) { (void)t; return S_OK; }
-static HRESULT WINAPI talloc_decommit(IMemAllocator *t) { ((TrackAlloc *)t)->decommits++; return S_OK; }
+static HRESULT WINAPI talloc_decommit(IMemAllocator *t)
+{
+    TrackAlloc *a = (TrackAlloc *)t;
+    a->decommits++;
+    if (a->raise_in_decommit) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return S_OK;
+}
 static HRESULT WINAPI talloc_get_buf(IMemAllocator *t, IMediaSample **s, REFERENCE_TIME *a, REFERENCE_TIME *b, DWORD f)
 { (void)t; (void)s; (void)a; (void)b; (void)f; return E_FAIL; }
 static HRESULT WINAPI talloc_rel_buf(IMemAllocator *t, IMediaSample *s) { (void)t; (void)s; return S_OK; }
@@ -770,6 +811,7 @@ struct TrackInPin {
     const IPinVtbl *lpVtbl;
     TrackMemIn mem;
     LONG refs;
+    LONG memin_releases;
     TrackAlloc *alloc;
 };
 static HRESULT WINAPI tip_qi(IPin *t, REFIID r, void **o)
@@ -790,7 +832,12 @@ static const IPinVtbl g_tip_vtbl = {
 };
 static HRESULT WINAPI tmi_qi(IMemInputPin *t, REFIID r, void **o) { return tip_qi((IPin *)((TrackMemIn *)t)->owner, r, o); }
 static ULONG WINAPI tmi_addref(IMemInputPin *t) { return tip_addref((IPin *)((TrackMemIn *)t)->owner); }
-static ULONG WINAPI tmi_release(IMemInputPin *t) { return tip_release((IPin *)((TrackMemIn *)t)->owner); }
+static ULONG WINAPI tmi_release(IMemInputPin *t)
+{
+    TrackInPin *p = ((TrackMemIn *)t)->owner;
+    InterlockedIncrement(&p->memin_releases);
+    return tip_release((IPin *)p);
+}
 static HRESULT WINAPI tmi_get_alloc(IMemInputPin *t, IMemAllocator **a)
 {
     TrackAlloc *al = ((TrackMemIn *)t)->owner->alloc;
@@ -819,7 +866,7 @@ static void test_output_pin_dtor(void)
     hr = IBaseFilter_FindPin(sgf, L"Out", &out);
     CHECK(SUCCEEDED(hr) && out, "SampleGrabber FindPin(Out) hr=0x%lx", (unsigned long)hr);
     if (out) {
-        TrackAlloc alloc = { &g_talloc_vtbl, 1, 0, { 0, 0, 0, 0 } };
+        TrackAlloc alloc = { &g_talloc_vtbl, 1, 0, 0, { 0, 0, 0, 0 } };
         TrackInPin tip;
         memset(&tip, 0, sizeof tip);
         tip.lpVtbl = &g_tip_vtbl;
@@ -861,6 +908,53 @@ static void test_output_pin_dtor(void)
               "H14G-21 ~OutputPin must release input_ & peer_ (tip.refs=%ld)", (long)tip.refs);
     }
     if (sgf) IBaseFilter_Release(sgf);
+
+    /* R1#7: ~OutputPin must still release input_ when alloc_->Decommit() raises SEH */
+    sgf = NULL;
+    hr = CoCreateInstance(&CLSID_SampleGrabber_t, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&sgf);
+    if (SUCCEEDED(hr) && sgf) {
+        IPin *out2 = NULL;
+        if (SUCCEEDED(IBaseFilter_FindPin(sgf, L"Out", &out2)) && out2) {
+            TrackAlloc alloc2 = { &g_talloc_vtbl, 1, 0, 1, { 0, 0, 0, 0 } };
+            TrackInPin tip2;
+            memset(&tip2, 0, sizeof tip2);
+            tip2.lpVtbl = &g_tip_vtbl;
+            tip2.mem.lpVtbl = &g_tmi_vtbl;
+            tip2.mem.owner = &tip2;
+            tip2.refs = 1;
+            tip2.alloc = &alloc2;
+            VIDEOINFOHEADER vih2;
+            memset(&vih2, 0, sizeof vih2);
+            vih2.bmiHeader.biSize = sizeof vih2.bmiHeader;
+            vih2.bmiHeader.biWidth = 16; vih2.bmiHeader.biHeight = 16;
+            vih2.bmiHeader.biPlanes = 1; vih2.bmiHeader.biBitCount = 32;
+            vih2.bmiHeader.biSizeImage = 16 * 16 * 4;
+            AM_MEDIA_TYPE mt2;
+            memset(&mt2, 0, sizeof mt2);
+            mt2.majortype = MEDIATYPE_Video; mt2.subtype = MEDIASUBTYPE_RGB32;
+            mt2.bFixedSizeSamples = TRUE; mt2.lSampleSize = 16 * 16 * 4;
+            mt2.formattype = FORMAT_VideoInfo; mt2.cbFormat = sizeof vih2; mt2.pbFormat = (BYTE *)&vih2;
+            hr = IPin_Connect(out2, (IPin *)&tip2, &mt2);
+            IPin_Release(out2);
+            if (SUCCEEDED(hr)) {
+                LONG tip_before = tip2.refs;
+                g_seh_caught = 0;
+                InterlockedExchange(&g_seh_armed, 1);
+                if (setjmp(g_seh_jb) == 0) {
+                    IBaseFilter_Release(sgf);
+                    InterlockedExchange(&g_seh_armed, 0);
+                    CHECK(0, "R1#7 expected SEH from TrackAlloc::Decommit in ~OutputPin");
+                } else {
+                    sgf = NULL;
+                    CHECK(g_seh_caught == TEST_SEH_CODE, "R1#7 ~OutputPin Decommit SEH caught");
+                    CHECK(alloc2.refs == 1 && tip2.memin_releases >= 1 && tip2.refs == tip_before - 1,
+                          "R1#7 ~OutputPin Decommit SEH must release both alloc_ and input_ (alloc=%ld memin_rel=%ld tip=%ld/%ld)",
+                          (long)alloc2.refs, (long)tip2.memin_releases, (long)tip2.refs, (long)tip_before);
+                }
+            }
+        }
+        if (sgf) IBaseFilter_Release(sgf);
+    }
 }
 
 /* =========================================================================
@@ -952,15 +1046,58 @@ static const void *g_msurf_vtbl[16] = {
 typedef struct {
     const void *lpVtbl;
     LONG refs;
+    int raise_on_release;
+    MockD3D9Surf *lvl0;
+} MockD3D9Tex;
+
+static HRESULT WINAPI mtex_qi(void *t, REFIID r, void **o) { (void)r; *o = t; InterlockedIncrement(&((MockD3D9Tex *)t)->refs); return S_OK; }
+static ULONG WINAPI mtex_addref(void *t) { return (ULONG)InterlockedIncrement(&((MockD3D9Tex *)t)->refs); }
+static ULONG WINAPI mtex_release(void *t)
+{
+    MockD3D9Tex *tx = (MockD3D9Tex *)t;
+    LONG r = InterlockedDecrement(&tx->refs);
+    if (tx->raise_on_release) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return (ULONG)r;
+}
+static HRESULT WINAPI mtex_stub(void *t) { (void)t; return E_NOTIMPL; }
+static HRESULT WINAPI mtex_get_lvl(void *t, UINT lvl, void **out)
+{
+    MockD3D9Tex *tx = (MockD3D9Tex *)t;
+    (void)lvl;
+    tx->lvl0->refs = 1;
+    *out = tx->lvl0;
+    return S_OK;
+}
+static const void *g_mtex_vtbl[20];
+
+typedef struct {
+    const void *lpVtbl;
+    LONG refs;
     int create_count;
     int raise_on_idx;
     MockD3D9Surf created[4];
+    MockD3D9Tex tex;
+    MockD3D9Surf tex_surf;
 } MockD3D9Dev;
 
 static HRESULT WINAPI mdev_qi(void *t, REFIID r, void **o) { (void)r; *o = t; InterlockedIncrement(&((MockD3D9Dev *)t)->refs); return S_OK; }
 static ULONG WINAPI mdev_addref(void *t) { return (ULONG)InterlockedIncrement(&((MockD3D9Dev *)t)->refs); }
 static ULONG WINAPI mdev_release(void *t) { return (ULONG)InterlockedDecrement(&((MockD3D9Dev *)t)->refs); }
 static HRESULT WINAPI mdev_stub(void *t) { (void)t; return E_NOTIMPL; }
+static HRESULT WINAPI mdev_create_tex(void *t, UINT w, UINT h, UINT lvls, DWORD usage, UINT fmt, UINT pool, void **out, HANDLE *sh)
+{
+    MockD3D9Dev *d = (MockD3D9Dev *)t;
+    (void)lvls; (void)usage; (void)fmt; (void)pool; (void)sh;
+    d->tex_surf.lpVtbl = g_msurf_vtbl;
+    d->tex_surf.refs = 0;
+    d->tex_surf.w = w; d->tex_surf.h = h; d->tex_surf.pitch = (INT)(w * 4);
+    d->tex.lpVtbl = g_mtex_vtbl;
+    d->tex.refs = 1;
+    d->tex.raise_on_release = 1;
+    d->tex.lvl0 = &d->tex_surf;
+    *out = &d->tex;
+    return S_OK;
+}
 static HRESULT WINAPI mdev_create_offscreen(void *t, UINT w, UINT h, UINT fmt, UINT pool, void **out, HANDLE *sh)
 {
     MockD3D9Dev *d = (MockD3D9Dev *)t;
@@ -1026,6 +1163,12 @@ static const void *g_mpres_vtbl[6] = {
     (void *)mpres_start, (void *)mpres_stop, (void *)mpres_present
 };
 
+static DWORD WINAPI release_filter_worker(void *arg)
+{
+    IBaseFilter_Release((IBaseFilter *)arg);
+    return 0;
+}
+
 static void test_vmr9_copy_rows_and_alloc_helper(void)
 {
     g_wd_stage = "vmr9_copy_rows";
@@ -1033,7 +1176,13 @@ static void test_vmr9_copy_rows_and_alloc_helper(void)
     g_mdev_vtbl[0] = (void *)mdev_qi;
     g_mdev_vtbl[1] = (void *)mdev_addref;
     g_mdev_vtbl[2] = (void *)mdev_release;
+    g_mdev_vtbl[23] = (void *)mdev_create_tex;
     g_mdev_vtbl[36] = (void *)mdev_create_offscreen;
+    for (int i = 0; i < 20; i++) g_mtex_vtbl[i] = (void *)mtex_stub;
+    g_mtex_vtbl[0] = (void *)mtex_qi;
+    g_mtex_vtbl[1] = (void *)mtex_addref;
+    g_mtex_vtbl[2] = (void *)mtex_release;
+    g_mtex_vtbl[18] = (void *)mtex_get_lvl;
     g_mock_pres.lpVtbl = g_mpres_vtbl;
 
     IBaseFilter *vmr = NULL;
@@ -1099,6 +1248,22 @@ static void test_vmr9_copy_rows_and_alloc_helper(void)
                   (long)dev_refs_before, (long)dev.refs);
         }
         dev.raise_on_idx = -1;
+
+        /* R1#1a: TextureSurface path: GetSurfaceLevel succeeds, then t->Release() raises SEH -> sf must not leak! */
+        T_VMR9AllocInfo tai = ai;
+        tai.dwFlags = 4; /* VMR9AllocFlag_TextureSurface */
+        DWORD tn1 = 1;
+        void *tout1[1] = { NULL };
+        g_seh_caught = 0;
+        InterlockedExchange(&g_seh_armed, 1);
+        if (setjmp(g_seh_jb) == 0) {
+            notify->lpVtbl->AllocateSurfaceHelper(notify, &tai, &tn1, tout1);
+            InterlockedExchange(&g_seh_armed, 0);
+            CHECK(0, "R1#1 expected SEH from IDirect3DTexture9::Release");
+        } else {
+            CHECK(g_seh_caught == TEST_SEH_CODE, "R1#1 TextureSurface Release SEH caught");
+            CHECK(dev.tex_surf.refs == 0, "R1#1 sf leaked when Texture::Release raised SEH (refs=%ld)", (long)dev.tex_surf.refs);
+        }
     }
 
     /* H14G-25: VideoRenderer::copy_rows src_w stride & dst_pitch OOB write */
@@ -1189,6 +1354,20 @@ static void test_vmr9_copy_rows_and_alloc_helper(void)
                         CHECK(dst[4] == 0xFF110100u,
                               "H14G-25 copy_rows row1[0] = 0x%08x (expected 0xFF110100)", dst[4]);
                     }
+
+                    /* R1#2: VideoRenderer::prepare reading unmapped guest sample pointer via tt_guest_read
+                     * under BaseFilter::lock_ must raise AV cleanly without hanging Stop/Disconnect */
+                    DirtySample bad_smp = { &g_dsmp_vtbl, 1, S_OK, 8 * 4 * 4 };
+                    g_seh_caught = 0;
+                    InterlockedExchange(&g_seh_armed, 1);
+                    if (setjmp(g_seh_jb) == 0) {
+                        IMemInputPin_Receive(mem_in, (IMediaSample *)&bad_smp);
+                        InterlockedExchange(&g_seh_armed, 0);
+                        CHECK(0, "R1#2 expected AV reading unmapped sample pointer in VideoRenderer::prepare");
+                    } else {
+                        CHECK(g_seh_caught == EXCEPTION_ACCESS_VIOLATION,
+                              "R1#2 VideoRenderer::prepare unmapped sample caught AV (0x%lx)", (unsigned long)g_seh_caught);
+                    }
                 }
                 IBaseFilter_Stop(vmr);
                 IMemAllocator_Decommit(alloc);
@@ -1200,7 +1379,16 @@ static void test_vmr9_copy_rows_and_alloc_helper(void)
         IPin_Release(in_pin);
     }
     notify->lpVtbl->Release(notify);
-    IBaseFilter_Release(vmr);
+    /* R1#1b: Destroy VMR9 on another thread to prove Notify9Pin did not leak this thread's TID on SEH */
+    HANDLE rel_th = CreateThread(NULL, 0, release_filter_worker, vmr, 0, NULL);
+    CHECK(rel_th != NULL, "R1#1b CreateThread for VMR9 release");
+    if (rel_th) {
+        DWORD w = WaitForSingleObject(rel_th, 2000);
+        CHECK(w == WAIT_OBJECT_0, "R1#1b cross-thread VMR9 destroy must not deadlock on leaked Notify9Pin (w=%lu)", (unsigned long)w);
+        CloseHandle(rel_th);
+    } else {
+        IBaseFilter_Release(vmr);
+    }
 }
 
 /* =========================================================================
@@ -1274,6 +1462,64 @@ static void test_basic_video_and_evr(void)
             CHECK(hr == E_POINTER, "H14G-41 EvrDisplay::GetCurrentImage bad dib = 0x%lx (expected E_POINTER)", (unsigned long)hr);
             hr = vdc->lpVtbl->GetCurrentImage(vdc, &bih, &dib, (DWORD *)(uintptr_t)0x1000, NULL);
             CHECK(hr == E_POINTER, "H14G-41 EvrDisplay::GetCurrentImage bad size = 0x%lx (expected E_POINTER)", (unsigned long)hr);
+
+            /* R1#4: With a real rendered frame, bad `time` pointer must NOT leave a freed pointer in *dib and must zero *size */
+            IPin *evr_in = NULL;
+            IMemInputPin *evr_mem = NULL;
+            if (SUCCEEDED(IBaseFilter_FindPin(evr, L"EVR Input0", &evr_in)) && evr_in) {
+                IPin_QueryInterface(evr_in, &IID_IMemInputPin, (void **)&evr_mem);
+                VIDEOINFOHEADER evih;
+                memset(&evih, 0, sizeof evih);
+                evih.bmiHeader.biSize = sizeof evih.bmiHeader;
+                evih.bmiHeader.biWidth = 8; evih.bmiHeader.biHeight = -4;
+                evih.bmiHeader.biPlanes = 1; evih.bmiHeader.biBitCount = 32;
+                evih.bmiHeader.biSizeImage = 8 * 4 * 4;
+                AM_MEDIA_TYPE emt;
+                memset(&emt, 0, sizeof emt);
+                emt.majortype = MEDIATYPE_Video; emt.subtype = MEDIASUBTYPE_RGB32;
+                emt.bFixedSizeSamples = TRUE; emt.lSampleSize = 8 * 4 * 4;
+                emt.formattype = FORMAT_VideoInfo; emt.cbFormat = sizeof evih; emt.pbFormat = (BYTE *)&evih;
+                MockUpPin eup = { &g_mup_vtbl, 1, S_OK };
+                if (SUCCEEDED(IPin_ReceiveConnection(evr_in, (IPin *)&eup, &emt)) && evr_mem) {
+                    IMemAllocator *ea = NULL;
+                    if (SUCCEEDED(IMemInputPin_GetAllocator(evr_mem, &ea)) && ea) {
+                        ALLOCATOR_PROPERTIES req = { 1, 8 * 4 * 4, 1, 0 }, act = { 0, 0, 0, 0 };
+                        IMemAllocator_SetProperties(ea, &req, &act);
+                        IMemInputPin_NotifyAllocator(evr_mem, ea, FALSE);
+                        IMemAllocator_Commit(ea);
+                        IBaseFilter_Run(evr, 0);
+                        IMediaSample *esmp = NULL;
+                        if (SUCCEEDED(IMemAllocator_GetBuffer(ea, &esmp, NULL, NULL, 0)) && esmp) {
+                            BYTE *ep = NULL;
+                            IMediaSample_GetPointer(esmp, &ep);
+                            if (ep) memset(ep, 0x42, 8 * 4 * 4);
+                            IMediaSample_SetActualDataLength(esmp, 8 * 4 * 4);
+                            IMemInputPin_Receive(evr_mem, esmp);
+                            IMediaSample_Release(esmp);
+                            BYTE *sentinel = (BYTE *)(uintptr_t)0xDEADBEEFu;
+                            dib = sentinel;
+                            sz = 0x1234u;
+                            hr = vdc->lpVtbl->GetCurrentImage(vdc, &bih, &dib, &sz, (LONGLONG *)(uintptr_t)0x1000);
+                            CHECK(hr == E_POINTER && dib == sentinel,
+                                  "R1#4 EvrDisplay::GetCurrentImage bad time must fail E_POINTER without publishing freed dib (hr=0x%lx dib=%p)",
+                                  (unsigned long)hr, (void *)dib);
+                            LONGLONG ts = -1;
+                            dib = NULL; sz = 0;
+                            hr = vdc->lpVtbl->GetCurrentImage(vdc, &bih, &dib, &sz, &ts);
+                            CHECK(SUCCEEDED(hr) && dib != NULL && sz == 8 * 4 * 4,
+                                  "R1#4 EvrDisplay::GetCurrentImage valid frame succeeds (hr=0x%lx dib=%p sz=%lu)",
+                                  (unsigned long)hr, (void *)dib, (unsigned long)sz);
+                            if (dib) CoTaskMemFree(dib);
+                        }
+                        IBaseFilter_Stop(evr);
+                        IMemAllocator_Decommit(ea);
+                        IMemAllocator_Release(ea);
+                    }
+                    IPin_Disconnect(evr_in);
+                }
+                if (evr_mem) IMemInputPin_Release(evr_mem);
+                IPin_Release(evr_in);
+            }
             vdc->lpVtbl->Release(vdc);
         }
         IBaseFilter_Release(evr);
@@ -1303,6 +1549,133 @@ static ULONG WINAPI rmk_release(void *t) { return (ULONG)InterlockedDecrement(&(
 static HRESULT WINAPI rmk_stub(void *t) { (void)t; return E_NOTIMPL; }
 static HRESULT WINAPI rmk_get_dn(void *t, void *a, void *b, LPOLESTR *o) { (void)t; (void)a; (void)b; (void)o; RaiseException(TEST_SEH_CODE, 0, 0, NULL); return S_OK; }
 static const void *g_rmk_vtbl[24];
+
+/* R1#3: IPropertyBag::Write that longjmps directly (without RaiseException) so tt_undo_left runs lazily */
+static HRESULT WINAPI ljbag_read(void *t, LPCOLESTR n, VARIANT *v, void *e) { (void)t; (void)n; (void)v; (void)e; return E_NOTIMPL; }
+static HRESULT WINAPI ljbag_write(void *t, LPCOLESTR n, VARIANT *v)
+{
+    (void)t; (void)n; (void)v;
+    longjmp(g_seh_jb, 2);
+    return S_OK;
+}
+static const void *g_ljbag_vtbl[5] = {
+    (void *)canary_qi, (void *)canary_addref, (void *)canary_release,
+    (void *)ljbag_read, (void *)ljbag_write
+};
+static __attribute__((noinline)) void clobber_stack_frame(void)
+{
+    volatile BYTE junk[2048];
+    for (size_t i = 0; i < sizeof junk; i++) junk[i] = 0xCC;
+}
+
+/* R1#6: Mock COM object with configurable raise on AddRef / Release for WMP OleObject tests */
+typedef struct {
+    const IUnknownVtbl *lpVtbl;
+    LONG refs;
+    int raise_addref;
+    int raise_release;
+} WmpMockUnk;
+
+static HRESULT WINAPI wmu_qi(IUnknown *t, REFIID r, void **o)
+{
+    (void)r; *o = t; InterlockedIncrement(&((WmpMockUnk *)t)->refs); return S_OK;
+}
+static ULONG WINAPI wmu_addref(IUnknown *t)
+{
+    WmpMockUnk *m = (WmpMockUnk *)t;
+    if (m->raise_addref) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&m->refs);
+}
+static ULONG WINAPI wmu_release(IUnknown *t)
+{
+    WmpMockUnk *m = (WmpMockUnk *)t;
+    LONG r = InterlockedDecrement(&m->refs);
+    if (m->raise_release) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    return (ULONG)r;
+}
+static const IUnknownVtbl g_wmu_vtbl = { wmu_qi, wmu_addref, wmu_release };
+
+static void test_wmp_ole_seh_safety(void)
+{
+    g_wd_stage = "wmp_ole_seh";
+    IOleObject *ole = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_WindowsMediaPlayer_t, NULL, CLSCTX_INPROC_SERVER,
+                                  &IID_IOleObject, (void **)&ole);
+    CHECK(SUCCEEDED(hr) && ole, "Create WMP IOleObject hr=0x%lx", (unsigned long)hr);
+    if (!ole) return;
+
+    /* R1#6a: SetMoniker SEH in old->Release() must NOT leak `next` */
+    WmpMockUnk mk1 = { &g_wmu_vtbl, 1, 0, 0 };
+    WmpMockUnk mk2 = { &g_wmu_vtbl, 1, 0, 0 };
+    hr = IOleObject_SetMoniker(ole, 0, (IMoniker *)&mk1);
+    CHECK(SUCCEEDED(hr) && mk1.refs == 2, "WMP SetMoniker(mk1) hr=0x%lx refs=%ld", (unsigned long)hr, (long)mk1.refs);
+    mk1.raise_release = 1;
+    g_seh_caught = 0;
+    InterlockedExchange(&g_seh_armed, 1);
+    if (setjmp(g_seh_jb) == 0) {
+        IOleObject_SetMoniker(ole, 0, (IMoniker *)&mk2);
+        InterlockedExchange(&g_seh_armed, 0);
+        CHECK(0, "R1#6a expected SEH from mk1::Release in SetMoniker");
+    } else {
+        CHECK(g_seh_caught == TEST_SEH_CODE, "R1#6a SetMoniker SEH caught");
+        CHECK(mk1.refs == 1 && mk2.refs == 2,
+              "R1#6a SetMoniker must move `next` before old.reset (mk1=%ld mk2=%ld)", (long)mk1.refs, (long)mk2.refs);
+    }
+    hr = IOleObject_SetMoniker(ole, 0, NULL);
+    CHECK(SUCCEEDED(hr) && mk2.refs == 1, "R1#6a SetMoniker(NULL) drops mk2 to 1 (refs=%ld)", (long)mk2.refs);
+
+    /* R1#6b: GetMoniker SEH in cur->AddRef() must NOT leak `cur` shared_ptr */
+    WmpMockUnk mk3 = { &g_wmu_vtbl, 1, 0, 0 };
+    IOleObject_SetMoniker(ole, 0, (IMoniker *)&mk3);
+    mk3.raise_addref = 1;
+    IMoniker *got_mk = NULL;
+    g_seh_caught = 0;
+    InterlockedExchange(&g_seh_armed, 1);
+    if (setjmp(g_seh_jb) == 0) {
+        IOleObject_GetMoniker(ole, 0, 0, &got_mk);
+        InterlockedExchange(&g_seh_armed, 0);
+        CHECK(0, "R1#6b expected SEH from mk3::AddRef in GetMoniker");
+    } else {
+        CHECK(g_seh_caught == TEST_SEH_CODE, "R1#6b GetMoniker SEH caught");
+    }
+    IOleObject_SetMoniker(ole, 0, NULL);
+    CHECK(mk3.refs == 1, "R1#6b GetMoniker SEH must not leak moniker shared_ptr (mk3.refs=%ld)", (long)mk3.refs);
+
+    /* R1#6c: WmpEnumStatData::Next SEH on 2nd sink AddRef must not leak 1st sink or entry shared_ptr */
+    WmpMockUnk s1 = { &g_wmu_vtbl, 1, 0, 0 };
+    WmpMockUnk s2 = { &g_wmu_vtbl, 1, 0, 0 };
+    DWORD c1 = 0, c2 = 0;
+    IOleObject_Advise(ole, (IAdviseSink *)&s1, &c1);
+    IOleObject_Advise(ole, (IAdviseSink *)&s2, &c2);
+    IEnumSTATDATA *esd = NULL;
+    hr = IOleObject_EnumAdvise(ole, &esd);
+    CHECK(SUCCEEDED(hr) && esd, "WMP EnumAdvise hr=0x%lx", (unsigned long)hr);
+    if (esd) {
+        LONG s1_before = s1.refs;
+        s2.raise_addref = 1;
+        STATDATA out_sd[2];
+        memset(out_sd, 0, sizeof out_sd);
+        ULONG fetched = 0;
+        g_seh_caught = 0;
+        InterlockedExchange(&g_seh_armed, 1);
+        if (setjmp(g_seh_jb) == 0) {
+            IEnumSTATDATA_Next(esd, 2, out_sd, &fetched);
+            InterlockedExchange(&g_seh_armed, 0);
+            CHECK(0, "R1#6c expected SEH from s2::AddRef in WmpEnumStatData::Next");
+        } else {
+            CHECK(g_seh_caught == TEST_SEH_CODE, "R1#6c WmpEnumStatData::Next SEH caught");
+            CHECK(s1.refs == s1_before,
+                  "R1#6c WmpEnumStatData::Next SEH must release staged s1 (before=%ld after=%ld)",
+                  (long)s1_before, (long)s1.refs);
+        }
+        s2.raise_addref = 0;
+        IEnumSTATDATA_Release(esd);
+    }
+    IOleObject_Unadvise(ole, c1);
+    IOleObject_Unadvise(ole, c2);
+    IOleObject_Release(ole);
+    CHECK(s1.refs == 1 && s2.refs == 1, "R1#6c WMP sinks fully released (s1=%ld s2=%ld)", (long)s1.refs, (long)s2.refs);
+}
 
 static void test_seh_unwind_leaks(void)
 {
@@ -1372,6 +1745,17 @@ static void test_seh_unwind_leaks(void)
                 }
                 VirtualFree(pages, 0, MEM_RELEASE);
             }
+            /* R1#3: direct longjmp out of bag->Write must NOT leave a stack &v pointer in tt_undo_stack */
+            struct { const void **lpVtbl; } lj_bag = { g_ljbag_vtbl };
+            int jv = setjmp(g_seh_jb);
+            if (jv == 0) {
+                ppb->lpVtbl->Save(ppb, &lj_bag, FALSE, FALSE);
+                CHECK(0, "R1#3 expected longjmp out of AudioRenderer::Save");
+            } else {
+                clobber_stack_frame();
+                HRESULT ihr = ppb->lpVtbl->InitNew(ppb); /* triggers tt_undo_left() after dead stack clobber */
+                CHECK(SUCCEEDED(ihr), "R1#3 lazy tt_undo_left after longjmp in AudioRenderer::Save (hr=0x%lx)", (unsigned long)ihr);
+            }
             ppb->lpVtbl->Release(ppb);
         }
         IBaseFilter_Release(dsr);
@@ -1425,6 +1809,7 @@ int main(void)
     test_vmr9_copy_rows_and_alloc_helper();
     test_basic_video_and_evr();
     test_seh_unwind_leaks();
+    test_wmp_ole_seh_safety();
 
     CoUninitialize();
     if (veh) RemoveVectoredExceptionHandler(veh);

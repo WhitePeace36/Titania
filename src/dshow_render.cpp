@@ -21,6 +21,7 @@
 #include "util/com_box.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/guid.h"
 #include "util/locked_copy.h"
 #include "util/nosuspend.h"
@@ -1797,7 +1798,7 @@ public:
                 FrameBuf *rb = FrameBuf::alloc((size_t)total64);
                 if (rb) {
                     tt::UnwindUndo rb_undo(rb, [](void *x) { static_cast<FrameBuf *>(x)->unpin(); }, false);
-                    { tt::AppCall app; memcpy(rb->p, p, (size_t)total64); }
+                    tt_guest_read(rb->p, p, (size_t)total64);
                     rb_undo.end();
                     fill_raw_.reset(rb);
                     next_raw_sub_ = sub;
@@ -1843,7 +1844,7 @@ public:
         if (!src_b) return;
         {
             tt::UnwindUndo sb_undo(src_b, [](void *x) { static_cast<FrameBuf *>(x)->unpin(); }, false);
-            { tt::AppCall app; memcpy(src_b->p, p, (size_t)total64); }
+            tt_guest_read(src_b->p, p, (size_t)total64);
             sb_undo.end();
         }
         if (!fill_.ensure_unique((size_t)dst_bytes)) { src_b->unpin(); return; }
@@ -3949,9 +3950,10 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
 }
 HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, IDirect3DSurface9_ **s)
 {
-    Notify9Pin pin(state_);
-    VideoRenderer *r = pin.r;
-    if (!r) return E_FAIL;
+    {
+        Notify9Pin pin(state_);
+        if (!pin.r) return E_FAIL;
+    }
     if (!info || !n || !s || !tt_mem_writable(info, sizeof(*info)) || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     VMR9AllocationInfo loc{};
     DWORD req_n = 0;
@@ -3967,6 +3969,9 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     tt::CallRefs refs;
     VideoRenderer::ApBox *dev_b = nullptr;
     {
+        Notify9Pin pin(state_);
+        VideoRenderer *r = pin.r;
+        if (!r) return E_FAIL;
         tt::ScopedLock p(r->present_lock_);
         dev_b = r->dev_box_;
         if (dev_b) {
@@ -3982,7 +3987,6 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     }
     UINT fmt = loc.Format;
     IDirect3DSurface9_ *staged[VideoRenderer::kMaxVmrSurfaces] = {};
-    HRESULT res = S_OK;
     auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
     for (DWORD i = 0; i < req_n; i++) {
         HRESULT hr = E_FAIL;
@@ -4001,6 +4005,7 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
                     tt::AppCall app;
                     hr = t->GetSurfaceLevel(0, &sf);
                 } else hr = E_POINTER;
+                if (hr >= 0 && sf) refs.hold(sf, rel_com);
                 refs.undo(t);
             }
         } else if (loc.dwFlags & VMR9AllocFlag_3DRenderTarget) {
@@ -4008,22 +4013,21 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
                 tt::AppCall app;
                 hr = dev->CreateRenderTarget(loc.dwWidth, loc.dwHeight, fmt, 0, 0, TRUE, &sf, nullptr);
             }
+            if (hr >= 0 && sf) refs.hold(sf, rel_com);
         } else {
             if (tt_probe_com_slots(dev, { 36 })) {
                 tt::AppCall app;
                 hr = dev->CreateOffscreenPlainSurface(loc.dwWidth, loc.dwHeight, fmt, loc.Pool, &sf, nullptr);
             }
+            if (hr >= 0 && sf) refs.hold(sf, rel_com);
         }
         if (hr < 0 || !sf) {
-            if (hr >= 0 && sf) tt::com_release_safe(sf);
             tt_poke_zero(s, (size_t)req_n * sizeof(*s));
             DWORD z = 0;
             tt_poke_copy(n, &z, sizeof z);   /* Win11: no surfaces on failure */
-            res = hr < 0 ? hr : E_FAIL;
-            return res;
+            return hr < 0 ? hr : E_FAIL;
         }
         staged[i] = sf;
-        refs.hold(sf, rel_com);
     }
     if (!tt_poke_copy(s, staged, (size_t)req_n * sizeof(*s))) return E_POINTER;
     for (DWORD i = 0; i < req_n; i++) refs.give(staged[i]);
@@ -4202,8 +4206,10 @@ HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *s
     if (!ok) { tt_CoTaskMemFree(p); return E_FAIL; }
     memcpy(&head, p, sizeof head);
     memmove(p, p + sizeof head, bytes);
-    if (!tt_poke_copy(bih, &head, sizeof head) || !tt_poke_copy(size, &bytes, sizeof bytes) ||
-        !tt_poke_copy(dib, &p, sizeof p) || (time && !tt_poke_copy(time, &start, sizeof start))) {
+    if (!tt_poke_copy(bih, &head, sizeof head) || (time && !tt_poke_copy(time, &start, sizeof start)) ||
+        !tt_poke_copy(size, &bytes, sizeof bytes) || !tt_poke_copy(dib, &p, sizeof p)) {
+        DWORD z = 0;
+        tt_poke_copy(size, &z, sizeof z);
         tt_CoTaskMemFree(p);
         return E_POINTER;
     }
@@ -4965,10 +4971,10 @@ public:
                 v.vt = VT_I4;
                 v.lVal = (LONG)tt::locked_copy(r_->dev_lock_, r_->wave_id_);
             }
-            tt::UnwindUndo v_undo(&v, [](void *p) { tt_VariantClear(static_cast<VARIANT *>(p)); }, false);
+            tt::UnwindUndo bstr_undo(r_->dsound_ ? (void *)v.bstrVal : nullptr, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }, false);
             HRESULT hr;
             { tt::AppCall app; hr = bag->Write(r_->device_property(), &v); }
-            v_undo.end();
+            bstr_undo.end();
             tt_VariantClear(&v);
             return hr;
         }
