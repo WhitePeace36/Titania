@@ -2887,15 +2887,15 @@ struct StripPtr {
     ~StripPtr() { reset(); }
     StripPtr &operator=(const StripPtr &o) noexcept
     {
-        if (this != &o) { reset(); p = o.p; if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+        if (p != o.p) { strip *np = o.p; if (np) np->refs.fetch_add(1, std::memory_order_relaxed); reset(np); }
         return *this;
     }
     StripPtr &operator=(StripPtr &&o) noexcept
     {
-        if (this != &o) { reset(); p = o.p; o.p = nullptr; }
+        if (this != &o) { strip *np = o.p; o.p = nullptr; reset(np); }
         return *this;
     }
-    void reset(strip *raw = nullptr)
+    void reset(strip *raw = nullptr) noexcept
     {
         strip *old = p;
         p = raw;
@@ -5520,8 +5520,6 @@ HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    GUID giid = {};
-    memcpy(&giid, riid, sizeof giid);
     if (!iml_retain_handle(s)) return E_INVALIDARG;
     tt::UnwindUndo self_undo(s, [](void *x) { iml_Release(static_cast<com_IImageList *>(x)); });
     iml_cb_box *cur = nullptr;
@@ -5540,7 +5538,7 @@ HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
         tt::UnwindUndo cur_undo(cur, [](void *x) { static_cast<iml_cb_box *>(x)->unpin(); });
         if (tt_probe_com_iface(cur->ptr, 3, true)) {
             tt::AppCall app;
-            hr = cur->ptr->lpVtbl->QueryInterface(cur->ptr, &giid, ppv);
+            hr = cur->ptr->lpVtbl->QueryInterface(cur->ptr, riid, ppv);
         }
         cur_undo.end();
     }

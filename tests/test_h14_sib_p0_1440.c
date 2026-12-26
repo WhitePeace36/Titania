@@ -478,6 +478,21 @@ static void test_sib_p6_19_dbghelp_nx(void *nx_buf)
                          &sf, &ctx, NULL, nx_buf /* NX fta */, nx_buf /* NX gmb */, NULL);
         CHECK(ok && sf.FuncTableEntry == NULL,
               "SIB-P6-19 i386 StackWalk skipped NX fta/gmb safely (ok=%d fte=%p)", ok, sf.FuncTableEntry);
+
+        /* Second call with NX rd (exercises sw32_rd_thunk tt_code_callable guard) */
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.ContextFlags = CONTEXT_FULL;
+        RtlCaptureContext(&ctx);
+        memset(&sf, 0, sizeof(sf));
+        sf.AddrPC.Offset = ctx.Eip; sf.AddrPC.Mode = 3;
+        sf.AddrFrame.Offset = ctx.Ebp; sf.AddrFrame.Mode = 3;
+        sf.AddrStack.Offset = ctx.Esp; sf.AddrStack.Mode = 3;
+        (void)fnWalk(0x14C, GetCurrentProcess(), GetCurrentThread(), &sf, &ctx,
+                     nx_buf /* NX rd */, nx_buf /* NX fta */, nx_buf /* NX gmb */, NULL);
+        /* Step a second frame to force read_mem -> sw32_rd_thunk */
+        (void)fnWalk(0x14C, GetCurrentProcess(), GetCurrentThread(), &sf, &ctx,
+                     nx_buf /* NX rd */, nx_buf /* NX fta */, nx_buf /* NX gmb */, NULL);
+        CHECK(1, "SIB-P6-19 i386 StackWalk skipped NX rd safely");
     }
 #else
     (void)nx_buf;
@@ -503,12 +518,14 @@ typedef struct {
     void **vtbl;
     LONG refs;
     IImageList2 *iml2;
+    const GUID *got_riid;
 } MockImlCb;
 
 static HRESULT WINAPI mic_qi(void *s, const GUID *r, void **p)
 {
     MockImlCb *m = (MockImlCb *)s;
-    (void)r; (void)p;
+    m->got_riid = r;
+    (void)p;
     /* Re-entrantly clear callback on IImageList2, then raise SEH! */
     if (m->iml2) IImageList2_SetCallback(m->iml2, NULL);
     RaiseException(TEST_EXC, 0, 0, NULL);
@@ -582,7 +599,7 @@ static void test_comctl32_iml_callback_and_strip(void)
     HRESULT hr = fnQI(himl, &kIID_IImageList2_t, (void **)&iml2);
     CHECK(hr == S_OK && iml2 != NULL, "HIMAGELIST_QueryInterface IImageList2 hr=0x%08lx", (unsigned long)hr);
     if (iml2) {
-        MockImlCb cb = { g_mic_vtbl, 1, iml2 };
+        MockImlCb cb = { g_mic_vtbl, 1, iml2, NULL };
         hr = IImageList2_SetCallback(iml2, (IUnknown *)&cb);
         CHECK(hr == S_OK && cb.refs == 2, "IImageList2::SetCallback hr=0x%08lx refs=%ld",
               (unsigned long)hr, (long)cb.refs);
@@ -591,6 +608,9 @@ static void test_comctl32_iml_callback_and_strip(void)
         struct seh_node sn = { 0 };
         CHECK(seh_call(call_iml_getcb, &ga, &sn) == 1 && sn.code == TEST_EXC,
               "comctl32 IImageList2::GetCallback SEH caught");
+        CHECK(cb.got_riid == &kIID_IUnknown_t,
+              "R1 #1 IImageList2::GetCallback forwarded guest riid verbatim (%p vs %p)",
+              (const void *)cb.got_riid, (const void *)&kIID_IUnknown_t);
         CHECK(cb.refs == 1, "H14K-COMCTL-IML-UW callback released cleanly after re-entrant clear+SEH (refs=%ld)",
               (long)cb.refs);
 
@@ -709,6 +729,44 @@ static void test_dns_console_msi(void)
     }
 }
 
+/* ============================================================================
+ * 12. SIB-P6-1/H14A-4/P6-14 (dshow_render.cpp) & SIB-P6-3 (msgbox.cpp)
+ * ============================================================================ */
+static const GUID kCLSID_VMR9 = { 0x51b4abf3, 0x748f, 0x4e3b, { 0xa2,0x76,0xc8,0x28,0x33,0x0e,0x92,0x6a } };
+static HHOOK g_cbt_hook = NULL;
+static LRESULT CALLBACK msgbox_cbt_proc(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HCBT_ACTIVATE && wp) {
+        PostMessageW((HWND)wp, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), 0);
+    }
+    return CallNextHookEx(g_cbt_hook, code, wp, lp);
+}
+
+static void test_dshow_render_and_msgbox(void)
+{
+    /* dshow_render: VMR9 CoCreateInstance exercises DsrRefPtr<Notify9State>,
+     * ensure_quartz_ui_thread (ui_starting_undo), and quartz_ui_thread_proc GuestScratch<MSG> */
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IUnknown *vmr9 = NULL;
+    HRESULT hr = CoCreateInstance(&kCLSID_VMR9, NULL, CLSCTX_INPROC_SERVER, &kIID_IUnknown_t, (void **)&vmr9);
+    CHECK(hr == S_OK && vmr9 != NULL, "SIB-P6-1/14 dshow_render VMR9 CoCreateInstance hr=0x%08lx", (unsigned long)hr);
+    if (vmr9) IUnknown_Release(vmr9);
+    if (SUCCEEDED(hr_co)) CoUninitialize();
+
+    /* msgbox: auto-dismissed MessageBoxW exercises layout() GuestScratch<MonInfo> + GetMonitorInfoW */
+    g_cbt_hook = SetWindowsHookExW(WH_CBT, msgbox_cbt_proc, NULL, GetCurrentThreadId());
+    CHECK(g_cbt_hook != NULL, "install WH_CBT hook for msgbox");
+    if (g_cbt_hook) {
+        SetLastError(0x11223344u);
+        int r = MessageBoxW(NULL, L"sib_p6_3", L"sib", MB_OK);
+        DWORD le = GetLastError();
+        UnhookWindowsHookEx(g_cbt_hook);
+        g_cbt_hook = NULL;
+        CHECK(r == IDOK && le != ERROR_NOACCESS,
+              "SIB-P6-3 msgbox MessageBoxW layout GuestScratch ok (r=%d le=%lu)", r, (unsigned long)le);
+    }
+}
+
 int main(void)
 {
     /* Shared non-executable PAGE_READWRITE page containing 'ret' (0xC3) */
@@ -725,6 +783,7 @@ int main(void)
     test_sib_p6_19_dbghelp_nx(nx_buf);
     test_comctl32_iml_callback_and_strip();
     test_dns_console_msi();
+    test_dshow_render_and_msgbox();
 
     VirtualFree(nx_buf, 0, MEM_RELEASE);
 

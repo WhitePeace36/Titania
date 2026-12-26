@@ -776,15 +776,15 @@ template <class T> struct DsrRefPtr {
     ~DsrRefPtr() { reset(); }
     DsrRefPtr &operator=(const DsrRefPtr &o) noexcept
     {
-        if (this != &o) { reset(); p = o.p; if (p) p->refs.fetch_add(1, std::memory_order_relaxed); }
+        if (p != o.p) { T *np = o.p; if (np) np->refs.fetch_add(1, std::memory_order_relaxed); reset(np); }
         return *this;
     }
     DsrRefPtr &operator=(DsrRefPtr &&o) noexcept
     {
-        if (this != &o) { reset(); p = o.p; o.p = nullptr; }
+        if (this != &o) { T *np = o.p; o.p = nullptr; reset(np); }
         return *this;
     }
-    void reset(T *raw = nullptr)
+    void reset(T *raw = nullptr) noexcept
     {
         T *old = p;
         p = raw;
