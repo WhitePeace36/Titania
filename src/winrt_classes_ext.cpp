@@ -611,7 +611,8 @@ static HRESULT read_ibuffer_bytes_into(IBuffer_ *buf, Fn &&fn)
     if (len == 0) return fn(nullptr, 0);
     if (len > kMaxWinRtBytes) return E_OUTOFMEMORY;
     void *ba_raw = nullptr;
-    { tt::AppCall app; hr = buf->QueryInterface(IID_IBufferByteAccess_, &ba_raw); }
+    GUID giid = IID_IBufferByteAccess_;
+    { tt::AppCall app; hr = buf->QueryInterface(giid, &ba_raw); }
     if (hr < 0 || !ba_raw) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(ba_raw, 4, true)) {
         if (tt_probe_com_iface(ba_raw, 3, true)) { tt::AppCall app; static_cast<tt::IUnknown *>(ba_raw)->Release(); }
@@ -2027,7 +2028,8 @@ static void close_and_release_stream(tt::IInspectable *s)
         tt::UnwindUndo s_undo(s, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
         IClosable_ *cl = nullptr;
         HRESULT qhr = E_FAIL;
-        { tt::AppCall app; qhr = s->QueryInterface(IID_IClosable_, (void **)&cl); }
+        GUID giid = IID_IClosable_;
+        { tt::AppCall app; qhr = s->QueryInterface(giid, (void **)&cl); }
         if (qhr >= 0 && cl) {
             if (tt_probe_com_iface(cl, 7, true)) {
                 tt::UnwindUndo cl_undo(cl, [](void *p) { tt::com_release_safe(static_cast<IClosable_ *>(p)); });
@@ -2363,7 +2365,8 @@ public:
         if (pending.size()) {
             IOutputStream_wr_ *os = nullptr;
             HRESULT qhr = E_FAIL;
-            { tt::AppCall app; qhr = stm->QueryInterface(IID_IOutputStream_wr_, (void **)&os); }
+            GUID g_os = IID_IOutputStream_wr_;
+            { tt::AppCall app; qhr = stm->QueryInterface(g_os, (void **)&os); }
             if (qhr >= 0 && os) {
                 refs.hold(os, [](void *p) { tt::com_release_safe(static_cast<IOutputStream_wr_ *>(p)); });
                 if (!tt_probe_com_iface(os, 8, true)) {
@@ -2384,9 +2387,10 @@ public:
                             } else {
                                 refs.hold(wop, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
                                 static constexpr GUID kIID_IAsyncOpProgU32 = { 0xeccb574a, 0xc684, 0x5572, { 0xa6,0x79,0x6b,0x08,0x42,0xcf,0xb5,0x7f } };
+                                GUID g_op32 = kIID_IAsyncOpProgU32;
                                 IAsyncOpProgU32_dw_ *op32 = nullptr;
                                 HRESULT qop = E_FAIL;
-                                { tt::AppCall app; qop = wop->QueryInterface(kIID_IAsyncOpProgU32, (void **)&op32); }
+                                { tt::AppCall app; qop = wop->QueryInterface(g_op32, (void **)&op32); }
                                 if (qop >= 0 && op32) {
                                     refs.hold(op32, [](void *p) { tt::com_release_safe(static_cast<IAsyncOpProgU32_dw_ *>(p)); });
                                     if (tt_probe_com_iface(op32, 11, true)) {
@@ -2402,7 +2406,8 @@ public:
                                 } else {
                                     IAsyncInfo_ *ai = nullptr;
                                     HRESULT qai = E_FAIL;
-                                    { tt::AppCall app; qai = wop->QueryInterface(IID_IAsyncInfo_, (void **)&ai); }
+                                    GUID g_ai = IID_IAsyncInfo_;
+                                    { tt::AppCall app; qai = wop->QueryInterface(g_ai, (void **)&ai); }
                                     if (qai >= 0 && ai) {
                                         refs.hold(ai, [](void *p) { tt::com_release_safe(static_cast<IAsyncInfo_ *>(p)); });
                                         if (tt_probe_com_iface(ai, 9, true)) {
@@ -2449,7 +2454,8 @@ public:
         HRESULT fhr = S_OK;
         IOutputStream_wr_ *os = nullptr;
         HRESULT qhr = E_FAIL;
-        { tt::AppCall app; qhr = stm->QueryInterface(IID_IOutputStream_wr_, (void **)&os); }
+        GUID g_os = IID_IOutputStream_wr_;
+        { tt::AppCall app; qhr = stm->QueryInterface(g_os, (void **)&os); }
         if (qhr >= 0 && os) {
             refs.hold(os, [](void *p) { tt::com_release_safe(static_cast<IOutputStream_wr_ *>(p)); });
             if (!tt_probe_com_iface(os, 8, true)) {
@@ -2464,7 +2470,8 @@ public:
                         refs.hold(fop, [](void *p) { tt::com_release_safe(static_cast<tt::IInspectable *>(p)); });
                         IAsyncInfo_ *ai = nullptr;
                         HRESULT qai = E_FAIL;
-                        { tt::AppCall app; qai = fop->QueryInterface(IID_IAsyncInfo_, (void **)&ai); }
+                        GUID g_ai = IID_IAsyncInfo_;
+                        { tt::AppCall app; qai = fop->QueryInterface(g_ai, (void **)&ai); }
                         if (qai >= 0 && ai) {
                             refs.hold(ai, [](void *p) { tt::com_release_safe(static_cast<IAsyncInfo_ *>(p)); });
                             if (tt_probe_com_iface(ai, 9, true)) {
@@ -7789,7 +7796,8 @@ static HRESULT validate_additional_props(tt::IInspectable *props_unk, std::vecto
     if (!tt_probe_com_iface(props_unk, 3, true)) return E_INVALIDARG;
     IIterable_<HSTRING> *iterable = nullptr;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = props_unk->QueryInterface(IID_IIterable_HSTRING, (void **)&iterable); }
+    GUID giid = IID_IIterable_HSTRING;
+    { tt::AppCall app; hr = props_unk->QueryInterface(giid, (void **)&iterable); }
     if (hr < 0 || !iterable) return E_INVALIDARG;
     if (!tt_probe_com_iface(iterable, 7, true)) {
         if (tt_probe_com_iface(iterable, 3, true)) { tt::AppCall app; iterable->Release(); }
@@ -8095,21 +8103,48 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         }
         if (drop) drop->drop();
     }
+    static inline bool cond_wait_look_ns(pthread_cond_t *cv, pthread_mutex_t *mu, int64_t deadline_ns = -1)
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t now = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+        int64_t until = now + 50000000LL;
+        if (deadline_ns >= 0) {
+            if (now >= deadline_ns) return false;
+            if (deadline_ns < until) until = deadline_ns;
+        }
+        ts = { (time_t)(until / 1000000000LL), (long)(until % 1000000000LL) };
+        tt_nosuspend_enter();
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, &ts);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+        tt_nosuspend_leave();
+        return true;
+    }
     static void fire_handlers(Core *c, std::vector<HandlerEntry> Core::*member, tt::IInspectable *sender, tt::IInspectable *arg)
     {
-        std::vector<HandlerBox *> snap;
+        auto *snap = new (std::nothrow) std::vector<HandlerBox *>();
+        if (!snap) return;
+        tt::UnwindUndo snap_u(snap, [](void *p) { delete static_cast<std::vector<HandlerBox *> *>(p); });
         {
             tt::ScopedLock l(c->mu);
             for (const auto &e : c->*member) {
-                if (e.box) { e.box->retain(); snap.push_back(e.box); }
+                if (e.box) { e.box->retain(); snap->push_back(e.box); }
             }
         }
-        tt::CallRefs refs;
-        for (auto *b : snap) refs.hold(b, [](void *p) { static_cast<HandlerBox *>(p)->drop(); });
-        for (auto *b : snap) {
-            if (b->ptr && tt_probe_com_iface(b->ptr, 4, true)) { tt::AppCall app; b->ptr->Invoke(sender, arg); }
-            refs.undo(b);
+        {
+            tt::CallRefs refs;
+            for (auto *b : *snap) refs.hold(b, [](void *p) { static_cast<HandlerBox *>(p)->drop(); });
+            for (size_t i = 0; i < snap->size(); i++) {
+                HandlerBox *b = (*snap)[i];
+                if (b->ptr && tt_probe_com_iface(b->ptr, 4, true)) { tt::AppCall app; b->ptr->Invoke(sender, arg); }
+                refs.undo(b);
+            }
         }
+        snap_u.end();
+        delete snap;
     }
     static void end_worker_cb_plain(void *p)
     {
@@ -8152,39 +8187,44 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         {
             tt::ScopedLock l(core->mu);
             while (!core->worker_ready && !core->destroyed && !tt_process_only_exiter())
-                pthread_cond_wait(&core->cv, &core->mu);
+                cond_wait_look_ns(&core->cv, &core->mu);
         }
 
         /* Brief window so an immediate Stop() sees Started -> Stopped directly without racing EnumerationCompleted */
         bool stopped_early = false;
         {
             tt::ScopedLock l(core->mu);
-            struct timespec dl{};
-            clock_gettime(CLOCK_MONOTONIC, &dl);
-            dl.tv_nsec += 15000000L;
-            if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-            while (!core->stop_req && !core->destroyed) {
-                int rc = pthread_cond_clockwait(&core->cv, &core->mu, CLOCK_MONOTONIC, &dl);
-                if (rc == ETIMEDOUT) break;
-                if (rc == EINTR) continue;
+            struct timespec now_ts{};
+            clock_gettime(CLOCK_MONOTONIC, &now_ts);
+            int64_t dl_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec + 15000000LL;
+            while (!core->stop_req && !core->destroyed && !tt_process_only_exiter()) {
+                if (!cond_wait_look_ns(&core->cv, &core->mu, dl_ns)) break;
             }
-            stopped_early = core->stop_req || core->destroyed;
+            stopped_early = core->stop_req || core->destroyed || tt_process_only_exiter();
         }
 
         if (!stopped_early) {
-            AqsParseResult pr = parse_aqs_filter(core->filter_str);
-            std::vector<DeviceInformationImpl *> devs;
-            if (pr.hr == S_OK && !pr.ws_only)
-                enum_winrt_devices(core->kind, pr.expr.get(), core->extra_props, devs);
-            {
-                tt::CallRefs drefs;
-                for (auto *d : devs) drefs.hold(d);
-                for (auto *d : devs) {
-                    bool abort = false;
-                    { tt::ScopedLock l(core->mu); abort = core->stop_req || core->destroyed; }
-                    if (!abort) fire_with_self(core, &Core::added, d);
-                    drefs.undo(d);
+            auto *devs = new (std::nothrow) std::vector<DeviceInformationImpl *>();
+            if (devs) {
+                tt::UnwindUndo devs_u(devs, [](void *p) { delete static_cast<std::vector<DeviceInformationImpl *> *>(p); });
+                {
+                    AqsParseResult pr = parse_aqs_filter(core->filter_str);
+                    if (pr.hr == S_OK && !pr.ws_only)
+                        enum_winrt_devices(core->kind, pr.expr.get(), core->extra_props, *devs);
                 }
+                {
+                    tt::CallRefs drefs;
+                    for (auto *d : *devs) drefs.hold(d);
+                    for (size_t i = 0; i < devs->size(); i++) {
+                        auto *d = (*devs)[i];
+                        bool abort = false;
+                        { tt::ScopedLock l(core->mu); abort = core->stop_req || core->destroyed; }
+                        if (!abort) fire_with_self(core, &Core::added, d);
+                        drefs.undo(d);
+                    }
+                }
+                devs_u.end();
+                delete devs;
             }
             bool do_enum_done = false;
             {
@@ -8198,7 +8238,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             {
                 tt::ScopedLock l(core->mu);
                 while (!core->stop_req && !core->destroyed && !tt_process_only_exiter())
-                    pthread_cond_wait(&core->cv, &core->mu);
+                    cond_wait_look_ns(&core->cv, &core->mu);
             }
         }
 
@@ -8296,7 +8336,7 @@ public:
                 tt::ScopedLock l(c->mu);
                 while (__atomic_load_n(&c->worker_cb_active, __ATOMIC_ACQUIRE) &&
                        c->worker_tid != me && !tt_process_only_exiter())
-                    pthread_cond_wait(&c->cv, &c->mu);
+                    cond_wait_look_ns(&c->cv, &c->mu);
             }
             c->release();
         }
@@ -11465,7 +11505,8 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
         self_pin.hold(this);
         IStorageItem_pm_ *dst_item = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = dst->QueryInterface(IID_IStorageItem_pm_, (void **)&dst_item); }
+        GUID giid = IID_IStorageItem_pm_;
+        { tt::AppCall app; qhr = dst->QueryInterface(giid, (void **)&dst_item); }
         if (qhr < 0 || !dst_item) return E_INVALIDARG;
         HSTRING dp = nullptr;
         if (tt_probe_com_iface(dst_item, 13, true)) {
@@ -11594,7 +11635,8 @@ public:
         self_pin.hold(this);
         IStorageItem_pm_ *di = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = dst->QueryInterface(IID_IStorageItem_pm_, (void **)&di); }
+        GUID giid = IID_IStorageItem_pm_;
+        { tt::AppCall app; hr = dst->QueryInterface(giid, (void **)&di); }
         if (hr < 0 || !di) return E_INVALIDARG;
         HSTRING dp = nullptr;
         if (tt_probe_com_iface(di, 13, true)) {
@@ -11629,7 +11671,8 @@ public:
         self_pin.hold(this);
         IStorageItem_pm_ *di = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = dst->QueryInterface(IID_IStorageItem_pm_, (void **)&di); }
+        GUID giid = IID_IStorageItem_pm_;
+        { tt::AppCall app; hr = dst->QueryInterface(giid, (void **)&di); }
         if (hr < 0 || !di) return E_INVALIDARG;
         HSTRING dp = nullptr;
         if (tt_probe_com_iface(di, 13, true)) {
@@ -12504,7 +12547,8 @@ public:
             return E_INVALIDARG;
         IUriRuntimeClass_ *u = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = uri->QueryInterface(IID_IUriRuntimeClass_, (void **)&u); }
+        GUID giid = IID_IUriRuntimeClass_;
+        { tt::AppCall app; qhr = uri->QueryInterface(giid, (void **)&u); }
         HRESULT ext_hr = (HRESULT)0x80070002; /* ERROR_FILE_NOT_FOUND */
         if (qhr >= 0 && u) {
             tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<IUriRuntimeClass_ *>(p)); });
@@ -12586,7 +12630,8 @@ public:
         if (!uri || !tt_probe_com_iface(uri, 1, true)) return E_INVALIDARG;
         IUriRuntimeClass_ *u = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = uri->QueryInterface(IID_IUriRuntimeClass_, (void **)&u); }
+        GUID giid = IID_IUriRuntimeClass_;
+        { tt::AppCall app; qhr = uri->QueryInterface(giid, (void **)&u); }
         HRESULT ext_hr = (HRESULT)0x80070002; /* ERROR_FILE_NOT_FOUND */
         if (qhr >= 0 && u) {
             tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<IUriRuntimeClass_ *>(p)); });
@@ -12843,7 +12888,8 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
             tt::UnwindUndo res_u(result, [](void *p) { delete static_cast<std::map<std::u16string, int32_t> *>(p); });
             IIterable_<HSTRING> *iterable = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = caps->QueryInterface(IID_IIterable_HSTRING, (void **)&iterable); }
+            GUID giid = IID_IIterable_HSTRING;
+            { tt::AppCall app; qhr = caps->QueryInterface(giid, (void **)&iterable); }
             if (qhr >= 0 && iterable) {
                 IIterator_<HSTRING> *it = nullptr;
                 if (tt_probe_com_iface(iterable, 7, true)) {
@@ -17250,7 +17296,8 @@ static HRESULT create_buffer_copy_from_memory_buffer(tt::IInspectable *input, IB
     if (!input || !tt_probe_com_iface(input, 3, true)) return E_INVALIDARG;
     IMemoryBuffer_ *mb = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = input->QueryInterface(IID_IMemoryBuffer_, (void **)&mb); }
+    GUID g_mb = IID_IMemoryBuffer_;
+    { tt::AppCall app; hr = input->QueryInterface(g_mb, (void **)&mb); }
     if (hr < 0 || !mb) return E_INVALIDARG;
     tt::CallRefs refs;
     refs.hold(mb, [](void *p) { tt::com_release_safe(static_cast<IMemoryBuffer_ *>(p)); });
@@ -17266,7 +17313,8 @@ static HRESULT create_buffer_copy_from_memory_buffer(tt::IInspectable *input, IB
     if (!tt_probe_com_iface(ref, 3, true)) return E_INVALIDARG;
     refs.hold(ref, [](void *p) { tt::com_release_safe(static_cast<IMemoryBufferReference_ *>(p)); });
     IMemoryBufferByteAccess_ *ba = nullptr;
-    { tt::AppCall app; hr = ref->QueryInterface(IID_IMemoryBufferByteAccess_, (void **)&ba); }
+    GUID g_ba = IID_IMemoryBufferByteAccess_;
+    { tt::AppCall app; hr = ref->QueryInterface(g_ba, (void **)&ba); }
     if (hr < 0 || !ba) return hr < 0 ? hr : E_NOINTERFACE;
     refs.hold(ba, [](void *p) { tt::com_release_safe(static_cast<IMemoryBufferByteAccess_ *>(p)); });
     uint8_t *ptr = nullptr;
@@ -17305,7 +17353,8 @@ static HRESULT create_memory_buffer_over_ibuffer(IBuffer_ *input, tt::IInspectab
     uint32_t span = len > 0 ? len : cap;
     if (span > kMaxWinRtBytes) return E_OUTOFMEMORY;
     IBufferByteAccess_ *ba = nullptr;
-    { tt::AppCall app; hr = input->QueryInterface(IID_IBufferByteAccess_, (void **)&ba); }
+    GUID g_ba = IID_IBufferByteAccess_;
+    { tt::AppCall app; hr = input->QueryInterface(g_ba, (void **)&ba); }
     if (hr < 0 || !ba) return hr < 0 ? hr : E_NOINTERFACE;
     uint8_t *ptr = nullptr;
     if (tt_probe_com_iface(ba, 4, true)) {
@@ -18358,7 +18407,8 @@ public:
         if (count > kMaxWinRtBytes) return E_OUTOFMEMORY;
         IInputStream_mem_ *is = nullptr;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = stm->QueryInterface(IID_IInputStream_mem_, (void **)&is); }
+        GUID giid = IID_IInputStream_mem_;
+        { tt::AppCall app; hr = stm->QueryInterface(giid, (void **)&is); }
         refs.undo(stm);
         if (hr < 0 || !is) return hr < 0 ? hr : E_NOINTERFACE;
         refs.hold(is, [](void *p) { tt::com_release_safe(static_cast<IInputStream_mem_ *>(p)); });
@@ -18969,7 +19019,8 @@ static bool xml_unbox_opt_string(tt::IInspectable *v, std::u16string &out)
     if (!tt_probe_com_iface(v, 3, true)) return false;
     IPropertyValue_ *pv = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = v->QueryInterface(IID_IPropertyValue_, (void **)&pv); }
+    GUID giid = IID_IPropertyValue_;
+    { tt::AppCall app; hr = v->QueryInterface(giid, (void **)&pv); }
     if (hr < 0 || !pv) return false;
     HSTRING h = nullptr;
     if (tt_probe_com_iface(pv, 21, true)) {
@@ -20427,7 +20478,8 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             SelfPin self_pin(static_cast<IXmlDocument_dom_ *>(outer));
             IStorageItem_pm_ *si = nullptr;
             HRESULT hr = E_NOINTERFACE;
-            { tt::AppCall app; hr = file->QueryInterface(IID_IStorageItem_pm_, (void **)&si); }
+            GUID giid = IID_IStorageItem_pm_;
+            { tt::AppCall app; hr = file->QueryInterface(giid, (void **)&si); }
             if (hr < 0 || !si) return E_INVALIDARG;
             HSTRING hp = nullptr;
             if (tt_probe_com_iface(si, 13, true)) {
@@ -22114,7 +22166,8 @@ static WINAPI HRESULT tt_xaml_GetDependencyObjectAddress(tt::IUnknown *obj, uint
     if (!obj || !tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
     void *canon = nullptr;
     HRESULT qhr = E_FAIL;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IUnknown, &canon); }
+    GUID giid = IID_IUnknown;
+    { tt::AppCall app; qhr = obj->QueryInterface(giid, &canon); }
     if (qhr == S_OK && canon) {
         *address = (uint64_t)(uintptr_t)canon;
         if (tt_probe_com_iface(canon, 3, true)) { tt::AppCall app; static_cast<tt::IUnknown *>(canon)->Release(); }

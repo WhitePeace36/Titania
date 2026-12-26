@@ -23,6 +23,7 @@
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/try_shared.h"
 #include "util/tpm.h"
@@ -3578,36 +3579,65 @@ public:
             std::vector<int32_t> i32s;
             std::vector<std::string> strs;
         };
-        std::string my_cls;
-        LONG my_genus;
-        std::vector<prop_snap> my_props;
+        struct CmpSnap {
+            std::string cls;
+            LONG genus = 0;
+            std::vector<prop_snap> props;
+            VARIANT ov, mv;
+            CmpSnap() { tt_VariantInit(&ov); tt_VariantInit(&mv); }
+            static void cleanup(void *x)
+            {
+                auto *s = static_cast<CmpSnap *>(x);
+                if (!s) return;
+                if (!tt_unwind_ending) { tt_VariantClear(&s->mv); tt_VariantClear(&s->ov); }
+                delete s;
+            }
+        };
+        struct CmpSnapGuard {
+            CmpSnap *p;
+            tt::UnwindUndo undo;
+            __attribute__((always_inline)) explicit CmpSnapGuard(CmpSnap *x) : p(x), undo(x, CmpSnap::cleanup) {}
+            __attribute__((always_inline)) ~CmpSnapGuard()
+            {
+                undo.end();
+                tt_VariantClear(&p->mv);
+                tt_VariantClear(&p->ov);
+                delete p;
+            }
+            CmpSnapGuard(const CmpSnapGuard &) = delete;
+            CmpSnapGuard &operator=(const CmpSnapGuard &) = delete;
+        };
+        auto *snap = new (std::nothrow) CmpSnap();
+        if (!snap) return WBEM_E_OUT_OF_MEMORY;
+        CmpSnapGuard snap_g(snap);
         lock_obj();
-        my_cls = o_.cls;
-        my_genus = o_.genus;
-        my_props.reserve(o_.props.size());
+        snap->cls = o_.cls;
+        snap->genus = o_.genus;
+        snap->props.reserve(o_.props.size());
         for (const prop &p : o_.props)
-            my_props.push_back({ p.name, p.cim, p.s, p.n, p.null, p.d, p.bytes, p.i32s, p.strs });
+            snap->props.push_back({ p.name, p.cim, p.s, p.n, p.null, p.d, p.bytes, p.i32s, p.strs });
         unlock_obj();
 
-        VARIANT vc; tt_VariantInit(&vc);
-        HRESULT ghr = wmi_guest_get(other, u"__CLASS", &vc);
+        HRESULT ghr = wmi_guest_get(other, u"__CLASS", &snap->ov);
         if (FAILED(ghr)) return WBEM_S_DIFFERENT;
-        std::string ocls = vc.vt == VT_BSTR ? u8(vc.bstrVal) : "";
-        tt_VariantClear(&vc);
-        if (!ieq(my_cls, ocls)) return WBEM_S_DIFFERENT;
+        bool cls_ok = false;
+        {
+            std::string ocls = snap->ov.vt == VT_BSTR ? u8(snap->ov.bstrVal) : "";
+            cls_ok = ieq(snap->cls, ocls);
+        }
+        tt_VariantClear(&snap->ov);
+        if (!cls_ok) return WBEM_S_DIFFERENT;
 
-        VARIANT vg; tt_VariantInit(&vg);
-        ghr = wmi_guest_get(other, u"__GENUS", &vg);
+        ghr = wmi_guest_get(other, u"__GENUS", &snap->ov);
         if (SUCCEEDED(ghr)) {
-            bool match_g = (vg.vt != VT_I4) || (vg.lVal == my_genus);
-            tt_VariantClear(&vg);
+            bool match_g = (snap->ov.vt != VT_I4) || (snap->ov.lVal == snap->genus);
+            tt_VariantClear(&snap->ov);
             if (!match_g) return WBEM_S_DIFFERENT;
         }
-        VARIANT vp; tt_VariantInit(&vp);
-        ghr = wmi_guest_get(other, u"__PROPERTY_COUNT", &vp);
+        ghr = wmi_guest_get(other, u"__PROPERTY_COUNT", &snap->ov);
         if (SUCCEEDED(ghr)) {
-            bool match_c = (vp.vt != VT_I4) || ((size_t)vp.lVal == my_props.size());
-            tt_VariantClear(&vp);
+            bool match_c = (snap->ov.vt != VT_I4) || ((size_t)snap->ov.lVal == snap->props.size());
+            tt_VariantClear(&snap->ov);
             if (!match_c) return WBEM_S_DIFFERENT;
         }
 
@@ -3655,12 +3685,16 @@ public:
             return true;
         };
 
-        for (const prop_snap &ps : my_props) {
-            prop tmp = { ps.name, ps.cim, ps.s, ps.n, ps.null, ps.d, {}, 0, false, ps.bytes, ps.i32s, ps.strs };
-            VARIANT ov; tt_VariantInit(&ov);
-            ghr = wmi_guest_get_u8(other, ps.name, &ov);
+        for (size_t idx = 0; idx < snap->props.size(); idx++) {
+            const prop_snap &ps = snap->props[idx];
+            ghr = wmi_guest_get_u8(other, ps.name, &snap->ov);
             if (FAILED(ghr)) return WBEM_S_DIFFERENT;
-            VARIANT mv; fill_variant(tmp, &mv);
+            {
+                prop tmp = { ps.name, ps.cim, ps.s, ps.n, ps.null, ps.d, {}, 0, false, ps.bytes, ps.i32s, ps.strs };
+                fill_variant(tmp, &snap->mv);
+            }
+            VARIANT &mv = snap->mv;
+            VARIANT &ov = snap->ov;
             bool same = (mv.vt == ov.vt);
             if (same) {
                 if (mv.vt & VT_ARRAY) {
@@ -3678,10 +3712,14 @@ public:
                     case VT_UNKNOWN: {
                         if (mv.punkVal == ov.punkVal) { same = true; break; }
                         if (!mv.punkVal || !ov.punkVal) { same = false; break; }
+                        tt::CallRefs qrefs;
                         IWbemClassObject *ma = nullptr, *oa = nullptr;
                         HRESULT q1 = E_NOINTERFACE, q2 = E_NOINTERFACE;
-                        if (tt_probe_com_iface(mv.punkVal, 3, true)) { tt::AppCall app; q1 = mv.punkVal->QueryInterface(IID_IWbemClassObject, (void **)&ma); }
-                        if (tt_probe_com_iface(ov.punkVal, 3, true)) { tt::AppCall app; q2 = ov.punkVal->QueryInterface(IID_IWbemClassObject, (void **)&oa); }
+                        GUID giid = IID_IWbemClassObject;
+                        if (tt_probe_com_iface(mv.punkVal, 3, true)) { tt::AppCall app; q1 = mv.punkVal->QueryInterface(giid, (void **)&ma); }
+                        if (SUCCEEDED(q1) && ma) qrefs.hold(ma, [](void *p) { tt::com_release_safe(static_cast<IWbemClassObject *>(p)); });
+                        if (tt_probe_com_iface(ov.punkVal, 3, true)) { tt::AppCall app; q2 = ov.punkVal->QueryInterface(giid, (void **)&oa); }
+                        if (SUCCEEDED(q2) && oa) qrefs.hold(oa, [](void *p) { tt::com_release_safe(static_cast<IWbemClassObject *>(p)); });
                         if (SUCCEEDED(q1) && SUCCEEDED(q2) && ma && oa && tt_probe_com_iface(ma, 17, true)) {
                             HRESULT chr;
                             { tt::AppCall app; chr = ma->CompareTo(flags, oa); }
@@ -3689,8 +3727,6 @@ public:
                         } else {
                             same = false;
                         }
-                        if (ma && tt_probe_com_iface(ma, 3, true)) { tt::AppCall app; ma->Release(); }
-                        if (oa && tt_probe_com_iface(oa, 3, true)) { tt::AppCall app; oa->Release(); }
                         break;
                     }
                     default:      same = false; break;
@@ -3805,24 +3841,23 @@ public:
     }
     HRESULT WINAPI WritePropertyValue(LONG handle, LONG num_bytes, const BYTE *data) override
     {
-        constexpr LONG MAX_WMI_PROP_BYTES = 16 << 20;
-        if (num_bytes < 0 || num_bytes > MAX_WMI_PROP_BYTES ||
-            (num_bytes > 0 && (!data || !tt_mem_readable(data, (size_t)num_bytes))))
+        if (num_bytes < 0 || (num_bytes > 0 && (!data || !tt_mem_readable(data, (size_t)num_bytes))))
             return WBEM_E_INVALID_PARAMETER;
-        std::vector<BYTE> local_data;
-        if (num_bytes > 0) local_data.assign(data, data + (size_t)num_bytes);
+        tt::TryBuf local_data;
+        if (num_bytes > 0) {
+            WCHAR nul = 0;
+            if (!local_data.append(data, (size_t)num_bytes) || !local_data.append(&nul, sizeof(nul)))
+                return WBEM_E_OUT_OF_MEMORY;
+        }
         lock_obj();
         prop *pp = find_by_handle_mut_locked(handle);
         if (!pp) { unlock_obj(); return WBEM_E_INVALID_HANDLE_REQUEST; }
         prop &p = *pp;
         if (num_bytes == 0) { p.null = true; p.s.clear(); p.n = 0; p.d = 0.0; unlock_obj(); return S_OK; }
-        const BYTE *src = local_data.data();
+        const BYTE *src = reinterpret_cast<const BYTE *>(local_data.data());
         if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE) {
             if (num_bytes < 2 || (num_bytes & 1)) { unlock_obj(); return WBEM_E_INVALID_PARAMETER; }
-            size_t chars = (size_t)num_bytes / 2;
-            std::vector<WCHAR> tmp(chars + 1, 0);
-            memcpy(tmp.data(), src, (size_t)num_bytes);
-            p.s = u8(tmp.data());
+            p.s = u8(reinterpret_cast<const WCHAR *>(src));
             p.null = false;
             unlock_obj();
             return S_OK;
@@ -5973,12 +6008,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemObjectSink }); }
     HRESULT WINAPI Indicate(LONG count, IWbemClassObject **objs) override
     {
+        SelfPin<SinkStub> pin(this);
         if (!tt_probe_com_iface(inner_, 5, true)) return WBEM_E_FAILED;
         tt::AppCall app;
         return inner_->Indicate(count, objs);
     }
     HRESULT WINAPI SetStatus(LONG flags, HRESULT hr, BSTR param, IWbemClassObject *obj) override
     {
+        SelfPin<SinkStub> pin(this);
         if (!tt_probe_com_iface(inner_, 5, true)) return WBEM_E_FAILED;
         tt::AppCall app;
         return inner_->SetStatus(flags, hr, param, obj);
@@ -5998,7 +6035,8 @@ public:
         if (!object || !tt_probe_com_iface(object, 3, true)) return WBEM_E_INVALID_PARAMETER;
         IWbemObjectSink *sink = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = object->QueryInterface(IID_IWbemObjectSink, (void **)&sink); }
+        GUID giid = IID_IWbemObjectSink;
+        { tt::AppCall app; qhr = object->QueryInterface(giid, (void **)&sink); }
         if (SUCCEEDED(qhr) && sink) {
             tt::CallRefs refs;
             refs.hold(sink, [](void *p) { tt::com_release_safe(static_cast<IWbemObjectSink *>(p)); });
@@ -6072,24 +6110,25 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemHiPerfEnum }); }
     HRESULT WINAPI AddObjects(LONG flags, ULONG count, LONG *ids, IWbemObjectAccess **objs) override
     {
-        constexpr ULONG MAX_HIPERF_BATCH = 65536;
-        if (flags != 0 || count > MAX_HIPERF_BATCH || (count && (!ids || !objs))) return WBEM_E_INVALID_PARAMETER;
-        if (count && (!tt_mem_readable(ids, (size_t)count * sizeof(LONG)) ||
-                      !tt_mem_readable(objs, (size_t)count * sizeof(IWbemObjectAccess *))))
+        if (flags != 0 || (count && (!ids || !objs))) return WBEM_E_INVALID_PARAMETER;
+        if (count && (!tt_probe_read_array(ids, count, sizeof(LONG)) ||
+                      !tt_probe_read_array(objs, count, sizeof(IWbemObjectAccess *))))
             return WBEM_E_INVALID_PARAMETER;
         SelfPin<HiPerfEnum> self_pin(this);
         struct AddState {
-            std::vector<LONG> ids;
-            std::vector<IWbemObjectAccess *> objs;
-            std::vector<WmiBox<IWbemObjectAccess> *> boxes;
+            LONG *ids = nullptr;
+            IWbemObjectAccess **objs = nullptr;
+            WmiBox<IWbemObjectAccess> **boxes = nullptr;
+            ULONG nboxes = 0;
             void drain_boxes()
             {
-                while (!boxes.empty()) {
-                    auto *b = boxes.back();
-                    boxes.pop_back();
+                while (nboxes) {
+                    auto *b = boxes[--nboxes];
+                    boxes[nboxes] = nullptr;
                     if (b) b->release();
                 }
             }
+            ~AddState() { free(ids); free(objs); free(boxes); }
             static void cleanup(void *p)
             {
                 auto *st = static_cast<AddState *>(p);
@@ -6102,8 +6141,22 @@ public:
         if (!st) return E_OUTOFMEMORY;
         tt::UnwindUndo st_undo(st, AddState::cleanup);
         if (count) {
-            st->ids.assign(ids, ids + count);
-            st->objs.assign(objs, objs + count);
+            size_t id_bytes = 0, obj_bytes = 0, box_bytes = 0;
+            if (!tt::checked_mul((size_t)count, sizeof(LONG), &id_bytes) ||
+                !tt::checked_mul((size_t)count, sizeof(IWbemObjectAccess *), &obj_bytes) ||
+                !tt::checked_mul((size_t)count, sizeof(WmiBox<IWbemObjectAccess> *), &box_bytes)) {
+                st_undo.back(); st_undo.end(); delete st;
+                return E_OUTOFMEMORY;
+            }
+            st->ids = (LONG *)malloc(id_bytes);
+            st->objs = (IWbemObjectAccess **)malloc(obj_bytes);
+            st->boxes = (WmiBox<IWbemObjectAccess> **)calloc(count, sizeof(WmiBox<IWbemObjectAccess> *));
+            if (!st->ids || !st->objs || !st->boxes) {
+                st_undo.back(); st_undo.end(); delete st;
+                return E_OUTOFMEMORY;
+            }
+            memcpy(st->ids, ids, id_bytes);
+            memcpy(st->objs, objs, obj_bytes);
         }
         for (ULONG i = 0; i < count; i++) {
             if (!st->objs[i] || !tt_probe_com_iface(st->objs[i], 3, true)) {
@@ -6113,7 +6166,6 @@ public:
                 return WBEM_E_INVALID_PARAMETER;
             }
         }
-        st->boxes.reserve(count);
         for (ULONG i = 0; i < count; i++) {
             WmiBox<IWbemObjectAccess> *b = WmiBox<IWbemObjectAccess>::make(st->objs[i]);
             if (!b) {
@@ -6123,7 +6175,7 @@ public:
                 delete st;
                 return E_OUTOFMEMORY;
             }
-            st->boxes.push_back(b);
+            st->boxes[st->nboxes++] = b;
         }
         HRESULT hr = S_OK;
         pthread_mutex_lock(&lock_);
@@ -6143,11 +6195,12 @@ public:
     }
     HRESULT WINAPI RemoveObjects(LONG flags, ULONG count, LONG *ids) override
     {
-        constexpr ULONG MAX_HIPERF_BATCH = 65536;
-        if (flags != 0 || count > MAX_HIPERF_BATCH || (count && (!ids || !tt_mem_readable(ids, (size_t)count * sizeof(LONG)))))
+        if (flags != 0 || (count && (!ids || !tt_probe_read_array(ids, count, sizeof(LONG)))))
             return WBEM_E_INVALID_PARAMETER;
-        std::vector<LONG> local_ids;
-        if (count) local_ids.assign(ids, ids + count);
+        tt::TryBuf local_buf;
+        if (count && !local_buf.append(ids, (size_t)count * sizeof(LONG)))
+            return E_OUTOFMEMORY;
+        const LONG *local_ids = reinterpret_cast<const LONG *>(local_buf.data());
         std::vector<WmiBox<IWbemObjectAccess> *> doomed;
         pthread_mutex_lock(&lock_);
         for (ULONG i = 0; i < count; i++) {

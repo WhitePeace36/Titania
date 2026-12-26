@@ -1304,7 +1304,8 @@ static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx
     }
     {
         tt::UnwindUndo cf_undo(cf, [](void *p) { tt_com_safe_release(p); });
-        { tt::AppCall app; hr = cf->CreateInstance(outer, iid, out); }
+        GUID giid = iid;
+        { tt::AppCall app; hr = cf->CreateInstance(outer, giid, out); }
         cf_undo.end();
         tt_com_safe_release(cf);
     }
@@ -1363,7 +1364,7 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
     if (!n || !r || !clsid || !tt_mem_readable(clsid, sizeof(GUID))) return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) return CO_E_NOTINITIALIZED;
-    if (n > 0x100000u || !tt_mem_writable(r, (size_t)n * sizeof(MULTI_QI))) return E_INVALIDARG;
+    if (!tt_probe_write_array(r, n, sizeof(MULTI_QI))) return E_INVALIDARG;
     GUID local_clsid;
     memcpy(&local_clsid, clsid, sizeof(GUID));
     if (local_clsid == CLSID_GlobalOptions && outer) return E_INVALIDARG;
@@ -1372,7 +1373,9 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
     MqiSnap *snaps = stack_snaps;
     tt::CallRefs refs;
     if (n > 16) {
-        snaps = (MqiSnap *)malloc((size_t)n * sizeof(MqiSnap));
+        size_t snaps_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(MqiSnap), &snaps_bytes)) return E_OUTOFMEMORY;
+        snaps = (MqiSnap *)malloc(snaps_bytes);
         if (!snaps) return E_OUTOFMEMORY;
         refs.hold(snaps, free);
     }
@@ -1432,8 +1435,9 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
         if (!tt_probe_com_slots(obj, { 0 })) {
             qhr = E_FAIL;
         } else {
+            GUID giid = snaps[i].iid;
             tt::AppCall app;
-            qhr = obj->QueryInterface(snaps[i].iid, &itf);
+            qhr = obj->QueryInterface(giid, &itf);
         }
         r[i].hr = qhr;
         r[i].itf = itf;
@@ -1668,6 +1672,16 @@ public:
         AddRef();
         tt::CallRefs refs;
         refs.hold(static_cast<IEnumMoniker *>(this));
+        IMoniker *stack_got[16];
+        IMoniker **got = stack_got;
+        if (n > 16) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)n, sizeof(IMoniker *), &bytes)) return E_OUTOFMEMORY;
+            got = (IMoniker **)malloc(bytes);
+            if (!got) return E_OUTOFMEMORY;
+            refs.hold(got, free);
+        }
+        size_t saved_pos = pos_;
         ULONG k = 0;
         while (k < n && pos_ < items_.size()) {
             IMoniker *m = items_[pos_++];
@@ -1675,10 +1689,11 @@ public:
                 { tt::AppCall app; m->AddRef(); }
                 refs.hold(m, safe_rel_unk);
             }
-            out[k++] = m;
+            if (!tt_poke(&out[k], m)) { pos_ = saved_pos; return E_POINTER; }
+            got[k++] = m;
         }
-        for (ULONG j = 0; j < k; j++) refs.give(out[j]);
-        if (fetched) *fetched = k;
+        if (fetched && !tt_poke(fetched, k)) { pos_ = saved_pos; return E_POINTER; }
+        for (ULONG j = 0; j < k; j++) refs.give(got[j]);
         return (k == n) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override { size_t left = items_.size() - pos_; if (n > left) { pos_ = items_.size(); return S_FALSE; } pos_ += n; return S_OK; }
@@ -1731,7 +1746,8 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
 
     IROTData *rd = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = use_mk->QueryInterface(IID_IROTData, (void **)&rd); }
+    GUID giid = IID_IROTData;
+    { tt::AppCall app; qhr = use_mk->QueryInterface(giid, (void **)&rd); }
     if (qhr >= 0 && rd && tt_probe_com_iface(rd, 4, true)) {
         refs.hold(rd, safe_rel_unk);
         BYTE buf[2048];
@@ -2177,7 +2193,8 @@ static WINAPI HRESULT tt_RegisterActiveObject(tt::IUnknown *obj, const GUID *cls
     *reg = 0;
     tt::IUnknown *u = nullptr;   /* the object's identity is registered, as Windows does */
     HRESULT qhr;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IUnknown, (void **)&u); }
+    GUID giid = IID_IUnknown;
+    { tt::AppCall app; qhr = obj->QueryInterface(giid, (void **)&u); }
     if (qhr < 0 || !u || !tt_probe_com_iface(u, 3, true)) return E_NOINTERFACE;
     tt::UnwindUndo u_undo(u, [](void *p) { if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     HRESULT hr = rot_register(flags & 1 /* ACTIVEOBJECT_WEAK */ ? 0 : 1, u, nullptr, active_comp(local_clsid), nullptr, reg);

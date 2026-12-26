@@ -127,22 +127,43 @@ ustr from_ansi(const char *s, size_t n)
     return r;
 }
 
-/* stream helpers for Load/Save */
+/* stream helpers for Load/Save (stage through guest stack so host heap pointers never cross AppCall) */
 HRESULT put(IStream *s, const void *d, ULONG n)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
-    ULONG w = 0;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = s->Write(d, n, &w); }
-    return hr < 0 ? hr : w == n ? S_OK : STG_E_READFAULT_;
+    const uint8_t *src = static_cast<const uint8_t *>(d);
+    uint8_t chunk[4096];
+    ULONG off = 0;
+    do {
+        ULONG step = n - off < sizeof(chunk) ? n - off : (ULONG)sizeof(chunk);
+        if (step) memcpy(chunk, src + off, step);
+        ULONG w = 0;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = s->Write(chunk, step, &w); }
+        if (hr < 0) return hr;
+        if (w != step) return STG_E_READFAULT_;
+        off += step;
+    } while (off < n);
+    return S_OK;
 }
 HRESULT get(IStream *s, void *d, ULONG n)
 {
     if (!tt_probe_com_iface(s, 5, true)) return E_INVALIDARG;
-    ULONG r = 0;
-    HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = s->Read(d, n, &r); }
-    return hr < 0 ? hr : r == n ? S_OK : STG_E_READFAULT_;
+    uint8_t *dst = static_cast<uint8_t *>(d);
+    uint8_t chunk[4096];
+    ULONG off = 0;
+    while (off < n) {
+        ULONG step = n - off < sizeof(chunk) ? n - off : (ULONG)sizeof(chunk);
+        ULONG r = 0;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = s->Read(chunk, step, &r); }
+        if (hr < 0) return hr;
+        if (r > step) r = step;
+        if (r) memcpy(dst + off, chunk, r);
+        off += r;
+        if (r < step) return STG_E_READFAULT_;
+    }
+    return S_OK;
 }
 HRESULT put32(IStream *s, DWORD v) { return put(s, &v, 4); }
 HRESULT get32(IStream *s, DWORD *v) { return get(s, v, 4); }
@@ -211,6 +232,18 @@ DWORD sys_of(IMoniker *m)
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = m->IsSystemMoniker(&k); }
     return hr < 0 ? (DWORD)MKSYS_NONE : k;
+}
+
+static WCHAR *stage_guest_wstr(tt::CallRefs &refs, const ustr &s)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
+    WCHAR *g = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!g) return nullptr;
+    if (!s.empty()) memcpy(g, s.data(), s.size() * sizeof(WCHAR));
+    g[s.size()] = 0;
+    refs.hold(g, tt_heap_free);
+    return g;
 }
 
 /* Non-composite (atomic) monikers return S_OK with *out = NULL per MSDN IMoniker::Enum. */
@@ -489,8 +522,12 @@ public:
         *out = nullptr;
         if (!bc || !tt_probe_com_iface(bc, 9, true)) return E_INVALIDARG;
         if (left) return E_NOTIMPL;   /* a file moniker is the leftmost part */
+        GUID giid{};
+        if (!tt_probe_guid_ref(iid, &giid)) return E_INVALIDARG;
         /* running? */
         tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         IRunningObjectTable *r = nullptr;
         HRESULT rhr = E_FAIL;
         { tt::AppCall app; rhr = bc->GetRunningObjectTable(&r); }
@@ -504,7 +541,7 @@ public:
                 if (hr >= 0 && o) {
                     refs.hold(o, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                     if (!tt_probe_com_iface(o, 3, true)) return E_UNEXPECTED_;
-                    { tt::AppCall app; hr = o->QueryInterface(iid, out); }
+                    { tt::AppCall app; hr = o->QueryInterface(giid, out); }
                     return hr;
                 }
             } else {
@@ -523,8 +560,10 @@ public:
         if (hr < 0) return hr;
         if (pf) refs.hold(pf, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!pf || !tt_probe_com_iface(pf, 6, true)) return E_UNEXPECTED_;
-        { tt::AppCall app; hr = pf->Load((const WCHAR *)path.c_str(), o.grfMode); }
-        if (hr >= 0) { tt::AppCall app; hr = pf->QueryInterface(iid, out); }
+        WCHAR *gpath = stage_guest_wstr(refs, path);
+        if (!gpath) return E_OUTOFMEMORY;
+        { tt::AppCall app; hr = pf->Load(gpath, o.grfMode); }
+        if (hr >= 0) { tt::AppCall app; hr = pf->QueryInterface(giid, out); }
         if (hr >= 0) {
             tt::IUnknown *bound = nullptr;
             if (tt_peek_copy(&bound, out, sizeof bound) && bound) { tt::AppCall app; bc->RegisterObjectBound(bound); }
@@ -537,6 +576,9 @@ public:
         *out = nullptr;
         if (!bc) return E_INVALIDARG;
         if (left) return E_NOTIMPL;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         if (iid == tt_stg::IID_IStorage) {
             DWORD m = bind_mode(bc);
             return api<HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorage")(
@@ -548,6 +590,9 @@ public:
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
         if (!other || !tt_probe_com_iface(other, 4, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         GUID c;
         HRESULT chr = E_FAIL;
         { tt::AppCall app; chr = other->GetClassID(&c); }
@@ -556,7 +601,6 @@ public:
         WCHAR *n = nullptr;
         IBindCtx *bc = nullptr;
         api<HRESULT (WINAPI *)(DWORD, IBindCtx **)>("ole32", "CreateBindCtx")(0, &bc);
-        tt::CallRefs refs;
         if (bc) refs.hold(bc);
         HRESULT dhr = E_FAIL;
         if (bc) { tt::AppCall app; dhr = other->GetDisplayName(bc, nullptr, &n); }
@@ -788,8 +832,9 @@ public:
     {
         *c = nullptr;
         if (!left || !tt_probe_com_iface(left, 9, true)) return E_INVALIDARG;
+        GUID giid = IID_IOleItemContainer;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = left->BindToObject(bc, nullptr, IID_IOleItemContainer, (void **)c); }
+        { tt::AppCall app; hr = left->BindToObject(bc, nullptr, giid, (void **)c); }
         return hr;
     }
     static DWORD item_bind_speed(IBindCtx *bc)
@@ -808,14 +853,20 @@ public:
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (!bc) return E_INVALIDARG;
+        GUID giid{};
+        if (!tt_probe_guid_ref(iid, &giid)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         IOleItemContainer *c = nullptr;
         HRESULT hr = container(bc, left, &c);
         if (hr < 0) return hr;
-        tt::CallRefs refs;
         if (c) refs.hold(c, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!c || !tt_probe_com_iface(c, 7, true)) return E_UNEXPECTED_;
         DWORD spd = item_bind_speed(bc);
-        { tt::AppCall app; hr = c->GetObject((WCHAR *)item.c_str(), spd, bc, iid, out); }
+        WCHAR *gitem = stage_guest_wstr(refs, item);
+        if (!gitem) return E_OUTOFMEMORY;
+        { tt::AppCall app; hr = c->GetObject(gitem, spd, bc, giid, out); }
         return hr;
     }
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
@@ -823,25 +874,33 @@ public:
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (!bc) return E_INVALIDARG;
+        GUID giid{};
+        if (!tt_probe_guid_ref(iid, &giid)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         IOleItemContainer *c = nullptr;
         HRESULT hr = container(bc, left, &c);
         if (hr < 0) return hr;
-        tt::CallRefs refs;
         if (c) refs.hold(c, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!c || !tt_probe_com_iface(c, 8, true)) return E_UNEXPECTED_;
-        { tt::AppCall app; hr = c->GetObjectStorage((WCHAR *)item.c_str(), bc, iid, out); }
+        WCHAR *gitem = stage_guest_wstr(refs, item);
+        if (!gitem) return E_OUTOFMEMORY;
+        { tt::AppCall app; hr = c->GetObjectStorage(gitem, bc, giid, out); }
         return hr;
     }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
     {
         if (!bc || !t) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         if (left) {
             if (!tt_probe_com_iface(left, 17, true)) return E_INVALIDARG;
             IMoniker *full = nullptr;
             HRESULT chr = E_FAIL;
             { tt::AppCall app; chr = left->ComposeWith(this, FALSE, &full); }
             if (chr >= 0 && full) {
-                tt::CallRefs refs;
                 refs.hold(full, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                 IRunningObjectTable *r = rot();
                 HRESULT hr = MK_E_UNAVAILABLE;
@@ -864,6 +923,9 @@ public:
     HRESULT WINAPI IsRunning(IBindCtx *bc, IMoniker *left, IMoniker *newly) override
     {
         if (!bc) return E_INVALIDARG;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         if (!left) {
             if (newly) return IsEqual(newly) == S_OK ? S_OK : S_FALSE;
             IRunningObjectTable *r = rot();
@@ -878,12 +940,14 @@ public:
         { tt::AppCall app; hr = left->IsRunning(bc, nullptr, nullptr); }
         if (hr != S_OK) return hr;
         IOleItemContainer *c = nullptr;
-        { tt::AppCall app; hr = left->BindToObject(bc, nullptr, IID_IOleItemContainer, (void **)&c); }
+        GUID giid = IID_IOleItemContainer;
+        { tt::AppCall app; hr = left->BindToObject(bc, nullptr, giid, (void **)&c); }
         if (hr < 0 || !c) return hr == E_NOINTERFACE ? S_FALSE : (hr < 0 ? hr : S_FALSE);
-        tt::CallRefs refs;
         refs.hold(c, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!tt_probe_com_iface(c, 9, true)) return E_UNEXPECTED_;
-        { tt::AppCall app; hr = c->IsRunning((WCHAR *)item.c_str()); }
+        WCHAR *gitem = stage_guest_wstr(refs, item);
+        if (!gitem) return E_OUTOFMEMORY;
+        { tt::AppCall app; hr = c->IsRunning(gitem); }
         return hr;
     }
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
@@ -913,15 +977,20 @@ public:
         if (!out || !eaten) return E_INVALIDARG;
         *out = nullptr; *eaten = 0;
         if (!left || !name) return MK_E_SYNTAX;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(static_cast<IMoniker *>(this));
         IOleItemContainer *c = nullptr;
         HRESULT hr = container(bc, left, &c);
         if (hr < 0) return hr;
-        tt::CallRefs refs;
         if (c) refs.hold(c, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         if (!c || !tt_probe_com_iface(c, 7, true)) return E_UNEXPECTED_;
         IParseDisplayName *pdn = nullptr;
         DWORD spd = item_bind_speed(bc);
-        { tt::AppCall app; hr = c->GetObject((WCHAR *)item.c_str(), spd, bc, IID_IParseDisplayName, (void **)&pdn); }
+        WCHAR *gitem = stage_guest_wstr(refs, item);
+        if (!gitem) return E_OUTOFMEMORY;
+        GUID giid = IID_IParseDisplayName;
+        { tt::AppCall app; hr = c->GetObject(gitem, spd, bc, giid, (void **)&pdn); }
         refs.undo(c);
         if (hr < 0 || !pdn) return hr;
         refs.hold(pdn, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -1671,7 +1740,8 @@ public:
             if (!tt_probe_com_iface(m, 3, true)) { tt_poke(got, (ULONG)0); return E_INVALIDARG; }
             IROTData *rd = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = m->QueryInterface(IID_IROTData, (void **)&rd); }
+            GUID giid = IID_IROTData;
+            { tt::AppCall app; qhr = m->QueryInterface(giid, (void **)&rd); }
             if (qhr < 0 || !rd) { tt_poke(got, (ULONG)0); return E_NOTIMPL; }
             refs.hold(rd, rel_moniker_safe);
             if (!tt_probe_com_iface(rd, 4, true)) { tt_poke(got, (ULONG)0); return E_INVALIDARG; }
@@ -2062,7 +2132,8 @@ public:
         if (o) {
             IParseDisplayName *pdn = nullptr;
             hr = E_NOINTERFACE;
-            { tt::AppCall app; hr = o->QueryInterface(IID_IParseDisplayName, (void **)&pdn); }
+            GUID giid = IID_IParseDisplayName;
+            { tt::AppCall app; hr = o->QueryInterface(giid, (void **)&pdn); }
             if (hr >= 0 && pdn) {
                 if (!tt_probe_com_iface(pdn, 4, true)) {
                     if (tt_probe_com_iface(pdn, 3, true)) { tt::AppCall app; pdn->Release(); }

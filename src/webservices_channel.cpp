@@ -3415,23 +3415,29 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         return sock_read_some(ch->sockFd, ch->tls, dst, maxLen, deadline);
     };
     size_t maxMsg = channel_max_msg_bytes(ch);
-    std::string raw = std::move(ch->recvRest);
+    tt::TryBuf raw;
+    if (!ch->recvRest.empty() && !raw.append(ch->recvRest.data(), ch->recvRest.size()))
+        return E_OUTOFMEMORY;
     ch->recvRest.clear();
     BYTE buf[4096];
-    size_t hdrEnd = raw.find("\r\n\r\n");
+    auto find_hdr_end = [&]() -> size_t {
+        if (raw.size() < 4) return std::string::npos;
+        const void *hit = memmem(raw.data(), raw.size(), "\r\n\r\n", 4);
+        return hit ? (size_t)((const char *)hit - raw.data()) : std::string::npos;
+    };
+    size_t hdrEnd = find_hdr_end();
     while (hdrEnd == std::string::npos) {
-        if (!raw.empty()) *closeAfterOut = true;   /* given up inside a message: the next one cannot be found */
+        if (raw.size()) *closeAfterOut = true;   /* given up inside a message: the next one cannot be found */
         ssize_t n = read_some(buf, sizeof(buf));
         if (n == -2) return WS_E_OPERATION_TIMED_OUT;
-        if (n <= 0) return raw.empty() ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
-        raw.append((const char *)buf, (size_t)n);
-        if (raw.size() > 256 * 1024) return WS_E_QUOTA_EXCEEDED;
-        hdrEnd = raw.find("\r\n\r\n");
+        if (n <= 0) return raw.size() == 0 ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
+        if (!raw.append(buf, (size_t)n)) return E_OUTOFMEMORY;
+        hdrEnd = find_hdr_end();
     }
 
     *closeAfterOut = true;
-    std::string headerBlock = raw.substr(0, hdrEnd);
-    std::string body = raw.substr(hdrEnd + 4);
+    std::string headerBlock(raw.data(), hdrEnd);
+    std::string body(raw.data() + hdrEnd + 4, raw.size() - (hdrEnd + 4));
 
     /* Parse headers */
     size_t lineEnd = headerBlock.find("\r\n");
@@ -5537,6 +5543,30 @@ HRESULT WINAPI WsAbandonCall(WS_SERVICE_PROXY *serviceProxy, ULONG callId, WS_ER
     return S_OK;
 }
 
+struct WsGuestBuf {
+    uint8_t *p = nullptr;
+    size_t n = 0;
+    tt::UnwindUndo undo;
+    static void free_guest(void *raw) { if (raw) tt_heap_free(raw); }
+    __attribute__((always_inline)) WsGuestBuf() : undo((void *)nullptr, free_guest) {}
+    __attribute__((always_inline)) ~WsGuestBuf() { undo.end(); if (p) tt_heap_free(p); }
+    WsGuestBuf(const WsGuestBuf &) = delete;
+    WsGuestBuf &operator=(const WsGuestBuf &) = delete;
+    bool alloc_zero(size_t sz) {
+        undo.held(nullptr);
+        if (p) { tt_heap_free(p); p = nullptr; n = 0; }
+        if (!sz) return true;
+        p = (uint8_t *)tt_heap_alloc(sz, true);
+        if (!p) return false;
+        n = sz;
+        undo.held(p);
+        return true;
+    }
+    uint8_t *data() { return p; }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+};
+
 struct WsFallibleBuf {
     uint8_t *p = nullptr;
     size_t n = 0;
@@ -5611,7 +5641,6 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
         if (!ws_take(op.outputMessageDescription, &outDesc)) return E_INVALIDARG;
         op.outputMessageDescription = &outDesc;
     }
-    constexpr ULONG maxBody = 64u * 1024u * 1024u;
 
     if (FAILED(serviceProxy->badSecurity)) return serviceProxy->badSecurity;
     if (FAILED(serviceProxy->badAddress)) return serviceProxy->badAddress;
@@ -5660,7 +5689,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                     hr = E_INVALIDARG;
                 if (SUCCEEDED(hr) && sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount))
                     hr = E_INVALIDARG;
-                if (SUCCEEDED(hr) && (sd->size > maxBody || !inBodyBuf.alloc_zero(sd->size))) hr = E_OUTOFMEMORY;
+                if (SUCCEEDED(hr) && !inBodyBuf.alloc_zero(sd->size)) hr = E_OUTOFMEMORY;
                 if (SUCCEEDED(hr)) {
                     for (USHORT i = 0; i < operation->parameterCount; ++i) {
                         WS_PARAMETER_DESCRIPTION pd;
@@ -5715,7 +5744,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
             const ULONG size = hasOutSd ? outSdSnap.size : outBed.type == WS_VOID_TYPE ? 0 : ws_type_size(outBed.type, outBed.typeDescription);
             if (hasOutSd && outSdSnap.fieldCount > 0 && (!outSdSnap.fields || !probe_read_t(outSdSnap.fields, outSdSnap.fieldCount)))
                 hr = E_INVALIDARG;
-            else if (size > maxBody || !outBodyBuf.alloc_zero(size))
+            else if (!outBodyBuf.alloc_zero(size))
                 hr = E_OUTOFMEMORY;
             else {
                 if (size > 0) outBodyPtr = outBodyBuf.data();
@@ -6034,18 +6063,17 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
     if (op.outputMessageDescription && ws_take(op.outputMessageDescription, &outDesc))
         hasOutDesc = true;
 
-    constexpr ULONG maxBody = 64u * 1024u * 1024u;
     WS_ERROR *opErr = nullptr;
     tt::UnwindUndo err_u((void *)nullptr, [](void *p) { if (p) WsFreeError((WS_ERROR *)p); });
     WsCreateError(nullptr, 0, &opErr);
     if (opErr) err_u.held(opErr);
     struct ErrGuard { WS_ERROR *e; tt::UnwindUndo &u; ~ErrGuard() { u.end(); if (e) WsFreeError(e); } } errGuard{ opErr, err_u };
 
-    /* Unmarshal input body */
+    /* Unmarshal input body into guest heap (no host pointers exposed to guest stubCallback; SEH-safe at_end=false) */
     WS_ELEMENT_DESCRIPTION inBed{};
     WS_STRUCT_DESCRIPTION inSd{};
     bool hasInSd = false;
-    WsFallibleBuf inBodyBuf;
+    WsGuestBuf inBodyBuf;
     uint8_t inZeroDummy = 0;
     void *inBodyPtr = nullptr;
     HRESULT hr = S_OK;
@@ -6053,7 +6081,7 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
         if (!ws_take(inDesc.bodyElementDescription, &inBed)) {
             hr = E_INVALIDARG;
         } else if (inBed.type == WS_STRUCT_TYPE) {
-            if (!ws_take((const WS_STRUCT_DESCRIPTION *)inBed.typeDescription, &inSd) || inSd.size > maxBody)
+            if (!ws_take((const WS_STRUCT_DESCRIPTION *)inBed.typeDescription, &inSd))
                 hr = E_INVALIDARG;
             else if (inSd.fieldCount > 0 && (!inSd.fields || !probe_read_t(inSd.fields, inSd.fieldCount)))
                 hr = E_INVALIDARG;
@@ -6066,7 +6094,7 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
             }
         } else if (inBed.type != WS_VOID_TYPE) {
             ULONG sz = ws_type_size(inBed.type, inBed.typeDescription);
-            if (sz > maxBody || !inBodyBuf.alloc_zero(sz)) hr = E_OUTOFMEMORY;
+            if (!inBodyBuf.alloc_zero(sz)) hr = E_OUTOFMEMORY;
             else if (sz > 0) {
                 inBodyPtr = inBodyBuf.data();
                 hr = WsReadBody(inMsg, &inBed, WS_READ_REQUIRED_VALUE, opHeap, inBodyPtr, sz, opErr);
@@ -6076,11 +6104,11 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
     if (inMsg->state == WS_MESSAGE_STATE_READING)
         WsReadMessageEnd(ch, inMsg, nullptr, nullptr);
 
-    /* Prepare output body buffer */
+    /* Prepare output body buffer in guest heap */
     WS_ELEMENT_DESCRIPTION outBed{};
     WS_STRUCT_DESCRIPTION outSd{};
     bool hasOutSd = false;
-    WsFallibleBuf outBodyBuf;
+    WsGuestBuf outBodyBuf;
     uint8_t outZeroDummy = 0;
     void *outBodyPtr = nullptr;
     ULONG outBodySz = 0;
@@ -6088,7 +6116,7 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
         if (!ws_take(outDesc.bodyElementDescription, &outBed)) {
             hr = E_INVALIDARG;
         } else if (outBed.type == WS_STRUCT_TYPE) {
-            if (!ws_take((const WS_STRUCT_DESCRIPTION *)outBed.typeDescription, &outSd) || outSd.size > maxBody)
+            if (!ws_take((const WS_STRUCT_DESCRIPTION *)outBed.typeDescription, &outSd))
                 hr = E_INVALIDARG;
             else if (outSd.fieldCount > 0 && (!outSd.fields || !probe_read_t(outSd.fields, outSd.fieldCount)))
                 hr = E_INVALIDARG;
@@ -6101,7 +6129,7 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
             }
         } else if (outBed.type != WS_VOID_TYPE) {
             ULONG sz = ws_type_size(outBed.type, outBed.typeDescription);
-            if (sz > maxBody || !outBodyBuf.alloc_zero(sz)) hr = E_OUTOFMEMORY;
+            if (!outBodyBuf.alloc_zero(sz)) hr = E_OUTOFMEMORY;
             else if (sz > 0) {
                 outBodyPtr = outBodyBuf.data();
                 outBodySz = sz;
@@ -6109,12 +6137,16 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
         }
     }
 
-    /* Build wsutil parameter frame: array of pointers to each parameter slot */
-    std::vector<void *> frame(op.parameterCount, nullptr);
+    /* Build wsutil parameter frame in guest heap: array of pointers to each parameter slot */
+    WsGuestBuf frameBuf;
+    void **frame = nullptr;
     if (SUCCEEDED(hr) && op.parameterCount > 0) {
         if (!op.parameterDescription || !probe_read_t(op.parameterDescription, op.parameterCount)) {
             hr = E_INVALIDARG;
+        } else if (!frameBuf.alloc_zero((size_t)op.parameterCount * sizeof(void *))) {
+            hr = E_OUTOFMEMORY;
         } else {
+            frame = reinterpret_cast<void **>(frameBuf.data());
             for (USHORT i = 0; i < op.parameterCount; ++i) {
                 WS_PARAMETER_DESCRIPTION pd{};
                 if (!ws_take(op.parameterDescription + i, &pd)) { hr = E_INVALIDARG; break; }
@@ -6185,7 +6217,7 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
             hr = E_INVALIDARG;
         } else {
             tt::AppCall app;
-            hr = op.stubCallback(ctx, frame.empty() ? nullptr : frame.data(), methodCb, nullptr, opErr);
+            hr = op.stubCallback(ctx, frame, methodCb, nullptr, opErr);
         }
     }
 

@@ -18,6 +18,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_dir_rm.h"
 #include "util/win_path.h"
@@ -251,6 +252,19 @@ struct IRandomAccessStreamReferenceStatics_ : tt::IInspectable {
 
 static std::atomic<uint32_t> g_async_id{1};
 
+struct SelfPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    static void rel(void *x) { if (x && !tt_unwind_ending) static_cast<tt::IUnknown *>(x)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x) : u(x), undo(nullptr, rel)
+    {
+        if (u) { u->AddRef(); undo.held(u); }
+    }
+    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
 /* Delegating wrapper exposing IRandomAccessStreamWithContentType + IContentTypeProvider + IRandomAccessStream + IInputStream + IOutputStream + IClosable with unified COM identity */
 struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     struct ContentTypeTearOff final : IContentTypeProvider_ {
@@ -277,15 +291,15 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
-        HRESULT WINAPI get_Size(uint64_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 6 }, false)) return E_FAIL; tt::AppCall app; return p->inner->get_Size(v); }
-        HRESULT WINAPI put_Size(uint64_t v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 7 }, false)) return E_FAIL; tt::AppCall app; return p->inner->put_Size(v); }
-        HRESULT WINAPI GetInputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 8 }, false)) return E_FAIL; tt::AppCall app; return p->inner->GetInputStreamAt(pos, s); }
-        HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 9 }, false)) return E_FAIL; tt::AppCall app; return p->inner->GetOutputStreamAt(pos, s); }
-        HRESULT WINAPI get_Position(uint64_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 10 }, false)) return E_FAIL; tt::AppCall app; return p->inner->get_Position(v); }
-        HRESULT WINAPI Seek(uint64_t pos) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 11 }, false)) return E_FAIL; tt::AppCall app; return p->inner->Seek(pos); }
-        HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 12 }, false)) return E_FAIL; tt::AppCall app; return p->inner->CloneStream(s); }
-        HRESULT WINAPI get_CanRead(uint8_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 13 }, false)) return E_FAIL; tt::AppCall app; return p->inner->get_CanRead(v); }
-        HRESULT WINAPI get_CanWrite(uint8_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 14 }, false)) return E_FAIL; tt::AppCall app; return p->inner->get_CanWrite(v); }
+        HRESULT WINAPI get_Size(uint64_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 6 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->get_Size(v); }
+        HRESULT WINAPI put_Size(uint64_t v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 7 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->put_Size(v); }
+        HRESULT WINAPI GetInputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 8 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->GetInputStreamAt(pos, s); }
+        HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 9 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->GetOutputStreamAt(pos, s); }
+        HRESULT WINAPI get_Position(uint64_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 10 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->get_Position(v); }
+        HRESULT WINAPI Seek(uint64_t pos) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 11 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->Seek(pos); }
+        HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 12 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->CloneStream(s); }
+        HRESULT WINAPI get_CanRead(uint8_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 13 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->get_CanRead(v); }
+        HRESULT WINAPI get_CanWrite(uint8_t *v) override { if (!p->inner || !tt_probe_com_slots(p->inner, { 14 }, false)) return E_FAIL; SelfPin pin(p); tt::AppCall app; return p->inner->get_CanWrite(v); }
     };
     struct InputTearOff final : IInputStream_ {
         RasWithContentTypeObj *p;
@@ -300,6 +314,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         {
             if (!p->inner_in) return E_NOINTERFACE;
             if (!tt_probe_com_slots(p->inner_in, { 6 }, false)) return E_FAIL;
+            SelfPin pin(p);
             tt::AppCall app;
             return p->inner_in->ReadAsync(buf, count, opts, op);
         }
@@ -317,6 +332,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         {
             if (!p->inner_out) return E_NOINTERFACE;
             if (!tt_probe_com_slots(p->inner_out, { 6 }, false)) return E_FAIL;
+            SelfPin pin(p);
             tt::AppCall app;
             return p->inner_out->WriteAsync(buf, op);
         }
@@ -324,6 +340,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         {
             if (!p->inner_out) return E_NOINTERFACE;
             if (!tt_probe_com_slots(p->inner_out, { 7 }, false)) return E_FAIL;
+            SelfPin pin(p);
             tt::AppCall app;
             return p->inner_out->FlushAsync(op);
         }
@@ -341,6 +358,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         {
             if (!p->inner_close) return S_OK;
             if (!tt_probe_com_slots(p->inner_close, { 6 }, false)) return E_FAIL;
+            SelfPin pin(p);
             tt::AppCall app;
             return p->inner_close->Close();
         }
@@ -377,7 +395,8 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
             if (tt_probe_com_slots(ras, { 0 }, false)) {
                 void *p = nullptr;
                 HRESULT hr;
-                { tt::AppCall app; hr = ras->QueryInterface(IID_IInputStream, &p); }
+                GUID g_in = IID_IInputStream, g_out = IID_IOutputStream, g_cl = IID_IClosable;
+                { tt::AppCall app; hr = ras->QueryInterface(g_in, &p); }
                 if (SUCCEEDED(hr) && p) {
                     if (tt_probe_com_slots(p, { 2 }, false)) {
                         in = static_cast<IInputStream_ *>(p);
@@ -387,7 +406,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
                     }
                 }
                 p = nullptr;
-                { tt::AppCall app; hr = ras->QueryInterface(IID_IOutputStream, &p); }
+                { tt::AppCall app; hr = ras->QueryInterface(g_out, &p); }
                 if (SUCCEEDED(hr) && p) {
                     if (tt_probe_com_slots(p, { 2 }, false)) {
                         out = static_cast<IOutputStream_ *>(p);
@@ -397,7 +416,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
                     }
                 }
                 p = nullptr;
-                { tt::AppCall app; hr = ras->QueryInterface(IID_IClosable, &p); }
+                { tt::AppCall app; hr = ras->QueryInterface(g_cl, &p); }
                 if (SUCCEEDED(hr) && p) {
                     if (tt_probe_com_slots(p, { 2 }, false)) {
                         cl = static_cast<IClosable_ *>(p);
@@ -563,11 +582,12 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
         if (inner) {
             inner->AddRef();
             void *p = nullptr;
-            if (SUCCEEDED(inner->QueryInterface(IID_IInputStream, &p))) inner_in = static_cast<IInputStream_ *>(p);
+            GUID g_in = IID_IInputStream, g_out = IID_IOutputStream, g_cl = IID_IClosable;
+            if (SUCCEEDED(inner->QueryInterface(g_in, &p))) inner_in = static_cast<IInputStream_ *>(p);
             p = nullptr;
-            if (SUCCEEDED(inner->QueryInterface(IID_IOutputStream, &p))) inner_out = static_cast<IOutputStream_ *>(p);
+            if (SUCCEEDED(inner->QueryInterface(g_out, &p))) inner_out = static_cast<IOutputStream_ *>(p);
             p = nullptr;
-            if (SUCCEEDED(inner->QueryInterface(IID_IClosable, &p))) inner_close = static_cast<IClosable_ *>(p);
+            if (SUCCEEDED(inner->QueryInterface(g_cl, &p))) inner_close = static_cast<IClosable_ *>(p);
         }
     }
     ~InMemoryRasObj()
@@ -1206,7 +1226,8 @@ struct RasRefFactory final : tt::IActivationFactory {
             /* Extract path via IStorageItem::get_Path (vtable slot 12) */
             IStorageItemPath_ws *si = nullptr;
             HRESULT hr = E_NOINTERFACE;
-            { tt::AppCall app; hr = file->QueryInterface(IID_IStorageItem_, (void **)&si); }
+            GUID giid = IID_IStorageItem_;
+            { tt::AppCall app; hr = file->QueryInterface(giid, (void **)&si); }
             if (FAILED(hr) || !si) return E_INVALIDARG;
             HSTRING hp = nullptr;
             if (tt_probe_com_iface(si, 13, true)) {
@@ -1240,7 +1261,8 @@ struct RasRefFactory final : tt::IActivationFactory {
             if (!tt_probe_com_iface(uri, 3, true)) return E_POINTER;
             IUriRuntimeClass_ws *u = nullptr;
             HRESULT hr = E_NOINTERFACE;
-            { tt::AppCall app; hr = uri->QueryInterface(IID_IUriRuntimeClass_ws, (void **)&u); }
+            GUID giid = IID_IUriRuntimeClass_ws;
+            { tt::AppCall app; hr = uri->QueryInterface(giid, (void **)&u); }
             if (FAILED(hr) || !u) return E_INVALIDARG;
             HSTRING hu = nullptr;
             if (tt_probe_com_iface(u, 7, true)) {
@@ -1288,7 +1310,8 @@ struct RasRefFactory final : tt::IActivationFactory {
             if (!tt_code_callable(qi_fn)) tt_raise_av(false, qi_fn);
             IRandomAccessStream_ *ras = nullptr;
             HRESULT hr = E_NOINTERFACE;
-            { tt::AppCall app; hr = stream->QueryInterface(IID_IRandomAccessStream, (void **)&ras); }
+            GUID giid = IID_IRandomAccessStream;
+            { tt::AppCall app; hr = stream->QueryInterface(giid, (void **)&ras); }
             if (FAILED(hr)) return hr;
             if (!ras) return E_NOINTERFACE;
             auto *obj = new (std::nothrow) RandomAccessStreamRefObj(ras, u"application/octet-stream");
@@ -1630,7 +1653,8 @@ static bool ws_extract_storage_item_path(tt::IInspectable *obj, std::u16string &
     if (!obj || !tt_probe_com_iface(obj, 3, true)) return false;
     IStorageItemPath_ws *si = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = obj->QueryInterface(IID_IStorageItem_, (void **)&si); }
+    GUID giid = IID_IStorageItem_;
+    { tt::AppCall app; hr = obj->QueryInterface(giid, (void **)&si); }
     if (FAILED(hr) || !si) return false;
     HSTRING hp = nullptr;
     if (tt_probe_com_iface(si, 13, true)) {
@@ -3128,7 +3152,7 @@ struct TaskAddDocObj final : IRunnableTask_ws {
 static pthread_mutex_t g_ws_state_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::set<std::pair<std::u16string, std::u16string>> g_pkg_path_grants;
 static std::vector<std::u16string> g_frequent_places;
-static std::map<DWORD, std::vector<BYTE>> g_provider_settings;
+static std::map<DWORD, tt::TryBuf> g_provider_settings;
 static std::map<DWORD, ULONG> g_change_reg_cookies;
 static std::atomic<DWORD> g_next_change_cookie{1};
 static std::atomic<uint64_t> g_library_cache_gen{1};
@@ -4273,11 +4297,11 @@ static WINAPI HRESULT tt_ws_CreateItemArrayFromObjectArray(tt_windows_storage::I
         for (void *id : *v) tt_ws_ILFree(id);
         delete v;
     });
-    pidls->reserve(std::min<UINT>(count, 65536u));
-    for (UINT i = 0; i < count && i < 65536u; i++) {
+    GUID g_si = tt_windows_storage::IID_IShellItem_;
+    for (UINT i = 0; i < count; i++) {
         tt::IUnknown *item = nullptr;
         HRESULT ghr = E_FAIL;
-        { tt::AppCall app; ghr = poa->GetAt(i, tt_windows_storage::IID_IShellItem_, (void **)&item); }
+        { tt::AppCall app; ghr = poa->GetAt(i, g_si, (void **)&item); }
         if (SUCCEEDED(ghr) && item) {
             tt::UnwindUndo item_undo(static_cast<void *>(item), [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             void *pidl = nullptr;
@@ -4403,7 +4427,8 @@ static WINAPI HRESULT tt_ws_STORAGE_GetShellItemFromStorageItem(tt::IUnknown *pS
     if (!riid || !tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
     tt_windows_storage::IStorageItem_ws *si = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = pStorageItem->QueryInterface(tt_windows_storage::IID_IStorageItem_, (void **)&si); }
+    GUID giid = tt_windows_storage::IID_IStorageItem_;
+    { tt::AppCall app; hr = pStorageItem->QueryInterface(giid, (void **)&si); }
     if (FAILED(hr) || !si) return FAILED(hr) ? hr : E_NOINTERFACE;
     if (!tt_probe_com_slots(si, { 12 }, false)) { tt::com_release_safe(si); return E_INVALIDARG; }
     tt::UnwindUndo si_undo(static_cast<void *>(si), [](void *p) { tt::com_release_safe(static_cast<tt_windows_storage::IStorageItem_ws *>(p)); });
@@ -5203,7 +5228,8 @@ static WINAPI HRESULT tt_ws_SerializeLinkToText(tt::IUnknown *pLink, WCHAR **pps
     if (!pLink || !tt_probe_com_slots(pLink, { 0 }, false)) return E_INVALIDARG;
     tt_windows_storage::IShellLinkW_ws *sl = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = pLink->QueryInterface(tt_windows_storage::IID_IShellLinkW_, (void **)&sl); }
+    GUID giid = tt_windows_storage::IID_IShellLinkW_;
+    { tt::AppCall app; hr = pLink->QueryInterface(giid, (void **)&sl); }
     if (FAILED(hr) || !sl) return FAILED(hr) ? hr : E_NOINTERFACE;
     if (!tt_probe_com_slots(sl, { 3, 10 }, false)) { tt::com_release_safe(sl); return E_INVALIDARG; }
     tt::UnwindUndo sl_undo(static_cast<void *>(sl), [](void *p) { tt::com_release_safe(static_cast<tt_windows_storage::IShellLinkW_ws *>(p)); });
@@ -5251,10 +5277,11 @@ static WINAPI HRESULT tt_ws_DeserializeTextToLink(const WCHAR *pszText, const GU
 }
 static WINAPI HRESULT tt_ws_ApplyProviderSettings(const void *pSettings, DWORD cbSettings)
 {
-    if (!pSettings || cbSettings == 0 || cbSettings > 1024u * 1024u || !tt_mem_readable(pSettings, cbSettings))
+    if (!pSettings || cbSettings == 0 || !tt_mem_readable(pSettings, cbSettings))
         return E_INVALIDARG;
-    std::vector<BYTE> copy(cbSettings);
-    memcpy(copy.data(), pSettings, cbSettings);
+    tt::TryBuf copy;
+    if (!copy.append(pSettings, cbSettings))
+        return E_OUTOFMEMORY;
     tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
     tt_windows_storage::g_provider_settings[0] = std::move(copy);
     return S_OK;
@@ -5267,17 +5294,18 @@ static WINAPI HRESULT tt_ws_GatherProviderSettings(DWORD dwFlags, void **ppSetti
         if (!tt_mem_writable(pcbSettings, sizeof(*pcbSettings))) return E_POINTER;
         *pcbSettings = 0;
     }
-    std::vector<BYTE> data;
+    tt::TryBuf data;
     {
         tt::ScopedLock lk(tt_windows_storage::g_ws_state_mu);
         auto it = tt_windows_storage::g_provider_settings.find(dwFlags);
         if (it == tt_windows_storage::g_provider_settings.end())
             return tt_windows_storage::hr_from_win32(ERROR_NOT_FOUND);
-        data = it->second;
+        if (!data.append(it->second.data(), it->second.size()))
+            return E_OUTOFMEMORY;
     }
     void *buf = tt_CoTaskMemAlloc(data.size());
     if (!buf) return E_OUTOFMEMORY;
-    memcpy(buf, data.data(), data.size());
+    if (data.size()) memcpy(buf, data.data(), data.size());
     *ppSettings = buf;
     if (pcbSettings) *pcbSettings = (DWORD)data.size();
     return S_OK;

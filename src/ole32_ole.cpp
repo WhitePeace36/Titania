@@ -21,6 +21,8 @@
 #include "util/k32_alloc.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include <vector>
@@ -423,16 +425,39 @@ void put_format(std::vector<uint8_t> &b, UINT cf, bool wide)
     if (GetClipboardFormatNameW_(cf, name, 256) <= 0) { put32(b, 0); return; }
     if (wide) put_wide(b, std::u16string((const char16_t *)name)); else put_ansi(b, narrow(std::u16string((const char16_t *)name)));
 }
+struct OleBuf {
+    tt::TryBuf *p;
+    tt::UnwindUndo undo;
+    static void drop(void *x) { delete static_cast<tt::TryBuf *>(x); }
+    __attribute__((always_inline)) OleBuf() : p(new (std::nothrow) tt::TryBuf()), undo(p, drop) {}
+    __attribute__((always_inline)) ~OleBuf() { undo.end(); delete p; }
+    OleBuf(const OleBuf &) = delete;
+    OleBuf &operator=(const OleBuf &) = delete;
+    bool ok() const { return p != nullptr; }
+    const uint8_t *data() const { return reinterpret_cast<const uint8_t *>(p->data()); }
+    size_t size() const { return p ? p->size() : 0; }
+    bool append(const void *s, size_t n) { return p && p->append(s, n); }
+};
+void copy_stg_name(WCHAR (&dst)[16], const WCHAR *src)
+{
+    size_t i = 0;
+    while (i + 1 < 16 && src[i]) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
 struct reader {
-    std::vector<uint8_t> d; size_t p = 0; bool bad = false;
-    DWORD u32() { if (p + 4 > d.size()) { bad = true; return 0; } DWORD v = d[p] | d[p + 1] << 8 | d[p + 2] << 16 | (DWORD)d[p + 3] << 24; p += 4; return v; }
-    std::string ansi() { DWORD n = u32(); if (bad || !n) return std::string(); if (p + n > d.size() || n > 0x10000) { bad = true; return std::string(); } std::string s((const char *)&d[p], n - 1); p += n; return s; }
+    const uint8_t *d = nullptr; size_t len = 0, p = 0; bool bad = false;
+    reader(const uint8_t *buf, size_t n) : d(buf), len(n) {}
+    DWORD u32() { if (p > len || len - p < 4) { bad = true; return 0; } DWORD v = d[p] | d[p + 1] << 8 | d[p + 2] << 16 | (DWORD)d[p + 3] << 24; p += 4; return v; }
+    std::string ansi() { DWORD n = u32(); if (bad || !n) return std::string(); if (n > len - p) { bad = true; return std::string(); } std::string s((const char *)&d[p], n - 1); p += n; return s; }
     std::u16string wide()
     {
         DWORD n = u32(); if (bad || !n) return std::u16string();
-        if (p + n * 2 > d.size() || n > 0x10000) { bad = true; return std::u16string(); }
-        std::u16string s; for (DWORD i = 0; i + 1 < n; i++) s += (char16_t)(d[p + i * 2] | d[p + i * 2 + 1] << 8);
-        p += n * 2; return s;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, (size_t)2, &bytes) || bytes > len - p) { bad = true; return std::u16string(); }
+        std::u16string s;
+        s.reserve(n - 1);
+        for (DWORD i = 0; i + 1 < n; i++) s += (char16_t)(d[p + i * 2] | d[p + i * 2 + 1] << 8);
+        p += bytes; return s;
     }
     UINT format(bool wide_name)
     {
@@ -446,12 +471,15 @@ struct reader {
         return RegisterClipboardFormatW_((const WCHAR *)name.c_str());
     }
 };
-HRESULT read_stream(IStorage_ *stg, const WCHAR *name, std::vector<uint8_t> *out)
+HRESULT read_stream(IStorage_ *stg, const WCHAR *name, OleBuf *out)
 {
     if (!tt_probe_com_iface(stg, 5, true)) return E_INVALIDARG_;
+    if (!out || !out->ok()) return E_OUTOFMEMORY_;
+    WCHAR gname[16];
+    copy_stg_name(gname, name);
     IStream_ *s = nullptr;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stg->OpenStream(name, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &s); }
+    { tt::AppCall app; hr = stg->OpenStream(gname, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &s); }
     if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
     if (!tt_probe_com_iface(s, 13, true)) { if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); } return E_INVALIDARG_; }
     tt::UnwindUndo s_u(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IStream_ *>(p)->Release(); } });
@@ -462,31 +490,42 @@ HRESULT read_stream(IStorage_ *stg, const WCHAR *name, std::vector<uint8_t> *out
     { tt::AppCall app; shr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
     uint64_t left = shr >= 0 ? st.cbSize : ~0ull;
     uint8_t buf[4096]; ULONG got = 0;
-    while (left && out->size() < (1u << 20)) {
+    HRESULT res = S_OK;
+    while (left) {
         ULONG want = left < sizeof buf ? (ULONG)left : (ULONG)sizeof buf;
         got = 0;
         HRESULT rhr = E_FAIL;
         { tt::AppCall app; rhr = s->Read(buf, want, &got); }
         if (rhr < 0 || !got) break;
         if (got > want) got = want;
-        out->insert(out->end(), buf, buf + got);
+        if (!out->append(buf, got)) { res = E_OUTOFMEMORY_; break; }
         if (left != ~0ull) left -= got;
     }
     s_u.end();
     { tt::AppCall app; s->Release(); }
-    return S_OK;
+    return res;
 }
-HRESULT write_stream(IStorage_ *stg, const WCHAR *name, const std::vector<uint8_t> &data)
+HRESULT write_stream(IStorage_ *stg, const WCHAR *name, const uint8_t *data, size_t len)
 {
     if (!tt_probe_com_iface(stg, 4, true)) return E_INVALIDARG_;
+    WCHAR gname[16];
+    copy_stg_name(gname, name);
     IStream_ *s = nullptr;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stg->CreateStream(name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s); }
+    { tt::AppCall app; hr = stg->CreateStream(gname, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s); }
     if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
     if (!tt_probe_com_iface(s, 5, true)) { if (tt_probe_com_iface(s, 3, true)) { tt::AppCall app; s->Release(); } return E_INVALIDARG_; }
     tt::UnwindUndo s_u(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IStream_ *>(p)->Release(); } });
-    ULONG w = 0;
-    { tt::AppCall app; hr = s->Write(data.data(), (ULONG)data.size(), &w); }
+    uint8_t chunk[4096];
+    size_t off = 0;
+    do {
+        ULONG step = len - off < sizeof(chunk) ? (ULONG)(len - off) : (ULONG)sizeof(chunk);
+        if (step) memcpy(chunk, data + off, step);
+        ULONG w = 0;
+        { tt::AppCall app; hr = s->Write(chunk, step, &w); }
+        if (hr < 0) break;
+        off += step;
+    } while (off < len);
     s_u.end();
     { tt::AppCall app; s->Release(); }
     return hr < 0 ? hr : S_OK;
@@ -498,31 +537,38 @@ static WINAPI HRESULT tt_WriteFmtUserTypeStg(IStorage_ *stg, WORD cf, const WCHA
 {
     if (!stg || !tt_probe_com_iface(stg, 18, true)) return E_INVALIDARG_;
     /* Win11 probes existing "\1CompObj" with STGM_SHARE_EXCLUSIVE before Stat + CreateStream */
+    WCHAR gname[16];
+    copy_stg_name(gname, compobj_name);
     IStream_ *existing = nullptr;
     HRESULT ohr = E_FAIL;
-    { tt::AppCall app; ohr = stg->OpenStream(compobj_name, nullptr, 0x10 /* STGM_SHARE_EXCLUSIVE */, 0, &existing); }
+    { tt::AppCall app; ohr = stg->OpenStream(gname, nullptr, 0x10 /* STGM_SHARE_EXCLUSIVE */, 0, &existing); }
     if (ohr >= 0 && existing && tt_probe_com_iface(existing, 3, true)) { tt::AppCall app; existing->Release(); }
     GUID clsid = CLSID_NULL_;
     tt_ReadClassStg(stg, &clsid);
-    std::u16string ut, progid;
-    if (user_type) {
-        size_t ulen = 0;
-        if (!tt_safe_cwcsnlen(user_type, 65536, &ulen)) return E_POINTER_;
-        ut.assign((const char16_t *)user_type, ulen);
+    OleBuf payload;
+    if (!payload.ok()) return E_OUTOFMEMORY_;
+    {
+        std::u16string ut, progid;
+        if (user_type) {
+            size_t ulen = 0;
+            if (!tt_peek_len(user_type, &ulen)) return E_POINTER_;
+            ut.assign((const char16_t *)user_type, ulen);
+        }
+        WCHAR *pid = nullptr;
+        FN("ole32", ProgIDFromCLSID, HRESULT (WINAPI *)(const GUID *, WCHAR **));
+        if (!tt_guid_eq(clsid, CLSID_NULL_) && ProgIDFromCLSID_(&clsid, &pid) >= 0 && pid) {
+            progid = (const char16_t *)pid;
+            tt_CoTaskMemFree(pid);
+        }
+        std::vector<uint8_t> b;
+        put32(b, 0xFFFE0001); put32(b, 0x00000A03); put32(b, 0xFFFFFFFF);
+        const uint8_t *g = (const uint8_t *)&clsid; b.insert(b.end(), g, g + 16);
+        put_ansi(b, narrow(ut)); put_format(b, cf, false); put_ansi(b, narrow(progid));
+        put32(b, UNICODE_MARKER);
+        put_wide(b, ut); put_format(b, cf, true); put_wide(b, progid);
+        if (!payload.append(b.data(), b.size())) return E_OUTOFMEMORY_;
     }
-    WCHAR *pid = nullptr;
-    FN("ole32", ProgIDFromCLSID, HRESULT (WINAPI *)(const GUID *, WCHAR **));
-    if (!tt_guid_eq(clsid, CLSID_NULL_) && ProgIDFromCLSID_(&clsid, &pid) >= 0 && pid) {
-        progid = (const char16_t *)pid;
-        tt_CoTaskMemFree(pid);
-    }
-    std::vector<uint8_t> b;
-    put32(b, 0xFFFE0001); put32(b, 0x00000A03); put32(b, 0xFFFFFFFF);
-    const uint8_t *g = (const uint8_t *)&clsid; b.insert(b.end(), g, g + 16);
-    put_ansi(b, narrow(ut)); put_format(b, cf, false); put_ansi(b, narrow(progid));
-    put32(b, UNICODE_MARKER);
-    put_wide(b, ut); put_format(b, cf, true); put_wide(b, progid);
-    return write_stream(stg, compobj_name, b);
+    return write_stream(stg, compobj_name, payload.data(), payload.size());
 }
 static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **user_type)
 {
@@ -530,19 +576,20 @@ static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **us
     if (cf && !tt_mem_writable(cf, sizeof(*cf))) return E_INVALIDARG_;
     if (user_type && !tt_mem_writable(user_type, sizeof(*user_type))) return E_INVALIDARG_;
     if (user_type) *user_type = nullptr;
-    reader r;
-    HRESULT hr = read_stream(stg, compobj_name, &r.d);
+    OleBuf raw;
+    HRESULT hr = read_stream(stg, compobj_name, &raw);
     if (hr < 0) return hr;
+    reader r(raw.data(), raw.size());
     r.u32(); r.u32(); r.u32(); r.p += 16;                     /* header, CLSID */
     std::u16string ut = u16(r.ansi().c_str());
     UINT fmt = r.format(false);
     r.ansi();                                                  /* ProgID */
-    if (!r.bad && r.p + 4 <= r.d.size() && r.u32() == UNICODE_MARKER) {
+    if (!r.bad && r.p + 4 <= r.len && r.u32() == UNICODE_MARKER) {
         std::u16string w = r.wide();
         UINT wf = r.format(true);
         if (!r.bad) { if (!w.empty()) ut = w; if (wf) fmt = wf; }
     }
-    if (r.d.size() < 28) return (HRESULT)0x8003001E;           /* STG_E_READFAULT: not even the header */
+    if (r.len < 28) return (HRESULT)0x8003001E;                /* STG_E_READFAULT: not even the header */
     WORD wfmt = (WORD)fmt;
     WCHAR *ut_copy = nullptr;
     if (user_type) {
@@ -560,12 +607,14 @@ static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **us
 static WINAPI HRESULT tt_SetConvertStg(IStorage_ *stg, BOOL convert)
 {
     if (!stg || !tt_probe_com_iface(stg, 5, true)) return E_INVALIDARG_;
+    WCHAR gname[16];
+    copy_stg_name(gname, ole_name);
     IStream_ *s = nullptr;
     bool created = false;
     HRESULT hr = E_FAIL;
-    { tt::AppCall app; hr = stg->OpenStream(ole_name, nullptr, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, &s); }
+    { tt::AppCall app; hr = stg->OpenStream(gname, nullptr, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, &s); }
     if (hr == (HRESULT)0x80030002 /* STG_E_FILENOTFOUND */) {
-        { tt::AppCall app; hr = stg->CreateStream(ole_name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s); }
+        { tt::AppCall app; hr = stg->CreateStream(gname, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s); }
         created = (hr >= 0);
     }
     if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
@@ -587,11 +636,11 @@ static WINAPI HRESULT tt_SetConvertStg(IStorage_ *stg, BOOL convert)
 static WINAPI HRESULT tt_GetConvertStg(IStorage_ *stg)
 {
     if (!stg || !tt_probe_com_iface(stg, 5, true)) return E_INVALIDARG_;
-    std::vector<uint8_t> d;
+    OleBuf d;
     HRESULT hr = read_stream(stg, ole_name, &d);
     if (hr < 0) return hr;
     if (d.size() < 8) return (HRESULT)0x8003001E;              /* STG_E_READFAULT */
-    return (d[4] & 4) ? S_OK : S_FALSE;
+    return (d.data()[4] & 4) ? S_OK : S_FALSE;
 }
 static WINAPI HRESULT tt_OleLoadFromStream(IStream_ *stm, const GUID *iid, void **out)
 {
@@ -612,7 +661,8 @@ static WINAPI HRESULT tt_OleLoadFromStream(IStream_ *stm, const GUID *iid, void 
     tt::CallRefs refs;
     refs.hold(obj, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<tt::IUnknown *>(p)->Release(); } });
     IPersistStream_ *ps = nullptr;
-    { tt::AppCall app; hr = obj->QueryInterface(IID_IPersistStream_, (void **)&ps); }
+    GUID giid = IID_IPersistStream_;
+    { tt::AppCall app; hr = obj->QueryInterface(giid, (void **)&ps); }
     if (hr >= 0 && ps) {
         refs.hold(ps, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IPersistStream_ *>(p)->Release(); } });
         if (!tt_probe_com_iface(ps, 6, true)) return E_NOINTERFACE;
@@ -1078,7 +1128,8 @@ static WINAPI HRESULT tt_OleRun(tt::IUnknown *unk)
     if (!unk || !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG_;
     IRunnableObject_ *r = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = unk->QueryInterface(IID_IRunnableObject_, (void **)&r); }
+    GUID giid = IID_IRunnableObject_;
+    { tt::AppCall app; qhr = unk->QueryInterface(giid, (void **)&r); }
     if (qhr < 0 || !r) return S_OK;   /* not runnable: running */
     tt::CallRefs refs;
     refs.hold(r, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IRunnableObject_ *>(p)->Release(); } });
@@ -1092,7 +1143,8 @@ static WINAPI BOOL tt_OleIsRunning(tt::IUnknown *obj)
     if (!obj || !tt_probe_com_iface(obj, 3, true)) return FALSE;
     IRunnableObject_ *r = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IRunnableObject_, (void **)&r); }
+    GUID giid = IID_IRunnableObject_;
+    { tt::AppCall app; qhr = obj->QueryInterface(giid, (void **)&r); }
     if (qhr < 0 || !r) return TRUE;
     tt::CallRefs refs;
     refs.hold(r, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IRunnableObject_ *>(p)->Release(); } });
@@ -1106,7 +1158,8 @@ static WINAPI HRESULT tt_OleSetContainedObject(tt::IUnknown *unk, BOOL contained
     if (!unk || !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG_;
     IRunnableObject_ *r = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = unk->QueryInterface(IID_IRunnableObject_, (void **)&r); }
+    GUID giid = IID_IRunnableObject_;
+    { tt::AppCall app; qhr = unk->QueryInterface(giid, (void **)&r); }
     if (qhr < 0 || !r) return S_OK;
     tt::CallRefs refs;
     refs.hold(r, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; static_cast<IRunnableObject_ *>(p)->Release(); } });
