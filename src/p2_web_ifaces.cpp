@@ -5232,11 +5232,13 @@ public:
             IUnknown *res = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(&res)); }
+            if (hr >= 0 && res)
+                self_ref.hold(res, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
             keep_u.end();
             keep->release();
-            if (hr >= 0 && !tt_poke(ppDoc, res)) {
-                if (res) tt::com_release_safe(res);
-                return E_POINTER_;
+            if (hr >= 0) {
+                if (!tt_poke(ppDoc, res)) return E_POINTER_;
+                if (res) self_ref.give(res);
             }
             return hr;
         }
@@ -5257,11 +5259,13 @@ public:
         if (old) old->release();
         IUnknown *res = nullptr;
         { tt::AppCall app; hr = keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(&res)); }
+        if (hr >= 0 && res)
+            self_ref.hold(res, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
         keep_u.end();
         keep->release();
-        if (hr >= 0 && !tt_poke(ppDoc, res)) {
-            if (res) tt::com_release_safe(res);
-            return E_POINTER_;
+        if (hr >= 0) {
+            if (!tt_poke(ppDoc, res)) return E_POINTER_;
+            if (res) self_ref.give(res);
         }
         return hr;
     }

@@ -1134,7 +1134,7 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
         tt::ScopedLock l(lib->lock);
         live_funcdescs.insert(d);
     }
-    *out = d;
+    if (!tt_poke(out, d)) { ReleaseFuncDesc(d); return E_POINTER; }
     return S_OK;
 }
 void WINAPI TypeInfoImpl::ReleaseFuncDesc(FUNCDESC *d)
@@ -1172,7 +1172,7 @@ HRESULT WINAPI TypeInfoImpl::GetVarDesc(UINT i, VARDESC **out)
         tt::ScopedLock l(lib->lock);
         live_vardescs.insert(d);
     }
-    *out = d;
+    if (!tt_poke(out, d)) { ReleaseVarDesc(d); return E_POINTER; }
     return S_OK;
 }
 void WINAPI TypeInfoImpl::ReleaseVarDesc(VARDESC *d)
@@ -2246,7 +2246,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         const VARIANT *sv_eff = sv;
         if (sv && sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) {
             if (!tt_peek_copy(&sv_inner, sv->pvarVal, sizeof(VARIANT))) {
-                if (argerr && src[a] >= 0) *argerr = (UINT)src[a];
+                if (argerr && src[a] >= 0) tt_poke(argerr, (UINT)src[a]);
                 hr = E_INVALIDARG;
                 break;
             }
@@ -2259,9 +2259,9 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         if (omitted) {
             if ((p.flags & PARAMFLAG_FHASDEFAULT) && p.def.vt != VT_EMPTY) sv = const_cast<VARIANT *>(&p.def);
             else if (p.flags & (PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT)) { missing.vt = VT_ERROR; missing.scode = DISP_E_PARAMNOTFOUND; sv = &missing; }
-            else { if (argerr && src[a] >= 0) *argerr = (UINT)src[a]; hr = src[a] < 0 ? DISP_E_BADPARAMCOUNT : DISP_E_PARAMNOTOPTIONAL; break; }
+            else { if (argerr && src[a] >= 0) tt_poke(argerr, (UINT)src[a]); hr = src[a] < 0 ? DISP_E_BADPARAMCOUNT : DISP_E_PARAMNOTOPTIONAL; break; }
         }
-        if ((hr = coerce(ti, p.td, p.flags, sv, s, vts[a], omitted)) < 0 && argerr && src[a] >= 0) *argerr = (UINT)src[a];
+        if ((hr = coerce(ti, p.td, p.flags, sv, s, vts[a], omitted)) < 0 && argerr && src[a] >= 0) tt_poke(argerr, (UINT)src[a]);
     }
     if (hr >= 0) {
         RType rt;
@@ -2935,10 +2935,12 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **out) override
     {
         if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (i) return DISP_E_BADINDEX;
-        { tt::AppCall app; ti->AddRef(); }
-        if (!tt_poke(out, ti)) { tt::com_release_safe(ti); return E_POINTER; }
+        ITypeInfo *t = ti;
+        { tt::AppCall app; t->AddRef(); }
+        if (!tt_poke(out, t)) { tt::com_release_safe(t); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -3037,8 +3039,9 @@ static HRESULT psoa_verify_interface(const GUID &iid)
 
 class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
     GUID iid_;
-    tt::ComBox<tt::IUnknown> server_;
+    tt::ComBoxNode<tt::IUnknown> *server_ = nullptr;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    static void release_box(void *p) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); }
 public:
     explicit PSOAStubBuffer(const GUID &iid) : iid_(iid) {}
     ~PSOAStubBuffer()
@@ -3056,43 +3059,36 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        tt::ComBox<tt::IUnknown> next;
+        tt::ComBoxNode<tt::IUnknown> *next = nullptr;
         if (server) {
             if (!probe_iunk(server)) return E_INVALIDARG;
             void *obj = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = server->QueryInterface(iid_, &obj); }
             if (hr >= 0 && obj && probe_iunk(obj)) {
-                auto *owned = static_cast<tt::IUnknown *>(obj);
-                refs.hold(owned, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-                auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(owned);
-                refs.give(owned); /* adopt() releases owned on OOM */
-                if (!node) return E_OUTOFMEMORY;
-                next = tt::ComBox<tt::IUnknown>(node);
+                next = tt::ComBoxNode<tt::IUnknown>::adopt(static_cast<tt::IUnknown *>(obj));
             } else {
                 { tt::AppCall app; server->AddRef(); }
-                refs.hold(server, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-                auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(server);
-                refs.give(server);
-                if (!node) return E_OUTOFMEMORY;
-                next = tt::ComBox<tt::IUnknown>(node);
+                next = tt::ComBoxNode<tt::IUnknown>::adopt(server);
             }
+            if (!next) return E_OUTOFMEMORY;
         }
-        tt::ComBox<tt::IUnknown> old;
+        tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         pthread_mutex_lock(&mu_);
-        old = std::move(server_);
-        server_ = std::move(next);
+        old = server_;
+        server_ = next;
         pthread_mutex_unlock(&mu_);
-        old.reset();
+        if (old) old->release();
         return S_OK;
     }
     void WINAPI Disconnect() override
     {
-        tt::ComBox<tt::IUnknown> old;
+        tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         pthread_mutex_lock(&mu_);
-        old = std::move(server_);
+        old = server_;
+        server_ = nullptr;
         pthread_mutex_unlock(&mu_);
-        old.reset();
+        if (old) old->release();
     }
     HRESULT WINAPI Invoke(void *, tt::IUnknown *) override { return E_NOTIMPL; }
     IRpcStubBuffer_oa *WINAPI IsIIDSupported(const GUID &iid) override
@@ -3112,17 +3108,21 @@ public:
     HRESULT WINAPI DebugServerQueryInterface(void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        tt::ComBox<tt::IUnknown> keep;
+        *ppv = nullptr;
+        tt::ComBoxNode<tt::IUnknown> *keep = nullptr;
         pthread_mutex_lock(&mu_);
         keep = server_;
+        if (keep) keep->pin();
         pthread_mutex_unlock(&mu_);
-        tt::IUnknown *raw = keep.get();
-        if (raw && !tt::com_addref_safe(raw)) raw = nullptr;
-        if (!tt_poke(ppv, static_cast<void *>(raw))) {
-            if (raw) tt::com_release_safe(raw);
-            return E_POINTER;
-        }
-        return raw ? S_OK : E_NOINTERFACE;
+        if (!keep) return E_NOINTERFACE;
+        tt::CallRefs refs;
+        refs.hold(keep, release_box);
+        tt::IUnknown *raw = keep->ptr;
+        if (!raw || !tt::com_addref_safe(raw)) return E_NOINTERFACE;
+        refs.hold(raw, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        if (!tt_poke(ppv, static_cast<void *>(raw))) return E_POINTER;
+        refs.give(raw);
+        return S_OK;
     }
     void WINAPI DebugServerRelease(void *pv) override
     {

@@ -4590,7 +4590,7 @@ HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
         tt::ScopedLock l(parent->lock);
         parent->live_typeattrs.insert(ta);
     }
-    *out = ta;
+    if (!tt_poke(out, ta)) { ReleaseTypeAttr(ta); return E_POINTER; }
     return S_OK;
 }
 void WINAPI CreateTypeInfoView::ReleaseTypeAttr(TYPEATTR *p)
@@ -4683,7 +4683,7 @@ HRESULT WINAPI CreateTypeInfoView::GetFuncDesc(UINT index, FUNCDESC **out)
         tt::ScopedLock l(parent->lock);
         parent->live_funcdescs.insert(fd);
     }
-    *out = fd;
+    if (!tt_poke(out, fd)) { ReleaseFuncDesc(fd); return E_POINTER; }
     return S_OK;
 }
 void WINAPI CreateTypeInfoView::ReleaseFuncDesc(FUNCDESC *p)
@@ -4766,7 +4766,7 @@ HRESULT WINAPI CreateTypeInfoView::GetVarDesc(UINT index, VARDESC **out)
         tt::ScopedLock l(parent->lock);
         parent->live_vardescs.insert(vd);
     }
-    *out = vd;
+    if (!tt_poke(out, vd)) { ReleaseVarDesc(vd); return E_POINTER; }
     return S_OK;
 }
 void WINAPI CreateTypeInfoView::ReleaseVarDesc(VARDESC *p)

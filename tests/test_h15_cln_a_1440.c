@@ -590,10 +590,24 @@ static const GUID kCLSID_PSOAInterface = { 0x00020424, 0, 0, { 0xC0,0,0,0,0,0,0,
 typedef struct ThrowTi {
     void **vtbl;
     LONG refs;
+    int throw_on_addref;
+    IDispatch *drop_disp;
+    void *prot_page;
 } ThrowTi;
 
 static HRESULT WINAPI thti_qi(void *self, REFIID r, void **out) { (void)self; (void)r; *out = NULL; return E_NOINTERFACE; }
-static ULONG WINAPI thti_addref(void *self) { (void)self; RaiseException(H15_EXC, 0, 0, NULL); return 1; }
+static ULONG WINAPI thti_addref(void *self)
+{
+    ThrowTi *t = (ThrowTi *)self;
+    if (t->throw_on_addref) RaiseException(H15_EXC, 0, 0, NULL);
+    if (t->drop_disp) {
+        IDispatch *d = t->drop_disp;
+        t->drop_disp = NULL;
+        IDispatch_Release(d);
+    }
+    if (t->prot_page) make_ro(t->prot_page);
+    return (ULONG)InterlockedIncrement(&t->refs);
+}
 static ULONG WINAPI thti_release(void *self) { return (ULONG)InterlockedDecrement(&((ThrowTi *)self)->refs); }
 static HRESULT WINAPI thti_stub(void *self) { (void)self; return E_NOTIMPL; }
 
@@ -618,6 +632,7 @@ typedef struct DropStubSrv {
     IUnknownVtbl *lpVtbl;
     LONG refs;
     IRpcStubBuffer *drop_target;
+    int throw_on_addref;
 } DropStubSrv;
 
 static HRESULT WINAPI dss_qi(IUnknown *iface, REFIID riid, void **ppv)
@@ -633,33 +648,86 @@ static HRESULT WINAPI dss_qi(IUnknown *iface, REFIID riid, void **ppv)
     *ppv = iface;
     return S_OK;
 }
-static ULONG WINAPI dss_addref(IUnknown *iface) { return (ULONG)InterlockedIncrement(&((DropStubSrv *)iface)->refs); }
+static ULONG WINAPI dss_addref(IUnknown *iface)
+{
+    DropStubSrv *s = (DropStubSrv *)iface;
+    if (s->throw_on_addref) RaiseException(H15_EXC, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&s->refs);
+}
 static ULONG WINAPI dss_release(IUnknown *iface) { return (ULONG)InterlockedDecrement(&((DropStubSrv *)iface)->refs); }
 static IUnknownVtbl g_dss_vtbl = { dss_qi, dss_addref, dss_release };
+
+typedef struct DbgQiCtx { IRpcStubBuffer *sb; void *out; } DbgQiCtx;
+static void call_dbg_qi(void *arg)
+{
+    DbgQiCtx *c = (DbgQiCtx *)arg;
+    IRpcStubBuffer_DebugServerQueryInterface(c->sb, &c->out);
+}
 
 static void test_typelib_std_and_psoa(void)
 {
     /* SIB-H15P5-14: CreateStdDispatch SEH unwind in AddRef */
-    ThrowTi ti = { g_throw_ti_vtbl, 1 };
+    ThrowTi ti = { g_throw_ti_vtbl, 1, 1, NULL, NULL };
     StdDispCtx ctx = { &ti, NULL };
     struct seh_node sn = { 0 };
     int caught = seh_call(call_create_std_dispatch, &ctx, &sn);
     CHECK(caught == 1 && sn.code == H15_EXC && ctx.out == NULL,
           "CreateStdDispatch SEH unwind caught=%d code=0x%08lx out=%p", caught, (unsigned long)sn.code, (void *)ctx.out);
 
+    /* Review #3: StdDispatch::GetTypeInfo re-entrant Release UAF + RO out-ptr */
+    ThrowTi ti2 = { g_throw_ti_vtbl, 1, 0, NULL, NULL };
+    IUnknown *inner_u = NULL;
+    int dummy = 0;
+    HRESULT hr = CreateStdDispatch(NULL, &dummy, (ITypeInfo *)&ti2, &inner_u);
+    CHECK(SUCCEEDED(hr) && inner_u != NULL && ti2.refs == 2,
+          "CreateStdDispatch #2 hr=0x%08lx refs=%ld", (unsigned long)hr, (long)ti2.refs);
+    if (inner_u) {
+        IDispatch *disp = NULL;
+        hr = IUnknown_QueryInterface(inner_u, &IID_IDispatch, (void **)&disp);
+        IUnknown_Release(inner_u);
+        CHECK(SUCCEEDED(hr) && disp != NULL, "StdDispatch QI IDispatch hr=0x%08lx", (unsigned long)hr);
+        if (disp) {
+            ITypeInfo **out_page = (ITypeInfo **)alloc_prot_page();
+            ti2.drop_disp = disp;
+            ti2.prot_page = out_page;
+            hr = IDispatch_GetTypeInfo(disp, 0, 0, out_page);
+            CHECK(hr == E_POINTER && ti2.drop_disp == NULL && ti2.refs == 1,
+                  "StdDispatch::GetTypeInfo reentrant Release + RO out hr=0x%08lx refs=%ld",
+                  (unsigned long)hr, (long)ti2.refs);
+            VirtualFree(out_page, 0, MEM_RELEASE);
+        }
+    }
+
     /* SIB-H15P5-5: PSOAStubBuffer::Connect SelfPin */
     IPSFactoryBuffer *fb = NULL;
-    HRESULT hr = CoCreateInstance(&kCLSID_PSOAInterface, NULL, CLSCTX_INPROC_SERVER, &IID_IPSFactoryBuffer, (void **)&fb);
+    hr = CoCreateInstance(&kCLSID_PSOAInterface, NULL, CLSCTX_INPROC_SERVER, &IID_IPSFactoryBuffer, (void **)&fb);
     CHECK(SUCCEEDED(hr) && fb != NULL, "CoCreate PSOAInterface hr=0x%08lx", (unsigned long)hr);
     if (fb) {
         IRpcStubBuffer *sb = NULL;
         hr = IPSFactoryBuffer_CreateStub(fb, &IID_IDispatch, NULL, &sb);
         CHECK(SUCCEEDED(hr) && sb != NULL, "PSOA CreateStub hr=0x%08lx", (unsigned long)hr);
         if (sb) {
-            DropStubSrv srv = { &g_dss_vtbl, 1, sb };
+            DropStubSrv srv = { &g_dss_vtbl, 1, sb, 0 };
             hr = IRpcStubBuffer_Connect(sb, (IUnknown *)&srv);
             CHECK(SUCCEEDED(hr) && srv.drop_target == NULL && srv.refs == 1,
                   "PSOA Connect SelfPin hr=0x%08lx refs=%ld", (unsigned long)hr, (long)srv.refs);
+        }
+        /* Review #2: PSOAStubBuffer::DebugServerQueryInterface SEH unwind must not leak ComBoxNode pin */
+        sb = NULL;
+        hr = IPSFactoryBuffer_CreateStub(fb, &IID_IDispatch, NULL, &sb);
+        if (SUCCEEDED(hr) && sb) {
+            DropStubSrv srv2 = { &g_dss_vtbl, 1, NULL, 0 };
+            hr = IRpcStubBuffer_Connect(sb, (IUnknown *)&srv2);
+            CHECK(SUCCEEDED(hr) && srv2.refs == 2, "PSOA Connect #2 hr=0x%08lx refs=%ld", (unsigned long)hr, (long)srv2.refs);
+            srv2.throw_on_addref = 1;
+            DbgQiCtx dctx = { sb, NULL };
+            struct seh_node sn2 = { 0 };
+            int c2 = seh_call(call_dbg_qi, &dctx, &sn2);
+            IRpcStubBuffer_Disconnect(sb);
+            IRpcStubBuffer_Release(sb);
+            CHECK(c2 == 1 && sn2.code == H15_EXC && srv2.refs == 1,
+                  "PSOA DebugServerQueryInterface SEH unwind c=%d code=0x%08lx refs=%ld",
+                  c2, (unsigned long)sn2.code, (long)srv2.refs);
         }
         IPSFactoryBuffer_Release(fb);
     }
@@ -690,12 +758,20 @@ typedef struct HostileDsoDoc {
     LONG refs;
     IDSOControl_t *drop_dso;
     void *prot_page;
+    IDSOControl_t *clear_dso;
+    IUnknown *qi_ret_obj;
+    int throw_on_release;
 } HostileDsoDoc;
 
 static HRESULT WINAPI hdd_qi(IUnknown *iface, REFIID riid, void **ppv)
 {
     HostileDsoDoc *d = (HostileDsoDoc *)iface;
     (void)riid;
+    if (d->clear_dso) {
+        IDSOControl_t *c = d->clear_dso;
+        d->clear_dso = NULL;
+        c->lpVtbl->put_XMLDocument(c, NULL);
+    }
     if (d->drop_dso) {
         IDSOControl_t *t = d->drop_dso;
         d->drop_dso = NULL;
@@ -704,13 +780,34 @@ static HRESULT WINAPI hdd_qi(IUnknown *iface, REFIID riid, void **ppv)
     if (d->prot_page) {
         make_ro(d->prot_page);
     }
+    if (d->qi_ret_obj) {
+        IUnknown_AddRef(d->qi_ret_obj);
+        *ppv = d->qi_ret_obj;
+        return S_OK;
+    }
     InterlockedIncrement(&d->refs);
     *ppv = iface;
     return S_OK;
 }
 static ULONG WINAPI hdd_addref(IUnknown *iface) { return (ULONG)InterlockedIncrement(&((HostileDsoDoc *)iface)->refs); }
-static ULONG WINAPI hdd_release(IUnknown *iface) { return (ULONG)InterlockedDecrement(&((HostileDsoDoc *)iface)->refs); }
+static ULONG WINAPI hdd_release(IUnknown *iface)
+{
+    HostileDsoDoc *d = (HostileDsoDoc *)iface;
+    LONG r = InterlockedDecrement(&d->refs);
+    if (d->throw_on_release) {
+        d->throw_on_release = 0;
+        RaiseException(H15_EXC, 0, 0, NULL);
+    }
+    return (ULONG)r;
+}
 static IUnknownVtbl g_hdd_vtbl = { hdd_qi, hdd_addref, hdd_release };
+
+typedef struct DsoGetCtx { IDSOControl_t *dso; IUnknown *out; } DsoGetCtx;
+static void call_dso_get(void *arg)
+{
+    DsoGetCtx *c = (DsoGetCtx *)arg;
+    c->dso->lpVtbl->get_XMLDocument(c->dso, &c->out);
+}
 
 static void test_dso_control_selfpin_and_outptr(void)
 {
@@ -719,7 +816,7 @@ static void test_dso_control_selfpin_and_outptr(void)
     HRESULT hr = CoCreateInstance(&kCLSID_XMLDSOControl, NULL, CLSCTX_INPROC_SERVER, &kIID_IDSOControl, (void **)&dso);
     CHECK(SUCCEEDED(hr) && dso != NULL, "CoCreate XMLDSOControl #1 hr=0x%08lx", (unsigned long)hr);
     if (dso) {
-        HostileDsoDoc doc = { &g_hdd_vtbl, 1, dso, NULL };
+        HostileDsoDoc doc = { &g_hdd_vtbl, 1, dso, NULL, NULL, NULL, 0 };
         hr = dso->lpVtbl->put_XMLDocument(dso, (IUnknown *)&doc);
         CHECK(SUCCEEDED(hr) && doc.drop_dso == NULL && doc.refs == 1,
               "DSO put_XMLDocument SelfPin hr=0x%08lx refs=%ld", (unsigned long)hr, (long)doc.refs);
@@ -730,7 +827,7 @@ static void test_dso_control_selfpin_and_outptr(void)
     hr = CoCreateInstance(&kCLSID_XMLDSOControl, NULL, CLSCTX_INPROC_SERVER, &kIID_IDSOControl, (void **)&dso);
     CHECK(SUCCEEDED(hr) && dso != NULL, "CoCreate XMLDSOControl #2 hr=0x%08lx", (unsigned long)hr);
     if (dso) {
-        HostileDsoDoc doc = { &g_hdd_vtbl, 1, NULL, NULL };
+        HostileDsoDoc doc = { &g_hdd_vtbl, 1, NULL, NULL, NULL, NULL, 0 };
         hr = dso->lpVtbl->put_XMLDocument(dso, (IUnknown *)&doc);
         CHECK(SUCCEEDED(hr) && doc.refs == 2, "DSO put_XMLDocument #2 hr=0x%08lx refs=%ld", (unsigned long)hr, (long)doc.refs);
 
@@ -741,6 +838,26 @@ static void test_dso_control_selfpin_and_outptr(void)
         CHECK(hr == E_POINTER && doc.drop_dso == NULL && doc.refs == 1,
               "DSO get_XMLDocument RO-out + SelfPin hr=0x%08lx refs=%ld", (unsigned long)hr, (long)doc.refs);
         VirtualFree(out_page, 0, MEM_RELEASE);
+    }
+
+    /* Review #4: get_XMLDocument SEH unwind in keep->release() must release res */
+    dso = NULL;
+    hr = CoCreateInstance(&kCLSID_XMLDSOControl, NULL, CLSCTX_INPROC_SERVER, &kIID_IDSOControl, (void **)&dso);
+    if (SUCCEEDED(hr) && dso) {
+        HostileDsoDoc res_obj = { &g_hdd_vtbl, 1, NULL, NULL, NULL, NULL, 0 };
+        HostileDsoDoc doc = { &g_hdd_vtbl, 1, NULL, NULL, NULL, NULL, 0 };
+        hr = dso->lpVtbl->put_XMLDocument(dso, (IUnknown *)&doc);
+        CHECK(SUCCEEDED(hr) && doc.refs == 2, "DSO put_XMLDocument #3 hr=0x%08lx", (unsigned long)hr);
+        doc.clear_dso = dso;
+        doc.qi_ret_obj = (IUnknown *)&res_obj;
+        doc.throw_on_release = 1;
+        DsoGetCtx gctx = { dso, NULL };
+        struct seh_node sn = { 0 };
+        int caught = seh_call(call_dso_get, &gctx, &sn);
+        dso->lpVtbl->Release(dso);
+        CHECK(caught == 1 && sn.code == H15_EXC && doc.refs == 1 && res_obj.refs == 1,
+              "DSO get_XMLDocument keep->release SEH unwind caught=%d doc.refs=%ld res.refs=%ld",
+              caught, (long)doc.refs, (long)res_obj.refs);
     }
 }
 
@@ -978,6 +1095,36 @@ static void call_create_async_bc(void *arg)
     c->fn(c->in, 0, NULL, NULL, &c->out, 0);
 }
 
+typedef struct MinBsc {
+    IBindStatusCallbackVtbl *lpVtbl;
+    LONG refs;
+    int got_bindinfo;
+    int got_stop;
+} MinBsc;
+
+static HRESULT WINAPI mb_qi(IBindStatusCallback *i, REFIID r, void **p)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IBindStatusCallback)) {
+        IBindStatusCallback_AddRef(i); *p = i; return S_OK;
+    }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mb_addref(IBindStatusCallback *i) { return (ULONG)InterlockedIncrement(&((MinBsc *)i)->refs); }
+static ULONG WINAPI mb_release(IBindStatusCallback *i) { return (ULONG)InterlockedDecrement(&((MinBsc *)i)->refs); }
+static HRESULT WINAPI mb_onstart(IBindStatusCallback *i, DWORD r, IBinding *b) { (void)i; (void)r; (void)b; return S_OK; }
+static HRESULT WINAPI mb_getprio(IBindStatusCallback *i, LONG *p) { (void)i; (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI mb_onlow(IBindStatusCallback *i, DWORD r) { (void)i; (void)r; return S_OK; }
+static HRESULT WINAPI mb_onprog(IBindStatusCallback *i, ULONG p, ULONG pm, ULONG sc, LPCWSTR st) { (void)i; (void)p; (void)pm; (void)sc; (void)st; return S_OK; }
+static HRESULT WINAPI mb_onstop(IBindStatusCallback *i, HRESULT hr, LPCWSTR e) { (void)hr; (void)e; ((MinBsc *)i)->got_stop++; return S_OK; }
+static HRESULT WINAPI mb_getbi(IBindStatusCallback *i, DWORD *f, BINDINFO *bi) { (void)bi; ((MinBsc *)i)->got_bindinfo++; if (f) *f = 0; return S_OK; }
+static HRESULT WINAPI mb_ondata(IBindStatusCallback *i, DWORD b, DWORD s, FORMATETC *fe, STGMEDIUM *sm) { (void)i; (void)b; (void)s; (void)fe; (void)sm; return S_OK; }
+static HRESULT WINAPI mb_onobj(IBindStatusCallback *i, REFIID r, IUnknown *u) { (void)i; (void)r; (void)u; return S_OK; }
+
+static IBindStatusCallbackVtbl g_mb_vtbl = {
+    mb_qi, mb_addref, mb_release,
+    mb_onstart, mb_getprio, mb_onlow, mb_onprog, mb_onstop, mb_getbi, mb_ondata, mb_onobj
+};
+
 static void test_urlmon_all(void)
 {
     HMODULE hum = LoadLibraryW(L"urlmon.dll");
@@ -990,6 +1137,8 @@ static void test_urlmon_all(void)
     typedef HRESULT (WINAPI *RegisterMediaTypeClass_t)(IBindCtx *, UINT, const LPCSTR *, CLSID *, DWORD);
     typedef HRESULT (WINAPI *CoInternetCanonicalizeIUri_t)(void *, DWORD, void **);
     typedef HRESULT (WINAPI *RegisterBindStatusCallback_t)(IBindCtx *, IBindStatusCallback *, IBindStatusCallback **, DWORD);
+    typedef HRESULT (WINAPI *CopyBindInfo_t)(const BINDINFO *, BINDINFO *);
+    typedef HRESULT (WINAPI *URLOpenBlockingStreamW_t)(IUnknown *, LPCWSTR, IStream **, DWORD, IBindStatusCallback *);
 
     CreateURLMonikerEx_t pCreateMk = (CreateURLMonikerEx_t)GetProcAddress(hum, "CreateURLMonikerEx");
     CopyStgMedium_t pCopyStg = (CopyStgMedium_t)GetProcAddress(hum, "CopyStgMedium");
@@ -998,6 +1147,8 @@ static void test_urlmon_all(void)
     CreateAsyncBindCtxEx_t pCreateAsyncBc = (CreateAsyncBindCtxEx_t)GetProcAddress(hum, "CreateAsyncBindCtxEx");
     CoInternetCanonicalizeIUri_t pCanonUri = (CoInternetCanonicalizeIUri_t)GetProcAddress(hum, "CoInternetCanonicalizeIUri");
     RegisterBindStatusCallback_t pRegBsc = (RegisterBindStatusCallback_t)GetProcAddress(hum, "RegisterBindStatusCallback");
+    CopyBindInfo_t pCopyBi = (CopyBindInfo_t)GetProcAddress(hum, "CopyBindInfo");
+    URLOpenBlockingStreamW_t pUrlOpen = (URLOpenBlockingStreamW_t)GetProcAddress(hum, "URLOpenBlockingStreamW");
 
     /* 1. SIB-H15P5-5: UrlMoniker::Load SelfPin (stream drops last ref on moniker) */
     if (pCreateMk) {
@@ -1098,6 +1249,43 @@ static void test_urlmon_all(void)
         HRESULT hr = pRegBsc((IBindCtx *)&pbc, (IBindStatusCallback *)&bsc, prev_page, 0);
         CHECK(hr == E_POINTER, "RegisterBindStatusCallback RO ppBSCBPrev hr=0x%08lx", (unsigned long)hr);
         VirtualFree(prev_page, 0, MEM_RELEASE);
+    }
+
+    /* 8. Review #1: CopyBindInfo RO pbiDest after pUnk->AddRef must roll back stgmedData + pUnk */
+    if (pCopyBi) {
+        BINDINFO *dst_bi = (BINDINFO *)alloc_prot_page();
+        memset(dst_bi, 0, sizeof(*dst_bi));
+        dst_bi->cbSize = sizeof(*dst_bi);
+
+        ProtUnk med_rel = { &g_pu_vtbl, 1, NULL, 0 };
+        ProtUnk bi_unk = { &g_pu_vtbl, 1, dst_bi, 0 };
+        BINDINFO src_bi;
+        memset(&src_bi, 0, sizeof(src_bi));
+        src_bi.cbSize = sizeof(src_bi);
+        src_bi.szExtraInfo = L"extra=1";
+        src_bi.szCustomVerb = L"PATCH";
+        src_bi.stgmedData.tymed = TYMED_ISTREAM;
+        src_bi.stgmedData.pstm = NULL;
+        src_bi.stgmedData.pUnkForRelease = (IUnknown *)&med_rel;
+        src_bi.pUnk = (IUnknown *)&bi_unk;
+
+        HRESULT hr = pCopyBi(&src_bi, dst_bi);
+        CHECK(hr == E_POINTER && med_rel.refs == 1 && bi_unk.refs == 1,
+              "CopyBindInfo RO pbiDest rollback hr=0x%08lx med_rel=%ld bi_unk=%ld",
+              (unsigned long)hr, (long)med_rel.refs, (long)bi_unk.refs);
+        VirtualFree(dst_bi, 0, MEM_RELEASE);
+    }
+
+    /* 9. Review #5: URLOpenBlockingStreamW with inner IBindStatusCallback exercises ProxyUrlBsc
+     *    GetBindInfo/OnStartBinding/OnProgress/OnStopBinding SelfPin + tt_poke_copy */
+    if (pUrlOpen) {
+        MinBsc bsc = { &g_mb_vtbl, 1, 0, 0 };
+        IStream *stm = NULL;
+        HRESULT hr = pUrlOpen(NULL, L"about:blank", &stm, 0, (IBindStatusCallback *)&bsc);
+        CHECK(SUCCEEDED(hr) && stm != NULL && bsc.got_bindinfo > 0 && bsc.got_stop > 0 && bsc.refs == 1,
+              "URLOpenBlockingStreamW with BSC hr=0x%08lx bi=%d stop=%d refs=%ld",
+              (unsigned long)hr, bsc.got_bindinfo, bsc.got_stop, (long)bsc.refs);
+        if (stm) IStream_Release(stm);
     }
 
     FreeLibrary(hum);

@@ -5540,6 +5540,9 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
         if (pcbRead) *pcbRead = 0;
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
 
         pthread_mutex_lock(&mu_);
         bool in_sniff = (in_sniff_read_ > 0);
@@ -11235,88 +11238,97 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
     if (!src_sz || dst_sz < sizeof(ULONG) || src_sz > 0x1000 || dst_sz > 0x1000) return E_INVALIDARG_;
     if (!tt_mem_readable(pcbiSrc, src_sz) || !tt_mem_writable(pbiDest, dst_sz)) return E_POINTER;
 
-    /* Snapshot source bytes first to safely handle self-aliasing or overlapping buffers */
+    /* Snapshot source bytes first to safely handle self-aliasing or overlapping buffers,
+     * and stage the deep copy in dst_snap with CallRefs ownership so SEH unwind or a
+     * post-AppCall read-only flip on pbiDest cleanly rolls back every owned field. */
     std::vector<BYTE> src_snap(src_sz);
     memcpy(src_snap.data(), pcbiSrc, src_sz);
     const BYTE *sb = src_snap.data();
 
     ULONG copy_sz = src_sz < dst_sz ? src_sz : dst_sz;
-    memset(pbiDest, 0, dst_sz);
-    memcpy(pbiDest, sb, copy_sz);
-    memcpy(&pbiDest->cbSize, &dst_sz, sizeof dst_sz);
+    std::vector<BYTE> dst_snap(dst_sz, 0);
+    BYTE *db = dst_snap.data();
+    memcpy(db, sb, copy_sz);
+    memcpy(db + offsetof(BINDINFO_, cbSize), &dst_sz, sizeof dst_sz);
 
-    /* Clear owned pointer slots before deep-copying so rollback never frees caller's pointers */
-    if (dst_sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *)) {
-        WCHAR *z = nullptr;
-        memcpy(&pbiDest->szExtraInfo, &z, sizeof z);
-    }
-    if (dst_sz >= offsetof(BINDINFO_, stgmedData) + sizeof(STGMEDIUM_)) {
-        STGMEDIUM_ z = {};
-        memcpy(&pbiDest->stgmedData, &z, sizeof z);
-    }
-    if (dst_sz >= offsetof(BINDINFO_, szCustomVerb) + sizeof(WCHAR *)) {
-        WCHAR *z = nullptr;
-        memcpy(&pbiDest->szCustomVerb, &z, sizeof z);
-    }
-    if (dst_sz >= offsetof(BINDINFO_, pUnk) + sizeof(tt::IUnknown *)) {
-        tt::IUnknown *z = nullptr;
-        memcpy(&pbiDest->pUnk, &z, sizeof z);
-    }
-    if (dst_sz >= offsetof(BINDINFO_, securityAttributes) + sizeof(SECURITY_ATTRIBUTES_)) {   /* never copied (Windows) */
-        SECURITY_ATTRIBUTES_ z = {};
-        memcpy(&pbiDest->securityAttributes, &z, sizeof z);
-    }
+    /* Clear owned pointer slots before deep-copying */
+    if (dst_sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *))
+        memset(db + offsetof(BINDINFO_, szExtraInfo), 0, sizeof(WCHAR *));
+    if (dst_sz >= offsetof(BINDINFO_, stgmedData) + sizeof(STGMEDIUM_))
+        memset(db + offsetof(BINDINFO_, stgmedData), 0, sizeof(STGMEDIUM_));
+    if (dst_sz >= offsetof(BINDINFO_, szCustomVerb) + sizeof(WCHAR *))
+        memset(db + offsetof(BINDINFO_, szCustomVerb), 0, sizeof(WCHAR *));
+    if (dst_sz >= offsetof(BINDINFO_, pUnk) + sizeof(tt::IUnknown *))
+        memset(db + offsetof(BINDINFO_, pUnk), 0, sizeof(tt::IUnknown *));
+    if (dst_sz >= offsetof(BINDINFO_, securityAttributes) + sizeof(SECURITY_ATTRIBUTES_))   /* never copied (Windows) */
+        memset(db + offsetof(BINDINFO_, securityAttributes), 0, sizeof(SECURITY_ATTRIBUTES_));
+
+    tt::CallRefs refs;
+    WCHAR *dup_extra = nullptr;
+    WCHAR *dup_verb = nullptr;
+    STGMEDIUM_ *med_box = nullptr;
+    tt::IUnknown *owned_unk = nullptr;
 
     if (copy_sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *)) {
         WCHAR *src_extra = nullptr;
         memcpy(&src_extra, sb + offsetof(BINDINFO_, szExtraInfo), sizeof src_extra);
         if (src_extra) {
             std::u16string s;
-            if (!read_guest_wstr(src_extra, s)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
-            WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
-            if (!dup) { tt_ReleaseBindInfo(pbiDest); return E_OUTOFMEMORY_; }
-            memcpy(&pbiDest->szExtraInfo, &dup, sizeof dup);
+            if (!read_guest_wstr(src_extra, s)) return E_INVALIDARG_;
+            dup_extra = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
+            if (!dup_extra) return E_OUTOFMEMORY_;
+            refs.hold(dup_extra, [](void *p) { tt_CoTaskMemFree(p); });
+            memcpy(db + offsetof(BINDINFO_, szExtraInfo), &dup_extra, sizeof dup_extra);
         }
     }
     if (copy_sz >= offsetof(BINDINFO_, stgmedData) + sizeof(STGMEDIUM_)) {
         STGMEDIUM_ src_m, dst_m = {};
         memcpy(&src_m, sb + offsetof(BINDINFO_, stgmedData), sizeof src_m);
         HRESULT hr = tt_CopyStgMedium(&src_m, &dst_m);
-        if (FAILED(hr)) { tt_ReleaseBindInfo(pbiDest); return hr; }
-        if (!tt_poke_copy(&pbiDest->stgmedData, &dst_m, sizeof dst_m)) {
-            if (auto rel = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")) rel(&dst_m);
-            tt_ReleaseBindInfo(pbiDest);
-            return E_POINTER;
+        if (FAILED(hr)) return hr;
+        if (dst_m.tymed != TYMED_NULL_) {
+            med_box = new (std::nothrow) STGMEDIUM_(dst_m);
+            if (!med_box) {
+                if (auto rel = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")) rel(&dst_m);
+                return E_OUTOFMEMORY_;
+            }
+            refs.hold(med_box, [](void *p) {
+                auto *m = static_cast<STGMEDIUM_ *>(p);
+                STGMEDIUM_ copy = *m;
+                delete m;
+                if (auto rel = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")) rel(&copy);
+            });
         }
+        memcpy(db + offsetof(BINDINFO_, stgmedData), &dst_m, sizeof dst_m);
     }
     if (copy_sz >= offsetof(BINDINFO_, szCustomVerb) + sizeof(WCHAR *)) {
         WCHAR *src_verb = nullptr;
         memcpy(&src_verb, sb + offsetof(BINDINFO_, szCustomVerb), sizeof src_verb);
         if (src_verb) {
             std::u16string s;
-            if (!read_guest_wstr(src_verb, s)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
-            WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
-            if (!dup) { tt_ReleaseBindInfo(pbiDest); return E_OUTOFMEMORY_; }
-            if (!tt_poke_copy(&pbiDest->szCustomVerb, &dup, sizeof dup)) {
-                tt_CoTaskMemFree(dup);
-                tt_ReleaseBindInfo(pbiDest);
-                return E_POINTER;
-            }
+            if (!read_guest_wstr(src_verb, s)) return E_INVALIDARG_;
+            dup_verb = tt_co_wcsdup_alloc((const WCHAR *)s.c_str());
+            if (!dup_verb) return E_OUTOFMEMORY_;
+            refs.hold(dup_verb, [](void *p) { tt_CoTaskMemFree(p); });
+            memcpy(db + offsetof(BINDINFO_, szCustomVerb), &dup_verb, sizeof dup_verb);
         }
     }
     if (copy_sz >= offsetof(BINDINFO_, pUnk) + sizeof(tt::IUnknown *)) {
         tt::IUnknown *src_unk = nullptr;
         memcpy(&src_unk, sb + offsetof(BINDINFO_, pUnk), sizeof src_unk);
         if (src_unk) {
-            if (!tt_probe_com_slots(src_unk, { 1 }, false)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
+            if (!tt_probe_com_slots(src_unk, { 1 }, false)) return E_INVALIDARG_;
             { tt::AppCall app; src_unk->AddRef(); }
-            if (!tt_poke_copy(&pbiDest->pUnk, &src_unk, sizeof src_unk)) {
-                tt::com_release_safe(src_unk);
-                tt_ReleaseBindInfo(pbiDest);
-                return E_POINTER;
-            }
+            owned_unk = src_unk;
+            refs.hold(owned_unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+            memcpy(db + offsetof(BINDINFO_, pUnk), &owned_unk, sizeof owned_unk);
         }
     }
+    if (!tt_poke_copy(pbiDest, db, dst_sz)) return E_POINTER;
+    if (owned_unk) refs.give(owned_unk);
+    if (dup_verb) refs.give(dup_verb);
+    if (med_box) { refs.give(med_box); delete med_box; }
+    if (dup_extra) refs.give(dup_extra);
     return S_OK;
 }
 
@@ -12853,6 +12865,9 @@ public:
     HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override
     {
         if (pib && !tt_probe_com_iface(pib, 4, true)) return E_INVALIDARG_;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
         if (binding_) { IBinding_ *old = binding_; binding_ = nullptr; tt::com_release_safe(old); }
         if (pib) { { tt::AppCall app; pib->AddRef(); } binding_ = pib; }
         if (!inner_) return S_OK;
@@ -12876,6 +12891,9 @@ public:
     HRESULT WINAPI OnProgress(ULONG ulProgress, ULONG ulProgressMax, ULONG ulStatusCode, const WCHAR *szStatusText) override
     {
         if (!inner_) return S_OK;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
         HRESULT hr = S_OK;
         { tt::AppCall app; hr = inner_->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText); }
         if (download_file_ && hr == (HRESULT)0x80004004 /* E_ABORT */ && binding_) {
@@ -12897,6 +12915,9 @@ public:
     HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override
     {
         if (inner_) {
+            tt::CallRefs self_ref;
+            AddRef();
+            self_ref.hold(this);
             HRESULT hr = S_OK;
             { tt::AppCall app; hr = inner_->GetBindInfo(grfBINDF, pbindinfo); }
             DWORD f = 0;
