@@ -6922,6 +6922,7 @@ run "test_h14f_ws2_1440 (Hunt-14 Winsock2/AFD: H14F-1 reactor_kicked, H14F-2 loc
 run "test_h14k_uspgdip_1440 (Hunt-14 P5B: H14K-3/4/13..18/31..33/60 usp10, gdiplus, dwrite probes, TOCTOU, NX callbacks, SEH unwinds & OOM caps)" "TEST_H14K_USPGDIP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14k_uspgdip_1440.exe
 run "test_h14g_mfext_1440 (Hunt-14 P4A MF format/dxva/video/ext/asf: H14G-2/3/13/15/16/17/35/36/37/38/39/50)" "TEST_H14G_MFEXT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14g_mfext_1440.exe
 run "test_h14k_imeui_1440 (Hunt-14 P5B IME/WinUI: H14K-9/10/11/46/47/48/49/50/51/52/53/54/61/66)" "TEST_H14K_IMEUI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14k_imeui_1440.exe
+run "test_h14g_dstorage_1440 (Hunt-14 P4A GPU/DStorage/DXVA2/DirectML/AMD/DXCore/AvRt: H14G-1/4/5/6/7/29/46/47)" "TEST_H14G_DSTORAGE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TT_TEST_DS_GPU_WAIT_MS=50 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14g_dstorage_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

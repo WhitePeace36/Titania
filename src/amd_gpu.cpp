@@ -746,9 +746,10 @@ static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID
     GUID g;
     memcpy(&g, iid, sizeof g);
     if (g == IID_IAmdExtFfxApi) {
+        const bool wmma_fp8 = device_wmma_fp8(outer);
         auto *f = new (std::nothrow) amd_ifaces::FfxApi();
         if (!f) return E_OUTOFMEMORY;
-        f->wmma_fp8 = device_wmma_fp8(outer);
+        f->wmma_fp8 = wmma_fp8;
         *out = static_cast<amd_ifaces::IAmdExtFfxApi *>(f);
         return S_OK;
     }

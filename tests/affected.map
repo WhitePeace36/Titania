@@ -14174,3 +14174,14 @@ src/nonclient.cpp                    ^test_h14k_imeui_1440\b
 src/scrollbar.cpp                    ^test_h14k_imeui_1440\b
 src/clipboard.cpp                    ^test_h14k_imeui_1440\b
 tests/test_h14k_imeui_1440.c         ^test_h14k_imeui_1440\b
+
+# test_h14g_dstorage_1440: Hunt-14 P4A GPU/DStorage/DXVA2/DirectML/AMD/DXCore/AvRt (H14G-1/4/5/6/7/29/46/47)
+src/dstorage.cpp                     ^test_h14g_dstorage_1440\b
+src/dxva2.cpp                        ^test_h14g_dstorage_1440\b
+src/directml.cpp                     ^test_h14g_dstorage_1440\b
+src/amd_gpu.cpp                      ^test_h14g_dstorage_1440\b
+src/dxcore.cpp                       ^test_h14g_dstorage_1440\b
+src/avrt.cpp                         ^test_h14g_dstorage_1440\b
+src/vk_gamma.cpp                     ^test_h14g_dstorage_1440\b
+src/gl_gamma.cpp                     ^test_h14g_dstorage_1440\b
+tests/test_h14g_dstorage_1440.c      ^test_h14g_dstorage_1440\b

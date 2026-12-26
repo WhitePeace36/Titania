@@ -831,7 +831,7 @@ public:
 
 static pthread_once_t g_dxcore_once = PTHREAD_ONCE_INIT;
 static DXCoreAdapterFactoryImpl *g_dxcore_factory = nullptr;
-static void dxcore_init_factory() { g_dxcore_factory = new DXCoreAdapterFactoryImpl(); }
+static void dxcore_init_factory() { g_dxcore_factory = new (std::nothrow) DXCoreAdapterFactoryImpl(); }
 static DXCoreAdapterFactoryImpl *dxcore_factory()
 {
     pthread_once(&g_dxcore_once, dxcore_init_factory);
@@ -840,17 +840,20 @@ static DXCoreAdapterFactoryImpl *dxcore_factory()
 
 static HRESULT dxcore_factory_qi(const GUID &iid, void **out)
 {
-    return dxcore_factory()->QueryInterface(iid, out);
+    auto *f = dxcore_factory();
+    return f ? f->QueryInterface(iid, out) : E_OUTOFMEMORY;
 }
 
 static ULONG dxcore_release_adapter(DXCoreAdapterImpl *a)
 {
-    return dxcore_factory()->release_adapter(a);
+    auto *f = dxcore_factory();
+    return f ? f->release_adapter(a) : 0;
 }
 
 static ULONG dxcore_release_list(DXCoreAdapterListImpl *l)
 {
-    return dxcore_factory()->release_list(l);
+    auto *f = dxcore_factory();
+    return f ? f->release_list(l) : 0;
 }
 
 static WINAPI HRESULT tt_DXCoreCreateAdapterFactory(const GUID *riid, void **ppvFactory)
@@ -860,7 +863,8 @@ static WINAPI HRESULT tt_DXCoreCreateAdapterFactory(const GUID *riid, void **ppv
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
     GUID g;
     memcpy(&g, riid, sizeof g);
-    return dxcore_factory()->QueryInterface(g, ppvFactory);
+    auto *f = dxcore_factory();
+    return f ? f->QueryInterface(g, ppvFactory) : E_OUTOFMEMORY;
 }
 
 TT_EXPORTS("dxcore", dxcore, TT_X(DXCoreCreateAdapterFactory))

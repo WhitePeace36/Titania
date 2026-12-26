@@ -872,15 +872,33 @@ public:
 
 /* ---- IDStorageStatusArray ---- */
 
+constexpr UINT32 DS_MAX_STATUS_CAP = 1u << 20;
+
 class DsStatusArray final : public tt::LiveCom<DsStatusArray, IDStorageStatusArray> {
     struct Slot {
         uint8_t complete;
         HRESULT hr;
     };
-    std::vector<Slot> slots_;
+    Slot *slots_ = nullptr;
+    UINT32 cap_ = 0;
+
+    DsStatusArray(Slot *slots, UINT32 cap) : slots_(slots), cap_(cap) {}
 
 public:
-    explicit DsStatusArray(UINT32 cap) : slots_(cap, Slot{ 1u, S_OK }) {}
+    static DsStatusArray *create(UINT32 cap)
+    {
+        if (cap == 0 || cap > DS_MAX_STATUS_CAP) return nullptr;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)cap, sizeof(Slot), &bytes)) return nullptr;
+        Slot *p = static_cast<Slot *>(malloc(bytes));
+        if (!p) return nullptr;
+        for (UINT32 i = 0; i < cap; i++) p[i] = { 1u, S_OK };
+        DsStatusArray *sa = new (std::nothrow) DsStatusArray(p, cap);
+        if (!sa) { free(p); return nullptr; }
+        return sa;
+    }
+
+    ~DsStatusArray() { free(slots_); }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -898,29 +916,29 @@ public:
 
     bool WINAPI IsComplete(UINT32 index) override
     {
-        if (index >= slots_.size()) return false;
+        if (index >= cap_) return false;
         return __atomic_load_n(&slots_[index].complete, __ATOMIC_ACQUIRE) != 0;
     }
 
     HRESULT WINAPI GetHResult(UINT32 index) override
     {
-        if (index >= slots_.size()) return E_DS_INDEX_BOUND;
+        if (index >= cap_) return E_DS_INDEX_BOUND;
         if (!__atomic_load_n(&slots_[index].complete, __ATOMIC_ACQUIRE)) return E_DS_PENDING;
         return __atomic_load_n(&slots_[index].hr, __ATOMIC_ACQUIRE);
     }
 
-    UINT32 capacity() const { return (UINT32)slots_.size(); }
+    UINT32 capacity() const { return cap_; }
 
     void mark_pending(UINT32 index)
     {
-        if (index >= slots_.size()) return;
+        if (index >= cap_) return;
         __atomic_store_n(&slots_[index].hr, S_OK, __ATOMIC_RELAXED);
         __atomic_store_n(&slots_[index].complete, 0u, __ATOMIC_RELEASE);
     }
 
     void complete(UINT32 index, HRESULT hr)
     {
-        if (index >= slots_.size()) return;
+        if (index >= cap_) return;
         __atomic_store_n(&slots_[index].hr, hr, __ATOMIC_RELAXED);
         __atomic_store_n(&slots_[index].complete, 1u, __ATOMIC_RELEASE);
     }
@@ -1068,7 +1086,7 @@ public:
         HANDLE dup = nullptr;
         if (tt_duplicate_handle_internal((HANDLE)(INT_PTR)-1, src, (HANDLE)(INT_PTR)-1, &dup, 0, FALSE, 2u /* DUPLICATE_SAME_ACCESS */))
             return dup;
-        return src;
+        return nullptr;
     }
 
     HRESULT WINAPI GetRequests(UINT32 maxRequests, DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST *requests,
@@ -1245,8 +1263,20 @@ class DsD3D12Uploader {
     tt::IUnknown *staging_ = nullptr;
     uint64_t staging_cap_ = 0;
     uint64_t fence_val_ = 0;
+    uint64_t completed_val_ = 0;
     HANDLE ev_ = nullptr;
     bool inited_ = false;
+
+    static DWORD gpu_wait_ms()
+    {
+        static const DWORD ms = []() -> DWORD {
+            const char *h = getenv("TITANIA_TEST_HOOKS");
+            const char *m = getenv("TT_TEST_DS_GPU_WAIT_MS");
+            int v = (h && h[0] == '1' && m) ? atoi(m) : 0;
+            return v > 0 ? (DWORD)v : 30000u;
+        }();
+        return ms;
+    }
 
     bool ensure_init()
     {
@@ -1262,24 +1292,37 @@ class DsD3D12Uploader {
         INT32 list_type = 3; /* D3D12_COMMAND_LIST_TYPE_COPY */
         DS_D3D12_COMMAND_QUEUE_DESC qd = { list_type, 0, 0, 0 };
         HRESULT hr;
-        { tt::AppCall app; hr = create_cq(dev_, &qd, &IID_ID3D12CommandQueue, (void **)&cq_); }
-        if (hr < 0 || !cq_) {
+        tt::IUnknown *tmp = nullptr;
+        { tt::AppCall app; hr = create_cq(dev_, &qd, &IID_ID3D12CommandQueue, (void **)&tmp); }
+        if (hr < 0 || !tmp) {
+            tmp = nullptr;
             list_type = 0; /* fallback DIRECT */
             qd.Type = 0;
-            { tt::AppCall app; hr = create_cq(dev_, &qd, &IID_ID3D12CommandQueue, (void **)&cq_); }
+            { tt::AppCall app; hr = create_cq(dev_, &qd, &IID_ID3D12CommandQueue, (void **)&tmp); }
         }
-        if (hr < 0 || !cq_) return false;
-        { tt::AppCall app; hr = create_ca(dev_, list_type, &IID_ID3D12CommandAllocator, (void **)&ca_); }
-        if (hr < 0 || !ca_) { cleanup(); return false; }
-        { tt::AppCall app; hr = create_cl(dev_, 0, list_type, ca_, nullptr, &IID_ID3D12GraphicsCommandList, (void **)&cl_); }
-        if (hr < 0 || !cl_) { cleanup(); return false; }
+        if (hr < 0 || !tmp) return false;
+        cq_ = tmp;
+
+        tmp = nullptr;
+        { tt::AppCall app; hr = create_ca(dev_, list_type, &IID_ID3D12CommandAllocator, (void **)&tmp); }
+        if (hr < 0 || !tmp) { cleanup(); return false; }
+        ca_ = tmp;
+
+        tmp = nullptr;
+        { tt::AppCall app; hr = create_cl(dev_, 0, list_type, ca_, nullptr, &IID_ID3D12GraphicsCommandList, (void **)&tmp); }
+        if (hr < 0 || !tmp) { cleanup(); return false; }
+        cl_ = tmp;
+
         if (tt_probe_com_iface(cl_, 10, true)) {
             auto cl_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(cl_, 9);
             tt::AppCall app;
             cl_close(cl_);
         }
-        { tt::AppCall app; hr = create_fe(dev_, 0, 0, &IID_ID3D12Fence, (void **)&fence_); }
-        if (hr < 0 || !fence_) { cleanup(); return false; }
+        tmp = nullptr;
+        { tt::AppCall app; hr = create_fe(dev_, 0, 0, &IID_ID3D12Fence, (void **)&tmp); }
+        if (hr < 0 || !tmp) { cleanup(); return false; }
+        fence_ = tmp;
+
         ev_ = k32().CreateEventW ? k32().CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr;
         if (!ev_) { cleanup(); return false; }
         return true;
@@ -1299,10 +1342,32 @@ class DsD3D12Uploader {
                                               const DS_D3D12_RESOURCE_DESC *, INT32, const void *,
                                               const GUID *, void **))com_vslot(dev_, 27);
         HRESULT hr;
-        { tt::AppCall app; hr = create_res(dev_, &hp, 0, &rd, 0xAC3 /* GENERIC_READ */, nullptr, &IID_ID3D12Resource, (void **)&staging_); }
-        if (hr < 0 || !staging_) { staging_ = nullptr; return nullptr; }
+        tt::IUnknown *tmp = nullptr;
+        { tt::AppCall app; hr = create_res(dev_, &hp, 0, &rd, 0xAC3 /* GENERIC_READ */, nullptr, &IID_ID3D12Resource, (void **)&tmp); }
+        if (hr < 0 || !tmp) return nullptr;
+        staging_ = tmp;
         staging_cap_ = alloc_sz;
         return staging_;
+    }
+
+    HRESULT wait_inflight()
+    {
+        if (completed_val_ >= fence_val_) return S_OK;
+        if (!fence_ || !ev_ || !k32().WaitForSingleObject || !tt_probe_com_iface(fence_, 10, true))
+            return E_FAIL;
+        auto f_done = (UINT64 (WINAPI *)(tt::IUnknown *))com_vslot(fence_, 8);
+        uint64_t cur = 0;
+        { tt::AppCall app; cur = f_done(fence_); }
+        if (cur >= fence_val_) { completed_val_ = cur; return S_OK; }
+        auto f_ev = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, HANDLE))com_vslot(fence_, 9);
+        HRESULT hr;
+        { tt::AppCall app; hr = f_ev(fence_, fence_val_, ev_); }
+        if (hr < 0) return hr;
+        DWORD wr = k32().WaitForSingleObject(ev_, gpu_wait_ms());
+        if (wr != 0u /* WAIT_OBJECT_0 */)
+            return hr_from_win32(wr == 0x00000102u ? 1460u /* ERROR_TIMEOUT */ : 6u /* ERROR_INVALID_HANDLE */);
+        completed_val_ = fence_val_;
+        return S_OK;
     }
 
     HRESULT submit_and_wait()
@@ -1312,8 +1377,6 @@ class DsD3D12Uploader {
         auto cl_close = (HRESULT (WINAPI *)(tt::IUnknown *))com_vslot(cl_, 9);
         auto cq_exec  = (void (WINAPI *)(tt::IUnknown *, UINT32, tt::IUnknown **))com_vslot(cq_, 10);
         auto cq_sig   = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown *, UINT64))com_vslot(cq_, 14);
-        auto f_done   = (UINT64 (WINAPI *)(tt::IUnknown *))com_vslot(fence_, 8);
-        auto f_ev     = (HRESULT (WINAPI *)(tt::IUnknown *, UINT64, HANDLE))com_vslot(fence_, 9);
 
         HRESULT hr;
         { tt::AppCall app; hr = cl_close(cl_); }
@@ -1322,15 +1385,8 @@ class DsD3D12Uploader {
         { tt::AppCall app; cq_exec(cq_, 1, lists); }
         uint64_t val = ++fence_val_;
         { tt::AppCall app; hr = cq_sig(cq_, fence_, val); }
-        if (hr < 0) return hr;
-        uint64_t cur = 0;
-        { tt::AppCall app; cur = f_done(fence_); }
-        if (cur < val) {
-            { tt::AppCall app; hr = f_ev(fence_, val, ev_); }
-            if (hr < 0) return hr;
-            if (k32().WaitForSingleObject) k32().WaitForSingleObject(ev_, 30000);
-        }
-        return S_OK;
+        if (hr < 0) { fence_val_--; return hr; }
+        return wait_inflight();
     }
 
     bool reset_cmd()
@@ -1345,14 +1401,21 @@ class DsD3D12Uploader {
         return hr >= 0;
     }
 
-    bool map_staging(tt::IUnknown *stg, void **ptr)
+    bool map_staging(tt::IUnknown *stg, void **ptr, uint64_t need_bytes)
     {
-        if (!tt_probe_com_iface(stg, 10, true)) return false;
+        if (!tt_probe_com_iface(stg, 10, true) || need_bytes > SIZE_MAX) return false;
         auto fn_map = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const DS_D3D12_RANGE *, void **))com_vslot(stg, 8);
         DS_D3D12_RANGE r = { 0, 0 };
+        void *p = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = fn_map(stg, 0, &r, ptr); }
-        return hr >= 0 && *ptr != nullptr;
+        { tt::AppCall app; hr = fn_map(stg, 0, &r, &p); }
+        if (hr < 0 || !p) return false;
+        if (need_bytes > 0 && !tt_mem_writable(p, (size_t)need_bytes)) {
+            unmap_staging(stg);
+            return false;
+        }
+        *ptr = p;
+        return true;
     }
 
     void unmap_staging(tt::IUnknown *stg)
@@ -1379,6 +1442,8 @@ public:
         if (cq_)      { safe_guest_release(cq_);      cq_ = nullptr; }
         if (ev_)      { if (k32().CloseHandle) k32().CloseHandle(ev_); ev_ = nullptr; }
         if (dev_)     { safe_guest_release(dev_);     dev_ = nullptr; }
+        fence_val_ = 0;
+        completed_val_ = 0;
         inited_ = false;
     }
 
@@ -1386,10 +1451,12 @@ public:
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         if (!ensure_init()) return E_FAIL;
+        HRESULT whr = wait_inflight();
+        if (whr < 0) return whr;
         tt::IUnknown *stg = ensure_staging(size);
         if (!stg) return E_OUTOFMEMORY;
         void *mapped = nullptr;
-        if (!map_staging(stg, &mapped)) return E_FAIL;
+        if (!map_staging(stg, &mapped, size)) return E_FAIL;
         if (size) memcpy(mapped, data, size);
         unmap_staging(stg);
         if (!reset_cmd()) return E_FAIL;
@@ -1405,6 +1472,8 @@ public:
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         if (box.right <= box.left || box.bottom <= box.top || box.back <= box.front) return E_INVALIDARG;
         if (!ensure_init()) return E_FAIL;
+        HRESULT whr = wait_inflight();
+        if (whr < 0) return whr;
 
         DS_D3D12_RESOURCE_DESC desc = {};
         auto get_desc = (DS_D3D12_RESOURCE_DESC *(WINAPI *)(tt::IUnknown *, DS_D3D12_RESOURCE_DESC *))com_vslot(dst_res, 10);
@@ -1422,29 +1491,29 @@ public:
         auto get_fp = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_RESOURCE_DESC *, UINT32, UINT32, UINT64,
                                        DS_D3D12_PLACED_FOOTPRINT *, UINT32 *, UINT64 *, UINT64 *))com_vslot(dev_, 38);
         { tt::AppCall app; get_fp(dev_, &rdesc, 0, 1, 0, &fp, &num_rows, &row_bytes, &total_bytes); }
-        if (total_bytes == 0 || total_bytes == UINT64_MAX || row_bytes == 0 || row_bytes > SIZE_MAX) return E_INVALIDARG;
+        if (total_bytes == 0 || total_bytes == UINT64_MAX || total_bytes > SIZE_MAX || row_bytes == 0 || row_bytes > SIZE_MAX) return E_INVALIDARG;
         if (fp.Offset > total_bytes) return E_INVALIDARG;
 
         tt::IUnknown *stg = ensure_staging(total_bytes);
         if (!stg) return E_OUTOFMEMORY;
         void *mapped = nullptr;
-        if (!map_staging(stg, &mapped)) return E_FAIL;
+        if (!map_staging(stg, &mapped, total_bytes)) return E_FAIL;
 
         uint32_t depth = fp.Footprint.Depth ? fp.Footprint.Depth : 1u;
         size_t src_off = 0;
         HRESULT copy_hr = S_OK;
-        for (uint32_t z = 0; z < depth && copy_hr == S_OK; z++) {
-            for (uint32_t y = 0; y < num_rows; y++) {
+        for (uint32_t z = 0; z < depth && copy_hr == S_OK && src_off < size; z++) {
+            for (uint32_t y = 0; y < num_rows && src_off < size; y++) {
                 uint64_t row_idx = (uint64_t)z * num_rows + y;
                 uint64_t dst_off = 0;
                 if (!tt::checked_mul(row_idx, (uint64_t)fp.Footprint.RowPitch, &dst_off)) { copy_hr = E_INVALIDARG; break; }
-                size_t copy_n = (size_t)row_bytes;
-                if (src_off + copy_n > size) copy_n = (src_off < size) ? (size - src_off) : 0;
+                size_t rem = size - src_off;
+                size_t copy_n = row_bytes < rem ? (size_t)row_bytes : rem;
                 uint64_t abs_off = 0;
-                if (!tt::checked_add(fp.Offset, dst_off, &abs_off) || abs_off > staging_cap_ ||
-                    copy_n > staging_cap_ - abs_off) { copy_hr = E_INVALIDARG; break; }
+                if (!tt::checked_add(fp.Offset, dst_off, &abs_off) || abs_off > total_bytes ||
+                    copy_n > total_bytes - abs_off) { copy_hr = E_INVALIDARG; break; }
                 if (copy_n) memcpy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n);
-                src_off += (size_t)row_bytes;
+                if (!tt::checked_add(src_off, (size_t)row_bytes, &src_off)) src_off = size;
             }
         }
         unmap_staging(stg);
@@ -1466,6 +1535,8 @@ public:
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         if (!ensure_init()) return E_FAIL;
+        HRESULT whr = wait_inflight();
+        if (whr < 0) return whr;
 
         DS_D3D12_RESOURCE_DESC desc = {};
         auto get_desc = (DS_D3D12_RESOURCE_DESC *(WINAPI *)(tt::IUnknown *, DS_D3D12_RESOURCE_DESC *))com_vslot(dst_res, 10);
@@ -1486,30 +1557,30 @@ public:
         auto get_fp = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_RESOURCE_DESC *, UINT32, UINT32, UINT64,
                                        DS_D3D12_PLACED_FOOTPRINT *, UINT32 *, uint64_t *, UINT64 *))com_vslot(dev_, 38);
         { tt::AppCall app; get_fp(dev_, &desc, first_sub, count, 0, fps.data(), rows.data(), rbytes.data(), &total_bytes); }
-        if (total_bytes == 0 || total_bytes == UINT64_MAX) return E_INVALIDARG;
+        if (total_bytes == 0 || total_bytes == UINT64_MAX || total_bytes > SIZE_MAX) return E_INVALIDARG;
 
         tt::IUnknown *stg = ensure_staging(total_bytes);
         if (!stg) return E_OUTOFMEMORY;
         void *mapped = nullptr;
-        if (!map_staging(stg, &mapped)) return E_FAIL;
+        if (!map_staging(stg, &mapped, total_bytes)) return E_FAIL;
 
         size_t src_off = 0;
         HRESULT copy_hr = S_OK;
-        for (uint32_t i = 0; i < count && copy_hr == S_OK; i++) {
+        for (uint32_t i = 0; i < count && copy_hr == S_OK && src_off < size; i++) {
             if (rbytes[i] > SIZE_MAX) { copy_hr = E_INVALIDARG; break; }
             uint32_t depth = fps[i].Footprint.Depth ? fps[i].Footprint.Depth : 1u;
-            for (uint32_t z = 0; z < depth && copy_hr == S_OK; z++) {
-                for (uint32_t y = 0; y < rows[i]; y++) {
+            for (uint32_t z = 0; z < depth && copy_hr == S_OK && src_off < size; z++) {
+                for (uint32_t y = 0; y < rows[i] && src_off < size; y++) {
                     uint64_t row_idx = (uint64_t)z * rows[i] + y;
                     uint64_t dst_off = 0;
                     if (!tt::checked_mul(row_idx, (uint64_t)fps[i].Footprint.RowPitch, &dst_off)) { copy_hr = E_INVALIDARG; break; }
-                    size_t copy_n = (size_t)rbytes[i];
-                    if (src_off + copy_n > size) copy_n = (src_off < size) ? (size - src_off) : 0;
+                    size_t rem = size - src_off;
+                    size_t copy_n = rbytes[i] < rem ? (size_t)rbytes[i] : rem;
                     uint64_t abs_off = 0;
-                    if (!tt::checked_add(fps[i].Offset, dst_off, &abs_off) || abs_off > staging_cap_ ||
-                        copy_n > staging_cap_ - abs_off) { copy_hr = E_INVALIDARG; break; }
+                    if (!tt::checked_add(fps[i].Offset, dst_off, &abs_off) || abs_off > total_bytes ||
+                        copy_n > total_bytes - abs_off) { copy_hr = E_INVALIDARG; break; }
                     if (copy_n) memcpy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n);
-                    src_off += (size_t)rbytes[i];
+                    if (!tt::checked_add(src_off, (size_t)rbytes[i], &src_off)) src_off = size;
                 }
             }
         }
@@ -1536,10 +1607,12 @@ public:
     {
         if (!dst_res || !tt_probe_com_iface(dst_res, 11, true)) return E_INVALIDARG;
         if (!ensure_init()) return E_FAIL;
+        HRESULT whr = wait_inflight();
+        if (whr < 0) return whr;
         tt::IUnknown *stg = ensure_staging(size);
         if (!stg) return E_OUTOFMEMORY;
         void *mapped = nullptr;
-        if (!map_staging(stg, &mapped)) return E_FAIL;
+        if (!map_staging(stg, &mapped, size)) return E_FAIL;
         if (size) memcpy(mapped, data, size);
         unmap_staging(stg);
 
@@ -1972,10 +2045,6 @@ public:
         }
         UINT8 src_type = (UINT8)(snap.Options.Types & 1u);
         UINT8 dst_type = (UINT8)((snap.Options.Types >> 1) & 0x7Fu);
-        if (src_type == DS_SOURCE_FILE) {
-            tt::ComPtr<DsFile> f = DsFile::acquire(snap.Source.File.Source);
-            if (f) { f->AddRef(); c.file = f.get(); }
-        }
         if (dst_type == DS_DST_BUFFER || dst_type == DS_DST_TEXTURE_REGION ||
             dst_type == DS_DST_MULTIPLE_SUBRESOURCES || dst_type == DS_DST_TILES) {
             tt::IUnknown *res = (dst_type == DS_DST_BUFFER) ? snap.Destination.Buffer.Resource
@@ -1986,6 +2055,10 @@ public:
                 safe_guest_addref(res);
                 c.d3d_res = res;
             }
+        }
+        if (src_type == DS_SOURCE_FILE) {
+            tt::ComPtr<DsFile> f = DsFile::acquire(snap.Source.File.Source);
+            if (f) { f->AddRef(); c.file = f.get(); }
         }
 
         bool auto_submit = false;
@@ -2311,7 +2384,7 @@ public:
             std::string nm;
             if (!tt_probe_copy_astr(name, nm, 256)) return E_POINTER;
         }
-        DsStatusArray *sa = new (std::nothrow) DsStatusArray(capacity);
+        DsStatusArray *sa = DsStatusArray::create(capacity);
         if (!sa) return E_OUTOFMEMORY;
         sa->publish();
         HRESULT hr = sa->QueryInterface(iid, ppv);

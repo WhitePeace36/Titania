@@ -190,7 +190,8 @@ void *tt_mmcss_begin(const char *task)
     for (const char *p = task; *p; p++) name += (char16_t)(unsigned char)*p;
     Task t;
     if (!builtin_task(name.c_str(), &t)) return nullptr;
-    Entry *e = new Entry;
+    Entry *e = new (std::nothrow) Entry;
+    if (!e) return nullptr;
     e->tid = gettid_();
     e->task = t;
     return e;
@@ -200,7 +201,8 @@ void *tt_mmcss_begin_w(const uint16_t *task, int avprio)
     if (!task || !*task) return nullptr;
     Task t;
     if (!builtin_task((const char16_t *)task, &t) && !read_task(task, &t)) return nullptr;
-    Entry *e = new Entry;
+    Entry *e = new (std::nothrow) Entry;
+    if (!e) return nullptr;
     e->tid = gettid_();
     e->task = t;
     e->avprio = clampi(avprio, -2, 2);
@@ -461,12 +463,14 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
                 g_id.d4[0] = (uint8_t)((g_id.d4[0] & 0x3F) | 0x80);
             } while (to_group(g_id));
         } else if (to_group(g_id)) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
-        OrderGroup *g = new OrderGroup;
+        OrderGroup *g = new (std::nothrow) OrderGroup;
+        if (!g) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
         g->id = g_id;
         g->period_ns = to_ns(p);
         g->timeout_ns = t < 0 ? -1 : to_ns(t);
         g->start = g->phase_start = mono_ns();
-        OrderCtx *c = new OrderCtx{ g, 1, (DWORD)gettid_() };
+        OrderCtx *c = new (std::nothrow) OrderCtx{ g, 1, (DWORD)gettid_() };
+        if (!c) { delete g; tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
         c->since = g->start;
         g->members.push_back(c);
         to_groups.push_back(g);

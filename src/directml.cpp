@@ -432,11 +432,21 @@ static inline const void *com_vslot(const void *obj, size_t idx)
 /* ---- Private Data Mixin (off-lock COM release) ---- */
 
 struct PrivateDataEntry {
-    GUID                    guid;
-    bool                    is_iface = false;
-    std::vector<uint8_t>    bytes;
-    tt::ComBox<tt::IUnknown> iface;
+    GUID                         guid;
+    bool                         is_iface = false;
+    std::vector<uint8_t>         bytes;
+    tt::ComBoxNode<tt::IUnknown> *iface = nullptr;
 };
+
+static void dml_release_com_node(void *p)
+{
+    if (p) static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release();
+}
+
+static void dml_release_unk(void *p)
+{
+    if (p) tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+}
 
 class PrivateDataStore {
     pthread_mutex_t               lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -446,15 +456,15 @@ class PrivateDataStore {
 public:
     ~PrivateDataStore()
     {
-        std::vector<tt::ComBox<tt::IUnknown>> to_drop;
+        std::vector<tt::ComBoxNode<tt::IUnknown> *> to_drop;
         {
             tt::ScopedLock lk(lock_);
             for (auto &e : entries_) {
-                if (e.iface) to_drop.push_back(std::move(e.iface));
+                if (e.iface) { to_drop.push_back(e.iface); e.iface = nullptr; }
             }
             entries_.clear();
         }
-        to_drop.clear();
+        for (auto *n : to_drop) n->release();
     }
 
     HRESULT get(const GUID &guid_ref, UINT32 *dataSize, void *data)
@@ -468,14 +478,14 @@ public:
         bool found = false;
         bool is_iface = false;
         std::vector<uint8_t> copy_bytes;
-        tt::ComBox<tt::IUnknown> copy_iface;
+        tt::ComBoxNode<tt::IUnknown> *copy_node = nullptr;
         {
             tt::ScopedLock lk(lock_);
             for (const auto &e : entries_) {
                 if (memcmp(&e.guid, &g, sizeof(GUID)) == 0) {
                     found = true;
                     is_iface = e.is_iface;
-                    if (is_iface) copy_iface = e.iface;
+                    if (is_iface) { copy_node = e.iface; if (copy_node) copy_node->pin(); }
                     else copy_bytes = e.bytes;
                     break;
                 }
@@ -485,18 +495,28 @@ public:
 
         UINT32 need = is_iface ? (UINT32)sizeof(void *) : (UINT32)copy_bytes.size();
         if (!data) {
+            dml_release_com_node(copy_node);
             memcpy(dataSize, &need, sizeof(need));
             return S_OK;
         }
         if (cap < need) {
+            dml_release_com_node(copy_node);
             memcpy(dataSize, &need, sizeof(need));
             return DXGI_ERROR_MORE_DATA_;
         }
-        if (need > 0 && !tt_mem_writable(data, need)) return E_POINTER;
+        if (need > 0 && !tt_mem_writable(data, need)) {
+            dml_release_com_node(copy_node);
+            return E_POINTER;
+        }
         if (is_iface) {
-            tt::IUnknown *p = copy_iface.get();
+            tt::IUnknown *p = copy_node ? copy_node->ptr : nullptr;
+            tt::UnwindUndo node_undo(copy_node, dml_release_com_node);
             if (p) tt::com_addref_safe(p);
             memcpy(data, &p, sizeof(p));
+            memcpy(dataSize, &need, sizeof(need));
+            node_undo.end();
+            dml_release_com_node(copy_node);
+            return S_OK;
         } else if (need > 0) {
             memcpy(data, copy_bytes.data(), need);
         }
@@ -511,7 +531,7 @@ public:
         if (dataSize > (16u * 1024u * 1024u)) return E_INVALIDARG;
         if (dataSize > 0 && (!data || !tt_mem_readable(data, dataSize))) return E_POINTER;
 
-        tt::ComBox<tt::IUnknown> old_iface;
+        tt::ComBoxNode<tt::IUnknown> *old_iface = nullptr;
         std::vector<uint8_t> buf;
         if (data && dataSize > 0) {
             buf.resize(dataSize);
@@ -519,19 +539,22 @@ public:
         }
         {
             tt::ScopedLock lk(lock_);
+            bool matched = false;
             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
                 if (memcmp(&it->guid, &g, sizeof(GUID)) == 0) {
-                    old_iface = std::move(it->iface);
+                    matched = true;
+                    old_iface = it->iface;
+                    it->iface = nullptr;
                     if (!data || dataSize == 0) {
                         entries_.erase(it);
                     } else {
                         it->is_iface = false;
                         it->bytes = std::move(buf);
                     }
-                    return S_OK;
+                    break;
                 }
             }
-            if (data && dataSize > 0) {
+            if (!matched && data && dataSize > 0) {
                 PrivateDataEntry e = {};
                 e.guid = g;
                 e.is_iface = false;
@@ -539,6 +562,7 @@ public:
                 entries_.push_back(std::move(e));
             }
         }
+        dml_release_com_node(old_iface);
         return S_OK;
     }
 
@@ -546,35 +570,41 @@ public:
     {
         GUID g = {};
         if (!tt_probe_guid_ref(guid_ref, &g)) return E_POINTER;
-        tt::ComBox<tt::IUnknown> new_iface;
+        tt::ComBoxNode<tt::IUnknown> *new_iface = nullptr;
         if (data) {
-            new_iface = tt::ComBox<tt::IUnknown>::retain(const_cast<tt::IUnknown *>(data));
+            new_iface = tt::ComBoxNode<tt::IUnknown>::retain(const_cast<tt::IUnknown *>(data));
             if (!new_iface) return E_INVALIDARG;
         }
-        tt::ComBox<tt::IUnknown> old_iface;
+        tt::ComBoxNode<tt::IUnknown> *old_iface = nullptr;
         {
             tt::ScopedLock lk(lock_);
+            bool matched = false;
             for (auto it = entries_.begin(); it != entries_.end(); ++it) {
                 if (memcmp(&it->guid, &g, sizeof(GUID)) == 0) {
-                    old_iface = std::move(it->iface);
+                    matched = true;
+                    old_iface = it->iface;
+                    it->iface = nullptr;
                     if (!new_iface) {
                         entries_.erase(it);
                     } else {
                         it->is_iface = true;
                         it->bytes.clear();
-                        it->iface = std::move(new_iface);
+                        it->iface = new_iface;
+                        new_iface = nullptr;
                     }
-                    return S_OK;
+                    break;
                 }
             }
-            if (new_iface) {
+            if (!matched && new_iface) {
                 PrivateDataEntry e = {};
                 e.guid = g;
                 e.is_iface = true;
-                e.iface = std::move(new_iface);
+                e.iface = new_iface;
+                new_iface = nullptr;
                 entries_.push_back(std::move(e));
             }
         }
+        dml_release_com_node(old_iface);
         return S_OK;
     }
 
@@ -2079,7 +2109,9 @@ static WINAPI HRESULT tt_DMLCreateDeviceFromD3D12CommandQueue(tt::IUnknown *d3d1
     { tt::AppCall app; hr = get_dev(d3d12CommandQueue, tt_dml::IID_ID3D12Device, (void **)&d3d12); }
     if (hr < 0 || !d3d12) return E_INVALIDARG;
 
+    tt::UnwindUndo dev_undo(d3d12, tt_dml::dml_release_unk);
     hr = tt_dml::create_dml_device_impl(d3d12, flags, tt_dml::DML_FEATURE_LEVEL_1_0, &iid, ppv);
+    dev_undo.end();
     tt::com_release_safe(d3d12);
     return hr;
 }

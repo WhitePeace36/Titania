@@ -4,6 +4,7 @@
 #include "titania.h"
 #include "vk_gamma.h"
 #include "gamma_shaders.h"
+#include <new>
 #include <string.h>
 extern unsigned tt_gamma_gen;   /* gdi_misc.cpp: bumped under gamma_lock with RELEASE */
 
@@ -40,7 +41,8 @@ struct vk_gamma {
 vk_gamma *vk_gamma_new(VkDevice dev, PFN_vkGetDeviceProcAddr gdpa, const VkPhysicalDeviceMemoryProperties &mem, std::vector<vk_queue_family> families,
                        const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc)
 {
-    vk_gamma *g = new vk_gamma();
+    vk_gamma *g = new (std::nothrow) vk_gamma();
+    if (!g) return nullptr;
     g->dev = dev; g->gdpa = gdpa; g->mem = mem; g->families = std::move(families);
     g->sc = sc; g->format = ci->imageFormat; g->extent = ci->imageExtent;
     return g;

@@ -6,6 +6,7 @@
 #include "gamma.h"
 #include <GL/gl.h>
 #include <GL/glext.h>
+#include <new>
 #include <stdint.h>
 extern unsigned tt_gamma_gen;   /* gdi_misc.cpp: bumped under gamma_lock with RELEASE */
 
@@ -99,9 +100,9 @@ static bool gl_gamma_init(gl_gamma *g, void *(*get_proc)(const char *))
 void tt_gl_gamma_draw(gl_gamma **gp, void *(*get_proc)(const char *), int w, int h)
 {
     if (!gp || !get_proc || w <= 0 || h <= 0) return;
-    if (!*gp) *gp = new gl_gamma();
+    if (!*gp) *gp = new (std::nothrow) gl_gamma();
     gl_gamma *g = *gp;
-    if (g->broken) return;
+    if (!g || g->broken) return;
     if (!g->ready) {
         g->ready = gl_gamma_init(g, get_proc);
         if (!g->ready) { g->broken = true; tt_log("opengl: no gamma ramp on this surface\n"); return; }
