@@ -17,6 +17,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
+#include <climits>
 #include <new>
 #include <unordered_set>
 #include <wctype.h>
@@ -303,7 +304,13 @@ public:
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { pos = std::min(pos + n, items->size()); return pos < items->size() || n == 0 ? S_OK : S_FALSE; }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        size_t rem = items->size() - pos;
+        bool ok = (size_t)n <= rem;
+        pos += ok ? (size_t)n : rem;
+        return ok ? S_OK : S_FALSE;
+    }
     HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
     HRESULT WINAPI Clone(IWICEnumMetadataItem_ **out) override
     {
@@ -463,27 +470,25 @@ public:
         }
         load_pos = 0;
         { tt::AppCall app; (void)s->Seek(0, 1, &load_pos); }
-        /* Read from current stream position up to 16 MiB cap (untrusted input) */
+        /* Read from current stream position up to 16 MiB cap (untrusted input); keep buf_heap guarded across later AppCalls */
         auto *buf_heap = new (std::nothrow) tt::TryBuf();
         if (!buf_heap) return E_OUTOFMEMORY;
         tt::UnwindUndo buf_undo(buf_heap, [](void *p) { delete (tt::TryBuf *)p; });
+        struct BufGuard { tt::TryBuf *p; tt::UnwindUndo &u; ~BufGuard() { u.end(); delete p; } } buf_guard{ buf_heap, buf_undo };
         BYTE tmp[4096];
         constexpr size_t kMaxMetaBytes = 16u << 20;
         for (;;) {
             ULONG got = 0;
             HRESULT hr;
             { tt::AppCall app; hr = s->Read(tmp, sizeof tmp, &got); }
-            if (FAILED(hr)) { buf_undo.end(); delete buf_heap; return hr; }
+            if (FAILED(hr)) return hr;
             if (!got) break;
             if (got > sizeof tmp) got = sizeof tmp;
             size_t take = std::min<size_t>(got, kMaxMetaBytes - buf_heap->size());
-            if (!buf_heap->append(tmp, take)) { buf_undo.end(); delete buf_heap; return E_OUTOFMEMORY; }
+            if (!buf_heap->append(tmp, take)) return E_OUTOFMEMORY;
             if (buf_heap->size() >= kMaxMetaBytes || hr == S_FALSE) break;
         }
-        tt::TryBuf buf = std::move(*buf_heap);
-        buf_undo.end();
-        delete buf_heap;
-        const BYTE *p = (const BYTE *)buf.data(); size_t n = buf.size();
+        const BYTE *p = (const BYTE *)buf_heap->data(); size_t n = buf_heap->size();
         auto be32 = [](const BYTE *q) -> uint32_t { return ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3]; };
         auto be16 = [](const BYTE *q) -> uint16_t { return (uint16_t)(((uint16_t)q[0] << 8) | q[1]); };
         auto le16 = [](const BYTE *q) -> uint16_t { return (uint16_t)(q[0] | ((uint16_t)q[1] << 8)); };
@@ -602,16 +607,20 @@ public:
             if (load_pos <= (uint64_t)INT64_MAX - 6 && ifd_off <= n - 6) {
                 IWICStream_ *sub = nullptr;
                 if (SUCCEEDED(wic_create_stream(&sub)) && sub) {
+                    tt::UnwindUndo sub_undo(sub, [](void *x) { ((IWICStream_ *)x)->Release(); });
                     if (SUCCEEDED(sub->InitializeFromIStreamRegion(s, load_pos + 6, (uint64_t)(n - 6)))) {
                         uint64_t np = 0;
                         if (SUCCEEDED(sub->Seek((int64_t)ifd_off, 0, &np))) {
                             MetaReader *ifd = new (std::nothrow) MetaReader();
                             if (ifd) {
+                                tt::UnwindUndo ifd_undo(ifd, [](void *x) { ((MetaReader *)x)->Release(); });
                                 ifd->fmt = GUID_MetadataFormatIfd;
                                 ifd->clsid = CLSID_WICIfdMetadataReader;
                                 ifd->has_clsid = true;
                                 DWORD ifd_opts = (opts & ~1u) | (le ? 0u : 1u);
-                                if (SUCCEEDED(ifd->load_stream(sub, pv, ifd_opts))) {
+                                HRESULT ihr = ifd->load_stream(sub, pv, ifd_opts);
+                                ifd_undo.end();
+                                if (SUCCEEDED(ihr)) {
                                     wic_item it; memset(&it, 0, sizeof it);
                                     it.id = wic_pv_ui(VT_UI2, 0);
                                     it.value.vt = VT_UNKNOWN;
@@ -623,13 +632,17 @@ public:
                             }
                         }
                     }
+                    sub_undo.end();
                     sub->Release();
                 }
             }
         } else if (fmt == GUID_MetadataFormatIfd || fmt == GUID_MetadataFormatExif || fmt == GUID_MetadataFormatGps) {
             uint64_t cur_off = 0, np = 0;
             /* buf was read from current stream pos; to resolve absolute TIFF offsets, also read from start if cur_off > 0 */
-            tt::TryBuf full;
+            auto *full_heap = new (std::nothrow) tt::TryBuf();
+            if (!full_heap) return E_OUTOFMEMORY;
+            tt::UnwindUndo full_undo(full_heap, [](void *x) { delete (tt::TryBuf *)x; });
+            BufGuard full_guard{ full_heap, full_undo };
             bool le = !(opts & 1);   /* WICPersistOptionBigEndian = 1 */
             HRESULT shr;
             { tt::AppCall app; shr = s->Seek(0, 1, &cur_off); }
@@ -648,15 +661,15 @@ public:
                         { tt::AppCall app; rhr = s->Read(tmp, sizeof tmp, &got); }
                         if (FAILED(rhr) || !got) break;
                         if (got > sizeof tmp) got = sizeof tmp;
-                        size_t take = std::min<size_t>(got, kMaxMetaBytes - full.size());
-                        if (!full.append(tmp, take)) return E_OUTOFMEMORY;
-                        if (full.size() >= kMaxMetaBytes || rhr == S_FALSE) break;
+                        size_t take = std::min<size_t>(got, kMaxMetaBytes - full_heap->size());
+                        if (!full_heap->append(tmp, take)) return E_OUTOFMEMORY;
+                        if (full_heap->size() >= kMaxMetaBytes || rhr == S_FALSE) break;
                     }
                     { tt::AppCall app; (void)s->Seek((int64_t)cur_off, 0, &np); }
                 }
-                const BYTE *base = !full.size() ? p : (const BYTE *)full.data();
-                size_t blen = !full.size() ? n : full.size();
-                size_t ioff = !full.size() ? 0 : (size_t)orig_off;
+                const BYTE *base = !full_heap->size() ? p : (const BYTE *)full_heap->data();
+                size_t blen = !full_heap->size() ? n : full_heap->size();
+                size_t ioff = !full_heap->size() ? 0 : (size_t)orig_off;
                 if (IWICMetadataReader_ *parsed = ::wic_parse_ifd_ex(base, blen, ioff, le, fmt, s, opts)) {
                     UINT cnt = 0;
                     if (SUCCEEDED(parsed->GetCount(&cnt))) {
@@ -890,8 +903,10 @@ public:
             use_schema = nullptr;
             IWICMetadataReader_ *sub = as_reader(*val);
             if (!sub) return E_INVALIDARG;
+            tt::UnwindUndo sub_undo(sub, [](void *x) { tt::com_release_safe((IWICMetadataReader_ *)x); });
             GUID sub_fmt = {};
             { tt::AppCall app; sub->GetMetadataFormat(&sub_fmt); }
+            sub_undo.end();
             tt::com_release_safe(sub);
             if (is_str_vt(id->vt)) return WINCODEC_ERR_PROPERTYNOTFOUND;
             int64_t iv = -1;
@@ -1221,7 +1236,12 @@ static HRESULT parse_elem(const char16_t *&p, QElem &e)
             e.wildcard = true; e.has_index = true; p += 2;
         } else {
             int v = 0; bool any = false;
-            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; any = true; }
+            while (*p >= '0' && *p <= '9') {
+                int d = *p - '0';
+                if (v > (INT_MAX - d) / 10) return WINCODEC_ERR_INVALIDQUERYREQUEST;
+                v = v * 10 + d;
+                p++; any = true;
+            }
             if (*p != ']') return WINCODEC_ERR_INVALIDQUERYCHARACTER;
             if (!any) return WINCODEC_ERR_INVALIDQUERYREQUEST;
             p++; e.index = v; e.has_index = true;
@@ -2656,12 +2676,14 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
     IWICMetadataWriter_ *w = nullptr;
     hr = wic_create_metadata_writer(&fmt, vendor, 0, &w);
     if (FAILED(hr)) return hr;
+    tt::UnwindUndo w_undo(w, [](void *x) { ((IWICMetadataWriter_ *)x)->Release(); });
     auto *mr = static_cast<MetaReader *>(w);
     if (fmt != GUID_MetadataFormatUnknown) mr->fmt = fmt;
     IWICStreamProvider_ *sp = nullptr;
     HRESULT qhr;
     { tt::AppCall app; qhr = r->QueryInterface(IID_IWICStreamProvider, (void **)&sp); }
     if (SUCCEEDED(qhr) && sp) {
+        tt::UnwindUndo sp_undo(sp, [](void *x) { tt::com_release_safe((IWICStreamProvider_ *)x); });
         if (tt_probe_com_slots(sp, { 3, 4, 5 })) {
             DWORD popts = 0;
             HRESULT phr;
@@ -2673,12 +2695,16 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
             IStream_ *src_stm = nullptr;
             { tt::AppCall app; phr = sp->GetStream(&src_stm); }
             if (SUCCEEDED(phr) && src_stm) {
+                tt::UnwindUndo stm_undo(src_stm, [](void *x) { tt::com_release_safe((IStream_ *)x); });
                 if (tt_probe_com_slots(src_stm, { 3, 5 })) {
                     uint64_t pos = 0;
                     { tt::AppCall app; (void)src_stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
                     IWICStream_ *cloned = nullptr;
                     if (SUCCEEDED(wic_create_stream(&cloned)) && cloned) {
-                        if (SUCCEEDED(cloned->InitializeFromIStream(src_stm))) {
+                        tt::UnwindUndo cl_undo(cloned, [](void *x) { ((IWICStream_ *)x)->Release(); });
+                        HRESULT ihr = cloned->InitializeFromIStream(src_stm);
+                        cl_undo.end();
+                        if (SUCCEEDED(ihr)) {
                             mr->stream = cloned;
                             mr->load_pos = pos;
                             cloned = nullptr;
@@ -2686,45 +2712,61 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
                         if (cloned) cloned->Release();
                     }
                 }
+                stm_undo.end();
                 tt::com_release_safe(src_stm);
             }
         }
+        sp_undo.end();
         tt::com_release_safe(sp);
     }
     UINT cnt = 0;
     HRESULT chr;
     { tt::AppCall app; chr = r->GetCount(&cnt); }
     if (SUCCEEDED(chr)) {
-        if (cnt > *budget) { w->Release(); return E_OUTOFMEMORY; }
+        if (cnt > *budget) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
+        struct PvTriple { PROPVARIANT sc, id, val; };
+        auto clear_one = [](PROPVARIANT &v) { PROPVARIANT tmp = v; memset(&v, 0, sizeof v); wic_pv_clear(&tmp); };
         for (UINT i = 0; i < cnt; i++) {
-            if (*budget == 0) { w->Release(); return E_OUTOFMEMORY; }
+            if (*budget == 0) { w_undo.end(); w->Release(); return E_OUTOFMEMORY; }
             (*budget)--;
-            PROPVARIANT sc = {}, id = {}, val = {};
+            PvTriple pvs = {};
             HRESULT vhr;
-            { tt::AppCall app; vhr = r->GetValueByIndex(i, &sc, &id, &val); }
+            { tt::AppCall app; vhr = r->GetValueByIndex(i, &pvs.sc, &pvs.id, &pvs.val); }
             if (SUCCEEDED(vhr)) {
+                tt::UnwindUndo pv_undo(&pvs, [](void *x) {
+                    auto *t = (PvTriple *)x;
+                    wic_pv_clear(&t->sc); wic_pv_clear(&t->id); wic_pv_clear(&t->val);
+                });
                 if (depth < 16) {
-                    if (IWICMetadataReader_ *sub_r = as_reader(val)) {
+                    if (IWICMetadataReader_ *sub_r = as_reader(pvs.val)) {
+                        tt::UnwindUndo sub_r_undo(sub_r, [](void *x) { tt::com_release_safe((IWICMetadataReader_ *)x); });
                         IWICMetadataWriter_ *sub_w = nullptr;
                         HRESULT shr = wic_create_metadata_writer_from_reader_depth(sub_r, vendor, depth + 1, budget, &sub_w);
+                        sub_r_undo.end();
                         tt::com_release_safe(sub_r);
                         if (shr == E_OUTOFMEMORY) {
-                            wic_pv_clear(&sc); wic_pv_clear(&id); wic_pv_clear(&val);
+                            clear_one(pvs.sc); clear_one(pvs.id); clear_one(pvs.val);
+                            pv_undo.end();
+                            w_undo.end();
                             w->Release();
                             return E_OUTOFMEMORY;
                         }
                         if (SUCCEEDED(shr) && sub_w) {
-                            wic_pv_clear(&val);
-                            val.vt = VT_UNKNOWN;
-                            val.punkVal = sub_w;
+                            PROPVARIANT old_val = pvs.val;
+                            memset(&pvs.val, 0, sizeof pvs.val);
+                            pvs.val.vt = VT_UNKNOWN;
+                            pvs.val.punkVal = sub_w;
+                            wic_pv_clear(&old_val);
                         }
                     }
                 }
-                w->SetValue(&sc, &id, &val);
-                wic_pv_clear(&sc); wic_pv_clear(&id); wic_pv_clear(&val);
+                w->SetValue(&pvs.sc, &pvs.id, &pvs.val);
+                clear_one(pvs.sc); clear_one(pvs.id); clear_one(pvs.val);
+                pv_undo.end();
             }
         }
     }
+    w_undo.end();
     *out = w;
     return S_OK;
 }

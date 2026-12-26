@@ -459,10 +459,14 @@ static GpStatus decode_animated_gif(IWICBitmapDecoder_ *dec, UINT index, GpBitma
         }
         prev_disp = disp; prev_l = fl; prev_t = ft; prev_w = fw; prev_h = fh;
     }
-    free(b->own); free(b->pbgra); b->pbgra = nullptr; b->pbgra_valid = false;
-    b->own = b->bits = canvas;
-    b->w = cw; b->h = ch; b->fmt = PF_32bppARGB; b->pf = bgra; b->stride = (INT)stride;
-    b->pal.clear(); b->palflags = 0;
+    {
+        tt::ScopedLock lk(b->pbgra_mu);
+        free(b->own); free(b->pbgra); b->pbgra = nullptr;
+        __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
+        b->own = b->bits = canvas;
+        b->w = cw; b->h = ch; b->fmt = PF_32bppARGB; b->pf = bgra; b->stride = (INT)stride;
+        b->pal.clear(); b->palflags = 0;
+    }
     b->dpix = (REAL)dx; b->dpiy = (REAL)dy;
     b->flags = ImageFlagsHasRealPixelSize | ImageFlagsReadOnly | ImageFlagsHasRealDPI | ImageFlagsColorSpaceRGB | ImageFlagsHasAlpha;
     return Ok;
@@ -520,12 +524,16 @@ GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
         pal.resize(256);
         for (UINT i = 0; i < 256; i++) pal[i] = 0xff000000u | (i * 0x010101u);
     }
-    free(b->own); free(b->pbgra); b->pbgra = nullptr; b->pbgra_valid = false;
-    b->own = b->bits = buf.p; buf.p = nullptr;
-    b->w = w; b->h = h; b->fmt = fmt; b->pf = dpf; b->stride = (INT)stride;
-    b->pal.assign(pal.begin(), pal.end());
-    b->palflags = gray8_idx ? PaletteFlagsGrayScale : 0;
-    for (ARGB c : b->pal) if ((c >> 24) != 0xff) b->palflags |= PaletteFlagsHasAlpha;
+    {
+        tt::ScopedLock lk(b->pbgra_mu);
+        free(b->own); free(b->pbgra); b->pbgra = nullptr;
+        __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
+        b->own = b->bits = buf.p; buf.p = nullptr;
+        b->w = w; b->h = h; b->fmt = fmt; b->pf = dpf; b->stride = (INT)stride;
+        b->pal.assign(pal.begin(), pal.end());
+        b->palflags = gray8_idx ? PaletteFlagsGrayScale : 0;
+        for (ARGB c : b->pal) if ((c >> 24) != 0xff) b->palflags |= PaletteFlagsHasAlpha;
+    }
     b->dpix = (REAL)dx; b->dpiy = (REAL)dy;
     b->flags = ImageFlagsHasRealPixelSize | ImageFlagsReadOnly | ImageFlagsHasRealDPI
              | (b->raw == ImageFormatJPEG ? ImageFlagsColorSpaceYCBCR : gray ? ImageFlagsColorSpaceGRAY : ImageFlagsColorSpaceRGB)
@@ -925,29 +933,58 @@ static WINAPI GpStatus tt_GdipBitmapSetPixel(GpBitmap *b, INT x, INT y, ARGB c)
     return gp_bitmap_write(b, GpRect{ x, y, 1, 1 }, wic_pf_find(GUID_WICPixelFormat32bppBGRA), (const BYTE *)&c, 4);
 }
 
-static GpStatus lock_bits(GpBitmap *b, const GpRect &r, UINT mode, PixelFormat fmt, const wic_pf *pf, GpBitmapData *d);
+static bool probe_user_scan0(const void *scan0, INT stride, UINT width, UINT height, UINT bpp, bool need_write, bool need_read)
+{
+    if (!scan0 || !stride) return false;
+    uint64_t row_bytes = wic_row_bytes(bpp, width);
+    uint64_t abs_stride = stride < 0 ? (uint64_t)(-(int64_t)stride) : (uint64_t)stride;
+    if (abs_stride < row_bytes) return false;
+    uint64_t span_rows = height ? (uint64_t)(height - 1) : 0;
+    if (span_rows && abs_stride > (UINT64_MAX - row_bytes) / span_rows) return false;
+    uint64_t off_span = span_rows * abs_stride;
+    uint64_t total_span = off_span + row_bytes;
+    if (total_span > SIZE_MAX) return false;
+    const BYTE *lo = (const BYTE *)scan0;
+    if (stride < 0) {
+        if ((uintptr_t)lo < (uintptr_t)off_span || (uintptr_t)lo > UINTPTR_MAX - (uintptr_t)row_bytes) return false;
+        lo -= (size_t)off_span;
+    } else {
+        if ((uintptr_t)lo > UINTPTR_MAX - (uintptr_t)total_span) return false;
+    }
+    if (need_write && !tt_mem_writable(const_cast<BYTE *>(lo), (size_t)total_span)) return false;
+    if ((need_read || !need_write) && !tt_mem_readable(lo, (size_t)total_span)) return false;
+    return true;
+}
+static GpStatus lock_bits(GpBitmap *b, const GpRect &r, UINT mode, PixelFormat fmt, const wic_pf *pf, GpBitmapData *d, void *user_scan0, INT user_stride);
 static WINAPI GpStatus tt_GdipBitmapLockBits(GpBitmap *b, const GpRect *rc, UINT mode, PixelFormat fmt, GpBitmapData *d)
 {
-    if (!b || !d) return InvalidParameter;
+    if (!b || !d || !tt_mem_readable(d, sizeof(*d)) || !tt_mem_writable(d, sizeof(*d))) return InvalidParameter;
+    if (rc && !tt_mem_readable(rc, sizeof(*rc))) return InvalidParameter;
     GpRect r = rc ? *rc : GpRect{ 0, 0, (INT)b->w, (INT)b->h };
     if (r.X < 0 || r.Y < 0 || r.Width <= 0 || r.Height <= 0 || (uint64_t)r.X + r.Width > b->w || (uint64_t)r.Y + r.Height > b->h) return InvalidParameter;
     if (!known_format(fmt)) return InvalidParameter;
     if ((b->fmt == PF_16bppGrayScale || b->fmt == PF_32bppCMYK) && fmt != b->fmt) return InvalidParameter;
     const wic_pf *pf = gp_wic_format(fmt);
     if (!pf) return NotImplemented;
+    void *user_scan0 = nullptr;
+    INT user_stride = 0;
+    if (mode & ImageLockModeUserInputBuf) {
+        user_scan0 = d->Scan0;
+        user_stride = d->Stride;
+        if (!probe_user_scan0(user_scan0, user_stride, (UINT)r.Width, (UINT)r.Height, pf->bpp,
+                              (mode & ImageLockModeRead) != 0, (mode & ImageLockModeWrite) != 0))
+            return InvalidParameter;
+    }
     int unlocked = 0;
     if (__atomic_load_n(&b->busy, __ATOMIC_ACQUIRE) || !__atomic_compare_exchange_n(&b->locked, &unlocked, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return WrongState;
-    GpStatus st = lock_bits(b, r, mode, fmt, pf, d);
+    GpStatus st = lock_bits(b, r, mode, fmt, pf, d, user_scan0, user_stride);
     __atomic_store_n(&b->locked, st == Ok ? 2 : 0, __ATOMIC_RELEASE);
     return st;
 }
 /* LockBits with b->locked held at 1 */
-static GpStatus lock_bits(GpBitmap *b, const GpRect &r, UINT mode, PixelFormat fmt, const wic_pf *pf, GpBitmapData *d)
+static GpStatus lock_bits(GpBitmap *b, const GpRect &r, UINT mode, PixelFormat fmt, const wic_pf *pf, GpBitmapData *d, void *user_scan0, INT user_stride)
 {
     bool user = mode & ImageLockModeUserInputBuf;
-    if (user && (!d->Scan0 || !d->Stride)) return InvalidParameter;
-    /* rows of a too-small stride would overlap and the last one run past the caller's |stride| x height buffer */
-    if (user && (uint64_t)(d->Stride < 0 ? -(int64_t)d->Stride : d->Stride) < wic_row_bytes(pf->bpp, (UINT)r.Width)) return InvalidParameter;
     INT stride;
     BYTE *buf;
     if (!user && fmt == b->fmt && !((size_t)r.X * pf->bpp % 8)) {
@@ -956,7 +993,7 @@ static GpStatus lock_bits(GpBitmap *b, const GpRect &r, UINT mode, PixelFormat f
         stride = b->stride;
         b->lock_tmp = nullptr;
     } else if (user) {
-        buf = (BYTE *)d->Scan0; stride = d->Stride;
+        buf = (BYTE *)user_scan0; stride = user_stride;
         b->lock_tmp = nullptr;
     } else {
         uint64_t s64 = 0, n64 = 0;   /* a 1 bpp bitmap's 32 bpp lock can outgrow an INT */
@@ -997,6 +1034,13 @@ static WINAPI GpStatus tt_GdipBitmapUnlockBits(GpBitmap *b, GpBitmapData *d)
     BYTE *src = b->lock_tmp ? b->lock_tmp : (BYTE *)b->lock_user;
     const GpRect &rc = b->lock_rc;
     bool write = (b->lock_mode & ImageLockModeWrite) && src;
+    if (write && !b->lock_tmp) {
+        const wic_pf *lpf = gp_wic_format(b->lock_fmt);
+        if (!lpf || !probe_user_scan0(src, b->lock_stride, (UINT)rc.Width, (UINT)rc.Height, lpf->bpp, false, true)) {
+            st = InvalidParameter;
+            write = false;
+        }
+    }
     if (write && b->fmt == PF_32bppARGB && b->lock_fmt == PF_32bppPARGB) {
         /* Win11 26100 LockBits truncates here; draws keep WIC's rounding trip (a truncating one darkens per draw) */
         for (INT y = 0; y < rc.Height; y++)

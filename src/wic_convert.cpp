@@ -181,11 +181,21 @@ static inline uint16_t float_to_half(float v)
     if (m & 0x1000) r++;   /* round half up */
     return (uint16_t)r;
 }
-static inline BYTE u8(float v) { v = v * 255.0f + 0.5f; return v <= 0 ? 0 : v >= 255 ? 255 : (BYTE)v; }
-static inline uint16_t u16(float v) { v = v * 65535.0f + 0.5f; return v <= 0 ? 0 : v >= 65535 ? 65535 : (uint16_t)v; }
-static inline uint32_t un(float v, int bits) { float mx = (float)((1u << bits) - 1); v = v * mx + 0.5f; return v <= 0 ? 0 : v >= mx ? (uint32_t)mx : (uint32_t)v; }
-static inline int16_t fix13(float v) { v = v * 8192.0f; v += v < 0 ? -0.5f : 0.5f; return (int16_t)std::clamp(v, -32768.0f, 32767.0f); }
-static inline int32_t fix24(float v) { double d = (double)v * 16777216.0; d += d < 0 ? -0.5 : 0.5; return (int32_t)std::clamp(d, -2147483648.0, 2147483647.0); }
+static inline BYTE u8(float v) { v = v * 255.0f + 0.5f; return !(v > 0.0f) ? 0 : v >= 255.0f ? 255 : (BYTE)v; }
+static inline uint16_t u16(float v) { v = v * 65535.0f + 0.5f; return !(v > 0.0f) ? 0 : v >= 65535.0f ? 65535 : (uint16_t)v; }
+static inline uint32_t un(float v, int bits) { float mx = (float)((1u << bits) - 1); v = v * mx + 0.5f; return !(v > 0.0f) ? 0 : v >= mx ? (uint32_t)mx : (uint32_t)v; }
+static inline int16_t fix13(float v)
+{
+    if (!isfinite(v)) return v > 0 ? 32767 : v < 0 ? -32768 : 0;
+    v = v * 8192.0f; v += v < 0 ? -0.5f : 0.5f;
+    return v <= -32768.0f ? -32768 : v >= 32767.0f ? 32767 : (int16_t)v;
+}
+static inline int32_t fix24(float v)
+{
+    if (!isfinite(v)) return v > 0 ? INT32_MAX : v < 0 ? INT32_MIN : 0;
+    double d = (double)v * 16777216.0; d += d < 0 ? -0.5 : 0.5;
+    return d <= -2147483648.0 ? INT32_MIN : d >= 2147483647.0 ? INT32_MAX : (int32_t)d;
+}
 static inline uint16_t rd16(const BYTE *p) { return tt_rd16_le(p); }
 static inline uint32_t rd32(const BYTE *p) { return tt_rd32_le(p); }
 static inline float rdf(const BYTE *p) { float v; memcpy(&v, p, 4); return v; }
@@ -206,7 +216,7 @@ static const BYTE (*unpremul_table(void))[256]
 
 static inline BYTE l2s_u8(float c)
 {
-    if (c <= 0.0f) return 0;
+    if (!(c > 0.0f)) return 0;
     if (c >= 1.0f) return 255;
     float s = linear_to_srgb(c);
     int v = (int)(s * 256.0f);
@@ -214,7 +224,7 @@ static inline BYTE l2s_u8(float c)
 }
 static inline BYTE y_to_gray8(float y)
 {
-    return u8(linear_to_srgb(std::clamp(y, 0.0f, 1.0f)));
+    return !(y > 0.0f) ? 0 : y >= 1.0f ? 255 : u8(linear_to_srgb(y));
 }
 
 /* ---- generic path: rows of float RGBA ---- */
@@ -368,7 +378,7 @@ static void store_row(const wic_pf *f, const px *in, UINT w, BYTE *d, const WICC
         unsigned mx = (1u << f->bpp) - 1;
         memset(d, 0, wic_row_bytes(f->bpp, w));
         for (UINT x = 0; x < w; x++) {
-            float g = std::clamp(in[x].r, 0.0f, 1.0f);
+            float g = !(in[x].r > 0.0f) ? 0.0f : in[x].r >= 1.0f ? 1.0f : in[x].r;
             put_index(d, x, f->bpp, f->id == PFI_BW ? (g >= 0.5f ? 1u : 0u) : (unsigned)(g * mx + 0.5f));
         }
         break;
@@ -414,23 +424,28 @@ static void store_row(const wic_pf *f, const px *in, UINT w, BYTE *d, const WICC
     case PFI_G16H: for (UINT x = 0; x < w; x++) wr16(d + 2 * x, float_to_half(in[x].r)); break;
     case PFI_RGBE:
         for (UINT x = 0; x < w; x++, d += 4) {
-            float r = std::max(in[x].r, 0.0f), g = std::max(in[x].g, 0.0f), b = std::max(in[x].b, 0.0f), m = std::max(r, std::max(g, b));
-            if (m < 1e-32f) { wr32(d, 0); continue; }
+            float r = in[x].r > 0.0f ? in[x].r : 0.0f, g = in[x].g > 0.0f ? in[x].g : 0.0f, b = in[x].b > 0.0f ? in[x].b : 0.0f;
+            float m = std::max(r, std::max(g, b));
+            if (!(m >= 1e-32f) || !isfinite(m)) { wr32(d, 0); continue; }
             int e; float mant = frexpf(m, &e), k = mant * 256.0f / m;
-            d[0] = (BYTE)std::min(255.0f, r * k); d[1] = (BYTE)std::min(255.0f, g * k); d[2] = (BYTE)std::min(255.0f, b * k); d[3] = (BYTE)(e + 128);
+            if (e < -128) { wr32(d, 0); continue; }
+            if (e > 127) { d[0] = d[1] = d[2] = 255; d[3] = 255; continue; }
+            auto c8 = [](float v) -> BYTE { return !(v > 0.0f) ? 0 : v >= 255.0f ? 255 : (BYTE)v; };
+            d[0] = c8(r * k); d[1] = c8(g * k); d[2] = c8(b * k); d[3] = (BYTE)(e + 128);
         }
         break;
     case PFI_RGBA1010102: case PFI_R10G10B10A2:
         for (UINT x = 0; x < w; x++) wr32(d + 4 * x, un(in[x].r, 10) | (un(in[x].g, 10) << 10) | (un(in[x].b, 10) << 20) | (un(in[x].a, 2) << 30));
         break;
     case PFI_RGBA1010102XR: {
-        auto xr = [](float v) { float t = v * 510.0f + 384.0f + 0.5f; return (uint32_t)std::clamp(t, 0.0f, 1023.0f); };
+        auto xr = [](float v) -> uint32_t { float t = v * 510.0f + 384.0f + 0.5f; return !(t > 0.0f) ? 0u : t >= 1023.0f ? 1023u : (uint32_t)t; };
         for (UINT x = 0; x < w; x++) wr32(d + 4 * x, xr(in[x].r) | (xr(in[x].g) << 10) | (xr(in[x].b) << 20) | (un(in[x].a, 2) << 30));
         break;
     }
     case PFI_CMYK32: case PFI_CMYK64:
         for (UINT x = 0; x < w; x++) {
-            float r = std::clamp(in[x].r, 0.0f, 1.0f), g = std::clamp(in[x].g, 0.0f, 1.0f), b = std::clamp(in[x].b, 0.0f, 1.0f);
+            auto c01 = [](float v) -> float { return !(v > 0.0f) ? 0.0f : v >= 1.0f ? 1.0f : v; };
+            float r = c01(in[x].r), g = c01(in[x].g), b = c01(in[x].b);
             float k = 1 - std::max(r, std::max(g, b)), c = 0, m = 0, y = 0;
             if (k < 1) { c = (1 - r - k) / (1 - k); m = (1 - g - k) / (1 - k); y = (1 - b - k) / (1 - k); }
             if (f->id == PFI_CMYK32) { d[4 * x] = u8(c); d[4 * x + 1] = u8(m); d[4 * x + 2] = u8(y); d[4 * x + 3] = u8(k); }

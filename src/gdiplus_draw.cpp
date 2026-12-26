@@ -1455,6 +1455,7 @@ static WINAPI GpStatus tt_GdipDeleteGraphics(GpGraphics *g)
 {
     if (!gp_obj_valid(g, GP_KIND_GRAPHICS)) return InvalidParameter;
     GP_LOCK(g);   /* Windows: ObjectBusy while the HDC is out or another thread uses g */
+    if (g->lock_depth > 1) return ObjectBusy;
     if (!gp_obj_unreg(g, GP_KIND_GRAPHICS)) return InvalidParameter;
     gp_lock_.forget();
     const Gdi &f = gdi();
@@ -1471,6 +1472,7 @@ static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
 {
     if (!g || !out) return InvalidParameter;
     GP_LOCK(g);
+    if (g->lock_depth > 1) return ObjectBusy;
     *out = nullptr;
     if (g->hdc) { *out = g->hdc; gp_lock_.hold_dc(); return Ok; }
     if (meta_is_recording(g)) {
@@ -1721,9 +1723,8 @@ static WINAPI GpStatus tt_GdipInvertMatrix(GpMatrix *m)
 }
 static WINAPI GpStatus tt_GdipIsMatrixIdentity(const GpMatrix *m, BOOL *r)
 {
-    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !r) return InvalidParameter;
-    static const REAL id[6] = { 1, 0, 0, 1, 0, 0 };
-    *r = !memcmp(m->m, id, sizeof id);
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !r || !tt_mem_writable(r, sizeof(*r))) return InvalidParameter;
+    *r = is_identity(*m) ? TRUE : FALSE;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipTransformMatrixPoints(const GpMatrix *m, GpPointF *pts, INT n)
@@ -2382,7 +2383,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     REAL minx = std::min({ dp[0].X, dp[1].X, dp[2].X, p3.X }), maxx = std::max({ dp[0].X, dp[1].X, dp[2].X, p3.X });
     REAL miny = std::min({ dp[0].Y, dp[1].Y, dp[2].Y, p3.Y }), maxy = std::max({ dp[0].Y, dp[1].Y, dp[2].Y, p3.Y });
     if (!isfinite(minx) || !isfinite(maxx) || !isfinite(miny) || !isfinite(maxy)) return InvalidParameter;
-    auto clampi = [](REAL v) { return v < -1e8f ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
+    auto clampi = [](REAL v) { return !(v > -1e8f) ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
     INT x0 = clampi(minx), y0 = clampi(miny), x1 = clampi(maxx) + 1, y1 = clampi(maxy) + 1;
     ClipCursor cc;
     if (!clip_rect(g, x0, y0, x1, y1, &cc)) return Ok;
@@ -2393,7 +2394,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     REAL u0 = std::max(sx, 0.f), v0 = std::max(sy, 0.f), u1 = std::min(sx + sw, (REAL)b->w), v1 = std::min(sy + sh, (REAL)b->h);
     if (sw < 0) { u0 = std::max(sx + sw, 0.f); u1 = std::min(sx, (REAL)b->w); }
     if (sh < 0) { v0 = std::max(sy + sh, 0.f); v1 = std::min(sy, (REAL)b->h); }
-    if (u0 >= u1 || v0 >= v1) return Ok;
+    if (!(u0 < u1) || !(v0 < v1)) return Ok;
     Surf s;
     GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
     if (st != Ok) return st;
@@ -2403,7 +2404,8 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     bool simple = !adj;
     INT iw = (INT)b->w, ih = (INT)b->h;
     /* a 1:1 blit at whole pixels (the common DrawImage): rows straight from the source */
-    if (simple && m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 && m.m[4] == floorf(m.m[4]) && m.m[5] == floorf(m.m[5]) &&
+    if (simple && m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 &&
+        fabsf(m.m[4]) <= 1e8f && fabsf(m.m[5]) <= 1e8f && m.m[4] == floorf(m.m[4]) && m.m[5] == floorf(m.m[5]) &&
         u0 == floorf(u0) && v0 == floorf(v0) && u1 == floorf(u1) && v1 == floorf(v1)) {
         INT tx = (INT)m.m[4], ty = (INT)m.m[5];
         for (INT y = std::max(y0, (INT)v0 + ty); y < std::min(y1, (INT)v1 + ty); y++) {
@@ -3059,7 +3061,7 @@ static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, c
 static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, INT n, const GpFont *font, const GpBrush *brush,
                                                const GpPointF *pos, INT flags, const GpMatrix *m)
 {
-    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !text || !font || !brush || !pos) return InvalidParameter;
+    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !text || !gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(brush, GP_KIND_BRUSH) || !pos || (m && !gp_obj_valid(m, GP_KIND_MATRIX))) return InvalidParameter;
     if (n == -1) {
         size_t slen = 0;
         if (!tt_safe_wcsnlen(text, 65536, &slen)) return InvalidParameter;
@@ -3116,7 +3118,7 @@ static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, 
             auto align = (UINT (WINAPI *)(HDC, UINT))gp_api("gdi32", "SetTextAlign");
             align(dc, 24 /* TA_BASELINE */);
             for (INT i = 0; i < n; i++)
-                textout(dc, (INT)lrintf(dp[i].X) - x0, (INT)lrintf(dp[i].Y) - y0, (flags & 1) ? 0 : 0x10 /* ETO_GLYPH_INDEX */, nullptr, text + i, 1, nullptr);
+                textout(dc, (INT)lrintf(clamp_dev(dp[i].X)) - x0, (INT)lrintf(clamp_dev(dp[i].Y)) - y0, (flags & 1) ? 0 : 0x10 /* ETO_GLYPH_INDEX */, nullptr, text + i, 1, nullptr);
             Surf sf;
             st = surf_begin(g, x0, y0, x1, y1, sf);
             if (st == Ok) {

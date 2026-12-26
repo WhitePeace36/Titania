@@ -297,6 +297,7 @@ struct GpMeta {
     UINT dl_limit = 96;
     /* enumeration / playback */
     bool enumerating = false;
+    uintptr_t enum_owner = 0;
     BYTE *played = nullptr;
     size_t played_size = 0, played_cap = 0;
     UINT played_n = 0;
@@ -1323,11 +1324,12 @@ GpStatus play_emfplus_record(GpMeta *m, INT type, UINT flags, UINT size, const B
         std::vector<GpPointF> pos(cnt);
         for (uint32_t i = 0; i < cnt; i++) if (!r.f32(pos[i].X) || !r.f32(pos[i].Y)) return InvalidParameter;
         GpMatrix mat; const GpMatrix *pm = nullptr;
-        if (mat_pres) { for (int i = 0; i < 6; i++) if (!r.f32(mat.m[i])) return InvalidParameter; pm = &mat; }
+        if (mat_pres) { for (int i = 0; i < 6; i++) if (!r.f32(mat.m[i])) return InvalidParameter; gp_obj_reg(&mat, GP_KIND_MATRIX); pm = &mat; }
         GpBrush tmp; bool solid = (flags & 0x8000u) != 0;
         GpBrush *br = resolve_brush(solid, bid, tmp);
-        if (!br) return Ok;
+        if (!br) { if (pm) gp_obj_unreg(&mat, GP_KIND_MATRIX); return Ok; }
         GpStatus st = A.DrawDriverString(g, glyphs.data(), (INT)cnt, pc.objs[fid].font, br, pos.data(), (INT)(opt & ~4u /* positions already expanded */), pm);
+        if (pm) gp_obj_unreg(&mat, GP_KIND_MATRIX);
         if (solid) gp_obj_unreg(&tmp, GP_KIND_BRUSH);
         return st;
     }
@@ -1759,8 +1761,12 @@ void gp_meta_end_recording(GpBitmap *b)
         BYTE *nb = (BYTE *)calloc(1, bytes);
         if (nb) {
             if (m->mtype <= MetafileTypeEmf) render(m->emf, nw, nh, nb, (INT)(nw * 4));
-            free(b->own); free(b->pbgra); b->pbgra = nullptr; b->pbgra_valid = false;
-            b->own = b->bits = nb; b->w = nw; b->h = nh; b->stride = (INT)(nw * 4);
+            {
+                tt::ScopedLock lk(b->pbgra_mu);
+                free(b->own); free(b->pbgra); b->pbgra = nullptr;
+                __atomic_store_n(&b->pbgra_valid, false, __ATOMIC_RELEASE);
+                b->own = b->bits = nb; b->w = nw; b->h = nh; b->stride = (INT)(nw * 4);
+            }
         }
     }
     b->dpix = (REAL)(m->hdr.DpiX * (b->w / fw));
@@ -2065,8 +2071,8 @@ static WINAPI UINT tt_GdipEmfToWmfBits(HANDLE emf, UINT size, BYTE *out, INT map
         RECTL_ fr; memcpy(&fr, eh + 24, 16);
         WmfPlaceable_ p{};
         p.Key = 0x9ac6cdd7; p.Inch = 1440;
-        p.Left = (short)(fr.left * 1440 / 2540); p.Top = (short)(fr.top * 1440 / 2540);
-        p.Right = (short)(fr.right * 1440 / 2540); p.Bottom = (short)(fr.bottom * 1440 / 2540);
+        p.Left = (short)((int64_t)fr.left * 1440 / 2540); p.Top = (short)((int64_t)fr.top * 1440 / 2540);
+        p.Right = (short)((int64_t)fr.right * 1440 / 2540); p.Bottom = (short)((int64_t)fr.bottom * 1440 / 2540);
         const WORD *w = (const WORD *)&p;
         WORD sum = 0;
         for (int i = 0; i < 10; i++) sum ^= w[i];
@@ -2149,7 +2155,8 @@ typedef BOOL (WINAPI *EnumProc)(INT type, UINT flags, UINT size, const BYTE *dat
 static WINAPI GpStatus tt_GdipPlayMetafileRecord(GpImage *img, INT type, UINT flags, UINT size, const BYTE *data)
 {
     GpMeta *m = meta_of(img);
-    if (!m || !m->enumerating || size > (256u << 20) || (size && (!data || !tt_mem_readable(data, size)))) return InvalidParameter;
+    if (!m || !__atomic_load_n(&m->enumerating, __ATOMIC_ACQUIRE) || size > (256u << 20) || (size && (!data || !tt_mem_readable(data, size)))) return InvalidParameter;
+    if (__atomic_load_n(&m->enum_owner, __ATOMIC_ACQUIRE) != (uintptr_t)&gp::lock_tag) return ObjectBusy;
     if (type >= 0x4000) return play_emfplus_record(m, type, flags, size, data);
     if (type < 1 || type > 0x7a) return Ok;
     if (type == 1 /* EMR_HEADER */ || type == 14 /* EMR_EOF */) return Ok;
@@ -2177,7 +2184,8 @@ static void unwind_enumerate(void *p)
     GpMeta *m = b->meta;
     BYTE *bits = const_cast<BYTE *>(m->play.emf_bits);
     end_play_ctx(m);
-    m->enumerating = false;
+    __atomic_store_n(&m->enum_owner, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->enumerating, false, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&b->busy, 1, __ATOMIC_ACQ_REL);
     free(bits);
 }
@@ -2187,10 +2195,14 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     static thread_local int play_depth = 0;
     GpMeta *m = meta_of(img);
     if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !dst || count != 3 || !src) return InvalidParameter;
+    if (!tt_mem_readable(dst, 3 * sizeof(*dst)) || !tt_mem_readable(src, sizeof(*src))) return InvalidParameter;
     if (!m || !m->emf) return InvalidParameter;
-    if (m->enumerating) return ObjectBusy;
+    if (__atomic_load_n(&m->enumerating, __ATOMIC_ACQUIRE)) return ObjectBusy;
     if (!cb || !tt_code_callable((const void *)cb)) return InvalidParameter;
     if (play_depth >= 16) return GenericError;
+    GpPointF ldst[3] = { dst[0], dst[1], dst[2] };
+    GpRectF lsrc = *src;
+    GP_LOCK(g);
     int saved_depth = 0;
     tt::UnwindUndo depth_undo(
         [&] { return (void *)(uintptr_t)(saved_depth = play_depth); },
@@ -2211,9 +2223,14 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     bool is_ep = (m->hdr.Type == MetafileTypeEmfPlusOnly || m->hdr.Type == MetafileTypeEmfPlusDual);
     bool gdi_active = !is_ep;
     tt::UnwindUndo enum_undo(nullptr, unwind_enumerate);
-    m->enumerating = true;
+    bool expected = false;
+    if (!__atomic_compare_exchange_n(&m->enumerating, &expected, true, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        free(bits);
+        return ObjectBusy;
+    }
+    __atomic_store_n(&m->enum_owner, (uintptr_t)&gp::lock_tag, __ATOMIC_RELEASE);
     m->played_size = 0; m->played_n = 0;
-    begin_play_ctx(m, g, dst, *src, unit, ia, bits, hsize);
+    begin_play_ctx(m, g, ldst, lsrc, unit, ia, bits, hsize);
     __atomic_add_fetch(&((GpBitmap *)img)->busy, 1, __ATOMIC_ACQ_REL);
     enum_undo.held(img);
     bool cont = true;
@@ -2248,7 +2265,8 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     GpStatus st = flush_played_gdi(m);
     enum_undo.end();
     end_play_ctx(m);
-    m->enumerating = false;
+    __atomic_store_n(&m->enum_owner, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->enumerating, false, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&((GpBitmap *)img)->busy, 1, __ATOMIC_ACQ_REL);
     free(bits);
     return st;

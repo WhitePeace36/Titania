@@ -364,13 +364,15 @@ static WINAPI GpStatus tt_GdipCreateMatrix3I(const GpRect *r, const GpPoint *pt,
 }
 static WINAPI GpStatus tt_GdipIsMatrixEqual(const GpMatrix *a, const GpMatrix *b, BOOL *r)
 {
-    if (!gp_obj_valid(a, GP_KIND_MATRIX) || !gp_obj_valid(b, GP_KIND_MATRIX) || !r) return InvalidParameter;
-    *r = !memcmp(a->m, b->m, sizeof a->m);
+    if (!gp_obj_valid(a, GP_KIND_MATRIX) || !gp_obj_valid(b, GP_KIND_MATRIX) || !r || !tt_mem_writable(r, sizeof(*r))) return InvalidParameter;
+    BOOL eq = TRUE;
+    for (int i = 0; i < 6; i++) if (!(a->m[i] == b->m[i])) { eq = FALSE; break; }
+    *r = eq;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsMatrixInvertible(const GpMatrix *m, BOOL *r)
 {
-    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !r) return InvalidParameter;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !r || !tt_mem_writable(r, sizeof(*r))) return InvalidParameter;
     GpMatrix inv;
     *r = invert(*m, inv);
     return Ok;
@@ -557,16 +559,17 @@ ARGB gp_adjust_color(const GpAdjust &a, ARGB c)
             if (gray && a.cm_flags == 2) m = a.gray;
             REAL in[4] = { r / 255.f, g / 255.f, b / 255.f, al / 255.f }, o[4];
             for (int j = 0; j < 4; j++) o[j] = in[0] * m[0][j] + in[1] * m[1][j] + in[2] * m[2][j] + in[3] * m[3][j] + m[4][j];
-            auto c8 = [](REAL v) { return (UINT)std::clamp((int)lrintf(v * 255), 0, 255); };
+            auto c8 = [](REAL v) -> UINT { REAL s = v * 255.f; return !(s > 0.f) ? 0u : s >= 255.f ? 255u : (UINT)lrintf(s); };
             r = c8(o[0]); g = c8(o[1]); b = c8(o[2]); al = c8(o[3]);
         }
     }
     if (a.gamma_on && a.gamma != 1) {
-        auto gm = [&](UINT v) { return (UINT)std::clamp((int)lrintf(powf(v / 255.f, a.gamma) * 255), 0, 255); };
+        auto gm = [&](UINT v) -> UINT { REAL s = powf(v / 255.f, a.gamma) * 255.f; return !(s > 0.f) ? 0u : s >= 255.f ? 255u : (UINT)lrintf(s); };
         r = gm(r); g = gm(g); b = gm(b);
     }
     if (a.thr_on) {
-        UINT t = (UINT)std::clamp((int)lrintf(a.thr * 255), 0, 256);
+        REAL ts = a.thr * 255.f;
+        UINT t = !(ts > 0.f) ? 0u : ts >= 256.f ? 256u : (UINT)lrintf(ts);
         r = r > t ? 255 : 0; g = g > t ? 255 : 0; b = b > t ? 255 : 0;
     }
     if (a.chan_on) {

@@ -14897,3 +14897,15 @@ src/msxml_http.cpp                   ^test_h15l_wws_1440\b
 src/websocket.cpp                    ^test_h15l_wws_1440\b
 src/p2_web_ext.cpp                   ^test_h15l_wws_1440\b
 tests/test_h15l_wws_1440.c           ^test_h15l_wws_1440\b
+src/gdiplus.cpp                      ^test_h15k_gpwic_1440\b
+src/gdiplus.h                        ^test_h15k_gpwic_1440\b
+src/gdiplus_metafile.cpp             ^test_h15k_gpwic_1440\b
+src/gdiplus_brush.cpp                ^test_h15k_gpwic_1440\b
+src/gdiplus_draw.cpp                 ^test_h15k_gpwic_1440\b
+src/gdiplus_draw.h                   ^test_h15k_gpwic_1440\b
+src/gdiplus_image.cpp                ^test_h15k_gpwic_1440\b
+src/wic.cpp                          ^test_h15k_gpwic_1440\b
+src/wic_codecs.cpp                   ^test_h15k_gpwic_1440\b
+src/wic_meta.cpp                     ^test_h15k_gpwic_1440\b
+src/wic_convert.cpp                  ^test_h15k_gpwic_1440\b
+tests/test_h15k_gpwic_1440.c         ^test_h15k_gpwic_1440\b

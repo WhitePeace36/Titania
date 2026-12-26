@@ -956,7 +956,7 @@ static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, 
         size_t en = 0;
         if (b->w > 0x1fffffff || !row.alloc((size_t)b->w * 4)) { delete nb; return OutOfMemory; }
         const wic_pf *bgra = wic_pf_find(GUID_WICPixelFormat32bppBGRA);
-        UINT thr = (UINT)(alpha_threshold < 0 ? 0 : alpha_threshold > 100 ? 255 : alpha_threshold * 255 / 100);
+        UINT thr = !(alpha_threshold > 0) ? 0u : alpha_threshold >= 100 ? 255u : (UINT)(alpha_threshold * 255 / 100);
         bool diffuse = dither == DitherTypeErrorDiffusion;   /* err: the next row's error per channel */
         if (diffuse && (!wic_alloc_size(b->w + 2ull, 6, sizeof(int), &en) || !err.alloc(en))) { delete nb; return OutOfMemory; }
         static const BYTE bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
@@ -1002,12 +1002,15 @@ static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, 
         if (st != Ok) { delete nb; return st; }
     }
     /* the bitmap takes over the converted pixels (a caller's Scan0 is no longer referenced) */
-    free(b->own);
-    b->own = b->bits = nb->own; nb->own = nb->bits = nullptr;
-    b->fmt = fmt; b->pf = nb->pf; b->stride = nb->stride; b->pal = nb->pal; b->palflags = nb->palflags;
-    b->flags = (b->flags & ~2u) | ((fmt & 0x40000) ? 2u : 0u);
+    {
+        tt::ScopedLock lk(b->pbgra_mu);
+        free(b->own);
+        b->own = b->bits = nb->own; nb->own = nb->bits = nullptr;
+        b->fmt = fmt; b->pf = nb->pf; b->stride = nb->stride; b->pal = nb->pal; b->palflags = nb->palflags;
+        b->flags = (b->flags & ~2u) | ((fmt & 0x40000) ? 2u : 0u);
+        b->dirty();
+    }
     delete nb;
-    b->dirty();
     return Ok;
 }
 
@@ -1048,7 +1051,7 @@ const struct { const GUID *g; EffectType t; UINT size; } effects[] = {
 };
 UINT effect_size(EffectType t) { for (auto &e : effects) if (e.t == t) return e.size; return 0; }
 
-inline BYTE clamp8(float v) { return (BYTE)(v <= 0 ? 0 : v >= 255 ? 255 : (int)(v + 0.5f)); }
+inline BYTE clamp8(float v) { return !(v > 0) ? (BYTE)0 : v >= 255 ? (BYTE)255 : (BYTE)(int)(v + 0.5f); }
 void rgb_to_hsl(float r, float g, float b, float &h, float &s, float &l)
 {
     float mx = std::max({ r, g, b }), mn = std::min({ r, g, b });
@@ -1337,16 +1340,30 @@ static WINAPI GpStatus tt_GdipBitmapCreateApplyEffect(GpBitmap **inputs, INT n, 
 static WINAPI GpStatus tt_GdipDrawImageFX(GpGraphics *g, GpImage *img, GpRectF *src, GpMatrix *xform, Effect *e, void *attrs, INT unit)
 {
     if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE)) return InvalidParameter;
+    if ((e && !gp_obj_valid(e, GP_KIND_EFFECT)) || (xform && !gp_obj_valid(xform, GP_KIND_MATRIX))) return InvalidParameter;
+    if (src && !tt_mem_readable(src, sizeof(*src))) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
     GpBitmap *b = (GpBitmap *)img;
     GpRectF r = src ? *src : GpRectF{ 0, 0, (REAL)b->w, (REAL)b->h };
+    if (!isfinite(r.X) || !isfinite(r.Y) || !isfinite(r.Width) || !isfinite(r.Height)) return InvalidParameter;
     GpBitmap *tmp = nullptr;
     if (e) {
         GpBitmap *in[1] = { b };
-        INT roi[4] = { (INT)floorf(r.X), (INT)floorf(r.Y), (INT)ceilf(r.X + r.Width), (INT)ceilf(r.Y + r.Height) };
-        GpStatus st = tt_GdipBitmapCreateApplyEffect(in, 1, e, roi, nullptr, &tmp, FALSE, nullptr, nullptr);
+        auto clamp_roi = [](double v) -> INT {
+            if (!(v >= (double)INT_MIN)) return INT_MIN;
+            if (v >= (double)INT_MAX) return INT_MAX;
+            return (INT)v;
+        };
+        INT roi[4] = {
+            clamp_roi(floor((double)r.X)),
+            clamp_roi(floor((double)r.Y)),
+            clamp_roi(ceil((double)r.X + (double)r.Width)),
+            clamp_roi(ceil((double)r.Y + (double)r.Height))
+        };
+        INT outrc[4] = {};
+        GpStatus st = tt_GdipBitmapCreateApplyEffect(in, 1, e, roi, outrc, &tmp, FALSE, nullptr, nullptr);
         if (st != Ok) return st;
-        r.X -= roi[0]; r.Y -= roi[1];
+        r.X -= (REAL)outrc[0]; r.Y -= (REAL)outrc[1];
     }
     GP_LOCK(g);
     GpMatrix saved = g->st.world;

@@ -577,15 +577,17 @@ HRESULT WINAPI Frame::GetMetadataQueryReader(IWICMetadataQueryReader_ **r)
 }
 HRESULT WINAPI Frame::GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT *actual)
 {
-    if (!actual) return E_INVALIDARG;
+    if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
     if (*dec->codec->container == GUID_ContainerFormatBmp) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     std::vector<BYTE> icc;
     bool has = dec->be->icc_profile(index, icc);
     *actual = has ? 1 : 0;
     if (!has || !ctx || !count) return S_OK;
-    if (!tt_probe_com_iface(ctx[0], 5, true)) return E_INVALIDARG;
+    if (!tt_mem_readable(ctx, sizeof(*ctx))) return E_INVALIDARG;
+    IWICColorContext_ *c0 = ctx[0];
+    if (!tt_probe_com_iface(c0, 5, true)) return E_INVALIDARG;
     tt::AppCall app;
-    return ctx[0]->InitializeFromMemory(icc.data(), (UINT)icc.size());
+    return c0->InitializeFromMemory(icc.data(), (UINT)icc.size());
 }
 HRESULT WINAPI Frame::GetThumbnail(IWICBitmapSource_ **t)
 {
@@ -1351,7 +1353,7 @@ public:
     HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumUnknown_ **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
         SelfPin self_pin(static_cast<IEnumUnknown_ *>(this));
         BlockWriterEnum *e = new (std::nothrow) BlockWriterEnum();
@@ -1362,7 +1364,7 @@ public:
             { tt::AppCall app; u->AddRef(); }
             e->items.push_back(u);
         }
-        e->pos = 0;
+        e->pos = pos;
         e_undo.end();
         *out = e;
         return S_OK;
@@ -1934,12 +1936,23 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
     { tt::AppCall app; hr = r->GetCount(&n); }
     if (FAILED(hr)) return hr;
     if (n > kMaxMetaBlocks) return E_OUTOFMEMORY;
-    std::vector<IWICMetadataWriter_ *> next;
-    next.reserve(std::min<UINT>(n, 256u));
+    auto *next = new (std::nothrow) std::vector<IWICMetadataWriter_ *>();
+    if (!next) return E_OUTOFMEMORY;
+    tt::UnwindUndo next_undo(next, [](void *p) {
+        auto *v = (std::vector<IWICMetadataWriter_ *> *)p;
+        for (auto *w : *v) if (w) tt::com_release_safe(w);
+        delete v;
+    });
+    auto release_vec = [](std::vector<IWICMetadataWriter_ *> *v) {
+        for (auto *&w : *v) { IWICMetadataWriter_ *cur = w; w = nullptr; if (cur) tt::com_release_safe(cur); }
+    };
+    next->reserve(std::min<UINT>(n, 256u));
     size_t budget = kMaxMetaBlocks;
     for (UINT i = 0; i < n; i++) {
         if (budget == 0) {
-            for (auto *w : next) tt::com_release_safe(w);
+            release_vec(next);
+            next_undo.end();
+            delete next;
             return E_OUTOFMEMORY;
         }
         budget--;
@@ -1947,20 +1960,25 @@ HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlo
         HRESULT rhr;
         { tt::AppCall app; rhr = r->GetReaderByIndex(i, &mr); }
         if (SUCCEEDED(rhr) && mr) {
+            tt::UnwindUndo mr_undo(mr, [](void *p) { tt::com_release_safe((IWICMetadataReader_ *)p); });
             IWICMetadataWriter_ *mw = nullptr;
             HRESULT whr = wic_create_metadata_writer_from_reader_budgeted(mr, nullptr, &budget, &mw);
+            mr_undo.end();
             tt::com_release_safe(mr);
             if (whr == E_OUTOFMEMORY) {
                 if (mw) mw->Release();
-                for (auto *w : next) tt::com_release_safe(w);
+                release_vec(next);
+                next_undo.end();
+                delete next;
                 return E_OUTOFMEMORY;
             }
-            if (SUCCEEDED(whr) && mw) next.push_back(mw);
+            if (SUCCEEDED(whr) && mw) next->push_back(mw);
         }
     }
-    std::vector<IWICMetadataWriter_ *> old = std::move(fe->f->meta_writers);
-    fe->f->meta_writers = std::move(next);
-    for (auto *w : old) tt::com_release_safe(w);
+    std::swap(fe->f->meta_writers, *next);
+    release_vec(next);
+    next_undo.end();
+    delete next;
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetWriterByIndex(UINT i, IWICMetadataWriter_ **w)

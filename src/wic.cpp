@@ -1383,7 +1383,7 @@ public:
         HRESULT WINAPI GetPixelFormat(int *f) override
         {
             if (!f) return E_INVALIDARG;
-            if (!outer->src) { *f = 0; return WINCODEC_ERR_NOTINITIALIZED; }
+            if (!__atomic_load_n(&outer->src, __ATOMIC_ACQUIRE)) { *f = 0; return WINCODEC_ERR_NOTINITIALIZED; }
             *f = wic_guid_to_mil_format(*outer->pf->guid);
             return S_OK;
         }
@@ -1399,8 +1399,10 @@ public:
             HRESULT hr;
             { tt::AppCall app; hr = s->QueryInterface(IID_IWICBitmapSource, (void **)&ws); }
             if (FAILED(hr) || !ws) return FAILED(hr) ? hr : E_NOINTERFACE;
-            if (!tt_probe_com_iface(ws, 8, true)) { tt::com_release_safe(ws); return E_INVALIDARG; }
+            tt::UnwindUndo ws_undo(ws, [](void *p) { tt::com_release_safe((IWICBitmapSource_ *)p); });
+            if (!tt_probe_com_iface(ws, 8, true)) { ws_undo.end(); tt::com_release_safe(ws); return E_INVALIDARG; }
             hr = outer->Initialize(ws, nw, nh, m);
+            ws_undo.end();
             tt::com_release_safe(ws);
             return hr;
         }
@@ -1410,8 +1412,9 @@ public:
     UINT w = 0, h = 0; DWORD mode = 0;
     const wic_pf *pf = nullptr;
     wic_buf out; bool scaled = false; UINT ostride = 0;
+    bool initializing = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    ~Scaler() { if (src) { tt::AppCall app; src->Release(); } }
+    ~Scaler() { if (src) { tt::AppCall app; src->Release(); } pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
         if (!o) return E_POINTER;
@@ -1422,15 +1425,15 @@ public:
         }
         return qi(iid, o, { &IID_IWICBitmapScaler, &IID_IWICBitmapSource });
     }
-    HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { if (!src) return WINCODEC_ERR_NOTINITIALIZED; if (!pw || !ph) return E_INVALIDARG; *pw = w; *ph = h; return S_OK; }
+    HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { if (!__atomic_load_n(&src, __ATOMIC_ACQUIRE)) return WINCODEC_ERR_NOTINITIALIZED; if (!pw || !ph) return E_INVALIDARG; *pw = w; *ph = h; return S_OK; }
     HRESULT WINAPI GetPixelFormat(GUID *f) override
     {
         if (!f) return E_INVALIDARG;
-        if (!src) { *f = GUID_WICPixelFormatDontCare; return S_OK; }
+        if (!__atomic_load_n(&src, __ATOMIC_ACQUIRE)) { *f = GUID_WICPixelFormatDontCare; return S_OK; }
         *f = *pf->guid; return S_OK;
     }
-    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!src) return WINCODEC_ERR_NOTINITIALIZED; if (!x || !y) return E_INVALIDARG; SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(this)); tt::AppCall app; return src->GetResolution(x, y); }
-    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG; if (!src) return WINCODEC_ERR_PALETTEUNAVAILABLE; SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(this)); tt::AppCall app; return src->CopyPalette(p); }
+    HRESULT WINAPI GetResolution(double *x, double *y) override { IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_NOTINITIALIZED; if (!x || !y) return E_INVALIDARG; SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(this)); tt::AppCall app; return cur->GetResolution(x, y); }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG; IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_PALETTEUNAVAILABLE; SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(this)); tt::AppCall app; return cur->CopyPalette(p); }
     /* channel layout of the formats that are filtered (others use nearest neighbour) */
     static bool layout(int id, int &elem, int &ch, int &alpha)
     {
@@ -1535,7 +1538,8 @@ public:
     }
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
     {
-        if (!src) return WINCODEC_ERR_NOTINITIALIZED;
+        IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE);
+        if (!cur) return WINCODEC_ERR_NOTINITIALIZED;
         SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(this));
         WICRect r;
         HRESULT hr = wic_check_rect(rc, w, h, pf->bpp, stride, size, buf, &r);
@@ -1547,7 +1551,7 @@ public:
         }
         if (ready) return wic_copy_rect(out.p, ostride, w, h, pf->bpp, &r, stride, size, buf);
         SourceCache local_cache;
-        if (FAILED(hr = local_cache.get(src, pf))) return hr;
+        if (FAILED(hr = local_cache.get(cur, pf))) return hr;
         wic_buf local_out;
         UINT local_stride = 0;
         if (FAILED(hr = scale_from(local_cache, local_out, local_stride))) return hr;
@@ -1565,15 +1569,27 @@ public:
     HRESULT WINAPI Initialize(IWICBitmapSource_ *s, UINT nw, UINT nh, DWORD m) override
     {
         if (!tt_probe_com_iface(s, 8, true) || !nw || !nh || m > WICBitmapInterpolationModeHighQualityCubic) return E_INVALIDARG;
-        if (src) return WINCODEC_ERR_WRONGSTATE;
         SelfPin self_pin(static_cast<IWICBitmapScaler_ *>(this));
+        {
+            tt::ScopedLock l(lock);
+            if (src || initializing) return WINCODEC_ERR_WRONGSTATE;
+            initializing = true;
+        }
+        tt::UnwindUndo init_undo(this, [](void *x) { auto *self = (Scaler *)x; tt::ScopedLock l(self->lock); self->initializing = false; });
+        auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         GUID g; HRESULT hr;
         { tt::AppCall app; hr = s->GetPixelFormat(&g); }
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) return fail(hr);
         const wic_pf *p = wic_pf_find(g);
-        if (!p || !p->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        if (!p || !p->bpp) return fail(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
         { tt::AppCall app; s->AddRef(); }
-        src = s; w = nw; h = nh; mode = m; pf = p;
+        {
+            tt::ScopedLock l(lock);
+            w = nw; h = nh; mode = m; pf = p;
+            __atomic_store_n(&src, s, __ATOMIC_RELEASE);
+            initializing = false;
+        }
+        init_undo.end();
         return S_OK;
     }
 };
@@ -1582,15 +1598,18 @@ public:
 class Clipper final : public tt::Com<Clipper, IWICBitmapClipper_> {
 public:
     IWICBitmapSource_ *src = nullptr; WICRect clip = {};
-    ~Clipper() { if (src) { tt::AppCall app; src->Release(); } }
+    bool initializing = false;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    ~Clipper() { if (src) { tt::AppCall app; src->Release(); } pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapClipper, &IID_IWICBitmapSource }); }
-    HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; *w = clip.Width; *h = clip.Height; return S_OK; }
-    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!f) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapClipper_ *>(this)); tt::AppCall app; return src->GetPixelFormat(f); }
-    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!x || !y) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapClipper_ *>(this)); tt::AppCall app; return src->GetResolution(x, y); }
-    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapClipper_ *>(this)); tt::AppCall app; return src->CopyPalette(p); }
+    HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; if (!__atomic_load_n(&src, __ATOMIC_ACQUIRE)) return WINCODEC_ERR_WRONGSTATE; *w = clip.Width; *h = clip.Height; return S_OK; }
+    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!f) return E_INVALIDARG; IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapClipper_ *>(this)); tt::AppCall app; return cur->GetPixelFormat(f); }
+    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!x || !y) return E_INVALIDARG; IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapClipper_ *>(this)); tt::AppCall app; return cur->GetResolution(x, y); }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG; IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapClipper_ *>(this)); tt::AppCall app; return cur->CopyPalette(p); }
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
     {
-        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE);
+        if (!cur) return WINCODEC_ERR_WRONGSTATE;
         SelfPin self_pin(static_cast<IWICBitmapClipper_ *>(this));
         WICRect r = rc ? *rc : WICRect{ 0, 0, clip.Width, clip.Height };
         if (r.X < 0 || r.Y < 0 || r.Width < 0 || r.Height < 0 ||
@@ -1600,19 +1619,32 @@ public:
             (uint64_t)r.Y + (uint64_t)clip.Y > (uint64_t)INT_MAX)
             return E_INVALIDARG;
         r.X += clip.X; r.Y += clip.Y;
-        { tt::AppCall app; return src->CopyPixels(&r, stride, size, buf); }
+        { tt::AppCall app; return cur->CopyPixels(&r, stride, size, buf); }
     }
     HRESULT WINAPI Initialize(IWICBitmapSource_ *s, const WICRect *rc) override
     {
-        if (!tt_probe_com_iface(s, 8, true) || !rc) return E_INVALIDARG;
-        if (src) return WINCODEC_ERR_WRONGSTATE;
+        if (!tt_probe_com_iface(s, 8, true) || !rc || !tt_mem_readable(rc, sizeof(*rc))) return E_INVALIDARG;
+        WICRect in_rc = *rc;
         SelfPin self_pin(static_cast<IWICBitmapClipper_ *>(this));
+        {
+            tt::ScopedLock l(lock);
+            if (src || initializing) return WINCODEC_ERR_WRONGSTATE;
+            initializing = true;
+        }
+        tt::UnwindUndo init_undo(this, [](void *x) { auto *self = (Clipper *)x; tt::ScopedLock l(self->lock); self->initializing = false; });
+        auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         UINT w, h; HRESULT hr;
         { tt::AppCall app; hr = s->GetSize(&w, &h); }
-        if (FAILED(hr)) return hr;
-        if (rc->X < 0 || rc->Y < 0 || rc->Width <= 0 || rc->Height <= 0 || (uint64_t)rc->X + rc->Width > w || (uint64_t)rc->Y + rc->Height > h) return E_INVALIDARG;
+        if (FAILED(hr)) return fail(hr);
+        if (in_rc.X < 0 || in_rc.Y < 0 || in_rc.Width <= 0 || in_rc.Height <= 0 || (uint64_t)in_rc.X + in_rc.Width > w || (uint64_t)in_rc.Y + in_rc.Height > h) return fail(E_INVALIDARG);
         { tt::AppCall app; s->AddRef(); }
-        src = s; clip = *rc;
+        {
+            tt::ScopedLock l(lock);
+            clip = in_rc;
+            __atomic_store_n(&src, s, __ATOMIC_RELEASE);
+            initializing = false;
+        }
+        init_undo.end();
         return S_OK;
     }
 };
@@ -1624,35 +1656,39 @@ class FlipRotator final : public tt::Com<FlipRotator, IWICBitmapFlipRotator_> {
 public:
     IWICBitmapSource_ *src = nullptr; DWORD opt = 0;
     const wic_pf *pf = nullptr; SourceCache cache;
+    bool initializing = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    ~FlipRotator() { if (src) { tt::AppCall app; src->Release(); } }
+    ~FlipRotator() { if (src) { tt::AppCall app; src->Release(); } pthread_mutex_destroy(&lock); }
     bool swapped() const { return (opt & 3) == 1 || (opt & 3) == 3; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapFlipRotator, &IID_IWICBitmapSource }); }
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override
     {
         if (!w || !h) return E_INVALIDARG;
-        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE);
+        if (!cur) return WINCODEC_ERR_WRONGSTATE;
         SelfPin self_pin(static_cast<IWICBitmapFlipRotator_ *>(this));
         HRESULT hr;
-        { tt::AppCall app; hr = src->GetSize(w, h); }
+        { tt::AppCall app; hr = cur->GetSize(w, h); }
         if (SUCCEEDED(hr) && swapped()) std::swap(*w, *h);
         return hr;
     }
-    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!f) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapFlipRotator_ *>(this)); tt::AppCall app; return src->GetPixelFormat(f); }
+    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!f) return E_INVALIDARG; IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapFlipRotator_ *>(this)); tt::AppCall app; return cur->GetPixelFormat(f); }
     HRESULT WINAPI GetResolution(double *x, double *y) override
     {
         if (!x || !y) return E_INVALIDARG;
-        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE);
+        if (!cur) return WINCODEC_ERR_WRONGSTATE;
         SelfPin self_pin(static_cast<IWICBitmapFlipRotator_ *>(this));
         HRESULT hr;
-        { tt::AppCall app; hr = src->GetResolution(x, y); }
+        { tt::AppCall app; hr = cur->GetResolution(x, y); }
         if (SUCCEEDED(hr) && swapped()) std::swap(*x, *y);
         return hr;
     }
-    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG; if (!src) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapFlipRotator_ *>(this)); tt::AppCall app; return src->CopyPalette(p); }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!tt_probe_com_iface(p, 5, true)) return E_INVALIDARG; IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_WRONGSTATE; SelfPin self_pin(static_cast<IWICBitmapFlipRotator_ *>(this)); tt::AppCall app; return cur->CopyPalette(p); }
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
     {
-        if (!src) return WINCODEC_ERR_WRONGSTATE;
+        IWICBitmapSource_ *cur = __atomic_load_n(&src, __ATOMIC_ACQUIRE);
+        if (!cur) return WINCODEC_ERR_WRONGSTATE;
         SelfPin self_pin(static_cast<IWICBitmapFlipRotator_ *>(this));
         UINT ow, oh; HRESULT hr = GetSize(&ow, &oh);
         if (FAILED(hr)) return hr;
@@ -1665,7 +1701,7 @@ public:
         }
         if (need) {
             SourceCache local;
-            if (FAILED(hr = local.get(src, pf))) return hr;
+            if (FAILED(hr = local.get(cur, pf))) return hr;
             tt::ScopedLock l(lock);
             if (!cache.done) cache.adopt(local);
         }
@@ -1700,15 +1736,27 @@ public:
     HRESULT WINAPI Initialize(IWICBitmapSource_ *s, DWORD o) override
     {
         if (!tt_probe_com_iface(s, 8, true)) return E_INVALIDARG;
-        if (src) return WINCODEC_ERR_WRONGSTATE;
         SelfPin self_pin(static_cast<IWICBitmapFlipRotator_ *>(this));
+        {
+            tt::ScopedLock l(lock);
+            if (src || initializing) return WINCODEC_ERR_WRONGSTATE;
+            initializing = true;
+        }
+        tt::UnwindUndo init_undo(this, [](void *x) { auto *self = (FlipRotator *)x; tt::ScopedLock l(self->lock); self->initializing = false; });
+        auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         GUID g; HRESULT hr;
         { tt::AppCall app; hr = s->GetPixelFormat(&g); }
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) return fail(hr);
         const wic_pf *p = wic_pf_find(g);
-        if (!p || !p->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        if (!p || !p->bpp) return fail(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
         { tt::AppCall app; s->AddRef(); }
-        src = s; opt = o; pf = p;
+        {
+            tt::ScopedLock l(lock);
+            opt = o; pf = p;
+            __atomic_store_n(&src, s, __ATOMIC_RELEASE);
+            initializing = false;
+        }
+        init_undo.end();
         return S_OK;
     }
 };
@@ -1781,30 +1829,47 @@ public:
 class ColorTransform final : public tt::Com<ColorTransform, IWICColorTransform_> {
 public:
     IWICFormatConverter_ *conv = nullptr;
-    ~ColorTransform() { if (conv) conv->Release(); }
+    bool initializing = false;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    ~ColorTransform() { if (conv) conv->Release(); pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICColorTransform, &IID_IWICBitmapSource }); }
-    HRESULT WINAPI GetSize(UINT *w, UINT *h) override { if (!conv) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return conv->GetSize(w, h); }
-    HRESULT WINAPI GetPixelFormat(GUID *f) override { if (!conv) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return conv->GetPixelFormat(f); }
-    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!conv) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return conv->GetResolution(x, y); }
-    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!conv) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return conv->CopyPalette(p); }
+    HRESULT WINAPI GetSize(UINT *w, UINT *h) override { IWICFormatConverter_ *cur = __atomic_load_n(&conv, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return cur->GetSize(w, h); }
+    HRESULT WINAPI GetPixelFormat(GUID *f) override { IWICFormatConverter_ *cur = __atomic_load_n(&conv, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return cur->GetPixelFormat(f); }
+    HRESULT WINAPI GetResolution(double *x, double *y) override { IWICFormatConverter_ *cur = __atomic_load_n(&conv, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return cur->GetResolution(x, y); }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { IWICFormatConverter_ *cur = __atomic_load_n(&conv, __ATOMIC_ACQUIRE); if (!cur) return WINCODEC_ERR_NOTINITIALIZED; SelfPin self_pin(static_cast<IWICColorTransform_ *>(this)); return cur->CopyPalette(p); }
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
     {
-        if (!conv) return WINCODEC_ERR_NOTINITIALIZED;
+        IWICFormatConverter_ *cur = __atomic_load_n(&conv, __ATOMIC_ACQUIRE);
+        if (!cur) return WINCODEC_ERR_NOTINITIALIZED;
         SelfPin self_pin(static_cast<IWICColorTransform_ *>(this));
-        return conv->CopyPixels(rc, stride, size, buf);
+        return cur->CopyPixels(rc, stride, size, buf);
     }
     /* no colour management: the profiles are accepted and the pixels converted to the requested format */
     HRESULT WINAPI Initialize(IWICBitmapSource_ *s, IWICColorContext_ *from, IWICColorContext_ *to, const GUID *fmt) override
     {
-        if (!tt_probe_com_iface(s, 8, true) || !tt_probe_com_iface(from, 3, true) || !tt_probe_com_iface(to, 3, true) || !fmt) return E_INVALIDARG;
-        if (conv) return WINCODEC_ERR_WRONGSTATE;
+        if (!tt_probe_com_iface(s, 8, true) || !tt_probe_com_iface(from, 3, true) || !tt_probe_com_iface(to, 3, true) || !fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_INVALIDARG;
+        GUID dst_fmt = *fmt;
         SelfPin self_pin(static_cast<IWICColorTransform_ *>(this));
+        {
+            tt::ScopedLock l(lock);
+            if (conv || initializing) return WINCODEC_ERR_WRONGSTATE;
+            initializing = true;
+        }
+        tt::UnwindUndo init_undo(this, [](void *x) { auto *self = (ColorTransform *)x; tt::ScopedLock l(self->lock); self->initializing = false; });
+        auto fail = [&](HRESULT hr) { tt::ScopedLock l(lock); initializing = false; init_undo.end(); return hr; };
         IWICFormatConverter_ *c = nullptr;
         HRESULT hr = wic_create_converter(&c);
-        if (FAILED(hr) || !c) return FAILED(hr) ? hr : E_OUTOFMEMORY;
-        hr = c->Initialize(s, fmt, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
-        if (FAILED(hr)) { c->Release(); return hr; }
-        conv = c;
+        if (FAILED(hr) || !c) return fail(FAILED(hr) ? hr : E_OUTOFMEMORY);
+        tt::UnwindUndo c_undo(c, [](void *x) { ((IWICFormatConverter_ *)x)->Release(); });
+        hr = c->Initialize(s, &dst_fmt, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
+        if (FAILED(hr)) { c_undo.end(); c->Release(); return fail(hr); }
+        {
+            tt::ScopedLock l(lock);
+            __atomic_store_n(&conv, c, __ATOMIC_RELEASE);
+            initializing = false;
+        }
+        c_undo.end();
+        init_undo.end();
         return S_OK;
     }
 };
@@ -1822,7 +1887,13 @@ public:
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { size_t np = pos + n; pos = std::min(np, items.size()); return np <= items.size() ? S_OK : S_FALSE; }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        size_t rem = items.size() - pos;
+        bool ok = (size_t)n <= rem;
+        pos += ok ? (size_t)n : rem;
+        return ok ? S_OK : S_FALSE;
+    }
     HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumUnknown_ **out) override
     {
@@ -2146,7 +2217,7 @@ public:
     }
     HRESULT WINAPI CreateBitmapFromSourceRect(IWICBitmapSource_ *s, UINT x, UINT y, UINT w, UINT h, IWICBitmap_ **b) override
     {
-        if (!tt_probe_com_iface(s, 8, true) || !b) return E_INVALIDARG;
+        if (!tt_probe_com_iface(s, 8, true) || !b || !tt_mem_writable(b, sizeof(*b))) return E_INVALIDARG;
         *b = nullptr;
         UINT sw, sh; GUID g;
         HRESULT hr;
@@ -2158,13 +2229,14 @@ public:
         w = std::min(w, sw - x); h = std::min(h, sh - y);
         Bitmap *bm;
         if (FAILED(hr = new_bitmap(w, h, g, &bm))) return hr;
+        tt::UnwindUndo bm_undo(bm, [](void *p) { ((Bitmap *)p)->Release(); });
         WICRect r = { (INT)x, (INT)y, (INT)w, (INT)h };
         { tt::AppCall app; hr = s->CopyPixels(&r, bm->stride, bm->stride * h, bm->data); }
-        if (FAILED(hr)) { bm->Release(); return hr; }
+        if (FAILED(hr)) { bm_undo.end(); bm->Release(); return hr; }
         if (bm->pf->flags & PF_INDEXED) {
             IWICPalette_ *p = nullptr;
-            if (FAILED(hr = wic_create_palette(&p)) || !p) { bm->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
-            tt::UnwindUndo p_undo(p, [](void *x) { ((IWICPalette_ *)x)->Release(); });
+            if (FAILED(hr = wic_create_palette(&p)) || !p) { bm_undo.end(); bm->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
+            tt::UnwindUndo p_undo(p, [](void *p0) { ((IWICPalette_ *)p0)->Release(); });
             HRESULT phr;
             { tt::AppCall app; phr = s->CopyPalette(p); }
             if (phr == S_OK) bm->SetPalette(p);
@@ -2175,6 +2247,7 @@ public:
         HRESULT rhr;
         { tt::AppCall app; rhr = s->GetResolution(&dx, &dy); }
         if (rhr == S_OK) { bm->dx = dx; bm->dy = dy; }
+        bm_undo.end();
         *b = bm;
         return S_OK;
     }
