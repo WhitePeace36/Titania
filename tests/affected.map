@@ -14734,3 +14734,8 @@ src/pathcch.cpp                      ^test_h15f_netfs_1440\b
 src/wininet.cpp                      ^test_h15f_netfs_1440\b
 src/file_reparse.cpp                 ^test_h15f_netfs_1440\b
 tests/test_h15f_netfs_1440.c         ^test_h15f_netfs_1440\b
+src/d2d1_effect.cpp                  ^test_h15b_d2d_1440\b
+src/d2d1_geom.cpp                    ^test_h15b_d2d_1440\b
+src/d2d1_target.cpp                  ^test_h15b_d2d_1440\b
+src/d2d1_svg.cpp                     ^test_h15b_d2d_1440\b
+tests/test_h15b_d2d_1440.c           ^test_h15b_d2d_1440\b

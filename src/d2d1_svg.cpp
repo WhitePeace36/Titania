@@ -1880,7 +1880,7 @@ static void paint_geometry(Draw &d, ID2D1Geometry *g, const Style &s, const Mat 
     D2D1_STROKE_STYLE_PROPERTIES1 p = { s.cap, s.cap, s.cap, s.join, s.miter, dash.empty() ? D2D1_DASH_STYLE_SOLID : D2D1_DASH_STYLE_CUSTOM,
                                         dash.empty() ? 0 : s.dash_off / s.width, 0 };
     ID2D1StrokeStyle1 *ss = nullptr;
-    if (SUCCEEDED(create_stroke_style(d.f, p, dash.data(), (UINT32)dash.size(), &ss))) {
+    if (SUCCEEDED(create_stroke_style(d.f, p, dash.empty() ? nullptr : dash.data(), (UINT32)dash.size(), &ss))) {
         d.dc->DrawGeometry(g, b, s.width, ss);
         ss->Release();
     }

@@ -1549,9 +1549,7 @@ HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32
         if (gi->is_ready()) {
             for (const Figure &fig : gi->path.figs) grp->core.path.figs.push_back(fig);
         }
-        geometry_release(gi);
-        tmp.p[i]->AddRef();
-        grp->src.push_back(tmp.p[i]);
+        grp->src.push_back(static_cast<ID2D1Geometry *>(gi->self));
     }
     grp->publish();
     *out = grp;

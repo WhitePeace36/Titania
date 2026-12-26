@@ -3571,19 +3571,23 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
         this->AddRef();
         self_ref.hold(static_cast<ID2D1HwndRenderTarget *>(this));
         FLock l(core.factory);
-        auto abort_frame = [&]() {
+        auto unwind_clips = [&]() {
             while (!core.clips.empty()) {
                 ClipEntry e = std::move(core.clips.back());
                 core.clips.pop_back();
                 if (e.layer) core.unwind_layer(e, false);
             }
+        };
+        auto abort_frame = [&]() {
+            unwind_clips();
             core.set_target(nullptr);
             core.effects_end_frame();
             core.drawing = false;
         };
         if (core.gdi_dc) core.gdi_free();
         if (core.drawing) core.leave();
-        D2D1_PIXEL_FORMAT pf = core.target ? core.target->pf : core.pf;
+        unwind_clips();
+        D2D1_PIXEL_FORMAT pf = core.pf;
         core.set_target(nullptr);
         d3d::release(core.staging);
         core.staging = nullptr;

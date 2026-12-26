@@ -1991,6 +1991,12 @@ public:
             if (cp.set_fn) {
                 HRESULT hr;
                 { tt::AppCall ac; hr = cp.set_fn(impl, v, n); }
+                if (SUCCEEDED(hr)) {
+                    FLock l(dev->factory);
+                    pending_change |= 1u /* D2D1_CHANGE_TYPE_PROPERTIES */;
+                    dirty_all = true;
+                    dirty.clear();
+                }
                 return hr;
             }
             return E_INVALIDARG;
@@ -2016,6 +2022,7 @@ public:
                     u16.push_back(c);
                 }
                 e->str = tt_u16_to_utf8(u16);
+                if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
                 return S_OK;
             }
             if (n != e->size) return E_INVALIDARG;
@@ -2025,6 +2032,7 @@ public:
             } else {
                 if (i == P_PRECISION) { UINT32 u; memcpy(&u, vcopy.data(), 4); if (u > 5) return E_INVALIDARG; }
                 memcpy(e->b, vcopy.data(), n);
+                if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
                 return S_OK;
             }
         }
@@ -2042,6 +2050,7 @@ public:
                 memcpy(&old_unk, e->b, sizeof old_unk);
                 memcpy(e->b, &nu_pre, sizeof nu_pre);
                 nu_pre = nullptr;
+                if (i != P_CACHED) { pending_change |= 1u; dirty_all = true; dirty.clear(); }
             }
         }
         if (old_unk) { tt::AppCall ac; old_unk->Release(); }
@@ -2112,7 +2121,7 @@ public:
         if (out && SUCCEEDED(hr)) *out = res;
         return hr;
     }
-    void WINAPI SetInput(UINT32 i, ID2D1Image *img, BOOL) override
+    void WINAPI SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate) override
     {
         SelfPin self_pin(static_cast<ID2D1Effect *>(this));
         std::shared_ptr<ImgRef> nr;
@@ -2129,6 +2138,8 @@ public:
             if (i >= inputs.size()) return;
             old = std::move(inputs[i]);
             inputs[i] = std::move(nr);
+            pending_change |= 2u /* D2D1_CHANGE_TYPE_CONTEXT */;
+            if (invalidate) { dirty_all = true; dirty.clear(); }
         }
     }
     HRESULT WINAPI SetInputCount(UINT32 n) override
@@ -2144,6 +2155,18 @@ public:
             FLock l(dev->factory);
             for (size_t i = n; i < inputs.size(); i++) if (inputs[i]) gone.push_back(std::move(inputs[i]));
             inputs.resize(n);
+            if (Entry *e = find(P_INPUTS)) {
+                e->u[0] = n;
+                std::string in_list;
+                for (UINT32 i = 0; i < n; i++) {
+                    if (i) in_list.push_back('|');
+                    in_list += i < desc->input_names_vec.size() ? desc->input_names_vec[i] : "Source" + std::to_string(i);
+                }
+                e->list = std::move(in_list);
+            }
+            dirty_all = true;
+            dirty.clear();
+            pending_change |= 4u /* D2D1_CHANGE_TYPE_GRAPH */;
             old_g = graph;
             graph = ng;
             ng->AddRef();
@@ -2447,11 +2470,15 @@ static HRESULT custom_input_rectl(const EffectHost &h, ID2D1Image *img, D2D1_REC
     }
     D2D1_RECT_F r = {};
     HRESULT hr = E_INVALIDARG;
-    if (auto e = effect_of(img)) hr = effect_bounds(h, e.get(), &r);
-    else if (is_custom_effect(img)) hr = custom_effect_bounds(h, img, &r);
-    else if (auto cl = list_of(img)) {
+    if (auto e = effect_of(img)) {
+        FLock l(h.dev->factory);
+        hr = effect_bounds(h, e.get(), &r);
+    } else if (is_custom_effect(img)) {
+        hr = custom_effect_bounds(h, img, &r);
+    } else if (auto cl = list_of(img)) {
         if (cl->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
         if (cl->dev->dev != h.dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+        FLock l(h.dev->factory);
         hr = list_bounds(cl.get(), IDENTITY, h.dpix, h.dpiy, &r);
     }
     if (FAILED(hr)) return hr;
