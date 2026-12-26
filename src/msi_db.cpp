@@ -1235,7 +1235,10 @@ void Database::delete_stream(const ustr &name)
     }
     new_streams.erase(name);
     ext_streams.erase(name);
-    if (name == SUMINFO_NAME && suminfo) suminfo->props.clear();
+    if (name == SUMINFO_NAME && suminfo) {
+        if (auto empty = try_shared<SummaryInfo>()) suminfo = std::move(empty);
+        else suminfo.reset();
+    }
     if (stored_streams.count(name)) deleted_streams.push_back(name);
     dirty = true;
 }
@@ -2517,7 +2520,9 @@ UINT view_modify(View *v, int mode, Record *rec)
         std::vector<Table *> jtabs(q.from.size(), nullptr);
         for (size_t j = 0; j < q.from.size(); j++) {
             Table *jt = db->table(q.from[j]);
-            if (!jt || (!jt->name.empty() && jt->name[0] == u'_')) return E_FUNCTION_FAILED;
+            if (!jt || (!jt->name.empty() && jt->name[0] == u'_') ||
+                (db->read_only && !jt->temporary && !rec->join_rows[j].second->temporary))
+                return E_FUNCTION_FAILED;
             jtabs[j] = jt;
         }
         for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
@@ -2644,6 +2649,7 @@ UINT view_modify(View *v, int mode, Record *rec)
             db->set_storage(name, b);
             return ERROR_SUCCESS;
         }
+        if (db->read_only && mode != 7 && !t->temporary) return E_FUNCTION_FAILED;
         if (mode == 4 && (db->virtual_table(t->name) || !own_row())) return E_FUNCTION_FAILED;   /* REPLACE: a fetched record (Win11 26100) */
         auto r = try_shared<Row>();
         if (!r) return 14 /* ERROR_OUTOFMEMORY */;
@@ -2684,6 +2690,7 @@ UINT view_modify(View *v, int mode, Record *rec)
     case 2: {   /* UPDATE: a fetched record, keys unchanged */
         /* a virtual table is a throwaway build: own_row() would pass or fail by heap address reuse */
         if (db->virtual_table(t->name) || !own_row()) return E_FUNCTION_FAILED;
+        if (db->read_only && !t->temporary && !rec->row->temporary) return E_FUNCTION_FAILED;
         Row probe = *rec->row;
         if (to_row(probe)) return E_FUNCTION_FAILED;
         if (keys_of(probe).size() && t->find(keys_of(probe)).get() != rec->row) return E_FUNCTION_FAILED;
@@ -2694,6 +2701,7 @@ UINT view_modify(View *v, int mode, Record *rec)
     }
     case 6: {   /* DELETE */
         if (streams || storages) {   /* rebuilt on each lookup: the record's Name field says which one goes */
+            if (db->read_only) return E_FUNCTION_FAILED;
             for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
                 if (q.sel[i].literal || q.sel[i].ci != 0) continue;
                 ustr name = rec->f[i + 1].str();
@@ -2713,6 +2721,7 @@ UINT view_modify(View *v, int mode, Record *rec)
             r = t->find(keys_of(probe));
         }
         if (!r) return E_FUNCTION_FAILED;
+        if (db->read_only && !t->temporary && !r->temporary) return E_FUNCTION_FAILED;
         t->remove_row(r);
         db->dirty = true;
         return ERROR_SUCCESS;

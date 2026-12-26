@@ -43,7 +43,8 @@ static inline RECT clip_rect_relative(tt_window *cw, const RECT &cr)
     return { sat_sub(cr.left, ox), sat_sub(cr.top, oy), sat_sub(cr.right, ox), sat_sub(cr.bottom, oy) };
 }
 bool tt_user32::lock_from_warp;   /* pointer lock started by SetCursorPos while hidden (cleared on ClipCursor(NULL), cursor shown, or focus loss) */
-static bool cursor_hidden(void) { return show_cursor_count < 0 || current_cursor == NULL || cursor_blank; }
+extern uint32_t tt_user32_system_cursor_hidden;
+static bool cursor_hidden(void) { return show_cursor_count < 0 || __atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE) != 0 || current_cursor == NULL || cursor_blank; }
 static __attribute__((noinline, cold)) void log_pointer_mode(const char *what, bool prev_lock, bool lock, bool confine, bool hidden, bool clip, bool pinned, bool warp, bool dinput, HWND act)
 {
     static unsigned n;
@@ -1700,13 +1701,14 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
             show_cursor_count = total;
         }
     }
+    bool sys_hidden = __atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE) != 0;
     if (tt_xembed_pointer_inside())   /* the pointer is over our child in another process's window: that process shows it */
-        tt_xembed_cursor((show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
+        tt_xembed_cursor((show_cursor_count < 0 || sys_hidden || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
     /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor;
      * custom handles also check their generation so DestroyCursor slot reuse is never skipped */
     HCURSOR &applied = cursor_applied;
     bool &applied_visible = cursor_applied_visible;
-    bool visible = !(show_cursor_count < 0 || !c);
+    bool visible = !(show_cursor_count < 0 || sys_hidden || !c);
     bool is_custom = visible && (uintptr_t)c >= 0x10000 &&
                      (!reapply || tt_cursoricon_gen(c) == __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED));
     uint64_t epoch = is_custom ? tt_cursoricon_epoch() : 0;
@@ -1814,7 +1816,7 @@ static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci)
     if (!ci || !tt_probe_read_range(ci, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (ci->cbSize != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_probe_write_range(ci, sizeof *ci, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos_get(); return TRUE;
+    ci->flags = (show_cursor_count >= 0 && !__atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE)) ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos_get(); return TRUE;
 }
 /* bitmaps from RT_BITMAP resources or .bmp files are DDBs (CreateDIBitmap) or DIB sections
  * (CreateDIBSection when LR_CREATEDIBSECTION is set) */

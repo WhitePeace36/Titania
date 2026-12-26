@@ -19,6 +19,8 @@
 
 extern uint64_t tt_cursoricon_gen(HCURSOR c); /* src/cursoricon.cpp */
 
+uint32_t tt_user32_system_cursor_hidden = 0;
+
 namespace {
 
 /* ---- Win32 / NTSTATUS constants ---- */
@@ -302,7 +304,6 @@ tt_object *g_mit_cursor_obj = nullptr;
 uint32_t g_rim_test_mode = 0;
 uint32_t g_dmanip_initialized = 0;
 uint32_t g_dmanip_registered = 0;
-uint32_t g_system_cursor_hidden = 0;
 uint32_t g_next_inj_pid_seq = 1;
 
 /* ---- Helpers ---- */
@@ -2490,12 +2491,9 @@ static WINAPI BOOL tt_ShellHandwritingHandleDelegatedInput(HWND hwnd, const void
 static WINAPI BOOL tt_ShowSystemCursor(BOOL bShow)
 {
     uint32_t want_hidden = bShow ? 0u : 1u;
-    uint32_t prev_hidden = __atomic_exchange_n(&g_system_cursor_hidden, want_hidden, __ATOMIC_ACQ_REL);
-    if (prev_hidden != want_hidden) {
-        /* Apply only our own +/-1 delta so application ShowCursor() refcounts are preserved. */
-        tt_user32::show_cursor_count += want_hidden ? -1 : 1;
+    uint32_t prev_hidden = __atomic_exchange_n(&tt_user32_system_cursor_hidden, want_hidden, __ATOMIC_ACQ_REL);
+    if (prev_hidden != want_hidden)
         tt_set_cursor_internal(tt_user32::current_cursor, true);
-    }
     return TRUE;
 }
 

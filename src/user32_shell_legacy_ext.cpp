@@ -1705,10 +1705,19 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesW(LPCWSTR lpszDeviceName, DWORD iMod
     static void *slot = nullptr;
     auto pEds = u32_fn<eds_t>(&slot, "user32", "EnumDisplaySettingsExW");
     if (!pEds) return FALSE;
-    DEVMODEW_U32_ dm{};
-    BOOL ok = pEds(lpszDeviceName ? (LPCWSTR)dev_copy.c_str() : nullptr, iModeNum, &dm, 0u);
+    struct DevModeScratchW { DEVMODEW_U32_ dm; WCHAR dev[257]; };
+    tt::GuestScratch<DevModeScratchW> sc;
+    if (!sc) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (lpszDeviceName) {
+        if (!dev_copy.empty()) memcpy(sc->dev, dev_copy.data(), dev_copy.size() * sizeof(WCHAR));
+        sc->dev[dev_copy.size()] = 0;
+    }
+    BOOL ok = pEds(lpszDeviceName ? sc->dev : nullptr, iModeNum, &sc->dm, 0u);
     if (!ok) return FALSE;
-    memcpy(lpDevMode, &dm, disp_sz);
+    memcpy(lpDevMode, &sc->dm, disp_sz);
     return TRUE;
 }
 
@@ -1736,10 +1745,19 @@ static WINAPI BOOL tt_EnumDisplayDeviceModesA(LPCSTR lpszDeviceName, DWORD iMode
     static void *slot = nullptr;
     auto pEds = u32_fn<eds_t>(&slot, "user32", "EnumDisplaySettingsExA");
     if (!pEds) return FALSE;
-    DEVMODEA_U32_ dm{};
-    BOOL ok = pEds(lpszDeviceName ? dev_copy.c_str() : nullptr, iModeNum, &dm, 0u);
+    struct DevModeScratchA { DEVMODEA_U32_ dm; char dev[257]; };
+    tt::GuestScratch<DevModeScratchA> sc;
+    if (!sc) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    if (lpszDeviceName) {
+        if (!dev_copy.empty()) memcpy(sc->dev, dev_copy.data(), dev_copy.size());
+        sc->dev[dev_copy.size()] = 0;
+    }
+    BOOL ok = pEds(lpszDeviceName ? sc->dev : nullptr, iModeNum, &sc->dm, 0u);
     if (!ok) return FALSE;
-    memcpy(lpDevMode, &dm, disp_sz);
+    memcpy(lpDevMode, &sc->dm, disp_sz);
     return TRUE;
 }
 

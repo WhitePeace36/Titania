@@ -4,6 +4,7 @@
  */
 #include "msi.h"
 #include "util/guest_copy.h"
+#include "util/try_shared.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -768,7 +769,8 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         }
         if (updates && !db->read_only) s->db = db;   /* (else it does not hold the file: win26100 sweep175 q1440.left.*.summary_*) */
         s->of_package = db->pkg_props_cb != nullptr;
-        s->si = updates ? make_tracked_suminfo(*db->suminfo) : db->suminfo;
+        s->si = updates ? make_tracked_suminfo(*db->suminfo)
+                        : tt::try_make_shared<SummaryInfo>(*db->suminfo);
         if (!s->si) return 14 /* ERROR_OUTOFMEMORY */;
     } else {
         if (path.empty()) return 1619 /* ERROR_INSTALL_PACKAGE_OPEN_FAILED */;
@@ -920,9 +922,11 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
     if (!si) return ERROR_INVALID_HANDLE;
     Database *db = si->db.get();
     if (!db) return E_FUNCTION_FAILED;   /* opened to read, or the database is */
+    std::shared_ptr<SummaryInfo> snap = tt::try_make_shared<SummaryInfo>(*si->si);
+    if (!snap) return 14 /* ERROR_OUTOFMEMORY */;
     tt::ScopedLock l(db->lock);
-    *db->suminfo = *si->si;
-    db->suminfo_unreadable = si->si->props.empty();
+    db->suminfo = std::move(snap);
+    db->suminfo_unreadable = db->suminfo->props.empty();
     db->dirty = true;
     if (!si->path.empty()) {
         /* preserve all existing CFB streams, substorages, and root CLSID (e.g. .mst transforms) */

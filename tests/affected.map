@@ -14853,3 +14853,14 @@ src/seh.cpp                          ^test_t3_core_1440\b
 src/seh32.cpp                        ^test_t3_core_1440\b
 src/debugapi.cpp                     ^test_t3_core_1440\b
 tests/test_t3_core_1440.c            ^test_t3_core_1440\b
+src/msi_api.cpp                      ^test_h15i_u32_1440\b
+src/msi_product.cpp                  ^test_h15i_u32_1440\b
+src/msi_db.cpp                       ^test_h15i_u32_1440\b
+src/user32_shell_legacy_ext.cpp      ^test_h15i_u32_1440\b
+src/user32_ui_ext.cpp                ^test_h15i_u32_1440\b
+src/user32_misc.cpp                  ^test_h15i_u32_1440\b
+src/user32_pointer.cpp               ^test_h15i_u32_1440\b
+src/user32_ext.cpp                   ^test_h15i_u32_1440\b
+src/user32_rim_inject_ext.cpp        ^test_h15i_u32_1440\b
+src/user32_input.cpp                 ^test_h15i_u32_1440\b
+tests/test_h15i_u32_1440.c           ^test_h15i_u32_1440\b

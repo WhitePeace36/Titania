@@ -1096,33 +1096,29 @@ void unregister_product(Package *p)
     /* only the product's own cached package (review 122 F2: a shared one from before unique names is another's) */
     if (!local.empty() && package_of_product(local, pc, squash_guid(p->prop(u"PackageCode")), false) && !rb_file(local))
         unlink(unix_path(local).c_str());   /* (DeleteFile fails: this run has it open) */
-    /* remove published Icon cache directory for this ProductCode */
+    /* remove published icon / cached transform directories rollback-safely for this ProductCode */
     {
         auto add_bs = [](ustr s) { if (!s.empty() && s.back() != u'\\' && s.back() != u'/') s += u'\\'; return s; };
+        auto remove_cache_dir = [](const ustr &dir) {
+            if (dir.empty()) return;
+            std::string ud = unix_path(dir);
+            if (ud.empty()) return;
+            if (DIR *dh = opendir(ud.c_str())) {
+                while (struct dirent *de = readdir(dh)) {
+                    if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
+                    if (!rb_file(dir + u"\\" + u16(de->d_name)) && !rb_refused())
+                        unlink((ud + "/" + de->d_name).c_str());
+                }
+                closedir(dh);
+            }
+            if (!rmdir(ud.c_str())) rb_dir_removed(dir);
+        };
         ustr root_dir = m ? p->prop(u"WindowsFolder") : p->prop(u"AppDataFolder");
         if (m && root_dir.empty()) root_dir = u"C:\\windows\\";
         ustr base = root_dir.empty() ? ustr() : (add_bs(root_dir) + (m ? u"Installer\\" : u"Microsoft\\Installer\\") + pc);
-        std::string ub = base.empty() ? std::string() : unix_path(base);
-        if (!ub.empty()) {
-            if (DIR *dh = opendir(ub.c_str())) {
-                while (struct dirent *de = readdir(dh)) {
-                    if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
-                    std::string cf = ub + "/" + de->d_name;
-                    unlink(cf.c_str());
-                }
-                closedir(dh);
-                rmdir(ub.c_str());
-            }
-        }
-    }
-    std::string icons = unix_path(u"C:\\windows\\Installer\\" + pc);
-    if (!icons.empty()) {
-        if (DIR *d = opendir(icons.c_str())) {
-            while (struct dirent *e = readdir(d))
-                if (e->d_name[0] != '.' && !rb_file(u"C:\\windows\\Installer\\" + pc + u"\\" + u16(e->d_name))) unlink((icons + "/" + e->d_name).c_str());
-            closedir(d);
-        }
-        if (!rmdir(icons.c_str())) rb_dir_removed(u"C:\\windows\\Installer\\" + pc);
+        ustr win_inst = u"C:\\windows\\Installer\\" + pc;
+        remove_cache_dir(base);
+        if (!ieq(base, win_inst)) remove_cache_dir(win_inst);
     }
     p->log("UnregisterProduct: %s removed", u8(pc).c_str());
 }
@@ -3149,6 +3145,7 @@ static WINAPI UINT tt_MsiSourceListEnumMediaDisksW(const WCHAR *code, const WCHA
     ustr cw, sw;
     if (!probe_wstr(code, cw)) { tl_sl_enum_disk_next = 0; return ERROR_INVALID_PARAMETER; }
     if (sid && !probe_wstr(sid, sw)) { tl_sl_enum_disk_next = 0; return ERROR_INVALID_PARAMETER; }
+    if (vol && !vol_len) { tl_sl_enum_disk_next = 0; return ERROR_INVALID_PARAMETER; }
     if (prompt && !prompt_len) { tl_sl_enum_disk_next = 0; return ERROR_INVALID_PARAMETER; }
     if (pdisk_id && !tt_mem_writable(pdisk_id, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if (vol_len && !tt_mem_writable(vol_len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
@@ -3176,6 +3173,7 @@ static WINAPI UINT tt_MsiSourceListEnumMediaDisksA(const char *code, const char 
     std::string ca, sa;
     if (!probe_astr(code, ca)) { tl_sl_enum_disk_next = 0; return ERROR_INVALID_PARAMETER; }
     if (sid && !probe_astr(sid, sa)) { tl_sl_enum_disk_next = 0; return ERROR_INVALID_PARAMETER; }
+    if (vol && !vol_len) { tl_sl_enum_disk_next = 0; return ERROR_INVALID_PARAMETER; }
     if (prompt && !prompt_len) { tl_sl_enum_disk_next = 0; return ERROR_INVALID_PARAMETER; }
     if (pdisk_id && !tt_mem_writable(pdisk_id, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if (vol_len && !tt_mem_writable(vol_len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;

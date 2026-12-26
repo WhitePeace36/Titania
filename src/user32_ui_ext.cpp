@@ -8,7 +8,9 @@
  * and undocumented shell/desktop/hook/compat helpers.
  */
 #include "user32_internal.h"
+#include "util/guest_probe.h"
 #include "util/win_id.h"
+#include <limits.h>
 #include "proclist.h"
 #include <list>
 #include <map>
@@ -681,33 +683,57 @@ BOOL dlg_dir_select_impl(HWND hDlg, std::u16string &out, int idCtl, bool combo)
 static WINAPI int tt_DlgDirListW(HWND hDlg, LPWSTR lpPathSpec, int nIDListBox, int nIDStaticPath, UINT uFileType)
 {
     if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    std::u16string sp = lpPathSpec ? std::u16string((const char16_t *)lpPathSpec) : u"";
+    std::u16string sp;
+    if (lpPathSpec && !tt_read_guest_wstr(lpPathSpec, sp)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    size_t orig_len = sp.size();
     int r = dlg_dir_list_impl(hDlg, sp, nIDListBox, nIDStaticPath, uFileType, false);
-    if (r && lpPathSpec) copy_wstr_trunc(lpPathSpec, (int)sp.size() + 1, sp);
+    if (r && lpPathSpec) {
+        int cap = (int)(std::min(orig_len, (size_t)INT_MAX - 1) + 1);
+        copy_wstr_trunc(lpPathSpec, cap, sp);
+    }
     return r;
 }
 static WINAPI int tt_DlgDirListA(HWND hDlg, LPSTR lpPathSpec, int nIDListBox, int nIDStaticPath, UINT uFileType)
 {
     if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    std::u16string sp = lpPathSpec ? acp_to_u16(lpPathSpec) : u"";
+    std::string raw;
+    if (lpPathSpec && !tt_read_guest_astr(lpPathSpec, raw)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    size_t orig_len = raw.size();
+    std::u16string sp = raw.empty() ? u"" : acp_to_u16(raw.c_str());
     int r = dlg_dir_list_impl(hDlg, sp, nIDListBox, nIDStaticPath, uFileType, false);
-    if (r && lpPathSpec) { std::string a = u16_to_acp(sp); copy_astr_trunc(lpPathSpec, (int)a.size() + 1, a); }
+    if (r && lpPathSpec) {
+        std::string a = u16_to_acp(sp);
+        int cap = (int)(std::min(orig_len, (size_t)INT_MAX - 1) + 1);
+        copy_astr_trunc(lpPathSpec, cap, a);
+    }
     return r;
 }
 static WINAPI int tt_DlgDirListComboBoxW(HWND hDlg, LPWSTR lpPathSpec, int nIDComboBox, int nIDStaticPath, UINT uFileType)
 {
     if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    std::u16string sp = lpPathSpec ? std::u16string((const char16_t *)lpPathSpec) : u"";
+    std::u16string sp;
+    if (lpPathSpec && !tt_read_guest_wstr(lpPathSpec, sp)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    size_t orig_len = sp.size();
     int r = dlg_dir_list_impl(hDlg, sp, nIDComboBox, nIDStaticPath, uFileType, true);
-    if (r && lpPathSpec) copy_wstr_trunc(lpPathSpec, (int)sp.size() + 1, sp);
+    if (r && lpPathSpec) {
+        int cap = (int)(std::min(orig_len, (size_t)INT_MAX - 1) + 1);
+        copy_wstr_trunc(lpPathSpec, cap, sp);
+    }
     return r;
 }
 static WINAPI int tt_DlgDirListComboBoxA(HWND hDlg, LPSTR lpPathSpec, int nIDComboBox, int nIDStaticPath, UINT uFileType)
 {
     if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    std::u16string sp = lpPathSpec ? acp_to_u16(lpPathSpec) : u"";
+    std::string raw;
+    if (lpPathSpec && !tt_read_guest_astr(lpPathSpec, raw)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    size_t orig_len = raw.size();
+    std::u16string sp = raw.empty() ? u"" : acp_to_u16(raw.c_str());
     int r = dlg_dir_list_impl(hDlg, sp, nIDComboBox, nIDStaticPath, uFileType, true);
-    if (r && lpPathSpec) { std::string a = u16_to_acp(sp); copy_astr_trunc(lpPathSpec, (int)a.size() + 1, a); }
+    if (r && lpPathSpec) {
+        std::string a = u16_to_acp(sp);
+        int cap = (int)(std::min(orig_len, (size_t)INT_MAX - 1) + 1);
+        copy_astr_trunc(lpPathSpec, cap, a);
+    }
     return r;
 }
 static WINAPI BOOL tt_DlgDirSelectExW(HWND hDlg, LPWSTR lpString, int chCount, int idListBox)

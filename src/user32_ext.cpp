@@ -206,7 +206,7 @@ static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
     }
     return (int)e.size();
 }
-static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
+static int translate_accel(HWND h, HANDLE ha, MSG *m, bool ansi)
 {
     if (!m || !h) return 0;
     MSG mv = {};
@@ -216,6 +216,15 @@ static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
     bool chr = msg == WM_CHAR_ || msg == WM_SYSCHAR_;
     if (!key && !chr) return 0;
     WORD wp = (WORD)mv.wParam;
+    if (chr && ansi && wp >= 0x80u) {
+        char mb[2];
+        int mlen = 1;
+        if (wp > 0xFFu) { mb[0] = (char)(wp >> 8); mb[1] = (char)(wp & 0xFFu); mlen = 2; }
+        else { mb[0] = (char)(BYTE)wp; }
+        WCHAR wc[2] = {};
+        if (tt_acp_to_utf16(mb, mlen, wc, 2) == 1) wp = (WORD)wc[0];
+        else if (wp > 0xFFu) return 0;
+    }
     typedef SHORT (WINAPI *gks_t)(int);
     static gks_t gks = u32<gks_t>("GetKeyState");
     BYTE mods = (BYTE)(((gks(0x10) & 0x8000) ? 0x04 : 0) | ((gks(0x11) & 0x8000) ? 0x08 : 0) | ((gks(0x12) & 0x8000) ? 0x10 : 0));   /* FSHIFT FCONTROL FALT */
@@ -237,6 +246,8 @@ static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
     else sm(h, WM_COMMAND_, (WPARAM)((DWORD)cmd | (1u << 16)), 0);
     return 1;
 }
+static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m) { return translate_accel(h, ha, m, false); }
+static WINAPI int tt_TranslateAcceleratorA(HWND h, HANDLE ha, MSG *m) { return translate_accel(h, ha, m, true); }
 
 /* ------------------------------------------------------------------ smaller pieces */
 
@@ -987,7 +998,7 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(LockWindowUpdate), TT_X(DisableProcessWindowsGhosting),
     TT_X(LoadStringW), TT_X(LoadStringA),
     TT_X(LoadAcceleratorsW), TT_X(LoadAcceleratorsA), TT_X(CreateAcceleratorTableW), TT_X(DestroyAcceleratorTable), TT_X(CopyAcceleratorTableW),
-    TT_X(TranslateAcceleratorW), { "TranslateAccelerator", (void *)tt_TranslateAcceleratorW }, { "TranslateAcceleratorA", (void *)tt_TranslateAcceleratorW },
+    TT_X(TranslateAcceleratorW), { "TranslateAccelerator", (void *)tt_TranslateAcceleratorA }, TT_X(TranslateAcceleratorA),
     TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes), TT_X(SetLayeredWindowAttributes), TT_X(SetWindowRgn),
     TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect),
     TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),

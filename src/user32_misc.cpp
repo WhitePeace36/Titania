@@ -832,6 +832,7 @@ static WINAPI BOOL tt_CloseDesktop(HANDLE h)
     return TRUE;
 }
 typedef BOOL (WINAPI *name_enum_w)(WCHAR *, LPARAM);
+static void undo_free_buf(void *p) { free(p); }
 static BOOL enum_user_objects(bool desktop, int winsta_obj, name_enum_w cb, LPARAM lp)
 {
     ensure_user_objects_init();
@@ -843,7 +844,15 @@ static BOOL enum_user_objects(bool desktop, int winsta_obj, name_enum_w cb, LPAR
         if (!desktop && o.refs == 0 && !o.builtin) continue;
         if (desktop && winsta_obj >= 0 && o.winsta_id != winsta_obj) continue;
         if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        WCHAR *w = tt_u2w(o.name, -1); ret = cb(w, lp); free(w);
+        if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        WCHAR *w = tt_u2w(o.name, -1);
+        if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        {
+            tt::UnwindUndo undo(w, undo_free_buf, true);
+            tt::AppCall app;
+            ret = cb(w, lp);
+        }
+        free(w);
         if (!ret) return FALSE;
     }
     return ret;
@@ -874,11 +883,16 @@ static BOOL enum_user_objects_a(bool desktop, int winsta_obj, name_enum_a cb, LP
         if (!desktop && o.refs == 0 && !o.builtin) continue;
         if (desktop && winsta_obj >= 0 && o.winsta_id != winsta_obj) continue;
         if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         WCHAR *w = tt_u2w(o.name, -1);
         char *a = w ? tt_w2acp(w, -1) : NULL;
         free(w);
         if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        ret = cb(a, lp);
+        {
+            tt::UnwindUndo undo(a, undo_free_buf, true);
+            tt::AppCall app;
+            ret = cb(a, lp);
+        }
         free(a);
         if (!ret) return FALSE;
     }
@@ -926,7 +940,12 @@ static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, 
     case 1: { DWORD f[3] = { (DWORD)h_inherit, FALSE, copy.desktop ? 0u : (copy.interactive ? 1u /* WSF_VISIBLE */ : 0u) }; memcpy(tmp, f, 12); n = 12; break; }
     case 2: case 3: {
         const char *s = index == 2 ? copy.name : copy.desktop ? "Desktop" : "WindowStation";
-        WCHAR *w = tt_u2w(s, -1); n = (DWORD)(tt_wcslen(w) + 1) * 2; memcpy(tmp, w, n < sizeof tmp ? n : sizeof tmp); free(w);
+        WCHAR *w = tt_u2w(s, -1);
+        if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        n = (DWORD)(tt_wcslen(w) + 1) * 2;
+        if (n > sizeof tmp) n = sizeof tmp;
+        memcpy(tmp, w, n);
+        free(w);
         break;
     }
     case 4: {   /* the logon SID of the session */
@@ -952,7 +971,9 @@ static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, 
     if (index != 2 && index != 3) return tt_GetUserObjectInformationW(h, index, buf, len, needed);
     WCHAR w[128]; DWORD wn = 0;
     if (!tt_GetUserObjectInformationW(h, index, w, sizeof w, &wn)) return FALSE;
-    char *a = tt_w2acp(w, -1); DWORD n = (DWORD)strlen(a) + 1;
+    char *a = tt_w2acp(w, -1);
+    if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    DWORD n = (DWORD)strlen(a) + 1;
     if (needed && !tt_mem_writable(needed, sizeof *needed)) { free(a); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     BOOL ok = buf && len >= n;
     if (needed) *needed = ok ? n : wn;   /* too small a buffer: Windows answers the Unicode size */
@@ -3469,36 +3490,49 @@ static WINAPI BOOL tt_EvaluateProximityToRect(const RECT *controlBoundingBox,
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (controlBoundingBox->left > controlBoundingBox->right || controlBoundingBox->top > controlBoundingBox->bottom) {
+    RECT box = {};
+    TOUCH_HIT_TESTING_INPUT_ inp = {};
+    if (!tt_peek_copy(&box, controlBoundingBox, sizeof box) ||
+        !tt_peek_copy(&inp, pHitTestingInput, sizeof inp) ||
+        !tt_mem_writable(pProximityEvaluation, sizeof *pProximityEvaluation)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (box.left > box.right || box.top > box.bottom) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    POINT pt = pHitTestingInput->point;
-    if (controlBoundingBox->left == controlBoundingBox->right || controlBoundingBox->top == controlBoundingBox->bottom) {
-        pProximityEvaluation->score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
-        pProximityEvaluation->adjustedPoint = pt;
+    POINT pt = inp.point;
+    TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ eval = {};
+    if (box.left == box.right || box.top == box.bottom) {
+        eval.score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
+        eval.adjustedPoint = pt;
+        memcpy(pProximityEvaluation, &eval, sizeof eval);
         return TRUE;
     }
-    if (pt.x >= controlBoundingBox->left && pt.x < controlBoundingBox->right &&
-        pt.y >= controlBoundingBox->top && pt.y < controlBoundingBox->bottom) {
-        pProximityEvaluation->score = TOUCH_HIT_TESTING_PROXIMITY_CLOSEST_;
-        pProximityEvaluation->adjustedPoint = pt;
+    if (pt.x >= box.left && pt.x < box.right &&
+        pt.y >= box.top && pt.y < box.bottom) {
+        eval.score = TOUCH_HIT_TESTING_PROXIMITY_CLOSEST_;
+        eval.adjustedPoint = pt;
+        memcpy(pProximityEvaluation, &eval, sizeof eval);
         return TRUE;
     }
-    RECT tb = pHitTestingInput->nonOccludedBoundingBox;
-    if (tb.left >= tb.right || tb.top >= tb.bottom) tb = pHitTestingInput->boundingBox;
+    RECT tb = inp.nonOccludedBoundingBox;
+    if (tb.left >= tb.right || tb.top >= tb.bottom) tb = inp.boundingBox;
     if (tb.left >= tb.right || tb.top >= tb.bottom) {
-        pProximityEvaluation->score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
-        pProximityEvaluation->adjustedPoint = pt;
+        eval.score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
+        eval.adjustedPoint = pt;
+        memcpy(pProximityEvaluation, &eval, sizeof eval);
         return TRUE;
     }
-    LONG ix0 = tb.left > controlBoundingBox->left ? tb.left : controlBoundingBox->left;
-    LONG iy0 = tb.top > controlBoundingBox->top ? tb.top : controlBoundingBox->top;
-    LONG ix1 = tb.right < controlBoundingBox->right ? tb.right : controlBoundingBox->right;
-    LONG iy1 = tb.bottom < controlBoundingBox->bottom ? tb.bottom : controlBoundingBox->bottom;
+    LONG ix0 = tb.left > box.left ? tb.left : box.left;
+    LONG iy0 = tb.top > box.top ? tb.top : box.top;
+    LONG ix1 = tb.right < box.right ? tb.right : box.right;
+    LONG iy1 = tb.bottom < box.bottom ? tb.bottom : box.bottom;
     if (ix0 >= ix1 || iy0 >= iy1) {
-        pProximityEvaluation->score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
-        pProximityEvaluation->adjustedPoint = pt;
+        eval.score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
+        eval.adjustedPoint = pt;
+        memcpy(pProximityEvaluation, &eval, sizeof eval);
         return TRUE;
     }
     POINT adj = {
@@ -3507,8 +3541,9 @@ static WINAPI BOOL tt_EvaluateProximityToRect(const RECT *controlBoundingBox,
     };
     double dx = (double)((int64_t)adj.x - (int64_t)pt.x);
     double dy = (double)((int64_t)adj.y - (int64_t)pt.y);
-    pProximityEvaluation->score = proximity_score(sqrt(dx * dx + dy * dy), tb);
-    pProximityEvaluation->adjustedPoint = adj;
+    eval.score = proximity_score(sqrt(dx * dx + dy * dy), tb);
+    eval.adjustedPoint = adj;
+    memcpy(pProximityEvaluation, &eval, sizeof eval);
     return TRUE;
 }
 
@@ -3536,30 +3571,52 @@ static bool clip_axis(double a, double d, double lo, double hi, double *t0, doub
 static WINAPI BOOL tt_EvaluateProximityToPolygon(UINT32 n, const POINT *poly, const TOUCH_HIT_TESTING_INPUT_ *in,
                                                  TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *out)
 {
-    if (n < 3 || !poly || !in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    const POINT pt = in->point;
-    RECT tb = in->nonOccludedBoundingBox;
-    if (tb.left >= tb.right || tb.top >= tb.bottom) tb = in->boundingBox;
-    out->adjustedPoint = pt;
-    if (point_in_polygon(pt.x, pt.y, poly, n)) { out->score = TOUCH_HIT_TESTING_PROXIMITY_CLOSEST_; return TRUE; }
-    out->score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
-    if (tb.left >= tb.right || tb.top >= tb.bottom) return TRUE;
+    if (n < 3 || n > 4096u || !poly || !in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    TOUCH_HIT_TESTING_INPUT_ inp = {};
+    if (!tt_peek_copy(&inp, in, sizeof inp) ||
+        !tt_probe_read_array(poly, n, sizeof(POINT)) ||
+        !tt_mem_writable(out, sizeof *out)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    std::vector<POINT> pts(n);
+    memcpy(pts.data(), poly, (size_t)n * sizeof(POINT));
+    const POINT *pv = pts.data();
+    const POINT pt = inp.point;
+    RECT tb = inp.nonOccludedBoundingBox;
+    if (tb.left >= tb.right || tb.top >= tb.bottom) tb = inp.boundingBox;
+    TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ eval = {};
+    eval.adjustedPoint = pt;
+    if (point_in_polygon(pt.x, pt.y, pv, n)) {
+        eval.score = TOUCH_HIT_TESTING_PROXIMITY_CLOSEST_;
+        memcpy(out, &eval, sizeof eval);
+        return TRUE;
+    }
+    eval.score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
+    if (tb.left >= tb.right || tb.top >= tb.bottom) {
+        memcpy(out, &eval, sizeof eval);
+        return TRUE;
+    }
     const double l = tb.left, t = tb.top, r = (double)tb.right - 1, b = (double)tb.bottom - 1;
     /* start from the contact box's point next to the touch point: the box may lie wholly inside the polygon */
     const double qx = pt.x < l ? l : pt.x > r ? r : pt.x, qy = pt.y < t ? t : pt.y > b ? b : pt.y;
-    double bx = qx, by = qy, best = point_in_polygon(qx, qy, poly, n) ? 0.0 : -1.0;
+    double bx = qx, by = qy, best = point_in_polygon(qx, qy, pv, n) ? 0.0 : -1.0;
     for (UINT32 i = 0, j = n - 1; best != 0.0 && i < n; j = i++) {
-        double ax = poly[j].x, ay = poly[j].y, dx = poly[i].x - ax, dy = poly[i].y - ay, t0 = 0.0, t1 = 1.0;
+        double ax = pv[j].x, ay = pv[j].y, dx = pv[i].x - ax, dy = pv[i].y - ay, t0 = 0.0, t1 = 1.0;
         if (!clip_axis(ax, dx, l, r, &t0, &t1) || !clip_axis(ay, dy, t, b, &t0, &t1)) continue;
         double len2 = dx * dx + dy * dy, u = len2 > 0.0 ? ((qx - ax) * dx + (qy - ay) * dy) / len2 : 0.0;
         u = u < t0 ? t0 : u > t1 ? t1 : u;
         double px = ax + u * dx, py = ay + u * dy, d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy);
         if (best < 0.0 || d2 < best) { best = d2; bx = px; by = py; }
     }
-    if (best < 0.0) return TRUE;   /* the contact does not touch the polygon */
-    out->adjustedPoint.x = (LONG)floor(bx + 0.5);
-    out->adjustedPoint.y = (LONG)floor(by + 0.5);
-    out->score = proximity_score(sqrt((bx - pt.x) * (bx - pt.x) + (by - pt.y) * (by - pt.y)), tb);
+    if (best < 0.0) {
+        memcpy(out, &eval, sizeof eval);
+        return TRUE;   /* the contact does not touch the polygon */
+    }
+    eval.adjustedPoint.x = (LONG)floor(bx + 0.5);
+    eval.adjustedPoint.y = (LONG)floor(by + 0.5);
+    eval.score = proximity_score(sqrt((bx - pt.x) * (bx - pt.x) + (by - pt.y) * (by - pt.y)), tb);
+    memcpy(out, &eval, sizeof eval);
     return TRUE;
 }
 
@@ -3586,22 +3643,34 @@ static bool popup_beside(int64_t *p, int64_t size, bool before_first, int64_t ex
 }
 static WINAPI BOOL tt_CalculatePopupWindowPosition(const POINT *anchor, const SIZE *size, UINT flags, const RECT *exclude, RECT *out)
 {
-    if (!anchor || !size || !out || size->cx < 0 || size->cy < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!anchor || !size || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    POINT anc = {};
+    SIZE sz = {};
+    RECT exc = {};
+    if (!tt_peek_copy(&anc, anchor, sizeof anc) ||
+        !tt_peek_copy(&sz, size, sizeof sz) ||
+        (exclude && !tt_peek_copy(&exc, exclude, sizeof exc)) ||
+        !tt_mem_writable(out, sizeof *out)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (sz.cx < 0 || sz.cy < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const bool right = flags & 0x8 /* TPM_RIGHTALIGN */, bottom = flags & 0x20 /* TPM_BOTTOMALIGN */;
-    const int64_t w = size->cx, h = size->cy;
-    const RECT at = { anchor->x, anchor->y, anchor->x, anchor->y };
+    const int64_t w = sz.cx, h = sz.cy;
+    const RECT at = { anc.x, anc.y, anc.x, anc.y };
     const RECT m = monitor_rect(monitor_from_rect(&at));
-    int64_t x = popup_axis(anchor->x, w, right, flags & 0x4 /* TPM_CENTERALIGN */, m.left, m.right);
-    int64_t y = popup_axis(anchor->y, h, bottom, flags & 0x10 /* TPM_VCENTERALIGN */, m.top, m.bottom);
-    if (exclude && exclude->left < exclude->right && exclude->top < exclude->bottom &&
-        x < exclude->right && x + w > exclude->left && y < exclude->bottom && y + h > exclude->top) {
+    int64_t x = popup_axis(anc.x, w, right, flags & 0x4 /* TPM_CENTERALIGN */, m.left, m.right);
+    int64_t y = popup_axis(anc.y, h, bottom, flags & 0x10 /* TPM_VCENTERALIGN */, m.top, m.bottom);
+    if (exclude && exc.left < exc.right && exc.top < exc.bottom &&
+        x < exc.right && x + w > exc.left && y < exc.bottom && y + h > exc.top) {
         const bool vert = flags & 0x40 /* TPM_VERTICAL */;
         for (int k = 0; k < 2; k++) {
-            if (vert == (k == 0) ? popup_beside(&y, h, bottom, exclude->top, exclude->bottom, m.top, m.bottom)
-                                 : popup_beside(&x, w, right, exclude->left, exclude->right, m.left, m.right)) break;
+            if (vert == (k == 0) ? popup_beside(&y, h, bottom, exc.top, exc.bottom, m.top, m.bottom)
+                                 : popup_beside(&x, w, right, exc.left, exc.right, m.left, m.right)) break;
         }
     }
-    *out = { (LONG)x, (LONG)y, (LONG)(x + w < INT_MAX ? x + w : INT_MAX), (LONG)(y + h < INT_MAX ? y + h : INT_MAX) };   /* larger than the desktop */
+    RECT res = { (LONG)x, (LONG)y, (LONG)(x + w < INT_MAX ? x + w : INT_MAX), (LONG)(y + h < INT_MAX ? y + h : INT_MAX) };   /* larger than the desktop */
+    memcpy(out, &res, sizeof res);
     return TRUE;
 }
 /* SoundSentry shows its visual signal only while SPI_GETSOUNDSENTRY says it is on. It is always off here: nothing to show */
@@ -3630,10 +3699,17 @@ static WINAPI LRESULT tt_PackTouchHitTestingProximityEvaluation(const TOUCH_HIT_
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    uint32_t score = pProximityEvaluation->score;
+    TOUCH_HIT_TESTING_INPUT_ inp = {};
+    TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ ev = {};
+    if (!tt_peek_copy(&inp, pHitTestingInput, sizeof inp) ||
+        !tt_peek_copy(&ev, pProximityEvaluation, sizeof ev)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    uint32_t score = ev.score;
     if (score > TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_) score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
-    int64_t dx64 = (int64_t)pProximityEvaluation->adjustedPoint.x - (int64_t)pHitTestingInput->point.x;
-    int64_t dy64 = (int64_t)pProximityEvaluation->adjustedPoint.y - (int64_t)pHitTestingInput->point.y;
+    int64_t dx64 = (int64_t)ev.adjustedPoint.x - (int64_t)inp.point.x;
+    int64_t dy64 = (int64_t)ev.adjustedPoint.y - (int64_t)inp.point.y;
     if (dx64 < -512) dx64 = -512;
     else if (dx64 > 511) dx64 = 511;
     if (dy64 < -512) dy64 = -512;

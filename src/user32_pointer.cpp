@@ -17,6 +17,7 @@
  *  - WindowFromPhysicalPoint
  */
 #include "user32_internal.h"
+#include "util/guest_copy.h"
 #include <algorithm>
 #include <deque>
 #include <map>
@@ -1246,7 +1247,7 @@ void tt_user_on_touch_frame(const tt_wl_touch_contact *contacts, size_t count)
         }
         if (c.orientation) {
             pti.touchMask |= TOUCH_MASK_ORIENTATION_;
-            pti.orientation = (UINT32)(c.orientation % 360);
+            pti.orientation = (UINT32)(((c.orientation % 360) + 360) % 360);
         }
         fc.cursorId = dev.startingCursorId;
         fc.transform = identity_transform();
@@ -1450,6 +1451,7 @@ static WINAPI BOOL tt_GetPointerDevices(UINT32 *deviceCount, void *pointerDevice
 static WINAPI BOOL tt_GetPointerDevice(HANDLE device, void *pointerDevice)
 {
     if (!device || !pointerDevice) return no_pointer();
+    if (!tt_mem_writable(pointerDevice, sizeof(POINTER_DEVICE_INFO_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     pthread_mutex_lock(&pointer_lock);
     PointerDevice *d = find_device_locked(device);
     if (!d) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
@@ -1541,6 +1543,7 @@ static WINAPI BOOL tt_GetPointerDeviceRects(HANDLE device, RECT *pointerDeviceRe
 static WINAPI BOOL tt_GetPointerDeviceCursors(HANDLE device, UINT32 *cursorCount, void *deviceCursors)
 {
     if (!device || !cursorCount) return no_pointer();
+    if (!tt_mem_writable(cursorCount, sizeof *cursorCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 cap = 0;
     memcpy(&cap, cursorCount, sizeof cap);
     pthread_mutex_lock(&pointer_lock);
@@ -1557,6 +1560,12 @@ static WINAPI BOOL tt_GetPointerDeviceCursors(HANDLE device, UINT32 *cursorCount
     if (cap < total) {
         memcpy(cursorCount, &total, sizeof total);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+        return FALSE;
+    }
+    size_t bytes = 0;
+    if (total && (!tt::checked_mul((size_t)total, sizeof(POINTER_DEVICE_CURSOR_INFO_), &bytes) ||
+                  !tt_mem_writable(deviceCursors, bytes))) {
+        tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
     for (UINT32 i = 0; i < total; i++) {
@@ -1780,6 +1789,7 @@ static WINAPI BOOL tt_RIMEnableMonitorMappingForDevice(HANDLE hRim, HANDLE hDevi
 static WINAPI BOOL tt_GetPointerCursorId(UINT32 pointerId, UINT32 *cursorId)
 {
     if (!pointerId || !cursorId) return no_pointer();
+    if (!tt_mem_writable(cursorId, sizeof *cursorId)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     pthread_mutex_lock(&pointer_lock);
     size_t ci = 0;
     int fi = find_latest_frame_locked(pointerId, PT_POINTER_, &ci);
@@ -1793,6 +1803,12 @@ static WINAPI BOOL tt_GetPointerCursorId(UINT32 pointerId, UINT32 *cursorId)
 static WINAPI BOOL tt_GetPointerInputTransform(UINT32 pointerId, UINT32 historyCount, void *inputTransform)
 {
     if (!pointerId || !historyCount || !inputTransform) return no_pointer();
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)historyCount, sizeof(INPUT_TRANSFORM_), &bytes) ||
+        !tt_mem_writable(inputTransform, bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     pthread_mutex_lock(&pointer_lock);
     std::vector<const FrameContact *> hist;
     collect_pointer_history_locked(pointerId, PT_POINTER_, hist);
@@ -1820,8 +1836,17 @@ static WINAPI BOOL tt_GetRawPointerDeviceData(UINT32 pointerId, UINT32 historyCo
     for (UINT32 h = 0; h < historyCount; h++) snap.push_back(*hist[h]);
     pthread_mutex_unlock(&pointer_lock);
 
+    size_t prop_bytes = 0, val_bytes = 0;
+    if (!tt::checked_mul((size_t)propertiesCount, sizeof(POINTER_DEVICE_PROPERTY_), &prop_bytes) ||
+        !tt::checked_mul((size_t)historyCount * propertiesCount, sizeof(LONG), &val_bytes) ||
+        !tt_mem_readable(pProperties, prop_bytes) ||
+        !tt_mem_writable(pValues, val_bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+
     std::vector<POINTER_DEVICE_PROPERTY_> props(propertiesCount);
-    memcpy(props.data(), pProperties, propertiesCount * sizeof(POINTER_DEVICE_PROPERTY_));
+    memcpy(props.data(), pProperties, prop_bytes);
 
     std::vector<LONG> vals((size_t)historyCount * propertiesCount, 0);
     for (UINT32 h = 0; h < historyCount; h++) {
@@ -1920,6 +1945,13 @@ static WINAPI BOOL tt_InjectTouchInput(UINT32 count, const void *contacts)
     PointerDevice snap = touch_inj_dev;
     pthread_mutex_unlock(&pointer_lock);
 
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(POINTER_TOUCH_INFO_), &bytes) ||
+        !tt_mem_readable(contacts, bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+
     std::vector<POINTER_TYPE_INFO_> items(count);
     for (UINT32 i = 0; i < count; i++) {
         memset(&items[i], 0, sizeof items[i]);
@@ -2011,7 +2043,7 @@ static WINAPI HANDLE tt_CreateSyntheticPointerDevice2(const void *pParams)
 {
     if (!pParams) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     SYNTHETIC_DEVICE_CREATION_PARAMS_ p = {};
-    memcpy(&p, pParams, sizeof p);
+    if (!tt_peek_copy(&p, pParams, sizeof p)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     return create_synthetic_device_common(p.pointerType, p.maxCount, p.feedbackMode,
                                           p.hMonitor, p.deviceWidth, p.deviceHeight, p.options, true);
 }
@@ -2024,6 +2056,13 @@ static WINAPI BOOL tt_InjectSyntheticPointerInput(HANDLE device, const void *poi
     if (!d || count > d->maxContacts) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
     PointerDevice snap = *d;
     pthread_mutex_unlock(&pointer_lock);
+
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(POINTER_TYPE_INFO_), &bytes) ||
+        !tt_mem_readable(pointerInfo, bytes)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
 
     std::vector<POINTER_TYPE_INFO_> items(count);
     for (UINT32 i = 0; i < count; i++) {
@@ -2072,6 +2111,7 @@ static WINAPI BOOL tt_UnregisterTouchWindow(HWND h)
 
 static WINAPI BOOL tt_IsTouchWindow(HWND h, ULONG *flags)
 {
+    if (flags && !tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt_window *w = tt_window_get(h);
     if (!w) {
         if (tt_xwin_owner(h, NULL)) {
@@ -2094,7 +2134,13 @@ static WINAPI BOOL tt_GetTouchInputInfo(HANDLE hTouchInput, UINT cInputs, void *
         const auto inputs = e->second;
         pthread_mutex_unlock(&pointer_lock);
         UINT n = cInputs < (UINT)inputs.size() ? cInputs : (UINT)inputs.size();
-        if (n) memcpy(pInputs, inputs.data(), n * sizeof(TOUCHINPUT_));
+        size_t bytes = 0;
+        if (n && (!tt::checked_mul((size_t)n, sizeof(TOUCHINPUT_), &bytes) ||
+                  !tt_mem_writable(pInputs, bytes))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (n) memcpy(pInputs, inputs.data(), bytes);
         return TRUE;
     }
     pthread_mutex_unlock(&pointer_lock);
@@ -2120,7 +2166,7 @@ static WINAPI BOOL tt_SetWindowFeedbackSetting(HWND h, UINT32 type, DWORD flags,
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (type < 1 || type > FEEDBACK_LAST_ || flags || size != (config ? sizeof(BOOL) : 0)) return no_pointer();
     BOOL on = FALSE;
-    if (config) memcpy(&on, config, sizeof on);
+    if (config && !tt_peek_copy(&on, config, sizeof on)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     const uint32_t set = 1u << type, val = set << 16;
     uint32_t old = __atomic_load_n(&w->feedback, __ATOMIC_ACQUIRE), now;
     do now = (old & ~(set | val)) | (config ? set : 0) | (on ? val : 0);
@@ -2132,7 +2178,11 @@ static WINAPI BOOL tt_GetWindowFeedbackSetting(HWND h, UINT32 type, DWORD flags,
 {
     tt_window *w = tt_window_get(h);
     if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (type < 1 || type > FEEDBACK_LAST_ || (flags & ~1u /* GWFS_INCLUDE_ANCESTORS */) || !size || *size != sizeof(BOOL)) return no_pointer();
+    if (type < 1 || type > FEEDBACK_LAST_ || (flags & ~1u /* GWFS_INCLUDE_ANCESTORS */) || !size) return no_pointer();
+    UINT32 sz = 0;
+    if (!tt_peek_copy(&sz, size, sizeof sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (sz != sizeof(BOOL)) return no_pointer();
+    if (config && !tt_mem_writable(config, sizeof(BOOL))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     for (int depth = 0; w && depth < 100; depth++) {   /* bounded: a racing SetParent could show a cycle */
         uint32_t f = __atomic_load_n(&w->feedback, __ATOMIC_ACQUIRE);
         if (f & (1u << type)) {
@@ -2231,6 +2281,7 @@ static WINAPI BOOL tt_SetGestureConfig(HWND h, DWORD reserved, UINT count, const
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (reserved || cb != sizeof(GestureConfig_) || !count || count > 256 || !cfg) return no_pointer();
+    if (!tt_mem_readable(cfg, (size_t)count * sizeof(GestureConfig_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::vector<GestureConfig_> incoming(count);
     bool has_zero = false, has_specific = false;
     for (UINT i = 0; i < count; i++) {
@@ -2266,8 +2317,13 @@ static WINAPI BOOL tt_GetGestureConfig(HWND h, DWORD reserved, DWORD flags, UINT
     if (reserved || (flags & ~1u /* GCF_INCLUDE_ANCESTORS */) || cb != sizeof(GestureConfig_) || !pcount)
         return no_pointer();
     UINT count = 0;
-    memcpy(&count, pcount, sizeof count);
+    if (!tt_peek_copy(&count, pcount, sizeof count)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (count > 256 || (count && !cfg)) return no_pointer();
+    if (count && (!tt_mem_readable(cfg, (size_t)count * sizeof(GestureConfig_)) ||
+                  !tt_mem_writable(cfg, (size_t)count * sizeof(GestureConfig_)))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     std::vector<GestureConfig_> list(count);
     if (count) memcpy(list.data(), cfg, count * sizeof(GestureConfig_));
     pthread_mutex_lock(&gesture_lock);
