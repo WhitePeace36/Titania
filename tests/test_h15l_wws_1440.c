@@ -226,6 +226,7 @@ static HRESULT (WINAPI *pWsOpenChannel)(WS_CHANNEL_ *, const WS_ENDPOINT_ADDRESS
 static HRESULT (WINAPI *pWsAbortChannel)(WS_CHANNEL_ *, WS_ERROR_ *);
 static HRESULT (WINAPI *pWsCloseChannel)(WS_CHANNEL_ *, const void *, WS_ERROR_ *);
 static HRESULT (WINAPI *pWsResetChannel)(WS_CHANNEL_ *, WS_ERROR_ *);
+static HRESULT (WINAPI *pWsReadMessageStart)(WS_CHANNEL_ *, WS_MESSAGE_ *, const void *, WS_ERROR_ *);
 
 static int load_wws(void)
 {
@@ -247,7 +248,7 @@ static int load_wws(void)
     G(WsCreateMessage); G(WsFreeMessage); G(WsInitializeMessage);
     G(WsAddCustomHeader); G(WsGetCustomHeader);
     G(WsCreateChannel); G(WsFreeChannel); G(WsOpenChannel);
-    G(WsAbortChannel); G(WsCloseChannel); G(WsResetChannel);
+    G(WsAbortChannel); G(WsCloseChannel); G(WsResetChannel); G(WsReadMessageStart);
 #undef G
     return 1;
 }
@@ -1065,6 +1066,62 @@ static void test_h15l_29(void)
     }
 }
 
+/* Review R1 regression: WsReadMessageStart when %rsp is within 8 KiB of the stack guard page
+ * must NOT skip Windows stack guard pages via a 64 KiB unprobed stack frame. */
+typedef struct { WS_CHANNEL_ *ch; WS_MESSAGE_ *msg; HRESULT hr; LPVOID main_fib; } R1Arg;
+static __attribute__((noinline)) void r1_descend_and_read(R1Arg *a, uintptr_t base, int depth)
+{
+    volatile char buf[2048];
+    buf[0] = (char)depth;
+    uintptr_t sp = (uintptr_t)&buf[0];
+    if (depth < 128 && sp > base + 6144) {
+        r1_descend_and_read(a, base, depth + 1);
+    } else {
+        a->hr = pWsReadMessageStart(a->ch, a->msg, NULL, NULL);
+    }
+    (void)buf[0];
+}
+static VOID WINAPI r1_small_stack_fiber(void *p)
+{
+    R1Arg *a = (R1Arg *)p;
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    VirtualQuery(&mbi, &mbi, sizeof(mbi));
+    r1_descend_and_read(a, (uintptr_t)mbi.BaseAddress, 0);
+    SwitchToFiber(a->main_fib);
+}
+
+static void test_r1_small_stack_read(void)
+{
+    static const WCHAR udp_url[] = L"soap.udp://127.0.0.1:19998/r1";
+    WS_ENDPOINT_ADDRESS_ ep;
+    memset(&ep, 0, sizeof(ep));
+    ep.url.chars = (WCHAR *)udp_url;
+    ep.url.length = (ULONG)(sizeof(udp_url) / sizeof(WCHAR) - 1);
+    ULONG to_ms = 20;
+    WS_PROP_ prop = { 15 /* WS_CHANNEL_PROPERTY_RECEIVE_TIMEOUT */, &to_ms, sizeof(to_ms) };
+    WS_CHANNEL_ *ch = NULL;
+    WS_MESSAGE_ *msg = NULL;
+    CHECK(SUCCEEDED(pWsCreateChannel(WS_CHANNEL_TYPE_DUPLEX_, WS_UDP_CHANNEL_BINDING_, &prop, 1, NULL, &ch, NULL)), "R1 create ch");
+    CHECK(SUCCEEDED(pWsCreateMessage(2, 2, NULL, 0, &msg, NULL)), "R1 create msg");
+    if (ch && msg) {
+        CHECK(SUCCEEDED(pWsOpenChannel(ch, &ep, NULL, NULL)), "R1 open ch");
+        LPVOID mf = ConvertThreadToFiber(NULL);
+        CHECK(mf != NULL, "R1 ConvertThreadToFiber");
+        R1Arg arg = { ch, msg, S_OK, mf };
+        LPVOID fib = CreateFiberEx(4096, 65536, 0, r1_small_stack_fiber, &arg);
+        CHECK(fib != NULL, "R1 CreateFiberEx(4096)");
+        if (mf && fib) {
+            SwitchToFiber(fib);
+            DeleteFiber(fib);
+        }
+        if (mf) ConvertFiberToThread();
+        CHECK(arg.hr == (HRESULT)0x803D0006u /* WS_E_OPERATION_TIMED_OUT */, "R1 WsReadMessageStart small stack hr=0x%08lx", (unsigned long)arg.hr);
+    }
+    if (ch) { pWsCloseChannel(ch, NULL, NULL); pWsFreeChannel(ch); }
+    if (msg) pWsFreeMessage(msg);
+}
+
 /* =====================================================================
  * H15L-31 & H15L-32: UTF-16LE/BE chunked decode (surrogates across >2048),
  *                    WebSocket TryBuf send/oversized check, NPAPI npp_write
@@ -1206,6 +1263,7 @@ int main(void)
         test_h15l_7();
         test_h15l_26_and_27();
         test_h15l_29();
+        test_r1_small_stack_read();
     }
     test_h15l_8_and_9();
     test_h15l_15_16_31_http();

@@ -6934,7 +6934,8 @@ static HRESULT write_content_value(WS_XML_WRITER *writer, WS_TYPE type, const vo
                 return E_INVALIDARG;
             int v = 0; memcpy(&v, src, sizeof(int));
             for (ULONG i = 0; i < ed->valueCount; ++i) {
-                const WS_ENUM_VALUE ev = ed->values[i];
+                WS_ENUM_VALUE ev{};
+                if (!ws_take(&ed->values[i], &ev)) return E_INVALIDARG;
                 WS_XML_STRING name;
                 if (ev.value == v && ws_take(ev.name, &name)) return WsWriteCharsUtf8(writer, name.bytes, name.length, error);
             }

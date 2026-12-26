@@ -4310,20 +4310,22 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
             if (FAILED(hr)) return hr;
             if (frameLen > channel_max_msg_bytes(channel))
                 return WS_E_QUOTA_EXCEEDED;
-            BYTE chunk[65536];
+            std::unique_ptr<BYTE[]> chunk(new (std::nothrow) BYTE[65536]);
+            if (!chunk) return E_OUTOFMEMORY;
             uint32_t rem = frameLen;
             while (rem > 0) {
-                uint32_t step = rem > sizeof(chunk) ? (uint32_t)sizeof(chunk) : rem;
-                hr = sock_read_exact(channel->sockFd, channel->tls, chunk, step, deadline);
+                uint32_t step = rem > 65536u ? 65536u : rem;
+                hr = sock_read_exact(channel->sockFd, channel->tls, chunk.get(), step, deadline);
                 if (hr == WS_E_OPERATION_TIMED_OUT) return channel_receive_timed_out(io);
                 if (FAILED(hr)) return hr;
-                if (!channel->recvPayload.append(chunk, step)) return E_OUTOFMEMORY;
+                if (!channel->recvPayload.append(chunk.get(), step)) return E_OUTOFMEMORY;
                 rem -= step;
             }
             io.closeAfter = false;
         } else if (channel->binding == WS_UDP_CHANNEL_BINDING) {
             if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
-            BYTE udpBuf[65535];
+            std::unique_ptr<BYTE[]> udpBuf(new (std::nothrow) BYTE[65535]);
+            if (!udpBuf) return E_OUTOFMEMORY;
             struct sockaddr_storage peer{};
             socklen_t peerLen;
             ssize_t n;
@@ -4333,12 +4335,12 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
                 if (p[1].revents) return WS_E_OPERATION_ABORTED;
                 if (ready <= 0) return WS_E_OPERATION_TIMED_OUT;
                 peerLen = sizeof(peer);
-                n = recvfrom(channel->sockFd, udpBuf, sizeof(udpBuf), MSG_DONTWAIT,
+                n = recvfrom(channel->sockFd, udpBuf.get(), 65535u, MSG_DONTWAIT,
                              (struct sockaddr *)&peer, &peerLen);
             } while (n < 0 && (errno == EAGAIN || errno == EINTR));
             if (n < 0) return WS_S_END;
             { tt::ScopedLock l(channel->lock); channel->udpPeer = peer; channel->udpPeerLen = peerLen; }
-            if (n > 0 && !channel->recvPayload.append(udpBuf, (size_t)n)) return E_OUTOFMEMORY;   /* (0 bytes: a message without an envelope, not the end) */
+            if (n > 0 && !channel->recvPayload.append(udpBuf.get(), (size_t)n)) return E_OUTOFMEMORY;   /* (0 bytes: a message without an envelope, not the end) */
         } else {
             return WS_E_NOT_SUPPORTED;
         }
