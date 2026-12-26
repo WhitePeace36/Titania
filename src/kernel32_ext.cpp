@@ -739,21 +739,25 @@ static WINAPI BOOL tt_SetDefaultDllDirectories(DWORD flags)
     return TRUE;
 }
 extern void tt_dll_dir_set(const char *unix_dir);   /* loader.cpp: searched in the standard search too */
-static struct dll_dir_text { WCHAR s[1024]; } set_dll_dir;
+static std::u16string set_dll_dir;
 static pthread_mutex_t set_dll_dir_lock = PTHREAD_MUTEX_INITIALIZER;   /* taken inside tt_loader_lock */
-/* one directory: a list (';') or one too long is ERROR_INVALID_PARAMETER, and the previous one stays (Windows) */
+/* one directory: a list (';') or one exceeding UNICODE_STRING max (32767) is ERROR_INVALID_PARAMETER, and the previous one stays (Windows) */
 static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
 {
-    size_t n = dir ? tt_wcslen(dir) : 0;
-    if (n >= 1024) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    dll_dir_text text = {};
-    if (n) memcpy(text.s, dir, n * 2);
-    for (size_t i = 0; i < n; i++) if (text.s[i] == ';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    char *u = n ? w2unix(text.s) : nullptr;
+    size_t n = 0;
+    if (dir) {
+        if (!tt_safe_cwcsnlen(dir, 32768, &n) || n >= 32768) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    std::u16string text;
+    if (n) {
+        text.assign((const char16_t *)dir, n);
+        for (size_t i = 0; i < n; i++) if (text[i] == ';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    char *u = n ? w2unix((const WCHAR *)text.c_str()) : nullptr;
     {   /* one step (bug: GetDllDirectory in another thread gave a mixture of two folders, two setters left the loader with another one) */
         tt::ScopedLock both(tt_loader_lock), l(set_dll_dir_lock);
         tt_dll_dir_set(dir ? (u ? u : "") : nullptr);
-        set_dll_dir = text;
+        set_dll_dir = std::move(text);
     }
     free(u);
     return TRUE;
@@ -763,32 +767,31 @@ static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_ac
  * buffer of size 0 is left untouched: Wine's module tests mark clearing it as broken, XP/2003 only) */
 static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
 {
-    const dll_dir_text text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
-    size_t n = tt_wcslen(text.s);
+    const std::u16string text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
+    size_t n = text.size();
     tt_set_last_error(0);
-    if (len < n + 1) { if (buf && len) buf[0] = 0; return (DWORD)n + 1; }
-    memcpy(buf, text.s, (n + 1) * 2);
+    if (len < n + 1) { if (buf && len) buf[0] = 0; return (DWORD)(n + 1); }
+    memcpy(buf, text.c_str(), (n + 1) * 2);
     return (DWORD)n;
 }
 /* the same in the ANSI code page: lengths in bytes */
 static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
 {
-    const dll_dir_text text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
-    char *a = tt_w2acp(text.s, -1);
-    char abuf[4096];
-    size_t n = 0;
-    if (a) {
-        n = strlen(a);
-        if (n >= sizeof abuf) n = sizeof abuf - 1;
-        memcpy(abuf, a, n);
+    const std::u16string text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
+    char *a = tt_w2acp((const WCHAR *)text.c_str(), -1);
+    size_t n = a ? strlen(a) : 0;
+    if (len < n + 1) {
         free(a);
+        if (buf && len) buf[0] = 0;
+        return (DWORD)(n + 1);
     }
-    abuf[n] = 0;
-    if (len < n + 1) { if (buf && len) buf[0] = 0; return (DWORD)n + 1; }
-    memcpy(buf, abuf, n + 1);
+    if (a) memcpy(buf, a, n + 1);
+    else buf[0] = 0;
+    bool trail = n && a && a[n - 1] == '\\';
+    free(a);
     /* the whole path is copied, but a trailing backslash is not counted (Win8 and later, Win11 26100; Wine's
      * kernel32 module.c 965 marks it broken). shortcut: seen for the exact-size buffer only, larger ones assumed alike */
-    return (DWORD)(n && abuf[n - 1] == '\\' ? n - 1 : n);
+    return (DWORD)(trail ? n - 1 : n);
 }
 
 /* ------------------------------------------------------------------ PSS walk markers
@@ -2144,7 +2147,9 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
             tt_set_last_nt_error((NTSTATUS)0xC0000022);
             return NULL;
         }
-        HANDLE h = tt_rthread_open((DWORD)owner, tid);
+        if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
+        extern HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access, bool inherit = false, const void *sa = nullptr);
+        HANDLE h = tt_rthread_open_access((DWORD)owner, tid, rights, inherit != 0, nullptr);
         if (!h) {
             const DWORD e = tt_get_last_error();
             tt_set_last_nt_error(e == ERROR_ACCESS_DENIED ? (NTSTATUS)0xC0000022 : e == ERROR_NOT_ENOUGH_MEMORY ? (NTSTATUS)0xC0000017
@@ -2152,14 +2157,13 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
             return NULL;
         }
         tt::Ref pinned = tt::handle(h, TT_OBJ_THREAD);
+        const DWORD before = rights;
         if (DWORD e = tt_rthread_open_check(h, access, &rights)) {   /* bug: its descriptor was not asked */
             if (pinned) tt_handle_close_if(h, pinned.get());
             tt_set_last_nt_error(e == 1314 ? (NTSTATUS)0xC0000061 : (NTSTATUS)0xC0000022);
             return NULL;
         }
-        if (inherit) tt_handle_set_flags(h, 1, 1);
-        if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
-        tt_handle_set_access(h, rights);
+        if (rights != before) tt_handle_set_access(h, rights);
         return h;
     }
     if (!access) { tt_object_release(obj); tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
@@ -2178,9 +2182,9 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
         if (stripped) rights = (cur & ~stripped) | TT_PROCESS_ACCESS_TRACKED;
     }
     if (access & 0x01000000u) rights = (rights ? rights : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | 0x01000000u;
-    HANDLE h = tt_handle_alloc_access(obj, rights);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(obj, inherit ? 1u : 0u, rights);
     if (!h) { tt_object_release(obj); tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* the handle table is full (bug: the reference leaked) */
-    if (inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 

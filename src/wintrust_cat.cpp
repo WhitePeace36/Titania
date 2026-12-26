@@ -6,6 +6,8 @@
 #include "crypt_int.h"
 #include "util/ascii.h"
 #include "util/code_ptr.h"
+#include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -714,6 +716,48 @@ cat_info *find_cat_info_locked(void *h)
     return nullptr;
 }
 
+bool cab_signature_fd(int fd, uint64_t fsize, uint32_t *pos)
+{
+    if (fsize < 60) return false;
+    unsigned char h[60];
+    if (!tt_pread_all(fd, h, sizeof h, 0) || memcmp(h, "MSCF", 4) != 0 ||
+        !(tt_rd16_le(h + 30) & 4u) || tt_rd32_le(h + 36) != 20u || tt_rd32_le(h + 40) != 0x00100000u)
+        return false;
+    uint32_t off = tt_rd32_le(h + 44), len = tt_rd32_le(h + 48);
+    if (off < 60 || !len || (uint64_t)len > fsize || (uint64_t)off > fsize - (uint64_t)len) return false;
+    if (pos) *pos = off;
+    return true;
+}
+
+bool cab_image_hash_fd(int fd, uint64_t fsize, const EVP_MD *md, std::vector<unsigned char> &out)
+{
+    uint32_t pos = 0;
+    if (!cab_signature_fd(fd, fsize, &pos)) return false;
+    unsigned char hdr[56];
+    if (!tt_pread_all(fd, hdr, sizeof hdr, 0)) return false;
+    constexpr size_t CHUNK = 64u << 10;
+    std::unique_ptr<unsigned char[]> buf(new (std::nothrow) unsigned char[CHUNK]);
+    if (!buf) return false;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    if (!c) return false;
+    bool ok = EVP_DigestInit_ex(c, md, nullptr) == 1 &&
+              EVP_DigestUpdate(c, hdr, 4) == 1 &&
+              EVP_DigestUpdate(c, hdr + 8, 26) == 1;
+    uint64_t off = 56, end = pos;
+    while (ok && off < end) {
+        size_t n = (end - off) < CHUNK ? (size_t)(end - off) : CHUNK;
+        if (!tt_pread_all(fd, buf.get(), n, off) || EVP_DigestUpdate(c, buf.get(), n) != 1) ok = false;
+        off += n;
+    }
+    struct stat st2{};
+    if (ok && (fstat(fd, &st2) != 0 || st2.st_size < 0 || (uint64_t)st2.st_size < end)) ok = false;
+    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+    if (ok && EVP_DigestFinal_ex(c, h, &hl) == 1) out.assign(h, h + hl);
+    else ok = false;
+    EVP_MD_CTX_free(c);
+    return ok;
+}
+
 BOOL calc_hash(const EVP_MD *md, HANDLE file, DWORD *len, BYTE *out, DWORD flags)
 {
     if (!file || file == (HANDLE)(intptr_t)-1 || !len || flags) return fail(ERROR_INVALID_PARAMETER);
@@ -726,12 +770,15 @@ BOOL calc_hash(const EVP_MD *md, HANDLE file, DWORD *len, BYTE *out, DWORD flags
     if (!out) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return TRUE; }
     if (*len < need) { *len = need; return fail(ERROR_INSUFFICIENT_BUFFER_); }
     if (!tt_mem_writable(out, need)) return fail(ERROR_INVALID_PARAMETER);
-    FileView f;
-    if (!map_handle(file, f)) return fail(ERROR_INVALID_HANDLE);
+    SubjectFd sf;
+    if (!sf.open_handle(file)) return fail(ERROR_INVALID_HANDLE);
     std::vector<unsigned char> h;
     /* a cabinet without the signature reserve has no Authenticode digest: ERROR_BAD_FORMAT (Win11 26100) */
-    if (is_cab_file(f) && !cab_image_hash(f, md, h)) return fail(11 /* ERROR_BAD_FORMAT */);
-    if (h.empty()) h = file_hash_auth(f, md);
+    unsigned char head[4] = {};
+    if (sf.size >= 36 && tt_pread_all(sf.fd, head, sizeof head, 0) && memcmp(head, "MSCF", 4) == 0) {
+        if (!cab_image_hash_fd(sf.fd, sf.size, md, h)) return fail(11 /* ERROR_BAD_FORMAT */);
+    }
+    if (h.empty()) h = file_hash_auth_fd(sf.fd, sf.size, md);
     if (h.size() != need) return fail(ERROR_NOT_ENOUGH_MEMORY);
     memcpy(out, h.data(), need);
     *len = need;
@@ -1054,8 +1101,8 @@ bool write_provider_reg(tt::RegSet &reg, const std::string &guid_str, const char
 {
     std::u16string dll_s, fn_s;
     if (e.cbStruct != sizeof(CRYPT_TRUST_REG_ENTRY_) ||
-        !tt_read_guest_wstr(e.pwszDLLName, dll_s, 4096) || dll_s.empty() ||
-        !tt_read_guest_wstr(e.pwszFunctionName, fn_s, 4096) || fn_s.empty()) {
+        !tt_read_guest_wstr(e.pwszDLLName, dll_s, 32768) || dll_s.empty() ||
+        !tt_read_guest_wstr(e.pwszFunctionName, fn_s, 32768) || fn_s.empty()) {
         /* Windows skips empty/unpopulated stage entries while setting LastError=ERROR_INVALID_PARAMETER */
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return true;
@@ -1276,12 +1323,26 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
             }
         }
     }
-    FileView f;
+    SubjectFd sf;
     bool got = (fi_hFile && fi_hFile != (HANDLE)(intptr_t)-1)
-                   ? map_handle(fi_hFile, f)
-                   : (fi_path && tt_safe_cwcsnlen(fi_path, 32768, nullptr) && map_file_w(fi_path, f));
-    if (!got || f.empty()) return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
-    if (!file_signature(f, nullptr)) return set_err(TRUST_E_NOSIGNATURE_);
+                   ? sf.open_handle(fi_hFile)
+                   : (fi_path && tt_safe_cwcsnlen(fi_path, 32768, nullptr) && sf.open_w(fi_path));
+    if (!got || sf.size == 0) return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+    bool has_sig = false;
+    if (is_pe_fd(sf.fd, sf.size)) {
+        has_sig = pe_signature_fd(sf.fd, sf.size, nullptr, nullptr, nullptr, nullptr);
+    } else if (cab_signature_fd(sf.fd, sf.size, nullptr)) {
+        has_sig = true;
+    } else {
+        static const unsigned char cfb_magic[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+        unsigned char head[8] = {};
+        if (sf.size >= 512 && tt_pread_all(sf.fd, head, sizeof head, 0) && memcmp(head, cfb_magic, 8) == 0) {
+            FileView f;
+            if (!f.map_fd(sf.fd)) return set_err(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+            has_sig = cfb_signature(f, nullptr);
+        }
+    }
+    if (!has_sig) return set_err(TRUST_E_NOSIGNATURE_);
     return 0; /* S_OK */
 }
 static WINAPI LONG tt_SoftpubLoadSignature(PROV_DATA *pd)
@@ -3111,15 +3172,14 @@ static WINAPI BOOL tt_CryptCATVerifyMember(HANDLE hCatalog, CRYPTCATMEMBER_ *pCa
         return fail(ERROR_INVALID_DATA);
 
     if (!filename_w.empty() && filename_w[0] != 0) {
-        FileView file_bytes;
-        if (!map_file_w(filename_w.data(), file_bytes)) return fail(ERROR_FILE_NOT_FOUND_);
-        std::vector<unsigned char> actual = file_hash_auth(file_bytes, md);
+        SubjectFd sf;
+        if (!sf.open_w(filename_w.data())) return fail(ERROR_FILE_NOT_FOUND_);
+        std::vector<unsigned char> actual = file_hash_auth_fd(sf.fd, sf.size, md);
         if (actual.size() != expected_digest.size() || memcmp(actual.data(), expected_digest.data(), actual.size()) != 0) {
             /* Also try raw file digest for non-PE/CAB/CFB files */
-            unsigned char raw_dig[EVP_MAX_MD_SIZE];
-            unsigned int raw_len = 0;
-            if (!EVP_Digest(file_bytes.empty() ? nullptr : file_bytes.data(), file_bytes.size(), raw_dig, &raw_len, md, nullptr) ||
-                raw_len != expected_digest.size() || memcmp(raw_dig, expected_digest.data(), raw_len) != 0)
+            std::vector<unsigned char> raw_dig;
+            if (!raw_file_hash_fd(sf.fd, sf.size, md, raw_dig) ||
+                raw_dig.size() != expected_digest.size() || memcmp(raw_dig.data(), expected_digest.data(), raw_dig.size()) != 0)
                 return fail(TRUST_E_BAD_DIGEST_);
         }
     }
@@ -4257,15 +4317,19 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
         const char *data_oid = "1.3.6.1.4.1.311.2.1.18"; /* SPC_RAW_FILE_DATA_OBJID */
         GUID_ subj_guid = GUID_SIP_FLAT;
         {
-            /* Keep FileView scoped so mapping/FD is always released before any guest error callback */
-            FileView file_bytes;
-            if (map_file_w(sc->resolved_w.data(), file_bytes)) {
+            /* Keep SubjectFd scoped so FD is always released before any guest error callback */
+            SubjectFd sf;
+            if (sf.open_w(sc->resolved_w.data())) {
                 mapped_ok = true;
-                digest = file_hash_auth(file_bytes, md);
+                digest = file_hash_auth_fd(sf.fd, sf.size, md);
                 if (!digest.empty()) {
-                    if (is_pe_file(file_bytes)) { data_oid = "1.3.6.1.4.1.311.2.1.15"; subj_guid = GUID_SIP_PE; }
-                    else if (is_cab_file(file_bytes)) { data_oid = "1.3.6.1.4.1.311.2.1.25"; subj_guid = GUID_SIP_CAB; }
-                    else if (is_cfb_file(file_bytes)) { data_oid = "1.3.6.1.4.1.311.2.1.19"; subj_guid = GUID_SIP_FLAT; }
+                    static const unsigned char cfb_magic[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+                    unsigned char head[8] = {};
+                    size_t hn = (size_t)std::min<uint64_t>(sf.size, sizeof head);
+                    bool have_head = hn >= 4 && tt_pread_all(sf.fd, head, hn, 0);
+                    if (is_pe_fd(sf.fd, sf.size)) { data_oid = "1.3.6.1.4.1.311.2.1.15"; subj_guid = GUID_SIP_PE; }
+                    else if (have_head && sf.size >= 36 && memcmp(head, "MSCF", 4) == 0) { data_oid = "1.3.6.1.4.1.311.2.1.25"; subj_guid = GUID_SIP_CAB; }
+                    else if (have_head && sf.size >= 512 && hn == 8 && memcmp(head, cfb_magic, 8) == 0) { data_oid = "1.3.6.1.4.1.311.2.1.19"; subj_guid = GUID_SIP_FLAT; }
                 }
             }
         }

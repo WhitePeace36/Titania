@@ -666,7 +666,6 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     tt::TryBuf up_copy;
     if (body_len) {
         if (!body) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-        if (body_len > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
         if (!tt_mem_readable(body, body_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         if (!up_copy.append(body, body_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     }
@@ -1585,7 +1584,6 @@ static WINAPI BOOL tt_HttpSendRequestW(HANDLE r, const WCHAR *hd, DWORD n, void 
     }
     if (optlen) {
         if (!opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (optlen > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (!tt_mem_readable(opt, optlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     return send_request(r, u8(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen);
@@ -1602,7 +1600,6 @@ static WINAPI BOOL tt_HttpSendRequestA(HANDLE r, const char *hd, DWORD n, void *
     }
     if (optlen) {
         if (!opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (optlen > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (!tt_mem_readable(opt, optlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     return send_request(r, araw(hd, n == (DWORD)-1 || !hd ? -1 : (int)n), opt, optlen);
@@ -1635,7 +1632,6 @@ template <class C> static BOOL send_ex(void *r, inet_buffers<C> *in)
         }
         if (in_copy.dwBufferLength) {
             if (!in_copy.lpvBuffer) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            if (in_copy.dwBufferLength > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             if (!tt_mem_readable(in_copy.lpvBuffer, in_copy.dwBufferLength)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             buf = in_copy.lpvBuffer;
             first = in_copy.dwBufferLength;
@@ -1706,7 +1702,6 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
     if (!h) return FALSE;
     if (!written || !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (h->kind == K_REQUEST && n > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n && !tt_mem_readable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_poke(written, (DWORD)0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h->kind == K_FTP_FILE) {
@@ -8855,7 +8850,6 @@ struct UrlCacheEntryHandleObj {
     int fd = -1;
     int refs = 1;
 };
-constexpr DWORD MAX_UC2_BLOB_LEN = 64u << 20;
 struct Uc2Blob {
     uint32_t refs;
     size_t size;
@@ -8870,9 +8864,10 @@ static Uc2Blob *uc2_blob_copy_guest(const BYTE *src, DWORD len, DWORD &err)
     err = 0;
     if (!len) return nullptr;
     if (!src) { err = ERROR_INVALID_PARAMETER; return nullptr; }
-    if (len > MAX_UC2_BLOB_LEN) { err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     if (!tt_mem_readable(src, len)) { err = ERROR_INVALID_PARAMETER; return nullptr; }
-    Uc2Blob *b = (Uc2Blob *)malloc(sizeof(Uc2Blob) + (size_t)len);
+    size_t alloc_sz = 0;
+    if (!tt::checked_add<size_t>(sizeof(Uc2Blob), (size_t)len, &alloc_sz)) { err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+    Uc2Blob *b = (Uc2Blob *)malloc(alloc_sz);
     if (!b) { err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     b->refs = 1;
     b->size = len;
@@ -9586,7 +9581,6 @@ static WINAPI DWORD tt_UrlCacheUpdateEntryExtraData(void *h_appcache, const WCHA
     std::string u;
     if (!url || !inet_safe_wstr(url, u, 8192) || u.empty() || (len && !data))
         return ERROR_INVALID_PARAMETER;
-    if (len > MAX_UC2_BLOB_LEN) return ERROR_NOT_ENOUGH_MEMORY;
     if (len && !tt_mem_readable(data, len)) return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
@@ -9726,17 +9720,10 @@ static WINAPI DWORD tt_HttpWebSocketSend(void *h, DWORD type, void *buf, DWORD l
 {
     if (len && !buf) return ERROR_INVALID_PARAMETER;
     if (type > 3u /* UTF8_FRAGMENT */) return ERROR_INVALID_PARAMETER;
-    if (len > (64u << 20)) return ERROR_NOT_ENOUGH_MEMORY;
     if (len && !tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
-    std::unique_ptr<char[]> snap;
-    if (len) {
-        snap.reset(new (std::nothrow) char[len]);
-        if (!snap) return ERROR_NOT_ENOUGH_MEMORY;
-        if (!tt_peek_copy(snap.get(), buf, len)) return ERROR_INVALID_PARAMETER;
-    }
     InetWsObj *ws = ws_acquire(h);
     if (!ws) return ERROR_INVALID_HANDLE;
-    DWORD e = tt_ws_send_sync(ws->conn, type, snap.get(), len);
+    DWORD e = tt_ws_send_sync(ws->conn, type, buf, len);
     ws_release(ws);
     return e;
 }
@@ -10129,23 +10116,32 @@ static BOOL import_cookie_file(const WCHAR *path)
     if (!cf || !rf || !ch) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     HANDLE h = cf(path, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
-    std::string data;
-    char buf[4096];
-    DWORD got = 0;
+    constexpr size_t CHUNK = 64u << 10;
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[CHUNK]);
+    if (!buf) { ch(h); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    std::string line;
+    DWORD got = 0, err = 0;
     BOOL ok;
-    while ((ok = rf(h, buf, sizeof buf, &got, nullptr)) && got && data.size() < (64u << 20)) data.append(buf, got);
-    DWORD err = ok ? 0 : tt_get_last_error();
-    ch(h);
-    if (!ok) { tt_set_last_error(err); return FALSE; }
-    err = 0;   /* a refused line gives 123, the last line counts (alone in its file: run8/sweep124 q1440.import.dot.*) */
-    for (size_t a = 0; a < data.size();) {
-        size_t e = data.find('\n', a);
-        if (e == std::string::npos) e = data.size();
-        std::string line = data.substr(a, e - a);
+    auto flush_line = [&]() {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         err = line.find('\0') != std::string::npos || tt_http_cookie_import_line(tt_http_share_global(), line.c_str()) ? 0 : 123 /* ERROR_INVALID_NAME */;
-        a = e + 1;
+        line.clear();
+    };
+    while ((ok = rf(h, buf.get(), (DWORD)CHUNK, &got, nullptr)) && got) {
+        size_t a = 0;
+        while (a < got) {
+            const char *nl = (const char *)memchr(buf.get() + a, '\n', got - a);
+            if (!nl) { line.append(buf.get() + a, got - a); break; }
+            size_t e = (size_t)(nl - buf.get());
+            line.append(buf.get() + a, e - a);
+            flush_line();
+            a = e + 1;
+        }
     }
+    DWORD rerr = ok ? 0 : tt_get_last_error();
+    ch(h);
+    if (!ok) { tt_set_last_error(rerr); return FALSE; }
+    if (!line.empty()) flush_line();
     tt_set_last_error(err);
     return TRUE;
 }

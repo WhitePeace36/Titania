@@ -129,12 +129,23 @@ struct ns_page_ext {
     dir_stream ds[NSLOTS][2];               /* 0 = server->client, 1 = client->server (PIB-3 in-socket serialization & void ranges) */
     alignas(8) uint64_t rd_pend_bytes[NSLOTS][2]; /* atomic SEQ_CST: pending reader buffer bytes (0=server, 1=client) */
 };
+/* Overflow slab (<base>.ns.<chunk>, chunk >= 1) for PIPE_UNLIMITED_INSTANCES beyond NSLOTS. */
+struct ns_slab {
+    ns_slot slots[NSLOTS];
+    uint32_t qw_bytes[NSLOTS][2];
+    dir_stream ds[NSLOTS][2];
+    alignas(8) uint64_t rd_pend_bytes[NSLOTS][2];
+};
 static_assert(sizeof(dir_stream) == 296 && sizeof(ns_slot) == 112 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
               offsetof(ns_slot, s_wr) == 48 && offsetof(ns_slot, c_sqos) == 80 && offsetof(ns_slot, pw_pid) == 88 &&
               offsetof(ns_page, next_gen) == 24 && offsetof(ns_page, name) == 32 &&
               offsetof(ns_page, slots) == 288 && sizeof(ns_page) == 288 + NSLOTS * 112 &&
               offsetof(ns_page_ext, rd_pend_bytes) == sizeof(ns_page) + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream) &&
-              sizeof(ns_page_ext) == sizeof(ns_page) + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream) + NSLOTS * 16,
+              sizeof(ns_page_ext) == sizeof(ns_page) + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream) + NSLOTS * 16 &&
+              offsetof(ns_slab, qw_bytes) == NSLOTS * 112 &&
+              offsetof(ns_slab, ds) == NSLOTS * 112 + NSLOTS * 8 &&
+              offsetof(ns_slab, rd_pend_bytes) == NSLOTS * 112 + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream) &&
+              sizeof(ns_slab) == NSLOTS * 112 + NSLOTS * 8 + NSLOTS * 2 * sizeof(dir_stream) + NSLOTS * 16,
               "one layout for 32- and 64-bit processes");
 constexpr uint32_t NS_MAGIC = 0x54504E37;   /* "TPN7" (compatible base prefix; ext tail holds qw_bytes + ds) */
 constexpr uint32_t SQOS_STATIC = 0x100;   /* c_sqos: static context tracking, captured at open */
@@ -233,7 +244,6 @@ struct PipeIssuerTrack {
     }
     ~PipeIssuerTrack() { if (serial) pipe_issuer_dec(serial); }
 };
-constexpr size_t PIPE_PW_MAX_BYTES = 64u << 20;
 struct pipe_pw {
     tt_object *writer_obj;
     OVERLAPPED_ *ov;
@@ -442,7 +452,8 @@ static pipe_pw *pipe_pw_alloc(pipe_dir_q &dq, tt_object *wo, OVERLAPPED_ *ov, ui
                               const char *src, size_t rem, DWORD orig_n, bool is_msg, NTSTATUS *st_out,
                               pipe_apc_fn apc = nullptr, tt_thread *apc_thread = nullptr)
 {
-    if (rem > PIPE_PW_MAX_BYTES || dq.write_bytes > PIPE_PW_MAX_BYTES - rem) {
+    size_t next_wb = 0;
+    if (!tt::checked_add(dq.write_bytes, rem, &next_wb)) {
         *st_out = (NTSTATUS)0xC000009A;
         return nullptr;
     }
@@ -456,7 +467,7 @@ static pipe_pw *pipe_pw_alloc(pipe_dir_q &dq, tt_object *wo, OVERLAPPED_ *ov, ui
     if (!pw) { free(buf); *st_out = (NTSTATUS)0xC000009A; return nullptr; }
     pw->cap = rem;
     if (wo && ov && issuer) pw->issuer_track.set(issuer);
-    dq.write_bytes += rem;
+    dq.write_bytes = next_wb;
     return pw;
 }
 static inline bool pw_is_waiting(const pipe_pw *w) { return w->writer_obj != nullptr || w->sync_efd >= 0; }
@@ -466,17 +477,19 @@ static inline std::deque<pipe_pw *>::iterator dq_erase_pw(pipe_dir_q &dq, std::d
 static NTSTATUS pipe_pw_append_bytes(pipe_dir_q &dq, pipe_pw *w, const char *src, size_t rem)
 {
     if (!rem) return 0;
-    if (rem > PIPE_PW_MAX_BYTES || dq.write_bytes > PIPE_PW_MAX_BYTES - rem) return (NTSTATUS)0xC000009A;
-    if (w->len + rem > w->cap) {
+    size_t next_wb = 0, need_len = 0;
+    if (!tt::checked_add(dq.write_bytes, rem, &next_wb)) return (NTSTATUS)0xC000009A;
+    if (!tt::checked_add(w->len, rem, &need_len) || need_len > w->cap) {
         if (w->off > 0) {
             size_t live = w->len - w->off;
             if (live) memmove(w->data, w->data + w->off, live);
             w->len = live;
             w->off = 0;
         }
-        if (w->len + rem > w->cap) {
-            size_t ncap = w->cap ? w->cap * 2 : 4096;
-            if (ncap < w->len + rem) ncap = w->len + rem;
+        if (!tt::checked_add(w->len, rem, &need_len)) return (NTSTATUS)0xC000009A;
+        if (need_len > w->cap) {
+            size_t ncap = (w->cap && w->cap <= SIZE_MAX / 2) ? w->cap * 2 : 4096;
+            if (ncap < need_len) ncap = need_len;
             char *nb = (char *)realloc(w->data, ncap);
             if (!nb) return (NTSTATUS)0xC000009A;
             w->data = nb;
@@ -525,7 +538,7 @@ struct xpw_op {
     PipeIssuerTrack issuer_track;
 };
 /* a pipe name's namespace, mapped once per process */
-struct ns { std::string base; int fd; ns_page *pg; int refs; pthread_mutex_t lock; std::map<int, std::pair<uint64_t, void *>> client_toks; std::map<int, pipe_conn *> conns; };
+struct ns { std::string base; int fd; ns_page *pg; int refs; pthread_mutex_t lock; pthread_mutex_t slab_lock; std::vector<ns_slab *> slabs; std::map<int, std::pair<uint64_t, void *>> client_toks; std::map<int, pipe_conn *> conns; };
 static std::string pw_sidecar_path(const ns *n, int slot, uint64_t gen)
 {
     return n->base + ".pw." + std::to_string(slot) + "." + std::to_string((unsigned long long)gen);
@@ -610,15 +623,49 @@ bool fill_addr(sockaddr_un &a, const std::string &path)
     memcpy(a.sun_path, path.c_str(), path.size() + 1);
     return true;
 }
-bool lk(int fd, int cmd, short type, int byte)
+bool lk(int fd, int cmd, short type, off_t byte)
 {
     return cmd == F_OFD_SETLKW ? tt_byte_lock_wait(fd, byte, type) : tt_byte_lock(fd, byte, type);
 }
 bool slot_alive(ns *n, int i)
 {
     struct flock f = {};
-    f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1 + i; f.l_len = 1;
+    f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1 + (off_t)i; f.l_len = 1;
     return !fcntl(n->fd, F_OFD_GETLK, &f) && f.l_type != F_UNLCK;
+}
+static ns_slab *ns_slab_get(ns *n, int chunk, bool create)
+{
+    if (!n || chunk <= 0) return nullptr;
+    size_t idx = (size_t)(chunk - 1);
+    tt::ScopedLock sl(n->slab_lock);
+    if (idx < n->slabs.size() && n->slabs[idx]) return n->slabs[idx];
+    std::string sp = n->base + ".ns." + std::to_string(chunk);
+    int fd = open(sp.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0600);
+    if (fd < 0) return nullptr;
+    struct stat a = {};
+    bool ok = !fstat(fd, &a) && S_ISREG(a.st_mode) && a.st_uid == geteuid() &&
+              (create || (size_t)a.st_size >= sizeof(ns_slab)) && tt_fd_fill(fd, sizeof(ns_slab));
+    void *m = ok ? mmap(NULL, sizeof(ns_slab), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (m == MAP_FAILED) return nullptr;
+    if (idx >= n->slabs.size()) n->slabs.resize(idx + 1, nullptr);
+    n->slabs[idx] = (ns_slab *)m;
+    return (ns_slab *)m;
+}
+static ns_slot *ns_slot_at(ns *n, int slot, bool create = false)
+{
+    if (!n || slot < 0) return nullptr;
+    if (slot < NSLOTS) return &n->pg->slots[slot];
+    ns_slab *sb = ns_slab_get(n, slot / NSLOTS, create);
+    return sb ? &sb->slots[slot % NSLOTS] : nullptr;
+}
+static void ns_unlink_files(ns *n)
+{
+    uint32_t nslots = __atomic_load_n(&n->pg->nslots, __ATOMIC_ACQUIRE);
+    int max_chunk = nslots > (uint32_t)NSLOTS ? (int)((nslots - 1u) / (uint32_t)NSLOTS) : 0;
+    for (int c = 1; c <= max_chunk; c++)
+        unlink((n->base + ".ns." + std::to_string(c)).c_str());
+    unlink((n->base + ".ns").c_str());
 }
 /* pthread_mutex_lock already enters tt_nosuspend (level 1); nest a second level for the OFD lock so
  * a suspend during F_OFD_SETLKW uses susp_in=4 (immediate ack, deferred stop) instead of freezing while holding n->lock. */
@@ -631,8 +678,8 @@ void bump(ns *n)
 }
 /* a slot in use: not freed, and its server still holds it (a crashed one does not); the scans stop
  * at the highest slot ever used */
-bool slot_used(ns *n, int i) { return n->pg->slots[i].state != S_FREE && slot_alive(n, i); }
-int slot_end(ns *n) { uint32_t e = n->pg->nslots; return e < (uint32_t)NSLOTS ? (int)e : NSLOTS; }
+bool slot_used(ns *n, int i) { ns_slot *s = ns_slot_at(n, i, false); return s && s->state != S_FREE && slot_alive(n, i); }
+int slot_end(ns *n) { uint32_t e = __atomic_load_n(&n->pg->nslots, __ATOMIC_ACQUIRE); return e < (uint32_t)INT_MAX ? (int)e : INT_MAX; }
 int live_count(ns *n) { int c = 0; for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i)) c++; return c; }
 
 /* n's file is still the name's namespace file (the last instance unlinks it under the guard) */
@@ -721,13 +768,14 @@ ns *ns_open(const std::string &base, bool create)
                 if (!ns_current(n)) { nss[i] = nss.back(); nss.pop_back(); break; }
             }
             if (!existing) {
-                ns *n = new (std::nothrow) ns{ base, fd, (ns_page *)m, 1, {}, {}, {} };
+                ns *n = new (std::nothrow) ns{ base, fd, (ns_page *)m, 1, {}, {}, {}, {}, {} };
                 if (!n) {
                     munmap(m, sizeof(ns_page_ext));
                     close(fd);
                     return NULL;
                 }
                 pthread_mutex_init(&n->lock, nullptr);
+                pthread_mutex_init(&n->slab_lock, nullptr);
                 nss.push_back(n);
                 return n;
             }
@@ -749,6 +797,9 @@ void ns_release(ns *n)
     n->client_toks.clear();
     for (auto &kv : n->conns) conn_unref(kv.second);
     n->conns.clear();
+    for (ns_slab *sb : n->slabs) if (sb) munmap(sb, sizeof(ns_slab));
+    n->slabs.clear();
+    pthread_mutex_destroy(&n->slab_lock);
     pthread_mutex_destroy(&n->lock);
     munmap(n->pg, sizeof(ns_page_ext));
     close(n->fd);
@@ -816,6 +867,7 @@ void tt_pipe_conn_fd_release(PipeConnFd *cf)
 /* one end of a named pipe (o->u.file.pipe); o->u.file.fd mirrors conn_fd->fd while connected */
 struct tt_pipe {
     ns *n = nullptr;
+    ns_slab *slab = nullptr;         /* cached slab pointer for slot >= NSLOTS (valid for lifetime of n) */
     int slot = -1;
     uint64_t gen = 0;                /* client: the connection it got */
     int inst_fd = -1;                /* server: the namespace descriptor holding the slot's lock */
@@ -899,30 +951,59 @@ static bool anon_pipe(tt_object *o)
 /* a pipe FSCTL on a handle that is no named pipe: a disk file or another device rejects it (STATUS_INVALID_DEVICE_REQUEST,
  * ERROR_INVALID_FUNCTION, Win11); only a bad handle is ERROR_INVALID_HANDLE */
 static DWORD not_pipe_error(const tt::Ref &ref) { return ref && !anon_pipe(ref.get()) ? 1 /* ERROR_INVALID_FUNCTION */ : ERROR_INVALID_HANDLE; }
-ns_slot *slot_of(tt_pipe *p) { return p->n && p->slot >= 0 ? &p->n->pg->slots[p->slot] : NULL; }
+ns_slot *slot_of(tt_pipe *p)
+{
+    if (!p->n || p->slot < 0) return NULL;
+    if (p->slot < NSLOTS) return &p->n->pg->slots[p->slot];
+    return p->slab ? &p->slab->slots[p->slot % NSLOTS] : NULL;
+}
 static inline uint32_t *slot_qw_bytes(ns *n, int slot, int dir)
 {
-    return n && slot >= 0 ? &((ns_page_ext *)n->pg)->qw_bytes[slot][dir] : nullptr;
+    if (!n || slot < 0) return nullptr;
+    if (slot < NSLOTS) return &((ns_page_ext *)n->pg)->qw_bytes[slot][dir];
+    ns_slab *sb = ns_slab_get(n, slot / NSLOTS, false);
+    return sb ? &sb->qw_bytes[slot % NSLOTS][dir] : nullptr;
 }
-static inline uint32_t *slot_qw_bytes(tt_pipe *p, int dir) { return slot_qw_bytes(p->n, p->slot, dir); }
+static inline uint32_t *slot_qw_bytes(tt_pipe *p, int dir)
+{
+    if (!p->n || p->slot < 0) return nullptr;
+    if (p->slot < NSLOTS) return &((ns_page_ext *)p->n->pg)->qw_bytes[p->slot][dir];
+    return p->slab ? &p->slab->qw_bytes[p->slot % NSLOTS][dir] : nullptr;
+}
 static inline dir_stream *slot_ds(ns *n, int slot, int dir)
 {
-    return n && slot >= 0 ? &((ns_page_ext *)n->pg)->ds[slot][dir] : nullptr;
+    if (!n || slot < 0) return nullptr;
+    if (slot < NSLOTS) return &((ns_page_ext *)n->pg)->ds[slot][dir];
+    ns_slab *sb = ns_slab_get(n, slot / NSLOTS, false);
+    return sb ? &sb->ds[slot % NSLOTS][dir] : nullptr;
 }
-static inline dir_stream *slot_ds(tt_pipe *p, int dir) { return slot_ds(p->n, p->slot, dir); }
+static inline dir_stream *slot_ds(tt_pipe *p, int dir)
+{
+    if (!p->n || p->slot < 0) return nullptr;
+    if (p->slot < NSLOTS) return &((ns_page_ext *)p->n->pg)->ds[p->slot][dir];
+    return p->slab ? &p->slab->ds[p->slot % NSLOTS][dir] : nullptr;
+}
 static inline uint64_t *slot_rd_pend_bytes(ns *n, int slot, int end)
 {
-    return n && slot >= 0 ? &((ns_page_ext *)n->pg)->rd_pend_bytes[slot][end] : nullptr;
+    if (!n || slot < 0) return nullptr;
+    if (slot < NSLOTS) return &((ns_page_ext *)n->pg)->rd_pend_bytes[slot][end];
+    ns_slab *sb = ns_slab_get(n, slot / NSLOTS, false);
+    return sb ? &sb->rd_pend_bytes[slot % NSLOTS][end] : nullptr;
 }
-static inline uint64_t *slot_rd_pend_bytes(tt_pipe *p, int end) { return slot_rd_pend_bytes(p->n, p->slot, end); }
+static inline uint64_t *slot_rd_pend_bytes(tt_pipe *p, int end)
+{
+    if (!p->n || p->slot < 0) return nullptr;
+    if (p->slot < NSLOTS) return &((ns_page_ext *)p->n->pg)->rd_pend_bytes[p->slot][end];
+    return p->slab ? &p->slab->rd_pend_bytes[p->slot % NSLOTS][end] : nullptr;
+}
 static inline void slot_ext_reset(ns *n, int slot)
 {
     if (!n || slot < 0) return;
-    __atomic_store_n(slot_qw_bytes(n, slot, 0), 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(slot_qw_bytes(n, slot, 1), 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(slot_rd_pend_bytes(n, slot, 0), 0ull, __ATOMIC_RELEASE);
-    __atomic_store_n(slot_rd_pend_bytes(n, slot, 1), 0ull, __ATOMIC_RELEASE);
-    memset(slot_ds(n, slot, 0), 0, 2 * sizeof(dir_stream));
+    if (uint32_t *q0 = slot_qw_bytes(n, slot, 0)) __atomic_store_n(q0, 0u, __ATOMIC_RELEASE);
+    if (uint32_t *q1 = slot_qw_bytes(n, slot, 1)) __atomic_store_n(q1, 0u, __ATOMIC_RELEASE);
+    if (uint64_t *r0 = slot_rd_pend_bytes(n, slot, 0)) __atomic_store_n(r0, 0ull, __ATOMIC_RELEASE);
+    if (uint64_t *r1 = slot_rd_pend_bytes(n, slot, 1)) __atomic_store_n(r1, 0ull, __ATOMIC_RELEASE);
+    if (dir_stream *ds = slot_ds(n, slot, 0)) memset(ds, 0, 2 * sizeof(dir_stream));
 }
 uint32_t slot_state(tt_pipe *p) { ns_slot *s = slot_of(p); return s ? __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) : (uint32_t)S_CONNECTED; }
 /* the client end whose connection DisconnectNamedPipe ended */
@@ -3179,7 +3260,8 @@ void tt_pipe_accept_done(tt_object *o, int fd)
 static void wait_accepted(ns *n, int slot, uint64_t gen, uint32_t pending)
 {
     if (!pending || pending > 0x10000) return;   /* the page is shared: not held by another process's bad value */
-    ns_slot *s = &n->pg->slots[slot];
+    ns_slot *s = ns_slot_at(n, slot, false);
+    if (!s) return;
     uint64_t start = tt_monotonic_100ns();
     for (;;) {
         uint32_t seq = __atomic_load_n(&n->pg->seq, __ATOMIC_ACQUIRE);
@@ -4232,7 +4314,6 @@ static int xpw_defer_write_impl(tt_object *o, tt_pipe *p, const void *buf, DWORD
         if (err_out) *err_out = e;
         else if (tt_thread_has_teb()) tt_set_last_error(e);
     };
-    if (n > PIPE_PW_MAX_BYTES) { set_err(ERROR_NOT_ENOUGH_MEMORY); return -1; }
     char *copy = nullptr;
     if (n > 0) {
         copy = (char *)malloc(n);
@@ -4759,7 +4840,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                             pipe_pw *pw = pipe_pw_alloc(dq, nullptr, nullptr, 0, src + woff, rem, eff_n, true, &ast);
                             if (!pw) { action = 1; out_st = ast; out_bytes = 0; }
                             else { dq_push_pw(dq, pw); conn_wake_flush(dq); action = 1; out_st = 0; out_bytes = eff_n; }
-                        } else if (p->message || (!dq.writes.empty() && rem <= PIPE_PW_MAX_BYTES)) {
+                        } else if (p->message || !dq.writes.empty()) {
                             /* Sync message write (or sync byte write behind queued dq.writes): enqueue at tail of
                              * dq.writes to guarantee strict FIFO and prevent deadlock when kernel buffer is full
                              * or message exceeds pipe quota Q. */
@@ -5403,14 +5484,16 @@ static void release_instance(tt_pipe *p, bool writes_wait = false)
     if (p->inst_fd >= 0 && !writes_wait) { close(p->inst_fd); p->inst_fd = -1; }
     if (p->slot >= 0 && (writes_wait || !slot_alive(p->n, p->slot))) {   /* (an inheriting process may hold it too) */
         if (p->listen_fd >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
-        ns_slot *s = &p->n->pg->slots[p->slot];
-        if (!writes_wait) {
-            unlink(pw_sidecar_path(p->n, p->slot, s->gen).c_str());   /* what a killed client still had to write (bug: in memory until logout) */
-            unlink(tok_sidecar_path(p->n, p->slot, s->gen).c_str());
-            spill_unlink_all(p->n, p->slot, s->gen);
+        ns_slot *s = slot_of(p);
+        if (s) {
+            if (!writes_wait) {
+                unlink(pw_sidecar_path(p->n, p->slot, s->gen).c_str());   /* what a killed client still had to write (bug: in memory until logout) */
+                unlink(tok_sidecar_path(p->n, p->slot, s->gen).c_str());
+                spill_unlink_all(p->n, p->slot, s->gen);
+            }
+            __atomic_store_n(&s->state, (uint32_t)S_FREE, __ATOMIC_RELEASE);   /* disc_gen stays: a client DisconnectNamedPipe dropped is still told so (connection numbers are not reused) */
         }
-        __atomic_store_n(&s->state, (uint32_t)S_FREE, __ATOMIC_RELEASE);   /* disc_gen stays: a client DisconnectNamedPipe dropped is still told so (connection numbers are not reused) */
-        if (!live_count(p->n)) unlink((p->n->base + ".ns").c_str());
+        if (!live_count(p->n)) ns_unlink_files(p->n);
         bump(p->n);
     }
     unguard(p->n);
@@ -5606,11 +5689,12 @@ void tt_pipe_release(tt_object *o)
     if (p->inst_fd >= 0) {
         if (p->n && p->slot >= 0) {
             guard(p->n);
-            ns_slot *s = &p->n->pg->slots[p->slot];
-            uint64_t g = __atomic_load_n(&s->gen, __ATOMIC_ACQUIRE);
-            unlink(pw_sidecar_path(p->n, p->slot, g).c_str());
-            unlink(tok_sidecar_path(p->n, p->slot, g).c_str());
-            spill_unlink_all(p->n, p->slot, g);
+            if (ns_slot *s = slot_of(p)) {
+                uint64_t g = __atomic_load_n(&s->gen, __ATOMIC_ACQUIRE);
+                unlink(pw_sidecar_path(p->n, p->slot, g).c_str());
+                unlink(tok_sidecar_path(p->n, p->slot, g).c_str());
+                spill_unlink_all(p->n, p->slot, g);
+            }
             close(p->inst_fd); p->inst_fd = -1;
             unguard(p->n);
         } else {
@@ -5689,7 +5773,7 @@ static void pipes_sweep(void)
         if (lk(fd, F_OFD_SETLK, F_WRLCK, 0)) {
             struct stat a, b;
             struct flock f = {};
-            f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1; f.l_len = NSLOTS;   /* any slot alive */
+            f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1; f.l_len = 0;   /* any slot alive (0..EOF+) */
             std::vector<const std::string *> socks;
             bool dead = !fstat(fd, &a) && !lstat(path.c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev &&
                         !fcntl(fd, F_OFD_GETLK, &f) && f.l_type == F_UNLCK;
@@ -5755,6 +5839,13 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         else if (refused) err = refused;   /* (another instance of a pipe takes no descriptor) */
         else {
             uint64_t g = pg->magic == NS_MAGIC ? pg->next_gen : tt_monotonic_100ns();   /* (no number again that a sidecar of the name still has) */
+            uint32_t old_nslots = pg->magic == NS_MAGIC ? pg->nslots : 0;
+            for (uint32_t i = (uint32_t)NSLOTS; i < old_nslots; i++) {
+                if (!slot_alive(n, (int)i)) {
+                    if (ns_slot *os = ns_slot_at(n, (int)i, false))
+                        __atomic_store_n(&os->state, (uint32_t)S_FREE, __ATOMIC_RELEASE);
+                }
+            }
             memset(pg, 0, sizeof(ns_page_ext));
             pg->magic = NS_MAGIC; pg->next_gen = g; pg->max_inst = max_inst; pg->pipe_mode = pipe_mode & 12 /* TYPE_MESSAGE, REJECT_REMOTE_CLIENTS */;
             pg->timeout = timeout ? timeout : 50;
@@ -5765,7 +5856,10 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     } else if (pg->max_inst != 255 && (DWORD)live >= pg->max_inst) err = ERROR_PIPE_BUSY_;
     else if (open_mode & 0x00080000 /* FILE_FLAG_FIRST_PIPE_INSTANCE */) err = ERROR_ACCESS_DENIED;
     else {
-        for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i) && pg->slots[i].open_mode != access) { err = ERROR_ACCESS_DENIED; break; }
+        for (int i = 0, e = slot_end(n); i < e; i++) {
+            ns_slot *es = ns_slot_at(n, i, false);
+            if (es && es->state != S_FREE && slot_alive(n, i) && es->open_mode != access) { err = ERROR_ACCESS_DENIED; break; }
+        }
         if (!err) {
             std::vector<BYTE> cur_sd;
             if (tt_sd_tail_get(n->fd, PIPE_SD_OFF_, &cur_sd)) {
@@ -5781,7 +5875,17 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         }
     }
     int slot = -1;
-    if (!err) { for (int i = 0; i < NSLOTS && slot < 0; i++) if (!slot_alive(n, i)) slot = i;   /* (S_FREE and alive: writes of a closed instance go on) */ if (slot < 0) err = ERROR_PIPE_BUSY_; }
+    ns_slab *slot_slab = nullptr;
+    if (!err) {
+        for (int i = 0; i < INT_MAX - 1; i++) {
+            if (!slot_alive(n, i)) { slot = i; break; }   /* (S_FREE and alive: writes of a closed instance go on) */
+        }
+        if (slot < 0) err = ERROR_PIPE_BUSY_;
+        else if (slot >= NSLOTS) {
+            slot_slab = ns_slab_get(n, slot / NSLOTS, true);
+            if (!slot_slab) err = 1450;
+        }
+    }
     int inst = -1, ls = -1;
     tt_object *o = nullptr;
     tt_pipe *p = nullptr;
@@ -5815,15 +5919,15 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
         if (inst >= 0) close(inst);
         if (ls >= 0) close(ls);
         if (!bound_sp.empty()) unlink(bound_sp.c_str());
-        if (!live_count(n)) unlink((n->base + ".ns").c_str());
+        if (!live_count(n)) ns_unlink_files(n);
         unguard(n); ns_release(n);
         if (o) tt_object_release(o);
         tt_set_last_error(err);
         return INVALID_HANDLE_VALUE;
     }
     message = pg->pipe_mode & 4;
-    ns_slot *s = &pg->slots[slot];
-    if ((uint32_t)slot >= pg->nslots) pg->nslots = (uint32_t)slot + 1;
+    ns_slot *s = slot < NSLOTS ? &pg->slots[slot] : &slot_slab->slots[slot % NSLOTS];
+    if ((uint32_t)slot >= pg->nslots) __atomic_store_n(&pg->nslots, (uint32_t)slot + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&s->server_pid, (uint32_t)tt_self_pid(), __ATOMIC_RELEASE);
     __atomic_store_n(&s->client_pid, (uint32_t)0, __ATOMIC_RELEASE);
     s->open_mode = access;
@@ -5848,7 +5952,7 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     o->u.file.fd = -1;
     o->u.file.overlapped = (open_mode & 0x40000000) != 0;
     if (o->u.file.overlapped) p->transfer_busy = 1u;   /* Win11 26100 (ntdll:pipe:1117,1754; kernel32:pipe:3206): overlapped server pipe starts non-signaled */
-    p->n = n; p->slot = slot; p->inst_fd = inst; p->listen_fd = ls; p->sock_id = s->sock_id; p->server = true; p->message = message;
+    p->n = n; p->slab = slot_slab; p->slot = slot; p->inst_fd = inst; p->listen_fd = ls; p->sock_id = s->sock_id; p->server = true; p->message = message;
     p->nowait = pipe_mode & 1; p->read_mode = message ? (pipe_mode & 2) : 0; p->name = name;
     o->u.file.pipe = p;
     live_pipe_add(o);
@@ -5916,8 +6020,10 @@ static bool server_bind_listen_locked(tt_pipe *p)
     bool bound = ls >= 0 && fill_addr(a, sp) && !bind(ls, (sockaddr *)&a, sizeof a);
     if (bound && !listen(ls, SOMAXCONN)) {
         p->listen_fd = ls; p->sock_id = id;
-        p->n->pg->slots[p->slot].sock_id = id;
-        __atomic_store_n(&p->n->pg->slots[p->slot].server_pid, me, __ATOMIC_RELEASE);
+        if (ns_slot *sl = slot_of(p)) {
+            sl->sock_id = id;
+            __atomic_store_n(&sl->server_pid, me, __ATOMIC_RELEASE);
+        }
         bump(p->n);
         return true;
     }
@@ -6177,18 +6283,23 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         }
         ns_page *pg = n->pg;
         slot = -1; live = 0; err = 0;
+        ns_slot *best_sl = nullptr;
         for (int i = 0, e = slot_end(n); i < e; i++) {
-            if (!slot_used(n, i)) continue;
+            ns_slot *cand = ns_slot_at(n, i, false);
+            if (!cand || cand->state == S_FREE || !slot_alive(n, i)) continue;
             live++;
             /* the instance listening longest (Windows: FIFO, not the lowest one; seq wraps) */
-            if (pg->slots[i].state == S_LISTENING && (slot < 0 || (int32_t)(pg->slots[i].listen_seq - pg->slots[slot].listen_seq) < 0)) slot = i;
+            if (cand->state == S_LISTENING && (!best_sl || (int32_t)(cand->listen_seq - best_sl->listen_seq) < 0)) {
+                slot = i;
+                best_sl = cand;
+            }
         }
         if (slot < 0) {
             err = live ? ERROR_PIPE_BUSY_ : ERROR_FILE_NOT_FOUND;
             unguard(n);
             break;
         }
-        uint32_t om = pg->slots[slot].open_mode;
+        uint32_t om = best_sl->open_mode;
         if ((rd && !(om & 2u)) || (wr && !(om & 1u))) {
             err = ERROR_ACCESS_DENIED;   /* PIPE_ACCESS_INBOUND/OUTBOUND */
             unguard(n);
@@ -6227,7 +6338,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
                 break;
             }
         }
-        ns_slot *sl = &pg->slots[slot];
+        ns_slot *sl = best_sl;
         message = (pg->pipe_mode & 4) != 0;
         in_size = sl->in_size;
         pending = __atomic_load_n(&sl->accepting, __ATOMIC_ACQUIRE);
@@ -6323,7 +6434,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    p->n = n; p->slot = slot; p->gen = gen; p->message = message; p->name = name;   /* byte read mode until SetNamedPipeHandleState */
+    p->n = n; p->slab = slot >= NSLOTS ? ns_slab_get(n, slot / NSLOTS, false) : nullptr; p->slot = slot; p->gen = gen; p->message = message; p->name = name;   /* byte read mode until SetNamedPipeHandleState */
     p->conn = stashed_conn;
     o->u.file.pipe = p;
     if (pipe_install_conn_fd(o, p, s) < 0) {
@@ -6365,7 +6476,10 @@ static BOOL wait_named_pipe_impl(const WCHAR *wname, DWORD timeout, bool use_def
         if (!first) guard(n);   /* (ns_open_guarded took it the first time) */
         uint32_t seq = __atomic_load_n(&n->pg->seq, __ATOMIC_ACQUIRE);
         int live = 0; bool listening = false;
-        for (int i = 0, e = slot_end(n); i < e; i++) if (slot_used(n, i)) { live++; if (n->pg->slots[i].state == S_LISTENING) listening = true; }
+        for (int i = 0, e = slot_end(n); i < e; i++) {
+            ns_slot *sl = ns_slot_at(n, i, false);
+            if (sl && sl->state != S_FREE && slot_alive(n, i)) { live++; if (sl->state == S_LISTENING) listening = true; }
+        }
         if (first && use_default) timeout = n->pg->timeout ? n->pg->timeout : 50;
         unguard(n);
         if (listening) { ok = TRUE; break; }
@@ -7614,10 +7728,14 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
     p->read_mode = (DWORD)atoi(f[3].c_str()) & (p->message ? 2 : 0);
     if (!f[5].empty()) p->sock_id = (uint32_t)strtoul(f[5].c_str(), NULL, 10);
     if (!f[6].empty()) __atomic_store_n(&p->read_gen, strtoull(f[6].c_str(), NULL, 10), __ATOMIC_RELEASE);
-    if (!f[0].empty() && p->slot >= 0 && p->slot < NSLOTS && ns_base_valid(f[0])) p->n = ns_open(f[0], false);
+    if (!f[0].empty() && p->slot >= 0 && ns_base_valid(f[0])) p->n = ns_open(f[0], false);
+    if (p->n && p->slot >= NSLOTS) {
+        p->slab = ns_slab_get(p->n, p->slot / NSLOTS, false);
+        if (!p->slab) p->slot = -1;
+    }
     if (!p->n) p->slot = -1;
-    if (p->n && p->slot >= 0) {
-        uint32_t om = p->n->pg->slots[p->slot].open_mode;
+    if (ns_slot *isl = slot_of(p)) {
+        uint32_t om = isl->open_mode;
         bool can_rd = p->server ? ((om & 1u) != 0) : ((om & 2u) != 0);
         bool can_wr = p->server ? ((om & 2u) != 0) : ((om & 1u) != 0);
         o->u.file.access = 0x00100080u | (can_rd ? 0x00120089u : 0u) | (can_wr ? 0x00120116u : 0u);
@@ -7627,7 +7745,7 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
         if (bundled_inst_fd >= 0) {
             p->listen_fd = conn_fd;
             p->inst_fd = bundled_inst_fd;
-            if (!p->sock_id && p->n && p->slot >= 0) p->sock_id = p->n->pg->slots[p->slot].sock_id;
+            if (!p->sock_id) { if (ns_slot *isl = slot_of(p)) p->sock_id = isl->sock_id; }
         } else {
             p->inst_fd = conn_fd;
             if (p->n) {
@@ -7711,12 +7829,37 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
                         memcpy(nm, pg->name, sizeof nm);
                         nm[sizeof nm - 1] = '\0';
                         max_inst = pg->max_inst;
-                        uint32_t end = pg->nslots < (uint32_t)NSLOTS ? pg->nslots : (uint32_t)NSLOTS;
-                        for (uint32_t i = 0; i < end; i++) {
+                        uint32_t total = pg->nslots;
+                        uint32_t base_end = total < (uint32_t)NSLOTS ? total : (uint32_t)NSLOTS;
+                        for (uint32_t i = 0; i < base_end; i++) {
                             if (pg->slots[i].state == S_FREE) continue;
                             struct flock f = {};
                             f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = 1 + (off_t)i; f.l_len = 1;
                             if (!fcntl(fd, F_OFD_GETLK, &f) && f.l_type != F_UNLCK) live++;
+                        }
+                        for (uint32_t chunk = 1; chunk * (uint32_t)NSLOTS < total; chunk++) {
+                            std::string sp = p + "." + std::to_string(chunk);
+                            int sfd = open(sp.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+                            if (sfd < 0) continue;
+                            struct stat sst{};
+                            if (!fstat(sfd, &sst) && (size_t)sst.st_size >= sizeof(ns_slab)) {
+                                void *sm = mmap(NULL, sizeof(ns_slab), PROT_READ, MAP_SHARED, sfd, 0);
+                                if (sm != MAP_FAILED) {
+                                    const ns_slab *sb = (const ns_slab *)sm;
+                                    uint32_t lim = total - chunk * (uint32_t)NSLOTS;
+                                    if (lim > (uint32_t)NSLOTS) lim = (uint32_t)NSLOTS;
+                                    for (uint32_t j = 0; j < lim; j++) {
+                                        if (sb->slots[j].state == S_FREE) continue;
+                                        struct flock f = {};
+                                        f.l_type = F_WRLCK; f.l_whence = SEEK_SET;
+                                        f.l_start = 1 + (off_t)(chunk * (uint32_t)NSLOTS + j);
+                                        f.l_len = 1;
+                                        if (!fcntl(fd, F_OFD_GETLK, &f) && f.l_type != F_UNLCK) live++;
+                                    }
+                                    munmap(sm, sizeof(ns_slab));
+                                }
+                            }
+                            close(sfd);
                         }
                     }
                     munmap(m, sizeof(ns_page));

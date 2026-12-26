@@ -1166,7 +1166,6 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     tt::TryBuf up_copy;
     if (optlen) {
         if (!opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-        if (optlen > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
         if (!tt_mem_readable(opt, optlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         if (!up_copy.append(opt, optlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     }
@@ -1207,7 +1206,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->recv_ms = (h->recv_ms == 0 || h->recv_ms == 0xFFFFFFFFu) ? 0 : (long)std::min(h->recv_ms, (DWORD)INT_MAX);
     DWORD rto = resp_timeout(h);
     tt_http_set_resp_timeout(r, (rto == 0 || rto == 0xFFFFFFFFu) ? 0 : (long)std::min(rto, (DWORD)INT_MAX));
-    r->max_resp_hdr = h->max_resp_hdr ? (h->max_resp_hdr > (16u << 20) ? (16u << 20) : (size_t)h->max_resp_hdr) : (1u << 20);
+    r->max_resp_hdr = h->max_resp_hdr ? (size_t)h->max_resp_hdr : (1u << 20);
     r->share = s ? s->share : nullptr;
     r->websocket = h->ws_upgrade;
     r->want_tls = h->secure;
@@ -1263,7 +1262,6 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
     }
     if (optlen) {
         if (!opt) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (optlen > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (!tt_mem_readable(opt, optlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     /* a WebSocket send buffer under 16 bytes cannot hold a frame: Win10+ fails the upgrade request before connecting */
@@ -1349,7 +1347,6 @@ static WINAPI BOOL tt_WinHttpWriteData(void *r, const void *buf, DWORD n, DWORD 
     if (!h) return FALSE;
     if (written && !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n && !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (n > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n && !tt_mem_readable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND); return FALSE; }
     const long send_ms = h->send_ms == ~0u ? 0 : (long)std::min(h->send_ms, (DWORD)INT_MAX);
@@ -2552,7 +2549,6 @@ static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
 #define ERROR_WINHTTP_CONNECTION_ERROR ERROR_WINHTTP(30)
 #define ERROR_WINHTTP_INVALID_SERVER_RESPONSE ERROR_WINHTTP(152)
 #define ERROR_WINHTTP_OPERATION_CANCELLED ERROR_WINHTTP(17)
-static constexpr DWORD MAX_WS_FRAME_LEN = 64u << 20;
 enum ws_type { WS_BINARY_MESSAGE = 0, WS_BINARY_FRAGMENT = 1, WS_UTF8_MESSAGE = 2, WS_UTF8_FRAGMENT = 3, WS_CLOSE = 4 };
 enum { WS_OP_CONT = 0, WS_OP_TEXT = 1, WS_OP_BINARY = 2, WS_OP_CLOSE = 8, WS_OP_PING = 9, WS_OP_PONG = 10 };
 enum { WS_OPEN, WS_SHUTDOWN, WS_CLOSED };   /* WinHttpWebSocketShutdown sent our close; WinHttpWebSocketClose called */
@@ -2647,21 +2643,13 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
     if (len && !buf) return ERROR_INVALID_PARAMETER;
     DWORD err; href h = get_socket(s, &err);
     if (!h) return err;
-    if (len > MAX_WS_FRAME_LEN) return ERROR_NOT_ENOUGH_MEMORY;
-    std::unique_ptr<BYTE, decltype(&free)> snap(nullptr, &free);
-    if (len) {
-        if (!tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
-        BYTE *p = (BYTE *)malloc(len);
-        if (!p) return ERROR_NOT_ENOUGH_MEMORY;
-        memcpy(p, buf, len);
-        snap.reset(p);
-    }
+    if (len && !tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
     ws_use use(h.get());
     if (!use.ok) return 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;
-    if (!h->async) return tt_ws_send_sync(w->conn, type, snap.get(), len);
+    if (!h->async) return tt_ws_send_sync(w->conn, type, buf, len);
     char *f = nullptr; size_t flen = 0; int prev_frag = 0;
-    if (DWORD e = tt_ws_send_async_begin(w->conn, type, snap.get(), len, &f, &flen, &prev_frag)) return e;
+    if (DWORD e = tt_ws_send_async_begin(w->conn, type, buf, len, &f, &flen, &prev_frag)) return e;
     whandle *hp = ref(h.get());
     tt_http_worker *sw = ws_sworker(w);
     if (!sw || !sw->post([hp, w, f, flen, len, type] {
@@ -3632,22 +3620,14 @@ static WINAPI DWORD tt_WinHttpProtocolSend(void *s, uint64_t flags, void *buf, D
 {
     (void)flags;
     if (len && !buf) return ERROR_INVALID_PARAMETER;
-    if (len > MAX_WS_FRAME_LEN) return ERROR_NOT_ENOUGH_MEMORY;
     if (len && !tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
     DWORD err; href h = get_socket(s, &err);
     if (!h) return err;
-    std::unique_ptr<BYTE, decltype(&free)> snap(nullptr, &free);
-    if (len) {
-        BYTE *p = (BYTE *)malloc(len);
-        if (!p) return ERROR_NOT_ENOUGH_MEMORY;
-        memcpy(p, buf, len);
-        snap.reset(p);
-    }
     ws_use use(h.get());
     if (!use.ok || !use.w || !use.w->conn) return 6 /* ERROR_INVALID_HANDLE */;
     bool ok = false;
     if (tt_ws_send_begin(use.w->conn)) {
-        ok = tt_ws_send_all(use.w->conn, snap.get(), len);
+        ok = tt_ws_send_all(use.w->conn, buf, len);
         tt_ws_send_end(use.w->conn);
     }
     return ok ? 0 : ERROR_WINHTTP(30);

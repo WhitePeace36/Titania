@@ -1077,7 +1077,6 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         return 0;
     }
     size_t cap = r->max_resp_hdr ? r->max_resp_hdr : (1u << 20);
-    if (cap > (16u << 20)) cap = (16u << 20);
     bool is_status = len >= 5 && !memcmp(p, "HTTP/", 5);
     bool is_blank = (len == 2 && p[0] == '\r' && p[1] == '\n') || (len == 1 && p[0] == '\n');
     size_t cur_raw = is_status ? 0 : r->raw.size();
@@ -2094,7 +2093,6 @@ bool xfer_submit(tt_http_req *r)
 } // namespace
 
 /* ---- WebSocket connection & shared RFC 6455 framing ---- */
-static constexpr DWORD MAX_WS_FRAME_LEN_ = 64u << 20;
 enum { WS_OP_CONT_ = 0, WS_OP_TEXT_ = 1, WS_OP_BINARY_ = 2, WS_OP_CLOSE_ = 8, WS_OP_PING_ = 9, WS_OP_PONG_ = 10 };
 enum { WS_ST_OPEN_ = 0, WS_ST_SHUTDOWN_ = 1, WS_ST_CLOSED_ = 2 };
 enum { WS_BT_BINARY_MSG_ = 0, WS_BT_BINARY_FRAG_ = 1, WS_BT_UTF8_MSG_ = 2, WS_BT_UTF8_FRAG_ = 3, WS_BT_CLOSE_ = 4 };
@@ -2315,7 +2313,7 @@ static bool ws_read_exact(tt_ws_conn *c, void *p, size_t n)
 }
 static char *tt_ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *flen)
 {
-    char *f = (n <= MAX_WS_FRAME_LEN_ && n <= SIZE_MAX - 14) ? (char *)malloc(n + 14) : nullptr;
+    char *f = (n <= SIZE_MAX - 14) ? (char *)malloc(n + 14) : nullptr;
     if (!f) return nullptr;
     size_t at = 0;
     f[at++] = (char)((fin ? 0x80 : 0) | op);
@@ -2326,7 +2324,7 @@ static char *tt_ws_build_frame(int op, bool fin, const void *p, size_t n, size_t
     if (!tt_getrandom_full(key, sizeof key)) { uint64_t t = tt_qpc_100ns(); memcpy(key, &t, 4); }
     memcpy(f + at, key, 4); at += 4;
     BYTE *d = (BYTE *)f + at;
-    if (n) memcpy(d, p, n);
+    if (n && !tt_peek_copy(d, p, n)) { free(f); return nullptr; }
     uint32_t k32; memcpy(&k32, key, 4);
     uint64_t k64 = (uint64_t)k32 << 32 | k32;
     size_t i = 0;
@@ -2395,14 +2393,39 @@ DWORD tt_ws_send_sync(tt_ws_conn *c, DWORD type, const void *snap, DWORD len)
     if (c->state.load() != WS_ST_OPEN_ || c->close_received) { pthread_mutex_unlock(&c->send_mu); return WS_ERR_INVAL_OP_; }
     if (!ws_type_ok_(c->send_frag, type)) { pthread_mutex_unlock(&c->send_mu); return ERROR_INVALID_PARAMETER; }
     int op = c->send_frag ? WS_OP_CONT_ : text ? WS_OP_TEXT_ : WS_OP_BINARY_;
-    size_t flen; char *f = tt_ws_build_frame(op, fin, snap, len, &flen);
-    if (!f) { pthread_mutex_unlock(&c->send_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    constexpr size_t CHUNK = 64u << 10;   /* multiple of 8 so mask offset repeats at every chunk */
+    char *scratch = nullptr;
+    if (len > 0) {
+        scratch = (char *)malloc(len < CHUNK ? len : CHUNK);
+        if (!scratch) { pthread_mutex_unlock(&c->send_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    }
     c->send_frag = fin ? 0 : (text ? WS_OP_TEXT_ : WS_OP_BINARY_);
     c->sending_.enter();
     pthread_mutex_unlock(&c->send_mu);
-    bool ok = tt_ws_send_all(c, f, flen);
+    char hdr[14];
+    size_t hlen = 0;
+    hdr[hlen++] = (char)((fin ? 0x80 : 0) | op);
+    if (len < 126) hdr[hlen++] = (char)(0x80 | len);
+    else if (len < 65536) { hdr[hlen++] = (char)(0x80 | 126); hdr[hlen++] = (char)(len >> 8); hdr[hlen++] = (char)len; }
+    else { hdr[hlen++] = (char)(0x80 | 127); for (int i = 7; i >= 0; i--) hdr[hlen++] = (char)((uint64_t)len >> (8 * i)); }
+    BYTE key[4];
+    if (!tt_getrandom_full(key, sizeof key)) { uint64_t t = tt_qpc_100ns(); memcpy(key, &t, 4); }
+    memcpy(hdr + hlen, key, 4); hlen += 4;
+    uint32_t k32; memcpy(&k32, key, 4);
+    uint64_t k64 = (uint64_t)k32 << 32 | k32;
+    bool ok = tt_ws_send_all(c, hdr, hlen);
+    for (size_t off = 0; ok && off < len; ) {
+        size_t take = (len - off) < CHUNK ? (len - off) : CHUNK;
+        if (!tt_peek_copy(scratch, (const BYTE *)snap + off, take)) { ok = false; break; }
+        BYTE *d = (BYTE *)scratch;
+        size_t i = 0;
+        for (; i + 8 <= take; i += 8) { uint64_t v; memcpy(&v, d + i, 8); v ^= k64; memcpy(d + i, &v, 8); }
+        for (; i < take; i++) d[i] ^= key[i & 3];
+        ok = tt_ws_send_all(c, scratch, take);
+        off += take;
+    }
+    free(scratch);
     tt_ws_send_end(c);
-    free(f);
     return ok ? 0 : WS_ERR_CONN_;
 }
 DWORD tt_ws_send_async_begin(tt_ws_conn *c, DWORD type, const void *snap, DWORD len, char **out_f, size_t *out_flen, int *out_prev_frag)
@@ -2629,8 +2652,8 @@ static int wait_for_room(tt_http_req *r, size_t c, long send_ms, uint64_t &begin
         /* an answer that came before the body: the writer does not wait any more, but as long as the transfer goes on libcurl may still
          * send all of it before it reads the rest of the answer (HTTR-1) */
         const bool answered = r->headers_done && r->status >= 300 && !r->done;
-        if (unsent(r) <= (wait && !answered ? TT_HTTP_UPLOAD_WAIT : TT_HTTP_UPLOAD_MAX) - c) return 1;
-        if (!wait || (answered && !r->cancel && !r->timed_out)) return -1;
+        if (!wait || answered) return 1;
+        if (c <= TT_HTTP_UPLOAD_WAIT && unsent(r) <= TT_HTTP_UPLOAD_WAIT - c) return 1;
         if (r->cancel) { *why = TT_HTTP_CANCELLED; return -1; }
         if (r->timed_out) { *why = TT_HTTP_TIMEOUT; return -1; }
         if (r->done) {
@@ -2661,8 +2684,8 @@ bool tt_http_write(tt_http_req *r, const void *p, size_t n, long send_ms, tt_htt
     if (!why) why = &none;
     *why = TT_HTTP_OK;
     if (!n) return true;
-    if (!p || n > TT_HTTP_UPLOAD_MAX) return false;
-    size_t csz = n < 16384 ? n : 16384;
+    if (!p) return false;
+    size_t csz = n < 65536 ? n : 65536;
     std::unique_ptr<char[]> chunk(new (std::nothrow) char[csz]);
     if (!chunk) return false;
     uint64_t begin = 0;

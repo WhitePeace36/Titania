@@ -25,6 +25,7 @@
 #include "titania.h"
 #include <new>
 #include "util/handle_rights.h"
+#include "util/named_object.h"
 #include "util/unwind_undo.h"
 #include "nt_io.h"
 #include "util/reg_name.h"
@@ -564,6 +565,8 @@ struct Registry {
         pthread_mutex_t compact_mu = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t compact_cv = PTHREAD_COND_INITIALIZER;
         std::string pending;             /* records of the current write, appended when it ends */
+        struct PendingSet { uint64_t time; u16 path; const Value *val; };
+        std::vector<PendingSet> pending_sets;   /* large OP_SET values streamed in 64 KiB chunks by flush_pending */
         bool pending_folds = false;      /* one of them is for the snapshot (folds_in) */
     } hv[2];
     char boot_id[40] = "";
@@ -1071,6 +1074,93 @@ void add_hex(std::string &s, const std::vector<uint8_t> &d)
     s.resize(at + 2 * d.size());
     for (uint8_t b : d) { s[at++] = hx[b >> 4]; s[at++] = hx[b & 15]; }
 }
+/* Stream value_text() in 64 KiB heap chunks so large values never amplify RAM in logs or snapshots. */
+template <class Emit>
+bool write_value_text_chunked(const Value &val, bool wine, Emit &&emit)
+{
+    constexpr size_t CHUNK = 64u << 10;
+    std::unique_ptr<char[]> buf(new (std::nothrow) char[CHUNK]);
+    if (!buf) return false;
+    size_t pos = 0;
+    auto flush = [&]() -> bool {
+        if (!pos) return true;
+        bool ok = emit(buf.get(), pos);
+        pos = 0;
+        return ok;
+    };
+    auto put = [&](const char *s, size_t n) -> bool {
+        while (n) {
+            size_t avail = CHUNK - pos;
+            if (!avail) { if (!flush()) return false; avail = CHUNK; }
+            size_t take = n < avail ? n : avail;
+            memcpy(buf.get() + pos, s, take);
+            pos += take;
+            s += take;
+            n -= take;
+        }
+        return true;
+    };
+    auto putc_ch = [&](char c) -> bool {
+        if (pos == CHUNK && !flush()) return false;
+        buf[pos++] = c;
+        return true;
+    };
+    char b[32];
+    bool str_type = val.type == REG_SZ || val.type == REG_EXPAND_SZ || (wine && val.type == REG_MULTI_SZ);
+    if (str_type && val.data.size() % 2 == 0 && !val.data.empty() && val.data[val.data.size() - 1] == 0 && val.data[val.data.size() - 2] == 0) {
+        const char *pre = wine ? (val.type == REG_SZ ? "\"" : val.type == REG_EXPAND_SZ ? "str(2):\"" : "str(7):\"")
+                               : (val.type == REG_SZ ? "sz:\"" : "expand:\"");
+        if (!put(pre, strlen(pre))) return false;
+        size_t nu16 = val.data.size() / 2 - 1;
+        if (wine) {
+            for (size_t i = 0; i < nu16; i++) {
+                char16_t c;
+                memcpy(&c, val.data.data() + i * 2, 2);
+                if (c == '\\' || c == '"') { if (!putc_ch('\\') || !putc_ch((char)c)) return false; }
+                else if (c == '\n') { if (!put("\\n", 2)) return false; }
+                else if (c == '\r') { if (!put("\\r", 2)) return false; }
+                else if (c == '\t') { if (!put("\\t", 2)) return false; }
+                else if (c < 0x20 || c > 0x7e) { int n = snprintf(b, sizeof b, "\\x%04x", (unsigned)c); if (!put(b, (size_t)n)) return false; }
+                else { if (!putc_ch((char)c)) return false; }
+            }
+        } else {
+            constexpr size_t U16_STEP = 16u << 10;
+            std::unique_ptr<WCHAR[]> wtmp(new (std::nothrow) WCHAR[U16_STEP]);
+            std::unique_ptr<char[]> u8tmp(new (std::nothrow) char[U16_STEP * 4]);
+            if (!wtmp || !u8tmp) return false;
+            for (size_t off = 0; off < nu16; ) {
+                size_t take = (nu16 - off) < U16_STEP ? (nu16 - off) : U16_STEP;
+                memcpy(wtmp.get(), val.data.data() + off * 2, take * 2);
+                if (off + take < nu16 && take > 1 && wtmp[take - 1] >= 0xD800u && wtmp[take - 1] <= 0xDBFFu) take--;
+                int u8n = tt_utf16_to_utf8(wtmp.get(), (int)take, u8tmp.get(), (int)(U16_STEP * 4));
+                for (int i = 0; i < u8n; i++) {
+                    unsigned char c = (unsigned char)u8tmp[i];
+                    if (c == '\\' || c == '"') { if (!putc_ch('\\') || !putc_ch((char)c)) return false; }
+                    else if (c == '\n') { if (!put("\\n", 2)) return false; }
+                    else if (c < 0x20) { int n = snprintf(b, sizeof b, "\\x%02x", c); if (!put(b, (size_t)n)) return false; }
+                    else { if (!putc_ch((char)c)) return false; }
+                }
+                off += take;
+            }
+        }
+        return putc_ch('"') && flush();
+    }
+    if (val.type == REG_DWORD && val.data.size() == 4) {
+        uint32_t d;
+        memcpy(&d, val.data.data(), 4);
+        int n = snprintf(b, sizeof b, "dword:%08x", d);
+        return put(b, (size_t)n) && flush();
+    }
+    int n = snprintf(b, sizeof b, "hex(%x):", val.type);
+    if (!put(b, (size_t)n)) return false;
+    static const char hx[] = "0123456789abcdef";
+    for (uint8_t v : val.data) {
+        if (pos + 2 > CHUNK && !flush()) return false;
+        buf[pos++] = hx[v >> 4];
+        buf[pos++] = hx[v & 15];
+    }
+    return flush();
+}
 /* a value's data as in the hive file. wine (snapshots): Wine's syntax for strings, which Lutris' parser reads
  * (lutris/util/wine/registry.py get_subkey: "..." and dword: only; it rewrites user.reg before every launch):
  * "..." REG_SZ, str(2):"..." REG_EXPAND_SZ, str(7):"..." REG_MULTI_SZ. Else (log records) Titania's sz:"...",
@@ -1126,12 +1216,106 @@ u16 wine_unescape(const char **p, char delim = '"')
     return out;
 }
 /* a value's string after its opening quote */
-void parse_string(const char *p, Value &v, bool wine)
+bool parse_string(const char *p, Value &v, bool wine)
 {
     Plain t;
-    if (plain_text(&p, '"', t)) { v.data.assign((const uint8_t *)t.b, (const uint8_t *)(t.b + t.n + 1)); return; }
-    u16 str = wine ? wine_unescape(&p) : unescape(&p);
-    v.data.assign((const uint8_t *)str.c_str(), (const uint8_t *)(str.c_str() + str.size() + 1));
+    if (plain_text(&p, '"', t)) { v.data.assign((const uint8_t *)t.b, (const uint8_t *)(t.b + t.n + 1)); return true; }
+    if (wine) {
+        u16 str = wine_unescape(&p);
+        size_t bytes = 0;
+        if (!tt::checked_mul<size_t>(str.size() + 1, 2u, &bytes)) return false;
+        v.data.assign((const uint8_t *)str.c_str(), (const uint8_t *)(str.c_str() + str.size() + 1));
+        return true;
+    }
+    /* Stream-decode log strings directly into v.data (1x RAM instead of 4x unescape+utf16+assign copies). */
+    auto hex_nib = [](char c) -> int { return c >= '0' && c <= '9' ? c - '0' : ((c | 32) >= 'a' && (c | 32) <= 'f') ? (c | 32) - 'a' + 10 : -1; };
+    auto next_byte = [&](const char *&s, unsigned char &out_b) -> bool {
+        if (!*s || *s == '"') return false;
+        if (*s == '\\' && s[1]) {
+            s++;
+            if (*s == 'n') { out_b = '\n'; s++; return true; }
+            int h1, h2;
+            if (*s == 'x' && (h1 = hex_nib(s[1])) >= 0 && (h2 = hex_nib(s[2])) >= 0) {
+                out_b = (unsigned char)((h1 << 4) | h2);
+                s += 3;
+                return true;
+            }
+            out_b = (unsigned char)*s++;
+            return true;
+        }
+        out_b = (unsigned char)*s++;
+        return true;
+    };
+    const char *s = p;
+    size_t nbytes = 0;
+    bool non_ascii = false;
+    unsigned char b = 0;
+    while (next_byte(s, b)) {
+        if (b >= 0x80u) non_ascii = true;
+        nbytes++;
+    }
+    if (!non_ascii) {
+        size_t bytes = 0;
+        if (!tt::checked_add<size_t>(nbytes, 1u, &bytes) || !tt::checked_mul<size_t>(bytes, 2u, &bytes)) return false;
+        if (bytes >= (1u << 20)) {
+            void *volatile probe = malloc(bytes);
+            if (!probe) return false;
+            free(probe);
+        }
+        v.data.resize(bytes);
+        uint8_t *dst = v.data.data();
+        s = p;
+        size_t i = 0;
+        while (next_byte(s, b)) { dst[i++] = b; dst[i++] = 0; }
+        dst[i++] = 0; dst[i++] = 0;
+        return true;
+    }
+    /* Non-ASCII UTF-8: stream in 64 KiB heap chunks so large strings never multiply RAM. */
+    constexpr size_t CHUNK = 64u << 10;
+    std::unique_ptr<char[]> cbuf(new (std::nothrow) char[CHUNK + 8]);
+    if (!cbuf) return false;
+    auto run_chunks = [&](auto &&fn) -> bool {
+        const char *q = p;
+        size_t clen = 0;
+        unsigned char ch = 0;
+        while (next_byte(q, ch)) {
+            if (clen >= CHUNK && (ch & 0xC0u) != 0x80u) {
+                if (!fn(cbuf.get(), clen)) return false;
+                clen = 0;
+            }
+            cbuf[clen++] = (char)ch;
+            if (clen >= CHUNK + 4) {
+                if (!fn(cbuf.get(), clen)) return false;
+                clen = 0;
+            }
+        }
+        return !clen || fn(cbuf.get(), clen);
+    };
+    size_t total_u16 = 0;
+    if (!run_chunks([&](const char *data, size_t n) -> bool {
+        int u = tt_utf8_to_utf16(data, (int)n, nullptr, 0);
+        return u >= 0 && tt::checked_add<size_t>(total_u16, (size_t)u, &total_u16);
+    })) return false;
+    size_t bytes = 0;
+    if (!tt::checked_add<size_t>(total_u16, 1u, &bytes) || !tt::checked_mul<size_t>(bytes, 2u, &bytes)) return false;
+    if (bytes >= (1u << 20)) {
+        void *volatile probe = malloc(bytes);
+        if (!probe) return false;
+        free(probe);
+    }
+    v.data.resize(bytes);
+    size_t wpos = 0;
+    if (!run_chunks([&](const char *data, size_t n) -> bool {
+        size_t rem = total_u16 - wpos;
+        int u = tt_utf8_to_utf16(data, (int)n, (WCHAR *)(v.data.data() + wpos * 2),
+                                 (int)(rem < (size_t)INT_MAX ? rem : (size_t)INT_MAX));
+        if (u < 0) return false;
+        wpos += (size_t)u;
+        return true;
+    })) { v.data.clear(); return false; }
+    v.data[wpos * 2] = 0;
+    v.data[wpos * 2 + 1] = 0;
+    return true;
 }
 /* Titania's value syntax, and Wine's that tools editing the file write (Lutris: "...", dword:; Wine: str:, str(2):,
  * str(7):, hex:, hex(N): with commas) */
@@ -1139,13 +1323,11 @@ bool parse_value(const char *p, Value &v)
 {
     if (p[0] == '"' || !strncmp(p, "str:\"", 5) || !strncmp(p, "str(2):\"", 8) || !strncmp(p, "str(7):\"", 8)) {
         v.type = p[0] == '"' || p[3] == ':' ? REG_SZ : p[4] == '2' ? REG_EXPAND_SZ : REG_MULTI_SZ;
-        parse_string(strchr(p, '"') + 1, v, true);
-        return true;
+        return parse_string(strchr(p, '"') + 1, v, true);
     }
     if (!strncmp(p, "sz:\"", 4) || !strncmp(p, "expand:\"", 8)) {
         v.type = p[0] == 's' ? REG_SZ : REG_EXPAND_SZ;
-        parse_string(strchr(p, '"') + 1, v, false);
-        return true;
+        return parse_string(strchr(p, '"') + 1, v, false);
     }
     if (!strncmp(p, "dword:", 6)) {
         v.type = REG_DWORD;
@@ -1209,7 +1391,12 @@ void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t
         if (!k->cls.empty()) fprintf(f, "#class=\"%s\"\n", wine_escape(k->cls).c_str());   /* as in Wine's files */
         if (k->link) fprintf(f, "#link\n");   /* as in Wine's files */
         if (!k->sd.empty()) fprintf(f, "#sd=%s\n", sd_text(k->sd, k->sd_dyn).c_str());
-        for (const Value *v : in_order(k->values)) fprintf(f, "\"%s\"=%s\n", escape(v->name).c_str(), value_text(*v, true).c_str());
+        for (const Value *v : in_order(k->values)) {
+            fprintf(f, "\"%s\"=", escape(v->name).c_str());
+            if (!write_value_text_chunked(*v, true, [&](const char *p, size_t n) { return fwrite(p, 1, n, f) == n; }))
+                fputc('\n', f);   /* ferror(f) checked by caller */
+            else fputc('\n', f);
+        }
     }
     for (auto &c : k->children) write_key(f, c.second, path.empty() ? c.second->name : path + u"\\" + c.second->name, keep_vol);
 }
@@ -1260,7 +1447,7 @@ bool parse_op(const char *p, Op &op)
 void strip_builtin_for_apply(Key *hit);
 /* replay one record onto a tree: the live one (handles keep their nodes, watchers are told) or a
  * private one (a snapshot being built); reg.loading is set */
-void apply(Key *root, const Op &op, bool live)
+void apply(Key *root, Op &op, bool live)
 {
     u16 path = path_of(op.path);
     const char16_t *p = path.c_str();
@@ -1306,7 +1493,7 @@ void apply(Key *root, const Op &op, bool live)
         u16 l = lower(op.val.name);
         auto it = k->values.find(l);
         const bool same = it != k->values.end() && it->second.type == op.val.type && it->second.data == op.val.data, as_it_is = same && it->second.name == op.val.name;
-        k->values.set(l, op.val); k->write_time = op.time;
+        k->values.set(l, std::move(op.val)); k->write_time = op.time;
         if (live && !as_it_is) notify(k, NOTIFY_LAST_SET, same);
         break;
     }
@@ -1425,7 +1612,7 @@ static RawText *read_file_raw(FILE *f, int *err)
 {
     int fd = fileno(f);
     struct stat st;
-    if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 && (uint64_t)st.st_size <= (256ULL << 20)) {
+    if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 && (uint64_t)st.st_size <= SIZE_MAX - 1) {
         size_t sz = (size_t)st.st_size;
         RawText *rt = raw_text_alloc(sz);
         if (!rt) { if (err) *err = ENOMEM; return nullptr; }
@@ -1687,23 +1874,26 @@ bool parse_log_header(const char *s, uint64_t *epoch, bool *this_boot)
     return true;
 }
 /* the complete lines in buf[0, len) as records (header lines skipped); the bytes consumed */
-size_t apply_records(Key *root, const char *buf, size_t len, bool live)
+size_t apply_records(Key *root, char *buf, size_t len, bool live)
 {
     size_t done = 0;
-    std::string line;
     while (done < len) {
-        const char *nl = (const char *)memchr(buf + done, '\n', len - done);
+        char *nl = (char *)memchr(buf + done, '\n', len - done);
         if (!nl) break;   /* a record still being written: next time */
-        line.assign(buf + done, (size_t)(nl - (buf + done)));
-        done = (size_t)(nl - buf) + 1;
+        *nl = '\0';
         Op op;
-        if (parse_op(line.c_str(), op)) apply(root, op, live);
+        if (parse_op(buf + done, op)) apply(root, op, live);
+        *nl = '\n';
+        done = (size_t)(nl - buf) + 1;
     }
     return done;
 }
 std::string read_from(int fd, off_t off, int *err = nullptr)
 {
     std::string s;
+    struct stat st{};
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > off && (uint64_t)(st.st_size - off) <= SIZE_MAX)
+        s.reserve((size_t)(st.st_size - off));
     std::vector<char> b(65536);
     ssize_t n;
     while ((n = pread(fd, b.data(), b.size(), off)) > 0 || (n < 0 && errno == EINTR)) if (n > 0) { s.append(b.data(), (size_t)n); off += n; }
@@ -2158,9 +2348,14 @@ void read_failed(int hive, int err)
 }
 /* the log size of the next compaction: the snapshot's own size at least, or a large hive is written again and again */
 void set_limit(Registry::Hive &h, off_t base) { h.base = base; h.compact_at = base + std::max(COMPACT_AT, h.snap.size); h.big = 0; }
-/* one record can be larger than the limit: eight as large as that one have room (up to 32 MB), or each write of a large value
- * wrote the whole hive too, and waited for the disk */
-bool full(const Registry::Hive &h) { return h.log_off >= std::max(h.compact_at, std::min(8 * h.big, 32 * COMPACT_AT)); }
+/* one record can be larger than the limit: eight as large as that one have room (up to 32 MB, or 2x a single
+ * huge record so writing one large value does not immediately reload & rewrite the whole hive) */
+bool full(const Registry::Hive &h)
+{
+    off_t cap = std::max(32 * COMPACT_AT, h.big <= (std::numeric_limits<off_t>::max() / 2) ? 2 * h.big : h.big);
+    off_t want = h.big <= (std::numeric_limits<off_t>::max() / 8) ? 8 * h.big : cap;
+    return h.log_off >= std::max(h.compact_at, std::min(want, cap));
+}
 /* take the files' state as the live tree (another process compacted, or first load) */
 void reload(int hive)
 {
@@ -2423,13 +2618,37 @@ LONG flush_pending(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
     std::string recs; recs.swap(h.pending);
+    std::vector<Registry::Hive::PendingSet> sets; sets.swap(h.pending_sets);
     const bool folds = std::exchange(h.pending_folds, false);
     off_t at = -1;
+    off_t total_written = 0;
     int err = 0;
-    if (!recs.empty()) {
+    if (!recs.empty() || !sets.empty()) {
         err = h.lock_err ? h.lock_err : h.load_err ? h.load_err : ensure_log(hive);
         if (!err) err = h.log_ro;
-        if (!err) { at = h.log_off; if (!write_all(h.log_fd, recs)) err = errno; }
+        if (!err) {
+            at = h.log_off;
+            if (!recs.empty()) {
+                if (!write_all(h.log_fd, recs)) err = errno;
+                else total_written += (off_t)recs.size();
+            }
+            for (const auto &ps : sets) {
+                if (err) break;
+                char head[48];
+                snprintf(head, sizeof head, "S %llu \"", (unsigned long long)ps.time);
+                std::string pre = head + escape(ps.path) + "\" \"" + escape(ps.val->name) + "\"=";
+                if (!write_all(h.log_fd, pre)) { err = errno; break; }
+                total_written += (off_t)pre.size();
+                bool wok = write_value_text_chunked(*ps.val, false, [&](const char *p, size_t n) {
+                    if (!tt_write_all_fd(h.log_fd, p, n)) return false;
+                    total_written += (off_t)n;
+                    return true;
+                });
+                if (!wok) { err = errno ? errno : ENOMEM; break; }
+                if (!tt_write_all_fd(h.log_fd, "\n", 1)) { err = errno; break; }
+                total_written += 1;
+            }
+        }
     }
     bool saved = false;
     if (!err) err = save_mounts(&saved);
@@ -2441,10 +2660,10 @@ LONG flush_pending(int hive)
         return save_error(err);
     }
     if (at < 0) { if (saved) bump(hive); return ERROR_SUCCESS; }
-    h.log_off = at + (off_t)recs.size();
+    h.log_off = at + total_written;
     h.logged = true; h.wrote |= folds; h.wrote_dev = h.log_dev; h.wrote_ino = h.log_ino;
     bump(hive);
-    h.big = std::max(h.big, (off_t)recs.size());
+    h.big = std::max(h.big, total_written);
     /* a compaction that fails loses nothing, the log has it all: tried again when it has grown as much again */
     if (full(h) && !compact(hive)) h.compact_at = h.log_off + COMPACT_AT;
     return ERROR_SUCCESS;
@@ -4438,7 +4657,7 @@ Key *key_of_ro(RegRdLock &l, HANDLE h, int *view = nullptr, Cr *cr = nullptr, bo
     return ret;
 }
 
-HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0, bool already_ref = false)
+HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0, bool already_ref = false, bool inherit = false)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     if (!o) { if (already_ref) key_unref_deferred(k); return nullptr; }   /* out of memory: the caller's ERROR_NO_SYSTEM_RESOURCES, as a full handle table */
@@ -4459,13 +4678,13 @@ HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0, bool already
         }
     }
     if (k && k->mounted) mount_handle_acquire(o, k);
-    HANDLE h = tt_handle_alloc_access(o, access);
+    HANDLE h = tt_handle_alloc_counted(o, access, inherit, /*counted=*/false);
     if (!h) tt_object_release(o);   /* a full handle table: nullptr, the caller's ERROR_NO_SYSTEM_RESOURCES (Windows: STATUS_INSUFFICIENT_RESOURCES; bug: leaked, success with no handle) */
     return h;
 }
 /* a key opened through HKEY_CLASSES_ROOT: its value has bit 1 set ((h & 3) == 2, Windows; Wine's
  * test_classesroot_mask), the tag bits every handle lookup ignores */
-HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0, uint32_t kb = key_births, bool already_ref = false)
+HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0, uint32_t kb = key_births, bool already_ref = false, bool inherit = false)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     if (!o) { if (already_ref) { key_unref_deferred(user); key_unref_deferred(mach); } return nullptr; }   /* (as new_handle) */
@@ -4476,7 +4695,7 @@ HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0, uint32_t 
     o->u.key.cr_user = user != nullptr;   /* the half it is opened on: the user's when it has one */
     o->u.key.cr_gen = kb;
     if (user || mach) { if (!already_ref) { key_ref(user); key_ref(mach); } o->u.key.watched = true; }
-    HANDLE h = tt_handle_alloc_access(o, access);
+    HANDLE h = tt_handle_alloc_counted(o, access, inherit, /*counted=*/false);
     if (!h) tt_object_release(o);
     return h ? (HANDLE)((uintptr_t)h | 2) : h;
 }
@@ -5197,14 +5416,48 @@ std::vector<uint8_t> to_ansi(const std::vector<uint8_t> &w)
     tt_utf16_to_acp((const WCHAR *)w.data(), (int)n, (char *)out.data(), need);
     return out;
 }
-std::vector<uint8_t> from_ansi(const BYTE *d, DWORD len)
+bool from_ansi_try(const BYTE *d, DWORD len, std::vector<uint8_t> &out)
 {
-    std::vector<uint8_t> out;
-    if (!len) return out;
-    int need = tt_acp_to_utf16((const char *)d, (int)len, nullptr, 0);
-    out.resize(need * 2);
-    tt_acp_to_utf16((const char *)d, (int)len, (WCHAR *)out.data(), need);
-    return out;
+    out.clear();
+    if (!len) return true;
+    size_t total_u16 = 0;
+    if (len <= (DWORD)INT_MAX) {
+        int need = tt_acp_to_utf16((const char *)d, (int)len, nullptr, 0);
+        if (need < 0) return false;
+        total_u16 = (size_t)need;
+    } else {
+        constexpr DWORD CHUNK = 16u << 20;
+        for (DWORD off = 0; off < len; ) {
+            DWORD take = (len - off) < CHUNK ? (len - off) : CHUNK;
+            int need = tt_acp_to_utf16((const char *)d + off, (int)take, nullptr, 0);
+            if (need < 0 || !tt::checked_add<size_t>(total_u16, (size_t)need, &total_u16)) return false;
+            off += take;
+        }
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul<size_t>(total_u16, 2u, &bytes)) return false;
+    if (bytes >= (1u << 20)) {
+        void *volatile probe = malloc(bytes);
+        if (!probe) return false;
+        free(probe);
+    }
+    out.resize(bytes);
+    if (len <= (DWORD)INT_MAX) {
+        tt_acp_to_utf16((const char *)d, (int)len, (WCHAR *)out.data(), (int)total_u16);
+    } else {
+        constexpr DWORD CHUNK = 16u << 20;
+        size_t wpos = 0;
+        for (DWORD off = 0; off < len; ) {
+            DWORD take = (len - off) < CHUNK ? (len - off) : CHUNK;
+            size_t rem = total_u16 - wpos;
+            int need = tt_acp_to_utf16((const char *)d + off, (int)take, (WCHAR *)(out.data() + wpos * 2),
+                                       (int)(rem < (size_t)INT_MAX ? rem : (size_t)INT_MAX));
+            if (need < 0) { out.clear(); return false; }
+            wpos += (size_t)need;
+            off += take;
+        }
+    }
+    return true;
 }
 
 /* copy value data out with Windows' size semantics; ansi: for an A function (data converted already) */
@@ -5550,7 +5803,7 @@ int existing_depth(Key *p, const char16_t *sub, int view)
  * merged view on Windows, skips it); RegOpenKeyEx of a predefined key without a subkey returns the
  * predefined key itself; a non-volatile key cannot be created below a volatile one. */
 LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, DWORD opt, DWORD sam,
-                   const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr)
+                   const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr, bool inherit = false)
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) { *out = nullptr; return ERROR_INVALID_PARAMETER; }
@@ -5608,7 +5861,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             uint32_t kb = key_births;
             if (cr.on) { key_ref(cr.user); key_ref(cr.mach); } else key_ref(p);
             if (mounts.empty() && !p->mounted) l.unlock();
-            *out = cr.on ? new_cr_handle(cr.user, cr.mach, view, g, kb, true) : new_handle(p, view, g, true);
+            *out = cr.on ? new_cr_handle(cr.user, cr.mach, view, g, kb, true, inherit) : new_handle(p, view, g, true, inherit);
             return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
     }
@@ -5642,7 +5895,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             uint32_t kb = key_births;
             key_ref(u); key_ref(m);
             if (mounts.empty() && !(u && u->mounted) && !(m && m->mounted)) l.unlock();
-            *out = new_cr_handle(u, m, view, g, kb, true);
+            *out = new_cr_handle(u, m, view, g, kb, true, inherit);
             return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
         if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
@@ -5651,7 +5904,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         if (!r) r = grant(k, created, &g);
         if (r) { *out = nullptr; return r; }
         if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
-        *out = user ? new_cr_handle(k, nullptr, view, g) : new_cr_handle(nullptr, k, view, g);
+        *out = user ? new_cr_handle(k, nullptr, view, g, key_births, false, inherit) : new_cr_handle(nullptr, k, view, g, key_births, false, inherit);
         return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
     }
     r = find_key(p, sub, view, create, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls, p_acc);
@@ -5679,7 +5932,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     }
     key_ref(k);
     if (mounts.empty() && !k->mounted) l.unlock();
-    *out = new_handle(k, view, g, true);
+    *out = new_handle(k, view, g, true, inherit);
     return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
 bool is_performance(HANDLE h);
@@ -5783,7 +6036,7 @@ static void fonts_open(HANDLE parent, const char16_t *sub)
 /* ... and a key a program looks for a Microsoft runtime with (src/redist.cpp: WebView2Loader's EdgeUpdate key)
  * that is not there may start that runtime's install; outside the registry lock */
 LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, DWORD opt = 0, DWORD sam = 0,
-              const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr)
+              const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr, bool inherit = false)
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     if (is_performance(parent) && (create || sub)) return performance_key(parent, ERROR_INVALID_HANDLE);
@@ -5792,7 +6045,7 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
     fonts_open(parent, sub);
     HANDLE h = nullptr;   /* the program's variables are written without the lock */
     DWORD d = 0;
-    LONG r = open_key_impl(parent, sub, create, &h, &d, opt, sam, init_sd, init_sd_dyn, cls);
+    LONG r = open_key_impl(parent, sub, create, &h, &d, opt, sam, init_sd, init_sd_dyn, cls, inherit);
     *out = h;
     if (disp && (!r || d)) *disp = d;   /* d of a failed create: see find_key's CHILD_MUST_BE_VOLATILE */
     if (r == ERROR_FILE_NOT_FOUND && !create && sub && *sub) {
@@ -6061,21 +6314,16 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     /* the program's data is read before the lock is taken (copy_user says why) */
     Value v; v.name = name ? name_of(name) : u16(); v.type = type;
     if (v.name.size() > 16383) return ERROR_INVALID_PARAMETER;
-    /* the containers below end the process when there is no room: cap above what a Windows hive can hold (512 MiB;
-     * regf big-data < 1 GiB) and pre-flight the 8x value+log amplification on both x64 and i386. shortcut: another thread
-     * can take the room meanwhile; fail-able buffers if that is ever seen */
-    if (len >= 1u << 20) {
-        constexpr size_t REG_MAX_VAL = 512u << 20;
-        const size_t raw = ansi && is_string_type(type) && (size_t)len <= SIZE_MAX / 2 ? (size_t)len * 2 : (size_t)len;
-        if (len > REG_MAX_VAL || raw > REG_MAX_VAL || raw > SIZE_MAX / 8)
-            return ERROR_NO_SYSTEM_RESOURCES;
-        void *volatile room[] = { malloc(4 * raw), malloc(2 * raw), malloc(raw), malloc(raw) };   /* (volatile: the compiler leaves them out else) */
-        const bool ok = room[0] && room[1] && room[2] && room[3];
-        for (void *q : room) free(q);
-        if (!ok) return ERROR_NO_SYSTEM_RESOURCES;
+    if (ansi && is_string_type(type)) {
+        if (!from_ansi_try(data, len, v.data)) return ERROR_NO_SYSTEM_RESOURCES;
+    } else if (len) {
+        if (len >= (1u << 20)) {
+            void *volatile probe = malloc(len);
+            if (!probe) return ERROR_NO_SYSTEM_RESOURCES;
+            free(probe);
+        }
+        v.data.assign(data, data + len);
     }
-    if (ansi && is_string_type(type)) v.data = from_ansi(data, len);
-    else if (len) v.data.assign(data, data + len);
     u16 ln = lower(v.name);
     RegLock l;
     DWORD h_acc = 0;
@@ -6090,8 +6338,29 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     /* stored as given, also without a terminator (Windows); readers that need one (RegGetValue) add it */
     uint64_t was = k->write_time;
     const bool same = value_is(k, ln, type, v.data.data(), v.data.size());
-    record(OP_SET, k, &v);   /* also when it is the same: memory can be older than the files (another tool wrote them, they cannot be read) */
-    std::optional<Value> old = k->values.set(ln, std::move(v));
+    std::optional<Value> old;
+    if (v.data.size() >= (64u << 10) && reg.hv[k->hive].ex_depth == 1 && !reg.loading) {
+        /* Stream large OP_SET directly from stored Value in flush_pending (zero Op copy, 64 KiB log RAM). */
+        mark_dirty(k);
+        __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);
+        uint64_t ts = now_ft();
+        k->write_time = ts;
+        int hive = k->hive;
+        u16 path;
+        bool has_path = key_path(k, &hive, &path);
+        bool folds = has_path && (reg.hv[hive].pending_folds || folds_in(OP_SET, k, &v));
+        old = k->values.set(ln, std::move(v));
+        if (has_path) {
+            auto it = k->values.find(ln);
+            if (it != k->values.end()) {
+                reg.hv[hive].pending_sets.push_back({ ts, std::move(path), &it->second });
+                reg.hv[hive].pending_folds = folds;
+            }
+        }
+    } else {
+        record(OP_SET, k, &v);   /* also when it is the same: memory can be older than the files (another tool wrote them, they cannot be read) */
+        old = k->values.set(ln, std::move(v));
+    }
     touch(k);
     if (LONG e = t.commit()) {
         k->values.put_back(ln, std::move(old)); k->write_time = was;
@@ -6992,7 +7261,7 @@ LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool 
     uint8_t head[18] = {};
     size_t got = fread(head, 1, sizeof head, f);
     if (got >= 4 && tt_regf_is_regf(head, got)) {
-        if (st.st_size < (off_t)(TT_REGF_HDR_SIZE + 0x1000u) || st.st_size > (off_t)(256u * 1024u * 1024u)) {
+        if (st.st_size < (off_t)(TT_REGF_HDR_SIZE + 0x1000u) || (uint64_t)st.st_size > SIZE_MAX) {
             fclose(f);
             return 1009 /* ERROR_BADDB */;
         }
@@ -8745,18 +9014,20 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
         return (LONG)e;
     }
     if (opt & REG_OPTION_BACKUP_RESTORE) sam = (sam & (KEY_WOW64_32KEY | KEY_WOW64_64KEY)) | 0x02000000 /* MAXIMUM_ALLOWED */;
+    if (!out) return ERROR_INVALID_PARAMETER;
     std::vector<uint8_t> init_sd;
     bool init_sd_dyn = false;
     bool has_sd = sa_p && tt_key_creation_sd(sa_p, &init_sd, &init_sd_dyn);
-    LONG r = open_key(k, sub, true, out, denied ? NULL : disp, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
-    if (denied && !r) { tt_RegCloseKey(*out); *out = NULL; return ERROR_ACCESS_DENIED; }
+    const bool inherit = sa_p && tt_sa_inherit(sa_p);
+    HANDLE h = NULL;
+    LONG r = open_key(k, sub, true, &h, denied ? NULL : disp, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls, inherit);
+    if (denied && !r) { tt_RegCloseKey(h); *out = NULL; return ERROR_ACCESS_DENIED; }
+    *out = h;
     if (made && r == ERROR_FILE_NOT_FOUND) return ERROR_ACCESS_DENIED;
     if (win32 && r == 1314 && e) {
         if (denied) return ERROR_ACCESS_DENIED;
         if (disp) *disp = 2;
     }
-    if (r || !out || !*out || !sa_p) return r;
-    if (tt_sa_inherit(sa_p) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)

@@ -53,7 +53,6 @@ constexpr DWORD PVK_SALT_LEN_             = 16u;
 constexpr size_t PVK_HDR_SIZE_            = 24u;
 constexpr size_t MAX_PVK_BYTES_           = 2u * 1024u * 1024u;
 constexpr size_t MAX_PVK_SALT_            = 1024u;
-constexpr size_t MAX_PE_SIGN_BYTES_       = 128u * 1024u * 1024u;
 constexpr size_t MAX_STR_PROBE_           = 4096u;
 
 constexpr DWORD PRIVATEKEYBLOB_           = 7u;
@@ -300,61 +299,6 @@ bool read_win_handle(HANDLE hFile, std::vector<uint8_t> &out, size_t max_bytes)
     }
     explicit_bzero(chunk, sizeof chunk);
     return true;
-}
-
-bool read_win_file_nofollow_try(const WCHAR *win_path, tt::TryBuf &out, size_t max_bytes)
-{
-    if (!win_path) return false;
-    std::vector<WCHAR> wcopy;
-    if (!read_safe_wstr(win_path, wcopy) || wcopy.size() <= 1) return false;
-    std::string u8 = w2u(wcopy.data());
-    char *unix_path = tt_win_to_unix(u8.c_str());
-    if (!unix_path) return false;
-    struct stat st{};
-    int fd = tt_open_regular_ro(unix_path, &st, true);
-    free(unix_path);
-    if (fd < 0) return false;
-    if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) { close(fd); return false; }
-    uint8_t chunk[16384];
-    bool ok = true;
-    for (;;) {
-        ssize_t r = tt_read_some_fd(fd, chunk, sizeof chunk);
-        if (r < 0) { ok = false; break; }
-        if (r == 0) break;
-        size_t next_sz = 0;
-        if (!tt::checked_add(out.size(), (size_t)r, &next_sz) || next_sz > max_bytes ||
-            !out.append(chunk, (size_t)r)) { ok = false; break; }
-    }
-    close(fd);
-    return ok;
-}
-
-bool read_win_handle_all_bounded_try(HANDLE hFile, tt::TryBuf &out, size_t max_bytes)
-{
-    if (!hFile || hFile == (HANDLE)(intptr_t)-1) return false;
-    typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
-    typedef BOOL (WINAPI *readfile_t)(HANDLE, void *, DWORD, DWORD *, void *);
-    auto pseek = (seek_t)tt_builtin_lookup("kernel32", "SetFilePointer");
-    auto rf = (readfile_t)tt_builtin_lookup("kernel32", "ReadFile");
-    if (!pseek || !rf) return false;
-    LONG hi = 0;
-    DWORD old_lo = pseek(hFile, 0, &hi, 1 /* FILE_CURRENT */);
-    bool have_pos = !(old_lo == 0xFFFFFFFFu && tt_get_last_error() != 0);
-    if (pseek(hFile, 0, nullptr, 0 /* FILE_BEGIN */) == 0xFFFFFFFFu && tt_get_last_error() != 0)
-        return false;
-    uint8_t chunk[8192];
-    bool ok = true;
-    for (;;) {
-        DWORD got = 0;
-        if (!rf(hFile, chunk, sizeof chunk, &got, nullptr)) { ok = false; break; }
-        if (got == 0) break;
-        size_t next_sz = 0;
-        if (!tt::checked_add(out.size(), (size_t)got, &next_sz) || next_sz > max_bytes ||
-            !out.append(chunk, got)) { ok = false; break; }
-    }
-    explicit_bzero(chunk, sizeof chunk);
-    if (have_pos) pseek(hFile, (LONG)old_lo, &hi, 0 /* FILE_BEGIN */);
-    return ok;
 }
 
 bool check_win_path_regular_nofollow(const WCHAR *win_path)
@@ -1667,6 +1611,8 @@ static WINAPI HRESULT tt_SignerSignEx(
     if (!md) { cleanup_prov(); cleanup_certs(); return (HRESULT)NTE_BAD_ALGID_; }
 
     tt::TryBuf subj_bytes;
+    cr::SubjectFd subj_fd;
+    bool use_fd = false;
     bool is_pe = false;
     HANDLE target_file_handle = nullptr;
     bool close_target_handle = false;
@@ -1680,7 +1626,7 @@ static WINAPI HRESULT tt_SignerSignEx(
         SIGNER_FILE_INFO_ *fi = pSubjectInfo->pSignerFileInfo;
         if (fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1) {
             target_file_handle = fi->hFile;
-            if (!read_win_handle_all_bounded_try(target_file_handle, subj_bytes, MAX_PE_SIGN_BYTES_)) {
+            if (!subj_fd.open_handle(target_file_handle)) {
                 cleanup_prov();
                 cleanup_certs();
                 return hresult_from_err(ERROR_READ_FAULT_);
@@ -1709,7 +1655,7 @@ static WINAPI HRESULT tt_SignerSignEx(
                 return hr;
             }
             close_target_handle = true;
-            if (!read_win_handle_all_bounded_try(target_file_handle, subj_bytes, MAX_PE_SIGN_BYTES_)) {
+            if (!subj_fd.open_handle(target_file_handle)) {
                 typedef BOOL (WINAPI *ch_t)(HANDLE);
                 auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
                 if (ch) ch(target_file_handle);
@@ -1722,7 +1668,8 @@ static WINAPI HRESULT tt_SignerSignEx(
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
         }
-        is_pe = is_pe_file(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() });
+        use_fd = true;
+        is_pe = is_pe_fd(subj_fd.fd, subj_fd.size);
     } else if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_BLOB_) {
         SIGNER_BLOB_INFO_ *pbi = pSubjectInfo->pSignerBlobInfo;
         if (!pbi || !tt_mem_readable(pbi, sizeof(SIGNER_BLOB_INFO_))) {
@@ -1732,7 +1679,7 @@ static WINAPI HRESULT tt_SignerSignEx(
         }
         SIGNER_BLOB_INFO_ bi;
         memcpy(&bi, pbi, sizeof bi);
-        if (bi.cbBlob > MAX_PE_SIGN_BYTES_ || (bi.cbBlob && (!bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)))) {
+        if (bi.cbBlob && (!bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob))) {
             cleanup_prov();
             cleanup_certs();
             return (HRESULT)E_INVALIDARG_;
@@ -1750,6 +1697,7 @@ static WINAPI HRESULT tt_SignerSignEx(
     }
 
     auto cleanup_handle = [&]() {
+        subj_fd.reset();
         if (close_target_handle && target_file_handle) {
             typedef BOOL (WINAPI *ch_t)(HANDLE);
             auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
@@ -1760,7 +1708,20 @@ static WINAPI HRESULT tt_SignerSignEx(
     };
 
     std::vector<uint8_t> digest;
-    if (is_pe) {
+    if (use_fd) {
+        if (is_pe) {
+            if (!pe_image_hash_fd(subj_fd.fd, subj_fd.size, md, digest, false)) {
+                cleanup_handle(); cleanup_prov(); cleanup_certs();
+                return (HRESULT)E_BAD_ENCODE;
+            }
+        } else {
+            if (!raw_file_hash_fd(subj_fd.fd, subj_fd.size, md, digest)) {
+                cleanup_handle(); cleanup_prov(); cleanup_certs();
+                return E_FAIL_;
+            }
+        }
+        subj_fd.reset();
+    } else if (is_pe) {
         if (!pe_image_hash_any(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() }, md, digest, false)) {
             cleanup_handle(); cleanup_prov(); cleanup_certs();
             return (HRESULT)E_BAD_ENCODE;
@@ -1788,7 +1749,7 @@ static WINAPI HRESULT tt_SignerSignEx(
     /* 5. Embed PKCS#7 into PE file via imagehlp!ImageAddCertificate */
     if (target_file_handle && is_pe) {
         size_t cert_total = 0;
-        if (!tt::checked_add<size_t>(8u, pkcs7.size(), &cert_total) || cert_total > MAX_PE_SIGN_BYTES_) {
+        if (!tt::checked_add<size_t>(8u, pkcs7.size(), &cert_total) || cert_total > UINT32_MAX) {
             cleanup_handle(); cleanup_prov(); cleanup_certs();
             return E_OUTOFMEMORY_;
         }
@@ -1860,17 +1821,35 @@ static WINAPI HRESULT tt_SignerCreateTimeStampRequest(
     if (pbTimeStampRequest && *pcbTimeStampRequest && !tt_mem_writable(pbTimeStampRequest, *pcbTimeStampRequest))
         return (HRESULT)E_INVALIDARG_;
 
-    tt::TryBuf subj_bytes;
+    tt::TryBuf sig_buf;
+    std::vector<uint8_t> sig_der;
+    const unsigned char *sig_ptr = nullptr;
+    size_t sig_len = 0;
     if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_FILE_ &&
         pSubjectInfo->pSignerFileInfo && tt_mem_readable(pSubjectInfo->pSignerFileInfo, sizeof(SIGNER_FILE_INFO_))) {
         SIGNER_FILE_INFO_ *fi = pSubjectInfo->pSignerFileInfo;
+        cr::SubjectFd sf;
         if (fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1) {
-            if (!read_win_handle_all_bounded_try(fi->hFile, subj_bytes, MAX_PE_SIGN_BYTES_)) return hresult_from_err(ERROR_READ_FAULT_);
+            if (!sf.open_handle(fi->hFile)) return hresult_from_err(ERROR_READ_FAULT_);
         } else if (fi->pwszFileName) {
-            if (!read_win_file_nofollow_try(fi->pwszFileName, subj_bytes, MAX_PE_SIGN_BYTES_))
+            std::vector<WCHAR> wpath;
+            if (!read_safe_wstr(fi->pwszFileName, wpath) || wpath.size() <= 1 ||
+                !check_win_path_regular_nofollow(wpath.data()) || !sf.open_w(wpath.data()))
                 return hresult_from_err(ERROR_FILE_NOT_FOUND_);
         } else {
             return (HRESULT)E_INVALIDARG_;
+        }
+        if (is_pe_fd(sf.fd, sf.size)) {
+            if (!pe_signature_fd(sf.fd, sf.size, nullptr, nullptr, nullptr, &sig_buf) || !sig_buf.size())
+                return TRUST_E_NOSIGNATURE_HR;
+            sig_ptr = (const unsigned char *)sig_buf.data();
+            sig_len = sig_buf.size();
+        } else {
+            FileView fv;
+            if (!fv.map_fd(sf.fd) || !file_signature(fv, &sig_der) || sig_der.empty())
+                return TRUST_E_NOSIGNATURE_HR;
+            sig_ptr = sig_der.data();
+            sig_len = sig_der.size();
         }
     } else if (pSubjectInfo->dwSubjectChoice == SIGNER_SUBJECT_BLOB_) {
         SIGNER_BLOB_INFO_ *pbi = pSubjectInfo->pSignerBlobInfo;
@@ -1878,20 +1857,21 @@ static WINAPI HRESULT tt_SignerCreateTimeStampRequest(
             return (HRESULT)E_INVALIDARG_;
         SIGNER_BLOB_INFO_ bi;
         memcpy(&bi, pbi, sizeof bi);
-        if (bi.cbBlob > MAX_PE_SIGN_BYTES_ || (bi.cbBlob && (!bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob))))
+        if (bi.cbBlob && (!bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)))
             return (HRESULT)E_INVALIDARG_;
+        tt::TryBuf subj_bytes;
         if (bi.cbBlob && !subj_bytes.append(bi.pbBlob, bi.cbBlob))
             return E_OUTOFMEMORY_;
+        if (!file_signature(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() }, &sig_der) || sig_der.empty())
+            return TRUST_E_NOSIGNATURE_HR;
+        sig_ptr = sig_der.data();
+        sig_len = sig_der.size();
     } else {
         return (HRESULT)E_INVALIDARG_;
     }
 
-    std::vector<uint8_t> sig_der;
-    if (!file_signature(Bytes{ (const BYTE *)subj_bytes.data(), subj_bytes.size() }, &sig_der) || sig_der.empty())
-        return TRUST_E_NOSIGNATURE_HR;
-
-    const unsigned char *p = sig_der.data();
-    PKCS7 *p7 = d2i_PKCS7(nullptr, &p, (long)sig_der.size());
+    const unsigned char *p = sig_ptr;
+    PKCS7 *p7 = d2i_PKCS7(nullptr, &p, (long)sig_len);
     if (!p7 || !PKCS7_type_is_signed(p7)) { PKCS7_free(p7); return TRUST_E_NOSIGNATURE_HR; }
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
     if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) { PKCS7_free(p7); return TRUST_E_NOSIGNATURE_HR; }

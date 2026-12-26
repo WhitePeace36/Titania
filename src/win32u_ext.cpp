@@ -3350,9 +3350,10 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         uint8_t dummy = 0;
         if (cds.lpData) {
             if (cds.cbData) {
-                if (cds.cbData > 16u * 1024u * 1024u || !w32_probe_r(cds.lpData, cds.cbData)) return 0;
-                uint8_t *p = alloc_tmp(cds.cbData);
+                if (!w32_probe_r(cds.lpData, cds.cbData)) return 0;
+                uint8_t *p = cds.cbData <= sizeof(sbuf) ? sbuf : (uint8_t *)malloc(cds.cbData);
                 if (!p) return 0;
+                if (p != sbuf) hbuf.reset(p);
                 memcpy(p, cds.lpData, cds.cbData);
                 cds.lpData = p;
             } else {
