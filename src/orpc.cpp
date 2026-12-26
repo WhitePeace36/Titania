@@ -34,7 +34,6 @@
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
-#include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/io_threads.h"
 #include "util/memory_fault.h"
@@ -2604,33 +2603,36 @@ void sta_call_fail(void *p)
     fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done);
     c->unref();
 }
-void sta_call_unwind(void *p)
+void sta_call_wait_unwind(void *p)
 {
     StaCall *c = (StaCall *)p;
-    if (!tt_unwind_ending && c->done)
-        fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
-    c->unref();
+    if (c->done) fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
 }
+void sta_call_clean_unwind(void *p) { ((StaCall *)p)->unref(); }
 
 struct MtaCall {
     void (*f)(void *);
     void *arg;
     HANDLE t;
     bool finished;
+    bool waited;
     LONG refs;
     void unref()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this;
     }
 };
-void mta_call_unwind(void *p)
+void mta_call_wait_unwind(void *p)
 {
     MtaCall *c = (MtaCall *)p;
-    bool waited = false;
-    if (!tt_unwind_ending && c->t)
-        waited = (fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->t, INFINITE) == 0);
+    if (c->t && fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->t, INFINITE) == 0)
+        c->waited = true;
+}
+void mta_call_clean_unwind(void *p)
+{
+    MtaCall *c = (MtaCall *)p;
     if (c->t) { tt_handle_close(c->t); c->t = nullptr; }
-    if (waited) delete c; else c->unref();
+    if (c->waited) delete c; else c->unref();
 }
 DWORD WINAPI mta_call_thread(void *p)
 {
@@ -2651,23 +2653,25 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         /* COMW-2: STA calling an MTA object in the same process runs on an MTA thread while the STA pumps via
          * CoWaitForMultipleHandles directly on the thread handle (survives ExitThread/TerminateThread/uncaught SEH). */
         if (!tt_com_mta_alive() || tt_process_only_exiter()) return RPC_E_DISCONNECTED_;
-        MtaCall *c = new (std::nothrow) MtaCall{ f, arg, nullptr, false, 2 };
+        MtaCall *c = new (std::nothrow) MtaCall{ f, arg, nullptr, false, false, 2 };
         if (!c) return E_OUTOFMEMORY;
         DWORD err = 0;
         HANDLE t = tt_thread_create_native((void *)mta_call_thread, c, &err);
         if (!t) { delete c; return E_OUTOFMEMORY; }
         c->t = t;
-        bool waited = false;
         {
-            tt::UnwindUndo undo(c, mta_call_unwind, true);
+            tt::UnwindUndo clean_undo(c, mta_call_clean_unwind, true);
+            tt::UnwindUndo wait_undo(c, mta_call_wait_unwind, false);
             DWORD index;
             if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &t, &index) >= 0)
-                waited = true;
+                c->waited = true;
             else
-                waited = (fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(t, INFINITE) == 0);
-            undo.end();
+                c->waited = (fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(t, INFINITE) == 0);
+            wait_undo.end();
+            clean_undo.end();
         }
         bool ok = __atomic_load_n(&c->finished, __ATOMIC_ACQUIRE);
+        bool waited = c->waited;
         tt_handle_close(t);
         c->t = nullptr;
         /* Once thread t has exited, deleting c directly also reclaims it if ExitThread/TerminateThread skipped unref. */
@@ -2685,11 +2689,13 @@ HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
         return RPC_E_DISCONNECTED_;
     }
     {
-        tt::UnwindUndo undo(c, sta_call_unwind, true);
+        tt::UnwindUndo clean_undo(c, sta_call_clean_unwind, true);
+        tt::UnwindUndo wait_undo(c, sta_call_wait_unwind, false);
         DWORD index;
         if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &c->done, &index) < 0)
             fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c->done, INFINITE);
-        undo.end();
+        wait_undo.end();
+        clean_undo.end();
     }
     HRESULT hr = c->hr;
     c->unref();

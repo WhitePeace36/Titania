@@ -1608,21 +1608,26 @@ static WINAPI HRESULT tt_AtlIPersistPropertyBag_Load(IPropertyBag_ *pPropBag, vo
         HRESULT hr;
         { tt::AppCall app; hr = pPropBag->Read(ent.szDesc, var.get(), pErrorLog); }
         bool transferred = false;
+        bool poke_failed = false;
         if (hr == S_OK && ent.dwSizeData && ent.dwSizeData <= 8) {
             BYTE *dst = (BYTE *)pThis + ent.dwOffsetData;
             bool is_ptr_vt = (var->vt == VT_BSTR || var->vt == VT_UNKNOWN || var->vt == VT_DISPATCH);
             if (!is_ptr_vt) {
                 if (tt_poke_copy(dst, &var->uhVal, ent.dwSizeData)) transferred = true;
+                else poke_failed = true;
             } else if (var->vt == ent.vt && ent.dwSizeData == sizeof(void *)) {
                 if (tt_poke_copy(dst, &var->uhVal, sizeof(void *))) {
                     var->vt = VT_EMPTY;
                     transferred = true;
+                } else {
+                    poke_failed = true;
                 }
             }
         }
         if (!transferred && var->vt != VT_EMPTY) {
             tt_VariantClear((VARIANT *)var.get());
         }
+        if (poke_failed) return E_INVALIDARG;
     }
     return S_OK;
 }

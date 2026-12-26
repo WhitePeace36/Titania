@@ -232,12 +232,16 @@ static HRESULT WINAPI mock_cf_create(void *self, void *outer, const GUID *riid, 
     if (out) *out = NULL;
     return E_NOINTERFACE;
 }
+static HANDLE g_orpc_caller_thread = NULL;
+static volatile DWORD g_orpc_susp_rc = 0xFFFFFFFFu;
+static volatile ULONGLONG g_orpc_susp_ms = 9999;
+
 static HRESULT WINAPI mock_cf_lock(void *self, BOOL fLock)
 {
     (void)self; (void)fLock;
     InterlockedIncrement(&g_orpc_cf_calls);
     if (g_orpc_entered) SetEvent(g_orpc_entered);
-    Sleep(60);
+    if (g_orpc_release) WaitForSingleObject(g_orpc_release, 2000);
     if (g_orpc_done) SetEvent(g_orpc_done);
     return S_OK;
 }
@@ -315,13 +319,30 @@ static __attribute__((noinline)) void scribble_stack_and_wait(HANDLE release_ev,
     *canary_ok = ok;
 }
 
+static DWORD WINAPI orpc_suspend_check_thread(void *arg)
+{
+    (void)arg;
+    Sleep(30); /* let caller enter wait_undo WaitForSingleObject */
+    if (g_orpc_caller_thread) {
+        ULONGLONG t0 = GetTickCount64();
+        DWORD rc = SuspendThread(g_orpc_caller_thread);
+        g_orpc_susp_ms = GetTickCount64() - t0;
+        g_orpc_susp_rc = rc;
+        if (rc != (DWORD)-1) ResumeThread(g_orpc_caller_thread);
+    }
+    if (g_orpc_release) SetEvent(g_orpc_release);
+    return 0;
+}
+
 static DWORD WINAPI orpc_post_throw_thread(void *arg)
 {
     (void)arg;
     if (WaitForSingleObject(g_orpc_entered, 3000) == WAIT_OBJECT_0) {
+        HANDLE hSusp = CreateThread(NULL, 0, orpc_suspend_check_thread, NULL, 0, NULL);
         DWORD_PTR res = 0;
         /* CoWaitForMultipleHandles dispatches sent (QS_SENDMESSAGE) messages, not posted WM_APP */
         SendMessageTimeoutW(g_orpc_sta_hwnd, WM_APP + 1, 0, 0, SMTO_NORMAL, 1000, &res);
+        if (hSusp) { WaitForSingleObject(hSusp, 3000); CloseHandle(hSusp); }
     }
     return 0;
 }
@@ -342,6 +363,11 @@ static void run_orpc_unwind_case(BOOL target_mta)
         CHECK(hr == S_OK && proxy != NULL, "H15O-2(%s): unmarshal hr=%#lx", target_mta ? "MTA" : "STA", (unsigned long)hr);
     }
     if (proxy) {
+        g_orpc_caller_thread = NULL;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_orpc_caller_thread,
+                        THREAD_SUSPEND_RESUME, FALSE, 0);
+        g_orpc_susp_rc = 0xFFFFFFFFu;
+        g_orpc_susp_ms = 9999;
         HANDLE hPost = CreateThread(NULL, 0, orpc_post_throw_thread, NULL, 0, NULL);
         volatile int caught = 0;
         g_orpc_jmp_armed = 1;
@@ -356,8 +382,13 @@ static void run_orpc_unwind_case(BOOL target_mta)
         volatile uint64_t canary_ok = 0;
         scribble_stack_and_wait(g_orpc_release, g_orpc_done, &canary_ok);
         CHECK(canary_ok == 1, "H15O-2(%s): stack canary corrupted by cross-thread stack UAF!", target_mta ? "MTA" : "STA");
-        WaitForSingleObject(hPost, 2000);
+        WaitForSingleObject(hPost, 3000);
         CloseHandle(hPost);
+        if (g_orpc_caller_thread) { CloseHandle(g_orpc_caller_thread); g_orpc_caller_thread = NULL; }
+        /* Review R1: wait_undo must run with at_end=false (tt_nosuspend==0) so SuspendThread does not stall */
+        CHECK(g_orpc_susp_rc != (DWORD)-1 && g_orpc_susp_ms < 800,
+              "H15O-2(%s): SuspendThread during unwind wait stalled (%llums, rc=%#lx)!",
+              target_mta ? "MTA" : "STA", (unsigned long long)g_orpc_susp_ms, (unsigned long)g_orpc_susp_rc);
         rel_com(proxy);
     }
     SetEvent(ctx.stop);
@@ -709,6 +740,29 @@ static void test_h15o_5_nonclient(void)
 /* ==================================================================
  * 5. H15O-6 (src/atl.cpp): probes, tt_code_callable, DEVMODE, UnwindUndo
  * ================================================================== */
+typedef struct {
+    IUnkVtbl unk;
+    HRESULT (WINAPI *Read)(void *, const WCHAR *, void *, void *);
+    HRESULT (WINAPI *Write)(void *, const WCHAR *, void *);
+} MockPropBagVt;
+typedef struct { const MockPropBagVt *vt; LONG refs; } MockPropBag;
+
+static HRESULT WINAPI mock_pb_qi(void *s, const GUID *r, void **o) { (void)s; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG   WINAPI mock_pb_addref(void *s) { return (ULONG)InterlockedIncrement(&((MockPropBag *)s)->refs); }
+static ULONG   WINAPI mock_pb_rel(void *s) { return (ULONG)InterlockedDecrement(&((MockPropBag *)s)->refs); }
+static HRESULT WINAPI mock_pb_read(void *s, const WCHAR *name, void *pvar, void *err)
+{
+    (void)s; (void)name; (void)err;
+    /* VARIANT layout: WORD vt (+0), WORD r1..r3 (+2..+6), LONG lVal (+8) */
+    *(WORD *)pvar = 3 /* VT_I4 */;
+    *(LONG *)((BYTE *)pvar + 8) = 0x12345678;
+    return S_OK;
+}
+static HRESULT WINAPI mock_pb_write(void *s, const WCHAR *name, void *pvar) { (void)s; (void)name; (void)pvar; return S_OK; }
+static const MockPropBagVt g_mock_pb_vt = {
+    { mock_pb_qi, mock_pb_addref, mock_pb_rel }, mock_pb_read, mock_pb_write
+};
+
 static void test_h15o_6_atl(void)
 {
     HMODULE ma = LoadLibraryA("atl.dll");
@@ -824,7 +878,7 @@ static void test_h15o_6_atl(void)
         if (hdc) DeleteDC(hdc);
     }
 
-    /* 5f. AtlIPersistStreamInit_Load with bad pMap */
+    /* 5f. AtlIPersistStreamInit_Load with bad pMap + AtlIPersistPropertyBag_Load with RO pThis (Review R2) */
     if (fnPSL) {
         typedef HRESULT (WINAPI *pCreateStreamOnHGlobal)(HGLOBAL, BOOL, void **);
         pCreateStreamOnHGlobal fnCS = (pCreateStreamOnHGlobal)(void *)GetProcAddress(GetModuleHandleA("ole32.dll"), "CreateStreamOnHGlobal");
@@ -845,6 +899,31 @@ static void test_h15o_6_atl(void)
             HRESULT hr = fnPSL(stm, g_noaccess, &dummy, NULL);
             CHECK(hr == E_INVALIDARG, "H15O-6: AtlIPersistStreamInit_Load bad pMap hr=%#lx", (unsigned long)hr);
             rel_com(stm);
+        }
+    }
+    {
+        typedef HRESULT (WINAPI *pAtlPBLoad)(void *, void *, void *, void *, void *);
+        pAtlPBLoad fnPBL = (pAtlPBLoad)(void *)GetProcAddress(ma, "AtlIPersistPropertyBag_Load");
+        CHECK(fnPBL != NULL, "H15O-6: AtlIPersistPropertyBag_Load export");
+        if (fnPBL) {
+            struct {
+                const WCHAR *szDesc;
+                LONG dispid;
+                const GUID *pclsidPropPage;
+                const GUID *piidDispatch;
+                DWORD dwOffsetData;
+                DWORD dwSizeData;
+                USHORT vt;
+            } pmap[2];
+            memset(pmap, 0, sizeof(pmap));
+            pmap[0].szDesc = L"PropA";
+            pmap[0].pclsidPropPage = &kIID_IUnknown;
+            pmap[0].dwOffsetData = 0;
+            pmap[0].dwSizeData = 4;
+            pmap[0].vt = 3 /* VT_I4 */;
+            MockPropBag bag = { &g_mock_pb_vt, 1 };
+            HRESULT hr = fnPBL(&bag, NULL, pmap, g_ro_page, NULL);
+            CHECK(hr == E_INVALIDARG, "H15O-6(R2): AtlIPersistPropertyBag_Load RO pThis hr=%#lx", (unsigned long)hr);
         }
     }
 }
