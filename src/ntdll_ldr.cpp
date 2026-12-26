@@ -330,9 +330,22 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
     constexpr ULONG kDefDirs = 0x00001000u;     /* LOAD_LIBRARY_SEARCH_DEFAULT_DIRS */
     constexpr ULONG kSearchMask = kDllDir | kAppDir | kUserDir | kSysDir | kDefDirs;
 
-    std::u16string mod_str = module ? std::u16string((const char16_t *)module) : std::u16string();
+    std::u16string mod_str, mod_dir;
+    if (module) {
+        size_t mlen = 0;
+        tt_peek_fault_vm = 0;
+        if (!tt_safe_wcsnlen(module, 32768, &mlen))
+            return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : ST_ACCESS_VIOLATION;
+        tt::guest_array<WCHAR, 260> mbuf(mlen + 1);
+        if (!mbuf.p) return ST_NO_MEMORY;
+        tt_peek_fault_vm = 0;
+        if (!mbuf.read(module, mlen))
+            return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : ST_ACCESS_VIOLATION;
+        mbuf.p[mlen] = 0;
+        mod_str = (const char16_t *)mbuf.p;
+        mod_dir = dir_of_wpath(mbuf.p, !(flags & kAltered));
+    }
     bool mod_abs = absolute_path(mod_str);
-    std::u16string mod_dir = dir_of_wpath(module, !(flags & kAltered));
 
     ULONG def_flags = tt_default_dll_dirs();
     if (flags & kAltered) {
@@ -1886,6 +1899,7 @@ static WINAPI NTSTATUS tt_LdrRemoveLoadAsDataTable(void *init_module, void **bas
 
 static WINAPI NTSTATUS tt_LdrGetFileNameFromLoadAsDataTable(void *module, WCHAR **file_name)
 {
+    KeepLastError keep;
     NTSTATUS pst = 0;
     if (!module || !file_name) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(file_name, sizeof *file_name, &pst)) return pst;
@@ -1963,11 +1977,14 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleByMapping(void *base_addr, HMODULE *dll
     if (!tt_probe_write_range(dll_handle, sizeof *dll_handle, &pst)) return pst;
     *dll_handle = nullptr;
     if (!base_addr) return ST_DLL_NOT_FOUND;
-    LDR_DATA_TABLE_ENTRY *ent = nullptr;
-    NTSTATUS st = ldr_find_entry_for_address_internal(base_addr, &ent);
-    if (st) return st;
-    if (ent && ent->DllBase && ent->DllBase == base_addr) {
-        *dll_handle = (HMODULE)ent->DllBase;
+    bool found = tt::with_module_by_addr(base_addr, [base_addr](tt_module *m) {
+        if (!m || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) || !m->ldr)
+            return false;
+        void *dll_base = nullptr;
+        return tt_peek_ptr(&m->ldr->DllBase, &dll_base) && dll_base == base_addr;
+    });
+    if (found) {
+        *dll_handle = (HMODULE)base_addr;
         return ST_SUCCESS;
     }
     return ST_DLL_NOT_FOUND;
@@ -2012,10 +2029,18 @@ static WINAPI NTSTATUS tt_LdrHotPatchNotify(ULONG flags, void *info)
 
 static WINAPI BOOLEAN tt_LdrIsModuleSxsRedirected(HMODULE dll_handle)
 {
-    LDR_DATA_TABLE_ENTRY *ent = nullptr;
-    if (!dll_handle || ldr_find_entry_for_address_internal(dll_handle, &ent) != ST_SUCCESS || !ent || ent->DllBase != (void *)dll_handle)
-        return FALSE;
-    return (__atomic_load_n(&ent->Flags, __ATOMIC_ACQUIRE) & 0x10000000u /* LDRP_REDIRECTED */) ? TRUE : FALSE;
+    if (!dll_handle) return FALSE;
+    return tt::with_module_by_addr(dll_handle, [dll_handle](tt_module *m) -> BOOLEAN {
+        if (!m || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) || !m->ldr)
+            return FALSE;
+        void *dll_base = nullptr;
+        uint32_t flags = 0;
+        if (!tt_peek_ptr(&m->ldr->DllBase, &dll_base) || dll_base != (void *)dll_handle)
+            return FALSE;
+        if (!tt_peek_u32(&m->ldr->Flags, &flags))
+            return FALSE;
+        return (flags & 0x10000000u /* LDRP_REDIRECTED */) ? TRUE : FALSE;
+    });
 }
 
 static WINAPI NTSTATUS tt_LdrOpenImageFileOptionsKey(const UNICODE_STRING *sub_key, BOOLEAN wow64, HANDLE *out_key)
@@ -2110,6 +2135,7 @@ static WINAPI NTSTATUS tt_LdrQueryModuleServiceTags(HMODULE dll_handle, ULONG *t
 static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const char *dll_name,
                                                          const char *proc_name, ULONG flags)
 {
+    KeepLastError keep;
     (void)parent; (void)flags;
     if (!dll_name || !proc_name) return ST_INVALID_PARAMETER;
     size_t dlen = 0, plen = 0;
@@ -2140,6 +2166,7 @@ static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const c
 
 static WINAPI NTSTATUS tt_LdrResolveDelayLoadsFromDll(HMODULE parent_base, const char *target_dll, ULONG flags)
 {
+    KeepLastError keep;
     if (!parent_base || flags) return ST_INVALID_PARAMETER;
     if (target_dll) {
         size_t slen = 0;

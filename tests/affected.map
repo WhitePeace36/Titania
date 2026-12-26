@@ -13972,3 +13972,7 @@ src/wintab32.cpp                     ^test_sib_wmv_p4_1440\b
 src/cfb.cpp                          ^test_sib_wmv_p4_1440\b
 src/shobj.cpp                        ^test_sib_wmv_p4_1440\b
 tests/test_sib_wmv_p4_1440.c         ^test_sib_wmv_p4_1440\b
+# test_h14e_ldrnt_1440: Hunt-14 P3A H14E-3/4/9 (ntdll_ldr & proton_ntdll)
+src/ntdll_ldr.cpp                    ^test_h14e_ldrnt_1440\b
+src/proton_ntdll.cpp                 ^test_h14e_ldrnt_1440\b
+tests/test_h14e_ldrnt_1440.c         ^test_h14e_ldrnt_1440\b

@@ -43,6 +43,7 @@ struct OBJECT_ATTRIBUTES_ { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *
 struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
 /* ---- UTF-8 with Windows' exact rules (matching kernel32 utf8_decode / Win11 RtlUTF8ToUnicodeN) ---- */
 size_t utf8_decode(const unsigned char *s, size_t n, size_t *i, bool *bad)
@@ -357,6 +358,7 @@ static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
 }
 static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *attr, char *name, ULONG *size, UINT disposition)
 {
+    KeepLastError keep;
     if (!attr || !size) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(size, sizeof(ULONG), &pst)) return pst;
