@@ -15036,3 +15036,10 @@ src/pipe.cpp                         ^test_t3_d2dp_1440\b
 src/msxml.cpp                        ^test_t3_d2dp_1440\b
 src/dshow_base.cpp                   ^test_t3_d2dp_1440\b
 tests/test_t3_d2dp_1440.c            ^test_t3_d2dp_1440\b
+# test_h15m_com_1440: Hunt-15 P5C COM classes & OLEAut32 (H15M-16/17/18/19/21/22/23/31/35 + H15G-19)
+src/oleaut32.cpp                     ^test_h15m_com_1440\b
+src/oleaut32_var.cpp                 ^test_h15m_com_1440\b
+src/p123_com_classes.cpp             ^test_h15m_com_1440\b
+src/p2_launcher_ui_classes.cpp       ^test_h15m_com_1440\b
+src/p4_com_classes.cpp               ^test_h15m_com_1440\b
+tests/test_h15m_com_1440.c           ^test_h15m_com_1440\b

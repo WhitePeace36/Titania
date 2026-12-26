@@ -303,24 +303,38 @@ static HRESULT read_stream_capped(IUnknown *pStm, std::string *out, size_t max_b
         if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
     }
     if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(ss, 5, true)) { if (tt_probe_com_iface(ss, 3, true)) { tt::AppCall app; ss->Release(); } return E_INVALIDARG; }
+    if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
+    tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
 
-    uint8_t chunk[16384];
+    constexpr size_t kChunk = 16384;
+    uint8_t *chunk = (uint8_t *)tt_heap_alloc(kChunk, false);
+    if (!chunk) { ss_undo.end(); tt::com_release_safe(ss); return E_OUTOFMEMORY; }
+    tt::UnwindUndo chunk_undo(chunk, tt_heap_free);
+
     for (;;) {
         ULONG got = 0;
-        { tt::AppCall app; hr = ss->Read(chunk, (ULONG)sizeof(chunk), &got); }
-        if (hr < 0) { { tt::AppCall app; ss->Release(); } out->clear(); return hr; }
-        if (got > (ULONG)sizeof(chunk)) got = (ULONG)sizeof(chunk);
+        { tt::AppCall app; hr = ss->Read(chunk, (ULONG)kChunk, &got); }
+        if (hr < 0) {
+            chunk_undo.end(); tt_heap_free(chunk);
+            ss_undo.end(); tt::com_release_safe(ss);
+            out->clear();
+            return hr;
+        }
+        if (got > (ULONG)kChunk) got = (ULONG)kChunk;
         if (got == 0) break;
         if (got > max_bytes || out->size() > max_bytes - got) {
-            { tt::AppCall app; ss->Release(); }
+            chunk_undo.end(); tt_heap_free(chunk);
+            ss_undo.end(); tt::com_release_safe(ss);
             out->clear();
             return E_OUTOFMEMORY;
         }
         out->append((const char *)chunk, got);
         if (hr == S_FALSE) break;
     }
-    { tt::AppCall app; ss->Release(); }
+    chunk_undo.end();
+    tt_heap_free(chunk);
+    ss_undo.end();
+    tt::com_release_safe(ss);
     return S_OK;
 }
 
@@ -1060,6 +1074,7 @@ public:
             if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes))
                 return E_POINTER;
         }
+        SelfPin pin(this);
         size_t start = 0, take = 0;
         {
             tt::ScopedLock lk(mu_);
@@ -1068,27 +1083,44 @@ public:
             take = (size_t)celt < avail ? (size_t)celt : avail;
             pos_ += take;
         }
-        std::vector<VARIANT> tmp;
-        tmp.reserve(take);
+        auto *tmp = new (std::nothrow) std::vector<VARIANT>();
+        if (!tmp) {
+            { tt::ScopedLock lk(mu_); if (pos_ == start + take) pos_ = start; }
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo tmp_undo(tmp, [](void *p) {
+            auto *v = static_cast<std::vector<VARIANT> *>(p);
+            for (VARIANT &tv : *v) tt_VariantClear(&tv);
+            delete v;
+        });
+        tmp->reserve(take);
         for (size_t i = 0; i < take; i++) {
             VARIANT v;
             tt_VariantInit(&v);
             HRESULT hr = tt_VariantCopy(&v, &items_[start + i]);
             if (hr < 0) {
-                for (VARIANT &tv : tmp) tt_VariantClear(&tv);
+                tmp_undo.end();
+                for (VARIANT &tv : *tmp) tt_VariantClear(&tv);
+                delete tmp;
                 { tt::ScopedLock lk(mu_); if (pos_ == start + take) pos_ = start; }
                 return hr;
             }
-            tmp.push_back(v);
+            tmp->push_back(v);
         }
-        for (size_t i = 0; i < take; i++) {
-            if (!tt_poke_copy(&rgVar[i], &tmp[i], sizeof(VARIANT))) {
-                for (VARIANT &tv : tmp) tt_VariantClear(&tv);
+        if (take > 0) {
+            size_t done = 0;
+            if (!tt_poke_copy(rgVar, tmp->data(), take * sizeof(VARIANT), &done)) {
+                if (done) tt_poke_zero(rgVar, done);
+                tmp_undo.end();
+                for (VARIANT &tv : *tmp) tt_VariantClear(&tv);
+                delete tmp;
                 return E_POINTER;
             }
         }
+        tmp_undo.end();
+        delete tmp;
         ULONG fetched = (ULONG)take;
-        if (pCeltFetched) *pCeltFetched = fetched;
+        if (pCeltFetched) tt_poke(pCeltFetched, fetched);
         return fetched == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -1837,6 +1869,7 @@ public:
 
     HRESULT WINAPI Send(VARIANT body) override
     {
+        SelfPin pin(this);
         /* Extract and validate optional request body BEFORE transitioning state_ = ST_SENT */
         std::vector<uint8_t> req_body;
         {
@@ -3809,7 +3842,10 @@ class XmlDocumentObj final : public IXMLDocument_ {
             if (!held) return E_UNEXPECTED_;
             GuestRefPin held_pin(held);
             { tt::AppCall app; held->ptr_->AddRef(); }
-            *ppimkName = held->ptr_;
+            if (!tt_poke(ppimkName, held->ptr_)) {
+                tt::com_release_safe(held->ptr_);
+                return E_POINTER;
+            }
             return S_OK;
         }
     };
@@ -3937,9 +3973,10 @@ public:
         SelfPin pin(this);
         GuestRef<IUnknown> *nb = nullptr;
         if (mk) {
+            if (!tt_probe_com_iface(mk, 3, true)) return;
             { tt::AppCall app; mk->AddRef(); }
             nb = new (std::nothrow) GuestRef<IUnknown>(mk);
-            if (!nb) { tt::AppCall app; mk->Release(); }
+            if (!nb) { tt::com_release_safe(mk); }
         }
         GuestRef<IUnknown> *old = nullptr;
         { tt::ScopedLock lk(mu_); old = cur_moniker_; cur_moniker_ = nb; }
@@ -4058,12 +4095,23 @@ public:
         if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
         if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
         tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
-        std::shared_ptr<XmlNode> r;
-        { tt::ScopedLock lk(mu_); r = root_; }
-        std::string out = "<?xml version=\"1.0\"?>\r\n";
-        if (r) serialize_xml_node(r, &out);
+        void *gbuf = nullptr;
+        size_t gsz = 0;
+        {
+            std::shared_ptr<XmlNode> r;
+            { tt::ScopedLock lk(mu_); r = root_; }
+            std::string out = "<?xml version=\"1.0\"?>\r\n";
+            if (r) serialize_xml_node(r, &out);
+            gsz = out.size();
+            gbuf = tt_heap_alloc(gsz ? gsz : 1, false);
+            if (!gbuf) { ss_undo.end(); tt::com_release_safe(ss); return E_OUTOFMEMORY; }
+            if (gsz) memcpy(gbuf, out.data(), gsz);
+        }
+        tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
         ULONG written = 0;
-        { tt::AppCall app; hr = ss->Write(out.data(), (ULONG)out.size(), &written); }
+        { tt::AppCall app; hr = ss->Write(gbuf, (ULONG)gsz, &written); }
+        gbuf_undo.end();
+        tt_heap_free(gbuf);
         ss_undo.end();
         tt::com_release_safe(ss);
         return hr;
@@ -4437,14 +4485,16 @@ public:
             }
             tmp.push_back(v);
         }
-        for (size_t i = 0; i < tmp.size(); i++) {
-            if (!tt_poke_copy(&rgVar[i], &tmp[i], sizeof(VARIANT))) {
+        if (!tmp.empty()) {
+            size_t done = 0;
+            if (!tt_poke_copy(rgVar, tmp.data(), tmp.size() * sizeof(VARIANT), &done)) {
+                if (done) tt_poke_zero(rgVar, done);
                 for (VARIANT &tv : tmp) tt_VariantClear(&tv);
                 return E_POINTER;
             }
         }
         ULONG fetched = (ULONG)tmp.size();
-        if (pFetched) *pFetched = fetched;
+        if (pFetched) tt_poke(pFetched, fetched);
         return (fetched == celt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -6764,6 +6814,7 @@ class ADsNamespaceObj final : public IADsOpenDSObject_ {
             if (it != props_.end()) { b = it->second; b->grab(); }
         }
         if (!b) return E_ADS_PROPERTY_NOT_FOUND_;
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<AdsVarBox *>(p)->drop(); });
         HRESULT hr = S_OK;
         if (!as_array || (b->v.vt & VT_ARRAY)) {
             hr = tt_VariantCopy(pv, &b->v);
@@ -6771,24 +6822,42 @@ class ADsNamespaceObj final : public IADsOpenDSObject_ {
             auto sa_create = api_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
             auto sa_put = api_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
             auto sa_destroy = api_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy");
-            if (!sa_create || !sa_put) { b->drop(); return E_UNEXPECTED_; }
+            if (!sa_create || !sa_put) { b_undo.end(); b->drop(); return E_UNEXPECTED_; }
             SAFEARRAYBOUND bnd = { 1, 0 };
             SAFEARRAY *sa = sa_create(VT_VARIANT, 1, &bnd);
-            if (!sa) { b->drop(); return E_OUTOFMEMORY; }
+            if (!sa) { b_undo.end(); b->drop(); return E_OUTOFMEMORY; }
+            tt::UnwindUndo sa_undo(sa, [](void *p) {
+                if (auto d = api_fn<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayDestroy"))
+                    d(static_cast<SAFEARRAY *>(p));
+            });
             LONG idx = 0;
             hr = sa_put(sa, &idx, &b->v);
+            sa_undo.end();
             if (hr < 0) { if (sa_destroy) sa_destroy(sa); }
-            else { pv->vt = VT_ARRAY | VT_VARIANT; pv->parray = sa; }
+            else {
+                VARIANT out;
+                tt_VariantInit(&out);
+                out.vt = VT_ARRAY | VT_VARIANT;
+                out.parray = sa;
+                if (!tt_poke_copy(pv, &out, sizeof(out))) {
+                    if (sa_destroy) sa_destroy(sa);
+                    hr = E_POINTER;
+                }
+            }
         }
+        b_undo.end();
         b->drop();
         return hr;
     }
 
     HRESULT prop_put(const std::string &key, VARIANT v)
     {
+        SelfPin pin(this);
         auto *nb = new (std::nothrow) AdsVarBox();
         if (!nb) return E_OUTOFMEMORY;
+        tt::UnwindUndo nb_undo(nb, [](void *p) { static_cast<AdsVarBox *>(p)->drop(); });
         HRESULT hr = safe_variant_copy_ind(&nb->v, v);
+        nb_undo.end();
         if (hr < 0) { nb->drop(); return hr; }
         AdsVarBox *old = nullptr;
         {
@@ -7220,7 +7289,7 @@ public:
         *ppmkRelPath = nullptr;
         if (!pmkOther || !tt_probe_com_iface(pmkOther, 4, true)) return E_INVALIDARG;
         { tt::AppCall app; pmkOther->AddRef(); }
-        *ppmkRelPath = pmkOther;
+        if (!tt_poke(ppmkRelPath, pmkOther)) { tt::com_release_safe(pmkOther); return E_POINTER; }
         return MK_S_HIM_;
     }
     HRESULT WINAPI GetDisplayName(IUnknown *, IMoniker_ *, WCHAR **ppszDisplayName) override
@@ -7322,7 +7391,7 @@ class StdOleLinkObj final : public IOleObject_ {
             if (!b) return MK_E_UNAVAILABLE_;
             GuestRefPin b_pin(b);
             { tt::AppCall app; b->ptr_->AddRef(); }
-            *ppmk = b->ptr_;
+            if (!tt_poke(ppmk, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
             return S_OK;
         }
         HRESULT WINAPI SetSourceDisplayName(const WCHAR *pszStatusText) override
@@ -7464,7 +7533,7 @@ public:
         if (b) {
             GuestRefPin b_pin(b);
             { tt::AppCall app; b->ptr_->AddRef(); }
-            *pp = b->ptr_;
+            if (!tt_poke(pp, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
         }
         return S_OK;
     }
@@ -7761,7 +7830,18 @@ public:
             }
             if (was_closed) return (HRESULT)0x8000FFFFu;
             if (hit) {
-                *resid = best_res;
+                if (!tt_poke(resid, best_res)) {
+                    bool destroy_now = false;
+                    {
+                        tt::ScopedLock lk(mu_);
+                        auto it = std::find(active_.begin(), active_.end(), best_res);
+                        if (it != active_.end()) active_.erase(it);
+                        if (closed_) destroy_now = true;
+                        else res_pool_.push_back(best_res);
+                    }
+                    if (destroy_now) { tt::AppCall app; drv->ptr_->DestroyResource(best_res); }
+                    return E_POINTER;
+                }
                 return S_OK;
             }
         }
@@ -7779,8 +7859,14 @@ public:
             if (destroy_now) {
                 { tt::AppCall app; drv->ptr_->DestroyResource(created); }
                 hr = (HRESULT)0x8000FFFFu;
-            } else {
-                *resid = created;
+            } else if (!tt_poke(resid, created)) {
+                {
+                    tt::ScopedLock lk(mu_);
+                    auto it = std::find(active_.begin(), active_.end(), created);
+                    if (it != active_.end()) active_.erase(it);
+                }
+                { tt::AppCall app; drv->ptr_->DestroyResource(created); }
+                hr = E_POINTER;
             }
         }
         return hr;
@@ -7946,7 +8032,7 @@ public:
         if (!drv_box) { { tt::AppCall app; driver->Release(); } return E_OUTOFMEMORY; }
         auto *h = new (std::nothrow) HolderObj(drv_box);
         if (!h) { drv_box->drop(); return E_OUTOFMEMORY; }
-        *dispenser = h;
+        if (!tt_poke(dispenser, static_cast<IHolder_ *>(h))) { h->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetContext(DWORD_PTR *id, DWORD_PTR *transid) override
@@ -8099,15 +8185,25 @@ public:
         { tt::AppCall app; hr = ss->Read(&plen, sizeof(plen), &got); }
         if (hr < 0 || got != sizeof(plen)) return E_FAIL;
         if (plen > 8192 || (plen & 1u)) return E_FAIL;
-        std::u16string p;
+        void *gbuf = nullptr;
         if (plen) {
-            p.resize(plen / 2);
-            { tt::AppCall app; hr = ss->Read(&p[0], plen, &got); }
-            if (hr < 0 || got != plen) return E_FAIL;
+            gbuf = tt_heap_alloc(plen, false);
+            if (!gbuf) return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo gbuf_undo(gbuf, [](void *ptr) { if (ptr) tt_heap_free(ptr); });
+        if (plen) {
+            { tt::AppCall app; hr = ss->Read(gbuf, plen, &got); }
+            if (hr < 0 || got != plen) { gbuf_undo.end(); tt_heap_free(gbuf); return E_FAIL; }
         }
         DWORD term = 0;
         { tt::AppCall app; hr = ss->Read(&term, sizeof(term), &got); }
-        if (hr < 0 || got != sizeof(term)) return E_FAIL;
+        gbuf_undo.end();
+        if (hr < 0 || got != sizeof(term)) { if (gbuf) tt_heap_free(gbuf); return E_FAIL; }
+        std::u16string p;
+        if (plen) {
+            p.assign(static_cast<const char16_t *>(gbuf), plen / 2);
+            tt_heap_free(gbuf);
+        }
         tt::ScopedLock lk(mu_);
         target_clsid_ = g;
         progid_ = std::move(p);
@@ -8118,9 +8214,19 @@ public:
         if (!tt_probe_com_slots(pStm, {4})) return E_INVALIDARG;
         auto *ss = reinterpret_cast<ISequentialStream_ *>(pStm);
         GUID g = CLSID_NULL_;
-        std::u16string p;
-        { tt::ScopedLock lk(mu_); g = target_clsid_; p = progid_; }
-        DWORD plen = (DWORD)(p.size() * sizeof(WCHAR));
+        void *gbuf = nullptr;
+        DWORD plen = 0;
+        {
+            std::u16string p;
+            { tt::ScopedLock lk(mu_); g = target_clsid_; p = progid_; }
+            plen = (DWORD)(p.size() * sizeof(WCHAR));
+            if (plen) {
+                gbuf = tt_heap_alloc(plen, false);
+                if (!gbuf) return E_OUTOFMEMORY;
+                memcpy(gbuf, p.data(), plen);
+            }
+        }
+        tt::UnwindUndo gbuf_undo(gbuf, [](void *ptr) { if (ptr) tt_heap_free(ptr); });
         DWORD term = 0;
         ULONG wr = 0;
         HRESULT hr = E_FAIL;
@@ -8128,9 +8234,11 @@ public:
             tt::AppCall app;
             hr = ss->Write(&g, sizeof(g), &wr);
             if (hr >= 0) hr = ss->Write(&plen, sizeof(plen), &wr);
-            if (hr >= 0 && plen) hr = ss->Write(p.data(), plen, &wr);
+            if (hr >= 0 && plen) hr = ss->Write(gbuf, plen, &wr);
             if (hr >= 0) hr = ss->Write(&term, sizeof(term), &wr);
         }
+        gbuf_undo.end();
+        if (gbuf) tt_heap_free(gbuf);
         return hr;
     }
     HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
@@ -8226,7 +8334,7 @@ public:
         *ppmkRelPath = nullptr;
         if (!pmkOther || !tt_probe_com_iface(pmkOther, 4, true)) return E_INVALIDARG;
         { tt::AppCall app; pmkOther->AddRef(); }
-        *ppmkRelPath = pmkOther;
+        if (!tt_poke(ppmkRelPath, pmkOther)) { tt::com_release_safe(pmkOther); return E_POINTER; }
         return MK_S_HIM_;
     }
     HRESULT WINAPI GetDisplayName(IUnknown *, IMoniker_ *, WCHAR **ppszDisplayName) override
@@ -8460,15 +8568,20 @@ public:
         SharedVarBox *b = nullptr;
         { tt::ScopedLock lk(mu_); b = box_; if (b) b->grab(); }
         if (!b) return S_OK;
+        tt::UnwindUndo b_undo(b, [](void *p) { static_cast<SharedVarBox *>(p)->drop(); });
         HRESULT hr = tt_VariantCopy(value, &b->v);
+        b_undo.end();
         b->drop();
         return hr;
     }
     HRESULT WINAPI put_Value(VARIANT value) override
     {
+        SelfPin pin(this);
         auto *nb = new (std::nothrow) SharedVarBox();
         if (!nb) return E_OUTOFMEMORY;
+        tt::UnwindUndo nb_undo(nb, [](void *p) { static_cast<SharedVarBox *>(p)->drop(); });
         HRESULT hr = safe_variant_copy_ind(&nb->v, value);
+        nb_undo.end();
         if (hr < 0) { nb->drop(); return hr; }
         SharedVarBox *old = nullptr;
         { tt::ScopedLock lk(mu_); old = box_; box_ = nb; }
@@ -9136,7 +9249,7 @@ public:
         if (b) {
             GuestRefPin b_pin(b);
             { tt::AppCall app; b->ptr_->AddRef(); }
-            *pp = b->ptr_;
+            if (!tt_poke(pp, b->ptr_)) { tt::com_release_safe(b->ptr_); return E_POINTER; }
         }
         return S_OK;
     }
@@ -9436,7 +9549,7 @@ public:
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_INVALIDARG;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         return create_simple<DirectDrawFactoryObj>(*piid, out);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }

@@ -12,6 +12,7 @@
 #include "oaidl.h"
 #include "nls.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/fp_mask.h"
 #include "util/decimal_digits.h"
 #include <math.h>
@@ -559,35 +560,40 @@ struct ResolvedVar {
     ResolvedVar(const ResolvedVar &) = delete;
     ResolvedVar &operator=(const ResolvedVar &) = delete;
 };
-HRESULT variant_resolve(const VARIANT *src, ResolvedVar &out, bool deref_byref = false)
+HRESULT variant_resolve(const VARIANT *src, ResolvedVar &out, bool deref_byref = false, bool nested = false)
 {
     if (!src) return E_INVALIDARG;
     if (out.owned) { tt_VariantClear(&out.v); out.owned = false; }
     tt_VariantInit(&out.v);
-    if (src->vt & VT_ARRAY) return DISP_E_TYPEMISMATCH;   /* wins over every other flag */
-    bool byref = (src->vt & VT_BYREF) != 0;
-    if ((byref && !deref_byref) || !tt_oa_vt_valid(src->vt)) return DISP_E_BADVARTYPE;
-    VARTYPE b = src->vt & VT_TYPEMASK;
+    VARIANT s;
+    if (!tt_peek_copy(&s, src, sizeof(s))) return E_INVALIDARG;
+    if (s.vt & VT_ARRAY) return DISP_E_TYPEMISMATCH;   /* wins over every other flag */
+    bool byref = (s.vt & VT_BYREF) != 0;
+    if ((byref && !deref_byref) || !tt_oa_vt_valid(s.vt)) return DISP_E_BADVARTYPE;
+    VARTYPE b = s.vt & VT_TYPEMASK;
     if (b == VT_CLSID) return DISP_E_BADVARTYPE;
     if (b == VT_UNKNOWN || b == VT_RECORD) { out.v.vt = b; return S_OK; }
     if (byref) {
-        if (!src->byref) return E_INVALIDARG;
+        if (!s.byref) return E_INVALIDARG;
         if (b == VT_VARIANT) {
-            if (src->pvarVal->vt == (VT_VARIANT | VT_BYREF)) return E_INVALIDARG;
-            return variant_resolve(src->pvarVal, out, true);
+            if (nested) return E_INVALIDARG;
+            VARIANT inner;
+            if (!tt_peek_copy(&inner, s.pvarVal, sizeof(inner))) return E_INVALIDARG;
+            if (inner.vt == (VT_VARIANT | VT_BYREF)) return E_INVALIDARG;
+            return variant_resolve(&inner, out, true, true);
         }
         out.v.vt = b;
         switch (b) {
-        case VT_I1: case VT_UI1: out.v.bVal = *(BYTE *)src->byref; break;
-        case VT_I2: case VT_UI2: case VT_BOOL: out.v.iVal = *(SHORT *)src->byref; break;
-        case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: out.v.lVal = *(LONG *)src->byref; break;
-        case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: out.v.llVal = *(LONGLONG *)src->byref; break;
-        case VT_BSTR: case VT_DISPATCH: out.v.byref = *(void **)src->byref; break;
-        case VT_DECIMAL: out.v.decVal = *(DECIMAL_ *)src->byref; out.v.vt = VT_DECIMAL; break;
+        case VT_I1: case VT_UI1: if (!tt_peek_copy(&out.v.bVal, s.byref, 1)) return E_INVALIDARG; break;
+        case VT_I2: case VT_UI2: case VT_BOOL: if (!tt_peek_copy(&out.v.iVal, s.byref, 2)) return E_INVALIDARG; break;
+        case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: if (!tt_peek_copy(&out.v.lVal, s.byref, 4)) return E_INVALIDARG; break;
+        case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: if (!tt_peek_copy(&out.v.llVal, s.byref, 8)) return E_INVALIDARG; break;
+        case VT_BSTR: case VT_DISPATCH: if (!tt_peek_copy(&out.v.byref, s.byref, sizeof(void *))) return E_INVALIDARG; break;
+        case VT_DECIMAL: if (!tt_peek_copy(&out.v.decVal, s.byref, sizeof(DECIMAL_))) return E_INVALIDARG; out.v.vt = VT_DECIMAL; break;
         default: return DISP_E_BADVARTYPE;
         }
     } else {
-        out.v = *src;
+        out.v = s;
     }
     for (int depth = 0; depth < 8 && out.v.vt == VT_DISPATCH; depth++) {
         VARIANT next;
@@ -3331,10 +3337,10 @@ static WINAPI HRESULT tt_BstrFromVector(SAFEARRAY *psa, BSTR *pbstr)
     return S_OK;
 }
 
-static volatile LONG g_oa_no_cache = 0;
+void tt_oleaut32_disable_bstr_cache(void);
 static WINAPI void tt_SetOaNoCache(void)
 {
-    __atomic_store_n(&g_oa_no_cache, 1, __ATOMIC_RELEASE);
+    tt_oleaut32_disable_bstr_cache();
 }
 
 TT_EXPORTS("oleaut32", oleaut32_var,

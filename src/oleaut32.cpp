@@ -82,6 +82,18 @@ static inline bool bstr_cache_enabled()
     if (__builtin_expect(v < 0, 0)) v = bstr_cache_init_ms();
     return v != 0;
 }
+void tt_oleaut32_disable_bstr_cache(void)
+{
+    __atomic_store_n(&g_bstr_cache_flag, 0, __ATOMIC_RELEASE);
+    if (BstrTlsCache *c = g_bstr_tls_cache) {
+        for (int bi = 0; bi < 4; bi++)
+            for (int k = 0; k < 6; k++)
+                if (c->slots[bi][k]) {
+                    tt_heap_free(c->slots[bi][k]);
+                    c->slots[bi][k] = nullptr;
+                }
+    }
+}
 static inline __attribute__((always_inline)) void bstr_copy_inline(uint8_t *dst, const char *src, size_t n)
 {
     if (!n) return;
@@ -543,14 +555,16 @@ static WINAPI HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src, bool ne
     if (vt == VT_RECORD) { v.vt = VT_RECORD; v.rec = s.rec; return tt_VariantCopy(dst, &v); }
     if (!s.byref) return E_INVALIDARG;
     if (vt == VT_VARIANT) {   /* one level only: Windows refuses a by-ref variant behind a by-ref variant (vartest.c:1143) */
-        if (nested || !tt_mem_readable(s.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-        return variant_copy_ind(dst, s.pvarVal, true);
+        VARIANT inner;
+        if (nested || !tt_peek_copy(&inner, s.pvarVal, sizeof(inner))) return E_INVALIDARG;
+        return variant_copy_ind(dst, &inner, true);
     }
     v.vt = vt;
     if (vt & VT_ARRAY) {   /* any element type: the array describes itself */
-        if (!tt_mem_readable(s.byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
+        SAFEARRAY *psa = nullptr;
+        if (!tt_peek_copy(&psa, s.byref, sizeof(psa))) return E_INVALIDARG;
         SAFEARRAY *copy = nullptr;
-        HRESULT hr = tt_SafeArrayCopy(*(SAFEARRAY **)s.byref, &copy);
+        HRESULT hr = tt_SafeArrayCopy(psa, &copy);
         if (hr < 0) return hr;
         hr = tt_VariantClear(dst);
         if (hr < 0) { if (copy) tt_SafeArrayDestroy(copy); return hr; }
@@ -558,12 +572,12 @@ static WINAPI HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src, bool ne
         return S_OK;
     }
     switch (vt) {
-    case VT_I1: case VT_UI1: if (!tt_mem_readable(s.byref, 1)) return E_INVALIDARG; v.bVal = *(BYTE *)s.byref; break;
-    case VT_I2: case VT_UI2: case VT_BOOL: if (!tt_mem_readable(s.byref, 2)) return E_INVALIDARG; v.iVal = *(SHORT *)s.byref; break;
-    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: if (!tt_mem_readable(s.byref, 4)) return E_INVALIDARG; v.lVal = *(LONG *)s.byref; break;
-    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: if (!tt_mem_readable(s.byref, 8)) return E_INVALIDARG; v.llVal = *(LONGLONG *)s.byref; break;
-    case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: if (!tt_mem_readable(s.byref, sizeof(void *))) return E_INVALIDARG; v.byref = *(void **)s.byref; break;
-    case VT_DECIMAL: if (!tt_mem_readable(s.byref, sizeof(DECIMAL_))) return E_INVALIDARG; v.decVal = *(DECIMAL_ *)s.byref; v.vt = VT_DECIMAL; break;
+    case VT_I1: case VT_UI1: if (!tt_peek_copy(&v.bVal, s.byref, 1)) return E_INVALIDARG; break;
+    case VT_I2: case VT_UI2: case VT_BOOL: if (!tt_peek_copy(&v.iVal, s.byref, 2)) return E_INVALIDARG; break;
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: if (!tt_peek_copy(&v.lVal, s.byref, 4)) return E_INVALIDARG; break;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: if (!tt_peek_copy(&v.llVal, s.byref, 8)) return E_INVALIDARG; break;
+    case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: if (!tt_peek_copy(&v.byref, s.byref, sizeof(void *))) return E_INVALIDARG; break;
+    case VT_DECIMAL: if (!tt_peek_copy(&v.decVal, s.byref, sizeof(DECIMAL_))) return E_INVALIDARG; v.vt = VT_DECIMAL; break;
     default: return E_INVALIDARG;
     }
     return tt_VariantCopy(dst, &v);   /* deep copy of the referenced value */
