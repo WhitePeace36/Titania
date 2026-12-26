@@ -828,7 +828,14 @@ static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *se
     *out = nullptr;
     if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     if (ctx & 0x400000u /* CLSCTX_APPCONTAINER */) return E_INVALIDARG;
-    if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
+    if (tt_com_apartment() < 0) {
+        if (__builtin_expect(tt_debug, 0)) {
+            GUID g;
+            memcpy(&g, clsid, sizeof g);
+            note_com_fail("com", g, CO_E_NOTINITIALIZED, __builtin_return_address(0));
+        }
+        return CO_E_NOTINITIALIZED;
+    }
     GUID local_clsid, local_iid;
     memcpy(&local_clsid, clsid, sizeof(GUID));
     memcpy(&local_iid, iid, sizeof(GUID));
@@ -1321,7 +1328,14 @@ static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer
     *out = nullptr;
     if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     long apt = tt_com_apartment();
-    if (apt < 0) return CO_E_NOTINITIALIZED;
+    if (apt < 0) {
+        if (__builtin_expect(tt_debug, 0)) {
+            GUID g;
+            memcpy(&g, clsid, sizeof g);
+            note_com_fail("com", g, CO_E_NOTINITIALIZED, __builtin_return_address(0));
+        }
+        return CO_E_NOTINITIALIZED;
+    }
     GUID local_clsid, local_iid;
     memcpy(&local_clsid, clsid, sizeof(GUID));
     memcpy(&local_iid, iid, sizeof(GUID));
@@ -1363,7 +1377,14 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
     (void)server;
     if (!n || !r || !clsid || !tt_mem_readable(clsid, sizeof(GUID))) return E_INVALIDARG;
     long apt = tt_com_apartment();
-    if (apt < 0) return CO_E_NOTINITIALIZED;
+    if (apt < 0) {
+        if (__builtin_expect(tt_debug, 0)) {
+            GUID g;
+            memcpy(&g, clsid, sizeof g);
+            note_com_fail("com", g, CO_E_NOTINITIALIZED, __builtin_return_address(0));
+        }
+        return CO_E_NOTINITIALIZED;
+    }
     if (!tt_probe_write_array(r, n, sizeof(MULTI_QI))) return E_INVALIDARG;
     GUID local_clsid;
     memcpy(&local_clsid, clsid, sizeof(GUID));

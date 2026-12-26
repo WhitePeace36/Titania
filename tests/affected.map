@@ -16338,3 +16338,10 @@ src/rasapi32_pbk.cpp                     ^test_stk64k_p1_1440\b
 # DXW-8: defer/unmap empty-rect (0x0/0xH/Wx0) toplevel, layer_surface, and xdg_popup
 src/wayland_popup.cpp                ^test_dxsetup_line_1440\b
 tests/test_dxsetup_line_1440.c       ^test_dxsetup_line_1440\b
+
+# test_p4story_xa2mta_1440: P4STORY-XA2-MTA-1 XAudio2 implicit MTA + P4STORY-COM-DIAG-1 CO_E_NOTINITIALIZED flight-recorder
+src/xaudio2_internal.h               ^test_p4story_xa2mta_1440\b
+src/xaudio2.cpp                      ^test_p4story_xa2mta_1440\b
+src/xaudio2_voice.cpp                ^test_p4story_xa2mta_1440\b
+src/com_runtime.cpp                  ^test_p4story_xa2mta_1440\b
+tests/test_p4story_xa2mta_1440.c     ^test_p4story_xa2mta_1440\b

@@ -1,6 +1,7 @@
 /* xaudio2_internal.h: declarations shared by the xaudio2*.cpp files (XAudio2, see xaudio2.cpp) */
 #pragma once
 
+#include "com_server.h"
 #include "wasapi_com.h"
 #include "mmcss.h"
 #include "util/io_threads.h"
@@ -15,6 +16,7 @@
 #include <emmintrin.h>
 #include <math.h>
 #include <new>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -815,6 +817,7 @@ public:
     void count_pass() { UINT64 t = __builtin_ia32_rdtsc(); if (t > pass_tsc) pass_cycles += t - pass_tsc; pass_tsc = t; }
     HANDLE thread = nullptr, wake = nullptr, dev_event = nullptr;
     DWORD thread_id = 0;
+    std::optional<tt_com_mta_hold> mta;   /* XAudio2 holds the process COM MTA alive while an engine exists (Windows 11) */
     /* Application code (voice and engine callbacks, XAPO Process) and voice DSP math (decode, resample,
      * filter, mix, WASAPI render calls) run on the engine thread WITHOUT the lock, so API calls from
      * other threads never stall on a 10 ms DSP pass or callback. Set under the lock by the engine
@@ -849,6 +852,7 @@ public:
             return 0;
         }, this, &err);
         if (!thread) return false;
+        mta.emplace();
         if (auto gtid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId"))
             __atomic_store_n(&thread_id, gtid(thread), __ATOMIC_RELEASE);
         return true;
