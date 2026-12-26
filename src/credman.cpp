@@ -695,17 +695,56 @@ template <> char *out_str<char>::put(char *&p, const wstr &s)
     char *d = p; d[n] = 0; p += n + 1; return d;
 }
 size_t align8(size_t n) { return (n + 7) & ~(size_t)7; }
-template <class C> size_t align_c(size_t n) { return (n + alignof(C) - 1) & ~(alignof(C) - 1); }
-template <class C> size_t out_size(const cred_rec &r)
+bool checked_align8(size_t n, size_t *out)
 {
-    size_t n = align8(sizeof(CREDENTIAL_<C>)) + align8(r.attrs.size() * sizeof(CRED_ATTRIBUTE_<C>));
-    n += out_str<C>::size(r.target);
-    if (r.comment.set) n += out_str<C>::size(r.comment.s);
-    if (r.alias.set) n += out_str<C>::size(r.alias.s);
-    if (r.user.set) n += out_str<C>::size(r.user.s);
-    if (!hidden_blob(r.type)) n += r.blob.size();
-    for (const cred_attr &a : r.attrs) { n = align_c<C>(n); n += out_str<C>::size(a.keyword) + a.value.size(); }
-    return align8(n);
+    size_t t = 0;
+    if (!tt::checked_add(n, (size_t)7, &t)) return false;
+    *out = t & ~(size_t)7;
+    return true;
+}
+template <class C> size_t align_c(size_t n) { return (n + alignof(C) - 1) & ~(alignof(C) - 1); }
+template <class C> bool checked_align_c(size_t n, size_t *out)
+{
+    size_t t = 0;
+    if (!tt::checked_add(n, alignof(C) - 1, &t)) return false;
+    *out = t & ~(alignof(C) - 1);
+    return true;
+}
+template <class C> bool out_size_checked(const cred_rec &r, size_t *out)
+{
+    size_t attrs_raw = 0, attrs_sz = 0, n = align8(sizeof(CREDENTIAL_<C>));
+    if (!tt::checked_mul(r.attrs.size(), sizeof(CRED_ATTRIBUTE_<C>), &attrs_raw) ||
+        !checked_align8(attrs_raw, &attrs_sz) ||
+        !tt::checked_add(n, attrs_sz, &n) ||
+        !tt::checked_add(n, out_str<C>::size(r.target), &n))
+        return false;
+    if (r.comment.set && !tt::checked_add(n, out_str<C>::size(r.comment.s), &n)) return false;
+    if (r.alias.set && !tt::checked_add(n, out_str<C>::size(r.alias.s), &n)) return false;
+    if (r.user.set && !tt::checked_add(n, out_str<C>::size(r.user.s), &n)) return false;
+    if (!hidden_blob(r.type) && !tt::checked_add(n, r.blob.size(), &n)) return false;
+    for (const cred_attr &a : r.attrs) {
+        if (!checked_align_c<C>(n, &n) ||
+            !tt::checked_add(n, out_str<C>::size(a.keyword), &n) ||
+            !tt::checked_add(n, a.value.size(), &n))
+            return false;
+    }
+    return checked_align8(n, out);
+}
+template <class C> bool cred_pack_sizes(const std::vector<cred_rec> &v, size_t *hdr_out, size_t *total_out)
+{
+    if (v.size() > UINT32_MAX) return false;
+    size_t ptrs = 0, hdr = 0;
+    if (!tt::checked_mul(v.size(), sizeof(void *), &ptrs) || !checked_align8(ptrs, &hdr))
+        return false;
+    size_t total = hdr;
+    for (const cred_rec &r : v) {
+        size_t rsz = 0;
+        if (!out_size_checked<C>(r, &rsz) || !tt::checked_add(total, rsz, &total))
+            return false;
+    }
+    *hdr_out = hdr;
+    *total_out = total;
+    return true;
 }
 template <class C> CREDENTIAL_<C> *out_fill(const cred_rec &r, char *base)
 {
@@ -826,7 +865,12 @@ template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CRED
         if (!store_list(&key, &v, &err)) { tt_set_last_error(err); return FALSE; }
     }
     if (v.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    size_t bsz = out_size<C>(v[0]);
+    size_t bsz = 0;
+    if (!out_size_checked<C>(v[0], &bsz)) {
+        for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
     char *b = (char *)tt_heap_alloc(bsz, false);
     if (!b) {
         for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
@@ -894,8 +938,12 @@ template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *coun
     for (cred_rec &r : all) if (!filter || filter_match(f, r.target)) v.push_back(r);
     for (cred_rec &r : all) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     if (v.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    size_t total = align8(v.size() * sizeof(void *));
-    for (const cred_rec &r : v) total += out_size<C>(r);
+    size_t hdr_sz = 0, total = 0;
+    if (!cred_pack_sizes<C>(v, &hdr_sz, &total)) {
+        for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
     char *b = (char *)tt_heap_alloc(total, false);
     if (!b) {
         for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
@@ -903,8 +951,13 @@ template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *coun
         return FALSE;
     }
     CREDENTIAL_<C> **arr = (CREDENTIAL_<C> **)b;
-    char *p = b + align8(v.size() * sizeof(void *));
-    for (size_t i = 0; i < v.size(); i++) { arr[i] = out_fill<C>(v[i], p); p += out_size<C>(v[i]); }
+    char *p = b + hdr_sz;
+    for (size_t i = 0; i < v.size(); i++) {
+        size_t rsz = 0;
+        out_size_checked<C>(v[i], &rsz);
+        arr[i] = out_fill<C>(v[i], p);
+        p += rsz;
+    }
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     DWORD n = (DWORD)v.size();
     if (!tt_poke(out, arr) || !tt_poke(count, n)) {
@@ -1358,8 +1411,12 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
     }
     for (cred_rec &r : all) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     if (v.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    size_t total = align8(v.size() * sizeof(void *));
-    for (const cred_rec &r : v) total += out_size<C>(r);
+    size_t hdr_sz = 0, total = 0;
+    if (!cred_pack_sizes<C>(v, &hdr_sz, &total)) {
+        for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return FALSE;
+    }
     char *b = (char *)tt_heap_alloc(total, false);
     if (!b) {
         for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
@@ -1367,8 +1424,13 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
         return FALSE;
     }
     CREDENTIAL_<C> **arr = (CREDENTIAL_<C> **)b;
-    char *p = b + align8(v.size() * sizeof(void *));
-    for (size_t i = 0; i < v.size(); i++) { arr[i] = out_fill<C>(v[i], p); p += out_size<C>(v[i]); }
+    char *p = b + hdr_sz;
+    for (size_t i = 0; i < v.size(); i++) {
+        size_t rsz = 0;
+        out_size_checked<C>(v[i], &rsz);
+        arr[i] = out_fill<C>(v[i], p);
+        p += rsz;
+    }
     for (cred_rec &r : v) OPENSSL_cleanse(r.blob.data(), r.blob.size());
     DWORD n = (DWORD)v.size();
     if (!tt_poke(out, arr) || !tt_poke(count, n)) {

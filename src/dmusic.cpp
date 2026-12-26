@@ -33,6 +33,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -7560,7 +7561,8 @@ public:
         std::u16string nm;
         if (!read_wstr_safe(pwszVar, DMUS_MAX_NAME_, nm)) return E_POINTER;
         std::u16string key = to_lower_u16(nm);
-        auto holder = std::make_shared<VarHolder>();
+        auto holder = tt::try_make_shared<VarHolder>();
+        if (!holder) return E_OUTOFMEMORY;
         holder->kind = VarHolder::Var;
         HRESULT hr = tt_VariantCopy(&holder->var, &varValue);
         if (hr < 0) return hr;
@@ -7610,7 +7612,8 @@ public:
         std::u16string nm;
         if (!read_wstr_safe(pwszVar, DMUS_MAX_NAME_, nm)) return E_POINTER;
         std::u16string key = to_lower_u16(nm);
-        auto holder = std::make_shared<VarHolder>();
+        auto holder = tt::try_make_shared<VarHolder>();
+        if (!holder) return E_OUTOFMEMORY;
         holder->kind = VarHolder::Num;
         holder->num = lValue;
         std::shared_ptr<VarHolder> old;
@@ -7651,7 +7654,8 @@ public:
         std::u16string nm;
         if (!read_wstr_safe(pwszVar, DMUS_MAX_NAME_, nm)) return E_POINTER;
         if (punkValue && !tt_probe_com_slots(punkValue, { 0 })) return E_POINTER;
-        auto holder = std::make_shared<VarHolder>();
+        auto holder = tt::try_make_shared<VarHolder>();
+        if (!holder) return E_OUTOFMEMORY;
         holder->kind = VarHolder::Obj;
         holder->obj = ComRef<DMUnknown>::retain(punkValue);
         std::u16string key = to_lower_u16(nm);

@@ -22,6 +22,7 @@
 #include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/call_refs.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <math.h>
 #include <pthread.h>
@@ -4045,7 +4046,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             if ((p.flags & 0x20 /* PARAMFLAG_FHASDEFAULT */) && flocal.lprgelemdescParam[i].paramdesc.pparamdescex) {
                 PARAMDESCEX *pdex = flocal.lprgelemdescParam[i].paramdesc.pparamdescex;
                 if (!tt_mem_readable(pdex, sizeof(*pdex))) return E_POINTER;
-                auto ov = std::shared_ptr<CtlOwnedVar>(new (std::nothrow) CtlOwnedVar());
+                auto ov = tt::try_make_shared<CtlOwnedVar>();
                 if (!ov) return E_OUTOFMEMORY;
                 HRESULT hr = tt_VariantCopy(&ov->v, &pdex->varDefaultValue);
                 if (hr < 0) return hr;
@@ -4153,7 +4154,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (!CtlTypeDesc::from_td(&vlocal.elemdescVar.tdesc, v.td)) return E_POINTER;
         v.flags = vlocal.wVarFlags;
         if (vlocal.varkind == 2 /* VAR_CONST */) {
-            auto ov = std::shared_ptr<CtlOwnedVar>(new (std::nothrow) CtlOwnedVar());
+            auto ov = tt::try_make_shared<CtlOwnedVar>();
             if (!ov) return E_OUTOFMEMORY;
             if (vlocal.lpvarValue) {
                 if (!tt_mem_readable(vlocal.lpvarValue, sizeof(VARIANT))) return E_POINTER;
@@ -4361,7 +4362,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID)) || !tt_mem_readable(v, sizeof(VARIANT))) return E_INVALIDARG;
         GUID key = *pg;
         if (v->vt == VT_EMPTY) return (HRESULT)0x80020008; /* DISP_E_BADVARTYPE */
-        std::shared_ptr<CtlCustVar> entry(new (std::nothrow) CtlCustVar());
+        auto entry = tt::try_make_shared<CtlCustVar>();
         if (!entry) return E_OUTOFMEMORY;
         HRESULT hr = tt_VariantCopy(&entry->v, v);
         if (hr < 0) return hr;
@@ -4997,7 +4998,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         if (!pg || !v || !tt_mem_readable(pg, sizeof(GUID)) || !tt_mem_readable(v, sizeof(VARIANT))) return E_INVALIDARG;
         GUID key = *pg;
         if (v->vt == VT_EMPTY) return (HRESULT)0x80020008;
-        std::shared_ptr<CtlCustVar> entry(new (std::nothrow) CtlCustVar());
+        auto entry = tt::try_make_shared<CtlCustVar>();
         if (!entry) return E_OUTOFMEMORY;
         HRESULT hr = tt_VariantCopy(&entry->v, v);
         if (hr < 0) return hr;

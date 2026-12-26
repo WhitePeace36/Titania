@@ -21,6 +21,7 @@
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/k32_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 
 #include <libxml/c14n.h>
@@ -393,12 +394,14 @@ const char NS_EXC_C14N[]  = "http://www.w3.org/2001/10/xml-exc-c14n#";
 struct Arena {
     std::vector<std::unique_ptr<WCHAR[]>> wstrings;
     std::vector<std::unique_ptr<BYTE[]>>  blobs;
+    bool oom = false;
 
     const WCHAR *dup_u8(const char *s)
     {
         if (!s) return nullptr;
         std::u16string u16 = tt_utf8_to_u16(s);
-        auto buf = std::make_unique<WCHAR[]>(u16.size() + 1);
+        auto buf = tt::try_make_unique<WCHAR[]>(u16.size() + 1);
+        if (!buf) { oom = true; return nullptr; }
         if (!u16.empty()) memcpy(buf.get(), u16.data(), u16.size() * sizeof(WCHAR));
         buf[u16.size()] = 0;
         const WCHAR *res = buf.get();
@@ -409,7 +412,8 @@ struct Arena {
     BYTE *dup_bytes(const void *src, size_t len)
     {
         if (!len || !src) return nullptr;
-        auto buf = std::make_unique<BYTE[]>(len);
+        auto buf = tt::try_make_unique<BYTE[]>(len);
+        if (!buf) { oom = true; return nullptr; }
         memcpy(buf.get(), src, len);
         BYTE *res = buf.get();
         blobs.push_back(std::move(buf));
@@ -1483,7 +1487,8 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
 
     /* Parse all <Reference> children of <SignedInfo> with strict child validation */
     for (xmlNodePtr rc : ref_nodes) {
-        auto rs = std::make_unique<RefState>();
+        auto rs = tt::try_make_unique<RefState>();
+        if (!rs) return HR_E_OUTOFMEMORY;
         rs->pub = {};
         rs->pub.cbSize = sizeof(CRYPT_XML_REFERENCE_);
 
@@ -1567,7 +1572,8 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
 
     /* Optional Object elements */
     for (xmlNodePtr oc : obj_nodes) {
-        auto ob = std::make_unique<CRYPT_XML_OBJECT_>();
+        auto ob = tt::try_make_unique<CRYPT_XML_OBJECT_>();
+        if (!ob) return HR_E_OUTOFMEMORY;
         ob->cbSize = sizeof(CRYPT_XML_OBJECT_);
         std::string oid = get_prop_str(oc, "Id");
         std::string omt = get_prop_str(oc, "MimeType");
@@ -1581,7 +1587,7 @@ HRESULT parse_signature_node(xmlNodePtr sig_node, SigState &ss, Arena &arena)
     ss.pub.cObject   = (ULONG)ss.pub_obj_ptrs.size();
     ss.pub.rgpObject = ss.pub_obj_ptrs.empty() ? nullptr : ss.pub_obj_ptrs.data();
 
-    return HR_S_OK;
+    return arena.oom ? HR_E_OUTOFMEMORY : HR_S_OK;
 }
 
 void collect_signatures(xmlNodePtr cur, std::vector<xmlNodePtr> &out, ULONG max_sigs, bool &overflow)
@@ -2129,12 +2135,21 @@ static WINAPI HRESULT tt_CryptXmlOpenToDecode(
         return HR_CRYPT_XML_E_TOO_MANY_SIGNATURES;
     }
 
-    auto state = std::make_shared<DocState>();
+    auto state = tt::try_make_shared<DocState>();
+    if (!state) {
+        xmlFreeDoc(doc);
+        *phCryptXml = nullptr;
+        return HR_E_OUTOFMEMORY;
+    }
     state->doc = doc;
     state->pub.cbSize = sizeof(CRYPT_XML_DOC_CTXT_);
 
     for (xmlNodePtr sn : sig_nodes) {
-        auto ss = std::make_unique<SigState>();
+        auto ss = tt::try_make_unique<SigState>();
+        if (!ss) {
+            *phCryptXml = nullptr;
+            return HR_E_OUTOFMEMORY;
+        }
         HRESULT hr = parse_signature_node(sn, *ss, state->arena);
         if (hr != HR_S_OK) {
             *phCryptXml = nullptr;
@@ -2600,7 +2615,8 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
     std::string sig_id;
     if (wszId && !read_wstr_u8(wszId, sig_id)) return HR_E_INVALIDARG;
 
-    auto state = std::make_shared<DocState>();
+    auto state = tt::try_make_shared<DocState>();
+    if (!state) return HR_E_OUTOFMEMORY;
     state->opened_to_encode = true;
     state->pub.cbSize = sizeof(CRYPT_XML_DOC_CTXT_);
     state->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
@@ -2625,13 +2641,15 @@ static WINAPI HRESULT tt_CryptXmlOpenToEncode(const CRYPT_XML_TRANSFORM_CHAIN_CO
         }
     }
 
-    auto ss = std::make_unique<SigState>();
+    auto ss = tt::try_make_unique<SigState>();
+    if (!ss) return HR_E_OUTOFMEMORY;
     ss->pub.cbSize = sizeof(CRYPT_XML_SIGNATURE_);
     ss->pub.SignedInfo.cbSize = sizeof(CRYPT_XML_SIGNED_INFO_);
     ss->status = { sizeof(CRYPT_XML_STATUS_), STATUS_NO_ERROR, STATUS_OPENED_TO_ENCODE };
     if (!sig_id.empty()) {
         ss->sig_id_utf8 = sig_id;
         ss->pub.wszId = state->arena.dup_u8(sig_id.c_str());
+        if (!ss->pub.wszId) return HR_E_OUTOFMEMORY;
     }
     state->pub_sig_ptrs.push_back(&ss->pub);
     state->sigs.push_back(std::move(ss));
@@ -2710,14 +2728,16 @@ static WINAPI HRESULT tt_CryptXmlAddObject(HCRYPTXML_ hSignatureOrObject, DWORD 
         tt::ScopedLock dlk(e.doc->mtx);
         if (e.doc->closed || e.sig_idx >= e.doc->sigs.size()) return HR_CRYPT_XML_E_HANDLE;
         SigState &ss = *e.doc->sigs[e.sig_idx];
-        auto ob = std::make_unique<CRYPT_XML_OBJECT_>();
+        auto ob = tt::try_make_unique<CRYPT_XML_OBJECT_>();
+        if (!ob) return HR_E_OUTOFMEMORY;
         ob->cbSize = sizeof(CRYPT_XML_OBJECT_);
-        if (!oid.empty()) ob->wszId       = e.doc->arena.dup_u8(oid.c_str());
-        if (!omt.empty()) ob->wszMimeType = e.doc->arena.dup_u8(omt.c_str());
-        if (!oen.empty()) ob->wszEncoding = e.doc->arena.dup_u8(oen.c_str());
+        if (!oid.empty() && !(ob->wszId       = e.doc->arena.dup_u8(oid.c_str()))) return HR_E_OUTOFMEMORY;
+        if (!omt.empty() && !(ob->wszMimeType = e.doc->arena.dup_u8(omt.c_str()))) return HR_E_OUTOFMEMORY;
+        if (!oen.empty() && !(ob->wszEncoding = e.doc->arena.dup_u8(oen.c_str()))) return HR_E_OUTOFMEMORY;
         ob->Encoded.dwCharset = CHARSET_UTF8;
         ob->Encoded.cbData = (ULONG)obj_utf8.size();
         ob->Encoded.pbData = e.doc->arena.dup_bytes(obj_utf8.data(), obj_utf8.size());
+        if (!ob->Encoded.pbData) return HR_E_OUTOFMEMORY;
         ret_ptr = ob.get();
         ss.pub_obj_ptrs.push_back(ob.get());
         ss.pub_objects.push_back(std::move(ob));
@@ -2781,23 +2801,27 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
         if (e.doc->closed || e.sig_idx >= e.doc->sigs.size())
             return HR_CRYPT_XML_E_HANDLE;
         SigState &ss = *e.doc->sigs[e.sig_idx];
-        auto rs = std::make_unique<RefState>();
+        auto rs = tt::try_make_unique<RefState>();
+        if (!rs) return HR_E_OUTOFMEMORY;
         rs->pub.cbSize = sizeof(CRYPT_XML_REFERENCE_);
-        if (!sid.empty()) rs->pub.wszId = e.doc->arena.dup_u8(sid.c_str());
+        if (!sid.empty() && !(rs->pub.wszId = e.doc->arena.dup_u8(sid.c_str()))) return HR_E_OUTOFMEMORY;
         if (wszURI) {
             rs->has_uri = true;
             rs->uri = suri;
             rs->pub.wszUri = e.doc->arena.dup_u8(suri.c_str());
+            if (!rs->pub.wszUri) return HR_E_OUTOFMEMORY;
         }
-        if (!stype.empty()) rs->pub.wszType = e.doc->arena.dup_u8(stype.c_str());
+        if (!stype.empty() && !(rs->pub.wszType = e.doc->arena.dup_u8(stype.c_str()))) return HR_E_OUTOFMEMORY;
         rs->digest_uri = digest_uri;
         rs->pub.DigestMethod.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
         rs->pub.DigestMethod.wszAlgorithm = e.doc->arena.dup_u8(digest_uri.c_str());
+        if (!rs->pub.DigestMethod.wszAlgorithm) return HR_E_OUTOFMEMORY;
         for (const auto &tu : tf_uris) {
             rs->transforms.push_back({ tu, {} });
             CRYPT_XML_ALGORITHM_ pa{};
             pa.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
             pa.wszAlgorithm = e.doc->arena.dup_u8(tu.c_str());
+            if (!pa.wszAlgorithm) return HR_E_OUTOFMEMORY;
             rs->pub_transforms.push_back(pa);
         }
         rs->pub.cTransform = (ULONG)rs->pub_transforms.size();
@@ -2915,9 +2939,11 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         return HR_CRYPT_XML_E_HANDLE;
     RefState &rs = *e.doc->sigs[e.sig_idx]->refs[e.ref_idx];
     if (e.doc->opened_to_encode) {
+        BYTE *dp = e.doc->arena.dup_bytes(digest, dlen);
+        if (!dp) return HR_E_OUTOFMEMORY;
         rs.digest_value.assign(digest, digest + dlen);
         rs.pub.DigestValue.cbData = dlen;
-        rs.pub.DigestValue.pbData = e.doc->arena.dup_bytes(digest, dlen);
+        rs.pub.DigestValue.pbData = dp;
         rs.status.dwErrorStatus = STATUS_NO_ERROR;
         rs.status.dwInfoStatus |= STATUS_DIGEST_VALID;
         return HR_S_OK;
@@ -3112,8 +3138,13 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
                     }
                     const EVP_MD *md = parse_digest_uri(rp->digest_uri);
                     if (md && compute_digest(md, octets.empty() ? nullptr : octets.data(), octets.size(), rp->digest_value)) {
+                        BYTE *dp = e.doc->arena.dup_bytes(rp->digest_value.data(), rp->digest_value.size());
+                        if (!dp) {
+                            xmlFreeDoc(tdoc);
+                            return HR_E_OUTOFMEMORY;
+                        }
                         rp->pub.DigestValue.cbData = (ULONG)rp->digest_value.size();
-                        rp->pub.DigestValue.pbData = e.doc->arena.dup_bytes(rp->digest_value.data(), rp->digest_value.size());
+                        rp->pub.DigestValue.pbData = dp;
                     }
                 }
                 xmlFreeDoc(tdoc);
@@ -3193,16 +3224,21 @@ static WINAPI HRESULT tt_CryptXmlSign(HCRYPTXML_ hSignature, ULONG_PTR hKey, DWO
                            encode_base64(sig_bytes.data(), sig_bytes.size()) + "</SignatureValue>" +
                            keyinfo_xml + obj_embed + "</Signature>";
 
+    const WCHAR *c14n_w = e.doc->arena.dup_u8(c14n_uri.c_str());
+    const WCHAR *sig_w  = e.doc->arena.dup_u8(sig_uri.c_str());
+    BYTE *sig_pb = sig_bytes.empty() ? nullptr : e.doc->arena.dup_bytes(sig_bytes.data(), sig_bytes.size());
+    if (!c14n_w || !sig_w || (!sig_bytes.empty() && !sig_pb)) return HR_E_OUTOFMEMORY;
+
     ss.c14n_uri = c14n_uri;
     ss.sig_alg_uri = sig_uri;
     ss.sig_value = sig_bytes;
     ss.encoded_xml_utf8 = std::move(full_xml);
     ss.pub.SignedInfo.Canonicalization.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
-    ss.pub.SignedInfo.Canonicalization.wszAlgorithm = e.doc->arena.dup_u8(c14n_uri.c_str());
+    ss.pub.SignedInfo.Canonicalization.wszAlgorithm = c14n_w;
     ss.pub.SignedInfo.SignatureMethod.cbSize = sizeof(CRYPT_XML_ALGORITHM_);
-    ss.pub.SignedInfo.SignatureMethod.wszAlgorithm = e.doc->arena.dup_u8(sig_uri.c_str());
+    ss.pub.SignedInfo.SignatureMethod.wszAlgorithm = sig_w;
     ss.pub.SignatureValue.cbData = (ULONG)sig_bytes.size();
-    ss.pub.SignatureValue.pbData = e.doc->arena.dup_bytes(sig_bytes.data(), sig_bytes.size());
+    ss.pub.SignatureValue.pbData = sig_pb;
     ss.status.dwErrorStatus = STATUS_NO_ERROR;
     ss.status.dwInfoStatus |= STATUS_SIGNATURE_VALID | STATUS_DIGEST_VALID;
     return HR_S_OK;

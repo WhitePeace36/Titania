@@ -6,6 +6,7 @@
 #include "util/code_ptr.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <cstdlib>
 #include <cstring>
@@ -1400,7 +1401,15 @@ public:
         DrawInfoImpl *di = nullptr;
         hr = bind_node_info(tn, &info, &di);
         if (FAILED(hr)) { { tt::AppCall ac; tn->Release(); } return hr; }
-        auto nr = std::make_shared<NodeRef>(tn, info, di);
+        auto nr = tt::try_make_shared<NodeRef>(nullptr, nullptr, nullptr);
+        if (!nr) {
+            if (info) info->Release();
+            { tt::AppCall ac; tn->Release(); }
+            return E_OUTOFMEMORY;
+        }
+        nr->node = tn;
+        nr->info = info;
+        nr->draw_info = di;
         std::vector<std::shared_ptr<NodeRef>> dead_nodes;
         std::shared_ptr<NodeRef> dead_out;
         {
@@ -1438,7 +1447,15 @@ public:
         DrawInfoImpl *di = nullptr;
         hr = bind_node_info(tn, &info, &di);
         if (FAILED(hr)) { { tt::AppCall ac; tn->Release(); } return hr; }
-        auto nr = std::make_shared<NodeRef>(tn, info, di);
+        auto nr = tt::try_make_shared<NodeRef>(nullptr, nullptr, nullptr);
+        if (!nr) {
+            if (info) info->Release();
+            { tt::AppCall ac; tn->Release(); }
+            return E_OUTOFMEMORY;
+        }
+        nr->node = tn;
+        nr->info = info;
+        nr->draw_info = di;
         bool conflict = false;
         {
             tt::ScopedLock l(mu_);
@@ -2101,8 +2118,10 @@ public:
         std::shared_ptr<ImgRef> nr;
         if (img) {
             if (!tt_probe_com_iface(img, 3, true)) return;
+            nr = tt::try_make_shared<ImgRef>(nullptr);
+            if (!nr) return;
             { tt::AppCall ac; img->AddRef(); }
-            nr = std::make_shared<ImgRef>(img);
+            nr->img = img;
         }
         std::shared_ptr<ImgRef> old;
         {
@@ -2167,7 +2186,7 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
     if (!tt_read_guest_wstr(xml, xml_u16, 1u << 20)) return E_INVALIDARG;
     GUID g = *pclsid;
     if (desc_of(g)) return E_INVALIDARG;
-    auto cd = std::shared_ptr<CustomEffectDesc>(new (std::nothrow) CustomEffectDesc());
+    auto cd = tt::try_make_shared<CustomEffectDesc>();
     if (!cd) return E_OUTOFMEMORY;
     cd->clsid = g;
     cd->factory = (effect_factory_fn)factory_fn;

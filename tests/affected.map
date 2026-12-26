@@ -14704,3 +14704,15 @@ src/esent.cpp                        ^test_h14_p115p0_1440\b
 src/wmvcore.cpp                      ^test_h14_p115p0_1440\b
 src/etw.cpp                          ^test_h14_p115p0_1440\b
 tests/test_h14_p115p0_1440.c         ^test_h14_p115p0_1440\b
+src/avifil32.cpp                     ^test_h14_p116s_1440\b
+src/credman.cpp                      ^test_h14_p116s_1440\b
+src/cryptxml.cpp                     ^test_h14_p116s_1440\b
+src/wintrust_cat.cpp                 ^test_h14_p116s_1440\b
+src/oleaut32_ext.cpp                 ^test_h14_p116s_1440\b
+src/d2d1_effect.cpp                  ^test_h14_p116s_1440\b
+src/d2d1_target.cpp                  ^test_h14_p116s_1440\b
+src/dmusic.cpp                       ^test_h14_p116s_1440\b
+src/wic_codecs.cpp                   ^test_h14_p116s_1440\b
+src/wic.cpp                          ^test_h14_p116s_1440\b
+src/crypto.cpp                       ^test_h14_p116s_1440\b
+tests/test_h14_p116s_1440.c          ^test_h14_p116s_1440\b

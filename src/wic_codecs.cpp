@@ -17,6 +17,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "oleauto.h"
@@ -940,7 +941,8 @@ public:
 HRESULT wic_png_to_bgra(const BYTE *p, size_t n, wic_buf &out, UINT &w, UINT &h)
 {
     PngBackend be;
-    be.data = std::make_shared<wic_bytes>();
+    be.data = tt::try_make_shared<wic_bytes>();
+    if (!be.data) return E_OUTOFMEMORY;
     be.data->p = p; be.data->n = n;
     HRESULT hr = be.parse();
     if (FAILED(hr)) return hr;
@@ -1643,7 +1645,8 @@ public:
         if (!frames.empty() && !frames.back()->committed) return WINCODEC_ERR_WRONGSTATE;
         UINT a = 0, m = 0, s = 0;
         if (!dds_subresource_at(frames.size(), &a, &m, &s)) return WINCODEC_ERR_WRONGSTATE;
-        auto fr = std::make_shared<EncFrame>();
+        auto fr = tt::try_make_shared<EncFrame>();
+        if (!fr) return E_OUTOFMEMORY;
         frames.push_back(fr);
         *out = new (std::nothrow) FrameEncode(this, fr);
         if (!*out) { frames.pop_back(); return E_OUTOFMEMORY; }
@@ -1708,7 +1711,8 @@ public:
         if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
         if (committed) return WINCODEC_ERR_WRONGSTATE;
         if (!codec->multiframe && !frames.empty()) return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* single-frame formats */
-        auto fr = std::make_shared<EncFrame>();
+        auto fr = tt::try_make_shared<EncFrame>();
+        if (!fr) return E_OUTOFMEMORY;
         if (has_global_pal) { fr->pal = global_pal; fr->has_pal = true; }
         frames.push_back(fr);
         if (opts) {

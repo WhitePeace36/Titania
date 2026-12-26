@@ -13,6 +13,7 @@
 #include "util/k32_alloc.h"
 #include "util/reg_set.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <atomic>
@@ -852,9 +853,18 @@ bool load_catalog_into_store(CatStore *s, Bytes bytes)
     else
         s->version = 0x100;
 
+    auto fail_oom = [&]() {
+        s->members.clear();
+        s->cat_attrs.clear();
+        tt_heap_free(ci);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    };
+
     for (DWORD i = 0; i < ci->cCTLEntry; i++) {
         const CTL_ENTRY &e = ci->rgCTLEntry[i];
-        auto m = std::make_unique<CatMemberEntry>();
+        auto m = tt::try_make_unique<CatMemberEntry>();
+        if (!m) return fail_oom();
         m->tag = ctl_entry_tag_w(e);
         m->pub.dwCertVersion = 0x200;
         for (DWORD a = 0; a < e.cAttribute; a++) {
@@ -865,7 +875,8 @@ bool load_catalog_into_store(CatStore *s, Bytes bytes)
                 if (!b.pbData || !b.cbData) continue;
                 if (!strcmp(at.pszObjId, OID_SPC_INDIRECT_DATA)) {
                     m->enc_indirect.assign(b.pbData, b.pbData + b.cbData);
-                    auto oid_data = std::make_unique<OwnedIndirectData>();
+                    auto oid_data = tt::try_make_unique<OwnedIndirectData>();
+                    if (!oid_data) return fail_oom();
                     if (decode_spc_indirect(b.pbData, b.cbData, *oid_data)) m->indirect = std::move(oid_data);
                 } else if (!strcmp(at.pszObjId, OID_CAT_MEMBERINFO)) {
                     m->enc_memberinfo.assign(b.pbData, b.pbData + b.cbData);
@@ -875,7 +886,8 @@ bool load_catalog_into_store(CatStore *s, Bytes bytes)
                         m->pub.dwCertVersion = cv;
                     }
                 } else if (!strcmp(at.pszObjId, OID_CAT_NAMEVALUE)) {
-                    auto ae = std::make_unique<CatAttrEntry>();
+                    auto ae = tt::try_make_unique<CatAttrEntry>();
+                    if (!ae) return fail_oom();
                     DWORD fl = 0;
                     if (decode_cat_namevalue(b.pbData, b.cbData, ae->tag, fl, ae->val)) {
                         ae->pub.dwAttrTypeAndAction = fl;
@@ -892,7 +904,8 @@ bool load_catalog_into_store(CatStore *s, Bytes bytes)
     for (DWORD i = 0; i < ci->cExtension; i++) {
         const EXT &ex = ci->rgExtension[i];
         if (!ex.pszObjId || strcmp(ex.pszObjId, OID_CAT_NAMEVALUE) != 0) continue;
-        auto ae = std::make_unique<CatAttrEntry>();
+        auto ae = tt::try_make_unique<CatAttrEntry>();
+        if (!ae) return fail_oom();
         DWORD fl = 0;
         if (decode_cat_namevalue(ex.Value.pbData, ex.Value.cbData, ae->tag, fl, ae->val)) {
             ae->pub.dwAttrTypeAndAction = fl;
@@ -3891,7 +3904,8 @@ static CRYPTCATATTRIBUTE_ *cat_put_attr_checked(HANDLE hCatalog, uint64_t expect
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    auto ae = std::make_unique<CatAttrEntry>();
+    auto ae = tt::try_make_unique<CatAttrEntry>();
+    if (!ae) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     size_t tl = 0;
     while (tag[tl]) tl++;
     ae->tag.assign(tag, tag + tl + 1);
@@ -4010,7 +4024,8 @@ static CRYPTCATMEMBER_ *cat_put_member_checked(HANDLE hCatalog, uint64_t expecte
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    auto m = std::make_unique<CatMemberEntry>();
+    auto m = tt::try_make_unique<CatMemberEntry>();
+    if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     m->tag = ref_tag_w;
     m->filename = filename_w;
     m->pub.gSubjectType = subj_guid;
@@ -4040,7 +4055,8 @@ static CRYPTCATATTRIBUTE_ *cat_put_member_attr_checked(HANDLE hCatalog, uint64_t
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    auto ae = std::make_unique<CatAttrEntry>();
+    auto ae = tt::try_make_unique<CatAttrEntry>();
+    if (!ae) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     size_t tl = 0;
     while (tag[tl]) tl++;
     ae->tag.assign(tag, tag + tl + 1);
@@ -4296,7 +4312,8 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
 
         if (has_alt_sip) subj_guid = alt_sip;
 
-        auto ind = std::make_unique<OwnedIndirectData>();
+        auto ind = tt::try_make_unique<OwnedIndirectData>();
+        if (!ind) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return finish_sc(false); }
         ind->data_oid = data_oid;
         ind->alg_oid = alg_oid;
         ind->digest.assign(digest.begin(), digest.end());

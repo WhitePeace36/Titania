@@ -14,6 +14,7 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/rwlock.h"
+#include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "com.h"
 #include "crypt_int.h"
@@ -2982,9 +2983,8 @@ static WINAPI NTSTATUS_ tt_BCryptCreateMultiHash(void *alg, void **out, ULONG nH
     if (cbHashObject && (!pbHashObject || !tt_mem_writable(pbHashObject, cbHashObject))) return ST_INVALID_PARAMETER;
     if (cbSecret && (!pbSecret || !tt_mem_readable(pbSecret, cbSecret))) return ST_INVALID_PARAMETER;
 
-    auto *raw = new (std::nothrow) cng_multihash();
-    if (!raw) return ST_NO_MEMORY;
-    std::shared_ptr<cng_multihash> mh(raw);
+    auto mh = tt::try_make_shared<cng_multihash>();
+    if (!mh) return ST_NO_MEMORY;
     mh->hash_len = a->d->hash_len;
     mh->hashes.reserve(nHashes);
     for (ULONG i = 0; i < nHashes; i++) {

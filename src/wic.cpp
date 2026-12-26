@@ -15,6 +15,7 @@
 #include "util/guest_probe.h"
 #include "util/fd_io.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "com_server.h"
 #include <new>
@@ -503,11 +504,12 @@ struct wic_bytes_buf : wic_bytes {
 HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exact_size)
 {
     if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
-    auto b = std::make_shared<wic_bytes_buf>();
     if (WicStream *ws = wic_stream_try_pin(s)) {
         if (ws->kind == WicStream::MEM || ws->kind == WicStream::FILEMAP) {
+            auto b = tt::try_make_shared<wic_bytes_buf>();
+            if (!b) { ws->Release(); return E_OUTOFMEMORY; }
             b->p = ws->mem; b->n = ws->size; b->keep = (tt::IUnknown *)(IWICStream_ *)ws;   /* keeps the reference */
-            out = b;
+            out = std::move(b);
             return S_OK;
         }
         ws->Release();
@@ -551,9 +553,14 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exac
         if (hr == S_FALSE) break;
     }
     if (SUCCEEDED(ret)) {
-        b->buf = std::move(*raw_buf);
-        b->p = (const BYTE *)b->buf.data(); b->n = b->buf.size();
-        out = b;
+        auto b = tt::try_make_shared<wic_bytes_buf>();
+        if (!b) {
+            ret = E_OUTOFMEMORY;
+        } else {
+            b->buf = std::move(*raw_buf);
+            b->p = (const BYTE *)b->buf.data(); b->n = b->buf.size();
+            out = std::move(b);
+        }
     }
     buf_undo.end();
     delete raw_buf;

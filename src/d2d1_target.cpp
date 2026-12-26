@@ -5,6 +5,7 @@
 #include "util/com_slots.h"
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include <float.h>
 #include <new>
@@ -108,7 +109,7 @@ struct RT {
     }
     std::vector<Bitmap *> tiles;            /* the last tiles; a draw uses at most one */
     EffectPool effects;
-    std::shared_ptr<VertexBufferCache> vb_cache = std::make_shared<VertexBufferCache>();
+    std::shared_ptr<VertexBufferCache> vb_cache = tt::try_make_shared<VertexBufferCache>();
     bool opacity = false;   /* the current draw has an opacity brush: */
     Params op;
     void *op_srv, *op_samp;
