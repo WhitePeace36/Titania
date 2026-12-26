@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <errno.h>
 #include <new>
+#include <string_view>
 #include <openssl/pem.h>
 #include <openssl/pkcs7.h>
 #include <openssl/rsa.h>
@@ -94,15 +95,28 @@ bool to_base64_try(const BYTE *d, DWORD n, bool wrap, bool cr, bool eol_end, boo
     return flush();
 }
 /* stop_at_junk: CRYPT_STRING_BASE64 ends the data at a foreign character after whole 4-character groups (Win11 26100) */
-bool from_base64(const char *s, size_t n, std::vector<unsigned char> &out, bool stop_at_junk = false)
+bool from_base64(const char *s, size_t n, tt::TryBuf &out, bool &oom, bool stop_at_junk = false, bool uri = false)
 {
+    unsigned char chunk[1024];
+    size_t cpos = 0;
+    auto flush = [&]() -> bool {
+        if (!cpos) return true;
+        if (!out.append(chunk, cpos)) { oom = true; return false; }
+        cpos = 0;
+        return true;
+    };
+    auto putb = [&](unsigned char b) -> bool {
+        if (cpos == sizeof(chunk) && !flush()) return false;
+        chunk[cpos++] = b;
+        return true;
+    };
     uint32_t acc = 0; int bits = 0, grp = 0;
     size_t i = 0;
     while (i < n) {
         char c = s[i++];
         if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
         if (c == '=') {
-            if (grp == 0) return true;
+            if (grp == 0) return flush();
             int need = 4 - grp, eqs = 1;
             while (eqs < need && i < n) {
                 char c2 = s[i++];
@@ -111,33 +125,42 @@ bool from_base64(const char *s, size_t n, std::vector<unsigned char> &out, bool 
                 eqs++;
             }
             if (eqs < need) return false;
-            if (grp == 1) out.push_back((unsigned char)(((acc << 2) | 4u) & 0xFF));
-            return true;
+            if (grp == 1 && !putb((unsigned char)(((acc << 2) | 4u) & 0xFF))) return false;
+            return flush();
+        }
+        if (uri) {
+            if (c == '-') c = '+';
+            else if (c == '_') c = '/';
+            else if (c == '+' || c == '/') return false;
         }
         int val = tt_base64_val((unsigned char)c);
-        if (val < 0) return stop_at_junk && grp == 0 && !out.empty();
+        if (val < 0) return stop_at_junk && grp == 0 && (out.size() + cpos) > 0 && flush();
         acc = (acc << 6) | (uint32_t)val;
         bits += 6;
         grp = (grp + 1) & 3;
-        if (bits >= 8) { bits -= 8; out.push_back((unsigned char)((acc >> bits) & 0xFF)); }
+        if (bits >= 8) {
+            bits -= 8;
+            if (!putb((unsigned char)((acc >> bits) & 0xFF))) return false;
+        }
     }
-    if (grp == 1) out.push_back((unsigned char)(((acc << 2) | 4u) & 0xFF));
-    return true;
+    if (grp == 1 && !putb((unsigned char)(((acc << 2) | 4u) & 0xFF))) return false;
+    return flush();
 }
-bool find_pem(const std::string &s, size_t *body_off, size_t *body_len, DWORD *skip_out)
+bool find_pem(const char *s, size_t n, size_t *body_off, size_t *body_len, DWORD *skip_out)
 {
-    size_t b = s.find("-----BEGIN ");
-    if (b == std::string::npos) return false;
-    size_t b_end = s.find("-----", b + 11);
-    if (b_end == std::string::npos) return false;
+    std::string_view sv(s, n);
+    size_t b = sv.find("-----BEGIN ");
+    if (b == std::string_view::npos) return false;
+    size_t b_end = sv.find("-----", b + 11);
+    if (b_end == std::string_view::npos) return false;
     size_t start = b_end + 5;
-    size_t e = s.find("-----END ", start);
-    if (e == std::string::npos) return false;
-    size_t e_end = s.find("-----", e + 9);
-    if (e_end == std::string::npos) return false;
+    size_t e = sv.find("-----END ", start);
+    if (e == std::string_view::npos) return false;
+    size_t e_end = sv.find("-----", e + 9);
+    if (e_end == std::string_view::npos) return false;
     *body_off = start;
     *body_len = e - start;
-    if (skip_out) *skip_out = (DWORD)b;
+    if (skip_out) *skip_out = b > (size_t)UINT32_MAX ? UINT32_MAX : (DWORD)b;
     return true;
 }
 BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, tt::TryBuf &o)
@@ -257,7 +280,7 @@ BOOL decode_hex_direct(const char *s, size_t len, bool wide, DWORD type, BYTE *o
     };
     int c = next_ch();
     while (c && c != 0xFFFF && is_hex_sep((unsigned char)c)) c = next_ch();
-    DWORD byte_idx = 0;
+    size_t byte_idx = 0;
     int d1;
     while (c > 0 && c < 256 && (d1 = hex_val((unsigned char)c)) >= 0) {
         int c2 = next_ch();
@@ -265,6 +288,11 @@ BOOL decode_hex_direct(const char *s, size_t len, bool wide, DWORD type, BYTE *o
         if (d2 < 0) {
             if (!out) *cb = 0;
             tt_set_last_error(ERROR_INVALID_DATA);
+            return FALSE;
+        }
+        if (byte_idx == (size_t)UINT32_MAX) {
+            if (!out) *cb = 0;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
         if (out && byte_idx < cap) out[byte_idx] = (BYTE)((d1 << 4) | d2);
@@ -281,7 +309,7 @@ BOOL decode_hex_direct(const char *s, size_t len, bool wide, DWORD type, BYTE *o
     }
     if (out && byte_idx > cap) { tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
     if (used) *used = (type == 0xc) ? 0xc : 4;
-    *cb = byte_idx;
+    *cb = (DWORD)byte_idx;
     return TRUE;
 }
 }
@@ -367,22 +395,32 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
     *cch = (DWORD)o.size();
     return TRUE;
 }
-static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE *out, DWORD cap, DWORD *cb, DWORD *skip, DWORD *used)
+static BOOL string_to_binary(const char *s, size_t slen, bool wide, DWORD flags, BYTE *out, DWORD cap, DWORD *cb, DWORD *skip, DWORD *used)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (wide && s.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (wide && slen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (skip) *skip = 0;
     if (used) *used = 0;
     if (flags & ~0x2000FFFFu) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }   /* CRYPT_STRING_STRICT may be set */
     DWORD type = flags & 0xffff;
     if (type == 4 || type == 0xc)
-        return decode_hex_direct(s.data(), s.size(), wide, type, out, cap, cb, skip, used);
-    auto parse_hex_dump = [&](DWORD htype, std::vector<unsigned char> &dst) -> bool {
-        dst.clear();
+        return decode_hex_direct(s, slen, wide, type, out, cap, cb, skip, used);
+    bool oom = false;
+    auto reset_buf = [](tt::TryBuf &b) { tt::TryBuf empty; b.swap(empty); };
+    auto parse_hex_dump = [&](DWORD htype, tt::TryBuf &dst) -> bool {
+        reset_buf(dst);
         bool has_addr = (htype == 0xa || htype == 0xb);
         bool has_ascii = (htype == 5 || htype == 0xb);
-        size_t pos = 0, slen = s.size();
+        size_t pos = 0;
         bool any = false;
+        unsigned char chunk[1024];
+        size_t cpos = 0;
+        auto flush = [&]() -> bool {
+            if (!cpos) return true;
+            if (!dst.append(chunk, cpos)) { oom = true; return false; }
+            cpos = 0;
+            return true;
+        };
         while (pos < slen) {
             size_t eol = pos;
             while (eol < slen && s[eol] != '\r' && s[eol] != '\n') eol++;
@@ -404,7 +442,8 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
                     int d1 = hex_val((unsigned char)s[p]);
                     int d2 = (p + 1 < eol) ? hex_val((unsigned char)s[p + 1]) : -1;
                     if (d1 < 0 || d2 < 0) return false;
-                    dst.push_back((unsigned char)((d1 << 4) | d2));
+                    if (cpos == sizeof(chunk) && !flush()) return false;
+                    chunk[cpos++] = (unsigned char)((d1 << 4) | d2);
                     p += 2;
                     row_bytes++;
                     sp = 0;
@@ -418,64 +457,67 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
             pos = eol;
             while (pos < slen && (s[pos] == '\r' || s[pos] == '\n')) pos++;
         }
-        return any;
+        return any && flush();
     };
-    std::vector<unsigned char> v;
+    tt::TryBuf v;
     DWORD skip_pos = 0, resolved = type;
     bool ok = false;
     switch (type) {
     case 1:
-        ok = from_base64(s.data(), s.size(), v, true);
+        ok = from_base64(s, slen, v, oom, true);
         resolved = 1;
         break;
-    case 0xd: {   /* CRYPT_STRING_BASE64URI */
-        std::string t = s;
-        for (char &c : t) c = c == '-' ? '+' : c == '_' ? '/' : c == '+' || c == '/' ? '!' : c;
-        ok = from_base64(t.data(), t.size(), v);
+    case 0xd:   /* CRYPT_STRING_BASE64URI */
+        ok = from_base64(s, slen, v, oom, false, true);
         resolved = 0xd;
         break;
-    }
     case 0: case 3: case 9: {
         size_t bo = 0, bl = 0;
-        if (find_pem(s, &bo, &bl, &skip_pos)) ok = from_base64(s.data() + bo, bl, v);
+        if (find_pem(s, slen, &bo, &bl, &skip_pos)) ok = from_base64(s + bo, bl, v, oom);
         resolved = type;
         break;
     }
     case 6: {   /* CRYPT_STRING_BASE64_ANY */
         size_t bo = 0, bl = 0;
-        if (find_pem(s, &bo, &bl, &skip_pos) && from_base64(s.data() + bo, bl, v)) { ok = true; resolved = 0; }
-        else {
+        if (find_pem(s, slen, &bo, &bl, &skip_pos) && from_base64(s + bo, bl, v, oom)) { ok = true; resolved = 0; }
+        else if (!oom) {
             tt_set_last_error(ERROR_INVALID_DATA);
-            v.clear(); skip_pos = 0; ok = from_base64(s.data(), s.size(), v); resolved = 1;
+            reset_buf(v); skip_pos = 0; ok = from_base64(s, slen, v, oom); resolved = 1;
         }
         break;
     }
     case 2:
-        v.assign(s.begin(), s.end()); ok = true; resolved = 2;
+        if (!v.append(s, slen)) { oom = true; break; }
+        ok = true; resolved = 2;
         break;
     case 7: {   /* CRYPT_STRING_ANY */
         size_t bo = 0, bl = 0;
-        if (find_pem(s, &bo, &bl, &skip_pos) && from_base64(s.data() + bo, bl, v)) { ok = true; resolved = 0; }
-        else {
+        if (find_pem(s, slen, &bo, &bl, &skip_pos) && from_base64(s + bo, bl, v, oom)) { ok = true; resolved = 0; }
+        else if (!oom) {
             tt_set_last_error(ERROR_INVALID_DATA);
-            v.clear(); skip_pos = 0;
-            if (from_base64(s.data(), s.size(), v) && !v.empty()) { ok = true; resolved = 1; }
+            reset_buf(v); skip_pos = 0;
+            if (from_base64(s, slen, v, oom) && v.size() > 0) { ok = true; resolved = 1; }
+            else if (oom) { break; }
             /* the raw-bytes fallback is the A form's only: W fails with ERROR_INVALID_USER_BUFFER (Win11 26100) */
             else if (wide) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
-            else { v.assign(s.begin(), s.end()); ok = true; resolved = 2; }
+            else {
+                reset_buf(v);
+                if (!v.append(s, slen)) { oom = true; break; }
+                ok = true; resolved = 2;
+            }
         }
         break;
     }
     case 8: {   /* CRYPT_STRING_HEX_ANY */
         if (parse_hex_dump(0xa, v)) { tt_set_last_error(ERROR_INVALID_DATA); ok = true; resolved = 0xa; }
-        else if (parse_hex_dump(0xb, v)) { tt_set_last_error(ERROR_INVALID_DATA); ok = true; resolved = 0xb; }
-        else {
+        else if (!oom && parse_hex_dump(0xb, v)) { tt_set_last_error(ERROR_INVALID_DATA); ok = true; resolved = 0xb; }
+        else if (!oom) {
             tt_set_last_error(ERROR_INVALID_DATA);
             DWORD probe_cb = 0;
-            if (decode_hex_direct(s.data(), s.size(), wide, 4, nullptr, 0, &probe_cb, nullptr, nullptr))
-                return decode_hex_direct(s.data(), s.size(), wide, 4, out, cap, cb, skip, used);
+            if (decode_hex_direct(s, slen, wide, 4, nullptr, 0, &probe_cb, nullptr, nullptr))
+                return decode_hex_direct(s, slen, wide, 4, out, cap, cb, skip, used);
             if (parse_hex_dump(5, v)) { tt_set_last_error(ERROR_INVALID_DATA); ok = true; resolved = 5; }
-            else { if (!out) *cb = 0; return FALSE; }
+            else if (!oom) { if (!out) *cb = 0; return FALSE; }
         }
         break;
     }
@@ -487,6 +529,11 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
     }
     default:
         tt_set_last_error(ERROR_INVALID_DATA);
+        return FALSE;
+    }
+    if (oom || v.size() > (size_t)UINT32_MAX) {
+        if (!out) *cb = 0;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     if (!ok) { if (!out) *cb = 0; tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }   /* size query zeroes *pcb (Win11 26100) */
@@ -507,7 +554,7 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
         tt_set_last_error(type == 7 && wide ? 1784 /* ERROR_INVALID_USER_BUFFER */ : ERROR_MORE_DATA);
         return FALSE;
     }
-    if (!v.empty()) memcpy(out, v.data(), v.size());
+    if (v.size()) memcpy(out, v.data(), v.size());
     *cb = (DWORD)v.size();
     if (skip) *skip = skip_pos;
     if (used) *used = resolved;
@@ -522,15 +569,25 @@ static WINAPI BOOL tt_CryptStringToBinaryA(const char *s, DWORD n, DWORD flags, 
     DWORD cap = *cb;
     size_t len = 0;
     if (n) {
-        if (n > (64u << 20) || !tt_mem_readable(s, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_mem_readable(s, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         len = n;
-    } else if (!tt_safe_cstrnlen(s, 64u << 20, &len)) {
+    } else if (!tt_peek_len(s, &len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    if (out && cap && (cap > (64u << 20) || !tt_mem_writable(out, cap))) {
+    if (out && cap && !tt_mem_writable(out, cap)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    return string_to_binary(std::string(s, len), false, flags, out, cap, cb, skip, used);
+    tt::TryBuf in;
+    if (len) {
+        char chunk[1024];
+        for (size_t off = 0; off < len; ) {
+            size_t take = std::min<size_t>(sizeof chunk, len - off);
+            if (!tt_peek_copy(chunk, s + off, take)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!in.append(chunk, take)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            off += take;
+        }
+    }
+    return string_to_binary(in.data(), in.size(), false, flags, out, cap, cb, skip, used);
 }
 static WINAPI BOOL tt_CryptStringToBinaryW(const WCHAR *s, DWORD n, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
 {
@@ -541,18 +598,30 @@ static WINAPI BOOL tt_CryptStringToBinaryW(const WCHAR *s, DWORD n, DWORD flags,
     DWORD cap = *cb;
     size_t len = 0;
     if (n) {
-        if (n > (32u << 20) || !tt_mem_readable(s, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(s, bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
         len = n;
-    } else if (!tt_safe_wcsnlen(s, 32u << 20, &len)) {
+    } else if (!tt_peek_len(s, &len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    if (out && cap && (cap > (64u << 20) || !tt_mem_writable(out, cap))) {
+    if (out && cap && !tt_mem_writable(out, cap)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    std::string a;
-    a.reserve(len);
-    for (size_t i = 0; i < len; i++) a += s[i] < 128 ? (char)s[i] : '?';
-    return string_to_binary(a, true, flags, out, cap, cb, skip, used);
+    tt::TryBuf in;
+    if (len) {
+        WCHAR wchunk[512];
+        char achunk[512];
+        for (size_t off = 0; off < len; ) {
+            size_t take = std::min<size_t>(512u, len - off);
+            if (!tt_peek_copy(wchunk, s + off, take * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            for (size_t i = 0; i < take; i++) achunk[i] = wchunk[i] < 128 ? (char)wchunk[i] : '?';
+            if (!in.append(achunk, take)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            off += take;
+        }
+    }
+    return string_to_binary(in.data(), in.size(), true, flags, out, cap, cb, skip, used);
 }
 /* ---- DPAPI: AES-256-GCM with a per-prefix key ---- */
 namespace {

@@ -498,7 +498,52 @@ static void test_crypt_bin_to_str_caps(void)
     CHECK(ok_w && cch_w == expected, "CryptBinaryToStringW >64 MiB size query ok=%d cch=%lu want=%lu err=%lu",
           ok_w, (unsigned long)cch_w, (unsigned long)expected, (unsigned long)GetLastError());
 
+    /* Full >64 MiB CryptBinaryToStringA -> CryptStringToBinaryA round-trip */
+    if (ok_a && cch_a == expected) {
+        char *b64 = (char *)VirtualAlloc(NULL, cch_a, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(b64 != NULL, "VirtualAlloc >85 MiB b64");
+        if (b64) {
+            DWORD out_cch = cch_a;
+            BOOL enc_ok = CryptBinaryToStringA(buf, len, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, b64, &out_cch);
+            CHECK(enc_ok && out_cch == expected - 1u, "CryptBinaryToStringA >64 MiB encode ok=%d cch=%lu err=%lu",
+                  enc_ok, (unsigned long)out_cch, (unsigned long)GetLastError());
+            if (enc_ok) {
+                DWORD dec_cb = 0;
+                BOOL q_ok = CryptStringToBinaryA(b64, out_cch, CRYPT_STRING_BASE64, NULL, &dec_cb, NULL, NULL);
+                CHECK(q_ok && dec_cb == len, "CryptStringToBinaryA >64 MiB size query ok=%d cb=%lu want=%lu err=%lu",
+                      q_ok, (unsigned long)dec_cb, (unsigned long)len, (unsigned long)GetLastError());
+                BYTE *dec = (BYTE *)VirtualAlloc(NULL, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                CHECK(dec != NULL, "VirtualAlloc >64 MiB dec");
+                if (dec) {
+                    DWORD got_cb = len;
+                    BOOL d_ok = CryptStringToBinaryA(b64, out_cch, CRYPT_STRING_BASE64, dec, &got_cb, NULL, NULL);
+                    CHECK(d_ok && got_cb == len && dec[0] == 0xAB && dec[len - 1] == 0xCD,
+                          "CryptStringToBinaryA >64 MiB roundtrip ok=%d cb=%lu b0=0x%02x bend=0x%02x err=%lu",
+                          d_ok, (unsigned long)got_cb, dec[0], dec[len - 1], (unsigned long)GetLastError());
+                    VirtualFree(dec, 0, MEM_RELEASE);
+                }
+            }
+            VirtualFree(b64, 0, MEM_RELEASE);
+        }
+    }
     VirtualFree(buf, 0, MEM_RELEASE);
+
+    /* CryptStringToBinaryW >32 MiB WCHARs (old 32 MiB cap removed) */
+    {
+        const DWORD wlen = (32u << 20) + 16u; /* multiple of 4 base64 'A's -> 24 MiB + 12 B */
+        WCHAR *wbuf = (WCHAR *)VirtualAlloc(NULL, (size_t)(wlen + 1u) * sizeof(WCHAR), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(wbuf != NULL, "VirtualAlloc >32M WCHARs");
+        if (wbuf) {
+            for (DWORD i = 0; i < wlen; i++) wbuf[i] = L'A';
+            wbuf[wlen] = 0;
+            DWORD cb_w = 0;
+            BOOL ok_sw = CryptStringToBinaryW(wbuf, wlen, CRYPT_STRING_BASE64, NULL, &cb_w, NULL, NULL);
+            DWORD want_w = (wlen / 4u) * 3u;
+            CHECK(ok_sw && cb_w == want_w, "CryptStringToBinaryW >32M WCHARs ok=%d cb=%lu want=%lu err=%lu",
+                  ok_sw, (unsigned long)cb_w, (unsigned long)want_w, (unsigned long)GetLastError());
+            VirtualFree(wbuf, 0, MEM_RELEASE);
+        }
+    }
 }
 
 /* ---- 5. SIB-STK64K: 64 KiB reserved-stack thread calling setupapi/iphlpapi/dnsapi/ntdll_ldr ---- */
