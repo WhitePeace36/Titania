@@ -1983,7 +1983,11 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
     }
     if (drop_pub) rot_unpublish(copy);
     for (rot_entry &d : dead) rot_destroy_unlocked(d);
-    *cookie = k;
+    if (!tt_poke(cookie, k)) {
+        HRESULT rot_revoke(DWORD cookie);
+        rot_revoke(k);
+        return E_POINTER;
+    }
     return dup ? MK_S_MONIKERALREADYREGISTERED : S_OK;
 }
 HRESULT rot_revoke(DWORD cookie)
@@ -2028,7 +2032,7 @@ public:
     {
         if (!obj || !name || !cookie || (flags & ~3u /* ROTFLAGS_REGISTRATIONKEEPSALIVE | ALLOWANYCLIENT */)) return E_INVALIDARG;
         if (!tt_mem_writable(cookie, sizeof(*cookie))) return E_POINTER;
-        if (!tt_poke(cookie, (DWORD)0)) return E_INVALIDARG;
+        if (!tt_poke(cookie, (DWORD)0)) return E_POINTER;
         if (!tt_probe_com_iface(obj, 3, true) || !tt_probe_com_iface(name, 23, true)) return E_INVALIDARG;
         IMoniker *reduced = nullptr;
         FILETIME ft = {};

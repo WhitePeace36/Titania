@@ -4621,6 +4621,7 @@ public:
 
 static HRESULT ps_create_store_from_pss(tt::IUnknown *ppss, DWORD grfMode, const GUID &target, void **ppv)
 {
+    if (!tt_probe_com_iface(ppss, 3, true)) return E_INVALIDARG_;
     IPropertySetStorage_ps *pss = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = ppss->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss); }

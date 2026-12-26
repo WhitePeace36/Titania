@@ -502,6 +502,57 @@ static void test_oleaut32_sa(void)
         VirtualFree(cell_page, 0, MEM_RELEASE);
     }
 
+    /* 4g. R1-1 & R1-2: sa_drop_data / SaMark::end when Release unmaps or write-protects psa with valid SaTail */
+    unsigned char *drop_page = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (drop_page) {
+        for (int mode = 0; mode < 2; mode++) {
+            memset(drop_page, 0, 4096);
+            SAFEARRAY *dsa = (SAFEARRAY *)(drop_page + 64);
+            IUnknown *elem_buf[1];
+            GuardUnk du = { &g_gunk_vtbl, 2, NULL, 0, drop_page, mode == 0 ? PAGE_NOACCESS : PAGE_READONLY, NULL, 0, 0 };
+            elem_buf[0] = (IUnknown *)&du;
+            dsa->cDims = 1;
+            dsa->fFeatures = FADF_UNKNOWN | FADF_STATIC;
+            dsa->cbElements = sizeof(IUnknown *);
+            dsa->pvData = elem_buf;
+            dsa->rgsabound[0].cElements = 1;
+            dsa->rgsabound[0].lLbound = 0;
+            uint64_t *tkey = (uint64_t *)(dsa->rgsabound + 1);
+            *tkey = 0x53414D4B5A5A5A5AULL ^ (uintptr_t)tkey;
+            hr = SafeArrayDestroyData(dsa);
+            VirtualProtect(drop_page, 4096, PAGE_READWRITE, &oldp);
+            CHECK(hr == S_OK && du.refs == 1,
+                  "R1-1/2 SafeArrayDestroyData SaTail mode=%d hr=0x%08lx refs=%ld", mode, (unsigned long)hr, (long)du.refs);
+        }
+        VirtualFree(drop_page, 0, MEM_RELEASE);
+    }
+
+    /* 4h. R1-6: SafeArrayCopyData when dst old->Release makes dst.pv READONLY */
+    unsigned char *dst_cell_page = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (dst_cell_page) {
+        SAFEARRAY *src = SafeArrayCreateVector(VT_UNKNOWN, 0, 1);
+        SAFEARRAY *dst = SafeArrayCreateVector(VT_UNKNOWN, 0, 1);
+        if (src && dst) {
+            GuardUnk new_u = { &g_gunk_vtbl, 1, NULL, 0, NULL, 0, NULL, 0, 0 };
+            GuardUnk old_u = { &g_gunk_vtbl, 2, NULL, 0, dst_cell_page, PAGE_READONLY, NULL, 0, 0 };
+            LONG i0 = 0;
+            CHECK(SafeArrayPutElement(src, &i0, (IUnknown *)&new_u) == S_OK && new_u.refs == 2, "R1-6 seed src");
+            void *orig_dst_pv = dst->pvData;
+            ((IUnknown **)dst_cell_page)[0] = (IUnknown *)&old_u;
+            dst->pvData = dst_cell_page;
+            hr = SafeArrayCopyData(src, dst);
+            VirtualProtect(dst_cell_page, 4096, PAGE_READWRITE, &oldp);
+            CHECK(hr == E_INVALIDARG && new_u.refs == 2 && old_u.refs == 1,
+                  "R1-6 SafeArrayCopyData dst READONLY hr=0x%08lx new_refs=%ld old_refs=%ld",
+                  (unsigned long)hr, (long)new_u.refs, (long)old_u.refs);
+            dst->pvData = orig_dst_pv;
+            SafeArrayDestroy(dst);
+            SafeArrayDestroy(src);
+            CHECK(new_u.refs == 1, "R1-6 src destroy released new_u (refs=%ld)", (long)new_u.refs);
+        }
+        VirtualFree(dst_cell_page, 0, MEM_RELEASE);
+    }
+
     VirtualFree(out_page, 0, MEM_RELEASE);
 }
 
@@ -875,6 +926,26 @@ static void test_com_runtime_register(void)
           "SIB-H16IO-18 CoRegisterClassObject rollback removed class (ghr=0x%08lx)", (unsigned long)ghr);
     if (got) IUnknown_Release((IUnknown *)got);
 
+    /* R1-5: RunningObjectTable::Register post-AppCall cookie NOACCESS -> E_POINTER + rot_revoke rollback */
+    IRunningObjectTable *rot = NULL;
+    hr = GetRunningObjectTable(0, &rot);
+    CHECK(hr == S_OK && rot != NULL, "GetRunningObjectTable hr=0x%08lx", (unsigned long)hr);
+    if (rot) {
+        IMoniker *mk = NULL;
+        hr = CreateItemMoniker(L"!", L"tt_h16_p127_rot_test", &mk);
+        CHECK(hr == S_OK && mk != NULL, "CreateItemMoniker hr=0x%08lx", (unsigned long)hr);
+        if (mk) {
+            GuardUnk robj = { &g_gunk_vtbl, 1, cookie_page, PAGE_NOACCESS, NULL, 0, NULL, 0, 0 };
+            hr = IRunningObjectTable_Register(rot, 0, (IUnknown *)&robj, mk, (DWORD *)cookie_page);
+            VirtualProtect(cookie_page, 4096, PAGE_READWRITE, &oldp);
+            CHECK(hr == E_POINTER && robj.refs == 1,
+                  "R1-5 ROT::Register post-AddRef cookie NOACCESS hr=0x%08lx refs=%ld", (unsigned long)hr, (long)robj.refs);
+            CHECK(IRunningObjectTable_IsRunning(rot, mk) != S_OK, "R1-5 ROT::Register rollback removed entry");
+            IMoniker_Release(mk);
+        }
+        IRunningObjectTable_Release(rot);
+    }
+
     VirtualFree(cookie_page, 0, MEM_RELEASE);
 }
 
@@ -887,6 +958,7 @@ typedef struct GuardPsUnk {
     int protect_on_call;
     int call_num;
     HRESULT ret_hr;
+    int bad_pss_on_call;
 } GuardPsUnk;
 
 static HRESULT STDMETHODCALLTYPE gps_qi(IUnknown *t, REFIID riid, void **ppv)
@@ -895,6 +967,10 @@ static HRESULT STDMETHODCALLTYPE gps_qi(IUnknown *t, REFIID riid, void **ppv)
     GuardPsUnk *s = (GuardPsUnk *)t;
     s->call_num++;
     if (ppv) *ppv = NULL;
+    if (s->bad_pss_on_call && s->call_num == s->bad_pss_on_call) {
+        if (ppv) *ppv = (void *)(uintptr_t)0x10000;
+        return S_OK;
+    }
     if (s->protect_page && s->call_num == s->protect_on_call) {
         DWORD old = 0;
         VirtualProtect(s->protect_page, 4096, PAGE_NOACCESS, &old);
@@ -926,14 +1002,20 @@ static void test_propsys_postio(void)
     DWORD oldp = 0;
 
     /* 7a. PSCreatePropertyStoreFromObject: QI for IPropertyStoreCache unmaps ppv */
-    GuardPsUnk obj = { &g_gps_vtbl, 1, p_ppv, 2, 0, E_NOINTERFACE };
+    GuardPsUnk obj = { &g_gps_vtbl, 1, p_ppv, 2, 0, E_NOINTERFACE, 0 };
     HRESULT hr = pFromObj((IUnknown *)&obj, STGM_READ, &kIID_IPropStoreCache, (void **)p_ppv);
     VirtualProtect(p_ppv, 4096, PAGE_READWRITE, &oldp);
     CHECK(hr == E_POINTER, "SIB-H16IO-23 PSCreatePropertyStoreFromObject post-QI ppv NOACCESS hr=0x%08lx", (unsigned long)hr);
 
+    /* 7a2. R1-3: PSCreatePropertyStoreFromObject: QI for IPropertySetStorage returns unmapped ptr -> E_INVALIDARG */
+    GuardPsUnk bad_pss = { &g_gps_vtbl, 1, NULL, 0, 0, E_NOINTERFACE, 2 };
+    void *bad_out = NULL;
+    hr = pFromObj((IUnknown *)&bad_pss, STGM_READ, &kIID_IPropertyStore, &bad_out);
+    CHECK(hr == E_INVALIDARG && bad_out == NULL, "R1-3 PSCreatePropertyStoreFromObject bad pss hr=0x%08lx", (unsigned long)hr);
+
     /* 7b. PSCreateMultiplexPropertyStore: QI unmaps riid -> must still succeed using snapshotted riid! */
     memcpy(p_iid, &kIID_IPropertyStore, sizeof(GUID));
-    GuardPsUnk st1 = { &g_gps_vtbl, 1, p_iid, 1, 0, E_NOINTERFACE };
+    GuardPsUnk st1 = { &g_gps_vtbl, 1, p_iid, 1, 0, E_NOINTERFACE, 0 };
     IUnknown *arr[1] = { (IUnknown *)&st1 };
     void *out_store = NULL;
     hr = pMux(arr, 1, (const GUID *)p_iid, &out_store);
@@ -943,7 +1025,7 @@ static void test_propsys_postio(void)
     if (out_store) IUnknown_Release((IUnknown *)out_store);
 
     /* 7c. PSCreateMultiplexPropertyStore: QI unmaps ppv -> must return E_POINTER without crashing */
-    GuardPsUnk st2 = { &g_gps_vtbl, 1, p_ppv, 1, 0, E_NOINTERFACE };
+    GuardPsUnk st2 = { &g_gps_vtbl, 1, p_ppv, 1, 0, E_NOINTERFACE, 0 };
     arr[0] = (IUnknown *)&st2;
     hr = pMux(arr, 1, &kIID_IPropertyStore, (void **)p_ppv);
     VirtualProtect(p_ppv, 4096, PAGE_READWRITE, &oldp);
@@ -962,7 +1044,7 @@ static void test_propsys_postio(void)
     CHECK(hr == S_OK && psf != NULL, "PSGetPropertySystem(IPropertyStoreFactory) hr=0x%08lx", (unsigned long)hr);
     if (psf) {
         memcpy(p_iid, &kIID_IPropertyStore, sizeof(GUID));
-        GuardPsUnk fac = { &g_gps_vtbl, 1, p_iid, 1, 0, E_NOINTERFACE };
+        GuardPsUnk fac = { &g_gps_vtbl, 1, p_iid, 1, 0, E_NOINTERFACE, 0 };
         void *got = NULL;
         hr = psf->lpVtbl->GetPropertyStore(psf, 0, (IUnknown *)&fac, (const GUID *)p_iid, &got);
         VirtualProtect(p_iid, 4096, PAGE_READWRITE, &oldp);
@@ -970,7 +1052,7 @@ static void test_propsys_postio(void)
               "SIB-H16IO-23 GetPropertyStore snapshotted riid hr=0x%08lx got=%p", (unsigned long)hr, got);
         if (got) IUnknown_Release((IUnknown *)got);
 
-        GuardPsUnk fac2 = { &g_gps_vtbl, 1, p_ppv, 1, 0, E_NOINTERFACE };
+        GuardPsUnk fac2 = { &g_gps_vtbl, 1, p_ppv, 1, 0, E_NOINTERFACE, 0 };
         hr = psf->lpVtbl->GetPropertyStore(psf, 0, (IUnknown *)&fac2, &kIID_IPropertyStore, (void **)p_ppv);
         VirtualProtect(p_ppv, 4096, PAGE_READWRITE, &oldp);
         CHECK(hr == E_POINTER, "SIB-H16IO-23 GetPropertyStore post-QI ppv NOACCESS hr=0x%08lx", (unsigned long)hr);

@@ -2445,6 +2445,7 @@ public:
             (advf && !tt_mem_writable(advf, sizeof(*advf))) ||
             (sink && !tt_mem_writable(sink, sizeof(*sink))))
             return E_POINTER;
+        if (sink) *sink = nullptr;
         UnkBox *b = nullptr;
         DWORD a = 0, f = 0;
         {
@@ -3238,6 +3239,7 @@ public:
     HRESULT WINAPI GetClientSite(tt::IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         UnkBox *b = snap_box(client_site_);
         if (b) {
             tt::UnwindUndo b_u(b, [](void *p) { static_cast<UnkBox *>(p)->release(); });

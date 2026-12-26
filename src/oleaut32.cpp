@@ -1189,7 +1189,7 @@ struct SaMark {
     }
     bool end()   /* true: the program has destroyed the array, the caller frees the descriptor */
     {
-        if (!t || !own()) return false;
+        if (!t || !own() || !tt_mem_writable(t, sizeof(*t))) return false;
         t->mark = nullptr;
         t->done = 0;
         return t->gone;
@@ -1379,7 +1379,9 @@ static HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
         const bool own = m.own();
         USHORT now_dims = 0;
         const bool desc_ok = sa_probe_desc(psa, true, &now_dims);
-        if (!keep && (own || !m.t || !m.t->mark)) {   /* (mark: another thread releases them now) */
+        void *t_mark = nullptr;
+        const bool no_other_mark = !m.t || (tt_peek_ptr((const void *const *)&m.t->mark, &t_mark) && !t_mark);
+        if (!keep && (own || (desc_ok && no_other_mark))) {   /* (mark: another thread releases them now) */
             if (desc_ok) {
                 const SaCells now = sa_cells(psa, now_dims);   /* from a Redim inside, perhaps with objects */
                 tt_poke(&psa->pvData, (void *)NULL);
@@ -1390,11 +1392,23 @@ static HRESULT sa_drop_data(SAFEARRAY *psa, bool *gone)
         *gone = m.end();
         if (keep && !own) return S_OK;
         if (keep) { if (size_t bytes = 0; c.pv && c.bytes(&bytes)) memset(c.pv, 0, bytes); }
-        else if (desc_ok) { USHORT f = psa->fFeatures & ~FADF_CREATEVECTOR_; tt_poke_copy(&psa->fFeatures, &f, sizeof(f)); }
+        else {
+            USHORT f = 0;
+            if (tt_peek_copy(&f, &psa->fFeatures, sizeof(f))) {
+                f &= ~FADF_CREATEVECTOR_;
+                tt_poke_copy(&psa->fFeatures, &f, sizeof(f));
+            }
+        }
         return S_OK;
     }
     if (keep) { if (size_t bytes = 0; c.pv && c.bytes(&bytes)) memset(c.pv, 0, bytes); }
-    else psa->fFeatures &= ~FADF_CREATEVECTOR_;
+    else {
+        USHORT f = 0;
+        if (tt_peek_copy(&f, &psa->fFeatures, sizeof(f))) {
+            f &= ~FADF_CREATEVECTOR_;
+            tt_poke_copy(&psa->fFeatures, &f, sizeof(f));
+        }
+    }
     return S_OK;
 }
 static HRESULT sa_destroy_data(SAFEARRAY *psa)
@@ -1929,7 +1943,13 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
         }
     } else if (src.feat & (FADF_UNKNOWN | FADF_DISPATCH)) {
         for (ULONG64 i = 0; i < n; i++) {
-            IUnknown *u = ((IUnknown **)src.pv)[i], **d = (IUnknown **)dst.pv + i, *old;
+            void *u_raw = nullptr;
+            if (!tt_peek_ptr((IUnknown **)src.pv + i, &u_raw)) {
+                if (!swap) while (i) { IUnknown **dp = (IUnknown **)dst.pv + --i; void *oraw = nullptr; if (tt_peek_ptr(dp, &oraw) && oraw) { tt_poke(dp, (IUnknown *)nullptr); variant_unk_release_ms((IUnknown *)oraw); } }
+                else if (src.pv != dst.pv) sa_clear_cells(dst, nullptr, true);
+                return E_INVALIDARG;
+            }
+            IUnknown *u = (IUnknown *)u_raw, **d = (IUnknown **)dst.pv + i, *old;
             if (u) {
                 HRESULT ahr = variant_unk_addref_ms(u);
                 if (ahr < 0) {   /* keep no reference */
@@ -1938,7 +1958,13 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
                     return ahr;
                 }
             }
-            if (swap) sa_replace(d, u); else *d = u;   /* one by one, after the new one's AddRef (Win11 26100) */
+            bool wrote = swap ? sa_replace(d, u) : tt_poke(d, u);   /* one by one, after the new one's AddRef (Win11 26100) */
+            if (!wrote) {
+                if (u) variant_unk_release_ms(u);
+                if (!swap) while (i) { d = (IUnknown **)dst.pv + --i; void *oraw = nullptr; if (tt_peek_ptr(d, &oraw) && oraw) { tt_poke(d, (IUnknown *)nullptr); variant_unk_release_ms((IUnknown *)oraw); } }
+                else if (src.pv != dst.pv) sa_clear_cells(dst, nullptr, true);
+                return E_INVALIDARG;
+            }
         }
     } else {
         memmove(dst.pv, src.pv, bytes);
