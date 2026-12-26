@@ -418,11 +418,15 @@ static void track_add(std::unordered_set<T> &set, T p)
 }
 
 template <typename T>
-static bool track_take(std::unordered_set<T> &set, T p)
+static bool track_take(std::unordered_set<T> &set, T p, bool plain = false)
 {
     if (!p) return false;
-    tt::ScopedLock l(g_allocs.lock);
-    return set.erase(p) > 0;
+    if (plain) tt_mutex_lock_plain(&g_allocs.lock);
+    else pthread_mutex_lock(&g_allocs.lock);
+    bool erased = set.erase(p) > 0;
+    if (plain) tt_mutex_unlock_plain(&g_allocs.lock);
+    else pthread_mutex_unlock(&g_allocs.lock);
+    return erased;
 }
 
 template <typename T>
@@ -812,29 +816,30 @@ static LDAPMessage_ *alloc_ldap_msg(LDAP_ *ld, MsgData *data)
     return m;
 }
 
-static void free_ldap_msg_chain_untracked(LDAPMessage_ *m)
+static void free_ldap_msg_chain_untracked(LDAPMessage_ *m, bool plain = false)
 {
     while (m) {
         LDAPMessage_ *next = m->lm_chain ? m->lm_chain : m->lm_next;
         MsgData *md = nullptr;
-        {
-            tt::ScopedLock l(g_allocs.lock);
-            auto it = g_allocs.msg_nodes.find(m);
-            if (it != g_allocs.msg_nodes.end()) {
-                md = it->second;
-                g_allocs.msg_nodes.erase(it);
-            }
+        if (plain) tt_mutex_lock_plain(&g_allocs.lock);
+        else pthread_mutex_lock(&g_allocs.lock);
+        auto it = g_allocs.msg_nodes.find(m);
+        if (it != g_allocs.msg_nodes.end()) {
+            md = it->second;
+            g_allocs.msg_nodes.erase(it);
         }
+        if (plain) tt_mutex_unlock_plain(&g_allocs.lock);
+        else pthread_mutex_unlock(&g_allocs.lock);
         msg_data_release(md);
         free(m);
         m = next;
     }
 }
 
-static bool free_ldap_msg_chain_tracked(LDAPMessage_ *m)
+static bool free_ldap_msg_chain_tracked(LDAPMessage_ *m, bool plain = false)
 {
-    if (!track_take(g_allocs.msgs, m)) return false;
-    free_ldap_msg_chain_untracked(m);
+    if (!track_take(g_allocs.msgs, m, plain)) return false;
+    free_ldap_msg_chain_untracked(m, plain);
     return true;
 }
 
@@ -1499,11 +1504,10 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
                     auto *u = (ConnectUnwind *)p;
                     if (!u) return;
                     close(u->fd);
-                    {
-                        tt::ScopedLock l(u->s->lock);
-                        if (u->s->connecting == u->self) u->s->connecting = u->outer;
-                        pthread_cond_broadcast(&u->s->cond);
-                    }
+                    tt_mutex_lock_plain(&u->s->lock);
+                    if (u->s->connecting == u->self) u->s->connecting = u->outer;
+                    pthread_cond_broadcast(&u->s->cond);
+                    tt_mutex_unlock_plain(&u->s->lock);
                     delete u;
                 }, true);
                 ConnectUnwind *cu = nullptr;
@@ -4662,7 +4666,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     SSL_CTX *new_ctx = nullptr;
     SSL *new_ssl = nullptr;
     {
-        tt::UnwindUndo msg_undo(msg, [](void *p) { free_ldap_msg_chain_tracked((LDAPMessage_ *)p); }, true);
+        tt::UnwindUndo msg_undo(msg, [](void *p) { free_ldap_msg_chain_tracked((LDAPMessage_ *)p, /*plain=*/true); }, true);
         tt::UnwindUndo fd_undo((void *)(intptr_t)(dup_fd + 1), [](void *p) {
             int f = (int)(intptr_t)p - 1;
             if (f >= 0) close(f);

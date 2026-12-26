@@ -929,9 +929,9 @@ public:
         tt::UnwindUndo drain_undo((void *)nullptr, [](void *p) {
             if (!p) return;
             auto *q = static_cast<DispatcherQueueImpl *>(p);
-            pthread_mutex_lock(&q->lock_);
+            tt_mutex_lock_plain(&q->lock_);
             q->draining_--;
-            pthread_mutex_unlock(&q->lock_);
+            tt_mutex_unlock_plain(&q->lock_);
         }, /*at_end=*/true);
         pthread_mutex_lock(&lock_);
         draining_++;
@@ -1828,10 +1828,13 @@ DWORD WINAPI dq_worker_main(void *arg)
     auto pTransMsg = cm_api<tm_t>("user32", "TranslateMessage");
     auto pDispMsg = cm_api<dm_t>("user32", "DispatchMessageW");
 
-    MSG_cm msg = {};
-    while (pGetMsg && pGetMsg(&msg, nullptr, 0, 0) > 0) {
-        if (pTransMsg) pTransMsg(&msg);
-        if (pDispMsg) pDispMsg(&msg);
+    tt::GuestScratch<MSG_cm> msg;
+    if (msg) {
+        tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        while (pGetMsg && pGetMsg(msg.get(), nullptr, 0, 0) > 0) {
+            if (pTransMsg) pTransMsg(msg.get());
+            if (pDispMsg) pDispMsg(msg.get());
+        }
     }
 
     q->perform_shutdown_on_thread();

@@ -4165,10 +4165,11 @@ public:
     {
         if (!p) return;
         auto *self = (Session *)p;
-        tt::ScopedLock lk(self->lock_);
+        tt_mutex_lock_plain(&self->lock_);
         self->draining_ = false;
         self->drain_tid_set_ = false;
         pthread_cond_broadcast(&self->drain_cond_);
+        tt_mutex_unlock_plain(&self->lock_);
     }
     static void unwind_drain_ref(void *p)
     {
@@ -5059,11 +5060,12 @@ void EventListener::end_rearm_undo(void *p)
 {
     if (!p) return;
     EventListener *self = (EventListener *)p;
-    tt::ScopedLock lk(self->anchor->lock);
+    tt_mutex_lock_plain(&self->anchor->lock);
     self->dead = true;
     tt_pin_drop(self->anchor);
     if (self->anchor->rearming > 0) self->anchor->rearming--;
     pthread_cond_broadcast(&self->anchor->rearm_cond);
+    tt_mutex_unlock_plain(&self->anchor->lock);
 }
 static int mf_rearm_gap_ms()
 {

@@ -2445,9 +2445,10 @@ public:
         }
         return !waiting;
     }
-    void cleanup_dead_worker_locked()
+    void cleanup_dead_worker_locked(bool plain = false)
     {
-        tt::ScopedLock al(async_lock_);
+        if (plain) tt_mutex_lock_plain(&async_lock_);
+        else pthread_mutex_lock(&async_lock_);
         const bool ref = worker_ref_;
         worker_starting_ = false;
         worker_ref_ = false;
@@ -2462,20 +2463,21 @@ public:
                     changers_.erase(changers_.begin() + (long)i);
         }
         pthread_cond_broadcast(&async_cond_);
+        if (plain) tt_mutex_unlock_plain(&async_lock_);
+        else pthread_mutex_unlock(&async_lock_);
     }
     /* Runs on SEH unwind, ExitThread, or TerminateThread (at_end=true): NEVER calls guest COM or inner_release(). */
     static void worker_gate_undo(void *p)
     {
         auto *gate = static_cast<AsyncGate *>(p);
         if (!gate) return;
-        {
-            tt::ScopedLock gl(gate->mu);
-            if (gate->g && !gate->cleaned) {
-                gate->cleaned = true;
-                gate->g->cleanup_dead_worker_locked();
-            }
-            gate->g = nullptr;
+        tt_mutex_lock_plain(&gate->mu);
+        if (gate->g && !gate->cleaned) {
+            gate->cleaned = true;
+            gate->g->cleanup_dead_worker_locked(/*plain=*/true);
         }
+        gate->g = nullptr;
+        tt_mutex_unlock_plain(&gate->mu);
         gate->drop();
     }
     static void async_run_main(void *p)

@@ -633,6 +633,9 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
     HRESULT result = DRAGDROP_S_CANCEL;
     bool escape = false;
     bool first = true;
+    tt::GuestScratch<MSG> msg;
+    if (!msg) { *effect = 0; return E_OUTOFMEMORY; }
+    tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     for (;;) {
         DWORD keys = key_state();
         HRESULT q;
@@ -698,13 +701,12 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
         }
         /* wait for input; mouse and keyboard input belong to the drag, the rest is dispatched */
         mw(0, nullptr, FALSE, 20, 0x04FF /* QS_ALLINPUT */);
-        MSG m;
         escape = false;
-        while (pm(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-            if (m.message == 0x0100 /* WM_KEYDOWN */ && m.wParam == 0x1B) escape = true;
-            if (is_input(m.message)) continue;
-            if (m.message == 0x0012 /* WM_QUIT */) { api<void (WINAPI *)(int)>("user32", "PostQuitMessage")((int)m.wParam); escape = true; break; }
-            dm(&m);
+        while (pm(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+            if (msg->message == 0x0100 /* WM_KEYDOWN */ && msg->wParam == 0x1B) escape = true;
+            if (is_input(msg->message)) continue;
+            if (msg->message == 0x0012 /* WM_QUIT */) { api<void (WINAPI *)(int)>("user32", "PostQuitMessage")((int)msg->wParam); escape = true; break; }
+            dm(msg.get());
         }
         if (gaks(0x1B) < 0) escape = true;
     }
@@ -759,14 +761,16 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
     DWORD last_fb = (DWORD)-1;
     HRESULT result = DRAGDROP_S_CANCEL;
     *effect = 0;
+    tt::GuestScratch<MSG> msg;
+    if (!msg) return E_OUTOFMEMORY;
+    tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     for (;;) {
         bool escape = false;
-        MSG m;
-        while (pm(&m, nullptr, 0, 0, 1)) {   /* the compositor's events arrive as TT_WM_CALLs in here */
-            if (m.message == 0x0100 && m.wParam == 0x1B) escape = true;
-            if (is_input(m.message)) continue;
-            if (m.message == 0x0012) { api<void (WINAPI *)(int)>("user32", "PostQuitMessage")((int)m.wParam); escape = true; break; }
-            dm(&m);
+        while (pm(msg.get(), nullptr, 0, 0, 1)) {   /* the compositor's events arrive as TT_WM_CALLs in here */
+            if (msg->message == 0x0100 && msg->wParam == 0x1B) escape = true;
+            if (is_input(msg->message)) continue;
+            if (msg->message == 0x0012) { api<void (WINAPI *)(int)>("user32", "PostQuitMessage")((int)msg->wParam); escape = true; break; }
+            dm(msg.get());
         }
         if (gaks(0x1B) < 0) escape = true;
         if (src.cancelled) { { tt::AppCall app; source->QueryContinueDrag(FALSE, key_state() & ~MK_LBUTTON); } break; }   /* nobody took it */
@@ -777,7 +781,7 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
             /* the target reads the data now: serve it until dnd_finished (or a cancel) */
             for (int k = 0; k < 1000 && !src.finished && !src.cancelled; k++) {
                 mw(0, nullptr, FALSE, 10, 0x04FF);
-                while (pm(&m, nullptr, 0, 0, 1)) if (!is_input(m.message)) dm(&m);
+                while (pm(msg.get(), nullptr, 0, 0, 1)) if (!is_input(msg->message)) dm(msg.get());
             }
             DWORD eff = effect_of_action(src.action) & ok;
             if (eff && src.finished && !src.cancelled) { result = DRAGDROP_S_DROP; *effect = eff; }

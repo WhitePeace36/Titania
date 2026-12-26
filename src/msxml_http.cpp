@@ -616,7 +616,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         if (!p) return;
         auto *rec = static_cast<SinkPinRec *>(p);
-        { tt::ScopedLock l(rec->req->mu); rec->req->unpin_sink_rec_locked(rec); }
+        tt_mutex_lock_plain(&rec->req->mu);
+        rec->req->unpin_sink_rec_locked(rec);
+        tt_mutex_unlock_plain(&rec->req->mu);
         delete rec;
     }
     /* a new readyState; the sink is AddRef'd and called without the lock (it may call back into us) */
@@ -1069,8 +1071,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             tt::UnwindUndo deliv_unwind(nullptr, [](void *p) {
                 if (!p) return;
                 auto *x = static_cast<HttpRequest *>(p);
-                tt::ScopedLock l(x->mu);
+                tt_mutex_lock_plain(&x->mu);
                 x->delivering--;
+                tt_mutex_unlock_plain(&x->mu);
             }, true);
             tt::UnwindUndo pin_unwind(nullptr, sink_pin_undo, true);
             {

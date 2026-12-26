@@ -567,6 +567,7 @@ DWORD sid_sub(const std::vector<BYTE> &s, size_t idx)
 
 void *nt_heap_alloc(SIZE_T bytes)
 {
+    struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } } keep;
     static void *gph_s_, *ha_s_;
     auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&gph_s_, "kernel32", "GetProcessHeap");
     auto ha = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&ha_s_, "kernel32", "HeapAlloc");
@@ -632,7 +633,7 @@ struct BoundaryDescObj {
 };
 pthread_mutex_t g_bd_mu = PTHREAD_MUTEX_INITIALIZER;
 uintptr_t g_bd_next_id = 0xBD000002u;
-std::unordered_map<uintptr_t, std::shared_ptr<BoundaryDescObj>> g_bd_map;
+std::unordered_map<uintptr_t, std::unique_ptr<BoundaryDescObj>> g_bd_map;
 
 struct GuidKey {
     uint64_t lo, hi;
@@ -1241,7 +1242,8 @@ static WINAPI void *tt_RtlCreateBoundaryDescriptor(const UNICODE_STRING *name, U
     if (!name) return nullptr;
     std::u16string s;
     if (!tt_probe_unicode_string(name, s, &pst) || s.empty()) return nullptr;
-    auto o = std::make_shared<BoundaryDescObj>();
+    std::unique_ptr<BoundaryDescObj> o(new (std::nothrow) BoundaryDescObj());
+    if (!o) return nullptr;
     o->name = std::move(s);
     o->flags = flags;
     pthread_mutex_lock(&g_bd_mu);
@@ -1286,7 +1288,7 @@ static WINAPI NTSTATUS_S tt_RtlAddIntegrityLabelToBoundaryDescriptor(void **bd, 
 static WINAPI void tt_RtlDeleteBoundaryDescriptor(void *bd)
 {
     if (!bd) return;
-    std::shared_ptr<BoundaryDescObj> o;
+    std::unique_ptr<BoundaryDescObj> o;
     pthread_mutex_lock(&g_bd_mu);
     auto it = g_bd_map.find((uintptr_t)bd);
     if (it != g_bd_map.end()) { o = std::move(it->second); g_bd_map.erase(it); }

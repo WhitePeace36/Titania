@@ -1222,21 +1222,28 @@ BOOL file_dialog_headless(OFN *o, const OFN &snap, DWORD struct_sz, bool save, b
 
     auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
     DWORD start_ms = gtc ? gtc() : 0;
-    for (;;) {
-        struct { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; } msg = {};
-        while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-            if (msg.m == 0x0012 /* WM_QUIT */) {
-                if (pqm) pqm((int)msg.wp);
-                st->done = true; st->ok = false; break;
+    struct MsgCd { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; };
+    tt::GuestScratch<MsgCd> msg;
+    if (!msg) {
+        st->ok = false;
+    } else {
+        tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        for (;;) {
+            *msg.get() = {};
+            while (pm(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                if (msg->m == 0x0012 /* WM_QUIT */) {
+                    if (pqm) pqm((int)msg->wp);
+                    st->done = true; st->ok = false; break;
+                }
+                if (tm) tm(msg.get());
+                dm(msg.get());
+                if (st->done) break;
             }
-            if (tm) tm(&msg);
-            dm(&msg);
             if (st->done) break;
+            DWORD now_ms = gtc ? gtc() : start_ms + 2000;
+            if (now_ms - start_ms >= 2000) { st->ok = false; break; }
+            if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
         }
-        if (st->done) break;
-        DWORD now_ms = gtc ? gtc() : start_ms + 2000;
-        if (now_ms - start_ms >= 2000) { st->ok = false; break; }
-        if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
     }
 
     wstr chosen_name = initial;
@@ -1735,22 +1742,29 @@ void *browse_headless(BROWSEINFO_ *bi, const BROWSEINFO_ &snap, const void *root
     }
 
     DWORD start_ms = gtc ? gtc() : 0;
-    for (;;) {
-        struct { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; } msg = {};
-        while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-            if (msg.m == 0x0012 /* WM_QUIT */) {
-                if (pqm) pqm((int)msg.wp);
-                st->done = true; st->ok = false;
-                break;
+    struct MsgCd { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; };
+    tt::GuestScratch<MsgCd> msg;
+    if (!msg) {
+        st->ok = false;
+    } else {
+        tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        for (;;) {
+            *msg.get() = {};
+            while (pm(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                if (msg->m == 0x0012 /* WM_QUIT */) {
+                    if (pqm) pqm((int)msg->wp);
+                    st->done = true; st->ok = false;
+                    break;
+                }
+                if (tm) tm(msg.get());
+                dm(msg.get());
+                if (st->done) break;
             }
-            if (tm) tm(&msg);
-            dm(&msg);
             if (st->done) break;
+            DWORD now_ms = gtc ? gtc() : start_ms + 2000;
+            if (now_ms - start_ms >= 2000) { st->ok = false; break; }
+            if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
         }
-        if (st->done) break;
-        DWORD now_ms = gtc ? gtc() : start_ms + 2000;
-        if (now_ms - start_ms >= 2000) { st->ok = false; break; }
-        if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
     }
     HWND hw = st->host;
     st->host = nullptr;
@@ -2388,16 +2402,22 @@ protected:
         auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
         DWORD start_ms = gtc ? gtc() : 0;
         HRESULT out_hr = HR_CANCELLED;
+        struct MsgCd { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; };
+        tt::GuestScratch<MsgCd> msg;
+        if (!msg) {
+            out_hr = E_OUTOFMEMORY;
+        } else {
+        tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         for (;;) {
-            struct { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; } msg = {};
-            while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-                if (msg.m == 0x0012 /* WM_QUIT */) {
-                    if (pqm) pqm((int)msg.wp);
+            *msg.get() = {};
+            while (pm(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                if (msg->m == 0x0012 /* WM_QUIT */) {
+                    if (pqm) pqm((int)msg->wp);
                     st->done = true; st->ok = false; st->hr = HR_CANCELLED;
                     break;
                 }
-                if (tm) tm(&msg);
-                dm(&msg);
+                if (tm) tm(msg.get());
+                dm(msg.get());
                 if (st->done) break;
             }
             if (st->done) {
@@ -2479,6 +2499,7 @@ protected:
             DWORD now_ms = gtc ? gtc() : start_ms + 2000;
             if (now_ms - start_ms >= 2000) { out_hr = HR_CANCELLED; break; }
             if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
+        }
         }
         detach_headless_state(this, st);
         st->cmd_ctx = nullptr;

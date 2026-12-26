@@ -6965,6 +6965,7 @@ run "test_h14_p6b_cry1_1440 (Hunt-14 P6B Crypto1: H14P6B-2/8/20/21/22/25/32/33/3
 run "test_h14_p6b_med_1440 (Hunt-14 P6B Media/Text/Color: H14P6B-3/5/13/14/15/16/17/18/31/35/36/37/39/40)" "TEST_H14_P6B_MED_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6b_med_1440.exe
 run "test_h14_p6b_sec2_1440 (Hunt-14 P6B Security/Crypto 2: H14P6B-1/21/22/23/24/26/27/28/29/30/40/41/42)" "TEST_H14_P6B_SEC2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6b_sec2_1440.exe
 run "test_h14_p6c_rem_1440 (Hunt-14 P6C/P6A rem: H14P6A-2/20, H14P6C-2/3/4/5/6/7/9/12/14/16)" "TEST_H14_P6C_REM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p6c_rem_1440.exe
+run "test_h14_sib_rem_1440 (Hunt-14 remaining siblings: SIB-H14B-1/10, SIB-H14D-1/8/9, SIB-H14A-4, SIB-P6-13/14)" "TEST_H14_SIB_REM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_sib_rem_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

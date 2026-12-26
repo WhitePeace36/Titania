@@ -987,7 +987,7 @@ public:
     {
         auto *s = static_cast<Splitter *>(p);
         if (!s) return;
-        tt::ScopedLock l(s->lock_);
+        tt_mutex_lock_plain(&s->lock_);
         s->stopping_ = false;
         bool any = s->demux_ != nullptr;
         for (auto *o : s->outs_) if (o->thread_) any = true;
@@ -1003,14 +1003,16 @@ public:
                 s->cond_broadcast();
             }
         }
+        tt_mutex_unlock_plain(&s->lock_);
     }
     static void stop_pending_undo(void *p)
     {
         auto *s = static_cast<Splitter *>(p);
         if (!s) return;
-        tt::ScopedLock l(s->lock_);
+        tt_mutex_lock_plain(&s->lock_);
         s->stop_pending_ = false;
         s->cond_broadcast();
+        tt_mutex_unlock_plain(&s->lock_);
     }
     /* noinline: keep Stop()'s pending_undo and stop_streaming()'s undo in distinct i386 fs:0 frames */
     [[gnu::noinline]] void stop_streaming()

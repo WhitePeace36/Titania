@@ -549,11 +549,12 @@ public:
     {
         if (!p) return;
         auto *self = (WaveMediaSource *)p;
-        tt::ScopedLock l(self->lock_);
+        tt_mutex_lock_plain(&self->lock_);
         if (self->io_depth_ > 0 && --self->io_depth_ == 0) {
             self->io_busy_ = false;
             pthread_cond_broadcast(&self->io_cv_);
         }
+        tt_mutex_unlock_plain(&self->lock_);
     }
     HRESULT read_next_sample(tt::IUnknown *token)
     {

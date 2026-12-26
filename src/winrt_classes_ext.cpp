@@ -794,8 +794,9 @@ public:
     {
         auto *self = static_cast<CompletedAsyncAction *>(p);
         if (!self) return;
-        tt::ScopedLock l(self->mu_);
+        tt_mutex_lock_plain(&self->mu_);
         if (self->active_users_ > 0) self->active_users_--;
+        tt_mutex_unlock_plain(&self->mu_);
     }
     static void drain_deferred_handler(void *p)
     {
@@ -10396,10 +10397,12 @@ class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
         struct MonInfo_ { DWORD cbSize; WgcRect_ rcMonitor, rcWork; DWORD dwFlags; };
         typedef BOOL (WINAPI *gmi_t)(HMONITOR, MonInfo_ *);
         static const gmi_t fn_gmi = lookup_api<gmi_t>("user32", "GetMonitorInfoW");
-        MonInfo_ mi = { sizeof(mi), { 0, 0, 1920, 1080 }, { 0, 0, 1920, 1080 }, 0 };
-        if (fn_gmi && !fn_gmi(hmon, &mi)) return E_INVALIDARG;
-        int32_t w = mi.rcMonitor.right - mi.rcMonitor.left;
-        int32_t h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        tt::GuestScratch<MonInfo_> mi;
+        if (!mi) return E_OUTOFMEMORY;
+        *mi.get() = { sizeof(MonInfo_), { 0, 0, 1920, 1080 }, { 0, 0, 1920, 1080 }, 0 };
+        if (fn_gmi && !fn_gmi(hmon, mi.get())) return E_INVALIDARG;
+        int32_t w = mi->rcMonitor.right - mi->rcMonitor.left;
+        int32_t h = mi->rcMonitor.bottom - mi->rcMonitor.top;
         if (w <= 0) w = 1920;
         if (h <= 0) h = 1080;
         auto *item = new (std::nothrow) GraphicsCaptureItemImpl(u"Display", w, h);

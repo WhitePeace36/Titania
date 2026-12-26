@@ -83,8 +83,9 @@ struct WinRtTxStream {
         tt::UnwindUndo borrow_undo(nullptr, [](void *p) {
             auto *self = static_cast<WinRtTxStream *>(p);
             if (!self) return;
-            tt::ScopedLock lk(self->mu);
+            tt_mutex_lock_plain(&self->mu);
             if (self->borrows > 0) --self->borrows;
+            tt_mutex_unlock_plain(&self->mu);
         }, /*at_end=*/true);
         tt::IInspectable *s = nullptr;
         {

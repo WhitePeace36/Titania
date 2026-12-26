@@ -849,8 +849,8 @@ struct UmsListObj { HANDLE ev = nullptr; };
 struct UmsCtxObj { ULONG flags = 0; void *teb = nullptr; };
 pthread_mutex_t g_ums_mu = PTHREAD_MUTEX_INITIALIZER;
 uintptr_t g_ums_next = 0x55000002u;
-std::unordered_map<uintptr_t, std::shared_ptr<UmsListObj>> g_ums_lists;
-std::unordered_map<uintptr_t, std::shared_ptr<UmsCtxObj>> g_ums_ctxs;
+std::unordered_map<uintptr_t, std::unique_ptr<UmsListObj>> g_ums_lists;
+std::unordered_map<uintptr_t, std::unique_ptr<UmsCtxObj>> g_ums_ctxs;
 
 /* ---- Misc process/thread RTL state ---- */
 pthread_mutex_t g_proc_rtl_ext_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1202,18 +1202,21 @@ extern "C" WINAPI bool tt_thread_has_teb_ms(void);
 
 static WINAPI ULONG tt_RtlTlsAlloc(void)
 {
+    KeepLastError keep;
     PAPI(fn, "kernel32", TlsAlloc, WINAPI DWORD (*TlsAlloc_t)(void));
     return fn ? fn() : 0xFFFFFFFFu;
 }
 
 static WINAPI BOOLEAN tt_RtlTlsFree(ULONG idx)
 {
+    KeepLastError keep;
     PAPI(fn, "kernel32", TlsFree, WINAPI BOOL (*TlsFree_t)(DWORD));
     return (fn && fn(idx)) ? TRUE : FALSE;
 }
 
 static WINAPI BOOLEAN tt_RtlTlsSetValue(ULONG idx, void *val)
 {
+    KeepLastError keep;
     PAPI(fn, "kernel32", TlsSetValue, WINAPI BOOL (*TlsSetValue_t)(DWORD, void *));
     return (fn && fn(idx, val)) ? TRUE : FALSE;
 }
@@ -1426,7 +1429,8 @@ static WINAPI NTSTATUS tt_RtlCreateUmsCompletionList(void **out)
     NTSTATUS pst = 0;
     if (!out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
-    auto o = std::make_shared<UmsListObj>();
+    std::unique_ptr<UmsListObj> o(new (std::nothrow) UmsListObj());
+    if (!o) return ST_NO_MEMORY;
     {
         KeepLastError keep;
         PAPI(ce, "kernel32", CreateEventW, WINAPI HANDLE (*CreateEventW_t)(void *, BOOL, BOOL, const WCHAR *));
@@ -1444,7 +1448,7 @@ static WINAPI NTSTATUS tt_RtlCreateUmsCompletionList(void **out)
 
 static WINAPI NTSTATUS tt_RtlDeleteUmsCompletionList(void *list)
 {
-    std::shared_ptr<UmsListObj> o;
+    std::unique_ptr<UmsListObj> o;
     {
         tt::ScopedLock l(g_ums_mu);
         auto it = g_ums_lists.find((uintptr_t)list);
@@ -1489,7 +1493,8 @@ static WINAPI NTSTATUS tt_RtlCreateUmsThreadContext(void **out)
     NTSTATUS pst = 0;
     if (!out) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
-    auto o = std::make_shared<UmsCtxObj>();
+    std::unique_ptr<UmsCtxObj> o(new (std::nothrow) UmsCtxObj());
+    if (!o) return ST_NO_MEMORY;
     uintptr_t id = 0;
     {
         tt::ScopedLock l(g_ums_mu);

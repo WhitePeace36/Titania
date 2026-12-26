@@ -843,7 +843,7 @@ static void unpin_objref_count_only(void *p)
 {
     uintptr_t pin_id = (uintptr_t)p;
     if (!pin_id) return;
-    tt::ScopedLock l(g_state_lock);
+    tt_mutex_lock_plain(&g_state_lock);
     for (size_t i = 0; i < g_objref_table.size(); i++) {
         auto &e = g_objref_table[i];
         if (e.pin_id != pin_id) continue;
@@ -852,6 +852,7 @@ static void unpin_objref_count_only(void *p)
             g_objref_table.erase(g_objref_table.begin() + (long)i);
         break;
     }
+    tt_mutex_unlock_plain(&g_state_lock);
 }
 
 /* Off-lock reclamation of a removed OBJREF entry (safe for normal exit & SEH/longjmp via CallRefs). */
@@ -883,7 +884,7 @@ static void unpin_dde_count_only(void *p)
 {
     uintptr_t key = (uintptr_t)p;
     if (!key) return;
-    tt::ScopedLock l(g_state_lock);
+    tt_mutex_lock_plain(&g_state_lock);
     for (size_t i = 0; i < g_dde_cache.size(); i++) {
         if ((uintptr_t)g_dde_cache[i].key != key) continue;
         if (g_dde_cache[i].in_use > 0) g_dde_cache[i].in_use--;
@@ -891,6 +892,7 @@ static void unpin_dde_count_only(void *p)
             g_dde_cache.erase(g_dde_cache.begin() + (long)i);
         break;
     }
+    tt_mutex_unlock_plain(&g_state_lock);
 }
 
 static void drain_removed_dde(void *p)
@@ -1811,15 +1813,17 @@ static WINAPI HRESULT tt_InternalOleModalLoopBlockFn(void)
     auto disp_msg  = cb_api<LRESULT (WINAPI *)(const MSG *)>("user32", "DispatchMessageW");
     auto post_quit = cb_api<void (WINAPI *)(int)>("user32", "PostQuitMessage");
     if (peek_msg && disp_msg) {
-        MSG msg{};
+        tt::GuestScratch<MSG> msg;
+        if (!msg) return E_OUTOFMEMORY;
+        tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         for (int i = 0; i < 16; i++) {
-            if (!peek_msg(&msg, nullptr, 0, 0, 1u /* PM_REMOVE */)) break;
-            if (msg.message == 0x0012u /* WM_QUIT */) {
-                if (post_quit) post_quit((int)msg.wParam);
+            if (!peek_msg(msg.get(), nullptr, 0, 0, 1u /* PM_REMOVE */)) break;
+            if (msg->message == 0x0012u /* WM_QUIT */) {
+                if (post_quit) post_quit((int)msg->wParam);
                 break;
             }
-            if (trans_msg) trans_msg(&msg);
-            disp_msg(&msg);
+            if (trans_msg) trans_msg(msg.get());
+            disp_msg(msg.get());
         }
     }
     return S_OK;

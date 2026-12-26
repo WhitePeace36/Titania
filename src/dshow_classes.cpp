@@ -3321,7 +3321,40 @@ static bool vfw_decompress_query(DWORD fcc, const BITMAPINFOHEADER_ *in_bih, con
     return vfw_decompress_query_ex(fcc, in_bih, &vh);
 }
 
+template <class T>
+struct DsRefPtr {
+    T *p = nullptr;
+    DsRefPtr() = default;
+    explicit DsRefPtr(T *raw) noexcept : p(raw) {}
+    DsRefPtr(const DsRefPtr &o) noexcept : p(o.p) { if (p) __atomic_add_fetch(&p->refs_, 1, __ATOMIC_RELAXED); }
+    DsRefPtr(DsRefPtr &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~DsRefPtr() { reset(); }
+    DsRefPtr &operator=(const DsRefPtr &o) noexcept
+    {
+        if (this != &o) { reset(); p = o.p; if (p) __atomic_add_fetch(&p->refs_, 1, __ATOMIC_RELAXED); }
+        return *this;
+    }
+    DsRefPtr &operator=(DsRefPtr &&o) noexcept
+    {
+        if (this != &o) { reset(); p = o.p; o.p = nullptr; }
+        return *this;
+    }
+    void reset(T *raw = nullptr)
+    {
+        T *old = p;
+        p = raw;
+        if (old && __atomic_sub_fetch(&old->refs_, 1, __ATOMIC_ACQ_REL) == 0) delete old;
+    }
+    void swap(DsRefPtr &o) noexcept { T *t = p; p = o.p; o.p = t; }
+    T *get() const noexcept { return p; }
+    T *operator->() const noexcept { return p; }
+    T &operator*() const noexcept { return *p; }
+    explicit operator bool() const noexcept { return p != nullptr; }
+    bool operator==(const DsRefPtr &o) const noexcept { return p == o.p; }
+};
+
 struct ColorConvState {
+    LONG refs_ = 1;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; /* strict leaf lock: never held across COM calls or filter_->lock_ */
     std::shared_ptr<IMemAllocator_> out_alloc;
     IMediaSample_ *pending = nullptr;
@@ -3386,8 +3419,8 @@ struct ColorConvState {
 class ColorConvInAlloc final : public tt::Com<ColorConvInAlloc, IMemAllocator_> {
 public:
     IMemAllocator_ *inner_ = nullptr;
-    std::shared_ptr<ColorConvState> state_;
-    ColorConvInAlloc(IMemAllocator_ *in, std::shared_ptr<ColorConvState> st)
+    DsRefPtr<ColorConvState> state_;
+    ColorConvInAlloc(IMemAllocator_ *in, DsRefPtr<ColorConvState> st)
         : inner_(in), state_(std::move(st)) {}
     ~ColorConvInAlloc()
     {
@@ -4762,7 +4795,7 @@ public:
     bool flushing_ = false;
     bool need_keyframe_ = false;
     REFERENCE_TIME stream_pts_ = 0;
-    std::shared_ptr<ColorConvState> color_state_;
+    DsRefPtr<ColorConvState> color_state_;
     /* AVI Decompressor: the VfW codec stays open from the first sample until Stop/disconnect/destroy so
      * inter-frame codecs keep their reference frames. vfw_mu_ is a leaf lock held only around codec calls. */
     typedef LONG_PTR (WINAPI *vfw_send_t)(void *, UINT, uintptr_t, uintptr_t);
@@ -5045,7 +5078,7 @@ public:
     }
     void clear_color_pending()
     {
-        std::shared_ptr<ColorConvState> st;
+        DsRefPtr<ColorConvState> st;
         {
             tt::ScopedLock l(lock_);
             st = color_state_;
@@ -5054,7 +5087,7 @@ public:
     }
     void detach_color_alloc()
     {
-        std::shared_ptr<ColorConvState> st;
+        DsRefPtr<ColorConvState> st;
         {
             tt::ScopedLock l(lock_);
             st.swap(color_state_);
@@ -5444,7 +5477,7 @@ public:
             IMediaSample_ *out_s = nullptr;
             AM_MEDIA_TYPE *pre_dyn = nullptr;
             {
-                std::shared_ptr<ColorConvState> st;
+                DsRefPtr<ColorConvState> st;
                 {
                     tt::ScopedLock l(lock_);
                     st = color_state_;
@@ -6076,7 +6109,7 @@ HRESULT WINAPI ColorConvInAlloc::GetBuffer(IMediaSample_ **s, REFERENCE_TIME *a,
 void GenericOutPin::sync_color_out_alloc()
 {
     auto *tf = static_cast<TransformFilter *>(filter_);
-    std::shared_ptr<ColorConvState> st;
+    DsRefPtr<ColorConvState> st;
     std::shared_ptr<IMemAllocator_> a;
     {
         tt::ScopedLock l(tf->lock_);
@@ -6109,7 +6142,7 @@ HRESULT GenericInPin::on_connect(IPin_ *)
         tf->detach_color_alloc();
         IMemAllocator_ *base = nullptr;
         if (ds::create_mem_allocator(&base) >= 0 && base) {
-            auto st = std::shared_ptr<ColorConvState>(new (std::nothrow) ColorConvState());
+            DsRefPtr<ColorConvState> st(new (std::nothrow) ColorConvState());
             if (st) {
                 std::shared_ptr<IMemAllocator_> out_a;
                 {
@@ -7041,9 +7074,10 @@ public:
     {
         if (!p) return;
         auto *sf = static_cast<PullSplitterFilter *>(p);
-        tt::ScopedLock l(sf->lock_);
+        tt_mutex_lock_plain(&sf->lock_);
         sf->stopping_ = false;
         sf->cond_broadcast();
+        tt_mutex_unlock_plain(&sf->lock_);
     }
     HRESULT WINAPI Stop() override
     {
@@ -9638,7 +9672,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
     auto checkout_state_unwound = [](void *arg) {
         auto *qs = static_cast<AMQueuedSample *>(arg);
         if (!qs || !qs->qpin_) return;
-        tt::ScopedLock l(*qs->qpin_->lock_);
+        tt_mutex_lock_plain(qs->qpin_->lock_);
         qs->checked_out_ = false;
         if (qs->pending_) {
             auto &upd = qs->qpin_->updates_;
@@ -9647,6 +9681,7 @@ HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
             qs->update_hr_ = E_FAIL;
         }
         pthread_cond_broadcast(&qs->qpin_->cv_);
+        tt_mutex_unlock_plain(qs->qpin_->lock_);
     };
     auto checkout_complete_unwound = [](void *arg) {
         auto *qs = static_cast<AMQueuedSample *>(arg);
@@ -10400,9 +10435,10 @@ public:
     {
         auto *ds = static_cast<DDStreamSampleImpl *>(p);
         if (!ds || !ds->qpin_) return;
-        tt::ScopedLock l(*ds->qpin_->lock_);
+        tt_mutex_lock_plain(ds->qpin_->lock_);
         ds->checked_out_ = false;
         pthread_cond_broadcast(&ds->qpin_->cv_);
+        tt_mutex_unlock_plain(ds->qpin_->lock_);
     }
     static void unlock_surface_unwind(void *p)
     {
@@ -11385,26 +11421,27 @@ public:
     WCHAR name_[128] = {};
     std::vector<std::shared_ptr<IAMMediaStream_>> streams_;
     struct Waiter {
+        LONG refs_ = 1;
         HANDLE ev = nullptr;
         std::shared_ptr<IReferenceClock_> clock;
         DWORD_PTR cookie = 0;
         bool cancelled = false;
         ~Waiter() { if (ev && ds::w32.CloseHandle) ds::w32.CloseHandle(ev); }
     };
-    std::vector<std::shared_ptr<Waiter>> waiters_;
+    std::vector<DsRefPtr<Waiter>> waiters_;
     uint64_t cancel_gen_ = 0;
     FilterMiscFlagsTearOff misc_{ this, 1 /* AM_FILTER_MISC_FLAGS_IS_RENDERER */ };
     MediaStreamFilterSeeking seeking_{ this };
 
-    std::vector<std::shared_ptr<Waiter>> take_waiters_locked()
+    std::vector<DsRefPtr<Waiter>> take_waiters_locked()
     {
         ++cancel_gen_;
-        std::vector<std::shared_ptr<Waiter>> snap;
+        std::vector<DsRefPtr<Waiter>> snap;
         snap.swap(waiters_);
         for (auto &w : snap) w->cancelled = true;
         return snap;
     }
-    static void cancel_waiters_unlocked(const std::vector<std::shared_ptr<Waiter>> &snap)
+    static void cancel_waiters_unlocked(const std::vector<DsRefPtr<Waiter>> &snap)
     {
         for (const auto &w : snap) {
             if (w->clock && w->cookie) { tt::AppCall ac; w->clock->Unadvise(w->cookie); }
@@ -11469,7 +11506,7 @@ public:
     HRESULT WINAPI Stop() override
     {
         std::vector<std::shared_ptr<IAMMediaStream_>> ssnap;
-        std::vector<std::shared_ptr<Waiter>> snap;
+        std::vector<DsRefPtr<Waiter>> snap;
         pthread_mutex_lock(&lock_);
         if (state_ != State_Stopped) {
             ssnap = streams_;
@@ -11809,7 +11846,11 @@ public:
         if (!c || !ds::w32.CreateEventW || !ds::w32.WaitForSingleObject) return E_FAIL;
         HANDLE ev = ds::w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (!ev) return E_OUTOFMEMORY;
-        auto w = std::make_shared<Waiter>();
+        DsRefPtr<Waiter> w(new (std::nothrow) Waiter());
+        if (!w) {
+            if (ds::w32.CloseHandle) ds::w32.CloseHandle(ev);
+            return E_OUTOFMEMORY;
+        }
         w->ev = ev;
         w->clock = c;
         DWORD_PTR cookie = 0;
@@ -11835,7 +11876,7 @@ public:
     }
     HRESULT WINAPI Flush(BOOL cancel_eos) override
     {
-        std::vector<std::shared_ptr<Waiter>> snap;
+        std::vector<DsRefPtr<Waiter>> snap;
         pthread_mutex_lock(&lock_);
         if (cancel_eos) --eos_count_;
         snap = take_waiters_locked();
@@ -12937,12 +12978,13 @@ public:
     };
     struct PropBagTearOff final : public IPropertyBag_ {
         struct OwnedVar {
+            LONG refs_ = 1;
             VARIANT v;
             OwnedVar() { tt_VariantInit(&v); }
             ~OwnedVar() { tt_VariantClear(&v); }
         };
         AviMuxInPin *pin_;
-        std::map<std::u16string, std::shared_ptr<OwnedVar>> props_;
+        std::map<std::u16string, DsRefPtr<OwnedVar>> props_;
         explicit PropBagTearOff(AviMuxInPin *p) : pin_(p) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return pin_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return pin_->AddRef(); }
@@ -12952,7 +12994,7 @@ public:
             if (!name || !var || !tt_mem_writable(var, sizeof(*var))) return E_POINTER;
             std::u16string key;
             if (!safe_read_wstr(name, 256, &key)) return E_POINTER;
-            std::shared_ptr<OwnedVar> cur;
+            DsRefPtr<OwnedVar> cur;
             {
                 tt::ScopedLock l(pin_->filter_->lock_);
                 auto it = props_.find(key);
@@ -12966,11 +13008,11 @@ public:
             if (!name || !var || !tt_mem_readable(var, sizeof(*var))) return E_POINTER;
             std::u16string key;
             if (!safe_read_wstr(name, 256, &key)) return E_POINTER;
-            std::shared_ptr<OwnedVar> nv(new (std::nothrow) OwnedVar());
+            DsRefPtr<OwnedVar> nv(new (std::nothrow) OwnedVar());
             if (!nv) return E_OUTOFMEMORY;
             HRESULT hr = tt_VariantCopy(&nv->v, var);
             if (hr < 0) return hr;
-            std::shared_ptr<OwnedVar> old;
+            DsRefPtr<OwnedVar> old;
             {
                 tt::ScopedLock l(pin_->filter_->lock_);
                 auto it = props_.find(key);

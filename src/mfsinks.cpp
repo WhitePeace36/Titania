@@ -620,7 +620,7 @@ public:
     {
         if (!p) return;
         Sink *s = static_cast<Sink *>(p);
-        pthread_mutex_lock(&s->lock_);
+        tt_mutex_lock_plain(&s->lock_);
         if (s->has_presenter_tid_) {
             for (size_t i = 0; i < s->render_tids_.size(); i++) {
                 if (pthread_equal(s->render_tids_[i], s->presenter_tid_)) {
@@ -633,7 +633,7 @@ public:
         while (cur > 1 && !__atomic_compare_exchange_n(&s->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
         s->thread_running_ = false;
         pthread_cond_broadcast(&s->cond_);
-        pthread_mutex_unlock(&s->lock_);
+        tt_mutex_unlock_plain(&s->lock_);
     }
     static void release_sample_unwind(void *p)
     {

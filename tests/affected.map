@@ -14618,3 +14618,24 @@ src/ntdll_trace_ext.cpp              ^test_h14_p6c_rem_1440\b
 src/crt_legacy.cpp                   ^test_h14_p6c_rem_1440\b
 src/ntdll_nls_ext.cpp                ^test_h14_p6c_rem_1440\b
 tests/test_h14_p6c_rem_1440.c        ^test_h14_p6c_rem_1440\b
+
+# test_h14_sib_rem_1440: Hunt-14 remaining siblings (SIB-H14B-1/10, SIB-H14D-1/8/9, SIB-H14A-4, SIB-P6-13/14)
+src/combase_internal_ext.cpp         ^test_h14_sib_rem_1440\b
+src/comdlg.cpp                       ^test_h14_sib_rem_1440\b
+src/coremessaging.cpp                ^test_h14_sib_rem_1440\b
+src/oledrag.cpp                      ^test_h14_sib_rem_1440\b
+src/winrt_classes_ext.cpp            ^test_h14_sib_rem_1440\b
+src/util/winrt_storage.h             ^test_h14_sib_rem_1440\b
+src/ntdll_proc_rtl.cpp               ^test_h14_sib_rem_1440\b
+src/ntdll.cpp                        ^test_h14_sib_rem_1440\b
+src/ntdll_sec_syscalls.cpp           ^test_h14_sib_rem_1440\b
+src/dshow_classes.cpp                ^test_h14_sib_rem_1440\b
+src/dshow_source.cpp                 ^test_h14_sib_rem_1440\b
+src/mfplay.cpp                       ^test_h14_sib_rem_1440\b
+src/mfsession.cpp                    ^test_h14_sib_rem_1440\b
+src/mfsinks.cpp                      ^test_h14_sib_rem_1440\b
+src/quartz.cpp                       ^test_h14_sib_rem_1440\b
+src/msxml.cpp                        ^test_h14_sib_rem_1440\b
+src/msxml_http.cpp                   ^test_h14_sib_rem_1440\b
+src/wldap32.cpp                      ^test_h14_sib_rem_1440\b
+tests/test_h14_sib_rem_1440.c        ^test_h14_sib_rem_1440\b

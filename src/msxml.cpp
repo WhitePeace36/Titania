@@ -8825,7 +8825,9 @@ struct XslProcessor final : IXSLProcessor {
     {
         if (!p) return;
         auto *rec = static_cast<IoPinRec *>(p);
-        { tt::ScopedLock l(rec->proc->io_lock); rec->proc->unpin_io_rec_locked(rec); }
+        tt_mutex_lock_plain(&rec->proc->io_lock);
+        rec->proc->unpin_io_rec_locked(rec);
+        tt_mutex_unlock_plain(&rec->proc->io_lock);
         delete rec;
     }
     HRESULT pin_and_addref_io(bool want_output, IUnknown **out_obj, bool *out_is_resp = nullptr)

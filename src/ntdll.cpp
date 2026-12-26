@@ -9951,6 +9951,7 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParameters(
 static WINAPI NTSTATUS_ tt_RtlDestroyProcessParameters(TT_RTL_USER_PROCESS_PARAMETERS *params)
 {
     if (params) {
+        KeepLastError keep;
         auto get_heap = (HANDLE (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetProcessHeap");
         auto free_heap = (BOOLEAN (WINAPI *)(HANDLE, ULONG, void *))tt_builtin_lookup("kernel32", "RtlFreeHeap");
         if (get_heap && free_heap) free_heap(get_heap(), 0, params);
@@ -10079,6 +10080,7 @@ static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULO
         resp = 0u;   /* ResponseReturnToCaller */
     } else if (svc_notif && (nparams == 3 || nparams == 4) && (str_mask & 3u) == 3u && !(str_mask >> nparams)) {
         /* parameters: text, caption, type, time in ms after which the box closes by itself (without it: never) */
+        KeepLastError keep;
         FN(mb, "user32", MessageBoxTimeoutW, int (WINAPI *MessageBoxTimeoutW_t)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD));
         int btn = mb ? mb(NULL, (LPCWSTR)strs[0].c_str(), strs[1].empty() ? NULL /* "Error" */ : (LPCWSTR)strs[1].c_str(), (UINT)local_params[2],
                           0, nparams == 4 ? (DWORD)local_params[3] : 0) : 0;
