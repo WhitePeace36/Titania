@@ -3157,11 +3157,17 @@ public:
         if (hr < 0) return hr;
         auto *sb = new (std::nothrow) PSOAStubBuffer(g);
         if (!sb) return E_OUTOFMEMORY;
+        tt::UnwindUndo sb_u(sb, [](void *x) { static_cast<PSOAStubBuffer *>(x)->Release(); });
         if (server) {
             hr = sb->Connect(server);
-            if (hr < 0) { sb->Release(); return hr; }
+            if (hr < 0) { sb_u.end(); sb->Release(); return hr; }
         }
-        *stub = static_cast<IRpcStubBuffer_oa *>(sb);
+        if (!tt_poke(stub, static_cast<void *>(static_cast<IRpcStubBuffer_oa *>(sb)))) {
+            sb_u.end();
+            sb->Release();
+            return E_POINTER;
+        }
+        sb_u.end();
         return S_OK;
     }
 };

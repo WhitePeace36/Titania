@@ -2279,11 +2279,28 @@ public:
         for (param &p : params_) { tt_heap_free(p.key); tt::com_release_safe(p.obj); }
         pthread_mutex_destroy(&lock_);
     }
+    struct SelfPin {
+        BindCtx *self_;
+        tt::UnwindUndo undo_;
+        __attribute__((always_inline)) explicit SelfPin(BindCtx *s)
+            : self_(s), undo_(s, [](void *p) { if (p) static_cast<BindCtx *>(p)->Release(); })
+        {
+            if (self_) self_->AddRef();
+        }
+        __attribute__((always_inline)) ~SelfPin()
+        {
+            undo_.end();
+            if (self_) self_->Release();
+        }
+        SelfPin(const SelfPin &) = delete;
+        SelfPin &operator=(const SelfPin &) = delete;
+    };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IBindCtx }); }
     HRESULT WINAPI RegisterObjectBound(tt::IUnknown *obj) override
     {
         if (!obj) return S_OK;
         if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         { tt::AppCall app; obj->AddRef(); }
         pthread_mutex_lock(&lock_); bound_.push_back(obj); pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -2299,10 +2316,37 @@ public:
     }
     HRESULT WINAPI ReleaseBoundObjects() override
     {
+        struct Batch { std::vector<tt::IUnknown *> v; size_t next = 0; };
+        auto *b = new (std::nothrow) Batch();
+        if (!b) {
+            for (;;) {
+                tt::IUnknown *o = nullptr;
+                pthread_mutex_lock(&lock_);
+                if (!bound_.empty()) { o = bound_.back(); bound_.pop_back(); }
+                pthread_mutex_unlock(&lock_);
+                if (!o) break;
+                tt::com_release_safe(o);
+            }
+            return S_OK;
+        }
         pthread_mutex_lock(&lock_);
-        std::vector<tt::IUnknown *> v; v.swap(bound_);
+        b->v.swap(bound_);
         pthread_mutex_unlock(&lock_);
-        for (tt::IUnknown *o : v) tt::com_release_safe(o);
+        if (b->v.empty()) { delete b; return S_OK; }
+        tt::UnwindUndo b_u(b, [](void *p) {
+            auto *bp = static_cast<Batch *>(p);
+            while (bp->next < bp->v.size()) {
+                tt::IUnknown *o = bp->v[bp->next++];
+                tt::com_release_safe(o);
+            }
+            delete bp;
+        });
+        while (b->next < b->v.size()) {
+            tt::IUnknown *o = b->v[b->next++];
+            tt::com_release_safe(o);
+        }
+        b_u.end();
+        delete b;
         return S_OK;
     }
     HRESULT WINAPI SetBindOptions(BIND_OPTS3 *o) override
@@ -2343,6 +2387,7 @@ public:
         if (!tt_probe_com_iface(obj, 3, true)) return E_INVALIDARG;
         size_t klen = 0;
         if (!tt_safe_wcsnlen(key, 65536, &klen) || klen >= 65536) return E_INVALIDARG;
+        SelfPin pin(this);
         WCHAR *dup = (WCHAR *)tt_heap_alloc((klen + 1) * sizeof(WCHAR), false);
         if (!dup) return E_OUTOFMEMORY;
         if (klen) memcpy(dup, key, klen * sizeof(WCHAR));

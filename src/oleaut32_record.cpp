@@ -57,8 +57,53 @@ UINT vt_size(VARTYPE vt)
     return 0;
 }
 
+static bool copy_guest_bytes(void *dst, const void *src, size_t n)
+{
+    uint8_t tmp[512];
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n) {
+        size_t k = n < sizeof tmp ? n : sizeof tmp;
+        if (!tt_peek_copy(tmp, s, k) || !tt_poke_copy(d, tmp, k)) return false;
+        s += k; d += k; n -= k;
+    }
+    return true;
+}
+
+static void free_var_undo(void *p)
+{
+    auto *vp = static_cast<VARIANT *>(p);
+    VARIANT tmp = *vp;
+    delete vp;
+    tt_VariantClear(&tmp);
+}
+
 class RecordInfo final : public IRecordInfo {
 public:
+    struct SelfPin {
+        RecordInfo *self_;
+        tt::UnwindUndo undo_;
+        __attribute__((always_inline)) explicit SelfPin(RecordInfo *s)
+            : self_(s), undo_(s, [](void *p) { if (p) static_cast<RecordInfo *>(p)->Release(); })
+        {
+            if (self_) self_->AddRef();
+        }
+        __attribute__((always_inline)) ~SelfPin()
+        {
+            undo_.end();
+            if (self_) self_->Release();
+        }
+        SelfPin(const SelfPin &) = delete;
+        SelfPin &operator=(const SelfPin &) = delete;
+    };
+    struct RecHold { IRecordInfo *sub; void *r; };
+    static void free_rec_hold(void *p)
+    {
+        auto *h = static_cast<RecHold *>(p);
+        IRecordInfo *sub = h->sub; void *r = h->r;
+        delete h;
+        if (r && sub && tt_probe_com_iface(sub, 16, true)) { tt::AppCall app; sub->RecordDestroy(r); }
+    }
     struct Field { std::basic_string<WCHAR> name; ULONG off, size; VARTYPE vt; IRecordInfo *sub; };
     std::atomic<LONG> ref{1};
     ITypeInfo *ti = nullptr;
@@ -88,60 +133,103 @@ public:
     HRESULT WINAPI RecordInit(void *p) override
     {
         if (!p) return E_INVALIDARG;
-        memset(p, 0, size);
+        if (size && !tt_poke_zero(p, size)) return E_POINTER;
         return S_OK;
     }
     static void clear_field(const Field &f, uint8_t *p)
     {
-        if (f.vt & VT_ARRAY) { sa_destroy(*(void **)p); *(void **)p = nullptr; return; }
+        if (f.vt & VT_ARRAY) {
+            void *sa = nullptr, *z = nullptr;
+            if (tt_peek_copy(&sa, p, sizeof sa)) { tt_poke_copy(p, &z, sizeof z); sa_destroy(sa); }
+            return;
+        }
         switch (f.vt) {
-        case VT_BSTR: tt_SysFreeString(*(BSTR *)p); *(BSTR *)p = nullptr; break;
-        case VT_UNKNOWN: case VT_DISPATCH: {
-            tt::IUnknown *u = *(tt::IUnknown **)p;
-            *(void **)p = nullptr;
-            if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+        case VT_BSTR: {
+            BSTR b = nullptr, z = nullptr;
+            if (tt_peek_copy(&b, p, sizeof b)) { tt_poke_copy(p, &z, sizeof z); tt_SysFreeString(b); }
             break;
         }
-        case VT_VARIANT: tt_VariantClear((VARIANT *)p); break;
-        case VT_RECORD: { tt::AppCall app; f.sub->RecordClear(p); } break;
+        case VT_UNKNOWN: case VT_DISPATCH: {
+            tt::IUnknown *u = nullptr;
+            void *z = nullptr;
+            if (tt_peek_copy(&u, p, sizeof u)) {
+                tt_poke_copy(p, &z, sizeof z);
+                if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+            }
+            break;
+        }
+        case VT_VARIANT:
+            if (tt_mem_writable(p, sizeof(VARIANT))) tt_VariantClear((VARIANT *)p);
+            break;
+        case VT_RECORD:
+            if (f.sub && tt_probe_com_iface(f.sub, 5, true)) { tt::AppCall app; f.sub->RecordClear(p); }
+            break;
         }
     }
     HRESULT WINAPI RecordClear(void *p) override
     {
         if (!p) return E_INVALIDARG;
+        if (size && !tt_mem_writable(p, size)) return E_POINTER;
+        SelfPin pin(this);
         for (const Field &f : fields) clear_field(f, (uint8_t *)p + f.off);
         return S_OK;
     }
     static void zero_owned_field(const Field &f, uint8_t *d)
     {
-        if (f.vt & VT_ARRAY) { *(void **)d = nullptr; return; }
+        void *z = nullptr;
+        if (f.vt & VT_ARRAY) { tt_poke_copy(d, &z, sizeof z); return; }
         switch (f.vt) {
-        case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: *(void **)d = nullptr; break;
-        case VT_VARIANT: tt_VariantInit((VARIANT *)d); break;
-        case VT_RECORD: memset(d, 0, f.size); break;
+        case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: tt_poke_copy(d, &z, sizeof z); break;
+        case VT_VARIANT: { VARIANT ev; tt_VariantInit(&ev); tt_poke_copy(d, &ev, sizeof ev); break; }
+        case VT_RECORD: tt_poke_zero(d, f.size); break;
         }
     }
     /* a deep copy of field f from s over d (d has owned fields zeroed) */
     static HRESULT copy_field(const Field &f, const uint8_t *s, uint8_t *d)
     {
+        void *z = nullptr;
         if (f.vt & VT_ARRAY) {
-            *(void **)d = nullptr;
-            return *(void *const *)s ? sa_copy(*(void *const *)s, (void **)d) : S_OK;
+            if (!tt_poke_copy(d, &z, sizeof z)) return E_POINTER;
+            void *sa = nullptr;
+            if (!tt_peek_copy(&sa, s, sizeof sa)) return E_POINTER;
+            if (!sa) return S_OK;
+            void *na = nullptr;
+            HRESULT hr = sa_copy(sa, &na);
+            if (hr < 0) return hr;
+            if (!tt_poke_copy(d, &na, sizeof na)) { sa_destroy(na); return E_POINTER; }
+            return S_OK;
         }
         switch (f.vt) {
-        case VT_BSTR: if (*(BSTR const *)s && !(*(BSTR *)d = bstr_copy(*(BSTR const *)s))) return E_OUTOFMEMORY; break;
-        case VT_UNKNOWN: case VT_DISPATCH: {
-            tt::IUnknown *u = *(tt::IUnknown *const *)s;
-            *(void **)d = nullptr;
-            if (u) {
-                if (!tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
-                { tt::AppCall app; u->AddRef(); }
-                *(void **)d = u;
+        case VT_BSTR: {
+            BSTR sb = nullptr;
+            if (!tt_peek_copy(&sb, s, sizeof sb)) return E_POINTER;
+            if (sb) {
+                BSTR nb = bstr_copy(sb);
+                if (!nb) return E_OUTOFMEMORY;
+                if (!tt_poke_copy(d, &nb, sizeof nb)) { tt_SysFreeString(nb); return E_POINTER; }
             }
             break;
         }
-        case VT_VARIANT: tt_VariantInit((VARIANT *)d); return tt_VariantCopy((VARIANT *)d, (const VARIANT *)s);
-        case VT_RECORD: memset(d, 0, f.size); { tt::AppCall app; return f.sub->RecordCopy(const_cast<uint8_t *>(s), d); }
+        case VT_UNKNOWN: case VT_DISPATCH: {
+            tt::IUnknown *u = nullptr;
+            if (!tt_poke_copy(d, &z, sizeof z)) return E_POINTER;
+            if (!tt_peek_copy(&u, s, sizeof u)) return E_POINTER;
+            if (u) {
+                if (!tt_probe_com_iface(u, 3, true)) return E_INVALIDARG;
+                { tt::AppCall app; u->AddRef(); }
+                if (!tt_poke_copy(d, &u, sizeof u)) { tt::com_release_safe(u); return E_POINTER; }
+            }
+            break;
+        }
+        case VT_VARIANT: {
+            if (!tt_mem_writable(d, sizeof(VARIANT)) || !tt_mem_readable(s, sizeof(VARIANT))) return E_POINTER;
+            tt_VariantInit((VARIANT *)d);
+            return tt_VariantCopy((VARIANT *)d, (const VARIANT *)s);
+        }
+        case VT_RECORD:
+            if (!tt_poke_zero(d, f.size)) return E_POINTER;
+            if (!f.sub || !tt_probe_com_iface(f.sub, 6, true)) return E_FAIL;
+            { tt::AppCall app; return f.sub->RecordCopy(const_cast<uint8_t *>(s), d); }
         }
         return S_OK;
     }
@@ -149,8 +237,10 @@ public:
     {
         if (!src || !dst) return E_INVALIDARG;
         if (src == dst) return S_OK;
+        if (size && (!tt_mem_readable(src, size) || !tt_mem_writable(dst, size))) return E_POINTER;
+        SelfPin pin(this);
         RecordClear(dst);
-        memcpy(dst, src, size);
+        if (size && !copy_guest_bytes(dst, src, size)) return E_POINTER;
         /* Zero every owned pointer/subrecord before any AppCall so SEH unwind never leaves dst aliasing src */
         for (const Field &f : fields) zero_owned_field(f, (uint8_t *)dst + f.off);
         HRESULT res = S_OK;
@@ -160,95 +250,166 @@ public:
         }
         return res;
     }
-    HRESULT WINAPI GetGuid(GUID *g) override { if (!g) return E_INVALIDARG; *g = guid; return S_OK; }
+    HRESULT WINAPI GetGuid(GUID *g) override
+    {
+        if (!g) return E_INVALIDARG;
+        return tt_poke_copy(g, &guid, sizeof guid) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI GetName(BSTR *n) override
     {
         if (!n) return E_INVALIDARG;
-        *n = name ? tt_SysAllocString(name) : nullptr;
-        return name && !*n ? E_OUTOFMEMORY : S_OK;
+        if (!tt_mem_writable(n, sizeof *n)) return E_POINTER;
+        BSTR b = name ? tt_SysAllocString(name) : nullptr;
+        if (name && !b) return E_OUTOFMEMORY;
+        if (!tt_poke(n, b)) { tt_SysFreeString(b); return E_POINTER; }
+        return S_OK;
     }
-    HRESULT WINAPI GetSize(ULONG *n) override { if (!n) return E_INVALIDARG; *n = size; return S_OK; }
+    HRESULT WINAPI GetSize(ULONG *n) override
+    {
+        if (!n) return E_INVALIDARG;
+        return tt_poke(n, size) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI GetTypeInfo(ITypeInfo **out) override
     {
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt::com_addref_safe(ti)) { *out = nullptr; return E_FAIL; }
-        *out = ti;
+        *out = nullptr;
+        SelfPin pin(this);
+        ITypeInfo *t = ti;
+        if (!tt::com_addref_safe(t)) return E_FAIL;
+        if (!tt_poke(out, t)) { tt::com_release_safe(t); return E_POINTER; }
         return S_OK;
     }
-    const Field *find(const WCHAR *n) const
+    const Field *find_u16(const std::u16string &n) const
     {
-        if (!n) return nullptr;
-        for (const Field &f : fields) if (f.name == n) return &f;
+        for (const Field &f : fields)
+            if (f.name.size() == n.size() && (!n.size() || !memcmp(f.name.data(), n.data(), n.size() * sizeof(WCHAR))))
+                return &f;
         return nullptr;
     }
     HRESULT WINAPI GetField(void *data, const WCHAR *n, VARIANT *v) override
     {
         if (!data || !n || !v) return E_INVALIDARG;
-        const Field *f = find(n);
+        if ((size && !tt_mem_readable(data, size)) || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+        const Field *f = nullptr;
+        {
+            std::u16string wn;
+            if (!tt_read_guest_wstr(n, wn)) return E_POINTER;
+            f = find_u16(wn);
+        }
         if (!f) return DISP_E_UNKNOWNNAME;
+        SelfPin pin(this);
         HRESULT hr = tt_VariantClear(v);
         if (hr < 0) return hr;
         const uint8_t *p = (const uint8_t *)data + f->off;
-        if (f->vt == VT_VARIANT) return tt_VariantCopy(v, (const VARIANT *)p);
+        if (f->vt == VT_VARIANT) {
+            if (!tt_mem_readable(p, sizeof(VARIANT)) || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+            return tt_VariantCopy(v, (const VARIANT *)p);
+        }
         if (f->vt == VT_RECORD) {
-            void *r = nullptr;
-            { tt::AppCall app; hr = f->sub->RecordCreateCopy(const_cast<uint8_t *>(p), &r); }
-            if (hr < 0) return hr;
+            if (!f->sub || !tt_probe_com_iface(f->sub, 16, true)) return E_FAIL;
+            auto *rh = new (std::nothrow) RecHold{ f->sub, nullptr };
+            if (!rh) return E_OUTOFMEMORY;
+            tt::UnwindUndo rh_u(rh, free_rec_hold);
+            { tt::AppCall app; hr = f->sub->RecordCreateCopy(const_cast<uint8_t *>(p), &rh->r); }
+            if (hr < 0) { rh_u.end(); delete rh; return hr; }
             { tt::AppCall app; f->sub->AddRef(); }
-            v->rec.pvRecord = r; v->rec.pRecInfo = (tt::IUnknown *)f->sub; v->vt = VT_RECORD;
+            VARIANT out_v; tt_VariantInit(&out_v);
+            out_v.rec.pvRecord = rh->r; out_v.rec.pRecInfo = (tt::IUnknown *)f->sub; out_v.vt = VT_RECORD;
+            if (!tt_poke_copy(v, &out_v, sizeof out_v)) {
+                void *r = rh->r;
+                rh_u.end(); delete rh;
+                tt::com_release_safe(f->sub);
+                if (r && tt_probe_com_iface(f->sub, 16, true)) { tt::AppCall app; f->sub->RecordDestroy(r); }
+                return E_POINTER;
+            }
+            rh_u.end();
+            delete rh;
             return S_OK;
         }
         if (f->vt == VT_PTR || f->vt == VT_CARRAY || f->vt == VT_LPSTR || f->vt == VT_LPWSTR) return DISP_E_BADVARTYPE;
         VARIANT t; tt_VariantInit(&t);
-        if (f->vt == VT_DECIMAL) memcpy(&t, p, sizeof(DECIMAL_));   /* the DECIMAL is the whole VARIANT (vt in wReserved) */
-        else {   /* review 164 F1: the rest fit the union after vt (a 16-byte DECIMAL there overran i386's 16-byte VARIANT) */
+        if (f->vt == VT_DECIMAL) {
+            if (!tt_peek_copy(&t, p, sizeof(DECIMAL_))) return E_POINTER;   /* the DECIMAL is the whole VARIANT (vt in wReserved) */
+        } else {   /* review 164 F1: the rest fit the union after vt (a 16-byte DECIMAL there overran i386's 16-byte VARIANT) */
             if (f->size > sizeof(VARIANT) - offsetof(VARIANT, llVal)) return DISP_E_BADVARTYPE;
-            memcpy(&t.llVal, p, f->size);
+            if (!tt_peek_copy(&t.llVal, p, f->size)) return E_POINTER;
             if ((hr = copy_field(*f, p, (uint8_t *)&t.llVal)) < 0) return hr;
         }
         t.vt = f->vt;
-        *v = t;
+        if (!tt_poke_copy(v, &t, sizeof t)) { tt_VariantClear(&t); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetFieldNoCopy(void *data, const WCHAR *n, VARIANT *v, void **carray) override
     {
         if (!data || !n || !v || !carray) return E_INVALIDARG;
-        const Field *f = find(n);
+        if (!tt_mem_writable(carray, sizeof *carray)) return E_POINTER;
+        *carray = nullptr;
+        if ((size && !tt_mem_readable(data, size)) || !tt_mem_writable(v, sizeof *v))
+            return E_POINTER;
+        const Field *f = nullptr;
+        {
+            std::u16string wn;
+            if (!tt_read_guest_wstr(n, wn)) return E_POINTER;
+            f = find_u16(wn);
+        }
         if (!f) return DISP_E_UNKNOWNNAME;
+        SelfPin pin(this);
         HRESULT hr = tt_VariantClear(v);
         if (hr < 0) return hr;
         uint8_t *p = (uint8_t *)data + f->off;
-        *carray = nullptr;
+        if (!tt_poke(carray, (void *)nullptr)) return E_POINTER;
+        VARIANT out_v; tt_VariantInit(&out_v);
         if (f->vt == VT_RECORD) {   /* the nested record in place */
-            v->rec.pvRecord = p; v->rec.pRecInfo = (tt::IUnknown *)f->sub; v->vt = VT_RECORD | VT_BYREF;
-            return S_OK;
+            out_v.rec.pvRecord = p; out_v.rec.pRecInfo = (tt::IUnknown *)f->sub; out_v.vt = VT_RECORD | VT_BYREF;
+            return tt_poke_copy(v, &out_v, sizeof out_v) ? S_OK : E_POINTER;
         }
-        if (f->vt == VT_CARRAY) { *carray = p; v->byref = p; v->vt = VT_CARRAY | VT_BYREF; return S_OK; }
+        if (f->vt == VT_CARRAY) {
+            out_v.byref = p; out_v.vt = VT_CARRAY | VT_BYREF;
+            return tt_poke(carray, (void *)p) && tt_poke_copy(v, &out_v, sizeof out_v) ? S_OK : E_POINTER;
+        }
         if (f->vt == VT_PTR) return DISP_E_BADVARTYPE;
-        v->byref = p; v->vt = (VARTYPE)(f->vt | VT_BYREF);
-        return S_OK;
+        out_v.byref = p; out_v.vt = (VARTYPE)(f->vt | VT_BYREF);
+        return tt_poke_copy(v, &out_v, sizeof out_v) ? S_OK : E_POINTER;
     }
     /* field f = v: a copy (PutField) or v's own data (PutFieldNoCopy; v of the field's type is moved) */
     HRESULT put(ULONG flags, void *data, const WCHAR *n, VARIANT *v, bool copy)
     {
         if (!data || !n || !v) return E_INVALIDARG;
         if (!(flags & (INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF))) return E_INVALIDARG;
-        const Field *f = find(n);
+        if (size && !tt_mem_writable(data, size)) return E_POINTER;
+        VARIANT v_snap;
+        if (!tt_peek_copy(&v_snap, v, sizeof v_snap)) return E_POINTER;
+        const Field *f = nullptr;
+        {
+            std::u16string wn;
+            if (!tt_read_guest_wstr(n, wn)) return E_POINTER;
+            f = find_u16(wn);
+        }
         if (!f) return DISP_E_UNKNOWNNAME;
+        SelfPin pin(this);
         uint8_t *p = (uint8_t *)data + f->off;
         VARIANT byref_snap;
-        const VARIANT *src = v;
-        if (v->vt == (VT_VARIANT | VT_BYREF) && v->pvarVal) {
-            if (!tt_peek_copy(&byref_snap, v->pvarVal, sizeof(byref_snap))) return E_INVALIDARG;
+        const VARIANT *src = &v_snap;
+        if (v_snap.vt == (VT_VARIANT | VT_BYREF) && v_snap.pvarVal) {
+            if (!tt_peek_copy(&byref_snap, v_snap.pvarVal, sizeof(byref_snap))) return E_INVALIDARG;
             src = &byref_snap;
         }
         HRESULT hr;
         if (f->vt == VT_VARIANT) {
-            if (!copy) { tt_VariantClear((VARIANT *)p); *(VARIANT *)p = *src; return S_OK; }
-            VARIANT t; tt_VariantInit(&t);
-            if ((hr = tt_VariantCopyInd(&t, src)) < 0) return hr;
-            tt_VariantClear((VARIANT *)p); *(VARIANT *)p = t;
+            if (!copy) {
+                if (tt_mem_writable(p, sizeof(VARIANT))) tt_VariantClear((VARIANT *)p);
+                return tt_poke_copy(p, src, sizeof *src) ? S_OK : E_POINTER;
+            }
+            VARIANT *t = new (std::nothrow) VARIANT;
+            if (!t) return E_OUTOFMEMORY;
+            tt_VariantInit(t);
+            tt::UnwindUndo t_u(t, free_var_undo);
+            if ((hr = tt_VariantCopyInd(t, src)) < 0) { t_u.end(); delete t; return hr; }
+            if (tt_mem_writable(p, sizeof(VARIANT))) tt_VariantClear((VARIANT *)p);
+            if (!tt_poke_copy(p, t, sizeof *t)) { t_u.end(); free_var_undo(t); return E_POINTER; }
+            t_u.end();
+            delete t;
             return S_OK;
         }
         if (f->vt == VT_RECORD) {
@@ -259,15 +420,35 @@ public:
         }
         if (f->vt == VT_PTR || f->vt == VT_CARRAY || f->vt == VT_LPSTR || f->vt == VT_LPWSTR) return DISP_E_BADVARTYPE;
         if (f->vt != VT_DECIMAL && f->size > sizeof(VARIANT) - offsetof(VARIANT, llVal)) return DISP_E_BADVARTYPE;
-        VARIANT t; tt_VariantInit(&t);
-        bool moved = !copy && src == v && v->vt == f->vt;
-        if (moved) t = *v;
-        else if (src->vt == f->vt && (f->vt & VT_ARRAY)) { if ((hr = sa_copy(src->parray, (void **)&t.parray)) < 0) return hr; t.vt = f->vt; }
-        else if ((hr = tt_VariantChangeType(&t, src, 0, f->vt)) < 0) return hr;
+        bool moved = !copy && src == &v_snap && v_snap.vt == f->vt;
+        VARIANT *t = new (std::nothrow) VARIANT;
+        if (!t) return E_OUTOFMEMORY;
+        tt_VariantInit(t);
+        tt::UnwindUndo t_u(moved ? nullptr : t, free_var_undo);
+        tt::UnwindUndo t_mem_u(moved ? t : nullptr, [](void *x) { delete static_cast<VARIANT *>(x); });
+        if (moved) *t = v_snap;
+        else if (src->vt == f->vt && (f->vt & VT_ARRAY)) {
+            if ((hr = sa_copy(src->parray, (void **)&t->parray)) < 0) { t_mem_u.end(); t_u.end(); delete t; return hr; }
+            t->vt = f->vt;
+        } else if ((hr = tt_VariantChangeType(t, src, 0, f->vt)) < 0) {
+            t_mem_u.end(); t_u.end(); delete t; return hr;
+        }
         clear_field(*f, p);
-        if (f->vt == VT_DECIMAL) { DECIMAL_ d = t.decVal; d.wReserved = 0; memcpy(p, &d, sizeof d); }
-        else memcpy(p, &t.llVal, f->size);
-        if (moved) { v->vt = VT_EMPTY; }   /* the field owns the data now */
+        bool wrote = false;
+        if (f->vt == VT_DECIMAL) {
+            DECIMAL_ d = t->decVal; d.wReserved = 0;
+            wrote = tt_poke_copy(p, &d, sizeof d);
+        } else {
+            wrote = tt_poke_copy(p, &t->llVal, f->size);
+        }
+        t_mem_u.end();
+        t_u.end();
+        if (!wrote) {
+            if (!moved) free_var_undo(t); else delete t;
+            return E_POINTER;
+        }
+        delete t;
+        if (moved) { VARTYPE empty = VT_EMPTY; tt_poke_copy(&v->vt, &empty, sizeof empty); }   /* the field owns the data now */
         return S_OK;
     }
     HRESULT WINAPI PutField(ULONG flags, void *data, const WCHAR *n, VARIANT *v) override { return put(flags, data, n, v, true); }
@@ -275,19 +456,33 @@ public:
     HRESULT WINAPI GetFieldNames(ULONG *count, BSTR *names) override
     {
         if (!count) return E_INVALIDARG;
-        if (!names) { *count = (ULONG)fields.size(); return S_OK; }
-        ULONG n = *count < fields.size() ? *count : (ULONG)fields.size();
-        for (ULONG i = 0; i < n; i++) {
-            if ((names[i] = tt_SysAllocString(fields[i].name.c_str()))) continue;
-            while (i) { tt_SysFreeString(names[--i]); names[i] = NULL; }   /* no silent hole on OOM */
-            return E_OUTOFMEMORY;
+        ULONG req = 0;
+        if (!tt_peek_copy(&req, count, sizeof req)) return E_POINTER;
+        if (!names) {
+            ULONG sz = (ULONG)fields.size();
+            return tt_poke_copy(count, &sz, sizeof sz) ? S_OK : E_POINTER;
         }
-        *count = n;
-        return S_OK;
+        ULONG n = req < fields.size() ? req : (ULONG)fields.size();
+        size_t bytes = 0;
+        if (n && (!tt::checked_mul((size_t)n, sizeof(BSTR), &bytes) || !tt_mem_writable(names, bytes))) return E_POINTER;
+        for (ULONG i = 0; i < n; i++) {
+            BSTR b = tt_SysAllocString(fields[i].name.c_str());
+            if (b && tt_poke(names + i, b)) continue;
+            if (b) tt_SysFreeString(b);
+            while (i) {
+                BSTR prev = nullptr;
+                --i;
+                if (tt_peek_copy(&prev, names + i, sizeof prev)) tt_SysFreeString(prev);
+                tt_poke(names + i, (BSTR)nullptr);
+            }
+            return b ? E_POINTER : E_OUTOFMEMORY;
+        }
+        return tt_poke_copy(count, &n, sizeof n) ? S_OK : E_POINTER;
     }
     BOOL WINAPI IsMatchingType(IRecordInfo *o) override
     {
         if (!o || !tt_probe_com_slots(o, { 6 }, false)) return FALSE;
+        SelfPin pin(this);
         GUID g{};
         HRESULT hr;
         { tt::AppCall app; hr = o->GetGuid(&g); }
@@ -302,15 +497,28 @@ public:
     HRESULT WINAPI RecordCreateCopy(void *src, void **out) override
     {
         if (!src || !out) return E_INVALIDARG;
-        *out = RecordCreate();
-        if (!*out) return E_OUTOFMEMORY;
-        HRESULT hr = RecordCopy(src, *out);
-        if (hr < 0) { RecordDestroy(*out); *out = nullptr; }
-        return hr;
+        if (!tt_mem_writable(out, sizeof *out) || (size && !tt_mem_readable(src, size))) return E_POINTER;
+        SelfPin pin(this);
+        void *dst = RecordCreate();
+        if (!dst) return E_OUTOFMEMORY;
+        auto *rh = new (std::nothrow) RecHold{ this, dst };
+        if (!rh) { RecordDestroy(dst); return E_OUTOFMEMORY; }
+        tt::UnwindUndo rh_u(rh, free_rec_hold);
+        HRESULT hr = RecordCopy(src, dst);
+        if (hr < 0 || !tt_poke(out, dst)) {
+            rh_u.end(); delete rh;
+            RecordDestroy(dst);
+            if (hr < 0) tt_poke(out, (void *)nullptr);
+            return hr < 0 ? hr : E_POINTER;
+        }
+        rh_u.end();
+        delete rh;
+        return S_OK;
     }
     HRESULT WINAPI RecordDestroy(void *p) override
     {
         if (!p) return S_OK;
+        SelfPin pin(this);
         HRESULT hr = RecordClear(p);
         task_free(p);
         return hr;

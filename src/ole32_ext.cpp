@@ -343,6 +343,23 @@ inline std::string b64_encode(const uint8_t *d, size_t n)
     return tt_base64_encode(d, n);
 }
 
+struct ComSelfPin {
+    tt::IUnknown *self_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit ComSelfPin(tt::IUnknown *s)
+        : self_(s), undo_(s, [](void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); })
+    {
+        if (self_) self_->AddRef();
+    }
+    __attribute__((always_inline)) ~ComSelfPin()
+    {
+        undo_.end();
+        if (self_) self_->Release();
+    }
+    ComSelfPin(const ComSelfPin &) = delete;
+    ComSelfPin &operator=(const ComSelfPin &) = delete;
+};
+
 /* Ref-counted wrappers so DataCache/DefaultHandler never call guest AddRef/Release while holding mutexes */
 struct UnkBox {
     LONG refs = 1;
@@ -463,6 +480,7 @@ public:
     HRESULT WINAPI Load(void *pstm) override
     {
         if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return E_INVALIDARG;
+        ComSelfPin pin(static_cast<IMoniker *>(this));
         /* the CLSID, the extra text's size in bytes and the text with its NUL */
         struct { GUID clsid; ULONG bytes; } h;
         static_assert(sizeof h == 20);
@@ -470,28 +488,43 @@ public:
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = ((IStream *)pstm)->Read(&h, sizeof h, &got); }
         if (hr < 0 || got != sizeof h || (h.bytes & 1) || h.bytes > 0x10000) return E_FAIL;
-        std::u16string data(h.bytes / sizeof(WCHAR), 0);
+        WCHAR *buf = nullptr;
         if (h.bytes) {
-            { tt::AppCall app; hr = ((IStream *)pstm)->Read(data.data(), h.bytes, &got); }
-            if (hr < 0 || got != h.bytes) return E_FAIL;
+            buf = (WCHAR *)calloc(h.bytes / sizeof(WCHAR) + 1, sizeof(WCHAR));
+            if (!buf) return E_OUTOFMEMORY;
+            tt::UnwindUndo buf_u(buf, free);
+            { tt::AppCall app; hr = ((IStream *)pstm)->Read(buf, h.bytes, &got); }
+            buf_u.end();
+            if (hr < 0 || got != h.bytes) { free(buf); return E_FAIL; }
         }
-        data.resize(std::char_traits<char16_t>::length(data.c_str()));   /* up to the NUL */
         clsid_ = h.clsid;
-        data_ = std::move(data);
+        data_.assign(buf ? (const char16_t *)buf : u"");
+        free(buf);
         return S_OK;
     }
     HRESULT WINAPI Save(void *pstm, BOOL clear_dirty) override
     {
         (void)clear_dirty;
         if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return E_INVALIDARG;
+        ComSelfPin pin(static_cast<IMoniker *>(this));
         struct { GUID clsid; ULONG bytes; } h = { clsid_, data_bytes() };
+        WCHAR *snap = nullptr;
+        if (h.bytes) {
+            snap = (WCHAR *)malloc(h.bytes);
+            if (!snap) return E_OUTOFMEMORY;
+            memcpy(snap, data_.c_str(), h.bytes);
+        }
+        tt::UnwindUndo snap_u(snap, free);
         ULONG put = 0;
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = ((IStream *)pstm)->Write(&h, sizeof h, &put); }
-        if (hr < 0 || put != sizeof h) return E_FAIL;
-        if (!h.bytes) return S_OK;
-        { tt::AppCall app; hr = ((IStream *)pstm)->Write(data_.c_str(), h.bytes, &put); }
-        return hr >= 0 && put == h.bytes ? S_OK : E_FAIL;
+        if (hr < 0 || put != sizeof h) { snap_u.end(); free(snap); return E_FAIL; }
+        if (h.bytes) {
+            { tt::AppCall app; hr = ((IStream *)pstm)->Write(snap, h.bytes, &put); }
+        }
+        snap_u.end();
+        free(snap);
+        return !h.bytes || (hr >= 0 && put == h.bytes) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override { if (!sz) return E_POINTER; *sz = sizeof(GUID) + 4 + data_bytes(); return S_OK; }
     HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
@@ -759,6 +792,7 @@ public:
     HRESULT WINAPI Load(void *pstm) override
     {
         if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return E_INVALIDARG;
+        ComSelfPin pin(this);
         tt::IUnknown *u = nullptr;
         HRESULT hr = api<HRESULT (WINAPI *)(IStream *, const GUID *, void **)>("ole32", "CoUnmarshalInterface")((IStream *)pstm, &IID_IUnknown_e, (void **)&u);
         if (hr >= 0) {
@@ -771,18 +805,24 @@ public:
     HRESULT WINAPI Save(void *pstm, BOOL) override
     {
         if (!pstm || !obj_ || !tt_probe_com_iface(pstm, 6, true)) return E_INVALIDARG;
+        ComSelfPin pin(this);
+        tt::IUnknown *u = obj_;
+        if (!tt::com_addref_safe(u)) return E_INVALIDARG;
+        tt::UnwindUndo u_undo(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         IStream *stm = (IStream *)pstm;
         ULONGLONG pos = 0;
         HRESULT shr = E_FAIL;
         { tt::AppCall app; shr = stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); }
         bool have_pos = shr >= 0;
         auto cm = api<HRESULT (WINAPI *)(IStream *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoMarshalInterface");
-        HRESULT hr = cm(stm, &IID_IUnknown_e, obj_, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        HRESULT hr = cm(stm, &IID_IUnknown_e, u, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
         if (hr == (HRESULT)0x8007000E /* E_OUTOFMEMORY */ && have_pos) {
             { tt::AppCall app; shr = stm->Seek((LONGLONG)pos, 0 /* STREAM_SEEK_SET */, nullptr); }
             if (shr >= 0)
-                hr = cm(stm, &IID_IUnknown_e, obj_, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+                hr = cm(stm, &IID_IUnknown_e, u, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
         }
+        u_undo.end();
+        tt::com_release_safe(u);
         return hr;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override
@@ -1399,13 +1439,13 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         auto *buf = new (std::nothrow) tt::TryBuf();
         if (!buf) return false;
         tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
-        uint8_t chunk[8192];
+        uint8_t chunk[2048];
         bool ok = true;
         for (;;) {
             ULONG got = 0;
             HRESULT hr = E_FAIL;
             { tt::AppCall app; hr = stm->Read(chunk, sizeof chunk, &got); }
-            if (hr < 0) { ok = false; break; }
+            if (hr < 0 || got > sizeof chunk) { ok = false; break; }
             if (!got) break;
             if (got > MAX_PRES_BYTES - buf->size() || !buf->append(chunk, got)) { ok = false; break; }
             if (got < sizeof chunk) break;
@@ -2325,9 +2365,26 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Unfreeze(DWORD) override { return S_OK; }
+    struct InnerSelfPin {
+        DataCache *self_;
+        tt::UnwindUndo undo_;
+        __attribute__((always_inline)) explicit InnerSelfPin(DataCache *s)
+            : self_(s), undo_(s, [](void *p) { if (p) static_cast<DataCache *>(p)->inner_release(); })
+        {
+            if (self_) self_->inner_addref();
+        }
+        __attribute__((always_inline)) ~InnerSelfPin()
+        {
+            undo_.end();
+            if (self_) self_->inner_release();
+        }
+        InnerSelfPin(const InnerSelfPin &) = delete;
+        InnerSelfPin &operator=(const InnerSelfPin &) = delete;
+    };
     HRESULT WINAPI SetAdvise(DWORD aspects, DWORD advf, tt::IUnknown *sink) override
     {
         if (sink && !tt_probe_com_iface(sink, 5, true)) return E_INVALIDARG;
+        InnerSelfPin pin(this);
         if (sink) { tt::AppCall app; sink->AddRef(); }
         UnkBox *nb = sink ? new (std::nothrow) UnkBox{ 1, sink } : nullptr;
         if (sink && !nb) { { tt::AppCall app; sink->Release(); } return E_OUTOFMEMORY; }
@@ -2757,8 +2814,10 @@ public:
     {
         if (stg) {
             if (!tt_probe_com_iface(stg, 3, true)) return E_INVALIDARG;
+            InnerSelfPin pin(this);
             UnkBox *nb = new (std::nothrow) UnkBox{ 1, stg };
             if (!nb) return E_OUTOFMEMORY;
+            tt::UnwindUndo nb_u(nb, [](void *p) { delete static_cast<UnkBox *>(p); });
             { tt::AppCall app; stg->AddRef(); }
             UnkBox *old = nullptr;
             {
@@ -2766,6 +2825,7 @@ public:
                 old = stg_;
                 stg_ = nb;
                 dirty_ = false;
+                nb_u.end();
             }
             if (old) old->release();
         }
@@ -2787,29 +2847,40 @@ public:
     HRESULT WINAPI OnRun(IDataObject_ *d) override
     {
         if (!d || !tt_probe_com_iface(d, 11, true)) return E_INVALIDARG;
+        InnerSelfPin pin(this);
         OnStop();
-        { tt::AppCall app; d->AddRef(); }
+        struct OnRunSnap {
+            std::vector<DWORD> old_conns;
+            std::vector<std::tuple<DWORD, FORMATETC_, DWORD>> snap;
+        };
+        auto *st = new (std::nothrow) OnRunSnap();
+        if (!st) return E_OUTOFMEMORY;
+        tt::UnwindUndo st_u(st, [](void *p) { delete static_cast<OnRunSnap *>(p); });
         UnkBox *run_box = new (std::nothrow) UnkBox{ 2, d }; /* 1 for running_data_, 1 local across DAdvise loop */
-        if (!run_box) { { tt::AppCall app; d->Release(); } return E_OUTOFMEMORY; }
+        if (!run_box) { st_u.end(); delete st; return E_OUTOFMEMORY; }
+        tt::UnwindUndo rb_alloc_u(run_box, [](void *p) { delete static_cast<UnkBox *>(p); });
+        { tt::AppCall app; d->AddRef(); }
         UnkBox *old_box = nullptr;
-        std::vector<DWORD> old_conns;
-        std::vector<std::tuple<DWORD, FORMATETC_, DWORD>> snap;
         {
             tt::ScopedLock l(lock_);
             old_box = running_data_;
             running_data_ = run_box;
+            rb_alloc_u.end();
             for (auto &s : slots_) {
-                if (s.dadvise_conn) { old_conns.push_back(s.dadvise_conn); s.dadvise_conn = 0; }
-                if (!(s.advf & 0x08 /* ADVFCACHE_NOHANDLER */)) snap.push_back({ s.conn, s.fmt, s.advf });
+                if (s.dadvise_conn) { st->old_conns.push_back(s.dadvise_conn); s.dadvise_conn = 0; }
+                if (!(s.advf & 0x08 /* ADVFCACHE_NOHANDLER */)) st->snap.push_back({ s.conn, s.fmt, s.advf });
             }
         }
+        tt::UnwindUndo rb_u(run_box, [](void *p) { static_cast<UnkBox *>(p)->release(); });
         if (old_box) {
+            tt::UnwindUndo ob_u(old_box, [](void *p) { static_cast<UnkBox *>(p)->release(); });
             IDataObject_ *od = static_cast<IDataObject_ *>(old_box->ptr);
-            for (DWORD c : old_conns) { tt::AppCall app; od->DUnadvise(c); }
+            for (DWORD c : st->old_conns) { tt::AppCall app; od->DUnadvise(c); }
+            ob_u.end();
             old_box->release();
         }
         if (tt_probe_com_iface(d, 10, true)) {
-            for (auto &it : snap) {
+            for (auto &it : st->snap) {
                 DWORD dconn = 0;
                 FORMATETC_ f = std::get<1>(it);
                 HRESULT dhr = E_FAIL;
@@ -2832,7 +2903,10 @@ public:
                 }
             }
         }
+        rb_u.end();
         run_box->release();
+        st_u.end();
+        delete st;
         return S_OK;
     }
     HRESULT WINAPI OnStop() override
@@ -3091,6 +3165,7 @@ public:
     HRESULT WINAPI SetClientSite(tt::IUnknown *s) override
     {
         if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
+        ComSelfPin pin(static_cast<IOleObject_ *>(this));
         if (s) { tt::AppCall app; s->AddRef(); }
         UnkBox *nb = s ? new (std::nothrow) UnkBox{ 1, s } : nullptr;
         if (s && !nb) { { tt::AppCall app; s->Release(); } return E_OUTOFMEMORY; }

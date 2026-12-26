@@ -24,6 +24,7 @@
 #include "util/guest_probe.h"
 #include "util/live_com.h"
 #include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include "util/stream_copy.h"
 #include "util/unwind_lock.h"
 #include <linux/futex.h>
@@ -628,11 +629,14 @@ public:
         HRESULT hr;
         if ((hr = Seek(0, 1, &at)) < 0 || (hr = Seek(0, 2, &end)) < 0 || (hr = Seek((int64_t)at, 0, nullptr)) < 0) return hr;
         n = std::min(n, end > at ? end - at : 0);
-        for (uint8_t b[8192]; hr >= 0 && done < n;) {
-            ULONG k = (ULONG)std::min<uint64_t>(n - done, sizeof b), got = 0;
+        uint8_t *b = n ? (uint8_t *)malloc(8192) : nullptr;
+        if (n && !b) return E_OUTOFMEMORY;
+        for (; hr >= 0 && done < n;) {
+            ULONG k = (ULONG)std::min<uint64_t>(n - done, 8192u), got = 0;
             if ((hr = Read(b, k, &got)) >= 0 && got < k) hr = cfb::STG_E_READFAULT;
             if (hr >= 0 && (hr = Write(b, k, nullptr)) >= 0) done += k;
         }
+        free(b);
         if (rd) *rd = done;
         if (wr) *wr = done;
         return hr < 0 ? hr : S_OK;
@@ -666,16 +670,20 @@ public:
         } else if (to_raw && to_raw->doc == doc && to_raw->e.tree == e.tree && to_raw->e.node == e.node) {
             hr = tt_copy_in_stream<IStream>(this, to_raw, n, &total_r, &total_w);
         } else {
-            std::vector<uint8_t> buf(65536);
+            uint8_t *buf = n ? (uint8_t *)malloc(65536) : nullptr;
+            if (n && !buf) return E_OUTOFMEMORY;
+            tt::UnwindUndo buf_u(buf, free);
             while (n) {
                 ULONG got = 0, put = 0;
-                if ((hr = Read(buf.data(), (ULONG)std::min<uint64_t>(n, buf.size()), &got)) < 0 || !got) break;
+                if ((hr = Read(buf, (ULONG)std::min<uint64_t>(n, 65536u), &got)) < 0 || !got) break;
                 total_r += got;
-                { tt::AppCall app; hr = dst->Write(buf.data(), got, &put); }
+                { tt::AppCall app; hr = dst->Write(buf, got, &put); }
                 total_w += put;
                 if (hr < 0) break;
                 n -= got;
             }
+            buf_u.end();
+            free(buf);
         }
         if (rd && !tt_poke_copy(rd, &total_r, sizeof total_r)) return cfb::STG_E_INVALIDPOINTER;
         if (wr && !tt_poke_copy(wr, &total_w, sizeof total_w)) return cfb::STG_E_INVALIDPOINTER;

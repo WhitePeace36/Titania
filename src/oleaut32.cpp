@@ -1141,8 +1141,8 @@ static uint64_t sa_key(const SaTail *t) { return 0x53414D4B5A5A5A5Aull ^ (uintpt
 static SaTail *sa_tail(SAFEARRAY *psa)   /* nullptr: no such descriptor */
 {
     SaTail *t = (SaTail *)(psa->rgsabound + psa->cDims);
-    size_t w;
-    return !((uintptr_t)t & 7) && tt_peek_word((const size_t *)t, &w) && t->key == sa_key(t) ? t : nullptr;
+    uint64_t key = 0;
+    return !((uintptr_t)t & 7) && tt_peek_copy(&key, &t->key, sizeof(key)) && key == sa_key(t) ? t : nullptr;
 }
 /* the call that was releasing the cells is gone or loses them: those it has released are the array's no more */
 static void sa_left(SAFEARRAY *psa, SaTail *t)
