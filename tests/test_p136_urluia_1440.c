@@ -391,6 +391,8 @@ typedef struct {
     int qi_acp2_guest;
     int qi_ctx_guest;
     int qi_racp_guest;
+    int accept_acp;
+    int advise_riid_guest;
     ITfDocumentMgr *dm;
     ULONG dm_rc_in_qi;
 } MockCtfUnk;
@@ -402,6 +404,7 @@ static HRESULT WINAPI mctf_qi(IUnknown *s, REFIID iid, void **out)
     if (IsEqualIID(iid, &IID_ITextStoreACP)) {
         m->qi_acp_guest = is_guest_mem_ptr(iid) && is_guest_mem_ptr(out);
         if (m->dm) m->dm_rc_in_qi = probe_rc((IUnknown *)m->dm);
+        if (m->accept_acp) { InterlockedIncrement(&m->refs); *out = s; return S_OK; }
         return E_NOINTERFACE;
     }
     if (IsEqualIID(iid, &kIID_ITextStoreACP2_t)) {
@@ -420,10 +423,17 @@ static HRESULT WINAPI mctf_qi(IUnknown *s, REFIID iid, void **out)
 }
 static ULONG WINAPI mctf_ar(IUnknown *s) { return (ULONG)InterlockedIncrement(&((MockCtfUnk *)s)->refs); }
 static ULONG WINAPI mctf_rl(IUnknown *s) { return (ULONG)InterlockedDecrement(&((MockCtfUnk *)s)->refs); }
+static HRESULT WINAPI mctf_advise(void *s, REFIID riid, IUnknown *punk, DWORD mask)
+{
+    MockCtfUnk *m = (MockCtfUnk *)s;
+    (void)punk; (void)mask;
+    m->advise_riid_guest = is_guest_mem_ptr(riid);
+    return E_FAIL;
+}
 static HRESULT WINAPI mctf_stub(void *s) { (void)s; return S_OK; }
 static const void *g_mctf_vtbl[] = {
     (void *)mctf_qi, (void *)mctf_ar, (void *)mctf_rl,
-    (void *)mctf_stub, (void *)mctf_stub, (void *)mctf_stub, (void *)mctf_stub,
+    (void *)mctf_advise, (void *)mctf_stub, (void *)mctf_stub, (void *)mctf_stub,
     (void *)mctf_stub, (void *)mctf_stub, (void *)mctf_stub, (void *)mctf_stub
 };
 
@@ -487,7 +497,7 @@ static void test_msctf_h18f12_and_caps(void)
         CHECK(hr == S_OK && dm != NULL, "CreateDocumentMgr hr=0x%lx", (unsigned long)hr);
         if (dm) {
             /* 2a: CreateContext QI IID_ITextStoreACP & IID_ITextStoreACP2 must be guest memory + SelfPin */
-            MockCtfUnk mu = { g_mctf_vtbl, 1, 0, 0, 0, 0, dm, 0 };
+            MockCtfUnk mu = { g_mctf_vtbl, 1, 0, 0, 0, 0, 0, 0, dm, 0 };
             ULONG dm_base = probe_rc((IUnknown *)dm);
             ITfContext *ctx = NULL;
             TfEditCookie ec = 0;
@@ -500,8 +510,22 @@ static void test_msctf_h18f12_and_caps(void)
                   "msctf CreateContext missing SelfPin (base=%lu in_qi=%lu)",
                   (unsigned long)dm_base, (unsigned long)mu.dm_rc_in_qi);
 
+            /* 2a2: AdviseSink(IID_ITextStoreACPSink) riid must be guest memory */
+            MockCtfUnk macp = { g_mctf_vtbl, 1, 0, 0, 0, 0, 1, 0, NULL, 0 };
+            ITfContext *ctx_acp = NULL;
+            TfEditCookie ec_acp = 0;
+            hr = ITfDocumentMgr_CreateContext(dm, tid, 0, (IUnknown *)&macp, &ctx_acp, &ec_acp);
+            if (ctx_acp) {
+                ITfDocumentMgr_Push(dm, ctx_acp);
+                ITfDocumentMgr_Pop(dm, 0);
+                ITfContext_Release(ctx_acp);
+            }
+            CHECK(macp.advise_riid_guest == 1,
+                  "H18F-12 msctf AdviseSink IID_ITextStoreACPSink must be guest mem (guest=%d)",
+                  macp.advise_riid_guest);
+
             /* 2b: DocumentMgr::Push QI IID_ITfContext must be guest memory */
-            MockCtfUnk mctx = { g_mctf_vtbl, 1, 0, 0, 0, 0, NULL, 0 };
+            MockCtfUnk mctx = { g_mctf_vtbl, 1, 0, 0, 0, 0, 0, 0, NULL, 0 };
             hr = ITfDocumentMgr_Push(dm, (ITfContext *)&mctx);
             CHECK(hr == E_INVALIDARG && mctx.qi_ctx_guest == 1,
                   "H18F-12 DocumentMgr::Push QI riid/ppv must be guest mem (hr=0x%lx guest=%d)",
@@ -514,7 +538,7 @@ static void test_msctf_h18f12_and_caps(void)
                 GUID g_prop = { 0x13602001, 0x1111, 0x2222, { 1,2,3,4,5,6,7,8 } };
                 if (SUCCEEDED(ITfContext_QueryInterface(ctx, &IID_ITfContextOwnerServices, (void **)&cos)) && cos &&
                     SUCCEEDED(ITfContext_GetProperty(ctx, &g_prop, &prop)) && prop) {
-                    MockCtfUnk mrng = { g_mctf_vtbl, 1, 0, 0, 0, 0, NULL, 0 };
+                    MockCtfUnk mrng = { g_mctf_vtbl, 1, 0, 0, 0, 0, 0, 0, NULL, 0 };
                     TF_PERSISTENT_PROPERTY_HEADER_ACP hdr;
                     memset(&hdr, 0, sizeof hdr);
                     CtfMockStream stm = { &g_cstm_vtbl, 1, 0, 1, 0, 0, NULL };
@@ -735,25 +759,42 @@ typedef struct {
     int automationElementMode;
 } UiaCacheRequest_t;
 
-/* Minimal IAccessible mock to verify H19D-5 UiaIAccessibleProvider / LegacyAccTearOff SelfPin */
-static const IID kIID_IAcc_t   = { 0x618736E0, 0x3C3D, 0x11CF, { 0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
-static const IID kIID_LegAcc_t = { 0xE44C3566, 0x915D, 0x4070, { 0x99, 0xC6, 0x04, 0x7B, 0xFF, 0x5A, 0x08, 0xF5 } };
+/* Minimal IAccessible mock to verify H19D-5 UiaIAccessibleProvider / LegacyAccTearOff / AccFragment* SelfPin */
+static const IID kIID_IAcc_t     = { 0x618736E0, 0x3C3D, 0x11CF, { 0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 } };
+static const IID kIID_LegAcc_t   = { 0xE44C3566, 0x915D, 0x4070, { 0x99, 0xC6, 0x04, 0x7B, 0xFF, 0x5A, 0x08, 0xF5 } };
+static const IID kIID_FragRoot_t = { 0x620CE2A5, 0xAB8F, 0x40A9, { 0x86, 0xCB, 0xDE, 0x3C, 0x75, 0x59, 0x9B, 0x58 } };
 typedef struct {
     const void *vtbl;
     LONG refs;
     IUnknown *prov_to_check;
     ULONG prov_rc_in_name;
+    ULONG prov_rc_in_nav;
+    ULONG prov_rc_in_rect;
+    ULONG prov_rc_in_focus_set;
+    ULONG prov_rc_in_froot;
+    ULONG prov_rc_in_hit;
+    ULONG prov_rc_in_getfocus;
 } MockAcc;
 static HRESULT WINAPI macc_qi(IUnknown *s, REFIID i, void **o)
 {
+    MockAcc *m = (MockAcc *)s;
+    if (IsEqualIID(i, &IID_IOleWindow) && m->prov_to_check)
+        m->prov_rc_in_froot = probe_rc(m->prov_to_check);
     if (IsEqualIID(i, &IID_IUnknown) || IsEqualIID(i, &IID_IDispatch) || IsEqualIID(i, &kIID_IAcc_t)) {
-        InterlockedIncrement(&((MockAcc *)s)->refs); *o = s; return S_OK;
+        InterlockedIncrement(&m->refs); *o = s; return S_OK;
     }
     *o = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI macc_ar(IUnknown *s) { return (ULONG)InterlockedIncrement(&((MockAcc *)s)->refs); }
 static ULONG WINAPI macc_rl(IUnknown *s) { return (ULONG)InterlockedDecrement(&((MockAcc *)s)->refs); }
 static HRESULT WINAPI macc_stub(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI macc_get_parent(void *s, IDispatch **pp)
+{
+    MockAcc *m = (MockAcc *)s;
+    if (m->prov_to_check) m->prov_rc_in_nav = probe_rc(m->prov_to_check);
+    *pp = NULL;
+    return S_FALSE;
+}
 static HRESULT WINAPI macc_get_name(void *s, VARIANT vc, BSTR *out)
 {
     MockAcc *m = (MockAcc *)s;
@@ -762,14 +803,44 @@ static HRESULT WINAPI macc_get_name(void *s, VARIANT vc, BSTR *out)
     *out = SysAllocString(L"acc-name");
     return S_OK;
 }
+static HRESULT WINAPI macc_get_state(void *s, VARIANT vc, VARIANT *out)
+{
+    MockAcc *m = (MockAcc *)s;
+    (void)vc;
+    if (m->prov_to_check) m->prov_rc_in_rect = probe_rc(m->prov_to_check);
+    out->vt = VT_I4; out->lVal = 0;
+    return S_OK;
+}
+static HRESULT WINAPI macc_get_focus(void *s, VARIANT *out)
+{
+    MockAcc *m = (MockAcc *)s;
+    if (m->prov_to_check) m->prov_rc_in_getfocus = probe_rc(m->prov_to_check);
+    VariantInit(out);
+    return S_FALSE;
+}
+static HRESULT WINAPI macc_select(void *s, LONG flags, VARIANT vc)
+{
+    MockAcc *m = (MockAcc *)s;
+    (void)flags; (void)vc;
+    if (m->prov_to_check) m->prov_rc_in_focus_set = probe_rc(m->prov_to_check);
+    return S_OK;
+}
+static HRESULT WINAPI macc_hittest(void *s, LONG x, LONG y, VARIANT *out)
+{
+    MockAcc *m = (MockAcc *)s;
+    (void)x; (void)y;
+    if (m->prov_to_check) m->prov_rc_in_hit = probe_rc(m->prov_to_check);
+    VariantInit(out);
+    return S_FALSE;
+}
 static const void *g_macc_vtbl[28] = {
     (void *)macc_qi, (void *)macc_ar, (void *)macc_rl,
     (void *)macc_stub, (void *)macc_stub, (void *)macc_stub, (void *)macc_stub,
-    (void *)macc_stub, (void *)macc_stub, (void *)macc_stub, (void *)macc_get_name,
-    (void *)macc_stub, (void *)macc_stub, (void *)macc_stub, (void *)macc_stub,
-    (void *)macc_stub, (void *)macc_stub, (void *)macc_stub, (void *)macc_stub,
-    (void *)macc_stub, (void *)macc_stub, (void *)macc_stub, (void *)macc_stub,
-    (void *)macc_stub, (void *)macc_stub, (void *)macc_stub, (void *)macc_stub, (void *)macc_stub
+    (void *)macc_get_parent, (void *)macc_stub, (void *)macc_stub, (void *)macc_get_name,
+    (void *)macc_stub, (void *)macc_stub, (void *)macc_stub, (void *)macc_get_state,
+    (void *)macc_stub, (void *)macc_stub, (void *)macc_stub, (void *)macc_get_focus,
+    (void *)macc_stub, (void *)macc_stub, (void *)macc_select, (void *)macc_stub,
+    (void *)macc_stub, (void *)macc_hittest, (void *)macc_stub, (void *)macc_stub, (void *)macc_stub
 };
 
 static void test_uia_h18f12_and_caps(void)
@@ -906,16 +977,19 @@ static void test_uia_h18f12_and_caps(void)
             typedef HRESULT (WINAPI *FnProvFromAcc)(void *, LONG, DWORD, IUnknown **);
             FnProvFromAcc pFromAcc = (FnProvFromAcc)(void *)GetProcAddress(hu, "UiaProviderFromIAccessible");
             if (pFromAcc) {
-                MockAcc ma = { g_macc_vtbl, 1, NULL, 0 };
+                MockAcc ma;
+                memset(&ma, 0, sizeof ma);
+                ma.vtbl = g_macc_vtbl;
+                ma.refs = 1;
                 IUnknown *prov = NULL;
                 hr = pFromAcc(&ma, 0, 0, &prov);
                 CHECK(hr == S_OK && prov != NULL, "H19D-5 UiaProviderFromIAccessible hr=0x%lx", (unsigned long)hr);
                 if (prov) {
+                    ma.prov_to_check = prov;
                     IUnknown *leg = NULL;
                     hr = IUnknown_QueryInterface(prov, &kIID_LegAcc_t, (void **)&leg);
                     CHECK(hr == S_OK && leg != NULL, "H19D-5 QI ILegacyIAccessibleProvider hr=0x%lx", (unsigned long)hr);
                     if (leg) {
-                        ma.prov_to_check = prov;
                         ULONG base_rc = probe_rc(prov);
                         void **lvt = *(void ***)leg;
                         typedef HRESULT (WINAPI *FnGetName)(void *, BSTR *);
@@ -926,6 +1000,47 @@ static void test_uia_h18f12_and_caps(void)
                               (unsigned long)hr, (unsigned long)base_rc, (unsigned long)ma.prov_rc_in_name);
                         if (nm) SysFreeString(nm);
                         IUnknown_Release(leg);
+                    }
+                    IUnknown *frag = NULL;
+                    if (SUCCEEDED(IUnknown_QueryInterface(prov, &kIID_IRawProvFrag_t, (void **)&frag)) && frag) {
+                        ULONG base_rc = probe_rc(prov);
+                        void **fvt = *(void ***)frag;
+                        typedef HRESULT (WINAPI *FnFNav)(void *, int, IUnknown **);
+                        typedef HRESULT (WINAPI *FnFRect)(void *, double *);
+                        typedef HRESULT (WINAPI *FnFFocus)(void *);
+                        typedef HRESULT (WINAPI *FnFRoot)(void *, IUnknown **);
+                        IUnknown *out_u = NULL;
+                        double rc4[4] = { 0 };
+                        ((FnFNav)fvt[3])(frag, 0 /* Parent */, &out_u);
+                        if (out_u) { IUnknown_Release(out_u); out_u = NULL; }
+                        ((FnFRect)fvt[5])(frag, rc4);
+                        ((FnFFocus)fvt[7])(frag);
+                        ((FnFRoot)fvt[8])(frag, &out_u);
+                        if (out_u) { IUnknown_Release(out_u); out_u = NULL; }
+                        CHECK(ma.prov_rc_in_nav > base_rc && ma.prov_rc_in_rect > base_rc &&
+                              ma.prov_rc_in_focus_set > base_rc && ma.prov_rc_in_froot > base_rc,
+                              "H19D-5 AccFragmentTearOff missing SelfPin (base=%lu nav=%lu rect=%lu focus=%lu froot=%lu)",
+                              (unsigned long)base_rc, (unsigned long)ma.prov_rc_in_nav,
+                              (unsigned long)ma.prov_rc_in_rect, (unsigned long)ma.prov_rc_in_focus_set,
+                              (unsigned long)ma.prov_rc_in_froot);
+                        IUnknown_Release(frag);
+                    }
+                    IUnknown *froot = NULL;
+                    if (SUCCEEDED(IUnknown_QueryInterface(prov, &kIID_FragRoot_t, (void **)&froot)) && froot) {
+                        ULONG base_rc = probe_rc(prov);
+                        void **rvt = *(void ***)froot;
+                        typedef HRESULT (WINAPI *FnFromPt)(void *, double, double, IUnknown **);
+                        typedef HRESULT (WINAPI *FnGetFoc)(void *, IUnknown **);
+                        IUnknown *out_u = NULL;
+                        ((FnFromPt)rvt[3])(froot, 1.0, 2.0, &out_u);
+                        if (out_u) { IUnknown_Release(out_u); out_u = NULL; }
+                        ((FnGetFoc)rvt[4])(froot, &out_u);
+                        if (out_u) { IUnknown_Release(out_u); out_u = NULL; }
+                        CHECK(ma.prov_rc_in_hit > base_rc && ma.prov_rc_in_getfocus > base_rc,
+                              "H19D-5 AccFragmentRootTearOff missing SelfPin (base=%lu hit=%lu focus=%lu)",
+                              (unsigned long)base_rc, (unsigned long)ma.prov_rc_in_hit,
+                              (unsigned long)ma.prov_rc_in_getfocus);
+                        IUnknown_Release(froot);
                     }
                     IUnknown_Release(prov);
                 }
@@ -950,6 +1065,9 @@ typedef struct {
     int seh_on_begin_tx;
     int bt_calls;
     void *ro_on_stop;
+    DWORD bindf_ret;
+    int obj_avail_calls;
+    int obj_avail_riid_guest;
     IMoniker *mk_to_check;
     ULONG mk_rc_in_cb;
     IInternetProtocol *custom_proto;
@@ -1009,7 +1127,7 @@ static HRESULT WINAPI pbsc_gbi(IBindStatusCallback *s, DWORD *grf, BINDINFO *bi)
 {
     P136Bsc *b = (P136Bsc *)s;
     if (b->mk_to_check) b->mk_rc_in_cb = probe_rc((IUnknown *)b->mk_to_check);
-    if (grf) *grf = 0;
+    if (grf) *grf = b->bindf_ret;
     (void)bi;
     return S_OK;
 }
@@ -1020,7 +1138,14 @@ static HRESULT WINAPI pbsc_data(IBindStatusCallback *s, DWORD f, DWORD sz, FORMA
     if (b->seh_on_data) { b->seh_on_data = 0; RaiseException(0xE0136440u, 0, 0, NULL); }
     return S_OK;
 }
-static HRESULT WINAPI pbsc_obj(IBindStatusCallback *s, REFIID r, IUnknown *u) { (void)s; (void)r; (void)u; return S_OK; }
+static HRESULT WINAPI pbsc_obj(IBindStatusCallback *s, REFIID r, IUnknown *u)
+{
+    P136Bsc *b = (P136Bsc *)s;
+    (void)u;
+    b->obj_avail_calls++;
+    b->obj_avail_riid_guest = is_guest_mem_ptr(r);
+    return S_OK;
+}
 static const IBindStatusCallbackVtbl g_pbsc_vtbl = {
     pbsc_qi, pbsc_ar, pbsc_rl, pbsc_start, pbsc_prio, pbsc_low, pbsc_prog, pbsc_stop, pbsc_gbi, pbsc_data, pbsc_obj
 };
@@ -1068,7 +1193,45 @@ static HRESULT WINAPI psp_qs(IServiceProvider *s, REFGUID gsvc, REFIID riid, voi
 }
 static const IServiceProviderVtbl g_psp_vtbl = { psp_qi, psp_ar, psp_rl, psp_qs };
 
-/* Custom IInternetProtocol to exercise NsBindSink SpTO/HttpNegTO/finish_storage */
+/* Custom IPersistMoniker class + IInternetProtocol to test BindToObject obj_created path + OnObjectAvailable riid */
+static const CLSID kCLSID_P136Pm = { 0x13606001, 0x1440, 0x4158, { 0x81, 0x22, 0x33, 0x44, 0x55, 0x66, 0x60, 0x01 } };
+typedef struct { const IPersistMonikerVtbl *vtbl; LONG refs; } P136PmObj;
+static P136PmObj *g_pm_obj = NULL;
+static HRESULT WINAPI ppm_qi(IPersistMoniker *s, REFIID i, void **o)
+{
+    if (IsEqualIID(i, &IID_IUnknown) || IsEqualIID(i, &IID_IPersistMoniker)) {
+        InterlockedIncrement(&((P136PmObj *)s)->refs); *o = s; return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ppm_ar(IPersistMoniker *s) { return (ULONG)InterlockedIncrement(&((P136PmObj *)s)->refs); }
+static ULONG WINAPI ppm_rl(IPersistMoniker *s) { return (ULONG)InterlockedDecrement(&((P136PmObj *)s)->refs); }
+static HRESULT WINAPI ppm_gcid(IPersistMoniker *s, CLSID *c) { (void)s; *c = kCLSID_P136Pm; return S_OK; }
+static HRESULT WINAPI ppm_dirty(IPersistMoniker *s) { (void)s; return S_FALSE; }
+static HRESULT WINAPI ppm_load(IPersistMoniker *s, BOOL f, IMoniker *m, LPBC bc, DWORD g) { (void)s; (void)f; (void)m; (void)bc; (void)g; return S_OK; }
+static HRESULT WINAPI ppm_save(IPersistMoniker *s, IMoniker *m, LPBC bc, BOOL r) { (void)s; (void)m; (void)bc; (void)r; return S_OK; }
+static HRESULT WINAPI ppm_savec(IPersistMoniker *s, IMoniker *m, LPBC bc) { (void)s; (void)m; (void)bc; return S_OK; }
+static HRESULT WINAPI ppm_cur(IPersistMoniker *s, IMoniker **m) { (void)s; *m = NULL; return E_NOTIMPL; }
+static const IPersistMonikerVtbl g_ppm_vtbl = { ppm_qi, ppm_ar, ppm_rl, ppm_gcid, ppm_dirty, ppm_load, ppm_save, ppm_savec, ppm_cur };
+
+typedef struct { const IClassFactoryVtbl *vtbl; LONG refs; } P136PmCf;
+static HRESULT WINAPI pmcf_qi(IClassFactory *s, REFIID i, void **o)
+{
+    if (IsEqualIID(i, &IID_IUnknown) || IsEqualIID(i, &IID_IClassFactory)) { *o = s; IClassFactory_AddRef(s); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI pmcf_ar(IClassFactory *s) { return (ULONG)InterlockedIncrement(&((P136PmCf *)s)->refs); }
+static ULONG WINAPI pmcf_rl(IClassFactory *s) { return (ULONG)InterlockedDecrement(&((P136PmCf *)s)->refs); }
+static HRESULT WINAPI pmcf_ci(IClassFactory *s, IUnknown *outer, REFIID riid, void **ppv)
+{
+    (void)s;
+    if (outer) return CLASS_E_NOAGGREGATION;
+    if (!g_pm_obj) return E_FAIL;
+    return ppm_qi((IPersistMoniker *)g_pm_obj, riid, ppv);
+}
+static HRESULT WINAPI pmcf_ls(IClassFactory *s, BOOL f) { (void)s; (void)f; return S_OK; }
+static const IClassFactoryVtbl g_pmcf_vtbl = { pmcf_qi, pmcf_ar, pmcf_rl, pmcf_ci, pmcf_ls };
+
 typedef struct {
     const IInternetProtocolVtbl *vtbl;
     LONG refs;
@@ -1076,6 +1239,7 @@ typedef struct {
     int hn_bt_ro_ok;
     int hn_seh_caught;
     int sent;
+    int report_clsid;
 } P136Proto;
 
 typedef struct { IHttpNegotiate2 *hn2; void *out; HRESULT hr; } HnCallCtx;
@@ -1117,6 +1281,8 @@ static HRESULT WINAPI ppr_start(IInternetProtocol *s, LPCWSTR url, IInternetProt
         }
         IServiceProvider_Release(sp);
     }
+    if (pr->report_clsid)
+        IInternetProtocolSink_ReportProgress(sink, BINDSTATUS_CLASSIDAVAILABLE, L"{13606001-1440-4158-8122-334455666001}");
     IInternetProtocolSink_ReportData(sink, BSCF_FIRSTDATANOTIFICATION | BSCF_LASTDATANOTIFICATION | BSCF_DATAFULLYAVAILABLE, 4, 4);
     IInternetProtocolSink_ReportResult(sink, S_OK, 0, NULL);
     return S_OK;
@@ -1256,7 +1422,7 @@ static void test_urlmon_h18f3_and_caps(void)
     CHECK(hr == S_OK && mk != NULL, "CreateURLMonikerEx about:blank hr=0x%lx", (unsigned long)hr);
     if (mk) {
         /* Custom protocol via BSC::QI(IID_IInternetProtocol) -> exercises NsBindSink SpTO/HttpNegTO + finish_storage */
-        P136Proto proto = { &g_ppr_vtbl, 1, 0, 0, 0, 0 };
+        P136Proto proto = { &g_ppr_vtbl, 1, 0, 0, 0, 0, 0 };
         P136Bsc bsc;
         memset(&bsc, 0, sizeof bsc);
         bsc.bsc_vtbl = &g_pbsc_vtbl;
@@ -1314,6 +1480,41 @@ static void test_urlmon_h18f3_and_caps(void)
                 hr = IMoniker_BindToStorage(mk, bc, NULL, &IID_IStream, (void **)page);
                 CHECK(hr == E_POINTER,
                       "H18F-3 BindToStorage direct about: post-AppCall RO expected E_POINTER got 0x%lx", (unsigned long)hr);
+
+                /* 4b2: bind_object_via_protocol obj_created path: post-AppCall RO + async OnObjectAvailable guest riid */
+                P136PmObj pm_obj = { &g_ppm_vtbl, 1 };
+                P136PmCf pm_cf = { &g_pmcf_vtbl, 1 };
+                DWORD pm_ck = 0;
+                g_pm_obj = &pm_obj;
+                if (SUCCEEDED(CoRegisterClassObject(&kCLSID_P136Pm, (IUnknown *)&pm_cf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &pm_ck))) {
+                    proto.report_clsid = 1;
+                    proto.sent = 0;
+                    bsc.custom_proto = (IInternetProtocol *)&proto;
+                    bsc.bindf_ret = 0;
+                    VirtualProtect(page, 4096, PAGE_READWRITE, &oldp);
+                    bsc.ro_on_stop = page;
+                    hr = IMoniker_BindToObject(mk, bc, NULL, &IID_IUnknown, (void **)page);
+                    CHECK(hr == E_POINTER && pm_obj.refs == 1,
+                          "H18F-3 BindToObject obj_created sync RO expected E_POINTER & refs=1 got hr=0x%lx refs=%ld",
+                          (unsigned long)hr, (long)pm_obj.refs);
+
+                    proto.sent = 0;
+                    bsc.bindf_ret = BINDF_ASYNCHRONOUS;
+                    bsc.obj_avail_calls = 0;
+                    bsc.obj_avail_riid_guest = 0;
+                    VirtualProtect(page, 4096, PAGE_READWRITE, &oldp);
+                    bsc.ro_on_stop = page;
+                    hr = IMoniker_BindToObject(mk, bc, NULL, &IID_IUnknown, (void **)page);
+                    CHECK(hr == E_POINTER && bsc.obj_avail_calls == 1 && bsc.obj_avail_riid_guest == 1 && pm_obj.refs == 1,
+                          "H18F-3 BindToObject obj_created async OnObjectAvailable guest riid + RO (hr=0x%lx calls=%d guest=%d refs=%ld)",
+                          (unsigned long)hr, bsc.obj_avail_calls, bsc.obj_avail_riid_guest, (long)pm_obj.refs);
+
+                    bsc.bindf_ret = 0;
+                    bsc.custom_proto = NULL;
+                    proto.report_clsid = 0;
+                    CoRevokeClassObject(pm_ck);
+                }
+                g_pm_obj = NULL;
 
                 VirtualFree(page, 0, MEM_RELEASE);
             }

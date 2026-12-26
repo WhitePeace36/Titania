@@ -6758,7 +6758,7 @@ public:
 class InternetSession final : public IInternetSession_ {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<NsEntry> ns_, mime_;
-    std::unordered_map<DWORD, std::vector<uint8_t>> opts_;
+    std::unordered_map<DWORD, std::shared_ptr<const tt::TryBuf>> opts_;
 public:
     bool find_namespace(const std::string &scheme_lo, tt::IUnknown **cf_out, GUID *clsid_out)
     {
@@ -6923,13 +6923,10 @@ public:
                 off += n;
             }
         }
-        std::vector<uint8_t> bytes;
-        if (tb.size() > 0) {
-            auto *bp = reinterpret_cast<const uint8_t *>(tb.data());
-            bytes.assign(bp, bp + tb.size());
-        }
+        auto val = tt::try_make_shared<tt::TryBuf>(std::move(tb));
+        if (!val) return E_OUTOFMEMORY_;
         pthread_mutex_lock(&lock_);
-        opts_[dwOption] = std::move(bytes);
+        opts_[dwOption] = std::move(val);
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -6943,19 +6940,18 @@ public:
             auto fn = (HRESULT (WINAPI *)(DWORD, void *, DWORD, DWORD *, DWORD))tt_builtin_lookup("urlmon", "UrlMkGetSessionOption");
             return fn ? fn(dwOption, pBuffer, cap, pdwBufferLength, dwReserved) : E_FAIL_;
         }
-        std::vector<uint8_t> bytes;
-        bool found = false;
+        std::shared_ptr<const tt::TryBuf> val;
         pthread_mutex_lock(&lock_);
         auto it = opts_.find(dwOption);
-        if (it != opts_.end()) { bytes = it->second; found = true; }
+        if (it != opts_.end()) val = it->second;
         pthread_mutex_unlock(&lock_);
-        if (!found) return E_INVALIDARG_;
-        DWORD need = (DWORD)bytes.size();
+        if (!val) return E_INVALIDARG_;
+        DWORD need = (DWORD)val->size();
         memcpy(pdwBufferLength, &need, sizeof need);
         if (!pBuffer || cap < need) return E_OUTOFMEMORY_;
         if (need > 0) {
             if (!tt_mem_writable(pBuffer, need)) return E_POINTER;
-            memcpy(pBuffer, bytes.data(), need);
+            memcpy(pBuffer, val->data(), need);
         }
         return S_OK;
     }
@@ -7131,10 +7127,12 @@ std::string get_current_ua() { return ua_for_version(0); }
 
 class FormatEnumerator final : public tt::Com<FormatEnumerator, IEnumFORMATETC_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<FORMATETC_> items_;
+    std::shared_ptr<const tt::TryBuf> items_;
     size_t pos_ = 0;
+    size_t count() const { return items_ ? items_->size() / sizeof(FORMATETC_) : 0; }
+    const FORMATETC_ *data() const { return items_ ? reinterpret_cast<const FORMATETC_ *>(items_->data()) : nullptr; }
 public:
-    FormatEnumerator(std::vector<FORMATETC_> items, size_t pos = 0) : items_(std::move(items)), pos_(pos) {}
+    FormatEnumerator(std::shared_ptr<const tt::TryBuf> items, size_t pos = 0) : items_(std::move(items)), pos_(pos) {}
     ~FormatEnumerator()
     {
         pthread_mutex_destroy(&lock_);
@@ -7152,10 +7150,10 @@ public:
             return E_POINTER;
 
         pthread_mutex_lock(&lock_);
-        size_t rem = items_.size() - pos_;
+        size_t rem = count() - pos_;
         ULONG n = (ULONG)((size_t)celt < rem ? (size_t)celt : rem);
         if (n) {
-            if (!tt_poke_copy(rgelt, items_.data() + pos_, (size_t)n * sizeof(FORMATETC_))) {
+            if (!tt_poke_copy(rgelt, data() + pos_, (size_t)n * sizeof(FORMATETC_))) {
                 pthread_mutex_unlock(&lock_);
                 return E_POINTER;
             }
@@ -7169,8 +7167,9 @@ public:
     HRESULT WINAPI Skip(ULONG celt) override
     {
         pthread_mutex_lock(&lock_);
-        size_t rem = items_.size() - pos_;
-        if (celt > rem) { pos_ = items_.size(); pthread_mutex_unlock(&lock_); return S_FALSE; }
+        size_t tot = count();
+        size_t rem = tot - pos_;
+        if (celt > rem) { pos_ = tot; pthread_mutex_unlock(&lock_); return S_FALSE; }
         pos_ += celt;
         pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -7190,7 +7189,7 @@ public:
         if (!tt_mem_writable(ppenum, sizeof(IEnumFORMATETC_ *))) return E_POINTER;
         *ppenum = nullptr;
         pthread_mutex_lock(&lock_);
-        std::vector<FORMATETC_> copy = items_;
+        auto copy = items_;
         size_t p = pos_;
         pthread_mutex_unlock(&lock_);
         auto *e = new (std::nothrow) FormatEnumerator(std::move(copy), p);
@@ -8084,7 +8083,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         if (SUCCEEDED(hr) && obj_) {
             if (bindf_ & 1u /* BINDF_ASYNCHRONOUS */) {
                 if (bsc_) {
-                    if (tt_probe_com_slots(bsc_, { 10 }, false)) { tt::AppCall app; bsc_->OnObjectAvailable(&riid_, obj_); }
+                    if (tt_probe_com_slots(bsc_, { 10 }, false)) { GUID local_riid = riid_; tt::AppCall app; bsc_->OnObjectAvailable(&local_riid, obj_); }
                     bsc_stopped_ = true;
                     if (tt_probe_com_slots(bsc_, { 7 }, false)) { tt::AppCall app; bsc_->OnStopBinding(S_OK, nullptr); }
                 }
@@ -8852,12 +8851,12 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
         HRESULT ret_hr = ohr;
         if (SUCCEEDED(ohr)) {
             if (bindf & 1u /* BINDF_ASYNCHRONOUS */) {
-                *ppvResult = nullptr;
+                if (!tt_poke(ppvResult, (void *)nullptr)) return E_POINTER;
                 ret_hr = (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */;
             } else if (obj) {
                 if (bsc && tt_probe_com_slots(bsc, { 7 }, false)) { tt::AppCall app; bsc->OnStopBinding(S_OK, nullptr); }
+                if (!tt_poke(ppvResult, static_cast<void *>(obj))) return E_POINTER;
                 refs.give(obj);
-                *ppvResult = obj;
                 ret_hr = S_OK;
             }
         }
@@ -9241,10 +9240,14 @@ public:
         }
 
         if (!wk->scheme_u16.empty()) {
-            std::string scheme_lo = ascii_lower((const WCHAR *)wk->scheme_u16.c_str(), wk->scheme_u16.size());
             tt::IUnknown *ns_cf = nullptr;
             GUID ns_clsid = {};
-            if (g_session.find_namespace(scheme_lo, &ns_cf, &ns_clsid)) {
+            bool found_ns = false;
+            {
+                std::string scheme_lo = ascii_lower((const WCHAR *)wk->scheme_u16.c_str(), wk->scheme_u16.size());
+                found_ns = g_session.find_namespace(scheme_lo, &ns_cf, &ns_clsid);
+            }
+            if (found_ns) {
                 refs.hold(ns_cf, um_rel_unk);
                 auto *cf = reinterpret_cast<IClassFactory_um *>(ns_cf);
                 IInternetProtocol_um *proto = nullptr;
@@ -9711,10 +9714,14 @@ public:
         }
 
         if (iuri_get_str(u, Uri_PROPERTY_SCHEME_NAME_, wk->scheme_u16) && !wk->scheme_u16.empty()) {
-            std::string scheme_lo = ascii_lower((const WCHAR *)wk->scheme_u16.c_str(), wk->scheme_u16.size());
             tt::IUnknown *ns_cf = nullptr;
             GUID ns_clsid = {};
-            if (g_session.find_namespace(scheme_lo, &ns_cf, &ns_clsid)) {
+            bool found_ns = false;
+            {
+                std::string scheme_lo = ascii_lower((const WCHAR *)wk->scheme_u16.c_str(), wk->scheme_u16.size());
+                found_ns = g_session.find_namespace(scheme_lo, &ns_cf, &ns_clsid);
+            }
+            if (found_ns) {
                 refs.undo(u);
                 if (bsc) refs.give(bsc);
                 return bind_via_namespace(bsc, pre_bindf, have_bindinfo, wk->url_str, ns_cf, ns_clsid, want_file, ppvObj);
@@ -11695,8 +11702,8 @@ static WINAPI HRESULT tt_CreateFormatEnumerator(UINT cfmtetc, FORMATETC_ *rgfmte
         if (!tb.append(chunk, take * sizeof(FORMATETC_))) return E_OUTOFMEMORY_;
         off += take;
     }
-    auto *fp = reinterpret_cast<const FORMATETC_ *>(tb.data());
-    std::vector<FORMATETC_> items(fp, fp + cfmtetc);
+    auto items = tt::try_make_shared<tt::TryBuf>(std::move(tb));
+    if (!items) return E_OUTOFMEMORY_;
     auto *e = new (std::nothrow) FormatEnumerator(std::move(items));
     if (!e) {
         *ppenumfmtetc = nullptr;

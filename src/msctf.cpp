@@ -27,6 +27,7 @@
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
+#include "util/try_shared.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
 
@@ -2195,8 +2196,9 @@ public:
             {
                 tt::UnwindUndo acp_guard(acp_h, ComBox<ITextStoreACP_>::unref_holder);
                 if (acp_h && tt_probe_com_iface(acp_h->ptr, 5, true)) {
+                    GUID g_sink = IID_ITextStoreACPSink_;
                     tt::AppCall app;
-                    ahr = acp_h->ptr->AdviseSink(IID_ITextStoreACPSink_, sink, TS_AS_ALL_SINKS_);
+                    ahr = acp_h->ptr->AdviseSink(g_sink, sink, TS_AS_ALL_SINKS_);
                 }
                 acp_guard.end();
             }
@@ -7432,7 +7434,7 @@ public:
 /* ================================================================== Per-HWND InputScope */
 
 struct InputScopeData {
-    std::vector<DWORD> scopes;
+    tt::TryBuf scopes;
     std::vector<std::u16string> phrases;
     std::u16string regexp;
     std::u16string srgs;
@@ -7443,7 +7445,7 @@ struct InputScopeData {
 };
 
 static pthread_mutex_t g_scope_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<HWND, InputScopeData> g_hwnd_scopes;
+static std::unordered_map<HWND, std::shared_ptr<const InputScopeData>> g_hwnd_scopes;
 static size_t g_hwnd_scopes_count = 0;
 
 extern "C" void tt_msctf_window_destroyed(HWND h)
@@ -7471,9 +7473,14 @@ extern "C" void tt_msctf_window_destroyed(HWND h)
 }
 
 class InputScopeImpl final : public tt::Com<InputScopeImpl, ITfInputScope_> {
-    InputScopeData data_;
+    std::shared_ptr<const InputScopeData> data_;
+    const InputScopeData &d() const
+    {
+        static const InputScopeData kEmpty{};
+        return data_ ? *data_ : kEmpty;
+    }
 public:
-    explicit InputScopeImpl(InputScopeData d) : data_(std::move(d)) { obj_inc(); }
+    explicit InputScopeImpl(std::shared_ptr<const InputScopeData> d) : data_(std::move(d)) { obj_inc(); }
     ~InputScopeImpl() { obj_dec(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -7488,7 +7495,9 @@ public:
             return E_INVALIDARG;
         *pprgInputScopes = nullptr;
         *pcCount = 0;
-        if (data_.scopes.empty()) {
+        const auto &sc = d().scopes;
+        size_t cnt = sc.size() / sizeof(DWORD);
+        if (cnt == 0) {
             DWORD *arr = (DWORD *)tt_CoTaskMemAlloc(sizeof(DWORD));
             if (!arr) return E_OUTOFMEMORY;
             arr[0] = 0; /* IS_DEFAULT */
@@ -7496,12 +7505,12 @@ public:
             *pcCount = 1;
             return S_OK;
         }
-        size_t bytes = data_.scopes.size() * sizeof(DWORD);
+        size_t bytes = cnt * sizeof(DWORD);
         DWORD *arr = (DWORD *)tt_CoTaskMemAlloc(bytes);
         if (!arr) return E_OUTOFMEMORY;
-        memcpy(arr, data_.scopes.data(), bytes);
+        memcpy(arr, sc.data(), bytes);
         *pprgInputScopes = arr;
-        *pcCount = (UINT)data_.scopes.size();
+        *pcCount = (UINT)cnt;
         return S_OK;
     }
 
@@ -7512,13 +7521,14 @@ public:
             return E_INVALIDARG;
         *ppbstrPhrases = nullptr;
         *pcCount = 0;
-        if (data_.phrases.empty()) return S_FALSE;
-        size_t bytes = data_.phrases.size() * sizeof(BSTR);
+        const auto &phrases = d().phrases;
+        if (phrases.empty()) return S_FALSE;
+        size_t bytes = phrases.size() * sizeof(BSTR);
         BSTR *arr = (BSTR *)tt_CoTaskMemAlloc(bytes);
         if (!arr) return E_OUTOFMEMORY;
         memset(arr, 0, bytes);
-        for (size_t i = 0; i < data_.phrases.size(); i++) {
-            arr[i] = tt_SysAllocStringLen((const WCHAR *)data_.phrases[i].data(), (UINT)data_.phrases[i].size());
+        for (size_t i = 0; i < phrases.size(); i++) {
+            arr[i] = tt_SysAllocStringLen((const WCHAR *)phrases[i].data(), (UINT)phrases[i].size());
             if (!arr[i]) {
                 for (size_t j = 0; j < i; j++) tt_SysFreeString(arr[j]);
                 tt_CoTaskMemFree(arr);
@@ -7526,7 +7536,7 @@ public:
             }
         }
         *ppbstrPhrases = arr;
-        *pcCount = (UINT)data_.phrases.size();
+        *pcCount = (UINT)phrases.size();
         return S_OK;
     }
 
@@ -7534,8 +7544,8 @@ public:
     {
         if (!pbstrRegExp || !tt_mem_writable(pbstrRegExp, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrRegExp = nullptr;
-        if (!data_.has_regexp) return S_FALSE;
-        *pbstrRegExp = tt_SysAllocStringLen((const WCHAR *)data_.regexp.data(), (UINT)data_.regexp.size());
+        if (!d().has_regexp) return S_FALSE;
+        *pbstrRegExp = tt_SysAllocStringLen((const WCHAR *)d().regexp.data(), (UINT)d().regexp.size());
         return *pbstrRegExp ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -7543,8 +7553,8 @@ public:
     {
         if (!pbstrSRGS || !tt_mem_writable(pbstrSRGS, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrSRGS = nullptr;
-        if (!data_.has_srgs) return S_FALSE;
-        *pbstrSRGS = tt_SysAllocStringLen((const WCHAR *)data_.srgs.data(), (UINT)data_.srgs.size());
+        if (!d().has_srgs) return S_FALSE;
+        *pbstrSRGS = tt_SysAllocStringLen((const WCHAR *)d().srgs.data(), (UINT)d().srgs.size());
         return *pbstrSRGS ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -7552,8 +7562,8 @@ public:
     {
         if (!pbstrXML || !tt_mem_writable(pbstrXML, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrXML = nullptr;
-        if (!data_.has_xml) return S_FALSE;
-        *pbstrXML = tt_SysAllocStringLen((const WCHAR *)data_.xml.data(), (UINT)data_.xml.size());
+        if (!d().has_xml) return S_FALSE;
+        *pbstrXML = tt_SysAllocStringLen((const WCHAR *)d().xml.data(), (UINT)d().xml.size());
         return *pbstrXML ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -7779,8 +7789,8 @@ static HRESULT WINAPI tt_SetInputScope(HWND hwnd, DWORD inputscope)
         tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_INVALIDARG;
     }
-    InputScopeData d;
-    d.scopes.push_back(inputscope);
+    auto d = tt::try_make_shared<InputScopeData>();
+    if (!d || !d->scopes.append(&inputscope, sizeof inputscope)) return E_OUTOFMEMORY;
     pthread_mutex_lock(&g_scope_lock);
     g_hwnd_scopes[hwnd] = std::move(d);
     __atomic_store_n(&g_hwnd_scopes_count, g_hwnd_scopes.size(), __ATOMIC_RELEASE);
@@ -7796,7 +7806,8 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
         tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_INVALIDARG;
     }
-    tt::TryBuf scopes_tb;
+    auto d = tt::try_make_shared<InputScopeData>();
+    if (!d) return E_OUTOFMEMORY;
     if (cInputScopes > 0) {
         size_t bytes = 0;
         if (!pInputScopes || __builtin_mul_overflow((size_t)cInputScopes, sizeof(DWORD), &bytes) ||
@@ -7807,7 +7818,7 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
         while (off < cInputScopes) {
             UINT take = (cInputScopes - off) < 512u ? (cInputScopes - off) : 512u;
             if (!tt_peek_copy(chunk, pInputScopes + off, (size_t)take * sizeof(DWORD))) return E_INVALIDARG;
-            if (!scopes_tb.append(chunk, (size_t)take * sizeof(DWORD))) return E_OUTOFMEMORY;
+            if (!d->scopes.append(chunk, (size_t)take * sizeof(DWORD))) return E_OUTOFMEMORY;
             off += take;
         }
     }
@@ -7818,11 +7829,6 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
             return E_INVALIDARG;
     }
 
-    InputScopeData d;
-    if (cInputScopes > 0) {
-        const DWORD *sp = reinterpret_cast<const DWORD *>(scopes_tb.data());
-        d.scopes.assign(sp, sp + cInputScopes);
-    }
     for (UINT i = 0; i < cPhrases; i++) {
         const WCHAR *phrase = nullptr;
         if (!tt_peek_copy(&phrase, ppszPhraseList + i, sizeof phrase)) return E_INVALIDARG;
@@ -7830,17 +7836,17 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
         std::u16string ps;
         HRESULT chr = ctf_copy_guest_wstr_z(phrase, ps);
         if (chr < 0) return chr;
-        d.phrases.push_back(std::move(ps));
+        d->phrases.push_back(std::move(ps));
     }
     if (pszRegExp) {
-        HRESULT chr = ctf_copy_guest_wstr_z(pszRegExp, d.regexp);
+        HRESULT chr = ctf_copy_guest_wstr_z(pszRegExp, d->regexp);
         if (chr < 0) return chr;
-        d.has_regexp = true;
+        d->has_regexp = true;
     }
     if (pszSRGS) {
-        HRESULT chr = ctf_copy_guest_wstr_z(pszSRGS, d.srgs);
+        HRESULT chr = ctf_copy_guest_wstr_z(pszSRGS, d->srgs);
         if (chr < 0) return chr;
-        d.has_srgs = true;
+        d->has_srgs = true;
     }
 
     pthread_mutex_lock(&g_scope_lock);
@@ -7856,11 +7862,12 @@ static HRESULT WINAPI tt_SetInputScopeXML(HWND hwnd, WCHAR *pszXML)
         tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_INVALIDARG;
     }
-    InputScopeData d;
+    auto d = tt::try_make_shared<InputScopeData>();
+    if (!d) return E_OUTOFMEMORY;
     if (pszXML) {
-        HRESULT chr = ctf_copy_guest_wstr_z(pszXML, d.xml);
+        HRESULT chr = ctf_copy_guest_wstr_z(pszXML, d->xml);
         if (chr < 0) return chr;
-        d.has_xml = true;
+        d->has_xml = true;
     }
     pthread_mutex_lock(&g_scope_lock);
     g_hwnd_scopes[hwnd] = std::move(d);
@@ -7875,7 +7882,7 @@ static HRESULT WINAPI tt_TF_GetInputScope(HWND hwnd, ITfInputScope_ **ppInputSco
     *ppInputScope = nullptr;
     if (!hwnd) return E_INVALIDARG;
 
-    InputScopeData d;
+    std::shared_ptr<const InputScopeData> d;
     pthread_mutex_lock(&g_scope_lock);
     auto it = g_hwnd_scopes.find(hwnd);
     if (it != g_hwnd_scopes.end()) d = it->second;
