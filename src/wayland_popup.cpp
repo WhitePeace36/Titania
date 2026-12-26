@@ -1600,10 +1600,12 @@ void tt_wl::own_tearing(struct tt_wl_window *ww, bool mine)
 {
     /* not while a Vulkan surface is on it either: frames of another process (wayland_foreign.cpp)
      * on a window whose own swapchain is IMMEDIATE would add the second object (bug 266) */
-    if (mine && !ww->tearing && wl.allow_tearing && wl.tearing_mgr && !ww->wsi_surfaces) {
+    if (mine && !ww->tearing && wl.allow_tearing && wl.tearing_mgr && !ww->wsi_surfaces && ww->vk_surface) {
         ww->tearing = wp_tearing_control_manager_v1_get_tearing_control(wl.tearing_mgr, ww->vk_surface);
-        wp_tearing_control_v1_set_presentation_hint(ww->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
-        TT_TRACE("wayland: wp_tearing_control_v1@%u (async) on content surface wl_surface@%u\n", wl_proxy_get_id((struct wl_proxy *)ww->tearing), wl_proxy_get_id((struct wl_proxy *)ww->vk_surface));
+        if (ww->tearing) {
+            wp_tearing_control_v1_set_presentation_hint(ww->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+            TT_TRACE("wayland: wp_tearing_control_v1@%u (async) on content surface wl_surface@%u\n", wl_proxy_get_id((struct wl_proxy *)ww->tearing), wl_proxy_get_id((struct wl_proxy *)ww->vk_surface));
+        }
     } else if (!mine && ww->tearing) {
         TT_TRACE("wayland: wp_tearing_control_v1@%u on wl_surface@%u destroyed: a Vulkan WSI owns the surface\n", wl_proxy_get_id((struct wl_proxy *)ww->tearing), wl_proxy_get_id((struct wl_proxy *)ww->vk_surface));
         wp_tearing_control_v1_destroy(ww->tearing);   /* the hint reverts to vsync until the WSI sets its own */
@@ -1638,6 +1640,7 @@ static bool apply_content_type(struct wl_surface *s, struct wp_content_type_v1 *
     int t = content_type_wanted();
     if (!ct.mgr || !s || *slot || t == WP_CONTENT_TYPE_V1_TYPE_NONE) return false;
     *slot = wp_content_type_manager_v1_get_surface_content_type(ct.mgr, s);
+    if (!*slot) return false;
     wp_content_type_v1_set_content_type(*slot, (uint32_t)t);
     return true;
 }
@@ -2403,4 +2406,26 @@ void tt_wl_child_destroy(struct tt_wl_child *c)
 }
 
 bool tt_wl_has_tearing_control(void) { return wl.tearing_mgr != NULL; }
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H14A-9 own_tearing NULL vk_surface guard. */
+int tt_wl_h14a_popup_test(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    if (!ww) return 0;
+    tt_wl_lock();
+    struct wl_surface *saved_vk = ww->vk_surface;
+    struct wp_tearing_control_v1 *saved_tear = ww->tearing;
+    bool saved_allow = wl.allow_tearing;
+    ww->vk_surface = NULL;
+    ww->tearing = NULL;
+    wl.allow_tearing = true;
+    tt_wl::own_tearing(ww, true);
+    int ok = (ww->tearing == NULL) ? 1 : 0;
+    wl.allow_tearing = saved_allow;
+    ww->vk_surface = saved_vk;
+    ww->tearing = saved_tear;
+    tt_wl_unlock();
+    return ok;
+}
 

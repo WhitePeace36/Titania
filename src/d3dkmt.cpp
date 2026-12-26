@@ -6,6 +6,7 @@
  * allocations/resources, and D3DKMTShareObjects NT-handle sharing.
  */
 #include "user.h"
+#include "util/guest_copy.h"
 #include "util/sa_copy.h"
 #include "util/clock_sync.h"
 #include "util/display_guid.h"
@@ -6277,6 +6278,10 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
             res_drv = b->resource->resource_driver_data;
             res_allocs = b->resource->alloc_driver_data;
             res_km = b->resource->keyed_mutex;
+            /* Carry 64-bit resource adapter_luid in the unused 64-bit resource wire slot (res_km_key),
+             * keeping kmt_wire_hdr at 80 bytes (old bundles send 0 -> fallback to default adapter LUID). */
+            hdr.res_km_key = (uint64_t)b->resource->adapter_luid.LowPart |
+                             ((uint64_t)(uint32_t)b->resource->adapter_luid.HighPart << 32);
         }
         if (res_km) {
             if (!res_km->shm || res_km->shm_fd < 0) return false;
@@ -6483,10 +6488,10 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
     bool res_km_same  = (hdr.flags & KMT_BF_RES_KM_SAME) != 0;
 
     if ((hdr.flags & ~KMT_BF_ALL_MASK) != 0 ||
-        hdr.mutex_current_key != 0 || hdr.mutex_fence_value != 0 || hdr.res_km_key != 0 || hdr.reserved != 0 ||
+        hdr.mutex_current_key != 0 || hdr.mutex_fence_value != 0 || hdr.reserved != 0 ||
         (has_mutex != fd_mutex_shm) ||
         (!has_res &&
-         (hdr.res_priv_rt_size || hdr.res_drv_size || hdr.res_alloc_count ||
+         (hdr.res_priv_rt_size || hdr.res_drv_size || hdr.res_alloc_count || hdr.res_km_key != 0 ||
           (hdr.flags & (KMT_BF_FD_OPAQUE | KMT_BF_RES_HAS_KM | KMT_BF_RES_SHARED | KMT_BF_FD_RES_KM_SHM | KMT_BF_RES_KM_SAME)))) ||
         (!has_mutex && (hdr.mutex_priv_size || res_km_same)) ||
         (res_has_km && (fd_res_km == res_km_same)) ||
@@ -6571,6 +6576,8 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         res = std::make_shared<kmt_resource_obj>();
         res->shared = (hdr.flags & KMT_BF_RES_SHARED) != 0;
         res->nt_shared = true;
+        res->adapter_luid.LowPart = (DWORD)(hdr.res_km_key & 0xFFFFFFFFu);
+        res->adapter_luid.HighPart = (LONG)(uint32_t)(hdr.res_km_key >> 32);
         if (idx_opaque >= 0) { res->opaque_fd = rx_fds[idx_opaque]; rx_fds[idx_opaque] = -1; }
         res->private_runtime_data = std::move(res_priv_rt);
         res->resource_driver_data = std::move(res_drv);
@@ -6664,7 +6671,10 @@ bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DW
     sync->sem_fd = fd; /* owned by sync; closed automatically by ~kmt_sync_obj on any error */
     sync->sw_sem = sw_sem;
     sync->fence_value = initial_value;
-    if (sw_sem) sync->shm = kmt_fence_map_create(initial_value);
+    if (sw_sem) {
+        sync->shm = kmt_fence_map_create(initial_value);
+        if (!sync->shm || !kmt_fence_watch_add(sync->shm)) return false;
+    }
 
     if (nt_handle) {
         kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, std::move(sync), nullptr };
@@ -7103,12 +7113,14 @@ static WINAPI NTSTATUS tt_D3DKMTSetProcessSchedulingPriorityBand(void *p)
 static WINAPI NTSTATUS tt_D3DKMTGetContextSchedulingPriority(void *p)
 {
     struct ARG_ { uint32_t hContext; int Priority; };
-    if (!p || !tt_mem_writable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
-    ARG_ a{}; memcpy(&a, p, sizeof a);
-    tt::ScopedLock l(g_kmt_ext_lock);
-    auto it = g_kmt_ctx_prio.find(a.hContext);
-    a.Priority = (it != g_kmt_ctx_prio.end()) ? it->second : 0;
-    memcpy(p, &a, sizeof a);
+    ARG_ a{};
+    if (!p || !tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
+    {
+        tt::ScopedLock l(g_kmt_ext_lock);
+        auto it = g_kmt_ctx_prio.find(a.hContext);
+        a.Priority = (it != g_kmt_ctx_prio.end()) ? it->second : 0;
+    }
+    if (!tt_poke_copy(p, &a, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS tt_D3DKMTSetContextSchedulingPriority(void *p)
@@ -7123,12 +7135,14 @@ static WINAPI NTSTATUS tt_D3DKMTSetContextSchedulingPriority(void *p)
 static WINAPI NTSTATUS tt_D3DKMTGetContextInProcessSchedulingPriority(void *p)
 {
     struct ARG_ { uint32_t hContext; int Priority; };
-    if (!p || !tt_mem_writable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
-    ARG_ a{}; memcpy(&a, p, sizeof a);
-    tt::ScopedLock l(g_kmt_ext_lock);
-    auto it = g_kmt_ctx_inproc_prio.find(a.hContext);
-    a.Priority = (it != g_kmt_ctx_inproc_prio.end()) ? it->second : 0;
-    memcpy(p, &a, sizeof a);
+    ARG_ a{};
+    if (!p || !tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
+    {
+        tt::ScopedLock l(g_kmt_ext_lock);
+        auto it = g_kmt_ctx_inproc_prio.find(a.hContext);
+        a.Priority = (it != g_kmt_ctx_inproc_prio.end()) ? it->second : 0;
+    }
+    if (!tt_poke_copy(p, &a, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS tt_D3DKMTSetContextInProcessSchedulingPriority(void *p)
@@ -7432,11 +7446,24 @@ static WINAPI NTSTATUS tt_D3DKMTGetSharedResourceAdapterLuid(void *p)
     if (has_global) {
         if (!is_kmt_global(d.hGlobalShare)) return KMT_STATUS_INVALID_PARAMETER;
         kmt_state *st = kmt();
-        tt::ScopedWrLock l(st->lock);
-        auto git = st->global_resources.find(d.hGlobalShare);
-        if (git == st->global_resources.end()) return KMT_STATUS_INVALID_HANDLE;
-        res = git->second.lock();
-        if (!res) { st->global_resources.erase(git); return KMT_STATUS_INVALID_HANDLE; }
+        {
+            tt::ScopedWrLock l(st->lock);
+            auto git = st->global_resources.find(d.hGlobalShare);
+            if (git != st->global_resources.end()) {
+                res = git->second.lock();
+                if (!res) st->global_resources.erase(git);
+            }
+        }
+        if (!res) {
+            if (tt_object *ro = kmt_fetch_remote_global(d.hGlobalShare, 1u)) {
+                if (ro->type == TT_OBJ_CUSTOM && ro->u.custom.kind == KMT_NT_KIND && ro->u.custom.data) {
+                    res = ((kmt_nt_bundle *)ro->u.custom.data)->resource;
+                    if (res) res->nt_shared = false;
+                }
+                tt_object_release(ro);
+            }
+        }
+        if (!res) return KMT_STATUS_INVALID_HANDLE;
     } else {
         tt::Ref ref;
         kmt_nt_bundle *bundle = nullptr;
@@ -7658,3 +7685,36 @@ TT_EXPORTS("gdi32", gdi32_d3dkmt,
     TT_X(D3DKMTUpdateOverlay), TT_X(D3DKMTUpdateTrackedWorkload), TT_X(D3DKMTVailConnect), TT_X(D3DKMTVailDisconnect),
     TT_X(D3DKMTVailPromoteCompositionSurface), TT_X(D3DKMTWaitForIdle), TT_X(D3DKMTWaitForSynchronizationObject), TT_X(D3DKMTWaitForSynchronizationObject2),
     TT_X(D3DKMTWaitForSynchronizationObjectFromGpu))
+
+/* Test hook (TITANIA_TEST_HOOKS=1, called via tt_xp_test(NULL, 12)): H14A-4 non-default adapter_luid wire round-trip. */
+int tt_kmt_h14a_test(void)
+{
+    auto res = std::make_shared<kmt_resource_obj>();
+    res->shared = true;
+    res->nt_shared = true;
+    res->adapter_luid = { 0xCAFEBABEu, 0x12345678 };
+    kmt_nt_bundle *b = new (std::nothrow) kmt_nt_bundle{ std::move(res), nullptr, nullptr, nullptr };
+    if (!b) return 0;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete b; return 0; }
+    o->u.custom.kind = KMT_NT_KIND;
+    o->u.custom.data = b;
+    o->u.custom.destroy = kmt_nt_bundle_destroy;
+    int fd = -1;
+    uint32_t flags = 0;
+    int ok = 0;
+    if (tt_kmt_nt_bundle_export(o, &fd, &flags) && fd >= 0) {
+        if (tt_object *imp = tt_kmt_nt_bundle_import(fd, flags)) {
+            if (imp->type == TT_OBJ_CUSTOM && imp->u.custom.kind == KMT_NT_KIND && imp->u.custom.data) {
+                auto *ib = (kmt_nt_bundle *)imp->u.custom.data;
+                if (ib->resource && ib->resource->adapter_luid.LowPart == 0xCAFEBABEu &&
+                    ib->resource->adapter_luid.HighPart == 0x12345678)
+                    ok = 1;
+            }
+            tt_object_release(imp);
+        }
+        close(fd);
+    }
+    tt_object_release(o);
+    return ok;
+}

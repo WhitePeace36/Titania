@@ -14008,3 +14008,12 @@ src/ole32_ole1.cpp                   ^test_h14_toctou_1440\b
 src/combase_winrt_co_ext.cpp         ^test_h14_toctou_1440\b
 src/shcore_ext.cpp                   ^test_h14_toctou_1440\b
 tests/test_h14_toctou_1440.c         ^test_h14_toctou_1440\b
+# test_h14a_vkwl_1440: Hunt-14 Priority #1A Vulkan WSI / Wayland / D3DKMT (H14A-1..H14A-12)
+src/vulkan.cpp                       ^test_h14a_vkwl_1440\b
+src/d3dkmt.cpp                       ^test_h14a_vkwl_1440\b
+src/wayland_clipboard.cpp            ^test_h14a_vkwl_1440\b
+src/wayland_surface.cpp              ^test_h14a_vkwl_1440\b
+src/wayland_foreign.cpp              ^test_h14a_vkwl_1440\b
+src/wayland_popup.cpp                ^test_h14a_vkwl_1440\b
+tests/test_h14a_vkwl_1440.c          ^test_h14a_vkwl_1440\b
+tests/stub_vk_nogipa.c               ^test_h14a_vkwl_1440\b

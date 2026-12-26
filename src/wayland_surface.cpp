@@ -1248,16 +1248,35 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         return;
     }
     bool want_alpha = ww->alpha;
-    int pick = pick_free_gdi_locked(ww, w, h, want_alpha, true);   /* (later checks run after it: it may drop the lock) */
-    if (!ww->surface && !ww->win) {   /* destroyed while the lock was dropped: the new buffer goes with it */
-        void *unmap_px = NULL;
-        size_t unmap_sz = 0;
-        if (pick >= 0) gdi_buf_detach_locked(&ww->gdi[pick], &unmap_px, &unmap_sz);
+    int pick = -1;
+    for (int tries = 0; tries < 4; tries++) {
+        want_alpha = ww->alpha;
+        pick = pick_free_gdi_locked(ww, w, h, want_alpha, true);   /* (later checks run after it: it may drop the lock) */
+        if (!ww->surface && !ww->win) {   /* destroyed while the lock was dropped: the new buffer goes with it */
+            void *unmap_px = NULL;
+            size_t unmap_sz = 0;
+            if (pick >= 0) gdi_buf_detach_locked(&ww->gdi[pick], &unmap_px, &unmap_sz);
+            tt_wl_unlock();
+            if (unmap_px) munmap(unmap_px, unmap_sz);
+            if (pick >= 0) flush();
+            return;
+        }
+        min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
+        if (nothing_shows(ww) || my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
+            if (pick >= 0 && ww->gdi[pick].busy == 0) {
+                if (drain_pend_unlock(ww, &ww->gdi[pick])) flush();
+            } else {
+                tt_wl_unlock();
+            }
+            return;
+        }
+        if (pick < 0 || ww->alpha == want_alpha) break;
+    }
+    if (pick >= 0 && ww->alpha != want_alpha) {
         tt_wl_unlock();
-        if (unmap_px) munmap(unmap_px, unmap_sz);
-        if (pick >= 0) flush();
         return;
     }
+    want_alpha = ww->alpha;
     compose_snap cs;
     snap_compose_locked(ww, cs);
     uint64_t expected_seq = (ww->pend && ww->pend_seq > ww->gdi_committed_seq) ? ww->pend_seq + 1 : ww->gdi_committed_seq + 1;
@@ -1303,7 +1322,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
             return;
         }
         min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
-        if (my_seq >= min_seq && my_seq > ww->gdi_committed_seq) {
+        if (my_seq >= min_seq && my_seq > ww->gdi_committed_seq && (!ww->pend || my_seq > ww->pend_seq)) {
             ww->gdi_committed_seq = my_seq;
             ww->gdi_last = pick;
             gdi_mark_committed_locked(ww, pick, cs.gen, has_dmg ? &dmg : NULL);
@@ -1412,7 +1431,7 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
             return;
         }
         min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
-        if (my_seq >= min_seq && my_seq > ww->gdi_committed_seq) {
+        if (my_seq >= min_seq && my_seq > ww->gdi_committed_seq && (!ww->pend || my_seq > ww->pend_seq)) {
             ww->gdi_committed_seq = my_seq;
             ww->gdi_last = pick;
             gdi_mark_committed_locked(ww, pick, cs.gen, has_dmg ? &dmg : NULL);
@@ -2503,6 +2522,7 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     ww->cached_title = wire_title(tt_user32_dup_title_utf8(w));
     ww->scale = 0.0;   /* 0: no fractional scale received yet (dpi_scale_locked falls back to monitor scale) */
     ww->gdi_last = -1;
+    ww->opaque_state = -1; ww->vk_opaque_state = -1; ww->probe_x = -1;
     ww->c_alpha = 255; ww->c_frame = 0xFFFFFFu; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;   /* not layered, no region */
     for (int i = 0; i < 3; i++) ww->gdi[i].owner = ww;
     RECT sr; tt_window_surface_rect(w, &sr);   /* client area plus menu bar and scroll bars */
@@ -2516,5 +2536,47 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     wl.toplevels.push_back(ww);
     tt_wl_unlock();
     return ww;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H14A-7 default -1 fields + H14A-8 pend_seq/alpha checks. */
+int tt_wl_h14a_surf_test(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    if (!ww) return 0;
+    int bits = 0;
+    tt_wl_lock();
+    if (ww->probe_x == -1 && ww->opaque_state == -1 && ww->vk_opaque_state == -1) bits |= 1;
+    /* H14A-8a: stale seq <= ww->pend_seq must not overwrite or advance gdi_committed_seq */
+    uint64_t saved_commit = ww->gdi_committed_seq;
+    uint32_t *saved_pend = ww->pend;
+    uint64_t saved_pseq = ww->pend_seq;
+    int saved_pw = ww->pend_w, saved_ph = ww->pend_h;
+    uint32_t dummy_pend[4] = { 0, 0, 0, 0 };
+    ww->pend = dummy_pend;
+    ww->pend_seq = saved_commit + 50;
+    ww->pend_w = 2; ww->pend_h = 2;
+    tt_wl_unlock();
+
+    uint32_t px[16] = { 0xFF112233u, 0xFF112233u, 0xFF112233u, 0xFF112233u };
+    tt_wl_present_surface(ww, px, 2, 2, 2, NULL, saved_commit + 10);
+
+    tt_wl_lock();
+    if (ww->gdi_committed_seq == saved_commit && ww->pend == dummy_pend) bits |= 2;
+    ww->pend = saved_pend;
+    ww->pend_seq = saved_pseq;
+    ww->pend_w = saved_pw; ww->pend_h = saved_ph;
+    /* H14A-8b: present with alpha=true produces g->alpha==true buffer */
+    bool saved_alpha = ww->alpha;
+    ww->alpha = true;
+    tt_wl_unlock();
+
+    tt_wl_present_surface(ww, px, 4, 4, 4, NULL, 0);
+
+    tt_wl_lock();
+    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].alpha) bits |= 4;
+    ww->alpha = saved_alpha;
+    tt_wl_unlock();
+    return bits;
 }
 

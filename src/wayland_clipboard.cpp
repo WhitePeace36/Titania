@@ -16,6 +16,9 @@
 static struct tt_wl_window *surface_window(struct wl_surface *s);
 struct clip_offer { struct wl_data_offer *offer; std::vector<std::string> mimes; uint32_t src_actions = 0, action = 0; };
 static std::vector<clip_offer *> clip_offers;        /* offers announced, not yet the selection or dropped */
+/* dropped offers an IDropTarget is reading (oledrag.cpp), until tt_wl_dnd_finish */
+struct dropped_offer { uint64_t id; struct wl_data_offer *offer; clip_offer *rec; };
+static std::vector<dropped_offer> dnd_dropped;
 static clip_offer *clip_sel;                          /* the current selection (others'), or NULL */
 static struct wl_data_source *clip_source;            /* our newest source: the selection, set and unanswered, refused or queued */
 char tt_wl::clip_marker[64];                           /* our drags; our selections add ";gen=N" */
@@ -44,7 +47,12 @@ static uint32_t offer_gen(const clip_offer *c)
     if (c) for (const std::string &m : c->mimes) if (is_marker(m.c_str()) && !strncmp(m.c_str() + n, ";gen=", 5)) return (uint32_t)strtoul(m.c_str() + n + 5, NULL, 10);
     return 0;
 }
-static clip_offer *find_offer(struct wl_data_offer *o) { for (clip_offer *c : clip_offers) if (c->offer == o) return c; return clip_sel && clip_sel->offer == o ? clip_sel : NULL; }
+static clip_offer *find_offer(struct wl_data_offer *o)
+{
+    for (clip_offer *c : clip_offers) if (c->offer == o) return c;
+    for (const dropped_offer &d : dnd_dropped) if (d.offer == o) return d.rec;
+    return clip_sel && clip_sel->offer == o ? clip_sel : NULL;
+}
 static void offer_free(clip_offer *c)
 {
     if (!c) return;
@@ -94,9 +102,6 @@ static void dnd_at(wl_fixed_t x, wl_fixed_t y)
     if (dnd.ww) tt_wl_map_surface_point(dnd.ww, dnd.vk, dnd.x, dnd.y, &dnd.x, &dnd.y);
 }
 static uint64_t dnd_gen;
-/* dropped offers an IDropTarget is reading (oledrag.cpp), until tt_wl_dnd_finish */
-struct dropped_offer { uint64_t id; struct wl_data_offer *offer; clip_offer *rec; };
-static std::vector<dropped_offer> dnd_dropped;
 static bool offer_has(struct wl_data_offer *o, const char *mime)
 {
     clip_offer *c = find_offer(o);
@@ -467,8 +472,12 @@ void tt_wl_drag_end(void)
 static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *o)
 {
     tt_wl_lock();
-    clip_offer *c = o ? find_offer(o) : NULL;
-    if (c) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+    clip_offer *c = NULL;
+    if (o) {
+        for (size_t i = 0; i < clip_offers.size(); i++)
+            if (clip_offers[i]->offer == o) { c = clip_offers[i]; clip_offers.erase(clip_offers.begin() + (long)i); break; }
+        if (!c && clip_sel && clip_sel->offer == o) c = clip_sel;
+    }
     if (clip_sel && clip_sel != c) offer_free(clip_sel);
     clip_sel = c;
     bool ours = is_ours(c), tell = !ours, set = false, decide = false;
@@ -723,6 +732,26 @@ bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms, size_t 
     tt_wl_unlock();
     flush();
     return read_answer(p[0], out, timeout_ms, cap);
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H14A-6 find_offer / offer_action on a dropped OLE offer. */
+int tt_wl_h14a_clip_test(void)
+{
+    auto *fake_offer = (struct wl_data_offer *)(uintptr_t)0x12340;
+    clip_offer *rec = new clip_offer{ fake_offer, {}, 3, 1 };
+    tt_wl_lock();
+    dnd_dropped.push_back({ 999999ull, fake_offer, rec });
+    tt_wl_unlock();
+    offer_action(NULL, fake_offer, 2);
+    uint32_t a1 = rec->action;
+    offer_action(NULL, fake_offer, 0);
+    uint32_t a2 = rec->action;
+    tt_wl_lock();
+    for (size_t i = 0; i < dnd_dropped.size(); i++)
+        if (dnd_dropped[i].offer == fake_offer) { dnd_dropped.erase(dnd_dropped.begin() + (long)i); break; }
+    tt_wl_unlock();
+    delete rec;
+    return (a1 == 2 && a2 == 0) ? 1 : 0;
 }
 
 

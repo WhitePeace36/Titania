@@ -2076,6 +2076,7 @@ wayland_tests() {  # compositor-label
     if [ -f deps/vkd3d-proton/$vka/d3d12.dll ] && [ -f deps/dxvk/$dxa/dxgi.dll ] && [ "$B" = build ]; then
         run "d3d12clear (Titania's own VKD3D-Proton, the default)" "D3D12 OK" env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED ../titania d3d12clear.exe 120
     fi
+    run "test_h14a_vkwl_1440 on Wayland (Hunt-14 P1A: H14A-7 probe_x/opaque_state defaults, H14A-8 present_surface alpha/pend_seq, H14A-9 Wayland proxy & before_attach)" "TEST_H14A_VKWL_WESTON_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h14a_vkwl_1440.exe --weston
 }
 #@ wayland
 
@@ -6859,6 +6860,8 @@ run "test_h14b_gdi_1440 (Hunt-14 P1B GDI: H14B-14..17,28,35,39,40 palette G_META
 run "test_h14b_ddraw_1440 (Hunt-14 P1B DirectDraw: H14B-4 non-LAA host-stack, H14B-10 WndProc UnwindUndo, H14B-30 Device7::Clear uniq/present, H14B-38 FlipToGDISurface, d3dim ScopedLock)" "TEST_H14B_DDRAW_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14b_ddraw_1440.exe
 run "test_h14c_winmm_1440 (H14C-1/2/8/14/16/20: winmm waveInReset race, MCI CmdUnlock, NX/AppCall callbacks, midi conn/addbuf, wave*Message probes, midiStreamOpen flags, MCI parse_int/chunk)" "TEST_H14C_WINMM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_AUDIO_MOCK=512 TITANIA_TEST_AUDIO_MOCK_MIC=1 prlimit --core=1 ../titania test_h14c_winmm_1440.exe
 run "test_h14_toctou_1440 (Hunt-14 sibling TOCTOU & NX callbacks: LT-C1-09/10/11/12, LT-C2-07)" "TEST_H14_TOCTOU_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_toctou_1440.exe
+run "test_h14a_vkwl_1440 (Hunt-14 P1A Vulkan/D3DKMT/Clipboard: H14A-1/2/3/4/5/6/10/12 lock-safe probes, raw clock present timing, cross-proc LUID, sw_sem watch, dnd_dropped action, unseen pResults)" "TEST_H14A_VKWL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h14a_vkwl_1440.exe
+run "test_h14a_vkwl_1440 noloader_gipa (H14A-11: libvulkan.so.1 missing vkGetInstanceProcAddr fails cleanly without NULL jump under vk_lock)" "H14A_11_NOLOADER_GIPA OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 LD_LIBRARY_PATH="$PWD/$T/stub_vk_nogipa" prlimit --core=1 ../titania test_h14a_vkwl_1440.exe --case noloader_gipa
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

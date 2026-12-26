@@ -208,11 +208,15 @@ struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uin
     else { known = dmabuf_mods.empty(); for (auto &e : dmabuf_mods) known |= e.first == format && e.second == modifier; }
     if (!known) { tt_wl_unlock(); return NULL; }
     struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(wl.dmabuf);
+    if (!p) { tt_wl_unlock(); return NULL; }
     zwp_linux_buffer_params_v1_add(p, fd, 0, offset, stride, (uint32_t)(modifier >> 32), (uint32_t)modifier);
     struct wl_buffer *b = zwp_linux_buffer_params_v1_create_immed(p, w, h, format, 0);
     zwp_linux_buffer_params_v1_destroy(p);
+    if (!b) { tt_wl_unlock(); flush(); return NULL; }
     /* listener data is freed via tt_wl_defer_delete when tt_wl_buffer_destroy runs */
-    wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data, (format & 0xFF) == 'A' /* AR24, AB24, AB30 ... */ });
+    dmabuf_rel *rel = new (std::nothrow) dmabuf_rel{ release, data, (format & 0xFF) == 'A' /* AR24, AB24, AB30 ... */ };
+    if (!rel) { wl_buffer_destroy(b); tt_wl_unlock(); flush(); return NULL; }
+    wl_buffer_add_listener(b, &dmabuf_buffer_listener, rel);
     tt_wl_unlock();
     flush();
     return b;
@@ -449,7 +453,7 @@ void tt_wl_embed_destroy(struct tt_wl_embed *e)
     delete e;
 }
 /* the viewport for the attached buffer: the visible part, scaled to the host's surface coordinates */
-static bool embed_view(struct tt_wl_embed *e)
+static bool embed_view(struct tt_wl_embed *e, bool apply = true)
 {
     int pw = e->pos.right - e->pos.left, ph = e->pos.bottom - e->pos.top;
     int vw = e->vis.right - e->vis.left, vh = e->vis.bottom - e->vis.top;
@@ -471,8 +475,10 @@ static bool embed_view(struct tt_wl_embed *e)
         wl_fixed_t fy0 = std::clamp(wl_fixed_from_double(y0), (wl_fixed_t)0, max_h);
         wl_fixed_t fy1 = std::clamp(wl_fixed_from_double(y1), fy0, max_h);
         if (fx1 <= fx0 || fy1 <= fy0) return false;
-        wp_viewport_set_source(e->vp, fx0, fy0, fx1 - fx0, fy1 - fy0);
-        wp_viewport_set_destination(e->vp, dw, dh);
+        if (apply) {
+            wp_viewport_set_source(e->vp, fx0, fy0, fx1 - fx0, fy1 - fy0);
+            wp_viewport_set_destination(e->vp, dw, dh);
+        }
     } else if (vw != pw || vh != ph || e->bw != pw || e->bh != ph) return false;   /* no clipping without wp_viewport: only whole frames */
     return true;
 }
@@ -586,15 +592,20 @@ unsigned tt_wl_embed_reshown(struct tt_wl_embed *e) { if (!e) return 0; tt_wl_lo
 int tt_wl_test_cursor_idc(void) { tt_wl_lock(); int i = wl.cursor_idc; tt_wl_unlock(); return i; }
 bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
 {
-    if (!e || !b || !wl.ok) return false;
+    if (!e || !b || !wl.ok || !e->surface) return false;
     bool sync = f && f->point;
     tt_wl_lock();
     int obw = e->bw, obh = e->bh;
     bool was = e->mapped;
-    before_attach(e->surface, &e->opaque, b);   /* (first: the viewport embed_view sets is the new buffer's) */
     e->buf = b; e->bw = bw; e->bh = bh;
-    bool on = embed_view(e);
+    bool on = embed_view(e, false);
     if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
+    if (on && sync && !e->syncobj) {
+        e->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, e->surface);
+        if (!e->syncobj) on = false;
+    }
+    struct wl_callback *cb = (on && frame_done) ? wl_surface_frame(wl_cb_wrap(e->surface)) : NULL;
+    if (on && frame_done && !cb) on = false;
     if (!on) {   /* not on screen (the frame goes back): nothing stays attached */
         bool detached = was || e->kept;
         if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
@@ -603,8 +614,9 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
         if (detached) flush();
         return false;
     }
+    before_attach(e->surface, &e->opaque, b);   /* (first: the viewport embed_view sets is the new buffer's) */
+    embed_view(e, true);
     if (sync) {
-        if (!e->syncobj) e->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, e->surface);
         wp_linux_drm_syncobj_surface_v1_set_acquire_point(e->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
         wp_linux_drm_syncobj_surface_v1_set_release_point(e->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
     } else if (e->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(e->syncobj); e->syncobj = NULL; }
@@ -615,9 +627,23 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     if (damage && d.right > d.left && d.bottom > d.top && bw == obw && bh == obh && was)
         wl_surface_damage_buffer(e->surface, d.left, d.top, d.right - d.left, d.bottom - d.top);
     else wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
-    if (frame_done) wl_callback_add_listener(wl_surface_frame(wl_cb_wrap(e->surface)), &remote_frame_listener, new remote_frame{ frame_done, data });
-    bool told = f && f->shown && wl.presentation;
-    if (told) wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_cb_wrap(wl.presentation), e->surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
+    if (cb) {
+        if (auto *rf = new (std::nothrow) remote_frame{ frame_done, data })
+            wl_callback_add_listener(cb, &remote_frame_listener, rf);
+        else wl_callback_destroy(cb);
+    }
+    bool told = false;
+    if (f && f->shown && wl.presentation) {
+        struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), e->surface);
+        if (pfb) {
+            if (auto *rs = new (std::nothrow) remote_shown{ f->shown, f->shown_data }) {
+                wp_presentation_feedback_add_listener(pfb, &remote_shown_listener, rs);
+                told = true;
+            } else {
+                wp_presentation_feedback_destroy(pfb);
+            }
+        }
+    }
     wl_surface_commit(e->surface);
     e->mapped = true; e->kept = false;
     e->keep = !damage;   /* a swapchain's frame (GDI frames have their damage) */
@@ -656,5 +682,30 @@ struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t fo
     tt_wl_unlock();
     if (b) flush();
     return b;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H14A-9 tt_wl_embed_present before_attach & dmabuf invalid-fd guards. */
+int tt_wl_h14a_foreign_test(HWND h)
+{
+    (void)h;
+    int bits = 0;
+    struct tt_wl_embed e = {};
+    e.surface = (struct wl_surface *)(uintptr_t)0x12340;
+    e.placed = false;
+    e.opaque = true;
+    auto *fake_b = (struct wl_buffer *)(uintptr_t)0x12340;
+    if (!tt_wl_embed_present(&e, fake_b, 64, 64, NULL, NULL, NULL, NULL) && e.opaque) {
+        /* Also test invalid explicit sync (placed=true, valid pos/vis, missing f->acquire) */
+        e.placed = true;
+        e.pos = { 0, 0, 64, 64 }; e.vis = { 0, 0, 64, 64 };
+        e.sx = 1.0; e.sy = 1.0;
+        tt_wl_frame f = {};
+        f.point = 1; /* acquire/release NULL -> rejected before before_attach */
+        if (!tt_wl_embed_present(&e, fake_b, 64, 64, NULL, NULL, NULL, &f) && e.opaque)
+            bits |= 1;
+    }
+    if (tt_wl_dmabuf_create(-1, 64, 64, 256, 0, 0x34325258u, 0, NULL, NULL) == NULL)
+        bits |= 2;
+    return bits;
 }
 
