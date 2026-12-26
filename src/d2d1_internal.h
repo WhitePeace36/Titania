@@ -1288,7 +1288,7 @@ static float srgb_to_linear(float c) { return c <= 0.04045f ? c / 12.92f : powf(
 static float linear_to_srgb(float c) { return c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1 / 2.4f) - 0.055f; }
 struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
     Factory *factory;
-    std::vector<D2D1_GRADIENT_STOP> stops;
+    FallibleVec<D2D1_GRADIENT_STOP> stops;
     UINT32 gamma = D2D1_GAMMA_2_2, extend = D2D1_EXTEND_MODE_CLAMP, pre = 1, post = 1, precision = 1, interp = 0;
     struct Ramp { void *dev, *tex, *srv; };
     std::vector<Ramp> ramps;
@@ -1325,8 +1325,8 @@ struct GradientStops final : Com<GradientStops, ID2D1GradientStopCollection1> {
         for (int i = 0; i < 256; i++) {
             float t = i / 255.f;
             D2D1_COLOR_F c;
-            if (stops.size() == 1 || t <= stops.front().position) c = stops.front().color;   /* a lone NaN stop fails both compares */
-            else if (t >= stops.back().position) c = stops.back().color;
+            if (stops.size() == 1 || t <= stops[0].position) c = stops[0].color;   /* a lone NaN stop fails both compares */
+            else if (t >= stops[stops.size() - 1].position) c = stops[stops.size() - 1].color;
             else {
                 size_t k = 1;
                 while (k < stops.size() && stops[k].position < t) k++;

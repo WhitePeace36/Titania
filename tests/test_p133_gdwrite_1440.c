@@ -947,6 +947,98 @@ static void test_d3dcompiler_alim(void)
             free(items);
         }
     }
+
+    /* 5c. R1 #1: chunked zlib inflate when Adler32 trailer straddles input chunk boundary
+     *     (exercised with TITANIA_TEST_HOOKS=1 TITANIA_TEST_D3DC_INFLATE_CHUNK=5 in run_tests.sh) */
+    {
+        BYTE sample[256];
+        for (size_t i = 0; i < sizeof sample; i++) sample[i] = (BYTE)((i * 31u + 7u) & 0xffu);
+        COMP_SHADER_DATA item = { sample, sizeof sample };
+        void *comp = NULL;
+        HRESULT hr = pComp(1, &item, 1, &comp);
+        CHECK(hr == S_OK && comp != NULL, "R1#1 compress sample hr=%#lx", (unsigned long)hr);
+        if (comp) {
+            void **cvt = *(void ***)comp;
+            const void *cp = ((void *(WINAPI *)(void *))cvt[3])(comp);
+            SIZE_T csz = ((SIZE_T (WINAPI *)(void *))cvt[4])(comp);
+            void *out = NULL;
+            UINT total = 0;
+            hr = pDecomp(cp, csz, 1, 0, NULL, 0, &out, &total);
+            CHECK(hr == S_OK && out != NULL && total == 1,
+                  "R1#1 chunked inflate trailer split hr=%#lx total=%u", (unsigned long)hr, total);
+            if (out) {
+                void **ovt = *(void ***)out;
+                const void *op = ((void *(WINAPI *)(void *))ovt[3])(out);
+                SIZE_T osz = ((SIZE_T (WINAPI *)(void *))ovt[4])(out);
+                CHECK(osz == sizeof sample && memcmp(op, sample, sizeof sample) == 0, "R1#1 chunked inflate match");
+                ((ULONG (WINAPI *)(void *))ovt[2])(out);
+            }
+            ((ULONG (WINAPI *)(void *))cvt[2])(comp);
+        }
+    }
+
+    /* 5d. R1 #4: >4096 shader macros in D3DPreprocess (uncapped snapshot_macros) */
+    {
+        typedef HRESULT (WINAPI *pfn_D3DPreprocess)(const void *, SIZE_T, const char *, const void *, void *, void **, void **);
+        pfn_D3DPreprocess pPre = (pfn_D3DPreprocess)(void *)GetProcAddress(m, "D3DPreprocess");
+        if (pPre) {
+            typedef struct { const char *Name; const char *Definition; } MACRO_T;
+            const size_t NMAC = 4200;
+            MACRO_T *macs = (MACRO_T *)calloc(NMAC + 1, sizeof *macs);
+            char *names = (char *)malloc(NMAC * 16);
+            CHECK(macs != NULL && names != NULL, "alloc 4200 macros");
+            if (macs && names) {
+                for (size_t i = 0; i < NMAC; i++) {
+                    snprintf(names + i * 16, 16, "M_%u", (unsigned)i);
+                    macs[i].Name = names + i * 16;
+                    macs[i].Definition = "1";
+                }
+                static const char src[] = "int x = M_4199;\n";
+                void *out = NULL, *err = NULL;
+                HRESULT hr = pPre(src, sizeof(src) - 1, "m.hlsl", macs, NULL, &out, &err);
+                if (hr != HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)) {
+                    CHECK(hr == S_OK && out != NULL, "R1#4 D3DPreprocess(4200 macros) hr=%#lx", (unsigned long)hr);
+                } else {
+                    g_pass++;
+                }
+                if (out) ((ULONG (WINAPI *)(void *))(*(void ***)out)[2])(out);
+                if (err) ((ULONG (WINAPI *)(void *))(*(void ***)err)[2])(err);
+            }
+            free(names);
+            free(macs);
+        }
+    }
+
+    /* 5e. R1 #4: D3DReadFileToBlob via chunked TryBuf read_file */
+    {
+        typedef HRESULT (WINAPI *pfn_D3DReadFileToBlob)(const WCHAR *, void **);
+        pfn_D3DReadFileToBlob pRead = (pfn_D3DReadFileToBlob)(void *)GetProcAddress(m, "D3DReadFileToBlob");
+        CHECK(pRead != NULL, "D3DReadFileToBlob export");
+        if (pRead) {
+            WCHAR dir[MAX_PATH], path[MAX_PATH];
+            GetTempPathW(MAX_PATH, dir);
+            GetTempFileNameW(dir, L"d3c", 0, path);
+            HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(hf != INVALID_HANDLE_VALUE, "create temp shader file");
+            if (hf != INVALID_HANDLE_VALUE) {
+                static const char payload[] = "float4 main() : SV_Target { return 1; }\n";
+                DWORD wr = 0;
+                WriteFile(hf, payload, sizeof(payload) - 1, &wr, NULL);
+                CloseHandle(hf);
+                void *blob = NULL;
+                HRESULT hr = pRead(path, &blob);
+                CHECK(hr == S_OK && blob != NULL, "R1#4 D3DReadFileToBlob hr=%#lx", (unsigned long)hr);
+                if (blob) {
+                    void **bvt = *(void ***)blob;
+                    SIZE_T bsz = ((SIZE_T (WINAPI *)(void *))bvt[4])(blob);
+                    const void *bp = ((void *(WINAPI *)(void *))bvt[3])(blob);
+                    CHECK(bsz == sizeof(payload) - 1 && memcmp(bp, payload, bsz) == 0, "R1#4 D3DReadFileToBlob content");
+                    ((ULONG (WINAPI *)(void *))bvt[2])(blob);
+                }
+                DeleteFileW(path);
+            }
+        }
+    }
 }
 
 int main(void)

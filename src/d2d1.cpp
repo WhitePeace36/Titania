@@ -666,7 +666,8 @@ HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 g
     if (!tt_mem_readable(s, sbytes)) return E_INVALIDARG;
     auto *g = new (std::nothrow) GradientStops(f);
     if (!g) return E_OUTOFMEMORY;
-    g->stops.assign(s, s + n);
+    if (!g->stops.resize(n)) { g->Release(); return E_OUTOFMEMORY; }
+    memcpy(g->stops.data(), s, sbytes);
     std::stable_sort(g->stops.begin(), g->stops.end(), [](const D2D1_GRADIENT_STOP &a, const D2D1_GRADIENT_STOP &b) {
         bool na = std::isnan(a.position), nb = std::isnan(b.position);
         if (na != nb) return nb;

@@ -320,7 +320,7 @@ bool load()
 
 /* ---- Windows-path file access through kernel32 ---- */
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-bool read_file(const std::u16string &path, std::vector<char> &out, DWORD *err)
+bool read_file(const std::u16string &path, tt::TryBuf &out, DWORD *err)
 {
     auto cf = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
     auto rf = k32<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("ReadFile");
@@ -330,15 +330,43 @@ bool read_file(const std::u16string &path, std::vector<char> &out, DWORD *err)
     HANDLE h = cf((const WCHAR *)path.c_str(), 0x80000000 /* GENERIC_READ */, 1 /* SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) { *err = gle(); return false; }
     int64_t s = 0;
-    bool ok = sz(h, &s) && s < 0x40000000;
-    if (ok) {
-        out.resize((size_t)s);
-        DWORD got = 0;
-        ok = out.empty() || (rf(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
+    out.drop_front(out.size());
+    bool ok = sz(h, &s) && s >= 0 && (uint64_t)s <= (uint64_t)SIZE_MAX;
+    if (!ok) {
+        DWORD e = gle();
+        *err = e ? e : (s < 0 ? 1u /* ERROR_INVALID_FUNCTION */ : 8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        ch(h);
+        return false;
     }
-    if (!ok) *err = gle() ? gle() : 1 /* ERROR_INVALID_FUNCTION */;
+    if (s > 0) {
+        constexpr size_t CHUNK = 65536u;
+        char *buf = (char *)malloc(CHUNK);
+        if (!buf) { *err = 8u /* ERROR_NOT_ENOUGH_MEMORY */; ch(h); return false; }
+        uint64_t rem = (uint64_t)s;
+        while (rem > 0) {
+            DWORD want = rem > CHUNK ? (DWORD)CHUNK : (DWORD)rem;
+            DWORD got = 0;
+            if (!rf(h, buf, want, &got, nullptr) || !got) {
+                DWORD e = gle();
+                *err = e ? e : 1u;
+                free(buf);
+                out.drop_front(out.size());
+                ch(h);
+                return false;
+            }
+            if (!out.append(buf, got)) {
+                *err = 8u /* ERROR_NOT_ENOUGH_MEMORY */;
+                free(buf);
+                out.drop_front(out.size());
+                ch(h);
+                return false;
+            }
+            rem -= got;
+        }
+        free(buf);
+    }
     ch(h);
-    return ok;
+    return true;
 }
 std::u16string dir_of(const std::u16string &p)
 {
@@ -351,7 +379,7 @@ bool absolute(const std::u16string &p) { return (p.size() > 1 && p[1] == u':') |
  * (the main file's directory for the first level), then in the current directory */
 struct std_include final : ID3DInclude_ {
     std::u16string base;
-    struct opened { std::vector<char> data; std::u16string dir; };
+    struct opened { tt::TryBuf data; std::u16string dir; bool empty_pad = false; };
     std::vector<opened *> files;
     HRESULT WINAPI Open(int type, const char *name, const void *parent, const void **data, UINT *bytes) override
     {
@@ -374,11 +402,16 @@ struct std_include final : ID3DInclude_ {
                 return hr_from_win32(err);
             }
         }
+        if (o->data.size() > UINT32_MAX) { delete o; return E_OUTOFMEMORY_; }
         o->dir = dir_of((used_fallback || abs_n) ? n : path);
-        if (o->data.empty()) o->data.push_back(0);                 /* a non-null pointer for an empty file */
+        if (o->data.size() == 0) {
+            char z = 0;
+            if (!o->data.append(&z, 1)) { delete o; return E_OUTOFMEMORY_; }   /* a non-null pointer for an empty file */
+            o->empty_pad = true;
+        }
         files.push_back(o);
         *data = o->data.data();
-        *bytes = (UINT)o->data.size() - (o->data.size() == 1 && !o->data[0] ? 1 : 0);
+        *bytes = o->empty_pad ? 0u : (UINT)o->data.size();
         return S_OK;
     }
     HRESULT WINAPI Close(const void *data) override
@@ -1141,26 +1174,28 @@ bool snapshot_macros(const SHADER_MACRO *defs, std::vector<std::string> &strs, s
     out.clear();
     if (!defs) return true;
     struct pair_idx { size_t n, d; bool has_d; };
-    std::vector<pair_idx> idx;
-    bool term = false;
-    for (size_t i = 0; i < 4096u; i++) {
+    tt::TryBuf idx_buf;
+    size_t count = 0;
+    for (size_t i = 0; ; i++) {
         SHADER_MACRO m{};
         if (!tt_peek_copy(&m, defs + i, sizeof(m))) return false;
-        if (!m.Name) { term = true; break; }
+        if (!m.Name) break;
         std::string ns, ds;
-        if (!tt_read_guest_astr(m.Name, ns, 4096)) return false;
+        if (!tt_read_guest_astr(m.Name, ns, SIZE_MAX)) return false;
         bool has_d = m.Definition != nullptr;
-        if (has_d && !tt_read_guest_astr(m.Definition, ds, 65536)) return false;
+        if (has_d && !tt_read_guest_astr(m.Definition, ds, SIZE_MAX)) return false;
         size_t ni = strs.size();
         strs.push_back(std::move(ns));
         size_t di = 0;
         if (has_d) { di = strs.size(); strs.push_back(std::move(ds)); }
-        idx.push_back({ ni, di, has_d });
+        pair_idx pi{ ni, di, has_d };
+        if (!idx_buf.append(&pi, sizeof pi)) return false;
+        count++;
     }
-    if (!term) return false;
-    out.reserve(idx.size() + 1);
-    for (const auto &p : idx)
-        out.push_back({ strs[p.n].c_str(), p.has_d ? strs[p.d].c_str() : nullptr });
+    const auto *idx = (const pair_idx *)idx_buf.data();
+    out.reserve(count + 1);
+    for (size_t i = 0; i < count; i++)
+        out.push_back({ strs[idx[i].n].c_str(), idx[i].has_d ? strs[idx[i].d].c_str() : nullptr });
     out.push_back({ nullptr, nullptr });
     return true;
 }
@@ -1381,23 +1416,32 @@ bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out)
     uint32_t total = rd32(d + 24), count = rd32(d + 28);
     if (total < 32 || total > n || count > (total - 32) / 12) return false;
     uint32_t hdr_end = 32u + 4u * count;
-    std::vector<std::pair<uint32_t, uint32_t>> spans;
-    size_t pre = count < 256u ? count : 256u;
-    spans.reserve(pre);
-    out.reserve(pre);
+    struct span_pair { uint32_t first, second; };
+    size_t spans_bytes = 0;
+    if (count && !tt::checked_mul((size_t)count, sizeof(span_pair), &spans_bytes)) return false;
+    std::unique_ptr<span_pair[]> spans(count ? new (std::nothrow) span_pair[count] : nullptr);
+    if (count && !spans) return false;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t off = rd32(d + 32 + 4 * i);
-        if (off < hdr_end || off > total - 8) { out.clear(); return false; }
+        if (off < hdr_end || off > total - 8) return false;
         uint32_t sz = rd32(d + off + 4);
-        if (sz > total - 8 - off) { out.clear(); return false; }
-        spans.push_back({ off, off + 8u + sz });
-        out.push_back({ rd32(d + off), d + off + 8, sz });
+        if (sz > total - 8 - off) return false;
+        spans[i] = { off, off + 8u + sz };
     }
-    if (spans.size() > 1) {
-        std::sort(spans.begin(), spans.end());
-        for (size_t i = 1; i < spans.size(); i++) {
-            if (spans[i].first < spans[i - 1].second) { out.clear(); return false; }
+    if (count > 1) {
+        std::sort(spans.get(), spans.get() + count, [](const span_pair &a, const span_pair &b) {
+            return a.first < b.first || (a.first == b.first && a.second < b.second);
+        });
+        for (uint32_t i = 1; i < count; i++) {
+            if (spans[i].first < spans[i - 1].second) return false;
         }
+    }
+    spans.reset();
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off = rd32(d + 32 + 4 * i);
+        uint32_t sz = rd32(d + off + 4);
+        out.push_back({ rd32(d + off), d + off + 8, sz });
     }
     return true;
 }
@@ -1720,7 +1764,7 @@ static WINAPI HRESULT tt_D3DCompileFromFile(const WCHAR *file, const SHADER_MACR
     if (!file || !target || !shader) return E_INVALIDARG_;
     struct CompileFileCtx {
         std::u16string wfile;
-        std::vector<char> src;
+        tt::TryBuf src;
         std::string name;
     };
     auto *ctx = new (std::nothrow) CompileFileCtx();
@@ -1779,7 +1823,7 @@ static WINAPI HRESULT tt_D3DSetBlobPart(const void *d, SIZE_T n, int part, UINT 
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
     if (part != BLOB_PRIVATE_DATA) return E_NOTIMPL;
-    if (flags || (!data && size) || size > 0x7fffffff) return E_INVALIDARG_;
+    if (flags || (!data && size) || size > UINT32_MAX) return E_INVALIDARG_;
     DxbcBuf part_snap;
     HRESULT snap_hr = E_INVALIDARG_;
     if (size && !snapshot_guest_bytes(data, size, part_snap, &snap_hr)) return snap_hr;
@@ -1836,13 +1880,13 @@ static WINAPI HRESULT tt_D3DReadFileToBlob(const WCHAR *file, ID3DBlob_ **out)
     if (out && !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     std::u16string wfile;
     if (!tt_read_guest_wstr(file, wfile, 32768)) return E_INVALIDARG_;
-    std::vector<char> data;
+    tt::TryBuf data;
     DWORD e = 0;
     if (!read_file(wfile, data, &e)) return hr_from_win32(e);
     if (!out) return E_INVALIDARG_;
     *out = nullptr;
     HRESULT hr = tt_D3DCreateBlob(data.size(), out);
-    if (hr == S_OK && !data.empty()) memcpy((*out)->GetBufferPointer(), data.data(), data.size());
+    if (hr == S_OK && data.size()) memcpy((*out)->GetBufferPointer(), data.data(), data.size());
     return hr;
 }
 static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, BOOL overwrite)
@@ -1996,12 +2040,26 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
     if (inflateInit(&zs) != Z_OK) return E_FAIL_;
     struct inflate_guard { z_stream *z; ~inflate_guard() { inflateEnd(z); } } ig{ &zs };
 
+    auto inflate_chunk_limit = []() -> uInt {
+        static uInt cached = 0;
+        if (!cached) {
+            const char *v = getenv("TITANIA_TEST_HOOKS");
+            if (v && v[0] == '1') {
+                const char *c = getenv("TITANIA_TEST_D3DC_INFLATE_CHUNK");
+                unsigned long n = c ? strtoul(c, nullptr, 10) : 0;
+                if (n > 0 && n <= 0x40000000u) return (uInt)n;
+            }
+            cached = 0x40000000u;
+        }
+        return cached;
+    };
+    uInt max_chunk = inflate_chunk_limit();
     size_t out_len = 0;
     int zret = Z_OK;
     while (true) {
         if (zs.avail_in == 0 && in_pos < comp_size) {
             size_t rem_in = comp_size - in_pos;
-            uInt chunk_in = rem_in > 0x40000000u ? 0x40000000u : (uInt)rem_in;
+            uInt chunk_in = rem_in > max_chunk ? max_chunk : (uInt)rem_in;
             zs.next_in = (Bytef *)(comp_buf.p + in_pos);
             zs.avail_in = chunk_in;
             in_pos += chunk_in;
@@ -2012,8 +2070,10 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
                 zs.next_out = &extra;
                 zs.avail_out = 1;
                 zret = inflate(&zs, Z_NO_FLUSH);
-                if (zret != Z_STREAM_END || zs.avail_out != 1) return E_FAIL_;
-                break;
+                if (zs.avail_out != 1) return E_FAIL_;
+                if (zret == Z_STREAM_END) break;
+                if (zret == Z_OK && zs.avail_in == 0 && in_pos < comp_size) continue;
+                return E_FAIL_;
             }
             size_t new_cap = (cap > uncomp_size / 2) ? uncomp_size : cap * 2;
             unsigned char *np = (unsigned char *)realloc(payload.p, new_cap);
@@ -2022,7 +2082,7 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
             cap = new_cap;
         }
         size_t rem_out = cap - out_len;
-        uInt chunk_out = rem_out > 0x40000000u ? 0x40000000u : (uInt)rem_out;
+        uInt chunk_out = rem_out > max_chunk ? max_chunk : (uInt)rem_out;
         zs.next_out = payload.p + out_len;
         zs.avail_out = chunk_out;
         zret = inflate(&zs, Z_NO_FLUSH);
@@ -2458,7 +2518,7 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
              desc.ConstantBuffers, desc.GlobalVariables, desc.Techniques);
     text += buf;
 
-    UINT n_cbs = std::min(desc.ConstantBuffers, 65536u);
+    UINT n_cbs = desc.ConstantBuffers;
     if (n_cbs && tt_probe_com_slots(effect, { 7 }, false)) {
         for (UINT i = 0; i < n_cbs; i++) {
             ID3D10EffectConstantBuffer_ *cb = nullptr;
@@ -2484,7 +2544,7 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
                 if (ty_valid) ty_hr = ty->GetDesc(&es->td);
             }
             if (ty_valid && ty_hr >= 0 && tt_probe_com_slots(cb, { 5 }, false)) {
-                UINT n_mem = std::min(es->td.Members, 65536u);
+                UINT n_mem = es->td.Members;
                 for (UINT m = 0; m < n_mem; m++) {
                     ID3D10EffectVariable_ *mv = nullptr;
                     { tt::AppCall app; mv = cb->GetMemberByIndex(m); }
@@ -2521,7 +2581,7 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
         }
     }
 
-    UINT n_globs = std::min(desc.GlobalVariables, 65536u);
+    UINT n_globs = desc.GlobalVariables;
     if (n_globs && tt_probe_com_slots(effect, { 9 }, false)) {
         for (UINT i = 0; i < n_globs; i++) {
             ID3D10EffectVariable_ *v = nullptr;
@@ -2561,7 +2621,7 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
     }
     if (desc.GlobalVariables) text += '\n';
 
-    UINT n_techs = std::min(desc.Techniques, 65536u);
+    UINT n_techs = desc.Techniques;
     if (n_techs && tt_probe_com_slots(effect, { 12 }, false)) {
         for (UINT t = 0; t < n_techs; t++) {
             ID3D10EffectTechnique_ *tech = nullptr;
@@ -2576,7 +2636,7 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
             text += "technique10 ";
             text += safe_effect_str(tdesc.Name, "<unnamed>");
             text += "\n{\n";
-            UINT n_passes = std::min(tdesc.Passes, 65536u);
+            UINT n_passes = tdesc.Passes;
             if (n_passes && tt_probe_com_slots(tech, { 4 }, false)) {
                 for (UINT p = 0; p < n_passes; p++) {
                     ID3D10EffectPass_ *pass = nullptr;
