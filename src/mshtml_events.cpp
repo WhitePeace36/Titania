@@ -9,6 +9,7 @@
 #include "util/call_refs.h"
 #include "util/ascii.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/locked_copy.h"
 
 #include <pthread.h>
@@ -405,15 +406,42 @@ static void set_ev_dispatch_depth(int d)
     if (g_ev_depth_key_ok) pthread_setspecific(g_ev_depth_key, (void *)(uintptr_t)d);
 }
 
+template <class Obj>
+struct EvSelfPin {
+    Obj *p_;
+    tt::UnwindUndo undo_;
+    __attribute__((always_inline)) explicit EvSelfPin(Obj *p)
+        : p_(p), undo_(p, [](void *x) { static_cast<Obj *>(x)->Release(); })
+    {
+        p_->AddRef();
+    }
+    __attribute__((always_inline)) ~EvSelfPin()
+    {
+        undo_.end();
+        p_->Release();
+    }
+    EvSelfPin(const EvSelfPin &) = delete;
+    EvSelfPin &operator=(const EvSelfPin &) = delete;
+};
+
 static HRESULT qi_com_box(const tt::ComBox<tt::IUnknown> &box, const GUID &iid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     tt::IUnknown *raw = box.get();
     if (!raw || !tt_probe_com_iface(raw)) return S_OK;
+    void *out_p = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = raw->QueryInterface(iid, ppv); }
-    if (hr < 0) { *ppv = nullptr; return S_OK; }
+    { tt::AppCall app; hr = raw->QueryInterface(iid, &out_p); }
+    if (hr < 0) {
+        void *z = nullptr;
+        tt_poke_copy(ppv, &z, sizeof(z));
+        return S_OK;
+    }
+    if (!tt_poke_copy(ppv, &out_p, sizeof(out_p))) {
+        tt::com_release_safe(static_cast<tt::IUnknown *>(out_p));
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1510,10 +1538,11 @@ HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev
     if (!box) return E_OUTOFMEMORY;
     auto rem = EvRemovedPtr::create();
     if (!rem) return E_OUTOFMEMORY;
+    VARIANT_BOOL vt = VARIANT_TRUE;
+    if (pfResult && !tt_poke_copy(pfResult, &vt, sizeof(vt))) return E_POINTER;
     pthread_mutex_lock(&st->mu_);
     st->attached_.push_back(AttachedHandler{ key, std::move(box), std::move(rem) });
     pthread_mutex_unlock(&st->mu_);
-    if (pfResult) *pfResult = VARIANT_TRUE;
     return S_OK;
 }
 
@@ -1604,7 +1633,10 @@ HRESULT tt_mshtml_ev_cp_advise(const std::shared_ptr<EventTargetStore> &st, cons
     DWORD ck = ++st->next_cookie_;
     st->cp_sinks_.push_back(CpSinkEntry{ ck, diid, takes_event_arg, std::move(box) });
     pthread_mutex_unlock(&st->mu_);
-    if (cookie) *cookie = ck;
+    if (cookie && !tt_poke_copy(cookie, &ck, sizeof(ck))) {
+        tt_mshtml_ev_cp_unadvise(st, ck);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1650,14 +1682,17 @@ public:
     }
     HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) override
     {
+        EvSelfPin<StoreConnPointObj> self_pin(this);
         return qi_com_box(owner_, IID_IConnectionPointCont_ev, ppCPC);
     }
     HRESULT WINAPI Advise(tt::IUnknown *sink, DWORD *cookie) override
     {
+        EvSelfPin<StoreConnPointObj> self_pin(this);
         return tt_mshtml_ev_cp_advise(st_, diid_, takes_ev_, sink, cookie);
     }
     HRESULT WINAPI Unadvise(DWORD cookie) override
     {
+        EvSelfPin<StoreConnPointObj> self_pin(this);
         return tt_mshtml_ev_cp_unadvise(st_, cookie);
     }
     HRESULT WINAPI EnumConnections(void **ppEnum) override
@@ -1740,7 +1775,11 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
     }
     auto *obj = new (std::nothrow) HtmlEventObj(std::move(d));
     if (!obj) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLEventObj_ev *>(obj);
+    void *out_p = static_cast<IHTMLEventObj_ev *>(obj);
+    if (!tt_poke_copy(ppv, &out_p, sizeof(out_p))) {
+        obj->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2358,7 +2397,8 @@ HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
         tt_mshtml_event_set_src_and_target(ev, chain[0].this_disp, chain[0].this_disp);
 
     bool not_cancelled = tt_mshtml_dispatch_event(ev, chain, host, true, ie9);
-    if (pfCancelled) *pfCancelled = not_cancelled ? VARIANT_TRUE : VARIANT_FALSE;
+    VARIANT_BOOL vb = not_cancelled ? VARIANT_TRUE : VARIANT_FALSE;
+    if (pfCancelled && !tt_poke_copy(pfCancelled, &vb, sizeof(vb))) return E_POINTER;
     return S_OK;
 }
 
@@ -2391,7 +2431,8 @@ HRESULT tt_mshtml_dispatch_dom_event_on_chain(const std::vector<EventChainNode> 
     if (!chain.empty())
         tt_mshtml_event_set_src_and_target(ev, chain[0].this_disp, chain[0].this_disp);
     bool not_cancelled = tt_mshtml_dispatch_event(ev, chain, host, false, ie9);
-    if (pfResult) *pfResult = not_cancelled ? VARIANT_TRUE : VARIANT_FALSE;
+    VARIANT_BOOL vb = not_cancelled ? VARIANT_TRUE : VARIANT_FALSE;
+    if (pfResult && !tt_poke_copy(pfResult, &vb, sizeof(vb))) return E_POINTER;
     return S_OK;
 }
 

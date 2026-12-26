@@ -5,6 +5,7 @@
 #include "mshtml_internal.h"
 #include "util/ascii.h"
 #include "util/str_conv.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/disp_result.h"
@@ -2434,7 +2435,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
                 DISPPARAMS empty{};
                 DISPPARAMS *use_dp = (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS))) ? pdp : &empty;
-                static const GUID kNull{};
+                GUID kNull{};
                 HRESULT hr;
                 { tt::AppCall app; hr = (*bh)->v.pdispVal->Invoke(0, kNull, lcid, 1 /* DISPATCH_METHOD */, use_dp, res, pei, nullptr); }
                 bh_u.end();
@@ -2492,7 +2493,13 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (sdp.cArgs >= 3) lang_v = args[sdp.cArgs - 3];
             LONG tid = 0;
             HRESULT hr = schedule_timer_var(&expr, msec, (id == 1183), &tid, (sdp.cArgs >= 3) ? &lang_v : nullptr);
-            if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = tid; }
+            if (hr >= 0 && res) {
+                VARIANT v{}; tt_VariantInit(&v); v.vt = VT_I4; v.lVal = tid;
+                if (!tt_poke_copy(res, &v, sizeof(v))) {
+                    tt_mshtml_window_clear_timer(tid);
+                    return E_POINTER;
+                }
+            }
             return hr;
         }
         if ((id == 1182 || id == 1184) && is_call) { /* clearTimeout / clearInterval */
@@ -2556,7 +2563,10 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             HRESULT hr = (id == 1197) ? win3_.attachEvent(be, cb, &ok_vb) : win3_.detachEvent(be, cb);
             be_u.end();
             if (be) tt_SysFreeString(be);
-            if (id == 1197 && hr >= 0 && res) { res->vt = VT_BOOL; res->boolVal = ok_vb; }
+            if (id == 1197 && hr >= 0 && res) {
+                VARIANT v{}; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = ok_vb;
+                if (!tt_poke_copy(res, &v, sizeof(v))) return E_POINTER;
+            }
             return hr;
         }
         if (id == 1193 && is_call) { /* getComputedStyle(elt[, pseudo]) */
@@ -2567,8 +2577,13 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                       : ((velt.vt == VT_UNKNOWN) ? static_cast<void *>(velt.punkVal) : nullptr);
             void *st = nullptr;
             HRESULT hr = win7_.getComputedStyle(elt, nullptr, &st);
-            if (hr >= 0 && st && res) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(st); }
-            else if (st) static_cast<tt::IUnknown *>(st)->Release();
+            if (hr >= 0 && st && res) {
+                VARIANT v{}; tt_VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = static_cast<IDispatch *>(st);
+                if (!tt_poke_copy(res, &v, sizeof(v))) {
+                    static_cast<tt::IUnknown *>(st)->Release();
+                    return E_POINTER;
+                }
+            } else if (st) static_cast<tt::IUnknown *>(st)->Release();
             return hr;
         }
 
@@ -2623,7 +2638,15 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (id == 1172) {
                 IDispatch *ext = nullptr;
                 HRESULT hr = get_external(&ext);
-                if (hr >= 0) { if (ext) { res->vt = VT_DISPATCH; res->pdispVal = ext; } else res->vt = VT_NULL; }
+                if (hr >= 0) {
+                    VARIANT v{}; tt_VariantInit(&v);
+                    if (ext) { v.vt = VT_DISPATCH; v.pdispVal = ext; }
+                    else v.vt = VT_NULL;
+                    if (!tt_poke_copy(res, &v, sizeof(v))) {
+                        if (ext) tt::com_release_safe(ext);
+                        return E_POINTER;
+                    }
+                }
                 return hr;
             }
             if (id == 1173) {
@@ -2870,6 +2893,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         auto *h = lock_host();
         if (!h) return E_FAIL;
         uintptr_t tok = h->host_get_doc_token();
+        h->host_release_inner();
         HRESULT hr = E_INVALIDARG;
         if (expr->vt == VT_DISPATCH && expr->pdispVal) {
             hr = tt_mshtml_window_set_timer(tok, expr->pdispVal, msec, is_interval, out_id);
@@ -2881,7 +2905,6 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 hr = tt_mshtml_window_set_code_timer(tok, code, lang, msec, is_interval, out_id);
             }
         }
-        h->host_release_inner();
         return hr;
     }
 
@@ -3045,6 +3068,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         HRESULT WINAPI get_styleMedia(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI put_performance(VARIANT v) override
         {
+            WinSelfPin self_pin(o_);
             HRESULT hr = S_OK;
             auto box = VariantBox::copy_from(v, &hr);
             if (!box) return hr;
@@ -3243,6 +3267,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         HRESULT WINAPI IsEqualObject(tt::IUnknown *punk) override
         {
             if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
+            WinSelfPin self_pin(o_);
             tt::IUnknown *other_sp = nullptr;
             HRESULT hr = E_NOINTERFACE;
             { tt::AppCall app; hr = punk->QueryInterface(IID_IServiceProvider_loc, reinterpret_cast<void **>(&other_sp)); }
@@ -3440,7 +3465,27 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) {
+            tt::CallRefs refs;
+            if (host_ && !weak_host_) {
+                IMshtmlDocumentHost *h = host_;
+                host_ = nullptr;
+                refs.hold(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release(); });
+            }
+            if (ev_store_) {
+                if (auto *p = new (std::nothrow) std::shared_ptr<EventTargetStore>(std::move(ev_store_)))
+                    refs.hold(p, [](void *x) { delete static_cast<std::shared_ptr<EventTargetStore> *>(x); });
+            }
+            if (!expandos_.empty()) {
+                if (auto *v = new (std::nothrow) std::vector<WinExpando>(std::move(expandos_)))
+                    refs.hold(v, [](void *x) { delete static_cast<std::vector<WinExpando> *>(x); });
+            }
+            if (custom_perf_) {
+                if (auto *p = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(custom_perf_)))
+                    refs.hold(p, [](void *x) { delete static_cast<std::shared_ptr<VariantBox> *>(x); });
+            }
+            delete this;
+        }
         return (ULONG)r;
     }
 
@@ -3759,6 +3804,7 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
+        WinSelfPin self_pin(this);
         auto *h = lock_host();
         if (!h) return S_OK;
         tt::UnwindUndo h_u(h, [](void *x) { static_cast<IMshtmlDocumentHost *>(x)->host_release_inner(); });
@@ -3768,13 +3814,27 @@ public:
         h->host_release_inner();
         if (got < 0 || !uih) return S_OK;
         tt::UnwindUndo uih_u(uih, [](void *x) { tt::com_release_safe(static_cast<IDocHostUIHandler_loc *>(x)); });
+        IDispatch *ext = nullptr;
         HRESULT hr = E_FAIL;
         if (tt_probe_com_slots(uih, {15})) {
-            tt::AppCall app; hr = uih->GetExternal(p);
+            tt::AppCall app; hr = uih->GetExternal(&ext);
         }
+        tt::UnwindUndo ext_u(ext, [](void *x) { if (x) tt::com_release_safe(static_cast<IDispatch *>(x)); });
         uih_u.end();
         tt::com_release_safe(uih);
-        if (hr == E_NOINTERFACE) { *p = nullptr; return S_OK; }
+        if (hr == E_NOINTERFACE) {
+            ext_u.end();
+            IDispatch *z = nullptr;
+            return tt_poke_copy(p, &z, sizeof(z)) ? S_OK : E_POINTER;
+        }
+        if (hr >= 0) {
+            if (!tt_poke_copy(p, &ext, sizeof(ext))) {
+                ext_u.end();
+                if (ext) tt::com_release_safe(ext);
+                return E_POINTER;
+            }
+        }
+        ext_u.end();
         return hr;
     }
 

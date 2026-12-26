@@ -15507,3 +15507,10 @@ src/uiautomation.cpp      ^test_h16k_dw_1440\b
 src/richedit.cpp          ^test_h16k_dw_1440\b
 src/gdiplus.cpp           ^test_h16k_dw_1440\b
 src/gdiplus_metafile.cpp  ^test_h16k_dw_1440\b
+# test_h16l_dom_1440: Hunt-16 P5B MSHTML DOM/Doc/Events/Location/XHR (H16L-18/23)
+src/mshtml_dom.cpp                   ^test_h16l_dom_1440\b
+src/mshtml_doc.cpp                   ^test_h16l_dom_1440\b
+src/mshtml_events.cpp                ^test_h16l_dom_1440\b
+src/mshtml_location.cpp              ^test_h16l_dom_1440\b
+src/mshtml_xhr.cpp                   ^test_h16l_dom_1440\b
+tests/test_h16l_dom_1440.c           ^test_h16l_dom_1440\b

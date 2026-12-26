@@ -4,8 +4,10 @@
  * HTTP engine (src/http.cpp) with apartment-thread HWND_MESSAGE event dispatch.
  */
 #include "mshtml_internal.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/take_msg.h"
 #include "http.h"
 #include "util/ascii.h"
@@ -736,6 +738,7 @@ HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec
     if (!set_timer) return E_FAIL;
 
     auto box = tt::ComBox<IDispatch>::retain(cb);
+    if (!box) return E_OUTOFMEMORY;
     LONG id = 0;
     pthread_mutex_lock(&g_mshtml_timer_mu);
     id = ++g_next_mshtml_timer_id;
@@ -748,7 +751,10 @@ HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec
         tt_mshtml_window_clear_timer(id);
         return E_FAIL;
     }
-    if (out_id) *out_id = id;
+    if (out_id && !tt_poke_copy(out_id, &id, sizeof(id))) {
+        tt_mshtml_window_clear_timer(id);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1252,9 +1258,24 @@ static HRESULT get_handler_var(pthread_mutex_t &mu, const tt::ComBox<IDispatch> 
         p->vt = VT_NULL;
         return S_OK;
     }
-    tt::com_addref_safe(d);
-    p->vt = VT_DISPATCH;
-    p->pdispVal = d;
+    if (!tt::com_addref_safe(d)) {
+        sh_u.end();
+        delete sh;
+        VARIANT out{};
+        tt_VariantInit(&out);
+        out.vt = VT_NULL;
+        return tt_poke_copy(p, &out, sizeof(out)) ? S_OK : E_POINTER;
+    }
+    VARIANT out{};
+    tt_VariantInit(&out);
+    out.vt = VT_DISPATCH;
+    out.pdispVal = d;
+    if (!tt_poke_copy(p, &out, sizeof(out))) {
+        tt::com_release_safe(d);
+        sh_u.end();
+        delete sh;
+        return E_POINTER;
+    }
     sh_u.end();
     delete sh;
     return S_OK;
@@ -1401,7 +1422,7 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
             *p = tt::locked_copy(o_->mu_, o_->timeout_ms_);
             return S_OK;
         }
-        HRESULT WINAPI put_ontimeout(VARIANT v) override { return set_handler_var(o_->mu_, o_->ontimeout_, v); }
+        HRESULT WINAPI put_ontimeout(VARIANT v) override { SelfPin<HtmlXhrObj> pin(o_); return set_handler_var(o_->mu_, o_->ontimeout_, v); }
         HRESULT WINAPI get_ontimeout(VARIANT *p) override { return get_handler_var(o_->mu_, o_->ontimeout_, p); }
     };
 
@@ -1650,7 +1671,23 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) {
+            tt::CallRefs refs;
+            auto hold_box = [&](tt::ComBox<IDispatch> &box) {
+                if (!box) return;
+                if (auto *b = new (std::nothrow) tt::ComBox<IDispatch>()) {
+                    b->swap(box);
+                    refs.hold(b, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
+                }
+            };
+            if (IMshtmlDocumentHost *h = host_) {
+                host_ = nullptr;
+                refs.hold(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release(); });
+            }
+            hold_box(ontimeout_);
+            hold_box(onreadystatechange_);
+            delete this;
+        }
         return (ULONG)r;
     }
 
@@ -1802,7 +1839,9 @@ public:
 
         IDispatch *xml_disp = nullptr;
         HRESULT hr = E_FAIL;
-        { tt::AppCall ac; hr = cci(&CLSID_DOMDocument_x, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IXMLDOMDocument_x, (void **)&xml_disp); }
+        GUID clsid_dom = CLSID_DOMDocument_x;
+        GUID iid_xml = IID_IXMLDOMDocument_x;
+        { tt::AppCall ac; hr = cci(&clsid_dom, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &iid_xml, (void **)&xml_disp); }
         if (hr < 0 || !xml_disp) return hr < 0 ? hr : E_FAIL;
         tt::UnwindUndo xml_u(xml_disp, [](void *x) { tt::com_release_safe(static_cast<IDispatch *>(x)); });
         if (!tt_probe_com_slots(xml_disp, {5, 6})) {
@@ -1814,12 +1853,14 @@ public:
         /* Match IE/Win11: enable full IObjectSafety options on responseXML document */
         IObjectSafety_x *safety = nullptr;
         HRESULT sqhr = E_NOINTERFACE;
-        { tt::AppCall ac; sqhr = xml_disp->QueryInterface(IID_IObjectSafety_x, (void **)&safety); }
+        GUID iid_os = IID_IObjectSafety_x;
+        { tt::AppCall ac; sqhr = xml_disp->QueryInterface(iid_os, (void **)&safety); }
         if (sqhr >= 0 && safety) {
             tt::UnwindUndo saf_u(safety, [](void *x) { tt::com_release_safe(static_cast<IObjectSafety_x *>(x)); });
             if (tt_probe_com_slots(safety, {4})) {
                 constexpr DWORD kAllSafe = 0x0bu; /* UNTRUSTED_CALLER | UNTRUSTED_DATA | USES_SECURITY_MANAGER */
-                { tt::AppCall ac; safety->SetInterfaceSafetyOptions(IID_IDispatch_x, kAllSafe, kAllSafe); }
+                GUID iid_disp = IID_IDispatch_x;
+                { tt::AppCall ac; safety->SetInterfaceSafetyOptions(iid_disp, kAllSafe, kAllSafe); }
             }
             saf_u.end();
             tt::com_release_safe(safety);
@@ -1834,12 +1875,26 @@ public:
         }
         if (xml_bstr) {
             tt::UnwindUndo bstr_u(xml_bstr, [](void *x) { tt_SysFreeString(static_cast<BSTR>(x)); });
-            static const WCHAR kLoadXml[] = { 'l','o','a','d','X','M','L', 0 };
-            WCHAR *nm = const_cast<WCHAR *>(kLoadXml);
+            struct LoadXmlStage {
+                GUID null_g;
+                WCHAR name[8];
+                WCHAR *nm;
+            };
+            auto *stage = static_cast<LoadXmlStage *>(tt_heap_alloc(sizeof(LoadXmlStage), true));
+            if (!stage) {
+                bstr_u.end();
+                tt_SysFreeString(xml_bstr);
+                xml_u.end();
+                tt::com_release_safe(xml_disp);
+                return E_OUTOFMEMORY;
+            }
+            static constexpr WCHAR kLoadXml[8] = { 'l','o','a','d','X','M','L', 0 };
+            memcpy(stage->name, kLoadXml, sizeof(kLoadXml));
+            stage->nm = stage->name;
+            tt::UnwindUndo stage_u(stage, [](void *x) { tt_heap_free(x); });
             DISPID did = -1;
-            static const GUID kNullG = {};
             HRESULT ghr = DISP_E_UNKNOWNNAME;
-            { tt::AppCall ac; ghr = xml_disp->GetIDsOfNames(kNullG, &nm, 1, 0, &did); }
+            { tt::AppCall ac; ghr = xml_disp->GetIDsOfNames(stage->null_g, &stage->nm, 1, 0, &did); }
             if (ghr >= 0) {
                 VARIANT arg;
                 tt_VariantInit(&arg);
@@ -1850,14 +1905,20 @@ public:
                 dp.cArgs = 1;
                 VARIANT vres;
                 tt_VariantInit(&vres);
-                { tt::AppCall ac; xml_disp->Invoke(did, kNullG, 0, kDispMethod, &dp, &vres, nullptr, nullptr); }
+                { tt::AppCall ac; xml_disp->Invoke(did, stage->null_g, 0, kDispMethod, &dp, &vres, nullptr, nullptr); }
                 tt_VariantClear(&vres);
             }
+            stage_u.end();
+            tt_heap_free(stage);
             bstr_u.end();
             tt_SysFreeString(xml_bstr);
         }
+        if (!tt_poke_copy(p, &xml_disp, sizeof(xml_disp))) {
+            xml_u.end();
+            tt::com_release_safe(xml_disp);
+            return E_POINTER;
+        }
         xml_u.end();
-        *p = xml_disp;
         return S_OK;
     }
 
@@ -1891,7 +1952,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI put_onreadystatechange(VARIANT v) override { return set_handler_var(mu_, onreadystatechange_, v); }
+    HRESULT WINAPI put_onreadystatechange(VARIANT v) override { SelfPin<HtmlXhrObj> pin(this); return set_handler_var(mu_, onreadystatechange_, v); }
     HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return get_handler_var(mu_, onreadystatechange_, p); }
 
     HRESULT WINAPI abort() override
@@ -2598,7 +2659,25 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
+        if (r == 0) {
+            tt::CallRefs refs;
+            auto hold_box = [&](tt::ComBox<IDispatch> &box) {
+                if (!box) return;
+                if (auto *b = new (std::nothrow) tt::ComBox<IDispatch>()) {
+                    b->swap(box);
+                    refs.hold(b, [](void *p) { delete static_cast<tt::ComBox<IDispatch> *>(p); });
+                }
+            };
+            if (IMshtmlDocumentHost *h = host_) {
+                host_ = nullptr;
+                refs.hold(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release(); });
+            }
+            hold_box(onload_);
+            hold_box(ontimeout_);
+            hold_box(onerror_);
+            hold_box(onprogress_);
+            delete this;
+        }
         return (ULONG)r;
     }
 
@@ -2665,13 +2744,13 @@ public:
         *p = b;
         return S_OK;
     }
-    HRESULT WINAPI put_onprogress(VARIANT v) override { return set_handler_var(mu_, onprogress_, v); }
+    HRESULT WINAPI put_onprogress(VARIANT v) override { SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, onprogress_, v); }
     HRESULT WINAPI get_onprogress(VARIANT *p) override { return get_handler_var(mu_, onprogress_, p); }
-    HRESULT WINAPI put_onerror(VARIANT v) override { return set_handler_var(mu_, onerror_, v); }
+    HRESULT WINAPI put_onerror(VARIANT v) override { SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, onerror_, v); }
     HRESULT WINAPI get_onerror(VARIANT *p) override { return get_handler_var(mu_, onerror_, p); }
-    HRESULT WINAPI put_ontimeout(VARIANT v) override { return set_handler_var(mu_, ontimeout_, v); }
+    HRESULT WINAPI put_ontimeout(VARIANT v) override { SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, ontimeout_, v); }
     HRESULT WINAPI get_ontimeout(VARIANT *p) override { return get_handler_var(mu_, ontimeout_, p); }
-    HRESULT WINAPI put_onload(VARIANT v) override { return set_handler_var(mu_, onload_, v); }
+    HRESULT WINAPI put_onload(VARIANT v) override { SelfPin<HtmlXdrObj> pin(this); return set_handler_var(mu_, onload_, v); }
     HRESULT WINAPI get_onload(VARIANT *p) override { return get_handler_var(mu_, onload_, p); }
 
     HRESULT WINAPI abort() override

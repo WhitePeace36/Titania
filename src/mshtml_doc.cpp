@@ -12,6 +12,8 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
+#include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/locked_copy.h"
 #include "util/unwind_undo.h"
 
@@ -642,7 +644,13 @@ static HRESULT addref_guest_sp_dc(std::shared_ptr<tt::IUnknown> &&sp, tt::IUnkno
     tt::UnwindUndo kh_u(kh, [](void *p) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(p); });
     tt::IUnknown *raw = kh->get();
     { tt::AppCall app; raw->AddRef(); }
-    *out = raw;
+    bool ok = tt_poke_copy(out, &raw, sizeof(raw));
+    if (!ok) {
+        safe_guest_release_dc(raw);
+        kh_u.end();
+        delete kh;
+        return E_POINTER;
+    }
     kh_u.end();
     delete kh;
     return S_OK;
@@ -1032,7 +1040,7 @@ public:
                     tt::UnwindUndo bh_u(bh, [](void *p) { delete static_cast<std::shared_ptr<VariantBox> *>(p); });
                     DISPPARAMS empty{};
                     DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
-                    static const GUID kNull{};
+                    GUID kNull{};
                     HRESULT hr;
                     { tt::AppCall app; hr = (*bh)->v.pdispVal->Invoke(0, kNull, l, 1 /* DISPATCH_METHOD */, use_dp, vr, ei, ae); }
                     bh_u.end();
@@ -1261,6 +1269,7 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI SetBrowseContext(tt::IUnknown *bc) override
         {
+            UnwindHostPinDc pin(e_->host_);
             auto next = wrap_guest_unk(bc);
             std::shared_ptr<tt::IUnknown> old;
             pthread_mutex_lock(&e_->mu_); old = std::move(e_->browse_ctx_); e_->browse_ctx_ = std::move(next); pthread_mutex_unlock(&e_->mu_);
@@ -1302,6 +1311,7 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI SetInPlaceSite(tt::IUnknown *site) override
         {
+            UnwindHostPinDc pin(e_->host_);
             auto next = wrap_guest_unk(site);
             std::shared_ptr<tt::IUnknown> old;
             pthread_mutex_lock(&e_->mu_); old = std::move(e_->inplace_site_); e_->inplace_site_ = std::move(next); pthread_mutex_unlock(&e_->mu_);
@@ -1313,9 +1323,15 @@ public:
             *pp = nullptr;
             pthread_mutex_lock(&e_->mu_); auto k = e_->inplace_site_; pthread_mutex_unlock(&e_->mu_);
             if (k) return addref_guest_sp_dc(std::move(k), pp);
+            UnwindHostPinDc pin(e_->host_);
             static constexpr GUID IID_IOleInPlaceSite_l = { 0x00000119, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
-            if (e_->host_->host_get_client_site(IID_IOleInPlaceSite_l, reinterpret_cast<void **>(pp)) >= 0 && *pp)
-                return S_OK;
+            void *raw = nullptr;
+            if (e_->host_->host_get_client_site(IID_IOleInPlaceSite_l, &raw) >= 0 && raw) {
+                if (!tt_poke_copy(pp, &raw, sizeof(raw))) {
+                    safe_guest_release_dc(static_cast<tt::IUnknown *>(raw));
+                    return E_POINTER;
+                }
+            }
             return S_OK;
         }
         HRESULT WINAPI GetDocument(tt::IUnknown **pp) override { return e_->host_->host_qi_doc(IID_IUnknown, reinterpret_cast<void **>(pp)); }
@@ -1364,9 +1380,14 @@ public:
         {
             if (!ppView || !tt_mem_writable(ppView, sizeof(void *))) return E_POINTER;
             *ppView = nullptr;
+            UnwindHostPinDc pin(e_->host_);
             if (site) e_->doc_view_.SetInPlaceSite(site);
             e_->host_->host_addref();
-            *ppView = &e_->doc_view_;
+            IOleDocumentView_dc *dv = &e_->doc_view_;
+            if (!tt_poke_copy(ppView, &dv, sizeof(dv))) {
+                e_->host_->host_release();
+                return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI GetDocMiscStatus(DWORD *p) override
@@ -1473,6 +1494,7 @@ public:
         HRESULT WINAPI Unfreeze(DWORD) override { return S_OK; }
         HRESULT WINAPI SetAdvise(DWORD aspects, DWORD advf, tt::IUnknown *sink) override
         {
+            UnwindHostPinDc pin(e_->host_);
             auto next = wrap_guest_unk(sink);
             std::shared_ptr<tt::IUnknown> old;
             pthread_mutex_lock(&e_->mu_);
@@ -1515,6 +1537,7 @@ public:
         DOC_IUNK_DELEGATE
         HRESULT WINAPI SetUIHandler(tt::IUnknown *h) override
         {
+            UnwindHostPinDc pin(e_->host_);
             auto next = wrap_guest_unk(h);
             std::shared_ptr<tt::IUnknown> old;
             pthread_mutex_lock(&e_->mu_); old = std::move(e_->ui_handler_); e_->ui_handler_ = std::move(next); pthread_mutex_unlock(&e_->mu_);
@@ -1825,8 +1848,17 @@ public:
                 BYTE *buf = static_cast<BYTE *>(tt_CoTaskMemAlloc(sizeof(DWORD)));
                 if (!buf) return E_OUTOFMEMORY;
                 memcpy(buf, &policy, sizeof(DWORD));
-                *ppPolicy = buf;
-                *pcbPolicy = sizeof(DWORD);
+                DWORD sz = sizeof(DWORD);
+                if (!tt_poke_copy(ppPolicy, &buf, sizeof(buf))) {
+                    tt_CoTaskMemFree(buf);
+                    return E_POINTER;
+                }
+                if (!tt_poke_copy(pcbPolicy, &sz, sizeof(sz))) {
+                    BYTE *z = nullptr;
+                    tt_poke_copy(ppPolicy, &z, sizeof(z));
+                    tt_CoTaskMemFree(buf);
+                    return E_POINTER;
+                }
             }
             return S_OK;
         }
@@ -1917,11 +1949,21 @@ public:
 
     ~DocExtensionsImpl() override
     {
+        tt::CallRefs refs;
+        auto hold_sp = [&](std::shared_ptr<tt::IUnknown> &sp) {
+            if (!sp) return;
+            if (auto *p = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(sp)))
+                refs.hold(p, [](void *x) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(x); });
+        };
         deactivate_in_place();
-        view_adv_sink_.reset();
-        inplace_site_.reset();
-        browse_ctx_.reset();
-        ui_handler_.reset();
+        if (!doc_expandos_.empty()) {
+            if (auto *v = new (std::nothrow) std::vector<DocExpando>(std::move(doc_expandos_)))
+                refs.hold(v, [](void *x) { delete static_cast<std::vector<DocExpando> *>(x); });
+        }
+        hold_sp(ui_handler_);
+        hold_sp(browse_ctx_);
+        hold_sp(inplace_site_);
+        hold_sp(view_adv_sink_);
         pthread_mutex_destroy(&mu_);
     }
 
@@ -1931,10 +1973,7 @@ public:
         *ppv = nullptr;
         pthread_mutex_lock(&mu_); auto k = ui_handler_; pthread_mutex_unlock(&mu_);
         if (!k) return E_FAIL;
-        tt::IUnknown *raw = nullptr;
-        HRESULT hr = addref_guest_sp_dc(std::move(k), &raw);
-        if (hr >= 0) *ppv = raw;
-        return hr;
+        return addref_guest_sp_dc(std::move(k), reinterpret_cast<tt::IUnknown **>(ppv));
     }
 
     void post_set_title() override
