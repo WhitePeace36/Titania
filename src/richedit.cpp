@@ -729,7 +729,7 @@ void layout(re *e)
             case 2: h *= 2; break;
             case 3: h = std::max(h, twips_to_px(e, f.spacing)); break;
             case 4: h = std::max(1, twips_to_px(e, f.spacing)); break;
-            case 5: if (f.spacing > 0) h = h * f.spacing / 20; break;
+            case 5: if (f.spacing > 0) h = std::max(1, (int)std::min<int64_t>((int64_t)h * f.spacing / 20, 0x100000)); break;
             }
             /* alignment: trailing spaces hang */
             int text_end = le;
@@ -1762,13 +1762,13 @@ LRESULT set_char_format(re *e, WPARAM flags, const void *p)
     ((CHARFORMAT_HEAD *)snap)->cbSize = cb;
     doc &d = e->d;
     int n = d.size();
-    std::vector<re_ole_item> dead;
+    DeadOleGuard dead;
     auto apply_range = [&](int lo, int hi) {
         for (int i = lo; i < hi && i < n; i++) { CF c = d.cfs[d.cf[(size_t)i]]; cf_apply(c, snap); d.cf[(size_t)i] = d.cf_index(c); }
     };
     if (flags & SCF_ALL) {
         /* undoable and a modification even on an empty control (Windows) */
-        if (!e->in_notify) push_undo_range(e, 0, n, n, false, &dead);
+        if (!e->in_notify) push_undo_range(e, 0, n, n, false, &dead.vec());
         e->modified = true;
         apply_range(0, n);
         CF c = d.cfs[d.end_cf]; cf_apply(c, snap); d.end_cf = d.cf_index(c);
@@ -1778,10 +1778,10 @@ LRESULT set_char_format(re *e, WPARAM flags, const void *p)
         int lo = sel_lo(e), hi = sel_hi(e);
         if ((flags & SCF_WORD) && lo == hi) { lo = word_start(e, lo); hi = word_end(e, hi); }
         if (lo == hi) {
-            if ((flags & SCF_WORD) && !e->in_notify) push_undo_range(e, lo, lo, 0, false, &dead);
+            if ((flags & SCF_WORD) && !e->in_notify) push_undo_range(e, lo, lo, 0, false, &dead.vec());
             cf_apply(e->ins_cf, snap);
         } else {
-            if (!e->in_notify) push_undo_range(e, lo, std::min(hi, n), std::min(hi, n) - std::min(lo, n), false, &dead);
+            if (!e->in_notify) push_undo_range(e, lo, std::min(hi, n), std::min(hi, n) - std::min(lo, n), false, &dead.vec());
             apply_range(lo, hi);
             if (hi > n) { CF c = d.cfs[d.end_cf]; cf_apply(c, snap); d.end_cf = d.cf_index(c); }
             e->modified = true;
@@ -1793,7 +1793,7 @@ LRESULT set_char_format(re *e, WPARAM flags, const void *p)
     }
     doc_changed(e, false);
     caret_update(e);
-    re_ole_release_items(dead);
+    dead.flush();
     return 1;
 }
 bool pf_size_ok(UINT cb) { return cb == PARAFORMAT_SIZE || cb == sizeof(PARAFORMAT2_); }
@@ -1894,12 +1894,12 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
     memcpy(&snap, p, cb);
     snap.cbSize = cb;
     doc &d = e->d;
-    std::vector<re_ole_item> dead;
+    DeadOleGuard dead;
     auto paras = sel_paras(e);
     if (!e->in_notify) {
         int plo = paras.empty() ? 0 : std::min(paras.front(), d.size());
         int phi = paras.empty() ? 0 : std::min(paras.back() + 1, d.size());
-        push_undo_range(e, plo, phi, phi - plo, false, &dead);
+        push_undo_range(e, plo, phi, phi - plo, false, &dead.vec());
     }
     for (int pe : paras) {
         PF f = d.para_pf(pe);
@@ -1911,7 +1911,7 @@ LRESULT set_para_format(re *e, const PARAFORMAT2_ *p)
     /* unlike EM_SETCHARFORMAT, EM_SETPARAFORMAT leaves EM_GETMODIFY alone (Windows) */
     doc_changed(e, false);
     caret_update(e);
-    re_ole_release_items(dead);
+    dead.flush();
     return 1;
 }
 
@@ -2741,7 +2741,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         }
         return 0;
     }
-    case 0x0082: set_scroll_dirty(e, false); tt::ctl_detach<re>(h); re_ole_cleanup(e); free_fonts(e); return defproc(h, m, wp, lp);   /* WM_NCDESTROY */
+    case 0x0082: set_scroll_dirty(e, false); tt::ctl_detach<re>(h); free_fonts(e); re_ole_cleanup(e); return defproc(h, m, wp, lp);   /* WM_NCDESTROY */
     case 0x0014: return 1;   /* WM_ERASEBKGND */
     case 0x000B: {   /* WM_SETREDRAW */
         e->redraw = wp != 0;
@@ -2989,10 +2989,10 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (wp) {
             insert_text(e, s, true, false, false);
         } else {
-            std::vector<re_ole_item> dead;
-            re_ole_clear_undo(e, &dead);
+            DeadOleGuard dead;
+            re_ole_clear_undo(e, &dead.vec());
             insert_text(e, s, false, false, false);
-            re_ole_release_items(dead);
+            dead.flush();
         }
         if (e->dead) return 0;
         if (e->limit >= 0 && len(e) > e->limit) e->limit = len(e);
@@ -5775,6 +5775,125 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
     }
 };
 
+static void tom_apply_pf_mask(PF &dst, const PF &src, DWORD mask)
+{
+    if (mask & PFM_ALIGNMENT) dst.align = src.align;
+    if (mask & PFM_STARTINDENT) dst.start = src.start;
+    if (mask & PFM_OFFSET) dst.offset = src.offset;
+    if (mask & PFM_RIGHTINDENT) dst.right = src.right;
+    if (mask & PFM_SPACEBEFORE) dst.before = src.before;
+    if (mask & PFM_SPACEAFTER) dst.after = src.after;
+    if (mask & PFM_LINESPACING) { dst.rule = src.rule; dst.spacing = src.spacing; }
+    if (mask & PFM_NUMBERING) dst.numbering = src.numbering;
+    if (mask & PFM_NUMBERINGSTART) dst.numstart = src.numstart;
+    if (mask & PFM_TABSTOPS) {
+        dst.ntabs = src.ntabs;
+        for (int i = 0; i < src.ntabs && i < 32; i++) dst.tabs[i] = src.tabs[i];
+    }
+}
+
+static void tom_write_range_pf(re *ed, LONG rlo, LONG rhi, const PF &src, DWORD mask)
+{
+    if (!ed || !mask) return;
+    doc &d = ed->d;
+    int n = d.size();
+    int lo = std::clamp((int)rlo, 0, n), hi = std::clamp((int)rhi, lo, n);
+    bool final_mark = rhi > n;
+    std::vector<int> paras;
+    int ps = 0, pe = 0;
+    d.para_of(lo, &ps, &pe);
+    paras.push_back(pe);
+    while (pe < n && (pe + 1 < hi || (final_mark && pe + 1 <= n))) {
+        d.para_of(pe + 1, &ps, &pe);
+        paras.push_back(pe);
+    }
+    DeadOleGuard dead;
+    int plo = std::min(paras.front(), n);
+    int phi = std::min(paras.back() + 1, n);
+    push_undo_range(ed, plo, phi, phi - plo, false, &dead.vec());
+    for (int pmark : paras) {
+        PF f = d.para_pf(pmark);
+        tom_apply_pf_mask(f, src, mask);
+        uint16_t idx = d.pf_index(f);
+        if (pmark < n) d.pf[(size_t)pmark] = idx; else d.end_pf = idx;
+        if (!n) ed->def_pf = f;
+    }
+    ed->dirty = true;
+    ed->layout_gen++;
+    ed->modified = true;
+    dead.flush();
+}
+
+static uint16_t tom_align_to_pfa(LONG v)
+{
+    switch (v) {
+    case 1: return PFA_CENTER;
+    case 2: return PFA_RIGHT;
+    case 3: return PFA_JUSTIFY;
+    default: return PFA_LEFT;
+    }
+}
+static LONG pfa_to_tom_align(uint16_t a)
+{
+    switch (a) {
+    case PFA_CENTER: return 1;
+    case PFA_RIGHT: return 2;
+    case PFA_JUSTIFY: return 3;
+    default: return 0;
+    }
+}
+
+static HRESULT tom_read_para_iface(tt_tom::ITextPara_ *p, PF &src, DWORD &mask)
+{
+    if (!p) return E_INVALIDARG;
+    if (!tt_probe_com_iface(p, 55, true)) return E_INVALIDARG;
+    { tt::AppCall app; p->AddRef(); }
+    tt::UnwindUndo p_undo(p, [](void *x) { tt::AppCall app; static_cast<tt_tom::ITextPara_ *>(x)->Release(); });
+    src = PF();
+    mask = 0;
+    LONG lv = 0;
+    float fv = 0.0f;
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = p->GetAlignment(&lv); }
+    if (hr == S_OK && lv >= 0 && lv <= 3) { src.align = tom_align_to_pfa(lv); mask |= PFM_ALIGNMENT; }
+    { tt::AppCall app; hr = p->GetFirstLineIndent(&fv); }
+    if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { src.offset = (int)(fv * 20.0f); mask |= PFM_OFFSET; }
+    { tt::AppCall app; hr = p->GetLeftIndent(&fv); }
+    if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { src.start = (int)(fv * 20.0f); mask |= PFM_STARTINDENT; }
+    { tt::AppCall app; hr = p->GetRightIndent(&fv); }
+    if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { src.right = (int)(fv * 20.0f); mask |= PFM_RIGHTINDENT; }
+    { tt::AppCall app; hr = p->GetSpaceBefore(&fv); }
+    if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { src.before = (int)(fv * 20.0f); mask |= PFM_SPACEBEFORE; }
+    { tt::AppCall app; hr = p->GetSpaceAfter(&fv); }
+    if (hr == S_OK && fv != -9999999.0f && tom_valid_f(fv)) { src.after = (int)(fv * 20.0f); mask |= PFM_SPACEAFTER; }
+    { tt::AppCall app; hr = p->GetLineSpacingRule(&lv); }
+    HRESULT hr2 = E_FAIL;
+    { tt::AppCall app; hr2 = p->GetLineSpacing(&fv); }
+    if (hr == S_OK && hr2 == S_OK && lv != -9999999 && fv != -9999999.0f && tom_valid_f(fv)) {
+        src.rule = (uint8_t)lv;
+        src.spacing = (int)(fv * 20.0f);
+        mask |= PFM_LINESPACING;
+    }
+    { tt::AppCall app; hr = p->GetListType(&lv); }
+    if (hr == S_OK && lv != -9999999) { src.numbering = (uint16_t)lv; mask |= PFM_NUMBERING; }
+    { tt::AppCall app; hr = p->GetListStart(&lv); }
+    if (hr == S_OK && lv != -9999999) { src.numstart = (uint16_t)lv; mask |= PFM_NUMBERINGSTART; }
+    { tt::AppCall app; hr = p->GetTabCount(&lv); }
+    if (hr == S_OK && lv >= 0 && lv <= 32) {
+        src.ntabs = (int16_t)lv;
+        for (LONG i = 0; i < lv; i++) {
+            float tp = 0.0f; LONG ta = 0, tl = 0;
+            HRESULT thr;
+            { tt::AppCall app; thr = p->GetTab(i, &tp, &ta, &tl); }
+            src.tabs[i] = (thr == S_OK && tom_valid_f(tp)) ? (int)(tp * 20.0f) : 0;
+        }
+        mask |= PFM_TABSTOPS;
+    }
+    p_undo.end();
+    { tt::AppCall app; p->Release(); }
+    return S_OK;
+}
+
 struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
     TomRange *parent_range = nullptr;
     PF pf;
@@ -5791,13 +5910,20 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
         if (parent_range) { TomRange *pr = parent_range; parent_range = nullptr; tom_range_release(pr); }
     }
     bool live() const { return detached || ed != nullptr; }
-    void touch()
+    PF current_pf() const
+    {
+        if (detached || !ed || !parent_range) return pf;
+        LONG lo = 0, hi = 0; bool is_sel = false;
+        tom_range_bounds(parent_range, lo, hi, is_sel);
+        return ed->d.pfs[pf_at(ed, (int)lo)];
+    }
+    void commit(DWORD mask)
     {
         if (detached || !ed) return;
-        std::vector<re_ole_item> dead;
-        push_undo_range(ed, 0, 0, 0, false, &dead);
-        ed->modified = true;
-        re_ole_release_items(dead);
+        LONG lo = 0, hi = 0; bool is_sel = false;
+        if (parent_range) tom_range_bounds(parent_range, lo, hi, is_sel);
+        else { lo = sel_lo(ed); hi = sel_hi(ed); }
+        tom_write_range_pf(ed, lo, hi, pf, mask);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_ITextPara, &tt_tom::IID_IDispatch }); }
     HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct) return E_INVALIDARG; *pct = 1; return S_OK; }
@@ -5848,7 +5974,7 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
         if (!p) return E_INVALIDARG;
         *p = nullptr;
         if (!live()) return E_CO_RELEASED;
-        auto *dup = new (std::nothrow) TomPara(nullptr, nullptr, pf, true);
+        auto *dup = new (std::nothrow) TomPara(nullptr, nullptr, current_pf(), true);
         if (!dup) return E_OUTOFMEMORY;
         dup->style = style; dup->hyph = hyph; dup->keep_tog = keep_tog; dup->keep_next = keep_next;
         dup->list_align = list_align; dup->list_lvl = list_lvl; dup->no_ln = no_ln;
@@ -5856,60 +5982,87 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
         *p = dup;
         return S_OK;
     }
-    HRESULT WINAPI SetDuplicate(tt_tom::ITextPara_ *p) override { if (!p) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; return S_OK; }
+    struct SelfPin {
+        TomPara *self;
+        tt::UnwindUndo guard;
+        __attribute__((always_inline)) explicit SelfPin(TomPara *p)
+            : self(p), guard(nullptr, [](void *x) { static_cast<TomPara *>(x)->Release(); })
+        { self->AddRef(); guard.held(self); }
+        __attribute__((always_inline)) ~SelfPin() { guard.end(); self->Release(); }
+        SelfPin(const SelfPin &) = delete;
+        SelfPin &operator=(const SelfPin &) = delete;
+    };
+    HRESULT WINAPI SetDuplicate(tt_tom::ITextPara_ *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        if (!live()) return E_CO_RELEASED;
+        SelfPin self_pin(this);
+        tt::CtlRef<re> pin = ed ? tom_pin(ed) : tt::CtlRef<re>();
+        PF src; DWORD mask = 0;
+        if (HRESULT hr = tom_read_para_iface(p, src, mask); hr < 0) return hr;
+        if (!live()) return E_CO_RELEASED;
+        if (mask) {
+            pf = current_pf();
+            tom_apply_pf_mask(pf, src, mask);
+            commit(mask);
+        }
+        return S_OK;
+    }
     HRESULT WINAPI CanChange(LONG *pb) override { if (!live()) return E_CO_RELEASED; if (pb) *pb = -1; return S_OK; }
     HRESULT WINAPI IsEqual(tt_tom::ITextPara_ *p, LONG *pb) override { if (!live()) return E_CO_RELEASED; if (!p) { if (pb) *pb = 0; return E_INVALIDARG; } if (pb) *pb = (p == static_cast<tt_tom::ITextPara_ *>(this)) ? -1 : 0; return S_OK; }
-    HRESULT WINAPI Reset(LONG) override { if (!live()) return E_CO_RELEASED; pf = ed ? ed->def_pf : PF(); return S_OK; }
+    HRESULT WINAPI Reset(LONG) override { if (!live()) return E_CO_RELEASED; pf = ed ? ed->def_pf : PF(); commit(PFM_ALL2); return S_OK; }
     HRESULT WINAPI GetStyle(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = style; return S_OK; }
     HRESULT WINAPI SetStyle(LONG v) override { if (!live()) return E_CO_RELEASED; style = v; return S_OK; }
-    HRESULT WINAPI GetAlignment(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = pf.align ? pf.align - 1 : 0; return S_OK; }
-    HRESULT WINAPI SetAlignment(LONG v) override { if (!live()) return E_CO_RELEASED; if (v < 0 || v > 3) return E_INVALIDARG; pf.align = (uint8_t)(v + 1); touch(); return S_OK; }
+    HRESULT WINAPI GetAlignment(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = pfa_to_tom_align(current_pf().align); return S_OK; }
+    HRESULT WINAPI SetAlignment(LONG v) override { if (!live()) return E_CO_RELEASED; if (v < 0 || v > 3) return E_INVALIDARG; pf = current_pf(); pf.align = tom_align_to_pfa(v); commit(PFM_ALIGNMENT); return S_OK; }
     HRESULT WINAPI GetHyphenation(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = hyph; return S_OK; }
     HRESULT WINAPI SetHyphenation(LONG v) override { if (!live()) return E_CO_RELEASED; hyph = v; return S_OK; }
-    HRESULT WINAPI GetFirstLineIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)pf.offset / 20.0f; return S_OK; }
+    HRESULT WINAPI GetFirstLineIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().offset / 20.0f; return S_OK; }
     HRESULT WINAPI GetKeepTogether(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = keep_tog; return S_OK; }
     HRESULT WINAPI SetKeepTogether(LONG v) override { if (!live()) return E_CO_RELEASED; keep_tog = v; return S_OK; }
     HRESULT WINAPI GetKeepWithNext(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = keep_next; return S_OK; }
     HRESULT WINAPI SetKeepWithNext(LONG v) override { if (!live()) return E_CO_RELEASED; keep_next = v; return S_OK; }
-    HRESULT WINAPI GetLeftIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)pf.start / 20.0f; return S_OK; }
-    HRESULT WINAPI GetLineSpacing(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)pf.spacing / 20.0f; return S_OK; }
-    HRESULT WINAPI GetLineSpacingRule(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = pf.rule; return S_OK; }
+    HRESULT WINAPI GetLeftIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().start / 20.0f; return S_OK; }
+    HRESULT WINAPI GetLineSpacing(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().spacing / 20.0f; return S_OK; }
+    HRESULT WINAPI GetLineSpacingRule(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = current_pf().rule; return S_OK; }
     HRESULT WINAPI GetListAlignment(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = list_align; return S_OK; }
     HRESULT WINAPI SetListAlignment(LONG v) override { if (!live()) return E_CO_RELEASED; list_align = v; return S_OK; }
     HRESULT WINAPI GetListLevelIndex(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = list_lvl; return S_OK; }
     HRESULT WINAPI SetListLevelIndex(LONG v) override { if (!live()) return E_CO_RELEASED; list_lvl = v; return S_OK; }
-    HRESULT WINAPI GetListStart(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = pf.numstart; return S_OK; }
-    HRESULT WINAPI SetListStart(LONG v) override { if (!live()) return E_CO_RELEASED; pf.numstart = (uint16_t)v; return S_OK; }
+    HRESULT WINAPI GetListStart(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = current_pf().numstart; return S_OK; }
+    HRESULT WINAPI SetListStart(LONG v) override { if (!live()) return E_CO_RELEASED; pf = current_pf(); pf.numstart = (uint16_t)v; commit(PFM_NUMBERINGSTART); return S_OK; }
     HRESULT WINAPI GetListTab(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = list_tab; return S_OK; }
     HRESULT WINAPI SetListTab(float v) override { if (!live()) return E_CO_RELEASED; list_tab = v; return S_OK; }
-    HRESULT WINAPI GetListType(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = pf.numbering; return S_OK; }
-    HRESULT WINAPI SetListType(LONG v) override { if (!live()) return E_CO_RELEASED; pf.numbering = (uint16_t)v; return S_OK; }
+    HRESULT WINAPI GetListType(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = current_pf().numbering; return S_OK; }
+    HRESULT WINAPI SetListType(LONG v) override { if (!live()) return E_CO_RELEASED; pf = current_pf(); pf.numbering = (uint16_t)v; commit(PFM_NUMBERING); return S_OK; }
     HRESULT WINAPI GetNoLineNumber(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = no_ln; return S_OK; }
     HRESULT WINAPI SetNoLineNumber(LONG v) override { if (!live()) return E_CO_RELEASED; no_ln = v; return S_OK; }
     HRESULT WINAPI GetPageBreakBefore(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = pbb; return S_OK; }
     HRESULT WINAPI SetPageBreakBefore(LONG v) override { if (!live()) return E_CO_RELEASED; pbb = v; return S_OK; }
-    HRESULT WINAPI GetRightIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)pf.right / 20.0f; return S_OK; }
-    HRESULT WINAPI SetRightIndent(float v) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(v)) return E_INVALIDARG; pf.right = (int)(v * 20.0f); return S_OK; }
-    HRESULT WINAPI SetIndents(float start, float left, float right) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(start) || !tom_valid_f(left) || !tom_valid_f(right)) return E_INVALIDARG; pf.offset = (int)(start * 20.0f); pf.start = (int)(left * 20.0f); pf.right = (int)(right * 20.0f); return S_OK; }
-    HRESULT WINAPI SetLineSpacing(LONG rule, float sp) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(sp)) return E_INVALIDARG; pf.rule = (uint8_t)rule; pf.spacing = (int)(sp * 20.0f); return S_OK; }
-    HRESULT WINAPI GetSpaceAfter(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)pf.after / 20.0f; return S_OK; }
-    HRESULT WINAPI SetSpaceAfter(float v) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(v)) return E_INVALIDARG; pf.after = (int)(v * 20.0f); return S_OK; }
-    HRESULT WINAPI GetSpaceBefore(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)pf.before / 20.0f; return S_OK; }
-    HRESULT WINAPI SetSpaceBefore(float v) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(v)) return E_INVALIDARG; pf.before = (int)(v * 20.0f); return S_OK; }
+    HRESULT WINAPI GetRightIndent(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().right / 20.0f; return S_OK; }
+    HRESULT WINAPI SetRightIndent(float v) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(v)) return E_INVALIDARG; pf = current_pf(); pf.right = (int)(v * 20.0f); commit(PFM_RIGHTINDENT); return S_OK; }
+    HRESULT WINAPI SetIndents(float start, float left, float right) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(start) || !tom_valid_f(left) || !tom_valid_f(right)) return E_INVALIDARG; pf = current_pf(); pf.offset = (int)(start * 20.0f); pf.start = (int)(left * 20.0f); pf.right = (int)(right * 20.0f); commit(PFM_STARTINDENT | PFM_OFFSET | PFM_RIGHTINDENT); return S_OK; }
+    HRESULT WINAPI SetLineSpacing(LONG rule, float sp) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(sp)) return E_INVALIDARG; pf = current_pf(); pf.rule = (uint8_t)rule; pf.spacing = (int)(sp * 20.0f); commit(PFM_LINESPACING); return S_OK; }
+    HRESULT WINAPI GetSpaceAfter(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().after / 20.0f; return S_OK; }
+    HRESULT WINAPI SetSpaceAfter(float v) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(v)) return E_INVALIDARG; pf = current_pf(); pf.after = (int)(v * 20.0f); commit(PFM_SPACEAFTER); return S_OK; }
+    HRESULT WINAPI GetSpaceBefore(float *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = (float)current_pf().before / 20.0f; return S_OK; }
+    HRESULT WINAPI SetSpaceBefore(float v) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(v)) return E_INVALIDARG; pf = current_pf(); pf.before = (int)(v * 20.0f); commit(PFM_SPACEBEFORE); return S_OK; }
     HRESULT WINAPI GetWidowControl(LONG *v) override { if (!v) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *v = widow; return S_OK; }
     HRESULT WINAPI SetWidowControl(LONG v) override { if (!live()) return E_CO_RELEASED; widow = v; return S_OK; }
-    HRESULT WINAPI GetTabCount(LONG *cnt) override { if (!cnt) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *cnt = pf.ntabs; return S_OK; }
-    HRESULT WINAPI AddTab(float pos, LONG, LONG) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(pos)) return E_INVALIDARG; if (pf.ntabs >= 32) return E_FAIL; pf.tabs[pf.ntabs++] = (int)(pos * 20.0f); return S_OK; }
-    HRESULT WINAPI ClearAllTabs() override { if (!live()) return E_CO_RELEASED; pf.ntabs = 0; return S_OK; }
+    HRESULT WINAPI GetTabCount(LONG *cnt) override { if (!cnt) return E_INVALIDARG; if (!live()) return E_CO_RELEASED; *cnt = current_pf().ntabs; return S_OK; }
+    HRESULT WINAPI AddTab(float pos, LONG, LONG) override { if (!live()) return E_CO_RELEASED; if (!tom_valid_f(pos)) return E_INVALIDARG; pf = current_pf(); if (pf.ntabs >= 32) return E_FAIL; pf.tabs[pf.ntabs++] = (int)(pos * 20.0f); commit(PFM_TABSTOPS); return S_OK; }
+    HRESULT WINAPI ClearAllTabs() override { if (!live()) return E_CO_RELEASED; pf = current_pf(); pf.ntabs = 0; commit(PFM_TABSTOPS); return S_OK; }
     HRESULT WINAPI DeleteTab(float pos) override
     {
         if (!live()) return E_CO_RELEASED;
         if (!tom_valid_f(pos)) return E_INVALIDARG;
+        pf = current_pf();
         int tw = (int)(pos * 20.0f);
         for (int i = 0; i < pf.ntabs; i++) {
             if (pf.tabs[i] == tw) {
                 for (int j = i + 1; j < pf.ntabs; j++) pf.tabs[j - 1] = pf.tabs[j];
                 pf.ntabs--;
+                commit(PFM_TABSTOPS);
                 return S_OK;
             }
         }
@@ -5918,8 +6071,9 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
     HRESULT WINAPI GetTab(LONG i, float *pos, LONG *align, LONG *leader) override
     {
         if (!live()) return E_CO_RELEASED;
-        if (i < 0 || i >= pf.ntabs) return E_INVALIDARG;
-        if (pos) *pos = (float)pf.tabs[i] / 20.0f;
+        PF cur = current_pf();
+        if (i < 0 || i >= cur.ntabs) return E_INVALIDARG;
+        if (pos) *pos = (float)cur.tabs[i] / 20.0f;
         if (align) *align = 0;
         if (leader) *leader = 0;
         return S_OK;
@@ -6235,7 +6389,21 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         *p = new (std::nothrow) TomPara(ed, this, ed->d.pfs[pf_at(ed, (int)lo)], false);
         return *p ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI SetPara(tt_tom::ITextPara_ *p) override { if (!p) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; return S_OK; }
+    HRESULT WINAPI SetPara(tt_tom::ITextPara_ *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        if (!ed) return E_CO_RELEASED;
+        SelfPin self_pin(this);
+        tt::CtlRef<re> pin = tom_pin(ed);
+        PF src; DWORD mask = 0;
+        if (HRESULT hr = tom_read_para_iface(p, src, mask); hr < 0) return hr;
+        if (!ed) return E_CO_RELEASED;
+        if (mask) {
+            LONG lo, hi; get_bounds(lo, hi);
+            tom_write_range_pf(ed, lo, hi, src, mask);
+        }
+        return S_OK;
+    }
     HRESULT WINAPI GetStoryLength(LONG *cch) override { if (!ed) return E_CO_RELEASED; if (!cch) return E_INVALIDARG; *cch = story_len(); return S_OK; }
     HRESULT WINAPI GetStoryType(LONG *val) override { if (!ed) return E_CO_RELEASED; if (!val) return E_INVALIDARG; *val = 0 /* tomUnknownStory */; return S_OK; }
     HRESULT WINAPI Collapse(LONG start) override
@@ -6722,13 +6890,13 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         }
         int removed = dhi - dlo;
         if (removed > 0) {
-            std::vector<re_ole_item> dead;
-            push_undo_range(ed, dlo, dhi, 0, false, &dead);
-            replace_range(ed, dlo, dhi, doc(), &dead);
+            DeadOleGuard dead;
+            push_undo_range(ed, dlo, dhi, 0, false, &dead.vec());
+            replace_range(ed, dlo, dhi, doc(), &dead.vec());
             ed->modified = true;
             set_bounds(dlo, dlo);
             if (ed) doc_changed(ed);
-            re_ole_release_items(dead);
+            dead.flush();
         }
         if (delta) *delta = removed;
         return removed > 0 ? S_OK : S_FALSE;
@@ -7530,20 +7698,20 @@ HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
     size_t obj_idx = 0;
     if (!e->ole_objs.empty())
         for (int i = 0; i < lo; i++) if (e->d.text[(size_t)i] == 0xFFFC) obj_idx++;
-    std::vector<re_ole_item> dead;
-    push_undo_range(e, lo, hi, 1, false, &dead);
+    DeadOleGuard dead;
+    push_undo_range(e, lo, hi, 1, false, &dead.vec());
     CF cf = lo < n ? e->d.cfs[e->d.cf[(size_t)lo]] : e->ins_cf;
-    replace_range(e, lo, hi, plain_doc(std::u16string(1, (char16_t)0xFFFC), cf, pf_at(e, lo), e->d), &dead);
+    replace_range(e, lo, hi, plain_doc(std::u16string(1, (char16_t)0xFFFC), cf, pf_at(e, lo), e->d), &dead.vec());
     if (obj_idx < e->ole_objs.size()) {
-        re_ole_entry_drop(e->ole_objs[obj_idx], dead);
+        re_ole_entry_drop(e->ole_objs[obj_idx], dead.vec());
         e->ole_objs[obj_idx] = entry;
     } else {
-        re_ole_entry_drop(entry, dead);
+        re_ole_entry_drop(entry, dead.vec());
     }
     if (at_sel) set_selection(e, lo + 1, lo + 1);
     e->modified = true;
     doc_changed(e);
-    re_ole_release_items(dead);
+    dead.flush();
     return S_OK;
 }
 HRESULT WINAPI ole_ConvertObject(re_IRichEditOle *iface, LONG iob, const GUID *clsidNew, const char *)

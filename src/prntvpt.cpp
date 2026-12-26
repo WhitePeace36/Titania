@@ -162,6 +162,18 @@ bool write_stream_all(IStream_pt *stm, const std::string &data)
     return true;
 }
 
+bool write_stream_consume(IStream_pt *stm, std::string &&data)
+{
+    auto *heap_xml = new (std::nothrow) std::string(std::move(data));
+    std::string().swap(data);
+    if (!heap_xml) return false;
+    tt::UnwindUndo undo(heap_xml, [](void *p) { delete static_cast<std::string *>(p); });
+    bool ok = write_stream_all(stm, *heap_xml);
+    undo.end();
+    delete heap_xml;
+    return ok;
+}
+
 struct psk_paper_map {
     short id;
     const char *psk_name;
@@ -460,9 +472,13 @@ bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope
             if (pw != std::string::npos && pw < be && extract_tag_value(xml, pw, be, &w_um) &&
                 ph != std::string::npos && ph < be && extract_tag_value(xml, ph, be, &h_um) &&
                 w_um > 0 && h_um > 0) {
+                int w_10mm = w_um / 100;
+                int h_10mm = h_um / 100;
+                if (w_10mm < 1) w_10mm = 1; else if (w_10mm > 32767) w_10mm = 32767;
+                if (h_10mm < 1) h_10mm = 1; else if (h_10mm > 32767) h_10mm = 32767;
                 dm.dmPaperSize = 256;
-                dm.dmPaperWidth = (short)(w_um / 100);
-                dm.dmPaperLength = (short)(h_um / 100);
+                dm.dmPaperWidth = (short)w_10mm;
+                dm.dmPaperLength = (short)h_10mm;
                 dm.dmFields |= DM_PAPERSIZE_ | DM_PAPERWIDTH_ | DM_PAPERLENGTH_;
             }
         }
@@ -617,8 +633,8 @@ static WINAPI HRESULT tt_PTConvertDevModeToPrintTicket(void *provider, ULONG cb_
         return E_INVALIDARG;
     tt_devmodew merged = {};
     if (!tt_printer_devmode(pname.c_str(), dm, true, &merged)) return E_FAIL;
-    std::string xml = build_print_ticket_xml(merged, scope);
-    return write_stream_all(ticket, xml) ? S_OK : E_FAIL;
+    tt_wstr().swap(pname);
+    return write_stream_consume(ticket, build_print_ticket_xml(merged, scope)) ? S_OK : E_FAIL;
 }
 
 static WINAPI HRESULT tt_PTConvertPrintTicketToDevMode(void *provider, IStream_pt *ticket, DWORD base_type, DWORD scope, ULONG *cb_dm, tt_devmodew **pp_dm, WCHAR **err)
@@ -631,10 +647,11 @@ static WINAPI HRESULT tt_PTConvertPrintTicketToDevMode(void *provider, IStream_p
         !tt_probe_write_range(cb_dm, sizeof(ULONG), &st) ||
         !tt_probe_write_range(pp_dm, sizeof(tt_devmodew *), &st)) return E_INVALIDARG;
     *cb_dm = 0; *pp_dm = nullptr;
-    std::string xml;
-    if (!read_stream_all(ticket, xml)) return E_FAIL;
     tt_devmodew dm = {};
     if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
+    tt_wstr().swap(pname);
+    std::string xml;
+    if (!read_stream_all(ticket, xml)) return E_FAIL;
     if (!apply_print_ticket_xml(xml, dm, scope)) {
         set_bstr_err(err, u"Invalid PrintTicket XML");
         return HR_E_PRINTTICKET_FORMAT;
@@ -654,19 +671,28 @@ static WINAPI HRESULT tt_PTGetPrintCapabilities(void *provider, IStream_pt *tick
     if (!get_provider(provider, &pname)) return HR_E_HANDLE;
     if (!probe_istream_writable(caps)) return E_INVALIDARG;
     if (ticket && !probe_istream_readable(ticket)) return E_INVALIDARG;
-    tt_printer_desc p;
+    auto *p = new (std::nothrow) tt_printer_desc();
+    if (!p) return E_OUTOFMEMORY;
     tt_devmodew dm = {};
-    if (!tt_printer_find(pname.c_str(), &p) || !tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
-    if (ticket) {
-        std::string txml;
-        if (!read_stream_all(ticket, txml)) return E_FAIL;
-        if (!txml.empty() && !apply_print_ticket_xml(txml, dm, 2)) {
-            set_bstr_err(err, u"Invalid PrintTicket XML");
-            return HR_E_PRINTTICKET_FORMAT;
+    bool ok = tt_printer_find(pname.c_str(), p) && tt_printer_devmode(pname.c_str(), nullptr, true, &dm);
+    tt_wstr().swap(pname);
+    if (!ok) { delete p; return E_FAIL; }
+    {
+        tt::UnwindUndo p_undo(p, [](void *x) { delete static_cast<tt_printer_desc *>(x); });
+        if (ticket) {
+            std::string txml;
+            if (!read_stream_all(ticket, txml)) { p_undo.end(); delete p; return E_FAIL; }
+            if (!txml.empty() && !apply_print_ticket_xml(txml, dm, 2)) {
+                p_undo.end(); delete p;
+                set_bstr_err(err, u"Invalid PrintTicket XML");
+                return HR_E_PRINTTICKET_FORMAT;
+            }
         }
+        std::string xml = build_print_caps_xml(*p, dm);
+        p_undo.end();
+        delete p;
+        return write_stream_consume(caps, std::move(xml)) ? S_OK : E_FAIL;
     }
-    std::string xml = build_print_caps_xml(p, dm);
-    return write_stream_all(caps, xml) ? S_OK : E_FAIL;
 }
 
 static WINAPI HRESULT tt_PTMergeAndValidatePrintTicket(void *provider, IStream_pt *base_ticket, IStream_pt *delta_ticket, DWORD scope, IStream_pt *result_ticket, WCHAR **err)
@@ -678,10 +704,13 @@ static WINAPI HRESULT tt_PTMergeAndValidatePrintTicket(void *provider, IStream_p
         (delta_ticket && !probe_istream_readable(delta_ticket)) || scope > 2) return E_INVALIDARG;
     tt_devmodew dm = {};
     if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
-    std::string bxml;
-    if (!read_stream_all(base_ticket, bxml) || !apply_print_ticket_xml(bxml, dm, scope)) {
-        set_bstr_err(err, u"Invalid base PrintTicket XML");
-        return HR_E_PRINTTICKET_FORMAT;
+    tt_wstr().swap(pname);
+    {
+        std::string bxml;
+        if (!read_stream_all(base_ticket, bxml) || !apply_print_ticket_xml(bxml, dm, scope)) {
+            set_bstr_err(err, u"Invalid base PrintTicket XML");
+            return HR_E_PRINTTICKET_FORMAT;
+        }
     }
     if (delta_ticket) {
         std::string dxml;
@@ -691,8 +720,7 @@ static WINAPI HRESULT tt_PTMergeAndValidatePrintTicket(void *provider, IStream_p
             return HR_E_DELTA_PRINTTICKET_FORMAT;
         }
     }
-    std::string out_xml = build_print_ticket_xml(dm, scope);
-    return write_stream_all(result_ticket, out_xml) ? HR_S_PT_NO_CONFLICT : E_FAIL;
+    return write_stream_consume(result_ticket, build_print_ticket_xml(dm, scope)) ? HR_S_PT_NO_CONFLICT : E_FAIL;
 }
 
 /* ---- Undocumented Thunk2 exports */
@@ -918,16 +946,18 @@ static WINAPI HRESULT tt_MergeAndValidatePrintTicketThunk(void *provider, BYTE *
 
     tt_devmodew dm = {};
     if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
-    std::string bxml;
-    normalize_xml_bytes(base_ticket, (size_t)base_size, bxml);
-    if (!apply_print_ticket_xml(bxml, dm, scope)) return HR_E_PRINTTICKET_FORMAT;
+    tt_wstr().swap(pname);
+    {
+        std::string bxml;
+        normalize_xml_bytes(base_ticket, (size_t)base_size, bxml);
+        if (!apply_print_ticket_xml(bxml, dm, scope)) return HR_E_PRINTTICKET_FORMAT;
+    }
     if (delta_ticket && delta_size > 0) {
         std::string dxml;
         normalize_xml_bytes(delta_ticket, (size_t)delta_size, dxml);
         if (!dxml.empty() && !apply_print_ticket_xml(dxml, dm, scope)) return HR_E_DELTA_PRINTTICKET_FORMAT;
     }
-    std::string out_xml = build_print_ticket_xml(dm, scope);
-    return write_stream_all(result_stream, out_xml) ? HR_S_PT_NO_CONFLICT : E_FAIL;
+    return write_stream_consume(result_stream, build_print_ticket_xml(dm, scope)) ? HR_S_PT_NO_CONFLICT : E_FAIL;
 }
 
 TT_EXPORTS("prntvpt", prntvpt_mod,

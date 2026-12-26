@@ -1013,20 +1013,38 @@ public:
     {
         GUID iid;
         if (!read_refguid(riid, &iid)) return {};
-        std::vector<ComBox<IUnknown>> boxes;
+        struct SnapGuard {
+            std::vector<ComBox<IUnknown>> boxes;
+            std::vector<IUnknown *> out;
+            static void cleanup(void *p)
+            {
+                auto *s = static_cast<SnapGuard *>(p);
+                if (!s) return;
+                auto rem = std::move(s->out);
+                auto bx = std::move(s->boxes);
+                delete s;
+                for (IUnknown *u : rem) com_safe_release(u);
+                bx.clear();
+            }
+        };
+        auto *sg = new (std::nothrow) SnapGuard();
+        if (!sg) return {};
         pthread_mutex_lock(&lock_);
         for (auto &e : sinks_) {
-            if (e.iid == iid && e.unk) boxes.push_back(e.unk);
+            if (e.iid == iid && e.unk) sg->boxes.push_back(e.unk);
         }
         pthread_mutex_unlock(&lock_);
-        std::vector<IUnknown *> out;
-        out.reserve(boxes.size());
-        for (auto &b : boxes) {
+        sg->out.reserve(sg->boxes.size());
+        tt::UnwindUndo guard(sg, SnapGuard::cleanup);
+        for (auto &b : sg->boxes) {
             if (b->ptr && tt_probe_com_iface(b->ptr, 3, true)) {
                 com_safe_addref(b->ptr);
-                out.push_back(b->ptr);
+                sg->out.push_back(b->ptr);
             }
         }
+        guard.end();
+        std::vector<IUnknown *> out = std::move(sg->out);
+        delete sg;
         return out;
     }
 };
@@ -1140,7 +1158,35 @@ template <class EnumIface, class ElemIface, const GUID *EnumIID>
 class TfObjEnum final : public tt::Com<TfObjEnum<EnumIface, ElemIface, EnumIID>, EnumIface> {
     std::vector<ElemIface *> items_;
     size_t pos_ = 0;
+    struct AdoptTag {};
+    TfObjEnum(AdoptTag, std::vector<ElemIface *> items, size_t pos) : items_(std::move(items)), pos_(pos) { obj_inc(); }
 public:
+    static TfObjEnum *create(const std::vector<ElemIface *> &items, size_t pos = 0)
+    {
+        auto *held = new (std::nothrow) std::vector<ElemIface *>();
+        if (!held) return nullptr;
+        held->reserve(items.size());
+        tt::UnwindUndo guard(held, [](void *p) {
+            auto *v = static_cast<std::vector<ElemIface *> *>(p);
+            auto rem = std::move(*v);
+            delete v;
+            for (auto *x : rem) com_safe_release(x);
+        });
+        for (auto *p : items) {
+            com_safe_addref(p);
+            held->push_back(p);
+        }
+        auto *e = new (std::nothrow) TfObjEnum(AdoptTag{}, std::move(*held), pos);
+        guard.end();
+        if (!e) {
+            auto rem = std::move(*held);
+            delete held;
+            for (auto *x : rem) com_safe_release(x);
+            return nullptr;
+        }
+        delete held;
+        return e;
+    }
     TfObjEnum(std::vector<ElemIface *> items, size_t pos = 0) : items_(std::move(items)), pos_(pos)
     {
         obj_inc();
@@ -1158,7 +1204,7 @@ public:
     HRESULT WINAPI Clone(EnumIface **ppEnum) override
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-        auto *c = new (std::nothrow) TfObjEnum(items_, pos_);
+        auto *c = create(items_, pos_);
         if (!c) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
         *ppEnum = c;
         return S_OK;
@@ -1172,12 +1218,33 @@ public:
             if (__builtin_mul_overflow((size_t)ulCount, sizeof(ElemIface *), &bytes) || !tt_mem_writable(rgOut, bytes))
                 return E_POINTER;
         }
+        struct NextGuard {
+            ElemIface **out;
+            std::vector<ElemIface *> added;
+            static void cleanup(void *p)
+            {
+                auto *g = static_cast<NextGuard *>(p);
+                auto rem = std::move(g->added);
+                ElemIface **dst = g->out;
+                delete g;
+                for (size_t i = 0; i < rem.size(); i++) {
+                    if (tt_mem_writable(&dst[i], sizeof(dst[i]))) dst[i] = nullptr;
+                    com_safe_release(rem[i]);
+                }
+            }
+        };
+        auto *ng = new (std::nothrow) NextGuard{ rgOut, {} };
+        if (!ng) return E_OUTOFMEMORY;
+        tt::UnwindUndo guard(ng, NextGuard::cleanup);
         ULONG fetched = 0;
         while (fetched < ulCount && pos_ < items_.size()) {
             ElemIface *p = items_[pos_++];
             com_safe_addref(p);
             rgOut[fetched++] = p;
+            ng->added.push_back(p);
         }
+        guard.end();
+        delete ng;
         if (pcFetched) *pcFetched = fetched;
         return fetched == ulCount ? S_OK : S_FALSE;
     }
@@ -5074,18 +5141,36 @@ HRESULT WINAPI ContextImpl::ContextCompositionTearOff::TakeOwnership(
 
 HRESULT WINAPI ContextImpl::ContextCompositionTearOff::TerminateComposition(ITfCompositionView_ *pComposition)
 {
-    std::vector<CompositionImpl *> targets;
+    struct TargetGuard {
+        std::vector<CompositionImpl *> v;
+        size_t idx = 0;
+        static void cleanup(void *p)
+        {
+            auto *g = static_cast<TargetGuard *>(p);
+            auto rem = std::move(g->v);
+            size_t i = g->idx;
+            delete g;
+            for (; i < rem.size(); i++) rem[i]->Release();
+        }
+    };
+    auto *tg = new (std::nothrow) TargetGuard();
+    if (!tg) return E_OUTOFMEMORY;
     TfEditCookie ec = o_->current_active_cookie();
     pthread_mutex_lock(&g_ctx_sub_lock);
     for (auto *c : o_->compositions_) {
         if (c && (!pComposition || c->view_iface() == pComposition) && c->try_addref())
-            targets.push_back(c);
+            tg->v.push_back(c);
     }
     pthread_mutex_unlock(&g_ctx_sub_lock);
-    for (auto *c : targets) {
+    tt::UnwindUndo guard(tg, TargetGuard::cleanup);
+    while (tg->idx < tg->v.size()) {
+        CompositionImpl *c = tg->v[tg->idx];
         c->terminate_now(ec);
+        tg->idx++;
         c->Release();
     }
+    guard.end();
+    delete tg;
     return S_OK;
 }
 
@@ -6613,14 +6698,23 @@ public:
     HRESULT WINAPI EnumItems(IEnumTfLangBarItems_ **ppEnum) override
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        struct EnumSnap {
+            std::vector<ComBox<ITfLangBarItem_>> copy;
+            std::vector<ITfLangBarItem_ *> raw;
+        };
+        auto *snap = new (std::nothrow) EnumSnap();
+        if (!snap) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
-        auto copy = items_;
+        snap->copy = items_;
         pthread_mutex_unlock(&lock_);
-        std::vector<ITfLangBarItem_ *> raw;
-        raw.reserve(copy.size());
-        for (auto &i : copy) if (i) raw.push_back(i->ptr);
-        auto *e = new (std::nothrow) TfObjEnum<IEnumTfLangBarItems_, ITfLangBarItem_, &IID_IEnumTfLangBarItems_>(raw);
-        if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
+        snap->raw.reserve(snap->copy.size());
+        for (auto &i : snap->copy) if (i) snap->raw.push_back(i->ptr);
+        tt::UnwindUndo snap_guard(snap, [](void *p) { delete static_cast<EnumSnap *>(p); });
+        auto *e = TfObjEnum<IEnumTfLangBarItems_, ITfLangBarItem_, &IID_IEnumTfLangBarItems_>::create(snap->raw);
+        snap_guard.end();
+        delete snap;
+        if (!e) return E_OUTOFMEMORY;
         *ppEnum = e;
         return S_OK;
     }
@@ -6788,11 +6882,32 @@ public:
                 }
             }
             if (ppItem) {
+                struct AddedGuard {
+                    ITfLangBarItem_ **out;
+                    std::vector<ITfLangBarItem_ *> added;
+                    static void cleanup(void *p)
+                    {
+                        auto *g = static_cast<AddedGuard *>(p);
+                        auto rem = std::move(g->added);
+                        ITfLangBarItem_ **dst = g->out;
+                        delete g;
+                        for (size_t i = 0; i < rem.size(); i++) {
+                            if (tt_mem_writable(&dst[i], sizeof(dst[i]))) dst[i] = nullptr;
+                            com_safe_release(rem[i]);
+                        }
+                    }
+                };
+                auto *ag = new (std::nothrow) AddedGuard{ ppItem, {} };
+                if (!ag) { copy_guard.end(); delete copy; return E_OUTOFMEMORY; }
+                tt::UnwindUndo add_guard(ag, AddedGuard::cleanup);
                 for (ULONG idx = 0; idx < take; idx++) {
                     ITfLangBarItem_ *item = (*copy)[idx]->ptr;
                     com_safe_addref(item);
                     ppItem[idx] = item;
+                    ag->added.push_back(item);
                 }
+                add_guard.end();
+                delete ag;
             }
             copy_guard.end();
         }
@@ -7368,7 +7483,10 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
 
 static HRESULT WINAPI tt_SetInputScopeXML(HWND hwnd, WCHAR *pszXML)
 {
-    if (!hwnd) return E_INVALIDARG;
+    if (!msctf_is_window(hwnd)) {
+        tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
+        return E_INVALIDARG;
+    }
     InputScopeData d;
     if (pszXML) {
         size_t len = 0;
@@ -7543,17 +7661,34 @@ static HRESULT WINAPI tt_TF_ClearLangBarAddIns(const GUID *rclsid)
 {
     if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID))) return E_INVALIDARG;
     GUID target = *rclsid;
-    std::vector<LangBarItemMgrImpl *> mgrs;
+    struct MgrGuard {
+        std::vector<LangBarItemMgrImpl *> v;
+        size_t idx = 0;
+        static void cleanup(void *p)
+        {
+            auto *g = static_cast<MgrGuard *>(p);
+            auto rem = std::move(g->v);
+            size_t i = g->idx;
+            delete g;
+            for (; i < rem.size(); i++) rem[i]->Release();
+        }
+    };
+    auto *mg = new (std::nothrow) MgrGuard();
+    if (!mg) return E_OUTOFMEMORY;
     pthread_mutex_lock(&g_langbar_mgrs_lock);
     for (auto *m : g_langbar_mgrs) {
-        if (m && m->try_addref()) mgrs.push_back(m);
+        if (m && m->try_addref()) mg->v.push_back(m);
     }
     pthread_mutex_unlock(&g_langbar_mgrs_lock);
-
-    for (auto *m : mgrs) {
+    tt::UnwindUndo guard(mg, MgrGuard::cleanup);
+    while (mg->idx < mg->v.size()) {
+        LangBarItemMgrImpl *m = mg->v[mg->idx];
         m->clear_addins_for_clsid(target);
+        mg->idx++;
         m->Release();
     }
+    guard.end();
+    delete mg;
     return S_OK;
 }
 

@@ -323,6 +323,7 @@ template <class I> struct FormatImpl : I {
     DWRITE_AUTOMATIC_FONT_AXES_ WINAPI TT_NOSP GetAutomaticFontAxes() override { LockGuard g(mu); return fd.auto_axes; }
     HRESULT WINAPI TT_NOSP SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_ axes) override
     { LockGuard g(mu);
+        if (axes != DWRITE_AUTOMATIC_FONT_AXES_NONE_ && axes != DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE_) return E_INVALIDARG;
         fd.auto_axes = axes;
         dirty = true;
         return S_OK;
@@ -2373,21 +2374,31 @@ HRESULT dwrite_create_ellipsis_sign(void *format, void **out)
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!format) return E_INVALIDARG;
-    FormatData d;
-    if (HRESULT hr = read_format((IDWriteTextFormat *)format, d)) return hr;
-    if ((d.reading >= 2) == (d.flow < 2)) return DWRITE_E_FLOWDIRECTIONCONFLICTS;
+    auto *d = new (std::nothrow) FormatData();
+    if (!d) return E_OUTOFMEMORY;
+    tt::UnwindUndo d_undo(d, [](void *p) { delete static_cast<FormatData *>(p); });
+    if (HRESULT hr = read_format((IDWriteTextFormat *)format, *d)) { d_undo.end(); delete d; return hr; }
+    if ((d->reading >= 2) == (d->flow < 2)) { d_undo.end(); delete d; return DWRITE_E_FLOWDIRECTIONCONFLICTS; }
     auto *e = new (std::nothrow) EllipsisSign();
-    if (!e) return E_OUTOFMEMORY;
-    e->size = d.size; e->reading = d.reading; e->locale = d.locale;
-    e->face = AppPtr<IDWriteFontFace>(face_for(d.coll.get(), d.family, d.weight, d.style, d.stretch, 0x2026, d.locale));
+    if (!e) { d_undo.end(); delete d; return E_OUTOFMEMORY; }
+    tt::UnwindUndo e_undo(e, [](void *p) { static_cast<EllipsisSign *>(p)->Release(); });
+    FLOAT sz = d->size;
+    e->size = sz; e->reading = d->reading; e->locale = d->locale;
+    e->face = AppPtr<IDWriteFontFace>(face_for(d->coll.get(), d->family, d->weight, d->style, d->stretch, 0x2026, d->locale));
+    d_undo.end();
+    delete d;
     if (e->face) {
         e->glyph = glyph_of(e->face.get(), 0x2026);
-        DWRITE_FONT_METRICS_ fm; e->face->GetMetrics(&fm);
-        DWRITE_GLYPH_METRICS_ gm = {};
-        e->face->GetDesignGlyphMetrics(&e->glyph, 1, &gm, FALSE);
-        FLOAT sc = d.size / (fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048);
-        e->advance = gm.advanceWidth * sc; e->ascent = fm.ascent * sc; e->descent = fm.descent * sc;
+        if (tt_probe_com_iface(e->face.get(), 11, true)) {
+            DWRITE_FONT_METRICS_ fm = {};
+            { tt::CallOut app; e->face->GetMetrics(&fm); }
+            DWRITE_GLYPH_METRICS_ gm = {};
+            { tt::CallOut app; e->face->GetDesignGlyphMetrics(&e->glyph, 1, &gm, FALSE); }
+            FLOAT sc = sz / (fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048);
+            e->advance = gm.advanceWidth * sc; e->ascent = fm.ascent * sc; e->descent = fm.descent * sc;
+        }
     }
+    e_undo.end();
     *out = static_cast<IDWriteInlineObject *>(e);
     return S_OK;
 }

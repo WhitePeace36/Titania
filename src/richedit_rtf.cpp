@@ -924,7 +924,7 @@ std::string rtf_write(const doc &d, int from, int to)
         if (all ? (c.effects & (CFE_SUBSCRIPT | CFE_SUPERSCRIPT)) != 0 : ((c.effects ^ p0.effects) & (CFE_SUBSCRIPT | CFE_SUPERSCRIPT)) != 0) {
             o += (c.effects & CFE_SUPERSCRIPT) ? "\\super" : (c.effects & CFE_SUBSCRIPT) ? "\\sub" : "\\nosupersub"; need_space = true;
         }
-        if (all ? c.offset != 0 : c.offset != p0.offset) { snprintf(buf, sizeof buf, c.offset >= 0 ? "\\up%d" : "\\dn%d", (c.offset >= 0 ? c.offset : -c.offset) / 10); o += buf; need_space = true; }
+        if (all ? c.offset != 0 : c.offset != p0.offset) { int64_t off = c.offset; snprintf(buf, sizeof buf, off >= 0 ? "\\up%lld" : "\\dn%lld", (long long)((off >= 0 ? off : -off) / 10)); o += buf; need_space = true; }
         if (all || c.height != p0.height) { snprintf(buf, sizeof buf, "\\fs%d", c.height / 10); o += buf; need_space = true; }
         if (all || c.lcid != p0.lcid) { snprintf(buf, sizeof buf, "\\lang%u", c.lcid); o += buf; need_space = true; }
         cur = c; prev = &cur;

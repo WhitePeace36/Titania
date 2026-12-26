@@ -1150,7 +1150,9 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             if (FAILED(dwrite_create_font_face_ref1(p->files.empty() ? nullptr : p->files[0].get(), p->unix_path, p->index, p->sims,
                 ax, nax, &tmp)) || !tmp)
                 return FALSE;
+            tt::UnwindUndo tmp_undo(tmp, [](void *x) { static_cast<IDWriteFontFaceReference1 *>(x)->Release(); });
             BOOL eq = tmp->Equals(other);
+            tmp_undo.end();
             tmp->Release();
             return eq;
         }
@@ -1176,17 +1178,21 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             IDWriteFontFaceReference *tmp = NULL;
             if (FAILED(dwrite_create_font_face_ref(p->files.empty() ? nullptr : p->files[0].get(), p->unix_path, p->index, p->sims, &tmp)) || !tmp)
                 return 0;
+            tt::UnwindUndo tmp_undo(tmp, [](void *x) { static_cast<IDWriteFontFaceReference *>(x)->Release(); });
             UINT64 sz = tmp->GetFileSize();
+            tmp_undo.end();
             tmp->Release();
             return sz;
         }
         HRESULT WINAPI GetFileTime(FILETIME *wt) override
         {
-            if (!wt) return E_INVALIDARG;
+            if (!wt || !tt_mem_writable(wt, sizeof *wt)) return E_INVALIDARG;
             IDWriteFontFaceReference *tmp = NULL;
             if (FAILED(dwrite_create_font_face_ref(p->files.empty() ? nullptr : p->files[0].get(), p->unix_path, p->index, p->sims, &tmp)) || !tmp)
                 return E_FAIL;
+            tt::UnwindUndo tmp_undo(tmp, [](void *x) { static_cast<IDWriteFontFaceReference *>(x)->Release(); });
             HRESULT hr = tmp->GetFileTime(wt);
+            tmp_undo.end();
             tmp->Release();
             return hr;
         }
@@ -1957,10 +1963,12 @@ struct Font final : tt::LiveCom<Font, IDWriteFont3> {
     int WINAPI GetStyle() override
     {
         if (sims & 2) return 1;
-        if (auto d = face_data()) {
-            int sl = 0;
-            dwrite_face_style_props(d.get(), nullptr, nullptr, &sl);
-            return sl;
+        if (data == system_collection()) {
+            if (auto d = face_data()) {
+                int sl = 0;
+                dwrite_face_style_props(d.get(), nullptr, nullptr, &sl);
+                return sl;
+            }
         }
         return e().style;
     }
@@ -2583,7 +2591,11 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
     }
     HRESULT WINAPI GetAlphaBlendParams(IDWriteRenderingParams *p, FLOAT *gamma, FLOAT *contrast, FLOAT *cleartype) override
     {
-        if (!p || !gamma || !contrast || !cleartype) return E_INVALIDARG;
+        if (!p || !gamma || !contrast || !cleartype ||
+            !tt_mem_writable(gamma, sizeof *gamma) ||
+            !tt_mem_writable(contrast, sizeof *contrast) ||
+            !tt_mem_writable(cleartype, sizeof *cleartype))
+            return E_INVALIDARG;
         if (render_mode == 2 /* GDI_CLASSIC */ || render_mode == 3 /* GDI_NATURAL */) {
             typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
             static const auto spi = (spi_t)tt_builtin_lookup("user32", "SystemParametersInfoW");
@@ -2594,7 +2606,16 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
             *cleartype = is_grayscale ? 0.0f : 1.0f;
             return S_OK;
         }
-        *gamma = p->GetGamma(); *contrast = p->GetEnhancedContrast(); *cleartype = is_grayscale ? 0.0f : p->GetClearTypeLevel();
+        if (!tt_probe_com_slots(p, is_grayscale ? std::initializer_list<size_t>{ 3, 4 } : std::initializer_list<size_t>{ 3, 4, 5 }))
+            return E_INVALIDARG;
+        FLOAT g = 0.0f, c = 0.0f, ct = 0.0f;
+        {
+            tt::CallOut app;
+            g = p->GetGamma();
+            c = p->GetEnhancedContrast();
+            ct = is_grayscale ? 0.0f : p->GetClearTypeLevel();
+        }
+        *gamma = g; *contrast = c; *cleartype = ct;
         return S_OK;
     }
 };
@@ -2965,27 +2986,37 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     HRESULT WINAPI DrawGlyphRunWithColorSupport(FLOAT x, FLOAT y, int measuring, const DWRITE_GLYPH_RUN_ *run,
         IDWriteRenderingParams *params, DWORD text_color, UINT32 palette_index, RECT_ *black_box) override
     {
-        if (black_box) *black_box = { 0, 0, 0, 0 };
+        if (black_box) {
+            if (!tt_mem_writable(black_box, sizeof *black_box)) return E_INVALIDARG;
+            *black_box = { 0, 0, 0, 0 };
+        }
         if (sz.cx == 0 || sz.cy == 0 || !bits) return S_OK;
         if (!run || !params || measuring < 0 || measuring > 2) return E_INVALIDARG;
         if (palette_index != 0xFFFFFFFFu) {
             IDWriteColorGlyphRunEnumerator *en = NULL;
             if (dwrite_translate_color_run(x, y, run, measuring, &xform, palette_index, &en) == S_OK && en) {
+                tt::UnwindUndo en_undo(en, [](void *p) { static_cast<IDWriteColorGlyphRunEnumerator *>(p)->Release(); });
                 RECT_ total = { 0, 0, 0, 0 };
                 bool have_box = false;
                 BOOL has = FALSE;
+                HRESULT draw_hr = S_OK;
+                auto to_ch = [](FLOAT v) -> uint32_t {
+                    if (!isfinite(v)) return 0u;
+                    FLOAT s = v * 255.0f;
+                    if (s <= 0.0f) return 0u;
+                    if (s >= 255.0f) return 255u;
+                    return (uint32_t)lroundf(s);
+                };
                 while (!FAILED(en->MoveNext(&has)) && has) {
                     const DWRITE_COLOR_GLYPH_RUN_ *cr = NULL;
                     if (FAILED(en->GetCurrentRun(&cr)) || !cr) continue;
                     DWORD col = text_color;
                     if (cr->paletteIndex != 0xFFFF) {
-                        uint32_t r = (uint32_t)std::clamp<int>((int)lroundf(cr->runColor.r * 255.0f), 0, 255);
-                        uint32_t g = (uint32_t)std::clamp<int>((int)lroundf(cr->runColor.g * 255.0f), 0, 255);
-                        uint32_t b = (uint32_t)std::clamp<int>((int)lroundf(cr->runColor.b * 255.0f), 0, 255);
-                        col = r | (g << 8) | (b << 16);
+                        col = to_ch(cr->runColor.r) | (to_ch(cr->runColor.g) << 8) | (to_ch(cr->runColor.b) << 16);
                     }
                     RECT_ lb = { 0, 0, 0, 0 };
-                    DrawGlyphRun(cr->baselineOriginX, cr->baselineOriginY, measuring, &cr->glyphRun, params, col, &lb);
+                    draw_hr = DrawGlyphRun(cr->baselineOriginX, cr->baselineOriginY, measuring, &cr->glyphRun, params, col, &lb);
+                    if (FAILED(draw_hr)) break;
                     if (lb.right > lb.left && lb.bottom > lb.top) {
                         if (!have_box) { total = lb; have_box = true; }
                         else {
@@ -2996,7 +3027,9 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
                         }
                     }
                 }
+                en_undo.end();
                 en->Release();
+                if (FAILED(draw_hr)) return draw_hr;
                 if (black_box && have_box) *black_box = total;
                 return S_OK;
             }
@@ -4125,10 +4158,14 @@ HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, I
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
+    auto *hdescs = new (std::nothrow) std::vector<DWriteFontDesc>(std::move(descs));
+    if (!hdescs) return E_OUTOFMEMORY;
+    tt::UnwindUndo hdescs_undo(hdescs, [](void *p) { delete static_cast<std::vector<DWriteFontDesc> *>(p); });
     auto *data = new (std::nothrow) CollectionData();
-    if (!data) return E_OUTOFMEMORY;
-    data->fonts.reserve(descs.size());
-    for (DWriteFontDesc &d : descs) {
+    if (!data) { hdescs_undo.end(); delete hdescs; return E_OUTOFMEMORY; }
+    tt::UnwindUndo data_undo(data, [](void *p) { delete static_cast<CollectionData *>(p); });
+    data->fonts.reserve(hdescs->size());
+    for (DWriteFontDesc &d : *hdescs) {
         if (d.index > (UINT32)INT32_MAX) continue;
         FontEntry fe;
         fe.path = std::move(d.unix_path);
@@ -4144,11 +4181,19 @@ HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, I
         fe.postscript = std::move(d.postscript);
         data->fonts.push_back(std::move(fe));
     }
+    hdescs_undo.end();
+    delete hdescs;
     data->group();
     auto *c = new (std::nothrow) Collection();
-    if (!c) { delete data; return E_OUTOFMEMORY; }
+    if (!c) { data_undo.end(); delete data; return E_OUTOFMEMORY; }
+    data_undo.end();
     c->data = data; c->owned = true; c->family_model = model;
-    if (source_set) { source_set->AddRef(); c->fontset.store(source_set, std::memory_order_release); }
+    if (source_set) {
+        tt::UnwindUndo c_undo(c, [](void *p) { static_cast<Collection *>(p)->Release(); });
+        if (dwrite_addref_safe(source_set))
+            c->fontset.store(source_set, std::memory_order_release);
+        c_undo.end();
+    }
     *out = c;
     return S_OK;
 }
@@ -4337,17 +4382,20 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
     {
         if (!fontfile || !tt_mem_writable(fontfile, sizeof *fontfile)) return E_INVALIDARG;
         *fontfile = NULL;
-        if (!factory || !tt_probe_com_slots(factory, { 8 }) || !file_url || !file_url[0]) return E_INVALIDARG;
+        ws b, f;
+        if (!factory || !tt_probe_com_slots(factory, { 8 }) ||
+            !file_url || !tt_read_guest_wstr(file_url, f, 32768) || f.empty() ||
+            !tt_read_guest_wstr(base_url, b, 32768, true))
+            return E_INVALIDARG;
         ws full;
-        if (base_url && base_url[0]) {
-            ws b = W(base_url), f = W(file_url);
+        if (!b.empty()) {
             if (f.find(u"://") != ws::npos) full = std::move(f);
             else {
-                if (!b.empty() && b.back() != u'/' && f[0] != u'/') b.push_back(u'/');
+                if (b.back() != u'/' && f[0] != u'/') b.push_back(u'/');
                 full = b + f;
             }
         } else {
-            full = W(file_url);
+            full = std::move(f);
         }
         tt::CallOut app;
         return factory->CreateCustomFontFileReference(full.c_str(), (UINT32)((full.size() + 1) * 2), this, fontfile);
@@ -4490,12 +4538,16 @@ HRESULT dwrite_create_in_memory_loader(IDWriteInMemoryFontFileLoader **out)
 
 HRESULT dwrite_create_http_loader(const WCHAR *referrer_url, const WCHAR *extra_headers, IDWriteRemoteFontFileLoader **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = NULL;
+    ws ref_s, hdr_s;
+    if (!tt_read_guest_wstr(referrer_url, ref_s, 32768, true) ||
+        !tt_read_guest_wstr(extra_headers, hdr_s, 32768, true))
+        return E_INVALIDARG;
     auto *l = new (std::nothrow) tt_dwrite::RemoteFontFileLoader();
     if (!l) return E_OUTOFMEMORY;
-    l->referrer = W(referrer_url);
-    l->headers = W(extra_headers);
+    l->referrer = std::move(ref_s);
+    l->headers = std::move(hdr_s);
     *out = l;
     return S_OK;
 }

@@ -14952,3 +14952,19 @@ src/d3drm.cpp                        ^test_h15m_med_1440\b
 src/dmusic.cpp                       ^test_h15m_med_1440\b
 src/dplay.cpp                        ^test_h15m_med_1440\b
 tests/test_h15m_med_1440.c           ^test_h15m_med_1440\b
+# test_h15k_ui_1440: Hunt-15 P5A Print/XPS/DWrite/UIA/RichEdit/MLang/MSCTF (H15K-1/2/7/8/9/10/11/12/13/14/15/19/20/24/25/26/28)
+src/winspool.cpp                     ^test_h15k_ui_1440\b
+src/winspool_ext.cpp                 ^test_h15k_ui_1440\b
+src/xps.cpp                          ^test_h15k_ui_1440\b
+src/prntvpt.cpp                      ^test_h15k_ui_1440\b
+src/dwrite.cpp                       ^test_h15k_ui_1440\b
+src/dwrite_analysis.cpp              ^test_h15k_ui_1440\b
+src/dwrite_fontset.cpp               ^test_h15k_ui_1440\b
+src/dwrite_tables.cpp                ^test_h15k_ui_1440\b
+src/dwrite_layout.cpp                ^test_h15k_ui_1440\b
+src/uiautomation.cpp                 ^test_h15k_ui_1440\b
+src/richedit.cpp                     ^test_h15k_ui_1440\b
+src/richedit_rtf.cpp                 ^test_h15k_ui_1440\b
+src/mlang.cpp                        ^test_h15k_ui_1440\b
+src/msctf.cpp                        ^test_h15k_ui_1440\b
+tests/test_h15k_ui_1440.c            ^test_h15k_ui_1440\b

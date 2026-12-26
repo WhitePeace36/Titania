@@ -107,6 +107,19 @@ static tt_wstr read_str_arg(const void *p, bool wide)
     std::string a((const char *)p, n);
     return tt_ws_from_acp(a.c_str());
 }
+static bool read_wstr_opt(const WCHAR *p, tt_wstr &out)
+{
+    out.clear();
+    if (!p) return true;
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(p, 32768, &n) || n >= 32768) return false;
+    out.assign(p, n);
+    return true;
+}
+static bool read_wstr_nonempty(const WCHAR *p, tt_wstr &out)
+{
+    return p && read_wstr_opt(p, out) && !out.empty();
+}
 
 /* Buffer packer matching winspool.cpp layout (structs at front, strings/DEVMODEs trailing) */
 struct ext_packer {
@@ -638,8 +651,12 @@ static WINAPI BOOL tt_DeleteFormA(HANDLE h, LPSTR name)
 static BOOL enum_monitors_impl(const WCHAR *server, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
     if (!needed || !returned) { tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE; }
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &st) || !tt_probe_write_range(returned, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+    }
     if (level != 1 && level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     *returned = 0;
     std::vector<monitor_entry> list;
@@ -743,13 +760,14 @@ static WINAPI BOOL tt_AddMonitorA(LPSTR srv, DWORD lv, BYTE *p)
 static BOOL delete_monitor_impl(const WCHAR *server, const WCHAR *env, const WCHAR *name)
 {
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!name || !*name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wname;
+    if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (!tt_ws_validate_env(env, false)) return FALSE;
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (size_t i = 0; i < s.monitors.size(); i++) {
-        if (tt_ws_same_name(s.monitors[i].name, name)) {
+        if (tt_ws_same_name(s.monitors[i].name, wname.c_str())) {
             if (s.monitors[i].builtin) { tt_set_last_error(ERR_ACCESS_DENIED_); return FALSE; }
             s.monitors.erase(s.monitors.begin() + (long)i);
             return TRUE;
@@ -770,8 +788,12 @@ static WINAPI BOOL tt_DeleteMonitorA(LPSTR srv, LPSTR env, LPSTR name)
 static BOOL enum_ports_impl(const WCHAR *server, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
     if (!needed || !returned) { tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE; }
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &st) || !tt_probe_write_range(returned, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+    }
     if (level != 1 && level != 2) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     *returned = 0;
     std::vector<port_entry> list;
@@ -832,7 +854,8 @@ static BOOL add_port_ex_impl(const WCHAR *server, DWORD level, const void *buf, 
     if (!buf || !tt_probe_read_range(buf, sizeof(port_info_1_), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    if (!monitor || !*monitor) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wmon;
+    if (!read_wstr_nonempty(monitor, wmon)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     port_info_1_ pi = {};
     memcpy(&pi, buf, sizeof pi);
     tt_wstr pname = read_str_arg(pi.pName, wide);
@@ -841,11 +864,11 @@ static BOOL add_port_ex_impl(const WCHAR *server, DWORD level, const void *buf, 
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     bool mon_ok = false;
-    for (const auto &m : s.monitors) if (tt_ws_same_name(m.name, monitor)) { mon_ok = true; break; }
+    for (const auto &m : s.monitors) if (tt_ws_same_name(m.name, wmon.c_str())) { mon_ok = true; break; }
     if (!mon_ok) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     for (const auto &p : s.ports)
         if (tt_ws_same_name(p.name, pname.c_str())) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
-    s.ports.push_back({ pname, tt_wstr(monitor), tt_wstr(monitor), 1, false });
+    s.ports.push_back({ pname, wmon, wmon, 1, false });
     return TRUE;
 }
 static WINAPI BOOL tt_AddPortExW(LPWSTR srv, DWORD lv, BYTE *buf, LPWSTR mon) { return add_port_ex_impl(srv, lv, buf, mon, true); }
@@ -859,11 +882,12 @@ static BOOL add_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *monitor)
 {
     (void)hwnd;
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!monitor || !*monitor) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wmon;
+    if (!read_wstr_nonempty(monitor, wmon)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
-    for (const auto &m : s.monitors) if (tt_ws_same_name(m.name, monitor)) {
+    for (const auto &m : s.monitors) if (tt_ws_same_name(m.name, wmon.c_str())) {
         tt_set_last_error(ERR_CANCELLED_); /* interactive port dialog has no user input in headless mode */
         return FALSE;
     }
@@ -904,12 +928,13 @@ static BOOL delete_port_impl(const WCHAR *server, HWND hwnd, const WCHAR *port)
 {
     (void)hwnd;
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!port || !*port) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wport;
+    if (!read_wstr_nonempty(port, wport)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (size_t i = 0; i < s.ports.size(); i++) {
-        if (tt_ws_same_name(s.ports[i].name, port)) {
+        if (tt_ws_same_name(s.ports[i].name, wport.c_str())) {
             if (s.ports[i].builtin) { tt_set_last_error(ERR_ACCESS_DENIED_); return FALSE; }
             s.ports.erase(s.ports.begin() + (long)i);
             return TRUE;
@@ -930,8 +955,12 @@ static WINAPI BOOL tt_DeletePortA(LPSTR srv, HWND hwnd, LPSTR port)
 static BOOL enum_print_processors_impl(const WCHAR *server, const WCHAR *env, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
     if (!needed || !returned) { tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE; }
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &st) || !tt_probe_write_range(returned, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+    }
     if (level != 1) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     const char16_t *valid_env = tt_ws_validate_env(env, true);
     if (!valid_env) return FALSE;
@@ -972,15 +1001,16 @@ static WINAPI BOOL tt_EnumPrintProcessorsA(LPSTR srv, LPSTR env, DWORD lv, BYTE 
 static BOOL add_print_processor_impl(const WCHAR *server, const WCHAR *env, const WCHAR *path, const WCHAR *name)
 {
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!path || !*path || !name || !*name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wpath, wname;
+    if (!read_wstr_nonempty(path, wpath) || !read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     const char16_t *valid_env = tt_ws_validate_env(env, false);
     if (!valid_env) return FALSE;
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (const auto &p : s.procs)
-        if (tt_ws_same_name(p.name, name)) { tt_set_last_error(ERR_PROC_EXISTS_); return FALSE; }
-    s.procs.push_back({ tt_wstr(name), w_of(valid_env), tt_wstr(path), false });
+        if (tt_ws_same_name(p.name, wname.c_str())) { tt_set_last_error(ERR_PROC_EXISTS_); return FALSE; }
+    s.procs.push_back({ wname, w_of(valid_env), wpath, false });
     return TRUE;
 }
 static WINAPI BOOL tt_AddPrintProcessorW(LPWSTR srv, LPWSTR env, LPWSTR path, LPWSTR name) { return add_print_processor_impl(srv, env, path, name); }
@@ -993,13 +1023,14 @@ static WINAPI BOOL tt_AddPrintProcessorA(LPSTR srv, LPSTR env, LPSTR path, LPSTR
 static BOOL delete_print_processor_impl(const WCHAR *server, const WCHAR *env, const WCHAR *name)
 {
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!name || !*name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wname;
+    if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (!tt_ws_validate_env(env, false)) return FALSE;
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (size_t i = 0; i < s.procs.size(); i++) {
-        if (tt_ws_same_name(s.procs[i].name, name)) {
+        if (tt_ws_same_name(s.procs[i].name, wname.c_str())) {
             if (s.procs[i].builtin) { tt_set_last_error(ERR_ACCESS_DENIED_); return FALSE; }
             s.procs.erase(s.procs.begin() + (long)i);
             return TRUE;
@@ -1018,17 +1049,22 @@ static WINAPI BOOL tt_DeletePrintProcessorA(LPSTR srv, LPSTR env, LPSTR name)
 static BOOL enum_datatypes_impl(const WCHAR *server, const WCHAR *proc_name, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
     if (!needed || !returned) { tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE; }
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &st) || !tt_probe_write_range(returned, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+    }
     if (level != 1) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!proc_name || !*proc_name) { tt_set_last_error(ERR_UNKNOWN_PROC_); return FALSE; }
+    tt_wstr wproc;
+    if (!read_wstr_nonempty(proc_name, wproc)) { tt_set_last_error(ERR_UNKNOWN_PROC_); return FALSE; }
     *returned = 0;
     {
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         s.init_defaults_locked();
         bool found = false;
-        for (const auto &p : s.procs) if (tt_ws_same_name(p.name, proc_name)) { found = true; break; }
+        for (const auto &p : s.procs) if (tt_ws_same_name(p.name, wproc.c_str())) { found = true; break; }
         if (!found) { tt_set_last_error(ERR_UNKNOWN_PROC_); return FALSE; }
     }
     static const char16_t *const types[] = { u"RAW", u"RAW [FF appended]", u"RAW [FF auto]", u"NT EMF 1.003", u"NT EMF 1.006", u"NT EMF 1.007", u"NT EMF 1.008", u"TEXT" };
@@ -1085,7 +1121,9 @@ static BOOL get_spool_dir_impl(const WCHAR *server, const WCHAR *env, DWORD leve
         return FALSE;
     }
     /* NULL/"" names the spooler's own (native x64) environment, also for a WOW64 caller (Win11 26100) */
-    const char16_t *valid_env = (env && *env) ? tt_ws_validate_env(env, false) : u"Windows x64";
+    tt_wstr wenv;
+    if (!read_wstr_opt(env, wenv)) { tt_set_last_error(ERR_INVALID_ENV_); return FALSE; }
+    const char16_t *valid_env = !wenv.empty() ? tt_ws_validate_env(wenv.c_str(), false) : u"Windows x64";
     if (!valid_env) return FALSE;
     tt_wstr dir = w_of(u"C:\\Windows\\system32\\spool\\") + w_of(sub) + w_of(u"\\") + env_arch_subdir(valid_env);
     if (wide) {
@@ -1160,13 +1198,14 @@ static WINAPI BOOL tt_AddPrintProvidorA(LPSTR srv, DWORD lv, BYTE *p)
 static BOOL delete_print_providor_impl(const WCHAR *server, const WCHAR *env, const WCHAR *name)
 {
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!name || !*name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wname;
+    if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (!tt_ws_validate_env(env, false)) return FALSE;
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
     s.init_defaults_locked();
     for (size_t i = 0; i < s.provs.size(); i++) {
-        if (tt_ws_same_name(s.provs[i].name, name)) {
+        if (tt_ws_same_name(s.provs[i].name, wname.c_str())) {
             if (s.provs[i].builtin) { tt_set_last_error(ERR_ACCESS_DENIED_); return FALSE; }
             s.provs.erase(s.provs.begin() + (long)i);
             return TRUE;
@@ -1187,9 +1226,13 @@ static WINAPI BOOL tt_DeletePrintProvidorA(LPSTR srv, LPSTR env, LPSTR name)
 static BOOL enum_printer_drivers_impl(const WCHAR *server, const WCHAR *env, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
 {
     if (!needed || !returned) { tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE; }
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &st) || !tt_probe_write_range(returned, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+    }
     size_t sz = tt_driver_info_size(level);
     if (!sz) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     const char16_t *valid_env = tt_ws_validate_env(env, true);
     if (!valid_env) return FALSE;
@@ -1302,7 +1345,8 @@ static BOOL delete_printer_driver_ex_impl(const WCHAR *server, const WCHAR *env,
 {
     (void)del_flag; (void)ver_flag;
     if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!name || !*name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wname;
+    if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     const char16_t *valid_env = tt_ws_validate_env(env, false);
     if (!valid_env) return FALSE;
     spooler_state &s = S();
@@ -1311,7 +1355,7 @@ static BOOL delete_printer_driver_ex_impl(const WCHAR *server, const WCHAR *env,
         tt::ScopedLock g(s.mu);
         s.init_defaults_locked();
         for (size_t i = 0; i < s.drivers.size(); i++) {
-            if (tt_ws_same_name(s.drivers[i].name, name) && tt_ws_same_name(s.drivers[i].env, (const WCHAR *)valid_env)) {
+            if (tt_ws_same_name(s.drivers[i].name, wname.c_str()) && tt_ws_same_name(s.drivers[i].env, (const WCHAR *)valid_env)) {
                 if (s.drivers[i].builtin) { tt_set_last_error(ERR_DRIVER_IN_USE_); return FALSE; }
                 s.drivers.erase(s.drivers.begin() + (long)i);
                 removed = true;
@@ -1594,17 +1638,18 @@ static WINAPI BOOL tt_ResetPrinterA(HANDLE h, void *def) { return reset_printer_
 
 static WINAPI BOOL tt_AddPrinterConnectionW(LPWSTR name)
 {
-    if (!name || !*name) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    tt_wstr wname;
+    if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     tt_printer_desc d;
-    if (!tt_printer_find(name, &d)) {
+    if (!tt_printer_find(wname.c_str(), &d)) {
         /* If UNC path \\server\printer and matches a local printer name after last backslash */
         const WCHAR *slash = nullptr;
-        for (const WCHAR *p = name; *p; p++) if (*p == '\\') slash = p;
+        for (const WCHAR *p = wname.c_str(); *p; p++) if (*p == '\\') slash = p;
         if (!slash || !tt_printer_find(slash + 1, &d)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     }
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    s.connected_printers.insert(lower_w(name));
+    s.connected_printers.insert(lower_w(wname));
     return TRUE;
 }
 static WINAPI BOOL tt_AddPrinterConnectionA(LPSTR name)
@@ -1614,10 +1659,11 @@ static WINAPI BOOL tt_AddPrinterConnectionA(LPSTR name)
 }
 static WINAPI BOOL tt_DeletePrinterConnectionW(LPWSTR name)
 {
-    if (!name || !*name) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    tt_wstr wname;
+    if (!read_wstr_nonempty(name, wname)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     spooler_state &s = S();
     tt::ScopedLock g(s.mu);
-    if (!s.connected_printers.erase(lower_w(name))) {
+    if (!s.connected_printers.erase(lower_w(wname))) {
         tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE;
     }
     return TRUE;
@@ -2115,59 +2161,70 @@ static WINAPI DWORD tt_EnumPrinterDataA(HANDLE h, DWORD idx, LPSTR vn, DWORD cbv
 
 static DWORD enum_printer_data_ex_impl(HANDLE hp, const WCHAR *key, void *buf, DWORD cb, DWORD *needed, DWORD *count, bool wide)
 {
-    tt_wstr root;
-    if (!handle_reg_root(hp, &root)) return ERR_INVALID_HANDLE_;
-    NTSTATUS st = 0;
-    if (!needed || !count ||
-        !tt_probe_write_range(needed, sizeof(DWORD), &st) ||
-        !tt_probe_write_range(count, sizeof(DWORD), &st)) return ERR_INVALID_PARAM_;
-    if (cb && (!buf || !tt_probe_write_range(buf, cb, &st))) return ERR_INVALID_USER_BUF_;
-    *count = 0; *needed = 0;
-    std::vector<std::pair<tt_wstr, reg_value>> items;
-    bool key_found = false;
-    const tt_wstr sub = normalize_reg_subkey(root, key);   /* reads the program's key: not under the lock */
     {
-        spooler_state &s = S();
-        tt::ScopedLock g(s.mu);
-        s.init_defaults_locked();
-        auto rit = s.reg.find(root);
-        if (rit != s.reg.end()) {
-            auto kit = rit->second.find(sub);
-            if (kit != rit->second.end()) {
-                key_found = true;
-                for (const auto &kv : kit->second.values) items.push_back(kv.second);
+        tt_wstr root;
+        if (!handle_reg_root(hp, &root)) return ERR_INVALID_HANDLE_;
+        NTSTATUS st = 0;
+        if (!needed || !count ||
+            !tt_probe_write_range(needed, sizeof(DWORD), &st) ||
+            !tt_probe_write_range(count, sizeof(DWORD), &st)) return ERR_INVALID_PARAM_;
+        if (cb && (!buf || !tt_probe_write_range(buf, cb, &st))) return ERR_INVALID_USER_BUF_;
+        *count = 0; *needed = 0;
+        size_t klen = 0;
+        bool readable = !key || tt_safe_wcsnlen(key, 32768, &klen);
+        if (readable) {
+            if (key && klen >= 32768) return ERR_INVALID_PARAM_;
+            tt_wstr wkey = key ? tt_wstr(key, klen) : tt_wstr();
+            std::vector<std::pair<tt_wstr, reg_value>> items;
+            bool key_found = false;
+            const tt_wstr sub = normalize_reg_subkey(root, key ? wkey.c_str() : nullptr);   /* reads the program's key: not under the lock */
+            {
+                spooler_state &s = S();
+                tt::ScopedLock g(s.mu);
+                s.init_defaults_locked();
+                auto rit = s.reg.find(root);
+                if (rit != s.reg.end()) {
+                    auto kit = rit->second.find(sub);
+                    if (kit != rit->second.end()) {
+                        key_found = true;
+                        for (const auto &kv : kit->second.values) items.push_back(kv.second);
+                    }
+                }
             }
+            if (!key_found) return ERR_FILE_NOT_FOUND_;
+            if (items.empty()) return ERR_SUCCESS_;
+            ext_packer pk(buf, cb, sizeof(printer_enum_values_) * items.size(), wide);
+            for (size_t i = 0; i < items.size(); i++) {
+                bool w = pk.fits();
+                printer_enum_values_ ev = {};
+                ev.pValueName = pk.str(items[i].first);
+                ev.cbValueName = wide ? (DWORD)((items[i].first.size() + 1) * 2) : (DWORD)(tt_ws_to_acp(items[i].first).size() + 1);
+                ev.dwType = items[i].second.type;
+                if (!wide && (ev.dwType == 1 || ev.dwType == 2) && items[i].second.data.size() >= 2) {
+                    tt_wstr ws((const WCHAR *)items[i].second.data.data(), items[i].second.data.size() / 2);
+                    while (!ws.empty() && ws.back() == 0) ws.pop_back();
+                    std::string a = tt_ws_to_acp(ws);
+                    ev.cbData = (DWORD)a.size() + 1;
+                    ev.pData = pk.blob(a.c_str(), ev.cbData);
+                } else if (!wide && ev.dwType == 7 && items[i].second.data.size() >= 2) {
+                    std::vector<char> ma = multisz_w_to_a(items[i].second.data);
+                    ev.cbData = (DWORD)ma.size();
+                    ev.pData = pk.blob(ma.data(), ev.cbData);
+                } else {
+                    ev.cbData = (DWORD)items[i].second.data.size();
+                    ev.pData = pk.blob(items[i].second.data.data(), ev.cbData);
+                }
+                if (w && pk.fits()) memcpy(pk.buf + i * sizeof(printer_enum_values_), &ev, sizeof ev);
+            }
+            *needed = (DWORD)pk.need;
+            if (!pk.fits()) return ERR_MORE_DATA_;
+            *count = (DWORD)items.size();
+            return ERR_SUCCESS_;
         }
     }
-    if (!key_found) return ERR_FILE_NOT_FOUND_;
-    if (items.empty()) return ERR_SUCCESS_;
-    ext_packer pk(buf, cb, sizeof(printer_enum_values_) * items.size(), wide);
-    for (size_t i = 0; i < items.size(); i++) {
-        bool w = pk.fits();
-        printer_enum_values_ ev = {};
-        ev.pValueName = pk.str(items[i].first);
-        ev.cbValueName = wide ? (DWORD)((items[i].first.size() + 1) * 2) : (DWORD)(tt_ws_to_acp(items[i].first).size() + 1);
-        ev.dwType = items[i].second.type;
-        if (!wide && (ev.dwType == 1 || ev.dwType == 2) && items[i].second.data.size() >= 2) {
-            tt_wstr ws((const WCHAR *)items[i].second.data.data(), items[i].second.data.size() / 2);
-            while (!ws.empty() && ws.back() == 0) ws.pop_back();
-            std::string a = tt_ws_to_acp(ws);
-            ev.cbData = (DWORD)a.size() + 1;
-            ev.pData = pk.blob(a.c_str(), ev.cbData);
-        } else if (!wide && ev.dwType == 7 && items[i].second.data.size() >= 2) {
-            std::vector<char> ma = multisz_w_to_a(items[i].second.data);
-            ev.cbData = (DWORD)ma.size();
-            ev.pData = pk.blob(ma.data(), ev.cbData);
-        } else {
-            ev.cbData = (DWORD)items[i].second.data.size();
-            ev.pData = pk.blob(items[i].second.data.data(), ev.cbData);
-        }
-        if (w && pk.fits()) memcpy(pk.buf + i * sizeof(printer_enum_values_), &ev, sizeof ev);
-    }
-    *needed = (DWORD)pk.need;
-    if (!pk.fits()) return ERR_MORE_DATA_;
-    *count = (DWORD)items.size();
-    return ERR_SUCCESS_;
+    /* Match Win11 RPC stub behavior (and test_locked_reads_1440): raise guest AV after releasing all C++ locals. */
+    tt_raise_av(false, key);
+    return ERR_INVALID_PARAM_;
 }
 static WINAPI DWORD tt_EnumPrinterDataExW(HANDLE h, LPCWSTR key, BYTE *buf, DWORD cb, DWORD *need, DWORD *cnt)
 {
@@ -2186,7 +2243,9 @@ static DWORD enum_printer_key_impl(HANDLE hp, const WCHAR *key, void *subkey, DW
     NTSTATUS st = 0;
     if (!needed || !tt_probe_write_range(needed, sizeof(DWORD), &st)) return ERR_INVALID_PARAM_;
     if (cb && (!subkey || !tt_probe_write_range(subkey, cb, &st))) return ERR_INVALID_USER_BUF_;
-    tt_wstr prefix = key ? lower_w(key) : tt_wstr();
+    tt_wstr wkey;
+    if (!read_wstr_opt(key, wkey)) return ERR_INVALID_PARAM_;
+    tt_wstr prefix = key ? lower_w(wkey) : tt_wstr();
     if (!prefix.empty() && prefix.back() != '\\') prefix.push_back('\\');
     std::set<tt_wstr> found_names;
     {
@@ -2265,6 +2324,19 @@ static WINAPI BOOL tt_FindNextPrinterChangeNotification(HANDLE hChange, DWORD *p
 {
     (void)pvReserved;
     if (!hChange || hChange == INVALID_HANDLE_VALUE) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    NTSTATUS st = 0;
+    if (pdwChange && !tt_probe_write_range(pdwChange, sizeof(DWORD), &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if (ppInfo && !tt_probe_write_range(ppInfo, sizeof(void *), &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    tt::Ref cur = tt::handle(hChange, TT_OBJ_EVENT);
+    if (!cur) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    printer_notify_info_ *info = nullptr;
+    if (ppInfo) {
+        info = (printer_notify_info_ *)tt_heap_alloc(sizeof(printer_notify_info_), true);
+        if (!info) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+        info->Version = 2;
+        info->Flags = 0;
+        info->Count = 0;
+    }
     UI("kernel32", ResetEvent, BOOL (WINAPI *)(HANDLE));
     DWORD changes = 0;
     bool found = false;
@@ -2272,36 +2344,23 @@ static WINAPI BOOL tt_FindNextPrinterChangeNotification(HANDLE hChange, DWORD *p
         spooler_state &s = S();
         tt::ScopedLock g(s.mu);
         for (auto &n : s.notifies) {
-            if (n.event == hChange) {
+            if (n.event == hChange && n.ev_obj.get() == cur.get()) {
                 changes = n.pending_changes;
                 n.pending_changes = 0;
                 if (ResetEvent_) ResetEvent_(hChange);
+                if (info) s.notify_info_caps[info] = 1;
                 found = true;
                 break;
             }
         }
     }
-    if (!found) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    if (pdwChange) {
-        NTSTATUS st = 0;
-        if (!tt_probe_write_range(pdwChange, sizeof(DWORD), &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
-        *pdwChange = changes;
+    if (!found) {
+        if (info) tt_heap_free(info);
+        tt_set_last_error(ERR_INVALID_HANDLE_);
+        return FALSE;
     }
-    if (ppInfo) {
-        NTSTATUS st = 0;
-        if (!tt_probe_write_range(ppInfo, sizeof(void *), &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
-        printer_notify_info_ *info = (printer_notify_info_ *)tt_heap_alloc(sizeof(printer_notify_info_), true);
-        if (!info) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
-        info->Version = 2;
-        info->Flags = 0;
-        info->Count = 0;
-        {
-            spooler_state &s = S();
-            tt::ScopedLock g(s.mu);
-            s.notify_info_caps[info] = 1;
-        }
-        *ppInfo = info;
-    }
+    if (pdwChange) *pdwChange = changes;
+    if (ppInfo) *ppInfo = info;
     return TRUE;
 }
 
@@ -3130,7 +3189,8 @@ static WINAPI HANDLE tt_OpenPrintProcessor(LPWSTR port, void *open_data)
 
 static WINAPI BOOL tt_PrintDocumentOnPrintProcessor(HANDLE hp, LPWSTR doc_name)
 {
-    if (!doc_name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wdoc;
+    if (!doc_name || !read_wstr_opt(doc_name, wdoc)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt::ScopedLock g(wp_mu);
     if (!wp_handles.count((print_proc_handle *)hp)) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     return TRUE;
@@ -3165,9 +3225,14 @@ namespace {
 WINAPI BOOL localui_add_port(LPCWSTR srv, HWND hwnd, LPCWSTR monitor, LPWSTR *out_name)
 {
     (void)hwnd;
-    if (out_name) *out_name = nullptr;
+    if (out_name) {
+        NTSTATUS st = 0;
+        if (!tt_probe_write_range(out_name, sizeof(LPWSTR), &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+        *out_name = nullptr;
+    }
     if (!is_local_server(srv)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
-    if (!monitor || !*monitor || !tt_ws_same_name(w_of(u"Local Port"), monitor)) {
+    tt_wstr wmon;
+    if (!read_wstr_nonempty(monitor, wmon) || !tt_ws_same_name(w_of(u"Local Port"), wmon.c_str())) {
         tt_set_last_error(ERR_UNKNOWN_PORT_);
         return FALSE;
     }

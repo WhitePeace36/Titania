@@ -1766,9 +1766,11 @@ class MultiLanguageObj final : public tt::Com<MultiLanguageObj, IMultiLanguage3>
                 copy_ascii_to_wbuf(sfi.wszFont, 32, face);
                 list.push_back(sfi);
             };
-            if (dwFlags & SCRIPTCONTF_FIXED_FONT_) add(se->fixed);
-            else if (dwFlags & SCRIPTCONTF_PROPORTIONAL_FONT_) add(se->prop);
-            else { add(se->fixed); add(se->prop); }
+            bool want_fixed = (dwFlags & SCRIPTCONTF_FIXED_FONT_) != 0;
+            bool want_prop  = (dwFlags & SCRIPTCONTF_PROPORTIONAL_FONT_) != 0;
+            if (!want_fixed && !want_prop) { want_fixed = true; want_prop = true; }
+            if (want_fixed) add(se->fixed);
+            if (want_prop)  add(se->prop);
 
             if (!pScriptFont) {
                 *puiFonts = (UINT)list.size();

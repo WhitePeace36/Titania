@@ -525,12 +525,22 @@ HRESULT WINAPI DWriteTextAnalyzer2::ApplyCharacterSpacing(FLOAT leading, FLOAT t
     FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets)
 {
     if (!(min_advance >= 0)) {   /* Windows clears a separate output first */
-        if (out_advances && out_advances != advances && glyph_count <= DWRITE_MAX_GLYPHS) memset(out_advances, 0, glyph_count * sizeof(FLOAT));
+        size_t ocb = 0;
+        if (out_advances && out_advances != advances && glyph_count <= DWRITE_MAX_GLYPHS &&
+            tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &ocb) && tt_mem_writable(out_advances, ocb))
+            memset(out_advances, 0, ocb);
         return E_INVALIDARG;
     }
     if (!len || !glyph_count) return S_OK;
-    if (!clusters || !advances || !offsets || !props || !out_advances || !out_offsets || !clusters_ok(clusters, len, glyph_count)) return E_INVALIDARG;
-    if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    if (len > DWRITE_MAX_TEXT || glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    size_t ccb = 0, acb = 0, ocb = 0, pcb = 0;
+    if (!clusters || !advances || !offsets || !props || !out_advances || !out_offsets ||
+        !tt::checked_mul((size_t)len, sizeof(UINT16), &ccb) || !tt_mem_readable(clusters, ccb) ||
+        !tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &acb) || !tt_mem_readable(advances, acb) || !tt_mem_writable(out_advances, acb) ||
+        !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_readable(offsets, ocb) || !tt_mem_writable(out_offsets, ocb) ||
+        !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &pcb) || !tt_mem_readable(props, pcb) ||
+        !clusters_ok(clusters, len, glyph_count))
+        return E_INVALIDARG;
     /* another thread of the program may have changed the map since clusters_ok: each entry is read once more, and checked */
     UINT16 c;
     tt_read_once(c, clusters);
@@ -632,7 +642,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetGlyphOrientationTransform(int angle, BOOL
 HRESULT WINAPI DWriteTextAnalyzer2::GetScriptProperties(DWRITE_SCRIPT_ANALYSIS_ sa, DWRITE_SCRIPT_PROPERTIES_ *props)
 {
     const ScriptInfo *si = script_info(sa.script);
-    if (!props || !si) return E_INVALIDARG;
+    if (!props || !tt_mem_writable(props, sizeof *props) || !si) return E_INVALIDARG;
     *props = {};
     props->isoScriptCode = (UINT32)(uint8_t)si->iso[0] | (uint8_t)si->iso[1] << 8 | (uint8_t)si->iso[2] << 16 | (UINT32)(uint8_t)si->iso[3] << 24;
     props->isoScriptNumber = si->number;
@@ -695,7 +705,12 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustificationOpportunities(IDWriteFontFac
     const ScriptInfo *si = script_info(sa.script);
     if (!si || !(em >= 0)) return E_INVALIDARG;
     if (!glyph_count) return S_OK;
-    if (!props || !jo) return E_INVALIDARG;
+    if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    size_t pcb = 0, jcb = 0;
+    if (!props || !jo ||
+        !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_SHAPING_GLYPH_PROPERTIES_), &pcb) || !tt_mem_readable(props, pcb) ||
+        !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_JUSTIFICATION_OPPORTUNITY_), &jcb) || !tt_mem_writable(jo, jcb))
+        return E_INVALIDARG;
     bool connected = si->just == 0x0640, dividers = si->flags & UWD;
     for (UINT32 g = 0; g < glyph_count; g++) {
         DWRITE_JUSTIFICATION_OPPORTUNITY_ o = {};
@@ -728,8 +743,13 @@ HRESULT WINAPI DWriteTextAnalyzer2::JustifyGlyphAdvances(FLOAT width, UINT32 gly
     const FLOAT *advances, const DWRITE_GLYPH_OFFSET_ *offsets, FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets)
 {
     if (!glyph_count) return S_OK;
-    if (!jo || !advances || !offsets || !out_advances || !out_offsets || !isfinite(width)) return E_INVALIDARG;
     if (glyph_count > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
+    size_t jcb = 0, acb = 0, ocb = 0;
+    if (!jo || !advances || !offsets || !out_advances || !out_offsets || !isfinite(width) ||
+        !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_JUSTIFICATION_OPPORTUNITY_), &jcb) || !tt_mem_readable(jo, jcb) ||
+        !tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &acb) || !tt_mem_readable(advances, acb) || !tt_mem_writable(out_advances, acb) ||
+        !tt::checked_mul((size_t)glyph_count, sizeof(DWRITE_GLYPH_OFFSET_), &ocb) || !tt_mem_readable(offsets, ocb) || !tt_mem_writable(out_offsets, ocb))
+        return E_INVALIDARG;
     double total = 0;
     for (UINT32 g = 0; g < glyph_count; g++) total += advances[g];
     double want = (double)width - total;
@@ -839,7 +859,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
 HRESULT WINAPI DWriteTextAnalyzer2::GetGlyphOrientationTransform(int angle, BOOL sideways, FLOAT origin_x, FLOAT origin_y, DWRITE_MATRIX_ *m)
 {
     static const DWRITE_MATRIX_ rotations[4] = { { 1, 0, 0, 1, 0, 0 }, { 0, 1, -1, 0, 0, 0 }, { -1, 0, 0, -1, 0, 0 }, { 0, -1, 1, 0, 0, 0 } };
-    if (!m) return E_INVALIDARG;
+    if (!m || !tt_mem_writable(m, sizeof *m)) return E_INVALIDARG;
     if ((unsigned)angle > 3) { *m = {}; return E_INVALIDARG; }
     unsigned r = (angle + (sideways ? 1 : 0)) & 3;   /* sideways glyphs turn a quarter further */
     *m = rotations[r];

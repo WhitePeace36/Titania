@@ -683,7 +683,9 @@ tt_print_job *tt_print_job_start(const WCHAR *printer, const tt_devmodew *dm, co
         out = ask_output_file(j->title);
         if (out.empty()) { delete j; tt_set_last_error(ERROR_CANCELLED_); return nullptr; }
     }
-    if (same_name(wstr_of(u"NUL:"), out.c_str()) || same_name(wstr_of(u"NUL"), out.c_str())) out = wstr_of(u"Z:\\dev\\null");   /* discarded */
+    if (same_name(wstr_of(u"NUL:"), out.c_str()) || same_name(wstr_of(u"NUL"), out.c_str()) ||
+        (out.empty() && (same_name(wstr_of(u"NUL:"), p.port.c_str()) || same_name(wstr_of(u"NUL"), p.port.c_str()))))
+        out = wstr_of(u"Z:\\dev\\null");   /* discarded */
     else if (!out.empty() && is_port(out.c_str())) out.clear();   /* a port name: the printer's own destination */
     if (out.empty()) {   /* a CUPS queue: spool to a temporary file */
         cups_queue q;
@@ -1212,8 +1214,12 @@ const char16_t *validate_driver_env(const WCHAR *env)
 {
     static const char16_t *const envs[] = { u"Windows x64", u"Windows NT x86", u"Windows ARM", u"Windows ARM64", u"Windows 4.0" };
     const char16_t *def = TT_64 ? u"Windows x64" : u"Windows NT x86";
-    if (!env || !*env) return def;
-    for (const char16_t *e : envs) if (same_name(wstr_of(e), env)) return e;
+    if (!env) return def;
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(env, 128, &n) || n >= 128) { tt_set_last_error(ERROR_INVALID_ENVIRONMENT_); return nullptr; }
+    if (!n) return def;
+    tt_wstr copy(env, n);
+    for (const char16_t *e : envs) if (same_name(wstr_of(e), copy.c_str())) return e;
     tt_set_last_error(ERROR_INVALID_ENVIRONMENT_);
     return nullptr;
 }
@@ -1589,7 +1595,7 @@ static DWORD start_doc_printer(HANDLE hp, DWORD level, const doc_info_1 *di, boo
     if (!safe_s(di_copy.pDocName, name) || !safe_s(di_copy.pOutputFile, output) || !safe_s(di_copy.pDatatype, type)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
     }
-    if (!type.empty() && !same_name(wstr_of(u"RAW"), type.c_str())) { tt_set_last_error(ERROR_INVALID_DATATYPE_); return 0; }
+    if (!type.empty() && !same_name(wstr_of(u"RAW"), type.c_str()) && !same_name(wstr_of(u"XPS_PASS"), type.c_str())) { tt_set_last_error(ERROR_INVALID_DATATYPE_); return 0; }
     tt_print_job *j = tt_print_job_start(h->p.name.c_str(), &h->dm, name.c_str(), output.empty() ? nullptr : output.c_str(), true);
     if (!j) return 0;
     if (h->closed || h->job) {   /* closed or started again from the save dialog's message loop */
@@ -1881,8 +1887,7 @@ bool tt_ws_seek_handle(HANDLE hp, int64_t dist, int64_t *new_pos, DWORD method)
     handle_use h(hp);
     if (!h) return false;
     if (!h->job || !h->job->f) { tt_set_last_error(ERROR_SPL_NO_STARTDOC_); return false; }
-    NTSTATUS pst = 0;
-    if (new_pos && !tt_probe_write_range(new_pos, sizeof(int64_t), &pst)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return false; }
+    if (new_pos && !tt_mem_writable(new_pos, sizeof(int64_t))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return false; }
     int whence = method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : method == 2 ? SEEK_END : -1;
     if (whence < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     fflush(h->job->f);
@@ -1919,7 +1924,11 @@ int tt_ws_device_caps_a(LPCSTR device, LPCSTR port, WORD cap, LPSTR out, const v
 tt_wstr tt_ws_ask_output_file(const tt_wstr &title) { return ask_output_file(title); }
 const char16_t *tt_ws_validate_env(const WCHAR *env, bool allow_all)
 {
-    if (allow_all && env && same_name(wstr_of(u"all"), env)) return u"all";
+    if (allow_all && env) {
+        size_t n = 0;
+        if (!tt_safe_cwcsnlen(env, 128, &n) || n >= 128) { tt_set_last_error(ERROR_INVALID_ENVIRONMENT_); return nullptr; }
+        if (n == 3 && same_name(wstr_of(u"all"), tt_wstr(env, n).c_str())) return u"all";
+    }
     return validate_driver_env(env);
 }
 void tt_ws_default_devmode(const tt_printer_desc &p, tt_devmodew *dm) { default_devmode(p, dm); }

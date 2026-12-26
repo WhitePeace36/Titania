@@ -1051,20 +1051,27 @@ int dwrite_width_to_stretch(FLOAT width)
 
 void dwrite_axes_to_wss(const DWRITE_FONT_AXIS_VALUE_ *vals, UINT32 n, int *weight, int *stretch, int *style)
 {
-    int w = 400, st = 5, sl = 0;
+    int w = weight ? *weight : 400;
+    int st = stretch ? *stretch : 5;
+    int sl = style ? *style : 0;
+    bool ital_on = false;
     for (UINT32 i = 0; vals && i < n; i++) {
+        FLOAT v = vals[i].value;
+        if (!isfinite(v)) continue;
         switch (vals[i].axisTag) {
         case DWRITE_FONT_AXIS_TAG_WEIGHT_:
-            w = (int)std::clamp<FLOAT>(roundf(vals[i].value), 1.0f, 999.0f);
+            w = (int)std::clamp<FLOAT>(roundf(v), 1.0f, 999.0f);
             break;
         case DWRITE_FONT_AXIS_TAG_WIDTH_:
-            st = dwrite_width_to_stretch(vals[i].value);
+            st = dwrite_width_to_stretch(v);
             break;
         case DWRITE_FONT_AXIS_TAG_ITALIC_:
-            if (vals[i].value >= 0.5f) sl = 2;
+            if (v >= 0.5f) { sl = 2; ital_on = true; }
+            else if (sl == 2) sl = 0;
             break;
         case DWRITE_FONT_AXIS_TAG_SLANT_:
-            if (fabsf(vals[i].value) >= 1.0f && sl == 0) sl = 1;
+            if (fabsf(v) >= 1.0f) { if (!ital_on && sl != 2) sl = 1; }
+            else if (!ital_on && sl == 1) sl = 0;
             break;
         default: break;
         }
@@ -1076,6 +1083,9 @@ void dwrite_axes_to_wss(const DWRITE_FONT_AXIS_VALUE_ *vals, UINT32 n, int *weig
 
 UINT32 dwrite_wss_to_axes(const DWRITE_FONT_AXIS_VALUE_ *in_vals, UINT32 in_count, int weight, int stretch, int style, FLOAT size, DWRITE_FONT_AXIS_VALUE_ *out_vals)
 {
+    size_t cb = 0;
+    if (in_count > 4096 || (in_count && (!in_vals || !tt::checked_mul((size_t)in_count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(in_vals, cb))))
+        return 0;
     auto has_tag = [&](UINT32 tag) {
         for (UINT32 i = 0; in_vals && i < in_count; i++) if (in_vals[i].axisTag == tag) return true;
         return false;
@@ -1098,7 +1108,10 @@ UINT32 dwrite_wss_to_axes(const DWRITE_FONT_AXIS_VALUE_ *in_vals, UINT32 in_coun
     }
     if (size > 0.0f && !has_tag(DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE_))
         buf[n++] = { DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE_, size };
-    if (out_vals && n) memcpy(out_vals, buf, (size_t)n * sizeof(DWRITE_FONT_AXIS_VALUE_));
+    if (out_vals && n) {
+        if (!tt_mem_writable(out_vals, (size_t)n * sizeof(DWRITE_FONT_AXIS_VALUE_))) return 0;
+        memcpy(out_vals, buf, (size_t)n * sizeof(DWRITE_FONT_AXIS_VALUE_));
+    }
     return n;
 }
 

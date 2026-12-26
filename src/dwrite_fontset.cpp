@@ -6,6 +6,7 @@
 #include "dwrite.h"
 #include "util/ascii.h"
 #include "util/call_refs.h"
+#include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/east_asian_fonts.h"
 #include "util/filetime.h"
@@ -141,17 +142,18 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
     UINT32 next_token = 1;
     ~FontDownloadQueue()
     {
-        for (auto &p : listeners) p.second->Release();
+        auto old = std::move(listeners);
         listeners.clear();
         pthread_mutex_destroy(&lock);
+        for (auto &p : old) tt::com_release_safe(p.second);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontDownloadQueue }); }
     HRESULT WINAPI AddListener(IDWriteFontDownloadListener *listener, UINT32 *token) override
     {
         if (!token || !tt_mem_writable(token, sizeof *token)) return E_INVALIDARG;
         *token = 0;
-        if (!listener) return E_INVALIDARG;
-        listener->AddRef();
+        if (!listener || !tt_probe_com_iface(listener, 3, true)) return E_INVALIDARG;
+        if (!tt::com_addref_safe(listener)) return E_INVALIDARG;
         UINT32 t = 0;
         {
             tt::ScopedLock g(lock);
@@ -171,7 +173,7 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
                     }
                 }
             }
-            if (dropped) dropped->Release();
+            if (dropped) tt::com_release_safe(dropped);
             return E_INVALIDARG;
         }
         return S_OK;
@@ -190,7 +192,7 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
             }
         }
         if (!dropped) return E_INVALIDARG;
-        dropped->Release();
+        tt::com_release_safe(dropped);
         return S_OK;
     }
     BOOL WINAPI IsEmpty() override { return TRUE; }
@@ -901,10 +903,12 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     /* Slot 8: GetPropertyValues(id, preferred_locales, &string_list) */
     HRESULT WINAPI GetPropertyValues(int id, const WCHAR *preferred_locales, IDWriteStringList **values) override
     {
-        if (!values) return E_INVALIDARG;
+        if (!values || !tt_mem_writable(values, sizeof *values)) return E_INVALIDARG;
         *values = NULL;
         if (!valid_prop_id(id)) return E_INVALIDARG;
-        auto prefs = split_locales(preferred_locales);
+        ws loc_buf;
+        if (!tt_read_guest_wstr(preferred_locales, loc_buf, 4096, true)) return E_INVALIDARG;
+        auto prefs = split_locales(loc_buf.empty() ? nullptr : (const WCHAR *)loc_buf.c_str());
         auto *sl = new (std::nothrow) StringList();
         if (!sl) return E_OUTOFMEMORY;
         std::unordered_set<ws> seen;
@@ -1352,14 +1356,20 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     HRESULT WINAPI GetMatchingFonts(const WCHAR *family_name, const DWRITE_FONT_AXIS_VALUE_ *axis_values, UINT32 axis_value_count,
         int allowed_simulations, IDWriteFontSet4 **fonts) override
     {
-        if (!fonts) return E_INVALIDARG;
+        if (!fonts || !tt_mem_writable(fonts, sizeof *fonts)) return E_INVALIDARG;
         *fonts = NULL;
-        if (!family_name || (axis_value_count && !axis_values) || (allowed_simulations & ~3) != 0) return E_INVALIDARG;
-        ws fam = W(family_name);
+        if (axis_value_count > 4096) return E_OUTOFMEMORY;
+        ws fam;
+        size_t cb = 0;
+        if (!family_name || !tt_read_guest_wstr(family_name, fam, 4096) || (allowed_simulations & ~3) != 0 ||
+            (axis_value_count && (!axis_values || !tt::checked_mul((size_t)axis_value_count, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axis_values, cb))))
+            return E_INVALIDARG;
+        std::vector<DWRITE_FONT_AXIS_VALUE_> ax_copy;
+        if (axis_value_count) ax_copy.assign(axis_values, axis_values + axis_value_count);
         std::vector<std::pair<double, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
             if (!entries[i]->matches_family(fam)) continue;
-            scored.push_back({ entries[i]->axis_distance(axis_values, axis_value_count), i });
+            scored.push_back({ entries[i]->axis_distance(ax_copy.empty() ? nullptr : ax_copy.data(), axis_value_count), i });
         }
         std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         auto *fs = new (std::nothrow) FontSet();
@@ -1860,11 +1870,19 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
             d.weight = e->weight;
             d.stretch = e->stretch;
             d.style = e->style;
-            d.family = e->first_prop(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_);
-            if (d.family.empty()) d.family = e->first_prop(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_);
-            if (d.family.empty()) d.family = e->first_prop(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_);
-            d.face_name = e->first_prop(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_);
-            if (d.face_name.empty()) d.face_name = e->first_prop(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_);
+            if (model == DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC_) {
+                d.family = e->first_prop(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_);
+                if (d.family.empty()) d.family = e->first_prop(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_);
+                if (d.family.empty()) d.family = e->first_prop(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_);
+                d.face_name = e->first_prop(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_);
+                if (d.face_name.empty()) d.face_name = e->first_prop(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_);
+            } else {
+                d.family = e->first_prop(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_);
+                if (d.family.empty()) d.family = e->first_prop(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_);
+                if (d.family.empty()) d.family = e->first_prop(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_);
+                d.face_name = e->first_prop(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_);
+                if (d.face_name.empty()) d.face_name = e->first_prop(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_);
+            }
             d.full_name = e->first_prop(DWRITE_FONT_PROPERTY_ID_FULL_NAME_);
             d.postscript = e->first_prop(DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME_);
             descs.push_back(std::move(d));
@@ -1913,11 +1931,19 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
                 }
                 return r;
             };
-            d.family = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_);
-            if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_);
-            if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_);
-            d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_);
-            if (d.face_name.empty()) d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_);
+            if (model == DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC_) {
+                d.family = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_);
+                if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_);
+                if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_);
+                d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_);
+                if (d.face_name.empty()) d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_);
+            } else {
+                d.family = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_);
+                if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_);
+                if (d.family.empty()) d.family = get_first(DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_);
+                d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_);
+                if (d.face_name.empty()) d.face_name = get_first(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_);
+            }
             d.full_name = get_first(DWRITE_FONT_PROPERTY_ID_FULL_NAME_);
             d.postscript = get_first(DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME_);
             int parsed = 0;
