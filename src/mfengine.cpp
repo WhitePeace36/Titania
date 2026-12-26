@@ -920,8 +920,7 @@ public:
         } else {
             if (!tt::checked_mul(px_n, (uint64_t)4, &need64)) return;
         }
-        static constexpr uint64_t kMaxStoreBytes = 256ull << 20;
-        if (!need64 || need64 > kMaxStoreBytes || need64 > (uint64_t)(SIZE_MAX - TT_OVERREAD) || (uint64_t)len < need64)
+        if (!need64 || need64 > (uint64_t)(SIZE_MAX - TT_OVERREAD) || (uint64_t)len < need64)
             return;
         size_t need = (size_t)need64;
         FrameBuf *b = nullptr;
@@ -2070,12 +2069,11 @@ public:
         if (dw / dh > aspect + 1e-6) { bw = floor(dh * aspect + 0.5); bx = dl + floor((dw - bw) / 2); }
         else if (dw / dh < aspect - 1e-6) { bh = floor(dw / aspect + 0.5); by = dt + floor((dh - bh) / 2); }
         static constexpr UINT kMaxFrameDim = 16384;
-        static constexpr size_t kMaxFrameBytes = 256u * 1024u * 1024u;
         size_t px_n = 0, img_bytes = 0;
         if (!W || !H || W > kMaxFrameDim || H > kMaxFrameDim ||
             !tt::checked_mul((size_t)W, (size_t)H, &px_n) ||
             !tt::checked_mul(px_n, (size_t)4, &img_bytes) ||
-            img_bytes > kMaxFrameBytes)
+            img_bytes > SIZE_MAX - TT_OVERREAD)
             return E_INVALIDARG;
         if (!img_.reserve(img_bytes + TT_OVERREAD) || !img_.resize(img_bytes))   /* to_texture scales from it */
             return E_OUTOFMEMORY;
@@ -2274,12 +2272,10 @@ public:
                     {
                         tt::ScopedLock x(xfer_lock_);
                         static constexpr UINT kMaxFrameDim = 16384;
-                        static constexpr size_t kMaxFrameBytes = 256u * 1024u * 1024u;
                         size_t px_n = 0, nv12_bytes = 0;
                         if (!d.Width || !d.Height || d.Width > kMaxFrameDim || d.Height > kMaxFrameDim ||
                             !tt::checked_mul((size_t)d.Width, (size_t)d.Height, &px_n) ||
-                            !tt::checked_add(px_n, px_n / 2, &nv12_bytes) ||
-                            nv12_bytes > kMaxFrameBytes) {
+                            !tt::checked_add(px_n, px_n / 2, &nv12_bytes)) {
                             hr = E_INVALIDARG;
                         } else if (SwsContext *c = sws(sws_nv12_, sw, sh, AV_PIX_FMT_NV12, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12); !c) {
                             hr = E_FAIL;
@@ -2340,12 +2336,10 @@ public:
             else {
 #ifdef TT_HAVE_FFMPEG
                 static constexpr UINT kMaxFrameDim = 16384;
-                static constexpr size_t kMaxFrameBytes = 256u * 1024u * 1024u;
                 size_t px_n = 0, nv12_bytes = 0;
                 if (!d.Width || !d.Height || d.Width > kMaxFrameDim || d.Height > kMaxFrameDim ||
                     !tt::checked_mul((size_t)d.Width, (size_t)d.Height, &px_n) ||
-                    !tt::checked_add(px_n, px_n / 2, &nv12_bytes) ||
-                    nv12_bytes > kMaxFrameBytes)
+                    !tt::checked_add(px_n, px_n / 2, &nv12_bytes))
                     return E_INVALIDARG;
                 if (!img2_.resize(nv12_bytes)) return E_OUTOFMEMORY;
                 SwsContext *c = sws(sws_nv12_, (int)d.Width, (int)d.Height, AV_PIX_FMT_BGRA, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12);
@@ -2808,8 +2802,9 @@ public:
         if (!attrs || !tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
         IMFMediaEngineNotify_ *cb = nullptr;
+        GUID k_cb = MF_MEDIA_ENGINE_CALLBACK, iid_notify = IID_IMFMediaEngineNotify;
         HRESULT hr;
-        { tt::AppCall app; hr = attrs->GetUnknown(MF_MEDIA_ENGINE_CALLBACK, IID_IMFMediaEngineNotify, (void **)&cb); }
+        { tt::AppCall app; hr = attrs->GetUnknown(k_cb, iid_notify, (void **)&cb); }
         if (hr < 0) return hr;   /* MF_E_ATTRIBUTENOTFOUND */
         if (!cb || !tt_probe_com_iface(cb, 4, true)) { tt::com_release_safe(cb); return E_INVALIDARG; }
         Engine *e = new (std::nothrow) Engine;
@@ -2829,18 +2824,20 @@ public:
         ULONGLONG hwnd = 0;
         UINT fmt = 0;
         IMFDXGIDeviceManager_ *dxgi = nullptr;
+        GUID k_dxgi = MF_MEDIA_ENGINE_DXGI_MANAGER, iid_dxgi = IID_IMFDXGIDeviceManager;
         HRESULT dhr;
         {
             tt::AppCall app;
-            dhr = attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&dxgi);
+            dhr = attrs->GetUnknown(k_dxgi, iid_dxgi, (void **)&dxgi);
         }
         if (dhr >= 0 && dxgi) {
             if (tt_probe_com_iface(dxgi, 3, true)) e->dxgi_ = dxgi;
             else tt::com_release_safe(dxgi);
         }
         tt_mf_ifaces::IMFMediaEngineExtension_ *ext_raw = nullptr;
+        GUID k_ext = tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, iid_ext = tt_mf_ifaces::IID_IMFMediaEngineExtension;
         HRESULT ehr;
-        { tt::AppCall app; ehr = attrs->GetUnknown(tt_mf_ifaces::MF_MEDIA_ENGINE_EXTENSION_, tt_mf_ifaces::IID_IMFMediaEngineExtension, (void **)&ext_raw); }
+        { tt::AppCall app; ehr = attrs->GetUnknown(k_ext, iid_ext, (void **)&ext_raw); }
         if (ehr >= 0 && ext_raw) {
             if (tt_probe_com_iface(ext_raw, 3, true)) {
                 auto *er = new (std::nothrow) tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_>(ext_raw, false);
@@ -2851,9 +2848,15 @@ public:
             }
         }
         {
-            tt::AppCall app;
-            attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY, &e->category_);
-            attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, &e->role_);
+            GUID k_cat = MF_MEDIA_ENGINE_AUDIO_CATEGORY, k_role = MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE;
+            UINT32 cat = e->category_, role = e->role_;
+            {
+                tt::AppCall app;
+                attrs->GetUINT32(k_cat, &cat);
+                attrs->GetUINT32(k_role, &role);
+            }
+            e->category_ = cat;
+            e->role_ = role;
         }
         static pthread_mutex_t sid_lock = PTHREAD_MUTEX_INITIALIZER;
         static GUID proc_session_id = {};
@@ -2881,11 +2884,12 @@ public:
                 en->Release();
             }
         }
+        GUID k_hwnd = MF_MEDIA_ENGINE_PLAYBACK_HWND, k_vfmt = MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT;
         HRESULT hhr, fhr;
         {
             tt::AppCall app;
-            hhr = attrs->GetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, &hwnd);
-            fhr = (hhr >= 0 && hwnd) ? E_FAIL : attrs->GetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, &fmt);
+            hhr = attrs->GetUINT64(k_hwnd, &hwnd);
+            fhr = (hhr >= 0 && hwnd) ? E_FAIL : attrs->GetUINT32(k_vfmt, &fmt);
         }
         if (hhr >= 0 && hwnd) { e->mode_ = MODE_RENDERING; e->hwnd_ = (HWND)(uintptr_t)hwnd; }
         else if (fhr >= 0) { e->mode_ = MODE_FRAME_SERVER; e->out_format_ = fmt; }

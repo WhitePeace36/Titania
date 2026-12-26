@@ -1879,8 +1879,7 @@ public:
             LONG fw, fh;
             { tt::ScopedLock l(frame_lock_); fw = w_; fh = h_; take_next_locked(); }
             fill_.clear();
-            if (total64 > 0 && actual >= 0 && (uint64_t)actual >= total64 &&
-                total64 <= 256ull * 1024ull * 1024ull && total64 <= SIZE_MAX) {
+            if (total64 > 0 && actual >= 0 && (uint64_t)actual >= total64 && total64 <= SIZE_MAX) {
                 FrameBuf *rb = FrameBuf::alloc((size_t)total64);
                 if (rb) {
                     tt::UnwindUndo rb_undo(rb, [](void *x) { static_cast<FrameBuf *>(x)->unpin(); }, false);
@@ -1913,7 +1912,7 @@ public:
         uint64_t stride64 = ((uint64_t)(uint32_t)b->biWidth * bpp + 3u) & ~3ull;
         uint64_t total64 = stride64 * (uint64_t)(uint32_t)rows;
         LONG actual = s->GetActualDataLength();
-        if (actual < 0 || (uint64_t)actual < total64 || total64 > 256ull * 1024ull * 1024ull || total64 > SIZE_MAX) return;
+        if (actual < 0 || (uint64_t)actual < total64 || total64 > SIZE_MAX) return;
         if (kind_ == KIND_VR && !tt_mem_readable(p, (size_t)total64)) return;   /* Receive takes it, nothing is drawn (Win11 26100) */
         size_t stride = (size_t)stride64;
         LONG fw, fh;
@@ -1923,7 +1922,7 @@ public:
             fw = w_; fh = h_;
             if (rows < fh || fw <= 0 || fh <= 0 || fw > b->biWidth || fw > 16384 || fh > 16384) return;
             dst_bytes = (uint64_t)(uint32_t)fw * (uint64_t)(uint32_t)fh * 4ull;
-            if (dst_bytes > SIZE_MAX || dst_bytes > 256ull * 1024ull * 1024ull) return;
+            if (dst_bytes > SIZE_MAX) return;
             take_next_locked();
         }
         FrameBuf *src_b = FrameBuf::alloc((size_t)total64);

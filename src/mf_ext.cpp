@@ -64,29 +64,45 @@ ser_attr_t deser_attrs() { static const ser_attr_t f = (ser_attr_t)tt_mfx_fn("mf
 
 HRESULT stm_write(IStream_ *s, const void *buf, size_t cb)
 {
+    if (!cb) return S_OK;
     const BYTE *p = (const BYTE *)buf;
+    ULONG cap = cb < 65536u ? (ULONG)cb : 65536u;
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    HRESULT hr = S_OK;
     while (cb) {
-        ULONG chunk = cb > 0x40000000u ? 0x40000000u : (ULONG)cb, wr = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s->Write(p, chunk, &wr); }
-        if (hr < 0) return hr;
-        if (!wr || wr > chunk) return E_FAIL;
+        ULONG chunk = cb < cap ? (ULONG)cb : cap, wr = 0;
+        memcpy(gbuf, p, chunk);
+        { tt::AppCall app; hr = s->Write(gbuf, chunk, &wr); }
+        if (hr < 0) break;
+        if (!wr || wr > chunk) { hr = E_FAIL; break; }
         p += wr; cb -= wr;
     }
-    return S_OK;
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    return hr;
 }
 HRESULT stm_read(IStream_ *s, void *buf, size_t cb)
 {
+    if (!cb) return S_OK;
     BYTE *p = (BYTE *)buf;
+    ULONG cap = cb < 65536u ? (ULONG)cb : 65536u;
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(cap, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    HRESULT hr = S_OK;
     while (cb) {
-        ULONG chunk = cb > 0x40000000u ? 0x40000000u : (ULONG)cb, rd = 0;
-        HRESULT hr;
-        { tt::AppCall app; hr = s->Read(p, chunk, &rd); }
-        if (hr < 0) return hr;
-        if (!rd || rd > chunk) return E_INVALIDDATA_;   /* the stream ended inside a record */
+        ULONG chunk = cb < cap ? (ULONG)cb : cap, rd = 0;
+        { tt::AppCall app; hr = s->Read(gbuf, chunk, &rd); }
+        if (hr < 0) break;
+        if (!rd || rd > chunk) { hr = E_INVALIDDATA_; break; }   /* the stream ended inside a record */
+        memcpy(p, gbuf, rd);
         p += rd; cb -= rd;
     }
-    return S_OK;
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    return hr;
 }
 template <class T> HRESULT stm_put(IStream_ *s, T v) { return stm_write(s, &v, sizeof v); }
 template <class T> HRESULT stm_get(IStream_ *s, T *v) { return stm_read(s, v, sizeof *v); }
@@ -97,7 +113,7 @@ HRESULT stm_contents(IStream_ *s, tt::TryBuf &out)
     uint64_t size = 0;
     HRESULT hr = s->Seek(0, 2 /* STREAM_SEEK_END */, &size);
     if (hr < 0) return hr;
-    if (size > 0x7FFFFFFFu) return E_OUTOFMEMORY;
+    if (size > 0xFFFFFFFFu) return E_OUTOFMEMORY;
     hr = s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
     if (hr < 0) return hr;
     out = tt::TryBuf();
@@ -157,7 +173,7 @@ HRESULT tt_mfx_create_property_store(IPropertyStore_mfx **out)
 
 namespace {
 constexpr USHORT VT_FILETIME_ = 64;
-constexpr uint32_t PV_NULL = 0xFFFFFFFFu, PV_MAX_BYTES = 64u << 20, PV_MAX_ELEMS = 1u << 20;
+constexpr uint32_t PV_NULL = 0xFFFFFFFFu;
 constexpr int PV_MAX_DEPTH = 4;
 
 size_t pv_fixed_size(USHORT vt)
@@ -176,7 +192,7 @@ struct PvOut {
     tt::TryBuf &v;
     bool put(const void *p, size_t n)
     {
-        if (n > PV_MAX_BYTES || v.size() > PV_MAX_BYTES - n) return false;
+        if (n > 0xFFFFFFFFu || v.size() > 0xFFFFFFFFu - n) return false;
         return !n || v.append(p, n);
     }
     bool u32(uint32_t x) { return put(&x, 4); }
@@ -188,21 +204,20 @@ HRESULT pv_put_string(PvOut &o, USHORT vt, const void *ptr)
     if (!ptr) return o.u32(PV_NULL) ? S_OK : E_OUTOFMEMORY;
     size_t cb = 0;
     if (vt == VT_LPWSTR) {
-        size_t max_u = PV_MAX_BYTES / sizeof(WCHAR), wlen = 0;
+        size_t max_u = (PV_NULL - 2u) / sizeof(WCHAR), wlen = 0;
         if (!tt_safe_wcsnlen((const WCHAR *)ptr, max_u, &wlen) || wlen >= max_u) return E_INVALIDARG;
         cb = (wlen + 1) * sizeof(WCHAR);
     } else if (vt == VT_LPSTR) {
-        size_t slen = 0;
-        if (!tt_safe_strnlen(ptr, 1, PV_MAX_BYTES, &slen) || slen >= PV_MAX_BYTES) return E_INVALIDARG;
+        size_t max_s = PV_NULL - 1u, slen = 0;
+        if (!tt_safe_strnlen(ptr, 1, max_s, &slen) || slen >= max_s) return E_INVALIDARG;
         cb = slen + 1;
     } else {   /* BSTR: byte length prefix at ptr - 4 */
         if ((uintptr_t)ptr < 4 || !tt_mem_readable((const uint8_t *)ptr - 4, 4)) return E_INVALIDARG;
         uint32_t len = 0;
         memcpy(&len, (const uint8_t *)ptr - 4, 4);
-        if (len > PV_MAX_BYTES || (len && !tt_mem_readable(ptr, len))) return E_INVALIDARG;
+        if (len >= PV_NULL || (len && !tt_mem_readable(ptr, len))) return E_INVALIDARG;
         cb = len;
     }
-    if (cb > PV_MAX_BYTES) return E_INVALIDARG;
     return o.u32((uint32_t)cb) && o.put(ptr, cb) ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -222,7 +237,6 @@ HRESULT pv_write(PvOut &o, const PROPVARIANT &p, int depth)
         if (size_t n = pv_fixed_size(vt)) return o.put(&p.ulVal, n) ? S_OK : E_OUTOFMEMORY;
         if (pv_is_string(vt)) return pv_put_string(o, vt, p.pwszVal);
         if (vt == VT_BLOB) {
-            if (p.blob.cbSize > PV_MAX_BYTES) return E_INVALIDARG;
             if (p.blob.cbSize && (!p.blob.pBlobData || !tt_mem_readable(p.blob.pBlobData, p.blob.cbSize))) return E_INVALIDARG;
             return o.u32(p.blob.cbSize) && o.put(p.blob.pBlobData, p.blob.cbSize) ? S_OK : E_OUTOFMEMORY;
         }
@@ -230,7 +244,7 @@ HRESULT pv_write(PvOut &o, const PROPVARIANT &p, int depth)
     }
     ULONG n = p.blob.cbSize;
     const uint8_t *elems = p.blob.pBlobData;
-    if (n > PV_MAX_ELEMS || (n && !elems)) return E_INVALIDARG;
+    if (n && !elems) return E_INVALIDARG;
     if (!o.u32(n)) return E_OUTOFMEMORY;
     size_t es = base == VT_CLSID ? 16 : pv_fixed_size(base);
     if (es) {
@@ -267,18 +281,28 @@ HRESULT pv_write(PvOut &o, const PROPVARIANT &p, int depth)
     return DISP_E_BADVARTYPE_;
 }
 
-/* sources for pv_read: a memory range or an IStream, each with an allocation budget */
+/* sources for pv_read: a memory range or an IStream */
 struct MemSrc {
     tt::ByteReader r;
-    size_t budget = PV_MAX_BYTES;
     bool read(void *p, size_t n) { return r.read_bytes(p, n); }
 };
 struct StmSrc {
     IStream_ *s;
-    size_t budget = PV_MAX_BYTES;
     bool read(void *p, size_t n) { return !n || stm_read(s, p, n) >= 0; }
 };
-template <class Src> bool take_budget(Src &s, size_t n) { if (n > s.budget) return false; s.budget -= n; return true; }
+template <class Src> HRESULT pv_read_chunked(Src &s, size_t cb, tt::TryBuf &out)
+{
+    out = tt::TryBuf();
+    uint8_t buf[4096];
+    size_t rem = cb;
+    while (rem) {
+        size_t take = rem < sizeof(buf) ? rem : sizeof(buf);
+        if (!s.read(buf, take)) return E_INVALIDDATA_;
+        if (!out.append(buf, take)) return E_OUTOFMEMORY;
+        rem -= take;
+    }
+    return S_OK;
+}
 
 typedef WCHAR *(WINAPI *sysalloc_t)(const char *, UINT);   /* SysAllocStringByteLen */
 template <class Src> HRESULT pv_get_string(Src &s, USHORT vt, void **out)
@@ -287,24 +311,22 @@ template <class Src> HRESULT pv_get_string(Src &s, USHORT vt, void **out)
     uint32_t cb;
     if (!s.read(&cb, 4)) return E_INVALIDDATA_;
     if (cb == PV_NULL) return S_OK;
-    if (cb > PV_MAX_BYTES || !take_budget(s, cb)) return E_INVALIDDATA_;
-    tt::CallRefs refs;
     if (vt == VT_BSTR) {
-        uint8_t *tmp = cb ? (uint8_t *)malloc(cb) : nullptr;
-        if (cb && !tmp) return E_OUTOFMEMORY;
-        if (tmp) refs.hold(tmp, [](void *q) { free(q); });
-        if (cb && !s.read(tmp, cb)) return E_INVALIDDATA_;
-        *out = (void *)tt_SysAllocStringByteLen(tmp ? (const char *)tmp : "", cb);
+        tt::TryBuf raw;
+        HRESULT rhr = pv_read_chunked(s, cb, raw);
+        if (rhr < 0) return rhr;
+        *out = (void *)tt_SysAllocStringByteLen(raw.size() ? (const char *)raw.data() : "", cb);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     size_t unit = vt == VT_LPWSTR ? 2 : 1;
     if (cb < unit || cb % unit) return E_INVALIDDATA_;
+    tt::TryBuf raw;
+    HRESULT rhr = pv_read_chunked(s, cb, raw);
+    if (rhr < 0) return rhr;
     uint8_t *p = (uint8_t *)co_alloc(cb);
     if (!p) return E_OUTOFMEMORY;
-    refs.hold(p, co_free);
-    if (!s.read(p, cb)) return E_INVALIDDATA_;
+    memcpy(p, raw.data(), cb);
     memset(p + cb - unit, 0, unit);   /* always terminated, whatever the record said */
-    refs.give(p);
     *out = p;
     return S_OK;
 }
@@ -346,12 +368,13 @@ template <class Src> HRESULT pv_read(Src &s, PROPVARIANT *out, int depth)
         }
         if (vt == VT_BLOB) {
             uint32_t cb;
-            if (!s.read(&cb, 4) || cb > PV_MAX_BYTES || !take_budget(s, cb)) return E_INVALIDDATA_;
+            if (!s.read(&cb, 4)) return E_INVALIDDATA_;
+            tt::TryBuf raw;
+            HRESULT rhr = pv_read_chunked(s, cb, raw);
+            if (rhr < 0) return rhr;
             BYTE *p = (BYTE *)co_alloc(cb ? cb : 1);
             if (!p) return E_OUTOFMEMORY;
-            refs.hold(p, co_free);
-            if (!s.read(p, cb)) return E_INVALIDDATA_;
-            refs.give(p);
+            if (cb) memcpy(p, raw.data(), cb);
             v.blob.cbSize = cb; v.blob.pBlobData = p;
             *out = v;
             return S_OK;
@@ -359,26 +382,31 @@ template <class Src> HRESULT pv_read(Src &s, PROPVARIANT *out, int depth)
         return E_INVALIDDATA_;
     }
     uint32_t n;
-    if (!s.read(&n, 4) || n > PV_MAX_ELEMS) return E_INVALIDDATA_;
+    if (!s.read(&n, 4)) return E_INVALIDDATA_;
     size_t es = base == VT_CLSID ? 16 : pv_fixed_size(base);
     if (pv_is_string(base)) es = sizeof(void *);
     else if (base == VT_VARIANT) es = sizeof(PROPVARIANT);
     if (!es || (base == VT_VARIANT && depth >= PV_MAX_DEPTH)) return E_INVALIDDATA_;
-    size_t total = (size_t)n * es;   /* n <= 2^20, es <= 24 */
-    if (!take_budget(s, total)) return E_INVALIDDATA_;
-    size_t alloc_sz = total ? total : 1;
-    uint8_t *elems = (uint8_t *)tt_CoTaskMemAlloc(alloc_sz);
-    if (!elems) return E_OUTOFMEMORY;
-    memset(elems, 0, alloc_sz);
+    size_t total = 0;
+    if (!tt::checked_mul((size_t)n, es, &total)) return E_OUTOFMEMORY;
     if (!pv_is_string(base) && base != VT_VARIANT) {
-        refs.hold(elems, co_free);
-        if (!s.read(elems, total)) return E_INVALIDDATA_;
-        refs.give(elems);
+        tt::TryBuf raw;
+        HRESULT rhr = pv_read_chunked(s, total, raw);
+        if (rhr < 0) return rhr;
+        uint8_t *elems = (uint8_t *)tt_CoTaskMemAlloc(total ? total : 1);
+        if (!elems) return E_OUTOFMEMORY;
+        if (total) memcpy(elems, raw.data(), total);
+        else elems[0] = 0;
         v.blob.pBlobData = elems;
         v.blob.cbSize = n;
         *out = v;
         return S_OK;
     }
+    size_t cap = n < 64u ? (size_t)n : 64u;
+    size_t alloc_sz = cap ? cap * es : 1;
+    uint8_t *elems = (uint8_t *)tt_CoTaskMemAlloc(alloc_sz);
+    if (!elems) return E_OUTOFMEMORY;
+    memset(elems, 0, alloc_sz);
     auto *vp = new (std::nothrow) PROPVARIANT{};
     if (!vp) { co_free(elems); return E_OUTOFMEMORY; }
     vp->vt = vt;
@@ -386,6 +414,16 @@ template <class Src> HRESULT pv_read(Src &s, PROPVARIANT *out, int depth)
     refs.hold(vp, [](void *q) { auto *p = static_cast<PROPVARIANT *>(q); prop_clear(p); delete p; });
     HRESULT hr = S_OK;
     for (uint32_t i = 0; i < n && hr >= 0; i++) {
+        if ((size_t)i >= cap) {
+            size_t ncap = cap <= (size_t)n - cap ? cap * 2 : (size_t)n;
+            size_t nbytes = 0;
+            if (!tt::checked_mul(ncap, es, &nbytes)) { hr = E_OUTOFMEMORY; break; }
+            uint8_t *ne = (uint8_t *)tt_CoTaskMemRealloc(vp->blob.pBlobData, nbytes);
+            if (!ne) { hr = E_OUTOFMEMORY; break; }
+            memset(ne + cap * es, 0, (ncap - cap) * es);
+            vp->blob.pBlobData = elems = ne;
+            cap = ncap;
+        }
         if (base == VT_VARIANT) hr = pv_read(s, (PROPVARIANT *)elems + i, depth + 1);
         else {
             void *p;
@@ -448,7 +486,6 @@ static WINAPI HRESULT tt_CreatePropVariant(USHORT vt, DWORD cb, const BYTE *data
     PROPVARIANT v = {};
     v.vt = vt;
     if (vt == VT_EMPTY || vt == VT_NULL) { memcpy(out, &v, sizeof v); return S_OK; }
-    if (cb > PV_MAX_BYTES) return E_INVALIDARG;
     if (cb && (!data || !tt_mem_readable(data, cb))) return E_INVALIDARG;
     if (size_t n = pv_fixed_size(vt)) {
         if (cb < n) return E_INVALIDARG;
@@ -466,7 +503,7 @@ static WINAPI HRESULT tt_CreatePropVariant(USHORT vt, DWORD cb, const BYTE *data
     }
     if (vt == VT_LPWSTR || vt == VT_LPSTR) {
         size_t unit = vt == VT_LPWSTR ? sizeof(WCHAR) : 1;
-        if (cb % unit) return E_INVALIDARG;
+        if (cb % unit || cb > SIZE_MAX - unit) return E_INVALIDARG;
         size_t alloc = cb + unit;
         uint8_t *p = (uint8_t *)tt_CoTaskMemAlloc(alloc);
         if (!p) return E_OUTOFMEMORY;
@@ -526,7 +563,6 @@ static WINAPI HRESULT tt_MFDeserializeMediaTypeFromStream(IStream_ *stm, IMFMedi
 
 namespace {
 constexpr uint32_t EVENT_MAGIC = 0x45464D54u /* "TMFE" */, PD_MAGIC = 0x44504D54u /* "TMPD" */, SER_VERSION = 1;
-constexpr uint32_t PD_MAX_STREAMS = 4096, PD_MAX_TYPES = 4096;
 /* event values MF attribute stores hold (IUnknown above all) travel as this private attribute */
 TT_GUID(TT_MFX_EVENT_VALUE, 0x6f0c2a51, 0x3b7e, 0x4d2c, 0x9a, 0x61, 0x2e, 0x47, 0x8d, 0x15, 0xc3, 0x09);
 
@@ -550,9 +586,9 @@ static WINAPI HRESULT tt_MFSerializeEvent(IMFMediaEvent_ *ev, DWORD *cb, BYTE **
     if (!ser_attrs()) return E_FAIL;
     MediaEventType type = 0; GUID ext = {}; HRESULT status = S_OK;
     tt::CallRefs refs;
-    auto *value = new (std::nothrow) PROPVARIANT{};
+    auto *value = static_cast<PROPVARIANT *>(tt_heap_alloc(sizeof(PROPVARIANT), true));
     if (!value) return E_OUTOFMEMORY;
-    refs.hold(value, [](void *q) { auto *p = static_cast<PROPVARIANT *>(q); prop_clear(p); delete p; });
+    refs.hold(value, [](void *q) { auto *p = static_cast<PROPVARIANT *>(q); prop_clear(p); tt_heap_free(p); });
     HRESULT hr;
     {
         tt::AppCall app;
@@ -635,7 +671,6 @@ static WINAPI HRESULT tt_MFSerializePresentationDescriptor(IMFPresentationDescri
     HRESULT hr;
     { tt::AppCall app; hr = pd->GetStreamDescriptorCount(&n); }
     if (hr < 0) return hr;
-    if (n > PD_MAX_STREAMS) return E_INVALIDARG;
     tt::CallRefs refs;
     auto hold_c = [&](void *p) { if (p) refs.hold(p, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); }); };
     IStream_ *ms = tt_create_memory_stream();
@@ -665,7 +700,6 @@ static WINAPI HRESULT tt_MFSerializePresentationDescriptor(IMFPresentationDescri
             if (!h || !tt_probe_com_iface(h, 8, true)) hr = E_UNEXPECTED_;
         }
         if (hr >= 0) { tt::AppCall app; hr = h->GetMediaTypeCount(&ntypes); }
-        if (hr >= 0 && ntypes > PD_MAX_TYPES) hr = E_INVALIDARG;
         if (hr >= 0) {
             HRESULT chr;
             { tt::AppCall app; chr = h->GetCurrentMediaType(&cur); }
@@ -721,8 +755,8 @@ namespace {
 /* one serialized stream descriptor -> *sd (selected in *selected) */
 HRESULT read_stream_descriptor(IStream_ *ms, IMFStreamDescriptor_ **sd, bool *selected)
 {
-    uint32_t id, sel, ntypes;
-    int32_t cur;
+    uint32_t id = 0, sel = 0, ntypes = 0;
+    int32_t cur = -1;
     IMFAttributes_ *sd_attrs = nullptr;
     HRESULT hr = stm_get(ms, &id);
     if (hr >= 0) hr = stm_get(ms, &sel);
@@ -731,7 +765,7 @@ HRESULT read_stream_descriptor(IStream_ *ms, IMFStreamDescriptor_ **sd, bool *se
     if (hr >= 0) hr = deser_attrs()(sd_attrs, 0, ms);
     if (hr >= 0) hr = stm_get(ms, &ntypes);
     if (hr >= 0) hr = stm_get(ms, &cur);
-    if (hr >= 0 && (ntypes > PD_MAX_TYPES || cur < -1 || (cur >= 0 && (uint32_t)cur >= ntypes))) hr = E_INVALIDDATA_;
+    if (hr >= 0 && (cur < -1 || (cur >= 0 && (uint32_t)cur >= ntypes))) hr = E_INVALIDDATA_;
     std::vector<IMFMediaType_ *> types;
     for (uint32_t t = 0; t < ntypes && hr >= 0; t++) {
         IMFMediaType_ *mt = nullptr;
@@ -769,7 +803,7 @@ static WINAPI HRESULT tt_MFDeserializePresentationDescriptor(DWORD cb, const BYT
     hr = stm_get(ms, &magic);
     if (hr >= 0) hr = stm_get(ms, &version);
     if (hr >= 0) hr = stm_get(ms, &n);
-    if (hr >= 0 && (magic != PD_MAGIC || version != SER_VERSION || n > PD_MAX_STREAMS)) hr = E_INVALIDDATA_;
+    if (hr >= 0 && (magic != PD_MAGIC || version != SER_VERSION)) hr = E_INVALIDDATA_;
     IMFAttributes_ *pd_attrs = nullptr;
     if (hr >= 0) hr = tt_mf_create_attributes(&pd_attrs);
     if (hr >= 0) hr = deser_attrs()(pd_attrs, 0, ms);
@@ -1210,7 +1244,7 @@ static WINAPI HRESULT tt_MFGetConfigurationString(const WCHAR *subkey, const WCH
     if (!name || !cch) return E_POINTER;
     std::u16string key;
     if (!build_config_key(mf_key, subkey, &key) || !valid_name(name) || !tt_mem_writable(cch, sizeof *cch)) return E_INVALIDARG;
-    if (*cch > 0x10000000u || (buf && *cch && !tt_mem_writable(buf, (size_t)*cch * sizeof(WCHAR)))) return E_INVALIDARG;
+    if (*cch > UINT32_MAX / sizeof(WCHAR) || (buf && *cch && !tt_mem_writable(buf, (size_t)*cch * sizeof(WCHAR)))) return E_INVALIDARG;
     if (!reg_get_value()) return E_FAIL;
     LONG r = 2;
     for (HKEY_mfx root : { HKCU_, HKLM_ }) {
@@ -1678,7 +1712,7 @@ static WINAPI HRESULT tt_MFGetAdaptersAddresses(ULONG family, void **out)
         ULONG r = gaa(family, 0, nullptr, buf, &want);
         if (!r) { *out = buf; return S_OK; }
         tt_CoTaskMemFree(buf);
-        if (r != 111 /* ERROR_BUFFER_OVERFLOW */ || want <= size || want > (64u << 20)) return hresult_from_win32(r);
+        if (r != 111 /* ERROR_BUFFER_OVERFLOW */ || want <= size) return hresult_from_win32(r);
         size = want;
     }
     return hresult_from_win32(111);
@@ -1704,12 +1738,12 @@ HRESULT dup_string(USHORT base, const void *s, void **out)
     if (!s) return S_OK;
     size_t cb = 0;
     if (base == VT_LPWSTR) {
-        size_t max_u = PV_MAX_BYTES / sizeof(WCHAR), wlen = 0;
+        size_t max_u = SIZE_MAX / sizeof(WCHAR), wlen = 0;
         if (!tt_safe_wcsnlen((const WCHAR *)s, max_u, &wlen) || wlen >= max_u) return E_INVALIDARG;
         cb = (wlen + 1) * sizeof(WCHAR);
     } else {
         size_t slen = 0;
-        if (!tt_safe_strnlen(s, 1, PV_MAX_BYTES, &slen) || slen >= PV_MAX_BYTES) return E_INVALIDARG;
+        if (!tt_safe_strnlen(s, 1, SIZE_MAX, &slen) || slen >= SIZE_MAX) return E_INVALIDARG;
         cb = slen + 1;
     }
     void *p = co_alloc(cb);
@@ -1780,7 +1814,7 @@ static WINAPI HRESULT tt_AppendPropVariant(PROPVARIANT *dst, const PROPVARIANT *
     ULONG n = d.blob.cbSize;
     if (n && !d.blob.pBlobData) return E_INVALIDARG;
     size_t old_bytes = 0, add_bytes = 0, total = 0;
-    if (m > PV_MAX_ELEMS || n > PV_MAX_ELEMS || !tt::checked_mul((size_t)n, es, &old_bytes) ||
+    if (n > UINT32_MAX - m || !tt::checked_mul((size_t)n, es, &old_bytes) ||
         !tt::checked_mul((size_t)m, es, &add_bytes) || !tt::checked_add(old_bytes, add_bytes, &total))
         return E_INVALIDARG;
     if (old_bytes && !tt_mem_readable(d.blob.pBlobData, old_bytes)) return E_INVALIDARG;
@@ -1821,7 +1855,7 @@ static WINAPI HRESULT tt_ExtractPropVariant(const PROPVARIANT *src, ULONG index,
     USHORT base = s.vt & VT_TYPEMASK;
     size_t es = vector_elem_size(base);
     if (!es || (s.vt & ~(VT_VECTOR | VT_TYPEMASK))) return DISP_E_TYPEMISMATCH_;
-    if (s.blob.cbSize > PV_MAX_ELEMS || index >= s.blob.cbSize || !s.blob.pBlobData) return E_INVALIDARG;
+    if (index >= s.blob.cbSize || !s.blob.pBlobData) return E_INVALIDARG;
     size_t off = 0;
     if (!tt::checked_mul((size_t)index, es, &off) || (uintptr_t)s.blob.pBlobData > UINTPTR_MAX - off) return E_INVALIDARG;
     const uint8_t *e = s.blob.pBlobData + off;
@@ -1882,9 +1916,9 @@ HRESULT copy_store(IPropertyStore_mfx *src, IPropertyStore_mfx *dst, bool merge)
             prop_clear(&have);
         }
         tt::CallRefs refs;
-        auto *v = new (std::nothrow) PROPVARIANT{};
+        auto *v = static_cast<PROPVARIANT *>(tt_heap_alloc(sizeof(PROPVARIANT), true));
         if (!v) return E_OUTOFMEMORY;
-        refs.hold(v, [](void *q) { auto *p = static_cast<PROPVARIANT *>(q); prop_clear(p); delete p; });
+        refs.hold(v, [](void *q) { auto *p = static_cast<PROPVARIANT *>(q); prop_clear(p); tt_heap_free(p); });
         { tt::AppCall app; hr = src->GetValue(key, v); }
         if (hr >= 0) { tt::AppCall app; hr = dst->SetValue(key, *v); }
     }
@@ -1916,8 +1950,9 @@ static WINAPI HRESULT tt_MFReadSequencerSegmentOffset(const PROPVARIANT *var, DW
     tt::IUnknown *unk = (tt::IUnknown *)snap.punkVal;
     if (snap.vt != VT_UNKNOWN || !unk || !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
     IMFAttributes_ *a = nullptr;
+    GUID attr_iid = IID_IMFAttributes;
     HRESULT hr;
-    { tt::AppCall app; hr = unk->QueryInterface(IID_IMFAttributes, (void **)&a); }
+    { tt::AppCall app; hr = unk->QueryInterface(attr_iid, (void **)&a); }
     if (hr < 0 || !a) return E_INVALIDARG;
     if (!tt_probe_com_iface(a, 9, true)) { tt::com_release_safe(a); return E_INVALIDARG; }
     UINT v = 0;
@@ -2845,33 +2880,32 @@ struct IMFNetProxyLocator_ : tt::IUnknown {
 
 namespace {
 constexpr DWORD REQUIRE_PROMPT = 1, REQUIRE_SAVE_SELECTED = 2, AUTH_LOGGED_ON_USER = 4, CRED_OPT_SAVE = 1;
-constexpr DWORD MAX_CREDENTIAL_BYTES = 64 * 1024;
 
 /* a user name and password as the application handed them over (Windows keeps them DPAPI-encrypted when
  * asked; Titania keeps the bytes and returns them as stored) */
 class NetCredential final : public tt::Com<NetCredential, IMFNetCredential_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<BYTE> user_, password_;
+    tt::TryBuf user_, password_;
     bool have_user_ = false, have_password_ = false, logged_on_ = false;
-    HRESULT set(std::vector<BYTE> &field, bool &have, const BYTE *data, DWORD cb)
+    HRESULT set(tt::TryBuf &field, bool &have, const BYTE *data, DWORD cb)
     {
-        if (cb > MAX_CREDENTIAL_BYTES || (cb && (!data || !tt_mem_readable(data, cb)))) return E_INVALIDARG;
-        std::vector<BYTE> tmp;
-        if (cb) tmp.assign(data, data + cb);
+        if (cb && (!data || !tt_mem_readable(data, cb))) return E_INVALIDARG;
+        tt::TryBuf tmp;
+        if (cb && !tmp.append(data, cb)) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock_);
-        field = std::move(tmp);
+        field.swap(tmp);
         have = true;
         return S_OK;
     }
-    HRESULT get(const std::vector<BYTE> &field, BYTE *data, DWORD *cb)
+    HRESULT get(const tt::TryBuf &field, BYTE *data, DWORD *cb)
     {
         if (!cb) return E_POINTER;
         if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
         DWORD cap = *cb;
-        std::vector<BYTE> snap;
+        tt::TryBuf snap;
         {
             tt::ScopedLock l(lock_);
-            snap = field;
+            if (field.size() && !snap.append(field.data(), field.size())) return E_OUTOFMEMORY;
         }
         DWORD need = (DWORD)snap.size();
         if (!data) { *cb = need; return S_OK; }
@@ -2908,7 +2942,7 @@ public:
     void forget()
     {
         tt::ScopedLock l(lock_);
-        user_.clear(); password_.clear();
+        user_ = tt::TryBuf(); password_ = tt::TryBuf();
         have_user_ = have_password_ = false;
     }
 };

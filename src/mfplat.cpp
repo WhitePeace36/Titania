@@ -1327,7 +1327,7 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
      * mono/stereo one, or valid bits other than the sample size (Win11 26100: a stereo PCM type is a WAVEFORMATEX) */
     bool extensible = (flags & 1 /* MFWaveFormatExConvertFlag_ForceExtensible */) || ch > 2 ||
                       (has_mask && mask != (ch == 1 ? 0x4u : 0x3u)) || (has_valid && valid != bits);
-    if (!memcmp(&sub.d2, &media_subtype_base.d2, sizeof(GUID) - 4) && sub.d1 > 0xFFFF) extensible = true;
+    if (memcmp(&sub.d2, &media_subtype_base.d2, sizeof(GUID) - 4) != 0 || sub.d1 > 0xFFFF) extensible = true;
     if (!extensible && user > 0xFFFFu) return E_INVALIDARG;
     UINT n = extensible ? sizeof(WAVEFORMATEXTENSIBLE_) : (UINT)sizeof(WAVEFORMATEX_) + user;
     WAVEFORMATEX_ *w = (WAVEFORMATEX_ *)co_alloc(n);
@@ -1589,8 +1589,6 @@ public:
 
 constexpr uint32_t MF_ATTR_STREAM_MAGIC = 0x41464D54u;   /* "TMFA" */
 constexpr DWORD MF_ATTR_SER_UNKNOWN_BYREF = 1u;
-constexpr uint32_t MF_ATTR_SER_MAX_ITEMS = 65536u;
-constexpr uint32_t MF_ATTR_SER_MAX_BYTES = 64u * 1024u * 1024u;
 
 HRESULT stm_write_all(IStream_ *s, const void *buf, ULONG cb)
 {
@@ -1633,6 +1631,44 @@ HRESULT stm_read_all(IStream_ *s, void *buf, ULONG cb)
     gbuf_undo.end();
     tt_heap_free(gbuf);
     return hr;
+}
+HRESULT stm_read_guest_buf(IStream_ *s, uint32_t cb, BYTE **out)
+{
+    *out = nullptr;
+    if (!cb) return S_OK;
+    ULONG chunk_cap = cb < 65536u ? cb : 65536u;
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(chunk_cap, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+    size_t cap = chunk_cap, got = 0;
+    BYTE *buf = (BYTE *)tt_heap_alloc(cap, false);
+    if (!buf) { gbuf_undo.end(); tt_heap_free(gbuf); return E_OUTOFMEMORY; }
+    HRESULT hr = S_OK;
+    while (got < cb) {
+        size_t rem = (size_t)cb - got;
+        ULONG want = rem < chunk_cap ? (ULONG)rem : chunk_cap, rd = 0;
+        {
+            tt::UnwindUndo buf_undo(buf, tt_heap_free, true);
+            { tt::AppCall app; hr = s->Read(gbuf, want, &rd); }
+            buf_undo.end();
+        }
+        if (hr < 0) break;
+        if (!rd || rd > want) { hr = E_FAIL; break; }
+        if (got + rd > cap) {
+            size_t ncap = cap <= ((size_t)cb - cap) ? cap * 2 : (size_t)cb;
+            if (ncap < got + rd) ncap = got + rd;
+            BYTE *nb = (BYTE *)tt_heap_realloc(buf, ncap, false);
+            if (!nb) { hr = E_OUTOFMEMORY; break; }
+            buf = nb; cap = ncap;
+        }
+        memcpy(buf + got, gbuf, rd);
+        got += rd;
+    }
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    if (hr < 0) { tt_heap_free(buf); return hr; }
+    *out = buf;
+    return S_OK;
 }
 
 typedef HRESULT (WINAPI *co_marshal_t)(IStream_ *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD);
@@ -1730,7 +1766,6 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
     UINT total = 0;
     { tt::AppCall app; hr = attr->GetCount(&total); }
     if (hr < 0) return hr;
-    if (total > MF_ATTR_SER_MAX_ITEMS) return E_FAIL;
 
     for (UINT i = 0; i < total && hr >= 0; i++) {
         GUID key = {};
@@ -1760,7 +1795,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             break;
         }
         case VT_LPWSTR: {
-            size_t max_w = MF_ATTR_SER_MAX_BYTES / sizeof(WCHAR);
+            size_t max_w = (UINT32_MAX - 4u) / sizeof(WCHAR);
             size_t wlen = 0;
             if (pv.pwszVal) {
                 if (!tt_safe_wcsnlen(pv.pwszVal, max_w, &wlen)) {
@@ -1785,14 +1820,11 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         }
         case VT_VECTOR | VT_UI1: {
             uint32_t cb32 = pv.blob.cbSize;
-            if (cb32 > MF_ATTR_SER_MAX_BYTES) {
+            if (cb32 > UINT32_MAX - 4u || (cb32 > 0 && (!pv.blob.pBlobData || !tt_mem_readable(pv.blob.pBlobData, cb32)))) {
                 hr = E_INVALIDARG; keep = false;
                 if (pv.blob.pBlobData && tt_mem_readable(pv.blob.pBlobData, 1)) pv.blob.cbSize = 0;
                 else clear_pv = false;
                 break;
-            }
-            if (cb32 > 0 && !pv.blob.pBlobData) {
-                hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
             size_t cb = cb32;
             it.data = (BYTE *)malloc(size_t(4) + cb);
@@ -1840,7 +1872,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         if (hr >= 0) {
             uint64_t end = 0;
             hr = ms->Seek(0, 2 /* STREAM_SEEK_END */, &end);
-            if (hr >= 0 && (end == 0 || end > MF_ATTR_SER_MAX_BYTES)) hr = E_FAIL;
+            if (hr >= 0 && (end == 0 || end > UINT32_MAX - 4u)) hr = E_FAIL;
             if (hr >= 0) {
                 uint32_t cb32 = (uint32_t)end;
                 it.data = (BYTE *)malloc(size_t(4) + (size_t)cb32);
@@ -1887,7 +1919,7 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
     uint32_t hdr[2] = {};
     HRESULT hr = stm_read_all(stm, hdr, sizeof hdr);
     if (hr < 0) return hr;
-    if (hdr[0] != MF_ATTR_STREAM_MAGIC || hdr[1] > MF_ATTR_SER_MAX_ITEMS) return E_FAIL;
+    if (hdr[0] != MF_ATTR_STREAM_MAGIC) return E_FAIL;
 
     /* Read and validate the entire stream before modifying attr, so invalid/truncated input leaves attr intact. */
     struct DeserItem {
@@ -1935,29 +1967,22 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             uint32_t cb = 0;
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
-            if (cb < 2 || (cb & 1) || cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
-            it.wstr = (WCHAR *)tt_heap_alloc(cb, false);
-            if (!it.wstr) { hr = E_OUTOFMEMORY; break; }
-            {
-                tt::UnwindUndo w_undo(it.wstr, tt_heap_free, true);
-                hr = stm_read_all(stm, it.wstr, cb);
-                w_undo.end();
+            if (cb < 2 || (cb & 1)) { hr = E_FAIL; break; }
+            BYTE *wb = nullptr;
+            hr = stm_read_guest_buf(stm, cb, &wb);
+            if (hr >= 0) {
+                it.wstr = (WCHAR *)wb;
+                it.wstr[cb / 2 - 1] = 0;
             }
-            if (hr >= 0) it.wstr[cb / 2 - 1] = 0;
             break;
         }
         case VT_VECTOR | VT_UI1: {
             uint32_t cb = 0;
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
-            if (cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
             if (cb) {
-                it.blob = (BYTE *)tt_heap_alloc(cb, false);
-                if (!it.blob) { hr = E_OUTOFMEMORY; break; }
-                it.blob_len = cb;
-                tt::UnwindUndo b_undo(it.blob, tt_heap_free, true);
-                hr = stm_read_all(stm, it.blob, cb);
-                b_undo.end();
+                hr = stm_read_guest_buf(stm, cb, &it.blob);
+                if (hr >= 0) it.blob_len = cb;
             }
             break;
         }
@@ -1966,12 +1991,11 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             uint32_t cb = 0;
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
-            if (cb == 0 || cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
-            BYTE *mb = (BYTE *)tt_heap_alloc(cb, false);
-            if (!mb) { hr = E_OUTOFMEMORY; break; }
-            refs.hold(mb, tt_heap_free);
-            hr = stm_read_all(stm, mb, cb);
+            if (cb == 0) { hr = E_FAIL; break; }
+            BYTE *mb = nullptr;
+            hr = stm_read_guest_buf(stm, cb, &mb);
             if (hr >= 0) {
+                refs.hold(mb, tt_heap_free);
                 static const co_unmarshal_t co_unmarshal = (co_unmarshal_t)tt_builtin_lookup("ole32", "CoUnmarshalInterface");
                 if (!co_unmarshal) { hr = E_FAIL; }
                 else {
@@ -1989,8 +2013,8 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
                         if (hr >= 0) it.unk = tt::ComPtr<tt::IUnknown>(u);
                     }
                 }
+                refs.undo(mb);
             }
-            refs.undo(mb);
             break;
         }
         default:

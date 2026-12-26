@@ -16441,3 +16441,14 @@ src/ntdll_ktm_syscalls.cpp           ^test_h19_coreac_1440\b
 src/spawn.cpp                        ^test_h19_coreac_1440\b
 src/kernel32_win10_txf.cpp           ^test_h19_coreac_1440\b
 tests/test_h19_coreac_1440.c         ^test_h19_coreac_1440\b
+# test_p132_mfaud_1440: Push-132 MF/Audio (H17C-6, SIB-ALIM-8/16, SIB-H17IB-1/8)
+src/mfplat.cpp                       ^test_p132_mfaud_1440\b
+src/mf_ext.cpp                       ^test_p132_mfaud_1440\b
+src/mfreader.cpp                     ^test_p132_mfaud_1440\b
+src/mftransform.cpp                  ^test_p132_mfaud_1440\b
+src/mfengine.cpp                     ^test_p132_mfaud_1440\b
+src/mfav.cpp                         ^test_p132_mfaud_1440\b
+src/dshow_render.cpp                 ^test_p132_mfaud_1440\b
+src/audio.cpp                        ^test_p132_mfaud_1440\b
+src/dsound.cpp                       ^test_p132_mfaud_1440\b
+tests/test_p132_mfaud_1440.c         ^test_p132_mfaud_1440\b

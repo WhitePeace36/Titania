@@ -27,6 +27,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <pthread.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -115,8 +116,6 @@ template <class R> bool async_kick_locked(R *r)
 #ifdef TT_HAVE_FFMPEG
 namespace {
 
-constexpr size_t MAX_STREAM_QUEUE_BYTES = 32u * 1024u * 1024u;
-constexpr size_t MAX_STREAM_QUEUE_PACKETS = 8192u;
 static size_t av_pkt_bytes(const AVPacket *p) { return (p && p->size > 0) ? (size_t)p->size : 0u; }
 
 struct Stream {
@@ -131,7 +130,6 @@ struct Stream {
     TtAvAnnexB annexb;                   /* native H.264/HEVC packets -> Annex B */
     std::deque<AVPacket *> packets;      /* demuxed, not yet consumed */
     size_t packet_bytes = 0;
-    bool queue_capped = false;
     bool demux_eof = false, flushed = false, eos = false, type_changed = false;
     tt_mf_ifaces::ComRef<IMFTransform_> *dec_mft = nullptr;
     std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> transforms;
@@ -184,23 +182,10 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         for (AVPacket *p : s.packets) av.av_packet_free(&p);
         s.packets.clear();
         s.packet_bytes = 0;
-        s.queue_capped = false;
     }
     void push_packet(Stream &s, AVPacket *p)
     {
         size_t sz = av_pkt_bytes(p);
-        while (!s.packets.empty() && (s.packets.size() >= MAX_STREAM_QUEUE_PACKETS || s.packet_bytes + sz > MAX_STREAM_QUEUE_BYTES)) {
-            if (!s.queue_capped) {
-                s.queue_capped = true;
-                tt_log("mf: source reader stream %d packet queue capped at %zu bytes / %zu packets; dropping oldest\n",
-                       s.av_index, s.packet_bytes, s.packets.size());
-            }
-            AVPacket *old = s.packets.front();
-            s.packets.pop_front();
-            size_t osz = av_pkt_bytes(old);
-            s.packet_bytes = s.packet_bytes > osz ? s.packet_bytes - osz : 0;
-            av.av_packet_free(&old);
-        }
         s.packets.push_back(p);
         s.packet_bytes += sz;
     }
@@ -320,17 +305,27 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
             if (d->dev) tt::com_release_safe(tt_d3d::unk(d->dev));
             delete d;
         });
+        GUID d3d11_iid = IID_ID3D11Device;
+        HANDLE h = nullptr;
+        void *dev = nullptr;
         HRESULT hr = S_OK;
-        { tt::AppCall app; hr = dxgi_->OpenDeviceHandle(&ds->h); }
+        { tt::AppCall app; hr = dxgi_->OpenDeviceHandle(&h); }
+        ds->h = h;
         if (hr < 0 || !ds->h) return;
-        { tt::AppCall app; hr = dxgi_->LockDevice(ds->h, IID_ID3D11Device, &ds->dev, TRUE); }
+        { tt::AppCall app; hr = dxgi_->LockDevice(ds->h, d3d11_iid, &dev, TRUE); }
+        if (dev) ds->dev = dev;
         if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {   /* the application reset the device: a handle on the new one */
             HANDLE old_h = ds->h;
             ds->h = nullptr;
+            if (ds->dev) { void *od = ds->dev; ds->dev = nullptr; tt::com_release_safe(tt_d3d::unk(od)); }
             { tt::AppCall app; dxgi_->CloseDeviceHandle(old_h); }
-            { tt::AppCall app; hr = dxgi_->OpenDeviceHandle(&ds->h); }
+            h = nullptr;
+            { tt::AppCall app; hr = dxgi_->OpenDeviceHandle(&h); }
+            ds->h = h;
             if (hr < 0 || !ds->h) return;
-            { tt::AppCall app; hr = dxgi_->LockDevice(ds->h, IID_ID3D11Device, &ds->dev, TRUE); }
+            dev = nullptr;
+            { tt::AppCall app; hr = dxgi_->LockDevice(ds->h, d3d11_iid, &dev, TRUE); }
+            if (dev) ds->dev = dev;
         }
         if (hr >= 0) {
             ds->locked = true;
@@ -440,8 +435,9 @@ public:
             }
             if (callback_) {
                 tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
+                GUID cb2_iid = tt_mf_ifaces::IID_IMFSourceReaderCallback2;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = callback_->QueryInterface(tt_mf_ifaces::IID_IMFSourceReaderCallback2, (void **)&cb2); }
+                { tt::AppCall app; qhr = callback_->QueryInterface(cb2_iid, (void **)&cb2); }
                 if (qhr >= 0 && cb2) {
                     if (tt_probe_com_iface(cb2, 8, true)) callback2_ = cb2;
                     else tt::com_release_safe(cb2);
@@ -451,8 +447,9 @@ public:
         /* an IDirect3DDeviceManager9 (D3D9 surfaces) is not taken: those readers get memory samples */
         if (attrs) {
             IMFDXGIDeviceManager_ *dm = nullptr;
+            GUID k_dm = MF_SOURCE_READER_D3D_MANAGER, iid_dm = IID_IMFDXGIDeviceManager;
             HRESULT dhr;
-            { tt::AppCall app; dhr = attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IMFDXGIDeviceManager, (void **)&dm); }
+            { tt::AppCall app; dhr = attrs->GetUnknown(k_dm, iid_dm, (void **)&dm); }
             if (dhr >= 0 && dm) {
                 if (tt_probe_com_iface(dm, 10, true)) dxgi_ = dm;
                 else tt::com_release_safe(dm);
@@ -1011,7 +1008,7 @@ class WavSourceReader final : public tt::Com<WavSourceReader, IMFSourceReader_> 
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFByteStream_ *bs_ = nullptr;
     IMFMediaType_ *native_ = nullptr, *current_ = nullptr;
-    std::vector<BYTE> data_;
+    tt::TryBuf data_;
     size_t pos_ = 0;
     UINT32 block_align_ = 1, avg_bps_ = 1;
     bool selected_ = true;
@@ -1024,8 +1021,8 @@ public:
     }
     bool open(const char *url, IMFByteStream_ *bs)
     {
-        std::vector<BYTE> raw;
-        BYTE tmp[2048];
+        tt::TryBuf raw;
+        BYTE tmp[4096];
         if (bs) {
             if (!tt_probe_com_slots(bs, { 7, 9 })) return false;
             { tt::AppCall app; bs->SetCurrentPosition(0); }
@@ -1035,16 +1032,14 @@ public:
                 { tt::AppCall app; rhr = bs->Read(tmp, sizeof tmp, &got); }
                 if (rhr < 0 || !got) break;
                 if (got > sizeof tmp) return false;
-                raw.insert(raw.end(), tmp, tmp + got);
-                if (raw.size() > (64u << 20)) return false;
+                if (!raw.append(tmp, got)) return false;
             }
         } else if (url && *url) {
             FILE *f = fopen(url, "rbe");
             if (!f) return false;
             size_t got;
             while ((got = fread(tmp, 1, sizeof tmp, f)) > 0) {
-                raw.insert(raw.end(), tmp, tmp + got);
-                if (raw.size() > (64u << 20)) { fclose(f); return false; }
+                if (!raw.append(tmp, got)) { fclose(f); return false; }
             }
             fclose(f);
         } else return false;
@@ -1067,7 +1062,9 @@ public:
                 memcpy(&bits, raw.data() + body + 14, 2);
                 have_fmt = (fmt_tag == 1 || fmt_tag == 3) && ch > 0 && rate > 0 && align > 0;
             } else if (!memcmp(raw.data() + off, "data", 4)) {
-                data_.assign(raw.data() + body, raw.data() + body + csz);
+                tt::TryBuf pcm;
+                if (csz && !pcm.append(raw.data() + body, csz)) return false;
+                data_.swap(pcm);
                 have_data = true;
             }
             size_t step = (size_t)csz + (csz & 1);
@@ -1682,22 +1679,26 @@ public:
         bool want_shutdown = true;
         UINT32 dis = 0;
         if (attrs) {
-            { tt::AppCall app; if (attrs->GetUINT32(kDisconnectOnShutdown, &dis) >= 0 && dis) want_shutdown = false; }
+            GUID k_dis = kDisconnectOnShutdown;
+            { tt::AppCall app; if (attrs->GetUINT32(k_dis, &dis) >= 0 && dis) want_shutdown = false; }
             { tt::AppCall app; attrs->AddRef(); }
             attrs_ = attrs;
             UINT32 vp = 0, adv = 0;
-            { tt::AppCall app; if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, &vp) >= 0 && vp) enable_vp_ = true; }
-            { tt::AppCall app; if (attrs->GetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, &adv) >= 0 && adv) enable_adv_vp_ = true; }
+            GUID k_vp = MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, k_adv = MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING;
+            { tt::AppCall app; if (attrs->GetUINT32(k_vp, &vp) >= 0 && vp) enable_vp_ = true; }
+            { tt::AppCall app; if (attrs->GetUINT32(k_adv, &adv) >= 0 && adv) enable_adv_vp_ = true; }
             tt::IUnknown *dm = nullptr;
+            GUID k_dm = MF_SOURCE_READER_D3D_MANAGER, iid_unk = IID_IUnknown;
             HRESULT dhr;
-            { tt::AppCall app; dhr = attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IUnknown, (void **)&dm); }
+            { tt::AppCall app; dhr = attrs->GetUnknown(k_dm, iid_unk, (void **)&dm); }
             if (dhr >= 0 && dm) {
                 if (tt_probe_com_iface(dm, 3, true)) d3d_mgr_ = dm;
                 else tt::com_release_safe(dm);
             }
             IMFSourceReaderCallback_ *cb = nullptr;
+            GUID k_cb = MF_SOURCE_READER_ASYNC_CALLBACK, iid_cb = IID_IMFSourceReaderCallback;
             HRESULT cbhr;
-            { tt::AppCall app; cbhr = attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&cb); }
+            { tt::AppCall app; cbhr = attrs->GetUnknown(k_cb, iid_cb, (void **)&cb); }
             if (cbhr >= 0 && cb) {
                 if (tt_probe_com_iface(cb, 6, true)) callback_ = cb;
                 else tt::com_release_safe(cb);   /* not a callback: never called */
@@ -2361,7 +2362,8 @@ public:
                     tt::IUnknown *u = (tt::IUnknown *)v.punkVal;
                     refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                     HRESULT qhr = E_FAIL;
-                    if (tt_probe_com_slots(u, { 0 })) { tt::AppCall app; qhr = u->QueryInterface(IID_IMFSample, (void **)&smp); }
+                    GUID sample_iid = IID_IMFSample;
+                    if (tt_probe_com_slots(u, { 0 })) { tt::AppCall app; qhr = u->QueryInterface(sample_iid, (void **)&smp); }
                     if (qhr < 0) smp = nullptr;
                     refs.undo(u);
                 }
@@ -2392,24 +2394,25 @@ public:
                         if (othr >= 0 && omt) {
                             mrefs.hold(omt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
                             GUID maj = {}, sub = {};
+                            GUID k_maj = MF_MT_MAJOR_TYPE, k_sub = MF_MT_SUBTYPE, k_fs = MF_MT_FRAME_SIZE;
                             ULONGLONG fs = 0;
                             bool got_vid = false;
                             {
                                 tt::AppCall app;
-                                got_vid = (omt->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0 && tt_guid_eq(maj, MFMediaType_Video) &&
-                                           omt->GetGUID(MF_MT_SUBTYPE, &sub) >= 0 &&
-                                           omt->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0);
+                                got_vid = (omt->GetGUID(k_maj, &maj) >= 0 && tt_guid_eq(maj, MFMediaType_Video) &&
+                                           omt->GetGUID(k_sub, &sub) >= 0 &&
+                                           omt->GetUINT64(k_fs, &fs) >= 0);
                             }
                             if (got_vid) {
                                 UINT w = (UINT)(fs >> 32), h = (UINT)fs;
                                 if (w && h) {
                                     if (allow_d3d && d3d_mgr_) {
-                                        static constexpr GUID IID_IDirect3DDeviceManager9_loc = { 0xa0cade0f, 0x06d5, 0x4cf4, { 0xa1, 0xc7, 0xf3, 0xcd, 0xd7, 0x25, 0xaa, 0x75 } };
-                                        static constexpr GUID MF_SA_MIN_OUT_CNT = { 0x851745d5, 0xc3d6, 0x476d, { 0x95, 0x27, 0x49, 0x8e, 0xf2, 0xd1, 0x0d, 0x18 } };
+                                        GUID dm9_iid = { 0xa0cade0f, 0x06d5, 0x4cf4, { 0xa1, 0xc7, 0xf3, 0xcd, 0xd7, 0x25, 0xaa, 0x75 } };
+                                        GUID min_out_k = { 0x851745d5, 0xc3d6, 0x476d, { 0x95, 0x27, 0x49, 0x8e, 0xf2, 0xd1, 0x0d, 0x18 } };
                                         IDirect3DDeviceManager9_r *dm9 = nullptr;
                                         IMFDXGIDeviceManager_ *dxgi = nullptr;
                                         HRESULT q9, q11 = E_NOINTERFACE;
-                                        { tt::AppCall app; q9 = d3d_mgr_->QueryInterface(IID_IDirect3DDeviceManager9_loc, (void **)&dm9); }
+                                        { tt::AppCall app; q9 = d3d_mgr_->QueryInterface(dm9_iid, (void **)&dm9); }
                                         if (q9 >= 0 && dm9) {
                                             mrefs.hold(dm9, [](void *p) { tt::com_release_safe(static_cast<IDirect3DDeviceManager9_r *>(p)); });
                                             IMFAttributes_ *va = nullptr;
@@ -2417,7 +2420,7 @@ public:
                                             { tt::AppCall app; ahr = t_mft->GetAttributes(&va); }
                                             if (ahr >= 0 && va) {
                                                 mrefs.hold(va, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
-                                                { tt::AppCall app; va->SetUINT32(MF_SA_MIN_OUT_CNT, 6); }
+                                                { tt::AppCall app; va->SetUINT32(min_out_k, 6); }
                                                 mrefs.undo(va);
                                             }
                                             UINT d3dfmt = tt_guid_eq(sub, MFVideoFormat_ARGB32) ? 21u
@@ -2437,11 +2440,15 @@ public:
                                                         if (d->dev) tt::com_release_safe(tt_d3d::unk(d->dev));
                                                         delete d;
                                                     });
+                                                    HANDLE h9 = nullptr;
                                                     HRESULT ohr;
-                                                    { tt::AppCall app; ohr = dm9->OpenDeviceHandle(&ds->h); }
+                                                    { tt::AppCall app; ohr = dm9->OpenDeviceHandle(&h9); }
+                                                    ds->h = h9;
                                                     if (ohr >= 0 && ds->h) {
+                                                        void *dev9 = nullptr;
                                                         HRESULT lhr;
-                                                        { tt::AppCall app; lhr = dm9->LockDevice(ds->h, &ds->dev, TRUE); }
+                                                        { tt::AppCall app; lhr = dm9->LockDevice(ds->h, &dev9, TRUE); }
+                                                        if (dev9) ds->dev = dev9;
                                                         if (lhr >= 0) {
                                                             ds->locked = true;
                                                             if (ds->dev) {
@@ -2453,7 +2460,8 @@ public:
                                                                     mrefs.hold(surf, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                                                                     typedef HRESULT (WINAPI *dx9_buf_t)(const GUID *, tt::IUnknown *, BOOL, IMFMediaBuffer_ **);
                                                                     auto pCreateDx9 = (dx9_buf_t)tt_builtin_lookup("mfplat", "MFCreateDXSurfaceBuffer");
-                                                                    if (pCreateDx9) pCreateDx9(&IID_IDirect3DSurface9, surf, FALSE, &ob);
+                                                                    GUID surf9_iid = IID_IDirect3DSurface9;
+                                                                    if (pCreateDx9) pCreateDx9(&surf9_iid, surf, FALSE, &ob);
                                                                     if (ob) mrefs.hold(ob);
                                                                     mrefs.undo(surf);
                                                                 }
@@ -2465,7 +2473,8 @@ public:
                                             }
                                             mrefs.undo(dm9);
                                         } else {
-                                            { tt::AppCall app; q11 = d3d_mgr_->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&dxgi); }
+                                            GUID dxgi_mgr_iid = IID_IMFDXGIDeviceManager;
+                                            { tt::AppCall app; q11 = d3d_mgr_->QueryInterface(dxgi_mgr_iid, (void **)&dxgi); }
                                             if (q11 >= 0 && dxgi) {
                                                 mrefs.hold(dxgi, [](void *p) { tt::com_release_safe(static_cast<IMFDXGIDeviceManager_ *>(p)); });
                                                 IMFAttributes_ *va = nullptr;
@@ -2473,14 +2482,15 @@ public:
                                                 { tt::AppCall app; ahr = t_mft->GetAttributes(&va); }
                                                 if (ahr >= 0 && va) {
                                                     mrefs.hold(va, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
-                                                    { tt::AppCall app; va->SetUINT32(MF_SA_MIN_OUT_CNT, 6); }
+                                                    { tt::AppCall app; va->SetUINT32(min_out_k, 6); }
                                                     mrefs.undo(va);
                                                 }
                                                 IMFAttributes_ *osa = nullptr;
                                                 { tt::AppCall app; ahr = t_mft->GetOutputStreamAttributes(0, &osa); }
                                                 if (ahr >= 0 && osa) {
                                                     mrefs.hold(osa, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
-                                                    { tt::AppCall app; osa->SetUINT32(MF_SA_D3D11_BINDFLAGS, 1024u); }
+                                                    GUID bind_k = MF_SA_D3D11_BINDFLAGS;
+                                                    { tt::AppCall app; osa->SetUINT32(bind_k, 1024u); }
                                                     mrefs.undo(osa);
                                                 }
                                                 UINT dxgi_fmt = tt_guid_eq(sub, MFVideoFormat_ARGB32) ? (UINT)DXGI_B8G8R8A8_UNORM_
@@ -2500,19 +2510,28 @@ public:
                                                             if (d->dev) tt::com_release_safe(tt_d3d::unk(d->dev));
                                                             delete d;
                                                         });
+                                                        GUID d3d11_iid = IID_ID3D11Device;
+                                                        HANDLE h11 = nullptr;
                                                         HRESULT ohr;
-                                                        { tt::AppCall app; ohr = dxgi->OpenDeviceHandle(&ds->h); }
+                                                        { tt::AppCall app; ohr = dxgi->OpenDeviceHandle(&h11); }
+                                                        ds->h = h11;
                                                         if (ohr >= 0 && ds->h) {
+                                                            void *dev11 = nullptr;
                                                             HRESULT lhr;
-                                                            { tt::AppCall app; lhr = dxgi->LockDevice(ds->h, IID_ID3D11Device, &ds->dev, TRUE); }
+                                                            { tt::AppCall app; lhr = dxgi->LockDevice(ds->h, d3d11_iid, &dev11, TRUE); }
+                                                            if (dev11) ds->dev = dev11;
                                                             if (lhr == MF_E_DXGI_NEW_VIDEO_DEVICE) {
                                                                 HANDLE old_h = ds->h;
                                                                 ds->h = nullptr;
+                                                                if (ds->dev) { void *od = ds->dev; ds->dev = nullptr; tt::com_release_safe(tt_d3d::unk(od)); }
                                                                 { tt::AppCall app; dxgi->CloseDeviceHandle(old_h); }
-                                                                { tt::AppCall app; ohr = dxgi->OpenDeviceHandle(&ds->h); }
+                                                                h11 = nullptr;
+                                                                { tt::AppCall app; ohr = dxgi->OpenDeviceHandle(&h11); }
+                                                                ds->h = h11;
                                                                 if (ohr >= 0 && ds->h) {
-                                                                    tt::AppCall app;
-                                                                    lhr = dxgi->LockDevice(ds->h, IID_ID3D11Device, &ds->dev, TRUE);
+                                                                    dev11 = nullptr;
+                                                                    { tt::AppCall app; lhr = dxgi->LockDevice(ds->h, d3d11_iid, &dev11, TRUE); }
+                                                                    if (dev11) ds->dev = dev11;
                                                                 } else {
                                                                     lhr = E_FAIL;
                                                                 }

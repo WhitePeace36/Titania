@@ -27,6 +27,7 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
+#include "util/try_alloc.h"
 #include <deque>
 #include <new>
 
@@ -576,7 +577,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     AVFrame *wmv_last_frame_ = nullptr;
     bool has_dmo_in_mt_ = false, has_dmo_out_mt_ = false;
     DMO_MEDIA_TYPE_ dmo_in_mt_ = {}, dmo_out_mt_ = {};
-    std::vector<BYTE> dmo_in_fmt_, dmo_out_fmt_;
+    tt::TryBuf dmo_in_fmt_, dmo_out_fmt_;
     LONG resizer_sx_ = 0, resizer_sy_ = 0, resizer_sw_ = 0, resizer_sh_ = 0;
     LONG resizer_dx_ = 0, resizer_dy_ = 0, resizer_dw_ = 0, resizer_dh_ = 0;
     LONG resizer_quality_ = 0, resizer_interlace_ = 0;
@@ -650,9 +651,14 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (!scan0 || pitch == 0 || pitch == (LONG)0x80000000L || rows <= 0 || row_bytes == 0) return false;
         uint64_t abs_p = pitch > 0 ? (uint64_t)pitch : (uint64_t)(-(int64_t)pitch);
         if (abs_p < row_bytes) return false;
-        uint64_t span = planar_span ? planar_span : ((uint64_t)(rows - 1) * abs_p + row_bytes);
-        uint64_t need = planar_span ? planar_span : (abs_p * (uint64_t)rows);
-        if (span > 0x40000000ull || need > 0x40000000ull) return false;
+        uint64_t span = planar_span, need = planar_span;
+        if (!planar_span) {
+            uint64_t t = 0;
+            if (!tt::checked_mul((uint64_t)(rows - 1), abs_p, &t) || !tt::checked_add(t, row_bytes, &span) ||
+                !tt::checked_mul(abs_p, (uint64_t)rows, &need))
+                return false;
+        }
+        if (span > SIZE_MAX || need > SIZE_MAX) return false;
         const BYTE *lo = scan0;
         if (pitch < 0) {
             if (planar_span) return false;
@@ -705,22 +711,34 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             if (d->lock_dev) tt::com_release_safe(tt_d3d::unk(d->lock_dev));
             delete d;
         });
+        GUID d3d11_iid = IID_ID3D11Device;
+        HANDLE hdev = nullptr;
+        void *lock_dev = nullptr;
+        void *dev = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = mgr->OpenDeviceHandle(&ds->h); }
+        { tt::AppCall app; hr = mgr->OpenDeviceHandle(&hdev); }
+        ds->h = hdev;
         if (hr < 0 || !ds->h) return nullptr;
-        { tt::AppCall app; hr = mgr->LockDevice(ds->h, IID_ID3D11Device, &ds->lock_dev, TRUE); }
+        { tt::AppCall app; hr = mgr->LockDevice(ds->h, d3d11_iid, &lock_dev, TRUE); }
+        if (lock_dev) ds->lock_dev = lock_dev;
         if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {
             HANDLE old_h = ds->h;
             ds->h = nullptr;
+            if (ds->lock_dev) { void *ol = ds->lock_dev; ds->lock_dev = nullptr; tt::com_release_safe(tt_d3d::unk(ol)); }
             { tt::AppCall app; mgr->CloseDeviceHandle(old_h); }
-            { tt::AppCall app; hr = mgr->OpenDeviceHandle(&ds->h); }
+            hdev = nullptr;
+            { tt::AppCall app; hr = mgr->OpenDeviceHandle(&hdev); }
+            ds->h = hdev;
             if (hr < 0 || !ds->h) return nullptr;
-            { tt::AppCall app; hr = mgr->LockDevice(ds->h, IID_ID3D11Device, &ds->lock_dev, TRUE); }
+            lock_dev = nullptr;
+            { tt::AppCall app; hr = mgr->LockDevice(ds->h, d3d11_iid, &lock_dev, TRUE); }
+            if (lock_dev) ds->lock_dev = lock_dev;
         }
         if (hr < 0) return nullptr;
         ds->locked = true;
         /* Keep GetVideoService under LockDevice (preserves H15C-8b GetVideoService SEH contract) */
-        { tt::AppCall app; hr = mgr->GetVideoService(ds->h, IID_ID3D11Device, &ds->dev); }
+        { tt::AppCall app; hr = mgr->GetVideoService(ds->h, d3d11_iid, &dev); }
+        if (dev) ds->dev = dev;
         void *d3d_dev = (hr >= 0 && ds->dev) ? ds->dev : ds->lock_dev;
         if (!d3d_dev || !tt_probe_com_iface(d3d_dev, 3, true)) return nullptr;
         tt_d3d::protect(d3d_dev);
@@ -879,7 +897,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                     len = 2;
                 }
             }
-            if (len > (16u << 20)) {
+            if (len > (UINT32)(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)) {
                 tt_CoTaskMemFree(blob);
                 av.avcodec_free_context(&c);
                 return MF_E_INVALIDMEDIATYPE;
@@ -1059,7 +1077,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         }
         size_t base = fifo_.size();
         size_t need = (size_t)max * (size_t)bps;
-        if (base > SIZE_MAX - need || base + need > 256u * 1024u * 1024u) return E_OUTOFMEMORY;
+        if (base > SIZE_MAX - need) return E_OUTOFMEMORY;
         if (!fifo_.resize(base + need)) return E_OUTOFMEMORY;
         uint8_t *outp = fifo_.data() + base;
         int got = av.swr_convert(conv_.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
@@ -1096,7 +1114,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         }
         size_t base = fifo_.size();
         size_t need = (size_t)max * (size_t)bps;
-        if (base > SIZE_MAX - need || base + need > 256u * 1024u * 1024u) return E_OUTOFMEMORY;
+        if (base > SIZE_MAX - need) return E_OUTOFMEMORY;
         if (!fifo_.resize(base + need)) return E_OUTOFMEMORY;
         uint8_t *outp = fifo_.data() + base;
         int got = av.swr_convert(conv_.swr, &outp, max, nullptr, 0);
@@ -1424,7 +1442,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         AVPixelFormat out_pix = conv_.pix;
         uint64_t in_need = sw_pix_bytes(in_pix, iw, ih);
         uint64_t out_need = sw_pix_bytes(out_pix, ow, oh);
-        if (!in_need || !out_need || in_need > 0x40000000ull || out_need > 0x40000000ull) return E_NOTIMPL;
+        if (!in_need || !out_need || in_need > SIZE_MAX || out_need > UINT32_MAX || out_need > SIZE_MAX) return E_NOTIMPL;
 
         LONGLONG dur = 0;
         bool has_dur = raw_->GetSampleDuration(&dur) >= 0;
@@ -1528,7 +1546,9 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 }
             }
         } else {
-            if ((uint64_t)sw * (uint64_t)sh * 4ull > 0x10000000ull || (uint64_t)dw * (uint64_t)dh * 4ull > 0x10000000ull) {
+            size_t sw_px = 0, sw_b = 0, dw_px = 0, dw_b = 0;
+            if (!tt::checked_mul((size_t)sw, (size_t)sh, &sw_px) || !tt::checked_mul(sw_px, 4u, &sw_b) ||
+                !tt::checked_mul((size_t)dw, (size_t)dh, &dw_px) || !tt::checked_mul(dw_px, 4u, &dw_b)) {
                 refs.undo(ob); refs.undo(locked); return E_OUTOFMEMORY;
             }
             uint8_t *in_bgra = (uint8_t *)calloc((size_t)sw * (size_t)sh, 4u);
@@ -2493,7 +2513,7 @@ public:
                     if (in_) { refs.hold(in_); in_ = nullptr; }
                     in_sample_size_ = 0;
                     has_dmo_in_mt_ = false;
-                    dmo_in_fmt_.clear();
+                    dmo_in_fmt_ = tt::TryBuf();
                     if (out_ && !is_resampler()) { refs.hold(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE; }
                     if (out_ref_ && !is_resampler()) { refs.hold(out_ref_); out_ref_ = nullptr; }
                 }
@@ -2663,14 +2683,14 @@ public:
                             in_ = t;
                             in_sample_size_ = new_in_sz;
                             has_dmo_in_mt_ = false;
-                            dmo_in_fmt_.clear();
+                            dmo_in_fmt_ = tt::TryBuf();
                             if (geometry_) refs.hold(geometry_);
                             geometry_ = geom;
                             if (out_ && !keep_out) {
                                 refs.hold(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE;
                                 if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
                                 has_dmo_out_mt_ = false;
-                                dmo_out_fmt_.clear();
+                                dmo_out_fmt_ = tt::TryBuf();
                             }
                             else if (out_ && is_videoproc()) {
                                 read_aperture(type, &conv_.src_x, &conv_.src_y, &conv_.src_w, &conv_.src_h);
@@ -2700,7 +2720,7 @@ public:
                     if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
                     out_sample_size_ = 0;
                     has_dmo_out_mt_ = false;
-                    dmo_out_fmt_.clear();
+                    dmo_out_fmt_ = tt::TryBuf();
                     fifo_.clear();
                     fifo_head_ = 0;
                     custom_out_ = CY_NONE;
@@ -2879,7 +2899,7 @@ public:
                         if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
                         if (is_h264dec()) refs.give(out_ref_ = user_type);
                         has_dmo_out_mt_ = false;
-                        dmo_out_fmt_.clear();
+                        dmo_out_fmt_ = tt::TryBuf();
                         out_sample_size_ = new_out_sz;
                         fifo_.clear();
                         fifo_head_ = 0;
@@ -3015,8 +3035,9 @@ public:
                 auto *u = (tt::IUnknown *)param;
                 if (!tt_probe_com_iface(u, 3, true)) return E_NOINTERFACE;
                 IMFDXGIDeviceManager_ *raw_mgr = nullptr;
+                GUID dxgi_iid = IID_IMFDXGIDeviceManager;
                 HRESULT qhr;
-                { tt::AppCall app; qhr = u->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&raw_mgr); }
+                { tt::AppCall app; qhr = u->QueryInterface(dxgi_iid, (void **)&raw_mgr); }
                 if (qhr < 0 || !raw_mgr) return E_NOINTERFACE;
                 next_mgr = tt::ComBoxNode<IMFDXGIDeviceManager_>::adopt(raw_mgr);
                 if (!next_mgr) return E_OUTOFMEMORY;
@@ -3265,8 +3286,8 @@ public:
                             if (tt_av_load()) {
                                 av.av_image_fill_arrays(splanes, slines, sp, conv_pix, conv_w, conv_h, 1);
                             } else if (conv_w > 0 && conv_h > 0) {
-                                uint64_t rb = sw_row_bytes(conv_pix, conv_w);
-                                if (rb > 0 && rb <= 0x10000000ull && rb * (uint64_t)conv_h <= slen) {
+                                uint64_t rb = sw_row_bytes(conv_pix, conv_w), tot = 0;
+                                if (rb > 0 && rb <= (uint64_t)INT_MAX && tt::checked_mul(rb, (uint64_t)conv_h, &tot) && tot <= slen) {
                                     splanes[0] = sp;
                                     slines[0] = (int)rb;
                                 } else if (conv_pix == AV_PIX_FMT_NV12) {
@@ -3621,14 +3642,14 @@ static_assert(sizeof(VIDEOINFOHEADER2_mft) == 112, "VIDEOINFOHEADER2 ABI size");
 
 static void *co_task_alloc_mft(size_t sz) { return tt_CoTaskMemAlloc(sz); }
 
-static HRESULT copy_stored_dmo_mt(const DMO_MEDIA_TYPE_ &src, const std::vector<BYTE> &fmt, DMO_MEDIA_TYPE_ *out)
+static HRESULT copy_stored_dmo_mt(const DMO_MEDIA_TYPE_ &src, const tt::TryBuf &fmt, DMO_MEDIA_TYPE_ *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = src;
     out->pUnk = nullptr;
     out->cbFormat = (ULONG)fmt.size();
     out->pbFormat = nullptr;
-    if (!fmt.empty()) {
+    if (fmt.size()) {
         BYTE *p = (BYTE *)co_task_alloc_mft(fmt.size());
         if (!p) return E_OUTOFMEMORY;
         memcpy(p, fmt.data(), fmt.size());
@@ -3638,21 +3659,19 @@ static HRESULT copy_stored_dmo_mt(const DMO_MEDIA_TYPE_ &src, const std::vector<
 }
 
 /* Snapshot a guest DMO_MEDIA_TYPE and its format block once to eliminate TOCTOU races. */
-static HRESULT snapshot_dmo_mt(const DMO_MEDIA_TYPE_ *pmt, DMO_MEDIA_TYPE_ *out_mt, std::vector<BYTE> *out_fmt, bool bad_fmt_is_type_err = false)
+static HRESULT snapshot_dmo_mt(const DMO_MEDIA_TYPE_ *pmt, DMO_MEDIA_TYPE_ *out_mt, tt::TryBuf *out_fmt, bool bad_fmt_is_type_err = false)
 {
     if (!tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
     DMO_MEDIA_TYPE_ snap = {};
     memcpy(&snap, pmt, sizeof(snap));
     asm volatile("" : "+m"(snap));   /* prevent GCC from reloading live guest *pmt */
-    out_fmt->clear();
+    *out_fmt = tt::TryBuf();
     if (snap.cbFormat) {
         if (!snap.pbFormat || !tt_mem_readable(snap.pbFormat, snap.cbFormat))
             return bad_fmt_is_type_err ? (HRESULT)0x80040205 : E_POINTER;
-        if (snap.cbFormat > 1024u * 1024u)
-            return (HRESULT)0x80040205;
-        out_fmt->resize(snap.cbFormat);
-        memcpy(out_fmt->data(), snap.pbFormat, snap.cbFormat);
-        snap.pbFormat = out_fmt->data();
+        if (!out_fmt->append(snap.pbFormat, snap.cbFormat))
+            return E_OUTOFMEMORY;
+        snap.pbFormat = (BYTE *)out_fmt->data();
     } else {
         snap.pbFormat = nullptr;
     }
@@ -3676,7 +3695,7 @@ static bool validate_wmv_dmo_video_mt(const DMO_MEDIA_TYPE_ *pmt, bool is_input,
     size_t bmi_off = is_v1 ? offsetof(VIDEOINFOHEADER_mft, bmiHeader) : offsetof(VIDEOINFOHEADER2_mft, bmiHeader);
     const BYTE *pb = pmt->pbFormat;
     ULONG cb = pmt->cbFormat;
-    if (!pb || cb < hdr_sz || cb > 1024u * 1024u) return false;
+    if (!pb || cb < hdr_sz) return false;
     BITMAPINFOHEADER_mft bmi = {};
     memcpy(&bmi, pb + bmi_off, sizeof(bmi));
     if (bmi.biSize < sizeof(BITMAPINFOHEADER_mft) || bmi.biSize > cb - bmi_off) return false;
@@ -3748,7 +3767,7 @@ static HRESULT dmo_to_mf_mt(const DMO_MEDIA_TYPE_ *dmt_in, IMFMediaType_ **out)
     *out = nullptr;
     if (!dmt_in) return S_OK;
     DMO_MEDIA_TYPE_ dmt = {};
-    std::vector<BYTE> fmt;
+    tt::TryBuf fmt;
     HRESULT shr = snapshot_dmo_mt(dmt_in, &dmt, &fmt);
     if (shr < 0) return shr;
     if ((tt_guid_eq(dmt.majortype, MFMediaType_Video) || tt_guid_eq(dmt.majortype, MFMediaType_Audio)) && dmt.pbFormat && dmt.cbFormat) {
@@ -4005,7 +4024,7 @@ public:
                 return (HRESULT)0x80040205; /* DMO_E_TYPE_NOT_ACCEPTED */
             }
             DMO_MEDIA_TYPE_ dmt = {};
-            std::vector<BYTE> fmt;
+            tt::TryBuf fmt;
             HRESULT shr = snapshot_dmo_mt(pmt, &dmt, &fmt, true);
             if (shr < 0) return shr;
             LONG w = 0, h = 0; LONGLONG atpf = 0; size_t extra_off = 0, extra_len = 0;
@@ -4025,7 +4044,7 @@ public:
                 t_->dmo_in_mt_ = dmt;
                 t_->dmo_in_mt_.pUnk = nullptr;
                 t_->dmo_in_mt_.pbFormat = nullptr;
-                t_->dmo_in_fmt_ = std::move(fmt);
+                t_->dmo_in_fmt_.swap(fmt);
                 t_->has_dmo_in_mt_ = true;
             }
             return hr == MF_E_INVALIDMEDIATYPE ? (HRESULT)0x80040205 : hr;
@@ -4039,7 +4058,7 @@ public:
             if (!pmt) return E_POINTER;
             if (flags & ~3u) return E_INVALIDARG;
             DMO_MEDIA_TYPE_ dmt = {};
-            std::vector<BYTE> fmt;
+            tt::TryBuf fmt;
             HRESULT shr = snapshot_dmo_mt(pmt, &dmt, &fmt);
             if (shr < 0) return shr;
             if (!tt_guid_eq(dmt.majortype, MFMediaType_Audio) || !tt_guid_eq(dmt.subtype, MFAudioFormat_MP3) ||
@@ -4066,7 +4085,7 @@ public:
                 t_->dmo_in_mt_ = dmt;
                 t_->dmo_in_mt_.pUnk = nullptr;
                 t_->dmo_in_mt_.pbFormat = nullptr;
-                t_->dmo_in_fmt_ = std::move(fmt);
+                t_->dmo_in_fmt_.swap(fmt);
                 t_->has_dmo_in_mt_ = true;
             }
             return hr == MF_E_INVALIDMEDIATYPE ? (HRESULT)0x80040205 : hr;
@@ -4076,7 +4095,7 @@ public:
         if (!pmt) return E_POINTER;
         if (flags & ~3u) return E_INVALIDARG;
         DMO_MEDIA_TYPE_ dmt = {};
-        std::vector<BYTE> fmt;
+        tt::TryBuf fmt;
         HRESULT shr = snapshot_dmo_mt(pmt, &dmt, &fmt);
         if (shr < 0) return shr;
         if (!t_->info_->video) {
@@ -4114,7 +4133,7 @@ public:
                 if (!t_->in_) return (HRESULT)0x80040203; /* DMO_E_TYPE_NOT_SET */
             }
             DMO_MEDIA_TYPE_ dmt = {};
-            std::vector<BYTE> fmt;
+            tt::TryBuf fmt;
             HRESULT shr = snapshot_dmo_mt(pmt, &dmt, &fmt, true);
             if (shr < 0) return shr;
             LONG w = 0, h = 0; LONGLONG atpf = 0;
@@ -4132,7 +4151,7 @@ public:
                 t_->dmo_out_mt_ = dmt;
                 t_->dmo_out_mt_.pUnk = nullptr;
                 t_->dmo_out_mt_.pbFormat = nullptr;
-                t_->dmo_out_fmt_ = std::move(fmt);
+                t_->dmo_out_fmt_.swap(fmt);
                 t_->has_dmo_out_mt_ = true;
             }
             if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) return (HRESULT)0x80040203;
@@ -4144,7 +4163,7 @@ public:
                 {
                     tt::ScopedLock l(t_->lock_);
                     t_->has_dmo_out_mt_ = false;
-                    t_->dmo_out_fmt_.clear();
+                    t_->dmo_out_fmt_ = tt::TryBuf();
                 }
                 return t_->SetOutputType(0, nullptr, 0);
             }
@@ -4152,7 +4171,7 @@ public:
             if (!pmt) return E_POINTER;
             if (flags & ~3u) return E_INVALIDARG;
             DMO_MEDIA_TYPE_ dmt = {};
-            std::vector<BYTE> fmt;
+            tt::TryBuf fmt;
             HRESULT shr = snapshot_dmo_mt(pmt, &dmt, &fmt);
             if (shr < 0) return shr;
             UINT32 in_ch = 0, in_sr = 0;
@@ -4189,7 +4208,7 @@ public:
                 t_->dmo_out_mt_ = dmt;
                 t_->dmo_out_mt_.pUnk = nullptr;
                 t_->dmo_out_mt_.pbFormat = nullptr;
-                t_->dmo_out_fmt_ = std::move(fmt);
+                t_->dmo_out_fmt_.swap(fmt);
                 t_->has_dmo_out_mt_ = true;
             }
             if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) return (HRESULT)0x80040203;
@@ -4200,7 +4219,7 @@ public:
         if (!pmt) return E_POINTER;
         if (flags & ~3u) return E_INVALIDARG;
         DMO_MEDIA_TYPE_ dmt = {};
-        std::vector<BYTE> fmt;
+        tt::TryBuf fmt;
         HRESULT shr = snapshot_dmo_mt(pmt, &dmt, &fmt);
         if (shr < 0) return shr;
         if (!t_->info_->video) {
@@ -4228,12 +4247,18 @@ public:
             if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
             bool has_dmo = false;
             DMO_MEDIA_TYPE_ dmo_mt = {};
-            std::vector<BYTE> dmo_fmt;
+            tt::TryBuf dmo_fmt;
+            bool oom = false;
             {
                 tt::ScopedLock l(t_->lock_);
                 if (!t_->in_) return (HRESULT)0x80040203;
-                if (t_->has_dmo_in_mt_) { has_dmo = true; dmo_mt = t_->dmo_in_mt_; dmo_fmt = t_->dmo_in_fmt_; }
+                if (t_->has_dmo_in_mt_) {
+                    has_dmo = true;
+                    dmo_mt = t_->dmo_in_mt_;
+                    if (t_->dmo_in_fmt_.size() && !dmo_fmt.append(t_->dmo_in_fmt_.data(), t_->dmo_in_fmt_.size())) oom = true;
+                }
             }
+            if (oom) return E_OUTOFMEMORY;
             if (has_dmo) return copy_stored_dmo_mt(dmo_mt, dmo_fmt, pmt);
         }
         IMFMediaType_ *mt = nullptr;
@@ -4251,12 +4276,18 @@ public:
             if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
             bool has_dmo = false;
             DMO_MEDIA_TYPE_ dmo_mt = {};
-            std::vector<BYTE> dmo_fmt;
+            tt::TryBuf dmo_fmt;
+            bool oom = false;
             {
                 tt::ScopedLock l(t_->lock_);
                 if (!t_->out_) return (HRESULT)0x80040203;
-                if (t_->has_dmo_out_mt_) { has_dmo = true; dmo_mt = t_->dmo_out_mt_; dmo_fmt = t_->dmo_out_fmt_; }
+                if (t_->has_dmo_out_mt_) {
+                    has_dmo = true;
+                    dmo_mt = t_->dmo_out_mt_;
+                    if (t_->dmo_out_fmt_.size() && !dmo_fmt.append(t_->dmo_out_fmt_.data(), t_->dmo_out_fmt_.size())) oom = true;
+                }
             }
+            if (oom) return E_OUTOFMEMORY;
             if (has_dmo) return copy_stored_dmo_mt(dmo_mt, dmo_fmt, pmt);
         }
         IMFMediaType_ *mt = nullptr;

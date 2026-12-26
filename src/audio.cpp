@@ -2182,7 +2182,7 @@ private:
         if (!pf64) pf64 = 1;
         if (bf64 < pf64) bf64 = pf64;
         UINT64 ring_bytes = bf64 * fmt_.block;
-        if (!bf64 || bf64 > UINT32_MAX || (fmt_.block && ring_bytes / fmt_.block != bf64) || ring_bytes > (64ull << 20))
+        if (!bf64 || bf64 > UINT32_MAX || (fmt_.block && ring_bytes / fmt_.block != bf64) || ring_bytes > SIZE_MAX)
             return fail(AUDCLNT_E_BUFFER_SIZE_ERROR, "buffer size");
         BYTE *new_ring = (BYTE *)calloc(1, (size_t)ring_bytes);
         if (!new_ring) return fail(E_OUTOFMEMORY, "ring alloc");

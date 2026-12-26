@@ -1114,7 +1114,6 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
     int max = out_n + 32;
     if ((size_t)max > SIZE_MAX / (size_t)bps) return E_FAIL;
     size_t need = (size_t)max * (size_t)bps;
-    if (need > 256u * 1024u * 1024u) return E_OUTOFMEMORY;
     uint8_t *tmp = (uint8_t *)malloc(need);
     if (!tmp) return E_OUTOFMEMORY;
     uint8_t *outp = tmp;
