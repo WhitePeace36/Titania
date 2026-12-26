@@ -400,6 +400,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
     PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ compute_cb = nullptr;
     HANDLE h = nullptr;
     tt::UnwindUndo ctx_undo(nullptr, [](void *p) {
+        if (!p) return;
         auto &st = authz_state();
         tt_mutex_lock_plain(&st.mu);
         st.ctxs.erase((HANDLE)p);
@@ -510,6 +511,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ compute_cb = nullptr;
     HANDLE h = nullptr;
     tt::UnwindUndo ctx_undo(nullptr, [](void *p) {
+        if (!p) return;
         auto &st = authz_state();
         tt_mutex_lock_plain(&st.mu);
         st.ctxs.erase((HANDLE)p);

@@ -1472,6 +1472,7 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
     auto *eg = new (std::nothrow) EncPinGuard{ impl, allocated_here };
     if (!eg) return enc_set_err(pEncoderInfo, ASN1_ERR_MEMORY_);
     tt::UnwindUndo eg_undo(nullptr, [](void *p) {
+        if (!p) return;
         auto *g = (EncPinGuard *)p;
         EncoderImpl *e = g->impl;
         ASN1octet_t *buf1 = nullptr;

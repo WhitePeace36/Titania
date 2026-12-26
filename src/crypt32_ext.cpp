@@ -1493,6 +1493,7 @@ static WINAPI DWORD tt_I_CryptInstallAsn1Module(void *pModule, DWORD flags, void
 
 static void asn1_mod_unpin_plain(void *p)
 {
+    if (!p) return;
     size_t idx = (size_t)(uintptr_t)p - 1u;
     tt_mutex_lock_plain(&asn1_mod_lock);
     if (idx < g_asn1_mods.size()) {
@@ -2776,6 +2777,7 @@ static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *c
     auto *walk = new (std::nothrow) LruWalk();
     if (!walk) return;
     tt::UnwindUndo walk_undo(nullptr, [](void *p) {
+        if (!p) return;
         auto *w = (LruWalk *)p;
         size_t n_dead = 0;
         tt_mutex_lock_plain(&lru_table_lock);
