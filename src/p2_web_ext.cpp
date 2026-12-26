@@ -19,6 +19,7 @@
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
 #include "util/try_alloc.h"
+#include "util/call_refs.h"
 #include <cstdlib>
 #include <cstring>
 #include <pthread.h>
@@ -28,6 +29,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
+#include <climits>
 #include <vector>
 
 /* ================================================================== COM interfaces & ABI structs
@@ -151,10 +153,11 @@ bool acp_to_u16_web(const std::string &a, std::u16string &out)
 {
     out.clear();
     if (a.empty()) return true;
+    if (a.size() > MAX_WEB_STR * 4) return false;
     auto mb2wc = api_web<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
     if (!mb2wc) return false;
     int need = mb2wc(0, 0, a.c_str(), (int)a.size(), nullptr, 0);
-    if (need <= 0) return false;
+    if (need <= 0 || (size_t)need > MAX_WEB_STR * 4) return false;
     out.resize((size_t)need);
     return mb2wc(0, 0, a.c_str(), (int)a.size(), (WCHAR *)out.data(), need) > 0;
 }
@@ -164,7 +167,7 @@ bool acp_to_u16_web(const std::string &a, std::u16string &out)
 struct NpInstanceState {
     void *window = nullptr;
     std::string mime_type;
-    std::vector<uint8_t> stream_buf;
+    tt::TryBuf stream_buf;
 };
 static pthread_mutex_t g_npp_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<NpInstanceState *> g_npp_states;
@@ -243,10 +246,12 @@ static int32_t CDECL npp_write(NPP_t_ *instance, NPStream_ *stream, int32_t offs
     if (!buffer || !tt_mem_readable(buffer, (size_t)len)) return -1;
     auto *st = (NpInstanceState *)instance->pdata;
     if (st && (size_t)len <= 0x1000000) {
-        std::vector<uint8_t> tmp((const uint8_t *)buffer, (const uint8_t *)buffer + len);
+        tt::TryBuf tmp;
+        if (!tmp.append(buffer, (size_t)len)) return -1;
         tt::ScopedLock l(g_npp_lock);
-        if (g_npp_states.count(st) && st->stream_buf.size() + tmp.size() <= 0x1000000)
-            st->stream_buf.insert(st->stream_buf.end(), tmp.begin(), tmp.end());
+        if (g_npp_states.count(st) && st->stream_buf.size() + tmp.size() <= 0x1000000) {
+            if (!st->stream_buf.append(tmp.data(), tmp.size())) return -1;
+        }
     }
     return len;
 }
@@ -387,15 +392,24 @@ class PipeTextStreamObj final : public tt::Com<PipeTextStreamObj, ITextStream_sr
         return ok ? S_OK : E_FAIL_;
     }
 
-    static BSTR bytes_to_bstr(const std::string &s)
+    static BSTR bytes_to_bstr(const char *data, size_t len)
     {
-        if (s.empty()) return tt_SysAllocStringLen(nullptr, 0);
-        std::u16string w;
-        if (!acp_to_u16_web(s, w)) {
-            w.reserve(s.size());
-            for (unsigned char c : s) w.push_back((char16_t)c);
+        if (!len) return tt_SysAllocStringLen(nullptr, 0);
+        if (len > (size_t)INT_MAX) return nullptr;
+        auto mb2wc = api_web<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+        if (mb2wc) {
+            int need = mb2wc(0, 0, data, (int)len, nullptr, 0);
+            if (need > 0) {
+                BSTR b = tt_SysAllocStringLen(nullptr, (UINT)need);
+                if (!b) return nullptr;
+                if (mb2wc(0, 0, data, (int)len, b, need) > 0) return b;
+                tt_SysFreeString(b);
+            }
         }
-        return tt_SysAllocStringLen((const WCHAR *)w.data(), (UINT)w.size());
+        BSTR b = tt_SysAllocStringLen(nullptr, (UINT)len);
+        if (!b) return nullptr;
+        for (size_t i = 0; i < len; i++) b[i] = (WCHAR)(unsigned char)data[i];
+        return b;
     }
 
 public:
@@ -535,16 +549,22 @@ public:
             pthread_mutex_unlock(&lock_);
             return CTL_E_ENDOFFILE_;
         }
-        std::string acc;
+        tt::TryBuf acc;
+        char chunk[4096];
+        size_t cn = 0;
         LONG cap = Characters > 0x1000000 ? 0x1000000 : Characters;
-        acc.reserve((size_t)(cap > 4096 ? 4096 : cap));
         for (LONG i = 0; i < cap; i++) {
             int c = next_byte_locked();
             if (c < 0) break;
-            acc.push_back((char)c);
+            chunk[cn++] = (char)c;
+            if (cn == sizeof(chunk)) {
+                if (!acc.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
+                cn = 0;
+            }
         }
+        if (cn && !acc.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
         pthread_mutex_unlock(&lock_);
-        *Text = bytes_to_bstr(acc);
+        *Text = bytes_to_bstr(acc.data(), acc.size());
         return *Text ? S_OK : E_OUTOFMEMORY_;
     }
 
@@ -559,7 +579,9 @@ public:
             pthread_mutex_unlock(&lock_);
             return CTL_E_ENDOFFILE_;
         }
-        std::string line;
+        tt::TryBuf line;
+        char chunk[4096];
+        size_t cn = 0;
         for (;;) {
             int c = next_byte_locked();
             if (c < 0) break;
@@ -568,11 +590,16 @@ public:
                 if (peek_byte_locked() == '\n') next_byte_locked();
                 break;
             }
-            line.push_back((char)c);
-            if (line.size() >= 0x1000000) break;
+            chunk[cn++] = (char)c;
+            if (cn == sizeof(chunk) || line.size() + cn >= 0x1000000) {
+                if (!line.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
+                cn = 0;
+                if (line.size() >= 0x1000000) break;
+            }
         }
+        if (cn && !line.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
         pthread_mutex_unlock(&lock_);
-        *Text = bytes_to_bstr(line);
+        *Text = bytes_to_bstr(line.data(), line.size());
         return *Text ? S_OK : E_OUTOFMEMORY_;
     }
 
@@ -587,15 +614,22 @@ public:
             pthread_mutex_unlock(&lock_);
             return CTL_E_ENDOFFILE_;
         }
-        std::string all;
+        tt::TryBuf all;
+        char chunk[4096];
+        size_t cn = 0;
         for (;;) {
             int c = next_byte_locked();
             if (c < 0) break;
-            all.push_back((char)c);
-            if (all.size() >= 0x4000000) break;
+            chunk[cn++] = (char)c;
+            if (cn == sizeof(chunk) || all.size() + cn >= 0x4000000) {
+                if (!all.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
+                cn = 0;
+                if (all.size() >= 0x4000000) break;
+            }
         }
+        if (cn && !all.append(chunk, cn)) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY_; }
         pthread_mutex_unlock(&lock_);
-        *Text = bytes_to_bstr(all);
+        *Text = bytes_to_bstr(all.data(), all.size());
         return *Text ? S_OK : E_OUTOFMEMORY_;
     }
 
@@ -1200,11 +1234,12 @@ static WINAPI HRESULT tt_ShowHTMLDialog(HWND hwndParent, ttcom::IMoniker *pMk, v
     auto cbc = api_web<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
     ttcom::IBindCtx *bc = nullptr;
     if (cbc) cbc(0, &bc);
+    tt::CallRefs refs;
+    if (bc) refs.hold(bc);
     WCHAR *dn = nullptr;
     HRESULT hr;
     { tt::AppCall app; hr = pMk->GetDisplayName(bc, nullptr, &dn); }
     if (dn) tt_CoTaskMemFree(dn);
-    if (bc) bc->Release();
     if (FAILED(hr)) return hr;
     return E_NOTIMPL;
 }

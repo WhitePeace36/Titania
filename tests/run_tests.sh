@@ -7021,6 +7021,7 @@ run "test_t3_core_1440 (Tier 3 Core review regression: dual-arch fiber stack-roo
 run "test_h15i_u32_1440 (Hunt-15 P4C User32-Ext & MSI: H15I-5/7/9/12/13/15/16/20/24/25)" "TEST_H15I_U32_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15i_u32_1440.exe
 run "test_h15i_shl_1440 (Hunt-15 P4C Shell/Shlwapi/ShCore/IEFrame/URLMon: H15I-1/2/3/4/8/10/11/14/17/18/19/21/22/23)" "TEST_H15I_SHL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15i_shl_1440.exe
 run "test_h15g_ui_1440 (Hunt-15 P4A UI/ComDlg/ComCtl/ComboBox/TypeLib/WinRT: H15G-2/9/10/14/15/21/27/28/29/30/31)" "TEST_H15G_UI_1440 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15g_ui_1440.exe
+run "test_h15l_wws_1440 (Hunt-15 P5B WWS/XMLLite/MSXML-HTTP/WebSocket/WebExt: H15L-5/6/7/8/9/15/16/26/27/28/29/31/32)" "TEST_H15L_WWS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15l_wws_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

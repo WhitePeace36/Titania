@@ -315,14 +315,10 @@ bool ws_obj_begin_free(const void *ptr, uint32_t magic, bool *destroyNow) {
     return true;
 }
 
-struct HeapRef {
-    WS_HEAP *h = nullptr;
-    explicit HeapRef(WS_HEAP *p) : h(ws_obj_acquire(p, MAGIC_HEAP) ? p : nullptr) {}
-    ~HeapRef() { if (h && ws_obj_release(h, MAGIC_HEAP)) destroy_heap(h); }
-    explicit operator bool() const { return h != nullptr; }
-    HeapRef(const HeapRef &) = delete;
-    HeapRef &operator=(const HeapRef &) = delete;
-};
+static void destroy_heap(WS_HEAP *heap);
+static void destroy_error(WS_ERROR *error);
+using HeapRef = WsObjRef<WS_HEAP, MAGIC_HEAP, destroy_heap>;
+using ErrorRef = WsObjRef<WS_ERROR, MAGIC_ERROR, destroy_error>;
 
 bool ws_heap_add_xmlbuf(WS_HEAP *heap, WS_XML_BUFFER *buf) {
     HeapRef href(heap);
@@ -332,15 +328,6 @@ bool ws_heap_add_xmlbuf(WS_HEAP *heap, WS_XML_BUFFER *buf) {
     pthread_mutex_unlock(&heap->lock);
     return true;
 }
-
-struct ErrorRef {
-    WS_ERROR *e = nullptr;
-    explicit ErrorRef(WS_ERROR *p) : e(ws_obj_acquire(p, MAGIC_ERROR) ? p : nullptr) {}
-    ~ErrorRef() { if (e && ws_obj_release(e, MAGIC_ERROR)) destroy_error(e); }
-    explicit operator bool() const { return e != nullptr; }
-    ErrorRef(const ErrorRef &) = delete;
-    ErrorRef &operator=(const ErrorRef &) = delete;
-};
 
 static SIZE_T align_up_8(SIZE_T sz) {
     if (sz == 0) return 8;
@@ -1067,8 +1054,11 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
         return hr;
     }
 
+    tt::UnwindUndo heap_u(snapHeap, [](void *p) { if (p) WsFreeHeap((WS_HEAP *)p); });
     WS_XML_READER *reader = nullptr;
+    tt::UnwindUndo rdr_u((void *)nullptr, [](void *p) { if (p) WsFreeReader((WS_XML_READER *)p); });
     hr = WsCreateReader(nullptr, 0, &reader, nullptr);
+    if (reader) rdr_u.held(reader);
     if (SUCCEEDED(hr)) hr = WsSetInputToBuffer(reader, detailClone, nullptr, 0, nullptr);
     if (SUCCEEDED(hr)) hr = WsMoveReader(reader, WS_MOVE_TO_ROOT_ELEMENT, nullptr, nullptr);
     if (SUCCEEDED(hr)) hr = WsReadStartElement(reader, nullptr);
@@ -1089,7 +1079,9 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
             }
         }
     }
+    rdr_u.end();
     if (reader) WsFreeReader(reader);
+    heap_u.end();
     WsFreeHeap(snapHeap);
     return hr;
 }
@@ -1098,7 +1090,8 @@ HRESULT WINAPI WsSetFaultErrorDetail(WS_ERROR *error,
                                      const WS_ELEMENT_DESCRIPTION *detailDescription,
                                      WS_WRITE_OPTION writeOption, const void *detailValue,
                                      ULONG detailValueSize) {
-    if (!error || !probe_read_t(detailDescription)) return E_INVALIDARG;
+    WS_ELEMENT_DESCRIPTION ddSnap{};
+    if (!error || !ws_take(detailDescription, &ddSnap)) return E_INVALIDARG;
     ErrorRef eref(error);
     if (!eref) return E_INVALIDARG;
 
@@ -1106,17 +1099,21 @@ HRESULT WINAPI WsSetFaultErrorDetail(WS_ERROR *error,
     WS_HEAP *tmpHeap = nullptr;
     HRESULT hr = WsCreateHeap(4u * 1024u * 1024u, 0, nullptr, 0, &tmpHeap, nullptr);
     if (FAILED(hr)) return hr;
+    tt::UnwindUndo heap_u(tmpHeap, [](void *p) { if (p) WsFreeHeap((WS_HEAP *)p); });
     WS_XML_BUFFER *tmpBuf = nullptr;
     hr = WsCreateXmlBuffer(tmpHeap, nullptr, 0, &tmpBuf, nullptr);
     WS_XML_WRITER *writer = nullptr;
+    tt::UnwindUndo w_u((void *)nullptr, [](void *p) { if (p) WsFreeWriter((WS_XML_WRITER *)p); });
     if (SUCCEEDED(hr)) hr = WsCreateWriter(nullptr, 0, &writer, nullptr);
+    if (writer) w_u.held(writer);
     if (SUCCEEDED(hr)) hr = WsSetOutputToBuffer(writer, tmpBuf, nullptr, 0, nullptr);
     static const BYTE kDetail[] = "Detail";
     WS_XML_STRING detailName = { 6, (BYTE *)kDetail, nullptr, 0 };
     WS_XML_STRING emptyNs = { 0, nullptr, nullptr, 0 };
     if (SUCCEEDED(hr)) hr = WsWriteStartElement(writer, nullptr, &detailName, &emptyNs, nullptr);
-    if (SUCCEEDED(hr)) hr = WsWriteElement(writer, detailDescription, writeOption, detailValue, detailValueSize, nullptr);
+    if (SUCCEEDED(hr)) hr = WsWriteElement(writer, &ddSnap, writeOption, detailValue, detailValueSize, nullptr);
     if (SUCCEEDED(hr)) hr = WsWriteEndElement(writer, nullptr);
+    w_u.end();
     if (writer) WsFreeWriter(writer);
 
     if (SUCCEEDED(hr)) {
@@ -1133,6 +1130,7 @@ HRESULT WINAPI WsSetFaultErrorDetail(WS_ERROR *error,
         }
         pthread_mutex_unlock(&error->lock);
     }
+    heap_u.end();
     WsFreeHeap(tmpHeap);
     return hr;
 }

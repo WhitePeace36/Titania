@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/com_slots.h"
 #include "util/unwind_undo.h"
+#include "util/call_refs.h"
 
 /* ================================================================== COM interfaces
  * (Outside anonymous namespace per CLAUDE.md: COM interfaces called on/by guest objects.) */
@@ -487,11 +488,14 @@ class XmlReaderInputObj final : public tt::Com<XmlReaderInputObj, tt::IUnknown> 
     std::u16string enc_name_;
     std::u16string base_uri_;
 public:
-    XmlReaderInputObj(tt::IUnknown *input, IMalloc_xl *m, UINT cp, const std::u16string &enc, BOOL hint, const std::u16string &base)
-        : input_(input), malloc_(m), codepage_(cp), hint_(hint), enc_name_(enc), base_uri_(base)
+    XmlReaderInputObj(UINT cp, const std::u16string &enc, BOOL hint, const std::u16string &base)
+        : codepage_(cp), hint_(hint), enc_name_(enc), base_uri_(base) {}
+    void init(tt::IUnknown *input, IMalloc_xl *m)
     {
-        addref_xl(input_);
-        addref_xl(malloc_);
+        addref_xl(input);
+        input_ = input;
+        addref_xl(m);
+        malloc_ = m;
     }
     ~XmlReaderInputObj()
     {
@@ -584,11 +588,14 @@ class XmlWriterOutputObj final : public tt::Com<XmlWriterOutputObj, tt::IUnknown
     std::u16string enc_name_;
     OutputIface output_iface_{ this };
 public:
-    XmlWriterOutputObj(tt::IUnknown *output, IMalloc_xl *m, UINT cp, const std::u16string &enc)
-        : output_(output), malloc_(m), codepage_(cp), enc_name_(enc)
+    XmlWriterOutputObj(UINT cp, const std::u16string &enc)
+        : codepage_(cp), enc_name_(enc) {}
+    void init(tt::IUnknown *output, IMalloc_xl *m)
     {
-        addref_xl(output_);
-        addref_xl(malloc_);
+        addref_xl(output);
+        output_ = output;
+        addref_xl(m);
+        malloc_ = m;
     }
     ~XmlWriterOutputObj()
     {
@@ -1179,9 +1186,11 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
     }
 
 public:
-    explicit XmlReaderObj(IMalloc_xl *m) : malloc_(m)
+    XmlReaderObj() = default;
+    void init(IMalloc_xl *m)
     {
-        addref_xl(malloc_);
+        addref_xl(m);
+        malloc_ = m;
     }
     ~XmlReaderObj()
     {
@@ -1291,17 +1300,27 @@ public:
     {
         if (!value || !tt_mem_writable(value, sizeof(LONG_PTR))) return E_INVALIDARG_;
         SelfPin<XmlReaderObj> pin(this);
+        tt::CallRefs refs;
+        tt::IUnknown *out_unk = nullptr;
         LONG_PTR v = 0;
         switch (property) {
         case XMLRPROP_MultiLanguage:
-            addref_xl(multi_lang_);
-            v = (LONG_PTR)multi_lang_;
+            out_unk = multi_lang_;
+            if (out_unk && tt_probe_com_iface(out_unk, 3, true)) {
+                { tt::AppCall app; out_unk->AddRef(); }
+                refs.hold(out_unk, [](void *p) { release_xl((tt::IUnknown *)p); });
+            }
+            v = (LONG_PTR)out_unk;
             break;
         case XMLRPROP_ConformanceLevel:   v = conformance_; break;
         case XMLRPROP_RandomAccess:       v = random_access_; break;
         case XMLRPROP_XmlResolver:
-            addref_xl(resolver_);
-            v = (LONG_PTR)resolver_;
+            out_unk = resolver_;
+            if (out_unk && tt_probe_com_iface(out_unk, 3, true)) {
+                { tt::AppCall app; out_unk->AddRef(); }
+                refs.hold(out_unk, [](void *p) { release_xl((tt::IUnknown *)p); });
+            }
+            v = (LONG_PTR)out_unk;
             break;
         case XMLRPROP_DtdProcessing:      v = dtd_proc_; break;
         case XMLRPROP_ReadState:          v = read_state_; break;
@@ -1309,7 +1328,8 @@ public:
         case XMLRPROP_MaxEntityExpansion: v = max_entity_exp_; break;
         default: return E_NOTIMPL;
         }
-        memcpy(value, &v, sizeof v);
+        if (!tt_poke_copy(value, &v, sizeof v)) return E_INVALIDARG_;
+        if (out_unk) refs.give(out_unk);
         return S_OK;
     }
 
@@ -2230,7 +2250,8 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
 
     HRESULT flush_buf()
     {
-        if (!stream_ || encoding_invalid_) return S_OK;
+        ISequentialStream_xl *stm = stream_;
+        if (!stm || encoding_invalid_) return S_OK;
         if (!out_buf_.empty()) wrote_any_ = true;
         std::vector<uint8_t> bytes;
         if (!bom_written_) {
@@ -2242,19 +2263,26 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         }
         if (!encode_u16_to_bytes(out_buf_, codepage_, bytes)) return E_FAIL_;
         out_buf_.clear();
+        tt::CallRefs refs;
+        if (tt_probe_com_iface(stm, 3, true)) {
+            { tt::AppCall app; stm->AddRef(); }
+            refs.hold(stm, [](void *p) { release_xl((tt::IUnknown *)p); });
+        }
+        if (stream_ != stm) return E_FAIL_;
         if (bytes.empty()) {
             uint8_t zero = 0;
             ULONG wr = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = stream_->Write(&zero, 0, &wr); }
+            { tt::AppCall app; hr = stm->Write(&zero, 0, &wr); }
             return FAILED(hr) ? hr : S_OK;
         }
         size_t off = 0;
         while (off < bytes.size()) {
+            if (stream_ != stm) return E_FAIL_;
             ULONG chunk = (bytes.size() - off > 0x100000) ? 0x100000 : (ULONG)(bytes.size() - off);
             ULONG wr = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = stream_->Write(bytes.data() + off, chunk, &wr); }
+            { tt::AppCall app; hr = stm->Write(bytes.data() + off, chunk, &wr); }
             if (FAILED(hr)) return hr;
             if (wr == 0) return E_FAIL_;
             if (wr > chunk) wr = chunk;
@@ -2264,10 +2292,14 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
     }
 
 public:
-    explicit XmlWriterObj(IMalloc_xl *m) : malloc_(m)
+    XmlWriterObj()
     {
         lite_.outer = this;
-        addref_xl(malloc_);
+    }
+    void init(IMalloc_xl *m)
+    {
+        addref_xl(m);
+        malloc_ = m;
     }
     ~XmlWriterObj()
     {
@@ -2551,11 +2583,17 @@ public:
     {
         if (!ppValue || !tt_mem_writable(ppValue, sizeof(LONG_PTR))) return E_INVALIDARG_;
         SelfPin<XmlWriterObj> pin(this);
+        tt::CallRefs refs;
+        tt::IUnknown *out_unk = nullptr;
         LONG_PTR v = 0;
         switch (nProperty) {
         case XMLWPROP_MultiLanguage:
-            addref_xl(multi_lang_);
-            v = (LONG_PTR)multi_lang_;
+            out_unk = multi_lang_;
+            if (out_unk && tt_probe_com_iface(out_unk, 3, true)) {
+                { tt::AppCall app; out_unk->AddRef(); }
+                refs.hold(out_unk, [](void *p) { release_xl((tt::IUnknown *)p); });
+            }
+            v = (LONG_PTR)out_unk;
             break;
         case XMLWPROP_Indent:             v = indent_; break;
         case XMLWPROP_ByteOrderMark:      v = bom_; break;
@@ -2563,7 +2601,8 @@ public:
         case XMLWPROP_ConformanceLevel:   v = conformance_; break;
         default: return E_NOTIMPL;
         }
-        memcpy(ppValue, &v, sizeof v);
+        if (!tt_poke_copy(ppValue, &v, sizeof v)) return E_INVALIDARG_;
+        if (out_unk) refs.give(out_unk);
         return S_OK;
     }
 
@@ -3334,11 +3373,12 @@ static WINAPI HRESULT tt_CreateXmlReader(const GUID *riid, void **ppvObject, IMa
     if (!guid_eq_xl(iid, IID_IXmlReader_) && !guid_eq_xl(iid, IID_IUnknown_xl))
         return E_NOINTERFACE;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;   /* after the interface */
-    XmlReaderObj *r = new (std::nothrow) XmlReaderObj(pMalloc);
+    XmlReaderObj *r = new (std::nothrow) XmlReaderObj();
     if (!r) return E_OUTOFMEMORY_;
-    HRESULT hr = r->QueryInterface(iid, ppvObject);
-    r->Release();
-    return hr;
+    tt::CallRefs refs;
+    refs.hold(r);
+    r->init(pMalloc);
+    return r->QueryInterface(iid, ppvObject);
 }
 
 static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingCodePage(tt::IUnknown *pInputStream, IMalloc_xl *pMalloc,
@@ -3351,10 +3391,14 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingCodePage(tt::IUnknown *
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
     std::u16string base;
     if (pwszBaseUri && !read_guest_wstr_xl(pwszBaseUri, base)) return E_INVALIDARG_;
-    XmlReaderInputObj *obj = new (std::nothrow) XmlReaderInputObj(pInputStream, pMalloc, nEncodingCodePage, std::u16string(), fEncodingHint, base);
+    XmlReaderInputObj *obj = new (std::nothrow) XmlReaderInputObj(nEncodingCodePage, std::u16string(), fEncodingHint, base);
     if (!obj) return E_OUTOFMEMORY_;
+    tt::CallRefs refs;
+    refs.hold(obj);
+    obj->init(pInputStream, pMalloc);
     obj->publish();
     *ppInput = obj;
+    refs.give(obj);
     return S_OK;
 }
 
@@ -3370,10 +3414,14 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingName(tt::IUnknown *pInp
     if (pwszEncodingName && !read_guest_wstr_xl(pwszEncodingName, enc)) return E_INVALIDARG_;
     if (pwszBaseUri && !read_guest_wstr_xl(pwszBaseUri, base)) return E_INVALIDARG_;
     UINT cp = enc.empty() ? 0 : encoding_name_to_codepage(enc);
-    XmlReaderInputObj *obj = new (std::nothrow) XmlReaderInputObj(pInputStream, pMalloc, cp, enc, fEncodingHint, base);
+    XmlReaderInputObj *obj = new (std::nothrow) XmlReaderInputObj(cp, enc, fEncodingHint, base);
     if (!obj) return E_OUTOFMEMORY_;
+    tt::CallRefs refs;
+    refs.hold(obj);
+    obj->init(pInputStream, pMalloc);
     obj->publish();
     *ppInput = obj;
+    refs.give(obj);
     return S_OK;
 }
 
@@ -3387,11 +3435,12 @@ static WINAPI HRESULT tt_CreateXmlWriter(const GUID *riid, void **ppvObject, IMa
     if (!guid_eq_xl(iid, IID_IXmlWriter_) && !guid_eq_xl(iid, IID_IXmlWriterLite_) && !guid_eq_xl(iid, IID_IUnknown_xl))
         return E_NOINTERFACE;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;   /* after the interface */
-    XmlWriterObj *w = new (std::nothrow) XmlWriterObj(pMalloc);
+    XmlWriterObj *w = new (std::nothrow) XmlWriterObj();
     if (!w) return E_OUTOFMEMORY_;
-    HRESULT hr = w->QueryInterface(iid, ppvObject);
-    w->Release();
-    return hr;
+    tt::CallRefs refs;
+    refs.hold(w);
+    w->init(pMalloc);
+    return w->QueryInterface(iid, ppvObject);
 }
 
 static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown *pOutputStream, IMalloc_xl *pMalloc,
@@ -3402,10 +3451,14 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown 
     if (!tt_probe_com_iface(pOutputStream, 3, true)) return E_INVALIDARG_;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
     UINT cp = nEncodingCodePage ? nEncodingCodePage : 65001;
-    XmlWriterOutputObj *obj = new (std::nothrow) XmlWriterOutputObj(pOutputStream, pMalloc, cp, codepage_to_encoding_name(cp));
+    XmlWriterOutputObj *obj = new (std::nothrow) XmlWriterOutputObj(cp, codepage_to_encoding_name(cp));
     if (!obj) return E_OUTOFMEMORY_;
+    tt::CallRefs refs;
+    refs.hold(obj);
+    obj->init(pOutputStream, pMalloc);
     obj->publish();
     *ppOutput = obj;
+    refs.give(obj);
     return S_OK;
 }
 
@@ -3419,10 +3472,14 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingName(tt::IUnknown *pOu
     std::u16string enc;
     if (pwszEncodingName && !read_guest_wstr_xl(pwszEncodingName, enc)) return E_INVALIDARG_;
     UINT cp = enc.empty() ? 65001 : encoding_name_to_codepage(enc);
-    XmlWriterOutputObj *obj = new (std::nothrow) XmlWriterOutputObj(pOutputStream, pMalloc, cp, enc.empty() ? u"UTF-8" : enc);
+    XmlWriterOutputObj *obj = new (std::nothrow) XmlWriterOutputObj(cp, enc.empty() ? u"UTF-8" : enc);
     if (!obj) return E_OUTOFMEMORY_;
+    tt::CallRefs refs;
+    refs.hold(obj);
+    obj->init(pOutputStream, pMalloc);
     obj->publish();
     *ppOutput = obj;
+    refs.give(obj);
     return S_OK;
 }
 

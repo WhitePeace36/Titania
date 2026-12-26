@@ -15,6 +15,7 @@
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/tls_out.h"
+#include "util/try_alloc.h"
 #include "util/wipe.h"
 #include <algorithm>
 #include <arpa/inet.h>
@@ -770,7 +771,8 @@ HRESULT WINAPI WsAddCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
                                  ULONG headerAttributes, WS_ERROR *error) {
     MessageUse use;
     if (HRESULT uhr = use.enter(message); FAILED(uhr)) return uhr;
-    if (!probe_read_t(headerDescription)) return E_INVALIDARG;
+    WS_ELEMENT_DESCRIPTION hd{};
+    if (!ws_take(headerDescription, &hd)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
 
     HRESULT hr = msg_ensure_header_buffer(message, error);
@@ -779,14 +781,16 @@ HRESULT WINAPI WsAddCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
     if (!root) return E_FAIL;
 
     WS_XML_WRITER *w = nullptr;
+    tt::UnwindUndo w_u((void *)nullptr, [](void *p) { if (p) WsFreeWriter((WS_XML_WRITER *)p); });
     hr = WsCreateWriter(nullptr, 0, &w, error);
+    if (w) w_u.held(w);
     if (SUCCEEDED(hr)) hr = WsSetOutputToBuffer(w, message->headerBuffer, nullptr, 0, error);
     WS_XML_NODE_POSITION pos{ message->headerBuffer, root };
     if (SUCCEEDED(hr)) hr = WsSetWriterPosition(w, &pos, error);
 
     WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
-    const WS_XML_STRING *ns = headerDescription->elementNs ? headerDescription->elementNs : &emptyNs;
-    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, nullptr, headerDescription->elementLocalName, ns, error);
+    const WS_XML_STRING *ns = hd.elementNs ? hd.elementNs : &emptyNs;
+    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, nullptr, hd.elementLocalName, ns, error);
     if (SUCCEEDED(hr) && (headerAttributes & (WS_MUST_UNDERSTAND_HEADER_ATTRIBUTE | WS_RELAY_HEADER_ATTRIBUTE)) &&
         message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
         const char *sNs = envelope_ns(message->envelopeVersion);
@@ -806,11 +810,12 @@ HRESULT WINAPI WsAddCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
             WsWriteEndAttribute(w, error);
         }
     }
-    if (SUCCEEDED(hr) && headerDescription->type != WS_VOID_TYPE) {
-        hr = WsWriteType(w, WS_ELEMENT_CONTENT_TYPE_MAPPING, headerDescription->type,
-                         headerDescription->typeDescription, writeOption, value, valueSize, error);
+    if (SUCCEEDED(hr) && hd.type != WS_VOID_TYPE) {
+        hr = WsWriteType(w, WS_ELEMENT_CONTENT_TYPE_MAPPING, hd.type,
+                         hd.typeDescription, writeOption, value, valueSize, error);
     }
     if (SUCCEEDED(hr)) hr = WsWriteEndElement(w, error);
+    w_u.end();
     if (w) WsFreeWriter(w);
     return hr;
 }
@@ -850,7 +855,9 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
 
     XmlNode *hdrNode = matches[headerIndex];
     WS_XML_READER *r = nullptr;
+    tt::UnwindUndo r_u((void *)nullptr, [](void *p) { if (p) WsFreeReader((WS_XML_READER *)p); });
     HRESULT hr = WsCreateReader(nullptr, 0, &r, error);
+    if (r) r_u.held(r);
     if (SUCCEEDED(hr)) hr = WsSetInputToBuffer(r, message->headerBuffer, nullptr, 0, error);
     WS_XML_NODE_POSITION pos{ message->headerBuffer, hdrNode };
     if (SUCCEEDED(hr)) hr = WsSetReaderPosition(r, &pos, error);
@@ -864,6 +871,7 @@ HRESULT WINAPI WsGetCustomHeader(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTI
         hr = WsReadElement(r, &hd, readOption, heap ? heap : message->heap, value, valueSize, error);
     }
     if (SUCCEEDED(hr)) message->understoodHeaders.insert(hdrNode);
+    r_u.end();
     if (r) WsFreeReader(r);
     return hr;
 }
@@ -1215,7 +1223,9 @@ HRESULT WINAPI WsWriteEnvelopeStart(WS_MESSAGE *message, WS_XML_WRITER *writer,
             hr = WsWriteStartElement(writer, &pfxS, &hdrWs, &sNsWs, error);
             if (FAILED(hr)) return hr;
             WS_XML_READER *hrRdr = nullptr;
+            tt::UnwindUndo r_u((void *)nullptr, [](void *p) { if (p) WsFreeReader((WS_XML_READER *)p); });
             hr = WsCreateReader(nullptr, 0, &hrRdr, error);
+            if (hrRdr) r_u.held(hrRdr);
             if (SUCCEEDED(hr)) hr = WsSetInputToBuffer(hrRdr, message->headerBuffer, nullptr, 0, error);
             if (SUCCEEDED(hr)) {
                 for (XmlNode *c = hdrRoot->firstChild; c && SUCCEEDED(hr); c = c->nextSibling) {
@@ -1226,6 +1236,7 @@ HRESULT WINAPI WsWriteEnvelopeStart(WS_MESSAGE *message, WS_XML_WRITER *writer,
                     if (SUCCEEDED(hr)) hr = WsCopyNode(writer, hrRdr, error);
                 }
             }
+            r_u.end();
             if (hrRdr) WsFreeReader(hrRdr);
             if (FAILED(hr)) return hr;
             hr = WsWriteEndElement(writer, error); /* </s:Header> */
@@ -1990,9 +2001,9 @@ struct WS_CHANNEL {
     socklen_t udpPeerLen = 0;
 
     /* Buffered send/receive staging */
-    std::vector<uint8_t> recvPayload;       /* used within a read turn only: reader and writer belong to the message */
+    tt::TryBuf recvPayload;                 /* used within a read turn only: reader and writer belong to the message */
     std::string recvRest;                   /* HTTP: what came in one piece with the last message, the start of the next */
-    std::vector<uint8_t> lastHttpPayload;   /* cached POST body for idle-close reconnect retry (WS-36) & 401 auth retry (CLR-22) */
+    tt::TryBuf lastHttpPayload;             /* cached POST body for idle-close reconnect retry (WS-36) & 401 auth retry (CLR-22) */
     std::string lastHttpAction;
     std::vector<MappedHeaderEntry> lastHttpHeaders;
     bool lastHttpReused = false;
@@ -2704,8 +2715,8 @@ HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
     channel->state = WS_CHANNEL_STATE_CREATED;
     channel_forget_messages_locked(channel);
     channel->isSessionShutDown = FALSE;
-    channel->recvPayload.clear();
-    channel->lastHttpPayload.clear();
+    channel->recvPayload = tt::TryBuf();
+    channel->lastHttpPayload = tt::TryBuf();
     channel->lastHttpAction.clear();
     channel->lastHttpHeaders.clear();
     channel->lastHttpReused = false;
@@ -3220,16 +3231,24 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
         int fd = socket(res->ai_family, SOCK_DGRAM | SOCK_CLOEXEC, res->ai_protocol);
         int wakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (wakeFd < 0 && fd >= 0) { close(fd); fd = -1; }
-        if (fd < 0 && wakeFd >= 0) close(wakeFd);
+        if (fd < 0 && wakeFd >= 0) { close(wakeFd); wakeFd = -1; }
+        bool aborted = false;
         if (fd >= 0) {
-            memcpy(&channel->udpPeer, res->ai_addr, res->ai_addrlen);
-            channel->udpPeerLen = res->ai_addrlen;
-            channel->sockFd = fd;
-            channel->wakeFd = wakeFd;
+            tt::ScopedLock l(channel->lock);
+            if (channel->aborted) {
+                aborted = true;
+            } else {
+                memcpy(&channel->udpPeer, res->ai_addr, res->ai_addrlen);
+                channel->udpPeerLen = res->ai_addrlen;
+                channel->sockFd = fd;
+                channel->wakeFd = wakeFd;
+                channel->state = WS_CHANNEL_STATE_OPEN;
+            }
         }
         freeaddrinfo(res);
+        if (aborted) { close(fd); close(wakeFd); return WS_E_OPERATION_ABORTED; }
         if (fd < 0) return WS_E_ENDPOINT_UNREACHABLE;
-        return channel_opened(channel);
+        return S_OK;
     }
     return WS_E_NOT_SUPPORTED;
 }
@@ -3444,27 +3463,35 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
     }
 
     if (isResponse && (statusCode == 204 || statusCode == 304)) {
-        ch->recvPayload.clear();
+        ch->recvPayload = tt::TryBuf();
         ch->recvRest = std::move(body);
     } else if (chunked) {
-        std::string decoded;
+        tt::TryBuf bodyBuf;
+        if (!body.empty() && !bodyBuf.append(body.data(), body.size())) return E_OUTOFMEMORY;
+        body.clear();
+        tt::TryBuf decoded;
         bool trailers = false;   /* after the last chunk: header lines up to an empty one */
         size_t trailerBytes = 0;
         size_t bodyPos = 0;
+        auto find_crlf = [&]() -> size_t {
+            if (bodyPos >= bodyBuf.size()) return std::string::npos;
+            const void *hit = memmem(bodyBuf.data() + bodyPos, bodyBuf.size() - bodyPos, "\r\n", 2);
+            return hit ? (size_t)((const char *)hit - bodyBuf.data()) : std::string::npos;
+        };
         auto compact_body = [&]() {
-            if (bodyPos == body.size()) { body.clear(); bodyPos = 0; }
-            else if (bodyPos >= 65536u && bodyPos >= body.size() / 2) { body.erase(0, bodyPos); bodyPos = 0; }
+            if (bodyPos == bodyBuf.size()) { bodyBuf = tt::TryBuf(); bodyPos = 0; }
+            else if (bodyPos >= 65536u && bodyPos >= bodyBuf.size() / 2) { bodyBuf.drop_front(bodyPos); bodyPos = 0; }
         };
         while (true) {
-            size_t crlf = body.find("\r\n", bodyPos);
+            size_t crlf = find_crlf();
             while (crlf == std::string::npos) {
-                if (body.size() - bodyPos > (trailers ? 65536u : 128u)) return WS_E_INVALID_FORMAT;
+                if (bodyBuf.size() - bodyPos > (trailers ? 65536u : 128u)) return WS_E_INVALID_FORMAT;
                 compact_body();
                 ssize_t n = read_some(buf, sizeof(buf));
                 if (n == -2) return WS_E_OPERATION_TIMED_OUT;
                 if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
-                body.append((const char *)buf, (size_t)n);
-                crlf = body.find("\r\n", bodyPos);
+                if (!bodyBuf.append(buf, (size_t)n)) return E_OUTOFMEMORY;
+                crlf = find_crlf();
             }
             size_t lineLen = crlf - bodyPos;
             if (trailers) {
@@ -3474,7 +3501,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
                 continue;
             }
             if (lineLen == 0 || lineLen > 128) return WS_E_INVALID_FORMAT;
-            std::string szLine = body.substr(bodyPos, lineLen);
+            std::string szLine(bodyBuf.data() + bodyPos, lineLen);
             size_t semi = szLine.find(';');
             if (semi != std::string::npos) szLine.resize(semi);
             while (!szLine.empty() && (szLine.front() == ' ' || szLine.front() == '\t')) szLine.erase(szLine.begin());
@@ -3494,48 +3521,59 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
             size_t needBytes = 0;
             if (!tt::checked_add(chunkLen, (size_t)2, &needBytes))
                 return WS_E_QUOTA_EXCEEDED;
-            while (body.size() - bodyPos < needBytes) {
+            while (bodyBuf.size() - bodyPos < needBytes) {
                 compact_body();
                 ssize_t n = read_some(buf, sizeof(buf));
                 if (n == -2) return WS_E_OPERATION_TIMED_OUT;
                 if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
-                body.append((const char *)buf, (size_t)n);
+                if (!bodyBuf.append(buf, (size_t)n)) return E_OUTOFMEMORY;
             }
-            if (body[bodyPos + chunkLen] != '\r' || body[bodyPos + chunkLen + 1] != '\n')
+            if (bodyBuf.data()[bodyPos + chunkLen] != '\r' || bodyBuf.data()[bodyPos + chunkLen + 1] != '\n')
                 return WS_E_INVALID_FORMAT;
-            decoded.append(body, bodyPos, chunkLen);
+            if (!decoded.append(bodyBuf.data() + bodyPos, chunkLen)) return E_OUTOFMEMORY;
             bodyPos += needBytes;
         }
-        ch->recvPayload.assign((const uint8_t *)decoded.data(), (const uint8_t *)decoded.data() + decoded.size());
-        ch->recvRest = body.substr(bodyPos);
+        ch->recvPayload.swap(decoded);
+        if (bodyPos < bodyBuf.size()) ch->recvRest.assign(bodyBuf.data() + bodyPos, bodyBuf.size() - bodyPos);
     } else if (hasContentLength) {
         if (contentLength > (uint64_t)maxMsg)
             return WS_E_QUOTA_EXCEEDED;
         size_t need = (size_t)contentLength;
-        while (body.size() < need) {
-            size_t rem = need - body.size();
+        tt::TryBuf bodyBuf;
+        if (!body.empty() && !bodyBuf.append(body.data(), body.size())) return E_OUTOFMEMORY;
+        body.clear();
+        while (bodyBuf.size() < need) {
+            size_t rem = need - bodyBuf.size();
             size_t toRead = std::min(rem, sizeof(buf));
             ssize_t n = read_some(buf, toRead);
             if (n == -2) return WS_E_OPERATION_TIMED_OUT;
             if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
-            body.append((const char *)buf, (size_t)n);
+            if (!bodyBuf.append(buf, (size_t)n)) return E_OUTOFMEMORY;
         }
-        ch->recvPayload.assign((const uint8_t *)body.data(), (const uint8_t *)body.data() + need);
-        ch->recvRest = body.substr(need);
+        if (bodyBuf.size() > need) {
+            ch->recvRest.assign(bodyBuf.data() + need, bodyBuf.size() - need);
+            ch->recvPayload = tt::TryBuf();
+            if (need && !ch->recvPayload.append(bodyBuf.data(), need)) return E_OUTOFMEMORY;
+        } else {
+            ch->recvPayload.swap(bodyBuf);
+        }
     } else {
         /* Read until EOF */
         connClose = true;
         if (body.size() > maxMsg) return WS_E_QUOTA_EXCEEDED;
+        tt::TryBuf bodyBuf;
+        if (!body.empty() && !bodyBuf.append(body.data(), body.size())) return E_OUTOFMEMORY;
+        body.clear();
         while (true) {
             ssize_t n = read_some(buf, sizeof(buf));
             if (n == -2) return WS_E_OPERATION_TIMED_OUT;
             if (n <= 0) break;
             size_t nextSz = 0;
-            if (!tt::checked_add(body.size(), (size_t)n, &nextSz) || nextSz > maxMsg)
+            if (!tt::checked_add(bodyBuf.size(), (size_t)n, &nextSz) || nextSz > maxMsg)
                 return WS_E_QUOTA_EXCEEDED;
-            body.append((const char *)buf, (size_t)n);
+            if (!bodyBuf.append(buf, (size_t)n)) return E_OUTOFMEMORY;
         }
-        ch->recvPayload.assign((const uint8_t *)body.data(), (const uint8_t *)body.data() + body.size());
+        ch->recvPayload.swap(bodyBuf);
     }
 
     *closeAfterOut = connClose && isResponse;
@@ -3872,7 +3910,7 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
     /* Snapshot retry request data under ch->lock so duplex writes cannot race with us */
     bool wasReused = false;
     bool basicAuth = false;
-    std::vector<BYTE> savedPayload;
+    tt::TryBuf savedPayload;
     std::string savedAction;
     std::vector<MappedHeaderEntry> savedHeaders;
     auto is_401_hr = [](HRESULT h) {
@@ -3884,7 +3922,9 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
         wasReused = std::exchange(ch->lastHttpReused, false);
         basicAuth = ch->httpBasicAuthorized;
         if (wasReused || (is_401_hr(hr) && ch->security.serviceAuth.enabled)) {
-            savedPayload = ch->lastHttpPayload;
+            if (ch->lastHttpPayload.size() &&
+                !savedPayload.append(ch->lastHttpPayload.data(), ch->lastHttpPayload.size()))
+                return E_OUTOFMEMORY;
             savedAction = ch->lastHttpAction;
             savedHeaders = ch->lastHttpHeaders;
         }
@@ -3902,11 +3942,11 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
             WritePin wpin(ch);
             if (wpin.acquire() &&
                 http_send_post_raw(ch, savedAction, savedHeaders,
-                                   savedPayload.data(), (ULONG)savedPayload.size(),
+                                   (const BYTE *)savedPayload.data(), (ULONG)savedPayload.size(),
                                    auth, ws_deadline_ns(timeout))) {
                 wpin.release();
                 msg->mappedHeaders.clear();
-                ch->recvPayload.clear();
+                ch->recvPayload = tt::TryBuf();
                 hr = channel_http_read_message(ch, msg, true, &over, error);
             } else {
                 over = true;
@@ -4039,7 +4079,7 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
             WritePin wpin(ch);
             if (!wpin.acquire() ||
                 !http_send_post_raw(ch, savedAction, savedHeaders,
-                                    savedPayload.data(), (ULONG)savedPayload.size(),
+                                    (const BYTE *)savedPayload.data(), (ULONG)savedPayload.size(),
                                     authHdr, ws_deadline_ns(timeout))) {
                 over = true;
                 hr = WS_E_ENDPOINT_DISCONNECTED;
@@ -4047,7 +4087,7 @@ static HRESULT channel_http_read_with_auth_and_retry(WS_CHANNEL *ch, WS_MESSAGE 
             }
             wpin.release();
             msg->mappedHeaders.clear();
-            ch->recvPayload.clear();
+            ch->recvPayload = tt::TryBuf();
             hr = channel_http_read_message(ch, msg, true, &over, error);
             if (SUCCEEDED(hr) && pick == 2u) {
                 tt::ScopedLock l(ch->lock);
@@ -4102,7 +4142,9 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
                 tt::ScopedLock l(channel->lock);
                 basicAuth = channel->httpBasicAuthorized;
                 if (!channel->onWire[ChannelCall::READ] && (reused || channel->security.serviceAuth.enabled)) {
-                    channel->lastHttpPayload.assign(payload, payload + payloadLen);
+                    channel->lastHttpPayload = tt::TryBuf();
+                    if (payloadLen && !channel->lastHttpPayload.append(payload, payloadLen))
+                        return E_OUTOFMEMORY;
                     channel->lastHttpAction = message->transportAction;
                     channel->lastHttpHeaders = message->mappedHeaders;
                     channel->lastHttpReused = reused;
@@ -4174,13 +4216,15 @@ static HRESULT write_message_end(ChannelCall &io, WS_CHANNEL *channel, WS_MESSAG
     if (channel->binding == WS_TCP_CHANNEL_BINDING) {
         if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
         bool hasSessionDictHdr = (channel->encoding == WS_ENCODING_XML_BINARY_SESSION_1);
-        std::vector<uint8_t> frame;
-        frame.push_back(0x06); /* MC-NMF SizedEnvelopeRecord */
-        nmf_append_mbint31(frame, payloadLen + (hasSessionDictHdr ? 1u : 0u));
-        if (hasSessionDictHdr) frame.push_back(0x00); /* 0 new session dictionary bytes */
-        if (payloadLen > 0 && payload)
-            frame.insert(frame.end(), payload, payload + payloadLen);
-        if (!sock_write_all(channel->sockFd, channel->tls, frame.data(), frame.size(), deadline)) {
+        uint8_t hdr[8];
+        size_t hdrLen = 0;
+        hdr[hdrLen++] = 0x06; /* MC-NMF SizedEnvelopeRecord */
+        uint32_t v = payloadLen + (hasSessionDictHdr ? 1u : 0u);
+        while (v >= 0x80u) { hdr[hdrLen++] = (uint8_t)((v & 0x7Fu) | 0x80u); v >>= 7; }
+        hdr[hdrLen++] = (uint8_t)v;
+        if (hasSessionDictHdr) hdr[hdrLen++] = 0x00; /* 0 new session dictionary bytes */
+        if (!sock_write_all(channel->sockFd, channel->tls, hdr, hdrLen, deadline) ||
+            (payloadLen > 0 && payload && !sock_write_all(channel->sockFd, channel->tls, payload, payloadLen, deadline))) {
             io.closeAfter = true;
             return WS_E_ENDPOINT_DISCONNECTED;
         }
@@ -4237,7 +4281,7 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
         if (FAILED(turn)) return turn;
         int timeout = channel->enableTimeouts ? ws_clamp_timeout(channel->recvTimeout) : -1;
         const int64_t deadline = ws_deadline_ns(timeout);   /* (for all of the message, however it comes) */
-        channel->recvPayload.clear();
+        channel->recvPayload = tt::TryBuf();
 
         if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
             if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
@@ -4266,14 +4310,20 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
             if (FAILED(hr)) return hr;
             if (frameLen > channel_max_msg_bytes(channel))
                 return WS_E_QUOTA_EXCEEDED;
-            channel->recvPayload.resize(frameLen);
-            hr = sock_read_exact(channel->sockFd, channel->tls, channel->recvPayload.data(), frameLen, deadline);
-            if (hr == WS_E_OPERATION_TIMED_OUT) return channel_receive_timed_out(io);
-            if (FAILED(hr)) return hr;
+            BYTE chunk[65536];
+            uint32_t rem = frameLen;
+            while (rem > 0) {
+                uint32_t step = rem > sizeof(chunk) ? (uint32_t)sizeof(chunk) : rem;
+                hr = sock_read_exact(channel->sockFd, channel->tls, chunk, step, deadline);
+                if (hr == WS_E_OPERATION_TIMED_OUT) return channel_receive_timed_out(io);
+                if (FAILED(hr)) return hr;
+                if (!channel->recvPayload.append(chunk, step)) return E_OUTOFMEMORY;
+                rem -= step;
+            }
             io.closeAfter = false;
         } else if (channel->binding == WS_UDP_CHANNEL_BINDING) {
             if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
-            channel->recvPayload.resize(65535);
+            BYTE udpBuf[65535];
             struct sockaddr_storage peer{};
             socklen_t peerLen;
             ssize_t n;
@@ -4283,17 +4333,17 @@ static HRESULT read_message_start(ChannelCall &io, WS_CHANNEL *channel, WS_MESSA
                 if (p[1].revents) return WS_E_OPERATION_ABORTED;
                 if (ready <= 0) return WS_E_OPERATION_TIMED_OUT;
                 peerLen = sizeof(peer);
-                n = recvfrom(channel->sockFd, channel->recvPayload.data(), channel->recvPayload.size(), MSG_DONTWAIT,
+                n = recvfrom(channel->sockFd, udpBuf, sizeof(udpBuf), MSG_DONTWAIT,
                              (struct sockaddr *)&peer, &peerLen);
             } while (n < 0 && (errno == EAGAIN || errno == EINTR));
             if (n < 0) return WS_S_END;
             { tt::ScopedLock l(channel->lock); channel->udpPeer = peer; channel->udpPeerLen = peerLen; }
-            channel->recvPayload.resize((size_t)n);   /* (0 bytes: a message without an envelope, not the end) */
+            if (n > 0 && !channel->recvPayload.append(udpBuf, (size_t)n)) return E_OUTOFMEMORY;   /* (0 bytes: a message without an envelope, not the end) */
         } else {
             return WS_E_NOT_SUPPORTED;
         }
 
-        const BYTE *xmlData = channel->recvPayload.empty() ? nullptr : channel->recvPayload.data();
+        const BYTE *xmlData = channel->recvPayload.size() ? (const BYTE *)channel->recvPayload.data() : nullptr;
         ULONG xmlLen = (ULONG)channel->recvPayload.size();
         if (channel->binding == WS_TCP_CHANNEL_BINDING &&
             channel->encoding == WS_ENCODING_XML_BINARY_SESSION_1 && xmlData && xmlLen > 0) {
@@ -5460,16 +5510,20 @@ HRESULT WINAPI WsAbandonCall(WS_SERVICE_PROXY *serviceProxy, ULONG callId, WS_ER
 struct WsFallibleBuf {
     uint8_t *p = nullptr;
     size_t n = 0;
-    WsFallibleBuf() = default;
-    ~WsFallibleBuf() { free(p); }
+    tt::UnwindUndo undo;
+    static void free_raw(void *raw) { free(raw); }
+    __attribute__((always_inline)) WsFallibleBuf() : undo((void *)nullptr, free_raw) {}
+    __attribute__((always_inline)) ~WsFallibleBuf() { undo.end(); free(p); }
     WsFallibleBuf(const WsFallibleBuf &) = delete;
     WsFallibleBuf &operator=(const WsFallibleBuf &) = delete;
     bool alloc_zero(size_t sz) {
+        undo.held(nullptr);
         free(p); p = nullptr; n = 0;
         if (!sz) return true;
         p = (uint8_t *)calloc(1, sz);
         if (!p) return false;
         n = sz;
+        undo.held(p);
         return true;
     }
     uint8_t *data() { return p; }
@@ -5952,8 +6006,10 @@ static HRESULT service_host_dispatch_contract(WS_SERVICE_HOST *host, WS_SERVICE_
 
     constexpr ULONG maxBody = 64u * 1024u * 1024u;
     WS_ERROR *opErr = nullptr;
+    tt::UnwindUndo err_u((void *)nullptr, [](void *p) { if (p) WsFreeError((WS_ERROR *)p); });
     WsCreateError(nullptr, 0, &opErr);
-    struct ErrGuard { WS_ERROR *e; ~ErrGuard() { if (e) WsFreeError(e); } } errGuard{ opErr };
+    if (opErr) err_u.held(opErr);
+    struct ErrGuard { WS_ERROR *e; tt::UnwindUndo &u; ~ErrGuard() { u.end(); if (e) WsFreeError(e); } } errGuard{ opErr, err_u };
 
     /* Unmarshal input body */
     WS_ELEMENT_DESCRIPTION inBed{};

@@ -14889,3 +14889,11 @@ src/oleaut32_ext.cpp                 ^test_h15g_ui_1440\b
 src/winrt.cpp                        ^test_h15g_ui_1440\b
 src/winrt_net.cpp                    ^test_h15g_ui_1440\b
 tests/test_h15g_ui_1440.c            ^test_h15g_ui_1440\b
+src/webservices.cpp                  ^test_h15l_wws_1440\b
+src/webservices_channel.cpp          ^test_h15l_wws_1440\b
+src/webservices_xml.cpp              ^test_h15l_wws_1440\b
+src/xmllite.cpp                      ^test_h15l_wws_1440\b
+src/msxml_http.cpp                   ^test_h15l_wws_1440\b
+src/websocket.cpp                    ^test_h15l_wws_1440\b
+src/p2_web_ext.cpp                   ^test_h15l_wws_1440\b
+tests/test_h15l_wws_1440.c           ^test_h15l_wws_1440\b

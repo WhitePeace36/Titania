@@ -17,6 +17,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/call_refs.h"
+#include "util/plain_lock.h"
 #include <limits.h>
 #include <memory>
 #include <string>
@@ -662,6 +663,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
 
     HRESULT WINAPI open(BSTR m, BSTR u, VARIANT async, VARIANT usr, VARIANT pwd) override
     {
+        SelfPin pin(this);
         size_t mlen = 0, ulen = 0;
         if (!m || !u || !tt_safe_cwcsnlen(m, 256, &mlen) || !tt_safe_cwcsnlen(u, 65536, &ulen)) return E_INVALIDARG;
         std::string mm = utf8(m), uu = utf8(u);
@@ -971,6 +973,44 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 if (!w) return E_OUTOFMEMORY;
             }
         }
+        /* synchronous: guard cur/xfer_done/r against guest SEH unwind in onreadystatechange */
+        struct SyncSendGuard {
+            HttpRequest *self;
+            tt_http_req *req;
+            unsigned gen;
+        };
+        auto *sg = new (std::nothrow) SyncSendGuard{ this, r, g };
+        if (!sg) {
+            {
+                tt::ScopedLock l(mu);
+                if (gen == g) { cur = NULL; xfer_done = true; state = UNINITIALIZED; pthread_cond_broadcast(&done_cv); }
+            }
+            tt_http_stop(r);
+            delete r;
+            return E_OUTOFMEMORY;
+        }
+        tt::UnwindUndo send_undo(sg, [](void *p) {
+            auto *s = static_cast<SyncSendGuard *>(p);
+            {
+                tt::PlainLock l(s->self->mu);
+                if (s->self->gen == s->gen) {
+                    s->self->cur = NULL;
+                    s->self->xfer_done = true;
+                    s->self->completed = false;
+                    s->self->state = UNINITIALIZED;
+                    s->self->body = tt::TryBuf();
+                    pthread_cond_broadcast(&s->self->done_cv);
+                }
+            }
+            if (!tt_unwind_ending) {
+                tt_http_stop(s->req);
+                delete s->req;
+            } else {
+                tt_http_cancel(s->req);
+            }
+            delete s;
+        }, /*at_end=*/true);
+
         /* synchronous: abort() or open() from another thread (or a callback) cancels the transfer through
          * `cur` and bumps the generation; nothing of this request is stored after that */
         auto live = [&] { return gen == g; };   /* mu held */
@@ -989,6 +1029,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             tt::ScopedLock l(mu);
             if (live() && hr >= 0) body.swap(rdata);
         }
+        send_undo.end();
+        delete sg;
         bool mine;
         {
             tt::ScopedLock l(mu);
@@ -1232,7 +1274,16 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (state != COMPLETE) return E_FAIL;
             if (!b.append(body.data(), body.size())) return E_OUTOFMEMORY;
         }
-        std::string s(b.data() ? b.data() : "", b.size());
+        /* shortcut: tt_msxml_doc_from_bytes takes std::string (msxml.cpp); pre-probe alloc and release b before libxml2 */
+        std::string s;
+        if (b.size()) {
+            if (b.size() > SIZE_MAX - 1) return E_OUTOFMEMORY;
+            void *probe = malloc(b.size() + 1);
+            if (!probe) return E_OUTOFMEMORY;
+            free(probe);
+            s.assign(b.data(), b.size());
+            b = tt::TryBuf();
+        }
         HRESULT hr = tt_msxml_doc_from_bytes(s, version, out);
         return hr < 0 ? hr : S_OK;   /* a body that is no XML gives an empty document */
     }
@@ -1404,6 +1455,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI setOption(int opt, VARIANT v) override
     {
+        SelfPin pin(this);
         VARIANT c; tt_VariantInit(&c);
         switch (opt) {
         case 0: {
@@ -1430,6 +1482,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI setProxy(int setting, VARIANT server_v, VARIANT bypass) override
     {
+        SelfPin pin(this);
         switch (setting) {
         case 0: { tt::ScopedLock l(mu); proxy = ""; return S_OK; }    /* SXH_PROXY_SET_PRECONFIG: the system's */
         case 1: { tt::ScopedLock l(mu); proxy = "-"; return S_OK; }   /* SXH_PROXY_SET_DIRECT */

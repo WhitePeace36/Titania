@@ -292,7 +292,7 @@ enum WsState {
 };
 
 struct SendItem {
-    std::vector<BYTE> wire;
+    tt::TryBuf wire;
     size_t wire_offset = 0;
     WEB_SOCKET_BUFFER_TYPE buf_type = WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE;
     PVOID app_ctx = nullptr;
@@ -538,39 +538,41 @@ void build_header_array(WsHandle *h, const std::vector<std::pair<std::string, st
     }
 }
 
-std::vector<BYTE> build_wire_frame(int op, bool fin, bool mask, const BYTE *payload, size_t len)
+bool build_wire_frame(int op, bool fin, bool mask, const BYTE *payload, size_t len, tt::TryBuf &out)
 {
     size_t hdr_len = 2 + (len < 126 ? 0 : (len < 65536 ? 2 : 8)) + (mask ? 4 : 0);
-    if (len > SIZE_MAX - hdr_len) return {};
-    std::vector<BYTE> out(hdr_len + len);
+    if (len > SIZE_MAX - hdr_len) return false;
+    BYTE hdr[14];
     size_t at = 0;
-    out[at++] = (BYTE)((fin ? 0x80u : 0u) | (unsigned)(op & 0x0F));
+    hdr[at++] = (BYTE)((fin ? 0x80u : 0u) | (unsigned)(op & 0x0F));
     BYTE mbit = mask ? 0x80u : 0u;
     if (len < 126) {
-        out[at++] = (BYTE)(mbit | (BYTE)len);
+        hdr[at++] = (BYTE)(mbit | (BYTE)len);
     } else if (len < 65536) {
-        out[at++] = (BYTE)(mbit | 126u);
-        out[at++] = (BYTE)(len >> 8);
-        out[at++] = (BYTE)(len & 0xFFu);
+        hdr[at++] = (BYTE)(mbit | 126u);
+        hdr[at++] = (BYTE)(len >> 8);
+        hdr[at++] = (BYTE)(len & 0xFFu);
     } else {
-        out[at++] = (BYTE)(mbit | 127u);
+        hdr[at++] = (BYTE)(mbit | 127u);
         uint64_t n64 = (uint64_t)len;
-        for (int i = 7; i >= 0; i--) out[at++] = (BYTE)(n64 >> (i * 8));
+        for (int i = 7; i >= 0; i--) hdr[at++] = (BYTE)(n64 >> (i * 8));
     }
     BYTE key[4] = {};
     if (mask) {
         fill_random(key, 4);
-        memcpy(out.data() + at, key, 4);
+        memcpy(hdr + at, key, 4);
         at += 4;
     }
+    out = tt::TryBuf();
+    if (!out.append(hdr, at)) return false;
     if (len) {
-        BYTE *dst = out.data() + at;
-        memcpy(dst, payload, len);
+        if (!out.append(payload, len)) { out = tt::TryBuf(); return false; }
         if (mask) {
+            BYTE *dst = (BYTE *)const_cast<char *>(out.data()) + at;
             for (size_t i = 0; i < len; i++) dst[i] ^= key[i & 3];
         }
     }
-    return out;
+    return true;
 }
 
 size_t ws_max_rx_raw()
@@ -615,14 +617,14 @@ HRESULT emit_send_action(WsHandle *h, WEB_SOCKET_BUFFER *bufs, ULONG *buf_count,
      * partially-transmitted frame whose wire_offset > 0). */
     if (h->has_pending_pong && (h->send_queue.empty() || h->send_queue.front().wire_offset == 0)) {
         SendItem pong;
-        pong.wire = build_wire_frame(OP_PONG, true, h->is_client && !h->disable_masking,
-                                     h->pending_pong_payload.data(), h->pending_pong_payload.size());
+        bool built = build_wire_frame(OP_PONG, true, h->is_client && !h->disable_masking,
+                                      h->pending_pong_payload.data(), h->pending_pong_payload.size(), pong.wire);
         pong.buf_type = WEB_SOCKET_PING_PONG_BUFFER_TYPE;
         pong.app_ctx = nullptr;
         pong.is_internal = true;
         h->has_pending_pong = false;
         h->pending_pong_payload.clear();
-        if (!pong.wire.empty()) h->send_queue.push_front(std::move(pong));
+        if (built && pong.wire.size()) h->send_queue.push_front(std::move(pong));
     }
     while (!h->send_queue.empty()) {
         SendItem &it = h->send_queue.front();
@@ -633,7 +635,7 @@ HRESULT emit_send_action(WsHandle *h, WEB_SOCKET_BUFFER *bufs, ULONG *buf_count,
             }
             size_t rem = it.wire.size() - it.wire_offset;
             size_t chunk = std::min<size_t>(rem, h->send_buf_size);
-            bufs[0].Data.pbBuffer = it.wire.data() + it.wire_offset;
+            bufs[0].Data.pbBuffer = (BYTE *)const_cast<char *>(it.wire.data()) + it.wire_offset;
             bufs[0].Data.ulBufferLength = (ULONG)chunk;
             *buf_count = 1;
             *action = WEB_SOCKET_SEND_TO_NETWORK_ACTION;
@@ -1440,7 +1442,7 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
 
     WEB_SOCKET_BUFFER bsnap{};
     bool has_buf = false;
-    std::vector<BYTE> payload_copy;
+    tt::TryBuf payload_copy;
     if (pBuffer &&
         BufferType != WEB_SOCKET_PING_PONG_BUFFER_TYPE &&
         BufferType != WEB_SOCKET_UNSOLICITED_PONG_BUFFER_TYPE) {
@@ -1456,14 +1458,16 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
                 (size_t)bsnap.Data.ulBufferLength <= SIZE_MAX - 14) {
                 if (!tt_mem_readable(bsnap.Data.pbBuffer, bsnap.Data.ulBufferLength))
                     return WS_E_INVALIDARG;
-                payload_copy.assign(bsnap.Data.pbBuffer, bsnap.Data.pbBuffer + bsnap.Data.ulBufferLength);
+                if (!payload_copy.append(bsnap.Data.pbBuffer, bsnap.Data.ulBufferLength))
+                    return WS_E_OUTOFMEMORY;
             }
         } else if (BufferType == WEB_SOCKET_CLOSE_BUFFER_TYPE) {
             if (bsnap.CloseStatus.ulReasonLength > 0 && bsnap.CloseStatus.ulReasonLength <= 123 &&
                 bsnap.CloseStatus.pbReason) {
                 if (!tt_mem_readable(bsnap.CloseStatus.pbReason, bsnap.CloseStatus.ulReasonLength))
                     return WS_E_INVALIDARG;
-                payload_copy.assign(bsnap.CloseStatus.pbReason, bsnap.CloseStatus.pbReason + bsnap.CloseStatus.ulReasonLength);
+                if (!payload_copy.append(bsnap.CloseStatus.pbReason, bsnap.CloseStatus.ulReasonLength))
+                    return WS_E_OUTOFMEMORY;
             }
         }
     }
@@ -1500,7 +1504,7 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
             if ((size_t)bsnap.Data.ulBufferLength > WS_MAX_FRAME_PAYLOAD ||
                 (size_t)bsnap.Data.ulBufferLength > SIZE_MAX - 14)
                 return WS_E_OUTOFMEMORY;
-            payload = payload_copy.data();
+            payload = (const BYTE *)payload_copy.data();
             plen = payload_copy.size();
         }
         if (is_utf8 && !h->disable_utf8) {
@@ -1527,7 +1531,7 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
                 plen = 0;
             } else if (st != 0) {
                 if (!valid_wire_close_code(st)) return WS_E_INVALIDARG;
-                if (rlen && !h->disable_utf8 && !valid_utf8_complete(payload_copy.data(), rlen))
+                if (rlen && !h->disable_utf8 && !valid_utf8_complete((const BYTE *)payload_copy.data(), rlen))
                     return WS_E_INVALID_PROTOCOL_FORMAT;
                 close_buf[0] = (BYTE)(st >> 8);
                 close_buf[1] = (BYTE)(st & 0xFFu);
@@ -1550,7 +1554,8 @@ static WINAPI HRESULT tt_WebSocketSend(WEB_SOCKET_HANDLE hWebSocket,
     }
 
     SendItem item;
-    item.wire = build_wire_frame(wire_op, fin, h->is_client && !h->disable_masking, payload, plen);
+    if (!build_wire_frame(wire_op, fin, h->is_client && !h->disable_masking, payload, plen, item.wire))
+        return WS_E_OUTOFMEMORY;
     item.buf_type = BufferType;
     item.app_ctx = Context;
     item.is_internal = false;
