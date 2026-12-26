@@ -202,10 +202,10 @@ static void test_h14i_4_spawn_token_unwind(const WCHAR *self_exe)
     /* Mode 2: CreateProcessAsUserA SEH unwind */
     ctx.mode = 2;
     memset(&sn, 0, sizeof(sn));
-    if (seh_call(call_cp_fault, &ctx, &sn) == 1 && sn.code == STATUS_ACCESS_VIOLATION) {
-        DWORD ec2 = spawn_check_token(self_exe);
-        CHECK(ec2 == 0, "H14I-4 CPAUA left spawn_token stuck! child exit=%lu (2=restricted)", (unsigned long)ec2);
-    }
+    CHECK(seh_call(call_cp_fault, &ctx, &sn) == 1 && sn.code == STATUS_ACCESS_VIOLATION,
+          "H14I-4 CPAUA expected AV got code=0x%08lx", (unsigned long)sn.code);
+    DWORD ec2 = spawn_check_token(self_exe);
+    CHECK(ec2 == 0, "H14I-4 CPAUA left spawn_token stuck! child exit=%lu (2=restricted)", (unsigned long)ec2);
 
     CloseHandle(rtok);
 }

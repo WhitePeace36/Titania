@@ -1383,6 +1383,7 @@ bool tt_ansi_cmdline_refused(const char *cmdline, const WCHAR *c);   /* spawn.cp
 static WINAPI BOOL tt_CreateProcessAsUserA(HANDLE tok, const char *app, char *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const char *dir, void *si, void *pi)
 {   /* STARTUPINFOA and the environment block as CreateProcessA (spawn.cpp) passes them */
     WCHAR *c = cmd ? tt_acp2w(cmd, -1) : NULL;
+    if (cmd && !c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (tt_ansi_cmdline_refused(cmd, c)) { free(c); return FALSE; }
     tt::UnwindUndo c_undo(c, free, true);
     WCHAR *a = app ? tt_acp2w(app, -1) : NULL;
