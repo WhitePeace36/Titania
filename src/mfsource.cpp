@@ -127,11 +127,8 @@ public:
     {
         out.reset();
         if (!p) return true;
-        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) return false;
-        tt::com_addref_safe(p);
-        out.b_ = b;
-        return true;
+        if (!tt::com_addref_safe(p)) return false;
+        return adopt(p, out);
     }
     void swap(ComRef &o) noexcept { ComBox<T> *t = b_; b_ = o.b_; o.b_ = t; }
     T *get() const { return b_ ? b_->ptr : nullptr; }

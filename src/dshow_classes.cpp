@@ -18797,7 +18797,7 @@ public:
         }
         if (!tt_probe_com_iface(sink, 3, true)) return CONNECT_E_CANNOTCONNECT_;
         auto sp = make_com_shared(sink, false);
-        if (!sp) { tt::com_release_safe(sink); return E_OUTOFMEMORY; }
+        if (!sp) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
         if (!next_cookie_) next_cookie_ = 1;   /* 0 is no cookie */
         DWORD cookie = next_cookie_++;

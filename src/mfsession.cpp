@@ -148,11 +148,8 @@ public:
     {
         out.reset();
         if (!p) return true;
-        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) return false;
-        tt::com_addref_safe(p);
-        out.b_ = b;
-        return true;
+        if (!tt::com_addref_safe(p)) return false;
+        return adopt(p, out);
     }
     void swap(ComRef &o) noexcept { ComBox<T> *t = b_; b_ = o.b_; o.b_ = t; }
     T *get() const { return b_ ? b_->ptr : nullptr; }
@@ -7248,10 +7245,10 @@ IMFPresentationDescriptor_ *extract_topology_pd(IMFTopology_ *topo)
                     IMFPresentationDescriptor_ *cloned = nullptr;
                     HRESULT hr = E_INVALIDARG;
                     if (tt_probe_com_iface(src_pd, 38, true)) { tt::AppCall app; hr = src_pd->Clone(&cloned); }
+                    if (hr >= 0 && cloned) refs.hold(cloned, [](void *p) { tt::com_release_safe(static_cast<IMFPresentationDescriptor_ *>(p)); });
                     refs.undo(src_pd);
                     refs.undo(node);
-                    if (hr >= 0 && cloned && tt_probe_com_iface(cloned, 38, true)) return cloned;
-                    if (hr >= 0 && cloned) tt::com_release_safe(cloned);
+                    if (hr >= 0 && cloned && tt_probe_com_iface(cloned, 38, true)) { refs.give(cloned); return cloned; }
                     return nullptr;
                 }
             }

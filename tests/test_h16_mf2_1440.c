@@ -112,6 +112,10 @@ struct FatMock {
     int enum_sent;
     int get_node_count_zero;
     int reject_clock_sink_qi;
+    int raise_on_release_after_clone;
+    int clone_called;
+    LONG release_calls;
+    const void *const *swap_vtbl_on_caps;
     IMFPresentationDescriptor *clone_pd_ret;
 };
 
@@ -161,7 +165,13 @@ static ULONG WINAPI fm_AddRef(FatMock *self)
 
 static ULONG WINAPI fm_Release(FatMock *self)
 {
-    return (ULONG)InterlockedDecrement(&self->refs);
+    InterlockedIncrement(&self->release_calls);
+    LONG r = InterlockedDecrement(&self->refs);
+    if (self->raise_on_release_after_clone && self->clone_called) {
+        self->raise_on_release_after_clone = 0;
+        RaiseException(TEST_SEH_CODE, 0, 0, NULL);
+    }
+    return (ULONG)r;
 }
 
 static HRESULT WINAPI fm_stub_ok(FatMock *self)
@@ -194,6 +204,10 @@ static HRESULT WINAPI fm_3ptr(FatMock *self, void *a, void *b, void *c)
 }
 static HRESULT WINAPI fm_get_clock_caps(FatMock *self, DWORD *caps)
 {
+    if (self->swap_vtbl_on_caps) {
+        self->lpVtbl = self->swap_vtbl_on_caps;
+        self->swap_vtbl_on_caps = NULL;
+    }
     if (self->raise_on_slot) RaiseException(TEST_SEH_CODE, 0, 0, NULL);
     if (caps) *caps = 0;
     return S_OK;
@@ -242,6 +256,7 @@ static HRESULT WINAPI fm_get_node_count(FatMock *self, WORD *n)
 }
 static HRESULT WINAPI fm_pd_clone(FatMock *self, IMFPresentationDescriptor **out)
 {
+    self->clone_called = 1;
     if (self->protect_on_slot) {
         VirtualProtect(self->protect_on_slot, 4096, PAGE_READONLY, &self->protect_old);
         self->protect_on_slot = NULL;
@@ -1623,6 +1638,62 @@ int main(void)
     test_mfsource();
     test_dshow_classes();
     test_avimux_propbag_seh_exact();
+
+    /* 6. Review R1 follow-ups: ComRef::retain non-callable AddRef + extract_topology_pd SEH on src_pd->Release */
+    {
+        /* 6a. ComRef::retain must fail without calling unbalanced Release() when AddRef slot is non-callable */
+        static const void *kBadAddRefTimeSourceVtbl[10] = {
+            (const void *)fm_QI,
+            NULL, /* non-callable AddRef */
+            (const void *)fm_Release,
+            (const void *)fm_get_clock_caps,
+            (const void *)fm_get_corr_time,
+            (const void *)fm_1ptr,
+            (const void *)fm_2ptr,
+            (const void *)fm_get_props,
+            (const void *)fm_1ptr,
+            (const void *)fm_1ptr,
+        };
+        IMFPresentationClock *clk = NULL;
+        if (SUCCEEDED(MFCreatePresentationClock(&clk)) && clk) {
+            FatMock ts; init_mock(&ts, kTimeSourceVtbl);
+            ts.swap_vtbl_on_caps = kBadAddRefTimeSourceVtbl;
+            HRESULT hr = IMFPresentationClock_SetTimeSource(clk, (IMFPresentationTimeSource *)&ts);
+            CHECK(FAILED(hr), "ComRef::retain bad AddRef hr=%lx (expected failure)", (unsigned long)hr);
+            IMFPresentationClock_Release(clk);
+            CHECK(ts.release_calls == 0 && ts.refs == 1,
+                  "ComRef::retain bad AddRef unbalanced Release (release_calls=%ld refs=%ld)",
+                  (long)ts.release_calls, (long)ts.refs);
+        }
+
+        /* 6b. extract_topology_pd must release cloned PD if src_pd->Release() raises SEH */
+        HMODULE hmf = LoadLibraryA("mf.dll");
+        typedef HRESULT (WINAPI *fn_seq_t)(IUnknown *, T_IMFSequencerSource **);
+        fn_seq_t pMFCreateSequencerSource = hmf ? (fn_seq_t)GetProcAddress(hmf, "MFCreateSequencerSource") : NULL;
+        if (pMFCreateSequencerSource) {
+            T_IMFSequencerSource *seq = NULL;
+            if (SUCCEEDED(pMFCreateSequencerSource(NULL, &seq)) && seq) {
+                IMFTopology *topo = NULL;
+                IMFTopologyNode *sn = NULL;
+                MFCreateTopology(&topo);
+                MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn);
+                FatMock cloned_pd; init_mock(&cloned_pd, kPresDescVtbl);
+                FatMock src_pd; init_mock(&src_pd, kPresDescVtbl);
+                src_pd.clone_pd_ret = (IMFPresentationDescriptor *)&cloned_pd;
+                src_pd.raise_on_release_after_clone = 1;
+                IMFTopologyNode_SetUnknown(sn, &MF_TOPONODE_PRESENTATION_DESCRIPTOR, (IUnknown *)&src_pd);
+                IMFTopology_AddNode(topo, sn);
+                DWORD seg_id = 0, code = 0;
+                RUN_GUARDED(code, seq->lpVtbl->AppendTopology(seq, topo, 0, &seg_id));
+                CHECK(code == TEST_SEH_CODE, "extract_topology_pd src_pd->Release SEH code=%lx", (unsigned long)code);
+                CHECK(cloned_pd.refs == 1, "extract_topology_pd SEH leaked cloned_pd.refs=%ld (expected 1)", (long)cloned_pd.refs);
+                IMFTopologyNode_Release(sn);
+                IMFTopology_Release(topo);
+                seq->lpVtbl->Release(seq);
+            }
+        }
+        if (hmf) FreeLibrary(hmf);
+    }
 
     MFShutdown();
     CoUninitialize();

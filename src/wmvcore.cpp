@@ -756,9 +756,9 @@ struct AllocBox {
     LONG refs;
     static AllocBox *make(IWMReaderAllocatorEx_ *a)
     {
-        if (!a) return nullptr;
+        if (!a || !tt::com_addref_safe(a)) return nullptr;
         AllocBox *b = new (std::nothrow) AllocBox{ a, 1 };
-        if (b) { tt::AppCall app; a->AddRef(); }
+        if (!b) tt::com_release_safe(a);
         return b;
     }
     void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
