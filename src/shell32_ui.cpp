@@ -2001,7 +2001,10 @@ public:
         }
         hit->unpin();
         if (hr < 0) return hr;
-        memcpy(ppropvar, &found, sizeof(found));
+        if (!tt_poke_copy(ppropvar, &found, sizeof(found))) {
+            tt_PropVariantClear(&found);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetTileViewProperties(const void *pidl, const WCHAR *pszPropList) override
@@ -2373,15 +2376,30 @@ public:
         SelfPin pin(this);
         if (ppOldCB && !tt_mem_writable(ppOldCB, sizeof(*ppOldCB))) return E_POINTER;
         if (pNewCB && !tt_probe_com_iface(pNewCB, 3, true)) return E_INVALIDARG;
-        if (pNewCB) tt::com_addref_safe(pNewCB);
+        if (pNewCB && !tt::com_addref_safe(pNewCB)) return E_INVALIDARG;
         tt::IUnknown *old = nullptr;
         {
             tt::ScopedLock l(view_mtx_);
             old = cb_;
             cb_ = pNewCB;
         }
-        if (ppOldCB) *ppOldCB = old;
-        else tt::com_release_safe(old);
+        if (ppOldCB) {
+            if (!tt_poke_copy(ppOldCB, &old, sizeof(old))) {
+                bool restored = false;
+                {
+                    tt::ScopedLock l(view_mtx_);
+                    if (cb_ == pNewCB) { cb_ = old; restored = true; }
+                }
+                if (restored) {
+                    if (pNewCB) tt::com_release_safe(pNewCB);
+                } else {
+                    if (old) tt::com_release_safe(old);
+                }
+                return E_POINTER;
+            }
+        } else {
+            tt::com_release_safe(old);
+        }
         return S_OK;
     }
     HRESULT WINAPI Select(UINT) override { return S_OK; }
@@ -4531,7 +4549,11 @@ static WINAPI HRESULT tt_SHOpenOrGetFolderView(const void *pidl, DWORD flags, co
         view = ShellFolderViewImpl::create(sf);
         undo_sf.end();
     }
-    tt::com_release_safe(sf);
+    {
+        tt::UnwindUndo undo_view(view, [](void *x) { if (x) static_cast<ShellFolderViewImpl *>(x)->Release(); });
+        tt::com_release_safe(sf);
+        undo_view.end();
+    }
     if (!view) return E_OUTOFMEMORY;
     hr = view->QueryInterface(iid, ppv);
     view->Release();

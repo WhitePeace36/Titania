@@ -190,7 +190,9 @@ static const GUID kIID_ITaskService    = { 0x2faba4c7, 0x4da9, 0x4013, { 0x96,0x
 typedef HRESULT (WINAPI *ts_Release_t)(void *);
 typedef HRESULT (WINAPI *ts_GetFolder_t)(void *, BSTR, void **);
 typedef HRESULT (WINAPI *ts_Connect_t)(void *, VARIANT, VARIANT, VARIANT, VARIANT);
+typedef HRESULT (WINAPI *ts_DeleteTask_t)(void *, BSTR, LONG);
 typedef HRESULT (WINAPI *ts_RegisterTask_t)(void *, BSTR, BSTR, LONG, VARIANT, VARIANT, int, VARIANT, void **);
+typedef HRESULT (WINAPI *ts_RunEx_t)(void *, VARIANT, LONG, LONG, BSTR, void **);
 typedef HRESULT (WINAPI *ts_GetFolders_t)(void *, LONG, void **);
 typedef HRESULT (WINAPI *ts_GetNewEnum_t)(void *, void **);
 typedef HRESULT (WINAPI *ts_EnumClone_t)(void *, void **);
@@ -279,6 +281,52 @@ static void test_taskschd_byref(void)
         hr = f_reg(folder, tname, txml, 6, empty, bad_direct, 3, empty, &rt);
         CHECK(hr == E_INVALIDARG && rt == NULL, "RegisterTask(bad pw bstrVal) hr=0x%08lx", (unsigned long)hr);
 
+        /* (g2) Review #1: RegisteredTask::RunEx rejects unreadable SAFEARRAY, NULL pvData, and bad VARIANT elem */
+        hr = f_reg(folder, tname, txml, 6, empty, empty, 3, empty, &rt);
+        CHECK(hr == S_OK && rt != NULL, "RegisterTask(valid for RunEx) hr=0x%08lx", (unsigned long)hr);
+        if (hr == S_OK && rt) {
+            void **rt_vt = *(void ***)rt;
+            ts_RunEx_t fn_runex = (ts_RunEx_t)rt_vt[13];
+            void *running = NULL;
+
+            VARIANT bad_sa;
+            VariantInit(&bad_sa);
+            bad_sa.vt = VT_ARRAY | VT_BSTR;
+            bad_sa.parray = (SAFEARRAY *)noacc;
+            hr = fn_runex(rt, bad_sa, 0, 0, NULL, &running);
+            CHECK(hr == E_INVALIDARG && running == NULL,
+                  "RunEx(unreadable SAFEARRAY) hr=0x%08lx expected E_INVALIDARG", (unsigned long)hr);
+
+            SAFEARRAY sa_null;
+            memset(&sa_null, 0, sizeof(sa_null));
+            sa_null.cDims = 1;
+            sa_null.rgsabound[0].cElements = 1;
+            sa_null.pvData = NULL;
+            VARIANT null_pv;
+            VariantInit(&null_pv);
+            null_pv.vt = VT_ARRAY | VT_BSTR;
+            null_pv.parray = &sa_null;
+            hr = fn_runex(rt, null_pv, 0, 0, NULL, &running);
+            CHECK(hr == E_INVALIDARG && running == NULL,
+                  "RunEx(NULL pvData with cElements=1) hr=0x%08lx expected E_INVALIDARG", (unsigned long)hr);
+
+            SAFEARRAY sa_bad_var;
+            memset(&sa_bad_var, 0, sizeof(sa_bad_var));
+            sa_bad_var.cDims = 1;
+            sa_bad_var.rgsabound[0].cElements = 1;
+            sa_bad_var.pvData = &bad_pbstr;
+            VARIANT bad_var_arr;
+            VariantInit(&bad_var_arr);
+            bad_var_arr.vt = VT_ARRAY | VT_VARIANT;
+            bad_var_arr.parray = &sa_bad_var;
+            hr = fn_runex(rt, bad_var_arr, 0, 0, NULL, &running);
+            CHECK(hr == E_INVALIDARG && running == NULL,
+                  "RunEx(bad VT_VARIANT elem) hr=0x%08lx expected E_INVALIDARG", (unsigned long)hr);
+
+            ((ts_Release_t)rt_vt[2])(rt);
+            ((ts_DeleteTask_t)f_vt[15])(folder, tname, 0);
+        }
+
         /* (h) EnumVariant create + Clone sanity */
         void *fcoll = NULL;
         if (f_gfs(folder, 0, &fcoll) == S_OK && fcoll) {
@@ -313,14 +361,23 @@ static const GUID kCLSID_WebBrowser       = { 0x8856f961, 0x340a, 0x11d0, { 0xa9
 static const GUID kIID_IWebBrowser2       = { 0xd30c1661, 0xcdaf, 0x11d0, { 0x8a,0x3e,0x00,0xc0,0x4f,0xc9,0xe2,0x6e } };
 static const GUID kIID_IOleObject         = { 0x00000112, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID kIID_IOleClientSite     = { 0x00000118, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kIID_IOleInPlaceSite    = { 0x00000119, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID kIID_IOleContainer      = { 0x0000011b, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID kIID_IOleCommandTarget  = { 0xb722bccb, 0x4e68, 0x101b, { 0xa2,0xbc,0x00,0xaa,0x00,0x40,0x47,0x70 } };
+static const GUID kIID_IViewObject        = { 0x0000010d, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kIID_IConnectionPointContainer = { 0xb196b284, 0xbab4, 0x101a, { 0xb6,0x9c,0x00,0xaa,0x00,0x34,0x1d,0x07 } };
+static const GUID kIID_IPropertyNotifySink = { 0x9bfbbc02, 0xeff1, 0x101a, { 0x84,0xed,0x00,0xaa,0x00,0x34,0x1d,0x07 } };
+static const GUID kIID_IOleDocumentView   = { 0xb722bcc6, 0x4e68, 0x101b, { 0xa2,0xbc,0x00,0xaa,0x00,0x40,0x47,0x70 } };
 
 typedef struct { ULONG cmdID; DWORD cmdf; } TEST_OLECMD;
 
 static int *g_ie_pcmdf_page;
 static BOOL g_ie_protect_pcmdf;
 static int  g_ie_qs_calls;
+static void *g_ie_prot_addr;
+static BOOL  g_ie_prot_on_site_addref;
+static BOOL  g_ie_prot_on_sink_addref;
+static BOOL  g_ie_prot_on_sink_qi;
 
 typedef struct { void **vtbl; LONG refs; } MockComObj;
 
@@ -382,12 +439,22 @@ static HRESULT WINAPI site_QI(MockComObj *self, const GUID *riid, void **out)
 {
     if (!out) return E_POINTER;
     *out = NULL;
-    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &kIID_IOleClientSite)) {
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &kIID_IOleClientSite) || IsEqualGUID(riid, &kIID_IOleInPlaceSite)) {
         InterlockedIncrement(&self->refs);
         *out = self;
         return S_OK;
     }
     return E_NOINTERFACE;
+}
+static ULONG WINAPI site_AddRef(MockComObj *self)
+{
+    ULONG r = (ULONG)InterlockedIncrement(&self->refs);
+    if (g_ie_prot_on_site_addref && g_ie_prot_addr) {
+        g_ie_prot_on_site_addref = FALSE;
+        DWORD old = 0;
+        VirtualProtect(g_ie_prot_addr, 4096, PAGE_READONLY, &old);
+    }
+    return r;
 }
 static HRESULT WINAPI site_Save(MockComObj *s) { (void)s; return S_OK; }
 static HRESULT WINAPI site_GetMon(MockComObj *s, DWORD a, DWORD b, void **c) { (void)s;(void)a;(void)b;(void)c; return E_NOTIMPL; }
@@ -402,13 +469,50 @@ static HRESULT WINAPI site_Show(MockComObj *s) { (void)s; return S_OK; }
 static HRESULT WINAPI site_OnShow(MockComObj *s, BOOL a) { (void)s;(void)a; return S_OK; }
 static HRESULT WINAPI site_ReqLayout(MockComObj *s) { (void)s; return E_NOTIMPL; }
 static void *g_site_vtbl[] = {
-    (void *)site_QI, (void *)ct_AddRef, (void *)ct_Release,
+    (void *)site_QI, (void *)site_AddRef, (void *)ct_Release,
     (void *)site_Save, (void *)site_GetMon, (void *)site_GetCont,
     (void *)site_Show, (void *)site_OnShow, (void *)site_ReqLayout
 };
 static MockComObj g_site_obj = { g_site_vtbl, 1 };
 
+static HRESULT WINAPI sink_QI(MockComObj *self, const GUID *riid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &kIID_IPropertyNotifySink)) {
+        InterlockedIncrement(&self->refs);
+        *out = self;
+        if (g_ie_prot_on_sink_qi && g_ie_prot_addr) {
+            g_ie_prot_on_sink_qi = FALSE;
+            DWORD old = 0;
+            VirtualProtect(g_ie_prot_addr, 4096, PAGE_READONLY, &old);
+        }
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI sink_AddRef(MockComObj *self)
+{
+    ULONG r = (ULONG)InterlockedIncrement(&self->refs);
+    if (g_ie_prot_on_sink_addref && g_ie_prot_addr) {
+        g_ie_prot_on_sink_addref = FALSE;
+        DWORD old = 0;
+        VirtualProtect(g_ie_prot_addr, 4096, PAGE_READONLY, &old);
+    }
+    return r;
+}
+static void *g_sink_vtbl[] = { (void *)sink_QI, (void *)sink_AddRef, (void *)ct_Release };
+static MockComObj g_sink_obj = { g_sink_vtbl, 1 };
+
 typedef HRESULT (WINAPI *ole_SetClientSite_t)(void *, void *);
+typedef HRESULT (WINAPI *ole_GetClientSite_t)(void *, void **);
+typedef HRESULT (WINAPI *ole_Advise_t)(void *, void *, DWORD *);
+typedef HRESULT (WINAPI *vo_SetAdvise_t)(void *, DWORD, DWORD, void *);
+typedef HRESULT (WINAPI *vo_GetAdvise_t)(void *, DWORD *, DWORD *, void **);
+typedef HRESULT (WINAPI *cpc_FindCP_t)(void *, const GUID *, void **);
+typedef HRESULT (WINAPI *cp_Advise_t)(void *, void *, DWORD *);
+typedef HRESULT (WINAPI *wb_get_Document_t)(void *, void **);
+typedef HRESULT (WINAPI *dv_GetInPlaceSite_t)(void *, void **);
 typedef HRESULT (WINAPI *wb_Navigate_t)(void *, BSTR, VARIANT *, VARIANT *, VARIANT *, VARIANT *);
 typedef HRESULT (WINAPI *wb_QueryStatusWB_t)(void *, int, int *);
 
@@ -459,6 +563,89 @@ static void test_ieframe_querystatuswb_poke(void)
             g_ie_pcmdf_page = NULL;
         }
 
+        /* Review #2: 5 sibling post-AppCall raw writes in ieframe_webbrowser.cpp */
+        /* (a) OleObject::GetClientSite */
+        void **out_page = (void **)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(out_page != NULL, "VirtualAlloc out_page (ieframe)");
+        if (out_page) {
+            DWORD oldp = 0;
+            LONG refs_before = g_site_obj.refs;
+            g_ie_prot_addr = out_page;
+            g_ie_prot_on_site_addref = TRUE;
+            hr = ((ole_GetClientSite_t)ole_vt[4])(ole, out_page);
+            CHECK(hr == E_POINTER && g_site_obj.refs == refs_before,
+                  "OleObject::GetClientSite(protected): hr=0x%08lx refs=%ld/%ld",
+                  (unsigned long)hr, (long)g_site_obj.refs, (long)refs_before);
+
+            /* (b) OleDocumentView::GetInPlaceSite */
+            VirtualProtect(out_page, 4096, PAGE_READWRITE, &oldp);
+            void *doc = NULL;
+            if (((wb_get_Document_t)wb_vt[18])(wb, &doc) == S_OK && doc) {
+                void *dv = NULL;
+                if (((qi_t)(*(void ***)doc)[0])(doc, &kIID_IOleDocumentView, &dv) == S_OK && dv) {
+                    refs_before = g_site_obj.refs;
+                    g_ie_prot_addr = out_page;
+                    g_ie_prot_on_site_addref = TRUE;
+                    hr = ((dv_GetInPlaceSite_t)(*(void ***)dv)[4])(dv, out_page);
+                    CHECK(hr == E_POINTER && g_site_obj.refs == refs_before,
+                          "DocView::GetInPlaceSite(protected): hr=0x%08lx refs=%ld/%ld",
+                          (unsigned long)hr, (long)g_site_obj.refs, (long)refs_before);
+                    ((ts_Release_t)(*(void ***)dv)[2])(dv);
+                }
+                ((ts_Release_t)(*(void ***)doc)[2])(doc);
+            }
+
+            /* (c) OleObject::Advise */
+            VirtualProtect(out_page, 4096, PAGE_READWRITE, &oldp);
+            g_sink_obj.refs = 1;
+            g_ie_prot_addr = out_page;
+            g_ie_prot_on_sink_addref = TRUE;
+            hr = ((ole_Advise_t)ole_vt[19])(ole, &g_sink_obj, (DWORD *)out_page);
+            CHECK(hr == E_POINTER && g_sink_obj.refs == 1,
+                  "OleObject::Advise(protected): hr=0x%08lx refs=%ld",
+                  (unsigned long)hr, (long)g_sink_obj.refs);
+
+            /* (d) ViewObject::GetAdvise */
+            void *vo = NULL;
+            if (((qi_t)wb_vt[0])(wb, &kIID_IViewObject, &vo) == S_OK && vo) {
+                void **vo_vt = *(void ***)vo;
+                g_ie_prot_on_sink_addref = FALSE;
+                g_sink_obj.refs = 1;
+                if (((vo_SetAdvise_t)vo_vt[7])(vo, 1, 0, &g_sink_obj) == S_OK) {
+                    VirtualProtect(out_page, 4096, PAGE_READWRITE, &oldp);
+                    refs_before = g_sink_obj.refs;
+                    g_ie_prot_addr = out_page;
+                    g_ie_prot_on_sink_addref = TRUE;
+                    hr = ((vo_GetAdvise_t)vo_vt[8])(vo, NULL, NULL, out_page);
+                    CHECK(hr == E_POINTER && g_sink_obj.refs == refs_before,
+                          "ViewObject::GetAdvise(protected): hr=0x%08lx refs=%ld/%ld",
+                          (unsigned long)hr, (long)g_sink_obj.refs, (long)refs_before);
+                    ((vo_SetAdvise_t)vo_vt[7])(vo, 1, 0, NULL);
+                }
+                ((ts_Release_t)vo_vt[2])(vo);
+            }
+
+            /* (e) ConnectionPoint::Advise */
+            void *cpc = NULL;
+            if (((qi_t)wb_vt[0])(wb, &kIID_IConnectionPointContainer, &cpc) == S_OK && cpc) {
+                void *cp = NULL;
+                if (((cpc_FindCP_t)(*(void ***)cpc)[4])(cpc, &kIID_IPropertyNotifySink, &cp) == S_OK && cp) {
+                    VirtualProtect(out_page, 4096, PAGE_READWRITE, &oldp);
+                    g_sink_obj.refs = 1;
+                    g_ie_prot_addr = out_page;
+                    g_ie_prot_on_sink_qi = TRUE;
+                    hr = ((cp_Advise_t)(*(void ***)cp)[5])(cp, &g_sink_obj, (DWORD *)out_page);
+                    CHECK(hr == E_POINTER && g_sink_obj.refs == 1,
+                          "ConnPoint::Advise(protected): hr=0x%08lx refs=%ld",
+                          (unsigned long)hr, (long)g_sink_obj.refs);
+                    ((ts_Release_t)(*(void ***)cp)[2])(cp);
+                }
+                ((ts_Release_t)(*(void ***)cpc)[2])(cpc);
+            }
+
+            VirtualFree(out_page, 0, MEM_RELEASE);
+        }
+
         ((ole_SetClientSite_t)ole_vt[3])(ole, NULL);
         ((ts_Release_t)ole_vt[2])(ole);
     }
@@ -470,6 +657,14 @@ static void test_ieframe_querystatuswb_poke(void)
  *    SHCreateShellFolderView post-AppCall raw output writes
  * ============================================================================ */
 static const GUID kIID_IShellView2 = { 0x88e39e80, 0x3578, 0x11cf, { 0xae,0x69,0x08,0x00,0x2b,0x2e,0x12,0x62 } };
+static const GUID kIID_IShellFolderView = { 0x37a378c0, 0xf82d, 0x11ce, { 0xae,0x65,0x08,0x00,0x2b,0x2e,0x12,0x62 } };
+static const GUID kIID_IFolderView2 = { 0x1af3a467, 0x214f, 0x4298, { 0x90,0x8e,0x06,0xb0,0x3e,0x0b,0x39,0xf9 } };
+
+typedef struct { GUID fmtid; DWORD pid; } TEST_PROPKEY;
+typedef struct {
+    VARTYPE vt; WORD r1, r2, r3;
+    union { void *punkVal; uint64_t raw[2]; } u;
+} TEST_PROPVARIANT;
 
 typedef struct {
     UINT cbSize;
@@ -517,6 +712,9 @@ static ULONG WINAPI sf_AddRef(MockComObj *self)
 static ULONG WINAPI sf_Release(MockComObj *self) { return (ULONG)InterlockedDecrement(&self->refs); }
 static void *g_sf_vtbl[] = { (void *)sf_QI, (void *)sf_AddRef, (void *)sf_Release };
 static MockComObj g_sf_obj = { g_sf_vtbl, 1 };
+static MockComObj g_cb1_obj = { g_sf_vtbl, 1 };
+static MockComObj g_cb2_obj = { g_sf_vtbl, 1 };
+static MockComObj g_pv_unk_obj = { g_sf_vtbl, 1 };
 
 static HRESULT WINAPI sb_GetWindow(MockComObj *self, HWND *phwnd)
 {
@@ -537,6 +735,9 @@ typedef HRESULT (WINAPI *sv_GetWindow_t)(void *, HWND *);
 typedef HRESULT (WINAPI *sv_CreateViewWindow_t)(void *, void *, const TEST_FOLDERSETTINGS *, void *, RECT *, HWND *);
 typedef HRESULT (WINAPI *sv_DestroyViewWindow_t)(void *);
 typedef HRESULT (WINAPI *sv2_CreateViewWindow2_t)(void *, void *);
+typedef HRESULT (WINAPI *sfv_SetCallback_t)(void *, void *, void **);
+typedef HRESULT (WINAPI *fv2_SetViewProp_t)(void *, const void *, const void *, const void *);
+typedef HRESULT (WINAPI *fv2_GetViewProp_t)(void *, const void *, const void *, void *);
 
 static void test_shell32_ui_poke(void)
 {
@@ -620,9 +821,71 @@ static void test_shell32_ui_poke(void)
         ((ts_Release_t)sv2_vt[2])(sv2);
     }
 
+    /* (d) Review #3: IShellFolderView::SetCallback post-AddRef raw *ppOldCB write + rollback */
+    void *sfv_if = NULL;
+    hr = ((qi_t)sv_vt[0])(sv, &kIID_IShellFolderView, &sfv_if);
+    CHECK(hr == S_OK && sfv_if != NULL, "QI(IShellFolderView) hr=0x%08lx", (unsigned long)hr);
+    if (hr == S_OK && sfv_if) {
+        void **sfv_vt = *(void ***)sfv_if;
+        g_cb1_obj.refs = 1;
+        g_cb2_obj.refs = 1;
+        g_shl_protect_on_addref = FALSE;
+        hr = ((sfv_SetCallback_t)sfv_vt[27])(sfv_if, &g_cb1_obj, NULL);
+        CHECK(hr == S_OK && g_cb1_obj.refs == 2, "SetCallback(cb1) hr=0x%08lx refs=%ld", (unsigned long)hr, (long)g_cb1_obj.refs);
+        void **oldcb_page = (void **)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(oldcb_page != NULL, "VirtualAlloc oldcb_page");
+        if (oldcb_page) {
+            g_shl_protect_addr = oldcb_page;
+            g_shl_protect_on_addref = TRUE;
+            hr = ((sfv_SetCallback_t)sfv_vt[27])(sfv_if, &g_cb2_obj, oldcb_page);
+            CHECK(hr == E_POINTER && g_cb1_obj.refs == 2 && g_cb2_obj.refs == 1,
+                  "SetCallback(protected ppOldCB): hr=0x%08lx cb1=%ld cb2=%ld",
+                  (unsigned long)hr, (long)g_cb1_obj.refs, (long)g_cb2_obj.refs);
+            VirtualFree(oldcb_page, 0, MEM_RELEASE);
+        }
+        /* Clear callback */
+        hr = ((sfv_SetCallback_t)sfv_vt[27])(sfv_if, NULL, NULL);
+        CHECK(hr == S_OK && g_cb1_obj.refs == 1, "SetCallback(NULL) hr=0x%08lx cb1=%ld", (unsigned long)hr, (long)g_cb1_obj.refs);
+        ((ts_Release_t)sfv_vt[2])(sfv_if);
+    }
+
+    /* (e) Review #3: IFolderView2::GetViewProperty post-PropVariantCopy raw write + PropVariantClear rollback */
+    void *fv2 = NULL;
+    hr = ((qi_t)sv_vt[0])(sv, &kIID_IFolderView2, &fv2);
+    CHECK(hr == S_OK && fv2 != NULL, "QI(IFolderView2) hr=0x%08lx", (unsigned long)hr);
+    if (hr == S_OK && fv2) {
+        void **fv2_vt = *(void ***)fv2;
+        static const uint16_t kEmptyPidl = 0;
+        TEST_PROPKEY pk = { { 0x11111111, 0x2222, 0x3333, { 1,2,3,4,5,6,7,8 } }, 42 };
+        TEST_PROPVARIANT pv_in;
+        memset(&pv_in, 0, sizeof(pv_in));
+        pv_in.vt = VT_UNKNOWN;
+        pv_in.u.punkVal = &g_pv_unk_obj;
+        g_pv_unk_obj.refs = 1;
+        g_shl_protect_on_addref = FALSE;
+        hr = ((fv2_SetViewProp_t)fv2_vt[19])(fv2, &kEmptyPidl, &pk, &pv_in);
+        CHECK(hr == S_OK && g_pv_unk_obj.refs == 2, "SetViewProperty hr=0x%08lx refs=%ld", (unsigned long)hr, (long)g_pv_unk_obj.refs);
+        if (hr == S_OK) {
+            void *pv_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(pv_page != NULL, "VirtualAlloc pv_page");
+            if (pv_page) {
+                g_shl_protect_addr = pv_page;
+                g_shl_protect_on_addref = TRUE;
+                hr = ((fv2_GetViewProp_t)fv2_vt[20])(fv2, &kEmptyPidl, &pk, pv_page);
+                CHECK(hr == E_POINTER && g_pv_unk_obj.refs == 2,
+                      "GetViewProperty(protected ppropvar): hr=0x%08lx refs=%ld expected E_POINTER & refs==2",
+                      (unsigned long)hr, (long)g_pv_unk_obj.refs);
+                VirtualFree(pv_page, 0, MEM_RELEASE);
+            }
+        }
+        ((ts_Release_t)fv2_vt[2])(fv2);
+    }
+
     ((sv_DestroyViewWindow_t)sv_vt[10])(sv);
     ((ts_Release_t)sv_vt[2])(sv);
-    CHECK(g_sf_obj.refs == 1, "IShellFolder refcount leaked after release (refs=%ld)", (long)g_sf_obj.refs);
+    CHECK(g_sf_obj.refs == 1 && g_pv_unk_obj.refs == 1,
+          "IShellFolder/PropVar refcount leaked after release (sf=%ld pv=%ld)",
+          (long)g_sf_obj.refs, (long)g_pv_unk_obj.refs);
 }
 
 int main(int argc, char **argv)

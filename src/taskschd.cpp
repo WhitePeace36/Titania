@@ -1755,20 +1755,26 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         std::vector<std::string> args;
         std::string s;
         if (params.vt == (VT_ARRAY | VT_BSTR) || params.vt == (VT_ARRAY | VT_VARIANT)) {
-            SAFEARRAY sa{};
-            if (params.parray && tt_peek_copy(&sa, params.parray, sizeof(sa)) && sa.cDims == 1 && sa.pvData) {
-                for (ULONG i = 0; i < sa.rgsabound[0].cElements && i < 32; i++) {
-                    if (params.vt == (VT_ARRAY | VT_BSTR)) {
-                        BSTR b = nullptr;
-                        if (!tt_peek_copy(&b, (const BSTR *)sa.pvData + i, sizeof(b))) return E_INVALIDARG;
-                        std::string x;
-                        if (!read_bstr_u8(b, &x)) return E_INVALIDARG;
-                        args.push_back(std::move(x));
-                    } else {
-                        VARIANT e{};
-                        if (!tt_peek_copy(&e, (const VARIANT *)sa.pvData + i, sizeof(e))) return E_INVALIDARG;
-                        std::string x;
-                        if (var_str(e, &x)) args.push_back(std::move(x));
+            if (params.parray) {
+                SAFEARRAY sa{};
+                if (!tt_peek_copy(&sa, params.parray, sizeof(sa))) return E_INVALIDARG;
+                if (sa.cDims == 1) {
+                    ULONG n = sa.rgsabound[0].cElements;
+                    if (n > 0 && !sa.pvData) return E_INVALIDARG;
+                    for (ULONG i = 0; i < n && i < 32; i++) {
+                        if (params.vt == (VT_ARRAY | VT_BSTR)) {
+                            BSTR b = nullptr;
+                            if (!tt_peek_copy(&b, (const BSTR *)sa.pvData + i, sizeof(b))) return E_INVALIDARG;
+                            std::string x;
+                            if (!read_bstr_u8(b, &x)) return E_INVALIDARG;
+                            args.push_back(std::move(x));
+                        } else {
+                            VARIANT e{};
+                            if (!tt_peek_copy(&e, (const VARIANT *)sa.pvData + i, sizeof(e))) return E_INVALIDARG;
+                            std::string x;
+                            if (!var_str(e, &x)) return E_INVALIDARG;
+                            args.push_back(std::move(x));
+                        }
                     }
                 }
             }

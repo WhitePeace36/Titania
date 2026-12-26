@@ -2893,11 +2893,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             HRESULT WINAPI GetInPlaceSite(IOleInPlaceSite_ie **pp) override
             {
                 if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
+                SelfPin pin(o);
                 tt::CallRefs refs;
                 auto *ips = snap_guest(refs, o->mu_, o->inplace_site_);
                 if (!ips) return S_FALSE;
-                safe_addref(ips);
-                *pp = ips;
+                if (!tt::com_addref_safe(ips)) return E_FAIL;
+                if (!tt_poke_copy(pp, &ips, sizeof(ips))) { tt::com_release_safe(ips); return E_POINTER; }
                 return S_OK;
             }
             HRESULT WINAPI GetDocument(tt::IUnknown **pp) override
@@ -3270,11 +3271,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         HRESULT WINAPI GetClientSite(IOleClientSite_ie **ppClientSite) override
         {
             if (!tt_probe_out_ptr((void **)ppClientSite)) return E_POINTER;
+            SelfPin pin(o);
             tt::CallRefs refs;
             auto *s = snap_guest(refs, o->mu_, o->site_);
             if (s) {
-                safe_addref(s);
-                *ppClientSite = s;
+                if (!tt::com_addref_safe(s)) return E_FAIL;
+                if (!tt_poke_copy(ppClientSite, &s, sizeof(s))) { tt::com_release_safe(s); return E_POINTER; }
             }
             return S_OK;
         }
@@ -3334,13 +3336,17 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (!pAdvSink || !pdwConnection || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
             SelfPin pin(o);
             SharedGuest<IAdviseSink_ie> ref = make_shared_guest(pAdvSink, true);
+            if (!ref) return E_OUTOFMEMORY;
             DWORD cookie = 0;
             {
                 tt::ScopedLock lk(o->mu_);
                 cookie = o->next_adv_cookie_++;
+            }
+            if (!tt_poke_copy(pdwConnection, &cookie, sizeof(cookie))) return E_POINTER;
+            {
+                tt::ScopedLock lk(o->mu_);
                 o->ole_advises_.emplace_back(cookie, std::move(ref));
             }
-            *pdwConnection = cookie;
             return S_OK;
         }
         HRESULT WINAPI Unadvise(DWORD dwConnection) override
@@ -3534,7 +3540,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         {
             if (pAspects && !tt_mem_writable(pAspects, sizeof(*pAspects))) return E_POINTER;
             if (pAdvf && !tt_mem_writable(pAdvf, sizeof(*pAdvf))) return E_POINTER;
-            if (ppAdvSink && !tt_mem_writable(ppAdvSink, sizeof(*ppAdvSink))) return E_POINTER;
+            if (ppAdvSink && !tt_probe_out_ptr((void **)ppAdvSink)) return E_POINTER;
+            SelfPin pin(o);
             tt::CallRefs refs;
             DWORD a = 0, f = 0;
             SharedGuest<IAdviseSink_ie> s;
@@ -3545,11 +3552,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 s = o->view_sink_;
             }
             auto *sp = take_guest(refs, s);
-            if (pAspects) *pAspects = a;
-            if (pAdvf) *pAdvf = f;
+            if (pAspects && !tt_poke_copy(pAspects, &a, sizeof(a))) return E_POINTER;
+            if (pAdvf && !tt_poke_copy(pAdvf, &f, sizeof(f))) return E_POINTER;
             if (ppAdvSink) {
-                if (sp) safe_addref(sp);
-                *ppAdvSink = sp;
+                if (sp && !tt::com_addref_safe(sp)) return E_FAIL;
+                if (!tt_poke_copy(ppAdvSink, &sp, sizeof(sp))) {
+                    if (sp) tt::com_release_safe(sp);
+                    return E_POINTER;
+                }
             }
             return S_OK;
         }
@@ -3626,13 +3636,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 { tt::AppCall app; hr = pUnkSink->QueryInterface(IID_IPropertyNotifySink_ie, &qi_out); }
                 if (FAILED(hr) || !qi_out) return CONNECT_E_CANNOTCONNECT_ie;
                 SharedGuest<tt::IUnknown> ref = make_shared_guest(static_cast<tt::IUnknown *>(qi_out), false);
+                if (!ref) return E_OUTOFMEMORY;
                 DWORD c = 0;
-                {
-                    tt::ScopedLock lk(o->mu_);
-                    c = o->next_cp_cookie_++;
-                    o->prop_sinks_.emplace_back(c, std::move(ref));
-                }
-                *pdwCookie = c;
+                { tt::ScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
+                if (!tt_poke_copy(pdwCookie, &c, sizeof(c))) return E_POINTER;
+                { tt::ScopedLock lk(o->mu_); o->prop_sinks_.emplace_back(c, std::move(ref)); }
                 return S_OK;
             }
             void *qi_out = nullptr;
@@ -3644,13 +3652,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             if (FAILED(hr) || !qi_out) return CONNECT_E_CANNOTCONNECT_ie;
             SharedGuest<IDispatch_ie> ref = make_shared_guest(static_cast<IDispatch_ie *>(qi_out), false);
+            if (!ref) return E_OUTOFMEMORY;
             DWORD c = 0;
-            {
-                tt::ScopedLock lk(o->mu_);
-                c = o->next_cp_cookie_++;
-                o->event_sinks_.emplace_back(c, std::move(ref));
-            }
-            *pdwCookie = c;
+            { tt::ScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
+            if (!tt_poke_copy(pdwCookie, &c, sizeof(c))) return E_POINTER;
+            { tt::ScopedLock lk(o->mu_); o->event_sinks_.emplace_back(c, std::move(ref)); }
             return S_OK;
         }
         HRESULT WINAPI Unadvise(DWORD dwCookie) override
