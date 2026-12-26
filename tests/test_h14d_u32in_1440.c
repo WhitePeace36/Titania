@@ -295,6 +295,16 @@ static DWORD WINAPI trigger_jmp_thread(void *arg)
     return 0;
 }
 
+static HMODULE g_dead_hook_mod;
+static DWORD WINAPI dead_mod_hook_thread(void *arg)
+{
+    (void)arg;
+    /* Install a global WH_FOREGROUNDIDLE hook referencing g_dead_hook_mod, then exit without
+     * unhooking so hooks_thread_exit marks it dead without reaping (FreeLibrary deferred to hooks_reap). */
+    HHOOK hh = SetWindowsHookExW(WH_FOREGROUNDIDLE, ll_kbd_proc, g_dead_hook_mod, 0);
+    return hh ? 0 : 1;
+}
+
 static void test_ll_hook_unwind(void)
 {
     WNDCLASSW wc;
@@ -314,10 +324,30 @@ static void test_ll_hook_unwind(void)
     HANDLE th = CreateThread(NULL, 0, ll_owner_thread, NULL, 0, NULL);
     CHECK(th != NULL, "H14D-2 CreateThread failed");
     int unwound = 0;
+    int reaped_on_unwind = 0;
     for (int i = 0; i < 16; i++) {
         g_unhook_first = (i & 1);
         CHECK(WaitForSingleObject(g_ev_hook_ready, 2000) == WAIT_OBJECT_0, "H14D-2 hook ready timeout iter %d", i);
         CHECK(g_ll_hook != NULL, "H14D-2 SetWindowsHookExW failed iter %d", i);
+
+        /* On iteration 0, pin a dynamically loaded DLL via a dead global hook so the longjmp unwind's
+         * non-at_end on_reap (outside tt_nosuspend) must reap it and FreeLibrary(mod) cleanly. */
+        BOOL check_mod_reap = FALSE;
+        if (i == 0 && GetModuleHandleW(L"glu32.dll") == NULL) {
+            g_dead_hook_mod = LoadLibraryW(L"glu32.dll");
+            if (g_dead_hook_mod) {
+                HANDLE dt = CreateThread(NULL, 0, dead_mod_hook_thread, NULL, 0, NULL);
+                if (dt) {
+                    DWORD rc = 1;
+                    WaitForSingleObject(dt, 2000);
+                    GetExitCodeThread(dt, &rc);
+                    CloseHandle(dt);
+                    FreeLibrary(g_dead_hook_mod);
+                    if (rc == 0 && GetModuleHandleW(L"glu32.dll") == g_dead_hook_mod)
+                        check_mod_reap = TRUE;
+                }
+            }
+        }
 
         InterlockedExchange(&g_ll_armed, 1);
         HANDLE trig = CreateThread(NULL, 0, trigger_jmp_thread, NULL, 0, NULL);
@@ -332,7 +362,11 @@ static void test_ll_hook_unwind(void)
             InterlockedExchange(&g_ll_armed, 0);
         } else {
             unwound++;
+            if (check_mod_reap && GetModuleHandleW(L"glu32.dll") == NULL)
+                reaped_on_unwind = 1;
         }
+        if (check_mod_reap)
+            CHECK(reaped_on_unwind == 1, "H14D-2 longjmp unwind did not reap dead module-backed hook outside tt_nosuspend");
         SetEvent(g_ev_release_owner);
         if (trig) { WaitForSingleObject(trig, 2000); CloseHandle(trig); }
         /* Drain any late WM_DO_LONGJMP safely (g_ll_armed is 0) */
