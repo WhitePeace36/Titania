@@ -5724,6 +5724,7 @@ static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCH
     DatabaseData db;
     /* after the background saves of a detached/attached copy (src or dst), under each path's io_lock in turn */
     auto src_io = db_io_for(src_u);
+    if (!src_io) return JET_errOutOfMemory;
     wait_db_io_idle(src_io);
     LONG err;
     { tt::ScopedLock io_lk(src_io->io_lock); err = load_database_from_disk(src_u, db); }
@@ -5731,6 +5732,7 @@ static WINAPI LONG tt_JetCompactW(ULONG_PTR sesid, const WCHAR *szSrc, const WCH
     if (err < 0) return err;
     db.unix_path = dst_u;
     auto dst_io = db_io_for(dst_u);
+    if (!dst_io) return JET_errOutOfMemory;
     wait_db_io_idle(dst_io);
     { tt::ScopedLock io_lk(dst_io->io_lock); err = save_database_to_disk(db, dst_io->held >= 0 ? &dst_io->held : nullptr); }
     if (err < 0) return err;
@@ -5833,6 +5835,7 @@ static WINAPI LONG tt_JetUpgradeDatabaseW(ULONG_PTR sesid, const WCHAR *szFile, 
     free(uf);
     DatabaseData db;
     auto io = db_io_for(upath);
+    if (!io) return JET_errOutOfMemory;
     wait_db_io_idle(io);   /* a detach's background save lands first */
     tt::ScopedLock io_lk(io->io_lock);
     LONG err = load_database_from_disk(upath, db);

@@ -91,7 +91,8 @@ __declspec(dllexport) BOOL WINAPI ConfigDSN(HWND hwnd, WORD req, LPCSTR drv, LPC
     if ((uintptr_t)drv >= 0x7FFF0000u || (uintptr_t)attr >= 0x7FFF0000u) return FALSE;
 #endif
     /* Verify clamped Win32 API accepts both pointers */
-    if (CompareStringA(LOCALE_INVARIANT, 0, drv, -1, "TitaniaH14Drv", -1) != CSTR_EQUAL)
+    if (CompareStringA(LOCALE_INVARIANT, 0, drv, -1, "TitaniaH14Drv", -1) != CSTR_EQUAL &&
+        CompareStringA(LOCALE_INVARIANT, 0, drv, -1, "TitaniaH14LongDriverName24", -1) != CSTR_EQUAL)
         return FALSE;
 
     /* Verify config mode was switched to ODBC_SYSTEM_DSN (2) */
@@ -188,6 +189,21 @@ static void invoke_cfg_a(void *p)
     a->res = a->fn(NULL, a->req, a->drv, a->attr);
 }
 
+static SIZE_T heap_busy_bytes(void)
+{
+    HANDLE hp = GetProcessHeap();
+    SIZE_T total = 0;
+    PROCESS_HEAP_ENTRY e;
+    memset(&e, 0, sizeof(e));
+    if (HeapLock(hp)) {
+        while (HeapWalk(hp, &e)) {
+            if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) total += e.cbData;
+        }
+        HeapUnlock(hp);
+    }
+    return total;
+}
+
 static void test_odbc_config_dsn_seh_and_scratch(void)
 {
     HMODULE hcp = LoadLibraryA("odbccp32.dll");
@@ -237,7 +253,7 @@ static void test_odbc_config_dsn_seh_and_scratch(void)
               "H14P6C-10: setup DLL refcount leaked after SEH unwind iter=%d", i);
     }
 
-    /* Subtest B2: >1024-byte attribute list (exercises tt_heap_alloc overflow + UnwindUndo free on SEH unwind) */
+    /* Subtest B2: >1024-byte attribute list repeated 16x (verifies zero guest-heap leak on overflow SEH unwind) */
     {
         static WCHAR big_attr[1300];
         size_t pos = 0;
@@ -253,17 +269,55 @@ static void test_odbc_config_dsn_seh_and_scratch(void)
         big_attr[pos++] = 0;
         big_attr[pos++] = 0;
 
-        CHECK(pSetMode(1) == TRUE, "SQLSetConfigMode(1) failed before big-attr unwind");
+        /* Warmup 1 iteration then verify ProcessHeap busy bytes don't leak across 16 overflow SEH unwinds */
+        CHECK(pSetMode(1) == TRUE, "SQLSetConfigMode(1) failed before big-attr warmup");
         struct cfg_w_args bwa = { pCfgW, 4 /* ODBC_ADD_SYS_DSN */, L"TitaniaH14Drv", big_attr, FALSE };
         struct seh_ctx bctx = {0};
         int bcaught = seh_call(invoke_cfg_w, &bwa, &bctx);
         CHECK(bcaught == 1 && bctx.code == 0xE0001440u,
-              "big-attr SEH unwind: caught=%d code=0x%08lx", bcaught, (unsigned long)bctx.code);
-        mode = 0xFFFFu;
-        CHECK(pGetMode(&mode) == TRUE && mode == 1,
-              "H14P6C-10: config mode leaked after big-attr SEH unwind: got %u want 1", mode);
-        CHECK(GetModuleHandleW(dll_path) == NULL,
-              "H14P6C-10: setup DLL leaked after big-attr SEH unwind");
+              "big-attr warmup SEH unwind: caught=%d code=0x%08lx", bcaught, (unsigned long)bctx.code);
+        SIZE_T before = heap_busy_bytes();
+        for (int iter = 0; iter < 16; iter++) {
+            CHECK(pSetMode(1) == TRUE, "SQLSetConfigMode(1) failed before big-attr iter=%d", iter);
+            bctx.code = 0;
+            bcaught = seh_call(invoke_cfg_w, &bwa, &bctx);
+            CHECK(bcaught == 1 && bctx.code == 0xE0001440u,
+                  "big-attr SEH unwind iter=%d: caught=%d code=0x%08lx", iter, bcaught, (unsigned long)bctx.code);
+            mode = 0xFFFFu;
+            CHECK(pGetMode(&mode) == TRUE && mode == 1,
+                  "H14P6C-10: config mode leaked after big-attr SEH unwind iter=%d: got %u want 1", iter, mode);
+            CHECK(GetModuleHandleW(dll_path) == NULL,
+                  "H14P6C-10: setup DLL leaked after big-attr SEH unwind iter=%d", iter);
+        }
+        SIZE_T after = heap_busy_bytes();
+        /* 16 iterations x >1024B would leak >16 KiB if either gs.ptr or u->guest_buf leaked */
+        CHECK(after <= before + 4096u,
+              "H14P6C-10: guest heap leaked across 16 overflow SEH unwinds: before=%zu after=%zu",
+              (size_t)before, (size_t)after);
+    }
+
+    /* Subtest C2: ANSI SQLConfigDataSource with >15-char driver name (non-SSO std::string) SEH unwind */
+    {
+        HKEY hk2 = NULL;
+        LONG rc2 = RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ODBC\\ODBCINST.INI\\TitaniaH14LongDriverName24",
+                                   0, NULL, 0, KEY_WRITE, NULL, &hk2, NULL);
+        CHECK(rc2 == ERROR_SUCCESS && hk2 != NULL, "RegCreateKeyExW(long drv) failed rc=%ld", rc2);
+        if (rc2 == ERROR_SUCCESS && hk2) {
+            RegSetValueExW(hk2, L"Setup", 0, REG_SZ, (const BYTE *)dll_path, cb);
+            RegCloseKey(hk2);
+            CHECK(pSetMode(1) == TRUE, "SQLSetConfigMode(1) failed before long-drv A unwind");
+            struct cfg_a_args laa = { pCfgA, 4 /* ODBC_ADD_SYS_DSN */, "TitaniaH14LongDriverName24", "DSN=MyDsn\0ACTION=RAISE\0", FALSE };
+            struct seh_ctx lctx = {0};
+            int lcaught = seh_call(invoke_cfg_a, &laa, &lctx);
+            CHECK(lcaught == 1 && lctx.code == 0xE0001440u,
+                  "long-drv A SEH unwind: caught=%d code=0x%08lx", lcaught, (unsigned long)lctx.code);
+            mode = 0xFFFFu;
+            CHECK(pGetMode(&mode) == TRUE && mode == 1,
+                  "H14P6C-10: config mode leaked after long-drv A SEH unwind: got %u want 1", mode);
+            CHECK(GetModuleHandleW(dll_path) == NULL,
+                  "H14P6C-10: setup DLL leaked after long-drv A SEH unwind");
+            RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ODBC\\ODBCINST.INI\\TitaniaH14LongDriverName24");
+        }
     }
 
     /* Subtest C: ANSI SQLConfigDataSource normal + SEH unwind */

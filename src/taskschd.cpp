@@ -1316,6 +1316,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
             if (!n) { *out = nullptr; return E_OUTOFMEMORY; }
             if (sched) {
                 Node *s = find(n, sched, true);
+                if (!s) { node_unref(n); *out = nullptr; return E_OUTOFMEMORY; }
                 if (type == TT_DAILY) set_text(s, "DaysInterval", "1");
                 if (type == TT_WEEKLY) set_text(s, "WeeksInterval", "1");
             }
@@ -1486,6 +1487,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         std::string s = v ? u8(v) : "";
         tt::ScopedLock l(tree_lock);
         Node *a = find(p.root, "Actions", true);
+        if (!a) return E_OUTOFMEMORY;
         if (!v) { for (size_t i = 0; i < a->attrs.size(); i++) if (a->attrs[i].first == "Context") { a->attrs.erase(a->attrs.begin() + (long)i); break; } }
         else set_attr(a, "Context", s);
         return S_OK;

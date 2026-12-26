@@ -31,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -4700,7 +4701,7 @@ static BOOL sql_config_data_source_impl(
                     if (pA && !tt_code_callable(reinterpret_cast<const void *>(pA))) pA = nullptr;
                 }
 
-                tt::GuestScratch<WCHAR[512]> gs;
+                std::optional<tt::GuestScratch<WCHAR[512]>> gs;
                 LPCWSTR call_drv_w = guest_drv_w;
                 LPCWSTR call_attrs_w = guest_attrs_w;
                 LPCSTR call_drv_a = nullptr;
@@ -4718,9 +4719,12 @@ static BOOL sql_config_data_source_impl(
                     size_t attr_chars = has_attrs ? (attr_w.size() + 1) : 0;
                     size_t total_chars = drv_chars + attr_chars;
                     WCHAR *dst = nullptr;
-                    if (total_chars <= 512 && gs) {
-                        dst = *gs.get();
-                        if (gs.heap) { u->guest_buf = gs.ptr; gs.heap = false; }
+                    if (total_chars <= 512) {
+                        gs.emplace();
+                        if (*gs) {
+                            dst = *gs->get();
+                            if (gs->heap) { u->guest_buf = gs->ptr; gs->heap = false; }
+                        }
                     } else if (total_chars <= (1u << 20)) {
                         dst = static_cast<WCHAR *>(tt_heap_alloc(total_chars * sizeof(WCHAR), false));
                         u->guest_buf = dst;
@@ -4745,9 +4749,12 @@ static BOOL sql_config_data_source_impl(
                     size_t attr_bytes = attr_a.size() + 1;
                     size_t total_bytes = drv_bytes + attr_bytes;
                     char *dst = nullptr;
-                    if (total_bytes <= sizeof(gs.local) && gs) {
-                        dst = reinterpret_cast<char *>(*gs.get());
-                        if (gs.heap) { u->guest_buf = gs.ptr; gs.heap = false; }
+                    if (total_bytes <= sizeof(WCHAR[512])) {
+                        gs.emplace();
+                        if (*gs) {
+                            dst = reinterpret_cast<char *>(*gs->get());
+                            if (gs->heap) { u->guest_buf = gs->ptr; gs->heap = false; }
+                        }
                     } else if (total_bytes <= (1u << 20)) {
                         dst = static_cast<char *>(tt_heap_alloc(total_bytes, false));
                         u->guest_buf = dst;
@@ -4876,7 +4883,9 @@ static WINAPI BOOL tt_SQLConfigDataSource(HWND hwndParent, WORD fRequest, LPCSTR
         inst_push_error(ODBC_ERROR_INVALID_STR_, u"Invalid attribute string");
         return FALSE;
     }
-    return sql_config_data_source_impl(hwndParent, fRequest, a_to_u16(drv), lpszAttributes != nullptr,
+    std::u16string wdrv = a_to_u16(drv);
+    drv.clear(); drv.shrink_to_fit();
+    return sql_config_data_source_impl(hwndParent, fRequest, std::move(wdrv), lpszAttributes != nullptr,
         std::move(attrs), nullptr, nullptr);
 }
 
