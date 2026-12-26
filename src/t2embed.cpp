@@ -368,7 +368,7 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     ULONG perm = sfnt_embed_type(sfnt, sfnt_len);
     if (perm == EMBED_NOEMBEDDING_) {
         free_raw();
-        *pulPrivStatus = perm;
+        if (!tt_poke(pulPrivStatus, perm)) return 0x0013;
         return T2_E_PERMISSIONSINVALID;
     }
 
@@ -398,10 +398,22 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
         delete ef;
         return T2_E_NOTATRUETYPEFONT;
     }
+    auto rollback_ef = [&]() {
+        UI("gdi32", RemoveFontMemResourceEx, BOOL (WINAPI *)(HANDLE));
+        if (ef->gdi_res && RemoveFontMemResourceEx_) RemoveFontMemResourceEx_(ef->gdi_res);
+        delete ef;
+    };
+    ULONG zero_status = 0;
+    if (!tt_poke(pulPrivStatus, perm) || !tt_poke(pulStatus, zero_status)) {
+        rollback_ef();
+        return 0x0013;
+    }
     { tt::ScopedLock g(t2_mu); t2_fonts.insert(ef); }
-    *phFontReference = (HANDLE)ef;
-    *pulPrivStatus = perm;
-    *pulStatus = 0;
+    if (!tt_poke(phFontReference, (HANDLE)ef)) {
+        { tt::ScopedLock g(t2_mu); t2_fonts.erase(ef); }
+        rollback_ef();
+        return 0x0013;
+    }
     return T2_E_NONE;
 }
 
@@ -605,8 +617,9 @@ static WINAPI LONG tt_TTGetEmbeddedFontInfo(ULONG ulFlags, ULONG *pulPrivStatus,
     if (!extract_sfnt_payload((const uint8_t *)raw->data(), raw->size(), &sfnt, &sfnt_len)) { free_raw(); return T2_E_NOTATRUETYPEFONT; }
     ULONG perm = sfnt_embed_type(sfnt, sfnt_len);
     free_raw();
-    *pulPrivStatus = perm;
-    *pulStatus = 0;
+    ULONG zero_status = 0;
+    if (!tt_poke(pulPrivStatus, perm)) return T2_E_PERMISSIONSINVALID;
+    if (!tt_poke(pulStatus, zero_status)) return T2_E_INVALIDPARAM;
     return T2_E_NONE;
 }
 
@@ -698,12 +711,15 @@ static CDECL ULONG tt_CreateFontPackage(const unsigned char *src, const ULONG sr
     unsigned char *out = nullptr;
     { tt::AppCall ac; out = (unsigned char *)allocfn(pkg_len); }
     if (!out || !tt_mem_writable(out, pkg_len)) { ex_undo.end(); free(extracted); return FS_ERR_MEM; }
-    memcpy(out, pkg_src, pkg_len);
+    bool copied = tt_poke_copy(out, pkg_src, pkg_len);
     ex_undo.end();
     free(extracted);
-    *dest = out;
-    *dest_len = (ULONG)pkg_len;
-    *written = (ULONG)pkg_len;
+    ULONG out_len = (ULONG)pkg_len;
+    if (!copied || !tt_poke(dest_len, out_len) || !tt_poke(written, out_len) || !tt_poke(dest, out)) {
+        cfp_free_t freefn = (cfp_free_t)freeproc_p;
+        { tt::AppCall ac; freefn(out); }
+        return FS_ERR_GENERIC;
+    }
     return 0; /* NO_ERROR */
 }
 

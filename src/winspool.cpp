@@ -495,6 +495,14 @@ static void merge_devmode(tt_devmodew *dm, const tt_devmodew *in)
     if (f & DM_TTOPTION && in->dmTTOption >= 1 && in->dmTTOption <= 4) dm->dmTTOption = in->dmTTOption;
     if (f & DM_COLLATE && (in->dmCollate == 0 || in->dmCollate == 1)) dm->dmCollate = in->dmCollate;
 }
+bool tt_printer_merge_devmode(const WCHAR *name, const tt_devmodew *in, tt_devmodew *out)
+{
+    tt_printer_desc p;
+    if (!tt_printer_find(name, &p)) return false;
+    if (!tt_ext_default_devmode(p.name, out)) default_devmode(p, out);
+    if (in) merge_devmode(out, in);
+    return true;
+}
 bool tt_printer_devmode(const WCHAR *name, const void *in, bool wide, tt_devmodew *out)
 {
     tt_printer_desc p;
@@ -1005,7 +1013,7 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
         if (dp && dp->pDevMode && !copy_raw_devmode(dp->pDevMode, wide, &raw_dm)) {
             delete h; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
         }
-        if (!*name || !tt_printer_devmode(name, dp ? dp->pDevMode : nullptr, wide, &h->dm) || !tt_printer_find(name, &h->p)) {
+        if (!*name || !tt_printer_merge_devmode(name, (dp && dp->pDevMode) ? &raw_dm : nullptr, &h->dm) || !tt_printer_find(name, &h->p)) {
             DWORD err = tt_get_last_error();
             delete h;
             tt_set_last_error(err == ERROR_INVALID_PARAMETER ? ERROR_INVALID_PARAMETER : ERROR_INVALID_PRINTER_NAME_);
@@ -1834,11 +1842,12 @@ bool tt_ws_reset_handle(HANDLE hp, const void *devmode, bool wide)
     handle_use h(hp);
     if (!h) return false;
     if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
-    tt_devmodew dm;
-    if (!tt_printer_devmode(h->p.name.c_str(), devmode, wide, &dm)) default_devmode(h->p, &dm);
+    tt_devmodew raw_dm = {}, dm = {};
+    bool ok_dm = devmode && copy_raw_devmode(devmode, wide, &raw_dm);
+    if (!tt_printer_merge_devmode(h->p.name.c_str(), ok_dm ? &raw_dm : nullptr, &dm)) default_devmode(h->p, &dm);
     h->dm = dm;
-    h->has_def_dm = (devmode != nullptr);
-    copy_raw_devmode(devmode, wide, &h->def_dm);
+    h->has_def_dm = ok_dm;
+    h->def_dm = raw_dm;
     return true;
 }
 bool tt_ws_update_handle_desc(HANDLE hp, const tt_printer_desc &desc, const tt_devmodew *dm)

@@ -7,17 +7,14 @@
  */
 #include "wic.h"
 #include "com_server.h"
-#include "util/code_ptr.h"
+#include "util/com_slots.h"
 #include <new>
 
 namespace {
 
 inline bool wic_iface_valid(const void *iface, size_t slot)
 {
-    if (!iface || !tt_mem_readable(iface, sizeof(void *))) return false;
-    const void *const *vtable = *(const void *const *const *)iface;
-    if (!vtable || !tt_mem_readable(vtable, (slot + 1) * sizeof(void *))) return false;
-    return tt_code_callable(vtable[slot]);
+    return tt_probe_com_slots(iface, { slot }, false);
 }
 
 inline bool wic_probe_out(void *p, size_t sz)
@@ -72,12 +69,14 @@ static WINAPI HRESULT tt_IEnumString_Next_WIC_Proxy(IEnumString_ *iface, ULONG c
     if (!wic_iface_valid(iface, 3)) return E_INVALIDARG;
     if (!wic_probe_opt_arr_w(rgelt, celt, sizeof(WCHAR *))) return E_INVALIDARG;
     if (!wic_probe_opt_out(pceltFetched, sizeof(ULONG))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Next(celt, rgelt, pceltFetched);
 }
 
 static WINAPI HRESULT tt_IEnumString_Reset_WIC_Proxy(IEnumString_ *iface)
 {
     if (!wic_iface_valid(iface, 5)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Reset();
 }
 
@@ -86,6 +85,7 @@ static WINAPI HRESULT tt_IPropertyBag2_Write_Proxy(IPropertyBag2_ *iface, ULONG 
     if (!wic_iface_valid(iface, 4)) return E_INVALIDARG;
     if (!wic_probe_arr_r(ppropbag, cProperties, sizeof(PROPBAG2_))) return E_INVALIDARG;
     if (!wic_probe_arr_r(pvarValue, cProperties, sizeof(VARIANT_))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Write(cProperties, ppropbag, pvarValue);
 }
 
@@ -95,6 +95,7 @@ static WINAPI HRESULT tt_IWICBitmapClipper_Initialize_Proxy(IWICBitmapClipper_ *
 {
     if (!wic_iface_valid(iface, 8)) return E_INVALIDARG;
     if (prc && !tt_mem_readable(prc, sizeof(WICRect))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Initialize(pISource, prc);
 }
 
@@ -103,6 +104,7 @@ static WINAPI HRESULT tt_IWICBitmapClipper_Initialize_Proxy(IWICBitmapClipper_ *
 static WINAPI HRESULT tt_IWICBitmapCodecInfo_GetContainerFormat_Proxy(IWICBitmapCodecInfo_ *iface, GUID *pguidContainerFormat)
 {
     if (!wic_iface_valid(iface, 11) || !wic_probe_out(pguidContainerFormat, sizeof(GUID))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetContainerFormat(pguidContainerFormat);
 }
 
@@ -112,6 +114,7 @@ static WINAPI HRESULT tt_IWICBitmapCodecInfo_GetDeviceManufacturer_Proxy(IWICBit
     if (!wic_iface_valid(iface, 14) || !wic_probe_opt_arr_w(wzDeviceManufacturer, cchDeviceManufacturer, sizeof(WCHAR)) ||
         !wic_probe_opt_out(pcchActual, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetDeviceManufacturer(cchDeviceManufacturer, wzDeviceManufacturer, pcchActual);
 }
 
@@ -121,6 +124,7 @@ static WINAPI HRESULT tt_IWICBitmapCodecInfo_GetDeviceModels_Proxy(IWICBitmapCod
     if (!wic_iface_valid(iface, 15) || !wic_probe_opt_arr_w(wzDeviceModels, cchDeviceModels, sizeof(WCHAR)) ||
         !wic_probe_opt_out(pcchActual, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetDeviceModels(cchDeviceModels, wzDeviceModels, pcchActual);
 }
 
@@ -130,6 +134,7 @@ static WINAPI HRESULT tt_IWICBitmapCodecInfo_GetMimeTypes_Proxy(IWICBitmapCodecI
     if (!wic_iface_valid(iface, 16) || !wic_probe_opt_arr_w(wzMimeTypes, cchMimeTypes, sizeof(WCHAR)) ||
         !wic_probe_opt_out(pcchActual, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetMimeTypes(cchMimeTypes, wzMimeTypes, pcchActual);
 }
 
@@ -139,24 +144,28 @@ static WINAPI HRESULT tt_IWICBitmapCodecInfo_GetFileExtensions_Proxy(IWICBitmapC
     if (!wic_iface_valid(iface, 17) || !wic_probe_opt_arr_w(wzFileExtensions, cchFileExtensions, sizeof(WCHAR)) ||
         !wic_probe_opt_out(pcchActual, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetFileExtensions(cchFileExtensions, wzFileExtensions, pcchActual);
 }
 
 static WINAPI HRESULT tt_IWICBitmapCodecInfo_DoesSupportAnimation_Proxy(IWICBitmapCodecInfo_ *iface, BOOL *pfSupportAnimation)
 {
     if (!wic_iface_valid(iface, 18) || !wic_probe_out(pfSupportAnimation, sizeof(BOOL))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->DoesSupportAnimation(pfSupportAnimation);
 }
 
 static WINAPI HRESULT tt_IWICBitmapCodecInfo_DoesSupportLossless_Proxy(IWICBitmapCodecInfo_ *iface, BOOL *pfSupportLossless)
 {
     if (!wic_iface_valid(iface, 20) || !wic_probe_out(pfSupportLossless, sizeof(BOOL))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->DoesSupportLossless(pfSupportLossless);
 }
 
 static WINAPI HRESULT tt_IWICBitmapCodecInfo_DoesSupportMultiframe_Proxy(IWICBitmapCodecInfo_ *iface, BOOL *pfSupportMultiframe)
 {
     if (!wic_iface_valid(iface, 21) || !wic_probe_out(pfSupportMultiframe, sizeof(BOOL))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->DoesSupportMultiframe(pfSupportMultiframe);
 }
 
@@ -165,12 +174,14 @@ static WINAPI HRESULT tt_IWICBitmapCodecInfo_DoesSupportMultiframe_Proxy(IWICBit
 static WINAPI HRESULT tt_IWICBitmapDecoder_GetDecoderInfo_Proxy(IWICBitmapDecoder_ *iface, IWICBitmapDecoderInfo_ **ppIDecoderInfo)
 {
     if (!wic_iface_valid(iface, 6) || !wic_probe_out(ppIDecoderInfo, sizeof(*ppIDecoderInfo))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetDecoderInfo(ppIDecoderInfo);
 }
 
 static WINAPI HRESULT tt_IWICBitmapDecoder_CopyPalette_Proxy(IWICBitmapDecoder_ *iface, IWICPalette_ *pIPalette)
 {
     if (!wic_iface_valid(iface, 7)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->CopyPalette(pIPalette);
 }
 
@@ -178,12 +189,14 @@ static WINAPI HRESULT tt_IWICBitmapDecoder_GetMetadataQueryReader_Proxy(IWICBitm
                                                                         IWICMetadataQueryReader_ **ppIMetadataQueryReader)
 {
     if (!wic_iface_valid(iface, 8) || !wic_probe_out(ppIMetadataQueryReader, sizeof(*ppIMetadataQueryReader))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetMetadataQueryReader(ppIMetadataQueryReader);
 }
 
 static WINAPI HRESULT tt_IWICBitmapDecoder_GetPreview_Proxy(IWICBitmapDecoder_ *iface, IWICBitmapSource_ **ppIBitmapSource)
 {
     if (!wic_iface_valid(iface, 9) || !wic_probe_out(ppIBitmapSource, sizeof(*ppIBitmapSource))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetPreview(ppIBitmapSource);
 }
 
@@ -193,24 +206,28 @@ static WINAPI HRESULT tt_IWICBitmapDecoder_GetColorContexts_Proxy(IWICBitmapDeco
     if (!wic_iface_valid(iface, 10) || !wic_probe_opt_arr_w(ppIColorContexts, cCount, sizeof(IWICColorContext_ *)) ||
         !wic_probe_opt_out(pcActualCount, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetColorContexts(cCount, ppIColorContexts, pcActualCount);
 }
 
 static WINAPI HRESULT tt_IWICBitmapDecoder_GetThumbnail_Proxy(IWICBitmapDecoder_ *iface, IWICBitmapSource_ **ppIThumbnail)
 {
     if (!wic_iface_valid(iface, 11) || !wic_probe_out(ppIThumbnail, sizeof(*ppIThumbnail))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetThumbnail(ppIThumbnail);
 }
 
 static WINAPI HRESULT tt_IWICBitmapDecoder_GetFrameCount_Proxy(IWICBitmapDecoder_ *iface, UINT *pCount)
 {
     if (!wic_iface_valid(iface, 12) || !wic_probe_out(pCount, sizeof(UINT))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetFrameCount(pCount);
 }
 
 static WINAPI HRESULT tt_IWICBitmapDecoder_GetFrame_Proxy(IWICBitmapDecoder_ *iface, UINT index, IWICBitmapFrameDecode_ **ppIBitmapFrame)
 {
     if (!wic_iface_valid(iface, 13) || !wic_probe_out(ppIBitmapFrame, sizeof(*ppIBitmapFrame))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetFrame(index, ppIBitmapFrame);
 }
 
@@ -219,24 +236,28 @@ static WINAPI HRESULT tt_IWICBitmapDecoder_GetFrame_Proxy(IWICBitmapDecoder_ *if
 static WINAPI HRESULT tt_IWICBitmapEncoder_Initialize_Proxy(IWICBitmapEncoder_ *iface, IStream_ *pIStream, DWORD cacheOption)
 {
     if (!wic_iface_valid(iface, 3)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Initialize(pIStream, cacheOption);
 }
 
 static WINAPI HRESULT tt_IWICBitmapEncoder_GetEncoderInfo_Proxy(IWICBitmapEncoder_ *iface, IWICBitmapEncoderInfo_ **ppIEncoderInfo)
 {
     if (!wic_iface_valid(iface, 5) || !wic_probe_out(ppIEncoderInfo, sizeof(*ppIEncoderInfo))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetEncoderInfo(ppIEncoderInfo);
 }
 
 static WINAPI HRESULT tt_IWICBitmapEncoder_SetPalette_Proxy(IWICBitmapEncoder_ *iface, IWICPalette_ *pIPalette)
 {
     if (!wic_iface_valid(iface, 7)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->SetPalette(pIPalette);
 }
 
 static WINAPI HRESULT tt_IWICBitmapEncoder_SetThumbnail_Proxy(IWICBitmapEncoder_ *iface, IWICBitmapSource_ *pIThumbnail)
 {
     if (!wic_iface_valid(iface, 8)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->SetThumbnail(pIThumbnail);
 }
 
@@ -246,12 +267,14 @@ static WINAPI HRESULT tt_IWICBitmapEncoder_CreateNewFrame_Proxy(IWICBitmapEncode
     if (!wic_iface_valid(iface, 10) || !wic_probe_out(ppIFrameEncode, sizeof(*ppIFrameEncode)) ||
         !wic_probe_opt_out(ppIEncoderOptions, sizeof(*ppIEncoderOptions)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->CreateNewFrame(ppIFrameEncode, ppIEncoderOptions);
 }
 
 static WINAPI HRESULT tt_IWICBitmapEncoder_Commit_Proxy(IWICBitmapEncoder_ *iface)
 {
     if (!wic_iface_valid(iface, 11)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Commit();
 }
 
@@ -259,6 +282,7 @@ static WINAPI HRESULT tt_IWICBitmapEncoder_GetMetadataQueryWriter_Proxy(IWICBitm
                                                                         IWICMetadataQueryWriter_ **ppIMetadataQueryWriter)
 {
     if (!wic_iface_valid(iface, 12) || !wic_probe_out(ppIMetadataQueryWriter, sizeof(*ppIMetadataQueryWriter))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetMetadataQueryWriter(ppIMetadataQueryWriter);
 }
 
@@ -267,6 +291,7 @@ static WINAPI HRESULT tt_IWICBitmapEncoder_GetMetadataQueryWriter_Proxy(IWICBitm
 static WINAPI HRESULT tt_IWICBitmapFlipRotator_Initialize_Proxy(IWICBitmapFlipRotator_ *iface, IWICBitmapSource_ *pISource, DWORD options)
 {
     if (!wic_iface_valid(iface, 8)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Initialize(pISource, options);
 }
 
@@ -276,6 +301,7 @@ static WINAPI HRESULT tt_IWICBitmapFrameDecode_GetMetadataQueryReader_Proxy(IWIC
                                                                             IWICMetadataQueryReader_ **ppIMetadataQueryReader)
 {
     if (!wic_iface_valid(iface, 8) || !wic_probe_out(ppIMetadataQueryReader, sizeof(*ppIMetadataQueryReader))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetMetadataQueryReader(ppIMetadataQueryReader);
 }
 
@@ -285,12 +311,14 @@ static WINAPI HRESULT tt_IWICBitmapFrameDecode_GetColorContexts_Proxy(IWICBitmap
     if (!wic_iface_valid(iface, 9) || !wic_probe_opt_arr_w(ppIColorContexts, cCount, sizeof(IWICColorContext_ *)) ||
         !wic_probe_opt_out(pcActualCount, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetColorContexts(cCount, ppIColorContexts, pcActualCount);
 }
 
 static WINAPI HRESULT tt_IWICBitmapFrameDecode_GetThumbnail_Proxy(IWICBitmapFrameDecode_ *iface, IWICBitmapSource_ **ppIThumbnail)
 {
     if (!wic_iface_valid(iface, 10) || !wic_probe_out(ppIThumbnail, sizeof(*ppIThumbnail))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetThumbnail(ppIThumbnail);
 }
 
@@ -299,18 +327,21 @@ static WINAPI HRESULT tt_IWICBitmapFrameDecode_GetThumbnail_Proxy(IWICBitmapFram
 static WINAPI HRESULT tt_IWICBitmapFrameEncode_Initialize_Proxy(IWICBitmapFrameEncode_ *iface, IPropertyBag2_ *pIEncoderOptions)
 {
     if (!wic_iface_valid(iface, 3)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Initialize(pIEncoderOptions);
 }
 
 static WINAPI HRESULT tt_IWICBitmapFrameEncode_SetSize_Proxy(IWICBitmapFrameEncode_ *iface, UINT uiWidth, UINT uiHeight)
 {
     if (!wic_iface_valid(iface, 4)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->SetSize(uiWidth, uiHeight);
 }
 
 static WINAPI HRESULT tt_IWICBitmapFrameEncode_SetResolution_Proxy(IWICBitmapFrameEncode_ *iface, double dpiX, double dpiY)
 {
     if (!wic_iface_valid(iface, 5)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->SetResolution(dpiX, dpiY);
 }
 
@@ -318,12 +349,14 @@ static WINAPI HRESULT tt_IWICBitmapFrameEncode_SetColorContexts_Proxy(IWICBitmap
                                                                       IWICColorContext_ **ppIColorContext)
 {
     if (!wic_iface_valid(iface, 7) || !wic_probe_arr_r(ppIColorContext, cCount, sizeof(IWICColorContext_ *))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->SetColorContexts(cCount, ppIColorContext);
 }
 
 static WINAPI HRESULT tt_IWICBitmapFrameEncode_SetThumbnail_Proxy(IWICBitmapFrameEncode_ *iface, IWICBitmapSource_ *pIThumbnail)
 {
     if (!wic_iface_valid(iface, 9)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->SetThumbnail(pIThumbnail);
 }
 
@@ -340,6 +373,7 @@ static WINAPI HRESULT tt_IWICBitmapFrameEncode_WriteSource_Proxy(IWICBitmapFrame
 static WINAPI HRESULT tt_IWICBitmapFrameEncode_Commit_Proxy(IWICBitmapFrameEncode_ *iface)
 {
     if (!wic_iface_valid(iface, 12)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Commit();
 }
 
@@ -347,6 +381,7 @@ static WINAPI HRESULT tt_IWICBitmapFrameEncode_GetMetadataQueryWriter_Proxy(IWIC
                                                                             IWICMetadataQueryWriter_ **ppIMetadataQueryWriter)
 {
     if (!wic_iface_valid(iface, 13) || !wic_probe_out(ppIMetadataQueryWriter, sizeof(*ppIMetadataQueryWriter))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetMetadataQueryWriter(ppIMetadataQueryWriter);
 }
 
@@ -355,6 +390,7 @@ static WINAPI HRESULT tt_IWICBitmapFrameEncode_GetMetadataQueryWriter_Proxy(IWIC
 static WINAPI HRESULT tt_IWICBitmapLock_GetStride_Proxy(IWICBitmapLock_ *iface, UINT *pcbStride)
 {
     if (!wic_iface_valid(iface, 4) || !wic_probe_out(pcbStride, sizeof(UINT))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetStride(pcbStride);
 }
 
@@ -362,6 +398,7 @@ static WINAPI HRESULT tt_IWICBitmapLock_GetDataPointer_STA_Proxy(IWICBitmapLock_
 {
     if (!wic_iface_valid(iface, 5) || !wic_probe_out(pcbBufferSize, sizeof(UINT)) || !wic_probe_out(ppbData, sizeof(*ppbData)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetDataPointer(pcbBufferSize, ppbData);
 }
 
@@ -371,6 +408,7 @@ static WINAPI HRESULT tt_IWICBitmapScaler_Initialize_Proxy(IWICBitmapScaler_ *if
                                                            UINT uiWidth, UINT uiHeight, DWORD mode)
 {
     if (!wic_iface_valid(iface, 8)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Initialize(pISource, uiWidth, uiHeight, mode);
 }
 
@@ -380,12 +418,14 @@ static WINAPI HRESULT tt_IWICBitmapSource_GetSize_Proxy(IWICBitmapSource_ *iface
 {
     if (!wic_iface_valid(iface, 3) || !wic_probe_out(puiWidth, sizeof(UINT)) || !wic_probe_out(puiHeight, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetSize(puiWidth, puiHeight);
 }
 
 static WINAPI HRESULT tt_IWICBitmapSource_GetPixelFormat_Proxy(IWICBitmapSource_ *iface, GUID *pPixelFormat)
 {
     if (!wic_iface_valid(iface, 4) || !wic_probe_out(pPixelFormat, sizeof(GUID))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetPixelFormat(pPixelFormat);
 }
 
@@ -393,12 +433,14 @@ static WINAPI HRESULT tt_IWICBitmapSource_GetResolution_Proxy(IWICBitmapSource_ 
 {
     if (!wic_iface_valid(iface, 5) || !wic_probe_out(pDpiX, sizeof(double)) || !wic_probe_out(pDpiY, sizeof(double)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetResolution(pDpiX, pDpiY);
 }
 
 static WINAPI HRESULT tt_IWICBitmapSource_CopyPalette_Proxy(IWICBitmapSource_ *iface, IWICPalette_ *pIPalette)
 {
     if (!wic_iface_valid(iface, 6)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->CopyPalette(pIPalette);
 }
 
@@ -408,6 +450,7 @@ static WINAPI HRESULT tt_IWICBitmapSource_CopyPixels_Proxy(IWICBitmapSource_ *if
     if (!wic_iface_valid(iface, 7)) return E_INVALIDARG;
     if (prc && !tt_mem_readable(prc, sizeof(WICRect))) return E_INVALIDARG;
     if (cbBufferSize && (!pbBuffer || !tt_mem_writable(pbBuffer, cbBufferSize))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->CopyPixels(prc, cbStride, cbBufferSize, pbBuffer);
 }
 
@@ -417,18 +460,21 @@ static WINAPI HRESULT tt_IWICBitmap_Lock_Proxy(IWICBitmap_ *iface, const WICRect
 {
     if (!wic_iface_valid(iface, 8) || !wic_probe_out(ppILock, sizeof(*ppILock))) return E_INVALIDARG;
     if (prcLock && !tt_mem_readable(prcLock, sizeof(WICRect))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Lock(prcLock, flags, ppILock);
 }
 
 static WINAPI HRESULT tt_IWICBitmap_SetPalette_Proxy(IWICBitmap_ *iface, IWICPalette_ *pIPalette)
 {
     if (!wic_iface_valid(iface, 9)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->SetPalette(pIPalette);
 }
 
 static WINAPI HRESULT tt_IWICBitmap_SetResolution_Proxy(IWICBitmap_ *iface, double dpiX, double dpiY)
 {
     if (!wic_iface_valid(iface, 10)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->SetResolution(dpiX, dpiY);
 }
 
@@ -437,6 +483,7 @@ static WINAPI HRESULT tt_IWICBitmap_SetResolution_Proxy(IWICBitmap_ *iface, doub
 static WINAPI HRESULT tt_IWICColorContext_InitializeFromMemory_Proxy(IWICColorContext_ *iface, const BYTE *pbBuffer, UINT cbBufferSize)
 {
     if (!wic_iface_valid(iface, 4) || !wic_probe_arr_r(pbBuffer, cbBufferSize, 1)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->InitializeFromMemory(pbBuffer, cbBufferSize);
 }
 
@@ -449,6 +496,7 @@ static WINAPI HRESULT tt_IWICComponentFactory_CreateMetadataWriterFromReader_Pro
 {
     if (!wic_iface_valid(iface, 31) || !wic_probe_opt_guid_r(pguidVendor) || !wic_probe_out(ppIWriter, sizeof(*ppIWriter)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->CreateMetadataWriterFromReader(pIReader, pguidVendor, ppIWriter);
 }
 
@@ -457,6 +505,7 @@ static WINAPI HRESULT tt_IWICComponentFactory_CreateQueryWriterFromBlockWriter_P
                                                                                      IWICMetadataQueryWriter_ **ppIQueryWriter)
 {
     if (!wic_iface_valid(iface, 33) || !wic_probe_out(ppIQueryWriter, sizeof(*ppIQueryWriter))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->CreateQueryWriterFromBlockWriter(pIBlockWriter, ppIQueryWriter);
 }
 
@@ -465,6 +514,7 @@ static WINAPI HRESULT tt_IWICComponentFactory_CreateQueryWriterFromBlockWriter_P
 static WINAPI HRESULT tt_IWICComponentInfo_GetCLSID_Proxy(IWICComponentInfo_ *iface, GUID *pclsid)
 {
     if (!wic_iface_valid(iface, 4) || !wic_probe_out(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetCLSID(pclsid);
 }
 
@@ -473,6 +523,7 @@ static WINAPI HRESULT tt_IWICComponentInfo_GetAuthor_Proxy(IWICComponentInfo_ *i
     if (!wic_iface_valid(iface, 6) || !wic_probe_opt_arr_w(wzAuthor, cchAuthor, sizeof(WCHAR)) ||
         !wic_probe_opt_out(pcchActual, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetAuthor(cchAuthor, wzAuthor, pcchActual);
 }
 
@@ -481,6 +532,7 @@ static WINAPI HRESULT tt_IWICComponentInfo_GetVersion_Proxy(IWICComponentInfo_ *
     if (!wic_iface_valid(iface, 8) || !wic_probe_opt_arr_w(wzVersion, cchVersion, sizeof(WCHAR)) ||
         !wic_probe_opt_out(pcchActual, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetVersion(cchVersion, wzVersion, pcchActual);
 }
 
@@ -490,6 +542,7 @@ static WINAPI HRESULT tt_IWICComponentInfo_GetSpecVersion_Proxy(IWICComponentInf
     if (!wic_iface_valid(iface, 9) || !wic_probe_opt_arr_w(wzSpecVersion, cchSpecVersion, sizeof(WCHAR)) ||
         !wic_probe_opt_out(pcchActual, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetSpecVersion(cchSpecVersion, wzSpecVersion, pcchActual);
 }
 
@@ -499,6 +552,7 @@ static WINAPI HRESULT tt_IWICComponentInfo_GetFriendlyName_Proxy(IWICComponentIn
     if (!wic_iface_valid(iface, 10) || !wic_probe_opt_arr_w(wzFriendlyName, cchFriendlyName, sizeof(WCHAR)) ||
         !wic_probe_opt_out(pcchActual, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetFriendlyName(cchFriendlyName, wzFriendlyName, pcchActual);
 }
 
@@ -507,6 +561,7 @@ static WINAPI HRESULT tt_IWICComponentInfo_GetFriendlyName_Proxy(IWICComponentIn
 static WINAPI HRESULT tt_IWICFastMetadataEncoder_Commit_Proxy(IWICFastMetadataEncoder_ *iface)
 {
     if (!wic_iface_valid(iface, 3)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Commit();
 }
 
@@ -514,6 +569,7 @@ static WINAPI HRESULT tt_IWICFastMetadataEncoder_GetMetadataQueryWriter_Proxy(IW
                                                                               IWICMetadataQueryWriter_ **ppIMetadataQueryWriter)
 {
     if (!wic_iface_valid(iface, 4) || !wic_probe_out(ppIMetadataQueryWriter, sizeof(*ppIMetadataQueryWriter))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetMetadataQueryWriter(ppIMetadataQueryWriter);
 }
 
@@ -524,6 +580,7 @@ static WINAPI HRESULT tt_IWICFormatConverter_Initialize_Proxy(IWICFormatConverte
                                                               double alphaThresholdPercent, DWORD paletteTranslate)
 {
     if (!wic_iface_valid(iface, 8) || !wic_probe_guid_r(dstFormat)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Initialize(pISource, dstFormat, dither, pIPalette, alphaThresholdPercent, paletteTranslate);
 }
 
@@ -536,6 +593,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateDecoderFromFilename_Proxy(IWIC
     if (!wic_iface_valid(pFactory, 3) || !wic_probe_opt_wstr(wzFilename) || !wic_probe_opt_guid_r(pguidVendor) ||
         !wic_probe_out(ppIDecoder, sizeof(*ppIDecoder)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateDecoderFromFilename(wzFilename, pguidVendor, dwDesiredAccess, metadataOptions, ppIDecoder);
 }
 
@@ -545,6 +603,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateDecoderFromStream_Proxy(IWICIm
 {
     if (!wic_iface_valid(pFactory, 4) || !wic_probe_opt_guid_r(pguidVendor) || !wic_probe_out(ppIDecoder, sizeof(*ppIDecoder)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateDecoderFromStream(pIStream, pguidVendor, metadataOptions, ppIDecoder);
 }
 
@@ -554,6 +613,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateDecoderFromFileHandle_Proxy(IW
 {
     if (!wic_iface_valid(pFactory, 5) || !wic_probe_opt_guid_r(pguidVendor) || !wic_probe_out(ppIDecoder, sizeof(*ppIDecoder)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateDecoderFromFileHandle(hFile, pguidVendor, metadataOptions, ppIDecoder);
 }
 
@@ -562,6 +622,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateComponentInfo_Proxy(IWICImagin
 {
     if (!wic_iface_valid(pFactory, 6) || !wic_probe_guid_r(clsidComponent) || !wic_probe_out(ppIInfo, sizeof(*ppIInfo)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateComponentInfo(clsidComponent, ppIInfo);
 }
 
@@ -571,12 +632,14 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateEncoder_Proxy(IWICImagingFacto
     if (!wic_iface_valid(pFactory, 8) || !wic_probe_guid_r(guidContainerFormat) || !wic_probe_opt_guid_r(pguidVendor) ||
         !wic_probe_out(ppIEncoder, sizeof(*ppIEncoder)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateEncoder(guidContainerFormat, pguidVendor, ppIEncoder);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreatePalette_Proxy(IWICImagingFactory_ *pFactory, IWICPalette_ **ppIPalette)
 {
     if (!wic_iface_valid(pFactory, 9) || !wic_probe_out(ppIPalette, sizeof(*ppIPalette))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreatePalette(ppIPalette);
 }
 
@@ -584,18 +647,21 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateFormatConverter_Proxy(IWICImag
                                                                         IWICFormatConverter_ **ppIFormatConverter)
 {
     if (!wic_iface_valid(pFactory, 10) || !wic_probe_out(ppIFormatConverter, sizeof(*ppIFormatConverter))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateFormatConverter(ppIFormatConverter);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapScaler_Proxy(IWICImagingFactory_ *pFactory, IWICBitmapScaler_ **ppIBitmapScaler)
 {
     if (!wic_iface_valid(pFactory, 11) || !wic_probe_out(ppIBitmapScaler, sizeof(*ppIBitmapScaler))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateBitmapScaler(ppIBitmapScaler);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapClipper_Proxy(IWICImagingFactory_ *pFactory, IWICBitmapClipper_ **ppIBitmapClipper)
 {
     if (!wic_iface_valid(pFactory, 12) || !wic_probe_out(ppIBitmapClipper, sizeof(*ppIBitmapClipper))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateBitmapClipper(ppIBitmapClipper);
 }
 
@@ -603,18 +669,21 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapFlipRotator_Proxy(IWICIm
                                                                           IWICBitmapFlipRotator_ **ppIBitmapFlipRotator)
 {
     if (!wic_iface_valid(pFactory, 13) || !wic_probe_out(ppIBitmapFlipRotator, sizeof(*ppIBitmapFlipRotator))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateBitmapFlipRotator(ppIBitmapFlipRotator);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreateStream_Proxy(IWICImagingFactory_ *pFactory, IWICStream_ **ppIWICStream)
 {
     if (!wic_iface_valid(pFactory, 14) || !wic_probe_out(ppIWICStream, sizeof(*ppIWICStream))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateStream(ppIWICStream);
 }
 
 static WINAPI HRESULT tt_WICCreateColorContext_Proxy(IWICImagingFactory_ *iface, IWICColorContext_ **ppIWICColorContext)
 {
     if (!wic_iface_valid(iface, 15) || !wic_probe_out(ppIWICColorContext, sizeof(*ppIWICColorContext))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->CreateColorContext(ppIWICColorContext);
 }
 
@@ -623,6 +692,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmap_Proxy(IWICImagingFactor
 {
     if (!wic_iface_valid(pFactory, 17) || !wic_probe_guid_r(pixelFormat) || !wic_probe_out(ppIBitmap, sizeof(*ppIBitmap)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateBitmap(uiWidth, uiHeight, pixelFormat, option, ppIBitmap);
 }
 
@@ -630,6 +700,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapFromSource_Proxy(IWICIma
                                                                          DWORD option, IWICBitmap_ **ppIBitmap)
 {
     if (!wic_iface_valid(pFactory, 18) || !wic_probe_out(ppIBitmap, sizeof(*ppIBitmap))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateBitmapFromSource(piBitmapSource, option, ppIBitmap);
 }
 
@@ -640,6 +711,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapFromMemory_Proxy(IWICIma
     if (!wic_iface_valid(pFactory, 20) || !wic_probe_guid_r(pixelFormat) || !wic_probe_out(ppIBitmap, sizeof(*ppIBitmap)))
         return E_INVALIDARG;
     if (cbBufferSize && (!pbBuffer || !tt_mem_readable(pbBuffer, cbBufferSize))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateBitmapFromMemory(uiWidth, uiHeight, pixelFormat, cbStride, cbBufferSize, pbBuffer, ppIBitmap);
 }
 
@@ -647,12 +719,14 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapFromHBITMAP_Proxy(IWICIm
                                                                           DWORD options, IWICBitmap_ **ppIBitmap)
 {
     if (!wic_iface_valid(pFactory, 21) || !wic_probe_out(ppIBitmap, sizeof(*ppIBitmap))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateBitmapFromHBITMAP(hBitmap, hPalette, options, ppIBitmap);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapFromHICON_Proxy(IWICImagingFactory_ *pFactory, HICON hIcon, IWICBitmap_ **ppIBitmap)
 {
     if (!wic_iface_valid(pFactory, 22) || !wic_probe_out(ppIBitmap, sizeof(*ppIBitmap))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateBitmapFromHICON(hIcon, ppIBitmap);
 }
 
@@ -661,6 +735,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateFastMetadataEncoderFromDecoder
                                                                                        IWICFastMetadataEncoder_ **ppIFastEncoder)
 {
     if (!wic_iface_valid(pFactory, 24) || !wic_probe_out(ppIFastEncoder, sizeof(*ppIFastEncoder))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateFastMetadataEncoderFromDecoder(pIDecoder, ppIFastEncoder);
 }
 
@@ -669,6 +744,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateFastMetadataEncoderFromFrameDe
                                                                                            IWICFastMetadataEncoder_ **ppIFastEncoder)
 {
     if (!wic_iface_valid(pFactory, 25) || !wic_probe_out(ppIFastEncoder, sizeof(*ppIFastEncoder))) return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateFastMetadataEncoderFromFrameDecode(pIFrameDecoder, ppIFastEncoder);
 }
 
@@ -678,6 +754,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateQueryWriter_Proxy(IWICImagingF
     if (!wic_iface_valid(pFactory, 26) || !wic_probe_guid_r(guidMetadataFormat) || !wic_probe_opt_guid_r(pguidVendor) ||
         !wic_probe_out(ppIQueryWriter, sizeof(*ppIQueryWriter)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateQueryWriter(guidMetadataFormat, pguidVendor, ppIQueryWriter);
 }
 
@@ -689,6 +766,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateQueryWriterFromReader_Proxy(IW
     if (!wic_iface_valid(pFactory, 27) || !wic_probe_opt_guid_r(pguidVendor) ||
         !wic_probe_out(ppIQueryWriter, sizeof(*ppIQueryWriter)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return pFactory->CreateQueryWriterFromReader(pIQueryReader, pguidVendor, ppIQueryWriter);
 }
 
@@ -697,6 +775,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateQueryWriterFromReader_Proxy(IW
 static WINAPI HRESULT tt_IWICMetadataBlockReader_GetCount_Proxy(IWICMetadataBlockReader_ *iface, UINT *pcCount)
 {
     if (!wic_iface_valid(iface, 4) || !wic_probe_out(pcCount, sizeof(UINT))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetCount(pcCount);
 }
 
@@ -704,6 +783,7 @@ static WINAPI HRESULT tt_IWICMetadataBlockReader_GetReaderByIndex_Proxy(IWICMeta
                                                                         IWICMetadataReader_ **ppIMetadataReader)
 {
     if (!wic_iface_valid(iface, 5) || !wic_probe_out(ppIMetadataReader, sizeof(*ppIMetadataReader))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetReaderByIndex(nIndex, ppIMetadataReader);
 }
 
@@ -712,6 +792,7 @@ static WINAPI HRESULT tt_IWICMetadataBlockReader_GetReaderByIndex_Proxy(IWICMeta
 static WINAPI HRESULT tt_IWICMetadataQueryReader_GetContainerFormat_Proxy(IWICMetadataQueryReader_ *iface, GUID *pguidContainerFormat)
 {
     if (!wic_iface_valid(iface, 3) || !wic_probe_out(pguidContainerFormat, sizeof(GUID))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetContainerFormat(pguidContainerFormat);
 }
 
@@ -721,6 +802,7 @@ static WINAPI HRESULT tt_IWICMetadataQueryReader_GetLocation_Proxy(IWICMetadataQ
     if (!wic_iface_valid(iface, 4) || !wic_probe_opt_arr_w(wzNamespace, cchMaxLength, sizeof(WCHAR)) ||
         !wic_probe_opt_out(pcchActualLength, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetLocation(cchMaxLength, wzNamespace, pcchActualLength);
 }
 
@@ -729,12 +811,14 @@ static WINAPI HRESULT tt_IWICMetadataQueryReader_GetMetadataByName_Proxy(IWICMet
 {
     if (!wic_iface_valid(iface, 5) || !wic_probe_opt_wstr(wzName) || !wic_probe_opt_out(pvarValue, sizeof(PROPVARIANT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetMetadataByName(wzName, pvarValue);
 }
 
 static WINAPI HRESULT tt_IWICMetadataQueryReader_GetEnumerator_Proxy(IWICMetadataQueryReader_ *iface, IEnumString_ **ppIEnumString)
 {
     if (!wic_iface_valid(iface, 6) || !wic_probe_out(ppIEnumString, sizeof(*ppIEnumString))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetEnumerator(ppIEnumString);
 }
 
@@ -743,12 +827,14 @@ static WINAPI HRESULT tt_IWICMetadataQueryWriter_SetMetadataByName_Proxy(IWICMet
 {
     if (!wic_iface_valid(iface, 7) || !wic_probe_opt_wstr(wzName) || !pvarValue || !tt_mem_readable(pvarValue, sizeof(PROPVARIANT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->SetMetadataByName(wzName, pvarValue);
 }
 
 static WINAPI HRESULT tt_IWICMetadataQueryWriter_RemoveMetadataByName_Proxy(IWICMetadataQueryWriter_ *iface, LPCWSTR wzName)
 {
     if (!wic_iface_valid(iface, 8) || !wic_probe_opt_wstr(wzName)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->RemoveMetadataByName(wzName);
 }
 
@@ -757,12 +843,14 @@ static WINAPI HRESULT tt_IWICMetadataQueryWriter_RemoveMetadataByName_Proxy(IWIC
 static WINAPI HRESULT tt_IWICPalette_InitializePredefined_Proxy(IWICPalette_ *iface, DWORD ePaletteType, BOOL fAddTransparentColor)
 {
     if (!wic_iface_valid(iface, 3)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->InitializePredefined(ePaletteType, fAddTransparentColor);
 }
 
 static WINAPI HRESULT tt_IWICPalette_InitializeCustom_Proxy(IWICPalette_ *iface, WICColor *pColors, UINT colorCount)
 {
     if (!wic_iface_valid(iface, 4) || !wic_probe_arr_r(pColors, colorCount, sizeof(WICColor))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->InitializeCustom(pColors, colorCount);
 }
 
@@ -770,24 +858,28 @@ static WINAPI HRESULT tt_IWICPalette_InitializeFromBitmap_Proxy(IWICPalette_ *if
                                                                 UINT colorCount, BOOL fAddTransparentColor)
 {
     if (!wic_iface_valid(iface, 5)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->InitializeFromBitmap(pISurface, colorCount, fAddTransparentColor);
 }
 
 static WINAPI HRESULT tt_IWICPalette_InitializeFromPalette_Proxy(IWICPalette_ *iface, IWICPalette_ *pIPalette)
 {
     if (!wic_iface_valid(iface, 6)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->InitializeFromPalette(pIPalette);
 }
 
 static WINAPI HRESULT tt_IWICPalette_GetType_Proxy(IWICPalette_ *iface, DWORD *pePaletteType)
 {
     if (!wic_iface_valid(iface, 7) || !wic_probe_out(pePaletteType, sizeof(DWORD))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetType(pePaletteType);
 }
 
 static WINAPI HRESULT tt_IWICPalette_GetColorCount_Proxy(IWICPalette_ *iface, UINT *pcCount)
 {
     if (!wic_iface_valid(iface, 8) || !wic_probe_out(pcCount, sizeof(UINT))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetColorCount(pcCount);
 }
 
@@ -796,12 +888,14 @@ static WINAPI HRESULT tt_IWICPalette_GetColors_Proxy(IWICPalette_ *iface, UINT c
     if (!wic_iface_valid(iface, 9) || !wic_probe_opt_arr_w(pColors, colorCount, sizeof(WICColor)) ||
         !wic_probe_opt_out(pcActualColors, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetColors(colorCount, pColors, pcActualColors);
 }
 
 static WINAPI HRESULT tt_IWICPalette_HasAlpha_Proxy(IWICPalette_ *iface, BOOL *pfHasAlpha)
 {
     if (!wic_iface_valid(iface, 12) || !wic_probe_out(pfHasAlpha, sizeof(BOOL))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->HasAlpha(pfHasAlpha);
 }
 
@@ -810,12 +904,14 @@ static WINAPI HRESULT tt_IWICPalette_HasAlpha_Proxy(IWICPalette_ *iface, BOOL *p
 static WINAPI HRESULT tt_IWICPixelFormatInfo_GetBitsPerPixel_Proxy(IWICPixelFormatInfo2_ *iface, UINT *bpp)
 {
     if (!wic_iface_valid(iface, 13) || !wic_probe_out(bpp, sizeof(UINT))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetBitsPerPixel(bpp);
 }
 
 static WINAPI HRESULT tt_IWICPixelFormatInfo_GetChannelCount_Proxy(IWICPixelFormatInfo2_ *iface, UINT *count)
 {
     if (!wic_iface_valid(iface, 14) || !wic_probe_out(count, sizeof(UINT))) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetChannelCount(count);
 }
 
@@ -824,6 +920,7 @@ static WINAPI HRESULT tt_IWICPixelFormatInfo_GetChannelMask_Proxy(IWICPixelForma
 {
     if (!wic_iface_valid(iface, 15) || !wic_probe_opt_arr_w(buffer, buffer_size, 1) || !wic_probe_opt_out(actual, sizeof(UINT)))
         return E_INVALIDARG;
+    tt::AppCall app;
     return iface->GetChannelMask(channel, buffer_size, buffer, actual);
 }
 
@@ -832,12 +929,14 @@ static WINAPI HRESULT tt_IWICPixelFormatInfo_GetChannelMask_Proxy(IWICPixelForma
 static WINAPI HRESULT tt_IWICStream_InitializeFromIStream_Proxy(IWICStream_ *iface, IStream_ *pIStream)
 {
     if (!wic_iface_valid(iface, 14)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->InitializeFromIStream(pIStream);
 }
 
 static WINAPI HRESULT tt_IWICStream_InitializeFromMemory_Proxy(IWICStream_ *iface, BYTE *pbBuffer, DWORD cbBufferSize)
 {
     if (!wic_iface_valid(iface, 16) || !wic_probe_arr_r(pbBuffer, cbBufferSize, 1)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->InitializeFromMemory(pbBuffer, cbBufferSize);
 }
 
@@ -962,6 +1061,7 @@ static WINAPI HRESULT tt_IWICColorTransform_Initialize_Proxy(IWICColorTransform_
                                                              const GUID *pixelFmtDest)
 {
     if (!wic_iface_valid(iface, 8) || !wic_probe_guid_r(pixelFmtDest)) return E_INVALIDARG;
+    tt::AppCall app;
     return iface->Initialize(pIBitmapSource, pIContextSource, pIContextDest, pixelFmtDest);
 }
 

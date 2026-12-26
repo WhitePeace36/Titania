@@ -11,6 +11,7 @@
  *   - printui (1 export): PrintUIEntryW command-line printer administration.
  */
 #include "print_internal.h"
+extern bool tt_printer_merge_devmode(const WCHAR *name, const tt_devmodew *in, tt_devmodew *out);
 #include "fingerprint.h"
 #include "nls.h"
 #include "ui.h"
@@ -1425,7 +1426,8 @@ static bool read_devmode_safe(const void *p, bool wide, tt_devmodew *out)
     if (wide) {
         constexpr size_t min_sz = offsetof(tt_devmodew, dmFields) + 4;
         if (!tt_probe_read_range(p, min_sz, &st)) return false;
-        WORD dmsz = ((const tt_devmodew *)p)->dmSize;
+        WORD dmsz = 0;
+        memcpy(&dmsz, (const uint8_t *)p + offsetof(tt_devmodew, dmSize), sizeof(dmsz));
         if (dmsz < min_sz) return false;
         size_t copy_sz = dmsz < sizeof(tt_devmodew) ? dmsz : sizeof(tt_devmodew);
         if (!tt_probe_read_range(p, copy_sz, &st)) return false;
@@ -1437,7 +1439,8 @@ static bool read_devmode_safe(const void *p, bool wide, tt_devmodew *out)
     } else {
         constexpr size_t min_sz = offsetof(tt_devmodea, dmFields) + 4;
         if (!tt_probe_read_range(p, min_sz, &st)) return false;
-        WORD dmsz = ((const tt_devmodea *)p)->dmSize;
+        WORD dmsz = 0;
+        memcpy(&dmsz, (const uint8_t *)p + offsetof(tt_devmodea, dmSize), sizeof(dmsz));
         if (dmsz < min_sz) return false;
         size_t copy_sz = dmsz < sizeof(tt_devmodea) ? dmsz : sizeof(tt_devmodea);
         if (!tt_probe_read_range(p, copy_sz, &st)) return false;
@@ -1497,7 +1500,7 @@ static HANDLE add_printer_impl(const WCHAR *server, DWORD level, const void *inf
         s.dynamic_printers.push_back(d);
         s.default_devmodes.erase(lower_w(pname));   /* a re-added name starts from the driver's default */
     }
-    if (have_dm && tt_printer_devmode(pname.c_str(), &parsed, true, &dm)) set_default_devmode(pname, dm);
+    if (have_dm && tt_printer_merge_devmode(pname.c_str(), &parsed, &dm)) set_default_devmode(pname, dm);
     HANDLE h = nullptr;
     if (!tt_ws_open_printer_handle(d, &dm, &h)) return nullptr;
     tt_ext_notify_printer_change(pname.c_str(), 0x1 /* PRINTER_CHANGE_ADD_PRINTER */);
@@ -1560,7 +1563,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
         if (p2.Attributes) d.attributes = p2.Attributes;
         if (p2.pDevMode) {
             tt_devmodew parsed = {};
-            if (read_devmode_safe(p2.pDevMode, wide, &parsed) && tt_printer_devmode(d.name.c_str(), &parsed, true, &dm)) new_dm = true;
+            if (read_devmode_safe(p2.pDevMode, wide, &parsed) && tt_printer_merge_devmode(d.name.c_str(), &parsed, &dm)) new_dm = true;
         }
     } else if (level == 3) {
         if (!tt_probe_read_range(info, sizeof(void *), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
@@ -1581,7 +1584,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
         printer_info_8_ p8 = {}; memcpy(&p8, info, sizeof p8);
         if (p8.pDevMode) {
             tt_devmodew parsed = {};
-            if (read_devmode_safe(p8.pDevMode, wide, &parsed) && tt_printer_devmode(d.name.c_str(), &parsed, true, &dm)) new_dm = true;
+            if (read_devmode_safe(p8.pDevMode, wide, &parsed) && tt_printer_merge_devmode(d.name.c_str(), &parsed, &dm)) new_dm = true;
         }
     }
     /* Apply printer control command */

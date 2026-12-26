@@ -15465,3 +15465,12 @@ src/msi_package.cpp                  ^test_h16_urlmon_sh_1440\b
 src/shdocvw.cpp                      ^test_h16_urlmon_sh_1440\b
 src/d3dkmt.cpp                       ^test_h16_urlmon_sh_1440\b
 tests/test_h16_urlmon_sh_1440.c      ^test_h16_urlmon_sh_1440\b
+# test_h16k_wic_1440: Hunt-16 P5A WIC/Print/t2embed/usp10 (H16K-1/2/9/12/13)
+src/wic_proxy.cpp                    ^test_h16k_wic_1440\b
+src/wic_meta.cpp                     ^test_h16k_wic_1440\b
+src/wic_codecs.cpp                   ^test_h16k_wic_1440\b
+src/winspool.cpp                     ^test_h16k_wic_1440\b
+src/winspool_ext.cpp                 ^test_h16k_wic_1440\b
+src/t2embed.cpp                      ^test_h16k_wic_1440\b
+src/usp10.cpp                        ^test_h16k_wic_1440\b
+tests/test_h16k_wic_1440.c           ^test_h16k_wic_1440\b

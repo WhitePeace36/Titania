@@ -3018,14 +3018,16 @@ public:
     }
     HRESULT WINAPI MatchesPattern(IStream_ *s, BOOL *r) override
     {
-        if (!tt_probe_com_iface(s, 6, true) || !r) return E_INVALIDARG;
+        if (!tt_probe_com_iface(s, 6, true) || !r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICBitmapDecoderInfo_ *>(this));
         uint64_t pos = 0, np;
         { tt::AppCall app; s->Seek(0, 1, &pos); }
         BYTE head[16]; ULONG got = 0;
         HRESULT hr = wic_stream_head(s, head, sizeof head, &got);   /* bug: a Read of sizeof head crossed a short stream's end */
         { tt::AppCall app; s->Seek((int64_t)pos, 0, &np); }
         if (FAILED(hr)) return hr;
-        *r = wic_codec_matches(c, head, got);
+        BOOL matched = wic_codec_matches(c, head, got) ? TRUE : FALSE;
+        if (!tt_poke(r, matched)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI CreateInstance(IWICBitmapDecoder_ **d) override { if (!d) return E_INVALIDARG; return c->create((void **)d); }

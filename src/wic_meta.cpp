@@ -12,11 +12,13 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <new>
 #include <unordered_set>
@@ -274,55 +276,68 @@ struct SelfPin {
     SelfPin(const SelfPin &) = delete;
     SelfPin &operator=(const SelfPin &) = delete;
 };
-class EnumItems final : public tt::Com<EnumItems, IWICEnumMetadataItem_> {
-public:
-    IWICMetadataReader_ *owner; std::vector<wic_item> *items; size_t pos = 0;
-    EnumItems(IWICMetadataReader_ *o, std::vector<wic_item> *it) : owner(o), items(it) { o->AddRef(); }
-    ~EnumItems() { owner->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICEnumMetadataItem }); }
-    HRESULT WINAPI Next(ULONG n, PROPVARIANT *schema, PROPVARIANT *id, PROPVARIANT *val, ULONG *fetched) override
+struct StreamBox {
+    std::atomic<uint32_t> refs{1};
+    IStream_ *s;
+    explicit StreamBox(IStream_ *st) : s(st) {}
+    void retain() { refs.fetch_add(1, std::memory_order_relaxed); }
+    void release()
     {
-        if (!id || (n > 1 && !fetched)) return E_INVALIDARG;
-        ULONG k = 0;
-        for (; k < n && pos < items->size(); k++, pos++) {
-            HRESULT hr = S_OK;
-            if (schema) hr = wic_pv_copy(&schema[k], &(*items)[pos].schema);
-            if (SUCCEEDED(hr)) hr = wic_pv_copy(&id[k], &(*items)[pos].id);
-            else memset(&id[k], 0, sizeof id[k]);
-            if (SUCCEEDED(hr) && val) hr = wic_pv_copy(&val[k], &(*items)[pos].value);
-            else if (val) memset(&val[k], 0, sizeof val[k]);
-            if (FAILED(hr)) {
-                for (ULONG j = 0; j <= k; j++) {
-                    if (schema) wic_pv_clear(&schema[j]);
-                    wic_pv_clear(&id[j]);
-                    if (val) wic_pv_clear(&val[j]);
-                }
-                if (fetched) *fetched = 0;
-                return hr;
-            }
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            IStream_ *p = s;
+            delete this;
+            if (p) tt::com_release_safe(p);
         }
-        if (fetched) *fetched = k;
-        return k == n ? S_OK : S_FALSE;
-    }
-    HRESULT WINAPI Skip(ULONG n) override
-    {
-        size_t sz = items->size();
-        if (pos > sz) pos = sz;
-        size_t rem = sz - pos;
-        bool ok = (size_t)n <= rem;
-        pos += ok ? (size_t)n : rem;
-        return ok ? S_OK : S_FALSE;
-    }
-    HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
-    HRESULT WINAPI Clone(IWICEnumMetadataItem_ **out) override
-    {
-        if (!out) return E_INVALIDARG;
-        EnumItems *e = new (std::nothrow) EnumItems(owner, items);
-        if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
-        e->pos = pos; *out = e;
-        return S_OK;
     }
 };
+struct ItemRef {
+    std::atomic<uint32_t> refs{1};
+    wic_item it;
+    explicit ItemRef(const wic_item &x) : it(x) {}
+    void retain() { refs.fetch_add(1, std::memory_order_relaxed); }
+    void release()
+    {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            wic_item dead = it;
+            delete this;
+            wic_pv_clear(&dead.schema);
+            wic_pv_clear(&dead.id);
+            wic_pv_clear(&dead.value);
+        }
+    }
+};
+static void release_item_refs(std::vector<ItemRef *> &list)
+{
+    if (list.empty()) return;
+    auto *heap = new (std::nothrow) std::vector<ItemRef *>();
+    if (heap) {
+        heap->swap(list);
+        tt::UnwindUndo undo(heap, [](void *p) {
+            auto *v = (std::vector<ItemRef *> *)p;
+            while (!v->empty()) { ItemRef *r = v->back(); v->pop_back(); r->release(); }
+            delete v;
+        });
+        while (!heap->empty()) { ItemRef *r = heap->back(); heap->pop_back(); r->release(); }
+        undo.end();
+        delete heap;
+        return;
+    }
+    while (!list.empty()) { ItemRef *r = list.back(); list.pop_back(); r->release(); }
+}
+static bool push_item_ref(std::vector<ItemRef *> &dst, const wic_item &it)
+{
+    ItemRef *r = new (std::nothrow) ItemRef(it);
+    if (!r) {
+        wic_item dead = it;
+        wic_pv_clear(&dead.schema); wic_pv_clear(&dead.id); wic_pv_clear(&dead.value);
+        return false;
+    }
+    dst.push_back(r);
+    return true;
+}
+
+class MetaReader;
+class EnumItems;
 
 class MetaReader final : public tt::Com<MetaReader, IWICMetadataWriter_> {
 public:
@@ -349,67 +364,94 @@ public:
         HRESULT WINAPI GetStream(IStream_ **s) override
         {
             if (!s || !tt_mem_writable(s, sizeof(*s))) return E_INVALIDARG;
-            if (!outer->stream) return WINCODEC_ERR_STREAMNOTAVAILABLE;
+            SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(outer));
+            StreamBox *sb = nullptr;
+            uint64_t pos = 0;
+            {
+                tt::ScopedLock l(outer->mu);
+                sb = outer->stream_box;
+                if (sb) sb->retain();
+                pos = outer->load_pos;
+            }
+            if (!sb) return WINCODEC_ERR_STREAMNOTAVAILABLE;
+            tt::UnwindUndo sb_undo(sb, [](void *p) { ((StreamBox *)p)->release(); });
             *s = nullptr;
-            if (outer->load_pos <= (uint64_t)INT64_MAX && tt_probe_com_slots(outer->stream, { 5 })) {
+            IStream_ *st = sb->s;
+            if (pos <= (uint64_t)INT64_MAX && tt_probe_com_slots(st, { 5 })) {
                 uint64_t np = 0;
                 tt::AppCall app;
-                (void)outer->stream->Seek((int64_t)outer->load_pos, 0, &np);
+                (void)st->Seek((int64_t)pos, 0, &np);
             }
-            if (!tt::com_addref_safe(outer->stream)) return E_FAIL;
-            *s = outer->stream;
+            if (!tt::com_addref_safe(st)) { sb_undo.end(); sb->release(); return E_FAIL; }
+            if (!tt_poke(s, st)) {
+                tt::com_release_safe(st);
+                sb_undo.end();
+                sb->release();
+                return E_INVALIDARG;
+            }
+            sb_undo.end();
+            sb->release();
             return S_OK;
         }
         HRESULT WINAPI GetPersistOptions(DWORD *opts) override
         {
-            if (!opts) return E_INVALIDARG;
-            *opts = outer->persist_opts;
+            if (!opts || !tt_mem_writable(opts, sizeof(*opts))) return E_INVALIDARG;
+            DWORD v;
+            { tt::ScopedLock l(outer->mu); v = outer->persist_opts; }
+            *opts = v;
             return S_OK;
         }
         HRESULT WINAPI GetPreferredVendorGUID(GUID *g) override
         {
-            if (!g) return E_INVALIDARG;
-            *g = outer->vendor;
+            if (!g || !tt_mem_writable(g, sizeof(*g))) return E_INVALIDARG;
+            GUID v;
+            { tt::ScopedLock l(outer->mu); v = outer->vendor; }
+            *g = v;
             return S_OK;
         }
         HRESULT WINAPI RefreshStream() override { return S_OK; }
     };
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     PersistSub persist{this};
     StreamProvSub stream_prov{this};
     GUID fmt = {};
     GUID clsid = {};
     bool has_clsid = false;
     bool is_writer = false;
-    IStream_ *stream = nullptr;
+    StreamBox *stream_box = nullptr;
     uint64_t load_pos = 0;
     DWORD persist_opts = 0;
     GUID vendor = {};
-    std::vector<wic_item> items;
+    std::vector<ItemRef *> items;
     ~MetaReader()
     {
-        if (stream) tt::com_release_safe(stream);
-        for (auto &i : items) { wic_pv_clear(&i.schema); wic_pv_clear(&i.id); wic_pv_clear(&i.value); }
+        if (stream_box) stream_box->release();
+        release_item_refs(items);
     }
-    void clear_items()
+    bool set_initial_stream(IStream_ *st, uint64_t pos, DWORD opts)
     {
-        for (auto &i : items) { wic_pv_clear(&i.schema); wic_pv_clear(&i.id); wic_pv_clear(&i.value); }
-        items.clear();
+        StreamBox *nb = new (std::nothrow) StreamBox(st);
+        if (!nb) { tt::com_release_safe(st); return false; }
+        StreamBox *old = nullptr;
+        { tt::ScopedLock l(mu); old = stream_box; stream_box = nb; load_pos = pos; persist_opts = opts; }
+        if (old) old->release();
+        return true;
     }
-    void init_defaults()
+    void init_defaults_into(std::vector<ItemRef *> &dst)
     {
         auto add_w = [&](const char *name, PROPVARIANT v) {
             wic_item it; memset(&it, 0, sizeof it);
             WCHAR w[32]; int k = 0; for (; name[k] && k < 31; k++) w[k] = (WCHAR)name[k]; w[k] = 0;
-            it.id = wic_pv_wstr(w); it.value = v; items.push_back(it);
+            it.id = wic_pv_wstr(w); it.value = v; push_item_ref(dst, it);
         };
         auto add_u2 = [&](uint16_t id, PROPVARIANT v) {
             wic_item it; memset(&it, 0, sizeof it);
-            it.id = wic_pv_ui(VT_UI2, id); it.value = v; items.push_back(it);
+            it.id = wic_pv_ui(VT_UI2, id); it.value = v; push_item_ref(dst, it);
         };
         if (fmt == GUID_MetadataFormatUnknown) {
             wic_item it; memset(&it, 0, sizeof it);
             it.value = wic_pv_blob(VT_BLOB, nullptr, 0);
-            items.push_back(it);
+            push_item_ref(dst, it);
         } else if (fmt == GUID_MetadataFormatChunkgAMA) {
             add_w("ImageGamma", wic_pv_ui(VT_UI4, 45455));
         } else if (fmt == GUID_MetadataFormatChunkcHRM) {
@@ -447,31 +489,50 @@ public:
             add_u2(6, wic_pv_blob(VT_BLOB, nullptr, 0));
         }
     }
+    void init_defaults()
+    {
+        std::vector<ItemRef *> fresh, prev;
+        init_defaults_into(fresh);
+        { tt::ScopedLock l(mu); prev.swap(items); items.swap(fresh); items_gen++; }
+        release_item_refs(prev);
+    }
     HRESULT load_stream(IStream_ *s, const GUID *pv, DWORD opts)
     {
         if (s && !tt_probe_com_slots(s, { 3, 5 })) return E_INVALIDARG;
         if (pv && !tt_mem_readable(pv, sizeof(*pv))) return E_INVALIDARG;
+        GUID vend = pv ? *pv : GUID_VendorMicrosoft;
         SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
-        persist_opts = opts;
-        vendor = pv ? *pv : GUID_VendorMicrosoft;
-        clear_items();
+        std::vector<ItemRef *> old_items;
+        StreamBox *old_stream = nullptr;
+        {
+            tt::ScopedLock l(mu);
+            persist_opts = opts;
+            vendor = vend;
+            old_items.swap(items);
+            old_stream = stream_box;
+            stream_box = nullptr;
+            load_pos = 0;
+            items_gen++;
+        }
+        release_item_refs(old_items);
         if (!s) {
-            if (stream) { IStream_ *old = stream; stream = nullptr; tt::com_release_safe(old); }
+            if (old_stream) old_stream->release();
             init_defaults();
             return S_OK;
         }
-        IStream_ *old_stream = stream;
-        stream = nullptr;
-        tt::UnwindUndo old_undo(old_stream, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
-        struct StreamDrop { IStream_ *p; tt::UnwindUndo &u; ~StreamDrop() { u.end(); if (p) tt::com_release_safe(p); } } drop_old{ old_stream, old_undo };
+        tt::UnwindUndo old_undo(old_stream, [](void *p) { if (p) ((StreamBox *)p)->release(); });
+        struct StreamDrop { StreamBox *p; tt::UnwindUndo &u; ~StreamDrop() { u.end(); if (p) p->release(); } } drop_old{ old_stream, old_undo };
         if (!(opts & 0x00000004u /* WICPersistOptionNoCacheStream */)) {
             { tt::AppCall app; s->AddRef(); }
-            IStream_ *raced = stream;
-            stream = s;
-            if (raced) tt::com_release_safe(raced);
+            StreamBox *nb = new (std::nothrow) StreamBox(s);
+            if (!nb) { tt::com_release_safe(s); return E_OUTOFMEMORY; }
+            StreamBox *raced = nullptr;
+            { tt::ScopedLock l(mu); raced = stream_box; stream_box = nb; }
+            if (raced) raced->release();
         }
-        load_pos = 0;
-        { tt::AppCall app; (void)s->Seek(0, 1, &load_pos); }
+        uint64_t start_pos = 0;
+        { tt::AppCall app; (void)s->Seek(0, 1, &start_pos); }
+        { tt::ScopedLock l(mu); load_pos = start_pos; }
         /* Read from current stream position up to 16 MiB cap (untrusted input); keep buf_heap guarded across later AppCalls */
         auto *buf_heap = new (std::nothrow) tt::TryBuf();
         if (!buf_heap) return E_OUTOFMEMORY;
@@ -490,6 +551,18 @@ public:
             if (!buf_heap->append(tmp, take)) return E_OUTOFMEMORY;
             if (buf_heap->size() >= kMaxMetaBytes || hr == S_FALSE) break;
         }
+        auto *fresh_heap = new (std::nothrow) std::vector<ItemRef *>();
+        if (!fresh_heap) return E_OUTOFMEMORY;
+        tt::UnwindUndo fresh_undo(fresh_heap, [](void *p) {
+            auto *v = (std::vector<ItemRef *> *)p;
+            while (!v->empty()) { ItemRef *r = v->back(); v->pop_back(); r->release(); }
+            delete v;
+        });
+        struct FreshGuard {
+            std::vector<ItemRef *> *p; tt::UnwindUndo &u;
+            ~FreshGuard() { u.end(); if (p) { release_item_refs(*p); delete p; } }
+        } fresh_guard{ fresh_heap, fresh_undo };
+        auto &fresh = *fresh_heap;
         const BYTE *p = (const BYTE *)buf_heap->data(); size_t n = buf_heap->size();
         auto be32 = [](const BYTE *q) -> uint32_t { return ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3]; };
         auto be16 = [](const BYTE *q) -> uint16_t { return (uint16_t)(((uint16_t)q[0] << 8) | q[1]); };
@@ -497,11 +570,11 @@ public:
         auto add_w = [&](const char *name, PROPVARIANT v) {
             wic_item it; memset(&it, 0, sizeof it);
             WCHAR w[32]; int k = 0; for (; name[k] && k < 31; k++) w[k] = (WCHAR)name[k]; w[k] = 0;
-            it.id = wic_pv_wstr(w); it.value = v; items.push_back(it);
+            it.id = wic_pv_wstr(w); it.value = v; push_item_ref(fresh, it);
         };
         auto add_u2 = [&](uint16_t id, PROPVARIANT v) {
             wic_item it; memset(&it, 0, sizeof it);
-            it.id = wic_pv_ui(VT_UI2, id); it.value = v; items.push_back(it);
+            it.id = wic_pv_ui(VT_UI2, id); it.value = v; push_item_ref(fresh, it);
         };
         if (fmt == GUID_MetadataFormatChunktEXt) {
             const BYTE *d = p; size_t len = n;
@@ -514,13 +587,13 @@ public:
                 wic_item it; memset(&it, 0, sizeof it);
                 it.id = wic_pv_str((const char *)d, (size_t)(z - d));
                 it.value = wic_pv_str((const char *)z + 1, len - (size_t)(z - d) - 1);
-                items.push_back(it);
+                push_item_ref(fresh, it);
             }
         } else if (fmt == GUID_MetadataFormatChunkgAMA) {
             const BYTE *d = (n >= 16 && !memcmp(p + 4, "gAMA", 4)) ? p + 8 : p;
             size_t len = (d == p) ? n : n - 8;
             if (len >= 4) add_w("ImageGamma", wic_pv_ui(VT_UI4, be32(d)));
-            else init_defaults();
+            else init_defaults_into(fresh);
         } else if (fmt == GUID_MetadataFormatChunkhIST) {
             const BYTE *d = p; size_t len = n;
             if (n >= 12 && !memcmp(p + 4, "hIST", 4)) {
@@ -573,7 +646,7 @@ public:
                     add_w("BackgroundColor", v);
                 }
             } else {
-                init_defaults();
+                init_defaults_into(fresh);
             }
         } else if (fmt == GUID_MetadataFormatChunksRGB) {
             const BYTE *d = (n >= 13 && !memcmp(p + 4, "sRGB", 4)) ? p + 8 : p;
@@ -585,7 +658,7 @@ public:
             if (len >= 32) {
                 static const char *const names[] = { "WhitePointX", "WhitePointY", "RedX", "RedY", "GreenX", "GreenY", "BlueX", "BlueY" };
                 for (int i = 0; i < 8; i++) add_w(names[i], wic_pv_ui(VT_UI4, be32(d + 4 * i)));
-            } else init_defaults();
+            } else init_defaults_into(fresh);
         } else if (fmt == GUID_MetadataFormatApp0) {
             if (n < 14 || memcmp(p, "JFIF\0", 5)) return (HRESULT)0x88982f63u;
             BYTE xt = p[12], yt = p[13];
@@ -606,11 +679,11 @@ public:
             if (!le && !be) return (HRESULT)0x88982f63u;
             uint32_t ifd_off = le ? ((uint32_t)t[4] | ((uint32_t)t[5] << 8) | ((uint32_t)t[6] << 16) | ((uint32_t)t[7] << 24))
                                   : be32(t + 4);
-            if (load_pos <= (uint64_t)INT64_MAX - 6 && ifd_off <= n - 6) {
+            if (start_pos <= (uint64_t)INT64_MAX - 6 && ifd_off <= n - 6) {
                 IWICStream_ *sub = nullptr;
                 if (SUCCEEDED(wic_create_stream(&sub)) && sub) {
                     tt::UnwindUndo sub_undo(sub, [](void *x) { ((IWICStream_ *)x)->Release(); });
-                    if (SUCCEEDED(sub->InitializeFromIStreamRegion(s, load_pos + 6, (uint64_t)(n - 6)))) {
+                    if (SUCCEEDED(sub->InitializeFromIStreamRegion(s, start_pos + 6, (uint64_t)(n - 6)))) {
                         uint64_t np = 0;
                         if (SUCCEEDED(sub->Seek((int64_t)ifd_off, 0, &np))) {
                             MetaReader *ifd = new (std::nothrow) MetaReader();
@@ -620,14 +693,14 @@ public:
                                 ifd->clsid = CLSID_WICIfdMetadataReader;
                                 ifd->has_clsid = true;
                                 DWORD ifd_opts = (opts & ~1u) | (le ? 0u : 1u);
-                                HRESULT ihr = ifd->load_stream(sub, pv, ifd_opts);
+                                HRESULT ihr = ifd->load_stream(sub, &vend, ifd_opts);
                                 ifd_undo.end();
                                 if (SUCCEEDED(ihr)) {
                                     wic_item it; memset(&it, 0, sizeof it);
                                     it.id = wic_pv_ui(VT_UI2, 0);
                                     it.value.vt = VT_UNKNOWN;
                                     it.value.punkVal = static_cast<IWICMetadataReader_ *>(ifd);
-                                    items.push_back(it);
+                                    push_item_ref(fresh, it);
                                     ifd = nullptr;
                                 }
                                 if (ifd) ifd->Release();
@@ -678,7 +751,7 @@ public:
                         for (UINT k = 0; k < cnt; k++) {
                             wic_item it = {};
                             if (SUCCEEDED(parsed->GetValueByIndex(k, &it.schema, &it.id, &it.value)))
-                                items.push_back(it);
+                                push_item_ref(fresh, it);
                         }
                     }
                     parsed->Release();
@@ -753,7 +826,12 @@ public:
         } else if (fmt == GUID_MetadataFormatUnknown) {
             wic_item it; memset(&it, 0, sizeof it);
             it.value = wic_pv_blob(VT_BLOB, n ? p : nullptr, n);
-            items.push_back(it);
+            push_item_ref(fresh, it);
+        }
+        {
+            tt::ScopedLock l(mu);
+            items.swap(fresh);
+            items_gen++;
         }
         return S_OK;
     }
@@ -781,22 +859,44 @@ public:
         if (!has_clsid || !wic_component_cache_warm()) return WINCODEC_ERR_COMPONENTNOTFOUND;
         return wic_create_component_info(clsid, (IWICComponentInfo_ **)info);
     }
-    HRESULT WINAPI GetCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = (UINT)items.size(); return S_OK; }
+    HRESULT WINAPI GetCount(UINT *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
+        UINT sz;
+        { tt::ScopedLock l(mu); sz = (UINT)items.size(); }
+        *n = sz;
+        return S_OK;
+    }
     HRESULT WINAPI GetValueByIndex(UINT i, PROPVARIANT *schema, PROPVARIANT *id, PROPVARIANT *val) override
     {
-        if (i >= items.size()) return E_INVALIDARG;
-        HRESULT hr = S_OK;
-        if (schema) hr = wic_pv_copy(schema, &items[i].schema);
-        if (SUCCEEDED(hr) && id) hr = wic_pv_copy(id, &items[i].id);
-        else if (id) memset(id, 0, sizeof *id);
-        if (SUCCEEDED(hr) && val) hr = wic_pv_copy(val, &items[i].value);
-        else if (val) memset(val, 0, sizeof *val);
-        if (FAILED(hr)) {
-            if (schema) wic_pv_clear(schema);
-            if (id) wic_pv_clear(id);
-            if (val) wic_pv_clear(val);
-            return hr;
+        if ((schema && !tt_mem_writable(schema, sizeof(*schema))) ||
+            (id && !tt_mem_writable(id, sizeof(*id))) ||
+            (val && !tt_mem_writable(val, sizeof(*val))))
+            return E_INVALIDARG;
+        ItemRef *ref = nullptr;
+        {
+            tt::ScopedLock l(mu);
+            if (i >= items.size()) return E_INVALIDARG;
+            ref = items[i];
+            ref->retain();
         }
+        tt::UnwindUndo ref_undo(ref, [](void *p) { ((ItemRef *)p)->release(); });
+        PROPVARIANT os = {}, oi = {}, ov = {};
+        HRESULT hr = S_OK;
+        if (schema) hr = wic_pv_copy(&os, &ref->it.schema);
+        if (SUCCEEDED(hr) && id) hr = wic_pv_copy(&oi, &ref->it.id);
+        if (SUCCEEDED(hr) && val) hr = wic_pv_copy(&ov, &ref->it.value);
+        if (FAILED(hr) ||
+            (schema && !tt_poke_copy(schema, &os, sizeof(os))) ||
+            (id && !tt_poke_copy(id, &oi, sizeof(oi))) ||
+            (val && !tt_poke_copy(val, &ov, sizeof(ov)))) {
+            wic_pv_clear(&os); wic_pv_clear(&oi); wic_pv_clear(&ov);
+            ref_undo.end();
+            ref->release();
+            return FAILED(hr) ? hr : E_INVALIDARG;
+        }
+        ref_undo.end();
+        ref->release();
         return S_OK;
     }
     static bool is_named_png_fixed(const GUID &f)
@@ -814,103 +914,132 @@ public:
     static bool is_str_vt(USHORT vt) { return vt == VT_LPSTR || vt == VT_LPWSTR || vt == VT_BSTR; }
     HRESULT WINAPI GetValue(const PROPVARIANT *schema, const PROPVARIANT *id, PROPVARIANT *val) override
     {
-        if (!id) return E_INVALIDARG;
-        if (is_named_png_fixed(fmt) && !is_str_vt(id->vt)) return E_INVALIDARG;
+        if (!id || !tt_mem_readable(id, sizeof(*id))) return E_INVALIDARG;
+        if (schema && !tt_mem_readable(schema, sizeof(*schema))) return E_INVALIDARG;
+        if (val && !tt_mem_writable(val, sizeof(*val))) return E_INVALIDARG;
+        PROPVARIANT id_copy = *id;
+        PROPVARIANT sc_copy = {};
+        if (schema) sc_copy = *schema;
+        if (is_named_png_fixed(fmt) && !is_str_vt(id_copy.vt)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
-        bool by_clsid = (id->vt == VT_CLSID && id->puuid);
+        bool by_clsid = (id_copy.vt == VT_CLSID && id_copy.puuid);
         GUID want_clsid = {};
         if (by_clsid) {
-            if (!tt_mem_readable(id->puuid, sizeof(GUID))) return E_INVALIDARG;
-            memcpy(&want_clsid, id->puuid, sizeof(want_clsid));
+            if (!tt_mem_readable(id_copy.puuid, sizeof(GUID))) return E_INVALIDARG;
+            memcpy(&want_clsid, id_copy.puuid, sizeof(want_clsid));
         }
-        std::vector<void *> tried;
-        for (size_t k = 0; k < items.size(); ) {
-            if (schema && schema->vt != VT_EMPTY && items[k].schema.vt != VT_EMPTY && !wic_pv_equal(*schema, items[k].schema)) { k++; continue; }
-            if (wic_pv_equal(*id, items[k].id)) {
-                PROPVARIANT mv = items[k].value;
-                return val ? wic_pv_copy(val, &mv) : S_OK;
+        std::vector<void *> *tried = by_clsid ? new (std::nothrow) std::vector<void *>() : nullptr;
+        if (by_clsid && !tried) return E_OUTOFMEMORY;
+        tt::UnwindUndo tried_undo(tried, [](void *p) { delete (std::vector<void *> *)p; });
+        struct TriedDrop { std::vector<void *> *p; tt::UnwindUndo &u; ~TriedDrop() { u.end(); delete p; } } drop_tried{ tried, tried_undo };
+        for (size_t k = 0; ; ) {
+            ItemRef *ref = nullptr;
+            uint64_t gen = 0;
+            {
+                tt::ScopedLock l(mu);
+                if (k >= items.size()) break;
+                ref = items[k];
+                ref->retain();
+                gen = items_gen;
             }
-            if (by_clsid && items[k].value.vt == VT_UNKNOWN && items[k].value.punkVal) {
-                void *unk = items[k].value.punkVal;
-                if (std::find(tried.begin(), tried.end(), unk) != tried.end()) { k++; continue; }
-                if (tried.size() >= kWicMaxMetaItems) break;
-                tried.push_back(unk);
-                uint64_t gen = items_gen;
-                PROPVARIANT cand = items[k].value;
-                if (IWICMetadataReader_ *sub = as_reader(cand)) {
+            tt::UnwindUndo ref_undo(ref, [](void *p) { ((ItemRef *)p)->release(); });
+            if (schema && sc_copy.vt != VT_EMPTY && ref->it.schema.vt != VT_EMPTY && !wic_pv_equal(sc_copy, ref->it.schema)) {
+                ref_undo.end(); ref->release();
+                k++; continue;
+            }
+            if (wic_pv_equal(id_copy, ref->it.id)) {
+                HRESULT chr = S_OK;
+                if (val) {
+                    PROPVARIANT ov = {};
+                    chr = wic_pv_copy(&ov, &ref->it.value);
+                    if (SUCCEEDED(chr) && !tt_poke_copy(val, &ov, sizeof(ov))) {
+                        wic_pv_clear(&ov);
+                        chr = E_INVALIDARG;
+                    }
+                }
+                ref_undo.end(); ref->release();
+                return chr;
+            }
+            if (by_clsid && ref->it.value.vt == VT_UNKNOWN && ref->it.value.punkVal) {
+                void *unk = ref->it.value.punkVal;
+                if (std::find(tried->begin(), tried->end(), unk) != tried->end()) {
+                    ref_undo.end(); ref->release();
+                    k++; continue;
+                }
+                if (tried->size() >= kWicMaxMetaItems) { ref_undo.end(); ref->release(); break; }
+                tried->push_back(unk);
+                if (IWICMetadataReader_ *sub = as_reader(ref->it.value)) {
                     tt::UnwindUndo sub_undo(sub, [](void *p) { tt::com_release_safe((IWICMetadataReader_ *)p); });
                     GUID sub_fmt = {};
                     HRESULT fhr;
                     { tt::AppCall app; fhr = sub->GetMetadataFormat(&sub_fmt); }
                     bool match = SUCCEEDED(fhr) && (sub_fmt == want_clsid);
                     if (match) {
-                        if (!val) { sub_undo.end(); tt::com_release_safe(sub); return S_OK; }
-                        if (items_gen == gen && k < items.size() && items[k].value.vt == VT_UNKNOWN && items[k].value.punkVal == unk) {
-                            PROPVARIANT mv = items[k].value;
-                            HRESULT chr = wic_pv_copy(val, &mv);
-                            sub_undo.end();
-                            tt::com_release_safe(sub);
-                            return chr;
+                        if (!val) { sub_undo.end(); tt::com_release_safe(sub); ref_undo.end(); ref->release(); return S_OK; }
+                        PROPVARIANT ov = {};
+                        HRESULT chr = wic_pv_copy(&ov, &ref->it.value);
+                        if (SUCCEEDED(chr) && !tt_poke_copy(val, &ov, sizeof(ov))) {
+                            wic_pv_clear(&ov);
+                            chr = E_INVALIDARG;
                         }
-                        memset(val, 0, sizeof *val);
-                        val->vt = VT_UNKNOWN;
-                        val->punkVal = sub;
-                        sub_undo.end();
-                        return S_OK;
+                        sub_undo.end(); tt::com_release_safe(sub);
+                        ref_undo.end(); ref->release();
+                        return chr;
                     }
                     sub_undo.end();
                     tt::com_release_safe(sub);
                 }
-                if (items_gen != gen) { k = 0; continue; }
+                uint64_t cur_gen;
+                { tt::ScopedLock l(mu); cur_gen = items_gen; }
+                ref_undo.end(); ref->release();
+                if (cur_gen != gen) { k = 0; continue; }
+                k++; continue;
             }
+            ref_undo.end(); ref->release();
             k++;
         }
         return WINCODEC_ERR_PROPERTYNOTFOUND;
     }
-    HRESULT WINAPI GetEnumerator(IWICEnumMetadataItem_ **e) override
-    {
-        if (!e) return E_INVALIDARG;
-        EnumItems *en = new (std::nothrow) EnumItems(this, &items);
-        if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
-        *e = en;
-        return S_OK;
-    }
+    HRESULT WINAPI GetEnumerator(IWICEnumMetadataItem_ **e) override;
     HRESULT WINAPI SetValue(const PROPVARIANT *schema, const PROPVARIANT *id, const PROPVARIANT *val) override
     {
-        if (!id || !val) return E_INVALIDARG;
+        if (!id || !val || !tt_mem_readable(id, sizeof(*id)) || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
+        if (schema && !tt_mem_readable(schema, sizeof(*schema))) return E_INVALIDARG;
+        PROPVARIANT id_in = *id, val_in = *val, sc_in = {};
+        if (schema) sc_in = *schema;
         SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
         if (fmt == GUID_MetadataFormatUnknown) {
-            if (id->vt != VT_EMPTY || val->vt != VT_BLOB) return E_INVALIDARG;
+            if (id_in.vt != VT_EMPTY || val_in.vt != VT_BLOB) return E_INVALIDARG;
         } else if (is_named_png_fixed(fmt)) {
-            if (!is_str_vt(id->vt)) return E_INVALIDARG;
+            if (!is_str_vt(id_in.vt)) return E_INVALIDARG;
             if (fmt == GUID_MetadataFormatChunkbKGD) {
-                bool ok_vt = (val->vt == VT_EMPTY || val->vt == VT_UI1 || val->vt == VT_UI2 ||
-                              (val->vt == (VT_UI2 | VT_VECTOR) && val->blob.cbSize == 3));
+                bool ok_vt = (val_in.vt == VT_EMPTY || val_in.vt == VT_UI1 || val_in.vt == VT_UI2 ||
+                              (val_in.vt == (VT_UI2 | VT_VECTOR) && val_in.blob.cbSize == 3));
                 if (!ok_vt) return E_INVALIDARG;
             } else if (fmt == GUID_MetadataFormatChunksRGB) {
-                if (val->vt != VT_UI1) return E_INVALIDARG;
+                if (val_in.vt != VT_UI1) return E_INVALIDARG;
             } else if (fmt == GUID_MetadataFormatChunkgAMA) {
-                if (val->vt != VT_UI4) return E_INVALIDARG;
+                if (val_in.vt != VT_UI4) return E_INVALIDARG;
             }
         } else if (fmt == GUID_MetadataFormatChunktEXt) {
-            if (!is_str_vt(val->vt)) return WINCODEC_ERR_UNEXPECTEDMETADATATYPE;
+            if (!is_str_vt(val_in.vt)) return WINCODEC_ERR_UNEXPECTEDMETADATATYPE;
         }
-        PROPVARIANT norm_id = *id;
-        const PROPVARIANT *use_schema = schema;
-        const PROPVARIANT *use_id = id;
+        PROPVARIANT norm_id = id_in;
+        const PROPVARIANT *use_schema = schema ? &sc_in : nullptr;
+        const PROPVARIANT *use_id = &id_in;
         if (fmt == GUID_MetadataFormatIfd || fmt == GUID_MetadataFormatExif ||
             fmt == GUID_MetadataFormatGps || fmt == GUID_MetadataFormatInterop) {
             use_schema = nullptr;
         } else if (fmt == GUID_MetadataFormatApp1) {
             use_schema = nullptr;
-            IWICMetadataReader_ *sub = as_reader(*val);
+            IWICMetadataReader_ *sub = as_reader(val_in);
             if (!sub) return E_INVALIDARG;
             tt::UnwindUndo sub_undo(sub, [](void *x) { tt::com_release_safe((IWICMetadataReader_ *)x); });
             GUID sub_fmt = {};
             { tt::AppCall app; sub->GetMetadataFormat(&sub_fmt); }
             sub_undo.end();
             tt::com_release_safe(sub);
-            if (is_str_vt(id->vt)) return WINCODEC_ERR_PROPERTYNOTFOUND;
+            if (is_str_vt(id_in.vt)) return WINCODEC_ERR_PROPERTYNOTFOUND;
             int64_t iv = -1;
             auto round_even = [](double d) -> int64_t {
                 if (!(d >= -1.0 && d <= 65536.0)) return -1;
@@ -921,17 +1050,17 @@ public:
                 if (frac < 0.5) return f;
                 return (f & 1) ? f + 1 : f;
             };
-            switch (id->vt) {
-            case VT_I1: iv = (int8_t)id->uhVal; break;
-            case VT_UI1: iv = (uint8_t)id->uhVal; break;
-            case VT_I2: iv = (int16_t)id->uhVal; break;
-            case VT_UI2: iv = (uint16_t)id->uhVal; break;
-            case VT_I4: case VT_INT: iv = (int32_t)id->uhVal; break;
-            case VT_UI4: case VT_UINT: iv = (uint32_t)id->uhVal; break;
-            case VT_I8: iv = (int64_t)id->uhVal; break;
-            case VT_UI8: iv = id->uhVal <= 65535 ? (int64_t)id->uhVal : -1; break;
-            case VT_R4: { float fv; memcpy(&fv, &id->uhVal, sizeof fv); iv = round_even((double)fv); break; }
-            case VT_R8: { double dv; memcpy(&dv, &id->uhVal, sizeof dv); iv = round_even(dv); break; }
+            switch (id_in.vt) {
+            case VT_I1: iv = (int8_t)id_in.uhVal; break;
+            case VT_UI1: iv = (uint8_t)id_in.uhVal; break;
+            case VT_I2: iv = (int16_t)id_in.uhVal; break;
+            case VT_UI2: iv = (uint16_t)id_in.uhVal; break;
+            case VT_I4: case VT_INT: iv = (int32_t)id_in.uhVal; break;
+            case VT_UI4: case VT_UINT: iv = (uint32_t)id_in.uhVal; break;
+            case VT_I8: iv = (int64_t)id_in.uhVal; break;
+            case VT_UI8: iv = id_in.uhVal <= 65535 ? (int64_t)id_in.uhVal : -1; break;
+            case VT_R4: { float fv; memcpy(&fv, &id_in.uhVal, sizeof fv); iv = round_even((double)fv); break; }
+            case VT_R8: { double dv; memcpy(&dv, &id_in.uhVal, sizeof dv); iv = round_even(dv); break; }
             default: return E_INVALIDARG;
             }
             if (iv < 0 || iv > 1) return E_INVALIDARG;
@@ -944,20 +1073,29 @@ public:
         HRESULT hr = S_OK;
         if (use_schema) hr = wic_pv_copy(&cs, use_schema);
         if (SUCCEEDED(hr)) hr = wic_pv_copy(&ci, use_id);
-        if (SUCCEEDED(hr)) hr = wic_pv_copy(&cv, val);
+        if (SUCCEEDED(hr)) hr = wic_pv_copy(&cv, &val_in);
         if (FAILED(hr)) { wic_pv_clear(&cs); wic_pv_clear(&ci); wic_pv_clear(&cv); return hr; }
-        for (auto &i : items) {
-            if (use_schema && use_schema->vt != VT_EMPTY && i.schema.vt != VT_EMPTY && !wic_pv_equal(*use_schema, i.schema)) continue;
-            if (wic_pv_equal(*use_id, i.id)) {
-                wic_item old = i;
-                i.schema = cs; i.id = ci; i.value = cv;
+        ItemRef *nr = new (std::nothrow) ItemRef({ cs, ci, cv });
+        if (!nr) { wic_pv_clear(&cs); wic_pv_clear(&ci); wic_pv_clear(&cv); return E_OUTOFMEMORY; }
+        ItemRef *old = nullptr;
+        {
+            tt::ScopedLock l(mu);
+            for (auto *&ref : items) {
+                if (use_schema && cs.vt != VT_EMPTY && ref->it.schema.vt != VT_EMPTY && !wic_pv_equal(cs, ref->it.schema)) continue;
+                if (wic_pv_equal(ci, ref->it.id)) {
+                    old = ref;
+                    ref = nr;
+                    items_gen++;
+                    nr = nullptr;
+                    break;
+                }
+            }
+            if (nr) {
+                items.push_back(nr);
                 items_gen++;
-                wic_pv_clear(&old.schema); wic_pv_clear(&old.id); wic_pv_clear(&old.value);
-                return S_OK;
             }
         }
-        items.push_back({ cs, ci, cv });
-        items_gen++;
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI SetValueByIndex(UINT idx, const PROPVARIANT *schema, const PROPVARIANT *id, const PROPVARIANT *val) override
@@ -965,53 +1103,102 @@ public:
         if (fmt == GUID_MetadataFormatIfd || fmt == GUID_MetadataFormatExif ||
             fmt == GUID_MetadataFormatGps || fmt == GUID_MetadataFormatInterop)
             return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-        if (idx >= items.size() || !id || !val) return E_INVALIDARG;
+        if (!id || !val || !tt_mem_readable(id, sizeof(*id)) || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
+        if (schema && !tt_mem_readable(schema, sizeof(*schema))) return E_INVALIDARG;
+        {
+            tt::ScopedLock l(mu);
+            if (idx >= items.size()) return E_INVALIDARG;
+        }
         SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
         PROPVARIANT cs = {}, ci = {}, cv = {};
         HRESULT hr = S_OK;
         if (schema) hr = wic_pv_copy(&cs, schema);
         if (SUCCEEDED(hr)) hr = wic_pv_copy(&ci, id);
         if (SUCCEEDED(hr)) hr = wic_pv_copy(&cv, val);
-        if (FAILED(hr) || idx >= items.size()) {
-            wic_pv_clear(&cs); wic_pv_clear(&ci); wic_pv_clear(&cv);
-            return FAILED(hr) ? hr : E_INVALIDARG;
+        if (FAILED(hr)) { wic_pv_clear(&cs); wic_pv_clear(&ci); wic_pv_clear(&cv); return hr; }
+        ItemRef *nr = new (std::nothrow) ItemRef({ cs, ci, cv });
+        if (!nr) { wic_pv_clear(&cs); wic_pv_clear(&ci); wic_pv_clear(&cv); return E_OUTOFMEMORY; }
+        ItemRef *old = nullptr;
+        {
+            tt::ScopedLock l(mu);
+            if (idx >= items.size()) {
+                l.unlock();
+                nr->release();
+                return E_INVALIDARG;
+            }
+            old = items[idx];
+            items[idx] = nr;
+            items_gen++;
         }
-        wic_item old = items[idx];
-        items[idx] = { cs, ci, cv };
-        items_gen++;
-        wic_pv_clear(&old.schema); wic_pv_clear(&old.id); wic_pv_clear(&old.value);
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI RemoveValue(const PROPVARIANT *schema, const PROPVARIANT *id) override
     {
-        if (!id) return E_INVALIDARG;
+        if (!id || !tt_mem_readable(id, sizeof(*id))) return E_INVALIDARG;
+        if (schema && !tt_mem_readable(schema, sizeof(*schema))) return E_INVALIDARG;
         if (fmt == GUID_MetadataFormatUnknown) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        PROPVARIANT id_copy = *id;
+        PROPVARIANT sc_copy = {};
+        if (schema) sc_copy = *schema;
         SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
-        bool by_clsid = (id->vt == VT_CLSID && id->puuid);
+        bool by_clsid = (id_copy.vt == VT_CLSID && id_copy.puuid);
         GUID want_clsid = {};
         if (by_clsid) {
-            if (!tt_mem_readable(id->puuid, sizeof(GUID))) return E_INVALIDARG;
-            memcpy(&want_clsid, id->puuid, sizeof(want_clsid));
+            if (!tt_mem_readable(id_copy.puuid, sizeof(GUID))) return E_INVALIDARG;
+            memcpy(&want_clsid, id_copy.puuid, sizeof(want_clsid));
         }
-        std::vector<void *> tried;
-        for (size_t k = 0; k < items.size(); ) {
-            if (schema && schema->vt != VT_EMPTY && items[k].schema.vt != VT_EMPTY && !wic_pv_equal(*schema, items[k].schema)) { k++; continue; }
-            if (wic_pv_equal(*id, items[k].id)) {
-                wic_item dead = items[k];
-                items.erase(items.begin() + k);
-                items_gen++;
-                wic_pv_clear(&dead.schema); wic_pv_clear(&dead.id); wic_pv_clear(&dead.value);
-                return S_OK;
+        std::vector<void *> *tried = by_clsid ? new (std::nothrow) std::vector<void *>() : nullptr;
+        if (by_clsid && !tried) return E_OUTOFMEMORY;
+        tt::UnwindUndo tried_undo(tried, [](void *p) { delete (std::vector<void *> *)p; });
+        struct TriedDrop { std::vector<void *> *p; tt::UnwindUndo &u; ~TriedDrop() { u.end(); delete p; } } drop_tried{ tried, tried_undo };
+        auto erase_ref = [&](ItemRef *target) -> bool {
+            ItemRef *dead = nullptr;
+            {
+                tt::ScopedLock l(mu);
+                for (size_t j = 0; j < items.size(); j++) {
+                    if (items[j] == target) {
+                        dead = items[j];
+                        items.erase(items.begin() + j);
+                        items_gen++;
+                        break;
+                    }
+                }
             }
-            if (by_clsid && items[k].value.vt == VT_UNKNOWN && items[k].value.punkVal) {
-                void *unk = items[k].value.punkVal;
-                if (std::find(tried.begin(), tried.end(), unk) != tried.end()) { k++; continue; }
-                if (tried.size() >= kWicMaxMetaItems) break;
-                tried.push_back(unk);
-                uint64_t gen = items_gen;
-                PROPVARIANT cand = items[k].value;
+            if (!dead) return false;
+            dead->release();
+            return true;
+        };
+        for (size_t k = 0; ; ) {
+            ItemRef *ref = nullptr;
+            uint64_t gen = 0;
+            {
+                tt::ScopedLock l(mu);
+                if (k >= items.size()) break;
+                ref = items[k];
+                ref->retain();
+                gen = items_gen;
+            }
+            tt::UnwindUndo ref_undo(ref, [](void *p) { ((ItemRef *)p)->release(); });
+            if (schema && sc_copy.vt != VT_EMPTY && ref->it.schema.vt != VT_EMPTY && !wic_pv_equal(sc_copy, ref->it.schema)) {
+                ref_undo.end(); ref->release();
+                k++; continue;
+            }
+            if (wic_pv_equal(id_copy, ref->it.id)) {
+                bool removed = erase_ref(ref);
+                ref_undo.end(); ref->release();
+                return removed ? S_OK : WINCODEC_ERR_PROPERTYNOTFOUND;
+            }
+            if (by_clsid && ref->it.value.vt == VT_UNKNOWN && ref->it.value.punkVal) {
+                void *unk = ref->it.value.punkVal;
+                if (std::find(tried->begin(), tried->end(), unk) != tried->end()) {
+                    ref_undo.end(); ref->release();
+                    k++; continue;
+                }
+                if (tried->size() >= kWicMaxMetaItems) { ref_undo.end(); ref->release(); break; }
+                tried->push_back(unk);
                 bool match = false;
-                if (IWICMetadataReader_ *sub = as_reader(cand)) {
+                if (IWICMetadataReader_ *sub = as_reader(ref->it.value)) {
                     tt::UnwindUndo sub_undo(sub, [](void *p) { tt::com_release_safe((IWICMetadataReader_ *)p); });
                     GUID sub_fmt = {};
                     HRESULT fhr;
@@ -1021,41 +1208,122 @@ public:
                     tt::com_release_safe(sub);
                 }
                 if (match) {
-                    size_t rm = SIZE_MAX;
-                    if (items_gen == gen && k < items.size() && items[k].value.vt == VT_UNKNOWN && items[k].value.punkVal == unk) {
-                        rm = k;
-                    } else {
-                        for (size_t j = 0; j < items.size(); j++) {
-                            if (schema && schema->vt != VT_EMPTY && items[j].schema.vt != VT_EMPTY && !wic_pv_equal(*schema, items[j].schema)) continue;
-                            if (items[j].value.vt == VT_UNKNOWN && items[j].value.punkVal == unk) { rm = j; break; }
-                        }
-                    }
-                    if (rm == SIZE_MAX) return WINCODEC_ERR_PROPERTYNOTFOUND;
-                    wic_item dead = items[rm];
-                    items.erase(items.begin() + rm);
-                    items_gen++;
-                    wic_pv_clear(&dead.schema); wic_pv_clear(&dead.id); wic_pv_clear(&dead.value);
-                    return S_OK;
+                    bool removed = erase_ref(ref);
+                    ref_undo.end(); ref->release();
+                    return removed ? S_OK : WINCODEC_ERR_PROPERTYNOTFOUND;
                 }
-                if (items_gen != gen) { k = 0; continue; }
+                uint64_t cur_gen;
+                { tt::ScopedLock l(mu); cur_gen = items_gen; }
+                ref_undo.end(); ref->release();
+                if (cur_gen != gen) { k = 0; continue; }
+                k++; continue;
             }
+            ref_undo.end(); ref->release();
             k++;
         }
         return WINCODEC_ERR_PROPERTYNOTFOUND;
     }
     HRESULT WINAPI RemoveValueByIndex(UINT idx) override
     {
-        if (idx >= items.size()) return E_INVALIDARG;
         if (is_fixed_schema(fmt)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         SelfPin self_pin(static_cast<IWICMetadataWriter_ *>(this));
-        wic_item dead = items[idx];
-        items.erase(items.begin() + idx);
-        items_gen++;
-        wic_pv_clear(&dead.schema); wic_pv_clear(&dead.id); wic_pv_clear(&dead.value);
+        ItemRef *dead = nullptr;
+        {
+            tt::ScopedLock l(mu);
+            if (idx >= items.size()) return E_INVALIDARG;
+            dead = items[idx];
+            items.erase(items.begin() + idx);
+            items_gen++;
+        }
+        dead->release();
         return S_OK;
     }
     uint64_t items_gen = 0;
 };
+
+class EnumItems final : public tt::Com<EnumItems, IWICEnumMetadataItem_> {
+public:
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    MetaReader *owner; size_t pos = 0;
+    explicit EnumItems(MetaReader *o) : owner(o) { o->AddRef(); }
+    ~EnumItems() { owner->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICEnumMetadataItem }); }
+    HRESULT WINAPI Next(ULONG n, PROPVARIANT *schema, PROPVARIANT *id, PROPVARIANT *val, ULONG *fetched) override
+    {
+        if (!id || (n > 1 && !fetched)) return E_INVALIDARG;
+        if (!tt_probe_write_array(id, n, sizeof(PROPVARIANT)) ||
+            (schema && !tt_probe_write_array(schema, n, sizeof(PROPVARIANT))) ||
+            (val && !tt_probe_write_array(val, n, sizeof(PROPVARIANT))) ||
+            (fetched && !tt_mem_writable(fetched, sizeof(*fetched))))
+            return E_INVALIDARG;
+        ULONG k = 0;
+        for (; k < n; k++) {
+            ItemRef *ref = nullptr;
+            {
+                tt::ScopedLock el(mu);
+                tt::ScopedLock ol(owner->mu);
+                if (pos >= owner->items.size()) break;
+                ref = owner->items[pos++];
+                ref->retain();
+            }
+            tt::UnwindUndo ref_undo(ref, [](void *p) { ((ItemRef *)p)->release(); });
+            PROPVARIANT os = {}, oi = {}, ov = {};
+            HRESULT hr = S_OK;
+            if (schema) hr = wic_pv_copy(&os, &ref->it.schema);
+            if (SUCCEEDED(hr)) hr = wic_pv_copy(&oi, &ref->it.id);
+            if (SUCCEEDED(hr) && val) hr = wic_pv_copy(&ov, &ref->it.value);
+            ref_undo.end();
+            ref->release();
+            if (FAILED(hr) ||
+                (schema && !tt_poke_copy(&schema[k], &os, sizeof(os))) ||
+                !tt_poke_copy(&id[k], &oi, sizeof(oi)) ||
+                (val && !tt_poke_copy(&val[k], &ov, sizeof(ov)))) {
+                wic_pv_clear(&os); wic_pv_clear(&oi); wic_pv_clear(&ov);
+                for (ULONG j = 0; j < k; j++) {
+                    PROPVARIANT tmp = {};
+                    if (schema && tt_peek_copy(&tmp, &schema[j], sizeof(tmp))) { wic_pv_clear(&tmp); (void)tt_poke_zero(&schema[j], sizeof(tmp)); }
+                    if (tt_peek_copy(&tmp, &id[j], sizeof(tmp))) { wic_pv_clear(&tmp); (void)tt_poke_zero(&id[j], sizeof(tmp)); }
+                    if (val && tt_peek_copy(&tmp, &val[j], sizeof(tmp))) { wic_pv_clear(&tmp); (void)tt_poke_zero(&val[j], sizeof(tmp)); }
+                }
+                if (fetched) (void)tt_poke(fetched, (ULONG)0);
+                return FAILED(hr) ? hr : E_INVALIDARG;
+            }
+        }
+        if (fetched && !tt_poke(fetched, k)) return E_INVALIDARG;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        tt::ScopedLock el(mu);
+        tt::ScopedLock ol(owner->mu);
+        size_t sz = owner->items.size();
+        if (pos > sz) pos = sz;
+        size_t rem = sz - pos;
+        bool ok = (size_t)n <= rem;
+        pos += ok ? (size_t)n : rem;
+        return ok ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Reset() override { tt::ScopedLock el(mu); pos = 0; return S_OK; }
+    HRESULT WINAPI Clone(IWICEnumMetadataItem_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        size_t cur;
+        { tt::ScopedLock el(mu); cur = pos; }
+        EnumItems *e = new (std::nothrow) EnumItems(owner);
+        if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
+        e->pos = cur; *out = e;
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI MetaReader::GetEnumerator(IWICEnumMetadataItem_ **e)
+{
+    if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
+    EnumItems *en = new (std::nothrow) EnumItems(this);
+    if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
+    *e = en;
+    return S_OK;
+}
 
 class EnumStrings final : public tt::Com<EnumStrings, IEnumString_> {
 public:
@@ -1440,9 +1708,17 @@ public:
         }
         return wic_pv_wstr((const WCHAR *)e.schema_name.c_str());
     }
+    static HRESULT commit_pv(PROPVARIANT *out, PROPVARIANT &v)
+    {
+        if (!out) { wic_pv_clear(&v); return S_OK; }
+        if (!tt_poke_copy(out, &v, sizeof(v))) { wic_pv_clear(&v); return E_INVALIDARG; }
+        return S_OK;
+    }
     HRESULT WINAPI GetMetadataByName(const WCHAR *wname, PROPVARIANT *out) override
     {
-        if (!wname) return E_INVALIDARG;
+        size_t wlen = 0;
+        if (!wname || !tt_safe_cwcsnlen(wname, 32768, &wlen)) return E_INVALIDARG;
+        if (out && !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICMetadataQueryReader_ *>(this));
         const char16_t *p = (const char16_t *)wname;
         if (*p != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
@@ -1455,9 +1731,7 @@ public:
             { tt::AppCall app; hr = cur->GetValue(&es, &eid, &v); }
             tt::com_release_safe(cur);
             if (FAILED(hr)) return hr;
-            if (out) *out = v;
-            else wic_pv_clear(&v);
-            return S_OK;
+            return commit_pv(out, v);
         }
         std::u16string loc = nested ? location : u"";
         HRESULT result = WINCODEC_ERR_INVALIDQUERYREQUEST;
@@ -1491,12 +1765,11 @@ public:
                                     if (out) {
                                         tt::IUnknown *obj = as_writer ? make_nested_query_writer(c, loc + u"/" + raw_seg) : (tt::IUnknown *)make_nested(c, loc + u"/" + raw_seg);
                                         if (!obj) { tt::com_release_safe(c); wic_pv_clear(&v); last_hr = E_OUTOFMEMORY; break; }
-                                        *out = wic_pv_unknown(obj);
-                                    }
+                                        PROPVARIANT uv = wic_pv_unknown(obj);
+                                        last_hr = commit_pv(out, uv);
+                                    } else last_hr = S_OK;
                                     tt::com_release_safe(c); wic_pv_clear(&v);
-                                } else if (out) *out = v;
-                                else wic_pv_clear(&v);
-                                last_hr = S_OK;
+                                } else last_hr = commit_pv(out, v);
                             } else if (c) {
                                 wic_pv_clear(&v);
                                 loc += u"/" + raw_seg;
@@ -1529,9 +1802,9 @@ public:
                     if (out) {
                         tt::IUnknown *obj = as_writer ? make_nested_query_writer(r, loc) : (tt::IUnknown *)make_nested(r, loc);
                         if (!obj) { result = E_OUTOFMEMORY; break; }
-                        *out = wic_pv_unknown(obj);
-                    }
-                    result = S_OK;
+                        PROPVARIANT uv = wic_pv_unknown(obj);
+                        result = commit_pv(out, uv);
+                    } else result = S_OK;
                     break;
                 }
                 continue;
@@ -1558,9 +1831,9 @@ public:
                                 if (out) {
                                     tt::IUnknown *obj = as_writer ? make_nested_query_writer(c, loc) : (tt::IUnknown *)make_nested(c, loc);
                                     if (!obj) { result = E_OUTOFMEMORY; break; }
-                                    *out = wic_pv_unknown(obj);
-                                }
-                                result = S_OK;
+                                    PROPVARIANT uv = wic_pv_unknown(obj);
+                                    result = commit_pv(out, uv);
+                                } else result = S_OK;
                                 break;
                             }
                             continue;
@@ -1583,13 +1856,12 @@ public:
                     if (out) {
                         tt::IUnknown *obj = as_writer ? make_nested_query_writer(c, loc + u"/" + raw_seg) : (tt::IUnknown *)make_nested(c, loc + u"/" + raw_seg);
                         if (!obj) { tt::com_release_safe(c); wic_pv_clear(&v); result = E_OUTOFMEMORY; break; }
-                        *out = wic_pv_unknown(obj);
-                    }
+                        PROPVARIANT uv = wic_pv_unknown(obj);
+                        result = commit_pv(out, uv);
+                    } else result = S_OK;
                     tt::com_release_safe(c);
                     wic_pv_clear(&v);
-                } else if (out) *out = v;
-                else wic_pv_clear(&v);
-                result = S_OK;
+                } else result = commit_pv(out, v);
                 break;
             }
             if (!c) { wic_pv_clear(&v); result = WINCODEC_ERR_PROPERTYNOTFOUND; break; }
@@ -1603,10 +1875,12 @@ public:
     }
     HRESULT WINAPI GetEnumerator(IEnumString_ **e) override
     {
-        if (!e) return E_INVALIDARG;
+        if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
+        *e = nullptr;
         SelfPin self_pin(static_cast<IWICMetadataQueryReader_ *>(this));
         EnumStrings *en = new (std::nothrow) EnumStrings();
         if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
+        tt::UnwindUndo en_undo(en, [](void *p) { ((EnumStrings *)p)->Release(); });
         if (!nested) {
             auto roots = snapshot_root_blocks();
             std::vector<std::pair<GUID, int>> seen;
@@ -1630,7 +1904,7 @@ public:
             HRESULT chr;
             { tt::AppCall app; chr = r->GetCount(&n); }
             if (SUCCEEDED(chr)) {
-                if (n > kWicMaxMetaItems) { en->Release(); *e = nullptr; return E_OUTOFMEMORY; }
+                if (n > kWicMaxMetaItems) { en_undo.end(); en->Release(); (void)tt_poke(e, (IEnumString_ *)nullptr); return E_OUTOFMEMORY; }
                 for (UINT i = 0; i < n; i++) {
                     PROPVARIANT id, v; memset(&id, 0, sizeof id); memset(&v, 0, sizeof v);
                     HRESULT vhr;
@@ -1641,7 +1915,8 @@ public:
                 }
             }
         }
-        *e = en;
+        en_undo.end();
+        if (!tt_poke(e, (IEnumString_ *)en)) { en->Release(); return E_INVALIDARG; }
         return S_OK;
     }
 };
@@ -1680,14 +1955,31 @@ public:
     }
 };
 
+struct QwItem {
+    std::atomic<uint32_t> refs{1};
+    std::u16string key;
+    PROPVARIANT val;
+    QwItem(std::u16string k, const PROPVARIANT &v) : key(std::move(k)), val(v) {}
+    void retain() { refs.fetch_add(1, std::memory_order_relaxed); }
+    void release()
+    {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            PROPVARIANT dead = val;
+            delete this;
+            wic_pv_clear(&dead);
+        }
+    }
+};
+
 class QueryWriter final : public tt::Com<QueryWriter, IWICMetadataQueryWriter_> {
     LONG own_refs_ = 1;
 public:
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     GUID container;
     IWICMetadataBlockWriter_ *block_writer = nullptr;
     IWICMetadataReader_ *nested_reader = nullptr;
     std::u16string location = u"/";
-    std::vector<std::pair<std::u16string, PROPVARIANT>> items;
+    std::vector<QwItem *> items;
     QueryWriter() = default;
     void publish()
     {
@@ -1704,7 +1996,7 @@ public:
         unreg();
         if (block_writer) tt::com_release_safe(block_writer);
         if (nested_reader) tt::com_release_safe(nested_reader);
-        for (auto &i : items) wic_pv_clear(&i.second);
+        for (auto *i : items) i->release();
     }
     bool try_addref()
     {
@@ -1750,7 +2042,10 @@ public:
     HRESULT WINAPI GetLocation(UINT cch, WCHAR *s, UINT *actual) override { return copy_location(location, cch, s, actual); }
     HRESULT WINAPI GetMetadataByName(const WCHAR *name, PROPVARIANT *v) override
     {
-        if (!name) return E_INVALIDARG;
+        size_t nlen = 0;
+        if (!name || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
+        if (v && !tt_mem_writable(v, sizeof(*v))) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer || nested_reader) {
             QueryReader *qr = nullptr;
             if (block_writer) {
@@ -1761,43 +2056,83 @@ public:
                 qr = new (std::nothrow) QueryReader();
                 if (!qr) return E_OUTOFMEMORY;
                 qr->container = c;
+                tt::UnwindUndo qr_init_undo(qr, [](void *p) { ((QueryReader *)p)->Release(); });
                 { tt::AppCall app; block_writer->AddRef(); }
+                qr_init_undo.end();
                 qr->block_reader = block_writer;
                 qr->publish();
             } else {
                 qr = QueryReader::make_nested(nested_reader, location);
                 if (!qr) return E_OUTOFMEMORY;
             }
+            tt::UnwindUndo qr_undo(qr, [](void *p) { ((QueryReader *)p)->Release(); });
             qr->as_writer = true;
             HRESULT hr = qr->GetMetadataByName(name, v);
+            qr_undo.end();
             qr->Release();
             return hr;
         }
-        for (auto &i : items)
-            if (!wcsicmp_((const WCHAR *)i.first.c_str(), name)) return v ? wic_pv_copy(v, &i.second) : S_OK;
-        return WINCODEC_ERR_PROPERTYNOTFOUND;
+        std::u16string key((const char16_t *)name, nlen);
+        QwItem *hit = nullptr;
+        {
+            tt::ScopedLock l(mu);
+            for (auto *i : items)
+                if (!wcsicmp_((const WCHAR *)i->key.c_str(), (const WCHAR *)key.c_str())) {
+                    hit = i; hit->retain(); break;
+                }
+        }
+        if (!hit) return WINCODEC_ERR_PROPERTYNOTFOUND;
+        tt::UnwindUndo hit_undo(hit, [](void *p) { ((QwItem *)p)->release(); });
+        HRESULT hr = S_OK;
+        if (v) {
+            PROPVARIANT ov = {};
+            hr = wic_pv_copy(&ov, &hit->val);
+            if (SUCCEEDED(hr) && !tt_poke_copy(v, &ov, sizeof(ov))) {
+                wic_pv_clear(&ov);
+                hr = E_INVALIDARG;
+            }
+        }
+        hit_undo.end();
+        hit->release();
+        return hr;
     }
     HRESULT WINAPI GetEnumerator(IEnumString_ **e) override
     {
-        if (!e) return E_INVALIDARG;
+        if (!e || !tt_mem_writable(e, sizeof(*e))) return E_INVALIDARG;
+        *e = nullptr;
+        SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer) {
             IWICMetadataQueryReader_ *qr = nullptr;
             HRESULT hr = wic_query_reader_from_block_reader(block_writer, &qr);
             if (FAILED(hr)) return hr;
-            hr = qr->GetEnumerator(e);
+            tt::UnwindUndo qr_undo(qr, [](void *p) { ((IWICMetadataQueryReader_ *)p)->Release(); });
+            IEnumString_ *en = nullptr;
+            hr = qr->GetEnumerator(&en);
+            qr_undo.end();
             qr->Release();
-            return hr;
+            if (FAILED(hr)) return hr;
+            if (!tt_poke(e, en)) { if (en) en->Release(); return E_INVALIDARG; }
+            return S_OK;
         }
         if (nested_reader) {
             QueryReader *qr = QueryReader::make_nested(nested_reader, location);
             if (!qr) { *e = nullptr; return E_OUTOFMEMORY; }
-            HRESULT hr = qr->GetEnumerator(e);
+            tt::UnwindUndo qr_undo(qr, [](void *p) { ((QueryReader *)p)->Release(); });
+            IEnumString_ *en = nullptr;
+            HRESULT hr = qr->GetEnumerator(&en);
+            qr_undo.end();
             qr->Release();
-            return hr;
+            if (FAILED(hr)) return hr;
+            if (!tt_poke(e, en)) { if (en) en->Release(); return E_INVALIDARG; }
+            return S_OK;
         }
         EnumStrings *en = new (std::nothrow) EnumStrings();
         if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
-        for (auto &i : items) en->s.push_back(i.first);
+        {
+            tt::ScopedLock l(mu);
+            en->s.reserve(items.size());
+            for (auto *i : items) en->s.push_back(i->key);
+        }
         *e = en;
         return S_OK;
     }
@@ -1906,7 +2241,8 @@ public:
     }
     HRESULT WINAPI SetMetadataByName(const WCHAR *name, const PROPVARIANT *v) override
     {
-        if (!name || !v) return E_INVALIDARG;
+        size_t nlen = 0;
+        if (!name || !v || !tt_safe_cwcsnlen(name, 32768, &nlen) || !tt_mem_readable(v, sizeof(*v))) return E_INVALIDARG;
         if (name[0] != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
         SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer) {
@@ -1990,17 +2326,28 @@ public:
                     return WINCODEC_ERR_UNEXPECTEDMETADATATYPE;
             }
         }
-        PROPVARIANT c;
+        PROPVARIANT c = {};
         HRESULT hr = wic_pv_copy(&c, v);
         if (FAILED(hr)) return hr;
-        for (auto &i : items)
-            if (!wcsicmp_((const WCHAR *)i.first.c_str(), name)) { PROPVARIANT old = i.second; i.second = c; wic_pv_clear(&old); return S_OK; }
-        items.push_back({ std::u16string((const char16_t *)name), c });
+        std::u16string key((const char16_t *)name, nlen);
+        QwItem *ni = new (std::nothrow) QwItem(std::move(key), c);
+        if (!ni) { wic_pv_clear(&c); return E_OUTOFMEMORY; }
+        QwItem *old = nullptr;
+        {
+            tt::ScopedLock l(mu);
+            for (auto *&i : items)
+                if (!wcsicmp_((const WCHAR *)i->key.c_str(), (const WCHAR *)ni->key.c_str())) {
+                    old = i; i = ni; ni = nullptr; break;
+                }
+            if (ni) items.push_back(ni);
+        }
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI RemoveMetadataByName(const WCHAR *name) override
     {
-        if (!name) return E_INVALIDARG;
+        size_t nlen = 0;
+        if (!name || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer) {
             const char16_t *p = (const char16_t *)name;
@@ -2033,13 +2380,18 @@ public:
             if (!tt_probe_com_slots(cur, { 3, 5, 6, 7, 9, 11 })) { tt::com_release_safe(cur); return E_INVALIDARG; }
             return walk_writer_path(cur, p, nullptr);
         }
-        for (size_t k = 0; k < items.size(); k++)
-            if (!wcsicmp_((const WCHAR *)items[k].first.c_str(), name)) {
-                PROPVARIANT old = items[k].second;
-                items.erase(items.begin() + k);
-                wic_pv_clear(&old);
-                return S_OK;
-            }
+        std::u16string key((const char16_t *)name, nlen);
+        QwItem *dead = nullptr;
+        {
+            tt::ScopedLock l(mu);
+            for (size_t k = 0; k < items.size(); k++)
+                if (!wcsicmp_((const WCHAR *)items[k]->key.c_str(), (const WCHAR *)key.c_str())) {
+                    dead = items[k];
+                    items.erase(items.begin() + k);
+                    break;
+                }
+        }
+        if (dead) { dead->release(); return S_OK; }
         return WINCODEC_ERR_PROPERTYNOTFOUND;
     }
 };
@@ -2057,7 +2409,8 @@ IWICMetadataReader_ *wic_meta_reader(const GUID &fmt, std::vector<wic_item> item
         for (auto &i : items) { wic_pv_clear(&i.schema); wic_pv_clear(&i.id); wic_pv_clear(&i.value); }
         return nullptr;
     }
-    r->fmt = fmt; r->items = std::move(items);
+    r->fmt = fmt;
+    for (auto &it : items) push_item_ref(r->items, it);
     if (const GUID *c = find_reader_clsid(fmt)) { r->clsid = *c; r->has_clsid = true; }
     return r;
 }
@@ -2145,9 +2498,7 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
                     if (SUCCEEDED(wic_create_stream(&sub_stm)) && sub_stm) {
                         if (SUCCEEDED(sub_stm->InitializeFromIStream(src_stream))) {
                             auto *mr = static_cast<MetaReader *>(sub_r);
-                            mr->stream = sub_stm;
-                            mr->load_pos = sub_off;
-                            mr->persist_opts = opts;
+                            mr->set_initial_stream(sub_stm, sub_off, opts);
                             sub_stm = nullptr;
                         }
                         if (sub_stm) sub_stm->Release();
@@ -2442,9 +2793,11 @@ public:
         if (!container || !tt_mem_readable(container, sizeof(*container)) ||
             !tt_probe_com_slots(s, { 3, 5 }) || !r || !tt_mem_writable(r, sizeof(*r)))
             return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICMetadataReaderInfo_ *>(this));
         GUID cg{};
         memcpy(&cg, container, sizeof(cg));
         *r = FALSE;
+        BOOL matched = FALSE;
         uint64_t saved = 0, np = 0;
         { tt::AppCall app; (void)s->Seek(0, 1, &saved); }
         for (UINT i = 0; i < h->npats; i++) {
@@ -2460,9 +2813,10 @@ public:
             if (FAILED(hr) || got < pd.len) continue;
             bool ok = true;
             for (UINT k = 0; k < pd.len; k++) if ((buf[k] & pd.mask[k]) != (pd.pat[k] & pd.mask[k])) { ok = false; break; }
-            if (ok) { *r = TRUE; break; }
+            if (ok) { matched = TRUE; break; }
         }
         { tt::AppCall app; (void)s->Seek((int64_t)saved, 0, &np); }
+        if (!tt_poke(r, matched)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI CreateInstance(IWICMetadataReader_ **r) override
@@ -2707,8 +3061,7 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
                         HRESULT ihr = cloned->InitializeFromIStream(src_stm);
                         cl_undo.end();
                         if (SUCCEEDED(ihr)) {
-                            mr->stream = cloned;
-                            mr->load_pos = pos;
+                            mr->set_initial_stream(cloned, pos, mr->persist_opts);
                             cloned = nullptr;
                         }
                         if (cloned) cloned->Release();
