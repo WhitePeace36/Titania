@@ -3607,6 +3607,11 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
             abort_frame();
             return hr;
         }
+        if (core.gdi_dc) core.gdi_free();
+        if (core.drawing) core.leave();
+        if (!core.clips.empty()) unwind_clips();
+        d3d::release(core.staging);
+        core.staging = nullptr;
         b->pf = pf;
         core.set_target(b);
         b->Release();

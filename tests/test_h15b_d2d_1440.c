@@ -195,8 +195,23 @@ static HRESULT unreg_fx(ID2D1Factory1 *fac, const GUID *clsid)
 }
 
 /* =========================================================================
- * 1. H15B-7: HwndRTObj::Resize with active pushed layer
+ * 1. H15B-7: HwndRTObj::Resize with active pushed layer (+ MT FUnlock race)
  * ========================================================================= */
+typedef struct {
+    ID2D1HwndRenderTarget *hrt;
+    volatile LONG stop;
+} MtH15B7Ctx;
+
+static DWORD WINAPI h15b7_resizer(LPVOID arg)
+{
+    MtH15B7Ctx *c = (MtH15B7Ctx *)arg;
+    for (int i = 0; !InterlockedCompareExchange(&c->stop, 0, 0) && i < 80; i++) {
+        D2D1_SIZE_U sz = { (UINT32)(24 + (i & 3) * 8), (UINT32)(24 + ((i >> 1) & 3) * 8) };
+        (void)ID2D1HwndRenderTarget_Resize(c->hrt, &sz);
+    }
+    return 0;
+}
+
 static void test_h15b7(ID2D1Factory1 *fac)
 {
     WNDCLASSW wc = {};
@@ -272,6 +287,33 @@ static void test_h15b7(ID2D1Factory1 *fac)
             ID2D1RenderTarget_PopLayer(rt);
             hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
             CHECK(hr == S_OK, "H15B-7c normal frame reusing layer: hr=%#lx", (unsigned long)hr);
+
+            /* 7d. Review fix: MT concurrent Resize + PushLayer across FUnlock must never leave stale layers */
+            MtH15B7Ctx mctx = { hrt, 0 };
+            HANDLE th = CreateThread(NULL, 0, h15b7_resizer, &mctx, 0, NULL);
+            CHECK(th != NULL, "H15B-7d CreateThread");
+            if (th) {
+                for (int i = 0; i < 60; i++) {
+                    ID2D1RenderTarget_BeginDraw(rt);
+                    ID2D1RenderTarget_PushLayer(rt, &lp, layer);
+                    ID2D1RenderTarget_PopLayer(rt);
+                    (void)ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+                }
+                InterlockedExchange(&mctx.stop, 1);
+                WaitForSingleObject(th, 5000);
+                CloseHandle(th);
+                D2D1_SIZE_U sz_fin = { 40, 28 };
+                hr = ID2D1HwndRenderTarget_Resize(hrt, &sz_fin);
+                CHECK(hr == S_OK, "H15B-7d final Resize(40x28): hr=%#lx", (unsigned long)hr);
+                ID2D1RenderTarget_BeginDraw(rt);
+                ID2D1RenderTarget_PushLayer(rt, &lp, layer);
+                ID2D1RenderTarget_PopLayer(rt);
+                hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+                ps = rt_pixel_size(rt);
+                CHECK(hr == S_OK && ps.width == 40 && ps.height == 28,
+                      "H15B-7d post-race frame: hr=%#lx size=%ux%u (want 40x28)",
+                      (unsigned long)hr, ps.width, ps.height);
+            }
             REL(layer);
         }
         REL(hrt);
