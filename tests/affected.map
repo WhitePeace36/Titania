@@ -15580,3 +15580,13 @@ src/p4_tail_w4.cpp                   ^test_h16_p6sat_1440\b
 src/stdctrls.cpp                     ^test_h16_p6sat_1440\b
 src/difxapi.cpp                      ^test_h16_p6sat_1440\b
 tests/test_h16_p6sat_1440.c          ^test_h16_p6sat_1440\b
+# test_h16_sib_shl_1440: Hunt-16 SIB-H16IO-15/22/27, SIB-H16CB-29, H16O-13/14/15
+src/d3d10.cpp                        ^test_h16_sib_shl_1440\b
+src/dx8vb.cpp                        ^test_h16_sib_shl_1440\b
+src/shell32_pidl.cpp                 ^test_h16_sib_shl_1440\b
+src/shell_ext.cpp                    ^test_h16_sib_shl_1440\b
+src/shell32_ui.cpp                   ^test_h16_sib_shl_1440\b
+src/amd_adl.cpp                      ^test_h16_sib_shl_1440\b
+src/amd_gpu.cpp                      ^test_h16_sib_shl_1440\b
+src/gamingtcui.cpp                   ^test_h16_sib_shl_1440\b
+tests/test_h16_sib_shl_1440.c        ^test_h16_sib_shl_1440\b

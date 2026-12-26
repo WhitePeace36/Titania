@@ -23,6 +23,8 @@
 #include "util/call_refs.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
@@ -2623,7 +2625,8 @@ struct AgileRef final : IAgileReference_ {
         tt::UnwindUndo marshal_undo(nullptr, unwind_marshaling, /*at_end=*/true);
         {
             tt::ScopedLock l(mu);
-            while (marshaling) pthread_cond_wait(&cv, &mu);
+            while (marshaling && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
+            if (marshaling) return (HRESULT)0x80004004; /* E_ABORT */
             if (!stream) {
                 if (!obj) return (HRESULT)0x8000FFFF;
                 marshaling = true;
@@ -2723,7 +2726,11 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
     if (held_obj) refs.give(held_obj);
     if (stream) refs.give(stream);
     if (ctx) refs.give(ctx);
-    *out = static_cast<IAgileReference_ *>(ref);
+    void *res = static_cast<IAgileReference_ *>(ref);
+    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &res, sizeof(res))) {
+        ref->Release();
+        return E_INVALIDARG_;
+    }
     return 0;
 }
 
@@ -7179,7 +7186,11 @@ static WINAPI HRESULT tt_AssocGetDetailsOfPropKey(void *psf, const void *pidl, c
     { tt::AppCall app; hr = sf2->GetDetailsEx(pidl, pkey, pv); }
     sf2_undo.end();
     tt::com_release_safe(sf2);
-    if (hr >= 0 && pfFoundPropKey) *pfFoundPropKey = TRUE;
+    if (hr >= 0 && pfFoundPropKey) {
+        BOOL found = TRUE;
+        if (!tt_mem_writable(pfFoundPropKey, sizeof(BOOL)) || !tt_poke_copy(pfFoundPropKey, &found, sizeof(found)))
+            return E_POINTER;
+    }
     return hr;
 }
 static WINAPI void tt_SHChangeNotifyRegisterThread(DWORD status) { (void)status; }

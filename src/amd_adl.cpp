@@ -116,13 +116,13 @@ static ADLContextImpl *adl_default;    /* ADL_Main_Control_Create's */
 
 static ADLContextImpl *build(adl_malloc_t alloc)
 {
-    ADLContextImpl *c = new (std::nothrow) ADLContextImpl();
-    if (!c) return nullptr;
-    c->alloc = alloc;
     const tt_gpu *g;
     int n = tt_gpu_list(&g);
     tt_gpu_display d[16];
     int nd = tt_gpu_displays(d, 16, true);
+    ADLContextImpl *c = new (std::nothrow) ADLContextImpl();
+    if (!c) return nullptr;
+    c->alloc = alloc;
     c->displays.assign(d, d + nd);
     std::vector<tt_display_adapter> adapters;
     tt_display_adapters(adapters);
@@ -222,6 +222,11 @@ static const tt_gpu &gpu_of(ADLContextImpl *c, int adapter)
 }
 static bool valid_adapter(ADLContextImpl *c, int i) { return i >= 0 && (size_t)i < c->adapters.size(); }
 
+static void unlink_ctx_locked(ADLContextImpl *c)
+{
+    for (ADLContextImpl **p = &adl_contexts; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; }
+    if (adl_default == c) adl_default = nullptr;
+}
 /* ---- control */
 static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connected, void **out)
 {
@@ -235,13 +240,17 @@ static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connec
         tt::ScopedLock l(adl_lock);
         c->next = adl_contexts; adl_contexts = c;
     }
-    *out = c;
+    if (!tt_mem_writable(out, sizeof *out) || !tt_poke_copy(out, &c, sizeof c)) {
+        ADLContextImpl *doomed = nullptr;
+        {
+            tt::ScopedLock l(adl_lock);
+            unlink_ctx_locked(c);
+            if (--c->refs == 0) doomed = c;
+        }
+        delete doomed;
+        return ADL_ERR_INVALID_PARAM;
+    }
     return ADL_OK;
-}
-static void unlink_ctx_locked(ADLContextImpl *c)
-{
-    for (ADLContextImpl **p = &adl_contexts; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; }
-    if (adl_default == c) adl_default = nullptr;
 }
 static CDECL int tt_ADL2_Main_Control_Destroy(void *handle)
 {
@@ -572,10 +581,14 @@ static CDECL int tt_ADL_Display_MVPUStatus_Get(int i, ADLMVPUStatus *s)
 
 /* ---- displays */
 /* the monitors of adapter i (-1: all) */
-static void displays_of(ADLContextImpl *c, int i, std::vector<int> &out)
+static size_t count_displays(const ADLContextImpl *c, int i, int display)
 {
-    for (size_t a = 0; a < c->adapters.size(); a++)
-        if ((i < 0 || (size_t)i == a) && c->adapters[a].display >= 0) out.push_back((int)a);
+    size_t cnt = 0;
+    for (size_t a = 0; a < c->adapters.size(); a++) {
+        int disp = c->adapters[a].display;
+        if ((i < 0 || (size_t)i == a) && disp >= 0 && (display == -1 || disp == display)) cnt++;
+    }
+    return cnt;
 }
 static CDECL int tt_ADL2_Display_DisplayInfo_Get(void *ctx, int i, int *n, ADLDisplayInfo **out, int force_detect)
 {
@@ -585,12 +598,11 @@ static CDECL int tt_ADL2_Display_DisplayInfo_Get(void *ctx, int i, int *n, ADLDi
     if (!n || !out) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(n, sizeof *n) || !tt_mem_writable(out, sizeof *out)) return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
-    std::vector<int> as;
-    displays_of(h.c, i, as);
+    size_t count = count_displays(h.c, i, -1);
     *n = 0;
     *out = nullptr;
-    if (as.empty()) return ADL_OK;
-    size_t bytes = sizeof(ADLDisplayInfo) * as.size();
+    if (!count) return ADL_OK;
+    size_t bytes = sizeof(ADLDisplayInfo) * count;
     ADLDisplayInfo *buf = (ADLDisplayInfo *)adl_call_alloc(h.alloc, bytes);
     if (!buf || !tt_mem_writable(buf, bytes)) {
         ADLDisplayInfo *nullp = nullptr;
@@ -599,11 +611,13 @@ static CDECL int tt_ADL2_Display_DisplayInfo_Get(void *ctx, int i, int *n, ADLDi
     }
     if (!tt_poke_copy(out, &buf, sizeof buf)) return ADL_ERR_INVALID_PARAM;
     memset(buf, 0, bytes);
-    for (size_t k = 0; k < as.size(); k++) {
-        const Adapter &ad = h.c->adapters[(size_t)as[k]];
+    size_t k = 0;
+    for (size_t a = 0; a < h.c->adapters.size(); a++) {
+        if ((i >= 0 && (size_t)i != a) || h.c->adapters[a].display < 0) continue;
+        const Adapter &ad = h.c->adapters[a];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
-        ADLDisplayInfo &o = buf[k];
-        o.displayID = { ad.display, ad.display, as[k], as[k] };
+        ADLDisplayInfo &o = buf[k++];
+        o.displayID = { ad.display, ad.display, (int)a, (int)a };
         o.iDisplayControllerIndex = ad.display;
         snprintf(o.strDisplayName, sizeof o.strDisplayName, "%s", d.name);
         char mfg[4] = { (char)('@' + (d.mfg >> 10 & 31)), (char)('@' + (d.mfg >> 5 & 31)), (char)('@' + (d.mfg & 31)), 0 };
@@ -613,7 +627,7 @@ static CDECL int tt_ADL2_Display_DisplayInfo_Get(void *ctx, int i, int *n, ADLDi
         o.iDisplayInfoValue = 1 | 2;  /* DISPLAYCONNECTED | DISPLAYMAPPED */
         o.iDisplayInfoMask = o.iDisplayInfoValue;
     }
-    int cnt = (int)as.size();
+    int cnt = (int)count;
     if (!tt_poke_copy(n, &cnt, sizeof cnt)) return ADL_ERR_INVALID_PARAM;
     return ADL_OK;
 }
@@ -629,14 +643,13 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
         !tt_mem_writable(ntargets, sizeof *ntargets) || !tt_mem_writable(targets, sizeof *targets))
         return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
-    std::vector<int> as;
-    displays_of(h.c, i, as);
+    size_t count = count_displays(h.c, i, -1);
     *nmaps = *ntargets = 0; *maps = nullptr; *targets = nullptr;
-    if (as.empty()) return ADL_OK;
-    int n = (int)as.size();
+    if (!count) return ADL_OK;
+    int n = (int)count;
     /* each block the program's allocator gave stays in its out-pointer, for the program to free, even when the
      * other allocation fails (bug: a successful first block was lost) */
-    size_t mbytes = sizeof(ADLDisplayMap) * (size_t)n;
+    size_t mbytes = sizeof(ADLDisplayMap) * count;
     ADLDisplayMap *mbuf = (ADLDisplayMap *)adl_call_alloc(h.alloc, mbytes);
     if (!mbuf || !tt_mem_writable(mbuf, mbytes)) {
         ADLDisplayMap *nullp = nullptr;
@@ -646,13 +659,15 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
     if (!tt_poke_copy(maps, &mbuf, sizeof mbuf)) return ADL_ERR_INVALID_PARAM;
     memset(mbuf, 0, mbytes);
     /* Populate mbuf BEFORE the second guest allocator callback so mbuf is never written after it. */
-    for (int k = 0; k < n; k++) {
-        const Adapter &ad = h.c->adapters[(size_t)as[k]];
+    int k = 0;
+    for (size_t a = 0; a < h.c->adapters.size(); a++) {
+        if ((i >= 0 && (size_t)i != a) || h.c->adapters[a].display < 0) continue;
+        const Adapter &ad = h.c->adapters[a];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
         ADLDisplayMap &m = mbuf[k];
         m.iDisplayMapIndex = k;
-        m.displayMode.iAdapterIndex = as[k];
-        m.displayMode.displayID = { ad.display, ad.display, as[k], as[k] };
+        m.displayMode.iAdapterIndex = (int)a;
+        m.displayMode.displayID = { ad.display, ad.display, (int)a, (int)a };
         m.displayMode.iXPos = d.x; m.displayMode.iYPos = d.y; m.displayMode.iXRes = d.w; m.displayMode.iYRes = d.h;
         m.displayMode.iColourDepth = 32;
         m.displayMode.fRefreshRate = d.hz;
@@ -662,8 +677,9 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
         m.iFirstDisplayTargetArrayIndex = k;
         m.iDisplayMapMask = 0xF;
         m.iDisplayMapValue = 4;            /* ADL_DISPLAY_DISPLAYMAP_MANNER_SINGLE */
+        k++;
     }
-    size_t tbytes = sizeof(ADLDisplayTarget) * (size_t)n;
+    size_t tbytes = sizeof(ADLDisplayTarget) * count;
     ADLDisplayTarget *tbuf = (ADLDisplayTarget *)adl_call_alloc(h.alloc, tbytes);
     if (!tbuf || !tt_mem_writable(tbuf, tbytes)) {
         ADLDisplayTarget *nullp = nullptr;
@@ -672,12 +688,15 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
     }
     if (!tt_poke_copy(targets, &tbuf, sizeof tbuf)) return ADL_ERR_INVALID_PARAM;
     memset(tbuf, 0, tbytes);
-    for (int k = 0; k < n; k++) {
-        const Adapter &ad = h.c->adapters[(size_t)as[k]];
+    k = 0;
+    for (size_t a = 0; a < h.c->adapters.size(); a++) {
+        if ((i >= 0 && (size_t)i != a) || h.c->adapters[a].display < 0) continue;
+        const Adapter &ad = h.c->adapters[a];
         ADLDisplayTarget &t = tbuf[k];
-        t.displayID = { ad.display, ad.display, as[k], as[k] };
+        t.displayID = { ad.display, ad.display, (int)a, (int)a };
         t.iDisplayMapIndex = k;
         t.iDisplayTargetMask = t.iDisplayTargetValue = 1;   /* ADL_DISPLAY_DISPLAYTARGET_PREFERRED */
+        k++;
     }
     if (!tt_poke_copy(nmaps, &n, sizeof n) || !tt_poke_copy(ntargets, &n, sizeof n)) return ADL_ERR_INVALID_PARAM;
     return ADL_OK;
@@ -948,12 +967,10 @@ static CDECL int tt_ADL2_Display_Modes_Get(void *ctx, int i, int display, int *n
     if (!tt_mem_writable(n, sizeof *n) || !tt_mem_writable(modes, sizeof *modes)) return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (display < -1 || display >= (int)h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
-    std::vector<int> as, pick;
-    displays_of(h.c, i, as);
-    for (int a : as) if (display == -1 || h.c->adapters[(size_t)a].display == display) pick.push_back(a);
+    size_t count = count_displays(h.c, i, display);
     *n = 0; *modes = nullptr;
-    if (pick.empty()) return display == -1 ? ADL_OK : ADL_ERR_INVALID_DISPLAY_IDX;
-    size_t mbytes = sizeof(ADLMode) * pick.size();
+    if (!count) return display == -1 ? ADL_OK : ADL_ERR_INVALID_DISPLAY_IDX;
+    size_t mbytes = sizeof(ADLMode) * count;
     ADLMode *mbuf = (ADLMode *)adl_call_alloc(h.alloc, mbytes);
     if (!mbuf || !tt_mem_writable(mbuf, mbytes)) {
         ADLMode *nullp = nullptr;
@@ -962,12 +979,15 @@ static CDECL int tt_ADL2_Display_Modes_Get(void *ctx, int i, int display, int *n
     }
     if (!tt_poke_copy(modes, &mbuf, sizeof mbuf)) return ADL_ERR_INVALID_PARAM;
     memset(mbuf, 0, mbytes);
-    for (size_t k = 0; k < pick.size(); k++) {
-        const Adapter &ad = h.c->adapters[(size_t)pick[k]];
+    size_t k = 0;
+    for (size_t a = 0; a < h.c->adapters.size(); a++) {
+        int disp = h.c->adapters[a].display;
+        if ((i >= 0 && (size_t)i != a) || disp < 0 || (display != -1 && disp != display)) continue;
+        const Adapter &ad = h.c->adapters[a];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
-        ADLMode &m = mbuf[k];
-        m.iAdapterIndex = pick[k];
-        m.displayID = { ad.display, ad.display, pick[k], pick[k] };
+        ADLMode &m = mbuf[k++];
+        m.iAdapterIndex = (int)a;
+        m.displayID = { ad.display, ad.display, (int)a, (int)a };
         m.iXPos = d.x; m.iYPos = d.y; m.iXRes = d.w; m.iYRes = d.h;
         m.iColourDepth = 32;
         m.fRefreshRate = d.hz;
@@ -975,7 +995,7 @@ static CDECL int tt_ADL2_Display_Modes_Get(void *ctx, int i, int display, int *n
         m.iModeMask = 0xFF;
         m.iModeValue = 0x02 | 0x04 | 0x40;   /* COLOURFORMAT_8888, ORIENTATION_SUPPORTED_000, REFRESHRATE_ROUNDED; progressive */
     }
-    int cnt = (int)pick.size();
+    int cnt = (int)count;
     if (!tt_poke_copy(n, &cnt, sizeof cnt)) return ADL_ERR_INVALID_PARAM;
     return ADL_OK;
 }

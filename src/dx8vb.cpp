@@ -14,6 +14,8 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include <math.h>
@@ -1575,14 +1577,15 @@ static HRESULT d3d_buf_xfer(IDirect3DBuffer8_ *buf, LONG offset, LONG size, DWOR
     { tt::AppCall app; hr = buf->Lock((UINT)offset, (UINT)size, &locked, flags); }
     if (FAILED(hr)) return hr;
     HRESULT ret = S_OK;
-    if (!locked || !(is_set ? tt_mem_writable(locked, (size_t)size) : tt_mem_readable(locked, (size_t)size))) {
+    if (!locked ||
+        !(is_set ? (tt_mem_writable(locked, (size_t)size) && tt_mem_readable(data, (size_t)size))
+                 : (tt_mem_readable(locked, (size_t)size) && tt_mem_writable(data, (size_t)size)))) {
         ret = E_POINTER;
-    } else if (is_set) {
-        memcpy(locked, data, (size_t)size);
-    } else {
-        memcpy(data, locked, (size_t)size);
+    } else if (!(is_set ? tt_poke_copy(locked, data, (size_t)size)
+                        : tt_poke_copy(data, locked, (size_t)size))) {
+        ret = E_POINTER;
     }
-    { tt::AppCall app; buf->Unlock(); }
+    if (tt_probe_com_slots(buf, { 12 }, false)) { tt::AppCall app; buf->Unlock(); }
     return ret;
 }
 
@@ -1618,15 +1621,17 @@ static HRESULT d3dx_mesh_xfer(ID3DXBaseMesh8_ *mesh, LONG offset, LONG size, DWO
     if (FAILED(hr)) return hr;
     HRESULT ret = S_OK;
     if (!locked || (uintptr_t)locked > UINTPTR_MAX - (uintptr_t)(ULONG)offset ||
-        !(is_set ? tt_mem_writable(locked + (ULONG)offset, (size_t)size)
-                 : tt_mem_readable(locked + (ULONG)offset, (size_t)size))) {
+        !(is_set ? (tt_mem_writable(locked + (ULONG)offset, (size_t)size) && tt_mem_readable(data, (size_t)size))
+                 : (tt_mem_readable(locked + (ULONG)offset, (size_t)size) && tt_mem_writable(data, (size_t)size)))) {
         ret = E_POINTER;
-    } else if (is_set) {
-        memcpy(locked + (ULONG)offset, data, (size_t)size);
-    } else {
-        memcpy(data, locked + (ULONG)offset, (size_t)size);
+    } else if (!(is_set ? tt_poke_copy(locked + (ULONG)offset, data, (size_t)size)
+                        : tt_poke_copy(data, locked + (ULONG)offset, (size_t)size))) {
+        ret = E_POINTER;
     }
-    { tt::AppCall app; if (is_ib) mesh->UnlockIndexBuffer(); else mesh->UnlockVertexBuffer(); }
+    if (tt_probe_com_slots(mesh, { is_ib ? 17u : 15u }, false)) {
+        tt::AppCall app;
+        if (is_ib) mesh->UnlockIndexBuffer(); else mesh->UnlockVertexBuffer();
+    }
     return ret;
 }
 

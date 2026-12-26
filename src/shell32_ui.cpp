@@ -1136,7 +1136,7 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
     tt::IUnknown *psf_;
     HWND view_hwnd_ = nullptr;
     HWND list_hwnd_ = nullptr;
-    tt::ComBox<tt::IUnknown> view_dual_;
+    tt::ComBoxNode<tt::IUnknown> *view_dual_ = nullptr;
     tt::IUnknown *cb_ = nullptr;
     LPARAM arrange_param_ = 0;
     FOLDERSETTINGS_u32 fs_ = { 6 /* FVM_TILE */, 0x40000000u /* FWF_USESEARCHFOLDER */ };
@@ -1293,7 +1293,7 @@ public:
     {
         for (auto &vp : view_props_) if (vp.box) vp.box->unpin();
         view_props_.clear();
-        view_dual_.reset();
+        if (view_dual_) { view_dual_->release(); view_dual_ = nullptr; }
         pthread_mutex_destroy(&view_mtx_);
         tt::com_release_safe(cb_);
         tt::com_release_safe(psf_);
@@ -1586,27 +1586,48 @@ public:
             }
             /* Windows CDefView returns IShellFolderViewDual only via IID_IDispatch, and E_NOINTERFACE for IID_IShellFolderViewDual directly (shelldispatch.c:961). */
             if (giid == IID_IDispatch_u32) {
-                tt::ComBox<tt::IUnknown> cur;
-                { tt::ScopedLock l(view_mtx_); cur = view_dual_; }
+                tt::ComBoxNode<tt::IUnknown> *cur = nullptr;
+                tt::ComBoxNode<tt::IUnknown> *drop = nullptr;
+                {
+                    tt::ScopedLock l(view_mtx_);
+                    cur = view_dual_;
+                    if (cur) cur->pin();
+                }
                 if (!cur) {
                     tt::IUnknown *created = nullptr;
                     auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
                     if (cci) cci(&CLSID_ShellFolderView_u32, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IDispatch_u32, (void **)&created);
                     if (created) {
-                        auto fresh = tt::ComBox<tt::IUnknown>::adopt(created);
-                        tt::ScopedLock l(view_mtx_);
-                        if (!view_dual_) view_dual_ = fresh;
-                        cur = view_dual_;
+                        tt::ComBoxNode<tt::IUnknown> *fresh = tt::ComBoxNode<tt::IUnknown>::adopt(created);
+                        if (fresh) {
+                            tt::ScopedLock l(view_mtx_);
+                            if (!view_dual_) view_dual_ = fresh;
+                            else drop = fresh;
+                            cur = view_dual_;
+                            if (cur) cur->pin();
+                        }
                     }
                 }
-                if (cur && tt::com_addref_safe(cur.get())) {
-                    tt::IUnknown *out_p = cur.get();
-                    if (!tt_poke_copy(ppv, &out_p, sizeof(out_p))) {
+                if (!cur) {
+                    if (drop) drop->release();
+                    return E_FAIL;
+                }
+                tt::UnwindUndo undo_cur(cur, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->release(); });
+                if (drop) drop->release();
+                tt::IUnknown *out_p = cur->ptr;
+                if (tt::com_addref_safe(out_p)) {
+                    if (!tt_mem_writable(ppv, sizeof(*ppv)) || !tt_poke_copy(ppv, &out_p, sizeof(out_p))) {
                         tt::com_release_safe(out_p);
+                        undo_cur.end();
+                        cur->release();
                         return E_POINTER;
                     }
+                    undo_cur.end();
+                    cur->release();
                     return S_OK;
                 }
+                undo_cur.end();
+                cur->release();
                 return E_FAIL;
             }
             static const GUID IID_IPersistHistory_u32 = { 0x91a565c1, 0xe38f, 0x11d0, { 0x94, 0xbf, 0x00, 0xa0, 0xc9, 0x05, 0x5c, 0xbf } };
@@ -2411,16 +2432,19 @@ public:
     HRESULT WINAPI SetAutomationObject(tt::IUnknown *pdisp) override
     {
         SelfPin pin(this);
-        tt::ComBox<tt::IUnknown> next;
+        tt::ComBoxNode<tt::IUnknown> *next = nullptr;
         if (pdisp) {
             if (!tt_probe_com_iface(pdisp, 3, true)) return E_INVALIDARG;
-            next = tt::ComBox<tt::IUnknown>::retain(pdisp);
+            next = tt::ComBoxNode<tt::IUnknown>::retain(pdisp);
             if (!next) return E_OUTOFMEMORY;
         }
+        tt::ComBoxNode<tt::IUnknown> *old = nullptr;
         {
             tt::ScopedLock l(view_mtx_);
-            view_dual_.swap(next);
+            old = view_dual_;
+            view_dual_ = next;
         }
+        if (old) old->release();
         return S_OK;
     }
 };

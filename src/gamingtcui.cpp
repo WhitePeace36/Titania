@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "winrt.h"
 #include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include <deque>
 #include <new>
 #include <stdint.h>
@@ -111,13 +112,20 @@ static WINAPI HRESULT tt_ProcessPendingGameUI(BOOL waitForCompletion)
 
 static WINAPI HRESULT tt_TryCancelPendingGameUI(void)
 {
-    std::deque<pending_ui> cancelled;
+    std::deque<pending_ui> *cancelled = nullptr;
     {
         tt::ScopedLock l(g_ui_lock);
-        if (g_pending && !g_pending->empty()) cancelled.swap(*g_pending);
+        if (g_pending && !g_pending->empty()) {
+            cancelled = g_pending;
+            g_pending = nullptr;
+        }
     }
-    for (const auto &item : cancelled)
+    if (!cancelled) return S_OK;
+    tt::UnwindUndo undo(cancelled, [](void *p) { delete static_cast<std::deque<pending_ui> *>(p); });
+    for (const auto &item : *cancelled)
         invoke_ui(item, (HRESULT)0x80004004u /* E_ABORT */);
+    undo.end();
+    delete cancelled;
     return S_OK;
 }
 

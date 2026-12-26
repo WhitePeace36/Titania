@@ -5,6 +5,7 @@
  */
 #include "shell32_ns.h"
 #include "nls.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -704,7 +705,20 @@ public:
         DWORD c = next_cookie_++;
         sinks_.push_back({ c, box });
         pthread_mutex_unlock(&mu_);
-        *pdwCookie = c;
+        if (!tt_shell::can_write(pdwCookie, sizeof(*pdwCookie)) || !tt_poke_copy(pdwCookie, &c, sizeof(c))) {
+            SinkBox *drop = nullptr;
+            pthread_mutex_lock(&mu_);
+            for (size_t i = 0; i < sinks_.size(); i++) {
+                if (sinks_[i].first == c && sinks_[i].second == box) {
+                    drop = sinks_[i].second;
+                    sinks_.erase(sinks_.begin() + (long)i);
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&mu_);
+            if (drop) drop->unpin();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD dwCookie) override
@@ -1337,7 +1351,11 @@ public:
         if (gbhid == BHID_Filter_s32) {
             if (griid == IID_IUnknown) {
                 AddRef();
-                *ppv = static_cast<IShellItem2_s32 *>(this);
+                void *p = static_cast<IShellItem2_s32 *>(this);
+                if (!tt_shell::can_write(ppv, sizeof(*ppv)) || !tt_poke_copy(ppv, &p, sizeof(p))) {
+                    Release();
+                    return E_POINTER;
+                }
                 return S_OK;
             }
             return E_NOINTERFACE;
@@ -1386,23 +1404,25 @@ public:
     {
         if (!tt_probe_com_iface(other, 6, true) || !order || !tt_shell::can_write(order, sizeof(*order))) return E_INVALIDARG;
         WCHAR *bp = nullptr;
-        wstr b;
         HRESULT ghr = E_FAIL;
         { tt::AppCall app; ghr = other->GetDisplayName(0x80028000 /* SIGDN_DESKTOPABSOLUTEPARSING */, &bp); }
-        if (ghr == S_OK && bp) {
-            safe_read_wstr(bp, b);
-            sh_free_mem(bp);
+        int r = 0;
+        {
+            wstr a, b;
+            if (ghr == S_OK && bp) {
+                safe_read_wstr(bp, b);
+                sh_free_mem(bp);
+            }
+            tt_shell::display_name(abs().data(), 0x80028000, a);
+            r = wcsicmp_s32(a, b);
         }
-        wstr a;
-        tt_shell::display_name(abs().data(), 0x80028000, a);
-        int r = wcsicmp_s32(a, b);
         /* the Desktop sorts after every other item (Win11 desktop CompareIDs), unless the caller asked
          * for equal file system paths to count as equal (SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL) */
         void *op = nullptr;
         bool od = tt_SHGetIDListFromObject(other, &op) >= 0 && tt_shell::pidl_size(op, 2) == 2, me = abs().size() == 2;
         sh_free_mem(op);
         if (me != od && (r || !(hint & 0x20000000))) r = me ? 1 : -1;
-        *order = r;
+        if (!tt_shell::can_write(order, sizeof(*order)) || !tt_poke_copy(order, &r, sizeof(r))) return E_INVALIDARG;
         return r ? S_FALSE : S_OK;
     }
 
@@ -2302,7 +2322,10 @@ static WINAPI HRESULT tt_ILLoadFromStreamEx(IStream_s32 *pstm, void **ppidl)
         sh_free_mem(buf);
         return hr < 0 ? hr : E_FAIL;
     }
-    *ppidl = buf;
+    if (!tt_shell::can_write(ppidl, sizeof(*ppidl)) || !tt_poke_copy(ppidl, &buf, sizeof(buf))) {
+        sh_free_mem(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -2514,6 +2537,8 @@ static WINAPI HRESULT tt_SHBindToFolderIDListParent(IShellFolder_s32 *psf, const
     if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_INVALIDARG;
     *ppv = nullptr;
     if (!pidl || !riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    GUID giid{};
+    memcpy(&giid, riid, sizeof(giid));
     tt_shell::Pidl snap = tt_shell::pidl_copy(pidl);
     if (snap.size() < 2) return E_INVALIDARG;
 
@@ -2528,12 +2553,23 @@ static WINAPI HRESULT tt_SHBindToFolderIDListParent(IShellFolder_s32 *psf, const
         count++;
     }
     bool simple = (count <= 1);
+    uint8_t *parent = nullptr;
+    if (!simple) {
+        parent = (uint8_t *)sh_alloc_mem(last_off + 2);
+        if (!parent) return E_OUTOFMEMORY;
+        if (last_off) memcpy(parent, snap.data(), last_off);
+        parent[last_off] = 0;
+        parent[last_off + 1] = 0;
+    }
+    snap.clear();
+    snap.shrink_to_fit();
     IShellFolder_s32 *desktop = nullptr;
     if (!psf) {
         HRESULT hr = tt_shell32_get_desktop_folder((void **)&desktop);
-        if (hr < 0) return hr;
+        if (hr < 0) { sh_free_mem(parent); return hr; }
         psf = desktop;
     } else if (!tt_probe_com_iface(psf, simple ? 3 : 6, true)) {
+        sh_free_mem(parent);
         return E_INVALIDARG;
     }
 
@@ -2542,29 +2578,28 @@ static WINAPI HRESULT tt_SHBindToFolderIDListParent(IShellFolder_s32 *psf, const
         tt::UnwindUndo undo_desk(desktop, [](void *x) { if (x) static_cast<IShellFolder_s32 *>(x)->Release(); });
         if (simple) {
             tt::AppCall app;
-            hr = psf->QueryInterface(*riid, ppv);
+            hr = psf->QueryInterface(giid, ppv);
         } else {
-            uint8_t *parent = (uint8_t *)sh_alloc_mem(last_off + 2);
-            if (!parent) {
-                undo_desk.end();
-                if (desktop) desktop->Release();
-                return E_OUTOFMEMORY;
-            }
-            if (last_off) memcpy(parent, snap.data(), last_off);
-            parent[last_off] = 0;
-            parent[last_off + 1] = 0;
-            {
-                tt::UnwindUndo undo_par(parent, sh_free_mem);
-                { tt::AppCall app; hr = psf->BindToObject(parent, nullptr, *riid, ppv); }
-                undo_par.end();
-            }
-            sh_free_mem(parent);
+            tt::UnwindUndo undo_par(parent, sh_free_mem);
+            { tt::AppCall app; hr = psf->BindToObject(parent, nullptr, giid, ppv); }
+            undo_par.end();
         }
         undo_desk.end();
     }
+    sh_free_mem(parent);
     if (desktop) desktop->Release();
-    if (hr >= 0 && ppidlLast && tt_shell::can_write(ppidlLast, sizeof(*ppidlLast)))
-        *ppidlLast = (const uint8_t *)pidl + last_off;
+    if (hr >= 0 && ppidlLast) {
+        const void *last = (const uint8_t *)pidl + last_off;
+        if (!tt_shell::can_write(ppidlLast, sizeof(*ppidlLast)) || !tt_poke_copy(ppidlLast, &last, sizeof(last))) {
+            void *bound = nullptr;
+            if (tt_shell::can_read(ppv, sizeof(bound)) && tt_peek_copy(&bound, ppv, sizeof(bound)) && bound) {
+                void *nullp = nullptr;
+                if (tt_shell::can_write(ppv, sizeof(nullp))) (void)tt_poke_copy(ppv, &nullp, sizeof(nullp));
+                tt::com_release_safe(static_cast<tt::IUnknown *>(bound));
+            }
+            return E_POINTER;
+        }
+    }
     return hr;
 }
 
@@ -2603,7 +2638,14 @@ static WINAPI HRESULT tt_SHGetNameFromIDList(const void *pidl, DWORD sigdnName, 
     if (hr < 0) return hr;
     auto s2s = TT_BUILTIN_FN("shlwapi", StrRetToStrW, HRESULT, STRRET_s32 *, const void *, WCHAR **);
     if (s2s) return s2s(&sr, child, ppszName);
-    if (sr.uType == 0 && sr.pOleStr) { *ppszName = sr.pOleStr; return S_OK; }
+    if (sr.uType == 0 && sr.pOleStr) {
+        WCHAR *s = sr.pOleStr;
+        if (!tt_shell::can_write(ppszName, sizeof(*ppszName)) || !tt_poke_copy(ppszName, &s, sizeof(s))) {
+            sh_free_mem(s);
+            return E_POINTER;
+        }
+        return S_OK;
+    }
     return E_FAIL;
 }
 
@@ -2843,7 +2885,13 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
                 void *res = comb ? comb(p_parent, p_child) : nullptr;
                 if (p_parent) sh_free_mem(p_parent);
                 if (p_child) sh_free_mem(p_child);
-                if (res) { *ppidl = res; return S_OK; }
+                if (res) {
+                    if (!tt_shell::can_write(ppidl, sizeof(*ppidl)) || !tt_poke_copy(ppidl, &res, sizeof(res))) {
+                        sh_free_mem(res);
+                        return E_POINTER;
+                    }
+                    return S_OK;
+                }
             }
         } else {
             tt::com_release_safe(pai);

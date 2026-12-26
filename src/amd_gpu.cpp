@@ -27,6 +27,7 @@
 #include "util/gpu_name.h"
 #include "util/guid.h"
 #include "util/poll_eintr.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <vulkan/vulkan.h>
 #include <dirent.h>
@@ -750,7 +751,11 @@ static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID
         auto *f = new (std::nothrow) amd_ifaces::FfxApi();
         if (!f) return E_OUTOFMEMORY;
         f->wmma_fp8 = wmma_fp8;
-        *out = static_cast<amd_ifaces::IAmdExtFfxApi *>(f);
+        void *p = static_cast<amd_ifaces::IAmdExtFfxApi *>(f);
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &p, sizeof(p))) {
+            f->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     if (g == IID_IAmdExtAntiLagApi) {
