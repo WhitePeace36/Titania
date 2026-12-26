@@ -1006,11 +1006,20 @@ static CDECL int tt_pcap_findalldevs(win_pcap_if **alldevsp, char *errbuf)
         if (!dev) {
             dev = (win_pcap_if *)calloc(1, sizeof(win_pcap_if));
             if (!dev) { freeifaddrs(ifap); free_win_if_list(head); set_err(errbuf, "out of memory"); return PCAP_ERROR; }
-            { tt::ScopedLock l(g_pcap_lock); g_pcap_if_nodes.insert(dev); }
             dev->name = strdup(ifa->ifa_name);
             char desc[128];
             snprintf(desc, sizeof(desc), "Linux interface %s", ifa->ifa_name);
             dev->description = strdup(desc);
+            if (!dev->name || !dev->description) {
+                free(dev->name);
+                free(dev->description);
+                free(dev);
+                freeifaddrs(ifap);
+                free_win_if_list(head);
+                set_err(errbuf, "out of memory");
+                return PCAP_ERROR;
+            }
+            { tt::ScopedLock l(g_pcap_lock); g_pcap_if_nodes.insert(dev); }
             if (ifa->ifa_flags & IFF_LOOPBACK) dev->flags |= PCAP_IF_LOOPBACK;
             if (ifa->ifa_flags & IFF_UP)       dev->flags |= PCAP_IF_UP;
             if (ifa->ifa_flags & IFF_RUNNING)  dev->flags |= PCAP_IF_RUNNING;

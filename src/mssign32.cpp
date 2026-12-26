@@ -1465,8 +1465,8 @@ static WINAPI HRESULT tt_SignerFreeSignerContext(SIGNER_CONTEXT_ *pSignerContext
         }
     }
     if (owned) {
-        free(pSignerContext->pbBlob);
-        free(pSignerContext);
+        if (pSignerContext->pbBlob) tt_heap_free(pSignerContext->pbBlob);
+        tt_heap_free(pSignerContext);
     }
     return S_OK_;
 }
@@ -1773,11 +1773,11 @@ static WINAPI HRESULT tt_SignerSignEx(
 
     /* 6. Populate SIGNER_CONTEXT if requested */
     if (ppSignerContext) {
-        auto *ctx = (SIGNER_CONTEXT_ *)calloc(1, sizeof(SIGNER_CONTEXT_));
-        auto *blob = (BYTE *)malloc(pkcs7.size() ? pkcs7.size() : 1u);
+        auto *ctx = (SIGNER_CONTEXT_ *)tt_heap_alloc(sizeof(SIGNER_CONTEXT_), true);
+        auto *blob = (BYTE *)tt_heap_alloc(pkcs7.size() ? pkcs7.size() : 1u, false);
         if (!ctx || !blob) {
-            free(blob);
-            free(ctx);
+            if (blob) tt_heap_free(blob);
+            if (ctx) tt_heap_free(ctx);
             cleanup_handle(); cleanup_prov(); cleanup_certs();
             return E_OUTOFMEMORY_;
         }

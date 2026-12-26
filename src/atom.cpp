@@ -23,6 +23,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include "nls.h"
 bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
@@ -742,11 +743,19 @@ struct RTL_ATOM_BASIC { USHORT ReferenceCount, Pinned, NameLength; WCHAR Name[1]
 static WINAPI NTST tt_RtlCreateAtomTable(ULONG size, local_table **ret)
 {
     if (!ret) return ST_INVALID_PARAMETER;
-    if (*ret) return size ? ST_INVALID_PARAMETER : ST_SUCCESS;
+    NTSTATUS pst = 0;
+    local_table *existing = nullptr;
+    if (!tt_probe_read_val(ret, &existing, &pst)) return pst;
+    if (existing) return size ? ST_INVALID_PARAMETER : ST_SUCCESS;
+    if (!tt_probe_write_range(ret, sizeof(*ret), &pst)) return pst;
     local_table *t = new (std::nothrow) local_table;
     if (!t) return ST_NO_MEMORY;
     { tt::ScopedWrLock l(g_atom_tables_lock); g_atom_tables.insert(t); }
-    *ret = t;
+    if (!tt_poke(ret, t)) {
+        { tt::ScopedWrLock l(g_atom_tables_lock); g_atom_tables.erase(t); }
+        delete t;
+        return (NTST)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+    }
     return ST_SUCCESS;
 }
 static WINAPI NTST tt_RtlEmptyAtomTable(local_table *t, BOOLEAN pinned_too)

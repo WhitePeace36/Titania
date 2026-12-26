@@ -1911,6 +1911,23 @@ LONG adv_install_run(AdvInstallInfo &info)
     return hr;
 }
 
+LONG adv_install_exec(const ustr &inf_in, const ustr *sec_in, const ustr *wdir_in, DWORD flags, bool search_wdir = true)
+{
+    auto *info = new (std::nothrow) AdvInstallInfo;
+    if (!info) return HR_E_OUTOFMEMORY;
+    tt::UnwindUndo info_undo(info, [](void *p) {
+        auto *ai = static_cast<AdvInstallInfo *>(p);
+        adv_install_cleanup(*ai);
+        delete ai;
+    });
+    LONG hr = adv_install_init(inf_in, sec_in, wdir_in, flags, *info, search_wdir);
+    if (hr == HR_S_OK) hr = adv_install_run(*info);
+    info_undo.end();
+    adv_install_cleanup(*info);
+    delete info;
+    return hr;
+}
+
 WINAPI LONG tt_DoInfInstall(const SETUPCOMMAND_PARAMSA_ *setup)
 {
     if (!setup || !tt_mem_readable(setup, sizeof(*setup))) return HR_E_INVALIDARG;
@@ -1920,11 +1937,7 @@ WINAPI LONG tt_DoInfInstall(const SETUPCOMMAND_PARAMSA_ *setup)
     if (setup->dir && !probe_astr(setup->dir, dir)) return HR_E_INVALIDARG;
     if (setup->section_name && !probe_astr(setup->section_name, sec)) return HR_E_INVALIDARG;
 
-    AdvInstallInfo info;
-    LONG hr = adv_install_init(inf, setup->section_name ? &sec : nullptr, setup->dir ? &dir : nullptr, 0, info);
-    if (hr == HR_S_OK) hr = adv_install_run(info);
-    adv_install_cleanup(info);
-    return hr;
+    return adv_install_exec(inf, setup->section_name ? &sec : nullptr, setup->dir ? &dir : nullptr, 0);
 }
 
 WINAPI LONG tt_ExecuteCabW(HANDLE hwnd, CABINFOW_ *pcab, void *reserved)
@@ -1942,11 +1955,7 @@ WINAPI LONG tt_ExecuteCabW(HANDLE hwnd, CABINFOW_ *pcab, void *reserved)
     if (!cab.empty() && !inf.empty() && !src.empty()) {
         tt_ExtractFilesW(wc(cab), wc(src), 0, wc(inf), nullptr, 0);
     }
-    AdvInstallInfo info;
-    LONG hr = adv_install_init(inf, pcab->pszSection ? &sec : nullptr, src.empty() ? nullptr : &src, pcab->dwFlags, info);
-    if (hr == HR_S_OK) hr = adv_install_run(info);
-    adv_install_cleanup(info);
-    return hr;
+    return adv_install_exec(inf, pcab->pszSection ? &sec : nullptr, src.empty() ? nullptr : &src, pcab->dwFlags);
 }
 
 WINAPI LONG tt_ExecuteCabA(HANDLE hwnd, CABINFOA_ *pcab, void *reserved)
@@ -1990,10 +1999,7 @@ WINAPI INT tt_LaunchINFSectionW(HANDLE hwnd, HANDLE hinst, WCHAR *cmdline, INT s
         if (in_f & LIS_QUIET) flags |= RSC_FLAG_QUIET;
         if (in_f & LIS_NOGRPCONV) flags |= RSC_FLAG_NGCONV;
     }
-    AdvInstallInfo info;
-    LONG hr = adv_install_init(inf, hs ? &sec : nullptr, nullptr, flags, info);
-    if (hr == HR_S_OK) hr = adv_install_run(info);
-    adv_install_cleanup(info);
+    LONG hr = adv_install_exec(inf, hs ? &sec : nullptr, nullptr, flags);
     return hr >= 0 ? ADV_SUCCESS : ADV_FAILURE;
 }
 
@@ -2060,11 +2066,7 @@ WINAPI LONG tt_RunSetupCommandW(HANDLE hwnd, const WCHAR *cmd_name, const WCHAR 
 
     if (!(flags & RSC_FLAG_INF)) return launch_exe_w(cmd, &wdir, ph_exe);
 
-    AdvInstallInfo info;
-    LONG hr = adv_install_init(cmd, inf_sec ? &sec : nullptr, &wdir, flags, info, false);
-    if (hr == HR_S_OK) hr = adv_install_run(info);
-    adv_install_cleanup(info);
-    return hr;
+    return adv_install_exec(cmd, inf_sec ? &sec : nullptr, &wdir, flags, false);
 }
 
 WINAPI LONG tt_RunSetupCommandA(HANDLE hwnd, const char *cmd_name, const char *inf_sec, const char *dir,
@@ -2168,14 +2170,26 @@ WINAPI LONG tt_RegInstallW(HANDLE hmod, const WCHAR *section, const STRTABLEW_ *
     if (!k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetTempPathW")(MAX_PATH_, tmp_dir)) return HR_E_FAIL;
     if (!k32<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("GetTempFileNameW")(tmp_dir, (const WCHAR *)u"avp", 0, tmp_ini))
         return HR_E_FAIL;
+    auto *undo_ini = new (std::nothrow) ustr(wz(tmp_ini));
+    if (!undo_ini) { k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini); return HR_E_OUTOFMEMORY; }
+    tt::UnwindUndo ini_undo(undo_ini, [](void *p) {
+        auto *s = static_cast<ustr *>(p);
+        k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(*s));
+        delete s;
+    });
+    auto drop_ini = [&]() {
+        ini_undo.end();
+        k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(*undo_ini));
+        delete undo_ini;
+    };
 
     HANDLE hf = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW")(
         tmp_ini, 0x40000000U /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
-    if (hf == (HANDLE)-1) { k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini); return HR_E_FAIL; }
+    if (hf == (HANDLE)-1) { drop_ini(); return HR_E_FAIL; }
     DWORD wr = 0;
     BOOL wrote = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile")(hf, rdata, rsz, &wr, nullptr);
     k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hf);
-    if (!wrote || wr != rsz) { k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini); return HR_E_FAIL; }
+    if (!wrote || wr != rsz) { drop_ini(); return HR_E_FAIL; }
 
     auto write_ini = k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("WritePrivateProfileStringW");
     WCHAR mod_path[MAX_PATH_] = {};
@@ -2190,10 +2204,10 @@ WINAPI LONG tt_RegInstallW(HANDLE hmod, const WCHAR *section, const STRTABLEW_ *
     }
 
     if (table && tbl.cEntries > 0) {
-        if (tbl.cEntries > 65536 || !tbl.pse) { k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini); return HR_E_INVALIDARG; }
+        if (tbl.cEntries > 65536 || !tbl.pse) { drop_ini(); return HR_E_INVALIDARG; }
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)tbl.cEntries, sizeof(STRENTRYW_), &bytes) || !tt_mem_readable(tbl.pse, bytes)) {
-            k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini);
+            drop_ini();
             return HR_E_INVALIDARG;
         }
         for (DWORD i = 0; i < tbl.cEntries; i++) {
@@ -2201,7 +2215,7 @@ WINAPI LONG tt_RegInstallW(HANDLE hmod, const WCHAR *section, const STRTABLEW_ *
             ustr k, v;
             if (!ent.pszName || !ent.pszValue) continue;
             if (!probe_wstr(ent.pszName, k) || !probe_wstr(ent.pszValue, v)) {
-                k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini);
+                drop_ini();
                 return HR_E_INVALIDARG;
             }
             if (k.empty()) continue;
@@ -2215,7 +2229,7 @@ WINAPI LONG tt_RegInstallW(HANDLE hmod, const WCHAR *section, const STRTABLEW_ *
     ci.pszInf = tmp_ini;
     ci.pszSection = section ? (WCHAR *)wc(sec) : nullptr;
     LONG hr = tt_ExecuteCabW(nullptr, &ci, nullptr);
-    k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini);
+    drop_ini();
     return hr;
 }
 

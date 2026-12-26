@@ -63,6 +63,7 @@ bool entries(const WCHAR *env, std::vector<ustring> &out)
 /* the value of name in pre-snapshotted entries, or false */
 bool find_in(const std::vector<ustring> &es, const char16_t *name, size_t n, ustring &value)
 {
+    if (!n) return false;
     for (const ustring &e : es)
         if (e.size() > n && e[n] == u'=' && name_eq(e.data(), name, n)) { value = e.substr(n + 1); return true; }
     return false;
@@ -143,7 +144,7 @@ static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable_U(const WCHAR *env, const 
     UNICODE_STRING nu = {}, vu = {};
     if (!tt_probe_read_val(name, &nu, &pst)) return pst;
     if (!tt_probe_read_val(value, &vu, &pst) || !tt_probe_write_range(value, sizeof *value, &pst)) return pst;
-    if (!nu.Length) return ST_VARIABLE_NOT_FOUND;
+    if (nu.Length < sizeof(WCHAR)) return ST_VARIABLE_NOT_FOUND;
     if (!tt_probe_read_range(nu.Buffer, nu.Length, &pst)) return pst;
     ustring nstr((const char16_t *)nu.Buffer, nu.Length / 2);
     ustring v;
@@ -192,7 +193,7 @@ static NTSTATUS set_variable(WCHAR **env, const UNICODE_STRING *name, const UNIC
     if (!name) return ST_INVALID_PARAMETER;
     UNICODE_STRING nu = {};
     if (!tt_probe_read_val(name, &nu, &pst)) return pst;
-    if (!nu.Buffer || !nu.Length) return ST_INVALID_PARAMETER;
+    if (!nu.Buffer || nu.Length < sizeof(WCHAR)) return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(nu.Buffer, nu.Length, &pst)) return pst;
     ustring n((const char16_t *)nu.Buffer, nu.Length / 2);
     if (n.find(u'=', 1) != ustring::npos) return ST_INVALID_PARAMETER;

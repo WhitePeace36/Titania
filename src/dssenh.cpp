@@ -781,6 +781,67 @@ bool export_dh_blob(const DssKey &k, DWORD blob_type, std::vector<BYTE> &out)
     return ok;
 }
 
+std::shared_ptr<DssKey> import_dh_priv_blob(uint64_t prov_id, const BYTE *data, DWORD len, DWORD flags)
+{
+    if (len < sizeof(BLOBHEADER_) + sizeof(DSSPUBKEY_)) return nullptr;
+    BLOBHEADER_ hdr{};
+    DSSPUBKEY_ dp{};
+    memcpy(&hdr, data, sizeof(hdr));
+    memcpy(&dp, data + sizeof(hdr), sizeof(dp));
+    if (hdr.bVersion != 2 || hdr.bType != PRIVATEKEYBLOB_) return nullptr;
+    if (hdr.aiKeyAlg != CALG_DH_SF_ && hdr.aiKeyAlg != CALG_DH_EPHEM_) return nullptr;
+    if (dp.magic != MAGIC_DH2_ || dp.bitlen < 512 || dp.bitlen > 4096 || (dp.bitlen & 63u)) return nullptr;
+    size_t key_size = dp.bitlen / 8u;
+    size_t need = sizeof(BLOBHEADER_) + sizeof(DSSPUBKEY_) + key_size * 3;
+    if (len < need) return nullptr;
+
+    size_t off = sizeof(BLOBHEADER_) + sizeof(DSSPUBKEY_);
+    BIGNUM *p = le_to_bn(data + off, key_size); off += key_size;
+    BIGNUM *g = le_to_bn(data + off, key_size); off += key_size;
+    BIGNUM *priv = le_to_bn(data + off, key_size);
+    BIGNUM *pub = BN_new();
+    BN_CTX *bnctx = BN_CTX_new();
+    if (!p || !g || !priv || !pub || !bnctx || BN_is_zero(p) || BN_mod_exp(pub, g, priv, p, bnctx) != 1) {
+        BN_CTX_free(bnctx); BN_free(p); BN_free(g); BN_free(pub); BN_clear_free(priv);
+        ERR_clear_error();
+        return nullptr;
+    }
+    BN_CTX_free(bnctx);
+
+    OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_from_name(nullptr, "DH", nullptr);
+    EVP_PKEY *pkey = nullptr;
+    if (bld && ctx &&
+        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_P, p) &&
+        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_FFC_G, g) &&
+        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PUB_KEY, pub) &&
+        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PRIV_KEY, priv)) {
+        OSSL_PARAM *params = OSSL_PARAM_BLD_to_param(bld);
+        if (params) {
+            if (EVP_PKEY_fromdata_init(ctx) <= 0 ||
+                EVP_PKEY_fromdata(ctx, &pkey, EVP_PKEY_KEYPAIR, params) <= 0) {
+                pkey = nullptr;
+                ERR_clear_error();
+            }
+            OSSL_PARAM_free(params);
+        }
+    }
+    EVP_PKEY_CTX_free(ctx);
+    OSSL_PARAM_BLD_free(bld);
+    BN_free(p); BN_free(g); BN_free(pub); BN_clear_free(priv);
+    if (!pkey) return nullptr;
+
+    auto k = try_shared<DssKey>();
+    if (!k) { EVP_PKEY_free(pkey); return nullptr; }
+    k->prov_id = prov_id;
+    k->algid = hdr.aiKeyAlg;
+    k->flags = flags;
+    k->bitlen = dp.bitlen;
+    k->pkey = pkey;
+    k->has_private = true;
+    return k;
+}
+
 std::shared_ptr<DssKey> duplicate_key_obj(const DssKey &src)
 {
     auto dst = try_shared<DssKey>();
@@ -961,6 +1022,11 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
     prov->prov_name = pname;
 
     pthread_mutex_lock(&g_dss_lock);
+    ULONG_PTR h = alloc_handle_locked(0x50u);
+    if (!h) {
+        pthread_mutex_unlock(&g_dss_lock);
+        return fail(NTE_NO_MEMORY_);
+    }
     if (!verify_ctx) {
         auto cit = g_containers.find(store_key);
         if (new_keyset) {
@@ -980,7 +1046,6 @@ static WINAPI BOOL tt_CPAcquireContext(ULONG_PTR *phProv, const char *pszContain
     }
     prov->id = g_dss_next_id++;
     if (prov->sign_key) prov->sign_key->prov_id = prov->id;
-    ULONG_PTR h = alloc_handle_locked(0x50u);
     g_provs.emplace(h, prov);
     pthread_mutex_unlock(&g_dss_lock);
 
@@ -1174,6 +1239,8 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
     }
 
     pthread_mutex_lock(&g_dss_lock);
+    ULONG_PTR hk = alloc_handle_locked(0x4Bu);
+    if (!hk) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
     if (alg == CALG_DSS_SIGN_) {
         auto dup = duplicate_key_obj(*k);
         if (!dup) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
@@ -1193,7 +1260,6 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
         if (!dup) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
         p->exch_key = std::move(dup);
     }
-    ULONG_PTR hk = alloc_handle_locked(0x4Bu);
     g_keys.emplace(hk, k);
     pthread_mutex_unlock(&g_dss_lock);
 
@@ -1273,6 +1339,7 @@ static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseD
 
     pthread_mutex_lock(&g_dss_lock);
     ULONG_PTR hk = alloc_handle_locked(0x4Bu);
+    if (!hk) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
     g_keys.emplace(hk, k);
     pthread_mutex_unlock(&g_dss_lock);
 
@@ -1311,6 +1378,7 @@ static WINAPI BOOL tt_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *pdw
     if (!dst) return fail_ossl(NTE_FAIL_);
     pthread_mutex_lock(&g_dss_lock);
     ULONG_PTR hk = alloc_handle_locked(0x4Bu);
+    if (!hk) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
     g_keys.emplace(hk, dst);
     pthread_mutex_unlock(&g_dss_lock);
     memcpy(phKey, &hk, sizeof(hk));
@@ -1332,6 +1400,7 @@ static WINAPI BOOL tt_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PTR *
     if (!dst) return fail(NTE_FAIL_);
     pthread_mutex_lock(&g_dss_lock);
     ULONG_PTR hk = alloc_handle_locked(0x4Bu);
+    if (!hk) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
     g_keys.emplace(hk, dst);
     pthread_mutex_unlock(&g_dss_lock);
     memcpy(phUserKey, &hk, sizeof(hk));
@@ -1547,26 +1616,44 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
             p->sign_key = std::move(dup);
             pthread_mutex_unlock(&g_dss_lock);
         }
+    } else if (hdr.bType == PRIVATEKEYBLOB_ && (hdr.aiKeyAlg == CALG_DH_SF_ || hdr.aiKeyAlg == CALG_DH_EPHEM_)) {
+        if (hdr.bVersion != 2) return fail(NTE_BAD_VER_);
+        k = import_dh_priv_blob(p->id, pbData, dwDataLen, dwFlags & 0xFFFFu);
+        if (!k) return fail(NTE_BAD_DATA_);
+        if (hdr.aiKeyAlg == CALG_DH_SF_) {
+            auto dup = duplicate_key_obj(*k);
+            if (!dup) return fail(NTE_NO_MEMORY_);
+            pthread_mutex_lock(&g_dss_lock);
+            p->exch_key = std::move(dup);
+            pthread_mutex_unlock(&g_dss_lock);
+        }
     } else if (hdr.bType == PUBLICKEYBLOB_ && (hdr.aiKeyAlg == CALG_DH_SF_ || hdr.aiKeyAlg == CALG_DH_EPHEM_) && hPubKey) {
         /* DH key agreement: combine peer public key blob with local DH private key hPubKey */
         if (hdr.bVersion != 2) return fail(NTE_BAD_VER_);
         auto local = lookup_key(p->id, hPubKey);
-        if (!local || !local->pkey || !local->has_private) return fail(NTE_BAD_KEY_);
+        if (!local) return fail(NTE_BAD_KEY_);
         if (dwDataLen < sizeof(BLOBHEADER_) + sizeof(DSSPUBKEY_)) return fail(NTE_BAD_DATA_);
         DSSPUBKEY_ dp{};
         memcpy(&dp, pbData + sizeof(BLOBHEADER_), sizeof(dp));
         if ((dp.magic != MAGIC_DH1_ && dp.magic != MAGIC_DH3_) ||
-            dp.bitlen < 512 || dp.bitlen > 2048 || (dp.bitlen & 63u))
+            dp.bitlen < 512 || dp.bitlen > 4096 || (dp.bitlen & 63u))
             return fail(NTE_BAD_DATA_);
         size_t key_size = dp.bitlen / 8u;
         if (dwDataLen < sizeof(BLOBHEADER_) + sizeof(DSSPUBKEY_) + key_size)
             return fail(NTE_BAD_DATA_);
+        EVP_PKEY *local_pkey = nullptr;
+        {
+            tt::CallLock klk(&local->mtx);
+            if (!local->pkey || !local->has_private || EVP_PKEY_up_ref(local->pkey) != 1)
+                return fail(NTE_BAD_KEY_);
+            local_pkey = local->pkey;
+        }
         BIGNUM *p_bn = nullptr, *g_bn = nullptr;
         BIGNUM *peer_y = le_to_bn(pbData + sizeof(BLOBHEADER_) + sizeof(DSSPUBKEY_), key_size);
         EVP_PKEY *peer_pkey = nullptr;
         if (peer_y &&
-            EVP_PKEY_get_bn_param(local->pkey, OSSL_PKEY_PARAM_FFC_P, &p_bn) == 1 &&
-            EVP_PKEY_get_bn_param(local->pkey, OSSL_PKEY_PARAM_FFC_G, &g_bn) == 1) {
+            EVP_PKEY_get_bn_param(local_pkey, OSSL_PKEY_PARAM_FFC_P, &p_bn) == 1 &&
+            EVP_PKEY_get_bn_param(local_pkey, OSSL_PKEY_PARAM_FFC_G, &g_bn) == 1) {
             OSSL_PARAM_BLD *bld = OSSL_PARAM_BLD_new();
             EVP_PKEY_CTX *fctx = EVP_PKEY_CTX_new_from_name(nullptr, "DH", nullptr);
             if (bld && fctx &&
@@ -1586,9 +1673,10 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
             OSSL_PARAM_BLD_free(bld);
         }
         BN_free(p_bn); BN_free(g_bn); BN_free(peer_y);
-        if (!peer_pkey) return fail(NTE_BAD_DATA_);
+        if (!peer_pkey) { EVP_PKEY_free(local_pkey); return fail(NTE_BAD_DATA_); }
 
-        EVP_PKEY_CTX *dctx = EVP_PKEY_CTX_new(local->pkey, nullptr);
+        EVP_PKEY_CTX *dctx = EVP_PKEY_CTX_new(local_pkey, nullptr);
+        EVP_PKEY_free(local_pkey);
         size_t slen = 0;
         std::vector<BYTE> secret;
         bool dok = dctx &&
@@ -1646,6 +1734,7 @@ static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwD
 
     pthread_mutex_lock(&g_dss_lock);
     ULONG_PTR hk = alloc_handle_locked(0x4Bu);
+    if (!hk) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
     g_keys.emplace(hk, k);
     pthread_mutex_unlock(&g_dss_lock);
     memcpy(phKey, &hk, sizeof(hk));
@@ -1759,11 +1848,7 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
             if (!tt::checked_add((size_t)out_need, (size_t)blk + 16u, &buf_sz)) return fail(NTE_BAD_LEN_);
             if (!out.alloc(buf_sz)) return fail(NTE_NO_MEMORY_);
 
-            /* Optional hash before encryption (per CryptoAPI spec) */
-            if (h) {
-                if (h->finished) return fail(NTE_BAD_HASH_STATE_);
-                if (in_len > 0 && !hash_update(*h, in_buf.p, in_len)) return fail_ossl(NTE_FAIL_);
-            }
+            if (h && h->finished) return fail(NTE_BAD_HASH_STATE_);
 
             if (!k->enc_active) {
                 if (k->enc_ctx) EVP_CIPHER_CTX_free(k->enc_ctx);
@@ -1795,6 +1880,9 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
                 k->enc_active = true;
                 k->enc_buffered = 0;
             }
+
+            /* Optional hash before encryption (only after cipher init succeeds so hHash stays clean on error) */
+            if (h && in_len > 0 && !hash_update(*h, in_buf.p, in_len)) return fail_ossl(NTE_FAIL_);
 
             int len1 = 0, len2 = 0;
             bool ok = true;
@@ -1960,6 +2048,7 @@ static WINAPI BOOL tt_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hKey,
 
     pthread_mutex_lock(&g_dss_lock);
     ULONG_PTR hh = alloc_handle_locked(0x48u);
+    if (!hh) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
     g_hashes.emplace(hh, h);
     pthread_mutex_unlock(&g_dss_lock);
     memcpy(phHash, &hh, sizeof(hh));
@@ -2014,6 +2103,7 @@ static WINAPI BOOL tt_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD *p
 
     pthread_mutex_lock(&g_dss_lock);
     ULONG_PTR hh = alloc_handle_locked(0x48u);
+    if (!hh) { pthread_mutex_unlock(&g_dss_lock); return fail(NTE_NO_MEMORY_); }
     g_hashes.emplace(hh, dst);
     pthread_mutex_unlock(&g_dss_lock);
     memcpy(phHash, &hh, sizeof(hh));
@@ -2213,7 +2303,7 @@ static WINAPI BOOL tt_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, const 
     auto h = lookup_hash(p->id, hHash);
     if (!h) return FALSE;
     auto k = lookup_key(p->id, hPubKey);
-    if (!k || !k->pkey || k->algid != CALG_DSS_SIGN_) return fail(NTE_BAD_KEY_);
+    if (!k) return fail(NTE_BAD_KEY_);
     if (sDescription) {
         size_t dlen = 0;
         if (!tt_safe_wcsnlen(sDescription, 4096, &dlen) || dlen >= 4096)
@@ -2223,10 +2313,18 @@ static WINAPI BOOL tt_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, const 
     if (!pbSignature || dwSigLen != 40u || !tt_mem_readable(pbSignature, 40u))
         return fail(ERROR_INVALID_PARAMETER);
 
+    EVP_PKEY *vkey = nullptr;
+    {
+        tt::CallLock klk(&k->mtx);
+        if (!k->pkey || k->algid != CALG_DSS_SIGN_ || EVP_PKEY_up_ref(k->pkey) != 1)
+            return fail(NTE_BAD_KEY_);
+        vkey = k->pkey;
+    }
+
     std::vector<BYTE> hdig;
     {
         tt::CallLock hlk(&h->mtx);
-        if (!finalize_hash(*h)) return fail_ossl(NTE_BAD_HASH_);
+        if (!finalize_hash(*h)) { EVP_PKEY_free(vkey); return fail_ossl(NTE_BAD_HASH_); }
         hdig = h->digest;
     }
 
@@ -2234,7 +2332,8 @@ static WINAPI BOOL tt_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, const 
     memcpy(sig40, pbSignature, 40);
     std::vector<BYTE> der = dss_sig_le_to_der(sig40);
 
-    EVP_PKEY_CTX *vctx = EVP_PKEY_CTX_new(k->pkey, nullptr);
+    EVP_PKEY_CTX *vctx = EVP_PKEY_CTX_new(vkey, nullptr);
+    EVP_PKEY_free(vkey);
     int rc = 0;
     if (vctx && EVP_PKEY_verify_init(vctx) == 1)
         rc = EVP_PKEY_verify(vctx, der.data(), der.size(), hdig.data(), hdig.size());

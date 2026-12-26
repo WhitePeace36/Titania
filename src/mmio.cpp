@@ -258,7 +258,9 @@ static LONG dev_read(mmio *m, LONG pos, char *buf, LONG n, bool locked = false)
             LRESULT sr = locked ? send_locked(m, MMIOM_SEEK, pos, SEEK_SET) : send(m, MMIOM_SEEK, pos, SEEK_SET);
             if (sr == -1) return -1;
         }
-        return n > 0 ? (LONG)(locked ? send_locked(m, MMIOM_READ, (LPARAM)buf, n) : send(m, MMIOM_READ, (LPARAM)buf, n)) : 0;
+        if (n <= 0) return 0;
+        LONG got = (LONG)(locked ? send_locked(m, MMIOM_READ, (LPARAM)buf, n) : send(m, MMIOM_READ, (LPARAM)buf, n));
+        return got > n ? n : got;
     }
     if (n < 0) return -1;
     DWORD sp = ((DWORD (WINAPI *)(HANDLE, LONG, LONG *, DWORD))tt_cached_builtin(&k32_SetFilePointer, "kernel32", "SetFilePointer"))(m->fh, pos, nullptr, 0 /* FILE_BEGIN */);

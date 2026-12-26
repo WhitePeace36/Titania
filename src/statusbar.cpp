@@ -16,6 +16,7 @@
  */
 #include "ui.h"
 #include "controls_ref.h"
+#include "util/guest_probe.h"
 #include <vector>
 
 using namespace tt_ui;
@@ -455,7 +456,12 @@ static WINAPI HWND tt_CreateStatusWindowW(LONG style, const WCHAR *text, HWND pa
 }
 static WINAPI HWND tt_CreateStatusWindowA(LONG style, const char *text, HWND parent, UINT id)
 {
-    tt::A16 w(text ? text : "");
+    std::string s;
+    if (text && !tt_read_guest_astr(text, s)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return nullptr;
+    }
+    tt::A16 w(text ? s.c_str() : "");
     return tt_CreateStatusWindowW(style, text ? w.c_str() : nullptr, parent, id);
 }
 /* DrawStatusText: one part's frame and text as the status bar draws it */

@@ -506,7 +506,7 @@ void clear_outs(Call &c)
             const uint8_t *target = (t[1] & FC_SIMPLE_POINTER) ? t + 2 : t + 2 + (int16_t)u16(t + 2);
             n = (t[1] & FC_SIMPLE_POINTER) && base_wire_size(*target) ? base_mem_size(*target) : e.memsize(target);
         } else continue;
-        if (n && !e.err) memset(ptr, 0, n);
+        if (n && !e.err && tt_mem_writable(ptr, n)) memset(ptr, 0, n);
     }
 }
 
@@ -875,6 +875,7 @@ struct AsyncNdrState {
     Call *cp = nullptr;
     std::vector<uint8_t> frame_copy;
     Binding b;
+    uint8_t *unwind_buf = nullptr;
     bool outs = false;
     bool has_ret = false;
     uint32_t ret_size = 0;
@@ -902,6 +903,23 @@ void async_unbind(AsyncNdrState *st_obj, DWORD *st)
     }
 }
 
+void async_start_unwind(void *p)
+{
+    auto *as = static_cast<AsyncNdrState *>(p);
+    if (as->unwind_buf) {
+        tt_heap_free(as->unwind_buf);
+        as->unwind_buf = nullptr;
+    }
+    if (as->cp) {
+        clear_outs(*as->cp);
+        DWORD st = RPC_S_CALL_FAILED;
+        async_unbind(as, &st);
+        delete as->cp;
+        as->cp = nullptr;
+    }
+    delete as;
+}
+
 } // namespace
 
 DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame,
@@ -911,17 +929,18 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
     if (!desc || !f || !frame || !tt_mem_readable(desc, sizeof(*desc))) return RPC_S_INVALID_ARG;
     auto *as = new (std::nothrow) AsyncNdrState;
     if (!as) return RPC_S_OUT_OF_MEMORY;
+    tt::UnwindUndo as_undo(as, async_start_unwind);
     as->cp = new (std::nothrow) Call;
-    if (!as->cp) { delete as; return RPC_S_OUT_OF_MEMORY; }
+    if (!as->cp) { as_undo.end(); delete as; return RPC_S_OUT_OF_MEMORY; }
     Call &c = *as->cp;
     c.desc = *desc;
     c.desc.pFormatTypes = types;
-    if (!parse(f, types, c.pr)) { delete as->cp; delete as; return RPC_S_INTERNAL_ERROR; }
+    if (!parse(f, types, c.pr)) { as_undo.end(); delete as->cp; delete as; return RPC_S_INTERNAL_ERROR; }
     Proc &pr = c.pr;
-    if (pr.oi_flags & OI_OBJECT) { delete as->cp; delete as; return RPC_S_CANNOT_SUPPORT; }
+    if (pr.oi_flags & OI_OBJECT) { as_undo.end(); delete as->cp; delete as; return RPC_S_CANNOT_SUPPORT; }
     size_t fbytes = pr.stack ? (size_t)pr.stack : sizeof(void *);
-    if (pr.handle && (size_t)u16(pr.handle + 2) + sizeof(void *) > fbytes) { delete as->cp; delete as; return RPC_S_INTERNAL_ERROR; }
-    if (!tt_mem_readable(frame, fbytes)) { delete as->cp; delete as; return RPC_S_INVALID_ARG; }
+    if (pr.handle && (size_t)u16(pr.handle + 2) + sizeof(void *) > fbytes) { as_undo.end(); delete as->cp; delete as; return RPC_S_INTERNAL_ERROR; }
+    if (!tt_mem_readable(frame, fbytes)) { as_undo.end(); delete as->cp; delete as; return RPC_S_INVALID_ARG; }
     as->frame_copy.resize(fbytes);
     memcpy(as->frame_copy.data(), frame, fbytes);
     c.frame = as->frame_copy.data();
@@ -966,6 +985,7 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
         else {
             buf = (uint8_t *)tt_heap_alloc(len + 8, true);
             if (!buf) st = RPC_S_OUT_OF_MEMORY;
+            as->unwind_buf = buf;
             c.msg.Buffer = buf;
         }
     }
@@ -986,8 +1006,10 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
         c.msg.Buffer = nullptr;
         c.msg.BufferLength = 0;
     }
+    as->unwind_buf = nullptr;
     if (buf) tt_heap_free(buf);
     if (st) {
+        as_undo.end();
         clear_outs(c);
         async_unbind(as, &st);
         delete as->cp;
@@ -1001,6 +1023,7 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
         else as->ret_size = (uint32_t)sizeof(void *);
         if (!as->ret_size || as->ret_size > 8) as->ret_size = (uint32_t)sizeof(DWORD);
     }
+    as_undo.end();
     *state_out = as;
     return 0;
 }

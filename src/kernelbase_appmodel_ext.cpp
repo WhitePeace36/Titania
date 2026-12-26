@@ -3334,9 +3334,19 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 ran
     if (!g_pkgdep_next_ctx) g_pkgdep_next_ctx = 0x50440001u;
     g_pkgdep_ctxs[k] = { id, fn, rank };
     pthread_mutex_unlock(&g_pkgdep_lock);
+    WCHAR *dup = nullptr;
+    if (pkgFullNameOut) {
+        dup = am_heap_dup_wstr(fn);
+        if (!dup) {
+            pthread_mutex_lock(&g_pkgdep_lock);
+            g_pkgdep_ctxs.erase(k);
+            pthread_mutex_unlock(&g_pkgdep_lock);
+            return (HRESULT_W705)0x8007000E;
+        }
+    }
     g_pkg_graph_rev.fetch_add(1, std::memory_order_acq_rel);
     *ctxOut = (HANDLE)k;
-    if (pkgFullNameOut) *pkgFullNameOut = am_heap_dup_wstr(fn);
+    if (pkgFullNameOut) *pkgFullNameOut = dup;
     return 0;
 }
 

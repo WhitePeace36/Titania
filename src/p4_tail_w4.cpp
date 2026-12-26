@@ -5359,14 +5359,20 @@ static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreat
     auto rf = w4_api<rf_t>("kernel32", "ReadFile");
     auto ch = w4_api<ch_t>("kernel32", "CloseHandle");
     if (!cfa || !rf || !ch) return E_FAIL;
+    tt::CallRefs refs;
     HANDLE h = cfa(path.c_str(), dwAccess ? dwAccess : 0x80000000u, 1u /* FILE_SHARE_READ */,
                    nullptr, dwCreationDistribution ? dwCreationDistribution : 3u /* OPEN_EXISTING */,
                    0x80u, nullptr);
     if (!h || h == INVALID_HANDLE_VALUE)
         return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
+    refs.hold(h, [](void *p) {
+        auto c = w4_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        if (c) c((HANDLE)p);
+    });
     IStream_w4 *stm = nullptr;
     HRESULT hr = tt_MimeOleCreateByteStream((void **)&stm);
-    if (FAILED(hr) || !stm) { ch(h); return FAILED(hr) ? hr : E_OUTOFMEMORY; }
+    if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+    w4_hold_com(refs, stm);
     BYTE buf[4096];
     HRESULT io_hr = S_OK;
     for (;;) {
@@ -5382,16 +5388,11 @@ static WINAPI HRESULT tt_MimeOleOpenFileStream(LPCSTR pszFilePath, DWORD dwCreat
         if (FAILED(io_hr)) break;
         if (wr < got) { io_hr = (HRESULT)0x80030070u; break; }
     }
-    ch(h);
-    if (FAILED(io_hr)) {
-        tt::com_release_safe(stm);
-        return io_hr;
-    }
+    refs.undo(h);
+    if (FAILED(io_hr)) return io_hr;
     { tt::AppCall app; io_hr = stm->Seek(0, 0, nullptr); }
-    if (FAILED(io_hr)) {
-        tt::com_release_safe(stm);
-        return io_hr;
-    }
+    if (FAILED(io_hr)) return io_hr;
+    refs.give(stm);
     *ppStream = stm;
     return S_OK;
 }

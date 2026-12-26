@@ -16,6 +16,7 @@
  */
 #include "user.h"
 #include "kbdlayout.h"
+#include "util/guest_probe.h"
 #include <xkbcommon/xkbcommon.h>
 #include <unicode/unorm2.h>
 #include <array>
@@ -609,13 +610,14 @@ bool tt_kbd_name(HANDLE hkl, WCHAR out[9])
 }
 HANDLE tt_kbd_load(const WCHAR *klid_str, UINT flags)
 {
-    uint32_t klid = 0; int digits = 0;
-    for (const WCHAR *p = klid_str; *p; p++, digits++) {
-        int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : -1;
-        if (d < 0 || digits >= 8) return nullptr;
+    std::u16string s;
+    if (!tt_read_guest_wstr(klid_str, s, 16) || s.empty() || s.size() > 8) return nullptr;
+    uint32_t klid = 0;
+    for (char16_t ch : s) {
+        int d = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+        if (d < 0) return nullptr;
         klid = klid << 4 | (uint32_t)d;
     }
-    if (!digits) return nullptr;
     uint16_t id = (uint16_t)(klid & 0xFFFF);
     KbdLock g;
     ensure_locked();

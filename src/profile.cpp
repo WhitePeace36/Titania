@@ -1372,6 +1372,7 @@ static WINAPI BOOL tt_GetVolumeInformationA(LPCSTR root, LPSTR name, DWORD nl, D
     if (!gvi((LPCWSTR)(root ? r.c_str() : nullptr), wn, MAX_PATH + 1, &s_tmp, &mc_tmp, &fl_tmp, wf, MAX_PATH + 1)) return FALSE;
     tt::Malloc<char> un(name ? tt_w2acp(wn, -1) : nullptr);
     tt::Malloc<char> uf(fs ? tt_w2acp(wf, -1) : nullptr);
+    if ((name && !un) || (fs && !uf)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
     size_t un_len = un ? strlen(un) : 0;
     size_t uf_len = uf ? strlen(uf) : 0;
     if (fs && (size_t)fl < uf_len + 1) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return FALSE; }

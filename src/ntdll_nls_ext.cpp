@@ -1225,7 +1225,7 @@ static WINAPI NTSTATUS tt_RtlUTF8StringToUnicodeString(UNICODE_STRING *dst, cons
         dst->Length = (USHORT)out;
         dst->MaximumLength = (USHORT)(need + 2u);
         dst->Buffer = buf;
-        return ST_SUCCESS;
+        return st;
     }
     if (!d.Buffer || d.MaximumLength < need + 2u) return ST_BUFFER_OVERFLOW;
     if (!tt_probe_write_range(d.Buffer, need + 2u, &pst)) return pst;
@@ -1235,7 +1235,7 @@ static WINAPI NTSTATUS tt_RtlUTF8StringToUnicodeString(UNICODE_STRING *dst, cons
     ULONG out = sc->len;
     dst->Length = (USHORT)out;
     if (out + 2u <= d.MaximumLength) d.Buffer[out / 2] = 0;
-    return ST_SUCCESS;
+    return st;
 }
 
 static WINAPI NTSTATUS tt_RtlUnicodeStringToUTF8String(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc_dst)
@@ -1272,7 +1272,7 @@ static WINAPI NTSTATUS tt_RtlUnicodeStringToUTF8String(STRING_ *dst, const UNICO
         dst->Length = (USHORT)out;
         dst->MaximumLength = (USHORT)(need + 1u);
         dst->Buffer = buf;
-        return ST_SUCCESS;
+        return st;
     }
     if (!d.Buffer || d.MaximumLength < need + 1u) return ST_BUFFER_OVERFLOW;
     if (!tt_probe_write_range(d.Buffer, need + 1u, &pst)) return pst;
@@ -1282,7 +1282,7 @@ static WINAPI NTSTATUS tt_RtlUnicodeStringToUTF8String(STRING_ *dst, const UNICO
     ULONG out = sc->len;
     dst->Length = (USHORT)out;
     if (out + 1u <= d.MaximumLength) d.Buffer[out] = 0;
-    return ST_SUCCESS;
+    return st;
 }
 
 static WINAPI BOOLEAN tt_RtlDoesNameContainWildCards(const UNICODE_STRING *expr)
@@ -1729,7 +1729,7 @@ static WINAPI BOOLEAN tt_RtlCultureNameToLCID(const UNICODE_STRING *name, ULONG 
 
 static WINAPI BOOLEAN tt_RtlLCIDToCultureName(ULONG lcid, UNICODE_STRING *name)
 {
-    return tt_RtlLcidToLocaleName(lcid, name, 0, FALSE) == ST_SUCCESS ? TRUE : FALSE;
+    return tt_RtlLcidToLocaleName(lcid, name, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */, FALSE) == ST_SUCCESS ? TRUE : FALSE;
 }
 
 static WINAPI NTSTATUS tt_RtlGetParentLocaleName(const WCHAR *locale_name, UNICODE_STRING *parent, ULONG flags, BOOLEAN alloc)
