@@ -8291,7 +8291,7 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
     vm_away away;
     mem_lock_enter();
     vm_busy_wait_locked(a, end);
-    bool used_host = false;
+    bool used_host = false, has_watch = false;
     uintptr_t first_host = end;
     for (uintptr_t cur = a; cur < end; ) {
         region_node *n = region_find((const void *)cur);
@@ -8302,6 +8302,7 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
                 mem_lock_leave();
                 return ERROR_INVALID_PARAMETER;
             }
+            if (r->flags & REG_F_WRITE_WATCH) has_watch = true;
             uintptr_t next = (uintptr_t)(r->base + r->size);
             if (next <= cur) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
             cur = next;
@@ -8370,6 +8371,7 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
                     mem_lock_leave();
                     return ERROR_INVALID_PARAMETER;
                 }
+                if (r->flags & REG_F_WRITE_WATCH) has_watch = true;
                 uintptr_t next = (uintptr_t)(r->base + r->size);
                 if (next <= c) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
                 c = next;
@@ -8382,12 +8384,35 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
             c = next;
         }
     }
+    auto each_ww = [&](void (*fn)(void *, size_t)) {
+        for (uintptr_t c = a; c < end; ) {
+            region_node *n = region_find((const void *)c);
+            if (n) {
+                uintptr_t hi = std::min(end, (uintptr_t)(n->r.base + n->r.size));
+                if (n->r.flags & REG_F_WRITE_WATCH) fn((void *)c, hi - c);
+                c = hi;
+            } else {
+                region_node *ub = region_upper_bound(c);
+                c = ub && (uintptr_t)ub->r.base < end ? (uintptr_t)ub->r.base : end;
+            }
+        }
+    };
     DWORD err = 0;
-    if (discard && !used_host && !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED)) away.take((uint8_t *)addr, size);   /* (taking would undo a VirtualLock) */
+    /* Preserve dirty write-watch pages before MADV_DONTNEED and re-arm WP markers after, skipping away.take
+     * (mremap MREMAP_DONTUNMAP) so vm_userfaultfd_ctx is never stripped on >= 4 MiB watched ranges. */
+    if (discard && has_watch) {
+        extern void tt_write_watch_on_protect(void *addr, size_t size);
+        each_ww(tt_write_watch_on_protect);
+    }
+    if (discard && !used_host && !has_watch && !__atomic_load_n(&tt_vm_any_locked, __ATOMIC_RELAXED)) away.take((uint8_t *)addr, size);   /* (taking would undo a VirtualLock) */
     if (discard && madvise(addr, size, MADV_DONTNEED) != 0) {
         /* Linux returns EINVAL for mlock'd (VirtualLock) pages without discarding — benign for Windows
          * DiscardVirtualMemory, whereas ENOMEM means part of the range is unmapped. */
         if (errno != EINVAL) err = ERROR_INVALID_PARAMETER;
+    }
+    if (discard && has_watch && !err) {
+        extern void tt_write_watch_rearm(void *addr, size_t size);
+        each_ww(tt_write_watch_rearm);
     }
     mem_lock_leave();
     return err;

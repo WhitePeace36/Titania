@@ -7397,7 +7397,8 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = fal
     Key *there = walk(parent, sub, false);
     if (there && hive_root(there)) {
         std::string f;
-        const FileId a = file_id(path), b = get_sz(mount_files(true), mount_name(there).c_str(), &f) ? file_id(f) : FileId{};
+        Key *mf_ro = mount_files(false);
+        const FileId a = file_id(path), b = mf_ro && get_sz(mf_ro, mount_name(there).c_str(), &f) ? file_id(f) : FileId{};
         return a.ino && a.ino == b.ino && a.dev == b.dev && !(nt && parent != &reg.users) ? ERROR_SUCCESS : parent == &reg.users ? ERROR_ACCESS_DENIED : ERROR_ALREADY_EXISTS;
     }
     if (in_use(path, false)) return 32 /* ERROR_SHARING_VIOLATION */;
@@ -7423,18 +7424,21 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file, bool nt = fal
     if (r) return r;
     if (there) { destroy_children(&tree); return ERROR_ALREADY_EXISTS; }
     if (parent->depth + 1 + tree_depth(&tree) > REG_MAX_DEPTH) { destroy_children(&tree); return ERROR_FILENAME_EXCED_RANGE; }
+    Key *mf = mount_files(true);
+    if (!mf) { destroy_children(&tree); return ERROR_NOT_ENOUGH_MEMORY; }
     Key *root = walk(parent, sub, true, nullptr, true, true, true);
+    if (!root) { destroy_children(&tree); return ERROR_NOT_ENOUGH_MEMORY; }
     key_ref(root);
     mounts.push_back({ root, path, false, false, id, 0, true });
     copy_into(root, &tree, false, true);
     if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     destroy_children(&tree);
-    set_sz(mount_files(true), mount_name(root).c_str(), path);
+    set_sz(mf, mount_name(root).c_str(), path);
     mounts.back().dirty = false;   /* what was read from the file */
     if ((r = t.commit())) {
         u16 name = lower(root->name);
-        mount_files(true)->values.take(lower(mount_name(root)));
+        if (Key *mf2 = mount_files(false)) mf2->values.take(lower(mount_name(root)));
         parent->children.take(name);
         free_tree(root);
         notify(parent, NOTIFY_NAME);
@@ -7467,7 +7471,11 @@ static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
         /* refuse to unload while any live handle references k or its subtree */
         int cap = std::max(64, tt_handle_enum(nullptr, 0, false) + 64);
         std::vector<HANDLE> open_hs((size_t)cap);
-        int nh = tt_handle_enum(open_hs.data(), cap, false);
+        int nh;
+        while ((nh = tt_handle_enum(open_hs.data(), cap, false)) >= cap && cap <= INT_MAX / 2) {
+            cap *= 2;
+            open_hs.resize((size_t)cap);
+        }
         for (int hi = 0; hi < nh; hi++) {
             tt::Ref o = tt::handle(open_hs[hi], TT_OBJ_KEY);
             if (!o) continue;

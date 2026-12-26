@@ -14772,3 +14772,10 @@ src/mmdevapi.cpp                     ^test_h15c_aud_1440\b
 src/winmm_midi.cpp                   ^test_h15c_aud_1440\b
 src/audio.cpp                        ^test_h15c_aud_1440\b
 tests/test_h15c_aud_1440.c           ^test_h15c_aud_1440\b
+src/kernel32_vm.cpp                  ^test_h15e_vm_1440\b
+src/ntdll_vm.cpp                     ^test_h15e_vm_1440\b
+src/ntdll_proc_rtl.cpp               ^test_h15e_vm_1440\b
+src/fiber.cpp                        ^test_h15e_vm_1440\b
+src/sync.cpp                         ^test_h15e_vm_1440\b
+src/registry.cpp                     ^test_h15e_vm_1440\b
+tests/test_h15e_vm_1440.c            ^test_h15e_vm_1440\b

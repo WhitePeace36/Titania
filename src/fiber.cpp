@@ -818,8 +818,6 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
             if (tt_sys_stack_cur == lowered_sys_cur) tt_sys_stack_cur = prev_sys_cur;
             tt_syscall_stack_unwind(cur_sp);
         }
-        if (__builtin_expect(fiber_park_pending(), 0))
-            tt_fiber_reclaim_parked(resumed);
     } else if (parked_sys || has_ntb_frames) {
         /* Migrated to another thread while still holding frames on owner's host stack: keep owner's
          * park count & watermark held until this fiber actually leaves owner's stack (or exits/deletes). */
@@ -830,6 +828,8 @@ static WINAPI __attribute__((no_stack_protector)) void tt_SwitchToFiber(void *ta
         __atomic_store_n(&held_park_pending, (uint32_t)held_parks.size(), __ATOMIC_RELEASE);
         pthread_mutex_unlock(&conv_fiber_lock);
     }
+    if (__builtin_expect(fiber_park_pending(), 0))
+        tt_fiber_reclaim_parked(resumed);
 #else
     if (__builtin_expect(parked_sys || fiber_park_pending(), 0))
         fiber_park_sys32_after(&park, from, parked_sys);

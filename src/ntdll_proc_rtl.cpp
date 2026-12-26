@@ -1054,7 +1054,6 @@ static WINAPI void tt_RtlAcquireReleaseSRWLockExclusive(void *srw)
 #endif
 
 extern void tt_srw_convert_excl_to_shared(void *srw);
-extern BOOLEAN tt_srw_try_convert_shared_to_excl_or_release(void *srw);
 static WINAPI __attribute__((noinline, cold)) void srw_convert_excl_to_shared_slow_ms(void *srw)
 {
     tt_srw_convert_excl_to_shared(srw);
@@ -1077,7 +1076,7 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlTryConvertSRWLockSharedToExclusiveOrRelease(
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
         uint32_t sh = v & (0xFFFFu << 16);
         if (sh == (1u << 16)) {
-            uint32_t nv = (v & ~((0xFFFFu << 16) | 4u /* SRW_RTURN */)) | 1u /* SRW_EXCL */;
+            uint32_t nv = (v & ~((0xFFFFu << 16) | 4u /* SRW_RTURN */ | 8u /* SRW_WBARRIER */)) | 1u /* SRW_EXCL */;
             if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
                 return TRUE;
             continue;

@@ -4181,6 +4181,7 @@ static HANDLE sync_handle(tt_object *o, uint8_t flags, DWORD access, bool reserv
     return h;
 }
 __thread bool tt_nt_create_no_openif;
+void tt_mutex_give_back(tt_object *o, bool abandoned);
 static HANDLE create_named_(tt_object *o, const char *name, int type, const void *sa, DWORD tracked_access, DWORD raw_access)
 {
     tt_sa_copy own;
@@ -4192,7 +4193,29 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
         tt_set_last_nt_error((NTSTATUS)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */);
         return NULL;
     }
-    if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return sync_handle(o, flags, tracked_access | (raw_access & 0x01000000u)); }
+    const bool link_owned = (type == TT_OBJ_MUTEX && tt_mxs(o)->owner != 0);
+    auto finish_owned = [](tt_object *m, HANDLE h) {
+        tt_thread *me = tt_current();
+        if (h) {
+            olock(m); plock(m);
+            if (tt_mxs(m)->owner == me->tid) own_link(me, m);
+            punlock(m); ounlock(m);
+        } else {
+            tt_mutex_give_back(m, false);
+        }
+    };
+    if (!name || !*name) {
+        tt_object_created(o, sa);
+        tt_set_last_error(0);
+        if (!link_owned) return sync_handle(o, flags, tracked_access | (raw_access & 0x01000000u));
+        tt_nosuspend_enter();
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        HANDLE h = sync_handle(o, flags, tracked_access | (raw_access & 0x01000000u));
+        finish_owned(o, h);
+        tt_object_release(o);
+        tt_nosuspend_leave();
+        return h;
+    }
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     extern tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err, const void *sa);
     bool is_ir = (type == TT_OBJ_TIMER) && o->u.timer.is_ir_timer;
@@ -4220,13 +4243,20 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
         if (h) tt_set_last_error(ERROR_ALREADY_EXISTS);
         return h;
     }
+    /* Hold tt_nosuspend across named-mutex publication through own_link so TerminateThread cannot strand ownership. */
+    if (link_owned) tt_nosuspend_enter();
     bool existed = false; DWORD err = 0;
     tt_object *sh = tt_shobj_named(type, name, o, !refused, &existed, &err, sa);
     tt_object_release(o);
-    if (!sh) { tt_set_last_nt_error(sync_named_nt(refused && err == ERROR_FILE_NOT_FOUND ? refused : err)); return NULL; }
+    if (!sh) {
+        if (link_owned) tt_nosuspend_leave();
+        tt_set_last_nt_error(sync_named_nt(refused && err == ERROR_FILE_NOT_FOUND ? refused : err));
+        return NULL;
+    }
     if (type == TT_OBJ_TIMER && !existed) sh->u.timer.is_ir_timer = is_ir;
     DWORD eff = tracked_access | (raw_access & 0x01000000u);
     if (existed) {
+        if (link_owned) tt_nosuspend_leave();
         if (tt_nt_create_no_openif) {
             tt_object_handle_unpin(sh);
             tt_set_last_nt_error((NTSTATUS)0xC0000035 /* STATUS_OBJECT_NAME_COLLISION */);
@@ -4241,6 +4271,15 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
             }
         }
         if ((raw_access & 0x02000000u) && granted_sd) eff = granted_sd | (raw_access & 0x01000000u) | TT_ACCESS_TRACKED_;
+    }
+    if (link_owned && !existed) {
+        __atomic_add_fetch(&sh->refs, 1, __ATOMIC_ACQ_REL);
+        HANDLE h = sync_handle(sh, flags, eff, true);
+        finish_owned(sh, h);
+        tt_object_release(sh);
+        tt_nosuspend_leave();
+        if (h) tt_set_last_error(0);
+        return h;
     }
     HANDLE h = sync_handle(sh, flags, eff, true);
     if (h) tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
@@ -4444,17 +4483,7 @@ static HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name, DWORD access)
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     tt_thread *me = tt_current();
     if (owned) { tt_mxs(o)->owner = me->tid; tt_mxs(o)->recursion = 1; }   /* ignored when the name exists */
-    HANDLE h = create_named(o, name, TT_OBJ_MUTEX, sa, mutex_rights(access), access);
-    if (h && owned && tt_get_last_error() != ERROR_ALREADY_EXISTS) {   /* a new mutex we own: on our list */
-        tt_object *m = href(h, TT_OBJ_MUTEX);
-        if (m) {
-            olock(m); plock(m);
-            if (tt_mxs(m)->owner == me->tid) own_link(me, m);
-            punlock(m); ounlock(m);
-            oref_drop(m);
-        }
-    }
-    return h;
+    return create_named(o, name, TT_OBJ_MUTEX, sa, mutex_rights(access), access);
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexW(void *sa, BOOL owned, LPCWSTR name)
 { char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, owned, n, 0x001F0001u); free(n); TRACE_OBJ("CreateMutexW", name, 0, h, true); return h; }
@@ -6369,28 +6398,6 @@ void tt_srw_convert_excl_to_shared(void *lp)
         }
     }
 }
-BOOLEAN tt_srw_try_convert_shared_to_excl_or_release(void *lp)
-{
-    if (!lp) return FALSE;
-    uint32_t *s = (uint32_t *)lp;
-    for (;;) {
-        uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
-        uint32_t sh = v & SRW_SHARED_MASK;
-        if (sh == SRW_SHARED_ONE) {
-            uint32_t nv = (v & ~(SRW_SHARED_MASK | SRW_RTURN | SRW_WBARRIER)) | SRW_EXCL;
-            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-                return TRUE;
-            continue;
-        }
-        if (sh > SRW_SHARED_ONE) {
-            if (__atomic_compare_exchange_n(s, &v, v - SRW_SHARED_ONE, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-                return FALSE;
-            continue;
-        }
-        return FALSE;
-    }
-}
-
 /* the calling thread owns the section */
 static WINAPI BOOL tt_RtlIsCriticalSectionLockedByThread(CRITICAL_SECTION *cs)
 { return cs && (DWORD)(uintptr_t)__atomic_load_n(&cs->OwningThread, __ATOMIC_RELAXED) == cur_tid() && __atomic_load_n(&cs->RecursionCount, __ATOMIC_RELAXED) > 0; }

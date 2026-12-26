@@ -621,11 +621,23 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
         }
         return st;
     }
+    auto commit_rsec = [&](void *vp, SIZE_T vsz, bool preserve_ph) -> NTSTATUS {
+        if (!commit || !o->u.mapping.rsec) return ST_SUCCESS;
+        DWORD cerr = 0;
+        if (!tt_virtual_alloc(vp, commit < vsz ? commit : vsz, 0x1000 /* MEM_COMMIT */, prot, &cerr)) {
+            if (preserve_ph) tt_vm_unmap_view_preserve(vp);
+            else tt_unmap_view_local(vp, true);
+            return from_error(cerr);
+        }
+        return ST_SUCCESS;
+    };
     if (replace_ph) {
         DWORD wp = (prot & 0xFFu) == 0x10 ? ((prot & ~0xFFu) | 0x20u) : prot;   /* the view's protection, as tt_map_view_raw derives it from access */
         if (NTSTATUS st = tt_vm_map_placeholder_view(*base, n, o->u.mapping.fd, offset, wp, o->u.mapping.rsec, (o->u.mapping.prot & SEC_FILE) != 0)) return st;
+        SIZE_T mapped_sz = page_up(n);
+        if (NTSTATUS cst = commit_rsec(*base, mapped_sz, true)) return cst;
         if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(*base);
-        *size = page_up(n);
+        *size = mapped_sz;
         return ST_SUCCESS;
     }
     DWORD err = 0;
@@ -639,10 +651,11 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
                                                  (o->u.mapping.prot & SEC_COMMIT) != 0))) return ST_NO_MEMORY;
     }
     uintptr_t local_hi = *base ? 0 : (hi_limit ? hi_limit : (TT_64 ? (uintptr_t)0 : tt_max_app_address()));
-    void *p = ::tt_map_view_raw_from(o->u.mapping.fd, vis, o->u.mapping.prot, rsec, o.get(), access, offset, n, *base, local_hi, &err, caller);
+    void *p = ::tt_map_view_raw_from(o->u.mapping.fd, vis, o->u.mapping.prot & ~SEC_NO_CHANGE, rsec, o.get(), access, offset, n, *base, local_hi, &err, caller);
     if (file_rsv) tt_memory_section_put(rsec);   /* the view holds its own reference */
     if (!p) return err == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(err);
     SIZE_T mapped_sz = page_up(n);
+    if (NTSTATUS cst = commit_rsec(p, mapped_sz, false)) return cst;
     if ((prot & 0x100u /* PAGE_GUARD */) && !rsec && !(o->u.mapping.prot & SEC_IMAGE)) {
         DWORD old_p = 0;
         tt_virtual_protect(p, mapped_sz, prot, &old_p);
@@ -803,16 +816,26 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         SA isa = { sizeof isa, safe_oa ? safe_oa->SecurityDescriptor : NULL, safe_oa && (safe_oa->Attributes & OBJ_INHERIT) };
         /* the loader's PAGE_EXECUTE is fine here; CreateFileMapping does not take it */
         ULONG kprot = prot == 0x10 ? 0x20 : prot;   /* (valid_section_prot refuses PAGE_NOACCESS) */
-        ULONG sec_flags = SEC_IMAGE | (attrs & 0x10000000u /* SEC_IMAGE_NO_EXECUTE bit */);
+        ULONG sec_flags = SEC_IMAGE | (attrs & (0x10000000u /* SEC_IMAGE_NO_EXECUTE bit */ | SEC_NO_CHANGE));
+        uint64_t img_req = (max && max_val > 0) ? (uint64_t)max_val : 0;
         HANDLE h;
         {
             NoOpenIfGuard ng(safe_oa);
-            h = tt_create_section_mapping(file, &isa, kprot | sec_flags, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str(), access, false);
+            h = tt_create_section_mapping(file, &isa, kprot | sec_flags, (DWORD)(img_req >> 32), (DWORD)img_req, in.empty() ? NULL : (const WCHAR *)in.c_str(), access, false);
         }
         if (!h) {
             DWORD e = tt_get_last_error();
             if (e == ERROR_ALREADY_EXISTS) return finish(ST_OBJECT_NAME_COLLISION);
             if (!in.empty() && e == ERROR_INVALID_HANDLE) return finish(ST_OBJECT_TYPE_MISMATCH);
+            if (e == ERROR_NOT_ENOUGH_MEMORY && img_req > 0) {
+                uint8_t hdr[4096] = {};
+                ssize_t nr = tt_pread_some(f->u.file.fd, hdr, sizeof hdr, 0);
+                tt_pe_view pev{};
+                if (nr >= 0x40 && tt_pe_parse(hdr, (size_t)nr, &pev, false) && pev.size_of_image) {
+                    uint64_t img_aligned = ((uint64_t)pev.size_of_image + 0xFFF) & ~(uint64_t)0xFFF;
+                    if (img_req > img_aligned) return finish(ST_SECTION_TOO_BIG);
+                }
+            }
             if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return finish(from_error(e));
             uint8_t dos[0x40] = {};
             ssize_t got_r = tt_pread_some(f->u.file.fd, dos, sizeof dos, 0);
@@ -841,18 +864,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
         bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
         if (existed && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_OBJECT_NAME_COLLISION); }
         if (existed && !access) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_DENIED); }
-        if (!existed && mo) {
-            /* a MaximumSize past the image's pages: STATUS_SECTION_TOO_BIG (Windows) */
-            uint64_t img_aligned = (__atomic_load_n(&mo->u.mapping.size, __ATOMIC_ACQUIRE) + 0xFFF) & ~(uint64_t)0xFFF;
-            if (max_val > (int64_t)img_aligned) {
-                tt_handle_close_if(h, mo.get());
-                return finish(ST_SECTION_TOO_BIG);
-            }
-            if (max && max_val > 0 && (uint64_t)max_val < img_aligned)
-                __atomic_store_n(&mo->u.mapping.size, (uint64_t)max_val, __ATOMIC_RELEASE);
-            forget_known_sec(mo.get());
-            if (attrs & SEC_NO_CHANGE) mo->u.mapping.prot |= SEC_NO_CHANGE;
-        }
+        if (!existed && mo) forget_known_sec(mo.get());
         memcpy(out, &h, sizeof h);
         return finish(existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS);
     }
@@ -879,7 +891,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     HANDLE h;
     {
         NoOpenIfGuard ng(safe_oa);
-        h = tt_create_section_mapping(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE | 0x10000000u | 0x40000000u)),
+        h = tt_create_section_mapping(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE | SEC_NO_CHANGE | 0x10000000u | 0x40000000u)),
                                       (DWORD)(size >> 32), (DWORD)size, n.empty() ? NULL : (const WCHAR *)n.c_str(), access, false);
     }
     /* the name belongs to another type (kernel32's ERROR_INVALID_HANDLE; the file handle was checked above), as
@@ -894,7 +906,6 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
     if (existed && !(safe_oa && (safe_oa->Attributes & OBJ_OPENIF))) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_OBJECT_NAME_COLLISION); }
     if (existed && !access) { if (mo) tt_handle_close_if(h, mo.get()); return finish(ST_ACCESS_DENIED); }
-    if (!existed && (attrs & SEC_NO_CHANGE) && mo) mo->u.mapping.prot |= SEC_NO_CHANGE;
     memcpy(out, &h, sizeof h);
     return finish(existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS);
 }
@@ -1099,20 +1110,7 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
     NTSTATUS st = (inherit != 1 && inherit != 2) ? ST_INVALID_PARAMETER :
                   !zero_bits_limit(zero_bits, &hi) ? ST_INVALID_PARAMETER :
                   map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot, hi, commit, __builtin_return_address(0));
-    /* CommitSize: the first pages of a SEC_RESERVE section's view come out committed (up to the view's size; other
-     * sections' views are all committed anyway). Bug, review 247 M2: ignored, they stayed reserved. */
     if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
-        if (st == ST_SUCCESS && commit) {
-            pid_t cpid = 0;
-            if (alloc_target(process, &cpid) == 0 && cpid == 0) {
-                tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
-                if (o && o->u.mapping.rsec) {
-                    DWORD acc = prot & 0xFF, cp = acc == 0x08 ? 0x04 : acc == 0x80 ? 0x40 : acc;   /* write-copy: commit as read-write */
-                    DWORD err = 0;
-                    tt_virtual_alloc(local_base, commit < local_size ? commit : local_size, 0x1000 /* MEM_COMMIT */, cp, &err);
-                }
-            }
-        }
         memcpy(base, &local_base, sizeof local_base);
         memcpy(size, &local_size, sizeof local_size);
     }
@@ -2266,13 +2264,16 @@ static WINAPI NTSTATUS tt_NtAllocateUserPhysicalPagesEx(HANDLE process, ULONG_PT
     }
     if (param_count) {
         size_t pbytes = 0;
-        if (!params || !tt::checked_mul((size_t)param_count, sizeof(EXT_PARAM), &pbytes))
-            return params ? ST_ACCESS_VIOLATION : ST_INVALID_PARAMETER;
+        if (!params) return ST_INVALID_PARAMETER;
+        if ((uintptr_t)params & 7) return ST_DATATYPE_MISALIGNMENT;
+        if (!tt::checked_mul((size_t)param_count, sizeof(EXT_PARAM), &pbytes))
+            return ST_ACCESS_VIOLATION;
         if (!tt_probe_read_range(params, pbytes, &pst)) return pst;
         unsigned seen = 0;
         for (ULONG i = 0; i < param_count; i++) {
             EXT_PARAM ep;
             if (!tt_peek_copy(&ep, params + i, sizeof ep)) return ST_ACCESS_VIOLATION;
+            if (ep.Type & ~0xFFULL) return ST_INVALID_PARAMETER;
             unsigned type = (unsigned)(ep.Type & 0xFFu);
             if (type < 32) {
                 if ((seen >> type) & 1u) return ST_INVALID_PARAMETER;
