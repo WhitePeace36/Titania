@@ -492,8 +492,16 @@ BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * t
         return FALSE;
     }
     if (task) {   /* the task the group's service thread runs as on Windows: it has to exist */
+        size_t nlen = 0;
+        if (!tt_safe_wcsnlen(task, 260, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (nlen >= 260) { tt_set_last_error(ERR_INVALID_TASK_NAME); return FALSE; }
+        std::u16string safe_task(nlen, u'\0');
+        if (nlen && !tt_peek_copy(safe_task.data(), task, nlen * sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
         Task t;
-        if (!read_task(task, &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return FALSE; }
+        if (!read_task((const WCHAR *)safe_task.c_str(), &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return FALSE; }
     }
     /* the ranges MSDN gives; out of them: ERROR_INVALID_PARAMETER rather than a silent clamp */
     int64_t p = *period;
@@ -557,8 +565,9 @@ static WINAPI BOOL tt_AvRtCreateThreadOrderingGroupExW(HANDLE * ctx, const int64
 }
 static WINAPI BOOL tt_AvRtCreateThreadOrderingGroupExA(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * timeout, LPCSTR task)
 {
-    WCHAR *w = task ? to_wide(task) : nullptr;
-    if (task && !w) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
+    DWORD err = ERR_OUTOFMEMORY;
+    WCHAR *w = task ? to_wide(task, &err) : nullptr;
+    if (task && !w) { tt_set_last_error(err); return FALSE; }
     tt::UnwindUndo w_undo(w, free);
     BOOL r = to_create(ctx, period, id, timeout, w);
     w_undo.end();

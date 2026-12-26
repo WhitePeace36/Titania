@@ -1920,13 +1920,19 @@ public:
     {
         if (!p) return;
         auto *e = static_cast<Engine *>(p);
-        if (!__atomic_sub_fetch(&e->app_refs_, SELF_REFS, __ATOMIC_ACQ_REL)) {
-            if (!tt_unwind_ending) e->gone();
-        }
+        if (!__atomic_sub_fetch(&e->app_refs_, SELF_REFS, __ATOMIC_ACQ_REL))
+            e->gone();
+    }
+    static void shutdown_self_end_undo(void *p)
+    {
+        if (!p || !tt_unwind_ending) return;
+        auto *e = static_cast<Engine *>(p);
+        __atomic_sub_fetch(&e->app_refs_, SELF_REFS, __ATOMIC_ACQ_REL);
     }
     HRESULT WINAPI Shutdown() override
     {
-        tt::UnwindUndo self_undo(nullptr, shutdown_self_undo, /*at_end=*/true);
+        tt::UnwindUndo self_undo(nullptr, shutdown_self_undo);
+        tt::UnwindUndo end_self_undo(nullptr, shutdown_self_end_undo, /*at_end=*/true);
         tt::CallRefs refs;
         NotifyRef *n;
         {
@@ -1939,6 +1945,7 @@ public:
             cmds_.push_back({ C_SHUTDOWN, gen_, 0, nullptr });
             pthread_cond_broadcast(&cond_);
             self_undo.held(this);
+            end_self_undo.held(this);
         }
         if (n) refs.hold(n, [](void *p) { drop_notify(static_cast<NotifyRef *>(p)); });
         if (wait_worker()) {   /* in a callback: the worker shuts down after it */
@@ -1949,6 +1956,7 @@ public:
             drain_worker_notify();
         }
         if (n) refs.undo(n);   /* the program may free or unload its callback once Shutdown has returned */
+        end_self_undo.end();
         self_undo.end();
         if (!__atomic_sub_fetch(&app_refs_, SELF_REFS, __ATOMIC_ACQ_REL)) gone();   /* bug: freed here when a callback released it meanwhile */
         return S_OK;
@@ -2532,85 +2540,92 @@ public:
         *flags = ch;
         return S_OK;
     }
+    HRESULT grab_pd(tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> **out)
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (not_loaded()) return E_FAIL;
+        *out = pd_;
+        pd_->grab();
+        return S_OK;
+    }
     HRESULT WINAPI GetPresentationAttribute(const GUID &key, PROPVARIANT *v) override
     {
+        tt::CallRefs refs;
         tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd = nullptr;
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (not_loaded()) return E_FAIL;
-            if (!v) return E_POINTER;
-            pd = pd_;
-            pd->grab();
-        }
-        HRESULT hr = pd->ptr->GetItem(key, v);
-        pd->drop();
+        HRESULT hr = grab_pd(&pd);
+        if (hr < 0) return hr;
+        refs.hold(pd, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *>(p)->drop(); });
+        if (!v) return E_POINTER;
+        { tt::AppCall app; hr = pd->ptr->GetItem(key, v); }
         return hr;
     }
     HRESULT WINAPI GetNumberOfStreams(DWORD *n) override
     {
+        tt::CallRefs refs;
         tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd = nullptr;
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (not_loaded()) return E_FAIL;
-            if (!n) return E_POINTER;
-            pd = pd_;
-            pd->grab();
-        }
-        HRESULT hr = pd->ptr->GetStreamDescriptorCount(n);
-        pd->drop();
+        HRESULT hr = grab_pd(&pd);
+        if (hr < 0) return hr;
+        refs.hold(pd, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *>(p)->drop(); });
+        if (!n) return E_POINTER;
+        { tt::AppCall app; hr = pd->ptr->GetStreamDescriptorCount(n); }
         return hr;
     }
-    HRESULT stream(DWORD i, IMFStreamDescriptor_ **sd, BOOL *sel)
+    static HRESULT stream_unlocked(IMFPresentationDescriptor_ *pd, DWORD i, IMFStreamDescriptor_ **sd, BOOL *sel, tt::CallRefs &refs)
     {
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (not_loaded()) return E_FAIL;
         DWORD n = 0;
-        pd_->ptr->GetStreamDescriptorCount(&n);
+        { tt::AppCall app; pd->GetStreamDescriptorCount(&n); }
         if (i >= n) return E_INVALIDARG;
         BOOL s = FALSE;
-        HRESULT hr = pd_->ptr->GetStreamDescriptorByIndex(i, &s, sd);
+        IMFStreamDescriptor_ *d = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = pd->GetStreamDescriptorByIndex(i, &s, &d); }
+        if (d) refs.hold(d, [](void *p) { tt::com_release_safe(static_cast<IMFStreamDescriptor_ *>(p)); });
+        if (hr < 0) return hr;
+        if (sd) *sd = d;
         if (sel) *sel = s;
-        return hr;
+        return S_OK;
     }
     HRESULT WINAPI GetStreamAttribute(DWORD i, const GUID &key, PROPVARIANT *v) override
     {
+        if (v && !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+        tt::CallRefs refs;
+        tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd = nullptr;
+        HRESULT hr = grab_pd(&pd);
+        if (hr < 0) return hr;
+        refs.hold(pd, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *>(p)->drop(); });
         IMFStreamDescriptor_ *sd = nullptr;
-        HRESULT hr;
-        {
-            tt::ScopedLock l(lock_);
-            hr = stream(i, &sd, nullptr);
+        hr = stream_unlocked(pd->ptr, i, &sd, nullptr, refs);
+        if (hr >= 0) {
+            if (!v) hr = E_POINTER;
+            else if (!sd || !tt_probe_com_iface(sd, 4, true)) hr = E_FAIL;
+            else { tt::AppCall app; hr = sd->GetItem(key, v); }
         }
-        if (hr >= 0) hr = v ? sd->GetItem(key, v) : E_POINTER;
-        if (sd) sd->Release();
         return hr;
     }
     HRESULT WINAPI GetStreamSelection(DWORD i, BOOL *enabled) override
     {
-        IMFStreamDescriptor_ *sd = nullptr;
+        if (enabled && !tt_mem_writable(enabled, sizeof(*enabled))) return E_POINTER;
+        tt::CallRefs refs;
+        tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd = nullptr;
+        HRESULT hr = grab_pd(&pd);
+        if (hr < 0) return hr;
+        refs.hold(pd, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *>(p)->drop(); });
         BOOL sel = FALSE;
-        HRESULT hr;
-        {
-            tt::ScopedLock l(lock_);
-            hr = stream(i, &sd, &sel);
-        }
-        if (sd) sd->Release();
+        hr = stream_unlocked(pd->ptr, i, nullptr, &sel, refs);
         if (hr < 0) return hr;
         if (!enabled) return E_POINTER;
-        *enabled = sel;
-        return S_OK;
+        return tt_poke(enabled, sel) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetStreamSelection(DWORD i, BOOL enabled) override
     {
-        IMFStreamDescriptor_ *sd = nullptr;
-        HRESULT hr;
-        {
-            tt::ScopedLock l(lock_);
-            hr = stream(i, &sd, nullptr);
-            if (hr >= 0) hr = enabled ? pd_->ptr->SelectStream(i) : pd_->ptr->DeselectStream(i);
-        }
-        if (sd) sd->Release();
+        tt::CallRefs refs;
+        tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd = nullptr;
+        HRESULT hr = grab_pd(&pd);
+        if (hr < 0) return hr;
+        refs.hold(pd, [](void *p) { static_cast<tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *>(p)->drop(); });
+        hr = stream_unlocked(pd->ptr, i, nullptr, nullptr, refs);
+        if (hr >= 0) { tt::AppCall app; hr = enabled ? pd->ptr->SelectStream(i) : pd->ptr->DeselectStream(i); }
         return hr;
     }
     HRESULT WINAPI ApplyStreamSelections() override

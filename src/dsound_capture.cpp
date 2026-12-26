@@ -7,6 +7,8 @@
 #include "util/unwind_undo.h"
 #include <new>
 
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+
 namespace tt_ds {
 
 /* ------------------------------------------------------------------ capture */
@@ -41,7 +43,8 @@ public:
     {
         if (thread) {
             k32().SetEvent(quit);
-            k32().WaitForSingleObject(thread, INFINITE);
+            if (!tt_process_only_exiter())
+                k32().WaitForSingleObject(thread, INFINITE);
             k32().CloseHandle(thread);
         }
         if (client) client->Stop();
@@ -54,7 +57,18 @@ public:
         pthread_mutex_destroy(&ctrl_lock);
     }
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
-    void iface_down() { if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void iface_down()
+    {
+        if (__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) return;
+        if (thread && tt_process_only_exiter()) {
+            /* ExitProcess already terminated the capture thread; skip join and teardown of thread-owned state */
+            k32().SetEvent(quit);
+            k32().CloseHandle(thread);
+            thread = nullptr;
+            return;
+        }
+        delete this;
+    }
     void queue(HANDLE h) { if (!h) return; if (npend < 64) pend[npend++] = h; else k32().SetEvent(h); }
     unsigned take_pend_locked(HANDLE hs[64])
     {

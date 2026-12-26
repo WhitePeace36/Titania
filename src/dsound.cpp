@@ -58,11 +58,13 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/muldiv64.h"
+#include "util/plain_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <sched.h>
 #include <new>
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 
 namespace tt_ds {
 namespace {
@@ -105,23 +107,52 @@ struct BufferPin {
     BufferPin(const BufferPin &) = delete;
     BufferPin &operator=(const BufferPin &) = delete;
 };
+static void release_fx_vec_end(void *p)
+{
+    if (!p || !tt_unwind_ending) return;
+    auto *v = static_cast<std::vector<FxSlot> *>(p);
+    for (FxSlot &s : *v) s.box.b = nullptr;   /* never call guest COM Release() during thread exit */
+    delete v;
+}
 static void release_fx_vec_unwind(void *p)
 {
     auto *v = static_cast<std::vector<FxSlot> *>(p);
     if (!v) return;
-    if (tt_unwind_ending) {
-        for (FxSlot &s : *v) s.box.b = nullptr;   /* never call guest COM Release() during thread exit */
-        delete v;
-        return;
-    }
-    tt::UnwindUndo undo(v, release_fx_vec_unwind, true);
+    tt::UnwindUndo undo(v, release_fx_vec_unwind);
+    tt::UnwindUndo end_undo(v, release_fx_vec_end, /*at_end=*/true);
     while (!v->empty()) {
         FxRef box = std::move(v->back().box);
         v->pop_back();
         release_fx_ref(box);
     }
+    end_undo.end();
     undo.end();
     delete v;
+}
+struct PendingFxDrop { Device *d; Buffer *b; };
+static pthread_mutex_t g_fx_drop_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<PendingFxDrop> g_fx_drop;
+static void fx_guest_unwind(void *p)
+{
+    Device *d = static_cast<Device *>(p);
+    if (!d) return;
+    tt::UnwindUndo again(d, fx_guest_unwind);
+    for (;;) {
+        Buffer *b = nullptr;
+        {
+            tt::ScopedLock l(g_fx_drop_lock);
+            for (size_t i = g_fx_drop.size(); i--;) {
+                if (g_fx_drop[i].d == d) {
+                    b = g_fx_drop[i].b;
+                    g_fx_drop.erase(g_fx_drop.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            }
+        }
+        if (!b) break;
+        b->iface_down();
+    }
+    again.end();
 }
 inline void release_fx_slots(std::vector<FxSlot> &v)
 {
@@ -624,6 +655,12 @@ void Device::shutdown()
             return;
         }
         k32().SetEvent(quit);
+        if (tt_process_only_exiter()) {
+            /* ExitProcess already terminated the mixer thread; skip join and keep its ref so Device is not freed mid-teardown */
+            k32().CloseHandle(thread);
+            thread = nullptr;
+            return;
+        }
         k32().WaitForSingleObject(thread, INFINITE);
         k32().CloseHandle(thread);
         thread = nullptr;
@@ -860,21 +897,23 @@ void Device::run_app_fx(UINT32 frames)
         fx_jobs.push_back(j);
     }
     if (fx_jobs.empty()) return;
-    auto fx_unwind = [](void *p) {
+    auto fx_host_unwind = [](void *p) {
         Device *d = static_cast<Device *>(p);
         if (!d) return;
-        std::vector<FxJob> local;
-        local.swap(d->fx_jobs);
-        for (FxJob &j : local) {
+        if (!tt_unwind_ending) {
+            tt::PlainLock pl(g_fx_drop_lock);
+            for (FxJob &j : d->fx_jobs) g_fx_drop.push_back({ d, j.b });
+        }
+        for (FxJob &j : d->fx_jobs) {
             j.b->pins = 0;
             __atomic_store_n(&j.b->fx_pending, (uint64_t)0, __ATOMIC_RELEASE);
         }
+        d->fx_jobs.clear();
         if (__atomic_exchange_n(&d->fx_inflight, 0u, __ATOMIC_ACQ_REL) == 2u)
             tt_futex_wake(&d->fx_inflight, INT32_MAX);
-        if (!tt_unwind_ending)
-            for (FxJob &j : local) j.b->iface_down();
     };
-    tt::UnwindUndo inflight_undo(this, fx_unwind, /*at_end=*/true);
+    tt::UnwindUndo guest_undo(this, fx_guest_unwind);
+    tt::UnwindUndo inflight_undo(this, fx_host_unwind, /*at_end=*/true);
     __atomic_store_n(&fx_inflight, 1u, __ATOMIC_RELEASE);
     lock.unlock();
     {
@@ -884,6 +923,7 @@ void Device::run_app_fx(UINT32 frames)
                 for (FxSlot &s : j.b->fx) if (s.inplace()) app_dmo_process(s.inplace(), j.p[k], j.bytes[k]);
     }
     inflight_undo.end();
+    guest_undo.end();
     lock.lock();
     for (FxJob &j : fx_jobs) {
         if (j.gen == j.b->fx_gen) j.b->fx_count += j.frames;
@@ -1608,14 +1648,20 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         if (!__atomic_load_n(&dev->fx_inflight, __ATOMIC_ACQUIRE)) break;
         dev->lock.unlock();
         fx_lock.unlock();
-        if (t_mixer_dev == dev) {   /* from an effect's own code on the mixer thread: waiting would never end */
+        if (t_mixer_dev == dev || tt_process_only_exiter()) {   /* from an effect's own code on the mixer thread, or process exiting */
             free(copy);
             release_fx_slots(slots);
             return DSERR_INVALIDCALL;
         }
         uint32_t v = 1;   /* (a thread that is ended or stopped in this wait leaves only the mark, which the next wake takes away) */
-        if (__atomic_compare_exchange_n(&dev->fx_inflight, &v, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || v == 2u)
+        if (__atomic_compare_exchange_n(&dev->fx_inflight, &v, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || v == 2u) {
+            if (tt_process_only_exiter()) {
+                free(copy);
+                release_fx_slots(slots);
+                return DSERR_INVALIDCALL;
+            }
             tt_futex_wait(&dev->fx_inflight, 2u, NULL);
+        }
     }
     if (playing || data->locked > 0) {   /* played or locked since the check above */
         dev->lock.unlock();

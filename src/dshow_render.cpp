@@ -1168,6 +1168,7 @@ public:
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* frame and geometry (not the filter lock: painting) */
     FrameRef frame_;  /* the frame shown, top-down 32 bpp */
     BITMAPINFOHEADER_ raw_bih_ = {};
+    GUID conn_sub_ = {};   /* connected input subtype, updated under frame_lock_ (lock order: present_lock_ -> frame_lock_) */
     FrameRef raw_frame_;
     GUID raw_sub_ = {};
     size_t raw_stride_ = 0;
@@ -1758,6 +1759,7 @@ public:
             if (windowed()) dst_default_ = true;   /* Win11: a new connection fits the window's client area again */
             raw_bih_ = *b;
             raw_bih_.biSize = sizeof(BITMAPINFOHEADER_);
+            conn_sub_ = mt->subtype;
             frame_.clear();
             raw_frame_.clear();
             next_raw_.clear();
@@ -1816,6 +1818,7 @@ public:
         }
         if (old_staging) old_staging->Release();
         tt::ScopedLock l(frame_lock_);
+        conn_sub_ = {};
         frame_.clear();
         raw_frame_.clear();
         next_raw_.clear();
@@ -2489,8 +2492,28 @@ public:
             if (p7_box) { tt::AppCall app; static_cast<IVMRImagePresenter7_ *>(p7_box->p)->PresentImage(id, &pi); }
         }
     }
+    struct FilterPin {
+        BaseFilter *f;
+        tt::UnwindUndo undo;
+        static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<BaseFilter *>(p)->inner_release(); }
+        __attribute__((always_inline)) explicit FilterPin(BaseFilter *x) : f(x), undo(nullptr, rel)
+        {
+            f->inner_addref();
+            undo.held(f);
+        }
+        __attribute__((always_inline)) ~FilterPin()
+        {
+            undo.back();
+            undo.end();
+            f->inner_release();
+        }
+        FilterPin(const FilterPin &) = delete;
+        FilterPin &operator=(const FilterPin &) = delete;
+    };
     HRESULT init_device(DWORD req_bufs = 0)
     {
+        FilterPin self_pin(this);
+        tt::CallRefs refs;
         if (!req_bufs) req_bufs = req_buffers_ ? req_buffers_ : 1;
         ApBox *alloc_b = nullptr;
         bool need_pres = false;
@@ -2506,11 +2529,12 @@ public:
             alloc_b->pin();
             need_pres = (presenter_box_ == nullptr);
             id = alloc_id_;
-            sub = in_->mt_.subtype;
-            tt::ScopedLock l(frame_lock_);   /* the size, against a reconnect (ChangeD3DDevice comes from any thread) */
+            tt::ScopedLock l(frame_lock_);   /* the size & subtype, against a reconnect (ChangeD3DDevice comes from any thread) */
+            sub = conn_sub_;
             info.dwWidth = (DWORD)w_; info.dwHeight = (DWORD)h_;
             info.szAspectRatio = { arx_, ary_ }; info.szNativeSize = { w_, h_ };
         }
+        refs.hold(alloc_b, [](void *x) { static_cast<ApBox *>(x)->unpin(); });
         UINT fmt = D3DFMT_X8R8G8B8;
         DWORD try_flags[3] = {};
         int ntry = 0;
@@ -2529,16 +2553,22 @@ public:
         auto *a9 = static_cast<IVMRSurfaceAllocator9_ *>(alloc_b->p);
         if (need_pres) {
             IVMRImagePresenter9_ *pr = nullptr;
-            if (a9->QueryInterface(IID_IVMRImagePresenter9_, (void **)&pr) >= 0 && pr) {
-                ApBox *pb = ApBox::adopt(pr);
-                if (pb) {
-                    ApBox *drop = nullptr;
-                    {
-                        tt::ScopedLock p(present_lock_);
-                        if (alloc9_box_ == alloc_b && !presenter_box_) presenter_box_ = pb;
-                        else drop = pb;
+            HRESULT qhr;
+            { tt::AppCall app; qhr = a9->QueryInterface(IID_IVMRImagePresenter9_, (void **)&pr); }
+            if (qhr >= 0 && pr) {
+                if (!tt_probe_com_iface(pr, 6, true)) {
+                    tt::com_release_safe(pr);
+                } else {
+                    ApBox *pb = ApBox::adopt(pr);
+                    if (pb) {
+                        ApBox *drop = nullptr;
+                        {
+                            tt::ScopedLock p(present_lock_);
+                            if (alloc9_box_ == alloc_b && !presenter_box_) presenter_box_ = pb;
+                            else drop = pb;
+                        }
+                        if (drop) drop->unpin();
                     }
-                    if (drop) drop->unpin();
                 }
             }
         }
@@ -2548,40 +2578,44 @@ public:
             VMR9AllocationInfo attempt = info;
             attempt.dwFlags = try_flags[t];
             n = req_bufs;
-            hr = a9->InitializeDevice(id, &attempt, &n);
+            { tt::AppCall app; hr = a9->InitializeDevice(id, &attempt, &n); }
             if (hr >= 0) break;
         }
         if (hr >= 0) {
             DWORD cnt = n ? std::min(n, kMaxVmrSurfaces) : 1u;
-            DsrRefPtr<Surfaces9Box> acquired(new (std::nothrow) Surfaces9Box());
-            if (!acquired) {
-                a9->TerminateDevice(id);
-                alloc_b->unpin();
+            Surfaces9Box *acq_raw = new (std::nothrow) Surfaces9Box();
+            if (!acq_raw) {
+                { tt::AppCall app; a9->TerminateDevice(id); }
                 return E_OUTOFMEMORY;
             }
-            acquired->v.reserve(cnt);
+            auto drop_s9 = [](void *x) {
+                auto *b = static_cast<Surfaces9Box *>(x);
+                if (b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete b;
+            };
+            refs.hold(acq_raw, drop_s9);
+            acq_raw->v.reserve(cnt);
             for (DWORD i = 0; i < cnt; ++i) {
                 IDirect3DSurface9_ *sf = nullptr;
-                if (a9->GetSurface(id, i, 0, &sf) >= 0 && sf) acquired->v.push_back(sf);
+                HRESULT ghr;
+                { tt::AppCall app; ghr = a9->GetSurface(id, i, 0, &sf); }
+                if (ghr >= 0 && sf) acq_raw->v.push_back(sf);
             }
-            DsrRefPtr<Surfaces9Box> old_surfs9;
+            Surfaces9Box *old_raw = nullptr;
             {
                 tt::ScopedLock p(present_lock_);
                 if (alloc9_box_ == alloc_b) {
-                    old_surfs9.swap(surfaces9_);
-                    surfaces9_ = std::move(acquired);
+                    old_raw = surfaces9_.p;
+                    surfaces9_.p = acq_raw;
+                    refs.give(acq_raw);
                     surfaces_ = cnt;
                     next_surface_ = 0;
                     req_buffers_ = req_bufs;
                     ap_connected_ = true;
                     alloc9_terminated_ = false;
-                } else {
-                    old_surfs9 = std::move(acquired);
                 }
             }
-            old_surfs9.reset();
+            if (old_raw) refs.hold(old_raw, drop_s9);
         }
-        alloc_b->unpin();
         return hr;
     }
     void present()

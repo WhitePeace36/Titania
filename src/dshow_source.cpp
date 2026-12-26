@@ -29,6 +29,8 @@
 #include <algorithm>
 #include <deque>
 
+extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+
 namespace ds {
 namespace {
 
@@ -379,7 +381,7 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
     AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
     pthread_mutex_lock(&f->io_lock_);
     const uint64_t deadline = tt_monotonic_100ns() + (uint64_t)timeout * 10000;
-    while (f->done_.empty() && !f->flushing_) {
+    while (f->done_.empty() && !f->flushing_ && !tt_process_only_exiter()) {
         uint64_t n = tt_monotonic_100ns();
         if (timeout != 0xFFFFFFFF && n >= deadline) break;
         if (timeout == 0xFFFFFFFF) pthread_cond_wait(&f->io_cond_, &f->io_lock_);

@@ -595,33 +595,51 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         return pkt_;
     }
     bool is_d3d11_capable() const { return (info_->video && info_->decoder) || is_videoproc(); }
+    static void guest_rel_unk(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
+    static void guest_unlock_buf(void *p) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(p)->Unlock(); }
+    static void guest_unlock_2d(void *p) { tt::AppCall app; static_cast<IMF2DBuffer_ *>(p)->Unlock2D(); }
     static bool lock_2d_buf(IMFMediaBuffer_ *b, DWORD lock_flags, tt::CallRefs &refs,
                             IMF2DBuffer_ **out_b2, BYTE **scan0, LONG *pitch, bool *out_has_bounds, BYTE **out_start, DWORD *out_cap)
     {
         *out_b2 = nullptr; *scan0 = nullptr; *pitch = 0; *out_has_bounds = false; *out_start = nullptr; *out_cap = 0;
         IMF2DBuffer2_ *b22 = nullptr;
-        if (b->QueryInterface(IID_IMF2DBuffer2, (void **)&b22) >= 0 && b22) {
-            refs.hold(b22);
-            BYTE *start = nullptr; DWORD len = 0;
-            if (b22->Lock2DSize(lock_flags, scan0, pitch, &start, &len) >= 0) {
-                refs.locked2d(b22);
-                *out_b2 = b22;
-                *out_has_bounds = true;
-                *out_start = start;
-                *out_cap = len;
-                return true;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = b->QueryInterface(IID_IMF2DBuffer2, (void **)&b22); }
+        if (qhr >= 0 && b22) {
+            if (!tt_probe_com_iface(b22, 12, true)) {
+                tt::com_release_safe(b22);
+            } else {
+                refs.hold(b22, guest_rel_unk);
+                BYTE *start = nullptr; DWORD len = 0;
+                HRESULT lhr;
+                { tt::AppCall app; lhr = b22->Lock2DSize(lock_flags, scan0, pitch, &start, &len); }
+                if (lhr >= 0) {
+                    refs.hold(b22, guest_unlock_2d);
+                    *out_b2 = b22;
+                    *out_has_bounds = true;
+                    *out_start = start;
+                    *out_cap = len;
+                    return true;
+                }
             }
         }
         IMF2DBuffer_ *b2 = nullptr;
-        if (b->QueryInterface(IID_IMF2DBuffer, (void **)&b2) >= 0 && b2) {
-            refs.hold(b2);
-            if (b2->Lock2D(scan0, pitch) >= 0) {
-                refs.locked2d(b2);
-                DWORD cap = 0;
-                if (b->GetMaxLength(&cap) < 0 || !cap) b2->GetContiguousLength(&cap);
-                *out_b2 = b2;
-                *out_cap = cap;
-                return true;
+        { tt::AppCall app; qhr = b->QueryInterface(IID_IMF2DBuffer, (void **)&b2); }
+        if (qhr >= 0 && b2) {
+            if (!tt_probe_com_iface(b2, 10, true)) {
+                tt::com_release_safe(b2);
+            } else {
+                refs.hold(b2, guest_rel_unk);
+                HRESULT lhr;
+                { tt::AppCall app; lhr = b2->Lock2D(scan0, pitch); }
+                if (lhr >= 0) {
+                    refs.hold(b2, guest_unlock_2d);
+                    DWORD cap = 0;
+                    { tt::AppCall app; if (b->GetMaxLength(&cap) < 0 || !cap) b2->GetContiguousLength(&cap); }
+                    *out_b2 = b2;
+                    *out_cap = cap;
+                    return true;
+                }
             }
         }
         return false;
@@ -668,22 +686,44 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         UINT fmt = dxgi_format_for_subtype(out_sub);
         if (!fmt) return nullptr;
         tt::CallRefs refs;
-        struct HdevGuard { IMFDXGIDeviceManager_ *mgr; HANDLE h; };
-        HdevGuard *hg = new (std::nothrow) HdevGuard{ mgr, nullptr };
-        if (!hg) return nullptr;
-        refs.hold(hg, [](void *x) {
-            auto *g = static_cast<HdevGuard *>(x);
-            if (g->h) { tt::AppCall app; g->mgr->CloseDeviceHandle(g->h); }
-            delete g;
+        struct DxgiLockState {
+            IMFDXGIDeviceManager_ *mgr;
+            HANDLE h;
+            void *lock_dev;
+            void *dev;
+            bool locked;
+        };
+        DxgiLockState *ds = new (std::nothrow) DxgiLockState{ mgr, nullptr, nullptr, nullptr, false };
+        if (!ds) return nullptr;
+        refs.hold(ds, [](void *x) {
+            auto *d = static_cast<DxgiLockState *>(x);
+            if (d->h) {
+                if (d->locked) { tt::AppCall app; d->mgr->UnlockDevice(d->h, FALSE); }
+                { tt::AppCall app; d->mgr->CloseDeviceHandle(d->h); }
+            }
+            if (d->dev) tt::com_release_safe(tt_d3d::unk(d->dev));
+            if (d->lock_dev) tt::com_release_safe(tt_d3d::unk(d->lock_dev));
+            delete d;
         });
         HRESULT hr;
-        { tt::AppCall app; hr = mgr->OpenDeviceHandle(&hg->h); }
-        if (hr < 0 || !hg->h) return nullptr;
-        void *d3d_dev = nullptr;
-        { tt::AppCall app; hr = mgr->GetVideoService(hg->h, IID_ID3D11Device, &d3d_dev); }
-        refs.undo(hg);
-        if (hr < 0 || !d3d_dev) return nullptr;
-        refs.hold(d3d_dev, [](void *p) { tt::com_release_safe(tt_d3d::unk(p)); });
+        { tt::AppCall app; hr = mgr->OpenDeviceHandle(&ds->h); }
+        if (hr < 0 || !ds->h) return nullptr;
+        { tt::AppCall app; hr = mgr->LockDevice(ds->h, IID_ID3D11Device, &ds->lock_dev, TRUE); }
+        if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {
+            HANDLE old_h = ds->h;
+            ds->h = nullptr;
+            { tt::AppCall app; mgr->CloseDeviceHandle(old_h); }
+            { tt::AppCall app; hr = mgr->OpenDeviceHandle(&ds->h); }
+            if (hr < 0 || !ds->h) return nullptr;
+            { tt::AppCall app; hr = mgr->LockDevice(ds->h, IID_ID3D11Device, &ds->lock_dev, TRUE); }
+        }
+        if (hr < 0) return nullptr;
+        ds->locked = true;
+        /* Keep GetVideoService under LockDevice (preserves H15C-8b GetVideoService SEH contract) */
+        { tt::AppCall app; hr = mgr->GetVideoService(ds->h, IID_ID3D11Device, &ds->dev); }
+        void *d3d_dev = (hr >= 0 && ds->dev) ? ds->dev : ds->lock_dev;
+        if (!d3d_dev || !tt_probe_com_iface(d3d_dev, 3, true)) return nullptr;
+        tt_d3d::protect(d3d_dev);
         IMFMediaBuffer_ *src_buf = nullptr;
         if (cpu_sample->ConvertToContiguousBuffer(&src_buf) < 0 || !src_buf) return nullptr;
         refs.hold(src_buf);
@@ -719,7 +759,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (dxgi_buf) refs.hold(dxgi_buf);
         refs.undo(src_buf);   /* Unlock */
         refs.undo(src_buf);   /* Release */
-        refs.undo(d3d_dev);
+        refs.undo(ds);
         if (!dxgi_buf) return nullptr;
         IMFSample_ *out_s = nullptr;
         hr = tracked ? tt_mf_create_tracked_sample(&out_s) : tt_mf_create_sample(&out_s);
@@ -3144,8 +3184,8 @@ public:
                 HRESULT ghr;
                 { tt::AppCall app; ghr = dst->GetBufferByIndex(0, &dst_buf); }
                 if (ghr >= 0 && dst_buf) {
-                    if (!tt_probe_com_iface(dst_buf, 5, true)) { tt::com_release_safe(dst_buf); return E_INVALIDARG; }
-                    refs.hold(dst_buf);
+                    if (!tt_probe_com_iface(dst_buf, 8, true)) { tt::com_release_safe(dst_buf); return E_INVALIDARG; }
+                    refs.hold(dst_buf, guest_rel_unk);
                     if (lock_2d_buf(dst_buf, 3 /* LOCK_READWRITE */, refs, &dst_2d, &dst_scan0, &dst_pitch, &dst_2d_has_bounds, &dst_2d_start, &dst_2d_cap)) {
                         if (dst_scan0 && dst_pitch != 0) use_2d_dst = true;
                         else refs.undo(dst_2d);
@@ -3250,7 +3290,10 @@ public:
                             }
                             /* tt_av_convert and vp_sw_convert already write YV12 in [Y][V][U] order */
                             DWORD dst_cap = dst_2d_cap;
-                            if (!dst_2d_has_bounds && !dst_cap && (dst_buf->GetMaxLength(&dst_cap) < 0 || !dst_cap)) dst_2d->GetContiguousLength(&dst_cap);
+                            if (!dst_2d_has_bounds && !dst_cap) {
+                                tt::AppCall app;
+                                if (dst_buf->GetMaxLength(&dst_cap) < 0 || !dst_cap) dst_2d->GetContiguousLength(&dst_cap);
+                            }
                             bool copy_ok = true;
                             HRESULT copy_err = MF_E_BUFFERTOOSMALL;
                             const BYTE *dst_lo = nullptr; uint64_t dst_span = 0;
@@ -3312,21 +3355,27 @@ public:
                             if (!copy_ok) {
                                 res = copy_err;
                             } else {
-                                DWORD clen = 0;
-                                if (is_h264dec()) {
-                                    dst_buf->GetMaxLength(&clen);
-                                } else if (is_videoproc()) {
-                                    clen = out_sz;
-                                } else {
-                                    if (dst_2d->GetContiguousLength(&clen) < 0 || !clen) clen = out_sz;
-                                }
-                                if (clen) dst_buf->SetCurrentLength(clen);
                                 LONGLONG t = 0, d = 0;
-                                s->GetSampleTime(&t); dst->SetSampleTime(t);
-                                if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
-                                dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                                s->GetSampleTime(&t);
+                                bool has_dur = s->GetSampleDuration(&d) >= 0;
                                 UINT32 disc = 0;
-                                if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                                bool has_disc = s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc;
+                                {
+                                    tt::AppCall app;
+                                    DWORD clen = 0;
+                                    if (is_h264dec()) {
+                                        dst_buf->GetMaxLength(&clen);
+                                    } else if (is_videoproc()) {
+                                        clen = out_sz;
+                                    } else {
+                                        if (dst_2d->GetContiguousLength(&clen) < 0 || !clen) clen = out_sz;
+                                    }
+                                    if (clen) dst_buf->SetCurrentLength(clen);
+                                    dst->SetSampleTime(t);
+                                    if (has_dur) dst->SetSampleDuration(d);
+                                    dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                                    if (has_disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                                }
                                 res = S_OK;
                             }
                         }
@@ -3334,30 +3383,42 @@ public:
                 } else {
                     IMFMediaBuffer_ *src = nullptr, *db = nullptr;
                     if (s->ConvertToContiguousBuffer(&src) < 0) { res = E_FAIL; }
-                    else if (refs.hold(src), dst->ConvertToContiguousBuffer(&db) < 0) { res = E_INVALIDARG; }
                     else {
-                        refs.hold(db);
-                        BYTE *sp = nullptr, *dp = nullptr; DWORD slen = 0, dmax = 0;
-                        if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
+                        refs.hold(src);
+                        HRESULT chr;
+                        { tt::AppCall app; chr = dst->ConvertToContiguousBuffer(&db); }
+                        if (chr < 0 || !db) { res = E_INVALIDARG; }
+                        else if (!tt_probe_com_iface(db, 8, true)) { tt::com_release_safe(db); res = E_INVALIDARG; }
                         else {
-                            refs.locked(src);
-                            if (db->Lock(&dp, &dmax, nullptr) < 0) { refs.undo(src); res = E_FAIL; }
+                            refs.hold(db, guest_rel_unk);
+                            BYTE *sp = nullptr, *dp = nullptr; DWORD slen = 0, dmax = 0;
+                            if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
                             else {
-                                refs.locked(db);
-                                res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
-                                if (res >= 0 && slen) {
-                                    if (!sp || !tt_mem_readable(sp, slen) || !dp || !tt_mem_writable(dp, slen)) res = E_POINTER;
-                                    else if (!tt_poke_copy(dp, sp, slen)) res = E_POINTER;
-                                }
-                                refs.undo(db); refs.undo(src);
-                                if (res >= 0) {
-                                    db->SetCurrentLength(slen);
-                                    LONGLONG t = 0, d = 0;
-                                    s->GetSampleTime(&t); dst->SetSampleTime(t);
-                                    if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
-                                    dst->SetUINT32(MFSampleExtension_CleanPoint, (is_colorconv() || is_resizer()) ? 0u : 1u);
-                                    UINT32 disc = 0;
-                                    if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                                refs.locked(src);
+                                HRESULT lhr;
+                                { tt::AppCall app; lhr = db->Lock(&dp, &dmax, nullptr); }
+                                if (lhr < 0) { refs.undo(src); res = E_FAIL; }
+                                else {
+                                    refs.hold(db, guest_unlock_buf);
+                                    res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
+                                    if (res >= 0 && slen) {
+                                        if (!sp || !tt_mem_readable(sp, slen) || !dp || !tt_mem_writable(dp, slen)) res = E_POINTER;
+                                        else if (!tt_poke_copy(dp, sp, slen)) res = E_POINTER;
+                                    }
+                                    refs.undo(db); refs.undo(src);
+                                    if (res >= 0) {
+                                        LONGLONG t = 0, d = 0;
+                                        s->GetSampleTime(&t);
+                                        bool has_dur = s->GetSampleDuration(&d) >= 0;
+                                        UINT32 disc = 0;
+                                        bool has_disc = s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc;
+                                        tt::AppCall app;
+                                        db->SetCurrentLength(slen);
+                                        dst->SetSampleTime(t);
+                                        if (has_dur) dst->SetSampleDuration(d);
+                                        dst->SetUINT32(MFSampleExtension_CleanPoint, (is_colorconv() || is_resizer()) ? 0u : 1u);
+                                        if (has_disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                                    }
                                 }
                             }
                         }
@@ -3416,13 +3477,24 @@ public:
                 IMFMediaBuffer_ *db = nullptr;
                 HRESULT mk = S_OK;   /* no memory for our own sample: an error, not a crash */
                 if (own && (mk = tt_mf_create_sample(&dst)) >= 0 && (refs.hold(dst), mk = tt_mf_create_memory_buffer((DWORD)avail, &db)) >= 0) dst->AddBuffer(db);
-                else if (!own && dst->ConvertToContiguousBuffer(&db) < 0) mk = E_INVALIDARG;
-                if (db) refs.hold(db);
+                else if (!own) {
+                    HRESULT chr;
+                    { tt::AppCall app; chr = dst->ConvertToContiguousBuffer(&db); }
+                    if (chr < 0 || !db) { db = nullptr; mk = E_INVALIDARG; }
+                    else if (!tt_probe_com_iface(db, 8, true)) { tt::com_release_safe(db); db = nullptr; mk = E_INVALIDARG; }
+                }
+                if (db) {
+                    if (own) refs.hold(db);
+                    else refs.hold(db, guest_rel_unk);
+                }
                 BYTE *dp = nullptr; DWORD dmax = 0;
-                if (mk < 0 || !db || db->Lock(&dp, &dmax, nullptr) < 0) {
+                HRESULT lhr = E_FAIL;
+                if (mk >= 0 && db) { tt::AppCall app; lhr = db->Lock(&dp, &dmax, nullptr); }
+                if (mk < 0 || !db || lhr < 0) {
                     res = mk < 0 ? mk : E_FAIL;
                 } else {
-                    refs.locked(db);
+                    if (own) refs.locked(db);
+                    else refs.hold(db, guest_unlock_buf);
                     FallibleBytes out_bytes;
                     DWORD take = 0;
                     LONGLONG sample_ts = 0, dur = 0;
@@ -3479,14 +3551,19 @@ public:
                     } else if (bad_ptr) {
                         res = E_POINTER;
                     } else {
-                        db->SetCurrentLength(take);
+                        {
+                            tt::AppCall app;
+                            db->SetCurrentLength(take);
+                            if (take) {
+                                dst->SetSampleTime(sample_ts);
+                                dst->SetSampleDuration(dur);
+                                dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                                if (had_discont) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                            }
+                        }
                         if (!take) {
                             res = empty_fifo ? MF_E_TRANSFORM_NEED_MORE_INPUT : MF_E_BUFFERTOOSMALL;
                         } else {
-                            dst->SetSampleTime(sample_ts);
-                            dst->SetSampleDuration(dur);
-                            dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
-                            if (had_discont) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
                             if (incomplete && !tt_poke(&bufs[0].dwStatus, (DWORD)MFT_OUTPUT_DATA_BUFFER_INCOMPLETE)) {
                                 res = E_POINTER;
                             } else if (own) {
