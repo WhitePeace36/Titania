@@ -120,7 +120,7 @@ typedef LRESULT (WINAPI *pfn_DefDriverProc)(DWORD_PTR, HANDLE, UINT, LPARAM, LPA
 
 static pfn_CloseDriver g_pCloseDriver;
 static pfn_DefDriverProc g_pDefDriverProc;
-static volatile LONG g_drv_mode = 0; /* 1=raise on DRV_OPEN, 2=raise on DRV_CLOSE */
+static volatile LONG g_drv_mode = 0; /* 1=raise on DRV_OPEN, 2=raise on DRV_CLOSE, 3=block in DRV_OPEN */
 static volatile LONG g_c_load = 0, g_c_enable = 0, g_c_open = 0, g_c_close = 0, g_c_disable = 0, g_c_free = 0;
 static HANDLE g_ev_in_drv = NULL;
 
@@ -151,6 +151,10 @@ __declspec(dllexport) LRESULT WINAPI DriverProc(DWORD_PTR id, HANDLE h, UINT msg
         InterlockedIncrement(&g_c_open);
         if (InterlockedCompareExchange(&g_drv_mode, 0, 1) == 1)
             RaiseException(TEST_WINMM_SEH, 0, 0, NULL);
+        if (InterlockedCompareExchange(&g_drv_mode, 0, 3) == 3) {
+            if (g_ev_in_drv) SetEvent(g_ev_in_drv);
+            Sleep(INFINITE);
+        }
         return 0x1234;
     case T_DRV_CLOSE:
         InterlockedIncrement(&g_c_close);
@@ -188,6 +192,27 @@ static DWORD WINAPI drv_term_worker(void *arg)
 {
     DrvTermArgs *a = (DrvTermArgs *)arg;
     a->send_fn(a->h, T_MSG_BLOCK_TERM, 0, 0);
+    return 0;
+}
+
+typedef struct {
+    pfn_OpenDriver open_fn;
+    const WCHAR *path;
+} DrvOpenTermArgs;
+
+static DWORD WINAPI drv_open_term_worker(void *arg)
+{
+    DrvOpenTermArgs *a = (DrvOpenTermArgs *)arg;
+    a->open_fn(a->path, NULL, 0);
+    return 0;
+}
+
+static DWORD WINAPI suspend_probe_worker(void *arg)
+{
+    HANDLE target = (HANDLE)arg;
+    DWORD sc = SuspendThread(target);
+    if (sc == (DWORD)-1) return 1;
+    ResumeThread(target);
     return 0;
 }
 
@@ -325,6 +350,77 @@ static void test_winmm_driver_unwind(void)
               "H17C-9e: CloseDriver after TerminateThread in SendDriverMessage close=%ld dis=%ld free=%ld",
               (long)g_c_close, (long)g_c_disable, (long)g_c_free);
     }
+
+    /* 2f (R1 #1): CloseDriver inside SendDriverMessage + RaiseException where DRV_CLOSE raises a second SEH;
+     * verify nested unwind does NOT leak tt_nosuspend (SuspendThread from worker succeeds) and drivers is clean. */
+    reset_drv_counts();
+    hd = pOpen(self_path, NULL, 0);
+    CHECK(hd != NULL, "H17C-9f: OpenDriver");
+    if (hd) {
+        g_seh_caught = 0;
+        g_seh_tid = GetCurrentThreadId();
+        g_drv_mode = 2; /* DRV_CLOSE raises second SEH during finish_unwind -> teardown */
+        if (setjmp(g_seh_jmp) == 0) {
+            pSend(hd, T_MSG_CLOSE_THEN_RAISE, 0, 0);
+        }
+        g_seh_tid = 0;
+        g_drv_mode = 0;
+        CHECK(g_seh_caught >= 1 && g_c_close == 1,
+              "H17C-9f: nested SEH in deferred DRV_CLOSE caught=%ld close=%ld", (long)g_seh_caught, (long)g_c_close);
+        HANDLE self_h = NULL;
+        if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self_h,
+                            THREAD_SUSPEND_RESUME, FALSE, 0)) {
+            HANDLE sp = CreateThread(NULL, 0, suspend_probe_worker, self_h, 0, NULL);
+            CHECK(sp != NULL, "H17C-9f: CreateThread suspend_probe");
+            if (sp) {
+                DWORD w = WaitForSingleObject(sp, 2000);
+                DWORD ec = 99;
+                if (w == WAIT_OBJECT_0) GetExitCodeThread(sp, &ec);
+                CHECK(w == WAIT_OBJECT_0 && ec == 0,
+                      "H17C-9f: SuspendThread after nested DRV_CLOSE unwind (tt_nosuspend leak check) w=%lu ec=%lu",
+                      (unsigned long)w, (unsigned long)ec);
+                CloseHandle(sp);
+            }
+            CloseHandle(self_h);
+        }
+        reset_drv_counts();
+        hd = pOpen(self_path, NULL, 0);
+        CHECK(hd != NULL && g_c_load == 1 && g_c_enable == 1,
+              "H17C-9f: reopen after nested DRV_CLOSE unwind hd=%p load=%ld en=%ld", hd, (long)g_c_load, (long)g_c_enable);
+        if (hd) {
+            g_pCloseDriver(hd, 0, 0);
+            CHECK(g_c_close == 1 && g_c_disable == 1 && g_c_free == 1,
+                  "H17C-9f: close after reopen close=%ld dis=%ld free=%ld", (long)g_c_close, (long)g_c_disable, (long)g_c_free);
+        }
+    }
+
+    /* 2g (R1 #1/#2): TerminateThread inside DRV_OPEN must release seq and unlist d so next OpenDriver sees DRV_LOAD */
+    reset_drv_counts();
+    if (g_ev_in_drv) {
+        ResetEvent(g_ev_in_drv);
+        g_drv_mode = 3;
+        DrvOpenTermArgs ota = { pOpen, self_path };
+        HANDLE th = CreateThread(NULL, 0, drv_open_term_worker, &ota, 0, NULL);
+        CHECK(th != NULL, "H17C-9g: CreateThread");
+        if (th) {
+            DWORD w = WaitForSingleObject(g_ev_in_drv, 2000);
+            CHECK(w == WAIT_OBJECT_0, "H17C-9g: worker entered DRV_OPEN w=%lu", (unsigned long)w);
+            TerminateThread(th, 0);
+            WaitForSingleObject(th, 2000);
+            CloseHandle(th);
+        }
+        g_drv_mode = 0;
+        reset_drv_counts();
+        hd = pOpen(self_path, NULL, 0);
+        CHECK(hd != NULL && g_c_load == 1 && g_c_enable == 1 && g_c_open == 1,
+              "H17C-9g: OpenDriver after TerminateThread in DRV_OPEN hd=%p load=%ld en=%ld open=%ld",
+              hd, (long)g_c_load, (long)g_c_enable, (long)g_c_open);
+        if (hd) {
+            g_pCloseDriver(hd, 0, 0);
+            CHECK(g_c_close == 1 && g_c_disable == 1 && g_c_free == 1,
+                  "H17C-9g: CloseDriver after reopen close=%ld dis=%ld free=%ld", (long)g_c_close, (long)g_c_disable, (long)g_c_free);
+        }
+    }
     if (g_ev_in_drv) { CloseHandle(g_ev_in_drv); g_ev_in_drv = NULL; }
 
     RemoveVectoredExceptionHandler(vh);
@@ -336,11 +432,32 @@ static void test_winmm_driver_unwind(void)
 static const GUID IID_ID2D1Factory1_L = { 0xbb12d362, 0xdaee, 0x4b9a, { 0xaa, 0x1d, 0x14, 0xba, 0x40, 0x1c, 0xfa, 0x1f } };
 
 typedef void (WINAPI *pfn_CopySubresRegion)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const void *);
+typedef void (WINAPI *pfn_ClearRtv)(void *, void *, const float *);
 static pfn_CopySubresRegion g_orig_copy_region = NULL;
+static pfn_ClearRtv g_orig_clear_rtv = NULL;
 static ID2D1Bitmap1 *g_pin_target_bmp = NULL;
+static ID2D1Bitmap1 *g_pin_src_rt_bmp = NULL;
+static ID2D1DeviceContext *g_pin_dc = NULL;
 static volatile LONG g_copy_hook_armed = 0;
 static volatile LONG g_copy_hook_called = 0;
+static volatile LONG g_clear_hook_armed = 0;
+static volatile LONG g_clear_hook_called = 0;
 static ULONG g_copy_rem_refs = 0;
+static ULONG g_src_rt_rem_refs = 0;
+
+static void WINAPI hook_clear_rtv(void *self, void *rtv, const float *col)
+{
+    if (g_orig_clear_rtv) g_orig_clear_rtv(self, rtv, col);
+    if (InterlockedCompareExchange(&g_clear_hook_armed, 0, 1) == 1 && g_pin_dc && g_pin_src_rt_bmp) {
+        InterlockedIncrement(&g_clear_hook_called);
+        /* Re-entrantly clear dc target & drop caller's sole ref on rt_bmp during r->leave()! */
+        g_pin_dc->lpVtbl->SetTarget(g_pin_dc, NULL);
+        ULONG rem = IUnknown_Release((IUnknown *)g_pin_src_rt_bmp);
+        g_src_rt_rem_refs = rem;
+        if (rem > 0) IUnknown_AddRef((IUnknown *)g_pin_src_rt_bmp);
+        else g_pin_src_rt_bmp = NULL;
+    }
+}
 
 static void WINAPI hook_copy_subres_region(void *self, void *dst, UINT dstSub, UINT dstX, UINT dstY, UINT dstZ,
                                            void *src, UINT srcSub, const void *srcBox)
@@ -408,12 +525,14 @@ static void test_d2d1_copy_from_rt_compin(void)
         if (rt_bmp && dst_bmp) {
             dc->lpVtbl->SetTarget(dc, (void *)rt_bmp);
 
-            /* Hook ID3D11DeviceContext::CopySubresourceRegion (slot 46) via a vtable copy */
+            /* Hook ID3D11DeviceContext::CopySubresourceRegion (slot 46) & ClearRenderTargetView (slot 50) */
             void **orig_vtbl = *(void ***)d3dctx;
             void *fake_vtbl[160];
             memcpy(fake_vtbl, orig_vtbl, sizeof fake_vtbl);
             g_orig_copy_region = (pfn_CopySubresRegion)orig_vtbl[46];
+            g_orig_clear_rtv = (pfn_ClearRtv)orig_vtbl[50];
             fake_vtbl[46] = (void *)hook_copy_subres_region;
+            fake_vtbl[50] = (void *)hook_clear_rtv;
 
             g_pin_target_bmp = dst_bmp;
             g_copy_hook_called = 0;
@@ -429,11 +548,41 @@ static void test_d2d1_copy_from_rt_compin(void)
             *(void ***)d3dctx = orig_vtbl;
             g_copy_hook_armed = 0;
 
-            CHECK(SUCCEEDED(hr), "H17B-5: CopyFromRenderTarget hr=0x%08lx", (unsigned long)hr);
-            CHECK(g_copy_hook_called == 1, "H17B-5: CopySubresourceRegion hook called=%ld", (long)g_copy_hook_called);
+            CHECK(SUCCEEDED(hr), "H17B-5a: CopyFromRenderTarget hr=0x%08lx", (unsigned long)hr);
+            CHECK(g_copy_hook_called == 1, "H17B-5a: CopySubresourceRegion hook called=%ld", (long)g_copy_hook_called);
             CHECK(g_copy_rem_refs >= 1,
-                  "H17B-5: dst_bmp refcount dropped to %lu inside CopySubresourceRegion (missing ComPin on this!)",
+                  "H17B-5a: dst_bmp refcount dropped to %lu inside CopySubresourceRegion (missing ComPin on this!)",
                   (unsigned long)g_copy_rem_refs);
+
+            /* H17B-5b (R1 #3): record a draw so r->leave() invokes ClearRenderTargetView; inside it call
+             * dc->SetTarget(NULL) + rt_bmp->Release() and verify src_pin keeps r->target alive for copy_in. */
+            if (g_pin_target_bmp) {
+                const D2D1_COLOR_F clr = { 0.2f, 0.4f, 0.6f, 1.0f };
+                ID2D1RenderTarget_BeginDraw((ID2D1RenderTarget *)dc);
+                ID2D1RenderTarget_Clear((ID2D1RenderTarget *)dc, &clr);
+                g_pin_dc = dc;
+                g_pin_src_rt_bmp = rt_bmp;
+                g_clear_hook_called = 0;
+                g_src_rt_rem_refs = 0;
+                g_clear_hook_armed = 1;
+                *(void ***)d3dctx = fake_vtbl;
+
+                hr = ((HRESULT (WINAPI *)(void *, const D2D1_POINT_2U *, void *, const D2D1_RECT_U *))SLOT(g_pin_target_bmp, 9))(
+                    g_pin_target_bmp, &dst_pt, dc, &src_rc);
+
+                *(void ***)d3dctx = orig_vtbl;
+                g_clear_hook_armed = 0;
+                (void)ID2D1RenderTarget_EndDraw((ID2D1RenderTarget *)dc, NULL, NULL);
+
+                CHECK(SUCCEEDED(hr), "H17B-5b: CopyFromRenderTarget with SetTarget(NULL) in r->leave() hr=0x%08lx", (unsigned long)hr);
+                CHECK(g_clear_hook_called == 1, "H17B-5b: ClearRenderTargetView hook called=%ld", (long)g_clear_hook_called);
+                CHECK(g_src_rt_rem_refs >= 1,
+                      "H17B-5b: rt_bmp refcount dropped to %lu inside r->leave() (missing src_pin!)",
+                      (unsigned long)g_src_rt_rem_refs);
+                rt_bmp = g_pin_src_rt_bmp;
+                g_pin_src_rt_bmp = NULL;
+                g_pin_dc = NULL;
+            }
 
             dc->lpVtbl->SetTarget(dc, NULL);
             if (g_pin_target_bmp)

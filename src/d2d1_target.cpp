@@ -1632,9 +1632,10 @@ static void safe_guest_rel(void *p)
 struct ComPin {
     tt::IUnknown *u;
     tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit ComPin(tt::IUnknown *x)
+    __attribute__((always_inline)) explicit ComPin(tt::IUnknown *x = nullptr)
         : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
     { if (u) u->AddRef(); }
+    __attribute__((always_inline)) void pin(tt::IUnknown *x) { u = x; if (u) { u->AddRef(); undo.held(u); } }
     __attribute__((always_inline)) ~ComPin() { undo.end(); if (u) u->Release(); }
     ComPin(const ComPin &) = delete;
     ComPin &operator=(const ComPin &) = delete;
@@ -1691,6 +1692,7 @@ HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnkno
     D2D1_RECT_U sr = src ? *src : D2D1_RECT_U{};
     auto r = rt_of(rto);
     if (!r) return E_INVALIDARG;
+    ComPin src_pin;   /* declared before FLock so Release runs off-lock */
     FLock l(dev->factory);
     if (r->factory != dev->factory) return D2DERR_WRONG_FACTORY;
     if (!r->target) return D2DERR_RECREATE_TARGET;   /* also when it records into a command list */
@@ -1704,8 +1706,10 @@ HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnkno
     UINT32 cw = std::min(s.right - s.left, w - p.x);
     UINT32 ch = std::min(s.bottom - s.top, h - p.y);
     if (!cw || !ch || !tex) return S_OK;
+    Bitmap *src_bmp = r->target;
+    src_pin.pin(static_cast<ID2D1Bitmap1 *>(src_bmp));
     r->leave();
-    return copy_in(p.x, p.y, { s.left, s.top, 0, s.left + cw, s.top + ch, 1 }, r->target->tex);
+    return copy_in(p.x, p.y, { s.left, s.top, 0, s.left + cw, s.top + ch, 1 }, src_bmp->tex);
 }
 
 void rt_detach_list(RT *rt) { rt->set_list(nullptr); }

@@ -40,6 +40,7 @@ struct Driver {
     DWORD_PTR id = 0;
     bool ready = false;       /* DRV_OPEN succeeded */
     bool closing = false;     /* CloseDriver called: no new messages, torn down when the last one returns */
+    bool finish_on_unwind = false;   /* deferred teardown armed by at_end=true inflight_unwind for outer at_end=false */
     int inflight = 0;         /* SendDriverMessage calls inside proc */
     LPARAM close_lp1 = 0, close_lp2 = 0;
 };
@@ -55,26 +56,22 @@ bool module_in_use(HMODULE m, const Driver *except)
     for (auto *d : drivers) if (d != except && d->mod == m) return true;
     return false;
 }
-void unlist(Driver *d)
-{
-    tt::ScopedLock l(lock);
-    auto it = std::find(drivers.begin(), drivers.end(), d);
-    if (it != drivers.end()) drivers.erase(it);
-}
 void unlist_plain(Driver *d)
 {
     tt::PlainLock l(lock);
     auto it = std::find(drivers.begin(), drivers.end(), d);
     if (it != drivers.end()) drivers.erase(it);
 }
-/* Unwind cleanup for teardown/try_open (runs after UnwindLock(seq) unlocks seq). */
-void teardown_unwind(void *p)
+/* Unwind cleanup for teardown/try_open: host-only at_end=true unlists/deletes d; outer at_end=false frees mod off tt_nosuspend. */
+void free_mod_unwind(void *p)
+{
+    if (p) K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")((HMODULE)p);
+}
+void teardown_host_unwind(void *p)
 {
     Driver *d = (Driver *)p;
-    HMODULE mod = d->mod;
     unlist_plain(d);
     delete d;
-    if (!tt_unwind_ending) K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(mod);
 }
 
 /* the DLL a driver name stands for in a section: registry first, then system.ini (32-bit processes read
@@ -106,14 +103,20 @@ void teardown(Driver *d)
 {
     HMODULE mod = d->mod;
     {
-        tt::UnwindUndo on_td(d, teardown_unwind, true);
+        tt::UnwindUndo on_mod(mod, free_mod_unwind);
+        tt::UnwindUndo on_td(d, teardown_host_unwind, true);
         tt::UnwindLock s(seq);
         call_driver(d->proc, d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
         bool last;
         { tt::ScopedLock l(lock); last = !module_in_use(mod, d); }
         if (last) { call_driver(d->proc, d->id, d->h, DRV_DISABLE, 0, 0); call_driver(d->proc, d->id, d->h, DRV_FREE, 0, 0); }
-        on_td.end();
-        unlist(d);
+        {
+            tt::ScopedLock l(lock);
+            auto it = std::find(drivers.begin(), drivers.end(), d);
+            if (it != drivers.end()) drivers.erase(it);
+            on_td.end();
+            on_mod.end();
+        }
     }
     delete d;
     K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(mod);
@@ -138,7 +141,8 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
     /* one sequence at a time: a failed DRV_LOAD fails openers that waited for it, and no DRV_LOAD runs
      * between another instance's DRV_DISABLE and DRV_FREE */
     {
-        tt::UnwindUndo on_open(d, teardown_unwind, true);
+        tt::UnwindUndo on_mod(m, free_mod_unwind);
+        tt::UnwindUndo on_open(d, teardown_host_unwind, true);
         tt::UnwindLock s(seq);
         bool first;
         {
@@ -156,35 +160,54 @@ HANDLE try_open(const WCHAR *spec, LPARAM lp2)
                 d->id = id; d->ready = true;
                 h = d->h;
                 on_open.end();
+                on_mod.end();
             }
             return h;
         }
         if (ok && first) { call_driver(proc, 0, d->h, DRV_DISABLE, 0, 0); call_driver(proc, 0, d->h, DRV_FREE, 0, 0); }
-        on_open.end();
-        unlist(d);
+        {
+            tt::ScopedLock l(lock);
+            auto it = std::find(drivers.begin(), drivers.end(), d);
+            if (it != drivers.end()) drivers.erase(it);
+            on_open.end();
+            on_mod.end();
+        }
     }
     delete d;
     K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m);
     return nullptr;
 }
 
+void finish_unwind(void *p)
+{
+    HANDLE h = (HANDLE)p;
+    if (!h) return;
+    Driver *d = nullptr;
+    {
+        tt::ScopedLock l(lock);
+        for (auto *x : drivers)
+            if (x->h == h && x->finish_on_unwind) { x->finish_on_unwind = false; d = x; break; }
+    }
+    if (d) teardown(d);
+}
 void inflight_unwind(void *p)
 {
     Driver *d = (Driver *)p;
     if (!d) return;
-    bool finish;
+    bool del = false;
     {
         tt::PlainLock l(lock);
-        finish = !--d->inflight && d->closing;
-        if (finish && tt_unwind_ending) {
-            auto it = std::find(drivers.begin(), drivers.end(), d);
-            if (it != drivers.end()) drivers.erase(it);
+        if (!--d->inflight && d->closing) {
+            if (tt_unwind_ending) {
+                auto it = std::find(drivers.begin(), drivers.end(), d);
+                if (it != drivers.end()) drivers.erase(it);
+                del = true;
+            } else {
+                d->finish_on_unwind = true;
+            }
         }
     }
-    if (finish) {
-        if (tt_unwind_ending) delete d;
-        else teardown(d);
-    }
+    if (del) delete d;
 }
 
 } // namespace
@@ -215,12 +238,14 @@ static WINAPI HANDLE tt_OpenDriverA(const char *name, const char *section, LPARA
 static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARAM lp2)
 {
     Driver *d;
+    tt::UnwindUndo on_fin((void *)nullptr, finish_unwind);
     tt::UnwindUndo on_inf((void *)nullptr, inflight_unwind, true);
     {
         tt::ScopedLock l(lock);
         d = find(h);
         if (!d) return 0;
         d->inflight++;
+        on_fin.held((void *)d->h);
         on_inf.held(d);
     }
     LRESULT r = call_driver(d->proc, d->id, h, msg, lp1, lp2);
@@ -229,6 +254,7 @@ static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARA
     {
         tt::ScopedLock l(lock);
         on_inf.end();
+        on_fin.end();
         finish = !--d->inflight && d->closing;
     }
     if (finish) teardown(d);

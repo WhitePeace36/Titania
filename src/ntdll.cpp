@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include "util/rwlock.h"
 #include "console_session.h"
 #include "util/file_times.h"
@@ -1000,7 +1001,6 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         o->u.file.access = tt_file_access(access) | (access & 0x01000000u);
         o->u.file.overlapped = !(opts & 0x30 /* FILE_SYNCHRONOUS_IO_ALERT | NONALERT */);
         cmapi_add(o);
-        extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
         HANDLE h = tt_handle_alloc_flags_access(o, (oac.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, o->u.file.access | 0x00800000u);
         if (!h) { tt_object_release(o); return io->Status = (NTSTATUS_)0xC000009A; }
         memcpy(out, &h, sizeof h);

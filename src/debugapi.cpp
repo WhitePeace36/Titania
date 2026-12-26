@@ -40,6 +40,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include "nt_due.h"
 #include "util/named_object.h"
 #include "util/nosuspend.h"
@@ -2236,7 +2237,6 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
                 o->u.custom.destroy = dbg_obj_destroy;
                 o->u.custom.last_close = dbg_obj_last_close;
                 apply_sd(o);
-                extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                 HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, create_rights);
                 if (!h) { tt_object_release(o); tt_object_release(o); return DBG_ST_NO_MEM; }
@@ -2275,7 +2275,6 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     o->u.custom.destroy = dbg_obj_destroy;
     o->u.custom.last_close = dbg_obj_last_close;
     apply_sd(o);
-    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
     HANDLE h = tt_handle_alloc_flags_access(o, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) ? 1u : 0u, create_rights);
     if (!h) { tt_object_release(o); return DBG_ST_NO_MEM; }
     memcpy(out, &h, sizeof h);

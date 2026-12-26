@@ -22,6 +22,7 @@
  * validate everything and then refuse with STATUS_ACCESS_DENIED (as SetFirmwareEnvironmentVariable does).
  */
 #include "titania.h"
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
 #include "nls.h"
 #include "nt_internal.h"
 #include "util/handle_rights.h"
@@ -1507,7 +1508,6 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
-    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
     HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
@@ -1557,7 +1557,6 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
     o->u.custom.data = sc;
     o->u.custom.destroy = state_change_destroy;
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
-    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
     HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
@@ -1628,7 +1627,6 @@ static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const 
         }
     }
     cp->id = g_cpu_part_next_id++;
-    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
     HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, map_rw_access(access) | (access & 0x01000000u));
     if (!h) {
         pthread_mutex_unlock(&g_cpu_part_mu);
@@ -1677,7 +1675,6 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     found.p = nullptr;
     if (!((CpuPartitionObj *)o->u.custom.data)->sd.empty())
         tt_object_sd_set_raw(o, ((CpuPartitionObj *)o->u.custom.data)->sd.data(), ((CpuPartitionObj *)o->u.custom.data)->sd.size());
-    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
     HANDLE h = tt_handle_alloc_flags_access(o, (attrs & 0x02u /* OBJ_INHERIT */) ? 1u : 0u, mapped);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out, &h, sizeof h);
