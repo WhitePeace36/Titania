@@ -1795,7 +1795,7 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
         WCHAR *got_buf = sc->b2;
         size_t got_cap = 1024;
         WCHAR *dyn_buf = nullptr;
-        tt::UnwindUndo dyn_undo(&dyn_buf, [](void *p) { WCHAR *b = *(WCHAR **)p; if (b) tt_heap_free(b); });
+        tt::UnwindUndo dyn_undo((void *)nullptr, [](void *p) { if (p) tt_heap_free(p); });
         HRESULT hr2;
         { tt::AppCall app; hr2 = other->GetDisplayName(sc->b2, &sc->c2, 0); }
         HRESULT ret = S_FALSE;
@@ -1808,6 +1808,7 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
                 if (!dyn_buf) {
                     ret = E_OUTOFMEMORY;
                 } else {
+                    dyn_undo.held(dyn_buf);
                     got_buf = dyn_buf;
                     got_cap = sc->c2;
                     { tt::AppCall app; hr2 = other->GetDisplayName(dyn_buf, &sc->c2, 0); }
