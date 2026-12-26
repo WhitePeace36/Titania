@@ -2580,23 +2580,21 @@ static __attribute__((noinline, cold)) void log_dispatch(EXCEPTION_RECORD *rec, 
         if (found) tt_log("  stack:%s\n", line);
     }
 }
-/* phase 1's frame walk, after the vectored handlers: its contexts (several KB) are not yet on the stack while those run */
+/* phase 1's frame walk, after the vectored handlers: its contexts (several KB) are not yet on the stack while those run.
+ * Split across dispatch_frames (df, ~1.4 KiB) and dispatch_frames_walk (ctx + next, ~2.6 KiB) so neither prologue
+ * allocates >= 4 KiB and can skip a single-page PAGE_GUARD stack growth boundary (H17E-9-DISPATCH-FRAMES). */
 struct nosuspend_region { int count, blocked; };
-static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CONTEXT *orig, CONTEXT *resume, nosuspend_region region, bool retriable,
-                                                     bool shown, DWORD64 orig_rip, DWORD64 orig_rsp, tt_exc_bt_guard &bt_guard)
+static __attribute__((noinline, cold)) void raise_noncontinuable_p1(void *addr, int level)
 {
-    int level = ddepth = dstack_live(ddepth, orig->Rsp, true);
-    if (resume) dstack_push(resume);   /* dropped with the frames below it (RtlRestoreContext) */
-    int start = ddepth;   /* (a guard's phase 2 goes from the fault through 'resume', as nested walks do) */
-    /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord;
-     * tag 2 tracks Windows x64 NestedFrame + runaway guard for nested Phase-1 exceptions. */
-    dispatch_frame df;
-    df.raise_ctx = *orig;
-    df.raise_ctx.ContextFlags &= ~0x40u;   /* copies have no XSTATE behind them (unwind contexts never do, as on Windows) */
-    df.p1_caller = NULL;
-    df.nested_frame = 0;
-    df.nested_in = false;
-    uintptr_t *low = dstack_push((CONTEXT *)((uintptr_t)&df | 2));
+    /* Win11 x64 raises it afresh (RtlRaiseStatus): software-originated, no nested record (x86 keeps one) */
+    EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE | 0x80u, NULL, addr, 0, { 0 } };
+    ddepth = level;
+    tt_RtlRaiseException(&nr);
+}
+static __attribute__((noinline)) void dispatch_frames_walk(EXCEPTION_RECORD *rec, CONTEXT *orig, CONTEXT *resume, nosuspend_region region, bool retriable,
+                                                           bool shown, DWORD64 orig_rip, DWORD64 orig_rsp, tt_exc_bt_guard &bt_guard,
+                                                           dispatch_frame &df, uintptr_t *low, int level, int start)
+{
     CONTEXT ctx = *orig, next;
     ctx.ContextFlags &= ~0x40u;
     /* true: a callback the kernel makes on Windows ends here, and the unhandled filter continued the exception */
@@ -2663,12 +2661,8 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
             df.nested_frame = 0;
             df.nested_in = false;
             if (r == ExceptionContinueExecution) {
-                if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
-                    /* Win11 x64 raises it afresh (RtlRaiseStatus): software-originated, no nested record (x86 keeps one) */
-                    EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE | 0x80u, NULL, rec->ExceptionAddress, 0, { 0 } };
-                    ddepth = level;
-                    tt_RtlRaiseException(&nr);
-                }
+                if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE)
+                    raise_noncontinuable_p1(rec->ExceptionAddress, level);
                 ddepth = level;
                 call_veh(&vch_list, rec, orig);
                 tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
@@ -2730,6 +2724,23 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
     }
     ddepth = level;
     unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp, 0, filter);
+}
+static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CONTEXT *orig, CONTEXT *resume, nosuspend_region region, bool retriable,
+                                                      bool shown, DWORD64 orig_rip, DWORD64 orig_rsp, tt_exc_bt_guard &bt_guard)
+{
+    int level = ddepth = dstack_live(ddepth, orig->Rsp, true);
+    if (resume) dstack_push(resume);   /* dropped with the frames below it (RtlRestoreContext) */
+    int start = ddepth;   /* (a guard's phase 2 goes from the fault through 'resume', as nested walks do) */
+    /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord;
+     * tag 2 tracks Windows x64 NestedFrame + runaway guard for nested Phase-1 exceptions. */
+    dispatch_frame df;
+    df.raise_ctx = *orig;
+    df.raise_ctx.ContextFlags &= ~0x40u;   /* copies have no XSTATE behind them (unwind contexts never do, as on Windows) */
+    df.p1_caller = NULL;
+    df.nested_frame = 0;
+    df.nested_in = false;
+    uintptr_t *low = dstack_push((CONTEXT *)((uintptr_t)&df | 2));
+    dispatch_frames_walk(rec, orig, resume, region, retriable, shown, orig_rip, orig_rsp, bt_guard, df, low, level, start);
 }
 /* Runs on the faulting thread's stack, as Windows' KiUserExceptionDispatcher does: the vectored handlers get as little of
  * it below the fault as there (Go keeps 4 KB under each goroutine's stack guard for that and throws "exception dispatched
@@ -4367,11 +4378,23 @@ static uint64_t fault_mask;   /* the signals that wait while a fault is handled 
     if (tcb && was_tcb2 != top->base) tcb[2] = top->base;
     const int saved_errno = errno;
     const pid_t pid = getpid(), tid = (pid_t)syscall(SYS_gettid);
+    bool requeued = false;
     for (int tries = 0; tries < 256; tries++) {
-        if (syscall(SYS_rt_tgsigqueueinfo, pid, tid, sig, si) == 0 || errno != EAGAIN) break;
+        if (syscall(SYS_rt_tgsigqueueinfo, pid, tid, sig, si) == 0) { requeued = true; break; }
+        if (errno != EAGAIN) break;
         if (si && si->si_code == SI_TIMER) break;
         if (tries < 16) __builtin_ia32_pause();
         else syscall(SYS_sched_yield);
+    }
+    /* H18B-2: if SIG_SUSPEND could not be re-queued (e.g. RT signal queue full), clear its pending coalescing bit
+     * so future suspend_signal / stop_signal / suspend_wait kicks are not suppressed forever. */
+    if (!requeued && sig == SIG_SUSPEND && tt_thread_has_teb()) {
+        if (tt_thread *t = tt_current()) {
+            const bool self_susp = si && si->si_code == SI_QUEUE && si->si_value.sival_int == 0x5455 /* SUSP_SELF */;
+            const bool force = si && si->si_code == SI_QUEUE && si->si_value.sival_int == 0x5454 /* SUSP_FORCE */;
+            if (!self_susp)
+                __atomic_and_fetch(&t->susp_sig_pending, ~(force ? 2u : 1u), __ATOMIC_SEQ_CST);
+        }
     }
     errno = saved_errno;
     if (tcb && was_tcb2 != top->base) tcb[2] = was_tcb2;

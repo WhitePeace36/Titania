@@ -114,7 +114,7 @@ for a in amd64 x86; do
         grep -q "name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.[0-9.]*\" processorArchitecture=\"$a\"" "$W"/Manifests/${a}_microsoft.windows.common-controls_6595b64144ccf1df_6.0.*_none_*.manifest'
     ck "$a Common-Controls publisher policy (6.0.0.0 and up)" 'grep -q "oldVersion=\"6.0.0.0-6.0" "$W"/Manifests/${a}_policy.6.0.microsoft.windows.common-controls_6595b64144ccf1df_6.0.*_none_*.manifest'
 done
-ck "(the assembly directories hold no DLL: the builtin serves comctl32)" '! ls "$W"/*_microsoft.windows.common-controls_*/comctl32.dll >/dev/null 2>&1'
+ck "(both WinSxS Common-Controls directories hold on-disk comctl32.dll PE images; the builtin serves comctl32)" 'for a in amd64 x86; do f=$(ls "$W"/${a}_microsoft.windows.common-controls_*/comctl32.dll 2>/dev/null | head -1); [ -f "$f" ] && [ "$(od -An -tx1 -N2 "$f" | tr -d " \n")" = "4d5a" ] || exit 1; done'
 # a file that exists is never overwritten; a second start changes nothing
 m=$(ls "$W"/Manifests/${ARCH}_microsoft.windows.common-controls_*.manifest); echo kept >"$m"
 run "$P" hello.exe >/dev/null 2>&1

@@ -16146,3 +16146,7 @@ tests/test_dxsetup_inst_1440.c ^test_dxsetup_inst_1440\b
 src/propsheet.cpp           ^(comctl32|test_dxsetup_dlg_1440)\b
 src/stdctrls.cpp            ^(dialog|comctl32|combobox|test_dxsetup_dlg_1440)\b
 tests/test_dxsetup_dlg_1440.c ^test_dxsetup_dlg_1440\b
+src/builtin_programs.cpp         ^test_aion2_stubs_1440\b
+src/loader.cpp                   ^test_aion2_stubs_1440\b
+src/ntdll_ldr.cpp                ^test_aion2_stubs_1440\b
+src/seh.cpp                      ^test_aion2_stubs_1440\b

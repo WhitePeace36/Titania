@@ -320,6 +320,11 @@ const char *const image_dlls[] = {
     "adsldpc", "d3d8thk", "ieproxy", "inseng", "msdelta",
     "olethk32", "qmgrprxy", "schedsvc", "svrapi", "wevtsvc",
     "comcat", "mlang", "opcservices", "windows.gaming.ui.gamebar",
+    "dbgcore", "clbcatq", "lpk", "dpapi", "twinui",
+    "kernel.appcore", "winmmbase", "firewallapi", "gamemode", "ism", "clipc",
+    "mdmregistration", "drvstore", "mfperfhelper", "msmpeg2adec", "msmpeg2enc",
+    "mfaacenc", "wmvdecod", "colorcnv", "resampledmo", "mfsvr",
+    "webauthn", "kbdus", "d3dim", "d3dim700",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemsvc", "fastprox", "wbemdisp", "wmiutils" };
@@ -327,6 +332,7 @@ const char *const wbem_image_dlls[] = { "wbemprox", "wbemsvc", "fastprox", "wbem
  * and recognized by tt_builtin_stub_file so SfcIsFileProtected / loader checks match x64. */
 const char *const x64_only_image_dlls[] = { "qmgr", "wiaservc" };
 static int tt_winver_main(void) { return 0; }
+static int tt_unsecapp_main(void) { return 0; }
 static WINAPI LONG_PTR msinfo32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 2 /* WM_DESTROY */) {
@@ -557,7 +563,7 @@ const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh
                              { "xcopy", tt_xcopy_main }, { "find", tt_find_main }, { "findstr", tt_findstr_main }, { "fc", tt_fc_main },
                              { "net", tt_net_main }, { "sc", tt_sc_main }, { "tasklist", tt_tasklist_main }, { "timeout", tt_timeout_main },
                              { "conhost", tt_conhost_main }, { "wscript", tt_wscript_main }, { "cscript", tt_cscript_main },
-                             { "iexplore", tt_iexplore_main } };
+                             { "iexplore", tt_iexplore_main }, { "unsecapp", tt_unsecapp_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
 struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; uint16_t id = 1; };
@@ -846,11 +852,11 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
         int fd = tt_open_regular_ro(path, nullptr, true);
         if (fd < 0) return true;
         std::vector<uint8_t> have(want.size() + 0x10000);
-        ssize_t r;
-        do { r = read(fd, have.data(), have.size()); } while (r < 0 && errno == EINTR);
+        size_t got = 0;
+        bool ok_r = tt_read_all_fd(fd, have.data(), have.size(), &got);
         close(fd);
-        if (r == (ssize_t)want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
-        if (r < 0 || !stub_of(have.data(), (size_t)r, file, dll)) return true;
+        if (ok_r && got == want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
+        if (!ok_r || !stub_of(have.data(), got, file, dll)) return true;
         ours = true;
     }
     char tmp[4200];
@@ -977,13 +983,9 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         if (fd < 0) return true;
         std::vector<uint8_t> have(want.size() + 1);
         size_t got = 0;
-        while (got < have.size()) {
-            ssize_t r = read(fd, have.data() + got, have.size() - got);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
+        bool ok_r = tt_read_all_fd(fd, have.data(), have.size(), &got);
         close(fd);
+        if (!ok_r) return true;
         if (got == want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
         static const uint8_t zero[0x1000] = {};
         bool empty = !memcmp(have.data(), zero, std::min<size_t>(got, sizeof zero));   /* no header written: never a DLL */
@@ -1038,16 +1040,37 @@ bool write_stub(const char *path, bool pe64, const char *name, bool dll)
     return write_file(path, stub_pe(pe64, f.c_str(), dll), f.c_str(), dll);
 }
 
+/* Match actctx.cpp (tt_sxs_prefix_init) and loader.cpp (comctl32_v6_win_path) WinSxS assembly directory key. */
+void comctl32_v6_sxs_key(char *out, size_t outsz, bool arch64)
+{
+    char key[160];
+    snprintf(key, sizeof key, "%s_microsoft.windows.common-controls_6595b64144ccf1df_6.0.%d.%d_none_",
+             arch64 ? "amd64" : "x86", TT_WIN_BUILD, TT_WIN_UBR);
+    uint64_t h = tt_fnv1a_64(key, strlen(key));
+    snprintf(out, outsz, "%s%016llx", key, (unsigned long long)h);
+}
+
 /* what a killed start left in the folders these files are in (under PrefixInstallLock, before the first is written) */
 void remove_stale_temps(const char *prefix)
 {
+    auto clean_dir = [](const char *dir) {
+        int fd = open_eintr(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return;
+        tt_stale_temps_remove(fd, ".tt-");
+        close(fd);
+    };
     for (const char *rel : { "drive_c/windows", "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/system32/wbem", "drive_c/windows/SysWOW64/wbem",
                              "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers" }) {
         char dir[4096];
-        int fd = *tt_prefix_path(dir, sizeof dir, prefix, rel) ? open_eintr(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
-        if (fd < 0) continue;
-        tt_stale_temps_remove(fd, ".tt-");
-        close(fd);
+        if (*tt_prefix_path(dir, sizeof dir, prefix, rel)) clean_dir(dir);
+    }
+    char sxs[4096];
+    if (*tt_prefix_path(sxs, sizeof sxs, prefix, "drive_c/windows/winsxs")) {
+        for (int arch64 = 0; arch64 < 2; arch64++) {
+            char key[192], dir[4096];
+            comctl32_v6_sxs_key(key, sizeof key, arch64 != 0);
+            if (*tt_prefix_path(dir, sizeof dir, sxs, key)) clean_dir(dir);
+        }
     }
 }
 
@@ -1057,11 +1080,11 @@ bool stamp_matches(const char *stamp, const char *key)
     char have[160] = "";
     int fd = tt_open_regular_ro(stamp);
     if (fd < 0) return false;
-    ssize_t r;
-    do { r = read(fd, have, sizeof have - 1); } while (r < 0 && errno == EINTR);
+    size_t got = 0;
+    bool ok_r = tt_read_all_fd(fd, have, sizeof have - 1, &got);
     close(fd);
-    if (r <= 0) return false;
-    have[r] = 0;
+    if (!ok_r || got == 0) return false;
+    have[got] = 0;
     return !strcmp(have, key);
 }
 
@@ -1125,6 +1148,20 @@ void tt_builtin_programs_install(const char *prefix)
                     continue;
                 }
                 snprintf(p, sizeof p, "%s/%s.exe", ie, pr.name);
+                all &= write_stub(p, arch64 != 0, pr.name, false);
+            }
+            continue;
+        }
+        if (pr.entry == tt_unsecapp_main) {   /* C:\windows\system32\wbem\unsecapp.exe and SysWOW64\wbem\unsecapp.exe */
+            for (int arch64 = 0; arch64 < 2; arch64++) {
+                char wb[4096];
+                bool skipped = false;
+                const char *wb_rel = arch64 ? "drive_c/windows/system32/wbem" : "drive_c/windows/SysWOW64/wbem";
+                if (!*tt_prefix_path(wb, sizeof wb, prefix, wb_rel) || !safe_prefix_dir(wb, &skipped)) {
+                    if (!skipped) all = false;
+                    continue;
+                }
+                snprintf(p, sizeof p, "%s/%s.exe", wb, pr.name);
                 all &= write_stub(p, arch64 != 0, pr.name, false);
             }
             continue;
@@ -1289,6 +1326,30 @@ void tt_builtin_images_install(const char *prefix)
         snprintf(p, sizeof p, "%s/%s", wbem, image_file(d).c_str());
         all &= tt_builtin_image_file(d, img) && write_image(p, img);
     }
+    /* WinSxS Common-Controls v6 (amd64 & x86): current arch gets the full synthetic comctl32_v6 PE image
+     * (matching loader.cpp's FullDllName for CreateFile/CryptQueryObject/integrity scans); the other arch
+     * gets a PE32/PE32+ stub with v6 version info (upgraded cleanly by write_image when that arch runs). */
+    char sxs[4096];
+    bool sxs_skipped = false;
+    if (*tt_prefix_path(sxs, sizeof sxs, prefix, "drive_c/windows/winsxs") && safe_prefix_dir(sxs, &sxs_skipped)) {
+        for (int arch64 = 0; arch64 < 2; arch64++) {
+            char key[192], sxs_dir[4096];
+            comctl32_v6_sxs_key(key, sizeof key, arch64 != 0);
+            bool dir_skipped = false;
+            if (!*tt_prefix_path(sxs_dir, sizeof sxs_dir, sxs, key) || !safe_prefix_dir(sxs_dir, &dir_skipped)) {
+                if (!dir_skipped) all = false;
+                continue;
+            }
+            int wn = snprintf(p, sizeof p, "%s/comctl32.dll", sxs_dir);
+            if (wn < 0 || wn >= (int)sizeof p) { all = false; continue; }
+            if ((arch64 != 0) == (TT_64 != 0))
+                all &= tt_builtin_image_file("comctl32_v6", img) && write_image(p, img);
+            else
+                all &= write_file(p, stub_pe(arch64 != 0, "comctl32_v6.dll", true), "comctl32_v6.dll", true);
+        }
+    } else if (!sxs_skipped) {
+        all = false;
+    }
 #if !TT_64
     /* A 32-bit-only prefix (before any 64-bit process runs) still needs authentic PE32+ DLL stubs in
      * system32/ for WoW64 callers that disable FS redirection (version:info, msi:install). write_file()
@@ -1399,7 +1460,7 @@ bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, si
     size_t l = strlen(name);
     if (l > 4 && !strcasecmp(name + l - 4, ".exe")) l -= 4;
     for (const Program &pr : programs) {
-        if (pr.entry == tt_belauncher_main || pr.entry == tt_redist_ui_main || pr.entry == tt_svchost_main || pr.entry == tt_services_main) continue;
+        if (pr.entry == tt_belauncher_main || pr.entry == tt_redist_ui_main || pr.entry == tt_svchost_main || pr.entry == tt_services_main || pr.entry == tt_unsecapp_main) continue;
         if (strlen(pr.name) != l || strncasecmp(name, pr.name, l)) continue;
         char dir[4096];   /* in the prefix's case (audit 6.6) */
         const char *rel = pr.entry == tt_iexplore_main

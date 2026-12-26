@@ -1322,9 +1322,11 @@ static WINAPI NTSTATUS tt_LdrFindCreateProcessManifest(ULONG flags, LDR_OUT_OF_P
     if (!image || !out_entry) return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(image, sizeof(*image), &pst)) return pst;
     if (!tt_probe_write_range(out_entry, sizeof(*out_entry), &pst)) return pst;
-    if (!image->DllHandle) return ST_INVALID_PARAMETER;
+    LDR_OUT_OF_PROCESS_IMAGE_ img_snap = {};
+    if (!tt_peek_copy(&img_snap, image, sizeof img_snap)) return ST_ACCESS_VIOLATION;
+    if (!img_snap.DllHandle) return ST_INVALID_PARAMETER;
 #if !TT_64
-    if ((image->DllHandle >> 32) != 0) return ST_INVALID_PARAMETER;
+    if ((img_snap.DllHandle >> 32) != 0) return ST_INVALID_PARAMETER;
 #endif
 
     ULONG_PTR local_path[3] = { 24 /* RT_MANIFEST */, 1 /* CREATEPROCESS_MANIFEST_RESOURCE_ID */, 0 };
@@ -1333,17 +1335,20 @@ static WINAPI NTSTATUS tt_LdrFindCreateProcessManifest(ULONG flags, LDR_OUT_OF_P
     if (level > 0) {
         if (!path || !tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst))
             return path ? pst : ST_INVALID_PARAMETER;
-        memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
+        if (!tt_peek_copy(local_path, path, (size_t)level * sizeof(ULONG_PTR)))
+            return ST_ACCESS_VIOLATION;
     }
     if (eff_level < 3) eff_level = 3;
 
     tt_pe_res_ctx rv;
-    if (!tt_res_root((HMODULE)(uintptr_t)image->DllHandle, &rv)) return ST_RESOURCE_DATA_NOT_FOUND;
+    if (!tt_res_root((HMODULE)(uintptr_t)img_snap.DllHandle, &rv)) return ST_RESOURCE_DATA_NOT_FOUND;
     void *found = nullptr;
     NTSTATUS st = tt_pe_res_locate(&rv, (LPCWSTR)local_path[0], (LPCWSTR)local_path[1],
                                    (WORD)(local_path[2] & 0xFFFFu), eff_level, false, false, &found);
     if (st) return st;
-    memcpy(out_entry, found, sizeof(*out_entry));
+    tt_pe_res_data ent = {};
+    if (!tt_peek_copy(&ent, found, sizeof ent)) return ST_ACCESS_VIOLATION;
+    if (!tt_poke_copy(out_entry, &ent, sizeof ent)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1357,24 +1362,27 @@ static WINAPI NTSTATUS tt_LdrAccessOutOfProcessResource(ULONG flags, LDR_OUT_OF_
     if (!tt_probe_read_range(entry, sizeof(*entry), &pst)) return pst;
     if (out_addr && !tt_probe_write_range(out_addr, sizeof(uint64_t), &pst)) return pst;
     if (out_size && !tt_probe_write_range(out_size, sizeof(ULONG), &pst)) return pst;
-    if (!image->DllHandle) return ST_INVALID_PARAMETER;
+    LDR_OUT_OF_PROCESS_IMAGE_ img_snap = {};
+    if (!tt_peek_copy(&img_snap, image, sizeof img_snap)) return ST_ACCESS_VIOLATION;
+    if (!img_snap.DllHandle) return ST_INVALID_PARAMETER;
 #if !TT_64
-    if ((image->DllHandle >> 32) != 0) return ST_INVALID_PARAMETER;
+    if ((img_snap.DllHandle >> 32) != 0) return ST_INVALID_PARAMETER;
 #endif
 
     tt_pe_res_data ent = {};
-    memcpy(&ent, entry, sizeof ent);
+    if (!tt_peek_copy(&ent, entry, sizeof ent)) return ST_ACCESS_VIOLATION;
     uint8_t *base = nullptr;
     size_t img_size = 0;
     bool raw_file = false;
-    if (!tt_res_resolve_module((HMODULE)(uintptr_t)image->DllHandle, &base, &img_size, &raw_file))
+    if (!tt_res_resolve_module((HMODULE)(uintptr_t)img_snap.DllHandle, &base, &img_size, &raw_file))
         return ST_RESOURCE_DATA_NOT_FOUND;
     tt_pe_res_ctx ctx{ base, base, img_size, img_size, raw_file };
     size_t data_off = 0;
     if (!tt_pe_res_data_off(ctx, ent.OffsetToData, ent.Size, &data_off))
         return ST_RESOURCE_DATA_NOT_FOUND;
-    if (out_addr) *out_addr = (uint64_t)(uintptr_t)(base + data_off);
-    if (out_size) *out_size = ent.Size;
+    uint64_t addr_val = (uint64_t)(uintptr_t)(base + data_off);
+    if (out_addr && !tt_poke_copy(out_addr, &addr_val, sizeof addr_val)) return ST_ACCESS_VIOLATION;
+    if (out_size && !tt_poke_copy(out_size, &ent.Size, sizeof ent.Size)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
