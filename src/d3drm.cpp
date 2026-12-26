@@ -5160,7 +5160,7 @@ class D3DRM_D3DDevice1 final {
         }
         if (!hit) return (HRESULT)0x88760304u;
         { tt::AppCall app; hit->ptr->AddRef(); }
-        *out = hit->ptr;
+        if (!tt_poke(out, static_cast<void *>(hit->ptr))) { tt::com_release_safe(hit->ptr); return E_POINTER; }
         return S_OK;
     }
 
@@ -5181,7 +5181,7 @@ class D3DRM_D3DDevice1 final {
         { tt::ScopedLock l(mu_); cur = cur_vp_; }
         if (!cur) return (HRESULT)0x88760307u; /* D3DERR_NOCURRENTVIEWPORT */
         { tt::AppCall app; cur->ptr->AddRef(); }
-        *out = cur->ptr;
+        if (!tt_poke(out, static_cast<void *>(cur->ptr))) { tt::com_release_safe(cur->ptr); return E_POINTER; }
         return S_OK;
     }
 
@@ -6043,7 +6043,7 @@ public:
         }
         if (!hit) return (HRESULT)0x887602ECu;
         { tt::AppCall app; hit->ptr->AddRef(); }
-        *out = hit->ptr;
+        if (!tt_poke(out, hit->ptr)) { tt::com_release_safe(hit->ptr); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetViewport2(D3DVIEWPORT_ *vp) override
@@ -6751,7 +6751,10 @@ public:
         *out = nullptr;
         ComBox<tt::IUnknown> v;
         { tt::ScopedLock l(st_.mu); v = visual_; }
-        if (v && v->ptr) { { tt::AppCall app; v->ptr->AddRef(); } *out = v->ptr; }
+        if (v && v->ptr) {
+            { tt::AppCall app; v->ptr->AddRef(); }
+            if (!tt_poke(out, v->ptr)) { tt::com_release_safe(v->ptr); return E_POINTER; }
+        }
         return D3DRM_OK_;
     }
     HRESULT WINAPI SetVisual(tt::IUnknown *v, DWORD) override
@@ -6768,7 +6771,10 @@ public:
         *out = nullptr;
         ComBox<ID3DRMLight> lt;
         { tt::ScopedLock l(st_.mu); lt = light_; }
-        if (lt && lt->ptr) { { tt::AppCall app; lt->ptr->AddRef(); } *out = lt->ptr; }
+        if (lt && lt->ptr) {
+            { tt::AppCall app; lt->ptr->AddRef(); }
+            if (!tt_poke(out, lt->ptr)) { tt::com_release_safe(lt->ptr); return E_POINTER; }
+        }
         return D3DRM_OK_;
     }
     HRESULT WINAPI SetLight(ID3DRMLight *lt, DWORD) override

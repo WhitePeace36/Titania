@@ -9,6 +9,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <cstdlib>
@@ -644,8 +645,9 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
             undo_chunk.end();
             free(chunk);
         }
-        if (pcbRead) *pcbRead = n;
-        if (pcbWritten) *pcbWritten = wr;
+        ULONGLONG nr = (ULONGLONG)n, nw = (ULONGLONG)wr;
+        if (pcbRead && !tt_poke_copy(pcbRead, &nr, sizeof(nr))) return STG_E_INVALIDPOINTER_;
+        if (pcbWritten && !tt_poke_copy(pcbWritten, &nw, sizeof(nw))) return STG_E_INVALIDPOINTER_;
         return hr;
     }
 
@@ -1071,7 +1073,10 @@ static HRESULT create_xps_pipeline_obj(tt::IUnknown *pStream, void **ppOut)
     });
     { tt::AppCall app; pStream->AddRef(); }
     undo_obj.end();
-    *ppOut = static_cast<tt::IUnknown *>(obj);
+    if (!tt_poke(ppOut, static_cast<void *>(static_cast<tt::IUnknown *>(obj)))) {
+        obj->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1154,7 +1159,10 @@ static WINAPI HRESULT tt_CreateStreamSenderOnIStream(tt::IUnknown *pStream, void
         { tt::AppCall app; seq->Release(); }
         return E_OUTOFMEMORY;
     }
-    *ppSender = static_cast<ISequentialStream_ *>(ad);
+    if (!tt_poke(ppSender, static_cast<void *>(static_cast<ISequentialStream_ *>(ad)))) {
+        ad->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

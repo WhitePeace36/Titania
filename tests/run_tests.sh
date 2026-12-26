@@ -7064,6 +7064,7 @@ run "test_h15_cln_a_1440 (Hunt-15 Sibling Cleanup A: SIB-H15P4-6/7/8, SIB-H15P5-
 run "test_h15_cln_b_1440 (Hunt-15 Sibling Cleanup B: H15K-23, SIB-H15P4-10/12/18, SIB-H15P5-13, SIB-H15P6-12)" "TEST_H15_CLN_B_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15_cln_b_1440.exe
 run "test_h15_cln_c_1440 (Hunt-15 Sibling Cleanup C: H15N-11 debugapi, SIB-H15P6-6 comm, SIB-H15P6-20 wsd, SIB-H15P5-4 mfengine, SIB-H15P5-15 mfplay)" "TEST_H15_CLN_C_1440 OK" sh -c 'exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 python3 -I ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania test_h15_cln_c_1440.exe'
 run "test_susp_yield_1440 (SUSP-YIELD-1: Sleep(0)/SwitchToThread spinning thread SuspendThread/TerminateThread no 5s stall)" "TEST_SUSP_YIELD_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_susp_yield_1440.exe
+run "test_h15_cln_g_1440 (Hunt-15 Sibling Cleanup G: dwrite_fontset/xps/dmusic/d3drm/mf_ext post-AppCall guest output pokes + ref/lock rollback)" "TEST_H15_CLN_G_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h15_cln_g_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

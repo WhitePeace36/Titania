@@ -364,8 +364,8 @@ struct FontFaceReference final : tt::LiveCom<FontFaceReference, IDWriteFontFaceR
         UINT64 t = 0;
         { tt::AppCall app; hr = s->GetLastWriteTime(&t); }
         if (FAILED(hr)) return hr;
-        writetime->dwLowDateTime = (DWORD)t;
-        writetime->dwHighDateTime = (DWORD)(t >> 32);
+        FILETIME ft = { (DWORD)t, (DWORD)(t >> 32) };
+        if (!tt_poke_copy(writetime, &ft, sizeof(ft))) return E_INVALIDARG;
         return S_OK;
     }
     int WINAPI GetLocality() override { return DWRITE_LOCALITY_LOCAL_; }
@@ -857,8 +857,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         }
         for (size_t i = 0; i < entries.size(); i++) {
             if (entries[i]->matches_identity(opath, ofile, oidx, osims)) {
-                *index = (UINT32)i;
-                *exists = TRUE;
+                UINT32 idx_val = (UINT32)i;
+                BOOL ex_val = TRUE;
+                if (!tt_poke(index, idx_val) || !tt_poke(exists, ex_val)) return E_INVALIDARG;
                 return S_OK;
             }
         }
@@ -866,6 +867,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     }
     HRESULT WINAPI FindFontFace(IDWriteFontFace *fontface, UINT32 *index, BOOL *exists) override
     {
+        if (index && !tt_mem_writable(index, sizeof(*index))) return E_INVALIDARG;
+        if (exists && !tt_mem_writable(exists, sizeof(*exists))) return E_INVALIDARG;
         if (index) *index = 0xFFFFFFFF;
         if (exists) *exists = FALSE;
         if (!fontface || !index || !exists) return E_INVALIDARG;
@@ -875,8 +878,9 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         if (!dwrite_face_identity(fontface, &opath, &ofile, &oidx, &osims)) return S_OK;
         for (size_t i = 0; i < entries.size(); i++) {
             if (entries[i]->matches_identity(opath, ofile.get(), oidx, osims)) {
-                *index = (UINT32)i;
-                *exists = TRUE;
+                UINT32 idx_val = (UINT32)i;
+                BOOL ex_val = TRUE;
+                if (!tt_poke(index, idx_val) || !tt_poke(exists, ex_val)) return E_INVALIDARG;
                 return S_OK;
             }
         }
@@ -1632,13 +1636,13 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
         tt::CallRefs refs;
         auto e = tt::try_make_shared<FontSetEntry>();
         if (!e) return E_OUTOFMEMORY;
+        if (num_values) e->axis_values.assign(axis_values, axis_values + num_values);
+        if (num_ranges) e->axis_ranges.assign(axis_ranges, axis_ranges + num_ranges);
         { tt::AppCall app; fontfile->AddRef(); }
         refs.hold(fontfile, com_release_app);
         e->unix_path = dwrite_font_file_unix_path(fontfile);
         e->index = face_index;
         e->sims = simulations;
-        if (num_values) e->axis_values.assign(axis_values, axis_values + num_values);
-        if (num_ranges) e->axis_ranges.assign(axis_ranges, axis_ranges + num_ranges);
         if (!own.empty()) {
             for (const auto &p : own) {
                 int pid = p.propertyId;
@@ -1708,13 +1712,15 @@ void build_system_fontset(void)
 HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims,
     const DWRITE_FONT_AXIS_VALUE_ *axes, UINT32 num_axes, IDWriteFontFaceReference1 **out, tt::IUnknown *owner_factory)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
     if (num_axes > 4096) return E_OUTOFMEMORY;
     size_t cb = 0;
     if ((!file && unix_path.empty()) || (file && !tt_probe_com_iface(file, 3, true)) || (sims & ~3) != 0 ||
         (num_axes && (!axes || !tt::checked_mul((size_t)num_axes, sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_readable(axes, cb))))
         return E_INVALIDARG;
+    std::vector<DWRITE_FONT_AXIS_VALUE_> own_axes;
+    if (num_axes) own_axes.assign(axes, axes + num_axes);
     tt::CallRefs refs;
     if (file) {
         { tt::AppCall app; file->AddRef(); }
@@ -1727,19 +1733,26 @@ HRESULT dwrite_create_font_face_ref1(IDWriteFontFile *file, const std::string &u
     r->unix_path = unix_path;
     r->index = index;
     r->sims = sims;
-    if (num_axes) r->axis_values.assign(axes, axes + num_axes);
+    if (!own_axes.empty()) r->axis_values = std::move(own_axes);
     r->publish();
-    *out = r;
+    if (!tt_poke(out, static_cast<IDWriteFontFaceReference1 *>(r))) {
+        r->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
 HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFaceReference **out, tt::IUnknown *owner_factory)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
     IDWriteFontFaceReference1 *r1 = NULL;
     HRESULT hr = dwrite_create_font_face_ref1(file, unix_path, index, sims, nullptr, 0, &r1, owner_factory);
-    *out = r1;
+    if (FAILED(hr)) return hr;
+    if (!tt_poke(out, static_cast<IDWriteFontFaceReference *>(r1))) {
+        if (r1) r1->Release();
+        return E_INVALIDARG;
+    }
     return hr;
 }
 

@@ -15180,3 +15180,10 @@ src/mfplay.cpp                       ^test_h15_cln_c_1440\b
 tests/test_h15_cln_c_1440.c          ^test_h15_cln_c_1440\b
 src/process_suspend.cpp ^test_susp_yield_1440\b
 tests/test_susp_yield_1440.c ^test_susp_yield_1440\b
+# Hunt-15 Sibling Cleanup G: dwrite_fontset/xps/dmusic/d3drm/mf_ext post-AppCall guest output pokes + ref/lock rollback
+tests/test_h15_cln_g_1440.c ^test_h15_cln_g_1440\b
+src/dwrite_fontset.cpp ^test_h15_cln_g_1440\b
+src/xps.cpp ^test_h15_cln_g_1440\b
+src/dmusic.cpp ^test_h15_cln_g_1440\b
+src/d3drm.cpp ^test_h15_cln_g_1440\b
+src/mf_ext.cpp ^test_h15_cln_g_1440\b

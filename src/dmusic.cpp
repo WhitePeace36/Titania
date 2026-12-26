@@ -3190,7 +3190,7 @@ public:
         }
         if (clock_) {
             if (!tt::com_addref_safe(clock_.get())) return E_POINTER;
-            *ppClock = clock_.get();
+            if (!tt_poke(ppClock, clock_.get())) { dm_callref_release(clock_.get()); return E_POINTER; }
             return S_OK;
         }
         auto *mc = new (std::nothrow) DmMasterClock();
@@ -5892,7 +5892,7 @@ public:
         if (!won) return DMUS_E_ALREADY_INITED_;
         if (ppDirectMusic && created_dm) {
             if (!tt::com_addref_safe(dm.get())) return E_POINTER;
-            *ppDirectMusic = dm.get();
+            if (!tt_poke(ppDirectMusic, dm.get())) { dm_callref_release(dm.get()); return E_POINTER; }
         }
         return S_OK;
     }
@@ -6247,7 +6247,10 @@ public:
         dispatch_segment_events(pSegment, (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
             st->AddRef();
-            *ppSegmentState = st;
+            if (!tt_poke(ppSegmentState, static_cast<IDirectMusicSegmentState8_ *>(st))) {
+                st->Release();
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -6305,7 +6308,10 @@ public:
         dispatch_segment_events(seg.get(), (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
             st->AddRef();
-            *ppSegmentState = st;
+            if (!tt_poke(ppSegmentState, static_cast<IDirectMusicSegmentState8_ *>(st))) {
+                st->Release();
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -6537,8 +6543,9 @@ public:
         if (clk && tt_probe_com_slots(clk.get(), { 3 })) { tt::AppCall app; (void)clk.get()->GetTime(&now); }
         else now = monotonic_reftime();
         now = (REFERENCE_TIME)((uint64_t)now + (uint64_t)off);
-        if (prtNow) *prtNow = now;
-        if (pmtNow) *pmtNow = (MUSIC_TIME_)mul_div_i64(now - base, (int64_t)DMUS_PPQ_, 5000000);
+        MUSIC_TIME_ mt = (MUSIC_TIME_)mul_div_i64(now - base, (int64_t)DMUS_PPQ_, 5000000);
+        if (prtNow && !tt_poke_copy(prtNow, &now, sizeof(now))) return E_POINTER;
+        if (pmtNow && !tt_poke_copy(pmtNow, &mt, sizeof(mt))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI AllocPMsg(ULONG cb, DMUS_PMSG_ **ppPMSG) override
@@ -6782,12 +6789,19 @@ public:
             grp = it->second.group;
             mc = it->second.mchan;
         }
+        tt::CallRefs refs;
+        IDirectMusicPort_ *out_p = nullptr;
         if (ppPort && p) {
             if (!tt::com_addref_safe(p.get())) return E_POINTER;
-            *ppPort = p.get();
+            out_p = p.get();
+            refs.hold(out_p, dm_callref_release);
         }
-        if (pdwGroup) *pdwGroup = grp;
-        if (pdwMChannel) *pdwMChannel = mc;
+        if (pdwGroup && !tt_poke(pdwGroup, grp)) return E_POINTER;
+        if (pdwMChannel && !tt_poke(pdwMChannel, mc)) return E_POINTER;
+        if (out_p) {
+            if (!tt_poke(ppPort, out_p)) return E_POINTER;
+            refs.give(out_p);
+        }
         return S_OK;
     }
     HRESULT WINAPI DownloadInstrument(IDirectMusicInstrument_ *pInst, DWORD dwPChannel, IDirectMusicDownloadedInstrument_ **ppDown,
@@ -6803,7 +6817,10 @@ public:
         refs.hold(port, dm_callref_release);
         if (!tt_probe_com_slots(port, { 6 })) return E_POINTER;
         { tt::AppCall app; hr = port->DownloadInstrument(pInst, ppDown, pNoteRanges, dwNumNoteRanges); }
-        if (hr >= 0 && ppPort) { refs.give(port); *ppPort = port; }
+        if (hr >= 0 && ppPort) {
+            if (!tt_poke(ppPort, port)) return E_POINTER;
+            refs.give(port);
+        }
         return hr;
     }
     HRESULT WINAPI Invalidate(MUSIC_TIME_, DWORD) override { return S_OK; }
@@ -7271,7 +7288,10 @@ public:
         refs.hold(trans, dm_callref_release);
         if (ppTransSegState) { tt::AppCall app; (void)pPerf->PlaySegment(trans, 0, 0, ppTransSegState); }
         if (pToSeg && ppToSegState) { tt::AppCall app; (void)pPerf->PlaySegment(pToSeg, 0, 0, ppToSegState); }
-        if (ppTransSeg) { refs.give(trans); *ppTransSeg = trans; }
+        if (ppTransSeg) {
+            if (!tt_poke(ppTransSeg, static_cast<IDirectMusicSegment8_ *>(trans))) return E_POINTER;
+            refs.give(trans);
+        }
         return S_OK;
     }
     HRESULT WINAPI ComposeTemplateFromShape(WORD wNumMeasures, WORD, BOOL, BOOL, WORD, IDirectMusicSegment8_ **ppTemplate) override
