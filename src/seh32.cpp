@@ -2137,7 +2137,6 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
  * Programs call it directly via ntdll!NtContinue/ZwContinue or through WOW64 syscall 0x43 (syscall.cpp). */
 static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT *ctx)
 {
-    (void)veh_ntcont_n;
     static __thread uint32_t s_cnt;
     if (s_cnt >= 16u) return;
     s_cnt++;

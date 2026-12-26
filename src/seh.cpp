@@ -5513,7 +5513,6 @@ extern WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_s
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* (instrcb.cpp) */
 static __attribute__((noinline, cold)) void trace_veh_ntcontinue(const CONTEXT *ctx)
 {
-    (void)veh_ntcont_n;
     static __thread uint32_t s_cnt;
     if (s_cnt >= 16u) return;
     s_cnt++;

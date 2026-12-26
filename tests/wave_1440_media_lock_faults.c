@@ -3307,12 +3307,15 @@ static void part_audio_late_marker(void)
 
 /* The parts, each in one half. "wave_1440_media_lock_faults.exe directshow" and "... mediafoundation" run one half each, for two
  * run lines side by side; without an argument all of them run. */
-static const char *const g_groups[] = { "directshow", "run", "state", "mediafoundation", "mfplay", "clock", "rate" };
+static const char *const g_groups[] = { "directshow", "run", "state", "mediafoundation", "mfwindow", "mfclock", "mfaudio", "mfplay", "clock", "rate" };
 static const struct { const char *name; void (*fn)(void); const char *group; } g_parts[] = {
 #define DS(x) { #x, part_##x, "directshow" }
 #define RUN(x) { #x, part_##x, "run" }
 #define STATE(x) { #x, part_##x, "state" }
 #define MF(x) { #x, part_##x, "mediafoundation" }
+#define MFWIN(x) { #x, part_##x, "mfwindow" }
+#define MFCLOCK(x) { #x, part_##x, "mfclock" }
+#define MFAUDIO(x) { #x, part_##x, "mfaudio" }
 #define PLAY(x) { #x, part_##x, "mfplay" }
 #define CLOCK(x) { #x, part_##x, "clock" }
 #define RATE(x) { #x, part_##x, "rate" }
@@ -3322,9 +3325,9 @@ static const struct { const char *name; void (*fn)(void); const char *group; } g
     STATE(run_state_window), STATE(run_state_reenter), STATE(run_release_now), STATE(run_release_loop), DS(filter_run_order), DS(filter_run_cueing), DS(seek_cueing),
     MF(queue_alloc), MF(queue_serial), MF(queue_shared), MF(queue_mmcss), MF(queue_timer), MF(queue_periodic), MF(queue_leaks), MF(queue_window),
     MF(stream_raises), MF(file_stream), MF(reader), MF(source_raises), MF(grabber_sink_raises), MF(sink_events), MF(sink_events_reenter), MF(file_sink_raises),
-    MF(reader_raises), MF(source_pause_raises), MF(source_stop_raises), MF(source_position), MF(source_window), MF(resolver_window), MF(grabber_sink_window), MF(file_sink_leaks), MF(file_sink_window),
-    MF(sink_last_release), MF(clock_last_release), MF(audio_start_order), MF(audio_gap), CLOCK(audio_pause_inside), DS(dmo_receive_raises), DS(dmo_stop_raises), DS(dmo_flush_raises), DS(dmo_stop_receive), DS(pin_connect_raises),
-    MF(ended), PLAY(mfplay_window), PLAY(mfplay_sta), PLAY(mfplay_modal), MF(engine_window), MF(engine_last_release), MF(event_queue_window), DS(render_small), MF(mf_render_small), RATE(audio_rate), RATE(audio_late), CLOCK(audio_readers), RATE(audio_late_marker),
+    MF(reader_raises), MF(source_pause_raises), MF(source_stop_raises), MF(source_position), MFWIN(source_window), MFWIN(resolver_window), MFWIN(grabber_sink_window), MF(file_sink_leaks), MFWIN(file_sink_window),
+    MFCLOCK(sink_last_release), MFCLOCK(clock_last_release), MFAUDIO(audio_start_order), MFAUDIO(audio_gap), CLOCK(audio_pause_inside), DS(dmo_receive_raises), DS(dmo_stop_raises), DS(dmo_flush_raises), DS(dmo_stop_receive), DS(pin_connect_raises),
+    MF(ended), PLAY(mfplay_window), PLAY(mfplay_sta), PLAY(mfplay_modal), MFWIN(engine_window), MFCLOCK(engine_last_release), MFWIN(event_queue_window), DS(render_small), MF(mf_render_small), RATE(audio_rate), RATE(audio_late), CLOCK(audio_readers), RATE(audio_late_marker),
 };
 
 int main(int argc, char **argv)

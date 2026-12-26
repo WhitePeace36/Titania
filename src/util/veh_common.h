@@ -476,7 +476,7 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
 }
 
 /* ---- VEH debug tracing (zero cost when tt_debug == 0) ---- */
-static uint32_t veh_pre_rare_n, veh_pre_gen_n, veh_cont_rare_n, veh_cont_gen_n, veh_ntcont_n;
+static uint32_t veh_pre_rare_n, veh_pre_gen_n, veh_cont_rare_n, veh_cont_gen_n;
 static inline bool veh_trace_has_budget(DWORD code, uint32_t *rare_n, uint32_t *gen_n)
 {
     if (code == 0xC0000096u || code == 0xC000001Du)

@@ -181,8 +181,6 @@ kernelbase	UpdatePackageStatusForUser	16	12	prototype not known, Windows by a wa
 kernelbase	UpdatePackageStatusForUserSid	16	12	prototype not known, Windows by a walk
 kernelbase	VerifyPackagePublisher	8	4	prototype not known, Windows by a walk
 kernelbase	VerifyPackagePublisherA	8	4	prototype not known, Windows by a walk
-kernelbase	WilFailureNotifyWatchers	12	4	prototype not known, Windows by a walk
-kernelbase	WilFailureWatcherSubscribe	16	12	prototype not known, Windows by a walk
 kernelbase	WriteStateContainerValue	24	20	prototype not known, Windows by a walk
 kernelbase	_AddMUIStringToCache	16	12	prototype not known, Windows by a walk
 kernelbase	_GetMUIStringFromCache	24	16	prototype not known, Windows by a walk
