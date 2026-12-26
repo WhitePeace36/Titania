@@ -177,6 +177,7 @@ typedef struct {
     void *protect_page_on_addref;
     GUID *mutate_clsid_on_qi;
     IUnknown *ftm;
+    IStream *release_stream_on_qi;
 } TestObj;
 
 static HRESULT WINAPI to_qi(IUnknown *self, REFIID riid, void **out)
@@ -188,6 +189,13 @@ static HRESULT WINAPI to_qi(IUnknown *self, REFIID riid, void **out)
         *o->mutate_clsid_on_qi = CLSID_TestB;
     }
     if (o->throw_on_qi_throw_iid && IsEqualGUID(riid, &IID_ThrowTest)) {
+        if (o->release_stream_on_qi) {
+            LARGE_INTEGER z = { { 0, 0 } };
+            IStream *rs = o->release_stream_on_qi;
+            o->release_stream_on_qi = NULL;
+            IStream_Seek(rs, z, STREAM_SEEK_SET, NULL);
+            CoReleaseMarshalData(rs);
+        }
         RaiseException(0xE0001503u, 0, 0, NULL);
     }
     if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_FakeIface)) {
@@ -293,6 +301,22 @@ static void test_h15g_3(void)
     CloseHandle(ctx.done_ev);
     CloseHandle(ctx.exit_ev);
     IStream_Release(stm);
+
+    /* 3b: MSHLFLAGS_NORMAL same-apartment SEH unwind in stub_ensure_iface must release adopted_strong */
+    TestObj obj_norm = { { &g_to_vtbl }, 1, 1, 0, 0, NULL, NULL, NULL, NULL };
+    IStream *stm2 = NULL;
+    hr = CreateStreamOnHGlobal(NULL, TRUE, &stm2);
+    CHECK(hr == S_OK && stm2 != NULL, "H15G-3b: CreateStreamOnHGlobal");
+    if (stm2) {
+        hr = CoMarshalInterface(stm2, &IID_IUnknown, &obj_norm.iface, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL);
+        CHECK(hr == S_OK && obj_norm.refs > 1, "H15G-3b: CoMarshalInterface hr=0x%08lx refs=%ld", (unsigned long)hr, obj_norm.refs);
+        IStream_Seek(stm2, z, STREAM_SEEK_SET, NULL);
+        struct seh_node sn = {0};
+        int caught = h15g_seh_call(h15g3_unmarshal_call, stm2, &sn);
+        CHECK(caught == 1, "H15G-3b: expected SEH unwind on NORMAL same-apt unmarshal");
+        CHECK(obj_norm.refs == 1, "H15G-3b: adopted_strong leaked on SEH unwind! refs=%ld expected=1", obj_norm.refs);
+        IStream_Release(stm2);
+    }
 }
 
 /* ================================================================== H15G-4: FTM SEH pin/ref leaks */
@@ -378,6 +402,19 @@ static void test_h15g_4(void)
     hr = CoReleaseMarshalData(stm);
     CHECK(hr == S_OK, "H15G-4a: CoReleaseMarshalData hr=0x%08lx", (unsigned long)hr);
     CHECK(obj.refs == base_refs, "H15G-4a: TABLESTRONG e.in_use pin leaked! refs=%ld expected=%ld", obj.refs, base_refs);
+    IStream_Release(stm);
+
+    /* 4a-reentrant: CoReleaseMarshalData called INSIDE QueryInterface before RaiseException
+     * queues e.pending_releases==1; outer at_end=false UnwindUndo must drain it after host unpin. */
+    CreateStreamOnHGlobal(NULL, TRUE, &stm);
+    hr = CoMarshalInterface(stm, &IID_IUnknown, &obj.iface, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG);
+    CHECK(hr == S_OK && obj.refs == base_refs + 1, "H15G-4a-re: marshal refs=%ld base=%ld", obj.refs, base_refs);
+    obj.release_stream_on_qi = stm;
+    IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+    ua.stm = stm;
+    caught = h15g_seh_call(h15g4_unmarshal_call, &ua, &sn);
+    CHECK(caught == 1, "H15G-4a-re: expected SEH unwind after re-entrant CoReleaseMarshalData");
+    CHECK(obj.refs == base_refs, "H15G-4a-re: pending_releases not drained on unwind! refs=%ld expected=%ld", obj.refs, base_refs);
     IStream_Release(stm);
 
     /* 4b: NORMAL unmarshal SEH unwind must release consumed itf ref */
@@ -528,6 +565,10 @@ static void test_h15g_5(void)
         msg.cbBuffer = 32;
         hr = IRpcChannelBuffer_GetBuffer(g_captured_chan, &msg, &IID_FakeIface);
         CHECK(hr == S_OK && msg.Buffer != NULL && msg.Buffer != stack_buf, "H15G-5: GetBuffer failed hr=0x%08lx", (unsigned long)hr);
+        /* Second GetBuffer on same msg (request -> reply reallocation) must free prior tracked buffer cleanly */
+        msg.cbBuffer = 64;
+        hr = IRpcChannelBuffer_GetBuffer(g_captured_chan, &msg, &IID_FakeIface);
+        CHECK(hr == S_OK && msg.Buffer != NULL && msg.Buffer != stack_buf, "H15G-5: GetBuffer(realloc) failed hr=0x%08lx", (unsigned long)hr);
         hr = IRpcChannelBuffer_FreeBuffer(g_captured_chan, &msg);
         CHECK(hr == S_OK && msg.Buffer == NULL, "H15G-5: FreeBuffer(tracked) hr=0x%08lx", (unsigned long)hr);
 

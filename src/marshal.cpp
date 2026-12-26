@@ -1115,9 +1115,17 @@ public:
     HRESULT WINAPI GetBuffer(RPCOLEMESSAGE_ *msg, const GUID &) override
     {
         if (!msg || !tt_mem_writable(msg, sizeof(*msg))) return E_INVALIDARG;
+        void *old = msg->Buffer;
+        void *drop = nullptr;
+        if (old) {
+            tt::ScopedLock l(bufs_lock_);
+            if (alloc_bufs_.erase(old) > 0) drop = old;
+        }
+        if (drop) tt_heap_free(drop);
+        msg->Buffer = nullptr;
         size_t sz = msg->BufferLength ? msg->BufferLength : 16;
         void *buf = tt_heap_alloc(sz, true);
-        if (!buf) { msg->Buffer = nullptr; return E_OUTOFMEMORY; }
+        if (!buf) return E_OUTOFMEMORY;
         { tt::ScopedLock l(bufs_lock_); alloc_bufs_.insert(buf); }
         msg->Buffer = buf;
         return S_OK;
@@ -1506,9 +1514,13 @@ public:
             return CO_E_OBJNOTCONNECTED;
         }
         if (src_apt == dst_apt) {
+            tt::UnwindUndo strong_u(adopted_strong ? sm : nullptr, [](void *p) {
+                if (p) stub_release_strong(static_cast<StubMgr *>(p), false);
+            });
             tt::IUnknown *owned = nullptr;
             hr = stub_ensure_iface(sm, target_iid, &owned);
             if (hr >= 0 && owned) *out = owned;
+            strong_u.end();
             if (adopted_strong) stub_release_strong(sm, false);
             unpin_sm();
             sm_u.end();
@@ -2397,18 +2409,15 @@ HRESULT ftm_get_marshal_size_max(const GUID &iid, void *pv, DWORD ctx, void *pvc
     StdMarshal std(nullptr);
     return std.GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size);
 }
-struct FtmPinUndo { tt::IUnknown *itf; DWORD flags; };
-static void ftm_unpin_undo_cb(void *p)
+struct FtmPinUndo { tt::IUnknown *itf; DWORD flags; size_t rels; };
+static void ftm_unpin_host_cb(void *p)
 {
     if (!p) return;
     FtmPinUndo *u = static_cast<FtmPinUndo *>(p);
-    tt::IUnknown *itf = u->itf;
-    DWORD flags = u->flags;
-    delete u;
     size_t rels = 0;
     {
         tt::PlainLock l(ftm_lock);
-        auto it = ftm_entries.find({ itf, flags });
+        auto it = ftm_entries.find({ u->itf, u->flags });
         if (it != ftm_entries.end()) {
             FtmEntry &e = it->second;
             if (e.in_use > 0 && --e.in_use == 0) {
@@ -2418,9 +2427,17 @@ static void ftm_unpin_undo_cb(void *p)
             }
         }
     }
-    if (!tt_unwind_ending) {
-        while (rels--) safe_release(itf);
-    }
+    if (tt_unwind_ending) delete u;
+    else u->rels = rels;
+}
+static void ftm_unpin_guest_cb(void *p)
+{
+    if (!p) return;
+    FtmPinUndo *u = static_cast<FtmPinUndo *>(p);
+    tt::IUnknown *itf = u->itf;
+    size_t rels = u->rels;
+    delete u;
+    while (rels--) safe_release(itf);
 }
 
 HRESULT ftm_marshal_interface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags)
@@ -2475,10 +2492,11 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
     if (!d.object || (sizeof(void *) == 4 && (d.object >> 32) != 0)) return CO_E_OBJNOTCONNECTED;
     tt::IUnknown *itf = (tt::IUnknown *)(uintptr_t)d.object;
     bool normal = !(d.flags & (MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK));
-    FtmPinUndo *pu = !normal ? new (std::nothrow) FtmPinUndo{ itf, d.flags } : nullptr;
+    FtmPinUndo *pu = !normal ? new (std::nothrow) FtmPinUndo{ itf, d.flags, 0 } : nullptr;
     if (!normal && !pu) return E_OUTOFMEMORY;
     tt::UnwindUndo itf_undo(nullptr, [](void *p) { if (p) safe_release(static_cast<tt::IUnknown *>(p)); });
-    tt::UnwindUndo pin_u(nullptr, ftm_unpin_undo_cb, true);
+    tt::UnwindUndo rel_u(nullptr, ftm_unpin_guest_cb);
+    tt::UnwindUndo pin_u(nullptr, ftm_unpin_host_cb, true);
     bool found = false;
     {
         tt::ScopedLock l(ftm_lock);
@@ -2492,6 +2510,7 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
                 itf_undo.held(itf);
             } else {
                 e.in_use++;
+                rel_u.held(pu);
                 pin_u.held(pu);
             }
             found = true;
@@ -2520,6 +2539,7 @@ HRESULT ftm_unmarshal_interface(IStream_ *st, const GUID &iid, void **out)
         {
             tt::ScopedLock l(ftm_lock);
             pin_u.end();
+            rel_u.end();
             auto it = ftm_entries.find({ itf, d.flags });
             if (it != ftm_entries.end()) {
                 FtmEntry &e = it->second;

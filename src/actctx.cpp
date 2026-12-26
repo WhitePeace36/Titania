@@ -38,7 +38,6 @@
 #include "util/rwlock.h"
 #include "util/pe_view.h"
 #include "util/fd_io.h"
-#include "util/guest_copy.h"
 #include "util/file_sources.h"
 #include "util/guest_copy.h"
 #include "nt_internal.h"
