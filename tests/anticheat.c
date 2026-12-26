@@ -424,6 +424,21 @@ static void cmd_eos_maps(int backed)
 #endif
 }
 
+static void cmd_ntdll_so(int want)
+{
+#ifdef _WIN64
+    DWORD len = 0;
+    char *maps = slurp("Z:\\proc\\self\\maps", &len);
+    CHECK(maps && len);
+    int has = maps && strstr(maps, "/ntdll.so") != NULL;
+    CHECK(has == want);
+    if (has != want) printf("FAIL ntdll-so: want=%d has=%d\n", want, has);
+    free(maps);
+#else
+    (void)want;
+#endif
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -432,6 +447,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "hooks") && i + 1 < argc) { cmd_hooks(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "maps") && i + 1 < argc) { cmd_maps(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "eos-maps") && i + 1 < argc) { cmd_eos_maps(argv[i + 1][0] - '0'); i++; }
+        else if (!strcmp(argv[i], "ntdll-so") && i + 1 < argc) { cmd_ntdll_so(argv[i + 1][0] - '0'); i++; }
         else if (!strcmp(argv[i], "eacpid") && i + 1 < argc) { cmd_eacpid(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "eacpid-plant") && i + 1 < argc) { cmd_eacpid_plant(argv[i + 1]); i++; }
         else if (!strcmp(argv[i], "launch") && i + 1 < argc) { CHECK(run(argv[i + 1], NULL) == 0); i++; }

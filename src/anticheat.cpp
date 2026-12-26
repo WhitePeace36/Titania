@@ -565,6 +565,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             unsigned long saved_gs = 0;
             if (syscall(SYS_arch_prctl, ARCH_GET_GS, &saved_gs) == 0 &&
                 syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb) == 0) {
+                extern void tt_unixlib_preload_shim();
+                tt_unixlib_preload_shim();
                 for (const char *n : { "kernel32", "kernelbase" }) {
                     std::string so = udir + "/" + n + ".so";
                     if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);

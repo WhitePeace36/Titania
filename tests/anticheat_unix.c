@@ -77,12 +77,13 @@ void *dlopen(const char *path, int flags)
         const char *tag = NULL;
         if (path) {
             size_t pl = strlen(path);
-            if (pl >= 24 && !strcmp(path + pl - 24, "/x86_64-unix/kernel32.so")) tag = "kernel32.so";
+            if (pl >= 9 && !strcmp(path + pl - 9, "/ntdll.so")) tag = "ntdll.so";
+            else if (pl >= 24 && !strcmp(path + pl - 24, "/x86_64-unix/kernel32.so")) tag = "kernel32.so";
             else if (pl >= 26 && !strcmp(path + pl - 26, "/x86_64-unix/kernelbase.so")) tag = "kernelbase.so";
         }
         if (tag) {
             unsigned long gs = 0;
-            int teb_ok = 0, ldr_ok = 0, maps_ok = 0, pro_ok = 0;
+            int teb_ok = 0, ldr_ok = 0, maps_ok = 0, pro_ok = 0, ntso_ok = 0;
             uint8_t *k32 = NULL, *kb = NULL;
             if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs) == 0 && gs) {
                 if (*(unsigned long *)(gs + 0x30) == gs && *(unsigned long *)(gs + 0x60) != 0) teb_ok = 1;
@@ -112,6 +113,7 @@ void *dlopen(const char *path, int flags)
                     while (mlen + 1 < 512 * 1024 && (r = read(mfd, mbuf + mlen, 512 * 1024 - 1 - mlen)) > 0) mlen += (size_t)r;
                     close(mfd);
                     mbuf[mlen] = 0;
+                    ntso_ok = strstr(mbuf, "/ntdll.so") != NULL;
                     uint32_t pe_off = *(const uint32_t *)(k32 + 0x3c);
                     uint32_t exp_rva = *(const uint32_t *)(k32 + pe_off + 0x88);
                     int hdr_ok = maps_has_vma(mbuf, (uintptr_t)k32, "r--", "/kernel32.dll");
@@ -131,8 +133,8 @@ void *dlopen(const char *path, int flags)
             int fd = open(logp, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
             if (fd >= 0) {
                 char line[160];
-                int n = snprintf(line, sizeof line, "DLHOOK %s orig=%d teb=%d ldr=%d maps=%d pro=%d\n",
-                                 tag, orig, teb_ok, ldr_ok, maps_ok, pro_ok);
+                int n = snprintf(line, sizeof line, "DLHOOK %s orig=%d teb=%d ldr=%d maps=%d pro=%d ntso=%d\n",
+                                 tag, orig, teb_ok, ldr_ok, maps_ok, pro_ok, ntso_ok);
                 if (n > 0) {
                     size_t wlen = (size_t)n < sizeof line ? (size_t)n : sizeof line - 1;
                     if (write(fd, line, wlen) < 0) {}

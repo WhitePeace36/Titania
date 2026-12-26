@@ -2,8 +2,9 @@
  *   1. HOOK-BYPASS-EOS-1: native Linux mprotect() inline hooks on kernelbase/ntdll under EAC_LAUNCHERDIR
  *      must fire when called through kernel32!GetProcAddress (including 0xe08 binary IPC sentinel),
  *      kernel32!GetTickCount, and kernel32!HeapFree without prior Win32 VirtualProtect/WriteProcessMemory.
- *   2. GetProcAddressForCaller sibling: must route through kernelbase!GetProcAddress's in-image export
- *      and pass lpProcName directly (preserving non-string binary payloads past leading NUL).
+ *   2. GetProcAddress forward DAG: kernel32!GetProcAddress -> kernelbase!GetProcAddress ->
+ *      kernelbase!GetProcAddressForCaller -> ntdll!LdrGetProcedureAddress* (passing raw 0xe08 and
+ *      non-string binary payloads past leading NUL).
  *   3. FILEBACK-CLOBBER-EOS-1 (x64): early inline patches written into kernel32!GetProcAddress (k32_body),
  *      kernelbase!GetProcAddress, and user32!IsWindow before tt_builtin_file_back_base_dlls() runs on a
  *      proof==1 run must survive intact AND remain file-backed in /proc/self/maps. */
@@ -189,6 +190,37 @@ static BOOLEAN WINAPI hk_rfree(HANDLE h, ULONG f, void *p)
 
 typedef FARPROC (WINAPI *gpa_t)(HMODULE, const char *);
 typedef void *(WINAPI *gpac_t)(HMODULE, const char *, void *);
+typedef LONG NTSTATUS;
+typedef struct { USHORT Length; USHORT MaximumLength; char *Buffer; } tt_ansi_str;
+
+static void *WINAPI hk_gpac(HMODULE m, const char *n, void *caller)
+{
+    (void)caller;
+    if (m == (HMODULE)(uintptr_t)0xe08 && n != NULL) {
+        eos_ipc_buf *buf = (eos_ipc_buf *)(void *)n;
+        if (buf->leading_nul == 0 && buf->magic == 0x5150EAC1u) {
+            buf->out_cookie = 0xCAFEBABEu;
+            g_hits++;
+            return (void *)(uintptr_t)0x5150;
+        }
+    }
+    return NULL;
+}
+
+static NTSTATUS WINAPI hk_ldr_gpafc(HMODULE m, const tt_ansi_str *as, ULONG ord, void **out, ULONG flags, void *caller)
+{
+    (void)ord; (void)flags; (void)caller;
+    if (m == (HMODULE)(uintptr_t)0xe08 && as && as->Buffer) {
+        eos_ipc_buf *buf = (eos_ipc_buf *)(void *)as->Buffer;
+        if (as->Length == 0 && buf->leading_nul == 0 && buf->magic == 0x5150EAC1u) {
+            buf->out_cookie = 0xCAFEBABEu;
+            g_hits++;
+            if (out) *out = (void *)(uintptr_t)0x5150;
+            return 0;
+        }
+    }
+    return (NTSTATUS)0xC0000139;
+}
 
 static __attribute__((noinline)) FARPROC call_gpa(gpa_t gpa, HMODULE m, const char *n)
 {
@@ -226,15 +258,41 @@ static void test_eos_raw_mprotect_hooks(HMODULE k32, HMODULE kb, HMODULE nt)
         CHECK((uintptr_t)g_ra >= lo && (uintptr_t)g_ra < hi,
               "KERNEL32!GetProcAddress lost caller return address (ra=%p exe=%p..%p)", g_ra, (void *)lo, (void *)hi);
 
-        /* 2. GetProcAddressForCaller must ALSO hit kernelbase!GetProcAddress hook with raw pointer intact */
+        unpatch_fn_raw(&st);
+    }
+
+    /* 2a. Raw Linux mprotect() inline hook on kernelbase!GetProcAddressForCaller (forward Win11 DAG) */
+    CHECK(patch_fn_raw((FARPROC)kb_gpac, (void *)hk_gpac, &st, 0), "raw mprotect patch kernelbase!GetProcAddressForCaller");
+    if (st.addr) {
         eos_ipc_buf ipc2 = { 0, 0x5150EAC1u, 0 };
         g_hits = 0;
-        void *r2 = kb_gpac((HMODULE)(uintptr_t)0xe08, (const char *)&ipc2, (void *)&test_eos_raw_mprotect_hooks);
-        CHECK(g_hits == 1 && r2 == (void *)(uintptr_t)0x5150 && ipc2.out_cookie == 0xCAFEBABEu,
-              "GetProcAddressForCaller(0xe08) bypassed kernelbase hook or mangled binary payload (hits=%d r=%p out=%#x)",
-              g_hits, r2, ipc2.out_cookie);
-
+        FARPROC r2 = call_gpa(k32_gpa, (HMODULE)(uintptr_t)0xe08, (const char *)&ipc2);
         unpatch_fn_raw(&st);
+        CHECK(g_hits == 1 && r2 == (FARPROC)(uintptr_t)0x5150 && ipc2.out_cookie == 0xCAFEBABEu,
+              "KERNEL32!GetProcAddress(0xe08) bypassed raw-mprotect GetProcAddressForCaller hook (hits=%d r=%p out=%#x)",
+              g_hits, (void *)r2, ipc2.out_cookie);
+    }
+
+    /* 2b. Raw Linux mprotect() inline hook on ntdll!LdrGetProcedureAddressForCaller (forward Win11 DAG) */
+    FARPROC nt_lgpafc = GetProcAddress(nt, "LdrGetProcedureAddressForCaller");
+    CHECK(nt_lgpafc != NULL, "resolve ntdll!LdrGetProcedureAddressForCaller");
+    if (nt_lgpafc && patch_fn_raw(nt_lgpafc, (void *)hk_ldr_gpafc, &st, 0)) {
+        eos_ipc_buf ipc3 = { 0, 0x5150EAC1u, 0 };
+        g_hits = 0;
+        FARPROC r3 = call_gpa(k32_gpa, (HMODULE)(uintptr_t)0xe08, (const char *)&ipc3);
+        CHECK(g_hits == 1 && r3 == (FARPROC)(uintptr_t)0x5150 && ipc3.out_cookie == 0xCAFEBABEu,
+              "KERNEL32!GetProcAddress(0xe08) bypassed raw-mprotect LdrGetProcedureAddressForCaller hook (hits=%d r=%p out=%#x)",
+              g_hits, (void *)r3, ipc3.out_cookie);
+
+        eos_ipc_buf ipc4 = { 0, 0x5150EAC1u, 0 };
+        g_hits = 0;
+        void *r4 = kb_gpac((HMODULE)(uintptr_t)0xe08, (const char *)&ipc4, (void *)&test_eos_raw_mprotect_hooks);
+        unpatch_fn_raw(&st);
+        CHECK(g_hits == 1 && r4 == (void *)(uintptr_t)0x5150 && ipc4.out_cookie == 0xCAFEBABEu,
+              "GetProcAddressForCaller(0xe08) bypassed raw-mprotect LdrGetProcedureAddressForCaller hook (hits=%d r=%p out=%#x)",
+              g_hits, r4, ipc4.out_cookie);
+    } else if (nt_lgpafc) {
+        CHECK(0, "raw mprotect patch ntdll!LdrGetProcedureAddressForCaller");
     }
 
     /* Post-unpatch sanity on GetProcAddressForCaller */
@@ -273,23 +331,36 @@ static void test_eos_raw_mprotect_hooks(HMODULE k32, HMODULE kb, HMODULE nt)
     }
 }
 
-/* Ordinary (non-AC) process test for GetProcAddressForCaller hook chaining via VirtualProtect */
+/* Ordinary (non-AC) process test for Win11 forward GetProcAddress -> GetProcAddressForCaller -> LdrGetProcedureAddressForCaller hook chaining via VirtualProtect */
 static int run_child_gpac(void)
 {
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
     HMODULE kb = GetModuleHandleA("kernelbase.dll");
-    FARPROC kb_gpa = GetProcAddress(kb, "GetProcAddress");
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    gpa_t k32_gpa = (gpa_t)GetProcAddress(k32, "GetProcAddress");
     gpac_t kb_gpac = (gpac_t)GetProcAddress(kb, "GetProcAddressForCaller");
-    CHECK(kb && kb_gpa && kb_gpac, "child-gpac resolve");
-    if (kb_gpa && kb_gpac) {
+    FARPROC nt_lgpafc = GetProcAddress(nt, "LdrGetProcedureAddressForCaller");
+    CHECK(k32 && kb && nt && k32_gpa && kb_gpac && nt_lgpafc, "child-gpac resolve");
+    if (k32_gpa && kb_gpac && nt_lgpafc) {
         hook_state st;
-        CHECK(patch_fn_raw(kb_gpa, (void *)hk_gpa, &st, 1), "child-gpac VirtualProtect patch");
+        CHECK(patch_fn_raw((FARPROC)kb_gpac, (void *)hk_gpac, &st, 1), "child-gpac VirtualProtect patch kb!GPAFC");
+        if (st.addr) {
+            eos_ipc_buf ipc = { 0, 0x5150EAC1u, 0 };
+            g_hits = 0;
+            FARPROC r = call_gpa(k32_gpa, (HMODULE)(uintptr_t)0xe08, (const char *)&ipc);
+            unpatch_fn_raw(&st);
+            CHECK(g_hits == 1 && r == (FARPROC)(uintptr_t)0x5150 && ipc.out_cookie == 0xCAFEBABEu,
+                  "non-AC k32!GetProcAddress bypassed VirtualProtect kb!GPAFC hook (hits=%d r=%p out=%#x)",
+                  g_hits, (void *)r, ipc.out_cookie);
+        }
+        CHECK(patch_fn_raw(nt_lgpafc, (void *)hk_ldr_gpafc, &st, 1), "child-gpac VirtualProtect patch nt!LdrGPAFC");
         if (st.addr) {
             eos_ipc_buf ipc = { 0, 0x5150EAC1u, 0 };
             g_hits = 0;
             void *r = kb_gpac((HMODULE)(uintptr_t)0xe08, (const char *)&ipc, (void *)&run_child_gpac);
             unpatch_fn_raw(&st);
             CHECK(g_hits == 1 && r == (void *)(uintptr_t)0x5150 && ipc.out_cookie == 0xCAFEBABEu,
-                  "non-AC GetProcAddressForCaller bypassed VirtualProtect kernelbase hook (hits=%d r=%p out=%#x)",
+                  "non-AC GetProcAddressForCaller bypassed VirtualProtect nt!LdrGPAFC hook (hits=%d r=%p out=%#x)",
                   g_hits, r, ipc.out_cookie);
         }
     }

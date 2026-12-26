@@ -7,6 +7,12 @@
  * Written from Windows' documented and observed behaviour (tests/rtl.c has the cases).
  */
 #include "titania.h"
+#include "nt_hook_call.h"
+
+extern WINAPI FARPROC tt_gpa_internal(HMODULE h, LPCSTR name);   /* loader_api.cpp */
+extern HMODULE tt_load_library_ex_w_internal(LPCWSTR name, HANDLE f, DWORD flags, const void *caller);
+extern HMODULE tt_gmh_w_internal(LPCWSTR name);
+extern BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out);
 #include "util/crc32.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
@@ -552,6 +558,11 @@ static inline void ldr_set_lsv(NTSTATUS s) { if (tt_thread_has_teb()) TEB_FIELD(
 
 static WINAPI NTSTATUS tt_LdrGetDllHandle(const WCHAR *path, ULONG *flags, const UNICODE_STRING *name, HMODULE *out)
 {
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {
+        static void *s_ldhe = nullptr;
+        if (void *fn = tt_ntdll_hooked(&s_ldhe, "LdrGetDllHandleEx"))
+            return tt_ntdll_call5(fn, (uintptr_t)1u /* UNCHANGED_REFCOUNT */, (uintptr_t)path, (uintptr_t)flags, (uintptr_t)name, (uintptr_t)out);
+    }
     (void)path; (void)flags;
     if (!name || !out) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
@@ -560,7 +571,7 @@ static WINAPI NTSTATUS tt_LdrGetDllHandle(const WCHAR *path, ULONG *flags, const
     if (!tt_probe_unicode_string(name, n, &pst)) return pst;
     DWORD saved = tt_get_last_error();
     NTSTATUS saved_lsv = ldr_get_lsv();
-    HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("GetModuleHandleW")((const WCHAR *)n.c_str());
+    HMODULE m = tt_gmh_w_internal((const WCHAR *)n.c_str());
     tt_set_last_error(saved);
     ldr_set_lsv(saved_lsv);
     *out = m;
@@ -582,7 +593,7 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULON
     /* GetModuleHandleExW swaps the bit positions: PIN=0x1, UNCHANGED_REFCOUNT=0x2. */
     DWORD gmh_flags = ((flags & 2u) ? 1u : 0u) | ((flags & 1u) ? 2u : 0u);
     HMODULE h = nullptr;
-    BOOL ok = k32<BOOL (WINAPI *)(DWORD, const WCHAR *, HMODULE *)>("GetModuleHandleExW")(gmh_flags, (const WCHAR *)n.c_str(), &h);
+    BOOL ok = tt_gmh_ex_w_internal(gmh_flags, (const WCHAR *)n.c_str(), &h);
     tt_set_last_error(saved);
     ldr_set_lsv(saved_lsv);
     if (out) *out = ok ? h : nullptr;
@@ -622,7 +633,7 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
     NTSTATUS saved_lsv = ldr_get_lsv();
     DWORD lflags = ((fval & 0x2u) ? 0x1u /* DONT_RESOLVE_DLL_REFERENCES */ : 0) | search_flags;
     const char *prev_exp = exp_path ? tt_loader_swap_explicit_path(exp_path) : nullptr;
-    HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")((const WCHAR *)n.c_str(), nullptr, lflags);
+    HMODULE m = tt_load_library_ex_w_internal((const WCHAR *)n.c_str(), nullptr, lflags, __builtin_return_address(0));
     if (exp_path) { tt_loader_swap_explicit_path(prev_exp); free(exp_path); }
     DWORD e = m ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
@@ -673,7 +684,6 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
     }
     DWORD saved = tt_get_last_error();
     NTSTATUS saved_lsv = ldr_get_lsv();
-    auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
     if (has_name) {
         if (n.empty() || memchr(n.data(), 0, n.size())) {
             tt_set_last_error(saved);
@@ -691,7 +701,7 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
                 return ST_PROCEDURE_NOT_FOUND;
             }
         }
-        *out = gpa(m, n.c_str());
+        *out = (void *)tt_gpa_internal(m, n.c_str());
         DWORD gerr = *out ? 0 : tt_get_last_error();
         tt_set_last_error(saved);
         ldr_set_lsv(saved_lsv);
@@ -702,7 +712,7 @@ static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord
         ldr_set_lsv(saved_lsv);
         return ST_ORDINAL_NOT_FOUND;
     }
-    *out = gpa(m, (const char *)(ULONG_PTR)ord);
+    *out = (void *)tt_gpa_internal(m, (const char *)(ULONG_PTR)ord);
     DWORD gerr = *out ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
     ldr_set_lsv(saved_lsv);
@@ -756,12 +766,44 @@ static inline __attribute__((always_inline)) NTSTATUS ldr_get_proc_fast(HMODULE 
     }
     return ldr_get_proc_slow(m, name, ord, out, flags, caller);
 }
+static TT_COLD_FN NTSTATUS ldr_gpa_chain_ex(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, const void *caller, bool *handled)
+{
+    static void *s_ex = nullptr, *s_fc = nullptr;
+    if (void *fn = tt_ntdll_hooked(&s_ex, "LdrGetProcedureAddressEx")) {
+        *handled = true;
+        return tt_ntdll_call5(fn, (uintptr_t)m, (uintptr_t)name, (uintptr_t)ord, (uintptr_t)out, 0);
+    }
+    if (void *fn = tt_ntdll_hooked(&s_fc, "LdrGetProcedureAddressForCaller")) {
+        *handled = true;
+        return tt_hooked_nt(fn, m, name, ord, out, (ULONG)0, caller);
+    }
+    return 0;
+}
+static TT_COLD_FN NTSTATUS ldr_gpa_chain_fc(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, const void *caller, bool *handled)
+{
+    static void *s_fc = nullptr;
+    if (void *fn = tt_ntdll_hooked(&s_fc, "LdrGetProcedureAddressForCaller")) {
+        *handled = true;
+        return tt_hooked_nt(fn, m, name, ord, out, flags, caller);
+    }
+    return 0;
+}
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out)
 {
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {
+        bool handled = false;
+        NTSTATUS st = ldr_gpa_chain_ex(m, name, ord, out, __builtin_return_address(0), &handled);
+        if (handled) return st;
+    }
     return ldr_get_proc_fast(m, name, ord, out, 0, __builtin_return_address(0));
 }
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_LdrGetProcedureAddressEx(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags)
 {
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {
+        bool handled = false;
+        NTSTATUS st = ldr_gpa_chain_fc(m, name, ord, out, flags, __builtin_return_address(0), &handled);
+        if (handled) return st;
+    }
     return ldr_get_proc_fast(m, name, ord, out, flags, __builtin_return_address(0));
 }
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_LdrGetProcedureAddressForCaller(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, void *caller)
@@ -819,7 +861,7 @@ static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
         }
     }
     DWORD saved = tt_get_last_error();
-    void *fn = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(m, name);
+    void *fn = (void *)tt_gpa_internal(m, name);
     tt_set_last_error(saved);
     return fn;
 }

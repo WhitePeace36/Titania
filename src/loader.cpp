@@ -1793,6 +1793,7 @@ static inline bool is_builtin_thunk_head(const uint8_t *b)
     return false;
 }
 bool tt_ntdll_patched = false;
+bool tt_kernelbase_patched = false;
 /* Once the program (or a remote injector) makes a lower DLL writable, upper DLLs that share host functions with it
  * chain through its in-image thunks (dll_tail_thunk), matching Windows 11; until then direct jumps stay (0 overhead). */
 enum : uint32_t {
@@ -1854,6 +1855,7 @@ void tt_note_ntdll_write(const void *addr, size_t size)
     }
     if (!hit) return;
     if (hit & CHAIN_NTDLL) __atomic_store_n(&tt_ntdll_patched, true, __ATOMIC_RELEASE);
+    if (hit & CHAIN_KERNELBASE) __atomic_store_n(&tt_kernelbase_patched, true, __ATOMIC_RELEASE);
     if (!(hit & ~done)) return;
     /* every writer returns only once affected upper DLLs are chained: its hook goes in right after */
     static pthread_mutex_t chain_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1987,6 +1989,16 @@ __attribute__((noinline, no_stack_protector)) WINAPI void *tt_ntdll_hooked_slow(
         return nullptr;
 #endif
     if (__builtin_expect(tt_debug, 0)) trace_hooked_route(slot, name, is_builtin_thunk_head(b) ? b + NT_BODY_JMP : b);   /* the body's jmp, or the head */
+    return fn;
+}
+__attribute__((noinline, cold, no_stack_protector)) WINAPI void *tt_kb_hooked_slow(void **slot, const char *name)
+{
+    if (!tt_thread_has_teb_ms()) return nullptr;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0), slo = tt_sys_stack_lo, stop = tt_sys_stack_top;
+    if (slo && stop > slo && sp >= slo && sp <= stop) return nullptr;
+    void *fn = builtin_export_in_image(slot, "kernelbase", name);
+    if (!fn) return nullptr;
+    if (tt_code_is_titania(tt_builtin_thunk_target(fn))) return nullptr;
     return fn;
 }
 #ifdef __x86_64__

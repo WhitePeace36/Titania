@@ -2,6 +2,15 @@
 #include "loader_internal.h"
 #include "util/ascii.h"
 #include "nt_hook_call.h"
+
+extern bool tt_kernelbase_patched;   /* loader.cpp */
+WINAPI void *tt_kb_hooked_slow(void **slot, const char *name);
+static inline void *tt_kb_hooked(void **slot, const char *name)
+{
+    if (__builtin_expect(!__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE), 1)) return nullptr;
+    return tt_kb_hooked_slow(slot, name);
+}
+static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD flags, bool *handled);
 #include "nls.h"
 #include "proclist.h"
 #include "fingerprint.h"
@@ -184,7 +193,28 @@ again:
     refs_left_check();
     return h;
 }
-static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibrary(s, nullptr, 0, __builtin_return_address(0)); free(s); return h; }
+static TT_COLD_FN HMODULE load_library_w_chained(LPCWSTR name, bool *handled)
+{
+    static void *s_llew = nullptr;
+    if (void *fn = tt_kb_hooked(&s_llew, "LoadLibraryExW")) {
+        *handled = true;
+        return ((HMODULE (WINAPI *)(LPCWSTR, HANDLE, DWORD))fn)(name, nullptr, 0);
+    }
+    return ldr_load_dll_via_hook(name, nullptr, 0, handled);
+}
+static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name)
+{
+    if (__builtin_expect((uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) |
+                         (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {
+        bool handled = false;
+        HMODULE h = load_library_w_chained(name, &handled);
+        if (handled) return h;
+    }
+    char *s = tt_w2u(name, -1);
+    HMODULE h = u8_LoadLibrary(s, nullptr, 0, __builtin_return_address(0));
+    free(s);
+    return h;
+}
 /* LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE) / AS_IMAGE_RESOURCE: the image layout (headers and sections at
  * their RVAs) for resource access only: no relocations, imports, TLS or entry point. The handle is the
  * base with bit 0 (datafile) or bit 1 (image resource) set, as on Windows. */
@@ -490,7 +520,101 @@ static HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags, const void *
     const DWORD current = !qualified && (flags & 8) && strchr(name, '\\') ? LOAD_CURRENT_FIRST : 0;   /* ("sub\x.dll", not "sub/x.dll": RUN23 FW 5) */
     return u8_LoadLibrary(name, dir, (flags & (dir ? 0x1f89 : 0x1f81)) | current, caller ? caller : __builtin_return_address(0));
 }
-static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibraryEx(s, f, flags, __builtin_return_address(0)); free(s); return h; }
+HMODULE tt_load_library_ex_w_internal(LPCWSTR name, HANDLE f, DWORD flags, const void *caller)
+{
+    char *s = tt_w2u(name, -1);
+    HMODULE h = u8_LoadLibraryEx(s, f, flags, caller);
+    free(s);
+    return h;
+}
+static WCHAR *a2w_guest(LPCSTR name, size_t alen, size_t *out_wlen = nullptr)
+{
+    WCHAR *tmp = tt_a2w(name, (int)alen, tt_acp);
+    if (!tmp) return nullptr;
+    size_t wlen = tt_wcslen(tmp);
+    WCHAR *g = (WCHAR *)tt_heap_alloc((wlen + 1u) * sizeof(WCHAR), false);
+    if (g) memcpy(g, tmp, (wlen + 1u) * sizeof(WCHAR));
+    free(tmp);
+    if (g && out_wlen) *out_wlen = wlen;
+    return g;
+}
+static TT_COLD_FN HMODULE ldr_load_dll_via_hook(LPCWSTR name, HANDLE f, DWORD flags, bool *handled)
+{
+    *handled = false;
+    if (f || (flags & 0xFFFF0066u) || !name) return NULL;
+    static void *s_lld = nullptr;
+    void *fn = tt_ntdll_hooked(&s_lld, "LdrLoadDll");
+    if (!fn) return NULL;
+    size_t wlen = 0;
+    if (!tt_safe_cwcsnlen(name, 0x7FFEu, &wlen) || wlen == 0) return NULL;
+    *handled = true;
+    struct sc_t { UNICODE_STRING us; ULONG ch; HMODULE out; };
+    tt::GuestScratch<sc_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    sc->us.Length = (USHORT)(wlen * 2u);
+    sc->us.MaximumLength = (USHORT)((wlen + 1u) * 2u);
+    sc->us.Buffer = (WCHAR *)name;
+    sc->ch = (flags & 1u) ? 2u : 0u;
+    sc->out = nullptr;
+    DWORD pf = flags & 0xFF98u;
+    const WCHAR *path = pf ? (const WCHAR *)(uintptr_t)(pf | 1u) : nullptr;
+    NTSTATUS st = tt_hooked_nt(fn, path, sc->ch ? &sc->ch : nullptr, &sc->us, &sc->out);
+    if (st >= 0) return sc->out;
+    tt_set_last_nt_error(st);
+    return NULL;
+}
+static TT_COLD_FN HMODULE load_library_a_chained(LPCSTR name, HANDLE f, DWORD flags, bool is_ex, bool *handled)
+{
+    *handled = false;
+    if (!is_ex) {
+        static void *s_llea = nullptr;
+        if (void *fn = tt_kb_hooked(&s_llea, "LoadLibraryExA")) {
+            *handled = true;
+            return ((HMODULE (WINAPI *)(LPCSTR, HANDLE, DWORD))fn)(name, nullptr, 0);
+        }
+    }
+    static void *s_llew = nullptr, *s_lld = nullptr;
+    void *kb_fn = tt_kb_hooked(&s_llew, "LoadLibraryExW");
+    void *nt_fn = (!kb_fn && !f && !(flags & 0xFFFF0066u)) ? tt_ntdll_hooked(&s_lld, "LdrLoadDll") : nullptr;
+    if (!kb_fn && !nt_fn) return NULL;
+    if (!name) {
+        if (kb_fn) {
+            *handled = true;
+            return ((HMODULE (WINAPI *)(LPCWSTR, HANDLE, DWORD))kb_fn)(nullptr, f, flags);
+        }
+        return NULL;
+    }
+    size_t alen = 0;
+    if (!tt_safe_cstrnlen(name, 32768u, &alen)) {
+        *handled = true;
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return NULL;
+    }
+    WCHAR *w = a2w_guest(name, alen);
+    if (!w) {
+        *handled = true;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    HMODULE h = nullptr;
+    if (kb_fn) {
+        *handled = true;
+        h = ((HMODULE (WINAPI *)(LPCWSTR, HANDLE, DWORD))kb_fn)(w, f, flags);
+    } else {
+        h = ldr_load_dll_via_hook(w, f, flags, handled);
+    }
+    tt_heap_free(w);
+    return h;
+}
+static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags)
+{
+    if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {
+        bool handled = false;
+        HMODULE h = ldr_load_dll_via_hook(name, f, flags, &handled);
+        if (handled) return h;
+    }
+    return tt_load_library_ex_w_internal(name, f, flags, __builtin_return_address(0));
+}
 /* LdrRegisterDllNotification: callbacks for DLLs loaded (after mapping and imports, before
  * DllMain) and unloaded (after DLL_PROCESS_DETACH, before the unmap), called with the loader lock
  * held as on Windows. LDR_DLL_NOTIFICATION_DATA: { Flags, FullDllName, BaseDllName, DllBase, SizeOfImage }. */
@@ -1048,7 +1172,15 @@ static WINAPI NTSTATUS tt_LdrUnloadDll(HMODULE h)
 /* a tagged handle that is no datafile: ERROR_BAD_EXE_FORMAT (Windows finds no image header there) */
 static WINAPI BOOL tt_FreeLibrary(HMODULE h)
 {
-    if (!((uintptr_t)h & 3)) return tt_free_library(h);
+    if (!((uintptr_t)h & 3)) {
+        static void *s_lud = nullptr;
+        if (void *fn = tt_ntdll_hooked(&s_lud, "LdrUnloadDll")) {
+            NTSTATUS st = tt_hooked_nt(fn, h);
+            if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+            return TRUE;
+        }
+        return tt_free_library(h);
+    }
     if (free_datafile(h)) return TRUE;
     tt_set_last_error(ERROR_BAD_EXE_FORMAT);
     return FALSE;
@@ -1245,15 +1377,50 @@ static WINAPI __attribute__((noinline)) HMODULE gmh_w_named(LPCWSTR name)
     if (s != buf) free(s);
     return h;
 }
-static TT_COLD_FN HMODULE traced_gmh_w(LPCWSTR name, const void *ra)
+static TT_COLD_FN HMODULE gmh_w_via_hooked_ldr(LPCWSTR name, bool *handled)
 {
-    HMODULE h = name ? gmh_w_named(name) : peb_image_base();
-    trace_gmh("GetModuleHandleW", name ? tt::U8(name).c_str() : NULL, h, ra);
+    *handled = false;
+    if (!name) return NULL;
+    static void *s_ldh = nullptr, *s_ldhe = nullptr;
+    void *fn = nullptr;
+    int kind = 0;
+    if ((fn = tt_ntdll_hooked(&s_ldh, "LdrGetDllHandle"))) kind = 1;
+    else if ((fn = tt_ntdll_hooked(&s_ldhe, "LdrGetDllHandleEx"))) kind = 2;
+    if (!fn) return NULL;
+    *handled = true;
+    size_t wlen = 0;
+    if (!tt_safe_cwcsnlen(name, 0x7FFEu, &wlen)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return NULL;
+    }
+    struct sc_t { UNICODE_STRING us; HMODULE h; };
+    tt::GuestScratch<sc_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    sc->us.Length = (USHORT)(wlen * 2u);
+    sc->us.MaximumLength = (USHORT)((wlen + 1u) * 2u);
+    sc->us.Buffer = (WCHAR *)name;
+    sc->h = nullptr;
+    NTSTATUS st = (kind == 1)
+        ? tt_hooked_nt(fn, (const WCHAR *)nullptr, (ULONG *)nullptr, &sc->us, &sc->h)
+        : tt_hooked_nt(fn, (ULONG)1u /* UNCHANGED_REFCOUNT */, (const WCHAR *)nullptr, (ULONG *)nullptr, &sc->us, &sc->h);
+    if (st >= 0) return sc->h;
+    tt_set_last_nt_error(st);
+    return NULL;
+}
+static TT_COLD_FN HMODULE gmh_w_slow_or_chained(LPCWSTR name, const void *ra)
+{
+    bool handled = false;
+    HMODULE h = gmh_w_via_hooked_ldr(name, &handled);
+    if (!handled) h = name ? gmh_w_named(name) : peb_image_base();
+    if (__builtin_expect(tt_syscall_record, 0))
+        trace_gmh("GetModuleHandleW", name ? tt::U8(name).c_str() : NULL, h, ra);
     return h;
 }
+HMODULE tt_gmh_w_internal(LPCWSTR name) { return name ? gmh_w_named(name) : peb_image_base(); }
 static WINAPI __attribute__((noinline, no_stack_protector)) HMODULE tt_GetModuleHandleW(LPCWSTR name)   /* (noinline: not split either, so the return address is the program's) */
 {
-    if (__builtin_expect(tt_syscall_record, 0)) return traced_gmh_w(name, __builtin_return_address(0));
+    if (__builtin_expect((uint8_t)tt_syscall_record | (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0))
+        return gmh_w_slow_or_chained(name, __builtin_return_address(0));
     return __builtin_expect(!name, 1) ? peb_image_base() : gmh_w_named(name);
 }
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
@@ -1318,8 +1485,121 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
     *out = h;
     return TRUE;
 }
+BOOL tt_gmh_ex_w_internal(DWORD flags, LPCWSTR name, HMODULE *out)
+{
+    return module_handle_ex_slow(flags, name, true, out, __builtin_return_address(0));
+}
+static TT_COLD_FN BOOL module_handle_ex_chained(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
+{
+    if (!out || (flags & ~7u) || (flags & 3) == 3 || ((flags & 4) && !name)) {
+        if (out && tt_mem_writable(out, sizeof *out)) *out = NULL;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(out, sizeof *out)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (!wide) {
+        static void *s_gmhexw = nullptr;
+        if (void *kb_fn = tt_kb_hooked(&s_gmhexw, "GetModuleHandleExW")) {
+            typedef BOOL (WINAPI *gmhexw_t)(DWORD, LPCWSTR, HMODULE *);
+            if ((flags & 4) || !name) return ((gmhexw_t)kb_fn)(flags, (LPCWSTR)name, out);
+            size_t alen = 0;
+            if (!tt_safe_cstrnlen((const char *)name, 32768u, &alen)) {
+                *out = NULL;
+                tt_set_last_error(998 /* ERROR_NOACCESS */);
+                return FALSE;
+            }
+            WCHAR *w = a2w_guest((const char *)name, alen);
+            if (!w) { *out = NULL; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            BOOL ok = ((gmhexw_t)kb_fn)(flags, w, out);
+            tt_heap_free(w);
+            return ok;
+        }
+    }
+    if (__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE)) {
+        if (!(flags & 4) && name) {
+            static void *s_ldhe = nullptr;
+            if (void *fn = tt_ntdll_hooked(&s_ldhe, "LdrGetDllHandleEx")) {
+                *out = NULL;
+                WCHAR *w_alloc = nullptr;
+                const WCHAR *wname = nullptr;
+                size_t wlen = 0;
+                if (wide) {
+                    if (!tt_safe_cwcsnlen((const WCHAR *)name, 0x7FFEu, &wlen)) {
+                        tt_set_last_error(998 /* ERROR_NOACCESS */);
+                        return FALSE;
+                    }
+                    wname = (const WCHAR *)name;
+                } else {
+                    size_t alen = 0;
+                    if (!tt_safe_cstrnlen((const char *)name, 32768u, &alen)) {
+                        tt_set_last_error(998 /* ERROR_NOACCESS */);
+                        return FALSE;
+                    }
+                    w_alloc = a2w_guest((const char *)name, alen, &wlen);
+                    if (!w_alloc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                    if (wlen > 0x7FFEu) { tt_heap_free(w_alloc); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+                    wname = w_alloc;
+                }
+                tt::GuestScratch<UNICODE_STRING> us;
+                if (!us) { if (w_alloc) tt_heap_free(w_alloc); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                us->Length = (USHORT)(wlen * 2u);
+                us->MaximumLength = (USHORT)((wlen + 1u) * 2u);
+                us->Buffer = (WCHAR *)wname;
+                ULONG ldr_flags = ((flags & 1u) ? 2u : 0u) | ((flags & 2u) ? 1u : 0u);
+                NTSTATUS st = tt_hooked_nt(fn, ldr_flags, (const WCHAR *)nullptr, (ULONG *)nullptr, us.get(), out);
+                if (w_alloc) tt_heap_free(w_alloc);
+                if (st >= 0) return TRUE;
+                *out = NULL;
+                tt_set_last_nt_error(st);
+                return FALSE;
+            }
+        } else if ((flags & 4) && name) {
+            static void *s_pcfh = nullptr;
+            if (void *fn = tt_ntdll_hooked(&s_pcfh, "RtlPcToFileHeader")) {
+                *out = NULL;
+                tt::GuestScratch<PVOID> base;
+                if (!base) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                *base.get() = nullptr;
+                ((PVOID (WINAPI *)(PVOID, PVOID *))fn)((PVOID)name, base.get());
+                if (!*base.get()) {
+                    tt_set_last_error(ERROR_MOD_NOT_FOUND);
+                    return FALSE;
+                }
+                HMODULE h = (HMODULE)*base.get();
+                if ((flags & 3) == 2 /* UNCHANGED_REFCOUNT */) {
+                    tt::ModListRead rd;
+                    tt_module *m = tt::find_module_by_addr_locked(h);
+                    if (m && (m->base != (uint8_t *)h || (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0))) {
+                        tt_set_last_error(ERROR_MOD_NOT_FOUND);
+                        return FALSE;
+                    }
+                } else if ((flags & 1) || !handle_ref_unlocked(h, 1)) {
+                    tt::ScopedLock l(tt_loader_lock);
+                    tt_module *m = tt::find_module_by_addr_locked(h);
+                    if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
+                        if (flags & 1) m->pinned = true;
+                        else module_ref(m);
+                        ldr_sync_refs(m);
+                    } else if (m) {
+                        tt_set_last_error(ERROR_MOD_NOT_FOUND);
+                        return FALSE;
+                    }
+                }
+                *out = h;
+                return TRUE;
+            }
+        }
+    }
+    return module_handle_ex_slow(flags, name, wide, out, caller);
+}
 static inline __attribute__((always_inline)) BOOL module_handle_ex_fast(DWORD flags, const void *name, bool wide, HMODULE *out, const void *ra)
 {
+    if (__builtin_expect((wide ? (uint8_t)0 : (uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE)) |
+                         (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0))
+        return module_handle_ex_chained(flags, name, wide, out, ra);
     if (__builtin_expect((flags == 2u /* UNCHANGED_REFCOUNT */ && !name) ||
                          (flags == 6u /* FROM_ADDRESS | UNCHANGED_REFCOUNT */ && name != NULL), 1) &&
         __builtin_expect(out != NULL, 1)) {
@@ -1358,18 +1638,67 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_GetModuleHandleExA(DWO
     return module_handle_ex_fast(flags, name, false, out, __builtin_return_address(0));
 }
 /* the A functions: names in the ANSI code page */
-static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name) { return u8_LoadLibrary(tt::AU(name), nullptr, 0, __builtin_return_address(0)); }
-static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { return u8_LoadLibraryEx(tt::AU(name), f, flags, __builtin_return_address(0)); }
-static WINAPI __attribute__((noinline)) HMODULE gmh_a_named(LPCSTR name) { return u8_GetModuleHandle(tt::AU(name)); }
-static TT_COLD_FN HMODULE traced_gmh_a(LPCSTR name, const void *ra)
+static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name)
 {
-    HMODULE h = name ? gmh_a_named(name) : peb_image_base();
-    trace_gmh("GetModuleHandleA", name ? (const char *)tt::AU(name) : NULL, h, ra);
+    if (__builtin_expect((uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) |
+                         (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {
+        bool handled = false;
+        HMODULE h = load_library_a_chained(name, nullptr, 0, false, &handled);
+        if (handled) return h;
+    }
+    return u8_LoadLibrary(tt::AU(name), nullptr, 0, __builtin_return_address(0));
+}
+static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags)
+{
+    if (__builtin_expect((uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) |
+                         (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {
+        bool handled = false;
+        HMODULE h = load_library_a_chained(name, f, flags, true, &handled);
+        if (handled) return h;
+    }
+    return u8_LoadLibraryEx(tt::AU(name), f, flags, __builtin_return_address(0));
+}
+static WINAPI __attribute__((noinline)) HMODULE gmh_a_named(LPCSTR name) { return u8_GetModuleHandle(tt::AU(name)); }
+HMODULE tt_gmh_a_internal(LPCSTR name) { return name ? gmh_a_named(name) : peb_image_base(); }
+static TT_COLD_FN HMODULE gmh_a_slow_or_chained(LPCSTR name, const void *ra)
+{
+    bool handled = false;
+    HMODULE h = nullptr;
+    if (name) {
+        static void *s_gmhw = nullptr, *s_ldh = nullptr, *s_ldhe = nullptr;
+        void *kb_fn = tt_kb_hooked(&s_gmhw, "GetModuleHandleW");
+        void *nt_fn = !kb_fn ? tt_ntdll_hooked(&s_ldh, "LdrGetDllHandle") : nullptr;
+        if (!kb_fn && !nt_fn) nt_fn = tt_ntdll_hooked(&s_ldhe, "LdrGetDllHandleEx");
+        if (kb_fn || nt_fn) {
+            size_t alen = 0;
+            if (!tt_safe_cstrnlen(name, 32768u, &alen)) {
+                handled = true;
+                tt_set_last_error(998 /* ERROR_NOACCESS */);
+            } else if (WCHAR *w = a2w_guest(name, alen)) {
+                if (kb_fn) {
+                    handled = true;
+                    h = ((HMODULE (WINAPI *)(LPCWSTR))kb_fn)(w);
+                } else {
+                    h = gmh_w_via_hooked_ldr(w, &handled);
+                }
+                tt_heap_free(w);
+            } else {
+                handled = true;
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            }
+        }
+    }
+    if (!handled) h = name ? gmh_a_named(name) : peb_image_base();
+    if (__builtin_expect(tt_syscall_record, 0))
+        trace_gmh("GetModuleHandleA", name ? (const char *)tt::AU(name) : NULL, h, ra);
     return h;
 }
 static WINAPI __attribute__((noinline, no_stack_protector)) HMODULE tt_GetModuleHandleA(LPCSTR name)
 {
-    if (__builtin_expect(tt_syscall_record, 0)) return traced_gmh_a(name, __builtin_return_address(0));
+    if (__builtin_expect((uint8_t)tt_syscall_record |
+                         (uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) |
+                         (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0))
+        return gmh_a_slow_or_chained(name, __builtin_return_address(0));
     return __builtin_expect(!name, 1) ? peb_image_base() : gmh_a_named(name);
 }
 
@@ -1868,6 +2197,7 @@ static bool wine_name_denied(HMODULE h, const void *caller, void *ctx)   /* only
     return ctx ? !wine_name_allowed_stack(ctx) : !tt_wine_name_allowed(caller);
 }
 static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LPCSTR name, FARPROC ret, const void *caller);
+FARPROC tt_gpa_via_hooked_ldr(HMODULE h, LPCSTR lpProcName, const void *caller, bool *handled);
 static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
 {
     if (tt_safe_cstrnlen(name, 32768, nullptr) && wine_name(name) && wine_name_denied(h, caller, ctx)) {
@@ -1875,6 +2205,21 @@ static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
         tt_set_last_nt_error((NTSTATUS)0xC0000139);
         if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name, NULL, caller);
         return NULL;
+    }
+    if (__builtin_expect((uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) |
+                         (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {
+        static void *s_gpafc = nullptr;
+        if (void *fn = tt_kb_hooked(&s_gpafc, "GetProcAddressForCaller")) {
+            FARPROC r = ((FARPROC (WINAPI *)(HMODULE, LPCSTR, void *))fn)(h, name, (void *)caller);
+            if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name, r, caller);
+            return r;
+        }
+        bool handled = false;
+        FARPROC r = tt_gpa_via_hooked_ldr(h, name, caller, &handled);
+        if (handled) {
+            if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name, r, caller);
+            return r;
+        }
     }
     FARPROC r = gpa_slow(h, name);
     if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name, r, caller);
@@ -2051,10 +2396,86 @@ static inline __attribute__((always_inline)) FARPROC gpa_lookup(HMODULE h, LPCST
     if (caller) trace_gpa_guest(h, name, r, caller);
     return r;
 }
-static TT_COLD_FN FARPROC traced_gpa(HMODULE h, LPCSTR name, const void *caller) { return gpa_lookup(h, name, caller); }
+WINAPI FARPROC tt_gpa_internal(HMODULE h, LPCSTR name)
+{
+    return gpa_lookup(h, name, nullptr);
+}
+/* Rank 4/3 -> Ranks 2/1/0: route through hooked ntdll!LdrGetProcedureAddress{,Ex,ForCaller}
+ * preserving raw hModule (mapping ONLY NULL -> PEB->ImageBaseAddress), raw as.Buffer pointer
+ * (no copy, so binary payloads past leading NUL stay writable in place), NULL, and ordinals. */
+FARPROC tt_gpa_via_hooked_ldr(HMODULE h, LPCSTR lpProcName, const void *caller, bool *handled)
+{
+    *handled = false;
+    if (__builtin_expect(!__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 1))
+        return NULL;
+    static void *s_lgpa = nullptr, *s_lgpa_ex = nullptr, *s_lgpa_fc = nullptr;
+    void *fn = nullptr;
+    int kind = 0;
+    if ((fn = tt_ntdll_hooked(&s_lgpa, "LdrGetProcedureAddress"))) kind = 1;
+    else if ((fn = tt_ntdll_hooked(&s_lgpa_ex, "LdrGetProcedureAddressEx"))) kind = 2;
+    else if ((fn = tt_ntdll_hooked(&s_lgpa_fc, "LdrGetProcedureAddressForCaller"))) kind = 3;
+    if (!fn) return NULL;
+    *handled = true;
+
+    HMODULE target_h = h ? h : peb_image_base();
+    struct ANSI_STRING_ { USHORT Length, MaximumLength; TT_PAD64(pad) char *Buffer; };
+    struct sc_t { ANSI_STRING_ as; void *proc; };
+    tt::GuestScratch<sc_t> sc;
+    if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    const ANSI_STRING_ *p_as = nullptr;
+    ULONG ord = 0;
+    bool by_name = ((uintptr_t)lpProcName >> 16) != 0;
+    if (by_name) {
+        size_t len = 0;
+        if (!tt_safe_cstrnlen(lpProcName, 0xFFFEu, &len)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return NULL;
+        }
+        sc->as.Length = (USHORT)len;
+        sc->as.MaximumLength = (USHORT)(len + 1);
+        sc->as.Buffer = (char *)lpProcName;
+        p_as = &sc->as;
+    } else {
+        ord = (ULONG)(uintptr_t)lpProcName;
+    }
+    sc->proc = nullptr;
+    NTSTATUS st = 0;
+    if (kind == 1)      st = tt_hooked_nt(fn, target_h, p_as, ord, &sc->proc);
+    else if (kind == 2) st = tt_hooked_nt(fn, target_h, p_as, ord, &sc->proc, (ULONG)0);
+    else                st = tt_hooked_nt(fn, target_h, p_as, ord, &sc->proc, (ULONG)0, caller);
+    if (st >= 0) return (FARPROC)sc->proc;
+    if (!lpProcName && (st == (NTSTATUS)0xC0000138 /* STATUS_ORDINAL_NOT_FOUND */ ||
+                        st == (NTSTATUS)0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    } else if (by_name && st == (NTSTATUS)0xC0000138 /* STATUS_ORDINAL_NOT_FOUND */) {
+        tt_set_last_error(ERROR_PROC_NOT_FOUND);
+    } else {
+        tt_set_last_nt_error(st);
+    }
+    return NULL;
+}
+static TT_COLD_FN FARPROC gpa_slow_or_chained(HMODULE h, LPCSTR name, const void *caller)
+{
+    static void *s_gpafc = nullptr;
+    if (void *fn = tt_kb_hooked(&s_gpafc, "GetProcAddressForCaller")) {
+        FARPROC r = ((FARPROC (WINAPI *)(HMODULE, LPCSTR, void *))fn)(h, name, (void *)caller);
+        if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name, r, caller);
+        return r;
+    }
+    bool handled = false;
+    FARPROC r = tt_gpa_via_hooked_ldr(h, name, caller, &handled);
+    if (handled) {
+        if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name, r, caller);
+        return r;
+    }
+    return gpa_lookup(h, name, tt_syscall_record ? caller : nullptr);
+}
 extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {
-    if (__builtin_expect(tt_syscall_record, 0)) return traced_gpa(h, name, __builtin_return_address(0));
+    if (__builtin_expect((uint8_t)tt_syscall_record |
+                         (uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) |
+                         (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0))
+        return gpa_slow_or_chained(h, name, __builtin_return_address(0));
     return gpa_lookup(h, name, nullptr);
 }
 
@@ -2169,8 +2590,16 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
     }
     info.mod = m;
     /* a Wine name: decided on the module whose delay-load descriptor this is (base), as if it had called
-     * GetProcAddress itself; this code is Titania's and would always be allowed (DECISIONS 46) */
-    void *p = tt_is_wine_name(proc) ? (void *)gpa_wine(m, proc, base, nullptr) : (void *)tt_GetProcAddress(m, proc);
+     * GetProcAddress itself; this code is Titania's and would always be allowed (DECISIONS 46).
+     * Never bounce upward to kernelbase!GetProcAddressForCaller (also exported as ntdll!LdrResolveDelayLoadedAPI). */
+    void *p = nullptr;
+    if (tt_is_wine_name(proc) && wine_name_denied(m, base, nullptr)) {
+        tt_set_last_nt_error((NTSTATUS)0xC0000139);
+    } else {
+        bool handled = false;
+        p = (void *)tt_gpa_via_hooked_ldr(m, proc, base, &handled);
+        if (!handled) p = (void *)tt_gpa_internal(m, proc);
+    }
     if (!p) {
         p = delay_failed(&info, proc, ERROR_PROC_NOT_FOUND, old_err, dll_hook, sys_hook);
         if (info.proc.by_name || !p) return p;   /* (Windows writes what a hook gives for an ordinal, not for a name) */

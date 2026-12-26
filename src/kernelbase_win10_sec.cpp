@@ -8,6 +8,7 @@
  * completing api-ms-win-core-processthreads-l1-1-4 (53 exports total).
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/pe_view.h"
@@ -15,6 +16,10 @@
 #include "fingerprint.h"
 #include "nt_hook_call.h"
 #include "nt_internal.h"
+
+extern WINAPI FARPROC tt_gpa_internal(HMODULE h, LPCSTR name);   /* loader_api.cpp */
+extern FARPROC tt_gpa_via_hooked_ldr(HMODULE h, LPCSTR lpProcName, const void *caller, bool *handled);
+extern HMODULE tt_gmh_a_internal(LPCSTR name);
 
 #include <algorithm>
 #include <atomic>
@@ -1162,14 +1167,22 @@ static WINAPI BOOL tt_UnregisterBadMemoryNotification(void *RegistrationHandle)
 static __attribute__((noinline)) WINAPI void *tt_GetProcAddressForCaller(HMODULE hModule, const char *lpProcName,
                                                                          void *CallerAddress)
 {
+    const void *caller = CallerAddress ? CallerAddress : __builtin_return_address(0);
+    if (((uintptr_t)lpProcName >> 16) != 0) {
+        char pfx[8] = {};
+        if (tt_peek_copy(pfx, lpProcName, 7) && memcmp(pfx, "wglWine", 7) == 0 && !tt_wine_name_allowed(caller)) {
+            tt_set_last_error(ERROR_PROC_NOT_FOUND);
+            return nullptr;
+        }
+    }
+    bool handled = false;
+    FARPROC hr = tt_gpa_via_hooked_ldr(hModule, lpProcName, caller, &handled);
+    if (handled) return (void *)hr;
+
     if (!lpProcName) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
-    static void *s_gpa = nullptr;
-    auto pGPA = (gpa_t)tt_builtin_export_hookable(&s_gpa, "kernelbase", "GetProcAddress");
-    if (!pGPA) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return nullptr; }
     if (((uintptr_t)lpProcName >> 16) != 0) {
         std::string pname;
         DWORD perr = 0;
@@ -1177,16 +1190,9 @@ static __attribute__((noinline)) WINAPI void *tt_GetProcAddressForCaller(HMODULE
             tt_set_last_error(perr);
             return nullptr;
         }
-        /* M4: enforce __wine_* / wglWine* caller gating using CallerAddress (or return address). */
-        const void *caller = CallerAddress ? CallerAddress : __builtin_return_address(0);
-        if (tt_is_wine_name(pname.c_str()) && !tt_wine_name_allowed(caller)) {
-            tt_set_last_error(ERROR_PROC_NOT_FOUND);
-            return nullptr;
-        }
-        const bool hooked = !tt_code_is_titania(tt_builtin_thunk_target((const void *)pGPA));
-        return pGPA(hModule, hooked ? lpProcName : pname.c_str());
+        return (void *)tt_gpa_internal(hModule, pname.c_str());
     }
-    return pGPA(hModule, lpProcName);
+    return (void *)tt_gpa_internal(hModule, lpProcName);
 }
 
 /* Check whether an image mapped with LOAD_LIBRARY_AS_IMAGE_RESOURCE exports proc (without running DllMain). */
@@ -1284,32 +1290,24 @@ static __attribute__((noinline)) WINAPI BOOL tt_QueryOptionalDelayLoadedAPI(HMOD
         return FALSE;
     }
 
-    typedef HMODULE (WINAPI *gmha_t)(const char *);
     typedef HMODULE (WINAPI *llea_t)(const char *, HANDLE, DWORD);
     typedef BOOL (WINAPI *fl_t)(HMODULE);
-    typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
     typedef BOOL (WINAPI *iasi_t)(const char *);
-    static void *s_gmha = nullptr, *s_llea = nullptr, *s_fl = nullptr, *s_gpa = nullptr, *s_iasi = nullptr;
-    auto pGMH  = (gmha_t)tt_cached_builtin(&s_gmha, "kernel32", "GetModuleHandleA");
+    static void *s_llea = nullptr, *s_fl = nullptr, *s_iasi = nullptr;
     auto pLLE  = (llea_t)tt_cached_builtin(&s_llea, "kernel32", "LoadLibraryExA");
     auto pFL   = (fl_t)tt_cached_builtin(&s_fl, "kernel32", "FreeLibrary");
-    auto pGPA  = (gpa_t)tt_cached_builtin(&s_gpa, "kernel32", "GetProcAddress");
     auto pIASI = (iasi_t)tt_cached_builtin(&s_iasi, "kernelbase", "IsApiSetImplemented");
-    if (!pGMH || !pGPA) {
-        tt_set_last_error(ERROR_NOT_SUPPORTED);
-        return FALSE;
-    }
     /* 1. Already-loaded module: zero side effects. */
     HMODULE mod = nullptr;
     {
         SaveLastError guard;
-        mod = pGMH(dll_name.c_str());
+        mod = tt_gmh_a_internal(dll_name.c_str());
     }
     if (mod) {
         void *sym = nullptr;
         {
             SaveLastError guard;
-            sym = pGPA(mod, by_ord ? lpProcName : proc_name.c_str());
+            sym = (void *)tt_gpa_internal(mod, by_ord ? lpProcName : proc_name.c_str());
         }
         if (!sym) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return FALSE; }
         return TRUE;

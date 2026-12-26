@@ -126,18 +126,30 @@ std::string tt_runtime_dir()
     return dir;
 }
 namespace {
+int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
 bool load_shim()
 {
-    static int state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
-    if (state) return state > 0;
-    state = -1;
+    if (shim_state) return shim_state > 0;
+    shim_state = -1;
     std::string dir = tt_runtime_dir();
     if (dir.empty()) return false;
     std::string shim = dir + "/ntdll.so";
-    if (dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) state = 1;
+    if (dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) shim_state = 1;
     else tt_log("unixlib: %s: %s\n", shim.c_str(), dlerror());
-    return state > 0;
+    return shim_state > 0;
 }
+} // namespace
+/* Silent ntdll.so preload for EOS games (anticheat.cpp, while %gs is borrowed: no tt_log; retryable on miss). */
+void tt_unixlib_preload_shim()
+{
+    tt::ScopedLock l(libs_lock);
+    if (shim_state > 0) return;
+    std::string dir = tt_runtime_dir();
+    if (dir.empty()) return;
+    std::string shim = dir + "/ntdll.so";
+    if (dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) shim_state = 1;
+}
+namespace {
 
 std::vector<std::string> unix_dirs()
 {

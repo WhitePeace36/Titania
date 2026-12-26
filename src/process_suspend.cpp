@@ -1,6 +1,7 @@
 /* process_suspend.cpp: where a thread may be stopped, the suspend signal handler, no-suspend regions and
  * condition variables, SuspendThread/ResumeThread, thread contexts (split from process.cpp) */
 #include "remote_thread.h"
+#include "nt_hook_call.h"
 #include "process_internal.h"
 #include "util/call_site.h"
 #include "util/count_lock.h"
@@ -3576,6 +3577,13 @@ static WINAPI void __attribute__((noreturn)) tt_ExitThread_program(DWORD code)
 /* Worker threads of a DLL end with this (VKD3D-Proton does): it must never return */
 static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE h, DWORD code)
 {
+    if (!((uintptr_t)h & 3)) {
+        static void *s_lud = nullptr;
+        if (void *fn = tt_ntdll_hooked(&s_lud, "LdrUnloadDll")) {
+            (void)tt_hooked_nt(fn, h);
+            tt_ExitThread_program(code);
+        }
+    }
     tt_free_library(h);
     tt_ExitThread_program(code);
 }
