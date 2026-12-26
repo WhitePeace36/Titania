@@ -778,18 +778,24 @@ public:
             tt::CallRefs swap_refs;
             swap_refs.hold(now_ref, [](void *p) { delete static_cast<tt::ComBox<IMFDXGIDeviceManager_> *>(p); });
             swap_refs.hold(now9_ref, [](void *p) { delete static_cast<tt::ComBox<IDirect3DDeviceManager9_buf> *>(p); });
+            unlock_device(dh);
             IMFDXGIDeviceManager_ *old_m = dh->m;
             IDirect3DDeviceManager9_buf *old_m9 = dh->m9;
             dh->m = nullptr; dh->m9 = nullptr;
             if (old_m) swap_refs.hold(old_m, [](void *p) { tt::com_release_safe(static_cast<IMFDXGIDeviceManager_ *>(p)); });
             if (old_m9) swap_refs.hold(old_m9, [](void *p) { tt::com_release_safe(static_cast<IDirect3DDeviceManager9_buf *>(p)); });
-            unlock_device(dh);
             if (old_m) swap_refs.undo(old_m);
             if (old_m9) swap_refs.undo(old_m9);
             IMFDXGIDeviceManager_ *now = now_ref->get();
             IDirect3DDeviceManager9_buf *now9 = now9_ref->get();
-            if (now && tt::com_addref_safe(now)) dh->m = now;
-            if (now9 && tt::com_addref_safe(now9)) dh->m9 = now9;
+            if (now) {
+                if (!tt::com_addref_safe(now)) return E_INVALIDARG;
+                dh->m = now;
+            }
+            if (now9) {
+                if (!tt::com_addref_safe(now9)) return E_INVALIDARG;
+                dh->m9 = now9;
+            }
             swap_refs.undo(now9_ref);
             swap_refs.undo(now_ref);
             locked_d3d12 = cur_d3d12;

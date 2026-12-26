@@ -372,15 +372,8 @@ struct ComBoxPin {
     ComBox<T> *b = nullptr;
     tt::UnwindUndo undo;
     static void drop_fn(void *p) { if (p && !tt_unwind_ending) static_cast<ComBox<T> *>(p)->drop(); }
-    __attribute__((always_inline)) ComBoxPin() : undo(nullptr, drop_fn) {}
     __attribute__((always_inline)) explicit ComBoxPin(ComRef<T> &&r) : b(r.take_box()), undo(b, drop_fn) {}
     __attribute__((always_inline)) ~ComBoxPin() { reset(); }
-    void take(ComRef<T> &r)
-    {
-        reset();
-        b = r.take_box();
-        undo.held(b);
-    }
     ComBox<T> *give_box()
     {
         ComBox<T> *old = b;

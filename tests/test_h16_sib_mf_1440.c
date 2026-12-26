@@ -224,6 +224,7 @@ typedef struct {
     int did_self_release;
     void *protect_page;
     int return_relpath;
+    int return_bogus_relpath;
 } MockWmiObj;
 
 static HRESULT WINAPI mco_qi(IWbemClassObject *This, REFIID iid, void **out)
@@ -278,6 +279,10 @@ static HRESULT WINAPI mco_get(IWbemClassObject *This, LPCWSTR name, LONG flags, 
         return S_OK;
     }
     if (name && lstrcmpiW(name, L"__RELPATH") == 0) {
+        if (s->return_bogus_relpath) {
+            val->vt = VT_BSTR; val->bstrVal = (BSTR)(uintptr_t)0x1000;
+            return S_OK;
+        }
         if (s->return_relpath) {
             val->vt = VT_BSTR; val->bstrVal = SysAllocString(L"TestCls.Key=1");
             return S_OK;
@@ -578,6 +583,30 @@ static void test_wmi(void)
                     CHECK(pu1.observed_rc >= 2, "SIB-H16CB-16 HiPerfEnum::AddObjects SelfPin obs=%lu", (unsigned long)pu1.observed_rc);
                     CHECK(pu1.refs == 1, "SIB-H16CB-16 HiPerfEnum::AddObjects SEH unwind no leak pu1.refs=%ld", (long)pu1.refs);
 
+                    /* Rev #2: HiPerfEnum::GetObjects SEH unwind in AddRef must not leak WmiBox/COM refs */
+                    ProbeUnk g1, g2;
+                    probe_init(&g1, NULL, 0, 0);
+                    probe_init(&g2, NULL, 0, 0);
+                    LONG gids[2] = { 10, 11 };
+                    IWbemObjectAccess *gobjs[2] = { (IWbemObjectAccess *)&g1.iface, (IWbemObjectAccess *)&g2.iface };
+                    hr = IWbemHiPerfEnum_AddObjects(he, 0, 2, gids, gobjs);
+                    CHECK(SUCCEEDED(hr) && g1.refs == 2 && g2.refs == 2, "HiPerfEnum GetObjects setup hr=0x%08lx", (unsigned long)hr);
+                    g1.raise_on_addref = 1;
+                    memset(&sctx, 0, sizeof(sctx));
+                    TlsSetValue(g_seh_tls, &sctx);
+                    IWbemObjectAccess *gout[2] = { NULL, NULL };
+                    ULONG gret = 0;
+                    if (setjmp(sctx.jb) == 0) {
+                        InterlockedExchange(&sctx.armed, 1);
+                        IWbemHiPerfEnum_GetObjects(he, 0, 2, gout, &gret);
+                        InterlockedExchange(&sctx.armed, 0);
+                    }
+                    TlsSetValue(g_seh_tls, NULL);
+                    CHECK(sctx.caught == TEST_SEH_CODE, "HiPerfEnum::GetObjects SEH caught=0x%08lx", (unsigned long)sctx.caught);
+                    IWbemHiPerfEnum_RemoveAll(he, 0);
+                    CHECK(g1.refs == 1 && g2.refs == 1,
+                          "Rev #2 HiPerfEnum::GetObjects SEH unwind no WmiBox leak g1=%ld g2=%ld", (long)g1.refs, (long)g2.refs);
+
                     /* Also test real self-release survival */
                     ProbeUnk pu3;
                     probe_init(&pu3, (IUnknown *)he, 1, 1);
@@ -635,6 +664,21 @@ static void test_wmi(void)
             if (out) IWbemClassObject_Release(out);
             if (!tmpl.did_self_release) IWbemConfigureRefresher_Release(cfg);
             CHECK(svc.refs == 1 && tmpl.refs == 1, "AddObjectByTemplate ref balance svc=%ld tmpl=%ld", (long)svc.refs, (long)tmpl.refs);
+        }
+
+        /* Rev #3: AddObjectByTemplate with bogus unmapped VT_BSTR __RELPATH must not crash */
+        cfg = NULL;
+        hr = CoCreateInstance(&T_CLSID_WbemRefresher, NULL, CLSCTX_INPROC_SERVER, &T_IID_IWbemConfigureRefresher, (void **)&cfg);
+        if (SUCCEEDED(hr) && cfg) {
+            MockWmiObj tmpl; memset(&tmpl, 0, sizeof(tmpl)); tmpl.iface.lpVtbl = &g_mco_vtbl; tmpl.refs = 1;
+            tmpl.return_bogus_relpath = 1;
+            MockWmiSvc svc; memset(&svc, 0, sizeof(svc)); svc.iface.lpVtbl = &g_msvc_vtbl; svc.refs = 1;
+            IWbemClassObject *out = NULL; LONG id = 0;
+            hr = IWbemConfigureRefresher_AddObjectByTemplate(cfg, &svc.iface, &tmpl.iface, 0, NULL, &out, &id);
+            CHECK(SUCCEEDED(hr) && out != NULL, "Rev #3 AddObjectByTemplate bogus __RELPATH BSTR hr=0x%08lx", (unsigned long)hr);
+            if (out) IWbemClassObject_Release(out);
+            IWbemConfigureRefresher_Release(cfg);
+            CHECK(svc.refs == 1 && tmpl.refs == 1, "Rev #3 AddObjectByTemplate bogus __RELPATH ref balance svc=%ld tmpl=%ld", (long)svc.refs, (long)tmpl.refs);
         }
 
         /* AddRefresher SelfPin */
@@ -995,6 +1039,7 @@ static void test_dshow(void)
 /* ================================================================== Part 3: Media Foundation (mfdxgi, mfbuffer, mfwriter, mfplay) */
 
 static const IID T_IID_IMFDXGIBuffer = { 0xe7174cfa, 0x1c9e, 0x48b1, { 0x88,0x66,0x62,0x62,0x26,0xbf,0xc2,0x58 } };
+static const IID T_IID_IMFDXGIDeviceManager = { 0xeb533d5d, 0x2db6, 0x40f8, { 0x97,0xa9,0x49,0x46,0x92,0x01,0x4f,0x07 } };
 static const IID T_IID_ID3D11Texture2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a,0xb4,0x48,0x95,0x35,0xd3,0x4f,0x9c } };
 static const IID T_IID_IMFVideoSampleAllocatorEx = { 0x545b3a48, 0x3283, 0x4f62, { 0x86,0x6f,0xa6,0x2d,0x8f,0x59,0x8f,0x9f } };
 static const IID T_IID_IMFVideoSampleAllocatorCallback = { 0x992388b4, 0x3372, 0x4f67, { 0x8b,0x6f,0xc8,0x4c,0x07,0x1f,0x47,0x51 } };
@@ -1088,6 +1133,79 @@ typedef struct {
     HRESULT (WINAPI *GetFreeSampleCount)(IMFAllocCb_t *, LONG *);
 } IMFAllocCb_tVtbl;
 struct IMFAllocCb_t { IMFAllocCb_tVtbl *lpVtbl; };
+
+/* Mock IMFDXGIDeviceManager for Rev #1 (Allocator::lock_all manager swap UnlockDevice/CloseDeviceHandle) */
+typedef struct MockDxgiMgr {
+    void **lpVtbl;
+    volatile LONG refs;
+    int fail_open;
+    int open_calls;
+    int lock_calls;
+    int unlock_calls;
+    int close_calls;
+    IMFVideoSampleAllocatorEx *alloc;
+    struct MockDxgiMgr *swap_to;
+} MockDxgiMgr;
+
+static ProbeUnk g_dummy_d3d_dev;
+
+static HRESULT WINAPI mdxm_qi(void *This, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &T_IID_IMFDXGIDeviceManager)) {
+        *out = This; InterlockedIncrement(&((MockDxgiMgr *)This)->refs); return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mdxm_addref(void *This) { return (ULONG)InterlockedIncrement(&((MockDxgiMgr *)This)->refs); }
+static ULONG WINAPI mdxm_release(void *This) { return (ULONG)InterlockedDecrement(&((MockDxgiMgr *)This)->refs); }
+static HRESULT WINAPI mdxm_close_handle(void *This, HANDLE h)
+{
+    (void)h;
+    ((MockDxgiMgr *)This)->close_calls++;
+    return S_OK;
+}
+static HRESULT WINAPI mdxm_get_service(void *This, HANDLE h, REFIID iid, void **out) { (void)This; (void)h; (void)iid; if (out) *out = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI mdxm_lock_dev(void *This, HANDLE h, REFIID iid, void **out, BOOL block)
+{
+    (void)h; (void)iid; (void)block;
+    MockDxgiMgr *m = (MockDxgiMgr *)This;
+    m->lock_calls++;
+    if (m->alloc && m->swap_to) {
+        IMFVideoSampleAllocatorEx *a = m->alloc;
+        MockDxgiMgr *next = m->swap_to;
+        m->swap_to = NULL;
+        IMFVideoSampleAllocatorEx_SetDirectXManager(a, (IUnknown *)next);
+    }
+    if (out) {
+        InterlockedIncrement(&g_dummy_d3d_dev.refs);
+        *out = &g_dummy_d3d_dev.iface;
+    }
+    return S_OK;
+}
+static HRESULT WINAPI mdxm_open_handle(void *This, HANDLE *h)
+{
+    MockDxgiMgr *m = (MockDxgiMgr *)This;
+    m->open_calls++;
+    if (m->fail_open) return E_FAIL;
+    if (h) *h = (HANDLE)(uintptr_t)0x1440;
+    return S_OK;
+}
+static HRESULT WINAPI mdxm_reset_dev(void *This, IUnknown *dev, UINT tok) { (void)This; (void)dev; (void)tok; return S_OK; }
+static HRESULT WINAPI mdxm_test_dev(void *This, HANDLE h) { (void)This; (void)h; return S_OK; }
+static HRESULT WINAPI mdxm_unlock_dev(void *This, HANDLE h, BOOL save)
+{
+    (void)h; (void)save;
+    ((MockDxgiMgr *)This)->unlock_calls++;
+    return S_OK;
+}
+static void *g_mdxm_vtbl[10] = {
+    (void *)mdxm_qi, (void *)mdxm_addref, (void *)mdxm_release,
+    (void *)mdxm_close_handle, (void *)mdxm_get_service, (void *)mdxm_lock_dev,
+    (void *)mdxm_open_handle, (void *)mdxm_reset_dev, (void *)mdxm_test_dev,
+    (void *)mdxm_unlock_dev
+};
 
 /* Minimal IMFSinkWriterEx vtable (slots 0..14) */
 typedef struct IMFSinkWriterEx_t IMFSinkWriterEx_t;
@@ -1401,6 +1519,47 @@ static void test_mf(void)
                 CHECK(notify.refs == 1, "SIB-H16CB-27 mfbuffer::UninitializeSampleAllocator SEH unwind no ComBox leak refs=%ld", (long)notify.refs);
             } else {
                 IUnknown_Release((IUnknown *)alloc);
+            }
+        }
+
+        /* Rev #1: Allocator::lock_all manager swap must call UnlockDevice + CloseDeviceHandle on manager A */
+        if (pCreateMt) {
+            IMFVideoSampleAllocatorEx *alloc2 = NULL;
+            hr = pCreateAlloc(&T_IID_IMFVideoSampleAllocatorEx, (void **)&alloc2);
+            if (SUCCEEDED(hr) && alloc2) {
+                probe_init(&g_dummy_d3d_dev, NULL, 0, 0);
+                MockDxgiMgr mgrB;
+                memset(&mgrB, 0, sizeof(mgrB));
+                mgrB.lpVtbl = g_mdxm_vtbl;
+                mgrB.refs = 1;
+                mgrB.fail_open = 1;
+
+                MockDxgiMgr mgrA;
+                memset(&mgrA, 0, sizeof(mgrA));
+                mgrA.lpVtbl = g_mdxm_vtbl;
+                mgrA.refs = 1;
+                mgrA.alloc = alloc2;
+                mgrA.swap_to = &mgrB;
+
+                IMFMediaType *vmt = NULL;
+                if (SUCCEEDED(pCreateMt(&vmt)) && vmt) {
+                    IMFMediaType_SetGUID(vmt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+                    IMFMediaType_SetGUID(vmt, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+                    IMFMediaType_SetUINT64(vmt, &MF_MT_FRAME_SIZE, ((UINT64)16 << 32) | 16);
+                    hr = IMFVideoSampleAllocatorEx_SetDirectXManager(alloc2, (IUnknown *)&mgrA);
+                    CHECK(SUCCEEDED(hr), "Rev #1 SetDirectXManager(A) hr=0x%08lx", (unsigned long)hr);
+                    hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocatorEx(alloc2, 1, 1, NULL, vmt);
+                    CHECK(FAILED(hr), "Rev #1 InitializeSampleAllocatorEx stopped on mgrB fail_open hr=0x%08lx", (unsigned long)hr);
+                    IMFVideoSampleAllocatorEx_SetDirectXManager(alloc2, NULL);
+                    IMFMediaType_Release(vmt);
+                }
+                IUnknown_Release((IUnknown *)alloc2);
+                CHECK(mgrA.open_calls == 1 && mgrA.lock_calls == 1 && mgrA.unlock_calls == 1 && mgrA.close_calls == 1,
+                      "Rev #1 Allocator::lock_all swap unlocked+closed mgrA open=%d lock=%d unlock=%d close=%d",
+                      mgrA.open_calls, mgrA.lock_calls, mgrA.unlock_calls, mgrA.close_calls);
+                CHECK(mgrA.refs == 1 && mgrB.refs == 1 && g_dummy_d3d_dev.refs == 1,
+                      "Rev #1 Allocator::lock_all ref balance A=%ld B=%ld dev=%ld",
+                      (long)mgrA.refs, (long)mgrB.refs, (long)g_dummy_d3d_dev.refs);
             }
         }
     }

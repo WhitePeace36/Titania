@@ -6082,17 +6082,19 @@ public:
             std::vector<LONG> ids;
             std::vector<IWbemObjectAccess *> objs;
             std::vector<WmiBox<IWbemObjectAccess> *> boxes;
+            void drain_boxes()
+            {
+                while (!boxes.empty()) {
+                    auto *b = boxes.back();
+                    boxes.pop_back();
+                    if (b) b->release();
+                }
+            }
             static void cleanup(void *p)
             {
                 auto *st = static_cast<AddState *>(p);
                 if (!st) return;
-                if (!tt_unwind_ending) {
-                    while (!st->boxes.empty()) {
-                        auto *b = st->boxes.back();
-                        st->boxes.pop_back();
-                        if (b) b->release();
-                    }
-                }
+                if (!tt_unwind_ending) st->drain_boxes();
                 delete st;
             }
         };
@@ -6105,8 +6107,9 @@ public:
         }
         for (ULONG i = 0; i < count; i++) {
             if (!st->objs[i] || !tt_probe_com_iface(st->objs[i], 3, true)) {
+                st_undo.back();
                 st_undo.end();
-                AddState::cleanup(st);
+                delete st;
                 return WBEM_E_INVALID_PARAMETER;
             }
         }
@@ -6114,8 +6117,10 @@ public:
         for (ULONG i = 0; i < count; i++) {
             WmiBox<IWbemObjectAccess> *b = WmiBox<IWbemObjectAccess>::make(st->objs[i]);
             if (!b) {
+                st->drain_boxes();
+                st_undo.back();
                 st_undo.end();
-                AddState::cleanup(st);
+                delete st;
                 return E_OUTOFMEMORY;
             }
             st->boxes.push_back(b);
@@ -6130,11 +6135,7 @@ public:
             st->boxes[i] = nullptr;
         }
         pthread_mutex_unlock(&lock_);
-        while (!st->boxes.empty()) {
-            auto *b = st->boxes.back();
-            st->boxes.pop_back();
-            if (b) b->release();
-        }
+        st->drain_boxes();
         st_undo.back();
         st_undo.end();
         delete st;
@@ -6164,6 +6165,9 @@ public:
             return WBEM_E_INVALID_PARAMETER;
         auto *snap = new (std::nothrow) std::vector<WmiBox<IWbemObjectAccess> *>();
         if (!snap) return E_OUTOFMEMORY;
+        auto drain_snap = [](std::vector<WmiBox<IWbemObjectAccess> *> *v) {
+            while (!v->empty()) { auto *b = v->back(); v->pop_back(); if (b) b->release(); }
+        };
         auto drop_snap = [](void *p) {
             auto *v = static_cast<std::vector<WmiBox<IWbemObjectAccess> *> *>(p);
             if (!v) return;
@@ -6182,29 +6186,31 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         *returned = n;
-        if (count < n) { snap_undo.end(); delete snap; return WBEM_E_BUFFER_TOO_SMALL; }
+        if (count < n) { snap_undo.back(); snap_undo.end(); delete snap; return WBEM_E_BUFFER_TOO_SMALL; }
         if (n && !tt_mem_writable(objs, (size_t)n * sizeof(*objs))) {
+            drain_snap(snap);
+            snap_undo.back();
             snap_undo.end();
-            drop_snap(snap);
+            delete snap;
             return WBEM_E_INVALID_PARAMETER;
         }
         HRESULT hr = S_OK;
         for (ULONG i = 0; i < n; i++) {
             auto *b = (*snap)[i];
-            (*snap)[i] = nullptr;
             IWbemObjectAccess *raw = b->p;
-            tt::com_addref_safe(raw);
+            bool added = tt::com_addref_safe(raw);
             if (!tt_poke(&objs[i], raw)) {
-                tt::com_release_safe(raw);
-                b->release();
+                if (added) tt::com_release_safe(raw);
                 hr = WBEM_E_INVALID_PARAMETER;
                 break;
             }
+            (*snap)[i] = nullptr;
             b->release();
         }
+        drain_snap(snap);
         snap_undo.back();
         snap_undo.end();
-        drop_snap(snap);
+        delete snap;
         return hr;
     }
     HRESULT WINAPI RemoveAll(LONG flags) override
@@ -6379,9 +6385,15 @@ public:
         tt_VariantInit(rp);
         refs.hold(rp, [](void *p) { auto *v = static_cast<VARIANT *>(p); tt_VariantClear(v); delete v; });
         HRESULT hr = wmi_guest_get(tmpl, u"__RELPATH", rp);
-        if (SUCCEEDED(hr) && rp->vt == VT_BSTR && rp->bstrVal && *rp->bstrVal) {
-            hr = add_object_by_path(ns, rp->bstrVal, flags, ctx, out, id);
-            return hr;
+        WCHAR ch0 = 0;
+        if (SUCCEEDED(hr) && rp->vt == VT_BSTR && rp->bstrVal) {
+            if (!tt_peek_copy(&ch0, rp->bstrVal, sizeof(ch0))) {
+                rp->vt = VT_EMPTY;
+                rp->bstrVal = nullptr;
+            } else if (ch0) {
+                hr = add_object_by_path(ns, rp->bstrVal, flags, ctx, out, id);
+                return hr;
+            }
         }
         refs.undo(rp);
         /* fallback: clone template directly */
