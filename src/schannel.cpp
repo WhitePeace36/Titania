@@ -22,6 +22,7 @@
 #include "util/guest_raise.h"
 #include "util/plain_lock.h"
 #include "util/tls_certs.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/io_threads.h"
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
@@ -1004,18 +1005,46 @@ static int parse_winnt_auth_id(const void *auth, std::string *out_user, bool *ou
     auto rd_str = [&](const void *p, ULONG len) -> std::string {
         if (!p || !len) return {};
         if (unicode) {
-            size_t bytes = 0, wcnt = 0;
-            if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt::checked_add((size_t)len, (size_t)1, &wcnt) ||
-                !tt_mem_readable(p, bytes))
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes))
                 return {};
-            tt::guest_array<WCHAR, 256> w(wcnt);
-            if (!w.p || !tt_peek_copy(w.p, p, bytes)) return {};
-            w.p[len] = 0;
-            return u8(w.p);
+            tt::TryBuf tb;
+            constexpr size_t CHUNK = 65536;
+            WCHAR *tmp = (WCHAR *)malloc((CHUNK + 1) * sizeof(WCHAR));
+            if (!tmp) return {};
+            size_t off = 0;
+            while (off < len) {
+                size_t take = (len - off) < CHUNK ? (len - off) : CHUNK;
+                if (!tt_peek_copy(tmp, (const WCHAR *)p + off, take * sizeof(WCHAR))) { free(tmp); return {}; }
+                size_t eff = take;
+                for (size_t k = 0; k < take; k++) { if (tmp[k] == 0) { eff = k; break; } }
+                if (eff == take && off + take < len && tmp[take - 1] >= 0xD800 && tmp[take - 1] <= 0xDBFF) {
+                    if (!tt_peek_copy(tmp + take, (const WCHAR *)p + off + take, sizeof(WCHAR))) { free(tmp); return {}; }
+                    if (tmp[take] != 0) eff = take + 1;
+                }
+                if (eff) {
+                    char *s = tt_w2u(tmp, (int)eff);
+                    if (!s) { free(tmp); return {}; }
+                    bool ok = tb.append(s, strlen(s));
+                    free(s);
+                    if (!ok) { free(tmp); return {}; }
+                }
+                if (eff < take) break;
+                off += eff;
+            }
+            free(tmp);
+            if (!tb.size()) return {};
+            void *probe = malloc(tb.size() + 1);
+            if (!probe) return {};
+            free(probe);
+            return std::string(tb.data(), tb.size());
         }
         if (!tt_mem_readable(p, len)) return {};
         tt::guest_array<char, 256> a(len);
         if (!a.p || !tt_peek_copy(a.p, p, len)) return {};
+        void *probe = malloc((size_t)len + 1);
+        if (!probe) return {};
+        free(probe);
         return std::string(a.p, len);
     };
     std::string u = rd_str(id.User, id.UserLength);
@@ -2822,7 +2851,15 @@ SECURITY_STATUS tls_encrypt(const SecHandle &h, SecBufferDesc *d, const tls_look
     if (hi < 0 || di < 0 || ti < 0) return SEC_E_INVALID_TOKEN;
     const SecBuffer hb = s.bufs[hi], db = s.bufs[di], tb = s.bufs[ti];
     if (db.cbBuffer > 16384) return SEC_E_ENCRYPT_FAILURE;   /* Win11 26100 q1440.sspi_sizes.EncryptMessage.*.16385_bytes */
-    uint8_t rec[16384 + 512];   /* the plaintext, then the record */
+    constexpr size_t REC_MAX = 16384 + 512;
+    uint8_t small[2048];
+    bool need_heap = db.cbBuffer && (size_t)db.cbBuffer + 512 > sizeof small;
+    uint8_t *heap = need_heap ? (uint8_t *)malloc(REC_MAX) : nullptr;
+    if (need_heap && !heap) return SEC_E_INSUFFICIENT_MEMORY;
+    struct RecGuard { uint8_t *p; ~RecGuard() { free(p); } } rec_guard{ heap };
+    tt::UnwindUndo rec_undo(heap, free);
+    uint8_t *rec = heap ? heap : small;
+    size_t rec_cap = heap ? REC_MAX : sizeof small;
     if (db.cbBuffer) {
         /* Read data before size check so bad/NULL data raises AV even with mismatched header/trailer sizes (q1440.enc.*.data_NULL) */
         tt_guest_read(rec, db.pvBuffer, db.cbBuffer);
@@ -2832,7 +2869,7 @@ SECURITY_STATUS tls_encrypt(const SecHandle &h, SecBufferDesc *d, const tls_look
     ULONG hdr = 0, trl = 0;
     if (db.cbBuffer) {
         hdr = t.hdr;
-        if (SECURITY_STATUS st = tls_seal(h, rec, sizeof rec, hdr, db.cbBuffer, tb.cbBuffer, &trl)) return st;
+        if (SECURITY_STATUS st = tls_seal(h, rec, rec_cap, hdr, db.cbBuffer, tb.cbBuffer, &trl)) return st;
         tt_guest_write(hb.pvBuffer, rec, hdr);
         tt_guest_write(db.pvBuffer, rec + hdr, db.cbBuffer);
         tt_guest_write(tb.pvBuffer, rec + hdr + db.cbBuffer, trl);
@@ -2850,9 +2887,9 @@ SECURITY_STATUS tls_decrypt(const SecHandle &h, SecBufferDesc *d, const tls_look
     if (di < 0 || !s.bufs[di].pvBuffer) return SEC_E_INVALID_TOKEN;   /* (recorded: null data raises only in EncryptMessage) */
     uint8_t *p = (uint8_t *)s.bufs[di].pvBuffer;
     size_t total = s.bufs[di].cbBuffer, need;
-    uint8_t rec[16384 + 2048 + 13];   /* the record (the longest TLS allows), then its plaintext */
-    tt_guest_read(rec, p, std::min<size_t>(total, 13));
-    size_t len = first_record(rec, total, &need, dtls);
+    uint8_t head[13];
+    tt_guest_read(head, p, std::min<size_t>(total, 13));
+    size_t len = first_record(head, total, &need, dtls);
     if (!len) {
         if (total < 5) need = t.hdr - total;   /* recorded: 10 of 13 when 3 bytes are there */
         /* SCN-3 (Win11 26100 q1440.feed.*half_a_data_record): mark both the data buffer and the first empty buffer SECBUFFER_MISSING */
@@ -2861,12 +2898,20 @@ SECURITY_STATUS tls_decrypt(const SecHandle &h, SecBufferDesc *d, const tls_look
         return SEC_E_INCOMPLETE_MESSAGE;
     }
     if (s.count < 4) return SEC_E_INVALID_TOKEN;   /* header, data, trailer, extra */
-    const size_t wire = std::min(len, sizeof rec);   /* OpenSSL refuses a longer record by its header */
+    constexpr size_t REC_MAX = 16384 + 2048 + 13;
+    const size_t wire = std::min(len, REC_MAX);   /* OpenSSL refuses a longer record by its header */
+    uint8_t small[2048];
+    uint8_t *heap = wire > sizeof small ? (uint8_t *)malloc(REC_MAX) : nullptr;
+    if (wire > sizeof small && !heap) return SEC_E_INSUFFICIENT_MEMORY;
+    struct RecGuard { uint8_t *p; ~RecGuard() { free(p); } } rec_guard{ heap };
+    tt::UnwindUndo rec_undo(heap, free);
+    uint8_t *rec = heap ? heap : small;
+    size_t rec_cap = heap ? REC_MAX : sizeof small;
     tt_guest_read(rec, p, wire);
     tt_guest_touch(p, len);   /* before the record counts: recorded, the next message cannot be read then */
     size_t got = 0;
     bool token = false;
-    SECURITY_STATUS st = tls_open(h, rec, wire, sizeof rec, &got, &token);
+    SECURITY_STATUS st = tls_open(h, rec, wire, rec_cap, &got, &token);
     if (st < 0) return st;
     /* in place, like Schannel: header, plaintext, trailer, then the bytes of the next records (a token itself too, q1440.reneg.*) */
     const ULONG hdr = (ULONG)std::min<size_t>(t.hdr, len);
@@ -4167,7 +4212,16 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
     c->no_reconnect = (hdr.flags & 2u) != 0;
     c->revocation = hdr.flags & SCH_REVOCATION_HOW;
     c->trust_gen = eff_gen;
-    if (hdr.target_len) c->target.assign((const char *)(blob + sizeof hdr), hdr.target_len);
+    if (hdr.target_len) {
+        size_t tsz = 0;
+        if (!tt::checked_add((size_t)hdr.target_len, (size_t)1, &tsz)) {
+            SSL_CTX_free(sctx); delete c; wipe_hdr(); return SEC_E_INSUFFICIENT_MEMORY;
+        }
+        void *probe = malloc(tsz);
+        if (!probe) { SSL_CTX_free(sctx); delete c; wipe_hdr(); return SEC_E_INSUFFICIENT_MEMORY; }
+        free(probe);
+        c->target.assign((const char *)(blob + sizeof hdr), hdr.target_len);
+    }
     memcpy(c->sign_key, hdr.sign_key, sizeof c->sign_key);
     uint32_t target_len = hdr.target_len;
     uint32_t sess_len = hdr.sess_len;

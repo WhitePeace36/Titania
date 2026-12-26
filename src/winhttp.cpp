@@ -634,23 +634,28 @@ bool w_to_u8_fallible(const WCHAR *w, size_t n, std::string &out, bool *oom = nu
     while (off < n) {
         size_t take = (n - off) < CHUNK ? (n - off) : CHUNK;
         if (!tt_peek_copy(tmp, w + off, take * sizeof(WCHAR))) { free(tmp); return false; }
-        if (off + take < n && tmp[take - 1] >= 0xD800 && tmp[take - 1] <= 0xDBFF) {
+        size_t eff = take;
+        for (size_t k = 0; k < take; k++) { if (tmp[k] == 0) { eff = k; break; } }
+        if (eff == take && off + take < n && tmp[take - 1] >= 0xD800 && tmp[take - 1] <= 0xDBFF) {
             if (!tt_peek_copy(tmp + take, w + off + take, sizeof(WCHAR))) { free(tmp); return false; }
-            take++;
+            if (tmp[take] != 0) eff = take + 1;
         }
-        char *s = tt_w2u(tmp, (int)take);
-        if (!s) { free(tmp); if (oom) *oom = true; return false; }
-        bool ok = tb.append(s, strlen(s));
-        free(s);
-        if (!ok) { free(tmp); if (oom) *oom = true; return false; }
-        off += take;
+        if (eff) {
+            char *s = tt_w2u(tmp, (int)eff);
+            if (!s) { free(tmp); if (oom) *oom = true; return false; }
+            bool ok = tb.append(s, strlen(s));
+            free(s);
+            if (!ok) { free(tmp); if (oom) *oom = true; return false; }
+        }
+        if (eff < take) break;
+        off += eff;
     }
     free(tmp);
     if (!tb.size()) return true;
     void *probe = malloc(tb.size() + 1);
     if (!probe) { if (oom) *oom = true; return false; }
     free(probe);
-    out.assign(tb.data(), tb.size());
+    std::string(tb.data(), tb.size()).swap(out);
     return true;
 }
 
@@ -1224,18 +1229,24 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     __atomic_store_n(&h->send_failed, false, __ATOMIC_RELEASE);
     whandle *s = session_of(h);
     r->method = h->verb; r->url = h->url;
+    DWORD s_hp = 0;
     if (s) {
         pthread_mutex_lock(&s->mu);
         r->agent = s->agent;
+        s_hp = s->http_protocols;
         pthread_mutex_unlock(&s->mu);
     } else {
         r->agent.clear();
     }
     r->proxy = proxy_for(h, h->secure, &r->noproxy);
+    DWORD h_hp = 0;
+    bool h_has_hp = false;
     pthread_mutex_lock(&h->mu);   /* WinHttpSetCredentials / WinHttpSetOption may race the send */
     r->user = h->user; r->pass = h->pass; r->auth = h->auth;
     if ((h->passport_auth | (s ? s->passport_auth : 0)) & 0x10000000u) r->auth |= 0x10000000u;
     r->proxy_user = h->proxy_user; r->proxy_pass = h->proxy_pass; r->proxy_auth = h->proxy_auth;
+    h_hp = h->http_protocols;
+    h_has_hp = h->has_http_protocols;
     pthread_mutex_unlock(&h->mu);
     r->follow = h->redirect_policy != 0 && !(h->disabled & 2);
     r->https_to_http = h->redirect_policy == 2;
@@ -1253,8 +1264,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->recv_ms = (h->recv_ms == 0 || h->recv_ms == 0xFFFFFFFFu) ? 0 : (long)std::min(h->recv_ms, (DWORD)INT_MAX);
     DWORD rto = resp_timeout(h);
     tt_http_set_resp_timeout(r, (rto == 0 || rto == 0xFFFFFFFFu) ? 0 : (long)std::min(rto, (DWORD)INT_MAX));
-    DWORD hp = h->has_http_protocols ? h->http_protocols : (s ? s->http_protocols : 0u);
-    tt_http_set_http_protocols(r, hp);
+    tt_http_set_http_protocols(r, h_has_hp ? h_hp : s_hp);
     r->max_resp_hdr = h->max_resp_hdr ? (size_t)h->max_resp_hdr : (1u << 20);
     r->share = s ? s->share : nullptr;
     r->websocket = h->ws_upgrade;
@@ -2553,8 +2563,10 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             if (h->kind != K_SESSION && h->kind != K_REQUEST) {
                 tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE;
             }
+            pthread_mutex_lock(&h->mu);
             h->http_protocols = v;
             h->has_http_protocols = true;
+            pthread_mutex_unlock(&h->mu);
             break;
         default:
             if (!buf || !len || !tt_mem_readable(buf, len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2911,10 +2923,11 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
 {
     auto tb_to_str = [](const tt::TryBuf &tb, std::string &dst) -> bool {
         if (!tb.size()) { dst.clear(); return true; }
+        if (tb.size() > (size_t)INT_MAX) return false;
         void *probe = malloc(tb.size() + 1);
         if (!probe) return false;
         free(probe);
-        dst.assign(tb.data(), tb.size());
+        std::string(tb.data(), tb.size()).swap(dst);
         return true;
     };
     size_t fn = script.find("FindProxyForURL");
@@ -3024,40 +3037,91 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
                         while (p < st.size() && (st[p] == ',' || (unsigned char)st[p] <= ' ')) p++;
                         std::string repl;
                         if (pac_unescape_str(st, p, repl)) {
-                            std::string cur = *src;
-                            tt::TryBuf res;
+                            const std::string &cur = *src;
+                            auto alloc_exact = [](uint64_t len, std::string &dst) -> bool {
+                                if (len > (uint64_t)INT_MAX) return false;
+                                if (!len) { dst.clear(); return true; }
+                                void *pr = malloc((size_t)len + 1);
+                                if (!pr) return false;
+                                free(pr);
+                                std::string(len, '\0').swap(dst);
+                                return true;
+                            };
+                            std::string next;
                             if (pat.size() >= 2 && pat.front() == '[' && pat.back() == ']') {
                                 std::string cls = pat.substr(1, pat.size() - 2);
+                                uint64_t out_len = 0;
                                 bool done = false;
                                 for (char ch : cur) {
                                     if (!done && cls.find(ch) != std::string::npos) {
-                                        if (!res.append(repl.data(), repl.size())) return false;
+                                        out_len += repl.size();
                                         if (!global) done = true;
                                     } else {
-                                        if (!res.append(&ch, 1)) return false;
+                                        out_len += 1;
+                                    }
+                                    if (out_len > (uint64_t)INT_MAX) return false;
+                                }
+                                if (!alloc_exact(out_len, next)) return false;
+                                char *wp = next.data();
+                                done = false;
+                                for (char ch : cur) {
+                                    if (!done && cls.find(ch) != std::string::npos) {
+                                        if (!repl.empty()) { memcpy(wp, repl.data(), repl.size()); wp += repl.size(); }
+                                        if (!global) done = true;
+                                    } else {
+                                        *wp++ = ch;
                                     }
                                 }
                             } else if (!pat.empty()) {
-                                size_t k = 0;
-                                while (k < cur.size()) {
-                                    size_t hit = cur.find(pat, k);
-                                    if (hit == std::string::npos) {
-                                        if (!res.append(cur.data() + k, cur.size() - k)) return false;
-                                        break;
-                                    }
-                                    if (!res.append(cur.data() + k, hit - k) ||
-                                        !res.append(repl.data(), repl.size()))
+                                uint64_t out_len = 0;
+                                if (global && pat.size() == 1) {
+                                    char pc = pat[0];
+                                    uint64_t cnt = 0;
+                                    for (char ch : cur) cnt += (ch == pc);
+                                    if (repl.size() && cnt > ((uint64_t)INT_MAX - (cur.size() - cnt)) / repl.size())
                                         return false;
-                                    k = hit + pat.size();
-                                    if (!global) {
-                                        if (!res.append(cur.data() + k, cur.size() - k)) return false;
-                                        break;
+                                    out_len = (cur.size() - cnt) + cnt * repl.size();
+                                    if (!alloc_exact(out_len, next)) return false;
+                                    char *wp = next.data();
+                                    const char *rp = repl.data();
+                                    size_t rsz = repl.size();
+                                    for (char ch : cur) {
+                                        if (ch == pc) { if (rsz) { memcpy(wp, rp, rsz); wp += rsz; } }
+                                        else *wp++ = ch;
+                                    }
+                                } else {
+                                    size_t k = 0;
+                                    while (k < cur.size()) {
+                                        size_t hit = cur.find(pat, k);
+                                        if (hit == std::string::npos) { out_len += cur.size() - k; break; }
+                                        out_len += (hit - k) + repl.size();
+                                        if (out_len > (uint64_t)INT_MAX) return false;
+                                        k = hit + pat.size();
+                                        if (!global) { out_len += cur.size() - k; break; }
+                                    }
+                                    if (!alloc_exact(out_len, next)) return false;
+                                    char *wp = next.data();
+                                    k = 0;
+                                    while (k < cur.size()) {
+                                        size_t hit = cur.find(pat, k);
+                                        if (hit == std::string::npos) {
+                                            memcpy(wp, cur.data() + k, cur.size() - k);
+                                            break;
+                                        }
+                                        if (hit > k) { memcpy(wp, cur.data() + k, hit - k); wp += hit - k; }
+                                        if (!repl.empty()) { memcpy(wp, repl.data(), repl.size()); wp += repl.size(); }
+                                        k = hit + pat.size();
+                                        if (!global) {
+                                            memcpy(wp, cur.data() + k, cur.size() - k);
+                                            break;
+                                        }
                                     }
                                 }
                             } else {
-                                if (!res.append(cur.data(), cur.size())) return false;
+                                if (!alloc_exact(cur.size(), next)) return false;
+                                if (!cur.empty()) memcpy(next.data(), cur.data(), cur.size());
                             }
-                            if (!tb_to_str(res, *target)) return false;
+                            target->swap(next);
                         }
                     }
                 }
@@ -3446,6 +3510,7 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
     if (u.size() > scheme.size() + 3 && ucv.lpszUrlPath && (path.empty() || path[0] != u'/')) u.push_back(u'/');
     u += path + extra;
     size_t wl = u.size();
+    if (wl >= UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!out || cap < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     size_t out_bytes = 0;
     if (!tt::checked_mul(wl + 1, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(out, out_bytes)) {

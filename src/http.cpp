@@ -941,6 +941,15 @@ struct HttpProtoMap {
     }
 };
 HttpProtoMap &http_proto() { static HttpProtoMap *p = new HttpProtoMap; return *p; }
+void record_http_proto(CURL *h, const tt_http_req *r)
+{
+    long hv = 0;
+    cu.easy_getinfo(h, CURLINFO_HTTP_VERSION, &hv);
+    DWORD used = (hv == CURL_HTTP_VERSION_2_0 ||
+                  (hv == 0 && (http_proto().get_enabled(r) & 0x1u) && r->version == "HTTP/2.0"))
+                     ? 0x1u : 0u;
+    http_proto().set_used(r, used);
+}
 } // namespace
 
 void tt_http_set_resp_timeout(tt_http_req *r, long ms)
@@ -1165,6 +1174,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;
+            record_http_proto(((xfer *)u)->h, r);
             r->headers_done = true; r->sent = true; r->cut_short = true;
             pthread_cond_broadcast(&r->cv);
             pthread_mutex_unlock(&r->mu);
@@ -1195,6 +1205,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
                 if (r->refused_is_answer) {
                     /* shortcut: without its body, which libcurl does not hand out once it wants to follow */
                     if (eff) r->effective_url = eff;
+                    record_http_proto(x->h, r);
                     r->headers_done = true; r->sent = true; r->cut_short = true;
                     pthread_cond_broadcast(&r->cv);
                 } else {
@@ -1223,9 +1234,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;   /* after redirects: the URL this response came from */
-            long hv = 0;
-            cu.easy_getinfo(((xfer *)u)->h, CURLINFO_HTTP_VERSION, &hv);
-            http_proto().set_used(r, (hv == CURL_HTTP_VERSION_2_0 || r->version == "HTTP/2.0") ? 0x1u : 0u);
+            record_http_proto(((xfer *)u)->h, r);
             r->last_data_ms = now_ms();
             if (auth_wait) r->auth_wait = true;
             else { r->headers_done = true; r->sent = true; pthread_cond_broadcast(&r->cv); }
@@ -2199,15 +2208,15 @@ static int ws_flush(tt_ws_conn *c)
         if (sent < 0 && errno == EINTR) continue;
         /* a server that only asks for answers and never reads them does not get more than 1 MB of memory */
         if (sent < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) && n < 1 << 20 ? 0 : -1;
-        char sink[16384];
+        char sink[2048];
         while (sent > 0) sent -= ossl.bio_read(c->out, sink, (int)std::min<ssize_t>(sent, (ssize_t)sizeof sink));
     }
     return 1;
 }
-/* (io) up to 16 KB from the socket to OpenSSL, which wants more. 1: call it again, 0: nothing there, -1: it has seen the end */
+/* (io) up to 2 KB from the socket to OpenSSL, which wants more. 1: call it again, 0: nothing there, -1: it has seen the end */
 static int ws_pull(tt_ws_conn *c)
 {
-    char b[16384];
+    char b[2048];
     if (!c->in || c->eof) return -c->eof;
     ssize_t n;
     do n = recv(c->fd, b, sizeof b, MSG_DONTWAIT); while (n < 0 && errno == EINTR);
@@ -2248,7 +2257,7 @@ static bool ws_wait(tt_ws_conn *c, short ev)
 bool tt_ws_send_all(tt_ws_conn *c, const void *p, size_t n)
 {
     const char *b = (const char *)p;
-    char small[4096];
+    char small[2048];
     std::unique_ptr<char[]> big;
     size_t bcap = sizeof small;
     char *buf = small;
@@ -2289,7 +2298,7 @@ static long ws_recv_some(tt_ws_conn *c, void *p, size_t n)
 {
     if (!n) return 0;
     if (!p) return -1;
-    char small[4096];
+    char small[2048];
     std::unique_ptr<char[]> big;
     size_t want = n;
     char *buf = small;
@@ -2552,7 +2561,7 @@ DWORD tt_ws_recv_frame(tt_ws_conn *c, void *buf, DWORD len, DWORD *got, DWORD *t
     DWORD k = (DWORD)std::min<uint64_t>(len, c->frame_left);
     if (k) {
         if (guest) {
-            BYTE chunk[16384];
+            BYTE chunk[2048];
             DWORD off = 0;
             while (off < k) {
                 DWORD n = std::min<DWORD>(k - off, (DWORD)sizeof chunk);
@@ -2578,7 +2587,7 @@ DWORD tt_ws_recv_frame(tt_ws_conn *c, void *buf, DWORD len, DWORD *got, DWORD *t
 }
 DWORD tt_ws_close_wait(tt_ws_conn *c)
 {
-    char sink[4096];
+    char sink[2048];
     while (!c->close_received) {
         DWORD got, type;
         if (DWORD e = tt_ws_recv_frame(c, sink, sizeof sink, &got, &type, false)) return e;

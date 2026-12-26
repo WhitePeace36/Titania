@@ -378,6 +378,7 @@ struct h2_srv_ctx {
     SOCKET ls;
     PCCERT_CONTEXT cert;
     volatile LONG stop;
+    volatile LONG send_302;
 };
 
 static int tls_send_plain(SOCKET cl, CtxtHandle *sctx, SecPkgContext_StreamSizes *ss, const BYTE *data, DWORD len)
@@ -540,14 +541,32 @@ static DWORD WINAPI h2_srv_thread(void *arg)
                             BYTE ack[9] = { 0,0,0, 4, 1, 0,0,0,0 };
                             tls_send_plain(cl, &sctx, &ss, ack, 9);
                         } else if (ftype == 1 && sid != 0) {
-                            /* HEADERS (:status: 200 -> 0x88) + DATA ("h2ok", END_STREAM) */
-                            BYTE resp[23] = {
-                                0,0,1, 1, 0x04, (BYTE)(sid >> 24), (BYTE)(sid >> 16), (BYTE)(sid >> 8), (BYTE)sid,
-                                0x88,
-                                0,0,4, 0, 0x01, (BYTE)(sid >> 24), (BYTE)(sid >> 16), (BYTE)(sid >> 8), (BYTE)sid,
-                                'h','2','o','k'
-                            };
-                            tls_send_plain(cl, &sctx, &ss, resp, sizeof resp);
+                            if (InterlockedCompareExchange(&c->send_302, 0, 0)) {
+                                /* HEADERS (:status: 302 + location: http://127.0.0.1/downgrade, END_HEADERS|END_STREAM) */
+                                const char *loc = "http://127.0.0.1/downgrade";
+                                BYTE hblk[64];
+                                DWORD hblen = 0;
+                                hblk[hblen++] = 0x08; hblk[hblen++] = 3; memcpy(hblk + hblen, "302", 3); hblen += 3;
+                                hblk[hblen++] = 0x0f; hblk[hblen++] = 31; /* static table 46 = location */
+                                hblk[hblen++] = (BYTE)strlen(loc);
+                                memcpy(hblk + hblen, loc, strlen(loc)); hblen += (DWORD)strlen(loc);
+                                BYTE frame[9 + 64];
+                                frame[0] = 0; frame[1] = 0; frame[2] = (BYTE)hblen;
+                                frame[3] = 1; frame[4] = 0x05; /* END_HEADERS | END_STREAM */
+                                frame[5] = (BYTE)(sid >> 24); frame[6] = (BYTE)(sid >> 16);
+                                frame[7] = (BYTE)(sid >> 8);  frame[8] = (BYTE)sid;
+                                memcpy(frame + 9, hblk, hblen);
+                                tls_send_plain(cl, &sctx, &ss, frame, 9 + hblen);
+                            } else {
+                                /* HEADERS (:status: 200 -> 0x88) + DATA ("h2ok", END_STREAM) */
+                                BYTE resp[23] = {
+                                    0,0,1, 1, 0x04, (BYTE)(sid >> 24), (BYTE)(sid >> 16), (BYTE)(sid >> 8), (BYTE)sid,
+                                    0x88,
+                                    0,0,4, 0, 0x01, (BYTE)(sid >> 24), (BYTE)(sid >> 16), (BYTE)(sid >> 8), (BYTE)sid,
+                                    'h','2','o','k'
+                                };
+                                tls_send_plain(cl, &sctx, &ss, resp, sizeof resp);
+                            }
                             replied = 1;
                             break;
                         }
@@ -562,7 +581,12 @@ static DWORD WINAPI h2_srv_thread(void *arg)
                 }
             }
         }
-        Sleep(30);
+        if (replied) {
+            shutdown(cl, SD_SEND);
+            DWORD drain_to = 500;
+            setsockopt(cl, SOL_SOCKET, SO_RCVTIMEO, (const char *)&drain_to, sizeof drain_to);
+            while (recv(cl, (char *)wire, sizeof wire, 0) > 0) {}
+        }
 close_cl:
         if (have_s) DeleteSecurityContext(&sctx);
         closesocket(cl);
@@ -582,14 +606,21 @@ static DWORD WINAPI many_hdr_srv(void *arg)
         SOCKET cl = accept(c->ls, NULL, NULL);
         if (cl == INVALID_SOCKET) continue;
         char req[1024];
-        if (recv(cl, req, sizeof req - 1, 0) > 0) {
-            const char *head = "HTTP/1.1 200 OK\r\n";
-            send_all_sock(cl, head, strlen(head));
-            char chunk[500];
-            for (int i = 0; i < 100; i++) memcpy(chunk + i * 5, "X:1\r\n", 5);
-            for (int j = 0; j < 42; j++) send_all_sock(cl, chunk, sizeof chunk);
-            const char *tail = "Content-Length: 2\r\n\r\nok";
-            send_all_sock(cl, tail, strlen(tail));
+        int r = recv(cl, req, sizeof req - 1, 0);
+        if (r > 0) {
+            req[r] = 0;
+            if (strstr(req, "GET /spoof ")) {
+                const char *sp = "HTTP/2.0 200 OK\r\nContent-Length: 5\r\n\r\nspoof";
+                send_all_sock(cl, sp, strlen(sp));
+            } else {
+                const char *head = "HTTP/1.1 200 OK\r\n";
+                send_all_sock(cl, head, strlen(head));
+                char chunk[500];
+                for (int i = 0; i < 100; i++) memcpy(chunk + i * 5, "X:1\r\n", 5);
+                for (int j = 0; j < 42; j++) send_all_sock(cl, chunk, sizeof chunk);
+                const char *tail = "Content-Length: 2\r\n\r\nok";
+                send_all_sock(cl, tail, strlen(tail));
+            }
         }
         closesocket(cl);
     }
@@ -635,7 +666,7 @@ static void test_winhttp_h2_and_caps(PCCERT_CONTEXT cert)
     SOCKET h2ls = listen_loopback(&h2port);
     CHECK(h2ls != INVALID_SOCKET, "listen_loopback h2");
     if (h2ls != INVALID_SOCKET) {
-        struct h2_srv_ctx h2ctx = { h2ls, cert, 0 };
+        struct h2_srv_ctx h2ctx = { h2ls, cert, 0, 0 };
         HANDLE th = CreateThread(NULL, 0, h2_srv_thread, &h2ctx, 0, NULL);
 
         void *ses = pOpen(L"p135/1.0", 1 /* NO_PROXY */, NULL, NULL, 0);
@@ -659,6 +690,25 @@ static void test_winhttp_h2_and_caps(PCCERT_CONTEXT cert)
             CHECK(pRead(rq, body, sizeof body - 1, &got) && got == 4 && memcmp(body, "h2ok", 4) == 0,
                   "H18D-12 body mismatch got=%lu '%s'", (unsigned long)got, body);
         }
+        pClose(rq);
+        pClose(con);
+        pClose(ses);
+
+        /* R1 #1b: HTTP/2 refused HTTPS->HTTP 302 redirect (refused_is_answer) still publishes option 134 == 1 */
+        InterlockedExchange(&h2ctx.send_302, 1);
+        ses = pOpen(L"p135/1.0", 1, NULL, NULL, 0);
+        pSetOpt(ses, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &proto, sizeof proto);
+        con = pConn(ses, L"127.0.0.1", h2port, 0);
+        rq = pReq(con, L"GET", L"/h2redir", NULL, NULL, NULL, 0x00800000u);
+        pSetOpt(rq, 31, &sfl, sizeof sfl);
+        ok = pSend(rq, NULL, 0, NULL, 0, 0, 0) && pRecv(rq, NULL);
+        CHECK(ok, "R1 #1b HTTP/2 refused 302 failed gle=%lu", GetLastError());
+        if (ok) {
+            DWORD used = 99, ulen = sizeof used;
+            CHECK(pQOpt(rq, WINHTTP_OPTION_HTTP_PROTOCOL_USED, &used, &ulen) && used == WINHTTP_PROTOCOL_FLAG_HTTP2,
+                  "R1 #1b HTTP/2 refused 302 option 134 expected 1 got %lu", (unsigned long)used);
+        }
+        InterlockedExchange(&h2ctx.send_302, 0);
         pClose(rq);
         pClose(con);
         pClose(ses);
@@ -699,6 +749,17 @@ static void test_winhttp_h2_and_caps(PCCERT_CONTEXT cert)
         void *rq = pReq(con, L"GET", L"/many", NULL, NULL, NULL, 0);
         BOOL ok = pSend(rq, NULL, 0, NULL, 0, 0, 0) && pRecv(rq, NULL);
         CHECK(ok, "H18D-10 4200 response headers failed gle=%lu", GetLastError());
+        pClose(rq);
+
+        /* R1 #1c: HTTP/1.1 peer spoofing "HTTP/2.0 200 OK" with option 133 off must NOT report HTTP/2 */
+        rq = pReq(con, L"GET", L"/spoof", NULL, NULL, NULL, 0);
+        ok = pSend(rq, NULL, 0, NULL, 0, 0, 0) && pRecv(rq, NULL);
+        CHECK(ok, "R1 #1c spoof request failed gle=%lu", GetLastError());
+        if (ok) {
+            DWORD used = 99, ulen = sizeof used;
+            CHECK(pQOpt(rq, WINHTTP_OPTION_HTTP_PROTOCOL_USED, &used, &ulen) && used == 0,
+                  "R1 #1c spoofed HTTP/2.0 status line reported option 134=%lu (expected 0)", (unsigned long)used);
+        }
         pClose(rq); pClose(con); pClose(ses);
         InterlockedExchange(&mctx.stop, 1);
         closesocket(mls);
@@ -916,6 +977,62 @@ static void test_wininet_caps_and_timeouts(void)
                   "H18D-10 InternetCreateUrlA 17M path failed ok=%d gle=%lu need=%lu",
                   ok, GetLastError(), (unsigned long)need);
             free(big_a);
+        }
+
+        /* R1 #3: >16-char custom scheme in InternetCreateUrlA */
+        URL_COMPONENTSA uc2;
+        memset(&uc2, 0, sizeof uc2);
+        uc2.dwStructSize = sizeof uc2;
+        uc2.lpszScheme = (char *)"abcdefghijklmnopqrstuvwx";
+        uc2.dwSchemeLength = 24;
+        uc2.lpszHostName = (char *)"example.com";
+        uc2.dwHostNameLength = 11;
+        char uout[128] = {0};
+        DWORD ulen = sizeof uout;
+        CHECK(InternetCreateUrlA(&uc2, 0, uout, &ulen) &&
+              strcmp(uout, "abcdefghijklmnopqrstuvwx://example.com") == 0,
+              "R1 #3 >16-char scheme CreateUrlA failed: '%s' gle=%lu", uout, GetLastError());
+
+        /* R1 #2: embedded NUL before 64 KiB boundary in CommitUrlCacheEntryW/A must NOT append chunk 1 bytes */
+        WCHAR cfnW[MAX_PATH] = {0};
+        if (CreateUrlCacheEntryW(L"http://p135-nulw.invalid/x", 4, L"txt", cfnW, 0)) {
+            WCHAR *wh = (WCHAR *)calloc(70000, sizeof(WCHAR));
+            if (wh) {
+                wcscpy(wh, L"X-NulW: ok");
+                wcscpy(wh + 66000, L"LEAKW");
+                FILETIME zft = { 0, 0 };
+                CHECK(CommitUrlCacheEntryW(L"http://p135-nulw.invalid/x", cfnW, zft, zft, NORMAL_CACHE_ENTRY, wh, 70000, L"txt", NULL),
+                      "R1 #2 CommitUrlCacheEntryW embedded NUL gle=%lu", GetLastError());
+                BYTE ibuf[4096];
+                DWORD isz = sizeof ibuf;
+                CHECK(GetUrlCacheEntryInfoW(L"http://p135-nulw.invalid/x", (LPINTERNET_CACHE_ENTRY_INFOW)ibuf, &isz),
+                      "R1 #2 GetUrlCacheEntryInfoW gle=%lu", GetLastError());
+                LPINTERNET_CACHE_ENTRY_INFOW ei = (LPINTERNET_CACHE_ENTRY_INFOW)ibuf;
+                CHECK(ei->lpHeaderInfo && wcscmp(ei->lpHeaderInfo, L"X-NulW: ok") == 0,
+                      "R1 #2 W embedded NUL leaked chunk 1: '%ls'", ei->lpHeaderInfo ? ei->lpHeaderInfo : L"(null)");
+                DeleteUrlCacheEntryW(L"http://p135-nulw.invalid/x");
+                free(wh);
+            }
+        }
+        char cfnA[MAX_PATH] = {0};
+        if (CreateUrlCacheEntryA("http://p135-nula.invalid/x", 4, "txt", cfnA, 0)) {
+            char *ah = (char *)calloc(70000, 1);
+            if (ah) {
+                strcpy(ah, "X-NulA: ok");
+                strcpy(ah + 66000, "LEAKA");
+                FILETIME zft = { 0, 0 };
+                CHECK(CommitUrlCacheEntryA("http://p135-nula.invalid/x", cfnA, zft, zft, NORMAL_CACHE_ENTRY, (BYTE *)ah, 70000, "txt", NULL),
+                      "R1 #2 CommitUrlCacheEntryA embedded NUL gle=%lu", GetLastError());
+                BYTE ibuf[4096];
+                DWORD isz = sizeof ibuf;
+                CHECK(GetUrlCacheEntryInfoA("http://p135-nula.invalid/x", (LPINTERNET_CACHE_ENTRY_INFOA)ibuf, &isz),
+                      "R1 #2 GetUrlCacheEntryInfoA gle=%lu", GetLastError());
+                LPINTERNET_CACHE_ENTRY_INFOA ei = (LPINTERNET_CACHE_ENTRY_INFOA)ibuf;
+                CHECK(ei->lpHeaderInfo && strcmp(ei->lpHeaderInfo, "X-NulA: ok") == 0,
+                      "R1 #2 A embedded NUL leaked chunk 1: '%s'", ei->lpHeaderInfo ? ei->lpHeaderInfo : "(null)");
+                DeleteUrlCacheEntryA("http://p135-nula.invalid/x");
+                free(ah);
+            }
         }
     }
 
