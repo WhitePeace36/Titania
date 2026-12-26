@@ -342,6 +342,9 @@ typedef struct {
     ULONG observed_rc;
     int raise_on_addref;
     int arm_probe;
+    void *reentrant_creq;
+    void *reentrant_alt;
+    int raise_on_release;
 } MockUiaCond;
 
 static HRESULT WINAPI muc_qi(void *self, REFIID iid, void **out)
@@ -361,12 +364,28 @@ static ULONG WINAPI muc_addref(void *self)
     if (c->arm_probe && c->outer) {
         c->observed_rc = probe_com_refcount(c->outer);
     }
+    if (c->reentrant_creq) {
+        typedef HRESULT (WINAPI *fn_put_tf)(void *, void *);
+        void *cr = c->reentrant_creq;
+        void *alt = c->reentrant_alt;
+        c->reentrant_creq = NULL;
+        ((fn_put_tf)(*(void ***)cr)[9])(cr, alt);
+    }
     if (c->raise_on_addref) {
         RaiseException(TEST_EXC, 0, 0, NULL);
     }
     return (ULONG)InterlockedIncrement(&c->ref);
 }
-static ULONG WINAPI muc_release(void *self) { return (ULONG)InterlockedDecrement(&((MockUiaCond *)self)->ref); }
+static ULONG WINAPI muc_release(void *self)
+{
+    MockUiaCond *c = (MockUiaCond *)self;
+    ULONG r = (ULONG)InterlockedDecrement(&c->ref);
+    if (c->raise_on_release) {
+        c->raise_on_release = 0;
+        RaiseException(TEST_EXC, 0, 0, NULL);
+    }
+    return r;
+}
 static void *g_muc_vtbl[] = { (void*)muc_qi, (void*)muc_addref, (void*)muc_release };
 
 /* Minimal IRawElementProviderSimple mock */
@@ -606,7 +625,8 @@ static void test_uiautomation(void)
     hr = ((fn_create_cr)(*(void ***)uia)[20])(uia, (void **)&creq);
     CHECK(hr == S_OK && creq != NULL, "CreateCacheRequest");
     if (creq) {
-        MockUiaCond cf = { g_muc_vtbl, 1, NULL, 0, 0, 0 };
+        MockUiaCond cf = { g_muc_vtbl, 1, NULL, 0, 0, 0, NULL, NULL, 0 };
+        MockUiaCond alt = { g_muc_vtbl, 1, NULL, 0, 0, 0, NULL, NULL, 0 };
         hr = ((fn_put_tf)(*(void ***)creq)[9])(creq, &cf);
         CHECK(hr == S_OK, "put_TreeFilter");
         LONG cf_before = cf.ref;
@@ -620,8 +640,25 @@ static void test_uiautomation(void)
         caught = seh_call(uia_seh_runner, &c_clone, &sn);
         CHECK(caught && sn.code == TEST_EXC, "Clone SEH caught");
         cf.raise_on_addref = 0;
+
+        /* Re-entrant put_TreeFilter during AddRef + SEH unwind inside fnode->release(): must release fp/fclone */
+        cf.reentrant_creq = creq; cf.reentrant_alt = &alt; cf.raise_on_release = 1;
+        sn.code = 0;
+        caught = seh_call(uia_seh_runner, &c_get, &sn);
+        CHECK(caught && sn.code == TEST_EXC, "get_TreeFilter fnode->release SEH caught");
+        CHECK(cf.ref == 1, "ComCacheRequest::get_TreeFilter fnode->release SEH zero ref leak (ref=%ld)", (long)cf.ref);
+
+        hr = ((fn_put_tf)(*(void ***)creq)[9])(creq, &cf);
+        CHECK(hr == S_OK, "re-install put_TreeFilter");
+        cf.reentrant_creq = creq; cf.reentrant_alt = &alt; cf.raise_on_release = 1;
+        sn.code = 0;
+        caught = seh_call(uia_seh_runner, &c_clone, &sn);
+        CHECK(caught && sn.code == TEST_EXC, "Clone fnode->release SEH caught");
+        CHECK(cf.ref == 1, "ComCacheRequest::Clone fnode->release SEH zero ref leak (ref=%ld)", (long)cf.ref);
+
         IUnknown_Release((IUnknown *)creq);
-        CHECK(cf.ref == cf_before - 1, "SIB-H16CB-29 ComCacheRequest SEH unwind zero ref leak (ref=%ld, expected %ld)", (long)cf.ref, (long)(cf_before - 1));
+        CHECK(cf.ref == cf_before - 1 && alt.ref == 1,
+              "SIB-H16CB-29 ComCacheRequest SEH unwind zero ref leak (cf=%ld alt=%ld)", (long)cf.ref, (long)alt.ref);
     }
 
     IUnknown_Release((IUnknown *)uia);
@@ -808,6 +845,7 @@ typedef struct {
     IUnknown *prop_unk;
     ULONG observed_rc;
     int raise_on_addref;
+    int raise_on_release;
 } MockPropUnk;
 static HRESULT WINAPI mpu_qi(IUnknown *s, REFIID i, void **o) { (void)i; InterlockedIncrement(&((MockPropUnk *)s)->ref); *o = s; return S_OK; }
 static ULONG WINAPI mpu_ar(IUnknown *s)
@@ -817,7 +855,16 @@ static ULONG WINAPI mpu_ar(IUnknown *s)
     if (m->raise_on_addref) RaiseException(TEST_EXC, 0, 0, NULL);
     return (ULONG)InterlockedIncrement(&m->ref);
 }
-static ULONG WINAPI mpu_rel(IUnknown *s) { return (ULONG)InterlockedDecrement(&((MockPropUnk *)s)->ref); }
+static ULONG WINAPI mpu_rel(IUnknown *s)
+{
+    MockPropUnk *m = (MockPropUnk *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&m->ref);
+    if (m->raise_on_release) {
+        m->raise_on_release = 0;
+        RaiseException(TEST_EXC, 0, 0, NULL);
+    }
+    return r;
+}
 static IUnknownVtbl g_mpu_vtbl = { mpu_qi, mpu_ar, mpu_rel };
 
 /* Mock ITfThreadMgrEventSink to check ThreadMgrImpl::Deactivate SelfPin */
@@ -857,13 +904,16 @@ struct msctf_es_state {
     ULONG ctx_base_rc;
 };
 
-struct prop_seh_ctx { ITfProperty *prop; TfEditCookie ec; ITfRange *rng; VARIANT *v; int is_get; };
+struct prop_seh_ctx { ITfProperty *prop; TfEditCookie ec; ITfRange *rng; VARIANT *v; int is_get; ITfContextOwnerServices *cos; IStream *stm; };
 static void prop_seh_runner(void *p)
 {
     struct prop_seh_ctx *c = (struct prop_seh_ctx *)p;
-    if (c->is_get) {
+    if (c->is_get == 1) {
         VARIANT out; VariantInit(&out);
         c->prop->lpVtbl->GetValue(c->prop, c->ec, c->rng, &out);
+    } else if (c->is_get == 2) {
+        TF_PERSISTENT_PROPERTY_HEADER_ACP hdr = {0};
+        c->cos->lpVtbl->Serialize(c->cos, c->prop, c->rng, &hdr, c->stm);
     } else {
         c->prop->lpVtbl->SetValue(c->prop, c->ec, c->rng, c->v);
     }
@@ -960,13 +1010,28 @@ static HRESULT WINAPI mes_do(ITfEditSession *s, TfEditCookie ec)
         CHECK(mpu.ref == ref_before - 1, "SIB-H16CB-29 PropertyImpl SEH unwind zero PropVarBox leak (ref=%ld vs %ld)", (long)mpu.ref, (long)(ref_before - 1));
         VariantClear(&vb);
 
-        /* 5. SIB-H16CB2-20: context_serialize_property guest-heap wire_buf */
+        /* 5. SIB-H16CB2-20: context_serialize_property guest-heap wire_buf + VariantClear unwind guard */
         ITfContextOwnerServices *cos = NULL;
         if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)ctx, &IID_ITfContextOwnerServices, (void **)&cos)) && cos) {
             TF_PERSISTENT_PROPERTY_HEADER_ACP hdr = {0};
             CheckWriteStream cws = { &g_cws_vtbl, 1, 0, 1 };
             hr = cos->lpVtbl->Serialize(cos, prop, rng, &hdr, (IStream *)&cws);
             CHECK(hr == S_OK && cws.writes > 0 && cws.all_guest_heap, "SIB-H16CB2-20 msctf Serialize staged wire_buf in guest heap (hr=0x%lx w=%d ok=%d)", (unsigned long)hr, cws.writes, cws.all_guest_heap);
+
+            /* VT_UNKNOWN whose Release unwinds during tt_VariantClear(&val) must free wire_buf via wire_guard */
+            MockPropUnk ser_u = { &g_mpu_vtbl, 1, NULL, 0, 0, 0 };
+            VARIANT vu; VariantInit(&vu);
+            vu.vt = VT_UNKNOWN; vu.punkVal = (IUnknown *)&ser_u;
+            hr = prop->lpVtbl->SetValue(prop, ec, rng, &vu);
+            CHECK(hr == S_OK, "SetValue VT_UNKNOWN for Serialize unwind");
+            ser_u.raise_on_release = 1;
+            struct prop_seh_ctx pser = { prop, ec, rng, NULL, 2, cos, (IStream *)&cws };
+            sn.code = 0;
+            caught = seh_call(prop_seh_runner, &pser, &sn);
+            CHECK(caught && sn.code == TEST_EXC, "SIB-H16CB2-20 Serialize VariantClear SEH caught");
+            CHECK(HeapValidate(GetProcessHeap(), 0, NULL), "ProcessHeap valid after Serialize VariantClear SEH");
+            prop->lpVtbl->Clear(prop, ec, rng);
+            CHECK(ser_u.ref == 1, "Serialize VariantClear SEH zero COM ref leak (ref=%ld)", (long)ser_u.ref);
             IUnknown_Release((IUnknown *)cos);
         }
         IUnknown_Release((IUnknown *)prop);
@@ -1372,6 +1437,13 @@ static void test_urlmon(void)
         CHECK(hr == S_OK && IsEqualGUID(&got, &clsid) && cbc.all_keys_guest_heap,
               "SIB-H16CB2-16 FindMediaTypeClass staged kBagKey in guest heap (hr=0x%lx ok=%d)",
               (unsigned long)hr, cbc.all_keys_guest_heap);
+        /* Non-bag fallback must still resolve built-in MIME type via GetClassFileOrMime */
+        CLSID got_html = {0}, ref_html = {0};
+        HRESULT hr_ref = pFMTC(NULL, "text/html", &ref_html, 0);
+        hr = pFMTC((IBindCtx *)&cbc, "text/html", &got_html, 0);
+        CHECK(hr == hr_ref && IsEqualGUID(&got_html, &ref_html),
+              "FindMediaTypeClass(pBC, text/html) matches non-pBC fallback (hr=0x%lx ref=0x%lx)",
+              (unsigned long)hr, (unsigned long)hr_ref);
         if (cbc.stored) IUnknown_Release(cbc.stored);
     }
 

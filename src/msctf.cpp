@@ -4548,7 +4548,7 @@ public:
     static void drain_prop_spans(std::vector<PropSpan> *drop)
     {
         if (!drop) return;
-        tt::UnwindUndo drop_guard(drop, [](void *p) { delete static_cast<std::vector<PropSpan> *>(p); });
+        tt::UnwindUndo drop_guard(drop, [](void *p) { drain_prop_spans(static_cast<std::vector<PropSpan> *>(p)); });
         while (!drop->empty()) {
             PropVarBox *vb = drop->back().val.release_box();
             auto *sh = drop->back().store.release_holder();
@@ -5071,11 +5071,11 @@ static HRESULT context_serialize_property(ContextImpl *ctx, ITfProperty_ *pProp,
             wire_buf[wire_len++] = (BYTE)(u >> 8);
         }
     }
-    tt_VariantClear(&val);
     ULONG written = 0;
     HRESULT whr = S_OK;
     {
         tt::UnwindUndo wire_guard(wire_buf, tt_heap_free);
+        tt_VariantClear(&val);
         {
             tt::AppCall app;
             whr = ((ISeqStream_ *)pStream)->Write(wire_buf, (ULONG)wire_len, &written);

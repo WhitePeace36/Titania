@@ -5967,6 +5967,10 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         ComPin<IInternetProtocol_um> sp_fp(tt::ComBoxNode<IInternetProtocol_um>::adopt(fp));
         if (!sp_fp) return false;
 
+        GuestBuf gmime;
+        WCHAR *gmime_w = gmime.set_w(mime_u16);
+        if (!gmime_w) return false;
+
         auto *shim = new (std::nothrow) FilterProtocolShim(this);
         if (!shim) return false;
 
@@ -6007,9 +6011,6 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         PROTOCOLFILTERDATA_um pfd = {};
         pfd.cbSize = sizeof(pfd);
         pfd.pProtocol = static_cast<IInternetProtocol_um *>(shim);
-        GuestBuf gmime;
-        WCHAR *gmime_w = gmime.set_w(mime_u16);
-        if (!gmime_w) return false;
         { tt::AppCall app; hr = sp_fp->Start(gmime_w, shim->sink_iface(), &bi_to_, PI_FILTER_MODE_ | PI_FORCE_ASYNC_, (ULONG_PTR)&pfd); }
         if (FAILED(hr)) {
             ComPin<IInternetProtocol_um> drop_fp;
@@ -6431,6 +6432,13 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         ComPin<IInternetBindInfo_um> sp_bi(tt::ComBoxNode<IInternetBindInfo_um>::adopt(pOIBindInfo));
         if ((agg_unk && !sp_agg) || !sp_proto || !sp_sink || !sp_bi) return E_OUTOFMEMORY_;
 
+        GuestBuf gu, gclsid;
+        if (!gu.set_w(u)) return E_OUTOFMEMORY_;
+        {
+            std::u16string clsid_str = tt_guid_format_w(clsid);
+            if (!gclsid.set_w(clsid_str)) return E_OUTOFMEMORY_;
+        }
+
         ComPin<tt::IUnknown> old_agg;
         ComPin<IInternetProtocol_um> old_in;
         ComPin<IInternetProtocolSink_um> old_s;
@@ -6449,15 +6457,8 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         aborted_ = false;
         pr = prio_;
         pthread_mutex_unlock(&mu_);
-        old_in.reset(); old_agg.reset(); old_s.reset(); old_bi.reset();
-
-        GuestBuf gu, gclsid;
-        if (!gu.set_w(u)) return E_OUTOFMEMORY_;
         std::u16string().swap(u);
-        {
-            std::u16string clsid_str = tt_guid_format_w(clsid);
-            if (!gclsid.set_w(clsid_str)) return E_OUTOFMEMORY_;
-        }
+        old_in.reset(); old_agg.reset(); old_s.reset(); old_bi.reset();
         if (tt_probe_com_slots(pOIProtSink, { 4 }, false)) {
             tt::AppCall app;
             pOIProtSink->ReportProgress(20 /* BINDSTATUS_PROTOCOLCLASSID */, gclsid.w());
@@ -10242,7 +10243,10 @@ static bool resolve_pluggable_security_url(const std::u16string &in_url, DWORD p
                                                 gbuf.w(), cap, &got, 0); }
         if (hr == S_FALSE && got > cap && got <= 65536) {
             cap = got;
-            if (!gbuf.alloc((size_t)(cap + 1) * sizeof(WCHAR))) break;
+            if (!gbuf.alloc((size_t)(cap + 1) * sizeof(WCHAR))) {
+                read_guest_wstr(gcur.w(), cur);
+                break;
+            }
             memset(gbuf.p, 0, (size_t)(cap + 1) * sizeof(WCHAR));
             tt::AppCall app;
             hr = pinfo->ParseUrl(gcur.w(), 3 /* PARSE_SECURITY_URL */, 0,
@@ -12860,7 +12864,7 @@ static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *sz
                 }
             }
         }
-        low.assign(low_a);
+        if (!read_guest_astr(low_a, low)) return E_POINTER;
     }
     {
         pthread_mutex_lock(&g_urlmon_ext_lock);
@@ -12873,7 +12877,7 @@ static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *sz
         }
         pthread_mutex_unlock(&g_urlmon_ext_lock);
     }
-    std::u16string wtype = tt_ascii_to_u16(type_s.c_str());
+    std::u16string wtype = tt_ascii_to_u16(low.c_str());
     return tt_GetClassFileOrMime(pBC, nullptr, nullptr, 0, (const WCHAR *)wtype.c_str(), 0, pclsID);
 }
 

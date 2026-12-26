@@ -3919,7 +3919,9 @@ public:
             tt::UnwindUndo f_undo(fnode, unref_filter_node);
             if (tt::com_addref_safe(fnode->ptr)) fclone = fnode->ptr;
             f_undo.end();
+            tt::UnwindUndo fc_undo(fclone, uia_unwind_release);
             fnode->release();
+            fc_undo.end();
         }
         ComCacheRequest *c = new (std::nothrow) ComCacheRequest(fclone);
         if (!c) { tt::com_release_safe(fclone); return E_OUTOFMEMORY; }
@@ -3963,7 +3965,9 @@ public:
             IUIAutomationCondition_ *fp = fnode->ptr;
             bool ok = tt::com_addref_safe(fp);
             f_undo.end();
+            tt::UnwindUndo fp_undo(ok ? fp : nullptr, uia_unwind_release);
             fnode->release();
+            fp_undo.end();
             if (ok && !uia_poke(f, fp)) { tt::com_release_safe(fp); return E_POINTER; }
         }
         return S_OK;
