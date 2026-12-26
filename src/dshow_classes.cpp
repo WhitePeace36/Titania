@@ -3370,12 +3370,24 @@ struct DsRefPtr {
         if (old && __atomic_sub_fetch(&old->refs_, 1, __ATOMIC_ACQ_REL) == 0) delete old;
     }
     void swap(DsRefPtr &o) noexcept { T *t = p; p = o.p; o.p = t; }
+    T *detach() noexcept { T *r = p; p = nullptr; return r; }
     T *get() const noexcept { return p; }
     T *operator->() const noexcept { return p; }
     T &operator*() const noexcept { return *p; }
     explicit operator bool() const noexcept { return p != nullptr; }
     bool operator==(const DsRefPtr &o) const noexcept { return p == o.p; }
 };
+
+template <class T> T *hold_dsref(tt::CallRefs &refs, DsRefPtr<T> &&r)
+{
+    T *raw = r.detach();
+    if (!raw) return nullptr;
+    refs.hold(raw, [](void *x) {
+        auto *p = static_cast<T *>(x);
+        if (__atomic_sub_fetch(&p->refs_, 1, __ATOMIC_ACQ_REL) == 0) delete p;
+    });
+    return raw;
+}
 
 struct ColorConvState {
     LONG refs_ = 1;
@@ -9680,6 +9692,9 @@ public:
 HRESULT AMStreamPin::receive_audio(IMediaSample_ *ms)
 {
     if (!ms || !tt_probe_com_slots(ms, { 3, 4, 5, 11 })) return E_POINTER;
+    tt::CallRefs self_pin;
+    AddRef();
+    self_pin.hold(this);
     BYTE *p = nullptr;
     HRESULT hr = E_FAIL;
     REFERENCE_TIME st = 0, en = 0;
@@ -9720,8 +9735,13 @@ static void ddas_release(DDAllocatorSample *ddas);
 
 HRESULT AMStreamPin::receive_video(IMediaSample_ *ms)
 {
+    if (!ms || !tt_probe_com_slots(ms, { 5 })) return E_POINTER;
+    tt::CallRefs self_pin;
+    AddRef();
+    self_pin.hold(this);
     REFERENCE_TIME st = 0, en = 0;
-    HRESULT thr = ms->GetTime(&st, &en);
+    HRESULT thr;
+    { tt::AppCall ac; thr = ms->GetTime(&st, &en); }
     if (DDAllocatorSample *ddas = acquire_own_ddas(ms)) {
         pthread_mutex_lock(lock_);
         bool stopped = state_ == State_Stopped;
@@ -10954,11 +10974,15 @@ public:
             auto *ms = new (std::nothrow) DDAllocatorSample(ds, (BYTE *)ddsd.lpSurface, sz, &mt, expose_mt);
             ds::mt_free(&mt);
             if (!ms) return abort_lock(E_OUTOFMEMORY);
+            if (!tt_poke(out, static_cast<IMediaSample_ *>(ms))) {
+                ms->ds_ = nullptr;
+                ms->Release();
+                return abort_lock(E_POINTER);
+            }
             ds->locked_ptr_ = nullptr;
             u_unlock.end();
             u_state.end();
             ds_ref.give(ds);
-            *out = ms;
             return S_OK;
         }
         HRESULT WINAPI ReleaseBuffer(IMediaSample_ *) override { return S_OK; }
@@ -11574,19 +11598,34 @@ public:
         for (auto &w : snap) w->cancelled = true;
         return snap;
     }
-    static void cancel_waiters_unlocked(const std::vector<DsRefPtr<Waiter>> &snap)
+    static void cancel_waiters_unlocked(std::vector<DsRefPtr<Waiter>> &&snap)
     {
-        for (const auto &w : snap) {
-            if (w->clock && w->cookie) { tt::AppCall ac; w->clock->Unadvise(w->cookie); }
-            if (w->ev && ds::w32.SetEvent) ds::w32.SetEvent(w->ev);
+        if (snap.empty()) return;
+        tt::CallRefs refs;
+        auto *list = new (std::nothrow) std::vector<Waiter *>();
+        if (list) {
+            refs.hold(list, [](void *p) { delete static_cast<std::vector<Waiter *> *>(p); });
+            list->reserve(snap.size());
+        }
+        for (auto &w : snap) {
+            Waiter *raw = hold_dsref(refs, std::move(w));
+            if (list && raw) list->push_back(raw);
+        }
+        std::vector<DsRefPtr<Waiter>>().swap(snap);
+        if (list) {
+            for (Waiter *w : *list) {
+                if (w->clock && w->cookie && tt_probe_com_slots(w->clock.get(), { 6 })) { tt::AppCall ac; w->clock->Unadvise(w->cookie); }
+                if (w->ev && ds::w32.SetEvent) ds::w32.SetEvent(w->ev);
+            }
         }
     }
 
     ~MediaStreamFilterImpl()
     {
         inner_addref();   /* an AddRef and Release of the program's streams below do not reach 0 again (bug: deleted twice) */
-        cancel_waiters_unlocked(waiters_);
-        waiters_.clear();
+        std::vector<DsRefPtr<Waiter>> w;
+        w.swap(waiters_);
+        cancel_waiters_unlocked(std::move(w));
         for (auto &s : streams_) if (s) s->JoinFilter(nullptr);
         streams_.clear();
         clock_.reset();
@@ -11649,7 +11688,7 @@ public:
         snap = take_waiters_locked();
         pthread_mutex_unlock(&lock_);
         for (auto &s : ssnap) s->SetState(State_Stopped);
-        cancel_waiters_unlocked(snap);
+        cancel_waiters_unlocked(std::move(snap));
         return S_OK;
     }
     HRESULT WINAPI Pause() override
@@ -12006,6 +12045,7 @@ public:
         });
         IReferenceClock_ *clk = nullptr;
         if (!hold_shared(self_pin, std::move(c), &clk)) return E_OUTOFMEMORY;
+        if (!tt_probe_com_slots(clk, { 4, 6 })) return E_POINTER;
         DWORD_PTR cookie = 0;
         HRESULT hr;
         { tt::AppCall ac; hr = clk->AdviseTime(wait_time, offset, ev, &cookie); }
@@ -12037,7 +12077,7 @@ public:
         if (cancel_eos) --eos_count_;
         snap = take_waiters_locked();
         pthread_mutex_unlock(&lock_);
-        cancel_waiters_unlocked(snap);
+        cancel_waiters_unlocked(std::move(snap));
         return S_OK;
     }
     HRESULT WINAPI EndOfStream() override
@@ -13152,37 +13192,53 @@ public:
         HRESULT WINAPI Read(const WCHAR *name, VARIANT *var, tt::IUnknown *) override
         {
             if (!name || !var || !tt_mem_writable(var, sizeof(*var))) return E_POINTER;
-            std::u16string key;
-            if (!safe_read_wstr(name, 256, &key)) return E_POINTER;
+            tt::CallRefs refs;
+            AddRef();
+            refs.hold(this);
             DsRefPtr<OwnedVar> cur;
             {
+                std::u16string key;
+                if (!safe_read_wstr(name, 256, &key)) return E_POINTER;
                 tt::ScopedLock l(pin_->filter_->lock_);
                 auto it = props_.find(key);
                 if (it == props_.end()) return E_INVALIDARG;
                 cur = it->second;
             }
-            return tt_VariantCopy(var, &cur->v);
+            OwnedVar *cur_raw = hold_dsref(refs, std::move(cur));
+            return tt_VariantCopy(var, &cur_raw->v);
         }
         HRESULT WINAPI Write(const WCHAR *name, VARIANT *var) override
         {
             if (!name || !var || !tt_mem_readable(var, sizeof(*var))) return E_POINTER;
-            std::u16string key;
-            if (!safe_read_wstr(name, 256, &key)) return E_POINTER;
-            DsRefPtr<OwnedVar> nv(new (std::nothrow) OwnedVar());
-            if (!nv) return E_OUTOFMEMORY;
-            HRESULT hr = tt_VariantCopy(&nv->v, var);
+            tt::CallRefs refs;
+            AddRef();
+            refs.hold(this);
+            auto *key = new (std::nothrow) std::u16string();
+            if (!key) return E_OUTOFMEMORY;
+            refs.hold(key, [](void *p) { delete static_cast<std::u16string *>(p); });
+            if (!safe_read_wstr(name, 256, key)) return E_POINTER;
+            OwnedVar *nv_raw = new (std::nothrow) OwnedVar();
+            if (!nv_raw) return E_OUTOFMEMORY;
+            refs.hold(nv_raw, [](void *x) {
+                auto *v = static_cast<OwnedVar *>(x);
+                if (__atomic_sub_fetch(&v->refs_, 1, __ATOMIC_ACQ_REL) == 0) delete v;
+            });
+            HRESULT hr = tt_VariantCopy(&nv_raw->v, var);
             if (hr < 0) return hr;
             DsRefPtr<OwnedVar> old;
             {
                 tt::ScopedLock l(pin_->filter_->lock_);
-                auto it = props_.find(key);
+                refs.give(nv_raw);
+                DsRefPtr<OwnedVar> nv(nv_raw);
+                auto it = props_.find(*key);
                 if (it != props_.end()) {
                     old = std::move(it->second);
                     it->second = std::move(nv);
                 } else {
-                    props_.emplace(std::move(key), std::move(nv));
+                    props_.emplace(std::move(*key), std::move(nv));
                 }
             }
+            hold_dsref(refs, std::move(old));
             return S_OK;
         }
     };
@@ -14296,8 +14352,8 @@ public:
                     if (ok && pCategory && !pin_matches_category(p, want_cat)) ok = false;
                     if (ok && pType && !pin_matches_type(p, want_type)) ok = false;
                     if (ok && idx++ == num) {
+                        if (!tt_poke(ppPin, p)) return E_POINTER;
                         refs.give(p);
-                        *ppPin = p;
                         return S_OK;
                     }
                 }
@@ -14423,6 +14479,9 @@ public:
     HRESULT WINAPI SetLength(DWORD cbLength) override
     {
         if (!sample_ || !tt_probe_com_slots(sample_, { 4 })) return E_UNEXPECTED;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         LONG max_sz;
         { tt::AppCall app; max_sz = sample_->GetSize(); }
         if (max_sz < 0 || cbLength > (DWORD)max_sz) return E_INVALIDARG;
@@ -14435,8 +14494,8 @@ public:
         if (!sample_ || !tt_probe_com_slots(sample_, { 4 })) { *pcbMaxLength = 0; return E_UNEXPECTED; }
         LONG sz;
         { tt::AppCall app; sz = sample_->GetSize(); }
-        *pcbMaxLength = sz > 0 ? (DWORD)sz : 0;
-        return S_OK;
+        DWORD v = sz > 0 ? (DWORD)sz : 0;
+        return tt_poke(pcbMaxLength, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetBufferAndLength(BYTE **ppBuffer, DWORD *pcbLength) override
     {
@@ -14446,15 +14505,16 @@ public:
         if (ppBuffer) *ppBuffer = nullptr;
         if (pcbLength) *pcbLength = 0;
         if (!sample_) return E_UNEXPECTED;
+        DWORD len = len_;
         if (ppBuffer) {
             if (!tt_probe_com_slots(sample_, { 3 })) return E_UNEXPECTED;
             BYTE *ptr = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = sample_->GetPointer(&ptr); }
             if (hr < 0) return hr;
-            *ppBuffer = ptr;
+            if (!tt_poke(ppBuffer, ptr)) return E_POINTER;
         }
-        if (pcbLength) *pcbLength = len_;
+        if (pcbLength && !tt_poke(pcbLength, len)) return E_POINTER;
         return S_OK;
     }
     DWORD length() const { return len_; }
@@ -18595,14 +18655,32 @@ public:
         if (!out) return E_POINTER;
         if (n > 1 && !got) return E_POINTER;
         if (n > 0 && (n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
+        auto *buf = new (std::nothrow) std::vector<CONNECTDATA_wmp>();
+        if (!buf) return E_OUTOFMEMORY;
+        self_pin.hold(buf, [](void *p) { delete static_cast<std::vector<CONNECTDATA_wmp> *>(p); });
+        tt::CallRefs out_refs;
         ULONG k = 0;
         while (k < n && pos_ < items_.size()) {
-            out[k].dwCookie = items_[pos_].first;
-            out[k].pUnk = items_[pos_].second.get();
-            if (out[k].pUnk) tt::com_addref_safe(out[k].pUnk);
-            ++pos_; ++k;
+            CONNECTDATA_wmp cd{};
+            cd.dwCookie = items_[pos_].first;
+            tt::IUnknown *u = items_[pos_].second.get();
+            ++pos_;
+            if (u) {
+                if (tt::com_addref_safe(u))
+                    out_refs.hold(u, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                else
+                    u = nullptr;
+            }
+            cd.pUnk = u;
+            buf->push_back(cd);
+            ++k;
         }
-        if (got) *got = k;
+        if (k > 0 && !tt_poke_copy(out, buf->data(), (size_t)k * sizeof(*out))) return E_POINTER;
+        if (got && !tt_poke(got, k)) return E_POINTER;
+        for (const auto &cd : *buf) if (cd.pUnk) out_refs.give(cd.pUnk);
         return k == n ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG n) override
@@ -18705,22 +18783,34 @@ public:
         if (!pUnkSink || !tt_probe_com_iface(pUnkSink, 3, true)) return E_POINTER;
         if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(*pdwCookie))) return E_POINTER;
         *pdwCookie = 0;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
+        GUID iid = iid_;
         tt::IUnknown *sink = nullptr;   /* L9: sink must support iid_ (or IDispatch for _WMPOCXEvents dispinterface) */
         HRESULT qhr;
-        { tt::AppCall app; qhr = pUnkSink->QueryInterface(iid_, (void **)&sink); }
+        { tt::AppCall app; qhr = pUnkSink->QueryInterface(iid, (void **)&sink); }
         if (qhr < 0 || !sink) {
-            if (!(iid_ == IID__WMPOCXEvents_)) return CONNECT_E_CANNOTCONNECT_;
+            if (!(iid == IID__WMPOCXEvents_)) return CONNECT_E_CANNOTCONNECT_;
             { tt::AppCall app; qhr = pUnkSink->QueryInterface(IID_IDispatch_, (void **)&sink); }
             if (qhr < 0 || !sink) return CONNECT_E_CANNOTCONNECT_;
         }
         if (!tt_probe_com_iface(sink, 3, true)) return CONNECT_E_CANNOTCONNECT_;
         auto sp = make_com_shared(sink, false);
+        if (!sp) { tt::com_release_safe(sink); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&lock_);
         if (!next_cookie_) next_cookie_ = 1;   /* 0 is no cookie */
         DWORD cookie = next_cookie_++;
         sinks_[cookie] = std::move(sp);
         pthread_mutex_unlock(&lock_);
-        *pdwCookie = cookie;
+        if (!tt_poke(pdwCookie, cookie)) {
+            std::shared_ptr<tt::IUnknown> removed;
+            pthread_mutex_lock(&lock_);
+            auto it = sinks_.find(cookie);
+            if (it != sinks_.end()) { removed = std::move(it->second); sinks_.erase(it); }
+            pthread_mutex_unlock(&lock_);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD dwCookie) override

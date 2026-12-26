@@ -83,7 +83,7 @@ template <class T> struct ComBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             T *p = ptr;
             delete this;
-            if (p) { tt::AppCall app; p->Release(); }
+            tt::com_release_safe(p);
         }
     }
 };
@@ -113,12 +113,13 @@ public:
         }
         return *this;
     }
+    ComBox<T> *take_box() { ComBox<T> *r = b_; b_ = nullptr; return r; }
     static bool adopt(T *p, ComRef &out)
     {
         out.reset();
         if (!p) return true;
         ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) { { tt::AppCall app; p->Release(); } return false; }
+        if (!b) { tt::com_release_safe(p); return false; }
         out.b_ = b;
         return true;
     }
@@ -128,7 +129,7 @@ public:
         if (!p) return true;
         ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
         if (!b) return false;
-        { tt::AppCall app; p->AddRef(); }
+        tt::com_addref_safe(p);
         out.b_ = b;
         return true;
     }
@@ -136,8 +137,43 @@ public:
     T *get() const { return b_ ? b_->ptr : nullptr; }
     explicit operator bool() const { return b_ && b_->ptr; }
     void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
-    T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
+    T *export_ref() const { T *p = get(); tt::com_addref_safe(p); return p; }
 };
+
+template <class T> T *hold_comref(tt::CallRefs &refs, ComRef<T> &&r)
+{
+    ComBox<T> *b = r.take_box();
+    if (!b) return nullptr;
+    refs.hold(b, [](void *p) { static_cast<ComBox<T> *>(p)->drop(); });
+    return b->ptr;
+}
+template <class T> std::vector<T *> *hold_comrefs(tt::CallRefs &refs, std::vector<ComRef<T>> &v)
+{
+    auto *out = new (std::nothrow) std::vector<T *>();
+    if (out) {
+        refs.hold(out, [](void *p) { delete static_cast<std::vector<T *> *>(p); });
+        out->reserve(v.size());
+    }
+    for (auto &r : v) {
+        T *p = hold_comref(refs, std::move(r));
+        if (out && p) out->push_back(p);
+    }
+    std::vector<ComRef<T>>().swap(v);
+    return out;
+}
+template <class T> HRESULT poke_comref(ComRef<T> &&r, T **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    tt::CallRefs refs;
+    T *p = hold_comref(refs, std::move(r));
+    if (p) {
+        if (!tt::com_addref_safe(p)) return E_FAIL;
+        if (!tt_poke(out, p)) { tt::com_release_safe(p); return E_POINTER; }
+    } else {
+        if (!tt_poke(out, static_cast<T *>(nullptr))) return E_POINTER;
+    }
+    return S_OK;
+}
 
 class TypeHandler final : public tt::Com<TypeHandler, IMFMediaTypeHandler_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -157,21 +193,25 @@ public:
         if (closest) *closest = nullptr;
         if (!type) return E_POINTER;
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
+        tt::CallRefs refs;
         std::vector<ComRef<IMFMediaType_>> snap;
         { tt::ScopedLock l(lock_); snap = types_; }
-        for (const auto &t : snap) {
-            DWORD f = 0;
-            if (!tt_probe_com_iface(t.get(), 36, true)) continue;
-            HRESULT ehr;
-            { tt::AppCall app; ehr = t.get()->IsEqual(type, &f); }
-            if (ehr >= 0 && (f & 7) == 7) return S_OK;   /* major type, subtype and format data */
+        auto *types_p = hold_comrefs(refs, snap);
+        if (types_p) {
+            for (IMFMediaType_ *t : *types_p) {
+                DWORD f = 0;
+                if (!tt_probe_com_iface(t, 36, true)) continue;
+                HRESULT ehr;
+                { tt::AppCall app; ehr = t->IsEqual(type, &f); }
+                if (ehr >= 0 && (f & 7) == 7) return S_OK;   /* major type, subtype and format data */
+            }
         }
         return MF_E_INVALIDMEDIATYPE;
     }
     HRESULT WINAPI GetMediaTypeCount(DWORD *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; DWORD c; { tt::ScopedLock l(lock_); c = (DWORD)types_.size(); } *n = c; return S_OK; }
     HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
         ComRef<IMFMediaType_> snap;
         {
@@ -179,13 +219,15 @@ public:
             if (i >= types_.size()) return MF_E_NO_MORE_TYPES;
             snap = types_[i];
         }
-        *type = snap.export_ref();
-        return S_OK;
+        return poke_comref(std::move(snap), type);
     }
     HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *type) override
     {
         if (!type) return E_POINTER;
         if (!tt_probe_com_iface(type, 11, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         ComRef<IMFMediaType_> next, old;
         if (!ComRef<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
         {
@@ -197,7 +239,7 @@ public:
     }
     HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **type) override
     {
-        if (!type) return E_POINTER;
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
         ComRef<IMFMediaType_> snap;
         {
@@ -205,21 +247,22 @@ public:
             snap = current_;
         }
         if (!snap) return MF_E_NOT_INITIALIZED;
-        *type = snap.export_ref();
-        return S_OK;
+        return poke_comref(std::move(snap), type);
     }
     HRESULT WINAPI GetMajorType(GUID *major) override
     {
         if (!major) return E_POINTER;
+        tt::CallRefs refs;
         ComRef<IMFMediaType_> snap;
         {
             tt::ScopedLock l(lock_);
             snap = current_ ? current_ : (types_.empty() ? ComRef<IMFMediaType_>() : types_[0]);
         }
-        if (!snap) return MF_E_ATTRIBUTENOTFOUND;
-        if (!tt_probe_com_iface(snap.get(), 11, true)) return E_INVALIDARG;
+        IMFMediaType_ *s = hold_comref(refs, std::move(snap));
+        if (!s) return MF_E_ATTRIBUTENOTFOUND;
+        if (!tt_probe_com_iface(s, 11, true)) return E_INVALIDARG;
         tt::AppCall app;
-        return snap.get()->GetGUID(MF_MT_MAJOR_TYPE, major);
+        return s->GetGUID(MF_MT_MAJOR_TYPE, major);
     }
 };
 
@@ -405,15 +448,19 @@ HRESULT end_count(IMFAsyncResult_ *r, ULONG *n)
     if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
     *n = 0;
     if (!tt_probe_com_iface(r, 8, true)) return E_INVALIDARG;
+    tt::CallRefs refs;
     tt::IUnknown *o = nullptr;
     HRESULT ghr;
     { tt::AppCall app; ghr = r->GetObject(&o); }
     if (ghr < 0 || !o) return E_INVALIDARG;
+    refs.hold(o, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     ByteCount *c = ByteCount::try_acquire(o);
-    if (tt_probe_com_iface(o, 3, true)) { tt::AppCall app; o->Release(); }
+    if (c) refs.hold(c);
+    refs.undo(o);
     if (!c) return E_INVALIDARG;
-    *n = c->n;
-    c->Release();
+    ULONG val = c->n;
+    refs.undo(c);
+    if (!tt_poke(n, val)) return E_POINTER;
     tt::AppCall app;
     return r->GetStatus();
 }
@@ -1740,6 +1787,9 @@ public:
     HRESULT open(const char *url, IMFByteStream_ *bs)
     {
         if (!tt_av_load()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        tt::CallRefs self_pin;
+        grab_ref();
+        self_pin.hold(this);
         if (url) url_ = url;
         if (bs && !tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
         if (bs && !ComRef<IMFByteStream_>::retain(bs, bytes_)) return E_OUTOFMEMORY;
@@ -2637,9 +2687,12 @@ static HRESULT create_source(const char *url, IMFByteStream_ *bs, IMFMediaSource
 {
     MediaSource *src = new (std::nothrow) MediaSource;
     if (!src) return E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    refs.hold(src, [](void *p) { auto *s = static_cast<MediaSource *>(p); s->Shutdown(); s->Release(); });
     HRESULT hr = src->open(url, bs);
-    if (hr < 0) { src->Shutdown(); src->Release(); return hr; }
+    if (hr < 0) return hr;
     for (auto *s : src->streams_) s->source = src;
+    refs.give(src);
     *out = src;
     return S_OK;
 }
@@ -2651,6 +2704,8 @@ bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
     HRESULT qhr;
     { tt::AppCall app; qhr = source->QueryInterface(IID_TtMediaSource, (void **)&o); }
     if (qhr < 0 || !o) return false;
+    tt::CallRefs refs;
+    refs.hold(o);
     MediaSource *src = o->self;
     ComRef<IMFByteStream_> snap_bs;
     std::string snap_url;
@@ -2664,10 +2719,13 @@ bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
         }
     }
     if (ok) {
-        if (snap_bs) *bs = snap_bs.export_ref();
-        else *url = strdup(snap_url.c_str());
+        IMFByteStream_ *bsp = hold_comref(refs, std::move(snap_bs));
+        if (bsp) {
+            if (tt::com_addref_safe(bsp)) *bs = bsp;
+        } else {
+            *url = strdup(snap_url.c_str());
+        }
     }
-    o->Release();
     return ok;
 }
 #else
@@ -2823,6 +2881,7 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
         attrs->Release();
     }
 
+    tt::CallRefs refs;
     std::vector<ComRef<IMFActivate_>> matches;
     {
         tt::ScopedLock l(local_handlers_lock);
@@ -2837,18 +2896,19 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
             if (ok) matches.push_back(h.activate);
         }
     }
+    auto *acts_p = hold_comrefs(refs, matches);
 
     QWORD start_pos = 0;
     bool have_pos = false;
     { tt::AppCall app; have_pos = bs->GetCurrentPosition(&start_pos) >= 0; }
     bool tried = false;
     HRESULT hr = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-    for (const auto &act : matches) {
+    if (acts_p) for (IMFActivate_ *act : *acts_p) {
         if (hr < 0) {
             if (tried && have_pos) { tt::AppCall app; bs->SetCurrentPosition(start_pos); }
             IMFByteStreamHandler_ *h = nullptr;
             HRESULT act_hr;
-            { tt::AppCall app; act_hr = act.get()->ActivateObject(IID_IMFByteStreamHandler, (void **)&h); }
+            { tt::AppCall app; act_hr = act->ActivateObject(IID_IMFByteStreamHandler, (void **)&h); }
             if (act_hr >= 0 && tt_probe_com_iface(h, 7, true)) {
                 tried = true;
                 SyncResolveCallback *cb = new (std::nothrow) SyncResolveCallback;
@@ -2890,6 +2950,7 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
     size_t slen = 0;
     if (!extract_url_scheme(url, &scheme, &slen)) return MF_E_UNSUPPORTED_SCHEME;
 
+    tt::CallRefs refs;
     std::vector<ComRef<IMFActivate_>> matches;
     {
         tt::ScopedLock l(local_handlers_lock);
@@ -2899,13 +2960,14 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
                 matches.push_back(h.activate);
         }
     }
+    auto *acts_p = hold_comrefs(refs, matches);
 
     HRESULT hr = MF_E_UNSUPPORTED_SCHEME;
-    for (const auto &act : matches) {
+    if (acts_p) for (IMFActivate_ *act : *acts_p) {
         if (hr < 0) {
             IMFSchemeHandler_ *sh = nullptr;
             HRESULT act_hr;
-            { tt::AppCall app; act_hr = act.get()->ActivateObject(IID_IMFSchemeHandler, (void **)&sh); }
+            { tt::AppCall app; act_hr = act->ActivateObject(IID_IMFSchemeHandler, (void **)&sh); }
             if (act_hr >= 0 && tt_probe_com_iface(sh, 6, true)) {
                 SyncResolveCallback *cb = new (std::nothrow) SyncResolveCallback;
                 if (!cb) { { tt::AppCall app; sh->Release(); } return E_OUTOFMEMORY; }

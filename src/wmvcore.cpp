@@ -31,6 +31,7 @@
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -1928,6 +1929,7 @@ public:
 
 /* ---- IWMProfile3 shared implementation (reader tear-off or standalone) ---- */
 class ProfileImpl {
+    tt::IUnknown *self_;
     WmCore *c_;
     pthread_mutex_t plock_ = PTHREAD_MUTEX_INITIALIZER;
     int version_ = 0x90000;
@@ -1949,7 +1951,7 @@ class ProfileImpl {
         return hr >= 0 ? n : 0;
     }
 public:
-    explicit ProfileImpl(WmCore *c, int ver = 0x90000) : c_(c), version_(ver) {}
+    explicit ProfileImpl(tt::IUnknown *self, WmCore *c, int ver = 0x90000) : self_(self), c_(c), version_(ver) {}
     ~ProfileImpl()
     {
         std::vector<tt::ComBoxNode<IWMStreamConfig_> *> ds;
@@ -2072,6 +2074,8 @@ public:
         if (!tt_mem_writable(config, sizeof(*config))) return E_POINTER;
         *config = nullptr;
         tt::CallRefs refs;
+        self_->AddRef();
+        refs.hold(self_);
         auto *snap = new (std::nothrow) std::vector<tt::ComBoxNode<IWMStreamConfig_> *>();
         if (!snap) return E_OUTOFMEMORY;
         refs.hold(snap, [](void *x) { delete static_cast<std::vector<tt::ComBoxNode<IWMStreamConfig_> *> *>(x); });
@@ -2117,6 +2121,8 @@ public:
     {
         if (!n || n > 63) return E_INVALIDARG;
         tt::CallRefs refs;
+        self_->AddRef();
+        refs.hold(self_);
         auto *snap = new (std::nothrow) std::vector<tt::ComBoxNode<IWMStreamConfig_> *>();
         if (!snap) return E_OUTOFMEMORY;
         refs.hold(snap, [](void *x) { delete static_cast<std::vector<tt::ComBoxNode<IWMStreamConfig_> *> *>(x); });
@@ -2156,12 +2162,18 @@ public:
     HRESULT remove_stream(IWMStreamConfig_ *cfg)
     {
         if (!cfg || !tt_probe_com_iface(cfg, 14, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        self_->AddRef();
+        self_pin.hold(self_);
         WORD n = stream_num_of(cfg);
         return n ? remove_stream_by_number(n) : NS_E_NO_STREAM;
     }
     HRESULT add_stream(IWMStreamConfig_ *cfg)
     {
         if (!cfg || !tt_probe_com_iface(cfg, 14, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        self_->AddRef();
+        self_pin.hold(self_);
         auto *box = tt::ComBoxNode<IWMStreamConfig_>::retain(cfg);
         if (!box) return E_OUTOFMEMORY;
         tt::ScopedLock l(plock_);
@@ -2171,6 +2183,9 @@ public:
     HRESULT reconfig_stream(IWMStreamConfig_ *cfg)
     {
         if (!cfg || !tt_probe_com_iface(cfg, 14, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        self_->AddRef();
+        self_pin.hold(self_);
         WORD n = stream_num_of(cfg);
         if (!n) return E_INVALIDARG;
         HRESULT hr = remove_stream_by_number(n);
@@ -2203,6 +2218,9 @@ public:
     HRESULT add_mutex(tt::IUnknown *me)
     {
         if (!me || !tt_probe_com_iface(me, 3, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        self_->AddRef();
+        self_pin.hold(self_);
         auto *b = tt::ComBoxNode<tt::IUnknown>::retain(me);
         if (!b) return E_OUTOFMEMORY;
         tt::ScopedLock l(plock_); mutexes_.push_back(b);
@@ -2246,6 +2264,9 @@ public:
     HRESULT add_bw(tt::IUnknown *bs)
     {
         if (!bs || !tt_probe_com_iface(bs, 3, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        self_->AddRef();
+        self_pin.hold(self_);
         auto *b = tt::ComBoxNode<tt::IUnknown>::retain(bs);
         if (!b) return E_OUTOFMEMORY;
         tt::ScopedLock l(plock_); bw_shares_.push_back(b);
@@ -2286,6 +2307,9 @@ public:
     HRESULT set_prio(tt::IUnknown *sp)
     {
         if (!sp || !tt_probe_com_iface(sp, 3, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        self_->AddRef();
+        self_pin.hold(self_);
         auto *b = tt::ComBoxNode<tt::IUnknown>::retain(sp);
         if (!b) return E_OUTOFMEMORY;
         tt::ComBoxNode<tt::IUnknown> *old = nullptr;
@@ -2313,6 +2337,8 @@ public:
         if (!ms_dur) { *n = 0; return S_OK; }
         uint64_t total_bps = 0;
         tt::CallRefs refs;
+        self_->AddRef();
+        refs.hold(self_);
         std::vector<tt::ComBoxNode<IWMStreamConfig_> *> snap;
         std::vector<WORD> rem;
         {
@@ -2349,7 +2375,7 @@ public:
 class Profile final : public TearOff<IWMProfile3_> {
     ProfileImpl impl_;
 public:
-    Profile(tt::IUnknown *o, WmCore *c) : TearOff(o), impl_(c) {}
+    Profile(tt::IUnknown *o, WmCore *c) : TearOff(o), impl_(o, c) {}
     HRESULT WINAPI GetVersion(int *v) override { return impl_.get_version(v); }
     HRESULT WINAPI GetName(WCHAR *name, DWORD *len) override { return impl_.get_name(name, len); }
     HRESULT WINAPI SetName(const WCHAR *name) override { return impl_.set_name(name); }
@@ -2386,7 +2412,7 @@ public:
 class StandaloneProfile final : public tt::Com<StandaloneProfile, IWMProfile3_> {
 public:
     ProfileImpl impl_;
-    explicit StandaloneProfile(int ver = 0x90000) : impl_(nullptr, ver) {}
+    explicit StandaloneProfile(int ver = 0x90000) : impl_(this, nullptr, ver) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMProfile, &IID_IWMProfile2, &IID_IWMProfile3 }); }
     HRESULT WINAPI GetVersion(int *v) override { return impl_.get_version(v); }
     HRESULT WINAPI GetName(WCHAR *name, DWORD *len) override { return impl_.get_name(name, len); }
@@ -3111,14 +3137,24 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
             if (fn) fn(h);
         }
     }
+    static void worker_end_host(void *p)
+    {
+        RefClockStub *self = (RefClockStub *)p;
+        if (!self) return;
+        tt::PlainLock l(self->lock_);
+        self->signaling_ = false;
+        self->running_ = false;
+        pthread_cond_broadcast(&self->cv_);
+    }
     static void worker_entry(void *p)
     {
         RefClockStub *self = (RefClockStub *)p;
+        tt::UnwindUndo worker_guard(self, worker_end_host, /*at_end=*/true);
         pthread_mutex_lock(&self->lock_);
         for (;;) {
-            if (self->stop_req_) break;
+            if (self->stop_req_ || tt_process_only_exiter()) break;
             if (self->items_.empty()) {
-                pthread_cond_wait(&self->cv_, &self->lock_);
+                tt_cond_wait_look(&self->cv_, &self->lock_);
                 continue;
             }
             LONGLONG now = now_100ns();
@@ -3169,6 +3205,7 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
             dl.tv_nsec = nsec;
             pthread_cond_clockwait(&self->cv_, &self->lock_, CLOCK_MONOTONIC, &dl);
         }
+        worker_guard.end();
         self->running_ = false;
         pthread_cond_broadcast(&self->cv_);
         pthread_mutex_unlock(&self->lock_);
@@ -3197,7 +3234,7 @@ public:
             if (running_) {
                 stop_req_ = true;
                 pthread_cond_broadcast(&cv_);
-                while (running_ && !tt_process_only_exiter()) pthread_cond_wait(&cv_, &lock_);
+                while (running_ && !tt_process_only_exiter()) tt_cond_wait_look(&cv_, &lock_);
             }
         }
         pthread_cond_destroy(&cv_);
@@ -3260,7 +3297,7 @@ public:
                 break;
             }
         }
-        while (signaling_) pthread_cond_wait(&cv_, &lock_);
+        while (signaling_ && !tt_process_only_exiter()) tt_cond_wait_look(&cv_, &lock_);
         return found ? S_OK : S_FALSE;
     }
 };
@@ -3799,6 +3836,10 @@ public:
     HRESULT WINAPI GetMaxStreamSampleSize(WORD n, DWORD *max) override { return ReaderCommon::max_stream(core_, n, max); }
     HRESULT WINAPI SetAllocateForOutput(DWORD o, IWMReaderAllocatorEx_ *a) override
     {
+        if (a && !tt_probe_com_iface(a, 3, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         AllocBox *nb = a ? AllocBox::make(a) : nullptr;
         if (a && !nb) return E_OUTOFMEMORY;
         AllocBox *old = nullptr;
@@ -3843,6 +3884,10 @@ public:
     }
     HRESULT WINAPI SetAllocateForStream(DWORD n, IWMReaderAllocatorEx_ *a) override
     {
+        if (a && !tt_probe_com_iface(a, 3, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         AllocBox *nb = a ? AllocBox::make(a) : nullptr;
         if (a && !nb) return E_OUTOFMEMORY;
         AllocBox *old = nullptr;
@@ -3932,7 +3977,7 @@ struct AsyncState {
             AsyncState::tl_state = w->owner;
             pthread_mutex_lock(&w->mu);
             for (;;) {
-                while (!w->has_work && !w->stop_req && !tt_process_only_exiter()) pthread_cond_wait(&w->cv, &w->mu);
+                while (!w->has_work && !w->stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&w->cv, &w->mu);
                 if (!w->has_work && (w->stop_req || tt_process_only_exiter())) break;
                 auto f = w->fn; void *a = w->arg;
                 pthread_mutex_unlock(&w->mu);
@@ -3960,12 +4005,12 @@ struct AsyncState {
         {
             using Fn = typename std::remove_reference<F>::type;
             tt::ScopedLock l(mu);
-            while (has_work && running && !stop_req && !tt_process_only_exiter()) pthread_cond_wait(&cv, &mu);
+            while (has_work && running && !stop_req && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
             if (!running || stop_req || tt_process_only_exiter()) return false;
             auto thunk = [](void *p) { (*static_cast<Fn *>(p))(); };
             fn = thunk; arg = &f; has_work = true;
             pthread_cond_broadcast(&cv);
-            while (has_work && running && !tt_process_only_exiter()) pthread_cond_wait(&cv, &mu);
+            while (has_work && running && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
             return true;
         }
         void stop()
@@ -3974,7 +4019,7 @@ struct AsyncState {
             if (!running) return;
             stop_req = true;
             pthread_cond_broadcast(&cv);
-            while (running && !tt_process_only_exiter()) pthread_cond_wait(&cv, &mu);
+            while (running && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
         }
     };
 
@@ -4199,7 +4244,8 @@ struct AsyncState {
                 }
                 if (user_clock) {
                     if (send_ontime()) continue;
-                    pthread_cond_wait(&cond, &lock);
+                    if (tt_process_only_exiter()) break;
+                    tt_cond_wait_look(&cond, &lock);
                 } else {
                     struct timespec ts;
                     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -4213,7 +4259,8 @@ struct AsyncState {
                 continue;
             }
             if (running && eof && user_clock && send_ontime()) continue;
-            pthread_cond_wait(&cond, &lock);
+            if (tt_process_only_exiter()) break;
+            tt_cond_wait_look(&cond, &lock);
         }
         /* closed: stop helper threads and close core before releasing callbacks */
         pthread_mutex_unlock(&lock);
@@ -4635,7 +4682,7 @@ public:
             /* after a Close from a callback the thread is still ending: wait for it (not on that thread) */
             tt::ScopedLock l(st_->lock);
             if (st_->opening || (st_->thread && (!st_->closing || AsyncState::tl_state == st_))) return E_UNEXPECTED_;
-            while (st_->thread && !tt_process_only_exiter()) pthread_cond_wait(&st_->cond, &st_->lock);
+            while (st_->thread && !tt_process_only_exiter()) tt_cond_wait_look(&st_->cond, &st_->lock);
             if (st_->opening || st_->thread) return E_UNEXPECTED_;
             st_->opening = true;
             host_guard.held(st_);
@@ -4777,7 +4824,7 @@ public:
                 st->ops.push_back({ OP_CLOSE });
                 pthread_cond_broadcast(&st->cond);
             }
-            if (AsyncState::tl_state != st) while (st->thread && !tt_process_only_exiter()) pthread_cond_wait(&st->cond, &st->lock);
+            if (AsyncState::tl_state != st) while (st->thread && !tt_process_only_exiter()) tt_cond_wait_look(&st->cond, &st->lock);
         }
         st->unref();
         return again ? NS_E_INVALID_REQUEST : S_OK;
@@ -5665,6 +5712,9 @@ public:
     HRESULT WINAPI SetProfile(IWMProfile_ *p) override
     {
         if (!p || !tt_probe_com_iface(p, 21, true)) return E_INVALIDARG;
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
         auto *box = tt::ComBoxNode<IWMProfile_>::retain(p);
         if (!box) return E_OUTOFMEMORY;
         tt::ComBoxNode<IWMProfile_> *old = nullptr;

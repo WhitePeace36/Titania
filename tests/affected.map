@@ -15656,3 +15656,9 @@ src/file_lock.cpp                    ^test_h16_sib_seh_1440\b
 src/comm.cpp                         ^test_h16_sib_seh_1440\b
 src/clipboard.cpp                    ^test_h16_sib_seh_1440\b
 src/ddraw.cpp                        ^test_h16_sib_seh_1440\b
+# test_h16_mf2_1440: Hunt-16 Media Siblings 2 (SIB-H16CB-6/7/9/10/25/27/28, SIB-H16IO-13/25/26)
+src/mfsession.cpp                    ^test_h16_mf2_1440\b
+src/wmvcore.cpp                      ^test_h16_mf2_1440\b
+src/mfsource.cpp                     ^test_h16_mf2_1440\b
+src/dshow_classes.cpp                ^test_h16_mf2_1440\b
+tests/test_h16_mf2_1440.c            ^test_h16_mf2_1440\b
