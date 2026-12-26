@@ -179,6 +179,17 @@ static int ws_srv_send_frame(SOCKET s, int op, int fin, const void *data, int le
 
 static void handle_ws_client(SOCKET c, const char *req)
 {
+    /* Verify Connection: Upgrade is preserved and not clobbered by Keep-Alive even with INTERNET_FLAG_KEEP_CONNECTION */
+    int has_conn_upgrade = 0, has_keep_alive = 0;
+    for (const char *p = req; *p; p++) {
+        if (_strnicmp(p, "\r\nconnection:", 13) == 0) {
+            const char *v = p + 13;
+            while (*v == ' ' || *v == '\t') v++;
+            if (_strnicmp(v, "upgrade", 7) == 0) has_conn_upgrade = 1;
+            if (_strnicmp(v, "keep-alive", 10) == 0) has_keep_alive = 1;
+        }
+    }
+    if (!has_conn_upgrade || has_keep_alive) { InterlockedIncrement(&g_ws_srv_errs); return; }
     const char *kp = strstr(req, "Sec-WebSocket-Key: ");
     if (!kp) kp = strstr(req, "sec-websocket-key: ");
     if (!kp) { InterlockedIncrement(&g_ws_srv_errs); return; }
@@ -311,6 +322,17 @@ static DWORD WINAPI srv_client(void *arg)
             Sleep(100);
             if (send_all(c, "XY", 2) < 0) { closesocket(c); return 0; }
         }
+    } else if (strstr(req, "GET /redir_302 ")) {
+        Sleep(260);
+        char r[256];
+        int n = snprintf(r, sizeof r,
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%u/redir_dst\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            (unsigned)g_srv_port);
+        send_all(c, r, n);
+    } else if (strstr(req, "GET /redir_dst ")) {
+        Sleep(260);
+        const char *r = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        send_all(c, r, (int)strlen(r));
     } else if (strstr(req, "GET /hold_body ")) {
         const char *hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
         send_all(c, hdr, (int)strlen(hdr));
@@ -606,16 +628,17 @@ static DWORD WINAPI h14f6_worker(void *arg)
 
 static void test_h14f6_response_timeout(void)
 {
-    /* Run all 3 cases concurrently so total wall time is ~0.7s. */
-    struct h14f6_case cases[3] = {
+    /* Run all 4 cases concurrently so total wall time is ~0.7s. */
+    struct h14f6_case cases[4] = {
         { L"/drip_hdr_long",  350u, 450u,        1, 0  },  /* headers drip 1200ms > resp_ms 450ms -> timeout */
         { L"/drip_body",      350u, 450u,        0, 12 },  /* headers immediate, body drips 600ms -> succeeds */
         { L"/drip_hdr_short", 350u, 0xFFFFFFFFu, 0, 2  },  /* resp_ms infinite -> 600ms header drip succeeds */
+        { L"/redir_302",      350u, 450u,        0, 2  },  /* 260ms hop1 + 260ms hop2 > 450ms total, < 450ms per hop -> succeeds */
     };
-    HANDLE th[3];
-    for (int i = 0; i < 3; i++) th[i] = CreateThread(NULL, 0, h14f6_worker, &cases[i], 0, NULL);
-    CHECK(WaitForMultipleObjects(3, th, TRUE, 4000) == WAIT_OBJECT_0, "H14F-6 workers timed out");
-    for (int i = 0; i < 3; i++) CloseHandle(th[i]);
+    HANDLE th[4];
+    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, h14f6_worker, &cases[i], 0, NULL);
+    CHECK(WaitForMultipleObjects(4, th, TRUE, 4000) == WAIT_OBJECT_0, "H14F-6 workers timed out");
+    for (int i = 0; i < 4; i++) CloseHandle(th[i]);
 }
 
 /* ---- H14F-9: WinINet HttpWebSocket* RFC 6455 framing ---- */
@@ -636,7 +659,8 @@ static void test_h14f9_wininet_websocket(void)
 
     HINTERNET s = InternetOpenA("h14f9", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
     HINTERNET c = s ? InternetConnectA(s, "127.0.0.1", g_srv_port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0) : NULL;
-    HINTERNET r = c ? HttpOpenRequestA(c, "GET", "/ws", NULL, NULL, NULL, INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE, 0) : NULL;
+    HINTERNET r = c ? HttpOpenRequestA(c, "GET", "/ws", NULL, NULL, NULL,
+                                       INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_KEEP_CONNECTION, 0) : NULL;
     CHECK(s && c && r, "H14F-9 handles");
     if (!r) { if (c) InternetCloseHandle(c); if (s) InternetCloseHandle(s); return; }
 
@@ -645,8 +669,10 @@ static void test_h14f9_wininet_websocket(void)
     HINTERNET ws = pUpgrade(r, 0);
     CHECK(ws != NULL, "H14F-9 HttpWebSocketCompleteUpgrade failed gle=%lu", GetLastError());
     if (ws) {
-        /* Invalid buffer type rejected */
+        /* Invalid buffer type and >64 MiB frame length rejected before scanning pages */
         CHECK(pSend(ws, 99u, "x", 1) == ERROR_INVALID_PARAMETER, "H14F-9 invalid type must fail");
+        CHECK(pSend(ws, WS_BUF_BINARY_MESSAGE, (void *)"x", 0x80000000u) == ERROR_NOT_ENOUGH_MEMORY,
+              "H14F-9 huge len must return ERROR_NOT_ENOUGH_MEMORY");
 
         /* 1. Send masked TEXT message "hello-ws" */
         CHECK(pSend(ws, WS_BUF_UTF8_MESSAGE, (void *)"hello-ws", 8) == 0, "H14F-9 send hello-ws");

@@ -641,15 +641,15 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     bool ws_up = false;
     pthread_mutex_lock(&h->mu);
     if (!extra_headers.empty()) tt_http_add_headers(h->headers, extra_headers, 0xA0000000u /* ADD | REPLACE */);
-    if (h->flags & 0x00400000 /* KEEP_CONNECTION */) {   /* Win11 asks for it only then, unless the app set its own (ADD_IF_NEW) */
-        bool have = false;
-        for (auto &kv : h->headers) have = have || !tt_ascii_strcasecmp(kv.first.c_str(), "Connection");
-        if (!have) h->headers.emplace_back("Connection", "Keep-Alive");
-    }
     ws_up = h->ws_upgrade;
     if (!ws_up) {
         for (auto &kv : h->headers)
             if (!tt_ascii_strcasecmp(kv.first.c_str(), "Upgrade") && !tt_ascii_strcasecmp(kv.second.c_str(), "websocket")) { ws_up = true; break; }
+    }
+    if ((h->flags & 0x00400000 /* KEEP_CONNECTION */) && !ws_up) {   /* Win11 asks for it only then, unless the app set its own (ADD_IF_NEW) */
+        bool have = false;
+        for (auto &kv : h->headers) have = have || !tt_ascii_strcasecmp(kv.first.c_str(), "Connection");
+        if (!have) h->headers.emplace_back("Connection", "Keep-Alive");
     }
     if (h->ws_upgrade) {
         uint8_t nonce[16] = {};
@@ -9673,9 +9673,10 @@ static InetWsObj *ws_acquire(void *h)
 }
 static WINAPI DWORD tt_HttpWebSocketSend(void *h, DWORD type, void *buf, DWORD len)
 {
-    if (len && (!buf || !tt_mem_readable(buf, len))) return ERROR_INVALID_PARAMETER;
+    if (len && !buf) return ERROR_INVALID_PARAMETER;
     if (type > 3u /* UTF8_FRAGMENT */) return ERROR_INVALID_PARAMETER;
     if (len > (64u << 20)) return ERROR_NOT_ENOUGH_MEMORY;
+    if (len && !tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
     std::unique_ptr<char[]> snap;
     if (len) {
         snap.reset(new (std::nothrow) char[len]);

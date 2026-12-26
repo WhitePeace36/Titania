@@ -1156,7 +1156,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             /* Reset DNS/start timer so a redirect to a new host enforces resolve_ms fresh */
             __atomic_store_n(&x->resolved, false, __ATOMIC_RELEASE);
             x->start_ms = now_ms();
-    x->resp_hdr_ms = resp_tmo().get(r);
+            x->resp_start_ms = (cu_version >= 0x075000) ? 0 : x->start_ms;
         } else if (!interim) {
             bool is_chunked = false, is_encoded = false;
             for (const auto &h : r->resp) {
@@ -2305,7 +2305,7 @@ static bool ws_read_exact(tt_ws_conn *c, void *p, size_t n)
     }
     return true;
 }
-char *tt_ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *flen)
+static char *tt_ws_build_frame(int op, bool fin, const void *p, size_t n, size_t *flen)
 {
     char *f = (n <= MAX_WS_FRAME_LEN_ && n <= SIZE_MAX - 14) ? (char *)malloc(n + 14) : nullptr;
     if (!f) return nullptr;
