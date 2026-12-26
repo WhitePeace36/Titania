@@ -870,8 +870,9 @@ public:
             if (!src || !tt_probe_com_slots(src, {})) return E_INVALIDARG;
             UnwindHostPinDc pin(e_->host_);
             IHTMLDOMNode_dc *dn = nullptr;
+            GUID g_dn = IID_IHTMLDOMNode_dc;
             HRESULT hr;
-            { tt::AppCall app; hr = static_cast<tt::IUnknown *>(src)->QueryInterface(IID_IHTMLDOMNode_dc, reinterpret_cast<void **>(&dn)); }
+            { tt::AppCall app; hr = static_cast<tt::IUnknown *>(src)->QueryInterface(g_dn, reinterpret_cast<void **>(&dn)); }
             if (hr < 0 || !dn) return E_INVALIDARG;
             tt::UnwindUndo dn_u(dn, [](void *p) { safe_guest_release_dc(static_cast<tt::IUnknown *>(p)); });
             void *cloned = nullptr;
@@ -889,7 +890,8 @@ public:
                 safe_guest_release_dc(static_cast<tt::IUnknown *>(cloned));
                 return E_FAIL;
             }
-            { tt::AppCall app; hr = static_cast<tt::IUnknown *>(cloned)->QueryInterface(IID_IHTMLDOMNode3_dc, out); }
+            GUID g_dn3 = IID_IHTMLDOMNode3_dc;
+            { tt::AppCall app; hr = static_cast<tt::IUnknown *>(cloned)->QueryInterface(g_dn3, out); }
             cl_u.end();
             safe_guest_release_dc(static_cast<tt::IUnknown *>(cloned));
             return hr;
@@ -1819,25 +1821,29 @@ public:
             DWORD policy = 3; /* URLPOLICY_DISALLOW */
             if (cs.pUnk && tt_probe_com_iface(cs.pUnk, 3, true)) {
                 static constexpr GUID kIActiveScript = { 0xBB1A2AE1, 0xA4F9, 0x11CF, { 0x8F,0x20,0x00,0x80,0x5F,0x2C,0xD0,0x64 } };
+                GUID g_as = kIActiveScript;
                 tt::IUnknown *as_chk = nullptr;
-                { tt::AppCall app; if (cs.pUnk->QueryInterface(kIActiveScript, reinterpret_cast<void **>(&as_chk)) < 0) as_chk = nullptr; }
+                { tt::AppCall app; if (cs.pUnk->QueryInterface(g_as, reinterpret_cast<void **>(&as_chk)) < 0) as_chk = nullptr; }
                 safe_guest_release_dc(as_chk);
 
+                GUID g_os = IID_IObjectSafety_dc;
                 IObjectSafety_dc *os = nullptr;
-                { tt::AppCall app; if (cs.pUnk->QueryInterface(IID_IObjectSafety_dc, reinterpret_cast<void **>(&os)) < 0) os = nullptr; }
+                { tt::AppCall app; if (cs.pUnk->QueryInterface(g_os, reinterpret_cast<void **>(&os)) < 0) os = nullptr; }
                 tt::UnwindUndo os_u(os, [](void *p) { if (p) safe_guest_release_dc(static_cast<tt::IUnknown *>(p)); });
                 if (os && tt_probe_com_slots(os, {3, 4})) {
                     DWORD sup = 0, ena = 0;
                     HRESULT hr = E_FAIL;
-                    { tt::AppCall app; hr = os->GetInterfaceSafetyOptions(IID_IDispatchEx_dc, &sup, &ena); }
+                    GUID g_dex = IID_IDispatchEx_dc;
+                    { tt::AppCall app; hr = os->GetInterfaceSafetyOptions(g_dex, &sup, &ena); }
                     DWORD mask = 0x01u /* CALLER */ | 0x08u /* SECURITY_MANAGER */;
                     if (hr >= 0) {
                         tt::AppCall app;
-                        hr = os->SetInterfaceSafetyOptions(IID_IDispatchEx_dc, mask & sup ? (mask & sup) : mask, mask & sup ? (mask & sup) : mask);
+                        hr = os->SetInterfaceSafetyOptions(g_dex, mask & sup ? (mask & sup) : mask, mask & sup ? (mask & sup) : mask);
                     }
                     if (hr >= 0 && (cs.dwFlags & 1u /* CONFIRMSAFETYACTION_LOADOBJECT */)) {
+                        GUID g_disp = IID_IDispatch_dc;
                         tt::AppCall app;
-                        hr = os->SetInterfaceSafetyOptions(IID_IDispatch_dc, 0x02u /* DATA */, 0x02u /* DATA */);
+                        hr = os->SetInterfaceSafetyOptions(g_disp, 0x02u /* DATA */, 0x02u /* DATA */);
                     }
                     if (hr >= 0) policy = 0; /* URLPOLICY_ALLOW */
                 }
@@ -1955,7 +1961,10 @@ public:
             if (auto *p = new (std::nothrow) std::shared_ptr<tt::IUnknown>(std::move(sp)))
                 refs.hold(p, [](void *x) { delete static_cast<std::shared_ptr<tt::IUnknown> *>(x); });
         };
-        deactivate_in_place();
+        if (tree_) {
+            if (auto *t = new (std::nothrow) std::shared_ptr<DomTree>(std::move(tree_)))
+                refs.hold(t, [](void *x) { delete static_cast<std::shared_ptr<DomTree> *>(x); });
+        }
         if (!doc_expandos_.empty()) {
             if (auto *v = new (std::nothrow) std::vector<DocExpando>(std::move(doc_expandos_)))
                 refs.hold(v, [](void *x) { delete static_cast<std::vector<DocExpando> *>(x); });
@@ -1964,6 +1973,8 @@ public:
         hold_sp(browse_ctx_);
         hold_sp(inplace_site_);
         hold_sp(view_adv_sink_);
+        deactivate_in_place();
+        tree_.reset();
         pthread_mutex_destroy(&mu_);
     }
 

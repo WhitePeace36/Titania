@@ -2003,6 +2003,7 @@ public:
     }
     HRESULT WINAPI put_nodeValue(VARIANT v) override
     {
+        DomSelfPin<DomAttr> self_pin(this);
         std::u16string s;
         if (!variant_to_u16(v, s)) {
             if (v.vt != VT_EMPTY && v.vt != VT_NULL && v.vt != VT_DISPATCH && v.vt != VT_UNKNOWN)
@@ -2036,7 +2037,15 @@ public:
             s = value_;
         }
         _tlk.unlock();
-        if (box) return tt_VariantCopy(p, &box->v);
+        if (box) {
+            auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
+            if (!bh) return E_OUTOFMEMORY;
+            tt::UnwindUndo bh_u(bh, [](void *x) { delete static_cast<std::shared_ptr<VariantBox> *>(x); });
+            HRESULT hr = tt_VariantCopy(p, &(*bh)->v);
+            bh_u.end();
+            delete bh;
+            return hr;
+        }
         if (empty_unspec) {
             p->vt = VT_EMPTY;
             return S_OK;
@@ -3999,8 +4008,9 @@ public:
     {
         if (!u || !tt_probe_com_slots(u, {})) return nullptr;
         void *raw = nullptr;
+        GUID g = IID_TitaniaDomNode_priv;
         HRESULT hr;
-        { tt::AppCall app; hr = u->QueryInterface(IID_TitaniaDomNode_priv, &raw); }
+        { tt::AppCall app; hr = u->QueryInterface(g, &raw); }
         return (hr >= 0 && raw) ? static_cast<DomNode *>(raw) : nullptr;
     }
 
@@ -4008,8 +4018,9 @@ public:
     {
         if (!u || !tt_probe_com_slots(u, {})) return nullptr;
         void *raw = nullptr;
+        GUID g = IID_TitaniaDomAttr_priv;
         HRESULT hr;
-        { tt::AppCall app; hr = u->QueryInterface(IID_TitaniaDomAttr_priv, &raw); }
+        { tt::AppCall app; hr = u->QueryInterface(g, &raw); }
         return (hr >= 0 && raw) ? static_cast<DomAttr *>(raw) : nullptr;
     }
 
@@ -4226,6 +4237,7 @@ public:
     /* Core IHTMLElement attribute methods */
     HRESULT elem_set_attribute(BSTR name, VARIANT val, LONG flags)
     {
+        DomSelfPin<DomNode> self_pin(this);
         std::u16string nm;
         if (!name || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(name), nm, 4096) || nm.empty())
             return E_INVALIDARG;
@@ -4269,10 +4281,25 @@ public:
         _tlk.unlock();
         if (found) {
             if (box) {
-                if (tt_VariantCopy(out, &box->v) >= 0) return S_OK;
-                tt_VariantInit(out);
+                auto *bh = new (std::nothrow) std::shared_ptr<VariantBox>(std::move(box));
+                if (!bh) return E_OUTOFMEMORY;
+                tt::UnwindUndo bh_u(bh, [](void *x) { delete static_cast<std::shared_ptr<VariantBox> *>(x); });
+                HRESULT hr = tt_VariantCopy(out, &(*bh)->v);
+                bh_u.end();
+                delete bh;
+                if (hr >= 0) return S_OK;
+                VARIANT empty{};
+                tt_VariantInit(&empty);
+                if (!tt_poke_copy(out, &empty, sizeof(empty))) return E_POINTER;
             }
-            return variant_set_bstr(v, out);
+            BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(v.c_str()), (UINT)v.size());
+            if (!b) return E_OUTOFMEMORY;
+            VARIANT out_v{};
+            tt_VariantInit(&out_v);
+            out_v.vt = VT_BSTR;
+            out_v.bstrVal = b;
+            if (!tt_poke_copy(out, &out_v, sizeof(out_v))) { tt_SysFreeString(b); return E_POINTER; }
+            return S_OK;
         }
         if (!as_str) {
             std::u16string lo = to_lower_u16(nm);
@@ -5741,13 +5768,20 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             tt::IUnknown *u = (v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(v.pdispVal)
                             : ((v.vt == VT_UNKNOWN) ? v.punkVal : nullptr);
             IHTMLDOMNode_d *nc = nullptr;
-            if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->QueryInterface(IID_IHTMLDOMNode_d, reinterpret_cast<void **>(&nc)); }
+            if (u && tt_probe_com_iface(u, 3, true)) {
+                GUID g = IID_IHTMLDOMNode_d;
+                HRESULT qhr = E_NOINTERFACE;
+                { tt::AppCall app; qhr = u->QueryInterface(g, reinterpret_cast<void **>(&nc)); }
+                if (qhr < 0) nc = nullptr;
+            }
             if (!nc) return E_INVALIDARG;
             tt::UnwindUndo nc_u(nc, [](void *p) { tt::com_release_safe(static_cast<IHTMLDOMNode_d *>(p)); });
             IHTMLDOMNode_d *out_n = nullptr;
             HRESULT hr = appendChild(nc, &out_n);
+            tt::UnwindUndo out_u(out_n, [](void *p) { if (p) static_cast<IHTMLDOMNode_d *>(p)->Release(); });
             nc_u.end();
             tt::com_release_safe(nc);
+            out_u.end();
             if (hr >= 0 && res) {
                 VARIANT out_v{};
                 tt_VariantInit(&out_v);
@@ -5767,13 +5801,20 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             tt::IUnknown *u = (v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(v.pdispVal)
                             : ((v.vt == VT_UNKNOWN) ? v.punkVal : nullptr);
             IHTMLDOMNode_d *oc = nullptr;
-            if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->QueryInterface(IID_IHTMLDOMNode_d, reinterpret_cast<void **>(&oc)); }
+            if (u && tt_probe_com_iface(u, 3, true)) {
+                GUID g = IID_IHTMLDOMNode_d;
+                HRESULT qhr = E_NOINTERFACE;
+                { tt::AppCall app; qhr = u->QueryInterface(g, reinterpret_cast<void **>(&oc)); }
+                if (qhr < 0) oc = nullptr;
+            }
             if (!oc) return E_INVALIDARG;
             tt::UnwindUndo oc_u(oc, [](void *p) { tt::com_release_safe(static_cast<IHTMLDOMNode_d *>(p)); });
             IHTMLDOMNode_d *out_n = nullptr;
             HRESULT hr = removeChild(oc, &out_n);
+            tt::UnwindUndo out_u(out_n, [](void *p) { if (p) static_cast<IHTMLDOMNode_d *>(p)->Release(); });
             oc_u.end();
             tt::com_release_safe(oc);
+            out_u.end();
             if (hr >= 0 && res) {
                 VARIANT out_v{};
                 tt_VariantInit(&out_v);
@@ -5961,7 +6002,12 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             tt::IUnknown *u = (vc.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(vc.pdispVal)
                             : ((vc.vt == VT_UNKNOWN) ? vc.punkVal : nullptr);
             IHTMLElement_d *ch = nullptr;
-            if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->QueryInterface(IID_IHTMLElement_d, reinterpret_cast<void **>(&ch)); }
+            if (u && tt_probe_com_iface(u, 3, true)) {
+                GUID g = IID_IHTMLElement_d;
+                HRESULT qhr = E_NOINTERFACE;
+                { tt::AppCall app; qhr = u->QueryInterface(g, reinterpret_cast<void **>(&ch)); }
+                if (qhr < 0) ch = nullptr;
+            }
             tt::UnwindUndo ch_u(ch, [](void *p) { if (p) tt::com_release_safe(static_cast<IHTMLElement_d *>(p)); });
             VARIANT_BOOL ok = VARIANT_FALSE;
             HRESULT hr = elem_.contains(ch, &ok);
@@ -8357,8 +8403,9 @@ public:
     {
         if (!r || !tt_probe_com_slots(r, {})) return nullptr;
         void *raw = nullptr;
+        GUID g = IID_TitaniaTxtRange_priv;
         HRESULT hr;
-        { tt::AppCall app; hr = r->QueryInterface(IID_TitaniaTxtRange_priv, &raw); }
+        { tt::AppCall app; hr = r->QueryInterface(g, &raw); }
         return (hr >= 0 && raw) ? static_cast<HtmlTxtRangeObj *>(raw) : nullptr;
     }
 
@@ -12879,8 +12926,9 @@ static bool is_same_tree_dom_node(tt::IUnknown *u, const std::shared_ptr<DomTree
     if (!dladdr(vtbl, &dl) || dl.dli_fbase != base) return false;
     if (!tt_probe_com_slots(u, {})) return false;
     void *raw = nullptr;
+    GUID g = IID_TitaniaDomNode_priv;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = u->QueryInterface(IID_TitaniaDomNode_priv, &raw); }
+    { tt::AppCall app; hr = u->QueryInterface(g, &raw); }
     if (hr < 0 || !raw) return false;
     DomNode *dn = static_cast<DomNode *>(raw);
     bool same = (dn->load_tree().get() == tree.get());

@@ -3269,8 +3269,9 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
             WinSelfPin self_pin(o_);
             tt::IUnknown *other_sp = nullptr;
+            GUID g_sp = IID_IServiceProvider_loc;
             HRESULT hr = E_NOINTERFACE;
-            { tt::AppCall app; hr = punk->QueryInterface(IID_IServiceProvider_loc, reinterpret_cast<void **>(&other_sp)); }
+            { tt::AppCall app; hr = punk->QueryInterface(g_sp, reinterpret_cast<void **>(&other_sp)); }
             if (hr < 0 || !other_sp) return E_NOINTERFACE;
             bool eq = (other_sp == static_cast<tt::IUnknown *>(&o_->service_prov_));
             if (tt_probe_com_iface(other_sp, 3, true)) { tt::AppCall app; other_sp->Release(); }
@@ -3819,7 +3820,7 @@ public:
         if (tt_probe_com_slots(uih, {15})) {
             tt::AppCall app; hr = uih->GetExternal(&ext);
         }
-        tt::UnwindUndo ext_u(ext, [](void *x) { if (x) tt::com_release_safe(static_cast<IDispatch *>(x)); });
+        tt::UnwindUndo ext_u((hr >= 0) ? ext : nullptr, [](void *x) { if (x) tt::com_release_safe(static_cast<IDispatch *>(x)); });
         uih_u.end();
         tt::com_release_safe(uih);
         if (hr == E_NOINTERFACE) {

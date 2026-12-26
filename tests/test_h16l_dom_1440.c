@@ -170,6 +170,10 @@ typedef struct {
     IUnknown *release_on_qi;    /* object to Release() once during QI (tests SelfPin!) */
     void *protect_page;         /* page to flip PAGE_READONLY during QI (tests post-AppCall raw write!) */
     int qi_calls;
+    int riid_in_guest_vm;       /* Finding 5: VirtualQuery(riid) == MEM_COMMIT */
+    int fail_qi_with_bogus_out; /* Finding 1b: return E_NOINTERFACE with bogus non-null *ppv */
+    int return_self_on_domnode; /* Finding 1a: return self for IHTMLDOMNode, forward priv IID */
+    int throw_on_release;       /* Finding 1a: raise SEH inside Release() */
 } DomEvilArg;
 
 static HRESULT WINAPI dom_evil_qi(IUnknown *iface, REFIID riid, void **ppv)
@@ -177,6 +181,14 @@ static HRESULT WINAPI dom_evil_qi(IUnknown *iface, REFIID riid, void **ppv)
     DomEvilArg *self = (DomEvilArg *)iface;
     *ppv = NULL;
     self->qi_calls++;
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    if (VirtualQuery(riid, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT)
+        self->riid_in_guest_vm++;
+    if (self->fail_qi_with_bogus_out) {
+        *ppv = (void *)(uintptr_t)0xDEADBEEFu;
+        return E_NOINTERFACE;
+    }
     if (self->release_on_qi) {
         IUnknown *rel = self->release_on_qi;
         self->release_on_qi = NULL;
@@ -186,6 +198,11 @@ static HRESULT WINAPI dom_evil_qi(IUnknown *iface, REFIID riid, void **ppv)
         void *pg = self->protect_page;
         self->protect_page = NULL;
         protect_ro(pg);
+    }
+    if (self->return_self_on_domnode && IsEqualGUID(riid, &kIID_IHTMLDOMNode)) {
+        InterlockedIncrement(&self->refs);
+        *ppv = iface;
+        return S_OK;
     }
     if (self->forward_target)
         return IUnknown_QueryInterface(self->forward_target, riid, ppv);
@@ -199,9 +216,62 @@ static ULONG WINAPI dom_evil_addref(IUnknown *iface)
 static ULONG WINAPI dom_evil_release(IUnknown *iface)
 {
     DomEvilArg *self = (DomEvilArg *)iface;
-    return (ULONG)InterlockedDecrement(&self->refs);
+    ULONG r = (ULONG)InterlockedDecrement(&self->refs);
+    if (self->throw_on_release) {
+        self->throw_on_release = 0;
+        RaiseException(0xE0001619u, 0, 0, NULL);
+    }
+    return r;
 }
 static IUnknownVtbl g_dom_evil_vtbl = { dom_evil_qi, dom_evil_addref, dom_evil_release };
+
+typedef struct {
+    IDispatch *pdisp;
+    DISPID dispid;
+    DISPPARAMS *dp;
+    VARIANT *res;
+} SehInvokeArg;
+
+static void seh_invoke_fn(void *arg)
+{
+    SehInvokeArg *a = (SehInvokeArg *)arg;
+    IDispatch_Invoke(a->pdisp, a->dispid, &IID_NULL, 0, DISPATCH_METHOD, a->dp, a->res, NULL, NULL);
+}
+
+typedef struct {
+    IDispatch iface;
+    LONG refs;
+    IUnknown *release_on_addref;
+} SoleDropDisp;
+
+static HRESULT WINAPI sd_qi(IDispatch *i, REFIID r, void **p)
+{
+    *p = NULL;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_IDispatch)) {
+        InterlockedIncrement(&((SoleDropDisp *)i)->refs);
+        *p = i;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI sd_addref(IDispatch *i)
+{
+    SoleDropDisp *self = (SoleDropDisp *)i;
+    ULONG r = (ULONG)InterlockedIncrement(&self->refs);
+    if (self->release_on_addref) {
+        IUnknown *rel = self->release_on_addref;
+        self->release_on_addref = NULL;
+        IUnknown_Release(rel);
+    }
+    return r;
+}
+static ULONG WINAPI sd_release(IDispatch *i) { return (ULONG)InterlockedDecrement(&((SoleDropDisp *)i)->refs); }
+static HRESULT WINAPI sd_gtic(IDispatch *i, UINT *n) { (void)i; *n = 0; return S_OK; }
+static HRESULT WINAPI sd_gti(IDispatch *i, UINT x, LCID l, ITypeInfo **t) { (void)i; (void)x; (void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI sd_gid(IDispatch *i, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)i; (void)r; (void)n; (void)c; (void)l; (void)d; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI sd_invoke(IDispatch *i, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
+{ (void)i; (void)id; (void)r; (void)l; (void)f; (void)dp; (void)res; (void)ei; (void)ae; return S_OK; }
+static IDispatchVtbl g_sd_vtbl = { sd_qi, sd_addref, sd_release, sd_gtic, sd_gti, sd_gid, sd_invoke };
 
 static void test_mshtml_dom(void)
 {
@@ -234,7 +304,7 @@ static void test_mshtml_dom(void)
 
             ULONG child_refs_before = com_refcount((IUnknown *)child_el);
 
-            DomEvilArg evil = { { &g_dom_evil_vtbl }, 1, (IUnknown *)child_el, (IUnknown *)pdisp, page, 0 };
+            DomEvilArg evil = { { &g_dom_evil_vtbl }, 1, (IUnknown *)child_el, (IUnknown *)pdisp, page, 0, 0, 0, 0, 0 };
             VARIANT arg;
             VariantInit(&arg);
             arg.vt = VT_UNKNOWN;
@@ -247,6 +317,7 @@ static void test_mshtml_dom(void)
             HRESULT hr = IDispatch_Invoke(pdisp, (DISPID)0x8001041Cu, &IID_NULL, 0, DISPATCH_METHOD, &dp, res, NULL, NULL);
             CHECK(hr == E_POINTER, "dom: Invoke(appendChild) RO res hr=0x%08lx (want E_POINTER)", (unsigned long)hr);
             CHECK(evil.qi_calls >= 1, "dom: Invoke(appendChild) evil QI called (%d)", evil.qi_calls);
+            CHECK(evil.riid_in_guest_vm == evil.qi_calls, "dom: REFIID in guest VM (%d/%d)", evil.riid_in_guest_vm, evil.qi_calls);
             /* pdisp was released inside QI and parent had no other external refs -> destroyed when Invoke returns,
              * which also drops parent's ref to child_el. Verify out_n wasn't leaked! */
             ULONG child_refs_after = com_refcount((IUnknown *)child_el);
@@ -255,6 +326,102 @@ static void test_mshtml_dom(void)
             IHTMLElement_Release(child_el);
             protect_rw(page);
         }
+    }
+
+    /* 1a2. DomNode::Invoke(appendChild) failing QI with bogus non-null *ppv + SEH in arg Release must not leak out_n */
+    {
+        BSTR bdiv = SysAllocString(L"DIV");
+        BSTR bspan = SysAllocString(L"SPAN");
+        IHTMLElement *parent_el = NULL, *child_el = NULL;
+        IHTMLDocument2_createElement(doc, bdiv, &parent_el);
+        IHTMLDocument2_createElement(doc, bspan, &child_el);
+        SysFreeString(bdiv);
+        SysFreeString(bspan);
+        if (parent_el && child_el) {
+            IDispatch *pdisp = NULL;
+            IHTMLElement_QueryInterface(parent_el, &IID_IDispatch, (void **)&pdisp);
+            /* Bogus non-null *ppv on E_NOINTERFACE must be rejected cleanly */
+            DomEvilArg bogus = { { &g_dom_evil_vtbl }, 1, NULL, NULL, NULL, 0, 0, 1, 0, 0 };
+            VARIANT arg; VariantInit(&arg); arg.vt = VT_UNKNOWN; arg.punkVal = &bogus.iface;
+            DISPPARAMS dp = { &arg, NULL, 1, 0 };
+            VARIANT res; VariantInit(&res);
+            HRESULT hr = IDispatch_Invoke(pdisp, (DISPID)0x8001041Cu, &IID_NULL, 0, DISPATCH_METHOD, &dp, &res, NULL, NULL);
+            CHECK(hr == E_INVALIDARG, "dom: Invoke(appendChild) failed QI w/ bogus out hr=0x%08lx", (unsigned long)hr);
+
+            /* SEH in nc->Release() after appendChild succeeds must not leak out_n */
+            ULONG child_before = com_refcount((IUnknown *)child_el);
+            DomEvilArg thrower = { { &g_dom_evil_vtbl }, 1, (IUnknown *)child_el, NULL, NULL, 0, 0, 0, 1, 1 };
+            arg.punkVal = &thrower.iface;
+            SehInvokeArg sia = { pdisp, (DISPID)0x8001041Cu, &dp, &res };
+            struct seh_node sn = { 0, 0 };
+            int caught = seh_run(seh_invoke_fn, &sia, &sn);
+            CHECK(caught == 1 && sn.code == 0xE0001619u, "dom: Invoke(appendChild) nc Release SEH caught=%d code=0x%lx",
+                  caught, (unsigned long)sn.code);
+            /* parent_el holds 1 child ref; out_n must have been released by out_u -> child_before + 1 */
+            ULONG child_after = com_refcount((IUnknown *)child_el);
+            CHECK(child_after == child_before + 1, "dom: Invoke(appendChild) SEH leaked out_n (%lu vs %lu)",
+                  (unsigned long)child_after, (unsigned long)(child_before + 1));
+
+            IDispatch_Release(pdisp);
+            IHTMLElement_Release(child_el);
+            IHTMLElement_Release(parent_el);
+        }
+    }
+
+    /* 1a3. Sole-ref SelfPin in IHTMLElement::setAttribute & IHTMLDOMAttribute::put_nodeValue */
+    {
+        BSTR bdiv = SysAllocString(L"DIV");
+        BSTR bkey = SysAllocString(L"data-k");
+        IHTMLElement *el = NULL;
+        IHTMLDocument2_createElement(doc, bdiv, &el);
+        if (el) {
+            SoleDropDisp sd = { { &g_sd_vtbl }, 1, (IUnknown *)el };
+            VARIANT v; VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = &sd.iface;
+            HRESULT hr = IHTMLElement_setAttribute(el, bkey, v, 0);
+            CHECK(SUCCEEDED(hr), "dom: setAttribute sole-ref SelfPin hr=0x%08lx", (unsigned long)hr);
+            CHECK(sd.release_on_addref == NULL && sd.refs == 1, "dom: setAttribute sole-ref dropped & cleaned (%ld)", (long)sd.refs);
+        }
+        IHTMLElement *el2 = NULL;
+        IHTMLDocument2_createElement(doc, bdiv, &el2);
+        if (el2) {
+            VARIANT vs; VariantInit(&vs); vs.vt = VT_BSTR; vs.bstrVal = SysAllocString(L"v");
+            IHTMLElement_setAttribute(el2, bkey, vs, 0);
+            VariantClear(&vs);
+            IHTMLDOMNode *n2 = NULL;
+            if (SUCCEEDED(IHTMLElement_QueryInterface(el2, &kIID_IHTMLDOMNode, (void **)&n2)) && n2) {
+                IDispatch *attrs_d = NULL;
+                if (SUCCEEDED(IHTMLDOMNode_get_attributes(n2, &attrs_d)) && attrs_d) {
+                    IHTMLAttributeCollection *ac = NULL;
+                    if (SUCCEEDED(IDispatch_QueryInterface(attrs_d, &IID_IHTMLAttributeCollection, (void **)&ac)) && ac) {
+                        VARIANT vk; VariantInit(&vk); vk.vt = VT_BSTR; vk.bstrVal = bkey;
+                        IDispatch *ad = NULL;
+                        if (SUCCEEDED(IHTMLAttributeCollection_item(ac, &vk, &ad)) && ad) {
+                            IHTMLDOMAttribute *attr = NULL;
+                            if (SUCCEEDED(IDispatch_QueryInterface(ad, &IID_IHTMLDOMAttribute, (void **)&attr)) && attr) {
+                                IDispatch_Release(ad); ad = NULL;
+                                IHTMLAttributeCollection_Release(ac); ac = NULL;
+                                IDispatch_Release(attrs_d); attrs_d = NULL;
+                                IHTMLDOMNode_Release(n2); n2 = NULL;
+                                IHTMLElement_Release(el2); el2 = NULL;
+                                SoleDropDisp sd2 = { { &g_sd_vtbl }, 1, (IUnknown *)attr };
+                                VARIANT v2; VariantInit(&v2); v2.vt = VT_DISPATCH; v2.pdispVal = &sd2.iface;
+                                HRESULT hr = IHTMLDOMAttribute_put_nodeValue(attr, v2);
+                                CHECK(SUCCEEDED(hr), "dom: DomAttr::put_nodeValue sole-ref SelfPin hr=0x%08lx", (unsigned long)hr);
+                                CHECK(sd2.release_on_addref == NULL && sd2.refs == 1,
+                                      "dom: DomAttr::put_nodeValue cleaned (%ld)", (long)sd2.refs);
+                            }
+                            if (ad) IDispatch_Release(ad);
+                        }
+                        if (ac) IHTMLAttributeCollection_Release(ac);
+                    }
+                    if (attrs_d) IDispatch_Release(attrs_d);
+                }
+                if (n2) IHTMLDOMNode_Release(n2);
+            }
+            if (el2) IHTMLElement_Release(el2);
+        }
+        SysFreeString(bdiv);
+        SysFreeString(bkey);
     }
 
     /* 1b. DomNode::Invoke(removeChild) + DomNode::Invoke(contains) post-AppCall raw write + SelfPin */
@@ -277,7 +444,7 @@ static void test_mshtml_dom(void)
             /* Invoke(contains) (DISPID 72) with RO res */
             IDispatch *pdisp = NULL;
             IHTMLElement_QueryInterface(parent_el, &IID_IDispatch, (void **)&pdisp);
-            DomEvilArg evil_c = { { &g_dom_evil_vtbl }, 1, (IUnknown *)child_el, NULL, page, 0 };
+            DomEvilArg evil_c = { { &g_dom_evil_vtbl }, 1, (IUnknown *)child_el, NULL, page, 0, 0, 0, 0, 0 };
             VARIANT arg;
             VariantInit(&arg);
             arg.vt = VT_UNKNOWN;
@@ -291,7 +458,7 @@ static void test_mshtml_dom(void)
 
             /* Invoke(removeChild) (0x8001041D) with RO res */
             ULONG child_refs_attached = com_refcount((IUnknown *)child_el);
-            DomEvilArg evil_r = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0 };
+            DomEvilArg evil_r = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0, 0, 0, 0, 0 };
             arg.punkVal = &evil_r.iface;
             VariantInit(res);
             hr = IDispatch_Invoke(pdisp, (DISPID)0x8001041Du, &IID_NULL, 0, DISPATCH_METHOD, &dp, res, NULL, NULL);
@@ -306,29 +473,29 @@ static void test_mshtml_dom(void)
             /* Direct IHTMLDOMNode::removeChild + IHTMLElement::contains + IHTMLDOMNode3::isEqualNode */
             IHTMLDOMNode_appendChild(pnode, cnode, &out_n);
             if (out_n) IHTMLDOMNode_Release(out_n);
-            DomEvilArg evil_d1 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0 };
+            DomEvilArg evil_d1 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0, 0, 0, 0, 0 };
             hr = IHTMLDOMNode_removeChild(pnode, (IHTMLDOMNode *)&evil_d1.iface, (IHTMLDOMNode **)page);
             CHECK(hr == E_POINTER, "dom: direct removeChild RO out hr=0x%08lx", (unsigned long)hr);
             protect_rw(page);
 
-            DomEvilArg evil_d2 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)child_el, NULL, page, 0 };
+            DomEvilArg evil_d2 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)child_el, NULL, page, 0, 0, 0, 0, 0 };
             hr = IHTMLElement_contains(parent_el, (IHTMLElement *)&evil_d2.iface, (VARIANT_BOOL *)page);
             CHECK(hr == E_POINTER, "dom: direct contains RO out hr=0x%08lx", (unsigned long)hr);
             protect_rw(page);
 
             IHTMLDOMNode3 *pnode3 = NULL;
             if (SUCCEEDED(IHTMLElement_QueryInterface(parent_el, &kIID_IHTMLDOMNode3, (void **)&pnode3)) && pnode3) {
-                DomEvilArg evil_d3 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0 };
+                DomEvilArg evil_d3 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0, 0, 0, 0, 0 };
                 hr = IHTMLDOMNode3_isEqualNode(pnode3, (IHTMLDOMNode3 *)&evil_d3.iface, (VARIANT_BOOL *)page);
                 CHECK(hr == E_POINTER, "dom: isEqualNode RO out hr=0x%08lx", (unsigned long)hr);
                 protect_rw(page);
 
-                DomEvilArg evil_d4 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0 };
+                DomEvilArg evil_d4 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0, 0, 0, 0, 0 };
                 hr = IHTMLDOMNode3_isSameNode(pnode3, (IHTMLDOMNode3 *)&evil_d4.iface, (VARIANT_BOOL *)page);
                 CHECK(hr == E_POINTER, "dom: isSameNode RO out hr=0x%08lx", (unsigned long)hr);
                 protect_rw(page);
 
-                DomEvilArg evil_d5 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0 };
+                DomEvilArg evil_d5 = { { &g_dom_evil_vtbl }, 1, (IUnknown *)cnode, NULL, page, 0, 0, 0, 0, 0 };
                 hr = IHTMLDOMNode3_compareDocumentPosition(pnode3, (IHTMLDOMNode *)&evil_d5.iface, (unsigned short *)page);
                 CHECK(hr == E_POINTER, "dom: compareDocumentPosition RO out hr=0x%08lx", (unsigned long)hr);
                 protect_rw(page);
@@ -353,12 +520,19 @@ typedef struct {
     IObjectSafety iface;
     LONG refs;
     void *protect_page;
+    int riid_checks;
+    int riid_in_guest_vm;
 } EvilSafetyObj;
 
 static HRESULT WINAPI evil_safety_qi(IObjectSafety *iface, REFIID riid, void **ppv)
 {
     EvilSafetyObj *self = (EvilSafetyObj *)iface;
     *ppv = NULL;
+    self->riid_checks++;
+    MEMORY_BASIC_INFORMATION mbi;
+    memset(&mbi, 0, sizeof(mbi));
+    if (VirtualQuery(riid, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT)
+        self->riid_in_guest_vm++;
     if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &kIID_IObjectSafety)) {
         InterlockedIncrement(&self->refs);
         *ppv = iface;
@@ -402,11 +576,11 @@ typedef struct {
     LONG refs;
     void *protect_on_addref;
     int addref_armed;
+    int throw_on_release;
 } EvilAddRefUnk;
 
 static HRESULT WINAPI evil_ar_qi(IUnknown *iface, REFIID riid, void **ppv)
 {
-    EvilAddRefUnk *self = (EvilAddRefUnk *)iface;
     *ppv = NULL;
     if (IsEqualGUID(riid, &IID_IUnknown)) {
         IUnknown_AddRef(iface);
@@ -427,9 +601,20 @@ static ULONG WINAPI evil_ar_addref(IUnknown *iface)
 }
 static ULONG WINAPI evil_ar_release(IUnknown *iface)
 {
-    return (ULONG)InterlockedDecrement(&((EvilAddRefUnk *)iface)->refs);
+    EvilAddRefUnk *self = (EvilAddRefUnk *)iface;
+    ULONG r = (ULONG)InterlockedDecrement(&self->refs);
+    if (self->throw_on_release) {
+        self->throw_on_release = 0;
+        RaiseException(0xE000161Bu, 0, 0, NULL);
+    }
+    return r;
 }
 static IUnknownVtbl g_evil_ar_vtbl = { evil_ar_qi, evil_ar_addref, evil_ar_release };
+
+static void seh_rel_doc_unk(void *arg)
+{
+    IUnknown_Release((IUnknown *)arg);
+}
 
 static void test_mshtml_doc(void)
 {
@@ -450,7 +635,7 @@ static void test_mshtml_doc(void)
         if (sm) {
             struct { GUID clsid; IUnknown *pUnk; DWORD dwFlags; } ctx;
             memset(&ctx, 0, sizeof(ctx));
-            EvilSafetyObj safety = { { &g_evil_safety_vtbl }, 1, page };
+            EvilSafetyObj safety = { { &g_evil_safety_vtbl }, 1, page, 0, 0 };
             ctx.pUnk = (IUnknown *)&safety.iface;
             ctx.dwFlags = 1;
 
@@ -460,6 +645,8 @@ static void test_mshtml_doc(void)
                 sm, &kGUID_ConfirmSafety, ppPol, pcbPol, (BYTE *)&ctx, sizeof(ctx), 0);
             CHECK(hr == E_POINTER, "doc: QueryCustomPolicy RO out hr=0x%08lx (want E_POINTER)", (unsigned long)hr);
             CHECK(safety.refs == 1, "doc: QueryCustomPolicy leaked safety ref (%ld)", (long)safety.refs);
+            CHECK(safety.riid_checks >= 2 && safety.riid_in_guest_vm == safety.riid_checks,
+                  "doc: QueryCustomPolicy REFIID in guest VM (%d/%d)", safety.riid_in_guest_vm, safety.riid_checks);
             protect_rw(page);
             IInternetHostSecurityManager_Release(sm);
         }
@@ -475,7 +662,7 @@ static void test_mshtml_doc(void)
             void **vt = *(void ***)hlt;
             hlt_set_fn set_bc = (hlt_set_fn)vt[3];
             hlt_get_fn get_bc = (hlt_get_fn)vt[4];
-            EvilAddRefUnk bc = { { &g_evil_ar_vtbl }, 1, page, 0 };
+            EvilAddRefUnk bc = { { &g_evil_ar_vtbl }, 1, page, 0, 0 };
             CHECK(SUCCEEDED(set_bc(hlt, &bc.iface)), "doc: SetBrowseContext");
             CHECK(bc.refs == 2, "doc: SetBrowseContext refs=%ld", (long)bc.refs);
             bc.addref_armed = 1;
@@ -494,7 +681,7 @@ static void test_mshtml_doc(void)
         IOleDocument *od = NULL;
         if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &kIID_IOleDocument, (void **)&od)) && od) {
             ULONG doc_refs_before = com_refcount((IUnknown *)doc);
-            EvilAddRefUnk site = { { &g_evil_ar_vtbl }, 1, page, 1 };
+            EvilAddRefUnk site = { { &g_evil_ar_vtbl }, 1, page, 1, 0 };
             HRESULT hr = IOleDocument_CreateView(od, (IOleInPlaceSite *)&site.iface, NULL, 0, (IOleDocumentView **)page);
             CHECK(hr == E_POINTER, "doc: CreateView RO out hr=0x%08lx (want E_POINTER)", (unsigned long)hr);
             ULONG doc_refs_after = com_refcount((IUnknown *)doc);
@@ -502,6 +689,34 @@ static void test_mshtml_doc(void)
                   (unsigned long)doc_refs_after, (unsigned long)doc_refs_before);
             protect_rw(page);
             IOleDocument_Release(od);
+        }
+    }
+
+    /* 2d. ~DocExtensionsImpl() SEH unwind: throwing in view_adv_sink Release must still release browse_ctx */
+    {
+        IHTMLDocument2 *doc_seh = create_doc();
+        if (doc_seh) {
+            typedef HRESULT (WINAPI *hlt_set_fn)(IUnknown *, IUnknown *);
+            IUnknown *hlt = NULL;
+            IViewObject *vo = NULL;
+            EvilAddRefUnk bc_s = { { &g_evil_ar_vtbl }, 1, NULL, 0, 0 };
+            EvilAddRefUnk vs_s = { { &g_evil_ar_vtbl }, 1, NULL, 0, 0 };
+            if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc_seh, &kIID_IHlinkTarget, (void **)&hlt)) && hlt) {
+                hlt_set_fn set_bc = (hlt_set_fn)((*(void ***)hlt)[3]);
+                set_bc(hlt, &bc_s.iface);
+                IUnknown_Release(hlt);
+            }
+            if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc_seh, &IID_IViewObject, (void **)&vo)) && vo) {
+                IViewObject_SetAdvise(vo, DVASPECT_CONTENT, 0, (IAdviseSink *)&vs_s.iface);
+                IViewObject_Release(vo);
+            }
+            CHECK(bc_s.refs == 2 && vs_s.refs == 2, "doc: 2d setup refs bc=%ld vs=%ld", (long)bc_s.refs, (long)vs_s.refs);
+            vs_s.throw_on_release = 1;
+            struct seh_node sn = { 0, 0 };
+            int caught = seh_run(seh_rel_doc_unk, doc_seh, &sn);
+            CHECK(caught == 1 && sn.code == 0xE000161Bu, "doc: ~DocExtensionsImpl SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
+            CHECK(vs_s.refs == 1, "doc: ~DocExtensionsImpl dropped view_adv_sink (%ld)", (long)vs_s.refs);
+            CHECK(bc_s.refs == 1, "doc: ~DocExtensionsImpl SEH leaked browse_ctx (%ld vs 1)", (long)bc_s.refs);
         }
     }
 
@@ -642,6 +857,23 @@ static void test_mshtml_events(void)
         IHTMLElement_Release(el);
     }
 
+    /* 3d. HtmlEventObj::put_returnValue sole-ref SelfPin across VariantCopy AddRef */
+    {
+        IHTMLDocument4 *doc4 = NULL;
+        if (SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &IID_IHTMLDocument4, (void **)&doc4)) && doc4) {
+            IHTMLEventObj *ev = NULL;
+            if (SUCCEEDED(IHTMLDocument4_createEventObject(doc4, NULL, &ev)) && ev) {
+                SoleDropDisp sd = { { &g_sd_vtbl }, 1, (IUnknown *)ev };
+                VARIANT v; VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = &sd.iface;
+                HRESULT hr = IHTMLEventObj_put_returnValue(ev, v);
+                CHECK(SUCCEEDED(hr), "events: HtmlEventObj::put_returnValue sole-ref SelfPin hr=0x%08lx", (unsigned long)hr);
+                CHECK(sd.release_on_addref == NULL && sd.refs == 1,
+                      "events: HtmlEventObj::put_returnValue cleaned (%ld)", (long)sd.refs);
+            }
+            IHTMLDocument4_Release(doc4);
+        }
+    }
+
     VirtualFree(page, 0, MEM_RELEASE);
     IHTMLDocument2_Release(doc);
 }
@@ -654,6 +886,8 @@ typedef struct {
     void *protect_page;
     HRESULT ret_hr;
     IDispatch *ret_ext;
+    int skip_addref_ret_ext; /* Finding 2: write unowned pointer on hr < 0 */
+    int throw_on_release;    /* Finding 2: SEH in uih->Release() */
 } EvilUIHandler;
 
 static HRESULT WINAPI evil_uih_qi(IDocHostUIHandler *iface, REFIID riid, void **ppv)
@@ -668,12 +902,21 @@ static HRESULT WINAPI evil_uih_qi(IDocHostUIHandler *iface, REFIID riid, void **
     return E_NOINTERFACE;
 }
 static ULONG WINAPI evil_uih_addref(IDocHostUIHandler *iface) { return (ULONG)InterlockedIncrement(&((EvilUIHandler *)iface)->refs); }
-static ULONG WINAPI evil_uih_release(IDocHostUIHandler *iface) { return (ULONG)InterlockedDecrement(&((EvilUIHandler *)iface)->refs); }
+static ULONG WINAPI evil_uih_release(IDocHostUIHandler *iface)
+{
+    EvilUIHandler *self = (EvilUIHandler *)iface;
+    ULONG r = (ULONG)InterlockedDecrement(&self->refs);
+    if (self->throw_on_release) {
+        self->throw_on_release = 0;
+        RaiseException(0xE000161Au, 0, 0, NULL);
+    }
+    return r;
+}
 static HRESULT WINAPI evil_uih_get_external(IDocHostUIHandler *iface, IDispatch **ppDispatch)
 {
     EvilUIHandler *self = (EvilUIHandler *)iface;
     if (self->ret_ext) {
-        IDispatch_AddRef(self->ret_ext);
+        if (!self->skip_addref_ret_ext) IDispatch_AddRef(self->ret_ext);
         *ppDispatch = self->ret_ext;
     }
     if (self->protect_page) {
@@ -751,6 +994,17 @@ static IDispatchVtbl g_evil_road_vtbl = {
     evil_ev_gtic, evil_ev_gti, evil_ev_gid, evil_ev_invoke
 };
 
+typedef struct {
+    IHTMLWindow2 *win;
+    IDispatch **out;
+} SehGetExtArg;
+
+static void seh_get_ext_fn(void *arg)
+{
+    SehGetExtArg *a = (SehGetExtArg *)arg;
+    IHTMLWindow2_get_external(a->win, a->out);
+}
+
 static void test_mshtml_location(void)
 {
     IHTMLDocument2 *doc = create_doc();
@@ -761,7 +1015,7 @@ static void test_mshtml_location(void)
     CHECK(page != NULL, "loc: alloc_page");
     if (!page) { IHTMLDocument2_Release(doc); return; }
 
-    EvilUIHandler uih = { { &g_evil_uih_vtbl }, 1, NULL, E_NOINTERFACE, NULL };
+    EvilUIHandler uih = { { &g_evil_uih_vtbl }, 1, NULL, E_NOINTERFACE, NULL, 0, 0 };
     EvilClientSite cs = { { &g_evil_cs_vtbl }, 1, &uih };
     IOleObject *ole = NULL;
     CHECK(SUCCEEDED(IHTMLDocument2_QueryInterface(doc, &IID_IOleObject, (void **)&ole)) && ole, "loc: QI IOleObject");
@@ -790,22 +1044,48 @@ static void test_mshtml_location(void)
         CHECK(ext_obj.refs == 1, "loc: get_external(S_OK) leaked ext ref (%ld)", (long)ext_obj.refs);
         protect_rw(page);
 
-        /* 4c. IHTMLWindow7::put_performance SelfPin across VariantCopy AddRef */
-        IHTMLWindow7 *win7 = NULL;
-        if (SUCCEEDED(IHTMLWindow2_QueryInterface(win, &kIID_IHTMLWindow7, (void **)&win7)) && win7) {
-            /* Add an extra ref so dropping it inside AddRef exercises SelfPin cleanly */
-            IHTMLWindow7_AddRef(win7);
-            EvilRelOnAddRefDisp perf_obj = { { &g_evil_road_vtbl }, 1, (IUnknown *)win7 };
-            VARIANT vp;
-            VariantInit(&vp);
-            vp.vt = VT_DISPATCH;
-            vp.pdispVal = &perf_obj.iface;
-            hr = IHTMLWindow7_put_performance(win7, vp);
-            CHECK(SUCCEEDED(hr), "loc: put_performance SelfPin hr=0x%08lx", (unsigned long)hr);
-            CHECK(perf_obj.release_on_addref == NULL, "loc: put_performance AddRef ran");
-            VariantInit(&vp);
-            IHTMLWindow7_put_performance(win7, vp);
-            IHTMLWindow7_Release(win7);
+        /* 4b2. get_external: failing GetExternal writes unowned *ppDispatch + uih->Release throws SEH -> must NOT release unowned ext! */
+        {
+            EvilRelOnAddRefDisp unowned_ext = { { &g_evil_road_vtbl }, 1, NULL };
+            uih.protect_page = NULL;
+            uih.ret_hr = E_FAIL;
+            uih.ret_ext = &unowned_ext.iface;
+            uih.skip_addref_ret_ext = 1;
+            uih.throw_on_release = 1;
+            IDispatch *out_ext = NULL;
+            SehGetExtArg sga = { win, &out_ext };
+            struct seh_node sn = { 0, 0 };
+            int caught = seh_run(seh_get_ext_fn, &sga, &sn);
+            CHECK(caught == 1 && sn.code == 0xE000161Au, "loc: get_external uih Release SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
+            CHECK(unowned_ext.refs == 1, "loc: get_external released unowned ext on hr<0 SEH (%ld vs 1)", (long)unowned_ext.refs);
+            uih.skip_addref_ret_ext = 0;
+            uih.ret_ext = NULL;
+        }
+
+        /* 4c. IHTMLWindow7::put_performance genuine sole-ref SelfPin across VariantCopy AddRef */
+        {
+            IHTMLDocument2 *doc2 = create_doc();
+            IHTMLWindow2 *w2 = NULL;
+            IHTMLWindow7 *win7 = NULL;
+            if (doc2 && SUCCEEDED(IHTMLDocument2_get_parentWindow(doc2, &w2)) && w2) {
+                if (SUCCEEDED(IHTMLWindow2_QueryInterface(w2, &kIID_IHTMLWindow7, (void **)&win7)) && win7) {
+                    /* Release w2 AND doc2 so win7 holds the GENUINE sole remaining ref to HtmlWindowObj! */
+                    IHTMLWindow2_Release(w2); w2 = NULL;
+                    IHTMLDocument2_Release(doc2); doc2 = NULL;
+                    CHECK(com_refcount((IUnknown *)win7) == 1, "loc: put_performance win7 sole ref=%lu", (unsigned long)com_refcount((IUnknown *)win7));
+                    EvilRelOnAddRefDisp perf_obj = { { &g_evil_road_vtbl }, 1, (IUnknown *)win7 };
+                    VARIANT vp;
+                    VariantInit(&vp);
+                    vp.vt = VT_DISPATCH;
+                    vp.pdispVal = &perf_obj.iface;
+                    hr = IHTMLWindow7_put_performance(win7, vp);
+                    CHECK(SUCCEEDED(hr), "loc: put_performance sole-ref SelfPin hr=0x%08lx", (unsigned long)hr);
+                    CHECK(perf_obj.release_on_addref == NULL && perf_obj.refs == 1,
+                          "loc: put_performance sole-ref cleaned (%ld)", (long)perf_obj.refs);
+                }
+                if (w2) IHTMLWindow2_Release(w2);
+            }
+            if (doc2) IHTMLDocument2_Release(doc2);
         }
         IHTMLWindow2_Release(win);
     }

@@ -1181,8 +1181,9 @@ static void invoke_mshtml_event_handler(IDispatch *handler, IDispatch *self_disp
     if (!handler || !tt_probe_com_slots(handler, {6})) return;
 
     void *dispex_raw = nullptr;
+    GUID g_dex = IID_IDispatchEx_x;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall ac; qhr = handler->QueryInterface(IID_IDispatchEx_x, &dispex_raw); }
+    { tt::AppCall ac; qhr = handler->QueryInterface(g_dex, &dispex_raw); }
     if (qhr >= 0 && dispex_raw && tt_probe_com_slots(dispex_raw, {8})) {
         auto *dispex = static_cast<IDispatchEx_x *>(dispex_raw);
         tt::UnwindUndo dispex_u(dispex, [](void *p) { tt::com_release_safe(static_cast<IDispatchEx_x *>(p)); });
@@ -1208,12 +1209,12 @@ static void invoke_mshtml_event_handler(IDispatch *handler, IDispatch *self_disp
     }
     if (dispex_raw) tt::com_release_safe(static_cast<tt::IUnknown *>(dispex_raw));
 
-    static const GUID kNullGuid = {};
+    GUID null_guid{};
     DISPPARAMS dp{};
     VARIANT vres;
     tt_VariantInit(&vres);
     EXCEPINFO ei{};
-    { tt::AppCall ac; handler->Invoke(0, kNullGuid, 0, kDispMethod, &dp, &vres, &ei, nullptr); }
+    { tt::AppCall ac; handler->Invoke(0, null_guid, 0, kDispMethod, &dp, &vres, &ei, nullptr); }
     free_excepinfo_x(ei);
     tt_VariantClear(&vres);
 }
