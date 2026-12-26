@@ -2009,8 +2009,10 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     if (options.dwSize != sizeof(DispatcherQueueOptions_)) return E_INVALIDARG;
     if (options.threadType != DQTYPE_DEDICATED_ && options.threadType != DQTYPE_CURRENT_) return E_INVALIDARG;
+    /* Win11 26100: DQTYPE_THREAD_DEDICATED requires DQTAT_COM_ASTA (1) or DQTAT_COM_STA (2);
+     * DQTAT_COM_NONE (0) fails with E_INVALIDARG, whereas DQTYPE_THREAD_CURRENT accepts any apartmentType. */
     if (options.threadType == DQTYPE_DEDICATED_ &&
-        (options.apartmentType < DQTAT_NONE_ || options.apartmentType > DQTAT_STA_))
+        (options.apartmentType < DQTAT_ASTA_ || options.apartmentType > DQTAT_STA_))
         return E_INVALIDARG;
     *out = nullptr;
 

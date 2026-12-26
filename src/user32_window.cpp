@@ -11,6 +11,7 @@ extern "C" void tt_clear_real_class(HWND);
 extern "C" const char *tt_lookup_real_class(HWND);
 extern "C" HWND tt_get_shell_window_for_desk(int desk);
 bool tt_menu_valid(HMENU h);                    /* menu.cpp */
+bool tt_caret_info(HWND *h, RECT *r, bool *visible); /* stdctrls.cpp */
 bool tt_trace_budget(unsigned *n, const char *what); /* process.cpp */
 extern DWORD g_proc_default_layout;            /* user32_ui_ext.cpp: SetProcessDefaultLayout */
 #include "nls.h"
@@ -2076,6 +2077,14 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     placement_forget(h);
     tt_menu_window_destroyed(h, tt_is_child(w) ? NULL : w->menu);   /* a window takes its menu with it */
     tt_clip_window_destroyed(h);
+    if (tt_thread_has_teb() && tt_current() == w->thread) {
+        HWND ch = nullptr; RECT cr = {}; bool vis = false;
+        if (::tt_caret_info(&ch, &cr, &vis) && ch == h) {
+            DWORD saved_err = tt_get_last_error();
+            if (auto dc_fn = TT_BUILTIN_FN("user32", DestroyCaret, BOOL)) dc_fn();
+            tt_set_last_error(saved_err);
+        }
+    }
     tt_shell_window_destroyed(h);
     implicit_attach_detach(h);
     tt_user32_focus_window_destroyed(h);   /* shell_ext: property store, animations, appbar, theme/notify state */

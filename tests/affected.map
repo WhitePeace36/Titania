@@ -16559,3 +16559,19 @@ src/com_runtime.cpp              ^test_h19_post139a_1440\b
 src/ole32_moniker.cpp            ^test_h19_post139a_1440\b
 src/orpc_types.cpp               ^test_h19_post139a_1440\b
 tests/test_h19_post139a_1440.c   ^test_h19_post139a_1440\b
+
+# Sweep-119 Wave 1 (S119-OPEN-1/2/4/7/12/15/16 Win11 26100 implicit behaviors)
+src/iocp.cpp                 ^test_s119_wave1_1440\b
+src/user32_msg.cpp           ^test_s119_wave1_1440\b
+src/user32.cpp               ^test_s119_wave1_1440\b
+src/user32_internal.h        ^test_s119_wave1_1440\b
+src/user32_window.cpp        ^test_s119_wave1_1440\b
+src/gdi_dc.cpp               ^test_s119_wave1_1440\b
+src/gdi.cpp                  ^test_s119_wave1_1440\b
+src/gdi_region.cpp           ^test_s119_wave1_1440\b
+src/shlwapi_misc.cpp         ^test_s119_wave1_1440\b
+src/shcore_ext.cpp           ^test_s119_wave1_1440\b
+src/coremessaging.cpp        ^test_s119_wave1_1440\b
+src/gdiplus.cpp              ^test_s119_wave1_1440\b
+src/winmm_timer.cpp          ^test_s119_wave1_1440\b
+tests/test_s119_wave1_1440.c ^test_s119_wave1_1440\b

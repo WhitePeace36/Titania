@@ -663,6 +663,7 @@ static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *i
     }
     __atomic_add_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
     *token = __atomic_add_fetch(&startup_tokens, 1, __ATOMIC_RELAXED);
+    tt_set_last_error(0);
     return Ok;
 }
 static WINAPI void tt_GdiplusShutdown(ULONG_PTR)

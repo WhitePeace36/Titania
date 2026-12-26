@@ -1368,10 +1368,19 @@ static void iocp_store_binding_locked(tt_object *f, tt_object *port_obj, ULONG_P
     __atomic_store_n(&f->port, port_obj, __ATOMIC_RELEASE);
     __atomic_store_n(&f->port_seq, s + 2u, __ATOMIC_RELEASE);
 }
+extern bool tt_sock_synchronous(tt_object *o);   /* ws2_32.cpp */
+/* a file or socket opened for synchronous I/O (no FILE_FLAG_OVERLAPPED / no WSA_FLAG_OVERLAPPED) takes no port:
+ * Windows fails the association with ERROR_INVALID_PARAMETER, as NtSetInformationFile(FileCompletionInformation) does. */
+static bool iocp_sync_file(const tt_object *f)
+{
+    return f->type == TT_OBJ_FILE &&
+           (!f->u.file.overlapped || (f->u.file.sock && tt_sock_synchronous(const_cast<tt_object *>(f))));
+}
 /* FileReplaceCompletionInformation: f's completions go to port_obj with key from now on (NULL: to no port; Go's
  * net.Conn.File() disassociates a socket this way). false: a thread-pool handle, whose port is not the program's */
 bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
 {
+    if (port_obj && iocp_sync_file(f)) return false;
     tt::ScopedLock l(bind_lock);
     tt_object *old = __atomic_load_n(&f->port, __ATOMIC_ACQUIRE);
     if (port *op = port_of(old); op && op->unbind) return false;
@@ -1398,11 +1407,6 @@ bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
  * port reference leaked) */
 extern bool tt_http_queue_is(const tt_object *o);
 extern bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only);
-/* a file opened for synchronous I/O (no FILE_FLAG_OVERLAPPED) takes no port: Windows fails the association with
- * ERROR_INVALID_PARAMETER, as NtSetInformationFile(FileCompletionInformation) does. asyncio's proactor relies on it to
- * reject such handles (bug: bound, its overlapped ReadFile then blocked for good). \Device\Afd handles carry a socket
- * and are asynchronous */
-static bool iocp_sync_file(const tt_object *f) { return f->type == TT_OBJ_FILE && !f->u.file.overlapped && !f->u.file.sock; }
 /* binds a file or socket handle to port with key, as CreateIoCompletionPort does: 0, or the error (an invalid
  * handle, a synchronous one, one bound to a port already) */
 DWORD tt_iocp_bind(HANDLE file, tt_object *port_obj, ULONG_PTR key)

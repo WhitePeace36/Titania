@@ -4,6 +4,7 @@
  * are posted into the owner's queue, so WndProcs always run on the right thread.
  */
 #include "user32_internal.h"
+#include "util/keep_errno.h"
 #include "monitor_list.h"
 #include "nls.h"
 #include <unordered_map>
@@ -38,6 +39,17 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
         else __atomic_add_fetch(&queues_live, 1, __ATOMIC_RELAXED);
     }
     return __atomic_load_n(&t->msgq, __ATOMIC_SEQ_CST);   /* after queue_ref's q_lookups count */
+}
+/* gdi.cpp / gdi_dc.cpp / gdi_region.cpp: on Win11 26100, GDI32/win32k entry points convert the calling
+ * thread to a GUI thread (IsGUIThread(FALSE) == TRUE) without modifying LastError or errno. */
+void tt_user_ensure_gui_thread(void)
+{
+    tt_thread *me = tt_current();
+    if (!me) return;
+    if (!__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE)) {
+        tt::KeepErrno ke;
+        tt_user32::queue_of(me);
+    }
 }
 /* (under the lock) false: no memory. head stays and tail is stored once: whoever compares them without the lock never sees an empty
  * queue meanwhile */

@@ -140,12 +140,14 @@ constexpr int ASYNC_CANCELED_  = 2;
 constexpr int ASYNC_ERROR_     = 3;
 
 /* Windows SDK shlwapi.h CTF_* thread creation flags */
-constexpr DWORD CTF_INSIST_        = 0x0001u;
-constexpr DWORD CTF_THREAD_REF_    = 0x0002u;
-constexpr DWORD CTF_PROCESS_REF_   = 0x0004u;
-constexpr DWORD CTF_COINIT_STA_    = 0x0008u;
-constexpr DWORD CTF_OLEINITIALIZE_ = 0x0800u;
-constexpr DWORD CTF_COINIT_MTA_    = 0x1000u;
+constexpr DWORD CTF_INSIST_         = 0x0001u;
+constexpr DWORD CTF_THREAD_REF_     = 0x0002u;
+constexpr DWORD CTF_PROCESS_REF_    = 0x0004u;
+constexpr DWORD CTF_COINIT_STA_     = 0x0008u;
+constexpr DWORD CTF_FREELIBANDEXIT_ = 0x0010u;
+constexpr DWORD CTF_OLEINITIALIZE_  = 0x0800u;
+constexpr DWORD CTF_COINIT_MTA_     = 0x1000u;
+constexpr DWORD CTF_NOADDREFLIB_    = 0x2000u;
 
 /* Refcounted COM holder backed by tt::ComBoxNode (nothrow, probed Release under AppCall, CallRefs-friendly). */
 static void sh_com_rel(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
@@ -2089,6 +2091,7 @@ struct ThreadWithHandleArgs {
     HANDLE ready;
     tt::IUnknown *tref;
     tt::IUnknown *pref;
+    HMODULE free_mod;
 };
 
 static WINAPI DWORD sh_thread_with_handle_entry(void *param)
@@ -2101,24 +2104,39 @@ static WINAPI DWORD sh_thread_with_handle_entry(void *param)
     HANDLE ready = a->ready;
     tt::IUnknown *tref = a->tref;
     tt::IUnknown *pref = a->pref;
+    HMODULE free_mod = a->free_mod;
     delete a;
 
-    tt::CallRefs refs;
-    if (flags & CTF_OLEINITIALIZE_) {
-        if (OLE(OleInitialize, HRESULT, void *)(nullptr) >= 0)
-            refs.hold((void *)1, [](void *) { OLE(OleUninitialize, void, void)(); });
-    } else if (flags & (CTF_COINIT_STA_ | CTF_COINIT_MTA_)) {
-        DWORD co_flags = (flags & CTF_COINIT_MTA_) ? 0u /* COINIT_MULTITHREADED */ : 2u /* COINIT_APARTMENTTHREADED */;
-        if (OLE(CoInitializeEx, HRESULT, void *, DWORD)(nullptr, co_flags) >= 0)
-            refs.hold((void *)1, [](void *) { OLE(CoUninitialize, void, void)(); });
-    }
-    if (pref) refs.hold(pref, sh_com_rel);
-    if (tref) refs.hold(tref, sh_com_rel);
-    if (ready) refs.hold(ready, [](void *ev) { K32(SetEvent, BOOL, HANDLE)((HANDLE)ev); });
-    if (sync && tt_code_callable((const void *)sync)) { tt::AppCall app; sync(data); }
-    if (ready) refs.undo(ready);
+    /* Win11 26100: every SHCreateThreadWithHandle worker thread is initialized as a GUI thread. */
+    if (auto is_gui = U32(IsGUIThread, BOOL, BOOL)) is_gui(TRUE);
+
     DWORD ret = 0;
-    if (proc && tt_code_callable((const void *)proc)) { tt::AppCall app; ret = proc(data); }
+    {
+        tt::CallRefs refs;
+        if (free_mod) refs.hold(free_mod, [](void *m) { K32(FreeLibrary, BOOL, HMODULE)((HMODULE)m); });
+        if (flags & CTF_OLEINITIALIZE_) {
+            if (OLE(OleInitialize, HRESULT, void *)(nullptr) >= 0)
+                refs.hold((void *)1, [](void *) { OLE(OleUninitialize, void, void)(); });
+        } else if (flags & (CTF_COINIT_STA_ | CTF_COINIT_MTA_)) {
+            DWORD co_flags = (flags & CTF_COINIT_MTA_) ? (0u /* COINIT_MULTITHREADED */ | 4u /* COINIT_DISABLE_OLE1DDE */)
+                                                       : (2u /* COINIT_APARTMENTTHREADED */ | 4u /* COINIT_DISABLE_OLE1DDE */);
+            HRESULT co = OLE(CoInitializeEx, HRESULT, void *, DWORD)(nullptr, co_flags);
+            if (co < 0 && !(flags & CTF_COINIT_MTA_)) co = OLE(CoInitializeEx, HRESULT, void *, DWORD)(nullptr, 4u);
+            if (co >= 0)
+                refs.hold((void *)1, [](void *) { OLE(CoUninitialize, void, void)(); });
+        }
+        if (pref) refs.hold(pref, sh_com_rel);
+        if (tref) refs.hold(tref, sh_com_rel);
+        if (ready) refs.hold(ready, [](void *ev) { K32(SetEvent, BOOL, HANDLE)((HANDLE)ev); });
+        if (sync && tt_code_callable((const void *)sync)) { tt::AppCall app; sync(data); }
+        if (ready) refs.undo(ready);
+        if (proc && tt_code_callable((const void *)proc)) { tt::AppCall app; ret = proc(data); }
+        if (free_mod) refs.give(free_mod);
+    }
+    if (free_mod) {
+        if (auto flae = K32(FreeLibraryAndExitThread, void, HMODULE, DWORD)) flae(free_mod, ret);
+        K32(FreeLibrary, BOOL, HMODULE)(free_mod);
+    }
     return ret;
 }
 
@@ -2647,11 +2665,23 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
         auto gpr = SHL_API("shcore", GetProcessReference, HRESULT, tt::IUnknown **);
         if (gpr && gpr(&pref) >= 0 && pref) refs.hold(pref, sh_com_rel);
     }
-    auto *args = new (std::nothrow) ThreadWithHandleArgs{ proc, sync, data, flags, ready, tref, pref };
+    HMODULE free_mod = nullptr;
+    bool own_mod_ref = false;
+    if (flags & CTF_FREELIBANDEXIT_) {
+        DWORD gmh_flags = 4u /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */
+                        | ((flags & CTF_NOADDREFLIB_) ? 2u /* UNCHANGED_REFCOUNT */ : 0u);
+        if (K32(GetModuleHandleExW, BOOL, DWORD, const WCHAR *, HMODULE *)(
+                gmh_flags, (const WCHAR *)(const void *)proc, &free_mod) && free_mod) {
+            own_mod_ref = !(flags & CTF_NOADDREFLIB_);
+            if (own_mod_ref) refs.hold(free_mod, [](void *m) { K32(FreeLibrary, BOOL, HMODULE)((HMODULE)m); });
+        }
+    }
+    auto *args = new (std::nothrow) ThreadWithHandleArgs{ proc, sync, data, flags, ready, tref, pref, free_mod };
     HANDLE h = args ? K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)(
         nullptr, 0, sh_thread_with_handle_entry, args, 0, nullptr) : nullptr;
     if (!h) {
         delete args;
+        if (own_mod_ref) refs.undo(free_mod);
         if (pref) refs.undo(pref);
         if (tref) refs.undo(tref);
         if (ready) refs.undo(ready);
@@ -2660,6 +2690,7 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
         { tt::AppCall app; proc(data); }
         return TRUE;
     }
+    if (own_mod_ref) refs.give(free_mod);
     if (pref) refs.give(pref);
     if (tref) refs.give(tref);
     if (ready) {
@@ -2675,6 +2706,7 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
     } else {
         K32(CloseHandle, BOOL, HANDLE)(h);
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 

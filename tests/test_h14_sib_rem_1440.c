@@ -170,7 +170,7 @@ static void test_coremessaging_dq(void)
     if (!cdqc) return;
 
     /* Part A: SIB-H14B-1 DispatchMessageW on non-LAA i386 */
-    DQ_OPTIONS_ opts = { sizeof(opts), 1 /* DQTYPE_THREAD_DEDICATED */, 0 /* DQTAT_COM_NONE */ };
+    DQ_OPTIONS_ opts = { sizeof(opts), 1 /* DQTYPE_THREAD_DEDICATED */, 2 /* DQTAT_COM_STA */ };
     IDqCtrl_ *ctrl = NULL;
     HRESULT hr = cdqc(opts, &ctrl);
     CHECK(SUCCEEDED(hr) && ctrl != NULL, "CreateDispatcherQueueController hr=0x%08lx", (unsigned long)hr);

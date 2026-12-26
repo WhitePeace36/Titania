@@ -125,7 +125,7 @@ static void test_h15g_1(void)
     if (!create_dq) return;
 
     for (int i = 0; i < 4; i++) {
-        DQOptions opt = { sizeof(DQOptions), 1 /* DQTYPE_THREAD_DEDICATED */, (i & 1) ? 2 /* STA */ : 0 /* NONE */ };
+        DQOptions opt = { sizeof(DQOptions), 1 /* DQTYPE_THREAD_DEDICATED */, (i & 1) ? 2 /* STA */ : 1 /* ASTA */ };
         IUnknown *ctrl = NULL;
         HRESULT hr = create_dq(opt, (void **)&ctrl);
         CHECK(hr == S_OK && ctrl != NULL, "H15G-1: CreateDispatcherQueueController[%d] hr=0x%08lx", i, (unsigned long)hr);

@@ -1120,8 +1120,17 @@ bool tt_gdi_region_set(HANDLE rgn, const pixman_region32_t *in)
     pixman_region32_copy(&r->r, (pixman_region32_t *)in);
     return true;
 }
+extern void tt_user_ensure_gui_thread(void);
+extern bool tt_caret_info(HWND *h, RECT *r, bool *visible);   /* stdctrls.cpp */
+static inline void gdi_ensure_gui_thread(void)
+{
+    tt_thread *me = tt_current();
+    if (__builtin_expect(me != nullptr && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE), 0))
+        tt_user_ensure_gui_thread();
+}
 static WINAPI __attribute__((noinline)) HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
 {
+    gdi_ensure_gui_thread();
     auto get_desktop = TT_BUILTIN_FN("user32", GetDesktopWindow, HWND);
     HWND desk = get_desktop ? get_desktop() : nullptr;
     std::vector<pending_present> jobs;
@@ -1320,10 +1329,63 @@ static WINAPI TT_NOSP HWND tt_WindowFromDC(HDC h)
 }
 typedef struct { HDC hdc; BOOL fErase; RECT rcPaint; BOOL fRestore, fIncUpdate; BYTE rgbReserved[32]; } PAINTSTRUCT_;
 void tt_window_painted(void);   /* user32.cpp */
+struct paint_caret_entry { HDC dc; HWND wnd; HWND caret_hwnd; uint64_t tid; };
+static std::vector<paint_caret_entry> paint_carets;
+static bool hwnd_is_self_or_descendant(HWND root, HWND h)
+{
+    for (int d = 0; h && d < 64; d++) {
+        if (h == root) return true;
+        tt_window *tw = tt_window_get(h);
+        if (!tw) break;
+        h = tw->parent;
+    }
+    return false;
+}
+/* Win11 26100: BeginPaint hides the calling thread's caret if owned by h (or a child), EndPaint restores it,
+ * preserving LastError and any caller-applied HideCaret nesting count. */
+static void paint_caret_hide(HWND h, HDC dc)
+{
+    tt_thread *me = tt_current();
+    if (!me || !dc) return;
+    HWND ch = nullptr; RECT cr = {}; bool vis = false;
+    if (!tt_caret_info(&ch, &cr, &vis) || !hwnd_is_self_or_descendant(h, ch)) return;
+    DWORD saved_err = tt_get_last_error();
+    auto hide_fn = TT_BUILTIN_FN("user32", HideCaret, BOOL, HWND);
+    BOOL hid = hide_fn ? hide_fn(ch) : FALSE;
+    tt_set_last_error(saved_err);
+    if (!hid) return;
+    gdi_guard g;
+    paint_carets.erase(std::remove_if(paint_carets.begin(), paint_carets.end(),
+        [](const paint_caret_entry &e) { return !tt_window_get(e.wnd); }), paint_carets.end());
+    paint_carets.push_back({ dc, h, ch, me->serial });
+}
+static void paint_caret_restore(HDC dc)
+{
+    tt_thread *me = tt_current();
+    if (!me || !dc) return;
+    HWND ch = nullptr;
+    {
+        gdi_guard g;
+        for (size_t i = paint_carets.size(); i > 0; i--) {
+            if (paint_carets[i - 1].dc == dc && paint_carets[i - 1].tid == me->serial) {
+                ch = paint_carets[i - 1].caret_hwnd;
+                paint_carets.erase(paint_carets.begin() + (ptrdiff_t)(i - 1));
+                break;
+            }
+        }
+    }
+    if (!ch) return;
+    HWND cur = nullptr; RECT cr = {}; bool vis = false;
+    if (!tt_caret_info(&cur, &cr, &vis) || cur != ch || vis) return;
+    DWORD saved_err = tt_get_last_error();
+    if (auto show_fn = TT_BUILTIN_FN("user32", ShowCaret, BOOL, HWND)) show_fn(ch);
+    tt_set_last_error(saved_err);
+}
 static void begin_paint_undo(void *p)
 {
     HDC hdc = (HDC)p;
     if (!hdc) return;
+    paint_caret_restore(hdc);
     {
         gdi_guard g;
         if (gdi_dc *d = gdi_get_dc(hdc)) {
@@ -1337,6 +1399,7 @@ static void begin_paint_undo(void *p)
  * due, WM_ERASEBKGND only if an erase was asked for (it erases the update region, nothing else). */
 static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
 {
+    gdi_ensure_gui_thread();
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
@@ -1414,6 +1477,7 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
         }
     }
     pixman_region32_fini(&upd);
+    if (dc) paint_caret_hide(h, dc);
     if (erase) {
         tt::UnwindUndo dc_u((void *)dc, begin_paint_undo);
         BOOL fe = !sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
@@ -1437,6 +1501,7 @@ static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
         }
     }
     tt_ReleaseDC(h, hdc);
+    paint_caret_restore(hdc);
     if (defer_depth == 1) tt_user_painted();   /* (more: inside an UpdateWindow, whose caller may be half way through its own paint) */
     return TRUE;
 }

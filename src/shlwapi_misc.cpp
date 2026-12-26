@@ -50,7 +50,8 @@ pthread_cond_t g_pref_cv = PTHREAD_COND_INITIALIZER;
 IUnknown *g_process_ref;
 uint32_t g_pref_readers;
 uint32_t g_pref_waiters;
-constexpr DWORD CTF_INSIST_ = 0x1, CTF_THREAD_REF_ = 0x2, CTF_PROCESS_REF_ = 0x4, CTF_COINIT_ = 0x8;
+constexpr DWORD CTF_INSIST_ = 0x1, CTF_THREAD_REF_ = 0x2, CTF_PROCESS_REF_ = 0x4, CTF_COINIT_STA_ = 0x8,
+                CTF_FREELIBANDEXIT_ = 0x10, CTF_OLEINITIALIZE_ = 0x800, CTF_COINIT_MTA_ = 0x1000, CTF_NOADDREFLIB_ = 0x2000;
 
 HRESULT get_thread_ref(IUnknown **out)
 {
@@ -98,25 +99,43 @@ HRESULT get_process_ref(IUnknown **out)
     return S_OK;
 }
 
-struct ThreadStart { DWORD (WINAPI *proc)(void *); DWORD (WINAPI *sync)(void *); void *data; HANDLE ready; DWORD flags; IUnknown *tref, *pref; };
+struct ThreadStart { DWORD (WINAPI *proc)(void *); DWORD (WINAPI *sync)(void *); void *data; HANDLE ready; DWORD flags; IUnknown *tref, *pref; HMODULE free_mod; };
 DWORD WINAPI thread_main(void *p)
 {
     ThreadStart t = *(ThreadStart *)p;
-    /* CTF_COINIT: an STA (MTA when that fails) for the callback and the procedure, left afterwards */
-    tt::CallRefs refs;
-    if (t.flags & CTF_COINIT_) {
-        auto coinit = SHL_API("ole32", CoInitializeEx, HRESULT, void *, DWORD);
-        HRESULT co = coinit(nullptr, 2 /* COINIT_APARTMENTTHREADED */ | 4 /* COINIT_DISABLE_OLE1DDE */);
-        if (co < 0) co = coinit(nullptr, 4 /* COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE */);
-        if (co >= 0) refs.hold((void *)1, [](void *) { SHL_API("ole32", CoUninitialize, void, void)(); });
-    }
-    if (t.pref) refs.hold(t.pref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
-    if (t.tref) refs.hold(t.tref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
-    if (t.ready) refs.hold(t.ready, [](void *x) { K32(SetEvent, BOOL, HANDLE)((HANDLE)x); });
-    if (t.sync) { tt::AppCall app; t.sync(t.data); }
-    if (t.ready) refs.undo(t.ready);   /* p is gone after this */
+    /* Win11 26100: every SHCreateThread worker thread is initialized as a GUI thread. */
+    if (auto is_gui = SHL_API("user32", IsGUIThread, BOOL, BOOL)) is_gui(TRUE);
     DWORD r = 0;
-    if (t.proc) { tt::AppCall app; r = t.proc(t.data); }
+    HMODULE free_mod = t.free_mod;
+    {
+        tt::CallRefs refs;
+        if (free_mod) refs.hold(free_mod, [](void *m) { K32(FreeLibrary, BOOL, HMODULE)((HMODULE)m); });
+        if (t.flags & CTF_OLEINITIALIZE_) {
+            auto oleinit = SHL_API("ole32", OleInitialize, HRESULT, void *);
+            if (oleinit && oleinit(nullptr) >= 0)
+                refs.hold((void *)1, [](void *) { SHL_API("ole32", OleUninitialize, void, void)(); });
+        } else if (t.flags & (CTF_COINIT_STA_ | CTF_COINIT_MTA_)) {
+            auto coinit = SHL_API("ole32", CoInitializeEx, HRESULT, void *, DWORD);
+            if (coinit) {
+                DWORD cf = (t.flags & CTF_COINIT_MTA_) ? (0u /* COINIT_MULTITHREADED */ | 4u /* COINIT_DISABLE_OLE1DDE */)
+                                                       : (2u /* COINIT_APARTMENTTHREADED */ | 4u /* COINIT_DISABLE_OLE1DDE */);
+                HRESULT co = coinit(nullptr, cf);
+                if (co < 0 && !(t.flags & CTF_COINIT_MTA_)) co = coinit(nullptr, 4u);
+                if (co >= 0) refs.hold((void *)1, [](void *) { SHL_API("ole32", CoUninitialize, void, void)(); });
+            }
+        }
+        if (t.pref) refs.hold(t.pref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
+        if (t.tref) refs.hold(t.tref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
+        if (t.ready) refs.hold(t.ready, [](void *x) { K32(SetEvent, BOOL, HANDLE)((HANDLE)x); });
+        if (t.sync) { tt::AppCall app; t.sync(t.data); }
+        if (t.ready) refs.undo(t.ready);   /* p is gone after this */
+        if (t.proc) { tt::AppCall app; r = t.proc(t.data); }
+        if (free_mod) refs.give(free_mod);
+    }
+    if (free_mod) {
+        if (auto flae = K32(FreeLibraryAndExitThread, void, HMODULE, DWORD)) flae(free_mod, r);
+        K32(FreeLibrary, BOOL, HMODULE)(free_mod);
+    }
     return r;
 }
 } // namespace
@@ -310,24 +329,37 @@ static WINAPI BOOL tt_SHCreateThread(DWORD (WINAPI *proc)(void *), void *data, D
 {
     if (!proc || !tt_code_callable((const void *)proc)) return FALSE;
     if (sync && !tt_code_callable((const void *)sync)) return FALSE;
-    ThreadStart t = { proc, sync, data, K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr), flags, nullptr, nullptr };
+    ThreadStart t = { proc, sync, data, K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr), flags, nullptr, nullptr, nullptr };
     tt::CallRefs refs;
     if (t.ready) refs.hold(t.ready, [](void *x) { K32(CloseHandle, BOOL, HANDLE)((HANDLE)x); });
     if ((flags & CTF_THREAD_REF_) && get_thread_ref(&t.tref) >= 0 && t.tref)
         refs.hold(t.tref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
     if ((flags & CTF_PROCESS_REF_) && get_process_ref(&t.pref) >= 0 && t.pref)
         refs.hold(t.pref, [](void *x) { tt::com_release_safe(static_cast<IUnknown *>(x)); });
+    bool own_mod_ref = false;
+    if (flags & CTF_FREELIBANDEXIT_) {
+        DWORD gmh_flags = 4u /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */
+                        | ((flags & CTF_NOADDREFLIB_) ? 2u /* UNCHANGED_REFCOUNT */ : 0u);
+        if (K32(GetModuleHandleExW, BOOL, DWORD, const WCHAR *, HMODULE *)(
+                gmh_flags, (const WCHAR *)(const void *)proc, &t.free_mod) && t.free_mod) {
+            own_mod_ref = !(flags & CTF_NOADDREFLIB_);
+            if (own_mod_ref) refs.hold(t.free_mod, [](void *m) { K32(FreeLibrary, BOOL, HMODULE)((HMODULE)m); });
+        }
+    }
     HANDLE th = t.ready ? K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)(nullptr, 0, thread_main, &t, 0, nullptr) : nullptr;
     if (th) {
+        if (own_mod_ref) refs.give(t.free_mod);
         if (t.pref) refs.give(t.pref);
         if (t.tref) refs.give(t.tref);
         HANDLE hs[2] = { t.ready, th };
         K32(WaitForMultipleObjects, DWORD, DWORD, const HANDLE *, BOOL, DWORD)(2, hs, FALSE, 0xFFFFFFFF);
         K32(CloseHandle, BOOL, HANDLE)(th);
         refs.undo(t.ready);
+        tt_set_last_error(0);
         return TRUE;
     }
     /* no thread: the references are not needed (the synchronous fallback runs on the caller's thread) */
+    if (own_mod_ref) refs.undo(t.free_mod);
     if (t.pref) refs.undo(t.pref);
     if (t.tref) refs.undo(t.tref);
     if (t.ready) refs.undo(t.ready);

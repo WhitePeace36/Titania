@@ -581,6 +581,8 @@ static WINAPI TT_NOSP BOOL tt_PostThreadMessageA(DWORD tid, UINT m, WPARAM wp, L
 }
 static WINAPI __attribute__((noinline, cold)) BOOL post_thread_message_slow(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (tt_thread *me = tt_current(); me && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE))
+        queue_of(me);   /* Win11: calling user32 converts the calling thread to a GUI thread */
     tt_thread *t;
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
@@ -589,6 +591,13 @@ static WINAPI __attribute__((noinline, cold)) BOOL post_thread_message_slow(DWOR
         if (t) tt_thread_ref(t);   /* it may end and go once the list lock is let go */
     }
     if (!t) { tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID */); return FALSE; }
+    /* Win11 26100: PostThreadMessage to a non-GUI thread fails ERROR_INVALID_THREAD_ID without creating its queue. */
+    struct tt_msgq *tq = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+    if (!tq || tq == &dead_queue) {
+        tt_thread_unref(t);
+        tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID */);
+        return FALSE;
+    }
     BOOL r = queue_post_fast_ms(t, NULL, m, wp, lp);
     tt_thread_unref(t);
     return r;

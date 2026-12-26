@@ -65,7 +65,7 @@ static void WINAPI h9_tls_callback(PVOID dll, DWORD reason, PVOID res)
 {
     (void)dll; (void)res;
     if (reason == DLL_PROCESS_DETACH && g_test_dq_on_exit && g_pCreateDQ) {
-        T_DQ_OPTIONS opts = { sizeof(opts), 1 /* DQTYPE_THREAD_DEDICATED */, 0 /* DQTAT_COM_NONE */ };
+        T_DQ_OPTIONS opts = { sizeof(opts), 1 /* DQTYPE_THREAD_DEDICATED */, 2 /* DQTAT_COM_STA */ };
         IUnknown *ctrl = NULL;
         HRESULT hr = g_pCreateDQ(opts, &ctrl);
         if (ctrl) ctrl->lpVtbl->Release(ctrl);
@@ -676,7 +676,7 @@ static int sub_ldr_coremsg(void)
     if (!hm) return 50;
     HRESULT (WINAPI *fn)(T_DQ_OPTIONS, IUnknown **) = (void *)GetProcAddress(hm, "CreateDispatcherQueueController");
     if (!fn) return 51;
-    T_DQ_OPTIONS opts = { sizeof(opts), 1 /* DQTYPE_THREAD_DEDICATED */, 0 /* DQTAT_COM_NONE */ };
+    T_DQ_OPTIONS opts = { sizeof(opts), 1 /* DQTYPE_THREAD_DEDICATED */, 2 /* DQTAT_COM_STA */ };
     IUnknown *ctrl = NULL;
     if (fn(opts, &ctrl) < 0 || !ctrl) return 52;
     Sleep(15);

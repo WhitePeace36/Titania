@@ -217,6 +217,7 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
         if (started) k32<BOOL (WINAPI *)(HANDLE, int)>("SetThreadPriority")(started, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
     }
     pthread_cond_signal(&wake);
+    tt_set_last_error(0);
     return id;
 }
 

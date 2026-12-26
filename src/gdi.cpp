@@ -438,10 +438,18 @@ void tt_gdi::gdi_return_cached_slot_locked(uint32_t i, int stripe)
             __atomic_fetch_add(&g_gdi_stripes[stripe].live_delta, 1, __ATOMIC_RELAXED);
     }
 }
+extern void tt_user_ensure_gui_thread(void);
+static inline void gdi_ensure_gui_thread(void)
+{
+    tt_thread *me = tt_current();
+    if (__builtin_expect(me != nullptr && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE), 0))
+        tt_user_ensure_gui_thread();
+}
 /* the object gets a handle; with the table full it is freed (every caller would leak it) and NULL comes back */
 HGDIOBJ gdi_add(gdi_obj *o)
 {
     if (!o) return nullptr;
+    gdi_ensure_gui_thread();
     HANDLE fh = (HANDLE)(intptr_t)-1;
     gdi_late_bits late;
     {
@@ -653,7 +661,11 @@ static void init_stock()
     stock[21] = add_stock(default_bitmap);               /* the 1x1 monochrome bitmap of a new memory DC */
     __atomic_store_n(&stock_ready, 1, __ATOMIC_RELEASE);
 }
-void tt_gdi::ensure_stock() { if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE), 0)) pthread_once(&stock_once, init_stock); }
+void tt_gdi::ensure_stock()
+{
+    gdi_ensure_gui_thread();
+    if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE), 0)) pthread_once(&stock_once, init_stock);
+}
 static WINAPI __attribute__((noinline, cold)) void ensure_stock_cold(void) { pthread_once(&stock_once, init_stock); }
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
