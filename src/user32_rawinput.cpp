@@ -1332,7 +1332,23 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return 0;
     }
-    return send_input_impl(n, in);
+    if (n <= 16) {
+        INPUT_ sbo[16];
+        if (!tt_peek_copy(sbo, in, total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+        return send_input_impl(n, sbo);
+    }
+    INPUT_ *heap = (INPUT_ *)malloc(total);
+    if (!heap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    if (!tt_peek_copy(heap, in, total)) {
+        free(heap);
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return 0;
+    }
+    tt::UnwindUndo free_snap(heap, free);
+    UINT r = send_input_impl(n, heap);
+    free_snap.end();
+    free(heap);
+    return r;
 }
 static WINAPI void tt_keybd_event(BYTE vk, BYTE scan, DWORD f, ULONG_PTR e)
 {

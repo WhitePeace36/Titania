@@ -727,6 +727,15 @@ void *sc_texture(void *dev, UINT w, UINT h, UINT fmt, UINT usage)
     if (vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(dev, DEV_CreateTexture2D)(dev, &d, NULL, &t) < 0) return NULL;
     return t;
 }
+template <class T> struct SelfPin {
+    T *self;
+    tt::UnwindUndo undo;
+    static void drop(void *p) { if (p) static_cast<T *>(p)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, drop) { self->AddRef(); undo.held(self); }
+    __attribute__((always_inline)) ~SelfPin() { undo.back(); undo.end(); self->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
 struct SwapChain final : IDXGISwapChain4_ {
     LONG refs = 1;
     void *dev = NULL, *factory = NULL, *output = NULL;   /* referenced: ID3D11Device, the factory, the restrict-to output */
@@ -821,6 +830,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     {
         GUID gid;
         if (!dcomp_read_ref(g, &gid)) return E_INVALIDARG;
+        SelfPin<SwapChain> pin(this);
         PrivBox *nb = NULL;
         if (u) {
             if (!dcomp_vtable_ok(u)) return E_INVALIDARG;
@@ -1026,8 +1036,10 @@ struct SwapChain final : IDXGISwapChain4_ {
             d12_buf->release();
             return hr;
         }
+        tt::UnwindUndo drop_buf(buf, [](void *p) { tt::AppCall app; rel(p); });
         HRESULT hr = qi_guest(buf, gid, out);
-        rel(buf);
+        drop_buf.end();
+        { tt::AppCall app; rel(buf); }
         return hr;
     }
     HRESULT WINAPI SetFullscreenState(BOOL fs, void *) override { return fs ? DXGI_ERROR_INVALID_CALL_ : S_OK; }
@@ -2104,8 +2116,14 @@ struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
         if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
         RECT ur{};
         if (r && !dcomp_read(r, &ur)) return E_INVALIDARG;
+        SelfPin<Surface> pin(this);
         void *t = NULL;
         RECT u{};
+        tt::UnwindUndo clear_drawing(nullptr, [](void *p) {
+            if (!p) return;
+            Lock l;
+            static_cast<Surface *>(p)->drawing = false;
+        });
         {
             Lock l; touch();
             if (drawing || busy) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
@@ -2114,17 +2132,29 @@ struct Surface final : Obj<IDCompVirtualSurface, DCompKind::Surface> {
             t = tex;
             ref(t);
             drawing = true;
+            clear_drawing.held(this);
         }
         void *res = NULL;
-        HRESULT hr = qi(t, gid, &res);   /* ID3D11Texture2D, IDXGISurface, ID3D11Resource ...: DXVK answers */
-        rel(t);
+        tt::UnwindUndo drop_t(t, [](void *p) { tt::AppCall app; rel(p); });
+        HRESULT hr = qi_guest(t, gid, &res);   /* ID3D11Texture2D, IDXGISurface, ID3D11Resource ...: DXVK answers */
+        drop_t.end();
+        { tt::AppCall app; rel(t); }
         if (hr < 0) {
             Lock l;
             drawing = false;
+            clear_drawing.end();
             return hr;
         }
-        *out = res;
-        offset->x = u.left; offset->y = u.top;   /* the whole texture is the surface: drawing goes at the rectangle's place */
+        POINT pt = { u.left, u.top };   /* the whole texture is the surface: drawing goes at the rectangle's place */
+        if (!tt_poke(out, res) || !tt_poke_copy(offset, &pt, sizeof pt)) {
+            (void)tt_poke(out, (void *)NULL);
+            if (res && dcomp_vtable_ok(res)) { tt::AppCall app; rel(res); }
+            Lock l;
+            drawing = false;
+            clear_drawing.end();
+            return E_INVALIDARG;
+        }
+        clear_drawing.end();
         return S_OK;
     }
     HRESULT WINAPI EndDraw() override { Lock l; touch(); if (!drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; drawing = false; return S_OK; }
@@ -2157,6 +2187,7 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
     RECT sr{}, cr{};
     if (scroll && !dcomp_read(scroll, &sr)) return E_INVALIDARG;
     if (clip && !dcomp_read(clip, &cr)) return E_INVALIDARG;
+    SelfPin<Surface> pin(this);
     Ctx c(d3d);
     void *ctx = c.ctx;
     void *t = NULL;
@@ -2233,6 +2264,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
 {
     if (!virt) return E_NOTIMPL;
     if (nw > 16384 || nh > 16384) return E_INVALIDARG;
+    SelfPin<Surface> pin(this);
     Ctx c(d3d);
     void *old_tex = NULL;
     UINT cur_fmt = 0;
@@ -3888,7 +3920,10 @@ HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, b
     s->d3d = d3d; ref(d3d);
     s->tex = t; s->w = w; s->h = h; s->fmt = fmt; s->virt = virt; s->alpha = alpha;
     s->publish();
-    *out = static_cast<IDCompVirtualSurface *>(s);
+    if (!tt_poke(out, static_cast<void *>(static_cast<IDCompVirtualSurface *>(s)))) {
+        s->Release();
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out)
@@ -4012,9 +4047,8 @@ static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, vo
     tt_sa_copy sa_own = {};
     const void *sa_p = nullptr;
     if (securityAttributes) {
-        if (!tt_mem_readable(securityAttributes, sizeof(DcompSecAttr))) return E_INVALIDARG;
         DcompSecAttr sa {};
-        memcpy(&sa, securityAttributes, sizeof(sa));
+        if (!tt_peek_copy(&sa, securityAttributes, sizeof(sa))) return E_INVALIDARG;
         if (sa.nLength < sizeof(DcompSecAttr)) return E_INVALIDARG;
         sa_p = &sa;
         if (sa_own.check(sa_p) != 0) return E_INVALIDARG;

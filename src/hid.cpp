@@ -375,7 +375,14 @@ static bool hid_parse_collection(const uint8_t *desc, size_t len, int want, tt_h
     if (!out->pp) return false;
     Preparsed *pp = (Preparsed *)out->pp;
     out->usage = pp->usage; out->usage_page = pp->usage_page;
-    for (int t = 0; t < 3; t++) out->len[t] = p.len[t];
+    for (int t = 0; t < 3; t++) {
+        out->len[t] = p.len[t];
+        for (unsigned id = 0; id < 256; id++) {
+            uint32_t bs = p.bits[t][id];
+            out->rlen[t][id] = (bs && (p.ids[t][id / 8] & (1u << (id % 8))))
+                ? (uint16_t)std::min<uint32_t>((bs + 7) / 8, 0xffff) : 0;
+        }
+    }
     memcpy(out->ids, p.ids, sizeof p.ids);
     return true;
 }
@@ -1661,6 +1668,7 @@ struct tt_hidh {
     int fd;                          /* -1: opened without access (queries only) */
     bool numbered;
     uint16_t len[3];
+    uint16_t rlen[3][256];
     uint8_t ids[3][32];
     pthread_mutex_t m;
     pthread_cond_t c;
@@ -1917,7 +1925,7 @@ static void *writer(void *arg)
             h->writes.pop_front();
             h->completing.begin();
             pthread_mutex_unlock(&h->m);
-            hid_finish_pend(h->obj, p, st, e ? 0 : (DWORD)data.size());
+            hid_finish_pend(h->obj, p, st, e ? 0 : (DWORD)h->len[1]);
             pthread_mutex_lock(&h->m);
             h->completing.end(&h->c);
         }
@@ -2150,6 +2158,7 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     }
     h->dev = di; h->coll = ci; h->fd = fd; h->numbered = d->numbered;
     memcpy(h->len, c->len, sizeof h->len);
+    memcpy(h->rlen, c->rlen, sizeof h->rlen);
     memcpy(h->ids, c->ids, sizeof h->ids);
     pthread_mutex_init(&h->m, NULL);
     pthread_cond_init(&h->c, NULL);
@@ -2437,15 +2446,16 @@ void tt_hid_thread_gone(uint64_t thread)
  * scenario, WriteFile returns FALSE and the GetLastError function returns ERROR_IO_PENDING" (learn.microsoft.com, WriteFile).
  * WR_NOW: the caller sends it */
 enum hid_wr { WR_NOW, WR_SENT, WR_QUEUED, WR_FAILED };
-static hid_wr hid_write_queue(tt_object *o, OVL *ov, const uint8_t *b, uint32_t L, tt_hidh::apc_t apc, tt_thread *apc_th)
+static hid_wr hid_write_queue(tt_object *o, OVL *ov, const uint8_t *b, uint32_t wlen, tt_hidh::apc_t apc, tt_thread *apc_th)
 {
     tt_hidh *h = o->u.file.hid;
-    std::vector<uint8_t> data(b, b + L);       /* the program's memory: not under the lock */
+    std::vector<uint8_t> data(wlen);           /* the program's memory: not under the lock */
+    if (!tt_peek_copy(data.data(), b, wlen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return WR_FAILED; }
     tt::ScopedLock l(h->m);
     if (tt_io_closed(o)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return WR_FAILED; }
     if (h->dead) return WR_NOW;                /* unplugged: fails at once */
     if (h->sock && h->writes.empty()) {
-        if (send(h->fd, data.data(), L, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) return WR_SENT;
+        if (send(h->fd, data.data(), wlen, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) return WR_SENT;
         if (errno != EAGAIN) return WR_NOW;
     }
     if (!h->wth_started) {
@@ -2472,18 +2482,21 @@ BOOL tt_hid_write_ex(tt_object *o, const void *buf, DWORD n, DWORD *written, voi
         tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
     }
     const uint8_t *b = (const uint8_t *)buf;
+    uint8_t rid = b[0];
     uint32_t L = h->len[1];
-    if (!has_id(h->ids[1], b[0]) || n < L || !L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!has_id(h->ids[1], rid) || n < L || !L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint32_t wlen = h->rlen[1][rid];
+    if (!wlen || wlen > L) wlen = L;
     if (ov && !apc) tt_overlapped_start(ov);
     ssize_t r = 0;
-    hid_wr how = ov && o->u.file.overlapped && h->usb ? hid_write_queue(o, (OVL *)ov, b, L, apc, apc_th) : WR_NOW;
+    hid_wr how = ov && o->u.file.overlapped && h->usb ? hid_write_queue(o, (OVL *)ov, b, wlen, apc, apc_th) : WR_NOW;
     if (how == WR_FAILED) return FALSE;
     if (how == WR_QUEUED) {
         if (apc) return TRUE;
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         return FALSE;
     }
-    if (how == WR_NOW) do r = write(h->fd, b, L); while (r < 0 && errno == EINTR);
+    if (how == WR_NOW) do r = write(h->fd, b, wlen); while (r < 0 && errno == EINTR);
     if (r < 0) { DWORD e = xfer_errno(errno); TT_TRACE("hid: write: %s\n", strerror(errno)); tt_set_last_error(e); return FALSE; }
     if (written) *written = L;
     if (apc) tt_complete_io_apc(apc_th, apc, ov, 0, L);
@@ -2620,20 +2633,23 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         if (!b || !n) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
         NTSTATUS pst = 0;
         if (!tt_probe_read_range(b, 1, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        uint8_t rid = b[0];
         uint32_t L = h->len[type];
-        if (!L || L > 0x3FFFu || !has_id(h->ids[type], b[0]) || n < L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!L || L > 0x3FFFu || !has_id(h->ids[type], rid) || n < L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        uint32_t wlen = h->rlen[type][rid];
+        if (!wlen || wlen > L) wlen = L;
         if (get ? !tt_probe_write_range(b, L, &pst) : !tt_probe_read_range(b, L, &pst)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
         }
         if (h->fd < 0) { tt_set_last_error(h->ev || h->ev_write ? 1 /* ERROR_INVALID_FUNCTION */ : ERROR_ACCESS_DENIED); return FALSE; }
-        unsigned long req = code == IOCTL_HID_GET_FEATURE ? HIDIOCGFEATURE(L) : code == IOCTL_HID_SET_FEATURE ? HIDIOCSFEATURE(L)
-                          : code == IOCTL_HID_GET_INPUT_REPORT ? HIDIOCGINPUT(L) : HIDIOCSOUTPUT(L);
+        unsigned long req = code == IOCTL_HID_GET_FEATURE ? HIDIOCGFEATURE(wlen) : code == IOCTL_HID_SET_FEATURE ? HIDIOCSFEATURE(wlen)
+                          : code == IOCTL_HID_GET_INPUT_REPORT ? HIDIOCGINPUT(wlen) : HIDIOCSOUTPUT(wlen);
         if (get) memset(b + 1, 0, L - 1);
         int r;
         do { r = ioctl(h->fd, req, b); } while (r < 0 && errno == EINTR);
         if (r < 0 && errno == ENOTTY && code == IOCTL_HID_SET_OUTPUT_REPORT) {
             ssize_t w;
-            do { w = write(h->fd, b, L); } while (w < 0 && errno == EINTR);
+            do { w = write(h->fd, b, wlen); } while (w < 0 && errno == EINTR);
             r = (int)w;   /* kernels before 5.11 */
         }
         if (r < 0) { DWORD e = errno == ENOTTY || errno == EINVAL ? 1 /* ERROR_INVALID_FUNCTION */ : xfer_errno(errno); TT_TRACE("hid: ioctl %#x: %s\n", code, strerror(errno)); tt_set_last_error(e); return FALSE; }

@@ -27,6 +27,7 @@
 #include "util/code_ptr.h"
 #include "util/crc32.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/pad_layout.h"
 #include "util/unwind_undo.h"
@@ -510,8 +511,21 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     }
     ULONG WINAPI Release() override;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDirectInputEffect }); }
-    HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override { (void)inst; (void)ver; return g && *g == guid ? DI_OK : DIERR_DEVICENOTREG; }
-    HRESULT WINAPI GetEffectGuid(GUID *g) override { if (!g) return E_POINTER_; *g = guid; return DI_OK; }
+    HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
+    {
+        (void)inst; (void)ver;
+        if (!g) return DIERR_DEVICENOTREG;
+        NTSTATUS pst = 0;
+        GUID gid;
+        if (!tt_probe_read_val(g, &gid, &pst)) return E_POINTER_;
+        return gid == guid ? DI_OK : DIERR_DEVICENOTREG;
+    }
+    HRESULT WINAPI GetEffectGuid(GUID *g) override
+    {
+        NTSTATUS pst = 0;
+        if (!g || !tt_probe_write_range(g, sizeof(GUID), &pst) || !tt_poke_copy(g, &guid, sizeof(GUID))) return E_POINTER_;
+        return DI_OK;
+    }
     HRESULT WINAPI GetParameters(DIEFFECT_ *e, DWORD flags) override;
     HRESULT WINAPI SetParameters(const DIEFFECT_ *e, DWORD flags) override;
     HRESULT WINAPI Start(DWORD n, DWORD flags) override;
@@ -2160,8 +2174,13 @@ public:
     HRESULT WINAPI SendDeviceData(DWORD size, const DIDEVICEOBJECTDATA_ *, DWORD *inout, DWORD flags) override
     {
         if (!inout || flags || (size != sizeof(DIDEVICEOBJECTDATA_) && size != OBJDATA_DX3)) return DIERR_INVALIDPARAM;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(inout, sizeof(DWORD), &pst)) return E_POINTER_;
         HRESULT hr = __atomic_load_n(&v_->is_acquired, __ATOMIC_ACQUIRE) ? DI_OK : DIERR_NOTACQUIRED;
-        if (!hr) { *inout = 0; hr = DIERR_UNSUPPORTED; }      /* no output reports (LEDs) */
+        if (!hr) {
+            if (!tt_poke(inout, (DWORD)0)) return E_POINTER_;
+            hr = DIERR_UNSUPPORTED;                           /* no output reports (LEDs) */
+        }
         return hr;
     }
     HRESULT WINAPI EnumEffectsInFile(const C *, void *, void *, DWORD) override { return DIERR_UNSUPPORTED; }

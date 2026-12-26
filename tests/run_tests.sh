@@ -7305,6 +7305,41 @@ run "test_sigq_suspend_1440 (SIB-SIGQ-1: SIG_SUSPEND SigQ coalescing, stale fast
 run "test_nw_perf_k32_1440 (Deadlock/NW hot leaf prologues kernel32/heap/ntdll + H16E-6 ftruncate EINTR + SIB-H16SP-14 dir_cursor)" "TEST_NW_PERF_K32_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_nw_perf_k32_1440.exe
 run "test_ananicy_icon_1440 (ananicy-cpp-lunar cmdline/comm identity, per-program Wayland app_id, PE RT_GROUP_ICON fallback, H17B-12)" "TEST_ANANICY_ICON_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_ananicy_icon_1440.exe arg_one arg_two
 run "test_h17_game1_1440 (Hunt-17 Gaming P1: H17B-8 D3DKMT keyed-mutex post-wait pokes, H17B-2 multi-fence wait, H17D-2 xusb sync_undo PlainLock, H17D-3 hooks on_hook PlainLock, H17B-1 xproc on_fd PlainLock, H17D-4 SetPhysicalCursorPos DPI ctx)" "TEST_H17_GAME1_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; command rm -rf \"\$D\"" EXIT; : >"$D/log"; FAKE_PAD_32='"$PAD32"' python3 -I ../../tests/fake_xusb.py "$D" 30 >"$D/log" 2>&1 & P=$!; i=0; until grep -q "FAKE XUSB READY" "$D/log" || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done; : >"$D/ready"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR="$D/input" TITANIA_HID_ROOT="$D/hid" H17_XUSB_DIR="$D" prlimit --core=1 ../titania test_h17_game1_1440.exe; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
+run "test_h17_hiddc_1440 (Hunt-17 Gaming P1: H17D-1 HID per-Report-ID wire len, H17D-6 DInput Effect/SendDeviceData probes, H17B-4 SendInput snapshot, H17B-7/3 DComp SelfPin/GetBuffer SEH/post-AppCall out)" "TEST_H17_HIDDC_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$FP 2>/dev/null; command rm -rf \"\$D\"" EXIT; mkdir -p "$D/in" "$D/hid/dev" "$D/hid/sys/class/hidraw/hidraw0" "$D/hid/sys/class/hidraw/hidraw1" "$D/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1/1-1:1.0/0003:054C:0CE6.0001" "$D/hid/sys/devices/virtual/misc/uhid/0005:054C:0CE6.0002" || exit 1; python3 -I -c "
+import os, select, socket, struct, sys, time
+d, is32 = sys.argv[1], bool(sys.argv[2])
+evf = \"iiHHi\" if is32 else \"llHHi\"
+def ev(t, c, v): return struct.pack(evf, 0, 0, t, c, v)
+rd = bytes.fromhex(\"05010905a10185010901150026ff00750895038102853109017508954d910285320902750896220291028505090375089528b102850909047508953fb102c0\")
+u = f\"{d}/hid/sys/devices/pci0000:00/0000:00:14.0/usb1/1-1\"
+for f, v in ((\"idVendor\", \"054c\"), (\"idProduct\", \"0ce6\"), (\"bNumInterfaces\", \"1\"), (\"bcdDevice\", \"0100\"), (\"manufacturer\", \"Sony\"), (\"product\", \"DualSense\"), (\"1-1:1.0/bInterfaceNumber\", \"00\"), (\"1-1:1.0/bInterfaceClass\", \"03\"), (\"1-1:1.0/bInterfaceSubClass\", \"00\"), (\"1-1:1.0/bInterfaceProtocol\", \"00\")):
+ open(f\"{u}/{f}\", \"w\").write(v + \"\\n\")
+hd0 = f\"{u}/1-1:1.0/0003:054C:0CE6.0001\"
+open(f\"{hd0}/uevent\", \"w\").write(\"DRIVER=hid-generic\\nHID_ID=0003:0000054C:00000CE6\\nHID_NAME=DualSense USB\\nHID_PHYS=usb-1/input0\\nHID_UNIQ=\\n\")
+open(f\"{hd0}/report_descriptor\", \"wb\").write(rd)
+os.symlink(hd0, f\"{d}/hid/sys/class/hidraw/hidraw0/device\")
+hs0 = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); hs0.bind(f\"{d}/hid/dev/hidraw0\"); hs0.listen(8); hs0.setblocking(False)
+hd1 = f\"{d}/hid/sys/devices/virtual/misc/uhid/0005:054C:0CE6.0002\"
+open(f\"{hd1}/uevent\", \"w\").write(\"DRIVER=hid-generic\\nHID_ID=0005:0000054C:00000CE6\\nHID_NAME=DualSense BT\\nHID_PHYS=00:11:22:33:44:55\\nHID_UNIQ=a0:b1:c2:d3:e4:f5\\n\")
+open(f\"{hd1}/report_descriptor\", \"wb\").write(rd)
+os.symlink(hd1, f\"{d}/hid/sys/class/hidraw/hidraw1/device\")
+hs1 = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); hs1.bind(f\"{d}/hid/dev/hidraw1\"); hs1.listen(8); hs1.setblocking(False)
+ps = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); ps.bind(f\"{d}/new-event1\"); ps.listen(8); ps.setblocking(False); os.rename(f\"{d}/new-event1\", f\"{d}/in/event1\")
+phdr = b\"TITANIA-PAD 1\\nname Test FF Stick\\nid 046d c215\\nbus 3\\nkey 0x120 0x121\\nabs 0 -32768 32767\\nabs 1 -32768 32767\\nff\\nend\\n\" + ev(3, 0, 0) + ev(3, 1, 0) + ev(0, 0, 0)
+hconns, pconns = [], []
+open(f\"{d}/ready\", \"w\").write(\"ok\")
+end = time.time() + 25
+while time.time() < end and not os.path.exists(f\"{d}/done\"):
+ r, _, _ = select.select([hs0, hs1, ps] + hconns, [], [], 0.02)
+ for s in r:
+  if s is hs0 or s is hs1: c, _ = s.accept(); c.setblocking(False); hconns.append(c)
+  elif s is ps: c, _ = ps.accept(); c.sendall(phdr); pconns.append(c)
+  else:
+   try: data = s.recv(4096)
+   except OSError: data = b\"\"
+   if not data: hconns.remove(s); s.close()
+   else: s.send(bytes([1, data[0], len(data) & 0xff, (len(data) >> 8) & 0xff]))
+" "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_BUNDLED=1 TITANIA_INPUT_DIR="$D/in" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h17_hiddc_1440.exe; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

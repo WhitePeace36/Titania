@@ -14,6 +14,7 @@ struct tt_hid_coll {
     uint32_t pp_len;
     uint16_t usage_page, usage;
     uint16_t len[3];             /* input/output/feature report byte length (with the report ID byte) */
+    uint16_t rlen[3][256];       /* per-report-ID byte length (with the report ID byte), 0 if absent */
     uint8_t ids[3][32];          /* report IDs of this collection, per report type (bitset) */
 };
 
