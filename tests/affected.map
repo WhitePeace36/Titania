@@ -15178,3 +15178,5 @@ src/snmp_net_ext.cpp                 ^test_h15_cln_c_1440\b
 src/mfengine.cpp                     ^test_h15_cln_c_1440\b
 src/mfplay.cpp                       ^test_h15_cln_c_1440\b
 tests/test_h15_cln_c_1440.c          ^test_h15_cln_c_1440\b
+src/process_suspend.cpp ^test_susp_yield_1440\b
+tests/test_susp_yield_1440.c ^test_susp_yield_1440\b

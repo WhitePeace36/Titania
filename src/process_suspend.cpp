@@ -49,8 +49,8 @@ static nostop_tab nostop_bufs[4];
 static nostop_tab *nostop_cur = &nostop_bufs[0];
 static unsigned nostop_slot;
 static pthread_mutex_t nostop_refresh_lock = PTHREAD_MUTEX_INITIALIZER;
-static pc_range memcalls[16], libc_text[4], ldso_text[4];
-static int nlibc_text, nldso_text;
+static pc_range memcalls[16], libc_text[4], ldso_text[4], yield_calls[2];
+static int nlibc_text, nldso_text, nyield_calls;
 static uintptr_t libc_base;
 static const ElfW(Dyn) *libc_dyn;
 static const ElfW(Sym) *libc_syms;   /* its .dynsym */
@@ -385,6 +385,9 @@ static void nostop_init(void)
                            "malloc_trim", "malloc_usable_size", "mallopt", "mallinfo2", "malloc_info", "malloc_stats" })
         if (sym_range(n, &r)) { if (r.lo < m.lo) m.lo = r.lo; if (r.hi > m.hi) m.hi = r.hi; }
     if (m.hi && m.hi - m.lo < (1u << 20)) memcalls[nmemcalls++] = m;
+    for (const char *n : { "sched_yield", "__sched_yield" })
+        if (nyield_calls < 2 && sym_range(n, &r) && (!nyield_calls || r.lo != yield_calls[0].lo))
+            yield_calls[nyield_calls++] = r;
 #ifndef __x86_64__
     /* at_syscall knows libc's helper for system calls with six arguments by its code ("call *%gs:0x10; pop %ebp;
      * pop %edi; pop %ebx; ret"). A libc built differently would silently make malloc's mmap2 a place to stop:
@@ -422,7 +425,8 @@ static void nostop_init(void)
     else if ((pe_walk_ok = true)) for (const char *name : { "malloc", "calloc", "realloc", "free", "reallocarray", "memalign", "aligned_alloc", "posix_memalign", "valloc",
                            "malloc_usable_size", "memset", "memcpy", "memmove", "mempcpy", "memcmp", "bcmp", "memchr", "memrchr",
                            "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strchr", "strrchr", "strstr",
-                           "strdup", "wcslen", "wmemset", "wmemcpy", "wmemmove", "wcscmp", "wcscpy", "wcschr" }) {
+                           "strdup", "wcslen", "wmemset", "wmemcpy", "wmemmove", "wcscmp", "wcscpy", "wcschr",
+                           "sched_yield", "__sched_yield" }) {
         void *a = libc_sym_addr(name);
         if (a && in_ranges(libc_text, nlibc_text, (uintptr_t)a)) ret_admit((uintptr_t)a, 2);
     }
@@ -562,7 +566,8 @@ static bool pc_no_stop(void *uc)
      * right after FUTEX_WAIT returned 0 before glibc __lll_lock_wait re-executes xchg(&__lock, 2)).
      * Still open: the constructors of the library being loaded run under that lock with the PC in the library. */
     if (at_syscall(uc, &caller)) {
-        if (!in_waiting_syscall(uc)) return in_ranges(ns->r, ns->n, caller);
+        if (!in_waiting_syscall(uc))
+            return in_ranges(ns->r, ns->n, caller) && !in_ranges(yield_calls, nyield_calls, caller);
         return in_ranges(ns->r, ns->n, caller) && (in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller));
     }
     /* host code's system call repeated by tt_sud_host_entry (syscall.cpp), whose selector says ALLOW: on the
@@ -593,7 +598,7 @@ static uintptr_t blocked_futex_from_uc(void *ucv)
     uintptr_t caller;
     if (!at_syscall(ucv, &caller)) return 0;
     const nostop_tab *ns = nostop_snapshot();
-    if (!in_ranges(ns->r, ns->n, caller)) return 0;
+    if (!in_ranges(ns->r, ns->n, caller) || in_ranges(yield_calls, nyield_calls, caller)) return 0;
     const uint8_t *pc = (const uint8_t *)UC_PC(ucv);
     const greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
 #ifdef __x86_64__
