@@ -11,7 +11,9 @@
 #include "util/guid.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
+#include "util/code_ptr.h"
 #include "util/call_refs.h"
+#include "util/unwind_undo.h"
 #include <memory>
 #include <new>
 #include <vector>
@@ -231,16 +233,35 @@ static bool dont_show(const WCHAR *id)
     }
     return false;
 }
-struct MsgCheck { const WCHAR *id; UINT type; };
+struct MsgCheck {
+    LONG refs = 1;
+    std::u16string id;
+    bool has_id = false;
+    UINT type = 0;
+};
+static void msgcheck_unref(void *p)
+{
+    MsgCheck *m = static_cast<MsgCheck *>(p);
+    if (m && __atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL) == 0) delete m;
+}
 static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     constexpr int DWLP_USER_ = 2 * (int)sizeof(LRESULT);
     if (msg == 0x110 /* WM_INITDIALOG */) {
-        const MsgCheck *m = (const MsgCheck *)lp;
+        MsgCheck *m = (MsgCheck *)lp;
+        if (!m) return FALSE;
 #if TT_64
-        U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, (LONG_PTR)m);
+        MsgCheck *prev = (MsgCheck *)U32(GetWindowLongPtrW, LONG_PTR, HWND, int)(h, DWLP_USER_);
+        if (!prev) {
+            __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
+            U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, (LONG_PTR)m);
+        }
 #else
-        U32(SetWindowLongW, LONG, HWND, int, LONG)(h, DWLP_USER_, (LONG)m);
+        MsgCheck *prev = (MsgCheck *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
+        if (!prev) {
+            __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
+            U32(SetWindowLongW, LONG, HWND, int, LONG)(h, DWLP_USER_, (LONG)m);
+        }
 #endif
         static const WORD icons[] = { 0, 32513 /* IDI_HAND */, 32514 /* IDI_QUESTION */, 32515 /* IDI_EXCLAMATION */, 32516 /* IDI_ASTERISK */ };
         UINT ic = (m->type >> 4) & 0xF;
@@ -250,6 +271,17 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         return TRUE;
     }
+    if (msg == 0x0082 /* WM_NCDESTROY */) {
+#if TT_64
+        MsgCheck *m = (MsgCheck *)U32(GetWindowLongPtrW, LONG_PTR, HWND, int)(h, DWLP_USER_);
+        U32(SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR)(h, DWLP_USER_, 0);
+#else
+        MsgCheck *m = (MsgCheck *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
+        U32(SetWindowLongW, LONG, HWND, int, LONG)(h, DWLP_USER_, 0);
+#endif
+        msgcheck_unref(m);
+        return FALSE;
+    }
     if (msg == 0x111 /* WM_COMMAND */) {
         WORD id = (WORD)(wp);
         if (id != 1 && id != 2 && id != 6 && id != 7) return FALSE;   /* IDOK IDCANCEL IDYES IDNO */
@@ -258,8 +290,10 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 #else
         const MsgCheck *m = (const MsgCheck *)(ULONG_PTR)U32(GetWindowLongW, LONG, HWND, int)(h, DWLP_USER_);
 #endif
-        if (m && m->id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW) == 1)
-            ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, m->id, 1 /* REG_SZ */, u"NO", 6);
+        bool has_id = m && m->has_id;
+        std::u16string id_copy = has_id ? m->id : std::u16string();
+        if (has_id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW) == 1)
+            ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, (const WCHAR *)id_copy.c_str(), 1 /* REG_SZ */, u"NO", 6);
         U32(EndDialog, BOOL, HWND, INT_PTR)(h, id);
         return TRUE;
     }
@@ -312,8 +346,13 @@ static int msgcheck_box(HWND owner, const WCHAR *text, const WCHAR *caption, UIN
         put_item(t, 0x1 | 0x10000, 146, btY, 50, 14, 1, 0x80, u"OK");
         put_item(t, 0x10000, 202, btY, 50, 14, 2, 0x80, u"Cancel");
     } else put_item(t, 0x1 | 0x10000, 202, btY, 50, 14, 1, 0x80, u"OK");   /* MB_OK (other values: undefined on Windows) */
-    MsgCheck m = { id, type };
-    return (int)U32(DialogBoxIndirectParamW, INT_PTR, HINSTANCE, const void *, HWND, void *, LPARAM)(shlwapi_instance(), t.data(), owner, (void *)msgcheck_proc, (LPARAM)&m);
+    MsgCheck *m = new (std::nothrow) MsgCheck{ 1, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, type };
+    if (!m) return -1;
+    tt::UnwindUndo u_m(m, msgcheck_unref, true);
+    int r = (int)U32(DialogBoxIndirectParamW, INT_PTR, HINSTANCE, const void *, HWND, void *, LPARAM)(shlwapi_instance(), t.data(), owner, (void *)msgcheck_proc, (LPARAM)m);
+    u_m.end();
+    msgcheck_unref(m);
+    return r;
 }
 /* a text or caption given as MAKEINTRESOURCE: the program's string resource (review F11: it was read
  * as a string pointer) */
@@ -362,40 +401,63 @@ static WINAPI int tt_SHMessageBoxCheckA(HWND h, const char *text, const char *ca
  * every other message; Yes and No close as IDOK and IDCANCEL; a ticked check box (control 0x1202, the ID of
  * Windows' shlwapi template, as Wine's resource.h) records the suppression; the procedure may keep the dialog
  * open by handling the command. Suppressed, or in a run nobody can answer, iRet comes back at once. */
-struct MsgCheckEx { void *proc; LPARAM lp; const WCHAR *id; };
+struct MsgCheckEx {
+    LONG refs = 1;
+    void *proc = nullptr;
+    LPARAM lp = 0;
+    std::u16string id;
+    bool has_id = false;
+};
+static void msgcheckex_unref(void *p)
+{
+    MsgCheckEx *m = static_cast<MsgCheckEx *>(p);
+    if (m && __atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL) == 0) delete m;
+}
 constexpr int IDC_DONT_SHOW_EX = 0x1202;
 static INT_PTR call_dlgproc(void *proc, HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    return proc ? ((INT_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))proc)(h, msg, wp, lp) : 0;
+    if (!proc || !tt_code_callable(proc)) return 0;
+    tt::AppCall app;
+    return ((INT_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))proc)(h, msg, wp, lp);
 }
 static constexpr char16_t msgcheckex_prop[] = u"TitaniaMsgCheckEx";
 static WINAPI INT_PTR msgcheckex_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0x110 /* WM_INITDIALOG */) {
-        const MsgCheckEx *m = (const MsgCheckEx *)lp;
+        MsgCheckEx *m = (MsgCheckEx *)lp;
         if (!m) return FALSE;
-        U32(SetPropW, BOOL, HWND, const WCHAR *, HANDLE)(h, (const WCHAR *)msgcheckex_prop, (HANDLE)m);
-        return m->proc ? call_dlgproc(m->proc, h, msg, wp, m->lp) : TRUE;
+        if (!U32(GetPropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop)) {
+            __atomic_add_fetch(&m->refs, 1, __ATOMIC_RELAXED);
+            U32(SetPropW, BOOL, HWND, const WCHAR *, HANDLE)(h, (const WCHAR *)msgcheckex_prop, (HANDLE)m);
+        }
+        void *proc = m->proc;
+        LPARAM mlp = m->lp;
+        return proc ? call_dlgproc(proc, h, msg, wp, mlp) : TRUE;
+    }
+    if (msg == 0x0082 /* WM_NCDESTROY */) {
+        MsgCheckEx *m = (MsgCheckEx *)U32(RemovePropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop);
+        void *proc = m ? m->proc : nullptr;
+        msgcheckex_unref(m);
+        return proc ? call_dlgproc(proc, h, msg, wp, lp) : FALSE;
     }
     const MsgCheckEx *m = (const MsgCheckEx *)U32(GetPropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop);
-    if (msg == 0x0082 /* WM_NCDESTROY */) {
-        INT_PTR r = m ? call_dlgproc(m->proc, h, msg, wp, lp) : FALSE;
-        U32(RemovePropW, HANDLE, HWND, const WCHAR *)(h, (const WCHAR *)msgcheckex_prop);
-        return r;
-    }
     if (msg == 0x111 /* WM_COMMAND */) {
         WORD id = (WORD)wp;
         if (id == 6 /* IDYES */) wp = (wp & ~(WPARAM)0xFFFF) | 1 /* IDOK */;
         else if (id == 7 /* IDNO */) wp = (wp & ~(WPARAM)0xFFFF) | 2 /* IDCANCEL */;
         if (id == 1 || id == 2 || id == 6 || id == 7) {
-            if (m && m->id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW_EX) == 1)
-                ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, m->id, 1 /* REG_SZ */, u"NO", 6);
-            if (!m || !m->proc || !call_dlgproc(m->proc, h, msg, wp, lp))
+            void *proc = m ? m->proc : nullptr;
+            bool has_id = m && m->has_id;
+            std::u16string id_copy = has_id ? m->id : std::u16string();
+            if (has_id && U32(IsDlgButtonChecked, UINT, HWND, int)(h, IDC_DONT_SHOW_EX) == 1)
+                ADV(RegSetKeyValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD)(HKCU, (const WCHAR *)dont_show_key, (const WCHAR *)id_copy.c_str(), 1 /* REG_SZ */, u"NO", 6);
+            if (!proc || !call_dlgproc(proc, h, msg, wp, lp))
                 U32(EndDialog, BOOL, HWND, INT_PTR)(h, (INT_PTR)wp);
             return TRUE;
         }
     }
-    return m ? call_dlgproc(m->proc, h, msg, wp, lp) : FALSE;
+    void *proc = m ? m->proc : nullptr;
+    return proc ? call_dlgproc(proc, h, msg, wp, lp) : FALSE;
 }
 TT_IMAGE_PROCS("shlwapi", dlgproc_msgcheckex, (void *)msgcheckex_proc)
 static WINAPI INT_PTR tt_SHMessageBoxCheckExW(HWND h, HINSTANCE inst, const WCHAR *name, void *proc, LPARAM lp, INT_PTR ret, const WCHAR *id)
@@ -403,8 +465,13 @@ static WINAPI INT_PTR tt_SHMessageBoxCheckExW(HWND h, HINSTANCE inst, const WCHA
     if (!id_arg_ok(id) || !str_arg_ok(name)) return -1;   /* unreadable key or template name: no dialog */
     if (dont_show(id)) return ret;
     if (tt_msgbox_auto()) return ret;   /* the program's dialog cannot be answered: its "not shown" value */
-    MsgCheckEx m = { proc, lp, id };
-    return U32(DialogBoxParamW, INT_PTR, HINSTANCE, const WCHAR *, HWND, void *, LPARAM)(inst, name, h, (void *)msgcheckex_proc, (LPARAM)&m);
+    MsgCheckEx *m = new (std::nothrow) MsgCheckEx{ 1, proc, lp, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr };
+    if (!m) return -1;
+    tt::UnwindUndo u_m(m, msgcheckex_unref, true);
+    INT_PTR r = U32(DialogBoxParamW, INT_PTR, HINSTANCE, const WCHAR *, HWND, void *, LPARAM)(inst, name, h, (void *)msgcheckex_proc, (LPARAM)m);
+    u_m.end();
+    msgcheckex_unref(m);
+    return r;
 }
 static WINAPI INT_PTR tt_SHMessageBoxCheckExA(HWND h, HINSTANCE inst, const char *name, void *proc, LPARAM lp, INT_PTR ret, const char *id)
 {

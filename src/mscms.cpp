@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <math.h>
+#include <cmath>
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -445,19 +446,31 @@ std::vector<BYTE> build_srgb_icc_profile(const double *xyz = nullptr, const doub
     };
     const double *m = xyz ? xyz : def_xyz;
 
-    auto make_xyz_tag = [](double X, double Y, double Z) {
+    auto clamp_round_i = [](double v, int lo, int hi) -> int {
+        if (std::isnan(v)) return std::clamp(0, lo, hi);
+        if (v <= (double)lo) return lo;
+        if (v >= (double)hi) return hi;
+        return (int)llround(v);
+    };
+    auto clamp_round_i32 = [](double v) -> int32_t {
+        if (std::isnan(v)) return 0;
+        if (v <= -2147483648.0) return INT32_MIN;
+        if (v >= 2147483647.0) return INT32_MAX;
+        return (int32_t)llround(v);
+    };
+    auto make_xyz_tag = [&](double X, double Y, double Z) {
         std::vector<BYTE> b(20, 0);
         memcpy(b.data(), "XYZ ", 4);
-        write_be32(b.data() + 8,  (uint32_t)(int32_t)llround(X * 65536.0));
-        write_be32(b.data() + 12, (uint32_t)(int32_t)llround(Y * 65536.0));
-        write_be32(b.data() + 16, (uint32_t)(int32_t)llround(Z * 65536.0));
+        write_be32(b.data() + 8,  (uint32_t)clamp_round_i32(X * 65536.0));
+        write_be32(b.data() + 12, (uint32_t)clamp_round_i32(Y * 65536.0));
+        write_be32(b.data() + 16, (uint32_t)clamp_round_i32(Z * 65536.0));
         return b;
     };
-    auto make_trc_tag = [](double g) {
+    auto make_trc_tag = [&](double g) {
         std::vector<BYTE> b(14, 0);
         memcpy(b.data(), "curv", 4);
         write_be32(b.data() + 8, 1);
-        uint16_t u88 = (uint16_t)std::clamp<int>((int)llround(g * 256.0), 1, 65535);
+        uint16_t u88 = (uint16_t)clamp_round_i(g * 256.0, 1, 65535);
         write_be16(b.data() + 12, u88);
         return b;
     };
@@ -1101,33 +1114,41 @@ void color_to_xyz(const ColorSpaceModel &m, const COLOR_ &c, DWORD type, double 
     }
 }
 
+inline int cms_clamp_round(double v, int lo, int hi)
+{
+    if (std::isnan(v)) return std::clamp(0, lo, hi);
+    if (v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return (int)llround(v);
+}
+
 void xyz_to_color(const ColorSpaceModel &m, const double xyz[3], DWORD type, COLOR_ &c)
 {
     memset(&c, 0, sizeof(c));
     switch (type) {
     case COLOR_GRAY_:
-        c.gray.gray = (WORD)std::clamp<int>((int)llround(trc_from_linear(m, 0, xyz[1]) * 65535.0), 0, 65535);
+        c.gray.gray = (WORD)cms_clamp_round(trc_from_linear(m, 0, xyz[1]) * 65535.0, 0, 65535);
         break;
     case COLOR_XYZ_:
-        c.XYZ.X = (WORD)std::clamp<int>((int)llround(xyz[0] * 32768.0), 0, 65535);
-        c.XYZ.Y = (WORD)std::clamp<int>((int)llround(xyz[1] * 32768.0), 0, 65535);
-        c.XYZ.Z = (WORD)std::clamp<int>((int)llround(xyz[2] * 32768.0), 0, 65535);
+        c.XYZ.X = (WORD)cms_clamp_round(xyz[0] * 32768.0, 0, 65535);
+        c.XYZ.Y = (WORD)cms_clamp_round(xyz[1] * 32768.0, 0, 65535);
+        c.XYZ.Z = (WORD)cms_clamp_round(xyz[2] * 32768.0, 0, 65535);
         break;
     case COLOR_Yxy_: {
         double sum = xyz[0] + xyz[1] + xyz[2];
         double x = sum > 1e-6 ? xyz[0] / sum : 0.0;
         double y = sum > 1e-6 ? xyz[1] / sum : 0.0;
-        c.Yxy.Y = (WORD)std::clamp<int>((int)llround(xyz[1] * 65535.0), 0, 65535);
-        c.Yxy.x = (WORD)std::clamp<int>((int)llround(x * 65535.0), 0, 65535);
-        c.Yxy.y = (WORD)std::clamp<int>((int)llround(y * 65535.0), 0, 65535);
+        c.Yxy.Y = (WORD)cms_clamp_round(xyz[1] * 65535.0, 0, 65535);
+        c.Yxy.x = (WORD)cms_clamp_round(x * 65535.0, 0, 65535);
+        c.Yxy.y = (WORD)cms_clamp_round(y * 65535.0, 0, 65535);
         break;
     }
     case COLOR_Lab_: {
         double L, a, b;
         xyz_to_lab(xyz, L, a, b);
-        c.Lab.L = (WORD)std::clamp<int>((int)llround(L * 655.35), 0, 65535);
-        c.Lab.a = (WORD)std::clamp<int>((int)llround((a + 128.0) * 256.0), 0, 65535);
-        c.Lab.b = (WORD)std::clamp<int>((int)llround((b + 128.0) * 256.0), 0, 65535);
+        c.Lab.L = (WORD)cms_clamp_round(L * 655.35, 0, 65535);
+        c.Lab.a = (WORD)cms_clamp_round((a + 128.0) * 256.0, 0, 65535);
+        c.Lab.b = (WORD)cms_clamp_round((b + 128.0) * 256.0, 0, 65535);
         break;
     }
     case COLOR_CMYK_: {
@@ -1138,18 +1159,18 @@ void xyz_to_color(const ColorSpaceModel &m, const double xyz[3], DWORD type, COL
         double C = (1.0 - rgb[0] - k) * inv;
         double M = (1.0 - rgb[1] - k) * inv;
         double Y = (1.0 - rgb[2] - k) * inv;
-        c.cmyk.cyan    = (WORD)std::clamp<int>((int)llround(C * 65535.0), 0, 65535);
-        c.cmyk.magenta = (WORD)std::clamp<int>((int)llround(M * 65535.0), 0, 65535);
-        c.cmyk.yellow  = (WORD)std::clamp<int>((int)llround(Y * 65535.0), 0, 65535);
-        c.cmyk.black   = (WORD)std::clamp<int>((int)llround(k * 65535.0), 0, 65535);
+        c.cmyk.cyan    = (WORD)cms_clamp_round(C * 65535.0, 0, 65535);
+        c.cmyk.magenta = (WORD)cms_clamp_round(M * 65535.0, 0, 65535);
+        c.cmyk.yellow  = (WORD)cms_clamp_round(Y * 65535.0, 0, 65535);
+        c.cmyk.black   = (WORD)cms_clamp_round(k * 65535.0, 0, 65535);
         break;
     }
     default: {
         double rgb[3];
         xyz_to_rgb(m, xyz, rgb);
-        c.rgb.red   = (WORD)std::clamp<int>((int)llround(rgb[0] * 65535.0), 0, 65535);
-        c.rgb.green = (WORD)std::clamp<int>((int)llround(rgb[1] * 65535.0), 0, 65535);
-        c.rgb.blue  = (WORD)std::clamp<int>((int)llround(rgb[2] * 65535.0), 0, 65535);
+        c.rgb.red   = (WORD)cms_clamp_round(rgb[0] * 65535.0, 0, 65535);
+        c.rgb.green = (WORD)cms_clamp_round(rgb[1] * 65535.0, 0, 65535);
+        c.rgb.blue  = (WORD)cms_clamp_round(rgb[2] * 65535.0, 0, 65535);
         break;
     }
     }
@@ -1249,13 +1270,13 @@ void read_bm_pixel_xyz(const ColorSpaceModel &m, const BYTE *px, DWORD fmt, doub
 
 void write_bm_pixel_xyz(const ColorSpaceModel &m, const double xyz[3], BYTE alpha, DWORD fmt, BYTE *px)
 {
-    auto b8 = [](double v) -> BYTE { return (BYTE)std::clamp<int>((int)llround(v * 255.0), 0, 255); };
+    auto b8 = [](double v) -> BYTE { return (BYTE)cms_clamp_round(v * 255.0, 0, 255); };
     switch (fmt) {
     case BM_GRAY_:
         px[0] = b8(trc_from_linear(m, 0, xyz[1]));
         break;
     case BM_16b_GRAY_: {
-        WORD v = (WORD)std::clamp<int>((int)llround(trc_from_linear(m, 0, xyz[1]) * 65535.0), 0, 65535);
+        WORD v = (WORD)cms_clamp_round(trc_from_linear(m, 0, xyz[1]) * 65535.0, 0, 65535);
         memcpy(px, &v, 2);
         break;
     }
@@ -1281,31 +1302,35 @@ void write_bm_pixel_xyz(const ColorSpaceModel &m, const double xyz[3], BYTE alph
     }
     case BM_565RGB_: {
         double rgb[3]; xyz_to_rgb(m, xyz, rgb);
-        WORD v = (WORD)(((int)llround(rgb[0] * 31.0) << 11) | ((int)llround(rgb[1] * 63.0) << 5) | (int)llround(rgb[2] * 31.0));
+        WORD v = (WORD)((cms_clamp_round(rgb[0] * 31.0, 0, 31) << 11) |
+                        (cms_clamp_round(rgb[1] * 63.0, 0, 63) << 5) |
+                         cms_clamp_round(rgb[2] * 31.0, 0, 31));
         memcpy(px, &v, 2);
         break;
     }
     case BM_x555RGB_: {
         double rgb[3]; xyz_to_rgb(m, xyz, rgb);
-        WORD v = (WORD)(((int)llround(rgb[0] * 31.0) << 10) | ((int)llround(rgb[1] * 31.0) << 5) | (int)llround(rgb[2] * 31.0));
+        WORD v = (WORD)((cms_clamp_round(rgb[0] * 31.0, 0, 31) << 10) |
+                        (cms_clamp_round(rgb[1] * 31.0, 0, 31) << 5) |
+                         cms_clamp_round(rgb[2] * 31.0, 0, 31));
         memcpy(px, &v, 2);
         break;
     }
     case BM_16b_RGB_: {
         double rgb[3]; xyz_to_rgb(m, xyz, rgb);
         WORD c[3] = {
-            (WORD)std::clamp<int>((int)llround(rgb[0] * 65535.0), 0, 65535),
-            (WORD)std::clamp<int>((int)llround(rgb[1] * 65535.0), 0, 65535),
-            (WORD)std::clamp<int>((int)llround(rgb[2] * 65535.0), 0, 65535)
+            (WORD)cms_clamp_round(rgb[0] * 65535.0, 0, 65535),
+            (WORD)cms_clamp_round(rgb[1] * 65535.0, 0, 65535),
+            (WORD)cms_clamp_round(rgb[2] * 65535.0, 0, 65535)
         };
         memcpy(px, c, 6);
         break;
     }
     case BM_10b_RGB_: {
         double rgb[3]; xyz_to_rgb(m, xyz, rgb);
-        DWORD v = (((DWORD)std::clamp<int>((int)llround(rgb[0] * 1023.0), 0, 1023)) << 20)
-                | (((DWORD)std::clamp<int>((int)llround(rgb[1] * 1023.0), 0, 1023)) << 10)
-                |  ((DWORD)std::clamp<int>((int)llround(rgb[2] * 1023.0), 0, 1023));
+        DWORD v = (((DWORD)cms_clamp_round(rgb[0] * 1023.0, 0, 1023)) << 20)
+                | (((DWORD)cms_clamp_round(rgb[1] * 1023.0, 0, 1023)) << 10)
+                |  ((DWORD)cms_clamp_round(rgb[2] * 1023.0, 0, 1023));
         memcpy(px, &v, 4);
         break;
     }
@@ -1320,15 +1345,15 @@ void write_bm_pixel_xyz(const ColorSpaceModel &m, const double xyz[3], BYTE alph
         break;
     }
     case BM_XYZTRIPLETS_:
-        px[0] = (BYTE)std::clamp<int>((int)llround(xyz[0] * 128.0), 0, 255);
-        px[1] = (BYTE)std::clamp<int>((int)llround(xyz[1] * 128.0), 0, 255);
-        px[2] = (BYTE)std::clamp<int>((int)llround(xyz[2] * 128.0), 0, 255);
+        px[0] = (BYTE)cms_clamp_round(xyz[0] * 128.0, 0, 255);
+        px[1] = (BYTE)cms_clamp_round(xyz[1] * 128.0, 0, 255);
+        px[2] = (BYTE)cms_clamp_round(xyz[2] * 128.0, 0, 255);
         break;
     case BM_LabTRIPLETS_: {
         double L, a, b; xyz_to_lab(xyz, L, a, b);
-        px[0] = (BYTE)std::clamp<int>((int)llround(L * 2.55), 0, 255);
-        px[1] = (BYTE)std::clamp<int>((int)llround(a + 128.0), 0, 255);
-        px[2] = (BYTE)std::clamp<int>((int)llround(b + 128.0), 0, 255);
+        px[0] = (BYTE)cms_clamp_round(L * 2.55, 0, 255);
+        px[1] = (BYTE)cms_clamp_round(a + 128.0, 0, 255);
+        px[2] = (BYTE)cms_clamp_round(b + 128.0, 0, 255);
         break;
     }
     default: break;
@@ -2328,12 +2353,11 @@ double wcs_read_channel(const BYTE *p, DWORD cdt, DWORD ch)
 
 void wcs_write_channel(BYTE *p, DWORD cdt, DWORD ch, double val)
 {
-    double cl = std::clamp(val, 0.0, 1.0);
     switch (cdt) {
-    case 1: p[ch] = (BYTE)llround(cl * 255.0); break;
-    case 2: { uint16_t v = (uint16_t)llround(cl * 65535.0); memcpy(p + (size_t)ch * 2, &v, 2); break; }
+    case 1: p[ch] = (BYTE)cms_clamp_round(val * 255.0, 0, 255); break;
+    case 2: { uint16_t v = (uint16_t)cms_clamp_round(val * 65535.0, 0, 65535); memcpy(p + (size_t)ch * 2, &v, 2); break; }
     case 3: { float v = (float)val; memcpy(p + (size_t)ch * 4, &v, 4); break; }
-    case 4: { int16_t v = (int16_t)std::clamp<long long>(llround(val * 8192.0), -32768, 32767); memcpy(p + (size_t)ch * 2, &v, 2); break; }
+    case 4: { int16_t v = (int16_t)cms_clamp_round(val * 8192.0, -32768, 32767); memcpy(p + (size_t)ch * 2, &v, 2); break; }
     case 7: { uint16_t v = f64_to_f16(val); memcpy(p + (size_t)ch * 2, &v, 2); break; }
     default: break;
     }
@@ -2577,12 +2601,12 @@ static WINAPI BOOL tt_WcsCheckColors(HANDLE h, DWORD ncolors, DWORD n_in_ch, DWO
         };
         double xyz[3], rgb_out[3];
         COLOR_ col = {};
-        col.rgb.red = (WORD)std::clamp<long long>(llround(rgb_in[0] * 65535.0), 0, 65535);
-        col.rgb.green = (WORD)std::clamp<long long>(llround(rgb_in[1] * 65535.0), 0, 65535);
-        col.rgb.blue = (WORD)std::clamp<long long>(llround(rgb_in[2] * 65535.0), 0, 65535);
+        col.rgb.red = (WORD)cms_clamp_round(rgb_in[0] * 65535.0, 0, 65535);
+        col.rgb.green = (WORD)cms_clamp_round(rgb_in[1] * 65535.0, 0, 65535);
+        col.rgb.blue = (WORD)cms_clamp_round(rgb_in[2] * 65535.0, 0, 65535);
         color_to_xyz(t->src, col, COLOR_RGB_, xyz);
         double ex = xyz_to_rgb(t->dst, xyz, rgb_out);
-        result[i] = ex <= 1e-4 ? 0 : (BYTE)std::clamp<int>((int)llround(ex * 255.0), 1, 255);
+        result[i] = !(ex > 1e-4) ? 0 : (BYTE)cms_clamp_round(ex * 255.0, 1, 255);
     }
     return TRUE;
 }
@@ -2615,9 +2639,9 @@ static WINAPI BOOL tt_WcsTranslateColors(HANDLE h, DWORD ncolors, DWORD n_in_ch,
         double g = n_in_ch > 1 ? wcs_read_channel(in_c, cdt_in, 1) : r;
         double b = n_in_ch > 2 ? wcs_read_channel(in_c, cdt_in, 2) : r;
         COLOR_ cin = {}, cout_ = {};
-        cin.rgb.red = (WORD)std::clamp<long long>(llround(r * 65535.0), 0, 65535);
-        cin.rgb.green = (WORD)std::clamp<long long>(llround(g * 65535.0), 0, 65535);
-        cin.rgb.blue = (WORD)std::clamp<long long>(llround(b * 65535.0), 0, 65535);
+        cin.rgb.red = (WORD)cms_clamp_round(r * 65535.0, 0, 65535);
+        cin.rgb.green = (WORD)cms_clamp_round(g * 65535.0, 0, 65535);
+        cin.rgb.blue = (WORD)cms_clamp_round(b * 65535.0, 0, 65535);
         double xyz[3];
         color_to_xyz(t->src, cin, COLOR_RGB_, xyz);
         xyz_to_color(t->dst, xyz, COLOR_RGB_, cout_);
@@ -2907,7 +2931,10 @@ static WINAPI BOOL tt_TranslateBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt
     const BYTE *sp = (const BYTE *)src_bits;
     BYTE *dp = (BYTE *)dst_bits;
     BOOL ok = TRUE;
-    for (DWORD y = 0; y < height; y++) {
+    constexpr DWORD BM_CHUNK = 256;
+    BYTE in_chunk[BM_CHUNK * 6];
+    BYTE out_chunk[BM_CHUNK * 6];
+    for (DWORD y = 0; y < height && ok; y++) {
         if (cb) {
             BOOL cont;
             { tt::AppCall app; cont = cb(height, y, cb_data); }
@@ -2915,11 +2942,24 @@ static WINAPI BOOL tt_TranslateBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt
         }
         const BYTE *srow = sp + (size_t)y * (size_t)istr64;
         BYTE *drow = dp + (size_t)y * (size_t)ostr64;
-        for (DWORD x = 0; x < width; x++) {
-            double xyz[3];
-            BYTE alpha = 255;
-            read_bm_pixel_xyz(tr->src, srow + (size_t)x * ibpp, in_fmt, xyz, alpha);
-            write_bm_pixel_xyz(tr->dst, xyz, alpha, out_fmt, drow + (size_t)x * obpp);
+        for (DWORD x0 = 0; x0 < width; x0 += BM_CHUNK) {
+            DWORD cnt = std::min<DWORD>(BM_CHUNK, width - x0);
+            if (!tt_peek_copy(in_chunk, srow + (size_t)x0 * ibpp, (size_t)cnt * ibpp)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                ok = FALSE;
+                break;
+            }
+            for (DWORD j = 0; j < cnt; j++) {
+                double xyz[3];
+                BYTE alpha = 255;
+                read_bm_pixel_xyz(tr->src, in_chunk + (size_t)j * ibpp, in_fmt, xyz, alpha);
+                write_bm_pixel_xyz(tr->dst, xyz, alpha, out_fmt, out_chunk + (size_t)j * obpp);
+            }
+            if (!tt_poke_copy(drow + (size_t)x0 * obpp, out_chunk, (size_t)cnt * obpp)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                ok = FALSE;
+                break;
+            }
         }
     }
     t_undo.end();
@@ -2945,7 +2985,7 @@ static WINAPI BOOL tt_CheckColors(HANDLE h, COLOR_ *in_colors, DWORD ncolors, DW
         double xyz[3], rgb[3];
         color_to_xyz(t->src, in_colors[i], in_type, xyz);
         double ex = xyz_to_rgb(t->dst, xyz, rgb);
-        result[i] = ex <= 1e-4 ? 0 : (BYTE)std::clamp<int>((int)llround(ex * 255.0), 1, 255);
+        result[i] = !(ex > 1e-4) ? 0 : (BYTE)cms_clamp_round(ex * 255.0, 1, 255);
     }
     return TRUE;
 }
@@ -2980,19 +3020,35 @@ static WINAPI BOOL tt_CheckBitmapBits(HANDLE h, void *src_bits, DWORD in_fmt, DW
     tt::UnwindUndo t_undo(tr, [](void *p) { static_cast<TransformObj *>(p)->release(); }, true);
     const BYTE *sp = (const BYTE *)src_bits;
     BOOL ok = TRUE;
-    for (DWORD y = 0; y < height; y++) {
+    constexpr DWORD BM_CHUNK = 256;
+    BYTE in_chunk[BM_CHUNK * 6];
+    BYTE out_chunk[BM_CHUNK];
+    for (DWORD y = 0; y < height && ok; y++) {
         if (cb) {
             BOOL cont;
             { tt::AppCall app; cont = cb(height, y, cb_data); }
             if (!cont) { ok = FALSE; break; }
         }
         const BYTE *srow = sp + (size_t)y * (size_t)istr64;
-        for (DWORD x = 0; x < width; x++) {
-            double xyz[3], rgb[3];
-            BYTE alpha = 255;
-            read_bm_pixel_xyz(tr->src, srow + (size_t)x * ibpp, in_fmt, xyz, alpha);
-            double ex = xyz_to_rgb(tr->dst, xyz, rgb);
-            result[(size_t)y * width + x] = ex <= 1e-4 ? 0 : (BYTE)std::clamp<int>((int)llround(ex * 255.0), 1, 255);
+        for (DWORD x0 = 0; x0 < width; x0 += BM_CHUNK) {
+            DWORD cnt = std::min<DWORD>(BM_CHUNK, width - x0);
+            if (!tt_peek_copy(in_chunk, srow + (size_t)x0 * ibpp, (size_t)cnt * ibpp)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                ok = FALSE;
+                break;
+            }
+            for (DWORD j = 0; j < cnt; j++) {
+                double xyz[3], rgb[3];
+                BYTE alpha = 255;
+                read_bm_pixel_xyz(tr->src, in_chunk + (size_t)j * ibpp, in_fmt, xyz, alpha);
+                double ex = xyz_to_rgb(tr->dst, xyz, rgb);
+                out_chunk[j] = !(ex > 1e-4) ? 0 : (BYTE)cms_clamp_round(ex * 255.0, 1, 255);
+            }
+            if (!tt_poke_copy(result + (size_t)y * width + x0, out_chunk, cnt)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                ok = FALSE;
+                break;
+            }
         }
     }
     t_undo.end();

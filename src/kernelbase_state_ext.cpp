@@ -2309,7 +2309,7 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     if (!iid || !interface_instance) return HR_E_INVALID_KB3;
     GUID gid = {};
     if (!tt_probe_read_val(iid, &gid)) return HR_E_POINTER_KB3;
-    if (free_callback && !tt_probe_read((const void *)free_callback, 1)) return HR_E_POINTER_KB3;
+    if (free_callback && !tt_code_callable((const void *)free_callback)) return HR_E_POINTER_KB3;
 
     auto target = try_shared<BemRefTarget>();
     if (!target) return HR_E_OUTOFMEM_KB3;
@@ -2371,7 +2371,7 @@ static WINAPI void tt_BemFreeReference(void *reference)
             }
         }
     }
-    if (cb) { tt::AppCall app; cb(iface); }
+    if (cb && tt_code_callable((const void *)cb)) { tt::AppCall app; cb(iface); }
 }
 
 static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID *extension_id,

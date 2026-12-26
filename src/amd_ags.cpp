@@ -30,6 +30,7 @@
 #include "amd_gpu.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/pe_view.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -419,7 +420,12 @@ public:
     AgsAppCall &operator=(const AgsAppCall &) = delete;
 };
 
-/* Zero-syscall, zero-SysV-call COM vtable slot probe for hot ms_abi draw paths */
+TT_COLD_FN static uintptr_t ags_code_callable_cold(uintptr_t fn, uintptr_t)
+{
+    return tt_code_callable(reinterpret_cast<const void *>(fn)) ? 1u : 0u;
+}
+
+/* Zero-XMM-spill COM vtable slot probe for hot ms_abi draw paths */
 static inline __attribute__((always_inline)) bool ags_com_slot_ok(const void *obj, size_t slot)
 {
     if (!obj) return false;
@@ -427,8 +433,7 @@ static inline __attribute__((always_inline)) bool ags_com_slot_ok(const void *ob
     if (!tt_peek_ptr(obj, &vtbl) || !vtbl) return false;
     void *fn = nullptr;
     if (!tt_peek_ptr((const uint8_t *)vtbl + slot * sizeof(void *), &fn) || !fn) return false;
-    uint8_t b = 0;
-    return tt_peek_u8(fn, &b);
+    return TT_COLD_CALL(ags_code_callable_cold, fn, 0) != 0;
 }
 
 static void ags_com_release_undo(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
@@ -833,6 +838,24 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
     tt::UnwindUndo ctx_undo(ctx, ags_com_release_undo);
     tt::UnwindUndo sc_undo(sc, ags_com_release_undo);
     unsigned ext_bits = dx11_extensions(dev);
+    bool poke_ok = false;
+    if (cr->ver < V520) {
+        DX11Ret511 r = {};
+        r.pDevice = dev; r.FeatureLevel = level; r.pImmediateContext = ctx; r.pSwapChain = sc; r.extensionsSupported = dx11_bits_v5(cr->ver, ext_bits);
+        poke_ok = tt_poke_copy(ret, &r, sizeof r);
+    } else {
+        DX11Ret520 r = {};
+        r.pDevice = dev; r.pImmediateContext = ctx; r.pSwapChain = sc; r.FeatureLevel = level;
+        r.extensionsSupported = cr->ver >= V600 ? ext_bits : dx11_bits_v5(cr->ver, ext_bits);
+        r.crossfireGPUCount = 1;
+        poke_ok = tt_poke_copy(ret, &r, sizeof r);
+    }
+    if (!poke_ok) {
+        sc_undo.end(); tt::com_release_safe(sc);
+        ctx_undo.end(); tt::com_release_safe(ctx);
+        dev_undo.end(); tt::com_release_safe(dev);
+        return rc(cr->ver, INVALID_ARGS);
+    }
     tt::ComBoxNode<tt::IUnknown> *race_node = nullptr;
     {
         AgsLock l;
@@ -840,17 +863,6 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
         cr->dx11_ctx_node = nullptr;
         cr->dx11_ext = ext_bits;
         cr->dx11_dev = dev; cr->dx11_ctx = ctx;   /* the context the 5.1/5.2 extension calls act on */
-    }
-    if (cr->ver < V520) {
-        DX11Ret511 r = {};
-        r.pDevice = dev; r.FeatureLevel = level; r.pImmediateContext = ctx; r.pSwapChain = sc; r.extensionsSupported = dx11_bits_v5(cr->ver, ext_bits);
-        memcpy(ret, &r, sizeof r);
-    } else {
-        DX11Ret520 r = {};
-        r.pDevice = dev; r.pImmediateContext = ctx; r.pSwapChain = sc; r.FeatureLevel = level;
-        r.extensionsSupported = cr->ver >= V600 ? ext_bits : dx11_bits_v5(cr->ver, ext_bits);
-        r.crossfireGPUCount = 1;
-        memcpy(ret, &r, sizeof r);
     }
     sc_undo.end(); ctx_undo.end(); dev_undo.end();
     if (race_node) race_node->release();
@@ -881,17 +893,18 @@ static CDECL int tt_agsDriverExtensionsDX11_DestroyDevice(AGSContext *c, tt::IUn
     if (cr->ver >= V520 && ctx && !tt_probe_com_slots(ctx, { 2 }, false)) return rc(cr->ver, INVALID_ARGS);
     tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     forget_device(cr.get(), dev);
+    bool poke_ok = true;
     if (cr->ver >= V520 && ctx) {
         ULONG r = 0;
         { tt::AppCall app; r = ctx->Release(); }
-        if (ctx_refs) { unsigned ur = (unsigned)r; memcpy(ctx_refs, &ur, sizeof ur); }
+        if (ctx_refs) { unsigned ur = (unsigned)r; if (!tt_poke_copy(ctx_refs, &ur, sizeof ur)) poke_ok = false; }
     }
     if (dev) {
         ULONG r = 0;
         { tt::AppCall app; r = dev->Release(); }
-        if (dev_refs) { unsigned ur = (unsigned)r; memcpy(dev_refs, &ur, sizeof ur); }
+        if (dev_refs) { unsigned ur = (unsigned)r; if (!tt_poke_copy(dev_refs, &ur, sizeof ur)) poke_ok = false; }
     }
-    return 0;
+    return poke_ok ? 0 : rc(cr->ver, INVALID_ARGS);
 }
 /* 4.x, 5.0: the extensions of a device the game created; the calls then act on its immediate context */
 static CDECL int tt_agsDriverExtensionsDX11_Init(AGSContext *c, tt::IUnknown *dev, unsigned uav_slot, unsigned *ext)
@@ -919,6 +932,12 @@ static CDECL int tt_agsDriverExtensionsDX11_Init(AGSContext *c, tt::IUnknown *de
     if (!node) return rc(cr->ver, OUT_OF_MEMORY);
     tt::UnwindUndo node_undo(node, ags_node_release_undo);
     unsigned ext_bits = dx11_extensions(dev);
+    unsigned bits = dx11_bits_v5(cr->ver, ext_bits);
+    if (!tt_poke_copy(ext, &bits, sizeof bits)) {
+        node_undo.end();
+        node->release();
+        return rc(cr->ver, INVALID_ARGS);
+    }
     tt::ComBoxNode<tt::IUnknown> *prev = nullptr;
     {
         AgsLock l;
@@ -929,8 +948,6 @@ static CDECL int tt_agsDriverExtensionsDX11_Init(AGSContext *c, tt::IUnknown *de
     }
     node_undo.end();
     if (prev) prev->release();
-    unsigned bits = dx11_bits_v5(cr->ver, ext_bits);
-    memcpy(ext, &bits, sizeof bits);
     return 0;
 }
 static CDECL int tt_agsDriverExtensions_Init(AGSContext *c, tt::IUnknown *dev, unsigned *ext) { return tt_agsDriverExtensionsDX11_Init(c, dev, 7, ext); }
@@ -1364,7 +1381,11 @@ static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX
     tt::UnwindUndo dev_undo(dev, ags_com_release_undo);
     out.pDevice = (tt::IUnknown *)dev;
     out.extensionsSupported = dx12_extensions(cr->ver, out.pDevice, uav_slot, slot);
-    memcpy(ret, &out, sizeof out);
+    if (!tt_poke_copy(ret, &out, sizeof out)) {
+        dev_undo.end();
+        tt::com_release_safe(static_cast<tt::IUnknown *>(dev));
+        return rc(cr->ver, INVALID_ARGS);
+    }
     dev_undo.end();
     return 0;
 }
@@ -1378,7 +1399,7 @@ static CDECL int tt_agsDriverExtensionsDX12_DestroyDevice(AGSContext *c, tt::IUn
     if (dev) {
         ULONG r = 0;
         { tt::AppCall app; r = dev->Release(); }
-        if (refs) { unsigned ur = (unsigned)r; memcpy(refs, &ur, sizeof ur); }
+        if (refs) { unsigned ur = (unsigned)r; if (!tt_poke_copy(refs, &ur, sizeof ur)) return rc(cr->ver, INVALID_ARGS); }
     }
     return 0;
 }
@@ -1390,7 +1411,7 @@ static CDECL int tt_agsDriverExtensionsDX12_Init(AGSContext *c, tt::IUnknown *de
     if (dev && !tt_probe_com_slots(dev, { 0 }, false)) return rc(cr->ver, INVALID_ARGS);
     tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     unsigned bits = dev ? dx12_extensions(cr->ver, dev, 0, false) : 0;
-    memcpy(ext, &bits, sizeof bits);
+    if (!tt_poke_copy(ext, &bits, sizeof bits)) return rc(cr->ver, INVALID_ARGS);
     return 0;
 }
 static CDECL int tt_agsDriverExtensionsDX12_DeInit(AGSContext *c)

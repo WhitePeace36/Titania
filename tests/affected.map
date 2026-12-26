@@ -15016,3 +15016,14 @@ src/ws2_32_ext.cpp                   ^test_sib_h15_p46b_1440\b
 src/dnsapi.cpp                       ^test_sib_h15_p46b_1440\b
 src/rpcrt4_ext.cpp                   ^test_sib_h15_p46b_1440\b
 tests/test_sib_h15_p46b_1440.c       ^test_sib_h15_p46b_1440\b
+src/ole32_storage.cpp                ^test_sib_h15_p46a_1440\b
+src/controls.cpp                     ^test_sib_h15_p46a_1440\b
+src/hotkey.cpp                       ^test_sib_h15_p46a_1440\b
+src/propsheet.cpp                    ^test_sib_h15_p46a_1440\b
+src/shlwapi_ui.cpp                   ^test_sib_h15_p46a_1440\b
+src/amd_ags.cpp                      ^test_sib_h15_p46a_1440\b
+src/threadpool.cpp                   ^test_sib_h15_p46a_1440\b
+src/dxva2.cpp                        ^test_sib_h15_p46a_1440\b
+src/kernelbase_state_ext.cpp         ^test_sib_h15_p46a_1440\b
+src/mscms.cpp                        ^test_sib_h15_p46a_1440\b
+tests/test_sib_h15_p46a_1440.c       ^test_sib_h15_p46a_1440\b

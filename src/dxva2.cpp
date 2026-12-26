@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
@@ -376,31 +377,37 @@ public:
         if (pNumSurfaces) *pNumSurfaces = 0;
         if (pDecoderRenderTargets && !pNumSurfaces) return E_POINTER;
 
+        tt::CallRefs self; AddRef(); self.hold(this);
         void **arr = nullptr;
         UINT n = (UINT)rts_.size();
-        if (pDecoderRenderTargets) {
-            if (n > 0) {
-                arr = (void **)tt_CoTaskMemAlloc((size_t)n * sizeof(void *));
-                if (!arr) return E_OUTOFMEMORY;
-                memset(arr, 0, (size_t)n * sizeof(void *));
-                /* Heap-allocated zero-terminated sentinel: safe across guest SEH/longjmp, at_end=false for guest Release. */
-                tt::UnwindUndo undo(arr, [](void *p) {
-                    void **a = static_cast<void **>(p);
-                    for (UINT j = 0; a[j]; j++) tt::com_release_safe(tt_d3d::unk(a[j]));
-                    tt_CoTaskMemFree(a);
-                });
-                for (UINT i = 0; i < n; i++) {
-                    { tt::AppCall app; tt_d3d::unk(rts_[i])->AddRef(); }
-                    arr[i] = rts_[i];
-                }
-                undo.end();
+        auto free_arr = [](void *p) {
+            if (!p) return;
+            void **a = static_cast<void **>(p);
+            for (UINT j = 0; a[j]; j++) tt::com_release_safe(tt_d3d::unk(a[j]));
+            tt_CoTaskMemFree(a);
+        };
+        if (pDecoderRenderTargets && n > 0) {
+            /* Zero-terminated sentinel (n + 1 slots) so free_arr stops cleanly even when all n slots are populated. */
+            arr = (void **)tt_CoTaskMemAlloc(((size_t)n + 1) * sizeof(void *));
+            if (!arr) return E_OUTOFMEMORY;
+            memset(arr, 0, ((size_t)n + 1) * sizeof(void *));
+            tt::UnwindUndo undo(arr, free_arr);
+            for (UINT i = 0; i < n; i++) {
+                { tt::AppCall app; tt_d3d::unk(rts_[i])->AddRef(); }
+                arr[i] = rts_[i];
             }
-            *pDecoderRenderTargets = arr;
+            undo.end();
         }
-        if (pDeviceGuid) *pDeviceGuid = guid_;
-        if (pVideoDesc) *pVideoDesc = desc_;
-        if (pConfig) *pConfig = cfg_;
-        if (pNumSurfaces) *pNumSurfaces = n;
+        bool ok = true;
+        if (pDecoderRenderTargets) ok = ok && tt_poke_copy(pDecoderRenderTargets, &arr, sizeof(arr));
+        if (pDeviceGuid)           ok = ok && tt_poke_copy(pDeviceGuid, &guid_, sizeof(guid_));
+        if (pVideoDesc)            ok = ok && tt_poke_copy(pVideoDesc, &desc_, sizeof(desc_));
+        if (pConfig)               ok = ok && tt_poke_copy(pConfig, &cfg_, sizeof(cfg_));
+        if (pNumSurfaces)          ok = ok && tt_poke_copy(pNumSurfaces, &n, sizeof(n));
+        if (!ok) {
+            free_arr(arr);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetBuffer(UINT BufferType, void **ppBuffer, UINT *pBufferSize) override
@@ -572,8 +579,8 @@ public:
         for (UINT i = 0; i < NumSamples; i++) {
             if (!samples[i].SrcSurface || !probe_com_unk(samples[i].SrcSurface)) return E_INVALIDARG;
         }
-        void **vtbl = *(void ***)d3d_dev_;
-        if (vtbl && tt_mem_readable(vtbl, 35 * sizeof(void *)) && vtbl[34]) {
+        if (tt_probe_com_slots(d3d_dev_, { 34 }, false)) {
+            tt::CallRefs self; AddRef(); self.hold(this);
             for (UINT i = 0; i < NumSamples; i++) {
                 HRESULT hr;
                 {
@@ -722,7 +729,8 @@ public:
         staged_undo.end();
         if (!d) { dxva2_free_staged(staged); return E_OUTOFMEMORY; }
         free(staged);
-        *decoder = static_cast<tt_dxva2::IDirectXVideoDecoder_ *>(d);
+        void *res = static_cast<tt_dxva2::IDirectXVideoDecoder_ *>(d);
+        if (!tt_poke_copy(decoder, &res, sizeof(res))) { d->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -855,7 +863,8 @@ public:
         if (!tt::com_addref_safe(dev_)) return E_INVALIDARG;
         auto *p = new (std::nothrow) tt_dxva2::VideoProcessor(this, dev_, *pg, vd, rt, substreams);
         if (!p) { tt::com_release_safe(dev_); return E_OUTOFMEMORY; }
-        *proc = static_cast<tt_dxva2::IDirectXVideoProcessor_ *>(p);
+        void *res = static_cast<tt_dxva2::IDirectXVideoProcessor_ *>(p);
+        if (!tt_poke_copy(proc, &res, sizeof(res))) { p->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -887,17 +896,20 @@ HRESULT create_service(tt::IUnknown *dev, const GUID &iid, void **out)
         if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;
         auto *s = make_d3d_svc<DecoderService>(dev);
         if (!s) return E_OUTOFMEMORY;
-        *out = static_cast<IDirectXVideoDecoderService_ *>(s);
+        void *res = static_cast<IDirectXVideoDecoderService_ *>(s);
+        if (!tt_poke_copy(out, &res, sizeof(res))) { s->Release(); return E_POINTER; }
     } else if (*piid == IID_IDirectXVideoProcessorService || *piid == IID_IDirectXVideoAccelerationService) {
         if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;
         auto *s = make_d3d_svc<ProcessorService>(dev);
         if (!s) return E_OUTOFMEMORY;
-        *out = static_cast<IDirectXVideoProcessorService_ *>(s);
+        void *res = static_cast<IDirectXVideoProcessorService_ *>(s);
+        if (!tt_poke_copy(out, &res, sizeof(res))) { s->Release(); return E_POINTER; }
     } else if (*piid == IID_IDirectXVideoMemoryConfiguration) {
         if (!tt_probe_com_slots(dev, {})) return E_INVALIDARG;
         auto *s = make_d3d_svc<ProcessorService>(dev);
         if (!s) return E_OUTOFMEMORY;
-        *out = &s->mem_config_;
+        void *res = &s->mem_config_;
+        if (!tt_poke_copy(out, &res, sizeof(res))) { s->Release(); return E_POINTER; }
     } else return E_NOINTERFACE;
     return S_OK;
 }
@@ -955,6 +967,7 @@ public:
     {
         if (!device || t != token) return E_INVALIDARG;
         if (!tt_dxva2::probe_com_unk(device)) return E_INVALIDARG;
+        tt::CallRefs self; AddRef(); self.hold(this);
         void *d = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = device->QueryInterface(IID_IDirect3DDevice9_, &d); }
@@ -1009,6 +1022,7 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        tt::CallRefs self; AddRef(); self.hold(this);
         tt::IUnknown *d = nullptr;
         HRESULT hr = h_.device(h, &d);
         if (hr < 0) return hr;
@@ -1045,8 +1059,13 @@ public:
             if (fresh) fresh->Release();
             d_undo.end();
             tt::com_release_safe(d);
+            void *res = static_cast<IDirectXVideoDecoderService_ *>(ds);
+            if (!tt_poke_copy(out, &res, sizeof(res))) {
+                ds_undo.end();
+                ds->Release();
+                return E_POINTER;
+            }
             ds_undo.end();
-            *out = static_cast<IDirectXVideoDecoderService_ *>(ds);
             return S_OK;
         }
         if (*piid == IID_IDirectXVideoProcessorService || *piid == IID_IDirectXVideoAccelerationService ||
@@ -1082,9 +1101,14 @@ public:
             if (fresh) fresh->Release();
             d_undo.end();
             tt::com_release_safe(d);
-            hr = ps->QueryInterface(*piid, out);
+            void *res = nullptr;
+            hr = ps->QueryInterface(*piid, &res);
             ps_undo.end();
             ps->Release();
+            if (hr >= 0 && !tt_poke_copy(out, &res, sizeof(res))) {
+                tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+                return E_POINTER;
+            }
             return hr;
         }
         d_undo.end();
@@ -1192,9 +1216,18 @@ static WINAPI BOOL tt_GetPhysicalMonitorsFromHMONITOR(HMONITOR m, DWORD size, PH
         phys_handles.push_back(next_phys);
         next_phys += 4;
     }
-    out->hPhysicalMonitor = (HANDLE)h;
+    PHYSICAL_MONITOR_ pm = {};
+    pm.hPhysicalMonitor = (HANDLE)h;
     static const char desc[] = "Generic PnP Monitor";
-    for (size_t i = 0; i < sizeof(desc); i++) out->szPhysicalMonitorDescription[i] = (WCHAR)desc[i];
+    for (size_t i = 0; i < sizeof(desc); i++) pm.szPhysicalMonitorDescription[i] = (WCHAR)desc[i];
+    if (!tt_poke_copy(out, &pm, sizeof(pm))) {
+        tt::ScopedLock l(phys_lock);
+        for (size_t i = 0; i < phys_handles.size(); i++)
+            if (phys_handles[i] == h) { phys_handles.erase(phys_handles.begin() + (long)i); break; }
+        l.unlock();
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI HRESULT tt_GetNumberOfPhysicalMonitorsFromIDirect3DDevice9(tt::IUnknown *dev, DWORD *n)
@@ -1202,14 +1235,17 @@ static WINAPI HRESULT tt_GetNumberOfPhysicalMonitorsFromIDirect3DDevice9(tt::IUn
     if (!dev || !n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     HMONITOR m = device_monitor(dev);
     if (!valid_monitor(m)) return E_INVALIDARG;
-    *n = 1;
+    DWORD one = 1;
+    if (!tt_poke_copy(n, &one, sizeof(one))) return E_POINTER;
     return S_OK;
 }
 static WINAPI HRESULT tt_GetPhysicalMonitorsFromIDirect3DDevice9(tt::IUnknown *dev, DWORD size, PHYSICAL_MONITOR_ *out)
 {
     if (!dev || !out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     if (size != 1) return E_INVALIDARG;
-    return tt_GetPhysicalMonitorsFromHMONITOR(device_monitor(dev), size, out) ? S_OK : E_INVALIDARG;
+    if (!tt_GetPhysicalMonitorsFromHMONITOR(device_monitor(dev), size, out))
+        return tt_get_last_error() == 998 /* ERROR_NOACCESS */ ? E_POINTER : E_INVALIDARG;
+    return S_OK;
 }
 static WINAPI BOOL tt_DestroyPhysicalMonitor(HANDLE h)
 {
@@ -1445,6 +1481,7 @@ public:
         if (shared && !tt_mem_writable(shared, sizeof(*shared))) return E_POINTER;
         if (!surfaces || !tt_mem_writable(surfaces, (size_t)num_surfaces * sizeof(*surfaces))) return E_POINTER;
         memset(surfaces, 0, (size_t)num_surfaces * sizeof(*surfaces));
+        tt::CallRefs self; AddRef(); self.hold(this);
         if (type == 1 /* VIDEO_INPUT_PRIVATE */ && has_plugin_ && cbs_.ProposeVideoPrivateFormat) {
             HRESULT hr;
             { tt::AppCall app; hr = cbs_.ProposeVideoPrivateFormat(sw_dev_, &fmt); }
@@ -1529,6 +1566,7 @@ public:
             *vp = nullptr;
         }
         if (!vp_guid || !vp || !tt_mem_readable(vp_guid, sizeof(*vp_guid))) return E_POINTER;
+        tt::CallRefs self; AddRef(); self.hold(this);
         HANDLE sw_vp = nullptr;
         UINT max_streams = DXVAHD_MAX_STREAMS_;
         if (has_plugin_) {
@@ -1549,7 +1587,8 @@ public:
             if (has_plugin_ && cbs_.DestroyVideoProcessor && sw_vp) { tt::AppCall app; cbs_.DestroyVideoProcessor(sw_vp); }
             return E_OUTOFMEMORY;
         }
-        *vp = p;
+        IDXVAHD_VideoProcessor_ *res = p;
+        if (!tt_poke_copy(vp, &res, sizeof(res))) { p->Release(); return E_POINTER; }
         return S_OK;
     }
 };
@@ -1568,6 +1607,7 @@ DxvahdVideoProcessor::~DxvahdVideoProcessor()
 HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessBltState(UINT state, UINT size, const void *data)
 {
     if (!data) return E_POINTER;
+    tt::CallRefs self; AddRef(); self.hold(this);
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_BLT_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
         if (!tt_mem_readable(data, size)) return E_POINTER;
@@ -1682,6 +1722,7 @@ HRESULT WINAPI DxvahdVideoProcessor::SetVideoProcessStreamState(UINT stream, UIN
 {
     if (!data) return E_POINTER;
     if (stream >= streams_.size()) return E_INVALIDARG;
+    tt::CallRefs self; AddRef(); self.hold(this);
     if (state == 1000 /* PRIVATE */) {
         if (size != sizeof(DXVAHD_STREAM_STATE_PRIVATE_DATA_)) return E_INVALIDARG;
         if (!tt_mem_readable(data, size)) return E_POINTER;
@@ -1932,8 +1973,8 @@ HRESULT WINAPI DxvahdVideoProcessor::VideoProcessBltHD(void *out_surface, UINT o
             dst_rects[i] = streams_[i].dst_rect;
         }
     }
-    void **vtbl = *(void ***)dev_->d3d_dev_;
-    if (vtbl && tt_mem_readable(vtbl, 35 * sizeof(void *)) && vtbl[34]) {
+    if (tt_probe_com_slots(dev_->d3d_dev_, { 34 }, false)) {
+        tt::CallRefs self; AddRef(); self.hold(this);
         for (UINT i = 0; i < stream_count; i++) {
             if (!local_streams[i].Enable) continue;
             const RECT *sr = src_rects[i].Enable ? &src_rects[i].SourceRect : nullptr;
@@ -2002,7 +2043,8 @@ static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD
         return E_OUTOFMEMORY;
     }
     d_undo.end();
-    *out = dev;
+    IDXVAHD_Device_ *res = dev;
+    if (!tt_poke_copy(out, &res, sizeof(res))) { dev->Release(); return E_POINTER; }
     return S_OK;
 }
 

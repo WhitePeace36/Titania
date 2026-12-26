@@ -1225,12 +1225,22 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     UI("user32", GetMessageW, BOOL (WINAPI *)(MSG *, HWND, UINT, UINT));
     UI("user32", PostQuitMessage, void (WINAPI *)(int));
     UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
-    MSG msg = {};
-    BOOL r = TRUE;
-    while (win_alive(h) && !s->ended && (r = GetMessageW_(&msg, nullptr, 0, 0)) > 0) {
-        if (!send(h, 0x0400 + 117 /* PSM_ISDIALOGMESSAGE */, 0, (LPARAM)&msg)) { translate(&msg); dispatch(&msg); }
+    tt::GuestScratch<MSG> msg;
+    if (!msg) {
+        u_owner.end();
+        if (owner) enable(owner, true);
+        DestroyWindow_(h);
+        u_sheet.end();
+        delete s;
+        return -1;
     }
-    if (r == 0) PostQuitMessage_((int)msg.wParam);
+    tt::UnwindUndo u_msg(msg.heap ? msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    BOOL r = TRUE;
+    while (win_alive(h) && !s->ended && (r = GetMessageW_(msg.get(), nullptr, 0, 0)) > 0) {
+        if (!send(h, 0x0400 + 117 /* PSM_ISDIALOGMESSAGE */, 0, (LPARAM)msg.get())) { translate(msg.get()); dispatch(msg.get()); }
+    }
+    if (r == 0) PostQuitMessage_((int)msg->wParam);
+    u_msg.end();
     INT_PTR ret = r < 0 ? -1 : s->result;
     u_owner.end();
     if (owner) enable(owner, true);

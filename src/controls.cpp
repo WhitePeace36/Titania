@@ -15,6 +15,7 @@
 #include "user.h"
 #include "xwindow.h"
 #include "controls_ref.h"
+#include "util/unwind_undo.h"
 #include <wctype.h>
 #include <algorithm>
 #include <climits>
@@ -2190,30 +2191,33 @@ static WINAPI BOOL tt_ExitWindowsEx(UINT flags, DWORD reason)
 
     if (!force && SendMessageTimeoutW_) {
         std::vector<HWND> queried;
+        tt::GuestScratch<DWORD_PTR> res;
+        if (!res) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tt::UnwindUndo res_undo(res.heap ? res.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         for (HWND h : tops) {
             if (!tt_window_get(h)) continue;
-            DWORD_PTR res = 1;
+            *res.get() = 1;
             LRESULT ok = SendMessageTimeoutW_(h, 0x0011 /* WM_QUERYENDSESSION */, 0, end_lp,
-                                              0x0002 /* SMTO_ABORTIFHUNG */, 5000, &res);
+                                              0x0002 /* SMTO_ABORTIFHUNG */, 5000, res.get());
             queried.push_back(h);
-            if (!ok || res == 0) {
+            if (!ok || *res.get() == 0) {
                 for (HWND qh : queried) {
                     if (!tt_window_get(qh)) continue;
-                    DWORD_PTR dummy = 0;
                     SendMessageTimeoutW_(qh, 0x0016 /* WM_ENDSESSION */, FALSE, end_lp,
-                                         0x0002 /* SMTO_ABORTIFHUNG */, 5000, &dummy);
+                                         0x0002 /* SMTO_ABORTIFHUNG */, 5000, nullptr);
                 }
+                res_undo.end();
                 tt_set_last_error(1223 /* ERROR_CANCELLED */);
                 return FALSE;
             }
         }
+        res_undo.end();
     }
     if (SendMessageTimeoutW_) {
         for (HWND h : tops) {
             if (!tt_window_get(h)) continue;
-            DWORD_PTR dummy = 0;
             SendMessageTimeoutW_(h, 0x0016 /* WM_ENDSESSION */, TRUE, end_lp,
-                                 0x0002 /* SMTO_ABORTIFHUNG */, 5000, &dummy);
+                                 0x0002 /* SMTO_ABORTIFHUNG */, 5000, nullptr);
         }
     }
     tt_set_last_error(0);

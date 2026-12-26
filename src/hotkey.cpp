@@ -37,8 +37,12 @@ std::u16string key_name(WORD vk, bool ext)
     UI("user32", MapVirtualKeyW, UINT (WINAPI *)(UINT, UINT));
     UI("user32", GetKeyNameTextW, int (WINAPI *)(LONG, WCHAR *, int));
     UINT sc = MapVirtualKeyW_(vk, 0 /* MAPVK_VK_TO_VSC */);
-    WCHAR buf[64] = {};
-    if (GetKeyNameTextW_((LONG)((sc << 16) | (ext ? 1u << 24 : 0)), buf, 64) > 0) return std::u16string((const char16_t *)buf);
+    struct KeyNameBuf { WCHAR buf[64]; };
+    tt::GuestScratch<KeyNameBuf> scratch;
+    if (scratch && GetKeyNameTextW_((LONG)((sc << 16) | (ext ? 1u << 24 : 0)), scratch->buf, 64) > 0) {
+        scratch->buf[63] = 0;
+        return std::u16string((const char16_t *)scratch->buf);
+    }
     if ((vk >= '0' && vk <= '9') || (vk >= 'A' && vk <= 'Z')) return std::u16string(1, (char16_t)vk);
     return u"";
 }

@@ -10,6 +10,7 @@
  * All callbacks are ms_abi function pointers.
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/handle_rights.h"
 #include "nt_due.h"
 #include "nt_io.h"
@@ -1893,8 +1894,7 @@ static void destroy_simple_owned(item_owner *o, bool plain) { destroy_common(o, 
 
 static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    uint8_t code;
-    if (!cb || !tt_peek_u8((const void *)cb, &code) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!cb || !tt_code_callable((const void *)cb) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
     static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
     bool need_owned = false;
@@ -1926,8 +1926,7 @@ static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *c
 /* legacy QueueUserWorkItem: DWORD WINAPI fn(void *) */
 static WINAPI BOOL tt_QueueUserWorkItem(LPTHREAD_START fn, void *ctx, ULONG flags)
 {
-    uint8_t code;
-    if (!fn || !tt_peek_u8((const void *)fn, &code)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!fn || !tt_code_callable((const void *)fn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     simple_pair *p = (simple_pair *)malloc(sizeof *p);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     *p = { (void *)fn, ctx, flags, __builtin_expect(tt_actctx_used, 0) ? tt_actctx_hold(nullptr) : nullptr };

@@ -20,7 +20,9 @@
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/live_com.h"
 #include "util/call_refs.h"
 #include "util/stream_copy.h"
 #include "util/unwind_lock.h"
@@ -493,7 +495,9 @@ struct IDirectWriterLock_ : tt::IUnknown {
 }   /* namespace tt_stg_dwl */
 namespace {
 
-class Stream final : public tt::Com<Stream, IStream> {
+void *stream_vtbl;
+
+class Stream final : public tt::LiveCom<Stream, IStream> {
 public:
     static constexpr uint32_t MAGIC = 0x6D727453;   /* 'Strm' */
     uint32_t magic = MAGIC;
@@ -502,7 +506,12 @@ public:
     DWORD mode;
     uint64_t pos = 0;
     bool simple_created = false;
-    Stream(Doc *d, const ElemRef &r, DWORD m, bool sc = false) : doc(d), e(r), mode(m), simple_created(sc) { doc->ref(); doc->open.push_back(&e); }
+    Stream(Doc *d, const ElemRef &r, DWORD m, bool sc = false) : doc(d), e(r), mode(m), simple_created(sc)
+    {
+        __atomic_store_n(&stream_vtbl, *(void **)static_cast<IStream *>(this), __ATOMIC_RELEASE);
+        doc->ref();
+        doc->open.push_back(&e);
+    }
     ~Stream() { { Lock l(doc); doc->forget(&e); } magic = 0; doc->unref(); }
     bool valid() const { return !doc->broken && e.valid(); }   /* (Stat and Seek work without: they only look at the element) */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream, &IID_ISequentialStream }); }
@@ -630,35 +639,46 @@ public:
     }
     HRESULT WINAPI CopyTo(IStream *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
-        if (rd && !tt_mem_writable(rd, sizeof(*rd))) return cfb::STG_E_INVALIDPOINTER;
-        if (wr && !tt_mem_writable(wr, sizeof(*wr))) return cfb::STG_E_INVALIDPOINTER;
-        if (rd) *rd = 0;
-        if (wr) *wr = 0;
-        if (!dst || !tt_probe_com_iface(dst, 6, true)) return cfb::STG_E_INVALIDPOINTER;
+        uint64_t zero = 0;
+        if (rd && (!tt_mem_writable(rd, sizeof(*rd)) || !tt_poke_copy(rd, &zero, sizeof zero))) return cfb::STG_E_INVALIDPOINTER;
+        if (wr && (!tt_mem_writable(wr, sizeof(*wr)) || !tt_poke_copy(wr, &zero, sizeof zero))) return cfb::STG_E_INVALIDPOINTER;
+        if (!dst) return cfb::STG_E_INVALIDPOINTER;
         tt::CallRefs refs; AddRef(); refs.hold(this);
+        Stream *to_raw = nullptr;
+        {
+            tt::ComPtr<Stream> to = Stream::acquire(dst);
+            if (to) { to_raw = to.get(); to_raw->AddRef(); refs.hold(to_raw); }
+        }
+        if (!to_raw) {
+            void *dvt = nullptr;
+            void *own = __atomic_load_n(&stream_vtbl, __ATOMIC_ACQUIRE);
+            if (!tt_probe_com_iface(dst, 6, true) || !tt_peek_ptr(dst, &dvt) || (own && dvt == own))
+                return cfb::STG_E_INVALIDPOINTER;
+        }
         uint64_t dpos;   /* Win11 asks the destination for its position first: a reverted one fails the copy */
         HRESULT dh;
         { tt::AppCall app; dh = dst->Seek(0, 1 /* STREAM_SEEK_CUR */, &dpos); }
         if (dh < 0) return dh;
-        if (*(void **)dst == *(void **)static_cast<IStream *>(this)) {   /* one of ours: this stream or a clone? */
-            const Stream *to = static_cast<Stream *>(dst);
-            if (to == this) return copy_onto_itself(n, rd, wr);
-            if (to->doc == doc && to->e.tree == e.tree && to->e.node == e.node) return tt_copy_in_stream<IStream>(this, dst, n, rd, wr);
-        }
-        std::vector<uint8_t> buf(65536);
         uint64_t total_r = 0, total_w = 0;
         HRESULT hr = S_OK;
-        while (n) {
-            ULONG got = 0, put = 0;
-            if ((hr = Read(buf.data(), (ULONG)std::min<uint64_t>(n, buf.size()), &got)) < 0 || !got) break;
-            total_r += got;
-            { tt::AppCall app; hr = dst->Write(buf.data(), got, &put); }
-            total_w += put;
-            if (hr < 0) break;
-            n -= got;
+        if (to_raw == this) {
+            hr = copy_onto_itself(n, &total_r, &total_w);
+        } else if (to_raw && to_raw->doc == doc && to_raw->e.tree == e.tree && to_raw->e.node == e.node) {
+            hr = tt_copy_in_stream<IStream>(this, to_raw, n, &total_r, &total_w);
+        } else {
+            std::vector<uint8_t> buf(65536);
+            while (n) {
+                ULONG got = 0, put = 0;
+                if ((hr = Read(buf.data(), (ULONG)std::min<uint64_t>(n, buf.size()), &got)) < 0 || !got) break;
+                total_r += got;
+                { tt::AppCall app; hr = dst->Write(buf.data(), got, &put); }
+                total_w += put;
+                if (hr < 0) break;
+                n -= got;
+            }
         }
-        if (rd) *rd = total_r;
-        if (wr) *wr = total_w;
+        if (rd && !tt_poke_copy(rd, &total_r, sizeof total_r)) return cfb::STG_E_INVALIDPOINTER;
+        if (wr && !tt_poke_copy(wr, &total_w, sizeof total_w)) return cfb::STG_E_INVALIDPOINTER;
         return hr < 0 ? hr : S_OK;
     }
     HRESULT WINAPI Commit(DWORD flags) override
@@ -705,6 +725,7 @@ public:
             if (!s) return cfb::STG_E_INSUFFICIENTMEMORY;
             s->pos = pos;
         }
+        s->publish();
         *out = s;
         return S_OK;
     }
@@ -994,6 +1015,7 @@ public:
             st = new (std::nothrow) Stream(doc, child(n), m & ~STGM_CREATE, doc->simple);
             if (!st) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
         }
+        st->publish();
         *out = st;
         return S_OK;
     }
@@ -1020,6 +1042,7 @@ public:
             st = new (std::nothrow) Stream(doc, child(n), m);
             if (!st) return cfb::STG_E_INSUFFICIENTMEMORY;
         }
+        st->publish();
         *out = st;
         return S_OK;
     }
