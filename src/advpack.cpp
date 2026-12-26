@@ -25,6 +25,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/reg_list.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -283,7 +284,8 @@ DWORD last_err() { return k32<DWORD (WINAPI *)(void)>("GetLastError")(); }
 
 bool probe_wstr(const WCHAR *s, ustr &out)
 {
-    if (!s) { out.clear(); return true; }
+    out.clear();
+    if (!s) return true;
     size_t n = 0;
     if (!tt_peek_len(s, &n)) return false;
     size_t bytes = 0;
@@ -297,14 +299,16 @@ bool probe_wstr(const WCHAR *s, ustr &out)
             if (!tmp.append(chunk, take * sizeof(WCHAR))) return false;
             off += take;
         }
+        out.assign(reinterpret_cast<const char16_t *>(tmp.data()), n);
     }
-    out.assign(reinterpret_cast<const char16_t *>(tmp.data()), n);
     return true;
 }
 
-bool probe_astr(const char *s, ustr &out)
+bool probe_astr(const char *s, ustr &out, size_t *raw_len_out = nullptr)
 {
-    if (!s) { out.clear(); return true; }
+    out.clear();
+    if (raw_len_out) *raw_len_out = 0;
+    if (!s) return true;
     size_t n = 0;
     if (!tt_peek_len(s, &n)) return false;
     tt::TryBuf tmp;
@@ -316,9 +320,9 @@ bool probe_astr(const char *s, ustr &out)
             if (!tmp.append(chunk, take)) return false;
             off += take;
         }
+        if (!tt_acp_to_u16(tmp.data(), tmp.size(), out)) return false;
     }
-    if (!tmp.append("", 1)) return false;
-    out = ansi_to_u16(tmp.data());
+    if (raw_len_out) *raw_len_out = n;
     return true;
 }
 
@@ -328,13 +332,12 @@ bool probe_wmultisz(const WCHAR *s, std::vector<ustr> &out)
     if (!s) return true;
     const WCHAR *p = s;
     for (;;) {
-        size_t len = 0;
-        if (!tt_peek_len(p, &len)) return false;
-        if (len == 0) return true;
         ustr elem;
         if (!probe_wstr(p, elem)) return false;
+        if (elem.empty()) return true;
+        size_t step = elem.size() + 1;
         out.push_back(std::move(elem));
-        p += len + 1;
+        p += step;
     }
 }
 
@@ -344,11 +347,10 @@ bool probe_amultisz(const char *s, std::vector<ustr> &out)
     if (!s) return true;
     const char *p = s;
     for (;;) {
-        size_t len = 0;
-        if (!tt_peek_len(p, &len)) return false;
-        if (len == 0) return true;
         ustr elem;
-        if (!probe_astr(p, elem)) return false;
+        size_t len = 0;
+        if (!probe_astr(p, elem, &len)) return false;
+        if (len == 0) return true;
         out.push_back(std::move(elem));
         p += len + 1;
     }
@@ -1732,7 +1734,8 @@ WINAPI LONG tt_advpack_user_inst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *par
                 DWORD need = exp(wc(cmd), nullptr, 0);
                 if (need > 0) {
                     std::unique_ptr<WCHAR[]> eb(new (std::nothrow) WCHAR[need]());
-                    if (eb && exp(wc(cmd), eb.get(), need)) cmd = wz(eb.get());
+                    DWORD got = eb ? exp(wc(cmd), eb.get(), need) : 0;
+                    if (got > 0 && got <= need) cmd = wz(eb.get());
                 }
             }
             hr = launch_exe_w(cmd, nullptr, nullptr);
@@ -1782,7 +1785,8 @@ WINAPI LONG tt_advpack_user_uninst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *p
                 DWORD need = exp(wc(cmd), nullptr, 0);
                 if (need > 0) {
                     std::unique_ptr<WCHAR[]> eb(new (std::nothrow) WCHAR[need]());
-                    if (eb && exp(wc(cmd), eb.get(), need)) cmd = wz(eb.get());
+                    DWORD got = eb ? exp(wc(cmd), eb.get(), need) : 0;
+                    if (got > 0 && got <= need) cmd = wz(eb.get());
                 }
             }
             hr = launch_exe_w(cmd, nullptr, nullptr);

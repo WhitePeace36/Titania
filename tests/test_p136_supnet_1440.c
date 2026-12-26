@@ -198,6 +198,49 @@ static void test_setupapi_caps(void)
     } else {
         free(src_list);
     }
+
+    /* 1e. R1 review pins: empty-string probe safety + SP_INF_INFORMATION pointer-wraparound rejection */
+    if (pDup && pFree) {
+        WCHAR *e = pDup(L"");
+        CHECK(e != NULL && e[0] == 0, "DuplicateString(L\"\") ok");
+        if (e) pFree(e);
+    }
+    typedef BOOL (WINAPI *drv_loc_w_t)(const WCHAR *, const void *, const WCHAR *, WCHAR *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *drv_loc_a_t)(const char *, const void *, const char *, char *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *q_inf_file_w_t)(const void *, UINT, WCHAR *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *q_inf_orig_w_t)(const void *, UINT, void *, void *);
+    drv_loc_w_t pDrvW = (drv_loc_w_t)GetProcAddress(sa, "SetupGetInfDriverStoreLocationW");
+    drv_loc_a_t pDrvA = (drv_loc_a_t)GetProcAddress(sa, "SetupGetInfDriverStoreLocationA");
+    q_inf_file_w_t pQInfFile = (q_inf_file_w_t)GetProcAddress(sa, "SetupQueryInfFileInformationW");
+    q_inf_orig_w_t pQInfOrig = (q_inf_orig_w_t)GetProcAddress(sa, "SetupQueryInfOriginalFileInformationW");
+    if (pDrvW && pDrvA) {
+        DWORD req = 0;
+        SetLastError(0);
+        CHECK(!pDrvW(L"", NULL, NULL, NULL, 0, &req) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SetupGetInfDriverStoreLocationW(L\"\") rejects empty cleanly");
+        SetLastError(0);
+        CHECK(!pDrvA("", NULL, NULL, NULL, 0, &req) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SetupGetInfDriverStoreLocationA(\"\") rejects empty cleanly");
+    }
+    if (pQInfFile && pQInfOrig) {
+        struct { DWORD style, count, po, vo; } bad_info = { INF_STYLE_WIN4, 0x30000000u, 0xFFFFFFF0u, 0xFFFFFFF0u };
+        WCHAR out_w[32] = { 0 };
+        DWORD req = 0;
+        SP_ORIGINAL_FILE_INFO_W orig = { sizeof(orig) };
+        /* Wraparound index (0x20000001 * 8 = 0x100000008 on x64, wraps on i386) and wraparound po/vo */
+        SetLastError(0);
+        CHECK(!pQInfFile(&bad_info, 0x1FFFFFFFu, out_w, 32, &req) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SetupQueryInfFileInformationW wraparound index rejected (err=%lu)", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(!pQInfFile(&bad_info, 0, out_w, 32, &req) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SetupQueryInfFileInformationW wraparound po/vo rejected (err=%lu)", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(!pQInfOrig(&bad_info, 0x1FFFFFFFu, NULL, &orig) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SetupQueryInfOriginalFileInformationW wraparound index rejected (err=%lu)", (unsigned long)GetLastError());
+        SetLastError(0);
+        CHECK(!pQInfOrig(&bad_info, 0, NULL, &orig) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "SetupQueryInfOriginalFileInformationW wraparound po/vo rejected (err=%lu)", (unsigned long)GetLastError());
+    }
 }
 
 /* ---- 2. advpack: H18E-12 caps (MAX_ADV_STR, MAX_LIST_CHARS, RegInstall cEntries > 65536) ---- */
@@ -270,6 +313,13 @@ static void test_advpack_caps(void)
             CHECK(hr == S_OK, "AddDelBackupEntryA >1M list (hr=0x%08lx)", (unsigned long)hr);
             free(msz);
         }
+    }
+    /* R1 review pin: empty-string probe safety (L"" / "") in advpack */
+    if (pAdbeW && pAdbeA) {
+        static const WCHAR empty_w[2] = { 0, 0 };
+        static const char empty_a[2] = { 0, 0 };
+        CHECK(pAdbeW(empty_w, L"", L"", 0) == S_OK, "AddDelBackupEntryW empty strings ok");
+        CHECK(pAdbeA(empty_a, "", "", 0) == S_OK, "AddDelBackupEntryA empty strings ok");
     }
     if (pRegInstA) {
         /* 2b. RegInstallA with cEntries = 65537 (> 65536) should not fail with E_INVALIDARG;
@@ -403,6 +453,17 @@ static void test_winrt_net_caps(void)
             hr = view->lpVtbl->GetAt(view, (uint32_t)(total - 1), &last);
             CHECK(hr == S_OK && last == &item, "ObjView::GetAt(65999) ok");
             if (last) mi_rl((MockItem *)last);
+            /* R1 review pin: ObjView::GetMany on 66,000-item view (TryPtrs staging + start+k bounds) */
+            void *many[4] = { (void *)1, (void *)1, (void *)1, (void *)1 };
+            uint32_t got = 0;
+            hr = view->lpVtbl->GetMany(view, (uint32_t)(total - 2), 4, many, &got);
+            CHECK(hr == S_OK && got == 2 && many[0] == &item && many[1] == &item && many[2] == NULL,
+                  "ObjView::GetMany tail of 66000 view ok (hr=0x%08lx got=%u)", (unsigned long)hr, got);
+            for (uint32_t j = 0; j < got; j++) if (many[j]) mi_rl((MockItem *)many[j]);
+            got = 99;
+            hr = view->lpVtbl->GetMany(view, (uint32_t)(total + 1), 2, many, &got);
+            CHECK(hr == (HRESULT)0x8000000B /* E_BOUNDS */ && got == 0,
+                  "ObjView::GetMany start>size -> E_BOUNDS (hr=0x%08lx got=%u)", (unsigned long)hr, got);
             view->lpVtbl->Release(view);
         }
         CHECK(item.refs == 1 && it.refs == 1, "GetSortedEndpointPairs(66000) balanced refs (item=%ld it=%ld)",

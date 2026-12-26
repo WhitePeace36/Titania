@@ -1546,13 +1546,18 @@ bool info_rec(const SP_INF_INFORMATION *info, UINT index, const char16_t **path,
     memcpy(&inf_count, (const BYTE *)info + 4, 4);
     if (index >= inf_count) return false;
     size_t idx_off = 0, rec_off = 0;
-    if (!tt::checked_mul((size_t)index, 8u, &idx_off) || !tt::checked_add(idx_off, (size_t)8u, &rec_off)) return false;
-    const BYTE *b = (const BYTE *)info;
-    if (!tt_mem_readable(b + rec_off, 8)) return false;
+    uintptr_t base = (uintptr_t)info, rec_addr = 0, po_addr = 0, vo_addr = 0;
+    if (!tt::checked_mul((size_t)index, 8u, &idx_off) ||
+        !tt::checked_add(idx_off, (size_t)8u, &rec_off) ||
+        !tt::checked_add(base, (uintptr_t)rec_off, &rec_addr)) return false;
+    if (!tt_mem_readable((const void *)rec_addr, 8)) return false;
     DWORD po, vo;
-    memcpy(&po, b + rec_off, 4); memcpy(&vo, b + rec_off + 4, 4);
-    if (!tt_mem_readable(b + po, 2) || !tt_mem_readable(b + vo, 2)) return false;
-    *path = (const char16_t *)(b + po); *ver = (const char16_t *)(b + vo);
+    memcpy(&po, (const void *)rec_addr, 4); memcpy(&vo, (const BYTE *)rec_addr + 4, 4);
+    if (!tt::checked_add(base, (uintptr_t)po, &po_addr) ||
+        !tt::checked_add(base, (uintptr_t)vo, &vo_addr) ||
+        !tt_mem_readable((const void *)po_addr, 2) ||
+        !tt_mem_readable((const void *)vo_addr, 2)) return false;
+    *path = (const char16_t *)po_addr; *ver = (const char16_t *)vo_addr;
     return true;
 }
 WINAPI BOOL tt_SetupQueryInfFileInformationW(const SP_INF_INFORMATION *info, UINT index, WCHAR *buf, DWORD size, DWORD *req)
@@ -1587,21 +1592,16 @@ BOOL query_version(const SP_INF_INFORMATION *info, UINT index, const ustr *key, 
     out.clear();
     const char16_t *e = v;
     for (;;) {
-        size_t len = 0;
-        if (!tt_peek_len((const WCHAR *)e, &len)) {
-            set_error(ERR_INVALID_PARAMETER);
-            return false;
-        }
-        if (!len) break;
         ustr kv;
         if (!probe_wstr_in((const WCHAR *)e, kv)) {
             set_error(ERR_INVALID_PARAMETER);
             return false;
         }
+        if (kv.empty()) break;
         size_t eq = kv.find(u'=');
         if (!key) { out += kv.substr(0, eq); out += u'\0'; }
         else if (ieq(kv.substr(0, eq), *key)) { out = kv.substr(eq + 1); return true; }
-        e += len + 1;
+        e += kv.size() + 1;
     }
     if (key) { set_error(ERR_INVALID_DATA); return false; }
     return true;
@@ -3890,7 +3890,7 @@ bool probe_wstr_in(const WCHAR *s, ustr &out, size_t max_chars)
             off += take;
         }
     }
-    out.assign(reinterpret_cast<const char16_t *>(tmp.data()), len);
+    if (len) out.assign(reinterpret_cast<const char16_t *>(tmp.data()), len);
     return true;
 }
 
@@ -3914,8 +3914,7 @@ bool probe_astr_in(const char *s, ustr &out, size_t max_chars)
             off += take;
         }
     }
-    std::string a(tmp.data(), tmp.size());
-    out = tt_acp_to_u16(a);
+    if (tmp.size() && !tt_acp_to_u16(tmp.data(), tmp.size(), out)) return false;
     return true;
 }
 
@@ -5689,16 +5688,23 @@ bool query_orig_file_info_impl(const SP_INF_INFORMATION *info, UINT index, const
     memcpy(&count, (const BYTE *)info + 4, 4);
     if (index >= count) { set_error(ERR_INVALID_PARAMETER); return false; }
     size_t rec_off = 0;
+    uintptr_t base = (uintptr_t)info, rec_addr = 0, po_addr = 0, vo_addr = 0;
     if (!tt::checked_mul((size_t)index, (size_t)8, &rec_off) ||
         !tt::checked_add(rec_off, (size_t)8, &rec_off) ||
-        !tt_mem_readable((const BYTE *)info + rec_off, 8)) {
+        !tt::checked_add(base, (uintptr_t)rec_off, &rec_addr) ||
+        !tt_mem_readable((const void *)rec_addr, 8)) {
         set_error(ERR_INVALID_PARAMETER);
         return false;
     }
     DWORD po = 0, vo = 0;
-    memcpy(&po, (const BYTE *)info + rec_off, 4);
-    memcpy(&vo, (const BYTE *)info + rec_off + 4, 4);
-    const WCHAR *pw = (const WCHAR *)((const BYTE *)info + po);
+    memcpy(&po, (const void *)rec_addr, 4);
+    memcpy(&vo, (const BYTE *)rec_addr + 4, 4);
+    if (!tt::checked_add(base, (uintptr_t)po, &po_addr) ||
+        !tt::checked_add(base, (uintptr_t)vo, &vo_addr)) {
+        set_error(ERR_INVALID_PARAMETER);
+        return false;
+    }
+    const WCHAR *pw = (const WCHAR *)po_addr;
     ustr pw_snap;
     if (!probe_wstr_in(pw, pw_snap)) {
         set_error(ERR_INVALID_PARAMETER);
@@ -5719,19 +5725,14 @@ bool query_orig_file_info_impl(const SP_INF_INFORMATION *info, UINT index, const
     ustr cat_nt = u"CatalogFile.NT";
     ustr cat_plain = u"CatalogFile";
     ustr found_arch, found_nt, found_plain;
-    const WCHAR *e = (const WCHAR *)((const BYTE *)info + vo);
+    const WCHAR *e = (const WCHAR *)vo_addr;
     for (;;) {
-        size_t elen = 0;
-        if (!tt_peek_len(e, &elen)) {
-            set_error(ERR_INVALID_PARAMETER);
-            return false;
-        }
-        if (elen == 0) break;
         ustr kv;
         if (!probe_wstr_in(e, kv)) {
             set_error(ERR_INVALID_PARAMETER);
             return false;
         }
+        if (kv.empty()) break;
         size_t eq = kv.find(u'=');
         if (eq != ustr::npos) {
             ustr k = kv.substr(0, eq), val = kv.substr(eq + 1);
@@ -5739,7 +5740,7 @@ bool query_orig_file_info_impl(const SP_INF_INFORMATION *info, UINT index, const
             else if (ieq(k, cat_nt)) found_nt = val;
             else if (ieq(k, cat_plain)) found_plain = val;
         }
-        e += elen + 1;
+        e += kv.size() + 1;
     }
     if (!found_arch.empty()) orig_cat = found_arch;
     else if (!found_nt.empty()) orig_cat = found_nt;

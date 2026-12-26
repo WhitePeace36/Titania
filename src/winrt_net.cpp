@@ -772,22 +772,22 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        auto *staged = new (std::nothrow) std::vector<IInspectable *>();
+        auto *staged = new (std::nothrow) TryPtrs();
         if (!staged) return E_OUTOFMEMORY;
-        refs.hold(staged, [](void *p) { delete static_cast<std::vector<IInspectable *> *>(p); });
+        refs.hold(staged, [](void *p) { delete static_cast<TryPtrs *>(p); });
         UINT32 k = 0;
-        for (; k < cap && start + k < items.size(); k++) {
-            IInspectable *item = items[start + k];
+        for (; k < cap && (size_t)start + k < items.size(); k++) {
+            IInspectable *item = items[(size_t)start + k];
             { tt::AppCall app; item->AddRef(); }
             refs.hold(item, [](void *p) { tt::com_release_safe(static_cast<IInspectable *>(p)); });
-            staged->push_back(item);
+            if (!staged->push_back(item)) return E_OUTOFMEMORY;
         }
-        if (k && !tt_poke_copy(out, staged->data(), (size_t)k * sizeof(*out))) return E_POINTER;
+        if (k && !tt_poke_copy(out, staged->buf.data(), (size_t)k * sizeof(*out))) return E_POINTER;
         if (!tt_poke(n, k)) {
             if (k) tt_poke_zero(out, (size_t)k * sizeof(*out));
             return E_POINTER;
         }
-        for (IInspectable *item : *staged) refs.give(item);
+        for (size_t j = 0; j < staged->size(); j++) refs.give((*staged)[j]);
         return S_OK;
     }
 };
