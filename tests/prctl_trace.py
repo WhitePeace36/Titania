@@ -22,13 +22,15 @@ if pid == 0:
 os.waitpid(pid, 0)   # the exec stop
 libc.ptrace(PTRACE_SETOPTIONS, pid, None, OPTS)
 buf = ctypes.create_string_buffer(88)
-prctls, names, sig, log, logged, maps1, cmd1 = [], [], 0, os.environ.get("TITANIA_LOG"), None, None, None
+prctls, names, sig, log, logged, maps1, cmd1, execs = [], [], 0, os.environ.get("TITANIA_LOG"), None, None, None, 0
 while True:
     libc.ptrace(PTRACE_SYSCALL, pid, None, sig)
     _, st = os.waitpid(pid, 0)
     if os.WIFEXITED(st) or os.WIFSIGNALED(st): break
     s, sig = os.WSTOPSIG(st), 0
-    if s == signal.SIGTRAP | 0x80:
+    if (st >> 8) == (signal.SIGTRAP | (4 << 8)):   # PTRACE_EVENT_EXEC
+        execs += 1
+    elif s == signal.SIGTRAP | 0x80:
         if libc.ptrace(PTRACE_GET_SYSCALL_INFO, pid, ctypes.c_void_p(88), buf) > 0:
             op, arch, _, _, nr, a0, a1 = struct.unpack_from("<B3xIQQQQQ", buf.raw)
             if op == ENTRY and nr == (157 if arch == X86_64 else 172):
@@ -48,6 +50,7 @@ while True:
     elif s != signal.SIGTRAP: sig = s   # a signal for the program: delivered (SIGTRAP alone: an event stop)
 print("PRCTLS " + " ".join(str(p) for p in prctls))
 print("NAMES " + " ".join(names))
+print("EXECS %d" % execs)
 if maps1 is not None: print("MAPS@NAME1 " + maps1)
 if cmd1 is not None: print("CMDLINE@NAME1 " + cmd1)
 if log: print("LOG@NAME1 %s" % logged)

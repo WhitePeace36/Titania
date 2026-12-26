@@ -304,8 +304,13 @@ static void map_elf(const char *path, struct mapped_elf *out)
                 fatal("unaligned PT_LOAD: ", path);
             struct load_seg *s = &segs[nsegs++];
             s->mapstart = ph->p_vaddr & ~(Elf_Addr)page_mask;
-            s->dataend  = ph->p_vaddr + ph->p_filesz;
-            s->mapend   = (s->dataend + (Elf_Addr)page_mask) & ~(Elf_Addr)page_mask;
+            if (ph->p_filesz == 0) {
+                s->dataend = s->mapstart;
+                s->mapend  = s->mapstart;
+            } else {
+                s->dataend = ph->p_vaddr + ph->p_filesz;
+                s->mapend  = (s->dataend + (Elf_Addr)page_mask) & ~(Elf_Addr)page_mask;
+            }
             s->allocend = ph->p_vaddr + ph->p_memsz;
             s->mapoff   = ph->p_offset & ~(Elf_Off)page_mask;
             s->prot     = ((ph->p_flags & PF_R) ? PROT_READ  : 0) |

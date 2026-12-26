@@ -3863,15 +3863,22 @@ static void run_in_other_runtime(char **argv, const char *exe)
     if (!other) return;
     char cand[4][PATH_MAX];
     if (!tt_other_runtime_candidates(cand)) return;
-    struct stat me;
+    extern std::string tt_runtime_dir();
+    struct stat me, own_rt;
     bool have_me = !stat("/proc/self/exe", &me);
+    std::string rt_dir = tt_runtime_dir();
+    bool have_own = !rt_dir.empty() && !stat((rt_dir + "/titania").c_str(), &own_rt);
     for (auto &c : cand) {
         if (!c[0] || access(c, X_OK)) continue;
         /* never this runtime itself: "<dir>/titania" next to the 32-bit runtime is the 32-bit runtime
          * (build32/titania, <libdir>/titania/i386/titania), and exec'ing it looped forever (bug: a
-         * 32-bit program starting a 64-bit one, such as msiexec.exe, never ran) */
+         * 32-bit program starting a 64-bit one, such as msiexec.exe, never ran); also match own_rt
+         * when running under the static wine-preloader so 32->64 handoff skips i386/titania. */
         struct stat st;
-        if (have_me && !stat(c, &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino) continue;
+        if (!stat(c, &st) &&
+            ((have_me && st.st_dev == me.st_dev && st.st_ino == me.st_ino) ||
+             (have_own && st.st_dev == own_rt.st_dev && st.st_ino == own_rt.st_ino)))
+            continue;
         /* review 141 M1: the other runtime learns where this one is, so its handle broker accepts us (our parent: a
          * resume of its suspended start, DuplicateHandle into it) when we are not where it would look */
         char me_path[PATH_MAX];

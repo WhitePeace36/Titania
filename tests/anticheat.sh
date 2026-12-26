@@ -335,7 +335,7 @@ ck "EOS game: the first name is $LDR, the third the program's, SuspendThread's s
 #     preloader.c:1385 so 64-bit EOS EAC v1.9.0 sees wine64-preloader + wine64 + ld-linux and zero libc.so.6), cmdline
 #     is shifted to <dir>/<ldr>, and titania does not emit a duplicate 4th prctl.
 out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere python3 -I ../../tests/prctl_trace.py "$(dirname "$R")/$PRE" "$(dirname "$R")/$LDR" anticheat.exe comm 2>"$T/err" | tr -d '\r')
-ck "EOS game via static $PRE $LDR: 3 prctls, no libc.so at PRCTL #1, $LDR mapped, cmdline shifted" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^NAMES $LDR anticheat.exe$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^CMDLINE@NAME1 $(dirname "$R")/$LDR$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
+ck "EOS game via static $PRE $LDR: 3 prctls, no libc.so at PRCTL #1, $LDR mapped, cmdline shifted" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^NAMES $LDR anticheat.exe$" && printf "%s" "$out" | grep -q "^EXECS 0$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^CMDLINE@NAME1 $(dirname "$R")/$LDR$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
 if [ "$X" = x64 ]; then
     rm -f "$T/dlhook.log"
     out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TT_TRACE_LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" python3 -I ../../tests/prctl_trace.py "$(dirname "$R")/$PRE" "$(dirname "$R")/$LDR" anticheat.exe comm 2>"$T/err" | tr -d '\r')
@@ -456,8 +456,9 @@ if [ "$WARCH" = x86_64 ] && [ -x "$B32/titania" ] && [ -f "$B32/tests/anticheat.
     mkdir -p "$T/game32"; cp "$B32/tests/anticheat.exe" "$T/game32/start_protected_game.exe"
     out=$(cd "$T/game32" && HOME="$EMPTY" "$R" "$T/game32/start_protected_game.exe" cmdline a 2>"$T/err" | tr -d '\r')
     ck "32-bit EOS bootstrapper through the 64-bit runtime: runs as the 32-bit wine-preloader" 'printf "%s" "$out" | grep -q "^SELF $B32/wine-preloader$" && printf "%s" "$out" | grep -q "^ARGC 1$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*start_protected_game.exe$"'
-    out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$B32/wine-preloader" "$B32/wine" "$EXE" cmdline one 2>"$T/err" | tr -d '\r')
-    ck "32-bit wine-preloader wine Z:\\...\\x64.exe: the 64-bit program runs in the 64-bit runtime" 'printf "%s" "$out" | grep -q "^SELF $R$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*anticheat.exe$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
+    PT=$PWD/tests/prctl_trace.py
+    out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 python3 -I "$PT" "$B32/wine-preloader" "$B32/wine" "$EXE" cmdline one 2>"$T/err" | tr -d '\r')
+    ck "32-bit wine-preloader wine Z:\\...\\x64.exe: single handoff exec directly to 64-bit runtime" 'printf "%s" "$out" | grep -q "^EXECS 1$" && printf "%s" "$out" | grep -q "^SELF $R$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*anticheat.exe$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
     # ... and a 32-bit program that game starts runs as the 32-bit titania, not as Wine's preloader (review 184 L1)
     EXE32=$(w "$(cd "$B32/tests" && pwd)/anticheat.exe")
     out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$B32/wine-preloader" "$B32/wine" "$EXE" launch "\"$EXE32\" cmdline" 2>"$T/err" | tr -d '\r')
@@ -468,9 +469,23 @@ if [ "$WARCH" = x86_64 ] && [ -x "$B32/titania" ] && [ -f "$B32/tests/anticheat.
     #     32-bit one beside it (bug: "wrong ELF class", no unix library loaded).
     out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$B32/wine64-preloader" "$B32/wine64" "$EXE" cmdline one 2>"$T/err" | tr -d '\r')
     ck "32-bit dir's wine64-preloader wine64 Z:\\...\\x64.exe: runs in the 64-bit runtime under that name" 'printf "%s" "$out" | grep -q "^SELF $B32/wine64-preloader$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*anticheat.exe$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
-    PT=$PWD/tests/prctl_trace.py
     out=$(cd "$T" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere python3 -I "$PT" "$B32/wine64-preloader" "$B32/wine64" "$EXE" comm 2>"$T/err" | tr -d '\r')
-    ck "32-bit dir's wine64-preloader wine64: 3 prctls, no libc.so at PRCTL #1, wine64 mapped, cmdline shifted" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^NAMES wine64 anticheat.exe$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^CMDLINE@NAME1 $B32/wine64$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
+    ck "32-bit dir's wine64-preloader wine64: 3 prctls, no libc.so at PRCTL #1, wine64 mapped, cmdline shifted" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^NAMES wine64 anticheat.exe$" && printf "%s" "$out" | grep -q "^EXECS 0$" && printf "%s" "$out" | grep -q "^MAPS@NAME1 libc=0 ldr=1 pre=1$" && printf "%s" "$out" | grep -q "^CMDLINE@NAME1 $B32/wine64$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
+    if [ -f "$B/tests/process.exe" ]; then
+        PROC=$(cd "$B/tests" && pwd)/process.exe
+        HB=$T/hb; mkdir -p "$HB"
+        (cd "$HB" && HOME="$EMPTY" "$B32/wine64-preloader" "$B32/wine64" "$(w "$PROC")" hbhold >"$HB/hold.log" 2>&1) &
+        HBP=$!
+        i=0; while [ ! -s "$HB/hbhold.txt" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+        hb_rc=1
+        if [ -s "$HB/hbhold.txt" ]; then
+            read -r hpid hval <"$HB/hbhold.txt"
+            (cd "$HB" && HOME="$EMPTY" "$R" "$PROC" hbfetch "$hpid" "$hval" >"$HB/fetch.log" 2>&1); hb_rc=$?
+        fi
+        : >"$HB/hbhold.done"; wait "$HBP"; hbh_rc=$?
+        out=$(cat "$HB/hold.log" "$HB/fetch.log" 2>/dev/null)
+        ck "32-bit dir's wine64-preloader accepts hbroker peer IPC from x86_64 titania" '[ "$hb_rc" -eq 0 ] && [ "$hbh_rc" -eq 0 ]'
+    fi
     if [ -f "$B/tests/unixcall.exe" ]; then
         UC=$(w "$(cd "$B/tests" && pwd)/unixcall.exe")
         out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 "$B32/wine64-preloader" "$B32/wine64" "$UC" 2>"$T/err" | tr -d '\r')

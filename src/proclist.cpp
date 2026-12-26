@@ -653,27 +653,44 @@ DWORD tt_process_session(DWORD pid)
     if (pid == (DWORD)getpid()) return tt_session_id();
     return live_member(pid, pi) ? pi.session : 1;
 }
+extern std::string tt_runtime_dir();
 namespace {
 struct rt_entry { dev_t dev; ino_t ino; char path[PATH_MAX]; };
-rt_entry rt_list[10];
+rt_entry rt_list[12];
 int rt_count;
 pthread_once_t rt_once = PTHREAD_ONCE_INIT;
 
 void rt_list_init(void)
 {
-    auto add = [](const char *p, bool is_link) {
-        if (rt_count >= 10 || !p[0]) return;
-        struct stat st;
-        if (stat(p, &st) != 0) return;
+    auto push = [](dev_t dev, ino_t ino, const char *path) {
+        if (rt_count >= 12) return;
+        for (int i = 0; i < rt_count; i++) {
+            bool same_ino = dev != (dev_t)-1 && rt_list[i].dev == dev && rt_list[i].ino == ino;
+            bool same_path = path[0] && !strcmp(rt_list[i].path, path);
+            if (same_path && (same_ino || dev == (dev_t)-1)) return;
+            if (same_ino && (!path[0] || !strcmp(rt_list[i].path, path))) return;
+        }
         rt_entry &r = rt_list[rt_count++];
-        r.dev = st.st_dev; r.ino = st.st_ino; r.path[0] = '\0';
-        if (is_link) { if (!tt_exe_link_path(p, r.path)) r.path[0] = '\0'; }
-        else if (!realpath(p, r.path)) r.path[0] = '\0';
+        r.dev = dev; r.ino = ino;
+        snprintf(r.path, PATH_MAX, "%s", path);
     };
-    add("/proc/self/exe", true);
+    auto add = [&](const char *p, bool is_link, bool keep_missing) {
+        if (!p[0]) return;
+        struct stat st;
+        char rp[PATH_MAX];
+        rp[0] = '\0';
+        if (stat(p, &st) != 0) {
+            if (keep_missing) push((dev_t)-1, (ino_t)-1, p);
+            return;
+        }
+        if (is_link) { if (!tt_exe_link_path(p, rp)) rp[0] = '\0'; }
+        else if (!realpath(p, rp)) snprintf(rp, PATH_MAX, "%s", p);
+        push(st.st_dev, st.st_ino, rp);
+    };
+    add("/proc/self/exe", true, false);
     /* Heap-allocate temporary PATH_MAX buffers once so listener/caller stacks stay small
      * and zero static BSS is retained after pthread_once finishes (UNF-14). */
-    struct tmp_paths { char cand[4][PATH_MAX]; char own[4][PATH_MAX]; };
+    struct tmp_paths { char cand[4][PATH_MAX]; char own[4][PATH_MAX]; char pre[PATH_MAX]; };
     tmp_paths *tmp = (tmp_paths *)malloc(sizeof *tmp);
     if (!tmp) return;
     if (rt_count && rt_list[0].path[0]) {
@@ -685,16 +702,32 @@ void rt_list_init(void)
         while (pl > 0 && rt_list[0].path[pl - 1] != '/') pl--;
         snprintf(tmp->own[2], PATH_MAX, "%.*s%s", pl, rt_list[0].path, TT_64 ? "i386/wine-preloader" : "x86_64/wine64-preloader");
         snprintf(tmp->own[3], PATH_MAX, "%.*s%s", pl, rt_list[0].path, TT_64 ? "i386/wine64-preloader" : "x86_64/titania");
-        for (char *o : { tmp->own[0], tmp->own[1], tmp->own[2], tmp->own[3] }) {
-            if (!strcmp(o, rt_list[0].path) || rt_count >= 10) continue;
-            rt_entry &r = rt_list[rt_count++];
-            snprintf(r.path, PATH_MAX, "%s", o);
-            struct stat st;
-            if (stat(o, &st) == 0) { r.dev = st.st_dev; r.ino = st.st_ino; }
-            else { r.dev = (dev_t)-1; r.ino = (ino_t)-1; }
+        for (char *o : { tmp->own[0], tmp->own[1], tmp->own[2], tmp->own[3] }) add(o, false, true);
+    }
+#if TT_64
+    {
+        /* Running as i386/wine64-preloader (or build32/wine64-preloader): include x86_64/titania (build/titania)
+         * and its wine64-preloader so hbroker and host_parent_image recognize peer 64-bit runtimes. */
+        std::string rtd = ::tt_runtime_dir();
+        if (!rtd.empty()) {
+            snprintf(tmp->pre, PATH_MAX, "%s/titania", rtd.c_str());
+            add(tmp->pre, false, false);
+            snprintf(tmp->pre, PATH_MAX, "%s/wine64-preloader", rtd.c_str());
+            add(tmp->pre, false, false);
         }
     }
-    if (tt_other_runtime_candidates(tmp->cand)) for (auto &c : tmp->cand) add(c, false);
+#endif
+    if (tt_other_runtime_candidates(tmp->cand)) {
+        for (auto &c : tmp->cand) {
+            if (!c[0]) continue;
+            add(c, false, false);
+            const char *sl = strrchr(c, '/');
+            if (sl) {
+                snprintf(tmp->pre, PATH_MAX, "%.*s/%s", (int)(sl - c), c, TT_64 ? "wine-preloader" : "wine64-preloader");
+                add(tmp->pre, false, false);
+            }
+        }
+    }
     free(tmp);
 }
 } // namespace

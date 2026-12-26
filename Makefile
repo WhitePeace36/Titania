@@ -203,7 +203,7 @@ PRELOADER_CFLAGS := $(ARCHFLAGS) -O2 -Wall -Wextra -fno-stack-protector -fno-bui
 PRELOADER_LDFLAGS := -static -no-pie -nostdlib -Wl,-e,_start -Wl,--build-id=none -Wl,-z,noexecstack -Wl,-Ttext-segment=$(if $(filter i386,$(ARCH)),0x7d400000,0x7d7d00000000)
 # the 32-bit build directory also holds the 64-bit preloader + wine64 hard link (below), made by whichever build runs
 # when both runtimes exist
-PRE64_IN32 := $(if $(filter i386,$(ARCH)),$(if $(wildcard $(BUILD_64)/titania),$(BUILD)/wine64-preloader $(BUILD)/wine64),$(if $(wildcard $(BUILD_32)/titania),$(BUILD_32)/wine64-preloader $(BUILD_32)/wine64))
+PRE64_IN32 := $(if $(filter i386,$(ARCH)),$(if $(wildcard $(BUILD_64)/wine64-preloader),$(BUILD)/wine64-preloader) $(if $(wildcard $(BUILD_64)/titania),$(BUILD)/wine64),$(if $(wildcard $(BUILD_32)/titania),$(BUILD_32)/wine64-preloader $(BUILD_32)/wine64))
 runtime: $(BUILD)/titania $(BUILD)/ntdll.so $(BUILD)/$(PRELOADER) $(BUILD)/$(WINELOADER) $(PRE64_IN32)
 ubsan asan:
 	$(MAKE) SAN=$@ runtime test-bins

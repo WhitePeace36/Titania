@@ -303,8 +303,8 @@ wine_unsupported() {   # NAME: a Wine program Titania does not have; never hangs
     wlog "$1 is a Wine program; Titania has none (not run)"; exit 1
 }
 rt64=$tool/titania/x86_64/titania rt32=$tool/titania/i386/titania
-pre64=$tool/titania/x86_64/wine64-preloader pre32=$tool/titania/i386/wine-preloader
-ours() { [ "$1/exe" -ef "$rt64" ] || [ "$1/exe" -ef "$rt32" ] || [ "$1/exe" -ef "$pre64" ] || [ "$1/exe" -ef "$pre32" ]; }   # this tool's runtime (and static wine*-preloaders)
+pre64=$tool/titania/x86_64/wine64-preloader pre32=$tool/titania/i386/wine-preloader pre64_32=$tool/titania/i386/wine64-preloader
+ours() { [ "$1/exe" -ef "$rt64" ] || [ "$1/exe" -ef "$rt32" ] || [ "$1/exe" -ef "$pre64" ] || [ "$1/exe" -ef "$pre32" ] || [ "$1/exe" -ef "$pre64_32" ]; }   # this tool's runtime (and static wine*-preloaders)
 proc_ours=0; proc_self=; read -r proc_self _ </proc/self/stat 2>/dev/null && [ "$proc_self" = "$$" ] && proc_ours=1
 nl='
 '
