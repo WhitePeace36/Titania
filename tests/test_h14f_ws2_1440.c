@@ -2,9 +2,10 @@
  *   H14F-1:  multi-reactor reactor_kicked bit leak stalling defer_release epoch reclamation
  *   H14F-2:  lock-held raw guest OVERLAPPED derefs / tt_overlapped_start / op_mark_busy under s->m
  *   H14F-10: submit_recv_ov dropping oob_inline queued bytes and never advancing oob_ghost_offsets
- *   H14F-11: ws2_32_ws1 unprobed outputs (GetNameInfoW, WSAEnumProtocolsA, WSADuplicateSocketA) + GetNameInfoW hl==0
+ *   H14F-11: ws2_32_ws1 unprobed outputs (GetNameInfoW, WSAEnumProtocolsA, WSADuplicateSocketA) + Win11 GetNameInfoW hl==0/sl==0 parity
  *   H14F-12: afd_get_events hardcoded status, missing P_RESET/other statuses, and discarded *info
  *   H14F-13: unvalidated guest callbacks (tt_code_callable + AppCall) in WSAAccept, WSASetBlockingHook, WSApSetPostRoutine, GetAddrInfoExW
+ *   SIB-H14B-1: tt_default_blocking_hook GuestScratch MSG for DispatchMessageA on non-LAA i386
  */
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
@@ -393,7 +394,7 @@ static void test_h14f10_submit_recv_ov_oob(void)
     }
 }
 
-/* --- H14F-11: ws2_32_ws1 unprobed outputs + GetNameInfoW hl == 0 --- */
+/* --- H14F-11: ws2_32_ws1 unprobed outputs + Win11 GetNameInfoW hl==0 / sl==0 parity --- */
 static void test_h14f11_ws1_probes(void)
 {
     void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
@@ -406,20 +407,38 @@ static void test_h14f11_ws1_probes(void)
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sa.sin_port = htons(8080);
 
-    /* GetNameInfoW with non-NULL host and hl == 0 must omit host lookup and succeed for serv */
+    /* Win11 26100 (sweep162 names): GetNameInfoW with non-NULL host and hl == 0 returns WSAEFAULT
+     * leaving buffers untouched; non-NULL serv with sl == 0 returns 0 leaving serv untouched;
+     * NULL host with hl > 0 ignores host and fills serv. */
     WCHAR hbuf[64] = L"UNTOUCHED";
-    WCHAR sbuf[32] = L"";
-    int r = GetNameInfoW((const struct sockaddr *)&sa, sizeof(sa), hbuf, 0, sbuf, 32, NI_NUMERICSERV);
-    CHECK(r == 0 && wcscmp(sbuf, L"8080") == 0 && wcscmp(hbuf, L"UNTOUCHED") == 0,
-          "H14F-11 GetNameInfoW hl==0: r=%d sbuf=%ls hbuf=%ls", r, sbuf, hbuf);
+    WCHAR sbuf[32] = L"UNTOUCHED";
+    int r = GetNameInfoW((const struct sockaddr *)&sa, sizeof(sa), hbuf, 0, NULL, 0, NI_NUMERICHOST | NI_NUMERICSERV);
+    CHECK(r == WSAEFAULT && WSAGetLastError() == WSAEFAULT && wcscmp(hbuf, L"UNTOUCHED") == 0,
+          "H14F-11 GetNameInfoW host!=NULL hl==0: r=%d hbuf=%ls", r, hbuf);
+
+    r = GetNameInfoW((const struct sockaddr *)&sa, sizeof(sa), hbuf, 0, sbuf, 32, NI_NUMERICHOST | NI_NUMERICSERV);
+    CHECK(r == WSAEFAULT && WSAGetLastError() == WSAEFAULT && wcscmp(hbuf, L"UNTOUCHED") == 0 && wcscmp(sbuf, L"UNTOUCHED") == 0,
+          "H14F-11 GetNameInfoW host!=NULL hl==0 with serv: r=%d hbuf=%ls sbuf=%ls", r, hbuf, sbuf);
+
+    r = GetNameInfoW((const struct sockaddr *)&sa, sizeof(sa), NULL, 0, sbuf, 0, NI_NUMERICSERV);
+    CHECK(r == 0 && WSAGetLastError() == 0 && wcscmp(sbuf, L"UNTOUCHED") == 0,
+          "H14F-11 GetNameInfoW serv!=NULL sl==0: r=%d sbuf=%ls", r, sbuf);
+
+    r = GetNameInfoW((const struct sockaddr *)&sa, sizeof(sa), hbuf, 64, sbuf, 0, NI_NUMERICHOST | NI_NUMERICSERV);
+    CHECK(r == 0 && WSAGetLastError() == 0 && wcscmp(hbuf, L"127.0.0.1") == 0 && wcscmp(sbuf, L"UNTOUCHED") == 0,
+          "H14F-11 GetNameInfoW host ok serv sl==0: r=%d hbuf=%ls sbuf=%ls", r, hbuf, sbuf);
+
+    r = GetNameInfoW((const struct sockaddr *)&sa, sizeof(sa), NULL, 64, sbuf, 32, NI_NUMERICSERV);
+    CHECK(r == 0 && WSAGetLastError() == 0 && wcscmp(sbuf, L"8080") == 0,
+          "H14F-11 GetNameInfoW host==NULL hl>0: r=%d sbuf=%ls", r, sbuf);
 
     /* GetNameInfoW with read-only host or serv must return WSAEFAULT cleanly */
     r = GetNameInfoW((const struct sockaddr *)&sa, sizeof(sa), (WCHAR *)ro, 64, NULL, 0, NI_NUMERICHOST);
-    CHECK(r == WSAEFAULT, "H14F-11 GetNameInfoW RO host: r=%d", r);
+    CHECK(r == WSAEFAULT && WSAGetLastError() == WSAEFAULT, "H14F-11 GetNameInfoW RO host: r=%d", r);
 
     wcscpy(hbuf, L"UNTOUCHED");
     r = GetNameInfoW((const struct sockaddr *)&sa, sizeof(sa), hbuf, 64, (WCHAR *)ro, 16, NI_NUMERICHOST | NI_NUMERICSERV);
-    CHECK(r == WSAEFAULT && wcscmp(hbuf, L"UNTOUCHED") == 0,
+    CHECK(r == WSAEFAULT && WSAGetLastError() == WSAEFAULT && wcscmp(hbuf, L"UNTOUCHED") == 0,
           "H14F-11 GetNameInfoW RO serv: r=%d hbuf=%ls", r, hbuf);
 
     /* WSAEnumProtocolsA with read-only output buffer must return WSAEFAULT cleanly */
@@ -560,6 +579,16 @@ static BOOL WINAPI valid_blocking_hook(void)
     return FALSE;
 }
 
+static volatile int g_sib_h14b1_got;
+static LRESULT CALLBACK sib_h14b1_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_USER + 42 && wp == 0x1234 && lp == 0x5678) {
+        g_sib_h14b1_got++;
+        return 0;
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
 static void test_h14f13_callbacks(void)
 {
     /* Non-executable (PAGE_READWRITE) memory containing a RET instruction */
@@ -643,6 +672,31 @@ static void test_h14f13_callbacks(void)
         CHECK(WSAUnhookBlockingHook() == 0, "H14F-13d WSAUnhookBlockingHook");
         closesocket(a);
         closesocket(b);
+
+        /* SIB-H14B-1: default blocking hook pumps via GuestScratch<MSG> into DispatchMessageA */
+        if (def) {
+            WNDCLASSA wc;
+            memset(&wc, 0, sizeof(wc));
+            wc.lpfnWndProc = sib_h14b1_wndproc;
+            wc.hInstance = GetModuleHandleA(NULL);
+            wc.lpszClassName = "tt_sib_h14b1_ws1_cls";
+            ATOM cls = RegisterClassA(&wc);
+            CHECK(cls != 0, "SIB-H14B-1 RegisterClassA");
+            if (cls) {
+                HWND hw = CreateWindowExA(0, wc.lpszClassName, "", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+                CHECK(hw != NULL, "SIB-H14B-1 CreateWindowExA");
+                if (hw) {
+                    g_sib_h14b1_got = 0;
+                    CHECK(PostMessageA(hw, WM_USER + 42, 0x1234, 0x5678), "SIB-H14B-1 PostMessageA");
+                    BOOL pumped = ((BOOL (WINAPI *)(void))def)();
+                    CHECK(pumped && g_sib_h14b1_got == 1,
+                          "SIB-H14B-1 default_blocking_hook dispatch: pumped=%d got=%d", pumped, g_sib_h14b1_got);
+                    CHECK(!((BOOL (WINAPI *)(void))def)(), "SIB-H14B-1 empty queue returns FALSE");
+                    DestroyWindow(hw);
+                }
+                UnregisterClassA(wc.lpszClassName, wc.hInstance);
+            }
+        }
 
         WSACleanup();
         WSADATA wd2;

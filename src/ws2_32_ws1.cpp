@@ -5,6 +5,7 @@
 #include "util/guid.h"
 #include "util/read_once.h"
 #include "util/svc_main.h"
+#include "util/unwind_undo.h"
 #include "netlist.h"
 #include <deque>
 
@@ -14,11 +15,14 @@
  * WSAEOPNOTSUPP. Titania's blocking calls wait in the kernel and never call the hook. */
 static WINAPI BOOL tt_default_blocking_hook(void)
 {
-    alignas(8) char m[64];   /* MSG */
+    struct MsgBuf { alignas(8) char b[64]; };   /* MSG */
+    tt::GuestScratch<MsgBuf> m;
+    if (!m) return FALSE;
+    tt::UnwindUndo m_undo(m.heap ? m.get() : nullptr, tt_heap_free);
     auto peek = (BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT))tt_builtin_lookup("user32", "PeekMessageA");
-    if (!peek(m, nullptr, 0, 0, 1 /* PM_REMOVE */)) return FALSE;
-    ((BOOL (WINAPI *)(const void *))tt_builtin_lookup("user32", "TranslateMessage"))(m);
-    ((LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageA"))(m);
+    if (!peek(m.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) return FALSE;
+    ((BOOL (WINAPI *)(const void *))tt_builtin_lookup("user32", "TranslateMessage"))(m.get());
+    ((LRESULT (WINAPI *)(const void *))tt_builtin_lookup("user32", "DispatchMessageA"))(m.get());
     return TRUE;
 }
 static WINAPI FARPROC tt_WSASetBlockingHook(FARPROC f)
@@ -109,22 +113,21 @@ static WINAPI int tt_WSANtohl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(
 static WINAPI int tt_GetNameInfoW(const void *sa, int salen, WCHAR *host, DWORD hl, WCHAR *serv, DWORD sl, int flags)
 {
     if (not_started()) return WSANOTINITIALISED;
-    bool want_h = host && hl, want_s = serv && sl;
     char h[NI_MAXHOST], sv[NI_MAXSERV];
-    int r = tt_getnameinfo(sa, salen, want_h ? h : nullptr, want_h ? (DWORD)sizeof h : 0, want_s ? sv : nullptr, want_s ? (DWORD)sizeof sv : 0, flags);
+    int r = tt_getnameinfo(sa, salen, host ? h : nullptr, host ? (DWORD)sizeof h : 0, serv ? sv : nullptr, serv ? (DWORD)sizeof sv : 0, flags);
     if (r) return r;
-    if ((want_h && (hl > SIZE_MAX / sizeof(WCHAR) || !user_writable(host, (size_t)hl * sizeof(WCHAR)))) ||
-        (want_s && (sl > SIZE_MAX / sizeof(WCHAR) || !user_writable(serv, (size_t)sl * sizeof(WCHAR))))) {
-        set_wsa(WSAEFAULT); return WSAEFAULT;
-    }
     int hneed = 0, sneed = 0;
-    if (want_h) {   /* a short host buffer: WSAEFAULT, untouched; a short service buffer: its first characters without a NUL (Win11 26100 sweep162 names) */
+    if (host) {   /* a short host buffer (incl. hl == 0): WSAEFAULT, untouched; a short service buffer: its first characters without a NUL (Win11 26100 sweep162 names) */
         hneed = tt_utf8_to_utf16(h, -1, nullptr, 0);
         if (hneed <= 0 || (DWORD)hneed > hl) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     }
-    if (want_s) {
+    if (serv && sl) {
         sneed = tt_utf8_to_utf16(sv, -1, nullptr, 0);
         if (sneed <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    }
+    if ((hneed && !user_writable(host, (size_t)hneed * sizeof(WCHAR))) ||
+        (sneed && !user_writable(serv, std::min<size_t>((size_t)sneed, (size_t)sl) * sizeof(WCHAR)))) {
+        set_wsa(WSAEFAULT); return WSAEFAULT;
     }
     if (hneed && tt_utf8_to_utf16(h, -1, host, hneed) <= 0) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     if (sneed) {
