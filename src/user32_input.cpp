@@ -1211,12 +1211,25 @@ static WINAPI TT_NOSP BOOL tt_GetPhysicalCursorPos(POINT *p)
     }
     return get_physical_cursor_pos_slow(p);
 }
+static RECT virtual_screen_rect(void)
+{
+    RECT v = monitor_rect(0);
+    for (int i = 1; i < tt_wl_monitor_count(); i++) {
+        RECT m = monitor_rect(i);
+        v.left = std::min(v.left, m.left); v.top = std::min(v.top, m.top);
+        v.right = std::max(v.right, m.right); v.bottom = std::max(v.bottom, m.bottom);
+    }
+    return v;
+}
+static BOOL set_cursor_pos_impl(int x, int y, RECT v);
 static WINAPI BOOL tt_SetPhysicalCursorPos(int x, int y)
 {
     int mi = monitor_from_phys_point(x, y);
     uint32_t saved_ctx = thread_dpi_ctx;
     thread_dpi_ctx = 0;
     RECT lr = monitor_rect(mi), pr = monitor_phys_rect(mi);
+    RECT v = virtual_screen_rect();
+    thread_dpi_ctx = saved_ctx;
     int lx = x, ly = y;
     if (lr.left != pr.left || lr.top != pr.top || lr.right != pr.right || lr.bottom != pr.bottom) {
         int lw = lr.right - lr.left, lh = lr.bottom - lr.top;
@@ -1224,9 +1237,7 @@ static WINAPI BOOL tt_SetPhysicalCursorPos(int x, int y)
         lx = pw > 0 ? lr.left + MulDiv_(x - pr.left, lw, pw) : lr.left + (x - pr.left);
         ly = ph > 0 ? lr.top + MulDiv_(y - pr.top, lh, ph) : lr.top + (y - pr.top);
     }
-    BOOL ok = tt_SetCursorPos(lx, ly);
-    thread_dpi_ctx = saved_ctx;
-    return ok;
+    return set_cursor_pos_impl(lx, ly, v);
 }
 /* Update GetCursorPos() from compositor logical desktop coordinates (e.g. StatusNotifierItem tray clicks)
  * without warping the Wayland pointer or posting synthetic WM_MOUSEMOVE. Safe from native threads (no TEB). */
@@ -1310,11 +1321,9 @@ static void cursor_moved(POINT old, POINT cur)
     post_mouse(t, WM_MOUSEMOVE, 0);
     in_system_cursor_move = prev_sys;
 }
-WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
+static BOOL set_cursor_pos_impl(int x, int y, RECT v)
 {
     /* the cursor stays on the virtual screen (Windows clamps, it never fails) */
-    RECT v = monitor_rect(0);
-    for (int i = 1; i < tt_wl_monitor_count(); i++) { RECT m = monitor_rect(i); v.left = std::min(v.left, m.left); v.top = std::min(v.top, m.top); v.right = std::max(v.right, m.right); v.bottom = std::max(v.bottom, m.bottom); }
     bool shm_ca = false;
     RECT shm_cr = {};
     bool have_shm_clip = shm_clip_read(&shm_ca, &shm_cr);
@@ -1357,6 +1366,10 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
         }
     }
     return TRUE;
+}
+WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
+{
+    return set_cursor_pos_impl(x, y, virtual_screen_rect());
 }
 static WINAPI BOOL tt_ClipCursor(const RECT *r)
 {

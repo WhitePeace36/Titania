@@ -2252,6 +2252,56 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
                     else { printf "HADES WIRE FAIL: ok=%d fails=%d checks=%d\n", ok, fails, checks; exit 1 }
                 }
             '\'' || exit 1; exit $rc'
+        run "test_h17_game1_1440 wayland on Weston (H17A-1: hidden WS_MAXIMIZE promoted to fullscreen sends 0 xdg_toplevel.set_maximized on configure and after 500ms sync)" "H17A1 WIRE OK" \
+            env WAYLAND_DISPLAY=titania-weston-$$ PIPEWIRE_REMOTE=titania-no-such-server sh -c 'out=$(WAYLAND_DEBUG=1 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_game1_1440.exe wayland 2>&1); rc=$?; printf "%s\n" "$out" | awk '\''
+                function bad(s) { fails++; print "FAIL " s }
+                { sub(/\r$/, "") }
+                /-> xdg_surface[@#][0-9]+\.get_toplevel\(/ {
+                    t = $0; sub(/.*new id xdg_toplevel[@#]/, "", t); sub(/\).*/, "", t)
+                    top_fs[t] = 0; top_max[t] = 0; top_max_reqs[t] = 0; next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.set_title\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.set_title.*/, "", t)
+                    ti = $0; sub(/.*\.set_title\("/, "", ti); sub(/"\).*/, "", ti)
+                    title2top[ti] = t; next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.set_fullscreen\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.set_fullscreen.*/, "", t)
+                    top_fs[t] = 1; next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.unset_fullscreen\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.unset_fullscreen.*/, "", t)
+                    top_fs[t] = 0; next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.set_maximized\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.set_maximized.*/, "", t)
+                    top_max[t] = 1; top_max_reqs[t]++; next
+                }
+                /-> xdg_toplevel[@#][0-9]+\.unset_maximized\(/ {
+                    t = $0; sub(/.*xdg_toplevel[@#]/, "", t); sub(/\.unset_maximized.*/, "", t)
+                    top_max[t] = 0; top_max_reqs[t]++; next
+                }
+                /^H17A1 CHECK / {
+                    checks++
+                    ti = $3
+                    if (!(ti in title2top)) { bad("no toplevel titled " ti); next }
+                    t = title2top[ti]
+                    for (i = 4; i <= NF; i++) {
+                        split($i, kv, "=")
+                        k = kv[1]; v = kv[2] + 0
+                        if (k == "fs" && top_fs[t] != v) bad(ti " fs=" top_fs[t] " want " v)
+                        else if (k == "max" && top_max[t] != v) bad(ti " max=" top_max[t] " want " v)
+                        else if (k == "max_reqs" && top_max_reqs[t] != v) bad(ti " max_reqs=" top_max_reqs[t] " want " v)
+                    }
+                    next
+                }
+                /^FAIL/ { fails++; print; next }
+                /^TEST_H17_GAME1_1440 WAYLAND OK/ { ok = 1; next }
+                END {
+                    if (ok && !fails && checks == 3) print "H17A1 WIRE OK (" checks " checks)"
+                    else { printf "H17A1 WIRE FAIL: ok=%d fails=%d checks=%d\n", ok, fails, checks; exit 1 }
+                }
+            '\'' || exit 1; exit $rc'
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
     else cannot_run "Wayland tests on Weston" "weston failed to start"; fi
 fi
@@ -7254,6 +7304,7 @@ run "test_h16_rodgfx_1440 (Hunt-16 SIB-H16CB2-18/21 H16S-HOST-RODATA-TO-GUEST: d
 run "test_sigq_suspend_1440 (SIB-SIGQ-1: SIG_SUSPEND SigQ coalescing, stale fast-path, susp_seen cleanup, SUSP_SELF, special APC)" "TEST_SIGQ_SUSPEND_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sigq_suspend_1440.exe
 run "test_nw_perf_k32_1440 (Deadlock/NW hot leaf prologues kernel32/heap/ntdll + H16E-6 ftruncate EINTR + SIB-H16SP-14 dir_cursor)" "TEST_NW_PERF_K32_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_nw_perf_k32_1440.exe
 run "test_ananicy_icon_1440 (ananicy-cpp-lunar cmdline/comm identity, per-program Wayland app_id, PE RT_GROUP_ICON fallback, H17B-12)" "TEST_ANANICY_ICON_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_ananicy_icon_1440.exe arg_one arg_two
+run "test_h17_game1_1440 (Hunt-17 Gaming P1: H17B-8 D3DKMT keyed-mutex post-wait pokes, H17B-2 multi-fence wait, H17D-2 xusb sync_undo PlainLock, H17D-3 hooks on_hook PlainLock, H17B-1 xproc on_fd PlainLock, H17D-4 SetPhysicalCursorPos DPI ctx)" "TEST_H17_GAME1_1440 OK" sh -c 'D=$(mktemp -d) || exit 1; trap "kill \$P 2>/dev/null; command rm -rf \"\$D\"" EXIT; : >"$D/log"; FAKE_PAD_32='"$PAD32"' python3 -I ../../tests/fake_xusb.py "$D" 30 >"$D/log" 2>&1 & P=$!; i=0; until grep -q "FAKE XUSB READY" "$D/log" || [ $i -ge 200 ]; do sleep 0.05; i=$((i+1)); done; : >"$D/ready"; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR="$D/input" TITANIA_HID_ROOT="$D/hid" H17_XUSB_DIR="$D" prlimit --core=1 ../titania test_h17_game1_1440.exe; R=$?; kill $P 2>/dev/null; wait $P 2>/dev/null; exit $R'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

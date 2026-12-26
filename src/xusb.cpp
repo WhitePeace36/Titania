@@ -47,6 +47,7 @@
 #include "util/completing.h"
 #include "util/apc_hold.h"
 #include "util/io_closed.h"
+#include "util/plain_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <stdlib.h>
@@ -83,7 +84,7 @@ struct tt_xusbh {
      * to the event and, for an APC, the issuing thread's object) */
     struct pend { void *ov; uint8_t *out; DWORD out_len; WORD ver; Wait w; uint64_t issuer; bool is_nt; xusb_nt nt; tt_object *thread; bool busy = false; };
     std::vector<pend> pending;
-    struct sync { tt_object *obj; tt_xusbh *h; uint64_t issuer; bool cancelled; bool linked; int refs; };   /* heap-allocated refcounted synchronous wait */
+    struct sync { tt_object *obj; tt_xusbh *h; uint64_t issuer; bool cancelled; bool linked; int refs; sync *next_drop; };   /* heap-allocated refcounted synchronous wait */
     std::vector<sync *> syncs;
     tt_completing completing;
 };
@@ -103,6 +104,7 @@ struct {
     uint64_t gen;                    /* bumped by every input report and hotplug event (and cancellations) */
     bool listening;
     int open;                        /* handles (atomic): thread exits skip the lock while there are none */
+    tt_xusbh::sync *deferred_syncs;  /* sync nodes dropped inside at_end=true sync_undo; drained off-lock */
 } xs;
 
 void listener(void *, uint32_t, int type, int code, int)
@@ -251,28 +253,42 @@ void unlist_sync(tt_xusbh *h, tt_xusbh::sync *me)
 {
     for (size_t i = 0; i < h->syncs.size(); i++) if (h->syncs[i] == me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
 }
+void drain_deferred_syncs()
+{
+    if (__builtin_expect(!__atomic_load_n(&xs.deferred_syncs, __ATOMIC_ACQUIRE), 1)) return;
+    tt_xusbh::sync *list;
+    {
+        tt::ScopedLock l(xs.lock);
+        list = xs.deferred_syncs;
+        __atomic_store_n(&xs.deferred_syncs, nullptr, __ATOMIC_RELAXED);
+    }
+    while (list) {
+        tt_xusbh::sync *next = list->next_drop;
+        tt_object *drop = list->obj;
+        delete list;
+        if (drop) tt_object_release(drop);
+        list = next;
+    }
+}
 void sync_undo(void *p)
 {
     auto *s = (tt_xusbh::sync *)p;
     if (!s) return;
-    tt_object *drop = nullptr;
-    {
-        tt::ScopedLock l(xs.lock);
-        if (s->linked) {
-            unlist_sync(s->h, s);
-            s->linked = false;
-            s->refs--;
-        }
-        if (--s->refs == 0) {
-            drop = s->obj;
-            delete s;
-        }
+    /* at_end=true: PlainLock only, defer delete + tt_object_release off-lock outside tt_nosuspend / TLS teardown */
+    tt::PlainLock l(xs.lock);
+    if (s->linked) {
+        unlist_sync(s->h, s);
+        s->linked = false;
+        s->refs--;
     }
-    if (drop) tt_object_release(drop);
+    if (--s->refs == 0) {
+        s->next_drop = xs.deferred_syncs;
+        __atomic_store_n(&xs.deferred_syncs, s, __ATOMIC_RELEASE);
+    }
 }
 BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD *ret)
 {
-    auto *me = new (std::nothrow) tt_xusbh::sync{ h->obj, h, tt_issuer(), false, true, 2 };
+    auto *me = new (std::nothrow) tt_xusbh::sync{ h->obj, h, tt_issuer(), false, true, 2, nullptr };
     if (!me) return fail(ERROR_NOT_ENOUGH_MEMORY);
     tt::UnwindUndo undo(nullptr, sync_undo, true);
     {
@@ -349,6 +365,7 @@ bool request(const void *in, DWORD in_len, DWORD min_len, WORD *ver, BYTE *index
 
 BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWORD out_len, DWORD *ret, void *ov, const xusb_nt *nt)
 {
+    drain_deferred_syncs();
     uint8_t *out = (uint8_t *)out_;
     *ret = 0;
     if ((code >> 16) != 0x8000) return fail(ERROR_INVALID_FUNCTION_);
@@ -532,6 +549,7 @@ static const char XUSB_SUFFIX[] = "#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}";
 
 HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags)
 {
+    drain_deferred_syncs();
     size_t n = strlen(path), k = sizeof XUSB_SUFFIX - 1;
     if (n < 4 + k || (strncmp(path, "\\\\?\\", 4) && strncmp(path, "\\\\.\\", 4)) || strcasecmp(path + n - k, XUSB_SUFFIX)) return NULL;
     uint32_t joy;
@@ -579,6 +597,7 @@ void tt_xusb_release(tt_object *o)
     for (auto &p : left) complete(o, p, ST_CANCELLED, 0);
     delete h;
     o->u.file.xusb = NULL;
+    drain_deferred_syncs();
 }
 
 int tt_xusb_handle_joy(tt_object *o) { return o && o->type == TT_OBJ_FILE && o->u.file.xusb ? (int)o->u.file.xusb->joy : -1; }
@@ -679,6 +698,7 @@ void tt_xusb_thread_gone(uint64_t thread)
         tt_object_release(o);
     }
     for (tt_object *o : sync_drops) tt_object_release(o);
+    drain_deferred_syncs();
 }
 
 BOOL tt_xusb_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov)

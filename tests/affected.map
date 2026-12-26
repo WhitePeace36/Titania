@@ -15719,3 +15719,11 @@ src/wayland_surface.cpp              ^(test_ananicy_icon_1440|wlhints)\b
 src/wayland_internal.h               ^(test_ananicy_icon_1440|wlhints)\b
 src/cursoricon.cpp                   ^(test_ananicy_icon_1440|cursoricon|wlhints)\b
 tests/test_ananicy_icon_1440.c       ^test_ananicy_icon_1440\b
+src/wayland_popup.cpp                ^test_h17_game1_1440\b
+src/d3dkmt.cpp                       ^test_h17_game1_1440\b
+src/xusb.cpp                         ^test_h17_game1_1440\b
+src/user32_hooks.cpp                 ^test_h17_game1_1440\b
+src/user32_input.cpp                 ^test_h17_game1_1440\b
+src/user32_xproc.cpp                 ^test_h17_game1_1440\b
+src/xwindow.cpp                      ^test_h17_game1_1440\b
+tests/test_h17_game1_1440.c          ^test_h17_game1_1440\b

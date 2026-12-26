@@ -13,6 +13,7 @@
  * Cost without a hook: callers test one bit of hook_mask (hooked(), user32_internal.h). No hook runs with a lock held. */
 #include "stack_room.h"
 #include "user32_internal.h"
+#include "util/plain_lock.h"
 #include "util/rwlock.h"
 #include "util/futex_two.h"
 #include "util/guest_copy.h"
@@ -98,12 +99,18 @@ static void hooks_reap(void)
         free(h);
     }
 }
-static void hook_put(tt_hook *h, bool reap = true)
+static void hook_put(tt_hook *h)
 {
     pthread_mutex_lock(&hook_lock);
     bool last = !--h->users && h->dead;
     pthread_mutex_unlock(&hook_lock);
-    if (last && reap) hooks_reap();
+    if (last) hooks_reap();
+}
+/* at_end=true UnwindUndo callback: PlainLock avoids tt_nosuspend nesting / TLS teardown hazards */
+static void hook_put_plain(void *p)
+{
+    tt::PlainLock l(hook_lock);
+    ((tt_hook *)p)->users--;
 }
 
 /* The hooks running on this thread, the innermost last. A hook may leave by an exception or a longjmp, past hook_invoke:
@@ -274,7 +281,7 @@ static LRESULT ll_invoke_body(tt_hook *h, tt_thread *me, int code, WPARAM wp, co
     uint64_t end = awake_ms() + LL_TIMEOUT_MS;
     if (me) {
         tt::UnwindUndo on_reap(nullptr, [](void *) { hooks_reap(); });   /* at_end=false: runs outside tt_nosuspend on SEH/longjmp only */
-        tt::UnwindUndo on_hook(h, [](void *p) { hook_put((tt_hook *)p, false); }, true);
+        tt::UnwindUndo on_hook(h, hook_put_plain, true);
         tt::UnwindUndo on_sent(s, [](void *p) { ll_sent *ls = (ll_sent *)p; if (!sent_abandon(&ls->s)) free(ls); }, true);
         d = ll_wait_answering(me, &s->s, end);
     }

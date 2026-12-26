@@ -4,6 +4,8 @@
 #include "util/poll_eintr.h"
 #include <limits.h>
 
+extern void tt_xm_release_plain(int fd);   /* xwindow.cpp */
+
 /* ------------------------------------------------------------------ messages to other processes' windows
  * Windows marshals the parameters of the system messages that point at memory between processes; the
  * kinds below are copied into the receiver's process (strings as UTF-16: the receiver gets a W message and
@@ -272,7 +274,7 @@ bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
     }
     bool ok;
     if (tt_thread_has_teb()) {
-        tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release((int)(intptr_t)p - 1, false); }, true);
+        tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release_plain((int)(intptr_t)p - 1); }, true);
         ok = xm_wait_reply(fd, flags, timeout, rep, out);
         tt_nosuspend_enter();
         on_fd.end();
@@ -1041,7 +1043,7 @@ static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, const void *payloa
             std::vector<uint8_t> dummy;
             if (tt_thread_has_teb()) {
                 /* Pump mq->sent while waiting so a peer calling back into our LL hook never deadlocks 300 ms */
-                tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release((int)(intptr_t)p - 1, false); }, true);
+                tt::UnwindUndo on_fd((void *)(intptr_t)(fd + 1), [](void *p) { tt_xm_release_plain((int)(intptr_t)p - 1); }, true);
                 bool prev_in = false;
                 ULONG_PTR prev_ex = 0;
                 tt::UnwindUndo on_in([&] { return (void *)(uintptr_t)(prev_in = in_send_input); }, [](void *p) { in_send_input = p != nullptr; });

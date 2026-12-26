@@ -20,6 +20,7 @@
  */
 #include "xwindow.h"
 #include "util/flock_ns.h"
+#include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/fd_pass.h"
 #include <errno.h>
@@ -558,6 +559,18 @@ void tt_xm_release(int fd, bool ok)
     }
     if (close_self) close(fd);
     for (size_t i = 0; i < ndrop; i++) close(drop[i]);
+}
+/* at_end=true UnwindUndo variant: PlainLock avoids tt_nosuspend nesting / TLS teardown hazards */
+void tt_xm_release_plain(int fd)
+{
+    {
+        tt::PlainLock l(xm_pool_lock);
+        if (xm_pool) {
+            for (size_t i = 0; i < xm_pool->size(); i++)
+                if ((*xm_pool)[i].fd == fd) { xm_pool->erase(xm_pool->begin() + (long)i); break; }
+        }
+    }
+    close(fd);
 }
 void tt_xm_thread_exit(void) {}   /* connections are process-pooled (MULTI-7) */
 void tt_xwin_pids(std::vector<pid_t> *out)

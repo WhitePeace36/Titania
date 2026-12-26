@@ -5075,7 +5075,8 @@ static NTSTATUS kmt_acquire_mutex_impl(UINT hKeyedMutex, UINT64 key, const LONGL
     else if (result == KMT_STATUS_TIMEOUT || result == KMT_STATUS_ABANDONED_WAIT_0) *out_fence = 0;
     if (has_priv && (result == KMT_STATUS_SUCCESS || result == KMT_STATUS_ABANDONED_WAIT_0)) {
         UINT actual = (UINT)data_copy.size();
-        if (priv_buf && *priv_size >= actual && actual) memcpy(priv_buf, data_copy.data(), actual);
+        if (priv_buf && *priv_size >= actual && actual && !tt_poke_copy(priv_buf, data_copy.data(), actual))
+            return KMT_STATUS_ACCESS_VIOLATION;
         *priv_size = actual;
     }
     return result;
@@ -5090,8 +5091,9 @@ static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex2(void *p)
     memcpy(&d, p, sizeof d);
     NTSTATUS st = kmt_acquire_mutex_impl(d.hKeyedMutex, d.Key, d.pTimeout, &d.FenceValue,
                                          d.pPrivateRuntimeData, &d.PrivateRuntimeDataSize, true);
-    if (st == KMT_STATUS_SUCCESS || st == KMT_STATUS_TIMEOUT || st == KMT_STATUS_ABANDONED_WAIT_0 || st == KMT_STATUS_BUFFER_TOO_SMALL)
-        memcpy(p, &d, sizeof d);
+    if (st == KMT_STATUS_SUCCESS || st == KMT_STATUS_TIMEOUT || st == KMT_STATUS_ABANDONED_WAIT_0 || st == KMT_STATUS_BUFFER_TOO_SMALL) {
+        if (!tt_poke_copy(p, &d, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
+    }
     return st;
 }
 
@@ -5104,8 +5106,9 @@ static WINAPI NTSTATUS tt_D3DKMTAcquireKeyedMutex(void *p)
     memcpy(&d, p, sizeof d);
     UINT dummy_sz = 0;
     NTSTATUS st = kmt_acquire_mutex_impl(d.hKeyedMutex, d.Key, d.pTimeout, &d.FenceValue, nullptr, &dummy_sz, false);
-    if (st == KMT_STATUS_SUCCESS || st == KMT_STATUS_TIMEOUT || st == KMT_STATUS_ABANDONED_WAIT_0)
-        memcpy(p, &d, sizeof d);
+    if (st == KMT_STATUS_SUCCESS || st == KMT_STATUS_TIMEOUT || st == KMT_STATUS_ABANDONED_WAIT_0) {
+        if (!tt_poke_copy(p, &d, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
+    }
     return st;
 }
 

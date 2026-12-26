@@ -1294,7 +1294,7 @@ static void max_sync_done(void *d, struct wl_callback *cb, uint32_t t)
         if (g.max_wait_seq == seq) {
             g.max_done = seq;
             g.max_sync_ns = mono_ns();
-            bool want_diff = e.first->maximized != g.max_sent;
+            bool want_diff = (e.first->maximized && !e.first->fullscreen) != g.max_sent;
             if (g.max_wait && want_diff && !g.max_due_ns) state_arm_due(g.max_due_ns, g.max_sync_ns + 500000000);
             else if (!want_diff && e.first->max_req) g.max_done = e.first->max_req;
         }
@@ -1313,7 +1313,8 @@ static bool max_send_locked(struct tt_wl_window *ww)
 {
     wl_state_guard *g = state_guard_find(ww);
     if (!g || !ww->top || !ww->shown || !ww->configured) return false;
-    if (ww->maximized == g->max_sent) {
+    bool want_max = ww->maximized && !ww->fullscreen;
+    if (want_max == g->max_sent) {
         if (!g->max_wait && ww->max_req) { g->max_done = ww->max_req; ww->max_req = 0; }
         return false;
     }
@@ -1325,10 +1326,10 @@ static bool max_send_locked(struct tt_wl_window *ww)
         } else return false;
     }
     /* min/max size is double-buffered while set_maximized is immediate: lift fixed limits before asking */
-    if (ww->maximized && size_limits(ww) && ww->surface) wl_surface_commit(ww->surface);
-    if (ww->maximized) xdg_toplevel_set_maximized(ww->top);
+    if (want_max && size_limits(ww) && ww->surface) wl_surface_commit(ww->surface);
+    if (want_max) xdg_toplevel_set_maximized(ww->top);
     else xdg_toplevel_unset_maximized(ww->top);   /* xdg_configure restores fixed limits once unmaximized */
-    g->max_sent = ww->maximized;
+    g->max_sent = want_max;
     g->max_prev_cfg = ww->cfg_maximized;
     g->max_wait = true;
     g->max_due_ns = 0;
