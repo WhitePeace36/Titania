@@ -396,8 +396,9 @@ void scan_usb_devices(std::vector<UsbDevInfo> &out)
         usb_read_text(dpath + "/product", u.product);
         usb_read_text(dpath + "/manufacturer", u.mfg);
         usb_read_text(dpath + "/serial", u.serial);
-        char real[PATH_MAX];
-        u.syspath = realpath(dpath.c_str(), real) ? real : dpath;
+        char *real = realpath(dpath.c_str(), nullptr);
+        u.syspath = real ? real : dpath;
+        free(real);
         if (tt_si_device_hidden(pol, TT_SI_WINUSB, u.vid, u.pid, u.product.c_str(), false)) continue;
         out.push_back(std::move(u));
     }
@@ -2405,8 +2406,8 @@ bool tt_devenum_ensure_pnp_registry()
             std::string cls_s = read_sys(dev + "/class");
             unsigned long cls = cls_s.empty() ? 0x030000UL : strtoul(cls_s.c_str(), nullptr, 16);
             if ((cls >> 16) != 0x03) continue;
-            char real[PATH_MAX] = {};
-            const char *rp = realpath(dev.c_str(), real);
+            std::unique_ptr<char, decltype(&free)> rp_own(realpath(dev.c_str(), nullptr), free);
+            const char *rp = rp_own.get();
             std::string key = rp ? rp : dev;
             if (std::find(seen_real.begin(), seen_real.end(), key) != seen_real.end()) continue;
             seen_real.push_back(key);
@@ -5740,33 +5741,35 @@ static BOOL get_driver_info_detail(HANDLE h, SP_DEVINFO_DATA *dev, const void *d
     if (req) *req = need;
     if (detail) {
         if (wide) {
-            SP_DRVINFO_DETAIL_DATA_W out{};
-            out.cbSize = hdr_size;
-            out.InfDate = e.date;
-            out.CompatIDsOffset = compat_off;
-            out.CompatIDsLength = compat_len;
-            WCHAR sn[256]{}, fn[260]{}, dn[256]{};
-            copy_trunc_w(e.section, sn, 256);
-            copy_trunc_w(e.inf_file, fn, 260);
-            copy_trunc_w(e.desc, dn, 256);
-            memcpy(out.SectionName, sn, sizeof sn);
-            memcpy(out.InfFileName, fn, sizeof fn);
-            memcpy(out.DrvDescription, dn, sizeof dn);
-            memcpy(detail, &out, hdr_size);
+            struct DetailW { SP_DRVINFO_DETAIL_DATA_W out; WCHAR sn[256], fn[260], dn[256]; };
+            std::unique_ptr<DetailW> dw(new (std::nothrow) DetailW{});
+            if (!dw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            dw->out.cbSize = hdr_size;
+            dw->out.InfDate = e.date;
+            dw->out.CompatIDsOffset = compat_off;
+            dw->out.CompatIDsLength = compat_len;
+            copy_trunc_w(e.section, dw->sn, 256);
+            copy_trunc_w(e.inf_file, dw->fn, 260);
+            copy_trunc_w(e.desc, dw->dn, 256);
+            memcpy(dw->out.SectionName, dw->sn, sizeof dw->sn);
+            memcpy(dw->out.InfFileName, dw->fn, sizeof dw->fn);
+            memcpy(dw->out.DrvDescription, dw->dn, sizeof dw->dn);
+            memcpy(detail, &dw->out, hdr_size);
         } else {
-            SP_DRVINFO_DETAIL_DATA_A out{};
-            out.cbSize = hdr_size;
-            out.InfDate = e.date;
-            out.CompatIDsOffset = compat_off;
-            out.CompatIDsLength = compat_len;
-            char sn[256]{}, fn[260]{}, dn[256]{};
-            copy_trunc_a(e.section, sn, 256);
-            copy_trunc_a(e.inf_file, fn, 260);
-            copy_trunc_a(e.desc, dn, 256);
-            memcpy(out.SectionName, sn, sizeof sn);
-            memcpy(out.InfFileName, fn, sizeof fn);
-            memcpy(out.DrvDescription, dn, sizeof dn);
-            memcpy(detail, &out, hdr_size);
+            struct DetailA { SP_DRVINFO_DETAIL_DATA_A out; char sn[256], fn[260], dn[256]; };
+            std::unique_ptr<DetailA> da(new (std::nothrow) DetailA{});
+            if (!da) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            da->out.cbSize = hdr_size;
+            da->out.InfDate = e.date;
+            da->out.CompatIDsOffset = compat_off;
+            da->out.CompatIDsLength = compat_len;
+            copy_trunc_a(e.section, da->sn, 256);
+            copy_trunc_a(e.inf_file, da->fn, 260);
+            copy_trunc_a(e.desc, da->dn, 256);
+            memcpy(da->out.SectionName, da->sn, sizeof da->sn);
+            memcpy(da->out.InfFileName, da->fn, sizeof da->fn);
+            memcpy(da->out.DrvDescription, da->dn, sizeof da->dn);
+            memcpy(detail, &da->out, hdr_size);
         }
         if (size >= need) {
             DWORD avail = size - hw_off;
@@ -7880,8 +7883,10 @@ bool is_removable_mount(unsigned maj, unsigned min, const std::string &target,
     if (fstype == "iso9660" || fstype == "udf") { *flags_out = 1 /* DBTF_MEDIA */; return true; }
     /* a USB hard disk is not "removable" (that is the medium): where desktops mount what the user plugs in, the plug counts */
     if (maj && (has_prefix("/run/media") || has_prefix("/media"))) {
-        char real[PATH_MAX];
-        if (realpath(tt_fp::host_path(fmt("/sys/dev/block/%u:%u", maj, min).c_str()).c_str(), real) && strstr(real, "/usb")) return true;
+        char *real = realpath(tt_fp::host_path(fmt("/sys/dev/block/%u:%u", maj, min).c_str()).c_str(), nullptr);
+        bool is_usb = real && strstr(real, "/usb");
+        free(real);
+        if (is_usb) return true;
     }
     if (synthetic) {
         if (!source.compare(0, 7, "/dev/sr")) { *flags_out = 1 /* DBTF_MEDIA */; return true; }
@@ -7909,28 +7914,28 @@ int find_or_assign_drive_letter(const std::string &target, bool allow_create, bo
                                 const std::map<std::string, MountVol> &existing)
 {
     *auto_created = false;
-    char dosdir[PATH_MAX];
     bool has_prefix = tt_prefix[0] != 0;
-    if (has_prefix) snprintf(dosdir, sizeof(dosdir), "%s/dosdevices", tt_prefix);
+    std::string dosdir;
+    if (has_prefix) { dosdir = tt_prefix; dosdir += "/dosdevices"; }
     bool used[26] = {};
     used[2] = true;  /* C: */
     used[25] = true; /* Z: */
     for (const auto &kv : existing) {
         if (kv.second.letter >= 0 && kv.second.letter < 26) used[kv.second.letter] = true;
     }
+    std::unique_ptr<char[]> rbuf(has_prefix ? new (std::nothrow) char[PATH_MAX] : nullptr);
     if (has_prefix) {
-        char link[PATH_MAX], rbuf[PATH_MAX];
         for (int i = 0; i < 26; i++) {
             if (i == 2 || i == 25) continue;
-            snprintf(link, sizeof(link), "%s/%c:", dosdir, 'a' + i);
-            ssize_t n = readlink(link, rbuf, sizeof(rbuf) - 1);
+            std::string link = dosdir + "/" + (char)('a' + i) + ":";
+            ssize_t n = rbuf ? readlink(link.c_str(), rbuf.get(), PATH_MAX - 1) : -1;
             if (n > 0) {
                 rbuf[n] = 0;
                 used[i] = true;
-                if (target == rbuf) return i;
+                if (target == rbuf.get()) return i;
             } else {
                 struct stat st;
-                if (lstat(link, &st) == 0) used[i] = true;
+                if (lstat(link.c_str(), &st) == 0) used[i] = true;
             }
         }
     }
@@ -7938,18 +7943,16 @@ int find_or_assign_drive_letter(const std::string &target, bool allow_create, bo
     for (int i = 3; i < 25; i++) {
         if (used[i]) continue;
         if (has_prefix) {
-            char link[PATH_MAX];
-            snprintf(link, sizeof(link), "%s/%c:", dosdir, 'a' + i);
-            if (symlink(target.c_str(), link) == 0) {
+            std::string link = dosdir + "/" + (char)('a' + i) + ":";
+            if (symlink(target.c_str(), link.c_str()) == 0) {
                 *auto_created = true;
                 return i;
             }
             if (errno == EEXIST) {
-                char rbuf[PATH_MAX];
-                ssize_t n = readlink(link, rbuf, sizeof(rbuf) - 1);
+                ssize_t n = rbuf ? readlink(link.c_str(), rbuf.get(), PATH_MAX - 1) : -1;
                 if (n > 0) {
                     rbuf[n] = 0;
-                    if (target == rbuf) return i;
+                    if (target == rbuf.get()) return i;
                 }
                 continue;   /* concurrently claimed by another process for a different target */
             }
@@ -7964,7 +7967,7 @@ std::string read_fd_all(int fd, bool *ok_out = nullptr)
     std::string out;
     if (ok_out) *ok_out = false;
     if (lseek(fd, 0, SEEK_SET) < 0) return out;
-    char buf[4096];
+    char buf[2048];
     for (;;) {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n < 0 && errno == EINTR) continue;
@@ -8119,9 +8122,8 @@ void rescan_mounts_text(const std::string &text, bool notify, bool synthetic)
                 if (it->second.letter >= 0 && it->second.letter < 26)
                     removed_by_flags[it->second.flags] |= (1u << it->second.letter);
                 if (it->second.auto_link && it->second.letter >= 0 && tt_prefix[0]) {
-                    char link[PATH_MAX];
-                    snprintf(link, sizeof(link), "%s/dosdevices/%c:", tt_prefix, 'a' + it->second.letter);
-                    unlink(link);
+                    std::string link = std::string(tt_prefix) + "/dosdevices/" + (char)('a' + it->second.letter) + ":";
+                    unlink(link.c_str());
                 }
                 it = known_mounts.erase(it);
             } else {
@@ -8347,7 +8349,7 @@ int watch_nodes()   /* -1: no inotify instance left (the user's programs share 1
 }
 unsigned node_events(int in)
 {
-    char buf[4096] __attribute__((aligned(8)));
+    char buf[2048] __attribute__((aligned(8)));
     unsigned got = 0;
     ssize_t r;
     do { r = read(in, buf, sizeof buf); } while (r < 0 && errno == EINTR);
@@ -8633,9 +8635,8 @@ static WINAPI BOOL tt_TitaniaDevNotifyTestMount(const char *mountinfo_path)
         tt::ScopedLock l(mount_lock);
         for (const auto &kv : known_mounts) {
             if (kv.second.auto_link && kv.second.letter >= 0 && tt_prefix[0]) {
-                char link[PATH_MAX];
-                snprintf(link, sizeof(link), "%s/dosdevices/%c:", tt_prefix, 'a' + kv.second.letter);
-                unlink(link);
+                std::string link = std::string(tt_prefix) + "/dosdevices/" + (char)('a' + kv.second.letter) + ":";
+                unlink(link.c_str());
             }
         }
         known_mounts.clear();

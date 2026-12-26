@@ -16310,3 +16310,18 @@ src/cli_wscript_exe.cpp              ^test_stk64k_cli_1440\b
 src/redist_ui.cpp                    ^test_stk64k_cli_1440\b
 src/cli_text_exe.cpp                 ^test_stk64k_cli_1440\b
 tests/test_stk64k_cli_1440.c         ^test_stk64k_cli_1440\b
+
+# test_stk64k_p2u_1440: SIB-P135-SH32-PIDL + SIB-STK64K-25/26 4K-commit stack frames
+src/shell32_folder.cpp               ^test_stk64k_p2u_1440\b
+src/opcservices.cpp                  ^test_stk64k_p2u_1440\b
+src/p123_com_classes.cpp             ^test_stk64k_p2u_1440\b
+src/url_dll.cpp                      ^test_stk64k_p2u_1440\b
+src/atl.cpp                          ^test_stk64k_p2u_1440\b
+src/webservices_xml.cpp              ^test_stk64k_p2u_1440\b
+src/devenum.cpp                      ^test_stk64k_p2u_1440\b
+src/user32_misc.cpp                  ^test_stk64k_p2u_1440\b
+src/xinput.cpp                       ^test_stk64k_p2u_1440\b
+src/dbghelp.cpp                      ^test_stk64k_p2u_1440\b
+src/dxva2.cpp                        ^test_stk64k_p2u_1440\b
+src/gdi_region.cpp                   ^test_stk64k_p2u_1440\b
+tests/test_stk64k_p2u_1440.c         ^test_stk64k_p2u_1440\b

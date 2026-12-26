@@ -773,7 +773,7 @@ public:
         }
         out.clear();
         if (st.st_size > 0) out.reserve((size_t)st.st_size);
-        char buf[8192];
+        char buf[2048];
         for (;;) {
             ssize_t r = tt_read_some_fd(fd, buf, sizeof(buf));
             if (r < 0) { ::close(fd); return E_FAIL; }

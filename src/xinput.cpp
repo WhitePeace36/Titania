@@ -373,24 +373,28 @@ bool hid_generic_ds_axes(const Pad &p)
     std::string dir = p.syspath;
     int fd = open((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        char real[PATH_MAX];
-        if (!realpath((p.syspath + "/device").c_str(), real)) return false;
+        char *real = realpath((p.syspath + "/device").c_str(), nullptr);
+        if (!real) return false;
         dir = real;
+        free(real);
         fd = open((dir + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return false;
     }
-    char drv[PATH_MAX];
-    ssize_t dl = readlink((dir + "/driver").c_str(), drv, sizeof drv - 1);
-    if (dl > 0) {
-        drv[dl] = 0;
-        const char *base = strrchr(drv, '/');
-        if (strcmp(base ? base + 1 : drv, "hid-generic")) { close(fd); return false; }
+    std::unique_ptr<char[]> drv(new (std::nothrow) char[PATH_MAX]);
+    if (drv) {
+        ssize_t dl = readlink((dir + "/driver").c_str(), drv.get(), PATH_MAX - 1);
+        if (dl > 0) {
+            drv[dl] = 0;
+            const char *base = strrchr(drv.get(), '/');
+            if (strcmp(base ? base + 1 : drv.get(), "hid-generic")) { close(fd); return false; }
+        }
     }
-    uint8_t buf[4096];
+    std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[4096]);
+    if (!buf) { close(fd); return false; }
     size_t n = 0;
-    bool ok = tt_read_all_fd(fd, buf, sizeof buf, &n);
+    bool ok = tt_read_all_fd(fd, buf.get(), 4096, &n);
     close(fd);
-    return ok && hid_desc_z_rz_before_rx_ry(buf, n);
+    return ok && hid_desc_z_rz_before_rx_ry(buf.get(), n);
 }
 
 /* Which axes are the right stick and the triggers. The kernel's gamepad specification has the stick on RX/RY and the
@@ -741,9 +745,11 @@ bool probe_evdev(Pad &p)
     evdev_ioctl(p.fd, EVIOCGNAME(sizeof name - 1), name);
     p.name = name;
     /* the input device in sysfs (its parents: the HID device, USB interface, ...), for device enumeration */
-    char real[PATH_MAX];
     std::string node = p.path.substr(p.path.rfind('/') + 1);
-    if (realpath(("/sys/class/input/" + node + "/device").c_str(), real)) p.syspath = real;
+    if (char *real = realpath(("/sys/class/input/" + node + "/device").c_str(), nullptr)) {
+        p.syspath = real;
+        free(real);
+    }
     return true;
 }
 
@@ -792,7 +798,7 @@ bool probe_synthetic(Pad &p)
         pos = e + 1;
         unsigned a, b; int lo, hi;
         if (!line.compare(0, 5, "name ")) p.name = line.substr(5);
-        else if (!line.compare(0, 4, "sys ")) { char r[PATH_MAX]; p.syspath = realpath(line.c_str() + 4, r) ? r : line.substr(4); }
+        else if (!line.compare(0, 4, "sys ")) { char *r = realpath(line.c_str() + 4, nullptr); p.syspath = r ? r : line.substr(4); free(r); }
         else if (sscanf(line.c_str(), "id %x %x", &a, &b) == 2) { p.vendor = (uint16_t)a; p.product = (uint16_t)b; }
         else if (sscanf(line.c_str(), "bus %i", (int *)&a) == 1) p.bus = (uint16_t)a;
         else if (sscanf(line.c_str(), "abs %i %i %i", (int *)&a, &lo, &hi) == 3 && a < ABS_CNT) { p.abs[a].min = lo; p.abs[a].max = hi; p.abs[a].present = true; }
@@ -1525,8 +1531,8 @@ bool find_supply(const char *dev_path, std::string *out)
 {
     const char *base = strrchr(dev_path, '/');
     base = base ? base + 1 : dev_path;
-    char in[PATH_MAX], ps[PATH_MAX];
-    if (!realpath(sysfs(std::string("/sys/class/input/") + base + "/device").c_str(), in)) return false;
+    std::unique_ptr<char, decltype(&free)> in(realpath(sysfs(std::string("/sys/class/input/") + base + "/device").c_str(), nullptr), free);
+    if (!in) return false;
     std::string root = sysfs("/sys/class/power_supply");
     DIR *d = opendir(root.c_str());
     if (!d) return false;
@@ -1536,9 +1542,10 @@ bool find_supply(const char *dev_path, std::string *out)
         std::string dir = root + "/" + e->d_name + "/", type, scope;
         if (read_line(dir + "type", &type) && type != "Battery") continue;
         if (read_line(dir + "scope", &scope) && scope == "System") continue;   /* the laptop's own battery */
-        if (!realpath((dir + "device").c_str(), ps)) continue;
-        size_t n = strlen(ps);
-        if (strncmp(in, ps, n) || (in[n] && in[n] != '/')) continue;
+        std::unique_ptr<char, decltype(&free)> ps(realpath((dir + "device").c_str(), nullptr), free);
+        if (!ps) continue;
+        size_t n = strlen(ps.get());
+        if (strncmp(in.get(), ps.get(), n) || (in.get()[n] && in.get()[n] != '/')) continue;
         *out = dir;
         found = true;
         break;

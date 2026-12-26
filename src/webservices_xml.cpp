@@ -1124,17 +1124,17 @@ static HRESULT decode_text_to_utf8(const BYTE *data, size_t len, WS_CHARSET reqC
     } else {
         if ((len - offset) % 2 != 0) return WS_E_INVALID_FORMAT;
         size_t wlen = (len - offset) / 2;
-        WCHAR wchunk[2048];
+        WCHAR wchunk[1024];
         size_t i = 0;
         while (i < wlen) {
-            size_t n = std::min<size_t>(2048, wlen - i);
+            size_t n = std::min<size_t>(1024, wlen - i);
             for (size_t j = 0; j < n; ++j) {
                 BYTE b0 = data[offset + (i + j) * 2];
                 BYTE b1 = data[offset + (i + j) * 2 + 1];
                 wchunk[j] = (cs == WS_CHARSET_UTF16LE) ? (WCHAR)(b0 | ((WCHAR)b1 << 8)) : (WCHAR)(b1 | ((WCHAR)b0 << 8));
             }
             /* Keep surrogate pair intact across chunk boundary */
-            if (n == 2048 && i + n < wlen && wchunk[n - 1] >= 0xD800u && wchunk[n - 1] <= 0xDBFFu) --n;
+            if (n == 1024 && i + n < wlen && wchunk[n - 1] >= 0xD800u && wchunk[n - 1] <= 0xDBFFu) --n;
             std::string piece = utf16_to_utf8(wchunk, n);
             if (!utf8Out.append(piece.data(), piece.size())) return E_OUTOFMEMORY;
             i += n;
@@ -1462,7 +1462,7 @@ static bool resolve_dict_id(uint32_t rawId, const WS_XML_DICTIONARY *staticDict,
             out.assign((const char *)src->bytes, src->length);
         } else {
             tt::TryBuf tmp;
-            char chunk[8192];
+            char chunk[2048];
             for (size_t off = 0; off < src->length; ) {
                 size_t take = src->length - off < sizeof(chunk) ? (size_t)(src->length - off) : sizeof(chunk);
                 if (!tt_peek_copy(chunk, src->bytes + off, take)) return false;

@@ -5713,9 +5713,30 @@ public:
             std::u16string name;
             if (variant_to_bstr(p->rgvarg[0], &name) < 0) return DISP_E_TYPEMISMATCH;
             auto ge = api_fn<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetEnvironmentVariableW");
-            WCHAR buf[4096] = {};
-            DWORD n = ge ? ge(reinterpret_cast<const WCHAR *>(name.c_str()), buf, 4096) : 0;
-            if (res) { res->vt = VT_BSTR; res->bstrVal = tt_SysAllocStringLen(buf, n < 4096 ? n : 0); }
+            const WCHAR *wname = reinterpret_cast<const WCHAR *>(name.c_str());
+            DWORD need = ge ? ge(wname, nullptr, 0) : 0;
+            if (need > 0) {
+                std::unique_ptr<WCHAR[]> buf(new (std::nothrow) WCHAR[need]);
+                if (!buf) return E_OUTOFMEMORY;
+                DWORD n = ge(wname, buf.get(), need);
+                if (n >= need) {
+                    DWORD cap2 = n + 1;
+                    buf.reset(new (std::nothrow) WCHAR[cap2]);
+                    if (!buf) return E_OUTOFMEMORY;
+                    n = ge(wname, buf.get(), cap2);
+                    if (n >= cap2) n = 0;
+                }
+                if (res) {
+                    res->vt = VT_BSTR;
+                    res->bstrVal = tt_SysAllocStringLen(buf.get(), n);
+                    if (!res->bstrVal) return E_OUTOFMEMORY;
+                }
+            } else if (res) {
+                WCHAR empty = 0;
+                res->vt = VT_BSTR;
+                res->bstrVal = tt_SysAllocStringLen(&empty, 0);
+                if (!res->bstrVal) return E_OUTOFMEMORY;
+            }
             return S_OK;
         }
         case 16: { /* FileVersion(path) */

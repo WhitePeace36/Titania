@@ -635,7 +635,7 @@ public:
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof *pcbRead)) return E_POINTER;
         if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
         ULONG total = 0;
-        uint8_t chunk[4096];
+        uint8_t chunk[2048];
         while (total < cb) {
             ULONG want = cb - total;
             if (want > sizeof chunk) want = sizeof chunk;
@@ -662,7 +662,7 @@ public:
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof *pcbWritten)) return E_POINTER;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
         if (cb) {
-            uint8_t sbuf[4096];
+            uint8_t sbuf[2048];
             tt::TryBuf bounce;
             const uint8_t *src = sbuf;
             if (cb <= sizeof sbuf) {
@@ -724,26 +724,35 @@ public:
         self.hold(this);
         uint64_t rd64 = 0, wr64 = 0;
         HRESULT hr = S_OK;
-        uint8_t chunk[4096];
-        while (rd64 < cb) {
-            uint64_t rem = cb - rd64;
-            ULONG want = rem > sizeof chunk ? (ULONG)sizeof chunk : (ULONG)rem;
-            ULONG got = 0;
-            {
-                tt::ScopedLock l(buf_->lock);
-                if (pos_ < buf_->sz) {
-                    uint64_t avail = buf_->sz - pos_;
-                    got = (ULONG)(want < avail ? want : avail);
-                    if (got) memcpy(chunk, buf_->ptr + pos_, got);
-                    pos_ += got;
+        if (cb > 0) {
+            const size_t cap = cb < 2048u ? (size_t)cb : 2048u;
+            uint8_t *gbuf = (uint8_t *)tt_heap_alloc(cap, false);
+            if (!gbuf) return E_OUTOFMEMORY;
+            tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); });
+            uint8_t chunk[2048];
+            while (rd64 < cb) {
+                uint64_t rem = cb - rd64;
+                ULONG want = rem > cap ? (ULONG)cap : (ULONG)rem;
+                ULONG got = 0;
+                {
+                    tt::ScopedLock l(buf_->lock);
+                    if (pos_ < buf_->sz) {
+                        uint64_t avail = buf_->sz - pos_;
+                        got = (ULONG)(want < avail ? want : avail);
+                        if (got) memcpy(chunk, buf_->ptr + pos_, got);
+                        pos_ += got;
+                    }
                 }
+                if (!got) break;
+                rd64 += got;
+                if (!tt_poke_copy(gbuf, chunk, got)) { hr = E_FAIL; break; }
+                ULONG wr = 0;
+                { tt::AppCall app; hr = dst->Write(gbuf, got, &wr); }
+                wr64 += wr;
+                if (hr < 0 || wr < got) break;
             }
-            if (!got) break;
-            rd64 += got;
-            ULONG wr = 0;
-            { tt::AppCall app; hr = dst->Write(chunk, got, &wr); }
-            wr64 += wr;
-            if (hr < 0 || wr < got) break;
+            gbuf_undo.end();
+            tt_heap_free(gbuf);
         }
         if (pcbRead) tt_poke_copy(pcbRead, &rd64, sizeof rd64);
         if (pcbWritten) tt_poke_copy(pcbWritten, &wr64, sizeof wr64);
@@ -850,17 +859,26 @@ public:
         AddRef();
         self.hold(this);
         uint64_t tot_r = 0, tot_w = 0;
-        uint8_t buf[8192];
-        while (tot_r < cb) {
-            ULONG chunk = (ULONG)((cb - tot_r) < sizeof buf ? (cb - tot_r) : sizeof buf);
-            ULONG got = 0;
-            HRESULT hr = Read(buf, chunk, &got);
-            if (hr < 0) return hr;
-            if (!got) break;
-            tot_r += got;
-            ULONG wr = 0;
-            { tt::AppCall app; hr = dst->Write(buf, got, &wr); }
-            tot_w += wr;
+        HRESULT hr = S_OK;
+        if (cb > 0) {
+            const size_t cap = cb < 8192u ? (size_t)cb : 8192u;
+            uint8_t *gbuf = (uint8_t *)tt_heap_alloc(cap, false);
+            if (!gbuf) return E_OUTOFMEMORY;
+            tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); });
+            while (tot_r < cb) {
+                ULONG chunk = (ULONG)((cb - tot_r) < cap ? (cb - tot_r) : cap);
+                ULONG got = 0;
+                hr = Read(gbuf, chunk, &got);
+                if (hr < 0) break;
+                if (!got) break;
+                tot_r += got;
+                ULONG wr = 0;
+                { tt::AppCall app; hr = dst->Write(gbuf, got, &wr); }
+                tot_w += wr;
+                if (hr < 0) break;
+            }
+            gbuf_undo.end();
+            tt_heap_free(gbuf);
             if (hr < 0) return hr;
         }
         if (pcbRead) tt_poke_copy(pcbRead, &tot_r, sizeof tot_r);
@@ -1704,18 +1722,24 @@ static HRESULT read_stream_all(IStream_ *st, tt::TryBuf &out, size_t limit = SIZ
 {
     if (!tt_probe_com_iface(st, 4, true)) return E_INVALIDARG;
     out = tt::TryBuf();
-    uint8_t buf[4096];
+    constexpr size_t kChunk = 4096u;
+    uint8_t *gbuf = (uint8_t *)tt_heap_alloc(kChunk, false);
+    if (!gbuf) return E_OUTOFMEMORY;
+    tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); });
+    HRESULT ret = S_OK;
     for (;;) {
         ULONG got = 0;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = st->Read(buf, sizeof buf, &got); }
-        if (hr < 0) return hr;
-        if (got > sizeof buf) return E_FAIL;
+        { tt::AppCall app; hr = st->Read(gbuf, (ULONG)kChunk, &got); }
+        if (hr < 0) { ret = hr; break; }
+        if (got > kChunk) { ret = E_FAIL; break; }
         if (!got) break;
-        if (got > limit - out.size()) return E_OUTOFMEMORY;
-        if (!out.append(buf, got)) return E_OUTOFMEMORY;
+        if (got > limit - out.size()) { ret = E_OUTOFMEMORY; break; }
+        if (!out.append(gbuf, got)) { ret = E_OUTOFMEMORY; break; }
     }
-    return S_OK;
+    gbuf_undo.end();
+    tt_heap_free(gbuf);
+    return ret;
 }
 
 static bool deflate_raw(const uint8_t *in, size_t in_len, int level, tt::TryBuf &out)
@@ -1727,7 +1751,7 @@ static bool deflate_raw(const uint8_t *in, size_t in_len, int level, tt::TryBuf 
     uint8_t dummy_in = 0;
     zs.next_in = in_len ? const_cast<Bytef *>(in) : &dummy_in;
     zs.avail_in = (uInt)in_len;
-    uint8_t chunk[8192];
+    uint8_t chunk[2048];
     int r = Z_OK;
     do {
         zs.next_out = chunk;
@@ -1750,7 +1774,7 @@ static bool inflate_raw(const uint8_t *in, size_t in_len, size_t expected_out, t
     uint8_t dummy = 0;
     zs.next_in = in_len ? const_cast<Bytef *>(in) : &dummy;
     zs.avail_in = (uInt)in_len;
-    uint8_t chunk[8192];
+    uint8_t chunk[2048];
     int r = Z_OK;
     for (;;) {
         zs.next_out = chunk;

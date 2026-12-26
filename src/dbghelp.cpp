@@ -499,12 +499,13 @@ bool read_remote_pe_hdr(HANDLE proc, DWORD64 base, DWORD *size_out, DWORD *ts_ou
 {
     if (!base || base > (DWORD64)(uintptr_t)-1) return false;
     DWORD saved_err = tt_get_last_error();
-    uint8_t hdr[4096];
+    std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
+    if (!hdr) return false;
     SIZE_T got = 0;
-    BOOL ok = tt_vm_read(proc, (const void *)(uintptr_t)base, hdr, sizeof hdr, &got, false);
+    BOOL ok = tt_vm_read(proc, (const void *)(uintptr_t)base, hdr.get(), 4096, &got, false);
     tt_set_last_error(saved_err);
     tt_pe_view pe{};
-    if ((!ok && got < 0x40u) || !tt_pe_parse(hdr, (size_t)got, &pe, false)) return false;
+    if ((!ok && got < 0x40u) || !tt_pe_parse(hdr.get(), (size_t)got, &pe, false)) return false;
     if (size_out && !*size_out && pe.size_of_image) *size_out = pe.size_of_image;
     if (ts_out) *ts_out = pe.timestamp;
     if (csum_out) *csum_out = pe.checksum;
@@ -673,8 +674,9 @@ void load_symbols(sym_process *p, module_info &mi)
                     (!nbytes || (names && tt_peek_copy(names.get(), (const void *)na, (size_t)nbytes))) &&
                     (!obytes || (ords && tt_peek_copy(ords.get(), (const void *)oa, (size_t)obytes)))) {
                     uint64_t lo = dir_rva, hi = (uint64_t)dir_rva + dir_sz;
-                    char nbuf[4096];
-                    for (DWORD i = 0; i < ed.NumberOfNames; i++) {
+                    constexpr size_t kNbufCap = 4096;
+                    std::unique_ptr<char[]> nbuf(new (std::nothrow) char[kNbufCap]);
+                    for (DWORD i = 0; nbuf && i < ed.NumberOfNames; i++) {
                         WORD ord = ords.get()[i];
                         if (ord >= ed.NumberOfFunctions) continue;
                         DWORD rva = funcs.get()[ord];
@@ -683,7 +685,7 @@ void load_symbols(sym_process *p, module_info &mi)
                         if (nrva >= mi.size) continue;
                         uintptr_t naddr = 0;
                         if (!tt::checked_add<uintptr_t>(b, nrva, &naddr)) continue;
-                        size_t max_n = std::min<size_t>(mi.size - nrva, sizeof(nbuf) - 1);
+                        size_t max_n = std::min<size_t>(mi.size - nrva, kNbufCap - 1);
                         max_n = std::min<size_t>(max_n, (size_t)(UINTPTR_MAX - naddr));
                         size_t len = 0;
                         bool ok_name = false;
@@ -694,7 +696,7 @@ void load_symbols(sym_process *p, module_info &mi)
                             nbuf[len++] = (char)ch;
                         }
                         if (!ok_name) continue;
-                        mi.syms.push_back({ mi.base + rva, std::string(nbuf, len) });
+                        mi.syms.push_back({ mi.base + rva, std::string(nbuf.get(), len) });
                     }
                 }
             }
@@ -2720,18 +2722,18 @@ bool parse_pdb_file(const char *unix_path, module_info &mi, HANDLE proc_handle)
                         const bool self_proc = is_self(proc_handle);
                         const bool real_remote = !self_proc && api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(proc_handle) != 0;
                         if (real_remote) {
-                            uint8_t hdr[4096];
+                            std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
                             tt_pe_view pev{};
                             SIZE_T got = 0;
                             DWORD saved_err = tt_get_last_error();
-                            BOOL rok = mi.base <= (DWORD64)UINTPTR_MAX &&
-                                tt_vm_read(proc_handle, (const void *)(uintptr_t)mi.base, hdr, sizeof hdr, &got, false) &&
+                            BOOL rok = hdr && mi.base <= (DWORD64)UINTPTR_MAX &&
+                                tt_vm_read(proc_handle, (const void *)(uintptr_t)mi.base, hdr.get(), 4096, &got, false) &&
                                 got >= 1024;
                             tt_set_last_error(saved_err);
-                            if (rok && tt_pe_parse(hdr, got, &pev, true)) {
+                            if (rok && tt_pe_parse(hdr.get(), got, &pev, true)) {
                                 for (uint16_t si = 0; si < pev.num_sections; si++) {
                                     IMAGE_SECTION_HEADER sh = {};
-                                    memcpy(&sh, hdr + pev.sections_off + (size_t)si * sizeof sh, sizeof sh);
+                                    memcpy(&sh, hdr.get() + pev.sections_off + (size_t)si * sizeof sh, sizeof sh);
                                     sec_rvas.push_back(sh.VirtualAddress);
                                 }
                             }
@@ -3000,18 +3002,18 @@ void load_pdb(sym_process *p, module_info &mi)
                     !tt_peek_copy(&dd, (const void *)ent_addr, sizeof dd)) break;
                 if (dd.Type == 2 /* CODEVIEW */ && dd.AddressOfRawData && dd.SizeOfData > 24 && dd.SizeOfData < 4096) {
                     uintptr_t cv_addr = 0, cv_end = 0;
-                    uint8_t cv[4096];
-                    if (tt::checked_add<uintptr_t>(b, dd.AddressOfRawData, &cv_addr) &&
+                    std::unique_ptr<uint8_t[]> cv(new (std::nothrow) uint8_t[dd.SizeOfData]);
+                    if (cv && tt::checked_add<uintptr_t>(b, dd.AddressOfRawData, &cv_addr) &&
                         tt::checked_add<uintptr_t>(cv_addr, dd.SizeOfData, &cv_end) &&
-                        tt_peek_copy(cv, (const void *)cv_addr, dd.SizeOfData) &&
-                        memcmp(cv, "RSDS", 4) == 0) {
+                        tt_peek_copy(cv.get(), (const void *)cv_addr, dd.SizeOfData) &&
+                        memcmp(cv.get(), "RSDS", 4) == 0) {
                         has_rsds = true;
-                        memcpy(rsds_guid, cv + 4, 16);
-                        memcpy(&rsds_age, cv + 20, 4);
+                        memcpy(rsds_guid, cv.get() + 4, 16);
+                        memcpy(&rsds_age, cv.get() + 20, 4);
                         size_t max_n = dd.SizeOfData - 24;
-                        const void *nul = memchr(cv + 24, 0, max_n);
-                        size_t plen = nul ? (size_t)((const uint8_t *)nul - (cv + 24)) : max_n;
-                        add_rsds_cands(std::string((const char *)(cv + 24), plen));
+                        const void *nul = memchr(cv.get() + 24, 0, max_n);
+                        size_t plen = nul ? (size_t)((const uint8_t *)nul - (cv.get() + 24)) : max_n;
+                        add_rsds_cands(std::string((const char *)(cv.get() + 24), plen));
                         break;
                     }
                 }
@@ -3678,37 +3680,37 @@ static bool read_pe_file_debug_info(const char *unix_path, DWORD *out_ts, DWORD 
             if (sig_only_mode && (dd.SizeOfData <= 24 || dd.SizeOfData >= 4096)) continue;
             uint32_t take = std::min<uint32_t>(dd.SizeOfData, 4096u);
             if (take < 16) continue;
-            uint8_t cv[4096];
-            if (!tt_pread_all(f.fd, cv, take, dd.PointerToRawData)) continue;
-            if (take >= 24 && memcmp(cv, "RSDS", 4) == 0) {
-                if (out_pdb_guid) memcpy(out_pdb_guid, cv + 4, 16);
-                if (out_pdb_age) memcpy(out_pdb_age, cv + 20, 4);
+            std::unique_ptr<uint8_t[]> cv(new (std::nothrow) uint8_t[take]);
+            if (!cv || !tt_pread_all(f.fd, cv.get(), take, dd.PointerToRawData)) continue;
+            if (take >= 24 && memcmp(cv.get(), "RSDS", 4) == 0) {
+                if (out_pdb_guid) memcpy(out_pdb_guid, cv.get() + 4, 16);
+                if (out_pdb_age) memcpy(out_pdb_age, cv.get() + 20, 4);
                 if (out_pdb_name) {
-                    const char *ns = (const char *)(cv + 24);
+                    const char *ns = (const char *)(cv.get() + 24);
                     out_pdb_name->assign(ns, strnlen(ns, take - 24));
                 }
                 if (out_has_rsds) *out_has_rsds = true;
                 if (sig_only_mode) break;
-            } else if (!sig_only_mode && memcmp(cv, "NB10", 4) == 0) {
+            } else if (!sig_only_mode && memcmp(cv.get(), "NB10", 4) == 0) {
                 if (out_has_nb10) *out_has_nb10 = true;
-                if (out_pdb_sig) memcpy(out_pdb_sig, cv + 8, 4);
-                if (out_pdb_age) memcpy(out_pdb_age, cv + 12, 4);
+                if (out_pdb_sig) memcpy(out_pdb_sig, cv.get() + 8, 4);
+                if (out_pdb_age) memcpy(out_pdb_age, cv.get() + 12, 4);
                 if (out_pdb_name) {
-                    const char *ns = (const char *)(cv + 16);
+                    const char *ns = (const char *)(cv.get() + 16);
                     out_pdb_name->assign(ns, strnlen(ns, take - 16));
                 }
             }
         } else if (!sig_only_mode && dd.Type == 4 /* MISC */ && stripped && out_dbg_name && out_dbg_name->empty() && dd.SizeOfData > 12) {
             uint32_t take = std::min<uint32_t>(dd.SizeOfData, 4096u);
-            uint8_t misc[4096];
-            if (!tt_pread_all(f.fd, misc, take, dd.PointerToRawData)) continue;
+            std::unique_ptr<uint8_t[]> misc(new (std::nothrow) uint8_t[take]);
+            if (!misc || !tt_pread_all(f.fd, misc.get(), take, dd.PointerToRawData)) continue;
             uint32_t mtype = 0, mlen = 0;
-            memcpy(&mtype, misc, 4);
-            memcpy(&mlen, misc + 4, 4);
+            memcpy(&mtype, misc.get(), 4);
+            memcpy(&mlen, misc.get() + 4, 4);
             uint8_t unicode = misc[8];
             if (mtype == 1 && !unicode && mlen <= dd.SizeOfData && mlen > 12) {
                 uint32_t ncap = std::min(mlen, take) - 12u;
-                const char *ns = (const char *)(misc + 12);
+                const char *ns = (const char *)(misc.get() + 12);
                 out_dbg_name->assign(ns, strnlen(ns, ncap));
             }
         }
@@ -5295,22 +5297,22 @@ static bool read_dbg_file_info(const char *unix_path, DWORD *out_ts, DWORD *out_
                 if (dtype != 2 /* CODEVIEW */ || !praw || (uint64_t)praw > f.size || (uint64_t)dsz > f.size - praw) continue;
                 uint32_t take = std::min<uint32_t>(dsz, 4096u);
                 if (take < 16) continue;
-                uint8_t cv[4096];
-                if (!tt_pread_all(f.fd, cv, take, praw)) continue;
-                if (take >= 24 && memcmp(cv, "RSDS", 4) == 0) {
+                std::unique_ptr<uint8_t[]> cv(new (std::nothrow) uint8_t[take]);
+                if (!cv || !tt_pread_all(f.fd, cv.get(), take, praw)) continue;
+                if (take >= 24 && memcmp(cv.get(), "RSDS", 4) == 0) {
                     if (out_has_rsds) *out_has_rsds = true;
-                    if (out_guid) memcpy(out_guid, cv + 4, 16);
-                    if (out_age) memcpy(out_age, cv + 20, 4);
+                    if (out_guid) memcpy(out_guid, cv.get() + 4, 16);
+                    if (out_age) memcpy(out_age, cv.get() + 20, 4);
                     if (out_pdb_name) {
-                        const char *ns = (const char *)(cv + 24);
+                        const char *ns = (const char *)(cv.get() + 24);
                         out_pdb_name->assign(ns, strnlen(ns, take - 24));
                     }
-                } else if (memcmp(cv, "NB10", 4) == 0) {
+                } else if (memcmp(cv.get(), "NB10", 4) == 0) {
                     if (out_has_nb10) *out_has_nb10 = true;
-                    if (out_sig) memcpy(out_sig, cv + 8, 4);
-                    if (out_age) memcpy(out_age, cv + 12, 4);
+                    if (out_sig) memcpy(out_sig, cv.get() + 8, 4);
+                    if (out_age) memcpy(out_age, cv.get() + 12, 4);
                     if (out_pdb_name) {
-                        const char *ns = (const char *)(cv + 16);
+                        const char *ns = (const char *)(cv.get() + 16);
                         out_pdb_name->assign(ns, strnlen(ns, take - 16));
                     }
                 }
@@ -5806,14 +5808,15 @@ bool read_remote_pe_view(HANDLE process, read_mem_t rd, DWORD64 base, uint8_t hd
 }
 bool remote_addr_in_code_section(HANDLE process, read_mem_t rd, DWORD64 base, DWORD64 addr)
 {
-    uint8_t hdr[4096];
+    std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
+    if (!hdr) return false;
     tt_pe_view pe{};
-    if (!read_remote_pe_view(process, rd, base, hdr, pe, true) || addr < base) return false;
+    if (!read_remote_pe_view(process, rd, base, hdr.get(), pe, true) || addr < base) return false;
     DWORD64 rva = addr - base;
     if (pe.size_of_image && rva >= pe.size_of_image) return false;
     for (uint16_t i = 0; i < pe.num_sections; i++) {
         IMAGE_SECTION_HEADER sh;
-        memcpy(&sh, hdr + pe.sections_off + (size_t)i * sizeof sh, sizeof sh);
+        memcpy(&sh, hdr.get() + pe.sections_off + (size_t)i * sizeof sh, sizeof sh);
         if (!(sh.Characteristics & 0x20000020u)) continue;
         DWORD vsz = sh.VirtualSize ? sh.VirtualSize : sh.SizeOfRawData;
         if (rva >= sh.VirtualAddress && rva < (DWORD64)sh.VirtualAddress + vsz) return true;
@@ -6044,9 +6047,10 @@ bool remote_virtual_unwind(HANDLE process, read_mem_t rd, DWORD64 base, DWORD64 
 #ifdef __x86_64__
 static bool remote_lookup_rf(HANDLE process, read_mem_t rd, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *out)
 {
-    uint8_t hdr[4096];
+    std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
+    if (!hdr) return false;
     tt_pe_view pe{};
-    if (!read_remote_pe_view(process, rd, base, hdr, pe, false) || !pe.is_pe64 || pc < base) return false;
+    if (!read_remote_pe_view(process, rd, base, hdr.get(), pe, false) || !pe.is_pe64 || pc < base) return false;
     DWORD64 limit = pe.size_of_image ? (DWORD64)pe.size_of_image : 0x100000000ULL;
     if (pc - base >= limit) return false;
     uint32_t pdata_rva = 0, pdata_sz = 0;
@@ -6691,10 +6695,10 @@ void read_stack(thread_dump &t, ULONG64 sp, ULONG64 base)
     if (!len) return;
     t.stack_lo = lo;
     t.stack.drop_front(t.stack.size());
-    uint8_t pg[4096];
+    uint8_t pg[1024];
     ULONG64 ok = 0;
     while (ok < len) {
-        size_t chunk = (size_t)std::min<ULONG64>(len - ok, 4096 - ((lo + ok) & 4095));
+        size_t chunk = (size_t)std::min<ULONG64>(len - ok, std::min<ULONG64>(sizeof pg, 4096 - ((lo + ok) & 4095)));
         const void *src = (const void *)(uintptr_t)(lo + ok);
 #if defined(__SANITIZE_ADDRESS__)
         if (!tt_mem_readable(src, chunk)) break;
@@ -6723,15 +6727,15 @@ void read_stack_remote(HANDLE p, thread_dump &t, ULONG64 sp, ULONG64 base)
     if (!len) return;
     t.stack_lo = lo;
     t.stack.drop_front(t.stack.size());
-    uint8_t pg[4096];
+    uint8_t pg[1024];
     ULONG64 ok = 0;
     while (ok < len) {
-        size_t chunk = (size_t)std::min<ULONG64>(len - ok, 4096 - ((lo + ok) & 4095));
+        size_t chunk = (size_t)std::min<ULONG64>(len - ok, std::min<ULONG64>(sizeof pg, 4096 - ((lo + ok) & 4095)));
         if (!rread(p, lo + ok, pg, chunk) || !t.stack.append(pg, chunk)) break;
         ok += chunk;
     }
 }
-void remote_threads(HANDLE p, DWORD pid, std::vector<thread_dump> &out)
+[[gnu::noinline]] void remote_threads(HANDLE p, DWORD pid, std::vector<thread_dump> &out)
 {
     if (p && p != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(p)) return;
     typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
@@ -6888,26 +6892,50 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         tt::AppCall app;
         return cb_fn(cb_param, &in, &out);
     };
+    struct CbBuf { MINIDUMP_CALLBACK_INPUT_ in; MINIDUMP_CALLBACK_OUTPUT_ out; };
+    DbgGuestBuf cb_guest;
+    CbBuf *cb_buf = nullptr;
+    auto reset_cb = [&]() { memset(cb_buf, 0, sizeof *cb_buf); };
     if (cb_fn) {
-        MINIDUMP_CALLBACK_INPUT_ in = {}; MINIDUMP_CALLBACK_OUTPUT_ out = {};
-        invoke_cb(16 /* IsProcessSnapshotCallback */, 0, process, in, out);
-        in = {}; out = {};
-        invoke_cb(17 /* VmStartCallback */, 0, process, in, out);
-        in = {}; out = {};
-        invoke_cb(7 /* WriteKernelMinidumpCallback */, 0, nullptr, in, out);
-        in = {}; out = {}; out.Status = (LONG)0x80004001u /* E_NOTIMPL */;
-        invoke_cb(11 /* IoStartCallback */, 0, nullptr, in, out);
-        in = {}; out = {};
-        invoke_cb(15 /* SecondaryFlagsCallback */, pid, process, in, out);
-        in = {}; out = {};
-        invoke_cb(6 /* CancelCallback */, pid, process, in, out);
-        if (out.Cancel) return fail(1223 /* ERROR_CANCELLED */);
+        cb_buf = (CbBuf *)cb_guest.reserve(sizeof(CbBuf));
+        if (!cb_buf) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        reset_cb();
+        invoke_cb(16 /* IsProcessSnapshotCallback */, 0, process, cb_buf->in, cb_buf->out);
+        reset_cb();
+        invoke_cb(17 /* VmStartCallback */, 0, process, cb_buf->in, cb_buf->out);
+        reset_cb();
+        invoke_cb(7 /* WriteKernelMinidumpCallback */, 0, nullptr, cb_buf->in, cb_buf->out);
+        reset_cb(); cb_buf->out.Status = (LONG)0x80004001u /* E_NOTIMPL */;
+        invoke_cb(11 /* IoStartCallback */, 0, nullptr, cb_buf->in, cb_buf->out);
+        reset_cb();
+        invoke_cb(15 /* SecondaryFlagsCallback */, pid, process, cb_buf->in, cb_buf->out);
+        reset_cb();
+        invoke_cb(6 /* CancelCallback */, pid, process, cb_buf->in, cb_buf->out);
+        if (cb_buf->out.Cancel) return fail(1223 /* ERROR_CANCELLED */);
     }
+    struct user_stream_snap { ULONG32 type = 0; MsfBuf data; };
+    struct md_state {
+        alignas(16) CONTEXT exc_ctx = {};
+        alignas(16) CONTEXT tmp_ctx = {};
+        EXCEPTION_RECORD exc_rec = {};
+        thread_dump tmp_thr = {};
+        uint8_t cv_buf[4096];
+        user_stream_snap *user_streams = nullptr;
+        size_t user_stream_cnt = 0;
+        std::vector<thread_dump> threads;
+        std::vector<module_dump> modules;
+        std::vector<module_dump> kept_mods;
+        std::vector<thread_dump> kept_threads;
+        std::basic_string<WCHAR> tmp_wname;
+        ~md_state() { delete[] user_streams; }
+    };
+    UnwindBox<md_state> md_box;
+    if (!md_box) return fail(ERROR_NOT_ENOUGH_MEMORY);
     /* Snapshot guest exception info and user streams upfront (probed, single-read, overflow-safe). */
     bool has_exc = false;
     MINIDUMP_EXCEPTION_INFORMATION_ exc_snap = {};
-    EXCEPTION_RECORD exc_rec = {};
-    alignas(16) CONTEXT exc_ctx = {};
+    EXCEPTION_RECORD &exc_rec = md_box->exc_rec;
+    CONTEXT &exc_ctx = md_box->exc_ctx;
     const EXCEPTION_RECORD *exc_recp = nullptr; const CONTEXT *exc_ctxp = nullptr;
     if (exc) {
         if (!tt_mem_readable(exc, sizeof exc_snap)) return fail(ERROR_INVALID_PARAMETER_);
@@ -6937,19 +6965,6 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             }
         }
     }
-    struct user_stream_snap { ULONG32 type = 0; MsfBuf data; };
-    struct md_state {
-        user_stream_snap *user_streams = nullptr;
-        size_t user_stream_cnt = 0;
-        std::vector<thread_dump> threads;
-        std::vector<module_dump> modules;
-        std::vector<module_dump> kept_mods;
-        std::vector<thread_dump> kept_threads;
-        std::basic_string<WCHAR> tmp_wname;
-        ~md_state() { delete[] user_streams; }
-    };
-    UnwindBox<md_state> md_box;
-    if (!md_box) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (user) {
         if (!tt_mem_readable(user, sizeof(*user))) return fail(ERROR_INVALID_PARAMETER_);
         MINIDUMP_USER_STREAM_INFORMATION_ ui = {};
@@ -7005,7 +7020,8 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
         typedef DWORD (WINAPI *sr_t)(HANDLE);
         for (DWORD id : ids) {
-            thread_dump t = {}; t.id = id;
+            thread_dump &t = md_box->tmp_thr;
+            t = thread_dump(); t.id = id;
             struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR p, tid, aff; LONG pr, bpr; } tbi = {};
             HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, id);
             if (!h) continue;
@@ -7030,13 +7046,15 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             ULONG64 stack_base = 0;
             if (id == self_tid) {
                 stack_base = read_stack_base(tbi.TebBaseAddress);
-                alignas(16) CONTEXT c = {};
+                CONTEXT &c = md_box->tmp_ctx;
+                memset(&c, 0, sizeof c);
                 c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;
                 tt_capture_context_self(&c);
                 c.ContextFlags |= TT_64 ? 0x10001Fu : 0x1003Fu;     /* CONTEXT_ALL */
                 t.ctx = c;
             } else {
-                alignas(16) CONTEXT c = {};
+                CONTEXT &c = md_box->tmp_ctx;
+                memset(&c, 0, sizeof c);
                 c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;          /* CONTEXT_ALL */
                 if (api<sr_t>("kernel32", "SuspendThread")(h) == (DWORD)-1) { tt_handle_close(h); continue; }
                 bool got = tt_nt_get_context_thread_internal(h, &c) == 0;
@@ -7086,7 +7104,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                         !tt_peek_copy(&dd, (const void *)ent_addr, sizeof dd)) break;
                     if (dd.Type == 2 /* CODEVIEW */ && dd.AddressOfRawData && dd.SizeOfData > 0 && dd.SizeOfData < 4096) {
                         uintptr_t cv_addr = 0, cv_end = 0;
-                        uint8_t cv[4096];
+                        uint8_t *cv = md_box->cv_buf;
                         if (tt::checked_add<uintptr_t>(b, dd.AddressOfRawData, &cv_addr) &&
                             tt::checked_add<uintptr_t>(cv_addr, dd.SizeOfData, &cv_end) &&
                             tt_peek_copy(cv, (const void *)cv_addr, dd.SizeOfData)) {
@@ -7108,10 +7126,10 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         auto &kept_mods = md_box->kept_mods;
         DbgGuestBuf g_fullpath, g_cv;
         for (module_dump &m : modules) {
-            MINIDUMP_CALLBACK_INPUT_ in = {}; MINIDUMP_CALLBACK_OUTPUT_ out = {};
-            in.IncludeModule.BaseOfImage = m.base;
-            out.ModuleWriteFlags = mod_flags;
-            if (!invoke_cb(4 /* IncludeModuleCallback */, pid, process, in, out)) continue;
+            reset_cb();
+            cb_buf->in.IncludeModule.BaseOfImage = m.base;
+            cb_buf->out.ModuleWriteFlags = mod_flags;
+            if (!invoke_cb(4 /* IncludeModuleCallback */, pid, process, cb_buf->in, cb_buf->out)) continue;
             { tt::U16 wname(m.name.c_str()); md_box->tmp_wname = wname.c_str() ? wname.c_str() : (const WCHAR *)u""; }
             WCHAR *g_fp = g_fullpath.copy_w(md_box->tmp_wname.c_str());
             if (!g_fp) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -7120,40 +7138,40 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                 g_cvp = g_cv.copy_bytes(m.cv.data(), m.cv.size());
                 if (!g_cvp) return fail(ERROR_NOT_ENOUGH_MEMORY);
             }
-            in = {}; out = {};
-            in.Module.FullPath = g_fp;
-            in.Module.BaseOfImage = m.base;
-            in.Module.SizeOfImage = m.size;
-            in.Module.CheckSum = m.checksum;
-            in.Module.TimeDateStamp = m.stamp;
-            in.Module.CvRecord = g_cvp;
-            in.Module.SizeOfCvRecord = (ULONG)m.cv.size();
-            out.ModuleWriteFlags = mod_flags;
-            if (!invoke_cb(0 /* ModuleCallback */, pid, process, in, out)) continue;
+            reset_cb();
+            cb_buf->in.Module.FullPath = g_fp;
+            cb_buf->in.Module.BaseOfImage = m.base;
+            cb_buf->in.Module.SizeOfImage = m.size;
+            cb_buf->in.Module.CheckSum = m.checksum;
+            cb_buf->in.Module.TimeDateStamp = m.stamp;
+            cb_buf->in.Module.CvRecord = g_cvp;
+            cb_buf->in.Module.SizeOfCvRecord = (ULONG)m.cv.size();
+            cb_buf->out.ModuleWriteFlags = mod_flags;
+            if (!invoke_cb(0 /* ModuleCallback */, pid, process, cb_buf->in, cb_buf->out)) continue;
             kept_mods.push_back(std::move(m));
         }
         modules = std::move(kept_mods);
         auto &kept_threads = md_box->kept_threads;
         for (thread_dump &t : threads) {
-            MINIDUMP_CALLBACK_INPUT_ in = {}; MINIDUMP_CALLBACK_OUTPUT_ out = {};
-            in.IncludeThread.ThreadId = t.id;
-            out.ThreadWriteFlags = thr_flags;
-            if (!invoke_cb(3 /* IncludeThreadCallback */, pid, process, in, out)) continue;
-            in = {}; out = {};
-            in.Thread.ThreadId = t.id;
-            memcpy(in.Thread.Context, &t.ctx, sizeof(CONTEXT));
-            in.Thread.SizeOfContext = sizeof(CONTEXT);
-            in.Thread.StackBase = t.stack_lo;
-            in.Thread.StackEnd = t.stack_lo + t.stack.size();
-            out.ThreadWriteFlags = thr_flags;
-            if (!invoke_cb(1 /* ThreadCallback */, pid, process, in, out)) continue;
+            reset_cb();
+            cb_buf->in.IncludeThread.ThreadId = t.id;
+            cb_buf->out.ThreadWriteFlags = thr_flags;
+            if (!invoke_cb(3 /* IncludeThreadCallback */, pid, process, cb_buf->in, cb_buf->out)) continue;
+            reset_cb();
+            cb_buf->in.Thread.ThreadId = t.id;
+            memcpy(cb_buf->in.Thread.Context, &t.ctx, sizeof(CONTEXT));
+            cb_buf->in.Thread.SizeOfContext = sizeof(CONTEXT);
+            cb_buf->in.Thread.StackBase = t.stack_lo;
+            cb_buf->in.Thread.StackEnd = t.stack_lo + t.stack.size();
+            cb_buf->out.ThreadWriteFlags = thr_flags;
+            if (!invoke_cb(1 /* ThreadCallback */, pid, process, cb_buf->in, cb_buf->out)) continue;
             kept_threads.push_back(std::move(t));
         }
         threads = std::move(kept_threads);
-        MINIDUMP_CALLBACK_INPUT_ in = {}; MINIDUMP_CALLBACK_OUTPUT_ out = {};
-        invoke_cb(5 /* MemoryCallback */, pid, process, in, out);
-        in = {}; out = {};
-        invoke_cb(9 /* RemoveMemoryCallback */, pid, process, in, out);
+        reset_cb();
+        invoke_cb(5 /* MemoryCallback */, pid, process, cb_buf->in, cb_buf->out);
+        reset_cb();
+        invoke_cb(9 /* RemoveMemoryCallback */, pid, process, cb_buf->in, cb_buf->out);
     }
     dump_writer w;
     MD_HEADER hdr = { 0x504D444D /* "MDMP" */, 0xA793, 0, 0, 0, (ULONG32)time(nullptr), (ULONG64)(ULONG32)type };

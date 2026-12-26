@@ -299,12 +299,15 @@ static void put_reg(Pidl &b, const GUID &g, uint8_t type)
     if (type >= 0x70) b[at + 3] = 0x80;
     memcpy(&b[b.size() - 16], &g, 16);
 }
-static void put_url(Pidl &b, const wstr &url)
+static bool put_url(Pidl &b, const wstr &url)
 {
+    if (url.size() > 0x7FF8u) return false;   /* 16-bit SHITEMID cb wire limit */
     size_t at = b.size(), cb = 6 + (url.size() + 1) * 2;
+    if (cb > 0xFFFFu || at + cb + 2 > 0xFFFFu) return false;
     b.resize(at + cb, 0);
     b[at] = (uint8_t)cb; b[at + 1] = (uint8_t)(cb >> 8); b[at + 2] = 0x61; b[at + 3] = 0x80;
     memcpy(&b[at + 6], url.data(), url.size() * 2);
+    return true;
 }
 static void put_end(Pidl &b) { b.push_back(0); b.push_back(0); }
 static void put_virtual(Pidl &b, const Virtual &v)
@@ -412,7 +415,7 @@ static Pidl path_list(const wstr &given, int dir, bool *found)
     for (WCHAR &c : p) if (c == u'/') c = u'\\';
     p = drive_root(p);
     if (found) *found = false;
-    if (p.empty() || p.size() > 0x2000) return Pidl();
+    if (p.empty()) return Pidl();
     DWORD size = 0;
     uint64_t wtime = 0;
     if (dir < 0) {
@@ -434,7 +437,9 @@ static Pidl path_list(const wstr &given, int dir, bool *found)
     size_t e = p.find(u'\\', 2);
     if (e != wstr::npos) e = p.find(u'\\', e + 1);
     wstr share = p.substr(0, e);
+    if (share.size() > 0x7FF8u) return Pidl();   /* 16-bit SHITEMID cb wire limit */
     size_t at = b.size(), cb = 6 + (share.size() + 1) * 2;
+    if (cb > 0xFFFFu || at + cb + 2 > 0xFFFFu) return Pidl();
     b.resize(at + cb, 0);
     b[at] = (uint8_t)cb; b[at + 1] = (uint8_t)(cb >> 8); b[at + 2] = 0xC3; b[at + 3] = 1;
     memcpy(&b[at + 6], share.data(), share.size() * 2);
@@ -442,7 +447,10 @@ static Pidl path_list(const wstr &given, int dir, bool *found)
         size_t n = p.find(u'\\', e);
         if (n != e) {
             bool last = n == wstr::npos || n + 1 >= p.size();
-            Pidl f = tt_lnk_file_item(p.substr(e, n == wstr::npos ? n : n - e), last ? dir : true, last ? size : 0, last ? wtime : 0);
+            wstr seg = p.substr(e, n == wstr::npos ? n : n - e);
+            if (seg.size() > 0x7FF0u) return Pidl();
+            Pidl f = tt_lnk_file_item(seg, last ? dir : true, last ? size : 0, last ? wtime : 0);
+            if (f.empty() || b.size() + f.size() + 2 > 0xFFFFu) return Pidl();
             b.insert(b.end(), f.begin(), f.end());
         }
         e = n;
@@ -911,7 +919,7 @@ HRESULT parse_absolute(const wstr &name, void *pbc, Pidl &out)
     wstr p = drive_root(name);
     if (is_url(p)) {
         out.clear();
-        put_url(out, p);
+        if (!put_url(out, p)) return E_INVALIDARG;
         put_end(out);
         return S_OK;
     }

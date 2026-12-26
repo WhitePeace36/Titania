@@ -1316,11 +1316,11 @@ static uint64_t read_proc_starttime(pid_t pid)
     return strtoull(p, nullptr, 10);
 }
 
-static bool idle_dir_path(char *out, size_t cap)
+static bool idle_dir_path(std::string &out)
 {
-    char base[PATH_MAX];
-    if (!tt_shared_run_dir("idle", base, sizeof base)) return false;
-    if (snprintf(out, cap, "%s", base) >= (int)cap) return false;
+    std::unique_ptr<char[]> base(new (std::nothrow) char[PATH_MAX]);
+    if (!base || !tt_shared_run_dir("idle", base.get(), PATH_MAX)) return false;
+    out.assign(base.get());
     return true;
 }
 
@@ -1343,13 +1343,14 @@ static tt_idle_shm *idle_shm_ensure(void)
     if (__builtin_expect(p != nullptr, 1)) return p;
     tt::ScopedLock lk(idle_init_lock);
     if (idle_shm_ptr) return idle_shm_ptr;
-    char dir[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX];
-    if (!idle_dir_path(dir, sizeof dir)) return nullptr;
+    std::string dir;
+    if (!idle_dir_path(dir)) return nullptr;
     pid_t me = (pid_t)tt_self_pid();
-    if (snprintf(path, sizeof path, "%s/%d", dir, (int)me) >= (int)sizeof path) return nullptr;
-    if (snprintf(tmp, sizeof tmp, "%s/.tmp.%d.%u", dir, (int)me, ++idle_tmp_seq) >= (int)sizeof tmp) return nullptr;
-    unlink(tmp);
-    int fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    std::string path = dir + "/" + std::to_string((int)me);
+    std::string tmp = dir + "/.tmp." + std::to_string((int)me) + "." + std::to_string(++idle_tmp_seq);
+    if (path.size() >= sizeof idle_shm_path || tmp.size() >= PATH_MAX) return nullptr;
+    unlink(tmp.c_str());
+    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return nullptr;
     uint8_t init_buf[64] = {};
     tt_idle_shm init_s = {};
@@ -1357,13 +1358,13 @@ static tt_idle_shm *idle_shm_ensure(void)
     init_s.pid = (uint32_t)me;
     init_s.start_time = read_proc_starttime(me);
     memcpy(init_buf, &init_s, sizeof init_s);
-    if (!tt_pwrite_all(fd, init_buf, sizeof init_buf, 0)) { close(fd); unlink(tmp); return nullptr; }
+    if (!tt_pwrite_all(fd, init_buf, sizeof init_buf, 0)) { close(fd); unlink(tmp.c_str()); return nullptr; }
     void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) { close(fd); unlink(tmp); return nullptr; }
-    if (rename(tmp, path) != 0) { munmap(m, 4096); close(fd); unlink(tmp); return nullptr; }
+    if (m == MAP_FAILED) { close(fd); unlink(tmp.c_str()); return nullptr; }
+    if (rename(tmp.c_str(), path.c_str()) != 0) { munmap(m, 4096); close(fd); unlink(tmp.c_str()); return nullptr; }
     auto *s = (tt_idle_shm *)m;
     __atomic_store_n(&idle_shm_fd, fd, __ATOMIC_RELEASE);
-    snprintf(idle_shm_path, sizeof idle_shm_path, "%s", path);
+    snprintf(idle_shm_path, sizeof idle_shm_path, "%s", path.c_str());
     atexit(idle_shm_cleanup);
     __atomic_store_n(&idle_shm_ptr, s, __ATOMIC_RELEASE);
     return s;
@@ -1422,11 +1423,10 @@ WINAPI __attribute__((noinline)) void tt_user32::idle_peek_got_msg(void)
     if (s) __atomic_store_n(&s->last_peek_100ns, 0, __ATOMIC_RELEASE);
 }
 
-static bool target_is_idle(const char *dir, pid_t pid, uint64_t start_time)
+static bool target_is_idle(const std::string &dir, pid_t pid, uint64_t start_time)
 {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof path, "%s/%d", dir, (int)pid) >= (int)sizeof path) return false;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    std::string path = dir + "/" + std::to_string((int)pid);
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     tt_idle_shm s = {};
     bool ok = tt_pread_all(fd, &s, sizeof s, 0);
@@ -1469,13 +1469,13 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
     }
-    char dir[PATH_MAX];
-    if (!idle_dir_path(dir, sizeof dir)) return WAIT_TIMEOUT;
+    std::string dir;
+    if (!idle_dir_path(dir)) return WAIT_TIMEOUT;
     if (target_is_idle(dir, pid, start_time)) return 0;
     if (ms == 0) return WAIT_TIMEOUT;
 
     int ifd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    int wd = ifd >= 0 ? inotify_add_watch(ifd, dir, IN_CREATE | IN_MODIFY | IN_MOVED_TO) : -1;
+    int wd = ifd >= 0 ? inotify_add_watch(ifd, dir.c_str(), IN_CREATE | IN_MODIFY | IN_MOVED_TO) : -1;
     int pfd = o->u.process.pidfd;
     bool own_pfd = false;
     if (pfd < 0) {

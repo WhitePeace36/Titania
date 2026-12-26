@@ -12,6 +12,8 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -153,18 +155,20 @@ static WINAPI HRESULT tt_TranslateURLA(const char *pcszURL, DWORD dwInFlags, cha
     if (dwInFlags & TRANSLATEURL_FL_USE_DEFAULT_PROTOCOL_) apply_flags |= URL_APPLY_DEFAULT_;
     if (!apply_flags) return S_FALSE;
 
-    char out_buf[4160] = {};
-    DWORD cch = sizeof(out_buf);
+    constexpr DWORD kOutCap = 4160;
+    std::unique_ptr<char[]> out_buf(new (std::nothrow) char[kOutCap]());
+    if (!out_buf) return E_OUTOFMEMORY;
+    DWORD cch = kOutCap;
     auto uas = URL_API("shlwapi", UrlApplySchemeA, HRESULT, const char *, char *, DWORD *, DWORD);
     if (!uas) return E_FAIL;
-    HRESULT hr = uas(url.c_str(), out_buf, &cch, apply_flags);
+    HRESULT hr = uas(url.c_str(), out_buf.get(), &cch, apply_flags);
     if (hr == S_FALSE) return S_FALSE;
     if (hr < 0) return hr;
 
-    size_t len = strlen(out_buf);
+    size_t len = strlen(out_buf.get());
     char *copy = (char *)tt_LocalAlloc(0 /* LMEM_FIXED */, len + 1);
     if (!copy) return E_OUTOFMEMORY;
-    memcpy(copy, out_buf, len + 1);
+    memcpy(copy, out_buf.get(), len + 1);
     *ppszTranslatedURL = copy;
     return S_OK;
 }
@@ -181,18 +185,20 @@ static WINAPI HRESULT tt_TranslateURLW(const WCHAR *pcszURL, DWORD dwInFlags, WC
     if (dwInFlags & TRANSLATEURL_FL_USE_DEFAULT_PROTOCOL_) apply_flags |= URL_APPLY_DEFAULT_;
     if (!apply_flags) return S_FALSE;
 
-    WCHAR out_buf[4160] = {};
-    DWORD cch = 4160;
+    constexpr DWORD kOutCap = 4160;
+    std::unique_ptr<WCHAR[]> out_buf(new (std::nothrow) WCHAR[kOutCap]());
+    if (!out_buf) return E_OUTOFMEMORY;
+    DWORD cch = kOutCap;
     auto uas = URL_API("shlwapi", UrlApplySchemeW, HRESULT, const WCHAR *, WCHAR *, DWORD *, DWORD);
     if (!uas) return E_FAIL;
-    HRESULT hr = uas(url.c_str(), out_buf, &cch, apply_flags);
+    HRESULT hr = uas(url.c_str(), out_buf.get(), &cch, apply_flags);
     if (hr == S_FALSE) return S_FALSE;
     if (hr < 0) return hr;
 
-    size_t len = tt_wcslen(out_buf);
+    size_t len = tt_wcslen(out_buf.get());
     WCHAR *copy = (WCHAR *)tt_LocalAlloc(0 /* LMEM_FIXED */, (len + 1) * sizeof(WCHAR));
     if (!copy) return E_OUTOFMEMORY;
-    memcpy(copy, out_buf, (len + 1) * sizeof(WCHAR));
+    memcpy(copy, out_buf.get(), (len + 1) * sizeof(WCHAR));
     *ppszTranslatedURL = copy;
     return S_OK;
 }

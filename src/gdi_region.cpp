@@ -197,7 +197,7 @@ static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *count
     if (!pts || !counts || n <= 0 || (mode != 1 && mode != 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (n > MAX_POLY_RGN_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!tt_mem_readable(counts, (size_t)n * sizeof(INT))) return nullptr;
-    tt::guest_array<int, 256> cnt((size_t)n);   /* read once: a racing program thread must not grow them after the check */
+    tt::guest_array<int, 64> cnt((size_t)n);   /* read once: a racing program thread must not grow them after the check */
     if (!cnt.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!cnt.read(counts, (size_t)n)) return nullptr;
     long long total = 0;
@@ -205,12 +205,12 @@ static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *count
     if (total < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (total > MAX_POLY_RGN_VERTS) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (!tt_mem_readable(pts, (size_t)total * sizeof(POINT))) return nullptr;
-    tt::guest_array<double, 256> x((size_t)total), y((size_t)total);
+    tt::guest_array<double, 64> x((size_t)total), y((size_t)total);
     if (!x.p || !y.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     bool outside = false;   /* points beyond Windows' 27-bit coordinate space give an empty region */
-    POINT pbuf[256];
+    POINT pbuf[64];
     for (long long off = 0; off < total; ) {
-        size_t k = (size_t)std::min<long long>(256, total - off);
+        size_t k = (size_t)std::min<long long>(64, total - off);
         if (!tt_peek_copy(pbuf, pts + off, k * sizeof(POINT))) return nullptr;
         for (size_t j = 0; j < k; j++) {
             double px = pbuf[j].x, py = pbuf[j].y;
@@ -341,7 +341,7 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
     DWORD n = hdr.nCount;
     if (n > (1u << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (n && !tt_mem_readable(rc, (size_t)n * sizeof(RECT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    tt::guest_array<RECT> rects(n);
+    tt::guest_array<RECT, 64> rects(n);
     if (!rects.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (n) memcpy(rects.p, rc, (size_t)n * sizeof(RECT));
     gdi_region *g = new_region();
@@ -368,7 +368,7 @@ static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void
         }
         ok = gdi_region_from_spans(&g->r, boxes);
     } else {
-        tt::guest_array<pixman_box32_t> boxes(n);
+        tt::guest_array<pixman_box32_t, 64> boxes(n);
         if (!boxes.p) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         size_t nboxes = 0;
         for (DWORD i = 0; i < n; i++) {

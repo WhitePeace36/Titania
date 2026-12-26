@@ -574,24 +574,35 @@ public:
         if (NumSamples && (!pSamples || !tt_mem_readable(pSamples, (size_t)NumSamples * sizeof(*pSamples))))
             return E_POINTER;
         if (NumSamples > max_substreams_ + 1) return E_INVALIDARG;
-        DXVA2_VideoSample_ samples[64];
-        if (NumSamples) memcpy(samples, pSamples, (size_t)NumSamples * sizeof(*pSamples));
+        if (!NumSamples) return S_OK;
+        DXVA2_VideoSample_ *samples = (DXVA2_VideoSample_ *)malloc((size_t)NumSamples * sizeof(*pSamples));
+        if (!samples) return E_OUTOFMEMORY;
+        tt::UnwindUndo samples_undo(samples, free);
+        memcpy(samples, pSamples, (size_t)NumSamples * sizeof(*pSamples));
         for (UINT i = 0; i < NumSamples; i++) {
-            if (!samples[i].SrcSurface || !probe_com_unk(samples[i].SrcSurface)) return E_INVALIDARG;
+            if (!samples[i].SrcSurface || !probe_com_unk(samples[i].SrcSurface)) {
+                samples_undo.end();
+                free(samples);
+                return E_INVALIDARG;
+            }
         }
+        HRESULT ret = S_OK;
         if (tt_probe_com_slots(d3d_dev_, { 34 }, false)) {
             tt::CallRefs self; AddRef(); self.hold(this);
             for (UINT i = 0; i < NumSamples; i++) {
+                RECT src_r = samples[i].SrcRect, dst_r = samples[i].DstRect;
                 HRESULT hr;
                 {
                     tt::AppCall app;
-                    hr = d3d9_stretch_rect(d3d_dev_, samples[i].SrcSurface, &samples[i].SrcRect,
-                                           pRenderTarget, &samples[i].DstRect, 2 /* D3DTEXF_LINEAR */);
+                    hr = d3d9_stretch_rect(d3d_dev_, samples[i].SrcSurface, &src_r,
+                                           pRenderTarget, &dst_r, 2 /* D3DTEXF_LINEAR */);
                 }
-                if (hr < 0) return hr;
+                if (hr < 0) { ret = hr; break; }
             }
         }
-        return S_OK;
+        samples_undo.end();
+        free(samples);
+        return ret;
     }
 };
 
