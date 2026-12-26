@@ -861,24 +861,6 @@ WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR nam
 {
     return open_section_u8(file_map_to_section_access(access), inherit != 0, name);
 }
-/* Internal section creation/open with atomic tracked access rights (ntdll_vm.cpp: NtCreateSection{,Ex},
- * NtOpenSection, CreateFileMapping2). Sets tracked access before handle table publication (B7). */
-HANDLE tt_create_section_mapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCWSTR name, DWORD access, bool file_map_mask)
-{
-    char *a = tt_w2u(name, -1);
-    DWORD raw = file_map_mask ? file_map_to_section_access(access) : access;
-    DWORD tracked = tt_section_access(raw) | (raw & 0x01000000u) | TT_ACCESS_TRACKED_;
-    HANDLE h = create_file_mapping_u8(file, sa, prot, hi, lo, a, tracked, false, raw);
-    free(a);
-    return h;
-}
-HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name)
-{
-    char *u = name ? tt_w2u(name, -1) : NULL;
-    HANDLE h = open_section_u8(access, inherit, u);
-    free(u);
-    return h;
-}
 static bool probe_wname_u8(LPCWSTR n, char **out_u8, size_t *out_len, DWORD fault_err)
 {
     *out_u8 = NULL;
@@ -904,6 +886,26 @@ static bool probe_wname_u8(LPCWSTR n, char **out_u8, size_t *out_len, DWORD faul
     *out_u8 = u;
     *out_len = len;
     return true;
+}
+/* Internal section creation/open with atomic tracked access rights (ntdll_vm.cpp: NtCreateSection{,Ex},
+ * NtOpenSection, CreateFileMapping2). Sets tracked access before handle table publication (B7). */
+HANDLE tt_create_section_mapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCWSTR name, DWORD access, bool file_map_mask)
+{
+    char *a = NULL;
+    size_t len = 0;
+    if (!probe_wname_u8(name, &a, &len, ERROR_NOACCESS)) return NULL;
+    DWORD raw = file_map_mask ? file_map_to_section_access(access) : access;
+    DWORD tracked = tt_section_access(raw) | (raw & 0x01000000u) | TT_ACCESS_TRACKED_;
+    HANDLE h = create_file_mapping_u8(file, sa, prot, hi, lo, a, tracked, false, raw);
+    free(a);
+    return h;
+}
+HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name)
+{
+    char *u = name ? tt_w2u(name, -1) : NULL;
+    HANDLE h = open_section_u8(access, inherit, u);
+    free(u);
+    return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n)
 {

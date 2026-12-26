@@ -1195,7 +1195,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->https_to_http = h->redirect_policy == 2;
     r->refused_is_answer = true;
     r->max_redirects = (long)h->max_redirects;
-    DWORD mc = (h->max_conns != 0xffffffffu && (!s || s->max_conns == 0xffffffffu)) ? h->max_conns : (s ? s->max_conns : h->max_conns);
+    DWORD mc = s ? s->max_conns : h->max_conns;
     r->max_conns = (mc && mc != 0xffffffffu) ? mc : 0;
     r->secure_protocols = s ? s->secure_protocols : h->secure_protocols;
     r->cookies = !(h->disabled & 1);

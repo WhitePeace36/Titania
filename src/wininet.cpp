@@ -1661,11 +1661,12 @@ static DWORD write_piece(inet *h, const void *buf, DWORD n, DWORD *written)
     long sm = (h->send_ms > 0 && h->data_send_ms > 0) ? std::min(h->send_ms, h->data_send_ms)
             : (h->data_send_ms > 0 ? h->data_send_ms : (h->send_ms > 0 ? h->send_ms : 0));
     const bool ok = tt_http_write(h->req, buf, n, sm, &why);
-    if (ok) tt_poke(written, n);
+    const bool poke_ok = !ok || tt_poke(written, n);
     pthread_mutex_lock(&h->mu);
     h->io_leave();
     pthread_mutex_unlock(&h->mu);
     if (!ok) return why == TT_HTTP_OK ? (DWORD)ERROR_NOT_ENOUGH_MEMORY : map_err(why);
+    if (!poke_ok) return (DWORD)ERROR_INVALID_PARAMETER;
     DWORD sent = n;
     notify(h, 31 /* REQUEST_SENT */, &sent, sizeof sent);
     return 0;
@@ -1927,7 +1928,8 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
         tt_http_err herr = tt_http_get_err(hp->req);
         bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED;
         DWORD dk = (k >= 0) ? (DWORD)k : 0;
-        if (!cancelled && k >= 0 && tt_mem_writable(b, sizeof *b)) b->dwBufferLength = dk;
+        bool poke_ok = true;
+        if (!cancelled && k >= 0) poke_ok = tt_poke(&b->dwBufferLength, dk);
 
         pthread_mutex_lock(&hp->mu);
         hp->io_leave();
@@ -1938,6 +1940,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
             DWORD err = map_err(herr);
             return err ? err : (DWORD)ERROR_INVALID_PARAMETER;
         }
+        if (!poke_ok) return (DWORD)ERROR_INVALID_PARAMETER;
         if (hp->async && !__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE))
             notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
         return (DWORD)0;
@@ -1959,14 +1962,14 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
             return FALSE;
         }
         if ((h->io_closing || h->data_closing) && !h->data_eof) {
-            if (avail) *avail = 0;
             pthread_mutex_unlock(&h->mu);
+            if (avail) tt_poke(avail, (DWORD)0);
             tt_set_last_error(h->kind == K_FTP_FILE ? ERROR_FTP_DROPPED : ERROR_GOPHER_DATA_ERROR);
             return FALSE;
         }
         if (h->data_eof || h->data_fd < 0) {
-            if (avail) *avail = 0;
             pthread_mutex_unlock(&h->mu);
+            if (avail && !tt_poke(avail, (DWORD)0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             return TRUE;
         }
         int dfd = h->data_fd;
@@ -4567,59 +4570,59 @@ struct GopherFindDataW {
     WCHAR Locator[GOPHER_LOC_MAX + 1];
 };
 
-template <class C> void fill_ftp_find(const FtpFindItem &it, void *dst)
+template <class C> bool fill_ftp_find(const FtpFindItem &it, void *dst)
 {
     if constexpr (std::is_same_v<C, char>) {
-        auto *fd = (Win32FindDataA *)dst;
-        memset(fd, 0, sizeof *fd);
-        fd->dwFileAttributes = it.attrs;
-        fd->ftLastWriteTime = it.mtime;
-        fd->nFileSizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
-        fd->nFileSizeHigh = (DWORD)(it.size >> 32);
+        Win32FindDataA fd{};
+        fd.dwFileAttributes = it.attrs;
+        fd.ftLastWriteTime = it.mtime;
+        fd.nFileSizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
+        fd.nFileSizeHigh = (DWORD)(it.size >> 32);
         std::string a = ua8(it.name);
         size_t n = std::min(a.size(), (size_t)MAX_PATH - 1);
-        if (n) memcpy(fd->cFileName, a.data(), n);
-        fd->cFileName[n] = 0;
+        if (n) memcpy(fd.cFileName, a.data(), n);
+        fd.cFileName[n] = 0;
+        return tt_poke_copy(dst, &fd, sizeof fd);
     } else {
-        auto *fd = (Win32FindDataW *)dst;
-        memset(fd, 0, sizeof *fd);
-        fd->dwFileAttributes = it.attrs;
-        fd->ftLastWriteTime = it.mtime;
-        fd->nFileSizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
-        fd->nFileSizeHigh = (DWORD)(it.size >> 32);
+        Win32FindDataW fd{};
+        fd.dwFileAttributes = it.attrs;
+        fd.ftLastWriteTime = it.mtime;
+        fd.nFileSizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
+        fd.nFileSizeHigh = (DWORD)(it.size >> 32);
         std::vector<WCHAR> w = utf8_to_w(it.name);
         size_t n = std::min(w.size(), (size_t)MAX_PATH - 1);
-        if (n) memcpy(fd->cFileName, w.data(), n * sizeof(WCHAR));
-        fd->cFileName[n] = 0;
+        if (n) memcpy(fd.cFileName, w.data(), n * sizeof(WCHAR));
+        fd.cFileName[n] = 0;
+        return tt_poke_copy(dst, &fd, sizeof fd);
     }
 }
 
-template <class C> void fill_gopher_find(const GopherFindItem &it, void *dst)
+template <class C> bool fill_gopher_find(const GopherFindItem &it, void *dst)
 {
     if constexpr (std::is_same_v<C, char>) {
-        auto *gd = (GopherFindDataA *)dst;
-        memset(gd, 0, sizeof *gd);
+        GopherFindDataA gd{};
         std::string d = ua8(it.display), l = ua8(it.locator);
         size_t dn = std::min(d.size(), GOPHER_DISP_MAX);
-        if (dn) memcpy(gd->DisplayString, d.data(), dn);
-        gd->GopherType = it.gopher_type;
-        gd->SizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
-        gd->SizeHigh = (DWORD)(it.size >> 32);
-        gd->LastModificationTime = it.mtime;
+        if (dn) memcpy(gd.DisplayString, d.data(), dn);
+        gd.GopherType = it.gopher_type;
+        gd.SizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
+        gd.SizeHigh = (DWORD)(it.size >> 32);
+        gd.LastModificationTime = it.mtime;
         size_t ln = std::min(l.size(), GOPHER_LOC_MAX);
-        if (ln) memcpy(gd->Locator, l.data(), ln);
+        if (ln) memcpy(gd.Locator, l.data(), ln);
+        return tt_poke_copy(dst, &gd, sizeof gd);
     } else {
-        auto *gd = (GopherFindDataW *)dst;
-        memset(gd, 0, sizeof *gd);
+        GopherFindDataW gd{};
         std::vector<WCHAR> dw = utf8_to_w(it.display), lw = utf8_to_w(it.locator);
         size_t dn = std::min(dw.size(), GOPHER_DISP_MAX);
-        if (dn) memcpy(gd->DisplayString, dw.data(), dn * sizeof(WCHAR));
-        gd->GopherType = it.gopher_type;
-        gd->SizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
-        gd->SizeHigh = (DWORD)(it.size >> 32);
-        gd->LastModificationTime = it.mtime;
+        if (dn) memcpy(gd.DisplayString, dw.data(), dn * sizeof(WCHAR));
+        gd.GopherType = it.gopher_type;
+        gd.SizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
+        gd.SizeHigh = (DWORD)(it.size >> 32);
+        gd.LastModificationTime = it.mtime;
         size_t ln = std::min(lw.size(), GOPHER_LOC_MAX);
-        if (ln) memcpy(gd->Locator, lw.data(), ln * sizeof(WCHAR));
+        if (ln) memcpy(gd.Locator, lw.data(), ln * sizeof(WCHAR));
+        return tt_poke_copy(dst, &gd, sizeof gd);
     }
 }
 
@@ -4706,7 +4709,11 @@ template <class C> BOOL ftp_get_cwd_impl(HANDLE c, C *buf, DWORD *len)
 {
     href ch = get_ftp_connect(c);
     if (!ch) return FALSE;
-    if (!len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cap = 0;
+    if (!len || !tt_mem_writable(len, sizeof *len) || !tt_peek_copy(&cap, len, sizeof cap)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     FtpCtrlLease lease;
     if (!lease.acquire(ch.get())) return FALSE;
     std::string rep;
@@ -4731,21 +4738,29 @@ template <class C> BOOL ftp_get_cwd_impl(HANDLE c, C *buf, DWORD *len)
     if constexpr (std::is_same_v<C, char>) {
         std::string a = ua8(cwd);
         size_t need = a.size() + 1;
-        if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(buf, a.c_str(), need);
-        *len = (DWORD)a.size();
+        if (!buf || cap < need) {
+            tt_set_last_error(tt_poke(len, (DWORD)need) ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!tt_poke_copy(buf, a.c_str(), need) || !tt_poke(len, (DWORD)a.size())) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     } else {
         std::vector<WCHAR> w = utf8_to_w(cwd);
         size_t need = w.size() + 1;
         /* Per MSDN for FtpGetCurrentDirectoryW, input/success length is in TCHARs,
          * while on ERROR_INSUFFICIENT_BUFFER the required size is reported in bytes. */
-        if (!buf || *len < need) { *len = (DWORD)(need * sizeof(WCHAR)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_mem_writable(buf, need * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!w.empty()) memcpy(buf, w.data(), w.size() * sizeof(WCHAR));
-        buf[w.size()] = 0;
-        *len = (DWORD)w.size();
+        if (!buf || cap < need) {
+            tt_set_last_error(tt_poke(len, (DWORD)(need * sizeof(WCHAR))) ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        w.push_back(0);
+        if (!tt_poke_copy(buf, w.data(), need * sizeof(WCHAR)) || !tt_poke(len, (DWORD)(need - 1))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     }
 }
@@ -4856,7 +4871,7 @@ template <class C> HANDLE ftp_find_first_impl(HANDLE c, const std::string &searc
         tt_set_last_error(ERROR_NO_MORE_ITEMS);
         return nullptr;
     }
-    fill_ftp_find<C>(items[0], find_data);
+    if (!fill_ftp_find<C>(items[0], find_data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     href fh = create(K_FTP_FIND, ch.get(), ctx);
     if (!fh) return nullptr;
     fh->ftp_items = std::move(items);
@@ -5212,7 +5227,7 @@ template <class C> static BOOL internet_find_next_impl(HANDLE hfind, void *find_
         }
         FtpFindItem item = h->ftp_items[h->find_pos++];
         pthread_mutex_unlock(&h->mu);
-        fill_ftp_find<C>(item, find_data);
+        if (!fill_ftp_find<C>(item, find_data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
     if (h->kind == K_GOPHER_FIND) {
@@ -5226,7 +5241,7 @@ template <class C> static BOOL internet_find_next_impl(HANDLE hfind, void *find_
         }
         GopherFindItem item = h->gopher_items[h->find_pos++];
         pthread_mutex_unlock(&h->mu);
-        fill_gopher_find<C>(item, find_data);
+        if (!fill_gopher_find<C>(item, find_data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
     tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
@@ -5418,7 +5433,7 @@ template <class C> HANDLE gopher_find_first_impl(HANDLE c, const std::string &lo
         pos = nl + 1;
     }
     if (items.empty()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return nullptr; }
-    fill_gopher_find<C>(items[0], find_data);
+    if (!fill_gopher_find<C>(items[0], find_data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     href fh = create(K_GOPHER_FIND, ch.get(), ctx);
     if (!fh) return nullptr;
     fh->gopher_items = std::move(items);

@@ -361,6 +361,66 @@ static void test_h16f7_winhttp_max_conns(void)
     CHECK(cls[0].ok && cls[1].ok && cls[2].ok && srv.handled == 3, "H16F-7 all 3 requests ok (%d,%d,%d handled=%ld)",
           cls[0].ok, cls[1].ok, cls[2].ok, srv.handled);
     CHECK(srv.max_active == 1, "H16F-7 max_active=%ld expected 1 (WINHTTP_OPTION_MAX_CONNS_PER_SERVER ignored)", srv.max_active);
+
+    /* R1 #3: session reset to unlimited (0xffffffff) must take effect on already-opened request handles */
+    memset(&srv, 0, sizeof(srv));
+    al = sizeof(a);
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    srv.listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    bind(srv.listen_sock, (struct sockaddr *)&a, al);
+    listen(srv.listen_sock, 8);
+    getsockname(srv.listen_sock, (struct sockaddr *)&a, &al);
+    sth = CreateThread(NULL, 0, slot_accept_thread, &srv, 0, NULL);
+
+    sess = WinHttpOpen(L"h16f7r1", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    limit = 1;
+    CHECK(sess && WinHttpSetOption(sess, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &limit, sizeof(limit)), "H16F-7 R1 set=1");
+    HINTERNET conns[3], reqs[3];
+    for (int i = 0; i < 3; i++) {
+        conns[i] = WinHttpConnect(sess, L"127.0.0.1", ntohs(a.sin_port), 0);
+        reqs[i] = WinHttpOpenRequest(conns[i], L"GET", L"/slot2", NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    }
+    DWORD unlim = 0xffffffffu;
+    CHECK(WinHttpSetOption(sess, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &unlim, sizeof(unlim)), "H16F-7 R1 reset=unlim");
+    go_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    struct { HINTERNET req; HANDLE go_ev; BOOL ok; } pre[3];
+    for (int i = 0; i < 3; i++) {
+        pre[i].req = reqs[i]; pre[i].go_ev = go_ev; pre[i].ok = FALSE;
+    }
+    /* Reuse slot_client_thread? Inline tiny send helper via CreateThread */
+    /* Send on pre-opened req handles using helper below */
+    extern DWORD WINAPI preopen_req_thread(void *);
+    for (int i = 0; i < 3; i++) cths[i] = CreateThread(NULL, 0, preopen_req_thread, &pre[i], 0, NULL);
+    SetEvent(go_ev);
+    WaitForMultipleObjects(3, cths, TRUE, 5000);
+    for (int i = 0; i < 3; i++) {
+        CloseHandle(cths[i]);
+        WinHttpCloseHandle(reqs[i]);
+        WinHttpCloseHandle(conns[i]);
+    }
+    CloseHandle(go_ev);
+    WinHttpCloseHandle(sess);
+    WaitForSingleObject(sth, 5000);
+    CloseHandle(sth);
+    closesocket(srv.listen_sock);
+    CHECK(pre[0].ok && pre[1].ok && pre[2].ok && srv.handled == 3, "H16F-7 R1 pre-opened ok (%d,%d,%d)", pre[0].ok, pre[1].ok, pre[2].ok);
+    CHECK(srv.max_active >= 2, "H16F-7 R1 reset to unlimited stuck at max_active=%ld", srv.max_active);
+}
+
+typedef struct { HINTERNET req; HANDLE go_ev; BOOL ok; } PreOpenReq;
+DWORD WINAPI preopen_req_thread(void *arg)
+{
+    PreOpenReq *p = (PreOpenReq *)arg;
+    WaitForSingleObject(p->go_ev, 3000);
+    if (WinHttpSendRequest(p->req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(p->req, NULL)) {
+        char b[16]; DWORD got = 0;
+        WinHttpReadData(p->req, b, sizeof(b), &got);
+        p->ok = (got == 2);
+    }
+    return 0;
 }
 
 /* ============================================================================
@@ -371,7 +431,7 @@ typedef struct {
     SOCKET ctrl_listen;
     HANDLE ev_data_accepted;
     HANDLE ev_release_data;
-    int mode; /* 0 = RETR (read/avail), 1 = STOR (write) */
+    int mode; /* 0 = RETR (read/avail), 1 = STOR (write), 2 = PWD (GetCwd), 3 = LIST (FindFirst) */
 } FtpServer;
 
 static DWORD WINAPI ftp_server_thread(void *arg)
@@ -382,6 +442,7 @@ static DWORD WINAPI ftp_server_thread(void *arg)
     send(ctrl, "220 h16ftp ready\r\n", 18, 0);
 
     SOCKET data_listen = INVALID_SOCKET;
+    int pwd_seen = 0;
     char buf[512];
     for (;;) {
         int k = recv(ctrl, buf, sizeof(buf) - 1, 0);
@@ -430,6 +491,27 @@ static DWORD WINAPI ftp_server_thread(void *arg)
             }
             send(ctrl, "226 Done\r\n", 10, 0);
             break;
+        } else if (!strncmp(buf, "PWD", 3)) {
+            pwd_seen++;
+            if (s->mode == 2 && pwd_seen >= 2) {
+                SetEvent(s->ev_data_accepted);
+                WaitForSingleObject(s->ev_release_data, 3000);
+                send(ctrl, "257 \"/h16dir\"\r\n", 15, 0);
+                break;
+            }
+            send(ctrl, "257 \"/\"\r\n", 9, 0);
+        } else if (!strncmp(buf, "LIST", 4)) {
+            send(ctrl, "150 Opening list\r\n", 18, 0);
+            SOCKET dc = accept(data_listen, NULL, NULL);
+            if (dc != INVALID_SOCKET) {
+                SetEvent(s->ev_data_accepted);
+                WaitForSingleObject(s->ev_release_data, 3000);
+                const char *ls = "-rw-r--r-- 1 u g 10 Jan 01 00:00 a.txt\r\n";
+                send(dc, ls, (int)strlen(ls), 0);
+                closesocket(dc);
+            }
+            send(ctrl, "226 Done\r\n", 10, 0);
+            break;
         } else {
             send(ctrl, "200 ok\r\n", 8, 0);
         }
@@ -463,6 +545,143 @@ typedef BOOL (WINAPI *pInternetQueryDataAvailable_t)(HINTERNET, LPDWORD, DWORD, 
 typedef BOOL (WINAPI *pInternetReadFile_t)(HINTERNET, LPVOID, DWORD, LPDWORD);
 typedef BOOL (WINAPI *pInternetWriteFile_t)(HINTERNET, LPCVOID, DWORD, LPDWORD);
 typedef BOOL (WINAPI *pInternetCloseHandle_t)(HINTERNET);
+typedef BOOL (WINAPI *pFtpGetCurrentDirectoryA_t)(HINTERNET, LPSTR, LPDWORD);
+typedef HINTERNET (WINAPI *pFtpFindFirstFileA_t)(HINTERNET, LPCSTR, LPWIN32_FIND_DATAA, DWORD, DWORD_PTR);
+typedef HINTERNET (WINAPI *pHttpOpenRequestA_t)(HINTERNET, LPCSTR, LPCSTR, LPCSTR, LPCSTR, LPCSTR *, DWORD, DWORD_PTR);
+typedef BOOL (WINAPI *pHttpSendRequestA_t)(HINTERNET, LPCSTR, DWORD, LPVOID, DWORD);
+typedef struct {
+    DWORD dwStructSize;
+    void *Next;
+    LPCSTR lpcszHeader;
+    DWORD dwHeadersLength;
+    DWORD dwHeadersTotal;
+    LPVOID lpvBuffer;
+    DWORD dwBufferLength;
+    DWORD dwBufferTotal;
+    DWORD dwOffsetLow;
+    DWORD dwOffsetHigh;
+} MY_INTERNET_BUFFERSA;
+typedef BOOL (WINAPI *pInternetReadFileExA_t)(HINTERNET, MY_INTERNET_BUFFERSA *, DWORD, DWORD_PTR);
+
+typedef struct {
+    SOCKET listen_sock;
+    HANDLE ev_hdr_sent;
+    HANDLE ev_send_body;
+} SlowBodySrv;
+
+static DWORD WINAPI slow_body_server(void *arg)
+{
+    SlowBodySrv *s = (SlowBodySrv *)arg;
+    SOCKET c = accept(s->listen_sock, NULL, NULL);
+    if (c == INVALID_SOCKET) return 1;
+    char req[1024];
+    recv(c, req, sizeof(req), 0);
+    const char *hdr = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n";
+    send(c, hdr, (int)strlen(hdr), 0);
+    SetEvent(s->ev_hdr_sent);
+    WaitForSingleObject(s->ev_send_body, 3000);
+    send(c, "BODY1234", 8, 0);
+    closesocket(c);
+    return 0;
+}
+
+static void test_r1_wininet_postblock_siblings(void)
+{
+    HMODULE hwi = LoadLibraryA("wininet.dll");
+    pInternetOpenA_t pInternetOpenA = hwi ? (pInternetOpenA_t)(void *)GetProcAddress(hwi, "InternetOpenA") : NULL;
+    pInternetConnectA_t pInternetConnectA = hwi ? (pInternetConnectA_t)(void *)GetProcAddress(hwi, "InternetConnectA") : NULL;
+    pInternetCloseHandle_t pInternetCloseHandle = hwi ? (pInternetCloseHandle_t)(void *)GetProcAddress(hwi, "InternetCloseHandle") : NULL;
+    pFtpGetCurrentDirectoryA_t pFtpGetCwd = hwi ? (pFtpGetCurrentDirectoryA_t)(void *)GetProcAddress(hwi, "FtpGetCurrentDirectoryA") : NULL;
+    pFtpFindFirstFileA_t pFtpFindFirst = hwi ? (pFtpFindFirstFileA_t)(void *)GetProcAddress(hwi, "FtpFindFirstFileA") : NULL;
+    pHttpOpenRequestA_t pHttpOpenReq = hwi ? (pHttpOpenRequestA_t)(void *)GetProcAddress(hwi, "HttpOpenRequestA") : NULL;
+    pHttpSendRequestA_t pHttpSendReq = hwi ? (pHttpSendRequestA_t)(void *)GetProcAddress(hwi, "HttpSendRequestA") : NULL;
+    pInternetReadFileExA_t pReadEx = hwi ? (pInternetReadFileExA_t)(void *)GetProcAddress(hwi, "InternetReadFileExA") : NULL;
+    if (!pInternetOpenA || !pInternetConnectA || !pInternetCloseHandle || !pFtpGetCwd || !pFtpFindFirst || !pHttpOpenReq || !pHttpSendReq || !pReadEx) {
+        CHECK(0, "R1 wininet exports missing");
+        return;
+    }
+
+    /* 1. InternetReadFileExA HTTP blocking path: VirtualProtect(ib_page, PAGE_NOACCESS) while blocked */
+    SlowBodySrv hs;
+    memset(&hs, 0, sizeof(hs));
+    hs.ev_hdr_sent = CreateEventA(NULL, TRUE, FALSE, NULL);
+    hs.ev_send_body = CreateEventA(NULL, TRUE, FALSE, NULL);
+    struct sockaddr_in a; int al = sizeof(a);
+    memset(&a, 0, sizeof(a)); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    hs.listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    bind(hs.listen_sock, (struct sockaddr *)&a, al); listen(hs.listen_sock, 2); getsockname(hs.listen_sock, (struct sockaddr *)&a, &al);
+    HANDLE hth = CreateThread(NULL, 0, slow_body_server, &hs, 0, NULL);
+
+    MY_INTERNET_BUFFERSA *ib = (MY_INTERNET_BUFFERSA *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    char body_buf[32];
+    memset(ib, 0, sizeof(*ib));
+    ib->dwStructSize = sizeof(*ib);
+    ib->lpvBuffer = body_buf;
+    ib->dwBufferLength = sizeof(body_buf);
+
+    HINTERNET hi = pInternetOpenA("h16r1", 1, NULL, NULL, 0);
+    HINTERNET hc = hi ? pInternetConnectA(hi, "127.0.0.1", ntohs(a.sin_port), NULL, NULL, 3 /* HTTP */, 0, 0) : NULL;
+    HINTERNET hr = hc ? pHttpOpenReq(hc, "GET", "/slow", NULL, NULL, NULL, 0x80000000u /* RELOAD */, 0) : NULL;
+    if (hr && pHttpSendReq(hr, NULL, 0, NULL, 0)) {
+        ProtectCtx pc = { hs.ev_hdr_sent, hs.ev_send_body, ib };
+        HANDLE pth = CreateThread(NULL, 0, protect_page_thread, &pc, 0, NULL);
+        BOOL ok = pReadEx(hr, ib, 0, 0);
+        DWORD gle = GetLastError();
+        CHECK(!ok && gle == ERROR_INVALID_PARAMETER, "R1 #1 InternetReadFileExA post-block NOACCESS: ok=%d gle=%lu", ok, gle);
+        WaitForSingleObject(pth, 3000);
+        CloseHandle(pth);
+    } else {
+        CHECK(0, "R1 #1 HttpSendRequestA failed");
+    }
+    if (hr) pInternetCloseHandle(hr);
+    if (hc) pInternetCloseHandle(hc);
+    if (hi) pInternetCloseHandle(hi);
+    SetEvent(hs.ev_send_body);
+    WaitForSingleObject(hth, 3000); CloseHandle(hth);
+    closesocket(hs.listen_sock); CloseHandle(hs.ev_hdr_sent); CloseHandle(hs.ev_send_body);
+    VirtualFree(ib, 0, MEM_RELEASE);
+
+    /* 2. FtpGetCurrentDirectoryA post-block NOACCESS on len/buf */
+    for (int mode = 0; mode < 2; mode++) {
+        FtpServer srv;
+        memset(&srv, 0, sizeof(srv));
+        srv.mode = (mode == 0) ? 2 : 3;
+        srv.ev_data_accepted = CreateEventA(NULL, TRUE, FALSE, NULL);
+        srv.ev_release_data = CreateEventA(NULL, TRUE, FALSE, NULL);
+        al = sizeof(a); memset(&a, 0, sizeof(a)); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        srv.ctrl_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        bind(srv.ctrl_listen, (struct sockaddr *)&a, al); listen(srv.ctrl_listen, 2); getsockname(srv.ctrl_listen, (struct sockaddr *)&a, &al);
+        HANDLE sth = CreateThread(NULL, 0, ftp_server_thread, &srv, 0, NULL);
+        void *page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+
+        hi = pInternetOpenA("h16r1ftp", 1, NULL, NULL, 0);
+        hc = hi ? pInternetConnectA(hi, "127.0.0.1", ntohs(a.sin_port), "anon", "anon", 1, 0x08000000u, 0) : NULL;
+        CHECK(hc != NULL, "R1 #2 FTP connect mode=%d", mode);
+        if (hc) {
+            ProtectCtx pc = { srv.ev_data_accepted, srv.ev_release_data, page };
+            HANDLE pth = CreateThread(NULL, 0, protect_page_thread, &pc, 0, NULL);
+            if (mode == 0) {
+                DWORD *plen = (DWORD *)page;
+                *plen = 64;
+                char cwd[64];
+                BOOL ok = pFtpGetCwd(hc, cwd, plen);
+                CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER, "R1 #2 FtpGetCurrentDirectoryA post-block NOACCESS: ok=%d gle=%lu", ok, GetLastError());
+            } else {
+                HINTERNET hf = pFtpFindFirst(hc, "*", (LPWIN32_FIND_DATAA)page, 0x80000000u, 0);
+                CHECK(hf == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "R1 #2 FtpFindFirstFileA post-block NOACCESS: hf=%p gle=%lu", hf, GetLastError());
+                if (hf) pInternetCloseHandle(hf);
+            }
+            WaitForSingleObject(pth, 3000);
+            CloseHandle(pth);
+            pInternetCloseHandle(hc);
+        }
+        if (hi) pInternetCloseHandle(hi);
+        SetEvent(srv.ev_release_data);
+        WaitForSingleObject(sth, 3000); CloseHandle(sth);
+        closesocket(srv.ctrl_listen); CloseHandle(srv.ev_data_accepted); CloseHandle(srv.ev_release_data);
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+}
 
 static void run_ftp_postblock_case(int which) /* 0=QueryDataAvail, 1=ReadFile, 2=WriteFile */
 {
@@ -993,6 +1212,24 @@ static void test_h16f3_h16f14_file_map(void)
     hbad = OpenFileMappingW(FILE_MAP_READ, FALSE, (LPCWSTR)na);
     CHECK(hbad == NULL && GetLastError() == ERROR_NOACCESS,
           "H16F-14 OpenFileMappingW(NOACCESS): h=%p gle=%lu expected NULL/998", hbad, GetLastError());
+
+    /* R1 #4: CreateFileMapping2 must probe guest lpName (not fault in raw tt_w2u) */
+    typedef HANDLE (WINAPI *pCreateFileMapping2_t)(HANDLE, SECURITY_ATTRIBUTES *, ULONG, ULONG, ULONG, ULONG64, PCWSTR, void *, ULONG);
+    HMODULE hkb = GetModuleHandleA("kernelbase.dll");
+    pCreateFileMapping2_t pCfm2 = hkb ? (pCreateFileMapping2_t)(void *)GetProcAddress(hkb, "CreateFileMapping2") : NULL;
+    CHECK(pCfm2 != NULL, "R1 #4 CreateFileMapping2 export");
+    if (pCfm2) {
+        SetLastError(0);
+        hbad = pCfm2(INVALID_HANDLE_VALUE, NULL, FILE_MAP_READ | FILE_MAP_WRITE, PAGE_READWRITE, SEC_COMMIT, 4096,
+                     (PCWSTR)(uintptr_t)0x1234, NULL, 0);
+        CHECK(hbad == NULL && GetLastError() == ERROR_NOACCESS,
+              "R1 #4 CreateFileMapping2(0x1234): h=%p gle=%lu expected NULL/998", hbad, GetLastError());
+        SetLastError(0);
+        hbad = pCfm2(INVALID_HANDLE_VALUE, NULL, FILE_MAP_READ | FILE_MAP_WRITE, PAGE_READWRITE, SEC_COMMIT, 4096,
+                     (PCWSTR)na, NULL, 0);
+        CHECK(hbad == NULL && GetLastError() == ERROR_NOACCESS,
+              "R1 #4 CreateFileMapping2(NOACCESS): h=%p gle=%lu expected NULL/998", hbad, GetLastError());
+    }
     VirtualFree(na, 0, MEM_RELEASE);
 
     /* Normal OpenFileMappingW still works */
@@ -1050,6 +1287,7 @@ int main(void)
     run_ftp_postblock_case(0);
     run_ftp_postblock_case(1);
     run_ftp_postblock_case(2);
+    test_r1_wininet_postblock_siblings();
     test_h16f6_schannel_apply_control_token_lock();
     test_h16f8_afd_sync_errors();
     test_h16f5_h16f13_iphlpapi();
