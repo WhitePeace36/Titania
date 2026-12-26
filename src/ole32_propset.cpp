@@ -1151,7 +1151,7 @@ public:
             HRESULT hr = stm->Write(p + off, want, &w);
             if (hr < 0) return hr;
             if (w < want) return cfb::STG_E_MEDIUMFULL;
-            off += w;
+            off += want;
         }
         return S_OK;
     }

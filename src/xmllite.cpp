@@ -993,11 +993,18 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
     {
         size_t len = 0;
         while (lit[len]) len++;
-        if (pos_ + len > blen() && !stream_eof_ && SUCCEEDED(stream_err_))
-            ensure_chars(len);
-        if (pos_ + len > blen()) return false;
+        size_t avail = blen() - pos_;
+        size_t check = avail < len ? avail : len;
         const char16_t *p = bdata() + pos_;
-        for (size_t i = 0; i < len; i++) {
+        for (size_t i = 0; i < check; i++) {
+            if (p[i] != lit[i]) return false;
+        }
+        if (check == len) return true;
+        if (!stream_eof_ && SUCCEEDED(stream_err_))
+            ensure_chars(len);
+        if (blen() - pos_ < len) return false;
+        p = bdata() + pos_;
+        for (size_t i = check; i < len; i++) {
             if (p[i] != lit[i]) return false;
         }
         return true;
@@ -2102,11 +2109,20 @@ public:
             size_t len = blen();
             char16_t c = d[pos_];
             if (c == '<') break;
-            if (c == ']' && match_lit(u"]]>")) {
-                set_nt(XMLNODE_None);
-                return fail_with(WC_E_CDSECTEND_);
+            if (c == ']') {
+                if (conformance_ == XMLCONF_Document && elem_stack_.empty()) {
+                    set_nt(XMLNODE_None);
+                    return fail_with(WC_E_SYNTAX_);
+                }
+                if (match_lit(u"]]>")) {
+                    set_nt(XMLNODE_None);
+                    return fail_with(WC_E_CDSECTEND_);
+                }
+                if (FAILED(stream_err_)) return fail_or_pending(stream_err_);
+                all_ws = false;
+                text.push_back(next_ch());
+                continue;
             }
-            if (FAILED(stream_err_)) return fail_or_pending(stream_err_);
             if (c == '&') {
                 if (conformance_ == XMLCONF_Document && elem_stack_.empty()) {
                     set_nt(XMLNODE_None);
@@ -2132,16 +2148,7 @@ public:
                 if (ch == '\n') { line_++; col_ = 1; } else { col_++; }
                 pos_++;
             }
-            if (pos_ > run_start) {
-                text.append(d + run_start, pos_ - run_start);
-            } else {
-                if (conformance_ == XMLCONF_Document && elem_stack_.empty()) {
-                    set_nt(XMLNODE_None);
-                    return fail_with(WC_E_SYNTAX_);
-                }
-                all_ws = false;
-                text.push_back(next_ch());
-            }
+            text.append(d + run_start, pos_ - run_start);
         }
         if (FAILED(stream_err_)) return fail_or_pending(stream_err_);
         if (!all_ws && conformance_ == XMLCONF_Document && elem_stack_.empty()) {

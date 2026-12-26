@@ -586,6 +586,8 @@ typedef struct {
     ISequentialStreamVtbl *lpVtbl;
     LONG refs;
     int step;
+    const char *const *parts;
+    int nparts;
 } PendingXmlStream;
 
 static HRESULT WINAPI pxs_qi(ISequentialStream *s, REFIID iid, void **out)
@@ -602,15 +604,10 @@ static ULONG WINAPI pxs_addref(ISequentialStream *s) { return (ULONG)++((Pending
 static ULONG WINAPI pxs_release(ISequentialStream *s) { return (ULONG)--((PendingXmlStream *)s)->refs; }
 static HRESULT WINAPI pxs_read(ISequentialStream *s, void *pv, ULONG cb, ULONG *pcbRead)
 {
-    static const char *const kParts[] = {
-        "<!DOCTYPE r [<!ENTITY long_entity_name_exceeding_sixty_four_characters_1234567890_abcdef \"OK\">]><r><a ",
-        NULL,
-        "k=\"v\">&long_entity_name_exceeding_sixty_four_characters_1234567890_abcdef;</a></r>"
-    };
     PendingXmlStream *p = (PendingXmlStream *)s;
     if (pcbRead) *pcbRead = 0;
-    if (p->step >= 3) return S_FALSE;
-    const char *src = kParts[p->step++];
+    if (p->step >= p->nparts) return S_FALSE;
+    const char *src = p->parts[p->step++];
     if (!src) return (HRESULT)0x8000000A; /* E_PENDING */
     ULONG n = (ULONG)strlen(src);
     if (n > cb) n = cb;
@@ -722,7 +719,12 @@ static void test_xmllite_caps(void)
 
     /* (d) Streaming E_PENDING mid-node resume + > 64-char entity name */
     {
-        PendingXmlStream pxs = { &g_pxs_vtbl, 1, 0 };
+        static const char *const kPartsD[] = {
+            "<!DOCTYPE r [<!ENTITY long_entity_name_exceeding_sixty_four_characters_1234567890_abcdef \"OK\">]><r><a ",
+            NULL,
+            "k=\"v\">&long_entity_name_exceeding_sixty_four_characters_1234567890_abcdef;</a></r>"
+        };
+        PendingXmlStream pxs = { &g_pxs_vtbl, 1, 0, kPartsD, 3 };
         IXmlReader_t *rd3 = NULL;
         CHECK(pCR(&IID_IXmlReader_t, (void **)&rd3, NULL) == S_OK && rd3, "xmllite: CreateXmlReader (pending/long-ent)");
         if (rd3) {
@@ -745,6 +747,70 @@ static void test_xmllite_caps(void)
             CHECK(hr == S_FALSE && saw_pending == 1 && saw_ok == 1,
                   "xmllite: mid-node E_PENDING resume + >64-char entity name");
             rd3->lpVtbl->Release(rd3);
+        }
+    }
+
+    /* (e) R1 #1 pin: ']' / "]x" right across a 64 KiB chunk boundary (no UAF) + "]]>" outside root -> WC_E_SYNTAX */
+    {
+        size_t p1_len = 65536u;
+        char *p1 = (char *)malloc(p1_len + 1);
+        CHECK(p1 != NULL, "xmllite: malloc R1 #1 chunk");
+        if (p1) {
+            memcpy(p1, "<r>", 3);
+            memset(p1 + 3, 'a', p1_len - 4);
+            p1[p1_len - 1] = ']';
+            p1[p1_len] = 0;
+            const char *parts_e[2] = { p1, "x</r>" };
+            PendingXmlStream pxs_e = { &g_pxs_vtbl, 1, 0, parts_e, 2 };
+            IXmlReader_t *rd_e = NULL;
+            CHECK(pCR(&IID_IXmlReader_t, (void **)&rd_e, NULL) == S_OK && rd_e, "xmllite: CreateXmlReader (R1 #1)");
+            if (rd_e) {
+                CHECK(rd_e->lpVtbl->SetInput(rd_e, (IUnknown *)&pxs_e) == S_OK, "xmllite: SetInput (R1 #1)");
+                UINT nt = 0;
+                CHECK(rd_e->lpVtbl->Read(rd_e, &nt) == S_OK && nt == 1, "xmllite: R1 #1 <r>");
+                CHECK(rd_e->lpVtbl->Read(rd_e, &nt) == S_OK && nt == 3, "xmllite: R1 #1 text across 64 KiB ']' boundary");
+                const WCHAR *v = NULL; UINT vlen = 0;
+                CHECK(rd_e->lpVtbl->GetValue(rd_e, &v, &vlen) == S_OK && vlen == p1_len - 2u &&
+                      v[vlen - 2u] == L']' && v[vlen - 1u] == L'x',
+                      "xmllite: R1 #1 text ending ']x' intact");
+                CHECK(rd_e->lpVtbl->Read(rd_e, &nt) == S_OK && nt == 15, "xmllite: R1 #1 </r>");
+                CHECK(rd_e->lpVtbl->Read(rd_e, &nt) == S_FALSE, "xmllite: R1 #1 EOF");
+                rd_e->lpVtbl->Release(rd_e);
+            }
+            free(p1);
+        }
+        /* "]]>" outside root element in Document conformance -> WC_E_SYNTAX (0xC00CEE2D), not WC_E_CDSECTEND */
+        static const char *const kPartsSyn[] = { "]]><r/>" };
+        PendingXmlStream pxs_syn = { &g_pxs_vtbl, 1, 0, kPartsSyn, 1 };
+        IXmlReader_t *rd_syn = NULL;
+        if (pCR(&IID_IXmlReader_t, (void **)&rd_syn, NULL) == S_OK && rd_syn) {
+            rd_syn->lpVtbl->SetInput(rd_syn, (IUnknown *)&pxs_syn);
+            UINT nt = 0;
+            HRESULT hr = rd_syn->lpVtbl->Read(rd_syn, &nt);
+            CHECK(hr == (HRESULT)0xC00CEE2D, "xmllite: R1 #1 ']]>' outside root returns WC_E_SYNTAX");
+            rd_syn->lpVtbl->Release(rd_syn);
+        }
+    }
+
+    /* (f) R1 #2 pin: complete short tag "<root>" / "<a/>" immediately before E_PENDING must NOT fail with E_PENDING */
+    {
+        static const char *const kPartsF[] = { "<root>", NULL, "<a/>", NULL, "</root>" };
+        PendingXmlStream pxs_f = { &g_pxs_vtbl, 1, 0, kPartsF, 5 };
+        IXmlReader_t *rd_f = NULL;
+        CHECK(pCR(&IID_IXmlReader_t, (void **)&rd_f, NULL) == S_OK && rd_f, "xmllite: CreateXmlReader (R1 #2)");
+        if (rd_f) {
+            CHECK(rd_f->lpVtbl->SetInput(rd_f, (IUnknown *)&pxs_f) == S_OK, "xmllite: SetInput (R1 #2)");
+            UINT nt = 0;
+            /* "<root>" is 6 bytes (< 9-byte "<![CDATA["): Read() MUST return S_OK immediately without reading ahead into E_PENDING */
+            CHECK(rd_f->lpVtbl->Read(rd_f, &nt) == S_OK && nt == 1, "xmllite: R1 #2 '<root>' succeeds without spurious E_PENDING");
+            /* Next Read() hits E_PENDING, then delivers "<a/>" (4 bytes) cleanly */
+            CHECK(rd_f->lpVtbl->Read(rd_f, &nt) == (HRESULT)0x8000000A, "xmllite: R1 #2 E_PENDING between nodes");
+            CHECK(rd_f->lpVtbl->Read(rd_f, &nt) == S_OK && nt == 1 && rd_f->lpVtbl->IsEmptyElement(rd_f),
+                  "xmllite: R1 #2 '<a/>' succeeds without spurious E_PENDING");
+            CHECK(rd_f->lpVtbl->Read(rd_f, &nt) == (HRESULT)0x8000000A, "xmllite: R1 #2 second E_PENDING");
+            CHECK(rd_f->lpVtbl->Read(rd_f, &nt) == S_OK && nt == 15, "xmllite: R1 #2 '</root>' succeeds");
+            CHECK(rd_f->lpVtbl->Read(rd_f, &nt) == S_FALSE, "xmllite: R1 #2 EOF");
+            rd_f->lpVtbl->Release(rd_f);
         }
     }
 
