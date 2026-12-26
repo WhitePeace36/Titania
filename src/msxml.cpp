@@ -22,6 +22,7 @@
 #include "util/com_box.h"
 #include "util/file_save.h"
 #include "util/filetime.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/disp_result.h"
 #include "util/disp_table.h"
@@ -990,7 +991,8 @@ void link_after(xmlNodePtr ref, xmlNodePtr child)
 static FILE *open_regular(const char *path)
 {
     if (!path) return NULL;
-    int fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd;
+    do { fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return NULL;
     struct stat st;
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -2091,17 +2093,29 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         HRESULT WINAPI SetSite(IUnknown *s) override
         {
             if (s && !probe_com_slots3(s)) return E_INVALIDARG;
+            tt::CallRefs refs;
+            auto safe_rel = [](void *p) {
+                if (p && probe_com_slots3(p)) { tt::AppCall app; static_cast<IUnknown *>(p)->Release(); }
+            };
+            auto unpin_box = [](void *p) { static_cast<SiteBox *>(p)->unpin(); };
+            owner->AddRef();
+            refs.hold(owner);
             SiteBox *nb = nullptr;
             SiteBox *probe = nullptr;
             if (s) {
+                { tt::AppCall app; s->AddRef(); }
+                refs.hold(s, safe_rel);
                 nb = new (std::nothrow) SiteBox(s);
                 if (!nb) return E_OUTOFMEMORY;
-                { tt::AppCall app; s->AddRef(); }
+                refs.give(s);
+                refs.hold(nb, unpin_box);
                 nb->pin();
                 probe = nb;
+                refs.hold(probe, unpin_box);
             }
             SiteBox *old = nullptr;
             { LOCK; old = owner->site; owner->site = nb; }
+            if (nb) refs.give(nb);
             if (old) old->unpin();
             if (probe) {
                 /* Mirror MSXML3 SetSite probes outside msx_lock while pinning s */
@@ -2121,6 +2135,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 IServiceProvider_ *sp = NULL;
                 HRESULT sphr;
                 { tt::AppCall app; sphr = su->QueryInterface(IID_IServiceProvider_, (void **)&sp); }
+                if (sphr >= 0 && sp) refs.hold(sp, safe_rel);
                 if (sphr >= 0 && sp && probe_com_slots3(sp)) {
                     if (tt_probe_com_iface(sp, 4, true)) {
                         auto probe_qs = [&](const GUID &sid, const GUID &iid) {
@@ -2135,9 +2150,11 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                         probe_qs(SID_SContainerDispatch_, IID_IHTMLDocument2_);
                         probe_qs(SID_SInternetHostSecurityManager_, IID_Document);
                     }
-                    { tt::AppCall app; sp->Release(); }
+                    refs.undo(sp);
+                } else if (sp) {
+                    refs.undo(sp);
                 }
-                probe->unpin();
+                refs.undo(probe);
             }
             return S_OK;
         }
@@ -2148,12 +2165,15 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             const GUID *priid = tt_refiid_ptr(riid);
             if (!priid || !tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
             GUID g{}; memcpy(&g, priid, sizeof(GUID));
+            tt::CallRefs refs;
+            auto unpin_box = [](void *p) { static_cast<SiteBox *>(p)->unpin(); };
             SiteBox *b = nullptr;
             { LOCK; b = owner->site; if (b) b->pin(); }
             if (!b) return E_FAIL;
+            refs.hold(b, unpin_box);
             HRESULT hr;
             { tt::AppCall app; hr = b->p->QueryInterface(g, out); }
-            b->unpin();
+            refs.undo(b);
             return hr;
         }
     } site_to{ this };
@@ -2425,8 +2445,12 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         HRESULT WINAPI Load(BOOL, IUnknown *pimk, IUnknown *pibc, DWORD) override
         {
             if (!pimk || !tt_probe_com_iface(pimk, 10, true)) return E_INVALIDARG;
+            tt::CallRefs refs;
+            auto safe_rel = [](void *p) {
+                if (p && probe_com_slots3(p)) { tt::AppCall app; static_cast<IUnknown *>(p)->Release(); }
+            };
             owner->AddRef();
-            tt::ComPtr<Document> pin(owner);
+            refs.hold(owner);
             IUnknown *stm = nullptr;
             HRESULT hr;
             {
@@ -2434,15 +2458,21 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 hr = ((IMoniker_msx_ *)pimk)->BindToStorage(pibc, nullptr, IID_IStream_, (void **)&stm);
             }
             if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
+            refs.hold(stm, safe_rel);
             hr = owner->persist_to.Load(stm);
-            if (probe_com_slots3(stm)) { tt::AppCall app; stm->Release(); }
+            refs.undo(stm);
             if (hr >= 0) set_moniker(pimk);
             return hr;
         }
         HRESULT WINAPI Save(IUnknown *pimk, IUnknown *pibc, BOOL fRemember) override
         {
+            tt::CallRefs refs;
+            auto safe_rel = [](void *p) {
+                if (p && probe_com_slots3(p)) { tt::AppCall app; static_cast<IUnknown *>(p)->Release(); }
+            };
+            auto unpin_box = [](void *p) { static_cast<SiteBox *>(p)->unpin(); };
             owner->AddRef();
-            tt::ComPtr<Document> pin(owner);
+            refs.hold(owner);
             SiteBox *held = nullptr;
             IUnknown *mk = pimk;
             if (!mk) {
@@ -2450,12 +2480,12 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 held = owner->cur_moniker;
                 if (held) held->pin();
             }
-            if (held) mk = held->p;
-            if (!mk) return E_INVALIDARG;
-            if (!tt_probe_com_iface(mk, 10, true)) {
-                if (held) held->unpin();
-                return E_INVALIDARG;
+            if (held) {
+                refs.hold(held, unpin_box);
+                mk = held->p;
             }
+            if (!mk) return E_INVALIDARG;
+            if (!tt_probe_com_iface(mk, 10, true)) return E_INVALIDARG;
             IUnknown *stm = nullptr;
             HRESULT hr;
             {
@@ -2464,11 +2494,11 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             }
             if (hr >= 0 && !stm) hr = E_FAIL;
             if (hr >= 0) {
+                refs.hold(stm, safe_rel);
                 hr = owner->persist_to.Save(stm, fRemember);
-                if (probe_com_slots3(stm)) { tt::AppCall app; stm->Release(); }
+                refs.undo(stm);
             }
             if (hr >= 0 && fRemember && pimk) set_moniker(pimk);
-            if (held) held->unpin();
             return hr;
         }
         HRESULT WINAPI SaveCompleted(IUnknown *pimk, IUnknown *) override
@@ -4276,7 +4306,7 @@ struct NodeList final : IXMLDOMSelection {
         *out = static_cast<IUnknown *>(e);
         return S_OK;
     }
-    HRESULT reeval_locked();
+    HRESULT reeval_locked(std::vector<NodeUnk *> &drop);
     HRESULT WINAPI get_expr(BSTR *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
@@ -4288,11 +4318,16 @@ struct NodeList final : IXMLDOMSelection {
     {
         std::string s;
         if (expr && !safe_utf8(expr, &s, 1u << 20)) return E_INVALIDARG;
-        LOCK;
-        std::string prev = sel_expr;
-        sel_expr = s;
-        HRESULT hr = reeval_locked();
-        if (hr < 0) sel_expr = std::move(prev);
+        std::vector<NodeUnk *> drop;
+        HRESULT hr;
+        {
+            LOCK;
+            std::string prev = sel_expr;
+            sel_expr = s;
+            hr = reeval_locked(drop);
+            if (hr < 0) sel_expr = std::move(prev);
+        }
+        for (NodeUnk *u : drop) u->Release();
         return hr;
     }
     HRESULT WINAPI get_context(IXMLDOMNode **out) override
@@ -4333,65 +4368,72 @@ struct NodeList final : IXMLDOMSelection {
     {
         if (out && !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
         if (out) *out = NULL;
-        LOCK;
-        if (live) {
-            xmlNodePtr n = live_peek_node();
-            live_started = true;
-            if (!n) { live_next = nullptr; live_next_gen = 0; return S_FALSE; }
-            Document *d = cur_doc();
-            live_next = n->next;
-            live_next_doc = d;
-            live_next_gen = d ? d->dom_gen : 0;
-            IXMLDOMNode *w = wrap(n, d);
-            if (d && n->parent && n->type != XML_DOCUMENT_NODE && n->type != XML_ATTRIBUTE_NODE) d->detach(n);
-            if (out) *out = w;
-            else if (w) w->Release();
-            return S_OK;
-        }
-        if ((size_t)pos >= item_unks.size()) return S_FALSE;
-        NodeUnk *u = item_unks[(size_t)pos];
-        item_unks.erase(item_unks.begin() + pos);
-        Document *d = cur_doc();
+        NodeUnk *drop_u = nullptr;
         IXMLDOMNode *w = nullptr;
-        if (u) {
-            if (u->node && u->node->parent && u->node->type != XML_DOCUMENT_NODE && u->node->type != XML_ATTRIBUTE_NODE && u->doc)
-                u->doc->detach(u->node);
-            if (out) {
-                w = wrap_node_from_unk(u);
-                if (!w) u->Release();
-            } else {
-                u->Release();
-            }
-        } else if (out && d) {
-            w = wrap_doc(d);
-        }
-        if (out) *out = w;
-        return S_OK;
-    }
-    HRESULT WINAPI removeAll() override
-    {
-        LOCK;
-        if (live) {
-            for (;;) {
+        HRESULT hr = S_OK;
+        {
+            LOCK;
+            if (live) {
                 xmlNodePtr n = live_peek_node();
-                if (!n) break;
-                Document *d = cur_doc();
                 live_started = true;
+                if (!n) { live_next = nullptr; live_next_gen = 0; return S_FALSE; }
+                Document *d = cur_doc();
                 live_next = n->next;
                 live_next_doc = d;
                 live_next_gen = d ? d->dom_gen : 0;
+                w = out ? wrap(n, d) : nullptr;
                 if (d && n->parent && n->type != XML_DOCUMENT_NODE && n->type != XML_ATTRIBUTE_NODE) d->detach(n);
+            } else if ((size_t)pos >= item_unks.size()) {
+                hr = S_FALSE;
+            } else {
+                NodeUnk *u = item_unks[(size_t)pos];
+                item_unks.erase(item_unks.begin() + pos);
+                Document *d = cur_doc();
+                if (u) {
+                    if (u->node && u->node->parent && u->node->type != XML_DOCUMENT_NODE && u->node->type != XML_ATTRIBUTE_NODE && u->doc == d && d)
+                        d->detach(u->node);
+                    if (out) {
+                        w = wrap_node_from_unk(u);
+                        if (!w) drop_u = u;
+                    } else {
+                        drop_u = u;
+                    }
+                } else if (out && d) {
+                    w = wrap_doc(d);
+                }
             }
-            return S_OK;
         }
+        if (drop_u) drop_u->Release();
+        if (out && hr == S_OK) *out = w;
+        return hr;
+    }
+    HRESULT WINAPI removeAll() override
+    {
         std::vector<NodeUnk *> drop;
-        while ((size_t)pos < item_unks.size()) {
-            NodeUnk *u = item_unks[(size_t)pos];
-            item_unks.erase(item_unks.begin() + pos);
-            if (u) {
-                if (u->node && u->node->parent && u->node->type != XML_DOCUMENT_NODE && u->node->type != XML_ATTRIBUTE_NODE && u->doc)
-                    u->doc->detach(u->node);
-                drop.push_back(u);
+        {
+            LOCK;
+            if (live) {
+                for (;;) {
+                    xmlNodePtr n = live_peek_node();
+                    if (!n) break;
+                    Document *d = cur_doc();
+                    live_started = true;
+                    live_next = n->next;
+                    live_next_doc = d;
+                    live_next_gen = d ? d->dom_gen : 0;
+                    if (d && n->parent && n->type != XML_DOCUMENT_NODE && n->type != XML_ATTRIBUTE_NODE) d->detach(n);
+                }
+                return S_OK;
+            }
+            Document *d = cur_doc();
+            while ((size_t)pos < item_unks.size()) {
+                NodeUnk *u = item_unks[(size_t)pos];
+                item_unks.erase(item_unks.begin() + pos);
+                if (u) {
+                    if (u->node && u->node->parent && u->node->type != XML_DOCUMENT_NODE && u->node->type != XML_ATTRIBUTE_NODE && u->doc == d && d)
+                        d->detach(u->node);
+                    drop.push_back(u);
+                }
             }
         }
         for (NodeUnk *u : drop) u->Release();
@@ -4807,19 +4849,41 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     }
     HRESULT WINAPI setNamedItem(IXMLDOMNode *n, IXMLDOMNode **out) override
     {
+        if (out) {
+            if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+            *out = NULL;
+        }
+        if (!n || !probe_com_slots3(n)) return E_INVALIDARG;
+        tt::CallRefs refs;
+        auto safe_rel = [](void *p) {
+            if (p && probe_com_slots3(p)) { tt::AppCall app; static_cast<IUnknown *>(p)->Release(); }
+        };
+        AddRef();
+        refs.hold(this);
         IXMLDOMAttribute *a = NULL;
-        HRESULT hr = n && n->QueryInterface(IID_Attribute, (void **)&a) >= 0 ? S_OK : E_INVALIDARG;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = n->QueryInterface(IID_Attribute, (void **)&a); }
+        if (qhr >= 0 && a) refs.hold(a, safe_rel);
+        HRESULT hr = (qhr >= 0 && a && probe_com_slots3(a)) ? S_OK : E_INVALIDARG;
         IXMLDOMElement *e = NULL;
         if (hr >= 0) {
             LOCK;
             e = (IXMLDOMElement *)wrap_typed(elem, cur_doc());
+            if (!e) hr = E_OUTOFMEMORY;
         }
+        if (e) refs.hold(e);
         IXMLDOMAttribute *old = NULL;
-        if (hr >= 0) hr = e->setAttributeNode(a, &old);
-        if (a) a->Release();
-        if (out) { if (hr >= 0 && n) { n->AddRef(); *out = n; } else *out = NULL; }
-        if (old) old->Release();
-        if (e) e->Release();
+        if (hr >= 0) {
+            hr = e->setAttributeNode(a, &old);
+            if (old) refs.hold(old);
+        }
+        if (out && hr >= 0) {
+            if (!probe_com_slots3(n)) return E_INVALIDARG;
+            { tt::AppCall app; n->AddRef(); }
+            refs.hold(n, safe_rel);
+            if (!tt_poke(out, n)) return E_POINTER;
+            refs.give(n);
+        }
         return hr;
     }
     HRESULT WINAPI removeNamedItem(BSTR name, IXMLDOMNode **out) override
@@ -5136,7 +5200,11 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI getQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *)) || !name) return E_INVALIDARG;
-        if (uri && *uri) { *out = NULL; return S_FALSE; }
+        if (uri) {
+            WCHAR ch = 0;
+            if (!tt_peek_copy(&ch, uri, sizeof(ch))) return E_INVALIDARG;
+            if (ch) { *out = NULL; return S_FALSE; }
+        }
         return getNamedItem(name, out);
     }
     HRESULT WINAPI removeQualifiedItem(BSTR, BSTR, IXMLDOMNode **out) override { if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG; *out = NULL; } return E_FAIL; }
@@ -5262,7 +5330,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
     }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
     {
-        return make_msx_typeinfo(i, IID_IXTLRuntime, "IXTLRuntime", t);
+        return make_msx_typeinfo(i, IID_ParseErrorCollection_, "IXMLDOMParseErrorCollection", t);
     }
     TT_DISPATCH_BY_NAME(IXMLDOMParseErrorCollection_, kDom<IXMLDOMParseErrorCollection_>)
     HRESULT WINAPI get_item(LONG idx, IUnknown **error) override
@@ -7304,7 +7372,7 @@ static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::s
     xmlXPathFreeContext(x);
     return out;
 }
-HRESULT NodeList::reeval_locked()
+HRESULT NodeList::reeval_locked(std::vector<NodeUnk *> &drop)
 {
     Document *d = cur_doc();
     if (!d) return E_FAIL;
@@ -7319,7 +7387,7 @@ HRESULT NodeList::reeval_locked()
     d->sel_lang = std::move(saved_lang);
     d->sel_ns = std::move(saved_ns);
     if (hr < 0) return hr;
-    for (auto *u : item_unks) if (u) u->Release();
+    for (auto *u : item_unks) if (u) drop.push_back(u);
     item_unks.clear();
     for (xmlNodePtr n : v) {
         if (!n) continue;
@@ -7334,21 +7402,31 @@ HRESULT NodeList::reeval_locked()
 }
 HRESULT WINAPI NodeList::putref_context(IXMLDOMNode *node)
 {
+    std::vector<NodeUnk *> drop;
+    HRESULT hr;
     if (!node) {
-        LOCK;
-        if (sel_ctx_unk) { sel_ctx_unk->Release(); sel_ctx_unk = nullptr; }
-        has_sel_ctx = false;
-        return reeval_locked();
+        {
+            LOCK;
+            if (sel_ctx_unk) { drop.push_back(sel_ctx_unk); sel_ctx_unk = nullptr; }
+            has_sel_ctx = false;
+            hr = reeval_locked(drop);
+        }
+        for (NodeUnk *u : drop) u->Release();
+        return hr;
     }
     NodeProbe np(node);
-    LOCK;
-    Document *d = cur_doc();
-    xmlNodePtr xn = unwrap_locked(np.ptr);
-    if (!xn || unwrap_doc_locked(np.ptr) != d) return E_INVALIDARG;
-    if (sel_ctx_unk) { sel_ctx_unk->Release(); sel_ctx_unk = nullptr; }
-    has_sel_ctx = true;
-    if (xn->type != XML_DOCUMENT_NODE) sel_ctx_unk = get_or_create_node_unk(xn, d);
-    return reeval_locked();
+    {
+        LOCK;
+        Document *d = cur_doc();
+        xmlNodePtr xn = unwrap_locked(np.ptr);
+        if (!xn || unwrap_doc_locked(np.ptr) != d) return E_INVALIDARG;
+        if (sel_ctx_unk) { drop.push_back(sel_ctx_unk); sel_ctx_unk = nullptr; }
+        has_sel_ctx = true;
+        if (xn->type != XML_DOCUMENT_NODE) sel_ctx_unk = get_or_create_node_unk(xn, d);
+        hr = reeval_locked(drop);
+    }
+    for (NodeUnk *u : drop) u->Release();
+    return hr;
 }
 HRESULT WINAPI NodeList::matches(IXMLDOMNode *node, IXMLDOMNode **out)
 {
@@ -9961,12 +10039,14 @@ HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out)
     char *buf = (char *)malloc(65536);
     if (!buf) return E_OUTOFMEMORY;
     refs.hold(buf, free);
+    constexpr size_t kMaxStreamBytes = 128u * 1024u * 1024u;
     while (left) {
         ULONG want = left < 65536u ? (ULONG)left : 65536u, got = 0;
         HRESULT hr;
         { tt::AppCall app; hr = st->Read(buf, want, &got); }
         if (hr < 0 || !got) break;
         if (got > want) got = want;   /* a stream that reports more than it was asked for */
+        if (got > kMaxStreamBytes - out->size()) { out->clear(); return E_OUTOFMEMORY; }
         out->append(buf, got);
         if (hr == S_FALSE) break;
         if (left != ~0ull && !(left -= got) && !exact) left = ~0ull;   /* past a Stat hint: on to the real end */

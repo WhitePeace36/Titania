@@ -451,30 +451,46 @@ WsHandle *ws_detach(WEB_SOCKET_HANDLE hh)
     return h;
 }
 
-HRESULT apply_properties(WsHandle *h, const WEB_SOCKET_PROPERTY *props, ULONG count)
+struct ParsedWsProps {
+    ULONG recv_buf_size = 4096;
+    ULONG send_buf_size = 4096;
+    bool disable_masking = false;
+    bool disable_utf8 = false;
+    ULONG keepalive_ms = 30000;
+};
+
+HRESULT parse_properties(ParsedWsProps &out, const WEB_SOCKET_PROPERTY *props, ULONG count)
 {
-    if (count > 0 && !props) return WS_E_INVALIDARG;
+    if (count == 0) return WS_S_OK;
+    size_t bytes = 0;
+    if (!props || !tt::checked_mul((size_t)count, sizeof(WEB_SOCKET_PROPERTY), &bytes) ||
+        !tt_mem_readable(props, bytes))
+        return WS_E_INVALIDARG;
     for (ULONG i = 0; i < count; i++) {
-        const auto &p = props[i];
+        WEB_SOCKET_PROPERTY p{};
+        if (!tt_peek_copy(&p, &props[i], sizeof p)) return WS_E_INVALIDARG;
         switch (p.Type) {
         case WEB_SOCKET_RECEIVE_BUFFER_SIZE_PROPERTY_TYPE: {
-            if (!p.pvValue || p.ulValueSize != sizeof(ULONG)) return WS_E_INVALIDARG;
-            ULONG v = 0; memcpy(&v, p.pvValue, sizeof v);
+            ULONG v = 0;
+            if (!p.pvValue || p.ulValueSize != sizeof(ULONG) || !tt_peek_copy(&v, p.pvValue, sizeof v))
+                return WS_E_INVALIDARG;
             if (v < WS_MIN_BUF_SIZE || v > WS_MAX_BUF_SIZE) return WS_E_INVALIDARG;
-            h->recv_buf_size = v;
+            out.recv_buf_size = v;
             break;
         }
         case WEB_SOCKET_SEND_BUFFER_SIZE_PROPERTY_TYPE: {
-            if (!p.pvValue || p.ulValueSize != sizeof(ULONG)) return WS_E_INVALIDARG;
-            ULONG v = 0; memcpy(&v, p.pvValue, sizeof v);
+            ULONG v = 0;
+            if (!p.pvValue || p.ulValueSize != sizeof(ULONG) || !tt_peek_copy(&v, p.pvValue, sizeof v))
+                return WS_E_INVALIDARG;
             if (v < WS_MIN_BUF_SIZE || v > WS_MAX_BUF_SIZE) return WS_E_INVALIDARG;
-            h->send_buf_size = v;
+            out.send_buf_size = v;
             break;
         }
         case WEB_SOCKET_DISABLE_MASKING_PROPERTY_TYPE: {
-            if (!p.pvValue || p.ulValueSize != sizeof(BOOL)) return WS_E_INVALIDARG;
-            BOOL v = 0; memcpy(&v, p.pvValue, sizeof v);
-            h->disable_masking = (v != 0);
+            BOOL v = 0;
+            if (!p.pvValue || p.ulValueSize != sizeof(BOOL) || !tt_peek_copy(&v, p.pvValue, sizeof v))
+                return WS_E_INVALIDARG;
+            out.disable_masking = (v != 0);
             break;
         }
         case WEB_SOCKET_ALLOCATED_BUFFER_PROPERTY_TYPE: {
@@ -482,15 +498,17 @@ HRESULT apply_properties(WsHandle *h, const WEB_SOCKET_PROPERTY *props, ULONG co
             break;
         }
         case WEB_SOCKET_DISABLE_UTF8_VERIFICATION_PROPERTY_TYPE: {
-            if (!p.pvValue || p.ulValueSize != sizeof(BOOL)) return WS_E_INVALIDARG;
-            BOOL v = 0; memcpy(&v, p.pvValue, sizeof v);
-            h->disable_utf8 = (v != 0);
+            BOOL v = 0;
+            if (!p.pvValue || p.ulValueSize != sizeof(BOOL) || !tt_peek_copy(&v, p.pvValue, sizeof v))
+                return WS_E_INVALIDARG;
+            out.disable_utf8 = (v != 0);
             break;
         }
         case WEB_SOCKET_KEEPALIVE_INTERVAL_PROPERTY_TYPE: {
-            if (!p.pvValue || p.ulValueSize != sizeof(ULONG)) return WS_E_INVALIDARG;
-            ULONG v = 0; memcpy(&v, p.pvValue, sizeof v);
-            h->keepalive_ms = v;
+            ULONG v = 0;
+            if (!p.pvValue || p.ulValueSize != sizeof(ULONG) || !tt_peek_copy(&v, p.pvValue, sizeof v))
+                return WS_E_INVALIDARG;
+            out.keepalive_ms = v;
             break;
         }
         default:
@@ -1022,14 +1040,17 @@ static HRESULT create_handle(bool is_client, const WEB_SOCKET_PROPERTY *pPropert
         return WS_E_INVALIDARG;
     }
     *phWebSocket = nullptr;
+    ParsedWsProps parsed;
+    HRESULT hr = parse_properties(parsed, pProperties, ulPropertyCount);
+    if (hr != WS_S_OK) return hr;
     WsHandle *h = new (std::nothrow) WsHandle;
     if (!h) return WS_E_OUTOFMEMORY;
     h->is_client = is_client;
-    HRESULT hr = apply_properties(h, pProperties, ulPropertyCount);
-    if (hr != WS_S_OK) {
-        delete h;
-        return hr;
-    }
+    h->recv_buf_size = parsed.recv_buf_size;
+    h->send_buf_size = parsed.send_buf_size;
+    h->disable_masking = parsed.disable_masking;
+    h->disable_utf8 = parsed.disable_utf8;
+    h->keepalive_ms = parsed.keepalive_ms;
     WEB_SOCKET_HANDLE pub = ws_publish(h);
     if (!pub) {
         delete h;

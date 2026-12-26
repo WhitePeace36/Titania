@@ -526,22 +526,19 @@ bool is_token_char(unsigned char c)
     }
 }
 
-bool probe_wstr_readable(const WCHAR *w, size_t max_chars)
+ULONG read_guest_wstr_http(const WCHAR *w, size_t max_chars, std::u16string &out)
 {
-    if (!w) return false;
-    uintptr_t checked_page = ~(uintptr_t)0;
-    for (size_t i = 0; i < max_chars; i++) {
-        uintptr_t p0 = (uintptr_t)(w + i) >> 12;
-        uintptr_t p1 = ((uintptr_t)(w + i) + sizeof(WCHAR) - 1) >> 12;
-        if (p0 != checked_page || p1 != checked_page) {
-            if (!tt_mem_readable(w + i, sizeof(WCHAR))) return false;
-            checked_page = p1;
-        }
-        WCHAR c;
-        memcpy(&c, w + i, sizeof c);
-        if (c == 0) return true;
+    out.clear();
+    if (!w) return ERR_INVALID_PARAMETER;
+    size_t len = 0;
+    if (!tt_safe_strnlen(w, sizeof(WCHAR), max_chars, &len)) return ERR_NOACCESS;
+    if (len >= max_chars) return ERR_INVALID_PARAMETER;
+    out.resize(len);
+    if (len && !tt_peek_copy(out.data(), w, len * sizeof(WCHAR))) {
+        out.clear();
+        return ERR_NOACCESS;
     }
-    return true;
+    return NO_ERROR;
 }
 
 bool has_crlf_or_nul(const char *s, size_t n)
@@ -668,8 +665,10 @@ struct ParsedUrl {
 ULONG parse_url_prefix(const WCHAR *url_w, ParsedUrl &out, bool allow_no_trailing_slash = false)
 {
     if (!url_w) return ERR_INVALID_PARAMETER;
-    if (!probe_wstr_readable(url_w, MAX_URL_BYTES + 2)) return ERR_NOACCESS;
-    char *u8 = tt_w2u(url_w, -1);
+    std::u16string wsnap;
+    ULONG werr = read_guest_wstr_http(url_w, MAX_URL_BYTES + 2, wsnap);
+    if (werr != NO_ERROR) return werr;
+    char *u8 = tt_w2u((const WCHAR *)wsnap.c_str(), (int)wsnap.size());
     if (!u8) return ERR_OUTOFMEMORY;
     std::string s(u8);
     free(u8);
@@ -3100,21 +3099,30 @@ static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG 
     if (!tt_mem_readable(info, sizeof(URLACL_SET))) return ERR_NOACCESS;
     URLACL_SET s;
     memcpy(&s, info, sizeof s);
-    if (s.url && !probe_wstr_readable(s.url, 65536)) return ERR_NOACCESS;
-    if (s.sddl && !probe_wstr_readable(s.sddl, 65536)) return ERR_NOACCESS;
-    if (!valid_acl_prefix(s.url) || !s.sddl || !*s.sddl) return ERR_INVALID_PARAMETER;
-    size_t slen = tt_wcslen(s.sddl) + 1;
+    std::u16string url_w, sddl_w;
+    if (s.url) {
+        ULONG e = read_guest_wstr_http(s.url, 65536, url_w);
+        if (e != NO_ERROR) return e;
+    }
+    if (s.sddl) {
+        ULONG e = read_guest_wstr_http(s.sddl, 65536, sddl_w);
+        if (e != NO_ERROR) return e;
+    }
+    const WCHAR *url_p = s.url ? (const WCHAR *)url_w.c_str() : nullptr;
+    const WCHAR *sddl_p = s.sddl ? (const WCHAR *)sddl_w.c_str() : nullptr;
+    if (!valid_acl_prefix(url_p) || !sddl_p || sddl_w.empty()) return ERR_INVALID_PARAMETER;
+    size_t slen = sddl_w.size() + 1;
     if (slen > UINT32_MAX / 2) return ERR_INVALID_PARAMETER;
     HKEY k = nullptr;
     LONG err = acl_key(!update, KEY_QUERY_VALUE_ | KEY_SET_VALUE_, &k);
     if (err) return (update && (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND)) ? ERR_FILE_NOT_FOUND : (ULONG)err;
     std::vector<WCHAR> have;
-    bool exists = acl_get(k, s.url, have);
+    bool exists = acl_get(k, url_p, have);
     ULONG r = NO_ERROR;
     if (!update && exists) r = ERR_ALREADY_EXISTS;
     else if (update && !exists) r = ERR_FILE_NOT_FOUND;
     else {
-        LONG se = adv<setv_t>("RegSetValueExW")(k, s.url, 0, 1, (const BYTE *)s.sddl, (DWORD)(slen * 2));
+        LONG se = adv<setv_t>("RegSetValueExW")(k, url_p, 0, 1, (const BYTE *)sddl_p, (DWORD)(slen * 2));
         if (se) r = (ULONG)se;
     }
     adv<close_t>("RegCloseKey")(k);
@@ -3140,12 +3148,17 @@ static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *
     if (!tt_mem_readable(info, sizeof(URLACL_SET))) return ERR_NOACCESS;
     URLACL_SET s;
     memcpy(&s, info, sizeof s);
-    if (s.url && !probe_wstr_readable(s.url, 65536)) return ERR_NOACCESS;
-    if (!valid_acl_prefix(s.url)) return ERR_INVALID_PARAMETER;
+    std::u16string url_w;
+    if (s.url) {
+        ULONG e = read_guest_wstr_http(s.url, 65536, url_w);
+        if (e != NO_ERROR) return e;
+    }
+    const WCHAR *url_p = s.url ? (const WCHAR *)url_w.c_str() : nullptr;
+    if (!valid_acl_prefix(url_p)) return ERR_INVALID_PARAMETER;
     HKEY k = nullptr;
     LONG err = acl_key(false, KEY_SET_VALUE_, &k);
     if (err) return (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND) ? ERR_FILE_NOT_FOUND : (ULONG)err;
-    LONG e = adv<delv_t>("RegDeleteValueW")(k, s.url);
+    LONG e = adv<delv_t>("RegDeleteValueW")(k, url_p);
     adv<close_t>("RegCloseKey")(k);
     return e == 0 ? NO_ERROR : (ULONG)e;
 }
@@ -3163,15 +3176,20 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
     URLACL_QUERY q;
     memcpy(&q, in, sizeof q);
     if (q.query == 0) {   /* HttpServiceConfigQueryExact */
-        if (q.url && !probe_wstr_readable(q.url, 65536)) return ERR_NOACCESS;
-        if (!valid_acl_prefix(q.url)) return ERR_INVALID_PARAMETER;
+        std::u16string url_w;
+        if (q.url) {
+            ULONG e = read_guest_wstr_http(q.url, 65536, url_w);
+            if (e != NO_ERROR) return e;
+        }
+        const WCHAR *url_p = q.url ? (const WCHAR *)url_w.c_str() : nullptr;
+        if (!valid_acl_prefix(url_p)) return ERR_INVALID_PARAMETER;
         HKEY k = nullptr;
         LONG err = acl_key(false, KEY_READ_, &k);
         if (err) return (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND) ? ERR_FILE_NOT_FOUND : (ULONG)err;
         std::vector<WCHAR> sddl;
-        bool found = acl_get(k, q.url, sddl);
+        bool found = acl_get(k, url_p, sddl);
         adv<close_t>("RegCloseKey")(k);
-        return found ? pack_acl(q.url, sddl.data(), out, outlen, ret) : ERR_FILE_NOT_FOUND;
+        return found ? pack_acl(url_p, sddl.data(), out, outlen, ret) : ERR_FILE_NOT_FOUND;
     }
     if (q.query != 1) return ERR_INVALID_PARAMETER;   /* HttpServiceConfigQueryNext */
     HKEY k = nullptr;
@@ -3795,9 +3813,11 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
 
     std::string name_lower;
     if (name) {
-        if (!probe_wstr_readable(name, 4096)) return ERR_NOACCESS;
-        if (*name) {
-            char *u8 = tt_w2u(name, -1);
+        std::u16string name_w;
+        ULONG ne = read_guest_wstr_http(name, 4096, name_w);
+        if (ne != NO_ERROR) return ne;
+        if (!name_w.empty()) {
+            char *u8 = tt_w2u((const WCHAR *)name_w.c_str(), (int)name_w.size());
             if (!u8) return ERR_OUTOFMEMORY;
             name_lower = to_lower_ascii(u8);
             free(u8);
@@ -4354,10 +4374,13 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     HTTP_RESPONSE_V1_ resp;
     memcpy(&resp, resp_raw, sizeof resp);
     if (resp.StatusCode == 0 || resp.StatusCode > 999) return ERR_INVALID_PARAMETER;
+    /* Snapshot guest reason and headers BEFORE validation and blocking chunk I/O (H14L-38). */
+    std::string reason;
     if (resp.ReasonLength > 0) {
         if (!resp.pReason) return ERR_INVALID_PARAMETER;
-        if (!tt_mem_readable(resp.pReason, resp.ReasonLength)) return ERR_NOACCESS;
-        if (has_crlf_or_nul(resp.pReason, resp.ReasonLength)) return ERR_INVALID_PARAMETER;
+        reason.resize(resp.ReasonLength);
+        if (!tt_peek_copy(reason.data(), resp.pReason, resp.ReasonLength)) return ERR_NOACCESS;
+        if (has_crlf_or_nul(reason.data(), reason.size())) return ERR_INVALID_PARAMETER;
     }
     if (resp.Headers.UnknownHeaderCount > 0) {
         if (!resp.Headers.pUnknownHeaders) return ERR_INVALID_PARAMETER;
@@ -4370,23 +4393,34 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     bool has_cl = resp.Headers.KnownHeaders[HdrContentLength].RawValueLength > 0;
     bool has_te = resp.Headers.KnownHeaders[HdrTransferEncoding].RawValueLength > 0;
     bool caller_close = false;
+    std::string known_vals[HdrResponseMaximum];
+    for (uint32_t i = 0; i < HdrResponseMaximum; i++) {
+        const HTTP_KNOWN_HEADER_ &kh = resp.Headers.KnownHeaders[i];
+        if (kh.RawValueLength > 0) {
+            if (!kh.pRawValue) return ERR_INVALID_PARAMETER;
+            known_vals[i].resize(kh.RawValueLength);
+            if (!tt_peek_copy(known_vals[i].data(), kh.pRawValue, kh.RawValueLength)) return ERR_NOACCESS;
+            if (has_crlf_or_nul(known_vals[i].data(), known_vals[i].size())) return ERR_INVALID_PARAMETER;
+        }
+    }
     std::vector<std::pair<std::string, std::string>> unk_hdrs;
     unk_hdrs.reserve(resp.Headers.UnknownHeaderCount);
     const BYTE *up = (const BYTE *)resp.Headers.pUnknownHeaders;
     for (USHORT i = 0; i < resp.Headers.UnknownHeaderCount; i++) {
         HTTP_UNKNOWN_HEADER_ uh;
-        memcpy(&uh, up + (size_t)i * sizeof uh, sizeof uh);
+        if (!tt_peek_copy(&uh, up + (size_t)i * sizeof uh, sizeof uh)) return ERR_NOACCESS;
         if (uh.NameLength == 0 || !uh.pName) return ERR_INVALID_PARAMETER;
-        if (!tt_mem_readable(uh.pName, uh.NameLength)) return ERR_NOACCESS;
-        for (USHORT k = 0; k < uh.NameLength; k++)
-            if (!is_token_char((unsigned char)uh.pName[k])) return ERR_INVALID_PARAMETER;
+        std::string nm(uh.NameLength, '\0');
+        if (!tt_peek_copy(nm.data(), uh.pName, uh.NameLength)) return ERR_NOACCESS;
+        for (unsigned char c : nm)
+            if (!is_token_char(c)) return ERR_INVALID_PARAMETER;
+        std::string vl;
         if (uh.RawValueLength > 0) {
             if (!uh.pRawValue) return ERR_INVALID_PARAMETER;
-            if (!tt_mem_readable(uh.pRawValue, uh.RawValueLength)) return ERR_NOACCESS;
-            if (has_crlf_or_nul(uh.pRawValue, uh.RawValueLength)) return ERR_INVALID_PARAMETER;
+            vl.resize(uh.RawValueLength);
+            if (!tt_peek_copy(vl.data(), uh.pRawValue, uh.RawValueLength)) return ERR_NOACCESS;
+            if (has_crlf_or_nul(vl.data(), vl.size())) return ERR_INVALID_PARAMETER;
         }
-        std::string nm(uh.pName, uh.NameLength);
-        std::string vl(uh.RawValueLength ? uh.pRawValue : "", uh.RawValueLength);
         if (iequals_lit(nm.data(), nm.size(), "Content-Length")) has_cl = true;
         else if (iequals_lit(nm.data(), nm.size(), "Transfer-Encoding")) has_te = true;
         else if (iequals_lit(nm.data(), nm.size(), "Connection") && header_has_token_ci(vl, "close"))
@@ -4399,11 +4433,11 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     ULONG ge = gather_data_chunks(resp.EntityChunkCount, resp.pEntityChunks, body);
     if (ge != NO_ERROR) return ge;
 
-    /* Build wire HTTP/1.1 response */
+    /* Build wire HTTP/1.1 response from validated snapshots */
     char sline[32];
     snprintf(sline, sizeof sline, "HTTP/1.1 %u ", (unsigned)resp.StatusCode);
     std::string wire = sline;
-    if (resp.ReasonLength > 0) wire.append(resp.pReason, resp.ReasonLength);
+    if (!reason.empty()) wire.append(reason);
     wire.append("\r\n");
 
     bool more_data = (flags & HTTP_SEND_FLAG_MORE_DATA) != 0;
@@ -4413,25 +4447,22 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     bool close_for_framing = more_data && !has_cl && !has_te && !no_body_status;
     bool force_close = disconnect || close_for_framing;
 
+    std::vector<std::pair<size_t, size_t>> conn_hdr_spans;
     for (uint32_t i = 0; i < HdrResponseMaximum; i++) {
-        const HTTP_KNOWN_HEADER_ &kh = resp.Headers.KnownHeaders[i];
-        if (kh.RawValueLength > 0) {
-            if (!kh.pRawValue) return ERR_INVALID_PARAMETER;
-            if (!tt_mem_readable(kh.pRawValue, kh.RawValueLength)) return ERR_NOACCESS;
-            if (has_crlf_or_nul(kh.pRawValue, kh.RawValueLength)) return ERR_INVALID_PARAMETER;
-        }
+        const std::string &kv = known_vals[i];
         if (i == HdrDate) {
             wire += format_http_date_header();
-        } else if (kh.RawValueLength > 0) {
+        } else if (!kv.empty()) {
+            size_t span_start = wire.size();
             if (i == HdrConnection) {
-                std::string cv(kh.pRawValue, kh.RawValueLength);
-                if (header_has_token_ci(cv, "close")) caller_close = true;
+                if (header_has_token_ci(kv, "close")) caller_close = true;
                 if (force_close) continue;   /* override with Connection: close below (M6) */
             }
             wire.append(RESP_HEADER_NAMES[i]);
             wire.append(": ");
-            wire.append(kh.pRawValue, kh.RawValueLength);
+            wire.append(kv);
             wire.append("\r\n");
+            if (i == HdrConnection) conn_hdr_spans.emplace_back(span_start, wire.size() - span_start);
         } else if (i == HdrContentLength && !has_cl && !more_data && !has_te && !no_body_status) {
             char clbuf[64];
             snprintf(clbuf, sizeof clbuf, "Content-Length: %zu\r\n", body.size());
@@ -4440,18 +4471,22 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     }
 
     for (const auto &kv : unk_hdrs) {
-        if (force_close && iequals_lit(kv.first.data(), kv.first.size(), "Connection"))
+        bool is_conn = iequals_lit(kv.first.data(), kv.first.size(), "Connection");
+        if (force_close && is_conn)
             continue;
+        size_t span_start = wire.size();
         wire.append(kv.first);
         wire.append(": ");
         wire.append(kv.second);
         wire.append("\r\n");
+        if (is_conn) conn_hdr_spans.emplace_back(span_start, wire.size() - span_start);
     }
 
     if (force_close) {
         wire.append("Connection: close\r\n");
     }
 
+    size_t hdr_end = wire.size();
     wire.append("\r\n");
     wire.append(body);
 
@@ -4485,8 +4520,23 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         return ERR_CONNECTION_INVALID;
     }
 
-    if (disconnect || caller_close || close_for_framing)
+    bool early_close = !more_data && !conn->body_eof;
+    if (disconnect || caller_close || close_for_framing || early_close)
         conn->close_after_response = true;
+    if (early_close && !force_close) {
+        /* Early response before request body EOF closes the socket; replace any Connection headers with Connection: close (SIB-H14C-4). */
+        for (auto it = conn_hdr_spans.rbegin(); it != conn_hdr_spans.rend(); ++it) {
+            wire.erase(it->first, it->second);
+            hdr_end -= it->second;
+        }
+        static const char kConnClose[] = "Connection: close\r\n";
+        wire.insert(hdr_end, kConnClose, sizeof(kConnClose) - 1);
+        if (wire.size() > UINT32_MAX) {
+            pthread_mutex_unlock(&g_mu);
+            return ERR_NOT_ENOUGH_MEMORY;
+        }
+        total_wire = (ULONG)wire.size();
+    }
     conn->disconnect_after_tx = disconnect || conn->close_after_response;
     conn->req_state = more_data ? ReqState::SendingMore : ReqState::Finishing;
     conn->tx_buf.append(wire);
@@ -4684,11 +4734,13 @@ static WINAPI ULONG tt_HttpAddFragmentToCache(HANDLE queue, const WCHAR *url_pre
     tt::Ref qobj = get_queue_obj(queue);
     if (!qobj) return ERR_INVALID_HANDLE;
     if (!url_prefix || !data_chunk) return ERR_INVALID_PARAMETER;
-    if (!probe_wstr_readable(url_prefix, MAX_URL_BYTES)) return ERR_NOACCESS;
+    std::u16string url_w;
+    ULONG ue = read_guest_wstr_http(url_prefix, MAX_URL_BYTES + 1, url_w);
+    if (ue != NO_ERROR) return ue;
     if (cache_policy && !tt_mem_readable(cache_policy, sizeof(HTTP_CACHE_POLICY_))) return ERR_NOACCESS;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
-    char *u8 = tt_w2u(url_prefix, -1);
+    char *u8 = tt_w2u((const WCHAR *)url_w.c_str(), (int)url_w.size());
     if (!u8) return ERR_OUTOFMEMORY;
     std::string key = to_lower_ascii(u8);
     free(u8);
@@ -4734,7 +4786,9 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
     tt::Ref qobj = get_queue_obj(queue);
     if (!qobj) return ERR_INVALID_HANDLE;
     if (!url_prefix) return ERR_INVALID_PARAMETER;
-    if (!probe_wstr_readable(url_prefix, MAX_URL_BYTES)) return ERR_NOACCESS;
+    std::u16string url_w;
+    ULONG ue = read_guest_wstr_http(url_prefix, MAX_URL_BYTES + 1, url_w);
+    if (ue != NO_ERROR) return ue;
     if (bytes_read && !tt_mem_writable(bytes_read, sizeof *bytes_read)) return ERR_NOACCESS;
     if (buf && buf_len && !tt_mem_writable(buf, buf_len)) return ERR_NOACCESS;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
@@ -4745,7 +4799,7 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
         memcpy(&br, byte_range, sizeof br);
     }
 
-    char *u8 = tt_w2u(url_prefix, -1);
+    char *u8 = tt_w2u((const WCHAR *)url_w.c_str(), (int)url_w.size());
     if (!u8) return ERR_OUTOFMEMORY;
     std::string key = to_lower_ascii(u8);
     free(u8);
@@ -4799,11 +4853,13 @@ static WINAPI ULONG tt_HttpFlushResponseCache(HANDLE queue, const WCHAR *url_pre
     tt::Ref qobj = get_queue_obj(queue);
     if (!qobj) return ERR_INVALID_HANDLE;
     if (!url_prefix) return ERR_INVALID_PARAMETER;
-    if (!probe_wstr_readable(url_prefix, MAX_URL_BYTES)) return ERR_NOACCESS;
+    std::u16string url_w;
+    ULONG ue = read_guest_wstr_http(url_prefix, MAX_URL_BYTES + 1, url_w);
+    if (ue != NO_ERROR) return ue;
     if (flags & ~1u) return ERR_INVALID_PARAMETER;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
-    char *u8 = tt_w2u(url_prefix, -1);
+    char *u8 = tt_w2u((const WCHAR *)url_w.c_str(), (int)url_w.size());
     if (!u8) return ERR_OUTOFMEMORY;
     std::string key = to_lower_ascii(u8);
     free(u8);

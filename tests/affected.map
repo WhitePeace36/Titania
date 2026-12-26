@@ -14348,3 +14348,15 @@ src/winrt_net.cpp                    ^test_h14j_rpcwinrt_1440\b
 src/windows_storage.cpp              ^test_h14j_rpcwinrt_1440\b
 src/winrt_classes_ext.cpp            ^test_h14j_rpcwinrt_1440\b
 tests/test_h14j_rpcwinrt_1440.c      ^test_h14j_rpcwinrt_1440\b
+# test_h14l_webxml_1440: Hunt-14 P5C wldap32/httpapi/webservices/msxml/msxml_http/xmllite/websocket
+src/wldap32.cpp                      ^test_h14l_webxml_1440\b
+src/httpapi.cpp                      ^test_h14l_webxml_1440\b
+src/webservices.cpp                  ^test_h14l_webxml_1440\b
+src/webservices_internal.h           ^test_h14l_webxml_1440\b
+src/webservices_xml.cpp              ^test_h14l_webxml_1440\b
+src/webservices_channel.cpp          ^test_h14l_webxml_1440\b
+src/msxml.cpp                        ^test_h14l_webxml_1440\b
+src/msxml_http.cpp                   ^test_h14l_webxml_1440\b
+src/xmllite.cpp                      ^test_h14l_webxml_1440\b
+src/websocket.cpp                    ^test_h14l_webxml_1440\b
+tests/test_h14l_webxml_1440.c        ^test_h14l_webxml_1440\b

@@ -280,7 +280,7 @@ bool ws_obj_unregister(void *ptr, uint32_t magic) {
 static void destroy_heap(WS_HEAP *heap);
 static void destroy_error(WS_ERROR *error);
 
-static bool ws_obj_acquire(const void *ptr, uint32_t magic) {
+bool ws_obj_acquire(const void *ptr, uint32_t magic) {
     if (!ptr) return false;
     tt::ScopedLock l(g_ws_obj_lock);
     auto it = g_ws_objs.find(ptr);
@@ -289,7 +289,7 @@ static bool ws_obj_acquire(const void *ptr, uint32_t magic) {
     return true;
 }
 
-static bool ws_obj_release(const void *ptr, uint32_t magic) {
+bool ws_obj_release(const void *ptr, uint32_t magic) {
     if (!ptr) return false;
     tt::ScopedLock l(g_ws_obj_lock);
     auto it = g_ws_objs.find(ptr);
@@ -301,7 +301,7 @@ static bool ws_obj_release(const void *ptr, uint32_t magic) {
     return false;
 }
 
-static bool ws_obj_begin_free(const void *ptr, uint32_t magic, bool *destroyNow) {
+bool ws_obj_begin_free(const void *ptr, uint32_t magic, bool *destroyNow) {
     *destroyNow = false;
     if (!ptr) return false;
     tt::ScopedLock l(g_ws_obj_lock);
@@ -323,6 +323,15 @@ struct HeapRef {
     HeapRef(const HeapRef &) = delete;
     HeapRef &operator=(const HeapRef &) = delete;
 };
+
+bool ws_heap_add_xmlbuf(WS_HEAP *heap, WS_XML_BUFFER *buf) {
+    HeapRef href(heap);
+    if (!href) return false;
+    pthread_mutex_lock(&heap->lock);
+    heap->ownedBuffers.push_back(buf);
+    pthread_mutex_unlock(&heap->lock);
+    return true;
+}
 
 struct ErrorRef {
     WS_ERROR *e = nullptr;
@@ -634,7 +643,8 @@ static HRESULT deep_copy_fault_code(WS_HEAP *heap, const WS_FAULT_CODE *src, WS_
 
 static HRESULT deep_copy_xml_buffer(WS_HEAP *heap, WS_XML_BUFFER *src, WS_XML_BUFFER **dst) {
     if (!src) { *dst = nullptr; return S_OK; }
-    if (!valid_xmlbuf(src)) return E_INVALIDARG;
+    XmlBufRef bref(src);
+    if (!bref) return E_INVALIDARG;
     WS_XML_BUFFER *nb = xmlbuf_create_internal(heap);
     if (!nb) return WS_E_QUOTA_EXCEEDED;
     if (src->bof) {

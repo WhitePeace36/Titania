@@ -339,9 +339,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     *supported = 0; *enabled = 0; return E_NOINTERFACE;
                 }
             }
-            tt::ScopedLock l(owner->mu);
+            DWORD en = 0;
+            { tt::ScopedLock l(owner->mu); en = owner->safety_opts; }
             *supported = 0x0b; /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | INTERFACESAFE_FOR_UNTRUSTED_DATA | INTERFACE_USES_SECURITY_MANAGER */
-            *enabled = owner->safety_opts;
+            *enabled = en;
             return S_OK;
         }
         HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD mask, DWORD enabled) override
@@ -424,7 +425,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                                 typedef HRESULT (WINAPI *get_sid_t)(IUnknown *, BYTE *, DWORD *, DWORD_PTR);
                                 BYTE sid[512]; DWORD cb = sizeof(sid);
                                 HRESULT sid_hr = E_FAIL;
-                                if (svt[3] && tt_mem_readable(svt[3], 1)) { tt::AppCall app; sid_hr = ((get_sid_t)svt[3])(sm, sid, &cb, 0); }
+                                if (svt[3] && tt_code_callable(svt[3])) { tt::AppCall app; sid_hr = ((get_sid_t)svt[3])(sm, sid, &cb, 0); }
                                 if (sid_hr >= 0 && cb > 4 && cb <= sizeof(sid)) {
                                     /* SecurityId format: "<scheme>:<host>" + 4-byte zone DWORD */
                                     std::string raw((const char *)sid, cb - 4);
@@ -442,19 +443,19 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         typedef HRESULT (WINAPI *get_url_t)(IUnknown *, BSTR *);
                         IUnknown *all = NULL;
                         HRESULT all_hr = E_FAIL;
-                        if (vt[8] && tt_mem_readable(vt[8], 1)) { tt::AppCall app; all_hr = ((get_all_t)vt[8])(doc2, &all); }
+                        if (vt[8] && tt_code_callable(vt[8])) { tt::AppCall app; all_hr = ((get_all_t)vt[8])(doc2, &all); }
                         if (all_hr >= 0 && all) {
                             refs.hold(all, safe_rel);
                             if (probe_vtable(all, 10)) {
                                 void **avt = *(void ***)all;
                                 LONG len = 0;
-                                if (avt[9] && tt_mem_readable(avt[9], 1)) { tt::AppCall app; ((get_len_t)avt[9])(all, &len); }
+                                if (avt[9] && tt_code_callable(avt[9])) { tt::AppCall app; ((get_len_t)avt[9])(all, &len); }
                             }
                             refs.undo(all);
                         }
                         BSTR u = NULL;
                         HRESULT url_hr = E_FAIL;
-                        if (vt[40] && tt_mem_readable(vt[40], 1)) { tt::AppCall app; url_hr = ((get_url_t)vt[40])(doc2, &u); }
+                        if (vt[40] && tt_code_callable(vt[40])) { tt::AppCall app; url_hr = ((get_url_t)vt[40])(doc2, &u); }
                         if (url_hr >= 0 && u) {
                             size_t ulen = 0;
                             if (tt_safe_cwcsnlen(u, 65536, &ulen)) doc_url = utf8(u);
@@ -758,9 +759,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             for (auto &p : resp)
                 if (!strcasecmp(p.first.c_str(), hh.c_str())) { if (found) all += ", "; all += p.second; found = true; }
         }
-        if (!found) { *v = tt_SysAllocStringLen(NULL, 0); return S_FALSE; }
+        if (!found) { *v = tt_SysAllocStringLen(NULL, 0); return *v ? S_FALSE : E_OUTOFMEMORY; }
         *v = bstr(all);
-        return S_OK;
+        return *v ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI getAllResponseHeaders(BSTR *v) override
     {
@@ -773,7 +774,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             raw = raw_headers;
         }
         *v = bstr(raw);
-        return S_OK;
+        return *v ? S_OK : E_OUTOFMEMORY;
     }
     /* the request body: text (UTF-8), bytes, one of our documents, or a stream */
     static HRESULT body_bytes(const VARIANT &in, std::string &out, bool *is_text = NULL)
@@ -855,9 +856,14 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         tt_http_apply_sec_flags(r, cert_flags);
         r->proxy = proxy; r->proxy_user = proxy_user; r->proxy_pass = proxy_pass;
         r->decompress = true;
+        /* Drop caller-supplied Content-Length so wire framing matches data.size() and never conflicts with TE (SIB-H14C-2). */
+        for (auto it = r->headers.begin(); it != r->headers.end(); ) {
+            if (!strcasecmp(it->first.c_str(), "Content-Length")) it = r->headers.erase(it);
+            else ++it;
+        }
         if (!data.empty() || method == "POST" || method == "PUT") {
             r->upload_total = data.size();
-            if (!r->upload_total) r->headers.push_back({ "Content-Length", "0" });
+            if (!r->upload_total && !has_hdr("Transfer-Encoding")) r->headers.push_back({ "Content-Length", "0" });
         }
         if (!data.empty() && !tt_http_write(r, data.data(), data.size())) { delete r; return E_OUTOFMEMORY; }
         if (!tt_http_start(r)) { HRESULT hr = send_error(tt_http_get_err(r)); delete r; return hr; }
@@ -1151,7 +1157,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             txt = status_text;
         }
         *s = bstr(txt);
-        return S_OK;
+        return *s ? S_OK : E_OUTOFMEMORY;
     }
     /* the charset of the Content-Type header, or "" */
     std::string charset()
@@ -1261,10 +1267,15 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         HRESULT hr = create ? create(NULL, TRUE, &u) : E_NOTIMPL;
         if (hr < 0) return hr;
         ISequentialStream_ *st = NULL;
-        u->QueryInterface(IID_ISequentialStream_, (void **)&st);
+        HRESULT qhr = u->QueryInterface(IID_ISequentialStream_, (void **)&st);
         ULONG w = 0;
-        if (st && b.size()) st->Write(b.data(), (ULONG)b.size(), &w);
+        HRESULT whr = S_OK;
+        if (b.size()) {
+            if (qhr < 0 || !st) whr = qhr < 0 ? qhr : E_NOINTERFACE;
+            else whr = st->Write(b.data(), (ULONG)b.size(), &w);
+        }
         if (st) st->Release();
+        if (whr < 0) { u->Release(); return whr; }
         /* positioned at the start */
         typedef HRESULT (WINAPI *seek_fn)(IUnknown *, int64_t, DWORD, void *);
         int64_t zero = 0;
@@ -1381,7 +1392,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             }
         }
         switch (opt) {
-        case -1: v->vt = VT_BSTR; v->bstrVal = bstr(url_copy); return S_OK;                 /* SXH_OPTION_URL */
+        case -1: { BSTR bs = bstr(url_copy); if (!bs) return E_OUTOFMEMORY; v->vt = VT_BSTR; v->bstrVal = bs; return S_OK; }                 /* SXH_OPTION_URL */
         case 0: v->vt = VT_I4; v->lVal = cp; return S_OK;                                   /* SXH_OPTION_URL_CODEPAGE */
         case 1: v->vt = VT_BOOL; v->boolVal = esc ? VARIANT_TRUE : VARIANT_FALSE; return S_OK;   /* ESCAPE_PERCENT_IN_URL */
         case 2: v->vt = VT_I4; v->lVal = cf; return S_OK;                                   /* IGNORE_SERVER_SSL_CERT_ERROR_FLAGS */

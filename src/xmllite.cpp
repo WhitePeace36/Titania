@@ -19,6 +19,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/com_slots.h"
+#include "util/unwind_undo.h"
 
 /* ================================================================== COM interfaces
  * (Outside anonymous namespace per CLAUDE.md: COM interfaces called on/by guest objects.) */
@@ -444,6 +445,26 @@ static inline void release_xl(tt::IUnknown *p)
 {
     if (tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
 }
+
+template <typename T>
+struct SelfPin {
+    T *p;
+    tt::UnwindUndo undo;
+    static void release_raw(void *raw) {
+        if (raw) static_cast<T *>(raw)->Release();
+    }
+    __attribute__((always_inline)) explicit SelfPin(T *o)
+        : p(o), undo((void *)nullptr, release_raw, /*at_end=*/false) {
+        p->AddRef();
+        undo.held(p);
+    }
+    __attribute__((always_inline)) ~SelfPin() {
+        undo.end();
+        p->Release();
+    }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
 
 class XmlReaderInputObj final : public tt::Com<XmlReaderInputObj, tt::IUnknown> {
     static pthread_mutex_t &live_lock()
@@ -1177,6 +1198,7 @@ public:
 
     HRESULT WINAPI SetInput(tt::IUnknown *input) override
     {
+        SelfPin<XmlReaderObj> pin(this);
         reset_stream_state();
         if (!input) {
             read_state_ = XMLREADSTATE_Initial;
@@ -1268,6 +1290,7 @@ public:
     HRESULT WINAPI GetProperty(UINT property, LONG_PTR *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(LONG_PTR))) return E_INVALIDARG_;
+        SelfPin<XmlReaderObj> pin(this);
         LONG_PTR v = 0;
         switch (property) {
         case XMLRPROP_MultiLanguage:
@@ -1292,6 +1315,7 @@ public:
 
     HRESULT WINAPI SetProperty(UINT property, LONG_PTR value) override
     {
+        SelfPin<XmlReaderObj> pin(this);
         switch (property) {
         case XMLRPROP_MultiLanguage: {
             tt::IUnknown *next = (tt::IUnknown *)value;
@@ -1338,6 +1362,7 @@ public:
     HRESULT WINAPI Read(UINT *pNodeType) override
     {
         if (pNodeType && !tt_mem_writable(pNodeType, sizeof(UINT))) return E_POINTER;
+        SelfPin<XmlReaderObj> pin(this);
         auto set_nt = [&](UINT nt) {
             if (pNodeType) memcpy(pNodeType, &nt, sizeof nt);
         };
@@ -1815,6 +1840,7 @@ public:
 
     HRESULT WINAPI GetValue(const WCHAR **value, UINT *value_length) override
     {
+        SelfPin<XmlReaderObj> pin(this);
         if (comment_pending_) {
             HRESULT hr = finish_pending_comment();
             if (FAILED(hr)) {
@@ -1848,6 +1874,7 @@ public:
 
     HRESULT WINAPI ReadValueChunk(WCHAR *buffer, UINT chunk_size, UINT *read) override
     {
+        SelfPin<XmlReaderObj> pin(this);
         if (read) {
             if (!tt_mem_writable(read, sizeof(UINT))) return E_POINTER;
             UINT z = 0;
@@ -2230,6 +2257,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
             { tt::AppCall app; hr = stream_->Write(bytes.data() + off, chunk, &wr); }
             if (FAILED(hr)) return hr;
             if (wr == 0) return E_FAIL_;
+            if (wr > chunk) wr = chunk;
             off += wr;
         }
         return S_OK;
@@ -2423,7 +2451,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (guid_eq_xl(*piid, IID_IXmlWriterLite_)) {
             AddRef();
             *out = static_cast<IXmlWriterLite_ *>(&lite_);
@@ -2434,6 +2462,7 @@ public:
 
     HRESULT WINAPI SetOutput(tt::IUnknown *pOutput) override
     {
+        SelfPin<XmlWriterObj> pin(this);
         if (stream_) {
             while (!stack_.empty()) {
                 if (FAILED(WriteEndElement())) break;
@@ -2521,6 +2550,7 @@ public:
     HRESULT WINAPI GetProperty(UINT nProperty, LONG_PTR *ppValue) override
     {
         if (!ppValue || !tt_mem_writable(ppValue, sizeof(LONG_PTR))) return E_INVALIDARG_;
+        SelfPin<XmlWriterObj> pin(this);
         LONG_PTR v = 0;
         switch (nProperty) {
         case XMLWPROP_MultiLanguage:
@@ -2539,6 +2569,7 @@ public:
 
     HRESULT WINAPI SetProperty(UINT nProperty, LONG_PTR pValue) override
     {
+        SelfPin<XmlWriterObj> pin(this);
         switch (nProperty) {
         case XMLWPROP_MultiLanguage: {
             tt::IUnknown *next = (tt::IUnknown *)pValue;
@@ -3078,6 +3109,7 @@ public:
 
     HRESULT WINAPI WriteAttributes(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
+        SelfPin<XmlWriterObj> pin(this);
         if (!tt_probe_com_slots(pReader, {7, 8, 9, 11, 13, 14, 15, 16}) ||
             (!fWriteDefaultAttributes && !tt_probe_com_slots(pReader, {19})))
             return E_INVALIDARG_;
@@ -3140,6 +3172,7 @@ public:
 
     HRESULT WINAPI WriteNodeShallow(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
+        SelfPin<XmlWriterObj> pin(this);
         if (!tt_probe_com_slots(pReader, {7})) return E_INVALIDARG_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         UINT nt = XMLNODE_None;
@@ -3224,6 +3257,7 @@ public:
 
     HRESULT WINAPI WriteNode(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
+        SelfPin<XmlWriterObj> pin(this);
         if (!tt_probe_com_slots(pReader, {6, 7})) return E_INVALIDARG_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         UINT nt = XMLNODE_None;
@@ -3281,6 +3315,7 @@ public:
 
     HRESULT WINAPI Flush() override
     {
+        SelfPin<XmlWriterObj> pin(this);
         return flush_buf();
     }
 };

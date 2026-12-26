@@ -382,10 +382,13 @@ static inline bool probe_write(void *p, size_t n)
 static bool safe_read_cstr(const char *s, std::string &out, size_t max_len = BER_MAX_BYTES) { return tt_read_guest_astr(s, out, max_len, true); }
 static bool safe_read_wstr(const WCHAR *w, std::u16string &out, size_t max_len = BER_MAX_BYTES / 2) { return tt_read_guest_wstr(w, out, max_len, true); }
 
-/* a counted value of the program: our copy of it (the length is read once), its bytes readable */
-static bool berval_read(const BERVAL_ *p, BERVAL_ &v) { return tt_probe_read_val(p, &v) && v.bv_len <= BER_MAX_BYTES && (!v.bv_len || probe_read(v.bv_val, v.bv_len)); }
+/* a counted value of the program: our copy of it (the length is read once), its bytes readable.
+ * Uses non-clamped tt_peek_copy/probe_read so internal host-stack callers work on non-LAA i386 (H14L-2). */
+static bool berval_read(const BERVAL_ *p, BERVAL_ &v) { return p && tt_peek_copy(&v, p, sizeof(v)) && v.bv_len <= BER_MAX_BYTES && (!v.bv_len || probe_read(v.bv_val, v.bv_len)); }
 
 /* ---- Ownership tracker (prevents double-free / foreign-pointer free) ---- */
+
+struct MsgData;
 
 struct AllocTracker {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -393,7 +396,7 @@ struct AllocTracker {
     std::unordered_set<BERVAL_ *> bervals;
     std::unordered_set<BERVAL_ **> bvecs;
     std::unordered_set<LDAPMessage_ *> msgs;
-    std::unordered_set<LDAPMessage_ *> msg_nodes;
+    std::unordered_map<LDAPMessage_ *, MsgData *> msg_nodes;
     std::unordered_set<LDAPControlA_ *> ctrl_a;
     std::unordered_set<LDAPControlW_ *> ctrl_w;
     std::unordered_set<LDAPControlA_ **> ctrls_a;
@@ -746,6 +749,7 @@ struct ParsedControl {
 };
 
 struct MsgData {
+    LONG refs = 1;
     ULONG msgid = 0;
     ULONG msgtype = 0;
     ULONG result_code = LDAP_SUCCESS;
@@ -760,16 +764,51 @@ struct MsgData {
     bool has_ext_val = false;
 };
 
+static inline void msg_data_release(MsgData *md)
+{
+    if (md && __atomic_sub_fetch(&md->refs, 1, __ATOMIC_ACQ_REL) == 0) delete md;
+}
+
+struct MsgDataRef {
+    MsgData *p = nullptr;
+    MsgDataRef() = default;
+    explicit MsgDataRef(MsgData *m) : p(m) {}
+    ~MsgDataRef() { msg_data_release(p); }
+    MsgDataRef(const MsgDataRef &) = delete;
+    MsgDataRef &operator=(const MsgDataRef &) = delete;
+    MsgDataRef(MsgDataRef &&o) noexcept : p(o.p) { o.p = nullptr; }
+    MsgDataRef &operator=(MsgDataRef &&o) noexcept {
+        if (this != &o) { msg_data_release(p); p = o.p; o.p = nullptr; }
+        return *this;
+    }
+    explicit operator bool() const { return p != nullptr; }
+    MsgData *operator->() const { return p; }
+    MsgData *get() const { return p; }
+};
+
+static MsgDataRef msg_data_acquire(LDAPMessage_ *entry)
+{
+    if (!entry) return {};
+    tt::ScopedLock l(g_allocs.lock);
+    auto it = g_allocs.msg_nodes.find(entry);
+    if (it == g_allocs.msg_nodes.end() || !it->second) return {};
+    __atomic_add_fetch(&it->second->refs, 1, __ATOMIC_ACQ_REL);
+    return MsgDataRef(it->second);
+}
+
 static LDAPMessage_ *alloc_ldap_msg(LDAP_ *ld, MsgData *data)
 {
     LDAPMessage_ *m = (LDAPMessage_ *)calloc(1, sizeof(LDAPMessage_));
-    if (!m) { delete data; return nullptr; }
+    if (!m) { msg_data_release(data); return nullptr; }
     m->lm_msgid = data->msgid;
     m->lm_msgtype = data->msgtype;
     m->lm_ber = data;
     m->Connection = ld;
     m->lm_returncode = data->result_code;
-    track_add(g_allocs.msg_nodes, m);
+    {
+        tt::ScopedLock l(g_allocs.lock);
+        g_allocs.msg_nodes[m] = data;
+    }
     return m;
 }
 
@@ -777,8 +816,16 @@ static void free_ldap_msg_chain_untracked(LDAPMessage_ *m)
 {
     while (m) {
         LDAPMessage_ *next = m->lm_chain ? m->lm_chain : m->lm_next;
-        track_take(g_allocs.msg_nodes, m);
-        delete (MsgData *)m->lm_ber;
+        MsgData *md = nullptr;
+        {
+            tt::ScopedLock l(g_allocs.lock);
+            auto it = g_allocs.msg_nodes.find(m);
+            if (it != g_allocs.msg_nodes.end()) {
+                md = it->second;
+                g_allocs.msg_nodes.erase(it);
+            }
+        }
+        msg_data_release(md);
         free(m);
         m = next;
     }
@@ -929,11 +976,13 @@ static void session_free_tls_locked(LdapSession *s)
     s->ssl_ctx = nullptr;
 }
 
-static void session_close_transport_locked(LdapSession *s)
+static void session_close_transport_locked(LdapSession *s, bool flush_tls = true)
 {
     if (s->ssl) {
-        SSL_shutdown(s->ssl);
-        tt_tls_flush(s->ssl);
+        if (flush_tls) {
+            SSL_shutdown(s->ssl);
+            tt_tls_flush(s->ssl);
+        }
     }
     session_free_tls_locked(s);
     if (s->sock >= 0) {
@@ -1227,24 +1276,28 @@ static int ldap_tls_verify_cb(int ok, X509_STORE_CTX *xctx)
     if (vctx && vctx->s && vctx->server_cert_cb) {
         if (X509_STORE_CTX_get_error_depth(xctx) > 0) return 1;
         if (vctx->cb_result < 0) {
-            typedef void *(WINAPI *create_cert_fn)(DWORD, const BYTE *, DWORD);
-            static create_cert_fn create_cert = (create_cert_fn)tt_builtin_lookup("crypt32", "CertCreateCertificateContext");
-            void *cert_ctx = nullptr;
-            if (cert && create_cert) {
-                unsigned char *der = nullptr;
-                int n = i2d_X509(cert, &der);
-                if (n > 0) cert_ctx = create_cert(1 /* X509_ASN_ENCODING */, der, (DWORD)n);
-                OPENSSL_free(der);
+            if (!tt_code_callable(vctx->server_cert_cb)) {
+                vctx->cb_result = 0;
+            } else {
+                typedef void *(WINAPI *create_cert_fn)(DWORD, const BYTE *, DWORD);
+                static create_cert_fn create_cert = (create_cert_fn)tt_builtin_lookup("crypt32", "CertCreateCertificateContext");
+                void *cert_ctx = nullptr;
+                if (cert && create_cert) {
+                    unsigned char *der = nullptr;
+                    int n = i2d_X509(cert, &der);
+                    if (n > 0) cert_ctx = create_cert(1 /* X509_ASN_ENCODING */, der, (DWORD)n);
+                    OPENSSL_free(der);
+                }
+                /* Per WinLDAP VERIFYSERVERCERT contract, ownership of *ppServerCert transfers to the callback.
+                 * Invoked WITHOUT LdapSession::lock held so guest callbacks cannot deadlock or fault under lock. */
+                typedef BOOLEAN (CDECL *verify_server_cert_fn)(LDAP_ *, void **);
+                BOOLEAN accepted;
+                {
+                    tt::AppCall ac;
+                    accepted = ((verify_server_cert_fn)vctx->server_cert_cb)(&vctx->s->pub, &cert_ctx);
+                }
+                vctx->cb_result = accepted ? 1 : 0;
             }
-            /* Per WinLDAP VERIFYSERVERCERT contract, ownership of *ppServerCert transfers to the callback.
-             * Invoked WITHOUT LdapSession::lock held so guest callbacks cannot deadlock or fault under lock. */
-            typedef BOOLEAN (CDECL *verify_server_cert_fn)(LDAP_ *, void **);
-            BOOLEAN accepted;
-            {
-                tt::AppCall ac;
-                accepted = ((verify_server_cert_fn)vctx->server_cert_cb)(&vctx->s->pub, &cert_ctx);
-            }
-            vctx->cb_result = accepted ? 1 : 0;
         }
         if (!vctx->cb_result) {
             X509_STORE_CTX_set_error(xctx, X509_V_ERR_CERT_REJECTED);
@@ -2659,7 +2712,7 @@ static ULONG do_search(LDAP_ *ld, const std::string &base, ULONG scope, const st
 
     std::vector<uint8_t> body, attr_seq;
     LDAP_TIMEVAL_ limit;
-    if (tv) tv = tt_probe_read_val(tv, &limit) ? &limit : nullptr;
+    if (tv) tv = tt_peek_copy(&limit, tv, sizeof(limit)) ? &limit : nullptr;
     ULONG tlim = tv && tv->tv_sec > 0 ? (ULONG)tv->tv_sec : s->pub.ld_timelimit;
     bool enc_ok = ber_write_octets(body, 0x04, base) &&
                   ber_write_int(body, 0x0A, (int64_t)(scope <= 2 ? scope : LDAP_SCOPE_SUBTREE_)) &&
@@ -4062,7 +4115,10 @@ static ULONG set_option_common(LDAP_ *ld, INT option, const void *invalue, bool 
     case LDAP_OPT_FAST_CONCURRENT_BIND_:if (!read_bool_opt(tmp)) return LDAP_PARAM_ERROR; s->fast_concurrent_bind = tmp; return LDAP_SUCCESS;
     case LDAP_OPT_SEND_TIMEOUT_:        if (!read_u32(tmp)) return LDAP_PARAM_ERROR; s->send_timeout = tmp; return LDAP_SUCCESS;
     case LDAP_OPT_CLIENT_CERTIFICATE_:  s->client_cert_cb = (void *)invalue; return LDAP_SUCCESS;
-    case LDAP_OPT_SERVER_CERTIFICATE_:  s->server_cert_cb = (void *)invalue; return LDAP_SUCCESS;
+    case LDAP_OPT_SERVER_CERTIFICATE_:
+        if (invalue && !tt_code_callable(invalue)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+        s->server_cert_cb = (void *)invalue;
+        return LDAP_SUCCESS;
     case LDAP_OPT_AUTO_RECONNECT_:
         if (!read_flag_opt(tmp) || (tmp != 0 && tmp != 1)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
         s->auto_reconnect = tmp;
@@ -4504,6 +4560,18 @@ static void session_exclusive_release(LdapSession *s)
     if (s->connected && !s->writer && session_flush_out_locked(s) < 0) session_close_transport_locked(s);
 }
 
+/* Host-only at_end=true unwind release: plain lock, no network/TLS flush under tt_nosuspend >= 1 (SIB-H14A-3). */
+static void session_exclusive_unwind(LdapSession *s)
+{
+    if (!s) return;
+    tt_mutex_lock_plain(&s->lock);
+    s->exclusive = 0;
+    s->handshake = false;
+    if (s->start_tls == LdapSession::StartTls::Asked) session_close_transport_locked(s, false);
+    pthread_cond_broadcast(&s->cond);
+    tt_mutex_unlock_plain(&s->lock);
+}
+
 /* The connection for one thread alone (StartTLS, StopTLS); what comes later waits. */
 struct SessionExclusive {
     LdapSession *s = nullptr;
@@ -4548,7 +4616,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     if (!s) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     using StartTls = LdapSession::StartTls;
     SessionExclusive exclusive;   /* (whatever fails from here on: its end closes a connection whose StartTLS is open) */
-    tt::UnwindUndo excl_undo(nullptr, [](void *p) { session_exclusive_release((LdapSession *)p); }, true);
+    tt::UnwindUndo excl_undo(nullptr, [](void *p) { session_exclusive_unwind((LdapSession *)p); }, true);
     bool was_bound;
     {
         tt::ScopedLock l(s->lock);
@@ -4820,15 +4888,17 @@ static CDECL LDAPMessage_ *tt_ldap_next_reference(LDAP_ *ld, LDAPMessage_ *entry
 static CDECL char *tt_ldap_get_dnA(LDAP_ *ld, LDAPMessage_ *entry)
 {
     (void)ld;
-    if (!probe_read(entry, sizeof(*entry)) || !entry->lm_ber) return nullptr;
-    return utf8_to_acp_tracked(((MsgData *)entry->lm_ber)->dn);
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!md) return nullptr;
+    return utf8_to_acp_tracked(md->dn);
 }
 
 static CDECL WCHAR *tt_ldap_get_dnW(LDAP_ *ld, LDAPMessage_ *entry)
 {
     (void)ld;
-    if (!probe_read(entry, sizeof(*entry)) || !entry->lm_ber) return nullptr;
-    return utf8_to_wide_tracked(((MsgData *)entry->lm_ber)->dn);
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!md) return nullptr;
+    return utf8_to_wide_tracked(md->dn);
 }
 
 static CDECL char *tt_ldap_first_attributeA(LDAP_ *ld, LDAPMessage_ *entry, BerElement_ **ptr)
@@ -4838,9 +4908,8 @@ static CDECL char *tt_ldap_first_attributeA(LDAP_ *ld, LDAPMessage_ *entry, BerE
         if (!probe_write(ptr, sizeof(*ptr))) return nullptr;
         *ptr = nullptr;
     }
-    if (!probe_read(entry, sizeof(*entry)) || !entry->lm_ber) return nullptr;
-    auto *md = (MsgData *)entry->lm_ber;
-    if (md->attrs.empty()) return nullptr;
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!md || md->attrs.empty()) return nullptr;
     if (ptr) {
         BerImpl *b = new (std::nothrow) BerImpl();
         if (b) { b->is_attr_iter = true; b->attr_idx = 1; *ptr = ber_wrap(b); }
@@ -4855,9 +4924,8 @@ static CDECL WCHAR *tt_ldap_first_attributeW(LDAP_ *ld, LDAPMessage_ *entry, Ber
         if (!probe_write(ptr, sizeof(*ptr))) return nullptr;
         *ptr = nullptr;
     }
-    if (!probe_read(entry, sizeof(*entry)) || !entry->lm_ber) return nullptr;
-    auto *md = (MsgData *)entry->lm_ber;
-    if (md->attrs.empty()) return nullptr;
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!md || md->attrs.empty()) return nullptr;
     if (ptr) {
         BerImpl *b = new (std::nothrow) BerImpl();
         if (b) { b->is_attr_iter = true; b->attr_idx = 1; *ptr = ber_wrap(b); }
@@ -4869,8 +4937,8 @@ static CDECL char *tt_ldap_next_attributeA(LDAP_ *ld, LDAPMessage_ *entry, BerEl
 {
     (void)ld;
     BerImpl *b = ber_impl(ptr);
-    if (!probe_read(entry, sizeof(*entry)) || !entry->lm_ber || !b || !b->is_attr_iter) return nullptr;
-    auto *md = (MsgData *)entry->lm_ber;
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!md || !b || !b->is_attr_iter) return nullptr;
     if (b->attr_idx >= md->attrs.size()) return nullptr;
     return utf8_to_acp_tracked(md->attrs[b->attr_idx++].name);
 }
@@ -4879,8 +4947,8 @@ static CDECL WCHAR *tt_ldap_next_attributeW(LDAP_ *ld, LDAPMessage_ *entry, BerE
 {
     (void)ld;
     BerImpl *b = ber_impl(ptr);
-    if (!probe_read(entry, sizeof(*entry)) || !entry->lm_ber || !b || !b->is_attr_iter) return nullptr;
-    auto *md = (MsgData *)entry->lm_ber;
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!md || !b || !b->is_attr_iter) return nullptr;
     if (b->attr_idx >= md->attrs.size()) return nullptr;
     return utf8_to_wide_tracked(md->attrs[b->attr_idx++].name);
 }
@@ -4897,8 +4965,9 @@ static CDECL char **tt_ldap_get_valuesA(LDAP_ *ld, LDAPMessage_ *entry, char *at
     (void)ld;
     bool ok = true;
     std::string a = acp_to_utf8_safe(attr, &ok);
-    if (!ok || !attr || !probe_read(entry, sizeof(*entry)) || !entry->lm_ber) return nullptr;
-    const ParsedAttr *pa = find_attr_ci((MsgData *)entry->lm_ber, a);
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!ok || !attr || !md) return nullptr;
+    const ParsedAttr *pa = find_attr_ci(md.get(), a);
     if (!pa || pa->vals.empty()) return nullptr;
     char **arr = (char **)calloc(pa->vals.size() + 1, sizeof(char *));
     if (!arr) return nullptr;
@@ -4915,8 +4984,9 @@ static CDECL WCHAR **tt_ldap_get_valuesW(LDAP_ *ld, LDAPMessage_ *entry, WCHAR *
     (void)ld;
     bool ok = true;
     std::string a = wide_to_utf8_safe(attr, &ok);
-    if (!ok || !attr || !probe_read(entry, sizeof(*entry)) || !entry->lm_ber) return nullptr;
-    const ParsedAttr *pa = find_attr_ci((MsgData *)entry->lm_ber, a);
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!ok || !attr || !md) return nullptr;
+    const ParsedAttr *pa = find_attr_ci(md.get(), a);
     if (!pa || pa->vals.empty()) return nullptr;
     WCHAR **arr = (WCHAR **)calloc(pa->vals.size() + 1, sizeof(WCHAR *));
     if (!arr) return nullptr;
@@ -4933,8 +5003,9 @@ static CDECL BERVAL_ **tt_ldap_get_values_lenA(LDAP_ *ld, LDAPMessage_ *entry, c
     (void)ld;
     bool ok = true;
     std::string a = acp_to_utf8_safe(attr, &ok);
-    if (!ok || !attr || !probe_read(entry, sizeof(*entry)) || !entry->lm_ber) return nullptr;
-    const ParsedAttr *pa = find_attr_ci((MsgData *)entry->lm_ber, a);
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!ok || !attr || !md) return nullptr;
+    const ParsedAttr *pa = find_attr_ci(md.get(), a);
     if (!pa || pa->vals.empty()) return nullptr;
     BERVAL_ **arr = (BERVAL_ **)calloc(pa->vals.size() + 1, sizeof(BERVAL_ *));
     if (!arr) return nullptr;
@@ -4949,8 +5020,9 @@ static CDECL BERVAL_ **tt_ldap_get_values_lenW(LDAP_ *ld, LDAPMessage_ *entry, W
     (void)ld;
     bool ok = true;
     std::string a = wide_to_utf8_safe(attr, &ok);
-    if (!ok || !attr || !probe_read(entry, sizeof(*entry)) || !entry->lm_ber) return nullptr;
-    const ParsedAttr *pa = find_attr_ci((MsgData *)entry->lm_ber, a);
+    MsgDataRef md = msg_data_acquire(entry);
+    if (!ok || !attr || !md) return nullptr;
+    const ParsedAttr *pa = find_attr_ci(md.get(), a);
     if (!pa || pa->vals.empty()) return nullptr;
     BERVAL_ **arr = (BERVAL_ **)calloc(pa->vals.size() + 1, sizeof(BERVAL_ *));
     if (!arr) return nullptr;
@@ -4961,6 +5033,30 @@ static CDECL BERVAL_ **tt_ldap_get_values_lenW(LDAP_ *ld, LDAPMessage_ *entry, W
 }
 
 /* ---- Result & Reference Parsing ---- */
+
+/* Walk LDAPMessage::lm_chain to the terminal result message using Floyd cycle detection. */
+static MsgDataRef msg_chain_find_result(LDAPMessage_ *head)
+{
+    LDAPMessage_ *cur = head, *slow = head;
+    MsgDataRef md = msg_data_acquire(cur);
+    for (size_t steps = 0; md; ++steps) {
+        LDAPMessage_ snap{};
+        if (!tt_peek_copy(&snap, cur, sizeof(snap))) return {};
+        if (!snap.lm_chain ||
+            (snap.lm_msgtype != LDAP_RES_SEARCH_ENTRY_ && snap.lm_msgtype != LDAP_RES_REFERRAL_))
+            return md;
+        cur = snap.lm_chain;
+        if (steps & 1) {
+            LDAPMessage_ ssnap{};
+            if (!tt_peek_copy(&ssnap, slow, sizeof(ssnap))) return {};
+            slow = ssnap.lm_chain;
+        }
+        if (cur == slow) return {}; /* cycle in lm_chain */
+        if (steps >= 65536) return {};
+        md = msg_data_acquire(cur);
+    }
+    return {};
+}
 
 static CDECL ULONG tt_ldap_parse_resultA(LDAP_ *ld, LDAPMessage_ *res, ULONG *retcode, char **matched,
                                          char **errmsg, char ***referrals, LDAPControlA_ ***sctrls, BOOLEAN freeit)
@@ -4986,10 +5082,7 @@ static CDECL ULONG tt_ldap_parse_resultA(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    LDAPMessage_ *cur = res;
-    while (cur->lm_chain && (cur->lm_msgtype == LDAP_RES_SEARCH_ENTRY_ || cur->lm_msgtype == LDAP_RES_REFERRAL_))
-        cur = cur->lm_chain;
-    auto *md = (MsgData *)cur->lm_ber;
+    MsgDataRef md = msg_chain_find_result(res);
     if (!md) { set_ldap_err(s ? &s->pub : nullptr, LDAP_DECODING_ERROR); return LDAP_DECODING_ERROR; }
     if (retcode) *retcode = md->result_code;
     if (matched) *matched = md->matched_dn.empty() ? nullptr : utf8_to_acp_tracked(md->matched_dn);
@@ -5046,10 +5139,7 @@ static CDECL ULONG tt_ldap_parse_resultW(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    LDAPMessage_ *cur = res;
-    while (cur->lm_chain && (cur->lm_msgtype == LDAP_RES_SEARCH_ENTRY_ || cur->lm_msgtype == LDAP_RES_REFERRAL_))
-        cur = cur->lm_chain;
-    auto *md = (MsgData *)cur->lm_ber;
+    MsgDataRef md = msg_chain_find_result(res);
     if (!md) { set_ldap_err(s ? &s->pub : nullptr, LDAP_DECODING_ERROR); return LDAP_DECODING_ERROR; }
     if (retcode) *retcode = md->result_code;
     if (matched) *matched = md->matched_dn.empty() ? nullptr : utf8_to_wide_tracked(md->matched_dn);
@@ -5085,12 +5175,11 @@ static CDECL ULONG tt_ldap_parse_resultW(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
 static CDECL ULONG tt_ldap_parse_referenceA(LDAP_ *ld, LDAPMessage_ *msg, char ***referrals)
 {
     SessionRef s = session_acquire(ld);
-    if (!s || !msg || !track_has(g_allocs.msg_nodes, msg) || !probe_read(msg, sizeof(*msg)) || !msg->lm_ber ||
-        !probe_write(referrals, sizeof(*referrals))) {
+    MsgDataRef md = msg_data_acquire(msg);
+    if (!s || !md || !probe_write(referrals, sizeof(*referrals))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    auto *md = (MsgData *)msg->lm_ber;
     if (md->referrals.empty()) { *referrals = nullptr; set_ldap_err(&s->pub, LDAP_SUCCESS); return LDAP_SUCCESS; }
     char **arr = (char **)calloc(md->referrals.size() + 1, sizeof(char *));
     if (!arr) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
@@ -5104,12 +5193,11 @@ static CDECL ULONG tt_ldap_parse_referenceA(LDAP_ *ld, LDAPMessage_ *msg, char *
 static CDECL ULONG tt_ldap_parse_referenceW(LDAP_ *ld, LDAPMessage_ *msg, WCHAR ***referrals)
 {
     SessionRef s = session_acquire(ld);
-    if (!s || !msg || !track_has(g_allocs.msg_nodes, msg) || !probe_read(msg, sizeof(*msg)) || !msg->lm_ber ||
-        !probe_write(referrals, sizeof(*referrals))) {
+    MsgDataRef md = msg_data_acquire(msg);
+    if (!s || !md || !probe_write(referrals, sizeof(*referrals))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    auto *md = (MsgData *)msg->lm_ber;
     if (md->referrals.empty()) { *referrals = nullptr; set_ldap_err(&s->pub, LDAP_SUCCESS); return LDAP_SUCCESS; }
     WCHAR **arr = (WCHAR **)calloc(md->referrals.size() + 1, sizeof(WCHAR *));
     if (!arr) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
@@ -5131,13 +5219,13 @@ static CDECL ULONG tt_ldap_parse_extended_resultA(LDAP_ *ld, LDAPMessage_ *res, 
         set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED);
         return LDAP_NO_RESULTS_RETURNED;
     }
-    if (!track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res)) || !res->lm_ber ||
+    MsgDataRef md = track_has(g_allocs.msgs, res) ? msg_data_acquire(res) : MsgDataRef{};
+    if (!md ||
         (oid && !probe_write(oid, sizeof(*oid))) ||
         (data && !probe_write(data, sizeof(*data)))) {
         set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    auto *md = (MsgData *)res->lm_ber;
     if (oid) *oid = md->ext_oid.empty() ? nullptr : utf8_to_acp_tracked(md->ext_oid);
     if (data) *data = md->has_ext_val ? alloc_berval(md->ext_val.empty() ? nullptr : md->ext_val.data(), md->ext_val.size()) : nullptr;
     if (freeit) free_ldap_msg_chain_tracked(res);
@@ -5156,13 +5244,13 @@ static CDECL ULONG tt_ldap_parse_extended_resultW(LDAP_ *ld, LDAPMessage_ *res, 
         set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED);
         return LDAP_NO_RESULTS_RETURNED;
     }
-    if (!track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res)) || !res->lm_ber ||
+    MsgDataRef md = track_has(g_allocs.msgs, res) ? msg_data_acquire(res) : MsgDataRef{};
+    if (!md ||
         (oid && !probe_write(oid, sizeof(*oid))) ||
         (data && !probe_write(data, sizeof(*data)))) {
         set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    auto *md = (MsgData *)res->lm_ber;
     if (oid) *oid = md->ext_oid.empty() ? nullptr : utf8_to_wide_tracked(md->ext_oid);
     if (data) *data = md->has_ext_val ? alloc_berval(md->ext_val.empty() ? nullptr : md->ext_val.data(), md->ext_val.size()) : nullptr;
     if (freeit) free_ldap_msg_chain_tracked(res);
@@ -5835,17 +5923,20 @@ static CDECL ULONG tt_ldap_get_paged_count(LDAP_ *ld, void *search_block, ULONG 
 {
     SessionRef s = session_acquire(ld);
     SearchRef st = search_acquire(search_block);
-    if (!st || !probe_read(results, sizeof(*results)) ||
+    if (!st || !results ||
         (total_count && !probe_write(total_count, sizeof(*total_count)))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
-    LDAPMessage_ *cur = results;
-    while (cur->lm_chain && (cur->lm_msgtype == LDAP_RES_SEARCH_ENTRY_ || cur->lm_msgtype == LDAP_RES_REFERRAL_))
-        cur = cur->lm_chain;
-    auto *md = (MsgData *)cur->lm_ber;
-    tt::ScopedLock l(st->lock);
-    if (md) {
+    MsgDataRef md = msg_chain_find_result(results);
+    if (!md) {
+        set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
+    ULONG out_count = 0;
+    {
+        tt::ScopedLock l(st->lock);
+        bool matched = false;
         for (const auto &c : md->controls) {
             if (c.oid == OID_PAGED_RESULT) {
                 BERVAL_ *ck = nullptr;
@@ -5855,14 +5946,18 @@ static CDECL ULONG tt_ldap_get_paged_count(LDAP_ *ld, void *search_block, ULONG 
                     if (ck && ck->bv_len) st->cookie.assign((const uint8_t *)ck->bv_val, (const uint8_t *)ck->bv_val + ck->bv_len);
                     else { st->cookie.clear(); st->done = true; }
                     tt_ber_bvfree(ck);
-                    if (total_count) *total_count = cnt;
-                    return LDAP_SUCCESS;
+                    out_count = cnt;
+                    matched = true;
+                    break;
                 }
             }
         }
+        if (!matched) {
+            st->done = true;
+            out_count = st->total_count;
+        }
     }
-    st->done = true;
-    if (total_count) *total_count = st->total_count;
+    if (total_count) tt_poke(total_count, out_count);
     return LDAP_SUCCESS;
 }
 

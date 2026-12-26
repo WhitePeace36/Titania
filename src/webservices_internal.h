@@ -7,6 +7,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -1799,6 +1800,35 @@ constexpr uint32_t MAGIC_SECCTX  = 0x57535343u; /* WSSC */
 void ws_obj_register(void *ptr, uint32_t magic);
 bool ws_obj_valid(const void *ptr, uint32_t magic);
 bool ws_obj_unregister(void *ptr, uint32_t magic);
+bool ws_obj_acquire(const void *ptr, uint32_t magic);
+bool ws_obj_release(const void *ptr, uint32_t magic);
+bool ws_obj_begin_free(const void *ptr, uint32_t magic, bool *destroyNow);
+bool ws_heap_add_xmlbuf(WS_HEAP *heap, WS_XML_BUFFER *buf);
+
+template <typename T, uint32_t Magic, void (*Destroy)(T *)>
+struct WsObjRef {
+    T *p = nullptr;
+    tt::UnwindUndo undo;
+    static void release_raw(void *raw) {
+        auto *obj = static_cast<T *>(raw);
+        if (obj && ws_obj_release(obj, Magic)) Destroy(obj);
+    }
+    __attribute__((always_inline)) explicit WsObjRef(T *obj)
+        : undo((void *)nullptr, release_raw, /*at_end=*/false) {
+        if (ws_obj_acquire(obj, Magic)) {
+            p = obj;
+            undo.held(obj);
+        }
+    }
+    __attribute__((always_inline)) ~WsObjRef() {
+        undo.end();
+        if (p && ws_obj_release(p, Magic)) Destroy(p);
+    }
+    explicit operator bool() const { return p != nullptr; }
+    T *get() const { return p; }
+    WsObjRef(const WsObjRef &) = delete;
+    WsObjRef &operator=(const WsObjRef &) = delete;
+};
 
 /* ---- Internal Heap ---- */
 struct WS_HEAP {
@@ -1975,14 +2005,17 @@ bool lookup_static_dict(const BYTE *bytes, ULONG len, ULONG *idOut);
 const WS_XML_STRING *lookup_static_dict_by_id(ULONG id);
 
 /* XML Buffer internal lifecycle & validation */
-bool valid_xmlbuf(const WS_XML_BUFFER *b);
-bool valid_reader(const WS_XML_READER *r);
-bool valid_writer(const WS_XML_WRITER *w);
 bool xmlbuf_owns_node(const WS_XML_BUFFER *buf, const XmlNode *n);
 void xmlbuf_register_subtree(WS_XML_BUFFER *buf, XmlNode *n);
 void xmlbuf_unregister_subtree(WS_XML_BUFFER *buf, XmlNode *n);
 WS_XML_BUFFER *xmlbuf_create_internal(WS_HEAP *heap);
 void xmlbuf_destroy_internal(WS_XML_BUFFER *buf);
+void xmlbuf_delete_internal(WS_XML_BUFFER *buf);
+void xmlreader_delete_internal(WS_XML_READER *r);
+void xmlwriter_delete_internal(WS_XML_WRITER *w);
+using XmlBufRef = WsObjRef<WS_XML_BUFFER, MAGIC_XMLBUF, xmlbuf_delete_internal>;
+using ReaderRef = WsObjRef<WS_XML_READER, MAGIC_READER, xmlreader_delete_internal>;
+using WriterRef = WsObjRef<WS_XML_WRITER, MAGIC_WRITER, xmlwriter_delete_internal>;
 void xmlnode_free_subtree(XmlNode *n);
 XmlNode *xmlnode_create(WS_XML_NODE_TYPE type);
 void xmlnode_append_child(XmlNode *parent, XmlNode *child);

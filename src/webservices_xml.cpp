@@ -6,6 +6,7 @@
  */
 #include "webservices_internal.h"
 #include "util/base64.h"
+#include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/guid.h"
 #include <algorithm>
@@ -929,14 +930,16 @@ WS_XML_BUFFER *xmlbuf_create_internal(WS_HEAP *heap) {
     }
     b->ownedNodes.insert(b->bof);
     b->ownedNodes.insert(b->eof);
-    pthread_mutex_lock(&heap->lock);
-    heap->ownedBuffers.push_back(b);
-    pthread_mutex_unlock(&heap->lock);
+    ws_obj_register(b, MAGIC_XMLBUF);
+    if (!ws_heap_add_xmlbuf(heap, b)) {
+        xmlbuf_destroy_internal(b);
+        return nullptr;
+    }
     return b;
 }
 
-void xmlbuf_destroy_internal(WS_XML_BUFFER *buf) {
-    if (!buf || buf->magic != MAGIC_XMLBUF) return;
+void xmlbuf_delete_internal(WS_XML_BUFFER *buf) {
+    if (!buf) return;
     buf->magic = 0;
     buf->ownedNodes.clear();
     xmlnode_free_subtree(buf->bof);
@@ -944,8 +947,10 @@ void xmlbuf_destroy_internal(WS_XML_BUFFER *buf) {
     delete buf;
 }
 
-bool valid_xmlbuf(const WS_XML_BUFFER *b) {
-    return b && probe_read_t(b) && b->magic == MAGIC_XMLBUF;
+void xmlbuf_destroy_internal(WS_XML_BUFFER *buf) {
+    bool destroyNow = false;
+    if (!ws_obj_begin_free(buf, MAGIC_XMLBUF, &destroyNow)) return;
+    if (destroyNow) xmlbuf_delete_internal(buf);
 }
 
 HRESULT WINAPI WsCreateXmlBuffer(WS_HEAP *heap, const WS_XML_BUFFER_PROPERTY *properties,
@@ -961,14 +966,17 @@ HRESULT WINAPI WsCreateXmlBuffer(WS_HEAP *heap, const WS_XML_BUFFER_PROPERTY *pr
 }
 
 HRESULT WINAPI WsRemoveNode(const WS_XML_NODE_POSITION *nodePosition, WS_ERROR *error) {
-    if (!probe_read_t(nodePosition) || !valid_xmlbuf(nodePosition->buffer) || !nodePosition->node)
+    WS_XML_NODE_POSITION pos{};
+    if (!ws_take(nodePosition, &pos) || !pos.node)
         return E_INVALIDARG;
-    XmlNode *n = (XmlNode *)nodePosition->node;
-    if (!xmlbuf_owns_node(nodePosition->buffer, n))
+    XmlBufRef bref(pos.buffer);
+    if (!bref) return E_INVALIDARG;
+    XmlNode *n = (XmlNode *)pos.node;
+    if (!xmlbuf_owns_node(pos.buffer, n))
         return WS_E_INVALID_OPERATION;
-    if (n == nodePosition->buffer->bof || n == nodePosition->buffer->eof || !n->parent)
+    if (n == pos.buffer->bof || n == pos.buffer->eof || !n->parent)
         return WS_E_INVALID_OPERATION;
-    xmlbuf_unregister_subtree(nodePosition->buffer, n);
+    xmlbuf_unregister_subtree(pos.buffer, n);
     xmlnode_unlink(n);
     xmlnode_free_subtree(n);
     return S_OK;
@@ -1887,8 +1895,10 @@ struct WS_XML_READER {
     }
 };
 
-bool valid_reader(const WS_XML_READER *r) {
-    return ws_obj_valid(r, MAGIC_READER);
+void xmlreader_delete_internal(WS_XML_READER *r) {
+    if (!r) return;
+    r->magic = 0;
+    delete r;
 }
 
 static XmlNode *reader_bof(WS_XML_READER *r) {
@@ -1908,6 +1918,7 @@ static void reader_reset_read_offsets(WS_XML_READER *r) {
 
 static HRESULT reader_emit_canon_chunk(WS_XML_READER *r, const std::string &s, WS_ERROR *error) {
     if (!r->canonActive || s.empty() || !r->canonCb) return S_OK;
+    if (!tt_code_callable((const void *)r->canonCb)) return E_INVALIDARG;
     WS_BYTES b{ (ULONG)s.size(), (BYTE *)s.data() };
     tt::AppCall app;
     return r->canonCb(r->canonState, &b, 1, nullptr, error);
@@ -2203,6 +2214,7 @@ static HRESULT reader_fill_stream(WS_XML_READER *r, ULONG minSize, bool drainAll
                           (minSize == 0 && !r->rawInputBytes.empty())))
             break;
         ULONG got = 0;
+        if (!tt_code_callable((const void *)r->streamReadCb)) return E_INVALIDARG;
         HRESULT hr;
         { tt::AppCall app; hr = r->streamReadCb(r->streamReadState, tmp.data(), bufSz, &got, nullptr, error); }
         if (FAILED(hr)) return hr;
@@ -2278,15 +2290,17 @@ HRESULT WINAPI WsCreateReader(const WS_XML_READER_PROPERTY *properties, ULONG pr
 }
 
 void WINAPI WsFreeReader(WS_XML_READER *reader) {
-    if (!ws_obj_unregister(reader, MAGIC_READER)) return;
-    reader->magic = 0;
-    delete reader;
+    bool destroyNow = false;
+    if (!ws_obj_begin_free(reader, MAGIC_READER, &destroyNow)) return;
+    if (destroyNow) xmlreader_delete_internal(reader);
 }
 
 HRESULT WINAPI WsSetInput(WS_XML_READER *reader, const WS_XML_READER_ENCODING *encoding,
                           const WS_XML_READER_INPUT *input, const WS_XML_READER_PROPERTY *properties,
                           ULONG propertyCount, WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_read_t(encoding) || !probe_read_t(input))
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !probe_read_t(encoding) || !probe_read_t(input))
         return E_INVALIDARG;
 
     HRESULT hr = apply_reader_properties(reader, properties, propertyCount);
@@ -2348,7 +2362,7 @@ HRESULT WINAPI WsSetInput(WS_XML_READER *reader, const WS_XML_READER_ENCODING *e
         if (FAILED(hr)) return hr;
     } else if (input->inputType == WS_XML_READER_INPUT_TYPE_STREAM) {
         const auto *si = (const WS_XML_READER_STREAM_INPUT *)input;
-        if (!probe_read_t(si) || !si->readCallback) return E_INVALIDARG;
+        if (!probe_read_t(si) || !si->readCallback || !tt_code_callable((const void *)si->readCallback)) return E_INVALIDARG;
         reader->streamReadCb = si->readCallback;
         reader->streamReadState = si->readCallbackState;
         reader->streamEof = false;
@@ -2370,7 +2384,11 @@ HRESULT WINAPI WsSetInput(WS_XML_READER *reader, const WS_XML_READER_ENCODING *e
 HRESULT WINAPI WsSetInputToBuffer(WS_XML_READER *reader, WS_XML_BUFFER *buffer,
                                   const WS_XML_READER_PROPERTY *properties, ULONG propertyCount,
                                   WS_ERROR *error) {
-    if (!valid_reader(reader) || !valid_xmlbuf(buffer)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!buffer) return E_INVALIDARG;
+    XmlBufRef bref(buffer);
+    if (!rref || !bref) return E_INVALIDARG;
     HRESULT hr = apply_reader_properties(reader, properties, propertyCount);
     if (FAILED(hr)) return hr;
     reader->hasInput = true;
@@ -2390,7 +2408,9 @@ HRESULT WINAPI WsSetInputToBuffer(WS_XML_READER *reader, WS_XML_BUFFER *buffer,
 
 HRESULT WINAPI WsGetReaderProperty(WS_XML_READER *reader, WS_XML_READER_PROPERTY_ID id,
                                    void *value, ULONG valueSize, WS_ERROR *error) {
-    if (!valid_reader(reader) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
     auto write_u32 = [&](uint32_t v) -> HRESULT {
         if (valueSize != sizeof(uint32_t)) return E_INVALIDARG;
@@ -2423,7 +2443,9 @@ HRESULT WINAPI WsGetReaderProperty(WS_XML_READER *reader, WS_XML_READER_PROPERTY
 }
 
 HRESULT WINAPI WsGetReaderNode(WS_XML_READER *reader, const WS_XML_NODE **node, WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_write_t(node)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !probe_write_t(node)) return E_INVALIDARG;
     if (!reader->hasInput) {
         static const WS_XML_NODE k_eof_node = { WS_XML_NODE_TYPE_EOF };
         *node = &k_eof_node;
@@ -2460,7 +2482,9 @@ HRESULT WINAPI WsGetReaderNode(WS_XML_READER *reader, const WS_XML_NODE **node, 
 }
 
 HRESULT WINAPI WsGetReaderPosition(WS_XML_READER *reader, WS_XML_NODE_POSITION *nodePosition, WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_write_t(nodePosition)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !probe_write_t(nodePosition)) return E_INVALIDARG;
     if (!reader->inputFromBuffer || !reader->attachedBuffer) return WS_E_INVALID_OPERATION;
     nodePosition->buffer = reader->attachedBuffer;
     if (reader->atEndElement && reader->curNode &&
@@ -2474,7 +2498,9 @@ HRESULT WINAPI WsGetReaderPosition(WS_XML_READER *reader, WS_XML_NODE_POSITION *
 }
 
 HRESULT WINAPI WsSetReaderPosition(WS_XML_READER *reader, const WS_XML_NODE_POSITION *nodePosition, WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_read_t(nodePosition)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !probe_read_t(nodePosition)) return E_INVALIDARG;
     if (!reader->inputFromBuffer || !reader->attachedBuffer)
         return WS_E_INVALID_OPERATION;
     if (nodePosition->buffer != reader->attachedBuffer || !nodePosition->node)
@@ -2513,7 +2539,9 @@ static HRESULT reader_check_deferred_error(WS_XML_READER *r, XmlNode *prevNode, 
 }
 
 HRESULT WINAPI WsReadNode(WS_XML_READER *reader, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
     if (reader->faulted) return WS_E_OBJECT_FAULTED;
     if (reader->streamReadCb && !reader->streamEof) {
@@ -2534,7 +2562,9 @@ HRESULT WINAPI WsReadNode(WS_XML_READER *reader, WS_ERROR *error) {
 }
 
 HRESULT WINAPI WsFillReader(WS_XML_READER *reader, ULONG minSize, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
     HRESULT hr = S_OK;
     if (reader->streamReadCb && !reader->streamEof) {
@@ -2545,7 +2575,9 @@ HRESULT WINAPI WsFillReader(WS_XML_READER *reader, ULONG minSize, const WS_ASYNC
 }
 
 HRESULT WINAPI WsMoveReader(WS_XML_READER *reader, WS_MOVE_TO moveTo, BOOL *found, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (found && !probe_write_t(found)) return E_INVALIDARG;
     if (reader->faulted) return WS_E_OBJECT_FAULTED;
     if (!reader->inputFromBuffer) return WS_E_INVALID_OPERATION;
@@ -2667,7 +2699,9 @@ HRESULT WINAPI WsMoveReader(WS_XML_READER *reader, WS_MOVE_TO moveTo, BOOL *foun
 }
 
 HRESULT WINAPI WsSkipNode(WS_XML_READER *reader, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
     if (reader->faulted) return WS_E_OBJECT_FAULTED;
     if (reader->streamReadCb && !reader->streamEof) {
@@ -2725,7 +2759,9 @@ static HRESULT reader_skip_trivia(WS_XML_READER *r, WS_ERROR *error) {
 }
 
 HRESULT WINAPI WsReadStartElement(WS_XML_READER *reader, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->hasInput || reader->inAttribute) return WS_E_INVALID_OPERATION;
     if (reader->faulted) return WS_E_OBJECT_FAULTED;
     HRESULT hr = reader_skip_trivia(reader, error);
@@ -2738,7 +2774,9 @@ HRESULT WINAPI WsReadStartElement(WS_XML_READER *reader, WS_ERROR *error) {
 }
 
 HRESULT WINAPI WsReadEndElement(WS_XML_READER *reader, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->hasInput || reader->inAttribute) return WS_E_INVALID_OPERATION;
     if (reader->faulted) return WS_E_OBJECT_FAULTED;
     HRESULT hr = reader_skip_trivia(reader, error);
@@ -2752,7 +2790,9 @@ HRESULT WINAPI WsReadEndElement(WS_XML_READER *reader, WS_ERROR *error) {
 
 HRESULT WINAPI WsReadToStartElement(WS_XML_READER *reader, const WS_XML_STRING *localName,
                                     const WS_XML_STRING *ns, BOOL *found, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     WS_XML_STRING nameCopy, nsCopy;
     if (localName && !take_xml_string(localName, nameCopy)) return E_INVALIDARG;
     if (ns && !take_xml_string(ns, nsCopy)) return E_INVALIDARG;
@@ -2781,7 +2821,9 @@ HRESULT WINAPI WsFindAttribute(WS_XML_READER *reader, const WS_XML_STRING *local
                                const WS_XML_STRING *ns, BOOL required, ULONG *attributeIndex,
                                WS_ERROR *error) {
     WS_XML_STRING nameCopy, nsCopy;
-    if (!valid_reader(reader) || !take_xml_string(localName, nameCopy) || !take_xml_string(ns, nsCopy) ||
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !take_xml_string(localName, nameCopy) || !take_xml_string(ns, nsCopy) ||
         !probe_write_t(attributeIndex))
         return E_INVALIDARG;
     if (!reader->hasInput || reader->inAttribute || !reader->curNode || reader->atEndElement ||
@@ -2805,7 +2847,9 @@ HRESULT WINAPI WsGetXmlAttribute(WS_XML_READER *reader, const WS_XML_STRING *loc
                                  WS_HEAP *heap, WCHAR **valueChars, ULONG *valueCharCount,
                                  WS_ERROR *error) {
     WS_XML_STRING nameCopy;
-    if (!valid_reader(reader) || !take_xml_string(localName, nameCopy) || !ws_obj_valid(heap, MAGIC_HEAP) ||
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !take_xml_string(localName, nameCopy) || !ws_obj_valid(heap, MAGIC_HEAP) ||
         !probe_write_t(valueChars) || !probe_write_t(valueCharCount))
         return E_INVALIDARG;
     *valueChars = nullptr;
@@ -2835,7 +2879,9 @@ HRESULT WINAPI WsGetXmlAttribute(WS_XML_READER *reader, const WS_XML_STRING *loc
 HRESULT WINAPI WsGetNamespaceFromPrefix(WS_XML_READER *reader, const WS_XML_STRING *prefix,
                                         BOOL required, const WS_XML_STRING **ns, WS_ERROR *error) {
     WS_XML_STRING prefixCopy;
-    if (!valid_reader(reader) || !take_xml_string(prefix, prefixCopy) || !probe_write_t(ns))
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !take_xml_string(prefix, prefixCopy) || !probe_write_t(ns))
         return E_INVALIDARG;
     if (!reader->hasInput || !reader->curNode) return WS_E_INVALID_OPERATION;
 
@@ -2875,7 +2921,9 @@ HRESULT WINAPI WsGetNamespaceFromPrefix(WS_XML_READER *reader, const WS_XML_STRI
 }
 
 HRESULT WINAPI WsReadStartAttribute(WS_XML_READER *reader, ULONG attributeIndex, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->hasInput || reader->inAttribute || !reader->curNode || reader->atEndElement ||
         reader->curNode->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT)
         return WS_E_INVALID_OPERATION;
@@ -2888,7 +2936,9 @@ HRESULT WINAPI WsReadStartAttribute(WS_XML_READER *reader, ULONG attributeIndex,
 }
 
 HRESULT WINAPI WsReadEndAttribute(WS_XML_READER *reader, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->inAttribute) return WS_E_INVALID_OPERATION;
     reader->inAttribute = false;
     reader->attrTextConsumed = false;
@@ -2922,8 +2972,11 @@ static HRESULT reader_collect_text_utf8(WS_XML_READER *r, std::string &out, bool
 
 HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByteCount,
                                ULONG *actualByteCount, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
     if (!probe_write_t(actualByteCount)) return E_INVALIDARG;
     if (maxByteCount > 0 && bytes && !probe_write(bytes, maxByteCount)) return E_INVALIDARG;
     *actualByteCount = 0;
@@ -2952,7 +3005,8 @@ HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByte
     while (total < maxByteCount && reader->curNode && !reader->atEndElement) {
         WS_XML_NODE_TYPE nt = reader->curNode->pub.base.nodeType;
         if (nt == WS_XML_NODE_TYPE_CDATA || nt == WS_XML_NODE_TYPE_END_CDATA || nt == WS_XML_NODE_TYPE_COMMENT) {
-            WsReadNode(reader, error);
+            HRESULT hr = WsReadNode(reader, error);
+            if (FAILED(hr)) return hr;
             continue;
         }
         if (nt != WS_XML_NODE_TYPE_TEXT) break;
@@ -2967,7 +3021,8 @@ HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByte
         }
         if (total >= maxByteCount) break;
         if (reader->textReadOffset >= txt.size()) {
-            WsReadNode(reader, error);
+            HRESULT hr = WsReadNode(reader, error);
+            if (FAILED(hr)) return hr;
         } else {
             break;
         }
@@ -2978,8 +3033,11 @@ HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByte
 
 HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCount,
                            ULONG *actualCharCount, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
     if (!probe_write_t(actualCharCount)) return E_INVALIDARG;
     if (maxCharCount > 0 && chars) {
         size_t bytes = 0;
@@ -3009,7 +3067,8 @@ HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCou
     while (total < maxCharCount && reader->curNode && !reader->atEndElement) {
         WS_XML_NODE_TYPE nt = reader->curNode->pub.base.nodeType;
         if (nt == WS_XML_NODE_TYPE_CDATA || nt == WS_XML_NODE_TYPE_END_CDATA || nt == WS_XML_NODE_TYPE_COMMENT) {
-            WsReadNode(reader, error);
+            HRESULT hr = WsReadNode(reader, error);
+            if (FAILED(hr)) return hr;
             continue;
         }
         if (nt != WS_XML_NODE_TYPE_TEXT) break;
@@ -3025,7 +3084,8 @@ HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCou
         }
         if (total >= maxCharCount) break;
         if (reader->textReadOffset >= u16.size()) {
-            WsReadNode(reader, error);
+            HRESULT hr = WsReadNode(reader, error);
+            if (FAILED(hr)) return hr;
         } else {
             break;
         }
@@ -3036,8 +3096,11 @@ HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCou
 
 HRESULT WINAPI WsReadBytes(WS_XML_READER *reader, void *bytes, ULONG maxByteCount,
                            ULONG *actualByteCount, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (reader->faulted) return WS_E_OBJECT_FAULTED;
     if (!probe_write_t(actualByteCount)) return E_INVALIDARG;
     if (maxByteCount > 0 && bytes && !probe_write(bytes, maxByteCount)) return E_INVALIDARG;
     *actualByteCount = 0;
@@ -3055,7 +3118,8 @@ HRESULT WINAPI WsReadBytes(WS_XML_READER *reader, void *bytes, ULONG maxByteCoun
                     WS_XML_NODE_TYPE nt = reader->curNode->pub.base.nodeType;
                     if (nt == WS_XML_NODE_TYPE_CDATA || nt == WS_XML_NODE_TYPE_END_CDATA ||
                         nt == WS_XML_NODE_TYPE_COMMENT) {
-                        WsReadNode(reader, error);
+                        HRESULT hr = WsReadNode(reader, error);
+                        if (FAILED(hr)) return hr;
                         continue;
                     }
                     break;
@@ -3289,7 +3353,9 @@ static HRESULT parse_value_from_text(WS_VALUE_TYPE vt, const std::string &raw, v
 
 HRESULT WINAPI WsReadValue(WS_XML_READER *reader, WS_VALUE_TYPE valueType, void *value,
                            ULONG valueSize, WS_ERROR *error) {
-    if (!valid_reader(reader) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
     if (reader->faulted) return WS_E_OBJECT_FAULTED;
     std::string txt;
@@ -3302,7 +3368,9 @@ HRESULT WINAPI WsReadValue(WS_XML_READER *reader, WS_VALUE_TYPE valueType, void 
 
 HRESULT WINAPI WsReadQualifiedName(WS_XML_READER *reader, WS_HEAP *heap, WS_XML_STRING *prefix,
                                    WS_XML_STRING *localName, WS_XML_STRING *ns, WS_ERROR *error) {
-    if (!valid_reader(reader) || !ws_obj_valid(heap, MAGIC_HEAP))
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !ws_obj_valid(heap, MAGIC_HEAP))
         return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
     if (!probe_write_t(localName)) return E_INVALIDARG;
@@ -3358,7 +3426,9 @@ HRESULT WINAPI WsReadArray(WS_XML_READER *reader, const WS_XML_STRING *localName
                            ULONG arraySize, ULONG itemOffset, ULONG itemCount,
                            ULONG *actualItemCount, WS_ERROR *error) {
     WS_XML_STRING nameCopy, nsCopy;
-    if (!valid_reader(reader) || !take_xml_string(localName, nameCopy) || !take_xml_string(ns, nsCopy) ||
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !take_xml_string(localName, nameCopy) || !take_xml_string(ns, nsCopy) ||
         !probe_write_t(actualItemCount))
         return E_INVALIDARG;
     ULONG elemSz = value_type_size(valueType);
@@ -3392,7 +3462,9 @@ HRESULT WINAPI WsStartReaderCanonicalization(WS_XML_READER *reader, WS_WRITE_CAL
                                              void *writeCallbackState,
                                              const WS_XML_CANONICALIZATION_PROPERTY *properties,
                                              ULONG propertyCount, WS_ERROR *error) {
-    if (!valid_reader(reader) || !writeCallback) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !writeCallback || !tt_code_callable((const void *)writeCallback)) return E_INVALIDARG;
     if (reader->canonActive) return WS_E_INVALID_OPERATION;
     if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
     reader->canonAlgo = WS_EXCLUSIVE_XML_CANONICALIZATION_ALGORITHM;
@@ -3412,7 +3484,9 @@ HRESULT WINAPI WsStartReaderCanonicalization(WS_XML_READER *reader, WS_WRITE_CAL
 }
 
 HRESULT WINAPI WsEndReaderCanonicalization(WS_XML_READER *reader, WS_ERROR *error) {
-    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref) return E_INVALIDARG;
     if (!reader->canonActive) return WS_E_INVALID_OPERATION;
     reader->canonActive = false;
     reader->canonCb = nullptr;
@@ -3491,8 +3565,10 @@ struct WS_XML_WRITER {
     }
 };
 
-bool valid_writer(const WS_XML_WRITER *w) {
-    return ws_obj_valid(w, MAGIC_WRITER);
+void xmlwriter_delete_internal(WS_XML_WRITER *w) {
+    if (!w) return;
+    w->magic = 0;
+    delete w;
 }
 
 static HRESULT apply_writer_properties(WS_XML_WRITER *w, const WS_XML_WRITER_PROPERTY *props, ULONG count) {
@@ -3726,7 +3802,7 @@ static void resolve_writer_xml_str_dict(const WS_XML_WRITER *w, const WS_XML_STR
             }
         }
     }
-    if (w->dynStringCb) {
+    if (w->dynStringCb && tt_code_callable((const void *)w->dynStringCb)) {
         BOOL found = FALSE;
         ULONG id = 0;
         HRESULT hr;
@@ -4020,7 +4096,9 @@ static HRESULT writer_rebuild_bytes(WS_XML_WRITER *w) {
 }
 
 HRESULT xml_writer_get_bytes(WS_XML_WRITER *writer, const BYTE **outBytes, ULONG *outLen) {
-    if (!valid_writer(writer) || !outBytes || !outLen) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !outBytes || !outLen) return E_INVALIDARG;
     HRESULT hr = writer_rebuild_bytes(writer);
     if (FAILED(hr)) return hr;
     *outBytes = writer->outBytes.empty() ? nullptr : writer->outBytes.data();
@@ -4029,7 +4107,9 @@ HRESULT xml_writer_get_bytes(WS_XML_WRITER *writer, const BYTE **outBytes, ULONG
 }
 
 HRESULT xml_writer_set_xml_header_mode(WS_XML_WRITER *writer, bool omitDecl) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     writer->writeDeclaration = omitDecl ? FALSE : TRUE;
     writer->serializedDirty = true;
     return S_OK;
@@ -4049,15 +4129,17 @@ HRESULT WINAPI WsCreateWriter(const WS_XML_WRITER_PROPERTY *properties, ULONG pr
 }
 
 void WINAPI WsFreeWriter(WS_XML_WRITER *writer) {
-    if (!ws_obj_unregister(writer, MAGIC_WRITER)) return;
-    writer->magic = 0;
-    delete writer;
+    bool destroyNow = false;
+    if (!ws_obj_begin_free(writer, MAGIC_WRITER, &destroyNow)) return;
+    if (destroyNow) xmlwriter_delete_internal(writer);
 }
 
 HRESULT WINAPI WsSetOutput(WS_XML_WRITER *writer, const WS_XML_WRITER_ENCODING *encoding,
                            const WS_XML_WRITER_OUTPUT *output, const WS_XML_WRITER_PROPERTY *properties,
                            ULONG propertyCount, WS_ERROR *error) {
-    if (!valid_writer(writer) || !probe_read_t(encoding) || !probe_read_t(output))
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !probe_read_t(encoding) || !probe_read_t(output))
         return E_INVALIDARG;
     HRESULT hr = apply_writer_properties(writer, properties, propertyCount);
     if (FAILED(hr)) return hr;
@@ -4091,6 +4173,8 @@ HRESULT WINAPI WsSetOutput(WS_XML_WRITER *writer, const WS_XML_WRITER_ENCODING *
         if (!probe_read_t(be)) return E_INVALIDARG;
         if (be->staticDictionary && be->staticDictionary != get_static_dictionary() && !probe_read_t(be->staticDictionary))
             return E_INVALIDARG;
+        if (be->dynamicStringCallback && !tt_code_callable((const void *)be->dynamicStringCallback))
+            return E_INVALIDARG;
         writer->staticDict = be->staticDictionary;
         writer->dynStringCb = be->dynamicStringCallback;
         writer->dynStringState = be->dynamicStringCallbackState;
@@ -4112,7 +4196,7 @@ HRESULT WINAPI WsSetOutput(WS_XML_WRITER *writer, const WS_XML_WRITER_ENCODING *
         /* ok */
     } else if (output->outputType == WS_XML_WRITER_OUTPUT_TYPE_STREAM) {
         const auto *so = (const WS_XML_WRITER_STREAM_OUTPUT *)output;
-        if (!probe_read_t(so) || !so->writeCallback) return E_INVALIDARG;
+        if (!probe_read_t(so) || !so->writeCallback || !tt_code_callable((const void *)so->writeCallback)) return E_INVALIDARG;
         writer->streamWriteCb = so->writeCallback;
         writer->streamWriteState = so->writeCallbackState;
     } else {
@@ -4130,7 +4214,11 @@ HRESULT WINAPI WsSetOutput(WS_XML_WRITER *writer, const WS_XML_WRITER_ENCODING *
 HRESULT WINAPI WsSetOutputToBuffer(WS_XML_WRITER *writer, WS_XML_BUFFER *buffer,
                                    const WS_XML_WRITER_PROPERTY *properties, ULONG propertyCount,
                                    WS_ERROR *error) {
-    if (!valid_writer(writer) || !valid_xmlbuf(buffer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!buffer) return E_INVALIDARG;
+    XmlBufRef bref(buffer);
+    if (!wref || !bref) return E_INVALIDARG;
     HRESULT hr = apply_writer_properties(writer, properties, propertyCount);
     if (FAILED(hr)) return hr;
     writer->hasOutput = true;
@@ -4154,7 +4242,9 @@ HRESULT WINAPI WsSetOutputToBuffer(WS_XML_WRITER *writer, WS_XML_BUFFER *buffer,
 
 HRESULT WINAPI WsGetWriterProperty(WS_XML_WRITER *writer, WS_XML_WRITER_PROPERTY_ID id,
                                    void *value, ULONG valueSize, WS_ERROR *error) {
-    if (!valid_writer(writer) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     auto write_u32 = [&](uint32_t v) -> HRESULT {
         if (valueSize != sizeof(uint32_t)) return E_INVALIDARG;
@@ -4219,7 +4309,9 @@ HRESULT WINAPI WsGetWriterProperty(WS_XML_WRITER *writer, WS_XML_WRITER_PROPERTY
 }
 
 HRESULT WINAPI WsGetWriterPosition(WS_XML_WRITER *writer, WS_XML_NODE_POSITION *nodePosition, WS_ERROR *error) {
-    if (!valid_writer(writer) || !probe_write_t(nodePosition)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !probe_write_t(nodePosition)) return E_INVALIDARG;
     if (!writer->outputToBuffer || !writer->attachedBuffer) return WS_E_INVALID_OPERATION;
     nodePosition->buffer = writer->attachedBuffer;
     if (writer->curElem && writer->curElem->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT &&
@@ -4232,7 +4324,9 @@ HRESULT WINAPI WsGetWriterPosition(WS_XML_WRITER *writer, WS_XML_NODE_POSITION *
 }
 
 HRESULT WINAPI WsSetWriterPosition(WS_XML_WRITER *writer, const WS_XML_NODE_POSITION *nodePosition, WS_ERROR *error) {
-    if (!valid_writer(writer) || !probe_read_t(nodePosition)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !probe_read_t(nodePosition)) return E_INVALIDARG;
     if (!writer->outputToBuffer || !writer->attachedBuffer)
         return WS_E_INVALID_OPERATION;
     if (nodePosition->buffer != writer->attachedBuffer || !nodePosition->node)
@@ -4258,7 +4352,9 @@ HRESULT WINAPI WsSetWriterPosition(WS_XML_WRITER *writer, const WS_XML_NODE_POSI
 }
 
 HRESULT WINAPI WsMoveWriter(WS_XML_WRITER *writer, WS_MOVE_TO moveTo, BOOL *found, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (found && !probe_write_t(found)) return E_INVALIDARG;
     if (!writer->outputToBuffer || !writer->attachedBuffer) return WS_E_INVALID_OPERATION;
@@ -4353,7 +4449,9 @@ HRESULT WINAPI WsMoveWriter(WS_XML_WRITER *writer, WS_MOVE_TO moveTo, BOOL *foun
 
 HRESULT WINAPI WsFlushWriter(WS_XML_WRITER *writer, ULONG minSize, const WS_ASYNC_CONTEXT *asyncContext,
                              WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (writer->outputToBuffer) return S_OK;
@@ -4362,6 +4460,7 @@ HRESULT WINAPI WsFlushWriter(WS_XML_WRITER *writer, ULONG minSize, const WS_ASYN
     if (FAILED(hr)) return hr;
     if (writer->outputType == WS_XML_WRITER_OUTPUT_TYPE_STREAM && writer->streamWriteCb) {
         if (!writer->outBytes.empty() && writer->outBytes.size() >= minSize) {
+            if (!tt_code_callable((const void *)writer->streamWriteCb)) return E_INVALIDARG;
             WS_BYTES b{ (ULONG)writer->outBytes.size(), writer->outBytes.data() };
             { tt::AppCall app; hr = writer->streamWriteCb(writer->streamWriteState, &b, 1, nullptr, error); }
             if (SUCCEEDED(hr)) {
@@ -4379,7 +4478,9 @@ HRESULT WINAPI WsFlushWriter(WS_XML_WRITER *writer, ULONG minSize, const WS_ASYN
 HRESULT WINAPI WsGetPrefixFromNamespace(WS_XML_WRITER *writer, const WS_XML_STRING *ns,
                                         BOOL required, const WS_XML_STRING **prefix, WS_ERROR *error) {
     WS_XML_STRING nsCopy;
-    if (!valid_writer(writer) || !take_xml_string(ns, nsCopy) || !probe_write_t(prefix))
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !take_xml_string(ns, nsCopy) || !probe_write_t(prefix))
         return E_INVALIDARG;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
 
@@ -4510,7 +4611,9 @@ HRESULT WINAPI WsWriteStartElement(WS_XML_WRITER *writer, const WS_XML_STRING *p
                                    WS_ERROR *error) {
     WS_XML_STRING prefixCopy, localNameCopy, nsCopy;
     const WS_XML_STRING *const ownName = localName, *const ownNs = ns;
-    if (!valid_writer(writer) || !take_xml_string(localName, localNameCopy) || !take_xml_string(ns, nsCopy))
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !take_xml_string(localName, localNameCopy) || !take_xml_string(ns, nsCopy))
         return E_INVALIDARG;
     if (prefix && !take_xml_string(prefix, prefixCopy)) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
@@ -4559,7 +4662,9 @@ HRESULT WINAPI WsWriteStartElement(WS_XML_WRITER *writer, const WS_XML_STRING *p
 }
 
 HRESULT WINAPI WsWriteEndStartElement(WS_XML_WRITER *writer, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || writer->inAttribute) return WS_E_INVALID_OPERATION;
     HRESULT hr = writer_close_start_tag(writer);
@@ -4571,7 +4676,9 @@ HRESULT WINAPI WsWriteEndStartElement(WS_XML_WRITER *writer, WS_ERROR *error) {
 }
 
 HRESULT WINAPI WsWriteEndElement(WS_XML_WRITER *writer, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || writer->inAttribute || writer->inCData) return WS_E_INVALID_OPERATION;
     if (writer->curDepth == 0 || !writer->curElem || writer->curElem->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT) {
@@ -4583,6 +4690,7 @@ HRESULT WINAPI WsWriteEndElement(WS_XML_WRITER *writer, WS_ERROR *error) {
     if (FAILED(hr)) return hr;
 
     if (writer->canonActive && writer->canonCb && writer->curDepth == 1) {
+        if (!tt_code_callable((const void *)writer->canonCb)) return E_INVALIDARG;
         std::string c14n;
         HRESULT chr = serialize_node_text(writer->curElem, c14n, 0, 0, false, kMaxXmlInputBytes);
         if (FAILED(chr)) return chr;
@@ -4613,7 +4721,9 @@ HRESULT WINAPI WsWriteStartAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
                                      BOOL singleQuote, WS_ERROR *error) {
     WS_XML_STRING prefixCopy, localNameCopy, nsCopy;
     const WS_XML_STRING *const ownName = localName, *const ownNs = ns;
-    if (!valid_writer(writer) || !take_xml_string(localName, localNameCopy) || !take_xml_string(ns, nsCopy))
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !take_xml_string(localName, localNameCopy) || !take_xml_string(ns, nsCopy))
         return E_INVALIDARG;
     if (prefix && !take_xml_string(prefix, prefixCopy)) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
@@ -4637,7 +4747,9 @@ HRESULT WINAPI WsWriteStartAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
 }
 
 HRESULT WINAPI WsWriteEndAttribute(WS_XML_WRITER *writer, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->inAttribute || !writer->curAttr || !writer->curElem) return WS_E_INVALID_OPERATION;
     xmlnode_add_attr(writer->curElem, writer->curAttr);
@@ -4652,7 +4764,9 @@ HRESULT WINAPI WsWriteXmlnsAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
                                      const WS_XML_STRING *ns, BOOL singleQuote, WS_ERROR *error) {
     WS_XML_STRING prefixCopy, nsCopy;
     const WS_XML_STRING *const ownNs = ns;
-    if (!valid_writer(writer) || !take_xml_string(ns, nsCopy)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !take_xml_string(ns, nsCopy)) return E_INVALIDARG;
     if (prefix && !take_xml_string(prefix, prefixCopy)) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || !writer->startTagOpen || writer->inAttribute || !writer->curElem)
@@ -4683,7 +4797,9 @@ HRESULT WINAPI WsWriteXmlnsAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
 }
 
 HRESULT WINAPI WsWriteStartCData(WS_XML_WRITER *writer, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || writer->inAttribute || writer->inCData || !writer->curElem)
         return WS_E_INVALID_OPERATION;
@@ -4700,7 +4816,9 @@ HRESULT WINAPI WsWriteStartCData(WS_XML_WRITER *writer, WS_ERROR *error) {
 }
 
 HRESULT WINAPI WsWriteEndCData(WS_XML_WRITER *writer, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->inCData || !writer->curElem) return WS_E_INVALID_OPERATION;
     XmlNode *cd = xmlnode_create(WS_XML_NODE_TYPE_END_CDATA);
@@ -4715,7 +4833,9 @@ HRESULT WINAPI WsWriteEndCData(WS_XML_WRITER *writer, WS_ERROR *error) {
 
 HRESULT WINAPI WsWriteText(WS_XML_WRITER *writer, const WS_XML_TEXT *text, WS_ERROR *error) {
     WsTextCopy tc;
-    if (!valid_writer(writer) || !take_xml_text(text, tc)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !take_xml_text(text, tc)) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (text->textType == WS_XML_TEXT_TYPE_DATETIME) {
@@ -4764,7 +4884,9 @@ HRESULT WINAPI WsWriteText(WS_XML_WRITER *writer, const WS_XML_TEXT *text, WS_ER
 }
 
 HRESULT WINAPI WsWriteCharsUtf8(WS_XML_WRITER *writer, const BYTE *bytes, ULONG byteCount, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (byteCount > 0 && !probe_read(bytes, byteCount)) return E_INVALIDARG;
@@ -4776,7 +4898,9 @@ HRESULT WINAPI WsWriteCharsUtf8(WS_XML_WRITER *writer, const BYTE *bytes, ULONG 
 }
 
 HRESULT WINAPI WsWriteChars(WS_XML_WRITER *writer, const WCHAR *chars, ULONG charCount, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (charCount > 0) {
@@ -4789,7 +4913,9 @@ HRESULT WINAPI WsWriteChars(WS_XML_WRITER *writer, const WCHAR *chars, ULONG cha
 }
 
 HRESULT WINAPI WsWriteBytes(WS_XML_WRITER *writer, const void *bytes, ULONG byteCount, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (byteCount > 0 && !probe_read(bytes, byteCount)) return E_INVALIDARG;
@@ -4802,7 +4928,9 @@ HRESULT WINAPI WsWriteBytes(WS_XML_WRITER *writer, const void *bytes, ULONG byte
 
 HRESULT WINAPI WsWriteValue(WS_XML_WRITER *writer, WS_VALUE_TYPE valueType, const void *value,
                             ULONG valueSize, WS_ERROR *error) {
-    if (!valid_writer(writer) || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !value || !probe_read(value, valueSize)) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     ULONG expected = value_type_size(valueType);
     if (expected == 0 || valueSize != expected) return E_INVALIDARG;
@@ -4897,7 +5025,9 @@ HRESULT WINAPI WsWriteQualifiedName(WS_XML_WRITER *writer, const WS_XML_STRING *
                                     const WS_XML_STRING *localName, const WS_XML_STRING *ns,
                                     WS_ERROR *error) {
     WS_XML_STRING prefixCopy, localNameCopy, nsCopy;
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (writer->curDepth == 0 && !writer->inAttribute) return WS_E_INVALID_FORMAT;
@@ -4933,7 +5063,9 @@ HRESULT WINAPI WsWriteQualifiedName(WS_XML_WRITER *writer, const WS_XML_STRING *
 HRESULT WINAPI WsWriteArray(WS_XML_WRITER *writer, const WS_XML_STRING *localName,
                             const WS_XML_STRING *ns, WS_VALUE_TYPE valueType, const void *array,
                             ULONG arraySize, ULONG itemOffset, ULONG itemCount, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     WS_XML_STRING nameCopy, nsCopy;
@@ -4960,7 +5092,9 @@ HRESULT WINAPI WsWriteArray(WS_XML_WRITER *writer, const WS_XML_STRING *localNam
 }
 
 HRESULT WINAPI WsWriteNode(WS_XML_WRITER *writer, const WS_XML_NODE *node, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
     if (!probe_read_t(node)) return E_INVALIDARG;
@@ -5046,7 +5180,11 @@ HRESULT WINAPI WsWriteNode(WS_XML_WRITER *writer, const WS_XML_NODE *node, WS_ER
 }
 
 HRESULT WINAPI WsCopyNode(WS_XML_WRITER *writer, WS_XML_READER *reader, WS_ERROR *error) {
-    if (!valid_writer(writer) || !valid_reader(reader)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!wref || !rref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput || !reader->hasInput) return WS_E_INVALID_OPERATION;
 
@@ -5088,7 +5226,9 @@ HRESULT WINAPI WsCopyNode(WS_XML_WRITER *writer, WS_XML_READER *reader, WS_ERROR
 
 HRESULT WINAPI WsPullBytes(WS_XML_WRITER *writer, WS_PULL_BYTES_CALLBACK callback,
                            void *callbackState, WS_ERROR *error) {
-    if (!valid_writer(writer) || !callback) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !callback || !tt_code_callable((const void *)callback)) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
 
@@ -5128,7 +5268,9 @@ static HRESULT WINAPI push_bytes_write_cb(void *state, const WS_BYTES *buffers, 
 
 HRESULT WINAPI WsPushBytes(WS_XML_WRITER *writer, WS_PUSH_BYTES_CALLBACK callback,
                            void *callbackState, WS_ERROR *error) {
-    if (!valid_writer(writer) || !callback) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !callback || !tt_code_callable((const void *)callback)) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
 
@@ -5143,7 +5285,9 @@ HRESULT WINAPI WsStartWriterCanonicalization(WS_XML_WRITER *writer, WS_WRITE_CAL
                                              void *writeCallbackState,
                                              const WS_XML_CANONICALIZATION_PROPERTY *properties,
                                              ULONG propertyCount, WS_ERROR *error) {
-    if (!valid_writer(writer) || !writeCallback) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !writeCallback || !tt_code_callable((const void *)writeCallback)) return E_INVALIDARG;
     if (writer->canonActive) return WS_E_INVALID_OPERATION;
     if (propertyCount > 0 && !probe_read_t(properties, propertyCount)) return E_INVALIDARG;
     writer->canonAlgo = WS_EXCLUSIVE_XML_CANONICALIZATION_ALGORITHM;
@@ -5163,7 +5307,9 @@ HRESULT WINAPI WsStartWriterCanonicalization(WS_XML_WRITER *writer, WS_WRITE_CAL
 }
 
 HRESULT WINAPI WsEndWriterCanonicalization(WS_XML_WRITER *writer, WS_ERROR *error) {
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (!writer->canonActive) return WS_E_INVALID_OPERATION;
     writer->canonActive = false;
     writer->canonCb = nullptr;
@@ -5194,7 +5340,9 @@ HRESULT xml_reader_read_header_into_buffer(WS_XML_READER *reader, WS_HEAP *heap,
 
 HRESULT WINAPI WsReadXmlBuffer(WS_XML_READER *reader, WS_HEAP *heap,
                                WS_XML_BUFFER **xmlBuffer, WS_ERROR *error) {
-    if (!valid_reader(reader) || !ws_obj_valid(heap, MAGIC_HEAP))
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !ws_obj_valid(heap, MAGIC_HEAP))
         return E_INVALIDARG;
     if (!xmlBuffer) return E_FAIL;
     if (!probe_write_t(xmlBuffer)) return E_INVALIDARG;
@@ -5225,6 +5373,8 @@ HRESULT WINAPI WsReadXmlBufferFromBytes(WS_XML_READER *reader, const WS_XML_READ
                                         WS_XML_BUFFER **xmlBuffer, WS_ERROR *error) {
     if (!ws_obj_valid(heap, MAGIC_HEAP) || !probe_write_t(xmlBuffer))
         return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (reader && !rref) return E_INVALIDARG;
     *xmlBuffer = nullptr;
     if (byteCount > 0 && !probe_read(bytes, byteCount)) return E_INVALIDARG;
 
@@ -5253,7 +5403,11 @@ HRESULT WINAPI WsReadXmlBufferFromBytes(WS_XML_READER *reader, const WS_XML_READ
 }
 
 HRESULT WINAPI WsWriteXmlBuffer(WS_XML_WRITER *writer, WS_XML_BUFFER *xmlBuffer, WS_ERROR *error) {
-    if (!valid_writer(writer) || !valid_xmlbuf(xmlBuffer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!xmlBuffer) return E_INVALIDARG;
+    XmlBufRef bref(xmlBuffer);
+    if (!wref || !bref) return E_INVALIDARG;
     if (writer->faulted) return WS_E_OBJECT_FAULTED;
     if (!writer->hasOutput) return WS_E_INVALID_OPERATION;
 
@@ -5270,7 +5424,10 @@ HRESULT WINAPI WsWriteXmlBufferToBytes(WS_XML_WRITER *writer, WS_XML_BUFFER *xml
                                        const WS_XML_WRITER_ENCODING *encoding,
                                        const WS_XML_WRITER_PROPERTY *properties, ULONG propertyCount,
                                        WS_HEAP *heap, void **bytes, ULONG *byteCount, WS_ERROR *error) {
-    if (!valid_xmlbuf(xmlBuffer) || !ws_obj_valid(heap, MAGIC_HEAP) ||
+    if (!xmlBuffer) return E_INVALIDARG;
+    XmlBufRef bref(xmlBuffer);
+    WriterRef wref(writer);
+    if (!bref || (writer && !wref) || !ws_obj_valid(heap, MAGIC_HEAP) ||
         !probe_write_t(bytes) || !probe_write_t(byteCount))
         return E_INVALIDARG;
     *bytes = nullptr;
@@ -6305,7 +6462,9 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
         }
         case WS_CUSTOM_TYPE: {
             WS_CUSTOM_TYPE_DESCRIPTION cd;
-            if (!ws_take((const WS_CUSTOM_TYPE_DESCRIPTION *)typeDesc, &cd) || !cd.readCallback || dstSize != cd.size) return E_INVALIDARG;
+            if (!ws_take((const WS_CUSTOM_TYPE_DESCRIPTION *)typeDesc, &cd) || !cd.readCallback ||
+                !tt_code_callable((const void *)cd.readCallback) || dstSize != cd.size)
+                return E_INVALIDARG;
             tt::AppCall app;
             return cd.readCallback(reader, WS_ELEMENT_CONTENT_TYPE_MAPPING, cd.descriptionData, heap, dst, dstSize, error);
         }
@@ -6686,7 +6845,9 @@ static HRESULT write_content_value(WS_XML_WRITER *writer, WS_TYPE type, const vo
         }
         case WS_CUSTOM_TYPE: {
             WS_CUSTOM_TYPE_DESCRIPTION cd;
-            if (!ws_take((const WS_CUSTOM_TYPE_DESCRIPTION *)typeDesc, &cd) || !cd.writeCallback || srcSize != cd.size) return E_INVALIDARG;
+            if (!ws_take((const WS_CUSTOM_TYPE_DESCRIPTION *)typeDesc, &cd) || !cd.writeCallback ||
+                !tt_code_callable((const void *)cd.writeCallback) || srcSize != cd.size)
+                return E_INVALIDARG;
             tt::AppCall app;
             return cd.writeCallback(writer, WS_ELEMENT_CONTENT_TYPE_MAPPING, cd.descriptionData, src, srcSize, error);
         }
@@ -6699,7 +6860,9 @@ static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPI
                                             const void *typeDesc, WS_READ_OPTION readOpt, WS_HEAP *heap,
                                             void *value, ULONG valueSize, WS_ERROR *error, int recDepth) {
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
-    if (!valid_reader(reader) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     if (readOpt < WS_READ_REQUIRED_VALUE || readOpt > WS_READ_NILLABLE_POINTER) return E_INVALIDARG;
     bool isPtrOpt = (readOpt == WS_READ_REQUIRED_POINTER || readOpt == WS_READ_OPTIONAL_POINTER ||
                      readOpt == WS_READ_NILLABLE_POINTER);
@@ -6792,7 +6955,9 @@ static HRESULT xml_write_type_internal_depth(WS_XML_WRITER *writer, WS_TYPE_MAPP
                                              const void *typeDesc, WS_WRITE_OPTION writeOpt, const void *value,
                                              ULONG valueSize, WS_ERROR *error, int recDepth) {
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
-    if (!valid_writer(writer)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref) return E_INVALIDARG;
     if (writeOpt < WS_WRITE_REQUIRED_VALUE || writeOpt > WS_WRITE_NILLABLE_POINTER) return E_INVALIDARG;
     bool isPtrOpt = (writeOpt == WS_WRITE_REQUIRED_POINTER || writeOpt == WS_WRITE_NILLABLE_POINTER);
     if (type == WS_WSZ_TYPE && !isPtrOpt) return E_INVALIDARG;
@@ -6877,7 +7042,9 @@ static HRESULT read_element_internal(WS_XML_READER *reader, const WS_ELEMENT_DES
                                      WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
                                      WS_ERROR *error, int recDepth) {
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
-    if (!valid_reader(reader) || !probe_read_t(elementDescription) || !value || !probe_write(value, valueSize))
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !probe_read_t(elementDescription) || !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
 
     BOOL found = FALSE;
@@ -6906,7 +7073,9 @@ static HRESULT write_element_internal(WS_XML_WRITER *writer, const WS_ELEMENT_DE
                                       WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
                                       WS_ERROR *error, int recDepth) {
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
-    if (!valid_writer(writer) || !probe_read_t(elementDescription)) return E_INVALIDARG;
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !probe_read_t(elementDescription)) return E_INVALIDARG;
     bool isPtrOpt = (writeOption == WS_WRITE_REQUIRED_POINTER || writeOption == WS_WRITE_NILLABLE_POINTER);
     const void *inner = value;
     if (isPtrOpt) {
@@ -6938,7 +7107,9 @@ HRESULT WINAPI WsWriteElement(WS_XML_WRITER *writer, const WS_ELEMENT_DESCRIPTIO
 HRESULT WINAPI WsReadAttribute(WS_XML_READER *reader, const WS_ATTRIBUTE_DESCRIPTION *attributeDescription,
                                WS_READ_OPTION readOption, WS_HEAP *heap, void *value, ULONG valueSize,
                                WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_read_t(attributeDescription) || !value || !probe_write(value, valueSize))
+    if (!reader) return E_INVALIDARG;
+    ReaderRef rref(reader);
+    if (!rref || !probe_read_t(attributeDescription) || !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
     WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
     const WS_XML_STRING *ns = attributeDescription->attributeNs ? attributeDescription->attributeNs : &emptyNs;
@@ -6965,7 +7136,9 @@ HRESULT WINAPI WsReadAttribute(WS_XML_READER *reader, const WS_ATTRIBUTE_DESCRIP
 HRESULT WINAPI WsWriteAttribute(WS_XML_WRITER *writer, const WS_ATTRIBUTE_DESCRIPTION *attributeDescription,
                                 WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
                                 WS_ERROR *error) {
-    if (!valid_writer(writer) || !probe_read_t(attributeDescription) || !value || !probe_read(value, valueSize))
+    if (!writer) return E_INVALIDARG;
+    WriterRef wref(writer);
+    if (!wref || !probe_read_t(attributeDescription) || !value || !probe_read(value, valueSize))
         return E_INVALIDARG;
     WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
     const WS_XML_STRING *ns = attributeDescription->attributeNs ? attributeDescription->attributeNs : &emptyNs;
@@ -6982,11 +7155,13 @@ HRESULT WINAPI WsReadEndpointAddressExtension(WS_XML_READER *reader, WS_ENDPOINT
                                               WS_ENDPOINT_ADDRESS_EXTENSION_TYPE extensionType,
                                               WS_READ_OPTION readOption, WS_HEAP *heap, void *value,
                                               ULONG valueSize, WS_ERROR *error) {
-    if (!probe_read_t(endpointAddress) || !ws_obj_valid(heap, MAGIC_HEAP) ||
+    WS_ENDPOINT_ADDRESS epSnap{};
+    ReaderRef rref(reader);
+    if (!ws_take(endpointAddress, &epSnap) || (reader && !rref) || !ws_obj_valid(heap, MAGIC_HEAP) ||
         !value || !probe_write(value, valueSize))
         return E_INVALIDARG;
     if (extensionType != WS_ENDPOINT_ADDRESS_EXTENSION_METADATA_ADDRESS) return E_INVALIDARG;
-    if (!endpointAddress->extensions) {
+    if (!epSnap.extensions) {
         if (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER) {
             if (valueSize != sizeof(void *)) return E_INVALIDARG;
             void *nullp = nullptr; memcpy(value, &nullp, sizeof(void *));
@@ -6994,6 +7169,8 @@ HRESULT WINAPI WsReadEndpointAddressExtension(WS_XML_READER *reader, WS_ENDPOINT
         }
         return WS_E_INVALID_FORMAT;
     }
+    XmlBufRef bref(epSnap.extensions);
+    if (!bref) return E_INVALIDARG;
     WS_XML_READER *localR = nullptr;
     WS_XML_READER *r = reader;
     if (!r) {
@@ -7001,7 +7178,7 @@ HRESULT WINAPI WsReadEndpointAddressExtension(WS_XML_READER *reader, WS_ENDPOINT
         if (FAILED(hr)) return hr;
         r = localR;
     }
-    HRESULT hr = WsSetInputToBuffer(r, endpointAddress->extensions, nullptr, 0, error);
+    HRESULT hr = WsSetInputToBuffer(r, epSnap.extensions, nullptr, 0, error);
     if (SUCCEEDED(hr)) {
         static const BYTE kMeta[] = "Metadata";
         WS_XML_STRING metaWs{ 8, (BYTE *)kMeta, nullptr, 0 };
@@ -7015,7 +7192,8 @@ HRESULT WINAPI WsReadEndpointAddressExtension(WS_XML_READER *reader, WS_ENDPOINT
             }
         } else if (SUCCEEDED(hr)) {
             if (readOption == WS_READ_OPTIONAL_POINTER) {
-                void *nullp = nullptr; memcpy(value, &nullp, sizeof(void *));
+                if (valueSize != sizeof(void *)) hr = E_INVALIDARG;
+                else { void *nullp = nullptr; memcpy(value, &nullp, sizeof(void *)); }
             } else hr = WS_E_INVALID_FORMAT;
         }
     }
