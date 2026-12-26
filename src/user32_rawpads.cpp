@@ -13,6 +13,7 @@
 #include "user32_rawpads.h"
 #include "util/hid_pad_report.h"
 #include "util/poll_eintr.h"
+#include "util/try_shared.h"
 
 uint64_t tt_user32::raw_pad_rt[3] __attribute__((aligned(8)));
 static pthread_mutex_t look_lock = PTHREAD_MUTEX_INITIALIZER, pads_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -80,6 +81,7 @@ static void follow(raw_pad &p)
     uint8_t keys[KEY_CNT / 8 + 1];
     {
         tt::ScopedLock l(pads_lock);
+        if (p.live) return;
         p.live = true; p.seen_abs = 0; memset(p.seen_keys, 0, sizeof p.seen_keys);
     }
     if (!tt_joy_state(p.id, abs, keys)) return;
@@ -124,7 +126,8 @@ static const tt_hid_dev *identify(raw_pad &p, const tt_joy_info &j, int *dev, in
 }
 static raw_pad_ref make_pad(const tt_joy_info &j)   /* null: it is open how the pad is read */
 {
-    raw_pad_ref p = std::make_shared<raw_pad>();
+    raw_pad_ref p = tt::try_make_shared<raw_pad>();
+    if (!p) return nullptr;
     int dev, coll;
     char node[512];
     const tt_hid_dev *d = identify(*p, j, &dev, &coll);
@@ -157,9 +160,17 @@ static bool look_locked(void)                /* look_lock held; true: a pad is l
         if (there[i]) continue;
         raw_pad_ref p = make_pad(js[i]);
         if (!p) { coming = true; continue; }
-        tt::ScopedLock l(pads_lock);
-        pads.push_back(p);
-        announce(*p, 1);
+        bool do_follow = false;
+        {
+            tt::ScopedLock l(pads_lock);
+            pads.push_back(p);
+            announce(*p, 1);
+            if (wake_fd >= 0) {
+                wake_locked();
+                do_follow = p->dev < 0 && route_of(p->usage).on;
+            }
+        }
+        if (do_follow) follow(*p);
     }
     return coming;
 }
@@ -172,7 +183,8 @@ raw_pad_ref tt_user32::raw_pad_of(const tt_joy_info &j, bool described)
     for (int i = 0; ; i++) {
         for (const raw_pad_ref &p : raw_pads_known()) if (p->id == j.id) return p;
         if (!described) {
-            raw_pad_ref p = std::make_shared<raw_pad>();
+            raw_pad_ref p = tt::try_make_shared<raw_pad>();
+            if (!p) return nullptr;
             int dev, coll;
             identify(*p, j, &dev, &coll);
             return p;
@@ -226,8 +238,8 @@ static void *reader(void *arg)
         for (raw_pad_ref &p : raw_pads_known()) {
             bool on = route_of(p->usage).on;
             if (p->dev < 0) {
-                if (on && !p->live) follow(*p);
-                else if (!on) { tt::ScopedLock l(pads_lock); p->live = p->synced = false; }
+                if (on) follow(*p);
+                else { tt::ScopedLock l(pads_lock); p->live = p->synced = false; }
                 continue;
             }
             if (!on && p->fd >= 0) { close(p->fd); p->fd = -1; }

@@ -37,6 +37,7 @@
 #include "iphlpapi_shared.h"
 #include "joystick.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
@@ -492,8 +493,17 @@ std::string pad_position(const tt_joy_info &j)
         if (!access((up + "/idVendor").c_str(), F_OK)) { pos = up; break; }
     return pos.empty() ? std::string(j.path) : pos;
 }
-/* a pad without a hidraw node: its XUSB device, its HID device's hash */
-std::string pad_xusb_id(const tt_joy_info &j) { return fmt("USB\\VID_%04X&PID_%04X\\6&%08X&0&1", j.vendor, j.product, fnv((pad_position(j) + "/xusb").c_str())); }
+/* immediate readability check for hidraw (devenum's IN_ATTRIB watcher re-syncs if udev grants R_OK later) */
+bool hid_node_readable_now(int di)
+{
+    char node[512];
+    return tt_hid_copy_node(di, node, sizeof node) && *node && !access(node, R_OK);
+}
+/* a pad without a usable hidraw game collection: its XUSB device, its HID device's hash */
+std::string pad_xusb_id(const tt_joy_info &j, uint16_t vid, uint16_t pid)
+{
+    return fmt("USB\\VID_%04X&PID_%04X\\6&%08X&0&1", vid, pid, fnv((pad_position(j) + "/xusb").c_str()));
+}
 uint32_t pad_hid_hash(const tt_joy_info &j) { return fnv((pad_position(j) + "/hid").c_str()); }
 
 void seed_builtin_nodes();
@@ -602,15 +612,32 @@ void sync_nodes(bool force)
     if (__atomic_load_n(&usbdev_on, __ATOMIC_ACQUIRE)) scan_usb_devices(usb_devs);
     std::vector<std::pair<int, std::string>> com_ports;
     if (__atomic_load_n(&comport_on, __ATOMIC_ACQUIRE)) tt_comm_enumerate_ports(com_ports);
-    std::vector<char> ig((size_t)(n > 0 ? n : 0));   /* the HID device is an XInput pad's */
-    std::vector<tt_hid_pad> evpads;                  /* the pads without a hidraw node, and their HID devices */
-    for (auto &j : pads) {
+    std::vector<char> ig((size_t)(n > 0 ? n : 0));   /* the HID device is an XInput pad's (usable hidraw) */
+    std::vector<tt_hid_pad> evpads;                  /* pads without a usable hidraw game collection */
+    struct PadScan { int di = -1; bool usable = false; int ev_idx = -1; uint16_t vid = 0, pid = 0, ver = 0; };
+    std::vector<PadScan> pad_scans(pads.size());
+    for (size_t pi = 0; pi < pads.size(); pi++) {
+        const auto &j = pads[pi];
         int di = hid_of_input(j.syspath, n);
-        if (di >= 0 && xinput_served(j)) ig[(size_t)di] = 1;
-        if (di < 0) evpads.push_back({ &j, pad_hid_hash(j), fnv(pad_xusb_id(j).c_str()) });
+        tt_hid_dev *hd = di >= 0 ? tt_hid_get(di) : nullptr;
+        bool usable = hd && hid_node_readable_now(di) && game_coll(hd) >= 0;
+        uint16_t vid, pid, ver;
+        tt_hid_pad_ids(hd, j.vendor, j.product, j.version, &vid, &pid, &ver);
+        pad_scans[pi] = { di, usable, -1, vid, pid, ver };
+        if (usable) {
+            if (xinput_served(j)) ig[(size_t)di] = 1;
+        } else {
+            pad_scans[pi].ev_idx = (int)evpads.size();
+            evpads.push_back({ &j, pad_hid_hash(j), fnv(pad_xusb_id(j, vid, pid).c_str()), di });
+        }
     }
     std::vector<int> evdevs(evpads.size());
     tt_hid_pads(evpads.data(), (int)evpads.size(), evdevs.data());
+    std::vector<char> suppress_game((size_t)(n > 0 ? n : 0));
+    if (pads_on) {
+        for (size_t i = 0; i < evpads.size(); i++)
+            if (evpads[i].raw_hid >= 0 && evdevs[i] >= 0) suppress_game[(size_t)evpads[i].raw_hid] = 1;
+    }
     std::vector<uint64_t> conn((size_t)(n > 0 ? n : 0));   /* a hidraw node by its inode (its change time: udev's chmod changes it too) */
     for (int di = 0; di < n; di++) {
         char node[512];
@@ -639,8 +666,10 @@ void sync_nodes(bool force)
             const char *bus = d->bus == 0x18 ? "ACPI\\PNP0C50" : "ROOT";
             parent = add_node_locked(fmt("%s\\VID_%04X&PID_%04X\\%08X", bus, d->vid, d->pid, d->usb_hash), 0, K_BUS, di, -1);
         }
-        int gc = ig[(size_t)di] ? game_coll(d) : -1;
+        int gc_raw = game_coll(d);
+        int gc = ig[(size_t)di] ? gc_raw : -1;
         for (int c = 0; c < d->ncoll; c++) {
+            if (suppress_game[(size_t)di] && c == gc_raw) continue;
             int hn = add_node_locked(hid_id(d, c, c == gc), parent, K_HID, di, c);
             if (conn[(size_t)di]) nodes[hn].conn = conn[(size_t)di];
         }
@@ -692,23 +721,28 @@ void sync_nodes(bool force)
      * comes back is the same node); one without hidraw node has its HID device here too */
     static bool pads_listed;   /* nodes_lock */
     if (pads_on) {
-    for (auto &j : pads) {
-        bool xusb = xinput_served(j) && tt_joy_is_gamepad(&j);
-        int di = hid_of_input(j.syspath, n), ni, pd = -1;
-        for (size_t i = 0; i < evpads.size(); i++) if (evpads[i].joy == &j) pd = evdevs[i];
+    for (size_t pi = 0; pi < pads.size(); pi++) {
+        auto &j = pads[pi];
+        const PadScan &ps = pad_scans[pi];
+        int ni, pd = ps.ev_idx >= 0 ? evdevs[(size_t)ps.ev_idx] : -1;
+        bool xusb = xinput_served(j) && tt_joy_is_gamepad(&j) && !sony_or_nintendo(ps.vid);
         if (!xusb && pd < 0) continue;
         if (!xusb)
-            ni = add_node_locked(fmt("ROOT\\VID_%04X&PID_%04X\\%08X", j.vendor, j.product, tt_hid_get(pd)->hash), 0, K_BUS, pd, -1);
-        else if (di >= 0) {
-            tt_hid_dev *d = tt_hid_get(di);
-            if (sony_or_nintendo(d->vid)) continue;
+            ni = add_node_locked(fmt("ROOT\\VID_%04X&PID_%04X\\%08X", ps.vid, ps.pid, tt_hid_get(pd)->hash), 0, K_BUS, pd, -1);
+        else if (ps.usable) {
+            tt_hid_dev *d = tt_hid_get(ps.di);
             int parent = 0;
             for (size_t i = 1; i < nodes.size(); i++)
-                if (nodes[i].present && nodes[i].dev == di && (nodes[i].kind == K_USBDEV || nodes[i].kind == K_USBIF || nodes[i].kind == K_BT || nodes[i].kind == K_BUS)) parent = (int)i;
-            ni = add_node_locked(fmt("%s&IG_00\\9&%08X&0&0000", hid_prefix(d).c_str(), d->hash), parent, K_XUSB, (int)j.id, di);
+                if (nodes[i].present && nodes[i].dev == ps.di && (nodes[i].kind == K_USBDEV || nodes[i].kind == K_USBIF || nodes[i].kind == K_BT || nodes[i].kind == K_BUS)) parent = (int)i;
+            ni = add_node_locked(fmt("%s&IG_00\\9&%08X&0&0000", hid_prefix(d).c_str(), d->hash), parent, K_XUSB, (int)j.id, ps.di);
         } else
-            ni = add_node_locked(pad_xusb_id(j), 0, K_XUSB, (int)j.id, -1);
-        if (xusb) { nodes[ni].joy = ImmRef<tt_joy_info>::make(j); nodes[ni].conn = j.id; }
+            ni = add_node_locked(pad_xusb_id(j, ps.vid, ps.pid), 0, K_XUSB, (int)j.id, -1);
+        if (xusb) {
+            tt_joy_info jc = j;
+            jc.vendor = ps.vid; jc.product = ps.pid; jc.version = ps.ver;
+            nodes[ni].joy = ImmRef<tt_joy_info>::make(jc);
+            nodes[ni].conn = j.id;
+        }
         if (!pads_listed) note(nodes[ni]);
         if (pd < 0) continue;
         int hn = add_node_locked(hid_id(tt_hid_get(pd), 0, xinput_served(j)), ni, K_HID, pd, 0);
@@ -2527,7 +2561,7 @@ static void hid_miss_note(uint32_t key, uint32_t gen)
     *slot = { key, gen, sync_now_ms() | 1 };
 }
 /* the hidraw device of a pad (rescanned when it is not known yet), or NULL */
-static tt_hid_dev *pad_hid(const tt_joy_info *j)
+static tt_hid_dev *pad_hid_raw(const tt_joy_info *j, int *out_di = nullptr)
 {
     int di = hid_of_input(j->syspath, tt_hid_count());
     if (di < 0 && *j->syspath) {
@@ -2538,32 +2572,43 @@ static tt_hid_dev *pad_hid(const tt_joy_info *j)
         }
     }
     tt_hid_dev *d = di >= 0 ? tt_hid_get(di) : nullptr;
-    return d && d->ncoll > 0 ? d : nullptr;
+    if (d && d->ncoll > 0) {
+        if (out_di) *out_di = di;
+        return d;
+    }
+    if (out_di) *out_di = -1;
+    return nullptr;
 }
 bool tt_joy_hid_coll(const tt_joy_info *j, int *dev, int *coll)
 {
-    tt_hid_dev *d = pad_hid(j);
+    int di = -1;
+    tt_hid_dev *d = pad_hid_raw(j, &di);
     if (!d || (*coll = game_coll(d)) < 0) return false;
-    *dev = hid_of_input(j->syspath, tt_hid_count());
-    return tt_hid_get(*dev) == d;
+    *dev = di;
+    return true;
 }
 /* the interface path of the pad's HID game collection, the one SetupDi lists (DIPROP_GUIDANDPATH, RIDI_DEVICENAME);
- * a pad without hidraw device gets the same form, named after its physical position */
+ * a pad without a usable hidraw game collection gets the evdev-backed HID path, preserving paired hidraw VID/PID */
 void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n)
 {
     Node nd{};
     nd.kind = K_HID;
-    if (tt_hid_dev *d = pad_hid(j)) {
-        int c = game_coll(d);
-        nd.id = hid_id(d, c < 0 ? 0 : c, c >= 0 && xinput_served(*j));
-    } else
-        nd.id = fmt("HID\\VID_%04X&PID_%04X%s\\8&%08X&0&0000", j->vendor, j->product, xinput_served(*j) ? "&IG_00" : "", pad_hid_hash(*j));
+    int di = -1;
+    tt_hid_dev *d = pad_hid_raw(j, &di);
+    int gc = d ? game_coll(d) : -1;
+    if (d && gc >= 0 && hid_node_readable_now(di))
+        nd.id = hid_id(d, gc, xinput_served(*j));
+    else {
+        uint16_t vid, pid;
+        tt_hid_pad_ids(d, j->vendor, j->product, j->version, &vid, &pid, nullptr);
+        nd.id = fmt("HID\\VID_%04X&PID_%04X%s\\8&%08X&0&0000", vid, pid, xinput_served(*j) ? "&IG_00" : "", pad_hid_hash(*j));
+    }
     snprintf(out, n, "%s", iface_path(nd).c_str());
 }
 /* a pad's stable identity (DirectInput's guidInstance): its physical position, vendor and product */
 uint32_t tt_joy_identity(const tt_joy_info *j)
 {
-    tt_hid_dev *d = pad_hid(j);
+    tt_hid_dev *d = pad_hid_raw(j);
     std::string pos = d ? fmt("hid:%08X", d->hash) : pad_position(*j);
     return fnv(fmt("%s/%04X/%04X", pos.c_str(), j->vendor, j->product).c_str());
 }
@@ -2946,8 +2991,8 @@ void fill_devinfo(SP_DEVINFO_DATA *d, int ni)
 int devinfo_node(const DevSet *s, const SP_DEVINFO_DATA *d)
 {
     if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-    if (!tt_mem_readable(d, sizeof(*d))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return -1; }
-    SP_DEVINFO_DATA copy; memcpy(&copy, d, sizeof copy);
+    SP_DEVINFO_DATA copy;
+    if (!tt_peek_copy(&copy, d, sizeof copy)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return -1; }
     if (copy.cbSize != sizeof copy || copy.Reserved == 0 || copy.Reserved > (ULONG_PTR)INT_MAX) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
@@ -2959,8 +3004,8 @@ int devinfo_node(const DevSet *s, const SP_DEVINFO_DATA *d)
 bool iface_lookup(const DevSet *s, const SP_DEVICE_INTERFACE_DATA *d, IfaceRef &out)
 {
     if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (!tt_mem_readable(d, sizeof(*d))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return false; }
-    SP_DEVICE_INTERFACE_DATA copy; memcpy(&copy, d, sizeof copy);
+    SP_DEVICE_INTERFACE_DATA copy;
+    if (!tt_peek_copy(&copy, d, sizeof copy)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return false; }
     if (copy.cbSize != sizeof copy) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (std::find(s->deleted_ifaces.begin(), s->deleted_ifaces.end(), copy.Reserved) != s->deleted_ifaces.end()) {
         tt_set_last_error(ERROR_NO_SUCH_DEVICE_INTERFACE);

@@ -1591,20 +1591,38 @@ void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
     std::vector<tt_hid_dev *> made((size_t)n);
     for (int i = 0; i < n; i++) {
         const tt_joy_info &j = *pads[i].joy;
+        const tt_hid_dev *raw = pads[i].raw_hid >= 0 ? tt_hid_get(pads[i].raw_hid) : nullptr;
         dev[i] = -1;
-        if (tt_si_device_hidden(pol, TT_SI_HIDRAW, j.vendor, j.product, j.name, true)) continue;
+        uint16_t vid, pid, ver;
+        tt_hid_pad_ids(raw, j.vendor, j.product, j.version, &vid, &pid, &ver);
+        const char *hname = *j.name ? j.name : (raw ? raw->name : "");
+        if (tt_si_device_hidden(pol, TT_SI_HIDRAW, vid, pid, hname, true)) continue;
+        uint16_t usage = tt_hid_pad_usage(&j);
+        if (raw) {
+            for (int c = 0; c < raw->ncoll; c++)
+                if (raw->coll[c].usage_page == 1 && (raw->coll[c].usage == 4 || raw->coll[c].usage == 5 || raw->coll[c].usage == 8)) {
+                    usage = raw->coll[c].usage;
+                    break;
+                }
+        }
         tt_joy_layout l;
         tt_joy_layout_of(&j, &l);
         tt_hid_dev *d = tt::zalloc<tt_hid_dev>();
+        if (!d) continue;
         d->coll = tt::zalloc<tt_hid_coll>(1);
-        if (!tt_hid_describe_pad(tt_hid_pad_usage(&j), l, d->coll)) { free_dev(d); continue; }
+        if (!d->coll || !tt_hid_describe_pad(usage, l, d->coll)) { free_dev(d); continue; }
         d->ncoll = 1;
         d->evdev = true;
-        d->bus = j.bustype; d->vid = j.vendor; d->pid = j.product; d->ver = j.version;
+        d->bus = raw && raw->bus ? raw->bus : j.bustype;
+        d->vid = vid; d->pid = pid; d->ver = ver;
         d->iface = -1;
         d->if_class[0] = 3;
-        snprintf(d->name, sizeof d->name, "%s", j.name);
-        snprintf(d->product, sizeof d->product, "%s", j.name);
+        snprintf(d->name, sizeof d->name, "%s", hname);
+        snprintf(d->product, sizeof d->product, "%s", raw && *raw->product ? raw->product : hname);
+        if (raw) {
+            snprintf(d->manufacturer, sizeof d->manufacturer, "%s", raw->manufacturer);
+            snprintf(d->serial, sizeof d->serial, "%s", raw->serial);
+        }
         d->hash = pads[i].hash; d->usb_hash = pads[i].container;
         made[(size_t)i] = d;
     }

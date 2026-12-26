@@ -31,6 +31,7 @@ KINDS = {   # name, id, bus, keys, axes, force feedback
     "wheel":    ("Test Wheel", "046d c24f", 3, range(0x120, 0x124), "0 9 10", False),
     "gaspad":   ("Test BT Pad", "045e 0b13", 5, range(0x130, 0x13f), "0 1 2 5 9 10", False),
     "xbox":     ("Microsoft X-Box 360 pad", "045e 028e", 3, range(0x130, 0x13f), "0 1 2 3 4 5 16 17", False),
+    "xbox0":    ("Xbox Wireless Controller", "0000 0000", 5, range(0x130, 0x13f), "0 1 2 3 4 5 16 17", False),
     "sony":     ("Test Sony Pad", "054c 0ce6", 3, range(0x130, 0x13f), "0 1 2 3 4 5 16 17", False),
     "receiver": ("Test Receiver Pad", "045e 0719", 3, range(0x130, 0x13f), "0 1 2 3 4 5", False),
     "bluetooth": ("Test Wireless Pad", "054c 09cc", 5, range(0x130, 0x13f), "0 1 2 3 4 5", False),
@@ -78,6 +79,11 @@ GAME = {
              "c0" "050c0901a1018502" "09e909ea15002501750195028102" "750695018101" "c0"),
     # a joystick without report IDs: X Y, 8 buttons
     "stick": ("0079 0006", "05010904a101" "0930093115 0026ff00750895028102".replace(" ", "") + "05091901290815002501750195088102" "c0"),
+    # single-collection Xbox-like gamepad (numbered report ID 1, 10 bytes)
+    "xbox": ("045e 0b13", "05010905a1018501" "09300931093209350933093415 0026ff0075089506 8102".replace(" ", "") +
+             "150025073500463b0165147504950109398142" "6500" "05091901290e150025017501950e8102" "0600ff0920750695018102" "c0"),
+    # vendor-only hidraw (no Generic Desktop game collection)
+    "vendor": ("1209 0004", "0600ff0901a101" "150026ff007508950809018102" "c0"),
 }
 class HidPad:
     def __init__(self, n, kind, mode="600"):

@@ -52,9 +52,18 @@ bool tt_joy_hid_coll(const tt_joy_info *j, int *dev, int *coll);
 struct tt_joy_layout;
 uint16_t tt_hid_pad_usage(const tt_joy_info *j);
 bool tt_hid_describe_pad(uint16_t usage, const tt_joy_layout &l, tt_hid_coll *out);
-/* the controllers without a hidraw node there are now, as HID devices beside those of tt_hid_refresh: dev[i] is the index of pads[i],
- * -1 if programs are not to see its HID side; every other such device is no longer present. hash, container: as in tt_hid_dev */
-struct tt_hid_pad { const tt_joy_info *joy; uint32_t hash, container; };
+/* the controllers without a usable hidraw game collection there are now, as HID devices beside those of tt_hid_refresh:
+ * dev[i] is the index of pads[i], -1 if programs are not to see its HID side; every other such device is no longer present.
+ * hash, container: as in tt_hid_dev; raw_hid: paired hidraw index for sysfs metadata fallback, or -1 */
+struct tt_hid_pad { const tt_joy_info *joy; uint32_t hash, container; int raw_hid; };
+inline void tt_hid_pad_ids(const tt_hid_dev *raw, uint16_t j_vid, uint16_t j_pid, uint16_t j_ver,
+                           uint16_t *vid, uint16_t *pid, uint16_t *ver)
+{
+    bool has_raw = raw && (raw->vid || raw->pid);
+    if (vid) *vid = has_raw ? raw->vid : j_vid;
+    if (pid) *pid = has_raw ? raw->pid : j_pid;
+    if (ver) *ver = has_raw ? raw->ver : j_ver;
+}
 void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev);
 /* the input reports of a device beside the handles (raw input): opens its node for reading (-1: errno); then, whenever it can be
  * read, one report of the collection as ReadFile gives it, c.len[0] bytes into buf (TT_HID_REPORT_MAX bytes). 0: another
