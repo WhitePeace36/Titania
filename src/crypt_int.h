@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include "util/ascii.h"
+#include "util/try_alloc.h"
 
 namespace cr {
 
@@ -353,13 +354,34 @@ private:
 };
 bool map_file_w(const WCHAR *path, FileView &out, size_t max = SIZE_MAX);
 bool map_handle(HANDLE h, FileView &out, size_t max = SIZE_MAX);   /* a file handle's file (any position) */
+/* Streaming fd-backed regular-file source (no full-file copy, zero SIGBUS, ~64 KiB RAM for any PE size). */
+struct SubjectFd {
+    int fd = -1;
+    uint64_t size = 0;
+    SubjectFd() = default;
+    SubjectFd(const SubjectFd &) = delete;
+    SubjectFd &operator=(const SubjectFd &) = delete;
+    ~SubjectFd();
+    bool open_w(const WCHAR *path);
+    bool open_unix(const char *path);
+    bool open_handle(HANDLE h);
+    void reset();
+private:
+    bool owns_fd_ = false;
+    tt::Ref hold_;
+};
 constexpr size_t MAX_CAT_FILE_BYTES = 16 * 1024 * 1024;   /* catalogs larger than this are not read */
 bool is_pe_file(Bytes f);
+bool is_pe_fd(int fd, uint64_t fsize);
 bool pe_sec_dir_offset(Bytes f, size_t *pe_out, size_t *cks_out, size_t *dir_out);
+bool pe_sec_dir_offset_fd(int fd, uint64_t fsize, uint64_t *pe_out, uint64_t *cks_out, uint64_t *dir_out);
 bool is_cfb_file(Bytes f);
 bool is_cab_file(Bytes f);
 bool pe_signature(Bytes f, size_t *dir, uint32_t *off, uint32_t *len, std::vector<unsigned char> *sig);
+bool pe_signature_fd(int fd, uint64_t fsize, uint64_t *dir, uint32_t *off, uint32_t *len, tt::TryBuf *sig);
 bool pe_image_hash_any(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out, bool require_sig = false);
+bool pe_image_hash_fd(int fd, uint64_t fsize, const EVP_MD *md, std::vector<unsigned char> &out, bool require_sig = false);
+bool raw_file_hash_fd(int fd, uint64_t fsize, const EVP_MD *md, std::vector<unsigned char> &out);
 bool cfb_signature(Bytes f, std::vector<unsigned char> *sig);
 bool cfb_image_hash(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out);
 bool cab_signature(Bytes f, uint32_t *pos, std::vector<unsigned char> *sig);
@@ -367,6 +389,7 @@ bool cab_image_hash(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out);
 bool file_signature(Bytes f, std::vector<unsigned char> *sig);
 bool file_image_hash(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out);
 std::vector<unsigned char> file_hash_auth(Bytes f, const EVP_MD *md);
+std::vector<unsigned char> file_hash_auth_fd(int fd, uint64_t fsize, const EVP_MD *md);
 bool indirect_digest_der(const std::vector<unsigned char> &der, const EVP_MD **md, std::vector<unsigned char> &dig);
 bool is_catalog_bytes(Bytes f);
 bool catalog_has_hash(const std::vector<unsigned char> &cat_bytes, const BYTE *hash, DWORD hash_len);

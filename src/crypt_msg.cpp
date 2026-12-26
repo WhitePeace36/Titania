@@ -4,6 +4,7 @@
  */
 #include "crypt_int.h"
 #include "util/close_error.h"
+#include "util/endian.h"
 #include "util/handle_rights.h"
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
@@ -986,6 +987,267 @@ bool pe_image_hash_any(Bytes f, const EVP_MD *md, std::vector<unsigned char> &ou
     out.assign(h, h + hl);
     return true;
 }
+
+/* ---- Streaming fd-backed PE Authenticode (zero SIGBUS, zero full-file copy, ~64 KiB RAM) ---- */
+static bool fd_not_truncated(int fd, uint64_t expected_size)
+{
+    struct stat st{};
+    return fstat(fd, &st) == 0 && st.st_size >= 0 && (uint64_t)st.st_size >= expected_size;
+}
+static int open_seek_fd(int fd, uint64_t fsize)
+{
+    if (fsize <= (64u << 10)) return -1;
+    char proc_path[64];
+    snprintf(proc_path, sizeof proc_path, "/proc/self/fd/%d", fd);
+    int sfd;
+    do { sfd = open(proc_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (sfd < 0 && errno == EINTR);
+    if (sfd < 0) return -1;
+    off_t probe = lseek(sfd, 0, SEEK_DATA);
+    if (probe < 0 && errno != ENXIO) {
+        close(sfd);
+        return -1;
+    }
+    return sfd;
+}
+static bool hash_fd_zero(uint64_t len, EVP_MD_CTX *ctx, unsigned char *buf, size_t buf_sz)
+{
+    if (!len) return true;
+    size_t z = (size_t)std::min<uint64_t>(len, buf_sz);
+    memset(buf, 0, z);
+    while (len > 0) {
+        size_t n = (size_t)std::min<uint64_t>(len, z);
+        if (EVP_DigestUpdate(ctx, buf, n) != 1) return false;
+        len -= n;
+    }
+    return true;
+}
+static bool hash_fd_pread(int fd, uint64_t off, uint64_t len, EVP_MD_CTX *ctx, unsigned char *buf, size_t buf_sz)
+{
+    while (len > 0) {
+        size_t n = (size_t)std::min<uint64_t>(len, buf_sz);
+        if (!tt_pread_all(fd, buf, n, off)) return false;
+        if (EVP_DigestUpdate(ctx, buf, n) != 1) return false;
+        off += n;
+        len -= n;
+    }
+    return true;
+}
+static bool hash_fd_range(int fd, int sfd, uint64_t off, uint64_t len, EVP_MD_CTX *ctx, unsigned char *buf, size_t buf_sz)
+{
+    if (!len) return true;
+    if (len > UINT64_MAX - off) return false;
+    if (sfd < 0 || len <= buf_sz) return hash_fd_pread(fd, off, len, ctx, buf, buf_sz);
+    uint64_t end = off + len;
+    constexpr uint64_t kMaxOff = (uint64_t)std::numeric_limits<off_t>::max();
+    if (end > kMaxOff) return false;
+    while (off < end) {
+        off_t d = lseek(sfd, (off_t)off, SEEK_DATA);
+        if (d < 0) {
+            if (errno == ENXIO) return hash_fd_zero(end - off, ctx, buf, buf_sz);
+            return hash_fd_pread(fd, off, end - off, ctx, buf, buf_sz);
+        }
+        if ((uint64_t)d < off) return hash_fd_pread(fd, off, end - off, ctx, buf, buf_sz);
+        if ((uint64_t)d > off) {
+            uint64_t hole_end = std::min<uint64_t>((uint64_t)d, end);
+            if (!hash_fd_zero(hole_end - off, ctx, buf, buf_sz)) return false;
+            off = hole_end;
+            if (off >= end) break;
+        }
+        off_t h = lseek(sfd, (off_t)off, SEEK_HOLE);
+        if (h < 0 || (uint64_t)h <= off) return hash_fd_pread(fd, off, end - off, ctx, buf, buf_sz);
+        uint64_t data_end = std::min<uint64_t>((uint64_t)h, end);
+        if (!hash_fd_pread(fd, off, data_end - off, ctx, buf, buf_sz)) return false;
+        off = data_end;
+    }
+    return true;
+}
+bool is_pe_fd(int fd, uint64_t fsize)
+{
+    if (fd < 0 || fsize < 0x40) return false;
+    unsigned char dos[0x40];
+    if (!tt_pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') return false;
+    uint64_t pe = tt_rd32_le(dos + 0x3c);
+    if (pe > fsize || fsize - pe < 24 + 96) return false;
+    unsigned char nt[26];
+    if (!tt_pread_all(fd, nt, sizeof nt, pe) || memcmp(nt, "PE\0\0", 4) != 0) return false;
+    uint16_t magic = tt_rd16_le(nt + 24);
+    if (magic == 0x20b) return fsize - pe >= 24 + 112;
+    return magic == 0x10b;
+}
+bool pe_sec_dir_offset_fd(int fd, uint64_t fsize, uint64_t *pe_out, uint64_t *cks_out, uint64_t *dir_out)
+{
+    if (fd < 0 || fsize < 0x40) return false;
+    unsigned char dos[0x40];
+    if (!tt_pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') return false;
+    uint64_t pe = tt_rd32_le(dos + 0x3c);
+    if (pe > fsize || fsize - pe < 24 + 96) return false;
+    unsigned char nt[26];
+    if (!tt_pread_all(fd, nt, sizeof nt, pe) || memcmp(nt, "PE\0\0", 4) != 0) return false;
+    uint16_t magic = tt_rd16_le(nt + 24);
+    if (magic != 0x10b && magic != 0x20b) return false;
+    uint64_t opt_fixed = (magic == 0x20b) ? 112 : 96;
+    uint16_t opt_sz = tt_rd16_le(nt + 20);
+    if (opt_sz < opt_fixed + 5 * 8 || fsize - pe < 24 + opt_fixed + 5 * 8) return false;
+    if (pe_out) *pe_out = pe;
+    if (cks_out) *cks_out = pe + 24 + 64;
+    if (dir_out) *dir_out = pe + 24 + opt_fixed + 4 * 8;
+    return true;
+}
+static bool pe_sig_at_dir_fd(int fd, uint64_t fsize, uint64_t d, uint32_t *off, uint32_t *len, tt::TryBuf *sig)
+{
+    unsigned char dir_buf[8];
+    if (!tt_pread_all(fd, dir_buf, sizeof dir_buf, d)) return false;
+    uint32_t o = tt_rd32_le(dir_buf), l = tt_rd32_le(dir_buf + 4);
+    if (!o || l < 8 || (uint64_t)l > fsize || (uint64_t)o != fsize - (uint64_t)l || (uint64_t)o < d + 8) return false;
+    unsigned char wc[8];
+    if (!tt_pread_all(fd, wc, sizeof wc, (uint64_t)o)) return false;
+    uint32_t wl = tt_rd32_le(wc);
+    if (tt_rd16_le(wc + 6) != 2 /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */ || wl < 8 || wl > l) return false;
+    if (sig) {
+        *sig = tt::TryBuf{};
+        uint32_t rem = wl - 8;
+        if (rem > 0) {
+            constexpr size_t CHUNK = 64u << 10;
+            unsigned char *buf = (unsigned char *)malloc(rem < CHUNK ? rem : CHUNK);
+            if (!buf) return false;
+            size_t cap = rem < CHUNK ? rem : CHUNK;
+            uint64_t pos = (uint64_t)o + 8;
+            bool ok = true;
+            while (rem > 0) {
+                size_t n = rem < cap ? rem : cap;
+                if (!tt_pread_all(fd, buf, n, pos) || !sig->append(buf, n)) { ok = false; break; }
+                pos += n;
+                rem -= (uint32_t)n;
+            }
+            free(buf);
+            if (!ok) { *sig = tt::TryBuf{}; return false; }
+        }
+    }
+    if (!fd_not_truncated(fd, fsize)) {
+        if (sig) *sig = tt::TryBuf{};
+        return false;
+    }
+    if (off) *off = o;
+    if (len) *len = l;
+    return true;
+}
+bool pe_signature_fd(int fd, uint64_t fsize, uint64_t *dir, uint32_t *off, uint32_t *len, tt::TryBuf *sig)
+{
+    uint64_t d = 0;
+    if (!pe_sec_dir_offset_fd(fd, fsize, nullptr, nullptr, &d)) return false;
+    if (!pe_sig_at_dir_fd(fd, fsize, d, off, len, sig)) return false;
+    if (dir) *dir = d;
+    return true;
+}
+bool pe_image_hash_fd(int fd, uint64_t fsize, const EVP_MD *md, std::vector<unsigned char> &out, bool require_sig)
+{
+    if (!md || fd < 0) return false;
+    uint64_t pe = 0, dir = 0, cks = 0;
+    if (!pe_sec_dir_offset_fd(fd, fsize, &pe, &cks, &dir)) return false;
+    uint32_t off = 0, len = 0;
+    bool has_sig = pe_sig_at_dir_fd(fd, fsize, dir, &off, &len, nullptr);
+    if (!has_sig && require_sig) return false;
+    uint64_t tail_end = has_sig ? (uint64_t)off : fsize;
+    if (tail_end < dir + 8) return false;
+    unsigned char nt_hdr[24 + 64];
+    if (!tt_pread_all(fd, nt_hdr, sizeof nt_hdr, pe)) return false;
+    uint16_t nsecs = tt_rd16_le(nt_hdr + 6);
+    uint16_t opt_sz = tt_rd16_le(nt_hdr + 20);
+    uint64_t hdr_sz = (uint64_t)tt_rd32_le(nt_hdr + 24 + 60);
+    uint64_t sec_off = pe + 24 + (uint64_t)opt_sz;
+
+    struct PeSec { uint64_t ptr, sz; };
+    std::vector<PeSec> secs;
+    bool use_sections = nsecs > 0 && hdr_sz >= dir + 8 && hdr_sz <= tail_end &&
+                        sec_off <= tail_end && (uint64_t)nsecs * 40ull <= tail_end - sec_off;
+    if (use_sections) {
+        size_t sec_bytes = (size_t)nsecs * 40u;
+        unsigned char stack_sec[64 * 40];
+        unsigned char *sec_heap = (nsecs > 64) ? (unsigned char *)malloc(sec_bytes) : nullptr;
+        if (nsecs > 64 && !sec_heap) return false;
+        unsigned char *sec_buf = sec_heap ? sec_heap : stack_sec;
+        bool read_ok = tt_pread_all(fd, sec_buf, sec_bytes, sec_off);
+        if (!read_ok) { free(sec_heap); return false; }
+        secs.reserve(nsecs);
+        uint64_t total_sec = hdr_sz;
+        for (uint16_t i = 0; i < nsecs; i++) {
+            const unsigned char *e = sec_buf + (size_t)i * 40u;
+            uint64_t rsz = (uint64_t)tt_rd32_le(e + 16);
+            uint64_t rptr = (uint64_t)tt_rd32_le(e + 20);
+            if (!rsz) continue;
+            if (rptr > tail_end || rsz > tail_end - rptr || rsz > tail_end - total_sec) { use_sections = false; break; }
+            total_sec += rsz;
+            secs.push_back({ rptr, rsz });
+        }
+        free(sec_heap);
+    }
+
+    constexpr size_t CHUNK = 64u << 10;
+    unsigned char *buf = (unsigned char *)malloc(CHUNK);
+    if (!buf) return false;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    if (!c) { free(buf); return false; }
+    int sfd = open_seek_fd(fd, fsize);
+    bool ok = EVP_DigestInit_ex(c, md, NULL) == 1 &&
+              hash_fd_range(fd, sfd, 0, cks, c, buf, CHUNK) &&
+              hash_fd_range(fd, sfd, cks + 4, dir - (cks + 4), c, buf, CHUNK);
+    if (ok) {
+        if (use_sections) {
+            std::stable_sort(secs.begin(), secs.end(), [](const PeSec &a, const PeSec &b) { return a.ptr < b.ptr; });
+            ok = hash_fd_range(fd, sfd, dir + 8, hdr_sz - (dir + 8), c, buf, CHUNK);
+            uint64_t hashed = hdr_sz;
+            for (const PeSec &s : secs) {
+                if (!ok) break;
+                ok = hash_fd_range(fd, sfd, s.ptr, s.sz, c, buf, CHUNK);
+                hashed += s.sz;
+            }
+            if (ok && tail_end > hashed)
+                ok = hash_fd_range(fd, sfd, hashed, tail_end - hashed, c, buf, CHUNK);
+        } else {
+            ok = hash_fd_range(fd, sfd, dir + 8, tail_end - (dir + 8), c, buf, CHUNK);
+        }
+    }
+    if (ok) {
+        if (!has_sig) {
+            if (size_t rem = (size_t)(fsize & 7u)) {
+                static const unsigned char pad[7] = {};
+                if (EVP_DigestUpdate(c, pad, 8 - rem) != 1) ok = false;
+            }
+        } else if (fsize - (uint64_t)off > (uint64_t)len) {
+            ok = hash_fd_range(fd, sfd, (uint64_t)off + (uint64_t)len, fsize - (uint64_t)off - (uint64_t)len, c, buf, CHUNK);
+        }
+    }
+    if (ok && !fd_not_truncated(fd, fsize)) ok = false;
+    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+    if (ok) ok = (EVP_DigestFinal_ex(c, h, &hl) == 1);
+    if (sfd >= 0) close(sfd);
+    EVP_MD_CTX_free(c);
+    free(buf);
+    if (!ok) return false;
+    out.assign(h, h + hl);
+    return true;
+}
+bool raw_file_hash_fd(int fd, uint64_t fsize, const EVP_MD *md, std::vector<unsigned char> &out)
+{
+    if (!md || fd < 0) return false;
+    constexpr size_t CHUNK = 64u << 10;
+    unsigned char *buf = (unsigned char *)malloc(CHUNK);
+    if (!buf) return false;
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    if (!c) { free(buf); return false; }
+    int sfd = open_seek_fd(fd, fsize);
+    bool ok = EVP_DigestInit_ex(c, md, NULL) == 1 &&
+              hash_fd_range(fd, sfd, 0, fsize, c, buf, CHUNK) &&
+              fd_not_truncated(fd, fsize);
+    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+    if (ok) ok = (EVP_DigestFinal_ex(c, h, &hl) == 1);
+    if (sfd >= 0) close(sfd);
+    EVP_MD_CTX_free(c);
+    free(buf);
+    if (!ok) return false;
+    out.assign(h, h + hl);
+    return true;
+}
 } // namespace cr
 namespace {
 bool pe_image_hash(Bytes f, const EVP_MD *md, std::vector<unsigned char> &out) { return pe_image_hash_any(f, md, out, true); }
@@ -1162,6 +1424,28 @@ std::vector<unsigned char> file_hash_auth(Bytes f, const EVP_MD *md)
     unsigned char b[EVP_MAX_MD_SIZE]; unsigned l = 0;
     EVP_Digest(f.data(), f.size(), b, &l, md, NULL);
     return std::vector<unsigned char>(b, b + l);
+}
+std::vector<unsigned char> file_hash_auth_fd(int fd, uint64_t fsize, const EVP_MD *md)
+{
+    std::vector<unsigned char> h;
+    if (!md || fd < 0) return h;
+    if (pe_image_hash_fd(fd, fsize, md, h, false)) return h;
+    unsigned char head[8] = {};
+    size_t hn = (size_t)std::min<uint64_t>(fsize, sizeof head);
+    if (hn >= 4 && tt_pread_all(fd, head, hn, 0)) {
+        static const unsigned char cfb_magic[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+        bool maybe_cfb = (fsize >= 512 && hn == 8 && memcmp(head, cfb_magic, 8) == 0);
+        bool maybe_cab = (fsize >= 36 && memcmp(head, "MSCF", 4) == 0);
+        if (maybe_cfb || maybe_cab) {
+            FileView fv;
+            if (fv.map_fd(fd)) {
+                if (maybe_cfb && cfb_image_hash(fv, md, h)) return h;
+                if (maybe_cab && cab_image_hash(fv, md, h)) return h;
+            }
+        }
+    }
+    raw_file_hash_fd(fd, fsize, md, h);
+    return h;
 }
 } // namespace cr
 namespace {
@@ -1412,9 +1696,6 @@ bool FileView::map_fd(int fd, size_t max)
     if (max == SIZE_MAX && file_size > (uint64_t)SIZE_MAX) return false;
     size_t n = file_size < max ? (size_t)file_size : max;
     if (!n) return true;   /* an empty file: nothing to read */
-    constexpr size_t MAX_DENSE_BYTES = TT_64 ? (256u << 20) : (128u << 20);
-    if (n > MAX_DENSE_BYTES && (st.st_blocks < 0 || (uint64_t)st.st_blocks * 512ull > MAX_DENSE_BYTES))
-        return false;
     /* Read into an anonymous mapping via tt_pread_all so concurrent truncation returns EOF instead of SIGBUS.
      * For large sparse files (e.g. 2 GiB PE images), copy only allocated SEEK_DATA extents so holes remain
      * demand-zero anonymous pages costing zero RSS. */
@@ -1434,7 +1715,6 @@ bool FileView::map_fd(int fd, size_t max)
             if (probe >= 0 || errno == ENXIO) {
                 used_seek = true;
                 ok = true;
-                size_t copied = 0;
                 off_t pos = 0;
                 while (ok && (uint64_t)pos < (uint64_t)n) {
                     off_t d = (pos == 0) ? probe : lseek(sfd, pos, SEEK_DATA);
@@ -1448,9 +1728,7 @@ bool FileView::map_fd(int fd, size_t max)
                     if (h < 0 || h <= d) { ok = false; break; }
                     uint64_t end = (uint64_t)h < (uint64_t)n ? (uint64_t)h : (uint64_t)n;
                     size_t len = (size_t)(end - (uint64_t)d);
-                    if (len > MAX_DENSE_BYTES - copied) { ok = false; break; }
                     if (!tt_pread_all(fd, (uint8_t *)p + (size_t)d, len, (uint64_t)d)) { ok = false; break; }
-                    copied += len;
                     pos = (off_t)end;
                 }
                 struct stat st2;
@@ -1464,7 +1742,6 @@ bool FileView::map_fd(int fd, size_t max)
             uint8_t *scratch = (uint8_t *)malloc(CHUNK);
             if (scratch) {
                 ok = true;
-                size_t copied = 0;
                 for (size_t off = 0; ok && off < n;) {
                     size_t want = n - off < CHUNK ? n - off : CHUNK;
                     if (!tt_pread_all(fd, scratch, want, off)) { ok = false; break; }
@@ -1472,11 +1749,8 @@ bool FileView::map_fd(int fd, size_t max)
                     for (size_t i = 0; i < want; i++) {
                         if (scratch[i]) { nonzero = true; break; }
                     }
-                    if (nonzero) {
-                        if (want > MAX_DENSE_BYTES - copied) { ok = false; break; }
+                    if (nonzero)
                         memcpy((uint8_t *)p + off, scratch, want);
-                        copied += want;
-                    }
                     off += want;
                 }
                 free(scratch);
@@ -1503,6 +1777,54 @@ bool map_file_w(const WCHAR *path, FileView &out, size_t max)
     bool ok = out.map_fd(fd, max);
     close(fd);
     return ok;
+}
+SubjectFd::~SubjectFd() { reset(); }
+void SubjectFd::reset()
+{
+    if (owns_fd_ && fd >= 0) close(fd);
+    fd = -1;
+    size = 0;
+    owns_fd_ = false;
+    hold_ = tt::Ref{};
+}
+bool SubjectFd::open_unix(const char *path)
+{
+    reset();
+    if (!path || !*path) return false;
+    struct stat st{};
+    int f = tt_open_regular_ro(path, &st);
+    if (f < 0) return false;
+    if (st.st_size < 0) { close(f); return false; }
+    fd = f;
+    size = (uint64_t)st.st_size;
+    owns_fd_ = true;
+    return true;
+}
+bool SubjectFd::open_w(const WCHAR *path)
+{
+    reset();
+    if (!path || !*path) return false;
+    std::string w = w2u(path);
+    char *u = tt_win_to_unix(w.c_str());
+    if (!u) return false;
+    bool ok = open_unix(u);
+    free(u);
+    return ok;
+}
+bool SubjectFd::open_handle(HANDLE h)
+{
+    reset();
+    DWORD acc = 0;
+    tt::Ref fo = tt_ref_rights(h, TT_OBJ_FILE, &acc);
+    if (!fo || (acc && !(acc & 1 /* FILE_READ_DATA */))) return false;
+    struct stat st{};
+    if (fo->u.file.fd < 0 || fstat(fo->u.file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0)
+        return false;
+    fd = fo->u.file.fd;
+    size = (uint64_t)st.st_size;
+    owns_fd_ = false;
+    hold_ = std::move(fo);
+    return true;
 }
 } // namespace cr
 namespace {
@@ -1730,7 +2052,7 @@ DWORD hklm_dword(const char16_t *key, const char16_t *name)
 }
 pthread_mutex_t verdict_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<verdict_entry> *verdicts;
-bool verdict_key(const std::vector<unsigned char> &sig, DWORD flags, unsigned char key[32])
+bool verdict_key(Bytes sig, DWORD flags, unsigned char key[32])
 {
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     if (!c) return false;
@@ -1770,7 +2092,7 @@ void verdict_remember(const unsigned char key[32], unsigned g, uint64_t ts)
     verdicts->push_back(v);
 }
 /* Extract nested Authenticode signatures (szOID_NESTED_SIGNATURE = 1.3.6.1.4.1.311.2.4.1) from a primary PKCS#7 */
-void extract_nested_sigs(const std::vector<unsigned char> &primary_sig, std::vector<std::vector<unsigned char>> &out)
+void extract_nested_sigs(Bytes primary_sig, std::vector<std::vector<unsigned char>> &out)
 {
     out.clear();
     if (primary_sig.empty()) return;
@@ -1809,11 +2131,11 @@ void extract_nested_sigs(const std::vector<unsigned char> &primary_sig, std::vec
     PKCS7_free(m->p7);
     delete m;
 }
-/* WinVerifyTrust on one file with a specific PKCS#7 signature blob */
-LONG verify_pe_sig(Bytes f, const std::vector<unsigned char> &sig, const std::string &name,
-                   bool root_store = true, DWORD chain_flags = 0,
-                   std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false,
-                   bool lifetime_signing = false, uint64_t *verified_ts = nullptr)
+/* WinVerifyTrust on one file with a specific PKCS#7 signature blob (streaming PE fd or mapped Bytes) */
+LONG verify_pe_sig_impl(const SubjectFd *pe_sf, Bytes f, Bytes sig, const std::string &name,
+                        bool root_store = true, DWORD chain_flags = 0,
+                        std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false,
+                        bool lifetime_signing = false, uint64_t *verified_ts = nullptr)
 {
     if (verified_ts) *verified_ts = 0;
     p7msg *m = msg_from_der(sig.data(), sig.size());
@@ -1823,7 +2145,8 @@ LONG verify_pe_sig(Bytes f, const std::vector<unsigned char> &sig, const std::st
     LONG r = 0;
     bool whole = true;
     if (!signed_content(m->p7, content, &whole) || !indirect_digest(content, &md, want)) r = (LONG)0x80096010;
-    else if (!file_image_hash(f, md, have) || have != want) r = (LONG)0x80096010;   /* the file was changed after signing */
+    else if (!(pe_sf ? pe_image_hash_fd(pe_sf->fd, pe_sf->size, md, have, true) : file_image_hash(f, md, have)) || have != want)
+        r = (LONG)0x80096010;   /* the file was changed after signing */
     if (hash_only && r == (LONG)0x80096010) r = (LONG)0x800B0100;   /* WTD_HASH_ONLY_FLAG: bad digest reports TRUST_E_NOSIGNATURE */
     X509 *signer = nullptr;
     if (!r) r = verify_signer(m->p7, content, whole, &signer);
@@ -1885,7 +2208,7 @@ LONG verify_pe(Bytes f, const std::string &name, bool root_store = true, DWORD c
             return (LONG)0x800B0003;   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
         return (LONG)0x800B0100;       /* TRUST_E_NOSIGNATURE */
     }
-    return verify_pe_sig(f, sig, name, root_store, chain_flags, verified_signer_der, hash_only);
+    return verify_pe_sig_impl(nullptr, f, sig, name, root_store, chain_flags, verified_signer_der, hash_only);
 }
 } // namespace
 
@@ -1903,26 +2226,27 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
     if (subject && subject_size) subject[0] = 0;
     if (org) org[0] = 0;
     if (cn) cn[0] = 0;
-    std::vector<unsigned char> f;
-    {
-        int fd;
-        do { fd = open(unix_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
-        if (fd < 0) return (LONG)0x80092003;   /* CRYPT_E_FILE_ERROR */
-        struct stat st;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > (512u << 20)) {
-            close(fd);
-            return (LONG)0x80092003;
+    SubjectFd sf;
+    if (!sf.open_unix(unix_path)) return (LONG)0x80092003;   /* CRYPT_E_FILE_ERROR */
+    tt::TryBuf pe_sig;
+    std::vector<unsigned char> vec_sig;
+    Bytes sig;
+    LONG r = 0;
+    if (is_pe_fd(sf.fd, sf.size)) {
+        if (!pe_signature_fd(sf.fd, sf.size, nullptr, nullptr, nullptr, &pe_sig))
+            return (LONG)0x800B0100;   /* TRUST_E_NOSIGNATURE */
+        sig = Bytes((const unsigned char *)pe_sig.data(), pe_sig.size());
+        r = verify_pe_sig_impl(&sf, Bytes(), sig, unix_path, false);
+    } else {
+        FileView fv;
+        if (!fv.map_fd(sf.fd)) return (LONG)0x80092003;
+        r = verify_pe(fv, unix_path, false);   /* the chain is checked below, against the given roots only */
+        if (!r) {
+            file_signature(fv, &vec_sig);
+            sig = vec_sig;
         }
-        { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-        f.resize((size_t)st.st_size);
-        bool ok = tt_pread_all(fd, f.data(), f.size(), 0);
-        close(fd);
-        if (!ok) return (LONG)0x80092003;
     }
-    LONG r = verify_pe(f, unix_path, false);   /* the chain is checked below, against the given roots only */
     if (r) return r;
-    std::vector<unsigned char> sig;
-    file_signature(f, &sig);
     p7msg *m = msg_from_der(sig.data(), sig.size());
     if (!m || !m->p7 || !PKCS7_type_is_signed(m->p7) || !m->p7->d.sign) { if (m) { PKCS7_free(m->p7); delete m; } return (LONG)0x8009200D; }
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
@@ -1994,13 +2318,15 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
     if (m) *m = NULL;
     if (c) *c = NULL;
     FileView data;
+    SubjectFd sf;
+    bool stream_pe = false;
     if (t == 1 /* CERT_QUERY_OBJECT_FILE */) {
         size_t olen = 0;
         if (!o || !tt_safe_cwcsnlen((const WCHAR *)o, 4096, &olen)) {
             tt_set_last_error(E_INVALIDARG_);
             return FALSE;
         }
-        if (!map_file_w((const WCHAR *)o, data)) {
+        if (!sf.open_w((const WCHAR *)o)) {
             if (__builtin_expect(tt_debug, 0)) {
                 char *u = o ? tt_w2u((const WCHAR *)o, -1) : nullptr;
                 TT_TRACE("CryptQueryObject(FILE, '%s') failed: cannot read file\n", u ? u : "(null)");
@@ -2009,8 +2335,19 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
             tt_set_last_error(0x80070002u);   /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
             return FALSE;
         }
-        if (data.empty()) {
+        if (sf.size == 0) {
             tt_set_last_error(0x80004005u);   /* E_FAIL: empty file cannot be mapped by CryptQueryObject */
+            return FALSE;
+        }
+        if (is_pe_fd(sf.fd, sf.size)) {
+            stream_pe = true;
+        } else if (!data.map_fd(sf.fd)) {
+            if (__builtin_expect(tt_debug, 0)) {
+                char *u = o ? tt_w2u((const WCHAR *)o, -1) : nullptr;
+                TT_TRACE("CryptQueryObject(FILE, '%s') failed: cannot read file\n", u ? u : "(null)");
+                free(u);
+            }
+            tt_set_last_error(0x80070002u);
             return FALSE;
         }
     }
@@ -2071,6 +2408,21 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
         return !out.empty();
     };
     std::vector<unsigned char> sig;
+    if (stream_pe) {
+        tt::TryBuf pe_sig;
+        if (allow_bin && (ect & (1u << 10)) && pe_signature_fd(sf.fd, sf.size, nullptr, nullptr, nullptr, &pe_sig)) {
+            DWORD e;
+            if (void *msg = msg_decode((const unsigned char *)pe_sig.data(), pe_sig.size(), true, &e)) return out_msg(msg, 10, 1);
+        }
+        if (__builtin_expect(tt_debug, 0)) {
+            char *u = o ? tt_w2u((const WCHAR *)o, -1) : nullptr;
+            TT_TRACE("CryptQueryObject(type=1, file='%s', ect=%#x, size=%llu): no matching content\n",
+                     u ? u : "(null)", (unsigned)ect, (unsigned long long)sf.size);
+            free(u);
+        }
+        tt_set_last_error(E_NO_MATCH);
+        return FALSE;
+    }
     if (allow_bin && (ect & (1u << 10)) && file_signature(data, &sig)) {   /* CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED */
         bool temp_ok = true;
         if (t == 2 /* CERT_QUERY_OBJECT_BLOB */) {
@@ -2279,7 +2631,7 @@ wvt_ref take_wvt(const void *h)
  * exact verified signer rather than re-selecting a signer through a second parser. */
 wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *action, DWORD subj_choice,
                              const std::vector<unsigned char> *verified_signer_der = nullptr,
-                             const std::vector<unsigned char> *primary_sig = nullptr,
+                             Bytes primary_sig = Bytes(),
                              const std::vector<std::vector<unsigned char>> *secondary_sigs = nullptr,
                              DWORD verified_idx = 0, DWORD attempt_count = 1,
                              void *sig_settings = nullptr, uint64_t ts = 0, DWORD cf = 0)
@@ -2374,7 +2726,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
             }
         }
     }
-    if (s->pSigSettings && primary_sig && !primary_sig->empty()) {
+    if (s->pSigSettings && !primary_sig.empty()) {
         s->sig_state.cbStruct = sizeof(CRYPT_PROVIDER_SIGSTATE_);
         s->sig_state.fSupportMultiSig = TRUE;
         s->sig_state.dwCryptoPolicySupport = 0x7u; /* WSS_OBJTRUST_SUPPORT | WSS_SIGTRUST_SUPPORT | WSS_CERTTRUST_SUPPORT */
@@ -2385,7 +2737,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
             s->primary_msg = s->msg;
         } else {
             DWORD perr = 0;
-            s->primary_msg = msg_decode(primary_sig->data(), primary_sig->size(), true, &perr);
+            s->primary_msg = msg_decode(primary_sig.data(), primary_sig.size(), true, &perr);
         }
         s->sig_state.hPrimarySig = s->primary_msg;
         if (secondary_sigs && !secondary_sigs->empty()) {
@@ -2420,7 +2772,7 @@ wvt_state *wvt_make(HWND hwnd, Bytes f, void *data, const GUID *action,
 {
     std::vector<unsigned char> sig;
     if (!f.empty()) file_signature(f, &sig);
-    return wvt_make_from_sig(hwnd, sig, data, action, 1, verified_signer_der, nullptr, nullptr, 0, 1, sig_settings);
+    return wvt_make_from_sig(hwnd, sig, data, action, 1, verified_signer_der, Bytes(), nullptr, 0, 1, sig_settings);
 }
 /* Build provider data directly from a CERT_CONTEXT (WTD_CHOICE_CERT). Takes ownership of extra_store if non-null. */
 wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_store, void *data,
@@ -2625,7 +2977,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
             tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
             wvt_state *s = is_catalog
-                ? wvt_make_from_sig(hwnd, sig_or_file, d, action_p, 2, verified_signer_der, nullptr, nullptr, 0, 1, sig_settings, verified_ts, chain_flags)
+                ? wvt_make_from_sig(hwnd, sig_or_file, d, action_p, 2, verified_signer_der, Bytes(), nullptr, 0, 1, sig_settings, verified_ts, chain_flags)
                 : wvt_make(hwnd, sig_or_file, d, action_p, verified_signer_der, sig_settings);
             if (!s) {
                 d->hWVTStateData = nullptr;
@@ -2827,10 +3179,14 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
     WINTRUST_FILE_INFO_ fis = {};
     memcpy(&fis, fi, MIN_FI_SZ);
     const WCHAR *fi_path = (fis.pcwszFilePath && tt_safe_cwcsnlen(fis.pcwszFilePath, 4096, nullptr)) ? fis.pcwszFilePath : nullptr;
-    FileView f;
-    bool ok = fis.hFile && fis.hFile != (HANDLE)(intptr_t)-1 ? map_handle(fis.hFile, f) : fi_path && map_file_w(fi_path, f);
+    SubjectFd sf;
+    bool ok = fis.hFile && fis.hFile != (HANDLE)(intptr_t)-1 ? sf.open_handle(fis.hFile) : fi_path && sf.open_w(fi_path);
     if (!ok) return finish((LONG)0x80092003, kEmptyBytes, false, nullptr);   /* CRYPT_E_FILE_ERROR */
-    if (f.empty()) return finish((LONG)0x800B0003, kEmptyBytes, false, nullptr);   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
+    if (sf.size == 0) return finish((LONG)0x800B0003, kEmptyBytes, false, nullptr);   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
+    bool stream_pe = is_pe_fd(sf.fd, sf.size);
+    FileView f;
+    if (!stream_pe && !f.map_fd(sf.fd))
+        return finish((LONG)0x80092003, kEmptyBytes, false, nullptr);   /* CRYPT_E_FILE_ERROR */
     /* Map WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_REVOCATION_CHECK_*, WTD_REVOKE_WHOLECHAIN, WTD_LIFETIME_SIGNING_FLAG */
     DWORD cf = wtd_chain_flags(dsnap.dwProvFlags, dsnap.fdwRevocationChecks);
     bool lifetime_signing = (dsnap.dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) != 0;
@@ -2845,27 +3201,35 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         memcpy(&sss, cand, MIN_SS_SZ);
         if (sss.cbStruct >= MIN_SS_SZ) ss = cand;
     }
-    std::vector<unsigned char> primary_sig;
+    tt::TryBuf primary_pe_sig;
+    std::vector<unsigned char> primary_vec_sig;
     std::vector<std::vector<unsigned char>> secondary_sigs;
-    if (!file_signature(f, &primary_sig)) {
+    bool has_primary_sig = stream_pe
+        ? pe_signature_fd(sf.fd, sf.size, nullptr, nullptr, nullptr, &primary_pe_sig)
+        : file_signature(f, &primary_vec_sig);
+    if (!has_primary_sig) {
         if (ss && (sss.dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
             ss->cSecondarySigs = 0;
-        LONG r = (!hash_only && !is_pe_file(f) && !is_cfb(f) && !is_cab_file(f)) ? (LONG)0x800B0003 : (LONG)0x800B0100;
-        return finish(r, f, false, nullptr);
+        LONG r = (!hash_only && !stream_pe && !is_pe_file(f) && !is_cfb(f) && !is_cab_file(f)) ? (LONG)0x800B0003 : (LONG)0x800B0100;
+        return finish(r, stream_pe ? Bytes(kEmptyBytes) : Bytes(f), false, nullptr);
     }
+    Bytes primary_sig = stream_pe
+        ? Bytes((const unsigned char *)primary_pe_sig.data(), primary_pe_sig.size())
+        : Bytes(primary_vec_sig);
     extract_nested_sigs(primary_sig, secondary_sigs);
     if (ss && (sss.dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
         ss->cSecondarySigs = (DWORD)secondary_sigs.size();
     LONG r = (LONG)0x800B0100;
     DWORD verified_idx = 0, attempt_count = 0;
     uint64_t verified_ts = 0;
-    const std::vector<unsigned char> *chosen_sig = &kEmptyBytes;
+    Bytes chosen_sig;
+    const SubjectFd *pe_sf = stream_pe ? &sf : nullptr;
     if (ss && (sss.dwFlags & 1u /* WSS_VERIFY_SPECIFIC */)) {
         DWORD idx = sss.dwIndex;
         verified_idx = idx;
         if (idx <= (DWORD)secondary_sigs.size()) {
-            chosen_sig = (idx == 0) ? &primary_sig : &secondary_sigs[idx - 1];
-            r = verify_pe_sig(f, *chosen_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing, &verified_ts);
+            chosen_sig = (idx == 0) ? primary_sig : Bytes(secondary_sigs[idx - 1]);
+            r = verify_pe_sig_impl(pe_sf, f, chosen_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing, &verified_ts);
             attempt_count = 1;
             if (tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = idx;
         }
@@ -2875,13 +3239,13 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         uint64_t primary_ts = 0;
         std::vector<unsigned char> primary_signer_der;
         for (DWORD idx = 0; idx < total; idx++) {
-            const std::vector<unsigned char> &cand_sig = (idx == 0) ? primary_sig : secondary_sigs[idx - 1];
+            Bytes cand_sig = (idx == 0) ? primary_sig : Bytes(secondary_sigs[idx - 1]);
             verified_signer_der.clear();
             uint64_t cand_ts = 0;
-            LONG cr = verify_pe_sig(f, cand_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing, &cand_ts);
+            LONG cr = verify_pe_sig_impl(pe_sf, f, cand_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing, &cand_ts);
             if (idx == 0) { primary_r = cr; primary_signer_der = verified_signer_der; primary_ts = cand_ts; }
             r = cr;
-            chosen_sig = &cand_sig;
+            chosen_sig = cand_sig;
             verified_idx = idx;
             verified_ts = cand_ts;
             attempt_count = idx + 1;
@@ -2892,13 +3256,13 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
             r = primary_r;
             verified_signer_der = std::move(primary_signer_der);
             verified_ts = primary_ts;
-            chosen_sig = &primary_sig;
+            chosen_sig = primary_sig;
             verified_idx = 0;
         }
         if (ss && tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = verified_idx;
     }
     if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ && tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
-        wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, d, action_p, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count, sig_settings, verified_ts, cf);
+        wvt_state *s = wvt_make_from_sig(hwnd, chosen_sig, d, action_p, 1, &verified_signer_der, primary_sig, &secondary_sigs, verified_idx, attempt_count, sig_settings, verified_ts, cf);
         if (!s) {
             d->hWVTStateData = nullptr;
             r = (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
