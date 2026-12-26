@@ -143,6 +143,49 @@ struct painter {
         else { FN("user32", BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *), EndPaint); EndPaint_(h, &ps); }
     }
 };
+struct dc_save_unwind {
+    HDC dc; int saved; bool restore_font; HANDLE old;
+    static void run(void *p) {
+        auto *s = (dc_save_unwind *)p;
+        if (!s) return;
+        FN("gdi32", BOOL (WINAPI *)(HDC, int), RestoreDC);
+        if (s->saved && RestoreDC_) RestoreDC_(s->dc, s->saved);
+        if (s->restore_font && s->old) {
+            FN("gdi32", HANDLE (WINAPI *)(HDC, HANDLE), SelectObject);
+            if (SelectObject_) SelectObject_(s->dc, s->old);
+        }
+        delete s;
+    }
+};
+/* Unwind-safe SaveDC + IntersectClipRect guard (restores caller/parent DC clip & font even on SEH unwind). */
+struct dc_clip_guard {
+    HDC dc; int saved; bool restore_font; HANDLE old;
+    dc_save_unwind *uw;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) dc_clip_guard(HDC d, const RECT &r, bool rf = false, HANDLE of = nullptr)
+        : dc(d), saved(0), restore_font(rf), old(of), uw(nullptr), undo(nullptr, dc_save_unwind::run)
+    {
+        FN("gdi32", int (WINAPI *)(HDC), SaveDC);
+        FN("gdi32", int (WINAPI *)(HDC, int, int, int, int), IntersectClipRect);
+        saved = SaveDC_ ? SaveDC_(dc) : 0;
+        if (IntersectClipRect_) IntersectClipRect_(dc, r.left, r.top, r.right, r.bottom);
+        if (saved || (restore_font && old)) {
+            uw = new (std::nothrow) dc_save_unwind{ dc, saved, restore_font, old };
+            if (uw) undo.held(uw);
+        }
+    }
+    __attribute__((always_inline)) ~dc_clip_guard()
+    {
+        undo.end();
+        delete uw;
+        FN("gdi32", BOOL (WINAPI *)(HDC, int), RestoreDC);
+        if (saved && RestoreDC_) RestoreDC_(dc, saved);
+        if (restore_font && old) {
+            FN("gdi32", HANDLE (WINAPI *)(HDC, HANDLE), SelectObject);
+            if (SelectObject_) SelectObject_(dc, old);
+        }
+    }
+};
 /* EVENT_OBJECT_STATECHANGE / UIA_ToggleToggleStatePropertyId / EVENT_OBJECT_INVOKED for the control's client object */
 void win_event(HWND h, DWORD ev) { FN("user32", void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent); NotifyWinEvent_(ev, h, -4 /* OBJID_CLIENT */, 0); }
 void state_event(HWND h) { win_event(h, 0x800A); }
@@ -274,19 +317,8 @@ void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr, UINT
     bool dis = !enabled(h);
     HANDLE old = g.select(b->font ? b->font : default_font());
     /* CS_PARENTDC shares the parent's visrgn: clip strictly to client rect after selecting the font so
-     * caller DCs (WM_PAINT/WM_PRINTCLIENT) keep the button font while having their clip restored. */
-    FN("gdi32", int (WINAPI *)(HDC), SaveDC);
-    FN("gdi32", int (WINAPI *)(HDC, int, int, int, int), IntersectClipRect);
-    int saved = SaveDC_ ? SaveDC_(p.dc) : 0;
-    if (IntersectClipRect_) IntersectClipRect_(p.dc, r.left, r.top, r.right, r.bottom);
-    struct dc_guard {
-        HDC dc; int saved; bool restore_font; HANDLE old;
-        ~dc_guard() {
-            FN("gdi32", BOOL (WINAPI *)(HDC, int), RestoreDC);
-            if (saved && RestoreDC_) RestoreDC_(dc, saved);
-            if (restore_font && old) { FN("gdi32", HANDLE (WINAPI *)(HDC, HANDLE), SelectObject); if (SelectObject_) SelectObject_(dc, old); }
-        }
-    } dcg{ p.dc, saved, !given, old };
+     * caller DCs (WM_PAINT/WM_PRINTCLIENT) keep the button font while having their clip restored even on SEH unwind. */
+    dc_clip_guard dcg(p.dc, r, !given, old);
     std::u16string text = title(h);
     UINT halign = (st & BS_CENTER) == BS_LEFT ? 0 : (st & BS_CENTER) == BS_RIGHT ? DT_RIGHT : DT_CENTER;
     UINT valign = (st & BS_VCENTER) == BS_TOP ? 0 : (st & BS_VCENTER) == BS_BOTTOM ? DT_BOTTOM : DT_VCENTER;
@@ -1718,14 +1750,7 @@ void edit_paint(HWND h, edit *e)
     gdi g(p.dc);
     RECT c; client(h, &c);
     /* CS_PARENTDC shares the parent's visrgn: clip strictly to client rect so partial bottom/right lines never bleed onto the parent. */
-    FN("gdi32", int (WINAPI *)(HDC), SaveDC);
-    FN("gdi32", int (WINAPI *)(HDC, int, int, int, int), IntersectClipRect);
-    int saved = SaveDC_ ? SaveDC_(p.dc) : 0;
-    if (IntersectClipRect_) IntersectClipRect_(p.dc, c.left, c.top, c.right, c.bottom);
-    struct clip_guard {
-        HDC dc; int saved;
-        ~clip_guard() { FN("gdi32", BOOL (WINAPI *)(HDC, int), RestoreDC); if (saved && RestoreDC_) RestoreDC_(dc, saved); }
-    } cg{ p.dc, saved };
+    dc_clip_guard cg(p.dc, c);
     DWORD st = style_of(h);
     bool dis = !enabled(h), ro = st & ES_READONLY;
     HANDLE bg = ctl_brush(h, p.dc, dis || ro ? WM_CTLCOLORSTATIC_ : WM_CTLCOLOREDIT_, dis || ro ? COLOR_BTNFACE : COLOR_WINDOW);

@@ -1455,6 +1455,100 @@ struct kmt_mutex_local {
     std::shared_ptr<bool> alive;
 };
 
+struct kmt_blob {
+    std::unique_ptr<BYTE[]> buf;
+    size_t len = 0;
+    kmt_blob() = default;
+    kmt_blob(kmt_blob &&) noexcept = default;
+    kmt_blob &operator=(kmt_blob &&) noexcept = default;
+    kmt_blob(const kmt_blob &) = delete;
+    kmt_blob &operator=(const kmt_blob &) = delete;
+    BYTE *data() { return buf.get(); }
+    const BYTE *data() const { return buf.get(); }
+    size_t size() const { return len; }
+    bool empty() const { return len == 0; }
+    bool alloc(size_t n) {
+        if (!n) { buf.reset(); len = 0; return true; }
+        std::unique_ptr<BYTE[]> p(new (std::nothrow) BYTE[n]);
+        if (!p) return false;
+        buf = std::move(p);
+        len = n;
+        return true;
+    }
+    bool copy_from(const kmt_blob &o) {
+        if (!alloc(o.len)) return false;
+        if (len) memcpy(buf.get(), o.buf.get(), len);
+        return true;
+    }
+    bool copy_guest(const void *src, size_t n, NTSTATUS *st) {
+        if (!n) { buf.reset(); len = 0; return true; }
+        if (!kmt_probe_read(src, n, st)) return false;
+        if (!alloc(n)) { if (st) *st = KMT_STATUS_NO_MEMORY; return false; }
+        if (!tt_peek_copy(buf.get(), src, n)) {
+            buf.reset(); len = 0;
+            if (st) *st = KMT_STATUS_ACCESS_VIOLATION;
+            return false;
+        }
+        return true;
+    }
+};
+
+template <typename T>
+struct kmt_vec {
+    std::unique_ptr<T[]> ptr;
+    size_t n = 0;
+    kmt_vec() = default;
+    kmt_vec(kmt_vec &&) noexcept = default;
+    kmt_vec &operator=(kmt_vec &&) noexcept = default;
+    kmt_vec(const kmt_vec &) = delete;
+    kmt_vec &operator=(const kmt_vec &) = delete;
+    T *data() { return ptr.get(); }
+    const T *data() const { return ptr.get(); }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    T *begin() { return ptr.get(); }
+    T *end() { return ptr.get() + n; }
+    const T *begin() const { return ptr.get(); }
+    const T *end() const { return ptr.get() + n; }
+    T &operator[](size_t i) { return ptr[i]; }
+    const T &operator[](size_t i) const { return ptr[i]; }
+    bool alloc(size_t cnt) {
+        if (!cnt) { ptr.reset(); n = 0; return true; }
+        size_t bytes = 0;
+        if (!tt::checked_mul(cnt, sizeof(T), &bytes)) return false;
+        std::unique_ptr<T[]> p(new (std::nothrow) T[cnt]());
+        if (!p) return false;
+        ptr = std::move(p);
+        n = cnt;
+        return true;
+    }
+    bool copy_triv_from(const kmt_vec &o) {
+        if (!alloc(o.n)) return false;
+        if (n) memcpy(ptr.get(), o.ptr.get(), n * sizeof(T));
+        return true;
+    }
+    bool append_move(kmt_vec &src) {
+        if (!src.n) return true;
+        size_t tot = 0, bytes = 0;
+        if (!tt::checked_add(n, src.n, &tot) || !tt::checked_mul(tot, sizeof(T), &bytes)) return false;
+        std::unique_ptr<T[]> p(new (std::nothrow) T[tot]());
+        if (!p) return false;
+        for (size_t i = 0; i < n; i++) p[i] = std::move(ptr[i]);
+        for (size_t i = 0; i < src.n; i++) p[n + i] = std::move(src.ptr[i]);
+        ptr = std::move(p);
+        n = tot;
+        src.ptr.reset();
+        src.n = 0;
+        return true;
+    }
+    void erase_value(const T &val) {
+        size_t dst = 0;
+        for (size_t i = 0; i < n; i++)
+            if (!(ptr[i] == val)) ptr[dst++] = std::move(ptr[i]);
+        n = dst;
+    }
+};
+
 struct kmt_resource_obj {
     bool shared = false;
     bool nt_shared = false;
@@ -1462,9 +1556,9 @@ struct kmt_resource_obj {
     KMT_LUID adapter_luid = {};
     int opaque_fd = -1;
     std::shared_ptr<kmt_mutex_obj> keyed_mutex;
-    std::vector<BYTE> private_runtime_data;
-    std::vector<BYTE> resource_driver_data;
-    std::vector<std::vector<BYTE>> alloc_driver_data;
+    kmt_blob private_runtime_data;
+    kmt_blob resource_driver_data;
+    kmt_vec<kmt_blob> alloc_driver_data;
 
     ~kmt_resource_obj() { if (opaque_fd >= 0) close(opaque_fd); if (global_handle) kmt_reg_unpublish_global(global_handle); }
 };
@@ -1481,7 +1575,7 @@ struct kmt_resource_local {
     UINT handle = 0;
     UINT device = 0;
     std::shared_ptr<kmt_resource_obj> obj;
-    std::vector<UINT> allocations;
+    kmt_vec<UINT> allocations;
 };
 
 struct kmt_alloc_local {
@@ -5254,7 +5348,7 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     NTSTATUS pst = 0;
     if (!kmt_probe_write(p, sizeof(KMT_CREATEALLOCATION), &pst)) return pst;
     KMT_CREATEALLOCATION d;
-    memcpy(&d, p, sizeof d);
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
 
     bool create_res = (d.Flags & KMT_ALLOC_FLAG_CREATE_RESOURCE) != 0;
     bool create_shared = (d.Flags & KMT_ALLOC_FLAG_CREATE_SHARED) != 0;
@@ -5275,7 +5369,7 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
         if (d.PrivateDriverDataSize != 0 || !d.pStandardAllocation) return KMT_STATUS_INVALID_PARAMETER;
         if (!kmt_probe_read(d.pStandardAllocation, sizeof(KMT_CREATESTANDARDALLOCATION), &pst)) return pst;
         KMT_CREATESTANDARDALLOCATION sa = {};
-        memcpy(&sa, d.pStandardAllocation, sizeof sa);
+        if (!tt_peek_copy(&sa, d.pStandardAllocation, sizeof sa)) return KMT_STATUS_ACCESS_VIOLATION;
         if (sa.Type != 1 /* EXISTINGHEAP */ || (sa.ExistingHeapData.Size & 0xfffu) != 0)
             return KMT_STATUS_INVALID_PARAMETER;
     } else {
@@ -5287,21 +5381,16 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     if (__builtin_mul_overflow((size_t)d.NumAllocations, elem_sz, &arr_bytes)) return KMT_STATUS_INVALID_PARAMETER;
     if (arr_bytes && !kmt_probe_write(d.pAllocationInfo, arr_bytes, &pst)) return pst;
 
-    std::vector<BYTE> rt_data;
-    if (d.PrivateRuntimeDataSize) {
-        if (!kmt_probe_read(d.pPrivateRuntimeData, d.PrivateRuntimeDataSize, &pst)) return pst;
-        rt_data.resize(d.PrivateRuntimeDataSize);
-        memcpy(rt_data.data(), d.pPrivateRuntimeData, d.PrivateRuntimeDataSize);
-    }
+    kmt_blob rt_data;
+    if (d.PrivateRuntimeDataSize && !rt_data.copy_guest(d.pPrivateRuntimeData, d.PrivateRuntimeDataSize, &pst))
+        return pst;
 
-    std::vector<BYTE> res_drv_data;
-    if (!std_alloc && d.PrivateDriverDataSize) {
-        if (!kmt_probe_read(d.pPrivateDriverData, d.PrivateDriverDataSize, &pst)) return pst;
-        res_drv_data.resize(d.PrivateDriverDataSize);
-        memcpy(res_drv_data.data(), d.pPrivateDriverData, d.PrivateDriverDataSize);
-    }
+    kmt_blob res_drv_data;
+    if (!std_alloc && d.PrivateDriverDataSize && !res_drv_data.copy_guest(d.pPrivateDriverData, d.PrivateDriverDataSize, &pst))
+        return pst;
 
-    std::vector<std::vector<BYTE>> alloc_drv_data(d.NumAllocations);
+    kmt_vec<kmt_blob> alloc_drv_data;
+    if (!alloc_drv_data.alloc(d.NumAllocations)) return KMT_STATUS_NO_MEMORY;
     UINT total_drv = 0;
     for (UINT i = 0; i < d.NumAllocations; i++) {
         const void *sysmem = nullptr;
@@ -5309,13 +5398,13 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
         UINT drv_sz = 0;
         if (is_v2) {
             KMT_ALLOCATIONINFO2 ai2;
-            memcpy(&ai2, d.pAllocationInfo2 + i, sizeof ai2);
+            if (!tt_peek_copy(&ai2, d.pAllocationInfo2 + i, sizeof ai2)) return KMT_STATUS_ACCESS_VIOLATION;
             sysmem = ai2.pSystemMem;
             pdrv = ai2.pPrivateDriverData;
             drv_sz = ai2.PrivateDriverDataSize;
         } else {
             KMT_ALLOCATIONINFO ai;
-            memcpy(&ai, d.pAllocationInfo + i, sizeof ai);
+            if (!tt_peek_copy(&ai, d.pAllocationInfo + i, sizeof ai)) return KMT_STATUS_ACCESS_VIOLATION;
             sysmem = ai.pSystemMem;
             pdrv = ai.pPrivateDriverData;
             drv_sz = ai.PrivateDriverDataSize;
@@ -5326,16 +5415,12 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
         if (__builtin_add_overflow(total_drv, drv_sz, &next_total))
             return KMT_STATUS_INVALID_PARAMETER;
         total_drv = next_total;
-        if (drv_sz) {
-            if (!kmt_probe_read(pdrv, drv_sz, &pst)) return pst;
-            alloc_drv_data[i].resize(drv_sz);
-            memcpy(alloc_drv_data[i].data(), pdrv, drv_sz);
-        }
+        if (drv_sz && !alloc_drv_data[i].copy_guest(pdrv, drv_sz, &pst)) return pst;
     }
 
     kmt_state *st = kmt();
-    std::vector<UINT> new_allocs;
-    new_allocs.reserve(d.NumAllocations);
+    kmt_vec<UINT> new_allocs;
+    if (!new_allocs.alloc(d.NumAllocations)) return KMT_STATUS_NO_MEMORY;
     UINT h_res = 0, h_global = 0;
     if (create_res && create_shared && !nt_shared) {
         h_global = kmt_alloc_global_published(st);
@@ -5382,25 +5467,33 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
 
             if (ca_err == KMT_STATUS_SUCCESS) {
                 bool alloc_ok = true;
+                UINT made = 0;
                 for (UINT i = 0; i < d.NumAllocations; i++) {
                     UINT ha = alloc_handle_locked(st);
                     if (!ha) { alloc_ok = false; break; }
                     st->allocations[ha] = { ha, d.hDevice, h_res };
-                    new_allocs.push_back(ha);
+                    new_allocs[made++] = ha;
+                }
+                if (alloc_ok && create_res) {
+                    if (!st->resources[h_res].allocations.copy_triv_from(new_allocs)) alloc_ok = false;
+                } else if (alloc_ok && existing_res) {
+                    kmt_vec<UINT> add_allocs;
+                    if (!add_allocs.copy_triv_from(new_allocs) ||
+                        !existing_res->allocations.append_move(add_allocs)) {
+                        alloc_ok = false;
+                    } else if (!existing_res->obj->alloc_driver_data.append_move(alloc_drv_data)) {
+                        for (UINT i = 0; i < made; i++) existing_res->allocations.erase_value(new_allocs[i]);
+                        alloc_ok = false;
+                    }
                 }
                 if (!alloc_ok) {
-                    for (UINT ha : new_allocs) st->allocations.erase(ha);
+                    for (UINT i = 0; i < made; i++) st->allocations.erase(new_allocs[i]);
                     if (create_res) {
                         if (res_obj) res_obj->global_handle = 0; /* unpublish below outside st->lock */
                         st->resources.erase(h_res);
                         if (h_global) st->global_resources.erase(h_global);
                     }
                     ca_err = KMT_STATUS_NO_MEMORY;
-                } else if (create_res) {
-                    st->resources[h_res].allocations = new_allocs;
-                } else if (existing_res) {
-                    for (UINT ha : new_allocs) existing_res->allocations.push_back(ha);
-                    for (auto &ad : alloc_drv_data) existing_res->obj->alloc_driver_data.push_back(std::move(ad));
                 }
             }
         }
@@ -5413,14 +5506,14 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     for (UINT i = 0; i < d.NumAllocations; i++) {
         if (is_v2) {
             KMT_ALLOCATIONINFO2 ai2;
-            memcpy(&ai2, d.pAllocationInfo2 + i, sizeof ai2);
+            if (!tt_peek_copy(&ai2, d.pAllocationInfo2 + i, sizeof ai2)) return KMT_STATUS_ACCESS_VIOLATION;
             ai2.hAllocation = new_allocs[i];
-            memcpy(d.pAllocationInfo2 + i, &ai2, sizeof ai2);
+            if (!tt_poke_copy(d.pAllocationInfo2 + i, &ai2, sizeof ai2)) return KMT_STATUS_ACCESS_VIOLATION;
         } else {
             KMT_ALLOCATIONINFO ai;
-            memcpy(&ai, d.pAllocationInfo + i, sizeof ai);
+            if (!tt_peek_copy(&ai, d.pAllocationInfo + i, sizeof ai)) return KMT_STATUS_ACCESS_VIOLATION;
             ai.hAllocation = new_allocs[i];
-            memcpy(d.pAllocationInfo + i, &ai, sizeof ai);
+            if (!tt_poke_copy(d.pAllocationInfo + i, &ai, sizeof ai)) return KMT_STATUS_ACCESS_VIOLATION;
         }
     }
     if (create_res) {
@@ -5429,7 +5522,7 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     } else {
         d.hGlobalShare = 0;
     }
-    memcpy(p, &d, sizeof d);
+    if (!tt_poke_copy(p, &d, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
     return KMT_STATUS_SUCCESS;
 }
 
@@ -5475,7 +5568,7 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
         }
 
         if (hResource) {
-            std::vector<UINT> owned = std::move(rit->second.allocations);
+            kmt_vec<UINT> owned = std::move(rit->second.allocations);
             dropped_res = std::move(rit->second.obj);
             dropped_gh = dropped_res ? dropped_res->global_handle : 0;
             st->resources.erase(rit);
@@ -5489,10 +5582,8 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
             st->allocations.erase(ait);
             if (owner_res) {
                 auto orit = st->resources.find(owner_res);
-                if (orit != st->resources.end()) {
-                    auto &v = orit->second.allocations;
-                    v.erase(std::remove(v.begin(), v.end(), ha), v.end());
-                }
+                if (orit != st->resources.end())
+                    orit->second.allocations.erase_value(ha);
             }
         }
     }
@@ -5633,11 +5724,11 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
     if (__builtin_mul_overflow((size_t)num_allocs, elem_sz, &arr_bytes)) return KMT_STATUS_INVALID_PARAMETER;
     if (arr_bytes && !kmt_probe_write(open_alloc_ptr, arr_bytes, &pst)) return pst;
 
-    std::vector<BYTE> rt_copy;
+    kmt_blob rt_copy;
     {
         kmt_state *st = kmt();
         tt::ScopedRdLock l(st->lock);
-        rt_copy = res->private_runtime_data;
+        if (!rt_copy.copy_from(res->private_runtime_data)) return KMT_STATUS_NO_MEMORY;
     }
     UINT need_rt = (UINT)rt_copy.size();
     UINT need_res_drv = (UINT)res->resource_driver_data.size();
@@ -5682,8 +5773,8 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
     }
     kmt_state *st = kmt();
     UINT h_res = 0, h_km = 0, h_sync = 0;
-    std::vector<UINT> new_allocs;
-    new_allocs.reserve(num_allocs);
+    kmt_vec<UINT> new_allocs, res_allocs;
+    if (!new_allocs.alloc(num_allocs) || !res_allocs.alloc(num_allocs)) return KMT_STATUS_NO_MEMORY;
     {
         tt::ScopedWrLock l(st->lock);
         if (!find_device_locked(st, hDevice)) return KMT_STATUS_INVALID_PARAMETER;
@@ -5692,11 +5783,14 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
         st->resources[h_res] = { h_res, hDevice, res, {} };
 
         bool ok = true;
+        UINT made = 0;
         for (UINT i = 0; i < num_allocs; i++) {
             UINT ha = alloc_handle_locked(st);
             if (!ha) { ok = false; break; }
             st->allocations[ha] = { ha, hDevice, h_res };
-            new_allocs.push_back(ha);
+            new_allocs[made] = ha;
+            res_allocs[made] = ha;
+            made++;
         }
         if (ok && opt_mutex) {
             h_km = alloc_handle_locked(st);
@@ -5711,12 +5805,12 @@ static NTSTATUS kmt_open_resource_common(UINT hDevice, const std::shared_ptr<kmt
         if (!ok) {
             if (h_sync) st->syncs.erase(h_sync);
             if (h_km) st->mutexes.erase(h_km);
-            for (UINT ha : new_allocs) st->allocations.erase(ha);
+            for (UINT i = 0; i < made; i++) st->allocations.erase(new_allocs[i]);
             st->resources.erase(h_res);
             return KMT_STATUS_NO_MEMORY;
         }
         if (h_sync) kmt_fast_syncs_rebuild_locked(st);
-        st->resources[h_res].allocations = new_allocs;
+        st->resources[h_res].allocations = std::move(res_allocs);
     }
 
     if (pRt && need_rt) memcpy(pRt, rt_copy.data(), need_rt);
@@ -5926,17 +6020,14 @@ static WINAPI NTSTATUS tt_D3DKMTEscape(void *p)
     NTSTATUS pst = 0;
     if (!kmt_probe_read(p, sizeof(KMT_ESCAPE), &pst)) return pst;
     KMT_ESCAPE d;
-    memcpy(&d, p, sizeof d);
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
     if (d.Type != KMT_ESCAPE_UPDATE_RESOURCE_DATA) return KMT_STATUS_INVALID_PARAMETER;
     if (d.PrivateDriverDataSize && !d.pPrivateDriverData) return KMT_STATUS_INVALID_PARAMETER;
     if (!d.hContext) return KMT_STATUS_INVALID_PARAMETER;
 
-    std::vector<BYTE> data;
-    if (d.PrivateDriverDataSize) {
-        if (!kmt_probe_read(d.pPrivateDriverData, d.PrivateDriverDataSize, &pst)) return pst;
-        data.resize(d.PrivateDriverDataSize);
-        memcpy(data.data(), d.pPrivateDriverData, d.PrivateDriverDataSize);
-    }
+    kmt_blob data;
+    if (d.PrivateDriverDataSize && !data.copy_guest(d.pPrivateDriverData, d.PrivateDriverDataSize, &pst))
+        return pst;
 
     kmt_state *st = kmt();
     tt::ScopedWrLock l(st->lock);
@@ -6222,7 +6313,7 @@ bool tt_kmt_export_vk_memory_sd(int fd, bool nt_handle, const WCHAR *name, DWORD
     res->adapter_luid = kmt_default_adapter_luid();
     res->opaque_fd = fd; /* owned by res; closed automatically by ~kmt_resource_obj on any error */
     res->keyed_mutex = km;
-    res->alloc_driver_data.resize(1); /* 1 default allocation slot for D3DKMTOpenResourceFromNtHandle */
+    if (!res->alloc_driver_data.alloc(1)) return false; /* 1 default allocation slot for D3DKMTOpenResourceFromNtHandle */
 
     if (nt_handle) {
         std::shared_ptr<kmt_sync_obj> sync;
@@ -6394,26 +6485,34 @@ bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out)
 
     int opaque_fd = -1, sem_fd = -1, fence_fd = -1, mutex_shm_fd = -1, res_km_shm_fd = -1, fence_shm_fd = -1;
     std::shared_ptr<kmt_mutex_obj> res_km;
-    std::vector<BYTE> res_priv_rt, res_drv;
-    std::vector<std::vector<BYTE>> res_allocs;
+    kmt_blob res_priv_rt, res_drv;
+    kmt_vec<kmt_blob> res_allocs;
 
     if (b->resource) {
         hdr.flags |= KMT_BF_HAS_RES;
         if (b->resource->shared) hdr.flags |= KMT_BF_RES_SHARED;
         opaque_fd = b->resource->opaque_fd;
         if (opaque_fd >= 0) hdr.flags |= KMT_BF_FD_OPAQUE;
+        bool copy_ok = true;
         {
             kmt_state *st = kmt();
             tt::ScopedRdLock l(st->lock);
-            res_priv_rt = b->resource->private_runtime_data;
-            res_drv = b->resource->resource_driver_data;
-            res_allocs = b->resource->alloc_driver_data;
+            if (!res_priv_rt.copy_from(b->resource->private_runtime_data) ||
+                !res_drv.copy_from(b->resource->resource_driver_data) ||
+                !res_allocs.alloc(b->resource->alloc_driver_data.size())) {
+                copy_ok = false;
+            } else {
+                for (size_t i = 0; i < b->resource->alloc_driver_data.size(); i++) {
+                    if (!res_allocs[i].copy_from(b->resource->alloc_driver_data[i])) { copy_ok = false; break; }
+                }
+            }
             res_km = b->resource->keyed_mutex;
             /* Carry 64-bit resource adapter_luid in the unused 64-bit resource wire slot (res_km_key),
              * keeping kmt_wire_hdr at 80 bytes (old bundles send 0 -> fallback to default adapter LUID). */
             hdr.res_km_key = (uint64_t)b->resource->adapter_luid.LowPart |
                              ((uint64_t)(uint32_t)b->resource->adapter_luid.HighPart << 32);
         }
+        if (!copy_ok) return false;
         if (res_km) {
             if (!res_km->shm || res_km->shm_fd < 0) return false;
             hdr.flags |= KMT_BF_RES_HAS_KM;
@@ -6620,19 +6719,11 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
         return nullptr;
     }
 
-    std::vector<BYTE> res_priv_rt, res_drv;
-    std::vector<std::vector<BYTE>> res_allocs;
+    kmt_blob res_priv_rt, res_drv;
+    kmt_vec<kmt_blob> res_allocs;
     auto try_resize_allocs = [&]() -> bool {
         if (!has_res || !hdr.res_alloc_count) return true;
-        size_t alloc_bytes = 0;
-        if (hdr.res_alloc_count > res_allocs.max_size() ||
-            !tt::checked_mul((size_t)hdr.res_alloc_count, sizeof(std::vector<BYTE>), &alloc_bytes))
-            return false;
-        void *probe = malloc(alloc_bytes);
-        if (!probe) return false;
-        free(probe);
-        res_allocs.resize(hdr.res_alloc_count);
-        return true;
+        return res_allocs.alloc(hdr.res_alloc_count);
     };
 
     if (idx_blob >= 0) {
@@ -6652,14 +6743,10 @@ tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags)
             return nullptr;
         }
         uint64_t pos = 0;
-        auto take = [&](uint32_t n, std::vector<BYTE> *dst) -> bool {
+        auto take = [&](uint32_t n, kmt_blob *dst) -> bool {
             if ((uint64_t)n > blob_total - pos) return false;
             if (n) {
-                if (n > dst->max_size()) return false;
-                void *probe = malloc(n);
-                if (!probe) return false;
-                free(probe);
-                dst->resize(n);
+                if (!dst->alloc(n)) return false;
                 if (!tt_pread_all(bfd, dst->data(), n, (off_t)pos)) return false;
                 pos += n;
             }

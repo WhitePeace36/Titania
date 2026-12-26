@@ -7559,6 +7559,7 @@ run "test_p136_supnet_1440 (Push-136 Setup/Crypto/Net H18E-12 artificial-cap rem
 run "test_clip_paste_1440 (CLIP-PASTE-1..6 & H19B-5: dedup/one-shot/5MiB uncapped paste, RFC 2046 MIME rank+fallback, GMEM_FIXED, apply_foreign & pending_gen races, wait_resend suspend, nothrow OOM)" "TEST_CLIP_PASTE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_clip_paste_1440.exe
 run "test_h19_commta_1440 (Bug Hunt 19 Slice 3 P1 COM/WinRT/RPC/OLE + SIB-MTA-1/2/4/6 + SIB-H17HR-7-misc)" "TEST_H19_COMMTA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h19_commta_1440.exe
 run "test_p136_urluia_1440 (Push-136 Bug Hunt 18 Slice 6 P1: H18F-3/9/12/14 urlmon/uia/msctf/mshtml_activex)" "TEST_P136_URLUIA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p136_urluia_1440.exe
+run "test_h19_gfxvk_1440 (Hunt-19 Slice 2 P1/P2: H19B-1/2/4/7/8/12, H19D-11, SIB-H16A-VK32OUT)" "TEST_H19_GFXVK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h19_gfxvk_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

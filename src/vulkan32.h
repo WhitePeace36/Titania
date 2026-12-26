@@ -187,6 +187,36 @@ static inline __attribute__((always_inline)) void vk32_copy_bytes(char *to, cons
         to[i] = (char)v;
     }
 }
+/* Fault-safe 4-byte / 1-byte guest stores for vk32_conv_out without rep movs/stos (SIB-H16A-VK32OUT):
+ * if a guest page becomes read-only or unmapped after vk32_in_out, return false cleanly so the thunk runs vk32_arena_free. */
+static inline __attribute__((always_inline)) bool vk32_poke_u8(char *to, uint8_t v)
+{
+    __asm__ goto("1: movb %1, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(to), "q"(v) : "memory" : fault);
+    return true;
+fault:
+    return false;
+}
+static inline __attribute__((always_inline)) bool vk32_poke_copy(char *to, const char *from, int n)
+{
+    for (int i = 0; i < n; i += 4) {
+        uint32_t v;
+        memcpy(&v, from + i, sizeof v);
+        __asm__("" : "+r"(v));
+        if (!tt_poke((uint32_t *)(to + i), v)) return false;
+    }
+    return true;
+}
+static inline __attribute__((always_inline)) bool vk32_poke_bytes(char *to, const char *from, int n)
+{
+    for (int i = 0; i < n; i++) {
+        uint8_t v = from ? (uint8_t)from[i] : 0;
+        __asm__("" : "+q"(v));
+        if (!vk32_poke_u8(to + i, v)) return false;
+    }
+    return true;
+}
 static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth = 0, bool walk_pnext = true);
 static void *vk32_in_d(vk32_arena *a, int s, const void *win, uint32_t count, int depth);
 static void *vk32_chain_in(vk32_arena *a, const void *w, int depth = 0)
@@ -295,10 +325,12 @@ struct vk32_gpl_key_hash {
         return (size_t)h;
     }
 };
-static std::unordered_map<vk32_gpl_key, VkGraphicsPipelineLibraryFlagsEXT, vk32_gpl_key_hash> *vk32_gpl_map(void)
+static std::unordered_map<vk32_gpl_key, VkGraphicsPipelineLibraryFlagsEXT, vk32_gpl_key_hash> *vk32_gpl_tbl;
+static std::unordered_map<vk32_gpl_key, VkGraphicsPipelineLibraryFlagsEXT, vk32_gpl_key_hash> *vk32_gpl_map(bool create)
 {
-    static auto *m = new std::unordered_map<vk32_gpl_key, VkGraphicsPipelineLibraryFlagsEXT, vk32_gpl_key_hash>();
-    return m;
+    if (!vk32_gpl_tbl && create)
+        vk32_gpl_tbl = new (std::nothrow) std::unordered_map<vk32_gpl_key, VkGraphicsPipelineLibraryFlagsEXT, vk32_gpl_key_hash>();
+    return vk32_gpl_tbl;
 }
 /* What a pipeline is a library of, and what the states say that its state pointers depend on. From the converted structure: the
  * program's own may change while it is asked, and after the driver's call. */
@@ -324,10 +356,12 @@ static vk32_gpl_info vk32_gpl_parse_info(VkDevice dev, const VkGraphicsPipelineC
             const VkPipelineLibraryCreateInfoKHR *l = (const VkPipelineLibraryCreateInfoKHR *)p;
             if (!l->pLibraries || !__atomic_load_n(&vk32_gpl_count, __ATOMIC_ACQUIRE)) continue;
             pthread_mutex_lock(&vk32_gpl_lock);
-            auto *m = vk32_gpl_map();
-            for (uint32_t k = 0; k < l->libraryCount; k++) {
-                auto it = m->find({ dev, (uint64_t)l->pLibraries[k] });
-                if (it != m->end()) linked |= it->second;
+            auto *m = vk32_gpl_map(false);
+            if (m) {
+                for (uint32_t k = 0; k < l->libraryCount; k++) {
+                    auto it = m->find({ dev, (uint64_t)l->pLibraries[k] });
+                    if (it != m->end()) linked |= it->second;
+                }
             }
             pthread_mutex_unlock(&vk32_gpl_lock);
         } else if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
@@ -355,9 +389,11 @@ static void vk32_gpl_record(VkDevice dev, const VkGraphicsPipelineCreateInfo *in
         vk32_gpl_info g = vk32_gpl_parse_info(dev, &infos[i]);
         if (!g.is_lib || !g.total) continue;
         pthread_mutex_lock(&vk32_gpl_lock);
-        auto *m = vk32_gpl_map();
-        (*m)[{ dev, (uint64_t)pipe }] = g.total;
-        __atomic_store_n(&vk32_gpl_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+        auto *m = vk32_gpl_map(true);
+        if (m) {
+            (*m)[{ dev, (uint64_t)pipe }] = g.total;
+            __atomic_store_n(&vk32_gpl_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+        }
         pthread_mutex_unlock(&vk32_gpl_lock);
     }
 }
@@ -365,8 +401,8 @@ static void vk32_gpl_forget(VkDevice dev, VkPipeline p)
 {
     if (p == VK_NULL_HANDLE || !__atomic_load_n(&vk32_gpl_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&vk32_gpl_lock);
-    auto *m = vk32_gpl_map();
-    if (m->erase({ dev, (uint64_t)p }))
+    auto *m = vk32_gpl_map(false);
+    if (m && m->erase({ dev, (uint64_t)p }))
         __atomic_store_n(&vk32_gpl_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&vk32_gpl_lock);
 }
@@ -374,12 +410,14 @@ static void vk32_gpl_forget_device(VkDevice dev)
 {
     if (!dev || !__atomic_load_n(&vk32_gpl_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&vk32_gpl_lock);
-    auto *m = vk32_gpl_map();
-    for (auto it = m->begin(); it != m->end(); ) {
-        if (it->first.dev == dev) it = m->erase(it);
-        else ++it;
+    auto *m = vk32_gpl_map(false);
+    if (m) {
+        for (auto it = m->begin(); it != m->end(); ) {
+            if (it->first.dev == dev) it = m->erase(it);
+            else ++it;
+        }
+        __atomic_store_n(&vk32_gpl_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&vk32_gpl_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&vk32_gpl_lock);
 }
 
@@ -389,10 +427,12 @@ static void vk32_gpl_forget_device(VkDevice dev)
 static pthread_mutex_t vk32_sec_cb_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t vk32_sec_cb_count;
 struct vk32_sec_cb_val { VkDevice dev; VkCommandPool pool; };
-static std::unordered_map<VkCommandBuffer, vk32_sec_cb_val> *vk32_sec_cb_map(void)
+static std::unordered_map<VkCommandBuffer, vk32_sec_cb_val> *vk32_sec_cb_tbl;
+static std::unordered_map<VkCommandBuffer, vk32_sec_cb_val> *vk32_sec_cb_map(bool create)
 {
-    static auto *m = new std::unordered_map<VkCommandBuffer, vk32_sec_cb_val>();
-    return m;
+    if (!vk32_sec_cb_tbl && create)
+        vk32_sec_cb_tbl = new (std::nothrow) std::unordered_map<VkCommandBuffer, vk32_sec_cb_val>();
+    return vk32_sec_cb_tbl;
 }
 static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, const VkCommandBuffer *cbs)
 {
@@ -409,9 +449,11 @@ static void vk32_cb_record(VkDevice dev, const VkCommandBufferAllocateInfo *ai, 
         }
         if (got) {
             pthread_mutex_lock(&vk32_sec_cb_lock);
-            auto *m = vk32_sec_cb_map();
-            for (uint32_t i = 0; i < got; i++) (*m)[buf[i]] = { dev, ai->commandPool };
-            __atomic_store_n(&vk32_sec_cb_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            auto *m = vk32_sec_cb_map(true);
+            if (m) {
+                for (uint32_t i = 0; i < got; i++) (*m)[buf[i]] = { dev, ai->commandPool };
+                __atomic_store_n(&vk32_sec_cb_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            }
             pthread_mutex_unlock(&vk32_sec_cb_lock);
         }
         if (bad) break;
@@ -432,10 +474,12 @@ static void vk32_cb_forget(uint32_t count, const VkCommandBuffer *cbs)
         }
         if (got) {
             pthread_mutex_lock(&vk32_sec_cb_lock);
-            auto *m = vk32_sec_cb_map();
-            bool erased = false;
-            for (uint32_t i = 0; i < got; i++) erased |= m->erase(buf[i]) != 0;
-            if (erased) __atomic_store_n(&vk32_sec_cb_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            auto *m = vk32_sec_cb_map(false);
+            if (m) {
+                bool erased = false;
+                for (uint32_t i = 0; i < got; i++) erased |= m->erase(buf[i]) != 0;
+                if (erased) __atomic_store_n(&vk32_sec_cb_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+            }
             pthread_mutex_unlock(&vk32_sec_cb_lock);
         }
         if (bad || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) break;
@@ -445,13 +489,15 @@ static void vk32_cb_forget_owner(VkDevice dev, VkCommandPool pool, bool match_po
 {
     if (!dev || (match_pool && !pool) || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&vk32_sec_cb_lock);
-    auto *m = vk32_sec_cb_map();
-    bool erased = false;
-    for (auto it = m->begin(); it != m->end(); ) {
-        if (it->second.dev == dev && (!match_pool || it->second.pool == pool)) { it = m->erase(it); erased = true; }
-        else ++it;
+    auto *m = vk32_sec_cb_map(false);
+    if (m) {
+        bool erased = false;
+        for (auto it = m->begin(); it != m->end(); ) {
+            if (it->second.dev == dev && (!match_pool || it->second.pool == pool)) { it = m->erase(it); erased = true; }
+            else ++it;
+        }
+        if (erased) __atomic_store_n(&vk32_sec_cb_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
     }
-    if (erased) __atomic_store_n(&vk32_sec_cb_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&vk32_sec_cb_lock);
 }
 static void vk32_cb_forget_pool(VkDevice dev, VkCommandPool pool) { vk32_cb_forget_owner(dev, pool, true); }
@@ -460,7 +506,8 @@ static bool vk32_cb_is_secondary(VkCommandBuffer cb)
 {
     if (!cb || !__atomic_load_n(&vk32_sec_cb_count, __ATOMIC_ACQUIRE)) return false;
     pthread_mutex_lock(&vk32_sec_cb_lock);
-    bool r = vk32_sec_cb_map()->find(cb) != vk32_sec_cb_map()->end();
+    auto *m = vk32_sec_cb_map(false);
+    bool r = m && m->find(cb) != m->end();
     pthread_mutex_unlock(&vk32_sec_cb_lock);
     return r;
 }
@@ -685,10 +732,10 @@ static void *vk32_in_out(vk32_arena *a, int s, void *win, uint32_t count)
     }
     return vk32_in_d(a, s, win, count, 0);
 }
-static void vk32_out_d(int s, void *win, const void *host, uint32_t count, int depth);
-static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool walk_pnext = true)
+static bool vk32_out_d(int s, void *win, const void *host, uint32_t count, int depth);
+static bool vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool walk_pnext = true)
 {
-    if (depth >= 64) return;
+    if (depth >= 64) return true;
     const vk32_struct *st = &vk32_structs[s];
     /* convert non-const struct array pointers before VK32_COPY overwrites caller capacity counts */
     for (int i = 0; i < st->nm; i++) {
@@ -696,33 +743,39 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
         if (m->kind != VK32_OUTPTR) continue;
         void *wp = NULL;
         const void *hp = NULL;
-        memcpy(&wp, w + m->woff, sizeof wp);
+        if (!tt_peek_ptr(w + m->woff, &wp)) return false;
         memcpy(&hp, h + m->hoff, sizeof hp);
         if (!wp || !hp) continue;
         uint32_t cnt = 1;
         if (m->count_woff >= 0 && m->count_hoff >= 0) {
             uint32_t wcap = 0, hcnt = 0;
-            memcpy(&wcap, w + m->count_woff, sizeof wcap);
+            if (!tt_peek_u32(w + m->count_woff, &wcap)) return false;
             memcpy(&hcnt, h + m->count_hoff, sizeof hcnt);
             cnt = hcnt < wcap ? hcnt : wcap;
         }
-        if (cnt) vk32_out_d(m->aux, wp, hp, cnt, depth + 1);
+        if (cnt && !vk32_out_d(m->aux, wp, hp, cnt, depth + 1)) return false;
     }
     for (int i = 0; i < st->nm; i++) {
         const vk32_member *m = &vk32_members[st->first + i];
         switch (m->kind) {
-        case VK32_COPY: vk32_copy(w + m->woff, h + m->hoff, m->n); break;
-        case VK32_BYTES: vk32_copy_bytes(w + m->woff, h + m->hoff, m->n); break;
+        case VK32_COPY:
+            if (!vk32_poke_copy(w + m->woff, h + m->hoff, m->n)) return false;
+            break;
+        case VK32_BYTES:
+            if (!vk32_poke_bytes(w + m->woff, h + m->hoff, m->n)) return false;
+            break;
         case VK32_INLINE: {
             const vk32_struct *e = &vk32_structs[m->aux];
-            for (int k = 0; k < m->n; k++) vk32_conv_out(m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize, depth + 1, true);
+            for (int k = 0; k < m->n; k++)
+                if (!vk32_conv_out(m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize, depth + 1, true)) return false;
             break;
         }
         case VK32_PNEXT: {   /* pair the chains by sType iteratively (cap 1024); nodes the host never saw are skipped */
             if (!walk_pnext) break;
-            vk32_base *wn = NULL;
+            void *wn_raw = NULL;
             const vk32_base *hn = NULL;
-            memcpy(&wn, w + m->woff, sizeof wn);
+            if (!tt_peek_ptr(w + m->woff, &wn_raw)) return false;
+            vk32_base *wn = (vk32_base *)wn_raw;
             memcpy(&hn, h + m->hoff, sizeof hn);
             int wsteps = 0;
             NTSTATUS pst = 0;
@@ -737,7 +790,7 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
                 if (!wn || wsteps >= 1024) break;
                 int t = vk32_lookup(hn->sType, NULL);
                 if (t >= 0 && tt_probe_write_range(wn, vk32_structs[t].wsize, &pst))
-                    vk32_conv_out(t, (char *)wn, (const char *)hn, depth + 1, false);
+                    if (!vk32_conv_out(t, (char *)wn, (const char *)hn, depth + 1, false)) return false;
                 wn = (vk32_base *)whdr.pNext;
                 hn = (const vk32_base *)hn->pNext;
                 wsteps++;
@@ -752,14 +805,18 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
                 const vk32_union_arm *arm = &vk32_union_arms[u->first + k];
                 if (arm->disc != disc) continue;
                 switch (arm->kind) {
-                case VK32_COPY: vk32_copy(w + m->woff, h + m->hoff, arm->n); break;
-                case VK32_INLINE: vk32_conv_out(arm->aux, w + m->woff, h + m->hoff, depth + 1, true); break;
+                case VK32_COPY:
+                    if (!vk32_poke_copy(w + m->woff, h + m->hoff, arm->n)) return false;
+                    break;
+                case VK32_INLINE:
+                    if (!vk32_conv_out(arm->aux, w + m->woff, h + m->hoff, depth + 1, true)) return false;
+                    break;
                 case VK32_OUTPTR: {
                     void *wp = NULL;
                     const void *hp = NULL;
-                    memcpy(&wp, w + m->woff, sizeof wp);
+                    if (!tt_peek_ptr(w + m->woff, &wp)) return false;
                     memcpy(&hp, h + m->hoff, sizeof hp);
-                    if (wp && hp) vk32_out_d(arm->aux, wp, hp, 1, depth + 1);
+                    if (wp && hp && !vk32_out_d(arm->aux, wp, hp, 1, depth + 1)) return false;
                     break;
                 }
                 default: break;
@@ -771,21 +828,24 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
         default: break;   /* pointers the caller passed stay */
         }
     }
+    return true;
 }
-static void vk32_out_d(int s, void *win, const void *host, uint32_t count, int depth)
+static bool vk32_out_d(int s, void *win, const void *host, uint32_t count, int depth)
 {
-    if (!win || !host || win == host || depth >= 64) return;
+    if (!win || !host || win == host || depth >= 64) return true;
     const vk32_struct *st = &vk32_structs[s];
     size_t wbytes = 0;
     NTSTATUS pst = 0;
     if (__builtin_mul_overflow((size_t)st->wsize, (size_t)count, &wbytes) ||
         !tt_probe_write_range(win, wbytes, &pst))
-        return;
-    for (uint32_t i = 0; i < count; i++) vk32_conv_out(s, (char *)win + i * st->wsize, (const char *)host + i * st->hsize, depth, true);
+        return false;
+    for (uint32_t i = 0; i < count; i++)
+        if (!vk32_conv_out(s, (char *)win + i * st->wsize, (const char *)host + i * st->hsize, depth, true)) return false;
+    return true;
 }
 static void vk32_out(int s, void *win, const void *host, uint32_t count)
 {
-    vk32_out_d(s, win, host, count, 0);
+    (void)vk32_out_d(s, win, host, count, 0);
 }
 static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int depth = 0, bool walk_pnext = true);
 static void *vk32_to_win_d(vk32_arena *a, int s, const void *host, uint32_t count, int depth);

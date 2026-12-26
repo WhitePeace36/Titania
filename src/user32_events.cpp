@@ -1122,7 +1122,8 @@ static void activation_run(void *p)
 }
 static void post_activation(tt_thread *t, const activation &a)
 {
-    activation *p = new activation(a);
+    activation *p = new (std::nothrow) activation(a);
+    if (!p) { TT_TRACE("user32: activation messages dropped (oom)\n"); return; }
     if (!tt_post_thread_call(t, activation_run, p)) { delete p; TT_TRACE("user32: activation messages dropped (queue full)\n"); }
 }
 /* on the thread of the window that has the capture: the program lost the foreground (same rows, capture.*) */

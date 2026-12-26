@@ -16416,3 +16416,13 @@ src/msctf.cpp               ^test_p136_urluia_1440\b
 src/mshtml_activex.cpp      ^test_p136_urluia_1440\b
 src/uiautomation.cpp        ^test_p136_urluia_1440\b
 tests/test_p136_urluia_1440.c ^test_p136_urluia_1440\b
+# test_h19_gfxvk_1440: Hunt-19 Slice 2 P1/P2 Wayland/D3DKMT/CursorIcon/Vulkan32/StdCtrls/Input
+src/wayland.cpp                      ^test_h19_gfxvk_1440\b
+src/d3dkmt.cpp                       ^test_h19_gfxvk_1440\b
+src/cursoricon.cpp                   ^test_h19_gfxvk_1440\b
+gen/gen_vulkan32.py                  ^test_h19_gfxvk_1440\b
+src/vulkan32.h                       ^test_h19_gfxvk_1440\b
+src/stdctrls.cpp                     ^test_h19_gfxvk_1440\b
+src/dinput.cpp                       ^test_h19_gfxvk_1440\b
+src/user32_events.cpp                ^test_h19_gfxvk_1440\b
+tests/test_h19_gfxvk_1440.c          ^test_h19_gfxvk_1440\b

@@ -33,6 +33,7 @@
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <math.h>
+#include <memory>
 #include <string>
 #include <deque>
 #include <vector>
@@ -563,7 +564,8 @@ struct Device {
     BYTE snap_data[SNAP_MAX] = {};
     bool have_format = false;
     DWORD data_size = 0;
-    std::vector<BYTE> state;
+    std::unique_ptr<BYTE[]> state;
+    size_t state_size = 0;
     std::vector<DWORD> unmatched_povs;        /* optional DIDFT_POV offsets not backed by a device POV */
     bool relative = false;                    /* DIPROP_AXISMODE */
     bool raw_cal = false;                     /* DIPROP_CALIBRATIONMODE */
@@ -605,7 +607,7 @@ struct Device {
     bool foreground_ok() const { return !(coop & DISCL_FOREGROUND) || tt_user_active_window() == hwnd; }
     /* a key or button at ofs changes: in the background only the release of what the device has pressed counts, as long as it
      * is acquired (tt_dinput_foreground_lost). Lock held */
-    bool takes(int ofs, bool down) const { return foreground_ok() || (!down && ofs >= 0 && (size_t)ofs < state.size() && state[(size_t)ofs]); }
+    bool takes(int ofs, bool down) const { return foreground_ok() || (!down && ofs >= 0 && (size_t)ofs < state_size && state[(size_t)ofs]); }
     static WINAPI __attribute__((noinline)) HWND active_window_ms() { return tt_user_active_window(); }
     __attribute__((always_inline)) inline bool foreground_ok_atomic() const
     {
@@ -764,7 +766,7 @@ void Device::publish_snap_locked()
     __atomic_store_n(&snap_valid, ok, __ATOMIC_RELAXED);
     __atomic_store_n(&snap_size, ok ? data_size : 0u, __ATOMIC_RELAXED);
     if (ok) {
-        memcpy(snap_data, state.data(), data_size);
+        memcpy(snap_data, state.get(), data_size);
         for (DWORD ofs : unmatched_povs)
             if ((size_t)ofs + 4 <= data_size) { uint32_t c = 0xFFFFFFFFu; memcpy(snap_data + ofs, &c, 4); }
     }
@@ -849,7 +851,7 @@ void Device::fill_neutral_state(void *data, DWORD size) const
  * Wayland wl_keyboard.enter held keys have no subsequent wl_keyboard.key press after Acquire) */
 void Device::sync_state_locked()
 {
-    std::fill(state.begin(), state.end(), 0);
+    if (state_size) memset(state.get(), 0, state_size);
     for (size_t i = 0; i < objs.size(); i++) {
         dobj &o = objs[i];
         if (o.ofs < 0) continue;
@@ -915,7 +917,7 @@ ff_stops Device::unacquire_locked()
     ff_stops stops = stop_effects_locked();
     __atomic_store_n(&is_acquired, false, __ATOMIC_RELEASE);
     if (version >= 0x800 && !queue.empty()) __atomic_store_n(&overflow, true, __ATOMIC_RELEASE);
-    std::fill(state.begin(), state.end(), 0);
+    if (state_size) memset(state.get(), 0, state_size);
     publish_snap_locked();
     for (size_t i = 0; i < acquired.size(); i++) if (acquired[i] == this) {
         acquired.erase(acquired.begin() + (long)i);
@@ -1117,7 +1119,7 @@ void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
                 int obj = vk_dik > 0 && vk_dik < 256 ? dv->kbd_index[vk_dik] : -1;
                 if (obj >= 0 && dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, down ? 0x80 : 0, false);
             } else if (dv->takes(dv->kbd0_ofs, down)) {
-                if (dv->kbd0_ofs >= 0 && (size_t)dv->kbd0_ofs < dv->state.size()) {
+                if (dv->kbd0_ofs >= 0 && (size_t)dv->kbd0_ofs < dv->state_size) {
                     dv->state[(size_t)dv->kbd0_ofs] = down ? 0x80 : 0;
                     if (!dv->relative) dv->publish_snap_locked();
                 }
@@ -1801,9 +1803,9 @@ public:
     static WINAPI __attribute__((noinline)) HRESULT get_device_state_slow(Device *dv, DWORD size, void *data)
     {
         NTSTATUS pst = 0;
-        bool data_ok = !size || (data && size <= 1024u * 1024u && tt_probe_write_range(data, size, &pst));
+        bool data_ok = !size || (data && tt_probe_write_range(data, size, &pst));
         BYTE sbuf[512];
-        std::vector<BYTE> hbuf;
+        std::unique_ptr<BYTE[]> hbuf;
         BYTE *tmp = nullptr;
         for (;;) {
             pthread_mutex_lock(&dv->lock);
@@ -1817,11 +1819,19 @@ public:
         else if (size != dv->data_size) hr = DIERR_INVALIDPARAM;
         else if (!data_ok) hr = E_POINTER_;
         if (!hr && size) {
-            tmp = size <= sizeof sbuf ? sbuf : (hbuf.resize(size), hbuf.data());
+            if (size <= sizeof sbuf) {
+                tmp = sbuf;
+            } else {
+                hbuf.reset(new (std::nothrow) BYTE[size]);
+                if (!hbuf) hr = DIERR_OUTOFMEMORY;
+                else tmp = hbuf.get();
+            }
+        }
+        if (!hr && size) {
             if (__builtin_expect(dv->overlay_open(), 0)) {
                 dv->fill_neutral_state(tmp, size);
             } else {
-                memcpy(tmp, dv->state.data(), size);
+                memcpy(tmp, dv->state.get(), size);
                 for (DWORD ofs : dv->unmatched_povs)
                     if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(tmp + ofs, &c, 4); }
                 if (dv->relative)                                 /* relative axes report the motion since the last call */
@@ -1829,7 +1839,7 @@ public:
             }
         }
         pthread_mutex_unlock(&dv->lock);
-        if (!hr && size) memcpy(data, tmp, size);
+        if (!hr && size && !tt_poke_copy(data, tmp, size)) hr = E_POINTER_;
         return hr;
     }
     __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns")))
@@ -1876,7 +1886,7 @@ public:
         size_t n = 0;
         bool cleared_overflow = false;
         DIDEVICEOBJECTDATA_ sbuf[32];
-        std::vector<DIDEVICEOBJECTDATA_> hbuf;
+        std::unique_ptr<DIDEVICEOBJECTDATA_[]> hbuf;
         DIDEVICEOBJECTDATA_ *snap = sbuf;
         if (!dv->buffer_size) hr = DIERR_NOTBUFFERED;
         if (!hr) {
@@ -1885,7 +1895,13 @@ public:
             if (out) {
                 n = n < req ? n : req;
                 if (n) {
-                    if (n > 32) { hbuf.resize(n); snap = hbuf.data(); }
+                    if (n > 32) {
+                        size_t hbytes = 0;
+                        if (tt::checked_mul(n, sizeof(DIDEVICEOBJECTDATA_), &hbytes))
+                            hbuf.reset(new (std::nothrow) DIDEVICEOBJECTDATA_[n]);
+                        if (!hbuf) { pthread_mutex_unlock(&dv->lock); return DIERR_OUTOFMEMORY; }
+                        snap = hbuf.get();
+                    }
                     for (size_t i = 0; i < n; i++) snap[i] = dv->queue[i];
                 }
             } else if (req != INFINITE_) n = n < req ? n : req;
@@ -1958,17 +1974,22 @@ public:
         DIDATAFORMAT_ df;
         if (!tt_probe_read_val(f, &df, &pst)) return E_POINTER_;
         if (df.dwSize != sizeof(DIDATAFORMAT_) || df.dwObjSize != sizeof(DIOBJECTDATAFORMAT_) || (df.dwDataSize & 3) ||
-            df.dwDataSize > 1024u * 1024u || df.dwNumObjs > 65536u ||
             (df.dwFlags & ~(DIDF_ABSAXIS | DIDF_RELAXIS)) || (df.dwNumObjs && !df.rgodf))
             return DIERR_INVALIDPARAM;
         struct OdfCopy { bool has_guid; GUID guid; DWORD dwOfs, dwType, dwFlags; };
-        std::vector<OdfCopy> odfs;
+        std::unique_ptr<OdfCopy[]> odfs;
         if (df.dwNumObjs) {
-            if (!tt_probe_read_range(df.rgodf, (size_t)df.dwNumObjs * sizeof(DIOBJECTDATAFORMAT_), &pst))
+            size_t odf_bytes = 0, copy_bytes = 0;
+            if (!tt::checked_mul((size_t)df.dwNumObjs, sizeof(DIOBJECTDATAFORMAT_), &odf_bytes) ||
+                !tt_probe_read_range(df.rgodf, odf_bytes, &pst))
                 return E_POINTER_;
-            odfs.resize(df.dwNumObjs);
+            if (!tt::checked_mul((size_t)df.dwNumObjs, sizeof(OdfCopy), &copy_bytes))
+                return DIERR_OUTOFMEMORY;
+            odfs.reset(new (std::nothrow) OdfCopy[df.dwNumObjs]);
+            if (!odfs) return DIERR_OUTOFMEMORY;
             for (DWORD k = 0; k < df.dwNumObjs; k++) {
-                const DIOBJECTDATAFORMAT_ &src = df.rgodf[k];
+                DIOBJECTDATAFORMAT_ src;
+                if (!tt_peek_copy(&src, df.rgodf + k, sizeof src)) return E_POINTER_;
                 odfs[k].has_guid = src.pguid != nullptr;
                 if (src.pguid && !tt_probe_read_val(src.pguid, &odfs[k].guid, &pst)) return E_POINTER_;
                 odfs[k].dwOfs = src.dwOfs;
@@ -2011,10 +2032,16 @@ public:
                 new_kbd0_ofs = (int)e.dwOfs;
         }
         if (!hr) {
+            std::unique_ptr<BYTE[]> new_state;
+            if (df.dwDataSize) {
+                new_state.reset(new (std::nothrow) BYTE[df.dwDataSize]());
+                if (!new_state) { pthread_mutex_unlock(&dv->lock); return DIERR_OUTOFMEMORY; }
+            }
             for (size_t i = 0; i < dv->objs.size(); i++) { dv->objs[i].ofs = map[i]; dv->objs[i].appdata = ~(UINT_PTR)0; }
             dv->kbd0_ofs = new_kbd0_ofs;
             dv->data_size = df.dwDataSize;
-            dv->state.assign(df.dwDataSize, 0);
+            dv->state = std::move(new_state);
+            dv->state_size = df.dwDataSize;
             for (const dobj &o : dv->objs)
                 if (o.ofs >= 0 && (o.type & DIDFT_POV) && (size_t)o.ofs + 4 <= df.dwDataSize) {
                     uint32_t c = 0xFFFFFFFFu;

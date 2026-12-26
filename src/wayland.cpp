@@ -514,7 +514,7 @@ static void add_output(struct wl_output *o, uint32_t name)
     struct zxdg_output_v1 *xo = NULL;
     if (wl.xdg_output_mgr) {
         xo = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, o);
-        zxdg_output_v1_add_listener(xo, &xdg_output_listener, m);
+        if (xo) zxdg_output_v1_add_listener(xo, &xdg_output_listener, m);
     }
     wl.xdg_outputs.push_back(xo);
     wl.cm_outputs.push_back(wl.color_mgr ? cm_output_attach_locked(m, o) : NULL);
@@ -1173,7 +1173,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
         wl.xdg_output_mgr = BIND(zxdg_output_manager_v1_interface, 3);
         for (int i = 0; i < wl.nmonitors; i++) if (!wl.xdg_outputs[i] && wl.monitors[i] && wl.monitors[i]->output) {
             wl.xdg_outputs[i] = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, (struct wl_output *)wl.monitors[i]->output);
-            zxdg_output_v1_add_listener(wl.xdg_outputs[i], &xdg_output_listener, wl.monitors[i]);
+            if (wl.xdg_outputs[i]) zxdg_output_v1_add_listener(wl.xdg_outputs[i], &xdg_output_listener, wl.monitors[i]);
         }
     }
     else if (!strcmp(iface, wp_tearing_control_manager_v1_interface.name)) wl.tearing_mgr = BIND(wp_tearing_control_manager_v1_interface, 1);

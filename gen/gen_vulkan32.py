@@ -582,8 +582,9 @@ def main():
         if name == "vkGetDeviceFaultInfoEXT":
             aidx, infos = ok[resolve("VkDeviceFaultAddressInfoEXT")].sidx, "((VkDeviceFaultInfoEXT *)h2)->pAddressInfos"
             n = "((VkDeviceFaultCountsEXT *)h1)->addressInfoCount"
-            pre.append(f"    if (h1 && h2) {infos} = (VkDeviceFaultAddressInfoEXT *)vk32_in(ar, {aidx}, {infos}, {n});")
-            post.append(f"    if (h1 && h2) vk32_out({aidx}, pFaultInfo->pAddressInfos, {infos}, {n});")
+            pre.append("    void *_w_fault_infos = NULL; uint32_t _w_fault_cap = 0;")
+            pre.append(f"    if (h1 && h2) {{ _w_fault_infos = {infos}; _w_fault_cap = {n}; {infos} = (VkDeviceFaultAddressInfoEXT *)vk32_in_out(ar, {aidx}, _w_fault_infos, _w_fault_cap); }}")
+            post.append(f"    if (h1 && h2 && _w_fault_infos) {{ uint32_t _n_out = {n}; if (_n_out > _w_fault_cap) _n_out = _w_fault_cap; vk32_out({aidx}, _w_fault_infos, {infos}, _n_out); }}")
         elif name == "vkBeginCommandBuffer":
             aidx = ok[resolve("VkCommandBufferInheritanceInfo")].sidx
             pre.append(f"    if (h1 && !ar->oom) {{ VkCommandBufferBeginInfo *_bi = (VkCommandBufferBeginInfo *)h1; _bi->pInheritanceInfo = (_bi->pInheritanceInfo && vk32_cb_is_secondary(commandBuffer)) ? (const VkCommandBufferInheritanceInfo *)vk32_in(ar, {aidx}, _bi->pInheritanceInfo, 1) : NULL; }}")

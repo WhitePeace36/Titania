@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits.h>
+#include <memory>
 #include <time.h>
 #include <pthread.h>
 #include <string>
@@ -55,6 +56,53 @@ constexpr DWORD ERROR_INVALID_CURSOR_HANDLE_ = 1402, ERROR_INVALID_ICON_HANDLE_ 
 enum : UINT { LR_DEFAULTCOLOR = 0, LR_MONOCHROME = 1, LR_LOADFROMFILE = 0x10, LR_DEFAULTSIZE = 0x40, LR_SHARED = 0x8000, LR_COPYDELETEORG = 8, LR_COPYRETURNORG = 4 };
 enum : UINT { DI_MASK = 1, DI_IMAGE = 2, DI_NORMAL = 3, DI_COMPAT = 4, DI_DEFAULTSIZE = 8 };
 
+template <typename T>
+struct px_buf {
+    std::unique_ptr<T[]> ptr;
+    size_t n = 0;
+    px_buf() = default;
+    px_buf(px_buf &&) noexcept = default;
+    px_buf &operator=(px_buf &&) noexcept = default;
+    px_buf(const px_buf &) = delete;
+    px_buf &operator=(const px_buf &) = delete;
+    T *data() { return ptr.get(); }
+    const T *data() const { return ptr.get(); }
+    size_t size() const { return n; }
+    bool empty() const { return n == 0; }
+    T *begin() { return ptr.get(); }
+    T *end() { return ptr.get() + n; }
+    const T *begin() const { return ptr.get(); }
+    const T *end() const { return ptr.get() + n; }
+    T &operator[](size_t i) { return ptr[i]; }
+    const T &operator[](size_t i) const { return ptr[i]; }
+    void swap(px_buf &o) noexcept { ptr.swap(o.ptr); std::swap(n, o.n); }
+    bool assign_zero(size_t cnt) {
+        if (!cnt) { ptr.reset(); n = 0; return true; }
+        size_t bytes = 0;
+        if (!tt::checked_mul(cnt, sizeof(T), &bytes)) return false;
+        std::unique_ptr<T[]> p(new (std::nothrow) T[cnt]());
+        if (!p) return false;
+        ptr = std::move(p);
+        n = cnt;
+        return true;
+    }
+    bool copy_from(const px_buf &o) {
+        if (!o.n) { ptr.reset(); n = 0; return true; }
+        size_t bytes = 0;
+        if (!tt::checked_mul(o.n, sizeof(T), &bytes)) return false;
+        std::unique_ptr<T[]> p(new (std::nothrow) T[o.n]);
+        if (!p) return false;
+        memcpy(p.get(), o.ptr.get(), bytes);
+        ptr = std::move(p);
+        n = o.n;
+        return true;
+    }
+    bool operator==(const px_buf &o) const {
+        return n == o.n && (!n || memcmp(ptr.get(), o.ptr.get(), n * sizeof(T)) == 0);
+    }
+    bool operator!=(const px_buf &o) const { return !(*this == o); }
+};
+
 struct icon_obj {
     uint32_t refs = 1;                        /* under icons_lock (table slot holds 1) */
     int w = 0, h = 0, hx = 0, hy = 0, mask_h = 0;
@@ -62,10 +110,10 @@ struct icon_obj {
     uint64_t gen = 0;
     int8_t blank_state = -1;                  /* cached once under icons_lock (-1 unknown, 0 visible, 1 blank) */
     bool is_icon = true;
-    std::vector<uint32_t> argb;               /* 0xAARRGGBB, straight alpha, top-down */
-    std::vector<uint8_t> and_mask;            /* 1 = transparent; w x h, one byte per pixel */
-    std::vector<uint8_t> xor_mono;            /* monochrome images: the XOR plane (1 = white), else empty */
-    std::vector<uint8_t> extra_mask;          /* odd-height mono mask trailing row, if any */
+    px_buf<uint32_t> argb;                    /* 0xAARRGGBB, straight alpha, top-down */
+    px_buf<uint8_t> and_mask;                 /* 1 = transparent; w x h, one byte per pixel */
+    px_buf<uint8_t> xor_mono;                 /* monochrome images: the XOR plane (1 = white), else empty */
+    px_buf<uint8_t> extra_mask;               /* odd-height mono mask trailing row, if any */
     bool alpha = false;                       /* argb carries real alpha */
     bool shared = false;
     HMODULE module = nullptr;
@@ -75,6 +123,28 @@ struct icon_obj {
     std::vector<int> seq, rate_ms, rate_jiffies;   /* and per step the frame and its time (ms, 1/60 s) */
     std::vector<HICON> frame_handles;         /* lazily materialized per-frame HCURSORs for GetCursorFrameInfo */
 };
+bool clone_icon_obj(const icon_obj &src, icon_obj *dst, bool with_frames = true)
+{
+    dst->refs = 1;
+    dst->w = src.w; dst->h = src.h; dst->hx = src.hx; dst->hy = src.hy; dst->mask_h = src.mask_h;
+    dst->shm_slot = -1; dst->gen = 0; dst->blank_state = src.blank_state;
+    dst->is_icon = src.is_icon; dst->alpha = src.alpha; dst->shared = false;
+    dst->module = src.module; dst->orphan = src.orphan;
+    dst->res_name = src.res_name; dst->res_id = src.res_id;
+    if (!dst->argb.copy_from(src.argb) || !dst->and_mask.copy_from(src.and_mask) ||
+        !dst->xor_mono.copy_from(src.xor_mono) || !dst->extra_mask.copy_from(src.extra_mask))
+        return false;
+    if (with_frames) {
+        dst->seq = src.seq; dst->rate_ms = src.rate_ms; dst->rate_jiffies = src.rate_jiffies;
+        dst->frames.clear();
+        for (const icon_obj &f : src.frames) {
+            icon_obj cf;
+            if (!clone_icon_obj(f, &cf, false)) return false;
+            dst->frames.push_back(std::move(cf));
+        }
+    }
+    return true;
+}
 pthread_rwlock_t icons_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::vector<icon_obj *> icons;                /* handle = my_icon_base + 4 * index */
 std::vector<uint32_t> icon_free_slots;        /* O(1) free-list under icons_lock */
@@ -377,15 +447,14 @@ bool decode_png(const BYTE *data, size_t size, icon_obj *o)
     img.format = PNG_FORMAT_BGRA;                            /* little-endian 0xAARRGGBB */
     size_t px = 0, bytes = 0;
     if (!img.width || !img.height || img.width > (png_uint_32)(INT32_MAX / 4) || img.height > (png_uint_32)INT_MAX ||
-        !tt::checked_mul((size_t)img.width, (size_t)img.height, &px) || !tt::checked_mul(px, sizeof(uint32_t), &bytes) ||
-        px > o->argb.max_size() || px > o->and_mask.max_size()) {
+        !tt::checked_mul((size_t)img.width, (size_t)img.height, &px) || !tt::checked_mul(px, sizeof(uint32_t), &bytes)) {
         png_image_free(&img); return false;
     }
     o->w = (int)img.width; o->h = (int)img.height;
-    o->argb.assign(px, 0);
+    if (!o->argb.assign_zero(px)) { png_image_free(&img); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     if (!png_image_finish_read(&img, nullptr, o->argb.data(), 0, nullptr)) { png_image_free(&img); return false; }
     o->alpha = true;
-    o->and_mask.assign((size_t)o->w * o->h, 0);
+    if (!o->and_mask.assign_zero(px)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     for (size_t i = 0; i < o->argb.size(); i++) o->and_mask[i] = (o->argb[i] >> 24) == 0;
     return true;
 }
@@ -441,8 +510,7 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     int h = (int)(ah2 / 2);
     if (!h) return false;
     size_t px_cnt = 0, px_bytes = 0;
-    if (!tt::checked_mul((size_t)w, (size_t)h, &px_cnt) || !tt::checked_mul(px_cnt, sizeof(uint32_t), &px_bytes) ||
-        px_cnt > o->argb.max_size() || px_cnt > o->and_mask.max_size())
+    if (!tt::checked_mul((size_t)w, (size_t)h, &px_cnt) || !tt::checked_mul(px_cnt, sizeof(uint32_t), &px_bytes))
         return false;
     /* biClrUsed beyond 256 is 256, as GDI's DIB size (bug: ncol * 4 wrapped in 32 bits for 0x40000001 colours, the
      * pixel bits were taken from inside the palette and the indices read the palette past the end of the data) */
@@ -478,8 +546,10 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     bool mono = bpp == 1 && ncol >= 2 && colour(0) == 0 && colour(1) == 0xFFFFFF;
     if (mono && !have_and) return false;
     o->w = w; o->h = h;
-    o->argb.assign(px_cnt, 0);
-    o->and_mask.assign(px_cnt, 0);
+    if (!o->argb.assign_zero(px_cnt) || !o->and_mask.assign_zero(px_cnt)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
     bool any_alpha = false;
     for (int y = 0; y < h; y++) {
         size_t sy = top_down ? (size_t)y : (size_t)(h - 1 - y);
@@ -517,7 +587,7 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     else {
         for (size_t i = 0; i < o->argb.size(); i++) o->argb[i] = (o->argb[i] & 0xFFFFFF) | (o->and_mask[i] ? 0u : 0xFF000000u);
         if (mono) {                                           /* monochrome: keep the XOR plane for inverting pixels */
-            o->xor_mono.resize(o->argb.size());
+            if (!o->xor_mono.assign_zero(o->argb.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
             for (size_t i = 0; i < o->argb.size(); i++) o->xor_mono[i] = (o->argb[i] & 0xFFFFFF) != 0;
         }
     }
@@ -532,13 +602,13 @@ bool decode_image(const BYTE *data, size_t size, icon_obj *o)
  * truncated; nearest when enlarging); a 1bpp mask pixel stays set only when all its area is set (STRETCH_ANDSCANS,
  * Win11 26100 u32_cur_ico.005).
  * DrawIconEx keeps nearest (no oracle evidence on its stretching). */
-void scale_icon(icon_obj *o, int w, int h, bool nearest = false)
+bool scale_icon(icon_obj *o, int w, int h, bool nearest = false)
 {
     size_t px = 0, bytes = 0;
-    if (w <= 0 || h <= 0 || (w == o->w && h == o->h) || !o->w || !o->h ||
-        !tt::checked_mul((size_t)w, (size_t)h, &px) || !tt::checked_mul(px, sizeof(uint32_t), &bytes)) return;
-    std::vector<uint32_t> a(px); std::vector<uint8_t> m(px), x;
-    if (!o->xor_mono.empty()) x.resize(px);
+    if (w <= 0 || h <= 0 || (w == o->w && h == o->h) || !o->w || !o->h) return true;
+    if (!tt::checked_mul((size_t)w, (size_t)h, &px) || !tt::checked_mul(px, sizeof(uint32_t), &bytes)) return false;
+    px_buf<uint32_t> a; px_buf<uint8_t> m, x;
+    if (!a.assign_zero(px) || !m.assign_zero(px) || (!o->xor_mono.empty() && !x.assign_zero(px))) return false;
     for (int y = 0; y < h; y++) {
         int y0 = (int)((int64_t)y * o->h / h), y1 = nearest ? y0 + 1 : std::max(y0 + 1, (int)((int64_t)(y + 1) * o->h / h));
         for (int xx = 0; xx < w; xx++) {
@@ -564,6 +634,7 @@ void scale_icon(icon_obj *o, int w, int h, bool nearest = false)
     o->hy = (int)std::clamp<int64_t>(((int64_t)o->hy * h + o->h / 2) / o->h, INT_MIN, INT_MAX);
     o->w = w; o->h = h;
     o->argb.swap(a); o->and_mask.swap(m); o->xor_mono.swap(x);
+    return true;
 }
 
 /* the best entry: closest size (larger wins ties), then the deepest colour up to 32 bpp */
@@ -629,7 +700,7 @@ static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx,
     }
     if (icon) { o->hx = o->w / 2; o->hy = o->h / 2; }
     if (flags & LR_DEFAULTSIZE) { if (!cx) cx = metric(icon ? 11 : 13); if (!cy) cy = metric(icon ? 12 : 14); }
-    scale_icon(o, cx ? cx : o->w, cy ? cy : o->h);
+    if (!scale_icon(o, cx ? cx : o->w, cy ? cy : o->h)) { delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return add_icon(o);
 }
 static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BOOL icon, DWORD ver, int cx, int cy, UINT flags)
@@ -767,8 +838,9 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
             {
                 icon_ref fo = get_icon(h);
                 if (!fo) { delete o; return nullptr; }
-                o->frames.push_back(*fo.get());
-                o->frames.back().refs = 1;
+                icon_obj cf;
+                if (!clone_icon_obj(*fo.get(), &cf, false)) { drop_temp(h); delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+                o->frames.push_back(std::move(cf));
             }
             drop_temp(h);
         } else {
@@ -779,7 +851,7 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
             if (icon) { fr.hx = fr.w / 2; fr.hy = fr.h / 2; }
             int tx = cx, ty = cy;
             if (flags & LR_DEFAULTSIZE) { if (!tx) tx = metric(icon ? 11 : 13); if (!ty) ty = metric(icon ? 12 : 14); }
-            scale_icon(&fr, tx ? tx : fr.w, ty ? ty : fr.h);
+            if (!scale_icon(&fr, tx ? tx : fr.w, ty ? ty : fr.h)) { delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             o->frames.push_back(std::move(fr));
         }
     }
@@ -803,7 +875,10 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
     }
     icon_obj &first = o->frames[(size_t)o->seq[0]];
     o->w = first.w; o->h = first.h; o->hx = first.hx; o->hy = first.hy; o->is_icon = first.is_icon;
-    o->argb = first.argb; o->and_mask = first.and_mask; o->xor_mono = first.xor_mono; o->alpha = first.alpha;
+    o->alpha = first.alpha;
+    if (!o->argb.copy_from(first.argb) || !o->and_mask.copy_from(first.and_mask) || !o->xor_mono.copy_from(first.xor_mono)) {
+        delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+    }
     return add_icon(o);
 }
 HICON from_ani_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags)
@@ -833,7 +908,9 @@ HICON from_ico_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fla
     /* a cursor takes its hotspot from the entry (planes/bpp hold it in .cur files), also from an .ico; an icon is centred */
     if (!icon) { o->hx = e[best].planes; o->hy = e[best].bpp; }
     else { o->hx = o->w / 2; o->hy = o->h / 2; }
-    if (cx || cy || (flags & LR_DEFAULTSIZE)) scale_icon(o, cx ? cx : wcx, cy ? cy : wcy);
+    if ((cx || cy || (flags & LR_DEFAULTSIZE)) && !scale_icon(o, cx ? cx : wcx, cy ? cy : wcy)) {
+        delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+    }
     return add_icon(o);
 }
 /* an .ico/.cur/.ani file image: try RIFF ACON once, else decode .ico/.cur */
@@ -999,11 +1076,12 @@ namespace {
 struct ICONINFO_ { BOOL fIcon; DWORD xHotspot, yHotspot; HBITMAP hbmMask, hbmColor; };
 struct BITMAP_ { LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bmBitsPixel; void *bmBits; };
 struct BMI_ { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG xp, yp; DWORD clrUsed, clrImp; DWORD colors[2]; };
-bool bitmap_pixels(HBITMAP b, int w, int h, std::vector<uint32_t> &out)
+bool bitmap_pixels(HBITMAP b, int w, int h, px_buf<uint32_t> &out)
 {
     typedef int (WINAPI *gdib_t)(HDC, HBITMAP, UINT, UINT, void *, void *, UINT);
+    size_t px = 0;
+    if (w <= 0 || h <= 0 || !tt::checked_mul((size_t)w, (size_t)h, &px) || !out.assign_zero(px)) return false;
     BMI_ bi = {}; bi.biSize = 40; bi.biWidth = w; bi.biHeight = -h; bi.biPlanes = 1; bi.biBitCount = 32;
-    out.assign((size_t)w * h, 0);
     HDC dc = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(nullptr);
     int r = api<gdib_t>("gdi32", "GetDIBits")(dc, b, 0, (UINT)h, out.data(), &bi, 0);
     api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(dc);
@@ -1050,16 +1128,21 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, info.fIcon != 0, w, h, (int)info.xHotspot, (int)info.yHotspot, "bad-dim");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
     }
-    std::vector<uint32_t> mask, color;
-    bitmap_pixels(info.hbmMask, mw, mh, mask);
+    px_buf<uint32_t> mask, color;
+    if (!bitmap_pixels(info.hbmMask, mw, mh, mask) && mask.empty()) {
+        delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+    }
     o->w = w; o->h = h;
     if (h > 0) {
-        o->argb.assign((size_t)w * h, 0);
-        o->and_mask.assign((size_t)w * h, 0);
+        if (!o->argb.assign_zero(px) || !o->and_mask.assign_zero(px)) {
+            delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+        }
         for (int y = 0; y < h && y < mh; y++) for (int x = 0; x < w && x < mw; x++) o->and_mask[(size_t)y * w + x] = (mask[(size_t)y * mw + x] & 0xFFFFFF) != 0;
     }
     if (info.hbmColor) {
-        bitmap_pixels(info.hbmColor, cw, ch, color);
+        if (!bitmap_pixels(info.hbmColor, cw, ch, color) && color.empty()) {
+            delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+        }
         bool any_alpha = false;
         if (cbpp == 32) for (uint32_t p : color) any_alpha |= (p >> 24) != 0;
         o->alpha = any_alpha;
@@ -1067,7 +1150,9 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
             o->argb[i] = any_alpha ? color[i] : ((color[i] & 0xFFFFFF) | (o->and_mask[i] ? 0u : 0xFF000000u));
     } else {                                                   /* monochrome: AND over XOR */
         o->mask_h = mh;
-        o->xor_mono.resize((size_t)w * h);
+        if (h > 0 && !o->xor_mono.assign_zero(px)) {
+            delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+        }
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
             size_t i = (size_t)y * w + x;
             bool xr = (mask[(size_t)(y + h) * mw + x] & 0xFFFFFF) != 0;
@@ -1075,7 +1160,9 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
             o->argb[i] = (xr ? 0xFFFFFFu : 0u) | (o->and_mask[i] ? 0u : 0xFF000000u);
         }
         if (mh > 2 * h) {
-            o->extra_mask.resize((size_t)w, 0);
+            if (!o->extra_mask.assign_zero((size_t)w)) {
+                delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+            }
             for (int x = 0; x < w && x < mw; x++)
                 o->extra_mask[x] = (mask[(size_t)(mh - 1) * mw + x] & 0xFFFFFF) != 0;
         }
@@ -1090,12 +1177,13 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
 /* monochrome cursor/icon from AND and XOR planes (rows padded to 16 bits, as Windows expects) */
 static HICON mono_icon(bool is_icon, int hx, int hy, int w, int h, const BYTE *and_bits, const BYTE *xor_bits, int xor_bpp)
 {
-    size_t px = 0, pbytes = 0, abytes = 0, xbytes = 0;
-    if (w <= 0 || h <= 0 || !and_bits || !xor_bits ||
-        !tt::checked_mul((size_t)w, (size_t)h, &px) || !tt::checked_mul(px, sizeof(uint32_t), &pbytes)) {
+    size_t px = 0, pbytes = 0, xbits = 0, xbits15 = 0, abytes = 0, xbytes = 0;
+    if (w <= 0 || h <= 0 || xor_bpp <= 0 || !and_bits || !xor_bits ||
+        !tt::checked_mul((size_t)w, (size_t)h, &px) || !tt::checked_mul(px, sizeof(uint32_t), &pbytes) ||
+        !tt::checked_mul((size_t)w, (size_t)xor_bpp, &xbits) || !tt::checked_add(xbits, (size_t)15, &xbits15)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
     }
-    size_t astride = (((size_t)w + 15) / 16) * 2, xstride = (((size_t)w * (size_t)xor_bpp + 15) / 16) * 2;
+    size_t astride = (((size_t)w + 15) / 16) * 2, xstride = (xbits15 / 16) * 2;
     if (!tt::checked_mul(astride, (size_t)h, &abytes) || !tt::checked_mul(xstride, (size_t)h, &xbytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
     }
@@ -1106,8 +1194,9 @@ static HICON mono_icon(bool is_icon, int hx, int hy, int w, int h, const BYTE *a
     icon_obj *o = new (std::nothrow) icon_obj();
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->is_icon = is_icon; o->w = w; o->h = h; o->hx = hx; o->hy = hy;
-    o->argb.assign((size_t)w * h, 0); o->and_mask.assign((size_t)w * h, 0);
-    if (xor_bpp == 1) o->xor_mono.resize((size_t)w * h);
+    if (!o->argb.assign_zero(px) || !o->and_mask.assign_zero(px) || (xor_bpp == 1 && !o->xor_mono.assign_zero(px))) {
+        delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+    }
     bool any_alpha = false;
     for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
         size_t sy = (size_t)y, sx = (size_t)x;
@@ -1146,17 +1235,18 @@ static HICON copy_icon(HICON h, int cx, int cy, UINT flags)
         if (is_stock(h)) return h;
         tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_); return nullptr;
     }
-    icon_obj *o = nullptr;
+    icon_obj *o = new (std::nothrow) icon_obj();
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    bool cloned = false;
     {
         tt::ScopedRdLock lk(icons_lock);
-        o = new (std::nothrow) icon_obj(*src.get());
-        if (o) o->frame_handles.clear();
+        cloned = clone_icon_obj(*src.get(), o, true);
     }
-    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!cloned) { delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->refs = 1;
     o->shared = false;
     if (flags & LR_DEFAULTSIZE) { if (!cx) cx = metric(o->is_icon ? 11 : 13); if (!cy) cy = metric(o->is_icon ? 12 : 14); }
-    scale_icon(o, cx ? cx : o->w, cy ? cy : o->h);
+    if (!scale_icon(o, cx ? cx : o->w, cy ? cy : o->h)) { delete o; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return add_icon(o);
 }
 HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
@@ -1320,7 +1410,8 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
     ii->fIcon = o->is_icon; ii->xHotspot = (DWORD)o->hx; ii->yHotspot = (DWORD)o->hy;
     if (o->h == 0) {
         int mw = o->w > 0 ? o->w : 1;
-        std::vector<uint8_t> z((size_t)mw, 0);
+        px_buf<uint8_t> z;
+        if (!z.assign_zero((size_t)mw)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ii->hbmMask = make_mono(mw, 1, z.data(), nullptr);
         ii->hbmColor = nullptr;
     } else if (!o->xor_mono.empty()) {
@@ -1329,8 +1420,9 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
         ii->hbmColor = nullptr;
     }
     else {
+        px_buf<uint32_t> c;
+        if (!c.copy_from(o->argb)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), nullptr);
-        std::vector<uint32_t> c(o->argb);
         if (!o->alpha) for (uint32_t &p : c) p &= 0xFFFFFF;
         /* Windows GetIconInfo always returns a 32-bpp DDB for hbmColor, never a DIB section. */
         ii->hbmColor = api<HBITMAP (WINAPI *)(int, int, UINT, UINT, const void *)>("gdi32", "CreateBitmap")(o->w, o->h, 1, 32, c.data());
@@ -1404,8 +1496,10 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
     if (!cy) cy = (flags & DI_DEFAULTSIZE) ? metric(o->is_icon ? 12 : 14) : o->h;
     if (cx <= 0 || cy <= 0 || cx > 1024 || cy > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (!(flags & DI_NORMAL)) return TRUE;   /* Win11: neither image nor mask asked for: nothing drawn, TRUE */
-    icon_obj s = *o;
-    scale_icon(&s, cx, cy, true);
+    icon_obj s;
+    if (!clone_icon_obj(*o, &s, false) || !scale_icon(&s, cx, cy, true)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
     cx = s.w; cy = s.h;
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef HGDIOBJ (WINAPI *sel_t)(HDC, HGDIOBJ);
@@ -1424,7 +1518,12 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
     }
     HDC mem = api<ccdc_t>("gdi32", "CreateCompatibleDC")(dc);
     if ((flags & DI_NORMAL) == DI_NORMAL && s.alpha) {
-        std::vector<uint32_t> pm(s.argb.size());
+        px_buf<uint32_t> pm;
+        if (!pm.assign_zero(s.argb.size())) {
+            api<ddc_t>("gdi32", "DeleteDC")(mem);
+            if (off) { api<sel_t>("gdi32", "SelectObject")(off, offold); api<del_t>("gdi32", "DeleteObject")(offbm); api<ddc_t>("gdi32", "DeleteDC")(off); }
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
         for (size_t i = 0; i < pm.size(); i++) {               /* AlphaBlend wants premultiplied pixels */
             uint32_t p = s.argb[i], a = p >> 24;
             pm[i] = (a << 24) | (((p >> 16 & 255) * a / 255) << 16) | (((p >> 8 & 255) * a / 255) << 8) | ((p & 255) * a / 255);
@@ -1438,7 +1537,12 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
     } else {
         /* masks: white = keep (AND), image XORed on top, also where the mask keeps the background (a coloured pixel
          * there inverts it: Windows, Wine cursoricon.c tests; bug: zeroed) */
-        std::vector<uint32_t> mask(s.argb.size()), img(s.argb.size());
+        px_buf<uint32_t> mask, img;
+        if (!mask.assign_zero(s.argb.size()) || !img.assign_zero(s.argb.size())) {
+            api<ddc_t>("gdi32", "DeleteDC")(mem);
+            if (off) { api<sel_t>("gdi32", "SelectObject")(off, offold); api<del_t>("gdi32", "DeleteObject")(offbm); api<ddc_t>("gdi32", "DeleteDC")(off); }
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
         for (size_t i = 0; i < mask.size(); i++) {
             mask[i] = s.and_mask[i] ? 0xFFFFFF : 0;
             img[i] = !s.xor_mono.empty() ? (s.xor_mono[i] ? 0xFFFFFF : 0) : (s.argb[i] & 0xFFFFFF);
@@ -1719,11 +1823,11 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
                 const icon_obj &src = o->frames[fi];
                 fo->is_icon = src.is_icon;
                 fo->w = src.w; fo->h = src.h; fo->hx = src.hx; fo->hy = src.hy;
-                fo->argb = src.argb; fo->and_mask = src.and_mask; fo->xor_mono = src.xor_mono;
                 fo->alpha = src.alpha;
                 fo->shared = true;
                 size_t slot = 0;
-                if (!icon_alloc_slot_locked(fo, &slot)) {
+                if (!fo->argb.copy_from(src.argb) || !fo->and_mask.copy_from(src.and_mask) ||
+                    !fo->xor_mono.copy_from(src.xor_mono) || !icon_alloc_slot_locked(fo, &slot)) {
                     lk.unlock();
                     delete fo;
                     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
