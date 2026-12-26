@@ -2225,13 +2225,19 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     {
         if (!arg) return;
         PresentationClock *c = static_cast<PresentationClock *>(arg);
+        bool last = false;
         tt_mutex_lock_plain(&c->lock_);
-        LONG cur = __atomic_load_n(&c->int_refs_, __ATOMIC_ACQUIRE);
-        while (cur > 1 && !__atomic_compare_exchange_n(&c->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        if (tt_unwind_ending) {
+            LONG cur = __atomic_load_n(&c->int_refs_, __ATOMIC_ACQUIRE);
+            while (cur > 1 && !__atomic_compare_exchange_n(&c->int_refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        } else {
+            last = __atomic_sub_fetch(&c->int_refs_, 1, __ATOMIC_ACQ_REL) == 0;
+        }
         c->has_poll_tid_ = false;
         c->poll_running_ = false;
         pthread_cond_broadcast(&c->poll_cond_);
         tt_mutex_unlock_plain(&c->lock_);
+        if (last) { tt_program_call prog; delete c; }
     }
     static void poll_proc(void *arg);
 
@@ -2802,12 +2808,12 @@ void PresentationClock::poll_proc(void *arg)
                     });
                     for (ClockTimerKey *k : due) {
                         if (!__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE)) {
-                            ComRef<IMFAsyncCallback_> cb = k->cb;
+                            IMFAsyncCallback_ *cb = k->cb.get();
                             if (cb) {
                                 IMFAsyncResult_ *res = nullptr;
-                                if (tt_mf_create_async_result(nullptr, cb.get(), k->state.get(), &res) >= 0 && res) {
+                                if (tt_mf_create_async_result(nullptr, cb, k->state.get(), &res) >= 0 && res) {
                                     refs.hold(res);
-                                    { tt::AppCall app; cb.get()->Invoke(res); }
+                                    { tt::AppCall app; cb->Invoke(res); }
                                     refs.undo(res);
                                 }
                             }
@@ -5541,29 +5547,12 @@ public:
 };
 
 class WebcamMediaStream final : public tt::Com<WebcamMediaStream, IMFMediaStream_> {
-    LONG wrefs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     WebcamMediaSource *src_;
     IMFMediaEventQueue_ *eq_ = nullptr;
     bool shutdown_ = false;
 public:
     explicit WebcamMediaStream(WebcamMediaSource *s) : src_(s) { src_->AddRef(); }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&wrefs_, 1, __ATOMIC_RELAXED); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&wrefs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
-        return (ULONG)r;
-    }
-    bool try_grab()
-    {
-        LONG cur = __atomic_load_n(&wrefs_, __ATOMIC_ACQUIRE);
-        while (cur > 0) {
-            if (__atomic_compare_exchange_n(&wrefs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
     ~WebcamMediaStream()
     {
         if (src_) {
@@ -5757,7 +5746,7 @@ HRESULT WINAPI WebcamMediaSource::Start(IMFPresentationDescriptor_ *pd, const GU
             if (!stream_.is_open() && !stream_.open(dev_, cur_w_, cur_h_, cur_fmt_)) {
                 lock_hr = E_FAIL;
             } else {
-                if (!media_stream_ || !media_stream_->try_grab()) {
+                if (!media_stream_ || !media_stream_->try_addref()) {
                     WebcamMediaStream *ns = new (std::nothrow) WebcamMediaStream(this);
                     if (!ns || ns->init() < 0) {
                         bad = ns;
@@ -5795,7 +5784,7 @@ HRESULT WINAPI WebcamMediaSource::Stop()
         if (shutdown_) return MF_E_SHUTDOWN;
         started_ = false;
         stream_.close();
-        if (media_stream_ && media_stream_->try_grab()) st = media_stream_;
+        if (media_stream_ && media_stream_->try_addref()) st = media_stream_;
     }
     PROPVARIANT pv = {};
     if (eq_) eq_->QueueEventParamVar(MESourceStopped, GUID_NULL_, S_OK, &pv);
@@ -5809,7 +5798,7 @@ HRESULT WINAPI WebcamMediaSource::Pause()
     {
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
-        if (media_stream_ && media_stream_->try_grab()) st = media_stream_;
+        if (media_stream_ && media_stream_->try_addref()) st = media_stream_;
     }
     PROPVARIANT pv = {};
     if (eq_) eq_->QueueEventParamVar(MESourcePaused, GUID_NULL_, S_OK, &pv);
@@ -5826,7 +5815,7 @@ HRESULT WINAPI WebcamMediaSource::Shutdown()
         shutdown_ = true;
         started_ = false;
         stream_.close();
-        if (media_stream_ && media_stream_->try_grab()) st = media_stream_;
+        if (media_stream_ && media_stream_->try_addref()) st = media_stream_;
         media_stream_ = nullptr;
         if (eq_) eq_->Shutdown();
     }

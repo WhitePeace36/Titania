@@ -209,7 +209,7 @@ public:
     virtual void on_eos_marker() {}
     virtual DWORD audio_clock_state() { return MFCLOCK_STATE_INVALID; }
     virtual void audio_clock_time(LONGLONG *clock, LONGLONG *sys) { *clock = 0; *sys = 0; }
-    virtual LONGLONG sample_due_time(IMFSample_ *s) { LONGLONG t = 0; s->GetSampleTime(&t); return t; }
+    virtual LONGLONG sample_due_time(IMFSample_ *s) { LONGLONG t = 0; { tt::AppCall app; s->GetSampleTime(&t); } return t; }
     enum Due { RENDER, WAIT, DROP };
     virtual Due due(IMFSample_ *s, LONGLONG now, DWORD *wait_ms) = 0;
     virtual void render(IMFSample_ *s) = 0;            /* called without the sink lock */
@@ -359,7 +359,7 @@ public:
     HRESULT WINAPI GetUnderlyingClock(IMFClock_ **clock) override;
 };
 
-struct Item { IMFSample_ *sample; PROPVARIANT context; DWORD marker_type = 0; };
+struct Item { IMFSample_ *sample; PROPVARIANT context; DWORD marker_type = 0; LONGLONG due_time = 0; };
 
 class Sink final : public tt::Com<Sink, IMFMediaSink_> {
 public:
@@ -535,7 +535,7 @@ public:
     void schedule_timer()
     {
         ComRef<IMFTimer_> t;
-        IMFSample_ *smp = nullptr;
+        LONGLONG due_t = 0;
         uint64_t gen = 0;
         tt::UnwindUndo pin_undo(nullptr, [](void *p) { if (p) static_cast<Sink *>(p)->Release(); });
         tt::UnwindUndo timer_undo(nullptr, timer_sched_unwound, /*at_end=*/true);
@@ -549,7 +549,7 @@ public:
             }
             if (items_.empty()) return;
             t = timer_;
-            smp = items_.front().sample;
+            due_t = items_.front().due_time;
             timer_active_ = true;
             timer_scheduling_ = true;
             gen = ++timer_gen_;
@@ -558,52 +558,47 @@ public:
             pin_undo.held(this);
             timer_undo.held(this);
         }
-        tt::CallRefs refs;
-        LONGLONG due_t = 0;
-        if (smp) {
-            if (tt_probe_com_iface(smp, 3, true)) {
-                { tt::AppCall app; smp->AddRef(); }
-                refs.hold(smp, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
-                due_t = r_->sample_due_time(smp);
-                refs.undo(smp);
-            }
-        }
-        SinkTimerState *st = new (std::nothrow) SinkTimerState(gen);
-        if (!st) {
-            {
+        {
+            tt::CallRefs refs;
+            auto *tbox = t.take_box();
+            if (tbox) refs.hold(tbox, [](void *p) { static_cast<ComBox<IMFTimer_> *>(p)->drop(); });
+            SinkTimerState *st = new (std::nothrow) SinkTimerState(gen);
+            if (!st) {
                 tt::ScopedLock l(lock_);
                 if (gen == timer_gen_) timer_active_ = false;
                 timer_scheduling_ = false;
                 timer_undo.end();
-                pin_undo.end();
-            }
-            Release();
-            return;
-        }
-        refs.hold(st);
-        tt::IUnknown *key = nullptr;
-        HRESULT hr;
-        { tt::AppCall app; hr = t.get()->SetTimer(0, due_t, &timer_cb_, st, &key); }
-        ComRef<tt::IUnknown> adopted;
-        if (hr >= 0 && key) ComRef<tt::IUnknown>::adopt(key, adopted);
-        bool need_cancel = false;
-        {
-            tt::ScopedLock l(lock_);
-            timer_scheduling_ = false;
-            timer_undo.end();
-            if (hr < 0) {
-                if (gen == timer_gen_) timer_active_ = false;
-            } else if (shutdown_ || gen != timer_gen_ || !timer_active_) {
-                need_cancel = (bool)adopted && !st->fired;
             } else {
-                timer_key_.swap(adopted);
+                refs.hold(st);
+                tt::IUnknown *key = nullptr;
+                HRESULT hr = E_FAIL;
+                if (tbox) { tt::AppCall app; hr = tbox->ptr->SetTimer(0, due_t, &timer_cb_, st, &key); }
+                if (hr >= 0 && key) refs.hold(key, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                ComRef<tt::IUnknown> adopted;
+                if (hr >= 0 && key) {
+                    if (ComRef<tt::IUnknown>::adopt(key, adopted)) refs.give(key);
+                    else key = nullptr;
+                }
+                bool need_cancel = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    timer_scheduling_ = false;
+                    timer_undo.end();
+                    if (hr < 0) {
+                        if (gen == timer_gen_) timer_active_ = false;
+                    } else if (shutdown_ || gen != timer_gen_ || !timer_active_) {
+                        need_cancel = (bool)adopted && !st->fired;
+                    } else {
+                        timer_key_.swap(adopted);
+                    }
+                }
+                refs.undo(st);
+                auto *kbox = adopted.take_box();
+                if (kbox) refs.hold(kbox, [](void *p) { static_cast<ComBox<tt::IUnknown> *>(p)->drop(); });
+                if (need_cancel && kbox && tbox) { tt::AppCall app; tbox->ptr->CancelTimer(kbox->ptr); }
             }
-            pin_undo.end();
         }
-        refs.undo(st);
-        if (need_cancel && adopted) { tt::AppCall app; t.get()->CancelTimer(adopted.get()); }
-        adopted.reset();
-        t.reset();
+        pin_undo.end();
         Release();
     }
     void wait_cond_ms(DWORD wait_ms)
@@ -1240,6 +1235,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     HRESULT dhr;
     { tt::AppCall app; dhr = sample->GetSampleDuration(&sample_dur); }
     bool sample_has_dur = (dhr >= 0 && sample_dur > 0);
+    LONGLONG due_t = sink->r_->use_clock_timer() ? sink->r_->sample_due_time(sample) : 0;
     HRESULT hr = S_OK;
     bool render_sync = false;
     bool drop_stopped = false;
@@ -1254,7 +1250,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
         else if (sink->state_ == Sink::PREROLLING || sink->state_ == Sink::PREROLLED) {
             if (sink->outstanding_) sink->outstanding_--;
             refs.give(sample);
-            sink->items_.push_back({ sample, {} });
+            sink->items_.push_back({ sample, {}, 0, due_t });
             if (sink->state_ == Sink::PREROLLING) {
                 if (sample_has_dur) {
                     sink->preroll_has_dur_ = true;
@@ -1290,7 +1286,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
         } else {
             if (sink->outstanding_) sink->outstanding_--;
             refs.give(sample);
-            sink->items_.push_back({ sample, {}, 0 });
+            sink->items_.push_back({ sample, {}, 0, due_t });
             if (sink->r_->time_source() && sink->clock_rate_ == 0.0f) {
                 sink->scrub_samples_++;
                 if (sink->scrub_samples_ >= 2) {

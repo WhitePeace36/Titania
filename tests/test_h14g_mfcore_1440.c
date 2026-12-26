@@ -187,7 +187,7 @@ typedef struct { UINT Width, Height, MipLevels, ArraySize, Format, SampleCount, 
 typedef struct { void *pData; UINT RowPitch, DepthPitch; } M_MAPPED;
 
 typedef struct M_D3D11Ctx { void **vt; LONG refs; void *buf; UINT pitch; int mapped; } M_D3D11Ctx;
-typedef struct M_D3D11Dev { void **vt; LONG refs; M_D3D11Ctx *ctx; int fail_create_dirty; int raise_create; } M_D3D11Dev;
+typedef struct M_D3D11Dev { void **vt; LONG refs; M_D3D11Ctx *ctx; int fail_create_dirty; int raise_create; int raise_release; } M_D3D11Dev;
 typedef struct M_D3D11Tex { void **vt; LONG refs; M_D3D11Dev *dev; M_TEX_DESC desc; } M_D3D11Tex;
 
 static HRESULT WINAPI m_unk_qi_self(void *self, const GUID *iid, void **out) {
@@ -222,7 +222,11 @@ static HRESULT WINAPI m_dev_qi(M_D3D11Dev *d, const GUID *iid, void **out) {
     return E_NOINTERFACE;
 }
 static ULONG WINAPI m_dev_addref(M_D3D11Dev *d) { return InterlockedIncrement(&d->refs); }
-static ULONG WINAPI m_dev_release(M_D3D11Dev *d) { return InterlockedDecrement(&d->refs); }
+static ULONG WINAPI m_dev_release(M_D3D11Dev *d) {
+    ULONG r = InterlockedDecrement(&d->refs);
+    if (d->raise_release) { d->raise_release = 0; RaiseException(0xE0001413u, 0, 0, NULL); }
+    return r;
+}
 static HRESULT WINAPI m_dev_create_tex2d(M_D3D11Dev *d, const M_TEX_DESC *desc, const void *init, void **out) {
     (void)desc; (void)init;
     if (d->raise_create) RaiseException(0xE0001412u, 0, 0, NULL);
@@ -284,7 +288,7 @@ static void test_h14g9_13_mfdxgi(void)
     BYTE pixels[4 * 16];
     memset(pixels, 0x5A, sizeof pixels);
     M_D3D11Ctx ctx = { g_ctx_vt, 1, pixels, 16, 0 };
-    M_D3D11Dev dev = { g_dev_vt, 1, &ctx, 0, 0 };
+    M_D3D11Dev dev = { g_dev_vt, 1, &ctx, 0, 0, 0 };
     M_D3D11Tex tex = { g_tex_vt, 1, &dev, { 4, 4, 1, 1, 28 /* R8G8B8A8 */, 1, 0, 3 /* STAGING */, 0, 0x30000u, 0 } };
 
     void *buf = NULL, *b2d = NULL;
@@ -409,6 +413,7 @@ static void test_h14g10_clock_poll_unwind(void)
     if (key) com_release(key);
     if (tmr) com_release(tmr);
     com_release(clk);
+    CHECK(cb.refs == 1, "H14G-10 PresentationClock leaked timer callback ref (%ld)", (long)cb.refs);
     CloseHandle(ts.hit_ev);
 }
 
@@ -511,7 +516,7 @@ static void test_h14g12_13_allocator(void)
     if (dm) {
         BYTE px[64];
         M_D3D11Ctx ctx = { g_ctx_vt, 1, px, 16, 0 };
-        M_D3D11Dev dev = { g_dev_vt, 1, &ctx, 0, 1 /* raise_create */ };
+        M_D3D11Dev dev = { g_dev_vt, 1, &ctx, 0, 1 /* raise_create */, 0 };
         hr = ((HRESULT (WINAPI *)(void *, void *, UINT))VT(dm)[7])(dm, &dev, tok);
         CHECK(hr == S_OK, "ResetDevice hr=0x%lx", (unsigned long)hr);
         hr = ((HRESULT (WINAPI *)(void *, void *))VT(alloc)[3])(alloc, dm);
@@ -530,6 +535,25 @@ static void test_h14g12_13_allocator(void)
             void *ldev = NULL;
             hr = ((HRESULT (WINAPI *)(void *, HANDLE, const GUID *, void **, BOOL))VT(dm)[5])(dm, dh, &G_ID3D11Device, &ldev, FALSE);
             CHECK(hr == S_OK && ldev, "H14G-12 LockDevice(non-blocking) deadlocked! hr=0x%lx", (unsigned long)hr);
+            if (ldev) com_release(ldev);
+            if (hr == S_OK) ((HRESULT (WINAPI *)(void *, HANDLE, BOOL))VT(dm)[9])(dm, dh, FALSE);
+            ((HRESULT (WINAPI *)(void *, HANDLE))VT(dm)[3])(dm, dh);
+        }
+
+        /* Review #5: SEH inside device->Release() during unlock_device must NOT deadlock DXGI LockDevice! */
+        dev.raise_create = 0;
+        dev.fail_create_dirty = 1;
+        dev.raise_release = 1;
+        sn.code = 0; sn.caught = 0;
+        caught = mf14_seh_call(alloc_init_seh_fn, &sctx, &sn);
+        CHECK(caught && sn.code == 0xE0001413u, "H14G-12 device->Release SEH caught=%d code=0x%lx", caught, (unsigned long)sn.code);
+        dh = NULL;
+        hr = ((HRESULT (WINAPI *)(void *, HANDLE *))VT(dm)[6])(dm, &dh);
+        CHECK(hr == S_OK && dh, "OpenDeviceHandle after device->Release SEH hr=0x%lx", (unsigned long)hr);
+        if (hr == S_OK && dh) {
+            void *ldev = NULL;
+            hr = ((HRESULT (WINAPI *)(void *, HANDLE, const GUID *, void **, BOOL))VT(dm)[5])(dm, dh, &G_ID3D11Device, &ldev, FALSE);
+            CHECK(hr == S_OK && ldev, "H14G-12 LockDevice deadlocked after device->Release SEH! hr=0x%lx", (unsigned long)hr);
             if (ldev) com_release(ldev);
             if (hr == S_OK) ((HRESULT (WINAPI *)(void *, HANDLE, BOOL))VT(dm)[9])(dm, dh, FALSE);
             ((HRESULT (WINAPI *)(void *, HANDLE))VT(dm)[3])(dm, dh);
@@ -794,6 +818,12 @@ static void test_h14g30_mfengine(void)
         hr = ((HRESULT (WINAPI *)(void *, void *, const void *, const void *, const void *))VT(eng)[43])(eng, &notify, g_noaccess, NULL, NULL);
         CHECK(hr == E_POINTER, "H14G-30 TransferVideoFrame(NOACCESS src) hr=0x%lx", (unsigned long)hr);
 
+        /* Review #3: SetSourceFromByteStream(valid_bs, NOACCESS url) must return E_POINTER and NOT leak bs ref */
+        M_EngNotify fake_bs = { g_en_vt, 1 };
+        hr = ((HRESULT (WINAPI *)(void *, void *, BSTR))VT(eng)[45])(eng, &fake_bs, (BSTR)g_noaccess);
+        CHECK(hr == E_POINTER && fake_bs.refs == 1,
+              "H14G-30 SetSourceFromByteStream(NOACCESS url) hr=0x%lx bs.refs=%ld", (unsigned long)hr, (long)fake_bs.refs);
+
         ((HRESULT (WINAPI *)(void *))VT(eng)[42])(eng); /* Shutdown */
         com_release(eng);
     }
@@ -983,8 +1013,12 @@ static void test_h14g31_mfplay_mfsinks_mfsession(void)
                 if (ss) com_release(ss);
                 ((HRESULT (WINAPI *)(void *))VT(sink)[11])(sink);
                 com_release(sink);
+                /* Review #2: SEH in SetTimer must NOT leak IMFTimer or Sink refs! */
+                com_release(act);
+                act = NULL;
+                CHECK(tclk.refs == 1, "H14G-31 schedule_timer SEH leaked timer/sink ref! tclk.refs=%ld", (long)tclk.refs);
             }
-            com_release(act);
+            if (act) com_release(act);
         }
         com_release(mt);
     }

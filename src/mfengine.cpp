@@ -1542,6 +1542,8 @@ public:
     }
     HRESULT set_source(const WCHAR *url, IMFByteStream_ *bs)
     {
+        size_t ulen = 0;
+        if (url && !tt_safe_cwcsnlen(url, 32768, &ulen)) return E_POINTER;
         tt_mf_ifaces::ComRef<IMFByteStream_> *next = nullptr;
         if (bs) {
             if (!tt_probe_com_iface(bs, 3, true)) return E_INVALIDARG;
@@ -1549,8 +1551,6 @@ public:
             next = new (std::nothrow) tt_mf_ifaces::ComRef<IMFByteStream_>(bs, false);
             if (!next) { tt::com_release_safe(bs); return E_OUTOFMEMORY; }
         }
-        size_t ulen = 0;
-        if (url && !tt_safe_cwcsnlen(url, 32768, &ulen)) return E_POINTER;
         std::u16string url_copy = url ? std::u16string((const char16_t *)url, ulen) : std::u16string();
         tt_mf_ifaces::ComRef<IMFByteStream_> *drop = nullptr;
         HRESULT res = S_OK;

@@ -637,83 +637,126 @@ public:
         *out = s;
         return S_OK;
     }
+    struct DevHold {
+        Allocator *a = nullptr;
+        IMFDXGIDeviceManager_ *m = nullptr;
+        IDirect3DDeviceManager9_buf *m9 = nullptr;
+        HANDLE h = nullptr;
+        void *dev = nullptr;
+        uint64_t gen = 0;
+        bool locked = false;
+        bool has_cold = false;
+    };
     /* a manager's device while it is locked; nullptr: system memory */
-    static HRESULT lock_device(IMFDXGIDeviceManager_ *m, IDirect3DDeviceManager9_buf *m9, bool d3d12, HANDLE *h, void **device)
+    static HRESULT lock_device(DevHold *dh, bool d3d12)
     {
-        *h = nullptr; *device = nullptr;
-        if (m) {
-            if (!tt_probe_com_iface(m, 10, true)) return E_INVALIDARG;
+        dh->h = nullptr; dh->dev = nullptr; dh->locked = false;
+        if (dh->m) {
+            if (!tt_probe_com_iface(dh->m, 10, true)) return E_INVALIDARG;
             HRESULT hr;
-            { tt::AppCall app; hr = m->OpenDeviceHandle(h); }
-            if (hr < 0) return hr;
-            { tt::AppCall app; hr = m->LockDevice(*h, d3d12 ? IID_ID3D12Device : IID_ID3D11Device, device, TRUE); }
-            if (hr < 0 || !*device) {
-                { tt::AppCall app; if (hr >= 0) m->UnlockDevice(*h, FALSE); m->CloseDeviceHandle(*h); }
-                *h = nullptr;
+            { tt::AppCall app; hr = dh->m->OpenDeviceHandle(&dh->h); }
+            if (hr < 0) { dh->h = nullptr; return hr; }
+            { tt::AppCall app; hr = dh->m->LockDevice(dh->h, d3d12 ? IID_ID3D12Device : IID_ID3D11Device, &dh->dev, TRUE); }
+            if (hr < 0 || !dh->dev) {
+                if (hr >= 0) dh->locked = true;
+                unlock_device(dh);
                 return hr < 0 ? hr : E_NOINTERFACE;
             }
+            dh->locked = true;
             return S_OK;
         }
-        if (m9) {
-            if (!tt_probe_com_iface(m9, 10, true)) return E_INVALIDARG;
+        if (dh->m9) {
+            if (!tt_probe_com_iface(dh->m9, 10, true)) return E_INVALIDARG;
             HRESULT hr;
-            { tt::AppCall app; hr = m9->OpenDeviceHandle(h); }
-            if (hr < 0) return hr;
-            { tt::AppCall app; hr = m9->LockDevice(*h, device, TRUE); }
-            if (hr < 0 || !*device) {
-                { tt::AppCall app; if (hr >= 0) m9->UnlockDevice(*h, FALSE); m9->CloseDeviceHandle(*h); }
-                *h = nullptr;
+            { tt::AppCall app; hr = dh->m9->OpenDeviceHandle(&dh->h); }
+            if (hr < 0) { dh->h = nullptr; return hr; }
+            { tt::AppCall app; hr = dh->m9->LockDevice(dh->h, &dh->dev, TRUE); }
+            if (hr < 0 || !dh->dev) {
+                if (hr >= 0) dh->locked = true;
+                unlock_device(dh);
                 return hr < 0 ? hr : E_NOINTERFACE;
             }
+            dh->locked = true;
             return S_OK;
         }
         return S_OK;
     }
-    static void unlock_device(IMFDXGIDeviceManager_ *m, IDirect3DDeviceManager9_buf *m9, HANDLE h, void *device)
+    static void unlock_device(DevHold *dh)
     {
+        HANDLE h = dh->h;
+        void *device = dh->dev;
+        bool locked = dh->locked;
+        dh->h = nullptr; dh->dev = nullptr; dh->locked = false;
         if (!h) return;
-        if (device && tt_probe_com_iface(device, 3, true)) { tt::AppCall app; tt_d3d::unk(device)->Release(); }
-        if (m && tt_probe_com_iface(m, 10, true)) { tt::AppCall app; m->UnlockDevice(h, FALSE); m->CloseDeviceHandle(h); }
-        else if (m9 && tt_probe_com_iface(m9, 10, true)) { tt::AppCall app; m9->UnlockDevice(h, FALSE); m9->CloseDeviceHandle(h); }
+        tt::CallRefs urefs;
+        if (device && tt_probe_com_iface(device, 3, true))
+            urefs.hold(device, [](void *p) { tt::AppCall app; tt_d3d::unk(p)->Release(); });
+        /* Unlock & close before releasing device so SEH in device->Release() can never deadlock the manager. */
+        if (dh->m && tt_probe_com_iface(dh->m, 10, true)) {
+            struct CloseCtx { IMFDXGIDeviceManager_ *m; HANDLE h; };
+            CloseCtx *cc = new (std::nothrow) CloseCtx{ dh->m, h };
+            if (cc) urefs.hold(cc, [](void *p) { auto *x = static_cast<CloseCtx *>(p); { tt::AppCall app; x->m->CloseDeviceHandle(x->h); } delete x; });
+            if (locked) { tt::AppCall app; dh->m->UnlockDevice(h, FALSE); }
+            if (cc) urefs.undo(cc);
+            else { tt::AppCall app; dh->m->CloseDeviceHandle(h); }
+        } else if (dh->m9 && tt_probe_com_iface(dh->m9, 10, true)) {
+            struct CloseCtx9 { IDirect3DDeviceManager9_buf *m9; HANDLE h; };
+            CloseCtx9 *cc = new (std::nothrow) CloseCtx9{ dh->m9, h };
+            if (cc) urefs.hold(cc, [](void *p) { auto *x = static_cast<CloseCtx9 *>(p); { tt::AppCall app; x->m9->CloseDeviceHandle(x->h); } delete x; });
+            if (locked) { tt::AppCall app; dh->m9->UnlockDevice(h, FALSE); }
+            if (cc) urefs.undo(cc);
+            else { tt::AppCall app; dh->m9->CloseDeviceHandle(h); }
+        }
+    }
+    static void release_dev_hold(void *p)
+    {
+        auto *x = static_cast<DevHold *>(p);
+        if (x->has_cold && x->a) {
+            tt::ScopedLock l(x->a->lock_);
+            if (x->a->init_gen_ == x->gen) x->a->cold_++;
+            x->has_cold = false;
+        }
+        tt::CallRefs crefs;
+        IMFDXGIDeviceManager_ *m = x->m;
+        IDirect3DDeviceManager9_buf *m9 = x->m9;
+        if (m) crefs.hold(m, [](void *o) { tt::com_release_safe(static_cast<IMFDXGIDeviceManager_ *>(o)); });
+        if (m9) crefs.hold(m9, [](void *o) { tt::com_release_safe(static_cast<IDirect3DDeviceManager9_buf *>(o)); });
+        crefs.hold(x, [](void *o) { delete static_cast<DevHold *>(o); });
+        unlock_device(x);
+        x->m = nullptr; x->m9 = nullptr;
     }
     /* Locks lock_, with the current manager's device locked first when `need()` (evaluated under
      * lock_) says samples are to be made: device, then lock_, as an application holding the device
-     * lock while it calls in takes them. Undo with unlock_all. */
-    template <class F, class D> HRESULT lock_all(F need, D want_d3d12, IMFDXGIDeviceManager_ **m, IDirect3DDeviceManager9_buf **m9, HANDLE *h, void **dev)
+     * lock while it calls in takes them. Caller holds `dh` in CallRefs before calling. */
+    template <class F, class D> HRESULT lock_all(F need, D want_d3d12, DevHold *dh)
     {
-        *m = nullptr; *m9 = nullptr; *h = nullptr; *dev = nullptr;
         bool locked_d3d12 = false;
         for (;;) {
             pthread_mutex_lock(&lock_);
             IMFDXGIDeviceManager_ *cur = dxgi_.get();
             IDirect3DDeviceManager9_buf *cur9 = d3d9_.get();
             bool cur_d3d12 = want_d3d12();
-            if (!need() || (cur == *m && cur9 == *m9 && (!cur || cur_d3d12 == locked_d3d12))) return S_OK;
+            if (!need() || (cur == dh->m && cur9 == dh->m9 && (!cur || cur_d3d12 == locked_d3d12))) return S_OK;
             tt::ComBox<IMFDXGIDeviceManager_> now_ref = dxgi_;
             tt::ComBox<IDirect3DDeviceManager9_buf> now9_ref = d3d9_;
             pthread_mutex_unlock(&lock_);
-            unlock_device(*m, *m9, *h, *dev);
-            tt::com_release_safe(*m);
-            tt::com_release_safe(*m9);
+            unlock_device(dh);
+            IMFDXGIDeviceManager_ *old_m = dh->m;
+            IDirect3DDeviceManager9_buf *old_m9 = dh->m9;
+            dh->m = nullptr; dh->m9 = nullptr;
+            tt::com_release_safe(old_m);
+            tt::com_release_safe(old_m9);
             IMFDXGIDeviceManager_ *now = now_ref.get();
             IDirect3DDeviceManager9_buf *now9 = now9_ref.get();
             tt::com_addref_safe(now);
             tt::com_addref_safe(now9);
             now_ref.reset();
             now9_ref.reset();
-            *m = now; *m9 = now9;
-            *h = nullptr; *dev = nullptr;
+            dh->m = now; dh->m9 = now9;
             locked_d3d12 = cur_d3d12;
-            HRESULT hr = lock_device(now, now9, cur_d3d12, h, dev);
-            if (hr < 0) { tt::com_release_safe(now); tt::com_release_safe(now9); *m = nullptr; *m9 = nullptr; return hr; }
+            HRESULT hr = lock_device(dh, cur_d3d12);
+            if (hr < 0) return hr;
         }
-    }
-    void unlock_all(IMFDXGIDeviceManager_ *m, IDirect3DDeviceManager9_buf *m9, HANDLE h, void *dev)
-    {
-        pthread_mutex_unlock(&lock_);
-        unlock_device(m, m9, h, dev);
-        tt::com_release_safe(m);
-        tt::com_release_safe(m9);
     }
     HRESULT init(DWORD initial, DWORD max, IMFAttributes_ *attrs, IMFMediaType_ *type)
     {
@@ -776,21 +819,15 @@ public:
                 if (attrs->GetUINT32(MF_SA_D3D12_HEAP_FLAGS, &v) >= 0) cfg.d3d12_heap_flags = v;
             }
         }
-        struct DevHold { IMFDXGIDeviceManager_ *m; IDirect3DDeviceManager9_buf *m9; HANDLE h; void *dev; };
         for (;;) {
-            DevHold *dh = new (std::nothrow) DevHold{ nullptr, nullptr, nullptr, nullptr };
+            DevHold *dh = new (std::nothrow) DevHold{};
             if (!dh) return E_OUTOFMEMORY;
             tt::CallRefs refs;
-            refs.hold(dh, [](void *p) {
-                auto *x = static_cast<DevHold *>(p);
-                unlock_device(x->m, x->m9, x->h, x->dev);
-                tt::com_release_safe(x->m);
-                tt::com_release_safe(x->m9);
-                delete x;
-            });
-            IMFDXGIDeviceManager_ *m; IDirect3DDeviceManager9_buf *m9; HANDLE h; void *dev;
-            if ((hr = lock_all([&] { return initial > 0; }, [&] { return want_d3d12; }, &m, &m9, &h, &dev)) < 0) return hr;
-            dh->m = m; dh->m9 = m9; dh->h = h; dh->dev = dev;
+            refs.hold(dh, release_dev_hold);
+            if ((hr = lock_all([&] { return initial > 0; }, [&] { return want_d3d12; }, dh)) < 0) return hr;
+            IMFDXGIDeviceManager_ *m = dh->m;
+            IDirect3DDeviceManager9_buf *m9 = dh->m9;
+            void *dev = dh->dev;
             bool yuv;
             if (dxgi_ ? !dxgi_format(sub.d1) : !tt_mf_video_stride(sub.d1, cfg.width, &yuv)) {
                 pthread_mutex_unlock(&lock_);
@@ -824,6 +861,9 @@ public:
                 IMFDXGIDeviceManager_ *cur = dxgi_.get();
                 IDirect3DDeviceManager9_buf *cur9 = d3d9_.get();
                 if (cur == m && cur9 == m9) {
+                    if (attrs) refs.give(attrs);
+                    refs.give(type);
+                    for (auto *s : built) refs.give(s);
                     old_free.swap(free_);
                     free_.swap(built);
                     used_.clear();
@@ -837,16 +877,11 @@ public:
                     committed = true;
                 }
             }
-            if (committed) {
-                if (attrs) refs.give(attrs);
-                refs.give(type);
-                for (auto *s : free_) refs.give(s);
-            }
             refs.undo(dh);
             if (!committed) continue;
-            tt::com_release_safe(drop_type);
-            tt::com_release_safe(drop_attrs);
-            for (auto *s : old_free) s->Release();
+            if (drop_type) refs.hold(drop_type, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+            if (drop_attrs) refs.hold(drop_attrs, [](void *p) { tt::com_release_safe(static_cast<IMFAttributes_ *>(p)); });
+            for (auto *s : old_free) refs.hold(s);
             return S_OK;
         }
     }
@@ -976,28 +1011,18 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         if (!tt_poke(out, (IMFSample_ *)nullptr)) return E_POINTER;
-        struct AllocHold { Allocator *a; IMFDXGIDeviceManager_ *m; IDirect3DDeviceManager9_buf *m9; HANDLE h; void *dev; uint64_t gen; bool has_cold; };
         for (;;) {
-            AllocHold *ah = new (std::nothrow) AllocHold{ this, nullptr, nullptr, nullptr, nullptr, 0, false };
+            DevHold *ah = new (std::nothrow) DevHold{};
             if (!ah) return E_OUTOFMEMORY;
+            ah->a = this;
             tt::CallRefs refs;
             AddRef();
             refs.hold(this);
-            refs.hold(ah, [](void *p) {
-                auto *x = static_cast<AllocHold *>(p);
-                if (x->has_cold) {
-                    tt::ScopedLock l(x->a->lock_);
-                    if (x->a->init_gen_ == x->gen) x->a->cold_++;
-                }
-                unlock_device(x->m, x->m9, x->h, x->dev);
-                tt::com_release_safe(x->m);
-                tt::com_release_safe(x->m9);
-                delete x;
-            });
-            IMFDXGIDeviceManager_ *m; IDirect3DDeviceManager9_buf *m9; HANDLE h; void *dev;
-            HRESULT hr = lock_all([&] { return type_ && free_.empty() && cold_; }, [&] { return cfg_.d3d12; }, &m, &m9, &h, &dev);
+            refs.hold(ah, release_dev_hold);
+            HRESULT hr = lock_all([&] { return type_ && free_.empty() && cold_; }, [&] { return cfg_.d3d12; }, ah);
             if (hr < 0) return hr;
-            ah->m = m; ah->m9 = m9; ah->h = h; ah->dev = dev;
+            IDirect3DDeviceManager9_buf *m9 = ah->m9;
+            void *dev = ah->dev;
             if (!type_) { pthread_mutex_unlock(&lock_); return MF_E_NOT_INITIALIZED; }
             IMFSample_ *s = nullptr;
             if (!free_.empty()) {

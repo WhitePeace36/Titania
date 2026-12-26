@@ -1607,14 +1607,14 @@ typedef HRESULT (WINAPI *co_marshal_t)(IStream_ *, const GUID &, tt::IUnknown *,
 typedef HRESULT (WINAPI *co_unmarshal_t)(IStream_ *, const GUID &, void **);
 typedef HRESULT (WINAPI *co_release_marshal_t)(IStream_ *);
 
-void release_marshaled_unk(const std::vector<BYTE> &data)
+void release_marshaled_unk(const void *data, size_t size)
 {
-    if (data.size() <= 4) return;
+    if (!data || size <= 4) return;
     static const co_release_marshal_t co_rel = (co_release_marshal_t)tt_builtin_lookup("ole32", "CoReleaseMarshalData");
     if (!co_rel) return;
     IStream_ *ms = tt_create_memory_stream();
     if (!ms) return;
-    if (stm_write_all(ms, data.data() + 4, (ULONG)(data.size() - 4)) >= 0) {
+    if (stm_write_all(ms, (const BYTE *)data + 4, (ULONG)(size - 4)) >= 0) {
         ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
         co_rel(ms);
     }
@@ -1649,7 +1649,26 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
     if (!tt_probe_com_iface(attr, 32, true) || !tt_probe_com_iface(stm, 5, true)) return E_INVALIDARG;
 
     struct SerItem {
-        GUID key; uint32_t vt; tt::TryBuf data; tt::ComPtr<tt::IUnknown> unk;
+        GUID key = {};
+        uint32_t vt = 0;
+        BYTE *data = nullptr;
+        size_t size = 0;
+        tt::ComPtr<tt::IUnknown> unk;
+        SerItem() = default;
+        SerItem(SerItem &&o) noexcept
+            : key(o.key), vt(o.vt), data(o.data), size(o.size), unk(std::move(o.unk))
+        { o.data = nullptr; o.size = 0; }
+        ~SerItem() { free(data); }
+        bool set_copy(const void *p, size_t n)
+        {
+            free(data); data = nullptr; size = 0;
+            if (!n) return true;
+            data = (BYTE *)malloc(n);
+            if (!data) return false;
+            memcpy(data, p, n);
+            size = n;
+            return true;
+        }
     };
     struct SerState {
         std::vector<SerItem> items;
@@ -1658,10 +1677,8 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         ~SerState()
         {
             if (marshaled_live)
-                for (const auto &it : items) if (it.vt == VT_UNKNOWN && it.data.size() >= 4) {
-                    std::vector<BYTE> tmp((const BYTE *)it.data.data(), (const BYTE *)it.data.data() + it.data.size());
-                    release_marshaled_unk(tmp);
-                }
+                for (const auto &it : items) if (it.vt == VT_UNKNOWN && it.size >= 4)
+                    release_marshaled_unk(it.data, it.size);
         }
     };
     tt::CallRefs refs;
@@ -1691,19 +1708,19 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         bool clear_pv = true;
         switch (pv.vt) {
         case VT_UI4:
-            if (!it.data.append(&pv.ulVal, 4)) { hr = E_OUTOFMEMORY; keep = false; }
+            if (!it.set_copy(&pv.ulVal, 4)) { hr = E_OUTOFMEMORY; keep = false; }
             break;
         case VT_UI8:
-            if (!it.data.append(&pv.uhVal, 8)) { hr = E_OUTOFMEMORY; keep = false; }
+            if (!it.set_copy(&pv.uhVal, 8)) { hr = E_OUTOFMEMORY; keep = false; }
             break;
         case VT_R8:
-            if (!it.data.append(&pv.dblVal, 8)) { hr = E_OUTOFMEMORY; keep = false; }
+            if (!it.set_copy(&pv.dblVal, 8)) { hr = E_OUTOFMEMORY; keep = false; }
             break;
         case VT_CLSID: {
             if (!pv.puuid) { keep = false; break; }
             GUID g = {};
             if (!tt_peek_copy(&g, pv.puuid, 16)) { hr = E_INVALIDARG; keep = false; clear_pv = false; break; }
-            if (!it.data.append(&g, 16)) { hr = E_OUTOFMEMORY; keep = false; }
+            if (!it.set_copy(&g, 16)) { hr = E_OUTOFMEMORY; keep = false; }
             break;
         }
         case VT_LPWSTR: {
@@ -1719,16 +1736,15 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             }
             size_t cb = (wlen + 1) * sizeof(WCHAR);
             uint32_t cb32 = (uint32_t)cb;
-            BYTE *tmp = (BYTE *)malloc(size_t(4) + cb);
-            if (!tmp) { hr = E_OUTOFMEMORY; keep = false; break; }
-            memcpy(tmp, &cb32, 4);
-            if (wlen && !tt_peek_copy(tmp + 4, pv.pwszVal, wlen * sizeof(WCHAR))) {
-                free(tmp); hr = E_INVALIDARG; keep = false; clear_pv = false; break;
+            it.data = (BYTE *)malloc(size_t(4) + cb);
+            if (!it.data) { hr = E_OUTOFMEMORY; keep = false; break; }
+            memcpy(it.data, &cb32, 4);
+            if (wlen && !tt_peek_copy(it.data + 4, pv.pwszVal, wlen * sizeof(WCHAR))) {
+                hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
             WCHAR nul = 0;
-            memcpy(tmp + 4 + wlen * sizeof(WCHAR), &nul, sizeof(WCHAR));
-            if (!it.data.append(tmp, size_t(4) + cb)) { hr = E_OUTOFMEMORY; keep = false; }
-            free(tmp);
+            memcpy(it.data + 4 + wlen * sizeof(WCHAR), &nul, sizeof(WCHAR));
+            it.size = size_t(4) + cb;
             break;
         }
         case VT_VECTOR | VT_UI1: {
@@ -1743,14 +1759,13 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
                 hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
             size_t cb = cb32;
-            BYTE *tmp = (BYTE *)malloc(size_t(4) + cb);
-            if (!tmp) { hr = E_OUTOFMEMORY; keep = false; break; }
-            memcpy(tmp, &cb32, 4);
-            if (cb && !tt_peek_copy(tmp + 4, pv.blob.pBlobData, cb)) {
-                free(tmp); hr = E_INVALIDARG; keep = false; clear_pv = false; break;
+            it.data = (BYTE *)malloc(size_t(4) + cb);
+            if (!it.data) { hr = E_OUTOFMEMORY; keep = false; break; }
+            memcpy(it.data, &cb32, 4);
+            if (cb && !tt_peek_copy(it.data + 4, pv.blob.pBlobData, cb)) {
+                hr = E_INVALIDARG; keep = false; clear_pv = false; break;
             }
-            if (!it.data.append(tmp, size_t(4) + cb)) { hr = E_OUTOFMEMORY; keep = false; }
-            free(tmp);
+            it.size = size_t(4) + cb;
             break;
         }
         case VT_UNKNOWN:
@@ -1792,20 +1807,19 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             if (hr >= 0 && (end == 0 || end > MF_ATTR_SER_MAX_BYTES)) hr = E_FAIL;
             if (hr >= 0) {
                 uint32_t cb32 = (uint32_t)end;
-                BYTE *tmp = (BYTE *)malloc(size_t(4) + (size_t)cb32);
-                if (!tmp) { hr = E_OUTOFMEMORY; }
+                it.data = (BYTE *)malloc(size_t(4) + (size_t)cb32);
+                if (!it.data) { hr = E_OUTOFMEMORY; }
                 else {
-                    memcpy(tmp, &cb32, 4);
+                    memcpy(it.data, &cb32, 4);
                     hr = ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-                    if (hr >= 0) hr = stm_read_all(ms, tmp + 4, cb32);
-                    if (hr >= 0 && !it.data.append(tmp, size_t(4) + (size_t)cb32)) hr = E_OUTOFMEMORY;
-                    free(tmp);
+                    if (hr >= 0) hr = stm_read_all(ms, it.data + 4, cb32);
+                    if (hr >= 0) it.size = size_t(4) + (size_t)cb32;
                 }
                 if (hr < 0) {
                     ms->Seek(0, 0, nullptr);
                     static const co_release_marshal_t co_rel = (co_release_marshal_t)tt_builtin_lookup("ole32", "CoReleaseMarshalData");
                     if (co_rel) co_rel(ms);
-                    it.data.drop_front(it.data.size());
+                    free(it.data); it.data = nullptr; it.size = 0;
                 }
             }
         }
@@ -1820,7 +1834,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             const auto &it = st->items[i];
             hr = stm_write_all(stm, &it.key, sizeof(GUID));
             if (hr >= 0) hr = stm_write_all(stm, &it.vt, sizeof(it.vt));
-            if (hr >= 0 && it.data.size()) hr = stm_write_all(stm, it.data.data(), (ULONG)it.data.size());
+            if (hr >= 0 && it.size) hr = stm_write_all(stm, it.data, (ULONG)it.size);
         }
         if (hr >= 0) st->marshaled_live = false;
     }
