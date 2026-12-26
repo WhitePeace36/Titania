@@ -1480,28 +1480,50 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     HRESULT WINAPI DrawInlineObject(void *ctx, FLOAT x, FLOAT y, UINT32, IDWriteInlineObject *o, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
     { return DrawInlineObject(ctx, x, y, o, sideways, rtl, effect); }
 };
+struct RenderingParamsPin {
+    tt::ComBox<IDWriteRenderingParams> *box = nullptr;
+    Factory *fac = nullptr;
+    tt::UnwindUndo undo;
+    static void drop_box(void *p) { delete static_cast<tt::ComBox<IDWriteRenderingParams> *>(p); }
+    __attribute__((always_inline)) RenderingParamsPin(tt::ComBox<IDWriteRenderingParams> *b, Factory *f)
+        : box(b), fac(f), undo(b, drop_box) {}
+    __attribute__((always_inline)) void release_now()
+    {
+        undo.end();
+        if (auto *b = box) {
+            box = nullptr;
+            FUnlock u(fac);
+            delete b;
+        }
+    }
+    __attribute__((always_inline)) ~RenderingParamsPin() { release_now(); }
+    RenderingParamsPin(const RenderingParamsPin &) = delete;
+    RenderingParamsPin &operator=(const RenderingParamsPin &) = delete;
+};
+
 void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options)
 {
     if (!layout || !tt_probe_com_slots(layout, { 58 }, true)) { FLock l(factory); set_error(E_INVALIDARG); return; }
-    tt::ComBox<IDWriteRenderingParams> rp;
+    auto *rp = new (std::nothrow) tt::ComBox<IDWriteRenderingParams>();
+    if (!rp) { FLock l(factory); set_error(E_OUTOFMEMORY); return; }
     UINT32 taa = 0;
     {
         FLock l(factory);
-        if (!list && !can_draw()) return;
-        rp = params;
+        if (!list && !can_draw()) { delete rp; return; }
+        *rp = params;
         taa = text_aa;
     }
-    if (rp && tt_probe_com_iface(rp.get(), 8, true)) {
-        int rm;
-        { FUnlock u(factory); tt::AppCall ac; rm = d3d::call<int>(rp.get(), 7 /* IDWriteRenderingParams::GetRenderingMode */); }
-        { FUnlock u(factory); rp.reset(); }
-        bool bad = (taa == 1 /* CLEARTYPE */ && (rm == 1 /* ALIASED */ || rm == 6 /* OUTLINE */))
-                || (taa == 2 /* GRAYSCALE */ && rm == 1 /* ALIASED */)
-                || (taa == 3 /* ALIASED */ && rm >= 2 && rm <= 5 /* CLEARTYPE_* */);
-        if (bad) { FLock l(factory); set_error(E_INVALIDARG); return; }
-    } else if (rp) {
-        FUnlock u(factory);
-        rp.reset();
+    {
+        RenderingParamsPin rp_pin(rp, factory);
+        if (*rp && tt_probe_com_iface(rp->get(), 8, true)) {
+            int rm;
+            { FUnlock u(factory); tt::AppCall ac; rm = d3d::call<int>(rp->get(), 7 /* IDWriteRenderingParams::GetRenderingMode */); }
+            rp_pin.release_now();
+            bool bad = (taa == 1 /* CLEARTYPE */ && (rm == 1 /* ALIASED */ || rm == 6 /* OUTLINE */))
+                    || (taa == 2 /* GRAYSCALE */ && rm == 1 /* ALIASED */)
+                    || (taa == 3 /* ALIASED */ && rm >= 2 && rm <= 5 /* CLEARTYPE_* */);
+            if (bad) { FLock l(factory); set_error(E_INVALIDARG); return; }
+        }
     }
     auto *r = new (std::nothrow) TextRenderer(this, b, options);
     if (!r) { FLock l(factory); set_error(E_OUTOFMEMORY); return; }
@@ -2222,21 +2244,35 @@ template <class I> struct RTFront : I {
     UINT32 WINAPI TT_NOSP GetTextAntialiasMode() override { return r->text_aa; }
     /* params may be the program's object: ComBox pins atomically under FLock; AddRef/Release run off-lock under AppCall
      * (FUnlock also drops nested FLock when called from CommandList replay inside DrawImage). */
-    void WINAPI TT_NOSP SetTextRenderingParams(IDWriteRenderingParams *p) override
+    void WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) override
     {
+        ComPin pin(r->self);
         tt::ComBox<IDWriteRenderingParams> next, old;
         if (p) { FUnlock u(r->factory); next = tt::ComBox<IDWriteRenderingParams>::retain(p); }
         { RTL; old = std::move(r->params); r->params = std::move(next); }
         if (old) { FUnlock u(r->factory); old.reset(); }
     }
-    void WINAPI TT_NOSP GetTextRenderingParams(IDWriteRenderingParams **p) override
+    void WINAPI GetTextRenderingParams(IDWriteRenderingParams **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof *p)) return;
-        tt::ComBox<IDWriteRenderingParams> cur;
-        { RTL; cur = r->params; }
-        IDWriteRenderingParams *raw = cur.get();
-        if (raw) tt::com_addref_safe(raw);
-        *p = raw;
+        ComPin pin(r->self);
+        auto *cur = new (std::nothrow) tt::ComBox<IDWriteRenderingParams>();
+        if (!cur) return;
+        { RTL; *cur = r->params; }
+        IDWriteRenderingParams *raw = cur->get();
+        bool addref_ok = false;
+        {
+            RenderingParamsPin rp_pin(cur, r->factory);
+            if (raw) {
+                FUnlock u(r->factory);
+                addref_ok = tt::com_addref_safe(raw);
+                if (!addref_ok) raw = nullptr;
+            }
+        }
+        if (!tt_poke(p, raw) && addref_ok) {
+            FUnlock u(r->factory);
+            tt::com_release_safe(raw);
+        }
     }
     void WINAPI TT_NOSP SetTags(D2D1_TAG t1, D2D1_TAG t2) override { RTL; r->tag1 = t1; r->tag2 = t2; }
     void WINAPI TT_NOSP GetTags(D2D1_TAG *t1, D2D1_TAG *t2) override
@@ -2812,7 +2848,9 @@ template <class I> struct DCFront : RTFront<I> {
         UINT32 aa = r->aa, text_aa = r->text_aa, blend = r->blend, unit = r->unit;
         D2D1_TAG t1 = r->tag1, t2 = r->tag2;
         Mat xf = r->xf;
-        auto saved_params = r->params;
+        auto *saved_params = new (std::nothrow) tt::ComBox<IDWriteRenderingParams>(r->params);
+        if (!saved_params) { r->set_error(E_OUTOFMEMORY); return; }
+        RenderingParamsPin saved_pin(saved_params, r->factory);
         Device *dev = r->dev;
         tt::UnwindUndo replay_undo(dev, [](void *p) { ((Device *)p)->replay_depth--; });
         dev->replay_depth++;
@@ -2824,7 +2862,8 @@ template <class I> struct DCFront : RTFront<I> {
         replay_undo.end();
         dev->replay_depth--;
         tt::ComBox<IDWriteRenderingParams> replaced = std::move(r->params);
-        r->params = std::move(saved_params);
+        r->params = std::move(*saved_params);
+        saved_pin.release_now();
         if (replaced) { FUnlock u(r->factory); replaced.reset(); }
     }
     void draw_effect(Effect *e, D2D1_POINT_2F o, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite)

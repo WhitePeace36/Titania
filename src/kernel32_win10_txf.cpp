@@ -21,6 +21,7 @@
  *   SetProcessUserModeExceptionPolicy, SetTimerQueueTimer, _DebugOut, _DebugPrintf, dprintf
  */
 #include "titania.h"
+#include "util/code_ptr.h"
 #include "util/handle_rights.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -150,7 +151,7 @@ typedef BOOLEAN (WINAPI *PSECURE_MEMORY_CACHE_CALLBACK_)(void *Addr, SIZE_T Rang
 
 static WINAPI BOOL tt_AddSecureMemoryCacheCallback(PSECURE_MEMORY_CACHE_CALLBACK_ cb)
 {
-    if (!cb) {
+    if (!cb || !tt_code_callable((const void *)cb)) {
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }

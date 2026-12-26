@@ -800,17 +800,40 @@ static __thread init_spy *init_spies;   /* the newest first */
 template <class F> static void tell_spies(F fn)
 {
     if (!init_spies) [[likely]] return;
-    struct snap_spy { DWORD id; IInitializeSpy *spy; };
-    std::vector<snap_spy> v;
-    for (init_spy *s = init_spies; s; s = s->next) {
-        if (tt::com_addref_safe(s->spy)) v.push_back({ s->id, s->spy });
+    struct SpySnap {
+        struct Item { DWORD id; IInitializeSpy *spy; bool held; };
+        std::vector<Item> v;
+        static void drop(void *p)
+        {
+            auto *sn = static_cast<SpySnap *>(p);
+            while (!sn->v.empty()) {
+                Item it = sn->v.back();
+                sn->v.pop_back();
+                if (it.held) tt::com_release_safe(it.spy);
+            }
+            delete sn;
+        }
+    };
+    auto *sn = new (std::nothrow) SpySnap();
+    if (!sn) return;
+    for (init_spy *s = init_spies; s; s = s->next) sn->v.push_back({ s->id, s->spy, false });
+    auto is_alive = [](DWORD id, IInitializeSpy *spy) {
+        for (init_spy *s = init_spies; s; s = s->next) if (s->id == id && s->spy == spy) return true;
+        return false;
+    };
+    {
+        tt::UnwindUndo undo(sn, SpySnap::drop);
+        for (auto &it : sn->v) {
+            if (is_alive(it.id, it.spy) && tt::com_addref_safe(it.spy)) it.held = true;
+        }
+        for (auto &it : sn->v) {
+            if (!it.held) continue;
+            if (is_alive(it.id, it.spy) && tt_probe_com_iface(it.spy, 7, true)) { tt::AppCall app; fn(it.spy); }
+            it.held = false;
+            tt::com_release_safe(it.spy);
+        }
     }
-    for (const snap_spy &it : v) {
-        bool alive = false;
-        for (init_spy *s = init_spies; s; s = s->next) if (s->id == it.id && s->spy == it.spy) { alive = true; break; }
-        if (alive && tt_probe_com_iface(it.spy, 7, true)) { tt::AppCall app; fn(it.spy); }
-        tt::com_release_safe(it.spy);
-    }
+    delete sn;
 }
 static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *cookie)
 {
@@ -840,8 +863,9 @@ static WINAPI HRESULT tt_CoRevokeInitializeSpy(uint64_t cookie)
     for (init_spy **p = &init_spies; *p; p = &(*p)->next) if ((*p)->id == (DWORD)cookie) {
         init_spy *e = *p;
         *p = e->next;
-        e->spy->Release();
+        IInitializeSpy *spy = e->spy;
         delete e;
+        tt::com_release_safe(spy);
         return S_OK;
     }
     return E_INVALIDARG;
@@ -1542,11 +1566,12 @@ static WINAPI __attribute__((noinline, cold)) void *co_task_mem_alloc_slow(SIZE_
         if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return p;
     }
-    SIZE_T req = g.spy->PreAlloc(n);
+    SIZE_T req = n;
+    if (tt_probe_com_slots(g.spy, { 3 }, false)) { tt::AppCall app; req = g.spy->PreAlloc(n); }
     if (n && !req) return nullptr;   /* refused: no PostAlloc, the last error stays (Windows 11, sweep166 spy.CoTaskMemAlloc.PreAlloc_gives_0) */
     void *p = tt_heap_alloc(req ? req : 1, false);
     if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-    p = g.spy->PostAlloc(p);
+    if (tt_probe_com_slots(g.spy, { 4 }, false)) { tt::AppCall app; p = g.spy->PostAlloc(p); }
     tt_ole32_malloc_spy_track_alloc(p);
     return p;
 }
@@ -1555,10 +1580,11 @@ static WINAPI __attribute__((noinline, cold)) void co_task_mem_free_slow(void *p
     MallocSpyGuard g;
     if (!g.spy) { tt_heap_free(p); return; }
     BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
-    void *actual = g.spy->PreFree(p, sp);
+    void *actual = p;
+    if (tt_probe_com_slots(g.spy, { 5 }, false)) { tt::AppCall app; actual = g.spy->PreFree(p, sp); }
     tt_ole32_malloc_spy_track_free(p);   /* first: once freed, another thread may get this address */
     tt_heap_free(actual);
-    g.spy->PostFree(sp);
+    if (tt_probe_com_slots(g.spy, { 6 }, false)) { tt::AppCall app; g.spy->PostFree(sp); }
 }
 static WINAPI __attribute__((noinline, cold)) void *co_task_mem_realloc_slow(void *p, SIZE_T n)
 {
@@ -1571,7 +1597,8 @@ static WINAPI __attribute__((noinline, cold)) void *co_task_mem_realloc_slow(voi
     }
     void *actual = p;
     BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
-    SIZE_T req = g.spy->PreRealloc(p, n, &actual, sp);
+    SIZE_T req = n;
+    if (tt_probe_com_slots(g.spy, { 7 }, false)) { tt::AppCall app; req = g.spy->PreRealloc(p, n, &actual, sp); }
     if (!req) return nullptr;   /* refused: the block stays as it is, no PostRealloc (sweep166 spy.CoTaskMemRealloc.*.PreRealloc_gives_0) */
     tt_ole32_malloc_spy_track_free(p);
     void *res = tt_heap_realloc(actual, req, false);
@@ -1579,7 +1606,7 @@ static WINAPI __attribute__((noinline, cold)) void *co_task_mem_realloc_slow(voi
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         if (sp) tt_ole32_malloc_spy_track_alloc(p);   /* still there */
     }
-    res = g.spy->PostRealloc(res, sp);
+    if (tt_probe_com_slots(g.spy, { 8 }, false)) { tt::AppCall app; res = g.spy->PostRealloc(res, sp); }
     tt_ole32_malloc_spy_track_alloc(res);   /* a block from before the spy is spied from here on */
     return res;
 }
@@ -1616,9 +1643,11 @@ extern "C" SIZE_T tt_CoTaskMemGetSize(void *p)
     MallocSpyGuard g;
     if (!g.spy) return tt_heap_size(p);
     BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
-    void *actual = g.spy->PreGetSize(p, sp);
+    void *actual = p;
+    if (tt_probe_com_slots(g.spy, { 9 }, false)) { tt::AppCall app; actual = g.spy->PreGetSize(p, sp); }
     SIZE_T sz = actual ? tt_heap_size(actual) : (SIZE_T)-1;
-    return g.spy->PostGetSize(sz, sp);
+    if (tt_probe_com_slots(g.spy, { 10 }, false)) { tt::AppCall app; sz = g.spy->PostGetSize(sz, sp); }
+    return sz;
 }
 extern "C" int tt_CoTaskMemDidAlloc(void *p)
 {
@@ -1626,16 +1655,18 @@ extern "C" int tt_CoTaskMemDidAlloc(void *p)
     MallocSpyGuard g;
     if (!g.spy) return tt_heap_size(p) != (SIZE_T)-1 ? 1 : 0;
     BOOL sp = tt_ole32_malloc_spy_is_spied(p) ? TRUE : FALSE;
-    void *actual = g.spy->PreDidAlloc(p, sp);
+    void *actual = p;
+    if (tt_probe_com_slots(g.spy, { 11 }, false)) { tt::AppCall app; actual = g.spy->PreDidAlloc(p, sp); }
     int r = actual ? (tt_heap_size(actual) != (SIZE_T)-1 ? 1 : 0) : -1;
-    return g.spy->PostDidAlloc(p, sp, r);
+    if (tt_probe_com_slots(g.spy, { 12 }, false)) { tt::AppCall app; r = g.spy->PostDidAlloc(p, sp, r); }
+    return r;
 }
 extern "C" void tt_CoTaskMemHeapMinimize(void)
 {
     MallocSpyGuard g;
     if (!g.spy) return;
-    g.spy->PreHeapMinimize();
-    g.spy->PostHeapMinimize();
+    if (tt_probe_com_slots(g.spy, { 13 }, false)) { tt::AppCall app; g.spy->PreHeapMinimize(); }
+    if (tt_probe_com_slots(g.spy, { 14 }, false)) { tt::AppCall app; g.spy->PostHeapMinimize(); }
 }
 static WINAPI LONG tt_CoCreateGuid(GUID *g)
 {
@@ -1821,13 +1852,27 @@ tt::IUnknown *tt_com_switch_call_context(tt::IUnknown *new_obj)
 static WINAPI LONG tt_CoGetCallContext(const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
-    if (iid && !t_switched_call_ctx && !tt_com_call_client) return RPC_E_CALL_COMPLETE_;   /* *out is left alone */
+    if (!tt_probe_write(out, sizeof *out)) return E_POINTER;
+    if (!iid) { *out = NULL; return E_INVALIDARG; }
+    GUID giid;
+    if (!tt_probe_read_guid(iid, &giid)) return E_POINTER;
+    if (!t_switched_call_ctx && !tt_com_call_client) return RPC_E_CALL_COMPLETE_;   /* *out is left alone */
     *out = NULL;
-    if (!iid) return E_INVALIDARG;
-    if (t_switched_call_ctx) return t_switched_call_ctx->QueryInterface(*iid, out);
+    if (t_switched_call_ctx) {
+        tt::IUnknown *ctx = t_switched_call_ctx;
+        if (!tt_probe_com_slots(ctx, { 0 }, false)) return E_POINTER;
+        void *res = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = ctx->QueryInterface(giid, &res); }
+        if (!tt_poke(out, res)) {
+            if (hr >= 0 && res) tt::com_release_safe(static_cast<tt::IUnknown *>(res));
+            return E_POINTER;
+        }
+        return hr;
+    }
     CallContext *c = new (std::nothrow) CallContext(tt_com_call_client);
     if (!c) return E_OUTOFMEMORY;
-    HRESULT hr = c->QueryInterface(*iid, out);
+    HRESULT hr = c->QueryInterface(giid, out);
     c->Release();
     return hr;
 }

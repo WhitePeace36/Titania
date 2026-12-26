@@ -7224,6 +7224,7 @@ run "test_h16l_web_1440 (Hunt-16 P5B Web/MSHTML/Script H16L-16,17,19,20,21,22,23
 run "test_h16_sib_p126_1440 (Hunt-16 Siblings P126: SIB-H16P-1/3/5/6/7/10, SIB-H16SA-3/4/18, SIB-H16IO-18/27, rtl_sync TT_LEAF)" "TEST_H16_SIB_P126_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_sib_p126_1440.exe
 run "test_h16nop_com_1440 (Hunt-16 P6 COM/Satellites: usrmarshal, orpc_types, winsqlite3, rtworkq, opcservices, hnetcfg, taskschd, hlink)" "TEST_H16NOP_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16nop_com_1440.exe
 run "test_h16_condwait_1440 (Hunt-16 SIB-H16IO-7/10/11/14/15 condwait exiter/look bailout + NW-PERF TT_LEAF audio/audio_pw/vcruntime)" "TEST_H16_CONDWAIT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h16_condwait_1440.exe
+run "test_h16_rawcb_1440 (SIB-H16CB2-1/4/5/8, hook-chain ntdll_ldr, H16P-1/2 misc, SIB-H16CB-4/30 d2d1_target)" "TEST_H16_RAWCB_1440 OK" env -u TITANIA_BUNDLED WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_rawcb_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

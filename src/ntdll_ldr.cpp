@@ -12,8 +12,11 @@
  */
 #include "titania.h"
 #include "util/acp_cut.h"
+#include "util/code_ptr.h"
 #include "util/exit_code.h"
+#include "util/str_conv.h"
 #include "util/unwind_undo.h"
+#include "nt_hook_call.h"
 #include "console_session.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
@@ -69,12 +72,32 @@ bool absolute_path(const std::u16string &p)
 static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
 {
     if (flags & ~1u) return ST_INVALID_PARAMETER;
-    if (!tt::with_module_by_addr(h, [h](tt_module *m) { return m && m->base == (uint8_t *)h && !(m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0); }))
+    if (!h) return ST_DLL_NOT_FOUND;
+    tt::ScopedLock l(tt_loader_lock);
+    tt_module *m = tt::find_module_by_addr_locked(h);
+    if (!m || m->base != (uint8_t *)h ||
+        __atomic_load_n(&m->unloading, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0)
         return ST_DLL_NOT_FOUND;
-    API(gmh, "kernel32", GetModuleHandleExW, BOOL (WINAPI *GetModuleHandleExW_t)(DWORD, const void *, HMODULE *));
-    KeepLastError keep;
-    HMODULE out;
-    return gmh(4 /* FROM_ADDRESS */ | (flags & 1 ? 1 /* PIN */ : 0), h, &out) ? ST_SUCCESS : ST_DLL_NOT_FOUND;
+    if (flags & 1u /* LDR_ADDREF_DLL_PIN */) __atomic_store_n(&m->pinned, true, __ATOMIC_RELAXED);
+    else __atomic_fetch_add(&m->refcount, 1, __ATOMIC_SEQ_CST);
+    if (m->ldr) {
+        auto count = [m]() -> LONG {
+            if (__atomic_load_n(&m->pinned, __ATOMIC_RELAXED) || (!m->builtin && m == tt_main_module)) return -1;
+            int n = __atomic_load_n(&m->refcount, __ATOMIC_RELAXED);
+            return n > 0 ? n : 0;
+        };
+        for (LONG n = count(), again;; n = again) {
+            if (!m->builtin) {
+                __atomic_store_n(&m->ldr->LoadCount, (USHORT)(n < 0 || n > 0xFFFF ? 0xFFFF : n), __ATOMIC_RELEASE);
+                __atomic_store_n(&m->ldr->ReferenceCount, n < 0 ? 1u : (ULONG)n, __ATOMIC_RELEASE);
+            }
+            if (m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->LoadCount, n, __ATOMIC_RELEASE);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if ((again = count()) == n) break;
+        }
+    }
+    return ST_SUCCESS;
 }
 namespace tt_loader {
 void *module_base_by_addr(const void *addr);
@@ -108,6 +131,7 @@ extern uint8_t *tt_current_peb(void);
 static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI *cb)(LDR_DATA_TABLE_ENTRY *, void *, BOOLEAN *), void *ctx)
 {
     if (reserved || !cb) return ST_INVALID_PARAMETER;
+    if (!tt_code_callable((const void *)cb)) return ST_ACCESS_VIOLATION;
     tt::UnwindLock l(tt_loader_lock);   /* (bug: an exception that left cb kept the lock, every other thread's next loader call hung) */
     uint8_t *peb = tt_current_peb();
     void *ldr_raw = nullptr;
@@ -131,13 +155,18 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
         }
     }
     BOOLEAN stop = FALSE;
+    NTSTATUS ret = ST_SUCCESS;
     auto done = [](void *p) { walk *w = (walk *)p; tt_loader::release_snapshot(w->pinned, w->rel0); delete w; };
     {
         tt::UnwindUndo on_unwind(w, done);
-        for (LDR_DATA_TABLE_ENTRY *d : w->all) { tt::AppCall app; cb(d, ctx, &stop); if (stop) break; }
+        for (LDR_DATA_TABLE_ENTRY *d : w->all) {
+            if (!tt_code_callable((const void *)cb)) { ret = ST_ACCESS_VIOLATION; break; }
+            { tt::AppCall app; cb(d, ctx, &stop); }
+            if (stop) break;
+        }
     }
     done(w);
-    return ST_SUCCESS;
+    return ret;
 }
 /* RTL_PROCESS_MODULES { NumberOfModules; RTL_PROCESS_MODULE_INFORMATION Modules[] } */
 struct RTL_PROCESS_MODULE_INFORMATION_ {
@@ -737,13 +766,13 @@ bool read_file_cstr(const tt_pe_view &pe, uint32_t rva, std::string *out, size_t
     return true;
 }
 
-void walk_pe_imports(const tt_pe_view &pe, void (WINAPI *cb)(void *, const char *), void *cb_param,
-                     std::vector<std::string> *dlls_out, std::vector<std::pair<std::string, std::string>> *pairs_out)
+NTSTATUS walk_pe_imports(const tt_pe_view &pe, void (WINAPI *cb)(void *, const char *), void *cb_param,
+                         std::vector<std::string> *dlls_out, std::vector<std::pair<std::string, std::string>> *pairs_out)
 {
     uint32_t imp_rva = 0, imp_sz = 0;
-    if (!tt_pe_dir(&pe, 1u, &imp_rva, &imp_sz) || !imp_rva || !imp_sz) return;
+    if (!tt_pe_dir(&pe, 1u, &imp_rva, &imp_sz) || !imp_rva || !imp_sz) return ST_SUCCESS;
     size_t imp_off = tt_pe_rva_to_off(&pe, imp_rva, 0u);
-    if (imp_off == TT_PE_NO_OFF) return;
+    if (imp_off == TT_PE_NO_OFF) return ST_SUCCESS;
     constexpr size_t kMaxDescs = 4096;
     for (size_t idx = 0; idx < kMaxDescs; idx++) {
         size_t d_off = 0;
@@ -758,8 +787,18 @@ void walk_pe_imports(const tt_pe_view &pe, void (WINAPI *cb)(void *, const char 
         if (!name_rva || !read_file_cstr(pe, name_rva, &dll_name)) continue;
         if (dlls_out) dlls_out->push_back(dll_name);
         if (cb) {
-            tt::AppCall app;
-            cb(cb_param, dll_name.c_str());
+            if (!tt_code_callable((const void *)cb)) return ST_ACCESS_VIOLATION;
+            size_t nsz = dll_name.size() + 1;
+            char *gname = (char *)tt_heap_alloc(nsz, false);
+            if (!gname) return ST_NO_MEMORY;
+            memcpy(gname, dll_name.c_str(), nsz);
+            if (!pairs_out) { dll_name.clear(); dll_name.shrink_to_fit(); }
+            {
+                tt::UnwindUndo gname_undo(gname, [](void *p) { tt_heap_free(p); });
+                tt::AppCall app;
+                cb(cb_param, gname);
+            }
+            tt_heap_free(gname);
         }
         if (pairs_out) {
             uint32_t thunk_rva = oft ? oft : ft;
@@ -805,6 +844,7 @@ void walk_pe_imports(const tt_pe_view &pe, void (WINAPI *cb)(void *, const char 
             }
         }
     }
+    return ST_SUCCESS;
 }
 
 struct LDR_IMPORT_CALLBACK_INFO_ {
@@ -832,15 +872,22 @@ NTSTATUS verify_image_checksum_impl(HANDLE file, void (WINAPI *cb)(void *, const
 {
     NTSTATUS pst = 0;
     if (chars_out && !tt_probe_write_range(chars_out, sizeof(USHORT), &pst)) return pst;
-    MappedRegularFile mf;
-    if (NTSTATUS st = map_regular_file_handle(file, &mf)) return st;
+    if (cb && !tt_code_callable((const void *)cb)) return ST_ACCESS_VIOLATION;
+    auto *mf = new (std::nothrow) MappedRegularFile();
+    if (!mf) return ST_NO_MEMORY;
+    if (NTSTATUS st = map_regular_file_handle(file, mf)) { delete mf; return st; }
     tt_pe_view pe{};
-    if (!parse_pe_buffer(mf.data, mf.size, &pe)) return ST_INVALID_IMAGE_FORMAT;
+    if (!parse_pe_buffer(mf->data, mf->size, &pe)) { delete mf; return ST_INVALID_IMAGE_FORMAT; }
     if (chars_out) *chars_out = pe.characteristics;
     uint32_t computed = compute_pe_checksum(pe);
-    if (pe.checksum != computed) return ST_IMAGE_CHECKSUM_MISMATCH;
-    if (cb) walk_pe_imports(pe, cb, cb_param, nullptr, nullptr);
-    return ST_SUCCESS;
+    if (pe.checksum != computed) { delete mf; return ST_IMAGE_CHECKSUM_MISMATCH; }
+    NTSTATUS ret = ST_SUCCESS;
+    if (cb) {
+        tt::UnwindUndo mf_undo(mf, [](void *p) { delete static_cast<MappedRegularFile *>(p); });
+        ret = walk_pe_imports(pe, cb, cb_param, nullptr, nullptr);
+    }
+    delete mf;
+    return ret;
 }
 
 } // namespace
@@ -1226,8 +1273,7 @@ void free_alt_mod(HMODULE alt)
 {
     if (!alt) return;
     KeepLastError keep;
-    API(fl, "kernel32", FreeLibrary, BOOL (WINAPI *FreeLibrary_t)(HMODULE));
-    if (fl) fl(alt);
+    tt_free_library(alt);
 }
 
 std::u16string langid_to_folder(USHORT lid)
@@ -2004,6 +2050,9 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleByName(const UNICODE_STRING *base_name,
         if (fu.Length) q = full_name;
     }
     if (!q) return ST_INVALID_PARAMETER;
+    static void *s_ldhe = nullptr;
+    if (void *hfn = tt_ntdll_hooked(&s_ldhe, "LdrGetDllHandleEx"))
+        return tt_ntdll_call5(hfn, 1u /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT */, 0, 0, (uintptr_t)q, (uintptr_t)dll_handle);
     API(fn, "ntdll", LdrGetDllHandleEx, WINAPI NTSTATUS (*LdrGetDllHandleEx_t)(ULONG, const WCHAR *, ULONG *, const UNICODE_STRING *, HMODULE *));
     return fn ? fn(1 /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT */, nullptr, nullptr, q, dll_handle) : ST_DLL_NOT_FOUND;
 }
@@ -2147,21 +2196,48 @@ static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const c
     if (!dbuf.read(dll_name, dlen)) return ST_ACCESS_VIOLATION;
     dbuf.p[dlen] = 0;
     tt::guest_array<char, 256> pbuf(by_ord ? 1 : plen + 1);
-    const char *proc_arg = proc_name;
     if (!by_ord) {
         if (!pbuf.p) return ST_NO_MEMORY;
         if (!pbuf.read(proc_name, plen)) return ST_ACCESS_VIOLATION;
         pbuf.p[plen] = 0;
-        proc_arg = pbuf.p;
     }
-    API(gmh, "kernel32", GetModuleHandleA, WINAPI HMODULE (*GetModuleHandleA_t)(const char *));
-    API(gpa, "kernel32", GetProcAddress, WINAPI void *(*GetProcAddress_t)(HMODULE, const char *));
-    if (gmh && gpa) {
-        if (HMODULE m = gmh(dbuf.p)) {
-            if (gpa(m, proc_arg)) return ST_SUCCESS;
-        }
+    std::u16string wdll;
+    if (!tt_acp_to_u16(dbuf.p, wdll)) return ST_NO_MEMORY;
+    if (wdll.size() >= 0x7FFFu) return ST_PROCEDURE_NOT_FOUND_;
+    struct DelayAnsiStr { USHORT Length; USHORT MaximumLength; char *Buffer; };
+    struct DelayScratch {
+        UNICODE_STRING dll_us;
+        DelayAnsiStr proc_as;
+        HMODULE mod;
+        void *proc;
+    };
+    size_t wbytes = (wdll.size() + 1) * sizeof(WCHAR);
+    size_t pbytes = by_ord ? 1 : (plen + 1);
+    auto *sc = (DelayScratch *)tt_heap_alloc(sizeof(DelayScratch) + wbytes + pbytes, true);
+    if (!sc) return ST_NO_MEMORY;
+    WCHAR *wbuf = (WCHAR *)(sc + 1);
+    memcpy(wbuf, wdll.c_str(), wbytes);
+    sc->dll_us.Length = (USHORT)(wdll.size() * sizeof(WCHAR));
+    sc->dll_us.MaximumLength = (USHORT)wbytes;
+    sc->dll_us.Buffer = wbuf;
+    if (!by_ord) {
+        char *abuf = (char *)wbuf + wbytes;
+        memcpy(abuf, pbuf.p, plen + 1);
+        sc->proc_as.Length = (USHORT)plen;
+        sc->proc_as.MaximumLength = (USHORT)(plen + 1);
+        sc->proc_as.Buffer = abuf;
     }
-    return ST_PROCEDURE_NOT_FOUND_;
+    API(ldhe, "ntdll", LdrGetDllHandleEx, WINAPI NTSTATUS (*LdrGetDllHandleEx_t)(ULONG, const WCHAR *, ULONG *, const UNICODE_STRING *, HMODULE *));
+    API(lgpa, "ntdll", LdrGetProcedureAddressForCaller, WINAPI NTSTATUS (*LdrGetProcedureAddressForCaller_t)(HMODULE, const DelayAnsiStr *, ULONG, void **, ULONG, void *));
+    NTSTATUS res = ST_PROCEDURE_NOT_FOUND_;
+    if (ldhe && lgpa && ldhe(1u /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT */, nullptr, nullptr, &sc->dll_us, &sc->mod) >= 0 && sc->mod) {
+        ULONG ord = by_ord ? (ULONG)((uintptr_t)proc_name & 0xFFFFu) : 0u;
+        NTSTATUS pst = lgpa(sc->mod, by_ord ? nullptr : &sc->proc_as,
+                            ord, &sc->proc, 0u, __builtin_return_address(0));
+        if (pst >= 0 && sc->proc) res = ST_SUCCESS;
+    }
+    tt_heap_free(sc);
+    return res;
 }
 
 static WINAPI NTSTATUS tt_LdrResolveDelayLoadsFromDll(HMODULE parent_base, const char *target_dll, ULONG flags)

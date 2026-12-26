@@ -24,6 +24,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "joystick.h"
+#include "util/code_ptr.h"
 #include "util/crc32.h"
 #include "util/fd_io.h"
 #include "util/guest_probe.h"
@@ -1335,7 +1336,7 @@ public:
     }
     HRESULT WINAPI EnumObjects(enum_objects_cb<C> cb, void *ctx, DWORD flags) override
     {
-        if (!cb) return DIERR_INVALIDPARAM;
+        if (!cb || !tt_code_callable((const void *)cb)) return DIERR_INVALIDPARAM;
         tt::GuestScratch<DIDEVICEOBJECTINSTANCE_T<C>> o;
         if (!o) return DIERR_OUTOFMEMORY;
         this->AddRef();
@@ -1343,6 +1344,7 @@ public:
         tt::UnwindUndo o_undo(o.heap ? (void *)o.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         std::vector<dobj> snapshot;
         pthread_mutex_lock(&v_->lock); snapshot = v_->objs; pthread_mutex_unlock(&v_->lock);
+        HRESULT hr = DI_OK;
         for (const dobj &ob : snapshot) {
             DWORD t = flags & 0xFF;
             if (t && !(t & ob.type & 0xFF)) continue;
@@ -1350,6 +1352,7 @@ public:
             if ((flags & DIDFT_FFEFFECTTRIGGER) && !(ob.type & DIDFT_FFEFFECTTRIGGER)) continue;
             DWORD inst = instance_of(flags);
             if ((flags & DIDFT_ANYINSTANCE) && inst != 0xFFFF && inst != instance_of(ob.type)) continue;
+            if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; break; }
             fill_obj(o.get(), ob, sizeof(*o.get()));
             BOOL cont;
             { tt::AppCall app; cont = cb(o.get(), ctx); }
@@ -1358,7 +1361,7 @@ public:
         o_undo.end();
         self_undo.end();
         this->Release();
-        return DI_OK;
+        return hr;
     }
     /* property header validation and object lookup; returns the object index, -1 for the device, or an error via hr */
     int prop_target(const DIPROPHEADER_ *h, DWORD size, HRESULT *hr)
@@ -2106,7 +2109,7 @@ public:
     HRESULT WINAPI SendForceFeedbackCommand(DWORD cmd) override;
     HRESULT WINAPI EnumCreatedEffectObjects(BOOL (WINAPI *cb)(IDirectInputEffect *, void *), void *ctx, DWORD flags) override
     {
-        if (!cb || flags) return DIERR_INVALIDPARAM;
+        if (!cb || !tt_code_callable((const void *)cb) || flags) return DIERR_INVALIDPARAM;
         struct EffEnumState {
             std::vector<Effect *> list;
             size_t idx = 0;
@@ -2124,20 +2127,24 @@ public:
         for (Effect *e : v_->effects) if (e->try_addref()) st->list.push_back(e);
         pthread_mutex_unlock(&v_->lock);
         tt::UnwindUndo undo(st, EffEnumState::drop);
+        HRESULT hr = DI_OK;
         bool stop = false;
         while (st->idx < st->list.size()) {
             Effect *e = st->list[st->idx];
             if (!stop) {
-                BOOL cont;
-                { tt::AppCall app; cont = cb(e, ctx); }
-                if (cont == DIENUM_STOP) stop = true;
+                if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; stop = true; }
+                else {
+                    BOOL cont;
+                    { tt::AppCall app; cont = cb(e, ctx); }
+                    if (cont == DIENUM_STOP) stop = true;
+                }
             }
             st->idx++;
             e->Release();
         }
         undo.end();
         delete st;
-        return DI_OK;
+        return hr;
     }
     HRESULT WINAPI Escape(DIEFFESCAPE_ *) override { return DIERR_UNSUPPORTED; }
     HRESULT WINAPI TT_NOSP Poll() override
@@ -2818,7 +2825,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::CreateEffect(const GUID *g, const 
 }
 template <class C> HRESULT WINAPI DeviceT<C>::EnumEffects(enum_effects_cb<C> cb, void *ctx, DWORD type)
 {
-    if (!cb) return DIERR_INVALIDPARAM;
+    if (!cb || !tt_code_callable((const void *)cb)) return DIERR_INVALIDPARAM;
     if (!v_->d.ff) return DI_OK;
     tt::GuestScratch<DIEFFECTINFO_T<C>> info;
     if (!info) return DIERR_OUTOFMEMORY;
@@ -2826,10 +2833,12 @@ template <class C> HRESULT WINAPI DeviceT<C>::EnumEffects(enum_effects_cb<C> cb,
     tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DeviceT<C> *>(p)->Release(); });
     tt::UnwindUndo info_undo(info.heap ? (void *)info.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     DWORD want = type & 0xFF;
+    HRESULT hr = DI_OK;
     for (size_t k = 0; k < sizeof effect_kinds / sizeof *effect_kinds; k++) {
         if (!kind_supported(v_->d.info, (int)k)) continue;
         if (want && want != 0xFF && want != effect_kinds[k].type) continue;
         if (GetEffectInfo((info->dwSize = sizeof(*info.get()), info.get()), effect_kinds[k].guid)) continue;
+        if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; break; }
         BOOL cont;
         { tt::AppCall app; cont = cb(info.get(), ctx); }
         if (cont == DIENUM_STOP) break;
@@ -2837,7 +2846,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::EnumEffects(enum_effects_cb<C> cb,
     info_undo.end();
     self_undo.end();
     this->Release();
-    return DI_OK;
+    return hr;
 }
 template <class C> HRESULT WINAPI DeviceT<C>::GetEffectInfo(DIEFFECTINFO_T<C> *info, const GUID *g)
 {
@@ -3027,7 +3036,7 @@ public:
     }
     HRESULT enum_devices(DWORD type, enum_devices_cb<C> cb, void *ctx, DWORD flags, bool di8)
     {
-        if (!cb) return DIERR_INVALIDPARAM;
+        if (!cb || !tt_code_callable((const void *)cb)) return DIERR_INVALIDPARAM;
         if (di8 && ((type > DI8DEVCLASS_GAMECTRL && type < DI8DEVTYPE_DEVICE) || type > DI8DEVTYPE_SUPPLEMENTAL)) return DIERR_INVALIDPARAM;
         if (!di8 && type > DIDEVTYPE_JOYSTICK) return DIERR_INVALIDPARAM;
         if (flags & ~(DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK | DIEDFL_INCLUDEALIASES | DIEDFL_INCLUDEPHANTOMS | DIEDFL_INCLUDEHIDDEN)) return DIERR_INVALIDPARAM;
@@ -3038,9 +3047,11 @@ public:
         this->AddRef();
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<DInputBase *>(p)->Release(); });
         tt::UnwindUndo inst_undo(inst.heap ? (void *)inst.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        HRESULT hr = DI_OK;
         for (const dev_desc &d : all_devices()) {
             if (di8 ? !type_matches8(d, type) : !type_matches7(d, type)) continue;
             if ((flags & DIEDFL_FORCEFEEDBACK) && !d.ff) continue;
+            if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; break; }
             DWORD isz = (!di8 && s_->version < 0x500) ? devinst_dx3<C>() : (DWORD)sizeof(*inst.get());
             DeviceT<C>::fill_instance(inst.get(), isz, d, di8 ? 0x800 : s_->version);
             BOOL cont;
@@ -3050,7 +3061,7 @@ public:
         inst_undo.end();
         self_undo.end();
         this->Release();
-        return DI_OK;
+        return hr;
     }
     HRESULT device_status(const GUID *g)
     {
@@ -3117,7 +3128,7 @@ public:
     {
         using cb_t = BOOL (WINAPI *)(const DIDEVICEINSTANCE_T<C> *, IDirectInputDevice8T<C> *, DWORD, DWORD, void *);
         auto cb = (cb_t)cb_void;
-        if (!af_void || !cb) return DIERR_INVALIDPARAM;
+        if (!af_void || !cb || !tt_code_callable((const void *)cb)) return DIERR_INVALIDPARAM;
         if (flags & ~DIEDBSFL_VALID) return DIERR_INVALIDPARAM;
         NTSTATUS pst = 0;
         DIACTIONFORMAT_T<C> af_snap;
@@ -3147,7 +3158,9 @@ public:
         tt::GuestScratch<DIDEVICEINSTANCE_T<C>> inst;
         if (!inst) return DIERR_OUTOFMEMORY;
         tt::UnwindUndo inst_undo(inst.heap ? (void *)inst.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        HRESULT hr = DI_OK;
         for (size_t i = 0; i < matched.size(); i++) {
+            if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; break; }
             const dev_desc &d = matched[i];
             DeviceT<C>::fill_instance(inst.get(), (DWORD)sizeof(*inst.get()), d, 0x800);
             Device *v = make_device(d, 0x800);
@@ -3164,7 +3177,7 @@ public:
             if (cont == DIENUM_STOP) break;
         }
         inst_undo.end();
-        return DI_OK;
+        return hr;
     }
     HRESULT WINAPI ConfigureDevices(void *, void *, DWORD, void *) override { return DIERR_UNSUPPORTED; }
 };
@@ -3546,7 +3559,7 @@ public:
     HRESULT WINAPI SendNotify() override { return DIERR_NOTACQUIRED; }
     HRESULT WINAPI EnumTypes(BOOL (WINAPI *cb)(const WCHAR *, void *), void *ctx) override
     {
-        if (!cb) return DIERR_INVALIDPARAM;
+        if (!cb || !tt_code_callable((const void *)cb)) return DIERR_INVALIDPARAM;
         struct TypeBuf { WCHAR t[256]; };
         tt::GuestScratch<TypeBuf> tb;
         if (!tb) return DIERR_OUTOFMEMORY;
@@ -3554,6 +3567,7 @@ public:
         tt_joy_list_buf js(16);
         std::vector<std::u16string> seen;
         seen.reserve((size_t)js.n);
+        HRESULT hr = DI_OK;
         for (int i = 0; i < js.n; i++) {
             joy_type_name(js[i], tb->t);
             bool dup = false;
@@ -3561,13 +3575,14 @@ public:
                 if (wcs_ieq((const WCHAR *)prev.c_str(), tb->t)) { dup = true; break; }
             }
             if (dup) continue;
+            if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; break; }
             seen.emplace_back((const char16_t *)tb->t);
             BOOL cont;
             { tt::AppCall app; cont = cb(tb->t, ctx); }
             if (cont == DIENUM_STOP) break;
         }
         tb_undo.end();
-        return DI_OK;
+        return hr;
     }
     HRESULT WINAPI GetTypeInfo(const WCHAR *type, DIJOYTYPEINFO_ *info, DWORD flags) override
     {

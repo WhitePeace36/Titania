@@ -15553,3 +15553,12 @@ src/crypt32_ext.cpp                  ^test_h16_condwait_1440\b
 src/ws2_32_dns.cpp                   ^test_h16_condwait_1440\b
 src/msacm.cpp                        ^test_h16_condwait_1440\b
 tests/test_h16_condwait_1440.c       ^test_h16_condwait_1440\b
+# test_h16_rawcb_1440: SIB-H16CB2-1/4/5/8, hook-chain ntdll_ldr, H16P-1/2 misc, SIB-H16CB-4/30 d2d1_target
+src/ntdll_ldr.cpp                    ^test_h16_rawcb_1440\b
+src/dinput.cpp                       ^test_h16_rawcb_1440\b
+src/ntdll_proc_rtl.cpp               ^test_h16_rawcb_1440\b
+src/kernel32_win10_txf.cpp           ^test_h16_rawcb_1440\b
+src/kernelbase_nls_ext.cpp           ^test_h16_rawcb_1440\b
+src/misc.cpp                         ^test_h16_rawcb_1440\b
+src/d2d1_target.cpp                  ^test_h16_rawcb_1440\b
+tests/test_h16_rawcb_1440.c          ^test_h16_rawcb_1440\b

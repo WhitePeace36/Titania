@@ -2388,7 +2388,7 @@ static WINAPI BOOL tt_NlsDispatchAnsiEnumProc(DWORD lcid, void *lpEnumProc, DWOR
 {
     (void)lcid;
     (void)dwFlags;
-    if (!lpEnumProc || !lpString1) {
+    if (!lpEnumProc || !tt_code_callable(lpEnumProc) || !lpString1) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

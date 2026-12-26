@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "frame_trace.h"
+#include "util/code_ptr.h"
 #include "util/wow64_mirror.h"
 #include "util/win_id.h"
 #include "util/guest_copy.h"
@@ -435,16 +436,25 @@ bool is_valid_heap_handle(HANDLE heap)
 static WINAPI NTSTATUS tt_RtlEnumProcessHeaps(NTSTATUS (WINAPI *enum_routine)(HANDLE, void *), void *param)
 {
     if (!enum_routine) return ST_INVALID_PARAMETER;
-    std::vector<HANDLE> hs = snapshot_process_heaps();
-    for (HANDLE h : hs) {
-        NTSTATUS st;
-        {
-            tt::AppCall app;
-            st = enum_routine(h, param);
+    if (!tt_code_callable((const void *)enum_routine)) return ST_ACCESS_VIOLATION;
+    auto *hs = new (std::nothrow) std::vector<HANDLE>(snapshot_process_heaps());
+    if (!hs) return ST_NO_MEMORY;
+    auto drop = [](void *p) { delete static_cast<std::vector<HANDLE> *>(p); };
+    NTSTATUS ret = ST_SUCCESS;
+    {
+        tt::UnwindUndo undo(hs, drop);
+        for (HANDLE h : *hs) {
+            if (!tt_code_callable((const void *)enum_routine)) { ret = ST_ACCESS_VIOLATION; break; }
+            NTSTATUS st;
+            {
+                tt::AppCall app;
+                st = enum_routine(h, param);
+            }
+            if (st != ST_SUCCESS) { ret = st; break; }
         }
-        if (st != ST_SUCCESS) return st;
     }
-    return ST_SUCCESS;
+    drop(hs);
+    return ret;
 }
 
 static WINAPI BOOLEAN tt_RtlValidateProcessHeaps(void)
@@ -762,7 +772,7 @@ std::vector<SecureMemCbEntry> g_sec_mem_cbs;
 
 NTSTATUS tt_secure_mem_cache_register(void *callback, bool returns_boolean)
 {
-    if (!callback) return ST_INVALID_PARAMETER;
+    if (!callback || !tt_code_callable(callback)) return ST_INVALID_PARAMETER;
     tt::ScopedLock l(g_sec_mem_lock);
     for (SecureMemCbEntry &existing : g_sec_mem_cbs) {
         if (existing.cb == callback) {
@@ -794,30 +804,37 @@ bool tt_secure_mem_cache_deregister(void *callback)
 
 static WINAPI BOOLEAN tt_RtlFlushSecureMemoryCache(void *addr, SIZE_T len)
 {
-    std::vector<SecureMemCbEntry> snap;
+    auto *snap = new (std::nothrow) std::vector<SecureMemCbEntry>();
+    if (!snap) return FALSE;
     {
         tt::ScopedLock l(g_sec_mem_lock);
-        snap = g_sec_mem_cbs;
+        *snap = g_sec_mem_cbs;
     }
-    if (snap.empty()) return FALSE;
+    if (snap->empty()) { delete snap; return FALSE; }
+    auto drop = [](void *p) { delete static_cast<std::vector<SecureMemCbEntry> *>(p); };
     bool any_flushed = false;
-    for (const SecureMemCbEntry &entry : snap) {
-        if (entry.returns_boolean) {
-            BOOLEAN ok = FALSE;
-            {
-                tt::AppCall app;
-                ok = ((SECURE_MEM_BOOL_CB)entry.cb)(addr, len);
+    {
+        tt::UnwindUndo undo(snap, drop);
+        for (const SecureMemCbEntry &entry : *snap) {
+            if (!tt_code_callable(entry.cb)) continue;
+            if (entry.returns_boolean) {
+                BOOLEAN ok = FALSE;
+                {
+                    tt::AppCall app;
+                    ok = ((SECURE_MEM_BOOL_CB)entry.cb)(addr, len);
+                }
+                if (ok != 0) any_flushed = true;
+            } else {
+                NTSTATUS r = ST_UNSUCCESSFUL;
+                {
+                    tt::AppCall app;
+                    r = ((SECURE_MEM_CB)entry.cb)(addr, len);
+                }
+                if (r >= 0) any_flushed = true; /* NT_SUCCESS(r) */
             }
-            if (ok != 0) any_flushed = true;
-        } else {
-            NTSTATUS r = ST_UNSUCCESSFUL;
-            {
-                tt::AppCall app;
-                r = ((SECURE_MEM_CB)entry.cb)(addr, len);
-            }
-            if (r >= 0) any_flushed = true; /* NT_SUCCESS(r) */
         }
     }
+    drop(snap);
     return any_flushed ? TRUE : FALSE;
 }
 
