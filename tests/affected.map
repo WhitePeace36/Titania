@@ -15514,3 +15514,8 @@ src/mshtml_events.cpp                ^test_h16l_dom_1440\b
 src/mshtml_location.cpp              ^test_h16l_dom_1440\b
 src/mshtml_xhr.cpp                   ^test_h16l_dom_1440\b
 tests/test_h16l_dom_1440.c           ^test_h16l_dom_1440\b
+# test_h16l_web_1440: Hunt-16 P5B Web/MSHTML/Script (H16L-16,17,19,20,21,22,23)
+tests/test_h16l_web_1440.c      ^test_h16l_web_1440\b
+src/p2_web_ifaces.cpp           ^test_h16l_web_1440\b
+src/p2_web_mshtml_classes.cpp   ^test_h16l_web_1440\b
+src/p2_web_script_classes.cpp   ^test_h16l_web_1440\b

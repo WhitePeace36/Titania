@@ -30,6 +30,7 @@
 #include "util/k32_alloc.h"
 #include "util/lru_map.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/fnv1a.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
@@ -380,13 +381,134 @@ static inline HRESULT guest_qi_checked(T *p, const GUID &iid, void **out, size_t
     return hr;
 }
 
+static void free_guest_heap_s(void *p)
+{
+    if (p) tt_heap_free(p);
+}
+
+static void *stage_guest_bytes_s(tt::CallRefs &refs, const void *src, size_t n)
+{
+    void *p = tt_heap_alloc(n ? n : 1, false);
+    if (!p) return nullptr;
+    if (n && src) memcpy(p, src, n);
+    refs.hold(p, free_guest_heap_s);
+    return p;
+}
+
+static WCHAR *stage_guest_wstr_s(tt::CallRefs &refs, const std::u16string &s)
+{
+    size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+    WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!p) return nullptr;
+    if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+    p[s.size()] = 0;
+    refs.hold(p, free_guest_heap_s);
+    return p;
+}
+
+static WCHAR *stage_guest_wstr_s(tt::CallRefs &refs, const WCHAR *s)
+{
+    size_t len = 0;
+    if (s) while (s[len]) len++;
+    size_t bytes = (len + 1) * sizeof(WCHAR);
+    WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!p) return nullptr;
+    if (len) memcpy(p, s, len * sizeof(WCHAR));
+    p[len] = 0;
+    refs.hold(p, free_guest_heap_s);
+    return p;
+}
+
+struct GuestSliceS {
+    const WCHAR *p = nullptr;
+    int32_t n = 0;
+    bool eq(const std::u16string &s) const
+    {
+        return (size_t)n == s.size() && (n == 0 || (p && memcmp(p, s.data(), (size_t)n * sizeof(WCHAR)) == 0));
+    }
+};
+
+/* Immutable guest-heap bump arena: pointers stay valid until owner destruction (eliminates concurrent UAF). */
+class GuestWStrArenaS {
+    std::vector<WCHAR *> slabs_;
+    WCHAR *cur_ = nullptr;
+    size_t used_ = 0;
+    size_t cap_ = 0;
+    WCHAR *empty_slot_ = nullptr;
+public:
+    GuestWStrArenaS() = default;
+    ~GuestWStrArenaS()
+    {
+        for (WCHAR *s : slabs_) tt_heap_free(s);
+    }
+    GuestWStrArenaS(const GuestWStrArenaS &) = delete;
+    GuestWStrArenaS &operator=(const GuestWStrArenaS &) = delete;
+
+    const WCHAR *intern(const std::u16string &s)
+    {
+        if (s.empty() && empty_slot_) return empty_slot_;
+        size_t need = s.size() + 1;
+        WCHAR *dst = nullptr;
+        if (cur_ && cap_ - used_ >= need) {
+            dst = cur_ + used_;
+            used_ += need;
+        } else {
+            size_t slab_w = need > 4096 ? need : 4096;
+            WCHAR *slab = static_cast<WCHAR *>(tt_heap_alloc(slab_w * sizeof(WCHAR), false));
+            if (!slab) return nullptr;
+            slabs_.push_back(slab);
+            dst = slab;
+            if (need <= 4096) {
+                cur_ = slab;
+                used_ = need;
+                cap_ = slab_w;
+            }
+        }
+        if (!s.empty()) memcpy(dst, s.data(), s.size() * sizeof(WCHAR));
+        dst[s.size()] = 0;
+        if (s.empty() && !empty_slot_) empty_slot_ = dst;
+        return dst;
+    }
+
+    bool intern_slice(const std::u16string &s, GuestSliceS *out)
+    {
+        const WCHAR *p = intern(s);
+        if (!p) return false;
+        out->p = p;
+        out->n = (int32_t)s.size();
+        return true;
+    }
+};
+
+static bool probe_safearray_hdr(const SAFEARRAY *sa, SAFEARRAY *out_hdr, SAFEARRAYBOUND *out_bounds, UINT max_dims)
+{
+    if (!sa || !tt_mem_readable(sa, sizeof(SAFEARRAY))) return false;
+    SAFEARRAY hdr = {};
+    memcpy(&hdr, sa, sizeof(hdr));
+    if (hdr.cDims == 0 || (max_dims && hdr.cDims > max_dims)) return false;
+    size_t extra = 0, desc_sz = 0;
+    if (!tt::checked_mul((size_t)(hdr.cDims - 1u), sizeof(SAFEARRAYBOUND), &extra) ||
+        !tt::checked_add(sizeof(SAFEARRAY), extra, &desc_sz) ||
+        !tt_mem_readable(sa, desc_sz))
+        return false;
+    if (out_hdr) *out_hdr = hdr;
+    if (out_bounds) memcpy(out_bounds, sa->rgsabound, (size_t)hdr.cDims * sizeof(SAFEARRAYBOUND));
+    return true;
+}
+
 static inline HRESULT guest_disp_get_id(IDispatch *disp, const WCHAR *name, LCID lcid, DISPID *pid)
 {
     if (!disp || !probe_com_vtable(disp, 7)) return E_FAIL;
-    static constexpr GUID kNull{};
-    WCHAR *wn = const_cast<WCHAR *>(name);
+    tt::CallRefs refs;
+    WCHAR *gn = stage_guest_wstr_s(refs, name);
+    if (!gn) return E_OUTOFMEMORY;
+    tt::GuestScratch<GUID> gnull;
+    if (!gnull) return E_OUTOFMEMORY;
+    tt::GuestScratch<WCHAR *> gwn;
+    if (!gwn) return E_OUTOFMEMORY;
+    *gwn.get() = gn;
     tt::AppCall app;
-    return disp->GetIDsOfNames(kNull, &wn, 1, lcid, pid);
+    return disp->GetIDsOfNames(*gnull.get(), gwn.get(), 1, lcid, pid);
 }
 
 static inline HRESULT guest_disp_invoke(IDispatch *disp, DISPID id, LCID lcid, WORD flags,
@@ -11368,12 +11490,14 @@ struct VbsHostRefs {
                 if (r.arr_kind == 2 && args[r.arg].parray == nullptr) {
                     /* Fixed-size array passed ByRef and Erased inside callee: clear elements while keeping bounds */
                     VARIANT cur_v; tt_VariantInit(&cur_v);
+                    SAFEARRAY hdr = {};
+                    SAFEARRAYBOUND raw_bnds[SCRIPT_DIMS_MAX] = {};
                     if (r.owner->ptr->get_member(r.name, &cur_v) && (cur_v.vt & VT_ARRAY) &&
-                        cur_v.parray && tt_mem_readable(cur_v.parray, sizeof(SAFEARRAY)) && cur_v.parray->cDims <= SCRIPT_DIMS_MAX) {
+                        probe_safearray_hdr(cur_v.parray, &hdr, raw_bnds, SCRIPT_DIMS_MAX)) {
                         auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
                         SAFEARRAYBOUND bnds[SCRIPT_DIMS_MAX] = {};
-                        USHORT nd = cur_v.parray->cDims;
-                        for (USHORT d = 0; d < nd; d++) bnds[d] = cur_v.parray->rgsabound[nd - 1 - d];
+                        USHORT nd = hdr.cDims;
+                        for (USHORT d = 0; d < nd; d++) bnds[d] = raw_bnds[nd - 1 - d];
                         SAFEARRAY *sa = sac ? sac(VT_VARIANT, nd, bnds) : nullptr;
                         VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_ARRAY | VT_VARIANT; nv.parray = sa;
                         r.owner->ptr->set_member(r.name, nv, false);
@@ -11819,10 +11943,12 @@ static ComBox<IUnknown> script_fetch_item_unk(const std::shared_ptr<ScriptRuntim
     pthread_mutex_unlock(&st->mu);
     if (existing) return existing;
     if (!found || !allow_lazy || !site_ref || !probe_com_vtable(site_ref->ptr, 11)) return {};
+    tt::CallRefs g_refs;
+    WCHAR *g_name = stage_guest_wstr_s(g_refs, canonical_name);
+    if (!g_name) return {};
     IUnknown *unk = nullptr;
     HRESULT ghr;
-    { tt::AppCall app; ghr = site_ref->ptr->GetItemInfo(reinterpret_cast<const WCHAR *>(canonical_name.c_str()),
-                                                        1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
+    { tt::AppCall app; ghr = site_ref->ptr->GetItemInfo(g_name, 1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
     if (FAILED(ghr) || !unk || !probe_com_ptr(unk)) {
         return {};
     }
@@ -11916,10 +12042,11 @@ static bool script_host_check_ctx_member(const std::shared_ptr<ScriptRuntimeStat
     if (!use_unk && !allow_lazy) return false;
     ComBox<IUnknown> unk;
     if (allow_lazy && (st->is_vbscript || !has_unk) && !ctx_bound && site_ref && probe_com_vtable(site_ref->ptr, 11)) {
+        tt::CallRefs g_refs;
+        WCHAR *g_name = stage_guest_wstr_s(g_refs, canonical_name);
         IUnknown *raw_unk = nullptr;
-        HRESULT ghr;
-        { tt::AppCall app; ghr = site_ref->ptr->GetItemInfo(reinterpret_cast<const WCHAR *>(canonical_name.c_str()),
-                                                            1u /* SCRIPTINFO_IUNKNOWN */, &raw_unk, nullptr); }
+        HRESULT ghr = E_OUTOFMEMORY;
+        if (g_name) { tt::AppCall app; ghr = site_ref->ptr->GetItemInfo(g_name, 1u /* SCRIPTINFO_IUNKNOWN */, &raw_unk, nullptr); }
         if (SUCCEEDED(ghr) && raw_unk && probe_com_ptr(raw_unk)) {
             unk = adopt_com(raw_unk);
             ComBox<IUnknown> old_unk;
@@ -12701,9 +12828,10 @@ static LONG script_double_to_long(double d)
 
 static bool script_sa_is_variant(SAFEARRAY *psa, UINT want_dims)
 {
-    if (!psa || !tt_mem_readable(psa, sizeof(SAFEARRAY))) return false;
-    if (want_dims && psa->cDims != (USHORT)want_dims) return false;
-    return (psa->fFeatures & 0x0800u /* FADF_VARIANT */) != 0;
+    SAFEARRAY hdr = {};
+    if (!probe_safearray_hdr(psa, &hdr, nullptr, 0)) return false;
+    if (want_dims && hdr.cDims != (USHORT)want_dims) return false;
+    return (hdr.fFeatures & 0x0800u /* FADF_VARIANT */) != 0;
 }
 
 static HRESULT script_sa_get_var(SAFEARRAY *psa, VARTYPE arr_vt, std::vector<LONG> &idxs, VARIANT *out)
@@ -22297,12 +22425,18 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         if (col_box) { col.vt = VT_EMPTY; fe_refs.hold(col_box, free_var_box_safe); }
                         const VARIANT &col_arr = col_box ? *col_box : col;
                         valid_col = true;
-                        if (col_arr.parray && tt_mem_readable(col_arr.parray, sizeof(SAFEARRAY)) && (col_arr.parray->fFeatures & 0x0800u /* FADF_VARIANT */) && col_arr.parray->cDims >= 1 && col_arr.parray->pvData) {
+                        SAFEARRAY hdr = {};
+                        if (probe_safearray_hdr(col_arr.parray, &hdr, nullptr, 0) &&
+                            (hdr.fFeatures & 0x0800u /* FADF_VARIANT */) && hdr.pvData) {
                             size_t bytes = sizeof(VARIANT);
                             bool fits = true;
-                            for (USHORT d = 0; d < col_arr.parray->cDims; d++) fits = fits && tt::checked_mul(bytes, (size_t)col_arr.parray->rgsabound[d].cElements, &bytes);
-                            if (fits && bytes && tt_mem_readable(col_arr.parray->pvData, bytes)) {
-                                cells = static_cast<const VARIANT *>(col_arr.parray->pvData);
+                            for (USHORT d = 0; d < hdr.cDims; d++) {
+                                SAFEARRAYBOUND b = {};
+                                memcpy(&b, &col_arr.parray->rgsabound[d], sizeof(b));
+                                fits = fits && tt::checked_mul(bytes, (size_t)b.cElements, &bytes);
+                            }
+                            if (fits && bytes && tt_mem_readable(hdr.pvData, bytes)) {
+                                cells = static_cast<const VARIANT *>(hdr.pvData);
                                 total = bytes / sizeof(VARIANT);
                             }
                         }
@@ -22860,12 +22994,14 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         if (FAILED(ehr)) return ehr;
                     } else {
                         VARIANT new_v; tt_VariantInit(&new_v);
-                        if (owner->dim_arr_kind(vn) == 2 && av.parray && tt_mem_readable(av.parray, sizeof(SAFEARRAY)) && av.parray->cDims <= SCRIPT_DIMS_MAX) {
+                        SAFEARRAY hdr = {};
+                        SAFEARRAYBOUND raw_bnds[SCRIPT_DIMS_MAX] = {};
+                        if (owner->dim_arr_kind(vn) == 2 && probe_safearray_hdr(av.parray, &hdr, raw_bnds, SCRIPT_DIMS_MAX)) {
                             auto sac = lookup_fn<SAFEARRAY *(WINAPI *)(VARTYPE, UINT, SAFEARRAYBOUND *)>("oleaut32", "SafeArrayCreate");
-                            const USHORT nd = av.parray->cDims;
-                            std::vector<SAFEARRAYBOUND> bnds(nd);
-                            for (USHORT d = 0; d < nd; d++) bnds[d] = av.parray->rgsabound[nd - 1 - d];
-                            SAFEARRAY *sa = sac ? sac(VT_VARIANT, nd, bnds.data()) : nullptr;
+                            const USHORT nd = hdr.cDims;
+                            SAFEARRAYBOUND bnds[SCRIPT_DIMS_MAX] = {};
+                            for (USHORT d = 0; d < nd; d++) bnds[d] = raw_bnds[nd - 1 - d];
+                            SAFEARRAY *sa = sac ? sac(VT_VARIANT, nd, bnds) : nullptr;
                             new_v.vt = VT_ARRAY | VT_VARIANT;
                             new_v.parray = sa;
                         } else {
@@ -22990,9 +23126,12 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                                 VARIANT oldv; tt_VariantInit(&oldv);
                                 if (redim_owner->get_member(vn, &oldv) && (oldv.vt & VT_ARRAY) && oldv.parray) {
                                     SAFEARRAY *osa = oldv.parray;
-                                    bool compat = (osa->cDims == (USHORT)dims.size());
+                                    SAFEARRAY hdr = {};
+                                    SAFEARRAYBOUND raw_bnds[SCRIPT_DIMS_MAX] = {};
+                                    bool compat = probe_safearray_hdr(osa, &hdr, raw_bnds, SCRIPT_DIMS_MAX) &&
+                                                  (hdr.cDims == (USHORT)dims.size());
                                     for (size_t di = 0; compat && di + 1 < dims.size(); di++) {
-                                        if (osa->rgsabound[osa->cDims - 1 - di].cElements != bnds[di].cElements)
+                                        if (raw_bnds[hdr.cDims - 1 - di].cElements != bnds[di].cElements)
                                             compat = false;
                                     }
                                     if (!compat) {
@@ -28173,10 +28312,12 @@ public:
         }
         pthread_mutex_unlock(&rt_->mu);
         for (const auto &pnm : persist_names) {
+            WCHAR *gpnm = stage_guest_wstr_s(refs, pnm);
+            if (!gpnm) continue;
             IUnknown *unk = nullptr;
             HRESULT ghr;
-            { tt::AppCall app; ghr = site_p->GetItemInfo(reinterpret_cast<const WCHAR *>(pnm.c_str()),
-                                                            1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
+            { tt::AppCall app; ghr = site_p->GetItemInfo(gpnm, 1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
+            refs.undo(gpnm);
             if (SUCCEEDED(ghr) && unk && probe_com_ptr(unk)) {
                 ComBox<IUnknown> ubox = adopt_com(unk);
                 ComBox<IUnknown> discard;
@@ -28536,10 +28677,12 @@ public:
 
         ComBox<IUnknown> unk_box;
         if ((dwFlags & 0x8u /* SCRIPTITEM_GLOBALMEMBERS */) && probe_com_vtable((*site_holder)->ptr, 11)) {
+            WCHAR *gnm = stage_guest_wstr_s(refs, nm);
+            if (!gnm) return E_OUTOFMEMORY;
             IUnknown *unk = nullptr;
             HRESULT ghr;
-            { tt::AppCall app; ghr = (*site_holder)->ptr->GetItemInfo(reinterpret_cast<const WCHAR *>(nm.c_str()),
-                                                                1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
+            { tt::AppCall app; ghr = (*site_holder)->ptr->GetItemInfo(gnm, 1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr); }
+            refs.undo(gnm);
             if (SUCCEEDED(ghr) && unk && probe_com_ptr(unk)) {
                 unk_box = adopt_com(unk);
             }
@@ -29207,24 +29350,34 @@ public:
                     struct FdGuard { ITypeInfo *t; FUNCDESC *f; };
                     auto *fg = new (std::nothrow) FdGuard{ ti2, bp.lpfuncdesc };
                     if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); ITypeInfo *t = g->t; FUNCDESC *f = g->f; delete g; tt::AppCall app; t->ReleaseFuncDesc(f); });
+                    if (!tt_mem_readable(bp.lpfuncdesc, sizeof(FUNCDESC))) {
+                        if (fg) refs.undo(fg);
+                        else { tt::AppCall app; ti2->ReleaseFuncDesc(bp.lpfuncdesc); }
+                        return E_POINTER;
+                    }
+                    FUNCDESC fd_snap = {};
+                    memcpy(&fd_snap, bp.lpfuncdesc, sizeof(fd_snap));
                     BSTR fn_bstr = nullptr;
                     UINT got = 0;
                     std::u16string fn_nm = nm;
                     HRESULT nhr = E_FAIL;
-                    { tt::AppCall app; nhr = ti2->GetNames(bp.lpfuncdesc->memid, &fn_bstr, 1, &got); }
+                    { tt::AppCall app; nhr = ti2->GetNames(fd_snap.memid, &fn_bstr, 1, &got); }
                     if (SUCCEEDED(nhr) && got > 0 && fn_bstr) {
                         safe_read_wstr(fn_bstr, &fn_nm, true);
                         tt_SysFreeString(fn_bstr);
                     }
-                    LONG nargs = (LONG)bp.lpfuncdesc->cParams + (LONG)bp.lpfuncdesc->cParamsOpt;
-                    bool hret = bp.lpfuncdesc->elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
+                    LONG nargs = (LONG)fd_snap.cParams + (LONG)fd_snap.cParamsOpt;
+                    bool hret = fd_snap.elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
                     if (fg) refs.undo(fg);
                     else { tt::AppCall app; ti2->ReleaseFuncDesc(bp.lpfuncdesc); }
                     refs.undo(ti2);
                     refs.undo(ti);
                     auto *po = get_or_create_proc(fn_nm, nargs, hret);
                     if (!po) return E_OUTOFMEMORY;
-                    *pp = po;
+                    if (!tt_poke(pp, static_cast<IScriptProcedure_ *>(po))) {
+                        po->Release();
+                        return E_POINTER;
+                    }
                     return S_OK;
                 }
                 if (ti2 && probe_com_vtable(ti2, 22)) {
@@ -29242,23 +29395,33 @@ public:
                     struct FdGuard { ITypeInfo *t; FUNCDESC *f; };
                     auto *fg = new (std::nothrow) FdGuard{ ti, fd };
                     if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); ITypeInfo *t = g->t; FUNCDESC *f = g->f; delete g; tt::AppCall app; t->ReleaseFuncDesc(f); });
+                    if (!tt_mem_readable(fd, sizeof(FUNCDESC))) {
+                        if (fg) refs.undo(fg);
+                        else { tt::AppCall app; ti->ReleaseFuncDesc(fd); }
+                        return E_POINTER;
+                    }
+                    FUNCDESC fd_snap = {};
+                    memcpy(&fd_snap, fd, sizeof(fd_snap));
                     BSTR fn_bstr = nullptr;
                     UINT got = 0;
                     std::u16string fn_nm;
                     HRESULT nhr = E_FAIL;
-                    { tt::AppCall app; nhr = ti->GetNames(fd->memid, &fn_bstr, 1, &got); }
+                    { tt::AppCall app; nhr = ti->GetNames(fd_snap.memid, &fn_bstr, 1, &got); }
                     if (SUCCEEDED(nhr) && got > 0 && fn_bstr) {
                         safe_read_wstr(fn_bstr, &fn_nm, true);
                         tt_SysFreeString(fn_bstr);
                     }
-                    LONG nargs = (LONG)fd->cParams + (LONG)fd->cParamsOpt;
-                    bool hret = fd->elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
+                    LONG nargs = (LONG)fd_snap.cParams + (LONG)fd_snap.cParamsOpt;
+                    bool hret = fd_snap.elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
                     if (fg) refs.undo(fg);
                     else { tt::AppCall app; ti->ReleaseFuncDesc(fd); }
                     refs.undo(ti);
                     auto *po = get_or_create_proc(fn_nm, nargs, hret);
                     if (!po) return E_OUTOFMEMORY;
-                    *pp = po;
+                    if (!tt_poke(pp, static_cast<IScriptProcedure_ *>(po))) {
+                        po->Release();
+                        return E_POINTER;
+                    }
                     return S_OK;
                 }
                 return FAILED(hr) ? hr : CTL_E_SUBSCRIPT_RANGE_;
@@ -29330,7 +29493,8 @@ public:
             return E_POINTER;
         SelfPinS<ScriptProcEnum> self_pin(this);
         tt::CallRefs refs;
-        ULONG fetched = 0;
+        std::vector<VARIANT> out;
+        out.reserve(std::min<ULONG>(celt, count_));
         for (ULONG i = 0; i < celt; ++i) {
             UINT idx = 0;
             pthread_mutex_lock(&mu_);
@@ -29347,32 +29511,42 @@ public:
             struct FdGuard { ITypeInfo *t; FUNCDESC *f; };
             auto *fg = new (std::nothrow) FdGuard{ ti_, fd };
             if (fg) refs.hold(fg, [](void *x) { auto *g = static_cast<FdGuard *>(x); ITypeInfo *t = g->t; FUNCDESC *f = g->f; delete g; tt::AppCall app; t->ReleaseFuncDesc(f); });
+            if (!tt_mem_readable(fd, sizeof(FUNCDESC))) {
+                if (fg) refs.undo(fg);
+                else { tt::AppCall app; ti_->ReleaseFuncDesc(fd); }
+                return E_POINTER;
+            }
+            FUNCDESC fd_snap = {};
+            memcpy(&fd_snap, fd, sizeof(fd_snap));
             BSTR fn_bstr = nullptr;
             UINT got = 0;
             std::u16string fn_nm;
             HRESULT nhr = E_FAIL;
-            { tt::AppCall app; nhr = ti_->GetNames(fd->memid, &fn_bstr, 1, &got); }
+            { tt::AppCall app; nhr = ti_->GetNames(fd_snap.memid, &fn_bstr, 1, &got); }
             if (SUCCEEDED(nhr) && got > 0 && fn_bstr) {
                 safe_read_wstr(fn_bstr, &fn_nm, true);
                 tt_SysFreeString(fn_bstr);
             }
-            LONG nargs = (LONG)fd->cParams + (LONG)fd->cParamsOpt;
-            bool hret = fd->elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
+            LONG nargs = (LONG)fd_snap.cParams + (LONG)fd_snap.cParamsOpt;
+            bool hret = fd_snap.elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
             if (fg) refs.undo(fg);
             else { tt::AppCall app; ti_->ReleaseFuncDesc(fd); }
             auto *po = col_->get_or_create_proc(fn_nm, nargs, hret);
-            if (!po) {
-                for (ULONG j = 0; j < fetched; ++j) tt_VariantInit(&rgVar[j]);
-                return E_OUTOFMEMORY;
-            }
+            if (!po) return E_OUTOFMEMORY; /* refs releases all previously created po */
             refs.hold(po, release_com_safe);
-            tt_VariantInit(&rgVar[fetched]);
-            rgVar[fetched].vt = VT_DISPATCH;
-            rgVar[fetched].pdispVal = po;
-            fetched++;
+            VARIANT v; tt_VariantInit(&v);
+            v.vt = VT_DISPATCH;
+            v.pdispVal = po;
+            out.push_back(v);
         }
-        for (ULONG j = 0; j < fetched; ++j) refs.give(rgVar[j].pdispVal);
-        if (pCeltFetched) *pCeltFetched = fetched;
+        ULONG fetched = (ULONG)out.size();
+        if (fetched > 0 && !tt_poke_copy(rgVar, out.data(), fetched * sizeof(VARIANT)))
+            return E_POINTER;
+        if (pCeltFetched && !tt_poke(pCeltFetched, fetched)) {
+            if (fetched > 0) tt_poke_zero(rgVar, fetched * sizeof(VARIANT));
+            return E_POINTER;
+        }
+        for (const auto &v : out) refs.give(v.pdispVal);
         return (fetched == celt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -30247,7 +30421,13 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
             hr = ti->GetTypeAttr(&ta);
         }
         if (SUCCEEDED(hr) && ta) {
-            LONG c = (LONG)ta->cFuncs;
+            if (!tt_mem_readable(ta, sizeof(TYPEATTR))) {
+                { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
+                return E_POINTER;
+            }
+            TYPEATTR ta_snap = {};
+            memcpy(&ta_snap, ta, sizeof(ta_snap));
+            LONG c = (LONG)ta_snap.cFuncs;
             { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
             refs.undo(ti);
             pthread_mutex_lock(&ti_mu_);
@@ -30257,7 +30437,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
                 have_count_ = true;
             }
             pthread_mutex_unlock(&ti_mu_);
-            *plCount = c;
+            if (!tt_poke(plCount, c)) return E_POINTER;
             return S_OK;
         }
     }
@@ -30267,7 +30447,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
         cnt = (LONG)store_->procs.size();
         pthread_mutex_unlock(&store_->mu);
     }
-    *plCount = cnt;
+    if (!tt_poke(plCount, cnt)) return E_POINTER;
     return S_OK;
 }
 
@@ -30287,12 +30467,21 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
             hr = ti->GetTypeAttr(&ta);
         }
         if (SUCCEEDED(hr) && ta) {
-            UINT cnt = ta->cFuncs;
+            if (!tt_mem_readable(ta, sizeof(TYPEATTR))) {
+                { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
+                return E_POINTER;
+            }
+            TYPEATTR ta_snap = {};
+            memcpy(&ta_snap, ta, sizeof(ta_snap));
+            UINT cnt = ta_snap.cFuncs;
             { tt::AppCall app; ti->ReleaseTypeAttr(ta); }
             auto *en = new (std::nothrow) ScriptProcEnum(this, ti, cnt);
             if (!en) return E_OUTOFMEMORY;
             refs.give(ti);
-            *pp = en;
+            if (!tt_poke(pp, static_cast<IUnknown *>(en))) {
+                en->Release();
+                return E_POINTER;
+            }
             return S_OK;
         }
     }
@@ -30308,7 +30497,7 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
         auto *po = get_or_create_proc(p.name, p.num_args, p.has_ret);
         if (!po) {
             for (auto &v : items) tt_VariantClear(&v);
-            *pp = nullptr;
+            tt_poke(pp, (IUnknown *)nullptr);
             return E_OUTOFMEMORY;
         }
         VARIANT v; tt_VariantInit(&v);
@@ -30318,10 +30507,13 @@ HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
     VariantEnum *en = new (std::nothrow) VariantEnum(std::move(items));
     if (!en) {
         for (auto &v : items) tt_VariantClear(&v);
-        *pp = nullptr;
+        tt_poke(pp, (IUnknown *)nullptr);
         return E_OUTOFMEMORY;
     }
-    *pp = en;
+    if (!tt_poke(pp, static_cast<IUnknown *>(en))) {
+        en->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -30504,14 +30696,16 @@ public:
                 refs.hold(eng, release_com_safe);
                 DWORD flags = obj_unk ? 0u : 0x200u /* SCRIPTITEM_CODEONLY */;
                 if (probe_com_vtable(eng, 9)) {
-                    tt::AppCall app;
-                    (void)eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), flags);
+                    WCHAR *gnm = stage_guest_wstr_s(refs, nm);
+                    if (!gnm) return E_OUTOFMEMORY;
+                    { tt::AppCall app; (void)eng->AddNamedItem(gnm, flags); }
+                    refs.undo(gnm);
                 }
                 refs.undo(eng);
             }
         }
+        if (!tt_poke(ppmod, static_cast<IScriptModule_ *>(m))) return E_POINTER;
         refs.give(m);
-        *ppmod = m;
         return S_OK;
     }
 };
@@ -32109,6 +32303,7 @@ public:
     HRESULT WINAPI get_State(LONG *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER;
+        SelfPinS<ScriptControlObj> self_pin(this);
         IActiveScript_ *eng = host_ ? host_->get_engine() : nullptr;
         if (!eng) return E_FAIL;
         tt::CallRefs refs;
@@ -32122,12 +32317,10 @@ public:
         refs.undo(eng);
         if (FAILED(hr)) return hr;
         if (ss == 5 /* SCRIPTSTATE_INITIALIZED */ || ss == 1 /* SCRIPTSTATE_STARTED */) {
-            *v = 0; /* Initialized */
-            return S_OK;
+            return tt_poke(v, (LONG)0) ? S_OK : E_POINTER;
         }
         if (ss == 2 /* SCRIPTSTATE_CONNECTED */) {
-            *v = 1; /* Connected */
-            return S_OK;
+            return tt_poke(v, (LONG)1) ? S_OK : E_POINTER;
         }
         return E_FAIL;
     }
@@ -32594,7 +32787,7 @@ public:
 
 class SAXAttributesObj final : public IMXAttributes_ {
     struct Attr {
-        std::u16string uri, local, qname, type, value;
+        GuestSliceS uri, local, qname, type, value;
     };
 
     class SaxTearOff final : public ISAXAttributes_ {
@@ -32618,17 +32811,12 @@ class SAXAttributesObj final : public IMXAttributes_ {
         {
             bool out_ok = pUrl && pSize && tt_mem_writable(pUrl, sizeof(void *)) && tt_mem_writable(pSize, sizeof(int32_t));
             if (p_->is_v6_ && !out_ok) return E_POINTER;
-            const WCHAR *ptr = nullptr;
-            int32_t sz = 0;
+            GuestSliceS sl{};
             bool in_range = false;
             pthread_mutex_lock(&p_->mu_);
             if (i >= 0 && (size_t)i < p_->attrs_.size()) {
                 in_range = true;
-                if (out_ok) {
-                    const auto &s = p_->attrs_[(size_t)i].uri;
-                    ptr = reinterpret_cast<const WCHAR *>(s.c_str());
-                    sz = (int32_t)s.size();
-                }
+                if (out_ok) sl = p_->attrs_[(size_t)i].uri;
             }
             pthread_mutex_unlock(&p_->mu_);
             if (!in_range) {
@@ -32636,25 +32824,20 @@ class SAXAttributesObj final : public IMXAttributes_ {
                 return E_INVALIDARG;
             }
             if (!out_ok) return E_POINTER;
-            *pUrl = ptr;
-            *pSize = sz;
+            *pUrl = sl.p;
+            *pSize = sl.n;
             return S_OK;
         }
         HRESULT WINAPI getLocalName(int32_t i, const WCHAR **pLn, int32_t *pSize) override
         {
             bool out_ok = pLn && pSize && tt_mem_writable(pLn, sizeof(void *)) && tt_mem_writable(pSize, sizeof(int32_t));
             if (p_->is_v6_ && !out_ok) return E_POINTER;
-            const WCHAR *ptr = nullptr;
-            int32_t sz = 0;
+            GuestSliceS sl{};
             bool in_range = false;
             pthread_mutex_lock(&p_->mu_);
             if (i >= 0 && (size_t)i < p_->attrs_.size()) {
                 in_range = true;
-                if (out_ok) {
-                    const auto &s = p_->attrs_[(size_t)i].local;
-                    ptr = reinterpret_cast<const WCHAR *>(s.c_str());
-                    sz = (int32_t)s.size();
-                }
+                if (out_ok) sl = p_->attrs_[(size_t)i].local;
             }
             pthread_mutex_unlock(&p_->mu_);
             if (!in_range) {
@@ -32662,25 +32845,20 @@ class SAXAttributesObj final : public IMXAttributes_ {
                 return E_INVALIDARG;
             }
             if (!out_ok) return E_POINTER;
-            *pLn = ptr;
-            *pSize = sz;
+            *pLn = sl.p;
+            *pSize = sl.n;
             return S_OK;
         }
         HRESULT WINAPI getQName(int32_t i, const WCHAR **pQn, int32_t *pSize) override
         {
             bool out_ok = pQn && pSize && tt_mem_writable(pQn, sizeof(void *)) && tt_mem_writable(pSize, sizeof(int32_t));
             if (p_->is_v6_ && !out_ok) return E_POINTER;
-            const WCHAR *ptr = nullptr;
-            int32_t sz = 0;
+            GuestSliceS sl{};
             bool in_range = false;
             pthread_mutex_lock(&p_->mu_);
             if (i >= 0 && (size_t)i < p_->attrs_.size()) {
                 in_range = true;
-                if (out_ok) {
-                    const auto &s = p_->attrs_[(size_t)i].qname;
-                    ptr = reinterpret_cast<const WCHAR *>(s.c_str());
-                    sz = (int32_t)s.size();
-                }
+                if (out_ok) sl = p_->attrs_[(size_t)i].qname;
             }
             pthread_mutex_unlock(&p_->mu_);
             if (!in_range) {
@@ -32688,8 +32866,8 @@ class SAXAttributesObj final : public IMXAttributes_ {
                 return E_INVALIDARG;
             }
             if (!out_ok) return E_POINTER;
-            *pQn = ptr;
-            *pSize = sz;
+            *pQn = sl.p;
+            *pSize = sl.n;
             return S_OK;
         }
         HRESULT WINAPI getName(int32_t i, const WCHAR **pUri, int32_t *pUriLen,
@@ -32701,21 +32879,18 @@ class SAXAttributesObj final : public IMXAttributes_ {
             if (pLnLen && !tt_mem_writable(pLnLen, sizeof(int32_t))) return E_POINTER;
             if (pQn && !tt_mem_writable(pQn, sizeof(void *))) return E_POINTER;
             if (pQnLen && !tt_mem_writable(pQnLen, sizeof(int32_t))) return E_POINTER;
-            const WCHAR *u = nullptr, *l = nullptr, *q = nullptr;
-            int32_t ul = 0, ll = 0, ql = 0;
+            GuestSliceS u{}, l{}, q{};
             pthread_mutex_lock(&p_->mu_);
             if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); return E_INVALIDARG; }
             const Attr &a = p_->attrs_[(size_t)i];
-            u = reinterpret_cast<const WCHAR *>(a.uri.c_str()); ul = (int32_t)a.uri.size();
-            l = reinterpret_cast<const WCHAR *>(a.local.c_str()); ll = (int32_t)a.local.size();
-            q = reinterpret_cast<const WCHAR *>(a.qname.c_str()); ql = (int32_t)a.qname.size();
+            u = a.uri; l = a.local; q = a.qname;
             pthread_mutex_unlock(&p_->mu_);
-            if (pUri) *pUri = u;
-            if (pUriLen) *pUriLen = ul;
-            if (pLn) *pLn = l;
-            if (pLnLen) *pLnLen = ll;
-            if (pQn) *pQn = q;
-            if (pQnLen) *pQnLen = ql;
+            if (pUri) *pUri = u.p;
+            if (pUriLen) *pUriLen = u.n;
+            if (pLn) *pLn = l.p;
+            if (pLnLen) *pLnLen = l.n;
+            if (pQn) *pQn = q.p;
+            if (pQnLen) *pQnLen = q.n;
             return S_OK;
         }
         HRESULT WINAPI getIndexFromName(const WCHAR *pUri, int32_t cUri, const WCHAR *pLn, int32_t cLn, int32_t *index) override
@@ -32727,7 +32902,7 @@ class SAXAttributesObj final : public IMXAttributes_ {
             int32_t found = -1;
             pthread_mutex_lock(&p_->mu_);
             for (size_t i = 0; i < p_->attrs_.size(); i++) {
-                if (p_->attrs_[i].uri == u && p_->attrs_[i].local == l) { found = (int32_t)i; break; }
+                if (p_->attrs_[i].uri.eq(u) && p_->attrs_[i].local.eq(l)) { found = (int32_t)i; break; }
             }
             pthread_mutex_unlock(&p_->mu_);
             if (found >= 0) { *index = found; return S_OK; }
@@ -32742,7 +32917,7 @@ class SAXAttributesObj final : public IMXAttributes_ {
             int32_t found = -1;
             pthread_mutex_lock(&p_->mu_);
             for (size_t i = 0; i < p_->attrs_.size(); i++) {
-                if (p_->attrs_[i].qname == q) { found = (int32_t)i; break; }
+                if (p_->attrs_[i].qname.eq(q)) { found = (int32_t)i; break; }
             }
             pthread_mutex_unlock(&p_->mu_);
             if (found >= 0) { *index = found; return S_OK; }
@@ -32751,16 +32926,13 @@ class SAXAttributesObj final : public IMXAttributes_ {
         HRESULT WINAPI getType(int32_t i, const WCHAR **pType, int32_t *pSize) override
         {
             if (!pType || !pSize || !tt_mem_writable(pType, sizeof(void *)) || !tt_mem_writable(pSize, sizeof(int32_t))) return E_POINTER;
-            const WCHAR *ptr = nullptr;
-            int32_t sz = 0;
+            GuestSliceS sl{};
             pthread_mutex_lock(&p_->mu_);
             if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); if (p_->is_v6_) { *pType = nullptr; *pSize = 0; } return E_INVALIDARG; }
-            const auto &s = p_->attrs_[(size_t)i].type;
-            ptr = reinterpret_cast<const WCHAR *>(s.c_str());
-            sz = (int32_t)s.size();
+            sl = p_->attrs_[(size_t)i].type;
             pthread_mutex_unlock(&p_->mu_);
-            *pType = ptr;
-            *pSize = sz;
+            *pType = sl.p;
+            *pSize = sl.n;
             return S_OK;
         }
         HRESULT WINAPI getTypeFromName(const WCHAR *pUri, int32_t nUri, const WCHAR *pLn, int32_t nLn,
@@ -32781,16 +32953,13 @@ class SAXAttributesObj final : public IMXAttributes_ {
         HRESULT WINAPI getValue(int32_t i, const WCHAR **pVal, int32_t *nVal) override
         {
             if (!pVal || !nVal || !tt_mem_writable(pVal, sizeof(void *)) || !tt_mem_writable(nVal, sizeof(int32_t))) return E_POINTER;
-            const WCHAR *ptr = nullptr;
-            int32_t sz = 0;
+            GuestSliceS sl{};
             pthread_mutex_lock(&p_->mu_);
             if (i < 0 || (size_t)i >= p_->attrs_.size()) { pthread_mutex_unlock(&p_->mu_); if (p_->is_v6_) { *pVal = nullptr; *nVal = 0; } return E_INVALIDARG; }
-            const auto &s = p_->attrs_[(size_t)i].value;
-            ptr = reinterpret_cast<const WCHAR *>(s.c_str());
-            sz = (int32_t)s.size();
+            sl = p_->attrs_[(size_t)i].value;
             pthread_mutex_unlock(&p_->mu_);
-            *pVal = ptr;
-            *nVal = sz;
+            *pVal = sl.p;
+            *nVal = sl.n;
             return S_OK;
         }
         HRESULT WINAPI getValueFromName(const WCHAR *pUri, int32_t nUri, const WCHAR *pLn, int32_t nLn,
@@ -32810,14 +32979,26 @@ class SAXAttributesObj final : public IMXAttributes_ {
         }
     };
 
+    struct RawAttr { std::u16string uri, local, qname, type, value; };
+
     LONG refs_ = 1;
     bool reader_owned_ = false;
     bool is_v6_ = false;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    GuestWStrArenaS arena_;
     std::vector<Attr> attrs_;
     SaxTearOff sax_{ this };
     SaxDispExTearOff<SAXAttributesObj> dispex_{ this };
     ~SAXAttributesObj() { pthread_mutex_destroy(&mu_); }
+
+    bool intern_attr_locked(const RawAttr &r, Attr *out)
+    {
+        return arena_.intern_slice(r.uri, &out->uri) &&
+               arena_.intern_slice(r.local, &out->local) &&
+               arena_.intern_slice(r.qname, &out->qname) &&
+               arena_.intern_slice(r.type, &out->type) &&
+               arena_.intern_slice(r.value, &out->value);
+    }
 
 public:
     explicit SAXAttributesObj(bool reader_owned = false, bool is_v6 = false)
@@ -32825,8 +33006,10 @@ public:
     ISAXAttributes_ *sax_iface() { return &sax_; }
     void push_attr(std::u16string uri, std::u16string local, std::u16string qname, std::u16string type, std::u16string value)
     {
+        RawAttr r{ std::move(uri), std::move(local), std::move(qname), std::move(type), std::move(value) };
         pthread_mutex_lock(&mu_);
-        attrs_.push_back({ std::move(uri), std::move(local), std::move(qname), std::move(type), std::move(value) });
+        Attr a;
+        if (intern_attr_locked(r, &a)) attrs_.push_back(a);
         pthread_mutex_unlock(&mu_);
     }
 
@@ -32924,14 +33107,16 @@ public:
 
     HRESULT WINAPI addAttribute(BSTR uri, BSTR localName, BSTR QName, BSTR type, BSTR value) override
     {
-        Attr a;
-        if (!safe_read_wstr(uri, &a.uri, is_v6_) || !safe_read_wstr(localName, &a.local, is_v6_) ||
-            !safe_read_wstr(QName, &a.qname, is_v6_) || !safe_read_wstr(type, &a.type, is_v6_) ||
-            !safe_read_wstr(value, &a.value, is_v6_)) return E_INVALIDARG;
+        RawAttr r;
+        if (!safe_read_wstr(uri, &r.uri, is_v6_) || !safe_read_wstr(localName, &r.local, is_v6_) ||
+            !safe_read_wstr(QName, &r.qname, is_v6_) || !safe_read_wstr(type, &r.type, is_v6_) ||
+            !safe_read_wstr(value, &r.value, is_v6_)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        attrs_.push_back(std::move(a));
+        Attr a;
+        bool ok = intern_attr_locked(r, &a);
+        if (ok) attrs_.push_back(a);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI addAttributeFromIndex(VARIANT varAtts, int32_t index) override
     {
@@ -32955,19 +33140,21 @@ public:
             if (hr >= 0) hr = sa->getType(index, &t, &tl);
             if (hr >= 0) hr = sa->getValue(index, &val, &vl);
         }
-        Attr a;
+        RawAttr r;
         if (hr >= 0) {
-            if (!safe_read_wstr_len(u, ul, &a.uri) || !safe_read_wstr_len(l, ll, &a.local) ||
-                !safe_read_wstr_len(q, ql, &a.qname) || !safe_read_wstr_len(t, tl, &a.type) ||
-                !safe_read_wstr_len(val, vl, &a.value))
+            if (!safe_read_wstr_len(u, ul, &r.uri) || !safe_read_wstr_len(l, ll, &r.local) ||
+                !safe_read_wstr_len(q, ql, &r.qname) || !safe_read_wstr_len(t, tl, &r.type) ||
+                !safe_read_wstr_len(val, vl, &r.value))
                 hr = E_INVALIDARG;
         }
         refs.undo(sa);
         if (hr < 0) return hr;
         pthread_mutex_lock(&mu_);
-        attrs_.push_back(std::move(a));
+        Attr a;
+        bool ok = intern_attr_locked(r, &a);
+        if (ok) attrs_.push_back(a);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI clear() override { pthread_mutex_lock(&mu_); attrs_.clear(); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI removeAttribute(int32_t index) override
@@ -32980,15 +33167,17 @@ public:
     }
     HRESULT WINAPI setAttribute(int32_t index, BSTR uri, BSTR localName, BSTR QName, BSTR type, BSTR value) override
     {
-        Attr a;
-        if (!safe_read_wstr(uri, &a.uri, true) || !safe_read_wstr(localName, &a.local, true) ||
-            !safe_read_wstr(QName, &a.qname, true) || !safe_read_wstr(type, &a.type, true) ||
-            !safe_read_wstr(value, &a.value, true)) return E_INVALIDARG;
+        RawAttr r;
+        if (!safe_read_wstr(uri, &r.uri, true) || !safe_read_wstr(localName, &r.local, true) ||
+            !safe_read_wstr(QName, &r.qname, true) || !safe_read_wstr(type, &r.type, true) ||
+            !safe_read_wstr(value, &r.value, true)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         if (index < 0 || (size_t)index >= attrs_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        attrs_[(size_t)index] = std::move(a);
+        Attr a;
+        bool ok = intern_attr_locked(r, &a);
+        if (ok) attrs_[(size_t)index] = a;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI setAttributes(VARIANT varAtts) override
     {
@@ -33006,9 +33195,9 @@ public:
         if (!probe_com_vtable(sa, 15)) return E_INVALIDARG;
         int32_t cnt = 0;
         { tt::AppCall app; hr = sa->getLength(&cnt); }
-        std::vector<Attr> next;
+        std::vector<RawAttr> next_raw;
         if (hr >= 0 && cnt > 0 && cnt <= 65536) {
-            next.reserve((size_t)cnt);
+            next_raw.reserve((size_t)cnt);
             for (int32_t i = 0; i < cnt && hr >= 0; i++) {
                 const WCHAR *u = nullptr, *l = nullptr, *q = nullptr, *t = nullptr, *val = nullptr;
                 int32_t ul = 0, ll = 0, ql = 0, tl = 0, vl = 0;
@@ -33019,20 +33208,28 @@ public:
                     if (hr >= 0) hr = sa->getValue(i, &val, &vl);
                 }
                 if (hr >= 0) {
-                    Attr a;
-                    if (!safe_read_wstr_len(u, ul, &a.uri) || !safe_read_wstr_len(l, ll, &a.local) ||
-                        !safe_read_wstr_len(q, ql, &a.qname) || !safe_read_wstr_len(t, tl, &a.type) ||
-                        !safe_read_wstr_len(val, vl, &a.value)) { hr = E_INVALIDARG; break; }
-                    next.push_back(std::move(a));
+                    RawAttr r;
+                    if (!safe_read_wstr_len(u, ul, &r.uri) || !safe_read_wstr_len(l, ll, &r.local) ||
+                        !safe_read_wstr_len(q, ql, &r.qname) || !safe_read_wstr_len(t, tl, &r.type) ||
+                        !safe_read_wstr_len(val, vl, &r.value)) { hr = E_INVALIDARG; break; }
+                    next_raw.push_back(std::move(r));
                 }
             }
         }
         refs.undo(sa);
         if (hr < 0) return hr;
         pthread_mutex_lock(&mu_);
-        attrs_ = std::move(next);
+        std::vector<Attr> next;
+        next.reserve(next_raw.size());
+        bool ok = true;
+        for (const auto &r : next_raw) {
+            Attr a;
+            if (!intern_attr_locked(r, &a)) { ok = false; break; }
+            next.push_back(a);
+        }
+        if (ok) attrs_ = std::move(next);
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI setLocalName(int32_t index, BSTR s) override
     {
@@ -33040,9 +33237,11 @@ public:
         if (!safe_read_wstr(s, &v, true)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         if (index < 0 || (size_t)index >= attrs_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        attrs_[(size_t)index].local = std::move(v);
+        GuestSliceS sl;
+        bool ok = arena_.intern_slice(v, &sl);
+        if (ok) attrs_[(size_t)index].local = sl;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI setQName(int32_t index, BSTR s) override
     {
@@ -33050,9 +33249,11 @@ public:
         if (!safe_read_wstr(s, &v, true)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         if (index < 0 || (size_t)index >= attrs_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        attrs_[(size_t)index].qname = std::move(v);
+        GuestSliceS sl;
+        bool ok = arena_.intern_slice(v, &sl);
+        if (ok) attrs_[(size_t)index].qname = sl;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI setType(int32_t index, BSTR s) override
     {
@@ -33060,9 +33261,11 @@ public:
         if (!safe_read_wstr(s, &v, true)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         if (index < 0 || (size_t)index >= attrs_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        attrs_[(size_t)index].type = std::move(v);
+        GuestSliceS sl;
+        bool ok = arena_.intern_slice(v, &sl);
+        if (ok) attrs_[(size_t)index].type = sl;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI setURI(int32_t index, BSTR s) override
     {
@@ -33070,9 +33273,11 @@ public:
         if (!safe_read_wstr(s, &v, true)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         if (index < 0 || (size_t)index >= attrs_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        attrs_[(size_t)index].uri = std::move(v);
+        GuestSliceS sl;
+        bool ok = arena_.intern_slice(v, &sl);
+        if (ok) attrs_[(size_t)index].uri = sl;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI setValue(int32_t index, BSTR s) override
     {
@@ -33080,9 +33285,11 @@ public:
         if (!safe_read_wstr(s, &v, true)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         if (index < 0 || (size_t)index >= attrs_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        attrs_[(size_t)index].value = std::move(v);
+        GuestSliceS sl;
+        bool ok = arena_.intern_slice(v, &sl);
+        if (ok) attrs_[(size_t)index].value = sl;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -33147,23 +33354,33 @@ class LiveSAXLocatorObj final : public ISAXLocator_ {
     };
 
     LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     int32_t line_ = 0;
     int32_t col_ = 0;
-    std::u16string pub_id_;
-    std::u16string sys_id_;
+    GuestWStrArenaS arena_;
+    const WCHAR *pub_id_guest_ = nullptr;
+    const WCHAR *sys_id_guest_ = nullptr;
     bool expose_attrs_ = false;
     IUnknown *reader_ = nullptr;
     ComBox<SAXAttributesObj> attrs_;
     AttrsTearOff attrs_to_{ this };
-    ~LiveSAXLocatorObj() = default;
+    ~LiveSAXLocatorObj() { pthread_mutex_destroy(&mu_); }
 public:
     LiveSAXLocatorObj(std::u16string sys_id, bool expose_attrs, ComBox<SAXAttributesObj> attrs, IUnknown *reader = nullptr)
-        : sys_id_(std::move(sys_id)), expose_attrs_(expose_attrs), reader_(reader), attrs_(std::move(attrs)) {}
+        : expose_attrs_(expose_attrs), reader_(reader), attrs_(std::move(attrs))
+    {
+        if (!sys_id.empty()) sys_id_guest_ = arena_.intern(sys_id);
+    }
 
     void clear_reader() { reader_ = nullptr; }
     ISAXAttributes_ *attrs_iface() { return &attrs_to_; }
     void set_pos(int32_t line, int32_t col) { line_ = line; col_ = col; }
-    void set_public_id(std::u16string pub_id) { pub_id_ = std::move(pub_id); }
+    void set_public_id(std::u16string pub_id)
+    {
+        pthread_mutex_lock(&mu_);
+        pub_id_guest_ = pub_id.empty() ? nullptr : arena_.intern(pub_id);
+        pthread_mutex_unlock(&mu_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -33200,13 +33417,16 @@ public:
     HRESULT WINAPI getPublicId(const WCHAR **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = pub_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(pub_id_.c_str());
+        pthread_mutex_lock(&mu_);
+        const WCHAR *gp = pub_id_guest_;
+        pthread_mutex_unlock(&mu_);
+        *p = gp;
         return S_OK;
     }
     HRESULT WINAPI getSystemId(const WCHAR **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        *p = sys_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id_.c_str());
+        *p = sys_id_guest_;
         return S_OK;
     }
 };
@@ -33331,14 +33551,17 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         {
             if (p_->active_loc_) return p_->active_loc_->getPublicId(p);
             if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = p_->last_pub_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(p_->last_pub_id_.c_str());
+            *p = nullptr;
             return S_OK;
         }
         HRESULT WINAPI getSystemId(const WCHAR **p) override
         {
             if (p_->active_loc_) return p_->active_loc_->getSystemId(p);
             if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-            *p = p_->base_url_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(p_->base_url_.c_str());
+            pthread_mutex_lock(&p_->mu_);
+            const WCHAR *ptr = p_->base_url_guest_;
+            pthread_mutex_unlock(&p_->mu_);
+            *p = ptr;
             return S_OK;
         }
     };
@@ -33352,7 +33575,10 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
     ComBox<IUnknown> vb_content_, vb_error_, vb_dtd_, vb_resolver_;
     ComBox<IUnknown> sax_lexical_, vb_lexical_, sax_decl_, vb_decl_;
     ComBox<IUnknown> sax_filter_parent_, vb_filter_parent_;
-    std::u16string base_url_, secure_base_url_, last_pub_id_;
+    GuestWStrArenaS str_arena_;
+    const WCHAR *base_url_guest_ = nullptr;
+    const WCHAR *secure_base_url_guest_ = nullptr;
+    std::u16string base_url_, secure_base_url_;
     std::u16string xmldecl_ver_, xmldecl_enc_, xmldecl_standalone_;
     bool has_xmldecl_ver_ = false, has_xmldecl_enc_ = false, has_xmldecl_standalone_ = false;
     bool feat_namespaces_ = true;
@@ -33541,7 +33767,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (!err_reported) {
                 err_reported = true;
                 hr = fhr;
-                if (eh && probe_com_vtable(eh, 6)) { tt::AppCall app; eh->fatalError(loc, msg, fhr); }
+                if (eh && probe_com_vtable(eh, 6)) {
+                    tt::CallRefs er;
+                    WCHAR *gmsg = msg ? stage_guest_wstr_s(er, msg) : nullptr;
+                    { tt::AppCall app; eh->fatalError(loc, gmsg, fhr); }
+                }
             }
             if (ctxt) xmlStopParser(ctxt);
         }
@@ -33567,8 +33797,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 int32_t sl = 1, sc = 1;
                 pos_at(is_v6 ? end_off : raw_start, &sl, &sc);
                 loc->set_pos(sl, sc);
+                tt::CallRefs cr;
+                WCHAR *gt = stage_guest_wstr_s(cr, txt);
+                if (!gt) { fail_parse(E_OUTOFMEMORY, kCb); return; }
                 HRESULT r;
-                { tt::AppCall app; r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size()); }
+                { tt::AppCall app; r = ch->characters(gt, (int32_t)txt.size()); }
                 if (cb_failed(r)) fail_parse(r, kCb);
             };
             bool can_slice = raw_utf8() && raw_end <= bytes->size() && raw_start < raw_end;
@@ -33605,9 +33838,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                         int32_t el = 1, ec = 1;
                         pos_at(raw_start + p + step, &el, &ec);
                         loc->set_pos(el, 0);
-                        static const WCHAR kLf = '\n';
+                        tt::CallRefs cr;
+                        WCHAR *glf = stage_guest_wstr_s(cr, u"\n");
+                        if (!glf) { fail_parse(E_OUTOFMEMORY, kCb); return; }
                         HRESULT r;
-                        { tt::AppCall app; r = ch->characters(&kLf, 1); }
+                        { tt::AppCall app; r = ch->characters(glf, 1); }
                         if (cb_failed(r)) { fail_parse(r, kCb); return; }
                         p += step;
                         continue;
@@ -33623,8 +33858,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                         size_t pos_off = (q == raw_len) ? end_off : (raw_start + q);
                         pos_at(pos_off, &el, &ec);
                         loc->set_pos(el, ec);
+                        tt::CallRefs cr;
+                        WCHAR *gt = stage_guest_wstr_s(cr, txt);
+                        if (!gt) { fail_parse(E_OUTOFMEMORY, kCb); return; }
                         HRESULT r;
-                        { tt::AppCall app; r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size()); }
+                        { tt::AppCall app; r = ch->characters(gt, (int32_t)txt.size()); }
                         if (cb_failed(r)) { fail_parse(r, kCb); return; }
                     }
                     p = q;
@@ -33661,8 +33899,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 std::u16string txt = tt_utf8_to_u16(chunk);
                 if (!txt.empty()) {
                     loc->set_pos(cur_sl, col);
+                    tt::CallRefs cr;
+                    WCHAR *gt = stage_guest_wstr_s(cr, txt);
+                    if (!gt) { fail_parse(E_OUTOFMEMORY, kCb); return; }
                     HRESULT r;
-                    { tt::AppCall app; r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size()); }
+                    { tt::AppCall app; r = ch->characters(gt, (int32_t)txt.size()); }
                     if (cb_failed(r)) { fail_parse(r, kCb); return; }
                 }
                 if (standalone_cr) { cur_sl++; col = 1; }
@@ -33734,12 +33975,12 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 std::u16string pfx = namespaces[i * 2] ? tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])) : std::u16string();
                 std::u16string href = namespaces[i * 2 + 1] ? tt_utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1])) : std::u16string();
                 frame.prefixes.push_back(pfx);
+                tt::CallRefs pr;
+                WCHAR *gpfx = stage_guest_wstr_s(pr, pfx);
+                WCHAR *ghref = stage_guest_wstr_s(pr, href);
+                if (!gpfx || !ghref) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
                 HRESULT r;
-                {
-                    tt::AppCall app;
-                    r = ctx->ch->startPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size(),
-                                                    reinterpret_cast<const WCHAR *>(href.c_str()), (int32_t)href.size());
-                }
+                { tt::AppCall app; r = ctx->ch->startPrefixMapping(gpfx, (int32_t)pfx.size(), ghref, (int32_t)href.size()); }
                 if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
                 if (ctx->check_abort()) return;
             }
@@ -33822,12 +34063,15 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         std::u16string el_raw = localname ? tt_utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
         std::u16string eq = prefix ? (tt_utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
         std::u16string el = report_ns ? el_raw : std::u16string();
+        tt::CallRefs sr;
+        WCHAR *geu = stage_guest_wstr_s(sr, eu);
+        WCHAR *gel = stage_guest_wstr_s(sr, el);
+        WCHAR *geq = stage_guest_wstr_s(sr, eq);
+        if (!geu || !gel || !geq) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
         HRESULT r;
         {
             tt::AppCall app;
-            r = ctx->ch->startElement(reinterpret_cast<const WCHAR *>(eu.c_str()), (int32_t)eu.size(),
-                                      reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
-                                      reinterpret_cast<const WCHAR *>(eq.c_str()), (int32_t)eq.size(),
+            r = ctx->ch->startElement(geu, (int32_t)eu.size(), gel, (int32_t)el.size(), geq, (int32_t)eq.size(),
                                       ctx->is_v6 ? ctx->loc->attrs_iface() : ctx->atts->sax_iface());
         }
         if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
@@ -33869,26 +34113,33 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         std::u16string el_raw = localname ? tt_utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
         std::u16string eq = prefix ? (tt_utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
         std::u16string el = report_ns ? el_raw : std::u16string();
+        tt::CallRefs er;
+        WCHAR *geu = stage_guest_wstr_s(er, eu);
+        WCHAR *gel = stage_guest_wstr_s(er, el);
+        WCHAR *geq = stage_guest_wstr_s(er, eq);
+        if (!geu || !gel || !geq) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
         HRESULT r;
-        {
-            tt::AppCall app;
-            r = ctx->ch->endElement(reinterpret_cast<const WCHAR *>(eu.c_str()), (int32_t)eu.size(),
-                                    reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
-                                    reinterpret_cast<const WCHAR *>(eq.c_str()), (int32_t)eq.size());
-        }
+        { tt::AppCall app; r = ctx->ch->endElement(geu, (int32_t)eu.size(), gel, (int32_t)el.size(), geq, (int32_t)eq.size()); }
+        er.undo(geq); er.undo(gel); er.undo(geu);
         if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
         if (ctx->check_abort()) return;
         if (ctx->is_v6) {
             for (size_t i = 0; i < frame.prefixes.size(); i++) {
                 const std::u16string &pfx = frame.prefixes[i];
-                { tt::AppCall app; r = ctx->ch->endPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size()); }
+                WCHAR *gpfx = stage_guest_wstr_s(er, pfx);
+                if (!gpfx) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
+                { tt::AppCall app; r = ctx->ch->endPrefixMapping(gpfx, (int32_t)pfx.size()); }
+                er.undo(gpfx);
                 if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
                 if (ctx->check_abort()) return;
             }
         } else {
             for (size_t i = frame.prefixes.size(); i > 0; i--) {
                 const std::u16string &pfx = frame.prefixes[i - 1];
-                { tt::AppCall app; r = ctx->ch->endPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size()); }
+                WCHAR *gpfx = stage_guest_wstr_s(er, pfx);
+                if (!gpfx) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
+                { tt::AppCall app; r = ctx->ch->endPrefixMapping(gpfx, (int32_t)pfx.size()); }
+                er.undo(gpfx);
                 if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
                 if (ctx->check_abort()) return;
             }
@@ -33979,12 +34230,12 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         int32_t line = 1, col = 1;
         ctx->pos_at(pos_off, &line, &col);
         ctx->loc->set_pos(line, col);
+        tt::CallRefs pr;
+        WCHAR *gtgt = stage_guest_wstr_s(pr, tgt);
+        WCHAR *gdat = stage_guest_wstr_s(pr, dat);
+        if (!gtgt || !gdat) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
         HRESULT r;
-        {
-            tt::AppCall app;
-            r = ctx->ch->processingInstruction(reinterpret_cast<const WCHAR *>(tgt.c_str()), (int32_t)tgt.size(),
-                                               reinterpret_cast<const WCHAR *>(dat.c_str()), (int32_t)dat.size());
-        }
+        { tt::AppCall app; r = ctx->ch->processingInstruction(gtgt, (int32_t)tgt.size(), gdat, (int32_t)dat.size()); }
         if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
         ctx->prev_end_off = off;
     }
@@ -34012,8 +34263,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 ctx->pos_at(cstart, &line, &col);
                 ctx->loc->set_pos(line, col);
                 std::u16string txt = tt_utf8_to_u16(ctx->bytes->substr(cstart, cend - cstart));
+                tt::CallRefs cr;
+                WCHAR *gt = stage_guest_wstr_s(cr, txt);
+                if (!gt) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
                 HRESULT r;
-                { tt::AppCall app; r = ctx->lex->comment(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size()); }
+                { tt::AppCall app; r = ctx->lex->comment(gt, (int32_t)txt.size()); }
                 if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
             } else if (have_raw && !ctx->is_v6 && memchr(ctx->bytes->data() + cstart, '\r', cend - cstart)) {
                 const char *raw = ctx->bytes->data() + cstart;
@@ -34036,8 +34290,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                     std::u16string txt = tt_utf8_to_u16(chunk);
                     if (!txt.empty()) {
                         ctx->loc->set_pos(cur_sl, col);
+                        tt::CallRefs cr;
+                        WCHAR *gt = stage_guest_wstr_s(cr, txt);
+                        if (!gt) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
                         HRESULT r;
-                        { tt::AppCall app; r = ctx->lex->comment(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size()); }
+                        { tt::AppCall app; r = ctx->lex->comment(gt, (int32_t)txt.size()); }
                         if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
                     }
                     if (standalone_cr) { cur_sl++; col = 1; }
@@ -34049,8 +34306,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 ctx->pos_at(ctx->is_v6 && have_raw ? off - 1 : cstart, &line, &col);   /* msxml6: the closing '>' (own-tests run6, wave_1263) */
                 ctx->loc->set_pos(line, col);
                 std::u16string txt = val ? tt_utf8_to_u16(reinterpret_cast<const char *>(val)) : std::u16string();
+                tt::CallRefs cr;
+                WCHAR *gt = stage_guest_wstr_s(cr, txt);
+                if (!gt) { ctx->fail_parse(E_OUTOFMEMORY, kCb); return; }
                 HRESULT r;
-                { tt::AppCall app; r = ctx->lex->comment(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size()); }
+                { tt::AppCall app; r = ctx->lex->comment(gt, (int32_t)txt.size()); }
                 if (ctx->cb_failed(r)) { ctx->fail_parse(r, kCb); return; }
             }
         }
@@ -34112,7 +34372,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             atts_box.reset();
             if (loc) {
                 refs.hold(loc, release_com_safe);
-                { tt::AppCall app; eh_p->fatalError(loc, kSz, sz_hr); }
+                WCHAR *gsz = stage_guest_wstr_s(refs, kSz);
+                { tt::AppCall app; eh_p->fatalError(loc, gsz, sz_hr); }
+                if (gsz) refs.undo(gsz);
                 refs.undo(loc);
             }
             if (vb_eh_p) tt_p2_web_sax_report_vb_error(vb_eh_p, 1, 1, sys_w, kSz, sz_hr);
@@ -34163,7 +34425,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 HRESULT phr;
                 { tt::AppCall app; phr = ch_raw->putDocumentLocator(loc); }
                 if (FAILED(phr)) {
-                    if (eh_p && probe_com_vtable(eh_p, 6)) { tt::AppCall app; eh_p->fatalError(loc, kCbErr, phr); }
+                    if (eh_p && probe_com_vtable(eh_p, 6)) {
+                        WCHAR *gerr = stage_guest_wstr_s(refs, kCbErr);
+                        { tt::AppCall app; eh_p->fatalError(loc, gerr, phr); }
+                        if (gerr) refs.undo(gerr);
+                    }
                     if (vb_eh_p) tt_p2_web_sax_report_vb_error(vb_eh_p, 0, 0, sys_w, kCbErr, phr);
                     return phr;
                 }
@@ -34189,7 +34455,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 HRESULT phr;
                 { tt::AppCall app; phr = ch_raw->startDocument(); }
                 if (is_v6 ? FAILED(phr) : (phr != S_OK)) {
-                    if (eh_p && probe_com_vtable(eh_p, 6)) { tt::AppCall app; eh_p->fatalError(loc, kCbErr, phr); }
+                    if (eh_p && probe_com_vtable(eh_p, 6)) {
+                        WCHAR *gerr = stage_guest_wstr_s(refs, kCbErr);
+                        { tt::AppCall app; eh_p->fatalError(loc, gerr, phr); }
+                        if (gerr) refs.undo(gerr);
+                    }
                     if (vb_eh_p) tt_p2_web_sax_report_vb_error(vb_eh_p, 0, 0, sys_w, kCbErr, phr);
                     return phr;
                 }
@@ -34293,7 +34563,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                     IUnknown *loc = nullptr;
                     tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc));
                     if (loc) refs.hold(loc, release_com_safe);
-                    { tt::AppCall app; eh_p->fatalError(loc, kDtd, (HRESULT)0xC00CE50Bu); }
+                    WCHAR *gdtd = stage_guest_wstr_s(refs, kDtd);
+                    { tt::AppCall app; eh_p->fatalError(loc, gdtd, (HRESULT)0xC00CE50Bu); }
+                    if (gdtd) refs.undo(gdtd);
                     if (loc) refs.undo(loc);
                 }
                 if (vb_eh_p) tt_p2_web_sax_report_vb_error(vb_eh_p, 1, 1, sys_w, kDtd, (HRESULT)0xC00CE50Bu);
@@ -34432,14 +34704,19 @@ public:
             return S_OK;
         }
         if (is_unk_prop) {
-            pValue->vt = VT_UNKNOWN;
-            pValue->punkVal = nullptr;
+            VARIANT outv; tt_VariantInit(&outv);
+            outv.vt = VT_UNKNOWN;
+            outv.punkVal = nullptr;
             if (got) {
                 tt::CallRefs refs;
                 IUnknown *raw = pin_box(refs, got);
                 if (!raw) return E_OUTOFMEMORY;
                 guest_addref(raw);
-                pValue->punkVal = raw;
+                outv.punkVal = raw;
+            }
+            if (!tt_poke_copy(pValue, &outv, sizeof(outv))) {
+                if (outv.punkVal) guest_release(outv.punkVal);
+                return E_POINTER;
             }
             return S_OK;
         }
@@ -34448,8 +34725,13 @@ public:
             IUnknown *raw = pin_box(refs, got);
             if (!raw) return E_OUTOFMEMORY;
             guest_addref(raw);
-            pValue->vt = VT_UNKNOWN;
-            pValue->punkVal = raw;
+            VARIANT outv; tt_VariantInit(&outv);
+            outv.vt = VT_UNKNOWN;
+            outv.punkVal = raw;
+            if (!tt_poke_copy(pValue, &outv, sizeof(outv))) {
+                guest_release(raw);
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -34651,7 +34933,7 @@ public:
     {
         if (!pBaseUrl || !tt_mem_writable(pBaseUrl, sizeof(void *))) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        const WCHAR *ptr = base_url_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(base_url_.c_str());
+        const WCHAR *ptr = base_url_guest_;
         pthread_mutex_unlock(&mu_);
         *pBaseUrl = ptr;
         return S_OK;
@@ -34660,14 +34942,19 @@ public:
     {
         std::u16string s;
         if (!safe_read_wstr(pBaseUrl, &s, true)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); base_url_ = std::move(s); pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_);
+        const WCHAR *gp = s.empty() ? nullptr : str_arena_.intern(s);
+        if (!s.empty() && !gp) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+        base_url_ = std::move(s);
+        base_url_guest_ = gp;
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI getSecureBaseURL(const WCHAR **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        const WCHAR *ptr = secure_base_url_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(secure_base_url_.c_str());
+        const WCHAR *ptr = secure_base_url_guest_;
         pthread_mutex_unlock(&mu_);
         *p = ptr;
         return S_OK;
@@ -34676,7 +34963,12 @@ public:
     {
         std::u16string u;
         if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); secure_base_url_ = std::move(u); pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_);
+        const WCHAR *gp = u.empty() ? nullptr : str_arena_.intern(u);
+        if (!u.empty() && !gp) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+        secure_base_url_ = std::move(u);
+        secure_base_url_guest_ = gp;
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     static void extract_xmldecl(const std::string &bytes, std::u16string *ver, bool *has_ver,
@@ -35395,9 +35687,12 @@ class MXWriterObj final : public IMXWriter_ {
         ISequentialStream_ *s_raw = pin_box(refs, s);
         if (was_dom && u_raw) tt_msxml_sax_end_doc(u_raw);
         if (flush_zero && s_raw && probe_com_vtable(s_raw, 5)) {
-            ULONG wr = 0;
-            tt::AppCall app;
-            s_raw->Write("", 0, &wr);
+            void *gempty = stage_guest_bytes_s(refs, "", 1);
+            if (gempty) {
+                ULONG wr = 0;
+                tt::AppCall app;
+                s_raw->Write(gempty, 0, &wr);
+            }
         }
     }
 
@@ -35530,8 +35825,11 @@ class MXWriterObj final : public IMXWriter_ {
             if (!stm_raw) return E_OUTOFMEMORY;
             if (write_bom) {
                 static const unsigned char kBom[2] = { 0xFF, 0xFE };
+                void *gbom = stage_guest_bytes_s(refs, kBom, 2);
+                if (!gbom) return E_OUTOFMEMORY;
                 ULONG wr = 0;
-                if (probe_com_vtable(stm_raw, 5)) { tt::AppCall app; (void)stm_raw->Write(kBom, 2, &wr); }
+                if (probe_com_vtable(stm_raw, 5)) { tt::AppCall app; (void)stm_raw->Write(gbom, 2, &wr); }
+                refs.undo(gbom);
             }
             std::string data;
             if (is_utf16_enc(enc)) {
@@ -35540,9 +35838,11 @@ class MXWriterObj final : public IMXWriter_ {
                 data = tt_u16_to_utf8(chunk_u16);
             }
             if (!data.empty() && probe_com_vtable(stm_raw, 5)) {
+                void *gdata = stage_guest_bytes_s(refs, data.data(), data.size());
+                if (!gdata) return E_OUTOFMEMORY;
                 ULONG wr = 0;
                 tt::AppCall app;
-                return stm_raw->Write(data.data(), (ULONG)data.size(), &wr);
+                return stm_raw->Write(gdata, (ULONG)data.size(), &wr);
             }
         }
         return S_OK;
@@ -35598,9 +35898,12 @@ class MXWriterObj final : public IMXWriter_ {
             ISequentialStream_ *bom_raw = pin_box(refs, bom_stm);
             if (bom_raw && probe_com_vtable(bom_raw, 5)) {
                 static const unsigned char kBom[2] = { 0xFF, 0xFE };
-                ULONG wr = 0;
-                tt::AppCall app;
-                (void)bom_raw->Write(kBom, 2, &wr);
+                void *gbom = stage_guest_bytes_s(refs, kBom, 2);
+                if (gbom) {
+                    ULONG wr = 0;
+                    tt::AppCall app;
+                    (void)bom_raw->Write(gbom, 2, &wr);
+                }
             }
         }
         return S_OK;
@@ -37351,17 +37654,18 @@ public:
         if (sink) {
             std::string req_name = (!norm_obj.empty() && norm_obj[0] == '/') ? norm_obj.substr(1) : norm_obj;
             std::u16string req_u16 = tt_utf8_to_u16(req_name);
-            { tt::AppCall app; sink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, reinterpret_cast<const WCHAR *>(req_u16.c_str())); }
+            tt::CallRefs srefs;
+            WCHAR *greq = stage_guest_wstr_s(srefs, req_u16);
+            if (greq) { tt::AppCall app; sink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, greq); }
 
             auto fmd = lookup_fn<HRESULT (WINAPI *)(void *, const WCHAR *, void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD)>("urlmon", "FindMimeFromData");
             WCHAR *mime = nullptr;
             if (fmd && fmd(nullptr, reinterpret_cast<const WCHAR *>(req_u16.c_str()), nullptr, 0, nullptr, 0, &mime, 0) >= 0 && mime) {
-                tt::CallRefs mime_refs;
-                mime_refs.hold(mime, free_cotask_safe);
+                srefs.hold(mime, free_cotask_safe);
                 { tt::AppCall app; sink->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, mime); }
             } else {
-                static const WCHAR kHtml[] = { 't','e','x','t','/','h','t','m','l', 0 };
-                { tt::AppCall app; sink->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, kHtml); }
+                WCHAR *ghtml = stage_guest_wstr_s(srefs, u"text/html");
+                if (ghtml) { tt::AppCall app; sink->ReportProgress(13 /* BINDSTATUS_MIMETYPEAVAILABLE */, ghtml); }
             }
             {
                 tt::AppCall app;
@@ -37564,11 +37868,16 @@ public:
         pthread_mutex_unlock(&mu_);
         auto *stm = static_cast<IStmRw_ITSS_ *>(pStm);
         ULONG chars = (ULONG)disp.size(), wrote = 0;
+        tt::CallRefs srefs;
+        void *gchars = stage_guest_bytes_s(srefs, &chars, sizeof chars);
+        if (!gchars) return E_OUTOFMEMORY;
         HRESULT hr;
-        { tt::AppCall app; hr = stm->Write(&chars, sizeof chars, &wrote); }
+        { tt::AppCall app; hr = stm->Write(gchars, sizeof chars, &wrote); }
         if (hr < 0 || wrote != sizeof chars) return hr < 0 ? hr : E_FAIL;
         if (chars > 0) {
-            { tt::AppCall app; hr = stm->Write(disp.data(), chars * 2u, &wrote); }
+            void *gdisp = stage_guest_bytes_s(srefs, disp.data(), chars * 2u);
+            if (!gdisp) return E_OUTOFMEMORY;
+            { tt::AppCall app; hr = stm->Write(gdisp, chars * 2u, &wrote); }
             if (hr < 0 || wrote != chars * 2u) return hr < 0 ? hr : E_FAIL;
         }
         return S_OK;
@@ -38696,8 +39005,18 @@ public:
             refs.hold(es.site, release_com_safe);
             HRESULT hr;
             { tt::AppCall app; hr = eng->SetScriptSite(static_cast<IActiveScriptSite_ *>(es.site)); }
-            if (hr >= 0) { tt::AppCall app; hr = eng->AddNamedItem(reinterpret_cast<const WCHAR *>(u"scriptlet"), 0x02u | 0x08u /* ISVISIBLE | GLOBALMEMBERS */); }
-            if (hr >= 0) { tt::AppCall app; hr = eng->AddNamedItem(reinterpret_cast<const WCHAR *>(u"globals"), 0x02u /* ISVISIBLE */); }
+            if (hr >= 0) {
+                WCHAR *gs = stage_guest_wstr_s(refs, u"scriptlet");
+                if (!gs) return E_OUTOFMEMORY;
+                { tt::AppCall app; hr = eng->AddNamedItem(gs, 0x02u | 0x08u /* ISVISIBLE | GLOBALMEMBERS */); }
+                refs.undo(gs);
+            }
+            if (hr >= 0) {
+                WCHAR *gg = stage_guest_wstr_s(refs, u"globals");
+                if (!gg) return E_OUTOFMEMORY;
+                { tt::AppCall app; hr = eng->AddNamedItem(gg, 0x02u /* ISVISIBLE */); }
+                refs.undo(gg);
+            }
             if (hr >= 0) { tt::AppCall app; hr = eng->GetScriptDispatch(nullptr, &es.disp); }
             if (hr >= 0 && es.disp) {
                 if (probe_com_vtable(es.disp, 7)) {
@@ -38710,10 +39029,14 @@ public:
                 }
             }
             if (hr >= 0 && !cloned && parse) {
-                tt::AppCall app;
-                hr = parse->ParseScriptText(reinterpret_cast<const WCHAR *>(scripts[i].body.c_str()),
-                                            nullptr, nullptr, nullptr, 0, 0, 0x02u /* SCRIPTTEXT_ISVISIBLE */,
-                                            nullptr, nullptr);
+                WCHAR *gbody = stage_guest_wstr_s(refs, scripts[i].body);
+                if (!gbody) return E_OUTOFMEMORY;
+                {
+                    tt::AppCall app;
+                    hr = parse->ParseScriptText(gbody, nullptr, nullptr, nullptr, 0, 0, 0x02u /* SCRIPTTEXT_ISVISIBLE */,
+                                                nullptr, nullptr);
+                }
+                refs.undo(gbody);
             }
             if (parse) refs.undo(parse);
             if (hr >= 0) { tt::AppCall app; hr = eng->SetScriptState(1 /* SCRIPTSTATE_STARTED */); }

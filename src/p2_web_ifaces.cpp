@@ -245,6 +245,81 @@ public:
 };
 
 template <class T>
+class SelfPinI {
+    T *p_;
+    tt::UnwindUndo undo_;
+    static void drop(void *x) { if (x) static_cast<T *>(x)->Release(); }
+public:
+    __attribute__((always_inline)) explicit SelfPinI(T *p) : p_(p), undo_(nullptr, drop)
+    {
+        if (p_) {
+            p_->AddRef();
+            undo_.held(p_);
+        }
+    }
+    __attribute__((always_inline)) ~SelfPinI()
+    {
+        undo_.end();
+        if (p_) p_->Release();
+    }
+    SelfPinI(const SelfPinI &) = delete;
+    SelfPinI &operator=(const SelfPinI &) = delete;
+};
+
+static void free_guest_heap_i(void *p)
+{
+    if (p) tt_heap_free(p);
+}
+
+static WCHAR *stage_guest_wstr_i(tt::CallRefs &refs, const std::u16string &s)
+{
+    size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+    WCHAR *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+    if (!p) return nullptr;
+    if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+    p[s.size()] = 0;
+    refs.hold(p, free_guest_heap_i);
+    return p;
+}
+
+struct GuestWStrI {
+    WCHAR *ptr = nullptr;
+    int32_t len = 0;
+    GuestWStrI() = default;
+    ~GuestWStrI() { if (ptr) tt_heap_free(ptr); }
+    GuestWStrI(const GuestWStrI &) = delete;
+    GuestWStrI &operator=(const GuestWStrI &) = delete;
+    GuestWStrI(GuestWStrI &&o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0; }
+    GuestWStrI &operator=(GuestWStrI &&o) noexcept
+    {
+        if (this != &o) {
+            if (ptr) tt_heap_free(ptr);
+            ptr = o.ptr; len = o.len;
+            o.ptr = nullptr; o.len = 0;
+        }
+        return *this;
+    }
+    bool assign(const std::u16string &s)
+    {
+        size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+        WCHAR *np = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
+        if (!np) return false;
+        if (!s.empty()) memcpy(np, s.data(), s.size() * sizeof(WCHAR));
+        np[s.size()] = 0;
+        if (ptr) tt_heap_free(ptr);
+        ptr = np;
+        len = (int32_t)s.size();
+        return true;
+    }
+    bool empty() const { return len == 0; }
+    const WCHAR *c_str() const { return ptr; }
+    bool eq(const std::u16string &s) const
+    {
+        return (size_t)len == s.size() && (len == 0 || (ptr && memcmp(ptr, s.data(), (size_t)len * sizeof(WCHAR)) == 0));
+    }
+};
+
+template <class T>
 struct ComRef {
     T *p = nullptr;
     ComRef() = default;
@@ -1888,6 +1963,8 @@ class SAXLocatorObj final : public ISAXLocator {
     int32_t col_ = 1;
     std::u16string pub_id_;
     std::u16string sys_id_;
+    GuestWStrI pub_id_guest_;
+    GuestWStrI sys_id_guest_;
     bool vb_mode_ = false;
     VbTearOff vb_{ this };
 
@@ -1898,6 +1975,8 @@ public:
     {
         if (pub_id) safe_read_wstr(pub_id, &pub_id_, true);
         if (sys_id) safe_read_wstr(sys_id, &sys_id_, true);
+        if (!pub_id_.empty()) pub_id_guest_.assign(pub_id_);
+        if (!sys_id_.empty()) sys_id_guest_.assign(sys_id_);
     }
 
     void set_pos(int32_t line, int32_t col)
@@ -1947,7 +2026,7 @@ public:
     {
         if (!publicId || !tt_mem_writable(publicId, sizeof(void *))) return E_POINTER_;
         pthread_mutex_lock(&mu_);
-        const WCHAR *p = pub_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(pub_id_.c_str());
+        const WCHAR *p = pub_id_guest_.empty() ? nullptr : pub_id_guest_.c_str();
         pthread_mutex_unlock(&mu_);
         *publicId = p;
         return S_OK;
@@ -1956,7 +2035,7 @@ public:
     {
         if (!systemId || !tt_mem_writable(systemId, sizeof(void *))) return E_POINTER_;
         pthread_mutex_lock(&mu_);
-        const WCHAR *p = sys_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id_.c_str());
+        const WCHAR *p = sys_id_guest_.empty() ? nullptr : sys_id_guest_.c_str();
         pthread_mutex_unlock(&mu_);
         *systemId = p;
         return S_OK;
@@ -2154,17 +2233,17 @@ public:
 
 /* Standalone attribute bag implementing both ISAXAttributes and IVBSAXAttributes (for VBSAX/SOM) */
 class StandaloneSAXAttributes final : public ISAXAttributes {
-    struct Entry { std::u16string uri, local, qname, type, value; };
+    struct Entry { GuestWStrI uri, local, qname, type, value; };
     LONG refs_ = 1;
     std::vector<Entry> items_;
     ~StandaloneSAXAttributes() = default;
 
-    static HRESULT ret_slice(const std::u16string &s, const WCHAR **pp, int32_t *pn)
+    static HRESULT ret_slice(const GuestWStrI &s, const WCHAR **pp, int32_t *pn)
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER_;
         if (!pn || !tt_mem_writable(pn, sizeof(int32_t))) return E_POINTER_;
-        *pp = reinterpret_cast<const WCHAR *>(s.c_str());
-        *pn = (int32_t)s.size();
+        *pp = s.c_str();
+        *pn = s.len;
         return S_OK;
     }
 
@@ -2172,7 +2251,10 @@ public:
     void push(std::u16string uri, std::u16string local, std::u16string qname,
               std::u16string type, std::u16string value)
     {
-        items_.push_back({ std::move(uri), std::move(local), std::move(qname), std::move(type), std::move(value) });
+        Entry e;
+        if (e.uri.assign(uri) && e.local.assign(local) && e.qname.assign(qname) &&
+            e.type.assign(type) && e.value.assign(value))
+            items_.push_back(std::move(e));
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2232,7 +2314,7 @@ public:
         std::u16string u, l;
         if (!safe_read_wstr_len(pu, nu, &u) || !safe_read_wstr_len(pl, nl, &l)) return E_INVALIDARG_;
         for (size_t i = 0; i < items_.size(); i++) {
-            if (items_[i].uri == u && items_[i].local == l) { *idx = (int32_t)i; return S_OK; }
+            if (items_[i].uri.eq(u) && items_[i].local.eq(l)) { *idx = (int32_t)i; return S_OK; }
         }
         return E_INVALIDARG_;
     }
@@ -2242,7 +2324,7 @@ public:
         std::u16string q;
         if (!safe_read_wstr_len(pq, nq, &q)) return E_INVALIDARG_;
         for (size_t i = 0; i < items_.size(); i++) {
-            if (items_[i].qname == q) { *idx = (int32_t)i; return S_OK; }
+            if (items_[i].qname.eq(q)) { *idx = (int32_t)i; return S_OK; }
         }
         return E_INVALIDARG_;
     }
@@ -2417,14 +2499,20 @@ class MXXMLFilterObj final : public IMXXMLFilter {
 
     HRESULT get_handler_slot(tt::ComBoxNode<IUnknown> *&slot, IUnknown **o)
     {
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         tt::ComBoxNode<IUnknown> *keep = nullptr;
         pthread_mutex_lock(&mu_); keep = slot; if (keep) keep->pin(); pthread_mutex_unlock(&mu_);
         tt::UnwindUndo keep_u(keep, release_com_box_node);
         if (keep) {
-            if (!tt::com_addref_safe(keep->ptr)) { keep_u.end(); keep->release(); *o = nullptr; return E_FAIL_; }
-            *o = keep->ptr;
+            if (!tt::com_addref_safe(keep->ptr)) { keep_u.end(); keep->release(); tt_poke(o, (IUnknown *)nullptr); return E_FAIL_; }
+            if (!tt_poke(o, keep->ptr)) {
+                tt::com_release_safe(keep->ptr);
+                keep_u.end();
+                keep->release();
+                return E_POINTER_;
+            }
         } else {
-            *o = nullptr;
+            if (!tt_poke(o, (IUnknown *)nullptr)) return E_POINTER_;
         }
         keep_u.end();
         if (keep) keep->release();
@@ -2459,7 +2547,20 @@ public:
         return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            tt::CallRefs drop;
+            if (resolver_) { drop.hold(resolver_, release_com_box_node); resolver_ = nullptr; }
+            if (content_)  { drop.hold(content_, release_com_box_node);  content_ = nullptr; }
+            if (dtd_)      { drop.hold(dtd_, release_com_box_node);      dtd_ = nullptr; }
+            if (error_)    { drop.hold(error_, release_com_box_node);    error_ = nullptr; }
+            if (IUnknown *ow = owner_.detach()) drop.hold(ow, [](void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); });
+            delete this;
+        }
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
@@ -2470,6 +2571,7 @@ public:
         if (!fValue || !tt_mem_writable(fValue, sizeof(VARIANT_BOOL))) return E_POINTER_;
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->getFeature(reinterpret_cast<const WCHAR *>(n.c_str()), fValue);
         }
@@ -2477,13 +2579,14 @@ public:
         auto it = feats_.find(n);
         VARIANT_BOOL fv = (it != feats_.end() && it->second) ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
-        *fValue = fv;
+        if (!tt_poke_copy(fValue, &fv, sizeof(fv))) return E_POINTER_;
         return S_OK;
     }
     HRESULT WINAPI putFeature(BSTR strName, VARIANT_BOOL fValue) override
     {
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->putFeature(reinterpret_cast<const WCHAR *>(n.c_str()), fValue);
         }
@@ -2497,16 +2600,20 @@ public:
         if (!varValue || !tt_mem_writable(varValue, sizeof(VARIANT))) return E_POINTER_;
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->getProperty(reinterpret_cast<const WCHAR *>(n.c_str()), varValue);
         }
-        tt_VariantInit(varValue);
+        VARIANT empty_v;
+        tt_VariantInit(&empty_v);
+        if (!tt_poke_copy(varValue, &empty_v, sizeof(empty_v))) return E_POINTER_;
         return S_OK;
     }
     HRESULT WINAPI putProperty(BSTR strName, VARIANT varValue) override
     {
         std::u16string n;
         if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             return r->putProperty(reinterpret_cast<const WCHAR *>(n.c_str()), varValue);
         }
@@ -2515,10 +2622,14 @@ public:
     HRESULT WINAPI get_entityResolver(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXEntityResolver *er = nullptr;
             HRESULT hr = r->getEntityResolver(&er);
-            *o = er;
+            if (!tt_poke(o, static_cast<IUnknown *>(er))) {
+                if (er) tt::com_release_safe(er);
+                return E_POINTER_;
+            }
             return hr;
         }
         return get_handler_slot(resolver_, o);
@@ -2526,6 +2637,7 @@ public:
     HRESULT WINAPI putref_entityResolver(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putEntityResolver(nullptr);
@@ -2556,10 +2668,14 @@ public:
     HRESULT WINAPI get_contentHandler(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXContentHandler *ch = nullptr;
             HRESULT hr = r->getContentHandler(&ch);
-            *o = ch;
+            if (!tt_poke(o, static_cast<IUnknown *>(ch))) {
+                if (ch) tt::com_release_safe(ch);
+                return E_POINTER_;
+            }
             return hr;
         }
         return get_handler_slot(content_, o);
@@ -2567,6 +2683,7 @@ public:
     HRESULT WINAPI putref_contentHandler(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putContentHandler(nullptr);
@@ -2597,10 +2714,14 @@ public:
     HRESULT WINAPI get_dtdHandler(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXDTDHandler *dh = nullptr;
             HRESULT hr = r->getDTDHandler(&dh);
-            *o = dh;
+            if (!tt_poke(o, static_cast<IUnknown *>(dh))) {
+                if (dh) tt::com_release_safe(dh);
+                return E_POINTER_;
+            }
             return hr;
         }
         return get_handler_slot(dtd_, o);
@@ -2608,6 +2729,7 @@ public:
     HRESULT WINAPI putref_dtdHandler(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putDTDHandler(nullptr);
@@ -2638,10 +2760,14 @@ public:
     HRESULT WINAPI get_errorHandler(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             ISAXErrorHandler *eh = nullptr;
             HRESULT hr = r->getErrorHandler(&eh);
-            *o = eh;
+            if (!tt_poke(o, static_cast<IUnknown *>(eh))) {
+                if (eh) tt::com_release_safe(eh);
+                return E_POINTER_;
+            }
             return hr;
         }
         return get_handler_slot(error_, o);
@@ -2649,6 +2775,7 @@ public:
     HRESULT WINAPI putref_errorHandler(IUnknown *o) override
     {
         if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
+        SelfPinI<MXXMLFilterObj> self_pin(this);
         if (ScopedCom<ISAXXMLReader> r(owner_reader()); r) {
             if (!o) {
                 r->putErrorHandler(nullptr);
@@ -2697,7 +2824,10 @@ static HRESULT prop_get_iface(ISAXXMLReader *sax, const char16_t *name, T **out)
     tt_VariantInit(&v);
     if (sax->getProperty(reinterpret_cast<const WCHAR *>(name), &v) >= 0 &&
         (v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
-        *out = reinterpret_cast<T *>(v.punkVal);
+        if (!tt_poke(out, reinterpret_cast<T *>(v.punkVal))) {
+            tt::com_release_safe(v.punkVal);
+            return E_POINTER_;
+        }
     }
     return S_OK;
 }
@@ -3192,6 +3322,7 @@ public:
             if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
             tt_VariantInit(res);
         }
+        SelfPinI<VBSAXXMLReaderObj> self_pin(this);
         bool is_put = (flags & (4u /* DISPATCH_PROPERTYPUT */ | 8u /* DISPATCH_PROPERTYPUTREF */)) != 0;
         bool is_get = (flags & 2u /* DISPATCH_PROPERTYGET */) != 0;
         auto get_arg_unk = [&](IUnknown **out_u) -> HRESULT {
@@ -3207,8 +3338,16 @@ public:
         };
         auto finish_get = [&](IDispatch *h, HRESULT hr) -> HRESULT {
             if (hr >= 0) {
-                if (res) { res->vt = VT_DISPATCH; res->pdispVal = h; }
-                else if (h) tt::com_release_safe(h);
+                if (res) {
+                    VARIANT outv;
+                    tt_VariantInit(&outv);
+                    outv.vt = VT_DISPATCH;
+                    outv.pdispVal = h;
+                    if (!tt_poke_copy(res, &outv, sizeof(outv))) {
+                        if (h) tt::com_release_safe(h);
+                        return E_POINTER_;
+                    }
+                } else if (h) tt::com_release_safe(h);
             }
             return hr;
         };
@@ -3242,9 +3381,14 @@ public:
     }
     HRESULT WINAPI getProperty(BSTR pProp, VARIANT *pValue) override
     {
+        if (!pValue || !tt_mem_writable(pValue, sizeof(VARIANT))) return E_POINTER_;
         std::u16string p;
         if (!safe_read_wstr(pProp, &p, false) || p.empty()) return E_INVALIDARG_;
-        HRESULT hr = sax_->getProperty(reinterpret_cast<const WCHAR *>(p.c_str()), pValue);
+        tt_VariantInit(pValue);
+        SelfPinI<VBSAXXMLReaderObj> self_pin(this);
+        VARIANT v;
+        tt_VariantInit(&v);
+        HRESULT hr = sax_->getProperty(reinterpret_cast<const WCHAR *>(p.c_str()), &v);
         auto ieq_ascii = [](const std::u16string &s, const char *lit) -> bool {
             size_t i = 0;
             for (; lit[i]; i++) {
@@ -3257,22 +3401,32 @@ public:
             }
             return i == s.size();
         };
-        if (hr >= 0 && pValue && pValue->vt == VT_UNKNOWN &&
+        if (hr >= 0 && v.vt == VT_UNKNOWN &&
             (ieq_ascii(p, "http://xml.org/sax/properties/lexical-handler") ||
              ieq_ascii(p, "http://xml.org/sax/properties/declaration-handler"))) {
-            if (!pValue->punkVal) {
-                pValue->vt = VT_DISPATCH;
-                pValue->pdispVal = nullptr;
-            } else if (probe_vtable(pValue->punkVal, 3)) {
+            if (!v.punkVal) {
+                v.vt = VT_DISPATCH;
+                v.pdispVal = nullptr;
+            } else if (probe_vtable(v.punkVal, 3)) {
+                ScopedCom<IUnknown> orig_g(v.punkVal);
+                v.vt = VT_EMPTY;
+                v.punkVal = nullptr;
                 IDispatch *disp = nullptr;
                 HRESULT qhr = E_NOINTERFACE_;
-                { tt::AppCall app; qhr = pValue->punkVal->QueryInterface(IID_IDispatch_, reinterpret_cast<void **>(&disp)); }
+                { tt::AppCall app; qhr = orig_g->QueryInterface(IID_IDispatch_, reinterpret_cast<void **>(&disp)); }
                 if (qhr >= 0 && disp) {
-                    ScopedCom<IDispatch> disp_g(disp);
-                    tt::com_release_safe(pValue->punkVal);
-                    pValue->vt = VT_DISPATCH;
-                    pValue->pdispVal = disp_g.detach();
+                    v.vt = VT_DISPATCH;
+                    v.pdispVal = disp;
+                } else {
+                    v.vt = VT_UNKNOWN;
+                    v.punkVal = orig_g.detach();
                 }
+            }
+        }
+        if (hr >= 0) {
+            if (!tt_poke_copy(pValue, &v, sizeof(v))) {
+                tt_VariantClear(&v);
+                return E_POINTER_;
             }
         }
         return hr;
@@ -3603,8 +3757,11 @@ static HRESULT walk_vb_sax_node(xmlNodePtr node,
         } else if (cur->type == XML_COMMENT_NODE) {
             std::u16string c = cur->content ? utf8_to_u16(reinterpret_cast<const char *>(cur->content)) : std::u16string();
             if (sax_lex) {
+                tt::CallRefs crefs;
+                WCHAR *gc = stage_guest_wstr_i(crefs, c);
+                if (!gc) return E_OUTOFMEMORY_;
                 HRESULT hr = E_FAIL_;
-                { tt::AppCall app; hr = sax_lex->comment(reinterpret_cast<const WCHAR *>(c.c_str()), (int32_t)c.size()); }
+                { tt::AppCall app; hr = sax_lex->comment(gc, (int32_t)c.size()); }
                 if (hr < 0) return hr;
             }
             if (vb_lex) {
@@ -5144,6 +5301,7 @@ public:
     HRESULT WINAPI get__newEnum(IUnknown **ppunk) override
     {
         if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_POINTER_;
+        SelfPinI<ParseErrorCollectionObj> self_pin(this);
         std::vector<IUnknown *> raw;
         pthread_mutex_lock(&mu_);
         for (auto &it : items_) raw.push_back(it.get());
@@ -5562,13 +5720,13 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
         std::u16string dpub  = dtd->ExternalID ? utf8_to_u16(reinterpret_cast<const char *>(dtd->ExternalID)) : std::u16string();
         std::u16string dsys  = dtd->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(dtd->SystemID)) : std::u16string();
         if (sax_lex) {
+            tt::CallRefs srefs;
+            WCHAR *gn = stage_guest_wstr_i(srefs, dname);
+            WCHAR *gp = stage_guest_wstr_i(srefs, dpub);
+            WCHAR *gs = stage_guest_wstr_i(srefs, dsys);
+            if (!gn || !gp || !gs) return E_OUTOFMEMORY_;
             HRESULT hr = E_FAIL_;
-            {
-                tt::AppCall app;
-                hr = sax_lex->startDTD(reinterpret_cast<const WCHAR *>(dname.c_str()), (int32_t)dname.size(),
-                                       reinterpret_cast<const WCHAR *>(dpub.c_str()), (int32_t)dpub.size(),
-                                       reinterpret_cast<const WCHAR *>(dsys.c_str()), (int32_t)dsys.size());
-            }
+            { tt::AppCall app; hr = sax_lex->startDTD(gn, (int32_t)dname.size(), gp, (int32_t)dpub.size(), gs, (int32_t)dsys.size()); }
             if (hr < 0) return hr;
         }
         if (vb_lex) {
@@ -5584,12 +5742,12 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                 if (ent->etype == XML_INTERNAL_GENERAL_ENTITY || ent->etype == XML_INTERNAL_PARAMETER_ENTITY) {
                     std::u16string ev = ent->content ? utf8_to_u16(reinterpret_cast<const char *>(ent->content)) : std::u16string();
                     if (sax_decl) {
+                        tt::CallRefs srefs;
+                        WCHAR *gn = stage_guest_wstr_i(srefs, en);
+                        WCHAR *gv = stage_guest_wstr_i(srefs, ev);
+                        if (!gn || !gv) return E_OUTOFMEMORY_;
                         HRESULT hr = E_FAIL_;
-                        {
-                            tt::AppCall app;
-                            hr = sax_decl->internalEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
-                                                              reinterpret_cast<const WCHAR *>(ev.c_str()), (int32_t)ev.size());
-                        }
+                        { tt::AppCall app; hr = sax_decl->internalEntityDecl(gn, (int32_t)en.size(), gv, (int32_t)ev.size()); }
                         if (hr < 0) return hr;
                     }
                     if (vb_decl) {
@@ -5604,14 +5762,14 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                     if (ent->etype == XML_EXTERNAL_GENERAL_UNPARSED_ENTITY) {
                         std::u16string nt = ent->content ? utf8_to_u16(reinterpret_cast<const char *>(ent->content)) : std::u16string();
                         if (sax_dtd) {
+                            tt::CallRefs srefs;
+                            WCHAR *gn = stage_guest_wstr_i(srefs, en);
+                            WCHAR *gp = stage_guest_wstr_i(srefs, ep);
+                            WCHAR *gs = stage_guest_wstr_i(srefs, es);
+                            WCHAR *gnt = stage_guest_wstr_i(srefs, nt);
+                            if (!gn || !gp || !gs || !gnt) return E_OUTOFMEMORY_;
                             HRESULT hr = E_FAIL_;
-                            {
-                                tt::AppCall app;
-                                hr = sax_dtd->unparsedEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
-                                                                 reinterpret_cast<const WCHAR *>(ep.c_str()), (int32_t)ep.size(),
-                                                                 reinterpret_cast<const WCHAR *>(es.c_str()), (int32_t)es.size(),
-                                                                 reinterpret_cast<const WCHAR *>(nt.c_str()), (int32_t)nt.size());
-                            }
+                            { tt::AppCall app; hr = sax_dtd->unparsedEntityDecl(gn, (int32_t)en.size(), gp, (int32_t)ep.size(), gs, (int32_t)es.size(), gnt, (int32_t)nt.size()); }
                             if (hr < 0) return hr;
                         }
                         if (vb_dtd) {
@@ -5622,13 +5780,13 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                         }
                     } else {
                         if (sax_decl) {
+                            tt::CallRefs srefs;
+                            WCHAR *gn = stage_guest_wstr_i(srefs, en);
+                            WCHAR *gp = stage_guest_wstr_i(srefs, ep);
+                            WCHAR *gs = stage_guest_wstr_i(srefs, es);
+                            if (!gn || !gp || !gs) return E_OUTOFMEMORY_;
                             HRESULT hr = E_FAIL_;
-                            {
-                                tt::AppCall app;
-                                hr = sax_decl->externalEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
-                                                                  reinterpret_cast<const WCHAR *>(ep.c_str()), (int32_t)ep.size(),
-                                                                  reinterpret_cast<const WCHAR *>(es.c_str()), (int32_t)es.size());
-                            }
+                            { tt::AppCall app; hr = sax_decl->externalEntityDecl(gn, (int32_t)en.size(), gp, (int32_t)ep.size(), gs, (int32_t)es.size()); }
                             if (hr < 0) return hr;
                         }
                         if (vb_decl) {
@@ -5643,12 +5801,12 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
                 std::u16string en = dc->name ? utf8_to_u16(reinterpret_cast<const char *>(dc->name)) : std::u16string();
                 std::u16string em = u"ANY";
                 if (sax_decl) {
+                    tt::CallRefs srefs;
+                    WCHAR *gn = stage_guest_wstr_i(srefs, en);
+                    WCHAR *gm = stage_guest_wstr_i(srefs, em);
+                    if (!gn || !gm) return E_OUTOFMEMORY_;
                     HRESULT hr = E_FAIL_;
-                    {
-                        tt::AppCall app;
-                        hr = sax_decl->elementDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
-                                                   reinterpret_cast<const WCHAR *>(em.c_str()), (int32_t)em.size());
-                    }
+                    { tt::AppCall app; hr = sax_decl->elementDecl(gn, (int32_t)en.size(), gm, (int32_t)em.size()); }
                     if (hr < 0) return hr;
                 }
                 if (vb_decl) {
@@ -5660,30 +5818,36 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
             }
         }
         if (dtd->notations && (sax_dtd || vb_dtd)) {
-            struct NotCtx { ISAXDTDHandler *sd; IVBSAXDTDHandler *vd; HRESULT hr; } nctx{ sax_dtd, vb_dtd, S_OK };
+            struct NotItem { std::u16string name, pub, sys; };
+            std::vector<NotItem> notations;
             xmlHashScan(reinterpret_cast<xmlHashTablePtr>(dtd->notations), [](void *payload, void *data, const xmlChar *) {
-                auto *c = static_cast<NotCtx *>(data);
-                if (c->hr < 0) return;
+                auto *out = static_cast<std::vector<NotItem> *>(data);
                 xmlNotationPtr nt = static_cast<xmlNotationPtr>(payload);
                 if (!nt || !nt->name) return;
-                std::u16string nn = utf8_to_u16(reinterpret_cast<const char *>(nt->name));
-                std::u16string np = nt->PublicID ? utf8_to_u16(reinterpret_cast<const char *>(nt->PublicID)) : std::u16string();
-                std::u16string ns = nt->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(nt->SystemID)) : std::u16string();
-                if (c->sd) {
-                    {
-                        tt::AppCall app;
-                        c->hr = c->sd->notationDecl(reinterpret_cast<const WCHAR *>(nn.c_str()), (int32_t)nn.size(),
-                                                    reinterpret_cast<const WCHAR *>(np.c_str()), (int32_t)np.size(),
-                                                    reinterpret_cast<const WCHAR *>(ns.c_str()), (int32_t)ns.size());
-                    }
-                    if (c->hr < 0) return;
+                out->push_back({
+                    utf8_to_u16(reinterpret_cast<const char *>(nt->name)),
+                    nt->PublicID ? utf8_to_u16(reinterpret_cast<const char *>(nt->PublicID)) : std::u16string(),
+                    nt->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(nt->SystemID)) : std::u16string()
+                });
+            }, &notations);
+            for (const auto &nt : notations) {
+                if (sax_dtd) {
+                    tt::CallRefs nrefs;
+                    WCHAR *gn = stage_guest_wstr_i(nrefs, nt.name);
+                    WCHAR *gp = stage_guest_wstr_i(nrefs, nt.pub);
+                    WCHAR *gs = stage_guest_wstr_i(nrefs, nt.sys);
+                    if (!gn || !gp || !gs) return E_OUTOFMEMORY_;
+                    HRESULT hr = E_FAIL_;
+                    { tt::AppCall app; hr = sax_dtd->notationDecl(gn, (int32_t)nt.name.size(), gp, (int32_t)nt.pub.size(), gs, (int32_t)nt.sys.size()); }
+                    if (hr < 0) return hr;
                 }
-                if (c->vd) {
-                    BstrGuard bn(nn), bp(np), bs(ns);
-                    { tt::AppCall app; c->hr = c->vd->notationDecl(&bn.b, &bp.b, &bs.b); }
+                if (vb_dtd) {
+                    BstrGuard bn(nt.name), bp(nt.pub), bs(nt.sys);
+                    HRESULT hr = E_FAIL_;
+                    { tt::AppCall app; hr = vb_dtd->notationDecl(&bn.b, &bp.b, &bs.b); }
+                    if (hr < 0) return hr;
                 }
-            }, &nctx);
-            if (nctx.hr < 0) return nctx.hr;
+            }
         }
         if (sax_lex) { HRESULT hr; { tt::AppCall app; hr = sax_lex->endDTD(); } if (hr < 0) return hr; }
         if (vb_lex)  { HRESULT hr; { tt::AppCall app; hr = vb_lex->endDTD();  } if (hr < 0) return hr; }
@@ -5767,8 +5931,13 @@ HRESULT tt_p2_web_xhr_notify_callback(tt::IUnknown *guest_cb, tt::IUnknown *xhr,
         { tt::AppCall app; hr = cb2->OnError(xhr, err_hr); }
         return hr;
     }
+    std::u16string st_u16 = u"OK";
+    if (status_text) safe_read_wstr(status_text, &st_u16, true);
+    tt::CallRefs cb_refs;
+    WCHAR *gst = stage_guest_wstr_i(cb_refs, st_u16);
+    if (!gst) return E_OUTOFMEMORY_;
     HRESULT hr;
-    { tt::AppCall app; hr = cb2->OnHeadersAvailable(xhr, status, status_text ? status_text : reinterpret_cast<const WCHAR *>(u"OK")); }
+    { tt::AppCall app; hr = cb2->OnHeadersAvailable(xhr, status, gst); }
     if (hr < 0) return hr;
     { tt::AppCall app; hr = cb2->OnResponseReceived(xhr, resp_stream); }
     return hr;
