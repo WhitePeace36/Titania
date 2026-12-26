@@ -204,16 +204,19 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
         tt_window *cur = tt_window_get(h);
         return cur && !cur->destroyed && cur->wl && tt_wl_grab_active(cur->wl);
     };
+    {
+    tt::GuestScratch<MSG> m;
+    if (m) {
+    tt::UnwindUndo m_undo(m.heap ? (void *)m.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     if (wl_grab) {
         while (wl_grab_live()) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
-            MSG m;
-            if (tt_PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
-                if (m.message == WM_QUIT) { quit = true; quit_code = (int)m.wParam; break; }
-                if (tt_msg_filter(&m, 4 /* MSGF_SIZE */)) continue;
-                if ((m.message >= WM_MOUSEMOVE && m.message <= 0x020E) || (m.message >= 0x00A0 && m.message <= 0x00AD)) continue;   /* the compositor's drag */
-                tt_TranslateMessage(&m);
-                tt_DispatchMessageW(&m);
+            if (tt_PeekMessageW(m.get(), NULL, 0, 0, PM_REMOVE)) {
+                if (m->message == WM_QUIT) { quit = true; quit_code = (int)m->wParam; break; }
+                if (tt_msg_filter(m.get(), 4 /* MSGF_SIZE */)) continue;
+                if ((m->message >= WM_MOUSEMOVE && m->message <= 0x020E) || (m->message >= 0x00A0 && m->message <= 0x00AD)) continue;   /* the compositor's drag */
+                tt_TranslateMessage(m.get());
+                tt_DispatchMessageW(m.get());
                 continue;
             }
             if (!wl_grab_live()) break;
@@ -226,16 +229,15 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
     } else {
         while (tt_window_get(h) && __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE) == h) {
             uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
-            MSG m;
-            if (tt_PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
-                if (m.message == WM_QUIT) { quit = true; quit_code = (int)m.wParam; break; }
-                if (tt_msg_filter(&m, 4 /* MSGF_SIZE */)) continue;
-                if (m.message == WM_LBUTTONUP || (m.message == WM_KEYDOWN && m.wParam == 0x0D /* VK_RETURN */)) break;
-                if (m.message == WM_KEYDOWN && m.wParam == 0x1B /* VK_ESCAPE */) {
+            if (tt_PeekMessageW(m.get(), NULL, 0, 0, PM_REMOVE)) {
+                if (m->message == WM_QUIT) { quit = true; quit_code = (int)m->wParam; break; }
+                if (tt_msg_filter(m.get(), 4 /* MSGF_SIZE */)) continue;
+                if (m->message == WM_LBUTTONUP || (m->message == WM_KEYDOWN && m->wParam == 0x0D /* VK_RETURN */)) break;
+                if (m->message == WM_KEYDOWN && m->wParam == 0x1B /* VK_ESCAPE */) {
                     tt_SetWindowPos(h, NULL, orig.left, orig.top, orig.right - orig.left, orig.bottom - orig.top, SWP_NOZORDER | SWP_NOACTIVATE);
                     break;
                 }
-                if (m.message == WM_MOUSEMOVE) {
+                if (m->message == WM_MOUSEMOVE) {
                     POINT pt = cursor_pos_get();
                     LONG dx = pt.x - anchor.x, dy = pt.y - anchor.y;
                     RECT nr = orig;
@@ -250,8 +252,8 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
                     tt_SetWindowPos(h, NULL, nr.left, nr.top, nr.right - nr.left, nr.bottom - nr.top, SWP_NOZORDER | SWP_NOACTIVATE);
                     continue;
                 }
-                tt_TranslateMessage(&m);
-                tt_DispatchMessageW(&m);
+                tt_TranslateMessage(m.get());
+                tt_DispatchMessageW(m.get());
                 continue;
             }
             struct timespec ts = { 0, 100000000 };
@@ -260,6 +262,8 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
                 tt_futex_wait(&me->wake_seq, seq, &ts);
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         }
+    }
+    }
     }
     on_unwind.end();   /* (what follows calls the program) */
     __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);

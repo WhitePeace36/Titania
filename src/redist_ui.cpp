@@ -22,6 +22,7 @@
 #include "user.h"
 #include "util/k32_alloc.h"
 #include "util/runtime_exe.h"
+#include "util/unwind_undo.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -624,16 +625,19 @@ int redist_ui_main()
         u.ask();
     }
     w.set_timer(u.wnd, T_POLL, 100, nullptr);
-    MSG msg;
-    typedef BOOL (WINAPI *getmsg_t)(MSG *, HWND, UINT, UINT);
-    getmsg_t getmsg = api<getmsg_t>("user32", "GetMessageW");
-    auto isdlg = api<BOOL (WINAPI *)(HWND, MSG *)>("user32", "IsDialogMessageW");
-    auto translate = api<BOOL (WINAPI *)(const MSG *)>("user32", "TranslateMessage");
-    auto dispatch = api<LRESULT (WINAPI *)(const MSG *)>("user32", "DispatchMessageW");
-    while (getmsg(&msg, nullptr, 0, 0) > 0) {
-        if (u.wnd && isdlg && isdlg(u.wnd, &msg)) continue;   /* Tab, Enter, Esc between the buttons */
-        translate(&msg);
-        dispatch(&msg);
+    tt::GuestScratch<MSG> msg;
+    if (msg) {
+        tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        typedef BOOL (WINAPI *getmsg_t)(MSG *, HWND, UINT, UINT);
+        getmsg_t getmsg = api<getmsg_t>("user32", "GetMessageW");
+        auto isdlg = api<BOOL (WINAPI *)(HWND, MSG *)>("user32", "IsDialogMessageW");
+        auto translate = api<BOOL (WINAPI *)(const MSG *)>("user32", "TranslateMessage");
+        auto dispatch = api<LRESULT (WINAPI *)(const MSG *)>("user32", "DispatchMessageW");
+        while (getmsg(msg.get(), nullptr, 0, 0) > 0) {
+            if (u.wnd && isdlg && isdlg(u.wnd, msg.get())) continue;   /* Tab, Enter, Esc between the buttons */
+            translate(msg.get());
+            dispatch(msg.get());
+        }
     }
     u.stop_child();
     if (u.trace) fprintf(stderr, "ui: result %d\n", u.result);

@@ -211,6 +211,13 @@ static void ensure_memstream_vtables(void)
 {
     if (__atomic_load_n(&g_inproc_vtbl_guest, __ATOMIC_ACQUIRE)) return;
 
+    struct KeepLastError {
+        bool ok;
+        DWORD e;
+        KeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
+        ~KeepLastError() { if (ok) tt_set_last_error(e); }
+    } keep;
+
     tt::ScopedLock l(g_vtbl_lock);
     if (g_inproc_vtbl_guest) return;
 

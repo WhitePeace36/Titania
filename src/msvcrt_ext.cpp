@@ -522,12 +522,13 @@ struct win_phe {
     };
 };
 
+extern "C" BOOL tt_heap_walk_internal(HANDLE heap, void *e);   /* kernel32_heap.cpp */
+
 static CDECL int tt__heapwalk(ms_heapinfo *next)
 {
     if (!next) { tt_crt_invalid_parameter(); errno = EINVAL; return -1 /* _HEAPBADBEGIN */; }
     HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
     auto hv = k32<BOOL (WINAPI *)(HANDLE, DWORD, const void *)>("HeapValidate");
-    auto hw = k32<BOOL (WINAPI *)(HANDLE, win_phe *)>("HeapWalk");
     auto gle = k32<DWORD (WINAPI *)(void)>("GetLastError");
 
     win_phe phe = {};
@@ -540,7 +541,7 @@ static CDECL int tt__heapwalk(ms_heapinfo *next)
         return -4 /* _HEAPBADNODE */;
     }
     for (;;) {
-        if (!hw || !hw(heap, &phe)) {
+        if (!tt_heap_walk_internal(heap, &phe)) {
             DWORD err = gle ? gle() : 259;
             if (err == 259 /* ERROR_NO_MORE_ITEMS */) return -5 /* _HEAPEND */;
             crt_dosmaperr(err);

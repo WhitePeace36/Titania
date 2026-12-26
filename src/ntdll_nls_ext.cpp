@@ -1114,8 +1114,16 @@ constexpr NTSTATUS ST_NOT_FOUND_N    = (NTSTATUS)0xC0000225;
 
 static int64_t g_RtlpFreezeTimeBias = 0;
 
+struct KeepLastError {
+    bool ok;
+    DWORD e;
+    KeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
+    ~KeepLastError() { if (ok) tt_set_last_error(e); }
+};
+
 void *nls_heap_alloc(SIZE_T bytes)
 {
+    KeepLastError keep;
     static void *gph_s_, *ha_s_;
     auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&gph_s_, "kernel32", "GetProcessHeap");
     auto ha = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&ha_s_, "kernel32", "HeapAlloc");
@@ -1125,6 +1133,7 @@ void *nls_heap_alloc(SIZE_T bytes)
 void nls_heap_free(void *p)
 {
     if (!p) return;
+    KeepLastError keep;
     static void *gph_s_, *hf_s_;
     auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&gph_s_, "kernel32", "GetProcessHeap");
     auto hf = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_cached_builtin(&hf_s_, "kernel32", "HeapFree");

@@ -22,6 +22,7 @@
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
 #include "util/k32_alloc.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include "nt_hook_call.h"
 #include "codepage.h"
@@ -317,12 +318,20 @@ static WINAPI BOOL tt_VirtualProtectFromApp(void *addr, SIZE_T size, ULONG new_p
     static void *s_ntpv;
     auto pNtPV = (NTSTATUS (WINAPI *)(HANDLE, void **, SIZE_T *, ULONG, ULONG *))tt_cached_builtin(&s_ntpv, "ntdll", "NtProtectVirtualMemory");
     if (!pNtPV) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
-    void *base = addr;
-    SIZE_T sz = size;
+    struct ProtectArgs { void *base; SIZE_T sz; };
+    tt::GuestScratch<ProtectArgs> a;
+    if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    a->base = addr;
+    a->sz = size;
     static void *s_hk;
     void *hk = tt_ntdll_hooked(&s_hk, "NtProtectVirtualMemory");   /* a program's hook on it */
-    NTSTATUS st = hk ? tt_hooked_nt(hk, (HANDLE)(LONG_PTR)-1, &base, &sz, new_prot, old_prot)
-                     : pNtPV((HANDLE)(LONG_PTR)-1, &base, &sz, new_prot, old_prot);
+    NTSTATUS st;
+    if (hk) {
+        tt::UnwindUndo a_undo(a.heap ? (void *)a.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        st = tt_hooked_nt(hk, (HANDLE)(LONG_PTR)-1, &a->base, &a->sz, new_prot, old_prot);
+    } else {
+        st = pNtPV((HANDLE)(LONG_PTR)-1, &a->base, &a->sz, new_prot, old_prot);
+    }
     if (st < 0) {
         tt_set_last_nt_error(st);
         return FALSE;

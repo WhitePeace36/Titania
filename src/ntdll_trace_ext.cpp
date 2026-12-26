@@ -415,24 +415,25 @@ bool acquire_trace_db(RTL_TRACE_DATABASE_ *db, bool allow_destroying = false)
     return true;
 }
 
-void release_trace_db(RTL_TRACE_DATABASE_ *db)
+void release_trace_db(RTL_TRACE_DATABASE_ *db, bool plain = false)
 {
     if (!db) return;
     bool destroy_now = false;
-    {
-        tt::ScopedLock l(g_trace_db_lock);
-        if (--db->Refs == 0) {
-            g_trace_dbs.erase(db);
-            destroy_now = true;
-        }
+    if (plain) tt_mutex_lock_plain(&g_trace_db_lock);
+    else pthread_mutex_lock(&g_trace_db_lock);
+    if (--db->Refs == 0) {
+        g_trace_dbs.erase(db);
+        destroy_now = true;
     }
+    if (plain) tt_mutex_unlock_plain(&g_trace_db_lock);
+    else pthread_mutex_unlock(&g_trace_db_lock);
     if (destroy_now) {
         pthread_mutex_destroy(&db->Lock);
         free(db);
     }
 }
 
-void release_trace_db_undo(void *p) { release_trace_db((RTL_TRACE_DATABASE_ *)p); }
+void release_trace_db_undo(void *p) { release_trace_db((RTL_TRACE_DATABASE_ *)p, true); }
 void trace_free_undo(void *p) { free(p); }
 
 struct TraceHeapGuard {
@@ -972,9 +973,14 @@ static WINAPI NTSTATUS tt_EtwReplyNotification(void *hdr)
 static WINAPI HANDLE tt_EtwpCreateEtwThread(void *start_routine, void *param)
 {
     if (!start_routine) return nullptr;
+    struct KeepLastError {
+        bool ok;
+        DWORD e;
+        KeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
+        ~KeepLastError() { if (ok) tt_set_last_error(e); }
+    } keep;
     API(ct, "kernel32", CreateThread, WINAPI HANDLE (*CreateThread_t)(void *, SIZE_T, void *, void *, DWORD, DWORD *));
-    DWORD tid = 0;
-    return ct ? ct(nullptr, 0, start_routine, param, 0, &tid) : nullptr;
+    return ct ? ct(nullptr, 0, start_routine, param, 0, nullptr) : nullptr;
 }
 
 static WINAPI NTSTATUS tt_EtwpGetCpuSpeed(ULONG *speed_mhz)

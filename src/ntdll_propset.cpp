@@ -644,6 +644,12 @@ static WINAPI BOOLEAN tt_RtlConvertPropertyToVariant(const SERIALIZEDPROPERTYVAL
             if (!pvar->pwszVal) { pvar->vt = VT_EMPTY_; return FALSE; }
             return TRUE;
         }
+        struct KeepLastError {
+            bool ok;
+            DWORD e;
+            KeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
+            ~KeepLastError() { if (ok) tt_set_last_error(e); }
+        } keep;
         API(mb2wc, "kernel32", MultiByteToWideChar, int (WINAPI *MultiByteToWideChar_t)(UINT, DWORD, const char *, int, WCHAR *, int));
         if (!mb2wc) { pvar->vt = VT_EMPTY_; return FALSE; }
         int wn = mb2wc(cp, 0, reinterpret_cast<const char *>(d + 4), slen, nullptr, 0);
@@ -730,6 +736,12 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
                 need += 4ull + ((bytes + 3ull) & ~3ull);
             } else {
                 UINT cp = CodePage ? (UINT)CodePage : 0u;
+                struct KeepLastError {
+                    bool ok;
+                    DWORD e;
+                    KeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
+                    ~KeepLastError() { if (ok) tt_set_last_error(e); }
+                } keep;
                 API(wc2mb, "kernel32", WideCharToMultiByte,
                     int (WINAPI *WideCharToMultiByte_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *));
                 if (!wc2mb) return nullptr;

@@ -483,12 +483,20 @@ struct PSSNT_CAPTURE_DESC_ {
     ULONG ContextFlags;
 };
 
+struct KeepLastError {
+    bool ok;
+    DWORD e;
+    KeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
+    ~KeepLastError() { if (ok) tt_set_last_error(e); }
+};
+
 } // namespace
 
 static WINAPI NTSTATUS tt_PssNtCaptureSnapshot(HANDLE *out, HANDLE proc, ULONG flags, ULONG ctx_flags)
 {
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
+    KeepLastError keep;
     static void *s_fn;
     using fn_t = WINAPI DWORD (*)(HANDLE, DWORD, DWORD, HANDLE *);
     auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssCaptureSnapshot");
@@ -501,6 +509,7 @@ static WINAPI NTSTATUS tt_PssNtDuplicateSnapshot(HANDLE src_proc, HANDLE snap, H
 {
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
+    KeepLastError keep;
     static void *s_fn;
     using fn_t = WINAPI DWORD (*)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD);
     auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssDuplicateSnapshot");
@@ -510,6 +519,7 @@ static WINAPI NTSTATUS tt_PssNtDuplicateSnapshot(HANDLE src_proc, HANDLE snap, H
 
 static WINAPI NTSTATUS tt_PssNtFreeSnapshot(HANDLE snap)
 {
+    KeepLastError keep;
     static void *s_fn;
     using fn_t = WINAPI DWORD (*)(HANDLE, HANDLE);
     auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssFreeSnapshot");
@@ -521,6 +531,7 @@ static WINAPI NTSTATUS tt_PssNtFreeRemoteSnapshot(HANDLE proc, HANDLE snap)
 {
     NTSTATUS st = validate_process_handle(proc, 0);
     if (st) return st;
+    KeepLastError keep;
     static void *s_fn;
     using fn_t = WINAPI DWORD (*)(HANDLE, HANDLE);
     auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssFreeSnapshot");
@@ -530,6 +541,7 @@ static WINAPI NTSTATUS tt_PssNtFreeRemoteSnapshot(HANDLE proc, HANDLE snap)
 
 static WINAPI NTSTATUS tt_PssNtFreeWalkMarker(HANDLE marker)
 {
+    KeepLastError keep;
     static void *s_fn;
     using fn_t = WINAPI DWORD (*)(HANDLE);
     auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssWalkMarkerFree");
@@ -541,6 +553,7 @@ static WINAPI NTSTATUS tt_PssNtQuerySnapshot(HANDLE snap, ULONG info_cls, void *
 {
     NTSTATUS st = 0;
     if (buf_len && !probe_wr(buf, buf_len, &st)) return st;
+    KeepLastError keep;
     static void *s_fn;
     using fn_t = WINAPI DWORD (*)(HANDLE, DWORD, void *, DWORD);
     auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssQuerySnapshot");
@@ -552,6 +565,7 @@ static WINAPI NTSTATUS tt_PssNtWalkSnapshot(HANDLE snap, ULONG info_cls, HANDLE 
 {
     NTSTATUS st = 0;
     if (buf_len && !probe_wr(buf, buf_len, &st)) return st;
+    KeepLastError keep;
     static void *s_fn;
     using fn_t = WINAPI DWORD (*)(HANDLE, DWORD, HANDLE, void *, DWORD);
     auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssWalkSnapshot");

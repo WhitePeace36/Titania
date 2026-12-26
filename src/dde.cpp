@@ -1546,18 +1546,23 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
 
     uint64_t t0 = tt_monotonic_100ns() / 10000;
     uint64_t limit = (dwTimeout == 0xFFFFFFFFu) ? 5000 : dwTimeout;
-    while (!st.got_reply) {
-        MSG msg;
-        while (tt_user_take_msg(&msg, nullptr, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */) ||
-               tt_user_take_msg(&msg, cli_hwnd, 0, 0)) {
-            disp(&msg);
-            if (st.got_reply) break;
+    {
+        tt::GuestScratch<MSG> msg;
+        if (msg) {
+            tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+            while (!st.got_reply) {
+                while (tt_user_take_msg(msg.get(), nullptr, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */) ||
+                       tt_user_take_msg(msg.get(), cli_hwnd, 0, 0)) {
+                    disp(msg.get());
+                    if (st.got_reply) break;
+                }
+                if (st.got_reply) break;
+                uint64_t elapsed = (tt_monotonic_100ns() / 10000) - t0;
+                if (elapsed >= limit) break;
+                DWORD rem = (DWORD)(limit - elapsed);
+                mwmo(0, nullptr, FALSE, rem > 50 ? 50 : rem, 0x04FF /* QS_ALLINPUT */);
+            }
         }
-        if (st.got_reply) break;
-        uint64_t elapsed = (tt_monotonic_100ns() / 10000) - t0;
-        if (elapsed >= limit) break;
-        DWORD rem = (DWORD)(limit - elapsed);
-        mwmo(0, nullptr, FALSE, rem > 50 ? 50 : rem, 0x04FF /* QS_ALLINPUT */);
     }
     swl(cli_hwnd, -21 /* GWLP_USERDATA */, 0);
 

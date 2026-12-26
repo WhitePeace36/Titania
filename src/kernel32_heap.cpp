@@ -4792,6 +4792,10 @@ static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
     if (!tt_probe_write_range(e, sizeof(*e), &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return heap_walk_impl(heap, e, NULL);
 }
+extern "C" BOOL tt_heap_walk_internal(HANDLE heap, void *e)
+{
+    return heap_walk_impl(heap, (PROCESS_HEAP_ENTRY_ *)e, NULL);
+}
 
 /* ---- ntdll Rtl* heap exports ---- */
 struct rtl_heap_entry_ {
@@ -4950,9 +4954,23 @@ struct RTL_HEAP_PARAMETERS_ {
     SIZE_T Reserved[2];
 };
 
+struct HeapKeepLastError {
+    bool ok;
+    DWORD e;
+    HeapKeepLastError() : ok(tt_thread_has_teb()), e(ok ? tt_get_last_error() : 0) {}
+    ~HeapKeepLastError() { if (ok) tt_set_last_error(e); }
+};
+
+static WINAPI DWORD tt_RtlGetProcessHeaps(DWORD n, HANDLE *hs)
+{
+    HeapKeepLastError keep;
+    return tt_GetProcessHeaps(n, hs);
+}
+
 static WINAPI HANDLE tt_RtlCreateHeap(ULONG flags, void *base, SIZE_T reserve, SIZE_T commit, void *lock, void *params)
 {
     (void)lock;
+    HeapKeepLastError keep;
     xheap::commit_routine_t commit_fn = nullptr;
     if (params) {
         ULONG plen = 0;
@@ -4981,6 +4999,7 @@ static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
 {
     if (!h) return nullptr;
     if (is_process_heap_handle(h)) return h;
+    HeapKeepLastError keep;
     if (!tt_HeapDestroy(h)) {
         extern uint8_t *tt_current_peb(void);
         uint8_t *peb = tt_current_peb();
@@ -4994,10 +5013,10 @@ static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
     }
     return nullptr;
 }
-static WINAPI BOOLEAN tt_RtlLockHeap(HANDLE h) { return (BOOLEAN)tt_HeapLock(h); }
-static WINAPI BOOLEAN tt_RtlUnlockHeap(HANDLE h) { return (BOOLEAN)tt_HeapUnlock(h); }
-static WINAPI ULONG tt_RtlCompactHeap(HANDLE h, ULONG f) { return (ULONG)tt_HeapCompact(h, f); }
-static WINAPI BOOLEAN tt_RtlValidateHeap(HANDLE h, ULONG f, const void *p) { return (BOOLEAN)tt_HeapValidate(h, f, p); }
+static WINAPI BOOLEAN tt_RtlLockHeap(HANDLE h) { HeapKeepLastError keep; return (BOOLEAN)tt_HeapLock(h); }
+static WINAPI BOOLEAN tt_RtlUnlockHeap(HANDLE h) { HeapKeepLastError keep; return (BOOLEAN)tt_HeapUnlock(h); }
+static WINAPI ULONG tt_RtlCompactHeap(HANDLE h, ULONG f) { HeapKeepLastError keep; return (ULONG)tt_HeapCompact(h, f); }
+static WINAPI BOOLEAN tt_RtlValidateHeap(HANDLE h, ULONG f, const void *p) { HeapKeepLastError keep; return (BOOLEAN)tt_HeapValidate(h, f, p); }
 
 static WINAPI NTSTATUS tt_RtlWalkHeap(HANDLE heap, void *entry_ptr)
 {
@@ -5116,6 +5135,7 @@ static void *mem_lookup_moveable_handle(const void *ptr);
 
 static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void **user_val, ULONG *user_flags)
 {
+    HeapKeepLastError keep;
     NTSTATUS pst = 0;
     if (user_flags) tt_probe_write_val(user_flags, (ULONG)0, &pst);
     if (!ptr || !tt_HeapValidate(h, f, ptr)) {
@@ -5143,6 +5163,7 @@ static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void *
 
 static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void *user_val)
 {
+    HeapKeepLastError keep;
     if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
     void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     bool has_inline = false;
@@ -5166,10 +5187,8 @@ static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void 
 
 static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG clear_flags, ULONG set_flags)
 {
-    if ((clear_flags | set_flags) & ~0xE00u) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    if ((clear_flags | set_flags) & ~0xE00u) return FALSE;
+    HeapKeepLastError keep;
     if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
     void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     pthread_mutex_lock(&g_heap_meta_lock);
@@ -6083,7 +6102,7 @@ TT_EXPORTS("kernel32", k32misc_heap, TT_X(GetProcessHeap), TT_X(HeapCreate), TT_
     TT_X(GlobalUnWire), TT_X(GlobalFix), TT_X(GlobalUnfix), TT_X(GlobalCompact), TT_X(LocalCompact), TT_X(LocalShrink), TT_X(GlobalMemoryStatusEx),
     TT_X(GlobalMemoryStatus), TT_X(TitaniaHeapTest))
 TT_EXPORTS("ntdll", k32misc_heap_nt,
-    { "RtlGetProcessHeaps", (void *)tt_GetProcessHeaps },
+    TT_X(RtlGetProcessHeaps),
     TT_X(RtlCreateHeap), TT_X(RtlDestroyHeap), TT_X(RtlLockHeap), TT_X(RtlUnlockHeap),
     TT_X(RtlCompactHeap), TT_X(RtlValidateHeap), TT_X(RtlWalkHeap),
     TT_X(RtlQueryHeapInformation), TT_X(RtlSetHeapInformation),

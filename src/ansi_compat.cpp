@@ -65,13 +65,15 @@ static WINAPI int tt_GetKeyNameTextA(LONG lp, LPSTR buf, int n)
         buf[0] = 0;
         return 0;
     }
-    WCHAR w[64];
-    int k = api<int (WINAPI *)(LONG, LPWSTR, int)>("user32", "GetKeyNameTextW")(lp, w, 64);
+    struct KeyBuf { WCHAR w[64]; };
+    tt::GuestScratch<KeyBuf> w;
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    int k = api<int (WINAPI *)(LONG, LPWSTR, int)>("user32", "GetKeyNameTextW")(lp, w->w, 64);
     if (k < 0) k = 0;
     if (k > 63) k = 63;
-    while (k > 0 && tt_utf16_to_acp(w, k, nullptr, 0) > n - 1) k--;
+    while (k > 0 && tt_utf16_to_acp(w->w, k, nullptr, 0) > n - 1) k--;
     char tmp[256];
-    int copy = k > 0 ? tt_utf16_to_acp(w, k, tmp, (int)sizeof(tmp)) : 0;
+    int copy = k > 0 ? tt_utf16_to_acp(w->w, k, tmp, (int)sizeof(tmp)) : 0;
     if (copy < 0) copy = 0;
     if (copy > n - 1) copy = n - 1;
     if (!tt_probe_write_range(buf, (size_t)copy + 1, &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }

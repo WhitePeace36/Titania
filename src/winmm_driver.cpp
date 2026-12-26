@@ -15,6 +15,7 @@
 #include "com.h"
 #include "util/code_ptr.h"
 #include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <vector>
 
@@ -259,10 +260,13 @@ static WINAPI UINT tt_mmTaskCreate(void (CDECL *cb)(DWORD_PTR), HANDLE *out, DWO
 static WINAPI void tt_mmTaskBlock(DWORD tid)
 {
     (void)tid;   /* Windows blocks the calling task, whatever the ID */
-    struct { HANDLE hwnd; UINT message; WPARAM w; LPARAM l; DWORD time; LONG x, y; } m;   /* MSG */
+    struct Msg_ { HANDLE hwnd; UINT message; WPARAM w; LPARAM l; DWORD time; LONG x, y; };   /* MSG */
+    tt::GuestScratch<Msg_> m;
+    if (!m) return;
+    tt::UnwindUndo m_undo(m.heap ? (void *)m.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     auto get = api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT)>("user32", "GetMessageW");
     auto dispatch = api<LRESULT (WINAPI *)(const void *)>("user32", "DispatchMessageW");
-    while (get(&m, nullptr, 0, 0) > 0 && m.message != WM_USER_) dispatch(&m);   /* only mmTaskSignal's WM_USER ends it */
+    while (get(m.get(), nullptr, 0, 0) > 0 && m->message != WM_USER_) dispatch(m.get());   /* only mmTaskSignal's WM_USER ends it */
 }
 static WINAPI BOOL tt_mmTaskSignal(DWORD tid)
 {

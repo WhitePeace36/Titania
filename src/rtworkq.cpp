@@ -251,6 +251,8 @@ WINAPI DWORD work_thunk(void *p)
     return 0;
 }
 
+extern "C" bool tt_tp_queue_work_internal(DWORD (WINAPI *fn)(void *), void *ctx);   /* threadpool.cpp */
+
 bool queue_work(void (*fn)(void *), void *ctx)
 {
     typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(void *), void *, ULONG);
@@ -258,6 +260,16 @@ bool queue_work(void (*fn)(void *), void *ctx)
     Work *w = new (std::nothrow) Work{ fn, ctx };
     if (!w) return false;
     if (quwi && quwi(work_thunk, w, 0)) return true;
+    delete w;
+    return false;
+}
+
+/* Host-only handover submit for at_end=true unwinds: no TEB ActCtx read, no LastError clobber, plain locks. */
+bool queue_work_host(void (*fn)(void *), void *ctx)
+{
+    Work *w = new (std::nothrow) Work{ fn, ctx };
+    if (!w) return false;
+    if (tt_tp_queue_work_internal(work_thunk, w)) return true;
     delete w;
     return false;
 }
@@ -620,7 +632,7 @@ DWORD publish_queue(UserQueue *q)
 bool call_item(UserQueue *q, IMFAsyncResult_ *r)
 {
     static constexpr auto done = [](UserQueue *p) { p->running--; if (p->dead) pthread_cond_broadcast(&p->idle); };   /* p->m held */
-    tt::UnwindUndo ended(nullptr, [](void *p) { if (p) { tt::ScopedLock l(((UserQueue *)p)->m); done((UserQueue *)p); } }, true);
+    tt::UnwindUndo ended(nullptr, [](void *p) { if (p) { UserQueue *uq = (UserQueue *)p; tt_mutex_lock_plain(&uq->m); done(uq); tt_mutex_unlock_plain(&uq->m); } }, true);
     {
         tt::ScopedLock l(q->m);
         if (!r && (q->dead || q->items.empty())) { q->draining = false; return false; }
@@ -698,8 +710,11 @@ void drain_queue(void *p)
     tt::UnwindUndo host_ended(q, [](void *o) {
         if (!tt_unwind_ending) return;
         UserQueue *uq = (UserQueue *)o;
-        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !queue_work(drain_queue, o)) {
-            { tt::ScopedLock l(uq->m); uq->draining = false; if (uq->dead) pthread_cond_broadcast(&uq->idle); }
+        if (tt_process_is_terminating() || rtwq_test_fail_handover() || !queue_work_host(drain_queue, o)) {
+            tt_mutex_lock_plain(&uq->m);
+            uq->draining = false;
+            if (uq->dead) pthread_cond_broadcast(&uq->idle);
+            tt_mutex_unlock_plain(&uq->m);
             unref_queue_host_only(uq);
         }
     }, true);
@@ -725,16 +740,22 @@ void window_queue(void *p)
             unref_queue_host_only(uq);
     }, true);
     const Win32 &w = w32();
-    alignas(8) unsigned char msg[64];   /* MSG */
-    w.PeekMessageW(msg, nullptr, 0, 0, 0);
-    for (;;) {
-        while (call_item(q, nullptr)) {}
-        {
-            tt::ScopedLock l(q->m);
-            if (q->dead || (q->closing && q->items.empty())) break;
+    struct MsgBuf { alignas(8) unsigned char b[64]; };   /* MSG */
+    {
+        tt::GuestScratch<MsgBuf> msg;
+        if (msg) {
+            tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+            w.PeekMessageW(msg.get(), nullptr, 0, 0, 0);
+            for (;;) {
+                while (call_item(q, nullptr)) {}
+                {
+                    tt::ScopedLock l(q->m);
+                    if (q->dead || (q->closing && q->items.empty())) break;
+                }
+                w.MsgWaitForMultipleObjectsEx(1, &q->wake, 0xFFFFFFFF, 0x04FF /* QS_ALLINPUT */, 4 /* MWMO_INPUTAVAILABLE */);
+                while (w.PeekMessageW(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) { w.TranslateMessage(msg.get()); w.DispatchMessageW(msg.get()); }
+            }
         }
-        w.MsgWaitForMultipleObjectsEx(1, &q->wake, 0xFFFFFFFF, 0x04FF /* QS_ALLINPUT */, 4 /* MWMO_INPUTAVAILABLE */);
-        while (w.PeekMessageW(msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) { w.TranslateMessage(msg); w.DispatchMessageW(msg); }
     }
     host_ended.end();
     guest_ended.end();
@@ -844,25 +865,27 @@ public:
             if (!p) return;
             UserQueue *sq = (UserQueue *)p;
             bool need_worker = false;
-            {
-                tt::ScopedLock l(sq->m);
-                sq->running--;
-                if (sq->dead) {
-                    sq->draining = false;
-                    pthread_cond_broadcast(&sq->idle);
-                } else if (tt_unwind_ending) {
-                    if (!tt_process_is_terminating() && !sq->items.empty()) need_worker = true;
-                    else sq->draining = false;
-                }
+            tt_mutex_lock_plain(&sq->m);
+            sq->running--;
+            if (sq->dead) {
+                sq->draining = false;
+                pthread_cond_broadcast(&sq->idle);
+            } else if (tt_unwind_ending) {
+                if (!tt_process_is_terminating() && !sq->items.empty()) need_worker = true;
+                else sq->draining = false;
             }
+            tt_mutex_unlock_plain(&sq->m);
             if (tt_unwind_ending) {
                 if (need_worker) {
-                    if (!queue_work([](void *o) {
+                    if (!queue_work_host([](void *o) {
                         UserQueue *q = (UserQueue *)o;
                         if (!tt_process_is_terminating()) serial_advance(q);
                         unref_queue(q);
                     }, sq)) {
-                        { tt::ScopedLock l(sq->m); sq->draining = false; if (sq->dead) pthread_cond_broadcast(&sq->idle); }
+                        tt_mutex_lock_plain(&sq->m);
+                        sq->draining = false;
+                        if (sq->dead) pthread_cond_broadcast(&sq->idle);
+                        tt_mutex_unlock_plain(&sq->m);
                         unref_queue_host_only(sq);
                     }
                 } else {
@@ -1152,14 +1175,16 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
     /* the callback or ctx->Release ended the thread (bug: RtwqShutdown waited for it for ever). A removed item stays: freeing it calls the program */
     tt::UnwindUndo active_undo(nullptr, [](void *p) {
         if (!p) return;
-        tt::ScopedLock l(timed_lock);
+        tt_mutex_lock_plain(&timed_lock);
         --active_periodic;
         pthread_cond_broadcast(&periodic_idle);
+        tt_mutex_unlock_plain(&timed_lock);
     }, true);
     tt::UnwindUndo ref_undo(nullptr, [](void *p) {
         if (!p) return;
-        tt::ScopedLock l(timed_lock);
+        tt_mutex_lock_plain(&timed_lock);
         --((TimedItem *)p)->refs;
+        tt_mutex_unlock_plain(&timed_lock);
     }, true);
     {
         tt::ScopedLock l(timed_lock);
@@ -1307,9 +1332,10 @@ HRESULT tt_rtwq_startup(void)
     bool set_starting = false;
     tt::UnwindUndo start_undo(nullptr, [](void *p) {
         if (!p) return;
-        tt::ScopedLock l(platform_lock_m);
+        tt_mutex_lock_plain(&platform_lock_m);
         platform_starting_up = false;
         pthread_cond_broadcast(&platform_cv);
+        tt_mutex_unlock_plain(&platform_lock_m);
     }, true);
     {
         tt::ScopedLock l(platform_lock_m);
@@ -1357,9 +1383,10 @@ HRESULT tt_rtwq_shutdown(void)
     bool set_shutting = false;
     tt::UnwindUndo shut_undo(nullptr, [](void *p) {
         if (!p) return;
-        tt::ScopedLock l(platform_lock_m);
+        tt_mutex_lock_plain(&platform_lock_m);
         platform_shutting_down = false;
         pthread_cond_broadcast(&platform_cv);
+        tt_mutex_unlock_plain(&platform_lock_m);
     }, true);
     {
         tt::ScopedLock l(platform_lock_m);

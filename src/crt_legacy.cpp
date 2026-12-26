@@ -705,17 +705,18 @@ static CDECL unsigned int tt__setsystime(ms_tm *t, unsigned int ms)
     return gle ? (unsigned int)gle() : 1;
 }
 
+extern "C" BOOL tt_heap_walk_internal(HANDLE heap, void *e);   /* kernel32_heap.cpp */
+
 static CDECL size_t tt__heapused(size_t *pUsed, size_t *pCommit)
 {
     HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
     auto hl = k32<BOOL (WINAPI *)(HANDLE)>("HeapLock");
     auto hu = k32<BOOL (WINAPI *)(HANDLE)>("HeapUnlock");
-    auto hw = k32<BOOL (WINAPI *)(HANDLE, win_phe_legacy *)>("HeapWalk");
     size_t used = 0, commit = 0;
-    if (heap && hw) {
+    if (heap) {
         bool locked = hl && hl(heap);
         win_phe_legacy phe = {};
-        while (hw(heap, &phe)) {
+        while (tt_heap_walk_internal(heap, &phe)) {
             if (phe.wFlags & 0x0001 /* PROCESS_HEAP_REGION */) {
                 commit += phe.Region.dwCommittedSize;
             } else if (phe.wFlags & 0x0004 /* PROCESS_HEAP_ENTRY_BUSY */) {

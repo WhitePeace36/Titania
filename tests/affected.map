@@ -14367,3 +14367,24 @@ src/dnsapi.cpp                       ^test_h14_p111f_1440\b
 src/rpcrt4_ext.cpp                   ^test_h14_p111f_1440\b
 src/combase_winrt_co_ext.cpp         ^test_h14_p111f_1440\b
 tests/test_h14_p111f_1440.c          ^test_h14_p111f_1440\b
+# test_h14_sibb_1440: Hunt-14 sibling scan Class A/B/D (rtworkq handover, non-LAA i386, ntdll KeepLastError)
+src/user32_rawinput.cpp              ^test_h14_sibb_1440\b
+src/ansi_compat.cpp                  ^test_h14_sibb_1440\b
+src/kernelbase_p3_ext.cpp            ^test_h14_sibb_1440\b
+src/crt_legacy.cpp                   ^test_h14_sibb_1440\b
+src/msvcrt_ext.cpp                   ^test_h14_sibb_1440\b
+src/winspool_ext.cpp                 ^test_h14_sibb_1440\b
+src/atl.cpp                          ^test_h14_sibb_1440\b
+src/dde.cpp                          ^test_h14_sibb_1440\b
+src/redist_ui.cpp                    ^test_h14_sibb_1440\b
+src/rtworkq.cpp                      ^test_h14_sibb_1440\b
+src/user32_events.cpp                ^test_h14_sibb_1440\b
+src/winmm_driver.cpp                 ^test_h14_sibb_1440\b
+src/ntdll_propset.cpp                ^test_h14_sibb_1440\b
+src/ntdll_prof_enclave.cpp           ^test_h14_sibb_1440\b
+src/ntdll_memstream.cpp              ^test_h14_sibb_1440\b
+src/ntdll_trace_ext.cpp              ^test_h14_sibb_1440\b
+src/ntdll_nls_ext.cpp                ^test_h14_sibb_1440\b
+src/kernel32_heap.cpp                ^test_h14_sibb_1440\b
+src/threadpool.cpp                   ^test_h14_sibb_1440\b
+tests/test_h14_sibb_1440.c           ^test_h14_sibb_1440\b

@@ -1301,15 +1301,8 @@ extern "C" bool tt_user_remote_send_input_mouse(HWND target, LONG dx, LONG dy, D
     with_remote_send_input(extra, [&] { inject_mouse(mi); });
     return true;
 }
-static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
+static UINT send_input_impl(UINT n, const INPUT_ *in)
 {
-    if (!n || sz != (int)sizeof(INPUT_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    size_t total = 0;
-    NTSTATUS pst = 0;
-    if (!in || __builtin_mul_overflow((size_t)n, sizeof(INPUT_), &total) || !tt_probe_read_range(in, total, &pst)) {
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
-        return 0;
-    }
     if (__builtin_expect(__atomic_load_n(&tt_user32::has_custom_desktop, __ATOMIC_ACQUIRE), 0) &&
         !tt_user32::thread_on_input_desktop()) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     /* Win11 refuses the whole batch when any entry is INPUT_HARDWARE, before injecting (user32:input:5753) */
@@ -1330,15 +1323,26 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
     injected_extra = prev_extra;
     return n;
 }
+static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
+{
+    if (!n || sz != (int)sizeof(INPUT_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t total = 0;
+    NTSTATUS pst = 0;
+    if (!in || __builtin_mul_overflow((size_t)n, sizeof(INPUT_), &total) || !tt_probe_read_range(in, total, &pst)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return 0;
+    }
+    return send_input_impl(n, in);
+}
 static WINAPI void tt_keybd_event(BYTE vk, BYTE scan, DWORD f, ULONG_PTR e)
 {
     INPUT_ i = {}; i.type = 1; i.ki.wVk = vk; i.ki.wScan = scan; i.ki.dwFlags = f; i.ki.dwExtraInfo = e;
-    tt_SendInput(1, &i, sizeof i);
+    send_input_impl(1, &i);
 }
 static WINAPI void tt_mouse_event(DWORD f, DWORD x, DWORD y, DWORD d, ULONG_PTR e)
 {
     INPUT_ i = {}; i.type = 0; i.mi.dx = (LONG)x; i.mi.dy = (LONG)y; i.mi.mouseData = d; i.mi.dwFlags = f; i.mi.dwExtraInfo = e;
-    tt_SendInput(1, &i, sizeof i);
+    send_input_impl(1, &i);
 }
 static WINAPI BOOL tt_BlockInput(BOOL b)
 {

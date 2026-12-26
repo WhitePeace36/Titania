@@ -27,6 +27,7 @@
 #include "util/fd_io.h"
 #include "util/oleaut_decl.h"
 #include "util/reg_list.h"
+#include "util/unwind_undo.h"
 #include "com.h"
 #include "com_server.h"
 #include <algorithm>
@@ -1394,15 +1395,17 @@ static WINAPI BOOL tt_AtlWaitWithMessageLoop(HANDLE hEvent)
     auto tm   = (tm_t)tt_cached_builtin(&tm_s, "user32", "TranslateMessage");
     auto dm   = (dm_t)tt_cached_builtin(&dm_s, "user32", "DispatchMessageW");
     if (!mwmo) return FALSE;
+    tt::GuestScratch<MSG_> msg;
+    if (!msg) return FALSE;
+    tt::UnwindUndo msg_undo(msg.heap ? (void *)msg.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     for (;;) {
         DWORD r = mwmo(1, &hEvent, FALSE, INFINITE, 0x04FF /* QS_ALLINPUT */);
         if (r == WAIT_OBJECT_0) return TRUE;
         if (r == WAIT_OBJECT_0 + 1) {
-            MSG_ msg;
-            while (pm && pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-                if (msg.message == 0x0012 /* WM_QUIT */) return FALSE;
-                if (tm) tm(&msg);
-                if (dm) dm(&msg);
+            while (pm && pm(msg.get(), nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                if (msg->message == 0x0012 /* WM_QUIT */) return FALSE;
+                if (tm) tm(msg.get());
+                if (dm) dm(msg.get());
             }
         } else {
             return FALSE;

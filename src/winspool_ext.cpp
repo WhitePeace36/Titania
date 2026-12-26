@@ -3475,15 +3475,20 @@ static WINAPI BOOL spl_FlushPrinter(HANDLE h, void *buf, DWORD cb, LPDWORD writt
     if (written) *written = cb;
     return TRUE;
 }
-static WINAPI BOOL spl_SetPortW(LPWSTR name, LPWSTR port_name, DWORD lvl, LPBYTE port_info)
+static BOOL set_port_impl(LPWSTR name, LPWSTR port_name, DWORD lvl, LPBYTE port_info, bool probe_port_name)
 {
     (void)lvl;
     if (!is_local_server(name)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
     NTSTATUS st = 0;
-    if (!port_name || !tt_probe_read_range(port_name, sizeof(WCHAR), &st) || !port_info || !tt_probe_read_range(port_info, sizeof(DWORD), &st)) {
+    if (!port_name || (probe_port_name && !tt_probe_read_range(port_name, sizeof(WCHAR), &st)) ||
+        !port_info || !tt_probe_read_range(port_info, sizeof(DWORD), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     return TRUE;
+}
+static WINAPI BOOL spl_SetPortW(LPWSTR name, LPWSTR port_name, DWORD lvl, LPBYTE port_info)
+{
+    return set_port_impl(name, port_name, lvl, port_info, true);
 }
 static WINAPI DWORD spl_WaitForPrinterChange(HANDLE h, DWORD flags)
 {
@@ -5046,8 +5051,13 @@ static WINAPI DWORD tt_SetJobNamedProperty(HANDLE hp, DWORD job_id, const void *
 
 static WINAPI BOOL tt_SetPortA(LPSTR name, LPSTR port_name, DWORD lvl, LPBYTE port_info)
 {
-    tt_wstr wn = read_str_arg(name, false), wp = read_str_arg(port_name, false);
-    return spl_SetPortW(name ? &wn[0] : nullptr, port_name ? &wp[0] : nullptr, lvl, port_info);
+    if (name && !tt_mem_readable(name, 1)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    tt_wstr wn = read_str_arg(name, false);
+    if (!is_local_server(name ? &wn[0] : nullptr)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    NTSTATUS st = 0;
+    if (!port_name || !tt_probe_read_range(port_name, 1, &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_wstr wp = read_str_arg(port_name, false);
+    return set_port_impl(name ? &wn[0] : nullptr, &wp[0], lvl, port_info, false);
 }
 
 static WINAPI BOOL tt_SetSplwow64AppCompat(DWORD flags)
