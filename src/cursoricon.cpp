@@ -20,6 +20,7 @@
 #include "util/dib.h"
 #include "util/fd_io.h"
 #include "util/endian.h"
+#include "util/acp_cut.h"
 #include <png.h>
 #include <algorithm>
 #include <atomic>
@@ -572,21 +573,22 @@ static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int
 {
     NTSTATUS pst = 0;
     if (!dir || !tt_probe_read_range(dir, sizeof(icondir), &pst)) return 0;
-    const icondir *d = (const icondir *)dir;
+    icondir hdr;
+    memcpy(&hdr, dir, sizeof(hdr));
     /* Windows 26100 takes an unknown type (oracle p13.res.icon.lookup_bad_type: 5 finds an icon); the other kind's is refused */
-    if (d->reserved || d->type == (icon ? 2 : 1) || !d->count) return 0;
+    if (hdr.reserved || hdr.type == (icon ? 2 : 1) || !hdr.count) return 0;
     if (!cx) cx = metric(icon ? 11 /* SM_CXICON */ : 13 /* SM_CXCURSOR */);   /* 0: the system metric */
     if (!cy) cy = metric(icon ? 12 : 14);
     bool mono = flags & LR_MONOCHROME;
     if (icon) {
-        const grpiconentry *e = (const grpiconentry *)(d + 1);
-        if (!tt_probe_read_range(e, (size_t)d->count * sizeof *e, &pst)) return 0;
-        int i = pick_entry(e, d->count, cx, cy, false, mono);
+        const grpiconentry *e = (const grpiconentry *)(dir + sizeof(icondir));
+        if (!tt_probe_read_range(e, (size_t)hdr.count * sizeof *e, &pst)) return 0;
+        int i = pick_entry(e, hdr.count, cx, cy, false, mono);
         return i >= 0 ? e[i].id : 0;
     }
-    const grpcursorentry *e = (const grpcursorentry *)(d + 1);
-    if (!tt_probe_read_range(e, (size_t)d->count * sizeof *e, &pst)) return 0;
-    int i = pick_entry(e, d->count, cx, cy, true, mono);
+    const grpcursorentry *e = (const grpcursorentry *)(dir + sizeof(icondir));
+    if (!tt_probe_read_range(e, (size_t)hdr.count * sizeof *e, &pst)) return 0;
+    int i = pick_entry(e, hdr.count, cx, cy, true, mono);
     return i >= 0 ? e[i].id : 0;
 }
 static WINAPI int tt_LookupIconIdFromDirectory(const BYTE *dir, BOOL icon) { return tt_LookupIconIdFromDirectoryEx(dir, icon, 0, 0, 0); }
@@ -601,7 +603,8 @@ static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx,
     /* RIFF ACON (.ani) resources start directly with "RIFF....ACON" with no leading 4-byte cursor hotspot (Wine cursoricon.c). */
     if (!memcmp(bits, "RIFF", 4) && !memcmp(bits + 8, "ACON", 4)) return from_ani_data(bits, size, icon != 0, cx, cy, flags);
     if (size < (icon ? 12u : 16u)) return nullptr;
-    icon_obj *o = new icon_obj();
+    icon_obj *o = new (std::nothrow) icon_obj();
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->is_icon = icon;
     const BYTE *img = bits; size_t isz = size;
     if (!icon) { o->hx = rd16(bits); o->hy = rd16(bits + 2); img += 4; isz -= 4; }
@@ -631,7 +634,11 @@ static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BO
             char detail[128];
             int pos = snprintf(detail, sizeof detail, "failed size=%u flags=%#x hdr=", (unsigned)size, (unsigned)flags);
             DWORD n = bits ? (size < 16 ? size : 16) : 0;
-            for (DWORD i = 0; i < n && pos + 3 < (int)sizeof detail; i++) pos += snprintf(detail + pos, sizeof detail - (size_t)pos, "%02x", bits[i]);
+            for (DWORD i = 0; i < n && pos + 3 < (int)sizeof detail; i++) {
+                uint8_t b = 0;
+                if (!tt_peek_u8(bits + i, &b)) break;
+                pos += snprintf(detail + pos, sizeof detail - (size_t)pos, "%02x", b);
+            }
             log_cursor_create("CreateIconFromResourceEx", nullptr, icon != 0, cx, cy, 0, 0, detail);
         }
     }
@@ -737,7 +744,8 @@ void drop_temp(HICON h)
 /* an animated cursor: every frame decoded; the object itself shows the first step */
 HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
 {
-    icon_obj *o = new icon_obj();
+    icon_obj *o = new (std::nothrow) icon_obj();
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     for (auto &f : a.frames) {
         if (a.flags & 1 /* AF_ICON */) {
             /* AF_ICON frames are embedded .ico/.cur images only (never recursive RIFF ACON animations). */
@@ -804,7 +812,8 @@ HICON from_ico_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fla
     if (best < 0 || e[best].offset > n || e[best].bytes > n - e[best].offset)   /* no 32-bit wrap (i386) */ { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
     /* a BITMAPCOREHEADER image in an .ico/.cur file does not load (Windows 10+, Wine cursoricon.c tests) */
     if (e[best].bytes >= 4 && rd32(d + e[best].offset) == 12) { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
-    icon_obj *o = new icon_obj();
+    icon_obj *o = new (std::nothrow) icon_obj();
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->is_icon = icon;
     if (!decode_image(d + e[best].offset, e[best].bytes, o)) { delete o; tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
     /* a cursor takes its hotspot from the entry (planes/bpp hold it in .cur files), also from an .ico; an icon is centred */
@@ -868,8 +877,14 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
             if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, "null-name");
             tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
         }
-        tt::U8 u(name);
-        char *p = tt_image_file_path(name);
+        size_t nlen = 0;
+        if (!tt_safe_cwcsnlen(name, 32768, &nlen)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr;
+        }
+        wstring16 path_snap(name, nlen);
+        LPCWSTR safe_path = path_snap.c_str();
+        tt::U8 u(safe_path);
+        char *p = tt_image_file_path(safe_path);
         std::vector<BYTE> buf;
         if (!p || !tt_read_regular_file(p, buf, 16u << 20)) {
             if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u.c_str());
@@ -894,9 +909,20 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         tt_set_last_error(icon ? 1813u /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : ERROR_RESOURCE_NAME_NOT_FOUND_);
         return nullptr;
     }
-    if (flags & LR_SHARED) if (HICON h = find_shared(m, name, icon, cx, cy)) return h;
+    wstring16 name_snap;
+    LPCWSTR safe_name = name;
+    if ((uintptr_t)name >= 0x10000) {
+        size_t nlen = 0;
+        if (!tt_safe_cwcsnlen(name, 32768, &nlen)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return nullptr;
+        }
+        name_snap.assign(name, nlen);
+        safe_name = name_snap.c_str();
+    }
+    if (flags & LR_SHARED) if (HICON h = find_shared(m, safe_name, icon, cx, cy)) return h;
     DWORD gsize = 0;
-    const BYTE *grp = resource(m, name, (LPCWSTR)(uintptr_t)(icon ? 14 : 12), &gsize);
+    const BYTE *grp = resource(m, safe_name, (LPCWSTR)(uintptr_t)(icon ? 14 : 12), &gsize);
     HICON h = nullptr;
     if (grp) {
         int id = tt_LookupIconIdFromDirectoryEx(grp, icon, cx, cy, flags);
@@ -906,14 +932,14 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         h = from_resource_bits(img, isz, icon, cx, cy, flags);
     } else if (!icon) {                                       /* animated cursors */
         DWORD asz = 0;
-        const BYTE *ani = resource(m, name, (LPCWSTR)(uintptr_t)21 /* RT_ANICURSOR */, &asz);
+        const BYTE *ani = resource(m, safe_name, (LPCWSTR)(uintptr_t)21 /* RT_ANICURSOR */, &asz);
         if (!ani) return nullptr;
         h = from_file_data(ani, asz, false, cx, cy, flags);
     } else { return nullptr; }
     if (icon_ref o = get_icon(h)) {
         icon_ref drop;   /* freed after the lock */
         tt::ScopedWrLock lk(icons_lock);
-        if ((uintptr_t)name < 0x10000) o->res_id = (WORD)(uintptr_t)name; else o->res_name = name;
+        if ((uintptr_t)name < 0x10000) o->res_id = (WORD)(uintptr_t)name; else o->res_name = name_snap;
         /* the module was loaded before: its image from then takes the name again (bug: one more image with every load of a DLL) */
         size_t mine = 0;
         if ((flags & LR_SHARED) && icon_index(h, &mine)) for (size_t i = 0; i < icons.size(); i++) {
@@ -1095,9 +1121,10 @@ static HICON copy_icon(HICON h, int cx, int cy, UINT flags)
     icon_obj *o = nullptr;
     {
         tt::ScopedRdLock lk(icons_lock);
-        o = new icon_obj(*src.get());
-        o->frame_handles.clear();
+        o = new (std::nothrow) icon_obj(*src.get());
+        if (o) o->frame_handles.clear();
     }
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->refs = 1;
     o->shared = false;
     if (flags & LR_DEFAULTSIZE) { if (!cx) cx = metric(o->is_icon ? 11 : 13); if (!cy) cy = metric(o->is_icon ? 12 : 14); }
@@ -1296,7 +1323,11 @@ template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
     if (o) {
         ii->wResID = o->res_id;
         mod = o->module;
-        for (size_t i = 0; i < o->res_name.size() && i < 259; i++) { ii->szResName[i] = (C)o->res_name[i]; ii->szResName[i + 1] = 0; }
+        if constexpr (std::is_same_v<C, char>) {
+            tt_utf16_to_acp_cut(o->res_name.c_str(), o->res_name.size(), ii->szResName, 260);
+        } else {
+            for (size_t i = 0; i < o->res_name.size() && i < 259; i++) { ii->szResName[i] = (C)o->res_name[i]; ii->szResName[i + 1] = 0; }
+        }
     } else if (is_stock(h)) ii->wResID = (WORD)(uintptr_t)h;
     /* a system icon or cursor (no module, an IDI_ / IDC_ id) is user32's, as on Windows (bug: no module name) */
     bool sys = !mod && ii->wResID;
@@ -1309,7 +1340,13 @@ template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
             for (WCHAR *q = m; *q; q++) if (*q == '.') dot = q; else if (*q == '\\') dot = nullptr;
             if (dot) *dot = 0;
         }
-        for (int i = 0; i < 260; i++) { ii->szModName[i] = (C)m[i]; if (!m[i]) break; }
+        if constexpr (std::is_same_v<C, char>) {
+            size_t mlen = 0;
+            while (mlen < 260 && m[mlen]) mlen++;
+            tt_utf16_to_acp_cut(m, mlen, ii->szModName, 260);
+        } else {
+            for (int i = 0; i < 260; i++) { ii->szModName[i] = (C)m[i]; if (!m[i]) break; }
+        }
     }
     return TRUE;
 }
@@ -1517,11 +1554,16 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *out_gen, int *out_w, i
             }
             is_blank = bs != 0;
             if (o->seq.size() > 1) {
-                pm = premultiplied(o);
-                j = new anim_job{ {}, 0 };
-                for (size_t i = 0; i < o->seq.size(); i++) {
-                    const icon_obj &f = o->frames[(size_t)o->seq[i]];
-                    j->steps.push_back({ premultiplied(&f), f.w, f.h, f.hx, f.hy, o->rate_ms[i] });
+                j = new (std::nothrow) anim_job{ {}, 0 };
+                if (j) {
+                    pm = premultiplied(o);
+                    for (size_t i = 0; i < o->seq.size(); i++) {
+                        const icon_obj &f = o->frames[(size_t)o->seq[i]];
+                        j->steps.push_back({ premultiplied(&f), f.w, f.h, f.hx, f.hy, o->rate_ms[i] });
+                    }
+                } else {
+                    __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
+                    ref = icon_ref(o);
                 }
             } else {
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);

@@ -21,7 +21,9 @@
 #include "user.h"
 extern "C" void tt_set_real_class(HWND h, const char *cls);
 #include "controls_ref.h"
+#include "util/unwind_undo.h"
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -594,13 +596,45 @@ void cleanup_dialog(HWND h)
 
 INT_PTR call_dlgproc(DLGPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp) { return p ? p(h, m, wp, lp) : 0; }
 
+struct dlg_create_undo {
+    dialog *d = nullptr;
+    HMENU menu = nullptr;
+    static void run(void *p)
+    {
+        auto *u = static_cast<dlg_create_undo *>(p);
+        if (!u) return;
+        dialog *d = u->d;
+        HMENU m = u->menu;
+        delete u;
+        if (m) {
+            FN("user32", BOOL (WINAPI *)(HMENU), DestroyMenu);
+            if (DestroyMenu_) DestroyMenu_(m);
+        }
+        if (d) {
+            if (d->owner_disabled) {
+                HWND re = d->owner;
+                d->owner_disabled = false;
+                if (re && is_window(re)) enable_window(re, true);
+            }
+            if (__atomic_sub_fetch(&d->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete d;
+        }
+    }
+};
+static void dlg_ref_unwind(void *p)
+{
+    auto *d = static_cast<dialog *>(p);
+    if (d && __atomic_sub_fetch(&d->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete d;
+}
+
 HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC proc, LPARAM param, bool modal, bool ansi, bool *init_ended = nullptr, INT_PTR *init_result = nullptr)
 {
     if (init_ended) *init_ended = false;
     dlg_tpl t;
     std::vector<item_tpl> items;
     if (!parse_template(tpl, limit, &t, &items)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    dlg_ref dr(new dialog(), dlg_ref::adopt_t{});
+    dialog *raw_d = new (std::nothrow) dialog();
+    if (!raw_d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    dlg_ref dr(raw_d, dlg_ref::adopt_t{});
     dialog *d = dr.get();
     d->modal = modal; d->ansi = ansi; d->owner = owner;
     d->font = create_font(t, &d->own_font);
@@ -631,10 +665,14 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         POINT o = { 0, 0 }; ClientToScreen_(owner, &o);
         x += o.x; y += o.y;
     }
+    auto *cu = new (std::nothrow) dlg_create_undo{ d, nullptr };
+    if (!cu) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    tt::UnwindUndo create_undo(cu, dlg_create_undo::run);
     HMENU menu = nullptr;
     if (t.menu || t.menu_ord) {
         FN("user32", HMENU (WINAPI *)(HINSTANCE, LPCWSTR), LoadMenuW);
         menu = LoadMenuW_(inst, t.menu ? t.menu : (LPCWSTR)(ULONG_PTR)t.menu_ord);
+        cu->menu = menu;
     }
     /* For modal dialogs, resolve the owner by walking up while WS_CHILD (stopping at the first
      * non-WS_CHILD ancestor, matching Windows) and disable it BEFORE CreateWindowEx
@@ -650,17 +688,25 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         owner = modal_owner;
         d->owner = modal_owner;
         if (modal_owner && enabled(modal_owner)) {
-            enable_window(modal_owner, false);
             d->owner_disabled = true;
+            enable_window(modal_owner, false);
         }
     }
     auto bail = [&]() -> HWND {
+        if (cu->menu) {
+            HMENU m = cu->menu;
+            cu->menu = nullptr;
+            FN("user32", BOOL (WINAPI *)(HMENU), DestroyMenu);
+            if (DestroyMenu_) DestroyMenu_(m);
+        }
         if (d->owner_disabled) {
             HWND re = d->owner;
             d->owner_disabled = false;
             if (re && is_window(re)) enable_window(re, true);
         }
         if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
+        create_undo.end();
+        delete cu;
         return nullptr;
     };
 
@@ -672,6 +718,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     static const WCHAR empty[1] = { 0 };
     HWND h = CreateWindowExW_(ex, cls, t.title ? t.title : empty, style, x, y, w, hgt, owner, menu, inst, nullptr);
     if (!h) return bail();
+    cu->menu = nullptr;   /* window now owns menu */
     if (tt_window *tw = tt_window_get(h)) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     {
         dlg_ref old_dr;
@@ -764,6 +811,8 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         if (!d->dead && is_window(h)) tt_ux_dialog_erase(h);
     }
     if (d->dead || !is_window(h)) return bail();
+    create_undo.end();
+    delete cu;
     return h;
 }
 
@@ -791,6 +840,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
     dlg_ref dr = info(h);
     dialog *d = dr.get();
     if (!d) return -1;
+    tt::UnwindUndo dr_undo(d, dlg_ref_unwind);
     HWND idle_owner = d->owner;
     if (!idle_owner && owner) {
         FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor);
@@ -809,12 +859,14 @@ INT_PTR modal_loop(HWND h, HWND owner)
     FN("user32", LRESULT (WINAPI *)(const MSG *), DispatchMessageW);
     FN("user32", BOOL (WINAPI *)(HWND, MSG *), IsDialogMessageW);
     FN("user32", void (WINAPI *)(int), PostQuitMessage);
+    tt::GuestScratch<MSG> m_buf;
+    tt::UnwindUndo m_undo(m_buf.heap ? (void *)m_buf.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    MSG *mp = m_buf ? m_buf.get() : &m_buf.local;
     bool shown = visible(h);
     bool idle_sent = false;
     bool quit_exit = false;
     while (!d->dead && is_window(h) && !d->ended) {
-        MSG m;
-        if (!PeekMessageW_(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+        if (!PeekMessageW_(mp, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
             if (!shown && !d->ended && is_window(h)) { shown = true; show_dialog(h); continue; }
             if (!idle_sent && idle_owner && !(style_of(h) & DS_NOIDLEMSG)) { idle_sent = true; send(idle_owner, WM_ENTERIDLE_, 0 /* MSGF_DIALOGBOX */, (LPARAM)h); }
             if (d->dead || !is_window(h) || d->ended) break;
@@ -822,17 +874,17 @@ INT_PTR modal_loop(HWND h, HWND owner)
             continue;
         }
         idle_sent = false;
-        if (m.message == WM_QUIT_) {
-            PostQuitMessage_((int)m.wParam);
+        if (mp->message == WM_QUIT_) {
+            PostQuitMessage_((int)mp->wParam);
             quit_exit = true;
             break;
         }
-        if (!shown && (m.message == 0x000Fu /* WM_PAINT */ || m.message == 0x0113u /* WM_TIMER */) &&
+        if (!shown && (mp->message == 0x000Fu /* WM_PAINT */ || mp->message == 0x0113u /* WM_TIMER */) &&
             !d->dead && !d->ended && is_window(h)) {
             shown = true;
             show_dialog(h);
         }
-        if (!IsDialogMessageW_(h, &m)) { TranslateMessage_(&m); DispatchMessageW_(&m); }
+        if (!IsDialogMessageW_(h, mp)) { TranslateMessage_(mp); DispatchMessageW_(mp); }
     }
     FN("user32", void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
     if (NotifyWinEvent_ && is_window(h)) NotifyWinEvent_(0x0011 /* EVENT_SYSTEM_DIALOGEND */, h, 0, 0);
@@ -1087,9 +1139,12 @@ static WINAPI BOOL tt_IsDialogMessageA(HWND dlg, MSG *m)
         if (tt_msg_filter(m, 0 /* MSGF_DIALOGBOX */)) return TRUE;
         return FALSE;
     }
-    MSG w = *m;
-    if (!tt_msg_char_atow(&w)) return TRUE;
-    return tt_IsDialogMessageW(dlg, &w);
+    tt::GuestScratch<MSG> ws;
+    tt::UnwindUndo w_undo(ws.heap ? (void *)ws.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    MSG *wp = ws ? ws.get() : &ws.local;
+    *wp = *m;
+    if (!tt_msg_char_atow(wp)) return TRUE;
+    return tt_IsDialogMessageW(dlg, wp);
 }
 
 static WINAPI HWND tt_GetNextDlgTabItem(HWND dlg, HWND ctl, BOOL prev)

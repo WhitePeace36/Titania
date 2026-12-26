@@ -15,6 +15,33 @@
  * move_size_loop).
  */
 #include "ui.h"
+#include "util/unwind_undo.h"
+
+namespace {
+void nc_release_dc_unwind(void *p)
+{
+    HDC dc = (HDC)p;
+    if (!dc) return;
+    UI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, HANDLE));
+    UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
+    if (SelectClipRgn_) SelectClipRgn_(dc, nullptr);
+    if (ReleaseDC_) ReleaseDC_(nullptr, dc);
+}
+void nc_delete_obj_unwind(void *p)
+{
+    if (!p) return;
+    UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+    if (DeleteObject_) DeleteObject_(p);
+}
+void nc_release_cap_unwind(void *p)
+{
+    HWND h = (HWND)p;
+    if (!h) return;
+    UI("user32", GetCapture, HWND (WINAPI *)(void));
+    UI("user32", ReleaseCapture, BOOL (WINAPI *)(void));
+    if (GetCapture_ && ReleaseCapture_ && GetCapture_() == h) ReleaseCapture_();
+}
+} // namespace
 
 using namespace tt_ui;
 
@@ -79,7 +106,9 @@ void tt_nc_paint(HWND h, WPARAM wp)
     if (!(child && n.border > 0) && rect_empty(n.caption) && rect_empty(n.menu) && rect_empty(n.edge) && rect_empty(n.vscroll) && rect_empty(n.hscroll)) return;
     window_dc d(h, true);
     if (!d.dc) return;
+    tt::UnwindUndo dc_undo(d.dc, nc_release_dc_unwind);
     HANDLE clip = nullptr;
+    tt::UnwindUndo clip_undo(nullptr, nc_delete_obj_unwind);
     POINT orig = window_origin(w);
     if (wp > 1) {
         UI("gdi32", CreateRectRgn, HANDLE (WINAPI *)(int, int, int, int));
@@ -94,6 +123,7 @@ void tt_nc_paint(HWND h, WPARAM wp)
                     OffsetRgn_(tmp, -orig.x, -orig.y);
                     SelectClipRgn_(d.dc, tmp);
                     clip = tmp;
+                    clip_undo.held(clip);
                 } else {
                     DeleteObject_(tmp);
                 }
@@ -156,8 +186,10 @@ void tt_nc_paint(HWND h, WPARAM wp)
         UI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, HANDLE));
         UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
         if (SelectClipRgn_) SelectClipRgn_(d.dc, nullptr);
+        clip_undo.end();
         if (DeleteObject_) DeleteObject_(clip);
     }
+    dc_undo.end();
 }
 
 /* WM_NCLBUTTONDOWN and friends: scroll bars and the menu bar run through WM_SYSCOMMAND */
@@ -171,30 +203,35 @@ LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp)
         UI("user32", WaitMessage, BOOL (WINAPI *)(void));
         UI("user32", DispatchMessageW, LRESULT (WINAPI *)(const MSG *));
         if (SetCapture_ && GetCapture_ && ReleaseCapture_ && PeekMessageW_ && WaitMessage_ && DispatchMessageW_) {
+            tt::GuestScratch<MSG> msg_buf;
+            tt::UnwindUndo msg_undo(msg_buf.heap ? (void *)msg_buf.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+            MSG *mp = msg_buf ? msg_buf.get() : &msg_buf.local;
+            tt::UnwindUndo cap_undo(nullptr, nc_release_cap_unwind);
             SetCapture_(h);
+            cap_undo.held(h);
             bool fire_ctx = false;
             LPARAM up_lp = lp;
             while (tt_window_get(h) && GetCapture_() == h) {
-                MSG msg;
-                if (!PeekMessageW_(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                if (!PeekMessageW_(mp, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
                     WaitMessage_();
                     continue;
                 }
-                if (msg.message == 0x0012 /* WM_QUIT */) {
+                if (mp->message == 0x0012 /* WM_QUIT */) {
                     UI("user32", PostQuitMessage, void (WINAPI *)(int));
-                    if (PostQuitMessage_) PostQuitMessage_((int)msg.wParam);
+                    if (PostQuitMessage_) PostQuitMessage_((int)mp->wParam);
                     break;
                 }
-                if (msg.message == 0x0205 /* WM_RBUTTONUP */ || msg.message == 0x00A5 /* WM_NCRBUTTONUP */) {
-                    POINT pt = msg.pt;
+                if (mp->message == 0x0205 /* WM_RBUTTONUP */ || mp->message == 0x00A5 /* WM_NCRBUTTONUP */) {
+                    POINT pt = mp->pt;
                     LPARAM spt = (LPARAM)(uint32_t)(((uint32_t)(uint16_t)pt.y << 16) | (uint32_t)(uint16_t)pt.x);
                     LRESULT ht = tt_nc_hittest(h, pt);
                     if (ht == HTCAPTION || ht == HTSYSMENU) { fire_ctx = true; up_lp = spt; }
                     break;
                 }
-                if (msg.message == 0x001F /* WM_CANCELMODE */) break;
-                DispatchMessageW_(&msg);
+                if (mp->message == 0x001F /* WM_CANCELMODE */) break;
+                DispatchMessageW_(mp);
             }
+            cap_undo.end();
             if (GetCapture_() == h) ReleaseCapture_();
             if (fire_ctx && tt_window_get(h)) send(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, up_lp);
         }

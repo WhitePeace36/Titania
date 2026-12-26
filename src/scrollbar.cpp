@@ -18,6 +18,7 @@
  */
 #include "ui.h"
 #include "xwindow.h"
+#include "util/unwind_undo.h"
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -287,13 +288,43 @@ bool shows_already(HWND h, int bar)
     auto it = sb_map.find(h);
     return it != sb_map.end() && it->second.on_screen[bar] == k;
 }
+void sb_release_dc_unwind(void *p)
+{
+    if (!p) return;
+    UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
+    if (ReleaseDC_) ReleaseDC_(nullptr, (HDC)p);
+}
+void sb_end_paint_unwind(void *p)
+{
+    HDC dc = (HDC)p;
+    if (!dc) return;
+    UI("user32", WindowFromDC, HWND (WINAPI *)(HDC));
+    UI("user32", EndPaint, BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *));
+    UI("user32", ReleaseDC, int (WINAPI *)(HWND, HDC));
+    HWND w = WindowFromDC_ ? WindowFromDC_(dc) : nullptr;
+    if (w && EndPaint_) { PAINTSTRUCT_ ps = {}; ps.hdc = dc; EndPaint_(w, &ps); }
+    else if (ReleaseDC_) ReleaseDC_(nullptr, dc);
+}
+void sb_track_unwind(void *p)
+{
+    HWND h = (HWND)p;
+    if (!h) return;
+    {
+        tt::ScopedLock l(sb_lock);
+        if (track.hwnd == h) track = tracking();
+    }
+    if (get_capture() == h) release_capture();
+}
 void redraw(HWND h, int bar)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !w->visible) return;
     if (bar != SB_CTL && !(w->style & (bar == SB_VERT ? WS_VSCROLL_ : WS_HSCROLL_))) return;
     window_dc d(h, bar != SB_CTL);
-    if (d.dc) draw(h, d.dc, bar);
+    if (d.dc) {
+        tt::UnwindUndo dc_undo(d.dc, sb_release_dc_unwind);
+        draw(h, d.dc, bar);
+    }
 }
 
 /* a window bar appears or goes away: the client area changes */
@@ -404,7 +435,12 @@ void track_bar(HWND h, int bar, POINT pt)
     tt_window *w = tt_window_get(h);
     LONG cl = bar == SB_CTL ? 0 : w->client.left, ct = bar == SB_CTL ? 0 : w->client.top;   /* client -> bar coordinates */
     int grab = (g.vert ? pt.y - g.r.top : pt.x - g.r.left) - g.thumb_pos;
-    { tt::ScopedLock l(sb_lock); track.hwnd = h; track.bar = bar; track.hit = hit; track.val = s.pos; track.pressed = true; }
+    tt::UnwindUndo track_undo(nullptr, sb_track_unwind);
+    {
+        tt::ScopedLock l(sb_lock);
+        track.hwnd = h; track.bar = bar; track.hit = hit; track.val = s.pos; track.pressed = true;
+        track_undo.held(h);
+    }
     set_capture(h);
     redraw(h, bar);
     auto act = [&](int what) {
@@ -419,16 +455,18 @@ void track_bar(HWND h, int bar, POINT pt)
     uint64_t due = now_ms() + 200;   /* auto-repeat: first after 200 ms, then every 50 ms */
     POINT cur = pt;
     bool done = false;
+    tt::GuestScratch<MSG> m_buf;
+    tt::UnwindUndo m_undo(m_buf.heap ? (void *)m_buf.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    MSG *mp = m_buf ? m_buf.get() : &m_buf.local;
     while (!done) {
-        MSG m;
         if (get_capture() != h || !tt_window_get(h)) break;
-        if (peek(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-            if (m.message == 0x0012 /* WM_QUIT */) { UI("user32", PostQuitMessage, void (WINAPI *)(int)); PostQuitMessage_((int)m.wParam); break; }
-            if (tt_msg_filter(&m, 5 /* MSGF_SCROLLBAR */)) continue;
-            if (m.message == 0x0200 /* WM_MOUSEMOVE */ || m.message == 0x0202 /* WM_LBUTTONUP */) {
-                if (m.message == 0x0200 && !(m.wParam & 1 /* MK_LBUTTON */)) continue;
-                cur = { (short)UI_LOWORD(m.lParam) + cl, (short)UI_HIWORD(m.lParam) + ct };
-                if (m.hwnd != h) { POINT sp = { (short)UI_LOWORD(m.lParam), (short)UI_HIWORD(m.lParam) }; client_to_screen(m.hwnd, &sp); screen_to_client(h, &sp); cur = { sp.x + cl, sp.y + ct }; }
+        if (peek(mp, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+            if (mp->message == 0x0012 /* WM_QUIT */) { UI("user32", PostQuitMessage, void (WINAPI *)(int)); PostQuitMessage_((int)mp->wParam); break; }
+            if (tt_msg_filter(mp, 5 /* MSGF_SCROLLBAR */)) continue;
+            if (mp->message == 0x0200 /* WM_MOUSEMOVE */ || mp->message == 0x0202 /* WM_LBUTTONUP */) {
+                if (mp->message == 0x0200 && !(mp->wParam & 1 /* MK_LBUTTON */)) continue;
+                cur = { (short)UI_LOWORD(mp->lParam) + cl, (short)UI_HIWORD(mp->lParam) + ct };
+                if (mp->hwnd != h) { POINT sp = { (short)UI_LOWORD(mp->lParam), (short)UI_HIWORD(mp->lParam) }; client_to_screen(mp->hwnd, &sp); screen_to_client(h, &sp); cur = { sp.x + cl, sp.y + ct }; }
                 if (!current(h, bar, &s, &g)) break;
                 if (hit == HIT_THUMB) {
                     int v = thumb_val(s, g, (g.vert ? cur.y - g.r.top : cur.x - g.r.left) - grab);
@@ -438,18 +476,18 @@ void track_bar(HWND h, int bar, POINT pt)
                     if (!pt_in(wide, cur)) v = s.pos;
                     bool changed;
                     { tt::ScopedLock l(sb_lock); changed = track.val != v; track.val = v; }
-                    if (changed && m.message == 0x0200) { scroll_msg(h, bar, SB_THUMBTRACK, v); redraw(h, bar); }
+                    if (changed && mp->message == 0x0200) { scroll_msg(h, bar, SB_THUMBTRACK, v); redraw(h, bar); }
                 } else {
                     bool over = hit_test(g, cur) == hit;
                     bool changed;
                     { tt::ScopedLock l(sb_lock); changed = track.pressed != over; track.pressed = over; }
                     if (changed) redraw(h, bar);
                 }
-                if (m.message == 0x0202) done = true;
+                if (mp->message == 0x0202) done = true;
                 continue;
             }
-            if (m.message == 0x0100 /* WM_KEYDOWN */ && m.wParam == 0x1B /* VK_ESCAPE */) continue;
-            translate(&m); dispatch(&m);
+            if (mp->message == 0x0100 /* WM_KEYDOWN */ && mp->wParam == 0x1B /* VK_ESCAPE */) continue;
+            translate(mp); dispatch(mp);
             continue;
         }
         uint64_t now = now_ms();
@@ -465,6 +503,7 @@ void track_bar(HWND h, int bar, POINT pt)
     if (hit == HIT_THUMB) scroll_msg(h, bar, SB_THUMBPOSITION, final_val);
     scroll_msg(h, bar, SB_ENDSCROLL, 0);
     { tt::ScopedLock l(sb_lock); track = tracking(); }
+    track_undo.end();
     if (get_capture() == h) release_capture();
     redraw(h, bar);
 }
@@ -698,8 +737,8 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     memset((char *)o + 4, 0, sizeof *o - 4);
     RECT r; bool vert;
     bool has = bar_rect(h, bar, &r, &vert);
-    sb_info s; geom g;
-    { tt::ScopedLock l(sb_lock); sb_info *i = info_of(h, bar, false); s = i ? *i : sb_info(); }
+    sb_info s; geom g; tracking tr;
+    { tt::ScopedLock l(sb_lock); sb_info *i = info_of(h, bar, false); s = i ? *i : sb_info(); tr = track; }
     if (!has) { r = {}; vert = bar == SB_VERT; }
     g = layout(s, r, vert, bar_enabled(h, bar));
     RECT wr; window_rect(h, &wr);
@@ -713,15 +752,15 @@ static WINAPI BOOL tt_GetScrollBarInfo(HWND h, LONG obj, SCROLLBARINFO_ *o)
     if (invisible) o->rgstate[0] |= 0x8000 /* STATE_SYSTEM_INVISIBLE */;
     if (!scrollable(s) || (s.flags & ESB_DISABLE_BOTH) == ESB_DISABLE_BOTH) o->rgstate[0] |= invisible ? 0x10000 /* STATE_SYSTEM_OFFSCREEN */ : 0x1 /* STATE_SYSTEM_UNAVAILABLE */;
     if (bar == SB_CTL && !w->enabled) o->rgstate[0] |= 0x1;
-    bool tracked = track.hwnd == h && track.bar == bar && track.pressed;
-    if (tracked && track.hit == HIT_TOP_ARROW) o->rgstate[1] |= 0x8 /* STATE_SYSTEM_PRESSED */;
+    bool tracked = tr.hwnd == h && tr.bar == bar && tr.pressed;
+    if (tracked && tr.hit == HIT_TOP_ARROW) o->rgstate[1] |= 0x8 /* STATE_SYSTEM_PRESSED */;
     if (s.flags & ESB_DISABLE_LTUP) o->rgstate[1] |= 0x1;
     if (s.pos == s.min) o->rgstate[2] |= 0x8000;
-    if (tracked && track.hit == HIT_TOP_RECT) o->rgstate[2] |= 0x8;
-    if (tracked && track.hit == HIT_THUMB) o->rgstate[3] |= 0x8;
+    if (tracked && tr.hit == HIT_TOP_RECT) o->rgstate[2] |= 0x8;
+    if (tracked && tr.hit == HIT_THUMB) o->rgstate[3] |= 0x8;
     if (s.pos >= max_pos(s)) o->rgstate[4] |= 0x8000;
-    if (tracked && track.hit == HIT_BOTTOM_RECT) o->rgstate[4] |= 0x8;
-    if (tracked && track.hit == HIT_BOTTOM_ARROW) o->rgstate[5] |= 0x8;
+    if (tracked && tr.hit == HIT_BOTTOM_RECT) o->rgstate[4] |= 0x8;
+    if (tracked && tr.hit == HIT_BOTTOM_ARROW) o->rgstate[5] |= 0x8;
     if (s.flags & ESB_DISABLE_RTDN) o->rgstate[5] |= 0x1;
     return TRUE;
 }
@@ -1186,7 +1225,10 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x000F: {   /* WM_PAINT */
         if (wp) { draw(h, (HDC)wp, SB_CTL); return 0; }
         painter p(h);
-        if (p.dc) draw(h, p.dc, SB_CTL);
+        if (p.dc) {
+            tt::UnwindUndo p_undo(p.dc, sb_end_paint_unwind);
+            draw(h, p.dc, SB_CTL);
+        }
         return 0;
     }
     case 0x0014: return 1;   /* WM_ERASEBKGND: the paint covers everything */

@@ -22,6 +22,8 @@
  */
 #include "user.h"
 #include "util/code_ptr.h"
+#include "util/acp_cut.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
@@ -584,7 +586,8 @@ void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const c
     HWND target = focus_window();   /* GetFocus only reads user32's focus variable: safe on the event thread */
     tt_window *w = tt_window_get(target);
     if (!w || !w->thread) return;
-    ime_event *e = new ime_event{ target, gen, preedit ? preedit : u"", commit ? commit : u"", cbegin, cend, del_before, del_after };
+    ime_event *e = new (std::nothrow) ime_event{ target, gen, preedit ? preedit : u"", commit ? commit : u"", cbegin, cend, del_before, del_after };
+    if (!e) return;
     /* in the order of input: text committed after a key that is still queued comes after that key */
     if (!tt_post_thread_call_input(w->thread, apply, e)) delete e;
 }
@@ -638,10 +641,17 @@ bool tt_imm_is_ime_window(HWND h)
     return false;
 }
 
+static void clear_creating_ime_tid_unwind(void *tid)
+{
+    tt::ScopedLock l(imm_lock);
+    creating_ime_tids.erase((DWORD)(uintptr_t)tid);
+}
+
 static HWND create_default_ime_wnd_for_current_thread(void)
 {
     DWORD tid = current_tid();
     if (thread_disabled(tid)) return nullptr;
+    tt::UnwindUndo create_undo(nullptr, clear_creating_ime_tid_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(imm_lock);
         if (creating_ime_tids.count(tid)) return nullptr;
@@ -649,6 +659,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
         if (it != ime_windows.end() && it->second.def_wnd && tt_window_get(it->second.def_wnd))
             return it->second.def_wnd;
         creating_ime_tids.insert(tid);
+        create_undo.held((void *)(uintptr_t)tid);
     }
     DWORD saved_err = tt_get_last_error();
     typedef WORD (WINAPI *rc_t)(const void *);
@@ -660,7 +671,11 @@ static HWND create_default_ime_wnd_for_current_thread(void)
     HWND ime = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
         0, (const WCHAR *)u"IME", (const WCHAR *)u"Default IME",
         0x8C000000u /* WS_POPUP | WS_DISABLED | WS_CLIPSIBLINGS */, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
-    { tt::ScopedLock l(imm_lock); creating_ime_tids.erase(tid); }
+    {
+        tt::ScopedLock l(imm_lock);
+        creating_ime_tids.erase(tid);
+        create_undo.end();
+    }
     tt_set_last_error(saved_err);
     if (ime) {
         /* Keep the hidden default IME window at the bottom of Z-order so EnumWindows sees app windows first (Unity). */
@@ -1244,9 +1259,18 @@ static bool read_comp_imcc(imc *c, DWORD index, bool ansi, std::string &out_byte
     void *p = tt_ImmLockIMCC(h);
     if (!p) return false;
     DWORD sz = tt_ImmGetIMCCSize(h);
-    if (sz < sizeof(COMPOSITIONSTRING_IMM_) || sz > (16u << 20)) { tt_ImmUnlockIMCC(h); return false; }
-    std::vector<uint8_t> raw((const uint8_t *)p, (const uint8_t *)p + sz);
+    if (sz < sizeof(COMPOSITIONSTRING_IMM_) || sz > (16u << 20) || !tt_mem_readable(p, sz)) { tt_ImmUnlockIMCC(h); return false; }
+    uint8_t *raw_buf = (uint8_t *)malloc(sz);
+    if (!raw_buf) { tt_ImmUnlockIMCC(h); return false; }
+    bool copied = tt_peek_copy(raw_buf, p, sz);
     tt_ImmUnlockIMCC(h);
+    if (!copied) { free(raw_buf); return false; }
+    struct RawGuard { uint8_t *p; ~RawGuard() { free(p); } } raw_guard{ raw_buf };
+    struct RawView {
+        const uint8_t *p; size_t n;
+        const uint8_t *data() const { return p; }
+        size_t size() const { return n; }
+    } raw{ raw_buf, sz };
     COMPOSITIONSTRING_IMM_ cs{};
     memcpy(&cs, raw.data(), sizeof cs);
     if (cs.dwSize <= sizeof(COMPOSITIONSTRING_IMM_) && !cs.dwCursorPos && !cs.dwDeltaStart) return false;
@@ -1527,9 +1551,15 @@ static bool snapshot_cand_info(void *himc, std::vector<uint8_t> *out)
     void *p = tt_ImmLockIMCC(h);
     if (!p) return false;
     DWORD sz = tt_ImmGetIMCCSize(h);
-    bool ok = (sz >= sizeof(CANDIDATEINFO_IMM_) && sz <= kMaxCandImcc);
-    if (ok) out->assign((const uint8_t *)p, (const uint8_t *)p + sz);
+    uint8_t *tmp = nullptr;
+    bool ok = (sz >= sizeof(CANDIDATEINFO_IMM_) && sz <= kMaxCandImcc && tt_mem_readable(p, sz));
+    if (ok) {
+        tmp = (uint8_t *)malloc(sz);
+        ok = (tmp != nullptr) && tt_peek_copy(tmp, p, sz);
+    }
     tt_ImmUnlockIMCC(h);
+    if (ok) out->assign(tmp, tmp + sz);
+    free(tmp);
     return ok;
 }
 
@@ -1753,15 +1783,23 @@ struct ime_mod_guard {
         }
     }
 
+    static void free_mod_unwind(void *p)
+    {
+        if (!p) return;
+        if (auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary")) fl((HINSTANCE)p);
+    }
+
     static void unload_mod(HINSTANCE m)
     {
         if (!m) return;
         auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
         auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
+        tt::UnwindUndo fl_undo(m, free_mod_unwind);
         if (gpa) {
             auto destroy = (BOOL (WINAPI *)(UINT))gpa(m, "ImeDestroy");
             if (destroy) destroy(0);
         }
+        fl_undo.end();
         if (fl) fl(m);
     }
 
@@ -1790,12 +1828,15 @@ struct ime_mod_guard {
         auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
         auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
         if (!llw || !gpa) return false;
+        tt::UnwindUndo mod_undo(nullptr, free_mod_unwind);
         HINSTANCE m = llw((LPCWSTR)path.c_str());
         if (!m) return false;
+        mod_undo.held(m);
         IMEINFO_ ii = {};
         WCHAR uic[64] = {};
         auto inquire = (BOOL (WINAPI *)(IMEINFO_ *, WCHAR *, DWORD))gpa(m, "ImeInquire");
         if (inquire && !inquire(&ii, uic, 0)) {
+            mod_undo.end();
             if (fl) fl(m);
             return false;
         }
@@ -1826,6 +1867,7 @@ struct ime_mod_guard {
                 undo.held((void *)(uintptr_t)kl);
             } else {
                 it->second.mod = m;
+                mod_undo.end();
                 it->second.info = ii;
                 it->second.info_cached = true;
                 it->second.ui_class = std::move(ui_cls);
@@ -1838,7 +1880,10 @@ struct ime_mod_guard {
                 undo.held((void *)(uintptr_t)kl);
             }
         }
-        if (dup) unload_mod(dup);
+        if (dup) {
+            mod_undo.end();
+            unload_mod(dup);
+        }
         return active;
     }
 
@@ -1996,11 +2041,20 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
                 }
             }
             if (!ui_cls.empty() && mod && tt_window_get(def)) {
-                { tt::ScopedLock l(imm_lock); creating_ime_tids.insert(tid); }
+                tt::UnwindUndo create_undo(nullptr, clear_creating_ime_tid_unwind, /*at_end=*/true);
+                {
+                    tt::ScopedLock l(imm_lock);
+                    creating_ime_tids.insert(tid);
+                    create_undo.held((void *)(uintptr_t)tid);
+                }
                 HWND ui = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
                     0, (const WCHAR *)ui_cls.c_str(), (const WCHAR *)u"",
                     0x88000000u /* WS_POPUP | WS_DISABLED */, 0, 0, 0, 0, def, nullptr, mod, nullptr);
-                { tt::ScopedLock l(imm_lock); creating_ime_tids.erase(tid); }
+                {
+                    tt::ScopedLock l(imm_lock);
+                    creating_ime_tids.erase(tid);
+                    create_undo.end();
+                }
                 if (ui) {
                     auto swl = api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR)>("user32", "SetWindowLongPtrW");
                     if (swl) swl(ui, 0 /* IMMGWL_IMC */, (LONG_PTR)cur_himc);
@@ -2056,21 +2110,40 @@ static BOOL call_ime_set_comp(void *himc, DWORD index, const void *comp, DWORD c
     return fn(himc, index, comp, clen, read, rlen);
 }
 
+static UINT copy_u16_to_acp_buf(const WCHAR *w, size_t wlen, char *buf, UINT n)
+{
+    std::string a = to_acp(std::u16string((const char16_t *)w, wlen));
+    if (!buf || n == 0) return (UINT)a.size();
+    if (n == 1) {
+        if (tt_mem_writable(buf, 1)) buf[0] = 0;
+        return 0;
+    }
+    if ((size_t)n > a.size()) {
+        if (!tt_mem_writable(buf, a.size() + 1)) return 0;
+        memcpy(buf, a.data(), a.size() + 1);
+        return (UINT)a.size();
+    }
+    char stack_tmp[512];
+    char *tmp = (size_t)n <= sizeof(stack_tmp) ? stack_tmp : (char *)malloc(n);
+    if (!tmp) return 0;
+    tt_utf16_to_acp_cut(w, wlen, tmp, n);
+    size_t len = strnlen(tmp, (size_t)n - 1);
+    UINT ret = 0;
+    if (tt_mem_writable(buf, len + 1)) {
+        memcpy(buf, tmp, len);
+        buf[len] = 0;
+        ret = (UINT)len;
+    }
+    if (tmp != stack_tmp) free(tmp);
+    return ret;
+}
+
 static WINAPI UINT tt_ImmGetIMEFileNameA(void *hkl, char *buf, UINT n)
 {
     WCHAR wbuf[260];
     UINT wlen = tt_ImmGetIMEFileNameW(hkl, wbuf, 260);
     if (!wlen) { if (buf && n && tt_mem_writable(buf, 1)) buf[0] = 0; return 0; }
-    std::string a = to_acp(std::u16string((const char16_t *)wbuf, wlen));
-    if (!buf || n == 0) return (UINT)a.size();
-    if (n < a.size()) {
-        if (tt_mem_writable(buf, 1)) buf[0] = 0;
-        return 0;
-    }
-    if (!tt_mem_writable(buf, a.size())) return 0;
-    memcpy(buf, a.data(), a.size());
-    if (tt_mem_writable(buf + a.size(), 1)) buf[a.size()] = 0;
-    return (UINT)a.size();
+    return copy_u16_to_acp_buf(wbuf, wlen, buf, n);
 }
 static WINAPI DWORD tt_ImmGetProperty(void *hkl, DWORD index)
 {
@@ -2211,16 +2284,7 @@ static WINAPI UINT tt_ImmGetDescriptionA(void *hkl, LPSTR lpszDescription, UINT 
         if (lpszDescription && uBufLen && tt_mem_writable(lpszDescription, 1)) lpszDescription[0] = 0;
         return 0;
     }
-    std::string a = to_acp(desc);
-    if (!lpszDescription || uBufLen == 0) return (UINT)a.size();
-    if (uBufLen < a.size()) {
-        if (tt_mem_writable(lpszDescription, 1)) lpszDescription[0] = 0;
-        return 0;
-    }
-    if (!tt_mem_writable(lpszDescription, a.size())) return 0;
-    memcpy(lpszDescription, a.data(), a.size());
-    if (tt_mem_writable(lpszDescription + a.size(), 1)) lpszDescription[a.size()] = 0;
-    return (UINT)a.size();
+    return copy_u16_to_acp_buf((const WCHAR *)desc.c_str(), desc.size(), lpszDescription, uBufLen);
 }
 
 static WINAPI BOOL tt_ImmConfigureIMEW(void *hkl, HWND hwnd, DWORD dwMode, void *lpData)
@@ -2585,15 +2649,23 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
     switch (uEscape) {
     case 0x1003 /* IME_ESC_GET_EUDC_DICTIONARY */:
     case 0x1006 /* IME_ESC_IME_NAME */:
-    case 0x100b /* IME_ESC_GETHELPFILENAME */:
+    case 0x100b /* IME_ESC_GETHELPFILENAME */: {
+        const size_t max_chars = (uEscape == 0x1006) ? 64u
+                               : (uEscape == 0x1003) ? 80u
+                               : 260u /* MAX_PATH */;
         if (wide) {
             char abuf[512] = {};
             LRESULT r = fn(himc, uEscape, abuf);
             if (r) {
                 abuf[sizeof(abuf) - 1] = 0;
                 std::u16string w = from_acp(abuf, (int)strlen(abuf));
-                size_t bytes = (w.size() + 1) * sizeof(WCHAR);
-                if (tt_mem_writable(lpData, bytes)) memcpy(lpData, w.c_str(), bytes);
+                size_t copy = std::min(w.size(), max_chars - 1);
+                if (copy > 0 && copy < w.size() && (w[copy - 1] & 0xFC00u) == 0xD800u) copy--;
+                size_t bytes = (copy + 1) * sizeof(WCHAR);
+                if (tt_mem_writable(lpData, bytes)) {
+                    if (copy) memcpy(lpData, w.data(), copy * sizeof(WCHAR));
+                    ((WCHAR *)lpData)[copy] = 0;
+                }
             }
             return r;
         } else {
@@ -2601,11 +2673,16 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
             LRESULT r = fn(himc, uEscape, wbuf);
             if (r) {
                 wbuf[511] = 0;
-                std::string a = to_acp(std::u16string((const char16_t *)wbuf));
-                if (tt_mem_writable(lpData, a.size() + 1)) memcpy(lpData, a.c_str(), a.size() + 1);
+                size_t wlen = 0;
+                while (wlen < 511 && wbuf[wlen]) wlen++;
+                char out[260];
+                tt_utf16_to_acp_cut(wbuf, wlen, out, max_chars);
+                size_t bytes = strlen(out) + 1;
+                if (tt_mem_writable(lpData, bytes)) memcpy(lpData, out, bytes);
             }
             return r;
         }
+    }
     case 0x1004 /* IME_ESC_SET_EUDC_DICTIONARY */:
     case 0x1008 /* IME_ESC_HANJA_MODE */:
         if (wide) {
@@ -3461,6 +3538,19 @@ void delete_imc(imc *del)
 }
 }
 
+static bool unlock_imc_locked(imc *p, imc **del_out);
+static void unlock_imc_unwind(void *arg)
+{
+    imc *p = (imc *)arg;
+    if (!p) return;
+    imc *del = nullptr;
+    {
+        tt::ScopedLock l(imm_lock);
+        unlock_imc_locked(p, &del);
+    }
+    if (del) delete_imc(del);
+}
+
 static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
 {
     imc_ref c = ctx_of(himc);
@@ -3470,6 +3560,7 @@ static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
     bool need_select = false;
     void *cur_hkl = tt_user_thread_hkl();
     DWORD cur_kl = (DWORD)(uintptr_t)cur_hkl;
+    tt::UnwindUndo lock_undo(nullptr, unlock_imc_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(imm_lock);
         if (!p->is_default && require_ime_wnd) {
@@ -3486,6 +3577,7 @@ static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
                 locked_imcs.insert(p);
             }
             p->lock_count++;
+            if (need_select) lock_undo.held(p);
         }
     }
     if (need_select) {
@@ -3510,6 +3602,7 @@ static INPUTCONTEXT_ *lock_imc_impl(void *himc, bool require_ime_wnd)
             }
         }
     }
+    lock_undo.end();
     return &p->ic;
 }
 static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc) { return lock_imc_impl(himc, true); }
@@ -3595,21 +3688,33 @@ static WINAPI BOOL tt_ImmGenerateMessage(void *himc)
     }
     c.reset();
     if (!n || !hmsg || !hwnd || !tt_window_get(hwnd)) return TRUE;
-    std::vector<TRANSMSG_> msgs;
+    constexpr DWORD kMaxGenMsgs = 65536u;
+    TRANSMSG_ *msgs = nullptr;
+    DWORD count = 0;
     if (void *p = tt_ImmLockIMCC(hmsg)) {
         DWORD sz = tt_ImmGetIMCCSize(hmsg);
         DWORD max_n = sz / (DWORD)sizeof(TRANSMSG_);
         if (n > max_n) n = max_n;
-        msgs.resize(n);
-        if (n) memcpy(msgs.data(), p, n * sizeof(TRANSMSG_));
+        if (n > kMaxGenMsgs) n = kMaxGenMsgs;
+        size_t bytes = (size_t)n * sizeof(TRANSMSG_);
+        if (n && tt_mem_readable(p, bytes)) {
+            msgs = (TRANSMSG_ *)malloc(bytes);
+            if (msgs && tt_peek_copy(msgs, p, bytes)) count = n;
+            else { free(msgs); msgs = nullptr; }
+        }
         tt_ImmUnlockIMCC(hmsg);
     }
+    if (!msgs) return TRUE;
+    tt::UnwindUndo msgs_undo(msgs, free);
     bool ime_u = active_ime_is_unicode();
     auto send_a = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageA");
-    for (const TRANSMSG_ &m : msgs) {
+    for (DWORD i = 0; i < count; i++) {
+        const TRANSMSG_ &m = msgs[i];
         if (ime_u || !send_a) send(hwnd, m.message, m.wParam, m.lParam);
         else send_a(hwnd, m.message, m.wParam, m.lParam);
     }
+    msgs_undo.end();
+    free(msgs);
     return TRUE;
 }
 

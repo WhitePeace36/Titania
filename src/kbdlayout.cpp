@@ -18,6 +18,7 @@
 #include "kbdlayout.h"
 #include <xkbcommon/xkbcommon.h>
 #include <unicode/unorm2.h>
+#include <array>
 #include <new>
 #include <pthread.h>
 #include <string.h>
@@ -47,15 +48,15 @@ static constexpr KeyDef key_defs[] = {
     { 127, 0x5D, 0x5D, 1 }, { 163, 0xB0, 0x19, 1 }, { 164, 0xB3, 0x22, 1 }, { 165, 0xB1, 0x10, 1 }, { 166, 0xB2, 0x24, 1 },
 };
 struct KeyEntry { uint8_t vk, scan, ext; };
-static KeyEntry base_tab[256];
-static void init_base(void)
+static constexpr auto make_base_tab(void)
 {
-    if (base_tab[1].vk) return;
-    for (const KeyDef &d : key_defs) base_tab[d.evdev] = { d.vk, d.scan, d.ext };
+    std::array<KeyEntry, 256> t{};
+    for (const KeyDef &d : key_defs) t[d.evdev] = { d.vk, d.scan, d.ext };
+    return t;
 }
+static constexpr std::array<KeyEntry, 256> base_tab = make_base_tab();
 bool tt_kbd_scan(uint32_t evdev, uint8_t *scan, bool *ext)
 {
-    init_base();
     if (evdev >= 256 || !base_tab[evdev].scan) return false;
     *scan = base_tab[evdev].scan; *ext = base_tab[evdev].ext;
     return true;
@@ -154,7 +155,6 @@ static xkb_mod_mask_t mod_bit(struct xkb_keymap *km, const char *name)
 }
 static Layout *make_layout(struct xkb_keymap *km, xkb_layout_index_t group, uint16_t lang, uint16_t klid, bool compositor)
 {
-    init_base();
     Layout *l = new (std::nothrow) Layout();
     if (!l) return nullptr;
     l->km = xkb_keymap_ref(km); l->st = xkb_state_new(km);
@@ -349,7 +349,6 @@ uint8_t tt_kbd_vk(HANDLE hkl, uint32_t evdev)
     if (evdev >= 256) return 0;
     KbdLock g;
     Layout *l = get_locked(hkl);
-    init_base();
     return l ? l->vk[evdev] : base_tab[evdev].vk;
 }
 bool tt_kbd_altgr(HANDLE hkl)
@@ -370,7 +369,6 @@ int tt_kbd_evdev(HANDLE hkl, UINT vk, bool ext)
 {
     KbdLock g;
     Layout *l = get_locked(hkl);
-    init_base();
     if (ext) {   /* the extended key of that virtual key (right Ctrl/Alt, keypad Enter) */
         UINT v = vk == 0x11 ? 0xA3 : vk == 0x12 ? 0xA5 : vk;
         for (int e = 0; e < 256; e++) if ((l ? l->vk[e] : base_tab[e].vk) == v && base_tab[e].ext) return e;
@@ -524,7 +522,6 @@ UINT tt_kbd_map_vk(HANDLE hkl, UINT code, UINT type)
 {
     KbdLock g;
     Layout *l = get_locked(hkl);
-    init_base();
     auto vk_of = [&](int e) -> UINT { return l ? l->vk[e] : base_tab[e].vk; };
     switch (type) {
     case 0: case 4: {   /* MAPVK_VK_TO_VSC(_EX) */

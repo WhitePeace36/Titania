@@ -14162,3 +14162,15 @@ src/mf_video_classes.cpp             ^test_h14g_mfext_1440\b
 src/mf_ext.cpp                       ^test_h14g_mfext_1440\b
 src/mf_ext_asf.cpp                   ^test_h14g_mfext_1440\b
 tests/test_h14g_mfext_1440.c         ^test_h14g_mfext_1440\b
+
+# test_h14k_imeui_1440: Hunt-14 P5B IME & WinUI (H14K-9/10/11/46/47/48/49/50/51/52/53/54/61/66)
+src/imm.cpp                          ^test_h14k_imeui_1440\b
+src/msctf.cpp                        ^test_h14k_imeui_1440\b
+src/kbdlayout.cpp                    ^test_h14k_imeui_1440\b
+src/cursoricon.cpp                   ^test_h14k_imeui_1440\b
+src/menu.cpp                         ^test_h14k_imeui_1440\b
+src/dialog.cpp                       ^test_h14k_imeui_1440\b
+src/nonclient.cpp                    ^test_h14k_imeui_1440\b
+src/scrollbar.cpp                    ^test_h14k_imeui_1440\b
+src/clipboard.cpp                    ^test_h14k_imeui_1440\b
+tests/test_h14k_imeui_1440.c         ^test_h14k_imeui_1440\b
