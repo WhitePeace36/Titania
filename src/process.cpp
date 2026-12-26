@@ -922,9 +922,14 @@ static void dead_tid_record(DWORD tid, DWORD code)
     pthread_mutex_unlock(&dead_tid_lock);
 }
 
-static constexpr size_t LIVE_TEB_MAX = 4096;
-static struct { uintptr_t teb; tt_thread *t; } live_tebs[LIVE_TEB_MAX];
-static size_t live_teb_hwm;
+struct live_teb_entry { uintptr_t teb; tt_thread *t; };
+static constexpr size_t LIVE_TEB_CHUNK = 1024;
+struct live_teb_chunk {
+    live_teb_chunk *next;
+    size_t hwm;
+    live_teb_entry e[LIVE_TEB_CHUNK];
+};
+static live_teb_chunk live_tebs_head;
 
 void tt_thread_list_add(tt_thread *t)
 {
@@ -933,13 +938,21 @@ void tt_thread_list_add(tt_thread *t)
     tt::ScopedWrLock wlk(tt_threads_lock);
     t->next = tt_threads; tt_threads = t;
     if (teb) {
-        for (size_t i = 0; i < LIVE_TEB_MAX; i++) {
-            if (!live_tebs[i].teb) {
-                __atomic_store_n(&live_tebs[i].t, t, __ATOMIC_RELAXED);
-                __atomic_store_n(&live_tebs[i].teb, teb, __ATOMIC_RELEASE);
-                if (i + 1 > live_teb_hwm) __atomic_store_n(&live_teb_hwm, i + 1, __ATOMIC_RELEASE);
-                break;
+        live_teb_chunk *last = &live_tebs_head;
+        for (live_teb_chunk *c = &live_tebs_head; c; last = c, c = c->next) {
+            for (size_t i = 0; i < LIVE_TEB_CHUNK; i++) {
+                if (!c->e[i].teb) {
+                    __atomic_store_n(&c->e[i].t, t, __ATOMIC_RELAXED);
+                    __atomic_store_n(&c->e[i].teb, teb, __ATOMIC_RELEASE);
+                    if (i + 1 > c->hwm) __atomic_store_n(&c->hwm, i + 1, __ATOMIC_RELEASE);
+                    return;
+                }
             }
+        }
+        if (live_teb_chunk *nc = (live_teb_chunk *)calloc(1, sizeof *nc)) {
+            nc->e[0] = { teb, t };
+            nc->hwm = 1;
+            __atomic_store_n(&last->next, nc, __ATOMIC_RELEASE);
         }
     }
 }
@@ -967,14 +980,21 @@ void tt_process::thread_list_remove(tt_thread *t)
             break;
         }
         if (teb) {
-            for (size_t i = 0; i < live_teb_hwm; i++) {
-                if (live_tebs[i].teb == teb && live_tebs[i].t == t) {
-                    __atomic_store_n(&live_tebs[i].teb, (uintptr_t)0, __ATOMIC_RELEASE);
+            for (live_teb_chunk *c = &live_tebs_head; c; c = c->next) {
+                bool found = false;
+                for (size_t i = 0; i < c->hwm; i++) {
+                    if (c->e[i].teb == teb && c->e[i].t == t) {
+                        __atomic_store_n(&c->e[i].teb, (uintptr_t)0, __ATOMIC_RELEASE);
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) {
+                    while (c->hwm > 0 && !c->e[c->hwm - 1].teb)
+                        __atomic_store_n(&c->hwm, c->hwm - 1, __ATOMIC_RELEASE);
                     break;
                 }
             }
-            while (live_teb_hwm > 0 && !live_tebs[live_teb_hwm - 1].teb)
-                __atomic_store_n(&live_teb_hwm, live_teb_hwm - 1, __ATOMIC_RELEASE);
         }
     }
     if (self) {
@@ -1122,7 +1142,6 @@ static constexpr size_t TEB_ARENA_PREF0 = 0x80000u;    /* 512 KiB reserved below
 static constexpr size_t TEB_ARENA_PREFN = 0x20000u;    /* 128 KiB reserved below extra-arena slots */
 static constexpr size_t TEB_SLOT_MAIN   = 0x6000u;     /* [teb-0x4000, teb+0x2000) */
 static constexpr size_t TEB_SLOT_STEP   = 0x4000u;     /* [teb-0x2000, teb+0x2000) */
-static constexpr int    TEB_MAX_ARENAS  = 32;
 struct teb_arena {
     uint8_t *base;
     size_t size, first_off;
@@ -1131,8 +1150,8 @@ struct teb_arena {
     uint64_t used[8];   /* up to 512 slots per 8 MiB arena */
 };
 static pthread_mutex_t teb_arena_lock = PTHREAD_MUTEX_INITIALIZER;
-static teb_arena teb_arenas[TEB_MAX_ARENAS];
-static int teb_arena_n;
+static teb_arena *teb_arenas;
+static int teb_arena_n, teb_arena_cap;
 
 static uint8_t *teb_slot_alloc(void)
 {
@@ -1167,7 +1186,6 @@ static uint8_t *teb_slot_alloc(void)
                 break;
             }
         }
-        bool full_limit = (ai < 0 && teb_arena_n >= TEB_MAX_ARENAS);
         int seen = teb_arena_n;
         pthread_mutex_unlock(&teb_arena_lock);
         if (ai >= 0) {
@@ -1181,7 +1199,6 @@ static uint8_t *teb_slot_alloc(void)
             pthread_mutex_unlock(&teb_arena_lock);
             return NULL;
         }
-        if (full_limit) return NULL;
         static constexpr size_t try_sizes[] = { 4u << 20, 2u << 20, 1u << 20 };
         uint8_t *base = NULL;
         size_t got_sz = 0;
@@ -1192,8 +1209,16 @@ static uint8_t *teb_slot_alloc(void)
         }
         if (!base) return NULL;
         pthread_mutex_lock(&teb_arena_lock);
-        bool keep = (teb_arena_n == seen && teb_arena_n < TEB_MAX_ARENAS);
+        bool keep = (teb_arena_n == seen);
         bool retry = (teb_arena_n > seen);
+        if (keep && teb_arena_n == teb_arena_cap) {
+            int ncap = teb_arena_cap ? (teb_arena_cap <= INT_MAX / 2 ? teb_arena_cap * 2 : 0) : 8;
+            size_t nbytes = 0;
+            teb_arena *na = (ncap > 0 && tt::checked_mul((size_t)ncap, sizeof *teb_arenas, &nbytes))
+                                ? (teb_arena *)realloc(teb_arenas, nbytes) : NULL;
+            if (na) { teb_arenas = na; teb_arena_cap = ncap; }
+            else keep = false;
+        }
         if (keep) {
             bool prim = (teb_arena_n == 0);
             size_t pref = prim ? TEB_ARENA_PREF0 : TEB_ARENA_PREFN;
@@ -4541,23 +4566,25 @@ extern "C" int munmap(void *addr, size_t len)
     if (__builtin_expect(tt_debug && len, 0)) {
         uintptr_t a = (uintptr_t)addr;
         uintptr_t e = (len > ~(uintptr_t)0 - a) ? ~(uintptr_t)0 : a + len;
-        size_t hwm = __atomic_load_n(&live_teb_hwm, __ATOMIC_ACQUIRE);
-        if (hwm > LIVE_TEB_MAX) hwm = LIVE_TEB_MAX;
-        for (size_t i = 0; i < hwm; i++) {
-            uintptr_t teb = __atomic_load_n(&live_tebs[i].teb, __ATOMIC_ACQUIRE);
-            if (!teb || teb >= e || teb + TEB_SIZE <= a) continue;
-            tt_thread *t = __atomic_load_n(&live_tebs[i].t, __ATOMIC_RELAXED);
-            if (t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
-                __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) == (uint8_t *)teb) {
-                void *c0 = __builtin_return_address(0);
-                Dl_info di = {};
-                dladdr(c0, &di);
-                tt_log("munmap(%p, %#zx) would unmap the TEB of thread %d; caller %p (%s+%#lx)\n", addr, len,
-                       (int)__atomic_load_n(&t->tid, __ATOMIC_RELAXED), c0,
-                       di.dli_sname ? di.dli_sname : "titania",
-                       (unsigned long)((uint8_t *)c0 - (uint8_t *)(di.dli_sname ? di.dli_saddr : di.dli_fbase)));
-                errno = EINVAL;
-                return -1;
+        for (live_teb_chunk *c = &live_tebs_head; c; c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+            size_t hwm = __atomic_load_n(&c->hwm, __ATOMIC_ACQUIRE);
+            if (hwm > LIVE_TEB_CHUNK) hwm = LIVE_TEB_CHUNK;
+            for (size_t i = 0; i < hwm; i++) {
+                uintptr_t teb = __atomic_load_n(&c->e[i].teb, __ATOMIC_ACQUIRE);
+                if (!teb || teb >= e || teb + TEB_SIZE <= a) continue;
+                tt_thread *t = __atomic_load_n(&c->e[i].t, __ATOMIC_RELAXED);
+                if (t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) == (uint8_t *)teb) {
+                    void *c0 = __builtin_return_address(0);
+                    Dl_info di = {};
+                    dladdr(c0, &di);
+                    tt_log("munmap(%p, %#zx) would unmap the TEB of thread %d; caller %p (%s+%#lx)\n", addr, len,
+                           (int)__atomic_load_n(&t->tid, __ATOMIC_RELAXED), c0,
+                           di.dli_sname ? di.dli_sname : "titania",
+                           (unsigned long)((uint8_t *)c0 - (uint8_t *)(di.dli_sname ? di.dli_saddr : di.dli_fbase)));
+                    errno = EINVAL;
+                    return -1;
+                }
             }
         }
     }

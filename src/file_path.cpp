@@ -2210,14 +2210,43 @@ static UINT unix_drive_type(const char *u)
  * drive, and installers refuse one (bug: a prefix on NFS or a USB stick made C: DRIVE_REMOTE/DRIVE_REMOVABLE).
  * Z:'s root (the host's /) is DRIVE_FIXED too, but a directory below it is its own volume's ("Z:\mnt\usb\":
  * DRIVE_REMOVABLE), as Windows answers per mounted volume. The other drives (dosdevices links) get their volume's type. */
+static bool cur_dir_w(std::u16string &out)
+{
+    WCHAR stk[MAX_PATH * 4];
+    DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, stk);
+    if (!n) return false;
+    if (n < MAX_PATH * 4) { out.assign((const char16_t *)stk, n); return true; }
+    for (int tries = 0; tries < 4; tries++) {
+        out.resize(n);
+        DWORD n2 = tt_GetCurrentDirectoryW(n, (LPWSTR)out.data());
+        if (!n2) return false;
+        if (n2 < n) { out.resize(n2); return true; }
+        n = n2;
+    }
+    return false;
+}
+static bool full_path_w(LPCWSTR p, std::u16string &out)
+{
+    WCHAR stk[MAX_PATH * 4];
+    DWORD n = tt_GetFullPathNameW(p, MAX_PATH * 4, stk, NULL);
+    if (!n) return false;
+    if (n < MAX_PATH * 4) { out.assign((const char16_t *)stk, n); return true; }
+    for (int tries = 0; tries < 4; tries++) {
+        out.resize(n);
+        DWORD n2 = tt_GetFullPathNameW(p, n, (LPWSTR)out.data(), NULL);
+        if (!n2) return false;
+        if (n2 < n) { out.resize(n2); return true; }
+        n = n2;
+    }
+    return false;
+}
 static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
 {
-    WCHAR cur[MAX_PATH * 4];
+    std::u16string cur_s;
     if (!r) {
-        DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
-        if (!n || n >= MAX_PATH * 4) return 0;   /* DRIVE_UNKNOWN */
-        if (cur[0] && cur[1] == ':') cur[3] = 0;
-        r = cur;
+        if (!cur_dir_w(cur_s)) return 0;   /* DRIVE_UNKNOWN */
+        if (cur_s.size() >= 3 && cur_s[0] && cur_s[1] == u':') cur_s.resize(3);
+        r = (LPCWSTR)cur_s.c_str();
     }
     const WCHAR *p = r;
     if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') {
@@ -2234,9 +2263,8 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
         p = here;
     }
     if ((p[0] == '\\' || p[0] == '/') && !p[1]) {   /* the current drive's root */
-        DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
-        if (!n || n >= MAX_PATH * 4 || cur[1] != ':') return 1;
-        here[0] = cur[0]; here[1] = ':'; here[2] = '\\'; here[3] = 0;
+        if (!cur_dir_w(cur_s) || cur_s.size() < 2 || cur_s[1] != u':') return 1;
+        here[0] = (WCHAR)cur_s[0]; here[1] = ':'; here[2] = '\\'; here[3] = 0;
         p = here;
     }
     bool letter = ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':';
@@ -2331,11 +2359,10 @@ static WINAPI LONG tt_GetDiskSpaceInformationA(LPCSTR p, DISK_SPACE_INFORMATION_
  * ERROR_INVALID_NAME; a directory below the root: ERROR_DIR_NOT_ROOT; no such drive: ERROR_PATH_NOT_FOUND. */
 __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false: the last error */
 {
-    WCHAR cur[MAX_PATH * 4];
+    std::u16string cur_s;
     if (!r) {
-        DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
-        if (!n || n >= MAX_PATH * 4 || cur[1] != ':') { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
-        cur[3] = 0; r = cur;
+        if (!cur_dir_w(cur_s) || cur_s.size() < 3 || cur_s[1] != u':') { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+        cur_s.resize(3); r = (LPCWSTR)cur_s.c_str();
     }
     const WCHAR *p = r;
     if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') {
@@ -2356,9 +2383,8 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
     const auto sep = [](WCHAR c) { return c == '\\' || c == '/'; };
     const auto letter = [](const WCHAR *s) { return (s[0] | 0x20) >= 'a' && (s[0] | 0x20) <= 'z' && s[1] == ':'; };
     if (!letter(p) && p == r && !(sep(p[0]) && sep(p[1]))) {   /* a relative name: checked as the path it stands for (recorded: run21 sweep333 q1440.p2) */
-        const DWORD n = tt_GetFullPathNameW(p, MAX_PATH * 4, cur, NULL);
-        if (!n || n >= MAX_PATH * 4 || (letter(cur) && !cur[3])) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }   /* ("\\" or ".\\" for the root itself: not recorded, 3 as always) */
-        p = cur;
+        if (!full_path_w(p, cur_s) || (letter((const WCHAR *)cur_s.c_str()) && cur_s.size() <= 3)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }   /* ("\\" or ".\\" for the root itself: not recorded, 3 as always) */
+        p = (const WCHAR *)cur_s.c_str();
     }
     if (!letter(p)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
     *drive = (p[0] | 0x20) - 'a';
@@ -2366,9 +2392,8 @@ __attribute__((noinline)) bool tt_volume_root(LPCWSTR r, int *drive)   /* false:
     if (!p[2]) {
         /* Drive-relative "X:": resolve via GetFullPathNameW (per-drive current directory =X: or cwd);
          * succeeds on Windows iff the resolved directory is the volume root "X:\". */
-        WCHAR full[MAX_PATH * 4];
-        DWORD fn = tt_GetFullPathNameW(p, MAX_PATH * 4, full, NULL);
-        if (fn == 3 && ((full[0] | 0x20) == (p[0] | 0x20)) && full[1] == ':' && full[2] == '\\') return true;
+        std::u16string full_s;
+        if (full_path_w(p, full_s) && full_s.size() == 3 && ((full_s[0] | 0x20) == (p[0] | 0x20)) && full_s[1] == u':' && full_s[2] == u'\\') return true;
         tt_set_last_error(123 /* ERROR_INVALID_NAME */);
         return false;
     }

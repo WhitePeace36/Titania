@@ -2118,8 +2118,6 @@ std::unordered_map<uintptr_t, awe_va_entry> &awe_va_to_pfn()
 }
 ULONG_PTR g_awe_next_pfn = 0x1000;
 
-constexpr uint64_t AWE_MAX_CAP = 256ull * 1024ull;
-
 template <typename T> struct awe_buf {
     T *p = nullptr;
     bool alloc(size_t n) {
@@ -2146,11 +2144,19 @@ bool awe_ensure_fd_locked(uint64_t need_slots)
         if (g_awe_fd < 0) return false;
     }
     if (need_slots > g_awe_capacity_pages) {
-        if (need_slots > AWE_MAX_CAP) return false;
-        /* (bug: the doubling past the limit failed requests that fit under it) */
-        uint64_t new_cap = std::min(std::max(need_slots, g_awe_capacity_pages ? g_awe_capacity_pages * 2 : (uint64_t)64), AWE_MAX_CAP);
+        uint64_t new_cap = need_slots;
+        if (g_awe_capacity_pages < 1024ull && need_slots < 1024ull) {
+            uint64_t d = g_awe_capacity_pages ? g_awe_capacity_pages * 2ull : 64ull;
+            if (d > new_cap) new_cap = d;
+        }
+        uint64_t old_bytes = 0, new_bytes = 0;
+        if (!tt::checked_mul(g_awe_capacity_pages, 4096ull, &old_bytes) ||
+            !tt::checked_mul(new_cap, 4096ull, &new_bytes) ||
+            new_bytes > (uint64_t)INT64_MAX ||
+            (new_cap - g_awe_capacity_pages) > SIZE_MAX / sizeof(uint64_t))
+            return false;
         /* the pages allocated now (AllocateUserPhysicalPages' are physical): a hole would be a SIGBUS when tmpfs is full */
-        if (tt_file_grow(g_awe_fd, g_awe_capacity_pages * 4096ull, new_cap * 4096ull)) return false;
+        if (tt_file_grow(g_awe_fd, old_bytes, new_bytes)) return false;
         auto &slots = awe_free_slots();
         for (uint64_t s = g_awe_capacity_pages; s < new_cap; s++)
             slots.push_back(s);
@@ -2163,11 +2169,6 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
 {
     if (NTSTATUS st = process_status(process)) return st;
     if (want == 0) return ST_SUCCESS;
-    if (want > (ULONG_PTR)(64 * 1024)) {
-        ULONG_PTR z = 0;
-        if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
-        return ST_NO_MEMORY;
-    }
 
     ULONG_PTR stack_pfns[64];
     awe_buf<ULONG_PTR> heap_pfns;
@@ -2187,8 +2188,10 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
         tt::ScopedLock lk(g_awe_lock);
         auto &p2s = awe_pfn_to_slot();
         auto &slots = awe_free_slots();
-        uint64_t need = (uint64_t)p2s.size() + g_awe_zeroing_slots + (uint64_t)want;
-        if (!awe_ensure_fd_locked(need)) {
+        uint64_t need = 0;
+        if (!tt::checked_add((uint64_t)p2s.size(), g_awe_zeroing_slots, &need) ||
+            !tt::checked_add(need, (uint64_t)want, &need) ||
+            !awe_ensure_fd_locked(need)) {
             no_mem = true;
         } else {
             for (ULONG_PTR i = 0; i < want && !slots.empty(); i++) {
@@ -2314,10 +2317,13 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
     }
     if (NTSTATUS st = process_status(process)) return st;
     if (count == 0) return ST_SUCCESS;
-    if ((uint64_t)count > AWE_MAX_CAP) {
-        ULONG_PTR z = 0;
-        if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
-        return ST_INVALID_PARAMETER;
+    {
+        tt::ScopedLock lk(g_awe_lock);
+        if ((size_t)count > awe_pfn_to_slot().size()) {
+            ULONG_PTR z = 0;
+            if (!tt_poke_copy(num_pages, &z, sizeof z)) return ST_ACCESS_VIOLATION;
+            return ST_INVALID_PARAMETER;
+        }
     }
 
     awe_buf<ULONG_PTR> pfns;
@@ -2424,12 +2430,6 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
         return ST_SUCCESS;
     }
 
-    if ((uint64_t)num_pages > AWE_MAX_CAP) {
-        tt::ScopedLock lk(g_awe_lock);
-        if (!tt_vm_awe_validate_range(addr, total_bytes)) return ST_INVALID_ADDRESS;
-        return ST_INVALID_PARAMETER;
-    }
-
     const size_t n = (size_t)num_pages;
     awe_buf<ULONG_PTR> pfns, sorted_pfns;
     awe_buf<uint64_t> slots, gens;
@@ -2488,7 +2488,6 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
         if (!tt::checked_mul((size_t)num_pages, sizeof(ULONG_PTR), &pfn_bytes)) return ST_ACCESS_VIOLATION;
         if (!tt_probe_read_range(pfn_array, pfn_bytes, &pst)) return pst;
     }
-    if ((uint64_t)num_pages > AWE_MAX_CAP) return ST_NO_MEMORY;
 
     const size_t n = (size_t)num_pages;
     awe_buf<void *> vas;

@@ -16011,3 +16011,17 @@ src/iocp.cpp                         ^test_sigq_iocp_1440\b
 src/ws2_32.cpp                       ^test_sigq_iocp_1440\b
 src/ws2_32_sock.cpp                  ^test_sigq_iocp_1440\b
 tests/test_sigq_iocp_1440.c          ^test_sigq_iocp_1440\b
+# test_alim_tebxw_1440: P0 Artificial Limits (SIB-ALIM-1/3/5/6/9/10)
+include/xwindow.h                    ^test_alim_tebxw_1440\b
+src/process.cpp                      ^test_alim_tebxw_1440\b
+src/xwindow.cpp                      ^test_alim_tebxw_1440\b
+src/user32_internal.h                ^test_alim_tebxw_1440\b
+src/user32_window.cpp                ^test_alim_tebxw_1440\b
+src/user32_display.cpp               ^test_alim_tebxw_1440\b
+src/user32_msg.cpp                   ^test_alim_tebxw_1440\b
+src/user32_xproc.cpp                 ^test_alim_tebxw_1440\b
+src/ntdll_vm.cpp                     ^test_alim_tebxw_1440\b
+src/httpapi.cpp                      ^test_alim_tebxw_1440\b
+src/process_env.cpp                  ^test_alim_tebxw_1440\b
+src/file_path.cpp                    ^test_alim_tebxw_1440\b
+tests/test_alim_tebxw_1440.c         ^test_alim_tebxw_1440\b

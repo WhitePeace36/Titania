@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 #include "util/k32_alloc.h"
 #include "util/poll_eintr.h"
+#include "util/try_alloc.h"
 #include <limits.h>
 
 extern void tt_xm_release_plain(int fd);   /* xwindow.cpp */
@@ -56,7 +57,7 @@ static int xm_kind(UINT m, WPARAM wp, uint32_t *fixed)
     }
     return MK_RAW;
 }
-#define XM_MAX_CHARS (TT_XM_MAX / 2 - 2)   /* the largest text buffer a request may ask for */
+#define XM_MAX_CHARS 0x7FFFFFFEu           /* Win32 int text length ceiling (no artificial 64 MiB cap) */
 #define XMF_ITEMDATA (1u << 29)            /* reply of LB_GETTEXT / CB_GETLBTEXT: the item data (8 bytes), not text */
 struct xm_msgw { uint32_t hwnd, message; uint64_t wp, lp; uint32_t time; int32_t x, y, pad; };   /* MSG, one layout for 32/64 */
 static_assert(sizeof(xm_msgw) == 40 && offsetof(xm_msgw, wp) == 8 && offsetof(xm_msgw, time) == 24, "one layout for 32- and 64-bit processes");
@@ -132,7 +133,7 @@ int tt_user32::text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi,
 }
 /* sender's wait for one reply on fd: incoming sent messages are handled meanwhile (unless SMTO_BLOCK),
  * as Windows does for any synchronous send. false: timeout (ERROR_TIMEOUT) or a broken connection. */
-static bool xm_wait_reply_poll(int fd, struct tt_msgq *mq, UINT timeout, tt_xm_hdr *rep, std::vector<uint8_t> *out)
+static bool xm_wait_reply_poll(int fd, struct tt_msgq *mq, UINT timeout, tt_xm_hdr *rep, tt::TryBuf *out)
 {
     uint64_t start = timeout != XM_NO_TIMEOUT ? awake_ms() : 0;
     for (;;) {
@@ -155,7 +156,7 @@ static bool xm_wait_reply_poll(int fd, struct tt_msgq *mq, UINT timeout, tt_xm_h
         }
     }
 }
-static __attribute__((noinline)) bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std::vector<uint8_t> *out)
+static __attribute__((noinline)) bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, tt::TryBuf *out)
 {
     struct tt_msgq *mq = NULL;
     if (!(flags & SMTO_BLOCK_) && tt_thread_has_teb()) {
@@ -174,6 +175,17 @@ static __attribute__((noinline)) bool xm_wait_reply(int fd, UINT flags, UINT tim
     bool ok = xm_wait_reply_poll(fd, mq, timeout, rep, out);
     __atomic_sub_fetch(&mq->xwaiting, 1, __ATOMIC_SEQ_CST);
     return ok;
+}
+static bool xm_wait_reply(int fd, UINT flags, UINT timeout, tt_xm_hdr *rep, std::vector<uint8_t> *out)
+{
+    tt::TryBuf tb;
+    out->clear();
+    if (!xm_wait_reply(fd, flags, timeout, rep, &tb)) return false;
+    if (tb.size()) {
+        const uint8_t *p = (const uint8_t *)tb.data();
+        out->assign(p, p + tb.size());
+    }
+    return true;
 }
 /* Cross-process WM_DDE_EXECUTE allocates a receiver-local HGLOBAL copy (g); map g -> sender's
  * original HGLOBAL so WM_DDE_ACK restores the exact handle the client expects (bounded FIFO). */
@@ -227,7 +239,7 @@ static bool dde_exec_erase(void *local)
 }
 
 /* one request to the owner of h and its reply; false with the error set */
-bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, UINT flags, UINT timeout)
+static bool xm_call_try(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hdr *rep, tt::TryBuf *out, UINT flags, UINT timeout)
 {
     pid_t pid = tt_xwin_owner(h, NULL);
     if (!pid) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
@@ -289,6 +301,17 @@ bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_x
         tt_GlobalFree(dde_exec_local);
     return ok;
 }
+bool tt_user32::xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, UINT flags, UINT timeout)
+{
+    tt::TryBuf tb;
+    out->clear();
+    if (!xm_call_try(h, req, data, n, rep, &tb, flags, timeout)) return false;
+    if (tb.size()) {
+        const uint8_t *p = (const uint8_t *)tb.data();
+        out->assign(p, p + tb.size());
+    }
+    return true;
+}
 /* SendMessage(Timeout) to another process's window */
 bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res)
 {
@@ -303,7 +326,11 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_SEND; req.msg = m; req.from = kind == MK_RAW || kind == MK_GETSEL ? (from ? from : 2) : 2;
     req.wp = (uint64_t)wp; req.lp = (uint64_t)(int64_t)lp;
-    std::vector<uint8_t> data, out;
+    std::vector<uint8_t> data;
+    tt::TryBuf out;
+    const void *send_ptr = nullptr;
+    size_t send_len = 0;
+    bool direct_send = false;
     switch (kind) {
     case MK_STR_IN: case MK_STR_OPT:
         if (!put_wstr_probed(data, (const void *)lp, ansi)) return false;
@@ -322,11 +349,12 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         COPYDATASTRUCT_ cds;
         memcpy(&cds, (const void *)lp, sizeof cds);
         uint32_t cb = cds.lpData ? cds.cbData : 0;
-        if (cb > TT_XM_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }   /* (64 MiB: Windows has no fixed limit) */
         if (cb && !tt_mem_readable(cds.lpData, cb)) { tt_set_last_error(ERROR_NOACCESS); return false; }
         req.arg[0] = (uint64_t)cds.dwData;
         req.arg[1] = (1ull << 32) | (uint64_t)cb;
-        if (cb) put(data, cds.lpData, cb);
+        send_ptr = cb ? cds.lpData : nullptr;
+        send_len = cb;
+        direct_send = true;
         break;
     }
     case MK_WINDOWPOS: {
@@ -362,10 +390,12 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
         }
         break;
     case MK_ARRAY_IN: {
-        if ((size_t)(UINT)wp > XM_MAX_CHARS / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-        size_t abytes = (size_t)(UINT)wp * 4;
+        size_t abytes = 0;
+        if (!tt::checked_mul((size_t)(UINT)wp, (size_t)4u, &abytes) || abytes > UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
         if (abytes && !tt_mem_readable((const void *)lp, abytes)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        if (abytes) put(data, (const void *)lp, abytes);
+        send_ptr = abytes ? (const void *)lp : nullptr;
+        send_len = abytes;
+        direct_send = true;
         break;
     }
     case MK_ARRAY_OUT: break;
@@ -411,7 +441,8 @@ bool tt_user32::xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, U
     }
     }
     if (kind == MK_RAW) req.from = from ? from : 2;
-    if (!xm_call(h, &req, data.data(), data.size(), &rep, &out, flags, timeout)) return false;
+    if (!direct_send) { send_ptr = data.data(); send_len = data.size(); }
+    if (!xm_call_try(h, &req, send_ptr, send_len, &rep, &out, flags, timeout)) return false;
     LRESULT r = (LRESULT)rep.result;
     const WCHAR *txt = (const WCHAR *)out.data(); int nt = (int)(out.size() / 2);
     switch (kind) {
@@ -513,10 +544,20 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
     case MK_STR_IN: case MK_STR_OPT: if (!n || n % 2 || ((const WCHAR *)d)[n / 2 - 1]) return false; extra = n; break;
     case MK_TEXT_OUT: case MK_EMLINE:
         if (n) return false;
-        cap = (size_t)q->arg[0]; if (cap > XM_MAX_CHARS) cap = XM_MAX_CHARS;   /* a huge claimed size: the text is cut there */
-        extra = (cap + 2) * 2; break;
+        cap = (size_t)q->arg[0];
+        if (kind == MK_EMLINE && cap > 0xFFFFu) cap = 0xFFFFu;
+        else if (cap > XM_MAX_CHARS) cap = XM_MAX_CHARS;
+        if (kind == MK_TEXT_OUT && cap > 65536u) {
+            /* Bound huge caller buffer claims (e.g. wParam=0x7FFFFFFF) via actual length on window thread */
+            break;
+        }
+        if (!tt::checked_add(cap, (size_t)2u, &extra) || !tt::checked_mul(extra, (size_t)2u, &extra)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        break;
     case MK_LBTEXT_OUT: if (n) return false; break;   /* the buffer is made on the window's thread (lbtext_run) */
-    case MK_COPYDATA: if (!(q->arg[1] & (1ull << 32)) || n != (size_t)(uint32_t)q->arg[1]) return false; extra = sizeof(COPYDATASTRUCT_) + n; break;
+    case MK_COPYDATA:
+        if (!(q->arg[1] & (1ull << 32)) || n != (size_t)(uint32_t)q->arg[1]) return false;
+        if (!tt::checked_add(sizeof(COPYDATASTRUCT_), n, &extra)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        break;
     case MK_WINDOWPOS: if (n != sizeof(xm_wpos)) return false; extra = sizeof(WINDOWPOS); break;
     case MK_FIXED: if (n != (fixed & 0xFFFF)) return false; extra = n; break;
     /* NCCALCSIZE_PARAMS when wParam is set, a RECT when not: the payload says the same (H1: a RECT handed over as
@@ -527,8 +568,17 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
     case MK_GETSEL: if (n) return false; extra = 8; break;
     /* the count in full width (R4: (UINT)wp * 4 wrapped in a 32-bit receiver, and a 64-bit one kept the high half
      * in wParam): the procedure gets exactly the count the payload holds */
-    case MK_ARRAY_IN: if (q->wp > XM_MAX_CHARS / 2 || n != (size_t)q->wp * 4) return false; cap = (size_t)q->wp; extra = n; break;
-    case MK_ARRAY_OUT: if (n) return false; cap = q->wp > XM_MAX_CHARS / 2 ? XM_MAX_CHARS / 2 : (size_t)q->wp; extra = (cap + 1) * 4; break;
+    case MK_ARRAY_IN: {
+        size_t abytes = 0;
+        if (q->wp > UINT32_MAX / 4u || !tt::checked_mul((size_t)q->wp, (size_t)4u, &abytes) || n != abytes) return false;
+        cap = (size_t)q->wp; extra = n; break;
+    }
+    case MK_ARRAY_OUT: {
+        if (n) return false;
+        cap = q->wp > UINT32_MAX / 4u - 1u ? (size_t)(UINT32_MAX / 4u - 1u) : (size_t)q->wp;
+        if (!tt::checked_add(cap, (size_t)1u, &extra) || !tt::checked_mul(extra, (size_t)4u, &extra)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        break;
+    }
     case MK_MSG_IN: if (n != sizeof(xm_msgw)) return false; extra = sizeof(MSG); break;
     case MK_DEVBCAST: { uint32_t sz; if (n < 12 || n > 65536) return false; memcpy(&sz, d, 4); if (sz != n) return false; extra = n; break; }
     case MK_MDICREATE: {
@@ -552,7 +602,9 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
         break;
     }
     }
-    tt_sent *s = (tt_sent *)calloc(1, sizeof *s + extra + 16);
+    size_t alloc_sz = 0;
+    if (!tt::checked_add(sizeof(tt_sent) + 16u, extra, &alloc_sz)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    tt_sent *s = (tt_sent *)calloc(1, alloc_sz);
     if (!s) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     uint8_t *x = (uint8_t *)(s + 1);
     x += (16 - ((uintptr_t)x & 15)) & 15;
@@ -560,7 +612,32 @@ static bool xm_build(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_window *
     s->w = (WPARAM)q->wp; s->l = kind == MK_RAW ? (LPARAM)(intptr_t)(int64_t)q->lp : 0;   /* never the sender's address for a marshaled kind */
     switch (kind) {
     case MK_STR_IN: case MK_STR_OPT: memcpy(x, d, n); s->l = (LPARAM)x; break;
-    case MK_TEXT_OUT: s->l = (LPARAM)x; s->w = (WPARAM)cap; break;
+    case MK_TEXT_OUT:
+        if (cap > 65536u) {
+            s->w = (WPARAM)cap;
+            s->run = [](tt_sent *ts) -> LRESULT {
+                tt_window *tw = tt_window_get(ts->hwnd);
+                if (!tw) return 0;
+                size_t want = (size_t)ts->w;
+                size_t alloc_cap = 65536u;
+                if (ts->msg == 0x000D /* WM_GETTEXT */) {
+                    LRESULT len = call_wndproc_from(tw, 0x000E /* WM_GETTEXTLENGTH */, 0, 0, true, MAP_SEND);
+                    if (len > 0 && (size_t)len + 1u > alloc_cap) alloc_cap = (size_t)len + 1u;
+                }
+                if (alloc_cap > want) alloc_cap = want;
+                size_t bytes = 0;
+                if (!tt::checked_add(alloc_cap, (size_t)2u, &bytes) || !tt::checked_mul(bytes, sizeof(WCHAR), &bytes)) return 0;
+                WCHAR *buf = (WCHAR *)calloc(1, bytes);
+                if (!buf) return 0;
+                LRESULT r = call_wndproc_from(tw, ts->msg, (WPARAM)alloc_cap, (LPARAM)buf, true, MAP_SEND);
+                ts->xbuf = buf;
+                ts->arg[0] = alloc_cap;
+                return r;
+            };
+        } else {
+            s->l = (LPARAM)x; s->w = (WPARAM)cap;
+        }
+        break;
     case MK_LBTEXT_OUT: s->run = lbtext_run; break;
     case MK_EMLINE: { uint16_t c = cap > 0xFFFF ? 0xFFFF : (uint16_t)cap; memcpy(x, &c, 2); s->l = (LPARAM)x; break; }
     case MK_COPYDATA: {
@@ -624,11 +701,12 @@ static void xm_reply_data(const tt_sent *s, int kind, size_t cap, std::vector<ui
 {
     switch (kind) {
     case MK_TEXT_OUT: case MK_EMLINE: {
-        const WCHAR *t = (const WCHAR *)s->l;
-        if ((intptr_t)s->result < 0) break;
+        const WCHAR *t = (kind == MK_TEXT_OUT && s->xbuf) ? (const WCHAR *)s->xbuf : (const WCHAR *)s->l;
+        size_t tcap = (kind == MK_TEXT_OUT && s->xbuf) ? (size_t)s->arg[0] : cap;
+        if (!t || (intptr_t)s->result < 0) break;
         size_t k = (size_t)s->result;
-        if (kind != MK_EMLINE) { size_t z = 0; while (z < cap + 1 && t[z]) z++; if (k > z) k = z; }   /* what is really there */
-        if (k > cap) k = cap;
+        if (kind != MK_EMLINE) { size_t z = 0; while (z < tcap + 1 && t[z]) z++; if (k > z) k = z; }   /* what is really there */
+        if (k > tcap) k = tcap;
         put(*out, t, k * 2);
         break;
     }
@@ -687,15 +765,20 @@ void tt_user32::xm_answer(tt_sent *s, DWORD status)
     r.op = s->run == xc_run ? XM_CALL : XM_SEND; r.hwnd = (uint32_t)(uintptr_t)s->hwnd; r.msg = s->msg;
     r.result = (uint64_t)(int64_t)s->result; r.status = status;
     std::vector<uint8_t> out;
+    const void *send_p = nullptr;
+    size_t send_n = 0;
     if (status) { }
-    else if (s->run != xc_run) xm_reply_data(s, s->xkind, s->xcap, &out, &r.flags);
-    else if (s->msg == XC_PRINTWINDOW && s->xbuf && s->arg[0]) put(out, s->xbuf, (size_t)s->arg[0]);
+    else if (s->run != xc_run) { xm_reply_data(s, s->xkind, s->xcap, &out, &r.flags); send_p = out.data(); send_n = out.size(); }
+    else if (s->msg == XC_PRINTWINDOW && s->xbuf && s->arg[0]) { send_p = s->xbuf; send_n = (size_t)s->arg[0]; }
+    int sent = tt_xm_send(s->xsock - 1, &r, send_p, send_n, true);
+    if (sent >= 0) { free(s->xbuf); s->xbuf = NULL; return; }   /* sent, or a sender that is gone: nothing to tell */
+    uint8_t *p = (uint8_t *)malloc(sizeof r + send_n);
+    if (p) {
+        memcpy(p, &r, sizeof r);
+        if (send_n) memcpy(p + sizeof r, send_p, send_n);
+        s->xpend = p; s->xpend_n = sizeof r + send_n;
+    }
     free(s->xbuf); s->xbuf = NULL;
-    if (tt_xm_send(s->xsock - 1, &r, out.data(), out.size(), true) >= 0) return;   /* sent, or a sender that is gone: nothing to tell */
-    uint8_t *p = (uint8_t *)malloc(sizeof r + out.size());
-    if (!p) return;
-    memcpy(p, &r, sizeof r); if (!out.empty()) memcpy(p + sizeof r, out.data(), out.size());
-    s->xpend = p; s->xpend_n = sizeof r + out.size();
 }
 /* queue s to w's thread and wait for it (a native thread); false: the window or its
  * thread went away, or the sender closed the connection (gave up): s is abandoned (or freed) then */
@@ -747,8 +830,8 @@ bool tt_user32::xproc_print_window(HWND h, HDC dc, UINT flags)
 {
     tt_xm_hdr req = {}, rep = {};
     req.op = XM_CALL; req.msg = XC_PRINTWINDOW; req.wp = flags;
-    std::vector<uint8_t> buf;
-    if (!xm_call(h, &req, NULL, 0, &rep, &buf, 0, XM_NO_TIMEOUT)) return false;
+    tt::TryBuf buf;
+    if (!xm_call_try(h, &req, NULL, 0, &rep, &buf, 0, XM_NO_TIMEOUT)) return false;
     if (!rep.result) return false;
     if (buf.size() >= sizeof(xm_print_hdr)) {
         xm_print_hdr hdr = {};
@@ -761,7 +844,7 @@ bool tt_user32::xproc_print_window(HWND h, HDC dc, UINT flags)
                 };
                 typedef int (WINAPI *sditd_t)(HDC, int, int, DWORD, DWORD, int, int, UINT, UINT, const void *, const void *, UINT);
                 if (auto pSditd = (sditd_t)tt_builtin_lookup("gdi32", "SetDIBitsToDevice"))
-                    pSditd(dc, 0, 0, (DWORD)hdr.w, (DWORD)hdr.h, 0, 0, 0, (UINT)hdr.h, buf.data() + sizeof hdr, &bmi, 0 /* DIB_RGB_COLORS */);
+                    pSditd(dc, 0, 0, (DWORD)hdr.w, (DWORD)hdr.h, 0, 0, 0, (UINT)hdr.h, (const uint8_t *)buf.data() + sizeof hdr, &bmi, 0 /* DIB_RGB_COLORS */);
             }
         }
     }
@@ -836,7 +919,7 @@ static LRESULT xc_run(tt_sent *s)
         if (rw < 0) rw = 0;
         if (rh < 0) rh = 0;
         uint64_t pix_bytes = (uint64_t)(uint32_t)rw * (uint32_t)rh * 4u;
-        if (pix_bytes > (48u << 20)) return FALSE;
+        if (pix_bytes > (uint64_t)(UINT32_MAX - sizeof(xm_print_hdr))) return FALSE;
         typedef HDC (WINAPI *ccdc_t)(HDC);
         typedef BOOL (WINAPI *ddc_t)(HDC);
         typedef HANDLE (WINAPI *cdibs_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
@@ -870,6 +953,8 @@ static LRESULT xc_run(tt_sent *s)
                 memcpy(buf + sizeof hdr, bits, (size_t)pix_bytes);
                 s->xbuf = buf;
                 s->arg[0] = total;
+            } else {
+                ok = FALSE;
             }
         }
         pSo(mdc, old);
@@ -1468,7 +1553,7 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 post_lp = pack(q->msg, (UINT_PTR)pair[0], (UINT_PTR)pair[1]);
                 if (!post_lp) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
                 alloc_packed = true;
-            } else if ((q->msg == 0x03E2 || q->msg == 0x03E5 || q->msg == 0x03E7) && n >= 24 && n <= 24u + (16u << 20) && pack) {
+            } else if ((q->msg == 0x03E2 || q->msg == 0x03E5 || q->msg == 0x03E7) && n >= 24 && pack) {
                 uint64_t hdr[3]; memcpy(hdr, d, 24);
                 UINT_PTR new_lo = (UINT_PTR)hdr[2];
                 if (hdr[1] == 1) {
@@ -1482,7 +1567,7 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 post_lp = pack(q->msg, new_lo, (UINT_PTR)hdr[0]);
                 if (!post_lp) { cleanup_dde(); r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
                 alloc_packed = true;
-            } else if (q->msg == 0x03E8 /* WM_DDE_EXECUTE */ && n >= 8 && n <= 8u + (16u << 20)) {
+            } else if (q->msg == 0x03E8 /* WM_DDE_EXECUTE */ && n >= 8) {
                 uint64_t orig = 0;
                 memcpy(&orig, d, 8);
                 size_t sz = n - 8;

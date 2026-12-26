@@ -434,7 +434,7 @@ static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)   /* pointer messag
         UINT_PTR lo = 0, hi = 0;
         if (unpack && unpack(m, lp, &lo, &hi)) {
             SIZE_T sz = lo ? tt_GlobalSize((HANDLE)lo) : 0;
-            if (sz > (16u << 20)) sz = 0;
+            if (sz > (SIZE_T)(UINT32_MAX - 24u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             void *p = sz ? tt_GlobalLock((HANDLE)lo) : nullptr;
             if (!p) sz = 0;
             size_t total = 24 + (size_t)sz;
@@ -451,7 +451,8 @@ static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)   /* pointer messag
         }
     } else if (m == 0x03E8 /* WM_DDE_EXECUTE */ && lp) {
         SIZE_T sz = tt_GlobalSize((HANDLE)lp);
-        if (sz > 0 && sz <= (16u << 20)) {
+        if (sz > (SIZE_T)(UINT32_MAX - 8u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (sz > 0) {
             void *p = tt_GlobalLock((HANDLE)lp);
             if (p) {
                 size_t total = 8 + (size_t)sz;

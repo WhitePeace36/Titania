@@ -17,6 +17,7 @@
 #include "util/file_times.h"
 #include "util/xattr_copy.h"
 #include "util/home_dir.h"
+#include "util/try_alloc.h"
 #include <cstddef>
 #include <cstdlib>
 #include <list>
@@ -2553,7 +2554,7 @@ int tt_process::env_find(const char *name, size_t nl)
     return -1;
 }
 
-static bool peb_env_snapshot_locked(std::vector<WCHAR> &out);
+static bool peb_env_snapshot_locked(tt::TryBuf &out);
 static const WCHAR *peb_env_ptr_locked(void);
 
 /* the PEB block still is what tt_env was written to it as */
@@ -2572,15 +2573,15 @@ static bool peb_env_untouched_locked(void)
  * rebuilt the block from tt_env and undid it). false: the block is unreadable, tt_env stays as it is. */
 static bool env_import_peb_wrlocked(void)
 {
-    std::vector<WCHAR> snap;
+    tt::TryBuf snap;
     if (!peb_env_active || peb_env_untouched_locked()) return true;
     if (!peb_env_snapshot_locked(snap)) return !peb_env_ptr_locked();
-    if (snap.size() >= 1u << 20 /* cut off */) return true;
+    const WCHAR *base = (const WCHAR *)snap.data();
     int n = 0, k = 0;
-    for (const WCHAR *p = snap.data(); *p; p += tt_wcslen(p) + 1) n++;
+    for (const WCHAR *p = base; *p; p += tt_wcslen(p) + 1) n++;
     char **next = (char **)calloc((size_t)n + 1, sizeof *next);
     if (!next) return true;
-    for (const WCHAR *p = snap.data(); *p; p += tt_wcslen(p) + 1) {
+    for (const WCHAR *p = base; *p; p += tt_wcslen(p) + 1) {
         char *e = tt_w2u(p, -1);
         if (!e) {   /* (out of memory) */
             while (k) free(next[--k]);
@@ -3013,36 +3014,35 @@ static const WCHAR *peb_env_ptr_locked(void)
     if (!peb || !tt_peek_ptr(peb + PEB_ProcessParameters, &pp) || !pp || !tt_peek_ptr(&((RTL_USER_PROCESS_PARAMETERS *)pp)->Environment, &env)) return NULL;
     return (const WCHAR *)env;
 }
-/* Fault-safe bounded snapshot of double-NUL-terminated guest PEB->ProcessParameters->Environment via tt_peek_u16. */
-static bool peb_env_snapshot_locked(std::vector<WCHAR> &out)
+/* Fault-safe snapshot of double-NUL-terminated guest PEB->ProcessParameters->Environment via tt_peek_u16. */
+static bool peb_env_snapshot_locked(tt::TryBuf &out)
 {
     const WCHAR *env = peb_env_ptr_locked();
     if (!env) return false;
-    constexpr size_t MAX_ENV_CHARS = 1u << 20;
     uint16_t ch = 0;
     if (!tt_peek_u16(env, &ch)) return false;
-    out.clear();
+    out = tt::TryBuf();
     if (!ch) {
-        out.push_back(0);
-        out.push_back(0);
-        return true;
+        const WCHAR empty[2] = { 0, 0 };
+        return out.append(empty, sizeof empty);
     }
+    const uintptr_t base_addr = (uintptr_t)env;
     size_t i = 0;
     bool prev_nul = false;
-    while (i < MAX_ENV_CHARS) {
+    WCHAR chunk[256];
+    size_t cn = 0;
+    for (;;) {
+        if (i > (UINTPTR_MAX - base_addr) / sizeof(WCHAR)) return false;
         if (!tt_peek_u16(env + i, &ch)) return false;
-        out.push_back((WCHAR)ch);
+        chunk[cn++] = (WCHAR)ch;
         i++;
-        if (ch == 0) {
-            if (prev_nul) break;
-            prev_nul = true;
-        } else {
-            prev_nul = false;
+        if (cn == 256 || (ch == 0 && prev_nul)) {
+            if (!out.append(chunk, cn * sizeof(WCHAR))) return false;
+            cn = 0;
+            if (ch == 0 && prev_nul) break;
         }
+        prev_nul = (ch == 0);
     }
-    if (out.size() < 2) out.resize(2, 0);
-    out[out.size() - 1] = 0;
-    if (out[out.size() - 2] != 0) out.push_back(0);
     return true;
 }
 static inline WCHAR env_fold(WCHAR c) { return tt_downcase16_hot(tt_upcase16_hot(c)); }   /* as tt_name_eq, which env_find sets by */
@@ -3070,7 +3070,7 @@ static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out)
 {
     const WCHAR *p = peb_env_ptr_locked();
     if (!p) return false;
-    const WCHAR *end = (uintptr_t)p < UINTPTR_MAX - 0x200000u ? p + (1u << 20) : (const WCHAR *)(UINTPTR_MAX - 7);
+    const WCHAR *end = (const WCHAR *)(UINTPTR_MAX & ~(uintptr_t)7u);
     *val_out = NULL;
     if (!nl) return true;
     for (size_t i = 1; i < nl; i++) if (name[i] == '=') return true;   /* (a name ends at the first '=' after its first character) */
@@ -3106,14 +3106,16 @@ bool tt_env_peb_get_w(const WCHAR *name, size_t nl, WCHAR **val_out)
 }
 static WCHAR *peb_env_copy_w_locked(void)
 {
-    std::vector<WCHAR> snap;
+    tt::TryBuf snap;
     if (!peb_env_snapshot_locked(snap)) return env_block_w_locked();
-    size_t chars = snap.size();
-    WCHAR *w = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), false);
+    size_t bytes = snap.size();
+    size_t chars = bytes / sizeof(WCHAR);
+    if (chars < 2) return env_block_w_locked();
+    WCHAR *w = (WCHAR *)tt_heap_alloc(bytes, false);
     if (!w) return NULL;
-    memcpy(w, snap.data(), chars * sizeof(WCHAR));
+    memcpy(w, snap.data(), bytes);
     w[chars - 1] = 0;
-    if (chars >= 2 && w[chars - 2] != 0) w[chars - 2] = 0;
+    if (w[chars - 2] != 0) w[chars - 2] = 0;
     return w;
 }
 /* the A functions: names and values in the ANSI code page (the environment itself is UTF-8) */

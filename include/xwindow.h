@@ -6,7 +6,7 @@
 /* HWND values are unique in the user's session, as on Windows: the low word is an index into a
  * shared table (/dev/shm/titania-<uid>-hwnd-<pid namespace>) that records the owning process and thread, the high
  * word a generation that changes when the index is reused. */
-#define TT_XWIN_MAX 16384
+#define TT_XWIN_MAX 65536
 /* hbroker.cpp: a process's identity is its pid and start time (0: gone; 1: /proc does not show this PID
  * namespace, the pid alone counts); alive: that process (not a later one with its pid) still runs */
 uint64_t tt_proc_start(pid_t pid);
@@ -24,8 +24,8 @@ void  tt_xwin_test_reclaim(void);
 static inline int tt_xwin_index(HWND h)         /* table index of a well-formed HWND, or -1 */
 {
     uint32_t v = (uint32_t)(uintptr_t)h, gen = v >> 16;
-    if (!gen || gen > 0x7FFF || (v & 3)) return -1;
-    int i = (int)((v & 0xFFFF) >> 2);
+    if (!gen || gen > 0x7FFF) return -1;
+    int i = (int)(v & 0xFFFF);
     return i < TT_XWIN_MAX ? i : -1;
 }
 pid_t tt_xwin_owner(HWND h, uint32_t *tid);     /* the live process owning another process's window, or 0 */
@@ -333,7 +333,7 @@ struct tt_xm_hdr {
 };
 static_assert(sizeof(tt_xm_hdr) == 72, "one layout for 32- and 64-bit processes");
 #define TT_XM_INLINE (32 << 10)
-#define TT_XM_MAX (64u << 20)          /* the largest payload (WM_COPYDATA): a request above it is refused */
+#define TT_XM_MAX 0xFFFFFFFFu          /* uint32_t tt_xm_hdr::len wire limit */
 #define TT_XM_MAX_CONNS 512            /* connections a process serves at once, in all and per peer */
 #define TT_XM_MAX_PEER_CONNS 64
 /* a connection of the calling thread to process pid that no request is waiting on (one is made when
@@ -352,6 +352,8 @@ int  tt_xm_send(int fd, const tt_xm_hdr *h, const void *data, size_t n, bool non
 void tt_xm_unreachable(pid_t pid);          /* pid did not answer: skipped for a few seconds */
 int  tt_xm_live_connections(void);
 /* one packet; payload into *out. false: EOF or error */
+namespace tt { class TryBuf; }
+bool tt_xm_read(int fd, tt_xm_hdr *h, tt::TryBuf *out);
 bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out);
 /* WinEvent hooks of the session (xwindow.cpp): a hook of ours in the shared table (its slot, -1: none: it
  * hears this process only), gone again; the other processes whose hooks want event ev of our thread tid;

@@ -102,8 +102,7 @@ constexpr size_t MAX_URL_BYTES      = 16000;
 constexpr size_t MAX_HOST_BYTES     = 2048;
 constexpr size_t MAX_HEADER_COUNT   = 256;
 constexpr size_t MAX_READ_BUF       = 256 * 1024;
-constexpr size_t MAX_CONNECTIONS    = 1024;
-constexpr size_t MAX_FILE_CHUNK_LEN = 128 * 1024 * 1024;
+constexpr size_t FILE_STREAM_CHUNK  = 64 * 1024;
 
 /* HTTP API flags & enums */
 constexpr ULONG HTTP_INIT_SERVER = 0x00000001u;
@@ -974,6 +973,33 @@ enum class ChunkState { SizeLine, Data, DataCR, DataLF, Trailers, Done };
 enum HttpWait { WaitNone, WaitIdle, WaitHeader, WaitBody };
 constexpr USHORT HTTP_DEFAULT_LIMIT_S = 120;
 
+struct TxSegment {
+    tt::TryBuf mem;
+    size_t mem_off = 0;
+    int fd = -1;
+    uint64_t file_off = 0;
+    uint64_t file_rem = 0;
+
+    TxSegment() = default;
+    TxSegment(const TxSegment &) = delete;
+    TxSegment &operator=(const TxSegment &) = delete;
+    TxSegment(TxSegment &&o) noexcept
+        : mem(std::move(o.mem)), mem_off(o.mem_off), fd(o.fd), file_off(o.file_off), file_rem(o.file_rem) {
+        o.fd = -1; o.mem_off = 0; o.file_rem = 0;
+    }
+    TxSegment &operator=(TxSegment &&o) noexcept {
+        if (this != &o) {
+            if (fd >= 0) close(fd);
+            mem = std::move(o.mem); mem_off = o.mem_off; fd = o.fd; file_off = o.file_off; file_rem = o.file_rem;
+            o.fd = -1; o.mem_off = 0; o.file_rem = 0;
+        }
+        return *this;
+    }
+    ~TxSegment() { if (fd >= 0) close(fd); }
+
+    size_t mem_avail() const { return mem.size() - mem_off; }
+};
+
 struct HttpConn {
     int fd = -1;
     uint64_t conn_id = 0;
@@ -1057,9 +1083,8 @@ struct HttpConn {
     bool body_error = false;
     std::deque<PendingOp *> body_ops;
 
-    /* Response transmit pipeline (O(1) cursor tx_off avoids O(N^2) erase under g_mu) */
-    std::string tx_buf;
-    size_t tx_off = 0;
+    /* Response transmit pipeline (inline memory segments + 64 KiB streamed file segments) */
+    std::deque<TxSegment> tx_segs;
     uint64_t tx_queued = 0;
     uint64_t tx_flushed = 0;
     bool tx_error = false;
@@ -1067,7 +1092,19 @@ struct HttpConn {
     std::deque<PendingOp *> tx_ops;
     std::deque<PendingOp *> disc_ops;
 
-    size_t tx_pending() const { return tx_buf.size() - tx_off; }
+    bool tx_has_pending() const { return !tx_segs.empty(); }
+    bool tx_needs_file_refill() const {
+        return !tx_segs.empty() && tx_segs.front().mem_avail() == 0 && tx_segs.front().file_rem > 0;
+    }
+    bool tx_append_mem(const void *p, size_t n) {
+        if (!n) return true;
+        if (!tx_segs.empty() && tx_segs.back().fd < 0)
+            return tx_segs.back().mem.append(p, n);
+        TxSegment seg;
+        if (!seg.mem.append(p, n)) return false;
+        tx_segs.push_back(std::move(seg));
+        return true;
+    }
 
     void reset_request() {
         req_state = ReqState::ReadingHeaders;
@@ -1121,7 +1158,7 @@ struct HttpQueue {
     std::vector<HttpUrlReg *> v1_urls;
     std::deque<HttpConn *> queued_conns;
     std::deque<PendingOp *> recv_ops;
-    std::unordered_map<std::string, std::string> fragment_cache;
+    std::unordered_map<std::string, tt::TryBuf> fragment_cache;
     size_t fragment_cache_bytes = 0;
 };
 
@@ -1799,30 +1836,39 @@ ULONG pack_http_request_locked(HttpConn *conn, ULONG flags, void *out_buf, ULONG
 
 /* ================================================================== HTTP/1.1 protocol engine */
 
-/* Flush pending tx_buf bytes via non-blocking send() with O(1) tx_off cursor (M1, H1). */
+/* Flush pending tx_segs bytes via non-blocking send(); file segments pause when their 64 KiB buffer empties
+ * so io_thread_main refills the next 64 KiB chunk outside g_mu. */
 FlushRes flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
 {
-    while (conn->tx_pending() > 0 && !conn->closing && !conn->tx_error) {
-        ssize_t n;
-        do n = send(conn->fd, conn->tx_buf.data() + conn->tx_off, conn->tx_pending(), MSG_NOSIGNAL);
-        while (n < 0 && errno == EINTR);
-        if (n > 0) {
-            conn->tx_off += (size_t)n;
-            conn->tx_flushed += (uint64_t)n;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            break;
-        } else {
-            conn->tx_error = true;
-            break;
+    while (!conn->tx_segs.empty() && !conn->closing && !conn->tx_error) {
+        TxSegment &seg = conn->tx_segs.front();
+        size_t avail = seg.mem_avail();
+        if (avail > 0) {
+            ssize_t n;
+            do n = send(conn->fd, seg.mem.data() + seg.mem_off, avail, MSG_NOSIGNAL);
+            while (n < 0 && errno == EINTR);
+            if (n > 0) {
+                seg.mem_off += (size_t)n;
+                conn->tx_flushed += (uint64_t)n;
+                if (seg.mem_avail() == 0) {
+                    seg.mem = tt::TryBuf();
+                    seg.mem_off = 0;
+                }
+            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                break;
+            } else {
+                conn->tx_error = true;
+                break;
+            }
         }
-    }
-
-    if (conn->tx_off == conn->tx_buf.size()) {
-        conn->tx_buf.clear();
-        conn->tx_off = 0;
-    } else if (conn->tx_off >= 65536 && conn->tx_off * 2 >= conn->tx_buf.size()) {
-        conn->tx_buf.erase(0, conn->tx_off);
-        conn->tx_off = 0;
+        if (seg.mem_avail() == 0) {
+            if (seg.file_rem > 0) break;   /* needs 64 KiB pread refill outside g_mu */
+            if (seg.fd >= 0) {
+                schedule_fd_close_locked(seg.fd, false);
+                seg.fd = -1;
+            }
+            conn->tx_segs.pop_front();
+        }
     }
 
     if (conn->tx_error) {
@@ -1841,7 +1887,7 @@ FlushRes flush_tx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         complete_op_locked(op, NO_ERROR, 0, (ULONG)op->tx_target_bytes, done);
     }
 
-    if (conn->tx_pending() == 0) {
+    if (!conn->tx_has_pending()) {
         if (conn->req_state == ReqState::Finishing) {
             bool dead = finish_response_locked(conn, done);
             return dead ? FlushRes::DestroyedOk : FlushRes::Drained;
@@ -1860,7 +1906,10 @@ void send_simple_error_and_close_locked(HttpConn *conn, int code, const char *re
     resp += "Content-Type: text/html; charset=utf-8\r\n"
             "Content-Length: 0\r\n"
             "Connection: close\r\n\r\n";
-    conn->tx_buf.append(resp);
+    if (!conn->tx_append_mem(resp.data(), resp.size())) {
+        destroy_conn_locked(conn, done);
+        return;
+    }
     conn->tx_queued += resp.size();
     conn->disconnect_after_tx = true;
     conn->req_state = ReqState::Finishing;
@@ -2459,7 +2508,10 @@ void process_conn_rx_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         conn->url_context = reg->context;
         if (conn->expect_100_continue && !conn->sent_100_continue && conn->req_ver_major == 1 && conn->req_ver_minor >= 1) {
             conn->sent_100_continue = true;
-            conn->tx_buf.append("HTTP/1.1 100 Continue\r\n\r\n");
+            if (!conn->tx_append_mem("HTTP/1.1 100 Continue\r\n\r\n", 25)) {
+                destroy_conn_locked(conn, done);
+                return;
+            }
             conn->tx_queued += 25;
             FlushRes fr = flush_tx_locked(conn, done);
             if (fr == FlushRes::DestroyedOk || fr == FlushRes::DestroyedErr) return;
@@ -2536,6 +2588,12 @@ void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done)
         complete_op_locked(op, NO_ERROR, 0, 0, done);
     }
 
+    for (auto &seg : conn->tx_segs) {
+        if (seg.fd >= 0) {
+            schedule_fd_close_locked(seg.fd, false);
+            seg.fd = -1;
+        }
+    }
     int fd = conn->fd;
     conn->fd = -1;
     g_conns.erase(conn->conn_id);
@@ -2553,10 +2611,6 @@ void accept_on_listener_locked(HttpListener *l)
             if (errno == EINTR) continue;
             if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) g_accept_resume_ms = mono_ms() + 100;
             break;
-        }
-        if (g_conns.size() >= MAX_CONNECTIONS) {
-            close(cfd);
-            continue;
         }
         int one = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -2627,11 +2681,72 @@ void *io_thread_main(void *)
             continue;
         }
 
+        /* Refill streamed 64 KiB file segments outside g_mu BEFORE building pfds so EAGAIN arms POLLOUT. */
+        bool has_more_refills = false;
+        {
+            struct FileRefill { uint64_t cid; int cfd, ffd; uint64_t off; size_t want; };
+            std::vector<FileRefill> refills;
+            for (const auto &kv : g_conns) {
+                HttpConn *c = kv.second;
+                if (!c->tx_error && !c->closing && c->tx_needs_file_refill()) {
+                    const TxSegment &seg = c->tx_segs.front();
+                    size_t want = (size_t)std::min<uint64_t>(seg.file_rem, FILE_STREAM_CHUNK);
+                    refills.push_back({ c->conn_id, c->fd, seg.fd, seg.file_off, want });
+                }
+            }
+            if (!refills.empty()) {
+                char chunk[FILE_STREAM_CHUNK];
+                bool flushed_done = false;
+                for (int burst = 0; burst < 8 && !refills.empty(); burst++) {
+                    pthread_mutex_unlock(&g_mu);
+                    struct RefillRes { uint64_t cid; int cfd, ffd; uint64_t off; ssize_t got; tt::TryBuf data; };
+                    std::vector<RefillRes> results;
+                    results.reserve(refills.size());
+                    for (const auto &rf : refills) {
+                        RefillRes res{ rf.cid, rf.cfd, rf.ffd, rf.off, -1, tt::TryBuf() };
+                        ssize_t got = tt_pread_some(rf.ffd, chunk, rf.want, rf.off);
+                        if (got > 0 && res.data.append(chunk, (size_t)got)) res.got = got;
+                        else res.got = -1;
+                        results.push_back(std::move(res));
+                    }
+                    refills.clear();
+                    pthread_mutex_lock(&g_mu);
+                    for (auto &res : results) {
+                        HttpConn *c = find_conn_by_id_fd_locked(res.cid, res.cfd);
+                        if (!c || c->closing || c->tx_error || !c->tx_needs_file_refill()) continue;
+                        TxSegment &seg = c->tx_segs.front();
+                        if (seg.fd != res.ffd || seg.file_off != res.off) continue;
+                        if (res.got <= 0) {
+                            c->tx_error = true;
+                        } else {
+                            seg.mem = std::move(res.data);
+                            seg.mem_off = 0;
+                            seg.file_off += (uint64_t)res.got;
+                            seg.file_rem -= (uint64_t)res.got;
+                        }
+                        FlushRes fr = flush_tx_locked(c, done);
+                        if (fr == FlushRes::Pending && c->tx_needs_file_refill()) {
+                            const TxSegment &ns = c->tx_segs.front();
+                            size_t want = (size_t)std::min<uint64_t>(ns.file_rem, FILE_STREAM_CHUNK);
+                            refills.push_back({ c->conn_id, c->fd, ns.fd, ns.file_off, want });
+                        }
+                    }
+                    if (!done.empty()) {
+                        unlock_and_flush_done(done);
+                        flushed_done = true;
+                        break;
+                    }
+                }
+                if (flushed_done) continue;
+                has_more_refills = !refills.empty();
+            }
+        }
+
         pfds.push_back({ g_wake_fd, POLLIN, 0 });
         pfd_kind.push_back(0);
         pfd_id.push_back(0);
 
-        int poll_ms = -1;
+        int poll_ms = has_more_refills ? 0 : -1;
         if (g_accept_resume_ms) {
             int64_t left = g_accept_resume_ms - mono_ms();
             if (left > 0) poll_ms = left > INT_MAX ? INT_MAX : (int)left;
@@ -2680,7 +2795,7 @@ void *io_thread_main(void *)
             if (left == 0) { expired.push_back(c); continue; }
             if (left > 0 && (poll_ms < 0 || left < poll_ms)) poll_ms = (int)left;
             if (want_in) ev |= POLLIN;
-            if (c->tx_pending() > 0 && !c->tx_error && !c->closing) ev |= POLLOUT;
+            if (c->tx_has_pending() && !c->tx_needs_file_refill() && !c->tx_error && !c->closing) ev |= POLLOUT;
             if (ev != 0) {
                 pfds.push_back({ c->fd, ev, 0 });
                 pfd_kind.push_back(2);
@@ -2981,9 +3096,11 @@ void close_url_group_locked(HttpUrlGroup *g, std::vector<int> &fds_to_close)
     delete g;
 }
 
-/* Read chunks (FromMemory and FromFileHandle) into wire buffer OUTSIDE g_mu! (H3, M3) */
-ULONG gather_data_chunks(USHORT count, const void *chunks_raw, std::string &out_body)
+/* Prepare response entity chunks OUTSIDE g_mu: inline memory chunks via fallible TryBuf,
+ * file-handle chunks streamed in 64 KiB increments via a dup'd fd (no 128 MiB cap or full-file RAM slurp). */
+ULONG prepare_tx_chunks(USHORT count, const void *chunks_raw, std::deque<TxSegment> &out_segs, uint64_t &out_total)
 {
+    out_total = 0;
     if (count > 0 && !chunks_raw) return ERR_INVALID_PARAMETER;
     if (count > 0 && !tt_mem_readable(chunks_raw, (size_t)count * sizeof(HTTP_DATA_CHUNK_)))
         return ERR_NOACCESS;
@@ -2994,13 +3111,20 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, std::string &out_
         if (ch.DataChunkType == ChunkFromMemory) {
             if (ch.FromMemory.BufferLength > 0 && !ch.FromMemory.pBuffer)
                 return ERR_INVALID_PARAMETER;
-            if (ch.FromMemory.BufferLength > MAX_FILE_CHUNK_LEN ||
-                out_body.size() > MAX_FILE_CHUNK_LEN - ch.FromMemory.BufferLength)
+            if (!tt::checked_add(out_total, (uint64_t)ch.FromMemory.BufferLength, &out_total))
                 return ERR_NOT_ENOUGH_MEMORY;
             if (ch.FromMemory.BufferLength > 0) {
                 if (!tt_mem_readable(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
                     return ERR_NOACCESS;
-                out_body.append((const char *)ch.FromMemory.pBuffer, ch.FromMemory.BufferLength);
+                if (!out_segs.empty() && out_segs.back().fd < 0) {
+                    if (!out_segs.back().mem.append(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
+                        return ERR_NOT_ENOUGH_MEMORY;
+                } else {
+                    TxSegment seg;
+                    if (!seg.mem.append(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
+                        return ERR_NOT_ENOUGH_MEMORY;
+                    out_segs.push_back(std::move(seg));
+                }
             }
         } else if (ch.DataChunkType == ChunkFromFileHandle) {
             tt::Ref f = tt::handle(ch.FromFileHandle.FileHandle, TT_OBJ_FILE);
@@ -3020,21 +3144,80 @@ ULONG gather_data_chunks(USHORT count, const void *chunks_raw, std::string &out_
             } else if (len > fsize - off) {
                 return ERR_INVALID_PARAMETER;
             }
-            if (len > MAX_FILE_CHUNK_LEN || out_body.size() > MAX_FILE_CHUNK_LEN - len)
+            if (!tt::checked_add(out_total, len, &out_total))
                 return ERR_NOT_ENOUGH_MEMORY;
             if (len) {
-                size_t prev = out_body.size();
-                out_body.resize(prev + (size_t)len);
-                ssize_t got = tt_pread_some(fd, &out_body[prev], (size_t)len, off);
-                if (got < 0) {
-                    int e = errno;
-                    out_body.resize(prev);
-                    return tt_errno_to_win(e);
+                size_t first = (size_t)std::min<uint64_t>(len, FILE_STREAM_CHUNK);
+                char chunk[FILE_STREAM_CHUNK];
+                ssize_t got = tt_pread_some(fd, chunk, first, off);
+                if (got < 0) return tt_errno_to_win(errno);
+                if ((size_t)got < first) return ERR_HANDLE_EOF;
+                TxSegment seg;
+                if (!seg.mem.append(chunk, (size_t)got))
+                    return ERR_NOT_ENOUGH_MEMORY;
+                if (len > (uint64_t)got) {
+                    int dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+                    if (dfd < 0) return tt_errno_to_win(errno);
+                    seg.fd = dfd;
+                    seg.file_off = off + (uint64_t)got;
+                    seg.file_rem = len - (uint64_t)got;
                 }
-                if ((size_t)got < (size_t)len) {
-                    out_body.resize(prev);
-                    return ERR_HANDLE_EOF;
-                }
+                out_segs.push_back(std::move(seg));
+            }
+        } else {
+            return ERR_NOT_SUPPORTED;
+        }
+    }
+    return NO_ERROR;
+}
+
+/* Read chunks (FromMemory and FromFileHandle) into fallible TryBuf OUTSIDE g_mu for fragment cache (64 KiB file loop). */
+ULONG gather_data_chunks(USHORT count, const void *chunks_raw, tt::TryBuf &out_body)
+{
+    if (count > 0 && !chunks_raw) return ERR_INVALID_PARAMETER;
+    if (count > 0 && !tt_mem_readable(chunks_raw, (size_t)count * sizeof(HTTP_DATA_CHUNK_)))
+        return ERR_NOACCESS;
+    const BYTE *cp = (const BYTE *)chunks_raw;
+    for (USHORT i = 0; i < count; i++) {
+        HTTP_DATA_CHUNK_ ch;
+        memcpy(&ch, cp + (size_t)i * sizeof ch, sizeof ch);
+        if (ch.DataChunkType == ChunkFromMemory) {
+            if (ch.FromMemory.BufferLength > 0 && !ch.FromMemory.pBuffer)
+                return ERR_INVALID_PARAMETER;
+            if (ch.FromMemory.BufferLength > 0) {
+                if (!tt_mem_readable(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
+                    return ERR_NOACCESS;
+                if (!out_body.append(ch.FromMemory.pBuffer, ch.FromMemory.BufferLength))
+                    return ERR_NOT_ENOUGH_MEMORY;
+            }
+        } else if (ch.DataChunkType == ChunkFromFileHandle) {
+            tt::Ref f = tt::handle(ch.FromFileHandle.FileHandle, TT_OBJ_FILE);
+            /* Reject sockets, pipes, directories, and non-regular files (M3) */
+            if (!f || f->u.file.fd < 0 || f->u.file.sock || f->u.file.pipe || f->u.file.is_dir)
+                return ERR_INVALID_HANDLE;
+            int fd = f->u.file.fd;
+            uint64_t off = ch.FromFileHandle.ByteRange.StartingOffset;
+            uint64_t len = ch.FromFileHandle.ByteRange.Length;
+            struct stat st = {};
+            if (fstat(fd, &st) < 0) return tt_errno_to_win(errno);
+            if (!S_ISREG(st.st_mode)) return ERR_INVALID_HANDLE;
+            uint64_t fsize = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+            if (off > fsize) return ERR_INVALID_PARAMETER;
+            if (len == HTTP_BYTE_RANGE_TO_EOF_) {
+                len = fsize - off;
+            } else if (len > fsize - off) {
+                return ERR_INVALID_PARAMETER;
+            }
+            char chunk[FILE_STREAM_CHUNK];
+            uint64_t rem = len, cur = off;
+            while (rem > 0) {
+                size_t want = (size_t)std::min<uint64_t>(rem, sizeof chunk);
+                ssize_t got = tt_pread_some(fd, chunk, want, cur);
+                if (got < 0) return tt_errno_to_win(errno);
+                if (got == 0) return ERR_HANDLE_EOF;
+                if (!out_body.append(chunk, (size_t)got)) return ERR_NOT_ENOUGH_MEMORY;
+                cur += (uint64_t)got;
+                rem -= (uint64_t)got;
             }
         } else {
             return ERR_NOT_SUPPORTED;
@@ -4512,12 +4695,13 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         unk_hdrs.emplace_back(std::move(nm), std::move(vl));
     }
 
-    /* Read all entity chunks (including FromFileHandle) BEFORE taking g_mu */
-    std::string body;
-    ULONG ge = gather_data_chunks(resp.EntityChunkCount, resp.pEntityChunks, body);
+    /* Prepare entity chunks (memory + streamed 64 KiB file fds) BEFORE taking g_mu */
+    std::deque<TxSegment> body_segs;
+    uint64_t body_total = 0;
+    ULONG ge = prepare_tx_chunks(resp.EntityChunkCount, resp.pEntityChunks, body_segs, body_total);
     if (ge != NO_ERROR) return ge;
 
-    /* Build wire HTTP/1.1 response from validated snapshots */
+    /* Build wire HTTP/1.1 response header from validated snapshots */
     char sline[32];
     snprintf(sline, sizeof sline, "HTTP/1.1 %u ", (unsigned)resp.StatusCode);
     std::string wire = sline;
@@ -4549,7 +4733,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
             if (i == HdrConnection) conn_hdr_spans.emplace_back(span_start, wire.size() - span_start);
         } else if (i == HdrContentLength && !has_cl && !more_data && !has_te && !no_body_status) {
             char clbuf[64];
-            snprintf(clbuf, sizeof clbuf, "Content-Length: %zu\r\n", body.size());
+            snprintf(clbuf, sizeof clbuf, "Content-Length: %llu\r\n", (unsigned long long)body_total);
             wire += clbuf;
         }
     }
@@ -4572,10 +4756,11 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
 
     size_t hdr_end = wire.size();
     wire.append("\r\n");
-    wire.append(body);
 
-    if (wire.size() > UINT32_MAX) return ERR_NOT_ENOUGH_MEMORY;
-    ULONG total_wire = (ULONG)wire.size();
+    uint64_t total_wire64 = 0;
+    if (!tt::checked_add((uint64_t)wire.size(), body_total, &total_wire64))
+        return ERR_NOT_ENOUGH_MEMORY;
+    ULONG total_wire = (ULONG)std::min<uint64_t>(total_wire64, UINT32_MAX);
 
     std::unique_ptr<PendingOp> pending_op(new (std::nothrow) PendingOp());
     if (!pending_op) return ERR_OUTOFMEMORY;
@@ -4613,16 +4798,21 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         }
         static const char kConnClose[] = "Connection: close\r\n";
         wire.insert(hdr_end, kConnClose, sizeof(kConnClose) - 1);
-        if (wire.size() > UINT32_MAX) {
+        if (!tt::checked_add((uint64_t)wire.size(), body_total, &total_wire64)) {
             pthread_mutex_unlock(&g_mu);
             return ERR_NOT_ENOUGH_MEMORY;
         }
-        total_wire = (ULONG)wire.size();
+        total_wire = (ULONG)std::min<uint64_t>(total_wire64, UINT32_MAX);
     }
+    if (!conn->tx_append_mem(wire.data(), wire.size())) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_NOT_ENOUGH_MEMORY;
+    }
+    for (auto &seg : body_segs) conn->tx_segs.push_back(std::move(seg));
+    body_segs.clear();
     conn->disconnect_after_tx = disconnect || conn->close_after_response;
     conn->req_state = more_data ? ReqState::SendingMore : ReqState::Finishing;
-    conn->tx_buf.append(wire);
-    conn->tx_queued += wire.size();
+    conn->tx_queued += total_wire64;
     uint64_t end_seq = conn->tx_queued;
     FlushRes fr = flush_tx_locked(conn, done);
 
@@ -4708,12 +4898,12 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     if (bytes_sent && !tt_mem_writable(bytes_sent, sizeof *bytes_sent)) return ERR_NOACCESS;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
-    std::string body;
-    ULONG ge = gather_data_chunks(chunk_count, chunks_raw, body);
+    std::deque<TxSegment> body_segs;
+    uint64_t body_total = 0;
+    ULONG ge = prepare_tx_chunks(chunk_count, chunks_raw, body_segs, body_total);
     if (ge != NO_ERROR) return ge;
 
-    if (body.size() > UINT32_MAX) return ERR_NOT_ENOUGH_MEMORY;
-    ULONG total_body = (ULONG)body.size();
+    ULONG total_body = (ULONG)std::min<uint64_t>(body_total, UINT32_MAX);
     bool more_data = (flags & HTTP_SEND_FLAG_MORE_DATA) != 0;
     bool disconnect = (flags & HTTP_SEND_FLAG_DISCONNECT) != 0;
 
@@ -4744,8 +4934,9 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
 
     if (disconnect) conn->disconnect_after_tx = true;
     if (!more_data) conn->req_state = ReqState::Finishing;
-    conn->tx_buf.append(body);
-    conn->tx_queued += body.size();
+    for (auto &seg : body_segs) conn->tx_segs.push_back(std::move(seg));
+    body_segs.clear();
+    conn->tx_queued += body_total;
     uint64_t end_seq = conn->tx_queued;
     FlushRes fr = flush_tx_locked(conn, done);
 
@@ -4824,7 +5015,7 @@ static WINAPI ULONG tt_HttpAddFragmentToCache(HANDLE queue, const WCHAR *url_pre
     free(u8);
     if (key.empty()) return ERR_INVALID_PARAMETER;
 
-    std::string body;
+    tt::TryBuf body;
     ULONG ge = gather_data_chunks(1, data_chunk, body);
     if (ge != NO_ERROR) return ge;
 
@@ -4838,15 +5029,8 @@ static WINAPI ULONG tt_HttpAddFragmentToCache(HANDLE queue, const WCHAR *url_pre
         pthread_mutex_unlock(&g_mu);
         return ERR_INVALID_HANDLE;
     }
-    constexpr size_t MAX_FRAG_CACHE_BYTES = 16u * 1024u * 1024u;
     auto existing = q->fragment_cache.find(key);
     size_t old_sz = (existing != q->fragment_cache.end()) ? existing->second.size() : 0;
-    if ((existing == q->fragment_cache.end() && q->fragment_cache.size() >= 1024) ||
-        body.size() > MAX_FRAG_CACHE_BYTES ||
-        (q->fragment_cache_bytes - old_sz) > MAX_FRAG_CACHE_BYTES - body.size()) {
-        pthread_mutex_unlock(&g_mu);
-        return ERR_NOT_ENOUGH_MEMORY;
-    }
     q->fragment_cache_bytes = (q->fragment_cache_bytes - old_sz) + body.size();
     q->fragment_cache[key] = std::move(body);
     pthread_mutex_unlock(&g_mu);
@@ -4882,7 +5066,9 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
     std::string key = to_lower_ascii(u8);
     free(u8);
 
-    std::string data;
+    tt::TryBuf slice;
+    ULONG need = 0;
+    bool eof = false, more_data = false, oom = false;
     pthread_mutex_lock(&g_mu);
     if (!g_server_init_count) {
         pthread_mutex_unlock(&g_mu);
@@ -4898,18 +5084,27 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
         pthread_mutex_unlock(&g_mu);
         return ERR_FILE_NOT_FOUND;
     }
-    data = it->second;
+    if (br.StartingOffset >= it->second.size()) {
+        eof = true;
+    } else {
+        uint64_t avail = it->second.size() - br.StartingOffset;
+        uint64_t want = (br.Length == HTTP_BYTE_RANGE_TO_EOF_ || br.Length > avail) ? avail : br.Length;
+        if (want > UINT32_MAX) want = UINT32_MAX;
+        need = (ULONG)want;
+        if (need > 0 && (!buf || buf_len < need)) {
+            more_data = true;
+        } else if (need > 0) {
+            if (!slice.append(it->second.data() + br.StartingOffset, need)) oom = true;
+        }
+    }
     pthread_mutex_unlock(&g_mu);
 
-    if (br.StartingOffset >= data.size()) {
+    if (eof) {
         if (bytes_read) *bytes_read = 0;
         return ERR_HANDLE_EOF;
     }
-    uint64_t avail = data.size() - br.StartingOffset;
-    uint64_t want = (br.Length == HTTP_BYTE_RANGE_TO_EOF_ || br.Length > avail) ? avail : br.Length;
-    if (want > UINT32_MAX) want = UINT32_MAX;
-    ULONG need = (ULONG)want;
-    if (need > 0 && (!buf || buf_len < need)) {
+    if (oom) return ERR_NOT_ENOUGH_MEMORY;
+    if (more_data) {
         if (bytes_read) *bytes_read = need;
         if (ov) {
             tt_overlapped_start(ov);
@@ -4917,7 +5112,7 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
         }
         return ERR_MORE_DATA;
     }
-    if (need > 0) memcpy(buf, data.data() + br.StartingOffset, need);
+    if (need > 0) memcpy(buf, slice.data(), need);
     if (bytes_read) *bytes_read = need;
     if (ov) {
         tt_overlapped_start(ov);

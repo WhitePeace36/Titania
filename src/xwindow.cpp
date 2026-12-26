@@ -23,6 +23,7 @@
 #include "util/plain_lock.h"
 #include "util/poll_eintr.h"
 #include "util/fd_pass.h"
+#include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
@@ -174,7 +175,7 @@ bool table_ready()
     __atomic_store_n(&table_state, 1, __ATOMIC_RELEASE);
     return true;
 }
-const int RESERVED_DESKTOP = 4;   /* GetDesktopWindow() is 0x10010 in every process */
+const int RESERVED_DESKTOP = 16;   /* GetDesktopWindow() is 0x10010 in every process */
 }
 
 /* Tables whose entries name their owner by pid are per pid namespace. A process in another one (a sandbox
@@ -311,7 +312,7 @@ HWND tt_xwin_alloc(uint32_t tid, int *index)
                 if (next >= TT_XWIN_MAX) next = 1;
                 __atomic_store_n(&alloc_hint, next, __ATOMIC_RELAXED);
             }
-            return (HWND)(uintptr_t)((gen << 16) | ((uint32_t)i << 2));
+            return (HWND)(uintptr_t)((gen << 16) | (uint32_t)i);
         }
     };
     /* the test hook's hint: read first, exchanged only when armed (no atomic write on every allocation) */
@@ -594,7 +595,7 @@ void tt_xwin_pids(std::vector<pid_t> *out)
 
 int tt_xm_send(int fd, const tt_xm_hdr *h, const void *data, size_t n, bool nonblock)
 {
-    if (n > TT_XM_MAX) return 0;
+    if (n > UINT32_MAX) return 0;
     tt_xm_hdr x = *h;
     x.len = (uint32_t)n; x.flags &= ~XMF_MEMFD;
     int mfd = -1;
@@ -614,12 +615,12 @@ int tt_xm_send(int fd, const tt_xm_hdr *h, const void *data, size_t n, bool nonb
 }
 bool tt_xm_write(int fd, const tt_xm_hdr *h, const void *data, size_t n) { return tt_xm_send(fd, h, data, n, false) > 0; }
 
-bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out)
+bool tt_xm_read(int fd, tt_xm_hdr *h, tt::TryBuf *out)
 {
     /* into a buffer that is not cleared first (bug: resizing the vector zero-filled 32 KiB per packet) */
     size_t cap = sizeof *h + TT_XM_INLINE;
     uint8_t *buf = (uint8_t *)malloc(cap);
-    out->clear();
+    *out = tt::TryBuf();
     if (!buf) return false;
     iovec v = { buf, cap };
     int mfd = -1, nfd = 0;
@@ -628,25 +629,43 @@ bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out)
     if (r >= (ssize_t)sizeof *h && (size_t)r <= cap) {
         memcpy(h, buf, sizeof *h);
         if (h->flags & XMF_MEMFD) {
-            /* the size is checked before anything is allocated: a sparse memfd of gigabytes costs the sender
-             * nothing (M1); the data is read, not mapped (a sender that shrinks it fails the request, no SIGBUS) */
+            /* Validate header/file coherence before allocating (M1: reject malformed or unbacked sparse memfds without allocating);
+             * read in chunks via fallible TryBuf so OOM fails cleanly instead of aborting or SIGBUSing on shrink. */
             struct stat st;
-            if (mfd >= 0 && (size_t)r == sizeof *h && h->len > TT_XM_INLINE && h->len <= TT_XM_MAX && !fstat(mfd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == h->len) {
-                out->resize(h->len);
+            bool hdr_ok = !(h->op == XM_SEND && h->msg == 0x004Au /* WM_COPYDATA */ && h->arg[1] != ((1ull << 32) | (uint64_t)h->len));
+            if (hdr_ok && mfd >= 0 && (size_t)r == sizeof *h && h->len > TT_XM_INLINE &&
+                !fstat(mfd, &st) && S_ISREG(st.st_mode) && (uint64_t)st.st_size == h->len && st.st_blocks > 0) {
+                uint8_t chunk[65536];
                 size_t done = 0;
-                while (done < h->len) { ssize_t k = pread(mfd, out->data() + done, h->len - done, (off_t)done); if (k < 0 && errno == EINTR) continue; if (k <= 0) break; done += (size_t)k; }
-                ok = done == h->len;
-                h->flags &= ~XMF_MEMFD;
+                ok = true;
+                while (done < h->len) {
+                    size_t want = h->len - done < sizeof chunk ? h->len - done : sizeof chunk;
+                    ssize_t k = pread(mfd, chunk, want, (off_t)done);
+                    if (k < 0 && errno == EINTR) continue;
+                    if (k <= 0 || !out->append(chunk, (size_t)k)) { ok = false; break; }
+                    done += (size_t)k;
+                }
+                if (ok) h->flags &= ~XMF_MEMFD;
             }
         } else if ((size_t)r - sizeof *h == h->len) {
-            out->assign(buf + sizeof *h, buf + r);
-            ok = true;
+            ok = out->append(buf + sizeof *h, h->len);
         }
     }
     if (mfd >= 0) close(mfd);
     free(buf);
-    if (!ok) out->clear();
+    if (!ok) *out = tt::TryBuf();
     return ok;
+}
+bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out)
+{
+    tt::TryBuf tb;
+    out->clear();
+    if (!tt_xm_read(fd, h, &tb)) return false;
+    if (tb.size()) {
+        const uint8_t *p = (const uint8_t *)tb.data();
+        out->assign(p, p + tb.size());
+    }
+    return true;
 }
 
 /* the owner's side: one native thread per connection, requests answered in order. At most 64 connections
@@ -741,7 +760,8 @@ static void *xm_thread(void *arg)
     int sock = s->sock;
     pid_t peer = s->pid;
     pthread_setname_np(pthread_self(), "tt-xmsg");
-    std::vector<uint8_t> in, out;
+    tt::TryBuf in;
+    std::vector<uint8_t> out;
     tt_xm_hdr h;
     for (;;) {
         {
@@ -762,9 +782,10 @@ static void *xm_thread(void *arg)
         tt_xm_hdr r = {}; r.op = h.op; r.hwnd = h.hwnd; r.msg = h.msg;
         out.clear();
         if (h.op == XM_SETFG)
-            r.result = tt_user_xproc_set_foreground((HWND)(uintptr_t)h.hwnd, in.data(), in.size()) ? 1 : 0;
+            r.result = tt_user_xproc_set_foreground((HWND)(uintptr_t)h.hwnd, (const uint8_t *)in.data(), in.size()) ? 1 : 0;
         else
-            tt_user_xm_serve(&h, in.data(), in.size(), &r, &out, sock, peer);
+            tt_user_xm_serve(&h, (const uint8_t *)in.data(), in.size(), &r, &out, sock, peer);
+        in = tt::TryBuf();   /* release large incoming payload before waiting again */
         if (r.op && !tt_xm_write(sock, &r, out.data(), out.size())) break;   /* op 0: answered already (by the window's thread) */
         if (closing) break;
     }

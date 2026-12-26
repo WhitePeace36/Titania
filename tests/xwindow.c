@@ -483,7 +483,7 @@ static void test_review_local(void)
     CHECK(xt(3, NULL, NULL, 0, old, 0, k, 0) == 1);
     if ((UINT)old[0] == 0) {   /* (a free slot) */
         UINT tag = (UINT)xt(15, NULL, NULL, 0, NULL, 0, linux_id(sp.dwProcessId), 0);
-        HWND fake = (HWND)(ULONG_PTR)((0x123u << 16) | (k << 2));
+        HWND fake = (HWND)(ULONG_PTR)((0x123u << 16) | (UINT)k);
         set[0] = linux_id(sp.dwProcessId) | (0x123ull << 32); set[1] = 77 | ((ULONGLONG)tag << 32);
         xt(3, NULL, set, 0, now, 0, k, 0);
         CHECK(IsWindow(fake));   /* the real owner */
@@ -507,7 +507,7 @@ static void test_review_local(void)
         xt(4, NULL, NULL, 0, NULL, 0, 0, 0);
         CHECK(xt(3, NULL, NULL, 0, now, 0, 0, 0) == 1 && now[0] == hdr[0] && now[0] != 12345);
         CHECK(xt(3, NULL, NULL, 0, now, 0, k, 0) == 1 && (UINT)now[0] == 0 && (now[0] >> 32) == 0x123);   /* freed, generation kept */
-        int mi = (int)(((ULONG_PTR)mine & 0xFFFF) >> 2);
+        int mi = (int)((ULONG_PTR)mine & 0xFFFF);
         CHECK(IsWindow(mine) && xt(3, NULL, NULL, 0, ms, 0, mi, 0) == 1 && (UINT)ms[0] == linux_id(GetCurrentProcessId()));
         CHECK(IsWindow(sw));   /* a live process's slots stay */
         DestroyWindow(mine);
@@ -522,7 +522,7 @@ static void test_review_local(void)
     if (steal && a && steal(a)) {
         HWND b = CreateWindowExW(0, L"STATIC", L"b", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
         ULONGLONG sa[2];
-        int ai = (int)(((ULONG_PTR)a & 0xFFFF) >> 2);
+        int ai = (int)((ULONG_PTR)a & 0xFFFF);
         CHECK(b && b != a && xt(3, NULL, NULL, 0, sa, 0, ai, 0) == 1 && (UINT)sa[0] == linux_id(GetCurrentProcessId())
               && (UINT)(sa[0] >> 32 & 0xFFFF) == ((ULONG_PTR)a >> 16) && (UINT)sa[1] == linux_id(GetCurrentThreadId()));
         DestroyWindow(b);
