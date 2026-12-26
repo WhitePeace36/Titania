@@ -7,6 +7,7 @@
 #include "nls.h"
 #include "titania.h"
 #include "util/dir_rm.h"
+#include "util/guest_copy.h"
 #include "util/guid.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
@@ -1841,12 +1842,25 @@ static WINAPI HRESULT tt_SHELL32_GetSqmableFileName(const WCHAR *path, WCHAR *ou
     if (!out || !cch || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes))
         return E_INVALIDARG;
     out[0] = 0;
-    if (!path || !tt_mem_readable(path, sizeof(WCHAR))) return E_INVALIDARG;
+    size_t len = 0;
+    if (!path || !tt_safe_cwcsnlen(path, 32768, &len)) return E_INVALIDARG;
+    WCHAR sbuf[260];
+    WCHAR *snap = sbuf;
+    if (len + 1 > sizeof(sbuf) / sizeof(sbuf[0])) {
+        snap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
+        if (!snap) return E_OUTOFMEMORY;
+    }
+    if (len && !tt_peek_copy(snap, path, len * sizeof(WCHAR))) {
+        if (snap != sbuf) free(snap);
+        return E_INVALIDARG;
+    }
+    snap[len] = 0;
     auto fn = TT_BUILTIN_FN("shlwapi", PathFindFileNameW, const WCHAR *, const WCHAR *);
-    const WCHAR *name = fn ? fn(path) : path;
+    const WCHAR *name = fn ? fn(snap) : snap;
     size_t i = 0;
-    while (i + 1 < cch && tt_mem_readable(name + i, sizeof(WCHAR)) && name[i]) { out[i] = name[i]; i++; }
+    while (i + 1 < cch && name[i]) { out[i] = name[i]; i++; }
     out[i] = 0;
+    if (snap != sbuf) free(snap);
     return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_NotifyLinkTrackingServiceOfMove(HANDLE, HANDLE, const WCHAR *, const WCHAR *) { return S_OK; }

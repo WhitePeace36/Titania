@@ -14495,3 +14495,21 @@ src/iphlpapi.cpp                     ^test_h14_p113t_1440\b
 src/wlanapi.cpp                      ^test_h14_p113t_1440\b
 src/wnf.cpp                          ^test_h14_p113t_1440\b
 tests/test_h14_p113t_1440.c          ^test_h14_p113t_1440\b
+
+# test_h14_sibp6_p1_1440: Hunt-14 P6 sibling pack 1 (SIB-P6-1/2/3/4/8/9/10/17/20/23/24/25)
+src/misc.cpp                         ^test_h14_sibp6_p1_1440\b
+src/portal.cpp                       ^test_h14_sibp6_p1_1440\b
+src/nonclient.cpp                    ^test_h14_sibp6_p1_1440\b
+src/menu.cpp                         ^test_h14_sibp6_p1_1440\b
+src/shell32_ui.cpp                   ^test_h14_sibp6_p1_1440\b
+src/xps.cpp                          ^test_h14_sibp6_p1_1440\b
+src/file_map.cpp                     ^test_h14_sibp6_p1_1440\b
+src/file_path.cpp                    ^test_h14_sibp6_p1_1440\b
+src/shell32_fs.cpp                   ^test_h14_sibp6_p1_1440\b
+src/advapi32_lsa_efs_safer.cpp       ^test_h14_sibp6_p1_1440\b
+src/gdi_font_emf_ext.cpp             ^test_h14_sibp6_p1_1440\b
+src/loader_api.cpp                   ^test_h14_sibp6_p1_1440\b
+src/user32_misc.cpp                  ^test_h14_sibp6_p1_1440\b
+src/kernel32_console_vdm_ext.cpp     ^test_h14_sibp6_p1_1440\b
+src/kernelbase_nls_ext.cpp           ^test_h14_sibp6_p1_1440\b
+tests/test_h14_sibp6_p1_1440.c       ^test_h14_sibp6_p1_1440\b

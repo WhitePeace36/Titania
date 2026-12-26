@@ -23,6 +23,7 @@
 #include "titania.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/str_conv.h"
 #include "util/unwind_undo.h"
@@ -3458,17 +3459,22 @@ static WINAPI void *tt_TlsGetValue2(DWORD dwTlsIndex)
 
 static WINAPI BOOL tt_EnumSystemGeoNames(DWORD geoClass, BOOL (WINAPI *cb)(WCHAR *, LPARAM), LPARAM data)
 {
-    if (!cb || (geoClass != 16 /* GEOCLASS_NATION */ && geoClass != 14 /* GEOCLASS_REGION */ && geoClass != 0 /* GEOCLASS_ALL */)) {
+    if (!cb || !tt_code_callable((const void *)cb) ||
+        (geoClass != 16 /* GEOCLASS_NATION */ && geoClass != 14 /* GEOCLASS_REGION */ && geoClass != 0 /* GEOCLASS_ALL */)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     static const char *const geos[] = {
         "AU","BR","CA","CN","DE","ES","FR","GB","IN","IT","JP","KR","MX","NL","PL","RU","SE","TW","US"
     };
+    struct GeoBuf { WCHAR w[4]; };
+    ::tt::GuestScratch<GeoBuf> wbuf;
+    if (!wbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    ::tt::UnwindUndo w_undo(wbuf.heap ? (void *)wbuf.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
     for (const char *g : geos) {
-        WCHAR w[4] = { (WCHAR)g[0], (WCHAR)g[1], 0, 0 };
+        wbuf->w[0] = (WCHAR)g[0]; wbuf->w[1] = (WCHAR)g[1]; wbuf->w[2] = 0; wbuf->w[3] = 0;
         BOOL cont = FALSE;
-        { tt::AppCall app; cont = cb(w, data); }
+        { ::tt::AppCall app; cont = cb(wbuf->w, data); }
         if (!cont) break;
     }
     return TRUE;

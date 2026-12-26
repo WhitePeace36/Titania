@@ -89,14 +89,18 @@ bool pump_messages()
     auto disp = TT_BUILTIN_FN("user32", DispatchMessageW, LRESULT, const void *);
     auto post_quit = TT_BUILTIN_FN("user32", PostQuitMessage, void, int);
     if (!peek || !tr || !disp) return true;
-    struct PortalMsg { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; LONG x, y; } msg{};
-    for (int i = 0; i < 64 && peek(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */); i++) {
-        if (msg.message == 0x0012 /* WM_QUIT */) {
-            if (post_quit) post_quit((int)msg.wParam);
+    struct PortalMsg { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; LONG x, y; };
+    tt::GuestScratch<PortalMsg> msg_buf;
+    if (!msg_buf) return true;
+    tt::UnwindUndo msg_undo(msg_buf.heap ? (void *)msg_buf.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+    PortalMsg *msg = msg_buf.get();
+    for (int i = 0; i < 64 && peek(msg, nullptr, 0, 0, 1 /* PM_REMOVE */); i++) {
+        if (msg->message == 0x0012 /* WM_QUIT */) {
+            if (post_quit) post_quit((int)msg->wParam);
             return false;
         }
-        tr(&msg);
-        disp(&msg);
+        tr(msg);
+        disp(msg);
     }
     return true;
 }

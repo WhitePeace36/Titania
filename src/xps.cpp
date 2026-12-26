@@ -896,16 +896,25 @@ static HRESULT open_xps_job_state(const WCHAR *printerName, const WCHAR *jobName
         if (!opw || !sdp || !cp) return E_FAIL;
 
         std::basic_string<WCHAR> pcopy(printerName, pname_len);
-        if (!opw(pcopy.data(), &h_printer, nullptr) || !h_printer) {
-            DWORD err = tt_get_last_error();
-            return err ? hr_from_win32(err) : HR_INVALID_PRINTER_;
+        {
+            tt::GuestScratch<HANDLE> hp_sc;
+            if (!hp_sc) return E_OUTOFMEMORY;
+            *hp_sc.get() = nullptr;
+            if (!opw(pcopy.data(), hp_sc.get(), nullptr) || !*hp_sc.get()) {
+                DWORD err = tt_get_last_error();
+                return err ? hr_from_win32(err) : HR_INVALID_PRINTER_;
+            }
+            h_printer = *hp_sc.get();
         }
         std::basic_string<WCHAR> dname = (jobName && jname_len > 0)
             ? std::basic_string<WCHAR>(jobName, jname_len)
             : std::basic_string<WCHAR>((const WCHAR *)u"XPS Print Job");
         std::basic_string<WCHAR> dtype((const WCHAR *)u"XPS_PASS");
-        DOC_INFO_1W_xps_ di = { dname.data(), nullptr, dtype.data() };
-        DWORD jid = sdp(h_printer, 1u, &di);
+        tt::GuestScratch<DOC_INFO_1W_xps_> di_sc;
+        if (!di_sc) { cp(h_printer); return E_OUTOFMEMORY; }
+        tt::UnwindUndo di_undo(di_sc.heap ? (void *)di_sc.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        *di_sc.get() = { dname.data(), nullptr, dtype.data() };
+        DWORD jid = sdp(h_printer, 1u, di_sc.get());
         if (jid == 0) {
             DWORD err = tt_get_last_error();
             cp(h_printer);

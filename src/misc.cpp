@@ -1168,8 +1168,10 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
         /* Only COM's own calls and DDE messages are handled; everything else stays queued for the program, WM_QUIT too
          * (sweep169 CoWaitForMultipleHandles.*.two_DDE_and_WM_QUIT and WM_QUIT_and_WM_USER) */
         auto pump = [&](HWND h, UINT first, UINT last) {
-            MSG m;
-            while (tt_user_take_msg(&m, h, first, last)) dmsg(&m);
+            tt::GuestScratch<MSG> msg_buf;
+            if (!msg_buf) return;
+            tt::UnwindUndo msg_undo(msg_buf.heap ? (void *)msg_buf.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+            while (tt_user_take_msg(msg_buf.get(), h, first, last)) dmsg(msg_buf.get());
         };
         uint64_t start = tt_monotonic_100ns();
         while (r == WAIT_TIMEOUT) {

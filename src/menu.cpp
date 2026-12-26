@@ -1815,10 +1815,14 @@ RECT bounds_of(HWND owner, POINT pt)
     UI("user32", MonitorFromRect, HANDLE (WINAPI *)(const RECT *, DWORD));
     UI("user32", GetMonitorInfoW, BOOL (WINAPI *)(HANDLE, void *));
     if (MonitorFromRect_ && GetMonitorInfoW_) {
-        RECT at = { pt.x, pt.y, pt.x < INT32_MAX ? pt.x + 1 : pt.x, pt.y < INT32_MAX ? pt.y + 1 : pt.y };
-        struct { DWORD cb; RECT mon, work; DWORD flags; } mi = { sizeof mi, {}, {}, 0 };
-        if (HANDLE mon = MonitorFromRect_(&at, 2 /* MONITOR_DEFAULTTONEAREST */); mon && GetMonitorInfoW_(mon, &mi) && !rect_empty(mi.work))
-            return mi.work;
+        struct MonScratch { RECT at; struct { DWORD cb; RECT mon, work; DWORD flags; } mi; };
+        tt::GuestScratch<MonScratch> sc;
+        if (sc) {
+            sc->at = { pt.x, pt.y, pt.x < INT32_MAX ? pt.x + 1 : pt.x, pt.y < INT32_MAX ? pt.y + 1 : pt.y };
+            sc->mi = { sizeof sc->mi, {}, {}, 0 };
+            if (HANDLE mon = MonitorFromRect_(&sc->at, 2 /* MONITOR_DEFAULTTONEAREST */); mon && GetMonitorInfoW_(mon, &sc->mi) && !rect_empty(sc->mi.work))
+                return sc->mi.work;
+        }
     }
     UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
     if (GetDesktopWindow_ && window_rect(GetDesktopWindow_(), &r) && !rect_empty(r)) return r;

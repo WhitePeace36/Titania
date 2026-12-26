@@ -4315,19 +4315,35 @@ static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCH
     auto setprn = TT_BUILTIN_FN("winspool.drv", SetPrinterW, BOOL, HANDLE, DWORD, BYTE *, DWORD);
     if (!open || !close || !props || !docprops || !setprn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     HANDLE hp = nullptr;
-    if (uAction == 7 || !open(name.data(), &hp, nullptr)) {
-        if (uAction == 7) tt_set_last_error(ERROR_NOT_SUPPORTED);
-        return FALSE;
+    {
+        tt::GuestScratch<HANDLE> hp_sc;
+        if (!hp_sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        *hp_sc.get() = nullptr;
+        if (uAction == 7 || !open(name.data(), hp_sc.get(), nullptr)) {
+            if (uAction == 7) tt_set_last_error(ERROR_NOT_SUPPORTED);
+            return FALSE;
+        }
+        hp = *hp_sc.get();
     }
     BOOL ok = FALSE;
     if (uAction == 1 /* PRINTACTION_PROPERTIES */) {
         ok = props(hwnd, hp);
     } else if (uAction == 6 /* PRINTACTION_DOCUMENTDEFAULTS: the user's defaults, PRINTER_INFO_9 */) {
         LONG size = docprops(hwnd, hp, name.data(), nullptr, nullptr, 0);
-        std::vector<BYTE> dm(size > 0 ? (size_t)size : 0);
-        LONG r = size > 0 ? docprops(hwnd, hp, name.data(), dm.data(), nullptr, 4 /* DM_IN_PROMPT */ | 2 /* DM_OUT_BUFFER */) : -1;
-        void *info9 = dm.data();
-        ok = r == 1 /* IDOK */ ? setprn(hp, 9, (BYTE *)&info9, 0) : r >= 0;
+        BYTE *dm = size > 0 ? (BYTE *)tt_heap_alloc((size_t)size, true) : nullptr;
+        tt::UnwindUndo dm_undo(dm, [](void *p) { if (p) tt_heap_free(p); });
+        LONG r = dm ? docprops(hwnd, hp, name.data(), dm, nullptr, 4 /* DM_IN_PROMPT */ | 2 /* DM_OUT_BUFFER */) : -1;
+        if (r == 1 /* IDOK */) {
+            tt::GuestScratch<void *> info9;
+            if (info9) {
+                *info9.get() = dm;
+                ok = setprn(hp, 9, (BYTE *)info9.get(), 0);
+            }
+        } else {
+            ok = r >= 0;
+        }
+        dm_undo.end();
+        if (dm) tt_heap_free(dm);
     } else {
         tt_set_last_error(ERROR_NOT_SUPPORTED);
     }

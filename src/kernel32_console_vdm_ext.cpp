@@ -40,6 +40,7 @@
 #include "util/k32_alloc.h"
 #include "util/ascii.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "codepage.h"
 
 #include <limits.h>
@@ -2395,7 +2396,7 @@ static WINAPI BOOL tt_OOBEComplete(BOOL *isOOBEComplete)
 }
 static WINAPI BOOL tt_RegisterWaitUntilOOBECompleted(void (WINAPI *cb)(void *), void *ctx, void **waitHandle)
 {
-    if (!cb || !waitHandle || !tt_mem_writable(waitHandle, sizeof(void *))) {
+    if (!cb || !tt_code_callable((const void *)cb) || !waitHandle || !tt_mem_writable(waitHandle, sizeof(void *))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

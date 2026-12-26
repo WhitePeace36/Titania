@@ -12,6 +12,8 @@
 #include "util/guest_copy.h"
 #include "util/guest_array.h"
 #include "util/guest_raise.h"
+#include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include "util/fd_io.h"
 #include "util/handle_rights.h"
 #include "util/share_map.h"
@@ -2835,7 +2837,9 @@ static WINAPI BOOL tt_EnumResourceTypesW(HMODULE h, enum_types_w fn, LONG_PTR p)
     return enum_guarded([&]() -> BOOL {
         for (int i = 0; i < n; i++) {
             WCHAR b[256], *id = res_id(c, &e[i], b, 256);
-            if (id && !fn(h, id, p)) return enum_user_stop();
+            if (!id) continue;
+            if (!tt_code_callable((const void *)fn)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+            if (!fn(h, id, p)) return enum_user_stop();
         }
         return TRUE;
     });
@@ -2855,12 +2859,25 @@ static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w f
     return enum_guarded([&]() -> BOOL {
         for (int i = 0; i < n; i++) {
             WCHAR b[256], *id = res_id(c, &e[i], b, 256);
-            if (id && !fn(h, type, id, p)) return enum_user_stop();
+            if (!id) continue;
+            if (!tt_code_callable((const void *)fn)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+            if (!fn(h, type, id, p)) return enum_user_stop();
         }
         return TRUE;
     });
 }
-static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p)
+static void free_if_nonnull(void *p) { free(p); }
+/* the ANSI variants pass UTF-8 strings; active temp allocations are tracked on enum_a_ctx so SEH unwinds in enum_guarded cannot leak them */
+namespace { struct enum_a_ctx { void *fn; LONG_PTR p; char *a1; char *a2; bool bad_cb; }; }
+static char *res_id_a(LPCWSTR id, char **owned)
+{
+    if (!((uintptr_t)id >> 16)) return (char *)id;
+    char *s = tt_w2acp(id, -1);
+    *owned = s;
+    return s;
+}
+static void res_id_a_drop(char **owned) { free(*owned); *owned = nullptr; }
+static BOOL enum_langs_impl(HMODULE h, LPCWSTR type, LPCWSTR name, bool filter_lang, WORD lang, void *fn, LONG_PTR p, bool ansi)
 {
     res_ctx c;
     int n;
@@ -2875,23 +2892,37 @@ static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR na
     RES_DIR *d = ne && (ne->OffsetToData & 0x80000000) ? res_dir(c, ne->OffsetToData & 0x7FFFFFFF, &n) : NULL;
     if (!d) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return FALSE; }
     RES_ENTRY *e = (RES_ENTRY *)(d + 1);
-    for (int i = 0; i < n; i++) if (!fn(h, type, name, (WORD)(e[i].Name & 0xFFFF), p)) return enum_user_stop();
+    for (int i = 0; i < n; i++) {
+        WORD l = (WORD)(e[i].Name & 0xFFFF);
+        if (filter_lang && l != lang) continue;
+        if (!tt_code_callable(fn)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        BOOL cont = FALSE;
+        if (ansi) {
+            char *a1 = nullptr, *a2 = nullptr;
+            char *ta = res_id_a(type, &a1);
+            char *na = res_id_a(name, &a2);
+            if ((((uintptr_t)type >> 16) && !ta) || (((uintptr_t)name >> 16) && !na)) {
+                free(a2); free(a1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+            }
+            tt::UnwindUndo u1(a1, free_if_nonnull);
+            tt::UnwindUndo u2(a2, free_if_nonnull);
+            { tt::AppCall app; cont = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, WORD, LONG_PTR))fn)(h, ta, na, l, p); }
+            u2.end(); u1.end();
+            free(a2); free(a1);
+        } else {
+            { tt::AppCall app; cont = ((enum_langs_w)fn)(h, type, name, l, p); }
+        }
+        if (!cont) return enum_user_stop();
+    }
     tt_set_last_error(0);   /* Windows 26100 clears LastError here (oracle p13.res.enum_langs), not in Types/Names */
     return TRUE;
 }
-/* the ANSI variants pass UTF-8 strings; active temp allocations are tracked on enum_a_ctx so SEH unwinds in enum_guarded cannot leak them */
-namespace { struct enum_a_ctx { void *fn; LONG_PTR p; char *a1; char *a2; }; }
-static char *res_id_a(LPCWSTR id, char **owned)
-{
-    if (!((uintptr_t)id >> 16)) return (char *)id;
-    char *s = tt_w2acp(id, -1);
-    *owned = s;
-    return s;
-}
-static void res_id_a_drop(char **owned) { free(*owned); *owned = nullptr; }
+static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p)
+{ return enum_langs_impl(h, type, name, false, 0, (void *)fn, p, false); }
 static WINAPI BOOL types_a_thunk(HMODULE h, LPWSTR t, LONG_PTR p)
 {
     enum_a_ctx *c = (enum_a_ctx *)p;
+    if (!tt_code_callable(c->fn)) { c->bad_cb = true; return FALSE; }
     char *a = res_id_a(t, &c->a1);
     BOOL r = ((BOOL (WINAPI *)(HMODULE, LPSTR, LONG_PTR))c->fn)(h, a, c->p);
     res_id_a_drop(&c->a1);
@@ -2900,6 +2931,7 @@ static WINAPI BOOL types_a_thunk(HMODULE h, LPWSTR t, LONG_PTR p)
 static WINAPI BOOL names_a_thunk(HMODULE h, LPCWSTR t, LPWSTR n, LONG_PTR p)
 {
     enum_a_ctx *c = (enum_a_ctx *)p;
+    if (!tt_code_callable(c->fn)) { c->bad_cb = true; return FALSE; }
     char *ta = res_id_a(t, &c->a1), *na = res_id_a(n, &c->a2);
     BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPSTR, LONG_PTR))c->fn)(h, ta, na, c->p);
     res_id_a_drop(&c->a1); res_id_a_drop(&c->a2);
@@ -2914,20 +2946,22 @@ static WCHAR *res_id_w(LPCSTR id, bool *faulted)
 static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
 static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p)
 {
-    enum_a_ctx c = { fn, p, nullptr, nullptr };
+    enum_a_ctx c = { fn, p, nullptr, nullptr, false };
     BOOL r = tt_EnumResourceTypesW(h, fn ? types_a_thunk : nullptr, (LONG_PTR)&c);
     res_id_a_drop(&c.a1);
+    if (c.bad_cb) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return r;
 }
 static WINAPI BOOL tt_EnumResourceNamesA(HMODULE h, LPCSTR type, void *fn, LONG_PTR p)
 {
     bool faulted = false;
-    enum_a_ctx c = { fn, p, nullptr, nullptr }; WCHAR *t = res_id_w(type, &faulted);
+    enum_a_ctx c = { fn, p, nullptr, nullptr, false }; WCHAR *t = res_id_w(type, &faulted);
     if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (((uintptr_t)type >> 16) && !t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL r = tt_EnumResourceNamesW(h, t, fn ? names_a_thunk : nullptr, (LONG_PTR)&c);
     res_id_a_drop(&c.a1); res_id_a_drop(&c.a2);
     res_id_w_free(type, t);
+    if (c.bad_cb) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return r;
 }
 /* the Ex variants: flags RESOURCE_ENUM_LN (1) / RESOURCE_ENUM_MUI (2) / RESOURCE_ENUM_VALIDATE (8),
@@ -2944,28 +2978,28 @@ static WINAPI BOOL tt_EnumResourceLanguagesExW(HMODULE h, LPCWSTR type, LPCWSTR 
 {
     if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!res_enum_ln(h, flags)) return TRUE;
-    if (!lang) return tt_EnumResourceLanguagesW(h, type, name, fn, p);
-    struct C { enum_langs_w fn; LONG_PTR p; WORD lang; } c = { fn, p, lang };
-    return tt_EnumResourceLanguagesW(h, type, name, fn ? (enum_langs_w)[](HMODULE m, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR x) WINAPI -> BOOL {
-        C *c = (C *)x; return l == c->lang ? c->fn(m, t, n, l, c->p) : TRUE; } : nullptr, (LONG_PTR)&c);
-}
-static WINAPI BOOL langs_a_thunk(HMODULE h, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR p)
-{
-    enum_a_ctx *c = (enum_a_ctx *)p; char *ta = res_id_a(t, &c->a1), *na = res_id_a(n, &c->a2);
-    BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, WORD, LONG_PTR))c->fn)(h, ta, na, l, c->p);
-    res_id_a_drop(&c->a1); res_id_a_drop(&c->a2); return r;
+    return enum_langs_impl(h, type, name, lang != 0, lang, (void *)fn, p, false);
 }
 static WINAPI BOOL tt_EnumResourceLanguagesExA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p, DWORD flags, WORD lang)
 {
     bool faulted = false;
-    enum_a_ctx c = { fn, p, nullptr, nullptr }; WCHAR *t = res_id_w(type, &faulted), *n = res_id_w(name, &faulted);
+    WCHAR *t = res_id_w(type, &faulted), *n = res_id_w(name, &faulted);
     if (faulted) { res_id_w_free(type, t); res_id_w_free(name, n); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if ((((uintptr_t)type >> 16) && !t) || (((uintptr_t)name >> 16) && !n)) {
         res_id_w_free(type, t); res_id_w_free(name, n); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
     }
-    BOOL r = tt_EnumResourceLanguagesExW(h, t, n, fn ? langs_a_thunk : nullptr, (LONG_PTR)&c, flags, lang);
+    BOOL r = FALSE;
+    if (flags & ~0xBu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    } else if (!res_enum_ln(h, flags)) {
+        r = TRUE;
+    } else {
+        tt::UnwindUndo ut(((uintptr_t)type >> 16) ? (void *)t : nullptr, free_if_nonnull);
+        tt::UnwindUndo un(((uintptr_t)name >> 16) ? (void *)n : nullptr, free_if_nonnull);
+        r = enum_langs_impl(h, t, n, lang != 0, lang, fn, p, true);
+        un.end(); ut.end();
+    }
     DWORD e = tt_get_last_error();
-    res_id_a_drop(&c.a1); res_id_a_drop(&c.a2);
     res_id_w_free(type, t); res_id_w_free(name, n);
     tt_set_last_error(e);
     return r;

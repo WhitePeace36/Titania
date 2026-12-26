@@ -2,6 +2,7 @@
 #include "file_internal.h"
 #include "module_lookup.h"
 #include "util/handle_rights.h"
+#include "util/guest_copy.h"
 #include "util/sa_copy.h"
 #include "util/pe_view.h"
 #include "util/pe_image.h"
@@ -875,9 +876,28 @@ HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name)
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n)
 {
-    if (n && !tt_mem_readable(n, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    char *a = tt_w2u(n, -1); HANDLE h = u8_CreateFileMapping(f, sa, p, hi, lo, a); free(a);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj("CreateFileMappingW", n, (size_t)-1, 0, h, tt_get_last_error(), false, true, __builtin_return_address(0));
+    char *a = NULL;
+    size_t len = 0;
+    if (n) {
+        if (!tt_safe_cwcsnlen(n, 32768, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        WCHAR sbuf[260];
+        WCHAR *snap = sbuf;
+        if (len + 1 > sizeof(sbuf) / sizeof(sbuf[0])) {
+            snap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
+            if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        }
+        if (len && !tt_peek_copy(snap, n, len * sizeof(WCHAR))) {
+            if (snap != sbuf) free(snap);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+        snap[len] = 0;
+        a = tt_w2u(snap, (int)len);
+        if (snap != sbuf) free(snap);
+        if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    }
+    HANDLE h = u8_CreateFileMapping(f, sa, p, hi, lo, a); free(a);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj("CreateFileMappingW", n, n ? len : (size_t)-1, 0, h, tt_get_last_error(), false, true, __builtin_return_address(0));
     return h;
 }
 static __attribute__((noinline, cold)) void trace_map_view(void *p, SIZE_T n, uint64_t off, DWORD wp, int fd, bool image, const void *ra)

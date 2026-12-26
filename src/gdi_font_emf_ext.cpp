@@ -24,6 +24,8 @@
 #include "util/endian.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
+#include "util/code_ptr.h"
+#include "util/unwind_undo.h"
 #include "nls.h"
 #include "gdi_internal.h"
 #include "print.h"
@@ -2569,22 +2571,6 @@ static WINAPI BOOL tt_GdiResetDCEMF(HANDLE SpoolFileHandle, const void *pCurrDM)
 static WINAPI BOOL tt_GdiPlayEMF(LPWSTR pwszPrinterName, void *pDevmode, LPWSTR pwszDocName,
                                  void *pfnEMFPlayFn, HANDLE hPageQuery)
 {
-    std::u16string printer, doc_name;
-    if (!read_guest_wstr(pwszPrinterName, 1024, printer, false) || printer.empty()) {
-        if (pwszPrinterName && printer.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (!read_guest_wstr(pwszDocName, 1024, doc_name, true)) return FALSE;
-    std::vector<uint8_t> dm;
-    if (!probe_and_snapshot_devmode(pDevmode, true, dm)) return FALSE;
-    if (pfnEMFPlayFn) {
-        NTSTATUS st = ST_SUCCESS_;
-        if (!tt_probe_read_range(pfnEMFPlayFn, 1, &st)) {
-            tt_set_last_error(probe_err(st));
-            return FALSE;
-        }
-    }
-
     typedef HANDLE (WINAPI *gsfh_t)(LPWSTR, void *, LPWSTR);
     typedef BOOL (WINAPI *dsfh_t)(HANDLE);
     typedef HDC (WINAPI *ggdc_t)(HANDLE);
@@ -2594,18 +2580,46 @@ static WINAPI BOOL tt_GdiPlayEMF(LPWSTR pwszPrinterName, void *pDevmode, LPWSTR 
     auto pDsfh = cached_fn<dsfh_t>(&s_dsfh, "gdi32", "GdiDeleteSpoolFileHandle");
     auto pGgdc = cached_fn<ggdc_t>(&s_ggdc, "gdi32", "GdiGetDC");
     auto pGrdc = cached_fn<grdc_t>(&s_grdc, "gdi32", "GdiReleaseDC");
-    if (!pGsfh || !pDsfh || !pGgdc || !pGrdc) return FALSE;
 
-    /* Pass validated guest pDevmode (or nullptr) so GdiGetSpoolFileHandle never probes a host pointer. */
-    HANDLE hSpool = pGsfh((LPWSTR)printer.c_str(), pDevmode, doc_name.empty() ? nullptr : (LPWSTR)doc_name.c_str());
+    HANDLE hSpool = nullptr;
+    {
+        std::u16string printer, doc_name;
+        if (!read_guest_wstr(pwszPrinterName, 1024, printer, false) || printer.empty()) {
+            if (pwszPrinterName && printer.empty()) tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!read_guest_wstr(pwszDocName, 1024, doc_name, true)) return FALSE;
+        std::vector<uint8_t> dm;
+        if (!probe_and_snapshot_devmode(pDevmode, true, dm)) return FALSE;
+        if (pfnEMFPlayFn && !tt_code_callable(pfnEMFPlayFn)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (!pGsfh || !pDsfh || !pGgdc || !pGrdc) return FALSE;
+        /* Pass validated guest pDevmode (or nullptr) so GdiGetSpoolFileHandle never probes a host pointer. */
+        hSpool = pGsfh((LPWSTR)printer.c_str(), pDevmode, doc_name.empty() ? nullptr : (LPWSTR)doc_name.c_str());
+    }
     if (!hSpool) return FALSE;
+    tt::UnwindUndo spool_undo(hSpool, [](void *p) {
+        typedef BOOL (WINAPI *dsfh_t)(HANDLE);
+        static void *s_u;
+        if (auto fn = cached_fn<dsfh_t>(&s_u, "gdi32", "GdiDeleteSpoolFileHandle")) fn((HANDLE)p);
+    });
     HDC hdc = pGgdc(hSpool);
+    tt::UnwindUndo dc_undo(hdc, [](void *p) {
+        if (!p) return;
+        typedef BOOL (WINAPI *grdc_t)(HDC);
+        static void *s_u;
+        if (auto fn = cached_fn<grdc_t>(&s_u, "gdi32", "GdiReleaseDC")) fn((HDC)p);
+    });
     BOOL ok = (hdc != nullptr);
     if (ok && pfnEMFPlayFn) {
         typedef BOOL (WINAPI *emf_play_proc_t)(HDC, INT, HANDLE);
-        ok = ((emf_play_proc_t)pfnEMFPlayFn)(hdc, 1, hPageQuery);
+        { tt::AppCall app; ok = ((emf_play_proc_t)pfnEMFPlayFn)(hdc, 1, hPageQuery); }
     }
+    dc_undo.end();
     if (hdc) pGrdc(hdc);
+    spool_undo.end();
     pDsfh(hSpool);
     prune_stale_spool_docs();
     return ok;

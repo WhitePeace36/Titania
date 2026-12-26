@@ -9,6 +9,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/code_ptr.h"
 #include "util/handle_rights.h"
 #include "util/host_clock.h"
 #include "util/muldiv64.h"
@@ -1978,7 +1979,7 @@ typedef BOOL (WINAPI *PROPENUMPROCEXW_)(HWND, LPWSTR, HANDLE, ULONG_PTR);
 typedef BOOL (WINAPI *PROPENUMPROCEXA_)(HWND, LPSTR, HANDLE, ULONG_PTR);
 static WINAPI int tt_EnumPropsExW(HWND h, PROPENUMPROCEXW_ cb, LPARAM lp)
 {
-    if (!cb) return -1;
+    if (!cb || !tt_code_callable((const void *)cb)) return -1;
     prop_snap_list *snap = props_snapshot_alloc(h);
     if (!snap) return -1;
     std::unique_ptr<prop_snap_list> guard(snap);
@@ -1993,7 +1994,7 @@ static WINAPI int tt_EnumPropsExW(HWND h, PROPENUMPROCEXW_ cb, LPARAM lp)
 }
 static WINAPI int tt_EnumPropsExA(HWND h, PROPENUMPROCEXA_ cb, LPARAM lp)
 {
-    if (!cb) return -1;
+    if (!cb || !tt_code_callable((const void *)cb)) return -1;
     prop_snap_list *snap = props_snapshot_alloc(h);
     if (!snap) return -1;
     std::unique_ptr<prop_snap_list> guard(snap);
@@ -2013,7 +2014,7 @@ static WINAPI int tt_EnumPropsExA(HWND h, PROPENUMPROCEXA_ cb, LPARAM lp)
 }
 static WINAPI int tt_EnumPropsW(HWND h, PROPENUMPROCW_ cb)
 {
-    if (!cb) return -1;
+    if (!cb || !tt_code_callable((const void *)cb)) return -1;
     prop_snap_list *snap = props_snapshot_alloc(h);
     if (!snap) return -1;
     std::unique_ptr<prop_snap_list> guard(snap);
@@ -2028,7 +2029,7 @@ static WINAPI int tt_EnumPropsW(HWND h, PROPENUMPROCW_ cb)
 }
 static WINAPI int tt_EnumPropsA(HWND h, PROPENUMPROCA_ cb)
 {
-    if (!cb) return -1;
+    if (!cb || !tt_code_callable((const void *)cb)) return -1;
     prop_snap_list *snap = props_snapshot_alloc(h);
     if (!snap) return -1;
     std::unique_ptr<prop_snap_list> guard(snap);

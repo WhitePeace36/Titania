@@ -163,9 +163,9 @@ void tt_nc_paint(HWND h, WPARAM wp)
         UI("gdi32", RectInRegion, BOOL (WINAPI *)(HANDLE, const RECT *));
         UI("user32", GetCursorPos, BOOL (WINAPI *)(POINT *));
         UI("uxtheme", IsThemeActive, BOOL (WINAPI *)(void));
-        POINT cur = {};
-        if (RectInRegion_ && GetCursorPos_ && (!IsThemeActive_ || IsThemeActive_()) && GetCursorPos_(&cur)) {
-            POINT p = { cur.x - orig.x, cur.y - orig.y };
+        tt::GuestScratch<POINT> cur;
+        if (RectInRegion_ && GetCursorPos_ && cur && (!IsThemeActive_ || IsThemeActive_()) && GetCursorPos_(cur.get())) {
+            POINT p = { cur->x - orig.x, cur->y - orig.y };
             if ((!rect_empty(n.hscroll) && RectInRegion_(clip, &n.hscroll) && pt_in(n.hscroll, p)) ||
                 (!rect_empty(n.vscroll) && RectInRegion_(clip, &n.vscroll) && pt_in(n.vscroll, p))) {
                 UI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, HANDLE));

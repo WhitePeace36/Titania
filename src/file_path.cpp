@@ -3447,10 +3447,24 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
 {
     if (level != 0 /* FindStreamInfoStandard */ || flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    if (!tt_mem_readable(path, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (!*path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(path, 32768, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!len) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    char *u = tt_win_to_unix(tt::U8(path));
+    WCHAR sbuf[260];
+    WCHAR *snap = sbuf;
+    if (len + 1 > sizeof(sbuf) / sizeof(sbuf[0])) {
+        snap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
+        if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    }
+    if (!tt_peek_copy(snap, path, len * sizeof(WCHAR))) {
+        if (snap != sbuf) free(snap);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    snap[len] = 0;
+    char *u = tt_win_to_unix(tt::U8(snap));
+    if (snap != sbuf) free(snap);
     struct stat st;
     int r = u ? stat(u, &st) : -1, e = errno;
     if (r) { tt_set_last_error(u ? tt_path_error(u, e) : ERROR_PATH_NOT_FOUND); free(u); return INVALID_HANDLE_VALUE; }

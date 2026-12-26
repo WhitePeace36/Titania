@@ -136,6 +136,12 @@ static Fn lookup_api(const char *dll, const char *name)
 }
 
 static size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
+static bool align8_checked(size_t n, size_t *out)
+{
+    if (n > SIZE_MAX - 7u) return false;
+    *out = (n + 7u) & ~(size_t)7u;
+    return true;
+}
 
 static std::u16string to_lower_u16(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 
@@ -1517,10 +1523,16 @@ static WINAPI LONG tt_LsaGetAppliedCAPIDs(LSA_US_ *system, void ***cap_ids_out, 
         snap = g_applied_caps;
     }
 
-    size_t arr_sz = align8(snap.size() * sizeof(void *));
-    size_t sid_sz = 0;
-    for (const auto &c : snap) sid_sz += align8(c.cap_id_len);
-    BYTE *blk = (BYTE *)tt_heap_alloc(arr_sz + sid_sz, true);
+    size_t arr_raw = 0, arr_sz = 0, total = 0;
+    if (!tt::checked_mul(snap.size(), sizeof(void *), &arr_raw) || !align8_checked(arr_raw, &arr_sz))
+        return ST_NO_MEMORY_;
+    total = arr_sz;
+    for (const auto &c : snap) {
+        size_t sid_sz = 0;
+        if (!align8_checked(c.cap_id_len, &sid_sz) || !tt::checked_add(total, sid_sz, &total))
+            return ST_NO_MEMORY_;
+    }
+    BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
     if (!blk) return ST_NO_MEMORY_;
 
     void **arr = (void **)blk;
@@ -1577,15 +1589,26 @@ static WINAPI LONG tt_LsaQueryCAPs(void **cap_ids, ULONG cap_id_count, void **ca
     }
     if (matched.empty()) return ST_SUCCESS_;
 
-    size_t total = align8(matched.size() * sizeof(CENTRAL_ACCESS_POLICY_));
+    size_t arr_raw = 0, arr_sz = 0, total = 0;
+    if (!tt::checked_mul(matched.size(), sizeof(CENTRAL_ACCESS_POLICY_), &arr_raw) ||
+        !align8_checked(arr_raw, &arr_sz))
+        return ST_NO_MEMORY_;
+    total = arr_sz;
     for (const auto &c : matched) {
-        total += align8(c.cap_id_len) + align8((c.dn.size() + 1) * sizeof(WCHAR));
+        size_t cid_sz = 0, dn_chars = 0, dn_bytes = 0, dn_sz = 0;
+        if (!align8_checked(c.cap_id_len, &cid_sz) ||
+            !tt::checked_add(c.dn.size(), (size_t)1u, &dn_chars) ||
+            !tt::checked_mul(dn_chars, sizeof(WCHAR), &dn_bytes) ||
+            !align8_checked(dn_bytes, &dn_sz) ||
+            !tt::checked_add(total, cid_sz, &total) ||
+            !tt::checked_add(total, dn_sz, &total))
+            return ST_NO_MEMORY_;
     }
     BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
     if (!blk) return ST_NO_MEMORY_;
 
     auto *arr = (CENTRAL_ACCESS_POLICY_ *)blk;
-    BYTE *p = blk + align8(matched.size() * sizeof(CENTRAL_ACCESS_POLICY_));
+    BYTE *p = blk + arr_sz;
     for (size_t i = 0; i < matched.size(); i++) {
         memcpy(p, matched[i].cap_id.b, matched[i].cap_id_len);
         arr[i].CAPID = p;
@@ -2902,12 +2925,20 @@ static WINAPI LONG tt_LsaQueryLocalSystemAccessAll(ULONG *count_out, void **entr
     }
     if (snap.empty()) return ST_SUCCESS_;
     struct LSA_LSA_ENTRY_ { void *Sid; ULONG Access; };
-    size_t total = align8(snap.size() * sizeof(LSA_LSA_ENTRY_));
-    for (const auto &kv : snap) total += align8(kv.first.size());
+    size_t arr_raw = 0, arr_sz = 0, total = 0;
+    if (!tt::checked_mul(snap.size(), sizeof(LSA_LSA_ENTRY_), &arr_raw) ||
+        !align8_checked(arr_raw, &arr_sz))
+        return ST_NO_MEMORY_;
+    total = arr_sz;
+    for (const auto &kv : snap) {
+        size_t sid_sz = 0;
+        if (!align8_checked(kv.first.size(), &sid_sz) || !tt::checked_add(total, sid_sz, &total))
+            return ST_NO_MEMORY_;
+    }
     BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
     if (!blk) return ST_NO_MEMORY_;
     auto *arr = (LSA_LSA_ENTRY_ *)blk;
-    BYTE *p = blk + align8(snap.size() * sizeof(LSA_LSA_ENTRY_));
+    BYTE *p = blk + arr_sz;
     for (size_t i = 0; i < snap.size(); i++) {
         memcpy(p, snap[i].first.data(), snap[i].first.size());
         arr[i].Sid = p;
