@@ -288,6 +288,23 @@ int main(int argc, char **argv)
             CHECK(wait_inputs(2) && parse_axis(hpp, got[1].ri.data.hid.bRawData, got[1].ri.data.hid.dwSizeHid, 0x30) == 50000,
                   "xbox WM_INPUT X=%ld", n_got >= 2 ? parse_axis(hpp, got[1].ri.data.hid.bRawData, got[1].ri.data.hid.dwSizeHid, 0x30) : -1);
 
+            /* R1 finding #2: RIDEV_REMOVE -> evdev event while unregistered -> re-register -> state resyncs cleanly */
+            RAWINPUTDEVICE rm = { 1, 5, RIDEV_REMOVE, NULL };
+            CHECK(RegisterRawInputDevices(&rm, 1, sizeof rm), "RIDEV_REMOVE");
+            Sleep(30);
+            reset_raw();
+            cmd("event event1 1 305 1");   /* BTN_EAST = button 2 while unregistered */
+            UINT tmp_pp = 0;
+            CHECK(get_raw_pp(xbox, &tmp_pp) && tmp_pp == raw_pp_len, "RIDI_PREPARSEDDATA while unregistered");
+            CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid), "re-register RIDEV_INPUTSINK");
+            Sleep(30);
+            reset_raw();
+            cmd("event event1 1 304 0");   /* release BTN_SOUTH -> report must carry button 2 from while unregistered */
+            CHECK(wait_inputs(1) && got[0].ri.header.hDevice == xbox &&
+                  parse_buttons(hpp, got[0].ri.data.hid.bRawData, got[0].ri.data.hid.dwSizeHid) == 2,
+                  "xbox post-reregister WM_INPUT btn=%#lx (want 2)",
+                  n_got ? parse_buttons(hpp, got[0].ri.data.hid.bRawData, got[0].ri.data.hid.dwSizeHid) : 0);
+
             CloseHandle(ov.hEvent);
             if (hpp) HidD_FreePreparsedData(hpp);
             CloseHandle(h);
@@ -398,6 +415,14 @@ int main(int argc, char **argv)
             CHECK(HidD_GetPreparsedData(h, &hpp) && HidP_GetCaps(hpp, &hcaps) == HIDP_STATUS_SUCCESS, "vendor pad pp");
             CHECK(get_raw_pp(vpad, &raw_pp_len) && hpp && !memcmp(hpp, raw_pp_buf, raw_pp_len) && hcaps.InputReportByteLength == 16,
                   "vendor pad len=%u (want 16)", hcaps.InputReportByteLength);
+            HIDD_ATTRIBUTES vat = { sizeof vat };
+            RID_DEVICE_INFO vri = { sizeof vri };
+            UINT vrsz = sizeof vri;
+            CHECK(HidD_GetAttributes(h, &vat) && GetRawInputDeviceInfoW(vpad, RIDI_DEVICEINFO, &vri, &vrsz) == sizeof vri, "vendor attrs/info");
+            CHECK(vat.VendorID == 0x1209 && vat.ProductID == 0x0004 && vat.VersionNumber == 0x0102 &&
+                  vri.hid.dwVendorId == vat.VendorID && vri.hid.dwProductId == vat.ProductID && vri.hid.dwVersionNumber == vat.VersionNumber,
+                  "vendor attr %04x:%04x v%x vs ri %04lx:%04lx v%lx",
+                  vat.VendorID, vat.ProductID, vat.VersionNumber, vri.hid.dwVendorId, vri.hid.dwProductId, vri.hid.dwVersionNumber);
             OVERLAPPED ov = { 0 };
             ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
             BYTE rbuf[64] = { 0 };

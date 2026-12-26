@@ -81,11 +81,19 @@ static void follow(raw_pad &p)
     uint8_t keys[KEY_CNT / 8 + 1];
     {
         tt::ScopedLock l(pads_lock);
-        if (p.live) return;
-        p.live = true; p.seen_abs = 0; memset(p.seen_keys, 0, sizeof p.seen_keys);
+        if (p.live || wake_fd < 0 || !route_of(p.usage).on) return;
+        p.live = true; p.synced = false; p.seen_abs = 0; memset(p.seen_keys, 0, sizeof p.seen_keys);
     }
-    if (!tt_joy_state(p.id, abs, keys)) return;
+    if (!tt_joy_state(p.id, abs, keys)) {
+        tt::ScopedLock l(pads_lock);
+        p.live = false;
+        return;
+    }
     tt::ScopedLock l(pads_lock);
+    if (!p.live || wake_fd < 0 || !route_of(p.usage).on || find_locked(p.id) != &p) {
+        p.live = p.synced = false;
+        return;
+    }
     bool early = p.seen_abs != 0;
     for (int i = 0; i < ABS_CNT; i++) if (!(p.seen_abs >> i & 1)) p.abs[i] = abs[i];
     for (size_t i = 0; i < sizeof keys; i++) {
@@ -114,14 +122,16 @@ static int node_readable(const char *node)
 static const tt_hid_dev *identify(raw_pad &p, const tt_joy_info &j, int *dev, int *coll)
 {
     p.id = j.id;
-    if (tt_joy_hid_coll(&j, dev, coll)) {
-        const tt_hid_dev *d = tt_hid_get(*dev);   /* (never freed) */
+    bool has_gc = tt_joy_hid_coll(&j, dev, coll);
+    const tt_hid_dev *d = *dev >= 0 ? tt_hid_get(*dev) : nullptr;   /* (never freed) */
+    uint16_t vid, pid, ver;
+    tt_hid_pad_ids(d, j.vendor, j.product, j.version, &vid, &pid, &ver);
+    p.vid = vid; p.pid = pid; p.ver = ver;
+    if (has_gc && d) {
         p.usage = d->coll[*coll].usage;
-        p.vid = d->vid; p.pid = d->pid; p.ver = d->ver;
         return d;
     }
     p.usage = tt_hid_pad_usage(&j);
-    p.vid = j.vendor; p.pid = j.product; p.ver = j.version;
     return nullptr;
 }
 static raw_pad_ref make_pad(const tt_joy_info &j)   /* null: it is open how the pad is read */
@@ -221,27 +231,35 @@ static void *reader(void *arg)
     std::vector<raw_pad_ref> who;
     std::vector<pollfd> pf;
     for (;;) {
-        {
-            tt::ScopedLock l(pads_lock);
-            if (!any_route()) {              /* nobody asks any more: the next registration starts another reader */
-                for (raw_pad_ref &p : pads) { if (p->fd >= 0) close(p->fd); p->fd = -1; p->dead = p->live = p->synced = false; }
-                __atomic_store_n(&wake_fd, -1, __ATOMIC_RELAXED);
-                close(wake);
-                return NULL;
-            }
-        }
         bool coming;
-        { tt::ScopedLock s(look_lock); coming = look_locked(); }
-        const uint64_t again = coming ? tt_monotonic_100ns() + 100000 : UINT64_MAX;   /* 10 ms */
         who.clear();
         pf.assign(1, { wake, POLLIN, 0 });
-        for (raw_pad_ref &p : raw_pads_known()) {
-            bool on = route_of(p->usage).on;
-            if (p->dev < 0) {
-                if (on) follow(*p);
-                else { tt::ScopedLock l(pads_lock); p->live = p->synced = false; }
-                continue;
+        std::vector<raw_pad_ref> hid_pads;
+        {
+            tt::ScopedLock s(look_lock);
+            {
+                tt::ScopedLock l(pads_lock);
+                if (!any_route()) {              /* nobody asks any more: the next registration starts another reader */
+                    for (raw_pad_ref &p : pads) { if (p->fd >= 0) close(p->fd); p->fd = -1; p->dead = p->live = p->synced = false; }
+                    __atomic_store_n(&wake_fd, -1, __ATOMIC_RELAXED);
+                    close(wake);
+                    return NULL;
+                }
             }
+            coming = look_locked();
+            for (raw_pad_ref &p : raw_pads_known()) {
+                bool on = route_of(p->usage).on;
+                if (p->dev < 0) {
+                    if (on) follow(*p);
+                    else { tt::ScopedLock l(pads_lock); p->live = p->synced = false; }
+                } else {
+                    hid_pads.push_back(p);
+                }
+            }
+        }
+        const uint64_t again = coming ? tt_monotonic_100ns() + 100000 : UINT64_MAX;   /* 10 ms */
+        for (raw_pad_ref &p : hid_pads) {
+            bool on = route_of(p->usage).on;
             if (!on && p->fd >= 0) { close(p->fd); p->fd = -1; }
             if (on && p->fd < 0 && !p->dead) { p->fd = tt_hid_open_node(p->dev); p->dead = p->fd < 0; }
             if (p->fd >= 0) { who.push_back(p); pf.push_back({ p->fd, POLLIN, 0 }); }

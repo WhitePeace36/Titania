@@ -2583,8 +2583,8 @@ bool tt_joy_hid_coll(const tt_joy_info *j, int *dev, int *coll)
 {
     int di = -1;
     tt_hid_dev *d = pad_hid_raw(j, &di);
-    if (!d || (*coll = game_coll(d)) < 0) return false;
     *dev = di;
+    if (!d || (*coll = game_coll(d)) < 0) return false;
     return true;
 }
 /* the interface path of the pad's HID game collection, the one SetupDi lists (DIPROP_GUIDANDPATH, RIDI_DEVICENAME);
