@@ -1598,7 +1598,16 @@ static bool probe_bitmap_data(D2D1_SIZE_U size, const void *data, UINT32 pitch, 
     uint64_t need = (uint64_t)(size.height - 1) * pitch + rb;
     return need <= (uint64_t)SIZE_MAX && tt_mem_readable(data, (size_t)need);
 }
-struct ComPin { tt::IUnknown *u; explicit ComPin(tt::IUnknown *x) : u(x) { if (u) u->AddRef(); } ~ComPin() { if (u) u->Release(); } };
+struct ComPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit ComPin(tt::IUnknown *x)
+        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
+    { if (u) u->AddRef(); }
+    __attribute__((always_inline)) ~ComPin() { undo.end(); if (u) u->Release(); }
+    ComPin(const ComPin &) = delete;
+    ComPin &operator=(const ComPin &) = delete;
+};
 static HRESULT rt_bitmap_from_wic(RT *r, IWICBitmapSource_ *src, const D2D1_PIXEL_FORMAT *want, float dx, float dy, UINT32 options, Bitmap **out)
 {
     *out = nullptr;
@@ -2495,6 +2504,7 @@ template <class I> struct DCFront : RTFront<I> {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         if (is_custom_effect(img)) {
+            ComPin pin(r->self);
             float dx, dy; bool px;
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             D2D1_RECT_F res{};
@@ -2528,6 +2538,7 @@ template <class I> struct DCFront : RTFront<I> {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         if (is_custom_effect(img)) {
+            ComPin pin(r->self);
             D2D1_RECT_F l{};
             HRESULT hr = GetImageLocalBounds(img, &l);
             if (FAILED(hr)) return hr;
@@ -2560,11 +2571,17 @@ template <class I> struct DCFront : RTFront<I> {
     {
         if (!run || !out || !tt_mem_readable(run, sizeof(*run)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         DWRITE_GLYPH_RUN gr = *run;
-        if (!gr.fontFace) return E_INVALIDARG;
+        if (!gr.fontFace || !tt_probe_com_slots(gr.fontFace, { 14 }, true)) return E_INVALIDARG;
         ComPin pin(r->self);
         PathSink *ps = path_sink_create();
-        HRESULT hr = gr.fontFace->GetGlyphRunOutline(gr.fontEmSize, gr.glyphIndices, gr.glyphAdvances, gr.glyphOffsets,
-                                                     gr.glyphCount, gr.isSideways, gr.bidiLevel & 1, path_sink_iface(ps));
+        if (!ps) return E_OUTOFMEMORY;
+        tt::UnwindUndo ps_undo(ps, [](void *p) { path_sink_release((PathSink *)p); });
+        HRESULT hr;
+        {
+            tt::AppCall ac;
+            hr = gr.fontFace->GetGlyphRunOutline(gr.fontEmSize, gr.glyphIndices, gr.glyphAdvances, gr.glyphOffsets,
+                                                 gr.glyphCount, gr.isSideways, gr.bidiLevel & 1, path_sink_iface(ps));
+        }
         if (SUCCEEDED(hr)) {
             Mat xf;
             { RTL; xf = r->xf; }
@@ -2575,6 +2592,7 @@ template <class I> struct DCFront : RTFront<I> {
             if (polys.empty()) b = { origin.x, origin.y, origin.x, origin.y };
             *out = b;
         }
+        ps_undo.end();
         path_sink_release(ps);
         return hr;
     }
@@ -2661,6 +2679,9 @@ template <class I> struct DCFront : RTFront<I> {
     }
     void WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite) override
     {
+        tt::CallRefs self_ref;
+        this->AddRef();
+        self_ref.hold(static_cast<I *>(this));
         D2D1_POINT_2F off_v = { 0, 0 };
         D2D1_RECT_F rect_v = {};
         if (offset) {
@@ -2739,13 +2760,16 @@ template <class I> struct DCFront : RTFront<I> {
         D2D1_TAG t1 = r->tag1, t2 = r->tag2;
         Mat xf = r->xf;
         auto saved_params = r->params;
-        r->dev->replay_depth++;
+        Device *dev = r->dev;
+        tt::UnwindUndo replay_undo(dev, [](void *p) { ((Device *)p)->replay_depth--; });
+        dev->replay_depth++;
         as_image(world, rect, &bounds, l->group || composite, composite, [&] {
             HRESULT hr = list_play(l.get(), this, base);
             if (FAILED(hr)) r->set_error(hr);
             r->aa = aa; r->text_aa = text_aa; r->blend = blend; r->unit = unit; r->tag1 = t1; r->tag2 = t2; r->xf = xf;
         });
-        r->dev->replay_depth--;
+        replay_undo.end();
+        dev->replay_depth--;
         tt::ComBox<IDWriteRenderingParams> replaced = std::move(r->params);
         r->params = std::move(saved_params);
         if (replaced) { FUnlock u(r->factory); replaced.reset(); }
@@ -2921,6 +2945,7 @@ template <class I> struct DCFront : RTFront<I> {
         if (!rect || !tt_mem_readable(rect, sizeof(*rect))) return E_INVALIDARG;
         D2D1_RECT_F rv = *rect;
         if (is_custom_effect(o)) {
+            ComPin pin(r->self);
             float dx, dy; bool px;
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             return custom_effect_invalidate(EffectHost(r->dev, dx, dy, px), o, i, rv);
@@ -2937,6 +2962,7 @@ template <class I> struct DCFront : RTFront<I> {
         std::vector<D2D1_RECT_F> v;
         HRESULT hr;
         if (is_custom_effect(o)) {
+            ComPin pin(r->self);
             float dx, dy; bool px;
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             hr = custom_effect_dirty(EffectHost(r->dev, dx, dy, px), o, &v);
@@ -2956,6 +2982,7 @@ template <class I> struct DCFront : RTFront<I> {
         std::vector<D2D1_RECT_F> v;
         HRESULT hr;
         if (is_custom_effect(o)) {
+            ComPin pin(r->self);
             float dx, dy; bool px;
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             hr = custom_effect_dirty(EffectHost(r->dev, dx, dy, px), o, &v);
@@ -2987,6 +3014,7 @@ template <class I> struct DCFront : RTFront<I> {
         }
         HRESULT hr;
         if (is_custom_effect(o)) {
+            ComPin pin(r->self);
             float dx, dy; bool px;
             { RTL; dx = r->dpix; dy = r->dpiy; px = r->unit != 0; }
             hr = custom_effect_required(EffectHost(r->dev, dx, dy, px), o, rv, n ? in_copy.p : nullptr, n ? out_copy.p : nullptr, n);
@@ -3642,8 +3670,16 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw)
     s.error = S_OK;
     s.drawing = true;
     dev->tiles++;
+    tt::UnwindUndo tile_undo(&s, [](void *p) {
+        RT *st = (RT *)p;
+        st->dev->tiles--;
+        st->drawing = false;
+        st->set_target(nullptr);
+        st->outer = nullptr;
+    });
     s.clear(nullptr);
     draw(*scratch);
+    tile_undo.end();
     dev->tiles--;
     s.drawing = false;
     s.set_target(nullptr);

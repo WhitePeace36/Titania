@@ -13,6 +13,7 @@
  * Design: docs/arch/graphics.md, "Direct2D".
  */
 #include "d2d1_effect.h"
+#include "util/unwind_undo.h"
 #include <new>
 
 namespace d2d {
@@ -170,6 +171,9 @@ struct Ink final : Com<Ink, ID2D1Ink> {
     HRESULT WINAPI StreamAsGeometry(ID2D1InkStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
         if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
+        tt::UnwindUndo self_undo(static_cast<ID2D1Ink *>(this), [](void *p) { ((ID2D1Ink *)p)->Release(); });
+        AddRef();
+        struct SelfEnd { ID2D1Ink *self; tt::UnwindUndo &u; ~SelfEnd() { u.end(); self->Release(); } } self_end{ static_cast<ID2D1Ink *>(this), self_undo };
         Mat m = IDENTITY;
         if (xf) {
             if (!tt_mem_readable(xf, sizeof *xf)) return E_INVALIDARG;
@@ -590,8 +594,9 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     void WINAPI GetSource(IWICBitmapSource_ **s) override
     {
         if (!s || !tt_mem_writable(s, sizeof *s)) return;
-        if (src) { tt::AppCall ac; src->AddRef(); }
-        *s = src;
+        IWICBitmapSource_ *cur = src;
+        if (cur) { tt::AppCall ac; cur->AddRef(); }
+        *s = cur;
     }
 };
 }
@@ -629,9 +634,11 @@ HRESULT image_source_create(Device *d, IWICBitmapSource_ *src, UINT32 options, U
     auto *s = new (std::nothrow) ImageSource(d, src, pf);
     if (!s) return E_OUTOFMEMORY;
     if (!(options & CACHE_ON_DEMAND)) {
+        tt::UnwindUndo s_undo(s, [](void *p) { ((ImageSource *)p)->Release(); });
         HRESULT hr = s->ensure();
-        if (FAILED(hr)) { s->Release(); return hr; }
+        if (FAILED(hr)) { s_undo.end(); s->Release(); return hr; }
         if (options & RELEASE_SOURCE) { IWICBitmapSource_ *old = s->src; s->src = nullptr; tt::AppCall ac; old->Release(); }
+        s_undo.end();
     }
     s->publish();
     *out = static_cast<ID2D1ImageSourceFromWic *>(s);

@@ -857,7 +857,9 @@ HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorCon
         if (n < 128 || n > (256u << 20)) return E_INVALIDARG;
         std::unique_ptr<BYTE[]> p(new (std::nothrow) BYTE[n]);
         if (!p) return E_OUTOFMEMORY;
+        tt::UnwindUndo p_undo(p.get(), [](void *x) { delete[] (BYTE *)x; });
         { tt::AppCall ac; hr = wic->GetProfileBytes(n, p.get(), &got); }
+        p_undo.end();
         if (FAILED(hr)) return hr;
         return color_context_adopt(f, D2D1_COLOR_SPACE_CUSTOM, std::move(p), std::min(n, got), out);
     }
@@ -1241,28 +1243,36 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
     FallibleVec<BYTE> raw;
     HRESULT read_hr = S_OK;
     {
+        auto *raw_heap = new (std::nothrow) FallibleVec<BYTE>();
+        if (!raw_heap) return E_OUTOFMEMORY;
         tt::CallRefs refs;
-        tt::AppCall ac;
-        D2DStream_ *s = nullptr;
-        if (FAILED(stream->QueryInterface(IID_ISequentialStream_, (void **)&s)) || !s) {
-            s = nullptr;
-            if (FAILED(stream->QueryInterface(IID_IStream_, (void **)&s)) || !s) return E_INVALIDARG;
+        AddRef();
+        refs.hold(static_cast<ID2D1Factory1 *>(this));
+        refs.hold(raw_heap, [](void *p) { delete (FallibleVec<BYTE> *)p; });
+        {
+            tt::AppCall ac;
+            D2DStream_ *s = nullptr;
+            if (FAILED(stream->QueryInterface(IID_ISequentialStream_, (void **)&s)) || !s) {
+                s = nullptr;
+                if (FAILED(stream->QueryInterface(IID_IStream_, (void **)&s)) || !s) return E_INVALIDARG;
+            }
+            if (!tt_probe_com_iface(s, 5, true)) {
+                if (tt_probe_com_iface(s, 3, true)) s->Release();
+                return E_INVALIDARG;
+            }
+            refs.hold(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((D2DStream_ *)p)->Release(); } });
+            BYTE chunk[4096];
+            for (;;) {
+                if (raw_heap->size() >= (64u << 20)) { read_hr = E_OUTOFMEMORY; break; }
+                ULONG got = 0;
+                read_hr = s->Read(chunk, (ULONG)sizeof(chunk), &got);
+                if (FAILED(read_hr)) break;
+                if (got > sizeof(chunk)) { read_hr = E_FAIL; break; }
+                if (got && (raw_heap->size() > (64u << 20) - got || !raw_heap->append(chunk, got))) { read_hr = E_OUTOFMEMORY; break; }
+                if (!got) break;
+            }
         }
-        if (!tt_probe_com_iface(s, 5, true)) {
-            if (tt_probe_com_iface(s, 3, true)) s->Release();
-            return E_INVALIDARG;
-        }
-        refs.hold(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((D2DStream_ *)p)->Release(); } });
-        BYTE chunk[4096];
-        for (;;) {
-            if (raw.size() >= (64u << 20)) { read_hr = E_OUTOFMEMORY; break; }
-            ULONG got = 0;
-            read_hr = s->Read(chunk, (ULONG)sizeof(chunk), &got);
-            if (FAILED(read_hr)) break;
-            if (got > sizeof(chunk)) { read_hr = E_FAIL; break; }
-            if (got && (raw.size() > (64u << 20) - got || !raw.append(chunk, got))) { read_hr = E_OUTOFMEMORY; break; }
-            if (!got) break;
-        }
+        raw = std::move(*raw_heap);
     }
     if (FAILED(read_hr)) return read_hr;
     if (raw.size() < 88) return E_INVALIDARG;
@@ -1465,22 +1475,29 @@ using namespace d2d;
 static WINAPI HRESULT tt_D2D1CreateFactory(UINT32 type, const GUID *iid, const D2D1_FACTORY_OPTIONS *opts, void **out)
 {
     (void)opts;
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!iid || type > D2D1_FACTORY_TYPE_MULTI_THREADED) return E_INVALIDARG;
+    if (!iid || !tt_mem_readable(iid, sizeof(*iid)) || type > D2D1_FACTORY_TYPE_MULTI_THREADED) return E_INVALIDARG;
+    GUID giid;
+    memcpy(&giid, iid, sizeof(giid));
     auto *f = new (std::nothrow) Factory(type == D2D1_FACTORY_TYPE_MULTI_THREADED);
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(*iid, out);
+    HRESULT hr = f->QueryInterface(giid, out);
     f->Release();
     return hr;
 }
 static WINAPI HRESULT tt_D2D1CreateDevice(tt::IUnknown *dxgi_device, const D2D1_CREATION_PROPERTIES *props, ID2D1Device **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     if (!dxgi_device) return E_INVALIDARG;
-    if (props && props->threadingMode > 1) return E_INVALIDARG;
-    auto *f = new (std::nothrow) Factory(props && props->threadingMode == 1);
+    D2D1_CREATION_PROPERTIES pv = {};
+    if (props) {
+        if (!tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
+        memcpy(&pv, props, sizeof(pv));
+        if (pv.threadingMode > 1) return E_INVALIDARG;
+    }
+    auto *f = new (std::nothrow) Factory(props && pv.threadingMode == 1);
     if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->CreateDevice(dxgi_device, out);
     f->Release();
@@ -1488,18 +1505,23 @@ static WINAPI HRESULT tt_D2D1CreateDevice(tt::IUnknown *dxgi_device, const D2D1_
 }
 static WINAPI HRESULT tt_D2D1CreateDeviceContext(tt::IUnknown *surface, const D2D1_CREATION_PROPERTIES *props, ID2D1DeviceContext **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     if (!surface) return E_INVALIDARG;
+    D2D1_CREATION_PROPERTIES pv = {};
+    if (props) {
+        if (!tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
+        memcpy(&pv, props, sizeof(pv));
+    }
     tt::IUnknown *dxgidev = nullptr;
     HRESULT hr = d3d::surface_device(surface, IID_IDXGIDevice_, (void **)&dxgidev);
     if (FAILED(hr) || !dxgidev) return FAILED(hr) ? hr : E_INVALIDARG;
     ID2D1Device *dev = nullptr;
-    hr = tt_D2D1CreateDevice(dxgidev, props, &dev);
+    hr = tt_D2D1CreateDevice(dxgidev, props ? &pv : nullptr, &dev);
     dxgidev->Release();
     if (FAILED(hr)) return hr;
     ID2D1DeviceContext *ctx = nullptr;
-    hr = dev->CreateDeviceContext(props ? props->options : 0, &ctx);
+    hr = dev->CreateDeviceContext(props ? pv.options : 0, &ctx);
     dev->Release();
     if (FAILED(hr)) return hr;
     ID2D1Bitmap1 *b = nullptr;
@@ -1512,33 +1534,54 @@ static WINAPI HRESULT tt_D2D1CreateDeviceContext(tt::IUnknown *surface, const D2
 }
 static WINAPI void tt_D2D1MakeRotateMatrix(FLOAT angle, D2D1_POINT_2F c, D2D1_MATRIX_3X2_F *m)
 {
-    if (!m) return;
+    if (!m || !tt_mem_writable(m, sizeof(*m))) return;
     float a = angle * 3.14159265358979f / 180, s = sinf(a), co = cosf(a);
     *m = { co, s, -s, co, c.x - c.x * co + c.y * s, c.y - c.x * s - c.y * co };
 }
 static WINAPI void tt_D2D1MakeSkewMatrix(FLOAT ax, FLOAT ay, D2D1_POINT_2F c, D2D1_MATRIX_3X2_F *m)
 {
-    if (!m) return;
+    if (!m || !tt_mem_writable(m, sizeof(*m))) return;
     float tx = tanf(ax * 3.14159265358979f / 180), ty = tanf(ay * 3.14159265358979f / 180);
     *m = { 1, ty, tx, 1, -c.y * tx, -c.x * ty };
 }
-static WINAPI BOOL tt_D2D1IsMatrixInvertible(const D2D1_MATRIX_3X2_F *m) { Mat i; return m && invert(*m, &i); }
+static WINAPI BOOL tt_D2D1IsMatrixInvertible(const D2D1_MATRIX_3X2_F *m)
+{
+    if (!m || !tt_mem_readable(m, sizeof(*m))) return FALSE;
+    D2D1_MATRIX_3X2_F v;
+    memcpy(&v, m, sizeof(v));
+    Mat i;
+    return invert(v, &i);
+}
 static WINAPI BOOL tt_D2D1InvertMatrix(D2D1_MATRIX_3X2_F *m)
 {
+    if (!m || !tt_mem_readable(m, sizeof(*m)) || !tt_mem_writable(m, sizeof(*m))) return FALSE;
+    D2D1_MATRIX_3X2_F v;
+    memcpy(&v, m, sizeof(v));
     Mat i;
-    if (!m || !invert(*m, &i)) return FALSE;
+    if (!invert(v, &i)) return FALSE;
     *m = i;
     return TRUE;
 }
-static WINAPI void tt_D2D1SinCos(FLOAT a, FLOAT *s, FLOAT *c) { if (s) *s = sinf(a); if (c) *c = cosf(a); }
+static WINAPI void tt_D2D1SinCos(FLOAT a, FLOAT *s, FLOAT *c)
+{
+    if (s && tt_mem_writable(s, sizeof(*s))) *s = sinf(a);
+    if (c && tt_mem_writable(c, sizeof(*c))) *c = cosf(a);
+}
 static WINAPI FLOAT tt_D2D1Tan(FLOAT a) { return tanf(a); }
 static WINAPI FLOAT tt_D2D1Vec3Length(FLOAT x, FLOAT y, FLOAT z) { return fast_sqrtf(x * x + y * y + z * z); }
-static WINAPI FLOAT tt_D2D1ComputeMaximumScaleFactor(const D2D1_MATRIX_3X2_F *m) { return m ? max_scale(*m) : 0; }
+static WINAPI FLOAT tt_D2D1ComputeMaximumScaleFactor(const D2D1_MATRIX_3X2_F *m)
+{
+    if (!m || !tt_mem_readable(m, sizeof(*m))) return 0;
+    D2D1_MATRIX_3X2_F v;
+    memcpy(&v, m, sizeof(v));
+    return max_scale(v);
+}
 static WINAPI D2D1_COLOR_F tt_D2D1ConvertColorSpace(UINT32 src, UINT32 dst, const D2D1_COLOR_F *c)
 {
     /* D2D1_COLOR_SPACE_SRGB 1, SCRGB 2 (linear) */
-    if (!c || src < 1 || src > 2 || dst < 1 || dst > 2) return { 0, 0, 0, 0 };
-    D2D1_COLOR_F r = *c;
+    if (!c || !tt_mem_readable(c, sizeof(*c)) || src < 1 || src > 2 || dst < 1 || dst > 2) return { 0, 0, 0, 0 };
+    D2D1_COLOR_F r;
+    memcpy(&r, c, sizeof(r));
     if (src == dst) return r;
     float *ch[3] = { &r.r, &r.g, &r.b };
     for (float *v : ch) {

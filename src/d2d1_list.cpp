@@ -9,6 +9,7 @@
 #include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/unwind_undo.h"
 #include <float.h>
 
 namespace d2d {
@@ -616,7 +617,9 @@ HRESULT list_play(CommandList *l, ID2D1DeviceContext3 *dc, const Mat base[2])
 {
     auto *p = new (std::nothrow) Player(dc, base);
     if (!p) return E_OUTOFMEMORY;
+    tt::UnwindUndo p_undo(p, [](void *x) { ((Player *)x)->Release(); });
     HRESULT hr = stream_internal(l, p);
+    p_undo.end();
     p->Release();
     return hr;
 }

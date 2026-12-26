@@ -4,6 +4,7 @@
  * texture of that part. The device context draws the last texture like a bitmap. */
 #include "d2d1_effect.h"
 #include "d2d1_effect_shaders.h"
+#include "util/unwind_undo.h"
 #include <float.h>
 
 namespace d2d {
@@ -947,8 +948,10 @@ HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, Effec
     Device *d = h.dev;
     if (d->fx_depth == 0) { d->fx_spent = 0; d->fx_passes = 0; }   /* the budget of the outermost draw */
     Renderer r(h, g);
+    tt::UnwindUndo fx_undo(d, [](void *p) { ((Device *)p)->fx_depth--; });
     d->fx_depth++;
     r.run();
+    fx_undo.end();
     d->fx_depth--;
     Node &root = g.nodes.back();
     if (FAILED(r.hr)) { r.drop(root); return r.hr; }

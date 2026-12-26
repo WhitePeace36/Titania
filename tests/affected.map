@@ -14529,3 +14529,17 @@ src/cmd_exe.cpp                      ^test_h14_sibs6c_1440\b
 src/dirwatch.cpp                     ^test_h14_sibs6c_1440\b
 src/rstrtmgr.cpp                     ^test_h14_sibs6c_1440\b
 tests/test_h14_sibs6c_1440.c         ^test_h14_sibs6c_1440\b
+# test_h14_p6b_d2d_1440: Hunt-14 P6B D2D1 & WIC (H14P6B-3/4/10/11/12/38)
+src/d2d1.cpp                         ^test_h14_p6b_d2d_1440\b
+src/d2d1_geom.cpp                    ^test_h14_p6b_d2d_1440\b
+src/d2d1_effect.cpp                  ^test_h14_p6b_d2d_1440\b
+src/d2d1_effect_render.cpp           ^test_h14_p6b_d2d_1440\b
+src/d2d1_target.cpp                  ^test_h14_p6b_d2d_1440\b
+src/d2d1_list.cpp                    ^test_h14_p6b_d2d_1440\b
+src/d2d1_ink.cpp                     ^test_h14_p6b_d2d_1440\b
+src/d2d1_svg.cpp                     ^test_h14_p6b_d2d_1440\b
+src/wic.cpp                          ^test_h14_p6b_d2d_1440\b
+src/wic_codecs.cpp                   ^test_h14_p6b_d2d_1440\b
+src/wic_meta.cpp                     ^test_h14_p6b_d2d_1440\b
+src/wic_formats.cpp                  ^test_h14_p6b_d2d_1440\b
+tests/test_h14_p6b_d2d_1440.c        ^test_h14_p6b_d2d_1440\b

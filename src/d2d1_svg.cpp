@@ -9,6 +9,7 @@
  * document safely (GetDocument then gives NULL). Everything runs under the factory lock. */
 #include "d2d1_internal.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <new>
@@ -1542,6 +1543,7 @@ static HRESULT read_stream(tt::IUnknown *u, tt::TryBuf &out)
 {
     SvgStream *s = qi_svg_stream(u);
     if (!s) return E_INVALIDARG;
+    tt::UnwindUndo s_undo(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((SvgStream *)p)->Release(); } });
     char chunk[4096];
     HRESULT hr = S_OK;
     {
@@ -1555,8 +1557,9 @@ static HRESULT read_stream(tt::IUnknown *u, tt::TryBuf &out)
             if (FAILED(hr)) break;
             if (hr != S_OK || !got) { hr = S_OK; break; }
         }
-        s->Release();
     }
+    s_undo.end();
+    { tt::AppCall ac; s->Release(); }
     return hr;
 }
 static const char SVG_NS[] = "http://www.w3.org/2000/svg", XLINK_NS[] = "http://www.w3.org/1999/xlink";
@@ -1632,29 +1635,37 @@ static void serialize(const Elem *e, std::string &o, bool top, size_t depth = 0)
 }
 HRESULT WINAPI Doc::Serialize(tt::IUnknown *stream, ID2D1SvgElement *subtree)
 {
+    tt::UnwindUndo self_undo(static_cast<ID2D1SvgDocument *>(this), [](void *p) { ((ID2D1SvgDocument *)p)->Release(); });
+    AddRef();
+    struct SelfEnd { ID2D1SvgDocument *self; tt::UnwindUndo &u; ~SelfEnd() { u.end(); self->Release(); } } self_end{ static_cast<ID2D1SvgDocument *>(this), self_undo };
     SvgStream *s = qi_svg_stream(stream);
     if (!s) return E_INVALIDARG;
-    ElemPin ep(subtree ? elem_of_ref(subtree) : nullptr);
-    std::string xml;
+    tt::UnwindUndo s_undo(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((SvgStream *)p)->Release(); } });
+    auto *xml = new (std::nothrow) std::string();
+    if (!xml) { s_undo.end(); { tt::AppCall ac; s->Release(); } return E_OUTOFMEMORY; }
+    tt::UnwindUndo xml_undo(xml, [](void *p) { delete (std::string *)p; });
     HRESULT hr = S_OK;
     {
+        ElemPin ep(subtree ? elem_of_ref(subtree) : nullptr);
         FLock l(life->f);
         Elem *e = subtree ? ep.p : root;
         if (!e || e->life != life) hr = E_INVALIDARG;
-        else serialize(e, xml, true);
+        else serialize(e, *xml, true);
     }
-    if (FAILED(hr)) { { tt::AppCall ac; s->Release(); } return hr; }
-    {
+    if (SUCCEEDED(hr)) {
         tt::AppCall ac;
-        for (size_t o = 0; o < xml.size();) {
-            ULONG n = (ULONG)std::min(xml.size() - o, (size_t)1 << 30), put = 0;
-            hr = s->Write(xml.data() + o, n, &put);
+        for (size_t o = 0; o < xml->size();) {
+            ULONG n = (ULONG)std::min(xml->size() - o, (size_t)1 << 30), put = 0;
+            hr = s->Write(xml->data() + o, n, &put);
             if (FAILED(hr)) break;
             if (!put || put > n) { hr = E_FAIL; break; }   /* a stream that takes nothing would loop forever */
             o += put;
         }
-        s->Release();
     }
+    xml_undo.end();
+    delete xml;
+    s_undo.end();
+    { tt::AppCall ac; s->Release(); }
     return hr;
 }
 HRESULT WINAPI Doc::Deserialize(tt::IUnknown *stream, ID2D1SvgElement **subtree)
@@ -1662,10 +1673,17 @@ HRESULT WINAPI Doc::Deserialize(tt::IUnknown *stream, ID2D1SvgElement **subtree)
     if (!subtree || !tt_mem_writable(subtree, sizeof *subtree)) return E_POINTER;
     *subtree = nullptr;
     if (!stream) return E_INVALIDARG;
-    tt::TryBuf xml;
-    HRESULT hr = read_stream(stream, xml);
+    tt::UnwindUndo self_undo(static_cast<ID2D1SvgDocument *>(this), [](void *p) { ((ID2D1SvgDocument *)p)->Release(); });
+    AddRef();
+    struct SelfEnd { ID2D1SvgDocument *self; tt::UnwindUndo &u; ~SelfEnd() { u.end(); self->Release(); } } self_end{ static_cast<ID2D1SvgDocument *>(this), self_undo };
+    auto *xml = new (std::nothrow) tt::TryBuf();
+    if (!xml) return E_OUTOFMEMORY;
+    tt::UnwindUndo xml_undo(xml, [](void *p) { delete (tt::TryBuf *)p; });
+    HRESULT hr = read_stream(stream, *xml);
     Elem *e = nullptr;
-    if (SUCCEEDED(hr)) hr = parse_xml(life, xml.data(), xml.size(), &e);
+    if (SUCCEEDED(hr)) hr = parse_xml(life, xml->data(), xml->size(), &e);
+    xml_undo.end();
+    delete xml;
     if (SUCCEEDED(hr)) *subtree = e;
     return hr;
 }
@@ -1675,17 +1693,21 @@ HRESULT svg_create_document(Factory *f, tt::IUnknown *stream, D2D1_SIZE_F vp, tt
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!(vp.width > 0 && vp.height > 0) || !isfinite(vp.width) || !isfinite(vp.height)) return E_INVALIDARG;   /* Win11: {0,0} too */
-    tt::TryBuf xml;
-    HRESULT hr = stream ? read_stream(stream, xml) : S_OK;
-    if (FAILED(hr)) return hr;
+    auto *xml = new (std::nothrow) tt::TryBuf();
+    if (!xml) return E_OUTOFMEMORY;
+    tt::UnwindUndo xml_undo(xml, [](void *p) { delete (tt::TryBuf *)p; });
+    HRESULT hr = stream ? read_stream(stream, *xml) : S_OK;
+    if (FAILED(hr)) { xml_undo.end(); delete xml; return hr; }
     DocLife *life = new (std::nothrow) DocLife{ 1, nullptr, f };
     Doc *d = life ? new (std::nothrow) Doc(life, vp) : nullptr;
-    if (!d) { delete life; return E_OUTOFMEMORY; }
+    if (!d) { delete life; xml_undo.end(); delete xml; return E_OUTOFMEMORY; }
     factory_addref(f);
     Elem *root = nullptr;
     if (!stream && !(root = new (std::nothrow) Elem(d->life, "svg"))) hr = E_OUTOFMEMORY;
     else if (!stream) root->publish();
-    else if (stream && SUCCEEDED(hr = parse_xml(d->life, xml.data(), xml.size(), &root)) && root->tag != "svg") hr = E_INVALIDARG;
+    else if (stream && SUCCEEDED(hr = parse_xml(d->life, xml->data(), xml->size(), &root)) && root->tag != "svg") hr = E_INVALIDARG;
+    xml_undo.end();
+    delete xml;
     if (FAILED(hr)) { if (root) root->Release(); d->Release(); return hr; }
     d->root = root;
     d->publish();

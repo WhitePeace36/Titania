@@ -6,6 +6,7 @@
 #include "util/code_ptr.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
+#include "util/unwind_undo.h"
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -385,9 +386,30 @@ static bool value_ok(const Entry &e, const BYTE *v)
     }
     return true;
 }
+struct SelfPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
+        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
+    { if (u) u->AddRef(); }
+    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+struct AdoptPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit AdoptPin(tt::IUnknown *x)
+        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
+    {}
+    __attribute__((always_inline)) ~AdoptPin() { undo.end(); if (u) u->Release(); }
+    AdoptPin(const AdoptPin &) = delete;
+    AdoptPin &operator=(const AdoptPin &) = delete;
+};
 HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
 {
     if (!v || (n && !tt_mem_readable(v, n)) || n > 65536u) return E_INVALIDARG;
+    SelfPin self_pin(static_cast<ID2D1Effect *>(this));
     std::vector<BYTE> vcopy(v, v + n);
     tt::IUnknown *unk_in = nullptr;
     {
@@ -429,6 +451,7 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
 }
 void Effect::SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate)
 {
+    SelfPin self_pin(static_cast<ID2D1Effect *>(this));
     /* Validate/unwrap and AddRef off FLock so delegating COM wrappers never deadlock or fail on t_flock_factory. */
     ID2D1Image *next = img ? image_retain_or_qi(img) : nullptr;
     if (img && !next) return;
@@ -447,6 +470,7 @@ void Effect::SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate)
 }
 HRESULT Effect::SetInputCount(UINT32 n)
 {
+    SelfPin self_pin(static_cast<ID2D1Effect *>(this));
     std::vector<ID2D1Image *> gone;
     {
         FLock l(dev->factory);
@@ -1092,6 +1116,7 @@ public:
     HRESULT WINAPI SetResourceTexture(UINT32 idx, ID2D1ResourceTexture *tex) override
     {
         if (idx >= 16u) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1DrawInfo *>(this));
         ID2D1ResourceTexture *nt = nullptr;
         if (tex) {
             if (!safe_com_vtable(tex)) return E_INVALIDARG;
@@ -1130,6 +1155,7 @@ public:
                                        const D2D1_VERTEX_RANGE_ *range, const GUID *shader) override
     {
         if (opts > 7u) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1DrawInfo *>(this));
         D2D1_BLEND_DESC_ b_local{};
         D2D1_VERTEX_RANGE_ r_local{};
         GUID s_local{};
@@ -1206,6 +1232,7 @@ public:
     HRESULT WINAPI SetResourceTexture(UINT32 idx, ID2D1ResourceTexture *tex) override
     {
         if (idx >= 16u) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1ComputeInfo *>(this));
         ID2D1ResourceTexture *nt = nullptr;
         if (tex) {
             if (!safe_com_vtable(tex)) return E_INVALIDARG;
@@ -1361,6 +1388,7 @@ public:
     HRESULT WINAPI SetSingleTransformNode(tt::IUnknown *u) override
     {
         if (!safe_com_vtable(u)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         ID2D1TransformNode_ *tn = nullptr;
         UINT32 n_in = 0;
         HRESULT hr;
@@ -1390,6 +1418,7 @@ public:
     HRESULT WINAPI AddNode(tt::IUnknown *u) override
     {
         if (!safe_com_vtable(u)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         {
             tt::ScopedLock l(mu_);
             if (single_) return E_INVALIDARG;
@@ -1425,6 +1454,7 @@ public:
     {
         if (!u) return E_INVALIDARG;
         if (!safe_com_vtable(u)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         ID2D1TransformNode_ *tn = nullptr;
         HRESULT hr;
         { tt::AppCall ac; hr = u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn); }
@@ -1450,6 +1480,7 @@ public:
     HRESULT WINAPI SetOutputNode(tt::IUnknown *u) override
     {
         if (!safe_com_vtable(u)) return (HRESULT)0x80070490u;
+        SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         ID2D1TransformNode_ *tn = nullptr;
         HRESULT hr;
         { tt::AppCall ac; hr = u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn); }
@@ -1472,6 +1503,7 @@ public:
     }
     HRESULT WINAPI ConnectNode(tt::IUnknown *from, tt::IUnknown *to, UINT32 idx) override
     {
+        SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         ID2D1TransformNode_ *fn = nullptr, *tn = nullptr;
         if (!has_node(from, &fn)) return (HRESULT)0x80070490u;
         if (!has_node(to, &tn)) { { tt::AppCall ac; fn->Release(); } return (HRESULT)0x80070490u; }
@@ -1486,6 +1518,7 @@ public:
     }
     HRESULT WINAPI ConnectToEffectInput(UINT32 eff_idx, tt::IUnknown *u, UINT32 node_idx) override
     {
+        SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         ID2D1TransformNode_ *tn = nullptr;
         if (!has_node(u, &tn)) return (HRESULT)0x80070490u;
         UINT32 cnt = 0;
@@ -1497,7 +1530,7 @@ public:
         if (eff_idx >= input_count_ || node_idx >= cnt) return E_INVALIDARG;
         return S_OK;
     }
-    void WINAPI Clear() override { clear_nodes(); }
+    void WINAPI Clear() override { SelfPin self_pin(static_cast<ID2D1TransformGraph_ *>(this)); clear_nodes(); }
     HRESULT WINAPI SetPassthroughGraph(UINT32 idx) override
     {
         if (idx >= input_count_) return E_INVALIDARG;
@@ -1915,6 +1948,7 @@ public:
     }
     UINT32 WINAPI GetValueSize(UINT32 i) override
     {
+        SelfPin self_pin(static_cast<ID2D1Effect *>(this));
         if (i < own) {
             const CustomProp &cp = desc->props[i];
             if ((cp.type == T_BLOB || cp.type == T_STRING) && cp.get_fn) {
@@ -1933,6 +1967,7 @@ public:
     HRESULT WINAPI SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n) override
     {
         if (!v || (n && !tt_mem_readable(v, n))) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1Effect *>(this));
         if (i < own) {
             const CustomProp &cp = desc->props[i];
             if (type != T_UNKNOWN && type != cp.type) return E_INVALIDARG;
@@ -1998,6 +2033,7 @@ public:
     HRESULT WINAPI GetValue(UINT32 i, UINT32 type, BYTE *v, UINT32 n) override
     {
         if (!v || (n && !tt_mem_writable(v, n))) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1Effect *>(this));
         if (i < own) {
             const CustomProp &cp = desc->props[i];
             if (type != T_UNKNOWN && type != cp.type) { memset(v, 0, n); return E_INVALIDARG; }
@@ -2061,6 +2097,7 @@ public:
     }
     void WINAPI SetInput(UINT32 i, ID2D1Image *img, BOOL) override
     {
+        SelfPin self_pin(static_cast<ID2D1Effect *>(this));
         std::shared_ptr<ImgRef> nr;
         if (img) {
             if (!tt_probe_com_iface(img, 3, true)) return;
@@ -2079,6 +2116,7 @@ public:
     {
         if (n < desc->min_inputs || n > desc->max_inputs) return E_INVALIDARG;
         if (n > 65536) return E_OUTOFMEMORY;
+        SelfPin self_pin(static_cast<ID2D1Effect *>(this));
         std::vector<std::shared_ptr<ImgRef>> gone;
         TransformGraphImpl *ng = new (std::nothrow) TransformGraphImpl(dev, n);
         if (!ng) return E_OUTOFMEMORY;
@@ -2100,6 +2138,7 @@ public:
     void WINAPI GetInput(UINT32 i, ID2D1Image **img) override
     {
         if (!img || !tt_mem_writable(img, sizeof(*img))) return;
+        SelfPin self_pin(static_cast<ID2D1Effect *>(this));
         std::shared_ptr<ImgRef> ref;
         {
             FLock l(dev->factory);
@@ -2403,10 +2442,12 @@ static HRESULT custom_input_rectl(const EffectHost &h, ID2D1Image *img, D2D1_REC
 
 HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *out)
 {
-    tt::ComPtr<CustomEffect> ce(custom_effect_pin(o));
-    if (!ce || !out) return E_INVALIDARG;
+    CustomEffect *ce = custom_effect_pin(o);
+    if (!ce) return E_INVALIDARG;
+    AdoptPin ce_pin(static_cast<ID2D1Effect *>(ce));
+    if (!out) return E_INVALIDARG;
     if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
-    EffectCycleGuard cg(tl_ce_bounds, ce_bounds_cut, ce.get());
+    EffectCycleGuard cg(tl_ce_bounds, ce_bounds_cut, ce);
     if (!cg.ok) return D2DERR_CYCLIC_GRAPH;
     UINT32 pending = 0;
     {
@@ -2472,11 +2513,12 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
 HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnknown *o, D2D1_POINT_2F offset,
                            const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite)
 {
-    tt::ComPtr<CustomEffect> ce(custom_effect_pin(o));
+    CustomEffect *ce = custom_effect_pin(o);
     if (!ce) return E_INVALIDARG;
+    AdoptPin ce_pin(static_cast<ID2D1Effect *>(ce));
     if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
     if (ce->dev->dev != h.dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
-    EffectCycleGuard cg(tl_ce_draw, ce_draw_cut, ce.get());
+    EffectCycleGuard cg(tl_ce_draw, ce_draw_cut, ce);
     if (!cg.ok) return D2DERR_CYCLIC_GRAPH;
     UINT32 pending = 0;
     {
@@ -2639,8 +2681,9 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
 
 HRESULT custom_effect_invalidate(const EffectHost &h, tt::IUnknown *o, UINT32 input, const D2D1_RECT_F &r)
 {
-    tt::ComPtr<CustomEffect> ce(custom_effect_pin(o));
+    CustomEffect *ce = custom_effect_pin(o);
     if (!ce) return E_INVALIDARG;
+    AdoptPin ce_pin(static_cast<ID2D1Effect *>(ce));
     if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
     std::shared_ptr<TransformGraphImpl::NodeRef> node_ref;
     {
@@ -2674,8 +2717,10 @@ HRESULT custom_effect_invalidate(const EffectHost &h, tt::IUnknown *o, UINT32 in
 
 HRESULT custom_effect_dirty(const EffectHost &h, tt::IUnknown *o, std::vector<D2D1_RECT_F> *out)
 {
-    tt::ComPtr<CustomEffect> ce(custom_effect_pin(o));
-    if (!ce || !out) return E_INVALIDARG;
+    CustomEffect *ce = custom_effect_pin(o);
+    if (!ce) return E_INVALIDARG;
+    AdoptPin ce_pin(static_cast<ID2D1Effect *>(ce));
+    if (!out) return E_INVALIDARG;
     if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
     bool all = false;
     {
@@ -2694,8 +2739,9 @@ HRESULT custom_effect_dirty(const EffectHost &h, tt::IUnknown *o, std::vector<D2
 
 HRESULT custom_effect_required(const EffectHost &h, tt::IUnknown *o, const D2D1_RECT_F &region, const EffectInput *in, D2D1_RECT_F *out, UINT32 n)
 {
-    tt::ComPtr<CustomEffect> ce(custom_effect_pin(o));
+    CustomEffect *ce = custom_effect_pin(o);
     if (!ce) return E_INVALIDARG;
+    AdoptPin ce_pin(static_cast<ID2D1Effect *>(ce));
     if (ce->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
     std::shared_ptr<TransformGraphImpl::NodeRef> node_ref;
     {

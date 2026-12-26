@@ -7,6 +7,7 @@
  */
 #include "d2d1_internal.h"
 #include "util/guest_array.h"
+#include "util/unwind_undo.h"
 #include <algorithm>
 #include <float.h>
 #include <new>
@@ -865,6 +866,16 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
 }
 
 namespace {
+struct SelfPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
+        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
+    { if (u) u->AddRef(); }
+    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
 static void emit_path(const Path &path, const Mat *xf, bool lines_only, float tol, ID2D1SimplifiedGeometrySink *sink, bool widen_fill = false)
 {
     Mat m = xf ? *xf : IDENTITY;
@@ -1039,6 +1050,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (rel_ok) *rel = D2D1_GEOMETRY_RELATION_UNKNOWN;
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!rel_ok) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
         Filled a, b;
         HRESULT hr = other_area(g, xf, tol, b);
         if (FAILED(hr)) return hr;
@@ -1051,6 +1063,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         Mat m;
         if (!sink || option > 1 || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
         emit_path(core.path, &m, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
         return S_OK;
     }
@@ -1060,6 +1073,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         Mat m;
         if (!sink || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 5, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
         Filled a;
         std::vector<D2D1_TRIANGLE> t;
         area(core, &m, tol, a);
@@ -1074,6 +1088,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         core.sync();
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink || mode > D2D1_COMBINE_MODE_EXCLUDE || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
         Filled a, b;
         std::vector<Poly> loops;
         HRESULT hr = other_area(g, xf, tol, b);
@@ -1090,6 +1105,7 @@ template <class D, class I> struct Geom : Com<D, I> {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         Mat m;
         if (!sink || !read_xf(xf, &m) || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
         Filled a;
         std::vector<Poly> loops;
         area(core, &m, tol, a);
@@ -1173,6 +1189,7 @@ template <class D, class I> struct Geom : Com<D, I> {
     HRESULT WINAPI Widen(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
         if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
         std::vector<Poly> polys;
         HRESULT hr = widened(width, style, xf, tol, polys);
         if (FAILED(hr)) return hr;
@@ -1436,6 +1453,7 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
     {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
         if (!sink || !tt_probe_com_iface(sink, 10, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<ID2D1Geometry *>(this));
         emit_path(core.path, nullptr, false, 0, sink);
         return S_OK;
     }

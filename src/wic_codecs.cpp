@@ -55,6 +55,16 @@ static HRESULT copy_ascii(const char *s, UINT cch, WCHAR *out, UINT *actual)
 /* ===================================================================== property bags */
 static_assert(sizeof(VARIANT_) == sizeof(VARIANT));
 namespace {
+struct SelfPin {
+    tt::IUnknown *u;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit SelfPin(tt::IUnknown *x)
+        : u(x), undo(x, [](void *p) { if (p) ((tt::IUnknown *)p)->Release(); })
+    { if (u) u->AddRef(); }
+    __attribute__((always_inline)) ~SelfPin() { undo.end(); if (u) u->Release(); }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
 class PropBag final : public tt::Com<PropBag, IPropertyBag2_> {
 public:
     struct Prop { std::u16string name; USHORT vt; PROPVARIANT v; };
@@ -334,6 +344,7 @@ public:
     HRESULT WINAPI QueryCapability(IStream_ *s, DWORD *caps) override
     {
         if (!tt_probe_com_iface(s, 6, true) || !caps) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICBitmapDecoder_ *>(this));
         {
             tt::ScopedLock l(lock);
             if (init) return WINCODEC_ERR_WRONGSTATE;
@@ -348,10 +359,12 @@ public:
             *caps = 0;
             return S_OK;
         }
-        std::shared_ptr<wic_bytes> tmp;
-        hr = wic_stream_bytes(s, tmp, true);
+        auto *tmp = new (std::nothrow) std::shared_ptr<wic_bytes>();
+        if (!tmp) return E_OUTOFMEMORY;
+        tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete (std::shared_ptr<wic_bytes> *)p; });
+        hr = wic_stream_bytes(s, *tmp, true);
         { tt::AppCall app; s->Seek((int64_t)saved, 0, &np); }
-        if (FAILED(hr)) { *caps = 0; return S_OK; }
+        if (FAILED(hr)) { tmp_undo.end(); delete tmp; *caps = 0; return S_OK; }
         DWORD out_caps = 0;
         bool raced = false;
         bool adopted = false;
@@ -361,7 +374,7 @@ public:
             if (init) {
                 raced = true;
             } else {
-                be->data = std::move(tmp);
+                be->data = std::move(*tmp);
                 be->frames.clear();
                 be->active_frame = 0;
                 hr = be->parse();
@@ -376,6 +389,8 @@ public:
                 }
             }
         }
+        tmp_undo.end();
+        delete tmp;
         if (!adopted) { tt::AppCall app; s->Release(); }
         if (raced) return WINCODEC_ERR_WRONGSTATE;
         if (FAILED(hr)) { *caps = 0; return S_OK; }
@@ -386,13 +401,16 @@ public:
     {
         (void)opt;
         if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
+        SelfPin self_pin(static_cast<IWICBitmapDecoder_ *>(this));
         {
             tt::ScopedLock l(lock);
             if (init) return WINCODEC_ERR_WRONGSTATE;
         }
-        std::shared_ptr<wic_bytes> tmp;
-        HRESULT hr = wic_stream_bytes(s, tmp);
-        if (FAILED(hr)) return hr;
+        auto *tmp = new (std::nothrow) std::shared_ptr<wic_bytes>();
+        if (!tmp) return E_OUTOFMEMORY;
+        tt::UnwindUndo tmp_undo(tmp, [](void *p) { delete (std::shared_ptr<wic_bytes> *)p; });
+        HRESULT hr = wic_stream_bytes(s, *tmp);
+        if (FAILED(hr)) { tmp_undo.end(); delete tmp; return hr; }
         bool adopted = false;
         { tt::AppCall app; s->AddRef(); }
         {
@@ -400,7 +418,7 @@ public:
             if (init) {
                 hr = WINCODEC_ERR_WRONGSTATE;
             } else {
-                be->data = std::move(tmp);
+                be->data = std::move(*tmp);
                 be->frames.clear();
                 be->active_frame = 0;
                 hr = be->parse();
@@ -414,6 +432,8 @@ public:
                 }
             }
         }
+        tmp_undo.end();
+        delete tmp;
         if (!adopted) { tt::AppCall app; s->Release(); }
         if (FAILED(hr)) return hr;
         uint64_t np = 0;
@@ -1131,6 +1151,7 @@ public:
         if (n < 3 || p[0] != 0xff || p[1] != 0xd8) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         if (!tj_load()) return WINCODEC_ERR_COMPONENTNOTFOUND;
         void *h = tj.initd();
+        if (!h) return E_OUTOFMEMORY;
         int w, hh, sub, cs;
         int r = tj.header3(h, p, (unsigned long)n, &w, &hh, &sub, &cs);
         tj.destroy(h);
@@ -1192,6 +1213,7 @@ public:
         const wic_frame_info &f = frames[0];
         if (stride > INT32_MAX) return E_INVALIDARG;
         void *h = tj.initd();
+        if (!h) return E_OUTOFMEMORY;
         int r = tj.decompress2(h, data->p, (unsigned long)data->n, dst, (int)f.w, (int)stride, (int)f.h, (int)f.aux[0], 0);
         tj.destroy(h);
         if (r) return WINCODEC_ERR_BADIMAGE;
@@ -1404,6 +1426,7 @@ public:
         if (!tt_probe_com_iface(p, 10, true)) return E_INVALIDARG;
         if (!f->initialized) return WINCODEC_ERR_NOTINITIALIZED;
         if (f->committed) return WINCODEC_ERR_WRONGSTATE;
+        SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(this));
         UINT cnt = 0;
         HRESULT phr;
         { tt::AppCall app; phr = p->GetColorCount(&cnt); }
@@ -1444,6 +1467,7 @@ public:
     {
         if (!tt_probe_com_iface(s, 8, true)) return E_INVALIDARG;
         if (!f->initialized || f->committed) return WINCODEC_ERR_WRONGSTATE;
+        SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(this));
         HRESULT hr;
         UINT sw, sh;
         { tt::AppCall app; hr = s->GetSize(&sw, &sh); }
@@ -1505,8 +1529,10 @@ public:
             if (FAILED(hr)) return hr == WINCODEC_ERR_UNSUPPORTEDOPERATION ? WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT : hr;
         }
         if (f->dx == 96 && f->dy == 96) {
+            tt::UnwindUndo px_undo(px.p, free);
             double x, y; HRESULT rhr;
             { tt::AppCall app; rhr = s->GetResolution(&x, &y); }
+            px_undo.end();
             if (rhr == S_OK && isfinite(x) && isfinite(y) && x > 0 && y > 0) { f->dx = x; f->dy = y; }
         }
         return WritePixels(h, st, (UINT)px.n, px.p);
@@ -1626,6 +1652,7 @@ public:
             if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
             if (stream) return WINCODEC_ERR_WRONGSTATE;
             if (cache != 2u /* WICBitmapEncoderNoCache */) { dds_bad_init = true; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
+            SelfPin self_pin(static_cast<IWICBitmapEncoder_ *>(this));
             { tt::AppCall app; s->AddRef(); }
             stream = s;
             return S_OK;
@@ -1633,6 +1660,7 @@ public:
         (void)cache;
         if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
         if (stream) return WINCODEC_ERR_WRONGSTATE;
+        SelfPin self_pin(static_cast<IWICBitmapEncoder_ *>(this));
         { tt::AppCall app; s->AddRef(); }
         stream = s;
         return S_OK;
@@ -1648,6 +1676,7 @@ public:
     {
         if (!tt_probe_com_iface(p, 10, true)) return E_INVALIDARG;
         if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
+        SelfPin self_pin(static_cast<IWICBitmapEncoder_ *>(this));
         if (*codec->container == GUID_ContainerFormatGif) {
             global_pal = wic_palette_get(p);
             has_global_pal = !global_pal.empty();
@@ -1694,19 +1723,27 @@ public:
         if (frames.empty()) return WINCODEC_ERR_FRAMEMISSING;
         /* a frame not committed: wrong state (Win11 26100); one committed without a size has nothing to write */
         for (const auto &fr : frames) if (!fr->committed || !fr->w || !fr->pf || !fr->px.p) return WINCODEC_ERR_WRONGSTATE;
+        SelfPin self_pin(static_cast<IWICBitmapEncoder_ *>(this));
         if (is_dds()) {
             wic_buf dds_out;
             HRESULT hr = dds_write_all(dds_out);
             if (FAILED(hr)) return hr;
-            if (FAILED(hr = wic_stream_write(stream, dds_out.p, dds_out.n))) return hr;
+            tt::UnwindUndo dds_undo(dds_out.p, free);
+            hr = wic_stream_write(stream, dds_out.p, dds_out.n);
+            dds_undo.end();
+            if (FAILED(hr)) return hr;
             committed = true;
             return S_OK;
         }
-        tt::TryBuf out;
-        HRESULT hr = kind->write_multi ? kind->write_multi(out, frames, global_pal) : kind->write(out, *frames[0]);
+        auto *out = new (std::nothrow) tt::TryBuf();
+        if (!out) return E_OUTOFMEMORY;
+        tt::UnwindUndo out_undo(out, [](void *p) { delete (tt::TryBuf *)p; });
+        HRESULT hr = kind->write_multi ? kind->write_multi(*out, frames, global_pal) : kind->write(*out, *frames[0]);
+        if (SUCCEEDED(hr)) hr = wic_stream_write(stream, (const BYTE *)out->data(), out->size());
+        if (SUCCEEDED(hr) && *codec->container == GUID_ContainerFormatBmp) { uint64_t np = 0; tt::AppCall app; stream->Seek(0, 0, &np); }
+        out_undo.end();
+        delete out;
         if (FAILED(hr)) return hr;
-        if (FAILED(hr = wic_stream_write(stream, (const BYTE *)out.data(), out.size()))) return hr;
-        if (*codec->container == GUID_ContainerFormatBmp) { uint64_t np = 0; tt::AppCall app; stream->Seek(0, 0, &np); }
         committed = true;
         return S_OK;
     }
@@ -1801,6 +1838,7 @@ const EncKind *FrameEncode::kind() const { return enc->kind; }
 HRESULT WINAPI FrameEncode::Initialize(IPropertyBag2_ *opts)
 {
     if (f->initialized) return WINCODEC_ERR_WRONGSTATE;
+    SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(this));
     if (opts) {
         if (!tt_probe_com_iface(opts, 4, true)) return E_INVALIDARG;
         double q = bag_num(opts, "ImageQuality", 0.9);
@@ -1851,24 +1889,29 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetReaderByIndex(UINT i, IWICMetadataRead
     if (!r) return E_INVALIDARG;
     *r = nullptr;
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
-    { tt::AppCall app; fe->f->meta_writers[i]->AddRef(); }
-    *r = fe->f->meta_writers[i];
+    SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
+    IWICMetadataWriter_ *w = fe->f->meta_writers[i];
+    { tt::AppCall app; w->AddRef(); }
+    *r = w;
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
 {
     if (!e) return E_INVALIDARG;
     *e = nullptr;
+    SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     BlockWriterEnum *en = new (std::nothrow) BlockWriterEnum();
     if (!en) return E_OUTOFMEMORY;
-    en->items.reserve(fe->f->meta_writers.size());
-    for (auto *w : fe->f->meta_writers) { { tt::AppCall app; w->AddRef(); } en->items.push_back(w); }
+    std::vector<IWICMetadataWriter_ *> snap = fe->f->meta_writers;
+    en->items.reserve(snap.size());
+    for (auto *w : snap) { { tt::AppCall app; w->AddRef(); } en->items.push_back(w); }
     *e = en;
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlockReader_ *r)
 {
     if (!tt_probe_com_slots(r, { 3, 4, 5 })) return E_INVALIDARG;
+    SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     UINT n = 0;
     HRESULT hr;
     { tt::AppCall app; hr = r->GetCount(&n); }
@@ -1908,14 +1951,17 @@ HRESULT WINAPI FrameEncodeBlockWriter::GetWriterByIndex(UINT i, IWICMetadataWrit
     if (!w) return E_INVALIDARG;
     *w = nullptr;
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
-    { tt::AppCall app; fe->f->meta_writers[i]->AddRef(); }
-    *w = fe->f->meta_writers[i];
+    SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
+    IWICMetadataWriter_ *cur = fe->f->meta_writers[i];
+    { tt::AppCall app; cur->AddRef(); }
+    *w = cur;
     return S_OK;
 }
 HRESULT WINAPI FrameEncodeBlockWriter::AddWriter(IWICMetadataWriter_ *w)
 {
     if (!tt_probe_com_slots(w, { 3, 5, 6, 7, 9, 11 })) return E_INVALIDARG;
     if (fe->f->meta_writers.size() >= kMaxMetaBlocks) return E_OUTOFMEMORY;
+    SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     { tt::AppCall app; w->AddRef(); }
     fe->f->meta_writers.push_back(w);
     return S_OK;
@@ -1923,7 +1969,9 @@ HRESULT WINAPI FrameEncodeBlockWriter::AddWriter(IWICMetadataWriter_ *w)
 HRESULT WINAPI FrameEncodeBlockWriter::SetWriterByIndex(UINT i, IWICMetadataWriter_ *w)
 {
     if (!tt_probe_com_slots(w, { 3, 5, 6, 7, 9, 11 }) || i >= fe->f->meta_writers.size()) return E_INVALIDARG;
+    SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     { tt::AppCall app; w->AddRef(); }
+    if (i >= fe->f->meta_writers.size()) { tt::com_release_safe(w); return E_INVALIDARG; }
     IWICMetadataWriter_ *old = fe->f->meta_writers[i];
     fe->f->meta_writers[i] = w;
     tt::com_release_safe(old);
@@ -1932,6 +1980,7 @@ HRESULT WINAPI FrameEncodeBlockWriter::SetWriterByIndex(UINT i, IWICMetadataWrit
 HRESULT WINAPI FrameEncodeBlockWriter::RemoveWriterByIndex(UINT i)
 {
     if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
+    SelfPin self_pin(static_cast<IWICBitmapFrameEncode_ *>(fe));
     IWICMetadataWriter_ *old = fe->f->meta_writers[i];
     fe->f->meta_writers.erase(fe->f->meta_writers.begin() + i);
     tt::com_release_safe(old);
@@ -2039,7 +2088,7 @@ static HRESULT png_write(tt::TryBuf &out, EncFrame &f)
         for (auto &it : items) {
             const std::u16string &n = it.first;
             std::u16string pre = u"/tEXt/{str=";
-            if (n.size() > pre.size() + 1 && n.compare(0, pre.size(), pre) == 0 && n.back() == u'}' && it.second.vt == VT_LPSTR) {
+            if (n.size() > pre.size() + 1 && n.compare(0, pre.size(), pre) == 0 && n.back() == u'}' && it.second.vt == VT_LPSTR && it.second.pwszVal != nullptr) {
                 std::string key; for (size_t k = pre.size(); k + 1 < n.size(); k++) key += (char)n[k];
                 strs.push_back(key); strs.push_back((const char *)it.second.pwszVal);
             } else if (ieq16(n, u"/sRGB/RenderingIntent") && it.second.vt == VT_UI1) {
@@ -2157,6 +2206,7 @@ static HRESULT jpeg_write(tt::TryBuf &out, EncFrame &f)
     switch ((int)bag_num(f.bag, "JpegYCrCbSubsampling", 0)) { case 2: sub = TJSAMP_422; break; case 3: sub = TJSAMP_444; break; case 4: sub = TJSAMP_440; break; }
     if (pf == TJPF_GRAY) sub = TJSAMP_GRAY;
     void *h = tj.initc();
+    if (!h) return E_OUTOFMEMORY;
     unsigned char *buf = nullptr; unsigned long len = 0;
     int r = tj.compress2(h, f.px.p, (int)f.w, (int)f.stride, (int)f.h, pf, &buf, &len, sub, q, 0);
     tj.destroy(h);
