@@ -38,6 +38,7 @@ static int fails;
 static WORD srv_port;
 static SOCKET srv_sock = INVALID_SOCKET;
 static volatile LONG srv_stop;
+static HANDLE srv_early_ev;
 
 static int recv_exact(SOCKET s, char *buf, int want)
 {
@@ -138,6 +139,24 @@ static DWORD WINAPI srv_client(void *arg)
         line = eol;
     }
 
+    /* Early 413 response with body, without reading request body or closing socket immediately */
+    if (!strcmp(path, "/early-413")) {
+        const char *eb = "payload-too-large-early";
+        char rh[256];
+        int rhl = snprintf(rh, sizeof rh,
+                           "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: %u\r\nConnection: close\r\n\r\n%s",
+                           (unsigned)strlen(eb), eb);
+        send(c, rh, rhl, 0);
+        if (srv_early_ev) SetEvent(srv_early_ev);
+        /* Hold socket open briefly so client stops uploading on its own via ReceiveResponse/HttpEndRequest */
+        char sink[64];
+        DWORD hold = 400;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&hold, sizeof hold);
+        recv(c, sink, sizeof sink, 0);
+        closesocket(c);
+        return 0;
+    }
+
     char body[4096];
     int blen = 0;
     int body_ok = 1;
@@ -215,6 +234,8 @@ static int start_server(void)
     int sal = sizeof sa;
     if (getsockname(srv_sock, (struct sockaddr *)&sa, &sal)) return 0;
     srv_port = ntohs(sa.sin_port);
+    srv_early_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!srv_early_ev) return 0;
     HANDLE th = CreateThread(NULL, 0, srv_accept, NULL, 0, NULL);
     if (!th) return 0;
     CloseHandle(th);
@@ -590,6 +611,74 @@ static void test_premature_end_no_hang(void)
     InternetCloseHandle(s);
 }
 
+/* ---- 6. Early 413 + short upload preserves status 413 and full response body (review finding #1) ---- */
+static void test_early_413_short_upload(void)
+{
+    /* WinHTTP: Content-Length: 1000, send first piece so server replies 413, send second piece so libcurl
+     * pumps POLLIN and receives the 413 headers+body, then stop early and call WinHttpReceiveResponse. */
+    {
+        ResetEvent(srv_early_ev);
+        void *s = WinHttpOpen(L"t", 1, NULL, NULL, 0);
+        void *c = WinHttpConnect(s, L"127.0.0.1", srv_port, 0);
+        void *r = WinHttpOpenRequest(c, L"POST", L"/early-413", NULL, NULL, NULL, 0);
+        WinHttpSetTimeouts(r, 2000, 2000, 2000, 3000);
+        CHECK(WinHttpAddRequestHeaders(r, L"Content-Length: 1000", (DWORD)-1, 0x20000000u), "early413 wh: hdr");
+        CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0), "early413 wh: send");
+        DWORD w = 0;
+        CHECK(WinHttpWriteData(r, "0123456789abcdef", 16, &w) && w == 16, "early413 wh: write1");
+        CHECK(WaitForSingleObject(srv_early_ev, 2000) == WAIT_OBJECT_0, "early413 wh: server sent 413");
+        CHECK(WinHttpWriteData(r, "fedcba9876543210", 16, &w) && w == 16, "early413 wh: write2");
+        Sleep(30); /* let xfer thread run multi_perform and parse 413 before upload_eof */
+        CHECK(WinHttpReceiveResponse(r, NULL), "early413 wh: ReceiveResponse gle=%lu", GetLastError());
+        DWORD st = 0, stsz = sizeof st;
+        CHECK(WinHttpQueryHeaders(r, 19 | 0x20000000u, NULL, &st, &stsz, NULL) && st == 413,
+              "early413 wh: status=%lu gle=%lu", st, GetLastError());
+        char resp[128] = "";
+        DWORD rlen = 0;
+        wh_read_all(r, resp, sizeof resp, &rlen);
+        CHECK(!strcmp(resp, "payload-too-large-early"), "early413 wh: body='%s' gle=%lu", resp, GetLastError());
+        WinHttpCloseHandle(r);
+        WinHttpCloseHandle(c);
+        WinHttpCloseHandle(s);
+    }
+
+    /* WinINet: Content-Length: 1000, send two small pieces around early 413, call HttpEndRequestA without rest */
+    {
+        ResetEvent(srv_early_ev);
+        HINTERNET s = InternetOpenA("t", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+        HINTERNET c = InternetConnectA(s, "127.0.0.1", srv_port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+        HINTERNET r = HttpOpenRequestA(c, "POST", "/early-413", NULL, NULL, NULL, INTERNET_FLAG_NO_CACHE_WRITE, 0);
+        DWORD to = 3000;
+        InternetSetOptionA(r, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof to);
+        InternetSetOptionA(r, INTERNET_OPTION_SEND_TIMEOUT, &to, sizeof to);
+        INTERNET_BUFFERSA ib;
+        memset(&ib, 0, sizeof ib);
+        ib.dwStructSize = sizeof ib;
+        ib.lpcszHeader = "Content-Length: 1000\r\n";
+        ib.dwHeadersLength = (DWORD)strlen(ib.lpcszHeader);
+        ib.dwBufferTotal = 0;
+        CHECK(HttpSendRequestExA(r, &ib, NULL, 0, 0), "early413 inet: send_ex gle=%lu", GetLastError());
+        DWORD w = 0;
+        CHECK(InternetWriteFile(r, "0123456789abcdef", 16, &w) && w == 16, "early413 inet: write1");
+        CHECK(WaitForSingleObject(srv_early_ev, 2000) == WAIT_OBJECT_0, "early413 inet: server sent 413");
+        CHECK(InternetWriteFile(r, "fedcba9876543210", 16, &w) && w == 16, "early413 inet: write2");
+        Sleep(30);
+        CHECK(HttpEndRequestA(r, NULL, 0, 0), "early413 inet: EndRequest gle=%lu", GetLastError());
+        DWORD st = 0, stsz = sizeof st;
+        CHECK(HttpQueryInfoA(r, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &st, &stsz, NULL) && st == 413,
+              "early413 inet: status=%lu gle=%lu", st, GetLastError());
+        char resp[128] = "";
+        DWORD tot = 0, got = 0;
+        while (tot + 1 < sizeof resp && InternetReadFile(r, resp + tot, (DWORD)(sizeof(resp) - 1 - tot), &got) && got)
+            tot += got;
+        resp[tot] = 0;
+        CHECK(!strcmp(resp, "payload-too-large-early"), "early413 inet: body='%s' gle=%lu", resp, GetLastError());
+        InternetCloseHandle(r);
+        InternetCloseHandle(c);
+        InternetCloseHandle(s);
+    }
+}
+
 int main(void)
 {
     if (!start_server()) {
@@ -636,8 +725,12 @@ int main(void)
     /* 6. Premature ReceiveResponse / HttpEndRequest safety */
     test_premature_end_no_hang();
 
+    /* 7. Early 413 + short upload preserves status and body */
+    test_early_413_short_upload();
+
     srv_stop = 1;
     closesocket(srv_sock);
+    if (srv_early_ev) CloseHandle(srv_early_ev);
     WSACleanup();
 
     if (fails) {

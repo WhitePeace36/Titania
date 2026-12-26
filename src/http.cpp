@@ -1217,7 +1217,10 @@ size_t on_upload(char *p, size_t sz, size_t n, void *u)
     if (r->cancel) { pthread_mutex_unlock(&r->mu); return CURL_READFUNC_ABORT; }
     size_t k = r->up.size() - r->up_pos;
     if (!k && !r->chunked_upload && r->upload_eof && r->up_sent < r->upload_total) {
-        if (r->err == TT_HTTP_OK && !r->headers_done) r->err = TT_HTTP_RESET;
+        if (r->err == TT_HTTP_OK) {
+            if (r->headers_done) r->cut_short = true;
+            else r->err = TT_HTTP_RESET;
+        }
         pthread_mutex_unlock(&r->mu);
         return CURL_READFUNC_ABORT;
     }
@@ -1435,7 +1438,7 @@ tt_http_err map_error(CURLcode c, tt_http_req *r)
 {
     if (r->cancel) return TT_HTTP_CANCELLED;
     if (r->timed_out) return TT_HTTP_TIMEOUT;
-    if (c == CURLE_WRITE_ERROR && r->err == TT_HTTP_OK && r->cut_short) return TT_HTTP_OK;
+    if ((c == CURLE_WRITE_ERROR || c == CURLE_ABORTED_BY_CALLBACK) && r->err == TT_HTTP_OK && r->cut_short) return TT_HTTP_OK;
     if ((c == CURLE_WRITE_ERROR || c == CURLE_ABORTED_BY_CALLBACK) && r->err != TT_HTTP_OK) return r->err;
     switch (c) {
     case CURLE_OK: return TT_HTTP_OK;
