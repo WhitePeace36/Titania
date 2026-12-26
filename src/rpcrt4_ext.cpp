@@ -908,34 +908,31 @@ static WINAPI LONG tt_RpcErrorLoadErrorInfo(void *blob, SIZE_T blob_size, RPC_ER
     if (!blob || blob_size < 8 || !h ||
         !tt_mem_readable(blob, blob_size) || !tt_mem_writable(h, sizeof(*h)))
         return RPC_S_INVALID_ARG;
-    const uint8_t *p = (const uint8_t *)blob, *end = p + blob_size;
-    auto rd_u32 = [&](const uint8_t *&cur, uint32_t *v) -> bool {
-        if ((size_t)(end - cur) < 4) return false;
-        memcpy(v, cur, 4); cur += 4; return true;
+    std::unique_ptr<uint8_t[]> copy(new (std::nothrow) uint8_t[blob_size]);
+    if (!copy) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    if (!tt_peek_copy(copy.get(), blob, blob_size)) return RPC_S_INVALID_ARG;
+    const uint8_t *p = copy.get(), *end = p + blob_size;
+    auto rd_u32 = [&](uint32_t *v) -> bool {
+        if ((size_t)(end - p) < 4) return false;
+        memcpy(v, p, 4); p += 4; return true;
     };
-    auto rd_u16 = [&](const uint8_t *&cur, uint16_t *v) -> bool {
-        if ((size_t)(end - cur) < 2) return false;
-        memcpy(v, cur, 2); cur += 2; return true;
+    auto rd_u16 = [&](uint16_t *v) -> bool {
+        if ((size_t)(end - p) < 2) return false;
+        memcpy(v, p, 2); p += 2; return true;
     };
     uint32_t magic = 0, count = 0;
-    if (!rd_u32(p, &magic) || magic != EE_MAGIC || !rd_u32(p, &count) || (size_t)count > (size_t)(end - p) / 20u)
+    if (!rd_u32(&magic) || magic != EE_MAGIC || !rd_u32(&count) || (size_t)count > (size_t)(end - p) / 20u)
         return RPC_S_INVALID_ARG;
-    /* Pre-validate entire serialized stream before allocating */
-    const uint8_t *scan = p;
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t tmp32 = 0, clen = 0; uint16_t tmp16 = 0;
-        if (!rd_u32(scan, &tmp32) || !rd_u32(scan, &tmp32) || !rd_u32(scan, &tmp32) ||
-            !rd_u16(scan, &tmp16) || !rd_u16(scan, &tmp16) || !rd_u32(scan, &clen) || clen > (size_t)(end - scan))
-            return RPC_S_INVALID_ARG;
-        scan += clen;
-    }
     EeChain *c = new (std::nothrow) EeChain{ EE_MAGIC, 0, {} };
     if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
     for (uint32_t i = 0; i < count; i++) {
         EeRecord r{};
         uint32_t clen = 0;
-        (void)rd_u32(p, &r.process_id); (void)rd_u32(p, &r.component); (void)rd_u32(p, &r.status);
-        (void)rd_u16(p, &r.location); (void)rd_u16(p, &r.flags); (void)rd_u32(p, &clen);
+        if (!rd_u32(&r.process_id) || !rd_u32(&r.component) || !rd_u32(&r.status) ||
+            !rd_u16(&r.location) || !rd_u16(&r.flags) || !rd_u32(&clen) || clen > (size_t)(end - p)) {
+            delete c;
+            return RPC_S_INVALID_ARG;
+        }
         if (clen) r.computer.assign((const char *)p, clen);
         p += clen;
         c->recs.push_back(std::move(r));

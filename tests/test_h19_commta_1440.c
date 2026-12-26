@@ -135,6 +135,22 @@ static void init_com_procs(void)
 }
 
 /* ================================================================== 1. SIB-MTA-1 */
+struct mta1_race_arg {
+    volatile LONG stop;
+    volatile uintptr_t hint;
+};
+static DWORD WINAPI mta1_guesser(void *p)
+{
+    struct mta1_race_arg *a = (struct mta1_race_arg *)p;
+    while (!InterlockedCompareExchange(&a->stop, 0, 0)) {
+        uintptr_t h = a->hint;
+        if (h) {
+            for (uintptr_t d = 4; d <= 16; d += 4)
+                (void)g_pDecMta((void *)(h + d));
+        }
+    }
+    return 0;
+}
 static void test_sib_mta_1(void)
 {
     if (!g_pIncMta || !g_pDecMta || !g_pGetApt || !g_pInitSec) {
@@ -172,6 +188,35 @@ static void test_sib_mta_1(void)
           (unsigned long)hr);
     hr = g_pDecMta(c2);
     CHECK(hr == S_OK, "SIB-MTA-1: CoDecrementMTAUsage #2 hr=%#lx", (unsigned long)hr);
+
+    /* R1 #2: read-only cookie out-param must fail E_INVALIDARG without leaking MTA */
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    if (ro) {
+        hr = g_pIncMta((void **)ro);
+        CHECK(hr == E_INVALIDARG, "SIB-MTA-1: CoIncrementMTAUsage(RO) must return E_INVALIDARG, got %#lx", (unsigned long)hr);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
+    hr = g_pGetApt(&apt, &qual);
+    CHECK(hr == CO_E_NOTINITIALIZED, "SIB-MTA-1: after RO CoIncrementMTAUsage, must stay CO_E_NOTINITIALIZED, got %#lx", (unsigned long)hr);
+
+    /* R1 #2: concurrent CoIncrementMTAUsage + hostile cookie-guessing CoDecrementMTAUsage must never underflow mta_users */
+    struct mta1_race_arg mr = { 0, 0 };
+    void *seed = NULL;
+    if (g_pIncMta(&seed) == S_OK) { mr.hint = (uintptr_t)seed; g_pDecMta(seed); }
+    HANDLE gth = CreateThread(NULL, 0, mta1_guesser, &mr, 0, NULL);
+    for (int i = 0; i < 256; i++) {
+        void *c = NULL;
+        if (g_pIncMta(&c) == S_OK) {
+            mr.hint = (uintptr_t)c;
+            /* Note: guesser thread may race and legally decrement c if it guessed right after inc;
+             * either way, total decrements must NEVER exceed increments (no underflow / zombie MTA). */
+            (void)g_pDecMta(c);
+        }
+    }
+    InterlockedExchange(&mr.stop, 1);
+    if (gth) { WaitForSingleObject(gth, 5000); CloseHandle(gth); }
+    hr = g_pGetApt(&apt, &qual);
+    CHECK(hr == CO_E_NOTINITIALIZED, "SIB-MTA-1: post-race must stay CO_E_NOTINITIALIZED (no underflow/zombie MTA), got %#lx", (unsigned long)hr);
 }
 
 /* ================================================================== 2. SIB-MTA-2 */
@@ -315,6 +360,7 @@ typedef struct {
     int released;
     int raise_on_setclass;
     int setclass_called;
+    HRESULT setclass_ret;
 } EvilDstStg;
 
 static HRESULT WINAPI ed_qi(IStorage *i, REFIID r, void **o) { (void)i; (void)r; *o = NULL; return E_NOINTERFACE; }
@@ -338,7 +384,7 @@ static HRESULT WINAPI ed_sc(IStorage *iface, REFCLSID c)
     (void)c;
     e->setclass_called++;
     if (e->raise_on_setclass) RaiseException(H19_SEH_CODE, 0, 0, NULL);
-    return S_OK;
+    return e->setclass_ret;
 }
 static HRESULT WINAPI ed_ssb(IStorage *i, DWORD s, DWORD m) { (void)i;(void)s;(void)m; return S_OK; }
 static HRESULT WINAPI ed_stat(IStorage *iface, STATSTG *p, DWORD f)
@@ -395,7 +441,7 @@ static void test_h19c3_storage_selfpin_seh(void)
     IStorage *s1 = make_mem_stg_with_stream();
     CHECK(s1 != NULL, "H19C-3: make_mem_stg #1");
     if (s1) {
-        EvilDstStg dst = { &g_ed_vtbl, 1, s1, 0, 0, 0 };
+        EvilDstStg dst = { &g_ed_vtbl, 1, s1, 0, 0, 0, S_OK };
         /* dst->Stat releases the sole caller ref on s1; SelfHold must keep s1 alive through CopyTo */
         HRESULT hr = IStorage_CopyTo(s1, 0, NULL, NULL, (IStorage *)&dst);
         CHECK(dst.released == 1 && dst.setclass_called == 1,
@@ -406,7 +452,7 @@ static void test_h19c3_storage_selfpin_seh(void)
     IStorage *s2 = make_mem_stg_with_stream();
     CHECK(s2 != NULL, "H19C-3: make_mem_stg #2");
     if (s2) {
-        EvilDstStg dst = { &g_ed_vtbl, 1, s2, 0, 0, 0 };
+        EvilDstStg dst = { &g_ed_vtbl, 1, s2, 0, 0, 0, S_OK };
         HRESULT hr = IStorage_MoveElementTo(s2, L"stm", (IStorage *)&dst, L"stm2", STGMOVE_COPY);
         CHECK(dst.released == 1 && hr == E_NOTIMPL,
               "H19C-3: MoveElementTo re-entrant Release survived (hr=%#lx rel=%d)",
@@ -424,7 +470,7 @@ static void test_h19c3_storage_selfpin_seh(void)
         IStream *stm = NULL;
         if (IStorage_CreateStream(s3, L"stm", STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &stm) == S_OK && stm)
             IStream_Release(stm);
-        EvilDstStg dst = { &g_ed_vtbl, 1, NULL, 0, 1, 0 };
+        EvilDstStg dst = { &g_ed_vtbl, 1, NULL, 0, 1, 0, S_OK };
         struct h19c3_seh_arg arg = { s3, (IStorage *)&dst, 0 };
         struct seh_ctx ctx = { 0 };
         int caught = seh_call(h19c3_seh_body, &arg, &ctx);
@@ -436,6 +482,19 @@ static void test_h19c3_storage_selfpin_seh(void)
         CHECK(attr == INVALID_FILE_ATTRIBUTES,
               "H19C-3: STGM_DELETEONRELEASE file must be deleted after SEH unwind (leaked Doc/FD if still exists!)");
         if (attr != INVALID_FILE_ATTRIBUTES) DeleteFileW(path);
+    }
+    /* 4. R1 #6: empty storage CopyTo where dst->SetClass returns S_FALSE must still return S_OK */
+    ILockBytes *lb4 = NULL;
+    if (CreateILockBytesOnHGlobal(NULL, TRUE, &lb4) == S_OK && lb4) {
+        IStorage *s4 = NULL;
+        if (StgCreateDocfileOnILockBytes(lb4, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &s4) == S_OK && s4) {
+            EvilDstStg dst = { &g_ed_vtbl, 1, NULL, 0, 0, 0, S_FALSE };
+            HRESULT hr4 = IStorage_CopyTo(s4, 0, NULL, NULL, (IStorage *)&dst);
+            CHECK(hr4 == S_OK && dst.setclass_called == 1,
+                  "H19C-3 R1#6: empty CopyTo with SetClass=S_FALSE must return S_OK (got %#lx)", (unsigned long)hr4);
+            IStorage_Release(s4);
+        }
+        ILockBytes_Release(lb4);
     }
 }
 
@@ -1022,6 +1081,17 @@ static void test_h19c9_rpc_error_records(void)
     LONG rc = pLoad(blob, sz, &eh);
     CHECK(rc == RPC_S_OK, "H19C-9: RpcErrorLoadErrorInfo(300 records) must succeed, got %ld", (long)rc);
     if (rc == RPC_S_OK) pEnd(&eh);
+
+    /* R1 #1: truncated/bad clen must fail cleanly with RPC_S_INVALID_ARG (never OOB read) */
+    uint32_t bad_clen = 0xFFFFFFFFu;
+    memcpy(blob + 8 + 16, &bad_clen, 4);
+    rc = pLoad(blob, sz, &eh);
+    CHECK(rc == RPC_S_INVALID_ARG, "H19C-9 R1#1: oversized clen must fail RPC_S_INVALID_ARG, got %ld", (long)rc);
+    bad_clen = 0;
+    memcpy(blob + 8 + 16, &bad_clen, 4);
+    rc = pLoad(blob, sz - 1, &eh);
+    CHECK(rc == RPC_S_INVALID_ARG, "H19C-9 R1#1: truncated blob must fail RPC_S_INVALID_ARG, got %ld", (long)rc);
+
     free(blob);
 }
 

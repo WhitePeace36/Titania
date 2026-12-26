@@ -5523,7 +5523,6 @@ public:
         SelfPin self_pin(static_cast<IJsonObject_ *>(this));
         if (v) { tt::AppCall app; v->AddRef(); }
         IJsonValue_ *to_rel = nullptr;
-        bool full = false;
         {
             tt::ScopedLock l(mu_);
             auto it = index_.find(k);
@@ -5540,10 +5539,6 @@ public:
                 index_.emplace(std::move(k), idx);
             }
         }
-        if (full) {
-            if (v) { tt::AppCall app; v->Release(); }
-            return E_OUTOFMEMORY;
-        }
         if (to_rel) { tt::AppCall app; to_rel->Release(); }
         return S_OK;
     }
@@ -5552,7 +5547,6 @@ public:
     {
         if (!v) return E_INVALIDARG;
         IJsonValue_ *to_rel = nullptr;
-        bool full = false;
         {
             tt::ScopedLock l(mu_);
             auto it = index_.find(k);
@@ -5565,7 +5559,6 @@ public:
                 index_.emplace(std::move(k), idx);
             }
         }
-        if (full) { v->Release(); return E_OUTOFMEMORY; }
         if (to_rel) to_rel->Release();
         return S_OK;
     }
@@ -17921,7 +17914,6 @@ public:
         Stored st{};
         if (!Traits::store_from_in(value, st)) return E_INVALIDARG;
         bool was_rep = false;
-        bool oom = false;
         Stored old{};
         bool had_old = false;
         {
@@ -17936,11 +17928,6 @@ public:
                 items_.emplace(k, std::move(st));
             }
             __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
-        }
-        (void)oom;
-        if (oom) {
-            Traits::drop_stored(st);
-            return E_OUTOFMEMORY;
         }
         if (had_old) Traits::drop_stored(old);
         *replaced = was_rep ? 1 : 0;
@@ -21859,7 +21846,6 @@ static bool read_wstr_array(const WCHAR *const *arr, uint32_t count, std::vector
     out.clear();
     if (count == 0) return true;
     if (!tt_probe_read_array(arr, count, sizeof(WCHAR *))) return false;
-    out.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         std::u16string s;
         if (!tt_read_guest_wstr(arr[i], s, 4096, false) || s.empty()) return false;

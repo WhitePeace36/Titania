@@ -1200,7 +1200,7 @@ public:
         }
         ch_u.end();
         delete children;
-        return hr;
+        return hr < 0 ? hr : S_OK;
     }
     /* a copy of this storage into d (both locked). What would write into the source, or put a stream in the place of a storage
      * that holds it, is refused before anything changes (Win11 26100) */

@@ -1052,9 +1052,9 @@ static WINAPI LONG tt_CoIncrementMTAUsage(void **cookie)
     {
         tt::ScopedLock l(mta_cookie_lock);
         id = mta_cookie_alloc_locked();
+        if (id) tt_com_mta_usage(1);
     }
     if (!id) return E_OUTOFMEMORY;
-    tt_com_mta_usage(1);
     if (!tt_poke(cookie, (void *)id)) {
         bool taken = false;
         {

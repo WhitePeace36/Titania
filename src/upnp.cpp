@@ -453,16 +453,18 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
     static WINAPI DWORD async_find_worker(void *arg)
     {
         auto *job = (AsyncFindJob *)arg;
+        bool is_ready = false;
         {
             tt::ScopedLock sl(job->start_mu);
             while (!job->ready && !tt_process_only_exiter()) tt_cond_wait_look(&job->start_cv, &job->start_mu);
+            is_ready = job->ready;
         }
         job->worker_tid.store(cur_tid(), std::memory_order_release);
         tt::UnwindUndo job_undo(job, [](void *p) { static_cast<AsyncFindJob *>(p)->release(); });
         tt::UnwindUndo mta_undo(nullptr, [](void *p) { if (p) tt_com_mta_usage(-1); });
         tt_com_mta_usage(1);
         mta_undo.held((void *)1);
-        if (job->ready && !job->cancelled.load(std::memory_order_acquire) && !tt_process_only_exiter()) {
+        if (is_ready && !job->cancelled.load(std::memory_order_acquire) && !tt_process_only_exiter()) {
             auto *devs = new (std::nothrow) std::vector<tt_upnp_device_desc>(discover_devices_for_type(job->type_uri));
             if (devs) {
                 tt::UnwindUndo devs_undo(devs, [](void *p) { delete static_cast<std::vector<tt_upnp_device_desc> *>(p); });
