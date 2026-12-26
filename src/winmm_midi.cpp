@@ -585,6 +585,7 @@ MMRESULT synth_acquire()
 {
     tt::ScopedLock l(g.life);
     synth_settle();
+    if (tt_process_only_exiter()) return MMSYSERR_NODRIVER;
     bool first = false;
     { tt::ScopedLock gl(g.lock); first = (g.users++ == 0); }
     if (first) {

@@ -109,14 +109,16 @@ static void WINAPI detach_tls_callback(PVOID dll, DWORD reason, PVOID reserved)
         wfx.nBlockAlign = 4;
         wfx.nAvgBytesPerSec = 44100 * 4;
         HWAVEOUT hwo = NULL;
-        if (waveOutOpen(&hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR && hwo)
-            waveOutClose(hwo);
+        MMRESULT r1 = waveOutOpen(&hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL);
+        if (r1 != MMSYSERR_NODRIVER || hwo != NULL) TerminateProcess(GetCurrentProcess(), 61);
         HWAVEIN hwi = NULL;
-        if (waveInOpen(&hwi, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR && hwi)
-            waveInClose(hwi);
+        MMRESULT r2 = waveInOpen(&hwi, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL);
+        if (r2 != MMSYSERR_NODRIVER || hwi != NULL) TerminateProcess(GetCurrentProcess(), 62);
         HMIDIOUT hmo = NULL;
-        if (midiOutOpen(&hmo, MIDI_MAPPER, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR && hmo)
-            midiOutClose(hmo);
+        MMRESULT r3 = midiOutOpen(&hmo, MIDI_MAPPER, 0, 0, CALLBACK_NULL);
+        if (r3 != MMSYSERR_NODRIVER || hmo != NULL) TerminateProcess(GetCurrentProcess(), 63);
+        MMRESULT r4 = midiOutOpen(&hmo, MIDI_MAPPER, 0, 0, CALLBACK_NULL);
+        if (r4 != MMSYSERR_NODRIVER || hmo != NULL) TerminateProcess(GetCurrentProcess(), 64);
     } else if (mode == MODE_ACM_CRYPT_AUDIO_EXIT) {
         if (pAcmStreamClose && g_acm_h) pAcmStreamClose(g_acm_h, 0);
         if (pI_CryptUninstallAsn1Module && g_asn1_h) pI_CryptUninstallAsn1Module(g_asn1_h);

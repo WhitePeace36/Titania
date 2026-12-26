@@ -810,6 +810,7 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     if (MMRESULT r = check_format(sfmt, flags & WAVE_FORMAT_DIRECT)) return r;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
+    if (tt_process_only_exiter()) return MMSYSERR_NODRIVER;
     wave_out *w = new (std::nothrow) wave_out();
     if (!w) return MMSYSERR_NOMEM;
     w->dev = id;
@@ -1415,6 +1416,7 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     if (sfmt->wFormatTag == tt_acm::TAG_IMA || sfmt->wFormatTag == tt_acm::TAG_MSADPCM) return WAVERR_BADFORMAT;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
+    if (tt_process_only_exiter()) return MMSYSERR_NODRIVER;
     wave_in *w = new (std::nothrow) wave_in();
     if (!w) return MMSYSERR_NOMEM;
     w->dev = id;
