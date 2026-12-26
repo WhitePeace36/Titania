@@ -35,6 +35,18 @@ struct CMINVOKECOMMANDINFO_ {
     HANDLE hIcon;
 };
 static_assert(sizeof(CMINVOKECOMMANDINFO_) == (TT_64 ? 56 : 36));
+struct CMINVOKECOMMANDINFOEX_ {
+    DWORD cbSize, fMask;
+    HWND hwnd;
+    const char *lpVerb, *lpParameters, *lpDirectory;
+    int nShow;
+    DWORD dwHotKey;
+    HANDLE hIcon;
+    const char *lpTitle;
+    const WCHAR *lpVerbW, *lpParametersW, *lpDirectoryW, *lpTitleW;
+    struct { LONG x, y; } ptInvoke;
+};
+static_assert(sizeof(CMINVOKECOMMANDINFOEX_) == (TT_64 ? 104 : 64));
 struct DEFCONTEXTMENU_ {
     HWND hwnd;
     tt::IUnknown *pcmcb;
@@ -288,9 +300,29 @@ public:
         SelfPin pin(this);
         CMINVOKECOMMANDINFO_ snap = {};
         if (!ci || !tt_peek_copy(&snap, ci, sizeof snap) || snap.cbSize < sizeof snap) return E_INVALIDARG;
+        CMINVOKECOMMANDINFOEX_ snapex = {};
+        const bool is_unicode = (snap.cbSize >= sizeof snapex) && ((snap.fMask & 0x00004000u /* CMIC_MASK_UNICODE */) != 0);
+        if (is_unicode && !tt_peek_copy(&snapex, ci, sizeof snapex)) return E_INVALIDARG;
         UINT id = ID_NONE;
-        if ((uintptr_t)snap.lpVerb < 0x10000) id = (UINT)(uintptr_t)snap.lpVerb;
-        else {
+        if (is_unicode && (uintptr_t)snapex.lpVerbW >= 0x10000) {
+            size_t n = 0;
+            if (!tt_safe_wcsnlen(snapex.lpVerbW, 256, &n)) return E_INVALIDARG;
+            WCHAR wbuf[257];
+            if (n && !tt_peek_copy(wbuf, snapex.lpVerbW, n * sizeof(WCHAR))) return E_INVALIDARG;
+            wbuf[n] = 0;
+            bool ascii = true;
+            char vbuf[257];
+            for (size_t i = 0; i < n; i++) {
+                if (wbuf[i] > 0x7Fu) { ascii = false; break; }
+                vbuf[i] = (char)wbuf[i];
+            }
+            vbuf[n] = 0;
+            if (ascii) for (const Verb &v : verbs) if (!strcasecmp(v.name, vbuf)) id = v.id;
+        } else if (is_unicode && snapex.lpVerbW) {
+            id = (UINT)(uintptr_t)snapex.lpVerbW;
+        } else if ((uintptr_t)snap.lpVerb < 0x10000) {
+            id = (UINT)(uintptr_t)snap.lpVerb;
+        } else {
             size_t n = 0;
             if (!tt_safe_cstrnlen(snap.lpVerb, 256, &n)) return E_INVALIDARG;
             char vbuf[257];
@@ -298,17 +330,22 @@ public:
             vbuf[n] = 0;
             for (const Verb &v : verbs) if (!strcasecmp(v.name, vbuf)) id = v.id;
         }
+        LPARAM cb_params = (is_unicode && snapex.lpParametersW) ? (LPARAM)snapex.lpParametersW : (LPARAM)snap.lpParameters;
         if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_count_)
-            return ask(2 /* DFM_INVOKECOMMAND */, id - ID_CALLBACK, (LPARAM)snap.lpParameters);
+            return ask(2 /* DFM_INVOKECOMMAND */, id - ID_CALLBACK, cb_params);
         const Verb *v = id == ID_NONE ? nullptr : verb_of(id);
         if (!v || (items_.empty() && id != ID_PASTE && id != ID_PROPERTIES)) return E_INVALIDARG;
         if (cb() && v->dfm) {
-            HRESULT hr = ask(2 /* DFM_INVOKECOMMAND */, v->dfm, (LPARAM)snap.lpParameters);
+            HRESULT hr = ask(2 /* DFM_INVOKECOMMAND */, v->dfm, cb_params);
             if (hr != S_FALSE && hr != E_NOTIMPL) return hr;   /* else: the default */
         }
         HWND hwnd = snap.hwnd ? snap.hwnd : hwnd_;
         switch (id) {
-        case ID_OPEN: return open(hwnd, snap);
+        case ID_OPEN: {
+            const wstr params = (is_unicode && snapex.lpParametersW) ? wide(snapex.lpParametersW) : ansi(snap.lpParameters);
+            const wstr dir = (is_unicode && snapex.lpDirectoryW) ? wide(snapex.lpDirectoryW) : ansi(snap.lpDirectory);
+            return open(hwnd, snap, params, dir);
+        }
         case ID_CUT: return attributes() & CAN_MOVE ? to_clipboard(hwnd, EFFECT_MOVE) : E_FAIL;
         case ID_COPY: return attributes() & CAN_COPY ? to_clipboard(hwnd, EFFECT_COPY | EFFECT_LINK) : E_FAIL;
         case ID_PASTE: return paste(hwnd, snap.fMask);
@@ -460,9 +497,16 @@ private:
         free(w);
         return r;
     }
-    HRESULT open(HWND hwnd, const CMINVOKECOMMANDINFO_ &ci)
+    static wstr wide(const WCHAR *s)
     {
-        const wstr params = ansi(ci.lpParameters), dir = ansi(ci.lpDirectory);
+        size_t n = 0;
+        if (!s || !tt_safe_wcsnlen(s, 32768, &n)) return wstr();
+        wstr r(n, 0);
+        if (n && !tt_peek_copy(&r[0], s, n * sizeof(WCHAR))) return wstr();
+        return r;
+    }
+    HRESULT open(HWND hwnd, const CMINVOKECOMMANDINFO_ &ci, const wstr &params, const wstr &dir)
+    {
         auto exec = TT_BUILTIN_FN("shell32", ShellExecuteExW, BOOL, SHELLEXECUTEINFOW_ *);
         auto err = TT_BUILTIN_FN("kernel32", GetLastError, DWORD);
         HRESULT hr = exec ? S_OK : E_FAIL;

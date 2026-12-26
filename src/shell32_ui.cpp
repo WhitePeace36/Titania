@@ -592,10 +592,43 @@ class ImageListComImpl final : public tt::Com<ImageListComImpl, IImageList2_u32>
             }
         }
     };
-    void *himl_;
-    bool owned_;
+    struct HimlBox {
+        LONG refs = 1;
+        void *himl;
+        bool owned;
+        HimlBox(void *h, bool o) : himl(h), owned(o) {}
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                void *h = himl;
+                bool o = owned;
+                delete this;
+                if (o && h) {
+                    if (auto fn = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *)) fn(h);
+                }
+            }
+        }
+    };
+    struct HimlGuard {
+        HimlBox *b;
+        explicit HimlGuard(HimlBox *box = nullptr) : b(box) {}
+        ~HimlGuard() { if (b) b->unpin(); }
+        void reset(HimlBox *box) { if (b) b->unpin(); b = box; }
+        void *get() const { return b ? b->himl : nullptr; }
+        HimlGuard(const HimlGuard &) = delete;
+        HimlGuard &operator=(const HimlGuard &) = delete;
+    };
+    HimlBox *himl_box_;
     CbBox *cb_ = nullptr;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+
+    HimlBox *pin_himl()
+    {
+        tt::ScopedLock l(mu_);
+        if (himl_box_) himl_box_->pin();
+        return himl_box_;
+    }
 
     static pthread_mutex_t &reg_lock()
     {
@@ -607,7 +640,7 @@ class ImageListComImpl final : public tt::Com<ImageListComImpl, IImageList2_u32>
         static std::unordered_map<const void *, ImageListComImpl *> m;
         return m;
     }
-    static void *himl_from_unk(tt::IUnknown *u)
+    static void *himl_from_unk(tt::IUnknown *u, HimlGuard &keep)
     {
         if (!u) return nullptr;
         {
@@ -615,17 +648,32 @@ class ImageListComImpl final : public tt::Com<ImageListComImpl, IImageList2_u32>
             auto it = reg_map().find(u);
             if (it != reg_map().end()) {
                 tt::ScopedLock l2(it->second->mu_);
-                return it->second->himl_;
+                HimlBox *b = it->second->himl_box_;
+                if (b) b->pin();
+                keep.reset(b);
+                return keep.get();
             }
         }
         return u; /* comctl32 v6 IImageList* IS a HIMAGELIST directly */
     }
-public:
-    explicit ImageListComImpl(void *h, bool owned = false) : himl_(h), owned_(owned)
+    explicit ImageListComImpl(HimlBox *box) : himl_box_(box)
     {
         tt::ScopedLock l(reg_lock());
         reg_map()[static_cast<IImageList2_u32 *>(this)] = this;
         reg_map()[static_cast<tt::IUnknown *>(this)] = this;
+    }
+public:
+    static ImageListComImpl *create(void *h, bool owned = false)
+    {
+        HimlBox *box = new (std::nothrow) HimlBox(h, owned);
+        if (!box) return nullptr;
+        auto *c = new (std::nothrow) ImageListComImpl(box);
+        if (!c) {
+            box->owned = false; /* caller handles h cleanup on OOM */
+            box->unpin();
+            return nullptr;
+        }
+        return c;
     }
     ~ImageListComImpl()
     {
@@ -635,9 +683,7 @@ public:
             reg_map().erase(static_cast<tt::IUnknown *>(this));
         }
         if (cb_) cb_->unpin();
-        if (owned_ && himl_) {
-            if (auto fn = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *)) fn(himl_);
-        }
+        if (himl_box_) himl_box_->unpin();
         pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -646,32 +692,37 @@ public:
     }
     HRESULT WINAPI Add(HANDLE hbmImage, HANDLE hbmMask, int *pi) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_Add, int, void *, HANDLE, HANDLE);
-        int idx = fn ? fn(himl_, hbmImage, hbmMask) : -1;
+        int idx = fn ? fn(hg.get(), hbmImage, hbmMask) : -1;
         if (pi && tt_mem_writable(pi, sizeof(*pi))) *pi = idx;
         return idx >= 0 ? S_OK : E_FAIL;
     }
     HRESULT WINAPI ReplaceIcon(int i, HANDLE hicon, int *pi) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_ReplaceIcon, int, void *, int, HANDLE);
-        int idx = fn ? fn(himl_, i, hicon) : -1;
+        int idx = fn ? fn(hg.get(), i, hicon) : -1;
         if (pi && tt_mem_writable(pi, sizeof(*pi))) *pi = idx;
         return idx >= 0 ? S_OK : E_FAIL;
     }
     HRESULT WINAPI SetOverlayImage(int iImage, int iOverlay) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_SetOverlayImage, BOOL, void *, int, int);
-        return (fn && fn(himl_, iImage, iOverlay)) ? S_OK : E_FAIL;
+        return (fn && fn(hg.get(), iImage, iOverlay)) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI Replace(int i, HANDLE hbmImage, HANDLE hbmMask) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_Replace, BOOL, void *, int, HANDLE, HANDLE);
-        return (fn && fn(himl_, i, hbmImage, hbmMask)) ? S_OK : E_FAIL;
+        return (fn && fn(hg.get(), i, hbmImage, hbmMask)) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI AddMasked(HANDLE hbmImage, DWORD crMask, int *pi) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_AddMasked, int, void *, HANDLE, DWORD);
-        int idx = fn ? fn(himl_, hbmImage, crMask) : -1;
+        int idx = fn ? fn(hg.get(), hbmImage, crMask) : -1;
         if (pi && tt_mem_writable(pi, sizeof(*pi))) *pi = idx;
         return idx >= 0 ? S_OK : E_FAIL;
     }
@@ -682,36 +733,48 @@ public:
         memcpy(&cb, pimldp, sizeof(DWORD));
         constexpr size_t min_sz = __builtin_offsetof(IMAGELISTDRAWPARAMS_u32, fState);
         if (cb < min_sz || cb > 4096 || !tt_mem_readable(pimldp, cb)) return E_INVALIDARG;
+        HimlGuard hg(pin_himl());
         IMAGELISTDRAWPARAMS_u32 copy = {};
         size_t copy_sz = cb < sizeof(copy) ? cb : sizeof(copy);
         memcpy(&copy, pimldp, copy_sz);
         copy.cbSize = sizeof(copy);
-        copy.himl = himl_;
+        copy.himl = hg.get();
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_DrawIndirect, BOOL, void *);
         return (fn && fn(&copy)) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI Remove(int i) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_Remove, BOOL, void *, int);
-        return (fn && fn(himl_, i)) ? S_OK : E_FAIL;
+        return (fn && fn(hg.get(), i)) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI GetIcon(int i, UINT flags, HANDLE *picon) override
     {
         if (!picon || !tt_mem_writable(picon, sizeof(*picon))) return E_POINTER;
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_GetIcon, HANDLE, void *, int, UINT);
-        *picon = fn ? fn(himl_, i, flags) : nullptr;
+        *picon = fn ? fn(hg.get(), i, flags) : nullptr;
         return *picon ? S_OK : E_FAIL;
     }
     HRESULT WINAPI GetImageInfo(int i, void *pInfo) override
     {
         if (!pInfo || !tt_mem_writable(pInfo, sizeof(IMAGEINFO_u32))) return E_POINTER;
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_GetImageInfo, BOOL, void *, int, void *);
-        return (fn && fn(himl_, i, pInfo)) ? S_OK : E_FAIL;
+        return (fn && fn(hg.get(), i, pInfo)) ? S_OK : E_FAIL;
     }
-    HRESULT WINAPI Copy(int iDst, tt::IUnknown *, int iSrc, UINT uFlags) override
+    HRESULT WINAPI Copy(int iDst, tt::IUnknown *punkSrc, int iSrc, UINT uFlags) override
     {
+        HimlGuard hg(pin_himl());
+        HimlGuard src_g;
+        void *hsrc = hg.get();
+        if (punkSrc) {
+            if (!tt_probe_com_iface(punkSrc, 3, true)) return E_INVALIDARG;
+            hsrc = himl_from_unk(punkSrc, src_g);
+            if (!hsrc) return E_INVALIDARG;
+        }
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_Copy, BOOL, void *, int, void *, int, UINT);
-        return (fn && fn(himl_, iDst, himl_, iSrc, uFlags)) ? S_OK : E_FAIL;
+        return (fn && fn(hg.get(), iDst, hsrc, iSrc, uFlags)) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI Merge(int i1, tt::IUnknown *punk2, int i2, int dx, int dy, const GUID &riid, void **ppv) override
     {
@@ -720,11 +783,14 @@ public:
         const GUID *pr = tt_refiid_ptr(riid);
         if (!pr || !tt_mem_readable(pr, sizeof(GUID))) return E_INVALIDARG;
         if (!punk2 || !tt_probe_com_iface(punk2, 3, true)) return E_INVALIDARG;
-        void *h2 = himl_from_unk(punk2);
+        HimlGuard hg(pin_himl());
+        HimlGuard h2_g;
+        void *h2 = himl_from_unk(punk2, h2_g);
+        if (!h2) return E_INVALIDARG;
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_Merge, void *, void *, int, void *, int, int, int);
-        void *merged = fn ? fn(himl_, i1, h2, i2, dx, dy) : nullptr;
+        void *merged = fn ? fn(hg.get(), i1, h2, i2, dx, dy) : nullptr;
         if (!merged) return E_FAIL;
-        auto *c = new (std::nothrow) ImageListComImpl(merged, true);
+        auto *c = ImageListComImpl::create(merged, true);
         if (!c) {
             if (auto d = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *)) d(merged);
             return E_OUTOFMEMORY;
@@ -737,10 +803,11 @@ public:
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_Duplicate, void *, void *);
-        void *dup = fn ? fn(himl_) : nullptr;
+        void *dup = fn ? fn(hg.get()) : nullptr;
         if (!dup) return E_OUTOFMEMORY;
-        auto *c = new (std::nothrow) ImageListComImpl(dup, true);
+        auto *c = ImageListComImpl::create(dup, true);
         if (!c) {
             auto destroy = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *);
             if (destroy) destroy(dup);
@@ -763,44 +830,51 @@ public:
     {
         if (!cx || !cy || !tt_mem_writable(cx, sizeof(*cx)) || !tt_mem_writable(cy, sizeof(*cy)))
             return E_POINTER;
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_GetIconSize, BOOL, void *, int *, int *);
-        return (fn && fn(himl_, cx, cy)) ? S_OK : E_FAIL;
+        return (fn && fn(hg.get(), cx, cy)) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI SetIconSize(int cx, int cy) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_SetIconSize, BOOL, void *, int, int);
-        return (fn && fn(himl_, cx, cy)) ? S_OK : E_FAIL;
+        return (fn && fn(hg.get(), cx, cy)) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI GetImageCount(int *pi) override
     {
         if (!pi || !tt_mem_writable(pi, sizeof(*pi))) return E_POINTER;
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_GetImageCount, int, void *);
-        *pi = fn ? fn(himl_) : 0;
+        *pi = fn ? fn(hg.get()) : 0;
         return S_OK;
     }
     HRESULT WINAPI SetImageCount(UINT n) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_SetImageCount, BOOL, void *, UINT);
-        return (fn && fn(himl_, n)) ? S_OK : E_FAIL;
+        return (fn && fn(hg.get(), n)) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI SetBkColor(DWORD clrBk, DWORD *pclr) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_SetBkColor, DWORD, void *, DWORD);
-        DWORD prev = fn ? fn(himl_, clrBk) : 0xFFFFFFFFu;
+        DWORD prev = fn ? fn(hg.get(), clrBk) : 0xFFFFFFFFu;
         if (pclr && tt_mem_writable(pclr, sizeof(*pclr))) *pclr = prev;
         return S_OK;
     }
     HRESULT WINAPI GetBkColor(DWORD *pclr) override
     {
         if (!pclr || !tt_mem_writable(pclr, sizeof(*pclr))) return E_POINTER;
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_GetBkColor, DWORD, void *);
-        *pclr = fn ? fn(himl_) : 0xFFFFFFFFu;
+        *pclr = fn ? fn(hg.get()) : 0xFFFFFFFFu;
         return S_OK;
     }
     HRESULT WINAPI BeginDrag(int iTrack, int dx, int dy) override
     {
+        HimlGuard hg(pin_himl());
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_BeginDrag, BOOL, void *, int, int, int);
-        return (fn && fn(himl_, iTrack, dx, dy)) ? S_OK : E_FAIL;
+        return (fn && fn(hg.get(), iTrack, dx, dy)) ? S_OK : E_FAIL;
     }
     HRESULT WINAPI EndDrag() override
     {
@@ -825,7 +899,9 @@ public:
     HRESULT WINAPI SetDragCursorImage(tt::IUnknown *punk, int iDrag, int dxHotspot, int dyHotspot) override
     {
         if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
-        void *h2 = himl_from_unk(punk);
+        HimlGuard h2_g;
+        void *h2 = himl_from_unk(punk, h2_g);
+        if (!h2) return E_INVALIDARG;
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_SetDragCursorImage, BOOL, void *, int, int, int);
         return (fn && fn(h2, iDrag, dxHotspot, dyHotspot)) ? S_OK : E_FAIL;
     }
@@ -845,7 +921,7 @@ public:
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_GetDragImage, void *, POINT_u32 *, POINT_u32 *);
         void *hdrag = fn ? fn(ppt, pptHotspot) : nullptr;
         if (!hdrag) return E_FAIL;
-        auto *c = new (std::nothrow) ImageListComImpl(hdrag, false);
+        auto *c = ImageListComImpl::create(hdrag, false);
         if (!c) return E_OUTOFMEMORY;
         HRESULT hr = c->QueryInterface(*pr, ppv);
         c->Release();
@@ -937,12 +1013,14 @@ public:
         auto create_fn = TT_BUILTIN_FN("comctl32", ImageList_Create, void *, int, int, UINT, int, int);
         void *nh = create_fn ? create_fn(cx, cy, flags, cInitial, cGrow) : nullptr;
         if (!nh) return E_OUTOFMEMORY;
-        void *old_h = nullptr;
-        bool old_own = false;
-        { tt::ScopedLock l(mu_); old_h = himl_; old_own = owned_; himl_ = nh; owned_ = true; }
-        if (old_own && old_h) {
-            if (auto destroy_fn = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *)) destroy_fn(old_h);
+        HimlBox *nb = new (std::nothrow) HimlBox(nh, true);
+        if (!nb) {
+            if (auto destroy_fn = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *)) destroy_fn(nh);
+            return E_OUTOFMEMORY;
         }
+        HimlBox *old = nullptr;
+        { tt::ScopedLock l(mu_); old = himl_box_; himl_box_ = nb; }
+        if (old) old->unpin();
         return S_OK;
     }
     HRESULT WINAPI Replace2(int i, HANDLE hbmImage, HANDLE hbmMask, tt::IUnknown *, DWORD) override
@@ -2641,7 +2719,7 @@ static WINAPI HRESULT tt_SHGetImageList(int iImageList, const GUID *riid, void *
     if (!himl) return E_INVALIDARG;
     if (auto qi = TT_BUILTIN_FN("comctl32", HIMAGELIST_QueryInterface, HRESULT, void *, const GUID *, void **))
         return qi(himl, riid, ppvObj);
-    auto *obj = new (std::nothrow) ImageListComImpl(himl);
+    auto *obj = ImageListComImpl::create(himl);
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(*riid, ppvObj);
     obj->Release();
@@ -4325,6 +4403,9 @@ static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCH
         }
         hp = *hp_sc.get();
     }
+    tt::UnwindUndo hp_undo(hp, [](void *p) {
+        if (auto c = TT_BUILTIN_FN("winspool.drv", ClosePrinter, BOOL, HANDLE)) c((HANDLE)p);
+    });
     BOOL ok = FALSE;
     if (uAction == 1 /* PRINTACTION_PROPERTIES */) {
         ok = props(hwnd, hp);
@@ -4348,6 +4429,7 @@ static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCH
         tt_set_last_error(ERROR_NOT_SUPPORTED);
     }
     DWORD gle = tt_get_last_error();
+    hp_undo.end();
     close(hp);
     if (!ok) tt_set_last_error(gle);
     return ok;

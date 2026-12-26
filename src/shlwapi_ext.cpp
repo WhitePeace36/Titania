@@ -1546,10 +1546,10 @@ static WINAPI UINT tt_ZoneComputePaneSize(HWND hwnd)
 {
     UINT width = 0x95; /* Windows default 149 px */
     if (!hwnd) return width;
-    HDC dc = U32(GetDC, HDC, HWND)(hwnd);
-    if (!dc) return width;
     HGDIOBJ font = (HGDIOBJ)(intptr_t)U32(SendMessageW, LRESULT, HWND, UINT, WPARAM, LPARAM)(
         hwnd, 0x0031 /* WM_GETFONT */, 0, 0);
+    HDC dc = U32(GetDC, HDC, HWND)(hwnd);
+    if (!dc) return width;
     HGDIOBJ old_font = font ? GDI(SelectObject, HGDIOBJ, HDC, HGDIOBJ)(dc, font) : nullptr;
     static const WCHAR *const zones[] = { W_("Local intranet"), W_("Trusted sites"), W_("Internet"), W_("Restricted sites") };
     LONG max_cx = 0;

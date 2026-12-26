@@ -5984,25 +5984,39 @@ HRESULT WINAPI AccEnumVariantTearOff::Next(ULONG celt, AccVar_ *rgVar, ULONG *pC
     if (pCeltFetched) *pCeltFetched = 0;
     if (celt == 0) return S_OK;
     if (!tt_mem_writable(rgVar, sizeof(AccVar_))) return E_POINTER;
+    tt::CallRefs refs;
+    owner->AddRef();
+    refs.hold(owner);
     std::vector<HWND> kids = acc_direct_children(owner->hwnd());
-    ULONG fetched = 0;
-    ULONG &idx = owner->enum_idx();
-    while (fetched < celt && idx < (ULONG)kids.size()) {
-        if (!tt_mem_writable(&rgVar[fetched], sizeof(AccVar_))) {
-            if (pCeltFetched) *pCeltFetched = fetched;
-            return E_POINTER;
+    std::vector<void *> staged;
+    HRESULT out_hr = S_OK;
+    while ((ULONG)staged.size() < celt && owner->enum_idx() < (ULONG)kids.size()) {
+        if (!tt_mem_writable(&rgVar[staged.size()], sizeof(AccVar_))) {
+            out_hr = E_POINTER;
+            break;
         }
+        HWND kid = kids[owner->enum_idx()];
+        owner->enum_idx()++;
         void *disp = nullptr;
-        HRESULT hr = tt_AccessibleObjectFromWindow(kids[idx], (DWORD)OBJID_WINDOW_, &IID_IDispatch_acc, &disp);
-        idx++;
+        HRESULT hr = tt_AccessibleObjectFromWindow(kid, (DWORD)OBJID_WINDOW_, &IID_IDispatch_acc, &disp);
         if (hr < 0 || !disp) continue;
+        refs.hold(disp, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+        staged.push_back(disp);
+    }
+    ULONG fetched = 0;
+    for (size_t i = 0; i < staged.size(); i++) {
         AccVar_ v = {};
         v.vt = VT_DISPATCH;
-        v.pdispVal = disp;
-        memcpy(&rgVar[fetched], &v, sizeof v);
+        v.pdispVal = staged[i];
+        if (!tt_poke_copy(&rgVar[i], &v, sizeof v)) {
+            out_hr = E_POINTER;
+            break;
+        }
+        refs.give(staged[i]);
         fetched++;
     }
-    if (pCeltFetched) *pCeltFetched = fetched;
+    if (pCeltFetched) tt_poke(pCeltFetched, fetched);
+    if (out_hr < 0) return out_hr;
     return fetched == celt ? S_OK : S_FALSE;
 }
 HRESULT WINAPI AccEnumVariantTearOff::Skip(ULONG celt)

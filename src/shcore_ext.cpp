@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
+#include "util/live_com.h"
 #include "util/stream_copy.h"
 #include "util/unwind_lock.h"
 #include <algorithm>
@@ -1581,17 +1582,12 @@ static RandomAccessStreamObj *find_own_ras(const void *ras)
     auto it = m.find(ras);
     return it != m.end() && it->second->try_addref() ? it->second : nullptr;
 }
-static std::atomic<void *> g_over_ras_vtbl{nullptr};   /* tells a StreamOverRas from the streams of the program */
-struct StreamOverRas final : IStream_ {
-    std::atomic<LONG> refs{1};
+struct StreamOverRas final : tt::LiveCom<StreamOverRas, IStream_> {
     IRandomAccessStream_ *ras;
     const void *origin;   /* the ras of the first of these clones, all on the same bytes: only compared (a chance match costs seeks) */
 
     /* Adopts caller's already-owned reference to r (no guest AddRef inside new). */
-    explicit StreamOverRas(IRandomAccessStream_ *r, const void *from = nullptr) : ras(r), origin(from ? from : r)
-    {
-        g_over_ras_vtbl.store(*(void **)static_cast<IStream_ *>(this), std::memory_order_relaxed);
-    }
+    explicit StreamOverRas(IRandomAccessStream_ *r, const void *from = nullptr) : ras(r), origin(from ? from : r) {}
     ~StreamOverRas() { tt::com_release_safe(ras); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1605,13 +1601,6 @@ struct StreamOverRas final : IStream_ {
             AddRef(); *out = static_cast<IStream_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) delete this;
-        return (ULONG)r;
     }
 
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
@@ -1802,8 +1791,11 @@ struct StreamOverRas final : IStream_ {
         HRESULT hr = S_OK;
         tt::CallRefs refs; AddRef(); refs.hold(this);   /* the program's random access stream or target can drop the last one */
         /* the same bytes: this stream or a second one on ras (which has one position), or a clone */
-        StreamOverRas *to = *(void **)pstm == *(void **)static_cast<IStream_ *>(this) ? static_cast<StreamOverRas *>(pstm) : nullptr;
-        const bool inside = to && to->origin == origin;
+        bool inside = false, same_ras = false;
+        if (tt::ComPtr<StreamOverRas> to = StreamOverRas::acquire(pstm)) {
+            inside = (to->origin == origin);
+            same_ras = (to->ras == ras);
+        }
         bool twin = false;   /* another class of stream, or one over the program's own clone of ras, on the same bytes */
         if (!inside) if (IStream_ *mine = tt_stream_inside(this)) {
             refs.hold(mine, sh_com_rel);
@@ -1813,7 +1805,7 @@ struct StreamOverRas final : IStream_ {
             if (its) refs.undo(its);
             refs.undo(mine);
         }
-        if (inside && to->ras == ras) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
+        if (inside && same_ras) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
             uint64_t at = 0, end = 0;
             if (!tt_probe_com_slots(ras, { 6, 10, 11 })) {
                 hr = (HRESULT)0x8000FFFF;
@@ -1915,6 +1907,7 @@ struct StreamOverRas final : IStream_ {
         auto *s = new (std::nothrow) StreamOverRas(cloned, origin);
         if (!s) return E_OUTOFMEMORY;
         refs.give(cloned);
+        s->publish();
         if (!tt_poke_copy(ppstm, &s, sizeof s)) {
             s->Release();
             return STG_E_INVALIDPOINTER_;
@@ -1969,9 +1962,10 @@ static WINAPI DWORD sh_thread_with_handle_entry(void *param)
 
 IStream_ *tt_stream_inside(IStream_ *s)
 {
-    void *v = g_over_ras_vtbl.load(std::memory_order_relaxed);
-    if (!v || *(void **)s != v) return nullptr;
-    RandomAccessStreamObj *own = find_own_ras(tt_ras_inside(static_cast<StreamOverRas *>(s)->ras));
+    if (!s || !tt_mem_readable(s, sizeof(void *))) return nullptr;
+    tt::ComPtr<StreamOverRas> sor = StreamOverRas::acquire(s);
+    if (!sor) return nullptr;
+    RandomAccessStreamObj *own = find_own_ras(tt_ras_inside(sor->ras));
     if (!own) return nullptr;
     IStream_ *stm = own->acquire_stream();
     own->Release();
@@ -2159,6 +2153,7 @@ static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, c
     auto *adapter = new (std::nothrow) StreamOverRas(static_cast<IRandomAccessStream_ *>(ras_p));
     if (!adapter) return E_OUTOFMEMORY;
     refs.give(ras_p);
+    adapter->publish();
     hr = adapter->QueryInterface(iid, ppv);
     adapter->Release();
     return hr;
@@ -2272,25 +2267,30 @@ struct SHTaskPoolWork {
 
 static DWORD WINAPI sh_tp_worker_entry(void *p)
 {
-    std::unique_ptr<SHTaskPoolWork> w((SHTaskPoolWork *)p);
+    SHTaskPoolWork work = *(SHTaskPoolWork *)p;
+    delete (SHTaskPoolWork *)p;
     auto pGtc = K32(GetTickCount, DWORD);
     tls_tp_start_tick = pGtc ? pGtc() : 0;
     tls_tp_reuse_allowed = true;
     tls_tp_no_wait = false;
-    if (w->delay_ms) {
-        if (auto pSleep = K32(Sleep, void, DWORD)) pSleep(w->delay_ms);
+    tt::CallRefs refs;
+    if (work.delay_ms) {
+        if (auto pSleep = K32(Sleep, void, DWORD)) pSleep(work.delay_ms);
     }
-    bool com_inited = false;
-    if (w->options & 0x06u /* TPQ_INIT_COM_STA | TPQ_INIT_COM_MTA */) {
+    if (work.options & 0x06u /* TPQ_INIT_COM_STA | TPQ_INIT_COM_MTA */) {
         auto pCoInit = SHL_API("ole32", CoInitializeEx, HRESULT, void *, DWORD);
-        if (pCoInit && pCoInit(nullptr, (w->options & 0x02u) ? 2u : 0u) >= 0) com_inited = true;
+        if (pCoInit && pCoInit(nullptr, (work.options & 0x02u) ? 2u : 0u) >= 0) {
+            refs.hold((void *)1, [](void *) {
+                if (auto pCoUn = SHL_API("ole32", CoUninitialize, void)) pCoUn();
+            });
+        }
     }
-    if (w->task) {
-        w->task->Run();
-        w->task->Release();
-    }
-    if (com_inited) {
-        if (auto pCoUn = SHL_API("ole32", CoUninitialize, void)) pCoUn();
+    if (work.task) {
+        refs.hold(work.task, sh_com_rel);
+        if (tt_probe_com_slots(work.task, { 3 }, false)) {
+            tt::AppCall app;
+            work.task->Run();
+        }
     }
     return 0;
 }
@@ -2328,23 +2328,18 @@ static WINAPI HRESULT tt_SHTaskPoolQueueTask(DWORD priority, DWORD options, DWOR
         tt_RaiseException(0xC0000005u /* STATUS_ACCESS_VIOLATION */, 0, 2, info);
         return E_INVALIDARG;
     }
-    void *vtbl = nullptr;
-    memcpy(&vtbl, pTask, sizeof vtbl);
-    if (!vtbl || !tt_mem_readable(vtbl, 4u * sizeof(void *))) return E_INVALIDARG;
-    void *slots[4] = {};
-    memcpy(slots, vtbl, sizeof slots);
-    if (!slots[1] || !slots[2] || !slots[3]) return E_INVALIDARG;
-    pTask->AddRef();
+    if (!tt_probe_com_slots(pTask, { 1, 2, 3 }, false)) return E_INVALIDARG;
+    { tt::AppCall app; pTask->AddRef(); }
     auto *w = new (std::nothrow) SHTaskPoolWork{ pTask, delay_ms, options };
     if (!w) {
-        pTask->Release();
+        tt::com_release_safe(pTask);
         return E_OUTOFMEMORY;
     }
     auto pCt = K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE h = pCt ? pCt(nullptr, 0, sh_tp_worker_entry, w, 0, nullptr) : nullptr;
     if (!h) {
         delete w;
-        pTask->Release();
+        tt::com_release_safe(pTask);
         return E_OUTOFMEMORY;
     }
     if (auto pCh = K32(CloseHandle, BOOL, HANDLE)) pCh(h);
@@ -2383,23 +2378,26 @@ static WINAPI HRESULT tt_DllGetActivationFactory_shcore(void *activatableClassId
 static WINAPI HRESULT tt_IStream_Copy(IStream_ *from, IStream_ *to, DWORD cb)
 {
     if (!from || !to) return E_INVALIDARG;
-    if (!tt_mem_readable(from, sizeof(void *)) || !tt_mem_readable(to, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_slots(from, { 7 }, false) || !tt_probe_com_slots(to, { 4 }, false)) return E_INVALIDARG;
     uint64_t rd = 0, wr = 0;
-    HRESULT hr = from->CopyTo(to, (uint64_t)cb, &rd, &wr);
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = from->CopyTo(to, (uint64_t)cb, &rd, &wr); }
     if (hr != E_NOTIMPL) {
         if (hr < 0) return hr;
         return (rd == (uint64_t)cb && wr == (uint64_t)cb) ? S_OK : E_FAIL;
     }
     /* Fallback chunked Read/Write loop for IStream implementations where CopyTo returns E_NOTIMPL */
+    if (!tt_probe_com_slots(from, { 3 }, false)) return E_INVALIDARG;
     BYTE buf[16384];
     DWORD remaining = cb;
     while (remaining > 0) {
         ULONG want = remaining < sizeof(buf) ? remaining : (ULONG)sizeof(buf);
         ULONG got = 0, put_n = 0;
-        hr = from->Read(buf, want, &got);
+        { tt::AppCall app; hr = from->Read(buf, want, &got); }
         if (hr < 0) return hr;
         if (got == 0) break;
-        hr = to->Write(buf, got, &put_n);
+        if (!tt_probe_com_slots(to, { 4 }, false)) return E_INVALIDARG;
+        { tt::AppCall app; hr = to->Write(buf, got, &put_n); }
         if (hr < 0) return hr;
         if (put_n < got) return E_FAIL;
         remaining -= got;
@@ -2410,19 +2408,20 @@ static WINAPI HRESULT tt_IStream_Copy(IStream_ *from, IStream_ *to, DWORD cb)
 
 static WINAPI HRESULT tt_IStream_WriteStr(IStream_ *stm, const WCHAR *psz)
 {
-    if (!stm || !tt_mem_readable(stm, sizeof(void *))) return E_INVALIDARG;
+    if (!stm || !tt_probe_com_slots(stm, { 4 }, false)) return E_INVALIDARG;
     if (!psz) return E_INVALIDARG;
     size_t len = 0;
     if (!tt_safe_wcsnlen(psz, 0xFFFFu + 1u, &len)) return E_INVALIDARG;
     if (len > 0xFFFFu) return E_INVALIDARG;
     uint16_t cch = (uint16_t)len;
     ULONG wr = 0;
-    HRESULT hr = stm->Write(&cch, sizeof(cch), &wr);
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = stm->Write(&cch, sizeof(cch), &wr); }
     if (hr < 0 || wr != sizeof(cch)) return hr < 0 ? hr : E_FAIL;
     if (cch > 0) {
         ULONG bytes = (ULONG)cch * (ULONG)sizeof(WCHAR);
         wr = 0;
-        hr = stm->Write(psz, bytes, &wr);
+        { tt::AppCall app; hr = stm->Write(psz, bytes, &wr); }
         if (hr < 0 || wr != bytes) return hr < 0 ? hr : E_FAIL;
     }
     return S_OK;
@@ -2432,25 +2431,26 @@ static WINAPI HRESULT tt_IStream_ReadStr(IStream_ *stm, WCHAR **ppsz)
 {
     if (!ppsz || !tt_mem_writable(ppsz, sizeof(void *))) return E_POINTER;
     *ppsz = nullptr;
-    if (!stm || !tt_mem_readable(stm, sizeof(void *))) return E_INVALIDARG;
+    if (!stm || !tt_probe_com_slots(stm, { 3 }, false)) return E_INVALIDARG;
     uint16_t cch = 0;
     ULONG rd = 0;
-    HRESULT hr = stm->Read(&cch, sizeof(cch), &rd);
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = stm->Read(&cch, sizeof(cch), &rd); }
     if (hr < 0 || rd != sizeof(cch)) return hr < 0 ? hr : E_FAIL;
     size_t alloc_bytes = ((size_t)cch + 1u) * sizeof(WCHAR);
     WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(alloc_bytes);
     if (!buf) return E_OUTOFMEMORY;
+    tt::CallRefs refs;
+    refs.hold(buf, [](void *p) { tt_CoTaskMemFree(p); });
     if (cch > 0) {
         ULONG bytes = (ULONG)cch * (ULONG)sizeof(WCHAR);
         rd = 0;
-        hr = stm->Read(buf, bytes, &rd);
-        if (hr < 0 || rd != bytes) {
-            tt_CoTaskMemFree(buf);
-            return hr < 0 ? hr : E_FAIL;
-        }
+        { tt::AppCall app; hr = stm->Read(buf, bytes, &rd); }
+        if (hr < 0 || rd != bytes) return hr < 0 ? hr : E_FAIL;
     }
     buf[cch] = 0;
-    *ppsz = buf;
+    if (!tt_poke_copy(ppsz, &buf, sizeof buf)) return E_POINTER;
+    refs.give(buf);
     return S_OK;
 }
 

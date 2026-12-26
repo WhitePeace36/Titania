@@ -706,7 +706,7 @@ static BOOL unexpand_env(const WCHAR *p, WCHAR *buf, UINT len)
         DWORD n = SHL_API("kernel32", GetEnvironmentVariableW, DWORD, const WCHAR *, WCHAR *, DWORD)((const WCHAR *)v, val, MAXP);
         if (!n || n >= MAXP) continue;
         if (val[n - 1] == '\\') val[--n] = 0;
-        if (n > best && !snicmp(p, val, n)) { best = n; bv = v; }
+        if (n > best && !snicmp(p, val, n) && (val[n - 1] == ':' || p[n] == 0 || p[n] == '\\')) { best = n; bv = v; }
     }
     if (!bv) return FALSE;
     wstr r = (const WCHAR *)u"%"; r += (const WCHAR *)bv; r += '%'; r += p + best;

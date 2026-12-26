@@ -8,10 +8,12 @@
 #include "util/k32_alloc.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
 #include <new>
 #include <unordered_set>
+#include <vector>
 
 using namespace shl;
 using tt::IUnknown;
@@ -550,17 +552,21 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
     auto get_ace = SHL_API("advapi32", GetAce, BOOL, void *, DWORD, void **);
     if (!alloc_sid || !free_sid || !len_sid || !init_acl || !add_allow || !add_deny || !init_sd || !set_dacl || !get_ace)
         return nullptr;
+    std::vector<SHELL_USER_PERMISSION_> snaps((size_t)count);
     void **sids = (void **)calloc((size_t)count, sizeof(void *));
     BYTE *owned_malloc = (BYTE *)calloc((size_t)count, 1);
     if (!sids || !owned_malloc) { free(sids); free(owned_malloc); return nullptr; }
     DWORD acl_sz = 8; /* sizeof(ACL) */
     bool ok = true;
     for (int i = 0; i < count; i++) {
-        const SHELL_USER_PERMISSION_ *p = rgsup[i];
-        if (!p || !tt_mem_readable(p, sizeof(*p))) { ok = false; break; }
+        const SHELL_USER_PERMISSION_ *p = nullptr;
+        if (!tt_peek_copy(&p, &rgsup[i], sizeof(p)) || !p || !tt_peek_copy(&snaps[(size_t)i], p, sizeof(SHELL_USER_PERMISSION_))) {
+            ok = false; break;
+        }
+        const SHELL_USER_PERMISSION_ &sp = snaps[(size_t)i];
         bool zero_auth = true;
-        for (int b = 0; b < 6; b++) if (p->sid.auth[b]) { zero_auth = false; break; }
-        if (zero_auth && p->sid.group_id == 0 && p->sid.user_id == 0) {
+        for (int b = 0; b < 6; b++) if (sp.sid.auth[b]) { zero_auth = false; break; }
+        if (zero_auth && sp.sid.group_id == 0 && sp.sid.user_id == 0) {
             /* susCurrentUser: resolve the current thread/process token's TokenUser SID */
             HANDLE tok = nullptr;
             if ((!open_tt || !open_tt((HANDLE)(intptr_t)-2, 0x0008 /* TOKEN_QUERY */, TRUE, &tok)) &&
@@ -581,11 +587,11 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
             sids[i] = dup;
             owned_malloc[i] = 1;
         } else {
-            BYTE nsub = p->sid.user_id ? 2 : 1;
-            if (!alloc_sid(p->sid.auth, nsub, p->sid.group_id, p->sid.user_id, 0, 0, 0, 0, 0, 0, &sids[i])) { ok = false; break; }
+            BYTE nsub = sp.sid.user_id ? 2 : 1;
+            if (!alloc_sid(sp.sid.auth, nsub, sp.sid.group_id, sp.sid.user_id, 0, 0, 0, 0, 0, 0, &sids[i])) { ok = false; break; }
         }
         DWORD ace_sz = 8 + len_sid(sids[i]); /* ACE_HEADER + ACCESS_MASK + SID */
-        acl_sz += ace_sz * (p->inherit ? 2u : 1u);
+        acl_sz += ace_sz * (sp.inherit ? 2u : 1u);
         if (acl_sz > 0xFFFFu) { ok = false; break; }
     }
     const size_t sd_sz = sizeof(void *) * 5; /* sizeof(SECURITY_DESCRIPTOR) = 40 (x64) / 20 (x86) */
@@ -595,15 +601,15 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
         ok = init_sd(buf, 1 /* SECURITY_DESCRIPTOR_REVISION */) && init_acl(acl, acl_sz, 2 /* ACL_REVISION */);
         DWORD aces = 0;
         for (int i = 0; ok && i < count; i++) {
-            const SHELL_USER_PERMISSION_ *p = rgsup[i];
-            auto add = (p->access_type == 1 /* ACCESS_DENIED_ACE_TYPE */) ? add_deny : add_allow;
-            ok = add(acl, 2, 0, p->access_mask, sids[i]) != 0;
+            const SHELL_USER_PERMISSION_ &sp = snaps[(size_t)i];
+            auto add = (sp.access_type == 1 /* ACCESS_DENIED_ACE_TYPE */) ? add_deny : add_allow;
+            ok = add(acl, 2, 0, sp.access_mask, sids[i]) != 0;
             aces++;
-            if (ok && p->inherit) {
+            if (ok && sp.inherit) {
                 /* Windows stores the caller's low byte as the AceFlags as is; AddAccess*AceEx refuses flags beyond 0x1F */
                 void *ace = nullptr;
-                ok = add(acl, 2, p->inherit_mask & 0x1Fu, p->inherit_access_mask, sids[i]) && get_ace(acl, aces++, &ace);
-                if (ok) ((BYTE *)ace)[1] = (BYTE)p->inherit_mask;   /* ACE_HEADER.AceFlags */
+                ok = add(acl, 2, sp.inherit_mask & 0x1Fu, sp.inherit_access_mask, sids[i]) && get_ace(acl, aces++, &ace);
+                if (ok) ((BYTE *)ace)[1] = (BYTE)sp.inherit_mask;   /* ACE_HEADER.AceFlags */
             }
         }
         if (ok) ok = set_dacl(buf, TRUE, acl, FALSE) != 0;

@@ -10,6 +10,7 @@
 #include "istream.h"
 #include "util/k32_alloc.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
@@ -66,29 +67,40 @@ struct FileStream final : IStream_ {
     }
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
     {
+        if (got && !tt_mem_writable(got, sizeof(*got))) return STG_E_INVALIDPOINTER_;
+        if (n && (!buf || !tt_mem_writable(buf, n))) {
+            if (got) tt_poke(got, (ULONG)0);
+            return STG_E_INVALIDPOINTER_;
+        }
         DWORD r = 0;
         if (n && !K32(ReadFile, BOOL, HANDLE, void *, DWORD, DWORD *, void *)(h, buf, n, &r, nullptr)) {
-            if (got) *got = 0;
+            if (got) tt_poke(got, (ULONG)0);
             return STG_E_ACCESSDENIED_;
         }
-        if (got) *got = r;
+        if (got && !tt_poke(got, (ULONG)r)) return STG_E_INVALIDPOINTER_;
         return r < n ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *put_) override
     {
+        if (put_ && !tt_mem_writable(put_, sizeof(*put_))) return STG_E_INVALIDPOINTER_;
         if (!writable()) return STG_E_ACCESSDENIED_;
+        if (n && (!buf || !tt_mem_readable(buf, n))) return STG_E_INVALIDPOINTER_;
         DWORD w = 0;
         if (n && !K32(WriteFile, BOOL, HANDLE, const void *, DWORD, DWORD *, void *)(h, buf, n, &w, nullptr))
             return K32(GetLastError, DWORD, void)() == 5 ? STG_E_ACCESSDENIED_ : STG_E_MEDIUMFULL_;
-        if (put_) *put_ = w;
+        if (put_ && !tt_poke(put_, (ULONG)w)) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI Seek(int64_t off, DWORD origin, uint64_t *newpos) override
     {
+        if (newpos && !tt_mem_writable(newpos, sizeof(*newpos))) return STG_E_INVALIDPOINTER_;
         if (origin > 2) return E_INVALIDARG;
         int64_t np = 0;
         if (!K32(SetFilePointerEx, BOOL, HANDLE, int64_t, int64_t *, DWORD)(h, off, &np, origin)) return STG_E_INVALIDFUNCTION_;
-        if (newpos) *newpos = (uint64_t)np;
+        if (newpos) {
+            uint64_t upos = (uint64_t)np;
+            if (!tt_poke_copy(newpos, &upos, sizeof upos)) return STG_E_INVALIDPOINTER_;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetSize(uint64_t n) override
@@ -107,7 +119,7 @@ struct FileStream final : IStream_ {
     {
         if (rd && !tt_mem_writable(rd, sizeof(*rd))) return STG_E_INVALIDPOINTER_;
         if (wr && !tt_mem_writable(wr, sizeof(*wr))) return STG_E_INVALIDPOINTER_;
-        if (dst && !tt_probe_com_iface(dst, 5, true)) return STG_E_INVALIDPOINTER_;
+        if (!dst || !tt_probe_com_iface(dst, 5, true)) return STG_E_INVALIDPOINTER_;
         uint64_t in = 0, out = 0;
         constexpr size_t CHUNK = 65536;
         BYTE *buf = (BYTE *)malloc(CHUNK);   /* (seen by a stream copied onto itself: it reads what it has written, Win11 26100) */
@@ -116,7 +128,7 @@ struct FileStream final : IStream_ {
         tt::CallRefs refs;
         refs.hold(buf, free);
         AddRef(); refs.hold(this);   /* the target can drop the last reference */
-        while (in < n && dst) {
+        while (in < n) {
             ULONG want = (ULONG)(n - in < CHUNK ? n - in : CHUNK), got = 0, put_ = 0;
             if (FAILED(hr = Read(buf, want, &got)) || !got) break;
             in += got;
@@ -125,8 +137,8 @@ struct FileStream final : IStream_ {
             out += put_;
             if (put_ < got) break;
         }
-        if (rd) *rd = in;
-        if (wr) *wr = out;
+        if (rd && !tt_poke_copy(rd, &in, sizeof in)) return STG_E_INVALIDPOINTER_;
+        if (wr && !tt_poke_copy(wr, &out, sizeof out)) return STG_E_INVALIDPOINTER_;
         return FAILED(hr) ? hr : S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override { K32(FlushFileBuffers, BOOL, HANDLE)(h); return S_OK; }
@@ -156,16 +168,19 @@ struct FileStream final : IStream_ {
     }
     HRESULT WINAPI Stat(STATSTG_ *st, DWORD flags) override
     {
-        if (!st) return STG_E_INVALIDPOINTER_;
-        memset(st, 0, sizeof *st);
+        if (!st || !tt_mem_writable(st, sizeof *st)) return STG_E_INVALIDPOINTER_;
+        STATSTG_ local = {};
         FILE_INFO_ fi;
-        if (!K32(GetFileInformationByHandle, BOOL, HANDLE, FILE_INFO_ *)(h, &fi)) return hr_last();
-        st->type = 2;   /* STGTY_STREAM */
-        st->cbSize = (uint64_t)fi.size_hi << 32 | fi.size_lo;
-        st->mtime = ft64(fi.w);
-        st->ctime = ft64(fi.c);
-        st->atime = ft64(fi.a);
-        st->grfMode = mode;
+        if (!K32(GetFileInformationByHandle, BOOL, HANDLE, FILE_INFO_ *)(h, &fi)) {
+            tt_poke_copy(st, &local, sizeof local);
+            return hr_last();
+        }
+        local.type = 2;   /* STGTY_STREAM */
+        local.cbSize = (uint64_t)fi.size_hi << 32 | fi.size_lo;
+        local.mtime = ft64(fi.w);
+        local.ctime = ft64(fi.c);
+        local.atime = ft64(fi.a);
+        local.grfMode = mode;
         if (!(flags & 1 /* STATFLAG_NONAME */)) {
             size_t chars = 0, bytes = 0;
             if (!tt::checked_add(name.size(), (size_t)1, &chars) || !tt::checked_mul(chars, sizeof(WCHAR), &bytes))
@@ -173,17 +188,29 @@ struct FileStream final : IStream_ {
             WCHAR *n = (WCHAR *)tt_CoTaskMemAlloc(bytes);
             if (!n) return E_OUTOFMEMORY;
             put(n, name.c_str(), name.size(), chars);
-            st->pwcsName = n;
+            local.pwcsName = n;
+        }
+        if (!tt_poke_copy(st, &local, sizeof local)) {
+            if (local.pwcsName) tt_CoTaskMemFree(local.pwcsName);
+            return STG_E_INVALIDPOINTER_;
         }
         return S_OK;
     }
-    HRESULT WINAPI Clone(IStream_ **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI Clone(IStream_ **out) override
+    {
+        if (out) {
+            if (!tt_mem_writable(out, sizeof(*out))) return STG_E_INVALIDPOINTER_;
+            *out = nullptr;
+        }
+        return E_NOTIMPL;
+    }
 };
 
 HRESULT create_on_file(const WCHAR *file, DWORD mode, DWORD attrs, BOOL create, IStream_ *tmpl, IStream_ **out)
 {
     (void)tmpl;
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!file) return E_INVALIDARG;
     /* reads work on a STGM_WRITE stream too (Windows opens it for reading as well) */
@@ -207,7 +234,10 @@ HRESULT create_on_file(const WCHAR *file, DWORD mode, DWORD attrs, BOOL create, 
         K32(CloseHandle, BOOL, HANDLE)(h);
         return E_OUTOFMEMORY;
     }
-    *out = s;
+    if (!tt_poke_copy(out, &s, sizeof s)) {
+        s->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 } // namespace
@@ -220,6 +250,7 @@ static WINAPI HRESULT tt_SHCreateStreamOnFileEx(const WCHAR *file, DWORD mode, D
 static WINAPI HRESULT tt_SHCreateStreamOnFileW(const WCHAR *file, DWORD mode, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (mode & (STGM_CONVERT_ | STGM_TRANSACTED_ | STGM_DELETEONRELEASE_)) return E_INVALIDARG;
     return create_on_file(file, mode, 0, FALSE, nullptr, out);
@@ -227,8 +258,10 @@ static WINAPI HRESULT tt_SHCreateStreamOnFileW(const WCHAR *file, DWORD mode, IS
 static WINAPI HRESULT tt_SHCreateStreamOnFileA(const char *file, DWORD mode, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!file) return (HRESULT)0x80070003;   /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
+    if (!tt_safe_cstrnlen(file, 32768, nullptr)) return E_INVALIDARG;
     wstr w = to_w(file);
     return tt_SHCreateStreamOnFileW(w.c_str(), mode, out);
 }

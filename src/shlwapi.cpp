@@ -879,8 +879,10 @@ struct Stream final : IStream_ {
             return S_OK;
         }
         if (!tt_probe_com_slots(dst, {4}, false)) return (HRESULT)0x80030009;
-        if (*(void **)dst == *(void **)static_cast<IStream_ *>(this)) {   /* one of ours on the same memory? A clone or a second one on the HGLOBAL */
-            if (same_memory(static_cast<Stream *>(dst))) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
+        if (Stream *peer = Stream::try_acquire(dst)) {   /* one of ours on the same memory? A clone or a second one on the HGLOBAL */
+            bool same = same_memory(peer);
+            peer->Release();
+            if (same) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
         } else if (IStream_ *in = tt_stream_inside(dst)) {   /* or a stream over a random access stream on it */
             bool same = tt_same_memory(this, in);
             { tt::AppCall app; in->Release(); }

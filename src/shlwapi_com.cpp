@@ -815,15 +815,16 @@ static WINAPI HRESULT tt_IUnknown_HandleIRestrict(IUnknown *obj, const GUID *id,
     HRESULT qhr;
     { tt::AppCall app; qhr = obj->QueryInterface(IID_IServiceProvider_, &sp); }
     if (failed(qhr) || !sp) return E_NOTIMPL;
-    if (!tt_probe_com_iface(sp, 4, true)) { release_safe(sp); return E_NOTIMPL; }
+    tt::CallRefs refs;
+    refs.hold(sp, release_safe);
+    if (!tt_probe_com_iface(sp, 4, true)) return E_NOTIMPL;
     void *r = nullptr;
     HRESULT hr = call<HRESULT>(sp, 3 /* QueryService */, &SID_SRestrictionHandler_, &IID_IRestrict_, &r);
-    release_safe(sp);
+    refs.undo(sp);
     if (failed(hr) || !r) return failed(hr) ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(r, 4, true)) { release_safe(r); return E_FAIL; }
-    hr = call<HRESULT>(r, 3 /* IsRestricted */, id, action, args, result);
-    release_safe(r);
-    return hr;
+    refs.hold(r, release_safe);
+    if (!tt_probe_com_iface(r, 4, true)) return E_FAIL;
+    return call<HRESULT>(r, 3 /* IsRestricted */, id, action, args, result);
 }
 
 /* SHIsExpandableFolder (#195): S_OK when the item's IQueryInfo reports QIF_DONTEXPANDFOLDER's opposite (flag 2,
@@ -839,10 +840,11 @@ static WINAPI HRESULT tt_SHIsExpandableFolder(void *folder, const void *pidl)
     if (failed(call<HRESULT>(folder, 10 /* IShellFolder::GetUIObjectOf */, (HWND)nullptr, (UINT)1, &pidl, &IID_IQueryInfo_,
                              (UINT *)nullptr, &qi)) || !qi)
         return S_FALSE;
-    if (!tt_probe_com_iface(qi, 5, true)) { release_safe(qi); return S_FALSE; }
+    tt::CallRefs refs;
+    refs.hold(qi, release_safe);
+    if (!tt_probe_com_iface(qi, 5, true)) return S_FALSE;
     DWORD flags = 0;
     HRESULT hr = call<HRESULT>(qi, 4 /* IQueryInfo::GetInfoFlags */, &flags);
-    release_safe(qi);
     return failed(hr) ? hr : (flags & 2) ? S_OK : S_FALSE;
 }
 
@@ -857,27 +859,26 @@ static WINAPI HRESULT tt_SHInvokeCommand(HWND hwnd, void *folder, const void *pi
     void *cm = nullptr;
     HRESULT hr = call<HRESULT>(folder, 10 /* GetUIObjectOf */, hwnd, (UINT)1, &pidl, &IID_IContextMenu_, (UINT *)nullptr, &cm);
     if (failed(hr) || !cm) return failed(hr) ? hr : E_FAIL;
-    if (!tt_probe_com_iface(cm, 5, true)) { release_safe(cm); return E_FAIL; }
+    tt::CallRefs refs;
+    refs.hold(cm, release_safe);
+    if (!tt_probe_com_iface(cm, 5, true)) return E_FAIL;
     HMENU menu = SHL_API("user32", CreatePopupMenu, HMENU)();
-    if (!menu) hr = E_OUTOFMEMORY;
-    else {
-        hr = call<HRESULT>(cm, 3 /* QueryContextMenu */, menu, (UINT)0, (UINT)1, (UINT)0x7FFF, (UINT)(verb ? 0 /* CMF_NORMAL */ : 1 /* CMF_DEFAULTONLY */));
-        if (!failed(hr)) {
-            UINT id = verb ? 0 : SHL_API("user32", GetMenuDefaultItem, UINT, HMENU, UINT, UINT)(menu, 0, 0);
-            if (!verb && (id == (UINT)-1 || id == 0)) hr = E_FAIL;
-            else {
-                CMINVOKECOMMANDINFO_ ici = {};
-                ici.cbSize = sizeof ici;
-                ici.fMask = 0x00100000;   /* CMIC_MASK_ASYNCOK */
-                ici.hwnd = hwnd;
-                ici.verb = verb ? verb : (const char *)(ULONG_PTR)(id - 1);
-                ici.show = 1;   /* SW_SHOWNORMAL */
-                hr = call<HRESULT>(cm, 4 /* InvokeCommand */, &ici);
-            }
+    if (!menu) return E_OUTOFMEMORY;
+    refs.hold(menu, [](void *m) { SHL_API("user32", DestroyMenu, BOOL, HMENU)((HMENU)m); });
+    hr = call<HRESULT>(cm, 3 /* QueryContextMenu */, menu, (UINT)0, (UINT)1, (UINT)0x7FFF, (UINT)(verb ? 0 /* CMF_NORMAL */ : 1 /* CMF_DEFAULTONLY */));
+    if (!failed(hr)) {
+        UINT id = verb ? 0 : SHL_API("user32", GetMenuDefaultItem, UINT, HMENU, UINT, UINT)(menu, 0, 0);
+        if (!verb && (id == (UINT)-1 || id == 0)) hr = E_FAIL;
+        else {
+            CMINVOKECOMMANDINFO_ ici = {};
+            ici.cbSize = sizeof ici;
+            ici.fMask = 0x00100000;   /* CMIC_MASK_ASYNCOK */
+            ici.hwnd = hwnd;
+            ici.verb = verb ? verb : (const char *)(ULONG_PTR)(id - 1);
+            ici.show = 1;   /* SW_SHOWNORMAL */
+            hr = call<HRESULT>(cm, 4 /* InvokeCommand */, &ici);
         }
-        SHL_API("user32", DestroyMenu, BOOL, HMENU)(menu);
     }
-    release_safe(cm);
     return hr;
 }
 static WINAPI HRESULT tt_SHInvokeDefaultCommand(HWND hwnd, void *folder, const void *pidl) { return tt_SHInvokeCommand(hwnd, folder, pidl, nullptr); }

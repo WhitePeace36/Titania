@@ -14864,3 +14864,18 @@ src/user32_ext.cpp                   ^test_h15i_u32_1440\b
 src/user32_rim_inject_ext.cpp        ^test_h15i_u32_1440\b
 src/user32_input.cpp                 ^test_h15i_u32_1440\b
 tests/test_h15i_u32_1440.c           ^test_h15i_u32_1440\b
+
+# Hunt-15 P4C Shell / Shlwapi / ShCore / IEFrame / URLMon (H15I-1/2/3/4/8/10/11/14/17/18/19/21/22/23)
+src/ieframe_webbrowser.cpp           ^test_h15i_shl_1440\b
+src/shell32_ui.cpp                   ^test_h15i_shl_1440\b
+src/shell_ext.cpp                    ^test_h15i_shl_1440\b
+src/shlwapi.cpp                      ^test_h15i_shl_1440\b
+src/shcore_ext.cpp                   ^test_h15i_shl_1440\b
+src/shlwapi_misc.cpp                 ^test_h15i_shl_1440\b
+src/urlmon.cpp                       ^test_h15i_shl_1440\b
+src/shlwapi_stream.cpp               ^test_h15i_shl_1440\b
+src/shlwapi_com.cpp                  ^test_h15i_shl_1440\b
+src/shlwapi_ext.cpp                  ^test_h15i_shl_1440\b
+src/shlwapi_path.cpp                 ^test_h15i_shl_1440\b
+src/shell32_menu.cpp                 ^test_h15i_shl_1440\b
+tests/test_h15i_shl_1440.c           ^test_h15i_shl_1440\b

@@ -37,6 +37,7 @@
 #include <pthread.h>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 /* Shared net-session counter in p2_web_ext.cpp (ieframe!SetQueryNetSessionCount). */
@@ -1522,8 +1523,16 @@ static constexpr tt::DispTable kHtmlDocumentTable = { kHtmlDocument, std::size(k
 
 class ClassTypeInfo final : public tt::Com<ClassTypeInfo, ITypeInfo_ie> {
     GUID clsid_;
+    pthread_mutex_t attr_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_set<TYPEATTR_ie *> live_attrs_;
 public:
     explicit ClassTypeInfo(const GUID &clsid) : clsid_(clsid) {}
+    ~ClassTypeInfo()
+    {
+        for (TYPEATTR_ie *ta : live_attrs_) delete ta;
+        live_attrs_.clear();
+        pthread_mutex_destroy(&attr_mu_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
@@ -1539,6 +1548,10 @@ public:
         ta->guid = clsid_;
         ta->typekind = 5 /* TKIND_COCLASS */;
         ta->cbAlignment = (WORD)sizeof(void *);
+        {
+            tt::ScopedLock lk(attr_mu_);
+            live_attrs_.insert(ta);
+        }
         *ppTypeAttr = ta;
         return S_OK;
     }
@@ -1578,7 +1591,20 @@ public:
         if (pi && tt_mem_writable(pi, sizeof(*pi))) *pi = 0;
         return E_NOTIMPL;
     }
-    void WINAPI ReleaseTypeAttr(TYPEATTR_ie *pTypeAttr) override { delete pTypeAttr; }
+    void WINAPI ReleaseTypeAttr(TYPEATTR_ie *pTypeAttr) override
+    {
+        if (!pTypeAttr) return;
+        bool owned = false;
+        {
+            tt::ScopedLock lk(attr_mu_);
+            auto it = live_attrs_.find(pTypeAttr);
+            if (it != live_attrs_.end()) {
+                live_attrs_.erase(it);
+                owned = true;
+            }
+        }
+        if (owned) delete pTypeAttr;
+    }
     void WINAPI ReleaseFuncDesc(void *) override {}
     void WINAPI ReleaseVarDesc(void *) override {}
 };
@@ -3944,7 +3970,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         fire_event(DISPID_WINDOWCLOSING_ie, a, 2);
     }
 
-    bool query_ambient(IDispatch_ie *disp, LONG dispid, bool pass_arg_err, VAR_ie *res_out)
+    bool query_ambient(IDispatch_ie *disp, LONG dispid, bool pass_arg_err, bool *bool_out = nullptr)
     {
         if (!disp || !tt_probe_com_iface(disp, 7, true)) return false;
         DISPPARAMS_ie dp{};
@@ -3956,8 +3982,10 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             hr = disp->Invoke(dispid, GUID_NULL_ie, 0, 2 /* DISPATCH_PROPERTYGET */, &dp, &res,
                               nullptr, pass_arg_err ? &arg_err : nullptr);
         }
-        if (res_out) *res_out = res;
-        return SUCCEEDED(hr);
+        bool got_bool = SUCCEEDED(hr) && res.vt == VT_BOOL;
+        if (bool_out && got_bool) *bool_out = (res.i2 != 0);
+        tt_VariantClear(reinterpret_cast<VARIANT *>(&res));
+        return bool_out ? got_bool : SUCCEEDED(hr);
     }
 
     HRESULT on_ambient_property_change(LONG dispID)
@@ -3973,16 +4001,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             return S_OK;
         }
         if (dispID == DISPID_AMBIENT_SILENT_ie) {
-            VAR_ie r{};
-            if (query_ambient(amb_p, DISPID_AMBIENT_SILENT_ie, false, &r) && r.vt == VT_BOOL) {
+            bool b = false;
+            if (query_ambient(amb_p, DISPID_AMBIENT_SILENT_ie, false, &b)) {
                 tt::ScopedLock lk(mu_);
-                silent_ = (r.i2 != 0);
+                silent_ = b;
             }
         } else if (dispID == DISPID_AMBIENT_OFFLINEIFNOTCONN_ie) {
-            VAR_ie r{};
-            if (query_ambient(amb_p, DISPID_AMBIENT_OFFLINEIFNOTCONN_ie, false, &r) && r.vt == VT_BOOL) {
+            bool b = false;
+            if (query_ambient(amb_p, DISPID_AMBIENT_OFFLINEIFNOTCONN_ie, false, &b)) {
                 tt::ScopedLock lk(mu_);
-                offline_ = (r.i2 != 0);
+                offline_ = b;
             }
         }
         return S_OK;
@@ -4146,12 +4174,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
 
         bool off = false, sil = false;
-        VAR_ie vr{};
-        if (n_amb && query_ambient(n_amb->ptr, DISPID_AMBIENT_OFFLINEIFNOTCONN_ie, false, &vr) && vr.vt == VT_BOOL)
-            off = (vr.i2 != 0);
-        vr = VAR_ie{};
-        if (n_amb && query_ambient(n_amb->ptr, DISPID_AMBIENT_SILENT_ie, false, &vr) && vr.vt == VT_BOOL)
-            sil = (vr.i2 != 0);
+        if (n_amb) {
+            bool b = false;
+            if (query_ambient(n_amb->ptr, DISPID_AMBIENT_OFFLINEIFNOTCONN_ie, false, &b)) off = b;
+            if (query_ambient(n_amb->ptr, DISPID_AMBIENT_SILENT_ie, false, &b)) sil = b;
+        }
 
         ensure_hwnd_off_lock(parent_hwnd);
 
@@ -5169,11 +5196,20 @@ public:
         bool back_en = false, fwd_en = false;
         int prev_pos = -1;
         bool prev_ever_back = false;
+        struct GoUndo {
+            WebBrowserImpl *wb;
+            uint32_t seq;
+            int prev_pos;
+            bool prev_ever_back;
+            bool restore_ever_back;
+        };
+        auto *gu = new (std::nothrow) GoUndo{ this, 0, -1, false, true };
+        if (!gu) return E_OUTOFMEMORY;
         HWND h = ensure_hwnd_off_lock(nullptr);
         uint32_t seq = 0;
         {
             tt::ScopedLock lk(mu_);
-            if (history_pos_ <= 0) return E_FAIL;
+            if (history_pos_ <= 0) { delete gu; return E_FAIL; }
             prev_pos = history_pos_;
             prev_ever_back = ever_went_back_;
             history_pos_--;
@@ -5188,10 +5224,27 @@ public:
             pending_url_ = target;
             pending_flags_ = NAV_FL_FROM_GOBACK |
                              ((starts_with_ci(target, "http://") || starts_with_ci(target, "https://")) ? NAV_FL_HTTP : 0);
+            gu->seq = seq;
+            gu->prev_pos = prev_pos;
+            gu->prev_ever_back = prev_ever_back;
         }
+        tt::UnwindUndo go_undo(gu, [](void *p) {
+            auto *u = static_cast<GoUndo *>(p);
+            {
+                tt::ScopedLock lk(u->wb->mu_);
+                if (u->wb->nav_seq_ == u->seq) {
+                    u->wb->nav_pending_ = false;
+                    u->wb->history_pos_ = u->prev_pos;
+                    if (u->restore_ever_back) u->wb->ever_went_back_ = u->prev_ever_back;
+                }
+            }
+            delete u;
+        });
         bool cancel = false;
         fire_before_navigate2(target, 0x40, {}, cancel);
         if (cancel) {
+            go_undo.end();
+            delete gu;
             tt::ScopedLock lk(mu_);
             if (nav_seq_ == seq) {
                 nav_pending_ = false;
@@ -5203,6 +5256,8 @@ public:
         fire_command_state(CSC_NAVIGATEBACK_ie, back_en);
         fire_command_state(CSC_NAVIGATEFORWARD_ie, fwd_en);
         fire_bstr_event(DISPID_PROPERTYCHANGE_ie, u"");
+        go_undo.end();
+        delete gu;
         post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
         return S_OK;
     }
@@ -5212,11 +5267,18 @@ public:
         std::u16string target;
         bool back_en = false, fwd_en = false;
         int prev_pos = -1;
+        struct GoUndo {
+            WebBrowserImpl *wb;
+            uint32_t seq;
+            int prev_pos;
+        };
+        auto *gu = new (std::nothrow) GoUndo{ this, 0, -1 };
+        if (!gu) return E_OUTOFMEMORY;
         HWND h = ensure_hwnd_off_lock(nullptr);
         uint32_t seq = 0;
         {
             tt::ScopedLock lk(mu_);
-            if (history_pos_ < 0 || history_pos_ + 1 >= (int)history_.size()) return E_FAIL;
+            if (history_pos_ < 0 || history_pos_ + 1 >= (int)history_.size()) { delete gu; return E_FAIL; }
             prev_pos = history_pos_;
             history_pos_++;
             target = history_[(size_t)history_pos_];
@@ -5229,10 +5291,25 @@ public:
             pending_url_ = target;
             pending_flags_ = NAV_FL_FROM_GOFORWARD |
                              ((starts_with_ci(target, "http://") || starts_with_ci(target, "https://")) ? NAV_FL_HTTP : 0);
+            gu->seq = seq;
+            gu->prev_pos = prev_pos;
         }
+        tt::UnwindUndo go_undo(gu, [](void *p) {
+            auto *u = static_cast<GoUndo *>(p);
+            {
+                tt::ScopedLock lk(u->wb->mu_);
+                if (u->wb->nav_seq_ == u->seq) {
+                    u->wb->nav_pending_ = false;
+                    u->wb->history_pos_ = u->prev_pos;
+                }
+            }
+            delete u;
+        });
         bool cancel = false;
         fire_before_navigate2(target, 0x40, {}, cancel);
         if (cancel) {
+            go_undo.end();
+            delete gu;
             tt::ScopedLock lk(mu_);
             if (nav_seq_ == seq) {
                 nav_pending_ = false;
@@ -5242,6 +5319,8 @@ public:
         }
         fire_command_state(CSC_NAVIGATEBACK_ie, back_en);
         fire_command_state(CSC_NAVIGATEFORWARD_ie, fwd_en);
+        go_undo.end();
+        delete gu;
         post_wb_msg(h, WM_WB_NAVIGATE_COMPLETE, (WPARAM)seq, 0);
         return S_OK;
     }
@@ -5557,7 +5636,11 @@ static LRESULT WINAPI wb_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
         }
         if (wb) {
+            tt::UnwindUndo rel_undo(static_cast<void *>(wb), [](void *p) {
+                static_cast<WebBrowserImpl *>(p)->inner_release();
+            });
             wb->on_hwnd_destroyed(hwnd);
+            rel_undo.end();
             wb->inner_release();
         }
     } else if (msg == WM_WB_NAVIGATE_COMPLETE || msg == WM_WB_FETCH_DONE || msg == WM_WB_UPDATE_COMMANDS || msg == 0x000F /* WM_PAINT */ || msg == 0x0005 /* WM_SIZE */ ||
@@ -5572,7 +5655,11 @@ static LRESULT WINAPI wb_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         if (wb) {
             LRESULT res = 0;
+            tt::UnwindUndo rel_undo(static_cast<void *>(wb), [](void *p) {
+                static_cast<WebBrowserImpl *>(p)->inner_release();
+            });
             bool done = wb->on_wnd_message(hwnd, msg, wParam, &res);
+            rel_undo.end();
             wb->inner_release();
             if (done) return res;
         }
