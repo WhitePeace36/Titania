@@ -4717,9 +4717,8 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             bool marked_busy = false;
             struct SyncBusyGuard {
                 tt_object *obj; bool *on;
-                ~SyncBusyGuard() { if (*on && obj) tt_pipe_transfer_done(obj); }
+                ~SyncBusyGuard() { if (*on && obj) { *on = false; tt_pipe_transfer_done(obj); } }
             } busy_guard = { o, &marked_busy };
-            if (!o->u.file.overlapped) { tt_pipe_transfer_pends(o); marked_busy = true; }
             bool alertable = !o->u.file.overlapped && p->alertable;
             NTSTATUS wst = 0;
             bool fell_shared = false, settled = false;
@@ -4732,6 +4731,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 pipe_fd_unref(p);   /* (the caller's pin) */
             };
             std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
+            if (!o->u.file.overlapped) { tt::NoSuspend ns; tt_pipe_transfer_pends(o); marked_busy = true; }
             while (woff < n) {
                 uint32_t fseq = 0;
                 bool progressed = false;
@@ -4823,6 +4823,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 tt::NoSuspend ns;
                 hold.reset();
                 if (efd >= 0) { int f = efd; efd = -1; conn_efd_back(c, d, f); }
+                if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
             }
             if (fell_shared) {
                 done.flush();
@@ -4950,9 +4951,9 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         tt::SyncIo sio(!o->u.file.overlapped);
         struct SyncBusyGuard {
             tt_object *obj; bool *on;
-            ~SyncBusyGuard() { if (*on && obj) tt_pipe_transfer_done(obj); }
+            ~SyncBusyGuard() { if (*on && obj) { *on = false; tt_pipe_transfer_done(obj); } }
         } busy_guard = { o, &marked_busy };
-        if (!o->u.file.overlapped) { tt_pipe_transfer_pends(o); marked_busy = true; }
+        if (!o->u.file.overlapped) { tt::NoSuspend ns; tt_pipe_transfer_pends(o); marked_busy = true; }
         NTSTATUS rst = 0;
         DWORD got = 0;
         bool fell_shared = false;
@@ -5012,6 +5013,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             tt::NoSuspend ns;
             hold.reset();
             if (rd_efd >= 0) { int f = rd_efd; rd_efd = -1; conn_efd_back(c, d, f, need_drain); }
+            if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
         }
         if (fell_shared) {
             done.flush();
@@ -6369,7 +6371,7 @@ BOOL tt_pipe_flush(tt_object *o)
             }
             return TRUE;
         }
-        if (!marked_busy) { tt_pipe_transfer_pends(o); marked_busy = true; }
+        if (!marked_busy) { tt::NoSuspend ns; tt_pipe_transfer_pends(o); marked_busy = true; }
         had_unread = true;
         /* The reader of the last byte tells us (wake_flush; bug: only looks here, up to 16 ms apart). Watch, flag, then another look: a
          * read that did not see the flag is in that look. */

@@ -35,6 +35,7 @@
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include <algorithm>
 #include <cmath>
+#include <string_view>
 #include <fcntl.h>
 #include <unistd.h>
 #include <libxml/parser.h>
@@ -98,17 +99,17 @@ static xmlParserInputPtr xmlNewInputFromMemory(const char *url, const void *mem,
 }
 #endif
 /* the encoding the <?xml ?> declaration at bytes[s] names */
-static std::string declared_encoding(const std::string &bytes, size_t s)
+static std::string declared_encoding(std::string_view bytes, size_t s)
 {
     size_t end = bytes.find("?>", s);
-    if (end == std::string::npos) return {};
+    if (end == std::string_view::npos) return {};
     size_t p = bytes.find("encoding", s);
-    if (p == std::string::npos || p > end) return {};
+    if (p == std::string_view::npos || p > end) return {};
     p += 8;
     while (p < end && (bytes[p] == ' ' || bytes[p] == '\t' || bytes[p] == '\r' || bytes[p] == '\n' || bytes[p] == '=')) p++;
     if (p >= end || (bytes[p] != '"' && bytes[p] != '\'')) return {};
     size_t q = bytes.find(bytes[p], p + 1);
-    return q == std::string::npos || q > end ? std::string() : bytes.substr(p + 1, q - p - 1);
+    return q == std::string_view::npos || q > end ? std::string() : std::string(bytes.substr(p + 1, q - p - 1));
 }
 
 using tt::IUnknown;
@@ -742,6 +743,22 @@ static bool parse_nonneg_index(const WCHAR *s, LONG *out)
 
 std::string utf8(const WCHAR *w);
 static bool safe_utf8(const WCHAR *w, std::string *out, size_t max_chars = 65536);
+static void release_com_safe(void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); }
+struct SelfPin {
+    IUnknown *p = nullptr;
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit SelfPin(IUnknown *u) : undo(nullptr, release_com_safe)
+    {
+        if (u) { u->AddRef(); p = u; undo.held(u); }
+    }
+    __attribute__((always_inline)) ~SelfPin()
+    {
+        undo.end();
+        if (p) p->Release();
+    }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
 
 template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     static constexpr DISPID COLL_BASE = 0x000f4240;
@@ -761,6 +778,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
         if (id == 0 /* DISPID_VALUE */) {
             if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1) return (HRESULT)0x8002000Eu /* DISP_E_BADPARAMCOUNT */;
             if (!p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
+            SelfPin self_pin(owner);
             VARIANT iv; tt_VariantInit(&iv);
             if (tt_VariantChangeType(&iv, &p->rgvarg[0], 0, VT_I4) < 0) return DISP_E_TYPEMISMATCH;
             IXMLDOMNode *n = nullptr;
@@ -956,23 +974,7 @@ HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
     return tt_VariantCopyInd(d, s);
 }
 static void addref_com_safe(IUnknown *p) { if (p && probe_com_slots3(p)) { tt::AppCall app; p->AddRef(); } }
-static void release_com_safe(void *p) { tt::com_release_safe(static_cast<IUnknown *>(p)); }
 static void free_bstr_safe(void *p) { tt_SysFreeString(static_cast<BSTR>(p)); }
-struct SelfPin {
-    IUnknown *p = nullptr;
-    tt::UnwindUndo undo;
-    __attribute__((always_inline)) explicit SelfPin(IUnknown *u) : undo(nullptr, release_com_safe)
-    {
-        if (u) { u->AddRef(); p = u; undo.held(u); }
-    }
-    __attribute__((always_inline)) ~SelfPin()
-    {
-        undo.end();
-        if (p) p->Release();
-    }
-    SelfPin(const SelfPin &) = delete;
-    SelfPin &operator=(const SelfPin &) = delete;
-};
 static HRESULT read_byte_safearray(SAFEARRAY *sa_in, tt::TryBuf *out)
 {
     if (!sa_in) return E_INVALIDARG;
@@ -983,12 +985,15 @@ static HRESULT read_byte_safearray(SAFEARRAY *sa_in, tt::TryBuf *out)
     if (n > (128u << 20)) return E_OUTOFMEMORY;
     if (!n) return S_OK;
     if (!sa.pvData || !tt_mem_readable(sa.pvData, n)) return E_INVALIDARG;
-    void *tmp = malloc(n);
-    if (!tmp) return E_OUTOFMEMORY;
-    bool ok = tt_peek_copy(tmp, sa.pvData, n);
-    bool app = ok && out->append(tmp, n);
-    free(tmp);
-    return !ok ? E_INVALIDARG : (app ? S_OK : E_OUTOFMEMORY);
+    char chunk[8192];
+    const char *src = static_cast<const char *>(sa.pvData);
+    for (size_t off = 0; off < n; ) {
+        size_t take = n - off < sizeof(chunk) ? (n - off) : sizeof(chunk);
+        if (!tt_peek_copy(chunk, src + off, take)) return E_INVALIDARG;
+        if (!out->append(chunk, take)) return E_OUTOFMEMORY;
+        off += take;
+    }
+    return S_OK;
 }
 static void free_var_box_safe(void *p)
 {
@@ -1578,6 +1583,7 @@ template <class I> struct NodeImpl : I {
     {
         if (!child) return E_INVALIDARG;   /* Windows: NULL child leaves *out untouched */
         if (out) *out = NULL;              /* Windows: NULL on subsequent failure */
+        SelfPin self_pin(this);
         bool has_ref = (ref.vt == VT_UNKNOWN || ref.vt == VT_DISPATCH) && ref.punkVal != NULL;
         NodeProbe rp(has_ref ? ref.punkVal : NULL);
         if (has_ref && !rp.ptr) return E_INVALIDARG;
@@ -1602,6 +1608,7 @@ template <class I> struct NodeImpl : I {
     {
         if (!nw || !old) return E_INVALIDARG;   /* Windows: NULL arg leaves *out untouched */
         if (out) *out = NULL;
+        SelfPin self_pin(this);
         NodeProbe np(nw), op(old);
         {
             DocMultiLock lock_(unk, doc_self_, np.ptr, op.ptr);
@@ -1621,6 +1628,7 @@ template <class I> struct NodeImpl : I {
     {
         if (!child) return E_INVALIDARG;   /* Windows: NULL child leaves *out untouched */
         if (out) *out = NULL;
+        SelfPin self_pin(this);
         NodeProbe cp(child);
         {
             DocMultiLock lock_(unk, doc_self_, cp.ptr);
@@ -1639,6 +1647,7 @@ template <class I> struct NodeImpl : I {
     {
         if (!child) return E_INVALIDARG;
         if (out) *out = NULL;
+        SelfPin self_pin(this);
         NodeProbe cp(child);
         HRESULT hr;
         { DocMultiLock lock_(unk, doc_self_, cp.ptr); hr = insert_locked(cp.ptr, NULL); }
@@ -2330,10 +2339,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             if (writing) {
                 LOCK;
                 if (my_gen == owner->write_stream_gen) {
-                    if (write_buf.size() <= (128u << 20)) {
-                        std::string s(write_buf.data() ? write_buf.data() : "", write_buf.size());
-                        owner->parse(s, false, nullptr);
-                    }
+                    if (write_buf.size() <= (128u << 20))
+                        owner->parse(std::string_view(write_buf.data() ? write_buf.data() : "", write_buf.size()), false, nullptr);
                     owner->dirty = false;
                 }
             }
@@ -2584,6 +2591,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         }
         HRESULT WINAPI SaveCompleted(IUnknown *pimk, IUnknown *) override
         {
+            SelfPin self_pin(owner);
             if (pimk && probe_com_slots3(pimk)) set_moniker(pimk);
             return S_OK;
         }
@@ -2794,7 +2802,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         replace(d);
         return true;
     }
-    HRESULT parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL *ok);
+    HRESULT parse(std::string_view bytes, bool force_utf8, VARIANT_BOOL *ok);
     bool save_bytes(std::string *out);
 
     HRESULT WINAPI get_doctype(IXMLDOMDocumentType **out) override
@@ -2817,6 +2825,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
     HRESULT WINAPI putref_documentElement(IXMLDOMElement *e) override
     {
+        SelfPin self_pin(this);
         NodeProbe ep(e);
         DocMultiLock lock_(nullptr, this, ep.ptr);
         xmlNodePtr n = unwrap_locked(ep.ptr);
@@ -3128,6 +3137,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI importNode(IXMLDOMNode *n, VARIANT_BOOL deep, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+        SelfPin self_pin(this);
         NodeProbe np(n);
         DocMultiLock lock_(nullptr, this, np.ptr);
         xmlNodePtr x = unwrap_locked(np.ptr);
@@ -3689,6 +3699,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
     }
     HRESULT WINAPI setAttributeNode(IXMLDOMAttribute *attr, IXMLDOMAttribute **out) override
     {
+        SelfPin self_pin(this);
         NodeProbe ap(attr);
         std::vector<Document *> old_docs;
         {
@@ -3721,6 +3732,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
     }
     HRESULT WINAPI removeAttributeNode(IXMLDOMAttribute *attr, IXMLDOMAttribute **out) override
     {
+        SelfPin self_pin(this);
         NodeProbe ap(attr);
         {
             DocMultiLock lock_(unk, doc_self_, ap.ptr);
@@ -5237,6 +5249,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
             if (!tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
             *out = NULL;
         }
+        SelfPin self_pin(this);
         NodeProbe np(item);
         DocMultiLock lock_(owner_unk, nullptr, np.ptr);
         xmlNodePtr a = unwrap_locked(np.ptr);
@@ -7512,6 +7525,7 @@ HRESULT WINAPI NodeList::putref_context(IXMLDOMNode *node)
         for (NodeUnk *u : drop) u->Release();
         return hr;
     }
+    SelfPin self_pin(this);
     NodeProbe np(node);
     {
         LOCK;
@@ -7531,6 +7545,7 @@ HRESULT WINAPI NodeList::matches(IXMLDOMNode *node, IXMLDOMNode **out)
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
     *out = NULL;
     if (!node) return E_INVALIDARG;
+    SelfPin self_pin(this);
     NodeProbe np(node);
     LOCK;
     xmlNodePtr target = unwrap_locked(np.ptr);
@@ -7902,6 +7917,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::transformNode(IXMLDOMNode *sheet,
 {
     if (!sheet || !out) return E_INVALIDARG;
     *out = NULL;
+    SelfPin self_pin(this);
     NodeProbe sp(sheet);
     DocMultiLock lock_(unk, doc_self_, sp.ptr);
     HRESULT hr = transform_node_locked(node, sp.ptr, out, NULL);
@@ -7913,6 +7929,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::transformNodeToObject(IXMLDOMNode
     if (!sheet) return E_INVALIDARG;
     if (dst.vt != VT_UNKNOWN && dst.vt != VT_DISPATCH) return E_INVALIDARG;
     if (!dst.punkVal) return E_INVALIDARG;
+    SelfPin self_pin(this);
     NodeProbe sp(sheet);
     if (Document *out_doc = our_document_pinned(dst.punkVal)) {   /* one of our documents: load the result into it */
         BSTR s = NULL;
@@ -8013,7 +8030,7 @@ static xmlDocPtr parse_external(const std::string &bytes, const char *uri, xmlDi
     xmlFreeParserCtxt(pc);
     return d;
 }
-static void scan_parsed_xml_meta(const std::string &bytes, xmlDocPtr d,
+static void scan_parsed_xml_meta(std::string_view bytes, xmlDocPtr d,
                                  std::unordered_set<xmlNodePtr> &explicit_open,
                                  std::unordered_map<xmlNodePtr, std::vector<std::string>> &attr_ord,
                                  std::string &raw_dtd)
@@ -8059,7 +8076,7 @@ static void scan_parsed_xml_meta(const std::string &bytes, xmlDocPtr d,
                 else if (dc == '>' && br == 0) break;
             }
             if (raw_dtd.empty()) {
-                std::string raw = bytes.substr(i, j - i);
+                std::string_view raw = bytes.substr(i, j - i);
                 std::string norm;
                 norm.reserve(raw.size() + 16);
                 for (size_t k = 0; k < raw.size(); k++) {
@@ -8100,7 +8117,7 @@ static void scan_parsed_xml_meta(const std::string &bytes, xmlDocPtr d,
             if (bytes[j] == '/' && j + 1 < bytes.size() && bytes[j + 1] == '>') { self_close = true; j += 2; break; }
             size_t ns = j;
             while (j < bytes.size() && !isspace((unsigned char)bytes[j]) && bytes[j] != '=' && bytes[j] != '>' && bytes[j] != '/') j++;
-            std::string aname = bytes.substr(ns, j - ns);
+            std::string aname(bytes.substr(ns, j - ns));
             while (j < bytes.size() && isspace((unsigned char)bytes[j])) j++;
             if (j < bytes.size() && bytes[j] == '=') {
                 j++;
@@ -8124,7 +8141,7 @@ static void scan_parsed_xml_meta(const std::string &bytes, xmlDocPtr d,
     }
 }
 
-HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL *ok)
+HRESULT Document::parse(std::string_view bytes, bool force_utf8, VARIANT_BOOL *ok)
 {
     if (ok) *ok = VARIANT_FALSE;
     err_code = 0; err_reason.clear(); err_src.clear(); err_line = err_pos = 0;
@@ -8133,16 +8150,14 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     while (s < bytes.size() && isspace((unsigned char)bytes[s])) s++;
     bool decl = bytes.compare(s, 5, "<?xml") == 0;
     /* Legacy DOMDocument / DOMDocument26 loadXML() allows leading whitespace before <?xml?> (domdoc.c:1576). */
-    std::string trimmed_bytes;
-    const std::string *raw_in = &bytes;
+    std::string_view raw_in = bytes;
     if (allow_leading_ws && force_utf8 && decl && s > 0 && bytes.compare(0, 3, "\xEF\xBB\xBF") != 0) {
-        trimmed_bytes = bytes.substr(s);
-        raw_in = &trimmed_bytes;
+        raw_in = bytes.substr(s);
         s = 0;
     }
     /* Windows MSXML does not support "Windows-936" as an XML encoding name (domdoc.c:11937). */
     if (!force_utf8 && decl) {
-        std::string enc = declared_encoding(*raw_in, s);
+        std::string enc = declared_encoding(raw_in, s);
         if (!strcasecmp(enc.c_str(), "windows-936")) {
             err_code = (LONG)0xC00CE56E;
             err_reason = "System does not support the specified encoding.\r\n";
@@ -8175,9 +8190,9 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     /* Preserve raw \r/\n/\t inside quoted start-tag attribute values for MSXML6 NormalizeAttributeValues
      * while skipping comments, CDATA sections, PIs, and declarations verbatim so payloads are never altered. */
     std::string patched_bytes;
-    const std::string *parse_src = raw_in;
+    std::string_view parse_src = raw_in;
     if ((ver >= 6 || preserve_ws) && force_utf8) {
-        const std::string &src_b = *raw_in;
+        std::string_view src_b = raw_in;
         bool has_attr_ws = false;
         for (char ch : src_b) if (ch == '\r' || ch == '\n' || ch == '\t') { has_attr_ws = true; break; }
         if (has_attr_ws) {
@@ -8189,18 +8204,18 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
                     if (src_b[i] == '<') {
                         if (src_b.compare(i, 9, "<![CDATA[") == 0) {
                             size_t e = src_b.find("]]>", i + 9);
-                            size_t n = (e == std::string::npos) ? (src_b.size() - i) : (e + 3 - i);
-                            patched_bytes.append(src_b, i, n); i += n; continue;
+                            size_t n = (e == std::string_view::npos) ? (src_b.size() - i) : (e + 3 - i);
+                            patched_bytes.append(src_b.data() + i, n); i += n; continue;
                         }
                         if (src_b.compare(i, 4, "<!--") == 0) {
                             size_t e = src_b.find("-->", i + 4);
-                            size_t n = (e == std::string::npos) ? (src_b.size() - i) : (e + 3 - i);
-                            patched_bytes.append(src_b, i, n); i += n; continue;
+                            size_t n = (e == std::string_view::npos) ? (src_b.size() - i) : (e + 3 - i);
+                            patched_bytes.append(src_b.data() + i, n); i += n; continue;
                         }
                         if (src_b.compare(i, 2, "<?") == 0) {
                             size_t e = src_b.find("?>", i + 2);
-                            size_t n = (e == std::string::npos) ? (src_b.size() - i) : (e + 2 - i);
-                            patched_bytes.append(src_b, i, n); i += n; continue;
+                            size_t n = (e == std::string_view::npos) ? (src_b.size() - i) : (e + 2 - i);
+                            patched_bytes.append(src_b.data() + i, n); i += n; continue;
                         }
                         if (src_b.compare(i, 2, "<!") == 0) {
                             int br = 0; char dq = 0; size_t j = i + 2;
@@ -8212,7 +8227,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
                                 else if (dc == ']' && br > 0) br--;
                                 else if (dc == '>' && br == 0) break;
                             }
-                            patched_bytes.append(src_b, i, j - i); i = j; continue;
+                            patched_bytes.append(src_b.data() + i, j - i); i = j; continue;
                         }
                         if (i + 1 < src_b.size() && src_b[i + 1] != '/') in_tag = true;
                     }
@@ -8233,15 +8248,15 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
                     else patched_bytes.push_back(c);
                 }
             }
-            if (rewrote_any) parse_src = &patched_bytes;
+            if (rewrote_any) parse_src = patched_bytes;
         }
     }
     xmlDocPtr d = NULL;
     if (max_size && bytes.size() / 1024 > (size_t)max_size) g.hit = E_OUTOFMEMORY;   /* larger than MaxXMLSize (KB) */
-    else if (parse_src->size() > (size_t)INT_MAX) g.hit = E_OUTOFMEMORY;
+    else if (parse_src.size() > (size_t)INT_MAX) g.hit = E_OUTOFMEMORY;
     /* UTF-16 needs its byte order mark: MSXML does not guess it from "<\0" */
     else if (!force_utf8 && bytes.size() >= 2 && bytes[0] == '<' && bytes[1] == 0) g.hit = 2;
-    else d = xmlCtxtReadMemory(ctx, parse_src->data(), (int)parse_src->size(), base.empty() ? NULL : base.c_str(), force_utf8 ? "UTF-8" : NULL, opts);
+    else d = xmlCtxtReadMemory(ctx, parse_src.data() ? parse_src.data() : "", (int)parse_src.size(), base.empty() ? NULL : base.c_str(), force_utf8 ? "UTF-8" : NULL, opts);
     if (!d || !xmlDocGetRootElement(d) || g.hit != S_OK) {
         const xmlError *e = xmlCtxtGetLastError(ctx);
         err_code = (LONG)0xC00CE501;   /* a generic MSXML parse error code; reason and position say more */
@@ -8257,7 +8272,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         err_line = e ? e->line : 0; err_pos = e ? e->int2 : 0;
         if (e && e->line > 0) {   /* the offending source line */
             size_t p = 0; for (int l = 1; l < e->line && p != std::string::npos; l++) { p = bytes.find('\n', p); if (p != std::string::npos) p++; }
-            if (p != std::string::npos && p <= bytes.size()) err_src = bytes.substr(p, bytes.find('\n', p) - p);
+            if (p != std::string_view::npos && p <= bytes.size()) err_src = std::string(bytes.substr(p, bytes.find('\n', p) - p));
         }
         /* MSXML's code and position (1-based column) for libxml2's error, which stands after the offending construct */
         size_t col = err_pos > 0 ? (size_t)err_pos - 1 : 0;   /* 0-based index of libxml2's column in err_src */
@@ -8318,8 +8333,8 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     std::unordered_set<xmlNodePtr> parsed_ws, parsed_ws_only, parsed_ws_indent, parsed_explicit_open;
     std::unordered_map<xmlNodePtr, std::vector<std::string>> parsed_attr_ord;
     std::string parsed_raw_dtd;
-    if (raw_in->find('\0') == std::string::npos)
-        scan_parsed_xml_meta(*raw_in, d, parsed_explicit_open, parsed_attr_ord, parsed_raw_dtd);
+    if (raw_in.find('\0') == std::string_view::npos)
+        scan_parsed_xml_meta(raw_in, d, parsed_explicit_open, parsed_attr_ord, parsed_raw_dtd);
     if (!preserve_ws) strip_blank_text_rec((xmlNodePtr)d, false, parsed_ws, parsed_ws_only, parsed_ws_indent);
     /* validateOnParse: a document with a DTD must be valid against it (schemas: see validate) */
     /* a DOCTYPE whose external DTD could not be read (a network URL: loads are local only) has
@@ -8470,6 +8485,7 @@ HRESULT WINAPI Document::validateNode(IXMLDOMNode *n, IXMLDOMParseError **out)
 HRESULT Document::validate_impl(IXMLDOMNode *n, IXMLDOMParseError **out, bool allow_doc)
 {
     if (out && !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+    SelfPin self_pin(this);
     NodeProbe np(n && n != this ? n : NULL);
     DocMultiLock lock_(nullptr, this, np.ptr);
     if (out) *out = NULL;
@@ -8543,6 +8559,8 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
     SelfPin self_pin(this);
     /* extract input (file I/O, SAFEARRAY, guest IStream/IXMLDOMNode COM calls) completely OUTSIDE msx_lock */
     std::string bytes, new_url;
+    tt::TryBuf sa_bytes;
+    bool use_sa_bytes = false;
     bool set_url = false, clear_url = false, force_utf8 = false;
     LONG load_err = 0;
     const char *load_reason = NULL;
@@ -8575,11 +8593,10 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
             }
         }
     } else if (s.vt == (VT_ARRAY | VT_UI1) && s.parray) {
-        tt::TryBuf tb;
-        HRESULT hr = read_byte_safearray(s.parray, &tb);
+        HRESULT hr = read_byte_safearray(s.parray, &sa_bytes);
         var_refs.undo(sp);
         if (hr < 0) return hr;
-        if (tb.size()) bytes.assign(tb.data(), tb.size());
+        use_sa_bytes = true;
     } else if ((s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) && s.punkVal) {
         tt::CallRefs refs;
         IUnknown *src_unk = s.punkVal;
@@ -8618,7 +8635,10 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
     if (set_url) url = new_url;
     else if (clear_url) url.clear();
     if (load_err) { err_code = load_err; err_reason = load_reason; return S_FALSE; }
-    return parse(bytes, force_utf8, ok);
+    std::string_view view = use_sa_bytes
+        ? std::string_view(sa_bytes.data() ? sa_bytes.data() : "", sa_bytes.size())
+        : std::string_view(bytes);
+    return parse(view, force_utf8, ok);
 }
 /* the document as save() writes it: in its declaration's encoding, CRLF line ends */
 bool Document::save_bytes(std::string *crlf_out)
@@ -8854,6 +8874,7 @@ struct XslTemplate final : IXSLTemplate {
             if (old) old->Release();
             return S_OK;
         }
+        SelfPin self_pin(this);
         NodeProbe np(n);
         IXMLDOMNode *old = NULL;
         HRESULT hr = S_OK;
@@ -9628,6 +9649,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
         if (!n) return E_INVALIDARG;
+        SelfPin self_pin(this);
         NodeProbe np(n);
         std::string xname, ns;
         bool is_attr = false;

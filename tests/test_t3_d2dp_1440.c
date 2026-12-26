@@ -48,6 +48,7 @@ DEFINE_GUID(IID_IXSLTemplate_T,        0x2933bf93, 0x7b36, 0x11d2, 0xb2, 0x0e, 0
 DEFINE_GUID(IID_IXMLDOMSchemaColl2_T,  0x50ea08b0, 0xdd1b, 0x4664, 0x9a, 0x50, 0xc2, 0xf4, 0x0f, 0x4b, 0xd7, 0x9a);
 DEFINE_GUID(IID_IPersistMoniker_T,     0x79eac9c9, 0xbaf9, 0x11ce, 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b);
 DEFINE_GUID(IID_IPersistStreamInit_T,  0x7fd52380, 0x4e07, 0x101b, 0xae, 0x2d, 0x08, 0x00, 0x2b, 0x2e, 0xc7, 0x13);
+DEFINE_GUID(IID_IDispatchEx_T,         0xa6ef9860, 0xc720, 0x11d0, 0x93, 0x37, 0x00, 0xa0, 0xc9, 0x0d, 0xca, 0xa9);
 DEFINE_GUID(CLSID_SampleGrabber_T,     0xc1f400a0, 0x3f08, 0x11d3, 0x9f, 0x0b, 0x00, 0x60, 0x08, 0x03, 0x9e, 0x37);
 DEFINE_GUID(IID_IBaseFilter_T,         0x56a86895, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 DEFINE_GUID(IID_IMediaPosition_T,      0x56a868b2, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
@@ -518,6 +519,29 @@ static IStreamVtbl g_sr_stm_vtbl = {
     sr_stm_setsize, sr_stm_copyto, sr_stm_commit, sr_stm_revert, sr_stm_lock, sr_stm_unlock, sr_stm_stat, sr_stm_clone
 };
 
+typedef struct SelfRelWrapNode {
+    void **lpVtbl;
+    LONG refs;
+    IUnknown *inner;
+    IUnknown *target;
+    ULONG rem_after_release;
+    int released;
+} SelfRelWrapNode;
+
+static HRESULT STDMETHODCALLTYPE srwn_qi(IUnknown *s, REFIID iid, void **out)
+{
+    SelfRelWrapNode *w = (SelfRelWrapNode *)s;
+    if (!w->released && w->target) {
+        w->released = 1;
+        w->rem_after_release = IUnknown_Release(w->target);
+        w->target = NULL;
+    }
+    return IUnknown_QueryInterface(w->inner, iid, out);
+}
+static ULONG STDMETHODCALLTYPE srwn_ar(IUnknown *s) { return (ULONG)InterlockedIncrement(&((SelfRelWrapNode *)s)->refs); }
+static ULONG STDMETHODCALLTYPE srwn_rel(IUnknown *s) { return (ULONG)InterlockedDecrement(&((SelfRelWrapNode *)s)->refs); }
+static void *g_srwn_vtbl[3] = { (void *)srwn_qi, (void *)srwn_ar, (void *)srwn_rel };
+
 static void test_h15l_16_msxml_selfpin(void)
 {
     /* (a) NodeImpl::put_nodeValue */
@@ -700,6 +724,92 @@ static void test_h15l_16_msxml_selfpin(void)
             }
         }
         REL(tpl); REL(xsl);
+    }
+    /* (m) NodeImpl::appendChild (NodeProbe QI releases parent element) */
+    {
+        IXMLDOMDocument2 *d = make_doc(L"<r/>");
+        IXMLDOMElement *root = NULL, *child = NULL;
+        if (d) {
+            IXMLDOMDocument2_get_documentElement(d, &root);
+            BSTR tag = SysAllocString(L"c");
+            IXMLDOMDocument2_createElement(d, tag, &child);
+            SysFreeString(tag);
+            REL(d);
+        }
+        if (root && child) {
+            SelfRelWrapNode wn = { g_srwn_vtbl, 1, (IUnknown *)child, (IUnknown *)root, 0, 0 };
+            IXMLDOMNode *out = NULL;
+            HRESULT hr = IXMLDOMElement_appendChild(root, (IXMLDOMNode *)&wn, &out);
+            CHECK(hr == S_OK && wn.released && wn.rem_after_release >= 1 && out == (IXMLDOMNode *)&wn,
+                  "H15L-16 appendChild NodeProbe self-pin: hr=%#lx rem=%lu", (unsigned long)hr, (unsigned long)wn.rem_after_release);
+            REL(out);
+        }
+        REL(child);
+    }
+    /* (n) Element::removeAttributeNode (NodeProbe QI releases parent element) */
+    {
+        IXMLDOMDocument2 *d = make_doc(L"<r/>");
+        IXMLDOMElement *root = NULL;
+        IXMLDOMAttribute *attr = NULL, *old_a = NULL;
+        if (d) {
+            IXMLDOMDocument2_get_documentElement(d, &root);
+            BSTR an = SysAllocString(L"k");
+            IXMLDOMDocument2_createAttribute(d, an, &attr);
+            SysFreeString(an);
+            if (root && attr) { IXMLDOMElement_setAttributeNode(root, attr, &old_a); REL(old_a); }
+            REL(d);
+        }
+        if (root && attr) {
+            SelfRelWrapNode wn = { g_srwn_vtbl, 1, (IUnknown *)attr, (IUnknown *)root, 0, 0 };
+            IXMLDOMAttribute *out = NULL;
+            HRESULT hr = IXMLDOMElement_removeAttributeNode(root, (IXMLDOMAttribute *)&wn, &out);
+            CHECK(hr == S_OK && wn.released && wn.rem_after_release >= 1 && out == (IXMLDOMAttribute *)&wn,
+                  "H15L-16 removeAttributeNode NodeProbe self-pin: hr=%#lx rem=%lu", (unsigned long)hr, (unsigned long)wn.rem_after_release);
+            REL(out);
+        }
+        REL(attr);
+    }
+    /* (o) MsxCollDispExTearOff::Invoke (VT_DISPATCH index releases NodeList) */
+    {
+        IXMLDOMDocument2 *d = make_doc(L"<r><a/></r>");
+        IXMLDOMNodeList *nl = NULL;
+        IDispatch *dex = NULL;
+        if (d) {
+            BSTR q = SysAllocString(L"//a");
+            IXMLDOMDocument2_selectNodes(d, q, &nl);
+            SysFreeString(q);
+            if (nl) IXMLDOMNodeList_QueryInterface(nl, &IID_IDispatchEx_T, (void **)&dex);
+            REL(nl);
+            REL(d);
+        }
+        if (dex) {
+            SelfRelDisp disp = { { &g_srd_vtbl }, 1, (IUnknown *)dex, NULL, 0, 0, L"0", 0, 0 };
+            VARIANT arg, res;
+            VariantInit(&arg); VariantInit(&res);
+            arg.vt = VT_DISPATCH; arg.pdispVal = &disp.iface;
+            DISPPARAMS dp = { &arg, NULL, 1, 0 };
+            HRESULT hr = IDispatch_Invoke(dex, DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &dp, &res, NULL, NULL);
+            CHECK(hr == S_OK && disp.released && disp.rem_after_release >= 1 && res.vt == VT_DISPATCH && res.pdispVal != NULL,
+                  "H15L-16 MsxCollDispExTearOff::Invoke self-pin: hr=%#lx rem=%lu vt=%u",
+                  (unsigned long)hr, (unsigned long)disp.rem_after_release, (unsigned)res.vt);
+            VariantClear(&res);
+        }
+    }
+    /* (p) PersistMonikerTearOff::SaveCompleted (moniker AddRef releases Document) */
+    {
+        IXMLDOMDocument2 *d = make_doc(L"<r/>");
+        IUnknown *pm = NULL;
+        if (d) {
+            IXMLDOMDocument2_QueryInterface(d, &IID_IPersistMoniker_T, (void **)&pm);
+            REL(d);
+        }
+        if (pm) {
+            typedef HRESULT (STDMETHODCALLTYPE *save_completed_fn)(IUnknown *, IUnknown *, IUnknown *);
+            SelfRelDisp mk = { { &g_srd_vtbl }, 1, pm, NULL, 0, 0, NULL, 0, 1 };
+            HRESULT hr = ((save_completed_fn)SLOT(pm, 7))(pm, (IUnknown *)&mk.iface, NULL);
+            CHECK(hr == S_OK && mk.released,
+                  "H15L-16 SaveCompleted survived Document release: hr=%#lx", (unsigned long)hr);
+        }
     }
 }
 
