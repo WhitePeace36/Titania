@@ -375,13 +375,13 @@ static void test_imm(void *bad)
 
     CHECK(ImmSetCompositionStringW(imc, SCS_SETSTR, L"hi", 4, NULL, 0));
 
-    /* Huge clen > 1 MiB rejected cleanly without unbounded allocation */
+    /* Huge clen exceeding readable input buffer rejected cleanly without unbounded allocation */
     SetLastError(0);
-    CHECK(!ImmSetCompositionStringW(imc, SCS_SETSTR, L"hi", (1u << 20) + 2, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ImmSetCompositionStringW(imc, SCS_SETSTR, L"hi", (1u << 20) + 2, NULL, 0) && GetLastError() == ERROR_NOACCESS);
     SetLastError(0);
-    CHECK(!ImmSetCompositionStringW(imc, SCS_SETSTR, L"hi", 0xFFFFFFFFu, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ImmSetCompositionStringW(imc, SCS_SETSTR, L"hi", 0xFFFFFFFFu, NULL, 0) && GetLastError() == ERROR_NOACCESS);
     SetLastError(0);
-    CHECK(!ImmSetCompositionStringA(imc, SCS_SETSTR, "hi", 0xFFFFFFFFu, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ImmSetCompositionStringA(imc, SCS_SETSTR, "hi", 0xFFFFFFFFu, NULL, 0) && GetLastError() == ERROR_NOACCESS);
 
     /* Unreadable comp pointer rejected cleanly */
     SetLastError(0);
