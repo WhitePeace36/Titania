@@ -16995,10 +16995,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     if (script_ieq(name, u"filter")) {
         if (args.size() < 2) return vbs_err(450, u"Wrong number of arguments");
         if (args[0].vt == VT_NULL || args[1].vt == VT_NULL) return vbs_err(94, u"Invalid use of Null");
-        const VARIANT *av = &args[0];
-        if ((av->vt & VT_BYREF) && (av->vt & ~VT_BYREF) == VT_VARIANT && av->pvarVal) av = av->pvarVal;
-        if (!(av->vt & VT_ARRAY)) return vbs_err(13, u"Type mismatch");
-        SAFEARRAY *sa = (av->vt & VT_BYREF) ? (av->byref ? *static_cast<SAFEARRAY **>(av->byref) : nullptr) : av->parray;
+        VARIANT av;
+        if (FAILED(unwrap_byref_readonly(&args[0], &av)) || !(av.vt & VT_ARRAY)) return vbs_err(13, u"Type mismatch");
+        SAFEARRAY *sa = av.parray;
         if (!sa || !script_sa_is_variant(sa, 1)) return vbs_err(13, u"Type mismatch");
         bool include = (args.size() >= 3 && args[2].vt != VT_ERROR) ? script_to_bool(args[2], true) : true;
         LONG cmp = (args.size() >= 4 && args[3].vt != VT_ERROR) ? script_double_to_long(a_num(3, 0.0)) : 0;

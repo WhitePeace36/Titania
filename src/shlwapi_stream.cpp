@@ -337,7 +337,7 @@ static WINAPI HRESULT tt_IStream_Size(IStream_ *s, uint64_t *size)
     STATSTG_ st{};
     HRESULT hr;
     { tt::AppCall app; hr = s->Stat(&st, 1 /* STATFLAG_NONAME */); }
-    if (SUCCEEDED(hr) && size) *size = st.cbSize;
+    if (SUCCEEDED(hr) && size && !tt_poke_copy(size, &st.cbSize, sizeof st.cbSize)) return E_POINTER;
     return hr;
 }
 /* SHIsEmptyStream: TRUE for a zero-sized stream, or one that cannot say and has no DWORD to read;
@@ -568,7 +568,10 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
     if (hr != E_OUTOFMEMORY && out->size() && out->size() <= kMaxDataBlockListBytes - 4) {
         if (DBH *l = (DBH *)tt_LocalAlloc(0x40 /* LMEM_ZEROINIT */, out->size() + 4)) {
             memcpy(l, out->data(), out->size());
-            *list = l;
+            if (!tt_poke(list, l)) {
+                tt_LocalFree(l);
+                return E_POINTER;
+            }
         } else if (SUCCEEDED(hr)) hr = E_OUTOFMEMORY;
     }
     return hr;

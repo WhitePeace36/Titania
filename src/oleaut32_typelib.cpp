@@ -24,6 +24,7 @@
 #include "util/reg_list.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/call_refs.h"
 #include "util/com_slots.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
@@ -512,6 +513,7 @@ public:
     std::vector<DispFunc> disp;   /* a dual's dispatch view: inherited functions first (built on first use) */
     std::vector<TypeInfoImpl *> disp_owners;   /* distinct base TypeInfoImpls referenced by inherited HREFTYPEs */
     std::vector<ITypeInfo *> held;  /* the bases disp refers to */
+    std::unordered_set<void *> live_funcdescs, live_vardescs;
     int disp_state = 0;
     TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv);
     ~TypeInfoImpl();
@@ -1128,12 +1130,20 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
             e.paramdesc.pparamdescex = x;
         }
     }
+    {
+        tt::ScopedLock l(lib->lock);
+        live_funcdescs.insert(d);
+    }
     *out = d;
     return S_OK;
 }
 void WINAPI TypeInfoImpl::ReleaseFuncDesc(FUNCDESC *d)
 {
     if (!d) return;
+    {
+        tt::ScopedLock l(lib->lock);
+        if (!live_funcdescs.erase(d)) return;
+    }
     for (SHORT k = 0; k < d->cParams && d->lprgelemdescParam; k++) {
         PARAMDESCEX *x = d->lprgelemdescParam[k].paramdesc.pparamdescex;
         if ((d->lprgelemdescParam[k].paramdesc.wParamFlags & PARAMFLAG_FHASDEFAULT) && x) tt_VariantClear(&x->varDefaultValue);
@@ -1158,12 +1168,20 @@ HRESULT WINAPI TypeInfoImpl::GetVarDesc(UINT i, VARDESC **out)
     } else d->oInst = v.oInst;
     p += al(sizeof(VARIANT));
     td_copy(d->elemdescVar.tdesc, v.td, p);
+    {
+        tt::ScopedLock l(lib->lock);
+        live_vardescs.insert(d);
+    }
     *out = d;
     return S_OK;
 }
 void WINAPI TypeInfoImpl::ReleaseVarDesc(VARDESC *d)
 {
     if (!d) return;
+    {
+        tt::ScopedLock l(lib->lock);
+        if (!live_vardescs.erase(d)) return;
+    }
     if (d->varkind == VAR_CONST && d->lpvarValue) tt_VariantClear(d->lpvarValue);
     tt_heap_free(d);
 }
@@ -1784,16 +1802,26 @@ bool unk_of(const VARIANT *v, tt::IUnknown **u)
 {
     switch (v->vt) {
     case VT_UNKNOWN: case VT_DISPATCH: *u = v->punkVal; return true;
-    case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF: *u = v->byref ? *(tt::IUnknown **)v->byref : nullptr; return true;
+    case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF:
+        if (!v->byref) { *u = nullptr; return true; }
+        return tt_peek_copy(u, v->byref, sizeof(tt::IUnknown *));
     case VT_EMPTY: case VT_NULL: *u = nullptr; return true;
     /* one level, as VariantCopyInd (bug: a by-ref variant pointing at itself recursed until the stack overflowed) */
-    case VT_VARIANT | VT_BYREF: return v->pvarVal && v->pvarVal->vt != (VT_VARIANT | VT_BYREF) && unk_of(v->pvarVal, u);
+    case VT_VARIANT | VT_BYREF: {
+        VARIANT inner;
+        if (!v->pvarVal || !tt_peek_copy(&inner, v->pvarVal, sizeof(VARIANT))) return false;
+        return inner.vt != (VT_VARIANT | VT_BYREF) && unk_of(&inner, u);
+    }
     }
     return false;
 }
 HRESULT change(VARIANT *dst, const VARIANT *src, VARTYPE vt)
 {
-    if (src->vt == (VT_VARIANT | VT_BYREF) && src->pvarVal) src = src->pvarVal;
+    VARIANT inner;
+    if (src->vt == (VT_VARIANT | VT_BYREF) && src->pvarVal) {
+        if (!tt_peek_copy(&inner, src->pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+        src = &inner;
+    }
     if (src->vt == VT_ERROR && src->scode == DISP_E_PARAMNOTFOUND) { tt_VariantInit(dst); dst->vt = vt; return S_OK; }   /* a missing optional: zero */
     return tt_VariantChangeType(dst, src, 0, vt);
 }
@@ -1819,7 +1847,12 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv,
             }
             /* review 164 F4: a record (also VT_RECORD | VT_BYREF, or in a VARIANT *: the by-reference matches below took
              * those as they were) only for a record parameter of its type (or GUID) and at least its size */
-            const VARIANT *rs = sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal ? sv->pvarVal : sv;
+            VARIANT rs_inner;
+            const VARIANT *rs = sv;
+            if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) {
+                if (!tt_peek_copy(&rs_inner, sv->pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+                rs = &rs_inner;
+            }
             if ((rs->vt & ~VT_BYREF) == VT_RECORD) {
                 if (want != VT_RECORD || !rs->rec.pvRecord || !tt_record_fits((IRecordInfo *)rs->rec.pRecInfo, rti)) return DISP_E_TYPEMISMATCH;
                 s.v.byref = rs->rec.pvRecord;
@@ -1854,7 +1887,7 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv,
                 return S_OK;
             }
             if (sv->vt == (VT_BYREF | want)) { s.v.byref = sv->byref; return S_OK; }
-            if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal && sv->pvarVal->vt == want) {
+            if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal && rs->vt == want) {
                 s.v.byref = want == VT_DECIMAL ? (void *)&sv->pvarVal->decVal : (void *)&sv->pvarVal->llVal;
                 return S_OK;
             }
@@ -1881,14 +1914,26 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv,
     }
     if (r.vt & VT_ARRAY) {   /* SAFEARRAY(T) by value: the caller's array */
         vt = r.vt;
-        if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) sv = sv->pvarVal;
-        if (sv->vt == r.vt) { s.v.parray = sv->parray; return S_OK; }
-        if (sv->vt == (VT_BYREF | r.vt) && sv->byref) { s.v.parray = *(SAFEARRAY **)sv->byref; return S_OK; }
+        VARIANT sa_inner;
+        const VARIANT *sa_sv = sv;
+        if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) {
+            if (!tt_peek_copy(&sa_inner, sv->pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+            sa_sv = &sa_inner;
+        }
+        if (sa_sv->vt == r.vt) { s.v.parray = sa_sv->parray; return S_OK; }
+        if (sa_sv->vt == (VT_BYREF | r.vt) && sa_sv->byref) {
+            if (!tt_peek_copy(&s.v.parray, sa_sv->byref, sizeof(SAFEARRAY *))) return E_INVALIDARG;
+            return S_OK;
+        }
         return DISP_E_TYPEMISMATCH;
     }
     switch (r.vt) {
     case VT_VARIANT:   /* by value: the caller's variant (the callee gets a copy of the structure) */
-        s.v = sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal ? *sv->pvarVal : *sv;
+        if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) {
+            if (!tt_peek_copy(&s.v, sv->pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+        } else {
+            s.v = *sv;
+        }
         vt = VT_VARIANT;
         return S_OK;
     case VT_LPWSTR:
@@ -2197,7 +2242,16 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         }
         VARIANT missing; tt_VariantInit(&missing);
         VARIANT *sv = (is_vararg && a == last_in) ? &vararg_var : (src[a] >= 0 ? &dp->rgvarg[src[a]] : nullptr);
-        const VARIANT *sv_eff = (sv && sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) ? sv->pvarVal : sv;
+        VARIANT sv_inner;
+        const VARIANT *sv_eff = sv;
+        if (sv && sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) {
+            if (!tt_peek_copy(&sv_inner, sv->pvarVal, sizeof(VARIANT))) {
+                if (argerr && src[a] >= 0) *argerr = (UINT)src[a];
+                hr = E_INVALIDARG;
+                break;
+            }
+            sv_eff = &sv_inner;
+        }
         bool is_missing_sentinel = sv_eff && sv_eff->vt == VT_ERROR && sv_eff->scode == DISP_E_PARAMNOTFOUND;
         bool accepts_missing = (p.td.vt == VT_VARIANT || p.td.vt == VT_ERROR ||
                                 (p.td.vt == VT_PTR && p.td.lptdesc && (p.td.lptdesc->vt == VT_VARIANT || p.td.lptdesc->vt == VT_ERROR)));
@@ -2865,7 +2919,8 @@ static WINAPI HRESULT tt_DispGetParam(DISPPARAMS *dp, UINT pos, VARTYPE vt, VARI
 class StdDispatch final : public tt::AggCom<StdDispatch, IDispatch> {
 public:
     void *self; ITypeInfo *ti;
-    StdDispatch(tt::IUnknown *o, void *s, ITypeInfo *t) : self(s), ti(t) { set_outer(o); tt::AppCall app; ti->AddRef(); }
+    /* Adopts an already-AddRef'd ITypeInfo (pre-retained by tt_CreateStdDispatch before operator new). */
+    StdDispatch(tt::IUnknown *o, void *s, ITypeInfo *owned_t) : self(s), ti(owned_t) { set_outer(o); }
     ~StdDispatch() { tt::com_release_safe(ti); }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
@@ -2882,7 +2937,8 @@ public:
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (i) return DISP_E_BADINDEX;
-        { tt::AppCall app; ti->AddRef(); } *out = ti;
+        { tt::AppCall app; ti->AddRef(); }
+        if (!tt_poke(out, ti)) { tt::com_release_safe(ti); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
@@ -2906,10 +2962,15 @@ public:
 static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITypeInfo *ti, tt::IUnknown **out)
 {
     if (!self || !ti || !out || !tt_probe_com_slots(ti, { 10, 11 }) || (outer && !tt_probe_com_iface(outer, 3, true)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;   /* *out is left alone */
+    *out = nullptr;
+    tt::CallRefs refs;
+    { tt::AppCall app; ti->AddRef(); }
+    refs.hold(ti, [](void *p) { tt::com_release_safe(static_cast<ITypeInfo *>(p)); });
     StdDispatch *d = new (std::nothrow) StdDispatch(outer, self, ti);
-    if (!d) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!d) return E_OUTOFMEMORY;
+    refs.give(ti);
     /* Win11 always returns the separate inner IUnknown (distinct from IDispatch), even when outer == NULL. */
-    *out = d->inner_unknown();
+    if (!tt_poke(out, d->inner_unknown())) { d->inner_release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -2976,7 +3037,7 @@ static HRESULT psoa_verify_interface(const GUID &iid)
 
 class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
     GUID iid_;
-    std::shared_ptr<tt::IUnknown> server_;
+    tt::ComBox<tt::IUnknown> server_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
 public:
     explicit PSOAStubBuffer(const GUID &iid) : iid_(iid) {}
@@ -2992,20 +3053,32 @@ public:
     static bool probe_iunk(const void *p) { return tt_probe_com_iface(p, 3, true); }
     HRESULT WINAPI Connect(tt::IUnknown *server) override
     {
-        std::shared_ptr<tt::IUnknown> next;
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
+        tt::ComBox<tt::IUnknown> next;
         if (server) {
             if (!probe_iunk(server)) return E_INVALIDARG;
             void *obj = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = server->QueryInterface(iid_, &obj); }
             if (hr >= 0 && obj && probe_iunk(obj)) {
-                next = std::shared_ptr<tt::IUnknown>(static_cast<tt::IUnknown *>(obj), [](tt::IUnknown *p) { tt::com_release_safe(p); });
+                auto *owned = static_cast<tt::IUnknown *>(obj);
+                refs.hold(owned, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(owned);
+                refs.give(owned); /* adopt() releases owned on OOM */
+                if (!node) return E_OUTOFMEMORY;
+                next = tt::ComBox<tt::IUnknown>(node);
             } else {
                 { tt::AppCall app; server->AddRef(); }
-                next = std::shared_ptr<tt::IUnknown>(server, [](tt::IUnknown *p) { tt::com_release_safe(p); });
+                refs.hold(server, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+                auto *node = tt::ComBoxNode<tt::IUnknown>::adopt(server);
+                refs.give(server);
+                if (!node) return E_OUTOFMEMORY;
+                next = tt::ComBox<tt::IUnknown>(node);
             }
         }
-        std::shared_ptr<tt::IUnknown> old;
+        tt::ComBox<tt::IUnknown> old;
         pthread_mutex_lock(&mu_);
         old = std::move(server_);
         server_ = std::move(next);
@@ -3015,7 +3088,7 @@ public:
     }
     void WINAPI Disconnect() override
     {
-        std::shared_ptr<tt::IUnknown> old;
+        tt::ComBox<tt::IUnknown> old;
         pthread_mutex_lock(&mu_);
         old = std::move(server_);
         pthread_mutex_unlock(&mu_);
@@ -3039,13 +3112,17 @@ public:
     HRESULT WINAPI DebugServerQueryInterface(void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        std::shared_ptr<tt::IUnknown> keep;
+        tt::ComBox<tt::IUnknown> keep;
         pthread_mutex_lock(&mu_);
         keep = server_;
         pthread_mutex_unlock(&mu_);
-        if (keep) tt::com_addref_safe(keep.get());
-        *ppv = keep.get();
-        return keep ? S_OK : E_NOINTERFACE;
+        tt::IUnknown *raw = keep.get();
+        if (raw && !tt::com_addref_safe(raw)) raw = nullptr;
+        if (!tt_poke(ppv, static_cast<void *>(raw))) {
+            if (raw) tt::com_release_safe(raw);
+            return E_POINTER;
+        }
+        return raw ? S_OK : E_NOINTERFACE;
     }
     void WINAPI DebugServerRelease(void *pv) override
     {

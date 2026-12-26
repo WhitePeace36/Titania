@@ -15157,3 +15157,10 @@ src/ntdll_rtl_str_ext.cpp            ^test_h15o_b_1440\b
 src/kernelbase_nls_ext.cpp           ^test_h15o_b_1440\b
 src/rtl_ext.cpp                      ^test_h15o_b_1440\b
 tests/test_h15o_b_1440.c             ^test_h15o_b_1440\b
+src/oleaut32_ext.cpp                 ^test_h15_cln_a_1440\b
+src/oleaut32_typelib.cpp             ^test_h15_cln_a_1440\b
+src/p2_web_ifaces.cpp                ^test_h15_cln_a_1440\b
+src/p2_web_script_classes.cpp        ^test_h15_cln_a_1440\b
+src/urlmon.cpp                       ^test_h15_cln_a_1440\b
+src/shlwapi_stream.cpp               ^test_h15_cln_a_1440\b
+tests/test_h15_cln_a_1440.c          ^test_h15_cln_a_1440\b

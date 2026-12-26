@@ -29,6 +29,7 @@
 #include "p2_web_ifaces.h"
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/guest_copy.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
@@ -2916,8 +2917,11 @@ public:
         *p = nullptr;
         if (index >= kVbSaxReaderMemberCount) return TYPE_E_ELEMENTNOTFOUND_;
         const SaxDispMember &m = kVbSaxReaderMembers[index];
-        auto *fd = (FUNCDESC *)tt_heap_alloc(sizeof(FUNCDESC), true);
-        if (!fd) return E_OUTOFMEMORY_;
+        size_t off = (sizeof(FUNCDESC) + 15u) & ~(size_t)15u;
+        size_t total = off + (m.cParams > 0 ? sizeof(ELEMDESC) * (size_t)m.cParams : 0u);
+        auto *raw = (uint8_t *)tt_heap_alloc(total, true);
+        if (!raw) return E_OUTOFMEMORY_;
+        auto *fd = (FUNCDESC *)raw;
         fd->memid = m.id;
         fd->funckind = 1 /* FUNC_PUREVIRTUAL */;
         fd->invkind = m.invkind;
@@ -2927,8 +2931,7 @@ public:
         fd->oVft = (SHORT)(sizeof(void *) * (7 + index));
         fd->elemdescFunc.tdesc.vt = m.ret_vt;
         if (m.cParams > 0) {
-            fd->lprgelemdescParam = (ELEMDESC *)tt_heap_alloc(sizeof(ELEMDESC) * (size_t)m.cParams, true);
-            if (!fd->lprgelemdescParam) { tt_heap_free(fd); return E_OUTOFMEMORY_; }
+            fd->lprgelemdescParam = (ELEMDESC *)(raw + off);
             for (SHORT i = 0; i < m.cParams; i++) {
                 fd->lprgelemdescParam[i].tdesc.vt = VT_VARIANT;
                 fd->lprgelemdescParam[i].paramdesc.wParamFlags = 1 /* PARAMFLAG_FIN */;
@@ -3071,12 +3074,7 @@ public:
         return S_OK;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
-    void WINAPI ReleaseFuncDesc(FUNCDESC *p) override
-    {
-        if (!p) return;
-        if (p->lprgelemdescParam) tt_heap_free(p->lprgelemdescParam);
-        tt_heap_free(p);
-    }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseVarDesc(VARDESC *p) override { if (p) tt_heap_free(p); }
 };
 
@@ -4071,8 +4069,8 @@ public:
         disp.reserve(items_.size());
         for (auto &e : items_) disp.emplace_back(static_cast<IDispatch *>(e.item.get()), true);
         auto *e = new (std::nothrow) DispatchVariantEnum(std::move(disp));
-        if (!e) { *ppunk = nullptr; return E_OUTOFMEMORY_; }
-        *ppunk = e;
+        if (!e) { tt_poke(ppunk, (IUnknown *)nullptr); return E_OUTOFMEMORY_; }
+        if (!tt_poke(ppunk, static_cast<IUnknown *>(e))) { e->Release(); return E_POINTER_; }
         return S_OK;
     }
 };
@@ -5170,8 +5168,8 @@ public:
             disp.emplace_back(d, false);
         }
         auto *e = new (std::nothrow) DispatchVariantEnum(std::move(disp));
-        if (!e) { *ppunk = nullptr; return E_OUTOFMEMORY_; }
-        *ppunk = e;
+        if (!e) { tt_poke(ppunk, (IUnknown *)nullptr); return E_OUTOFMEMORY_; }
+        if (!tt_poke(ppunk, static_cast<IUnknown *>(e))) { e->Release(); return E_POINTER_; }
         return S_OK;
     }
 };
@@ -5224,14 +5222,22 @@ public:
     {
         if (!ppDoc || !tt_mem_writable(ppDoc, sizeof(void *))) return E_POINTER_;
         *ppDoc = nullptr;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
         tt::ComBoxNode<IUnknown> *keep = nullptr;
         pthread_mutex_lock(&mu_); keep = doc_; if (keep) keep->pin(); pthread_mutex_unlock(&mu_);
         if (keep) {
             tt::UnwindUndo keep_u(keep, release_com_box_node);
+            IUnknown *res = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc)); }
+            { tt::AppCall app; hr = keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(&res)); }
             keep_u.end();
             keep->release();
+            if (hr >= 0 && !tt_poke(ppDoc, res)) {
+                if (res) tt::com_release_safe(res);
+                return E_POINTER_;
+            }
             return hr;
         }
         auto cci = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>(
@@ -5249,14 +5255,22 @@ public:
         pthread_mutex_unlock(&mu_);
         tt::UnwindUndo keep_u(keep, release_com_box_node);
         if (old) old->release();
-        { tt::AppCall app; hr = keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc)); }
+        IUnknown *res = nullptr;
+        { tt::AppCall app; hr = keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(&res)); }
         keep_u.end();
         keep->release();
+        if (hr >= 0 && !tt_poke(ppDoc, res)) {
+            if (res) tt::com_release_safe(res);
+            return E_POINTER_;
+        }
         return hr;
     }
     HRESULT WINAPI put_XMLDocument(IUnknown *ppDoc) override
     {
         if (ppDoc && !probe_vtable(ppDoc, 3)) return E_INVALIDARG_;
+        tt::CallRefs self_ref;
+        AddRef();
+        self_ref.hold(this);
         tt::ComBoxNode<IUnknown> *next = nullptr, *old = nullptr;
         if (ppDoc) {
             IUnknown *dom = nullptr;
