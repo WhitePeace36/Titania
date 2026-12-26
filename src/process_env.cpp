@@ -1220,6 +1220,23 @@ void tt_cwd_publish(void) { cwd_publish_impl(false); }
 void tt_cwd_publish_reopen(void) { cwd_publish_impl(true); }
 
 extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap);
+static __thread char *dos_tls_cached = nullptr;
+static pthread_key_t dos_tls_key;
+static pthread_once_t dos_tls_once = PTHREAD_ONCE_INIT;
+static bool dos_tls_key_ok = false;
+static void dos_tls_dtor(void *p) { dos_tls_cached = nullptr; free(p); }
+static void dos_tls_init(void) { dos_tls_key_ok = (pthread_key_create(&dos_tls_key, dos_tls_dtor) == 0); }
+static char *dos_tls_scratch(void)
+{
+    if (__builtin_expect(dos_tls_cached != nullptr, 1)) return dos_tls_cached;
+    pthread_once(&dos_tls_once, dos_tls_init);
+    if (!dos_tls_key_ok) return nullptr;
+    char *p = (char *)malloc(PATH_MAX);
+    if (!p) return nullptr;
+    if (pthread_setspecific(dos_tls_key, p) != 0) { free(p); return nullptr; }
+    dos_tls_cached = p;
+    return p;
+}
 char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct stat *out_st, int *out_state)
 {
     if (out_state) *out_state = 0;
@@ -1389,10 +1406,9 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         while (*rest == '/') rest++;
         static __thread int dosdev_depth = 0;
         if (dosdev_depth < 8) {
-            std::unique_ptr<char[]> dos_tgt(new (std::nothrow) char[PATH_MAX]);
-            if (dos_tgt && tt_dos_device_lookup_drive(drive, dos_tgt.get(), PATH_MAX)) {
-                std::string mapped = dos_tgt.get();
-                dos_tgt.reset();
+            char *dos_tgt = dos_tls_scratch();
+            if (dos_tgt && tt_dos_device_lookup_drive(drive, dos_tgt, PATH_MAX)) {
+                std::string mapped = dos_tgt;
                 if (!mapped.empty() && mapped.back() != '\\' && mapped.back() != '/' && *rest) mapped += '\\';
                 for (const char *q = rest; *q; q++) mapped.push_back(*q == '/' ? '\\' : *q);
                 free_tmp();

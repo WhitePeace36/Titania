@@ -221,7 +221,7 @@ static DWORD thr_ras_set_a(void *arg)
     return r == 0 ? 0 : 78;
 }
 
-        /* 1. R1#1: K32GetProcessMemoryInfo -> tt_proc_numbers (< 4 KiB frame) */
+        /* 1. R1#1 + R2#1: K32GetProcessMemoryInfo & GlobalMemoryStatusEx (exercises tt_proc_numbers incl. overlong line) */
         static DWORD thr_proc_mem_info(void *arg)
         {
             (void)arg;
@@ -230,6 +230,12 @@ static DWORD thr_ras_set_a(void *arg)
             pmc.cb = sizeof pmc;
             if (!K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof pmc)) return 81;
             if (pmc.WorkingSetSize == 0) return 82;
+            MEMORYSTATUSEX ms;
+            memset(&ms, 0, sizeof ms);
+            ms.dwLength = sizeof ms;
+            if (!GlobalMemoryStatusEx(&ms)) return 86;
+            if (ms.ullTotalPhys != 1048576ull * 1024ull || ms.ullAvailPhys != 524288ull * 1024ull) return 87;
+            if (ms.ullAvailPageFile != (1048576ull - 262144ull) * 1024ull) return 88;
             return 0;
         }
 
@@ -373,7 +379,7 @@ int main(void)
     free(b);
 
     /* 8. R1#1: K32GetProcessMemoryInfo (exercises tt_proc_numbers in util/proc_numbers.h) */
-    run_on_4k_thread(thr_proc_mem_info, b, "K32GetProcessMemoryInfo", 8192);
+    run_on_4k_thread(thr_proc_mem_info, NULL, "K32GetProcessMemoryInfo", 8192);
 
     /* 9. R1#3: DefineDosDeviceW target >= 1024 bytes resolved via tt_win_to_unix_ex on 4 KiB thread */
     {

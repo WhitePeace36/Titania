@@ -52,7 +52,7 @@ static inline void tt_proc_numbers(int fd, const std::string_view *names, int n,
             /* Skip rest of an overlong /proc line (e.g. long Groups: list) without stopping the scan. */
             have = 0;
             while (!eof) {
-                ssize_t sr = pread(fd, buf, sizeof buf, off);
+                ssize_t sr = pread(fd, buf, sizeof buf - 1, off);
                 if (sr < 0 && errno == EINTR) continue;
                 if (sr <= 0) { eof = true; break; }
                 off += sr;
