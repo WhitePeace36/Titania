@@ -368,7 +368,7 @@ void alloc_out(Eng &e, Call &c, Param &p)
             }
             if (e.err) return;
             uint64_t bytes = 0;
-            if (__builtin_mul_overflow(cnt, (uint64_t)es, &bytes) || bytes > (256u << 20)) { e.fail(RPC_S_OUT_OF_MEMORY); return; }
+            if (__builtin_mul_overflow(cnt, (uint64_t)es, &bytes) || bytes > (uint64_t)SIZE_MAX) { e.fail(RPC_S_OUT_OF_MEMORY); return; }
             n = (size_t)bytes;
         } else n = e.memsize(t);
     } else if (*t >= FC_RP && *t <= FC_FP) {

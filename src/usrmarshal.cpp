@@ -31,7 +31,6 @@ constexpr DWORD RPC_S_INVALID_TAG = 1733, RPC_S_INVALID_BOUND = 1734, RPC_X_BAD_
                 RPC_S_CANNOT_SUPPORT = 1764, RPC_X_NULL_REF_POINTER = 1780, STATUS_ACCESS_VIOLATION_ = 0xC0000005u;
 constexpr DWORD DV_E_CLIPFORMAT_ = 0x8004006A;
 constexpr int MAX_WIRE_DEPTH = 64;
-constexpr size_t MAX_UNMARSHAL_ALLOC = 64u << 20;
 
 static __attribute__((noinline)) void raise(DWORD code)
 {
@@ -244,7 +243,6 @@ static void wdtp_unmarshal_w(ULONG *flags, Wire &w, tt::IUnknown **unk, const GU
     DWORD size = 0, size2 = 0;
     if (!w.get(size) || !w.get(size2)) return;
     if (size2 != size) { w.fail(RPC_X_BAD_STUB_DATA); return; }
-    if (!w.end && size > MAX_UNMARSHAL_ALLOC) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.need(size)) return;
     IStream_ *st = tt_create_memory_stream();
     if (!st) { w.fail(RPC_X_NO_MEMORY); return; }
@@ -328,7 +326,6 @@ static void bstr_unmarshal_w(Wire &w, BSTR *s)
         w.fail(RPC_X_BAD_STUB_DATA);
         return;
     }
-    if (!w.end && wire_bytes > MAX_UNMARSHAL_ALLOC) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.need((size_t)wire_bytes)) return;
     if (bytes == 0xFFFFFFFFu) {
         tt_SysFreeString(*s);
@@ -757,7 +754,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     }
     uint64_t mem_bytes = 0;
     if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)elem_mem_size(wire_elem, t), &mem_bytes) ||
-        mem_bytes > SIZE_MAX || (!w.end && mem_bytes > MAX_UNMARSHAL_ALLOC)) {
+        mem_bytes > SIZE_MAX) {
         w.fail(RPC_X_BAD_STUB_DATA);
         return;
     }
@@ -765,18 +762,24 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
         if (t == SF_I1 || t == SF_I2 || t == SF_I4 || t == SF_I8) {
             uint64_t need_bytes = 0;
             if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)wire_elem, &need_bytes) ||
-                need_bytes > 0xFFFFFFFFull || need_bytes > SIZE_MAX || (!w.end && need_bytes > MAX_UNMARSHAL_ALLOC)) {
+                need_bytes > 0xFFFFFFFFull || need_bytes > SIZE_MAX) {
                 w.fail(RPC_X_BAD_STUB_DATA);
                 return;
             }
-            if (w.end) {
-                unsigned char *p0 = t == SF_I8 ? (unsigned char *)(((uintptr_t)w.p + 7) & ~(uintptr_t)7) : w.p;
-                if (p0 < w.p || p0 > w.end || (uint64_t)(w.end - p0) < need_bytes) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+            unsigned char *p0 = t == SF_I8 ? (unsigned char *)(((uintptr_t)w.p + 7) & ~(uintptr_t)7) : w.p;
+            if (p0 < w.p || (w.end ? (p0 > w.end || (uint64_t)(w.end - p0) < need_bytes)
+                                   : (need_bytes > (~(uintptr_t)0) - (uintptr_t)p0)) ||
+                (need_bytes && !tt_mem_readable(p0, (size_t)need_bytes))) {
+                w.fail(RPC_X_BAD_STUB_DATA);
+                return;
             }
-        } else if (w.end) {
+        } else {
             uint64_t min_el = 4u;
             uint64_t min_bytes = 0;
-            if (__builtin_mul_overflow((uint64_t)cells, min_el, &min_bytes) || min_bytes > (uint64_t)(w.end - w.p)) {
+            if (__builtin_mul_overflow((uint64_t)cells, min_el, &min_bytes) || min_bytes > SIZE_MAX ||
+                (w.end ? min_bytes > (uint64_t)(w.end - w.p)
+                       : min_bytes > (~(uintptr_t)0) - (uintptr_t)w.p) ||
+                (min_bytes && !tt_mem_readable(w.p, (size_t)min_bytes))) {
                 w.fail(RPC_X_BAD_STUB_DATA);
                 return;
             }
@@ -1441,7 +1444,6 @@ static void hglobal_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     DWORD n = 0, handle2 = 0, n2 = 0;
     if (!w.get(n) || !w.get(handle2) || !w.get(n2)) return;
     if (handle2 != handle || n2 != n) { w.fail(RPC_X_BAD_STUB_DATA); return; }
-    if (!w.end && n > MAX_UNMARSHAL_ALLOC) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.need(n)) return;
     HANDLE nh = tt_GlobalAlloc(0x2 /* GMEM_MOVEABLE */, n);
     if (!nh) { w.fail(RPC_X_NO_MEMORY); return; }
@@ -1555,7 +1557,6 @@ static void hbitmap_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
     BITMAP_ bm = {};
     memcpy(&bm, w.p, BITMAP_HEADER);
     w.p += BITMAP_HEADER;
-    if (!w.end && n > MAX_UNMARSHAL_ALLOC) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.need(n)) return;
     uint64_t bpp = bm.bmBitsPixel ? (uint64_t)bm.bmBitsPixel : 1u;
     uint64_t width_bits = 0, min_stride = 0, stride = 0, row_bytes = 0, need_bits = 0;

@@ -1514,11 +1514,14 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
         *out = (ULONG_PTR)nk;
         return TRUE;
     }
-    constexpr DWORD MAX_HMAC_KEY_BYTES = 1u << 20;
-    if (kl > MAX_HMAC_KEY_BYTES) return fail(ERROR_NOT_ENOUGH_MEMORY);
     capi_key *k = new (std::nothrow) capi_key();
     if (!k) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), any length up to 1 MiB */
+    if (kl) {
+        void *probe = malloc(kl);
+        if (!probe) { delete k; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        free(probe);
+    }
+    k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), unbounded */
     k->prov_id = pv->id;
     capi_reg(k);
     *out = (ULONG_PTR)k;

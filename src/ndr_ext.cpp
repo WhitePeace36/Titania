@@ -109,7 +109,7 @@ struct BufferEndGuard {
         }
         if (!derived) {
             uintptr_t room = (~(uintptr_t)0) - cur;
-            uintptr_t cap = room < 0x10000000u ? room : (uintptr_t)0x10000000u;
+            uintptr_t cap = room < (uintptr_t)0x7FFFFFFFu ? room : (uintptr_t)0x7FFFFFFFu;
             derived = cur + cap;
         }
         m->BufferEnd = (uint8_t *)derived;
@@ -1820,7 +1820,6 @@ static DWORD mes_decode_one(MesHandle *h, const MIDL_STUB_DESC_ *desc, const uin
             new_header_done = true;
         }
         ULONG payload_len = rd_u32(hp);
-        if (payload_len > (256u << 20)) return RPC_X_BAD_STUB_DATA;
         if (payload_len == 0) {
             sm.Buffer = sm.BufferStart = empty_dummy;
             sm.BufferEnd = empty_dummy;

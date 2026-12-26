@@ -1320,8 +1320,6 @@ std::vector<BYTE> store_serialized(store *s)
 }
 
 /* ================================================================== file stores */
-constexpr size_t MAX_STORE_FILE_BYTES = 64u << 20;   /* 64 MiB fallible cap (no OOM abort under -fno-exceptions) */
-
 /* regular_only: no symlink; O_NONBLOCK + S_ISREG always prevents FIFO/device hangs */
 bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only)
 {
@@ -1333,9 +1331,9 @@ bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only)
     struct stat st;
     if (fstat(fd, &st) != 0) { int e = errno; close(fd); errno = e; return false; }
     if (!S_ISREG(st.st_mode)) { close(fd); errno = ENXIO; return false; }
-    if (st.st_size < 0 || (uint64_t)st.st_size > MAX_STORE_FILE_BYTES) { close(fd); errno = EFBIG; return false; }
+    if (st.st_size < 0) { close(fd); errno = EINVAL; return false; }
     { int fl = fcntl(fd, F_GETFL); if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK); }
-    BYTE buf[2048];
+    BYTE buf[65536];
     for (;;) {
         ssize_t r = read(fd, buf, sizeof buf);
         if (r < 0) {
@@ -1347,7 +1345,7 @@ bool read_unix(const std::string &path, tt::TryBuf &out, bool regular_only)
             return false;   /* (not a shorter store, which a save would make true) */
         }
         if (r == 0) break;
-        if ((size_t)r > MAX_STORE_FILE_BYTES - out.size() || !out.append(buf, (size_t)r)) {
+        if (!out.append(buf, (size_t)r)) {
             close(fd);
             out = tt::TryBuf{};
             errno = ENOMEM;
@@ -1364,7 +1362,7 @@ typedef BOOL (WINAPI *handle_t)(HANDLE);
 [[nodiscard]] DWORD read_handle(HANDLE h, tt::TryBuf &out)
 {
     out = tt::TryBuf{};
-    BYTE buf[2048];
+    BYTE buf[65536];
     DWORD got = 0;
     for (;;) {
         if (!api<rw_t>("kernel32", "ReadFile")(h, buf, sizeof buf, &got, nullptr)) {
@@ -1372,7 +1370,7 @@ typedef BOOL (WINAPI *handle_t)(HANDLE);
             return e == 38 /* ERROR_HANDLE_EOF */ || e == 109 /* ERROR_BROKEN_PIPE */ ? 0 : e;
         }
         if (!got) return 0;
-        if ((size_t)got > MAX_STORE_FILE_BYTES - out.size() || !out.append(buf, got)) {
+        if (!out.append(buf, got)) {
             out = tt::TryBuf{};
             return ERROR_NOT_ENOUGH_MEMORY;
         }
@@ -1906,8 +1904,14 @@ static WINAPI void *tt_CertDuplicateStore(void *h)
     if (!live_stores || !live_stores->count(h)) return h;
     store *s = (store *)h;
     if (!s->permanent) {
-        __atomic_add_fetch(&s->handles, 1, __ATOMIC_ACQ_REL);
-        __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+        /* SIB-H17HR-6: never resurrect handles 0->1 on a closed store still in live_stores */
+        LONG cur = __atomic_load_n(&s->handles, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&s->handles, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+                return h;
+            }
+        }
     }
     return h;
 }
@@ -2063,9 +2067,13 @@ static WINAPI BOOL tt_CertSetStoreProperty(void *h, DWORD id, DWORD flags, const
     if (data) {
         if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
         BLOB b{}; memcpy(&b, data, sizeof b);
-        if (b.cbData > (64u << 20)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
-        if (b.cbData) payload.assign(b.pbData, b.pbData + b.cbData);
+        if (b.cbData) {
+            void *probe = malloc(b.cbData);
+            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            free(probe);
+            payload.assign(b.pbData, b.pbData + b.cbData);
+        }
     }
     tt::ScopedLock l(s->lock);
     for (auto it = s->props.begin(); it != s->props.end(); ++it) if (it->id == id) { s->props.erase(it); break; }
@@ -2293,7 +2301,7 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
 {
     if (!k || !tt_mem_readable(k, sizeof(*k))) return false;
     KEY_PROV_INFO kv{}; memcpy(&kv, k, sizeof kv);
-    if (kv.cProvParam > 1024u || (kv.cProvParam && !kv.rgProvParam)) return false;
+    if (kv.cProvParam && !kv.rgProvParam) return false;
     auto wl = [](const WCHAR *w, size_t *out) -> bool {
         if (!w) { *out = 0; return true; }
         size_t n = 0;
@@ -2301,13 +2309,12 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
         *out = (n + 1) * 2;
         return true;
     };
-    constexpr size_t kMaxKpiBytes = 4u * 1024u * 1024u;
     size_t cn_len = 0, pn_len = 0, pp_bytes = 0, rpp_bytes = 0, size = sizeof(store_kpi);
     if (!wl(kv.pwszContainerName, &cn_len) || !wl(kv.pwszProvName, &pn_len) ||
         !tt::checked_mul((size_t)kv.cProvParam, sizeof(store_kpp), &pp_bytes) ||
         !tt::checked_mul((size_t)kv.cProvParam, sizeof(KEY_PROV_PARAM), &rpp_bytes) ||
         !tt::checked_add(size, cn_len, &size) || !tt::checked_add(size, pn_len, &size) ||
-        !tt::checked_add(size, pp_bytes, &size) || size > kMaxKpiBytes)
+        !tt::checked_add(size, pp_bytes, &size) || size > UINT32_MAX)
         return false;
     if (kv.cProvParam && !tt_mem_readable(kv.rgProvParam, rpp_bytes)) return false;
     KEY_PROV_PARAM *params = nullptr;
@@ -2317,13 +2324,15 @@ bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
         memcpy(params, kv.rgProvParam, rpp_bytes);
     }
     for (DWORD i = 0; i < kv.cProvParam; i++) {
-        if (params[i].cbData > kMaxKpiBytes ||
-            (params[i].cbData && (!params[i].pbData || !tt_mem_readable(params[i].pbData, params[i].cbData))) ||
-            !tt::checked_add(size, (size_t)params[i].cbData, &size) || size > kMaxKpiBytes) {
+        if ((params[i].cbData && (!params[i].pbData || !tt_mem_readable(params[i].pbData, params[i].cbData))) ||
+            !tt::checked_add(size, (size_t)params[i].cbData, &size) || size > UINT32_MAX) {
             free(params);
             return false;
         }
     }
+    void *probe = malloc(size ? size : 1);
+    if (!probe) { free(params); return false; }
+    free(probe);
     o.assign(size, 0);
     store_kpi *h = (store_kpi *)o.data();
     store_kpp *pp = (store_kpp *)(h + 1);
@@ -2652,9 +2661,13 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
     } else {
         if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
         BLOB b{}; memcpy(&b, data, sizeof b);
-        if (b.cbData > (64u << 20)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
-        if (b.cbData) v.assign(b.pbData, b.pbData + b.cbData);
+        if (b.cbData) {
+            void *probe = malloc(b.cbData);
+            if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            free(probe);
+            v.assign(b.pbData, b.pbData + b.cbData);
+        }
     }
     auto apply = [&](std::vector<prop> &list) {
         if (data) return prop_set(list, id, v.data(), v.size());

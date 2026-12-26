@@ -16096,3 +16096,17 @@ tests/test_alim_mfgdi_1440.c         ^test_alim_mfgdi_1440\b
 src/rtworkq.cpp             ^(rtworkq|test_rtwq_geom_1440|test_h16nop_com_1440|wave_1440_media_lock_faults)\b
 src/user32_geom.cpp         ^(window|test_rtwq_geom_1440)\b
 tests/test_rtwq_geom_1440.c ^test_rtwq_geom_1440\b
+# test_alim_crrpc_1440: SIB-ALIM-12/14 + SIB-H17HR-6 (12 files)
+tests/test_alim_crrpc_1440.c         ^test_alim_crrpc_1440\b
+src/schannel.cpp                     ^test_alim_crrpc_1440\b
+src/crypt32.cpp                      ^test_alim_crrpc_1440\b
+src/crypt32_ext.cpp                  ^test_alim_crrpc_1440\b
+src/crypt_cmsg_encode.cpp            ^test_alim_crrpc_1440\b
+src/crypt_keys.cpp                   ^test_alim_crrpc_1440\b
+src/crypto.cpp                       ^test_alim_crrpc_1440\b
+src/cfb.cpp                          ^test_alim_crrpc_1440\b
+src/ndr.cpp                          ^test_alim_crrpc_1440\b
+src/ndr_call.cpp                     ^test_alim_crrpc_1440\b
+src/ndr_ext.cpp                      ^test_alim_crrpc_1440\b
+src/rpc_rt.cpp                       ^test_alim_crrpc_1440\b
+src/usrmarshal.cpp                   ^test_alim_crrpc_1440\b

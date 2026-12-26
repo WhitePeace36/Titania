@@ -414,7 +414,7 @@ struct Hello { uint32_t type; uint32_t pid; uint64_t assoc; };
 struct ReqHdr { uint32_t len, type, procnum, flags; GUID itf; uint16_t vmaj, vmin; GUID object; uint32_t pad; };
 struct RepHdr { uint32_t len, type, status, pad; };
 static_assert(sizeof(ReqHdr) % 8 == 0 && sizeof(RepHdr) % 8 == 0, "8-aligned payloads");
-constexpr uint32_t MAX_MSG = 128u << 20;
+constexpr uint32_t MAX_MSG = 0x7FFFFFFFu;   /* Win11 RPC/NDR 2 GiB wire message limit */
 
 int rpc_srv_snd_timeout_ms()
 {
@@ -503,7 +503,7 @@ bool send_client_token_if_needed(int fd, uint64_t *tok_serial, uint32_t *imp_lev
     if (!tok) return false;
     std::vector<uint8_t> blob = tt_sec_pipe_token_blob(tok);
     tt_sec_release_pipe_token(tok);
-    if (blob.empty() || blob.size() > (1u << 20)) return false;
+    if (blob.empty() || blob.size() > MAX_MSG - sizeof(ReqHdr)) return false;
     ReqHdr th = {};
     th.len = (uint32_t)sizeof(th) + (uint32_t)blob.size();
     th.type = T_TOKEN;
@@ -795,7 +795,7 @@ DWORD WINAPI conn_thread(void *p)
             if (!write_all(fd, &r, sizeof r, rpc_srv_snd_timeout_ms())) break;
             continue;
         }
-        if (h.type == T_TOKEN && h.len >= sizeof h && h.len <= sizeof h + (1u << 20)) {
+        if (h.type == T_TOKEN && h.len >= sizeof h && h.len <= MAX_MSG) {
             uint32_t tlen = h.len - (uint32_t)sizeof h;
             uint8_t *blob = tlen ? (uint8_t *)tt_heap_alloc(tlen, false) : nullptr;
             if (tlen && !blob) break;
@@ -2284,7 +2284,13 @@ LONG tt_rpc_server_inq_if_ids(void **vec_out)
     {
         tt::ScopedLock l(srv_lock);
         size_t n = itfs ? itfs->size() : 0;
-        if (n > (1u << 20)) return RPC_S_OUT_OF_MEMORY;
+        size_t snap_bytes = 0;
+        if (!tt::checked_mul(n, sizeof(RPC_IF_ID_), &snap_bytes)) return RPC_S_OUT_OF_MEMORY;
+        if (snap_bytes) {
+            void *probe = malloc(snap_bytes);
+            if (!probe) return RPC_S_OUT_OF_MEMORY;
+            free(probe);
+        }
         snap.reserve(n);
         for (size_t i = 0; i < n; i++) {
             snap.push_back({ (*itfs)[i].spec->InterfaceId.guid,

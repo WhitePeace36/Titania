@@ -120,7 +120,6 @@ size_t Eng::left(void) const { return m->Buffer <= m->BufferEnd ? (size_t)(m->Bu
 void *Eng::alloc(size_t n)
 {
     if (err) return nullptr;
-    if (n > (256u << 20)) { fail(RPC_S_OUT_OF_MEMORY); return nullptr; }
     void *p = nullptr;
     if (m->pfnAllocate) {
         AllocCall ac = { m->pfnAllocate, n ? n : 1, nullptr };
@@ -400,17 +399,28 @@ size_t Eng::wire_memsize(const uint8_t *f)
     switch (arr[0]) {
     case FC_C_CSTRING: esize = minwire = 1; break;
     case FC_C_WSTRING: esize = minwire = 2; break;
-    case FC_CARRAY: case FC_CVARRAY: esize = minwire = u16(arr + 2); break;
+    case FC_CARRAY: case FC_CVARRAY: esize = u16(arr + 2); minwire = 1; break;
     case FC_BOGUS_ARRAY: esize = elem_memsize(arr + 4 + 2 * corr_len()); minwire = 1; break;
     default: fail(RPC_S_INTERNAL_ERROR); return 0;
     }
     if (!peek_count(&count)) return 0;
-    /* bounded by the message: what the elements need on the wire must be there, except for a varying array's
-     * unused capacity up to 64 MB (its max count may exceed what it carries) */
-    if ((uint64_t)count * minwire > left() && (uint64_t)count * esize > (64u << 20)) { fail(RPC_X_BAD_STUB_DATA); return 0; }
+    /* Only truly non-varying arrays require count*minwire <= left() on the wire;
+     * varying arrays/strings (FC_C_CSTRING, FC_C_WSTRING, FC_CVARRAY, and varying FC_BOGUS_ARRAY)
+     * carry only actual_count elements on the wire while max_count sizes the allocation.
+     * Check wire-length before 32-bit/SIZE_MAX overflow so truncated hostile counts (e.g. -1)
+     * fail with RPC_X_BAD_STUB_DATA, while wire-backed oversized counts (e.g. 2^20 * 4KB in 1MB)
+     * report RPC_S_OUT_OF_MEMORY. */
+    bool is_varying = (arr[0] == FC_C_CSTRING || arr[0] == FC_C_WSTRING || arr[0] == FC_CVARRAY ||
+                       (arr[0] == FC_BOGUS_ARRAY && !(arr[4 + corr_len()] == 0xFF && arr[5 + corr_len()] == 0xFF)));
+    if (!is_varying && (uint64_t)count * minwire > left()) { fail(RPC_X_BAD_STUB_DATA); return 0; }
     /* in 64 bits (bug, review 153 H3: the size_t product wrapped on i386, a small block took count elements) */
-    uint64_t total = (uint64_t)fixed + (uint64_t)count * esize;
-    if (total > (256u << 20)) { fail(RPC_S_OUT_OF_MEMORY); return 0; }
+    uint64_t arr_bytes = 0, total = 0;
+    if (__builtin_mul_overflow((uint64_t)count, (uint64_t)esize, &arr_bytes) ||
+        __builtin_add_overflow((uint64_t)fixed, arr_bytes, &total) ||
+        total > 0x7FFFFFFFull || total > (uint64_t)SIZE_MAX) {
+        fail(RPC_S_OUT_OF_MEMORY);
+        return 0;
+    }
     return (size_t)total;
 }
 

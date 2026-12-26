@@ -736,7 +736,10 @@ int snap_find(const SecBufSnap &s, ULONG type)
 /* the handshake bytes the program passed; false: too long or not readable */
 bool copy_token(const SecBuffer *t, std::vector<uint8_t> &v)
 {
-    if (!t || !t->pvBuffer || t->cbBuffer > (16u << 20) || !tt_mem_readable(t->pvBuffer, t->cbBuffer)) return false;
+    if (!t || !t->pvBuffer || !tt_mem_readable(t->pvBuffer, t->cbBuffer)) return false;
+    void *probe = malloc(t->cbBuffer ? t->cbBuffer : 1);
+    if (!probe) return false;
+    free(probe);
     v.resize(t->cbBuffer);
     return tt_peek_copy(v.data(), t->pvBuffer, v.size());
 }
@@ -1063,7 +1066,8 @@ static int alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *ou
 static SECURITY_STATUS validate_schannel_certs(DWORD cCreds, const void *paCred, X509 **out_cert, EVP_PKEY **out_pkey)
 {
     if (!cCreds) return SEC_E_OK;
-    if (cCreds > 64 || !paCred || !tt_mem_readable(paCred, (size_t)cCreds * sizeof(void *)))
+    size_t pa_bytes = 0;
+    if (!paCred || !tt::checked_mul((size_t)cCreds, sizeof(void *), &pa_bytes) || !tt_mem_readable(paCred, pa_bytes))
         return SEC_E_UNKNOWN_CREDENTIALS;
     typedef BOOL (WINAPI *acpk_t)(const void *, DWORD, void *, ULONG_PTR *, DWORD *, BOOL *);
     typedef BOOL (WINAPI *crc_t)(ULONG_PTR, DWORD);
@@ -1081,7 +1085,7 @@ static SECURITY_STATUS validate_schannel_certs(DWORD cCreds, const void *paCred,
         if (!cert || !tt_mem_readable(cert, sizeof(CertCtxPrefix))) { X509_free(first_cert); EVP_PKEY_free(first_pkey); return SEC_E_UNKNOWN_CREDENTIALS; }
         CertCtxPrefix cp{};
         memcpy(&cp, cert, sizeof cp);
-        if (!cp.der || !cp.der_len || cp.der_len > 1024u * 1024u || !tt_mem_readable(cp.der, cp.der_len)) {
+        if (!cp.der || !cp.der_len || (sizeof(long) < 8 && cp.der_len > (DWORD)LONG_MAX) || !tt_mem_readable(cp.der, cp.der_len)) {
             X509_free(first_cert); EVP_PKEY_free(first_pkey);
             return SEC_E_UNKNOWN_CREDENTIALS;
         }
@@ -1528,7 +1532,7 @@ static bool nlmp_checksum(const nlmp_dir &d, SecBufferDesc *m, uint8_t cks[8])
     for (ULONG i = 0; ok && i < m->cBuffers; i++) {
         const SecBuffer &b = m->pBuffers[i];
         if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u) || !b.cbBuffer) continue;
-        ok = b.cbBuffer <= 64u * 1024u * 1024u && b.pvBuffer && tt_mem_readable(b.pvBuffer, b.cbBuffer) &&
+        ok = b.pvBuffer && tt_mem_readable(b.pvBuffer, b.cbBuffer) &&
              EVP_MAC_update(mctx, (const unsigned char *)b.pvBuffer, b.cbBuffer) == 1;
     }
     ok = hmac_final(mctx, ok, mac, sizeof mac);
@@ -2172,13 +2176,14 @@ bool validate_ntlm_data_bufs(SecBufferDesc *d, size_t *out_total)
         const SecBuffer &b = d->pBuffers[i];
         if (btype(b) != SECBUFFER_DATA || (b.BufferType & 0x80000000u)) continue;
         if (b.BufferType & 0x10000000u /* SECBUFFER_READONLY_WITH_CHECKSUM */) {
-            if (b.cbBuffer > 64u * 1024u * 1024u || (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer))))
+            if (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer)))
                 return false;
             continue;
         }
-        if (b.cbBuffer > 64u * 1024u * 1024u || total + b.cbBuffer > 64u * 1024u * 1024u) return false;
+        size_t next_total = 0;
+        if (!tt::checked_add(total, (size_t)b.cbBuffer, &next_total)) return false;
         if (b.cbBuffer && (!b.pvBuffer || !tt_mem_writable(b.pvBuffer, b.cbBuffer))) return false;
-        total += b.cbBuffer;
+        total = next_total;
     }
     if (out_total) *out_total = total;
     return true;
@@ -2239,7 +2244,7 @@ struct ntlm_data {
     {
         size_t total = 0;
         for (ULONG i = 0; i < s.count; i++)
-            if (copied(s.bufs[i]) && (s.bufs[i].cbBuffer > 64u * 1024u * 1024u || !s.bufs[i].pvBuffer ||
+            if (copied(s.bufs[i]) && (!s.bufs[i].pvBuffer ||
                                       !tt::checked_add(total, (size_t)s.bufs[i].cbBuffer, &total))) return false;
         if (!total) return true;
         mem.reset(new (std::nothrow) uint8_t[total]);
@@ -2824,7 +2829,6 @@ SECURITY_STATUS tls_decrypt(const SecHandle &h, SecBufferDesc *d, const tls_look
     if (di < 0 || !s.bufs[di].pvBuffer) return SEC_E_INVALID_TOKEN;   /* (recorded: null data raises only in EncryptMessage) */
     uint8_t *p = (uint8_t *)s.bufs[di].pvBuffer;
     size_t total = s.bufs[di].cbBuffer, need;
-    if (total > 64u * 1024u * 1024u) return SEC_E_INVALID_TOKEN;
     uint8_t rec[16384 + 2048 + 13];   /* the record (the longest TLS allows), then its plaintext */
     tt_guest_read(rec, p, std::min<size_t>(total, 13));
     size_t len = first_record(rec, total, &need, dtls);
@@ -3820,7 +3824,6 @@ bool compute_sspi_mac(const uint8_t key[32], ULONG seq, ULONG qop, SecBufferDesc
         const SecBuffer &b = d->pBuffers[i];
         if (btype(b) != SECBUFFER_DATA) continue;
         if (b.BufferType & 0x80000000u /* SECBUFFER_READONLY */) continue;
-        if (b.cbBuffer > 64u * 1024u * 1024u) { ok = false; break; }
         if (b.cbBuffer && (!b.pvBuffer || !tt_mem_readable(b.pvBuffer, b.cbBuffer))) { ok = false; break; }
         feed_u32(b.cbBuffer);
         if (ok && b.cbBuffer)
@@ -4413,7 +4416,7 @@ bool decode_auth_identity(const void *opaque, DecodedAuthId &out)
         if (!tt_mem_readable(opaque, sizeof(SspiAuthIdEx2))) return false;
         SspiAuthIdEx2 h = {};
         memcpy(&h, opaque, sizeof h);
-        if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u)
+        if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength)
             return false;
         if (!tt_mem_readable(opaque, h.cbStructureLength)) return false;
         if (!validate_ex2_slice(h, h.UserOffset, h.UserLength) ||
@@ -4647,7 +4650,7 @@ static WINAPI void tt_SspiZeroAuthIdentity(void *auth_id)
         if (!tt_mem_readable(auth_id, sizeof(SspiAuthIdEx2))) return;
         SspiAuthIdEx2 h = {};
         memcpy(&h, auth_id, sizeof h);
-        if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u)
+        if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength)
             return;
         size_t alloc_sz = tt_heap_size(auth_id);
         size_t wipe_end = (alloc_sz != (size_t)-1 && h.cbStructureLength > alloc_sz) ? alloc_sz : (size_t)h.cbStructureLength;
@@ -4712,7 +4715,7 @@ static WINAPI SECURITY_STATUS tt_SspiMarshalAuthIdentity(void *auth_id, ULONG *o
         SspiAuthIdEx2 h = {};
         memcpy(&h, auth_id, sizeof h);
         if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength ||
-            h.cbStructureLength > 1024u * 1024u || !tt_mem_readable(auth_id, h.cbStructureLength))
+            !tt_mem_readable(auth_id, h.cbStructureLength))
             return SEC_E_INVALID_PARAMETER;
         if (!validate_ex2_slice(h, h.UserOffset, h.UserLength) ||
             !validate_ex2_slice(h, h.DomainOffset, h.DomainLength) ||
@@ -4798,7 +4801,7 @@ static WINAPI SECURITY_STATUS tt_SspiUnmarshalAuthIdentity(ULONG len, char *byte
 {
     if (!out_id || !tt_mem_writable(out_id, sizeof *out_id)) return SEC_E_INVALID_PARAMETER;
     *out_id = nullptr;
-    if (!bytes || len < sizeof(ULONG) || len > 1024u * 1024u + 2 * sizeof(DWORD) || !tt_mem_readable(bytes, len))
+    if (!bytes || len < sizeof(ULONG) || !tt_mem_readable(bytes, len))
         return SEC_E_INVALID_PARAMETER;
     ULONG ver = 0;
     memcpy(&ver, bytes, sizeof ver);
@@ -4807,7 +4810,7 @@ static WINAPI SECURITY_STATUS tt_SspiUnmarshalAuthIdentity(ULONG len, char *byte
         SspiAuthIdEx2 h = {};
         memcpy(&h, bytes, sizeof h);
         if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) ||
-            h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u ||
+            h.cbStructureLength < h.cbHeaderLength ||
             h.cbStructureLength > len)
             return SEC_E_INVALID_PARAMETER;
         if (!validate_ex2_slice(h, h.UserOffset, h.UserLength) ||

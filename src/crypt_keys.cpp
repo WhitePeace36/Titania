@@ -412,7 +412,7 @@ bool pfx_parse(const BLOB *b, const WCHAR *pw, PKCS12 **out)
     if (!b || !tt_mem_readable(b, sizeof *b)) return false;
     BLOB bl;
     memcpy(&bl, b, sizeof bl);
-    if (!bl.pbData || !bl.cbData || bl.cbData > (64u << 20)) return false;
+    if (!bl.pbData || !bl.cbData || (sizeof(long) < 8 && bl.cbData > (DWORD)LONG_MAX)) return false;
     if (!tt_mem_readable(bl.pbData, bl.cbData)) return false;
     if (pw && !tt_safe_cwcsnlen(pw, 32768, nullptr)) return false;
     const unsigned char *p = bl.pbData;

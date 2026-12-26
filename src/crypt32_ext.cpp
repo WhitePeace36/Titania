@@ -625,8 +625,13 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
     }
     std::vector<void *> signer_stores;
     if (para_snap.cSignerStore) {
-        if (para_snap.cSignerStore > 256 || !para_snap.rghSignerStore || !tt_mem_readable(para_snap.rghSignerStore, para_snap.cSignerStore * sizeof(void *)))
+        size_t ss_bytes = 0;
+        if (!para_snap.rghSignerStore || !tt::checked_mul((size_t)para_snap.cSignerStore, sizeof(void *), &ss_bytes) ||
+            !tt_mem_readable(para_snap.rghSignerStore, ss_bytes))
             return fail(E_INVALIDARG_);
+        void *probe = malloc(ss_bytes);
+        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        free(probe);
         signer_stores.assign(para_snap.rghSignerStore, para_snap.rghSignerStore + para_snap.cSignerStore);
     }
 
@@ -643,7 +648,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         if (!tt_mem_readable(subj, sizeof(CERT_CONTEXT))) return fail(E_INVALIDARG_);
         CERT_CONTEXT cc;
         memcpy(&cc, subj, sizeof cc);
-        if (!cc.pbCertEncoded || !cc.cbCertEncoded || cc.cbCertEncoded > (64u << 20) || !tt_mem_readable(cc.pbCertEncoded, cc.cbCertEncoded))
+        if (!cc.pbCertEncoded || !cc.cbCertEncoded || !tt_mem_readable(cc.pbCertEncoded, cc.cbCertEncoded))
             return fail(E_INVALIDARG_);
         subj_sha256.resize(32);
         unsigned int dlen = 32;
@@ -658,9 +663,12 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
         if (!tt_mem_readable(subj, sizeof(CTL_ANY_SUBJECT_INFO_))) return fail(E_INVALIDARG_);
         CTL_ANY_SUBJECT_INFO_ any;
         memcpy(&any, subj, sizeof any);
-        if (!any.SubjectIdentifier.pbData || !any.SubjectIdentifier.cbData || any.SubjectIdentifier.cbData > (64u << 20) ||
+        if (!any.SubjectIdentifier.pbData || !any.SubjectIdentifier.cbData ||
             !tt_mem_readable(any.SubjectIdentifier.pbData, any.SubjectIdentifier.cbData))
             return fail(E_INVALIDARG_);
+        void *probe = malloc(any.SubjectIdentifier.cbData);
+        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        free(probe);
         subj_raw.assign(any.SubjectIdentifier.pbData, any.SubjectIdentifier.pbData + any.SubjectIdentifier.cbData);
     }   /* another type is in no list */
 
@@ -668,8 +676,14 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
     std::vector<void *> stores;
     void *owned_trust = nullptr;
     if (has_para && para_snap.cCtlStore > 0) {
-        if (para_snap.cCtlStore > 256 || !para_snap.rghCtlStore || !tt_mem_readable(para_snap.rghCtlStore, para_snap.cCtlStore * sizeof(void *)))
+        size_t cs_bytes = 0;
+        if (!para_snap.rghCtlStore || !tt::checked_mul((size_t)para_snap.cCtlStore, sizeof(void *), &cs_bytes) ||
+            !tt_mem_readable(para_snap.rghCtlStore, cs_bytes))
             return fail(E_INVALIDARG_);
+        void *probe = malloc(cs_bytes);
+        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        free(probe);
+        stores.reserve(para_snap.cCtlStore);
         for (DWORD i = 0; i < para_snap.cCtlStore; i++) if (para_snap.rghCtlStore[i]) stores.push_back(para_snap.rghCtlStore[i]);
     } else {
         owned_trust = system_store_open("Trust");
@@ -1867,12 +1881,13 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
         }
         CTL_ANY_SUBJECT_INFO_ si{};
         memcpy(&si, pvSubject, sizeof(si));
-        if (si.SubjectIdentifier.cbData > (64u << 20)) {
-            tt_set_last_error(E_INVALIDARG_); return nullptr;
-        }
         if (si.SubjectIdentifier.cbData > 0 && si.SubjectIdentifier.pbData &&
-            tt_mem_readable(si.SubjectIdentifier.pbData, si.SubjectIdentifier.cbData))
+            tt_mem_readable(si.SubjectIdentifier.pbData, si.SubjectIdentifier.cbData)) {
+            void *probe = malloc(si.SubjectIdentifier.cbData);
+            if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+            free(probe);
             id_bytes.assign(si.SubjectIdentifier.pbData, si.SubjectIdentifier.pbData + si.SubjectIdentifier.cbData);
+        }
     } else {
         tt_set_last_error(E_INVALIDARG_);
         return nullptr;
@@ -1881,7 +1896,7 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
         tt_set_last_error(E_NOT_FOUND);
         return nullptr;
     }
-    DWORD count = info->cCTLEntry <= 65536u ? info->cCTLEntry : 65536u;
+    DWORD count = info->cCTLEntry;
     size_t tbl_bytes = 0;
     if (!tt::checked_mul<size_t>(count, sizeof(CTL_ENTRY), &tbl_bytes) ||
         (uintptr_t)info->rgCTLEntry + tbl_bytes < (uintptr_t)info->rgCTLEntry) {
@@ -2582,10 +2597,13 @@ static WINAPI BOOL tt_CertFindSubjectInSortedCTL(const BLOB *subj_id, const CTL_
     memcpy(&info_snap, ctl_snap.pCtlInfo, sizeof info_snap);
     BLOB subj{};
     memcpy(&subj, subj_id, sizeof subj);
-    if (subj.cbData > (64u << 20) || (subj.cbData && (!subj.pbData || !tt_mem_readable(subj.pbData, subj.cbData))))
+    if (subj.cbData && (!subj.pbData || !tt_mem_readable(subj.pbData, subj.cbData)))
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> subj_bytes;
     if (subj.cbData) {
+        void *probe = malloc(subj.cbData);
+        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        free(probe);
         subj_bytes.resize(subj.cbData);
         memcpy(subj_bytes.data(), subj.pbData, subj.cbData);
     }
@@ -2620,7 +2638,7 @@ static WINAPI BOOL tt_CertCreateCTLEntryFromCertificateContextProperties(const C
     CERT_CONTEXT cs;
     memcpy(&cs, cert, sizeof cs);
     unsigned int hlen = 20;
-    if (cs.pbCertEncoded && cs.cbCertEncoded && cs.cbCertEncoded <= (64u << 20) && tt_mem_readable(cs.pbCertEncoded, cs.cbCertEncoded))
+    if (cs.pbCertEncoded && cs.cbCertEncoded && tt_mem_readable(cs.pbCertEncoded, cs.cbCertEncoded))
         EVP_Digest(cs.pbCertEncoded, cs.cbCertEncoded, hash, &hlen, EVP_sha1(), nullptr);
     entry->SubjectIdentifier.cbData = hlen;
     entry->SubjectIdentifier.pbData = hash;
@@ -2889,10 +2907,13 @@ static WINAPI BOOL tt_I_CryptAddSmartCardCertToStore(void *store, const BLOB *ce
     if (!store || !cert || !tt_mem_readable(cert, sizeof *cert)) return fail(ERROR_INVALID_PARAMETER);
     BLOB csnap{};
     memcpy(&csnap, cert, sizeof csnap);
-    if (csnap.cbData > (64u << 20) || (csnap.cbData && (!csnap.pbData || !tt_mem_readable(csnap.pbData, csnap.cbData))))
+    if (csnap.cbData && (!csnap.pbData || !tt_mem_readable(csnap.pbData, csnap.cbData)))
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<BYTE> cbytes;
     if (csnap.cbData) {
+        void *probe = malloc(csnap.cbData);
+        if (!probe) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        free(probe);
         cbytes.resize(csnap.cbData);
         memcpy(cbytes.data(), csnap.pbData, csnap.cbData);
     }

@@ -48,7 +48,7 @@ namespace cfb {
 /* vectors sized from file contents: a sparse file or a program's ILockBytes can claim terabytes */
 bool can_alloc(uint64_t n)
 {
-    if (n > (1ull << 30) || n > SIZE_MAX / 2) return false;
+    if (n > (uint64_t)PTRDIFF_MAX) return false;
     void *p = malloc((size_t)n ? (size_t)n : 1);
     if (!p) return false;
     free(p);
@@ -220,11 +220,13 @@ HRESULT File::open(Backing *b, bool wr)
     if (!nfat || nfat > file_secs) return STG_E_DOCFILECORRUPT;
     uint64_t ndifat = nfat > 109 ? ((uint64_t)(nfat - 109) + (per - 2)) / (per - 1) : 0;
     if (ndifat > file_secs) return STG_E_DOCFILECORRUPT;
-    /* check FAT + metadata memory budget upfront before walking DIFAT/FAT sectors */
-    constexpr uint64_t kMaxCfbMem = sizeof(size_t) == 4 ? (64ull << 20) : (256ull << 20);
+    /* check FAT + metadata memory budget upfront (fallible OOM only; CFB v4 fat entries are 32-bit sector IDs,
+     * so nfat * per cannot exceed 0xFFFFFFF0u + 1u sectors or 16 GiB total FAT on 64-bit) */
+    uint64_t fat_entries = (uint64_t)nfat * (uint64_t)per;
     uint64_t fat_bytes = (uint64_t)nfat << shift;
     uint64_t fat_meta = (uint64_t)nfat * 8 + ndifat * 32;
-    if (fat_bytes > kMaxCfbMem || fat_meta > kMaxCfbMem || !can_alloc(fat_bytes + fat_meta))
+    uint64_t fat_total = 0;
+    if (fat_entries > 0xFFFFFFF0ull || !tt::checked_add(fat_bytes, fat_meta, &fat_total) || !can_alloc(fat_total))
         return STG_E_INSUFFICIENTMEMORY;
     std::vector<uint8_t> sec(ss);
     std::vector<uint32_t>().swap(fat);
@@ -264,10 +266,11 @@ HRESULT File::open(Backing *b, bool wr)
     /* directory */
     uint32_t epp = ss / 128;
     uint64_t dir_entry_cost = (uint64_t)epp * (sizeof(Entry) + 16);
-    uint64_t max_dir_secs = kMaxCfbMem / dir_entry_cost;
-    if ((hr = follow_chain(fat, dir_start, dir_secs, file_secs, true, max_dir_secs)) < 0) return hr;
+    if ((hr = follow_chain(fat, dir_start, dir_secs, file_secs, true)) < 0) return hr;
     if (dir_secs.empty()) return STG_E_DOCFILECORRUPT;
-    if (!can_alloc((uint64_t)dir_secs.size() * dir_entry_cost)) return STG_E_INSUFFICIENTMEMORY;
+    uint64_t dir_bytes = 0;
+    if (!tt::checked_mul((uint64_t)dir_secs.size(), dir_entry_cost, &dir_bytes) || !can_alloc(dir_bytes))
+        return STG_E_INSUFFICIENTMEMORY;
     dir.assign(dir_secs.size() * epp, Entry());
     for (size_t k = 0; k < dir_secs.size(); k++) {
         if ((hr = read_full(b, sec_off(dir_secs[k]), sec.data(), ss)) < 0) return hr;
@@ -319,10 +322,11 @@ HRESULT File::open(Backing *b, bool wr)
     free_entries.clear();
     for (size_t i = dir.size(); i-- > 1;) if (dir[i].type == T_EMPTY) free_entries.push_back((uint32_t)i);
     /* mini FAT and mini stream */
-    uint64_t max_mf_secs = kMaxCfbMem >> shift;
-    if ((hr = follow_chain(fat, mf_start, minifat_secs, file_secs, true, max_mf_secs)) < 0) return hr;
+    if ((hr = follow_chain(fat, mf_start, minifat_secs, file_secs, true)) < 0) return hr;
     std::vector<uint32_t>().swap(minifat);
-    if (!can_alloc((uint64_t)minifat_secs.size() << shift)) return STG_E_INSUFFICIENTMEMORY;
+    uint64_t mf_bytes = 0;
+    if (!tt::checked_mul((uint64_t)minifat_secs.size(), (uint64_t)ss, &mf_bytes) || !can_alloc(mf_bytes))
+        return STG_E_INSUFFICIENTMEMORY;
     minifat.assign(minifat_secs.size() * per, FREESECT);
     for (size_t k = 0; k < minifat_secs.size(); k++) {
         if ((hr = read_full(b, sec_off(minifat_secs[k]), sec.data(), ss)) < 0) return hr;
