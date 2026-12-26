@@ -350,8 +350,11 @@ struct AvIo {
 }
 static QWORD io_length(IMFByteStream_ *b)
 {
+    if (!tt_probe_com_slots(b, { 4 })) return ~0ull;
     QWORD len = 0;
-    return b->GetLength(&len) >= 0 ? len : ~0ull;
+    HRESULT hr;
+    { tt::AppCall app; hr = b->GetLength(&len); }
+    return hr >= 0 ? len : ~0ull;
 }
 static void io_relength(AvIo *io)
 {
@@ -376,7 +379,10 @@ static int io_read(void *opaque, uint8_t *buf, int n)
         if (io->blk_off != b_off || in_blk >= io->blk_len) {
             if (io->blk.size() < kAvIoBlock) io->blk.resize((size_t)kAvIoBlock);
             if (io->stream_pos != b_off) {
-                if (io->bs->SetCurrentPosition(b_off) < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
+                if (!tt_probe_com_slots(io->bs, { 7 })) { io->stream_pos = ~0ull; return AVERROR(EIO); }
+                HRESULT shr;
+                { tt::AppCall app; shr = io->bs->SetCurrentPosition(b_off); }
+                if (shr < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
                 io->stream_pos = b_off;
             }
             ULONG req = (ULONG)kAvIoBlock;
@@ -384,8 +390,10 @@ static int io_read(void *opaque, uint8_t *buf, int n)
             ULONG total = 0;
             bool hit_eof = false;
             while (total < req) {
+                if (!tt_probe_com_slots(io->bs, { 9 })) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
                 ULONG got = 0;
-                HRESULT hr = io->bs->Read(io->blk.data() + total, req - total, &got);
+                HRESULT hr;
+                { tt::AppCall app; hr = io->bs->Read(io->blk.data() + total, req - total, &got); }
                 if (hr < 0) { io->stream_pos = ~0ull; io->blk_off = ~0ull; io->blk_len = 0; return AVERROR(EIO); }
                 if (got > req - total) got = req - total;
                 total += got;
@@ -405,11 +413,16 @@ static int io_read(void *opaque, uint8_t *buf, int n)
     }
     if (io->stream_pos != io->pos) {
         if (!io->seekable) return AVERROR(EIO);   /* a real jump on a stream that cannot seek */
-        if (io->bs->SetCurrentPosition(io->pos) < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
+        if (!tt_probe_com_slots(io->bs, { 7 })) { io->stream_pos = ~0ull; return AVERROR(EIO); }
+        HRESULT shr;
+        { tt::AppCall app; shr = io->bs->SetCurrentPosition(io->pos); }
+        if (shr < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
         io->stream_pos = io->pos;
     }
+    if (!tt_probe_com_slots(io->bs, { 9 })) { io->stream_pos = ~0ull; return AVERROR(EIO); }
     ULONG got = 0;
-    HRESULT hr = io->bs->Read(buf, want, &got);
+    HRESULT hr;
+    { tt::AppCall app; hr = io->bs->Read(buf, want, &got); }
     if (hr < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
     if (got > want) got = want;
     io->pos += got; io->stream_pos = io->pos;
@@ -440,15 +453,24 @@ static int64_t io_seek(void *opaque, int64_t off, int whence)
 }
 HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, AVIOContext **io)
 {
-    *fmt = av.avformat_alloc_context();
+    *fmt = nullptr;
     *io = nullptr;
-    if (!*fmt) return E_OUTOFMEMORY;
+    bool seekable = false;
+    QWORD len = ~0ull;
     if (bs) {
+        if (!tt_probe_com_slots(bs, { 3, 4, 7, 9 })) return E_INVALIDARG;
         /* the container starts at the beginning, wherever the stream was left; one that cannot seek starts where it is */
         DWORD bscaps = 0;
-        bool cap_seek = bs->GetCapabilities(&bscaps) < 0 || (bscaps & 4 /* MFBYTESTREAM_IS_SEEKABLE */) != 0;
-        bool seekable = (bs->SetCurrentPosition(0) >= 0) && cap_seek;
-        QWORD len = io_length(bs);
+        HRESULT chr, shr;
+        { tt::AppCall app; chr = bs->GetCapabilities(&bscaps); }
+        bool cap_seek = chr < 0 || (bscaps & 4 /* MFBYTESTREAM_IS_SEEKABLE */) != 0;
+        { tt::AppCall app; shr = bs->SetCurrentPosition(0); }
+        seekable = (shr >= 0) && cap_seek;
+        len = io_length(bs);
+    }
+    *fmt = av.avformat_alloc_context();
+    if (!*fmt) return E_OUTOFMEMORY;
+    if (bs) {
         AvIo *ctx = new (std::nothrow) AvIo{ bs, len, len, 0, 0, seekable };
         unsigned char *buf = ctx ? (unsigned char *)av.av_malloc(65536) : nullptr;
         *io = buf ? av.avio_alloc_context(buf, 65536, 0, ctx, io_read, nullptr, io_seek) : nullptr;

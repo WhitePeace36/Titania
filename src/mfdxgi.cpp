@@ -13,6 +13,8 @@
 #include "mf_attr.h"
 #include "video_device_handles.h"
 #include "util/com_box.h"
+#include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -28,6 +30,26 @@ using namespace tt_mfattr;
 static void unwind_d3d_release(void *p);
 
 namespace {
+template <class T>
+struct SelfPin {
+    T *self;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
+    {
+        self->AddRef();
+        undo.held(self);
+    }
+    __attribute__((always_inline)) ~SelfPin()
+    {
+        undo.back();
+        undo.end();
+        self->Release();
+    }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
 class DeviceManager final : public tt::Com<DeviceManager, IMFDXGIDeviceManager_> {
     VideoDeviceHandles h_{false};   /* locked per thread */
 public:
@@ -71,6 +93,7 @@ public:
     {
         if (!device || t != token) return E_INVALIDARG;
         if (!tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
+        SelfPin<DeviceManager> self_pin(this);
         tt::IUnknown *d = nullptr;
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall app; hr = device->QueryInterface(IID_ID3D11Device, (void **)&d); }
@@ -232,6 +255,14 @@ static void copy_rows(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch, UINT
     for (UINT y = 0; y < rows; y++) memcpy(dst + (size_t)y * dpitch, src + (size_t)y * spitch, row_bytes);
 }
 
+static bool poke_rows(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch, UINT row_bytes, UINT rows)
+{
+    if (dpitch == spitch && spitch == row_bytes) return tt_poke_copy(dst, src, (size_t)row_bytes * rows);
+    for (UINT y = 0; y < rows; y++)
+        if (!tt_poke_copy(dst + (size_t)y * dpitch, src + (size_t)y * spitch, row_bytes)) return false;
+    return true;
+}
+
 static void unwind_d3d_release(void *p) { if (p && !tt_unwind_ending) tt_d3d::release(p); }
 
 HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
@@ -256,8 +287,11 @@ HRESULT tt_mf_d3d11_write(void *tex, UINT sub, const BYTE *data, UINT pitch)
         D3D11_MAPPED_SUBRESOURCE_ m = {};
         hr = tt_d3d::map(ctx, tex, sub, d.Usage == D3D11_USAGE_DYNAMIC_ ? D3D11_MAP_WRITE_DISCARD_ : D3D11_MAP_WRITE_, &m);
         if (hr >= 0) {
-            if (m.pData && m.RowPitch >= row && (uint64_t)m.RowPitch * rows <= 0xFFFFFFFFu) copy_rows((BYTE *)m.pData, m.RowPitch, data, pitch, row, rows);
-            else hr = E_FAIL;
+            uint64_t span = (uint64_t)m.RowPitch * (rows - 1) + row;
+            if (!m.pData || m.RowPitch < row || (uint64_t)m.RowPitch * rows > 0xFFFFFFFFu ||
+                !tt_mem_writable(m.pData, (size_t)span) ||
+                !poke_rows((BYTE *)m.pData, m.RowPitch, data, pitch, row, rows))
+                hr = E_FAIL;
             tt_d3d::unmap(ctx, tex, sub);
         }
     } else hr = E_INVALIDARG;   /* immutable */
@@ -507,11 +541,15 @@ public:
             } else {
                 if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) return HRESULT_ERROR_WAS_LOCKED;
                 if (lock_flags_ == LOCK_READ && (flags & LOCK_WRITE)) return HRESULT_ERROR_WAS_LOCKED;
-                lock_flags_ |= flags;
-                locks_++;
                 out_scan0 = (BYTE *)map_.pData;
                 out_pitch = (LONG)map_.RowPitch;
                 out_len = map_.RowPitch * rows_;
+                if (!tt_poke(scan0, out_scan0) || !tt_poke(pitch, out_pitch) ||
+                    (start && !tt_poke(start, out_scan0)) || (len && !tt_poke(len, out_len)))
+                    return E_POINTER;
+                lock_flags_ |= flags;
+                locks_++;
+                return S_OK;
             }
         }
         if (need_map) {
@@ -521,14 +559,21 @@ public:
                 unmap(0);
                 hr = E_FAIL;
             }
+            if (hr >= 0) {
+                out_scan0 = (BYTE *)map_.pData;
+                out_pitch = (LONG)map_.RowPitch;
+                out_len = map_.RowPitch * rows_;
+                if (!tt_poke(scan0, out_scan0) || !tt_poke(pitch, out_pitch) ||
+                    (start && !tt_poke(start, out_scan0)) || (len && !tt_poke(len, out_len))) {
+                    unmap(0);
+                    hr = E_POINTER;
+                }
+            }
             {
                 tt::ScopedLock l(lock_);
                 if (hr >= 0) {
                     lock_flags_ = flags;
                     locks_ = 1;
-                    out_scan0 = (BYTE *)map_.pData;
-                    out_pitch = (LONG)map_.RowPitch;
-                    out_len = map_.RowPitch * rows_;
                 }
                 mapping_ = false;
                 map_owner_ = 0;
@@ -537,11 +582,8 @@ public:
                 ref_undo.end();
             }
             Release();
-            if (hr < 0) return hr;
+            return hr;
         }
-        *scan0 = out_scan0; *pitch = out_pitch;
-        if (start) *start = out_scan0;
-        if (len) *len = out_len;
         return S_OK;
     }
     HRESULT unlock2d()
@@ -597,7 +639,6 @@ public:
         if (!tt_probe_write_obj(data) || (max && !tt_probe_write_obj(max)) || (cur && !tt_probe_write_obj(cur)))
             return E_POINTER;
         pthread_t self_tid = pthread_self();
-        BYTE *out_ptr = nullptr;
         DWORD out_sz = size();
         tt::UnwindUndo ref_undo(nullptr, release_map_unwind);
         tt::UnwindUndo map_undo(nullptr, finish_map_host_unwind, true);
@@ -609,8 +650,10 @@ public:
                 pthread_cond_wait(&map_cv_, &lock_);
             }
             if (linear_ptr_) {
+                if (!tt_poke(data, linear_ptr_) || (max && !tt_poke(max, out_sz)) || (cur && !tt_poke(cur, out_sz)))
+                    return E_POINTER;
                 locks_++;
-                out_ptr = linear_ptr_;
+                return S_OK;
             } else {
                 if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
                 mapping_ = true;
@@ -653,13 +696,18 @@ public:
                     }
                 }
             }
+            if (hr >= 0) {
+                if (!tt_poke(data, lin_ptr) || (max && !tt_poke(max, out_sz)) || (cur && !tt_poke(cur, out_sz))) {
+                    unmap(0);
+                    hr = E_POINTER;
+                }
+            }
             {
                 tt::ScopedLock l(lock_);
                 if (hr >= 0) {
                     linear_ptr_ = lin_ptr;
                     linear_direct_ = lin_direct;
                     locks_ = 1;
-                    out_ptr = linear_ptr_;
                 }
                 mapping_ = false;
                 map_owner_ = 0;
@@ -668,11 +716,8 @@ public:
                 ref_undo.end();
             }
             Release();
-            if (hr < 0) return hr;
+            return hr;
         }
-        *data = out_ptr;
-        if (max) *max = out_sz;
-        if (cur) *cur = out_sz;
         return S_OK;
     }
     HRESULT WINAPI Unlock() override
@@ -767,6 +812,7 @@ HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
     DWORD need = b->size();
     if (len < need) return E_INVALIDARG;
     if (need && !tt_mem_writable(dst, need)) return E_POINTER;
+    SelfPin<DxgiBuffer> self_pin(b);
     BYTE *p = nullptr; LONG pitch = 0;
     tt::UnwindUndo unlock_undo(nullptr, unwind_unlock2d);
     HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, nullptr, nullptr);
@@ -783,6 +829,7 @@ HRESULT WINAPI TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
     DWORD need = b->size();
     if (len < need) return E_INVALIDARG;
     if (need && !tt_mem_readable(src, need)) return E_POINTER;
+    SelfPin<DxgiBuffer> self_pin(b);
     BYTE *p = nullptr; LONG pitch = 0;
     tt::UnwindUndo unlock_undo(nullptr, unwind_unlock2d);
     HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, nullptr, nullptr);
@@ -805,6 +852,7 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     if (dst == this) return S_OK;
     if (!tt_probe_com_iface(dst, 11, true)) return E_INVALIDARG;
     if (!b->rows_ || !b->row_bytes_) return E_INVALIDARG;
+    SelfPin<DxgiBuffer> self_pin(b);
     BYTE *s = nullptr, *d = nullptr, *ds = nullptr; LONG sp = 0, dp = 0; DWORD dl = 0;
     tt::UnwindUndo src_undo(nullptr, unwind_unlock2d);
     HRESULT hr = b->lock2d(LOCK_READ, &s, &sp, nullptr, nullptr);
@@ -866,6 +914,7 @@ HRESULT WINAPI DxgiIface::GetResource(const GUID &iid, void **out)
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     GUID g = *piid;
+    SelfPin<DxgiBuffer> self_pin(b);
     if (!tt_probe_com_iface(b->tex_, 3, true)) return E_NOINTERFACE;
     tt::AppCall app;
     return tt_d3d::unk(b->tex_)->QueryInterface(g, out);
@@ -890,6 +939,7 @@ HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
 {
     GUID k;
     if (!tt_probe_guid_ref(key, &k)) return E_POINTER;
+    SelfPin<DxgiBuffer> self_pin(b);
     tt::ComBox<tt::IUnknown> incoming;
     if (unk) {
         if (!tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
@@ -945,7 +995,7 @@ HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;
     b->planar_ = (d.Format == DXGI_NV12_ || d.Format == DXGI_P010_);
-    *out = b;
+    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -961,20 +1011,22 @@ HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT
     { tt::AppCall app; hr = resource->QueryInterface(IID_ID3D12Resource, &res); }
     if (hr < 0 || !res) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(res, 3, true)) return E_NOINTERFACE;
+    tt::UnwindUndo res_undo(res, unwind_d3d_release);
     DxgiBuffer *b = new (std::nothrow) DxgiBuffer(res, sub);
-    if (!b) { tt_d3d::release(res); return E_OUTOFMEMORY; }
+    if (!b) { res_undo.end(); tt_d3d::release(res); return E_OUTOFMEMORY; }
+    res_undo.end();
     b->d3d12_ = true;
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;
     b->planar_ = (format == DXGI_NV12_ || format == DXGI_P010_);
-    *out = b;
+    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 
 HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind,
                                   const BYTE *data, UINT pitch, IMFMediaBuffer_ **out)
 {
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!p) return E_OUTOFMEMORY;
     UINT row_bytes = 0, rows = 0;
     if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
@@ -1004,7 +1056,7 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
     b->cur_ = b->size();
     p->ref();
     b->pool_ = p;
-    *out = b;
+    if (!tt_poke(out, static_cast<IMFMediaBuffer_ *>(b))) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 

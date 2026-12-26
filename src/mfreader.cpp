@@ -25,6 +25,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include <pthread.h>
 #include <errno.h>
@@ -40,6 +41,26 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 extern HRESULT tt_mf_open_media_url(const WCHAR *url, IMFByteStream_ **out);   /* mfsource.cpp */
 enum : DWORD { RF_ERROR = 1, RF_ENDOFSTREAM = 2, RF_CURRENTMEDIATYPECHANGED = 0x20 };
 namespace {
+template <class T>
+struct SelfPin {
+    T *self;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<T *>(p)->Release(); }
+    __attribute__((always_inline)) explicit SelfPin(T *p) : self(p), undo(nullptr, rel)
+    {
+        self->AddRef();
+        undo.held(self);
+    }
+    __attribute__((always_inline)) ~SelfPin()
+    {
+        undo.back();
+        undo.end();
+        self->Release();
+    }
+    SelfPin(const SelfPin &) = delete;
+    SelfPin &operator=(const SelfPin &) = delete;
+};
+
 struct ReadRequest { DWORD stream, flags; bool flush; };   /* flush: an asynchronous Flush, run in order */
 /* Asynchronous mode (MF_SOURCE_READER_ASYNC_CALLBACK) of both readers: their queued reads and flushes run in order on
  * one MF work item at a time and answer through OnReadSample / OnFlush. R has lock_, callback_, requests_, worker_,
@@ -526,6 +547,7 @@ public:
             if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
         }
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
+        SelfPin<SourceReader> self_pin(this);
         tt::CallRefs refs;
         IMFMediaType_ *drop = nullptr;
         IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr, *expected_cur = nullptr;
@@ -642,6 +664,7 @@ public:
         memcpy(&pos_snap, ppos, sizeof(pos_snap));
         asm volatile("" : "+m"(pos_snap));
         if (pos_snap.vt != VT_I8) return MF_E_INVALIDTYPE;
+        SelfPin<SourceReader> self_pin(this);
         UnwindLock l(lock_);   /* seeks in the program's byte stream */
         if (!requests_.empty() || in_flight_) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
         int64_t t = pos_snap.hVal / 10;   /* 100 ns -> AV_TIME_BASE (us) */
@@ -670,13 +693,19 @@ public:
             if (kick) tt_mf_queue_work(async_worker<SourceReader>, this);
             return S_OK;
         }
-        if (!sflags || !sample) return E_POINTER;
+        if (!tt_probe_write_obj(sflags) || !tt_probe_out_ptr((void **)sample) ||
+            (actual && !tt_probe_write_obj(actual)) || (ts && !tt_probe_write_obj(ts)))
+            return E_POINTER;
+        SelfPin<SourceReader> self_pin(this);
         DWORD a = 0, sf = 0; LONGLONG t = 0; IMFSample_ *sp = nullptr;
         HRESULT hr = read_one(index, flags, &a, &sf, &t, &sp);
-        *sflags = sf;
-        *sample = sp;
-        if (actual) *actual = a;
-        if (ts) *ts = t;
+        if (!tt_poke(sflags, sf) ||
+            (actual && !tt_poke(actual, a)) ||
+            (ts && !tt_poke_copy(ts, &t, sizeof(t))) ||
+            !tt_poke(sample, sp)) {
+            if (sp) sp->Release();
+            return E_POINTER;
+        }
         return hr;
     }
     void flush_locked(DWORD index)
@@ -814,6 +843,7 @@ public:
         }
         if (!media_type) return E_POINTER;
         if (!tt_probe_com_iface(media_type, 33, true)) return E_INVALIDARG;
+        SelfPin<SourceReader> self_pin(this);
         GUID major = {};
         HRESULT ghr;
         { tt::AppCall app; ghr = media_type->GetGUID(MF_MT_MAJOR_TYPE, &major); }
@@ -821,7 +851,11 @@ public:
         IMFMediaType_ *copy = nullptr;
         HRESULT hr = tt_mf_create_media_type(&copy);
         if (hr < 0) return hr;
-        { tt::AppCall app; media_type->CopyAllItems(copy); }
+        {
+            tt::UnwindUndo copy_undo(copy, [](void *p) { if (p && !tt_unwind_ending) static_cast<IMFMediaType_ *>(p)->Release(); });
+            { tt::AppCall app; media_type->CopyAllItems(copy); }
+            copy_undo.end();
+        }
         copy->AddRef(); /* extra ref if also stored in s->current */
         bool drop_extra = true;
         IMFMediaType_ *old_native = nullptr;
@@ -862,6 +896,7 @@ public:
     {
         if (!transform) return E_POINTER;
         if (!tt_probe_com_iface(transform, 3, true)) return E_INVALIDARG;
+        SelfPin<SourceReader> self_pin(this);
         IMFTransform_ *mft = nullptr;
         HRESULT hr;
         { tt::AppCall app; hr = transform->QueryInterface(IID_IMFTransform, (void **)&mft); }
@@ -908,6 +943,7 @@ public:
     }
     HRESULT WINAPI RemoveAllTransformsForStream(DWORD stream_index) override
     {
+        SelfPin<SourceReader> self_pin(this);
         std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> old;
         tt_mf_ifaces::IMFSourceReaderCallback2_ *cb2 = nullptr;
         {
@@ -954,7 +990,7 @@ public:
         if (category) *category = is_dec ? (is_video ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER)
                                          : (is_video ? MFT_CATEGORY_VIDEO_EFFECT : MFT_CATEGORY_AUDIO_EFFECT);
         { tt::AppCall app; ref->ptr->AddRef(); }
-        *transform = ref->ptr;
+        if (!tt_poke(transform, ref->ptr)) { tt::com_release_safe(ref->ptr); return E_POINTER; }
         return S_OK;
     }
 };
@@ -984,9 +1020,10 @@ public:
     bool open(const char *url, IMFByteStream_ *bs)
     {
         std::vector<BYTE> raw;
+        BYTE tmp[2048];
         if (bs) {
+            if (!tt_probe_com_slots(bs, { 7, 9 })) return false;
             { tt::AppCall app; bs->SetCurrentPosition(0); }
-            BYTE tmp[8192];
             for (;;) {
                 ULONG got = 0;
                 HRESULT rhr;
@@ -999,7 +1036,6 @@ public:
         } else if (url && *url) {
             FILE *f = fopen(url, "rbe");
             if (!f) return false;
-            BYTE tmp[8192];
             size_t got;
             while ((got = fread(tmp, 1, sizeof tmp, f)) > 0) {
                 raw.insert(raw.end(), tmp, tmp + got);
@@ -1244,7 +1280,11 @@ static HRESULT create_wav_reader(const char *url, IMFByteStream_ *bs, IMFSourceR
     if (!wr) return E_OUTOFMEMORY;
     tt::CallRefs refs;
     refs.hold(wr);
-    if (wr->open(url, bs)) { refs.give(wr); *out = wr; return S_OK; }
+    if (wr->open(url, bs)) {
+        if (!tt_poke(out, static_cast<IMFSourceReader_ *>(wr))) return E_POINTER;
+        refs.give(wr);
+        return S_OK;
+    }
     return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
 }
 }   /* namespace */
@@ -1259,8 +1299,8 @@ static HRESULT create_reader(const char *url, IMFByteStream_ *bs, IMFAttributes_
         refs.hold(r);
         HRESULT hr = r->open(url, bs, attrs);
         if (hr < 0) return hr;
+        if (!tt_poke(out, static_cast<IMFSourceReader_ *>(r))) return E_POINTER;
         refs.give(r);
-        *out = r;
         return S_OK;
     }
 #else
@@ -1823,6 +1863,7 @@ public:
     {
         if (reserved) return E_INVALIDARG;
         if (!type) return E_POINTER;
+        SelfPin<GenericSourceReader> self_pin(this);
         IMFMediaType_ *nat = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1862,7 +1903,9 @@ public:
             if (same_native) {
                 HRESULT hr = tt_mf_create_media_type(&t);
                 if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
+                tt::UnwindUndo t_undo(t, [](void *p) { if (p && !tt_unwind_ending) static_cast<IMFMediaType_ *>(p)->Release(); });
                 { tt::AppCall app; type->CopyAllItems(t); }
+                t_undo.end();
             } else {
                 if (tt_guid_eq(major, MFMediaType_Audio) && tt_guid_eq(sub, nsub))
                     return MF_E_TOPO_CODEC_NOT_FOUND;
@@ -1891,7 +1934,9 @@ public:
         } else {
             HRESULT hr = tt_mf_create_media_type(&t);
             if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
-            type->CopyAllItems(t);
+            tt::UnwindUndo t_undo(t, [](void *p) { if (p && !tt_unwind_ending) static_cast<IMFMediaType_ *>(p)->Release(); });
+            { tt::AppCall app; type->CopyAllItems(t); }
+            t_undo.end();
         }
 
         IMFTransform_ *mft = nullptr;
@@ -2677,7 +2722,7 @@ public:
         if (category) *category = is_vp ? MFT_CATEGORY_VIDEO_PROCESSOR
                                         : (is_video ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER);
         { tt::AppCall app; ref->ptr->AddRef(); }
-        *transform = ref->ptr;
+        if (!tt_poke(transform, ref->ptr)) { tt::com_release_safe(ref->ptr); return E_POINTER; }
         return S_OK;
     }
 };
@@ -2710,8 +2755,8 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromMediaSource(tt::IUnknown *sourc
         refs.hold(r);
         hr = r->init(ms, attrs);
         if (hr < 0) return hr;
+        if (!tt_poke(out, static_cast<IMFSourceReader_ *>(r))) return E_POINTER;
         refs.give(r);
-        *out = static_cast<IMFSourceReader_ *>(r);
         return S_OK;
     }
     tt::CallRefs refs;

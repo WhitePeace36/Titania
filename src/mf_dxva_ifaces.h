@@ -12,6 +12,7 @@
 #pragma once
 #include "mf.h"
 #include "oleauto.h"
+#include "util/com_box.h"
 #include <new>
 #include <stdint.h>
 
@@ -564,21 +565,22 @@ struct ComRef {
     T *ptr;
     explicit ComRef(T *p, bool addref = true) : ptr(p)
     {
-        if (ptr && addref) ptr->AddRef();
+        if (ptr && addref && !tt::com_addref_safe(ptr)) ptr = nullptr;
     }
     static ComRef *adopt(T *p)
     {
         if (!p) return nullptr;
         ComRef *r = new (std::nothrow) ComRef(p, false);
-        if (!r) { tt::AppCall app; p->Release(); }
+        if (!r) tt::com_release_safe(p);
         return r;
     }
     void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void drop()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (ptr) ptr->Release();
+            T *p = ptr;
             delete this;
+            tt::com_release_safe(p);
         }
     }
 };

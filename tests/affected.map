@@ -15294,3 +15294,11 @@ src/d2d1_effect.cpp                  ^test_h16b_d2d_1440\b
 src/d3dcompiler.cpp                  ^test_h16b_d2d_1440\b
 src/d3d10.cpp                        ^test_h16b_d2d_1440\b
 tests/test_h16b_d2d_1440.c           ^test_h16b_d2d_1440\b
+# test_h16c_med_1440: Hunt-16 P2A Video/Cutscene Media (H16C-1/4/6/9/13)
+src/mfav.cpp                         ^test_h16c_med_1440\b
+src/mfdxgi.cpp                       ^test_h16c_med_1440\b
+src/mfreader.cpp                     ^test_h16c_med_1440\b
+src/mf_dxva_ifaces.h                 ^test_h16c_med_1440\b
+src/dshow_base.cpp                   ^test_h16c_med_1440\b
+src/qedit.cpp                        ^test_h16c_med_1440\b
+tests/test_h16c_med_1440.c           ^test_h16c_med_1440\b

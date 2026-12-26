@@ -30,6 +30,25 @@ extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* 
 namespace ds {
 
 namespace {
+struct FilterPin {
+    BaseFilter *f;
+    tt::UnwindUndo undo;
+    static void rel(void *p) { if (p && !tt_unwind_ending) static_cast<BaseFilter *>(p)->inner_release(); }
+    __attribute__((always_inline)) explicit FilterPin(BaseFilter *x) : f(x), undo(nullptr, rel)
+    {
+        f->inner_addref();
+        undo.held(f);
+    }
+    __attribute__((always_inline)) ~FilterPin()
+    {
+        undo.back();
+        undo.end();
+        f->inner_release();
+    }
+    FilterPin(const FilterPin &) = delete;
+    FilterPin &operator=(const FilterPin &) = delete;
+};
+
 struct DShowBox {
     LONG refs = 1;
     tt::IUnknown *p;
@@ -1330,15 +1349,19 @@ ULONG MemInput::Release() { return pin_->Release(); }
 HRESULT InputPin::create_pin_allocator(IMemAllocator_ **out) { return create_mem_allocator(out); }
 HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
 {
-    if (!alloc) return E_POINTER;
+    if (!alloc || !tt_mem_writable(alloc, sizeof(*alloc))) return E_POINTER;
     if (pin_->no_allocator_) { *alloc = nullptr; return E_INVALIDARG; }
+    FilterPin self_pin(pin_->filter_);
     IMemAllocator_ *cur = static_cast<IMemAllocator_ *>(slot_addref(&pin_->alloc_));
-    if (cur) { *alloc = cur; return S_OK; }
+    if (cur) {
+        if (!tt_poke(alloc, cur)) { tt::com_release_safe(cur); return E_POINTER; }
+        return S_OK;
+    }
     IMemAllocator_ *fresh = nullptr;
     HRESULT hr = pin_->create_pin_allocator(&fresh);
-    if (hr < 0 || !fresh) { *alloc = nullptr; return hr < 0 ? hr : E_OUTOFMEMORY; }
+    if (hr < 0 || !fresh) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return hr < 0 ? hr : E_OUTOFMEMORY; }
     auto fbox = slot_make(fresh);
-    if (!fbox) { fresh->Release(); *alloc = nullptr; return E_OUTOFMEMORY; }
+    if (!fbox) { tt::com_release_safe(fresh); tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_OUTOFMEMORY; }
     DShowRef drop, keep;
     {
         tt::ScopedLock l(pin_->filter_->lock_);
@@ -1352,17 +1375,18 @@ HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
         }
     }
     drop.reset();
-    if (!keep || !keep->p) { *alloc = nullptr; return E_OUTOFMEMORY; }
-    keep->p->AddRef();
-    *alloc = static_cast<IMemAllocator_ *>(keep->p);
+    if (!keep || !keep->p) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_OUTOFMEMORY; }
+    if (!tt::com_addref_safe(keep->p)) { tt_poke(alloc, (IMemAllocator_ *)nullptr); return E_FAIL; }
+    if (!tt_poke(alloc, static_cast<IMemAllocator_ *>(keep->p))) { tt::com_release_safe(keep->p); return E_POINTER; }
     return S_OK;
 }
 HRESULT InputPin::notify_allocator(IMemAllocator_ *alloc, BOOL readonly)
 {
-    if (!alloc) return E_POINTER;
-    alloc->AddRef();
+    if (!alloc || !tt_probe_com_slots(alloc, {})) return E_POINTER;
+    FilterPin self_pin(filter_);
+    if (!tt::com_addref_safe(alloc)) return E_POINTER;
     auto abox = slot_make(alloc);
-    if (!abox) { alloc->Release(); return E_OUTOFMEMORY; }
+    if (!abox) { tt::com_release_safe(alloc); return E_OUTOFMEMORY; }
     DShowRef old;
     {
         tt::ScopedLock l(filter_->lock_);
@@ -1384,8 +1408,9 @@ HRESULT MemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *props)
 }
 HRESULT MemInput::Receive(IMediaSample_ *s)
 {
-    if (!s) return E_POINTER;
+    if (!s || !tt_probe_com_slots(s, {})) return E_POINTER;
     if (!pin_->peer_) return VFW_E_NOT_CONNECTED;
+    FilterPin self_pin(pin_->filter_);
     return pin_->filter_->receive(pin_, s);
 }
 HRESULT MemInput::ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done)
@@ -1414,6 +1439,7 @@ HRESULT InputPin::query_extra(const GUID &iid, void **out)
 HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
 {
     if (!connector || !mt || !tt_mem_readable(mt, sizeof *mt) || !tt_probe_com_slots(connector, { 9 })) return E_POINTER;
+    FilterPin self_pin(filter_);
     {
         tt::ScopedLock l(filter_->lock_);
         if (peer_) return VFW_E_ALREADY_CONNECTED;
@@ -1591,6 +1617,7 @@ static void pin_and_call_alloc(IMemAllocator_ *a, bool commit, tt::CallRefs &ref
 }
 HRESULT BaseFilter::Stop()
 {
+    FilterPin self_pin(this);
     tt::CallRefs refs;
     tt::UnwindLock l(lock_);
     if (state_ == State_Stopped) return S_OK;
@@ -1605,6 +1632,7 @@ HRESULT BaseFilter::Stop()
 }
 HRESULT BaseFilter::Pause()
 {
+    FilterPin self_pin(this);
     tt::CallRefs refs;
     tt::UnwindLock l(lock_);
     if (state_ == State_Paused) return intermediate() == S_OK ? S_OK : S_FALSE;
@@ -1627,6 +1655,7 @@ HRESULT BaseFilter::Pause()
 }
 HRESULT BaseFilter::Run(REFERENCE_TIME start)
 {
+    FilterPin self_pin(this);
     tt::UnwindLock l(lock_);
     HRESULT hr = S_OK;
     if (state_ == State_Stopped) { hr = Pause(); if (hr < 0) return hr; }
@@ -1726,10 +1755,11 @@ HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
 }
 HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
 {
+    FilterPin self_pin(this);
     WCHAR nm[128];
     wcopy(nm, 128, name);   /* the program's string: before anything changes */
     IMediaEventSink_ *sink = nullptr;
-    if (graph) {
+    if (graph && tt_probe_com_slots(graph, { 0 })) {
         tt::AppCall app;
         if (graph->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
     }
@@ -1746,7 +1776,7 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
     }
     if (had_prev) weak_drain(&graph_);
     if (had_prev_sink) weak_drain(&sink_);
-    if (sink) { tt::AppCall app; sink->Release(); }   /* weak, like graph_ */
+    if (sink) tt::com_release_safe(sink);   /* weak, like graph_ */
     return S_OK;
 }
 void BaseFilter::notify(LONG code, LONG_PTR p1, LONG_PTR p2)
@@ -2114,8 +2144,11 @@ void Renderer::render_unwound(void *self)
 }
 HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
 {
+    if (!s || !tt_probe_com_slots(s, { 5 })) return E_POINTER;
+    FilterPin self_pin(this);
     REFERENCE_TIME st = 0, en = 0;
-    bool timed = s->GetTime(&st, &en) >= 0;
+    bool timed = false;
+    { tt::AppCall app; timed = s->GetTime(&st, &en) >= 0; }
     bool paused_noblock = false;
     bool do_preroll = false;
     {
