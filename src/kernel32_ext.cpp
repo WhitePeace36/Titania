@@ -2707,19 +2707,25 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD l
 static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD len)
 {
     WCHAR w_sbo[512];
-    std::unique_ptr<WCHAR[]> w_dyn;
+    WCHAR *w_dyn = nullptr;
+    tt::UnwindUndo w_undo(nullptr, free);
     WCHAR *w = w_sbo;
     DWORD cap = 512;
     DWORD n = tt_K32GetProcessImageFileNameW(p, w, cap);
     while (!n && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && cap <= 0x40000000u && (size_t)cap <= SIZE_MAX / (2 * sizeof(WCHAR))) {
         cap *= 2;
-        w_dyn.reset(new (std::nothrow) WCHAR[cap]);
-        if (!w_dyn) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
-        w = w_dyn.get();
+        WCHAR *nbuf = (WCHAR *)malloc((size_t)cap * sizeof(WCHAR));
+        if (!nbuf) { w_undo.end(); free(w_dyn); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0); }
+        w_undo.held(nbuf);
+        free(w_dyn);
+        w_dyn = nbuf;
+        w = w_dyn;
         n = tt_K32GetProcessImageFileNameW(p, w, cap);
     }
-    if (!n) return 0;
+    if (!n) { w_undo.end(); free(w_dyn); return 0; }
     char *u = tt_w2acp(w, -1);
+    w_undo.end();
+    free(w_dyn);
     if (!u) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
     size_t l = strlen(u);
     if (!buf || l >= len) { free(u); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0); }
@@ -4338,6 +4344,7 @@ static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     wbuf out;
     if (!date_format_buf(loc, flags, d, fp, out)) return 0;
     out.finish();
+    if (out.oom) return (int)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
     return fmt_wide_to_cp(cp, out.data(), (int)out.n, buf, len);
 }
 static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *t, const char *fmt, char *buf, int len)
@@ -4366,6 +4373,7 @@ static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
     wbuf out;
     if (!time_format_buf(loc, flags, t, fp, out)) return 0;
     out.finish();
+    if (out.oom) return (int)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
     return fmt_wide_to_cp(cp, out.data(), (int)out.n, buf, len);
 }
 

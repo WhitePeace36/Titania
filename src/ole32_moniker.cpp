@@ -534,7 +534,7 @@ public:
         }
         /* All guest IStream AppCalls finished; safe to assign C++ members */
         ustr p = has_uni
-            ? ustr((const char16_t *)ls->uni.data(), ls->uni.size() / 2)
+            ? (ls->uni.size() ? ustr((const char16_t *)ls->uni.data(), ls->uni.size() / 2) : ustr())
             : from_ansi(ls->ansi.data(), alen);
         path = std::move(p); anti = cAnti; ansi_len = (DWORD)alen + 1;
         return S_OK;
@@ -882,13 +882,14 @@ public:
                 if (hr < 0) return hr;
                 continue;
             }
-            bool lossy = false;
-            std::string a = to_ansi(*ps[k], &lossy);
-            *b = tt::TryBuf();
-            char nul = 0;
-            if (!b->append(a.data(), a.size()) || !b->append(&nul, 1)) return E_OUTOFMEMORY;
-            if (lossy && !b->append(ps[k]->data(), ps[k]->size() * 2)) return E_OUTOFMEMORY;
-            a.clear(); a.shrink_to_fit();
+            {
+                bool lossy = false;
+                std::string a = to_ansi(*ps[k], &lossy);
+                *b = tt::TryBuf();
+                char nul = 0;
+                if (!b->append(a.data(), a.size()) || !b->append(&nul, 1)) return E_OUTOFMEMORY;
+                if (lossy && !b->append(ps[k]->data(), ps[k]->size() * 2)) return E_OUTOFMEMORY;
+            }
             HRESULT hr = put32(s, (DWORD)b->size());
             if (hr >= 0) hr = put(s, b->data(), (ULONG)b->size());
             if (hr < 0) return hr;
@@ -1268,30 +1269,57 @@ public:
         if (n < 2) return E_INVALIDARG;   /* a composite has two parts or more */
         typedef HRESULT (WINAPI *lfs_t)(IStream *, const GUID *, void **);
         static const lfs_t lfs = api<lfs_t>("ole32", "OleLoadFromStream");
-        std::vector<IMoniker *> old_parts;
-        old_parts.swap(parts);
-        for (IMoniker *m : old_parts) tt::com_release_safe(m);
-        old_parts.clear(); old_parts.shrink_to_fit();
+        auto *old_parts = new (std::nothrow) std::vector<IMoniker *>();
+        if (!old_parts) return E_OUTOFMEMORY;
+        old_parts->swap(parts);
+        refs.hold(old_parts, [](void *p) {
+            auto *v = static_cast<std::vector<IMoniker *> *>(p);
+            for (IMoniker *&m : *v) {
+                IMoniker *cur = m;
+                m = nullptr;
+                if (cur) tt::com_release_safe(cur);
+            }
+            delete v;
+        });
+        for (IMoniker *&m : *old_parts) {
+            IMoniker *cur = m;
+            m = nullptr;
+            if (cur) tt::com_release_safe(cur);
+        }
+        refs.undo(old_parts);
         /* nested composites in a hostile stream: bounded depth */
         if (comp_load_depth >= 32) return E_INVALIDARG;
         comp_load_depth++;
         tt::UnwindUndo depth_u(nullptr, [](void *) { comp_load_depth--; }, false);
-        auto *loaded = new (std::nothrow) std::vector<IMoniker *>();
+        auto *loaded = new (std::nothrow) tt::TryBuf();
         if (!loaded) { depth_u.end(); comp_load_depth--; return E_OUTOFMEMORY; }
         refs.hold(loaded, [](void *p) {
-            auto *v = static_cast<std::vector<IMoniker *> *>(p);
-            for (IMoniker *m : *v) rel_moniker_safe(m);
-            delete v;
+            auto *tb = static_cast<tt::TryBuf *>(p);
+            const size_t cnt = tb->size() / sizeof(IMoniker *);
+            IMoniker *const *arr = reinterpret_cast<IMoniker *const *>(tb->data());
+            for (size_t j = 0; j < cnt; j++) rel_moniker_safe(arr[j]);
+            delete tb;
         });
         for (DWORD i = 0; i < n && hr >= 0; i++) {
             IMoniker *m = nullptr;
-            if ((hr = lfs(s, &IID_IMoniker, (void **)&m)) >= 0 && m)
-                loaded->push_back(m);
+            if ((hr = lfs(s, &IID_IMoniker, (void **)&m)) >= 0 && m) {
+                if (!loaded->append(&m, sizeof m)) {
+                    rel_moniker_safe(m);
+                    hr = E_OUTOFMEMORY;
+                    break;
+                }
+            }
         }
         depth_u.end();
         comp_load_depth--;
         if (hr < 0) return hr;
-        parts.swap(*loaded);
+        const size_t cnt = loaded->size() / sizeof(IMoniker *);
+        parts.clear();
+        if (cnt) {
+            IMoniker *const *arr = reinterpret_cast<IMoniker *const *>(loaded->data());
+            parts.assign(arr, arr + cnt);
+        }
+        *loaded = tt::TryBuf();
         return S_OK;
     }
     HRESULT WINAPI Save(void *stm, BOOL clear) override

@@ -77,6 +77,24 @@ static void test_kernel32_ext(void)
         free(fmt);
     }
 
+    /* R1 #1: GetDateFormatA & GetTimeFormatA > 65536 chars (wbuf::finish() TryBuf path) */
+    {
+        char *fmta = (char *)malloc(body_len + 3);
+        CHECK(fmta != NULL, "alloc fmta");
+        if (fmta) {
+            fmta[0] = '\'';
+            memset(fmta + 1, 'B', body_len);
+            fmta[1 + body_len] = '\'';
+            fmta[2 + body_len] = 0;
+            SYSTEMTIME st = { 2026, 12, 0, 27, 12, 34, 56, 0 };
+            int nd = GetDateFormatA(LOCALE_INVARIANT, 0, &st, fmta, NULL, 0);
+            int nt = GetTimeFormatA(LOCALE_INVARIANT, 0, &st, fmta, NULL, 0);
+            CHECK(nd == (int)(body_len + 1) && nt == (int)(body_len + 1),
+                  "GetDateFormatA/GetTimeFormatA(>65536) nd=%d nt=%d", nd, nt);
+            free(fmta);
+        }
+    }
+
     /* K32EnumDeviceDrivers + K32GetDeviceDriverBaseNameW (enable SeDebugPrivilege for non-NULL bases) */
     {
         HANDLE tok = NULL;
@@ -429,6 +447,48 @@ static void test_monikers(void)
         }
     }
 
+    /* 4b2. R1 #3: FileMoniker::Load valid empty Unicode extent (ext=6, cb=0, key=3) must not hit nullptr UB */
+    {
+        BYTE empty_uni[41];
+        memset(empty_uni, 0, sizeof(empty_uni));
+        DWORD one = 1, ext = 6, cb = 0;
+        WORD es = 0xFFFF, ver = 0xDEAD, key = 3;
+        memcpy(empty_uni + 2, &one, 4);
+        memcpy(empty_uni + 7, &es, 2);
+        memcpy(empty_uni + 9, &ver, 2);
+        memcpy(empty_uni + 31, &ext, 4);
+        memcpy(empty_uni + 35, &cb, 4);
+        memcpy(empty_uni + 39, &key, 2);
+        IStream *stm = NULL;
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm, "CreateStreamOnHGlobal empty_uni");
+        if (stm) {
+            ULONG w = 0;
+            IStream_Write(stm, empty_uni, 41, &w);
+            LARGE_INTEGER zero = {{0}};
+            IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
+            IMoniker *fm_empty = NULL;
+            CHECK(CoCreateInstance(&CLSID_FileMoniker_, NULL, CLSCTX_INPROC_SERVER, &IID_IMoniker, (void **)&fm_empty) == S_OK && fm_empty,
+                  "CoCreateInstance FileMoniker empty_uni");
+            if (fm_empty) {
+                IPersistStream *ps = NULL;
+                CHECK(IMoniker_QueryInterface(fm_empty, &IID_IPersistStream, (void **)&ps) == S_OK && ps, "QI ps empty_uni");
+                if (ps) {
+                    HRESULT hr = IPersistStream_Load(ps, stm);
+                    CHECK(hr == S_OK, "FileMoniker::Load(ext=6,cb=0) hr=0x%lx", hr);
+                    if (hr == S_OK && bc) {
+                        LPOLESTR disp = NULL;
+                        CHECK(IMoniker_GetDisplayName(fm_empty, bc, NULL, &disp) == S_OK && disp && disp[0] == 0,
+                              "FileMoniker(ext=6,cb=0) empty display name");
+                        if (disp) CoTaskMemFree(disp);
+                    }
+                    IPersistStream_Release(ps);
+                }
+                IMoniker_Release(fm_empty);
+            }
+            IStream_Release(stm);
+        }
+    }
+
     /* 4c. ItemMoniker Save/Load with > 64 KiB item (70000 chars + Unicode) */
     const size_t ichars = 70000;
     WCHAR *iname = (WCHAR *)malloc((ichars + 1) * sizeof(WCHAR));
@@ -525,6 +585,49 @@ static void test_monikers(void)
             CHECK(caught == 1, "FileMoniker::Load SEH caught");
             ULONG rem = IPersistStream_Release(fps);
             CHECK(rem == 0, "FileMoniker::Load SEH refcount clean rem=%lu", rem);
+        }
+
+        /* R1 #6: CompositeMoniker::Load SEH unwind after loading 1st part must release partial parts & self */
+        {
+            IStream *prep = NULL;
+            IMoniker *it = NULL;
+            if (CreateStreamOnHGlobal(NULL, TRUE, &prep) == S_OK && prep &&
+                CreateItemMoniker(L"!", L"p", &it) == S_OK && it) {
+                DWORD cnt = 3;
+                ULONG w = 0;
+                IStream_Write(prep, &cnt, 4, &w);
+                IPersistStream *ips_it = NULL;
+                if (IMoniker_QueryInterface(it, &IID_IPersistStream, (void **)&ips_it) == S_OK && ips_it) {
+                    OleSaveToStream(ips_it, prep);
+                    OleSaveToStream(ips_it, prep);
+                    IPersistStream_Release(ips_it);
+                }
+                HGLOBAL hg = NULL;
+                if (GetHGlobalFromStream(prep, &hg) == S_OK && hg) {
+                    SIZE_T sz = GlobalSize(hg);
+                    BYTE *raw = (BYTE *)GlobalLock(hg);
+                    IPersistStream *cps = NULL;
+                    if (raw && sz > 24 &&
+                        CoCreateInstance(&CLSID_CompositeMoniker_, NULL, CLSCTX_INPROC_SERVER, &IID_IPersistStream, (void **)&cps) == S_OK && cps) {
+                        /* Throw halfway through 2nd part (after 1st part is pushed into TryBuf) */
+                        ThrowingStream ts = { &g_ts_vtbl, 1, raw, (ULONG)sz, 0, (ULONG)(sz / 2) };
+                        int caught = 0;
+                        g_seh_armed = 1;
+                        if (setjmp(g_seh_jmp) == 0) {
+                            IPersistStream_Load(cps, (IStream *)&ts);
+                        } else {
+                            caught = 1;
+                        }
+                        g_seh_armed = 0;
+                        CHECK(caught == 1, "CompositeMoniker::Load SEH caught");
+                        ULONG rem = IPersistStream_Release(cps);
+                        CHECK(rem == 0, "CompositeMoniker::Load SEH refcount clean rem=%lu", rem);
+                    }
+                    if (raw) GlobalUnlock(hg);
+                }
+                IMoniker_Release(it);
+                IStream_Release(prep);
+            }
         }
         RemoveVectoredExceptionHandler(veh);
     }

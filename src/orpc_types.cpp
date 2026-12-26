@@ -249,11 +249,14 @@ static SA *get_sa(Rd &r, const Ctx &c, USHORT want)
         b[d].lLbound = r.v<int32_t>();
         if (__builtin_mul_overflow(n, (uint64_t)b[d].cElements, &n)) { r.err = BAD_STUB_DATA; return nullptr; }
     }
-    if (r.err || n > (uint64_t)(r.e - r.p) * 8 + 1) { r.err = BAD_STUB_DATA; return nullptr; }
+    const bool is_flat = (et->kind == K_FLAT || (et->kind >= K_I1 && et->kind <= K_R8));
+    uint64_t min_wire = 0;
+    if (r.err || (is_flat ? (__builtin_mul_overflow(n, (uint64_t)et->mem, &min_wire) || min_wire > (uint64_t)(r.e - r.p))
+                          : n > (uint64_t)(r.e - r.p))) { r.err = BAD_STUB_DATA; return nullptr; }
     SA *sa = (SA *)A().sacreate(vt, dims, b);
     if (!sa) { r.err = E_OUTOFMEMORY; return nullptr; }
     uint8_t *p = (uint8_t *)sa->pvData;
-    if (et->kind == K_FLAT || (et->kind >= K_I1 && et->kind <= K_R8)) {
+    if (is_flat) {
         uint64_t bytes = 0;
         if (__builtin_mul_overflow(n, (uint64_t)sa->cbElements, &bytes) || bytes > SIZE_MAX) { r.err = BAD_STUB_DATA; return sa; }
         r.get(p, (size_t)bytes);
@@ -459,11 +462,15 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
         if (!r.v<uint8_t>() || r.err) break;
         uint32_t n = r.v<uint32_t>();
         const Type *e = t->sub;
+        const bool flat = (e->kind == K_FLAT || (e->kind >= K_I1 && e->kind <= K_R8));
         size_t bytes = 0;
-        if (r.err || !tt::checked_mul((size_t)n, (size_t)e->mem, &bytes) || (e->kind != K_SKIP && n > (size_t)(r.e - r.p))) { r.err = BAD_STUB_DATA; break; }
+        if (r.err || !tt::checked_mul((size_t)n, (size_t)e->mem, &bytes) ||
+            (flat ? bytes > (size_t)(r.e - r.p) : (e->kind != K_SKIP && n > (size_t)(r.e - r.p)))) {
+            r.err = BAD_STUB_DATA; break;
+        }
         uint8_t *p = (uint8_t *)zalloc(bytes);
         if (!p) { r.err = E_OUTOFMEMORY; break; }
-        if (e->kind == K_FLAT || (e->kind >= K_I1 && e->kind <= K_R8)) r.get(p, bytes);
+        if (flat) r.get(p, bytes);
         else for (uint32_t i = 0; i < n && !r.err; i++) get(r, e, p + (size_t)i * e->mem, c);
         *(void **)mem = p;
         break;
@@ -977,7 +984,7 @@ int tlb_find(const Tlb &t, const GUID &g)
 {
     for (int i = 0; i < t.ntypes; i++) {
         GUID x;
-        if (t.guid(t.i32(t.ti_off + i * 0x64 + 0x2c), &x) && x == g) return i;
+        if (t.guid(t.i32((size_t)t.ti_off + (size_t)i * 0x64 + 0x2c), &x) && x == g) return i;
     }
     return -1;
 }
@@ -1440,12 +1447,19 @@ bool reg_sz_str(const char *key, const WCHAR *value, std::u16string &out)
     for (DWORD f : flags) {
         DWORD n = 0;
         if (rgv(hkcr, k, value, f, nullptr, nullptr, &n) || n <= sizeof(WCHAR)) continue;
-        std::u16string tmp((n + 1) / 2, 0);
-        if (!rgv(hkcr, k, value, f, nullptr, (void *)tmp.data(), &n) && tmp[0]) {
-            tmp.resize(tt_wcslen((const WCHAR *)tmp.c_str()));
-            out = std::move(tmp);
+        size_t cch = ((size_t)n + 1u) / 2u;
+        size_t ab = 0;
+        if (!tt::checked_mul(cch + 1u, sizeof(WCHAR), &ab)) continue;
+        WCHAR *buf = (WCHAR *)malloc(ab);
+        if (!buf) continue;
+        buf[0] = 0; buf[cch] = 0;
+        if (!rgv(hkcr, k, value, f, nullptr, buf, &n) && buf[0]) {
+            buf[cch] = 0;
+            out.assign((const char16_t *)buf, tt_wcslen(buf));
+            free(buf);
             return true;
         }
+        free(buf);
     }
     return false;
 }
