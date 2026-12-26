@@ -733,7 +733,20 @@ static void test_ole32_ext(void)
               "H16P-1 CoRegisterMallocSpy truncated vtable rejected & released (hr=0x%08lx refs=%ld)", (unsigned long)hr, (long)trunc_im.refs);
         if (hr == S_OK) CoRevokeMallocSpy();
 
-        /* Non-null NX slot 3 (PreAlloc) */
+        /* NX IUnknown::AddRef (slot 1) rejected & released via valid Release (slot 2) */
+        void *nx_iunk_vtbl[15];
+        memset(nx_iunk_vtbl, 0, sizeof(nx_iunk_vtbl));
+        nx_iunk_vtbl[0] = (void *)badspy_qi;
+        nx_iunk_vtbl[1] = (void *)vpages; /* RW, NOT executable! */
+        nx_iunk_vtbl[2] = (void *)badspy_release;
+        BadSpyObj nx_iunk = { nx_iunk_vtbl, 1, NULL };
+        outer_spy.im_return = &nx_iunk;
+        hr = CoRegisterMallocSpy((IMallocSpy *)&outer_spy);
+        CHECK(hr == E_INVALIDARG && nx_iunk.refs == 1,
+              "H16P-1 CoRegisterMallocSpy NX IUnknown rejected & released (hr=0x%08lx refs=%ld)", (unsigned long)hr, (long)nx_iunk.refs);
+        if (hr == S_OK) CoRevokeMallocSpy();
+
+        /* Win11 parity: 15-slot vtable with valid IUnknown and NX slot 3 (PreAlloc) registers cleanly and skips NX slot at call time */
         void *nx_vtbl[15];
         memset(nx_vtbl, 0, sizeof(nx_vtbl));
         nx_vtbl[0] = (void *)badspy_qi;
@@ -743,9 +756,16 @@ static void test_ole32_ext(void)
         BadSpyObj nx_im = { nx_vtbl, 1, NULL };
         outer_spy.im_return = &nx_im;
         hr = CoRegisterMallocSpy((IMallocSpy *)&outer_spy);
-        CHECK(hr == E_INVALIDARG && nx_im.refs == 1,
-              "H16P-1 CoRegisterMallocSpy NX PreAlloc rejected & released (hr=0x%08lx refs=%ld)", (unsigned long)hr, (long)nx_im.refs);
-        if (hr == S_OK) CoRevokeMallocSpy();
+        CHECK(hr == S_OK && nx_im.refs == 2,
+              "H16P-1 CoRegisterMallocSpy NX PreAlloc registers (Win11 parity, hr=0x%08lx refs=%ld)", (unsigned long)hr, (long)nx_im.refs);
+        if (hr == S_OK) {
+            void *blk = CoTaskMemAlloc(32);
+            CHECK(blk != NULL, "H16P-1 CoTaskMemAlloc skips NX PreAlloc safely");
+            if (blk) CoTaskMemFree(blk);
+            hr = CoRevokeMallocSpy();
+            CHECK(hr == S_OK && nx_im.refs == 1,
+                  "H16P-1 CoRevokeMallocSpy releases spy (hr=0x%08lx refs=%ld)", (unsigned long)hr, (long)nx_im.refs);
+        }
         VirtualFree(vpages, 0, MEM_RELEASE);
     }
 

@@ -4043,17 +4043,8 @@ static WINAPI HRESULT tt_CoRegisterMallocSpy(tt::IUnknown *spy)
     HRESULT qhr = E_NOINTERFACE;
     { tt::AppCall app; qhr = spy->QueryInterface(IID_IMallocSpy_, &im); }
     if (qhr < 0 || !im) return E_INVALIDARG;
-    bool spy_ok = tt_probe_com_iface(im, 15, false) && tt_probe_com_slots(im, {}, true);
-    if (spy_ok) {
-        const void *vtbl = nullptr;
-        memcpy(&vtbl, im, sizeof(void *));
-        for (size_t s = 3; s < 15; s++) {
-            const void *fn = nullptr;
-            memcpy(&fn, static_cast<const uint8_t *>(vtbl) + s * sizeof(void *), sizeof(void *));
-            if (fn && !tt_code_callable(fn)) { spy_ok = false; break; }
-        }
-    }
-    if (!spy_ok) {
+    /* Probe 15-slot vtable readability & IUnknown 0..2; IMallocSpy slots 3..14 are probed at call time (Win11 parity). */
+    if (!tt_probe_com_iface(im, 15, false) || !tt_probe_com_slots(im, {}, true)) {
         tt::com_release_safe(static_cast<tt::IUnknown *>(im));
         return E_INVALIDARG;
     }
@@ -4069,7 +4060,7 @@ static WINAPI HRESULT tt_CoRegisterMallocSpy(tt::IUnknown *spy)
             __atomic_store_n(&tt_ole32_malloc_spy_active, 1, __ATOMIC_RELEASE);
         }
     }
-    if (already) { { tt::AppCall app; ms->Release(); } return CO_E_OBJISREG_; }
+    if (already) { tt::com_release_safe(ms); return CO_E_OBJISREG_; }
     return S_OK;
 }
 static WINAPI HRESULT tt_CoRevokeMallocSpy(void)
@@ -4087,7 +4078,7 @@ static WINAPI HRESULT tt_CoRevokeMallocSpy(void)
         g_malloc_spy_revoke_pending = false;
         __atomic_store_n(&tt_ole32_malloc_spy_active, 0, __ATOMIC_RELEASE);
     }
-    { tt::AppCall app; old->Release(); }
+    tt::com_release_safe(old);
     return S_OK;
 }
 tt::IUnknown *tt_ole32_pin_malloc_spy(void)
@@ -4129,7 +4120,7 @@ void tt_ole32_unpin_malloc_spy(tt::IUnknown *s)
             __atomic_store_n(&tt_ole32_malloc_spy_active, 0, __ATOMIC_RELEASE);
         }
     }
-    if (drop) { tt::AppCall app; drop->Release(); }
+    if (drop) tt::com_release_safe(drop);
 }
 
 static WINAPI HRESULT tt_CoRegisterSurrogate(tt::IUnknown *surrogate)
@@ -4167,7 +4158,8 @@ bool tt_ole32_is_surrogate_registered(void)
 static WINAPI HRESULT tt_CoSwitchCallContext(tt::IUnknown *new_obj, tt::IUnknown **old_obj)
 {
     if (!old_obj || !tt_mem_writable(old_obj, sizeof(*old_obj))) return E_INVALIDARG;
-    if (new_obj && !tt_probe_com_iface(new_obj, 3, true)) return E_INVALIDARG;
+    /* Do not require callable vtable slots at switch time (CoGetCallContext validates slot 0 at call time; Win11 parity). */
+    if (new_obj && !tt_probe_com_iface(new_obj, 3, false)) return E_INVALIDARG;
     *old_obj = tt_com_switch_call_context(new_obj);
     return S_OK;
 }
