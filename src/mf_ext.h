@@ -124,10 +124,14 @@ public:
         tt::UnwindUndo create_undo(nullptr, [](void *p) {
             if (!p) return;
             auto *s = static_cast<ActivateBase *>(p);
+            const pid_t me = tt_current() ? tt_current()->tid : 0;
             tt::ScopedLock ul(s->obj_lock_);
-            s->creating_ = false;
-            s->creating_tid_ = 0;
-            pthread_cond_broadcast(&s->obj_cond_);
+            if (s->creating_ && (!s->creating_tid_ || s->creating_tid_ == me ||
+                                 (tt_unwind_ending && tt_thread_tid_stopped(s->creating_tid_, false)))) {
+                s->creating_ = false;
+                s->creating_tid_ = 0;
+                pthread_cond_broadcast(&s->obj_cond_);
+            }
         }, true);
         ObjRef<tt::IUnknown> *ref = nullptr;
         bool aborted = false;

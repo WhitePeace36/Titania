@@ -396,6 +396,7 @@ static void test_d2d1_stateblock(void)
 typedef struct {
     void **vtbl;
     LONG refs;
+    int raise_on_release;
 } MockUnk;
 static HRESULT WINAPI mu_qi(MockUnk *s, REFIID r, void **out)
 {
@@ -405,7 +406,15 @@ static HRESULT WINAPI mu_qi(MockUnk *s, REFIID r, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI mu_addref(MockUnk *s) { return (ULONG)InterlockedIncrement(&s->refs); }
-static ULONG WINAPI mu_release(MockUnk *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static ULONG WINAPI mu_release(MockUnk *s)
+{
+    ULONG n = (ULONG)InterlockedDecrement(&s->refs);
+    if (s->raise_on_release) {
+        s->raise_on_release = 0;
+        RaiseException(0xE0001444u, 0, 0, NULL);
+    }
+    return n;
+}
 static void *g_mu_vtbl[] = { mu_qi, mu_addref, mu_release };
 
 typedef struct {
@@ -463,7 +472,7 @@ static void test_disp_table_seh(void)
     CHECK(hr == S_OK && id_open == 10, "GetIDsOfNames(Open) hr=%#lx id=%ld", (unsigned long)hr, (long)id_open);
 
     /* Open(Source, Mode): arg0 = VT_UNKNOWN (MockUnk), arg1 = VT_DISPATCH (ThrowingDisp coerced to LONG) */
-    MockUnk arg0 = { g_mu_vtbl, 1 };
+    MockUnk arg0 = { g_mu_vtbl, 1, 0 };
     ThrowingDisp arg1 = { g_td_vtbl, 1 };
     VARIANT argv[2];
     VariantInit(&argv[0]);
@@ -488,6 +497,50 @@ static void test_disp_table_seh(void)
     CHECK(arg1.refs == 1, "SIB-H16CB-32 DispArg[1] leaked on SEH unwind (arg1.refs=%ld, expected 1)", arg1.refs);
 
     IDispatch_Release(stm);
+
+    /* R2 regression: method returning owned COM object (ADODB.Command::CreateParameter) must not leak *res
+     * when input DispArg Release() raises SEH during DispVarBox::clear_slots(). */
+    CLSID cmd_clsid;
+    hr = CLSIDFromProgID(L"ADODB.Command", &cmd_clsid);
+    CHECK(hr == S_OK, "CLSIDFromProgID(ADODB.Command) hr=%#lx", (unsigned long)hr);
+    if (hr != S_OK) return;
+    IDispatch *cmd = NULL;
+    hr = CoCreateInstance(&cmd_clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&cmd);
+    CHECK(hr == S_OK && cmd != NULL, "CoCreateInstance(ADODB.Command) hr=%#lx", (unsigned long)hr);
+    if (hr != S_OK || !cmd) return;
+
+    LPOLESTR nm_cp = (LPOLESTR)L"CreateParameter";
+    DISPID id_cp = -1;
+    hr = IDispatch_GetIDsOfNames(cmd, &IID_NULL, &nm_cp, 1, 0, &id_cp);
+    CHECK(hr == S_OK && id_cp == 6, "GetIDsOfNames(CreateParameter) hr=%#lx id=%ld", (unsigned long)hr, (long)id_cp);
+
+    /* CreateParameter(Name, Type, Direction, Size, Value) in reverse order in rgvarg[0..4] */
+    MockUnk val_unk = { g_mu_vtbl, 1, 1 };
+    BSTR pname = SysAllocString(L"p0");
+    VARIANT cpv[5];
+    for (int i = 0; i < 5; i++) VariantInit(&cpv[i]);
+    cpv[4].vt = VT_BSTR;    cpv[4].bstrVal = pname;
+    cpv[3].vt = VT_I4;      cpv[3].lVal = 12; /* adVariant */
+    cpv[2].vt = VT_I4;      cpv[2].lVal = 1;  /* adParamInput */
+    cpv[1].vt = VT_I4;      cpv[1].lVal = 0;
+    cpv[0].vt = VT_UNKNOWN; cpv[0].punkVal = (IUnknown *)&val_unk;
+
+    DispInvokeCtx cctx;
+    cctx.disp = cmd;
+    cctx.id = id_cp;
+    cctx.dp.rgvarg = cpv;
+    cctx.dp.rgdispidNamedArgs = NULL;
+    cctx.dp.cArgs = 5;
+    cctx.dp.cNamedArgs = 0;
+
+    struct seh_node sn2 = { 0, 0 };
+    caught = seh_call(disp_invoke_thunk, &cctx, &sn2);
+    CHECK(caught == 1 && sn2.code == 0xE0001444u, "CreateParameter clear_slots SEH caught=%d code=%#lx", caught, (unsigned long)sn2.code);
+    /* If returned ADOParameterObj leaked, it would keep val_unk.refs == 2 instead of 1 */
+    CHECK(val_unk.refs == 1, "SIB-H16CB-32 disp_run leaked *res on input-arg Release SEH (val_unk.refs=%ld, expected 1)", val_unk.refs);
+
+    SysFreeString(pname);
+    IDispatch_Release(cmd);
 }
 
 /* =========================================================================
@@ -498,12 +551,17 @@ DEFINE_GUID(CLSID_MockMfObj_L,       0x99161440, 0x4444, 0x4555, 0x86, 0x66, 0x7
 
 static HANDLE g_mf_entered = NULL;
 static HANDLE g_mf_block = NULL;
-static volatile LONG g_mf_mode = 0; /* 0 = block, 1 = raise SEH, 2 = succeed */
+static HANDLE g_mf_b_entered = NULL;
+static HANDLE g_mf_b_block = NULL;
+static volatile LONG g_mf_mode = 0; /* 0 = block, 1 = raise SEH, 2 = succeed, 3 = serialized race check */
+static volatile LONG g_mf_active_creates = 0;
+static volatile LONG g_mf_max_concurrent = 0;
+static volatile LONG g_mf_race_calls = 0;
 static void *g_exit_act = NULL;
 static volatile LONG g_exit_tls_done = 0;
 
 typedef struct { void **vtbl; LONG refs; } MockCf;
-static MockUnk g_mf_created_obj = { g_mu_vtbl, 1 };
+static MockUnk g_mf_created_obj = { g_mu_vtbl, 1, 0 };
 
 static HRESULT WINAPI mcf_qi(MockCf *s, REFIID r, void **out)
 {
@@ -530,6 +588,22 @@ static HRESULT WINAPI mcf_create(MockCf *s, IUnknown *outer, REFIID riid, void *
     if (m == 1) {
         RaiseException(0xE0001443u, 0, 0, NULL);
         return E_FAIL;
+    }
+    if (m == 3) {
+        LONG cur = InterlockedIncrement(&g_mf_active_creates);
+        LONG prev = g_mf_max_concurrent;
+        while (cur > prev) {
+            LONG old = InterlockedCompareExchange(&g_mf_max_concurrent, cur, prev);
+            if (old == prev) break;
+            prev = old;
+        }
+        InterlockedIncrement(&g_mf_race_calls);
+        if (g_mf_b_entered) SetEvent(g_mf_b_entered);
+        if (g_mf_b_block) WaitForSingleObject(g_mf_b_block, 1500);
+        InterlockedDecrement(&g_mf_active_creates);
+        InterlockedIncrement(&g_mf_created_obj.refs);
+        *out = &g_mf_created_obj;
+        return S_OK;
     }
     InterlockedIncrement(&g_mf_created_obj.refs);
     *out = &g_mf_created_obj;
@@ -635,6 +709,44 @@ static int run_mf_child(const char *mode)
         CoRevokeClassObject(cookie);
         return 0;
     }
+    if (strcmp(mode, "--mf-race") == 0) {
+        /* R2 regression: waiter B + third activator D after TerminateThread(A) must serialize create() with zero leak */
+        g_mf_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+        g_mf_block = CreateEventW(NULL, TRUE, FALSE, NULL);
+        g_mf_b_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+        g_mf_b_block = CreateEventW(NULL, TRUE, FALSE, NULL);
+        g_mf_mode = 0;
+        g_mf_active_creates = 0;
+        g_mf_max_concurrent = 0;
+        g_mf_race_calls = 0;
+        g_mf_created_obj.refs = 1;
+        HANDLE tA = CreateThread(NULL, 0, mf_creator_thread, act, 0, NULL);
+        if (!tA || WaitForSingleObject(g_mf_entered, 2000) != WAIT_OBJECT_0) return 40;
+        /* Switch mode to 3 BEFORE starting waiter B so once A dies, B runs mode 3 */
+        InterlockedExchange(&g_mf_mode, 3);
+        HANDLE tB = CreateThread(NULL, 0, mf_creator_thread, act, 0, NULL);
+        if (!tB) return 41;
+        Sleep(20);
+        TerminateThread(tA, 0);
+        WaitForSingleObject(tA, 2000);
+        CloseHandle(tA);
+        if (WaitForSingleObject(g_mf_b_entered, 2000) != WAIT_OBJECT_0) return 42;
+        /* Start thread D while B is inside create() -> D must block until B finishes */
+        HANDLE tD = CreateThread(NULL, 0, mf_creator_thread, act, 0, NULL);
+        if (!tD) return 43;
+        Sleep(40);
+        SetEvent(g_mf_b_block);
+        if (WaitForSingleObject(tB, 2000) != WAIT_OBJECT_0) return 44;
+        if (WaitForSingleObject(tD, 2000) != WAIT_OBJECT_0) return 45;
+        CloseHandle(tB);
+        CloseHandle(tD);
+        if (g_mf_max_concurrent != 1 || g_mf_race_calls != 1) return 46;
+        if (mf_act_shutdown(act) != S_OK) return 47;
+        IUnknown_Release((IUnknown *)act);
+        if (g_mf_created_obj.refs != 1) return 48;
+        CoRevokeClassObject(cookie);
+        return 0;
+    }
     if (strcmp(mode, "--mf-exit") == 0) {
         g_mf_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
         g_mf_block = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -679,6 +791,7 @@ static void test_mf_activate(void)
 {
     run_mf_subcase("--mf-term", "ActivateBase TerminateThread");
     run_mf_subcase("--mf-seh",  "ActivateBase SEH unwind");
+    run_mf_subcase("--mf-race", "ActivateBase TerminateThread successor race");
     run_mf_subcase("--mf-exit", "ActivateBase ExitProcess only_exiter");
 }
 

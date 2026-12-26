@@ -62,10 +62,10 @@ template <typename T> consteval VARTYPE disp_vt()
     else { static_assert(sizeof(T) == 8 && std::is_signed_v<T>, "a method with this argument needs a call function of its own"); return VT_I8; }
 }
 
-/* Guest-heap backing for DispArg VARIANT slots so SEH unwinds clear all loaded args without stack-ptr UnwindUndo. */
+/* Guest-heap backing for return + DispArg VARIANT slots so SEH unwinds clear all loaded args and any return value. */
 struct DispVarBox {
     size_t n;
-    VARIANT v[kDispMaxArgs];
+    VARIANT v[kDispMaxArgs + 1];   /* v[0]: return VARIANT; v[1..n-1]: input DispArg slots */
     static DispVarBox *alloc(size_t count)
     {
         auto *b = static_cast<DispVarBox *>(tt_heap_alloc(offsetof(DispVarBox, v) + count * sizeof(VARIANT), false));
@@ -74,9 +74,9 @@ struct DispVarBox {
         for (size_t i = 0; i < count; i++) tt_VariantInit(&b->v[i]);
         return b;
     }
-    static void clear_slots(DispVarBox *b)
+    static void clear_slots(DispVarBox *b, size_t keep = 0)
     {
-        while (b->n) {
+        while (b->n > keep) {
             VARIANT tmp = b->v[--b->n];
             tt_VariantInit(&b->v[b->n]);
             tt_VariantClear(&tmp);
@@ -86,7 +86,7 @@ struct DispVarBox {
     {
         auto *b = static_cast<DispVarBox *>(p);
         if (!b) return;
-        clear_slots(b);
+        clear_slots(b, 0);
         tt_heap_free(b);
     }
 };
@@ -197,16 +197,18 @@ HRESULT disp_run(HRESULT (WINAPI C::*fn)(A...), [[maybe_unused]] std::index_sequ
         (std::get<I>(s).store(res, id), ...);
         return hr;
     } else {
-        DispVarBox *box = DispVarBox::alloc(in);
+        DispVarBox *box = DispVarBox::alloc(in + 1);
         if (!box) return E_OUTOFMEMORY;
         UnwindUndo box_undo(box, DispVarBox::unwind_drop);
         HRESULT hr = S_OK;
-        ((void)(hr >= 0 && (hr = std::get<I>(s).load(I < in ? args[I] : nullptr, I < in ? &box->v[I] : nullptr)) < 0 && (*bad = I)), ...);
+        ((void)(hr >= 0 && (hr = std::get<I>(s).load(I < in ? args[I] : nullptr, I < in ? &box->v[1 + I] : nullptr)) < 0 && (*bad = I)), ...);
         if (hr >= 0) {
             hr = (static_cast<C *>(self)->*fn)(std::get<I>(s).get()...);
-            (std::get<I>(s).store(res, id), ...);
+            (std::get<I>(s).store(&box->v[0], id), ...);
         }
-        DispVarBox::clear_slots(box);
+        DispVarBox::clear_slots(box, 1);
+        *res = box->v[0];
+        tt_VariantInit(&box->v[0]);
         box_undo.end();
         tt_heap_free(box);
         return hr;
