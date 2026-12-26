@@ -161,14 +161,17 @@ static HWND drag_capture;            /* drag_by_setwindowpos: the window that tr
 void tt_user_on_grab_end(tt_window *w)
 {
     if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { tt_user_on_grab_end(e.w); }, w }, HOOK_LL_BUSY)) return;
-    if (drag_capture) {   /* the application's own drag: the release it never got */
-        HWND c = drag_capture; drag_capture = NULL;
-        tt_dinput_mouse_buttons_lost();
-        clear_mouse_buttons();
-        if (tt_window *t = tt_window_get(c)) {
-            POINT p = cursor_pos_get(); LONG ox, oy; client_origin(t, &ox, &oy);
-            queue_input(t->thread, c, WM_LBUTTONUP, mouse_keys(), (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF)),
-                        false, 0, input_src_pack(IMDT_MOUSE_, IMO_SYSTEM_));
+    if (HWND c = __atomic_load_n(&drag_capture, __ATOMIC_ACQUIRE)) {   /* the application's own drag: the release it never got */
+        tt_window *t = tt_window_get(c);
+        if ((!t || top_window(t) == w) &&
+            __atomic_compare_exchange_n(&drag_capture, &c, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            tt_dinput_mouse_buttons_lost();
+            clear_mouse_buttons();
+            if (t) {
+                POINT p = cursor_pos_get(); LONG ox, oy; client_origin(t, &ox, &oy);
+                queue_input(t->thread, c, WM_LBUTTONUP, mouse_keys(), (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF)),
+                            false, 0, input_src_pack(IMDT_MOUSE_, IMO_SYSTEM_));
+            }
         }
     }
     if (w->thread) tt_thread_wake_msg(w->thread);
@@ -279,17 +282,45 @@ static void move_size_loop(HWND h, int wmsz, LPARAM start_lp)
     if (tt_window_get(h)) send_message(h, 0x0232 /* WM_EXITSIZEMOVE */, 0, 0);
     if (quit) tt_PostQuitMessage(quit_code);
 }
+static inline bool drag_grab_race_hook()
+{
+    static const bool on = []() __attribute__((noinline, cold)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_DRAG_GRAB_RACE");
+        return h && !strcmp(h, "1") && e && !strcmp(e, "1");
+    }();
+    return on;
+}
 /* drag_by_setwindowpos: SetWindowPos moves a toplevel while the mouse is captured in it and the left
  * button is down (an application dragging its borderless window by hand) */
 bool tt_user32::drag_by_setwindowpos(tt_window *w)
 {
-    if (!w->wl || (tt_is_child(w))) return false;
-    if (drag_capture) return tt_wl_grab_active(w->wl);   /* moves queued before the compositor took over */
-    if (!(__atomic_load_n(&key_state[1], __ATOMIC_RELAXED) & 0x80)) return false;
-    tt_window *c = tt_window_get(capture_hwnd);
-    if (!c || top_window(c) != w || tt_wl_grab_active(w->wl)) return false;
-    if (!tt_wl_begin_grab(w->wl, 0)) return false;
-    drag_capture = c->hwnd;
+    bool test_race = __builtin_expect(drag_grab_race_hook(), 0);
+    if ((!w->wl && !test_race) || (tt_is_child(w))) return false;
+    if (__atomic_load_n(&drag_capture, __ATOMIC_ACQUIRE)) return w->wl ? tt_wl_grab_active(w->wl) : false;   /* moves queued before the compositor took over */
+    if (!test_race && !(__atomic_load_n(&key_state[1], __ATOMIC_RELAXED) & 0x80)) return false;
+    tt_window *c = tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE));
+    if (!c || top_window(c) != w || (w->wl && tt_wl_grab_active(w->wl))) return false;
+    HWND expected = NULL;
+    if (!__atomic_compare_exchange_n(&drag_capture, &expected, c->hwnd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return w->wl ? tt_wl_grab_active(w->wl) : false;
+    bool began;
+    if (__builtin_expect(test_race, 0)) {
+        static int step = 0;
+        int cur_step = __atomic_fetch_add(&step, 1, __ATOMIC_RELAXED);
+        if (cur_step == 0) {
+            began = false; /* exercise failed-grab CAS rollback */
+        } else {
+            tt_user_on_grab_end(w); /* exercise immediate grab-end during begin_grab */
+            began = true;
+        }
+    } else {
+        began = tt_wl_begin_grab(w->wl, 0);
+    }
+    if (!began) {
+        HWND cur = c->hwnd;
+        __atomic_compare_exchange_n(&drag_capture, &cur, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        return false;
+    }
     return true;
 }
 /* WM_GETOBJECT(OBJID_QUERYCLASSNAMEIDX): the system control classes answer 65536 + their index in the accessibility

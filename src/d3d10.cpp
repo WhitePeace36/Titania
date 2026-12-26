@@ -1200,7 +1200,16 @@ struct EffectTechniqueImpl final : ID3D10EffectTechnique_ {
         for (auto *p : passes) if (!p->name.empty() && p->name == n) return p;
         return invalid_pass();
     }
-    HRESULT WINAPI ComputeStateBlockMask(void *m) override { if (!valid) return E_FAIL; if (m && user_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) memset(m, 0, sizeof(D3D10_STATE_BLOCK_MASK_)); return S_OK; }
+    HRESULT WINAPI ComputeStateBlockMask(void *m) override
+    {
+        if (!valid) return E_FAIL;
+        if (!m || !user_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) return E_INVALIDARG;
+        for (auto *p : passes) {
+            HRESULT hr = p->ComputeStateBlockMask(m);
+            if (FAILED(hr)) return hr;
+        }
+        return S_OK;
+    }
 };
 
 static EffectTypeImpl *invalid_type() { static EffectTypeImpl s; return &s; }

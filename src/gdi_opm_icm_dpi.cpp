@@ -187,6 +187,7 @@ std::unordered_map<HDC, color_match_state> g_dc_color_match;
 std::unordered_map<HDC, layout_width_entry> g_dc_layout_width;
 std::unordered_map<HGDIOBJ, dpi_scale_entry> g_bitmap_dpi_scale;
 std::unordered_map<HGDIOBJ, dx_bm_state> g_dx_surface_bitmaps;
+std::unordered_set<HGDIOBJ> g_user_stock_objs;
 std::unordered_map<HANDLE, HDC> g_spool_dc_map;
 std::unordered_set<HDC> g_gdi_dc_owned;
 uint32_t g_dwm_remoting_outputs = 0;
@@ -199,8 +200,13 @@ extern "C" void tt_gdi_opm_dc_erase(HDC hdc)
     tt::ScopedLock l(g_opm_icm_lock);
     g_dc_color_match.erase(hdc);
     g_dc_layout_width.erase(hdc);
-    g_gdi_dc_owned.erase(hdc);
-    if (g_dc_color_match.empty() && g_dc_layout_width.empty() && g_gdi_dc_owned.empty())
+    if (g_gdi_dc_owned.erase(hdc)) {
+        for (auto sit = g_spool_dc_map.begin(); sit != g_spool_dc_map.end(); ) {
+            if (sit->second == hdc) sit = g_spool_dc_map.erase(sit);
+            else ++sit;
+        }
+    }
+    if (g_dc_color_match.empty() && g_dc_layout_width.empty() && g_gdi_dc_owned.empty() && g_spool_dc_map.empty())
         __atomic_store_n(&g_opm_has_dc, 0u, __ATOMIC_RELEASE);
 }
 
@@ -210,7 +216,8 @@ extern "C" void tt_gdi_opm_obj_erase(HGDIOBJ obj)
     tt::ScopedLock l(g_opm_icm_lock);
     g_bitmap_dpi_scale.erase(obj);
     g_dx_surface_bitmaps.erase(obj);
-    if (g_bitmap_dpi_scale.empty() && g_dx_surface_bitmaps.empty())
+    g_user_stock_objs.erase(obj);
+    if (g_bitmap_dpi_scale.empty() && g_dx_surface_bitmaps.empty() && g_user_stock_objs.empty())
         __atomic_store_n(&g_opm_has_obj, 0u, __ATOMIC_RELEASE);
 }
 
@@ -219,15 +226,6 @@ template <class F>
 F cached_fn(void **slot, const char *dll, const char *name)
 {
     return (F)tt_cached_builtin(slot, dll, name);
-}
-
-/* ---- Helper: check whether handle is one of the permanent system stock objects ---- */
-bool is_builtin_stock_obj(HGDIOBJ h)
-{
-    for (int i = 0; i < 22; i++) {
-        if (stock[i] == h) return true;
-    }
-    return false;
 }
 
 /* ---- Helper: map NTSTATUS probe failure to Win32 LastError ---- */
@@ -1415,7 +1413,12 @@ static WINAPI HGDIOBJ tt_SetBitmapAttributes(HGDIOBJ hbm, DWORD dwFlags)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    if (dwFlags & 1u) o->stock = true;
+    if ((dwFlags & 1u) && !o->stock) {
+        o->stock = true;
+        tt::ScopedLock l(g_opm_icm_lock);
+        g_user_stock_objs.insert(o->handle);
+        __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);
+    }
     return hbm;
 }
 
@@ -1436,8 +1439,15 @@ static WINAPI HGDIOBJ tt_ClearBitmapAttributes(HGDIOBJ hbm, DWORD dwFlags)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    if (dwFlags & 1u) {
-        if (is_builtin_stock_obj(hbm)) {
+    if ((dwFlags & 1u) && o->stock) {
+        bool user_owned = false;
+        {
+            tt::ScopedLock l(g_opm_icm_lock);
+            user_owned = (g_user_stock_objs.erase(o->handle) != 0);
+            if (g_bitmap_dpi_scale.empty() && g_dx_surface_bitmaps.empty() && g_user_stock_objs.empty())
+                __atomic_store_n(&g_opm_has_obj, 0u, __ATOMIC_RELEASE);
+        }
+        if (!user_owned) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return nullptr;
         }
@@ -1478,7 +1488,12 @@ static WINAPI HGDIOBJ tt_SetBrushAttributes(HGDIOBJ hbr, DWORD dwFlags)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    if (dwFlags & 1u) o->stock = true;
+    if ((dwFlags & 1u) && !o->stock) {
+        o->stock = true;
+        tt::ScopedLock l(g_opm_icm_lock);
+        g_user_stock_objs.insert(o->handle);
+        __atomic_store_n(&g_opm_has_obj, 1u, __ATOMIC_RELEASE);
+    }
     return hbr;
 }
 
@@ -1499,8 +1514,15 @@ static WINAPI HGDIOBJ tt_ClearBrushAttributes(HGDIOBJ hbr, DWORD dwFlags)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    if (dwFlags & 1u) {
-        if (is_builtin_stock_obj(hbr)) {
+    if ((dwFlags & 1u) && o->stock) {
+        bool user_owned = false;
+        {
+            tt::ScopedLock l(g_opm_icm_lock);
+            user_owned = (g_user_stock_objs.erase(o->handle) != 0);
+            if (g_bitmap_dpi_scale.empty() && g_dx_surface_bitmaps.empty() && g_user_stock_objs.empty())
+                __atomic_store_n(&g_opm_has_obj, 0u, __ATOMIC_RELEASE);
+        }
+        if (!user_owned) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return nullptr;
         }
@@ -1687,13 +1709,16 @@ static WINAPI NTSTATUS tt_GetCurrentDpiInfo(HMONITOR hMonitor, void *pDpiInfo)
     static void *s1, *s2;
     auto pGdfm = cached_fn<gdfm_t>(&s1, "user32", "GetDpiForMonitorInternal");
     auto pGsfm = cached_fn<gsfm_t>(&s2, "user32", "GetScaleFactorForMonitor");
-    UINT dx = 96, dy = 96;
-    if (!pGdfm || !pGdfm(hMonitor, 0, &dx, &dy)) {
+    struct DpiScratch { UINT dx, dy; int sf; };
+    tt::GuestScratch<DpiScratch> sc;
+    if (!sc) return ST_NO_MEMORY_;
+    sc->dx = 96; sc->dy = 96; sc->sf = 100;
+    if (!pGdfm || !pGdfm(hMonitor, 0, &sc->dx, &sc->dy)) {
         return ST_INVALID_HANDLE_;
     }
-    int sf = 100;
-    if (pGsfm) pGsfm(hMonitor, &sf);
-    if (sf < 100) sf = 100;
+    if (pGsfm) pGsfm(hMonitor, &sc->sf);
+    UINT dx = sc->dx;
+    int sf = sc->sf < 100 ? 100 : sc->sf;
 
     GDI_DPI_INFO_ info = {};
     info.relative_scale = 0;

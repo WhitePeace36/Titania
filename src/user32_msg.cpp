@@ -1500,7 +1500,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
         if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;
         if (mask & QS_RAWINPUT_) mask |= QS_KEY_ | QS_MOUSEMOVE_ | QS_MOUSEBUTTON_;
         uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
-        if (!(__atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & mask) &&
+        if (!(__atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & (mask | QS_SENDMESSAGE_)) &&
             !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
             !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&

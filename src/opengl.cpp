@@ -3762,6 +3762,14 @@ static bool snapshot_ctx_state(glctx *target, uint32_t mask, gl_state_snap *out)
     return ok;
 }
 
+static inline bool wgl_share_retry_once()
+{
+    static int armed = []() __attribute__((noinline, cold)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_WGL_SHARE_RETRY");
+        return (h && !strcmp(h, "1") && e && !strcmp(e, "1")) ? 1 : 0;
+    }();
+    return __builtin_expect(__atomic_load_n(&armed, __ATOMIC_RELAXED) != 0, 0) && __atomic_exchange_n(&armed, 0, __ATOMIC_ACQ_REL) != 0;
+}
 /* EGL shares at creation: recreate `b` sharing with `a` as long as `b`'s share group has no shared objects yet,
  * preserving `b`'s GL state if it has already been used or is currently bound on this thread. */
 static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
@@ -3843,8 +3851,10 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     creation_done(a_group.get());
     pthread_mutex_lock(&gl_lock);
     itb = contexts.find(hb);
-    if (itb == contexts.end() || itb->second->dbg_id != b_id || b->group != b_group || b->used != b_used || (b->owner && b->owner != me)) {
+    if ((b_used && wgl_share_retry_once()) || itb == contexts.end() || itb->second->dbg_id != b_id || b->group != b_group || b->used != b_used || (b->owner && b->owner != me)) {
         /* another thread deleted, shared or used b meanwhile: as if it had come first */
+        if (b_used && itb != contexts.end() && itb->second->dbg_id == b_id && itb->second->owner == me)
+            itb->second->owner = b_prev_owner;
         pthread_mutex_unlock(&gl_lock);
         if (nc != EGL_NO_CONTEXT) h_eglDestroyContext(edpy, nc);
         return tt_wglShareLists(ha, hb);
@@ -4452,7 +4462,9 @@ static WINAPI BOOL tt_SwapBuffers(HDC dc) { return swap_buffers(dc); }
  * composes GL and Vulkan windows on Wayland itself and never uses wined3d, so that channel reports
  * "no channel" with the protocol's own result codes. */
 struct wgl_dmabuf_desc_ { UINT fourcc, stride, offset; alignas(8) UINT64 modifier; };
-static_assert(offsetof(wgl_dmabuf_desc_, modifier) == 16 && sizeof(wgl_dmabuf_desc_) == 24 && alignof(wgl_dmabuf_desc_) == 8);
+static_assert(offsetof(wgl_dmabuf_desc_, fourcc) == 0 && offsetof(wgl_dmabuf_desc_, stride) == 4 &&
+              offsetof(wgl_dmabuf_desc_, offset) == 8 && offsetof(wgl_dmabuf_desc_, modifier) == 16 &&
+              sizeof(wgl_dmabuf_desc_) == 24 && alignof(wgl_dmabuf_desc_) == 8);
 typedef EGLBoolean (*export_query_t)(EGLDisplay, void *, int *, int *, uint64_t *);
 typedef EGLBoolean (*export_t)(EGLDisplay, void *, int *, EGLint *, EGLint *);
 typedef void *(*create_image_t)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const intptr_t *);
@@ -4500,9 +4512,12 @@ static WINAPI BOOL tt_wglWineExportDmaBufWINE(unsigned texture, unsigned target,
         tt_set_last_error(ERROR_NOT_SUPPORTED);   /* multi-plane or unexportable images */
         return FALSE;
     }
-    wgl_dmabuf_desc_ out{};
-    out.fourcc = (UINT)fourcc; out.stride = (UINT)strides[0]; out.offset = (UINT)offsets[0]; out.modifier = mod[0];
-    if (!tt_poke_copy(desc, &out, sizeof(out)) || !tt_poke(fd, fds[0])) {
+    /* Write fields individually so padding bytes 12..15 in guest memory stay untouched. */
+    const UINT head[3] = { (UINT)fourcc, (UINT)strides[0], (UINT)offsets[0] };
+    const UINT64 mod0 = mod[0];
+    if (!tt_poke_copy(desc, head, sizeof(head)) ||
+        !tt_poke_copy(&desc->modifier, &mod0, sizeof(mod0)) ||
+        !tt_poke(fd, fds[0])) {
         for (int f : fds) if (f >= 0) close(f);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

@@ -523,6 +523,7 @@ void tt_gdi::destroy_unlink_locked(gdi_obj *o, gdi_late_bits *late)
     if (o->type == G_BRUSH) {
         if (!dib_pal_brush_idx.empty()) dib_pal_brush_idx.erase(o->handle);
         if (!brush_orig_hatch.empty()) brush_orig_hatch.erase(o->handle);
+        tt_gdi_opm_obj_erase(o->handle);
         tt_win32u_gdi_obj_erase(o->handle);
     }
     if (type_matches(G_DC, o->type)) {
@@ -1050,15 +1051,25 @@ uint32_t tt_gdi::bitmap_repr(const gdi_bitmap *b, uint32_t px)
     return px;
 }
 /* a rectangle of a bitmap as 32 bpp pixels (and back); one loop per depth */
+static inline bool lut16_oom_hook(void)
+{
+    static const bool on = []() __attribute__((noinline, cold)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_LUT16_OOM");
+        return h && !strcmp(h, "1") && e && !strcmp(e, "1");
+    }();
+    return on;
+}
 /* 16 bpp pixels (5-5-5 or 5-6-5) to 32 bpp: a table, built on first use */
 static const uint32_t *lut16(bool r565)
 {
     static uint32_t *tables[2];
     uint32_t *t = __atomic_load_n(&tables[r565], __ATOMIC_ACQUIRE);
     if (t) return t;
+    if (__builtin_expect(lut16_oom_hook(), 0)) return nullptr;
     gdi_guard g;
     if ((t = tables[r565])) return t;
     t = (uint32_t *)malloc(65536 * sizeof *t);
+    if (!t) return nullptr;
     for (uint32_t v = 0; v < 65536; v++) {
         uint32_t rr, gg, bl = v & 31;
         if (r565) { rr = (v >> 11) & 31; gg = (v >> 5) & 63; t[v] = (rr << 3 | rr >> 2) << 16 | (gg << 2 | gg >> 4) << 8 | (bl << 3 | bl >> 2); }
@@ -1092,7 +1103,7 @@ static void row_to32(const gdi_bitmap *b, const uint8_t *row, int x, int w, uint
         if (lut) for (int c = 0; c < w; c++, s += 2) { uint16_t px; memcpy(&px, s, 2); o[c] = lut[px]; }
         else for (int c = 0; c < w; c++, s += 2) {
             uint16_t px; memcpy(&px, s, 2);
-            o[c] = masks_to32(b->masks, px);
+            o[c] = expand16(b, px);
         }
         break;
     }

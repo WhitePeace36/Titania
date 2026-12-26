@@ -870,6 +870,14 @@ bool qdc_flags_ok(UINT f)
     if (base != QDC_ALL_PATHS && base != QDC_ONLY_ACTIVE_PATHS && base != QDC_DATABASE_CURRENT) return false;
     return !(f & ~(7u | 0x10 | 0x20 | 0x40));
 }
+static inline uint64_t qdc_test_pixelrate(void)
+{
+    static const uint64_t v = []() __attribute__((noinline, cold)) -> uint64_t {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_QDC_PIXELRATE");
+        return (h && !strcmp(h, "1") && e && *e) ? strtoull(e, NULL, 10) : 0ull;
+    }();
+    return v;
+}
 /* the signal of monitor i's current (physical) mode; EDID timings when it runs the preferred mode */
 DC_SIGNAL signal_of(int i, int w, int h)
 {
@@ -885,7 +893,21 @@ DC_SIGNAL signal_of(int i, int w, int h)
     } else {
         s.totalW = (UINT)w; s.totalH = (UINT)h; s.pixelRate = (uint64_t)w * h * refresh / 1000;
     }
-    s.hSyncFreq = { (UINT)s.pixelRate, s.totalW ? s.totalW : 1 };
+    if (uint64_t tpr = qdc_test_pixelrate(); __builtin_expect(tpr != 0, 0)) {
+        s.pixelRate = tpr;
+        if (s.totalW < 8400u) s.totalW = 8400u;
+    }
+    uint64_t hnum = s.pixelRate, hden = s.totalW ? s.totalW : 1u;
+    if (hnum > UINT32_MAX) {
+        uint64_t a = hnum, b = hden;
+        while (b) { uint64_t t = a % b; a = b; b = t; }
+        hnum /= a; hden /= a;
+        if (hnum > UINT32_MAX) {
+            hnum = std::min<uint64_t>(hnum / hden + (hnum % hden >= (hden + 1u) / 2u), (uint64_t)UINT32_MAX);
+            hden = 1u;
+        }
+    }
+    s.hSyncFreq = { (UINT)hnum, (UINT)hden };
     s.vSyncFreq = { refresh, 1000 };
     s.videoStandard = 255;   /* D3DKMDT_VSS_OTHER */
     s.scanLineOrdering = 1;  /* progressive */

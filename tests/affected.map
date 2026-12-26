@@ -14981,3 +14981,13 @@ src/metafile.cpp                     ^test_h15o_a_1440\b
 src/p3_zero_empty.cpp                ^test_h15o_a_1440\b
 src/dstorage.cpp                     ^test_h15o_a_1440\b
 tests/test_h15o_a_1440.c             ^test_h15o_a_1440\b
+src/user32_msg.cpp                   ^test_h15b_win_1440\b
+src/user32_events.cpp                ^test_h15b_win_1440\b
+src/user32_display.cpp               ^test_h15b_win_1440\b
+src/gdi_region.cpp                   ^test_h15b_win_1440\b
+src/gdi_opm_icm_dpi.cpp              ^test_h15b_win_1440\b
+src/gdi.cpp                          ^test_h15b_win_1440\b
+src/opengl.cpp                       ^test_h15b_win_1440\b
+src/d3d10.cpp                        ^test_h15b_win_1440\b
+src/dcomp.cpp                        ^test_h15b_win_1440\b
+tests/test_h15b_win_1440.c           ^test_h15b_win_1440\b

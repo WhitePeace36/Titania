@@ -696,6 +696,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     M3x2 matrix = { 1, 0, 0, 1, 0, 0 };
     RGBA bg = { 0, 0, 0, 0 };
     HANDLE waitable = NULL;   /* the frame latency semaphore (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) */
+    int latency_debt = 0;     /* under Lock: permits owed after SetMaximumFrameLatency decrease */
     int64_t gone[3] = {}; UINT unseen = 0;   /* under lock: the refreshes that take the last three presents no window showed */
     D12 *d12 = NULL;          /* made with a D3D12 command queue (dev, back, front: NULL) */
     struct PrivBox {
@@ -946,7 +947,7 @@ struct SwapChain final : IDXGISwapChain4_ {
             __atomic_add_fetch(&presents, 1, __ATOMIC_RELAXED);
         }
         if (!compose_showing(this, sync, nowait)) pace_unseen(sync, flags);   /* (a target that turned busy since the check above: composed by its presenter) */
-        if (waitable) k32_release_sem(waitable, 1, NULL);
+        release_waitable();
         return S_OK;
     }
     HRESULT WINAPI Present(UINT sync, UINT flags) override { return present(sync, flags, NULL); }
@@ -1119,12 +1120,31 @@ struct SwapChain final : IDXGISwapChain4_ {
         *w = sw; *h = sh;
         return S_OK;
     }
+    void release_waitable()
+    {
+        if (!waitable) return;
+        Lock l;
+        if (latency_debt > 0) latency_debt--;
+        else k32_release_sem(waitable, 1, NULL);
+    }
     HRESULT WINAPI SetMaximumFrameLatency(UINT n) override
     {
         if (!(desc.flags & 0x40)) return DXGI_ERROR_INVALID_CALL_;
         if (!n || n > 16) return E_INVALIDARG;
         Lock l;
-        if (n > latency) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(waitable, (LONG)(n - latency), NULL);
+        if (n > latency) {
+            int add = (int)(n - latency);
+            if (latency_debt > 0) {
+                int absorb = std::min(add, latency_debt);
+                latency_debt -= absorb;
+                add -= absorb;
+            }
+            if (add > 0) k32_release_sem(waitable, add, NULL);
+        } else if (n < latency) {
+            int drop = (int)(latency - n);
+            while (drop > 0 && k32_wait(waitable, 0) == 0) drop--;
+            latency_debt += drop;
+        }
         latency = n;
         return S_OK;
     }
@@ -1168,14 +1188,16 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI CheckColorSpaceSupport(UINT cs, UINT *support) override
     {
         if (!support || !tt_mem_writable(support, sizeof *support)) return E_INVALIDARG;
+        UINT fmt;
+        { Lock l; fmt = desc.format; }
         UINT flags = 0;
         if (cs == 0 /* RGB_FULL_G22_NONE_P709 */) {
             flags = 1u /* DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT */;
-        } else if (cs == 1 /* RGB_FULL_G10_NONE_P709 (scRGB) */ && desc.format == 10 /* R16G16B16A16_FLOAT */) {
+        } else if (cs == 1 /* RGB_FULL_G10_NONE_P709 (scRGB) */ && fmt == 10 /* R16G16B16A16_FLOAT */) {
             tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi);
             flags = 1u | (hi.hdr_enabled ? 2u /* OVERLAY_PRESENT */ : 0u);
         } else if (cs == 12 /* RGB_FULL_G2084_NONE_P2020 (HDR10) */ &&
-                   (desc.format == 24 /* R10G10B10A2_UNORM */ || desc.format == 10 /* R16G16B16A16_FLOAT */)) {
+                   (fmt == 24 /* R10G10B10A2_UNORM */ || fmt == 10 /* R16G16B16A16_FLOAT */)) {
             tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi);
             flags = 1u | (hi.hdr_enabled ? 2u : 0u);
         }
@@ -1372,11 +1394,33 @@ void install_factory_hook(void)
     HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")((const WCHAR *)u"dxgi.dll");
     if (!m) return;
     void *create = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(m, "CreateDXGIFactory1");
+    if (!create || !tt_code_callable(create)) { TT_TRACE("dcomp: no IDXGIFactory2: composition swapchains are DXGI's\n"); return; }
     void *f = NULL;
-    if (!create || ((HRESULT (WINAPI *)(const GUID *, void **))create)(&IID_IDXGIFactory2, &f) < 0 || !f) { TT_TRACE("dcomp: no IDXGIFactory2: composition swapchains are DXGI's\n"); return; }
+    HRESULT hr = E_FAIL;
+    {
+        struct FactoryArgs { GUID iid; void *f; };
+        tt::GuestScratch<FactoryArgs> args;
+        if (!args) return;
+        args->iid = IID_IDXGIFactory2;
+        args->f = NULL;
+        tt::UnwindUndo args_undo(args.heap ? (void *)args.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
+        {
+            tt::AppCall app;
+            hr = ((HRESULT (WINAPI *)(const GUID *, void **))create)(&args->iid, &args->f);
+        }
+        f = args->f;
+    }
+    if (hr < 0 || !f) { TT_TRACE("dcomp: no IDXGIFactory2: composition swapchains are DXGI's\n"); return; }
+    auto safe_rel = [](void *o) {
+        void **v = NULL, *rfn = NULL;
+        if (o && tt_peek_ptr(o, (void **)&v) && v && tt_peek_ptr(&v[2], &rfn) && tt_code_callable(rfn)) {
+            tt::AppCall app;
+            ((ULONG (WINAPI *)(void *))rfn)(o);
+        }
+    };
     void **vt = NULL;
     void *fn = NULL;
-    if (!tt_peek_ptr(f, (void **)&vt) || !vt || !tt_peek_ptr(&vt[FAC_CreateSwapChainForComposition], &fn)) { rel(f); return; }
+    if (!tt_peek_ptr(f, (void **)&vt) || !vt || !tt_peek_ptr(&vt[FAC_CreateSwapChainForComposition], &fn)) { safe_rel(f); return; }
     bool own_factory = tt::with_module_by_addr(create, [vt, fn](tt_module *dm) {
         return dm && tt::find_module_by_addr_locked(vt) == dm && tt::find_module_by_addr_locked(fn) == dm;
     });
@@ -1392,7 +1436,7 @@ void install_factory_hook(void)
             TT_TRACE("dcomp: composition swapchains made here (dxgi factory vtable %p)\n", (void *)vt);
         }
     } else TT_TRACE("dcomp: the DXGI factory is not dxgi.dll's own: composition swapchains are its own\n");
-    rel(f);
+    safe_rel(f);
 }
 /* No pthread_once: LoadLibrary takes the loader lock, and dxgi.dll (a wrapper, an overlay) may call anything, also us. Bugs: a
  * thread that held the loader lock waited here for the one that waited for that lock; a device made by dxgi.dll waited for
@@ -2592,7 +2636,11 @@ void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int de
             o.t[i].m = x[i]->matrix(id);
             if (x[i]->moves) { o.t[i].xform = x[i]->freeze(s.xforms, id, begin); moves = true; }
         }
-        o.t[i].ident = o.t[i].xform < 0 && !memcmp(&o.t[i].m, &ident44, sizeof ident44);
+        bool is_ident = o.t[i].xform < 0;
+        for (int r = 0; is_ident && r < 4; r++)
+            for (int c = 0; c < 4; c++)
+                if (!(o.t[i].m.m[r][c] == ident44.m[r][c])) { is_ident = false; break; }
+        o.t[i].ident = is_ident;
     }
     if (moves) { s.sources.push_back(o); s.next = begin.get(); }
     else sample(s, n, o, 0);
@@ -3549,7 +3597,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         if (sc->desc.buffers) d->index = (d->index + 1) % sc->desc.buffers;
     }
     __atomic_add_fetch(&sc->presents, 1, __ATOMIC_RELAXED);
-    if (sc->waitable) k32_release_sem(sc->waitable, 1, NULL);
+    sc->release_waitable();
     return hr == (HRESULT)0x887A0005 /* DEVICE_REMOVED */ || hr == (HRESULT)0x887A0007 /* DEVICE_RESET */ ? hr : S_OK;
 }
 /* the device's targets show their trees as they are now; those not composed since (review 107 M3), or whose window

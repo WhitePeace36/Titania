@@ -79,8 +79,17 @@ static bool gdi_region_from_spans_raw(pixman_region32_t *r, const pixman_box32_t
     pixman_region32_fini(r); pixman_region32_init(r);   /* out of memory: empty, not pixman's broken region */
     return false;
 }
+static inline bool rgn_spans_oom_hook(void)
+{
+    static const bool on = []() __attribute__((noinline, cold)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_RGN_SPANS_OOM");
+        return h && !strcmp(h, "1") && e && !strcmp(e, "1");
+    }();
+    return on;
+}
 bool gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans)
 {
+    if (__builtin_expect(rgn_spans_oom_hook(), 0)) { pixman_region32_fini(r); pixman_region32_init(r); return false; }
     return gdi_region_from_spans_raw(r, spans.data(), spans.size());
 }
 
@@ -142,7 +151,7 @@ static WINAPI HGDIOBJ tt_CreateEllipticRgn(int l, int t, int r, int b)
     if (!g) return nullptr;
     std::vector<pixman_box32_t> spans;
     gdi_ellipse_spans(l, t, r, b, push_span, &spans);
-    gdi_region_from_spans(&g->r, spans);
+    if (!gdi_region_from_spans(&g->r, spans)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return gdi_add(g);
 }
 static WINAPI HGDIOBJ tt_CreateEllipticRgnIndirect(const RECT *r) { return r ? tt_CreateEllipticRgn(r->left, r->top, r->right, r->bottom) : nullptr; }
@@ -177,7 +186,7 @@ static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, 
         }
         if (dy > 0) spans.push_back({ l, mid_y, r, mid_y + dy });
     }
-    gdi_region_from_spans(&g->r, spans);
+    if (!gdi_region_from_spans(&g->r, spans)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return gdi_add(g);
 }
 static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *counts, int n, int mode)
@@ -216,7 +225,7 @@ static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *count
     if (!g) return nullptr;
     std::vector<pixman_box32_t> spans;
     rasterize_poly(x.p, y.p, cnt.p, n, mode == 2, push_span, &spans, -1e300, 1e300, true);
-    gdi_region_from_spans(&g->r, spans);
+    if (!gdi_region_from_spans(&g->r, spans)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return gdi_add(g);
 }
 static WINAPI HGDIOBJ tt_CreatePolygonRgn(const POINT *pts, int n, int mode) { return tt_CreatePolyPolygonRgn(pts, &n, 1, mode); }
