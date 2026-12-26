@@ -303,6 +303,12 @@ static void test_placeholder_and_partial_release(void)
             BYTE *r3 = (BYTE *)pVirtualAlloc2(GetCurrentProcess(), ph, ph_sz,
                                               MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
             CHECK(r3 == ph && all_zero(ph, ph_sz), "ph recommit zero-filled");
+            /* Replaced placeholder (flags & 8, non-MAP_NORESERVE) protected PAGE_NOACCESS -> MEM_DECOMMIT / release */
+            memset(ph, 0xCD, ph_sz);
+            DWORD ph_old = 0;
+            CHECK(VirtualProtect(ph, ph_sz, PAGE_NOACCESS, &ph_old) && ph_old == PAGE_READWRITE, "ph noacc");
+            CHECK(VirtualFree(ph, ph_sz, MEM_DECOMMIT), "ph noacc decommit");
+            CHECK(VirtualAlloc(ph, ph_sz, MEM_COMMIT, PAGE_READWRITE) == ph && all_zero(ph, ph_sz), "ph noacc recommit zero");
             CHECK(VirtualFree(ph, 0, MEM_RELEASE), "ph final release");
         }
     }
@@ -412,6 +418,73 @@ static DWORD WINAPI split_release_worker(void *arg)
     return 0;
 }
 
+typedef struct {
+    BYTE *u1;
+    volatile LONG go;
+    volatile LONG rel_done;
+    volatile LONG claimed;
+    volatile LONG errors;
+} multiunit_alloc_ctx_t;
+
+static DWORD WINAPI multiunit_alloc_worker(void *arg)
+{
+    multiunit_alloc_ctx_t *c = (multiunit_alloc_ctx_t *)arg;
+    while (!InterlockedCompareExchange(&c->go, 0, 0)) {}
+    BYTE *got = NULL;
+    for (int tries = 0; tries < 20000 && !got; tries++) {
+        got = (BYTE *)VirtualAlloc(c->u1, 32u << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!got && InterlockedCompareExchange(&c->rel_done, 0, 0)) {
+            /* One final attempt after partial release finishes */
+            got = (BYTE *)VirtualAlloc(c->u1, 32u << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            break;
+        }
+    }
+    if (got) {
+        if (got != c->u1 || !all_zero(got, 32u << 10)) {
+            InterlockedIncrement(&c->errors);
+        } else {
+            memset(got, 0x42, 32u << 10);
+            /* Wait until main's partial release is completely finished; live alloc must survive un-clobbered */
+            while (!InterlockedCompareExchange(&c->rel_done, 0, 0)) {}
+            for (SIZE_T i = 0; i < (32u << 10); i += PG) {
+                if (got[i] != 0x42 || got[i + PG - 1] != 0x42) {
+                    InterlockedIncrement(&c->errors);
+                    break;
+                }
+            }
+        }
+        InterlockedExchange(&c->claimed, 1);
+        if (!VirtualFree(got, 0, MEM_RELEASE))
+            InterlockedIncrement(&c->errors);
+    }
+    return 0;
+}
+
+typedef struct {
+    BYTE *tail;
+    volatile LONG go;
+    volatile LONG rel_done;
+    volatile LONG freed;
+    volatile LONG errors;
+} multiunit_tail_ctx_t;
+
+static DWORD WINAPI multiunit_tail_worker(void *arg)
+{
+    multiunit_tail_ctx_t *c = (multiunit_tail_ctx_t *)arg;
+    while (!InterlockedCompareExchange(&c->go, 0, 0)) {}
+    BOOL ok = FALSE;
+    for (int tries = 0; tries < 20000 && !ok; tries++) {
+        ok = VirtualFree(c->tail, 0, MEM_RELEASE);
+        if (!ok && InterlockedCompareExchange(&c->rel_done, 0, 0)) {
+            ok = VirtualFree(c->tail, 0, MEM_RELEASE);
+            break;
+        }
+    }
+    if (ok) InterlockedExchange(&c->freed, 1);
+    else InterlockedIncrement(&c->errors);
+    return 0;
+}
+
 static void test_concurrent_decommit_and_split_release(void)
 {
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -475,6 +548,62 @@ static void test_concurrent_decommit_and_split_release(void)
             }
             CloseHandle(go);
             CHECK(sc.errors == 0, "split tail release error %d", iter);
+        }
+
+        /* R1 Finding 1: Multi-unit partial MEM_RELEASE [U0+16K, U1+32K) of a 128 KiB dirty allocation
+         * racing with (a) VirtualAlloc(U1, 32K, MEM_RESERVE|MEM_COMMIT) and (b) VirtualFree(U1+32K, MEM_RELEASE). */
+        for (int iter = 0; iter < 64; iter++) {
+            /* (a) Race with VirtualAlloc(U1, 32K) — must never return dirty 0xD7 or get clobbered by U1 remap */
+            BYTE *p = (BYTE *)VirtualAlloc(NULL, 128u << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(p != NULL, "multiunit (a) alloc %d", iter);
+            if (!p) break;
+            memset(p, 0xD7, 128u << 10);
+            multiunit_alloc_ctx_t ac = { p + (64u << 10), 0, 0, 0, 0 };
+            HANDLE wt = CreateThread(NULL, 0, multiunit_alloc_worker, &ac, 0, NULL);
+            CHECK(wt != NULL, "multiunit (a) thread %d", iter);
+            InterlockedExchange(&ac.go, 1);
+            PVOID rb = p + (16u << 10);
+            SIZE_T rs = (48u << 10) + (32u << 10);
+            CHECK(pNtFreeVirtualMemory(GetCurrentProcess(), &rb, &rs, MEM_RELEASE) == 0,
+                  "multiunit (a) partial release %d", iter);
+            InterlockedExchange(&ac.rel_done, 1);
+            if (wt) {
+                WaitForSingleObject(wt, 10000);
+                CloseHandle(wt);
+            }
+            CHECK(ac.errors == 0, "multiunit (a) race errors=%ld iter=%d", (long)ac.errors, iter);
+            CHECK(VirtualFree(p, 0, MEM_RELEASE), "multiunit (a) head release %d", iter);
+            CHECK(VirtualFree(p + (96u << 10), 0, MEM_RELEASE), "multiunit (a) tail release %d", iter);
+
+            /* (b) Race with VirtualFree(U1+32K, 0, MEM_RELEASE) on re-anchored tail — must never vm_give dirty U1 or double-give */
+            BYTE *q = (BYTE *)VirtualAlloc(NULL, 128u << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(q != NULL, "multiunit (b) alloc %d", iter);
+            if (!q) break;
+            memset(q, 0xD8, 128u << 10);
+            multiunit_tail_ctx_t tc = { q + (96u << 10), 0, 0, 0, 0 };
+            HANDLE wt2 = CreateThread(NULL, 0, multiunit_tail_worker, &tc, 0, NULL);
+            CHECK(wt2 != NULL, "multiunit (b) thread %d", iter);
+            InterlockedExchange(&tc.go, 1);
+            PVOID qb = q + (16u << 10);
+            SIZE_T qs = (48u << 10) + (32u << 10);
+            CHECK(pNtFreeVirtualMemory(GetCurrentProcess(), &qb, &qs, MEM_RELEASE) == 0,
+                  "multiunit (b) partial release %d", iter);
+            InterlockedExchange(&tc.rel_done, 1);
+            if (wt2) {
+                WaitForSingleObject(wt2, 10000);
+                CloseHandle(wt2);
+            }
+            CHECK(tc.errors == 0 && tc.freed == 1, "multiunit (b) tail errors=%ld freed=%ld iter=%d",
+                  (long)tc.errors, (long)tc.freed, iter);
+            CHECK(VirtualFree(q, 0, MEM_RELEASE), "multiunit (b) head release %d", iter);
+
+            /* Fresh 64 KiB allocations after concurrent U1 release must be 100% zero-filled with zero pool errors */
+            BYTE *f1 = (BYTE *)VirtualAlloc(NULL, 64u << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            BYTE *f2 = (BYTE *)VirtualAlloc(NULL, 64u << 10, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(f1 != NULL && all_zero(f1, 64u << 10), "multiunit (b) fresh f1 zero %d", iter);
+            CHECK(f2 != NULL && all_zero(f2, 64u << 10), "multiunit (b) fresh f2 zero %d", iter);
+            if (f1) CHECK(VirtualFree(f1, 0, MEM_RELEASE), "multiunit (b) f1 release %d", iter);
+            if (f2) CHECK(VirtualFree(f2, 0, MEM_RELEASE), "multiunit (b) f2 release %d", iter);
         }
     }
 }
