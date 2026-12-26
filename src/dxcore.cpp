@@ -6,6 +6,7 @@
 #include "com.h"
 #include "display.h"
 #include "util/display_guid.h"
+#include "util/guest_copy.h"
 #include <algorithm>
 #include <new>
 #include <vector>
@@ -743,6 +744,7 @@ public:
         memcpy(&g, riid, sizeof g);
         bool iid_ok = (g == IID_IUnknown) || (g == IID_IDXCoreAdapter);
 
+        DXCoreAdapterImpl *found = nullptr;
         /* Fast path: preserve COM identity if an instance for this LUID is already live */
         {
             tt::ScopedLock cl(cache_lock_);
@@ -751,25 +753,34 @@ public:
                 if (info.luid_low == luid.LowPart && info.luid_high == luid.HighPart) {
                     if (!iid_ok) return E_NOINTERFACE;
                     a->add_ref();
-                    *ppvAdapter = static_cast<dxcore_ifaces::IDXCoreAdapter *>(a);
-                    return S_OK;
+                    found = a;
+                    break;
                 }
             }
         }
 
-        std::vector<tt_display_adapter> sys_adapters;
-        tt_display_adapters(sys_adapters);
-        for (const auto &ad : sys_adapters) {
-            if (ad.luid_low == luid.LowPart && ad.luid_high == luid.HighPart) {
-                if (!iid_ok) return E_NOINTERFACE;
-                tt::ScopedLock cl(cache_lock_);
-                DXCoreAdapterImpl *obj = get_or_create_adapter_locked(ad);
-                if (!obj) return E_OUTOFMEMORY;
-                *ppvAdapter = static_cast<dxcore_ifaces::IDXCoreAdapter *>(obj);
-                return S_OK;
+        if (!found) {
+            std::vector<tt_display_adapter> sys_adapters;
+            tt_display_adapters(sys_adapters);
+            for (const auto &ad : sys_adapters) {
+                if (ad.luid_low == luid.LowPart && ad.luid_high == luid.HighPart) {
+                    if (!iid_ok) return E_NOINTERFACE;
+                    {
+                        tt::ScopedLock cl(cache_lock_);
+                        found = get_or_create_adapter_locked(ad);
+                    }
+                    if (!found) return E_OUTOFMEMORY;
+                    break;
+                }
             }
         }
-        return E_INVALIDARG;
+        if (!found) return E_INVALIDARG;
+        void *iface = static_cast<dxcore_ifaces::IDXCoreAdapter *>(found);
+        if (!tt_poke_copy(ppvAdapter, &iface, sizeof iface)) {
+            found->Release();
+            return E_POINTER;
+        }
+        return S_OK;
     }
     BOOL WINAPI IsNotificationTypeSupported(uint32_t notificationType) override
     {

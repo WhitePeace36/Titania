@@ -7772,7 +7772,6 @@ int tt_kmt_h14a_test(void)
             }
             tt_object_release(imp);
         }
-        close(fd);
     }
     tt_object_release(o);
     return ok;

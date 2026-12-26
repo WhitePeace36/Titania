@@ -45,10 +45,16 @@ static void declare_opaque(struct tt_wl_window *ww, bool alpha)
 {
     int want = alpha ? 0 : 1;
     if (ww->opaque_state == want || !ww->surface) return;
+    if (alpha) {
+        ww->opaque_state = want;
+        ww->opaque_decls++;
+        wl_surface_set_opaque_region(ww->surface, NULL);
+        return;
+    }
+    struct wl_region *r = wl.compositor ? wl_compositor_create_region(wl.compositor) : NULL;
+    if (!r) return;
     ww->opaque_state = want;
     ww->opaque_decls++;
-    if (alpha) { wl_surface_set_opaque_region(ww->surface, NULL); return; }
-    struct wl_region *r = wl_compositor_create_region(wl.compositor);
     wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
     wl_surface_set_opaque_region(ww->surface, r);
     wl_region_destroy(r);
@@ -406,7 +412,11 @@ static void apply_alpha_modifier(struct tt_wl_window *ww)
     if (!wl.alpha_mgr || !ww->surface) return;
     uint32_t want = ww->c_alpha >= 255 ? UINT32_MAX : (uint32_t)(((uint64_t)ww->c_alpha * UINT32_MAX) / 255);
     if (want == ww->amod_sent || (!ww->amod && want == UINT32_MAX)) return;
-    if (!ww->amod) { ww->amod = wp_alpha_modifier_v1_get_surface(wl.alpha_mgr, ww->surface); ww->amod_for = ww->surface; }
+    if (!ww->amod) {
+        ww->amod = wp_alpha_modifier_v1_get_surface(wl.alpha_mgr, ww->surface);
+        if (!ww->amod) return;
+        ww->amod_for = ww->surface;
+    }
     wp_alpha_modifier_surface_v1_set_multiplier(ww->amod, want);
     ww->amod_sent = want;
 }
@@ -1146,7 +1156,8 @@ void tt_wl::send_input_region(struct tt_wl_window *ww)
     int n = 0;
     if (!ww->in_on) wl_surface_set_input_region(ww->surface, NULL);
     else {
-        struct wl_region *r = wl_compositor_create_region(wl.compositor);
+        struct wl_region *r = wl.compositor ? wl_compositor_create_region(wl.compositor) : NULL;
+        if (!r) return;
         pixman_box32_t *b = pixman_region32_rectangles(&ww->in_rgn, &n);
         /* surface coordinates: the buffer may be scaled to the surface (viewport) */
         double sx = ww->app_w > 0 && ww->surf_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0, sy = ww->app_h > 0 && ww->surf_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
@@ -1564,6 +1575,7 @@ bool tt_wl::update_inhibit_locked(struct tt_wl_window *ww)
                 && wl.keyboard_focus == ww && ww->fullscreen && !ww->ksi_revoked;
     if (want && !ww->ksi) {
         ww->ksi = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(wl_cb_wrap(ks.mgr), ww->surface, wl.seat);
+        if (!ww->ksi) return false;
         ww->ksi_active = false;
         zwp_keyboard_shortcuts_inhibitor_v1_add_listener(ww->ksi, &ksi_listener, ww);
         return true;
@@ -1846,7 +1858,10 @@ static bool attention_locked(struct tt_wl_window *ww)
     ww->attn_requests++;
     bool ok = wl.activation && ww->surface && ww->top;
     if (ok && !ww->attn) {   /* one token at a time: the window demands attention already */
-        attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl_cb_wrap(wl.activation)), false };
+        struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(wl_cb_wrap(wl.activation));
+        if (!t) return false;
+        attention *a = new (std::nothrow) attention{ ww, t, false };
+        if (!a) { xdg_activation_token_v1_destroy(t); return false; }
         ww->attn = a;
         xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
         xdg_activation_token_v1_set_surface(a->token, ww->surface);
@@ -1987,7 +2002,10 @@ bool tt_wl::focus_request(struct tt_wl_window *ww)
     if (!wl.activation || !wl.seat || !f || !f->surface || !ww->surface) return false;
     ww->act_requests++;
     if (ww->act) return true;   /* one is on its way */
-    attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl_cb_wrap(wl.activation)), true };
+    struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(wl_cb_wrap(wl.activation));
+    if (!t) return false;
+    attention *a = new (std::nothrow) attention{ ww, t, true };
+    if (!a) { xdg_activation_token_v1_destroy(t); return false; }
     ww->act = a;
     xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
     xdg_activation_token_v1_set_serial(a->token, wl.last_serial, wl.seat);
@@ -2085,17 +2103,23 @@ void *tt_wl_child_token_begin(void)
         tt_wl_lock();
         struct tt_wl_window *f = wl.keyboard_focus;
         if (wl.activation && wl.seat && f && f->surface) {
-            c = new child_token{ NULL, false, false, {} };
-            clock_gettime(CLOCK_MONOTONIC, &c->end);
-            c->end.tv_nsec += 100000000L;
-            if (c->end.tv_nsec >= 1000000000L) { c->end.tv_sec++; c->end.tv_nsec -= 1000000000L; }
             struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(wl_cb_wrap(wl.activation));
-            xdg_activation_token_v1_add_listener(t, &child_token_listener, c);
-            xdg_activation_token_v1_set_serial(t, wl.last_serial, wl.seat);
-            xdg_activation_token_v1_set_surface(t, f->surface);
-            xdg_activation_token_v1_set_app_id(t, "titania");
-            xdg_activation_token_v1_commit(t);
-            __atomic_add_fetch(&child_requests, 1, __ATOMIC_RELAXED);
+            if (t) {
+                c = new (std::nothrow) child_token{ NULL, false, false, {} };
+                if (c) {
+                    clock_gettime(CLOCK_MONOTONIC, &c->end);
+                    c->end.tv_nsec += 100000000L;
+                    if (c->end.tv_nsec >= 1000000000L) { c->end.tv_sec++; c->end.tv_nsec -= 1000000000L; }
+                    xdg_activation_token_v1_add_listener(t, &child_token_listener, c);
+                    xdg_activation_token_v1_set_serial(t, wl.last_serial, wl.seat);
+                    xdg_activation_token_v1_set_surface(t, f->surface);
+                    xdg_activation_token_v1_set_app_id(t, "titania");
+                    xdg_activation_token_v1_commit(t);
+                    __atomic_add_fetch(&child_requests, 1, __ATOMIC_RELAXED);
+                } else {
+                    xdg_activation_token_v1_destroy(t);
+                }
+            }
         }
         tt_wl_unlock();
         flush();
@@ -2453,14 +2477,18 @@ void tt_wl::create_bare_surface(struct tt_wl_window *ww, bool with_pace)
 {
     if (ww->surface) return;
     if (ww->win) tt_user_on_window_monitor(ww->win->hwnd, -1);
-    if (!wl.ok) return;
+    if (!wl.ok || !wl.compositor) return;
     ww->surface = wl_compositor_create_surface(wl.compositor);
+    if (!ww->surface) return;
     static uint64_t serials;   /* under tt_wl_lock */
     ww->surf_serial = ++serials;
     ww->surf_role = 0;
     wl_surface_add_listener(ww->surface, &surface_listener, ww);
     if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
-    if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl_cb_wrap(wl.fscale_mgr), ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
+    if (wl.fscale_mgr) {
+        ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl_cb_wrap(wl.fscale_mgr), ww->surface);
+        if (ww->fscale) wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww);
+    }
     if (ww->in_on) send_input_region(ww);   /* SetWindowRgn before the first show */
     if (with_pace) pace_attach(ww);
     tt_milestone(TT_MS_WINDOW, "window");
@@ -2469,7 +2497,7 @@ void tt_wl::create_surfaces(struct tt_wl_window *ww)
 {
     if (ww->surface || !wl.ok) return;
     create_bare_surface(ww, true);
-    create_roles(ww);
+    if (ww->surface) create_roles(ww);
 }
 /* The role objects of a toplevel surface, with everything they carry: app_id, title, the
  * decoration mode, fixed size limits, fullscreen, maximized. At the first show and again after each hide
@@ -2477,19 +2505,24 @@ void tt_wl::create_surfaces(struct tt_wl_window *ww)
  * same surface), so a window shown again looks as before. Under the lock. */
 void tt_wl::create_roles(struct tt_wl_window *ww)
 {
-    ww->surf_role = 1;
+    if (!ww->surface || !wl.wm_base) return;
     ww->geom_w = ww->geom_h = 0;
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
+    if (!ww->xdg) return;
     xdg_surface_add_listener(ww->xdg, &xdg_surface_listener, ww);
     ww->top = xdg_surface_get_toplevel(ww->xdg);
+    if (!ww->top) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; return; }
+    ww->surf_role = 1;
     xdg_toplevel_add_listener(ww->top, &toplevel_listener, ww);
     xdg_toplevel_set_app_id(ww->top, "titania");
     if (wl.deco_mgr) {
         ww->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(wl.deco_mgr, ww->top);
-        zxdg_toplevel_decoration_v1_add_listener(ww->deco, &deco_listener, ww);
-        ww->deco_sent = ww->decorated;
-        ww->cfg_resizing = ww->deco_wait = ww->deco_answer = false; ww->deco_sync = 0; ww->deco_due_ns = 0;
-        zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+        if (ww->deco) {
+            zxdg_toplevel_decoration_v1_add_listener(ww->deco, &deco_listener, ww);
+            ww->deco_sent = ww->decorated;
+            ww->cfg_resizing = ww->deco_wait = ww->deco_answer = false; ww->deco_sync = 0; ww->deco_due_ns = 0;
+            zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+        }
     }
     if (ww->cached_title) xdg_toplevel_set_title(ww->top, ww->cached_title);
     if (!ww->cfg_fullscreen && !ww->cfg_maximized) {
@@ -2589,5 +2622,45 @@ int tt_wl_h14a_surf_test(HWND h)
     ww->alpha = saved_alpha;
     tt_wl_unlock();
     return bits;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H15A-7 wayland_surface NULL proxy guards. */
+int tt_wl_h15a_surf_test(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    if (!ww || !ww->surface) return 0;
+    int ok = 1;
+    tt_wl_lock();
+    struct wl_compositor *saved_comp = wl.compositor;
+    struct xdg_wm_base *saved_wm = wl.wm_base;
+    wl.compositor = NULL;
+    wl.wm_base = NULL;
+    /* declare_opaque with NULL region must not mutate opaque_state */
+    int saved_op = ww->opaque_state;
+    ww->opaque_state = -1;
+    declare_opaque(ww, false);
+    if (ww->opaque_state != -1) ok = 0;
+    ww->opaque_state = saved_op;
+    /* send_input_region with NULL region must not crash */
+    bool saved_in = ww->in_on;
+    pixman_region32_t saved_rgn;
+    if (saved_in) { pixman_region32_init(&saved_rgn); pixman_region32_copy(&saved_rgn, &ww->in_rgn); }
+    else pixman_region32_init(&ww->in_rgn);
+    ww->in_on = true;
+    send_input_region(ww);
+    if (saved_in) { pixman_region32_copy(&ww->in_rgn, &saved_rgn); pixman_region32_fini(&saved_rgn); }
+    else { pixman_region32_fini(&ww->in_rgn); ww->in_on = false; }
+    /* create_bare_surface & create_roles on a scratch window */
+    struct tt_wl_window dummy = {};
+    create_surfaces(&dummy);
+    if (dummy.surface != NULL || dummy.xdg != NULL || dummy.top != NULL) ok = 0;
+    dummy.surface = ww->surface;
+    create_roles(&dummy);
+    if (dummy.xdg != NULL || dummy.top != NULL || dummy.surf_role != 0) ok = 0;
+    wl.compositor = saved_comp;
+    wl.wm_base = saved_wm;
+    tt_wl_unlock();
+    return ok;
 }
 

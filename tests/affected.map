@@ -14752,3 +14752,15 @@ src/ntdll_ldr.cpp                    ^test_h15e_ldr_1440\b
 src/kernel32.cpp                     ^test_h15e_ldr_1440\b
 src/loader.cpp                       ^test_h15e_ldr_1440\b
 tests/test_h15e_ldr_1440.c           ^test_h15e_ldr_1440\b
+
+# test_h15a_vkwl_1440: Hunt-15 Priority #1A Vulkan / Wayland WSI / D3DKMT / DXCore (H15A-1..H15A-8)
+src/dxcore.cpp                       ^test_h15a_vkwl_1440\b
+src/vulkan.cpp                       ^test_h15a_vkwl_1440\b
+src/d3dkmt.cpp                       ^test_h15a_vkwl_1440\b
+src/wayland.cpp                      ^test_h15a_vkwl_1440\b
+src/wayland_surface.cpp              ^test_h15a_vkwl_1440\b
+src/wayland_input.cpp                ^test_h15a_vkwl_1440\b
+src/wayland_popup.cpp                ^test_h15a_vkwl_1440\b
+src/wayland_clipboard.cpp            ^test_h15a_vkwl_1440\b
+src/wayland_foreign.cpp              ^test_h15a_vkwl_1440\b
+tests/test_h15a_vkwl_1440.c          ^test_h15a_vkwl_1440\b

@@ -428,6 +428,7 @@ static void drag_icon_make_locked(const tt_drag_icon *icon)
     drag_icon.buf = buf_wrap(b);
     if (!drag_icon.buf) return;
     drag_icon.surface = wl_compositor_create_surface(wl.compositor);
+    if (!drag_icon.surface) { buf_retire(drag_icon.buf); drag_icon.buf = NULL; return; }
     if (wl_surface_get_version(drag_icon.surface) >= 5) { wl_surface_attach(drag_icon.surface, drag_icon.buf->b, 0, 0); wl_surface_offset(drag_icon.surface, -icon->hx, -icon->hy); }
     else wl_surface_attach(drag_icon.surface, drag_icon.buf->b, -icon->hx, -icon->hy);
     wl_surface_damage(drag_icon.surface, 0, 0, icon->w, icon->h);   /* committed after start_drag gave it its role */
@@ -441,6 +442,7 @@ bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, v
     struct tt_wl_window *ww = wl.pointer_focus;
     if ((!wl.data_device && !drag_ignore_test) || !wl.data_device_mgr || !ww || !ww->surface || wl.buttons_down <= 0 || drag.src) { tt_wl_unlock(); return false; }
     drag.src = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+    if (!drag.src) { tt_wl_unlock(); return false; }
     drag.cb = cb; drag.engaged = false;
     wl_data_source_add_listener(drag.src, &drag_listener, NULL);
     for (const std::string &m : mimes) wl_data_source_offer(drag.src, m.c_str());
@@ -628,7 +630,8 @@ void tt_wl::clip_set_locked(uint32_t serial)
 {
     wl_data_device_set_selection(wl.data_device, clip_source, serial);
     if (clip_src *r = clip_source ? src_find(clip_source) : NULL)
-        wl_callback_add_listener(wl_display_sync(wl_cb_display()), &clip_settled_listener, (void *)(uintptr_t)r->gen);
+        if (struct wl_callback *cb = wl_display_sync(wl_cb_display()))
+            wl_callback_add_listener(cb, &clip_settled_listener, (void *)(uintptr_t)r->gen);
     clip_pending = clip_awaiting = clip_deciding = false;
     clip_over = NULL;
 }
@@ -642,13 +645,19 @@ static void clip_sync_done(void *d, struct wl_callback *cb, uint32_t t)
     tt_wl_unlock();
 }
 static const struct wl_callback_listener clip_sync_listener = { clip_sync_done };
+extern bool tt_wl_h15a_fail_proxy;
 void tt_wl::clip_set_pending(uint32_t serial)
 {
     tt_wl_lock();
     bool go = clip_pending && wl.data_device;
     if (go) {
         clip_await_serial = serial;
-        if (!clip_awaiting && !clip_deciding) { clip_awaiting = true; wl_callback_add_listener(wl_display_sync(wl_cb_display()), &clip_sync_listener, NULL); }
+        if (!clip_awaiting && !clip_deciding) {
+            if (struct wl_callback *cb = __builtin_expect(tt_wl_h15a_fail_proxy, 0) ? NULL : wl_display_sync(wl_cb_display())) {
+                clip_awaiting = true;
+                wl_callback_add_listener(cb, &clip_sync_listener, NULL);
+            }
+        }
     }
     tt_wl_unlock();
     if (go) { TT_TRACE("clipboard: queued selection, focus (serial %u)\n", serial); flush(); }
@@ -696,6 +705,7 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
     }
     if (!mimes.empty()) {
         clip_source = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        if (!clip_source) { tt_wl_unlock(); return false; }
         wl_data_source_add_listener(clip_source, &source_listener, NULL);
         for (const std::string &m : mimes) wl_data_source_offer(clip_source, m.c_str());
         char mark[96];
@@ -752,6 +762,32 @@ int tt_wl_h14a_clip_test(void)
     tt_wl_unlock();
     delete rec;
     return (a1 == 2 && a2 == 0) ? 1 : 0;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H15A-7 clipboard/drag & foreign NULL proxy guards. */
+int tt_wl_h15a_clip_test(void)
+{
+    int ok = 1;
+    tt_wl_lock();
+    tt_wl_h15a_fail_proxy = true;
+    /* clip_set_pending: must not wedge clip_awaiting when wl_display_sync returns NULL */
+    bool saved_pend = clip_pending, saved_aw = clip_awaiting, saved_dec = clip_deciding;
+    clip_pending = true; clip_awaiting = false; clip_deciding = false;
+    tt_wl_unlock();
+    clip_set_pending(1);
+    tt_wl_lock();
+    if (clip_awaiting) ok = 0;
+    clip_pending = saved_pend; clip_awaiting = saved_aw; clip_deciding = saved_dec;
+    /* tt_wl_embed_create with NULL compositor must return NULL */
+    struct wl_compositor *saved_comp = wl.compositor;
+    wl.compositor = NULL;
+    tt_wl_unlock();
+    if (tt_wl_embed_create() != NULL) ok = 0;
+    tt_wl_lock();
+    wl.compositor = saved_comp;
+    tt_wl_h15a_fail_proxy = false;
+    tt_wl_unlock();
+    return ok;
 }
 
 

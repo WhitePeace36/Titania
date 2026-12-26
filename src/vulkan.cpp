@@ -26,6 +26,7 @@
 #include <deque>
 #include <new>
 #include <string>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -1472,14 +1473,16 @@ static void fix_extent(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitie
     /* Win32 WSI does not advertise VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT (0x80000, added by Mesa lavapipe) */
     c->supportedUsageFlags &= ~0x00080000u;
     if (c->currentExtent.width != 0xFFFFFFFFu) return;
+    uint32_t min_w = c->minImageExtent.width, min_h = c->minImageExtent.height;
+    uint32_t max_w = c->maxImageExtent.width, max_h = c->maxImageExtent.height;
     HWND hwnd = NULL;
     pthread_mutex_lock(&vk_lock);
     for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) {
         hwnd = surfaces[i].hwnd;
-        if (c->minImageExtent.width && c->minImageExtent.width != 0xFFFFFFFFu) surfaces[i].min_w = c->minImageExtent.width;
-        if (c->minImageExtent.height && c->minImageExtent.height != 0xFFFFFFFFu) surfaces[i].min_h = c->minImageExtent.height;
-        if (c->maxImageExtent.width && c->maxImageExtent.width != 0xFFFFFFFFu) surfaces[i].max_w = c->maxImageExtent.width;
-        if (c->maxImageExtent.height && c->maxImageExtent.height != 0xFFFFFFFFu) surfaces[i].max_h = c->maxImageExtent.height;
+        if (min_w && min_w != 0xFFFFFFFFu) surfaces[i].min_w = min_w;
+        if (min_h && min_h != 0xFFFFFFFFu) surfaces[i].min_h = min_h;
+        if (max_w && max_w != 0xFFFFFFFFu) surfaces[i].max_w = max_w;
+        if (max_h && max_h != 0xFFFFFFFFu) surfaces[i].max_h = max_h;
         break;
     }
     pthread_mutex_unlock(&vk_lock);
@@ -1524,10 +1527,13 @@ static void fix_extent(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitie
 static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
 {
     if (surface_is_windowless(s)) return VK_ERROR_SURFACE_LOST_KHR;
-    VkResult r = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(pd, s, c);
+    if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkSurfaceCapabilitiesKHR local_c = {};
+    VkResult r = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(pd, s, &local_c);
     if (r == VK_SUCCESS) {
-        fix_extent(pd, s, c);
-        if (__builtin_expect(tt_debug, 0)) wsi_log_caps("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", s, c, NULL);
+        fix_extent(pd, s, &local_c);
+        if (!tt_poke_copy(c, &local_c, sizeof local_c)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (__builtin_expect(tt_debug, 0)) wsi_log_caps("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", s, &local_c, NULL);
     }
     return r;
 }
@@ -2224,6 +2230,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                 if (!v->empty()) resolve_remaining_instances_locked();
             }
             if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) real_di(inst, NULL);
+            {
+                tt::ScopedLock l(vk_lock);
+                if (live_instances()->empty()) dev_dispatch_reset_all_locked();
+            }
             for (cb_wrap *w : drop_wraps) free(w);
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
             tt_vk_failed(r);
@@ -2870,8 +2880,8 @@ static VkResult ext_image_format_props2_impl(PFN_vkGetPhysicalDeviceImageFormatP
                 e.pNext = NULL;
                 if (e.handleType & WIN32_MEM_ALL_BITS) e.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
                 *tail = &e; tail = &e.pNext;
-            } else {
-                ext_append_cloned_pnext(s, bufs, &tail);
+            } else if (!ext_append_cloned_pnext(s, bufs, &tail)) {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
         }
         *tail = after_last;
@@ -3111,8 +3121,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
             ext_copies.push_back(e);
             auto &stored = ext_copies.back();
             *tail = &stored; tail = &stored.pNext;
-        } else {
-            ext_append_cloned_pnext(s, bufs, &tail);
+        } else if (!ext_append_cloned_pnext(s, bufs, &tail)) {
+            VkImage nil = VK_NULL_HANDLE;
+            if (out) tt_poke_copy(out, &nil, sizeof nil);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
     *tail = after_last;
@@ -3158,8 +3170,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBu
             e.pNext = NULL;
             e.handleTypes = mem_types_to_host(e.handleTypes);
             *tail = &e; tail = &e.pNext;
-        } else {
-            ext_append_cloned_pnext(s, bufs, &tail);
+        } else if (!ext_append_cloned_pnext(s, bufs, &tail)) {
+            VkBuffer nil = VK_NULL_HANDLE;
+            if (out) tt_poke_copy(out, &nil, sizeof nil);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
     *tail = after_last;
@@ -3294,8 +3308,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             track_mem = true;
             imp_fd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, import_fd };
             *tail = &imp_fd; tail = &imp_fd.pNext;
-        } else {
-            ext_append_cloned_pnext(s, bufs, &tail);
+        } else if (!ext_append_cloned_pnext(s, bufs, &tail)) {
+            if (import_fd >= 0) close(import_fd);
+            if (meta.imp_fd_keep >= 0) { close(meta.imp_fd_keep); meta.imp_fd_keep = -1; }
+            if (meta.imp_nt_pin) { tt_object_handle_unpin(meta.imp_nt_pin); meta.imp_nt_pin = nullptr; }
+            VkDeviceMemory nil = VK_NULL_HANDLE;
+            if (out) tt_poke_copy(out, &nil, sizeof nil);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
     *tail = after_last;
@@ -3413,9 +3432,14 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             meta.access = ew->dwAccess;
             ext_copy_sa(ew->pAttributes, &meta.inherit, &meta.sd_raw);
         } else {
-            if (s->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO)
-                meta.initial_value = ((const VkSemaphoreTypeCreateInfo *)s)->initialValue;
-            ext_append_cloned_pnext(s, bufs, &tail);
+            if (!ext_append_cloned_pnext(s, bufs, &tail)) {
+                VkSemaphore nil = VK_NULL_HANDLE;
+                if (out) tt_poke_copy(out, &nil, sizeof nil);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            if (!bufs.empty() && bufs.back().size() >= sizeof(VkSemaphoreTypeCreateInfo) &&
+                ((const VkBaseInStructure *)bufs.back().data())->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO)
+                meta.initial_value = ((const VkSemaphoreTypeCreateInfo *)bufs.back().data())->initialValue;
         }
     }
     *tail = after_last;
@@ -3440,7 +3464,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             if (s->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO ||
                 s->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR)
                 continue;
-            ext_append_cloned_pnext(s, bufs2, &t2);
+            if (!ext_append_cloned_pnext(s, bufs2, &t2)) {
+                VkSemaphore nil = VK_NULL_HANDLE;
+                if (out) tt_poke_copy(out, &nil, sizeof nil);
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
         }
         *t2 = after_last;
         r = real_fn(dev, &c2, NULL, out);
@@ -3527,8 +3555,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
             ext_copy_win32_name(ew->name, &meta.name);
             meta.access = ew->dwAccess;
             ext_copy_sa(ew->pAttributes, &meta.inherit, &meta.sd_raw);
-        } else {
-            ext_append_cloned_pnext(s, bufs, &tail);
+        } else if (!ext_append_cloned_pnext(s, bufs, &tail)) {
+            VkFence nil = VK_NULL_HANDLE;
+            if (out) tt_poke_copy(out, &nil, sizeof nil);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
     *tail = after_last;
@@ -4719,29 +4749,61 @@ static VkResult calibrated_timestamps(VkResult (*real)(VkDevice, uint32_t, const
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (dev_max && !tt_probe_write_range(dev_max, sizeof(uint64_t), &pst))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
-    bool qpc = false;
-    for (uint32_t i = 0; i < n && !qpc; i++) qpc = info[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
-    if (!qpc) return real(dev, n, info, ts, dev_max);
+    uint64_t local_dev_max = 0;
+    if (!n) {
+        VkResult r = real(dev, 0, NULL, NULL, dev_max ? &local_dev_max : NULL);
+        if (r == VK_SUCCESS && dev_max && !tt_poke_copy(dev_max, &local_dev_max, sizeof local_dev_max))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        return r;
+    }
     VkCalibratedTimestampInfoKHR stack_host[16];
-    VkCalibratedTimestampInfoKHR *host = n <= 16u ? stack_host : (VkCalibratedTimestampInfoKHR *)malloc((size_t)n * sizeof(*host));
-    if (!host) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    memcpy(host, info, (size_t)n * sizeof(*host));   /* pNext chains (swapchain domains) stay as they are */
-    for (uint32_t i = 0; i < n; i++)
-        if (host[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) host[i].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
-    VkResult r = real(dev, n, host, ts, dev_max);
-    if (r == VK_SUCCESS) {   /* maxDeviation stays in nanoseconds, as the spec defines it */
-        /* bug: the driver's CLOCK_MONOTONIC went out as QPC unshifted: after a host suspend every calibration
-         * (DXVK's and VKD3D-Proton's present timing, GetClockCalibration) lay the suspended time behind QPC */
-        /* the bias is checked against the clocks here, with the first such timestamp as the CLOCK_MONOTONIC
-         * reading of just now: a calibration is never converted with the bias of before a resume (DXVK
-         * recalibrates in the first frame after one and keeps the pair for a second) */
-        uint64_t bias = 0; bool have = false;
-        for (uint32_t i = 0; i < n; i++) if (info[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
-            if (!have) { bias = (uint64_t)tt_suspend_bias_ns_at((int64_t)ts[i]); have = true; }
-            ts[i] = (ts[i] + bias) / 100;
+    uint64_t stack_ts[16];
+    uint8_t stack_qpc[16];
+    void *heap_buf = NULL;
+    VkCalibratedTimestampInfoKHR *host = stack_host;
+    uint64_t *host_ts = stack_ts;
+    uint8_t *qpc_flags = stack_qpc;
+    if (n > 16u) {
+        size_t host_bytes = ((size_t)n * sizeof(*host) + 7u) & ~(size_t)7u;
+        size_t ts_bytes = (size_t)n * sizeof(uint64_t);
+        heap_buf = malloc(host_bytes + ts_bytes + (size_t)n);
+        if (!heap_buf) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        host = (VkCalibratedTimestampInfoKHR *)heap_buf;
+        host_ts = (uint64_t *)((uint8_t *)heap_buf + host_bytes);
+        qpc_flags = (uint8_t *)heap_buf + host_bytes + ts_bytes;
+    }
+    struct FreeBuf { void *p; ~FreeBuf() { free(p); } } guard{ heap_buf };
+    if (!tt_peek_copy(host, info, (size_t)n * sizeof(*host)))
+        return VK_ERROR_OUT_OF_HOST_MEMORY;   /* pNext chains (swapchain domains) stay as they are */
+    bool any_qpc = false;
+    for (uint32_t i = 0; i < n; i++) {
+        if (host[i].timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR) {
+            host[i].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+            qpc_flags[i] = 1;
+            any_qpc = true;
+        } else {
+            qpc_flags[i] = 0;
         }
     }
-    if (host != stack_host) free(host);
+    VkResult r = real(dev, n, host, host_ts, dev_max ? &local_dev_max : NULL);
+    if (r == VK_SUCCESS) {
+        if (any_qpc) {   /* maxDeviation stays in nanoseconds, as the spec defines it */
+            /* bug: the driver's CLOCK_MONOTONIC went out as QPC unshifted: after a host suspend every calibration
+             * (DXVK's and VKD3D-Proton's present timing, GetClockCalibration) lay the suspended time behind QPC */
+            /* the bias is checked against the clocks here, with the first such timestamp as the CLOCK_MONOTONIC
+             * reading of just now: a calibration is never converted with the bias of before a resume (DXVK
+             * recalibrates in the first frame after one and keeps the pair for a second) */
+            uint64_t bias = 0; bool have = false;
+            for (uint32_t i = 0; i < n; i++) if (qpc_flags[i]) {
+                if (!have) { bias = (uint64_t)tt_suspend_bias_ns_at((int64_t)host_ts[i]); have = true; }
+                host_ts[i] = (host_ts[i] + bias) / 100;
+            }
+        }
+        if (!tt_poke_copy(ts, host_ts, (size_t)n * sizeof(uint64_t)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (dev_max && !tt_poke_copy(dev_max, &local_dev_max, sizeof local_dev_max))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     return r;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetCalibratedTimestampsKHR(VkDevice dev, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max)
@@ -8483,6 +8545,89 @@ int tt_xp_test(HWND hwnd, int what)
         int bits = tt_wl_h14a_surf_test(hwnd) & 0x07;
         bits |= (tt_wl_h14a_foreign_test(hwnd) & 0x03) << 3;
         bits |= (tt_wl_h14a_popup_test(hwnd) & 0x01) << 5;
+        return bits;
+    }
+    if (what == 14) {
+        /* H15A-6 vkCreateInstance tt_poke_copy rollback dispatch reset, H15A-8 d3dkmt no double close,
+         * and H15A-4 calibrated_timestamps post-snapshot info TOCTOU & PROT_NONE unmap (n=20 heap path). */
+        extern int tt_kmt_h14a_test(void);
+        int bits = 0;
+        {
+            tt::ScopedLock l(vk_lock);
+            if (live_instances()->empty() &&
+                __atomic_load_n(&tt_real_vkEnumeratePhysicalDevices, __ATOMIC_ACQUIRE) == NULL)
+                bits |= 0x01;
+        }
+        errno = 0;
+        if (tt_kmt_h14a_test() == 1 && errno == 0) bits |= 0x02;
+        if (hwnd) {
+            /* H15A-4 deterministic TOCTOU + unmap-before-post-loop test (n=20 > 16 heap path).
+             * Caller passes an 8192-byte guest RW allocation in hwnd: page 0 = info[20], page 1 = out_ts[20] + max_dev. */
+            char *pg = (char *)hwnd;
+            auto *info = (VkCalibratedTimestampInfoKHR *)pg;
+            auto *out_ts = (uint64_t *)(pg + 4096);
+            auto *max_dev = (uint64_t *)(pg + 4096 + 20 * sizeof(uint64_t));
+            for (int i = 0; i < 20; i++) {
+                info[i].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR;
+                info[i].pNext = NULL;
+                info[i].timeDomain = (i & 1) ? VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR : VK_TIME_DOMAIN_DEVICE_KHR;
+            }
+            static VkCalibratedTimestampInfoKHR *s_info_page;
+            static uint64_t s_mock_mono;
+            static bool s_host_ok;
+            s_info_page = info;
+            struct timespec ts_now;
+            clock_gettime(CLOCK_MONOTONIC, &ts_now);
+            s_mock_mono = (uint64_t)ts_now.tv_sec * 1000000000ull + (uint64_t)ts_now.tv_nsec;
+            s_host_ok = true;
+            auto mock_real = +[](VkDevice, uint32_t n, const VkCalibratedTimestampInfoKHR *h, uint64_t *ts_p, uint64_t *dev_max) -> VkResult {
+                for (uint32_t i = 0; i < n; i++) {
+                    VkTimeDomainKHR want = (i & 1) ? VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR : VK_TIME_DOMAIN_DEVICE_KHR;
+                    if (h[i].timeDomain != want) s_host_ok = false;
+                    ts_p[i] = (i & 1) ? s_mock_mono : 0x1122334455667788ull;
+                }
+                if (dev_max) *dev_max = 1234;
+                /* Mutate guest info AND protect page 0 PROT_NONE before returning VK_SUCCESS:
+                 * calibrated_timestamps must NOT re-read guest info! */
+                for (uint32_t i = 0; i < n; i++) s_info_page[i].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
+                mprotect(s_info_page, 4096, PROT_NONE);
+                return VK_SUCCESS;
+            };
+            memset(out_ts, 0, 20 * sizeof(uint64_t));
+            *max_dev = 0;
+            VkResult r = calibrated_timestamps(mock_real, (VkDevice)(uintptr_t)0x1, 20, info, out_ts, max_dev);
+            mprotect(pg, 4096, PROT_READ | PROT_WRITE);
+            uint64_t bias = (uint64_t)tt_suspend_bias_ns_at((int64_t)s_mock_mono);
+            uint64_t want_qpc = (s_mock_mono + bias) / 100;
+            bool ts_ok = (r == VK_SUCCESS && s_host_ok && *max_dev == 1234);
+            for (int i = 0; i < 20 && ts_ok; i++) {
+                if (i & 1) {
+                    int64_t d = (int64_t)out_ts[i] - (int64_t)want_qpc;
+                    if (d < 0) d = -d;
+                    if (d > 50000000LL) ts_ok = false;
+                } else if (out_ts[i] != 0x1122334455667788ull) {
+                    ts_ok = false;
+                }
+            }
+            if (ts_ok) bits |= 0x04;
+        }
+        return bits;
+    }
+    if (what == 15) {
+        /* H15A-3 remote_frame OOM rollback + H15A-7 NULL Wayland proxy guards across all 6 wayland*.cpp files. */
+        extern int tt_wl_h15a_foreign_test(HWND);
+        extern int tt_wl_h15a_disconnect_test(HWND);
+        extern int tt_wl_h15a_surf_test(HWND);
+        extern int tt_wl_h15a_input_test(HWND);
+        extern int tt_wl_h15a_popup_test(HWND);
+        extern int tt_wl_h15a_clip_test(void);
+        int bits = 0;
+        if (tt_wl_h15a_foreign_test(hwnd)) bits |= 0x01;
+        if (tt_wl_h15a_disconnect_test(hwnd)) bits |= 0x02;
+        if (tt_wl_h15a_surf_test(hwnd)) bits |= 0x04;
+        if (tt_wl_h15a_input_test(hwnd)) bits |= 0x08;
+        if (tt_wl_h15a_popup_test(hwnd)) bits |= 0x10;
+        if (tt_wl_h15a_clip_test()) bits |= 0x20;
         return bits;
     }
     int drm = sync_drm(), r = 0;

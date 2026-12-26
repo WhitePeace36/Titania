@@ -454,13 +454,16 @@ static bool app_to_surface(struct tt_wl_window *ww, double ax, double ay, bool v
     return x >= 0 && y >= 0 && x < w && y < h;
 }
 /* under the lock: warp the pointer onto ww at application coordinates (ax, ay) */
+extern bool tt_wl_h15a_fail_proxy;
 static bool warp_send(struct tt_wl_window *ww, double ax, double ay)
 {
     double sx, sy;
     if (!pw.mgr || !wl.pointer || !wl.pointer_serial || !wl.pointer_focus || wl.locked) return false;
     if (!ww->surface || !ww->shown || !ww->configured || !app_to_surface(ww, ax, ay, false, &sx, &sy)) return false;
-    wp_pointer_warp_v1_warp_pointer(pw.mgr, ww->surface, wl.pointer, wl_fixed_from_double(sx), wl_fixed_from_double(sy), wl.pointer_serial);
-    struct wl_callback *cb = wl_display_sync(pw.wrapper);
+    if (!__builtin_expect(tt_wl_h15a_fail_proxy, 0))
+        wp_pointer_warp_v1_warp_pointer(pw.mgr, ww->surface, wl.pointer, wl_fixed_from_double(sx), wl_fixed_from_double(sy), wl.pointer_serial);
+    struct wl_callback *cb = __builtin_expect(tt_wl_h15a_fail_proxy, 0) ? NULL : wl_display_sync(pw.wrapper);
+    if (!cb) return false;
     wl_callback_add_listener(cb, &warp_done_listener, NULL);
     pw.fifo.push_back({ ww, ax, ay });
     __atomic_store_n(&pw.seen, false, __ATOMIC_RELEASE);
@@ -618,30 +621,38 @@ void tt_wl::update_constraint(struct tt_wl_window *no_commit)
         wl_mark_flush();
     } else if (rgn_changed) {
         /* same toplevel surface, other rectangle: the confinement stays engaged; double-buffered on our surface */
-        struct wl_region *r = NULL;
-        if (has_rgn) { r = wl_compositor_create_region(wl.compositor); wl_region_add(r, rgn[0], rgn[1], rgn[2] - rgn[0], rgn[3] - rgn[1]); }
-        zwp_confined_pointer_v1_set_region(wl.confined, r);
-        if (r) wl_region_destroy(r);
-        if (cw->configured && cw->shown && cw != no_commit) wl_surface_commit(cs);
-        wl.confined_has_rgn = has_rgn; memcpy(wl.confined_rgn, rgn, sizeof rgn);
-        wl_mark_flush();
+        struct wl_region *r = (has_rgn && wl.compositor) ? wl_compositor_create_region(wl.compositor) : NULL;
+        if (!has_rgn || r) {
+            if (r) wl_region_add(r, rgn[0], rgn[1], rgn[2] - rgn[0], rgn[3] - rgn[1]);
+            zwp_confined_pointer_v1_set_region(wl.confined, r);
+            if (r) wl_region_destroy(r);
+            if (cw->configured && cw->shown && cw != no_commit) wl_surface_commit(cs);
+            wl.confined_has_rgn = has_rgn; memcpy(wl.confined_rgn, rgn, sizeof rgn);
+            wl_mark_flush();
+        }
     }
     if (ls && !wl.locked) {
-        pw.lock_ww = lw; pw.lock_vk = l_vk; pw.hint_ww = NULL; pw.hint_sent = false; pw.hint_vk_pending = false;
-        lock_hint_clear();
-        wl.locked_surface = ls;
         struct zwp_locked_pointer_v1 *lp = zwp_pointer_constraints_v1_lock_pointer(wl_cb_wrap(wl.constraints), ls, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
-        __atomic_store_n(&wl.locked, lp, __ATOMIC_RELEASE);
-        zwp_locked_pointer_v1_add_listener(lp, &locked_listener, NULL);
-        wl_mark_flush();
+        if (lp) {
+            pw.lock_ww = lw; pw.lock_vk = l_vk; pw.hint_ww = NULL; pw.hint_sent = false; pw.hint_vk_pending = false;
+            lock_hint_clear();
+            wl.locked_surface = ls;
+            __atomic_store_n(&wl.locked, lp, __ATOMIC_RELEASE);
+            zwp_locked_pointer_v1_add_listener(lp, &locked_listener, NULL);
+            wl_mark_flush();
+        }
     }
     if (cs && !wl.confined) {
-        struct wl_region *r = NULL;
-        if (has_rgn) { r = wl_compositor_create_region(wl.compositor); wl_region_add(r, rgn[0], rgn[1], rgn[2] - rgn[0], rgn[3] - rgn[1]); }
-        wl.confined_surface = cs; wl.confined_has_rgn = has_rgn; memcpy(wl.confined_rgn, rgn, sizeof rgn);
-        wl.confined = zwp_pointer_constraints_v1_confine_pointer(wl.constraints, cs, wl.pointer, r, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
-        if (r) wl_region_destroy(r);
-        wl_mark_flush();
+        struct wl_region *r = (has_rgn && wl.compositor) ? wl_compositor_create_region(wl.compositor) : NULL;
+        if (!has_rgn || r) {
+            if (r) wl_region_add(r, rgn[0], rgn[1], rgn[2] - rgn[0], rgn[3] - rgn[1]);
+            wl.confined = zwp_pointer_constraints_v1_confine_pointer(wl.constraints, cs, wl.pointer, r, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+            if (r) wl_region_destroy(r);
+            if (wl.confined) {
+                wl.confined_surface = cs; wl.confined_has_rgn = has_rgn; memcpy(wl.confined_rgn, rgn, sizeof rgn);
+                wl_mark_flush();
+            }
+        }
     }
     tt_wl_unlock();
 }
@@ -1295,6 +1306,7 @@ void tt_wl::ensure_text_input(void)
 {
     if (wl.text_input || !wl.ti_mgr || !wl.seat) return;
     wl.text_input = zwp_text_input_manager_v3_get_text_input(wl.ti_mgr, wl.seat);
+    if (!wl.text_input) return;
     zwp_text_input_v3_add_listener(wl.text_input, &ti_listener, NULL);
     wl_mark_flush();
 }
@@ -1682,5 +1694,63 @@ void tt_wl::touch_tablet_forget(struct tt_wl_window *ww)
 {
     for (wl_touch_slot &s : touch_slots) if (s.ww == ww) s.ww = NULL;
     for (wl_tablet_tool_state *st : tablet_tools) if (st->ww == ww) { st->ww = NULL; st->in_range = false; st->in_contact = false; }
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H15A-7 wayland_input warp_send/constraint/text_input NULL proxy guards. */
+int tt_wl_h15a_input_test(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    if (!ww || !ww->surface) return 0;
+    int ok = 1;
+    tt_wl_lock();
+    tt_wl_h15a_fail_proxy = true;
+    /* warp_send: must return false without pushing to pw.fifo or incrementing pw.pending */
+    struct wp_pointer_warp_v1 *saved_mgr = pw.mgr;
+    struct wl_pointer *saved_ptr = wl.pointer;
+    struct tt_wl_window *saved_pf = wl.pointer_focus;
+    uint32_t saved_ps = wl.pointer_serial;
+    bool saved_shown = ww->shown, saved_cfg = ww->configured;
+    if (!pw.mgr) pw.mgr = (struct wp_pointer_warp_v1 *)(uintptr_t)0x1;
+    if (!wl.pointer) wl.pointer = (struct wl_pointer *)(uintptr_t)0x1;
+    size_t fifo_before = pw.fifo.size();
+    int pend_before = __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE);
+    wl.pointer_focus = ww;
+    wl.pointer_serial = 1;
+    ww->shown = true; ww->configured = true;
+    bool ws = warp_send(ww, 10, 10);
+    if (ws || pw.fifo.size() != fifo_before || __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE) != pend_before)
+        ok = 0;
+    pw.mgr = saved_mgr;
+    wl.pointer = saved_ptr;
+    wl.pointer_focus = saved_pf;
+    wl.pointer_serial = saved_ps;
+    ww->shown = saved_shown; ww->configured = saved_cfg;
+    tt_wl_h15a_fail_proxy = false;
+    /* update_constraint with NULL wl.compositor + has_rgn must not crash */
+    if (wl.constraints && wl.pointer) {
+        struct wl_compositor *saved_comp = wl.compositor;
+        struct tt_wl_window *saved_cw = wl.confine_ww;
+        struct tt_wl_window *saved_kf = wl.keyboard_focus;
+        bool saved_cr = wl.confine_has_rect;
+        int saved_rect[4];
+        memcpy(saved_rect, wl.confine_rect, sizeof saved_rect);
+        wl.compositor = NULL;
+        wl.keyboard_focus = ww;
+        wl.confine_ww = ww;
+        wl.confine_has_rect = true;
+        wl.confine_rect[0] = 0; wl.confine_rect[1] = 0; wl.confine_rect[2] = 32; wl.confine_rect[3] = 32;
+        tt_wl_unlock();
+        update_constraint();
+        tt_wl_lock();
+        if (wl.confined != NULL) ok = 0;
+        wl.compositor = saved_comp;
+        wl.confine_ww = saved_cw;
+        wl.keyboard_focus = saved_kf;
+        wl.confine_has_rect = saved_cr;
+        memcpy(wl.confine_rect, saved_rect, sizeof saved_rect);
+    }
+    tt_wl_unlock();
+    return ok;
 }
 

@@ -427,10 +427,13 @@ void tt_wl::embeds_detach(struct wl_surface *s)
 struct tt_wl_embed *tt_wl_embed_create(void)
 {
     if (!tt_wl_available() || !wl.compositor || !wl.subcompositor) return NULL;
-    struct tt_wl_embed *e = new tt_wl_embed();
+    struct tt_wl_embed *e = new (std::nothrow) tt_wl_embed();
+    if (!e) return NULL;
     tt_wl_lock();
     e->surface = wl_compositor_create_surface(wl.compositor);
+    if (!e->surface) { tt_wl_unlock(); delete e; return NULL; }
     struct wl_region *none = wl_compositor_create_region(wl.compositor);   /* the toplevel takes the pointer */
+    if (!none) { wl_surface_destroy(e->surface); tt_wl_unlock(); delete e; return NULL; }
     wl_surface_set_input_region(e->surface, none);
     wl_region_destroy(none);
     if (wl.viewporter) e->vp = wp_viewporter_get_viewport(wl.viewporter, e->surface);
@@ -536,17 +539,20 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
      * is to be seen: with a role on a mapped parent it would be shown) */
     if (on && (!e->parent || e->parent_serial != ww->surf_serial) && (want || !e->kept)) {
         embed_unmap(e);
-        if (e->sub) wl_subsurface_destroy(e->sub);
+        if (e->sub) { wl_subsurface_destroy(e->sub); e->sub = NULL; }
+        e->parent = NULL; e->parent_serial = 0;
         e->sub = wl_subcompositor_get_subsurface(wl.subcompositor, e->surface, ww->surface);
-        wl_subsurface_set_desync(e->sub);
-        if (ww->vk_surface) wl_subsurface_place_above(e->sub, top_content(ww));
-        e->parent = ww->surface; e->parent_serial = ww->surf_serial;
-        e->px = e->py = INT_MIN;
-        static unsigned gens;
-        e->gen = ++gens;
-        e->above_gen = 0;
+        if (e->sub) {
+            wl_subsurface_set_desync(e->sub);
+            if (ww->vk_surface) wl_subsurface_place_above(e->sub, top_content(ww));
+            e->parent = ww->surface; e->parent_serial = ww->surf_serial;
+            e->px = e->py = INT_MIN;
+            static unsigned gens;
+            e->gen = ++gens;
+            e->above_gen = 0;
+        }
     }
-    e->placed = on;
+    e->placed = on && e->sub != NULL;
     if (on && e->sub) {
         int x = e->ox + (int)lround((pos.left + vis.left) * e->sx), y = e->oy + (int)lround((pos.top + vis.top) * e->sy);
         bool moved = x != e->px || y != e->py;
@@ -590,6 +596,7 @@ bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top, struct tt_wl_embed
 bool tt_wl_embed_placed(struct tt_wl_embed *e) { if (!e) return false; tt_wl_lock(); bool p = e->placed; tt_wl_unlock(); return p; }
 unsigned tt_wl_embed_reshown(struct tt_wl_embed *e) { if (!e) return 0; tt_wl_lock(); unsigned n = e->reshown; tt_wl_unlock(); return n; }
 int tt_wl_test_cursor_idc(void) { tt_wl_lock(); int i = wl.cursor_idc; tt_wl_unlock(); return i; }
+static bool h15a_fail_remote_frame;
 bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
 {
     if (!e || !b || !wl.ok || !e->surface) return false;
@@ -616,7 +623,10 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     embed_view(e, true);
     /* Create wl_surface_frame AFTER before_attach so any opaque->alpha intermediate commit does not consume it. */
     struct wl_callback *cb = frame_done ? wl_surface_frame(wl_cb_wrap(e->surface)) : NULL;
-    if (frame_done && !cb) {
+    remote_frame *rf = (cb && !__builtin_expect(h15a_fail_remote_frame, 0)) ? new (std::nothrow) remote_frame{ frame_done, data } : NULL;
+    if (frame_done && (!cb || !rf)) {
+        if (cb) wl_callback_destroy(cb);
+        delete rf;
         bool detached = was || e->kept;
         if (detached) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
         e->mapped = false; e->buf = NULL; e->kept = false;
@@ -635,11 +645,7 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     if (damage && d.right > d.left && d.bottom > d.top && bw == obw && bh == obh && was)
         wl_surface_damage_buffer(e->surface, d.left, d.top, d.right - d.left, d.bottom - d.top);
     else wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
-    if (cb) {
-        if (auto *rf = new (std::nothrow) remote_frame{ frame_done, data })
-            wl_callback_add_listener(cb, &remote_frame_listener, rf);
-        else wl_callback_destroy(cb);
-    }
+    if (cb) wl_callback_add_listener(cb, &remote_frame_listener, rf);
     bool told = false;
     if (f && f->shown && wl.presentation) {
         struct wp_presentation_feedback *pfb = wp_presentation_feedback(wl_cb_wrap(wl.presentation), e->surface);
@@ -740,5 +746,37 @@ int tt_wl_h14a_foreign_test(HWND h)
         if (live) tt_wl_embed_destroy(live);
     }
     return bits;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H15A-3 remote_frame OOM rollback in tt_wl_embed_present. */
+int tt_wl_h15a_foreign_test(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    struct tt_wl_embed *live = ww ? tt_wl_embed_create() : NULL;
+    if (!live) return 0;
+    int ok = 0;
+    int mfd = memfd_create("h15a3-emb", MFD_CLOEXEC);
+    if (mfd >= 0 && tt_fd_fill(mfd, 4096)) {
+        auto noop_done = +[](void *) {};
+        struct wl_buffer *b = tt_wl_shm_create(mfd, 16, 16, 64, WL_SHM_FORMAT_XRGB8888, noop_done, NULL);
+        if (b) {
+            tt_wl_lock();
+            live->placed = true;
+            live->pos = { 0, 0, 16, 16 }; live->vis = { 0, 0, 16, 16 };
+            live->sx = 1.0; live->sy = 1.0;
+            h15a_fail_remote_frame = true;
+            tt_wl_unlock();
+            bool pres_ok = tt_wl_embed_present(live, b, 16, 16, NULL, noop_done, NULL, NULL);
+            tt_wl_lock();
+            h15a_fail_remote_frame = false;
+            if (!pres_ok && !live->mapped && live->buf == NULL) ok = 1;
+            tt_wl_unlock();
+            tt_wl_buffer_destroy(b);
+        }
+    }
+    if (mfd >= 0) close(mfd);
+    tt_wl_embed_destroy(live);
+    return ok;
 }
 

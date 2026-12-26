@@ -2078,6 +2078,7 @@ wayland_tests() {  # compositor-label
         run "d3d12clear (Titania's own VKD3D-Proton, the default)" "D3D12 OK" env -u TITANIA_DLL_PATH -u TITANIA_BUNDLED ../titania d3d12clear.exe 120
     fi
     run "test_h14a_vkwl_1440 on Wayland (Hunt-14 P1A: H14A-7 probe_x/opaque_state defaults, H14A-8 present_surface alpha/pend_seq, H14A-9 Wayland proxy & before_attach)" "TEST_H14A_VKWL_WESTON_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h14a_vkwl_1440.exe --weston
+    run "test_h15a_vkwl_1440 on Wayland (Hunt-15 P1A: H15A-2 fix_extent race, H15A-3 embed remote_frame OOM, H15A-7 Wayland NULL proxy guards)" "TEST_H15A_VKWL_WESTON_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h15a_vkwl_1440.exe --weston
 }
 #@ wayland
 
@@ -7006,6 +7007,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
     if s is p[0]: c, _ = s.accept(); c.sendall(p[1] + p[2]); p[3].append(c)
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR="$D/in" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h15d_input_1440.exe "$D"; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 run "test_h15e_ldr_1440 (Hunt-15 P3A Core Loader/Kernel32: H15E-6 LdrResFindResourceDirectory, H15E-7 CompareStringOrdinal len==0, H15E-8 LdrUnlockLoaderLock nested/atomic, H15E-9 tls_register backfill_oom rollback)" "TEST_H15E_LDR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_TLS_BACKFILL_OOM=h15e_tls_oom prlimit --core=1 ../titania test_h15e_ldr_1440.exe
+run "test_h15a_vkwl_1440 (Hunt-15 P1A DXCore/Vulkan/D3DKMT: H15A-1 GetAdapterByLuid race, H15A-4 calibrated_timestamps TOCTOU, H15A-5 ext_append_cloned_pnext checks, H15A-6 vkCreateInstance reset, H15A-8 d3dkmt no double close)" "TEST_H15A_VKWL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 ../titania test_h15a_vkwl_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

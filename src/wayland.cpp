@@ -642,14 +642,19 @@ static void fb_presented(void *d, struct wp_presentation_feedback *f, uint32_t s
 static void fb_discarded(void *d, struct wp_presentation_feedback *f) { fb_finish((pres_req *)d, f, false); }
 static const struct wp_presentation_feedback_listener fb_listener = { fb_sync_output, fb_presented, fb_discarded };
 /* under the lock, before the commit it is for */
+bool tt_wl_h15a_fail_proxy;
 void tt_wl::pres_request(struct tt_wl_window *ww, bool content)
 {
     struct wl_surface *s = content ? top_content(ww) : ww->surface;   /* content: the presenting one (bug 282) */
     pres_req *&cur = content ? ww->fb_content : ww->fb_main;
     if (!wl.presentation || !s || cur) return;
+    struct wp_presentation_feedback *pfb = __builtin_expect(tt_wl_h15a_fail_proxy, 0) ? NULL : wp_presentation_feedback(wl_cb_wrap(wl.presentation), s);
+    if (!pfb) return;
+    pres_req *req = new (std::nothrow) pres_req{ ww, content, NULL, s };
+    if (!req) { wp_presentation_feedback_destroy(pfb); return; }
     if (content) pres_defer_remove(ww);
-    cur = new pres_req{ ww, content, NULL, s };
-    wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_cb_wrap(wl.presentation), s), &fb_listener, cur);
+    cur = req;
+    wp_presentation_feedback_add_listener(pfb, &fb_listener, cur);
 }
 
 /* ------------------------------------------------------------------ commit pacing (pace.cpp) */
@@ -698,6 +703,13 @@ bool tt_wl::pace_commit(struct tt_wl_window *ww)
     if (!ww->fifo && !ww->timer) return false;
     unsigned modes = wl.pace_modes & ((ww->fifo ? TT_PACE_FIFO : 0) | (ww->timer ? TT_PACE_TIME : 0));
     if (!modes && !wl.pace_track) return false;
+    if (!wl.presentation || !ww->surface) return false;
+    struct wp_presentation_feedback *pfb = __builtin_expect(tt_wl_h15a_fail_proxy, 0) ? NULL : wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->surface);
+    if (!pfb) return false;
+    pace_req *r = pace_req_pool;
+    if (r) { pace_req_pool = r->next; pace_req_pool_n--; }
+    else r = new (std::nothrow) pace_req{};
+    if (!r) { wp_presentation_feedback_destroy(pfb); return false; }
     int mon = mon_index(ww->out_last);
     int64_t now = tt_vblank_now();
     tt_vblank_info v;
@@ -717,12 +729,9 @@ bool tt_wl::pace_commit(struct tt_wl_window *ww)
         else plan.target_ns = 0;
     }
     bool waits = plan.wait && ww->fifo && (modes & TT_PACE_FIFO);
-    pace_req *r = pace_req_pool;
-    if (r) { pace_req_pool = r->next; pace_req_pool_n--; }
-    else r = new pace_req{};
     *r = { ww, plan.epoch, ww->pace_gen, now, (waits ? 1 : 0) | (plan.target_ns ? 2 : 0), NULL, nullptr };
     if (r->flags) ww->pace_waiting++;
-    wp_presentation_feedback_add_listener(wp_presentation_feedback(wl_cb_wrap(wl.presentation), ww->surface), &pace_listener, r);
+    wp_presentation_feedback_add_listener(pfb, &pace_listener, r);
     return true;
 }
 /* under the lock: the pacing objects of a new toplevel surface */
@@ -1545,9 +1554,9 @@ void tt_wl::sync_idle_inhibit_locked(void)
         wl_mark_flush();
     }
     if (target) {
-        wl.inhibit_surface = target;
         wl.idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(wl.idle_mgr, target);
-        wl_mark_flush();
+        wl.inhibit_surface = wl.idle_inhibitor ? target : NULL;
+        if (wl.idle_inhibitor) wl_mark_flush();
     }
 }
 
@@ -1566,4 +1575,37 @@ void *tt_wl_display(void)
     if (!tt_wl_available()) return NULL;
     __atomic_store_n(&wl_display_shared, 1u, __ATOMIC_RELEASE);
     return wl.display;
+}
+
+/* Test hook (TITANIA_TEST_HOOKS=1): H15A-7 pace_commit & pres_request NULL feedback guards. */
+int tt_wl_h15a_disconnect_test(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    struct tt_wl_window *ww = w ? __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE) : NULL;
+    if (!ww || !ww->surface) return 0;
+    int ok = 1;
+    tt_wl_lock();
+    tt_wl_h15a_fail_proxy = true;
+    struct wp_presentation *saved_pres = wl.presentation;
+    if (!wl.presentation) wl.presentation = (struct wp_presentation *)(uintptr_t)0x1;
+    pres_req *saved_fb = ww->fb_main;
+    ww->fb_main = NULL;
+    pres_request(ww, false);
+    if (ww->fb_main != NULL) ok = 0;
+    ww->fb_main = saved_fb;
+
+    int before_wait = ww->pace_waiting;
+    int32_t before_out = ww->pace.outstanding;
+    struct wp_fifo_v1 *saved_fifo = ww->fifo;
+    bool saved_track = wl.pace_track;
+    wl.pace_track = true;
+    if (!ww->fifo) ww->fifo = (struct wp_fifo_v1 *)(uintptr_t)0x1;
+    bool pc = pace_commit(ww);
+    if (pc || ww->pace_waiting != before_wait || ww->pace.outstanding != before_out) ok = 0;
+    ww->fifo = saved_fifo;
+    wl.pace_track = saved_track;
+    wl.presentation = saved_pres;
+    tt_wl_h15a_fail_proxy = false;
+    tt_wl_unlock();
+    return ok;
 }
