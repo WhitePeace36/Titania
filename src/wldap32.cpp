@@ -1078,11 +1078,10 @@ struct UnwindSessionRef {
                 if (ls->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
                     session_destroy_final(ls, /*flush_tls=*/false);
             }
-        }, true) {}
+        }, false) {}
     __attribute__((always_inline)) ~UnwindSessionRef()
     {
         if (s) {
-            tt::NoSuspend ns;
             undo.end();
             s.reset();
         }
@@ -4687,7 +4686,7 @@ static ULONG do_start_tls(LDAP_ *ld, ULONG *srv_ret, LDAPMessage_ **result, cons
     SSL_CTX *new_ctx = nullptr;
     SSL *new_ssl = nullptr;
     {
-        tt::UnwindUndo msg_undo(msg, [](void *p) { free_ldap_msg_chain_tracked((LDAPMessage_ *)p, /*plain=*/true); }, true);
+        tt::UnwindUndo msg_undo(msg, [](void *p) { free_ldap_msg_chain_tracked((LDAPMessage_ *)p); }, false);
         tt::UnwindUndo fd_undo((void *)(intptr_t)(dup_fd + 1), [](void *p) {
             int f = (int)(intptr_t)p - 1;
             if (f >= 0) close(f);

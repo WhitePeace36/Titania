@@ -14,6 +14,7 @@
 #include "util/host_clock.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/random.h"
 #include "util/url_pct.h"
 unsigned tt_tls_trust_generation(void);                                                                  /* src/crypt32.cpp */
@@ -983,6 +984,11 @@ struct HostSlots {
         pthread_mutex_lock(&mu);
         pthread_cond_broadcast(&cv);
         pthread_mutex_unlock(&mu);
+    }
+    void wake_plain()
+    {
+        tt::PlainLock l(mu);
+        pthread_cond_broadcast(&cv);
     }
 };
 HostSlots &host_slots() { static HostSlots *p = new HostSlots; return *p; }
@@ -2824,6 +2830,15 @@ void tt_http_cancel(tt_http_req *r)
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     host_slots().wake();
+}
+void tt_http_cancel_plain(tt_http_req *r)
+{
+    {
+        tt::PlainLock l(r->mu);
+        if (r->started && !r->done) cancel_locked(r);
+        pthread_cond_broadcast(&r->cv);
+    }
+    host_slots().wake_plain();
 }
 void tt_http_stop(tt_http_req *r)
 {

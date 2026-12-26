@@ -1070,18 +1070,18 @@ struct MonProtSink final : IInternetProtocolSink_m {
         struct ReadGuard { MonProtSink *sink; pid_t tid; };
         auto *rg = new (std::nothrow) ReadGuard{ this, tt_current()->tid };
         if (!rg) return E_OUTOFMEMORY;
+        tt::UnwindUndo rel_u(nullptr, [](void *x) {
+            if (x) static_cast<MonProtSink *>(x)->Release();
+        }, /*at_end=*/false);
         tt::UnwindUndo rd_u(nullptr, [](void *x) {
             if (!x) return;
             auto *g = static_cast<ReadGuard *>(x);
             MonProtSink *s = g->sink;
             pid_t tid = g->tid;
             delete g;
-            {
-                tt::PlainLock lk(s->mu_);
-                s->readers_.leave(tid);
-                if (s->readers_.idle() && s->detaching_) pthread_cond_broadcast(&s->cv_);
-            }
-            if (!tt_unwind_ending) s->Release();
+            tt::PlainLock lk(s->mu_);
+            s->readers_.leave(tid);
+            if (s->readers_.idle() && s->detaching_) pthread_cond_broadcast(&s->cv_);
         }, /*at_end=*/true);
         IInternetProtocolEx_m *p = nullptr;
         pthread_mutex_lock(&mu_);
@@ -1089,6 +1089,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
             p = proto_;
             AddRef();
             readers_.enter();
+            rel_u.held(this);
             rd_u.held(rg);
         }
         pthread_mutex_unlock(&mu_);
@@ -1117,6 +1118,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         rd_u.end();
         pthread_mutex_unlock(&mu_);
         delete rg;
+        rel_u.end();
         Release();
         return S_OK;
     }
@@ -6791,18 +6793,19 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
 
         if (state == HSTATE_SEND_STREAM) {
             if (pstm) {
+                tt::UnwindUndo rel_u(nullptr, [](void *x) {
+                    if (x) static_cast<ProtocolObj *>(x)->inner_release();
+                }, /*at_end=*/false);
                 tt::UnwindUndo post_u(nullptr, [](void *x) {
                     if (!x) return;
                     auto *self = static_cast<ProtocolObj *>(x);
-                    {
-                        tt::PlainLock lk(self->mu_);
-                        self->http_post_stream_done_ = true;
-                        pthread_cond_broadcast(&self->cv_);
-                    }
-                    if (!tt_unwind_ending) self->inner_release();
+                    tt::PlainLock lk(self->mu_);
+                    self->http_post_stream_done_ = true;
+                    pthread_cond_broadcast(&self->cv_);
                 }, /*at_end=*/true);
                 pthread_mutex_lock(&mu_);
                 inner_addref();
+                rel_u.held(this);
                 post_u.held(this);
                 pthread_mutex_unlock(&mu_);
 
@@ -6827,6 +6830,7 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
                 pthread_cond_broadcast(&cv_);
                 post_u.end();
                 pthread_mutex_unlock(&mu_);
+                rel_u.end();
                 inner_release();
                 if (body) refs.undo(body);
                 if (buf) refs.undo(buf);

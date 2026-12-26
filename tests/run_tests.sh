@@ -7353,6 +7353,7 @@ run "test_fcap_pepdb_1440 (File-Size Cap Siblings: SIB-FCAP-4/6/7/9/10/12 dbghel
 run "test_h16_sib_p127_1440 (Hunt-16 Sibling Pack P127: SIB-H16IO-3/5/9/17/18/19/23, SIB-H16CB2-2/14, H16P-1/2, iocp/ws2_32)" "TEST_H16_SIB_P127_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_sib_p127_1440.exe
 run "test_h17_medaud_1440 (Hunt-17 Media & Audio P1s: H17C-1/2/3/7/8/9/10, SIB-H17AE-13/15)" "TEST_H17_MEDAUD_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_medaud_1440.exe
 run "test_h17_netvk_1440 (Hunt-17 P3B Networking & Vulkan Handle-Resurrection: H17F-1..9/11, SIB-H17HR-3/4/8/10)" "TEST_H17_NETVK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_netvk_1440.exe
+run "test_h17_aemed_1440 (Hunt-17 H17S-ATEND media/HTTP/web/tt_heap_free + H17G-7/SIB-H16CB2-15/19 guest staging)" "TEST_H17_AEMED_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 prlimit --core=1 ../titania test_h17_aemed_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

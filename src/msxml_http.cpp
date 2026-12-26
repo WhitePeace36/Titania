@@ -20,6 +20,7 @@
 #include "util/unwind_undo.h"
 #include "util/call_refs.h"
 #include "util/plain_lock.h"
+#include "util/nosuspend.h"
 #include <limits.h>
 #include <memory>
 #include <string>
@@ -36,6 +37,7 @@ using tt::IUnknown;
 
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* user32.cpp: safe on native threads */
 extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
+void tt_http_cancel_plain(tt_http_req *r);  /* http.cpp: plain-lock cancel for at_end=true unwinds */
 
 /* msxml.cpp: a DOMDocument (IDispatch) of msxml version 3, 4 or 6 loaded from response bytes; S_FALSE when they do not parse */
 HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, int version, IDispatch **out);
@@ -984,8 +986,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             HttpRequest *self;
             tt_http_req *req;
             unsigned gen;
+            bool cleared;
         };
-        auto *sg = new (std::nothrow) SyncSendGuard{ this, r, g };
+        auto *sg = new (std::nothrow) SyncSendGuard{ this, r, g, false };
         if (!sg) {
             {
                 tt::ScopedLock l(mu);
@@ -995,9 +998,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             delete r;
             return E_OUTOFMEMORY;
         }
-        tt::UnwindUndo send_undo(sg, [](void *p) {
+        tt::UnwindUndo send_end_undo(sg, [](void *p) {
             auto *s = static_cast<SyncSendGuard *>(p);
-            {
+            if (!s->cleared) {
                 tt::PlainLock l(s->self->mu);
                 if (s->self->gen == s->gen) {
                     s->self->cur = NULL;
@@ -1008,14 +1011,31 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     pthread_cond_broadcast(&s->self->done_cv);
                 }
             }
-            if (!tt_unwind_ending) {
-                tt_http_stop(s->req);
-                delete s->req;
-            } else {
-                tt_http_cancel(s->req);
-            }
+            if (tt_unwind_ending && s->req) tt_http_cancel_plain(s->req);
             delete s;
         }, /*at_end=*/true);
+        tt::UnwindUndo send_stop_undo(sg, [](void *p) {
+            auto *s = static_cast<SyncSendGuard *>(p);
+            {
+                tt::ScopedLock l(s->self->mu);
+                if (s->self->gen == s->gen) {
+                    s->self->cur = NULL;
+                    s->self->xfer_done = true;
+                    s->self->completed = false;
+                    s->self->state = UNINITIALIZED;
+                    s->self->body = tt::TryBuf();
+                    pthread_cond_broadcast(&s->self->done_cv);
+                }
+                s->cleared = true;
+            }
+            if (s->req) {
+                tt_http_stop(s->req);
+                tt::NoSuspend ns;
+                tt_http_req *req = s->req;
+                s->req = nullptr;
+                delete req;
+            }
+        }, /*at_end=*/false);
 
         /* synchronous: abort() or open() from another thread (or a callback) cancels the transfer through
          * `cur` and bumps the generation; nothing of this request is stored after that */
@@ -1035,7 +1055,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             tt::ScopedLock l(mu);
             if (live() && hr >= 0) body.swap(rdata);
         }
-        send_undo.end();
+        send_stop_undo.end();
+        send_end_undo.end();
         delete sg;
         bool mine;
         {

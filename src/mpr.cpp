@@ -2341,7 +2341,7 @@ static WINAPI UINT tt_WNetEnumCachedPasswords(LPSTR pbPrefix, WORD cbPrefix, BYT
         }
     }
 
-    tt::UnwindUndo undo(state, [](void *p) { delete static_cast<EnumPwState *>(p); }, true);
+    tt::UnwindUndo undo(state, [](void *p) { delete static_cast<EnumPwState *>(p); }, false);
     BYTE idx = 0;
     for (auto &e : state->snap) {
         size_t total = offsetof(PASSWORD_CACHE_ENTRY_, abResource) + e.res.size() + e.pw.size();

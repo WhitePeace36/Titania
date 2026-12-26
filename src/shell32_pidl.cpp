@@ -892,33 +892,36 @@ public:
         pr = props_;
         if (pr) pr->pin();
         pthread_mutex_unlock(&mu_);
+        GUID iid_ps = IID_IPropertyStore_s32;
+        GUID iid_si2 = IID_IShellItem2_s32;
+        GUID iid_si = IID_IShellItem_s32;
         if (pr) {
             tt::CallRefs refs;
             refs.hold(pr, [](void *x) { static_cast<UnkBox *>(x)->unpin(); });
             IPropertyStore_s32 *src_ps = nullptr;
             HRESULT qhr = E_NOINTERFACE;
-            if (tt_probe_com_iface(pr->ptr, 3, true)) { tt::AppCall app; qhr = pr->ptr->QueryInterface(IID_IPropertyStore_s32, (void **)&src_ps); }
+            if (tt_probe_com_iface(pr->ptr, 3, true)) { tt::AppCall app; qhr = pr->ptr->QueryInterface(iid_ps, (void **)&src_ps); }
             if (qhr >= 0 && src_ps) {
                 refs.hold(src_ps, rel_com_safe);
                 if (tt_probe_com_iface(src_ps, 8, true)) {
                     IShellItem2_s32 *si2 = nullptr;
-                    { tt::AppCall app; qhr = static_cast<tt::IUnknown *>(psiSource)->QueryInterface(IID_IShellItem2_s32, (void **)&si2); }
+                    { tt::AppCall app; qhr = static_cast<tt::IUnknown *>(psiSource)->QueryInterface(iid_si2, (void **)&si2); }
                     if (qhr >= 0 && si2) {
                         refs.hold(si2, rel_com_safe);
                         if (tt_probe_com_iface(si2, 9, true)) {
                             IPropertyStore_s32 *dst_ps = nullptr;
-                            { tt::AppCall app; qhr = si2->GetPropertyStore(2 /* GPS_READWRITE */, IID_IPropertyStore_s32, (void **)&dst_ps); }
+                            { tt::AppCall app; qhr = si2->GetPropertyStore(2 /* GPS_READWRITE */, iid_ps, (void **)&dst_ps); }
                             if (qhr >= 0 && dst_ps) {
                                 refs.hold(dst_ps, rel_com_safe);
                                 if (tt_probe_com_iface(dst_ps, 8, true)) {
                                     DWORD cnt = 0;
                                     { tt::AppCall app; (void)src_ps->GetCount(&cnt); }
-                                    auto *pv = new (std::nothrow) PROPVARIANT{};
+                                    auto *pv = (PROPVARIANT *)tt_heap_alloc(sizeof(PROPVARIANT), true);
                                     if (pv) {
                                         refs.hold(pv, [](void *x) {
                                             auto *v = static_cast<PROPVARIANT *>(x);
                                             clear_propvar(v);
-                                            delete v;
+                                            tt_heap_free(v);
                                         });
                                         for (DWORD i = 0; i < cnt && i < 256; i++) {
                                             PROPERTYKEY k{};
@@ -943,7 +946,7 @@ public:
             }
         }
         tt::AppCall app;
-        return static_cast<tt::IUnknown *>(psiSource)->QueryInterface(IID_IShellItem_s32, p);
+        return static_cast<tt::IUnknown *>(psiSource)->QueryInterface(iid_si, p);
     }
     HRESULT WINAPI GetDefaultDestinationName(void *psiSource, void *, WCHAR **p) override
     {
@@ -1704,7 +1707,8 @@ public:
             tt::UnwindUndo undo_self(this, [](void *x) { static_cast<ShellItemArrayImpl *>(x)->Release(); });
             IShellItem2_s32 *si2 = nullptr;
             HRESULT hr = E_NOINTERFACE;
-            { tt::AppCall app; hr = items_[0]->QueryInterface(IID_IShellItem2_s32, (void **)&si2); }
+            GUID iid_si2 = IID_IShellItem2_s32;
+            { tt::AppCall app; hr = items_[0]->QueryInterface(iid_si2, (void **)&si2); }
             if (hr >= 0 && si2) {
                 if (!tt_probe_com_iface(si2, 9, true)) {
                     tt::com_release_safe(si2);
@@ -1894,9 +1898,19 @@ public:
         }
         if (!mcopy.hGlobal || !tt_probe_com_iface(mcopy.hGlobal, 5, true)) return E_INVALIDARG;
         auto *stm = static_cast<IStream_s32 *>(mcopy.hGlobal);
+        size_t out_sz = out.size();
+        void *gbuf = tt_heap_alloc(out_sz ? out_sz : 1, false);
+        if (!gbuf) return E_OUTOFMEMORY;
+        if (out_sz) memcpy(gbuf, out.data(), out_sz);
+        out.clear();
+        out.shrink_to_fit();
+        tt::UnwindUndo gbuf_u(gbuf, [](void *p) { tt_heap_free(p); }, false);
         ULONG written = 0;
-        tt::AppCall app;
-        return stm->Write(out.data(), (ULONG)out.size(), &written);
+        HRESULT hr;
+        { tt::AppCall app; hr = stm->Write(gbuf, (ULONG)out_sz, &written); }
+        gbuf_u.end();
+        tt_heap_free(gbuf);
+        return hr;
     }
     HRESULT WINAPI QueryGetData(FORMATETC_s32 *fmt) override
     {
@@ -2822,7 +2836,8 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
     if (!tt_probe_com_iface(obj, 3, true)) return E_NOINTERFACE;
     IPersistIDList_s32 *pid = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IPersistIDList_s32, (void **)&pid); }
+    GUID iid_pid = IID_IPersistIDList_s32;
+    { tt::AppCall app; qhr = obj->QueryInterface(iid_pid, (void **)&pid); }
     if (qhr >= 0 && pid) {
         if (tt_probe_com_iface(pid, 6, true)) {
             HRESULT hr;
@@ -2838,7 +2853,8 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
         }
     }
     IPersistFolder2_s32 *pf = nullptr;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IPersistFolder2_s32, (void **)&pf); }
+    GUID iid_pf = IID_IPersistFolder2_s32;
+    { tt::AppCall app; qhr = obj->QueryInterface(iid_pf, (void **)&pf); }
     if (qhr >= 0 && pf) {
         if (tt_probe_com_iface(pf, 6, true)) {
             HRESULT hr;
@@ -2854,7 +2870,8 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
         }
     }
     IDataObject_s32 *d = nullptr;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IDataObject_s32, (void **)&d); }
+    GUID iid_do = IID_IDataObject_s32;
+    { tt::AppCall app; qhr = obj->QueryInterface(iid_do, (void **)&d); }
     if (qhr >= 0 && d) {
         auto *items = new (std::nothrow) std::vector<IShellItem_s32 *>();
         if (!items) { tt::com_release_safe(d); return E_OUTOFMEMORY; }
@@ -2877,7 +2894,8 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
         return hr;
     }
     IParentAndItem_s32 *pai = nullptr;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IParentAndItem_s32, (void **)&pai); }
+    GUID iid_pai = IID_IParentAndItem_s32;
+    { tt::AppCall app; qhr = obj->QueryInterface(iid_pai, (void **)&pai); }
     if (qhr >= 0 && pai) {
         if (tt_probe_com_iface(pai, 5, true)) {
             void *p_parent = nullptr, *p_child = nullptr;
@@ -2906,14 +2924,15 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
         }
     }
     IFolderView_s32 *fv = nullptr;
-    { tt::AppCall app; qhr = obj->QueryInterface(IID_IFolderView_s32, (void **)&fv); }
+    GUID iid_fv = IID_IFolderView_s32;
+    { tt::AppCall app; qhr = obj->QueryInterface(iid_fv, (void **)&fv); }
     if (qhr >= 0 && fv) {
         if (tt_probe_com_iface(fv, 6, true)) {
             IPersistFolder2_s32 *fpf = nullptr;
             HRESULT hr;
             {
                 tt::UnwindUndo undo_fv(fv, rel_com_safe);
-                { tt::AppCall app; hr = fv->GetFolder(IID_IPersistFolder2_s32, (void **)&fpf); }
+                { tt::AppCall app; hr = fv->GetFolder(iid_pf, (void **)&fpf); }
                 undo_fv.end();
             }
             tt::com_release_safe(fv);
@@ -2950,7 +2969,8 @@ static WINAPI HRESULT tt_SHCreateItemWithParent(const void *pidlParent, IShellFo
         if (!tt_probe_com_iface(psfParent, 3, true)) return E_INVALIDARG;
         IPersistFolder2_s32 *pf2 = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = psfParent->QueryInterface(IID_IPersistFolder2_s32, (void **)&pf2); }
+        GUID iid_pf2 = IID_IPersistFolder2_s32;
+        { tt::AppCall app; qhr = psfParent->QueryInterface(iid_pf2, (void **)&pf2); }
         if (qhr < 0 || !pf2) return E_NOINTERFACE;
         if (!tt_probe_com_iface(pf2, 6, true)) {
             tt::com_release_safe(pf2);
@@ -3061,7 +3081,8 @@ static WINAPI HRESULT tt_SHGetItemFromObject(tt::IUnknown *punk, const GUID *rii
     void *pidl = nullptr;
     HRESULT hr = E_NOINTERFACE;
     IPersistIDList_s32 *pil = nullptr;
-    { tt::AppCall app; qhr = punk->QueryInterface(IID_IPersistIDList_s32, (void **)&pil); }
+    GUID iid_pil = IID_IPersistIDList_s32;
+    { tt::AppCall app; qhr = punk->QueryInterface(iid_pil, (void **)&pil); }
     if (qhr == S_OK && pil) {
         if (tt_probe_com_iface(pil, 6, true)) {
             {
@@ -3075,7 +3096,8 @@ static WINAPI HRESULT tt_SHGetItemFromObject(tt::IUnknown *punk, const GUID *rii
         }
     } else {
         IPersistFolder2_s32 *pf2 = nullptr;
-        { tt::AppCall app; qhr = punk->QueryInterface(IID_IPersistFolder2_s32, (void **)&pf2); }
+        GUID iid_pf2 = IID_IPersistFolder2_s32;
+        { tt::AppCall app; qhr = punk->QueryInterface(iid_pf2, (void **)&pf2); }
         if (qhr == S_OK && pf2) {
             if (tt_probe_com_iface(pf2, 6, true)) {
                 {

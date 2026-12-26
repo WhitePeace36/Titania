@@ -484,19 +484,30 @@ template <class T> struct SelfPin {
     SelfPin &operator=(const SelfPin &) = delete;
 };
 
+template <class T> void delete_audio_boxes(void *p)
+{
+    delete static_cast<std::vector<AudioComBox<T> *> *>(p);
+}
+
 template <class T> void drain_audio_boxes(void *p)
 {
     auto *v = static_cast<std::vector<AudioComBox<T> *> *>(p);
     if (!v) return;
-    if (tt_unwind_ending) { delete v; return; }
-    tt::UnwindUndo self(v, drain_audio_boxes<T>, true);
+    tt::UnwindUndo self(v, drain_audio_boxes<T>, false);
     while (!v->empty()) {
         AudioComBox<T> *b = v->back();
         v->pop_back();
         b->unpin();
     }
     self.end();
-    delete v;
+}
+
+static WCHAR *audio_stage_u16(const std::u16string &s)
+{
+    size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+    WCHAR *w = (WCHAR *)tt_heap_alloc(bytes, false);
+    if (w) memcpy(w, s.c_str(), bytes);
+    return w;
 }
 
 struct Backend {
@@ -575,8 +586,16 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
             for (auto *x : be.dev_cbs) if (x == c) return true;
             return false;
         };
-        WCHAR *w = id.empty() ? nullptr : tt_u2w(id.c_str(), -1);
-        tt::UnwindUndo w_undo(w, free, true);
+        WCHAR *w = nullptr;
+        if (!id.empty()) {
+            int n = tt_utf8_to_utf16(id.c_str(), -1, nullptr, 0);
+            if (n > 0) {
+                w = (WCHAR *)tt_heap_alloc((size_t)n * sizeof(WCHAR), false);
+                if (w) tt_utf8_to_utf16(id.c_str(), -1, w, n);
+            }
+            if (!w) { cbs_undo.end(); delete cbs; return; }
+        }
+        tt::UnwindUndo w_undo(w, [](void *p) { if (p) tt_heap_free(p); }, false);
         for (auto *c : *cbs) {
             if (!still_registered(c)) continue;
             switch (kind) {
@@ -593,7 +612,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
             }
         }
         w_undo.end();
-        free(w);
+        if (w) tt_heap_free(w);
         cbs_undo.end();
         delete cbs;
     });
@@ -1501,7 +1520,8 @@ template <class F> void session_notify(Session *s, F f)
         tt::UnwindUndo s_undo(s, [](void *p) { session_release(static_cast<Session *>(p)); }, true);
         auto *cbs = new (std::nothrow) std::vector<AudioComBox<IAudioSessionEvents> *>();
         if (!cbs) { s_undo.end(); session_release(s); return; }
-        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionEvents>, true);
+        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioSessionEvents>, true);
+        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioSessionEvents>, false);
         pthread_mutex_lock(&sess_lock);
         cbs->reserve(s->events.size());
         for (auto *b : s->events) { b->pin(); cbs->push_back(b); }
@@ -1509,6 +1529,8 @@ template <class F> void session_notify(Session *s, F f)
         for (auto *b : *cbs) { tt::AppCall app; f(b->p); }
         cbs_undo.end();
         drain_audio_boxes<IAudioSessionEvents>(cbs);
+        cbs_del.end();
+        delete cbs;
         s_undo.end();
         session_release(s);
     })) session_release(s);
@@ -1518,7 +1540,7 @@ void session_volume_changed(Session *s, const GUID *ctx)
     GUID g = ctx ? *ctx : GUID_NULL_;
     float v; bool m;
     { tt::ScopedLock l(sess_lock); v = s->master; m = s->mute; }
-    session_notify(s, [v, m, g](IAudioSessionEvents *c) { c->OnSimpleVolumeChanged(v, m, &g); });
+    session_notify(s, [v, m, g](IAudioSessionEvents *c) { GUID gg = g; c->OnSimpleVolumeChanged(v, m, &gg); });
 }
 
 /* ------------------------------------------------------------------ IAudioClient */
@@ -3309,7 +3331,7 @@ class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
         UINT32 n;
         float v[32];
         { tt::ScopedLock l(sess_lock); n = ch_count_locked(); memcpy(v, s_->chvol, sizeof v); }
-        session_notify(s_, [g, n, v, which](IAudioSessionEvents *c) { float t[32]; memcpy(t, v, sizeof t); c->OnChannelVolumeChanged(n, t, which, &g); });
+        session_notify(s_, [g, n, v, which](IAudioSessionEvents *c) { float t[32]; memcpy(t, v, sizeof t); GUID gg = g; c->OnChannelVolumeChanged(n, t, which, &gg); });
     }
 public:
     explicit ChannelVolume(Session *s, AudioClient *owner = nullptr) : s_(s), owner_(owner) { session_addref(s_); if (owner_) owner_->AddRef(); }
@@ -3566,7 +3588,15 @@ public:
         std::u16string v((const char16_t *)n);
         { tt::ScopedLock l(sess_lock); s_->display = v; }
         GUID g = ctx ? *ctx : GUID_NULL_;
-        session_notify(s_, [v, g](IAudioSessionEvents *c) { c->OnDisplayNameChanged((LPCWSTR)v.c_str(), &g); });
+        session_notify(s_, [v, g](IAudioSessionEvents *c) {
+            WCHAR *gw = audio_stage_u16(v);
+            if (!gw) return;
+            tt::UnwindUndo wu(gw, [](void *p) { tt_heap_free(p); }, false);
+            GUID gg = g;
+            c->OnDisplayNameChanged(gw, &gg);
+            wu.end();
+            tt_heap_free(gw);
+        });
         return S_OK;
     }
     HRESULT WINAPI GetIconPath(LPWSTR *p) override
@@ -3583,7 +3613,15 @@ public:
         std::u16string v((const char16_t *)p);
         { tt::ScopedLock l(sess_lock); s_->icon = v; }
         GUID g = ctx ? *ctx : GUID_NULL_;
-        session_notify(s_, [v, g](IAudioSessionEvents *c) { c->OnIconPathChanged((LPCWSTR)v.c_str(), &g); });
+        session_notify(s_, [v, g](IAudioSessionEvents *c) {
+            WCHAR *gw = audio_stage_u16(v);
+            if (!gw) return;
+            tt::UnwindUndo wu(gw, [](void *p) { tt_heap_free(p); }, false);
+            GUID gg = g;
+            c->OnIconPathChanged(gw, &gg);
+            wu.end();
+            tt_heap_free(gw);
+        });
         return S_OK;
     }
     HRESULT WINAPI GetGroupingParam(GUID *g) override
@@ -3599,7 +3637,7 @@ public:
         if (!gp) return NULL_REF_;
         GUID v = *gp, g = ctx ? *ctx : GUID_NULL_;
         { tt::ScopedLock l(sess_lock); s_->grouping = v; }
-        session_notify(s_, [v, g](IAudioSessionEvents *c) { c->OnGroupingParamChanged(&v, &g); });
+        session_notify(s_, [v, g](IAudioSessionEvents *c) { GUID gv = v, gg = g; c->OnGroupingParamChanged(&gv, &gg); });
         return S_OK;
     }
     HRESULT WINAPI RegisterAudioSessionNotification(IAudioSessionEvents *cb) override
@@ -3799,7 +3837,8 @@ void post_volume_event(Device *d, const GUID &ctx)
     notify_post([d, ctx]() {
         auto *cbs = new (std::nothrow) std::vector<AudioComBox<IAudioEndpointVolumeCallback> *>();
         if (!cbs) return;
-        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioEndpointVolumeCallback>, true);
+        tt::UnwindUndo cbs_del(cbs, delete_audio_boxes<IAudioEndpointVolumeCallback>, true);
+        tt::UnwindUndo cbs_undo(cbs, drain_audio_boxes<IAudioEndpointVolumeCallback>, false);
         pthread_mutex_lock(&be.lock);
         for (auto &p : be.vol_cbs) if (p.first == d) { p.second->pin(); cbs->push_back(p.second); }
         pthread_mutex_unlock(&be.lock);
@@ -3815,6 +3854,8 @@ void post_volume_event(Device *d, const GUID &ctx)
         for (auto *b : *cbs) { tt::AppCall app; b->p->OnNotify(n); }
         cbs_undo.end();
         drain_audio_boxes<IAudioEndpointVolumeCallback>(cbs);
+        cbs_del.end();
+        delete cbs;
     });
 }
 
