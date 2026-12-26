@@ -2510,11 +2510,11 @@ int local_server_pe_bits(const WCHAR *cmd)
     if (tt_utf16_to_utf8(start, (int)n, exe8.data(), need) <= 0) return 0;
     char *unix_path = tt_win_to_unix(exe8.c_str());
     if (!unix_path) return 0;
-    std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
-    if (!hdr) return 0;
     int fd = tt_open_regular_ro(unix_path, nullptr);
     free(unix_path);
     if (fd < 0) return 0;
+    std::unique_ptr<uint8_t[]> hdr(new (std::nothrow) uint8_t[4096]);
+    if (!hdr) { close(fd); return 0; }
     ssize_t r = tt_read_some_fd(fd, hdr.get(), 4096);
     close(fd);
     if (r < 64) return 0;
