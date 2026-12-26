@@ -6594,7 +6594,7 @@ void sync_cache_index_locked(bool initial)
         return;
     }
     int lfd;
-    do { lfd = open((idx + ".lock").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC); } while (lfd < 0 && errno == EINTR);
+    do { lfd = open((idx + ".lock").c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); } while (lfd < 0 && errno == EINTR);
     if (lfd < 0 && errno != ENOENT) return;
     tt::ScopedFlockFd lk(lfd);
     if (lk.fd() >= 0) {

@@ -1409,8 +1409,22 @@ static void test_p138_oom_and_h19c10(void)
     if (ses) InternetCloseHandle(ses);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc >= 2 && strcmp(argv[1], "fifo_init") == 0) {
+        char path[MAX_PATH];
+        if (!CreateUrlCacheEntryA("http://fifo.test/entry", 4, "txt", path, 0)) return 2;
+        FILETIME ft = { 0, 0 };
+        if (!CommitUrlCacheEntryA("http://fifo.test/entry", path, ft, ft, NORMAL_CACHE_ENTRY, NULL, 0, "txt", NULL)) return 3;
+        printf("FIFO_INIT OK\n");
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "fifo_lock") == 0) {
+        DWORD cb = 0;
+        GetUrlCacheEntryInfoA("http://fifo.test/entry", NULL, &cb);
+        printf("TEST_P135_NETODBC_1440 FIFO_LOCK OK\n");
+        return 0;
+    }
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
