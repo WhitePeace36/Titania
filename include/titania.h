@@ -1684,20 +1684,21 @@ void tt_sock_thread_gone(tt_thread *t);   /* TerminateThread/ExitThread: drop it
 void tt_sock_unwound(tt_thread *t, uintptr_t sp);   /* an unwind/longjmp to the frame at sp: Winsock calls below it are gone */
 /* A lock held while the runtime touches program memory or calls the program (the CRT's stream locks). A fault or longjmp
  * that leaves its frame skips the destructor; seh.cpp/seh32.cpp then run drop, as a __finally does on Windows. */
-struct tt_unwind_lock { uintptr_t frame; void *obj; void (*drop)(void *obj); };   /* frame: of the function that holds the lock; bit 0: tt::CallEntry (util/unwind_lock.h) */
+struct tt_unwind_lock { uintptr_t frame; void *obj; void (*drop)(void *obj); uint64_t seq; };   /* frame: of the function that holds the lock; bit 0: tt::CallEntry (util/unwind_lock.h) */
 /* The entries are the thread's own memory: after a jump nobody reports (a C++ throw of mingw's SJLJ kind out of an
  * invalid-parameter handler) an entry outlives its frame. obj therefore is nothing on the stack and is never freed.
  * shortcut: locks nested deeper than the array stay held after a jump (and say so once), more entries when a program nests so deep. */
 struct tt_unwind_list { unsigned n; tt_unwind_lock e[32]; };
 WINAPI void tt_unwind_list_full(void) __attribute__((noinline, cold));   /* process_suspend.cpp */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_unwind_list tt_unwind_locks;   /* msvcrt_io.cpp; outermost first */
+extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uint64_t tt_unwind_seq;   /* seh_host_unwind.cpp; monotonic push order across tt_unwind_locks and tt_undos */
 class tt_unwind_entry {
 protected:
     unsigned at;
 public:
     __attribute__((always_inline)) tt_unwind_entry(void *obj, void (*drop)(void *)) : at(tt_unwind_locks.n)
     {
-        if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) { tt_unwind_locks.e[at] = { (uintptr_t)__builtin_frame_address(0), obj, drop }; tt_unwind_locks.n = at + 1; }
+        if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) { tt_unwind_locks.e[at] = { (uintptr_t)__builtin_frame_address(0), obj, drop, ++tt_unwind_seq }; tt_unwind_locks.n = at + 1; }
         else tt_unwind_list_full();
         __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry is there before the next load can fault */
     }

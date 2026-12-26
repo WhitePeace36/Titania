@@ -354,6 +354,7 @@ bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note
 #include "util/unwind_undo.h"
 #include "stack_room.h"
 __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
+__thread uint64_t tt_unwind_seq;  /* monotonic push order across tt_unwind_locks and tt_undos */
 __thread tt_pin_list tt_pins;
 static void run_at_end(tt_undo_list &l)
 {
@@ -462,7 +463,7 @@ extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_g
     }
     *e++ = {};
     e[-1].frame = UINTPTR_MAX;
-    tt_undos = { e + n, e + 24, e, cap };
+    tt_undos = { e + n, e + 24, e, cap, 0 };
     tt_nosuspend_leave();
     return tt_undos.top;
 }

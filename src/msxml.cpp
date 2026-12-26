@@ -1231,7 +1231,7 @@ struct DocMultiUnwind {
         for (int i = 0; i < h.n; i++) {
             unsigned idx = tt_unwind_locks.n;
             if (idx < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                tt_unwind_locks.e[idx] = { fp, h.locked[i], doc_unlock_unpin_unwind };
+                tt_unwind_locks.e[idx] = { fp, h.locked[i], doc_unlock_unpin_unwind, ++tt_unwind_seq };
                 tt_unwind_locks.n = idx + 1;
             } else tt_unwind_list_full();
         }

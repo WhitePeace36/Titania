@@ -14716,3 +14716,12 @@ src/wic_codecs.cpp                   ^test_h14_p116s_1440\b
 src/wic.cpp                          ^test_h14_p116s_1440\b
 src/crypto.cpp                       ^test_h14_p116s_1440\b
 tests/test_h14_p116s_1440.c          ^test_h14_p116s_1440\b
+# test_sib_uo_1440: Sibling scan undo-order U1 LIFO seq + U2 stack-UAF (SIB-UO-1..8)
+include/titania.h                    ^test_sib_uo_1440\b
+src/util/unwind_undo.h               ^test_sib_uo_1440\b
+src/seh_host_unwind.cpp              ^test_sib_uo_1440\b
+src/d2d1_internal.h                  ^test_sib_uo_1440\b
+src/msxml.cpp                        ^test_sib_uo_1440\b
+src/netprofm.cpp                     ^test_sib_uo_1440\b
+src/dshow_base.cpp                   ^test_sib_uo_1440\b
+tests/test_sib_uo_1440.c             ^test_sib_uo_1440\b

@@ -491,38 +491,44 @@ struct ConnSnapEnum final : tt::Com<ConnSnapEnum, IEnumBase<CONNECTDATA_>> {
         const ULONG left = (ULONG)items.size() - base, todo = n < left ? n : left;
         if (!tt_probe_write_array(out, todo, sizeof(CONNECTDATA_)) || (got && !tt_mem_writable(got, sizeof *got)))
             return E_POINTER;
-        struct Rollback { ConnSnapEnum *self; ULONG base; ULONG count; ULONG rel_idx; } rb{ this, base, 0, 0 };
+        struct Rollback { ConnSnapEnum *self; ULONG base; ULONG count; ULONG rel_idx; };
+        auto *rb = new (std::nothrow) Rollback{ this, base, 0, 0 };
+        if (!rb) return E_OUTOFMEMORY;
         this->AddRef();
-        tt::UnwindUndo undo(&rb, [](void *p) {
+        tt::UnwindUndo undo(rb, [](void *p) {
             auto *r = static_cast<Rollback *>(p);
+            auto *self = r->self;
             while (r->rel_idx < r->count) {
                 ULONG j = r->rel_idx++;
-                tt::com_release_safe(r->self->items[r->base + j].box->p);
+                tt::com_release_safe(self->items[r->base + j].box->p);
             }
-            r->self->Release();
+            delete r;
+            self->Release();
         }, false);
         auto fail_rollback = [&](HRESULT hr) -> HRESULT {
-            while (rb.rel_idx < rb.count) {
-                ULONG j = rb.rel_idx++;
-                tt::com_release_safe(items[rb.base + j].box->p);
+            while (rb->rel_idx < rb->count) {
+                ULONG j = rb->rel_idx++;
+                tt::com_release_safe(items[rb->base + j].box->p);
             }
             undo.end();
+            delete rb;
             if (got) { ULONG zero = 0; (void)tt_poke_copy(got, &zero, sizeof zero); }
             this->Release();
             return hr;
         };
         for (ULONG k = 0; k < todo; k++) {
-            const Entry &e = items[rb.base + k];
+            const Entry &e = items[rb->base + k];
             if (!tt::com_addref_safe(e.box->p)) return fail_rollback((HRESULT)0x8000FFFF /* E_UNEXPECTED */);
-            rb.count++;
+            rb->count++;
             CONNECTDATA_ cd{ e.box->p, e.cookie };
             if (!tt_poke_copy(out + k, &cd, sizeof(cd))) return fail_rollback(E_POINTER);
         }
-        if (got && !tt_poke_copy(got, &rb.count, sizeof rb.count)) return fail_rollback(E_POINTER);
+        if (got && !tt_poke_copy(got, &rb->count, sizeof rb->count)) return fail_rollback(E_POINTER);
         undo.end();
-        const ULONG next_at = rb.base + rb.count;
+        const ULONG next_at = rb->base + rb->count;
+        const HRESULT hr = rb->count == n ? S_OK : S_FALSE;
+        delete rb;
         at = next_at <= (ULONG)items.size() ? next_at : (ULONG)items.size();
-        const HRESULT hr = rb.count == n ? S_OK : S_FALSE;
         this->Release();
         return hr;
     }

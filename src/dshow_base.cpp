@@ -1120,15 +1120,18 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
     if (!mt || !tt_mem_readable(mt, sizeof *mt)) return E_POINTER;
     if (!tt_probe_com_slots(receiver, { 4, 5 })) return E_POINTER;
     tt::CallRefs refs;
-    AM_MEDIA_TYPE mt_local = {};
-    HRESULT mhr = mt_copy(&mt_local, mt);
+    auto free_mt = [](void *p) { auto *m = (AM_MEDIA_TYPE *)p; AM_MEDIA_TYPE tmp = *m; delete m; mt_free(&tmp); };
+    AM_MEDIA_TYPE *mt_local = new (std::nothrow) AM_MEDIA_TYPE{};
+    if (!mt_local) return E_OUTOFMEMORY;
+    refs.hold(mt_local, free_mt);
+    HRESULT mhr = mt_copy(mt_local, mt);
     if (mhr < 0) return mhr;
-    refs.hold(&mt_local, [](void *p) { mt_free((AM_MEDIA_TYPE *)p); });
-    if (check_type(&mt_local) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
-    AM_MEDIA_TYPE mt_arg = {};
-    mhr = mt_copy(&mt_arg, &mt_local);
+    if (check_type(mt_local) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
+    AM_MEDIA_TYPE *mt_arg = new (std::nothrow) AM_MEDIA_TYPE{};
+    if (!mt_arg) return E_OUTOFMEMORY;
+    refs.hold(mt_arg, free_mt);
+    mhr = mt_copy(mt_arg, mt_local);
     if (mhr < 0) return mhr;
-    refs.hold(&mt_arg, [](void *p) { mt_free((AM_MEDIA_TYPE *)p); });
     if (!tt::com_addref_safe(receiver)) return E_POINTER;
     refs.hold(receiver, [](void *p) { tt::com_release_safe((IPin_ *)p); });
     auto pbox = slot_make(receiver);
@@ -1141,19 +1144,19 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
         if (peer_) pre_hr = VFW_E_ALREADY_CONNECTED;
         else if (filter_->state_ != State_Stopped) pre_hr = VFW_E_NOT_STOPPED;
         else {
-            refs.give(&mt_local);
-            mt_ = mt_local;
-            memset(&mt_local, 0, sizeof mt_local);
+            refs.give(mt_local);
+            mt_ = *mt_local;
             peer_ = receiver;
             prev = slot_swap(&peer_, std::move(pbox));
         }
     }
     if (pre_hr < 0) { pbox.reset(); return pre_hr; }
+    delete mt_local;
     prev.reset();
     HRESULT hr;
     {
         tt_unwind_entry u(static_cast<BasePin *>(this), connect_unwound);
-        { tt::AppCall app; hr = receiver->ReceiveConnection(this, &mt_arg); }
+        { tt::AppCall app; hr = receiver->ReceiveConnection(this, mt_arg); }
         if (hr >= 0) {
             hr = on_connect(receiver);
             if (hr < 0) { tt::AppCall app; receiver->Disconnect(); }
@@ -1422,10 +1425,11 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
     HRESULT dhr;
     { tt::AppCall app; dhr = connector->QueryDirection(&d); }
     if (dhr >= 0 && d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
-    AM_MEDIA_TYPE mt_local = {};
-    HRESULT mhr = mt_copy(&mt_local, mt);
+    AM_MEDIA_TYPE *mt_local = new (std::nothrow) AM_MEDIA_TYPE{};
+    if (!mt_local) return E_OUTOFMEMORY;
+    refs.hold(mt_local, [](void *p) { auto *m = (AM_MEDIA_TYPE *)p; AM_MEDIA_TYPE tmp = *m; delete m; mt_free(&tmp); });
+    HRESULT mhr = mt_copy(mt_local, mt);
     if (mhr < 0) return mhr;
-    refs.hold(&mt_local, [](void *p) { mt_free((AM_MEDIA_TYPE *)p); });
     DShowRef drop, failed;
     AM_MEDIA_TYPE old_mt = {};
     HRESULT hr = S_OK;
@@ -1434,13 +1438,14 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
         if (peer_) hr = VFW_E_ALREADY_CONNECTED;
         else if (filter_->state_ != State_Stopped) hr = VFW_E_NOT_STOPPED;
         else {
-            HRESULT chk = check_type(&mt_local);
+            HRESULT chk = check_type(mt_local);
             if (chk != S_OK) hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
             else if (auto pbox = slot_make(connector); !pbox) hr = E_OUTOFMEMORY;
             else {
                 refs.give(connector);
-                refs.give(&mt_local);
-                mt_ = mt_local; memset(&mt_local, 0, sizeof mt_local);
+                refs.give(mt_local);
+                mt_ = *mt_local;
+                delete mt_local;
                 peer_ = connector;
                 drop = slot_swap(&peer_, std::move(pbox));
                 { tt_unwind_entry u(static_cast<BasePin *>(this), connect_unwound); hr = on_connect(connector); }

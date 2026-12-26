@@ -6972,6 +6972,7 @@ run "test_h14_p6c_core_1440 (Hunt-14 P6C core/NLS/CRT/OLE1/sysadmin/formatmsg/KT
 run "test_h14_p115s6_1440 (Hunt-14 Push 115 S6 nothrow/intrusive refcounts across fwpuclnt, hnetcfg, shlwapi_ext, winmm_mci, p2_inst_ext, p3_zero_empty, p4_satellites, p3_nobuiltin_c, mshtml_internal)" "TEST_H14_P115S6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p115s6_1440.exe
 run "test_h14_p115p0_1440 (Hunt-14 Push 115 final P0/P1: devenum, msacm, msvfw32, p4_com_classes, shlwapi_misc, esent, wmvcore, etw)" "TEST_H14_P115P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p115p0_1440.exe
 run "test_h14_p116s_1440 (Hunt-14 P6 Push 116 stragglers: SIB-P6-11 AVISaveVW TOCTOU/SEH, SIB-P6-16 credman overflow, SIB-P6-13/14 try_shared/try_unique final 9 files)" "TEST_H14_P116S_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_p116s_1440.exe
+run "test_sib_uo_1440 (Sibling scan undo-order U1 LIFO seq + U2 stack-UAF netprofm/dshow_base: SIB-UO-1..8)" "TEST_SIB_UO_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_uo_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

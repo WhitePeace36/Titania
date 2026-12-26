@@ -837,7 +837,7 @@ struct FLock {
                             if (!--f->flock_depth && t_flock_factory == f) t_flock_factory = nullptr;
                             pthread_mutex_unlock(&f->lock);
                         }
-                    } };
+                    }, ++tt_unwind_seq };
                 tt_unwind_locks.n = n + 1;
             }
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -1144,7 +1144,7 @@ struct OwnCtxLock {
             unsigned n = tt_unwind_locks.n;
             at = n;
             if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
-                tt_unwind_locks.e[n] = { (uintptr_t)__builtin_frame_address(0), nullptr, d2d_own_ctx_unlock_cb };
+                tt_unwind_locks.e[n] = { (uintptr_t)__builtin_frame_address(0), nullptr, d2d_own_ctx_unlock_cb, ++tt_unwind_seq };
                 tt_unwind_locks.n = n + 1;
             }
             __atomic_signal_fence(__ATOMIC_SEQ_CST);

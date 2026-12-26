@@ -28,13 +28,14 @@
  * entry (bug: only a list that got long, so a call read what the jump had left): those of a frame below the new one, and the
  * one an earlier call made with the same object (self) of the same frame. */
 struct tt_undo_list {
-    struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); uintptr_t self; bool at_end, value;
+    struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); uintptr_t self; uint64_t seq; bool at_end, value;
 #if !TT_64
         uintptr_t next;   /* what follows self's registration record in the chain; 0: it is not in the chain */
         bool quiet;       /* made without a record: RtlUnwind cannot tell whether it leaves the call and leaves the entry to the next one, the return or tt_undo_left */
 #endif
     } *top, *limit, *e;   /* e: the outermost, behind a stop whose frame is above all; top: behind the innermost; from limit on tt_undo_grow has a look */
     unsigned cap;
+    uint64_t seq;   /* saved tt_unwind_seq across SwitchToFiber */
     unsigned n() const { return (unsigned)(top - e); }
     void drop() { if (cap) free(e - 1); }
 };
@@ -73,7 +74,14 @@ static inline __attribute__((always_inline)) uintptr_t tt_stack_low(const uint8_
     return alloc && alloc < lo && (lo - alloc <= 0x10000 || (here < lo && here >= alloc)) ? alloc : lo;
 }
 /* a fiber switch: not stopped halfway, tt_undo_thread_ended may read the list of a thread that was ended there */
-static inline void tt_undo_swap(tt_undo_list &other) { tt_nosuspend_enter(); std::swap(tt_undos, other); tt_nosuspend_leave(); }
+static inline void tt_undo_swap(tt_undo_list &other)
+{
+    tt_nosuspend_enter();
+    tt_undos.seq = tt_unwind_seq;
+    std::swap(tt_undos, other);
+    if (tt_undos.seq > tt_unwind_seq) tt_unwind_seq = tt_undos.seq;
+    tt_nosuspend_leave();
+}
 /* What this thread (all its fibers) keeps from going away while it calls the program; who waits for the end of such calls
  * must not wait for these. false: no memory. */
 struct tt_pin_list { unsigned n, cap; void **e; };
@@ -124,7 +132,7 @@ public:
         rec_[0] = next;
 #endif
         if (__builtin_expect(t != nullptr, 1)) {
-            *t = { (uintptr_t)__builtin_frame_address(0), obj, undo, (uintptr_t)this, at_end, std::is_invocable_v<Obj &>
+            *t = { (uintptr_t)__builtin_frame_address(0), obj, undo, (uintptr_t)this, ++tt_unwind_seq, at_end, std::is_invocable_v<Obj &>
 #if !TT_64
                    , next, !record
 #endif
@@ -181,7 +189,9 @@ template <class Locks, class Left> static inline void tt_unwind_entries_drop(Loc
 #else
         while (i && (tt_undos.e[i - 1].quiet || !left(tt_undos.e[i - 1].frame, sp))) i--;
 #endif
-        if (i && !(lock && lock_frame < tt_undos.e[i - 1].frame)) tt_undo_take(i - 1, false);
+        if (i && !(lock && (lock_frame < tt_undos.e[i - 1].frame ||
+            (lock_frame == tt_undos.e[i - 1].frame && locks.e[locks.n - 1].seq > tt_undos.e[i - 1].seq))))
+            tt_undo_take(i - 1, false);
         else if (lock) {
             auto e = locks.e[--locks.n];
             e.drop(e.obj);
