@@ -594,7 +594,7 @@ static CDECL int tt__initialize_onexit_table(onexit_table *t)
 }
 static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
 {
-    if (!t || !tt_mem_writable(t, sizeof *t)) return -1;
+    if (!t) return -1;
     pthread_mutex_lock(&onexit_table_lock);
     onexit_table tab;
     if (!tt_peek_copy(&tab, t, sizeof tab)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
@@ -605,36 +605,26 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
         alloc_cap = it->second;
     }
     if (!onexit_table_bounds_ok(tab, alloc_cap)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
-    bool grown = false;
-    uintptr_t new_key = 0;
-    vfn *grown_buf = nullptr;
     if (tab.last == tab.end) {
         size_t used = tab.first ? (size_t)(tab.last - tab.first) : 0;
         size_t cap = tab.first ? (size_t)(tab.end - tab.first) : 0;
         if (cap > SIZE_MAX / (2 * sizeof(vfn))) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
         size_t ncap = cap ? cap * 2 : 32;
         vfn *old = tab.first;
-        uintptr_t old_key = (uintptr_t)old;
-        vfn *b = (vfn *)realloc(old, ncap * sizeof(vfn));
+        vfn *b = (vfn *)malloc(ncap * sizeof(vfn));
         if (!b) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
-        new_key = (uintptr_t)b;
-        if (old_key != new_key && old_key) onexit_table_bufs.erase(old_key);
-        onexit_table_bufs[new_key] = ncap;
-        tab.first = b; tab.last = b + used; tab.end = b + ncap;
-        grown = true;
-        grown_buf = b;
-    }
-    if (!tt_poke_copy(tab.last, &f, sizeof(vfn))) {
-        if (grown) { onexit_table_bufs.erase(new_key); free(grown_buf); }
+        if (used && !tt_peek_copy(b, old, used * sizeof(vfn))) { free(b); pthread_mutex_unlock(&onexit_table_lock); return -1; }
+        b[used] = f;
+        onexit_table ntab = { b, b + used + 1, b + ncap };
+        if (!tt_poke_copy(t, &ntab, sizeof ntab)) { free(b); pthread_mutex_unlock(&onexit_table_lock); return -1; }
+        if (old) { onexit_table_bufs.erase((uintptr_t)old); free(old); }
+        onexit_table_bufs[(uintptr_t)b] = ncap;
         pthread_mutex_unlock(&onexit_table_lock);
-        return -1;
+        return 0;
     }
+    if (!tt_poke_copy(tab.last, &f, sizeof(vfn))) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
     tab.last++;
-    if (!tt_poke_copy(t, &tab, sizeof tab)) {
-        if (grown) { onexit_table_bufs.erase(new_key); free(grown_buf); }
-        pthread_mutex_unlock(&onexit_table_lock);
-        return -1;
-    }
+    if (!tt_poke_copy(t, &tab, sizeof tab)) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
     pthread_mutex_unlock(&onexit_table_lock);
     return 0;
 }

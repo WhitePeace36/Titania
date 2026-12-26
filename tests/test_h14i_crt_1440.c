@@ -329,7 +329,7 @@ static void test_h14i_8(void)
     CHECK(er == 0 && g_onexit_called == 1, "H14I-8 execute skipped NX & ran valid: er=%d called=%d", er, g_onexit_called);
     VirtualFree(nx, 0, MEM_RELEASE);
 
-    /* 8b: Read-only table must cleanly return -1 */
+    /* 8b: Read-only table must cleanly return -1; grow+poke failure must preserve all 32 prior entries */
     struct test_onexit_table *ro = (struct test_onexit_table *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     pInit(ro);
     DWORD oldp = 0;
@@ -337,6 +337,16 @@ static void test_h14i_8(void)
     CHECK(pReg(ro, onexit_good_cb) == -1, "H14I-8 register on PAGE_READONLY returns -1");
     CHECK(pExec(ro) == -1, "H14I-8 execute on PAGE_READONLY returns -1");
     VirtualProtect(ro, 4096, PAGE_READWRITE, &oldp);
+
+    int reg_ok = 1;
+    for (int i = 0; i < 32; i++) if (pReg(ro, onexit_good_cb) != 0) reg_ok = 0;
+    CHECK(reg_ok, "H14I-8 registered 32 callbacks filling initial capacity");
+    VirtualProtect(ro, 4096, PAGE_READONLY, &oldp);
+    CHECK(pReg(ro, onexit_good_cb) == -1, "H14I-8 33rd register (grow) on PAGE_READONLY returns -1");
+    VirtualProtect(ro, 4096, PAGE_READWRITE, &oldp);
+    g_onexit_called = 0;
+    CHECK(pExec(ro) == 0 && g_onexit_called == 32,
+          "H14I-8 grow poke-fail preserved all 32 prior callbacks: called=%d", g_onexit_called);
 
     /* 8c: Concurrent PAGE_NOACCESS race must NOT abort with tt_host_fault_fatal */
     struct onexit_race_ctx ctx = { ro, 0 };
@@ -452,26 +462,10 @@ static DWORD WINAPI close_fd_thread(void *arg)
 
 static int child_h14i_19(void)
 {
-    typedef int (__cdecl *open_osfh_fn)(intptr_t, int);
-    typedef int (__cdecl *dup2_fn)(int, int);
     typedef int (__cdecl *close_fn)(int);
-    open_osfh_fn pOpen = (open_osfh_fn)(void *)GetProcAddress(g_ms, "_open_osfhandle");
-    dup2_fn pDup2 = (dup2_fn)(void *)GetProcAddress(g_ms, "_dup2");
     close_fn pClose = (close_fn)(void *)GetProcAddress(g_ms, "_close");
-    if (!pOpen || !pDup2 || !pClose) return 10;
+    if (!pClose) return 10;
 
-    /* Run 60 iterations of concurrent _close(1) + _close(2) sharing one pipe write-end */
-    for (int iter = 0; iter < 60; iter++) {
-        HANDLE pr = NULL, pw = NULL;
-        if (!CreatePipe(&pr, &pw, NULL, 0)) return 11;
-        /* Share pw across fd 1 and fd 2 via raw _open_osfhandle + _dup2? Note _dup2 duplicates the handle;
-         * to share the EXACT same HANDLE value on fd 1 and fd 2 (like 2>&1), spawn with hStdOut==hStdErr, OR
-         * close 1 & 2, call SetStdHandle, or test via child with STARTF_USESTDHANDLES. Wait: child_h14i_19
-         * itself is spawned with hStdOutput == hStdError == pw! Let's run just THIS child's fd 1 & 2! */
-        CloseHandle(pr);
-        CloseHandle(pw);
-        break;
-    }
     HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     struct close_race_ctx c1 = { ev, 1, pClose };
     struct close_race_ctx c2 = { ev, 2, pClose };
