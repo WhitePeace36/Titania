@@ -410,9 +410,12 @@ NTSTATUS open_existing(tt_object *o, DWORD access, ULONG oa_attrs, HANDLE *out_h
     return ST_OK;
 }
 
-/* Publish a named/unnamed object handle with the access asked for, its descriptor (sd; empty: the default one) and OBJ_INHERIT. */
-NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon_name,
-                        ULONG oa_attrs, DWORD access, const std::vector<BYTE> &sd, HANDLE *out_handle)
+/* Publish a named/unnamed object handle with the access asked for, its descriptor (sd; empty: the default one) and OBJ_INHERIT.
+ * Registers into reg.* via reg_fn only after SD attachment and handle pre-counting (o->handles == 1). */
+template <typename RegFn>
+NTSTATUS publish_object_reg(tt_object *o, int want_kind, const std::u16string &canon_name,
+                            ULONG oa_attrs, DWORD access, const std::vector<BYTE> &sd, HANDLE *out_handle,
+                            RegFn &&reg_fn)
 {
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     if (!canon_name.empty()) {
@@ -439,13 +442,24 @@ NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon
             NTSTATUS st = open_existing(ex, access, oa_attrs, out_handle, true);
             return st ? st : ST_OBJECT_NAME_EXISTS;
         }
+    } else {
+        o->handles = 1;
+    }
+    if (NTSTATUS rst = reg_fn()) {
+        tt_object_handle_unpin(o);
+        return rst;
     }
     DWORD granted = 0;
     tt_ktm_map_rights(o, access, &granted);
-    HANDLE h = tt_handle_alloc_counted(o, granted, (oa_attrs & OBJ_INHERIT_) != 0, !canon_name.empty());
+    HANDLE h = tt_handle_alloc_counted(o, granted, (oa_attrs & OBJ_INHERIT_) != 0, true);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     memcpy(out_handle, &h, sizeof h);
     return ST_OK;
+}
+NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon_name,
+                        ULONG oa_attrs, DWORD access, const std::vector<BYTE> &sd, HANDLE *out_handle)
+{
+    return publish_object_reg(o, want_kind, canon_name, oa_attrs, access, sd, out_handle, []() -> NTSTATUS { return ST_OK; });
 }
 
 /* its handle is counted already (named_object.h): open_existing(..., true) or tt_object_handle_unpin */
@@ -1198,18 +1212,11 @@ NTSTATUS nt_create_transaction(HANDLE *out, DWORD access, const void *oa, const 
     o->u.custom.data = t;
     o->u.custom.destroy = tx_destroy;
 
-    {
+    return publish_object_reg(o, KIND_TX, canon_name, oa_attrs, access, sd, out, [&]() -> NTSTATUS {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        if (!reg_insert_locked(reg.txs, id, o)) {
-            o->u.custom.destroy = nullptr;
-            o->u.custom.data = nullptr;
-            delete t;
-            tt_object_release(o);
-            return ST_OBJECT_NAME_COLLISION;
-        }
-    }
-    return publish_object(o, KIND_TX, canon_name, oa_attrs, access, sd, out);
+        return reg_insert_locked(reg.txs, id, o) ? ST_OK : ST_OBJECT_NAME_COLLISION;
+    });
 }
 
 NTSTATUS nt_commit_transaction(HANDLE h, BOOLEAN wait)
@@ -1293,26 +1300,21 @@ static WINAPI NTSTATUS tt_NtCreateTransactionManager(HANDLE *tm_handle, DWORD de
     o->u.custom.data = m;
     o->u.custom.destroy = tt_ktm::tm_destroy;
 
-    {
+    return publish_object_reg(o, tt_ktm::KIND_TM, canon_name, oa_attrs, desired_access, sd, tm_handle, [&]() -> NTSTATUS {
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
         if (!m->log_name.empty()) {
             for (auto &kv : reg.tms) {
                 tt_object *ex = kv.second;
-                if (__atomic_load_n(&ex->refs, __ATOMIC_ACQUIRE) <= 0) continue;
+                if (__atomic_load_n(&ex->handles, __ATOMIC_ACQUIRE) <= 0) continue;
                 auto *em = (tt_ktm::tm_state *)ex->u.custom.data;
-                if (em && u16_ieq(em->log_name, m->log_name)) {
-                    o->u.custom.destroy = nullptr;
-                    o->u.custom.data = nullptr;
-                    delete m;
-                    tt_object_release(o);
+                if (em && u16_ieq(em->log_name, m->log_name))
                     return ST_TM_RECOVERY_NAME_COLLISION;
-                }
             }
         }
         tt_ktm::reg_insert_locked(reg.tms, m->id, o);
-    }
-    return publish_object(o, tt_ktm::KIND_TM, canon_name, oa_attrs, desired_access, sd, tm_handle);
+        return ST_OK;
+    });
 }
 
 static WINAPI NTSTATUS tt_NtOpenTransactionManager(HANDLE *tm_handle, DWORD desired_access,
@@ -1341,27 +1343,30 @@ static WINAPI NTSTATUS tt_NtOpenTransactionManager(HANDLE *tm_handle, DWORD desi
 
     tt_object *found = nullptr;
     if (has_id) {
-        auto &reg = tt_ktm::ktm_reg();
-        tt::ScopedLock lk(reg.mu);
-        auto it = reg.tms.find(tt_ktm::guid_key(want_id));
-        if (it != reg.tms.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
-            auto *m = (tt_ktm::tm_state *)it->second->u.custom.data;
-            if (has_lname && (!m || !u16_ieq(m->log_name, lname)))
-                return ST_TM_IDENTITY_MISMATCH;
-            found = tt_ktm::reg_find_addref_locked(reg.tms, want_id);
+        bool id_mismatch = false;
+        {
+            auto &reg = tt_ktm::ktm_reg();
+            tt::ScopedLock lk(reg.mu);
+            auto it = reg.tms.find(tt_ktm::guid_key(want_id));
+            if (it != reg.tms.end() && tt_object_handle_pin(it->second)) {
+                auto *m = (tt_ktm::tm_state *)it->second->u.custom.data;
+                if (has_lname && (!m || !u16_ieq(m->log_name, lname)))
+                    id_mismatch = true;
+                found = it->second;
+            }
         }
+        if (id_mismatch) { tt_object_handle_unpin(found); return ST_TM_IDENTITY_MISMATCH; }
         if (!found) return ST_TRANSACTIONMANAGER_NOT_FOUND;
     } else if (has_lname) {
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
         for (auto &kv : reg.tms) {
             tt_object *o = kv.second;
-            int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
-            if (refs <= 0) continue;
+            if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) continue;
             auto *m = (tt_ktm::tm_state *)o->u.custom.data;
-            if (m && u16_ieq(m->log_name, lname)) {
-                while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-                if (refs > 0) { found = o; break; }
+            if (m && u16_ieq(m->log_name, lname) && tt_object_handle_pin(o)) {
+                found = o;
+                break;
             }
         }
         if (!found) return ST_OBJECT_NAME_NOT_FOUND;
@@ -1371,7 +1376,7 @@ static WINAPI NTSTATUS tt_NtOpenTransactionManager(HANDLE *tm_handle, DWORD desi
         if (!found) return lst;
     }
 
-    return open_existing(found, desired_access, oa_attrs, tm_handle, !has_id && !has_lname);
+    return open_existing(found, desired_access, oa_attrs, tm_handle, true);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationTransactionManager(HANDLE tm_handle, ULONG info_class,
@@ -1710,18 +1715,11 @@ static WINAPI NTSTATUS tt_NtCreateResourceManager(HANDLE *rm_handle, DWORD desir
     o->u.custom.destroy = tt_ktm::rm_destroy;
     o->u.custom.last_close = tt_ktm::rm_last_close;
 
-    {
+    return publish_object_reg(o, tt_ktm::KIND_RM, canon_name, oa_attrs, desired_access, sd, rm_handle, [&]() -> NTSTATUS {
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        if (!tt_ktm::reg_insert_locked(reg.rms, id, o)) {
-            o->u.custom.destroy = nullptr;
-            o->u.custom.data = nullptr;
-            delete r;
-            tt_object_release(o);
-            return ST_OBJECT_NAME_COLLISION;
-        }
-    }
-    return publish_object(o, tt_ktm::KIND_RM, canon_name, oa_attrs, desired_access, sd, rm_handle);
+        return tt_ktm::reg_insert_locked(reg.rms, id, o) ? ST_OK : ST_OBJECT_NAME_COLLISION;
+    });
 }
 
 static WINAPI NTSTATUS tt_NtOpenResourceManager(HANDLE *rm_handle, DWORD desired_access,
@@ -1749,10 +1747,10 @@ static WINAPI NTSTATUS tt_NtOpenResourceManager(HANDLE *rm_handle, DWORD desired
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
         auto it = reg.rms.find(tt_ktm::guid_key(want_id));
-        if (it != reg.rms.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
+        if (it != reg.rms.end() && __atomic_load_n(&it->second->handles, __ATOMIC_ACQUIRE) > 0) {
             auto *r = (tt_ktm::rm_state *)it->second->u.custom.data;
-            if (r && tt_ktm::guid_eq(r->tm_id, m->id))
-                found = tt_ktm::reg_find_addref_locked(reg.rms, want_id);
+            if (r && tt_ktm::guid_eq(r->tm_id, m->id) && tt_object_handle_pin(it->second))
+                found = it->second;
         }
         if (!found) return ST_OBJECT_NAME_NOT_FOUND;
     } else {
@@ -1766,7 +1764,7 @@ static WINAPI NTSTATUS tt_NtOpenResourceManager(HANDLE *rm_handle, DWORD desired
         }
     }
 
-    return open_existing(found, desired_access, oa_attrs, rm_handle, !has_id);
+    return open_existing(found, desired_access, oa_attrs, rm_handle, true);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationResourceManager(HANDLE rm_handle, ULONG info_class,
@@ -2047,10 +2045,11 @@ static WINAPI NTSTATUS tt_NtOpenTransaction(HANDLE *tx_handle, DWORD desired_acc
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
         auto it = reg.txs.find(tt_ktm::guid_key(want_uow));
-        if (it != reg.txs.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
+        if (it != reg.txs.end() && __atomic_load_n(&it->second->handles, __ATOMIC_ACQUIRE) > 0) {
             auto *t = (tt_ktm::tx_state *)it->second->u.custom.data;
-            if (t && (!tm_ref || !t->has_tm || tt_ktm::guid_eq(t->tm_id, tm_ref->id)))
-                found = tt_ktm::reg_find_addref_locked(reg.txs, want_uow);
+            if (t && (!tm_ref || !t->has_tm || tt_ktm::guid_eq(t->tm_id, tm_ref->id)) &&
+                tt_object_handle_pin(it->second))
+                found = it->second;
         }
         if (!found) return ST_TRANSACTION_NOT_FOUND;
     } else {
@@ -2072,7 +2071,7 @@ static WINAPI NTSTATUS tt_NtOpenTransaction(HANDLE *tx_handle, DWORD desired_acc
         }
     }
 
-    return open_existing(found, desired_access, oa_attrs, tx_handle, !has_uow);
+    return open_existing(found, desired_access, oa_attrs, tx_handle, true);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationTransaction(HANDLE tx_handle, ULONG info_class,
@@ -2322,33 +2321,22 @@ static WINAPI NTSTATUS tt_NtCreateEnlistment(HANDLE *en_handle, DWORD desired_ac
     o->u.custom.data = e;
     o->u.custom.destroy = tt_ktm::enlist_destroy;
 
-    {
+    return publish_object_reg(o, tt_ktm::KIND_EN, canon_name, oa_attrs, desired_access, sd, en_handle, [&]() -> NTSTATUS {
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        if (t->state != 0) {
-            o->u.custom.destroy = nullptr;
-            o->u.custom.data = nullptr;
-            delete e;
-            tt_object_release(o);
-            return ST_TRANSACTION_NOT_ACTIVE;
-        }
+        if (t->state != 0) return ST_TRANSACTION_NOT_ACTIVE;
         if (create_opts & tt_ktm::EN_OPT_SUPERIOR) {
             for (auto &kv : reg.enlists) {
                 tt_object *eo = kv.second;
-                if (__atomic_load_n(&eo->refs, __ATOMIC_ACQUIRE) <= 0) continue;
+                if (__atomic_load_n(&eo->handles, __ATOMIC_ACQUIRE) <= 0) continue;
                 auto *ex = (tt_ktm::enlist_state *)eo->u.custom.data;
-                if (ex && tt_ktm::guid_eq(ex->tx_id, t->id) && (ex->create_opts & tt_ktm::EN_OPT_SUPERIOR)) {
-                    o->u.custom.destroy = nullptr;
-                    o->u.custom.data = nullptr;
-                    delete e;
-                    tt_object_release(o);
+                if (ex && tt_ktm::guid_eq(ex->tx_id, t->id) && (ex->create_opts & tt_ktm::EN_OPT_SUPERIOR))
                     return ST_TRANSACTION_SUPERIOR_EXISTS;
-                }
             }
         }
         tt_ktm::reg_insert_locked(reg.enlists, e->id, o);
-    }
-    return publish_object(o, tt_ktm::KIND_EN, canon_name, oa_attrs, desired_access, sd, en_handle);
+        return ST_OK;
+    });
 }
 
 static WINAPI NTSTATUS tt_NtOpenEnlistment(HANDLE *en_handle, DWORD desired_access,
@@ -2376,10 +2364,10 @@ static WINAPI NTSTATUS tt_NtOpenEnlistment(HANDLE *en_handle, DWORD desired_acce
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
         auto it = reg.enlists.find(tt_ktm::guid_key(want_id));
-        if (it != reg.enlists.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
+        if (it != reg.enlists.end() && __atomic_load_n(&it->second->handles, __ATOMIC_ACQUIRE) > 0) {
             auto *e = (tt_ktm::enlist_state *)it->second->u.custom.data;
-            if (e && tt_ktm::guid_eq(e->rm_id, r->id))
-                found = tt_ktm::reg_find_addref_locked(reg.enlists, want_id);
+            if (e && tt_ktm::guid_eq(e->rm_id, r->id) && tt_object_handle_pin(it->second))
+                found = it->second;
         }
         if (!found) return ST_ENLISTMENT_NOT_FOUND;
     } else {
@@ -2393,7 +2381,7 @@ static WINAPI NTSTATUS tt_NtOpenEnlistment(HANDLE *en_handle, DWORD desired_acce
         }
     }
 
-    return open_existing(found, desired_access, oa_attrs, en_handle, !has_id);
+    return open_existing(found, desired_access, oa_attrs, en_handle, true);
 }
 
 static WINAPI NTSTATUS tt_NtQueryInformationEnlistment(HANDLE en_handle, ULONG info_class,

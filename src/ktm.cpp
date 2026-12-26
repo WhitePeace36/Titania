@@ -6,6 +6,7 @@
  */
 #include "titania.h"
 #include "ktm_internal.h"
+#include "util/named_object.h"
 #include "util/guest_copy.h"
 #include "util/sa_copy.h"
 #include "util/sd_probe.h"
@@ -75,12 +76,12 @@ static bool valid_ktm_sa(const void *&sa, tt_sa_copy &own)
     return true;
 }
 
-/* Open...: a handle to `o` (a reference, taken over), as its descriptor allows. Without one it has every right, whatever was asked for. */
+/* Open...: a handle to `o` (handle-pinned reference, taken over), as its descriptor allows. Without one it has every right, whatever was asked for. */
 static HANDLE open_existing(tt_object *o, DWORD access)
 {
     DWORD rights = 0;
-    if (o->sd) if (DWORD e = tt_ktm_open_rights(o, access, &rights)) { tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
-    HANDLE h = rights ? tt_handle_alloc_access(o, rights) : tt_handle_alloc(o);
+    if (o->sd) if (DWORD e = tt_ktm_open_rights(o, access, &rights)) { tt_object_handle_unpin(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    HANDLE h = tt_handle_alloc_counted(o, rights, false, true);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     return h;
 }
@@ -188,12 +189,14 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
     o->u.custom.data = t;
     o->u.custom.destroy = tx_destroy;
     if (sa_p) tt_object_created(o, sa_p);   /* its descriptor, before it can be found */
+    o->handles = 1;
 
     /* Register BEFORE publishing handle to guest (H1) */
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
         if (!reg_insert_locked(reg.txs, id, o)) {
+            o->handles = 0;
             o->u.custom.destroy = nullptr;
             o->u.custom.data = nullptr;
             delete t;
@@ -202,7 +205,7 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
             return INVALID_HANDLE_VALUE;
         }
     }
-    HANDLE h = tt_handle_alloc_sa(o, sa_p);
+    HANDLE h = tt_handle_alloc_counted(o, 0, tt_sa_inherit(sa_p), true);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -230,12 +233,7 @@ static WINAPI HANDLE tt_OpenTransaction(DWORD desired_access, void *tx_id)
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
         auto it = reg.txs.find(guid_key(g));
-        if (it != reg.txs.end()) {
-            tt_object *o = it->second;
-            int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
-            while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-            if (refs > 0) found = o;
-        }
+        if (it != reg.txs.end() && tt_object_handle_pin(it->second)) found = it->second;
     }
     if (!found) {
         tt_set_last_error(KTM_ERR_TRANSACTION_NOT_FOUND);
@@ -433,12 +431,13 @@ static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name,
     o->u.custom.data = m;
     o->u.custom.destroy = tm_destroy;
     if (sa_p) tt_object_created(o, sa_p);   /* its descriptor, before it can be found */
+    o->handles = 1;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
         reg_insert_locked(reg.tms, m->id, o);
     }
-    HANDLE h = tt_handle_alloc_sa(o, sa_p);
+    HANDLE h = tt_handle_alloc_counted(o, 0, tt_sa_inherit(sa_p), true);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -465,12 +464,11 @@ static WINAPI HANDLE tt_OpenTransactionManager(LPWSTR log_file_name, DWORD desir
         tt::ScopedLock lk(reg.mu);
         for (auto &kv : reg.tms) {
             tt_object *o = kv.second;
-            int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
-            if (refs <= 0) continue;
+            if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) continue;
             auto *m = (tm_state *)o->u.custom.data;
-            if (m && m->log_name == lname) {
-                while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-                if (refs > 0) { found = o; break; }
+            if (m && m->log_name == lname && tt_object_handle_pin(o)) {
+                found = o;
+                break;
             }
         }
     }
@@ -495,12 +493,7 @@ static WINAPI HANDLE tt_OpenTransactionManagerById(void *tm_id, DWORD desired_ac
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
         auto it = reg.tms.find(guid_key(g));
-        if (it != reg.tms.end()) {
-            tt_object *o = it->second;
-            int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
-            while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-            if (refs > 0) found = o;
-        }
+        if (it != reg.tms.end() && tt_object_handle_pin(it->second)) found = it->second;
     }
     if (!found) {
         tt_set_last_error(KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND);
@@ -654,10 +647,12 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
     o->u.custom.destroy = rm_destroy;
     if (sa_p) tt_object_created(o, sa_p);   /* its descriptor, before it can be found */
     o->u.custom.last_close = tt_ktm::rm_last_close;
+    o->handles = 1;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
         if (!reg_insert_locked(reg.rms, id, o)) {
+            o->handles = 0;
             o->u.custom.destroy = nullptr;
             o->u.custom.data = nullptr;
             delete r;
@@ -666,7 +661,7 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
             return INVALID_HANDLE_VALUE;
         }
     }
-    HANDLE h = tt_handle_alloc_sa(o, sa_p);
+    HANDLE h = tt_handle_alloc_counted(o, 0, tt_sa_inherit(sa_p), true);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -693,12 +688,7 @@ static WINAPI HANDLE tt_OpenResourceManager(DWORD desired_access, HANDLE tm_hand
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
         auto it = reg.rms.find(guid_key(g));
-        if (it != reg.rms.end()) {
-            tt_object *o = it->second;
-            int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
-            while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-            if (refs > 0) found = o;
-        }
+        if (it != reg.rms.end() && tt_object_handle_pin(it->second)) found = it->second;
     }
     if (!found) {
         tt_set_last_error(KTM_ERR_RESOURCEMANAGER_NOT_FOUND);
@@ -941,12 +931,13 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
     o->u.custom.data = e;
     o->u.custom.destroy = enlist_destroy;
     if (sa_p) tt_object_created(o, sa_p);   /* its descriptor, before it can be found */
+    o->handles = 1;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
         reg_insert_locked(reg.enlists, e->id, o);
     }
-    HANDLE h = tt_handle_alloc_sa(o, sa_p);
+    HANDLE h = tt_handle_alloc_counted(o, 0, tt_sa_inherit(sa_p), true);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -970,12 +961,7 @@ static WINAPI HANDLE tt_OpenEnlistment(DWORD desired_access, HANDLE rm_handle, v
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
         auto it = reg.enlists.find(guid_key(g));
-        if (it != reg.enlists.end()) {
-            tt_object *o = it->second;
-            int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
-            while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-            if (refs > 0) found = o;
-        }
+        if (it != reg.enlists.end() && tt_object_handle_pin(it->second)) found = it->second;
     }
     if (!found) {
         tt_set_last_error(KTM_ERR_ENLISTMENT_NOT_FOUND);

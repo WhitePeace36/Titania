@@ -1857,7 +1857,7 @@ struct LDR_FAILURE_DATA_ {
     WCHAR DllName[32];
     WCHAR AdditionalInfo[32];
 };
-LDR_FAILURE_DATA_ g_ldr_failure_data = {};
+std::atomic<LDR_FAILURE_DATA_ *> g_ldr_failure_data{nullptr};
 ULONG g_implicit_path_options = 0;
 ULONG g_mui_cache_type = 0;
 std::u16string g_pkg_search_path;
@@ -2059,7 +2059,19 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleByName(const UNICODE_STRING *base_name,
     return fn ? fn(1 /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT */, nullptr, nullptr, q, dll_handle) : ST_DLL_NOT_FOUND;
 }
 
-static WINAPI void *tt_LdrGetFailureData(void) { return &g_ldr_failure_data; }
+static WINAPI void *tt_LdrGetFailureData(void)
+{
+    LDR_FAILURE_DATA_ *p = g_ldr_failure_data.load(std::memory_order_acquire);
+    if (p) return p;
+    auto *fresh = static_cast<LDR_FAILURE_DATA_ *>(tt_heap_alloc(sizeof(LDR_FAILURE_DATA_), true));
+    if (!fresh) return nullptr;
+    LDR_FAILURE_DATA_ *expected = nullptr;
+    if (!g_ldr_failure_data.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        tt_heap_free(fresh);
+        return expected;
+    }
+    return fresh;
+}
 
 static WINAPI NTSTATUS tt_LdrGetKnownDllSectionHandle(const WCHAR *dll_name, BOOLEAN known32, HANDLE *section)
 {

@@ -23,6 +23,7 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/handle_rights.h"
+#include "util/named_object.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/win_id.h"
@@ -1040,10 +1041,13 @@ static WINAPI HANDLE tt_OpenDataFile(HANDLE file, DWORD unused)
         tt_set_last_error(ERR_INVALID_HANDLE);
         return INVALID_HANDLE_VALUE;
     }
-    /* Allocate a new handle table entry directly on the file object (no host stack pointer
-     * passed to DuplicateHandle's tt_probe_write_range). */
-    __atomic_add_fetch(&f->refs, 1, __ATOMIC_ACQ_REL);
-    HANDLE dup = tt_handle_alloc_access(f.get(), granted);
+    /* Pin handle count before allocating so concurrent last-CloseHandle cannot run tt_io_last_close
+     * and leave us resurrecting handles 0 -> 1. */
+    if (!tt_object_handle_pin(f.get())) {
+        tt_set_last_error(ERR_INVALID_HANDLE);
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE dup = tt_handle_alloc_counted(f.get(), granted, false, true);
     if (!dup) {
         tt_object_release(f.get());
         tt_set_last_error(ERR_NOT_ENOUGH_MEMORY);

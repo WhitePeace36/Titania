@@ -1366,16 +1366,27 @@ static WINAPI LONG tt_I_RpcMapWin32Status(LONG status)
 }
 static WINAPI LONG tt_I_RpcNegotiateTransferSyntax(RPC_MESSAGE_ *msg)
 {
-    if (!msg) return RPC_S_INVALID_ARG;
-    static RPC_SYNTAX_IDENTIFIER_ ndr20 = {
-        { 0x8A885D04, 0x1CEB, 0x11C9, { 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60 } }, { 2, 0 }
-    };
-    msg->TransferSyntax = &ndr20;
+    if (!msg || !tt_mem_writable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
+    static std::atomic<RPC_SYNTAX_IDENTIFIER_ *> g_ndr20{nullptr};
+    RPC_SYNTAX_IDENTIFIER_ *p = g_ndr20.load(std::memory_order_acquire);
+    if (!p) {
+        auto *fresh = static_cast<RPC_SYNTAX_IDENTIFIER_ *>(tt_heap_alloc(sizeof(RPC_SYNTAX_IDENTIFIER_), false));
+        if (!fresh) return RPC_S_OUT_OF_MEMORY_;
+        *fresh = { { 0x8A885D04, 0x1CEB, 0x11C9, { 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60 } }, { 2, 0 } };
+        RPC_SYNTAX_IDENTIFIER_ *expected = nullptr;
+        if (!g_ndr20.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            tt_heap_free(fresh);
+            p = expected;
+        } else {
+            p = fresh;
+        }
+    }
+    msg->TransferSyntax = p;
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcSendReceive(RPC_MESSAGE_ *msg)
 {
-    if (!msg) return RPC_S_INVALID_ARG;
+    if (!msg || !tt_mem_writable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
     DWORD fault = 0;
     DWORD st = tt_rpc_send_receive(msg->Handle, msg, &fault);
     if (st) return (LONG)st;

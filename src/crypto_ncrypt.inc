@@ -2675,6 +2675,27 @@ void *dng_alloc(const NCRYPT_ALLOC_PARA_ &mp, size_t n)
     return tt_local_alloc(n, true);
 }
 
+void dng_free(const NCRYPT_ALLOC_PARA_ &mp, void *p)
+{
+    if (!p) return;
+    if (mp.pfnAlloc) {
+        if (mp.pfnFree) { tt::AppCall app; mp.pfnFree(p); }
+    } else {
+        tt_heap_free(p);
+    }
+}
+
+struct DngGuestBuf {
+    size_t len;
+    BYTE data[1];
+};
+void dng_drop_guest_buf(void *p)
+{
+    auto *g = static_cast<DngGuestBuf *>(p);
+    if (g->len) OPENSSL_cleanse(g->data, g->len);
+    tt_heap_free(g);
+}
+
 void dng_drop_secret_vec(void *p)
 {
     auto *v = static_cast<std::vector<BYTE> *>(p);
@@ -2827,9 +2848,12 @@ static WINAPI LONG tt_NCryptGetProtectionDescriptorInfo(void *h_desc, const NCRY
         w_undo.end();
     }
     if (!buf) { delete w; return NTE_NO_MEMORY__; }
-    memcpy(buf, w->data(), nbytes);
+    bool ok = tt_poke_copy(buf, w->data(), nbytes);
     delete w;
-    *ppv_info = buf;
+    if (!ok || !tt_poke(ppv_info, buf)) {
+        dng_free(mp, buf);
+        return NTE_INVALID_PARAMETER__;
+    }
     return 0;
 }
 
@@ -2850,14 +2874,16 @@ static WINAPI LONG tt_NCryptProtectSecret(void *h_desc, DWORD flags, const BYTE 
         return NTE_INVALID_PARAMETER__;
     nc_prot_desc *d = dng_get<nc_prot_desc>(h_desc, NC_DESC_MAGIC);
     if (!d) return NTE_INVALID_HANDLE__;
-    std::string rule = d->rule;
-    dng_put(d);
     auto *blob = new (std::nothrow) std::vector<BYTE>();
-    if (!blob) return NTE_NO_MEMORY__;
-    static const BYTE empty = 0;
-    if (!dng_seal(rule, cb_data ? data : &empty, cb_data, *blob)) {
-        dng_drop_secret_vec(blob);
-        return NTE_FAIL__;
+    if (!blob) { dng_put(d); return NTE_NO_MEMORY__; }
+    {
+        std::string rule = d->rule;
+        dng_put(d);
+        static const BYTE empty = 0;
+        if (!dng_seal(rule, cb_data ? data : &empty, cb_data, *blob)) {
+            dng_drop_secret_vec(blob);
+            return NTE_FAIL__;
+        }
     }
     BYTE *out = nullptr;
     {
@@ -2870,10 +2896,14 @@ static WINAPI LONG tt_NCryptProtectSecret(void *h_desc, DWORD flags, const BYTE 
         return NTE_NO_MEMORY__;
     }
     ULONG out_sz = (ULONG)blob->size();
-    memcpy(out, blob->data(), out_sz);
+    bool ok = tt_poke_copy(out, blob->data(), out_sz);
     dng_drop_secret_vec(blob);
-    *ppb_blob = out;
-    *pcb_blob = out_sz;
+    if (!ok || !tt_poke(pcb_blob, out_sz) || !tt_poke(ppb_blob, out)) {
+        ULONG zero = 0;
+        tt_poke(pcb_blob, zero);
+        dng_free(mp, out);
+        return NTE_INVALID_PARAMETER__;
+    }
     return 0;
 }
 
@@ -2901,8 +2931,8 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
     if (!dng_validate_alloc_para(mem_para, mp)) return NTE_INVALID_PARAMETER__;
     if (!blob || cb_blob == 0 || cb_blob > kDngMaxPayload || !tt_mem_readable(blob, cb_blob))
         return NTE_INVALID_PARAMETER__;
-    std::string rule;
     if (no_decrypt) {
+        std::string rule;
         if (!dng_parse_header(blob, cb_blob, rule, nullptr)) return NTE_BAD_DATA___;
         if (ph_desc) {
             auto *d = new (std::nothrow) nc_prot_desc();
@@ -2919,10 +2949,6 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
     }
     auto *plain = new (std::nothrow) std::vector<BYTE>();
     if (!plain) return NTE_NO_MEMORY__;
-    if (!dng_unseal(blob, cb_blob, rule, *plain)) {
-        dng_drop_secret_vec(plain);
-        return NTE_BAD_DATA___;
-    }
     nc_prot_desc *desc_out = nullptr;
     if (ph_desc) {
         desc_out = new (std::nothrow) nc_prot_desc();
@@ -2930,6 +2956,15 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
             dng_drop_secret_vec(plain);
             return NTE_NO_MEMORY__;
         }
+    }
+    {
+        std::string rule;
+        if (!dng_unseal(blob, cb_blob, rule, *plain)) {
+            delete desc_out;
+            dng_drop_secret_vec(plain);
+            return NTE_BAD_DATA___;
+        }
+        if (desc_out) desc_out->rule = std::move(rule);
     }
     size_t plain_sz = plain->size();
     size_t alloc_sz = plain_sz ? plain_sz : 1;
@@ -2946,18 +2981,38 @@ static WINAPI LONG tt_NCryptUnprotectSecret(void **ph_desc, DWORD flags, const B
         dng_drop_secret_vec(plain);
         return NTE_NO_MEMORY__;
     }
-    if (plain_sz) memcpy(out, plain->data(), plain_sz);
+    bool ok = !plain_sz || tt_poke_copy(out, plain->data(), plain_sz);
     dng_drop_secret_vec(plain);
-    *ppb_data = out;
-    *pcb_data = (ULONG)plain_sz;
+    if (!ok) {
+        delete desc_out;
+        dng_free(mp, out);
+        return NTE_INVALID_PARAMETER__;
+    }
+    ULONG out_sz = (ULONG)plain_sz;
+    if (!tt_poke(pcb_data, out_sz) || !tt_poke(ppb_data, out)) {
+        ULONG zero = 0;
+        tt_poke(pcb_data, zero);
+        if (plain_sz) tt_poke_zero(out, plain_sz);
+        delete desc_out;
+        dng_free(mp, out);
+        return NTE_INVALID_PARAMETER__;
+    }
     if (desc_out) {
-        desc_out->rule = std::move(rule);
         {
             auto &st = dpapi_ng();
             tt::ScopedLock lk(st.lock);
             st.handles.insert(desc_out);
         }
-        *ph_desc = desc_out;
+        if (!tt_poke(ph_desc, (void *)desc_out)) {
+            BYTE *nul_b = nullptr;
+            ULONG zero = 0;
+            dng_close<nc_prot_desc>(desc_out, NC_DESC_MAGIC);
+            tt_poke(ppb_data, nul_b);
+            tt_poke(pcb_data, zero);
+            if (plain_sz) tt_poke_zero(out, plain_sz);
+            dng_free(mp, out);
+            return NTE_INVALID_PARAMETER__;
+        }
     }
     return 0;
 }
@@ -3071,10 +3126,20 @@ static WINAPI LONG tt_NCryptStreamUpdate(void *h_stream, const BYTE *data, SIZE_
         if (!tt_code_callable((const void *)cb)) {
             rc = NTE_INVALID_PARAMETER__;
         } else {
-            static const BYTE empty = 0;
-            tt::UnwindUndo out_undo(out_buf, dng_drop_secret_vec, true);
-            { tt::AppCall app; rc = cb(cb_ctx, out_buf->empty() ? &empty : out_buf->data(), (SIZE_T)out_buf->size(), TRUE); }
-            out_undo.end();
+            size_t out_len = out_buf->size();
+            auto *gb = static_cast<DngGuestBuf *>(tt_heap_alloc(offsetof(DngGuestBuf, data) + (out_len ? out_len : 1), true));
+            if (!gb) {
+                rc = NTE_NO_MEMORY__;
+            } else {
+                gb->len = out_len;
+                if (out_len) memcpy(gb->data, out_buf->data(), out_len);
+                dng_drop_secret_vec(out_buf);
+                out_buf = nullptr;
+                tt::UnwindUndo gb_undo(gb, dng_drop_guest_buf, true);
+                { tt::AppCall app; rc = cb(cb_ctx, gb->data, (SIZE_T)out_len, TRUE); }
+                gb_undo.end();
+                dng_drop_guest_buf(gb);
+            }
         }
     }
     if (out_buf) dng_drop_secret_vec(out_buf);

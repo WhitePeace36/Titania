@@ -677,30 +677,44 @@ struct RoBuilderVtbl {
 struct RoLocator { struct { HRESULT (WINAPI *Locate)(const RoLocator *, const WCHAR *, RoBuilder *); } *vt; };
 struct RoBuilder {
     const RoBuilderVtbl *vt;
+};
+struct RoBuilderState {
+    RoBuilder *builder = nullptr;
     std::string sig;      /* what the builder was told, as a signature (or the start of one) */
     UINT32 args = 0;      /* a parameterized type: the arguments that follow in the name elements */
     std::vector<std::u16string> fields;   /* a struct: its fields' type names */
     bool set = false;
+    std::string kind, name;               /* parameterized defaults: resolved afterwards */
+    std::vector<std::u16string> el;
 };
 std::string guid_sig(const GUID &g)
 {
     return tt_guid_format_a(g, false, true);
 }
 std::string u8(const WCHAR *w) { tt::U8 s(w ? w : (const WCHAR *)u""); return s.c_str(); }
-struct SigCtx { const RoLocator *loc; const WCHAR **el; UINT32 n, at; int depth; };
+struct SigCtx {
+    const RoLocator *loc;
+    const WCHAR *const *el_ptrs;
+    const std::u16string *el_u16;
+    UINT32 n, at;
+    int depth;
+};
 HRESULT type_sig(SigCtx &c, std::string &out);
-/* the signature of a type given by its name elements (a parameterized default interface) */
-HRESULT elements_sig(const RoLocator *loc, UINT32 n, const WCHAR **el, int depth, std::string &out)
+HRESULT elements_sig_ptrs(const RoLocator *loc, UINT32 n, const WCHAR *const *el, int depth, std::string &out)
 {
-    SigCtx c = { loc, el, n, 0, depth };
+    SigCtx c = { loc, el, nullptr, n, 0, depth };
     HRESULT hr = type_sig(c, out);
     return SUCCEEDED_(hr) && c.at != n ? E_INVALIDARG : hr;
 }
-/* the parameterized defaults need the locator again: their names are kept and resolved afterwards */
-struct PendingDefault { RoBuilder *builder = nullptr; std::string kind, name; std::vector<std::u16string> el; };
-thread_local PendingDefault *pending;
+HRESULT elements_sig_u16(const RoLocator *loc, UINT32 n, const std::u16string *el, int depth, std::string &out)
+{
+    SigCtx c = { loc, nullptr, el, n, 0, depth };
+    HRESULT hr = type_sig(c, out);
+    return SUCCEEDED_(hr) && c.at != n ? E_INVALIDARG : hr;
+}
+thread_local RoBuilderState *pending;
 /* the builder's methods: validate self + args first, commit + set only on success */
-#define RB(self) RoBuilder *b = (self); if (!pending || !b || b != pending->builder) return E_INVALIDARG; if (b->set) return E_UNEXPECTED
+#define RB(self) if (!pending || !(self) || (self) != pending->builder) return E_INVALIDARG; RoBuilderState *b = pending; if (b->set) return E_UNEXPECTED
 WINAPI HRESULT rb_iface(RoBuilder *self, GUID g) { RB(self); b->sig = guid_sig(g); b->set = true; return S_OK; }
 WINAPI HRESULT rb_delegate(RoBuilder *self, GUID g) { RB(self); b->sig = "delegate(" + guid_sig(g) + ")"; b->set = true; return S_OK; }
 WINAPI HRESULT rb_ig_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dname, const GUID *diid)
@@ -739,9 +753,9 @@ WINAPI HRESULT rb_pdefault(RoBuilder *self, const char *kind, const WCHAR *name,
         if (!tt_read_guest_wstr(el[i], elem, 1024) || elem.empty()) return E_INVALIDARG;
         elems.push_back(std::move(elem));
     }
-    pending->kind = kind;
-    pending->name = u8((const WCHAR *)nm.c_str());
-    pending->el = std::move(elems);
+    b->kind = kind;
+    b->name = u8((const WCHAR *)nm.c_str());
+    b->el = std::move(elems);
     b->sig = "\x01";   /* resolved by the caller */
     b->set = true;
     return S_OK;
@@ -781,69 +795,122 @@ WINAPI HRESULT rb_piface(RoBuilder *self, GUID g, UINT32 n) { RB(self); if (!n) 
 WINAPI HRESULT rb_pdelegate(RoBuilder *self, GUID g, UINT32 n) { RB(self); if (!n) return E_INVALIDARG; b->sig = "pinterface(" + guid_sig(g); b->args = n; b->set = true; return S_OK; }
 const RoBuilderVtbl rb_vtbl = { rb_iface, rb_delegate, rb_ig_simple, rb_ig_param, rb_rc_simple, rb_rc_param, rb_struct, rb_enum, rb_piface, rb_pdelegate };
 
+const RoBuilderVtbl *guest_rb_vtbl()
+{
+    static std::atomic<const RoBuilderVtbl *> cached{nullptr};
+    if (const RoBuilderVtbl *p = cached.load(std::memory_order_acquire)) return p;
+    auto *v = static_cast<RoBuilderVtbl *>(tt_heap_alloc(sizeof(RoBuilderVtbl), false));
+    if (!v) return nullptr;
+    *v = rb_vtbl;
+    const RoBuilderVtbl *expected = nullptr;
+    if (!cached.compare_exchange_strong(expected, v, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        tt_heap_free(v);
+        return expected;
+    }
+    return v;
+}
+
 const struct { const char *name, *sig; } fundamentals[] = {
     { "UInt8", "u1" }, { "Int16", "i2" }, { "UInt16", "u2" }, { "Int32", "i4" }, { "UInt32", "u4" }, { "Int64", "i8" }, { "UInt64", "u8" },
     { "Single", "f4" }, { "Double", "f8" }, { "Boolean", "b1" }, { "Char16", "c2" }, { "String", "string" }, { "Guid", "g16" },
     { "Object", "cinterface(IInspectable)" } };
 
+struct RoGuestCallBuf {
+    RoBuilder b;
+    WCHAR name[1];
+};
+struct RoTypeFrame {
+    RoBuilderState b;
+    std::string sub;
+    RoGuestCallBuf *gbuf = nullptr;
+    ~RoTypeFrame() { if (gbuf) tt_heap_free(gbuf); }
+};
+struct RoTopState {
+    std::vector<const WCHAR *> el;
+    std::string sig;
+};
+
 HRESULT type_sig(SigCtx &c, std::string &out)
 {
-    if (c.at >= c.n || !c.el[c.at] || ++c.depth > 64) return E_INVALIDARG;
-    std::u16string wname;
-    if (!tt_read_guest_wstr(c.el[c.at], wname, 1024) || wname.empty()) return E_INVALIDARG;
-    const WCHAR *raw_el = c.el[c.at++];
-    std::string name = u8((const WCHAR *)wname.c_str());
-    for (auto &f : fundamentals) if (name == f.name) { out = f.sig; return S_OK; }
+    if (c.at >= c.n || ++c.depth > 64) return E_INVALIDARG;
     decltype(c.loc->vt) vt = nullptr;
-    if (!c.loc || !tt_peek_copy(&vt, &c.loc->vt, sizeof(vt)) || !vt) return E_INVALIDARG;
     decltype(vt->Locate) locate_fn = nullptr;
-    if (!tt_peek_copy(&locate_fn, &vt->Locate, sizeof(locate_fn)) || !locate_fn ||
-        !tt_code_callable((const void *)locate_fn))
-        return E_INVALIDARG;
-    RoBuilder b; b.vt = &rb_vtbl;
-    PendingDefault pd, *saved;
-    pd.builder = &b;
-    HRESULT hr;
+    RoGuestCallBuf *gbuf = nullptr;
     {
-        tt::UnwindUndo on_unwind([&] { return (void *)(saved = pending); }, [](void *p) { pending = (PendingDefault *)p; });
-        pending = &pd;
-        tt::AppCall call;
-        hr = locate_fn(c.loc, raw_el, &b);
-    }
-    pending = saved;
-    if (FAILED_(hr)) return hr;
-    if (!b.set) return E_UNEXPECTED;   /* the locator found nothing for it */
-    if (b.sig == "\x01") {   /* rc/ig with a parameterized default interface */
-        std::vector<const WCHAR *> el;
-        for (auto &e : pd.el) el.push_back((const WCHAR *)e.c_str());
-        std::string d;
-        if (FAILED_(hr = elements_sig(c.loc, (UINT32)el.size(), el.data(), c.depth, d))) return hr;
-        out = pd.kind + "(" + pd.name + ";" + d + ")";
-        return S_OK;
-    }
-    if (!b.sig.compare(0, 7, "struct(")) {
-        out = b.sig;
-        for (auto &f : b.fields) {
-            const WCHAR *one = (const WCHAR *)f.c_str();
-            std::string fs;
-            if (FAILED_(hr = elements_sig(c.loc, 1, &one, c.depth, fs))) return hr;
-            out += ";" + fs;
+        std::u16string wname;
+        if (c.el_u16) {
+            wname = c.el_u16[c.at++];
+            if (wname.empty()) return E_INVALIDARG;
+        } else {
+            const WCHAR *p = c.el_ptrs[c.at++];
+            if (!p || !tt_read_guest_wstr(p, wname, 1024) || wname.empty()) return E_INVALIDARG;
         }
-        out += ")";
-        return S_OK;
+        std::string name = u8((const WCHAR *)wname.c_str());
+        for (auto &f : fundamentals) if (name == f.name) { out = f.sig; return S_OK; }
+        if (!c.loc || !tt_peek_copy(&vt, &c.loc->vt, sizeof(vt)) || !vt) return E_INVALIDARG;
+        if (!tt_peek_copy(&locate_fn, &vt->Locate, sizeof(locate_fn)) || !locate_fn ||
+            !tt_code_callable((const void *)locate_fn))
+            return E_INVALIDARG;
+        const RoBuilderVtbl *gvt = guest_rb_vtbl();
+        if (!gvt) return E_OUTOFMEMORY;
+        gbuf = static_cast<RoGuestCallBuf *>(tt_heap_alloc(offsetof(RoGuestCallBuf, name) + (wname.size() + 1) * sizeof(WCHAR), false));
+        if (!gbuf) return E_OUTOFMEMORY;
+        gbuf->b.vt = gvt;
+        memcpy(gbuf->name, wname.data(), wname.size() * sizeof(WCHAR));
+        gbuf->name[wname.size()] = 0;
     }
-    out = b.sig;
-    if (b.args) {   /* pinterface({piid};args...) */
-        for (UINT32 i = 0; i < b.args; i++) {
-            std::string a;
-            if (FAILED_(hr = type_sig(c, a))) return hr;
-            out += ";" + a;
+    auto *fr = new (std::nothrow) RoTypeFrame();
+    if (!fr) { tt_heap_free(gbuf); return E_OUTOFMEMORY; }
+    fr->gbuf = gbuf;
+    fr->b.builder = &gbuf->b;
+
+    HRESULT hr = S_OK;
+    {
+        tt::UnwindUndo fr_undo(fr, [](void *p) { delete static_cast<RoTypeFrame *>(p); }, true);
+        RoBuilderState *saved = nullptr;
+        {
+            tt::UnwindUndo on_unwind([&] { return (void *)(saved = pending); }, [](void *p) { pending = (RoBuilderState *)p; });
+            pending = &fr->b;
+            tt::AppCall call;
+            hr = locate_fn(c.loc, gbuf->name, &gbuf->b);
         }
-        out += ")";
+        pending = saved;
+        tt_heap_free(fr->gbuf);
+        fr->gbuf = nullptr;
+        if (SUCCEEDED_(hr)) {
+            if (!fr->b.set) {
+                hr = E_UNEXPECTED;   /* the locator found nothing for it */
+            } else if (fr->b.sig == "\x01") {   /* rc/ig with a parameterized default interface */
+                fr->sub.clear();
+                hr = elements_sig_u16(c.loc, (UINT32)fr->b.el.size(), fr->b.el.data(), c.depth, fr->sub);
+                if (SUCCEEDED_(hr)) out = fr->b.kind + "(" + fr->b.name + ";" + fr->sub + ")";
+            } else if (!fr->b.sig.compare(0, 7, "struct(")) {
+                out = fr->b.sig;
+                for (size_t i = 0; i < fr->b.fields.size(); i++) {
+                    fr->sub.clear();
+                    hr = elements_sig_u16(c.loc, 1, &fr->b.fields[i], c.depth, fr->sub);
+                    if (FAILED_(hr)) break;
+                    out += ";" + fr->sub;
+                }
+                if (SUCCEEDED_(hr)) out += ")";
+            } else {
+                out = fr->b.sig;
+                if (fr->b.args) {   /* pinterface({piid};args...) */
+                    for (UINT32 i = 0; i < fr->b.args; i++) {
+                        fr->sub.clear();
+                        hr = type_sig(c, fr->sub);
+                        if (FAILED_(hr)) break;
+                        out += ";" + fr->sub;
+                    }
+                    if (SUCCEEDED_(hr)) out += ")";
+                }
+            }
+        }
+        fr_undo.end();
     }
-    return S_OK;
+    delete fr;
+    return hr;
 }
-struct ParamExtra { std::string sig; };
 }
 
 static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR **el, const RoLocator *loc, GUID *iid, HANDLE *extra)
@@ -854,32 +921,55 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
     if (!n || n > 1024u || !el || !loc || !tt_probe_read_array(el, n, sizeof(const WCHAR *))) return E_INVALIDARG;
     memset(iid, 0, sizeof *iid);   /* bad arguments leave both outputs alone */
     if (extra) *extra = nullptr;
-    std::string sig;
-    HRESULT hr = elements_sig(loc, n, el, 0, sig);
-    if (FAILED_(hr)) return hr;
-    if (sig.compare(0, 11, "pinterface(")) return E_INVALIDARG;   /* only instances of parameterized types have such an IID */
+    auto *top = new (std::nothrow) RoTopState();
+    if (!top) return E_OUTOFMEMORY;
+    top->el.resize(n);
+    memcpy(top->el.data(), el, (size_t)n * sizeof(const WCHAR *));
+    HRESULT hr;
+    {
+        tt::UnwindUndo top_undo(top, [](void *p) { delete static_cast<RoTopState *>(p); }, true);
+        hr = elements_sig_ptrs(loc, n, top->el.data(), 0, top->sig);
+        top_undo.end();
+    }
+    if (FAILED_(hr)) { delete top; return hr; }
+    if (top->sig.compare(0, 11, "pinterface(")) { delete top; return E_INVALIDARG; }   /* only instances of parameterized types have such an IID */
     static const unsigned char ns[16] = { 0x11, 0xf4, 0x7a, 0xd5, 0x7b, 0x73, 0x42, 0xc0, 0xab, 0xae, 0x87, 0x8b, 0x1e, 0x16, 0xad, 0xee };
     unsigned char h[EVP_MAX_MD_SIZE];
     std::string data((const char *)ns, sizeof ns);
-    data += sig;
-    if (!EVP_Digest(data.data(), data.size(), h, nullptr, EVP_sha1(), nullptr)) return E_OUTOFMEMORY;
-    ParamExtra *ex = nullptr;
+    data += top->sig;
+    if (!EVP_Digest(data.data(), data.size(), h, nullptr, EVP_sha1(), nullptr)) { delete top; return E_OUTOFMEMORY; }
+    char *ex = nullptr;
     if (extra) {
-        ex = new (std::nothrow) ParamExtra{ sig };
-        if (!ex) return E_OUTOFMEMORY;
+        ex = static_cast<char *>(tt_heap_alloc(top->sig.size() + 1, false));
+        if (!ex) { delete top; return E_OUTOFMEMORY; }
+        memcpy(ex, top->sig.c_str(), top->sig.size() + 1);
     }
+    delete top;
     GUID res = {};
     res.d1 = (DWORD)h[0] << 24 | (DWORD)h[1] << 16 | (DWORD)h[2] << 8 | h[3];
     res.d2 = (WORD)(h[4] << 8 | h[5]);
     res.d3 = (WORD)(((h[6] << 8 | h[7]) & 0x0FFF) | 0x5000);
     memcpy(res.d4, h + 8, 8);
     res.d4[0] = (unsigned char)((res.d4[0] & 0x3F) | 0x80);
-    *iid = res;
-    if (extra) *extra = (HANDLE)ex;
+    if (extra) {
+        HANDLE hex = (HANDLE)ex;
+        if (!tt_poke(extra, hex)) {
+            tt_heap_free(ex);
+            return E_POINTER;
+        }
+    }
+    if (!tt_poke_copy(iid, &res, sizeof res)) {
+        if (extra) {
+            HANDLE nul = nullptr;
+            tt_poke(extra, nul);
+            tt_heap_free(ex);
+        }
+        return E_POINTER;
+    }
     return S_OK;
 }
-static WINAPI void tt_RoFreeParameterizedTypeExtra(HANDLE extra) { delete (ParamExtra *)extra; }
-static WINAPI const char *tt_RoParameterizedTypeExtraGetTypeSignature(HANDLE extra) { return extra ? ((ParamExtra *)extra)->sig.c_str() : nullptr; }
+static WINAPI void tt_RoFreeParameterizedTypeExtra(HANDLE extra) { if (extra) tt_heap_free(extra); }
+static WINAPI const char *tt_RoParameterizedTypeExtraGetTypeSignature(HANDLE extra) { return (const char *)extra; }
 
 TT_EXPORTS("kernel32", winrt, TT_X(RoGetActivationFactory), TT_X(RoActivateInstance), TT_X(RoOriginateLanguageException),
     TT_X(RoRegisterActivationFactories), TT_X(RoRevokeActivationFactories), TT_X(RoOriginateError), TT_X(RoOriginateErrorW),
