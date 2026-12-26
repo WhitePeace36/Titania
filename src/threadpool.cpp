@@ -137,14 +137,22 @@ bool tp_valid_locked(const void *p, uint8_t kind)
     if (!tt_peek_i64(p, &m)) return false;
     return (uint64_t)m == tp_magic_val(p, kind);
 }
-bool tp_unreg(void *p, uint8_t kind)
+static inline void tp_signal_event(HANDLE h)
+{
+    if (!h) return;
+    if (tt::Ref ev = tt::handle(h, TT_OBJ_EVENT)) tt_event_set(ev.get());
+}
+
+bool tp_unreg(void *p, uint8_t kind, bool plain = false)
 {
     if (!p || (((uintptr_t)p & 7u) != 0)) return false;
     uint64_t expected = tp_magic_val(p, kind);
-    tt::ScopedWrLock l(tp_reg_shard(p));
+    pthread_rwlock_t &lk = tp_reg_shard(p);
+    if (plain) pthread_rwlock_wrlock(&lk); else tt::tt_rwlock_wrlock_ns(&lk);
     int64_t m = 0;
     bool ok = tt_peek_i64(p, &m) && (uint64_t)m == expected &&
               __atomic_compare_exchange_n((uint64_t *)p, &expected, (uint64_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (plain) pthread_rwlock_unlock(&lk); else tt::tt_rwlock_unlock_ns(&lk);
     return ok;
 }
 bool tp_valid(const void *p, uint8_t kind)
@@ -256,15 +264,22 @@ struct item_owner {
     bool ctx_unasked = false;                                 /* a timer queue's or registered wait's flags are none of those of sweep439 */
     bool actctx_made = false;                                 /* actctx is the one that was active when the object was made */
     tp_pool *pool = nullptr;                           /* CallbackEnvironment's pool; null: the default pool */
-    void (*destroy)(item_owner *) = nullptr;                  /* unregisters + cleans up (Close*) */
+    void (*destroy)(item_owner *, bool plain) = nullptr;      /* unregisters + cleans up (Close*) */
     void (*free_mem)(item_owner *) = nullptr;                 /* deletes memory when refs hits 0 */
     int refs = 1;                                             /* owning refcount (1 = live; pinned under tp_reg_lock) */
-    void (*free_legacy)(void *) = nullptr; void *legacy = nullptr;   /* timer-queue timer / registered wait */
+    void (*free_legacy)(void *, bool plain) = nullptr; void *legacy = nullptr;   /* timer-queue timer / registered wait */
     HANDLE done_event = nullptr;                              /* signalled when a deferred close frees it */
     ~item_owner();
 };
+static void pool_unref(tp_pool *p, int n = 1, bool plain = false);
 inline void owner_ref(item_owner *o) { __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); }
-inline void owner_unref(item_owner *o) { if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0 && o->free_mem) o->free_mem(o); }
+inline void owner_unref(item_owner *o, bool plain = false)
+{
+    if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0 && o->free_mem) {
+        if (plain && o->pool) { tp_pool *p = o->pool; o->pool = nullptr; pool_unref(p, 1, true); }
+        o->free_mem(o);
+    }
+}
 item_owner *tp_pin_owner(void *p, uint8_t kind)
 {
     tt::ScopedRdLock l(tp_reg_shard(p));
@@ -306,7 +321,7 @@ void owner_done(item_owner *o, int what, bool plain = false)
         if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
             pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
         if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
-        if (reap) { tp_test_hold(200); o->destroy(o); }
+        if (reap) { tp_test_hold(200); o->destroy(o, plain); }
         return;
     }
     if (plain) tt_mutex_lock_plain(&o->lock); else pthread_mutex_lock(&o->lock);
@@ -329,23 +344,23 @@ void owner_done(item_owner *o, int what, bool plain = false)
     if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
         pthread_cond_broadcast(&o->idle);
     if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
-    if (reap) o->destroy(o);
+    if (reap) o->destroy(o, plain);
 }
 /* Close* (CloseThreadpoolWork/Timer/Wait, DeleteTimerQueueTimer, UnregisterWait): Windows does not
  * wait. The object is freed now when nothing is outstanding, otherwise when its last queued or running
  * callback returns (also when the closer is that callback). *others: callbacks outstanding besides the
  * caller's own. Returns true when it was freed now. */
-bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = nullptr)
+bool close_async(item_owner *o, int *others = nullptr, bool *closed_first = nullptr, bool plain = false)
 {
-    pthread_mutex_lock(&o->lock);
+    if (plain) tt_mutex_lock_plain(&o->lock); else pthread_mutex_lock(&o->lock);
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
     bool was = (prev & ST_CLOSED) != 0;   /* closed before: owner_done reaps it (review 246 M1: a second close of an idle one freed it twice) */
     if (closed_first) *closed_first = !was;
     /* (a registered waiter, CloseThreadpoolCleanupGroupMembers' claim included, frees it: the last one, wait_idle_keep) */
     bool idle = !was && !st_outstanding(prev) && !o->idle_waiters;
     if (others) *others = st_queued(prev) + st_running(prev) + st_started(prev) - (tp_current == o ? 1 : 0);
-    pthread_mutex_unlock(&o->lock);
-    if (idle) o->destroy(o);
+    if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
+    if (idle) o->destroy(o, plain);
     return idle;
 }
 /* ---- pools, their work queues and workers ----
@@ -393,7 +408,7 @@ static tp_pool *tp_pin_pool(tp_pool *p)
     return nullptr;
 }
 /* Must be called WITHOUT p->lock or pools_lock held */
-static void pool_unref(tp_pool *p, int n = 1)
+static void pool_unref(tp_pool *p, int n, bool plain)
 {
     if (p->is_default) return;
     int old = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
@@ -405,16 +420,21 @@ static void pool_unref(tp_pool *p, int n = 1)
         }
         /* Unregister under shard write lock before ref reaches 0 so tp_pin_pool cannot pin a dying pool. */
         {
-            tt::ScopedWrLock l(tp_reg_shard(p));
+            pthread_rwlock_t &lk = tp_reg_shard(p);
+            if (plain) pthread_rwlock_wrlock(&lk); else tt::tt_rwlock_wrlock_ns(&lk);
             old = __atomic_load_n(&p->refs, __ATOMIC_ACQUIRE);
-            if (old > n) continue;
+            if (old > n) {
+                if (plain) pthread_rwlock_unlock(&lk); else tt::tt_rwlock_unlock_ns(&lk);
+                continue;
+            }
             __atomic_store_n(&p->refs, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&p->magic, (uint64_t)0, __ATOMIC_RELEASE);
+            if (plain) pthread_rwlock_unlock(&lk); else tt::tt_rwlock_unlock_ns(&lk);
         }
-        pthread_mutex_lock(&pools_lock);
+        if (plain) tt_mutex_lock_plain(&pools_lock); else pthread_mutex_lock(&pools_lock);
         if (live_pools) for (auto it = live_pools->begin(); it != live_pools->end(); ++it)
             if (*it == p) { live_pools->erase(it); break; }
-        pthread_mutex_unlock(&pools_lock);
+        if (plain) tt_mutex_unlock_plain(&pools_lock); else pthread_mutex_unlock(&pools_lock);
         pthread_mutex_destroy(&p->lock);
         delete p;
         return;
@@ -790,7 +810,7 @@ void start_workers(tp_pool *p, int n, bool plain = false)
             if (plain) tt_mutex_lock_plain(&p->lock); else pthread_mutex_lock(&p->lock);
             p->workers -= left;
             if (plain) tt_mutex_unlock_plain(&p->lock); else pthread_mutex_unlock(&p->lock);
-            pool_unref(p, left);
+            pool_unref(p, left, plain);
             if (!__atomic_load_n(&tt_tp_starved, __ATOMIC_ACQUIRE)) injector_kick(plain);   /* it tries again while jobs wait */
             else {   /* tt_tp_tick does: the first free place is the worker's. Set again: a look that still counted the worker may be about to clear it */
                 if (plain) tt_mutex_lock_plain(&pools_lock); else pthread_mutex_lock(&pools_lock);
@@ -877,7 +897,7 @@ void injector_kick(bool plain)
     if (plain) tt_mutex_lock_plain(&pools_lock); else pthread_mutex_lock(&pools_lock);
     if (!injector_started) {
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        injector_started = !pthread_create(&th, &a, injector_main, nullptr); pthread_attr_destroy(&a);   /* (else at the next kick) */
+        injector_started = !(plain ? (pthread_create)(&th, &a, injector_main, nullptr) : pthread_create(&th, &a, injector_main, nullptr)); pthread_attr_destroy(&a);   /* (else at the next kick) */
         __atomic_store_n(&tt_tp_starved, !injector_started, __ATOMIC_RELEASE);   /* (tt_tp_tick clears it, under pools_lock too) */
     }
     pthread_cond_signal(&inject_cond);
@@ -951,7 +971,7 @@ bool jobs_dropped(item_owner *o, int n)
     if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
         pthread_cond_broadcast(&o->idle);
     pthread_mutex_unlock(&o->lock);
-    if (reap) o->destroy(o);
+    if (reap) o->destroy(o, false);
     return reap;
 }
 bool cancel_queued(item_owner *o)
@@ -999,7 +1019,7 @@ bool wait_idle_keep(item_owner *o, bool cancel)
     pthread_mutex_unlock(&o->lock);
     return closed && idle;
 }
-void wait_idle(item_owner *o, bool cancel) { if (wait_idle_keep(o, cancel)) o->destroy(o); }
+void wait_idle(item_owner *o, bool cancel) { if (wait_idle_keep(o, cancel)) o->destroy(o, false); }
 
 /* ---- cleanup groups ---- */
 struct cleanup_group {
@@ -1064,12 +1084,12 @@ void group_add(item_owner *o, cleanup_group *g)
     o->owner_group = g;   /* takes caller's pinned ref */
     pthread_mutex_lock(&g->lock); group_list_push_back(g, o); pthread_mutex_unlock(&g->lock);
 }
-void group_remove(item_owner *o)
+void group_remove(item_owner *o, bool plain = false)
 {
     if (o->group) {
-        pthread_mutex_lock(&o->group->lock);
+        if (plain) tt_mutex_lock_plain(&o->group->lock); else pthread_mutex_lock(&o->group->lock);
         group_list_unlink(o->group, o);
-        pthread_mutex_unlock(&o->group->lock);
+        if (plain) tt_mutex_unlock_plain(&o->group->lock); else pthread_mutex_unlock(&o->group->lock);
         o->group = nullptr;
     }
     if (o->owner_group) { cleanup_group *g = o->owner_group; o->owner_group = nullptr; group_unref(g); }
@@ -1285,13 +1305,15 @@ bool timer_thread_start(void)
     }
     return timer_thread_started;
 }
-void timer_forget(timer_entry *t)
+void timer_forget(timer_entry *t, bool plain = false)
 {
-    pthread_mutex_lock(&t_lock);
+    if (plain) tt_mutex_lock_plain(&t_lock); else pthread_mutex_lock(&t_lock);
     t->dead = true;
     t->armed = false;
+    t->is_set = false;
+    t->due_ft = 0;
     if (timers && t->heap_idx >= 0) theap_remove(*timers, t);
-    pthread_mutex_unlock(&t_lock);
+    if (plain) tt_mutex_unlock_plain(&t_lock); else pthread_mutex_unlock(&t_lock);
 }
 /* the wall clock was set (tt_clock_watch): absolute timers' deadlines from their FILETIMEs again */
 void timer_clock_set(void)
@@ -1716,7 +1738,7 @@ static void close_wait(item_owner *o)
     }
     bool reap = idle && !o->idle_waiters;
     pthread_mutex_unlock(&o->lock);
-    if (reap) o->destroy(o);
+    if (reap) o->destroy(o, false);
 }
 
 /* ------------------------------------------------------------------ work */
@@ -1725,15 +1747,15 @@ typedef void (WINAPI *TP_WORK_CALLBACK)(instance *, void *, item_owner *);
 typedef void (WINAPI *TP_SIMPLE_CALLBACK)(instance *, void *);
 static void run_work(item_owner *o, instance *in, void *) { ((TP_WORK_CALLBACK)o->cb)(in, o->ctx, o); }
 /* the end of a pool object: its legacy wrapper, the cleanup group, a deferred close's event */
-static void destroy_common(item_owner *o)
+static void destroy_common(item_owner *o, bool plain)
 {
-    group_remove(o);
+    group_remove(o, plain);
     if (o->actctx) { tt_actctx_unhold(o->actctx); o->actctx = nullptr; }
-    if (o->free_legacy) o->free_legacy(o->legacy);
-    if (o->done_event) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(o->done_event); }
+    if (o->free_legacy) o->free_legacy(o->legacy, plain);
+    tp_signal_event(o->done_event);
 }
 static void free_work(item_owner *o) { delete o; }
-static void destroy_work(item_owner *o) { tp_unreg(o, TP_KIND_WORK); destroy_common(o); owner_unref(o); }
+static void destroy_work(item_owner *o, bool plain) { tp_unreg(o, TP_KIND_WORK, plain); destroy_common(o, plain); owner_unref(o, plain); }
 
 /* ntdll's thread pool raises for a misused argument instead of failing (no lock and no reference held: it unwinds) */
 namespace {
@@ -1867,7 +1889,7 @@ static void run_simple_owned(item_owner *o, instance *in, void *)
     ((TP_SIMPLE_CALLBACK)o->cb)(in, o->ctx);
 }
 static void free_simple_owned(item_owner *o) { delete o; }
-static void destroy_simple_owned(item_owner *o) { destroy_common(o); owner_unref(o); }
+static void destroy_simple_owned(item_owner *o, bool plain) { destroy_common(o, plain); owner_unref(o, plain); }
 
 static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
@@ -2007,12 +2029,12 @@ static void free_timer(item_owner *o)
 {
     delete (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner));
 }
-static void destroy_timer(item_owner *o)
+static void destroy_timer(item_owner *o, bool plain)
 {
     tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner));
-    tp_unreg(t, TP_KIND_TIMER);
-    destroy_common(o);
-    owner_unref(o);
+    tp_unreg(t, TP_KIND_TIMER, plain);
+    destroy_common(o, plain);
+    owner_unref(o, plain);
 }
 static WINAPI tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
@@ -2087,12 +2109,12 @@ static void free_wait(item_owner *o)
 {
     delete (wait_state *)((uint8_t *)o - offsetof(wait_state, owner));
 }
-static void destroy_wait(item_owner *o)
+static void destroy_wait(item_owner *o, bool plain)
 {
     wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner));
-    tp_unreg(w, TP_KIND_WAIT);
-    destroy_common(o);   /* disarmed for good (wait_shutdown): its waiter does not know it */
-    owner_unref(o);
+    tp_unreg(w, TP_KIND_WAIT, plain);
+    destroy_common(o, plain);   /* disarmed for good (wait_shutdown): its waiter does not know it */
+    owner_unref(o, plain);
 }
 static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
@@ -2356,19 +2378,20 @@ static void free_io(item_owner *o)
     io->~tp_io();
     tt_heap_free(io);
 }
-static void destroy_io(item_owner *o)
+static void destroy_io(item_owner *o, bool plain)
 {
     tp_io *io = (tp_io *)((uint8_t *)o - offsetof(tp_io, owner));
-    tp_unreg(io, TP_KIND_IO);
+    tp_unreg(io, TP_KIND_IO, plain);
     {
-        tt::ScopedWrLock wl(io_lock);
-        pthread_mutex_lock(&o->lock);
+        if (plain) pthread_rwlock_wrlock(&io_lock); else tt::tt_rwlock_wrlock_ns(&io_lock);
+        if (plain) tt_mutex_lock_plain(&o->lock); else pthread_mutex_lock(&o->lock);
         io->destroyed = true;
         if (io->pending_ops == 0) io_bindings->erase(io->id);
-        pthread_mutex_unlock(&o->lock);
+        if (plain) tt_mutex_unlock_plain(&o->lock); else pthread_mutex_unlock(&o->lock);
+        if (plain) pthread_rwlock_unlock(&io_lock); else tt::tt_rwlock_unlock_ns(&io_lock);
     }
-    destroy_common(o);
-    owner_unref(o);
+    destroy_common(o, plain);
+    owner_unref(o, plain);
 }
 /* the TP_IO of h, or null with the Win32 error in *err (no SetLastError: ntdll's TpAllocIoCompletion shares it) */
 static tp_io *io_alloc(HANDLE h, void *cb, bool native, void *ctx, const callback_env *env, DWORD *err)
@@ -2453,7 +2476,7 @@ static bool io_skip_started(item_owner *o)
         }
     }
     pthread_mutex_unlock(&o->lock);
-    if (reap) o->destroy(o);
+    if (reap) o->destroy(o, false);
     return reap;
 }
 static WINAPI void tt_WaitForThreadpoolIoCallbacks(tp_io *io, BOOL cancel)
@@ -2652,8 +2675,7 @@ static void release_claimed_async(item_owner *o, int claim)
 {
     if (o->kind == 'T') {
         tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner));
-        timer_arm(&t->entry, 0, 0, false);
-        timer_forget(&t->entry);
+        timer_forget(&t->entry, true);
     } else if (o->kind == 'A') {
         wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner));
         tt_mutex_lock_plain(&wq_lock);
@@ -2670,7 +2692,7 @@ static void release_claimed_async(item_owner *o, int claim)
         tt_mutex_unlock_plain(&wq_lock);
     }
     if (claim != CLAIM_WAIT) {
-        close_async(o);
+        close_async(o, nullptr, nullptr, true);
         return;
     }
     tt_mutex_lock_plain(&o->lock);
@@ -2679,7 +2701,7 @@ static void release_claimed_async(item_owner *o, int claim)
     if (last) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
     bool idle = !st_outstanding(prev);
     tt_mutex_unlock_plain(&o->lock);
-    if (last && idle) o->destroy(o);
+    if (last && idle) o->destroy(o, true);
 }
 /* waits for the callbacks and closes; the last registered waiter frees the object.
  * Returns true if this call closed the object (false if the callback already closed it while waiting). */
@@ -2703,7 +2725,7 @@ static bool close_claimed(item_owner *o, int claim, size_t *done_idx = nullptr)
     bool ran = o->kind == 'P' && __atomic_load_n(&o->simple_ran, __ATOMIC_ACQUIRE);
     if (done_idx) ++*done_idx;
     pthread_mutex_unlock(&o->lock);
-    if (last && idle) o->destroy(o);
+    if (last && idle) o->destroy(o, false);
     tt_nosuspend_leave();
     return !(prev & ST_CLOSED) && !ran;
 }
@@ -3043,24 +3065,24 @@ static void WINAPI legacy_timer_cb(instance *in, void *ctx, tp_timer *t)
     if (l->cb) l->cb(l->ctx, TRUE);
 }
 /* the timer's pool object is gone: out of its queue; a queue being deleted goes with its last timer */
-static void legacy_timer_free(void *p)
+static void legacy_timer_free(void *p, bool plain)
 {
     legacy_timer *l = (legacy_timer *)p;
-    tp_unreg(l, TP_KIND_LTIMER);
+    tp_unreg(l, TP_KIND_LTIMER, plain);
     timer_queue *q = l->q;
-    pthread_mutex_lock(&q->lock);
+    if (plain) tt_mutex_lock_plain(&q->lock); else pthread_mutex_lock(&q->lock);
     tq_list_unlink(q, l);
     bool last = q->deleting && q->timers_count == 0;
     HANDLE done = q->done;
     HANDLE od = q->others_done && q->timers_count == 1 && q->timers_head == q->keep ? q->others_done : nullptr;
     if (od) q->others_done = nullptr;
-    pthread_mutex_unlock(&q->lock);
+    if (plain) tt_mutex_unlock_plain(&q->lock); else pthread_mutex_unlock(&q->lock);
     lt_unref(l);
-    if (od) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(od); }
+    tp_signal_event(od);
     if (!last) return;
-    tp_unreg(q, TP_KIND_TQUEUE);
+    tp_unreg(q, TP_KIND_TQUEUE, plain);
     tq_unref(q);
-    if (done) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(done); }
+    tp_signal_event(done);
 }
 static WINAPI HANDLE tt_CreateTimerQueue(void)
 {
@@ -3283,7 +3305,7 @@ static BOOL register_wait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULON
     if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
     if (!l->w) { delete l; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    l->w->owner.legacy = l; l->w->owner.free_legacy = [](void *p) { tp_unreg(p, TP_KIND_LWAIT); delete (legacy_wait *)p; };
+    l->w->owner.legacy = l; l->w->owner.free_legacy = [](void *p, bool plain) { tp_unreg(p, TP_KIND_LWAIT, plain); delete (legacy_wait *)p; };
     l->w->owner.ctx_unasked = flags & ~0x8u;
     l->w->repeat = !(flags & 0x8 /* WT_EXECUTEONLYONCE */); l->w->repeat_ms = ms;   /* before it is armed: no lock */
     l->w->in_waiter = flags & 0x4 /* WT_EXECUTEINWAITTHREAD */;

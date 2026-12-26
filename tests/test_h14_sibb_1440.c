@@ -701,6 +701,168 @@ static void test_ntdll_keep_last_error(void)
     }
 }
 
+/* ---- Threadpool at_end=true teardown (rev-h14-sibb R1): group_undo & destroy_common done_event ---- */
+
+static volatile LONG g_tp_cancel_hits = 0;
+
+static void CALLBACK tp_noop_work(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK w)
+{
+    (void)inst; (void)ctx; (void)w;
+}
+static void CALLBACK tp_noop_timer(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_TIMER t)
+{
+    (void)inst; (void)ctx; (void)t;
+}
+static void CALLBACK tp_noop_wait(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WAIT w, TP_WAIT_RESULT r)
+{
+    (void)inst; (void)ctx; (void)w; (void)r;
+}
+static void CALLBACK tp_cancel_exit_cb(void *obj_ctx, void *cleanup_ctx)
+{
+    (void)obj_ctx; (void)cleanup_ctx;
+    InterlockedIncrement(&g_tp_cancel_hits);
+    /* Exit mid-CloseThreadpoolCleanupGroupMembers so group_undo (at_end=true) tears down remaining TP_TIMER/TP_WORK/TP_WAIT */
+    ExitThread(0);
+}
+
+static DWORD WINAPI tp_group_exit_thread(void *p)
+{
+    PTP_CLEANUP_GROUP grp = (PTP_CLEANUP_GROUP)p;
+    CloseThreadpoolCleanupGroupMembers(grp, TRUE, NULL);
+    return 0;
+}
+
+struct tp_fin_arg {
+    HANDLE ev_in_fin;
+    HANDLE ev_never;
+    HANDLE worker;
+};
+
+static void CALLBACK tp_fin_cb(PTP_CALLBACK_INSTANCE inst, void *ctx)
+{
+    (void)inst;
+    struct tp_fin_arg *a = (struct tp_fin_arg *)ctx;
+    HANDLE dup = NULL;
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                    GetCurrentProcess(), &dup, THREAD_ALL_ACCESS, FALSE, 0);
+    a->worker = dup;
+    SetEvent(a->ev_in_fin);
+    WaitForSingleObject(a->ev_never, 5000);
+}
+
+static void CALLBACK tp_fin_work(PTP_CALLBACK_INSTANCE inst, void *ctx, PTP_WORK w)
+{
+    (void)inst; (void)ctx; (void)w;
+}
+
+static void CALLBACK tp_tq_block_cb(void *ctx, BOOLEAN fired)
+{
+    (void)fired;
+    struct tp_fin_arg *a = (struct tp_fin_arg *)ctx;
+    SetEvent(a->ev_in_fin);
+    WaitForSingleObject(a->ev_never, 5000);
+}
+
+static void test_threadpool_at_end_teardown(void)
+{
+    /* 1. CloseThreadpoolCleanupGroupMembers cancel callback exits thread while armed TP_TIMER + idle TP_WORK/TP_WAIT remain */
+    PTP_POOL pool = CreateThreadpool(NULL);
+    PTP_CLEANUP_GROUP grp = CreateThreadpoolCleanupGroup();
+    CHECK(pool && grp, "CreateThreadpool/CleanupGroup");
+    if (pool && grp) {
+        TP_CALLBACK_ENVIRON env;
+        InitializeThreadpoolEnvironment(&env);
+        SetThreadpoolCallbackPool(&env, pool);
+        SetThreadpoolCallbackCleanupGroup(&env, grp, tp_cancel_exit_cb);
+
+        PTP_WORK w1 = CreateThreadpoolWork(tp_noop_work, (void *)1, &env);
+        PTP_TIMER t1 = CreateThreadpoolTimer(tp_noop_timer, (void *)2, &env);
+        PTP_WAIT a1 = CreateThreadpoolWait(tp_noop_wait, (void *)3, &env);
+        PTP_WORK w2 = CreateThreadpoolWork(tp_noop_work, (void *)4, &env);
+        CHECK(w1 && t1 && a1 && w2, "CreateThreadpoolWork/Timer/Wait in group");
+        if (t1) {
+            FILETIME ft;
+            LONGLONG due = -600000000LL; /* 60s relative */
+            ft.dwLowDateTime = (DWORD)due;
+            ft.dwHighDateTime = (DWORD)(due >> 32);
+            SetThreadpoolTimer(t1, &ft, 1000, 0);
+        }
+        HANDLE dummy_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (a1 && dummy_ev) SetThreadpoolWait(a1, dummy_ev, NULL);
+
+        g_tp_cancel_hits = 0;
+        HANDLE th = CreateThread(NULL, 0, tp_group_exit_thread, grp, 0, NULL);
+        CHECK(th != NULL, "CreateThread tp_group_exit_thread");
+        if (th) {
+            CHECK(WaitForSingleObject(th, 2000) == WAIT_OBJECT_0,
+                  "group_undo (at_end=true) exited cleanly with remaining TP_TIMER/TP_WORK/TP_WAIT");
+            CloseHandle(th);
+        }
+        CHECK(g_tp_cancel_hits == 1, "cancel callback ran once before ExitThread (hits=%ld)", (long)g_tp_cancel_hits);
+        DestroyThreadpoolEnvironment(&env);
+        CloseThreadpoolCleanupGroup(grp);
+        CloseThreadpool(pool);
+        if (dummy_ev) CloseHandle(dummy_ev);
+    }
+
+    /* 2. Terminating a worker inside FinalizationCallback reaps closed TP_WORK via wait_undo (at_end=true) without clobbering LastError */
+    HMODULE hnt = GetModuleHandleW(L"ntdll.dll");
+    NTSTATUS (WINAPI *pNtTermThread)(HANDLE, LONG) = hnt ? (void *)GetProcAddress(hnt, "NtTerminateThread") : NULL;
+    if (pNtTermThread) {
+        PTP_POOL p2 = CreateThreadpool(NULL);
+        CHECK(p2 != NULL, "CreateThreadpool p2");
+        if (p2) {
+            struct tp_fin_arg fa = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), NULL };
+            TP_CALLBACK_ENVIRON env2;
+            InitializeThreadpoolEnvironment(&env2);
+            SetThreadpoolCallbackPool(&env2, p2);
+            env2.FinalizationCallback = tp_fin_cb;
+            PTP_WORK w = CreateThreadpoolWork(tp_fin_work, &fa, &env2);
+            CHECK(w != NULL, "CreateThreadpoolWork with FinalizationCallback");
+            if (w) {
+                SubmitThreadpoolWork(w);
+                CHECK(WaitForSingleObject(fa.ev_in_fin, 2000) == WAIT_OBJECT_0, "entered FinalizationCallback");
+                CloseThreadpoolWork(w);
+                const DWORD S = 0x55AA1357u;
+                SetLastError(S);
+                if (fa.worker) {
+                    CHECK(pNtTermThread(fa.worker, 0) == 0, "NtTerminateThread in FinalizationCallback");
+                    CHECK(GetLastError() == S, "wait_undo (at_end=true) clobbered terminator LastError (0x%lx)",
+                          (unsigned long)GetLastError());
+                    WaitForSingleObject(fa.worker, 2000);
+                    CloseHandle(fa.worker);
+                }
+            }
+            DestroyThreadpoolEnvironment(&env2);
+            CloseThreadpool(p2);
+            CloseHandle(fa.ev_in_fin);
+            CloseHandle(fa.ev_never);
+        }
+    }
+
+    /* 3. Deferred DeleteTimerQueueTimer with a closed/invalid done_event preserves LastError across destroy_common */
+    HANDLE tq = CreateTimerQueue();
+    CHECK(tq != NULL, "CreateTimerQueue for done_event");
+    if (tq) {
+        struct tp_fin_arg ta = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), NULL };
+        HANDLE closed_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CloseHandle(closed_ev); /* invalid/closed handle for done_event */
+        HANDLE tm = NULL;
+        CHECK(CreateTimerQueueTimer(&tm, tq, tp_tq_block_cb, &ta, 1, 0, WT_EXECUTEONLYONCE), "CreateTimerQueueTimer");
+        if (tm) {
+            CHECK(WaitForSingleObject(ta.ev_in_fin, 2000) == WAIT_OBJECT_0, "timer cb started");
+            /* Async delete with closed_ev as CompletionEvent -> returns FALSE/ERROR_IO_PENDING and arms done_event=closed_ev */
+            BOOL del = DeleteTimerQueueTimer(tq, tm, closed_ev);
+            CHECK(!del && GetLastError() == ERROR_IO_PENDING,
+                  "DeleteTimerQueueTimer async pending (del=%d err=%lu)", del, (unsigned long)GetLastError());
+            SetEvent(ta.ev_never);
+        }
+        CHECK(DeleteTimerQueueEx(tq, INVALID_HANDLE_VALUE), "DeleteTimerQueueEx wait after closed done_event");
+        CloseHandle(ta.ev_in_fin);
+        CloseHandle(ta.ev_never);
+    }
+}
+
 int main(void)
 {
     WNDCLASSW wc;
@@ -718,6 +880,7 @@ int main(void)
     test_crt_heapwalk();
     test_set_port_a();
     test_ntdll_keep_last_error();
+    test_threadpool_at_end_teardown();
 
     if (g_fail) {
         printf("TEST_H14_SIBB_1440 FAILED (%d)\n", g_fail);
