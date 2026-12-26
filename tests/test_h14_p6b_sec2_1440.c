@@ -493,13 +493,65 @@ static void test_crypt32_ext(void)
             }
         }
     }
+
+    /* H14P6B-24: I_CryptInstallAsn1Module / GetAsn1Encoder / GetAsn1Decoder / Uninstall lifecycle */
+    HMODULE hAsn = LoadLibraryA("msasn1.dll");
+    typedef void *(WINAPI *pCreateMod)(UINT32, UINT32, UINT32, UINT32, const void *, const void *, const void *, const void *, UINT32);
+    typedef void (WINAPI *pCloseMod)(void *);
+    typedef DWORD (WINAPI *pInstAsn)(void *, DWORD, void *);
+    typedef BOOL (WINAPI *pUninstAsn)(DWORD);
+    typedef void *(WINAPI *pGetAsn)(DWORD);
+
+    pCreateMod fnCreateMod = hAsn ? (pCreateMod)GetProcAddress(hAsn, "ASN1_CreateModule") : NULL;
+    pCloseMod fnCloseMod = hAsn ? (pCloseMod)GetProcAddress(hAsn, "ASN1_CloseModule") : NULL;
+    pInstAsn fnInst = (pInstAsn)GetProcAddress(hC32, "I_CryptInstallAsn1Module");
+    pUninstAsn fnUninst = (pUninstAsn)GetProcAddress(hC32, "I_CryptUninstallAsn1Module");
+    pGetAsn fnGetEnc = (pGetAsn)GetProcAddress(hC32, "I_CryptGetAsn1Encoder");
+    pGetAsn fnGetDec = (pGetAsn)GetProcAddress(hC32, "I_CryptGetAsn1Decoder");
+    if (fnCreateMod && fnCloseMod && fnInst && fnUninst && fnGetEnc && fnGetDec) {
+        void *enc_fns[1] = { NULL };
+        void *dec_fns[1] = { NULL };
+        void *free_fns[1] = { NULL };
+        UINT32 szs[1] = { 4 };
+        void *mod = fnCreateMod(0x22334455u, 0x0100u, 0, 1, enc_fns, dec_fns, free_fns, szs, 0x41534E31u);
+        CHECK(mod != NULL, "ASN1_CreateModule for I_Crypt*Asn1");
+        if (mod) {
+            DWORD h1 = fnInst(mod, 0, NULL);
+            CHECK(h1 != 0, "I_CryptInstallAsn1Module h1=%lu", (unsigned long)h1);
+            if (h1) {
+                void *e1 = fnGetEnc(h1);
+                void *e1b = fnGetEnc(h1);
+                void *d1 = fnGetDec(h1);
+                void *d1b = fnGetDec(h1);
+                CHECK(e1 != NULL && e1 == e1b, "I_CryptGetAsn1Encoder returns stable handle");
+                CHECK(d1 != NULL && d1 == d1b, "I_CryptGetAsn1Decoder returns stable handle");
+                CHECK(fnUninst(h1) == TRUE, "I_CryptUninstallAsn1Module(h1)");
+                CHECK(fnGetEnc(h1) == NULL, "I_CryptGetAsn1Encoder fails after uninstall");
+                CHECK(fnGetDec(h1) == NULL, "I_CryptGetAsn1Decoder fails after uninstall");
+                CHECK(fnUninst(h1) == FALSE, "double I_CryptUninstallAsn1Module fails");
+
+                /* Reinstall into recycled slot gets fresh encoder/decoder */
+                DWORD h2 = fnInst(mod, 0, NULL);
+                CHECK(h2 == h1, "recycled slot handle h2=%lu == h1=%lu", (unsigned long)h2, (unsigned long)h1);
+                if (h2) {
+                    void *e2 = fnGetEnc(h2);
+                    void *d2 = fnGetDec(h2);
+                    CHECK(e2 != NULL && d2 != NULL, "reinstalled slot produces fresh encoder & decoder");
+                    CHECK(fnUninst(h2) == TRUE, "I_CryptUninstallAsn1Module(h2)");
+                }
+            }
+            fnCloseMod(mod);
+        }
+    }
 }
 
 /* ============================================================================
  * 5. H14P6B-26: msasn1.cpp ASN1_Encode re-entrant close UAF / SEH buffer cleanup
  * ============================================================================ */
 typedef void (WINAPI *pAsn1CloseEnc)(void *);
+typedef int (WINAPI *pAsn1BerEncU32)(void *, UINT32, UINT32);
 static pAsn1CloseEnc g_asn1_close_enc = NULL;
+static pAsn1BerEncU32 g_asn1_ber_u32 = NULL;
 static int g_asn1_reent_ran = 0;
 static int WINAPI asn1_reent_close_cb(void *enc, UINT32 tag, void *data)
 {
@@ -508,6 +560,23 @@ static int WINAPI asn1_reent_close_cb(void *enc, UINT32 tag, void *data)
     /* Re-entrantly close our own encoder during ASN1_Encode! Must not UAF after return. */
     if (g_asn1_close_enc) g_asn1_close_enc(enc);
     return 1;
+}
+static int WINAPI asn1_seh_raise_cb(void *enc, UINT32 tag, void *data)
+{
+    (void)tag; (void)data;
+    if (g_asn1_ber_u32) g_asn1_ber_u32(enc, 0x02u, 12345u);
+    RaiseException(0xE0001443u, 0, 0, NULL);
+    return 1;
+}
+struct asn1_encode_args {
+    int (WINAPI *fnEncode)(void *, void *, UINT32, UINT32, BYTE *, UINT32);
+    void *enc;
+    void *data;
+};
+static void call_asn1_encode(void *p)
+{
+    struct asn1_encode_args *a = (struct asn1_encode_args *)p;
+    a->fnEncode(a->enc, a->data, 0, 0x10 /* ALLOCATEBUFFER */, NULL, 0);
 }
 
 static void test_msasn1(void)
@@ -528,6 +597,7 @@ static void test_msasn1(void)
     pAsn1CloseEnc fnCloseEnc = (pAsn1CloseEnc)GetProcAddress(hAsn, "ASN1_CloseEncoder2");
     pEncode fnEncode = (pEncode)GetProcAddress(hAsn, "ASN1_Encode");
     pCmpBit fnCmpBit = (pCmpBit)GetProcAddress(hAsn, "ASN1bitstring_cmp");
+    g_asn1_ber_u32 = (pAsn1BerEncU32)GetProcAddress(hAsn, "ASN1BEREncU32");
 
     if (fnCreateMod && fnCloseMod && fnCreateEnc && fnCloseEnc && fnEncode) {
         g_asn1_close_enc = fnCloseEnc;
@@ -548,6 +618,37 @@ static void test_msasn1(void)
                 CHECK(g_asn1_reent_ran == 1, "re-entrant close encoder callback ran safely");
             }
             fnCloseMod(mod);
+        }
+
+        /* SEH unwind out of ASN1_Encode PDU callback frees allocated output buffer */
+        void *enc_seh[1] = { (void *)asn1_seh_raise_cb };
+        void *mod2 = fnCreateMod(0x12345679u, 0x0100u /* BER */, 0, 1, enc_seh, dec_fns, free_fns, szs, 0x41534E31u);
+        CHECK(mod2 != NULL, "ASN1_CreateModule (SEH)");
+        if (mod2) {
+            void *enc = NULL;
+            int r = fnCreateEnc(mod2, &enc, NULL, 0, NULL);
+            CHECK(r == 0 && enc != NULL, "ASN1_CreateEncoder (SEH) r=%d", r);
+            if (enc) {
+                DWORD dummy = 7;
+                struct asn1_encode_args ea = { fnEncode, enc, &dummy };
+                struct seh_ctx sctx = { 0 };
+                int caught = seh_call(call_asn1_encode, &ea, &sctx);
+                CHECK(caught && sctx.code == 0xE0001443u, "ASN1_Encode SEH caught=%d code=%#lx", caught, (unsigned long)sctx.code);
+                /* ASN1encoding_s::buf is at offset 24 (x64) / 20 (i386) after magic(4), version(4), module(ptr), buf(ptr)... */
+                struct asn1_enc_head {
+                    UINT32 magic;
+                    UINT32 version;
+                    void *module;
+                    BYTE *buf;
+                    UINT32 size;
+                    UINT32 len;
+                };
+                struct asn1_enc_head *eh = (struct asn1_enc_head *)enc;
+                CHECK(eh->buf == NULL && eh->len == 0, "ASN1_Encode SEH unwind freed & cleared buf=%p len=%u",
+                      eh->buf, eh->len);
+                fnCloseEnc(enc);
+            }
+            fnCloseMod(mod2);
         }
     }
     if (fnCmpBit) {

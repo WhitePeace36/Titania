@@ -363,18 +363,6 @@ struct SignCtxTracker {
 };
 static SignCtxTracker &sign_ctx_tracker() { static SignCtxTracker s; return s; }
 
-static bool read_host_file(const WCHAR *win_path, std::vector<BYTE> &out)
-{
-    out.clear();
-    std::string u8;
-    if (!read_wstr_utf8(win_path, u8)) return false;
-    char *up = tt_win_to_unix(u8.c_str());
-    if (!up) return false;
-    bool ok = tt_read_regular_file(up, out, 64u << 20);
-    free(up);
-    return ok;
-}
-
 static bool read_host_file_try(const WCHAR *win_path, tt::TryBuf &out)
 {
     std::string u8;
@@ -952,12 +940,12 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
         break;
     case CRYPTUI_WIZ_IMPORT_FILE_: {
         if (!src.pwszFileName) { tt_set_last_error(E_INVALIDARG_U32_); break; }
-        std::vector<BYTE> data;
-        if (!read_host_file(src.pwszFileName, data) || data.empty()) {
+        tt::TryBuf data;
+        if (!read_host_file_try(src.pwszFileName, data) || data.size() == 0) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             break;
         }
-        cr::BLOB blob{ (DWORD)data.size(), data.data() };
+        cr::BLOB blob{ (DWORD)data.size(), (BYTE *)data.data() };
         auto pPfxIs = c32_fn<pfx_is_t>("PFXIsPFXBlob");
         auto pPfxImp = c32_fn<pfx_imp_t>("PFXImportCertStore");
         if (pPfxIs && pPfxImp && pPfxIs(&blob)) {
@@ -1005,7 +993,7 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
                 }
             }
         }
-        if (!data.empty()) explicit_bzero(data.data(), data.size());
+        if (data.size()) explicit_bzero((void *)const_cast<char *>(data.data()), data.size());
         break;
     }
     default:

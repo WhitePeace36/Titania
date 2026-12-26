@@ -399,6 +399,12 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
 
     PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ compute_cb = nullptr;
     HANDLE h = nullptr;
+    tt::UnwindUndo ctx_undo(nullptr, [](void *p) {
+        auto &st = authz_state();
+        tt_mutex_lock_plain(&st.mu);
+        st.ctxs.erase((HANDLE)p);
+        tt_mutex_unlock_plain(&st.mu);
+    }, true);
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
@@ -409,20 +415,16 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
         compute_cb = it->second.compute_groups_cb;
         h = (HANDLE)(st.next_id++);
         st.ctxs.emplace(h, std::move(ctx));
+        ctx_undo.held((void *)h);
     }
-    tt::UnwindUndo ctx_undo((void *)h, [](void *p) {
-        auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
-        st.ctxs.erase((HANDLE)p);
-    }, true);
     /* Run dynamic group callback outside lock with h already registered */
     if (!populate_dynamic_groups(h, compute_cb, dynamic_group)) {
         DWORD err = tt_get_last_error();
-        ctx_undo.end();
         {
             auto &st = authz_state();
             tt::ScopedLock lk(st.mu);
             st.ctxs.erase(h);
+            ctx_undo.end();
         }
         tt_set_last_error(err);
         return FALSE;
@@ -507,6 +509,12 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
 
     PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ compute_cb = nullptr;
     HANDLE h = nullptr;
+    tt::UnwindUndo ctx_undo(nullptr, [](void *p) {
+        auto &st = authz_state();
+        tt_mutex_lock_plain(&st.mu);
+        st.ctxs.erase((HANDLE)p);
+        tt_mutex_unlock_plain(&st.mu);
+    }, true);
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
@@ -517,19 +525,15 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
         compute_cb = it->second.compute_groups_cb;
         h = (HANDLE)(st.next_id++);
         st.ctxs.emplace(h, std::move(ctx));
+        ctx_undo.held((void *)h);
     }
-    tt::UnwindUndo ctx_undo((void *)h, [](void *p) {
-        auto &st = authz_state();
-        tt::ScopedLock lk(st.mu);
-        st.ctxs.erase((HANDLE)p);
-    }, true);
     if (!populate_dynamic_groups(h, compute_cb, dynamic_group)) {
         DWORD err = tt_get_last_error();
-        ctx_undo.end();
         {
             auto &st = authz_state();
             tt::ScopedLock lk(st.mu);
             st.ctxs.erase(h);
+            ctx_undo.end();
         }
         tt_set_last_error(err);
         return FALSE;
@@ -613,7 +617,7 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    tt::UnwindUndo acs_undo(acs, [](void *p) { delete (AccessCheckState *)p; }, true);
+    tt::UnwindUndo acs_undo(acs, [](void *p) { delete (AccessCheckState *)p; }, false);
     auto finish_acs = [&]() {
         acs_undo.end();
         delete acs;

@@ -482,7 +482,7 @@ static WINAPI BOOL tt_CertEnumPhysicalStore(const void *sys_store, DWORD flags, 
     };
     auto *recs_p = new (std::nothrow) std::vector<phys_rec>();
     if (!recs_p) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    tt::UnwindUndo recs_undo(recs_p, [](void *p) { delete (std::vector<phys_rec> *)p; }, true);
+    tt::UnwindUndo recs_undo(recs_p, [](void *p) { delete (std::vector<phys_rec> *)p; }, false);
     auto &recs = *recs_p;
 
     /* Always include the .Default registry physical store */
@@ -1491,6 +1491,18 @@ static WINAPI DWORD tt_I_CryptInstallAsn1Module(void *pModule, DWORD flags, void
     return (DWORD)g_asn1_mods.size();
 }
 
+static void asn1_mod_unpin_plain(void *p)
+{
+    size_t idx = (size_t)(uintptr_t)p - 1u;
+    tt_mutex_lock_plain(&asn1_mod_lock);
+    if (idx < g_asn1_mods.size()) {
+        auto &slot = g_asn1_mods[idx];
+        if (slot.pins > 0) slot.pins--;
+        if (slot.pins == 0 && slot.removing) pthread_cond_broadcast(&asn1_mod_cv);
+    }
+    tt_mutex_unlock_plain(&asn1_mod_lock);
+}
+
 static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
 {
     void *enc = nullptr, *dec = nullptr;
@@ -1500,11 +1512,7 @@ static WINAPI BOOL tt_I_CryptUninstallAsn1Module(DWORD h)
             return fail(E_INVALIDARG_);
         g_asn1_mods[h - 1].removing = true;
         while (g_asn1_mods[h - 1].pins > 0) {
-            tt_nosuspend_enter();
-            tt_ns_blocked++;
             pthread_cond_wait(&asn1_mod_cv, &asn1_mod_lock);
-            tt_ns_blocked--;
-            tt_nosuspend_leave();
         }
         enc = g_asn1_mods[h - 1].encoder;
         dec = g_asn1_mods[h - 1].decoder;
@@ -1528,6 +1536,7 @@ static WINAPI void *tt_I_CryptGetAsn1Encoder(DWORD h)
 {
     void *mod = nullptr;
     uint64_t gen = 0;
+    tt::UnwindUndo pin_undo(nullptr, asn1_mod_unpin_plain, true);
     {
         tt::ScopedLock lk(asn1_mod_lock);
         if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing) {
@@ -1537,6 +1546,7 @@ static WINAPI void *tt_I_CryptGetAsn1Encoder(DWORD h)
         mod = g_asn1_mods[h - 1].module;
         gen = g_asn1_mods[h - 1].gen;
         g_asn1_mods[h - 1].pins++;
+        pin_undo.held((void *)(uintptr_t)h);
     }
     typedef int (WINAPI *ce_t)(void *, void **, BYTE *, ULONG, void *);
     auto ce = api<ce_t>("msasn1", "ASN1_CreateEncoder");
@@ -1549,6 +1559,7 @@ static WINAPI void *tt_I_CryptGetAsn1Encoder(DWORD h)
         auto &slot = g_asn1_mods[h - 1];
         if (slot.pins > 0) slot.pins--;
         if (slot.pins == 0 && slot.removing) pthread_cond_broadcast(&asn1_mod_cv);
+        pin_undo.end();
         if (created) {
             if (slot.active && !slot.removing && slot.gen == gen) {
                 if (!slot.encoder) {
@@ -1574,6 +1585,7 @@ static WINAPI void *tt_I_CryptGetAsn1Decoder(DWORD h)
 {
     void *mod = nullptr;
     uint64_t gen = 0;
+    tt::UnwindUndo pin_undo(nullptr, asn1_mod_unpin_plain, true);
     {
         tt::ScopedLock lk(asn1_mod_lock);
         if (h == 0 || h > g_asn1_mods.size() || !g_asn1_mods[h - 1].active || g_asn1_mods[h - 1].removing) {
@@ -1583,6 +1595,7 @@ static WINAPI void *tt_I_CryptGetAsn1Decoder(DWORD h)
         mod = g_asn1_mods[h - 1].module;
         gen = g_asn1_mods[h - 1].gen;
         g_asn1_mods[h - 1].pins++;
+        pin_undo.held((void *)(uintptr_t)h);
     }
     typedef int (WINAPI *cd_t)(void *, void **, BYTE *, ULONG, void *);
     auto cd = api<cd_t>("msasn1", "ASN1_CreateDecoder");
@@ -1595,6 +1608,7 @@ static WINAPI void *tt_I_CryptGetAsn1Decoder(DWORD h)
         auto &slot = g_asn1_mods[h - 1];
         if (slot.pins > 0) slot.pins--;
         if (slot.pins == 0 && slot.removing) pthread_cond_broadcast(&asn1_mod_cv);
+        pin_undo.end();
         if (created) {
             if (slot.active && !slot.removing && slot.gen == gen) {
                 if (!slot.decoder) {
@@ -2410,7 +2424,7 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
     };
     auto *ks = new (std::nothrow) KeyIdEnumState();
     if (!ks) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    tt::UnwindUndo ks_undo(ks, [](void *p) { delete (KeyIdEnumState *)p; }, true);
+    tt::UnwindUndo ks_undo(ks, [](void *p) { delete (KeyIdEnumState *)p; }, false);
     auto &snap = ks->snap;
     pthread_mutex_lock(&keyid_lock);
     auto take = [&](const std::string &hex, const std::vector<keyid_prop> &props) {
@@ -2761,37 +2775,38 @@ static WINAPI void tt_I_CryptWalkAllLruCacheEntries(void *cache, BOOL (WINAPI *c
     struct LruWalk { std::vector<lru_entry *> snap; size_t next = 0; };
     auto *walk = new (std::nothrow) LruWalk();
     if (!walk) return;
+    tt::UnwindUndo walk_undo(nullptr, [](void *p) {
+        auto *w = (LruWalk *)p;
+        size_t n_dead = 0;
+        tt_mutex_lock_plain(&lru_table_lock);
+        for (size_t i = w->next; i < w->snap.size(); i++) {
+            lru_entry *e = w->snap[i];
+            if (!g_lru_entries.count(e)) continue;
+            if (--e->refs <= 0) {
+                if (e->in_cache && e->cache && g_lru_caches.count(e->cache)) {
+                    auto &vec = e->cache->entries;
+                    auto it = std::find(vec.begin(), vec.end(), e);
+                    if (it != vec.end()) vec.erase(it);
+                    e->in_cache = false;
+                }
+                g_lru_entries.erase(e);
+                w->snap[n_dead++] = e;
+            }
+        }
+        tt_mutex_unlock_plain(&lru_table_lock);
+        for (size_t i = 0; i < n_dead; i++) { w->snap[i]->magic = 0; delete w->snap[i]; }
+        delete w;
+    }, true);
     {
         tt::ScopedLock lk(lru_table_lock);
         auto *c = (lru_cache *)cache;
         if (c && g_lru_caches.count(c) && c->magic == 0x4355524Cu) {
             walk->snap.reserve(c->entries.size());
             for (lru_entry *e : c->entries) { e->refs++; walk->snap.push_back(e); }
+            if (!walk->snap.empty()) walk_undo.held(walk);
         }
     }
-    tt::UnwindUndo walk_undo(walk, [](void *p) {
-        auto *w = (LruWalk *)p;
-        std::vector<lru_entry *> dead;
-        {
-            tt::ScopedLock lk(lru_table_lock);
-            for (size_t i = w->next; i < w->snap.size(); i++) {
-                lru_entry *e = w->snap[i];
-                if (!g_lru_entries.count(e)) continue;
-                if (--e->refs <= 0) {
-                    if (e->in_cache && e->cache && g_lru_caches.count(e->cache)) {
-                        auto &vec = e->cache->entries;
-                        auto it = std::find(vec.begin(), vec.end(), e);
-                        if (it != vec.end()) vec.erase(it);
-                        e->in_cache = false;
-                    }
-                    g_lru_entries.erase(e);
-                    dead.push_back(e);
-                }
-            }
-        }
-        for (lru_entry *e : dead) { e->magic = 0; delete e; }
-        delete w;
-    }, true);
+    if (walk->snap.empty()) { delete walk; return; }
     bool cont = true;
     while (walk->next < walk->snap.size()) {
         lru_entry *e = walk->snap[walk->next];

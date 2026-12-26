@@ -16,6 +16,7 @@
 #include "crypt_int.h"
 #include "util/endian.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/str_conv.h"
@@ -694,20 +695,23 @@ struct SafeAttrSet {
 bool probe_and_copy_attrs(const ATTRS *src, SafeAttrSet &dst)
 {
     if (!src) return true;
-    if (!tt_mem_readable(src, sizeof *src)) return false;
-    if (src->cAttr == 0) return true;
+    ATTRS attrs_s{};
+    if (!tt_peek_copy(&attrs_s, src, sizeof attrs_s)) return false;
+    if (attrs_s.cAttr == 0) return true;
     constexpr DWORD MAX_ATTRS = 64u;
     constexpr DWORD MAX_VALS  = 64u;
     constexpr DWORD MAX_BLOB  = 1024u * 1024u;
     constexpr size_t MAX_TOTAL_BYTES = 16u * 1024u * 1024u;
-    if (src->cAttr > MAX_ATTRS || !src->rgAttr) return false;
+    if (attrs_s.cAttr > MAX_ATTRS || !attrs_s.rgAttr) return false;
     size_t attr_bytes = 0;
-    if (!tt::checked_mul<size_t>(src->cAttr, sizeof(ATTR), &attr_bytes) ||
-        !tt_mem_readable(src->rgAttr, attr_bytes))
+    if (!tt::checked_mul<size_t>(attrs_s.cAttr, sizeof(ATTR), &attr_bytes) ||
+        !tt_mem_readable(attrs_s.rgAttr, attr_bytes))
         return false;
     size_t total_bytes = 0;
-    for (DWORD i = 0; i < src->cAttr; i++) {
-        const ATTR &a = src->rgAttr[i];
+    BYTE chunk[4096];
+    for (DWORD i = 0; i < attrs_s.cAttr; i++) {
+        ATTR a{};
+        if (!tt_peek_copy(&a, attrs_s.rgAttr + i, sizeof a)) return false;
         std::string oid;
         if (!a.pszObjId || !read_safe_astr(a.pszObjId, oid) || oid.empty()) return false;
         if (a.cValue > MAX_VALS || (a.cValue && !a.rgValue)) return false;
@@ -718,7 +722,8 @@ bool probe_and_copy_attrs(const ATTRS *src, SafeAttrSet &dst)
         dst.oids.push_back(std::move(oid));
         dst.vals.emplace_back();
         for (DWORD j = 0; j < a.cValue; j++) {
-            const BLOB &b = a.rgValue[j];
+            BLOB b{};
+            if (!tt_peek_copy(&b, a.rgValue + j, sizeof b)) return false;
             size_t next_total = 0;
             if (b.cbData > MAX_BLOB ||
                 !tt::checked_add(total_bytes, (size_t)b.cbData, &next_total) ||
@@ -726,7 +731,13 @@ bool probe_and_copy_attrs(const ATTRS *src, SafeAttrSet &dst)
                 (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))))
                 return false;
             tt::TryBuf tb;
-            if (b.cbData && !tb.append(b.pbData, b.cbData)) return false;
+            size_t off = 0;
+            while (off < b.cbData) {
+                size_t n = std::min<size_t>(sizeof chunk, (size_t)b.cbData - off);
+                if (!tt_peek_copy(chunk, b.pbData + off, n) || !tb.append(chunk, n))
+                    return false;
+                off += n;
+            }
             total_bytes = next_total;
             dst.vals.back().push_back(std::move(tb));
         }

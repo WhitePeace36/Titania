@@ -1311,26 +1311,6 @@ static WINAPI ASN1error_e tt_ASN1_CreateEncoder(
     return ASN1_SUCCESS_;
 }
 
-static void enc_unpin_and_maybe_free(EncoderImpl *impl)
-{
-    ASN1octet_t *buf_to_free = nullptr;
-    bool do_free = false;
-    {
-        tt::ScopedLock l(g_asn1_lock);
-        if (impl->pins > 0) impl->pins--;
-        if (impl->pins == 0 && impl->closing) {
-            do_free = true;
-            if (impl->close_free_buf && impl->owns_buf && impl->pub.buf)
-                buf_to_free = impl->pub.buf;
-        }
-    }
-    if (buf_to_free) tracked_free(buf_to_free);
-    if (do_free) {
-        impl->pub.magic = 0;
-        free(impl);
-    }
-}
-
 static WINAPI void tt_ASN1_CloseEncoder(ASN1encoding_t pEncoderInfo)
 {
     if (!pEncoderInfo) return;
@@ -1491,6 +1471,47 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
     struct EncPinGuard { EncoderImpl *impl; bool allocated_here; };
     auto *eg = new (std::nothrow) EncPinGuard{ impl, allocated_here };
     if (!eg) return enc_set_err(pEncoderInfo, ASN1_ERR_MEMORY_);
+    tt::UnwindUndo eg_undo(nullptr, [](void *p) {
+        auto *g = (EncPinGuard *)p;
+        EncoderImpl *e = g->impl;
+        ASN1octet_t *buf1 = nullptr;
+        ASN1octet_t *buf2 = nullptr;
+        bool do_free = false;
+        tt_mutex_lock_plain(&g_asn1_lock);
+        if (g->allocated_here && e->owns_buf && e->pub.buf) {
+            auto it = g_allocs.find(e->pub.buf);
+            if (it != g_allocs.end()) {
+                g_allocs.erase(it);
+                buf1 = e->pub.buf;
+            }
+            e->pub.buf = nullptr;
+            e->pub.pos = nullptr;
+            e->pub.size = 0;
+            e->pub.len = 0;
+            e->owns_buf = false;
+        }
+        if (e->pins > 0) e->pins--;
+        if (e->pins == 0 && e->closing) {
+            do_free = true;
+            if (e->close_free_buf && e->owns_buf && e->pub.buf) {
+                auto it = g_allocs.find(e->pub.buf);
+                if (it != g_allocs.end()) {
+                    g_allocs.erase(it);
+                    buf2 = e->pub.buf;
+                }
+                e->pub.buf = nullptr;
+                e->owns_buf = false;
+            }
+        }
+        tt_mutex_unlock_plain(&g_asn1_lock);
+        delete g;
+        if (buf1) free(buf1);
+        if (buf2 && buf2 != buf1) free(buf2);
+        if (do_free) {
+            e->pub.magic = 0;
+            free(e);
+        }
+    }, true);
     {
         tt::ScopedLock l(g_asn1_lock);
         if (g_encoders.find(impl) == g_encoders.end()) {
@@ -1498,21 +1519,8 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
             return ASN1_ERR_BADARGS_;
         }
         impl->pins++;
+        eg_undo.held(eg);
     }
-    tt::UnwindUndo eg_undo(eg, [](void *p) {
-        auto *g = (EncPinGuard *)p;
-        EncoderImpl *e = g->impl;
-        if (g->allocated_here && e->owns_buf && e->pub.buf) {
-            tracked_free(e->pub.buf);
-            e->pub.buf = nullptr;
-            e->pub.pos = nullptr;
-            e->pub.size = 0;
-            e->pub.len = 0;
-            e->owns_buf = false;
-        }
-        delete g;
-        enc_unpin_and_maybe_free(e);
-    }, true);
 
     /* Invoke guest encoder callback OUTSIDE any locks */
     ASN1int32_t ok;
@@ -1537,9 +1545,31 @@ static WINAPI ASN1error_e tt_ASN1_Encode(
         if (pEncoderInfo->err >= 0) pEncoderInfo->err = ASN1_ERR_INTERNAL_;
         ret_err = pEncoderInfo->err;
     }
-    eg_undo.end();
+    ASN1octet_t *close_buf = nullptr;
+    bool do_free = false;
+    {
+        tt::ScopedLock l(g_asn1_lock);
+        if (impl->pins > 0) impl->pins--;
+        if (impl->pins == 0 && impl->closing) {
+            do_free = true;
+            if (impl->close_free_buf && impl->owns_buf && impl->pub.buf) {
+                auto it = g_allocs.find(impl->pub.buf);
+                if (it != g_allocs.end()) {
+                    g_allocs.erase(it);
+                    close_buf = impl->pub.buf;
+                }
+                impl->pub.buf = nullptr;
+                impl->owns_buf = false;
+            }
+        }
+        eg_undo.end();
+    }
     delete eg;
-    enc_unpin_and_maybe_free(impl);
+    if (close_buf) free(close_buf);
+    if (do_free) {
+        impl->pub.magic = 0;
+        free(impl);
+    }
     return ret_err;
 }
 

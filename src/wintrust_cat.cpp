@@ -1650,7 +1650,7 @@ static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *psz
             fn_u.clear(); fn_u.shrink_to_fit();
             tt::UnwindUndo mod_undo(mod, [](void *p) {
                 if (auto f = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary")) f((HANDLE)p);
-            }, true);
+            }, false);
             /* Invoke guest callback unlocked */
             BOOL ok;
             { tt::AppCall app; ok = cb(oid_buf, psUsage); }
@@ -3519,7 +3519,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
         auto *s = (CdfOpenState *)p;
         if (s->hf && s->fn_close) s->fn_close(s->hf);
         delete s;
-    }, true);
+    }, false);
     auto drop_st = [&]() {
         st_undo.end();
         if (st->hf) { fn_close(st->hf); st->hf = nullptr; }
@@ -3822,7 +3822,7 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
     st_undo.end();
     delete st;
     TT_TRACE("CryptCATCDFOpen(%s) -> %p (cat=%s, attrs=%zu, members=%zu)\n",
-             w2u(path_copy.data()).c_str(), &cdf->pub, full_cat.c_str(),
+             cdf8.c_str(), &cdf->pub, full_cat.c_str(),
              cdf->raw_cat_attrs.size(), cdf->members.size());
     return &cdf->pub;
 }
@@ -4123,7 +4123,7 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
     auto *sc = new (std::nothrow) CdfEnumScratch();
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     sc->prev_tag_copy = std::move(prev_tag_copy);
-    tt::UnwindUndo sc_undo(sc, [](void *p) { delete (CdfEnumScratch *)p; }, true);
+    tt::UnwindUndo sc_undo(sc, [](void *p) { delete (CdfEnumScratch *)p; }, false);
     auto finish_sc = [&](bool ret) {
         sc_undo.end();
         delete sc;
