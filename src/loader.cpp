@@ -10522,25 +10522,34 @@ bool tt_loader::tls_register(tt_module *m)
         for (void **a : spare_arrs) tt_heap_free(a);
         for (int i = 0; i < nmods; i++) for (void *b : spare_blks[i]) tls_free_block(b);
         if (oom) { backfill_oom = true; break; }
-        if (!more) break;
+        if (!more) {
+            static const char *const oom_dll = getenv("TITANIA_TEST_HOOKS") ? getenv("TITANIA_TEST_TLS_BACKFILL_OOM") : nullptr;
+            if (__builtin_expect(oom_dll != nullptr, 0) && strstr(m->name, oom_dll)) backfill_oom = true;
+            break;
+        }
     }
     if (backfill_oom) {
-        std::vector<void *> rollback_blks;
         dyn_tls_modules[slot] = NULL;
-        {
-            tt::ScopedRdLock rlk(tt_threads_lock);
-            for (tt_thread *t = tt_threads; t; t = t->next) {
-                if (t->tls_blocks && slot < t->tls_count && t->tls_blocks[slot]) {
-                    rollback_blks.push_back(t->tls_blocks[slot]);
-                    t->tls_blocks[slot] = NULL;
-                }
-            }
-        }
         m->tls_index = -1;
         m->tls_dir = NULL;
         if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)0, __ATOMIC_RELEASE);
+        for (;;) {
+            void *batch[64];
+            size_t nb = 0;
+            {
+                tt::ScopedRdLock rlk(tt_threads_lock);
+                for (tt_thread *t = tt_threads; t && nb < 64; t = t->next) {
+                    if (t->tls_blocks && slot < t->tls_count && t->tls_blocks[slot]) {
+                        batch[nb++] = t->tls_blocks[slot];
+                        __atomic_store_n(&t->tls_blocks[slot], (void *)NULL, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+            if (!nb) break;
+            for (size_t i = 0; i < nb; i++) tls_free_block(batch[i]);
+            if (nb < 64) break;
+        }
         pthread_mutex_unlock(&tls_lock);
-        for (void *b : rollback_blks) tls_free_block(b);
         return false;
     }
     pthread_mutex_unlock(&tls_lock);
@@ -10842,17 +10851,6 @@ static bool init_module(tt_module *m, void *attach_reserved)
     return init_module_rec(m, visiting, attach_reserved);
 }
 
-void tt_loader::loader_mirror_enter(void)
-{
-    HANDLE me = *(HANDLE *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR));   /* ClientId.UniqueThread */
-    rtl_cs &cs = loader_lock_mirror();
-    if (!cs.RecursionCount++) { cs.OwningThread = me; cs.LockCount = -2; }
-}
-void tt_loader::loader_mirror_leave(void)
-{
-    rtl_cs &cs = loader_lock_mirror();
-    if (!--cs.RecursionCount) { cs.OwningThread = NULL; cs.LockCount = -1; }
-}
 /* After NtTerminateProcess(NULL, code) / ExitProcess terminates a thread that was holding LdrLockLoaderLock,
  * reset both the underlying recursive mutex and its PEB.LoaderLock mirror so the surviving thread never deadlocks. */
 static std::vector<ULONG_PTR> &ldr_lock_cookies(void)
@@ -10861,6 +10859,36 @@ static std::vector<ULONG_PTR> &ldr_lock_cookies(void)
     return *v;
 }
 static ULONG_PTR ldr_cookie_seq;
+static void loader_mirror_inc(void)
+{
+    HANDLE me = *(HANDLE *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR));   /* ClientId.UniqueThread */
+    rtl_cs &cs = loader_lock_mirror();
+    if (!cs.RecursionCount++) {
+        __atomic_store_n(&cs.OwningThread, me, __ATOMIC_RELEASE);
+        __atomic_store_n(&cs.LockCount, (LONG)-2, __ATOMIC_RELEASE);
+    }
+}
+static void loader_mirror_dec(void)
+{
+    rtl_cs &cs = loader_lock_mirror();
+    if (!--cs.RecursionCount) {
+        __atomic_store_n(&cs.OwningThread, (HANDLE)NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&cs.LockCount, (LONG)-1, __ATOMIC_RELEASE);
+    }
+}
+void tt_loader::loader_mirror_enter(void)
+{
+    loader_mirror_inc();
+    ldr_lock_cookies().push_back(0);   /* sentinel masks outer LdrLockLoaderLock cookies during DllMain */
+}
+void tt_loader::loader_mirror_leave(void)
+{
+    auto &ck = ldr_lock_cookies();
+    for (size_t i = ck.size(); i-- > 0; ) {
+        if (ck[i] == 0) { ck.erase(ck.begin() + (ptrdiff_t)i); break; }
+    }
+    loader_mirror_dec();
+}
 void tt_loader_reset_abandoned_lock(void)
 {
     pthread_mutexattr_t a;
@@ -10869,9 +10897,9 @@ void tt_loader_reset_abandoned_lock(void)
     pthread_mutex_init(&tt_loader_lock, &a);
     pthread_mutexattr_destroy(&a);
     rtl_cs &cs = loader_lock_mirror();
-    cs.LockCount = -1;
     cs.RecursionCount = 0;
-    cs.OwningThread = NULL;
+    __atomic_store_n(&cs.OwningThread, (HANDLE)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&cs.LockCount, (LONG)-1, __ATOMIC_RELEASE);
     ldr_lock_cookies().clear();
 }
 /* Release tt_loader_lock (and unwind active attaching modules, snapshot refs, and PEB.LoaderLock mirror)
@@ -10901,8 +10929,8 @@ void tt_loader_unlock_for_thread_exit(void)
     }
     rtl_cs &cs = loader_lock_mirror();
     cs.RecursionCount = 0;
-    cs.OwningThread = NULL;
-    cs.LockCount = -1;
+    __atomic_store_n(&cs.OwningThread, (HANDLE)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&cs.LockCount, (LONG)-1, __ATOMIC_RELEASE);
     ldr_lock_cookies().clear();
     while ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) == me)
         tt_mutex_unlock_plain(&tt_loader_lock);
@@ -10941,7 +10969,7 @@ static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR 
         tt_mutex_lock_plain(&tt_loader_lock);
         if (disp) *disp = 1;
     }
-    loader_mirror_enter();
+    loader_mirror_inc();
     ULONG_PTR k = __atomic_add_fetch(&ldr_cookie_seq, 1, __ATOMIC_RELAXED);
     if (!k) k = __atomic_add_fetch(&ldr_cookie_seq, 1, __ATOMIC_RELAXED);
     ldr_lock_cookies().push_back(k);
@@ -10953,13 +10981,13 @@ static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
     if (flags & ~1u) return ldr_lock_fail(flags, (NTSTATUS)0xC00000EF);
     if (!cookie) return 0;
     HANDLE me = *(HANDLE *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR));
-    if (loader_lock_mirror().OwningThread != me)
+    if (__atomic_load_n(&loader_lock_mirror().OwningThread, __ATOMIC_ACQUIRE) != me)
         return ldr_lock_fail(flags, (NTSTATUS)0xC00000F0);   /* not this thread's (or not held) */
     auto &ck = ldr_lock_cookies();
     if (ck.empty() || ck.back() != cookie)
         return ldr_lock_fail(flags, (NTSTATUS)0xC00000F0);   /* forged/out-of-order/outer DllMain lock */
     ck.pop_back();
-    loader_mirror_leave();
+    loader_mirror_dec();
     tt_mutex_unlock_plain(&tt_loader_lock);
     refs_left_check();
     return 0;

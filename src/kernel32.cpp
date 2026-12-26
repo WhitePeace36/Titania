@@ -1180,6 +1180,7 @@ static inline int wcsncmp_ci(const WCHAR *a, int la, const WCHAR *b, int lb, boo
 }
 static WINAPI __attribute__((noinline)) bool peek_wchars_len_ms(const WCHAR *s, int len, int *out)
 {
+    if (len == 0) { *out = 0; return true; }
     if (len < 0) {
         size_t n = 0;
         if (!tt_safe_cwcsnlen(s, (size_t)INT_MAX, &n)) return false;

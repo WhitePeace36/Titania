@@ -7005,6 +7005,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
    for p in pads:
     if s is p[0]: c, _ = s.accept(); c.sendall(p[1] + p[2]); p[3].append(c)
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR="$D/in" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h15d_input_1440.exe "$D"; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
+run "test_h15e_ldr_1440 (Hunt-15 P3A Core Loader/Kernel32: H15E-6 LdrResFindResourceDirectory, H15E-7 CompareStringOrdinal len==0, H15E-8 LdrUnlockLoaderLock nested/atomic, H15E-9 tls_register backfill_oom rollback)" "TEST_H15E_LDR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_TLS_BACKFILL_OOM=h15e_tls_oom prlimit --core=1 ../titania test_h15e_ldr_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

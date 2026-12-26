@@ -2237,22 +2237,37 @@ static WINAPI NTSTATUS tt_LdrResFindResource(HMODULE dll, ULONG_PTR type, ULONG_
 }
 
 static WINAPI NTSTATUS tt_LdrResFindResourceDirectory(HMODULE dll, ULONG_PTR type, ULONG_PTR name,
-                                                      void **res_dir, SIZE_T *res_dir_len, void *culture,
+                                                      void **res_dir, WCHAR *culture, ULONG *culture_len,
                                                       ULONG flags)
 {
-    (void)culture; (void)flags;
+    (void)flags;
     NTSTATUS pst = 0;
     if (res_dir && !tt_probe_write_range(res_dir, sizeof *res_dir, &pst)) return pst;
-    if (res_dir_len && !tt_probe_write_range(res_dir_len, sizeof *res_dir_len, &pst)) return pst;
-    if (res_dir) *res_dir = nullptr;
-    if (res_dir_len) *res_dir_len = 0;
+    ULONG cap = 0;
+    if (culture_len) {
+        if (!tt_probe_write_range(culture_len, sizeof *culture_len, &pst)) return pst;
+        memcpy(&cap, culture_len, sizeof cap);
+        if (culture && cap > 0 && !tt_probe_write_range(culture, sizeof *culture, &pst)) return pst;
+    }
+    if (res_dir) {
+        void *nil = nullptr;
+        memcpy(res_dir, &nil, sizeof nil);
+    }
+    if (culture_len) {
+        ULONG zero = 0;
+        memcpy(culture_len, &zero, sizeof zero);
+    }
+    if (culture && cap > 0) {
+        WCHAR nul = 0;
+        memcpy(culture, &nul, sizeof nul);
+    }
     if (!dll) return ST_INVALID_PARAMETER;
     ULONG_PTR path[2] = { type, name };
     ULONG level = name ? 2u : (type ? 1u : 0u);
     void *dir = nullptr;
     NTSTATUS st = tt_loader::ldr_find_resource_dir(dll, path, level, &dir);
     if (st) return st;
-    if (res_dir) *res_dir = dir;
+    if (res_dir) memcpy(res_dir, &dir, sizeof dir);
     return ST_SUCCESS;
 }
 
