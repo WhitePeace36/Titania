@@ -14,6 +14,7 @@
 #pragma once
 #include "titania.h"
 #include "com.h"
+#include "util/code_ptr.h"
 #include <math.h>
 #include <vector>
 
@@ -495,6 +496,7 @@ template <class T> struct Pin {
     explicit operator bool() const { return p != nullptr; }
     T *detach() { T *r = p; p = nullptr; ref_obj = nullptr; return r; }
 };
+static inline void pin_release_v(void *p) { pin_release(static_cast<tt::IUnknown *>(p)); }
 template <class T> inline Pin<T> live_pin(const void *iface, ObjKind kind)
 {
     LiveEntry e{};
@@ -540,8 +542,7 @@ void path_sink_release(PathSink *s);
 static inline bool safe_com_vtable(const void *obj)
 {
     void *vptr = nullptr, *qi_fn = nullptr;
-    uint8_t b = 0;
-    return obj && tt_peek_ptr(obj, &vptr) && vptr && tt_peek_ptr(vptr, &qi_fn) && qi_fn && tt_peek_u8(qi_fn, &b);
+    return obj && tt_peek_ptr(obj, &vptr) && vptr && tt_peek_ptr(vptr, &qi_fn) && tt_code_callable(qi_fn);
 }
 
 } // namespace d2d

@@ -519,10 +519,12 @@ static HRESULT stream_internal(CommandList *cl, ID2D1CommandSink *sink)
         TRY(cl->usable());
     }
     cl->AddRef();
+    tt::UnwindUndo cl_undo(static_cast<tt::IUnknown *>(static_cast<ID2D1CommandList *>(cl)), pin_release_v);
     HRESULT hr = sink->BeginDraw();
     for (size_t i = 0; SUCCEEDED(hr) && i < cl->ops.size(); i++) hr = sink_op(sink, cl->ops[i], nullptr);
     if (SUCCEEDED(hr)) hr = sink->EndDraw();
-    cl->Release();
+    cl_undo.end();
+    pin_release(static_cast<ID2D1CommandList *>(cl));
     return hr;
 }
 /* a closed list does not change any more: no lock while the application's sink runs */
@@ -747,11 +749,19 @@ struct Measure final : SinkT<Measure> {
         else if (auto l = list_of(img)) {
             /* with its place in this list: its pens may not scale with it. xf() is for the unit now set, like
              * the one the context plays it under */
+            tt::CallRefs refs;
+            CommandList *lp = l.get();
+            refs.hold(l.ref_obj, pin_release_v);
+            l.detach();
             Mat w = mul(Mat{ 1, 0, 0, 1, dx, dy }, xf());
-            HRESULT hr = list_bounds(l.get(), unit ? mul(Mat{ dpix / 96, 0, 0, dpiy / 96, 0, 0 }, w) : w, dpix, dpiy, &b);
+            HRESULT hr = list_bounds(lp, unit ? mul(Mat{ dpix / 96, 0, 0, dpiy / 96, 0, 0 }, w) : w, dpix, dpiy, &b);
             return FAILED(hr) ? hr : put(b);
         } else if (auto e = effect_of(img)) {
-            HRESULT hr = effect_bounds(EffectHost(e->dev, dpix, dpiy, unit != 0), e.get(), &b);
+            tt::CallRefs refs;
+            Effect *ep = e.get();
+            refs.hold(e.ref_obj, pin_release_v);
+            e.detach();
+            HRESULT hr = effect_bounds(EffectHost(ep->dev, dpix, dpiy, unit != 0), ep, &b);
             if (FAILED(hr)) return hr;
         } else return E_INVALIDARG;
         return put(bounds_of(mul(Mat{ 1, 0, 0, 1, dx, dy }, xf()), b));

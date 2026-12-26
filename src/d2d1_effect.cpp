@@ -3,6 +3,7 @@
  * other CLSID is D2DERR_EFFECT_IS_NOT_REGISTERED.
  * Not here: effects of the application (ID2D1EffectImpl); Factory::RegisterEffectFromStream and -String fail. */
 #include "d2d1_effect.h"
+#include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
@@ -2471,15 +2472,23 @@ static HRESULT custom_input_rectl(const EffectHost &h, ID2D1Image *img, D2D1_REC
     D2D1_RECT_F r = {};
     HRESULT hr = E_INVALIDARG;
     if (auto e = effect_of(img)) {
+        tt::CallRefs refs;
+        Effect *ep = e.get();
+        refs.hold(e.ref_obj, pin_release_v);
+        e.detach();
         FLock l(h.dev->factory);
-        hr = effect_bounds(h, e.get(), &r);
+        hr = effect_bounds(h, ep, &r);
     } else if (is_custom_effect(img)) {
         hr = custom_effect_bounds(h, img, &r);
     } else if (auto cl = list_of(img)) {
-        if (cl->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
-        if (cl->dev->dev != h.dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+        tt::CallRefs refs;
+        CommandList *clp = cl.get();
+        refs.hold(cl.ref_obj, pin_release_v);
+        cl.detach();
+        if (clp->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
+        if (clp->dev->dev != h.dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
         FLock l(h.dev->factory);
-        hr = list_bounds(cl.get(), IDENTITY, h.dpix, h.dpiy, &r);
+        hr = list_bounds(clp, IDENTITY, h.dpix, h.dpiy, &r);
     }
     if (FAILED(hr)) return hr;
     *out = rectf_to_rectl(r);

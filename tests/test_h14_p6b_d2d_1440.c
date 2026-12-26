@@ -911,9 +911,9 @@ static void test_h14p6b_10_11_d2d(ID2D1Factory1 *f1, ID2D1DeviceContext *dc, ID2
             emf[88] = 14; emf[92] = 20; emf[104] = 20;
             SelfRelStream st = { { &g_srm_vtbl }, 1, (IUnknown *)mf_fac, 0, 0, 0, emf, sizeof emf, 0 };
             IUnknown *gmf = NULL;
-            /* ID2D1Factory1::CreateGdiMetafile is slot 23 on ID2D1Factory1 */
+            /* ID2D1Factory1::CreateGdiMetafile is slot 21 on ID2D1Factory1 */
             typedef HRESULT (WINAPI *pCreateGdiMetafile)(ID2D1Factory1 *, IStream *, IUnknown **);
-            HRESULT mhr = ((pCreateGdiMetafile)SLOT(mf_fac, 23))(mf_fac, &st.iface, &gmf);
+            HRESULT mhr = ((pCreateGdiMetafile)SLOT(mf_fac, 21))(mf_fac, &st.iface, &gmf);
             CHECK(mhr == S_OK && gmf != NULL, "R1-1 CreateGdiMetafile survived Factory release hr=%#lx", (unsigned long)mhr);
             CHECK(st.rem_after_release >= 1, "R1-1 CreateGdiMetafile Factory self-pin held: rem=%lu", (unsigned long)st.rem_after_release);
             REL(gmf);

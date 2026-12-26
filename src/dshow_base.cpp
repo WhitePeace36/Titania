@@ -19,6 +19,7 @@
 #include "util/unwind_lock.h"
 #include <sched.h>
 #include <time.h>
+#include <cmath>
 #include <deque>
 #include <new>
 #include <unordered_map>
@@ -1808,6 +1809,7 @@ HRESULT PassThruPosition::get_Duration(REFTIME *t)
 }
 HRESULT PassThruPosition::put_CurrentPosition(REFTIME t)
 {
+    if (!std::isfinite(t) || fabs(t) > 922337203685.0) return E_INVALIDARG;
     LONGLONG p = (LONGLONG)(t * 1e7);
     return seeking_->SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
 }
@@ -1831,6 +1833,7 @@ HRESULT PassThruPosition::get_StopTime(REFTIME *t)
 }
 HRESULT PassThruPosition::put_StopTime(REFTIME t)
 {
+    if (!std::isfinite(t) || fabs(t) > 922337203685.0) return E_INVALIDARG;
     LONGLONG s = (LONGLONG)(t * 1e7);
     return seeking_->SetPositions(nullptr, AM_SEEKING_NoPositioning, &s, AM_SEEKING_AbsolutePositioning);
 }

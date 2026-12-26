@@ -2515,13 +2515,17 @@ template <class I> struct DCFront : RTFront<I> {
         }
         D2D1_RECT_F res{};
         HRESULT hr;
-        auto l = list_of(img);
-        auto e = l ? Pin<Effect>{} : effect_of(img);
-        auto b = (l || e) ? Pin<Bitmap>{} : bitmap_of(img, r->factory);
+        tt::CallRefs refs;
+        CommandList *l = nullptr;
+        Effect *e = nullptr;
+        Bitmap *b = nullptr;
+        if (auto lp = list_of(img)) { l = lp.get(); refs.hold(lp.ref_obj, pin_release_v); lp.detach(); }
+        else if (auto ep = effect_of(img)) { e = ep.get(); refs.hold(ep.ref_obj, pin_release_v); ep.detach(); }
+        else if (auto bp = bitmap_of(img, r->factory)) { b = bp.get(); refs.hold(bp.ref_obj, pin_release_v); bp.detach(); }
         {
             RTL;
-            if (l) hr = image_bounds(l.get(), IDENTITY, &res);
-            else if (e) hr = effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), e.get(), &res);
+            if (l) hr = image_bounds(l, IDENTITY, &res);
+            else if (e) hr = effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), e, &res);
             else if (b) {
                 if (b->dev->factory != r->factory) hr = D2DERR_WRONG_FACTORY;
                 else if (b->dev->dev != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
@@ -2548,13 +2552,16 @@ template <class I> struct DCFront : RTFront<I> {
             *out = bounds_of(xf, l);
             return S_OK;
         }
-        auto cl = list_of(img);
-        auto ef = cl ? Pin<Effect>{} : effect_of(img);
+        tt::CallRefs refs;
+        CommandList *cl = nullptr;
+        Effect *ef = nullptr;
+        if (auto clp = list_of(img)) { cl = clp.get(); refs.hold(clp.ref_obj, pin_release_v); clp.detach(); }
+        else if (auto efp = effect_of(img)) { ef = efp.get(); refs.hold(efp.ref_obj, pin_release_v); efp.detach(); }
         D2D1_RECT_F res{};
         HRESULT hr;
         if (cl) {
             RTL;
-            hr = image_bounds(cl.get(), r->xf, &res);
+            hr = image_bounds(cl, r->xf, &res);
         } else {
             D2D1_RECT_F l{};
             hr = GetImageLocalBounds(img, &l);
@@ -2708,14 +2715,18 @@ template <class I> struct DCFront : RTFront<I> {
             if (FAILED(hr)) { RTL; r->set_error(hr); }
             return;
         }
-        auto b = bitmap_of(img, r->factory);
-        auto l = b ? Pin<CommandList>{} : list_of(img);
-        auto e = (b || l) ? Pin<Effect>{} : effect_of(img);
+        tt::CallRefs refs;
+        Bitmap *b = nullptr;
+        CommandList *l = nullptr;
+        Effect *e = nullptr;
+        if (auto bp = bitmap_of(img, r->factory)) { b = bp.get(); refs.hold(bp.ref_obj, pin_release_v); bp.detach(); }
+        else if (auto lp = list_of(img)) { l = lp.get(); refs.hold(lp.ref_obj, pin_release_v); lp.detach(); }
+        else if (auto ep = effect_of(img)) { e = ep.get(); refs.hold(ep.ref_obj, pin_release_v); ep.detach(); }
         RTL;
         if (interp > 5 || composite > D2D1_COMPOSITE_MODE_MASK_INVERT) { r->set_error(E_INVALIDARG); return; }
         RECORD(image(img, poff, prect, interp, composite));
         if (!b && !l) {
-            if (e) draw_effect(e.get(), off_v, prect, interp, composite);
+            if (e) draw_effect(e, off_v, prect, interp, composite);
             else r->set_error(not_image(img, r->factory));
             return;
         }
@@ -2732,13 +2743,13 @@ template <class I> struct DCFront : RTFront<I> {
             if (!(cs.left < cs.right && cs.top < cs.bottom)) return;
             D2D1_RECT_F d = { o.x + (cs.left - s.left), o.y + (cs.top - s.top), o.x + (cs.right - s.left), o.y + (cs.bottom - s.top) };
             s = cs;
-            if (!composite) { r->draw_bitmap(b.get(), &d, 1, interp != 0, &s); return; }
+            if (!composite) { r->draw_bitmap(b, &d, 1, interp != 0, &s); return; }
             if (!r->can_draw()) return;
             D2D1_RECT_F box = bounds_of(r->xf, d);
             as_image(r->xf, nullptr, &box, true, composite, [&] {
                 UINT32 blend = r->blend;
                 r->blend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
-                r->draw_bitmap(b.get(), &d, 1, interp != 0, &s);
+                r->draw_bitmap(b, &d, 1, interp != 0, &s);
                 r->blend = blend;
             });
             return;
@@ -2752,7 +2763,7 @@ template <class I> struct DCFront : RTFront<I> {
         Mat world = mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->xf), base[2];
         D2D1_RECT_F bounds = { 0, 0, 0, 0 };
         if (composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY) {
-            HRESULT hr = rect ? S_OK : image_bounds(l.get(), world, &bounds);
+            HRESULT hr = rect ? S_OK : image_bounds(l, world, &bounds);
             if (FAILED(hr)) { r->set_error(hr); return; }
             if (rect) bounds = bounds_of(world, *rect);
         }
@@ -2765,7 +2776,7 @@ template <class I> struct DCFront : RTFront<I> {
         tt::UnwindUndo replay_undo(dev, [](void *p) { ((Device *)p)->replay_depth--; });
         dev->replay_depth++;
         as_image(world, rect, &bounds, l->group || composite, composite, [&] {
-            HRESULT hr = list_play(l.get(), this, base);
+            HRESULT hr = list_play(l, this, base);
             if (FAILED(hr)) r->set_error(hr);
             r->aa = aa; r->text_aa = text_aa; r->blend = blend; r->unit = unit; r->tag1 = t1; r->tag2 = t2; r->xf = xf;
         });

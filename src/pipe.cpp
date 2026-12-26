@@ -30,6 +30,7 @@
 #include "util/fd_io.h"
 #include "util/fd_pass.h"
 #include "util/keep_errno.h"
+#include "util/nosuspend.h"
 #include "util/sd_tail.h"
 #include "util/completing.h"
 #include "util/poll_eintr.h"
@@ -1033,10 +1034,13 @@ NTSTATUS end_fd(tt_object *o, tt_pipe *p, int *fd)
 }
 NTSTATUS end_fd_pin(tt_object *o, tt_pipe *p, PipeFdPin &pin)
 {
-    __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
-    pin.p = p;
+    {
+        tt::NoSuspend ns;
+        __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
+        pin.p = p;
+    }
     NTSTATUS st = end_fd(o, p, &pin.fd);
-    if (st || pin.fd < 0) { pin.release(); return st ? st : ST_PIPE_DISCONNECTED; }
+    if (st || pin.fd < 0) { tt::NoSuspend ns; pin.release(); return st ? st : ST_PIPE_DISCONNECTED; }
     return 0;
 }
 /* what poll says of the socket without what the close of this end itself has brought (end_disconnect shuts it down for reads) */
@@ -2080,10 +2084,12 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
         return false;
     };
     if (consume_alert()) { errno = ECANCELED; return -1; }
-    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (efd < 0) return sio.poll(pfs, nfds, timeout_ms);
-    int prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
+    int efd = -1;
+    int prev = 0;
     auto disarm = [&](bool fwd_prev) {
+        if (efd < 0) return;
+        int f = efd;
+        efd = -1;
         __atomic_store_n(&me->msg_wake_fd1, prev, __ATOMIC_SEQ_CST);
         for (unsigned spins = 0; __atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST); ++spins) {
             if (spins < 64) {
@@ -2095,17 +2101,31 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
                 nanosleep(&ts, nullptr);
             }
         }
-        close(efd);
+        close(f);
         if (fwd_prev && prev > 0) { uint64_t one = 1; (void)!write(prev - 1, &one, sizeof one); }
     };
-    if (has_alert()) {
-        disarm(false);
+    auto undo = [&]() { disarm(false); };
+    std::optional<PipeHold<decltype(undo)>> hold;
+    bool alert_early = false;
+    {
+        tt::NoSuspend ns;
+        efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (efd >= 0) {
+            prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
+            if (has_alert()) {
+                disarm(false);
+                alert_early = true;
+            } else {
+                hold.emplace(undo);
+            }
+        }
+    }
+    if (alert_early) {
         consume_alert();
         errno = ECANCELED;
         return -1;
     }
-    auto undo = [&]() { disarm(false); };
-    std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
+    if (efd < 0) return sio.poll(pfs, nfds, timeout_ms);
     uint64_t deadline_ns = 0;
     if (timeout_ms > 0) {
         timespec ts;
@@ -2120,8 +2140,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
             if (now_ns >= deadline_ns) {
                 for (size_t i = 0; i < nfds; i++) pfs[i].revents = 0;
-                hold.reset();
-                disarm(false);
+                { tt::NoSuspend ns; hold.reset(); disarm(false); }
                 return 0;
             }
             uint64_t diff_ms = (deadline_ns - now_ns + 999999ull) / 1000000ull;
@@ -2141,8 +2160,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             uint64_t v = 0;
             (void)!read(efd, &v, sizeof v);
             if (has_alert()) {
-                hold.reset();
-                disarm(false);
+                { tt::NoSuspend ns; hold.reset(); disarm(false); }
                 consume_alert();
                 errno = ECANCELED;
                 return -1;
@@ -2151,8 +2169,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             if (prev > 0) { uint64_t one = 1; (void)!write(prev - 1, &one, sizeof one); }
             continue;
         }
-        hold.reset();
-        disarm(r >= 0 && (apfs[nfds].revents & POLLIN));
+        { tt::NoSuspend ns; hold.reset(); disarm(r >= 0 && (apfs[nfds].revents & POLLIN)); }
         if ((r >= 0 ? !any_user : (saved_err == EINTR && !sio.cancelled())) && consume_alert()) {
             errno = ECANCELED;
             return -1;
@@ -2228,7 +2245,7 @@ void side_drop(int fd, uint64_t thread)
     for (size_t i = side_waits.size(); i--; ) if (side_waits[i].fd == fd || (thread && side_waits[i].thread == thread)) {
         close(side_waits[i].fd);
         side_waits.erase(side_waits.begin() + (ptrdiff_t)i);
-        __atomic_sub_fetch(&side_count, 1, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&side_count, 1, __ATOMIC_RELEASE);
     }
 }
 struct SidecarWatch {
@@ -4672,11 +4689,17 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 }
             }
             tt_test_io_pause(9);
-            hold.reset();
-            NTSTATUS wst = sync_pw->sync_st;
-            bool fell_shared = sync_pw->sync_shared;
-            DWORD consumed = woff + (DWORD)sync_pw->off;
-            pipe_pw_drop(sync_pw, shares);
+            NTSTATUS wst = 0;
+            bool fell_shared = false;
+            DWORD consumed = 0;
+            {
+                tt::NoSuspend ns;
+                hold.reset();
+                wst = sync_pw->sync_st;
+                fell_shared = sync_pw->sync_shared;
+                consumed = woff + (DWORD)sync_pw->off;
+                pipe_pw_drop(sync_pw, shares);
+            }
             if (fell_shared) {
                 done.flush();
                 conn_unref(c);
@@ -4702,9 +4725,9 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             bool fell_shared = false, settled = false;
             int efd = -1;
             auto undo = [&]() {
-                if (efd >= 0) conn_efd_back(c, d, efd);
+                if (efd >= 0) { int f = efd; efd = -1; conn_efd_back(c, d, f); }
                 done.flush();
-                if (marked_busy) tt_pipe_transfer_done(o);
+                if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
                 conn_unref(c);
                 pipe_fd_unref(p);   /* (the caller's pin) */
             };
@@ -4796,8 +4819,11 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     tt_futex_wait(&c->dir[d].flush_seq, fseq, &ts);
                 settled = __atomic_load_n(&c->dir[d].flush_seq, __ATOMIC_SEQ_CST) == fseq;
             }
-            hold.reset();
-            if (efd >= 0) conn_efd_back(c, d, efd);
+            {
+                tt::NoSuspend ns;
+                hold.reset();
+                if (efd >= 0) { int f = efd; efd = -1; conn_efd_back(c, d, f); }
+            }
             if (fell_shared) {
                 done.flush();
                 conn_unref(c);
@@ -4901,6 +4927,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     action = 1; out_st = ST_PIPE_DISCONNECTED; out_bytes = 0;
                 } else {
                     rd_efd = conn_efd_add_locked(dq);
+                    tt_nosuspend_enter();   /* bridge c->mu unlock to PipeHold below so rd_efd/pin cannot leak */
                     action = 3;
                 }
             }
@@ -4908,10 +4935,19 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         done.mark_locked();
     }
     if (action == 3) {
+        bool marked_busy = false;
+        auto undo = [&]() {
+            if (rd_efd >= 0) { int f = rd_efd; rd_efd = -1; conn_efd_back(c, d, f); }
+            done.flush();
+            if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
+            conn_unref(c);
+            pipe_fd_unref(p);   /* (the caller's pin) */
+        };
+        std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
+        tt_nosuspend_leave();
         done.flush();
         tt_sio_on sio_on_g(!o->u.file.overlapped ? o : nullptr);
         tt::SyncIo sio(!o->u.file.overlapped);
-        bool marked_busy = false;
         struct SyncBusyGuard {
             tt_object *obj; bool *on;
             ~SyncBusyGuard() { if (*on && obj) tt_pipe_transfer_done(obj); }
@@ -4924,14 +4960,6 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         /* c->mu held. A read that has its result leaves the list before it wakes the others (bug: it woke itself:
          * an eventfd write and the read that drained it again for every blocking read) */
         auto unregister = [&](pipe_dir_q &dq) { need_drain = conn_efd_unlist_locked(dq, rd_efd); };
-        auto undo = [&]() {
-            if (rd_efd >= 0) conn_efd_back(c, d, rd_efd);
-            done.flush();
-            if (marked_busy) tt_pipe_transfer_done(o);
-            conn_unref(c);
-            pipe_fd_unref(p);   /* (the caller's pin) */
-        };
-        std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
         for (;;) {
             struct pollfd pfs[2] = { { fd, POLLIN | POLLRDHUP, 0 }, { rd_efd, POLLIN, 0 } };
             int pr = pipe_sio_poll_n(sio, !o->u.file.overlapped && p->alertable, pfs, rd_efd >= 0 ? 2 : 1, rd_efd >= 0 ? -1 : 5);
@@ -4980,8 +5008,11 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             }
             if (got_result) break;
         }
-        hold.reset();
-        if (rd_efd >= 0) conn_efd_back(c, d, rd_efd, need_drain);
+        {
+            tt::NoSuspend ns;
+            hold.reset();
+            if (rd_efd >= 0) { int f = rd_efd; rd_efd = -1; conn_efd_back(c, d, f, need_drain); }
+        }
         if (fell_shared) {
             done.flush();
             conn_unref(c);
@@ -5294,7 +5325,7 @@ static tt_object *live_pipe_for_fd(int fd)
 void tt_pipe_thread_gone(tt_thread *t)
 {
     if (t && t->serial) hold_thread_gone(t->serial);
-    if (t && t->serial && __atomic_load_n(&side_count, __ATOMIC_RELAXED)) side_drop(-1, t->serial);
+    if (t && t->serial && __atomic_load_n(&side_count, __ATOMIC_ACQUIRE)) side_drop(-1, t->serial);
     if (!t || !t->serial || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE) || !pipe_issuer_has(t->serial)) return;
     std::vector<tt_object *> snap;
     {
@@ -6253,6 +6284,28 @@ BOOL tt_pipe_flush(tt_object *o)
         if (sst == S_LISTENING || sst == S_DISCONNECTED) return TRUE;
     }
     PipeFdPin pin;
+    SidecarWatch side;
+    bool marked_busy = false;
+    auto undo = [&]() {
+        if (side.fd >= 0) { int sf = side.fd; side.fd = -1; side_drop(sf, 0); }
+        if (marked_busy) { marked_busy = false; tt_pipe_transfer_done(o); }
+        pin.release();
+    };
+    std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
+    struct FlushExit {
+        std::optional<PipeHold<decltype(undo)>> *h;
+        SidecarWatch *sw;
+        tt_object *obj;
+        bool *on;
+        PipeFdPin *pn;
+        ~FlushExit() {
+            tt::NoSuspend ns;
+            h->reset();
+            if (sw->fd >= 0) { int sf = sw->fd; sw->fd = -1; side_drop(sf, 0); }
+            if (*on && obj) { *on = false; tt_pipe_transfer_done(obj); }
+            pn->release();
+        }
+    } flush_exit = { &hold, &side, o, &marked_busy, &pin };
     NTSTATUS st = end_fd_pin(o, p, pin);
     if (st) {
         if (p->server && (st == ST_PIPE_LISTENING || st == ST_PIPE_DISCONNECTED)) return TRUE;
@@ -6270,15 +6323,6 @@ BOOL tt_pipe_flush(tt_object *o)
     };
     tt_sio_on on(o);
     tt::SyncIo sio(true);
-    bool marked_busy = false;
-    struct FlushBusyGuard {
-        tt_object *obj;
-        bool *on;
-        ~FlushBusyGuard() { if (*on && obj) tt_pipe_transfer_done(obj); }
-    } flush_guard = { o, &marked_busy };
-    auto undo = [&]() { if (marked_busy) tt_pipe_transfer_done(o); pin.release(); };
-    std::optional<PipeHold<decltype(undo)>> hold;
-    SidecarWatch side;
     bool had_unread = false;
     int wait_ms = 1;
     for (;;) {
@@ -6326,7 +6370,6 @@ BOOL tt_pipe_flush(tt_object *o)
             return TRUE;
         }
         if (!marked_busy) { tt_pipe_transfer_pends(o); marked_busy = true; }
-        if (!hold) hold.emplace(undo);
         had_unread = true;
         /* The reader of the last byte tells us (wake_flush; bug: only looks here, up to 16 ms apart). Watch, flag, then another look: a
          * read that did not see the flag is in that look. */
