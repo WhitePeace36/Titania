@@ -3083,41 +3083,101 @@ void tt_http_format_date(const tt_systemtime *st, char out[64])
     tt_civil_from_days(days, &y, &m, &d);   /* 30 February is 2 March */
     snprintf(out, 64, "%s, %02d %s %04d %02d:%02d:%02d GMT", wday[(days % 7 + 11) % 7], d, mon[m - 1], (int)y, st->wHour, st->wMinute, st->wSecond);
 }
-int tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, const std::string &text, DWORD flags, bool keep_trailing)
+static bool try_alloc_probe_http(size_t bytes)
 {
+    if (!bytes) return true;
+    void *p = malloc(bytes);
+    asm volatile("" : "+r"(p) :: "memory");
+    if (!p) return false;
+    free(p);
+    return true;
+}
+static bool try_str_from_sv(std::string &out, std::string_view sv)
+{
+    if (sv.size() > 15) {
+        size_t need = 0;
+        if (!tt::checked_add(sv.size(), (size_t)1, &need) || !try_alloc_probe_http(need)) return false;
+    }
+    out.assign(sv.data(), sv.size());
+    return true;
+}
+static bool try_str_coalesce_sv(std::string &dst, const char *sep, std::string_view sv)
+{
+    size_t slen = strlen(sep), total = 0, need = 0;
+    if (!tt::checked_add(dst.size(), slen, &total) || !tt::checked_add(total, sv.size(), &total)) return false;
+    if (total > dst.capacity()) {
+        if (!tt::checked_add(total, (size_t)1, &need) || !try_alloc_probe_http(need)) return false;
+        dst.reserve(total);
+    }
+    dst.append(sep, slen);
+    dst.append(sv.data(), sv.size());
+    return true;
+}
+static bool try_hv_room(std::vector<std::pair<std::string, std::string>> &hv)
+{
+    if (hv.size() < hv.capacity()) return true;
+    size_t next = hv.capacity() ? hv.capacity() * 2 : 4;
+    size_t need = 0;
+    if (next < hv.capacity() || !tt::checked_mul(next, sizeof(hv[0]), &need) || !try_alloc_probe_http(need)) return false;
+    return true;
+}
+int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &hv, const char *data, size_t len, DWORD flags, bool keep_trailing)
+{
+    std::string_view text(data ? data : "", data ? len : 0);
     int err = 0;
     size_t a = 0;
     while (a < text.size()) {
-        size_t e = text.find_first_of("\r\n", a); if (e == std::string::npos) e = text.size();
-        std::string raw_line = text.substr(a, e - a);
+        size_t e = text.find_first_of("\r\n", a); if (e == std::string_view::npos) e = text.size();
+        std::string_view raw_line = text.substr(a, e - a);
         a = e + 1;
         if (raw_line.empty()) continue;
         size_t c = raw_line.find(':');
-        if (c == std::string::npos || !c) { if (!err) err = 1; continue; }
+        if (c == std::string_view::npos || !c) { if (!err) err = 1; continue; }
         bool bad_name = false;
         for (size_t i = 0; i < c; i++) {
             unsigned char ch = (unsigned char)raw_line[i];
             if (ch <= 0x20 || ch >= 0x7F) { bad_name = true; break; }
         }
         if (bad_name) { if (!err) err = 1; continue; }
-        std::string name = raw_line.substr(0, c), value = raw_line.substr(c + 1);
-        if (keep_trailing) value.erase(0, value.find_first_not_of(" \t"));   /* npos: all blanks, all erased */
-        else value = trim(value);
+        std::string_view name_sv = raw_line.substr(0, c), val_sv = raw_line.substr(c + 1);
+        if (keep_trailing) {
+            size_t ws = val_sv.find_first_not_of(" \t");
+            val_sv = ws == std::string_view::npos ? std::string_view() : val_sv.substr(ws);
+        } else {
+            val_sv = trim_view(val_sv);
+        }
         auto it = hv.begin();
-        for (; it != hv.end(); ++it) if (!strcasecmp(it->first.c_str(), name.c_str())) break;
+        for (; it != hv.end(); ++it)
+            if (it->first.size() == name_sv.size() && !strncasecmp(it->first.data(), name_sv.data(), name_sv.size())) break;
         bool exists = it != hv.end();
+        auto push_pair = [&]() -> bool {
+            std::string name, value;
+            if (!try_str_from_sv(name, name_sv) || !try_str_from_sv(value, val_sv) || !try_hv_room(hv)) return false;
+            hv.emplace_back(std::move(name), std::move(value));
+            return true;
+        };
         if (flags & 0x80000000u) {   /* REPLACE: remove; with a value, add (if ADD also set or already exists) */
-            if (!exists && (!(flags & 0x20000000u) || value.empty())) { if (!err) err = 3; continue; }
+            if (!exists && (!(flags & 0x20000000u) || val_sv.empty())) { if (!err) err = 3; continue; }
             if (exists) hv.erase(it);
-            if (!value.empty()) hv.emplace_back(name, value);
+            if (!val_sv.empty() && !push_pair()) return -1;
         } else if (flags & 0x10000000u) {   /* ADD_IF_NEW */
-            if (exists) { if (!err) err = 2; } else hv.emplace_back(name, value);
+            if (exists) { if (!err) err = 2; }
+            else if (!push_pair()) return -1;
         } else if (flags & (0x40000000u | 0x01000000u)) {   /* COALESCE with comma / semicolon */
-            if (exists) it->second += (flags & 0x01000000u ? "; " : ", ") + value; else hv.emplace_back(name, value);
-        } else if (exists && !(flags & 0x20000000u)) it->second = value;   /* plain: replace the value */
-        else hv.emplace_back(name, value);
+            if (exists) {
+                if (!try_str_coalesce_sv(it->second, flags & 0x01000000u ? "; " : ", ", val_sv)) return -1;
+            } else if (!push_pair()) return -1;
+        } else if (exists && !(flags & 0x20000000u)) {   /* plain: replace the value */
+            std::string nv;
+            if (!try_str_from_sv(nv, val_sv)) return -1;
+            it->second.swap(nv);
+        } else if (!push_pair()) return -1;
     }
     return err;
+}
+int tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &hv, const std::string &text, DWORD flags, bool keep_trailing)
+{
+    return tt_http_add_headers_sv(hv, text.data(), text.size(), flags, keep_trailing);
 }
 std::string tt_http_escape_path(const std::string &p)
 {

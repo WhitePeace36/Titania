@@ -734,13 +734,20 @@ int snap_find(const SecBufSnap &s, ULONG type)
 /* A context's lock (sch_ctx::lock) is a no-suspend region, where an access violation in the program's memory ends the
  * process: a probe before the access does not help, another thread can free the buffer in between. So nothing under it
  * touches that memory directly: messages are copied in before and out after it, the handshake uses the copies below. */
+bool try_alloc_probe_sch(size_t bytes)
+{
+    if (!bytes) return true;
+    void *p = malloc(bytes);
+    asm volatile("" : "+r"(p) :: "memory");
+    if (!p) return false;
+    free(p);
+    return true;
+}
 /* the handshake bytes the program passed; false: too long or not readable */
 bool copy_token(const SecBuffer *t, std::vector<uint8_t> &v)
 {
     if (!t || !t->pvBuffer || !tt_mem_readable(t->pvBuffer, t->cbBuffer)) return false;
-    void *probe = malloc(t->cbBuffer ? t->cbBuffer : 1);
-    if (!probe) return false;
-    free(probe);
+    if (t->cbBuffer && !try_alloc_probe_sch(t->cbBuffer)) return false;
     v.resize(t->cbBuffer);
     return tt_peek_copy(v.data(), t->pvBuffer, v.size());
 }
@@ -1034,17 +1041,15 @@ static int parse_winnt_auth_id(const void *auth, std::string *out_user, bool *ou
             }
             free(tmp);
             if (!tb.size()) return {};
-            void *probe = malloc(tb.size() + 1);
-            if (!probe) return {};
-            free(probe);
+            size_t need = 0;
+            if (!tt::checked_add(tb.size(), (size_t)1, &need) || !try_alloc_probe_sch(need)) return {};
             return std::string(tb.data(), tb.size());
         }
         if (!tt_mem_readable(p, len)) return {};
         tt::guest_array<char, 256> a(len);
         if (!a.p || !tt_peek_copy(a.p, p, len)) return {};
-        void *probe = malloc((size_t)len + 1);
-        if (!probe) return {};
-        free(probe);
+        size_t need = 0;
+        if (!tt::checked_add((size_t)len, (size_t)1, &need) || !try_alloc_probe_sch(need)) return {};
         return std::string(a.p, len);
     };
     std::string u = rd_str(id.User, id.UserLength);
@@ -4214,12 +4219,9 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
     c->trust_gen = eff_gen;
     if (hdr.target_len) {
         size_t tsz = 0;
-        if (!tt::checked_add((size_t)hdr.target_len, (size_t)1, &tsz)) {
+        if (!tt::checked_add((size_t)hdr.target_len, (size_t)1, &tsz) || !try_alloc_probe_sch(tsz)) {
             SSL_CTX_free(sctx); delete c; wipe_hdr(); return SEC_E_INSUFFICIENT_MEMORY;
         }
-        void *probe = malloc(tsz);
-        if (!probe) { SSL_CTX_free(sctx); delete c; wipe_hdr(); return SEC_E_INSUFFICIENT_MEMORY; }
-        free(probe);
         c->target.assign((const char *)(blob + sizeof hdr), hdr.target_len);
     }
     memcpy(c->sign_key, hdr.sign_key, sizeof c->sign_key);

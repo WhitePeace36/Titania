@@ -35,6 +35,7 @@ int tt_ws_close_exchange(tt_ws_conn *c);                                        
 DWORD tt_ws_close_sync(tt_ws_conn *c, USHORT status, const void *reason, DWORD len);               /* src/http.cpp */
 DWORD tt_ws_close_wait(tt_ws_conn *c);                                                             /* src/http.cpp */
 DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);                       /* src/http.cpp */
+int tt_http_add_headers_sv(std::vector<std::pair<std::string, std::string>> &h, const char *data, size_t len, DWORD flags, bool keep_trailing = false); /* src/http.cpp */
 #include "util/unwind_undo.h"
 #include "crypt_int.h"
 #include "nt_io.h"
@@ -58,6 +59,7 @@ DWORD tt_ws_query_close(tt_ws_conn *c, USHORT *status, std::string &reason);    
 #include <openssl/x509.h>
 #include <atomic>
 #include <unordered_map>
+#include <string_view>
 #include <unistd.h>
 #include <new>
 #include <arpa/inet.h>
@@ -621,42 +623,68 @@ static void sync_default_proxy_settings(DWORD flags, const std::string &proxy, c
 
 namespace {
 
-bool w_to_u8_fallible(const WCHAR *w, size_t n, std::string &out, bool *oom = nullptr)
+bool try_alloc_probe(size_t bytes)
+{
+    if (!bytes) return true;
+    void *p = malloc(bytes);
+    asm volatile("" : "+r"(p) :: "memory");
+    if (!p) return false;
+    free(p);
+    return true;
+}
+bool try_buf_to_str(const tt::TryBuf &tb, std::string &out, bool *oom = nullptr)
+{
+    out.clear();
+    if (!tb.size()) return true;
+    if (tb.size() > 15) {
+        size_t need = 0;
+        if (!tt::checked_add(tb.size(), (size_t)1, &need) || !try_alloc_probe(need)) {
+            if (oom) *oom = true;
+            return false;
+        }
+    }
+    std::string(tb.data(), tb.size()).swap(out);
+    return true;
+}
+bool w_to_u8_buf(const WCHAR *w, size_t n, tt::TryBuf &out, bool *oom = nullptr)
 {
     if (oom) *oom = false;
-    out.clear();
-    if (!w || !n) return true;
     tt::TryBuf tb;
-    constexpr size_t CHUNK = 65536;
-    WCHAR *tmp = (WCHAR *)malloc((CHUNK + 1) * sizeof(WCHAR));
-    if (!tmp) { if (oom) *oom = true; return false; }
+    if (!w || !n) { out.swap(tb); return true; }
+    constexpr size_t HEAP_CHUNK = 65536;
+    WCHAR *heap = (WCHAR *)malloc((HEAP_CHUNK + 1) * sizeof(WCHAR));
+    WCHAR stk[1025];
+    WCHAR *tmp = heap ? heap : stk;
+    size_t chunk = heap ? HEAP_CHUNK : 1024;
     size_t off = 0;
     while (off < n) {
-        size_t take = (n - off) < CHUNK ? (n - off) : CHUNK;
-        if (!tt_peek_copy(tmp, w + off, take * sizeof(WCHAR))) { free(tmp); return false; }
+        size_t take = (n - off) < chunk ? (n - off) : chunk;
+        if (!tt_peek_copy(tmp, w + off, take * sizeof(WCHAR))) { free(heap); return false; }
         size_t eff = take;
         for (size_t k = 0; k < take; k++) { if (tmp[k] == 0) { eff = k; break; } }
         if (eff == take && off + take < n && tmp[take - 1] >= 0xD800 && tmp[take - 1] <= 0xDBFF) {
-            if (!tt_peek_copy(tmp + take, w + off + take, sizeof(WCHAR))) { free(tmp); return false; }
+            if (!tt_peek_copy(tmp + take, w + off + take, sizeof(WCHAR))) { free(heap); return false; }
             if (tmp[take] != 0) eff = take + 1;
         }
         if (eff) {
             char *s = tt_w2u(tmp, (int)eff);
-            if (!s) { free(tmp); if (oom) *oom = true; return false; }
+            if (!s) { free(heap); if (oom) *oom = true; return false; }
             bool ok = tb.append(s, strlen(s));
             free(s);
-            if (!ok) { free(tmp); if (oom) *oom = true; return false; }
+            if (!ok) { free(heap); if (oom) *oom = true; return false; }
         }
         if (eff < take) break;
         off += eff;
     }
-    free(tmp);
-    if (!tb.size()) return true;
-    void *probe = malloc(tb.size() + 1);
-    if (!probe) { if (oom) *oom = true; return false; }
-    free(probe);
-    std::string(tb.data(), tb.size()).swap(out);
+    free(heap);
+    out.swap(tb);
     return true;
+}
+bool w_to_u8_fallible(const WCHAR *w, size_t n, std::string &out, bool *oom = nullptr)
+{
+    tt::TryBuf tb;
+    if (!w_to_u8_buf(w, n, tb, oom)) { out.clear(); return false; }
+    return try_buf_to_str(tb, out, oom);
 }
 
 bool safe_wstr_u8(const WCHAR *w, std::string &out, size_t /*max_chars*/ = 0)
@@ -1192,17 +1220,18 @@ static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n
     }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
-    std::string text;
+    tt::TryBuf text;
     bool oom = false;
-    if (!w_to_u8_fallible(hd, slen, text, &oom)) {
+    if (!w_to_u8_buf(hd, slen, text, &oom)) {
         tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     pthread_mutex_lock(&h->mu);
-    int rerr = tt_http_add_headers(h->headers, text, mod, true);
+    int rerr = tt_http_add_headers_sv(h->headers, text.data(), text.size(), mod, true);
     pthread_mutex_unlock(&h->mu);
     if (rerr) {
-        DWORD err = rerr == 2 ? ERROR_WINHTTP(155)
+        DWORD err = rerr == -1 ? ERROR_NOT_ENOUGH_MEMORY
+                  : rerr == 2 ? ERROR_WINHTTP(155)
                   : rerr == 3 ? ERROR_WINHTTP_HEADER_NOT_FOUND
                   : ERROR_INVALID_PARAMETER;
         tt_set_last_error(err);
@@ -1332,15 +1361,16 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
     /* On Windows, non-NULL lpszHeaders with dwHeadersLength == 0 (or -1) is treated as NUL-terminated
      * (Wine winhttp:test_not_modified passes dwHeadersLength = 0 for If-Modified-Since). */
     if (hd && slen) {
-        std::string htext;
+        tt::TryBuf htext;
         bool oom = false;
-        if (!w_to_u8_fallible(hd, slen, htext, &oom)) {
+        if (!w_to_u8_buf(hd, slen, htext, &oom)) {
             tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
             return FALSE;
         }
         pthread_mutex_lock(&h->mu);
-        tt_http_add_headers(h->headers, htext, 0xA0000000u, true);
+        int rerr = tt_http_add_headers_sv(h->headers, htext.data(), htext.size(), 0xA0000000u, true);
         pthread_mutex_unlock(&h->mu);
+        if (rerr == -1) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     if (ctx) { pthread_mutex_lock(&h->mu); h->ctx = ctx; pthread_mutex_unlock(&h->mu); }
     if (!start(h.get(), opt, optlen, total)) return FALSE;
@@ -2922,13 +2952,8 @@ static bool pac_unescape_str(const std::string &s, size_t &i, std::string &out)
 static bool eval_pac_script(const std::string &script, std::string v_url, std::string v_host, std::string &out)
 {
     auto tb_to_str = [](const tt::TryBuf &tb, std::string &dst) -> bool {
-        if (!tb.size()) { dst.clear(); return true; }
         if (tb.size() > (size_t)INT_MAX) return false;
-        void *probe = malloc(tb.size() + 1);
-        if (!probe) return false;
-        free(probe);
-        std::string(tb.data(), tb.size()).swap(dst);
-        return true;
+        return try_buf_to_str(tb, dst);
     };
     size_t fn = script.find("FindProxyForURL");
     if (fn == std::string::npos) return false;
@@ -3041,10 +3066,9 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
                             auto alloc_exact = [](uint64_t len, std::string &dst) -> bool {
                                 if (len > (uint64_t)INT_MAX) return false;
                                 if (!len) { dst.clear(); return true; }
-                                void *pr = malloc((size_t)len + 1);
-                                if (!pr) return false;
-                                free(pr);
-                                std::string(len, '\0').swap(dst);
+                                size_t need = 0;
+                                if (!tt::checked_add((size_t)len, (size_t)1, &need) || !try_alloc_probe(need)) return false;
+                                std::string((size_t)len, '\0').swap(dst);
                                 return true;
                             };
                             std::string next;
@@ -3437,9 +3461,9 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
     }
     if (!out && cap > 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!ucv.lpszUserName && ucv.lpszPassword) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    auto comp_u16 = [](const WCHAR *s, DWORD n, std::u16string &r, bool *oom) -> bool {
-        r.clear();
-        if (!s) return true;
+    auto comp_u16 = [](const WCHAR *s, DWORD n, tt::TryBuf &r, bool *oom) -> bool {
+        tt::TryBuf tb;
+        if (!s) { r.swap(tb); return true; }
         size_t k = 0;
         if (n) {
             size_t bytes = 0;
@@ -3449,29 +3473,53 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
             if (!tt_peek_len(s, &k)) return false;
         }
         if (k) {
-            size_t bytes = 0;
-            if (!tt::checked_mul(k + 1, sizeof(WCHAR), &bytes)) { *oom = true; return false; }
-            void *probe = malloc(bytes);
-            if (!probe) { *oom = true; return false; }
-            free(probe);
-            r.resize(k);
-            if (!tt_peek_copy(r.data(), s, k * sizeof(WCHAR))) { r.clear(); return false; }
+            constexpr size_t HEAP_CHUNK = 65536;
+            WCHAR *heap = (WCHAR *)malloc(HEAP_CHUNK * sizeof(WCHAR));
+            WCHAR stk[1024];
+            WCHAR *tmp = heap ? heap : stk;
+            size_t chunk = heap ? HEAP_CHUNK : 1024;
+            size_t off = 0;
+            while (off < k) {
+                size_t take = (k - off) < chunk ? (k - off) : chunk;
+                if (!tt_peek_copy(tmp, s + off, take * sizeof(WCHAR))) { free(heap); return false; }
+                if (!tb.append(tmp, take * sizeof(WCHAR))) { free(heap); *oom = true; return false; }
+                off += take;
+            }
+            free(heap);
         }
+        r.swap(tb);
+        return true;
+    };
+    auto cnt = [](const tt::TryBuf &b) -> size_t { return b.size() / sizeof(WCHAR); };
+    auto ptr = [](const tt::TryBuf &b) -> const WCHAR * { return (const WCHAR *)b.data(); };
+    auto put_w = [](tt::TryBuf &dst, WCHAR ch) -> bool { return dst.append(&ch, sizeof(WCHAR)); };
+    auto put_ascii = [](tt::TryBuf &dst, const char *s, size_t n) -> bool {
+        for (size_t i = 0; i < n; i++) { WCHAR ch = (unsigned char)s[i]; if (!dst.append(&ch, sizeof(WCHAR))) return false; }
         return true;
     };
     bool oom = false;
-    std::u16string scheme, user, pass, host, path, extra;
+    tt::TryBuf scheme, user, pass, host, path, extra;
     if (!comp_u16(ucv.lpszScheme, ucv.dwSchemeLength, scheme, &oom) ||
         !comp_u16(ucv.lpszHostName, ucv.dwHostNameLength, host, &oom) ||
         !comp_u16(ucv.lpszUrlPath, ucv.dwUrlPathLength, path, &oom) ||
         !comp_u16(ucv.lpszExtraInfo, ucv.dwExtraInfoLength, extra, &oom)) {
         tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
     }
-    bool explicit_scheme = !scheme.empty();
-    if (scheme.empty()) scheme = ucv.nScheme == 2 ? u"https" : ucv.nScheme == 3 ? u"ftp" : u"http";
+    bool explicit_scheme = cnt(scheme) != 0;
+    if (!explicit_scheme) {
+        const char *ds = ucv.nScheme == 2 ? "https" : ucv.nScheme == 3 ? "ftp" : "http";
+        if (!put_ascii(scheme, ds, strlen(ds))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
     std::string scheme_lo;
-    for (char16_t c : scheme) scheme_lo.push_back(c < 128u ? (char)tolower((unsigned char)c) : '\xFF');
-    std::u16string u = scheme + u"://";
+    if (cnt(scheme) <= 16) {
+        const WCHAR *sp = ptr(scheme);
+        for (size_t i = 0; i < cnt(scheme); i++)
+            scheme_lo.push_back(sp[i] < 128u ? (char)tolower((unsigned char)sp[i]) : '\xFF');
+    }
+    tt::TryBuf u;
+    if (!u.append(scheme.data(), scheme.size()) || !put_ascii(u, "://", 3)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
     /* Win11 26100: ICU_REJECT_USERPWD drops the user and password of an http(s) URL instead of failing */
     bool drop_userpwd = (flags & 0x4000u /* ICU_REJECT_USERPWD */) && (scheme_lo == "http" || scheme_lo == "https");
     if (ucv.lpszUserName && !drop_userpwd) {
@@ -3479,44 +3527,80 @@ static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags
             (ucv.lpszPassword && !comp_u16(ucv.lpszPassword, ucv.dwPasswordLength, pass, &oom))) {
             tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return FALSE;
         }
-        u += user;
-        if (ucv.lpszPassword) {
-            u.push_back(u':');
-            u += pass;
+        if (!u.append(user.data(), user.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (ucv.lpszPassword && (!put_w(u, u':') || !u.append(pass.data(), pass.size()))) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
         }
-        u.push_back(u'@');
+        if (!put_w(u, u'@')) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
-    bool v6 = host.find(u':') != std::u16string::npos && host[0] != u'[';
-    u += v6 ? u"[" + host + u"]" : host;   /* Win11 26100: an IPv6 literal gets its brackets back */
+    bool v6 = false;
+    if (cnt(host) && ptr(host)[0] != u'[') {
+        const WCHAR *hp = ptr(host);
+        for (size_t i = 0; i < cnt(host); i++) if (hp[i] == u':') { v6 = true; break; }
+    }
+    if (v6) {
+        if (!put_w(u, u'[') || !u.append(host.data(), host.size()) || !put_w(u, u']')) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
+    } else if (!u.append(host.data(), host.size())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }   /* Win11 26100: an IPv6 literal gets its brackets back */
     int def = scheme_lo == "https" ? 443 : scheme_lo == "http" ? 80 : 0;   /* ftp's 21 is written out (Win11 26100) */
     /* Win11 26100: "h:0" without a scheme string (except nScheme FTP) or with nScheme HTTP/HTTPS; no host, no port */
-    bool emit_port = !host.empty() && ((ucv.nPort && ucv.nPort != def) ||
-                                       (ucv.nPort == 0 && ((!explicit_scheme && ucv.nScheme != 3) || ucv.nScheme == 1 || ucv.nScheme == 2)));
+    bool emit_port = cnt(host) != 0 && ((ucv.nPort && ucv.nPort != def) ||
+                                        (ucv.nPort == 0 && ((!explicit_scheme && ucv.nScheme != 3) || ucv.nScheme == 1 || ucv.nScheme == 2)));
     if (emit_port) {
         std::string ps = std::to_string(ucv.nPort);
-        u.push_back(u':');
-        for (char c : ps) u.push_back((char16_t)c);
+        if (!put_w(u, u':') || !put_ascii(u, ps.data(), ps.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
     }
+    auto esc_part = [&](const tt::TryBuf &in, tt::TryBuf &dst, bool *esc_oom) -> bool {
+        *esc_oom = false;
+        const WCHAR *p = ptr(in);
+        size_t pn = cnt(in);
+        for (size_t i = 0; i < pn; i++) if (p[i] > 0x7Fu) return false;
+        static constexpr char hex[] = "0123456789ABCDEF";
+        for (size_t i = 0; i < pn; i++) {
+            WCHAR ch = p[i];
+            bool enc = ch <= 0x20u || ch >= 0x7Fu ||
+                       ch == '"' || ch == '#' || ch == '%' || ch == '<' || ch == '>' ||
+                       ch == '[' || ch == '\\' || ch == ']' || ch == '^' || ch == '`' ||
+                       ch == '{' || ch == '|' || ch == '}' || ch == '~';
+            if (enc) {
+                WCHAR seq[3] = { u'%', (WCHAR)hex[(ch >> 4) & 0xFu], (WCHAR)hex[ch & 0xFu] };
+                if (!dst.append(seq, sizeof seq)) { *esc_oom = true; return false; }
+            } else if (!dst.append(&ch, sizeof(WCHAR))) {
+                *esc_oom = true; return false;
+            }
+        }
+        return true;
+    };
     if (flags & 0x80000000u /* ICU_ESCAPE */) {
-        std::u16string ep, ee;
-        if (!winhttp_escape_u16(path, ep) || !winhttp_escape_u16(extra, ee)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt::TryBuf ep, ee;
+        bool eoom = false;
+        if (!esc_part(path, ep, &eoom) || !esc_part(extra, ee, &eoom)) {
+            tt_set_last_error(eoom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        path = std::move(ep);
-        extra = std::move(ee);
+        path.swap(ep);
+        extra.swap(ee);
     }
     /* Win11 26100: after a user or host, a given path ("" too) starts with '/'; no path, no slash */
-    if (u.size() > scheme.size() + 3 && ucv.lpszUrlPath && (path.empty() || path[0] != u'/')) u.push_back(u'/');
-    u += path + extra;
-    size_t wl = u.size();
+    if (cnt(u) > cnt(scheme) + 3 && ucv.lpszUrlPath && (!cnt(path) || ptr(path)[0] != u'/')) {
+        if (!put_w(u, u'/')) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    if (!u.append(path.data(), path.size()) || !u.append(extra.data(), extra.size())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+    }
+    size_t wl = cnt(u);
     if (wl >= UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!out || cap < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     size_t out_bytes = 0;
     if (!tt::checked_mul(wl + 1, sizeof(WCHAR), &out_bytes) || !tt_mem_writable(out, out_bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    for (size_t i = 0; i < wl; i++) out[i] = (WCHAR)u[i];
+    if (wl) memcpy(out, u.data(), wl * sizeof(WCHAR));
     out[wl] = 0;
     *len = (DWORD)wl;
     tt_set_last_error(0);
@@ -3681,15 +3765,15 @@ static WINAPI DWORD tt_WinHttpAddRequestHeadersEx(void *req, DWORD modifiers, ui
             }
             if (!combined.append("\r\n", 2)) return ERROR_NOT_ENOUGH_MEMORY;
         } else {
-            std::string n8, v8;
+            tt::TryBuf n8, v8;
             bool oom = false;
             size_t nl = 0, vl = 0;
             if (!tt_peek_len((const WCHAR *)hdr.name, &nl)) return ERROR_INVALID_PARAMETER;
-            if (!w_to_u8_fallible((const WCHAR *)hdr.name, nl, n8, &oom))
+            if (!w_to_u8_buf((const WCHAR *)hdr.name, nl, n8, &oom))
                 return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
             if (hdr.value) {
                 if (!tt_peek_len((const WCHAR *)hdr.value, &vl)) return ERROR_INVALID_PARAMETER;
-                if (!w_to_u8_fallible((const WCHAR *)hdr.value, vl, v8, &oom))
+                if (!w_to_u8_buf((const WCHAR *)hdr.value, vl, v8, &oom))
                     return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
             }
             if (!combined.append(n8.data(), n8.size()) || !combined.append(": ", 2) ||
@@ -3698,15 +3782,12 @@ static WINAPI DWORD tt_WinHttpAddRequestHeadersEx(void *req, DWORD modifiers, ui
         }
     }
     if (!combined.size()) return 0;
-    void *probe = malloc(combined.size() + 1);
-    if (!probe) return ERROR_NOT_ENOUGH_MEMORY;
-    free(probe);
-    std::string text(combined.data(), combined.size());
     pthread_mutex_lock(&h->mu);
-    int rerr = tt_http_add_headers(h->headers, text, modifiers, true);
+    int rerr = tt_http_add_headers_sv(h->headers, combined.data(), combined.size(), modifiers, true);
     pthread_mutex_unlock(&h->mu);
     if (rerr) {
-        return rerr == 2 ? ERROR_WINHTTP(155)
+        return rerr == -1 ? ERROR_NOT_ENOUGH_MEMORY
+             : rerr == 2 ? ERROR_WINHTTP(155)
              : rerr == 3 ? ERROR_WINHTTP_HEADER_NOT_FOUND
              : ERROR_INVALID_PARAMETER;
     }

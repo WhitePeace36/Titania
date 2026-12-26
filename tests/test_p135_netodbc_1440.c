@@ -9,6 +9,9 @@
  *             remove artificial caps (4096 resp headers, 65536 ext headers, 16 MiB URL/hdr,
  *             4096 per-conn opts, 65536 UrlCacheCheckEntriesExist, 8 MiB FTP/Gopher listings)
  *   - H18D-11 (src/wininet.cpp): tcp_timeout_ms honors >= 300000 ms and INFINITE timeouts
+ *   - P138-DROP-NETODBC-OOM (src/wininet.cpp, src/winhttp.cpp, src/http.cpp, src/schannel.cpp):
+ *             fallible TryBuf/non-elided OOM handling on huge/low-VA headers & URLs (zero bad_alloc/SIGKILL)
+ *   - H19C-10 (src/wininet.cpp): InternetGetLastResponseInfoW *len > 0x10000000u & InternetCombineUrlA/W >32768 chars
  */
 #define SECURITY_WIN32
 #define _WIN32_WINNT 0x0A00
@@ -1110,6 +1113,269 @@ static void test_wininet_caps_and_timeouts(void)
     if (ses) InternetCloseHandle(ses);
 }
 
+/* =========================================================================
+ * 5. P138-DROP-NETODBC-OOM & H19C-10: huge-length / tight-VA OOM safety +
+ *    InternetGetLastResponseInfoW *len > 0x10000000u & InternetCombineUrlA/W >32768 chars
+ * ========================================================================= */
+static DWORD WINAPI h19c10_last_resp_thread(LPVOID arg)
+{
+    DWORD *res = (DWORD *)arg;
+    DWORD lerr = 0xDEADBEEFu;
+    WCHAR wbuf[16];
+    wbuf[0] = L'X';
+    DWORD wlen = 0x20000000u;
+    SetLastError(0x1234);
+    BOOL ok = InternetGetLastResponseInfoW(&lerr, wbuf, &wlen);
+    res[0] = (DWORD)ok;
+    res[1] = wlen;
+    res[2] = (DWORD)wbuf[0];
+    res[3] = GetLastError();
+    return 0;
+}
+
+static void test_p138_oom_and_h19c10(void)
+{
+    /* 5a. H19C-10: InternetGetLastResponseInfoW with *len > 0x10000000u on empty last response (fresh thread) */
+    {
+        DWORD res[4] = { 0, 99, 99, 99 };
+        HANDLE th = CreateThread(NULL, 0, h19c10_last_resp_thread, res, 0, NULL);
+        CHECK(th != NULL, "H19C-10 CreateThread");
+        if (th) {
+            WaitForSingleObject(th, 5000);
+            CloseHandle(th);
+        }
+        CHECK(res[0] == 1 && res[1] == 0 && res[2] == 0 && res[3] == 0,
+              "H19C-10 InternetGetLastResponseInfoW *len=0x20000000: ok=%lu len=%lu ch=%lu gle=%lu",
+              (unsigned long)res[0], (unsigned long)res[1], (unsigned long)res[2], (unsigned long)res[3]);
+    }
+
+    /* 5b. H19C-10: InternetCombineUrlA / InternetCombineUrlW >32768-char URLs */
+    {
+        const size_t pad = 40000;
+        const char *pfx = "https://example.com/";
+        const char *sfx = "/dir/page";
+        size_t pfx_len = strlen(pfx), sfx_len = strlen(sfx);
+        char *baseA = (char *)malloc(pfx_len + pad + sfx_len + 1);
+        WCHAR *baseW = (WCHAR *)malloc((pfx_len + pad + sfx_len + 1) * sizeof(WCHAR));
+        CHECK(baseA && baseW, "H19C-10 alloc >32768 base URLs");
+        if (baseA && baseW) {
+            memcpy(baseA, pfx, pfx_len);
+            memset(baseA + pfx_len, 'a', pad);
+            memcpy(baseA + pfx_len + pad, sfx, sfx_len + 1);
+            for (size_t i = 0; i <= pfx_len + pad + sfx_len; i++) baseW[i] = (unsigned char)baseA[i];
+
+            DWORD alen = 0;
+            SetLastError(0);
+            BOOL qA = InternetCombineUrlA(baseA, "../end.txt", NULL, &alen, 0);
+            size_t want_len = pfx_len + pad + strlen("/end.txt");
+            CHECK(!qA && GetLastError() == ERROR_INSUFFICIENT_BUFFER && alen == (DWORD)(want_len + 1),
+                  "H19C-10 InternetCombineUrlA >32K size query: ok=%d gle=%lu len=%lu want=%lu",
+                  qA, GetLastError(), (unsigned long)alen, (unsigned long)(want_len + 1));
+            char *outA = (char *)malloc((size_t)alen + 16);
+            if (outA && alen > 0) {
+                DWORD capA = alen;
+                BOOL okA = InternetCombineUrlA(baseA, "../end.txt", outA, &capA, 0);
+                CHECK(okA && GetLastError() == 0 && capA == (DWORD)want_len &&
+                      memcmp(outA, pfx, pfx_len) == 0 &&
+                      memcmp(outA + pfx_len + pad, "/end.txt", 9) == 0,
+                      "H19C-10 InternetCombineUrlA >32K combine: ok=%d gle=%lu len=%lu",
+                      okA, GetLastError(), (unsigned long)capA);
+            }
+            free(outA);
+
+            DWORD wlen = 0;
+            SetLastError(0);
+            BOOL qW = InternetCombineUrlW(baseW, L"../end.txt", NULL, &wlen, 0);
+            CHECK(!qW && GetLastError() == ERROR_INSUFFICIENT_BUFFER && wlen == (DWORD)(want_len + 1),
+                  "H19C-10 InternetCombineUrlW >32K size query: ok=%d gle=%lu len=%lu want=%lu",
+                  qW, GetLastError(), (unsigned long)wlen, (unsigned long)(want_len + 1));
+            WCHAR *outW = (WCHAR *)malloc(((size_t)wlen + 16) * sizeof(WCHAR));
+            if (outW && wlen > 0) {
+                DWORD capW = wlen;
+                BOOL okW = InternetCombineUrlW(baseW, L"../end.txt", outW, &capW, 0);
+                CHECK(okW && GetLastError() == 0 && capW == (DWORD)want_len &&
+                      wcsncmp(outW, L"https://example.com/", pfx_len) == 0 &&
+                      wcscmp(outW + pfx_len + pad, L"/end.txt") == 0,
+                      "H19C-10 InternetCombineUrlW >32K combine: ok=%d gle=%lu len=%lu",
+                      okW, GetLastError(), (unsigned long)capW);
+            }
+            free(outW);
+        }
+        free(baseA);
+        free(baseW);
+    }
+
+    /* 5c. P138-DROP-NETODBC-OOM: huge unreadable header lengths (0x7FFFFFFF / 0xFFFFFFFE / 0x80000000)
+     * must fail with ERROR_INVALID_PARAMETER without std::bad_alloc SIGABRT or Linux OOM SIGKILL */
+    HINTERNET ses = InternetOpenA("p138-oom", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    HINTERNET conn = ses ? InternetConnectA(ses, "127.0.0.1", 1, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0) : NULL;
+    HINTERNET req = conn ? HttpOpenRequestA(conn, "GET", "/", NULL, NULL, NULL, 0, 0) : NULL;
+    CHECK(ses && conn && req, "P138-OOM open wininet handles");
+
+    HMODULE wh = LoadLibraryA("winhttp.dll");
+    typedef void *(WINAPI *fn_WOpen)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD);
+    typedef void *(WINAPI *fn_WConn)(void *, const WCHAR *, WORD, DWORD);
+    typedef void *(WINAPI *fn_WReq)(void *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD);
+    typedef BOOL  (WINAPI *fn_WAddH)(void *, const WCHAR *, DWORD, DWORD);
+    typedef BOOL  (WINAPI *fn_WSend)(void *, const WCHAR *, DWORD, void *, DWORD, DWORD, DWORD_PTR);
+    typedef BOOL  (WINAPI *fn_WCreateUrl)(void *, DWORD, WCHAR *, DWORD *);
+    typedef BOOL  (WINAPI *fn_WClose)(void *);
+    fn_WOpen pWOpen = wh ? (fn_WOpen)(void *)GetProcAddress(wh, "WinHttpOpen") : NULL;
+    fn_WConn pWConn = wh ? (fn_WConn)(void *)GetProcAddress(wh, "WinHttpConnect") : NULL;
+    fn_WReq  pWReq  = wh ? (fn_WReq)(void *)GetProcAddress(wh, "WinHttpOpenRequest") : NULL;
+    fn_WAddH pWAddH = wh ? (fn_WAddH)(void *)GetProcAddress(wh, "WinHttpAddRequestHeaders") : NULL;
+    fn_WSend pWSend = wh ? (fn_WSend)(void *)GetProcAddress(wh, "WinHttpSendRequest") : NULL;
+    fn_WCreateUrl pWCreateUrl = wh ? (fn_WCreateUrl)(void *)GetProcAddress(wh, "WinHttpCreateUrl") : NULL;
+    fn_WClose pWClose = wh ? (fn_WClose)(void *)GetProcAddress(wh, "WinHttpCloseHandle") : NULL;
+    void *wses = pWOpen ? pWOpen(L"p138-oom", 1, NULL, NULL, 0) : NULL;
+    void *wconn = (wses && pWConn) ? pWConn(wses, L"127.0.0.1", 1, 0) : NULL;
+    void *wreq = (wconn && pWReq) ? pWReq(wconn, L"GET", L"/", NULL, NULL, NULL, 0) : NULL;
+
+    if (req) {
+        const char *hdrA = "X-Test: 1\r\n";
+        const WCHAR *hdrW = L"X-Test: 1\r\n";
+        static const DWORD huge_lens[] = { 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFEu };
+        for (size_t i = 0; i < sizeof(huge_lens) / sizeof(huge_lens[0]); i++) {
+            DWORD hl = huge_lens[i];
+            SetLastError(0);
+            CHECK(!HttpAddRequestHeadersA(req, hdrA, hl, HTTP_ADDREQ_FLAG_ADD) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER,
+                  "P138-OOM HttpAddRequestHeadersA(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+            SetLastError(0);
+            CHECK(!HttpAddRequestHeadersW(req, hdrW, hl, HTTP_ADDREQ_FLAG_ADD) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER,
+                  "P138-OOM HttpAddRequestHeadersW(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+            SetLastError(0);
+            CHECK(!HttpSendRequestA(req, hdrA, hl, NULL, 0) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER,
+                  "P138-OOM HttpSendRequestA(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+            SetLastError(0);
+            CHECK(!HttpSendRequestW(req, hdrW, hl, NULL, 0) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER,
+                  "P138-OOM HttpSendRequestW(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+            INTERNET_BUFFERSA iba;
+            memset(&iba, 0, sizeof iba);
+            iba.dwStructSize = sizeof iba;
+            iba.lpcszHeader = hdrA;
+            iba.dwHeadersLength = hl;
+            SetLastError(0);
+            CHECK(!HttpSendRequestExA(req, &iba, NULL, 0, 0) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER,
+                  "P138-OOM HttpSendRequestExA(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+            INTERNET_BUFFERSW ibw;
+            memset(&ibw, 0, sizeof ibw);
+            ibw.dwStructSize = sizeof ibw;
+            ibw.lpcszHeader = hdrW;
+            ibw.dwHeadersLength = hl;
+            SetLastError(0);
+            CHECK(!HttpSendRequestExW(req, &ibw, NULL, 0, 0) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER,
+                  "P138-OOM HttpSendRequestExW(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+            SetLastError(0);
+            CHECK(!InternetOpenUrlA(ses, "http://127.0.0.1:1/", hdrA, hl, 0, 0) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER,
+                  "P138-OOM InternetOpenUrlA(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+            SetLastError(0);
+            CHECK(!InternetOpenUrlW(ses, L"http://127.0.0.1:1/", hdrW, hl, 0, 0) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER,
+                  "P138-OOM InternetOpenUrlW(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+            if (wreq && pWAddH && pWSend) {
+                SetLastError(0);
+                CHECK(!pWAddH(wreq, hdrW, hl, 0x20000000u) &&
+                      GetLastError() == ERROR_INVALID_PARAMETER,
+                      "P138-OOM WinHttpAddRequestHeaders(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+                SetLastError(0);
+                CHECK(!pWSend(wreq, hdrW, hl, NULL, 0, 0, 0) &&
+                      GetLastError() == ERROR_INVALID_PARAMETER,
+                      "P138-OOM WinHttpSendRequest(0x%lx) gle=%lu", (unsigned long)hl, GetLastError());
+            }
+        }
+    }
+
+    /* 5d. P138-DROP-NETODBC-OOM (i386 tight-VA OOM): large readable headers/URLs when VA is
+     * exhausted must fail cleanly with ERROR_NOT_ENOUGH_MEMORY instead of throwing std::bad_alloc */
+    if (sizeof(void *) == 4 && req && wreq) {
+        const DWORD bigA_len = 64u * 1024u * 1024u;
+        const DWORD bigW_chars = 32u * 1024u * 1024u;
+        char *bigA = (char *)VirtualAlloc(NULL, bigA_len + 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        WCHAR *bigW = (WCHAR *)VirtualAlloc(NULL, ((size_t)bigW_chars + 16) * sizeof(WCHAR), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(bigA && bigW, "P138-OOM i386 alloc bigA/bigW");
+        if (bigA && bigW) {
+            memcpy(bigA, "X-Big: ", 7);
+            memset(bigA + 7, 'A', bigA_len - 7);
+            bigA[bigA_len] = '\0';
+            const WCHAR *wpfx = L"X-BigW: ";
+            for (DWORD i = 0; i < 8; i++) bigW[i] = wpfx[i];
+            for (DWORD i = 8; i < bigW_chars; i++) bigW[i] = L'B';
+            bigW[bigW_chars] = 0;
+
+            static void *held[4096];
+            int k = 0;
+            for (SIZE_T sz = 512u * 1024u * 1024u; sz >= 16u * 1024u * 1024u; sz /= 2) {
+                while (k < 4096 && (held[k] = VirtualAlloc(NULL, sz, MEM_RESERVE, PAGE_NOACCESS))) k++;
+            }
+
+            SetLastError(0);
+            BOOL ok1 = HttpAddRequestHeadersA(req, bigA, bigA_len, HTTP_ADDREQ_FLAG_ADD);
+            CHECK(!ok1 && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+                  "P138-OOM i386 HttpAddRequestHeadersA low-VA: ok=%d gle=%lu", ok1, GetLastError());
+
+            SetLastError(0);
+            BOOL ok2 = HttpAddRequestHeadersW(req, bigW, bigW_chars, HTTP_ADDREQ_FLAG_ADD);
+            CHECK(!ok2 && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+                  "P138-OOM i386 HttpAddRequestHeadersW low-VA: ok=%d gle=%lu", ok2, GetLastError());
+
+            if (pWAddH) {
+                SetLastError(0);
+                BOOL ok3 = pWAddH(wreq, bigW, bigW_chars, 0x20000000u);
+                CHECK(!ok3 && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+                      "P138-OOM i386 WinHttpAddRequestHeaders low-VA: ok=%d gle=%lu", ok3, GetLastError());
+            }
+
+            URL_COMPONENTSA uca;
+            memset(&uca, 0, sizeof uca);
+            uca.dwStructSize = sizeof uca;
+            uca.nScheme = INTERNET_SCHEME_HTTP;
+            uca.lpszHostName = (LPSTR)"example.test";
+            uca.dwHostNameLength = 12;
+            uca.lpszUrlPath = bigA;
+            uca.dwUrlPathLength = bigA_len;
+            DWORD ulenA = 0;
+            SetLastError(0);
+            BOOL ok4 = InternetCreateUrlA(&uca, 0, NULL, &ulenA);
+            CHECK(!ok4 && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+                  "P138-OOM i386 InternetCreateUrlA low-VA: ok=%d gle=%lu", ok4, GetLastError());
+
+            if (pWCreateUrl) {
+                URL_COMPONENTSW ucw;
+                memset(&ucw, 0, sizeof ucw);
+                ucw.dwStructSize = sizeof ucw;
+                ucw.nScheme = 1;
+                ucw.lpszHostName = (LPWSTR)L"example.test";
+                ucw.dwHostNameLength = 12;
+                ucw.lpszUrlPath = bigW;
+                ucw.dwUrlPathLength = bigW_chars;
+                DWORD ulenW = 0;
+                SetLastError(0);
+                BOOL ok5 = pWCreateUrl(&ucw, 0, NULL, &ulenW);
+                CHECK(!ok5 && GetLastError() == ERROR_NOT_ENOUGH_MEMORY,
+                      "P138-OOM i386 WinHttpCreateUrl low-VA: ok=%d gle=%lu", ok5, GetLastError());
+            }
+
+            while (k > 0) VirtualFree(held[--k], 0, MEM_RELEASE);
+        }
+        if (bigA) VirtualFree(bigA, 0, MEM_RELEASE);
+        if (bigW) VirtualFree(bigW, 0, MEM_RELEASE);
+    }
+
+    if (wreq && pWClose) pWClose(wreq);
+    if (wconn && pWClose) pWClose(wconn);
+    if (wses && pWClose) pWClose(wses);
+    if (req) InternetCloseHandle(req);
+    if (conn) InternetCloseHandle(conn);
+    if (ses) InternetCloseHandle(ses);
+}
+
 int main(void)
 {
     WSADATA wsa;
@@ -1125,6 +1391,7 @@ int main(void)
         CertFreeCertificateContext(cert);
     }
     test_wininet_caps_and_timeouts();
+    test_p138_oom_and_h19c10();
 
     WSACleanup();
     printf("test_p135_netodbc_1440: %d checks, %d failures\n", g_checks, g_fails);
