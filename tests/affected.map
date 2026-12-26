@@ -13996,3 +13996,15 @@ src/winmm_mci.cpp                    ^test_h14c_winmm_1440\b
 src/winmm_driver.cpp                 ^test_h14c_winmm_1440\b
 src/winmm_midi.cpp                   ^test_h14c_winmm_1440\b
 tests/test_h14c_winmm_1440.c         ^test_h14c_winmm_1440\b
+# test_h14_toctou_1440: LT-C1-09/10/11/12 guest-struct TOCTOU + LT-C2-07 NX callback guards
+src/dhcpcsvc.cpp                     ^test_h14_toctou_1440\b
+src/listview.cpp                     ^test_h14_toctou_1440\b
+src/shell_ext.cpp                    ^test_h14_toctou_1440\b
+src/shell_fileop.cpp                 ^test_h14_toctou_1440\b
+src/dnsapi.cpp                       ^test_h14_toctou_1440\b
+src/dshow_base.cpp                   ^test_h14_toctou_1440\b
+src/rpcrt4_ext.cpp                   ^test_h14_toctou_1440\b
+src/ole32_ole1.cpp                   ^test_h14_toctou_1440\b
+src/combase_winrt_co_ext.cpp         ^test_h14_toctou_1440\b
+src/shcore_ext.cpp                   ^test_h14_toctou_1440\b
+tests/test_h14_toctou_1440.c         ^test_h14_toctou_1440\b

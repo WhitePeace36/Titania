@@ -118,9 +118,7 @@ inline bool probe_com_obj(const void *p)
 
 inline bool probe_fn_ptr(const void *p)
 {
-    if (!p) return false;
-    NTSTATUS st = 0;
-    return tt_probe_read_range(p, 1, &st);
+    return tt_code_callable(p);
 }
 
 inline DWORD current_tid(void)
@@ -1804,10 +1802,12 @@ static WINAPI HRESULT tt_WindowsInspectString(UINT_PTR targetHString, USHORT mac
     const UINT32 hdr_sz = is64 ? 24u : 20u;
     BYTE *raw = (BYTE *)tt_heap_alloc(24, true);
     if (!raw) return E_OUTOFMEMORY;
+    tt::UnwindUndo raw_undo(raw, [](void *p) { tt_heap_free(p); });
     HRESULT hr;
     { tt::AppCall app; hr = callback(context, targetHString, hdr_sz, raw); }
     BYTE local_raw[24];
     memcpy(local_raw, raw, 24);
+    raw_undo.end();
     tt_heap_free(raw);
     if (hr < 0) return hr;
 
@@ -3064,10 +3064,12 @@ static WINAPI HRESULT tt_WindowsInspectString2(uint64_t targetHString, USHORT ma
     const UINT32 hdr_sz = is64 ? 24u : 20u;
     BYTE *raw = (BYTE *)tt_heap_alloc(24, true);
     if (!raw) return E_OUTOFMEMORY;
+    tt::UnwindUndo raw_undo(raw, [](void *p) { tt_heap_free(p); });
     HRESULT hr;
     { tt::AppCall app; hr = callback(context, targetHString, hdr_sz, raw); }
     BYTE local_raw[24];
     memcpy(local_raw, raw, 24);
+    raw_undo.end();
     tt_heap_free(raw);
     if (hr < 0) return hr;
     uint32_t slen = 0;

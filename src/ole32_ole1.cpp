@@ -16,6 +16,7 @@
 #include "ole32_storage.h"
 #include "com_moniker.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/unwind_undo.h"
@@ -349,14 +350,23 @@ static WINAPI HRESULT tt_OleCreateLinkToFileEx(const WCHAR *file, const GUID *ii
 constexpr DWORD TYMED_HGLOBAL_ = 1, TYMED_ISTREAM_ = 4, TYMED_NULL_ = 0;
 constexpr DWORD PRES_MAX = 64u << 20;   /* the cap the base conversion puts on a native-data block */
 
+using os_get_fn = DWORD (WINAPI *)(OLESTREAM_ *, void *, DWORD);
+static os_get_fn os_peek_get(const OLESTREAM_ *os)
+{
+    OLESTREAMVTBL_ *vtbl = nullptr;
+    os_get_fn get_fn = nullptr;
+    if (!os || !tt_mem_readable(os, sizeof *os) || !tt_peek_copy(&vtbl, &os->lpstbl, sizeof vtbl) ||
+        !vtbl || !tt_mem_readable(vtbl, sizeof *vtbl) || !tt_peek_copy(&get_fn, &vtbl->Get, sizeof get_fn) ||
+        !tt_code_callable((const void *)get_fn))
+        return nullptr;
+    return get_fn;
+}
 static bool os_get(OLESTREAM_ *os, void *p, DWORD n)
 {
-    if (!os || !tt_mem_readable(os, sizeof *os) || !os->lpstbl ||
-        !tt_mem_readable(os->lpstbl, sizeof *os->lpstbl) || !os->lpstbl->Get ||
-        !tt_code_callable((const void *)os->lpstbl->Get))
-        return false;
+    os_get_fn get_fn = os_peek_get(os);
+    if (!get_fn) return false;
     tt::AppCall app;
-    return os->lpstbl->Get(os, p, n) == n;
+    return get_fn(os, p, n) == n;
 }
 static bool os_u32(OLESTREAM_ *os, DWORD *v) { return os_get(os, v, 4); }
 /* a LengthPrefixedAnsiString (the length counts the NUL); always NUL-terminated in buf */
@@ -416,9 +426,7 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
     if (!tt_mem_writable(cf, sizeof(*cf)) || !tt_mem_writable(width, sizeof(*width)) ||
         !tt_mem_writable(height, sizeof(*height)) || !tt_mem_writable(size, sizeof(*size)) ||
         !tt_mem_writable(med, sizeof(*med))) return E_POINTER;
-    if (!tt_mem_readable(os, sizeof *os) || !os->lpstbl ||
-        !tt_mem_readable(os->lpstbl, sizeof *os->lpstbl) || !os->lpstbl->Get ||
-        !tt_code_callable((const void *)os->lpstbl->Get)) return E_INVALIDARG;
+    if (!os_peek_get(os)) return E_INVALIDARG;
     if (med->tymed != TYMED_NULL_ && med->tymed != TYMED_ISTREAM_) return DV_E_TYMED_;
     if (med->tymed == TYMED_ISTREAM_ && !med->u.pstm) return DV_E_STGMEDIUM_;
     if (med->tymed == TYMED_ISTREAM_ && !tt_probe_com_slots(med->u.pstm, {4}, false)) return E_POINTER;

@@ -3863,21 +3863,39 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     if (out) *out = nullptr;
     const BP_PAINTPARAMS_ *pp = (const BP_PAINTPARAMS_ *)params;
     if (!target && !rc && !out && !format && !params) return nullptr;
-    if (!target || !rc || !out || format < 0 || format > 3 || !tt_mem_readable(rc, sizeof *rc) || !pGetObjectType(target)) { tt_set_last_error(0); return nullptr; }
-    if (pp && (!tt_mem_readable(pp, sizeof *pp) ||
-               (pp->pBlendFunction && !tt_mem_readable(pp->pBlendFunction, sizeof *pp->pBlendFunction)) ||
-               (pp->prcExclude && !tt_mem_readable(pp->prcExclude, sizeof *pp->prcExclude)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    RECT rcs{};
+    if (!target || !rc || !out || format < 0 || format > 3 ||
+        !tt_mem_readable(rc, sizeof rcs) || !tt_peek_copy(&rcs, rc, sizeof rcs) || !pGetObjectType(target)) { tt_set_last_error(0); return nullptr; }
+    BP_PAINTPARAMS_ pps{};
+    UXBLEND bf{};
+    RECT exc{};
+    bool has_blend = false, has_exc = false;
+    if (pp) {
+        if (!tt_mem_readable(pp, sizeof pps) || !tt_peek_copy(&pps, pp, sizeof pps)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+        }
+        if (pps.pBlendFunction) {
+            if (!tt_mem_readable(pps.pBlendFunction, sizeof bf) || !tt_peek_copy(&bf, pps.pBlendFunction, sizeof bf)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+            }
+            has_blend = true;
+        }
+        if (pps.prcExclude) {
+            if (!tt_mem_readable(pps.prcExclude, sizeof exc) || !tt_peek_copy(&exc, pps.prcExclude, sizeof exc)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+            }
+            has_exc = true;
+        }
     }
-    int64_t w64 = (int64_t)rc->right - (int64_t)rc->left, h64 = (int64_t)rc->bottom - (int64_t)rc->top;
+    int64_t w64 = (int64_t)rcs.right - (int64_t)rcs.left, h64 = (int64_t)rcs.bottom - (int64_t)rcs.top;
     if (w64 <= 0 || h64 <= 0 || w64 > 32767 || h64 > 32767) { tt_set_last_error(0); return nullptr; }
     int w = (int)w64, h = (int)h64;
     paint_buffer *b = new (std::nothrow) paint_buffer{};
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     b->refs = 1;
-    b->target = target; b->rc = *rc; b->w = w; b->h = h; b->format = format;
-    if (pp && pp->pBlendFunction) { b->blend = true; b->bf = *pp->pBlendFunction; }
-    if (pp && pp->prcExclude) { b->has_exclude = true; b->exclude = *pp->prcExclude; }
+    b->target = target; b->rc = rcs; b->w = w; b->h = h; b->format = format;
+    if (has_blend) { b->blend = true; b->bf = bf; }
+    if (has_exc) { b->has_exclude = true; b->exclude = exc; }
     UXBMI bi = {};
     bi.size = 40; bi.w = w; bi.h = format == 1 /* BPBF_DIB */ ? h : -h; bi.planes = 1; bi.bpp = 32;
     void *bits = nullptr;
@@ -3887,9 +3905,9 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     b->bits = (uint32_t *)bits;
     b->old = pSelectObject(b->mem, b->bmp);
     if (UXOBJ font = pGetCurrentObject(target, 6 /* OBJ_FONT */)) b->old_font = pSelectObject(b->mem, font);
-    pSetWindowOrgEx(b->mem, rc->left, rc->top, nullptr);
+    pSetWindowOrgEx(b->mem, rcs.left, rcs.top, nullptr);
     pSelectClipRgn(b->mem, nullptr);
-    if (pp && (pp->dwFlags & 1 /* BPPF_ERASE */)) memset(b->bits, 0, (size_t)w * h * 4);
+    if (pp && (pps.dwFlags & 1 /* BPPF_ERASE */)) memset(b->bits, 0, (size_t)w * h * 4);
     pthread_mutex_lock(&paint_lock); paint_live.push_back(b); pthread_mutex_unlock(&paint_lock);
     *out = b->mem;
     return (HANDLE)b;

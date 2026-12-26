@@ -7271,8 +7271,11 @@ static WINAPI DWORD tt_Dns_ExtractRecordsFromMessage(DnsMsgBuf_ *m, DWORD cs, DN
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     *out = nullptr;
     if (!m || !tt_mem_readable(m, offsetof(DnsMsgBuf_, MessageBody))) return ERROR_INVALID_PARAMETER;
-    if (m->MessageLength < 12 || !tt_mem_readable(m->MessageHead, m->MessageLength)) return ERROR_INVALID_PARAMETER;
-    return (DWORD)extract(m->MessageHead, m->MessageLength, cs ? (int)cs : CS_UNICODE, out);
+    WORD msg_len = 0;
+    if (!tt_peek_copy(&msg_len, &m->MessageLength, sizeof msg_len) ||
+        msg_len < 12 || !tt_mem_readable(m->MessageHead, msg_len))
+        return ERROR_INVALID_PARAMETER;
+    return (DWORD)extract(m->MessageHead, msg_len, cs ? (int)cs : CS_UNICODE, out);
 }
 static WINAPI DWORD tt_Dns_ParseMessage(DNS_RECORD_ **out, DnsMsgBuf_ *m, WORD type, DWORD flags, void *a5)
 { (void)type; (void)flags; (void)a5; return tt_Dns_ExtractRecordsFromMessage(m, CS_UNICODE, out); }

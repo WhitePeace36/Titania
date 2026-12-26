@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "user.h"
 #include "util/find_end.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/copy_over.h"
 #include "util/readdir.h"
@@ -1222,16 +1223,18 @@ static void *build_mappings(const std::vector<std::pair<ws, ws>> &maps, bool ans
 }
 static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
 {
-    if (!req || !tt_mem_writable(req, sizeof(*req)) || !req->pFrom) return ERROR_INVALID_PARAMETER;
+    SHFILEOPSTRUCTW_ snap{};
+    if (!req || !tt_mem_writable(req, sizeof(*req)) || !tt_peek_copy(&snap, req, sizeof snap) || !snap.pFrom)
+        return ERROR_INVALID_PARAMETER;
     req->fAnyOperationsAborted = FALSE;
-    UINT func = req->wFunc;
+    UINT func = snap.wFunc;
     if (func < FO_MOVE || func > FO_RENAME) return ERROR_INVALID_PARAMETER;
-    if (func != FO_DELETE && !req->pTo) return ERROR_ACCESS_DENIED;
-    if (!list_ok(req->pFrom, 2) || (func != FO_DELETE && !list_ok(req->pTo, 2))) return ERROR_INVALID_PARAMETER;
+    if (func != FO_DELETE && !snap.pTo) return ERROR_ACCESS_DENIED;
+    if (!list_ok(snap.pFrom, 2) || (func != FO_DELETE && !list_ok(snap.pTo, 2))) return ERROR_INVALID_PARAMETER;
     op_state o;
-    o.req = req; o.f = req->fFlags; o.skip = skip;
+    o.req = &snap; o.f = snap.fFlags; o.skip = skip;
     if (func != FO_COPY) o.guard = guard_ids();
-    std::vector<ws> from = parse_list(req->pFrom), to = func == FO_DELETE ? std::vector<ws>() : parse_list(req->pTo);
+    std::vector<ws> from = parse_list(snap.pFrom), to = func == FO_DELETE ? std::vector<ws>() : parse_list(snap.pTo);
     DWORD r = 0;
     if (func == FO_RENAME) r = run_rename(o, from, to);
     else {
@@ -1251,7 +1254,7 @@ static int file_operation(SHFILEOPSTRUCTW_ *req, bool ansi, bool skip = false)
         char msg[64]; snprintf(msg, sizeof msg, " (error 0x%X).", (unsigned)r);
         ws m = u"Cannot complete the operation" + (o.failed.empty() ? ws() : u" on \"" + o.failed + u"\"");
         for (const char *c = msg; *c; c++) m += (char16_t)*c;
-        K().MessageBoxW(req->hwnd, W(m), (const WCHAR *)u"Error", 0x10 /* MB_ICONERROR */);
+        K().MessageBoxW(snap.hwnd, W(m), (const WCHAR *)u"Error", 0x10 /* MB_ICONERROR */);
     }
     req->fAnyOperationsAborted = o.aborted;
     if (o.f & FOF_WANTMAPPINGHANDLE) req->hNameMappings = build_mappings(o.maps, ansi);
@@ -1275,9 +1278,11 @@ int tt_file_operation_skip(void *op) { return fileop::file_operation((SHFILEOPST
 static WINAPI int tt_SHFileOperationW(SHFILEOPSTRUCTW_ *op) { return fileop::file_operation(op, false); }
 static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
 {
-    if (!op || !tt_mem_writable(op, sizeof(*op)) || !op->pFrom) return ERROR_INVALID_PARAMETER;
-    bool del = op->wFunc == FO_DELETE;
-    if (!fileop::list_ok(op->pFrom, 1) || (!del && op->pTo && !fileop::list_ok(op->pTo, 1))) return ERROR_INVALID_PARAMETER;
+    SHFILEOPSTRUCTW_ w{};
+    if (!op || !tt_mem_writable(op, sizeof(*op)) || !tt_peek_copy(&w, op, sizeof w) || !w.pFrom)
+        return ERROR_INVALID_PARAMETER;
+    bool del = w.wFunc == FO_DELETE;
+    if (!fileop::list_ok(w.pFrom, 1) || (!del && w.pTo && !fileop::list_ok(w.pTo, 1))) return ERROR_INVALID_PARAMETER;
     auto conv = [](const char *l) -> WCHAR * {   /* a double-NUL list ("" alone is an empty one) */
         if (!l) return NULL;
         std::u16string w;
@@ -1291,12 +1296,11 @@ static WINAPI int tt_SHFileOperationA(SHFILEOPSTRUCTW_ *op)
         if (r) memcpy(r, w.data(), w.size() * sizeof(WCHAR));
         return r;
     };
-    SHFILEOPSTRUCTW_ w = *op;
-    WCHAR *f = conv((const char *)op->pFrom), *t = del ? NULL : conv((const char *)op->pTo);
+    WCHAR *f = conv((const char *)w.pFrom), *t = del ? NULL : conv((const char *)w.pTo);
     w.pFrom = f; w.pTo = t;
     int r = fileop::file_operation(&w, true);
     op->fAnyOperationsAborted = w.fAnyOperationsAborted;
-    if (op->fFlags & FOF_WANTMAPPINGHANDLE) op->hNameMappings = w.hNameMappings;
+    if (w.fFlags & FOF_WANTMAPPINGHANDLE) op->hNameMappings = w.hNameMappings;
     free(f); free(t);
     return r;
 }

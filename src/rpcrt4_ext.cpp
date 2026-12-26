@@ -1228,11 +1228,13 @@ static WINAPI LONG tt_TowerExplode(const TWR_ *tower, RPC_SYNTAX_IDENTIFIER_ *ob
     if (protseq) *protseq = nullptr;
     if (endpoint) *endpoint = nullptr;
     if (address) *address = nullptr;
+    ULONG tlen = 0;
     if (!tower || !tt_mem_readable(tower, sizeof(ULONG)) ||
-        tower->tower_length < 2 || tower->tower_length > (1u << 20) ||
-        !tt_mem_readable(tower->tower_octet_string, tower->tower_length))
+        !tt_peek_copy(&tlen, &tower->tower_length, sizeof tlen) ||
+        tlen < 2 || tlen > (1u << 20) ||
+        !tt_mem_readable(tower->tower_octet_string, tlen))
         return RPC_S_INVALID_ARG;
-    const uint8_t *p = tower->tower_octet_string, *end = p + tower->tower_length;
+    const uint8_t *p = tower->tower_octet_string, *end = p + tlen;
     uint16_t floors = 0;
     if (!rd_le16(p, end, &floors) || floors < 4 || floors > 64) return RPC_S_INVALID_ARG;
     struct Floor { uint8_t proto; const uint8_t *lhs; uint16_t lhs_len; const uint8_t *rhs; uint16_t rhs_len; };

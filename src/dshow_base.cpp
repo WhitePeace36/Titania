@@ -12,6 +12,7 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/rwlock.h"
@@ -346,14 +347,18 @@ void mt_delete(AM_MEDIA_TYPE *mt)
 bool mt_match(const AM_MEDIA_TYPE *p, const AM_MEDIA_TYPE *f)
 {
     if (!p) return true;
-    if (!(p->majortype == GUID_NULL_) && !(p->majortype == f->majortype)) return false;
-    if (!(p->subtype == GUID_NULL_) && !(p->subtype == f->subtype)) return false;
-    if (!(p->formattype == GUID_NULL_)) {
-        if (!(p->formattype == f->formattype)) return false;
-        if (p->cbFormat && p->pbFormat &&
-            (p->cbFormat != f->cbFormat || !f->pbFormat ||
-             !tt_mem_readable(p->pbFormat, p->cbFormat) || !tt_mem_readable(f->pbFormat, f->cbFormat) ||
-             memcmp(p->pbFormat, f->pbFormat, p->cbFormat))) return false;
+    AM_MEDIA_TYPE ps{}, fs{};
+    if (!tt_mem_readable(p, sizeof ps) || !tt_peek_copy(&ps, p, sizeof ps) ||
+        !f || !tt_mem_readable(f, sizeof fs) || !tt_peek_copy(&fs, f, sizeof fs))
+        return false;
+    if (!(ps.majortype == GUID_NULL_) && !(ps.majortype == fs.majortype)) return false;
+    if (!(ps.subtype == GUID_NULL_) && !(ps.subtype == fs.subtype)) return false;
+    if (!(ps.formattype == GUID_NULL_)) {
+        if (!(ps.formattype == fs.formattype)) return false;
+        if (ps.cbFormat && ps.pbFormat &&
+            (ps.cbFormat != fs.cbFormat || !fs.pbFormat ||
+             !tt_mem_readable(ps.pbFormat, ps.cbFormat) || !tt_mem_readable(fs.pbFormat, fs.cbFormat) ||
+             memcmp(ps.pbFormat, fs.pbFormat, ps.cbFormat))) return false;
     }
     return true;
 }
@@ -369,28 +374,33 @@ HRESULT mt_set_format(AM_MEDIA_TYPE *mt, const GUID &fmt, const void *data, ULON
 }
 const BITMAPINFOHEADER_ *mt_bih(const AM_MEDIA_TYPE *mt)
 {
-    if (!mt || !mt->pbFormat) return nullptr;
-    if ((mt->formattype == FORMAT_VideoInfo || mt->formattype == FORMAT_MPEGVideo) &&
-        mt->cbFormat >= sizeof(VIDEOINFOHEADER_) &&
-        tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
-        return &((VIDEOINFOHEADER_ *)mt->pbFormat)->bmiHeader;
-    if (mt->formattype == FORMAT_VideoInfo2 &&
-        mt->cbFormat >= sizeof(VIDEOINFOHEADER2_) &&
-        tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER2_)))
-        return &((VIDEOINFOHEADER2_ *)mt->pbFormat)->bmiHeader;
+    AM_MEDIA_TYPE s{};
+    if (!mt || !tt_mem_readable(mt, sizeof s) || !tt_peek_copy(&s, mt, sizeof s) || !s.pbFormat) return nullptr;
+    if ((s.formattype == FORMAT_VideoInfo || s.formattype == FORMAT_MPEGVideo) &&
+        s.cbFormat >= sizeof(VIDEOINFOHEADER_) &&
+        tt_mem_readable(s.pbFormat, sizeof(VIDEOINFOHEADER_)))
+        return &((VIDEOINFOHEADER_ *)s.pbFormat)->bmiHeader;
+    if (s.formattype == FORMAT_VideoInfo2 &&
+        s.cbFormat >= sizeof(VIDEOINFOHEADER2_) &&
+        tt_mem_readable(s.pbFormat, sizeof(VIDEOINFOHEADER2_)))
+        return &((VIDEOINFOHEADER2_ *)s.pbFormat)->bmiHeader;
     return nullptr;
 }
 REFERENCE_TIME mt_frame_time(const AM_MEDIA_TYPE *mt)
 {
-    if (!mt || !mt->pbFormat) return 0;
-    if (mt->formattype == FORMAT_VideoInfo &&
-        mt->cbFormat >= sizeof(VIDEOINFOHEADER_) &&
-        tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
-        return ((VIDEOINFOHEADER_ *)mt->pbFormat)->AvgTimePerFrame;
-    if (mt->formattype == FORMAT_VideoInfo2 &&
-        mt->cbFormat >= sizeof(VIDEOINFOHEADER2_) &&
-        tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER2_)))
-        return ((VIDEOINFOHEADER2_ *)mt->pbFormat)->AvgTimePerFrame;
+    AM_MEDIA_TYPE s{};
+    if (!mt || !tt_mem_readable(mt, sizeof s) || !tt_peek_copy(&s, mt, sizeof s) || !s.pbFormat) return 0;
+    REFERENCE_TIME ft = 0;
+    if (s.formattype == FORMAT_VideoInfo &&
+        s.cbFormat >= sizeof(VIDEOINFOHEADER_) &&
+        tt_mem_readable(s.pbFormat, sizeof(VIDEOINFOHEADER_)) &&
+        tt_peek_copy(&ft, &((VIDEOINFOHEADER_ *)s.pbFormat)->AvgTimePerFrame, sizeof ft))
+        return ft;
+    if (s.formattype == FORMAT_VideoInfo2 &&
+        s.cbFormat >= sizeof(VIDEOINFOHEADER2_) &&
+        tt_mem_readable(s.pbFormat, sizeof(VIDEOINFOHEADER2_)) &&
+        tt_peek_copy(&ft, &((VIDEOINFOHEADER2_ *)s.pbFormat)->AvgTimePerFrame, sizeof ft))
+        return ft;
     return 0;
 }
 

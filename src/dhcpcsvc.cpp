@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include "iphlpapi_shared.h"
+#include "util/guest_copy.h"
 #include "util/random.h"
 #include "util/svc_main.h"
 #include <arpa/inet.h>
@@ -896,10 +897,14 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
                         DHCP_OPTION_LIST_ *opt_list, DHCP_LEASE_INFO_ **lease_out,
                         DHCP_OPTION_INFO_ **opt_out)
 {
-    if (!client_uid || !tt_mem_readable(client_uid, sizeof *client_uid))
+    DHCP_CLIENT_UID_ cuid{};
+    if (!client_uid || !tt_mem_readable(client_uid, sizeof cuid) ||
+        !tt_peek_copy(&cuid, client_uid, sizeof cuid))
         return DHCP_ERR_INVALID_PARAMETER;
-    if (client_uid->ClientUIDLength == 0 || client_uid->ClientUIDLength > 256 ||
-        !client_uid->ClientUID || !tt_mem_readable(client_uid->ClientUID, client_uid->ClientUIDLength))
+    BYTE uid_buf[256];
+    if (cuid.ClientUIDLength == 0 || cuid.ClientUIDLength > sizeof(uid_buf) ||
+        !cuid.ClientUID || !tt_mem_readable(cuid.ClientUID, cuid.ClientUIDLength) ||
+        !tt_peek_copy(uid_buf, cuid.ClientUID, cuid.ClientUIDLength))
         return DHCP_ERR_INVALID_PARAMETER;
     if (!lease_out || !tt_mem_writable(lease_out, sizeof *lease_out))
         return DHCP_ERR_INVALID_PARAMETER;
@@ -925,7 +930,7 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
                     ? ((const sockaddr_in *)&ifc->gw4[0])->sin_addr.s_addr
                     : ((ip & mask) | htonl(1));
 
-    size_t uid_len = client_uid->ClientUIDLength;
+    size_t uid_len = cuid.ClientUIDLength;
     size_t alloc_sz = 0;
     if (!tt::checked_add(sizeof(DHCP_LEASE_INFO_), uid_len, &alloc_sz))
         return DHCP_ERR_OUTOFMEMORY;
@@ -934,7 +939,7 @@ DWORD do_dhcp4_lease_ip(DWORD adapter_ip, DHCP_CLIENT_UID_ *client_uid, DWORD de
 
     DHCP_LEASE_INFO_ *li = (DHCP_LEASE_INFO_ *)blk;
     BYTE *uid_copy = blk + sizeof(DHCP_LEASE_INFO_);
-    memcpy(uid_copy, client_uid->ClientUID, uid_len);
+    memcpy(uid_copy, uid_buf, uid_len);
 
     DWORD now = (DWORD)time(nullptr);
     li->ClientUID.ClientUID = uid_copy;
@@ -1079,9 +1084,11 @@ DWORD do_v6_request_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
         !tt_mem_writable(time_to_wait, sizeof(DWORD)))
         return DHCP_ERR_INVALID_PARAMETER;
     if (class_id) {
-        if (!tt_mem_readable(class_id, sizeof *class_id)) return DHCP_ERR_INVALID_PARAMETER;
-        if (class_id->nBytesData > 0 &&
-            (!class_id->Data || !tt_mem_readable(class_id->Data, class_id->nBytesData)))
+        DHCPV6CAPI_CLASSID_ cid{};
+        if (!tt_mem_readable(class_id, sizeof cid) || !tt_peek_copy(&cid, class_id, sizeof cid))
+            return DHCP_ERR_INVALID_PARAMETER;
+        if (cid.nBytesData > 0 &&
+            (!cid.Data || !tt_mem_readable(cid.Data, cid.nBytesData)))
             return DHCP_ERR_INVALID_PARAMETER;
     }
 
@@ -1093,17 +1100,22 @@ DWORD do_v6_request_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
     const tt_net::ifc *ifc = find_adapter_by_name(list, adapter_utf8);
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
-    if (lease_info->nPrefixes > 64) return DHCP_ERR_INVALID_PARAMETER;
-    if (lease_info->nPrefixes > 0) {
+    DHCPV6PrefixLeaseInformation_ snap{};
+    if (!tt_peek_copy(&snap, lease_info, sizeof snap))
+        return DHCP_ERR_INVALID_PARAMETER;
+    DWORD n_prefixes = snap.nPrefixes;
+    DHCPV6Prefix_ *prefix_arr = snap.prefixArray;
+    if (n_prefixes > 64) return DHCP_ERR_INVALID_PARAMETER;
+    if (n_prefixes > 0) {
         size_t pbytes = 0;
-        if (!lease_info->prefixArray ||
-            !tt::checked_mul((size_t)lease_info->nPrefixes, sizeof(DHCPV6Prefix_), &pbytes) ||
-            !tt_mem_writable(lease_info->prefixArray, pbytes))
+        if (!prefix_arr ||
+            !tt::checked_mul((size_t)n_prefixes, sizeof(DHCPV6Prefix_), &pbytes) ||
+            !tt_mem_writable(prefix_arr, pbytes))
             return DHCP_ERR_INVALID_PARAMETER;
     }
 
     int64_t now = (int64_t)time(nullptr);
-    DWORD iaid = lease_info->iaid ? lease_info->iaid : (0x1000u + ifc->index);
+    DWORD iaid = snap.iaid ? snap.iaid : (0x1000u + ifc->index);
     lease_info->iaid = iaid;
     lease_info->T1 = now + 1800;
     lease_info->T2 = now + 2880;
@@ -1112,8 +1124,10 @@ DWORD do_v6_request_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
     lease_info->status = DHCPV6_STATUS_NO_ERROR;
 
     std::vector<DHCPV6Prefix_> stored;
-    for (DWORD k = 0; k < lease_info->nPrefixes; k++) {
-        DHCPV6Prefix_ &p = lease_info->prefixArray[k];
+    for (DWORD k = 0; k < n_prefixes; k++) {
+        DHCPV6Prefix_ p{};
+        if (!tt_peek_copy(&p, &prefix_arr[k], sizeof p))
+            return DHCP_ERR_INVALID_PARAMETER;
         bool all_zero = true;
         for (int b = 0; b < 16; b++) if (p.prefix[b]) { all_zero = false; break; }
         if (all_zero) {
@@ -1135,6 +1149,8 @@ DWORD do_v6_request_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *cl
         p.preferredLifeTime = 3600;
         p.validLifeTime = 7200;
         p.status = DHCPV6_STATUS_NO_ERROR;
+        if (!tt_poke_copy(&prefix_arr[k], &p, sizeof p))
+            return DHCP_ERR_INVALID_PARAMETER;
         stored.push_back(p);
     }
 
@@ -1174,8 +1190,11 @@ DWORD do_v6_renew_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *clas
     const tt_net::ifc *ifc = find_adapter_by_name(list, adapter_utf8);
     if (!ifc) return DHCP_ERR_FILE_NOT_FOUND;
 
+    DHCPV6PrefixLeaseInformation_ snap{};
+    if (!tt_peek_copy(&snap, lease_info, sizeof snap))
+        return DHCP_ERR_INVALID_PARAMETER;
     std::string akey = ascii_lower(ifc->name);
-    DWORD iaid = lease_info->iaid;
+    DWORD iaid = snap.iaid;
     int64_t now = (int64_t)time(nullptr);
     bool found = false;
     {
@@ -1202,14 +1221,16 @@ DWORD do_v6_renew_prefix(const WCHAR *adapter_w, const DHCPV6CAPI_CLASSID_ *clas
     lease_info->MaxLeaseExpirationTime = now + 7200;
     lease_info->LastRenewalTime = now;
     lease_info->status = DHCPV6_STATUS_NO_ERROR;
-    if (lease_info->nPrefixes > 0 && lease_info->nPrefixes <= 64 && lease_info->prefixArray) {
+    DWORD n_prefixes = snap.nPrefixes;
+    DHCPV6Prefix_ *prefix_arr = snap.prefixArray;
+    if (n_prefixes > 0 && n_prefixes <= 64 && prefix_arr) {
         size_t pbytes = 0;
-        if (tt::checked_mul((size_t)lease_info->nPrefixes, sizeof(DHCPV6Prefix_), &pbytes) &&
-            tt_mem_writable(lease_info->prefixArray, pbytes)) {
-            for (DWORD k = 0; k < lease_info->nPrefixes; k++) {
-                lease_info->prefixArray[k].preferredLifeTime = 3600;
-                lease_info->prefixArray[k].validLifeTime = 7200;
-                lease_info->prefixArray[k].status = DHCPV6_STATUS_NO_ERROR;
+        if (tt::checked_mul((size_t)n_prefixes, sizeof(DHCPV6Prefix_), &pbytes) &&
+            tt_mem_writable(prefix_arr, pbytes)) {
+            for (DWORD k = 0; k < n_prefixes; k++) {
+                prefix_arr[k].preferredLifeTime = 3600;
+                prefix_arr[k].validLifeTime = 7200;
+                prefix_arr[k].status = DHCPV6_STATUS_NO_ERROR;
             }
         }
     }
@@ -2031,17 +2052,17 @@ static WINAPI void tt_McastApiCleanup(void)
 
 static WINAPI DWORD tt_McastGenUID(MCAST_CLIENT_UID_ *pRequestID)
 {
-    if (!pRequestID || !tt_mem_writable(pRequestID, sizeof *pRequestID))
+    MCAST_CLIENT_UID_ req{};
+    if (!pRequestID || !tt_mem_writable(pRequestID, sizeof *pRequestID) ||
+        !tt_peek_copy(&req, pRequestID, sizeof req) || !req.ClientUID)
         return DHCP_ERR_INVALID_PARAMETER;
-    if (!pRequestID->ClientUID)
-        return DHCP_ERR_INVALID_PARAMETER;
-    if (pRequestID->ClientUIDLength < MCAST_CLIENT_ID_LEN_) {
+    if (req.ClientUIDLength < MCAST_CLIENT_ID_LEN_) {
         pRequestID->ClientUIDLength = MCAST_CLIENT_ID_LEN_;
         return DHCP_ERR_INSUFFICIENT_BUFFER;
     }
-    if (!tt_mem_writable(pRequestID->ClientUID, MCAST_CLIENT_ID_LEN_))
+    if (!tt_mem_writable(req.ClientUID, MCAST_CLIENT_ID_LEN_))
         return DHCP_ERR_INVALID_PARAMETER;
-    if (!fill_random_bytes(pRequestID->ClientUID, MCAST_CLIENT_ID_LEN_))
+    if (!fill_random_bytes(req.ClientUID, MCAST_CLIENT_ID_LEN_))
         return DHCP_ERR_NOT_ENOUGH_MEMORY;
     pRequestID->ClientUIDLength = MCAST_CLIENT_ID_LEN_;
     return DHCP_ERR_SUCCESS;

@@ -26,6 +26,7 @@
 #include "controls_ref.h"
 #include "merge_sort.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/sent_text.h"
 #include <algorithm>
 #include <map>
@@ -314,16 +315,19 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case 0x1205: {                                                       /* HDM_LAYOUT */
-        HDLAYOUT_ *l = (HDLAYOUT_ *)lp;
-        if (!l || !tt_mem_readable(l, sizeof *l) || !l->prc || !l->pwpos ||
-            !tt_mem_writable(l->prc, sizeof(*l->prc)) || !tt_mem_writable(l->pwpos, sizeof(*l->pwpos)))
+        HDLAYOUT_ snap{};
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof snap) || !tt_peek_copy(&snap, (const void *)lp, sizeof snap) ||
+            !snap.prc || !snap.pwpos ||
+            !tt_mem_writable(snap.prc, sizeof(*snap.prc)) || !tt_mem_writable(snap.pwpos, sizeof(*snap.pwpos)))
             return FALSE;
+        RECT rc{};
+        if (!tt_peek_copy(&rc, snap.prc, sizeof rc)) return FALSE;
         int hh = (style_of(h) & 0x8 /* HDS_HIDDEN */) ? 0 : hd_height(d);
-        l->pwpos->after = nullptr;
-        l->pwpos->x = l->prc->left; l->pwpos->y = l->prc->top;
-        l->pwpos->cx = l->prc->right - l->prc->left; l->pwpos->cy = hh;
-        l->pwpos->flags = 0x14 /* SWP_NOZORDER | SWP_NOACTIVATE */;
-        l->prc->top += hh;
+        snap.pwpos->after = nullptr;
+        snap.pwpos->x = rc.left; snap.pwpos->y = rc.top;
+        snap.pwpos->cx = rc.right - rc.left; snap.pwpos->cy = hh;
+        snap.pwpos->flags = 0x14 /* SWP_NOZORDER | SWP_NOACTIVATE */;
+        snap.prc->top = rc.top + hh;
         return TRUE;
     }
     case 0x1206: {                                                       /* HDM_HITTEST */

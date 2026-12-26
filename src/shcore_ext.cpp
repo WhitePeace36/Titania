@@ -1796,10 +1796,10 @@ static WINAPI DWORD sh_thread_with_handle_entry(void *param)
         DWORD co_flags = (flags & CTF_COINIT_MTA_) ? 0u /* COINIT_MULTITHREADED */ : 2u /* COINIT_APARTMENTTHREADED */;
         if (OLE(CoInitializeEx, HRESULT, void *, DWORD)(nullptr, co_flags) >= 0) co_init = true;
     }
-    if (sync) { tt::AppCall app; sync(data); }
+    if (sync && tt_code_callable((const void *)sync)) { tt::AppCall app; sync(data); }
     if (ready) K32(SetEvent, BOOL, HANDLE)(ready);
     DWORD ret = 0;
-    if (proc) { tt::AppCall app; ret = proc(data); }
+    if (proc && tt_code_callable((const void *)proc)) { tt::AppCall app; ret = proc(data); }
     if (ole_init) OLE(OleUninitialize, void, void)();
     else if (co_init) OLE(CoUninitialize, void, void)();
     tt::com_release_safe(tref);
@@ -2297,7 +2297,8 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
         if (!tt_mem_writable(pHandle, sizeof(HANDLE))) return FALSE;
         *pHandle = nullptr;
     }
-    if (!proc) return FALSE;
+    if (!proc || !tt_code_callable((const void *)proc)) return FALSE;
+    if (sync && !tt_code_callable((const void *)sync)) return FALSE;
     HANDLE ready = nullptr;
     if (sync) {
         ready = K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr);
