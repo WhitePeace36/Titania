@@ -247,6 +247,35 @@ static void test_crt_dll(const char *dll_name)
     }
 }
 
+struct ms_fenv_test { DWORD ctl, stat; };
+typedef int (__cdecl *fn_i_fenv)(struct ms_fenv_test *);
+typedef int (__cdecl *fn_i_cfenv)(const struct ms_fenv_test *);
+typedef int (__cdecl *fn_i_u_i)(DWORD *, int);
+typedef int (__cdecl *fn_i_cu_i)(const DWORD *, int);
+
+struct fenv_loop_ctx {
+    fn_i_fenv fegetenv;
+    fn_i_cfenv fesetenv;
+    fn_u_uu controlfp;
+    fn_u_v statusfp;
+    HANDLE ready;
+    volatile LONG stop;
+};
+
+static DWORD WINAPI fenv_loop_worker(LPVOID arg)
+{
+    struct fenv_loop_ctx *c = (struct fenv_loop_ctx *)arg;
+    struct ms_fenv_test env;
+    SetEvent(c->ready);
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        c->fegetenv(&env);
+        c->fesetenv(&env);
+        (void)c->controlfp(0, 0);
+        (void)c->statusfp();
+    }
+    return 0;
+}
+
 static void test_fenv(void)
 {
     HMODULE msv = LoadLibraryA("msvcrt.dll");
@@ -257,14 +286,22 @@ static void test_fenv(void)
     fn_v_v p_fpreset = GP(msv, fn_v_v, "_fpreset");
     fn_u_v p_statusfp = GP(msv, fn_u_v, "_statusfp");
     fn_u_v p_clearfp = GP(msv, fn_u_v, "_clearfp");
+    fn_u_uu p_controlfp = GP(msv, fn_u_uu, "_controlfp");
     fn_i_v p_fegetround = GP(ucr, fn_i_v, "fegetround");
     fn_i_i p_fesetround = GP(ucr, fn_i_i, "fesetround");
     fn_i_i p_fetestexcept = GP(ucr, fn_i_i, "fetestexcept");
     fn_i_i p_feclearexcept = GP(ucr, fn_i_i, "feclearexcept");
     fn_i_i p_feraiseexcept = GP(ucr, fn_i_i, "feraiseexcept");
+    fn_i_fenv p_fegetenv = GP(ucr, fn_i_fenv, "fegetenv");
+    fn_i_cfenv p_fesetenv = GP(ucr, fn_i_cfenv, "fesetenv");
+    fn_i_fenv p_feholdexcept = GP(ucr, fn_i_fenv, "feholdexcept");
+    fn_i_cfenv p_feupdateenv = GP(ucr, fn_i_cfenv, "feupdateenv");
+    fn_i_u_i p_fegetexceptflag = GP(ucr, fn_i_u_i, "fegetexceptflag");
+    fn_i_cu_i p_fesetexceptflag = GP(ucr, fn_i_cu_i, "fesetexceptflag");
 
-    CHECK(p_fpreset && p_statusfp && p_clearfp && p_fegetround && p_fesetround && p_fetestexcept && p_feclearexcept && p_feraiseexcept, "fenv exports");
-    if (!p_fpreset || !p_feraiseexcept) return;
+    CHECK(p_fpreset && p_statusfp && p_clearfp && p_controlfp && p_fegetround && p_fesetround && p_fetestexcept && p_feclearexcept && p_feraiseexcept, "fenv exports");
+    CHECK(p_fegetenv && p_fesetenv && p_feholdexcept && p_feupdateenv && p_fegetexceptflag && p_fesetexceptflag, "fenv env/flag exports");
+    if (!p_fpreset || !p_feraiseexcept || !p_fegetenv) return;
 
     p_fpreset();
     CHECK(p_fegetround() == 0 /* FE_TONEAREST */, "fenv default round");
@@ -277,6 +314,42 @@ static void test_fenv(void)
     CHECK((p_statusfp() & 0x0C) == 0x0C, "_statusfp sees raised bits");
     unsigned prev = p_clearfp();
     CHECK((prev & 0x0C) == 0x0C && p_fetestexcept(0x1F) == 0 && p_statusfp() == 0, "_clearfp returns & clears");
+
+    /* Full fenv_t / fexcept_t roundtrip + _controlfp + async SuspendThread/GetThreadContext unwind check. */
+    struct ms_fenv_test env = {0, 0};
+    DWORD flag = 0;
+    CHECK(p_fegetenv(&env) == 0, "fegetenv");
+    CHECK(p_feraiseexcept(0x08 /* ZERODIVIDE */) == 0, "feraiseexcept ZERODIVIDE");
+    CHECK(p_fegetexceptflag(&flag, 0x1F) == 0, "fegetexceptflag");
+    CHECK(p_feclearexcept(0x1F) == 0 && p_fetestexcept(0x08) == 0, "clear before fesetexceptflag");
+    CHECK(p_fesetexceptflag(&flag, 0x08) == 0 && (p_fetestexcept(0x1F) & 0x08) == 0x08, "fesetexceptflag restores");
+    CHECK(p_feholdexcept(&env) == 0 && p_fetestexcept(0x1F) == 0, "feholdexcept clears");
+    CHECK(p_feraiseexcept(0x04 /* OVERFLOW */) == 0, "feraiseexcept OVERFLOW under hold");
+    CHECK(p_feupdateenv(&env) == 0 && (p_fetestexcept(0x1F) & 0x0C) == 0x0C, "feupdateenv merges");
+    CHECK(p_fesetenv(&env) == 0, "fesetenv");
+    p_fpreset();
+
+    struct fenv_loop_ctx fctx = { p_fegetenv, p_fesetenv, p_controlfp, p_statusfp, CreateEventW(NULL, TRUE, FALSE, NULL), 0 };
+    HANDLE fth = CreateThread(NULL, 0, fenv_loop_worker, &fctx, 0, NULL);
+    CHECK(fth != NULL && fctx.ready != NULL, "CreateThread fenv_loop_worker");
+    if (fth && fctx.ready) {
+        WaitForSingleObject(fctx.ready, 5000);
+        int susp_ok = 1;
+        for (int i = 0; i < 16; i++) {
+            if (SuspendThread(fth) == (DWORD)-1) { susp_ok = 0; break; }
+            CONTEXT ctx;
+            memset(&ctx, 0, sizeof ctx);
+            ctx.ContextFlags = CONTEXT_CONTROL;
+            if (!GetThreadContext(fth, &ctx)) susp_ok = 0;
+            if (ResumeThread(fth) == (DWORD)-1) { susp_ok = 0; break; }
+            Sleep(0);
+        }
+        InterlockedExchange(&fctx.stop, 1);
+        WaitForSingleObject(fth, 5000);
+        CloseHandle(fth);
+        CHECK(susp_ok, "SuspendThread/GetThreadContext over fenv %rbp-CFA functions");
+    }
+    if (fctx.ready) CloseHandle(fctx.ready);
 }
 
 static void test_ntdll_crt(void)
@@ -352,15 +425,55 @@ static DWORD WINAPI cs_probe_thread(LPVOID arg)
     return 0;
 }
 
+struct term_sleep_ctx {
+    HANDLE ready;
+    void *stack_base;
+    int use_ex;
+};
+
+static DWORD WINAPI term_sleep_worker(LPVOID arg)
+{
+    struct term_sleep_ctx *c = (struct term_sleep_ctx *)arg;
+    volatile int local = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery((const void *)&local, &mbi, sizeof mbi))
+        c->stack_base = mbi.AllocationBase;
+    SetEvent(c->ready);
+    if (c->use_ex) SleepEx(INFINITE, TRUE);
+    else Sleep(INFINITE);
+    return 0;
+}
+
+static void test_terminate_sleep_stack_free(int use_ex, const char *label)
+{
+    struct term_sleep_ctx ctx = { CreateEventW(NULL, TRUE, FALSE, NULL), NULL, use_ex };
+    HANDLE th = CreateThread(NULL, 0, term_sleep_worker, &ctx, 0, NULL);
+    CHECK(th != NULL && ctx.ready != NULL, label);
+    if (th && ctx.ready) {
+        WaitForSingleObject(ctx.ready, 5000);
+        Sleep(20);
+        CHECK(ctx.stack_base != NULL, "captured sleeping thread stack_base");
+        CHECK(TerminateThread(th, 42) != 0, "TerminateThread sleeping worker");
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "terminated worker exited");
+        CloseHandle(th);
+        MEMORY_BASIC_INFORMATION mbi;
+        memset(&mbi, 0, sizeof mbi);
+        CHECK(ctx.stack_base && VirtualQuery(ctx.stack_base, &mbi, sizeof mbi) && mbi.State == MEM_FREE, label);
+    }
+    if (ctx.ready) CloseHandle(ctx.ready);
+}
+
 static void test_sync_and_qpc(void)
 {
-    /* Sleep(0) / SleepEx(0, ...) fast path + alertable APC delivery. */
+    /* Sleep(0) / SleepEx(0, ...) fast path + alertable APC delivery + TerminateThread stack cleanup. */
     for (int i = 0; i < 16; i++) Sleep(0);
     CHECK(SleepEx(0, FALSE) == 0, "SleepEx(0, FALSE) == 0");
     CHECK(SleepEx(0, TRUE) == 0, "SleepEx(0, TRUE) without APC == 0");
     CHECK(QueueUserAPC(apc_cb, GetCurrentThread(), 7) != 0, "QueueUserAPC");
     CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION && g_apc_ran == 7, "SleepEx(0, TRUE) runs APC");
     Sleep(1);
+    test_terminate_sleep_stack_free(0, "TerminateThread in Sleep(INFINITE) frees stack (tt_wait_called)");
+    test_terminate_sleep_stack_free(1, "TerminateThread in SleepEx(INFINITE, TRUE) frees stack (tt_wait_called)");
 
     /* InitializeCriticalSection*, SetCriticalSectionSpinCount, RtlIsCriticalSectionLocked*. */
     HMODULE nt = GetModuleHandleA("ntdll.dll");

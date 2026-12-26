@@ -34,20 +34,23 @@ constexpr unsigned DN_FLUSH = 0x01000000, DN_FLUSH_OPERANDS_SAVE_RESULTS = 0x020
 constexpr unsigned EM_AMBIGUOUS = 0x80000000;
 constexpr unsigned SW_INEXACT = 0x1, SW_UNDERFLOW = 0x2, SW_OVERFLOW = 0x4, SW_ZERODIVIDE = 0x8, SW_INVALID = 0x10, SW_DENORMAL = 0x80000;
 
-inline TT_NOSP unsigned get_mxcsr() {
-    unsigned v;
 #ifdef __x86_64__
-    __asm__ __volatile__("sub $8, %%rsp\n\t.cfi_adjust_cfa_offset 8\n\tstmxcsr (%%rsp)\n\tmov (%%rsp), %0\n\tadd $8, %%rsp\n\t.cfi_adjust_cfa_offset -8"
-                         : "=r"(v) : : "memory");
-#else
-    __asm__ __volatile__("stmxcsr %0" : "=m"(v));
+static __thread unsigned mxcsr_tmp;
 #endif
+inline TT_NOSP unsigned get_mxcsr() {
+#ifdef __x86_64__
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mxcsr_tmp));
+    return mxcsr_tmp;
+#else
+    unsigned v;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(v));
     return v;
+#endif
 }
 inline TT_NOSP void set_mxcsr(unsigned v) {
 #ifdef __x86_64__
-    __asm__ __volatile__("sub $8, %%rsp\n\t.cfi_adjust_cfa_offset 8\n\tmov %0, (%%rsp)\n\tldmxcsr (%%rsp)\n\tadd $8, %%rsp\n\t.cfi_adjust_cfa_offset -8"
-                         : : "r"(v) : "memory");
+    mxcsr_tmp = v;
+    __asm__ __volatile__("ldmxcsr %0" : : "m"(mxcsr_tmp));
 #else
     __asm__ __volatile__("ldmxcsr %0" : : "m"(v));
 #endif

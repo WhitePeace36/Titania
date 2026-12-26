@@ -3923,9 +3923,9 @@ static WINAPI TT_NOSP NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONG
 bool tt_wait_called(uintptr_t fn, uintptr_t called)
 {
     for (const void *f : { (void *)tt_WaitForSingleObject, (void *)tt_WaitForSingleObjectEx, (void *)tt_WaitForMultipleObjects, (void *)tt_WaitForMultipleObjectsEx,
-                           (void *)sleep_ex_slow, (void *)tt_NtDelayExecution, (void *)delay_wait })
+                           (void *)sleep_ex_slow, (void *)sleep_ex_cold_ms, (void *)tt_NtDelayExecution, (void *)delay_wait })
         if (fn == (uintptr_t)f) return true;
-    return called == (uintptr_t)sleep_ex_slow || called == (uintptr_t)wait_single_behind;
+    return called == (uintptr_t)sleep_ex_slow || called == (uintptr_t)sleep_ex_cold_ms || called == (uintptr_t)wait_single_behind;
 }
 
 /* ------------------------------------------------------------------ thread objects */
