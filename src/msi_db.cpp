@@ -135,7 +135,7 @@ bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars)
     if (!tt_peek_len(s, &len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
     if (!len) return true;
     tt::TryBuf tb;
-    uint8_t chunk[65536];
+    uint8_t chunk[2048];
     size_t done = 0;
     while (done < bytes) {
         size_t take = std::min(sizeof(chunk), bytes - done);
@@ -154,7 +154,7 @@ bool probe_astr(const char *s, std::string &out, size_t max_chars)
     if (!tt_peek_len(s, &len)) return false;
     if (!len) return true;
     tt::TryBuf tb;
-    uint8_t chunk[65536];
+    uint8_t chunk[2048];
     size_t done = 0;
     while (done < len) {
         size_t take = std::min(sizeof(chunk), len - done);
@@ -415,18 +415,25 @@ static bool storage_image_ex(cfb::VecBacking &img, const std::vector<std::pair<u
         if (!s.second->empty() && f.write(i, 0, s.second->data(), s.second->size()) < 0) return false;
     }
     if (fd_streams) {
-        uint8_t chunk[65536];
+        uint8_t sbuf[2048];
+        uint8_t *hbuf = (uint8_t *)malloc(65536u);
+        uint8_t *chunk = hbuf ? hbuf : sbuf;
+        size_t csz = hbuf ? 65536u : sizeof(sbuf);
+        bool ok = true;
         for (const auto &fs : *fd_streams) {
             uint32_t i;
-            if (f.create(0, fs.name, cfb::T_STREAM, &i) < 0) return false;
+            if (f.create(0, fs.name, cfb::T_STREAM, &i) < 0) { ok = false; break; }
             uint64_t off = 0;
             while (off < fs.size) {
-                size_t want = (size_t)std::min<uint64_t>(sizeof chunk, fs.size - off);
-                if (!tt_pread_all(fs.fd, chunk, want, off)) return false;
-                if (f.write(i, off, chunk, want) < 0) return false;
+                size_t want = (size_t)std::min<uint64_t>(csz, fs.size - off);
+                if (!tt_pread_all(fs.fd, chunk, want, off)) { ok = false; break; }
+                if (f.write(i, off, chunk, want) < 0) { ok = false; break; }
                 off += want;
             }
+            if (!ok) break;
         }
+        free(hbuf);
+        if (!ok) return false;
     }
     if (substorages) {
         for (const auto &sub : *substorages) {
@@ -1229,8 +1236,12 @@ Table *Database::table(const ustr &name)
             if (d.size() % alt == 0) { rs = alt; ref = 2; for (size_t c = 0; c < w.size(); c++) if (is_string(t->cols[c].type) && !is_binary(t->cols[c].type)) w[c] = 2; }
         }
         size_t nrows = rs ? d.size() / rs : 0;
-        size_t row_vec_bytes = 0;
-        if (!tt::checked_mul(nrows, sizeof(std::shared_ptr<Row>), &row_vec_bytes)) return nullptr;
+        size_t row_vec_bytes = 0, fields_bytes = 0, per_row = 0, est_total = 0;
+        if (!tt::checked_mul(nrows, sizeof(std::shared_ptr<Row>), &row_vec_bytes) ||
+            !tt::checked_mul(t->cols.size(), sizeof(Field), &fields_bytes) ||
+            !tt::checked_add(sizeof(std::shared_ptr<Row>) + sizeof(Row) + (size_t)64u, fields_bytes, &per_row) ||
+            !tt::checked_mul(nrows, per_row, &est_total))
+            return nullptr;
         if (row_vec_bytes) {
             void *chk = std::malloc(row_vec_bytes);
             if (!chk) return nullptr;

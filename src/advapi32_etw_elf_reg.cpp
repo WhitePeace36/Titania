@@ -33,7 +33,6 @@
 #include <pthread.h>
 #include <string>
 #include <unistd.h>
-#include <unordered_map>
 #include <vector>
 
 extern std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type); /* pdh.cpp */
@@ -482,15 +481,80 @@ struct TraceCursorSlot {
 };
 
 static pthread_mutex_t cursor_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<uint64_t, std::shared_ptr<TraceCursorSlot>> trace_cursors;
+struct TraceCursorEntry {
+    uint64_t handle;
+    std::shared_ptr<TraceCursorSlot> *sp;
+};
+struct TraceCursorTable {
+    TraceCursorEntry *data = nullptr;
+    size_t size = 0;
+    size_t cap = 0;
+    bool contains(uint64_t h) const
+    {
+        for (size_t i = 0; i < size; i++) if (data[i].handle == h) return true;
+        return false;
+    }
+    bool insert(uint64_t h, std::shared_ptr<TraceCursorSlot> slot)
+    {
+        auto *sp = new (std::nothrow) std::shared_ptr<TraceCursorSlot>(std::move(slot));
+        if (!sp) return false;
+        if (size == cap) {
+            size_t next = cap ? (cap + cap / 2) : 16;
+            size_t bytes = 0;
+            if (next < size + 1) next = size + 1;
+            if (!tt::checked_mul(next, sizeof(TraceCursorEntry), &bytes)) { delete sp; return false; }
+            auto *q = static_cast<TraceCursorEntry *>(realloc(data, bytes));
+            if (!q) { delete sp; return false; }
+            data = q;
+            cap = next;
+        }
+        data[size++] = { h, sp };
+        return true;
+    }
+    std::shared_ptr<TraceCursorSlot> find(uint64_t h) const
+    {
+        for (size_t i = 0; i < size; i++) if (data[i].handle == h) return *data[i].sp;
+        return {};
+    }
+    bool take(uint64_t h, std::shared_ptr<TraceCursorSlot> &out)
+    {
+        for (size_t i = 0; i < size; i++) {
+            if (data[i].handle == h) {
+                out = std::move(*data[i].sp);
+                delete data[i].sp;
+                if (i + 1 < size) data[i] = data[size - 1];
+                size--;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+static TraceCursorTable trace_cursors;
 static uint64_t cursor_handle_seq = 1;
 
 static std::shared_ptr<TraceCursorSlot> find_cursor(ULONGLONG h)
 {
     if (h == 0 || h == INVALID_TRACE_HANDLE_) return {};
     tt::ScopedLock l(cursor_lock);
-    auto it = trace_cursors.find(h);
-    return it != trace_cursors.end() ? it->second : std::shared_ptr<TraceCursorSlot>{};
+    return trace_cursors.find(h);
+}
+
+static bool u16_to_utf8_trybuf(const WCHAR *w, size_t wlen, tt::TryBuf &out)
+{
+    char tmp[2048];
+    size_t pos = 0;
+    while (pos < wlen) {
+        size_t take = std::min<size_t>(512u, wlen - pos);
+        if (pos + take < wlen && w[pos + take - 1] >= 0xD800u && w[pos + take - 1] <= 0xDBFFu) take--;
+        if (!take) take = 1;
+        int got = tt_utf16_to_utf8(w + pos, (int)take, tmp, (int)sizeof(tmp));
+        if (got < 0) return false;
+        if (got > 0 && !out.append(tmp, (size_t)got)) return false;
+        pos += take;
+    }
+    char nul = 0;
+    return out.append(&nul, 1);
 }
 
 static bool open_etl_file_if_present(const WCHAR *path, int *out_fd, uint64_t *out_size)
@@ -502,7 +566,7 @@ static bool open_etl_file_if_present(const WCHAR *path, int *out_fd, uint64_t *o
     if (!tt_peek_len(path, &plen) || plen == 0 || !tt::checked_mul(plen, sizeof(WCHAR), &pbytes))
         return false;
     tt::TryBuf wbuf;
-    uint8_t chunk[65536];
+    uint8_t chunk[2048];
     size_t done = 0;
     while (done < pbytes) {
         size_t take = std::min(sizeof(chunk), pbytes - done);
@@ -511,8 +575,9 @@ static bool open_etl_file_if_present(const WCHAR *path, int *out_fd, uint64_t *o
             return false;
         done += take;
     }
-    std::string u8 = tt_u16_to_utf8(reinterpret_cast<const char16_t *>(wbuf.data()), plen);
-    char *upath = tt_win_to_unix(u8.c_str());
+    tt::TryBuf u8;
+    if (!u16_to_utf8_trybuf(reinterpret_cast<const WCHAR *>(wbuf.data()), plen, u8)) return false;
+    char *upath = tt_win_to_unix(u8.data());
     if (!upath) return false;
     struct stat st{};
     int fd = tt_open_regular_ro(upath, &st);
@@ -567,8 +632,49 @@ struct IdleTaskSlot {
     HANDLE caller_start_ev = nullptr;
     HANDLE caller_stop_ev = nullptr;
 };
+struct IdleTaskEntry {
+    HANDLE handle;
+    IdleTaskSlot slot;
+};
+struct IdleTaskTable {
+    IdleTaskEntry *data = nullptr;
+    size_t size = 0;
+    size_t cap = 0;
+    bool contains(HANDLE h) const
+    {
+        for (size_t i = 0; i < size; i++) if (data[i].handle == h) return true;
+        return false;
+    }
+    bool insert(HANDLE h, const IdleTaskSlot &s)
+    {
+        if (size == cap) {
+            size_t next = cap ? (cap + cap / 2) : 16;
+            size_t bytes = 0;
+            if (next < size + 1) next = size + 1;
+            if (!tt::checked_mul(next, sizeof(IdleTaskEntry), &bytes)) return false;
+            auto *q = static_cast<IdleTaskEntry *>(realloc(data, bytes));
+            if (!q) return false;
+            data = q;
+            cap = next;
+        }
+        data[size++] = { h, s };
+        return true;
+    }
+    bool erase(HANDLE h, HANDLE *own_ev_out)
+    {
+        for (size_t i = 0; i < size; i++) {
+            if (data[i].handle == h) {
+                if (own_ev_out) *own_ev_out = data[i].slot.own_start_ev;
+                if (i + 1 < size) data[i] = data[size - 1];
+                size--;
+                return true;
+            }
+        }
+        return false;
+    }
+};
 static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<HANDLE, IdleTaskSlot> idle_tasks;
+static IdleTaskTable idle_tasks;
 static uintptr_t idle_handle_seq = 1;
 
 } /* anonymous namespace */
@@ -1071,16 +1177,22 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
     slot->event_buf = ev_buf;
 
     ULONGLONG handle = INVALID_TRACE_HANDLE_;
+    bool inserted = false;
     {
         tt::ScopedLock l(cursor_lock);
         for (;;) {
             ULONGLONG cand = (cursor_handle_seq++ << 16) | 1ULL;
-            if (cand != 0 && cand != INVALID_TRACE_HANDLE_ && !trace_cursors.count(cand)) {
-                trace_cursors.emplace(cand, std::move(slot));
-                handle = cand;
+            if (cand != 0 && cand != INVALID_TRACE_HANDLE_ && !trace_cursors.contains(cand)) {
+                inserted = trace_cursors.insert(cand, slot);
+                if (inserted) handle = cand;
                 break;
             }
         }
+    }
+    if (!inserted) {
+        /* `slot` destructs off `cursor_lock`, closing etl_fd and freeing event_buf cleanly. */
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return INVALID_TRACE_HANDLE_;
     }
 
     lf.LogfileHeader.BufferSize = lf.LogfileHeader.BufferSize ? lf.LogfileHeader.BufferSize : 65536u;
@@ -1102,10 +1214,7 @@ static WINAPI ULONG tt_WmiCloseTraceWithCursor(ULONGLONG TraceHandle)
     std::shared_ptr<TraceCursorSlot> gone;
     {
         tt::ScopedLock l(cursor_lock);
-        auto it = trace_cursors.find(TraceHandle);
-        if (it == trace_cursors.end()) return ERR_INVALID_HANDLE_;
-        gone = std::move(it->second);
-        trace_cursors.erase(it);
+        if (!trace_cursors.take(TraceHandle, gone)) return ERR_INVALID_HANDLE_;
     }
     /* `gone` destructs off `cursor_lock` so tt_heap_free(event_buf) never runs under a host lock. */
     return ERR_SUCCESS_;
@@ -2237,9 +2346,9 @@ static WINAPI DWORD tt_ProcessIdleTasks(void)
     typedef BOOL (WINAPI *se_t)(HANDLE);
     auto se = lookup_api<se_t>("kernel32", "SetEvent");
     tt::ScopedLock l(idle_lock);
-    for (const auto &kv : idle_tasks) {
-        if (kv.second.own_start_ev && se) {
-            se(kv.second.own_start_ev);
+    for (size_t i = 0; i < idle_tasks.size; i++) {
+        if (idle_tasks.data[i].slot.own_start_ev && se) {
+            se(idle_tasks.data[i].slot.own_start_ev);
         }
     }
     return ERR_SUCCESS_;
@@ -2286,12 +2395,18 @@ static WINAPI DWORD tt_RegisterIdleTask(
         for (;;) {
             uintptr_t raw = 0x20000u + (idle_handle_seq++ << 2);
             HANDLE cand = reinterpret_cast<HANDLE>(raw);
-            if (cand && cand != (HANDLE)(intptr_t)-1 && !idle_tasks.count(cand)) {
-                idle_tasks.emplace(cand, IdleTaskSlot{ TaskId, own_start, ev_start, ev_stop });
-                h_out = cand;
+            if (cand && cand != (HANDLE)(intptr_t)-1 && !idle_tasks.contains(cand)) {
+                if (idle_tasks.insert(cand, IdleTaskSlot{ TaskId, own_start, ev_start, ev_stop }))
+                    h_out = cand;
                 break;
             }
         }
+    }
+    if (!h_out) {
+        ch(own_start);
+        ch(ev_stop);
+        ch(ev_start);
+        return ERR_NO_SYSTEM_RESOURCES_;
     }
 
     memcpy(ItHandle, &h_out, sizeof(h_out));
@@ -2308,11 +2423,7 @@ static WINAPI void tt_UnregisterIdleTask(HANDLE ItHandle, HANDLE StartEvent, HAN
     HANDLE own_ev = nullptr;
     if (ItHandle && ItHandle != (HANDLE)(intptr_t)-1) {
         tt::ScopedLock l(idle_lock);
-        auto it = idle_tasks.find(ItHandle);
-        if (it != idle_tasks.end()) {
-            own_ev = it->second.own_start_ev;
-            idle_tasks.erase(it);
-        }
+        idle_tasks.erase(ItHandle, &own_ev);
     }
     if (ch) {
         if (own_ev) ch(own_ev);

@@ -6,6 +6,7 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/mb_tail.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -590,7 +591,7 @@ static size_t blob_stream_size(const Blob *b)
     return blob_fd_info(b, nullptr, &fsz) ? (size_t)fsz : 0;
 }
 
-static std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
+std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
 {
     Blob *raw = new (std::nothrow) Blob();
     if (!raw) return nullptr;
@@ -598,7 +599,7 @@ static std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
         tt::ScopedLock l(g_fd_blobs_lock);
         g_fd_blobs[raw] = FdBlobInfo{ fd, fsz };
     }
-    return std::shared_ptr<Blob>(raw, [](Blob *p) {
+    auto sp = tt::try_wrap_shared<Blob>(raw, [](Blob *p) {
         int close_fd = -1;
         {
             tt::ScopedLock l(g_fd_blobs_lock);
@@ -611,6 +612,13 @@ static std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
         if (close_fd >= 0) close(close_fd);
         delete p;
     });
+    if (!sp) {
+        tt::ScopedLock l(g_fd_blobs_lock);
+        g_fd_blobs.erase(raw);
+        delete raw;
+        return nullptr;
+    }
+    return sp;
 }
 
 } // namespace msi
@@ -675,16 +683,22 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
     }
     if (buf && n) {
         if (blob_fd >= 0) {
-            uint8_t chunk[65536];
+            uint8_t sbuf[2048];
+            uint8_t *hbuf = (uint8_t *)malloc(65536u);
+            uint8_t *chunk = hbuf ? hbuf : sbuf;
+            size_t csz = hbuf ? 65536u : sizeof(sbuf);
             size_t done = 0;
+            UINT rerr = ERROR_SUCCESS;
             while (done < n) {
-                size_t want = std::min(sizeof(chunk), n - done);
+                size_t want = std::min(csz, n - done);
                 ssize_t got = tt_pread_some(blob_fd, chunk, want, (uint64_t)pos + done);
-                if (got < 0) return ERROR_INVALID_DATA;
+                if (got < 0) { rerr = ERROR_INVALID_DATA; break; }
                 if (got == 0) break;
-                if (!tt_poke_copy(buf + done, chunk, (size_t)got)) return ERROR_INVALID_PARAMETER;
+                if (!tt_poke_copy(buf + done, chunk, (size_t)got)) { rerr = ERROR_INVALID_PARAMETER; break; }
                 done += (size_t)got;
             }
+            free(hbuf);
+            if (rerr != ERROR_SUCCESS) return rerr;
             out_len = (DWORD)done;
         } else if (!tt_poke_copy(buf, blob->data.data() + pos, n)) {
             return ERROR_INVALID_PARAMETER;
@@ -1000,7 +1014,7 @@ static WINAPI UINT tt_MsiSummaryInfoGetPropertyA(DWORD h, UINT pid, UINT *type, 
 }
 static UINT stage_guest_suminfo_bytes(const void *src, size_t nbytes, tt::TryBuf &out)
 {
-    uint8_t chunk[65536];
+    uint8_t chunk[2048];
     size_t done = 0;
     while (done < nbytes) {
         size_t take = std::min(sizeof(chunk), nbytes - done);
@@ -1015,9 +1029,9 @@ static bool encode_suminfo_w_to_buf(const char16_t *w, size_t wlen, UINT cp, tt:
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
     w2m_t w2m = nullptr;
     size_t pos = 0;
-    char tmp[65536];
+    char tmp[2048];
     while (pos < wlen) {
-        size_t take = std::min<size_t>(32768u, wlen - pos);
+        size_t take = std::min<size_t>(1024u, wlen - pos);
         /* Avoid splitting a UTF-16 surrogate pair across chunk boundary */
         if (pos + take < wlen && w[pos + take - 1] >= 0xD800u && w[pos + take - 1] <= 0xDBFFu) take--;
         if (!take) take = 1;
@@ -1043,6 +1057,37 @@ static bool encode_suminfo_w_to_buf(const char16_t *w, size_t wlen, UINT cp, tt:
                     free(dyn);
                     if (!ok) return false;
                 }
+            }
+        }
+        pos += take;
+    }
+    return true;
+}
+static bool encode_suminfo_a_to_buf(const char *s, size_t n, UINT cp, tt::TryBuf &out)
+{
+    typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    m2w_t m2w = api<m2w_t>("kernel32", "MultiByteToWideChar");
+    UINT acp = tt_acp;
+    WCHAR wtmp[1024];
+    size_t pos = 0;
+    while (pos < n) {
+        size_t take = std::min<size_t>(512u, n - pos);
+        if (pos + take < n) {
+            size_t tail = tt_mb_tail(acp, s + pos, take);
+            if (tail > 0 && tail < take) take -= tail;
+        }
+        int wn = m2w ? m2w(0 /* CP_ACP */, 0, s + pos, (int)take, nullptr, 0) : 0;
+        if (wn > 0) {
+            if ((size_t)wn <= 1024u) {
+                m2w(0, 0, s + pos, (int)take, wtmp, wn);
+                if (!encode_suminfo_w_to_buf((const char16_t *)wtmp, (size_t)wn, cp, out)) return false;
+            } else {
+                WCHAR *dyn = (WCHAR *)malloc((size_t)wn * sizeof(WCHAR));
+                if (!dyn) return false;
+                m2w(0, 0, s + pos, (int)take, dyn, wn);
+                bool ok = encode_suminfo_w_to_buf((const char16_t *)dyn, (size_t)wn, cp, out);
+                free(dyn);
+                if (!ok) return false;
             }
         }
         pos += take;
@@ -1101,9 +1146,7 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
                 src_p = raw_str->data();
                 src_n = raw_str->size();
             } else {
-                std::string a(raw_str->data(), raw_str->size());
-                ustr u = ansi_to_u16(a.c_str());
-                if (!encode_suminfo_w_to_buf(u.data(), u.size(), cp, enc))
+                if (!encode_suminfo_a_to_buf(raw_str->data(), raw_str->size(), cp, enc))
                     return 14 /* ERROR_OUTOFMEMORY */;
                 src_p = enc.data();
                 src_n = enc.size();

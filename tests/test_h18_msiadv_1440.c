@@ -297,6 +297,7 @@ static void test_msi_ext_idt(HMODULE hMsi, const WCHAR *tmpDir)
 {
     typedef UINT (WINAPI *MsiOpenDbW_t)(LPCWSTR, LPCWSTR, MSIHANDLE_ *);
     typedef UINT (WINAPI *MsiDbImportW_t)(MSIHANDLE_, LPCWSTR, LPCWSTR);
+    typedef UINT (WINAPI *MsiDbExportW_t)(MSIHANDLE_, LPCWSTR, LPCWSTR, LPCWSTR);
     typedef UINT (WINAPI *MsiOpenViewW_t)(MSIHANDLE_, LPCWSTR, MSIHANDLE_ *);
     typedef UINT (WINAPI *MsiViewExec_t)(MSIHANDLE_, MSIHANDLE_);
     typedef UINT (WINAPI *MsiViewFetch_t)(MSIHANDLE_, MSIHANDLE_ *);
@@ -305,13 +306,14 @@ static void test_msi_ext_idt(HMODULE hMsi, const WCHAR *tmpDir)
 
     MsiOpenDbW_t  pOpenDb  = (MsiOpenDbW_t)GetProcAddress(hMsi, "MsiOpenDatabaseW");
     MsiDbImportW_t pImport = (MsiDbImportW_t)GetProcAddress(hMsi, "MsiDatabaseImportW");
+    MsiDbExportW_t pExport = (MsiDbExportW_t)GetProcAddress(hMsi, "MsiDatabaseExportW");
     MsiOpenViewW_t pOpenV  = (MsiOpenViewW_t)GetProcAddress(hMsi, "MsiDatabaseOpenViewW");
     MsiViewExec_t pExec    = (MsiViewExec_t)GetProcAddress(hMsi, "MsiViewExecute");
     MsiViewFetch_t pFetch  = (MsiViewFetch_t)GetProcAddress(hMsi, "MsiViewFetch");
     MsiRecDataSz_t pDataSz = (MsiRecDataSz_t)GetProcAddress(hMsi, "MsiRecordDataSize");
     MsiClose_t    pClose   = (MsiClose_t)GetProcAddress(hMsi, "MsiCloseHandle");
-    CHECK(pOpenDb && pImport && pOpenV && pExec && pFetch && pDataSz && pClose, "msi_ext exports");
-    if (!pOpenDb || !pImport || !pOpenV || !pExec || !pFetch || !pDataSz || !pClose) return;
+    CHECK(pOpenDb && pImport && pExport && pOpenV && pExec && pFetch && pDataSz && pClose, "msi_ext exports");
+    if (!pOpenDb || !pImport || !pExport || !pOpenV || !pExec || !pFetch || !pDataSz || !pClose) return;
 
     WCHAR idtDir[MAX_PATH], dbPath[MAX_PATH], idtPath[MAX_PATH], binIdtPath[MAX_PATH], binSubDir[MAX_PATH], ibdPath[MAX_PATH];
     DWORD pid = GetCurrentProcessId();
@@ -399,6 +401,23 @@ static void test_msi_ext_idt(HMODULE hMsi, const WCHAR *tmpDir)
                       "fetch BigBin Item1 sz=%u", hr ? pDataSz(hr, 1) : 0u);
                 if (hr) pClose(hr);
                 if (hv) pClose(hv);
+                /* Verify exporting fd-backed >64 MiB blob back to disk */
+                WCHAR expDir[MAX_PATH], expSub[MAX_PATH], expIdt[MAX_PATH], expIbd[MAX_PATH];
+                swprintf(expDir, MAX_PATH, L"%s\\exp", idtDir);
+                CreateDirectoryW(expDir, NULL);
+                UINT er = pExport(hDb, L"BigBin", expDir, L"BigBin.idt");
+                CHECK(er == ERROR_SUCCESS, "MsiDatabaseExportW >64MiB fd-backed .ibd er=%u", er);
+                swprintf(expSub, MAX_PATH, L"%s\\BigBin", expDir);
+                swprintf(expIdt, MAX_PATH, L"%s\\BigBin.idt", expDir);
+                swprintf(expIbd, MAX_PATH, L"%s\\Item1.ibd", expSub);
+                WIN32_FILE_ATTRIBUTE_DATA fad;
+                CHECK(GetFileAttributesExW(expIbd, GetFileExInfoStandard, &fad) &&
+                      fad.nFileSizeLow == (DWORD)ibdSz && fad.nFileSizeHigh == 0,
+                      "exported >64MiB .ibd size=%lu", (unsigned long)fad.nFileSizeLow);
+                DeleteFileW(expIbd);
+                DeleteFileW(expIdt);
+                RemoveDirectoryW(expSub);
+                RemoveDirectoryW(expDir);
             }
             pClose(hDb);
         }
@@ -516,6 +535,27 @@ static void test_msisip_cap(HMODULE hOle, const WCHAR *tmpDir)
     }
 
     DeleteFileW(sipPath);
+
+    /* Unmapped/bad pointer & >32768-WCHAR nonexistent path safety (R1 finding #4) */
+    {
+        TT_SIP_SUBJECTINFO badSi;
+        memset(&badSi, 0, sizeof(badSi));
+        badSi.cbSize = sizeof(badSi);
+        badSi.pwsFileName = (const WCHAR *)(uintptr_t)0x1000u;
+        DWORD cb2 = 0;
+        CHECK(!pSipGet(&badSi, NULL, 0, &cb2, NULL), "MsiSIPGetSignedDataMsg unmapped path must fail");
+
+        WCHAR *longPath = (WCHAR *)malloc(40002 * sizeof(WCHAR));
+        if (longPath) {
+            longPath[0] = L'C'; longPath[1] = L':'; longPath[2] = L'\\';
+            for (int i = 3; i < 40000; i++) longPath[i] = L'x';
+            longPath[40000] = 0;
+            badSi.pwsFileName = longPath;
+            CHECK(!pSipGet(&badSi, NULL, 0, &cb2, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND,
+                  "MsiSIPGetSignedDataMsg 40k path gle=%lu", (unsigned long)GetLastError());
+            free(longPath);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ 5. advapi32_etw_elf_reg.cpp */
@@ -747,12 +787,41 @@ typedef struct {
     ULONG TrustAttributes;
 } LSA_TDI_EX_T;
 
+typedef struct {
+    GUID AuditSubCategoryGuid;
+    ULONG AuditingInformation;
+    GUID AuditCategoryGuid;
+} TT_AUDIT_POL_INFO;
+
+typedef struct {
+    HANDLE hPol;
+    BYTE sid[16];
+    LONG (WINAPI *pSetTD)(HANDLE, void *, int, void *);
+    volatile LONG stop;
+} TD_RACE_CTX;
+
+static DWORD WINAPI td_race_writer(void *arg)
+{
+    TD_RACE_CTX *c = (TD_RACE_CTX *)arg;
+    for (ULONG iter = 0; !InterlockedCompareExchange(&c->stop, 0, 0) && iter < 20000; iter++) {
+        ULONG v = (iter & 1) ? 1u : 2u;
+        LSA_TDI_EX_T ex;
+        memset(&ex, 0, sizeof(ex));
+        ex.TrustDirection = v;
+        ex.TrustType = v * 10u;
+        ex.TrustAttributes = v * 100u;
+        c->pSetTD(c->hPol, c->sid, 6 /* TrustedDomainInformationEx */, &ex);
+    }
+    return 0;
+}
+
 static void test_advapi32_ext(HMODULE hAdv)
 {
     typedef LONG (WINAPI *LsaOpenPol_t)(LSA_US_T *, LSA_OA_T *, DWORD, HANDLE *);
     typedef LONG (WINAPI *LsaClose_t)(HANDLE);
     typedef LONG (WINAPI *LsaFree_t)(void *);
     typedef LONG (WINAPI *LsaCreateTDEx_t)(HANDLE, LSA_TDI_EX_T *, void *, DWORD, HANDLE *);
+    typedef LONG (WINAPI *LsaSetTDInfo_t)(HANDLE, void *, int, void *);
     typedef LONG (WINAPI *LsaDelTD_t)(HANDLE, void *);
     typedef LONG (WINAPI *LsaEnumTD_t)(HANDLE, ULONG *, void **, ULONG, ULONG *);
     typedef LONG (WINAPI *LsaLookupNames_t)(HANDLE, ULONG, LSA_US_T *, void **, void **);
@@ -763,11 +832,14 @@ static void test_advapi32_ext(HMODULE hAdv)
     typedef BOOL (WINAPI *SaferGetInfo_t)(void *, DWORD, void *, DWORD, DWORD *);
     typedef BOOL (WINAPI *SaferiIsExe_t)(const WCHAR *, BOOLEAN);
     typedef BOOL (WINAPI *LookupPrivDispW_t)(const WCHAR *, const WCHAR *, WCHAR *, DWORD *, DWORD *);
+    typedef BOOLEAN (WINAPI *AuditQuerySys_t)(const GUID *, ULONG, TT_AUDIT_POL_INFO **);
+    typedef void (WINAPI *AuditFree_t)(void *);
 
     LsaOpenPol_t    pOpenPol   = (LsaOpenPol_t)GetProcAddress(hAdv, "LsaOpenPolicy");
     LsaClose_t      pLsaClose  = (LsaClose_t)GetProcAddress(hAdv, "LsaClose");
     LsaFree_t       pLsaFree   = (LsaFree_t)GetProcAddress(hAdv, "LsaFreeMemory");
     LsaCreateTDEx_t pCreateTD  = (LsaCreateTDEx_t)GetProcAddress(hAdv, "LsaCreateTrustedDomainEx");
+    LsaSetTDInfo_t  pSetTD     = (LsaSetTDInfo_t)GetProcAddress(hAdv, "LsaSetTrustedDomainInformation");
     LsaDelTD_t      pDelTD     = (LsaDelTD_t)GetProcAddress(hAdv, "LsaDeleteTrustedDomain");
     LsaEnumTD_t     pEnumTD    = (LsaEnumTD_t)GetProcAddress(hAdv, "LsaEnumerateTrustedDomains");
     LsaEnumTD_t     pEnumTDEx  = (LsaEnumTD_t)GetProcAddress(hAdv, "LsaEnumerateTrustedDomainsEx");
@@ -779,11 +851,35 @@ static void test_advapi32_ext(HMODULE hAdv)
     SaferGetInfo_t  pSafGet    = (SaferGetInfo_t)GetProcAddress(hAdv, "SaferGetLevelInformation");
     SaferiIsExe_t   pIsExe     = (SaferiIsExe_t)GetProcAddress(hAdv, "SaferiIsExecutableFileType");
     LookupPrivDispW_t pPrivD   = (LookupPrivDispW_t)GetProcAddress(hAdv, "LookupPrivilegeDisplayNameW");
-    CHECK(pOpenPol && pLsaClose && pLsaFree && pCreateTD && pDelTD && pEnumTD && pEnumTDEx &&
-          pLookNm && pLookSid && pSafCreate && pSafClose && pSafSet && pSafGet && pIsExe && pPrivD,
+    AuditQuerySys_t pAuditQ    = (AuditQuerySys_t)GetProcAddress(hAdv, "AuditQuerySystemPolicy");
+    AuditFree_t     pAuditFree = (AuditFree_t)GetProcAddress(hAdv, "AuditFree");
+    CHECK(pOpenPol && pLsaClose && pLsaFree && pCreateTD && pSetTD && pDelTD && pEnumTD && pEnumTDEx &&
+          pLookNm && pLookSid && pSafCreate && pSafClose && pSafSet && pSafGet && pIsExe && pPrivD && pAuditQ && pAuditFree,
           "advapi32_ext exports");
-    if (!pOpenPol || !pLsaClose || !pLsaFree || !pCreateTD || !pDelTD || !pEnumTD || !pEnumTDEx ||
-        !pLookNm || !pLookSid || !pSafCreate || !pSafClose || !pSafSet || !pSafGet || !pIsExe || !pPrivD) return;
+    if (!pOpenPol || !pLsaClose || !pLsaFree || !pCreateTD || !pSetTD || !pDelTD || !pEnumTD || !pEnumTDEx ||
+        !pLookNm || !pLookSid || !pSafCreate || !pSafClose || !pSafSet || !pSafGet || !pIsExe || !pPrivD || !pAuditQ || !pAuditFree) return;
+
+    /* (0) AuditQuerySystemPolicy >1024 GUIDs + overflow count (R1 finding #1) */
+    {
+        const ULONG nGuids = 1100;
+        GUID *gs = (GUID *)calloc(nGuids, sizeof(GUID));
+        if (gs) {
+            for (ULONG i = 0; i < nGuids; i++) gs[i].Data1 = 0x1000u + i;
+            TT_AUDIT_POL_INFO *pol = NULL;
+            BOOLEAN ok = pAuditQ(gs, nGuids, &pol);
+            CHECK(ok && pol != NULL && pol[nGuids - 1].AuditSubCategoryGuid.Data1 == 0x1000u + nGuids - 1,
+                  "AuditQuerySystemPolicy 1100 ok=%d gle=%lu", ok, (unsigned long)GetLastError());
+            if (pol) pAuditFree(pol);
+
+            /* Overflow count must fail cleanly with ERROR_INVALID_PARAMETER (not wrap on i386) */
+            pol = NULL;
+            SetLastError(0);
+            ok = pAuditQ(gs, 0x10000001u, &pol);
+            CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER && pol == NULL,
+                  "AuditQuerySystemPolicy overflow count ok=%d gle=%lu", ok, (unsigned long)GetLastError());
+            free(gs);
+        }
+    }
 
     /* (a) SaferSetLevelInformation >64 KiB friendly name & description */
     {
@@ -960,8 +1056,149 @@ static void test_advapi32_ext(HMODULE hAdv)
             }
         }
 
+        /* Concurrent LsaSetTrustedDomainInformation + LsaEnumerateTrustedDomainsEx tuple coherence (R1 finding #2) */
+        {
+            WCHAR rnm[] = L"RaceDom1440";
+            BYTE rsid[16] = { 1, 2, 0,0,0,0,0,5, 21,0,0,0, 0x33,0x44,0x55,0x00 };
+            LSA_TDI_EX_T tdi;
+            memset(&tdi, 0, sizeof(tdi));
+            tdi.Name.Length = (USHORT)(wcslen(rnm) * 2);
+            tdi.Name.MaximumLength = (USHORT)((wcslen(rnm) + 1) * 2);
+            tdi.Name.Buffer = rnm;
+            tdi.FlatName = tdi.Name;
+            tdi.Sid = rsid;
+            tdi.TrustDirection = 1;
+            tdi.TrustType = 10;
+            tdi.TrustAttributes = 100;
+            HANDLE hTd = NULL;
+            if (pCreateTD(hPol, &tdi, NULL, 0x000F007F, &hTd) == 0 && hTd) {
+                pLsaClose(hTd);
+                TD_RACE_CTX rctx;
+                rctx.hPol = hPol;
+                memcpy(rctx.sid, rsid, 16);
+                rctx.pSetTD = pSetTD;
+                rctx.stop = 0;
+                HANDLE th = CreateThread(NULL, 0, td_race_writer, &rctx, 0, NULL);
+                int torn = 0;
+                for (int k = 0; k < 200; k++) {
+                    ULONG ctx = 0, cnt = 0;
+                    LSA_TDI_EX_T *ebuf = NULL;
+                    if (pEnumTDEx(hPol, &ctx, (void **)&ebuf, 0xFFFFFFFFu, &cnt) == 0 && ebuf) {
+                        for (ULONG j = 0; j < cnt; j++) {
+                            if (ebuf[j].TrustType != ebuf[j].TrustDirection * 10u ||
+                                ebuf[j].TrustAttributes != ebuf[j].TrustDirection * 100u)
+                                torn++;
+                        }
+                        pLsaFree(ebuf);
+                    }
+                }
+                InterlockedExchange(&rctx.stop, 1);
+                if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+                CHECK(torn == 0, "LsaEnumerateTrustedDomainsEx torn tuple count=%d", torn);
+                pDelTD(hPol, rsid);
+            }
+        }
+
         pLsaClose(hPol);
     }
+}
+
+typedef struct {
+    HMODULE hMsi;
+    WCHAR sparsePath[MAX_PATH];
+    WCHAR dbPath[MAX_PATH];
+    int ok_read;
+    int ok_commit;
+} STK4K_CTX;
+
+static DWORD WINAPI stk4k_worker(LPVOID arg)
+{
+    STK4K_CTX *c = (STK4K_CTX *)arg;
+    typedef DWORD (WINAPI *CreateRec_t)(UINT);
+    typedef UINT  (WINAPI *SetStmW_t)(DWORD, UINT, LPCWSTR);
+    typedef UINT  (WINAPI *ReadStm_t)(DWORD, UINT, char *, DWORD *);
+    typedef UINT  (WINAPI *OpenDbW_t)(LPCWSTR, LPCWSTR, DWORD *);
+    typedef UINT  (WINAPI *OpenViewW_t)(DWORD, LPCWSTR, DWORD *);
+    typedef UINT  (WINAPI *ViewExec_t)(DWORD, DWORD);
+    typedef UINT  (WINAPI *DbCommit_t)(DWORD);
+    typedef UINT  (WINAPI *CloseH_t)(DWORD);
+
+    CreateRec_t pCreateRec = (CreateRec_t)GetProcAddress(c->hMsi, "MsiCreateRecord");
+    SetStmW_t   pSetStmW   = (SetStmW_t)GetProcAddress(c->hMsi, "MsiRecordSetStreamW");
+    ReadStm_t   pReadStm   = (ReadStm_t)GetProcAddress(c->hMsi, "MsiRecordReadStream");
+    OpenDbW_t   pOpenDbW   = (OpenDbW_t)GetProcAddress(c->hMsi, "MsiOpenDatabaseW");
+    OpenViewW_t pOpenViewW = (OpenViewW_t)GetProcAddress(c->hMsi, "MsiDatabaseOpenViewW");
+    ViewExec_t  pViewExec  = (ViewExec_t)GetProcAddress(c->hMsi, "MsiViewExecute");
+    DbCommit_t  pDbCommit  = (DbCommit_t)GetProcAddress(c->hMsi, "MsiDatabaseCommit");
+    CloseH_t    pCloseH    = (CloseH_t)GetProcAddress(c->hMsi, "MsiCloseHandle");
+
+    if (!pCreateRec || !pSetStmW || !pReadStm || !pOpenDbW || !pOpenViewW || !pViewExec || !pDbCommit || !pCloseH)
+        return 1;
+
+    /* SIB-STK64K-3: MsiRecordReadStream on fd-backed (>64 MiB) stream on 4 KiB-commit thread */
+    DWORD hRec = pCreateRec(1);
+    if (hRec) {
+        if (pSetStmW(hRec, 1, c->sparsePath) == 0) {
+            char buf[32] = {0};
+            DWORD cb = 16;
+            if (pReadStm(hRec, 1, buf, &cb) == 0 && cb == 16 && memcmp(buf, "STK4K_HDR_1440!!", 16) == 0)
+                c->ok_read = 1;
+        }
+        pCloseH(hRec);
+    }
+
+    /* SIB-STK64K-2: msi::storage_image_ex via MsiDatabaseCommit on 4 KiB-commit thread */
+    DWORD hDb = 0;
+    if (pOpenDbW(c->dbPath, (LPCWSTR)(uintptr_t)3 /* MSIDBOPEN_CREATE */, &hDb) == 0 && hDb) {
+        DWORD hView = 0;
+        if (pOpenViewW(hDb, L"CREATE TABLE `T4K` (`K` CHAR(16) NOT NULL PRIMARY KEY `K`)", &hView) == 0 && hView) {
+            pViewExec(hView, 0);
+            pCloseH(hView);
+        }
+        if (pDbCommit(hDb) == 0)
+            c->ok_commit = 1;
+        pCloseH(hDb);
+    }
+    return 0;
+}
+
+static void test_small_stack_4k_guard_page(HMODULE hMsi, const WCHAR *tmpDir)
+{
+    STK4K_CTX ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.hMsi = hMsi;
+    wsprintfW(ctx.sparsePath, L"%sh18_stk4k_stream.bin", tmpDir);
+    wsprintfW(ctx.dbPath, L"%sh18_stk4k_db.msi", tmpDir);
+    DeleteFileW(ctx.sparsePath);
+    DeleteFileW(ctx.dbPath);
+
+    /* Create sparse 65 MiB file so MsiRecordSetStreamW uses fd-backed Blob */
+    HANDLE hf = CreateFileW(ctx.sparsePath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "create sparse 65MiB file for 4K stack test");
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(hf, "STK4K_HDR_1440!!", 16, &wr, NULL);
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)(65u * 1024u * 1024u);
+        SetFilePointerEx(hf, li, NULL, FILE_BEGIN);
+        SetEndOfFile(hf);
+        CloseHandle(hf);
+
+        HANDLE th = CreateThread(NULL, 4096, stk4k_worker, &ctx, 0, NULL);
+        CHECK(th != NULL, "CreateThread 4 KiB initial commit stack");
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 15000);
+            DWORD ec = 99;
+            GetExitCodeThread(th, &ec);
+            CloseHandle(th);
+            CHECK(w == WAIT_OBJECT_0 && ec == 0, "4K stack thread exited cleanly w=%lu ec=%lu",
+                  (unsigned long)w, (unsigned long)ec);
+            CHECK(ctx.ok_read == 1, "SIB-STK64K-3 MsiRecordReadStream on 4K-commit thread");
+            CHECK(ctx.ok_commit == 1, "SIB-STK64K-2 storage_image_ex MsiDatabaseCommit on 4K-commit thread");
+        }
+    }
+    DeleteFileW(ctx.sparsePath);
+    DeleteFileW(ctx.dbPath);
 }
 
 int main(void)
@@ -983,6 +1220,7 @@ int main(void)
         test_msisip_cap(hOle, tmpDir);
         test_advapi32_etw_elf_reg(hAdv, tmpDir);
         test_advapi32_ext(hAdv);
+        test_small_stack_4k_guard_page(hMsi, tmpDir);
     }
 
     if (g_fail) {

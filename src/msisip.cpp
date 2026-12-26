@@ -14,6 +14,8 @@
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <fcntl.h>
@@ -112,13 +114,39 @@ struct SubjectFd {
     SubjectFd &operator=(const SubjectFd &) = delete;
     ~SubjectFd() { if (owned && fd >= 0) close(fd); }
 
+    static bool u16_to_utf8_trybuf(const WCHAR *w, size_t wlen, tt::TryBuf &out) {
+        char tmp[2048];
+        size_t pos = 0;
+        while (pos < wlen) {
+            size_t take = std::min<size_t>(512u, wlen - pos);
+            if (pos + take < wlen && w[pos + take - 1] >= 0xD800u && w[pos + take - 1] <= 0xDBFFu) take--;
+            if (!take) take = 1;
+            int got = tt_utf16_to_utf8(w + pos, (int)take, tmp, (int)sizeof(tmp));
+            if (got < 0) return false;
+            if (got > 0 && !out.append(tmp, (size_t)got)) return false;
+            pos += take;
+        }
+        char nul = 0;
+        return out.append(&nul, 1);
+    }
+
     bool open_wname(const WCHAR *wname) {
-        size_t wlen = 0;
-        if (!wname || !tt_peek_len(wname, &wlen) || !wlen || wlen > (size_t)INT_MAX) return false;
-        char *u8 = tt_w2u(wname, (int)wlen);
-        if (!u8) return false;
-        char *upath = tt_win_to_unix(u8);
-        free(u8);
+        size_t wlen = 0, wbytes = 0;
+        if (!wname || !tt_peek_len(wname, &wlen) || !wlen || !tt::checked_mul(wlen, sizeof(WCHAR), &wbytes))
+            return false;
+        tt::TryBuf wbuf;
+        uint8_t chunk[2048];
+        size_t done = 0;
+        while (done < wbytes) {
+            size_t take = std::min(sizeof(chunk), wbytes - done);
+            if (!tt_peek_copy(chunk, reinterpret_cast<const uint8_t *>(wname) + done, take) ||
+                !wbuf.append(chunk, take))
+                return false;
+            done += take;
+        }
+        tt::TryBuf u8;
+        if (!u16_to_utf8_trybuf(reinterpret_cast<const WCHAR *>(wbuf.data()), wlen, u8)) return false;
+        char *upath = tt_win_to_unix(u8.data());
         if (!upath) return false;
         struct stat st{};
         int f = tt_open_regular_ro(upath, &st);
@@ -267,7 +295,7 @@ static WINAPI BOOL tt_MsiSIPGetSignedDataMsg(MSISIP_SUBJECTINFO *pSubjectInfo,
         return FALSE;
     }
 
-    BYTE chunk[65536];
+    BYTE chunk[2048];
     DWORD off = 0;
     while (off < total) {
         size_t want = (total - off) < sizeof(chunk) ? (size_t)(total - off) : sizeof(chunk);

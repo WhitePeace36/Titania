@@ -35,10 +35,16 @@
 
 using namespace msi;
 
+namespace msi {
+bool blob_fd_info(const Blob *b, int *fd_out, uint64_t *size_out); /* msi_api.cpp */
+std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz); /* msi_api.cpp */
+}
+
 namespace {
 
 const ustr SUMINFO_STREAM = u"\005SummaryInformation";
 constexpr DWORD ERR_NO_DATA = 232;
+constexpr uint64_t INLINE_IDT_STREAM_BYTES = 64ull << 20;
 
 template <class T>
 struct MsiCtrlAlloc {
@@ -73,83 +79,171 @@ template <class T> Ptr<T> get_obj(DWORD h, ObjType t)
     return Ptr<T>(static_cast<T *>(handle_get(h, t)));
 }
 
-/* Stream a regular file in 64 KiB chunks into a fallible TryBuf (optional max_bytes for API/wire limits). */
-bool stream_unix_file(const std::string &path, tt::TryBuf &out, uint64_t max_bytes, UINT *err_out)
+/* Load a binary .ibd stream file: <= 64 MiB into inline Blob (via fallible TryBuf), > 64 MiB via fd-backed make_fd_blob. */
+std::shared_ptr<Blob> load_unix_stream_blob(const std::string &path, UINT *err_out)
 {
     if (err_out) *err_out = E_FUNCTION_FAILED;
-    if (path.empty()) return false;
+    if (path.empty()) return {};
     struct stat st{};
     int fd = tt_open_regular_ro(path.c_str(), &st, true);
-    if (fd < 0) return false;
-    if (st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+    if (fd < 0) return {};
+    /* MSI MsiRecordDataSize returns DWORD -> single stream wire limit is UINT32_MAX */
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)UINT32_MAX) {
         close(fd);
         if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
-        return false;
+        return {};
     }
-    uint8_t chunk[65536];
+    if ((uint64_t)st.st_size > INLINE_IDT_STREAM_BYTES) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        auto b = make_fd_blob(fd, (uint64_t)st.st_size);
+        if (!b) {
+            close(fd);
+            if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+        }
+        return b;
+    }
+    tt::TryBuf tb;
+    uint8_t chunk[2048];
     for (;;) {
         ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
-        if (r < 0) { close(fd); return false; }
+        if (r < 0) { close(fd); return {}; }
         if (r == 0) break;
-        if ((uint64_t)r > max_bytes - (uint64_t)out.size()) {
-            close(fd);
-            if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
-            return false;
+        if ((uint64_t)r > INLINE_IDT_STREAM_BYTES - (uint64_t)tb.size()) {
+            /* File grew past inline threshold while reading: switch to fd-backed streaming */
+            struct stat st2{};
+            if (fstat(fd, &st2) != 0 || st2.st_size < 0 || (uint64_t)st2.st_size > (uint64_t)UINT32_MAX) {
+                close(fd);
+                if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                return {};
+            }
+            int fl = fcntl(fd, F_GETFL);
+            if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+            auto b = make_fd_blob(fd, (uint64_t)st2.st_size);
+            if (!b) {
+                close(fd);
+                if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+            }
+            return b;
         }
-        if (!out.append(chunk, (size_t)r)) {
+        if (!tb.append(chunk, (size_t)r)) {
             close(fd);
             if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
-            return false;
+            return {};
         }
     }
     close(fd);
+    auto b = msi_make_shared<Blob>();
+    if (!b) { if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY; return {}; }
+    if (tb.size()) {
+        const uint8_t *p = (const uint8_t *)tb.data();
+        b->data.assign(p, p + tb.size());
+    }
+    return b;
+}
+
+/* Stream an fd-backed Blob to disk in 64 KiB chunks without loading the whole file into RAM. */
+bool export_fd_blob_to_file(int src_fd, uint64_t size, const std::string &dst_unix)
+{
+    std::string tmp = dst_unix + ".tmp";
+    int dfd = -1;
+    do { dfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); } while (dfd < 0 && errno == EINTR);
+    if (dfd < 0) return false;
+    uint8_t sbuf[2048];
+    uint8_t *hbuf = (uint8_t *)malloc(65536u);
+    uint8_t *chunk = hbuf ? hbuf : sbuf;
+    size_t csz = hbuf ? 65536u : sizeof(sbuf);
+    uint64_t off = 0;
+    bool ok = true;
+    while (off < size) {
+        size_t want = (size - off) < csz ? (size_t)(size - off) : csz;
+        ssize_t got = tt_pread_some(src_fd, chunk, want, off);
+        if (got <= 0 || !tt_write_all_fd(dfd, chunk, (size_t)got)) { ok = false; break; }
+        off += (uint64_t)got;
+    }
+    free(hbuf);
+    if (close(dfd) != 0) ok = false;
+    if (!ok || rename(tmp.c_str(), dst_unix.c_str()) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
     return true;
 }
 
-bool read_idt_lines(const std::string &path, std::vector<std::string> &lines, UINT *err_out)
-{
-    lines.clear();
-    if (err_out) *err_out = E_FUNCTION_FAILED;
-    if (path.empty()) return false;
-    struct stat st{};
-    int fd = tt_open_regular_ro(path.c_str(), &st, true);
-    if (fd < 0) return false;
-    uint8_t chunk[65536];
-    tt::TryBuf cur;
-    for (;;) {
-        ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
-        if (r < 0) { close(fd); lines.clear(); return false; }
-        if (r == 0) break;
-        size_t pos = 0, len = (size_t)r;
-        while (pos < len) {
-            const uint8_t *nl = (const uint8_t *)memchr(chunk + pos, '\n', len - pos);
-            size_t seg = nl ? (size_t)(nl - (chunk + pos)) : (len - pos);
-            if (seg && !cur.append(chunk + pos, seg)) {
-                close(fd); lines.clear();
+/* Sequential 64 KiB streaming line reader for .idt files (1 line of RAM at a time via reused TryBuf). */
+struct IdtLineReader {
+    int fd = -1;
+    uint8_t chunk[2048];
+    size_t cpos = 0, clen = 0;
+    bool eof = false;
+    tt::TryBuf line;
+    ~IdtLineReader() { if (fd >= 0) close(fd); }
+    bool open_file(const std::string &path)
+    {
+        if (path.empty()) return false;
+        struct stat st{};
+        fd = tt_open_regular_ro(path.c_str(), &st, true);
+        return fd >= 0;
+    }
+    /* Returns true if a line was read into `line` (without CR/LF), false on EOF or error (*err_out != 0 on error). */
+    bool next(UINT *err_out)
+    {
+        if (err_out) *err_out = 0;
+        line.drop_front(line.size());
+        if (fd < 0 || eof) return false;
+        bool saw_any = false;
+        for (;;) {
+            if (cpos == clen) {
+                ssize_t r = tt_read_some_fd(fd, chunk, sizeof(chunk));
+                if (r < 0) { if (err_out) *err_out = E_FUNCTION_FAILED; return false; }
+                if (r == 0) {
+                    eof = true;
+                    if (!saw_any) return false;
+                    if (line.size() > 0 && line.data()[line.size() - 1] == '\r') {
+                        /* strip trailing CR on final line */
+                        size_t n = line.size() - 1;
+                        tt::TryBuf trimmed;
+                        if (n && !trimmed.append(line.data(), n)) {
+                            if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                            return false;
+                        }
+                        line.swap(trimmed);
+                    }
+                    return true;
+                }
+                cpos = 0;
+                clen = (size_t)r;
+            }
+            saw_any = true;
+            const uint8_t *nl = (const uint8_t *)memchr(chunk + cpos, '\n', clen - cpos);
+            size_t seg = nl ? (size_t)(nl - (chunk + cpos)) : (clen - cpos);
+            size_t copy_len = seg;
+            bool strip_prev_cr = false;
+            if (nl) {
+                if (copy_len > 0 && chunk[cpos + copy_len - 1] == '\r') copy_len--;
+                else if (copy_len == 0 && line.size() > 0 && line.data()[line.size() - 1] == '\r') strip_prev_cr = true;
+            }
+            if (copy_len && !line.append(chunk + cpos, copy_len)) {
                 if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
                 return false;
             }
-            if (nl) {
-                size_t end = cur.size();
-                if (end > 0 && cur.data()[end - 1] == '\r') end--;
-                if (end) lines.emplace_back(cur.data(), end);
-                else lines.emplace_back();
-                cur.drop_front(cur.size());
-                pos += seg + 1;
-            } else {
-                pos = len;
+            if (strip_prev_cr) {
+                size_t n = line.size() - 1;
+                tt::TryBuf trimmed;
+                if (n && !trimmed.append(line.data(), n)) {
+                    if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                    return false;
+                }
+                line.swap(trimmed);
             }
+            if (nl) {
+                cpos += seg + 1;
+                return true;
+            }
+            cpos = clen;
         }
     }
-    close(fd);
-    if (cur.size() > 0) {
-        size_t end = cur.size();
-        if (end > 0 && cur.data()[end - 1] == '\r') end--;
-        if (end) lines.emplace_back(cur.data(), end);
-        else lines.emplace_back();
-    }
-    return true;
-}
+};
 
 ustr join_win_path(const ustr &folder, const ustr &file)
 {
@@ -238,17 +332,18 @@ std::string idt_unescape(const std::string &s)
     return out;
 }
 
-std::vector<std::string> split_tabs(const std::string &line)
+std::vector<std::string> split_tabs_buf(const char *data, size_t len)
 {
     std::vector<std::string> out;
     size_t pos = 0;
     for (;;) {
-        size_t t = line.find('\t', pos);
-        if (t == std::string::npos) {
-            out.push_back(line.substr(pos));
+        const char *tab = pos < len ? (const char *)memchr(data + pos, '\t', len - pos) : nullptr;
+        if (!tab) {
+            out.emplace_back(pos < len ? data + pos : "", len - pos);
             break;
         }
-        out.push_back(line.substr(pos, t - pos));
+        size_t t = (size_t)(tab - data);
+        out.emplace_back(data + pos, t - pos);
         pos = t + 1;
     }
     return out;
@@ -377,8 +472,15 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
                         return E_FUNCTION_FAILED;
                     std::string sub_unix = unix_path(join_win_path(folder, table_name));
                     if (!ensure_dir_unix(sub_unix)) return E_FUNCTION_FAILED;
-                    if (tt_save_replace(unix_path(join_win_path(join_win_path(folder, table_name), ibd_name)).c_str(), blob->data.data(), blob->data.size()))
+                    std::string ibd_unix = unix_path(join_win_path(join_win_path(folder, table_name), ibd_name));
+                    int bfd = -1;
+                    uint64_t bsz = 0;
+                    if (blob->data.empty() && blob_fd_info(blob.get(), &bfd, &bsz)) {
+                        if (!export_fd_blob_to_file(bfd, bsz, ibd_unix))
+                            return E_FUNCTION_FAILED;
+                    } else if (tt_save_replace(ibd_unix.c_str(), blob->data.data(), blob->data.size())) {
                         return E_FUNCTION_FAILED;
+                    }
                     out += idt_escape(cp_encode(ibd_name, db->codepage));
                 }
             } else if (is_string(type)) {
@@ -406,12 +508,16 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     if (db->read_only) return E_FUNCTION_FAILED;
 
     std::string file_unix = unix_path(join_win_path(folder, filename));
-    std::vector<std::string> lines;
-    UINT read_err = E_FUNCTION_FAILED;
-    if (!read_idt_lines(file_unix, lines, &read_err)) return read_err;
-    if (lines.size() < 3) return E_FUNCTION_FAILED;
-
-    auto header_parts = split_tabs(lines[2]);
+    IdtLineReader rd;
+    if (!rd.open_file(file_unix)) return E_FUNCTION_FAILED;
+    UINT read_err = 0;
+    std::vector<std::string> col_names, col_types, header_parts;
+    if (!rd.next(&read_err)) return read_err ? read_err : E_FUNCTION_FAILED;
+    col_names = split_tabs_buf(rd.line.data(), rd.line.size());
+    if (!rd.next(&read_err)) return read_err ? read_err : E_FUNCTION_FAILED;
+    col_types = split_tabs_buf(rd.line.data(), rd.line.size());
+    if (!rd.next(&read_err)) return read_err ? read_err : E_FUNCTION_FAILED;
+    header_parts = split_tabs_buf(rd.line.data(), rd.line.size());
     if (header_parts.empty()) return E_FUNCTION_FAILED;
 
     /* Handle _ForceCodepage special IDT */
@@ -439,9 +545,9 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     /* Handle _SummaryInformation special IDT */
     if (table_name == u"_SummaryInformation") {
         std::map<UINT, SummaryInfo::Prop> parsed;
-        for (size_t li = 3; li < lines.size(); li++) {
-            if (lines[li].empty()) continue;
-            auto fields = split_tabs(lines[li]);
+        while (rd.next(&read_err)) {
+            if (rd.line.size() == 0) continue;
+            auto fields = split_tabs_buf(rd.line.data(), rd.line.size());
             if (fields.size() != 2) return E_FUNCTION_FAILED;
             int pid = 0;
             if (!stoi_strict(cp_decode(fields[0], cp), pid) || pid < 1 || pid > 19) return E_FUNCTION_FAILED;
@@ -469,6 +575,7 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
             }
             parsed[(UINT)pid] = std::move(sp);
         }
+        if (read_err) return read_err;
         if (!db->suminfo) {
             db->suminfo = msi_make_shared<SummaryInfo>();
             if (!db->suminfo) return ERROR_NOT_ENOUGH_MEMORY;
@@ -485,8 +592,6 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     }
     if (key_names.empty()) return E_FUNCTION_FAILED;
 
-    auto col_names = split_tabs(lines[0]);
-    auto col_types = split_tabs(lines[1]);
     if (col_names.empty() || col_names.size() != col_types.size() || col_names.size() > 32)
         return E_FUNCTION_FAILED;
 
@@ -508,9 +613,9 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
     ustr file_stem = filename;
     size_t dot = file_stem.rfind(u'.');
     if (dot != ustr::npos && dot > 0) file_stem.resize(dot);
-    for (size_t li = 3; li < lines.size(); li++) {
-        if (lines[li].empty()) continue;
-        auto fields = split_tabs(lines[li]);
+    while (rd.next(&read_err)) {
+        if (rd.line.size() == 0) continue;
+        auto fields = split_tabs_buf(rd.line.data(), rd.line.size());
         if (fields.size() != nt->cols.size()) return E_FUNCTION_FAILED;
         auto row = msi_make_shared<Row>();
         if (!row) return ERROR_NOT_ENOUGH_MEMORY;
@@ -524,28 +629,14 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
             if (is_binary(type)) {
                 ustr fname = cp_decode(idt_unescape(fields[c]), cp);
                 if (!is_safe_filename_component(fname)) return E_FUNCTION_FAILED;
-                tt::TryBuf sbuf;
                 UINT serr = E_FUNCTION_FAILED;
                 std::string p0 = unix_path(join_win_path(join_win_path(folder, file_stem), fname));
                 std::string p1 = unix_path(join_win_path(join_win_path(folder, table_name), fname));
                 std::string p2 = unix_path(join_win_path(folder, fname));
-                /* MSI MsiRecordDataSize returns DWORD -> single stream wire limit is UINT32_MAX */
-                bool got_stream = stream_unix_file(p0, sbuf, (uint64_t)UINT32_MAX, &serr);
-                if (!got_stream && serr != ERROR_NOT_ENOUGH_MEMORY) {
-                    sbuf = tt::TryBuf();
-                    got_stream = stream_unix_file(p1, sbuf, (uint64_t)UINT32_MAX, &serr);
-                }
-                if (!got_stream && serr != ERROR_NOT_ENOUGH_MEMORY) {
-                    sbuf = tt::TryBuf();
-                    got_stream = stream_unix_file(p2, sbuf, (uint64_t)UINT32_MAX, &serr);
-                }
-                if (!got_stream) return serr;
-                auto b = msi_make_shared<Blob>();
-                if (!b) return ERROR_NOT_ENOUGH_MEMORY;
-                if (sbuf.size()) {
-                    const uint8_t *p = (const uint8_t *)sbuf.data();
-                    b->data.assign(p, p + sbuf.size());
-                }
+                auto b = load_unix_stream_blob(p0, &serr);
+                if (!b && serr != ERROR_NOT_ENOUGH_MEMORY) b = load_unix_stream_blob(p1, &serr);
+                if (!b && serr != ERROR_NOT_ENOUGH_MEMORY) b = load_unix_stream_blob(p2, &serr);
+                if (!b) return serr;
                 /* Store placeholder; stream name uses primary keys (resolved right after loop) */
                 row->v[c] = Field::of(fname);
                 pending_streams.push_back({ ustr(), b });
@@ -575,6 +666,7 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
         }
         nt->add_row_bulk(row);
     }
+    if (read_err) return read_err;
     nt->finish_bulk_rows();
 
     /* Commit imported table into database (replacing existing table of same name if present) */
