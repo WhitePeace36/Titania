@@ -22,6 +22,7 @@
 #include "util/guid.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/com_slots.h"
 #include "util/com_box.h"
 #include "util/code_ptr.h"
@@ -1407,8 +1408,16 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             std::u16string s;
             if (pszIconPath) {
                 size_t len = 0;
-                if (!tt_safe_wcsnlen(pszIconPath, 32768, &len)) return E_INVALIDARG;
-                s.assign((const char16_t *)pszIconPath, len);
+                if (!tt_peek_len(pszIconPath, &len)) return E_INVALIDARG;
+                if (len) {
+                    size_t bytes = 0;
+                    if (!tt::checked_mul(len, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
+                    char16_t *tmp = new (std::nothrow) char16_t[len];
+                    if (!tmp) return E_OUTOFMEMORY;
+                    if (!tt_peek_copy(tmp, pszIconPath, bytes)) { delete[] tmp; return E_INVALIDARG; }
+                    s.assign(tmp, len);
+                    delete[] tmp;
+                }
             }
             pthread_mutex_lock(&owner->lock_);
             owner->data_.icon_file = std::move(s);
@@ -1424,9 +1433,19 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             if (dwReserved != 0) return E_INVALIDARG;
             if (!pszPathRel) return E_INVALIDARG;
             size_t len = 0;
-            if (!tt_safe_cwcsnlen(pszPathRel, 32768, &len)) return E_INVALIDARG;
+            if (!tt_peek_len(pszPathRel, &len)) return E_INVALIDARG;
+            std::u16string s;
+            if (len) {
+                size_t bytes = 0;
+                if (!tt::checked_mul(len, sizeof(char16_t), &bytes)) return E_OUTOFMEMORY;
+                char16_t *tmp = new (std::nothrow) char16_t[len];
+                if (!tmp) return E_OUTOFMEMORY;
+                if (!tt_peek_copy(tmp, pszPathRel, bytes)) { delete[] tmp; return E_INVALIDARG; }
+                s.assign(tmp, len);
+                delete[] tmp;
+            }
             pthread_mutex_lock(&owner->lock_);
-            owner->rel_path_.assign((const char16_t *)pszPathRel, len);
+            owner->rel_path_ = std::move(s);
             pthread_mutex_unlock(&owner->lock_);
             return S_OK;
         }

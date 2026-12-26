@@ -16218,3 +16218,11 @@ src/crypt_message.cpp                ^test_h18_seccry_1440\b
 src/cryptxml.cpp                     ^test_h18_seccry_1440\b
 src/advapi32_sec_audit_ext.cpp       ^test_h18_seccry_1440\b
 tests/test_h18_seccry_1440.c         ^test_h18_seccry_1440\b
+src/shell32_pidl.cpp                 ^test_h18_shlweb_1440\b
+src/shell_ext.cpp                    ^test_h18_shlweb_1440\b
+src/p4_satellites.cpp                ^test_h18_shlweb_1440\b
+src/mshtml_script.cpp                ^test_h18_shlweb_1440\b
+src/shdocvw.cpp                      ^test_h18_shlweb_1440\b
+src/p2_launcher_ui_classes.cpp       ^test_h18_shlweb_1440\b
+src/msxml_http.cpp                   ^test_h18_shlweb_1440\b
+tests/test_h18_shlweb_1440.c         ^test_h18_shlweb_1440\b

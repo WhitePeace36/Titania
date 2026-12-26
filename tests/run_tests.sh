@@ -7531,6 +7531,7 @@ run "test_p131_k32m_1440 (Push 131 kernel32_heap H17E-6/SIB-H16HC-5/SIB-H16CB2-3
 run "test_p133_uiaweb_1440 (Push-133 UIA/urlmon/msctf/mshtml_activex: SIB-H17IB-5, H17H-1/2/5/12/13)" "TEST_P133_UIAWEB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_p133_uiaweb_1440.exe
 run "test_h18_comwrt_1440 (Hunt-18 Slice 5 P1 COM/OLE/WMI/WinRT/WebServices: H18E-2/3/4/6/7/9/11/12 SelfPin, guest-staged buffers/IIDs, MonikerEnum tt_poke, DeviceWatcher suspend, CompareTo SEH & limits)" "TEST_H18_COMWRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_comwrt_1440.exe
 run "test_h18_seccry_1440 (Hunt-18 Slice 5 Security/Crypto/ESENT: H18E-1 at_end=false, H18E-5 fallible staging, H18E-12 artificial limit removal)" "TEST_H18_SECCRY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_seccry_1440.exe
+run "test_h18_shlweb_1440 (Hunt-18 Slice 6 Shell/MSHTML/Shdocvw/MSXML/Launcher/MIME: H18F-8/9/12/13/14 SelfPin, stack IIDs, 64KiB streaming, off-lock copy, SEH unwind, ALIM)" "TEST_H18_SHLWEB_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h18_shlweb_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

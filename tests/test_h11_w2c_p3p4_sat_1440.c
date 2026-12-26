@@ -673,8 +673,12 @@ static void test_h11o_5_alloc_caps(void)
             lstrcatA(tmp_path, "h11o5_mime_cap.bin");
             DeleteFileA(tmp_path);
             hr = body->v->SaveToFile(body, 4, tmp_path);
-            CHECK(hr == (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */,
-                  "MimeBody::SaveToFile(70MiB) expected STG_E_MEDIUMFULL got 0x%08lx", (unsigned long)hr);
+            CHECK(hr == S_OK,
+                  "MimeBody::SaveToFile(70MiB) expected S_OK (64 KiB streaming, no cap) got 0x%08lx", (unsigned long)hr);
+            WIN32_FILE_ATTRIBUTE_DATA fad;
+            CHECK(GetFileAttributesExA(tmp_path, GetFileExInfoStandard, &fad) &&
+                  (((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) == 70ULL * 1024ULL * 1024ULL,
+                  "MimeBody::SaveToFile(70MiB) file size mismatch");
             DeleteFileA(tmp_path);
             body->v->Release(body);
             CHECK(hms.refs == 1, "HugeMockStream refs after body release expected 1 got %ld", (long)hms.refs);

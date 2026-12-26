@@ -701,26 +701,30 @@ class ScriptHostImpl final : public IScriptHost {
         /* 1. IObjectSafety (exact Trident sequence) */
         IObjectSafety_s *safety = nullptr;
         {
+            GUID iid_os = IID_IObjectSafety_s;
             tt::AppCall app;
-            if (as->QueryInterface(IID_IObjectSafety_s, reinterpret_cast<void **>(&safety)) < 0)
+            if (as->QueryInterface(iid_os, reinterpret_cast<void **>(&safety)) < 0)
                 safety = nullptr;
         }
         if (safety) {
             refs.hold(safety, safe_rel);
             if (tt_probe_com_iface(safety, 5, true)) {
                 DWORD sup = 0, ena = 0;
-                { tt::AppCall app; safety->GetInterfaceSafetyOptions(IID_IDispatch_s, &sup, &ena); }
+                GUID iid_disp = IID_IDispatch_s;
+                { tt::AppCall app; safety->GetInterfaceSafetyOptions(iid_disp, &sup, &ena); }
                 DWORD want = kSafeForUntrustedData | kSafeForUntrustedCaller | kIfaceUsesDispEx | kIfaceUsesSecurityManager;
-                { tt::AppCall app; safety->SetInterfaceSafetyOptions(IID_IDispatch_s, want, want); }
+                { tt::AppCall app; safety->SetInterfaceSafetyOptions(iid_disp, want, want); }
             }
             refs.undo(safety);
         }
 
         /* 2. IActiveScriptProperty */
         {
+            GUID iid_prop = IID_IActiveScriptProperty_s;
+            IActiveScriptProperty_s *prop = nullptr;
             tt::AppCall app;
-            if (as->QueryInterface(IID_IActiveScriptProperty_s, reinterpret_cast<void **>(&ep->prop)) < 0)
-                ep->prop = nullptr;
+            if (as->QueryInterface(iid_prop, reinterpret_cast<void **>(&prop)) >= 0)
+                ep->prop = prop;
         }
         if (ep->prop && tt_probe_com_iface(ep->prop, 5, true)) {
             float mode = host_->host_get_document_mode();
@@ -741,8 +745,11 @@ class ScriptHostImpl final : public IScriptHost {
 
         /* 3. IActiveScriptParse & IActiveScriptParseProcedure2 & IActiveScriptGC */
         {
+            GUID iid_parse = IID_IActiveScriptParse_s;
+            IActiveScriptParse_s *parse = nullptr;
             tt::AppCall app;
-            hr = as->QueryInterface(IID_IActiveScriptParse_s, reinterpret_cast<void **>(&ep->parse));
+            hr = as->QueryInterface(iid_parse, reinterpret_cast<void **>(&parse));
+            if (hr >= 0) ep->parse = parse;
         }
         if (hr < 0 || !ep->parse || !tt_probe_com_iface(ep->parse, 6, true)) {
             eh_u.end();
@@ -750,17 +757,21 @@ class ScriptHostImpl final : public IScriptHost {
             return (hr < 0) ? hr : E_NOINTERFACE;
         }
         {
+            GUID iid_pp2 = IID_IActiveScriptParseProcedure2_s;
+            IActiveScriptParseProcedure2_s *parse_proc = nullptr;
             tt::AppCall app;
-            if (as->QueryInterface(IID_IActiveScriptParseProcedure2_s, reinterpret_cast<void **>(&ep->parse_proc)) < 0)
-                ep->parse_proc = nullptr;
+            if (as->QueryInterface(iid_pp2, reinterpret_cast<void **>(&parse_proc)) >= 0)
+                ep->parse_proc = parse_proc;
         }
         if (ep->parse_proc && !tt_probe_com_iface(ep->parse_proc, 4, true))
             safe_release_com(ep->parse_proc);
 
         {
+            GUID iid_gc = IID_IActiveScriptGC_s;
+            IActiveScriptGC_s *gc = nullptr;
             tt::AppCall app;
-            if (as->QueryInterface(IID_IActiveScriptGC_s, reinterpret_cast<void **>(&ep->gc)) < 0)
-                ep->gc = nullptr;
+            if (as->QueryInterface(iid_gc, reinterpret_cast<void **>(&gc)) >= 0)
+                ep->gc = gc;
         }
         if (ep->gc && !tt_probe_com_iface(ep->gc, 4, true))
             safe_release_com(ep->gc);
@@ -814,7 +825,7 @@ class ScriptHostImpl final : public IScriptHost {
             as->SetScriptState(kScriptStateStarted);
         }
 
-        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
         {
             tt::AppCall app;
             hr = as->AddNamedItem(kWindow, kScriptItemIsVisible | kScriptItemIsSource | kScriptItemGlobalMembers);
@@ -873,8 +884,9 @@ class ScriptHostImpl final : public IScriptHost {
                     ep->disp_box = std::move(box);
                     IDispatchEx_s *sdx = nullptr;
                     {
+                        GUID iid_dx = IID_IDispatchEx_s;
                         tt::AppCall app;
-                        if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
+                        if (sd->QueryInterface(iid_dx, reinterpret_cast<void **>(&sdx)) >= 0 &&
                             sdx && tt_probe_com_iface(sdx, 15, true)) {
                             ep->disp_box->dispex = sdx;
                         } else {
@@ -949,7 +961,7 @@ class ScriptHostImpl final : public IScriptHost {
             tt::ScopedLock l(mu_);
             if (closed_ || e->disp_box) return;
         }
-        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
         tt::CallRefs refs;
         auto safe_rel = [](void *p) {
             auto *u = static_cast<tt::IUnknown *>(p);
@@ -969,8 +981,9 @@ class ScriptHostImpl final : public IScriptHost {
             if (tt_probe_com_iface(sd, 7, true)) {
                 IDispatchEx_s *sdx = nullptr;
                 {
+                    GUID iid_dx = IID_IDispatchEx_s;
                     tt::AppCall app;
-                    if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
+                    if (sd->QueryInterface(iid_dx, reinterpret_cast<void **>(&sdx)) >= 0 &&
                         sdx && tt_probe_com_iface(sdx, 15, true)) {
                         refs.hold(sdx, safe_rel);
                     } else {
@@ -1042,9 +1055,9 @@ public:
         if (hr < 0 || !eng || !eng->parse) return hr;
         if (__atomic_load_n(&eng->closed_called, __ATOMIC_ACQUIRE)) return E_FAIL;
 
-        static const WCHAR kWindow[]    = { 'w','i','n','d','o','w',0 };
-        static const WCHAR kEndScript[] = { '<','/','S','C','R','I','P','T','>',0 };
-        static const WCHAR kQuote[]     = { '"',0 };
+        WCHAR kWindow[]    = { 'w','i','n','d','o','w',0 };
+        WCHAR kEndScript[] = { '<','/','S','C','R','I','P','T','>',0 };
+        WCHAR kQuote[]     = { '"',0 };
 
         VARIANT local_res{};
         tt_VariantInit(&local_res);
@@ -1089,8 +1102,8 @@ public:
         if (hr < 0 || !eng) return hr;
         if (!eng->parse_proc || !tt_probe_com_iface(eng->parse_proc, 4, true)) return E_NOTIMPL;
 
-        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
-        static const WCHAR kQuote[]  = { '"',0 };
+        WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        WCHAR kQuote[]  = { '"',0 };
         const WCHAR *fp = formal_params.empty() ? nullptr : reinterpret_cast<const WCHAR *>(formal_params.c_str());
 
         IDispatch *disp = nullptr;
@@ -1191,7 +1204,7 @@ public:
         DWORD probe_flags = grfdex & ~0x2u /* fdexNameEnsure */;
 
         /* Always query live GetScriptDispatch so engines that populate script_disp dynamically work. */
-        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
         for (size_t i = 0; i < snap.size(); i++) {
             const auto &e = snap[i];
             if (!e || !e->as || !tt_probe_com_iface(e->as, 11, true)) continue;
@@ -1218,8 +1231,9 @@ public:
             if (!tt_probe_com_iface(sd, 7, true)) { refs.undo(sd); continue; }
             IDispatchEx_s *sdx = nullptr;
             {
+                GUID iid_dx = IID_IDispatchEx_s;
                 tt::AppCall app;
-                if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) < 0) sdx = nullptr;
+                if (sd->QueryInterface(iid_dx, reinterpret_cast<void **>(&sdx)) < 0) sdx = nullptr;
             }
             if (sdx) {
                 refs.hold(sdx, safe_rel);
@@ -1233,7 +1247,7 @@ public:
                 hr = sdx->GetDispID(bnm, probe_flags, &inner);
             } else {
                 WCHAR *w = bnm;
-                static const GUID kNull{};
+                GUID kNull{};
                 tt::AppCall app;
                 hr = sd->GetIDsOfNames(kNull, &w, 1, 0x0409, &inner);
             }
@@ -1301,7 +1315,7 @@ public:
             tt::IUnknown *u = static_cast<tt::IUnknown *>(p);
             safe_release_com(u);
         };
-        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
         IDispatch *sd = nullptr;
         {
             tt::AppCall app;
@@ -1325,8 +1339,9 @@ public:
         if (!tt_probe_com_iface(sd, 7, true)) return kDispEMember_s;
         IDispatchEx_s *sdx = nullptr;
         {
+            GUID iid_dx = IID_IDispatchEx_s;
             tt::AppCall app;
-            if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) < 0) sdx = nullptr;
+            if (sd->QueryInterface(iid_dx, reinterpret_cast<void **>(&sdx)) < 0) sdx = nullptr;
         }
         if (sdx) refs.hold(sdx, safe_rel);
         HRESULT hr = kDispEMember_s;
@@ -1334,7 +1349,7 @@ public:
             tt::AppCall app;
             hr = sdx->InvokeEx(inner, lcid, flags, dp, res, ei, sp_caller);
         } else {
-            static const GUID kNull{};
+            GUID kNull{};
             tt::AppCall app;
             hr = sd->Invoke(inner, kNull, lcid, flags, dp, res, ei, nullptr);
         }

@@ -14,6 +14,7 @@
 #include "http.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/io_threads.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
@@ -167,10 +168,10 @@ size_t xhr_max_body()
         if (getenv("TITANIA_TEST_HOOKS")) {
             if (const char *s = getenv("TITANIA_TEST_XHR_MAX_BODY")) {
                 unsigned long long v = strtoull(s, nullptr, 10);
-                if (v > 0 && v < (256ull << 20)) return (size_t)v;
+                if (v > 0) return (size_t)std::min<unsigned long long>(v, std::numeric_limits<size_t>::max());
             }
         }
-        return 256u << 20;
+        return std::numeric_limits<size_t>::max();
     }();
     return cap;
 }
@@ -399,30 +400,46 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 IUnknown *su = probe->p;
                 IServiceProvider_ *sp = NULL;
                 HRESULT qi_sp;
-                { tt::AppCall app; qi_sp = su->QueryInterface(IID_IServiceProvider_, (void **)&sp); }
+                { GUID g_sp = IID_IServiceProvider_; tt::AppCall app; qi_sp = su->QueryInterface(g_sp, (void **)&sp); }
                 if (qi_sp >= 0 && sp) refs.hold(sp, safe_rel);
                 if (qi_sp >= 0 && sp && tt_probe_com_iface(sp, 4, true)) {
                     void *p = NULL;
                     HRESULT qs_hr;
-                    { tt::AppCall app; qs_hr = sp->QueryService(SID_SBindHost_, SID_SBindHost_, &p); }
+                    { GUID g_bh = SID_SBindHost_; tt::AppCall app; qs_hr = sp->QueryService(g_bh, g_bh, &p); }
                     if (qs_hr >= 0 && p) safe_rel(p);
                     IUnknown *doc2 = NULL;
-                    { tt::AppCall app; qs_hr = sp->QueryService(SID_SContainerDispatch_, IID_IHTMLDocument2_, (void **)&doc2); }
+                    {
+                        GUID g_cd = SID_SContainerDispatch_, g_d2 = IID_IHTMLDocument2_;
+                        tt::AppCall app;
+                        qs_hr = sp->QueryService(g_cd, g_d2, (void **)&doc2);
+                    }
                     if (qs_hr < 0 || !doc2) {
                         doc2 = NULL;
-                        { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, (void **)&doc2); }
+                        {
+                            GUID g_sm = SID_SInternetHostSecurityManager_, g_d2 = IID_IHTMLDocument2_;
+                            tt::AppCall app;
+                            qs_hr = sp->QueryService(g_sm, g_d2, (void **)&doc2);
+                        }
                         if (qs_hr >= 0 && doc2) refs.hold(doc2, safe_rel);
                         else doc2 = NULL;
                     } else {
                         refs.hold(doc2, safe_rel);
                         void *p2 = NULL;
-                        { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, &p2); }
+                        {
+                            GUID g_sm = SID_SInternetHostSecurityManager_, g_d2 = IID_IHTMLDocument2_;
+                            tt::AppCall app;
+                            qs_hr = sp->QueryService(g_sm, g_d2, &p2);
+                        }
                         if (qs_hr >= 0 && p2) safe_rel(p2);
                     }
                     if (owner->version >= 6) {
                         static const GUID kIID_IInternetHostSecurityManager = { 0x3af280b6, 0xcb3f, 0x11d0, { 0x89, 0x1e, 0x00, 0xc0, 0x4f, 0xb6, 0xbf, 0xc4 } };
                         IUnknown *sm = NULL;
-                        { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, kIID_IInternetHostSecurityManager, (void **)&sm); }
+                        {
+                            GUID g_sid = SID_SInternetHostSecurityManager_, g_iid = kIID_IInternetHostSecurityManager;
+                            tt::AppCall app;
+                            qs_hr = sp->QueryService(g_sid, g_iid, (void **)&sm);
+                        }
                         if (qs_hr >= 0 && sm) {
                             refs.hold(sm, safe_rel);
                             if (probe_vtable(sm, 4)) {
@@ -463,13 +480,17 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         if (vt[40] && tt_code_callable(vt[40])) { tt::AppCall app; url_hr = ((get_url_t)vt[40])(doc2, &u); }
                         if (url_hr >= 0 && u) {
                             size_t ulen = 0;
-                            if (tt_safe_cwcsnlen(u, 65536, &ulen)) doc_url = utf8(u);
+                            if (tt_peek_len(u, &ulen)) doc_url = utf8(u);
                             tt_SysFreeString(u);
                         }
                     }
                     if (doc2) refs.undo(doc2);
                     p = NULL;
-                    { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IXMLDOMDocument_, &p); }
+                    {
+                        GUID g_sm = SID_SInternetHostSecurityManager_, g_xd = IID_IXMLDOMDocument_;
+                        tt::AppCall app;
+                        qs_hr = sp->QueryService(g_sm, g_xd, &p);
+                    }
                     if (qs_hr >= 0 && p) safe_rel(p);
                     refs.undo(sp);
                 } else if (sp) {
@@ -477,10 +498,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 }
                 void *p = NULL;
                 HRESULT qi_p;
-                { tt::AppCall app; qi_p = su->QueryInterface(IID_IXMLDOMDocument_, &p); }
+                { GUID g_xd = IID_IXMLDOMDocument_; tt::AppCall app; qi_p = su->QueryInterface(g_xd, &p); }
                 if (qi_p >= 0 && p) safe_rel(p);
                 p = NULL;
-                { tt::AppCall app; qi_p = su->QueryInterface(IID_IOleClientSite_, &p); }
+                { GUID g_cs = IID_IOleClientSite_; tt::AppCall app; qi_p = su->QueryInterface(g_cs, &p); }
                 if (qi_p >= 0 && p) safe_rel(p);
                 if (!doc_url.empty()) {
                     tt::ScopedLock l(owner->mu);
@@ -803,7 +824,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         case VT_EMPTY: case VT_NULL: case VT_ERROR: return S_OK;
         case VT_BSTR: {
             size_t blen = 0;
-            if (v.bstrVal && !tt_safe_cwcsnlen(v.bstrVal, 64 * 1024 * 1024, &blen)) return E_INVALIDARG;
+            if (v.bstrVal && !tt_peek_len(v.bstrVal, &blen)) return E_INVALIDARG;
             out = utf8(v.bstrVal); if (is_text) *is_text = true; return S_OK;
         }
         case VT_ARRAY | VT_UI1: case VT_ARRAY | VT_I1:
@@ -1348,12 +1369,22 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         HRESULT hr = create ? create(NULL, TRUE, &u) : E_NOTIMPL;
         if (hr < 0) return hr;
         ISequentialStream_ *st = NULL;
-        HRESULT qhr = u->QueryInterface(IID_ISequentialStream_, (void **)&st);
-        ULONG w = 0;
+        GUID iid_seq = IID_ISequentialStream_;
+        HRESULT qhr = u->QueryInterface(iid_seq, (void **)&st);
         HRESULT whr = S_OK;
         if (b.size()) {
             if (qhr < 0 || !st) whr = qhr < 0 ? qhr : E_NOINTERFACE;
-            else whr = st->Write(b.data(), (ULONG)b.size(), &w);
+            else {
+                size_t off = 0;
+                while (off < b.size()) {
+                    ULONG step = (ULONG)std::min<size_t>(b.size() - off, 0x7FFFFFFFu);
+                    ULONG w = 0;
+                    whr = st->Write(b.data() + off, step, &w);
+                    if (whr < 0) break;
+                    if (w == 0) { whr = E_FAIL; break; }
+                    off += w;
+                }
+            }
         }
         if (st) st->Release();
         if (whr < 0) { u->Release(); return whr; }

@@ -43,6 +43,7 @@
 #include "user.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
@@ -191,8 +192,9 @@ static inline ULONG guest_release(tt::IUnknown *p)
 static inline HRESULT guest_qi(tt::IUnknown *p, const GUID &iid, void **out)
 {
     if (!tt_probe_com_iface(p, 3, true)) return E_POINTER;
+    GUID local_iid = iid;
     tt::AppCall app;
-    return p->QueryInterface(iid, out);
+    return p->QueryInterface(local_iid, out);
 }
 
 /* Atomic refcounted holder for guest COM pointers so mutexes are NEVER held across
@@ -4860,15 +4862,29 @@ class ACLMultiImpl final : public IACList_ {
         }
         HRESULT WINAPI Reset() override
         {
-            std::vector<ComBox *> snap;
+            SelfPin self_pin(owner_);
+            tt::CallRefs refs;
+            ComBox **snap = nullptr;
+            size_t count = 0;
             pthread_mutex_lock(&owner_->mu_);
             owner_->cur_idx_ = 0;
-            snap = owner_->items_;
-            for (auto *b : snap) if (b) b->pin();
+            count = owner_->items_.size();
+            if (count) {
+                snap = new (std::nothrow) ComBox *[count];
+                if (!snap) {
+                    pthread_mutex_unlock(&owner_->mu_);
+                    return E_OUTOFMEMORY;
+                }
+                for (size_t i = 0; i < count; i++) {
+                    snap[i] = owner_->items_[i];
+                    if (snap[i]) snap[i]->pin();
+                }
+            }
             pthread_mutex_unlock(&owner_->mu_);
-            tt::CallRefs refs;
-            for (auto *b : snap) if (b) refs.hold(b, combox_unpin_cb);
-            for (auto *b : snap) {
+            if (snap) refs.hold(snap, [](void *p) { delete[] static_cast<ComBox **>(p); });
+            for (size_t i = 0; i < count; i++) if (snap[i]) refs.hold(snap[i], combox_unpin_cb);
+            for (size_t i = 0; i < count; i++) {
+                ComBox *b = snap[i];
                 IEnumString_ *es = nullptr;
                 if (b && b->ptr && guest_qi(b->ptr, IID_IEnumString_, (void **)&es) == S_OK && es) {
                     GuestRef es_g(es);
@@ -4937,16 +4953,31 @@ public:
     }
     HRESULT WINAPI Expand(const WCHAR *pszExpand) override
     {
-        std::u16string s;
-        if (pszExpand && !tt_read_guest_wstr(pszExpand, s)) return E_INVALIDARG;
-        std::vector<ComBox *> snap;
-        pthread_mutex_lock(&mu_);
-        snap = items_;
-        for (auto *b : snap) b->pin();
-        pthread_mutex_unlock(&mu_);
+        if (pszExpand) {
+            size_t elen = 0;
+            if (!tt_peek_len(pszExpand, &elen)) return E_INVALIDARG;
+        }
+        SelfPin self_pin(this);
         tt::CallRefs refs;
-        for (auto *b : snap) if (b) refs.hold(b, combox_unpin_cb);
-        for (size_t i = 0; i < snap.size(); i++) {
+        ComBox **snap = nullptr;
+        size_t count = 0;
+        pthread_mutex_lock(&mu_);
+        count = items_.size();
+        if (count) {
+            snap = new (std::nothrow) ComBox *[count];
+            if (!snap) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            for (size_t i = 0; i < count; i++) {
+                snap[i] = items_[i];
+                if (snap[i]) snap[i]->pin();
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        if (snap) refs.hold(snap, [](void *p) { delete[] static_cast<ComBox **>(p); });
+        for (size_t i = 0; i < count; i++) if (snap[i]) refs.hold(snap[i], combox_unpin_cb);
+        for (size_t i = 0; i < count; i++) {
             ComBox *b = snap[i];
             IACList_ *acl = nullptr;
             if (b && b->ptr && guest_qi(b->ptr, IID_IACList_, (void **)&acl) == S_OK && acl) {
@@ -15712,9 +15743,10 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
             if (!viewSource) return E_INVALIDARG;
             if (!guest_com_ok(viewSource, 3)) return E_INVALIDARG;
             static constexpr GUID kIID_FVS = { 0xcd770614, 0x65c4, 0x426c, { 0x94, 0x94, 0x34, 0xfc, 0x43, 0x55, 0x48, 0x62 } };
+            GUID iid_fvs = kIID_FVS;
             IFrameworkViewSource_p2 *fvs = nullptr;
             HRESULT hr;
-            { tt::AppCall app; hr = viewSource->QueryInterface(kIID_FVS, (void **)&fvs); }
+            { tt::AppCall app; hr = viewSource->QueryInterface(iid_fvs, (void **)&fvs); }
             if (hr < 0 || !fvs) return hr < 0 ? hr : E_NOINTERFACE;
             IFrameworkView_p2 *view = nullptr;
             GuestRef view_g;

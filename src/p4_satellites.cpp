@@ -30,6 +30,9 @@
 #include "util/com_slots.h"
 #include "util/file_save.h"
 #include "util/k32_alloc.h"
+#include "util/peek_len.h"
+#include "util/save_beside.h"
+#include "util/try_alloc.h"
 #include "wmi_internal.h"
 #include "util/sized_read.h"
 #include "util/call_refs.h"
@@ -208,8 +211,6 @@ struct IStream_sat : tt::IUnknown {
     virtual HRESULT WINAPI Clone(IStream_sat **ppstm) = 0;
 };
 
-static constexpr size_t MAX_SAT_STREAM_BYTES = 64u * 1024u * 1024u;
-
 static inline const GUID *sat_probe_qi(const GUID &riid, void **ppv, HRESULT *err)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) { *err = E_POINTER; return nullptr; }
@@ -340,12 +341,11 @@ struct VirtualStreamImpl final : IStream_sat {
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return E_POINTER;
         if (pcbWritten) *pcbWritten = 0;
         if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
-        if (cb > MAX_SAT_STREAM_BYTES) return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
         pthread_mutex_lock(&mu_);
         size_t end_pos = 0;
-        if (__builtin_add_overflow(pos_, (size_t)cb, &end_pos) || end_pos > MAX_SAT_STREAM_BYTES) {
+        if (__builtin_add_overflow(pos_, (size_t)cb, &end_pos)) {
             pthread_mutex_unlock(&mu_);
-            return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
+            return E_OUTOFMEMORY;
         }
         size_t old_sz = buf_.size();
         if (end_pos > old_sz && !buf_.resize(end_pos)) {
@@ -368,7 +368,7 @@ struct VirtualStreamImpl final : IStream_sat {
         int64_t base = (dwOrigin == 0) ? 0 : (dwOrigin == 1) ? (int64_t)pos_ : (dwOrigin == 2) ? (int64_t)buf_.size() : -1;
         int64_t target = 0;
         if (base < 0 || __builtin_add_overflow(base, (int64_t)dlibMove, &target) ||
-            target < 0 || (uint64_t)target > MAX_SAT_STREAM_BYTES) {
+            target < 0 || (uint64_t)target > SIZE_MAX) {
             pthread_mutex_unlock(&mu_);
             return (HRESULT)0x80030019; /* STG_E_SEEKERROR */
         }
@@ -379,7 +379,7 @@ struct VirtualStreamImpl final : IStream_sat {
         return S_OK;
     }
     HRESULT WINAPI SetSize(ULONGLONG sz) override {
-        if (sz > MAX_SAT_STREAM_BYTES) return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
+        if (sz > SIZE_MAX) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
         bool ok = buf_.resize((size_t)sz);
         pthread_mutex_unlock(&mu_);
@@ -2351,17 +2351,19 @@ struct MimeBodyImpl final : IMimeBody_sat {
         auto *src_box = new (std::nothrow) tt::ComBox<IStream_sat>();
         if (!src_box) return E_OUTOFMEMORY;
         refs.hold(src_box, [](void *p) { delete static_cast<tt::ComBox<IStream_sat> *>(p); });
-        auto *raw = new (std::nothrow) std::vector<uint8_t>();
+        auto *raw = new (std::nothrow) tt::TryBuf();
         if (!raw) return E_OUTOFMEMORY;
-        refs.hold(raw, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+        refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         DWORD cur_enc = 4;
         bool hd = false;
+        bool copy_ok = true;
         pthread_mutex_lock(&mu_);
         *src_box = src_stream_;
-        if (!src_box->get()) *raw = data_;
+        if (!src_box->get()) copy_ok = raw->append(data_.data(), data_.size());
         cur_enc = encoding_;
         hd = has_data_;
         pthread_mutex_unlock(&mu_);
+        if (!copy_ok) return E_OUTOFMEMORY;
         IStream_sat *src = src_box->get();
         if (!hd && !src) return MIME_E_NO_DATA_;
         if (src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) {
@@ -2385,37 +2387,36 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (src) {
             ULONGLONG np = 0;
             { tt::AppCall app; src->Seek(0, 0, &np); }
-            raw->clear();
-            auto *buf = static_cast<uint8_t *>(tt_heap_alloc(4096, false));
+            *raw = tt::TryBuf();
+            static constexpr ULONG kChunk = 65536;
+            auto *buf = static_cast<uint8_t *>(tt_heap_alloc(kChunk, false));
             if (!buf) return E_OUTOFMEMORY;
             refs.hold(buf, tt_heap_free);
             for (;;) {
                 ULONG got = 0;
                 HRESULT hr;
-                { tt::AppCall app; hr = src->Read(buf, 4096, &got); }
+                { tt::AppCall app; hr = src->Read(buf, kChunk, &got); }
                 if (FAILED(hr)) return hr;
-                if (got > 4096) got = 4096;
-                if (got > 0) {
-                    if (raw->size() + got > MAX_SAT_STREAM_BYTES) return (HRESULT)0x80030070;
-                    raw->insert(raw->end(), buf, buf + got);
-                }
+                if (got > kChunk) got = kChunk;
+                if (got > 0 && !raw->append(buf, got)) return E_OUTOFMEMORY;
                 if (got == 0) break;
             }
         }
-        std::vector<uint8_t> out;
-        if (!src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) {
-            out = std::move(*raw); /* loaded body: already in its current encoding */
-        } else {
-            std::vector<uint8_t> decoded;
-            if (cur_enc == 1 /* IET_BASE64 */) decoded = mime_decode_base64(raw->data(), raw->size());
-            else if (cur_enc == 3 /* IET_QP */) decoded = mime_decode_qp(raw->data(), raw->size());
-            else decoded = std::move(*raw);
-            if (ietEncoding == 1 /* IET_BASE64 */) out = mime_encode_base64(decoded.data(), decoded.size());
-            else out = std::move(decoded);
-        }
         auto *vs = new (std::nothrow) VirtualStreamImpl();
         if (!vs) return E_OUTOFMEMORY;
-        if (!vs->buf_.copy_bytes(out.data(), out.size())) { vs->Release(); return E_OUTOFMEMORY; }
+        if (!src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) {
+            if (!vs->buf_.copy_bytes(raw->data(), raw->size())) { vs->Release(); return E_OUTOFMEMORY; }
+        } else {
+            const uint8_t *rp = reinterpret_cast<const uint8_t *>(raw->data());
+            std::vector<uint8_t> decoded;
+            if (cur_enc == 1 /* IET_BASE64 */) decoded = mime_decode_base64(rp, raw->size());
+            else if (cur_enc == 3 /* IET_QP */) decoded = mime_decode_qp(rp, raw->size());
+            else decoded.assign(rp, rp + raw->size());
+            std::vector<uint8_t> out = (ietEncoding == 1 /* IET_BASE64 */)
+                ? mime_encode_base64(decoded.data(), decoded.size())
+                : std::move(decoded);
+            if (!vs->buf_.copy_bytes(out.data(), out.size())) { vs->Release(); return E_OUTOFMEMORY; }
+        }
         vs->body_ = true;
         IStream_sat *out_p = vs;
         if (!tt_poke_copy(pp, &out_p, sizeof(out_p))) { vs->Release(); return E_INVALIDARG; }
@@ -2522,35 +2523,109 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI SaveToFile(DWORD ietEncoding, LPCSTR pszFilePath) override {
         if (!pszFilePath) return E_INVALIDARG;
         size_t len = 0;
-        if (!tt_safe_strnlen(pszFilePath, 1, 4096, &len) || len == 0) return E_INVALIDARG;
+        if (!tt_peek_len(pszFilePath, &len) || len == 0) return E_INVALIDARG;
         tt::CallRefs refs;
-        auto *wpath = new (std::nothrow) std::string(pszFilePath, len);
-        if (!wpath) return E_OUTOFMEMORY;
-        refs.hold(wpath, [](void *p) { delete static_cast<std::string *>(p); });
+        AddRef();
+        refs.hold(this);
+        struct MimeSaveCtx {
+            std::string path;
+            std::string local_unix;
+            std::string beside;
+            int lfd = -1;
+            HANDLE hf = INVALID_HANDLE_VALUE;
+            bool committed = false;
+            ~MimeSaveCtx() {
+                if (lfd >= 0) close(lfd);
+                if (!committed && !beside.empty()) unlink(beside.c_str());
+                if (hf != INVALID_HANDLE_VALUE) {
+                    static void *s_close;
+                    auto pClose = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
+                    if (pClose) pClose(hf);
+                }
+            }
+        };
+        auto *ctx = new (std::nothrow) MimeSaveCtx();
+        if (!ctx) return E_OUTOFMEMORY;
+        refs.hold(ctx, [](void *p) { delete static_cast<MimeSaveCtx *>(p); });
+        {
+            char *tmp = new (std::nothrow) char[len];
+            if (!tmp) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(tmp, pszFilePath, len)) { delete[] tmp; return E_INVALIDARG; }
+            ctx->path.assign(tmp, len);
+            delete[] tmp;
+        }
         IStream_sat *stm = nullptr;
         HRESULT hr = GetData(ietEncoding, &stm);
         if (FAILED(hr)) return hr;
         refs.hold(stm);
-        auto *bytes = new (std::nothrow) std::vector<uint8_t>();
-        if (!bytes) return E_OUTOFMEMORY;
-        refs.hold(bytes, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
-        auto *buf = static_cast<uint8_t *>(tt_heap_alloc(4096, false));
+        if (!tt_probe_com_slots(stm, { 3 }, false)) return E_FAIL;
+
+        static constexpr ULONG kChunk = 65536;
+        auto *buf = static_cast<uint8_t *>(tt_heap_alloc(kChunk, false));
         if (!buf) return E_OUTOFMEMORY;
         refs.hold(buf, tt_heap_free);
+
+        if (char *up = tt_win_to_unix(ctx->path.c_str())) {
+            ctx->local_unix = up;
+            free(up);
+            if (DWORD se = tt_save_share_check(ctx->local_unix.c_str()))
+                return (HRESULT)(0x80070000u | (se & 0xFFFFu));
+            ctx->lfd = tt_save_beside(ctx->local_unix, ctx->beside);
+        }
+        if (ctx->lfd < 0) {
+            static void *s_open;
+            auto pOpen = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))
+                tt_cached_builtin(&s_open, "kernel32", "CreateFileW");
+            tt::U16 wp(ctx->path.c_str());
+            if (!pOpen || !wp.c_str()) return E_OUTOFMEMORY;
+            ctx->hf = pOpen(wp.c_str(), 0x40000000u /* GENERIC_WRITE */, 7, nullptr,
+                            4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+            if (ctx->hf == INVALID_HANDLE_VALUE) {
+                DWORD e = tt_get_last_error();
+                return (HRESULT)(0x80070000u | (e & 0xFFFFu));
+            }
+        }
+
         for (;;) {
             ULONG got = 0;
-            HRESULT rhr = stm->Read(buf, 4096, &got);
+            HRESULT rhr;
+            { tt::AppCall app; rhr = stm->Read(buf, kChunk, &got); }
             if (FAILED(rhr)) return rhr;
-            if (got > 4096) got = 4096;
+            if (got > kChunk) got = kChunk;
             if (got > 0) {
-                if (bytes->size() + got > MAX_SAT_STREAM_BYTES)
-                    return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
-                bytes->insert(bytes->end(), buf, buf + got);
+                if (ctx->lfd >= 0) {
+                    if (!tt_write_all_fd(ctx->lfd, buf, got)) {
+                        DWORD e = tt_errno_to_win(errno);
+                        return (HRESULT)(0x80070000u | (e & 0xFFFFu));
+                    }
+                } else {
+                    DWORD e = tt_save_write(ctx->hf, (const char *)buf, got, 0);
+                    if (e) return (HRESULT)(0x80070000u | (e & 0xFFFFu));
+                }
             }
             if (got == 0) break;
         }
-        DWORD e = tt_save_file(wpath->c_str(), bytes->data(), bytes->size());
-        return e ? (HRESULT)(0x80070000u | e) : S_OK;   /* (inferred) */
+
+        if (ctx->lfd >= 0) {
+            DWORD ce = tt_fd_close_error(ctx->lfd);
+            int fd = ctx->lfd;
+            ctx->lfd = -1;
+            if (close(fd) != 0 && !ce) ce = tt_errno_to_win(errno);
+            if (!ce) ce = tt_save_share_check(ctx->local_unix.c_str());
+            if (!ce && rename(ctx->beside.c_str(), ctx->local_unix.c_str()) != 0)
+                ce = tt_errno_to_win(errno);
+            if (ce) return (HRESULT)(0x80070000u | (ce & 0xFFFFu));
+            ctx->committed = true;
+        } else {
+            static void *s_type, *s_eof;
+            auto pType = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&s_type, "kernel32", "GetFileType");
+            auto pEof = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_eof, "kernel32", "SetEndOfFile");
+            DWORD ce = tt_handle_close_error(ctx->hf);
+            if (!ce && pType && pType(ctx->hf) == 1 /* FILE_TYPE_DISK */ && pEof && !pEof(ctx->hf))
+                ce = tt_get_last_error();
+            if (ce) return (HRESULT)(0x80070000u | (ce & 0xFFFFu));
+        }
+        return S_OK;
     }
     HRESULT WINAPI GetHandle(HANDLE *phBody) override {
         if (!phBody || !tt_mem_writable(phBody, sizeof(HANDLE))) return E_INVALIDARG;
@@ -3387,28 +3462,31 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI Load(IStream_sat *pStm) override {
         if (!sat_stream_vtable_ok(pStm, 3)) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
-        auto *loaded = new (std::nothrow) std::vector<uint8_t>();
+        auto *loaded = new (std::nothrow) tt::TryBuf();
         if (!loaded) return E_OUTOFMEMORY;
-        refs.hold(loaded, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
-        auto *buf = static_cast<uint8_t *>(tt_heap_alloc(4096, false));
+        refs.hold(loaded, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        static constexpr ULONG kChunk = 65536;
+        auto *buf = static_cast<uint8_t *>(tt_heap_alloc(kChunk, false));
         if (!buf) return E_OUTOFMEMORY;
         refs.hold(buf, tt_heap_free);
         for (;;) {
             ULONG got = 0;
             HRESULT hr;
-            { tt::AppCall app; hr = pStm->Read(buf, 4096, &got); }
+            { tt::AppCall app; hr = pStm->Read(buf, kChunk, &got); }
             if (FAILED(hr)) return hr;
-            if (got > 4096) got = 4096;
-            if (got > 0) {
-                if (loaded->size() + got > MAX_SAT_STREAM_BYTES) return (HRESULT)0x80030070;
-                loaded->insert(loaded->end(), buf, buf + got);
-            }
+            if (got > kChunk) got = kChunk;
+            if (got > 0 && !loaded->append(buf, got)) return E_OUTOFMEMORY;
             if (got == 0) break;
         }
+        std::vector<uint8_t> raw_vec;
+        if (loaded->size()) {
+            const uint8_t *lp = reinterpret_cast<const uint8_t *>(loaded->data());
+            raw_vec.assign(lp, lp + loaded->size());
+        }
         std::vector<BodyHold> parsed, old_bodies;
-        parse_message_bodies(*loaded, parsed);
+        parse_message_bodies(raw_vec, parsed);
         pthread_mutex_lock(&mu_);
-        raw_ = std::move(*loaded);
+        raw_ = std::move(raw_vec);
         old_bodies.swap(bodies_);
         bodies_ = std::move(parsed);
         dirty_ = false;
@@ -3883,10 +3961,22 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             if (fpath.empty()) return E_INVALIDARG;
             char *upath = tt_win_to_unix(fpath.c_str());
             if (!upath) return E_FAIL;
-            std::vector<uint8_t> bytes;
-            bool ok = tt_read_regular_file(upath, bytes, MAX_SAT_STREAM_BYTES);
+            int fd = tt_open_regular_ro(upath);
             free(upath);
-            if (!ok) return (HRESULT)0x80070002u; /* ERROR_FILE_NOT_FOUND */
+            if (fd < 0) return (HRESULT)0x80070002u; /* ERROR_FILE_NOT_FOUND */
+            tt::TryBuf bytes;
+            uint8_t *chunk = new (std::nothrow) uint8_t[65536];
+            if (!chunk) { close(fd); return E_OUTOFMEMORY; }
+            HRESULT rhr = S_OK;
+            for (;;) {
+                ssize_t r = tt_read_some_fd(fd, chunk, 65536);
+                if (r < 0) { rhr = (HRESULT)0x80070002u; break; }
+                if (r == 0) break;
+                if (!bytes.append(chunk, (size_t)r)) { rhr = E_OUTOFMEMORY; break; }
+            }
+            delete[] chunk;
+            close(fd);
+            if (FAILED(rhr)) return rhr;
             owned = new (std::nothrow) VirtualStreamImpl();
             if (!owned) return E_OUTOFMEMORY;
             if (!owned->buf_.copy_bytes(bytes.data(), bytes.size())) { owned->Release(); return E_OUTOFMEMORY; }
@@ -4281,20 +4371,27 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
             HANDLE hf = pCreateFileW((LPCWSTR)fpath.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */,
                                      nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
             if (hf == (HANDLE)(intptr_t)-1) return INET_E_RESOURCE_NOT_FOUND_;
-            std::vector<uint8_t> raw;
-            uint8_t tmp[4096];
+            tt::TryBuf raw_buf;
+            uint8_t *tmp = new (std::nothrow) uint8_t[65536];
+            if (!tmp) { pCloseHandle(hf); return E_OUTOFMEMORY; }
             for (;;) {
                 DWORD got = 0;
-                if (!pReadFile(hf, tmp, sizeof(tmp), &got, nullptr)) {
+                if (!pReadFile(hf, tmp, 65536, &got, nullptr)) {
                     DWORD err = tt_get_last_error();
+                    delete[] tmp;
                     pCloseHandle(hf);
                     return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
                 }
                 if (got == 0) break;
-                if (raw.size() + got > MAX_SAT_STREAM_BYTES) { pCloseHandle(hf); return (HRESULT)0x80030070; }
-                raw.insert(raw.end(), tmp, tmp + got);
+                if (!raw_buf.append(tmp, got)) { delete[] tmp; pCloseHandle(hf); return E_OUTOFMEMORY; }
             }
+            delete[] tmp;
             pCloseHandle(hf);
+            std::vector<uint8_t> raw;
+            if (raw_buf.size()) {
+                const uint8_t *rp = reinterpret_cast<const uint8_t *>(raw_buf.data());
+                raw.assign(rp, rp + raw_buf.size());
+            }
 
             std::vector<MimeMessageImpl::BodyHold> bodies;
             {
@@ -4878,8 +4975,6 @@ static std::string pstore_key_str(DWORD key, const GUID *t, const GUID *st, LPCW
     return std::string(hdr) + format_guid_hex(t) + ":" + format_guid_hex(st) + ":" + w2a(name);
 }
 
-static constexpr size_t MAX_PSTORE_ITEM_BYTES = 16u * 1024u * 1024u;
-
 static pthread_mutex_t g_pstore_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::map<std::string, SatFallibleBuf> g_pstore_items;
 
@@ -4983,7 +5078,7 @@ struct PStoreImpl final : IPStore_sat {
     HRESULT WINAPI WriteItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, DWORD cb, BYTE *pb, void *, DWORD, DWORD) override {
         if (!t || !st || !name || !tt_mem_readable(t, sizeof(GUID)) || !tt_mem_readable(st, sizeof(GUID)))
             return E_INVALIDARG;
-        if (cb > MAX_PSTORE_ITEM_BYTES || (cb && (!pb || !tt_mem_readable(pb, cb))))
+        if (cb && (!pb || !tt_mem_readable(pb, cb)))
             return E_INVALIDARG;
         std::string k = pstore_key_str(key, t, st, name);
         SatFallibleBuf val;

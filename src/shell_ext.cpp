@@ -29,6 +29,7 @@ extern bool tt_process_only_exiter(void);   /* process_thread.cpp */
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include "util/sent_text.h"
+#include "util/try_alloc.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -818,29 +819,30 @@ static int shell_execute(SEIW *e, int depth = 0)
         if (depth == 0 && ieq(ext, ".lnk")) {
             tt::U8 f8((const WCHAR *)file.c_str());
             char *up = tt_win_to_unix(f8.c_str());
-            std::vector<uint8_t> bytes;
+            tt::TryBuf bytes;
             if (up) {
                 int fd;
                 do { fd = open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
                 free(up);
                 if (fd >= 0) {
                     struct stat st = {};
-                    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 4 * 1024 * 1024) {
-                        bytes.resize((size_t)st.st_size);
-                        size_t got = 0;
-                        while (got < bytes.size()) {
-                            ssize_t r = read(fd, bytes.data() + got, bytes.size() - got);
-                            if (r < 0 && errno == EINTR) continue;
-                            if (r <= 0) break;
-                            got += (size_t)r;
+                    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0) {
+                        uint8_t *chunk = new (std::nothrow) uint8_t[65536];
+                        if (chunk) {
+                            for (;;) {
+                                ssize_t r = read(fd, chunk, 65536);
+                                if (r < 0 && errno == EINTR) continue;
+                                if (r <= 0) break;
+                                if (!bytes.append(chunk, (size_t)r)) { bytes = tt::TryBuf(); break; }
+                            }
+                            delete[] chunk;
                         }
-                        bytes.resize(got);
                     }
                     close(fd);
                 }
             }
             tt_lnk lnk;
-            if (!bytes.empty() && tt_lnk_parse(bytes.data(), bytes.size(), lnk)) {
+            if (bytes.size() && tt_lnk_parse((const uint8_t *)bytes.data(), bytes.size(), lnk)) {
                 std::u16string tgt((const char16_t *)lnk.path.c_str());
                 if (tgt.empty() && !lnk.env_target.empty()) {
                     typedef DWORD (WINAPI *ees_t)(LPCWSTR, LPWSTR, DWORD);
@@ -2430,7 +2432,8 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
     if (!unk || r != nullptr || !tt_probe_com_slots(unk, { 0 }, false)) return E_INVALIDARG_;
     IForegroundTransfer_ *ft = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = unk->QueryInterface(IID_IForegroundTransfer_, (void **)&ft); }
+    GUID iid_ft = IID_IForegroundTransfer_;
+    { tt::AppCall app; hr = unk->QueryInterface(iid_ft, (void **)&ft); }
     if (hr >= 0 && ft) {
         if (!tt_probe_com_slots(ft, { 3 }, false)) { tt::com_release_safe(ft); return E_INVALIDARG_; }
         tt::UnwindUndo ft_undo(static_cast<void *>(ft), [](void *p) { tt::com_release_safe(static_cast<IForegroundTransfer_ *>(p)); });
@@ -2602,6 +2605,10 @@ struct AgileRef final : IAgileReference_ {
         GUID local_iid = *piid;
         long cur_apt = tt_com_apartment();
         if (cur_apt < 0) return (HRESULT)0x800401F0; /* CO_E_NOTINITIALIZED */
+        tt_undo_left();
+        tt::CallRefs refs;
+        AddRef();
+        refs.hold(this);
         if (is_agile) {
             if (!obj || !tt_probe_com_slots(obj, { 0 }, false)) return E_FAIL;
             tt::AppCall app;
@@ -2616,12 +2623,8 @@ struct AgileRef final : IAgileReference_ {
             return obj->QueryInterface(local_iid, out);
         }
 
-        tt_undo_left();
         IStream_ *clone = nullptr;
         bool need_marshal = false;
-        tt::CallRefs refs;
-        AddRef();
-        refs.hold(this);
         tt::UnwindUndo marshal_undo(nullptr, unwind_marshaling, /*at_end=*/true);
         {
             tt::ScopedLock l(mu);
@@ -2687,8 +2690,9 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
     void *no_marshal = nullptr;
     HRESULT nm_hr;
     {
+        GUID iid_nm = IID_INoMarshal_s;
         tt::AppCall app;
-        nm_hr = unk->QueryInterface(IID_INoMarshal_s, &no_marshal);
+        nm_hr = unk->QueryInterface(iid_nm, &no_marshal);
     }
     if (nm_hr >= 0 && no_marshal) {
         tt::com_release_safe(static_cast<tt::IUnknown *>(no_marshal));
@@ -2698,8 +2702,9 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
     void *agile_p = nullptr;
     HRESULT ag_hr;
     {
+        GUID iid_ag = IID_IAgileObject_s;
         tt::AppCall app;
-        ag_hr = unk->QueryInterface(IID_IAgileObject_s, &agile_p);
+        ag_hr = unk->QueryInterface(iid_ag, &agile_p);
     }
     if (ag_hr >= 0 && agile_p) {
         is_agile = true;
@@ -5157,13 +5162,8 @@ const AccTextEntry *state_entry_for_bit(DWORD bit)
 
 /* LresultFromObject / ObjectFromLresult: marshalled OBJREF bytes (cross-process via per-user dir,
  * with in-process fallback when runtime dir is unavailable). */
-struct AccLresEntry {
-    std::vector<uint8_t> data;
-    std::list<LRESULT>::iterator lru_it;
-};
 pthread_mutex_t acc_lres_lock = PTHREAD_MUTEX_INITIALIZER;
-std::list<LRESULT> acc_lres_lru;
-std::unordered_map<LRESULT, AccLresEntry> acc_lres_table;
+std::unordered_map<LRESULT, tt::TryBuf> acc_lres_table;
 uint32_t acc_lres_next = 0;
 
 std::string acc_lres_dir()
@@ -5958,7 +5958,7 @@ HRESULT WINAPI AccDAServiceProviderTearOff::QueryService(const GUID &guidService
     }
     IServiceProvider_acc *isp = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = in->QueryInterface(IID_IServiceProvider_acc, (void **)&isp); }
+    { GUID iid_sp = IID_IServiceProvider_acc; tt::AppCall app; qhr = in->QueryInterface(iid_sp, (void **)&isp); }
     if (qhr == S_OK && isp) {
         if (!tt_probe_com_slots(isp, { 3 }, false)) { tt::com_release_safe(isp); return E_INVALIDARG_; }
         tt::UnwindUndo isp_undo(static_cast<void *>(isp), [](void *p) { tt::com_release_safe(static_cast<IServiceProvider_acc *>(p)); });
@@ -6187,13 +6187,25 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
 
     uint64_t end_pos = 0;
     hr = stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &end_pos);
-    if (hr < 0 || end_pos == 0 || end_pos > (1u << 20)) return (LRESULT)(hr < 0 ? hr : E_FAIL);
-    std::vector<uint8_t> bytes((size_t)end_pos);
+    if (hr < 0 || end_pos == 0) return (LRESULT)(hr < 0 ? hr : E_FAIL);
+    tt::TryBuf bytes;
     stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-    ULONG got = 0;
-    hr = stm->Read(bytes.data(), (ULONG)bytes.size(), &got);
+    uint8_t *chunk = new (std::nothrow) uint8_t[65536];
+    if (!chunk) { refs.undo(stm); return (LRESULT)E_OUTOFMEMORY; }
+    uint64_t left = end_pos;
+    hr = S_OK;
+    while (left > 0) {
+        ULONG want = (ULONG)std::min<uint64_t>(left, 65536u);
+        ULONG got = 0;
+        hr = stm->Read(chunk, want, &got);
+        if (hr < 0 || got == 0) { if (hr >= 0) hr = E_FAIL; break; }
+        if (got > want) got = want;
+        if (!bytes.append(chunk, got)) { hr = E_OUTOFMEMORY; break; }
+        left -= got;
+    }
+    delete[] chunk;
     refs.undo(stm);
-    if (hr < 0 || got != bytes.size()) return (LRESULT)(hr < 0 ? hr : E_FAIL);
+    if (hr < 0 || bytes.size() != end_pos) return (LRESULT)(hr < 0 ? hr : E_FAIL);
 
     uint32_t tok = 0;
     std::string dir = acc_lres_dir();
@@ -6209,13 +6221,7 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
             int fd;
             do { fd = open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); } while (fd < 0 && errno == EINTR);
             if (fd >= 0) {
-                size_t off = 0;
-                bool ok = true;
-                while (off < bytes.size()) {
-                    ssize_t w = write(fd, bytes.data() + off, bytes.size() - off);
-                    if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
-                    off += (size_t)w;
-                }
+                bool ok = tt_write_all_fd(fd, bytes.data(), bytes.size());
                 close(fd);
                 if (ok) { tok = cand; break; }
                 unlink(p.c_str());
@@ -6225,12 +6231,7 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
         }
         if (dir.empty()) {
             if (!acc_lres_table.count((LRESULT)cand)) {
-                if (acc_lres_table.size() >= 4096 && !acc_lres_lru.empty()) {
-                    acc_lres_table.erase(acc_lres_lru.front());
-                    acc_lres_lru.pop_front();
-                }
-                acc_lres_lru.push_back((LRESULT)cand);
-                acc_lres_table.emplace((LRESULT)cand, AccLresEntry{ std::move(bytes), std::prev(acc_lres_lru.end()) });
+                acc_lres_table.emplace((LRESULT)cand, std::move(bytes));
                 tok = cand;
                 break;
             }
@@ -6249,13 +6250,12 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     if (lResult < 0) return (HRESULT)lResult;
     if (lResult == 0 || lResult > 0x7FFFFFFFL) return E_FAIL;
 
-    std::vector<uint8_t> bytes;
+    tt::TryBuf bytes;
     bool found = false;
     pthread_mutex_lock(&acc_lres_lock);
     auto it = acc_lres_table.find(lResult);
     if (it != acc_lres_table.end()) {
-        bytes = std::move(it->second.data);
-        acc_lres_lru.erase(it->second.lru_it);
+        bytes = std::move(it->second);
         acc_lres_table.erase(it);
         found = true;
     }
@@ -6269,15 +6269,25 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
             int fd = tt_open_regular_ro(p.c_str(), &st, /*nofollow=*/true);
             if (fd >= 0) {
                 unlink(p.c_str());
-                if (st.st_size > 0 && st.st_size <= (1 << 20)) {
-                    bytes.resize((size_t)st.st_size);
-                    if (tt_read_all_fd(fd, bytes.data(), bytes.size())) found = true;
+                if (st.st_size > 0) {
+                    uint8_t *chunk = new (std::nothrow) uint8_t[65536];
+                    if (chunk) {
+                        bool ok = true;
+                        for (;;) {
+                            ssize_t r = tt_read_some_fd(fd, chunk, 65536);
+                            if (r < 0) { ok = false; break; }
+                            if (r == 0) break;
+                            if (!bytes.append(chunk, (size_t)r)) { ok = false; break; }
+                        }
+                        delete[] chunk;
+                        if (ok && bytes.size() > 0) found = true;
+                    }
                 }
                 close(fd);
             }
         }
     }
-    if (!found || bytes.empty()) return E_FAIL;
+    if (!found || !bytes.size()) return E_FAIL;
 
     typedef HRESULT (WINAPI *csh_t)(HANDLE, BOOL, IStream_acc **);
     typedef HRESULT (WINAPI *cui_t)(IStream_acc *, const GUID *, void **);
@@ -6290,12 +6300,18 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     HRESULT hr = pCsh(nullptr, TRUE, &stm);
     if (hr < 0 || !stm) return hr < 0 ? hr : E_OUTOFMEMORY;
 
-    ULONG written = 0;
-    size_t want_bytes = bytes.size();
-    hr = stm->Write(bytes.data(), (ULONG)want_bytes, &written);
-    std::vector<uint8_t>().swap(bytes);   /* free buffer before guest COM unmarshal may unwind */
+    size_t want_bytes = bytes.size(), off = 0;
+    hr = S_OK;
+    while (off < want_bytes) {
+        ULONG step = (ULONG)std::min<size_t>(want_bytes - off, 0x7FFFFFFFu);
+        ULONG written = 0;
+        hr = stm->Write(bytes.data() + off, step, &written);
+        if (hr < 0 || written != step) { if (hr >= 0) hr = E_FAIL; break; }
+        off += written;
+    }
+    bytes = tt::TryBuf();   /* free buffer before guest COM unmarshal may unwind */
     tt::UnwindUndo stm_undo(stm, acc_com_rel);
-    if (hr >= 0 && written == want_bytes) {
+    if (hr >= 0 && off == want_bytes) {
         stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
         GUID iid = {};
         memcpy(&iid, riid, sizeof iid);
@@ -6444,8 +6460,9 @@ static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD 
         IAccessible_acc *child_acc = nullptr;
         HRESULT qhr = E_NOINTERFACE;
         if (tt_probe_com_slots(child, { 0 }, false)) {
+            GUID iid_acc = IID_IAccessible_acc;
             tt::AppCall app;
-            qhr = child->QueryInterface(IID_IAccessible_acc, (void **)&child_acc);
+            qhr = child->QueryInterface(iid_acc, (void **)&child_acc);
         }
         if (qhr >= 0 && child_acc) refs.hold(child_acc, acc_com_rel);
         refs.undo(child);
@@ -6520,7 +6537,7 @@ static WINAPI HRESULT tt_AccessibleObjectFromPoint(POINT ptScreen, IAccessible_a
                 return E_FAIL;
             }
             refs.hold(hit.pdispVal, acc_com_rel);
-            { tt::AppCall app; hr = static_cast<tt::IUnknown *>(hit.pdispVal)->QueryInterface(IID_IAccessible_acc, (void **)&next); }
+            { GUID iid_acc = IID_IAccessible_acc; tt::AppCall app; hr = static_cast<tt::IUnknown *>(hit.pdispVal)->QueryInterface(iid_acc, (void **)&next); }
             if (hr >= 0 && next) refs.hold(next, acc_com_rel);
             refs.undo(hit.pdispVal);
             if (hr < 0 || !next) return hr < 0 ? hr : E_FAIL;
@@ -6560,7 +6577,7 @@ static WINAPI HRESULT tt_AccessibleChildren(IAccessible_acc *paccContainer, LONG
     /* Prefer IEnumVARIANT when the IAccessible container exposes it (Chromium/WinForms/MSAA). */
     IEnumVARIANT_acc *ev = nullptr;
     HRESULT qhr = E_NOINTERFACE;
-    { tt::AppCall app; qhr = paccContainer->QueryInterface(IID_IEnumVARIANT_acc, (void **)&ev); }
+    { GUID iid_ev = IID_IEnumVARIANT_acc; tt::AppCall app; qhr = paccContainer->QueryInterface(iid_ev, (void **)&ev); }
     if (qhr == S_OK && ev) {
         if (cChildren == 0) {
             tt::com_release_safe(ev);
@@ -6642,7 +6659,7 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
     for (int depth = 0; depth < 64; depth++) {
         IOleWindow_acc *ow = nullptr;
         HRESULT qhr = E_NOINTERFACE;
-        { tt::AppCall app; qhr = cur->QueryInterface(IID_IOleWindow_acc, (void **)&ow); }
+        { GUID iid_ow = IID_IOleWindow_acc; tt::AppCall app; qhr = cur->QueryInterface(iid_ow, (void **)&ow); }
         if (qhr == S_OK && ow) {
             if (tt_probe_com_slots(ow, { 3 }, false)) {
                 refs.hold(ow, acc_com_rel);
@@ -6691,7 +6708,7 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
             return (hr == S_OK) ? S_FALSE : hr;
         }
         if (!tt_probe_com_slots(parent_disp, { 0 }, false)) return E_FAIL;
-        { tt::AppCall app; hr = parent_disp->QueryInterface(IID_IAccessible_acc, (void **)&cur); }
+        { GUID iid_acc = IID_IAccessible_acc; tt::AppCall app; hr = parent_disp->QueryInterface(iid_acc, (void **)&cur); }
         if (hr >= 0 && cur) refs.hold(cur, acc_com_rel);
         refs.undo(parent_disp);
         if (hr < 0 || !cur) return hr < 0 ? hr : E_FAIL;
@@ -7176,7 +7193,7 @@ static WINAPI HRESULT tt_AssocGetDetailsOfPropKey(void *psf, const void *pidl, c
     static constexpr GUID kIID_IShellFolder2 = { 0x93f2f68c, 0x1d1b, 0x11d3, { 0xa3, 0x0e, 0x00, 0xc0, 0x4f, 0x79, 0xab, 0xd1 } };
     shell_ext_com::ISF2_se *sf2 = nullptr;
     HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall app; hr = ((tt::IUnknown *)psf)->QueryInterface(kIID_IShellFolder2, (void **)&sf2); }
+    { GUID iid_sf2 = kIID_IShellFolder2; tt::AppCall app; hr = ((tt::IUnknown *)psf)->QueryInterface(iid_sf2, (void **)&sf2); }
     if (hr < 0 || !sf2) return hr < 0 ? hr : E_NOINTERFACE;
     if (!tt_probe_com_iface(sf2, 18, true)) {
         if (tt_probe_com_iface(sf2, 3, true)) { tt::AppCall app; sf2->Release(); }

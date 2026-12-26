@@ -470,11 +470,11 @@ static void test_shell32_pidl_lru(void)
     HRESULT hr = pGet(&item, &pk, &out);
     CHECK(SUCCEEDED(hr) && out.vt == VT_UI4 && out.ulVal == 1150, "recent temp prop lost: hr=0x%08lx vt=%u val=%lu", (unsigned long)hr, out.vt, (unsigned long)out.ulVal);
 
-    /* Oldest entry (0) must have been evicted by the 1024-entry LRU cap */
+    /* Oldest entry (0) must be retained (no artificial 1024-entry eviction cap) */
     swprintf(item.path, 64, L"C:\\w1408_tmp_%d", 0);
     memset(&out, 0, sizeof(out));
     hr = pGet(&item, &pk, &out);
-    CHECK(SUCCEEDED(hr) && out.vt == VT_EMPTY, "oldest temp prop not evicted: vt=%u val=%lu", out.vt, (unsigned long)out.ulVal);
+    CHECK(SUCCEEDED(hr) && out.vt == VT_UI4 && out.ulVal == 1, "oldest temp prop lost: hr=0x%08lx vt=%u val=%lu", (unsigned long)hr, out.vt, (unsigned long)out.ulVal);
 }
 
 /* ================================================================== 6. rpcrt4_ext side-table churn */

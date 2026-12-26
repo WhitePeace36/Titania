@@ -33,8 +33,6 @@
 
 namespace {
 
-static constexpr size_t PIDL_MAX_BYTES = 65536;
-
 void *sh_alloc_mem(size_t n) { return tt_CoTaskMemAlloc(n); }
 void sh_free_mem(void *p) { if (p) tt_CoTaskMemFree(p); }
 void rel_com_safe(void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); }
@@ -113,10 +111,14 @@ wstr full_path_w(const WCHAR *path)
     WCHAR stack_buf[1024];
     DWORD n = fn(path, 1024, stack_buf, nullptr);
     if (n > 0 && n < 1024) return wstr(stack_buf, n);
-    if (n >= 1024 && n <= 32760) {
-        std::vector<WCHAR> dyn(n + 1, 0);
-        DWORD n2 = fn(path, n + 1, dyn.data(), nullptr);
-        if (n2 > 0 && n2 <= n) return wstr(dyn.data(), n2);
+    if (n >= 1024) {
+        WCHAR *dyn = new (std::nothrow) WCHAR[(size_t)n + 1];
+        if (dyn) {
+            DWORD n2 = fn(path, n + 1, dyn, nullptr);
+            wstr res = (n2 > 0 && n2 <= n) ? wstr(dyn, n2) : wstr(path);
+            delete[] dyn;
+            return res;
+        }
     }
     return wstr(path);
 }
@@ -207,14 +209,8 @@ public:
     ~TempPropRef() { if (b_) b_->unpin(); }
 };
 pthread_mutex_t temp_props_lock = PTHREAD_MUTEX_INITIALIZER;
-constexpr size_t TEMP_PROPS_MAX = 1024;
-std::list<std::string> temp_props_lru;
-struct TempPropEntry {
-    TempPropBox *box;
-    std::list<std::string>::iterator lru_it;
-};
 /* Raw TempPropBox* values so process exit never runs COM Release() from a global destructor. */
-std::unordered_map<std::string, TempPropEntry> temp_props_by_path;
+std::unordered_map<std::string, TempPropBox *> temp_props_by_path;
 
 std::string temp_prop_key(const wstr &path)
 {
@@ -231,8 +227,7 @@ IPropertyStore_s32 *get_or_create_temp_prop_store(const wstr &path, bool create)
         tt::ScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it != temp_props_by_path.end()) {
-            temp_props_lru.splice(temp_props_lru.begin(), temp_props_lru, it->second.lru_it);
-            hit = it->second.box;
+            hit = it->second;
             hit->pin();
         }
     }
@@ -251,29 +246,17 @@ IPropertyStore_s32 *get_or_create_temp_prop_store(const wstr &path, bool create)
     TempPropBox *nb = new (std::nothrow) TempPropBox(ps);
     if (!nb) { ps->Release(); ps->Release(); return nullptr; }
     TempPropBox *win = nullptr;
-    std::vector<TempPropBox *> evicted;
     {
         tt::ScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it != temp_props_by_path.end()) {
-            temp_props_lru.splice(temp_props_lru.begin(), temp_props_lru, it->second.lru_it);
-            win = it->second.box;
+            win = it->second;
             win->pin();
         } else {
-            while (temp_props_by_path.size() >= TEMP_PROPS_MAX && !temp_props_lru.empty()) {
-                auto oit = temp_props_by_path.find(temp_props_lru.back());
-                if (oit != temp_props_by_path.end()) {
-                    evicted.push_back(oit->second.box);
-                    temp_props_by_path.erase(oit);
-                }
-                temp_props_lru.pop_back();
-            }
-            temp_props_lru.push_front(key);
-            temp_props_by_path.emplace(std::move(key), TempPropEntry{ nb, temp_props_lru.begin() });
+            temp_props_by_path.emplace(std::move(key), nb);
             nb = nullptr;
         }
     }
-    for (TempPropBox *ev : evicted) ev->unpin();
     if (!win) return ps;
     if (nb) nb->unpin();
     ps->Release();
@@ -1675,21 +1658,31 @@ public:
             return hr;
         }
         if (gb == BHID_DataObject_s32 && !items_.empty()) {
-            std::vector<void *> raw_pidls;
+            tt::CallRefs refs;
+            AddRef();
+            refs.hold(this);
+            auto *raw_pidls = new (std::nothrow) std::vector<void *>();
+            if (!raw_pidls) return E_OUTOFMEMORY;
+            refs.hold(raw_pidls, [](void *p) {
+                auto *v = static_cast<std::vector<void *> *>(p);
+                for (void *q : *v) sh_free_mem(q);
+                delete v;
+            });
             for (auto *it : items_) {
                 void *pidl = nullptr;
-                if (it && tt_SHGetIDListFromObject(it, &pidl) >= 0 && pidl) raw_pidls.push_back(pidl);
+                if (it && tt_SHGetIDListFromObject(it, &pidl) >= 0 && pidl) raw_pidls->push_back(pidl);
             }
-            if (!raw_pidls.empty()) {
+            if (!raw_pidls->empty()) {
                 auto scdo = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void *const *, void *, const GUID *, void **);
                 tt_shell::Pidl desk = tt_shell::pidl_desktop();
-                HRESULT hr = scdo ? scdo(desk.data(), (UINT)raw_pidls.size(), raw_pidls.data(), nullptr, &gr, ppv) : E_FAIL;
-                for (void *p : raw_pidls) sh_free_mem(p);
-                return hr;
+                return scdo ? scdo(desk.data(), (UINT)raw_pidls->size(), raw_pidls->data(), nullptr, &gr, ppv) : E_FAIL;
             }
         }
         if (items_.size() == 1 && items_[0]) {
             if (!tt_probe_com_iface(items_[0], 4, true)) return E_FAIL;
+            tt::CallRefs refs;
+            AddRef();
+            refs.hold(this);
             tt::AppCall app;
             return items_[0]->BindToHandler(pbc, gb, gr, ppv);
         }
@@ -3127,7 +3120,6 @@ static WINAPI HRESULT tt_SHCreateShellItemArray(const void *pidlParent, IShellFo
     *ppsiItemArray = nullptr;
     if (!pidlParent && !psf) return E_POINTER;
     if (!ppidl || !cidl) return E_INVALIDARG;
-    if (cidl > (1u << 20)) return E_OUTOFMEMORY;
     size_t arr_bytes = 0;
     if (!tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(ppidl, arr_bytes)) return E_INVALIDARG;
 
@@ -3173,12 +3165,11 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromIDLists(UINT cidl, const void
     if (!ppsiItemArray || !tt_shell::can_write(ppsiItemArray, sizeof(*ppsiItemArray))) return E_POINTER;
     *ppsiItemArray = nullptr;
     if (!cidl || !rgpidl) return E_INVALIDARG;
-    if (cidl > (1u << 20)) return E_OUTOFMEMORY;
     size_t arr_bytes = 0;
     if (!tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(rgpidl, arr_bytes)) return E_INVALIDARG;
     if (!rgpidl[0]) return E_OUTOFMEMORY;
     std::vector<IShellItem_s32 *> items;
-    items.reserve(cidl);
+    items.reserve(std::min<UINT>(cidl, 64u));
     HRESULT hr = S_OK;
     const tt_shell::Pidl desktop = tt_shell::pidl_desktop();
     for (UINT i = 0; i < cidl; i++) {
