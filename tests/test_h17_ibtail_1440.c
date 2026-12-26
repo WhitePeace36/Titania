@@ -133,15 +133,18 @@ typedef struct {
     LONG refs;
     int rc_calls;
     int bad_mt_ptr;
+    int bad_qi_ptr;
     int raise_on_rc;
 } MockDsPin;
 
 static HRESULT WINAPI mds_qi(IPin *This, REFIID riid, void **ppv)
 {
+    MockDsPin *m = (MockDsPin *)This;
+    if (!is_guest_addr(riid)) m->bad_qi_ptr++;
     if (!ppv) return E_POINTER;
     *ppv = NULL;
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IPin)) {
-        InterlockedIncrement(&((MockDsPin *)This)->refs);
+        InterlockedIncrement(&m->refs);
         *ppv = This;
         return S_OK;
     }
@@ -238,9 +241,9 @@ static void test_dshow_base_try_connect(void)
 
             hr = IPin_Connect(out_pin, &mp.iface, &mt);
             CHECK(SUCCEEDED(hr), "OutputPin::Connect hr=0x%08lx", (unsigned long)hr);
-            CHECK(mp.rc_calls == 1 && mp.bad_mt_ptr == 0,
-                  "SIB-H17IB-2: ReceiveConnection mt_arg in guest range (calls=%d bad=%d)",
-                  mp.rc_calls, mp.bad_mt_ptr);
+            CHECK(mp.rc_calls == 1 && mp.bad_mt_ptr == 0 && mp.bad_qi_ptr == 0,
+                  "SIB-H17IB-2: ReceiveConnection mt_arg/riid in guest range (calls=%d bad_mt=%d bad_qi=%d)",
+                  mp.rc_calls, mp.bad_mt_ptr, mp.bad_qi_ptr);
             IPin_Disconnect(out_pin);
             CHECK(mp.refs == 1, "MockDsPin refs after Disconnect=%ld", (long)mp.refs);
 
@@ -493,6 +496,8 @@ static void test_wmi_refresher(void)
 typedef struct {
     IWICMetadataReader iface;
     LONG refs;
+    int qi_calls;
+    int bad_qi_ptr;
     int fmt_calls;
     int bad_fmt_ptr;
     int val_calls;
@@ -503,10 +508,13 @@ typedef struct {
 
 static HRESULT WINAPI mwr_qi(IWICMetadataReader *This, REFIID riid, void **ppv)
 {
+    MockWicReader *m = (MockWicReader *)This;
+    m->qi_calls++;
+    if (!is_guest_addr(riid)) m->bad_qi_ptr++;
     if (!ppv) return E_POINTER;
     *ppv = NULL;
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IWICMetadataReader)) {
-        InterlockedIncrement(&((MockWicReader *)This)->refs);
+        InterlockedIncrement(&m->refs);
         *ppv = This;
         return S_OK;
     }
@@ -620,8 +628,9 @@ static void test_wic_meta(void)
     IWICMetadataWriter *mw = NULL;
     hr = IWICComponentFactory_CreateMetadataWriterFromReader(cf, &mr.iface, NULL, &mw);
     CHECK(SUCCEEDED(hr) && mw != NULL, "CreateMetadataWriterFromReader hr=0x%08lx", (unsigned long)hr);
-    CHECK(mr.val_calls == 1 && mr.bad_val_ptr == 0,
-          "SIB-H17IB-4: GetValueByIndex PvTriple in guest range (calls=%d bad=%d)", mr.val_calls, mr.bad_val_ptr);
+    CHECK(mr.val_calls == 1 && mr.bad_val_ptr == 0 && mr.qi_calls >= 1 && mr.bad_qi_ptr == 0,
+          "SIB-H17IB-4: GetValueByIndex PvTriple & StreamProvider QI in guest range (vals=%d bad_v=%d qi=%d bad_q=%d)",
+          mr.val_calls, mr.bad_val_ptr, mr.qi_calls, mr.bad_qi_ptr);
     if (mw) {
         UINT cnt = 0;
         IWICMetadataWriter_GetCount(mw, &cnt);

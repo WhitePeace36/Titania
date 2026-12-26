@@ -248,7 +248,8 @@ static IWICMetadataReader_ *as_reader(const PROPVARIANT &v)
     if (v.vt != VT_UNKNOWN || !v.punkVal || !tt_probe_com_iface(v.punkVal, 3, true)) return nullptr;
     IWICMetadataReader_ *r = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IWICMetadataReader, (void **)&r); }
+    GUID iid = IID_IWICMetadataReader;
+    { tt::AppCall app; hr = ((tt::IUnknown *)v.punkVal)->QueryInterface(iid, (void **)&r); }
     if (hr != S_OK || !r) return nullptr;
     if (!tt_probe_com_slots(r, { 3, 5, 6, 7 })) { tt::com_release_safe(r); return nullptr; }
     return r;   /* caller owns the QueryInterface reference */
@@ -259,7 +260,8 @@ static IWICMetadataWriter_ *as_writer(const PROPVARIANT &v)
     if (v.vt != VT_UNKNOWN || !v.punkVal || !tt_probe_com_iface(v.punkVal, 3, true)) return nullptr;
     IWICMetadataWriter_ *w = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IWICMetadataWriter, (void **)&w); }
+    GUID iid = IID_IWICMetadataWriter;
+    { tt::AppCall app; hr = ((tt::IUnknown *)v.punkVal)->QueryInterface(iid, (void **)&w); }
     if (hr != S_OK || !w) return nullptr;
     if (!tt_probe_com_slots(w, { 3, 5, 6, 7, 9, 11 })) { tt::com_release_safe(w); return nullptr; }
     return w;
@@ -3059,7 +3061,8 @@ static HRESULT wic_create_metadata_writer_from_reader_depth(IWICMetadataReader_ 
     if (fmt != GUID_MetadataFormatUnknown) mr->fmt = fmt;
     IWICStreamProvider_ *sp = nullptr;
     HRESULT qhr;
-    { tt::AppCall app; qhr = r->QueryInterface(IID_IWICStreamProvider, (void **)&sp); }
+    GUID iid_sp = IID_IWICStreamProvider;
+    { tt::AppCall app; qhr = r->QueryInterface(iid_sp, (void **)&sp); }
     if (SUCCEEDED(qhr) && sp) {
         tt::UnwindUndo sp_undo(sp, [](void *x) { tt::com_release_safe((IWICStreamProvider_ *)x); });
         if (tt_probe_com_slots(sp, { 3, 4, 5 })) {
