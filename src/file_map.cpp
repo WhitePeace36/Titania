@@ -610,7 +610,7 @@ static DWORD prot_to_section_access(DWORD prot)
     if (page == 0x20u || page == 0x40u || page == 0x80u) r |= 0x8u; /* SECTION_MAP_EXECUTE */
     return r | TT_ACCESS_TRACKED_;
 }
-static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size, DWORD prot, void *sa, DWORD access, bool from_cfm, DWORD raw_access, DWORD refused)
+static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size, DWORD prot, const void *sa, DWORD access, bool from_cfm, DWORD raw_access, DWORD refused)
 {
     extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
     extern bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err, const void *sa);
@@ -664,8 +664,13 @@ DWORD tt_file_section_size_error(uint64_t size)
 }
 static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name, DWORD access, bool from_cfm = false, DWORD raw_access = 0)
 {
-    const DWORD refused = tt_sa_check(sa);   /* not 0 below: only a section that exists is opened */
-    if (refused && !(name && *name && tt_sa_refuses_new(refused, sa))) { tt_set_last_error(refused); return NULL; }
+    tt_sa_copy sa_own;
+    const void *csa = sa;
+    const DWORD refused = sa_own.check(csa);   /* not 0 below: only a section that exists is opened */
+    if (refused) {
+        if (!(name && *name && tt_sa_refuses_new(refused, csa))) { tt_set_last_error(refused); return NULL; }
+        if (csa) csa = &sa_own.own;   /* keep snapshotted bInheritHandle; refused SD is never applied to a new object */
+    }
     if (((access | raw_access) & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
         return NULL;
@@ -711,7 +716,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
             DWORD err = 0;
             char *pn = tt_pns_translate(name, &err);
             if (err) { close(ifd); tt_set_last_error(err); return NULL; }
-            HANDLE h = named_section(pn ? pn : name, pn, ifd, req_sz ? req_sz : img_aligned, prot, sa, access, from_cfm, raw_access, refused);
+            HANDLE h = named_section(pn ? pn : name, pn, ifd, req_sz ? req_sz : img_aligned, prot, csa, access, from_cfm, raw_access, refused);
             close(ifd);
             return h;
         }
@@ -719,9 +724,9 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (!o) { close(ifd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         o->u.mapping.fd = ifd; o->u.mapping.size = req_sz ? req_sz : img_aligned; o->u.mapping.prot = prot;
         file_map_track(o, ifd, prot);
-        tt_object_created(o, sa);
+        tt_object_created(o, csa);
         tt_set_last_error(0);
-        HANDLE h = alloc_handle_sa_access(o, sa, access);
+        HANDLE h = alloc_handle_sa_access(o, csa, access);
         if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* handle table full: no leak */
         return h;
     }
@@ -742,7 +747,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
      * committed too: its commit state is not shared with the other processes (kernel32_vm.cpp rsec) */
     if (file != INVALID_HANDLE_VALUE && !(prot & S_RESERVE)) prot |= S_COMMIT;   /* kept for a MEM_RESERVE view's VirtualQuery */
     if (file != INVALID_HANDLE_VALUE) prot &= ~(DWORD)S_RESERVE;
-    if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa, access, from_cfm, raw_access, refused);   /* shared with other processes */
+    if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, csa, access, from_cfm, raw_access, refused);   /* shared with other processes */
     if (file == INVALID_HANDLE_VALUE) {
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); free(pn); return NULL; }
         unsigned mfd_flags = MFD_CLOEXEC | ((prot & 0xFFu) >= 0x20u ? MFD_EXEC : MFD_NOEXEC_SEAL);
@@ -801,7 +806,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         }
     }
     if (nm) {   /* a named section of the file: other processes reach the same file (shobj.cpp) */
-        HANDLE h = named_section(nm, pn, fd, size, prot, sa, access, from_cfm, raw_access, refused);
+        HANDLE h = named_section(nm, pn, fd, size, prot, csa, access, from_cfm, raw_access, refused);
         close(fd);
         return h;
     }
@@ -812,9 +817,9 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     /* a SEC_RESERVE section's commit state lives as long as the object (kernel32_vm.cpp; no memory for it: views
      * come out committed, as before) */
     if (prot & S_RESERVE) o->u.mapping.rsec = tt_memory_section_new(size);
-    tt_object_created(o, sa);
+    tt_object_created(o, csa);
     tt_set_last_error(0);
-    HANDLE h = alloc_handle_sa_access(o, sa, access);
+    HANDLE h = alloc_handle_sa_access(o, csa, access);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* handle table full: no leak */
     return h;
 }
@@ -874,28 +879,37 @@ HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name)
     free(u);
     return h;
 }
+static bool probe_wname_u8(LPCWSTR n, char **out_u8, size_t *out_len, DWORD fault_err)
+{
+    *out_u8 = NULL;
+    *out_len = 0;
+    if (!n) return true;
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(n, 32768, &len)) { tt_set_last_error(fault_err); return false; }
+    WCHAR sbuf[260];
+    WCHAR *snap = sbuf;
+    if (len + 1 > sizeof(sbuf) / sizeof(sbuf[0])) {
+        snap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
+        if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    }
+    if (len && !tt_peek_copy(snap, n, len * sizeof(WCHAR))) {
+        if (snap != sbuf) free(snap);
+        tt_set_last_error(fault_err);
+        return false;
+    }
+    snap[len] = 0;
+    char *u = tt_w2u(snap, (int)len);
+    if (snap != sbuf) free(snap);
+    if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    *out_u8 = u;
+    *out_len = len;
+    return true;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n)
 {
     char *a = NULL;
     size_t len = 0;
-    if (n) {
-        if (!tt_safe_cwcsnlen(n, 32768, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        WCHAR sbuf[260];
-        WCHAR *snap = sbuf;
-        if (len + 1 > sizeof(sbuf) / sizeof(sbuf[0])) {
-            snap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
-            if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        }
-        if (len && !tt_peek_copy(snap, n, len * sizeof(WCHAR))) {
-            if (snap != sbuf) free(snap);
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return NULL;
-        }
-        snap[len] = 0;
-        a = tt_w2u(snap, (int)len);
-        if (snap != sbuf) free(snap);
-        if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    }
+    if (!probe_wname_u8(n, &a, &len, ERROR_INVALID_PARAMETER)) return NULL;
     HANDLE h = u8_CreateFileMapping(f, sa, p, hi, lo, a); free(a);
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj("CreateFileMappingW", n, n ? len : (size_t)-1, 0, h, tt_get_last_error(), false, true, __builtin_return_address(0));
     return h;
@@ -1158,8 +1172,11 @@ static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
 }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n)
 {
-    char *u = n ? tt_w2u(n, -1) : NULL; HANDLE h = u8_OpenFileMapping(a, i, u); free(u);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj("OpenFileMappingW", n, (size_t)-1, a, h, tt_get_last_error(), false, false, __builtin_return_address(0));
+    char *u = NULL;
+    size_t len = 0;
+    if (!probe_wname_u8(n, &u, &len, ERROR_NOACCESS)) return NULL;
+    HANDLE h = u8_OpenFileMapping(a, i, u); free(u);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj("OpenFileMappingW", n, n ? len : (size_t)-1, a, h, tt_get_last_error(), false, false, __builtin_return_address(0));
     return h;
 }
 

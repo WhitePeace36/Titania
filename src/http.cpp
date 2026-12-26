@@ -1764,7 +1764,7 @@ void transfer_one(tt_http_req *r)
     x.seen_https = !strncasecmp(r->url.c_str(), "https:", 6);
     x.jar_enabled = r->cookies && !manual_ck;
     curl_slist *hl = nullptr;
-    bool has_ua = false, app_ck = false;
+    bool has_ua = false, has_ct = false, app_ck = false;
     bool use_prereq_ck = (x.jar_enabled || manual_ck) && sh && cu_version >= 0x075000;
     /* the session's cookies and the caller's (manual_ck) share one Cookie line (RFC 6265 5.4), without libcurl's
      * cookie engine: on_prereq makes it anew per hop so cookies never leak across redirects and
@@ -1801,6 +1801,7 @@ void transfer_one(tt_http_req *r)
         if (kv.second.empty()) line = kv.first + ";";
         hl = cu.slist_append(hl, line.c_str());
         if (ieq(kv.first, "User-Agent")) has_ua = true;
+        if (ieq(kv.first, "Content-Type")) has_ct = true;
     }
     if (use_prereq_ck) {
         x.prereq_ck = true;
@@ -1814,6 +1815,7 @@ void transfer_one(tt_http_req *r)
         /* shortcut: libcurl < 7.80 (no PREREQFUNCTION) gets a second Cookie line beside the jar's; drop once 7.80 is the floor */
         hl = cu.slist_append(hl, ("Cookie: " + lc).c_str());
     }
+    if (!has_ct) hl = cu.slist_append(hl, "Content-Type:");   /* suppress libcurl's default form-urlencoded on POST/PUT/PATCH */
     x.hl = hl = cu.slist_append(hl, "Expect:");   /* no 100-continue round trip */
     char errbuf[CURL_ERROR_SIZE] = "";
     std::string url = r->url, req_target;

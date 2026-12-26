@@ -1665,7 +1665,7 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
     }
     /* Ensure the shared rtnetlink monitor is active before any registering caller returns */
     if (dwNotifSource != WLAN_NOTIF_SRC_NONE) pthread_once(&listen_once, start_iphlp_listener);
-    if (pdwPrevNotifSource) *pdwPrevNotifSource = prev;
+    if (pdwPrevNotifSource && !tt_poke(pdwPrevNotifSource, prev)) return ERR_INVALID_PARAMETER_;
     return ERR_SUCCESS_;
 }
 

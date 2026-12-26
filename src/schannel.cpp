@@ -196,6 +196,10 @@ struct sch_ctx {
     nlmp_dir nl_out = {}, nl_in = {};
     std::u16string nt_user, nt_domain;
     uint8_t ntowf2[16] = {};             /* NTOWFv2: the response key of the explicit credentials */
+    ~sch_ctx() {
+        pthread_cond_destroy(&rev_cond);
+        pthread_mutex_destroy(&lock);
+    }
 };
 
 /* Process-wide SSL_CTX cache (keyed by (min_ver, max_ver)) sharing one initialized X509_STORE
@@ -520,8 +524,6 @@ static void ctx_destroy(sch_ctx *c)
     explicit_bzero(c->ntowf2, sizeof c->ntowf2);
     explicit_bzero(&c->nl_out, sizeof c->nl_out);
     explicit_bzero(&c->nl_in, sizeof c->nl_in);
-    pthread_cond_destroy(&c->rev_cond);
-    pthread_mutex_destroy(&c->lock);
     delete c;
 }
 
@@ -1895,7 +1897,6 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
         nc->cred_h = cr->handle;
         if (RAND_bytes(nc->sign_key, sizeof nc->sign_key) != 1) {
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
-            pthread_mutex_destroy(&nc->lock);
             delete nc;
             return SEC_E_INTERNAL_ERROR;
         }
@@ -1905,7 +1906,6 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
             if (nc->ssl) SSL_free(nc->ssl);
             BIO_free(nc->rb); BIO_free(nc->wb);
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
-            pthread_mutex_destroy(&nc->lock);
             delete nc;
             return SEC_E_INTERNAL_ERROR;
         }
@@ -2419,7 +2419,6 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         nc->no_reconnect = cr->no_reconnect || (cr->cert != nullptr);
         if (RAND_bytes(nc->sign_key, sizeof nc->sign_key) != 1) {
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
-            pthread_mutex_destroy(&nc->lock);
             delete nc;
             return SEC_E_INTERNAL_ERROR;
         }
@@ -2436,7 +2435,6 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             if (nc->ssl) SSL_free(nc->ssl);
             BIO_free(nc->rb); BIO_free(nc->wb);
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
-            pthread_mutex_destroy(&nc->lock);
             delete nc;
             return SEC_E_INTERNAL_ERROR;
         }
@@ -2447,7 +2445,6 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             (SSL_use_certificate(nc->ssl, cr->cert) != 1 || SSL_use_PrivateKey(nc->ssl, cr->pkey) != 1)) {
             SSL_free(nc->ssl);
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
-            pthread_mutex_destroy(&nc->lock);
             delete nc;
             return SEC_E_UNKNOWN_CREDENTIALS;
         }
@@ -2467,7 +2464,6 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             if (ssl_ex_idx >= 0) SSL_set_ex_data(nc->ssl, ssl_ex_idx, nullptr);
             SSL_free(nc->ssl);
             explicit_bzero(nc->sign_key, sizeof nc->sign_key);
-            pthread_mutex_destroy(&nc->lock);
             delete nc;
             return SEC_E_INTERNAL_ERROR;
         }
@@ -3699,7 +3695,7 @@ static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *
     DWORD tok = 0;
     memcpy(&tok, t->pvBuffer, sizeof tok);
     if (tok == 1 /* SCHANNEL_SHUTDOWN */) {
-        tt::ScopedLock l(c->lock);
+        CtxLock l(c.get());
         c->alert_pending = true;
         c->alert_level = 1;
         c->alert_desc = 0;
@@ -3708,7 +3704,7 @@ static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *
     if (tok == 2 /* SCHANNEL_ALERT */ && t->cbBuffer >= 12 && tt_mem_readable(t->pvBuffer, 12)) {
         DWORD vals[3];
         memcpy(vals, t->pvBuffer, sizeof vals);
-        tt::ScopedLock l(c->lock);
+        CtxLock l(c.get());
         c->alert_pending = true;
         c->alert_level = (uint8_t)vals[1];
         c->alert_desc = (uint8_t)vals[2];
@@ -4156,7 +4152,6 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
         if (c->ssl) SSL_free(c->ssl);
         BIO_free(c->rb); BIO_free(c->wb);
         explicit_bzero(c->sign_key, sizeof c->sign_key);
-        pthread_mutex_destroy(&c->lock);
         delete c;
         return SEC_E_INTERNAL_ERROR;
     }
@@ -4167,7 +4162,6 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
         if (ssl_ex_idx >= 0) SSL_set_ex_data(c->ssl, ssl_ex_idx, nullptr);
         SSL_free(c->ssl);
         explicit_bzero(c->sign_key, sizeof c->sign_key);
-        pthread_mutex_destroy(&c->lock);
         delete c;
         return SEC_E_INTERNAL_ERROR;
     }
@@ -4181,7 +4175,6 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
             if (ssl_ex_idx >= 0) SSL_set_ex_data(c->ssl, ssl_ex_idx, nullptr);
             SSL_free(c->ssl);
             explicit_bzero(c->sign_key, sizeof c->sign_key);
-            pthread_mutex_destroy(&c->lock);
             delete c;
             return SEC_E_INVALID_TOKEN;
         }

@@ -3284,6 +3284,8 @@ WINAPI void echo_apc(ULONG_PTR p)
     void *ctx = j->apc_ctx;
     auto iosb = j->iosb;
     delete j;
+    if (!tt_code_callable((const void *)apc)) return;
+    tt::AppCall app;
     apc(ctx, &iosb, 0);
 }
 void echo_apc_drop(ULONG_PTR p) { delete (echo_job *)p; }
@@ -3424,6 +3426,10 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         if (event) {
             ev_obj = tt_handle_get(event, TT_OBJ_EVENT);
             if (!ev_obj) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); trace_echo(0, 6); return 0; }
+        } else if (!tt_code_callable(apc)) {
+            tt_set_last_error(ERR_INVALID_PARAMETER);
+            trace_echo(0, ERR_INVALID_PARAMETER);
+            return 0;
         }
         echo_job *j = new (std::nothrow) echo_job();
         if (!j) { if (ev_obj) tt_object_release(ev_obj); tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0; }
@@ -3510,13 +3516,17 @@ static WINAPI DWORD tt_Icmp6ParseReplies(void *reply, DWORD size)
 static WINAPI BOOL tt_GetRTTAndHopCount(DWORD dst, ULONG *hops, ULONG max_hops, ULONG *rtt)
 {
     if (!hops || !rtt) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(hops, sizeof *hops) || !tt_mem_writable(rtt, sizeof *rtt)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (!max_hops) { tt_set_last_error(0); return FALSE; }
     echo_result e = do_echo(AF_INET, nullptr, v4addr(dst), "ping", 4, nullptr, 4000);
     if (e.status != IP_SUCCESS_) return FALSE;
     int start = e.ttl <= 64 ? 64 : e.ttl <= 128 ? 128 : 255;
     ULONG h = (ULONG)(start - e.ttl + 1);
     if (h > max_hops) return FALSE;
-    *hops = h; *rtt = e.rtt;
+    if (!tt_poke(hops, h) || !tt_poke(rtt, (ULONG)e.rtt)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 
@@ -5448,7 +5458,7 @@ static WINAPI DWORD tt_GetDnsSettings(DnsSettings_ *s)
         tt::ScopedLock l(g_iphlp_extra_lock);
         host = g_dns_cfg_host; dom = g_dns_cfg_domain; srch = g_dns_cfg_search; fl = g_dns_cfg_flags;
     }
-    if (host.empty()) { char hb[256] = {}; if (gethostname(hb, sizeof hb - 1) == 0) host = hb; }
+    if (host.empty()) host = tt_fp::dns_host_name();
     s->version = 1; s->flags = fl;
     s->hostname = host.empty() ? nullptr : iph_wdup_heap(host);
     s->domain = dom.empty() ? nullptr : iph_wdup_heap(dom);

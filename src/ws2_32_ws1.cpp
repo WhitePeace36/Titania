@@ -6,6 +6,7 @@
 #include "util/read_once.h"
 #include "util/svc_main.h"
 #include "util/unwind_undo.h"
+#include "fingerprint.h"
 #include "netlist.h"
 #include <deque>
 
@@ -993,16 +994,16 @@ static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags,
             l->results.push_back(r);
         }
     } else if ((tt_guid_eq(cls, &svcid_hostname) || tt_guid_eq(cls, &svcid_inet_hostaddrbyname) || tt_guid_eq(cls, &svcid_inet_hostaddrbyinetstring)) && (ns == NS_ALL || ns == NS_DNS)) {
-        char host[256] = "";
         std::string name = inst;
-        if (name.empty()) { gethostname(host, sizeof host); name = host; }
+        const bool is_own = name.empty();
+        if (is_own) name = tt_fp::dns_host_name();
         addrinfo h = {}, *res = nullptr;
         h.ai_family = AF_UNSPEC; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
         if (tt_guid_eq(cls, &svcid_inet_hostaddrbyinetstring)) h.ai_flags |= AI_NUMERICHOST;
         int g = host_getaddrinfo(name.c_str(), nullptr, &h, &res);
         if (g) { delete l; set_wsa(g == EAI_NONAME ? WSAHOST_NOT_FOUND : eai_to_wsa(g)); return SOCKET_ERROR; }
         rnr_result r; r.cls = *cls; r.ns = NS_DNS;
-        r.name = res->ai_canonname ? res->ai_canonname : name;
+        r.name = (!is_own && res->ai_canonname) ? res->ai_canonname : name;
         for (int pass = 0; pass < 2; pass++)
             for (addrinfo *a = res; a; a = a->ai_next) {
                 if ((a->ai_family == AF_INET) != !pass || (a->ai_family != AF_INET && a->ai_family != AF_INET6)) continue;

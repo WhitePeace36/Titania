@@ -15266,3 +15266,13 @@ src/ntdll_ldr.cpp                    ^test_h16e_core_1440\b
 src/fiber.cpp                        ^test_h16e_core_1440\b
 src/process_env.cpp                  ^test_h16e_core_1440\b
 tests/test_h16e_core_1440.c          ^test_h16e_core_1440\b
+src/http.cpp                         ^test_h16f_net_1440\b
+src/winhttp.cpp                      ^test_h16f_net_1440\b
+src/wininet.cpp                      ^test_h16f_net_1440\b
+src/schannel.cpp                     ^test_h16f_net_1440\b
+src/iphlpapi.cpp                     ^test_h16f_net_1440\b
+src/wlanapi.cpp                      ^test_h16f_net_1440\b
+src/ws2_32_afd.cpp                   ^test_h16f_net_1440\b
+src/ws2_32_ws1.cpp                   ^test_h16f_net_1440\b
+src/file_map.cpp                     ^test_h16f_net_1440\b
+tests/test_h16f_net_1440.c           ^test_h16f_net_1440\b

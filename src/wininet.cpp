@@ -1678,7 +1678,7 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
     if (n && !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h->kind == K_REQUEST && n > TT_HTTP_UPLOAD_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (n && !tt_mem_readable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *written = 0;
+    if (!tt_poke(written, (DWORD)0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h->kind == K_FTP_FILE) {
         pthread_mutex_lock(&h->mu);
         if (h->io_closing || h->data_closing || h->data_fd < 0 || !h->data_write) {
@@ -1695,7 +1695,7 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
         h->io_leave();
         pthread_mutex_unlock(&h->mu);
         if (!ok) { tt_set_last_error(ERROR_FTP_DROPPED); return FALSE; }
-        *written = n;
+        if (!tt_poke(written, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
@@ -1748,7 +1748,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
     href h = get(r);
     if (!h) return FALSE;
     if (!got || !tt_mem_writable(got, sizeof *got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *got = 0;
+    if (!tt_poke(got, (DWORD)0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!buf || (n && !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h->kind == K_FTP_FILE || h->kind == K_GOPHER_FILE) {
         pthread_mutex_lock(&h->mu);
@@ -1783,8 +1783,9 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         }
         if (k == 0) {
             ftp_close_data_unlocked(h.get(), false);
-        } else {
-            *got = (DWORD)k;
+        } else if (!tt_poke(got, (DWORD)k)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
         }
         return TRUE;
     }
@@ -1822,7 +1823,8 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         tt_http_err herr = tt_http_get_err(hp->req);
         bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED;
         DWORD dk = (k >= 0) ? (DWORD)k : 0;
-        if (!cancelled && k >= 0 && tt_mem_writable(got, sizeof *got)) *got = dk;
+        bool poke_ok = true;
+        if (!cancelled && k >= 0) poke_ok = tt_poke(got, dk);
 
         pthread_mutex_lock(&hp->mu);
         hp->io_leave();
@@ -1833,6 +1835,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             DWORD err = map_err(herr);
             return err ? err : (DWORD)ERROR_INVALID_PARAMETER;
         }
+        if (!poke_ok) return (DWORD)ERROR_INVALID_PARAMETER;
         if (hp->async && !__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE))
             notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
         return (DWORD)0;
@@ -1849,7 +1852,7 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
     if (h->kind == K_FTP_FILE || h->kind == K_GOPHER_FILE) {
         DWORD got = 0;
         BOOL ok = tt_InternetReadFile(r, buf, n, &got);
-        if (ok) b->dwBufferLength = got;
+        if (ok && !tt_poke(&b->dwBufferLength, got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return ok;
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
@@ -1980,14 +1983,15 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
         pthread_mutex_unlock(&h->mu);
         if (k <= 0) {
             if (k == 0 && !closing) ftp_close_data_unlocked(h.get(), false);
-            if (avail) *avail = 0;
             if (k < 0 || closing) {
+                if (avail) tt_poke(avail, (DWORD)0);
                 tt_set_last_error(h->kind == K_FTP_FILE ? ERROR_FTP_DROPPED : ERROR_GOPHER_DATA_ERROR);
                 return FALSE;
             }
+            if (avail && !tt_poke(avail, (DWORD)0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             return TRUE;
         }
-        if (avail) *avail = (DWORD)k;
+        if (avail && !tt_poke(avail, (DWORD)k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }

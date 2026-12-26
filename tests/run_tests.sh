@@ -7190,6 +7190,7 @@ run "test_hades_hid_1440 (Hades Bug #2 / SIB-HADES-HID-1..4 + H16J-13: unreadabl
 run "test_h16_marshal_1440 (Hunt-16 H16G-4/SIB-H16SP-12/H16G-21 Ole32StubBuffer/Ole32ProxyBuffer SEH, SelfPin, RO RPCOLEMESSAGE, CoGetMarshalSizeMax)" "TEST_H16_MARSHAL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_marshal_1440.exe
 run "test_h16h_sec_1440 (Hunt-16 P4B Security/Crypto/WMI/ETW: H16H-1..8, SIB-H16SA-19)" "TEST_H16H_SEC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16h_sec_1440.exe
 run "test_h16e_core_1440 (H16E-1..7 + SIB-H16SA-12: keyed_wait_slow UnwindUndo/heap waiter, RtlUpdateClonedSRWLock/CS, RtlRcu 2-epoch sync, guest heap allocs, i386 fiber reclaim, RtlGetPersistedStateLocation bounds/probes, tt_sa_copy TOCTOU)" "TEST_H16E_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16e_core_1440.exe
+run "test_h16f_net_1440 (Hunt-16 P3B Net/HTTP/TLS/Winsock/FileMap: H16F-2..3/5..8/12..14)" "TEST_H16F_NET_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16f_net_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -614,6 +614,26 @@ static NTSTATUS afd_get_events(tt_sock *s, HANDLE ev, void *out, ULONG outl, ULO
     if (info) *info = sizeof x;
     return 0;
 }
+/* Synchronous Winsock error -> AFD NTSTATUS when submit_recv_ov/submit_send_ov fails before touching ov->Internal */
+static NTSTATUS wsa_to_ntstatus(DWORD err)
+{
+    switch (err) {
+    case WSAENOTCONN:      return (NTSTATUS)0xC0000140;   /* STATUS_INVALID_CONNECTION */
+    case WSAENOTSOCK:      return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
+    case WSAEFAULT:        return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    case WSAEACCES:        return (NTSTATUS)0xC0000022;   /* STATUS_ACCESS_DENIED */
+    case WSAEADDRNOTAVAIL: return (NTSTATUS)0xC0000207;   /* STATUS_INVALID_ADDRESS_COMPONENT */
+    case WSAENOBUFS:       return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+    case WSAESHUTDOWN:     return (NTSTATUS)0xC00000B0;   /* STATUS_PIPE_DISCONNECTED */
+    case WSAEWOULDBLOCK:   return (NTSTATUS)0xC00000A3;   /* STATUS_DEVICE_NOT_READY */
+    case WSAECONNRESET:    return (NTSTATUS)0xC000020D;   /* STATUS_CONNECTION_RESET */
+    case WSAECONNABORTED:  return (NTSTATUS)0xC000013B;   /* STATUS_LOCAL_DISCONNECT */
+    case WSAEOPNOTSUPP:    return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
+    case WSAEMSGSIZE:      return (NTSTATUS)0xC0000206;   /* STATUS_INVALID_BUFFER_SIZE */
+    case WSAECONNREFUSED:  return (NTSTATUS)0xC0000236;   /* STATUS_CONNECTION_REFUSED */
+    default:               return STATUS_INVALID_PARAMETER;
+    }
+}
 /* NtDeviceIoControlFile on a socket or \Device\Afd; the buffers are probed. False: not AFD's */
 bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, void *iosb, ULONG code, void *in, ULONG inl,
                   void *out, ULONG outl, NTSTATUS *res)
@@ -669,7 +689,7 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
                                  : submit_send_ov(r.o.get(), r.s, x.bufs, x.n, fl | MSG_NOSIGNAL, nullptr, 0, nullptr, 0, (WSAOV *)&q->ov, nullptr, &n);
             err = k ? tt_get_last_error() : 0;
             st = k ? (NTSTATUS)q->ov.Internal : 0;
-            if (k && (!st || st == 0x103)) st = STATUS_INVALID_PARAMETER;
+            if (k && err != 997 && (!st || st == 0x103)) st = wsa_to_ntstatus(err);
             break;
         }
         case A_BIND: {
