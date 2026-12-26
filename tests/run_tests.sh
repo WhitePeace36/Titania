@@ -7239,6 +7239,7 @@ conns = []; end = time.time() + 25
 while time.time() < end and not os.path.exists(f\"{d}/done\"):
  if select.select([s], [], [], 0.01)[0]: c, _ = s.accept(); c.sendall(hdr); conns.append(c)
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" prlimit --core=1 ../titania test_h16_sib_mf_1440.exe; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
+run "test_h16_rodata_1440 (Hunt-16 H16K-17 GDI+ float clamp, SIB-H16CB-19 netprofm SelfPin, SIB-H16IO-19 ole32_ole1 post-AppCall writes, SIB-H16CB2-14/15 guest-staged rodata/buffers)" "TEST_H16_RODATA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h16_rodata_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -662,7 +662,10 @@ struct Paint {
             INT x = x0 + i;
             REAL t = (x + gsh) * gx + (y + gsh) * gy + g0;
             REAL f = t - floorf(t);
-            if (b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY) { if (((long)floorf(t)) & 1) f = 1 - f; }
+            if (b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY) {
+                REAL fl = floorf(t);
+                if (isfinite(fl) && fabsf(fl) < 33554432.f && (((long)fl) & 1)) f = 1 - f;
+            }
             else if (b->wrap == WrapModeClamp) f = t < 0 ? 0 : t > 1 ? 1 : t;
             if (!(f >= 0)) f = 0;   /* NaN (a degenerate transform) */
             UINT k = (UINT)(f * 1024 + 0.5f);
@@ -2450,7 +2453,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
         REAL cx = ra + off, cy = y + off;
         REAL u = cx * inv.m[0] + cy * inv.m[2] + inv.m[4], v = cx * inv.m[1] + cy * inv.m[3] + inv.m[5];
         for (INT x = ra; x < rb; x++, u += inv.m[0], v += inv.m[1]) {
-            if (u < u0 - (half ? 0.f : 1e-5f) || u >= u1 || v < v0 - (half ? 0.f : 1e-5f) || v >= v1) continue;
+            if (!(u >= u0 - (half ? 0.f : 1e-5f) && u < u1 && v >= v0 - (half ? 0.f : 1e-5f) && v < v1)) continue;
             uint32_t p;
             if (nearest || (m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 && fabsf(u - floorf(u) - off) < 1e-5f && fabsf(v - floorf(v) - off) < 1e-5f)) {
                 INT ix = (INT)floorf(half ? u : u + 0.5f + 1e-5f), iy = (INT)floorf(half ? v : v + 0.5f + 1e-5f);
@@ -2692,7 +2695,8 @@ namespace {
 HANDLE make_font(const GpFont *f, REAL px, INT quality)
 {
     LOGFONTW_ lf = {};
-    lf.lfHeight = -(LONG)lrintf(px > 1 ? px : 1);
+    REAL clamped = !(px > 1.f) ? 1.f : px > 1e8f ? 1e8f : px;
+    lf.lfHeight = -(LONG)lrintf(clamped);
     lf.lfWeight = f->style & 1 ? 700 : 400;
     lf.lfItalic = (f->style & 2) != 0; lf.lfUnderline = (f->style & 4) != 0; lf.lfStrikeOut = (f->style & 8) != 0;
     lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
@@ -2962,13 +2966,15 @@ bool layout_text(HDC dc, const WCHAR *s, INT n, REAL lx, REAL ly, REAL lw, REAL 
     REAL pady = fmt && fmt->typographic ? 0 : em / 8;  /* and 1/8 em vertically */
     bool wrap = lw > 0;
     *dtf = dt_flags(fmt, wrap);
-    REAL inner = lw > 0 ? std::max(lw - 2 * pad, 1.f) : 0;
+    REAL inner = lw > 0 ? (lw - 2 * pad > 1.f ? lw - 2 * pad : 1.f) : 0;
     INT eff_n = n;
     if (eff_n > 1 && s[eff_n - 1] == '\n') {
         eff_n--;
         if (eff_n > 1 && s[eff_n - 1] == '\r') eff_n--;
     }
-    RECT_ rc = { 0, 0, wrap ? (LONG)lrintf(std::min(inner, (REAL)0x3fffff00)) : 0x3fffffff, 0 };
+    constexpr REAL kMaxWrapW = (REAL)0x3fffff00;
+    LONG rc_right = !wrap ? 0x3fffffff : !(inner > 1.f) ? 1 : inner >= kMaxWrapW ? 0x3fffff00 : (LONG)lrintf(inner);
+    RECT_ rc = { 0, 0, rc_right, 0 };
     f.DrawTextW(dc, s, eff_n, &rc, *dtf | 0x400 /* DT_CALCRECT */);
     TEXTMETRIC_ tm = {};
     f.GetTextMetricsW(dc, &tm);
@@ -3288,9 +3294,15 @@ static WINAPI GpStatus tt_GdipGetLogFontW(GpFont *font, GpGraphics *g, LOGFONTW_
         em_signed = em * ratio;
     }
     memset(lf, 0, sizeof *lf);
-    lf->lfHeight = -(LONG)lrintf(em_signed);
+    constexpr REAL kMaxEm = 2147483520.f;
+    LONG h_px = !isfinite(em_signed) ? (isnan(em_signed) ? 0 : (em_signed > 0 ? 2147483647 : -2147483647))
+              : em_signed > kMaxEm ? 2147483647
+              : em_signed < -kMaxEm ? -2147483647
+              : (LONG)lrintf(em_signed);
+    lf->lfHeight = -h_px;
     /* the baseline's direction on the device (world transform), as GDI's tenths of a degree counter-clockwise */
-    LONG esc = (LONG)lrint(-atan2((double)dm.m[1], (double)dm.m[0]) / M_PI * 1800.0);
+    double ang = -atan2((double)dm.m[1], (double)dm.m[0]) / M_PI * 1800.0;
+    LONG esc = isfinite(ang) ? (LONG)lrint(std::clamp(ang, -1800.0, 1800.0)) : 0;
     lf->lfEscapement = lf->lfOrientation = esc < 0 ? esc + 3600 : esc;
     lf->lfWeight = font->style & 1 ? 700 : 400;
     lf->lfItalic = (font->style & 2) != 0; lf->lfUnderline = (font->style & 4) != 0; lf->lfStrikeOut = (font->style & 8) != 0;

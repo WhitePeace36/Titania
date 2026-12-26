@@ -11,6 +11,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/call_refs.h"
 #include "util/unwind_undo.h"
 
 #include <string.h>
@@ -691,35 +692,38 @@ static bool bind_find_data(void *pbc, WIN32_FIND_DATAW_s32 &fd)
 {
     auto *bc = (IBindCtx_s32 *)pbc;
     if (!bc || !tt_probe_com_slots(bc, { 10 }, false)) return false;
+    tt::CallRefs refs;
+    static const char16_t kBindKey[] = u"File System Bind Data";
+    WCHAR *gkey = static_cast<WCHAR *>(tt_heap_alloc(sizeof kBindKey, false));
+    if (!gkey) return false;
+    memcpy(gkey, kBindKey, sizeof kBindKey);
+    refs.hold(gkey, tt_heap_free);
     tt::IUnknown *u = nullptr;
     HRESULT ghr;
-    { tt::AppCall app; ghr = bc->GetObjectParam(W(u"File System Bind Data"), &u); }
+    { tt::AppCall app; ghr = bc->GetObjectParam(gkey, &u); }
+    refs.undo(gkey);
     if (ghr < 0 || !u) return false;
+    refs.hold(u, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
     IFileSystemBindData_s32 *d = nullptr;
-    {
-        tt::UnwindUndo undo_u(u, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
-        if (tt_probe_com_slots(u, { 0 }, false)) {
-            tt::AppCall app;
-            u->QueryInterface(IID_IFileSystemBindData_, (void **)&d);
-        }
-        undo_u.end();
+    if (tt_probe_com_slots(u, { 0 }, false)) {
+        GUID *giid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+        if (!giid) return false;
+        *giid = IID_IFileSystemBindData_;
+        refs.hold(giid, tt_heap_free);
+        { tt::AppCall app; u->QueryInterface(*giid, (void **)&d); }
+        refs.undo(giid);
     }
-    {
-        tt::UnwindUndo undo_d(d, [](void *x) { tt::com_release_safe(static_cast<IFileSystemBindData_s32 *>(x)); });
-        tt::com_release_safe(u);
-        if (!d || !tt_probe_com_slots(d, { 4 }, false)) {
-            undo_d.end();
-            tt::com_release_safe(d);
-            return false;
-        }
-        memset(&fd, 0, sizeof fd);
-        HRESULT fhr;
-        { tt::AppCall app; fhr = d->GetFindData(&fd); }
-        undo_d.end();
-        tt::com_release_safe(d);
-        if (fhr < 0) memset(&fd, 0, sizeof fd);   /* that the object is there is enough */
-        return true;
-    }
+    if (d) refs.hold(d, [](void *x) { tt::com_release_safe(static_cast<IFileSystemBindData_s32 *>(x)); });
+    refs.undo(u);
+    if (!d || !tt_probe_com_slots(d, { 4 }, false)) return false;
+    auto *gfd = static_cast<WIN32_FIND_DATAW_s32 *>(tt_heap_alloc(sizeof fd, true));
+    if (!gfd) return false;
+    refs.hold(gfd, tt_heap_free);
+    HRESULT fhr;
+    { tt::AppCall app; fhr = d->GetFindData(gfd); }
+    if (fhr >= 0) fd = *gfd;
+    else memset(&fd, 0, sizeof fd);   /* that the object is there is enough */
+    return true;
 }
 
 /* an absolute Windows path -> its list; the file must exist unless the bind context describes it */
@@ -1203,12 +1207,18 @@ public:
                 tt::com_release_safe(ext);
                 return E_FAIL;
             }
-            {
-                tt::UnwindUndo undo_ext(ext, [](void *x) { tt::com_release_safe(static_cast<IShellFolder_s32 *>(x)); });
-                { tt::AppCall app; hr = ext->BindToObject(p + off, pbc, iid, out); }
-                undo_ext.end();
-            }
-            tt::com_release_safe(ext);
+            tt::CallRefs refs;
+            refs.hold(ext, [](void *x) { tt::com_release_safe(static_cast<IShellFolder_s32 *>(x)); });
+            size_t tail = n - off;
+            void *gpidl = tt_heap_alloc(tail, false);
+            if (!gpidl) return E_OUTOFMEMORY;
+            memcpy(gpidl, p + off, tail);
+            refs.hold(gpidl, tt_heap_free);
+            GUID *giid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+            if (!giid) return E_OUTOFMEMORY;
+            *giid = iid;
+            refs.hold(giid, tt_heap_free);
+            { tt::AppCall app; hr = ext->BindToObject(gpidl, pbc, *giid, out); }
             return hr;
         }
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
@@ -1448,13 +1458,19 @@ private:
             tt::com_release_safe(pf);
             return E_FAIL;
         }
-        {
-            tt::UnwindUndo undo_pf(pf, [](void *x) { tt::com_release_safe(static_cast<IPersistFolder_s32 *>(x)); });
-            { tt::AppCall app; hr = pf->Initialize(full.data()); }
-            if (hr >= 0) { tt::AppCall app; hr = pf->QueryInterface(riid, out); }
-            undo_pf.end();
-        }
-        tt::com_release_safe(pf);
+        tt::CallRefs refs;
+        refs.hold(pf, [](void *x) { tt::com_release_safe(static_cast<IPersistFolder_s32 *>(x)); });
+        size_t flen = full.size();
+        void *gpidl = tt_heap_alloc(flen ? flen : 2, true);
+        if (!gpidl) return E_OUTOFMEMORY;
+        if (flen) memcpy(gpidl, full.data(), flen);
+        refs.hold(gpidl, tt_heap_free);
+        GUID *giid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+        if (!giid) return E_OUTOFMEMORY;
+        *giid = riid;
+        refs.hold(giid, tt_heap_free);
+        { tt::AppCall app; hr = pf->Initialize(gpidl); }
+        if (hr >= 0) { tt::AppCall app; hr = pf->QueryInterface(*giid, out); }
         return hr;
     }
     wstr detail(const Loc &l, const void *pidl, UINT i) const

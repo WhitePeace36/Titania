@@ -12,6 +12,7 @@
  * INetworkCostManager reports an unrestricted network.
  */
 #include "titania.h"
+#include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/filetime.h"
@@ -587,21 +588,28 @@ public:
         }
         if (!s || !cookie) return E_POINTER;
         if (!tt_probe_com_slots(s, {})) return CONNECT_E_CANNOTCONNECT;
+        tt::CallRefs refs;
+        outer_->AddRef();
+        refs.hold(outer_, [](void *x) { static_cast<tt::IUnknown *>(x)->Release(); });
+        GUID *giid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+        if (!giid) return E_OUTOFMEMORY;
+        *giid = *event_iids[kind_];
+        refs.hold(giid, tt_heap_free);
         tt::IUnknown *p = nullptr;
         HRESULT qhr;
         {
             tt::AppCall app;
-            qhr = s->QueryInterface(*event_iids[kind_], (void **)&p);
+            qhr = s->QueryInterface(*giid, (void **)&p);
         }
+        refs.undo(giid);
         if (qhr < 0 || !p) return CONNECT_E_CANNOTCONNECT;
-        if (!tt_probe_com_slots(p, {})) {
-            tt::com_release_safe(p);
-            return CONNECT_E_CANNOTCONNECT;
-        }
+        refs.hold(p, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); });
+        if (!tt_probe_com_slots(p, {})) return CONNECT_E_CANNOTCONNECT;
         int32_t apt = (int32_t)tt_com_apartment();
         if (apt > 0) orpc::prepare_apartment();   /* its thread receives the events through its message loop */
         SinkBox *box = new (std::nothrow) SinkBox(p);
-        if (!box) { tt::com_release_safe(p); return E_OUTOFMEMORY; }
+        if (!box) return E_OUTOFMEMORY;
+        refs.give(p);
         DWORD assigned = 0;
         bool start;
         {

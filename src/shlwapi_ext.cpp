@@ -444,15 +444,14 @@ struct WrapperStream final : IStream_ {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
         if (!tt_probe_com_slots(pstm, {4}, false)) return STG_E_INVALIDPOINTER_;
-        BYTE stack_buf[4096];
-        BYTE *heap_buf = cb > sizeof(stack_buf) ? (BYTE *)malloc(65536u) : nullptr;
-        BYTE *buf = heap_buf ? heap_buf : stack_buf;
-        size_t cap = heap_buf ? 65536u : sizeof(stack_buf);
+        uint64_t rem = cb > 0x10000000ULL ? 0x10000000ULL : cb;
+        size_t cap = rem > 65536u ? 65536u : (rem ? (size_t)rem : 1u);
+        BYTE *buf = static_cast<BYTE *>(tt_heap_alloc(cap, false));
+        if (!buf) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
-        if (heap_buf) refs.hold(heap_buf, free);
-        uint64_t rem = cb > 0x10000000ULL ? 0x10000000ULL : cb;
+        refs.hold(buf, tt_heap_free);
         uint64_t total_read = 0, written = 0;
         HRESULT hr = S_OK;
         while (rem > 0) {
@@ -1062,18 +1061,28 @@ static WINAPI BOOL tt_SHSkipJunction(ttcom::IBindCtx *pbc, const GUID *pclsid)
     GUID want{};
     if (!pbc || !tt_probe_read_guid(pclsid, &want)) return FALSE;
     if (!tt_probe_com_slots(pbc, {10}, false)) return FALSE;
-    const WCHAR *key = W_("Skip Binding CLSID");
+    tt::CallRefs refs;
+    static const char16_t kSkipKey[] = u"Skip Binding CLSID";
+    WCHAR *gkey = static_cast<WCHAR *>(tt_heap_alloc(sizeof kSkipKey, false));
+    if (!gkey) return FALSE;
+    memcpy(gkey, kSkipKey, sizeof kSkipKey);
+    refs.hold(gkey, tt_heap_free);
     tt::IUnknown *unk = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = pbc->GetObjectParam(const_cast<WCHAR *>(key), &unk); }
+    { tt::AppCall app; hr = pbc->GetObjectParam(gkey, &unk); }
+    refs.undo(gkey);
     if (hr < 0 || !unk) return FALSE;
-    tt::CallRefs refs;
     refs.hold(unk, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     BOOL skip = FALSE;
     if (tt_probe_com_slots(unk, {0}, false)) {
+        GUID *giid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+        if (!giid) return FALSE;
+        *giid = shl_ext::IID_IPersist;
+        refs.hold(giid, tt_heap_free);
         void *pers = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(shl_ext::IID_IPersist, &pers); }
+        { tt::AppCall app; qhr = unk->QueryInterface(*giid, &pers); }
+        refs.undo(giid);
         if (qhr >= 0 && pers) {
             refs.hold(pers, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
             if (tt_probe_com_slots(pers, {3}, false)) {

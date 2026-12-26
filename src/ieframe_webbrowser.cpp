@@ -2097,10 +2097,21 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         if (!stream || !tt_probe_com_iface(stream, 5, true)) return E_INVALIDARG;
         SelfPin pin(this);
-        const std::string bytes = serialize_control_state();
+        void *gbuf = nullptr;
+        ULONG sz = 0;
+        {
+            const std::string bytes = serialize_control_state();
+            sz = (ULONG)bytes.size();
+            gbuf = tt_heap_alloc(sz ? sz : 1u, false);
+            if (!gbuf) return E_OUTOFMEMORY;
+            if (sz) memcpy(gbuf, bytes.data(), sz);
+        }
+        tt::UnwindUndo buf_undo(gbuf, tt_heap_free);
         ULONG n = 0;
         HRESULT hr;
-        { tt::AppCall app; hr = static_cast<IStream_ *>(stream)->Write(bytes.data(), (ULONG)bytes.size(), &n); }
+        { tt::AppCall app; hr = static_cast<IStream_ *>(stream)->Write(gbuf, sz, &n); }
+        buf_undo.end();
+        tt_heap_free(gbuf);
         if (SUCCEEDED(hr) && clear_dirty) { tt::ScopedLock lk(mu_); persist_dirty_ = false; }
         return hr;
     }
@@ -2109,15 +2120,20 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!stg || !tt_probe_com_iface(stg, 4, true)) return E_INVALIDARG;
         SelfPin pin(this);
         static const WCHAR kContents[] = { 'C','o','n','t','e','n','t','s',0 };
+        WCHAR *gname = static_cast<WCHAR *>(tt_heap_alloc(sizeof kContents, false));
+        if (!gname) return E_OUTOFMEMORY;
+        memcpy(gname, kContents, sizeof kContents);
+        tt::CallRefs refs;
+        refs.hold(gname, tt_heap_free);
         void *stm = nullptr;
         HRESULT hr;
         {
             tt::AppCall app;
             hr = static_cast<IStorage_ie *>(stg)->CreateStream(
-                kContents, 0x1011u /* STGM_CREATE|STGM_WRITE|STGM_SHARE_EXCLUSIVE */, 0, 0, &stm);
+                gname, 0x1011u /* STGM_CREATE|STGM_WRITE|STGM_SHARE_EXCLUSIVE */, 0, 0, &stm);
         }
+        refs.undo(gname);
         if (FAILED(hr) || !stm) return FAILED(hr) ? hr : E_FAIL;
-        tt::CallRefs refs;
         refs.hold(stm, release_unk_safe);
         return save_control_stream(stm, TRUE);
     }
@@ -2125,10 +2141,22 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         if (!stream || !tt_probe_com_iface(stream, 5, true)) return E_INVALIDARG;
         SelfPin pin(this);
-        const std::string bytes = saved_page();
+        void *gbuf = nullptr;
+        ULONG sz = 0;
+        {
+            const std::string bytes = saved_page();
+            sz = (ULONG)bytes.size();
+            gbuf = tt_heap_alloc(sz ? sz : 1u, false);
+            if (!gbuf) return E_OUTOFMEMORY;
+            if (sz) memcpy(gbuf, bytes.data(), sz);
+        }
+        tt::UnwindUndo buf_undo(gbuf, tt_heap_free);
         ULONG n = 0;
-        tt::AppCall app;
-        return static_cast<IStream_ *>(stream)->Write(bytes.data(), (ULONG)bytes.size(), &n);
+        HRESULT hr;
+        { tt::AppCall app; hr = static_cast<IStream_ *>(stream)->Write(gbuf, sz, &n); }
+        buf_undo.end();
+        tt_heap_free(gbuf);
+        return hr;
     }
 
     std::shared_ptr<const tt_mshtml::HtmlText> page_text()
@@ -3439,8 +3467,13 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             auto *cs_p = take_guest(refs, cs);
             if (!active) return S_FALSE;
             if (hui_p && tt_probe_com_iface(hui_p, 13, true)) {
+                GUID *gcgid = static_cast<GUID *>(tt_heap_alloc(sizeof(GUID), false));
+                if (!gcgid) return E_OUTOFMEMORY;
+                *gcgid = CGID_MSHTML_ie;
+                refs.hold(gcgid, tt_heap_free);
                 HRESULT hr;
-                { tt::AppCall app; hr = hui_p->TranslateAccelerator(lpmsg, &CGID_MSHTML_ie, 0); }
+                { tt::AppCall app; hr = hui_p->TranslateAccelerator(lpmsg, gcgid, 0); }
+                refs.undo(gcgid);
                 if (hr == S_OK) return S_OK;
             }
             if (msg.message == 0x0100 /* WM_KEYDOWN */ && msg.wParam == 0x74 /* VK_F5 */)
@@ -4388,9 +4421,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         auto *uiw_p = take_guest(refs, uiw);
         auto *ctrl_p = take_guest(refs, ctrl);
         static const WCHAR kItem[] = { 'i','t','e','m',0 };
+        WCHAR *gitem = nullptr;
+        if (fr_p || uiw_p) {
+            gitem = static_cast<WCHAR *>(tt_heap_alloc(sizeof kItem, false));
+            if (!gitem) return E_OUTOFMEMORY;
+            memcpy(gitem, kItem, sizeof kItem);
+            refs.hold(gitem, tt_heap_free);
+        }
         if (ips_p && tt_probe_com_iface(ips_p, 8, true)) { tt::AppCall app; ips_p->OnUIActivate(); }
-        if (fr_p && tt_probe_com_iface(fr_p, 9, true)) { tt::AppCall app; fr_p->SetActiveObject(&inplace_active_obj_, kItem); }
-        if (uiw_p && tt_probe_com_iface(uiw_p, 9, true)) { tt::AppCall app; uiw_p->SetActiveObject(&inplace_active_obj_, kItem); }
+        if (fr_p && tt_probe_com_iface(fr_p, 9, true)) { tt::AppCall app; fr_p->SetActiveObject(&inplace_active_obj_, gitem); }
+        if (uiw_p && tt_probe_com_iface(uiw_p, 9, true)) { tt::AppCall app; uiw_p->SetActiveObject(&inplace_active_obj_, gitem); }
         if (fr_p && tt_probe_com_iface(fr_p, 11, true)) { tt::AppCall app; fr_p->SetMenu(nullptr, nullptr, h); }
         if (ctrl_p && tt_probe_com_iface(ctrl_p, 9, true)) { tt::AppCall app; ctrl_p->OnFocus(TRUE); }
         return S_OK;
@@ -4581,9 +4621,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
             fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, u"");
             if (fr_p && tt_probe_com_iface(fr_p, 13, true)) {
-                static const WCHAR kEmpty[] = { 0 };
-                tt::AppCall app;
-                fr_p->SetStatusText(kEmpty);
+                if (WCHAR *gempty = static_cast<WCHAR *>(tt_heap_alloc(sizeof(WCHAR), true))) {
+                    refs.hold(gempty, tt_heap_free);
+                    { tt::AppCall app; fr_p->SetStatusText(gempty); }
+                    refs.undo(gempty);
+                }
             }
             call_get_host_info(hui_p);
             query_ambient(amb_p, DISPID_AMBIENT_DLCONTROL_ie, true, nullptr);
@@ -4665,17 +4707,23 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             self->nav_pending_ = false;
         });
         if (hui_p && tt_probe_com_iface(hui_p, 17, true)) {
-            WCHAR *out_u = nullptr;
-            HRESULT thr;
-            { tt::AppCall app; thr = hui_p->TranslateUrl(0, (WCHAR *)url.c_str(), &out_u); }
-            if (thr == S_OK && out_u) {
-                std::u16string t;
-                if (read_guest_wstr(out_u, t) && !t.empty()) {
-                    url = t;
-                    tt::ScopedLock lk(mu_);
-                    pending_url_ = url;
+            size_t ubytes = (url.size() + 1) * sizeof(WCHAR);
+            if (WCHAR *gurl = static_cast<WCHAR *>(tt_heap_alloc(ubytes, false))) {
+                memcpy(gurl, url.c_str(), ubytes);
+                refs.hold(gurl, tt_heap_free);
+                WCHAR *out_u = nullptr;
+                HRESULT thr;
+                { tt::AppCall app; thr = hui_p->TranslateUrl(0, gurl, &out_u); }
+                refs.undo(gurl);
+                if (thr == S_OK && out_u) {
+                    std::u16string t;
+                    if (read_guest_wstr(out_u, t) && !t.empty()) {
+                        url = t;
+                        tt::ScopedLock lk(mu_);
+                        pending_url_ = url;
+                    }
+                    tt_CoTaskMemFree(out_u);
                 }
-                tt_CoTaskMemFree(out_u);
             }
         }
         std::u16string hdr;
@@ -4840,9 +4888,11 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         }
         fire_bstr_event(DISPID_STATUSTEXTCHANGE_ie, u"");
         if (fr_p && tt_probe_com_iface(fr_p, 13, true)) {
-            static const WCHAR kEmpty[] = { 0 };
-            tt::AppCall app;
-            fr_p->SetStatusText(kEmpty);
+            if (WCHAR *gempty = static_cast<WCHAR *>(tt_heap_alloc(sizeof(WCHAR), true))) {
+                refs.hold(gempty, tt_heap_free);
+                { tt::AppCall app; fr_p->SetStatusText(gempty); }
+                refs.undo(gempty);
+            }
         }
         modeless_undo.end();
         if (first && fr_p && tt_probe_com_iface(fr_p, 14, true)) { tt::AppCall app; fr_p->EnableModeless(TRUE); }
@@ -4895,10 +4945,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (!ie_mode && (flags & NAV_FL_EXPECT_BEFORE_NAV)) {
             fire_bstr_event(DISPID_PROPERTYCHANGE_ie, u"");
             if (hui_p && tt_probe_com_iface(hui_p, 17, true)) {
-                WCHAR *out_u = nullptr;
-                HRESULT thr;
-                { tt::AppCall app; thr = hui_p->TranslateUrl(0, (WCHAR *)url.c_str(), &out_u); }
-                if (SUCCEEDED(thr) && out_u) tt_CoTaskMemFree(out_u);
+                size_t ubytes = (url.size() + 1) * sizeof(WCHAR);
+                if (WCHAR *gurl = static_cast<WCHAR *>(tt_heap_alloc(ubytes, false))) {
+                    memcpy(gurl, url.c_str(), ubytes);
+                    refs.hold(gurl, tt_heap_free);
+                    WCHAR *out_u = nullptr;
+                    HRESULT thr;
+                    { tt::AppCall app; thr = hui_p->TranslateUrl(0, gurl, &out_u); }
+                    refs.undo(gurl);
+                    if (SUCCEEDED(thr) && out_u) tt_CoTaskMemFree(out_u);
+                }
             }
             bool cancel = false;
             fire_before_navigate2(url, 0x40, {}, cancel);

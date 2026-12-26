@@ -88,7 +88,8 @@ struct FontDC {
     {
         const Gdi &g = gdi();
         LOGFONTW_ lf = {};
-        lf.lfHeight = -(LONG)lrintf(em > 1 ? em : 1);
+        REAL clamped = !(em > 1.f) ? 1.f : em > 1e8f ? 1e8f : em;
+        lf.lfHeight = -(LONG)lrintf(clamped);
         lf.lfWeight = style & 1 ? 700 : 400;
         lf.lfItalic = (style & 2) != 0; lf.lfUnderline = (style & 4) != 0; lf.lfStrikeOut = (style & 8) != 0;
         lf.lfCharSet = 1;

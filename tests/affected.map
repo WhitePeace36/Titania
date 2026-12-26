@@ -15599,3 +15599,12 @@ src/mfwriter.cpp                     ^test_h16_sib_mf_1440\b
 src/dshow_base.cpp                   ^test_h16_sib_mf_1440\b
 src/dshow_render.cpp                 ^test_h16_sib_mf_1440\b
 tests/test_h16_sib_mf_1440.c         ^test_h16_sib_mf_1440\b
+# test_h16_rodata_1440: H16K-17 GDI+ float clamp, SIB-H16CB-19 netprofm SelfPin, SIB-H16IO-19 ole32_ole1, SIB-H16CB2-14/15 rodata/buffers
+src/gdiplus_draw.cpp                 ^test_h16_rodata_1440\b
+src/gdiplus_text.cpp                 ^test_h16_rodata_1440\b
+src/netprofm.cpp                     ^test_h16_rodata_1440\b
+src/ole32_ole1.cpp                   ^test_h16_rodata_1440\b
+src/ieframe_webbrowser.cpp           ^test_h16_rodata_1440\b
+src/shell32_folder.cpp               ^test_h16_rodata_1440\b
+src/shlwapi_ext.cpp                  ^test_h16_rodata_1440\b
+tests/test_h16_rodata_1440.c         ^test_h16_rodata_1440\b
