@@ -6081,17 +6081,30 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         }
         if (!com_vtbl_ok(proto, 13)) return E_FAIL_;
 
+        /* Perform all guest AddRef() calls while every ref is still tracked in refs (SEH unwind-safe). */
+        { tt::AppCall app; pOIProtSink->AddRef(); }
+        refs.hold(pOIProtSink, rel_unk);
+        { tt::AppCall app; pOIBindInfo->AddRef(); }
+        refs.hold(pOIBindInfo, rel_unk);
+
+        IInternetProtocol_um *raw_proto = proto;
+        tt::IUnknown *raw_qtarget = agg_unk ? agg_unk : static_cast<tt::IUnknown *>(raw_proto);
+        if (raw_proto && tt::com_addref_safe(raw_proto))
+            refs.hold(raw_proto, [](void *p) { tt::com_release_safe(static_cast<IInternetProtocol_um *>(p)); });
+        if (raw_qtarget && raw_qtarget != static_cast<tt::IUnknown *>(raw_proto) && tt::com_addref_safe(raw_qtarget))
+            refs.hold(raw_qtarget, rel_unk);
+
         /* Note: for aggregated proto, agg_unk->QI(IInternetProtocol) incremented outer refcount by 1
          * (matching Win11 obj_refcount == 5, outer_ref == 1); Terminate() releases inner_ to drop it back to 4/0
-         * while keeping inner_unk_ alive until ~BindProtocolObj(). */
+         * while keeping inner_unk_ alive until ~BindProtocolObj(). No guest calls between shared_ptr setup and move. */
         std::shared_ptr<tt::IUnknown> sp_agg(agg_unk, [](tt::IUnknown *p) { if (p && com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); } });
         if (agg_unk) refs.give(agg_unk);
         std::shared_ptr<IInternetProtocol_um> sp_proto(proto, [](IInternetProtocol_um *p) { if (p && com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); } });
         refs.give(proto);
-        { tt::AppCall app; pOIProtSink->AddRef(); }
         std::shared_ptr<IInternetProtocolSink_um> sp_sink(pOIProtSink, [](IInternetProtocolSink_um *p) { if (p && com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); } });
-        { tt::AppCall app; pOIBindInfo->AddRef(); }
+        refs.give(pOIProtSink);
         std::shared_ptr<IInternetBindInfo_um> sp_bi(pOIBindInfo, [](IInternetBindInfo_um *p) { if (p && com_vtbl_ok(p, 3)) { tt::AppCall app; p->Release(); } });
+        refs.give(pOIBindInfo);
 
         std::shared_ptr<tt::IUnknown> old_agg;
         std::shared_ptr<IInternetProtocol_um> old_in;
@@ -6099,10 +6112,10 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         std::shared_ptr<IInternetBindInfo_um> old_bi;
         LONG pr = 0;
         pthread_mutex_lock(&mu_);
-        old_agg = std::move(inner_unk_); inner_unk_ = sp_agg;
-        old_in = std::move(inner_); inner_ = sp_proto;
-        old_s = std::move(outer_sink_); outer_sink_ = sp_sink;
-        old_bi = std::move(outer_bi_); outer_bi_ = sp_bi;
+        old_agg = std::move(inner_unk_); inner_unk_ = std::move(sp_agg);
+        old_in = std::move(inner_); inner_ = std::move(sp_proto);
+        old_s = std::move(outer_sink_); outer_sink_ = std::move(sp_sink);
+        old_bi = std::move(outer_bi_); outer_bi_ = std::move(sp_bi);
         grf_pi_ = grfPI;
         cur_url_ = u;
         if (!is_redirect) redirect_count_ = 0;
@@ -6112,14 +6125,6 @@ class BindProtocolObj final : public IInternetProtocolEx_um {
         pr = prio_;
         pthread_mutex_unlock(&mu_);
         old_in.reset(); old_agg.reset(); old_s.reset(); old_bi.reset();
-
-        IInternetProtocol_um *raw_proto = sp_proto.get();
-        tt::IUnknown *raw_qtarget = sp_agg ? sp_agg.get() : static_cast<tt::IUnknown *>(raw_proto);
-        if (raw_proto && tt::com_addref_safe(raw_proto))
-            refs.hold(raw_proto, [](void *p) { tt::com_release_safe(static_cast<IInternetProtocol_um *>(p)); });
-        if (raw_qtarget && raw_qtarget != static_cast<tt::IUnknown *>(raw_proto) && tt::com_addref_safe(raw_qtarget))
-            refs.hold(raw_qtarget, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
-        sp_proto.reset(); sp_agg.reset(); sp_sink.reset(); sp_bi.reset();
 
         std::u16string clsid_str = tt_guid_format_w(clsid);
         if (tt_probe_com_slots(pOIProtSink, { 4 }, false)) {
@@ -9759,10 +9764,16 @@ HRESULT uri_from_moniker(ttcom::IMoniker *mk, IUri_ **out)
     { tt::AppCall app; qhr = mk->QueryInterface(IID_IUriContainer_, (void **)&uc); }
     if (SUCCEEDED(qhr) && uc) {
         refs.hold(uc, rel_unk);
+        IUri_ *u = nullptr;
         HRESULT hr = E_FAIL_;
-        if (tt_probe_com_slots(uc, { 3 }, false)) { tt::AppCall app; hr = uc->GetIUri(out); }
+        if (tt_probe_com_slots(uc, { 3 }, false)) { tt::AppCall app; hr = uc->GetIUri(&u); }
+        if (SUCCEEDED(hr) && u) refs.hold(u, rel_unk);
         refs.undo(uc);
-        if (SUCCEEDED(hr) && *out) return S_OK;
+        if (SUCCEEDED(hr) && u) {
+            refs.give(u);
+            *out = u;
+            return S_OK;
+        }
     }
     WCHAR *disp = nullptr;
     HRESULT hr = E_FAIL_;
@@ -9797,8 +9808,9 @@ static IInternetProtocolInfo_um *find_protocol_info(const std::u16string &scheme
     tt::IUnknown *cf = nullptr;
     GUID clsid = {};
     if (!g_session.find_namespace(key, &cf, &clsid) || !cf) return nullptr;
+    auto rel_unk = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
     tt::CallRefs refs;
-    refs.hold(cf, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
+    refs.hold(cf, rel_unk);
     IInternetProtocolInfo_um *info = nullptr;
     HRESULT qhr = E_NOINTERFACE;
     if (tt_probe_com_slots(cf, { 0 }, false)) { tt::AppCall app; qhr = cf->QueryInterface(IID_IInternetProtocolInfo_um, (void **)&info); }
@@ -9810,6 +9822,9 @@ static IInternetProtocolInfo_um *find_protocol_info(const std::u16string &scheme
             icf->CreateInstance(nullptr, IID_IInternetProtocolInfo_um, (void **)&info);
         }
     }
+    if (info) refs.hold(info, rel_unk);
+    refs.undo(cf);
+    if (info) refs.give(info);
     return info;
 }
 
@@ -11908,9 +11923,9 @@ static WINAPI HRESULT tt_CreateURLMonikerEx2(ttcom::IMoniker *pMkCtx, IUri_ *pUr
         DWORD combine_flags = (dwFlags == URL_MK_NO_CANONICALIZE_) ? URL_DONT_SIMPLIFY_
                               : (dwFlags == URL_MK_LEGACY_ ? URL_FILE_USE_PATHURL_ : 0u);
         hr = tt_CoInternetCombineIUri(base, pUri, combine_flags, &final_uri, 0);
+        if (SUCCEEDED(hr) && final_uri) refs.hold(final_uri, rel_unk);
         refs.undo(base);
         if (FAILED(hr) || !final_uri) return FAILED(hr) ? hr : MK_E_SYNTAX_;
-        refs.hold(final_uri, rel_unk);
     } else {
         final_uri = pUri;
         { tt::AppCall app; final_uri->AddRef(); }
@@ -13748,13 +13763,14 @@ class BscMarshalProxy final : public IBindStatusCallbackEx_ {
         tt::CallRefs refs;
         refs.hold(stub_bi, [](void *p) {
             auto *b = static_cast<BINDINFO_ *>(p);
-            if (b->stgmedData.tymed != TYMED_NULL_) {
-                if (auto rsm = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium"))
-                    rsm(&b->stgmedData);
-            }
+            STGMEDIUM_ med = b->stgmedData;
             if (b->szExtraInfo) tt_CoTaskMemFree(b->szExtraInfo);
             if (b->szCustomVerb) tt_CoTaskMemFree(b->szCustomVerb);
             delete b;
+            if (med.tymed != TYMED_NULL_) {
+                if (auto rsm = api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium"))
+                    rsm(&med);
+            }
         });
         stub_bi->cbSize = sizeof(BINDINFO_);
         stub_bi->szExtraInfo  = has_extra ? dup_co_wstr_safe(orig.szExtraInfo) : nullptr;

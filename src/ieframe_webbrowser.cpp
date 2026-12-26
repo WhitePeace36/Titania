@@ -5196,16 +5196,15 @@ public:
         bool back_en = false, fwd_en = false;
         int prev_pos = -1;
         bool prev_ever_back = false;
+        HWND h = ensure_hwnd_off_lock(nullptr);
         struct GoUndo {
             WebBrowserImpl *wb;
             uint32_t seq;
             int prev_pos;
             bool prev_ever_back;
-            bool restore_ever_back;
         };
-        auto *gu = new (std::nothrow) GoUndo{ this, 0, -1, false, true };
+        auto *gu = new (std::nothrow) GoUndo{ this, 0, -1, false };
         if (!gu) return E_OUTOFMEMORY;
-        HWND h = ensure_hwnd_off_lock(nullptr);
         uint32_t seq = 0;
         {
             tt::ScopedLock lk(mu_);
@@ -5235,7 +5234,7 @@ public:
                 if (u->wb->nav_seq_ == u->seq) {
                     u->wb->nav_pending_ = false;
                     u->wb->history_pos_ = u->prev_pos;
-                    if (u->restore_ever_back) u->wb->ever_went_back_ = u->prev_ever_back;
+                    u->wb->ever_went_back_ = u->prev_ever_back;
                 }
             }
             delete u;
@@ -5267,6 +5266,7 @@ public:
         std::u16string target;
         bool back_en = false, fwd_en = false;
         int prev_pos = -1;
+        HWND h = ensure_hwnd_off_lock(nullptr);
         struct GoUndo {
             WebBrowserImpl *wb;
             uint32_t seq;
@@ -5274,7 +5274,6 @@ public:
         };
         auto *gu = new (std::nothrow) GoUndo{ this, 0, -1 };
         if (!gu) return E_OUTOFMEMORY;
-        HWND h = ensure_hwnd_off_lock(nullptr);
         uint32_t seq = 0;
         {
             tt::ScopedLock lk(mu_);

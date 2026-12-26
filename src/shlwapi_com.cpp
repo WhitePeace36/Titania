@@ -820,9 +820,9 @@ static WINAPI HRESULT tt_IUnknown_HandleIRestrict(IUnknown *obj, const GUID *id,
     if (!tt_probe_com_iface(sp, 4, true)) return E_NOTIMPL;
     void *r = nullptr;
     HRESULT hr = call<HRESULT>(sp, 3 /* QueryService */, &SID_SRestrictionHandler_, &IID_IRestrict_, &r);
+    if (!failed(hr) && r) refs.hold(r, release_safe);
     refs.undo(sp);
     if (failed(hr) || !r) return failed(hr) ? hr : E_NOINTERFACE;
-    refs.hold(r, release_safe);
     if (!tt_probe_com_iface(r, 4, true)) return E_FAIL;
     return call<HRESULT>(r, 3 /* IsRestricted */, id, action, args, result);
 }

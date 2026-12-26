@@ -619,6 +619,7 @@ typedef struct {
     void **vtbl;
     LONG refs;
     MockRestrict *r;
+    int throw_on_release;
 } MockSp;
 
 static HRESULT WINAPI msp_qi(void *s, const GUID *iid, void **out)
@@ -633,7 +634,13 @@ static HRESULT WINAPI msp_qi(void *s, const GUID *iid, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI msp_addref(void *s) { return (ULONG)InterlockedIncrement(&((MockSp *)s)->refs); }
-static ULONG WINAPI msp_release(void *s) { return (ULONG)InterlockedDecrement(&((MockSp *)s)->refs); }
+static ULONG WINAPI msp_release(void *s)
+{
+    MockSp *m = (MockSp *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&m->refs);
+    if (m->throw_on_release) RaiseException(TEST_EXC, 0, 0, NULL);
+    return r;
+}
 static HRESULT WINAPI msp_qs(void *s, const GUID *svc, const GUID *iid, void **out)
 {
     (void)svc; (void)iid;
@@ -711,11 +718,20 @@ static void test_h15i_18_seh_leaks(void)
 
     if (g_fn_restrict) {
         MockRestrict mr = { g_mres_vtbl, 1, 1 };
-        MockSp msp = { g_msp_vtbl, 1, &mr };
+        MockSp msp = { g_msp_vtbl, 1, &mr, 0 };
         struct seh_node sn = { 0 };
         int caught = seh_call(call_restrict_cb, &msp, &sn);
         CHECK(caught == 1 && msp.refs == 1 && mr.refs == 1,
               "H15I-18: IUnknown_HandleIRestrict SEH no ref leak (caught=%d sp=%ld r=%ld)",
+              caught, (long)msp.refs, (long)mr.refs);
+
+        /* Review #2: sp->Release() throws SEH after QueryService returned r -> r must not leak! */
+        mr.throw_on_call = 0;
+        msp.throw_on_release = 1;
+        sn.code = 0;
+        caught = seh_call(call_restrict_cb, &msp, &sn);
+        CHECK(caught == 1 && msp.refs == 1 && mr.refs == 1,
+              "H15I-18 rev#2: IUnknown_HandleIRestrict sp->Release SEH releases r (caught=%d sp=%ld r=%ld)",
               caught, (long)msp.refs, (long)mr.refs);
     }
     if (g_fn_exp) {
@@ -1036,10 +1052,112 @@ static HRESULT WINAPI os_res(void *s, HRESULT hr, DWORD e, LPCWSTR t)
 { (void)hr; (void)e; (void)t; ((OuterSink *)s)->res_count++; return S_OK; }
 static void *g_os_vtbl[] = { (void *)os_qi, (void *)msp2_addref, (void *)msp2_release, (void *)os_switch, (void *)os_prog, (void *)os_data, (void *)os_res };
 
-typedef struct { void **vtbl; LONG refs; } DummyBI;
+typedef struct { void **vtbl; LONG refs; int throw_addref; } DummyBI;
+static ULONG WINAPI dbi_addref(void *s)
+{
+    DummyBI *b = (DummyBI *)s;
+    if (b->throw_addref) RaiseException(TEST_EXC, 0, 0, NULL);
+    return (ULONG)InterlockedIncrement(&b->refs);
+}
 static HRESULT WINAPI dbi_gbi(void *s, DWORD *f, BINDINFO *bi) { (void)s; if (f) *f = 0; (void)bi; return S_OK; }
 static HRESULT WINAPI dbi_gbs(void *s, ULONG t, LPOLESTR *a, ULONG c, ULONG *o) { (void)s; (void)t; (void)a; (void)c; if (o) *o = 0; return S_OK; }
-static void *g_dbi_vtbl[] = { (void *)os_qi, (void *)msp2_addref, (void *)msp2_release, (void *)dbi_gbi, (void *)dbi_gbs };
+static void *g_dbi_vtbl[] = { (void *)os_qi, (void *)dbi_addref, (void *)msp2_release, (void *)dbi_gbi, (void *)dbi_gbs };
+
+/* Review #2: IUriContainer::Release throws SEH after GetIUri returns counted IUri */
+static const GUID kIID_IUriContainer = { 0xa158a630, 0xed6f, 0x45fb, { 0xb9,0x87,0xf6,0x86,0x76,0xf5,0x77,0x52 } };
+typedef struct { void **vtbl; LONG refs; } CountedUri;
+static HRESULT WINAPI curi_stub(void *s) { (void)s; return E_NOTIMPL; }
+static void *g_curi_vtbl[28] = {
+    (void *)cunk_qi, (void *)cunk_addref, (void *)cunk_release,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub
+};
+typedef struct { void **vtbl; LONG refs; CountedUri *u; } ThrowReleaseUC;
+static ULONG WINAPI truc_release(void *s)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&((ThrowReleaseUC *)s)->refs);
+    RaiseException(TEST_EXC, 0, 0, NULL);
+    return r;
+}
+static HRESULT WINAPI truc_geturi(void *s, IUri **out)
+{
+    CountedUri *u = ((ThrowReleaseUC *)s)->u;
+    InterlockedIncrement(&u->refs);
+    *out = (IUri *)u;
+    return S_OK;
+}
+static void *g_truc_vtbl[] = { (void *)cunk_qi, (void *)cunk_addref, (void *)truc_release, (void *)truc_geturi };
+
+typedef struct { void **vtbl; LONG refs; ThrowReleaseUC *uc; } MockCtxMk;
+static HRESULT WINAPI mcmk_qi(void *s, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &kIID_IUriContainer)) {
+        ThrowReleaseUC *uc = ((MockCtxMk *)s)->uc;
+        InterlockedIncrement(&uc->refs);
+        *out = uc;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static void *g_mcmk_vtbl[23] = {
+    (void *)mcmk_qi, (void *)cunk_addref, (void *)cunk_release,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub
+};
+typedef HRESULT (WINAPI *pCreateURLMonikerEx2_r)(IMoniker *, IUri *, IMoniker **, DWORD);
+typedef struct { pCreateURLMonikerEx2_r fn; IMoniker *ctx; IUri *uri; } MkEx2Arg;
+static void call_mkex2_cb(void *arg)
+{
+    MkEx2Arg *a = (MkEx2Arg *)arg;
+    IMoniker *out = NULL;
+    a->fn(a->ctx, a->uri, &out, 0);
+    if (out) IMoniker_Release(out);
+}
+
+/* Review #2: find_protocol_info cf->Release() throws SEH after QI returns IInternetProtocolInfo */
+static const GUID kIID_IInternetProtocolInfo = { 0x79eac9ec, 0xbaf9, 0x11ce, { 0x8c,0x82,0x00,0xaa,0x00,0x4b,0xa9,0x0b } };
+typedef struct { void **vtbl; LONG refs; } CountedPInfo;
+static void *g_cpinfo_vtbl[7] = {
+    (void *)cunk_qi, (void *)cunk_addref, (void *)cunk_release,
+    (void *)curi_stub, (void *)curi_stub, (void *)curi_stub, (void *)curi_stub
+};
+typedef struct { void **vtbl; LONG refs; CountedPInfo *pi; int throw_rel; } ThrowRelCF;
+static HRESULT WINAPI trcf_qi(void *s, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &kIID_IInternetProtocolInfo)) {
+        CountedPInfo *pi = ((ThrowRelCF *)s)->pi;
+        InterlockedIncrement(&pi->refs);
+        *out = pi;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI trcf_rel(void *s)
+{
+    ThrowRelCF *c = (ThrowRelCF *)s;
+    ULONG r = (ULONG)InterlockedDecrement(&c->refs);
+    if (c->throw_rel) RaiseException(TEST_EXC, 0, 0, NULL);
+    return r;
+}
+static void *g_trcf_vtbl[] = { (void *)trcf_qi, (void *)cunk_addref, (void *)trcf_rel, (void *)curi_stub, (void *)curi_stub };
+typedef HRESULT (WINAPI *pCoInternetParseUrl_r)(LPCWSTR, PARSEACTION, DWORD, LPWSTR, DWORD, DWORD *, DWORD);
+static pCoInternetParseUrl_r g_fn_parseurl = NULL;
+static void call_parseurl_cb(void *arg)
+{
+    (void)arg;
+    WCHAR buf[64];
+    DWORD got = 0;
+    g_fn_parseurl(L"h15pinfo://x", PARSE_CANONICALIZE, 0, buf, 64, &got, 0);
+}
 
 typedef struct { IInternetProtocol *bp; OuterSink *sink; DummyBI *bi; } StartBpArg;
 static void call_bp_start_cb(void *arg)
@@ -1087,7 +1205,7 @@ static void test_h15i_11_and_19_urlmon(void)
             if (SUCCEEDED(hr) && bp) {
                 proto.bp = bp;
                 OuterSink sink = { g_os_vtbl, 1, 0, 0 };
-                DummyBI bi = { g_dbi_vtbl, 1 };
+                DummyBI bi = { g_dbi_vtbl, 1, 0 };
                 IInternetProtocol_Start(bp, L"h15sniff://x", (IInternetProtocolSink *)&sink, (IInternetBindInfo *)&bi, 0x00000010 /* PI_MIMEVERIFICATION */, 0);
                 CHECK(proto.reent_got == 4 && memcmp(proto.reent_out, "ABCD", 4) == 0,
                       "H15I-19: read_inner_with_buf in_sniff copies bytes into pv (got=%lu bytes=%02x%02x%02x%02x)",
@@ -1103,7 +1221,7 @@ static void test_h15i_11_and_19_urlmon(void)
                 proto.bp = NULL;
                 proto.read_calls = 10;
                 OuterSink sink = { g_os_vtbl, 1, 1, 0 };
-                DummyBI bi = { g_dbi_vtbl, 1 };
+                DummyBI bi = { g_dbi_vtbl, 1, 0 };
                 StartBpArg a = { bp, &sink, &bi };
                 struct seh_node sn = { 0 };
                 int caught = seh_call(call_bp_start_cb, &a, &sn);
@@ -1117,9 +1235,64 @@ static void test_h15i_11_and_19_urlmon(void)
                 IInternetProtocol_Terminate(bp, 0);
                 IInternetProtocol_Release(bp);
             }
+
+            /* Review #1: BindProtocolObj::start_internal SEH in pOIBindInfo->AddRef must not leak proto or sink */
+            bp = NULL;
+            hr = IInternetSession_CreateBinding(sess, NULL, L"h15sniff://x", NULL, NULL, &bp, 0);
+            if (SUCCEEDED(hr) && bp) {
+                proto.bp = NULL;
+                proto.refs = 1;
+                OuterSink sink = { g_os_vtbl, 1, 0, 0 };
+                DummyBI bi = { g_dbi_vtbl, 1, 1 /* throw_addref */ };
+                StartBpArg a = { bp, &sink, &bi };
+                struct seh_node sn = { 0 };
+                int caught = seh_call(call_bp_start_cb, &a, &sn);
+                CHECK(caught == 1 && proto.refs == 1 && sink.refs == 1,
+                      "H15I-11 rev#1: start_internal AddRef SEH no ref leak (caught=%d proto=%ld sink=%ld)",
+                      caught, (long)proto.refs, (long)sink.refs);
+                IInternetProtocol_Release(bp);
+            }
             IInternetSession_UnregisterNameSpace(sess, (IClassFactory *)&cf, L"h15sniff");
         }
+
+        /* Review #2: find_protocol_info cf->Release() throws SEH -> pinfo must not leak */
+        g_fn_parseurl = (pCoInternetParseUrl_r)GetProcAddress(um, "CoInternetParseUrl");
+        if (g_fn_parseurl) {
+            CountedPInfo pi = { g_cpinfo_vtbl, 1 };
+            ThrowRelCF trcf = { g_trcf_vtbl, 1, &pi, 0 };
+            static const GUID kCLSID_H15PInfo = { 0x15151516, 0x1440, 0x4000, { 0x80,0x00,0x00,0x00,0x00,0x00,0x15,0x11 } };
+            if (SUCCEEDED(IInternetSession_RegisterNameSpace(sess, (IClassFactory *)&trcf, &kCLSID_H15PInfo, L"h15pinfo", 0, NULL, 0))) {
+                trcf.throw_rel = 1;
+                struct seh_node sn = { 0 };
+                int caught = seh_call(call_parseurl_cb, NULL, &sn);
+                trcf.throw_rel = 0;
+                CHECK(caught == 1 && pi.refs == 1,
+                      "H15I-11 rev#2: find_protocol_info cf->Release SEH releases pinfo (caught=%d pi=%ld)",
+                      caught, (long)pi.refs);
+                IInternetSession_UnregisterNameSpace(sess, (IClassFactory *)&trcf, L"h15pinfo");
+            }
+        }
         IInternetSession_Release(sess);
+    }
+
+    /* Review #2: uri_from_moniker uc->Release() throws SEH -> returned IUri must not leak */
+    {
+        pCreateURLMonikerEx2_r pMkEx2 = (pCreateURLMonikerEx2_r)GetProcAddress(um, "CreateURLMonikerEx2");
+        typedef HRESULT (WINAPI *pCreateUri_r)(LPCWSTR, DWORD, DWORD_PTR, IUri **);
+        pCreateUri_r pMkUri = (pCreateUri_r)GetProcAddress(um, "CreateUri");
+        IUri *rel = NULL;
+        if (pMkEx2 && pMkUri && SUCCEEDED(pMkUri(L"http://example.com/r", Uri_CREATE_CANONICALIZE, 0, &rel)) && rel) {
+            CountedUri cu = { g_curi_vtbl, 1 };
+            ThrowReleaseUC uc = { g_truc_vtbl, 1, &cu };
+            MockCtxMk ctx = { g_mcmk_vtbl, 1, &uc };
+            MkEx2Arg a = { pMkEx2, (IMoniker *)&ctx, rel };
+            struct seh_node sn = { 0 };
+            int caught = seh_call(call_mkex2_cb, &a, &sn);
+            CHECK(caught == 1 && cu.refs == 1,
+                  "H15I-11 rev#2: uri_from_moniker uc->Release SEH releases IUri (caught=%d cu=%ld)",
+                  caught, (long)cu.refs);
+            IUri_Release(rel);
+        }
     }
 }
 
