@@ -683,16 +683,27 @@ extern bool tt_loader_lock_held(void); /* src/loader.cpp */
 
 namespace {
 
-struct MappedRegularFile {
-    uint8_t *owned = nullptr;
-    const uint8_t *data = nullptr;
-    size_t size = 0;
-    ~MappedRegularFile() { free(owned); }
+struct RegularPeFd {
+    tt::Ref obj;
+    int fd = -1;
+    uint64_t size = 0;
 };
 
-/* H7P-15: Read regular PE files into a bounded fallible heap buffer via pread (never live disk mmap)
- * so concurrent SetEndOfFile/ftruncate cannot kill the process with SIGBUS. Preserves fd seek offset. */
-NTSTATUS map_regular_file_handle(HANDLE file, MappedRegularFile *out)
+struct FdPeHdr {
+    uint16_t characteristics = 0;
+    uint32_t checksum = 0;
+    uint32_t size_of_headers = 0;
+    uint32_t imp_rva = 0;
+    uint32_t imp_sz = 0;
+    bool is_pe64 = false;
+    uint64_t file_size = 0;
+    struct Sec { uint32_t vsize, va, raw_sz, raw_ptr; };
+    std::vector<Sec> secs;
+};
+
+/* SIB-FCAP-3: Validate regular PE file handle without slurping the file into RAM (zero SIGBUS,
+ * preserves fd seek offset, supports full 4 GiB PE files on both x64 and i386). */
+NTSTATUS open_regular_pe_fd(HANDLE file, RegularPeFd *out)
 {
     LONG_PTR v = (LONG_PTR)file;
     if (v == -1 || v == -2 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
@@ -704,18 +715,103 @@ NTSTATUS map_regular_file_handle(HANDLE file, MappedRegularFile *out)
     struct stat st = {};
     if (fstat(obj->u.file.fd, &st) != 0 || !S_ISREG(st.st_mode)) return ST_INVALID_IMAGE_FORMAT;
     if (st.st_size < 0x40 || (uint64_t)st.st_size > 0xFFFFFFFFull) return ST_INVALID_IMAGE_FORMAT;
-    constexpr size_t kMaxPeRead = TT_64 ? (256u * 1024u * 1024u) : (64u * 1024u * 1024u);
-    size_t sz = (size_t)st.st_size;
-    if (sz > kMaxPeRead) return ST_NO_MEMORY;
-    uint8_t *buf = (uint8_t *)malloc(sz);
-    if (!buf) return ST_NO_MEMORY;
-    ssize_t got = tt_pread_some(obj->u.file.fd, buf, sz, 0);
-    if (got < 0 || (size_t)got < 0x40u) { free(buf); return ST_INVALID_IMAGE_FORMAT; }
-    free(out->owned);
-    out->owned = buf;
-    out->data = buf;
-    out->size = (size_t)got;
+    out->fd = obj->u.file.fd;
+    out->size = (uint64_t)st.st_size;
+    out->obj = std::move(obj);
     return ST_SUCCESS;
+}
+
+NTSTATUS parse_pe_fd(int fd, uint64_t file_sz, FdPeHdr *out)
+{
+    uint8_t dos[0x40];
+    if (file_sz < sizeof dos || !tt_pread_all(fd, dos, sizeof dos, 0)) return ST_INVALID_IMAGE_FORMAT;
+    if (tt_pe_rd16(dos) != 0x5A4Du) return ST_INVALID_IMAGE_FORMAT;
+    uint32_t e = tt_pe_rd32(dos + 0x3Cu);
+    uint64_t opt_off = (uint64_t)e + 24u;
+    if (!e || opt_off > file_sz || file_sz - opt_off < 2u) return ST_INVALID_IMAGE_FORMAT;
+    uint8_t coff[26];
+    if (!tt_pread_all(fd, coff, sizeof coff, e) || tt_pe_rd32(coff) != 0x00004550u) return ST_INVALID_IMAGE_FORMAT;
+    uint16_t nsec = tt_pe_rd16(coff + 6u);
+    uint16_t opt_sz = tt_pe_rd16(coff + 20u);
+    uint16_t chars = tt_pe_rd16(coff + 22u);
+    uint16_t magic = tt_pe_rd16(coff + 24u);
+    bool pe64 = (magic == 0x020Bu);
+    if (!pe64 && magic != 0x010Bu) return ST_INVALID_IMAGE_FORMAT;
+    size_t min_opt = pe64 ? 112u : 96u;
+    if (opt_sz < min_opt || (uint64_t)opt_sz > file_sz - opt_off) return ST_INVALID_IMAGE_FORMAT;
+    uint64_t sec_off = opt_off + (uint64_t)opt_sz;
+    uint64_t sec_bytes = (uint64_t)nsec * 40u;
+    if (sec_off > file_sz || sec_bytes > file_sz - sec_off) return ST_INVALID_IMAGE_FORMAT;
+    size_t tail_sz = (size_t)opt_sz + (size_t)sec_bytes;
+    uint8_t *tail = (uint8_t *)malloc(tail_sz);
+    if (!tail) return ST_NO_MEMORY;
+    if (!tt_pread_all(fd, tail, tail_sz, opt_off)) { free(tail); return ST_INVALID_IMAGE_FORMAT; }
+
+    out->characteristics = chars;
+    out->is_pe64 = pe64;
+    out->size_of_headers = tt_pe_rd32(tail + 60u);
+    out->checksum = tt_pe_rd32(tail + 64u);
+    out->file_size = file_sz;
+    out->imp_rva = 0;
+    out->imp_sz = 0;
+    uint32_t ndirs = tt_pe_rd32(tail + (pe64 ? 108u : 92u));
+    uint32_t max_opt_dirs = (uint32_t)(((size_t)opt_sz - min_opt) / 8u);
+    if (ndirs > 16u) ndirs = 16u;
+    if (ndirs > max_opt_dirs) ndirs = max_opt_dirs;
+    if (ndirs > 1u) {
+        const uint8_t *imp_dd = tail + min_opt + 8u;
+        out->imp_rva = tt_pe_rd32(imp_dd);
+        out->imp_sz = tt_pe_rd32(imp_dd + 4u);
+    }
+    out->secs.resize(nsec);
+    const uint8_t *sp = tail + opt_sz;
+    for (uint16_t i = 0; i < nsec; i++, sp += 40u) {
+        out->secs[i] = { tt_pe_rd32(sp + 8u), tt_pe_rd32(sp + 12u), tt_pe_rd32(sp + 16u), tt_pe_rd32(sp + 20u) };
+    }
+    free(tail);
+    return ST_SUCCESS;
+}
+
+uint64_t pe_fd_rva_to_off(const FdPeHdr &pe, uint32_t rva, uint32_t need)
+{
+    if (rva < pe.size_of_headers) {
+        if ((uint64_t)rva <= pe.file_size && (uint64_t)need <= pe.file_size - rva && (need > 0u || (uint64_t)rva < pe.file_size))
+            return (uint64_t)rva;
+        return (uint64_t)-1;
+    }
+    for (const auto &s : pe.secs) {
+        uint32_t span = s.vsize > s.raw_sz ? s.vsize : s.raw_sz;
+        if (rva >= s.va && (rva - s.va) < span) {
+            uint32_t delta = rva - s.va;
+            if (delta >= s.raw_sz || need > s.raw_sz - delta) return (uint64_t)-1;
+            uint64_t foff = (uint64_t)s.raw_ptr + (uint64_t)delta;
+            if (foff > pe.file_size || (uint64_t)need > pe.file_size - foff || (need == 0u && foff >= pe.file_size))
+                return (uint64_t)-1;
+            return foff;
+        }
+    }
+    return (uint64_t)-1;
+}
+
+bool stream_pe_checksum_fd(int fd, uint64_t file_sz, uint32_t stored_checksum, uint32_t *out_checksum)
+{
+    constexpr size_t kChunk = 65536u;
+    uint8_t *buf = (uint8_t *)malloc(kChunk);
+    if (!buf) return false;
+    uint32_t sum = 0;
+    uint64_t off = 0;
+    while (off < file_sz) {
+        size_t want = (size_t)std::min<uint64_t>(kChunk, file_sz - off);
+        ssize_t got = tt_pread_some(fd, buf, want, off);
+        if (got < 0) { free(buf); return false; }
+        if (got == 0) break;
+        sum = tt_pe_checksum_update(sum, (size_t)off, buf, (size_t)got);
+        off += (uint64_t)got;
+    }
+    free(buf);
+    if (off < 0x40u) return false;
+    *out_checksum = tt_pe_checksum_finalize(sum, (size_t)off, stored_checksum);
+    return true;
 }
 
 bool parse_pe_buffer(const uint8_t *b, size_t len, tt_pe_view *pe, bool probe_guest = false)
@@ -747,104 +843,93 @@ bool parse_pe_buffer(const uint8_t *b, size_t len, tt_pe_view *pe, bool probe_gu
     return tt_pe_parse(b, len, pe);
 }
 
-uint32_t compute_pe_checksum(const tt_pe_view &pe)
+bool read_fd_cstr(int fd, const FdPeHdr &pe, uint32_t rva, std::string *out)
 {
-    return tt_pe_checksum(pe.base, pe.len, pe.checksum);
+    uint64_t off = pe_fd_rva_to_off(pe, rva, 1u);
+    if (off == (uint64_t)-1) return false;
+    out->clear();
+    char chunk[256];
+    uint64_t cur = off;
+    while (cur < pe.file_size) {
+        size_t want = (size_t)std::min<uint64_t>(sizeof chunk, pe.file_size - cur);
+        ssize_t got = tt_pread_some(fd, chunk, want, cur);
+        if (got <= 0) return false;
+        const void *nul = memchr(chunk, 0, (size_t)got);
+        if (nul) {
+            out->append(chunk, (size_t)((const char *)nul - chunk));
+            return true;
+        }
+        out->append(chunk, (size_t)got);
+        cur += (uint64_t)got;
+    }
+    return false;
 }
 
-bool read_file_cstr(const tt_pe_view &pe, uint32_t rva, std::string *out, size_t max_len = 512)
+void walk_pe_imports_fd(int fd, const FdPeHdr &pe, std::vector<std::string> *dlls_out,
+                        std::vector<std::pair<std::string, std::string>> *pairs_out)
 {
-    size_t off = tt_pe_rva_to_off(&pe, rva, 1u);
-    if (off == TT_PE_NO_OFF) return false;
-    size_t avail = pe.len - off;
-    if (avail > max_len) avail = max_len;
-    const char *s = (const char *)(pe.base + off);
-    size_t n = 0;
-    while (n < avail && s[n] != '\0') n++;
-    if (n == avail && (off + n >= pe.len || s[n] != '\0')) return false;
-    out->assign(s, n);
-    return true;
-}
-
-NTSTATUS walk_pe_imports(const tt_pe_view &pe, void (WINAPI *cb)(void *, const char *), void *cb_param,
-                         std::vector<std::string> *dlls_out, std::vector<std::pair<std::string, std::string>> *pairs_out)
-{
-    uint32_t imp_rva = 0, imp_sz = 0;
-    if (!tt_pe_dir(&pe, 1u, &imp_rva, &imp_sz) || !imp_rva || !imp_sz) return ST_SUCCESS;
-    size_t imp_off = tt_pe_rva_to_off(&pe, imp_rva, 0u);
-    if (imp_off == TT_PE_NO_OFF) return ST_SUCCESS;
-    constexpr size_t kMaxDescs = 4096;
-    for (size_t idx = 0; idx < kMaxDescs; idx++) {
-        size_t d_off = 0;
-        if (__builtin_add_overflow(imp_off, idx * 20, &d_off) || d_off > pe.len || pe.len - d_off < 20)
-            break;
-        uint32_t oft = 0, name_rva = 0, ft = 0;
-        memcpy(&oft, pe.base + d_off, 4);
-        memcpy(&name_rva, pe.base + d_off + 12, 4);
-        memcpy(&ft, pe.base + d_off + 16, 4);
+    if (!pe.imp_rva || !pe.imp_sz) return;
+    uint64_t imp_off = pe_fd_rva_to_off(pe, pe.imp_rva, 0u);
+    if (imp_off == (uint64_t)-1) return;
+    for (uint64_t d_off = imp_off; d_off <= pe.file_size && pe.file_size - d_off >= 20u; d_off += 20u) {
+        uint8_t desc[20];
+        if (!tt_pread_all(fd, desc, sizeof desc, d_off)) break;
+        uint32_t oft = tt_pe_rd32(desc + 0u), name_rva = tt_pe_rd32(desc + 12u), ft = tt_pe_rd32(desc + 16u);
         if (!oft && !name_rva && !ft) break;
         std::string dll_name;
-        if (!name_rva || !read_file_cstr(pe, name_rva, &dll_name)) continue;
+        if (!name_rva || !read_fd_cstr(fd, pe, name_rva, &dll_name)) continue;
         if (dlls_out) dlls_out->push_back(dll_name);
-        if (cb) {
-            if (!tt_code_callable((const void *)cb)) return ST_ACCESS_VIOLATION;
-            size_t nsz = dll_name.size() + 1;
-            char *gname = (char *)tt_heap_alloc(nsz, false);
-            if (!gname) return ST_NO_MEMORY;
-            memcpy(gname, dll_name.c_str(), nsz);
-            if (!pairs_out) { dll_name.clear(); dll_name.shrink_to_fit(); }
-            {
-                tt::UnwindUndo gname_undo(gname, [](void *p) { tt_heap_free(p); });
-                tt::AppCall app;
-                cb(cb_param, gname);
-            }
-            tt_heap_free(gname);
-        }
         if (pairs_out) {
             uint32_t thunk_rva = oft ? oft : ft;
-            size_t t_off = thunk_rva ? tt_pe_rva_to_off(&pe, thunk_rva, 0u) : TT_PE_NO_OFF;
-            if (t_off != TT_PE_NO_OFF) {
-                size_t stride = pe.is_pe64 ? 8 : 4;
+            uint64_t t_off = thunk_rva ? pe_fd_rva_to_off(pe, thunk_rva, 0u) : (uint64_t)-1;
+            if (t_off != (uint64_t)-1) {
+                size_t stride = pe.is_pe64 ? 8u : 4u;
                 std::string dll_low = dll_name;
                 for (char &c : dll_low) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-                constexpr size_t kMaxThunks = 65536;
-                for (size_t ti = 0; ti < kMaxThunks; ti++) {
-                    size_t cur = 0;
-                    if (__builtin_add_overflow(t_off, ti * stride, &cur) || cur > pe.len || pe.len - cur < stride)
-                        break;
-                    uint64_t val = 0;
-                    if (pe.is_pe64) {
-                        memcpy(&val, pe.base + cur, 8);
-                        if (!val) break;
-                        if (val & (1ull << 63)) {
-                            char obuf[32];
-                            snprintf(obuf, sizeof obuf, "#%llu", (unsigned long long)(val & 0xFFFFu));
-                            pairs_out->emplace_back(dll_low, obuf);
-                            continue;
+                uint8_t tbuf[4096];
+                uint64_t cur = t_off;
+                bool done = false;
+                while (!done && cur <= pe.file_size && pe.file_size - cur >= stride) {
+                    size_t avail = (size_t)std::min<uint64_t>(sizeof tbuf, pe.file_size - cur);
+                    avail -= avail % stride;
+                    if (!avail) break;
+                    ssize_t got = tt_pread_some(fd, tbuf, avail, cur);
+                    if (got < (ssize_t)stride) break;
+                    size_t nent = (size_t)got / stride;
+                    for (size_t ei = 0; ei < nent; ei++) {
+                        uint64_t val = 0;
+                        if (pe.is_pe64) {
+                            val = tt_pe_rd64(tbuf + ei * 8u);
+                            if (!val) { done = true; break; }
+                            if (val & (1ull << 63)) {
+                                char obuf[32];
+                                snprintf(obuf, sizeof obuf, "#%llu", (unsigned long long)(val & 0xFFFFu));
+                                pairs_out->emplace_back(dll_low, obuf);
+                                continue;
+                            }
+                        } else {
+                            uint32_t v32 = tt_pe_rd32(tbuf + ei * 4u);
+                            if (!v32) { done = true; break; }
+                            if (v32 & 0x80000000u) {
+                                char obuf[32];
+                                snprintf(obuf, sizeof obuf, "#%u", (unsigned)(v32 & 0xFFFFu));
+                                pairs_out->emplace_back(dll_low, obuf);
+                                continue;
+                            }
+                            val = v32;
                         }
-                    } else {
-                        uint32_t v32 = 0;
-                        memcpy(&v32, pe.base + cur, 4);
-                        if (!v32) break;
-                        if (v32 & 0x80000000u) {
-                            char obuf[32];
-                            snprintf(obuf, sizeof obuf, "#%u", (unsigned)(v32 & 0xFFFFu));
-                            pairs_out->emplace_back(dll_low, obuf);
-                            continue;
+                        if (val > 0xFFFFFFFFull - 2u) continue;
+                        std::string fn;
+                        if (read_fd_cstr(fd, pe, (uint32_t)(val + 2u), &fn)) {
+                            for (char &c : fn) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                            pairs_out->emplace_back(dll_low, std::move(fn));
                         }
-                        val = v32;
                     }
-                    if (val > 0xFFFFFFFFull - 2) continue;
-                    std::string fn;
-                    if (read_file_cstr(pe, (uint32_t)(val + 2), &fn)) {
-                        for (char &c : fn) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-                        pairs_out->emplace_back(dll_low, std::move(fn));
-                    }
+                    cur += (uint64_t)(nent * stride);
                 }
             }
         }
     }
-    return ST_SUCCESS;
 }
 
 struct LDR_IMPORT_CALLBACK_INFO_ {
@@ -873,20 +958,39 @@ NTSTATUS verify_image_checksum_impl(HANDLE file, void (WINAPI *cb)(void *, const
     NTSTATUS pst = 0;
     if (chars_out && !tt_probe_write_range(chars_out, sizeof(USHORT), &pst)) return pst;
     if (cb && !tt_code_callable((const void *)cb)) return ST_ACCESS_VIOLATION;
-    auto *mf = new (std::nothrow) MappedRegularFile();
-    if (!mf) return ST_NO_MEMORY;
-    if (NTSTATUS st = map_regular_file_handle(file, mf)) { delete mf; return st; }
-    tt_pe_view pe{};
-    if (!parse_pe_buffer(mf->data, mf->size, &pe)) { delete mf; return ST_INVALID_IMAGE_FORMAT; }
-    if (chars_out) *chars_out = pe.characteristics;
-    uint32_t computed = compute_pe_checksum(pe);
-    if (pe.checksum != computed) { delete mf; return ST_IMAGE_CHECKSUM_MISMATCH; }
-    NTSTATUS ret = ST_SUCCESS;
-    if (cb) {
-        tt::UnwindUndo mf_undo(mf, [](void *p) { delete static_cast<MappedRegularFile *>(p); });
-        ret = walk_pe_imports(pe, cb, cb_param, nullptr, nullptr);
+    auto *dlls = cb ? new (std::nothrow) std::vector<std::string>() : nullptr;
+    if (cb && !dlls) return ST_NO_MEMORY;
+    {
+        RegularPeFd rpe;
+        if (NTSTATUS st = open_regular_pe_fd(file, &rpe)) { delete dlls; return st; }
+        FdPeHdr pe;
+        if (NTSTATUS st = parse_pe_fd(rpe.fd, rpe.size, &pe)) { delete dlls; return st; }
+        if (chars_out) *chars_out = pe.characteristics;
+        uint32_t computed = 0;
+        if (!stream_pe_checksum_fd(rpe.fd, rpe.size, pe.checksum, &computed)) { delete dlls; return ST_INVALID_IMAGE_FORMAT; }
+        if (pe.checksum != computed) { delete dlls; return ST_IMAGE_CHECKSUM_MISMATCH; }
+        if (dlls) walk_pe_imports_fd(rpe.fd, pe, dlls, nullptr);
     }
-    delete mf;
+    NTSTATUS ret = ST_SUCCESS;
+    if (dlls) {
+        {
+            tt::UnwindUndo dlls_undo(dlls, [](void *p) { delete static_cast<std::vector<std::string> *>(p); });
+            for (const std::string &dll_name : *dlls) {
+                if (!tt_code_callable((const void *)cb)) { ret = ST_ACCESS_VIOLATION; break; }
+                size_t nsz = dll_name.size() + 1;
+                char *gname = (char *)tt_heap_alloc(nsz, false);
+                if (!gname) { ret = ST_NO_MEMORY; break; }
+                memcpy(gname, dll_name.c_str(), nsz);
+                {
+                    tt::UnwindUndo gname_undo(gname, [](void *p) { tt_heap_free(p); });
+                    tt::AppCall app;
+                    cb(cb_param, gname);
+                }
+                tt_heap_free(gname);
+            }
+        }
+        delete dlls;
+    }
     return ret;
 }
 
@@ -915,13 +1019,13 @@ static WINAPI NTSTATUS tt_RtlComputeImportTableHash(HANDLE file, char *hash16, U
     if (revision != 1) return ST_INVALID_PARAMETER;
     if (!hash16) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(hash16, 16, &pst)) return pst;
-    MappedRegularFile mf;
-    if (NTSTATUS st = map_regular_file_handle(file, &mf)) return st;
-    tt_pe_view pe{};
-    if (!parse_pe_buffer(mf.data, mf.size, &pe)) return ST_INVALID_IMAGE_FORMAT;
+    RegularPeFd rpe;
+    if (NTSTATUS st = open_regular_pe_fd(file, &rpe)) return st;
+    FdPeHdr pe;
+    if (NTSTATUS st = parse_pe_fd(rpe.fd, rpe.size, &pe)) return st;
 
     std::vector<std::pair<std::string, std::string>> pairs;
-    walk_pe_imports(pe, nullptr, nullptr, nullptr, &pairs);
+    walk_pe_imports_fd(rpe.fd, pe, nullptr, &pairs);
     std::sort(pairs.begin(), pairs.end());
 
     API(md5_init, "ntdll", MD5Init, void (WINAPI *MD5Init_t)(void *));

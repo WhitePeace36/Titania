@@ -1092,9 +1092,9 @@ void tt_sxs_prefix_init(const char *prefix)
         std::string key = std::string(arch) + "_microsoft.windows.common-controls_" + tok + "_" + ver + "_none_";
         key += key_hash(key);
         std::string mpath = man + "/" + key + ".manifest";
+        mkdir_ci(sxs, key.c_str());
         struct stat st;
         if (stat(mpath.c_str(), &st)) {
-            mkdir_ci(sxs, key.c_str());
             write_new(mpath, std::string("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
                 "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n"
                 "  <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"") + ver +

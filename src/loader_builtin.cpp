@@ -131,7 +131,7 @@ static constexpr struct { const char *name; const char *group; } builtins[] = {
     { "dsrole", "kernel32" }, { "netutils", "netutils" }, { "wkscli", "wkscli" }, { "srvcli", "srvcli" }, { "logoncli", "logoncli" }, { "samcli", "samcli" },
     { "mpr", "mpr" }, { "dnsapi", "dnsapi" }, { "wldap32", "wldap32" }, { "wtsapi32", "kernel32" }, { "ntmarta", "ntmarta" },
     /* security and crypto */
-    { "bcrypt", "bcrypt" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "ncrypt" }, { "crypt32", "crypt32" },
+    { "bcrypt", "bcrypt" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "ncrypt" }, { "crypt32", "crypt32" }, { "dpapi", "dpapi" },
     { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "cryptnet" }, { "softpub", "softpub" }, { "cryptdlg", "cryptdlg" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "mssip32", "mssip32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "esent" }, { "wevtapi", "wevtapi" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "ktmw32" }, { "mscms", "mscms" }, { "wintrust", "wintrust" }, { "winscard", "winscard" },
     { "authz", "authz" }, { "ntdsapi", "ntdsapi" }, { "davclnt", "davclnt" }, { "scardsvr", "scardsvr" }, { "scarddlg", "scarddlg" }, { "dhcpsapi", "dhcpsapi" },
     { "samlib", "samlib" }, { "webauthn", "webauthn" }, { "winbio", "winbio" },
@@ -142,8 +142,8 @@ static constexpr struct { const char *name; const char *group; } builtins[] = {
     /* C runtime */
     { "msvcrt", "msvcrt" }, { "crtdll", "msvcrt" }, { "msvcirt", "msvcirt" },
     /* windowing, shell, COM */
-    { "user32", "user32" }, { "ism", "user32" }, { "kbdus", "kbdus" }, { "gdi32", "gdi32" }, { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
-    { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "windows.storage", "windows.storage" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
+    { "user32", "user32" }, { "ism", "user32" }, { "kbdus", "kbdus" }, { "gdi32", "gdi32" }, { "gdi32full", "gdi32" }, { "lpk", "lpk" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
+    { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "windows.storage", "windows.storage" }, { "combase", "user32" }, { "clbcatq", "clbcatq" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" },
 #ifndef __x86_64__
     { "olepro32", "olepro32" },
@@ -156,7 +156,7 @@ static constexpr struct { const char *name; const char *group; } builtins[] = {
     { "wing32", "wing32" }, { "dciman32", "dciman32" }, { "compstui", "compstui" }, { "magnification", "magnification" }, { "icmui", "icmui" },
     { "dwrite", "dwrite" }, { "d2d1", "d2d1" }, { "dcomp", "dcomp" }, { "windowscodecs", "windowscodecs" }, { "windowscodecsext", "windowscodecsext" },
     { "shdocvw", "shdocvw" },
-    { "uiautomationcore", "uiautomationcore" }, { "ninput", "ninput" }, { "oleacc", "oleacc" }, { "coremessaging", "coremessaging" }, { "twinapi.appcore", "twinapi.appcore" }, { "setupapi", "setupapi" }, { "updspapi", "updspapi" }, { "advpack", "advpack" }, { "sfc", "sfc" }, { "sfc_os", "sfc" }, { "difxapi", "difxapi" }, { "newdev", "newdev" }, { "dbghelp", "dbghelp" }, { "dbgeng", "dbgeng" }, { "imagehlp", "dbghelp" }, { "wer", "wer" }, { "faultrep", "faultrep" }, { "msi", "msi" }, { "msisip", "msisip" }, { "mspatcha", "mspatcha" }, { "mstask", "mstask" },
+    { "uiautomationcore", "uiautomationcore" }, { "ninput", "ninput" }, { "oleacc", "oleacc" }, { "coremessaging", "coremessaging" }, { "twinapi.appcore", "twinapi.appcore" }, { "twinui", "twinui" }, { "setupapi", "setupapi" }, { "updspapi", "updspapi" }, { "advpack", "advpack" }, { "sfc", "sfc" }, { "sfc_os", "sfc" }, { "difxapi", "difxapi" }, { "newdev", "newdev" }, { "dbghelp", "dbghelp" }, { "dbgcore", "dbgcore" }, { "dbgeng", "dbgeng" }, { "imagehlp", "dbghelp" }, { "wer", "wer" }, { "faultrep", "faultrep" }, { "msi", "msi" }, { "msisip", "msisip" }, { "mspatcha", "mspatcha" }, { "mstask", "mstask" },
 #ifdef __x86_64__
     { "qmgr", "qmgr" },
 #endif
@@ -197,7 +197,7 @@ static constexpr struct { const char *name; const char *group; } builtins[] = {
     { "wlanapi", "wlanapi" }, { "windows.networking", "windows.networking" },
     { "windows.networking.connectivity", "windows.networking.connectivity" }, { "windows.networking.hostname", "windows.networking.hostname" },
     { "netprofm", "netprofm" },
-    { "hnetcfg", "hnetcfg" }, { "fwpuclnt", "fwpuclnt" }, { "websocket", "websocket" }, { "webservices", "webservices" },
+    { "hnetcfg", "hnetcfg" }, { "upnp", "upnp" }, { "fwpuclnt", "fwpuclnt" }, { "websocket", "websocket" }, { "webservices", "webservices" },
     /* DirectPlay (src/dplay.cpp) */
     { "dplay", "dplay" }, { "dplayx", "dplayx" }, { "dpnet", "dpnet" }, { "dpnaddr", "dpnaddr" },
     { "dpnlobby", "dpnlobby" }, { "dpnhpast", "dpnhpast" }, { "dpnhupnp", "dpnhupnp" },
@@ -901,10 +901,63 @@ static inline const BuiltinExportIdx *exp_idx_try_get(void)
         return idx;
     return nullptr;
 }
+static WINAPI BOOL tt_dpapi_CryptUpdateProtectedState(void *sid, const WCHAR *old_pwd, DWORD flags, DWORD *unchanged, DWORD *recovered)
+{
+    (void)sid; (void)old_pwd; (void)flags;
+    if (unchanged && tt_mem_writable(unchanged, sizeof *unchanged)) *unchanged = 0;
+    if (recovered && tt_mem_writable(recovered, sizeof *recovered)) *recovered = 0;
+    return TRUE;
+}
+
+/* Populate lpk.dll and dpapi.dll alias export tables directly from existing gdi32/usp10/crypt32 tables
+ * so both functions and data exports (LpkEditControl) share exact target pointers without wrappers. */
+static void init_alias_exports_locked(void)
+{
+    static bool done = false;
+    if (done) return;
+    done = true;
+
+    auto find_raw = [](const char *dll, const char *sym) -> void * {
+        for (tt_export_table *t = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE); t; t = t->next) {
+            if (strcmp(t->dll, dll)) continue;
+            for (size_t i = 0; i < t->count; i++)
+                if (t->exports[i].fn && !strcmp(t->exports[i].name, sym)) return t->exports[i].fn;
+        }
+        return nullptr;
+    };
+
+    static const struct { const char *src_dll; const char *name; } lpk_spec[] = {
+        { "gdi32", "LpkInitialize" }, { "gdi32", "LpkExtTextOut" }, { "gdi32", "LpkGetCharacterPlacement" },
+        { "gdi32", "LpkGetTextExtentExPoint" }, { "gdi32", "LpkDrawTextEx" }, { "gdi32", "LpkPSMTextOut" },
+        { "gdi32", "LpkTabbedTextOut" }, { "gdi32", "LpkUseGDIWidthCache" }, { "gdi32", "LpkGetEditControl" },
+        { "gdi32", "LpkpInitializeEditControl" }, { "gdi32", "ftsWordBreak" }, { "gdi32", "LpkEditControl" },
+        { "gdi32", "LpkpEditControlSize" }, { "usp10", "LpkPresent" },
+    };
+    static tt_export lpk_ex[std::size(lpk_spec)];
+    static tt_export_table lpk_tab = { "lpk", lpk_ex, 0, nullptr };
+    size_t nlpk = 0;
+    for (const auto &s : lpk_spec)
+        if (void *fn = find_raw(s.src_dll, s.name)) lpk_ex[nlpk++] = { s.name, fn };
+    if (nlpk) { lpk_tab.count = nlpk; tt_register_exports(&lpk_tab); }
+
+    static const char *const dpapi_names[] = {
+        "CryptProtectMemory", "CryptUnprotectMemory", "CryptProtectData", "CryptUnprotectData",
+    };
+    static tt_export dpapi_ex[std::size(dpapi_names) + 1];
+    static tt_export_table dpapi_tab = { "dpapi", dpapi_ex, 0, nullptr };
+    size_t ndp = 0;
+    for (const char *nm : dpapi_names)
+        if (void *fn = find_raw("crypt32", nm)) dpapi_ex[ndp++] = { nm, fn };
+    dpapi_ex[ndp++] = { "CryptUpdateProtectedState", (void *)tt_dpapi_CryptUpdateProtectedState };
+    dpapi_tab.count = ndp;
+    tt_register_exports(&dpapi_tab);
+}
+
 static BuiltinExportIdx *exp_idx_get(void)
 {
     if (const BuiltinExportIdx *idx = exp_idx_try_get()) return (BuiltinExportIdx *)idx;
     tt::ScopedLock l(g_exp_idx_lock);
+    init_alias_exports_locked();
     tt_export_table *head = __atomic_load_n(&export_tables, __ATOMIC_ACQUIRE);
     BuiltinExportIdx *cur = __atomic_load_n(&g_exp_idx, __ATOMIC_RELAXED);
     if (cur && cur->head == head &&
@@ -1675,6 +1728,7 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
 bool tt_builtin_exports_nothing(const char *lname);   /* loader.cpp */
 int tt_check_exports(void)
 {
+    exp_idx_get();
     std::unordered_map<std::string, std::vector<std::pair<const char *, void *>>> by_name;
     for (tt_export_table *t = export_tables; t; t = t->next)
         for (size_t i = 0; i < t->count; i++) by_name[t->exports[i].name].push_back({ t->dll, t->exports[i].fn });
@@ -1728,8 +1782,8 @@ int tt_check_exports(void)
     }
     int empty = 0;
     for (const auto &b : builtins)
-        /* Titania has no function of these two: ism (window hosting, private), firewallapi (NetworkIsolation*) */
-        if (strcmp(b.name, "ism") && strcmp(b.name, "firewallapi") && tt_builtin_exports_nothing(b.name)) {
+        /* Titania has no function of ism (window hosting, private) */
+        if (strcmp(b.name, "ism") && tt_builtin_exports_nothing(b.name)) {
             printf("empty export directory: %s\n", b.name);
             empty++;
         }

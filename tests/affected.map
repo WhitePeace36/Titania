@@ -16000,3 +16000,9 @@ src/proton.cpp                       ^test_bbit_preloader_1440\b
 src/prefix_tools.cpp                 ^test_bbit_preloader_1440\b
 src/util/own_symbols.h               ^test_bbit_preloader_1440\b
 tests/test_bbit_preloader_1440.sh    ^test_bbit_preloader_1440\b
+src/dbghelp.cpp           ^test_aion2_dbgcore_1440\b
+src/loader_builtin.cpp    ^test_aion2_dbgcore_1440\b
+src/version.cpp           ^test_aion2_dbgcore_1440\b
+src/actctx.cpp            ^test_aion2_dbgcore_1440\b
+src/com_runtime.cpp       ^test_aion2_dbgcore_1440\b
+src/ntdll_ldr.cpp         ^test_aion2_dbgcore_1440\b

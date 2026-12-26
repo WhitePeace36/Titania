@@ -1152,8 +1152,8 @@ static const char *builtin_class_dll(const char *name)
     if (pfx("wshom_")) return "wshom.ocx";
     if (pfx("vbscript_")) return "vbscript.dll";
     if (pfx("jscript_")) return "jscript.dll";
-    if (pfx("SWbem") || pfx("WinMGMTS")) return "wbemdisp.dll";
-    if (pfx("Wbem")) return "wbemprox.dll";
+    if (pfx("SWbem") || pfx("WinMGMTS")) return "wbem\\wbemdisp.dll";
+    if (pfx("Wbem")) return "wbem\\wbemprox.dll";
     if (pfx("TF_")) return "msctf.dll";
     if (pfx("NetFw") || pfx("UPnPNAT")) return "firewallapi.dll";
     if (pfx("UPnP")) return "upnp.dll";
@@ -2517,6 +2517,70 @@ static WINAPI HRESULT tt_CreateBindCtx(DWORD reserved, IBindCtx **out)
     *out = new (std::nothrow) BindCtx();
     return *out ? S_OK : E_OUTOFMEMORY;
 }
+
+static WINAPI HRESULT tt_twinui_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    static const GUID kAam = { 0x45ba127d, 0x10a8, 0x46ea, { 0x8a, 0xb7, 0x56, 0xea, 0x90, 0x78, 0x94, 0x3c } };
+    if (*clsid != kAam) return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+    return tt_com_builtin_class_object(*clsid, *iid, out);
+}
+
+static WINAPI HRESULT tt_firewallapi_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    static const GUID kKnown[] = {
+        { 0x304ce942, 0x6e39, 0x40d8, { 0x94, 0x3a, 0xb9, 0x13, 0xc4, 0x0c, 0x9c, 0xd4 } }, /* CLSID_NetFwMgr */
+        { 0xe2b3c97f, 0x6ae1, 0x41ac, { 0x81, 0x7a, 0xf6, 0xf9, 0x21, 0x66, 0xd7, 0xdd } }, /* CLSID_NetFwPolicy2 */
+        { 0x2c5bc43e, 0x3369, 0x4c33, { 0xab, 0x0c, 0xbe, 0x94, 0x69, 0x67, 0x7a, 0xf4 } }, /* CLSID_NetFwRule */
+        { 0xec9846b3, 0x2762, 0x4a6b, { 0xa2, 0x14, 0x6a, 0xcb, 0x60, 0x34, 0x62, 0xd2 } }, /* CLSID_NetFwAuthorizedApplication */
+        { 0x0ca545c6, 0x37ad, 0x4a6c, { 0xbf, 0x92, 0x9f, 0x76, 0x10, 0x06, 0x7e, 0xf5 } }, /* CLSID_NetFwOpenPort */
+        { 0x9d745ed8, 0xc514, 0x4d1d, { 0xbf, 0x42, 0x75, 0x1f, 0xed, 0x2d, 0x5a, 0xc7 } }, /* CLSID_NetFwProduct */
+        { 0xcc19079b, 0x8272, 0x4d73, { 0xbb, 0x70, 0xcd, 0xb5, 0x33, 0x52, 0x7b, 0x61 } }, /* CLSID_NetFwProducts */
+        { 0xae1e00aa, 0x3fd5, 0x403c, { 0x8a, 0x27, 0x2b, 0xbd, 0xc3, 0x0c, 0xd0, 0xe1 } }, /* CLSID_UPnPNAT */
+    };
+    for (const GUID &g : kKnown) if (*clsid == g) return tt_com_builtin_class_object(*clsid, *iid, out);
+    return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+
+static WINAPI HRESULT tt_clbcatq_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    return tt_dll_get_class_object(clsid, iid, out);
+}
+
+static WINAPI HRESULT tt_clbcatq_GetCatalogObject(const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    return E_NOINTERFACE;
+}
+
+static WINAPI HRESULT tt_com_sat_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_com_sat_DllRegisterServer(void) { return S_OK; }
+
+TT_EXPORTS("twinui", twinui_com,
+    { "DllGetClassObject", (void *)tt_twinui_DllGetClassObject },
+    { "DllCanUnloadNow",   (void *)tt_com_sat_DllCanUnloadNow })
+TT_EXPORTS("firewallapi", firewallapi_com,
+    { "DllGetClassObject",   (void *)tt_firewallapi_DllGetClassObject },
+    { "DllCanUnloadNow",     (void *)tt_com_sat_DllCanUnloadNow },
+    { "DllRegisterServer",   (void *)tt_com_sat_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_com_sat_DllRegisterServer })
+TT_EXPORTS("clbcatq", clbcatq_com,
+    { "DllGetClassObject",   (void *)tt_clbcatq_DllGetClassObject },
+    { "DllCanUnloadNow",     (void *)tt_com_sat_DllCanUnloadNow },
+    { "DllRegisterServer",   (void *)tt_com_sat_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_com_sat_DllRegisterServer },
+    { "GetCatalogObject",    (void *)tt_clbcatq_GetCatalogObject },
+    { "GetCatalogObject2",   (void *)tt_clbcatq_GetCatalogObject })
 
 TT_EXPORTS("oleaut32", com_active, TT_X(RegisterActiveObject), TT_X(RevokeActiveObject), TT_X(GetActiveObject))
 TT_EXPORTS("ole32", com_runtime,

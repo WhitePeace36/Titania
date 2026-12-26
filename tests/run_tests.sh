@@ -7434,6 +7434,7 @@ while time.time() < end:
 run "test_bbit_preloader_1440 stamps (BattleBit 671860: static wine*-preloader preserves prefix stamps and canonicalizes bundled_ls)" "BBIT PRELOADER OK" sh ../../tests/test_bbit_preloader_1440.sh "$PWD/$B" stamps
 run "test_bbit_preloader_1440 kill_case (--kill-prefix /proc scan recognizes static wine*-preloader)" "BBIT PRELOADER OK" sh ../../tests/test_bbit_preloader_1440.sh "$PWD/$B" kill_case
 run "test_bbit_preloader_1440 symbols (own_functions resolves Titania symtab under static wine*-preloader)" "BBIT PRELOADER OK" sh ../../tests/test_bbit_preloader_1440.sh "$PWD/$B" symbols
+run "test_aion2_dbgcore_1440 (Aion2 dbgcore/EAT forwarder, SIB-DLL-1..7, SIB-ALIM-7 dbghelp caps, SIB-FCAP-3 ntdll_ldr 260M PE)" "TEST_AION2_DBGCORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_aion2_dbgcore_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
