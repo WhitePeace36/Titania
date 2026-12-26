@@ -24,6 +24,7 @@
  */
 #include "ui.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
 #include <memory>
@@ -114,12 +115,13 @@ struct TCITEM_ { UINT mask; DWORD dwState, dwStateMask; void *pszText; int cchTe
 
 struct page {
     uint32_t magic = PAGE_MAGIC;
-    std::vector<BYTE> psp;     /* the application's PROPSHEETPAGE, everything dwSize covers */
+    BYTE *psp_buf = nullptr;   /* the application's PROPSHEETPAGE, everything dwSize covers */
+    size_t psp_sz = 0;
     bool ansi = false;
     std::string title_a;
     std::u16string title, header_title, header_sub;
-    PROPSHEETPAGE_ *p() { return (PROPSHEETPAGE_ *)psp.data(); }
-    ~page() { tt::kill_magic(magic); }
+    PROPSHEETPAGE_ *p() { return (PROPSHEETPAGE_ *)psp_buf; }
+    ~page() { tt::kill_magic(magic); free(psp_buf); }
 };
 pthread_mutex_t g_pages_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<void *, std::shared_ptr<page>> g_pages;
@@ -262,9 +264,12 @@ std::shared_ptr<page> create_page(const PROPSHEETPAGE_ *src, bool ansi)
     if (sz < PSP_V1_SIZE_ || !tt_mem_readable(src, sz)) return nullptr;
     auto pg = try_shared<page>();
     if (!pg) return nullptr;
+    size_t alloc_sz = std::max<size_t>(sz, sizeof(PROPSHEETPAGE_));
+    pg->psp_buf = (BYTE *)calloc(1, alloc_sz);
+    if (!pg->psp_buf) return nullptr;
+    pg->psp_sz = alloc_sz;
     pg->ansi = ansi;
-    pg->psp.resize(std::max<size_t>(sz, sizeof(PROPSHEETPAGE_)), 0);
-    memcpy(pg->psp.data(), src, sz);
+    if (!tt_peek_copy(pg->psp_buf, src, sz)) return nullptr;
     PROPSHEETPAGE_ *p = pg->p();
     p->dwSize = sz;   /* pinned snapshot size */
     if (p->dwFlags & PSP_USETITLE) {
@@ -451,10 +456,13 @@ HWND create_page_window(sheet *s, int i)
     PROPSHEETPAGE_ *p = pg->p();
     size_t n = template_size(t, lim);
     if (!n) return nullptr;
-    std::vector<BYTE> copy(t, t + n);
-    const WORD *w = (const WORD *)copy.data();
+    BYTE *copy = (BYTE *)malloc(n);
+    if (!copy) return nullptr;
+    struct CopyFree { BYTE *p; ~CopyFree() { free(p); } } copy_g{ copy };
+    if (!tt_peek_copy(copy, t, n)) return nullptr;
+    const WORD *w = (const WORD *)copy;
     bool ex = w[0] == 1 && w[1] == 0xFFFF;
-    DWORD *style = (DWORD *)(copy.data() + (ex ? 12 : 0));
+    DWORD *style = (DWORD *)(copy + (ex ? 12 : 0));
     /* a child of the sheet: no caption, frame or popup bits */
     *style &= ~(0x80000000u /* WS_POPUP */ | 0x00C00000u /* WS_CAPTION */ | 0x00080000u /* WS_SYSMENU */ | 0x10000000u /* WS_VISIBLE */ |
                 0x08000000u /* WS_DISABLED */ | 0x00040000u /* WS_THICKFRAME */ | 0x80u /* DS_MODALFRAME */ | 0x800u /* DS_CENTER */);
@@ -469,9 +477,9 @@ HWND create_page_window(sheet *s, int i)
     if (page_index(s, pg) < 0) return nullptr;   /* removed (and freed) by the callback */
     HWND h;
     if (pg->ansi) { UI("user32", CreateDialogIndirectParamA, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
-                    h = CreateDialogIndirectParamA_(p->hInstance, copy.data(), s->hwnd, (DLGPROC_)p->pfnDlgProc, (LPARAM)p); }
+                    h = CreateDialogIndirectParamA_(p->hInstance, copy, s->hwnd, (DLGPROC_)p->pfnDlgProc, (LPARAM)p); }
     else { UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
-           h = CreateDialogIndirectParamW_(p->hInstance, copy.data(), s->hwnd, (DLGPROC_)p->pfnDlgProc, (LPARAM)p); }
+           h = CreateDialogIndirectParamW_(p->hInstance, copy, s->hwnd, (DLGPROC_)p->pfnDlgProc, (LPARAM)p); }
     if (!h) return nullptr;
     int k = bare_slot(s, pg, i);   /* overwriting another slot's hwnd would orphan its window */
     if (k < 0) {   /* removed meanwhile (the creating guard keeps nested calls from making a second window) */
@@ -1099,7 +1107,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     if (!hdr || !tt_mem_readable(hdr, sizeof(DWORD))) return -1;
     DWORD hsz = 0;
     memcpy(&hsz, hdr, sizeof hsz);
-    if (hsz < offsetof(PROPSHEETHEADER_, hbmWatermark) || hsz > 65536 || !tt_mem_readable(hdr, hsz)) return -1;
+    if (hsz < offsetof(PROPSHEETHEADER_, hbmWatermark) || !tt_mem_readable(hdr, hsz)) return -1;
     PROPSHEETHEADER_ snap = {};
     memcpy(&snap, hdr, std::min<size_t>(hsz, sizeof snap));
     snap.dwSize = hsz;   /* pinned snapshot: never re-read guest hdr */
@@ -1126,10 +1134,11 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
         for (UINT i = 0; p && i < snap.nPages; i++) {
             if (!tt_mem_readable(p, sizeof(DWORD))) break;
             DWORD sz = 0; memcpy(&sz, p, sizeof sz);
-            if (sz < PSP_V1_SIZE_ || sz > 65536) break;
+            if (sz < PSP_V1_SIZE_) break;
             const PROPSHEETPAGE_ *psp = (const PROPSHEETPAGE_ *)p;
             auto pg = create_page(psp, ansi);
             if (pg) s->pages.push_back(sheet_page{ std::move(pg), nullptr, true });
+            if ((uintptr_t)p > UINTPTR_MAX - sz) break;
             p += sz;
         }
     } else {

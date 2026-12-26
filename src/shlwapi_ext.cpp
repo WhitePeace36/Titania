@@ -618,10 +618,17 @@ struct PropertyBag final : IPropertyBag_ {
             size_t chars = cb2 / sizeof(WCHAR);
             const WCHAR *ws = (const WCHAR *)buf;
             while (chars > 0 && ws[chars - 1] == 0) chars--;
-            wstr s(ws, chars);
-            if (type == REG_EXPAND_SZ_) s = expand_env_w(s);
             tmp.vt = VT_BSTR;
-            tmp.bstrVal = tt_SysAllocStringLen(s.c_str(), (UINT)s.size());
+            if (type == REG_SZ_) {
+                if (chars > UINT32_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY;
+                tmp.bstrVal = tt_SysAllocStringLen(ws, (UINT)chars);
+            } else {
+                if (chars > UINT32_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY;
+                wstr s(ws, chars);
+                s = expand_env_w(s);
+                if (s.size() > UINT32_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY;
+                tmp.bstrVal = tt_SysAllocStringLen(s.c_str(), (UINT)s.size());
+            }
             if (!tmp.bstrVal) return E_OUTOFMEMORY;
         } else {
             return E_FAIL;

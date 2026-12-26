@@ -23,6 +23,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -474,12 +475,14 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
 
     DWORD need = 0;
     pGTI(token_handle, 1 /* TokenUser */, nullptr, 0, &need);
-    if (need < sizeof(SID_AND_ATTRIBUTES_A_) || need > 4096) {
+    if (need < sizeof(SID_AND_ATTRIBUTES_A_)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    std::vector<BYTE> ubuf(need);
-    if (!pGTI(token_handle, 1 /* TokenUser */, ubuf.data(), need, &need)) {
+    BYTE *ubuf = (BYTE *)malloc(need);
+    if (!ubuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    struct FreeGuard { BYTE *p; ~FreeGuard() { free(p); } } ug{ ubuf };
+    if (!pGTI(token_handle, 1 /* TokenUser */, ubuf, need, &need)) {
         return FALSE;
     }
     if (need < sizeof(SID_AND_ATTRIBUTES_A_)) {
@@ -487,7 +490,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
         return FALSE;
     }
     SID_AND_ATTRIBUTES_A_ tu{};
-    memcpy(&tu, ubuf.data(), sizeof(tu));
+    memcpy(&tu, ubuf, sizeof(tu));
 
     AuthzClientCtx ctx;
     if (!copy_sid_bytes(tu.Sid, ctx.user_sid)) {
@@ -497,19 +500,25 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
 
     DWORD gneed = 0;
     pGTI(token_handle, 2 /* TokenGroups */, nullptr, 0, &gneed);
-    if (gneed >= sizeof(DWORD) && gneed <= 65536) {
-        std::vector<BYTE> gbuf(gneed);
+    if (gneed >= sizeof(DWORD)) {
+        BYTE *gbuf = (BYTE *)malloc(gneed);
+        if (!gbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        FreeGuard gg{ gbuf };
         DWORD ggot = 0;
-        if (pGTI(token_handle, 2 /* TokenGroups */, gbuf.data(), gneed, &ggot) && ggot >= sizeof(DWORD)) {
-            if (ggot < gbuf.size()) gbuf.resize(ggot);
+        if (pGTI(token_handle, 2 /* TokenGroups */, gbuf, gneed, &ggot) && ggot >= sizeof(DWORD)) {
+            size_t glen = std::min<size_t>(ggot, gneed);
             DWORD gcnt = 0;
-            memcpy(&gcnt, gbuf.data(), sizeof(gcnt));
+            memcpy(&gcnt, gbuf, sizeof(gcnt));
             size_t hdr_off = sizeof(void *); /* natural alignment of SID_AND_ATTRIBUTES array after DWORD GroupCount */
-            for (DWORD i = 0; i < gcnt && i < 256; i++) {
-                size_t off = hdr_off + (size_t)i * sizeof(SID_AND_ATTRIBUTES_A_);
-                if (off + sizeof(SID_AND_ATTRIBUTES_A_) > gbuf.size()) break;
+            for (DWORD i = 0; i < gcnt; i++) {
+                size_t off = 0, end = 0;
+                if (!tt::checked_mul((size_t)i, sizeof(SID_AND_ATTRIBUTES_A_), &off) ||
+                    !tt::checked_add(hdr_off, off, &off) ||
+                    !tt::checked_add(off, sizeof(SID_AND_ATTRIBUTES_A_), &end) ||
+                    end > glen)
+                    break;
                 SID_AND_ATTRIBUTES_A_ ga{};
-                memcpy(&ga, gbuf.data() + off, sizeof(ga));
+                memcpy(&ga, gbuf + off, sizeof(ga));
                 std::vector<BYTE> b;
                 if (copy_sid_bytes(ga.Sid, b)) ctx.groups.push_back({ std::move(b), ga.Attributes });
             }
@@ -2260,10 +2269,11 @@ static WINAPI void tt_DsFreeSpnArrayW(DWORD cSpn, WCHAR **rpszSpn)
     tt_DsFreeSpnArrayA(cSpn, (char **)rpszSpn);
 }
 
-static bool write_u16_part(const std::u16string &val, DWORD *pcLen, WCHAR *buf, bool &overflow)
+static bool write_u16_part(std::u16string_view val, DWORD *pcLen, WCHAR *buf, bool &overflow)
 {
     if (!pcLen) return true;
     if (!tt_mem_writable(pcLen, sizeof(*pcLen))) return false;
+    if (val.size() >= UINT32_MAX) return false;
     DWORD need = (DWORD)(val.size() + 1);
     if (!buf || *pcLen < need) {
         *pcLen = need;
@@ -2279,35 +2289,45 @@ static bool write_u16_part(const std::u16string &val, DWORD *pcLen, WCHAR *buf, 
     return true;
 }
 
-static bool write_a_part(const std::string &val, DWORD *pcLen, char *buf, bool &overflow)
+static bool write_a_part_from_u16(std::u16string_view val, DWORD *pcLen, char *buf, bool &overflow)
 {
     if (!pcLen) return true;
     if (!tt_mem_writable(pcLen, sizeof(*pcLen))) return false;
-    DWORD need = (DWORD)(val.size() + 1);
+    if (val.size() > (size_t)INT_MAX) return false;
+    int alen = val.empty() ? 0 : tt_utf16_to_acp((const WCHAR *)val.data(), (int)val.size(), nullptr, 0);
+    if (alen < 0 || (uint64_t)alen >= UINT32_MAX) return false;
+    DWORD need = (DWORD)alen + 1u;
     if (!buf || *pcLen < need) {
         *pcLen = need;
         overflow = true;
         return true;
     }
     if (!tt_mem_writable(buf, need)) return false;
-    memcpy(buf, val.c_str(), need);
-    *pcLen = need;
+    if (alen > 0) {
+        int got = tt_utf16_to_acp((const WCHAR *)val.data(), (int)val.size(), buf, alen);
+        if (got < 0) return false;
+        buf[got] = '\0';
+        *pcLen = (DWORD)got + 1u;
+    } else {
+        buf[0] = '\0';
+        *pcLen = 1u;
+    }
     return true;
 }
 
-static bool parse_spn_u16(const std::u16string &spn, std::u16string &cls, std::u16string &inst,
-                          USHORT &port, std::u16string &svc)
+static bool parse_spn_u16(std::u16string_view spn, std::u16string_view &cls, std::u16string_view &inst,
+                          USHORT &port, std::u16string_view &svc)
 {
     size_t s1 = spn.find(u'/');
-    if (s1 == std::u16string::npos || s1 == 0 || s1 + 1 >= spn.size()) return false;
+    if (s1 == std::u16string_view::npos || s1 == 0 || s1 + 1 >= spn.size()) return false;
     cls = spn.substr(0, s1);
     size_t s2 = spn.find(u'/', s1 + 1);
-    std::u16string hostport = (s2 == std::u16string::npos) ? spn.substr(s1 + 1) : spn.substr(s1 + 1, s2 - (s1 + 1));
+    std::u16string_view hostport = (s2 == std::u16string_view::npos) ? spn.substr(s1 + 1) : spn.substr(s1 + 1, s2 - (s1 + 1));
     if (hostport.empty()) return false;
     port = 0;
     size_t colon = hostport.rfind(u':');
-    if (colon != std::u16string::npos && hostport.find(u']') == std::u16string::npos) {
-        std::u16string pstr = hostport.substr(colon + 1);
+    if (colon != std::u16string_view::npos && hostport.find(u']') == std::u16string_view::npos) {
+        std::u16string_view pstr = hostport.substr(colon + 1);
         uint32_t pv = 0;
         bool ok_p = !pstr.empty();
         for (char16_t ch : pstr) {
@@ -2321,7 +2341,7 @@ static bool parse_spn_u16(const std::u16string &spn, std::u16string &cls, std::u
         }
     }
     if (hostport.empty()) return false;
-    if (s2 == std::u16string::npos) {
+    if (s2 == std::u16string_view::npos) {
         inst = hostport;
         svc = hostport;
     } else {
@@ -2346,8 +2366,8 @@ static WINAPI DWORD tt_DsCrackSpn2W(const WCHAR *pszSpn, DWORD cSpn,
         return ERROR_INVALID_PARAMETER;
     size_t actual = 0;
     while (actual < cSpn && pszSpn[actual] != 0) actual++;
-    std::u16string spn((const char16_t *)pszSpn, actual);
-    std::u16string cls, inst, svc;
+    std::u16string_view spn((const char16_t *)pszSpn, actual);
+    std::u16string_view cls, inst, svc;
     USHORT port = 0;
     if (!parse_spn_u16(spn, cls, inst, port, svc)) return ERROR_INVALID_PARAMETER;
 
@@ -2379,21 +2399,31 @@ static WINAPI DWORD tt_DsCrackSpn2A(const char *pszSpn, DWORD cSpn,
                                     DWORD *pcInstanceName, char *InstanceName,
                                     USHORT *pInstancePort)
 {
-    if (!pszSpn || cSpn == 0 || !tt_mem_readable(pszSpn, cSpn))
+    if (!pszSpn || cSpn == 0 || cSpn > (DWORD)INT_MAX || !tt_mem_readable(pszSpn, cSpn))
         return ERROR_INVALID_PARAMETER;
     if (pInstancePort && !tt_mem_writable(pInstancePort, sizeof(*pInstancePort)))
         return ERROR_INVALID_PARAMETER;
     size_t actual = 0;
     while (actual < cSpn && pszSpn[actual] != 0) actual++;
-    std::u16string spn = tt_acp_to_u16(std::string(pszSpn, actual));
-    std::u16string cls, inst, svc;
+    if (actual == 0) return ERROR_INVALID_PARAMETER;
+    int wlen = tt_acp_to_utf16(pszSpn, (int)actual, nullptr, 0);
+    if (wlen <= 0) return ERROR_INVALID_PARAMETER;
+    size_t wbytes = 0;
+    if (!tt::checked_mul((size_t)wlen, sizeof(WCHAR), &wbytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    WCHAR *wbuf = (WCHAR *)malloc(wbytes);
+    if (!wbuf) return ERROR_NOT_ENOUGH_MEMORY;
+    struct FreeW { WCHAR *p; ~FreeW() { free(p); } } wg{ wbuf };
+    int wgot = tt_acp_to_utf16(pszSpn, (int)actual, wbuf, wlen);
+    if (wgot <= 0) return ERROR_INVALID_PARAMETER;
+    std::u16string_view spn((const char16_t *)wbuf, (size_t)wgot);
+    std::u16string_view cls, inst, svc;
     USHORT port = 0;
     if (!parse_spn_u16(spn, cls, inst, port, svc)) return ERROR_INVALID_PARAMETER;
 
     bool overflow = false;
-    if (!write_a_part(tt_u16_to_acp(cls), pcServiceClass, ServiceClass, overflow) ||
-        !write_a_part(tt_u16_to_acp(svc), pcServiceName, ServiceName, overflow) ||
-        !write_a_part(tt_u16_to_acp(inst), pcInstanceName, InstanceName, overflow))
+    if (!write_a_part_from_u16(cls, pcServiceClass, ServiceClass, overflow) ||
+        !write_a_part_from_u16(svc, pcServiceName, ServiceName, overflow) ||
+        !write_a_part_from_u16(inst, pcInstanceName, InstanceName, overflow))
         return ERROR_INVALID_PARAMETER;
     if (pInstancePort) *pInstancePort = port;
     return overflow ? ERR_BUFFER_OVERFLOW_ : ERROR_SUCCESS;
@@ -2427,17 +2457,17 @@ static WINAPI DWORD tt_DsCrackSpn3W(const WCHAR *pszHostSpn, DWORD cHostSpn,
         return ERROR_INVALID_PARAMETER;
     size_t actual = 0;
     while (actual < cHostSpn && pszHostSpn[actual] != 0) actual++;
-    std::u16string spn((const char16_t *)pszHostSpn, actual);
-    std::u16string cls, inst, svc, domain, realm;
+    std::u16string_view spn((const char16_t *)pszHostSpn, actual);
+    std::u16string_view cls, inst, svc, domain, realm;
     USHORT port = 0;
     if (!parse_spn_u16(spn, cls, inst, port, svc)) return ERROR_INVALID_PARAMETER;
     size_t slash = svc.find(u'/');
-    if (slash != std::u16string::npos) {
+    if (slash != std::u16string_view::npos) {
         domain = svc.substr(0, slash);
         realm = svc.substr(slash + 1);
     } else {
         size_t dot = inst.find(u'.');
-        if (dot != std::u16string::npos && dot + 1 < inst.size()) domain = inst.substr(dot + 1);
+        if (dot != std::u16string_view::npos && dot + 1 < inst.size()) domain = inst.substr(dot + 1);
     }
     bool overflow = false;
     if (!write_u16_part(cls, pcHostName, HostName, overflow) ||
@@ -2663,6 +2693,7 @@ static DWORD ds_rdn_convert_a(DWORD cIn, const char *psIn, DWORD *pcOut, char *p
     WCHAR dummy = 0;
     rc = wfn((DWORD)wgot, wbuf, &wout_len, wout ? wout : &dummy);
     if (rc != ERROR_SUCCESS) return rc;
+    if (wout_len > (DWORD)INT_MAX) return ERROR_NOT_ENOUGH_MEMORY;
     int alen = wout_len ? tt_utf16_to_acp(wout, (int)wout_len, nullptr, 0) : 0;
     if (alen < 0) return ERROR_INVALID_PARAMETER;
     DWORD need = (DWORD)alen;
@@ -2819,7 +2850,7 @@ static WINAPI DWORD tt_DsGetRdnW(const WCHAR **ppDN, DWORD *pcDN,
     return ERROR_SUCCESS;
 }
 
-static bool parse_guid_str_u16(const std::u16string &s, GUID_DS_ *out)
+static bool parse_guid_str_u16(std::u16string_view s, GUID_DS_ *out)
 {
     GUID_DS_ g{};
     if (!tt_guid_parse_w(s.data(), s.size(), &g, TT_GUID_BARE_ONLY)) return false;
@@ -2827,16 +2858,16 @@ static bool parse_guid_str_u16(const std::u16string &s, GUID_DS_ *out)
     return true;
 }
 
-static bool crack_mangled_rdn_u16(const std::u16string &rdn, GUID_DS_ *pGuid, DWORD *peMangle)
+static bool crack_mangled_rdn_u16(std::u16string_view rdn, GUID_DS_ *pGuid, DWORD *peMangle)
 {
     size_t pos = rdn.rfind(u"\nDEL:");
     DWORD kind = DS_MANGLE_OBJECT_RDN_FOR_DELETION_;
     size_t gstart = 0;
-    if (pos != std::u16string::npos) {
+    if (pos != std::u16string_view::npos) {
         gstart = pos + 5;
     } else {
         pos = rdn.rfind(u"\nCNF:");
-        if (pos != std::u16string::npos) {
+        if (pos != std::u16string_view::npos) {
             kind = DS_MANGLE_OBJECT_RDN_FOR_NAME_CONFLICT_;
             gstart = pos + 5;
         } else {
@@ -2860,18 +2891,26 @@ static WINAPI BOOL tt_DsCrackUnquotedMangledRdnW(const WCHAR *pszRDN, DWORD cchR
         return FALSE;
     if (pGuid && !tt_mem_writable(pGuid, sizeof(*pGuid))) return FALSE;
     if (peDsMangleFor && !tt_mem_writable(peDsMangleFor, sizeof(*peDsMangleFor))) return FALSE;
-    std::u16string rdn((const char16_t *)pszRDN, cchRDN);
+    std::u16string_view rdn((const char16_t *)pszRDN, cchRDN);
     return crack_mangled_rdn_u16(rdn, pGuid, peDsMangleFor) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_DsCrackUnquotedMangledRdnA(const char *pszRDN, DWORD cchRDN,
                                                  GUID_DS_ *pGuid, DWORD *peDsMangleFor)
 {
-    if (!pszRDN || cchRDN == 0 || !tt_mem_readable(pszRDN, cchRDN)) return FALSE;
+    if (!pszRDN || cchRDN == 0 || cchRDN > (DWORD)INT_MAX || !tt_mem_readable(pszRDN, cchRDN)) return FALSE;
     if (pGuid && !tt_mem_writable(pGuid, sizeof(*pGuid))) return FALSE;
     if (peDsMangleFor && !tt_mem_writable(peDsMangleFor, sizeof(*peDsMangleFor))) return FALSE;
-    std::u16string rdn = tt_acp_to_u16(std::string(pszRDN, cchRDN));
-    return crack_mangled_rdn_u16(rdn, pGuid, peDsMangleFor) ? TRUE : FALSE;
+    int wlen = tt_acp_to_utf16(pszRDN, (int)cchRDN, nullptr, 0);
+    if (wlen <= 0) return FALSE;
+    size_t wbytes = 0;
+    if (!tt::checked_mul((size_t)wlen, sizeof(WCHAR), &wbytes)) return FALSE;
+    RdnFreeBuf wb;
+    WCHAR *wbuf = (WCHAR *)wb.alloc(wbytes);
+    if (!wbuf) return FALSE;
+    int wgot = tt_acp_to_utf16(pszRDN, (int)cchRDN, wbuf, wlen);
+    if (wgot <= 0) return FALSE;
+    return crack_mangled_rdn_u16(std::u16string_view((const char16_t *)wbuf, (size_t)wgot), pGuid, peDsMangleFor) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_DsIsMangledRdnValueW(const WCHAR *pszRdn, DWORD cRdn, DWORD eDesired)
@@ -2901,9 +2940,13 @@ static WINAPI BOOL tt_DsIsMangledDnW(const WCHAR *pszDn, DWORD eDesired)
         DWORD ulen = 0;
         tt_DsUnquoteRdnValueW(vl, v, &ulen, nullptr);
         if (ulen > 0) {
-            std::vector<WCHAR> unq(ulen);
-            if (tt_DsUnquoteRdnValueW(vl, v, &ulen, unq.data()) == ERROR_SUCCESS &&
-                tt_DsIsMangledRdnValueW(unq.data(), ulen, eDesired))
+            size_t ubytes = 0;
+            if (!tt::checked_mul((size_t)ulen, sizeof(WCHAR), &ubytes)) return FALSE;
+            RdnFreeBuf ub;
+            WCHAR *unq = (WCHAR *)ub.alloc(ubytes);
+            if (!unq) return FALSE;
+            if (tt_DsUnquoteRdnValueW(vl, v, &ulen, unq) == ERROR_SUCCESS &&
+                tt_DsIsMangledRdnValueW(unq, ulen, eDesired))
                 return TRUE;
         }
     }
@@ -2912,11 +2955,19 @@ static WINAPI BOOL tt_DsIsMangledDnW(const WCHAR *pszDn, DWORD eDesired)
 
 static WINAPI BOOL tt_DsIsMangledDnA(const char *pszDn, DWORD eDesired)
 {
-    std::string dn_a;
-    if (!pszDn || !read_astr_std(pszDn, dn_a, 4096) || dn_a.empty()) return FALSE;
-    std::u16string dn_w = tt_acp_to_u16(dn_a);
-    std::vector<WCHAR> z(dn_w.begin(), dn_w.end()); z.push_back(0);
-    return tt_DsIsMangledDnW(z.data(), eDesired);
+    size_t alen = 0;
+    if (!pszDn || !tt_peek_len(pszDn, &alen) || alen == 0 || alen > (size_t)INT_MAX) return FALSE;
+    int wlen = tt_acp_to_utf16(pszDn, (int)alen, nullptr, 0);
+    if (wlen <= 0) return FALSE;
+    size_t wbytes = 0;
+    if (!tt::checked_mul((size_t)wlen + 1u, sizeof(WCHAR), &wbytes)) return FALSE;
+    RdnFreeBuf wb;
+    WCHAR *z = (WCHAR *)wb.alloc(wbytes);
+    if (!z) return FALSE;
+    int wgot = tt_acp_to_utf16(pszDn, (int)alen, z, wlen);
+    if (wgot <= 0) return FALSE;
+    z[wgot] = 0;
+    return tt_DsIsMangledDnW(z, eDesired);
 }
 
 static WINAPI DWORD tt_DsGetDomainControllerInfoW(HANDLE hDs, const WCHAR *dom, DWORD level, DWORD *pcOut, void **ppInfo)

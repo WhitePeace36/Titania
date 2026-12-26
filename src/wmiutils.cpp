@@ -40,6 +40,7 @@ static HRESULT copy_out_u16(const std::u16string &s, ULONG *len, LPWSTR buf)
     if (!len || !tt_mem_writable(len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
     ULONG cap = *len;
     if (cap > 0 && !buf) return WBEM_E_INVALID_PARAMETER;
+    if (s.size() >= UINT32_MAX) return WBEM_E_OUT_OF_MEMORY;
     ULONG need = (ULONG)s.size() + 1;
     if (!buf && cap == 0) { *len = need; return S_OK; }
     if (cap < need) { *len = need; return WBEM_E_BUFFER_TOO_SMALL; }

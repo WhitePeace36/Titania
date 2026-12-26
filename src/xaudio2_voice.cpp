@@ -309,10 +309,19 @@ public:
     {
         if (size && (!p || !tt_mem_readable(p, size))) return XAUDIO2_E_INVALID_CALL;
         BYTE sbuf[XAUDIO2_MAX_AUDIO_CHANNELS * sizeof(float)];
-        std::vector<BYTE> lbig;
+        tt::TryBuf lbig;
         if (opset != XAUDIO2_COMMIT_NOW && size) {
-            if (size <= sizeof sbuf) memcpy(sbuf, p, size);
-            else lbig.assign((const BYTE *)p, (const BYTE *)p + size);
+            if (size <= sizeof sbuf) {
+                if (!tt_peek_copy(sbuf, p, size)) return XAUDIO2_E_INVALID_CALL;
+            } else {
+                BYTE chunk[4096];
+                for (UINT32 off = 0; off < size; ) {
+                    UINT32 take = size - off < (UINT32)sizeof chunk ? size - off : (UINT32)sizeof chunk;
+                    if (!tt_peek_copy(chunk, (const BYTE *)p + off, take)) return XAUDIO2_E_INVALID_CALL;
+                    if (!lbig.append(chunk, take)) return E_OUTOFMEMORY;
+                    off += take;
+                }
+            }
         }
         FxParamsBox *params = nullptr;
         {

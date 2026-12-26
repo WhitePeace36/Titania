@@ -172,6 +172,9 @@ typedef struct {
     HRESULT (WINAPI *CreateSourceVoice)(void *, void **, const WAVEFORMATEX *, UINT32, float, void *, const void *, const MY_XA2_FX_CHAIN *);
     void *CreateSubmixVoice;
     HRESULT (WINAPI *CreateMasteringVoice)(void *, void **, UINT32, UINT32, UINT32, LPCWSTR, const MY_XA2_FX_CHAIN *, int);
+    HRESULT (WINAPI *StartEngine)(void *);
+    void    (WINAPI *StopEngine)(void *);
+    HRESULT (WINAPI *CommitChanges)(void *, UINT32);
 } MY_XA2_VTBL;
 
 static void test_xaudio2_voice(void)
@@ -226,6 +229,14 @@ static void test_xaudio2_voice(void)
             CHECK(fx.last_param_size == sz && fx.first_byte == 0x5A && fx.last_byte == 0xA5,
                   "SetEffectParameters payload mismatch size=%u first=0x%02x last=0x%02x",
                   fx.last_param_size, fx.first_byte, fx.last_byte);
+            /* Also pin deferred SetEffectParameters via tt::TryBuf bbig */
+            fx.last_param_size = 0; fx.first_byte = 0; fx.last_byte = 0;
+            buf[0] = 0x3C; buf[sz - 1] = 0xC3;
+            hr = svt->SetEffectParameters(src, 0, buf, sz, 1 /* opset */);
+            CHECK(hr == S_OK, "deferred SetEffectParameters(17 MiB) failed hr=0x%08lx", (unsigned long)hr);
+            hr = vt->CommitChanges(xa2, 1);
+            CHECK(hr == S_OK && fx.last_param_size == sz && fx.first_byte == 0x3C && fx.last_byte == 0xC3,
+                  "CommitChanges(17 MiB) mismatch hr=0x%08lx sz=%u", (unsigned long)hr, fx.last_param_size);
             VirtualFree(buf, 0, MEM_RELEASE);
         }
         (*(const MY_XA2_VOICE_VTBL **)src)->DestroyVoice(src);
@@ -387,15 +398,17 @@ static void test_ntdll_propset(void)
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     typedef LONG (WINAPI *start_rx_t)(MY_RTL_RXACT_CONTEXT *);
     typedef LONG (WINAPI *abort_rx_t)(MY_RTL_RXACT_CONTEXT *);
+    typedef LONG (WINAPI *add_rx_t)(MY_RTL_RXACT_CONTEXT *, ULONG, const MY_UNICODE_STRING *, ULONG, const void *, ULONG);
     typedef void *(WINAPI *v2p_t)(const MY_PROPVARIANT *, USHORT, void *, ULONG *, ULONG, BOOLEAN, ULONG *);
     typedef BOOLEAN (WINAPI *p2v_t)(const void *, USHORT, MY_PROPVARIANT *, void *);
     start_rx_t pStart = (start_rx_t)GetProcAddress(ntdll, "RtlStartRXact");
     abort_rx_t pAbort = (abort_rx_t)GetProcAddress(ntdll, "RtlAbortRXact");
+    add_rx_t pAddRx = (add_rx_t)GetProcAddress(ntdll, "RtlAddActionToRXact");
     v2p_t pV2P = (v2p_t)GetProcAddress(ntdll, "RtlConvertVariantToProperty");
     p2v_t pP2V = (p2v_t)GetProcAddress(ntdll, "RtlConvertPropertyToVariant");
-    CHECK(pStart && pAbort && pV2P && pP2V, "ntdll_propset exports missing");
+    CHECK(pStart && pAbort && pAddRx && pV2P && pP2V, "ntdll_propset exports missing");
 
-    if (pStart && pAbort) {
+    if (pStart && pAbort && pAddRx) {
         const int N = 4105;
         MY_RTL_RXACT_CONTEXT *ctxs = (MY_RTL_RXACT_CONTEXT *)calloc((size_t)N, sizeof(*ctxs));
         CHECK(ctxs != NULL, "calloc rxact contexts failed");
@@ -413,6 +426,27 @@ static void test_ntdll_propset(void)
                 }
             }
             CHECK(ok == N, "RtlStartRXact succeeded %d/%d", ok, N);
+            /* Pin rxact_add_common: >16 MiB value succeeds via TryBuf and updates LogSizeInUse without wrap */
+            if (ok > 0) {
+                const ULONG vsz = 17u * 1024u * 1024u;
+                BYTE *vbuf = (BYTE *)VirtualAlloc(NULL, vsz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (vbuf) {
+                    WCHAR sub[] = L"Sub";
+                    MY_UNICODE_STRING sub_us = { 6, 8, sub };
+                    LONG ast = pAddRx(&ctxs[0], 2 /* RXACT_OP_SET_VALUE */, &sub_us, REG_BINARY, vbuf, vsz);
+                    CHECK(ast == 0, "RtlAddActionToRXact(17 MiB) failed st=0x%08lx", (unsigned long)ast);
+                    /* Pin unsigned wrap/underflow guard on LogSizeInUse when near 0x7FFFFFFF */
+                    ULONG *log_fields = (ULONG *)ctxs[0].RXactLog;
+                    CHECK(log_fields && log_fields[2] >= vsz, "RXactLog LogSizeInUse not updated");
+                    if (log_fields) {
+                        log_fields[2] = 0x7FFFFF00u;
+                        LONG ast2 = pAddRx(&ctxs[0], 2, &sub_us, REG_BINARY, vbuf, 4096u);
+                        CHECK(ast2 == 0 && log_fields[2] == 0x7FFFFF00u,
+                              "RXactLog LogSizeInUse overflowed: 0x%08lx", (unsigned long)log_fields[2]);
+                    }
+                    VirtualFree(vbuf, 0, MEM_RELEASE);
+                }
+            }
             for (int i = 0; i < ok; i++) pAbort(&ctxs[i]);
             free(ctxs);
         }
@@ -527,6 +561,23 @@ static void test_p2_security_ext(void)
             }
             free(in);
             free(out);
+        }
+        /* Pin DsIsMangledDnA > 4096 chars */
+        typedef BOOL (WINAPI *mangled_a_t)(const char *, DWORD);
+        mangled_a_t pMangledA = (mangled_a_t)GetProcAddress(ntds, "DsIsMangledDnA");
+        CHECK(pMangledA != NULL, "DsIsMangledDnA missing");
+        if (pMangledA) {
+            const size_t pad = 4500u;
+            const char *tail = ",CN=obj\nDEL:12345678-1234-1234-1234-123456789abc";
+            char *dn = (char *)malloc(pad + strlen(tail) + 8);
+            if (dn) {
+                memcpy(dn, "CN=", 3);
+                memset(dn + 3, 'x', pad);
+                strcpy(dn + 3 + pad, tail);
+                CHECK(pMangledA(dn, 1 /* DS_MANGLE_OBJECT_RDN_FOR_DELETION */) == TRUE,
+                      "DsIsMangledDnA(>4096 chars) returned FALSE");
+                free(dn);
+            }
         }
         FreeLibrary(ntds);
     }
@@ -721,8 +772,11 @@ static void test_wpcap(void)
     }
 
     if (pSqAlloc && pSqQueue && pSqDestroy) {
+        typedef struct { uint32_t maxlen; uint32_t len; char *buffer; } MY_SEND_QUEUE;
+        typedef uint32_t (__cdecl *sq_tx_t)(void *, void *, int);
+        sq_tx_t pSqTx = (sq_tx_t)GetProcAddress(wp, "pcap_sendqueue_transmit");
         const uint32_t qsz = 65u * 1024u * 1024u;
-        void *sq = pSqAlloc(qsz);
+        MY_SEND_QUEUE *sq = (MY_SEND_QUEUE *)pSqAlloc(qsz);
         CHECK(sq != NULL, "pcap_sendqueue_alloc(65 MiB) failed");
         if (sq) {
             BYTE small_pkt[64];
@@ -730,6 +784,29 @@ static void test_wpcap(void)
             MY_PCAP_PKTHDR h = { { 1, 2 }, 64, 64 };
             int qr = pSqQueue(sq, &h, small_pkt);
             CHECK(qr == 0, "pcap_sendqueue_queue failed r=%d", qr);
+            /* Pin protected guest buffer fault-safety under ScopedLock (no tt_host_fault_fatal) */
+            if (sq->buffer) {
+                DWORD oldp = 0;
+                if (VirtualProtect(sq->buffer, 4096, PAGE_NOACCESS, &oldp)) {
+                    int bad_q = pSqQueue(sq, &h, small_pkt);
+                    CHECK(bad_q == -1, "pcap_sendqueue_queue on PAGE_NOACCESS buffer returned %d", bad_q);
+                    void *dead2 = pDead(1, 65535);
+                    if (dead2 && pSqTx) {
+                        uint32_t bad_tx = pSqTx(dead2, sq, 0);
+                        CHECK(bad_tx == 0, "pcap_sendqueue_transmit on PAGE_NOACCESS returned %u", bad_tx);
+                    }
+                    VirtualProtect(sq->buffer, 4096, oldp, &oldp);
+                    /* Pin caplen > INT_MAX guard in pcap_sendqueue_transmit */
+                    if (dead2 && pSqTx) {
+                        MY_PCAP_PKTHDR big_h = { { 1, 2 }, 0x80000001u, 0x80000001u };
+                        memcpy(sq->buffer, &big_h, sizeof(big_h));
+                        sq->len = sizeof(big_h) + 64u;
+                        uint32_t neg_tx = pSqTx(dead2, sq, 0);
+                        CHECK(neg_tx == 0, "pcap_sendqueue_transmit(caplen>INT_MAX) returned %u", neg_tx);
+                    }
+                    if (dead2) pClose(dead2);
+                }
+            }
             pSqDestroy(sq);
         }
     }
@@ -745,20 +822,40 @@ static void test_propsheet(void)
     if (!cc) return;
     typedef HPROPSHEETPAGE (WINAPI *cpsp_w_t)(LPCPROPSHEETPAGEW);
     typedef BOOL (WINAPI *dpsp_t)(HPROPSHEETPAGE);
+    typedef INT_PTR (WINAPI *ps_w_t)(LPCPROPSHEETHEADERW);
     cpsp_w_t pCreate = (cpsp_w_t)GetProcAddress(cc, "CreatePropertySheetPageW");
     dpsp_t pDestroy = (dpsp_t)GetProcAddress(cc, "DestroyPropertySheetPage");
-    CHECK(pCreate && pDestroy, "propsheet exports missing");
-    if (pCreate && pDestroy) {
+    ps_w_t pSheet = (ps_w_t)GetProcAddress(cc, "PropertySheetW");
+    CHECK(pCreate && pDestroy && pSheet, "propsheet exports missing");
+    if (pCreate && pDestroy && pSheet) {
         const DWORD sz = 70000u; /* > 65536 */
         BYTE *buf = (BYTE *)calloc(1, sz);
         CHECK(buf != NULL, "calloc PROPSHEETPAGEW failed");
         if (buf) {
+            static const struct {
+                DLGTEMPLATE dt;
+                WORD menu, cls, title;
+            } dlg = { { WS_CHILD, 0, 0, 0, 0, 100, 60 }, 0, 0, 0 };
             PROPSHEETPAGEW *psp = (PROPSHEETPAGEW *)buf;
             psp->dwSize = sz;
-            psp->dwFlags = PSP_DEFAULT;
+            psp->dwFlags = PSP_DLGINDIRECT;
+            psp->pResource = &dlg.dt;
             HPROPSHEETPAGE hp = pCreate(psp);
             CHECK(hp != NULL, "CreatePropertySheetPageW(dwSize=70000) returned NULL");
             if (hp) pDestroy(hp);
+            /* Pin PropertySheetW accepting header & inline page dwSize > 65536 */
+            BYTE *hbuf = (BYTE *)calloc(1, sz);
+            if (hbuf) {
+                PROPSHEETHEADERW *psh = (PROPSHEETHEADERW *)hbuf;
+                psh->dwSize = sz;
+                psh->dwFlags = PSH_MODELESS | PSH_PROPSHEETPAGE;
+                psh->nPages = 1;
+                psh->ppsp = psp;
+                INT_PTR r = pSheet(psh);
+                CHECK(r != -1 && r != 0, "PropertySheetW(dwSize=70000) failed r=%Id", (intptr_t)r);
+                if (r != -1 && r != 0) DestroyWindow((HWND)r);
+                free(hbuf);
+            }
             free(buf);
         }
     }

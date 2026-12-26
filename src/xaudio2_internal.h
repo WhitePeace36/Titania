@@ -4,6 +4,7 @@
 #include "wasapi_com.h"
 #include "mmcss.h"
 #include "util/known_wait.h"
+#include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
@@ -716,7 +717,7 @@ struct Pending {
         BYTE bbuf[XAUDIO2_MAX_AUDIO_CHANNELS * sizeof(float)];
     };
     std::vector<float> fbig;
-    std::vector<BYTE> bbig;
+    tt::TryBuf bbig;
 };
 /* engine-thread snapshot of a voice's sends for unlocked DSP mixing */
 struct SendSnap {
@@ -916,7 +917,7 @@ public:
             if (p.idx < v->fx.size() && v->fx[p.idx].params) {
                 FxParamsBox *params = v->fx[p.idx].params;
                 params->pin();
-                const BYTE *data = p.size <= sizeof p.bbuf ? p.bbuf : p.bbig.data();
+                const BYTE *data = p.size <= sizeof p.bbuf ? p.bbuf : (const BYTE *)p.bbig.data();
                 UINT32 sz = p.size;
                 /* Stage in guest heap so guest IXAPOParameters::SetParameters never receives host heap pointers. */
                 auto invoke = [&](bool allow_appcall) {

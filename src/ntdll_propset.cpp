@@ -19,9 +19,11 @@
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
+#include "util/try_alloc.h"
 #include <algorithm>
 #include <limits.h>
 #include <map>
+#include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -409,13 +411,30 @@ NtPropSetObj *lookup_propset_locked(void *np)
 
 /* ================================================================== RXact transaction state store */
 
+template <typename T>
+struct FallibleArr {
+    T *p = nullptr;
+    size_t n = 0;
+    ~FallibleArr() { delete[] p; }
+    bool alloc(size_t k)
+    {
+        if (!k) return true;
+        p = new (std::nothrow) T[k]();
+        if (!p) return false;
+        n = k;
+        return true;
+    }
+    T &operator[](size_t i) { return p[i]; }
+    const T &operator[](size_t i) const { return p[i]; }
+};
+
 struct RxactAction {
     ULONG op = 0;
     std::u16string subkey;
     HANDLE key_handle = nullptr;
     std::u16string value_name;
     ULONG value_type = 0;
-    std::vector<BYTE> value_data;
+    tt::TryBuf value_data;
 };
 
 struct RxactState {
@@ -779,7 +798,9 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
 
     uint64_t need = 4; /* dwType */
     size_t str_len = 0;
-    std::vector<char> bstr_mb;
+    char *bstr_mb = nullptr;
+    size_t bstr_mb_len = 0;
+    struct FreeBstrMb { char **p; ~FreeBstrMb() { free(*p); } } bstr_mb_g{ &bstr_mb };
     UINT bstr_wlen = 0;
 
     switch (v.vt) {
@@ -842,9 +863,11 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
                 if (!wc2mb) return nullptr;
                 int mb = bstr_wlen ? wc2mb(cp, 0, v.pwszVal, (int)bstr_wlen, nullptr, 0, nullptr, nullptr) : 0;
                 if (bstr_wlen && mb <= 0) return nullptr;
-                bstr_mb.assign((size_t)mb + 1, 0);
-                if (mb > 0) wc2mb(cp, 0, v.pwszVal, (int)bstr_wlen, bstr_mb.data(), mb, nullptr, nullptr);
-                uint64_t bytes = (uint64_t)bstr_mb.size();
+                bstr_mb_len = (size_t)mb + 1u;
+                bstr_mb = static_cast<char *>(calloc(1, bstr_mb_len));
+                if (!bstr_mb) return nullptr;
+                if (mb > 0) wc2mb(cp, 0, v.pwszVal, (int)bstr_wlen, bstr_mb, mb, nullptr, nullptr);
+                uint64_t bytes = (uint64_t)bstr_mb_len;
                 need += 4ull + ((bytes + 3ull) & ~3ull);
             }
         } else {
@@ -914,9 +937,9 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
             WCHAR nul = 0;
             memcpy(d + 4 + (size_t)bstr_wlen * sizeof(WCHAR), &nul, sizeof(WCHAR));
         } else {
-            DWORD bytes = (DWORD)bstr_mb.size();
+            DWORD bytes = (DWORD)bstr_mb_len;
             memcpy(d, &bytes, 4);
-            if (bytes) memcpy(d + 4, bstr_mb.data(), bytes);
+            if (bytes && bstr_mb) memcpy(d + 4, bstr_mb, bytes);
         }
         break;
     }
@@ -1053,42 +1076,41 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
         PROPVARIANT_ cloned = {};
         NTSTATUS err = ST_SUCCESS;
     };
-    std::vector<SetItem> items;
-    items.reserve(cprop);
+    FallibleArr<SetItem> items;
+    if (!items.alloc(cprop)) return ST_NO_MEMORY;
+    size_t n_items = 0;
     auto free_items = [&]() {
-        for (auto &it : items) pv_free_owned(it.cloned);
+        for (size_t i = 0; i < n_items; i++) pv_free_owned(items[i].cloned);
     };
     for (ULONG i = 0; i < cprop; i++) {
         PROPSPEC_ spec = {};
         memcpy(&spec, &rgpspec[i], sizeof(spec));
         PROPVARIANT_ val = {};
         memcpy(&val, &rgpropvar[i], sizeof(val));
-        SetItem item;
+        SetItem &item = items[n_items++];
         if (spec.ulKind == PRSPEC_PROPID_) {
             item.is_propid = true;
             item.propid = spec.propid;
         } else if (spec.ulKind == PRSPEC_LPWSTR_) {
-            if (!spec.lpwstr) { item.err = ST_INVALID_PARAMETER; items.push_back(std::move(item)); break; }
+            if (!spec.lpwstr) { item.err = ST_INVALID_PARAMETER; break; }
             size_t wlen = 0;
-            if (!probe_wstr_len(spec.lpwstr, &wlen)) { item.err = ST_ACCESS_VIOLATION; items.push_back(std::move(item)); break; }
+            if (!probe_wstr_len(spec.lpwstr, &wlen)) { item.err = ST_ACCESS_VIOLATION; break; }
             item.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
         } else {
             item.err = ST_INVALID_PARAMETER;
-            items.push_back(std::move(item));
             break;
         }
         if (val.vt == VT_EMPTY_) {
             item.is_empty = true;
         } else if (!pv_clone(val, item.cloned)) {
             item.err = ST_NO_MEMORY;
-            items.push_back(std::move(item));
             break;
         }
-        items.push_back(std::move(item));
     }
 
-    std::vector<ULONG> out_ids;
-    if (rgpropid) out_ids.reserve(items.size());
+    FallibleArr<ULONG> out_ids;
+    if (rgpropid && !out_ids.alloc(n_items)) { free_items(); return ST_NO_MEMORY; }
+    size_t n_out_ids = 0;
     NTSTATUS res = ST_SUCCESS;
     {
         tt::ScopedLock l(g_propset_lock);
@@ -1096,7 +1118,8 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
         if (!obj) {
             res = ST_INVALID_HANDLE;
         } else {
-            for (auto &item : items) {
+            for (size_t idx = 0; idx < n_items; idx++) {
+                auto &item = items[idx];
                 if (item.err != ST_SUCCESS) { res = item.err; break; }
                 ULONG pid = 0;
                 bool named_miss = false;
@@ -1130,13 +1153,13 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
                     obj->props[pid] = item.cloned;
                     memset(&item.cloned, 0, sizeof(item.cloned));
                 }
-                if (rgpropid) out_ids.push_back(pid);
+                if (rgpropid) out_ids[n_out_ids++] = pid;
             }
         }
     }
     free_items();
     if (rgpropid) {
-        for (size_t i = 0; i < out_ids.size(); i++)
+        for (size_t i = 0; i < n_out_ids; i++)
             memcpy(&rgpropid[i], &out_ids[i], sizeof(ULONG));
     }
     return res;
@@ -1169,26 +1192,25 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
         std::u16string name;
         NTSTATUS err = ST_SUCCESS;
     };
-    std::vector<QueryReq> reqs;
-    reqs.reserve(cprop);
+    FallibleArr<QueryReq> reqs;
+    if (!reqs.alloc(cprop)) return ST_NO_MEMORY;
+    size_t n_reqs = 0;
     for (ULONG i = 0; i < cprop; i++) {
         PROPSPEC_ spec = {};
         memcpy(&spec, &rgpspec[i], sizeof(spec));
-        QueryReq q;
+        QueryReq &q = reqs[n_reqs++];
         if (spec.ulKind == PRSPEC_PROPID_) {
             q.is_propid = true;
             q.propid = spec.propid;
         } else if (spec.ulKind == PRSPEC_LPWSTR_) {
-            if (!spec.lpwstr) { q.err = ST_INVALID_PARAMETER; reqs.push_back(std::move(q)); break; }
+            if (!spec.lpwstr) { q.err = ST_INVALID_PARAMETER; break; }
             size_t wlen = 0;
-            if (!probe_wstr_len(spec.lpwstr, &wlen)) { q.err = ST_ACCESS_VIOLATION; reqs.push_back(std::move(q)); break; }
+            if (!probe_wstr_len(spec.lpwstr, &wlen)) { q.err = ST_ACCESS_VIOLATION; break; }
             q.name.assign(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
         } else {
             q.err = ST_INVALID_PARAMETER;
-            reqs.push_back(std::move(q));
             break;
         }
-        reqs.push_back(std::move(q));
     }
 
     struct QuerySnap {
@@ -1198,20 +1220,22 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
         GUID guid = {};
         std::string astr;
         std::u16string wstr;
-        std::vector<BYTE> blob;
+        tt::TryBuf blob;
         bool has_ptr = false;
     };
-    std::vector<QuerySnap> snaps;
-    snaps.reserve(reqs.size());
+    FallibleArr<QuerySnap> snaps;
+    if (!snaps.alloc(n_reqs)) return ST_NO_MEMORY;
+    size_t n_snaps = 0;
     NTSTATUS res = ST_SUCCESS;
     {
         tt::ScopedLock l(g_propset_lock);
         NtPropSetObj *obj = lookup_propset_locked(np);
         if (!obj) return ST_INVALID_HANDLE;
 
-        for (const auto &q : reqs) {
+        for (size_t qi = 0; qi < n_reqs; qi++) {
+            const auto &q = reqs[qi];
             if (q.err != ST_SUCCESS) { res = q.err; break; }
-            QuerySnap s;
+            QuerySnap &s = snaps[n_snaps++];
             s.pid = q.is_propid ? q.propid : obj->find_name_id(q.name);
             auto it = obj->props.find(s.pid);
             if (it != obj->props.end()) {
@@ -1234,7 +1258,7 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
                     break;
                 case VT_BLOB_:
                     if (s.raw.blob.cb > 0 && s.raw.blob.p) {
-                        s.blob.assign(s.raw.blob.p, s.raw.blob.p + s.raw.blob.cb);
+                        if (!s.blob.append(s.raw.blob.p, s.raw.blob.cb)) { res = ST_NO_MEMORY; break; }
                         s.has_ptr = true;
                     }
                     break;
@@ -1248,22 +1272,23 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
                     break;
                 default: break;
                 }
+                if (res != ST_SUCCESS) break;
             }
-            snaps.push_back(std::move(s));
         }
     }
     if (res != ST_SUCCESS) {
         if (rgpropid) {
-            for (size_t i = 0; i < snaps.size(); i++) memcpy(&rgpropid[i], &snaps[i].pid, sizeof(ULONG));
+            for (size_t i = 0; i < n_snaps; i++) memcpy(&rgpropid[i], &snaps[i].pid, sizeof(ULONG));
         }
         PROPVARIANT_ zero = {};
-        for (size_t i = 0; i < snaps.size(); i++) memcpy(&rgpropvar[i], &zero, sizeof(zero));
+        for (size_t i = 0; i < n_snaps; i++) memcpy(&rgpropvar[i], &zero, sizeof(zero));
         return res;
     }
 
-    std::vector<PROPVARIANT_> out_vars(snaps.size());
+    FallibleArr<PROPVARIANT_> out_vars;
+    if (!out_vars.alloc(n_snaps)) return ST_NO_MEMORY;
     ULONG found = 0;
-    for (size_t i = 0; i < snaps.size(); i++) {
+    for (size_t i = 0; i < n_snaps; i++) {
         const auto &s = snaps[i];
         PROPVARIANT_ out = {};
         if (s.present) {
@@ -1323,7 +1348,7 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
         }
         out_vars[i] = out;
     }
-    for (size_t i = 0; i < snaps.size(); i++) {
+    for (size_t i = 0; i < n_snaps; i++) {
         if (rgpropid) memcpy(&rgpropid[i], &snaps[i].pid, sizeof(ULONG));
         memcpy(&rgpropvar[i], &out_vars[i], sizeof(PROPVARIANT_));
     }
@@ -1423,10 +1448,11 @@ static WINAPI NTSTATUS tt_RtlSetPropertyNames(void *np, ULONG cprop, const ULONG
         std::u16string name;
         NTSTATUS err = ST_SUCCESS;
     };
-    std::vector<NameItem> items;
-    items.reserve(cprop);
+    FallibleArr<NameItem> items;
+    if (!items.alloc(cprop)) return ST_NO_MEMORY;
+    size_t n_items = 0;
     for (ULONG i = 0; i < cprop; i++) {
-        NameItem item;
+        NameItem &item = items[n_items++];
         memcpy(&item.pid, &rgpropid[i], sizeof(item.pid));
         const WCHAR *ws = nullptr;
         memcpy(&ws, &rglpwstrName[i], sizeof(ws));
@@ -1436,19 +1462,18 @@ static WINAPI NTSTATUS tt_RtlSetPropertyNames(void *np, ULONG cprop, const ULONG
             size_t wlen = 0;
             if (!probe_wstr_len(ws, &wlen)) {
                 item.err = ST_ACCESS_VIOLATION;
-                items.push_back(std::move(item));
                 break;
             }
             item.name.assign(reinterpret_cast<const char16_t *>(ws), wlen);
         }
-        items.push_back(std::move(item));
     }
 
     tt::ScopedLock l(g_propset_lock);
     NtPropSetObj *obj = lookup_propset_locked(np);
     if (!obj) return ST_INVALID_HANDLE;
 
-    for (auto &item : items) {
+    for (size_t i = 0; i < n_items; i++) {
+        auto &item = items[i];
         if (item.err != ST_SUCCESS) return item.err;
         if (item.erase) obj->names.erase(item.pid);
         else obj->names[item.pid] = std::move(item.name);
@@ -1469,10 +1494,12 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
         if (!tt_probe_write_range(rglpwstrName, b2, &pst)) return pst;
     }
 
-    std::vector<ULONG> pids(cprop);
+    FallibleArr<ULONG> pids;
+    if (!pids.alloc(cprop)) return ST_NO_MEMORY;
     for (ULONG i = 0; i < cprop; i++) memcpy(&pids[i], &rgpropid[i], sizeof(ULONG));
 
-    std::vector<std::pair<bool, std::u16string>> found_names(cprop);
+    FallibleArr<std::pair<bool, std::u16string>> found_names;
+    if (!found_names.alloc(cprop)) return ST_NO_MEMORY;
     {
         tt::ScopedLock l(g_propset_lock);
         NtPropSetObj *obj = lookup_propset_locked(np);
@@ -1486,7 +1513,8 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
         }
     }
 
-    std::vector<WCHAR *> outs(cprop, nullptr);
+    FallibleArr<WCHAR *> outs;
+    if (!outs.alloc(cprop)) return ST_NO_MEMORY;
     for (ULONG i = 0; i < cprop; i++) {
         if (found_names[i].first) {
             size_t n = found_names[i].second.size();
@@ -1608,13 +1636,19 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
     }
     if (subkey.empty() && !KeyHandle) return ST_INVALID_PARAMETER;
 
-    std::vector<BYTE> data;
+    tt::TryBuf data;
     if (Operation == RXACT_OP_SET_VALUE || Operation == RXACT_OP_SET_ATTR) {
         if (NewKeyValueLength > 0) {
             if (!NewKeyValue) return ST_INVALID_PARAMETER;
             if (!tt_probe_read_range(NewKeyValue, NewKeyValueLength, &pst)) return pst;
-            data.resize(NewKeyValueLength);
-            memcpy(data.data(), NewKeyValue, NewKeyValueLength);
+            BYTE chunk[4096];
+            for (ULONG off = 0; off < NewKeyValueLength; ) {
+                ULONG take = std::min<ULONG>(NewKeyValueLength - off, (ULONG)sizeof(chunk));
+                if (!tt_peek_copy(chunk, static_cast<const BYTE *>(NewKeyValue) + off, take))
+                    return ST_ACCESS_VIOLATION;
+                if (!data.append(chunk, take)) return ST_NO_MEMORY;
+                off += take;
+            }
         }
     }
 
@@ -1632,9 +1666,9 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
         RTL_RXACT_LOG_ lcopy = {};
         if (!tt_peek_copy(&lcopy, log, sizeof(lcopy))) return ST_ACCESS_VIOLATION;
         lcopy.OperationCount++;
-        ULONG add = NewKeyValueLength + 32u;
-        if (lcopy.LogSizeInUse <= 0x7FFFFFFFu - add) {
-            lcopy.LogSizeInUse += add;
+        uint64_t add = (uint64_t)NewKeyValueLength + 32ull;
+        if ((uint64_t)lcopy.LogSizeInUse + add <= 0x7FFFFFFFull) {
+            lcopy.LogSizeInUse = (ULONG)((uint64_t)lcopy.LogSizeInUse + add);
             if (lcopy.LogSize < lcopy.LogSizeInUse)
                 lcopy.LogSize = lcopy.LogSizeInUse;
         }
@@ -1751,7 +1785,7 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
                 }
                 opened = true;
             }
-            const void *data_ptr = act.value_data.empty() ? nullptr : act.value_data.data();
+            const void *data_ptr = act.value_data.size() ? act.value_data.data() : nullptr;
             NTSTATUS st = tt_nt_set_value_key_internal(h, &val_us, 0, act.value_type, data_ptr, (ULONG)act.value_data.size(), false);
             if (st < 0 && final_st == ST_SUCCESS) final_st = st;
             if (opened) nt_close(h);

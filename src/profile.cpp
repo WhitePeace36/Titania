@@ -30,6 +30,7 @@
 #include "util/peek_len.h"
 #include "util/rwlock.h"
 #include "util/str_conv.h"
+#include "util/try_alloc.h"
 #include <limits.h>
 #include <new>
 
@@ -75,7 +76,7 @@ typedef std::u16string ws;
 namespace {
 enum enc { ENC_ANSI, ENC_UTF8_BOM, ENC_UTF16, ENC_UTF16BE, ENC_UTF8 };   /* ENC_UTF8: no BOM, written by an earlier Titania */
 /* valid UTF-8 with at least one multi-byte sequence (overlongs, surrogates and > U+10FFFF are not) */
-static bool utf8_nonascii(const std::string &d)
+static bool utf8_nonascii(std::string_view d)
 {
     bool multi = false;
     for (size_t i = 0; i < d.size();) {
@@ -148,8 +149,12 @@ static bool safe_from_w(const WCHAR *s, ws &out)
     if (!s) return true;
     size_t len = 0, bytes = 0;
     if (!tt_peek_len(s, &len) || !tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    out.resize(len);
-    if (len && !tt_peek_copy(&out[0], s, bytes)) { out.clear(); return false; }
+    if (!len) return true;
+    char16_t *tmp = (char16_t *)malloc(bytes);
+    if (!tmp) return false;
+    if (!tt_peek_copy(tmp, s, bytes)) { free(tmp); return false; }
+    out.assign(tmp, len);
+    free(tmp);
     return true;
 }
 static bool safe_from_a(const char *s, ws &out)
@@ -157,27 +162,38 @@ static bool safe_from_a(const char *s, ws &out)
     out.clear();
     if (!s) return true;
     size_t len = 0;
-    if (!tt_peek_len(s, &len)) return false;
-    std::string tmp(len, '\0');
-    if (len && !tt_peek_copy(&tmp[0], s, len)) return false;
-    WCHAR *w = tt_acp2w(tmp.c_str(), -1);
+    if (!tt_peek_len(s, &len) || len == SIZE_MAX) return false;
+    char *tmp = (char *)malloc(len + 1u);
+    if (!tmp) return false;
+    if (len && !tt_peek_copy(tmp, s, len)) { free(tmp); return false; }
+    tmp[len] = '\0';
+    WCHAR *w = tt_acp2w(tmp, -1);
+    free(tmp);
     if (!w) return false;
     out.assign((const char16_t *)w);
     free(w);
     return true;
 }
-static bool safe_list_w(const WCHAR *list, std::vector<WCHAR> &out)
+static bool safe_list_w(const WCHAR *list, tt::TryBuf &out)
 {
-    out.clear();
+    out = tt::TryBuf();
     if (!list) return true;
     const WCHAR *p = list;
     for (;;) {
-        size_t n = 0, bytes = 0;
-        if (!tt_peek_len(p, &n) || !tt::checked_mul(n, sizeof(WCHAR), &bytes)) return false;
-        size_t base = out.size();
-        out.resize(base + n + 1);
-        if (n && !tt_peek_copy(out.data() + base, p, bytes)) { out.clear(); return false; }
-        out[base + n] = 0;
+        size_t n = 0, n1 = 0, bytes = 0;
+        if (!tt_peek_len(p, &n) || !tt::checked_add(n, (size_t)1, &n1) ||
+            !tt::checked_mul(n1, sizeof(WCHAR), &bytes))
+            return false;
+        WCHAR chunk[512];
+        size_t pos = 0;
+        while (pos < n) {
+            size_t take = std::min<size_t>(n - pos, 512u);
+            if (!tt_peek_copy(chunk, p + pos, take * sizeof(WCHAR)) || !out.append(chunk, take * sizeof(WCHAR)))
+                return false;
+            pos += take;
+        }
+        WCHAR nul = 0;
+        if (!out.append(&nul, sizeof(WCHAR))) return false;
         if (n == 0) return true;
         p += n + 1;
     }
@@ -189,11 +205,14 @@ static bool safe_list_a(const char *list, ws &out)
     const char *p = list;
     for (;;) {
         size_t n = 0;
-        if (!tt_peek_len(p, &n)) return false;
+        if (!tt_peek_len(p, &n) || n == SIZE_MAX) return false;
         if (n == 0) { out += u'\0'; return true; }
-        std::string seg(n, '\0');
-        if (!tt_peek_copy(&seg[0], p, n)) return false;
-        WCHAR *w = tt_acp2w(seg.c_str(), -1);
+        char *seg = (char *)malloc(n + 1u);
+        if (!seg) return false;
+        if (!tt_peek_copy(seg, p, n)) { free(seg); return false; }
+        seg[n] = '\0';
+        WCHAR *w = tt_acp2w(seg, -1);
+        free(seg);
         if (!w) return false;
         out.append((const char16_t *)w);
         free(w);
@@ -379,7 +398,7 @@ static void flush_ini_cache(const ws *file)
 }
 /* the encoding of a file and the bytes of its text: behind the byte order mark, without pure trailing NULs (WriteFile with
  * sizeof(str)); NULs in the text are kept */
-static enc text_of(const std::string &data, std::string_view *text)
+static enc text_of(std::string_view data, std::string_view *text)
 {
     std::string_view d = data;
     if (d.size() >= 2 && (d.substr(0, 2) == "\xFF\xFE" || d.substr(0, 2) == "\xFE\xFF")) {
@@ -403,7 +422,7 @@ static ws utf16_text(std::string_view text, bool big_endian)
     if (big_endian) for (char16_t &c : w) c = __builtin_bswap16(c);
     return w;
 }
-static void parse_file_data(ini_file &f, const std::string &data, const struct stat &st)
+static void parse_file_data(ini_file &f, std::string_view data, const struct stat &st)
 {
     std::string_view text;
     f.encoding = text_of(data, &text);
@@ -553,12 +572,10 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     size_t got = want ? fread(raw, 1, want, fp) : 0;
     if (locked) tt_flock_unlock_ns(fileno(fp));
     fclose(fp);
-    std::string data;
-    if (got) data.assign(raw, got);
-    free(raw);
     auto nf = try_shared<ini_file>();
-    if (!nf) return empty_ini_snap();
-    parse_file_data(*nf, data, st2);
+    if (!nf) { free(raw); return empty_ini_snap(); }
+    parse_file_data(*nf, std::string_view(raw ? raw : "", got), st2);
+    free(raw);
     {
         tt::ScopedWrLock wr(ini_rwlock);
         if (entry->flush_gen == gen0) {
@@ -569,7 +586,7 @@ static std::shared_ptr<const ini_file> load_read(const ws &file)
     return nf;
 }
 /* keeps the open file from other writers and reads its bytes. false (error set): not readable; it is never taken for empty then */
-static bool lock_and_read(ini_handle &fh, std::string &old)
+static bool lock_and_read(ini_handle &fh, tt::TryBuf &old)
 {
     struct stat st;
     if (DWORD e = fh.lk.lock(fh.h)) { tt_set_last_error(e); return false; }
@@ -579,30 +596,33 @@ static bool lock_and_read(ini_handle &fh, std::string &old)
         return false;
     }
     size_t want = (size_t)st.st_size;
-    char *raw = want ? (char *)malloc(want) : nullptr;
-    if (want && !raw) {
+    old = tt::TryBuf();
+    if (!want) return true;
+    size_t chunk_sz = std::min<size_t>(want, 65536u);
+    char *chunk = (char *)malloc(chunk_sz);
+    if (!chunk) {
         tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
         return false;
     }
     size_t got = 0;
     auto rf = k32<rf_t>("ReadFile");
     while (got < want) {
-        DWORD chunk = (DWORD)std::min<size_t>(want - got, 1u << 20);
+        DWORD take = (DWORD)std::min<size_t>(want - got, chunk_sz);
         DWORD n = 0;
-        if (!rf(fh.h, raw + got, chunk, &n, nullptr)) { free(raw); return false; }
+        if (!rf(fh.h, chunk, take, &n, nullptr)) { free(chunk); return false; }
         if (n == 0) break;
+        if (!old.append(chunk, n)) { free(chunk); tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return false; }
         got += n;
     }
-    old.assign(raw, got);
-    free(raw);
+    free(chunk);
     return true;
 }
 /* edit(text, utf8) on the text of a file that holds old, new content in out; false: nothing to write */
-template <class F> static bool edit_text(const std::string &old, std::string &out, F edit)
+template <class F> static bool edit_text(std::string_view old, std::string &out, F edit)
 {
     std::string_view t;
     enc e = text_of(old, &t);
-    out.assign(old, 0, (size_t)(t.data() - old.data()));   /* the byte order mark */
+    out.assign(old.data(), (size_t)(t.data() - old.data()));   /* the byte order mark */
     if (e == ENC_UTF16 || e == ENC_UTF16BE) {
         ws w = utf16_text(t, e == ENC_UTF16BE);
         if (!edit(w, false)) return false;
@@ -627,10 +647,11 @@ template <class F> static BOOL edit_ini(const ws &file, F edit)
         auto entry = ck.empty() ? nullptr : get_or_create_entry(ck);
         static pthread_mutex_t fallback_io_mu = PTHREAD_MUTEX_INITIALIZER;
         tt::ScopedLock io(entry ? entry->io_mu : fallback_io_mu);
-        std::string old, out;
+        tt::TryBuf old;
+        std::string out;
         bool ok = lock_and_read(fh, old);
-        if (ok && edit_text(old, out, edit)) {
-            if (DWORD e = tt_save_over(fh.h, old.data(), old.size(), out.data(), out.size())) { tt_set_last_error(e); ok = false; }
+        if (ok && edit_text(std::string_view(old.data() ? old.data() : "", old.size()), out, edit)) {
+            if (DWORD e = tt_save_over(fh.h, old.data() ? old.data() : "", old.size(), out.data(), out.size())) { tt_set_last_error(e); ok = false; }
             if (entry) {
                 tt::ScopedWrLock wr(ini_rwlock);
                 entry->snap.reset();
@@ -1192,11 +1213,11 @@ static WINAPI BOOL tt_WritePrivateProfileSectionW(LPCWSTR sec, LPCWSTR list, LPC
         return FALSE;   /* both NULL: the cache flush, FALSE */
     }
     ws s, f;
-    std::vector<WCHAR> lcopy;
+    tt::TryBuf lcopy;
     if (!safe_from_w(sec, s) || !safe_from_w(file, f) || !safe_list_w(list, lcopy)) {
         tt_set_last_error(ERROR_NOACCESS); return FALSE;
     }
-    return write_section(s, list ? lcopy.data() : nullptr, file ? f : ws(u"win.ini"));
+    return write_section(s, list ? (const WCHAR *)lcopy.data() : nullptr, file ? f : ws(u"win.ini"));
 }
 static WINAPI DWORD tt_GetPrivateProfileSectionNamesW(LPWSTR buf, DWORD size, LPCWSTR file)
 {
@@ -1251,19 +1272,20 @@ static WINAPI BOOL tt_WritePrivateProfileStructW(LPCWSTR sec, LPCWSTR key, const
     static const char16_t hx[] = u"0123456789ABCDEF";
     size_t nch = (size_t)size * 2u + 2u, hbytes = 0;
     if (!tt::checked_mul(nch, sizeof(char16_t), &hbytes)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
-    char16_t *hbuf = (char16_t *)malloc(hbytes);
-    if (!hbuf) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+    /* Probe alloc availability before constructing ws to avoid aborting on OOM without doubling peak RAM */
+    void *probe = malloc(hbytes);
+    if (!probe) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+    free(probe);
+    ws v(nch, u'\0');
     BYTE sum = 0;
     for (UINT i = 0; i < size; i++) {
         BYTE b = ((const BYTE *)data)[i];
-        hbuf[2u * i] = hx[b >> 4];
-        hbuf[2u * i + 1u] = hx[b & 15];
+        v[2u * i] = hx[b >> 4];
+        v[2u * i + 1u] = hx[b & 15];
         sum = (BYTE)(sum + b);
     }
-    hbuf[2u * size] = hx[sum >> 4];
-    hbuf[2u * size + 1u] = hx[sum & 15];
-    ws v(hbuf, nch);
-    free(hbuf);
+    v[2u * size] = hx[sum >> 4];
+    v[2u * size + 1u] = hx[sum & 15];
     return write_string(&s, &k, &v, file ? f : ws(u"win.ini"));
 }
 static WINAPI DWORD tt_GetProfileStringW(LPCWSTR sec, LPCWSTR key, LPCWSTR def, LPWSTR buf, DWORD size) { return tt_GetPrivateProfileStringW(sec, key, def, buf, size, (LPCWSTR)u"win.ini"); }

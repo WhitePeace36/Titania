@@ -2856,7 +2856,9 @@ static CDECL int tt_pcap_sendqueue_queue(win_pcap_send_queue *queue, const win_p
         tt::ScopedLock l(g_pcap_lock);
         auto it = g_pcap_sendqueues.find(queue);
         if (it == g_pcap_sendqueues.end()) return PCAP_ERROR;
-        max_cap = std::min(queue->maxlen, it->second.alloc_cap);
+        uint32_t q_maxlen = 0;
+        if (!tt_peek_copy(&q_maxlen, &queue->maxlen, sizeof(q_maxlen))) return PCAP_ERROR;
+        max_cap = std::min(q_maxlen, it->second.alloc_cap);
     }
     if (hdr.caplen > max_cap) return PCAP_ERROR;
     uint8_t *payload = nullptr;
@@ -2874,19 +2876,22 @@ static CDECL int tt_pcap_sendqueue_queue(win_pcap_send_queue *queue, const win_p
             rc = PCAP_ERROR;
         } else {
             const SendQueueMeta &meta = it->second;
-            uint32_t cap = std::min(queue->maxlen, meta.alloc_cap);
-            uint32_t cur_len = queue->len;
-            uint64_t need = (uint64_t)cur_len + sizeof(win_pcap_pkthdr) + hdr.caplen;
-            if (cur_len > cap || hdr.caplen > cap || need > cap) {
+            uint32_t q_maxlen = 0, cur_len = 0;
+            if (!tt_peek_copy(&q_maxlen, &queue->maxlen, sizeof(q_maxlen)) ||
+                !tt_peek_copy(&cur_len, &queue->len, sizeof(cur_len))) {
                 rc = PCAP_ERROR;
             } else {
-                memcpy(meta.buf + cur_len, &hdr, sizeof(win_pcap_pkthdr));
-                cur_len += (uint32_t)sizeof(win_pcap_pkthdr);
-                if (hdr.caplen > 0) {
-                    memcpy(meta.buf + cur_len, payload, hdr.caplen);
-                    cur_len += hdr.caplen;
+                uint32_t cap = std::min(q_maxlen, meta.alloc_cap);
+                uint64_t need = (uint64_t)cur_len + sizeof(win_pcap_pkthdr) + hdr.caplen;
+                if (cur_len > cap || hdr.caplen > cap || need > cap) {
+                    rc = PCAP_ERROR;
+                } else if (!tt_poke_copy(meta.buf + cur_len, &hdr, sizeof(win_pcap_pkthdr)) ||
+                           (hdr.caplen > 0 && !tt_poke_copy(meta.buf + cur_len + sizeof(win_pcap_pkthdr), payload, hdr.caplen))) {
+                    rc = PCAP_ERROR;
+                } else {
+                    uint32_t new_len = (uint32_t)need;
+                    if (!tt_poke_copy(&queue->len, &new_len, sizeof(new_len))) rc = PCAP_ERROR;
                 }
-                queue->len = cur_len;
             }
         }
     }
@@ -2898,29 +2903,36 @@ static CDECL uint32_t tt_pcap_sendqueue_transmit(PcapHandle *p, win_pcap_send_qu
 {
     (void)sync;
     if (!is_live_pcap(p) || !queue) return 0;
-    std::vector<uint8_t> snap;
+    uint8_t *snap = nullptr;
+    uint32_t qlen = 0;
     {
         tt::ScopedLock l(g_pcap_lock);
         auto it = g_pcap_sendqueues.find(queue);
         if (it == g_pcap_sendqueues.end()) return 0;
         const SendQueueMeta &meta = it->second;
-        uint32_t cap = std::min(queue->maxlen, meta.alloc_cap);
-        uint32_t qlen = std::min(queue->len, cap);
+        uint32_t q_maxlen = 0, q_len = 0;
+        if (!tt_peek_copy(&q_maxlen, &queue->maxlen, sizeof(q_maxlen)) ||
+            !tt_peek_copy(&q_len, &queue->len, sizeof(q_len)))
+            return 0;
+        uint32_t cap = std::min(q_maxlen, meta.alloc_cap);
+        qlen = std::min(q_len, cap);
         if (qlen == 0) return 0;
-        snap.assign((const uint8_t *)meta.buf, (const uint8_t *)meta.buf + qlen);
+        snap = (uint8_t *)malloc(qlen);
+        if (!snap) return 0;
+        if (!tt_peek_copy(snap, meta.buf, qlen)) { free(snap); return 0; }
     }
-    uint32_t qlen = (uint32_t)snap.size();
     uint32_t pos = 0, sent_total = 0;
     while (qlen - pos >= sizeof(win_pcap_pkthdr)) {
         win_pcap_pkthdr hdr{};
-        memcpy(&hdr, snap.data() + pos, sizeof(win_pcap_pkthdr));
-        if (hdr.caplen > qlen - pos - sizeof(win_pcap_pkthdr)) break;
-        const uint8_t *payload = snap.data() + pos + sizeof(win_pcap_pkthdr);
+        memcpy(&hdr, snap + pos, sizeof(win_pcap_pkthdr));
+        if (hdr.caplen > (uint32_t)INT_MAX || hdr.caplen > qlen - pos - sizeof(win_pcap_pkthdr)) break;
+        const uint8_t *payload = snap + pos + sizeof(win_pcap_pkthdr);
         if (tt_pcap_sendpacket(p, payload, (int)hdr.caplen) != 0) break;
         uint32_t rec_sz = (uint32_t)sizeof(win_pcap_pkthdr) + hdr.caplen;
         pos += rec_sz;
         sent_total += rec_sz;
     }
+    free(snap);
     return sent_total;
 }
 
