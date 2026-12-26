@@ -262,7 +262,7 @@ static LRESULT send_locked(mmio *m, UINT msg, LPARAM a, LPARAM b)
     MMIOINFO_ before = m->info;
     *snap.get() = before;
     IOPROC proc = m->proc;
-    tt::UnwindUndo snap_undo(snap.heap ? snap.get() : nullptr, tt_heap_free, true);
+    tt::UnwindUndo snap_undo(snap.heap ? snap.get() : nullptr, tt_heap_free, true, false);   /* preserve i386 fs:0 across MMIOPROC */
     pthread_mutex_unlock(&m->mu);
     LRESULT r = -1;
     if (tt_code_callable((const void *)proc)) { tt::AppCall app; r = proc((char *)snap.get(), msg, a, b); }
@@ -384,7 +384,7 @@ static bool flush_buf(mmio *m, bool locked = false)
         if (!tmp) return false;
         if (!tt_poke_copy(tmp, m->info.pchBuffer, (size_t)n)) { tt_heap_free(tmp); return false; }   /* the program's buffer: it may be gone */
         m->info.dwFlags &= ~MMIO_DIRTY;
-        tt::UnwindUndo tmp_undo(tmp, tt_heap_free, true);
+        tt::UnwindUndo tmp_undo(tmp, tt_heap_free, true, false);
         LONG wrote = dev_write(m, off, tmp, n, true, true);
         tmp_undo.end();
         tt_heap_free(tmp);
@@ -409,7 +409,7 @@ static LONG fill_buf(mmio *m)
     if (m->proc) {
         char *tmp = (char *)tt_heap_alloc((size_t)cch, false);
         if (!tmp) return 0;
-        tt::UnwindUndo tmp_undo(tmp, tt_heap_free, true);
+        tt::UnwindUndo tmp_undo(tmp, tt_heap_free, true, false);
         got = dev_read(m, pos, tmp, cch, true);
         if (got < 0) got = 0;
         if (!m->info.pchBuffer || m->info.cchBuffer <= 0) { tmp_undo.end(); tt_heap_free(tmp); return 0; }
@@ -1151,7 +1151,7 @@ static LRESULT rename_proc(const WCHAR *wfrom, const WCHAR *wto, const char *afr
     else if (wide) { a = (LPARAM)(c1 = afrom ? guest_acp2w(afrom) : nullptr); b = (LPARAM)(c2 = ato ? guest_acp2w(ato) : nullptr); }
     else { a = (LPARAM)(c1 = wfrom ? guest_w2acp(wfrom) : nullptr); b = (LPARAM)(c2 = wto ? guest_w2acp(wto) : nullptr); }
     tt::UnwindUndo ent_undo(ent, proc_release_plain, true);
-    tt::UnwindUndo mi_undo(mi.heap ? mi.get() : nullptr, tt_heap_free, true);
+    tt::UnwindUndo mi_undo(mi.heap ? mi.get() : nullptr, tt_heap_free, true, false);
     tt::UnwindUndo c1_undo(c1, tt_heap_free, true);
     tt::UnwindUndo c2_undo(c2, tt_heap_free, true);
     LRESULT r = -1;

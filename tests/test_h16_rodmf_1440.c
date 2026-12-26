@@ -1588,6 +1588,9 @@ static int g_mmio_a_rename_calls = 0;
 static int g_mmio_w_open_calls = 0;
 static int g_mmio_w_read_calls = 0;
 static int g_mmio_w_write_calls = 0;
+#ifdef __i386__
+static DWORD g_mmio_expected_fs0 = 0;
+#endif
 
 static LRESULT CALLBACK test_mmio_proc_w(LPSTR lpmmioinfo, UINT uMsg, LPARAM lParam1, LPARAM lParam2)
 {
@@ -1608,6 +1611,10 @@ static LRESULT CALLBACK test_mmio_proc_w(LPSTR lpmmioinfo, UINT uMsg, LPARAM lPa
     }
     if (uMsg == MMIOM_READ) {
         g_mmio_w_read_calls++;
+#ifdef __i386__
+        if (g_mmio_expected_fs0)
+            CHECK(__readfsdword(0) == g_mmio_expected_fs0, "mmio:read fs:0=%#lx want=%#lx", (unsigned long)__readfsdword(0), (unsigned long)g_mmio_expected_fs0);
+#endif
         check_guest_heap((const void *)lParam1, "mmio:fill_buf->procW.buf");
         LONG n = (LONG)lParam2;
         if (n > 16) n = 16;
@@ -1617,6 +1624,10 @@ static LRESULT CALLBACK test_mmio_proc_w(LPSTR lpmmioinfo, UINT uMsg, LPARAM lPa
     }
     if (uMsg == MMIOM_WRITE || uMsg == MMIOM_WRITEFLUSH) {
         g_mmio_w_write_calls++;
+#ifdef __i386__
+        if (g_mmio_expected_fs0)
+            CHECK(__readfsdword(0) == g_mmio_expected_fs0, "mmio:write fs:0=%#lx want=%#lx", (unsigned long)__readfsdword(0), (unsigned long)g_mmio_expected_fs0);
+#endif
         check_guest_heap((const void *)lParam1, "mmio:flush_buf->procW.buf");
         LONG n = (LONG)lParam2;
         ((LPMMIOINFO)lpmmioinfo)->lDiskOffset += n;
@@ -1675,6 +1686,9 @@ static void test_mmio(void)
         check_guest_heap(info_out.pchBuffer, "mmio:MMIO_ALLOCBUF.pchBuffer");
 
         char rbuf[16];
+#ifdef __i386__
+        g_mmio_expected_fs0 = __readfsdword(0);
+#endif
         LONG got = mmioRead(h, rbuf, 16);
         CHECK(got == 16 && g_mmio_w_read_calls >= 1, "mmioRead got=%ld calls=%d", got, g_mmio_w_read_calls);
 
@@ -1688,6 +1702,9 @@ static void test_mmio(void)
             CHECK(mmioSetInfo(h, &info_out, 0) == 0, "mmioSetInfo dirty");
         }
         CHECK(mmioFlush(h, 0) == 0 && g_mmio_w_write_calls >= 1, "mmioFlush calls=%d", g_mmio_w_write_calls);
+#ifdef __i386__
+        g_mmio_expected_fs0 = 0;
+#endif
         mmioClose(h, 0);
     }
 
