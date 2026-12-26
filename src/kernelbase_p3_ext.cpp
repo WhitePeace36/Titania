@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "util/code_ptr.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/file_save.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -1398,7 +1399,9 @@ struct ResBytes {
 
 struct ResUpdateCtx {
     std::string unix_path;
-    ResBytes pe_bytes;
+    uint64_t orig_file_size = 0;
+    PeLayoutInfo layout{};
+    ResBytes nt_hdrs;   /* PE signature + COFF + Optional header + section table starting at layout.pe_off */
     std::map<ResIdKey, std::map<ResIdKey, std::map<WORD, ResBytes>>> tree;
     /* The update handle is, as on Windows, a moveable global block the program may lock: seven pointers, the
      * last a global block with the file name (bug: a host pointer, GlobalLock failed on it). */
@@ -1435,35 +1438,41 @@ static bool align_up64(uint64_t v, uint64_t a, uint64_t *out)
     return true;
 }
 
-static bool validate_pe_layout(const ResBytes &pe, PeLayoutInfo &L)
+/* Validate PE layout via targeted tt_pread_all (reads only DOS + COFF/Optional/Section headers). */
+static bool validate_pe_layout_fd(int fd, uint64_t sz, PeLayoutInfo &L, ResBytes &nt_hdrs)
 {
-    uint64_t sz = (uint64_t)pe.size();
-    if (sz < 0x40 || pe[0] != 'M' || pe[1] != 'Z') return false;
-    uint64_t pe_off = rd32(&pe[0x3C]);
+    if (sz < 0x40u) return false;
+    uint8_t dos[0x40];
+    if (!tt_pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') return false;
+    uint64_t pe_off = rd32(dos + 0x3C);
     if (pe_off > sz || sz - pe_off < 24u) return false;
-    if (memcmp(&pe[(size_t)pe_off], "PE\0\0", 4) != 0) return false;
+    uint8_t coff[24];
+    if (!tt_pread_all(fd, coff, sizeof coff, pe_off) || memcmp(coff, "PE\0\0", 4) != 0) return false;
 
-    uint16_t nsec = rd16(&pe[(size_t)pe_off + 6]);
-    uint16_t opt_sz = rd16(&pe[(size_t)pe_off + 20]);
+    uint16_t nsec = rd16(coff + 6);
+    uint16_t opt_sz = rd16(coff + 20);
     uint64_t opt_off = pe_off + 24u;
     if (opt_sz < 96u || opt_off > sz || sz - opt_off < opt_sz) return false;
-
-    uint16_t magic = rd16(&pe[(size_t)opt_off]);
-    if (magic != 0x10Bu && magic != 0x20Bu) return false;
-    uint64_t min_opt = (magic == 0x20Bu) ? 112u : 96u;
-    if (opt_sz < min_opt) return false;
-
-    uint64_t dd_off = opt_off + min_opt;
-    uint32_t num_dd = rd32(&pe[(size_t)(dd_off - 4u)]);
-    if (num_dd < 3u || (uint64_t)opt_off + opt_sz < dd_off + 3u * 8u) return false;
 
     uint64_t sec_off = opt_off + opt_sz;
     uint64_t sec_bytes = (uint64_t)nsec * 40u;
     if (sec_off > sz || sz - sec_off < sec_bytes) return false;
 
-    uint32_t sec_align = rd32(&pe[(size_t)opt_off + 32]);
-    uint32_t file_align = rd32(&pe[(size_t)opt_off + 36]);
-    uint32_t hdr_sz = rd32(&pe[(size_t)opt_off + 60]);
+    uint64_t nt_sz = 24u + (uint64_t)opt_sz + sec_bytes;
+    if (!nt_hdrs.alloc((size_t)nt_sz) || !tt_pread_all(fd, nt_hdrs.data(), nt_hdrs.size(), pe_off)) return false;
+
+    uint16_t magic = rd16(&nt_hdrs[24]);
+    if (magic != 0x10Bu && magic != 0x20Bu) return false;
+    uint64_t min_opt = (magic == 0x20Bu) ? 112u : 96u;
+    if (opt_sz < min_opt) return false;
+
+    uint64_t dd_off = opt_off + min_opt;
+    uint32_t num_dd = rd32(&nt_hdrs[(size_t)(dd_off - pe_off - 4u)]);
+    if (num_dd < 3u || (uint64_t)opt_off + opt_sz < dd_off + 3u * 8u) return false;
+
+    uint32_t sec_align = rd32(&nt_hdrs[24 + 32]);
+    uint32_t file_align = rd32(&nt_hdrs[24 + 36]);
+    uint32_t hdr_sz = rd32(&nt_hdrs[24 + 60]);
     if (!sec_align) sec_align = 0x1000;
     if (!file_align) file_align = 0x200;
     /* SizeOfHeaders may be smaller than the section table (Windows does not compare them) */
@@ -1473,16 +1482,16 @@ static bool validate_pe_layout(const ResBytes &pe, PeLayoutInfo &L)
     return true;
 }
 
-static bool pe_rva_to_file64(const ResBytes &pe, const PeLayoutInfo &L, uint32_t rva, uint64_t *out_off)
+static bool pe_rva_to_file64(const ResBytes &nt_hdrs, const PeLayoutInfo &L, uint64_t sz, uint32_t rva, uint64_t *out_off)
 {
-    uint64_t sz = (uint64_t)pe.size();
+    size_t sec_rel = (size_t)(L.sec_off - L.pe_off);
     for (uint16_t i = 0; i < L.nsec; i++) {
-        uint64_t o = L.sec_off + (uint64_t)i * 40u;
-        if (o + 40u > sz) return false;
-        uint64_t vsz = rd32(&pe[(size_t)o + 8]);
-        uint64_t va = rd32(&pe[(size_t)o + 12]);
-        uint64_t raw_sz = rd32(&pe[(size_t)o + 16]);
-        uint64_t raw_ptr = rd32(&pe[(size_t)o + 20]);
+        size_t o = sec_rel + (size_t)i * 40u;
+        if (o + 40u > nt_hdrs.size()) return false;
+        uint64_t vsz = rd32(&nt_hdrs[o + 8]);
+        uint64_t va = rd32(&nt_hdrs[o + 12]);
+        uint64_t raw_sz = rd32(&nt_hdrs[o + 16]);
+        uint64_t raw_ptr = rd32(&nt_hdrs[o + 20]);
         uint64_t span = std::max(raw_sz, vsz);
         if ((uint64_t)rva >= va && (uint64_t)rva < va + span) {
             uint64_t delta = (uint64_t)rva - va;
@@ -1496,7 +1505,7 @@ static bool pe_rva_to_file64(const ResBytes &pe, const PeLayoutInfo &L, uint32_t
     return false;
 }
 
-static bool parse_rsrc_id(const uint8_t *rsrc, uint64_t rsrc_sz, uint32_t name_field, ResIdKey &out)
+static bool parse_rsrc_id_fd(int fd, uint64_t rsrc_foff, uint64_t rsrc_sz, uint32_t name_field, ResIdKey &out)
 {
     if (!(name_field & 0x80000000u)) {
         out.is_str = false;
@@ -1504,74 +1513,158 @@ static bool parse_rsrc_id(const uint8_t *rsrc, uint64_t rsrc_sz, uint32_t name_f
         return true;
     }
     uint64_t off = name_field & 0x7FFFFFFFu;
-    if (off + 2u > rsrc_sz) return false;
-    uint16_t len = rd16(rsrc + (size_t)off);
-    if (off + 2u + (uint64_t)len * 2u > rsrc_sz) return false;
+    if (off > rsrc_sz || rsrc_sz - off < 2u) return false;
+    uint8_t lbuf[2];
+    if (!tt_pread_all(fd, lbuf, 2, rsrc_foff + off)) return false;
+    uint16_t len = rd16(lbuf);
+    if ((uint64_t)len * 2u > rsrc_sz - off - 2u) return false;
     out.is_str = true;
     out.str.resize(len);
-    for (uint16_t i = 0; i < len; i++) {
-        WCHAR c = rd16(rsrc + (size_t)off + 2u + (size_t)i * 2u);
-        /* L3: normalize ASCII case to match res_id_from_w so updates replace existing named entries. */
-        if (c >= 'a' && c <= 'z') c = (WCHAR)(c - 32);
-        out.str[i] = (char16_t)c;
+    uint8_t chunk[512];
+    uint16_t done = 0;
+    while (done < len) {
+        uint16_t batch = std::min<uint16_t>((uint16_t)(len - done), (uint16_t)(sizeof(chunk) / 2u));
+        if (!tt_pread_all(fd, chunk, (size_t)batch * 2u, rsrc_foff + off + 2u + (uint64_t)done * 2u)) return false;
+        for (uint16_t i = 0; i < batch; i++) {
+            WCHAR c = rd16(chunk + (size_t)i * 2u);
+            /* L3: normalize ASCII case to match res_id_from_w so updates replace existing named entries. */
+            if (c >= 'a' && c <= 'z') c = (WCHAR)(c - 32);
+            out.str[done + i] = (char16_t)c;
+        }
+        done = (uint16_t)(done + batch);
     }
     return true;
 }
 
-static bool parse_existing_rsrc(ResUpdateCtx &ctx, const PeLayoutInfo &L)
+static bool read_rsrc_dir_fd(int fd, uint64_t rsrc_foff, uint64_t rsrc_sz, uint64_t off, ResBytes &entries, uint32_t &total)
 {
-    const auto &pe = ctx.pe_bytes;
-    uint64_t sz = (uint64_t)pe.size();
-    uint32_t rsrc_rva = rd32(&pe[(size_t)L.dd_off + 2u * 8u]);
-    uint64_t rsrc_sz = rd32(&pe[(size_t)L.dd_off + 2u * 8u + 4u]);
+    total = 0;
+    entries.clear();
+    if (off > rsrc_sz || rsrc_sz - off < 16u) return false;
+    uint8_t hdr[16];
+    if (!tt_pread_all(fd, hdr, sizeof hdr, rsrc_foff + off)) return false;
+    uint32_t nn = rd16(hdr + 12);
+    uint32_t ni = rd16(hdr + 14);
+    total = nn + ni;
+    if ((uint64_t)total * 8u > rsrc_sz - off - 16u) return false;
+    if (!total) return true;
+    if (!entries.alloc((size_t)total * 8u)) return false;
+    return tt_pread_all(fd, entries.data(), entries.size(), rsrc_foff + off + 16u);
+}
+
+static bool parse_existing_rsrc_fd(int fd, uint64_t sz, const ResBytes &nt_hdrs, const PeLayoutInfo &L, ResUpdateCtx &ctx)
+{
+    size_t dd_rel = (size_t)(L.dd_off - L.pe_off);
+    uint32_t rsrc_rva = rd32(&nt_hdrs[dd_rel + 2u * 8u]);
+    uint64_t rsrc_sz = rd32(&nt_hdrs[dd_rel + 2u * 8u + 4u]);
     if (!rsrc_rva || !rsrc_sz) return true;
     uint64_t rsrc_foff = 0;
-    if (!pe_rva_to_file64(pe, L, rsrc_rva, &rsrc_foff)) return true;
+    if (!pe_rva_to_file64(nt_hdrs, L, sz, rsrc_rva, &rsrc_foff)) return true;
     if (rsrc_sz > sz - rsrc_foff) rsrc_sz = sz - rsrc_foff;
-    const uint8_t *rsrc = &pe[(size_t)rsrc_foff];
 
-    auto walk_dir = [&](uint64_t off, uint32_t &total) -> const uint8_t * {
-        if (off > rsrc_sz || rsrc_sz - off < 16u) return nullptr;
-        uint32_t nn = rd16(rsrc + (size_t)off + 12);
-        uint32_t ni = rd16(rsrc + (size_t)off + 14);
-        total = nn + ni;
-        if ((uint64_t)total * 8u > rsrc_sz - off - 16u) return nullptr;
-        return rsrc + (size_t)off + 16u;
-    };
-
+    ResBytes te;
     uint32_t nt = 0;
-    const uint8_t *te = walk_dir(0, nt);
-    if (!te) return true;
+    if (!read_rsrc_dir_fd(fd, rsrc_foff, rsrc_sz, 0, te, nt)) return true;
     for (uint32_t i = 0; i < nt; i++) {
-        uint32_t tname = rd32(te + (size_t)i * 8u), toff = rd32(te + (size_t)i * 8u + 4u);
+        uint32_t tname = rd32(te.data() + (size_t)i * 8u), toff = rd32(te.data() + (size_t)i * 8u + 4u);
         if (!(toff & 0x80000000u)) continue;
         ResIdKey tk;
-        if (!parse_rsrc_id(rsrc, rsrc_sz, tname, tk)) continue;
+        if (!parse_rsrc_id_fd(fd, rsrc_foff, rsrc_sz, tname, tk)) continue;
+        ResBytes ne;
         uint32_t nn = 0;
-        const uint8_t *ne = walk_dir(toff & 0x7FFFFFFFu, nn);
-        if (!ne) continue;
+        if (!read_rsrc_dir_fd(fd, rsrc_foff, rsrc_sz, toff & 0x7FFFFFFFu, ne, nn)) continue;
         for (uint32_t j = 0; j < nn; j++) {
-            uint32_t nname = rd32(ne + (size_t)j * 8u), noff = rd32(ne + (size_t)j * 8u + 4u);
+            uint32_t nname = rd32(ne.data() + (size_t)j * 8u), noff = rd32(ne.data() + (size_t)j * 8u + 4u);
             if (!(noff & 0x80000000u)) continue;
             ResIdKey nk;
-            if (!parse_rsrc_id(rsrc, rsrc_sz, nname, nk)) continue;
+            if (!parse_rsrc_id_fd(fd, rsrc_foff, rsrc_sz, nname, nk)) continue;
+            ResBytes le;
             uint32_t nl = 0;
-            const uint8_t *le = walk_dir(noff & 0x7FFFFFFFu, nl);
-            if (!le) continue;
+            if (!read_rsrc_dir_fd(fd, rsrc_foff, rsrc_sz, noff & 0x7FFFFFFFu, le, nl)) continue;
             for (uint32_t k = 0; k < nl; k++) {
-                uint32_t lname = rd32(le + (size_t)k * 8u), loff = rd32(le + (size_t)k * 8u + 4u);
+                uint32_t lname = rd32(le.data() + (size_t)k * 8u), loff = rd32(le.data() + (size_t)k * 8u + 4u);
                 if (loff & 0x80000000u) continue;
-                if ((uint64_t)loff + 16u > rsrc_sz) continue;
-                uint32_t data_rva = rd32(rsrc + (size_t)loff);
-                uint64_t data_sz = rd32(rsrc + (size_t)loff + 4u);
+                if ((uint64_t)loff > rsrc_sz || rsrc_sz - (uint64_t)loff < 16u) continue;
+                uint8_t de[16];
+                if (!tt_pread_all(fd, de, sizeof de, rsrc_foff + (uint64_t)loff)) continue;
+                uint32_t data_rva = rd32(de);
+                uint64_t data_sz = rd32(de + 4u);
                 uint64_t data_foff = 0;
-                if (!pe_rva_to_file64(pe, L, data_rva, &data_foff)) continue;
-                if (data_sz > sz - data_foff) continue;
-                if (!ctx.tree[tk][nk][(WORD)(lname & 0xFFFFu)].assign_copy(pe.data() + (size_t)data_foff, (size_t)data_sz))
-                    return false;
+                if (!pe_rva_to_file64(nt_hdrs, L, sz, data_rva, &data_foff)) continue;
+                if (data_sz > sz - data_foff || data_sz > SIZE_MAX) continue;
+                ResBytes tmp;
+                if (!tmp.alloc((size_t)data_sz)) return false;
+                if (data_sz && !tt_pread_all(fd, tmp.data(), (size_t)data_sz, data_foff)) continue;
+                ctx.tree[tk][nk][(WORD)(lname & 0xFFFFu)] = std::move(tmp);
             }
         }
     }
+    return true;
+}
+
+/* Targeted fd-based reader for GetFileMUIInfo: walks only Type="MUI" -> Name=1 -> smallest valid Lang ID. */
+static bool read_mui_resource_fd(int fd, uint64_t sz, ResBytes &mui_out, bool *found_out)
+{
+    *found_out = false;
+    mui_out.clear();
+    PeLayoutInfo L{};
+    ResBytes nt_hdrs;
+    if (!validate_pe_layout_fd(fd, sz, L, nt_hdrs)) return true;
+    size_t dd_rel = (size_t)(L.dd_off - L.pe_off);
+    uint32_t rsrc_rva = rd32(&nt_hdrs[dd_rel + 2u * 8u]);
+    uint64_t rsrc_sz = rd32(&nt_hdrs[dd_rel + 2u * 8u + 4u]);
+    if (!rsrc_rva || !rsrc_sz) return true;
+    uint64_t rsrc_foff = 0;
+    if (!pe_rva_to_file64(nt_hdrs, L, sz, rsrc_rva, &rsrc_foff)) return true;
+    if (rsrc_sz > sz - rsrc_foff) rsrc_sz = sz - rsrc_foff;
+
+    ResBytes te;
+    uint32_t nt = 0;
+    if (!read_rsrc_dir_fd(fd, rsrc_foff, rsrc_sz, 0, te, nt)) return true;
+    bool have_best = false;
+    WORD best_lang = 0;
+    uint64_t best_foff = 0, best_sz = 0;
+    for (uint32_t i = 0; i < nt; i++) {
+        uint32_t tname = rd32(te.data() + (size_t)i * 8u), toff = rd32(te.data() + (size_t)i * 8u + 4u);
+        if (!(tname & 0x80000000u) || !(toff & 0x80000000u)) continue;
+        ResIdKey tk;
+        if (!parse_rsrc_id_fd(fd, rsrc_foff, rsrc_sz, tname, tk) || !tk.is_str || tk.str != u"MUI") continue;
+        ResBytes ne;
+        uint32_t nn = 0;
+        if (!read_rsrc_dir_fd(fd, rsrc_foff, rsrc_sz, toff & 0x7FFFFFFFu, ne, nn)) continue;
+        for (uint32_t j = 0; j < nn; j++) {
+            uint32_t nname = rd32(ne.data() + (size_t)j * 8u), noff = rd32(ne.data() + (size_t)j * 8u + 4u);
+            if ((nname & 0x80000000u) || (WORD)(nname & 0xFFFFu) != 1u || !(noff & 0x80000000u)) continue;
+            ResBytes le;
+            uint32_t nl = 0;
+            if (!read_rsrc_dir_fd(fd, rsrc_foff, rsrc_sz, noff & 0x7FFFFFFFu, le, nl)) continue;
+            for (uint32_t k = 0; k < nl; k++) {
+                uint32_t lname = rd32(le.data() + (size_t)k * 8u), loff = rd32(le.data() + (size_t)k * 8u + 4u);
+                if (loff & 0x80000000u) continue;
+                if ((uint64_t)loff > rsrc_sz || rsrc_sz - (uint64_t)loff < 16u) continue;
+                uint8_t de[16];
+                if (!tt_pread_all(fd, de, sizeof de, rsrc_foff + (uint64_t)loff)) continue;
+                uint32_t data_rva = rd32(de);
+                uint64_t data_sz = rd32(de + 4u);
+                uint64_t data_foff = 0;
+                if (!pe_rva_to_file64(nt_hdrs, L, sz, data_rva, &data_foff) || data_sz > sz - data_foff || data_sz > SIZE_MAX) continue;
+                WORD lang = (WORD)(lname & 0xFFFFu);
+                if (!have_best || lang <= best_lang) {
+                    have_best = true;
+                    best_lang = lang;
+                    best_foff = data_foff;
+                    best_sz = data_sz;
+                }
+            }
+        }
+    }
+    if (!have_best) return true;
+    if (!mui_out.alloc((size_t)best_sz)) return false;
+    if (best_sz && !tt_pread_all(fd, mui_out.data(), (size_t)best_sz, best_foff)) {
+        mui_out.clear();
+        return true;
+    }
+    *found_out = true;
     return true;
 }
 
@@ -1617,7 +1710,7 @@ static bool build_rsrc_section(const ResUpdateCtx &ctx, uint64_t base_rva, ResBy
             }
         }
     }
-    if (total_sz > 256ull * 1024 * 1024 || base_rva > 0xFFFFFFFFull - total_sz) return false;
+    if (total_sz > SIZE_MAX || base_rva > 0xFFFFFFFFull - total_sz) return false;
 
     if (!out.alloc_zero((size_t)total_sz)) return false;
 
@@ -1734,7 +1827,7 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     struct stat st{};
     if (fstat(fd, &st) != 0) { DWORD e = tt_errno_to_win(errno); close(fd); tt_set_last_error(e); return nullptr; }
-    if (!S_ISREG(st.st_mode) || st.st_size < 0x40 || st.st_size > 256 * 1024 * 1024) {
+    if (!S_ISREG(st.st_mode) || st.st_size < 0x40 || (uint64_t)st.st_size > 0xFFFFFFFFull) {
         close(fd);
         tt_set_last_error(st.st_size == 0 ? 1006 /* ERROR_FILE_INVALID: an empty file cannot be mapped */ : ERROR_BAD_EXE_FORMAT);
         return nullptr;
@@ -1745,31 +1838,20 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     auto *ctx = new (std::nothrow) ResUpdateCtx();
     if (!ctx) { close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     ctx->unix_path = path;
-    if (!ctx->pe_bytes.alloc((size_t)st.st_size)) {
+    ctx->orig_file_size = (uint64_t)st.st_size;
+    if (!validate_pe_layout_fd(fd, ctx->orig_file_size, ctx->layout, ctx->nt_hdrs)) {
+        close(fd);
+        delete ctx;
+        tt_set_last_error(ERROR_BAD_EXE_FORMAT);
+        return nullptr;
+    }
+    if (!delete_existing && !parse_existing_rsrc_fd(fd, ctx->orig_file_size, ctx->nt_hdrs, ctx->layout, *ctx)) {
         close(fd);
         delete ctx;
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    size_t got = 0;
-    while (got < ctx->pe_bytes.size()) {
-        ssize_t r = read(fd, ctx->pe_bytes.data() + got, ctx->pe_bytes.size() - got);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        got += (size_t)r;
-    }
     close(fd);
-    PeLayoutInfo L{};
-    if (got != ctx->pe_bytes.size() || !validate_pe_layout(ctx->pe_bytes, L)) {
-        delete ctx;
-        tt_set_last_error(ERROR_BAD_EXE_FORMAT);
-        return nullptr;
-    }
-    if (!delete_existing && !parse_existing_rsrc(*ctx, L)) {
-        delete ctx;
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
-    }
 
     size_t name_bytes = (wpath.size() + 1) * sizeof(char16_t);
     ctx->hglobal = tt_global_alloc(0x42 /* GHND */, 7 * sizeof(void *));
@@ -1825,7 +1907,7 @@ static BOOL update_resource_impl(HANDLE hupd, const ResIdKey &tk, const ResIdKey
     }
     ResBytes payload;
     if (data || cb != 0) {
-        if (cb > 256u * 1024u * 1024u || !payload.alloc(cb)) {
+        if (!payload.alloc(cb)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
@@ -1901,6 +1983,55 @@ static WINAPI BOOL tt_UpdateResourceA(HANDLE hupd, LPCSTR type, LPCSTR name, WOR
     return update_resource_impl(hupd, tk, nk, lang, data, cb);
 }
 
+static bool stream_skip_zeros_fd(int dst_fd, uint64_t len)
+{
+    if (!len) return true;
+    if (len <= (uint64_t)std::numeric_limits<off_t>::max() &&
+        lseek(dst_fd, (off_t)len, SEEK_CUR) >= 0)
+        return true;
+    static const uint8_t zeros[4096] = {};
+    uint64_t rem = len;
+    while (rem) {
+        size_t chunk = (size_t)std::min<uint64_t>(rem, sizeof(zeros));
+        if (!tt_write_all_fd(dst_fd, zeros, chunk)) return false;
+        rem -= chunk;
+    }
+    return true;
+}
+
+static bool stream_copy_range_fd(int src_fd, uint64_t src_off, int dst_fd, uint64_t len, uint8_t *buf, size_t buf_sz)
+{
+    uint64_t pos = src_off;
+    uint64_t end = src_off + len;
+    bool use_hole = true;
+    while (pos < end) {
+        uint64_t run_end = end;
+        if (use_hole) {
+            off_t dpos = lseek(src_fd, (off_t)pos, SEEK_DATA);
+            if (dpos < 0) {
+                if (errno == ENXIO) return stream_skip_zeros_fd(dst_fd, end - pos);
+                use_hole = false;
+            } else {
+                if ((uint64_t)dpos > pos) {
+                    uint64_t hole = std::min<uint64_t>((uint64_t)dpos, end) - pos;
+                    if (!stream_skip_zeros_fd(dst_fd, hole)) return false;
+                    pos += hole;
+                    continue;
+                }
+                off_t hpos = lseek(src_fd, (off_t)pos, SEEK_HOLE);
+                if (hpos > dpos) run_end = std::min<uint64_t>((uint64_t)hpos, end);
+            }
+        }
+        while (pos < run_end) {
+            size_t chunk = (size_t)std::min<uint64_t>(run_end - pos, buf_sz);
+            if (!tt_pread_all(src_fd, buf, chunk, pos) || !tt_write_all_fd(dst_fd, buf, chunk))
+                return false;
+            pos += chunk;
+        }
+    }
+    return true;
+}
+
 static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
 {
     if (!hupd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1922,26 +2053,25 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         return TRUE;
     }
 
-    auto &pe = ctx->pe_bytes;
-    PeLayoutInfo L{};
-    if (!validate_pe_layout(pe, L)) {
-        delete ctx;
-        tt_set_last_error(ERROR_BAD_EXE_FORMAT);
-        return FALSE;
-    }
+    const PeLayoutInfo &L = ctx->layout;
+    auto &hdrs = ctx->nt_hdrs;
+    const uint64_t orig_sz = ctx->orig_file_size;
+    const size_t opt_rel = 24u;
+    const size_t dd_rel = (size_t)(L.dd_off - L.pe_off);
+    const size_t sec_rel = (size_t)(L.sec_off - L.pe_off);
 
     /* Locate existing .rsrc section anywhere in the section table (not just the final section),
      * matching Windows: reuse it in place and shift any trailing sections' raw offset and RVA. */
     int found_rsrc = -1;
-    uint32_t dd_rsrc_rva = rd32(&pe[(size_t)L.dd_off + 2u * 8u]);
+    uint32_t dd_rsrc_rva = rd32(&hdrs[dd_rel + 2u * 8u]);
     for (uint16_t i = 0; i < L.nsec; i++) {
-        size_t o = (size_t)(L.sec_off + (uint64_t)i * 40u);
-        if (memcmp(&pe[o], ".rsrc\0\0\0", 8) == 0) { found_rsrc = (int)i; break; }
+        size_t o = sec_rel + (size_t)i * 40u;
+        if (memcmp(&hdrs[o], ".rsrc\0\0\0", 8) == 0) { found_rsrc = (int)i; break; }
     }
     if (found_rsrc < 0 && dd_rsrc_rva) {
         for (uint16_t i = 0; i < L.nsec; i++) {
-            size_t o = (size_t)(L.sec_off + (uint64_t)i * 40u);
-            uint64_t va = rd32(&pe[o + 12]), vsz = rd32(&pe[o + 8]), rsz = rd32(&pe[o + 16]);
+            size_t o = sec_rel + (size_t)i * 40u;
+            uint64_t va = rd32(&hdrs[o + 12]), vsz = rd32(&hdrs[o + 8]), rsz = rd32(&hdrs[o + 16]);
             uint64_t span = std::max(vsz, rsz);
             if ((uint64_t)dd_rsrc_rva >= va && (uint64_t)dd_rsrc_rva < va + span) { found_rsrc = (int)i; break; }
         }
@@ -1952,11 +2082,11 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
     uint64_t max_other_raw_end = std::max<uint64_t>(L.hdr_sz, L.sec_off + (uint64_t)L.nsec * 40u);
     for (uint16_t i = 0; i < L.nsec; i++) {
         if ((int)i == found_rsrc) continue;
-        size_t o = (size_t)(L.sec_off + (uint64_t)i * 40u);
-        uint64_t vsz = rd32(&pe[o + 8]);
-        uint64_t va = rd32(&pe[o + 12]);
-        uint64_t rsz = rd32(&pe[o + 16]);
-        uint64_t rptr = rd32(&pe[o + 20]);
+        size_t o = sec_rel + (size_t)i * 40u;
+        uint64_t vsz = rd32(&hdrs[o + 8]);
+        uint64_t va = rd32(&hdrs[o + 12]);
+        uint64_t rsz = rd32(&hdrs[o + 16]);
+        uint64_t rptr = rd32(&hdrs[o + 20]);
         uint64_t va_end = 0;
         if (!align_up64(va + std::max(vsz, rsz), L.sec_align, &va_end)) {
             delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE;
@@ -1965,161 +2095,155 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         if (rptr + rsz > max_other_raw_end) max_other_raw_end = rptr + rsz;
     }
 
-    {
-        uint64_t target_va = 0, target_raw = 0, old_rsz = 0, old_vsz = 0;
-        uint32_t rsrc_idx = 0;
-        bool is_middle = false;
-        bool reuse_last_in_place = false;
-        if (found_rsrc >= 0) {
-            rsrc_idx = (uint32_t)found_rsrc;
-            size_t lo = (size_t)(L.sec_off + (uint64_t)rsrc_idx * 40u);
-            old_vsz = rd32(&pe[lo + 8]);
-            target_va = rd32(&pe[lo + 12]);
-            old_rsz = rd32(&pe[lo + 16]);
-            target_raw = rd32(&pe[lo + 20]);
-            if (rsrc_idx + 1u < L.nsec) {
-                is_middle = true;
-            } else {
-                reuse_last_in_place = (target_raw >= max_other_raw_end);
-                if (!reuse_last_in_place) {
-                    if (!align_up64((uint64_t)pe.size(), L.file_align, &target_raw)) {
-                        delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
-                    }
+    uint64_t target_va = 0, target_raw = 0, old_rsz = 0, old_vsz = 0;
+    uint32_t rsrc_idx = 0;
+    bool is_middle = false;
+    bool reuse_last_in_place = false;
+    if (found_rsrc >= 0) {
+        rsrc_idx = (uint32_t)found_rsrc;
+        size_t lo = sec_rel + (size_t)rsrc_idx * 40u;
+        old_vsz = rd32(&hdrs[lo + 8]);
+        target_va = rd32(&hdrs[lo + 12]);
+        old_rsz = rd32(&hdrs[lo + 16]);
+        target_raw = rd32(&hdrs[lo + 20]);
+        if (rsrc_idx + 1u < L.nsec) {
+            is_middle = true;
+        } else {
+            reuse_last_in_place = (target_raw >= max_other_raw_end);
+            if (!reuse_last_in_place) {
+                if (!align_up64(orig_sz, L.file_align, &target_raw)) {
+                    delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
                 }
             }
-        } else {
-            if (L.nsec == 0xFFFFu || L.sec_off + (uint64_t)(L.nsec + 1) * 40u > L.hdr_sz) {
-                delete ctx;
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
+        }
+    } else {
+        if (L.nsec == 0xFFFFu || L.sec_off + (uint64_t)(L.nsec + 1) * 40u > L.hdr_sz) {
+            delete ctx;
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        rsrc_idx = L.nsec;
+        target_va = max_va_end;
+        if (!align_up64(orig_sz, L.file_align, &target_raw)) {
+            delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
+    }
+
+    ResBytes rsrc_data;
+    if (target_va > 0xFFFFFFFFull || !build_rsrc_section(*ctx, target_va, rsrc_data)) {
+        delete ctx;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    uint64_t padded_raw = 0, new_va_span = 0;
+    if (!align_up64((uint64_t)rsrc_data.size(), L.file_align, &padded_raw) ||
+        target_raw > 0xFFFFFFFFull - padded_raw ||
+        padded_raw > 0xFFFFFFFFull ||
+        !align_up64((uint64_t)rsrc_data.size(), L.sec_align, &new_va_span)) {
+        delete ctx;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+
+    uint64_t new_file_sz = 0;
+    uint64_t tail_off = 0, tail_len = 0;
+    if (is_middle) {
+        uint64_t headers_end = std::max<uint64_t>(L.hdr_sz, L.sec_off + (uint64_t)L.nsec * 40u);
+        if (target_raw < headers_end || target_raw > orig_sz || old_rsz > orig_sz - target_raw) {
+            delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE;
+        }
+        uint64_t old_va_span = 0;
+        if (!align_up64(std::max(old_vsz, old_rsz), L.sec_align, &old_va_span)) {
+            delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE;
+        }
+        int64_t raw_delta = (int64_t)padded_raw - (int64_t)old_rsz;
+        int64_t va_delta = (int64_t)new_va_span - (int64_t)old_va_span;
+        struct TrailRange { uint64_t start, end; };
+        std::vector<TrailRange> trail_ranges;
+        trail_ranges.reserve((size_t)(L.nsec - (rsrc_idx + 1u)));
+        for (uint16_t i = (uint16_t)(rsrc_idx + 1u); i < L.nsec; i++) {
+            size_t so = sec_rel + (size_t)i * 40u;
+            uint64_t svsz = rd32(&hdrs[so + 8]), sva = rd32(&hdrs[so + 12]), srsz = rd32(&hdrs[so + 16]), srptr = rd32(&hdrs[so + 20]);
+            int64_t nva = (int64_t)sva + va_delta;
+            if (nva < 0 || nva > 0xFFFFFFFFll) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
+            if (srptr) {
+                int64_t nraw = (int64_t)srptr + raw_delta;
+                if (nraw < (int64_t)headers_end || nraw > 0xFFFFFFFFll || (uint64_t)nraw > 0xFFFFFFFFull - srsz) {
+                    delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE;
+                }
             }
-            rsrc_idx = L.nsec;
-            target_va = max_va_end;
-            if (!align_up64((uint64_t)pe.size(), L.file_align, &target_raw)) {
+            uint64_t span = std::max(svsz, srsz);
+            if (span) trail_ranges.push_back({ sva, sva + span });
+        }
+        uint32_t dd_avail = (uint32_t)std::min<uint64_t>(16u, (L.opt_off + L.opt_sz - L.dd_off) / 8u);
+        uint32_t dd_cnt = std::min<uint32_t>(L.num_dd, dd_avail);
+        auto in_trail = [&](uint64_t rva) -> bool {
+            for (const TrailRange &tr : trail_ranges)
+                if (rva >= tr.start && rva < tr.end) return true;
+            return false;
+        };
+        for (uint32_t d = 0; d < dd_cnt; d++) {
+            if (d == 2u || d == 4u) continue;   /* skip RESOURCE (2) and SECURITY (4, raw file offset) */
+            uint64_t dva = rd32(&hdrs[dd_rel + (size_t)d * 8u]);
+            if (dva && in_trail(dva)) {
+                int64_t ndva = (int64_t)dva + va_delta;
+                if (ndva < 0 || ndva > 0xFFFFFFFFll) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
+            }
+        }
+        tail_off = target_raw + old_rsz;
+        tail_len = orig_sz - tail_off;
+        if (tail_len > 0xFFFFFFFFull - (target_raw + padded_raw)) {
+            delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
+        new_file_sz = target_raw + padded_raw + tail_len;
+        for (uint16_t i = (uint16_t)(rsrc_idx + 1u); i < L.nsec; i++) {
+            size_t so = sec_rel + (size_t)i * 40u;
+            uint32_t sva = rd32(&hdrs[so + 12]), srptr = rd32(&hdrs[so + 20]);
+            wr32(&hdrs[so + 12], (uint32_t)((int64_t)sva + va_delta));
+            if (srptr) wr32(&hdrs[so + 20], (uint32_t)((int64_t)srptr + raw_delta));
+        }
+        for (uint32_t d = 0; d < dd_cnt; d++) {
+            if (d == 2u || d == 4u) continue;
+            size_t doff = dd_rel + (size_t)d * 8u;
+            uint64_t dva = rd32(&hdrs[doff]);
+            if (dva && in_trail(dva)) wr32(&hdrs[doff], (uint32_t)((int64_t)dva + va_delta));
+        }
+    } else {
+        new_file_sz = target_raw + padded_raw;
+        if (found_rsrc < 0) {
+            if (!hdrs.resize_zero(hdrs.size() + 40u)) {
                 delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
             }
+            wr16(&hdrs[6], (uint16_t)(L.nsec + 1));
         }
+    }
 
-        ResBytes rsrc_data;
-        if (target_va > 0xFFFFFFFFull || !build_rsrc_section(*ctx, target_va, rsrc_data)) {
-            delete ctx;
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-        uint64_t padded_raw = 0, new_va_span = 0;
-        if (!align_up64((uint64_t)rsrc_data.size(), L.file_align, &padded_raw) ||
-            target_raw > 0xFFFFFFFFull - padded_raw ||
-            padded_raw > 0xFFFFFFFFull ||
-            !align_up64((uint64_t)rsrc_data.size(), L.sec_align, &new_va_span)) {
-            delete ctx;
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
+    size_t o = sec_rel + (size_t)rsrc_idx * 40u;
+    memset(&hdrs[o], 0, 40u);
+    memcpy(&hdrs[o], ".rsrc", 5);
+    wr32(&hdrs[o + 8], (uint32_t)rsrc_data.size());
+    wr32(&hdrs[o + 12], (uint32_t)target_va);
+    wr32(&hdrs[o + 16], (uint32_t)padded_raw);
+    wr32(&hdrs[o + 20], (uint32_t)target_raw);
+    wr32(&hdrs[o + 36], 0x40000040u);
 
-        if (is_middle) {
-            uint64_t headers_end = std::max<uint64_t>(L.hdr_sz, L.sec_off + (uint64_t)L.nsec * 40u);
-            if (target_raw < headers_end || target_raw > (uint64_t)pe.size() || old_rsz > (uint64_t)pe.size() - target_raw) {
-                delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE;
-            }
-            uint64_t old_va_span = 0;
-            if (!align_up64(std::max(old_vsz, old_rsz), L.sec_align, &old_va_span)) {
-                delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE;
-            }
-            int64_t raw_delta = (int64_t)padded_raw - (int64_t)old_rsz;
-            int64_t va_delta = (int64_t)new_va_span - (int64_t)old_va_span;
-            struct TrailRange { uint64_t start, end; };
-            std::vector<TrailRange> trail_ranges;
-            trail_ranges.reserve((size_t)(L.nsec - (rsrc_idx + 1u)));
-            for (uint16_t i = (uint16_t)(rsrc_idx + 1u); i < L.nsec; i++) {
-                size_t so = (size_t)(L.sec_off + (uint64_t)i * 40u);
-                uint64_t svsz = rd32(&pe[so + 8]), sva = rd32(&pe[so + 12]), srsz = rd32(&pe[so + 16]), srptr = rd32(&pe[so + 20]);
-                int64_t nva = (int64_t)sva + va_delta;
-                if (nva < 0 || nva > 0xFFFFFFFFll) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
-                if (srptr) {
-                    int64_t nraw = (int64_t)srptr + raw_delta;
-                    if (nraw < (int64_t)headers_end || nraw > 0xFFFFFFFFll) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
-                }
-                uint64_t span = std::max(svsz, srsz);
-                if (span) trail_ranges.push_back({ sva, sva + span });
-            }
-            uint32_t dd_avail = (uint32_t)std::min<uint64_t>(16u, (L.opt_off + L.opt_sz - L.dd_off) / 8u);
-            uint32_t dd_cnt = std::min<uint32_t>(L.num_dd, dd_avail);
-            auto in_trail = [&](uint64_t rva) -> bool {
-                for (const TrailRange &tr : trail_ranges)
-                    if (rva >= tr.start && rva < tr.end) return true;
-                return false;
-            };
-            for (uint32_t d = 0; d < dd_cnt; d++) {
-                if (d == 2u || d == 4u) continue;   /* skip RESOURCE (2) and SECURITY (4, raw file offset) */
-                uint64_t dva = rd32(&pe[(size_t)(L.dd_off + (uint64_t)d * 8u)]);
-                if (dva && in_trail(dva)) {
-                    int64_t ndva = (int64_t)dva + va_delta;
-                    if (ndva < 0 || ndva > 0xFFFFFFFFll) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
-                }
-            }
-            uint64_t tail_off = target_raw + old_rsz;
-            uint64_t tail_len = (uint64_t)pe.size() - tail_off;
-            uint64_t new_file_sz = target_raw + padded_raw + tail_len;
-            if (new_file_sz > 512ull * 1024 * 1024) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            ResBytes tail;
-            if (!tail.assign_copy(pe.data() + (size_t)tail_off, (size_t)tail_len) ||
-                !pe.resize_zero((size_t)new_file_sz)) {
-                delete ctx;
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
-            }
-            memset(&pe[(size_t)target_raw], 0, (size_t)padded_raw);
-            memcpy(&pe[(size_t)target_raw], rsrc_data.data(), rsrc_data.size());
-            if (!tail.empty()) memcpy(&pe[(size_t)(target_raw + padded_raw)], tail.data(), tail.size());
-            for (uint16_t i = (uint16_t)(rsrc_idx + 1u); i < L.nsec; i++) {
-                size_t so = (size_t)(L.sec_off + (uint64_t)i * 40u);
-                uint32_t sva = rd32(&pe[so + 12]), srptr = rd32(&pe[so + 20]);
-                wr32(&pe[so + 12], (uint32_t)((int64_t)sva + va_delta));
-                if (srptr) wr32(&pe[so + 20], (uint32_t)((int64_t)srptr + raw_delta));
-            }
-            for (uint32_t d = 0; d < dd_cnt; d++) {
-                if (d == 2u || d == 4u) continue;
-                size_t doff = (size_t)(L.dd_off + (uint64_t)d * 8u);
-                uint64_t dva = rd32(&pe[doff]);
-                if (dva && in_trail(dva)) wr32(&pe[doff], (uint32_t)((int64_t)dva + va_delta));
-            }
-        } else {
-            uint64_t new_file_sz = target_raw + padded_raw;
-            if (new_file_sz > 512ull * 1024 * 1024) {
-                delete ctx;
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
-            }
-            if (found_rsrc < 0) wr16(&pe[(size_t)L.pe_off + 6], (uint16_t)(L.nsec + 1));
-            if (reuse_last_in_place) {
-                if (!pe.resize_zero((size_t)new_file_sz)) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-                memset(&pe[(size_t)target_raw], 0, (size_t)padded_raw);
-            } else if (new_file_sz > pe.size()) {
-                if (!pe.resize_zero((size_t)new_file_sz)) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            }
-            memcpy(&pe[(size_t)target_raw], rsrc_data.data(), rsrc_data.size());
-        }
+    uint16_t total_sec = (found_rsrc < 0) ? (uint16_t)(L.nsec + 1) : L.nsec;
+    uint64_t new_img_sz = 0;
+    align_up64(L.hdr_sz, L.sec_align, &new_img_sz);
+    for (uint16_t i = 0; i < total_sec; i++) {
+        size_t so = sec_rel + (size_t)i * 40u;
+        uint64_t sv = rd32(&hdrs[so + 12]), vs = rd32(&hdrs[so + 8]), rs = rd32(&hdrs[so + 16]), end = 0;
+        if (align_up64(sv + std::max(vs, rs), L.sec_align, &end) && end > new_img_sz) new_img_sz = end;
+    }
+    wr32(&hdrs[dd_rel + 2u * 8u], (uint32_t)target_va);
+    wr32(&hdrs[dd_rel + 2u * 8u + 4u], (uint32_t)rsrc_data.size());
+    wr32(&hdrs[opt_rel + 56], (uint32_t)new_img_sz);
 
-        size_t o = (size_t)(L.sec_off + (uint64_t)rsrc_idx * 40u);
-        memset(&pe[o], 0, 40u);
-        memcpy(&pe[o], ".rsrc", 5);
-        wr32(&pe[o + 8], (uint32_t)rsrc_data.size());
-        wr32(&pe[o + 12], (uint32_t)target_va);
-        wr32(&pe[o + 16], (uint32_t)padded_raw);
-        wr32(&pe[o + 20], (uint32_t)target_raw);
-        wr32(&pe[o + 36], 0x40000040u);
-
-        uint16_t total_sec = (found_rsrc < 0) ? (uint16_t)(L.nsec + 1) : L.nsec;
-        uint64_t new_img_sz = 0;
-        align_up64(L.hdr_sz, L.sec_align, &new_img_sz);
-        for (uint16_t i = 0; i < total_sec; i++) {
-            size_t so = (size_t)(L.sec_off + (uint64_t)i * 40u);
-            uint64_t sv = rd32(&pe[so + 12]), vs = rd32(&pe[so + 8]), rs = rd32(&pe[so + 16]), end = 0;
-            if (align_up64(sv + std::max(vs, rs), L.sec_align, &end) && end > new_img_sz) new_img_sz = end;
-        }
-        wr32(&pe[(size_t)L.dd_off + 2u * 8u], (uint32_t)target_va);
-        wr32(&pe[(size_t)L.dd_off + 2u * 8u + 4u], (uint32_t)rsrc_data.size());
-        wr32(&pe[(size_t)L.opt_off + 56], (uint32_t)new_img_sz);
+    uint64_t hdr_end = L.pe_off + (uint64_t)hdrs.size();
+    if (target_raw < hdr_end) {
+        delete ctx;
+        tt_set_last_error(ERROR_BAD_EXE_FORMAT);
+        return FALSE;
     }
 
     /* no other handle may have the file open, whatever it shares; a running image and a read-only file are left alone (win26100
@@ -2132,24 +2256,49 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         tt_set_last_error(e);
         return FALSE;
     }
-    /* Atomic write via temp sibling file + EINTR-retrying write + rename (C2). */
+
+    int src_fd;
+    do { src_fd = open(ctx->unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (src_fd < 0 && errno == EINTR);
+    struct stat src_st{};
+    if (src_fd < 0 || fstat(src_fd, &src_st) != 0 || !S_ISREG(src_st.st_mode) ||
+        src_st.st_dev != now.st_dev || src_st.st_ino != now.st_ino || (uint64_t)src_st.st_size != orig_sz) {
+        if (src_fd >= 0) close(src_fd);
+        delete ctx;
+        tt_set_last_error(110u /* ERROR_OPEN_FAILED */);
+        return FALSE;
+    }
+
+    /* Atomic stream-copy via temp sibling file + EINTR-retrying I/O + rename (C2). */
     std::string tmp_path = ctx->unix_path + ".rsrc_tmp." + std::to_string((unsigned long)getpid()) + "." +
                            std::to_string((uintptr_t)ctx);
     int fd;
     do { fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644); } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
+        close(src_fd);
         delete ctx;
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    size_t sent = 0;
-    bool write_ok = true;
-    while (sent < pe.size()) {
-        ssize_t w = write(fd, pe.data() + sent, pe.size() - sent);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) { write_ok = false; break; }
-        sent += (size_t)w;
+    uint8_t stack_io[2048];
+    ResBytes heap_io;
+    uint8_t *io_buf = heap_io.alloc(65536u) ? heap_io.data() : stack_io;
+    size_t io_sz = heap_io.size() ? heap_io.size() : sizeof(stack_io);
+
+    uint64_t mid_copy = (orig_sz > hdr_end) ? (std::min(target_raw, orig_sz) - hdr_end) : 0u;
+    uint64_t mid_pad = target_raw - (hdr_end + mid_copy);
+    bool write_ok = stream_copy_range_fd(src_fd, 0, fd, L.pe_off, io_buf, io_sz) &&
+                    tt_write_all_fd(fd, hdrs.data(), hdrs.size()) &&
+                    stream_copy_range_fd(src_fd, hdr_end, fd, mid_copy, io_buf, io_sz) &&
+                    stream_skip_zeros_fd(fd, mid_pad) &&
+                    tt_write_all_fd(fd, rsrc_data.data(), rsrc_data.size()) &&
+                    stream_skip_zeros_fd(fd, padded_raw - (uint64_t)rsrc_data.size()) &&
+                    (!is_middle || stream_copy_range_fd(src_fd, tail_off, fd, tail_len, io_buf, io_sz));
+    if (write_ok) {
+        int tr;
+        do { tr = ftruncate(fd, (off_t)new_file_sz); } while (tr < 0 && errno == EINTR);
+        if (tr != 0) write_ok = false;
     }
+    close(src_fd);
     if (close(fd) != 0) write_ok = false;
     struct stat dst_st{};
     if (!write_ok || lstat(ctx->unix_path.c_str(), &dst_st) != 0 || !S_ISREG(dst_st.st_mode) ||
@@ -2544,40 +2693,14 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
         return FALSE;
     }
 
-    /* Read PE and check for an embedded "MUI" resource (type="MUI", id=1). */
+    /* Read PE headers + "MUI" resource (type="MUI", id=1) via targeted pread (no whole-file cap). */
     bool has_mui = false;
     ResBytes mui_bytes;
-    if (st.st_size >= 0x40 && st.st_size <= 64 * 1024 * 1024) {
-        ResUpdateCtx rctx;
-        if (!rctx.pe_bytes.alloc((size_t)st.st_size)) {
+    if (st.st_size >= 0x40) {
+        if (!read_mui_resource_fd(fd, (uint64_t)st.st_size, mui_bytes, &has_mui)) {
             close(fd);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
-        }
-        size_t got = 0;
-        while (got < rctx.pe_bytes.size()) {
-            ssize_t r = read(fd, rctx.pe_bytes.data() + got, rctx.pe_bytes.size() - got);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        PeLayoutInfo L{};
-        if (got == rctx.pe_bytes.size() && validate_pe_layout(rctx.pe_bytes, L)) {
-            if (!parse_existing_rsrc(rctx, L)) {
-                close(fd);
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                return FALSE;
-            }
-            ResIdKey tk; tk.is_str = true; tk.str = u"MUI";
-            ResIdKey nk; nk.is_str = false; nk.id = 1;
-            auto it = rctx.tree.find(tk);
-            if (it != rctx.tree.end()) {
-                auto jt = it->second.find(nk);
-                if (jt != it->second.end() && !jt->second.empty()) {
-                    has_mui = true;
-                    mui_bytes = std::move(jt->second.begin()->second);
-                }
-            }
         }
     }
     close(fd);

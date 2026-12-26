@@ -516,9 +516,9 @@ HANDLE tt_afd_open(bool inherit)
     if (!o) { close(fd); return nullptr; }
     o->u.file.fd = fd;
     if (!sock_new(o, 0, 0, 0)) { o->u.file.fd = -1; close(fd); tt_object_release(o); return nullptr; }
-    HANDLE h = tt_handle_alloc(o);
+    extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);
+    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, 0);
     if (!h) { tt_object_release(o); return nullptr; }
-    if (inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 template <class F> static F k_ws(const char *n) { return (F)tt_builtin_lookup("ws2_32", n); }

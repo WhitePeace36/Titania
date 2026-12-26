@@ -533,6 +533,10 @@ static WINAPI __attribute__((noinline, cold)) void ms_handle_count_drop_named(tt
 {
     handle_count_drop(o);
 }
+static WINAPI __attribute__((noinline, cold)) void ms_handle_unpin(tt_object *o)
+{
+    tt_object_handle_unpin(o);
+}
 /* handle_close_impl for a value behind the arrays */
 static WINAPI __attribute__((noinline, cold)) NTSTATUS block_close(uintptr_t v, tt_object *expect, bool force_unprotect)
 {
@@ -833,7 +837,7 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
 }
 /* o (one reference taken) replaces expect at h in one step: the object's handle count never passes 0 on the way, so
  * DUPLICATE_CLOSE_SOURCE of its last handle runs no last-close cleanup; false: h is not expect's or is protected */
-static bool handle_replace(HANDLE h, tt_object *expect, tt_object *o, uint8_t flags, DWORD access)
+static bool handle_replace(HANDLE h, tt_object *expect, tt_object *o, uint8_t flags, DWORD access, bool reserved = false)
 {
     uintptr_t v = (uintptr_t)h;
     const HandleSlot e = slot_at(v / 4);
@@ -841,7 +845,7 @@ static bool handle_replace(HANDLE h, tt_object *expect, tt_object *o, uint8_t fl
     uint32_t s = (uint32_t)(v / 4) & HSTRIPE_MASK;
     hstripe_lock(s);
     bool ok = *e.obj == expect && !(*e.flags & 2);
-    if (ok) { __atomic_store_n(e.flags, flags, __ATOMIC_RELAXED); __atomic_store_n(e.access, grant(o, access), __ATOMIC_RELAXED); __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(e.obj, o, __ATOMIC_RELEASE); }
+    if (ok) { __atomic_store_n(e.flags, flags, __ATOMIC_RELAXED); __atomic_store_n(e.access, grant(o, access), __ATOMIC_RELAXED); if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(e.obj, o, __ATOMIC_RELEASE); }
     hstripe_unlock(s);
     if (ok) { handle_count_drop(expect); tt_object_release(expect); }
     return ok;
@@ -1257,10 +1261,11 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
     if (o->type != TT_OBJ_MAPPING) { if (opts & 2) *want = granted; return true; }
     return dup_checked(tt_section_access, 0x000F001Fu, 0x00100000u);
 }
-static tt_object *handle_get_access_flags(HANDLE h, DWORD *access_out, uint8_t *flags_out)
+static tt_object *handle_get_access_flags(HANDLE h, DWORD *access_out, uint8_t *flags_out, bool *pinned_out)
 {
     *access_out = 0;
     *flags_out = 0;
+    *pinned_out = false;
     if (h == (HANDLE)(LONG_PTR)-2) return tt_handle_get_ms(h, 0, access_out);
     uintptr_t v = (uintptr_t)h;
     if (v < 4) return NULL;
@@ -1271,6 +1276,8 @@ static tt_object *handle_get_access_flags(HANDLE h, DWORD *access_out, uint8_t *
     tt_object *o = *e.obj;
     if (o) {
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+        *pinned_out = true;
         *access_out = *e.access;
         *flags_out = (uint8_t)(*e.flags & 3u);
     }
@@ -1352,6 +1359,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
 
     /* the object: ours, or pulled out of the source process */
     tt_object *o = NULL; DWORD granted = 0; uint8_t src_flags = 0;
+    bool pinned = false;
     bool pseudo_self = is_pseudo && src_v == -1;
     if (spid == me) {
         if (pseudo_self) {   /* the current-process pseudo handle duplicates into a real handle */
@@ -1361,43 +1369,42 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             DWORD sacl = (!(opts & 2) && (access & 0x01000000u)) ? 0x01000000u : 0u;
             DWORD want = (opts & 2) ? 0 : tt_process_rights(access);
             if (sacl) want = (want ? want : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | sacl;
-            extern HANDLE tt_spawn_open_self_dup(DWORD access);
-            HANDLE self = tt_spawn_open_self_dup(want);
-            if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-            if (tpid == me) {
-                if (sacl) {
-                    extern DWORD tt_object_access_check_tok(tt_object *o, DWORD desired, int tok_mode, DWORD *granted_out);
-                    tt::Ref sr = tt::handle(self, TT_OBJ_PROCESS);
-                    if (DWORD se = sr ? tt_object_access_check_tok(sr.get(), sacl, -4, nullptr) : 0) {
-                        tt_handle_close_if(self, sr.get());
-                        tt_set_last_error(se);
-                        return false;
-                    }
-                }
-                if (inherit) tt_handle_set_flags(self, 1, 1);
-                memcpy(dst, &self, sizeof self);
-                return true;
-            }
-            tt::Ref self_hold = tt::handle(self, TT_OBJ_PROCESS);
+            tt_object *so = tt_object_new(TT_OBJ_PROCESS);
+            if (!so) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+            so->u.process.pid = me;
+            so->u.process.ppid = (pid_t)tt_parent_pid();
+            so->u.process.pidfd = (int)syscall(SYS_pidfd_open, me, 0);
+            so->u.process.status = 259 /* STILL_ACTIVE */;
+            so->u.process.wow64 = TT_64 ? 1 : 2;
             if (sacl) {
                 extern DWORD tt_object_access_check_tok(tt_object *o, DWORD desired, int tok_mode, DWORD *granted_out);
-                if (DWORD se = self_hold ? tt_object_access_check_tok(self_hold.get(), sacl, -5, nullptr) : 0) {
-                    if (self_hold) tt_handle_close_if(self, self_hold.get());
+                if (DWORD se = tt_object_access_check_tok(so, sacl, tpid == me ? -4 : -5, nullptr)) {
+                    tt_object_release(so);
                     tt_set_last_error(se);
                     return false;
                 }
             }
+            if (tpid == me) {
+                HANDLE self = handle_alloc_flags_access(so, inherit ? 1u : 0u, want);
+                if (!self) { tt_object_release(so); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+                memcpy(dst, &self, sizeof self);
+                return true;
+            }
             if (tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
-                if (self_hold) tt_handle_close_if(self, self_hold.get());
+                tt_object_release(so);
                 tt_spawn_sync_exited(tp, false);
                 tt_hb_peer_dead = true;
                 tt_set_last_error(ERROR_ACCESS_DENIED);
                 return false;
             }
+            __atomic_add_fetch(&so->refs, 1, __ATOMIC_ACQ_REL);
+            tt::Ref self_hold(so);
+            HANDLE self = handle_alloc_flags_access(so, 0, want);
+            if (!self) { tt_object_release(so); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
             uint32_t v = sacl
                 ? tt_hbroker_put_checked(tpid, self, want, (uint8_t)((inherit ? 1u : 0u) | 0x04u), sacl, 0, &err)
                 : tt_hbroker_put_flags(tpid, self, want, inherit ? 1 : 0, &err);
-            if (self_hold) tt_handle_close_if(self, self_hold.get());
+            tt_handle_close_if(self, self_hold.get());
             if (!v) {
                 if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
                 tt_set_last_error(err);
@@ -1406,7 +1413,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
             return true;
         }
-        o = handle_get_access_flags(src, &granted, &src_flags);
+        o = handle_get_access_flags(src, &granted, &src_flags, &pinned);
         if (!o) {
             if ((uintptr_t)src - 0x4E00u < 64u) {
                 bool has_teb = tt_thread_has_teb();
@@ -1445,34 +1452,38 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         }
         close_src = false;   /* done over there */
     }
+    auto drop_o = [&]() {
+        if (pinned) tt_object_handle_unpin(o);
+        else tt_object_release(o);
+    };
     DWORD want, dup_err = ERROR_ACCESS_DENIED;
     dup_chk_out tchk;
     if (!dup_access(o, granted, access, opts, &want, spid == me ? src : NULL, tpid != 0 && tpid != me, &tchk, &dup_err)) {
-        tt_object_release(o);
+        drop_o();
         return fail(dup_err);
     }
 
     /* DUPLICATE_SAME_ATTRIBUTES: the source's inherit and protect-from-close flags (local or cross-process) */
     uint8_t flags = (opts & 4) ? src_flags : (inherit ? 1 : 0);
     HANDLE created_nh = nullptr;
-    if ((!dst && tpid == me) || !tpid) tt_object_release(o);
+    if ((!dst && tpid == me) || !tpid) drop_o();
     else if (tpid == me) {
         HANDLE nh = nullptr;
         /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's canonical value (Windows) */
-        if (close_src && spid == me && src_hold && handle_replace(src, src_hold.get(), o, flags, want)) { close_src = false; nh = (HANDLE)((uintptr_t)src & ~(uintptr_t)3); }
-        if (!nh) { nh = handle_alloc_flags_access(o, flags, want); created_nh = nh; }
+        if (close_src && spid == me && src_hold && handle_replace(src, src_hold.get(), o, flags, want, pinned)) { close_src = false; nh = (HANDLE)((uintptr_t)src & ~(uintptr_t)3); }
+        if (!nh) { nh = handle_alloc_flags_access(o, flags, want, pinned); created_nh = nh; }
         if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         memcpy(dst, &nh, sizeof nh);
     } else {   /* into another process: through a temporary handle of ours */
         if (tp_ref && tt_spawn_obj_ended(tp_ref.get())) {
-            tt_object_release(o);
+            drop_o();
             tt_spawn_sync_exited(tp, false);
             tt_hb_peer_dead = true;
             return fail(ERROR_ACCESS_DENIED);
         }
         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
         tt::Ref hold(o);   /* keep o alive across tt_hbroker_put even if tmp is closed concurrently (e.g. WSACleanup) */
-        HANDLE tmp = tt_handle_alloc_access(o, want);
+        HANDLE tmp = handle_alloc_flags_access(o, 0, want, pinned);
         if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         if (o->type == TT_OBJ_FILE && o->u.file.sock) {
             extern void tt_sock_mark_shared(tt_object *o);
@@ -1645,10 +1656,17 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_DuplicateHandle(HANDLE
                 int n = __atomic_load_n(&cand->refs, __ATOMIC_ACQUIRE);
                 do { if (n <= 0) break; } while (!__atomic_compare_exchange_n(&cand->refs, &n, n + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
                 if (n <= 0) break;
+                int hc = __atomic_load_n(&cand->handles, __ATOMIC_ACQUIRE);
+                do { if (hc <= 0) break; } while (!__atomic_compare_exchange_n(&cand->handles, &hc, hc + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+                if (hc <= 0) {
+                    if (__builtin_expect(__atomic_sub_fetch(&cand->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_object_destroy(cand);
+                    if (__atomic_load_n(&handles[sidx], __ATOMIC_ACQUIRE) != cand) continue;
+                    break;
+                }
                 src_acc = __atomic_load_n(&handle_access[sidx], __ATOMIC_ACQUIRE);
                 src_fl = __atomic_load_n(&handle_flags[sidx], __ATOMIC_ACQUIRE);
                 if (__atomic_load_n(&handles[sidx], __ATOMIC_ACQUIRE) != cand) {
-                    if (__builtin_expect(__atomic_sub_fetch(&cand->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_object_destroy(cand);
+                    ms_handle_unpin(cand);
                     continue;
                 }
                 o = cand;
@@ -1658,7 +1676,7 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_DuplicateHandle(HANDLE
                 if (__builtin_expect(o->type != TT_OBJ_KEY && (o->type != TT_OBJ_PROCESS || !o->u.process.host), 1)) {
                     NTSTATUS pst = 0;
                     if (__builtin_expect(!tt_probe_write_range(dst, sizeof(HANDLE), &pst), 0)) {
-                        if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_object_destroy(o);
+                        ms_handle_unpin(o);
                         return ms_dup_fail_nt(pst);
                     }
                     DWORD want = src_acc;
@@ -1674,7 +1692,6 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_DuplicateHandle(HANDLE
                         __atomic_store_n(&handle_flags[i], flags, __ATOMIC_RELAXED);
                         __atomic_store_n(&handle_access[i], want, __ATOMIC_RELAXED);
                         stripe_count_add(st, 1);
-                        __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
                         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
                         hstripe_unlock(ds);
                         HANDLE nh = (HANDLE)(uintptr_t)(i * 4);
@@ -1683,7 +1700,7 @@ static WINAPI __attribute__((no_stack_protector)) BOOL tt_DuplicateHandle(HANDLE
                     }
                     hstripe_unlock(ds);
                 }
-                if (__builtin_expect(__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_object_destroy(o);
+                ms_handle_unpin(o);
             }
         }
     }
@@ -5830,7 +5847,7 @@ static WINAPI TT_NOSP BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SEC
 TT_COLD_FN static uintptr_t cs_debug_info_slow(uintptr_t csp, uintptr_t)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
-    uint64_t *d = (uint64_t *)calloc(1, 64 + 8);
+    uint64_t *d = (uint64_t *)tt_heap_alloc(64 + 8, true);
     if (d) { ((void **)d)[1] = cs; d[8] = CS_DEBUG_TAG; cs->DebugInfo = d; }   /* CriticalSection at offset sizeof(void *) */
     return 0;
 }
@@ -5839,7 +5856,7 @@ static WINAPI TT_NOSP BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, 
     /* the spin count's high byte holds the RTL_CRITICAL_SECTION_FLAG_* bits: Ex takes them only in flags (Win11 26100) */
     if (!cs || (spin & 0xFF000000u) || (flags & 0xE0000000u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_InitializeCriticalSectionAndSpinCount(cs, spin ? spin : 4000);
-    if (flags & 0x10000000) TT_COLD_CALL(cs_debug_info_slow, cs, 0);   /* calloc: a SysV call would save xmm6-15 on every call (H9A-12) */
+    if (flags & 0x10000000) TT_COLD_CALL(cs_debug_info_slow, cs, 0);   /* tt_heap_alloc: a SysV call would save xmm6-15 on every call (H9A-12) */
     return TRUE;
 }
 TT_COLD_FN static uintptr_t cs_delete_debug_slow(uintptr_t csp, uintptr_t dp)
@@ -5859,7 +5876,7 @@ TT_COLD_FN static uintptr_t cs_delete_debug_slow(uintptr_t csp, uintptr_t dp)
         (uint64_t)tag == CS_DEBUG_TAG) {
         uint64_t *d = (uint64_t *)a;
         __atomic_store_n(&d[8], 0, __ATOMIC_RELAXED);
-        free(d);
+        tt_heap_free(d);
     }
     return 0;
 }

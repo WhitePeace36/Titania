@@ -16025,3 +16025,9 @@ src/httpapi.cpp                      ^test_alim_tebxw_1440\b
 src/process_env.cpp                  ^test_alim_tebxw_1440\b
 src/file_path.cpp                    ^test_alim_tebxw_1440\b
 tests/test_alim_tebxw_1440.c         ^test_alim_tebxw_1440\b
+# test_h17_synchdl_1440: Hunt-17 Sync/Handle/Resource (H17E-2, SIB-H17HR-1/7/9, SIB-FCAP-5)
+src/sync.cpp                         ^test_h17_synchdl_1440\b
+src/console_output.cpp               ^test_h17_synchdl_1440\b
+src/ws2_32_afd.cpp                   ^test_h17_synchdl_1440\b
+src/kernelbase_p3_ext.cpp            ^test_h17_synchdl_1440\b
+tests/test_h17_synchdl_1440.c        ^test_h17_synchdl_1440\b

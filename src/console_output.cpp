@@ -42,6 +42,7 @@
 #include <vector>
 
 extern bool tt_console_attached(void);   /* kernel32.cpp */
+extern HANDLE tt_handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access);   /* sync.cpp */
 
 extern int tt_console_tty_kind(HANDLE h);   /* kernel32.cpp: 'o' for a terminal output handle */
 extern void tt_console_input_unread(const char *bytes, size_t n);   /* console_input.cpp */
@@ -2000,17 +2001,15 @@ static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, con
     if (!o) { destroy(b); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     o->u.custom.data = b; o->u.custom.destroy = destroy; o->u.custom.kind = CSB_KIND;
     tt_object_created(o, sa);
-    HANDLE h = tt_handle_alloc(o);
+    DWORD granted = access;
+    if (granted & 0x80000000u) granted |= 0x00120089u;
+    if (granted & 0x40000000u) granted |= 0x00120116u;
+    HANDLE h = tt_handle_alloc_flags_access(o, inh ? 1u : 0u, granted);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES);
         return INVALID_HANDLE_VALUE;
     }
-    DWORD granted = access;
-    if (granted & 0x80000000u) granted |= 0x00120089u;
-    if (granted & 0x40000000u) granted |= 0x00120116u;
-    if (granted) tt_handle_set_access(h, granted);
-    if (inh) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
@@ -2543,10 +2542,8 @@ HANDLE tt_console_open_condrv(int kind, bool inherit, DWORD access)
     o->u.custom.kind = kind;
     o->u.custom.data = s;
     o->u.custom.destroy = s ? sess_destroy_cb : nullptr;
-    HANDLE h = tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc_flags_access(o, inherit ? 1u : 0u, access);
     if (!h) { tt_object_release(o); return nullptr; }
-    if (inherit) tt_handle_set_flags(h, 1, 1);
-    if (access) tt_handle_set_access(h, access);
     return h;
 }
 uint64_t tt_console_obj_export_meta(const tt_object *o)
