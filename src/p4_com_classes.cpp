@@ -738,10 +738,8 @@ static bool safe_read_astr(const char *s, std::string *out, bool allow_null = tr
 static bool read_regular_file_try(const char *upath, tt::TryBuf *out)
 {
     if (!upath || !out) return false;
-    int fd = open(upath, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(upath);
     if (fd < 0) return false;
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     uint8_t chunk[2048];
     for (;;) {
         ssize_t n = tt_read_some_fd(fd, chunk, sizeof(chunk));

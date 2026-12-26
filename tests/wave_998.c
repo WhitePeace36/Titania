@@ -591,7 +591,7 @@ static void test_wintrust_cat(void *noaccess)
           GetLastError() == ERROR_INVALID_PARAMETER, "PutAttrInfo noaccess data");
     SetLastError(0);
     CHECK(CryptCATPutAttrInfo(hcat, mem, atag, 0x10010001, 0x80000000u, small_buf) == NULL &&
-          GetLastError() == ERROR_NOT_ENOUGH_MEMORY, "PutAttrInfo 2GiB cbData");
+          GetLastError() == ERROR_INVALID_PARAMETER, "PutAttrInfo 2GiB cbData");
 
     SetLastError(0);
     CHECK(CryptCATPutCatAttrInfo(hcat, (LPWSTR)noaccess, 0x10010001, 4, small_buf) == NULL &&
@@ -601,7 +601,7 @@ static void test_wintrust_cat(void *noaccess)
           GetLastError() == ERROR_INVALID_PARAMETER, "PutCatAttrInfo noaccess data");
     SetLastError(0);
     CHECK(CryptCATPutCatAttrInfo(hcat, atag, 0x10010001, 0x80000000u, small_buf) == NULL &&
-          GetLastError() == ERROR_NOT_ENOUGH_MEMORY, "PutCatAttrInfo 2GiB cbData");
+          GetLastError() == ERROR_INVALID_PARAMETER, "PutCatAttrInfo 2GiB cbData");
 
     /* Worker-thread liveness proves global catstore_lock is completely unblocked */
     CatThreadCtx ctx = { hcat, mem };

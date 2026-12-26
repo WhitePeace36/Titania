@@ -437,11 +437,9 @@ static void ntprint_parse_inf_drivers(const std::u16string &inf_w, std::vector<N
     std::string u8 = tt_u16_to_utf8(inf_w);
     char *upath = tt_win_to_unix(u8.c_str());
     if (!upath) return;
-    int fd = open(upath, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(upath);
     free(upath);
     if (fd < 0) return;
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return; }
     tt::TryBuf raw;
     uint8_t chunk[2048];
     for (;;) {

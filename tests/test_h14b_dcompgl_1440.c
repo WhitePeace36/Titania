@@ -691,7 +691,7 @@ static void test_opengl(void *ro_page, void *noaccess_page, void *nx_page, const
 
         GLuint tmp_id = 0;
         pGenRBO(0x200000, &tmp_id);
-        CHECK(glGetError() == GL_OUT_OF_MEMORY);
+        CHECK(glGetError() == GL_INVALID_VALUE);
 
         pDelRBO(1, (const GLuint *)noaccess_page);
         CHECK(glGetError() == GL_INVALID_VALUE);

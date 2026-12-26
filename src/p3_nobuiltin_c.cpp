@@ -5735,15 +5735,13 @@ static WINAPI DWORD tt_ReadBlobFromFile(HBLOB *phBlob, const char *pFileName)
     if (!read_guest_astr(pFileName, &fname) || fname.empty()) return NMERR_INVALID_PARAMETER_;
     char *upath = tt_win_to_unix(tt::AU(fname.c_str()));
     if (!upath) return NMERR_FILE_NOT_FOUND_;
-    int fd = open(upath, O_RDONLY | O_CLOEXEC);
+    int fd = tt_open_regular_ro(upath);
     int err = errno;
     free(upath);
     if (fd < 0) {
         if (err == ENOENT || err == ENOTDIR || err == EACCES) return NMERR_FILE_NOT_FOUND_;
         return NMERR_INVALID_BLOB_;
     }
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return NMERR_INVALID_BLOB_; }
     tt::TryBuf wire;
     uint8_t chunk[2048];
     for (;;) {

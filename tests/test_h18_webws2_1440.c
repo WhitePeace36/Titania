@@ -668,7 +668,9 @@ typedef struct {
     HRESULT (WINAPI *QI)(ID3DX8_T *, REFIID, void **);
     ULONG   (WINAPI *AddRef)(ID3DX8_T *);
     ULONG   (WINAPI *Release)(ID3DX8_T *);
-    void   *m[32]; /* 32 methods between Release and CreateMesh */
+    void   *m0[3]; /* CreateFont, DrawText, GetFVFVertexSize */
+    HRESULT (WINAPI *AssembleShaderFromFile)(ID3DX8_T *, BSTR, LONG, BSTR *, IUnknown **, IUnknown **);
+    void   *m1[28]; /* 28 methods between AssembleShaderFromFile and CreateMesh */
     HRESULT (WINAPI *CreateMesh)(ID3DX8_T *, LONG, LONG, LONG, void *, IUnknown *, IUnknown **);
     void   *m2[9]; /* 9 methods between CreateMesh and CreateBuffer */
     HRESULT (WINAPI *CreateBuffer)(ID3DX8_T *, LONG, IUnknown **);
@@ -820,7 +822,74 @@ static void test_p4_tail_w2(void)
     }
 }
 
-int main(void)
+/* 12. P138-DROP-WEBWS2-TIMEOUT: FIFO non-blocking open in npptools, p4_com_classes (D3DX8), ntprint */
+static void test_fifo_nohang(const char *fifo_dir)
+{
+    if (!fifo_dir || !fifo_dir[0]) return;
+
+    char fifo_a[512];
+    snprintf(fifo_a, sizeof(fifo_a), "%s\\test.fifo", fifo_dir);
+    CHECK(GetFileAttributesA(fifo_a) != INVALID_FILE_ATTRIBUTES, "fifo missing: %s", fifo_a);
+
+    WCHAR fifo_w[512];
+    int n = MultiByteToWideChar(CP_UTF8, 0, fifo_a, -1, fifo_w, 512);
+    CHECK(n > 0, "MultiByteToWideChar fifo path");
+
+    /* 12A: npptools!ReadBlobFromFile */
+    HMODULE hn = LoadLibraryA("npptools.dll");
+    CHECK(hn != NULL, "LoadLibrary(npptools.dll) fifo");
+    if (hn) {
+        typedef DWORD (WINAPI *pfn_read)(void **, const char *);
+        pfn_read pRead = (pfn_read)(void *)GetProcAddress(hn, "ReadBlobFromFile");
+        if (pRead) {
+            void *hblob = (void *)(uintptr_t)0xdead;
+            DWORD r = pRead(&hblob, fifo_a);
+            CHECK(r != 0 && hblob == NULL, "ReadBlobFromFile(FIFO) expected error got %lu", (unsigned long)r);
+        }
+        FreeLibrary(hn);
+    }
+
+    /* 12B: p4_com_classes ID3DX8::AssembleShaderFromFile (read_regular_file_try) */
+    {
+        static const GUID CLSID_D3DX8 = { 0x58356C5D, 0x0BFD, 0x48ED, { 0x93, 0xC5, 0xF4, 0x52, 0x0B, 0x62, 0x33, 0xDE } };
+        static const GUID IID_ID3DX8  = { 0x3AC50043, 0xCF82, 0x4C44, { 0x86, 0x2E, 0xB2, 0x06, 0xB4, 0xF0, 0x33, 0x01 } };
+        ID3DX8_T *dx = NULL;
+        HRESULT hr = CoCreateInstance(&CLSID_D3DX8, NULL, CLSCTX_INPROC_SERVER, &IID_ID3DX8, (void **)&dx);
+        CHECK(SUCCEEDED(hr) && dx != NULL, "CoCreateInstance D3DX8 fifo hr=0x%lx", (unsigned long)hr);
+        if (dx) {
+            BSTR bpath = SysAllocString(fifo_w);
+            IUnknown *sh = (IUnknown *)(uintptr_t)0xdead;
+            hr = dx->lpVtbl->AssembleShaderFromFile(dx, bpath, 0, NULL, NULL, &sh);
+            CHECK(hr == (HRESULT)0x80070002u && sh == NULL,
+                  "D3DX8::AssembleShaderFromFile(FIFO) expected 0x80070002 got 0x%lx", (unsigned long)hr);
+            SysFreeString(bpath);
+            dx->lpVtbl->Release(dx);
+        }
+    }
+
+    /* 12C: ntprint!PSetupBuildDriversFromPath */
+    HMODULE hnp = LoadLibraryA("ntprint.dll");
+    CHECK(hnp != NULL, "LoadLibrary(ntprint.dll) fifo");
+    if (hnp) {
+        typedef HANDLE (WINAPI *pfn_cre)(HWND);
+        typedef BOOL   (WINAPI *pfn_bld)(HANDLE, LPCWSTR, BOOL);
+        typedef BOOL   (WINAPI *pfn_des)(HANDLE);
+        pfn_cre pCre = (pfn_cre)(void *)GetProcAddress(hnp, "PSetupCreatePrinterDeviceInfoList");
+        pfn_bld pBld = (pfn_bld)(void *)GetProcAddress(hnp, "PSetupBuildDriversFromPath");
+        pfn_des pDes = (pfn_des)(void *)GetProcAddress(hnp, "PSetupDestroyPrinterDeviceInfoList");
+        if (pCre && pBld && pDes) {
+            HANDLE lst = pCre(NULL);
+            CHECK(lst != NULL, "PSetupCreatePrinterDeviceInfoList fifo");
+            if (lst) {
+                CHECK(pBld(lst, fifo_w, TRUE), "PSetupBuildDriversFromPath(FIFO) returned FALSE");
+                CHECK(pDes(lst), "PSetupDestroyPrinterDeviceInfoList fifo");
+            }
+        }
+        FreeLibrary(hnp);
+    }
+}
+
+int main(int argc, char **argv)
 {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -839,6 +908,7 @@ int main(void)
     test_p4_com_classes();
     test_p4_doc_satellites();
     test_p4_tail_w2();
+    if (argc >= 2) test_fifo_nohang(argv[1]);
 
     CoUninitialize();
     WSACleanup();
