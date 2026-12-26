@@ -1022,7 +1022,16 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT ble
         if (FAILED(hr)) { if (lo) { lo->in_use = false; lo->Release(); } set_error(hr); return; }
     }
     dev->record(Device::C_CLEAR, t->rtv);   /* transparent */
-    if (ob) { e.opacity_brush = brush_clone(*ob); e.brush_xf = xf; e.brush_unit = unit; e.brush_dpix = dpix; e.brush_dpiy = dpiy; }
+    if (ob) {
+        e.opacity_brush = brush_clone(*ob);
+        if (!e.opacity_brush) {
+            t->Release();
+            if (lo) { lo->in_use = false; lo->Release(); }
+            set_error(E_OUTOFMEMORY);
+            return;
+        }
+        e.brush_xf = xf; e.brush_unit = unit; e.brush_dpix = dpix; e.brush_dpiy = dpiy;
+    }
     e.tex = t;
     e.saved = target;   /* keeps the reference */
     target = nullptr;

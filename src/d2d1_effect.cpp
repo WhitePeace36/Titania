@@ -3,6 +3,7 @@
  * other CLSID is D2DERR_EFFECT_IS_NOT_REGISTERED.
  * Not here: effects of the application (ID2D1EffectImpl); Factory::RegisterEffectFromStream and -String fail. */
 #include "d2d1_effect.h"
+#include "util/code_ptr.h"
 #include "util/guid.h"
 #include "util/str_conv.h"
 #include <cstdlib>
@@ -207,6 +208,7 @@ static HRESULT put_string(const std::string &s, WCHAR *out, size_t n)
 {
     std::u16string u16 = tt_utf8_to_u16(s);
     if (!out || n <= u16.size()) return D2DERR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(out, (u16.size() + 1) * sizeof(WCHAR))) return E_INVALIDARG;
     if (!u16.empty()) memcpy(out, u16.data(), u16.size() * 2);
     WCHAR z = 0;
     memcpy((BYTE *)out + u16.size() * 2, &z, 2);
@@ -225,8 +227,9 @@ template <class I> UINT32 PropsT<I>::GetPropertyNameLength(UINT32 i)
 template <class I> UINT32 PropsT<I>::GetType(UINT32 i) { Entry *e = find(i); return e ? e->type : (UINT32)T_UNKNOWN; }
 template <class I> UINT32 PropsT<I>::GetPropertyIndex(const WCHAR *name)
 {
-    if (name) {
-        std::string u8 = tt_u16_to_utf8(name);
+    std::u16string tmp;
+    if (name && tt_read_guest_wstr(name, tmp, 65536)) {
+        std::string u8 = tt_u16_to_utf8(tmp);
         for (const Entry &e : entries)
             if (e.name == u8) return e.index;
     }
@@ -242,7 +245,7 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
 {
     Entry *e = find(i);
     if (!e) return D2DERR_INVALID_PROPERTY;
-    if (!v) return E_INVALIDARG;
+    if (!v || (n && !tt_mem_writable(v, n))) return E_INVALIDARG;
     if (e->type == T_STRING && (type == T_STRING || type == T_UNKNOWN)) return put_string(e->str, (WCHAR *)v, n / 2);
     if ((type != T_UNKNOWN && type != e->type) || n != e->size) { memset(v, 0, n); return E_INVALIDARG; }
     memcpy(v, e->b, n);
@@ -274,12 +277,16 @@ static void describe(Bag *b, const Entry &e)
 }
 template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties **out)
 {
-    if (out) *out = nullptr;
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+    }
     Entry *e = find(i);
     if (!e) return D2DERR_INVALID_PROPERTY;
     if (!e->prop && e->list.empty() && e->type != T_ARRAY) return D2DERR_NO_SUBPROPERTIES;
     if (!out) return S_OK;   /* documented: only asks whether there are any */
-    auto *b = new Bag();
+    auto *b = new (std::nothrow) Bag();
+    if (!b) return E_OUTOFMEMORY;
     if (e->type == T_ARRAY) {
         /* the inputs' names, or the fields of an enumeration, which have their value as a property */
         for (const std::string &s : split(e->list)) {
@@ -660,7 +667,6 @@ struct CustomRegistry {
     std::vector<std::shared_ptr<CustomEffectDesc>> list;
 };
 
-static std::string w2utf8(const WCHAR *ws) { return tt_u16_to_utf8(ws); }
 static UINT32 prop_type_from_str(const std::string &t)
 {
     if (t == "string") return T_STRING;
@@ -2116,24 +2122,32 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
 {
     const GUID *pclsid = tt_refiid_ptr(clsid);
     if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
-    if (!xml || !factory_fn || (n && !b)) return E_INVALIDARG;
+    if (!xml || !factory_fn || !tt_code_callable(factory_fn) || (n && !b) || n > 65536u) return E_INVALIDARG;
     if (n && (n > SIZE_MAX / sizeof(PropertyBinding_) || !tt_mem_readable(b, (size_t)n * sizeof(PropertyBinding_)))) return E_INVALIDARG;
+    std::u16string xml_u16;
+    if (!tt_read_guest_wstr(xml, xml_u16, 1u << 20)) return E_INVALIDARG;
     GUID g = *pclsid;
     if (desc_of(g)) return E_INVALIDARG;
-    auto cd = std::make_shared<CustomEffectDesc>();
+    auto cd = std::shared_ptr<CustomEffectDesc>(new (std::nothrow) CustomEffectDesc());
+    if (!cd) return E_OUTOFMEMORY;
     cd->clsid = g;
     cd->factory = (effect_factory_fn)factory_fn;
-    HRESULT hr = parse_effect_xml(w2utf8(xml), *cd);
+    HRESULT hr = parse_effect_xml(tt_u16_to_utf8(xml_u16), *cd);
     if (FAILED(hr)) return hr;
-    const auto *bindings = (const PropertyBinding_ *)b;
     for (UINT32 i = 0; i < n; i++) {
-        if (!bindings[i].propertyName) return D2DERR_INVALID_PROPERTY;
-        std::string bn = w2utf8(bindings[i].propertyName);
+        PropertyBinding_ bind;
+        memcpy(&bind, (const BYTE *)b + (size_t)i * sizeof(bind), sizeof(bind));
+        if (!bind.propertyName) return D2DERR_INVALID_PROPERTY;
+        std::u16string bname_u16;
+        if (!tt_read_guest_wstr(bind.propertyName, bname_u16, 65536)) return E_INVALIDARG;
+        if (bind.setFunction && !tt_code_callable((const void *)bind.setFunction)) return E_INVALIDARG;
+        if (bind.getFunction && !tt_code_callable((const void *)bind.getFunction)) return E_INVALIDARG;
+        std::string bn = tt_u16_to_utf8(bname_u16);
         CustomProp *found = nullptr;
         for (CustomProp &cp : cd->props) if (cp.name == bn) { found = &cp; break; }
         if (!found) return D2DERR_INVALID_PROPERTY;
-        found->set_fn = bindings[i].setFunction;
-        found->get_fn = bindings[i].getFunction;
+        found->set_fn = bind.setFunction;
+        found->get_fn = bind.getFunction;
         found->has_binding = true;
     }
     FLock l(this);

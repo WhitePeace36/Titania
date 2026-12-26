@@ -7,6 +7,7 @@
  */
 #include "wic.h"
 #include "com_server.h"
+#include "util/code_ptr.h"
 #include <new>
 
 namespace {
@@ -16,7 +17,7 @@ inline bool wic_iface_valid(const void *iface, size_t slot)
     if (!iface || !tt_mem_readable(iface, sizeof(void *))) return false;
     const void *const *vtable = *(const void *const *const *)iface;
     if (!vtable || !tt_mem_readable(vtable, (slot + 1) * sizeof(void *))) return false;
-    return vtable[slot] != nullptr;
+    return tt_code_callable(vtable[slot]);
 }
 
 inline bool wic_probe_out(void *p, size_t sz)

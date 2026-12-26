@@ -6913,6 +6913,7 @@ while time.time() < end and not os.path.exists(f\"{d}/done\"):
   pads.append(mkpad(\"event3\", \"TITANIA-PAD 1\\nname Plugged Stick\\nid 1209 1441\\nbus 3\\nkey 0x120\\nabs 0 0 255\\nend\\n\", ev(3, 0, 128) + sync()))
 " "$D" "'$PAD32'" >/dev/null 2>&1 & FP=$!; i=0; until [ -f "$D/ready" ] || [ $i -ge 200 ]; do sleep 0.02; i=$((i+1)); done; env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D/in" TITANIA_HID_ROOT="$D/hid" prlimit --core=1 ../titania test_h14d_dinput_1440.exe "$D"; R=$?; touch "$D/done" 2>/dev/null; kill $FP 2>/dev/null; wait $FP 2>/dev/null; exit $R'
 run "test_h14e_tpiocp_1440 (Hunt-14E core threadpool/IOCP/sync/comm: H14E-1/2/5/6/7/8/10 + comm.cpp:545)" "TEST_H14E_TPIOCP_1440 OK" sh -c 'exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 prlimit --core=1 python3 -I ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania test_h14e_tpiocp_1440.exe'
+run "test_h14_oomgfx_1440 (SIB-OOM-7/8 & guest-probe/NX hardening in WIC & Direct2D)" "TEST_H14_OOMGFX_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h14_oomgfx_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

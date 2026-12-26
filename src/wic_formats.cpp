@@ -198,8 +198,8 @@ public:
         items.push_back(named("GlobalColorTableSize", wic_pv_ui(VT_UI1, packed & 7)));
         items.push_back(named("BackgroundColorIndex", wic_pv_ui(VT_UI1, p[11])));
         items.push_back(named("PixelAspectRatio", wic_pv_ui(VT_UI1, p[12])));
-        out.push_back(wic_meta_reader(GUID_MetadataFormatLSD, std::move(items)));
-        for (size_t o : dec_ext) out.push_back(ext_reader(o));
+        if (auto *mr = wic_meta_reader(GUID_MetadataFormatLSD, std::move(items))) out.push_back(mr);
+        for (size_t o : dec_ext) if (auto *mr = ext_reader(o)) out.push_back(mr);
         return true;
     }
     bool frame_meta(UINT i, std::vector<IWICMetadataReader_ *> &out) override
@@ -216,7 +216,7 @@ public:
         items.push_back(named("InterlaceFlag", pv_bool(d[9] & 0x40)));
         items.push_back(named("SortFlag", pv_bool(d[9] & 0x20)));
         items.push_back(named("LocalColorTableSize", wic_pv_ui(VT_UI1, d[9] & 7)));
-        out.push_back(wic_meta_reader(GUID_MetadataFormatIMD, std::move(items)));
+        if (auto *mr = wic_meta_reader(GUID_MetadataFormatIMD, std::move(items))) out.push_back(mr);
         if (e.gce && e.gce + 8 <= data->n) {
             const BYTE *g = p + e.gce + 3;
             std::vector<wic_item> gi;
@@ -225,9 +225,9 @@ public:
             gi.push_back(named("TransparencyFlag", pv_bool(g[0] & 1)));
             gi.push_back(named("Delay", wic_pv_ui(VT_UI2, le16(g + 1))));
             gi.push_back(named("TransparentColorIndex", wic_pv_ui(VT_UI1, g[3])));
-            out.push_back(wic_meta_reader(GUID_MetadataFormatGCE, std::move(gi)));
+            if (auto *mr = wic_meta_reader(GUID_MetadataFormatGCE, std::move(gi))) out.push_back(mr);
         }
-        for (size_t o : e.ext) out.push_back(ext_reader(o));
+        for (size_t o : e.ext) if (auto *mr = ext_reader(o)) out.push_back(mr);
         return true;
     }
     bool global_palette(std::vector<WICColor> &out) override
@@ -622,7 +622,7 @@ public:
     }
     bool frame_meta(UINT i, std::vector<IWICMetadataReader_ *> &out) override
     {
-        out.push_back(wic_parse_ifd(data->p, data->n, ifds[i].off, le, GUID_MetadataFormatIfd));
+        if (auto *r = wic_parse_ifd(data->p, data->n, ifds[i].off, le, GUID_MetadataFormatIfd)) out.push_back(r);
         return true;
     }
     DWORD caps() override { return 2 | 4 | 8; }
@@ -807,7 +807,7 @@ public:
 };
 }
 
-wic_decoder_backend *wic_new_gif_backend() { return new GifBackend(); }
-wic_decoder_backend *wic_new_ico_backend() { return new IcoBackend(); }
-wic_decoder_backend *wic_new_tiff_backend() { return new TiffBackend(); }
-wic_decoder_backend *wic_new_dds_backend() { return new DdsBackend(); }
+wic_decoder_backend *wic_new_gif_backend() { return new (std::nothrow) GifBackend(); }
+wic_decoder_backend *wic_new_ico_backend() { return new (std::nothrow) IcoBackend(); }
+wic_decoder_backend *wic_new_tiff_backend() { return new (std::nothrow) TiffBackend(); }
+wic_decoder_backend *wic_new_dds_backend() { return new (std::nothrow) DdsBackend(); }

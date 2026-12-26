@@ -501,7 +501,8 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
     if ((options & D2D1_BITMAP_OPTIONS_CANNOT_DRAW) && !(options & (D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CPU_READ))) return E_INVALIDARG;
     if ((options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) && !(options & D2D1_BITMAP_OPTIONS_TARGET)) return E_INVALIDARG;
     if (data && pitch < size.width * bpp_of(pf.format)) return E_INVALIDARG;
-    auto *b = new Bitmap(d);
+    auto *b = new (std::nothrow) Bitmap(d);
+    if (!b) return E_OUTOFMEMORY;
     b->w = size.width; b->h = size.height; b->pf = pf; b->dpix = dx; b->dpiy = dy; b->options = options;
     if (size.width && size.height) {
         d3d::TEX2D_DESC td = { size.width, size.height, 1, 1, pf.format, 1, 0, d3d::USAGE_DEFAULT, 0, 0, 0 };
@@ -531,7 +532,8 @@ HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float 
     if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
     if (pf.format != td.Format || !format_ok(pf)) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     if (td.SampleCount > 1) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-    auto *b = new Bitmap(d);
+    auto *b = new (std::nothrow) Bitmap(d);
+    if (!b) return E_OUTOFMEMORY;
     b->tex = tex; d3d::addref(tex);
     b->w = td.Width; b->h = td.Height; b->pf = pf; b->dpix = dx; b->dpiy = dy;
     HRESULT hr = S_OK;
@@ -731,11 +733,11 @@ ID2D1Brush *brush_clone(const BrushCore &c)
 {
     D2D1_BRUSH_PROPERTIES p = { c.opacity, c.xf };
     switch (c.kind) {
-    case BR_SOLID: { auto *b = new SolidBrush(c.factory, c.color, &p); b->publish(); return b; }
-    case BR_LINEAR: { auto *b = new LinearBrush(c.factory, { c.p0, c.p1 }, &p, c.stops); b->publish(); return b; }
-    case BR_RADIAL: { auto *b = new RadialBrush(c.factory, { c.p0, c.p1, c.rx, c.ry }, &p, c.stops); b->publish(); return b; }
-    case BR_IMAGE: { auto *b = new ImageBrush(c.factory, c.img, { c.src, c.exx, c.exy, c.interp }, &p); b->publish(); return b; }
-    default: { auto *b = new BitmapBrush(c.factory, c.bmp, c.exx, c.exy, c.interp, &p); b->publish(); return b; }
+    case BR_SOLID: { auto *b = new (std::nothrow) SolidBrush(c.factory, c.color, &p); if (b) b->publish(); return b; }
+    case BR_LINEAR: { auto *b = new (std::nothrow) LinearBrush(c.factory, { c.p0, c.p1 }, &p, c.stops); if (b) b->publish(); return b; }
+    case BR_RADIAL: { auto *b = new (std::nothrow) RadialBrush(c.factory, { c.p0, c.p1, c.rx, c.ry }, &p, c.stops); if (b) b->publish(); return b; }
+    case BR_IMAGE: { auto *b = new (std::nothrow) ImageBrush(c.factory, c.img, { c.src, c.exx, c.exy, c.interp }, &p); if (b) b->publish(); return b; }
+    default: { auto *b = new (std::nothrow) BitmapBrush(c.factory, c.bmp, c.exx, c.exy, c.interp, &p); if (b) b->publish(); return b; }
     }
 }
 /* ---- colour contexts ---- */
@@ -927,7 +929,7 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     tt::ComBox<ID2D1Brush> fill;
     tt::ComBox<ID2D1Brush> stroke;
     float stroke_width = 1.0f;
-    std::vector<float> dashes;
+    FallibleVec<float> dashes;
     float dash_offset = 0.0f;
     explicit SvgGlyphStyle(Factory *f) : factory(f) { f->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1SvgGlyphStyle *>(this), this, this, ObjKind::SvgGlyphStyle); }
@@ -968,9 +970,9 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
     {
         if (!(w >= 0.0f) || !isfinite(w) || !isfinite(off)) return E_INVALIDARG;
         if (n > 65536u || (n && (!d || !tt_mem_readable(d, (size_t)n * sizeof(FLOAT))))) return E_INVALIDARG;
-        std::vector<float> nd;
+        FallibleVec<float> nd;
         if (n) {
-            nd.resize(n);
+            if (!nd.resize(n)) return E_OUTOFMEMORY;
             memcpy(nd.data(), d, (size_t)n * sizeof(FLOAT));
             for (float v : nd) if (!(v >= 0.0f) || !isfinite(v)) return E_INVALIDARG;
         }
@@ -1006,12 +1008,12 @@ struct SvgGlyphStyle final : Com<SvgGlyphStyle, ID2D1SvgGlyphStyle> {
         bool write_off = off && tt_mem_writable(off, sizeof(*off));
         tt::ComBox<ID2D1Brush> cur;
         float sw = 1.0f, doff = 0.0f;
-        std::vector<float> ds;
+        FallibleVec<float> ds;
         {
             FLock l(factory);
             if (write_b) cur = stroke;
             if (write_w) sw = stroke_width;
-            if (write_d) ds = dashes;
+            if (write_d && !ds.copy_from(dashes)) write_d = false;
             if (write_off) doff = dash_offset;
         }
         if (write_b) {
@@ -1053,8 +1055,8 @@ HRESULT svg_glyph_style_check(tt::IUnknown *style, Factory *f, ID2D1Brush **fill
 /* ---- ID2D1GradientMesh ---- */
 struct GradientMesh final : Com<GradientMesh, ID2D1GradientMesh> {
     Device *dev;
-    std::vector<D2D1_GRADIENT_MESH_PATCH> patches;
-    GradientMesh(Device *d, std::vector<D2D1_GRADIENT_MESH_PATCH> &&p) : dev(d), patches(std::move(p)) { d->AddRef(); }
+    FallibleVec<D2D1_GRADIENT_MESH_PATCH> patches;
+    GradientMesh(Device *d, FallibleVec<D2D1_GRADIENT_MESH_PATCH> &&p) : dev(d), patches(std::move(p)) { d->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1GradientMesh *>(this), this, this, ObjKind::GradientMesh); }
     void unpublish() { live_unreg(static_cast<ID2D1GradientMesh *>(this)); }
     ~GradientMesh() { unpublish(); dev->Release(); }
@@ -1082,7 +1084,8 @@ HRESULT gradient_mesh_create(Device *d, const D2D1_GRADIENT_MESH_PATCH *patches,
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!patches || !n || n > 65536u || !tt_mem_readable(patches, (size_t)n * sizeof(*patches))) return E_INVALIDARG;
-    std::vector<D2D1_GRADIENT_MESH_PATCH> vec(n);
+    FallibleVec<D2D1_GRADIENT_MESH_PATCH> vec;
+    if (!vec.resize(n)) return E_OUTOFMEMORY;
     memcpy(vec.data(), patches, (size_t)n * sizeof(*patches));
     for (const auto &p : vec) {
         if (p.topEdgeMode > 2u || p.leftEdgeMode > 2u || p.bottomEdgeMode > 2u || p.rightEdgeMode > 2u) return E_INVALIDARG;

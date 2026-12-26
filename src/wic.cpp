@@ -330,19 +330,21 @@ public:
     }
     HRESULT WINAPI InitializeFromFilename(const WCHAR *name, DWORD access) override
     {
-        if (!name) return E_INVALIDARG;
+        std::u16string wname;
+        if (!name || !tt_read_guest_wstr(name, wname, 32768)) return E_INVALIDARG;
+        const WCHAR *safe_name = (const WCHAR *)wname.c_str();
         if (kind != NONE) return WINCODEC_ERR_WRONGSTATE;
         if (access & 0x40000000 /* GENERIC_WRITE */) {
             static void *sh_slot_; shcsof_fn const sh = (shcsof_fn)tt_cached_builtin(&sh_slot_, "shlwapi", "SHCreateStreamOnFileEx");
             IStream_ *s = nullptr;
             /* STGM_CREATE | STGM_WRITE | STGM_SHARE_DENY_WRITE (as Windows' own file streams) */
             DWORD mode = 0x1000 | ((access & 0x80000000) ? 2 : 1) | 0x20;
-            HRESULT hr = sh ? sh(name, mode, 0x80, TRUE, nullptr, &s) : E_NOTIMPL;
+            HRESULT hr = sh ? sh(safe_name, mode, 0x80, TRUE, nullptr, &s) : E_NOTIMPL;
             if (FAILED(hr)) return hr;
             inner = s; kind = INNER;
             return S_OK;
         }
-        char *u8 = tt_w2u(name, -1);
+        char *u8 = tt_w2u(safe_name, -1);
         char *path = tt_win_to_unix(u8);
         free(u8);
         if (!path) return WIC_HR_WIN32(3);
@@ -600,27 +602,47 @@ std::vector<WICColor> wic_predefined_palette(DWORD type, bool transparent, bool 
 namespace {
 class Palette final : public tt::Com<Palette, IWICPalette_> {
 public:
-    std::vector<WICColor> colors;
+    WICColor *colors = nullptr;
+    size_t ncolors = 0;
     DWORD type = WICBitmapPaletteTypeCustom;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    ~Palette() { pthread_mutex_destroy(&lock); }
+    ~Palette() { free(colors); pthread_mutex_destroy(&lock); }
+    static bool copy_colors_fallible(const WICColor *src, size_t n, WICColor **out)
+    {
+        *out = nullptr;
+        if (!n) return true;
+        if (n > SIZE_MAX / sizeof(WICColor)) return false;
+        WICColor *p = (WICColor *)malloc(n * sizeof(WICColor));
+        if (!p) return false;
+        memcpy(p, src, n * sizeof(WICColor));
+        *out = p;
+        return true;
+    }
+    void replace_colors_locked(WICColor *p, size_t n, DWORD t)
+    {
+        free(colors);
+        colors = p; ncolors = n; type = t;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICPalette }); }
     HRESULT WINAPI InitializePredefined(DWORD t, BOOL transparent) override
     {
         bool ok;
         std::vector<WICColor> c = wic_predefined_palette(t, transparent, &ok);
         if (!ok) return E_INVALIDARG;
+        WICColor *p = nullptr;
+        if (!copy_colors_fallible(c.data(), c.size(), &p)) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock);
-        colors = std::move(c); type = t;
+        replace_colors_locked(p, c.size(), t);
         return S_OK;
     }
     HRESULT WINAPI InitializeCustom(const WICColor *c, UINT n) override
     {
-        /* probed first: a count past the caller's array made a vector that cannot allocate (std::terminate) */
+        /* probed first and fallibly allocated: avoids std::terminate under -fno-exceptions */
         if (n && (!c || (uint64_t)n * sizeof *c > SIZE_MAX || !tt_mem_readable(c, (size_t)n * sizeof *c))) return E_INVALIDARG;
-        std::vector<WICColor> tmp(c, c + n);
+        WICColor *p = nullptr;
+        if (!copy_colors_fallible(c, n, &p)) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock);
-        colors = std::move(tmp); type = WICBitmapPaletteTypeCustom;
+        replace_colors_locked(p, n, WICBitmapPaletteTypeCustom);
         return S_OK;
     }
     HRESULT WINAPI InitializeFromBitmap(IWICBitmapSource_ *src, UINT n, BOOL transparent) override
@@ -631,16 +653,20 @@ public:
         if (FAILED(hr)) return hr;
         std::vector<WICColor> c = wic_median_cut(px.p, stride, w, h, n, transparent);
         if (c.empty()) return E_OUTOFMEMORY;
+        WICColor *p = nullptr;
+        if (!copy_colors_fallible(c.data(), c.size(), &p)) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock);
-        colors = std::move(c); type = WICBitmapPaletteTypeCustom;
+        replace_colors_locked(p, c.size(), WICBitmapPaletteTypeCustom);
         return S_OK;
     }
     HRESULT WINAPI InitializeFromPalette(IWICPalette_ *p) override
     {
         if (!tt_probe_com_iface(p, 10, true)) return E_INVALIDARG;
         DWORD t; std::vector<WICColor> c = wic_palette_get(p, &t);
+        WICColor *buf = nullptr;
+        if (!copy_colors_fallible(c.data(), c.size(), &buf)) return E_OUTOFMEMORY;
         tt::ScopedLock l(lock);
-        colors = std::move(c); type = t;
+        replace_colors_locked(buf, c.size(), t);
         return S_OK;
     }
     HRESULT WINAPI GetType(DWORD *t) override
@@ -655,26 +681,31 @@ public:
     {
         if (!n) return E_INVALIDARG;
         UINT v;
-        { tt::ScopedLock l(lock); v = (UINT)colors.size(); }
+        { tt::ScopedLock l(lock); v = (UINT)ncolors; }
         *n = v;
         return S_OK;
     }
     HRESULT WINAPI GetColors(UINT n, WICColor *c, UINT *actual) override
     {
-        if (!c || !actual) return E_INVALIDARG;
+        if (!c || !actual || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         WICColor stack_buf[256];
-        std::vector<WICColor> heap_buf;
+        WICColor *heap_buf = nullptr;
         UINT k = 0;
         {
             tt::ScopedLock l(lock);
-            k = std::min<UINT>(n, (UINT)colors.size());
+            k = std::min<UINT>(n, (UINT)ncolors);
             if (k <= 256) {
-                if (k) memcpy(stack_buf, colors.data(), (size_t)k * sizeof(WICColor));
+                if (k) memcpy(stack_buf, colors, (size_t)k * sizeof(WICColor));
             } else {
-                heap_buf.assign(colors.data(), colors.data() + k);
+                if (!copy_colors_fallible(colors, k, &heap_buf)) return E_OUTOFMEMORY;
             }
         }
-        if (k) memcpy(c, k <= 256 ? stack_buf : heap_buf.data(), (size_t)k * sizeof(WICColor));
+        if (k && !tt_mem_writable(c, (size_t)k * sizeof(WICColor))) {
+            free(heap_buf);
+            return E_INVALIDARG;
+        }
+        if (k) memcpy(c, k <= 256 ? stack_buf : heap_buf, (size_t)k * sizeof(WICColor));
+        free(heap_buf);
         *actual = k;
         return S_OK;
     }
@@ -694,7 +725,7 @@ public:
             tt::ScopedLock l(lock);
             /* an empty palette (new, or custom with no colours) counts as gray (Win11 26100) */
             v = type == WICBitmapPaletteTypeFixedBW || type == WICBitmapPaletteTypeFixedGray4 || type == WICBitmapPaletteTypeFixedGray16 ||
-                type == WICBitmapPaletteTypeFixedGray256 || (type == WICBitmapPaletteTypeCustom && colors.empty());
+                type == WICBitmapPaletteTypeFixedGray256 || (type == WICBitmapPaletteTypeCustom && ncolors == 0);
         }
         *r = v;
         return S_OK;
@@ -705,7 +736,7 @@ public:
         BOOL v = FALSE;
         {
             tt::ScopedLock l(lock);
-            for (WICColor c : colors) if ((c >> 24) != 0xff) { v = TRUE; break; }
+            for (size_t i = 0; i < ncolors; i++) if ((colors[i] >> 24) != 0xff) { v = TRUE; break; }
         }
         *r = v;
         return S_OK;
@@ -988,6 +1019,7 @@ HRESULT WINAPI BitmapLock::MilSub::GetPixelFormat(int *f)
 
 HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
 {
+    *out = nullptr;
     const wic_pf *pf = wic_pf_find(fmt);
     if (!pf || !pf->bpp) return WINCODEC_ERR_COMPONENTNOTFOUND;
     if (!w || !h) return E_INVALIDARG;
@@ -996,7 +1028,8 @@ HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
     if (!tt_dib_stride(w, pf->bpp, &stride) || stride > 0xffffffffull || !wic_alloc_size(stride, h, 1, &size) || size > 0x7fffffff) return WIC_E_OVERFLOW;
     BYTE *d = (BYTE *)calloc(1, size);
     if (!d) return E_OUTOFMEMORY;
-    Bitmap *b = new Bitmap();
+    Bitmap *b = new (std::nothrow) Bitmap();
+    if (!b) { free(d); return E_OUTOFMEMORY; }
     b->w = w; b->h = h; b->stride = (UINT)stride; b->pf = pf; b->fmt = fmt; b->data = d;
     *out = b;
     return S_OK;
@@ -1070,15 +1103,16 @@ public:
         UINT tw = (UINT)std::min<uint64_t>({ (uint64_t)r.Width, 1u << 16, std::max<uint64_t>(8, (max_bytes * 8 / spf->bpp) & ~7ull) });
         UINT sstride = wic_default_stride(spf->bpp, tw);
         UINT band = (UINT)std::max<uint64_t>(1, std::min<uint64_t>(r.Height, max_bytes / std::max(1u, sstride)));
-        std::vector<BYTE> tmp((size_t)sstride * band);
+        wic_buf tmp;
+        if (!tmp.alloc((size_t)sstride * band)) return E_OUTOFMEMORY;
         for (UINT x = 0; x < (UINT)r.Width; x += tw) {
             UINT n = std::min<UINT>(tw, (UINT)r.Width - x);
             for (INT y = 0; y < r.Height; y += band) {
                 UINT rows = std::min<UINT>(band, r.Height - y);
                 WICRect sr = { r.X + (INT)x, r.Y + y, (INT)n, (INT)rows };
-                { tt::AppCall app; hr = src->CopyPixels(&sr, sstride, sstride * rows, tmp.data()); }
+                { tt::AppCall app; hr = src->CopyPixels(&sr, sstride, sstride * rows, tmp.p); }
                 if (FAILED(hr)) return hr;
-                wic_convert(spf, tmp.data(), sstride, dpf, buf + (size_t)y * stride + (uint64_t)x * dpf->bpp / 8, stride, n, rows,
+                wic_convert(spf, tmp.p, sstride, dpf, buf + (size_t)y * stride + (uint64_t)x * dpf->bpp / 8, stride, n, rows,
                             spal.data(), (UINT)spal.size(), dpal.data(), (UINT)dpal.size(), thr);
             }
         }
@@ -1628,7 +1662,17 @@ public:
 /* ===================================================================== colour context / transform */
 class ColorContext final : public tt::Com<ColorContext, IWICColorContext_> {
 public:
-    DWORD type = 0; std::vector<BYTE> profile; UINT exif = 0;
+    DWORD type = 0; wic_buf profile; UINT exif = 0;
+    HRESULT set_profile_fallible(const BYTE *src, size_t n)
+    {
+        if (!n) { free(profile.p); profile.p = nullptr; profile.n = 0; return S_OK; }
+        BYTE *q = (BYTE *)malloc(n);
+        if (!q) return E_OUTOFMEMORY;
+        memcpy(q, src, n);
+        free(profile.p);
+        profile.p = q; profile.n = n;
+        return S_OK;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICColorContext }); }
     HRESULT WINAPI InitializeFromFilename(const WCHAR *name) override
     {
@@ -1642,7 +1686,8 @@ public:
         if (SUCCEEDED(hr)) hr = wic_stream_bytes(s, b);
         s->Release();
         if (FAILED(hr)) return hr;
-        if (b->n) profile.assign(b->p, b->p + b->n); else profile.clear();
+        hr = set_profile_fallible(b->p, b->n);
+        if (FAILED(hr)) return hr;
         type = 1;
         return S_OK;
     }
@@ -1650,7 +1695,8 @@ public:
     {
         if (!d || (n && !tt_mem_readable(d, n))) return E_INVALIDARG;   /* as InitializeCustom: no copy of a size it does not have */
         if (type == 2) return WINCODEC_ERR_WRONGSTATE;
-        if (n) profile.assign(d, d + n); else profile.clear();
+        HRESULT hr = set_profile_fallible(d, n);
+        if (FAILED(hr)) return hr;
         type = 1;
         return S_OK;
     }
@@ -1664,11 +1710,14 @@ public:
     HRESULT WINAPI GetProfileBytes(UINT n, BYTE *buf, UINT *actual) override
     {
         if (type != 1) return WINCODEC_ERR_NOTINITIALIZED;
-        if (!actual) return E_INVALIDARG;
-        *actual = (UINT)profile.size();
+        if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
+        *actual = (UINT)profile.n;
         if (buf) {
-            if (n < profile.size()) return WINCODEC_ERR_INSUFFICIENTBUFFER;
-            if (!profile.empty()) memcpy(buf, profile.data(), profile.size());
+            if (n < profile.n) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+            if (profile.n) {
+                if (!tt_mem_writable(buf, profile.n)) return E_INVALIDARG;
+                memcpy(buf, profile.p, profile.n);
+            }
         }
         return S_OK;
     }
@@ -1732,7 +1781,15 @@ public:
 };
 }
 
-HRESULT wic_create_color_context(IWICColorContext_ **out) { if (!out) return E_INVALIDARG; *out = new ColorContext(); return S_OK; }
+HRESULT wic_create_color_context(IWICColorContext_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = nullptr;
+    ColorContext *c = new (std::nothrow) ColorContext();
+    if (!c) return E_OUTOFMEMORY;
+    *out = c;
+    return S_OK;
+}
 HRESULT wic_create_color_transformer(IWICColorTransform_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
@@ -1744,7 +1801,16 @@ HRESULT wic_create_color_transformer(IWICColorTransform_ **out)
 }
 HRESULT wic_create_enum_unknown(std::vector<tt::IUnknown *> items, IEnumUnknown_ **out)
 {
-    EnumUnknown *e = new EnumUnknown();
+    if (!out || !tt_mem_writable(out, sizeof(*out))) {
+        for (auto *u : items) if (u) u->Release();
+        return E_INVALIDARG;
+    }
+    *out = nullptr;
+    EnumUnknown *e = new (std::nothrow) EnumUnknown();
+    if (!e) {
+        for (auto *u : items) if (u) u->Release();
+        return E_OUTOFMEMORY;
+    }
     e->items = std::move(items);
     *out = e;
     return S_OK;
@@ -2271,14 +2337,20 @@ public:
 
 HRESULT create_factory(const GUID &iid, void **out)
 {
-    Factory *f = new Factory();
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    Factory *f = new (std::nothrow) Factory();
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
 }
 HRESULT create_converter_class(const GUID &iid, void **out)
 {
-    Converter *c = new Converter(true);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    Converter *c = new (std::nothrow) Converter(true);
+    if (!c) return E_OUTOFMEMORY;
     HRESULT hr = c->QueryInterface(iid, out);
     c->Release();
     return hr;

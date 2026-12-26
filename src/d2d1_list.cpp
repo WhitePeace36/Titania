@@ -66,6 +66,7 @@ HRESULT CommandList::brush(ID2D1Brush *b, void **out)
     BrushCore k = *c;
     if (k.img) TRY(take_image(k.img));
     ID2D1Brush *n = brush_clone(k);
+    if (!n) return E_OUTOFMEMORY;
     if (auto nc = brush_core(n)) nc->frozen = true;
     refs.push_back(n);
     *out = n;
@@ -613,7 +614,8 @@ struct Player final : SinkT<Player> {
 };
 HRESULT list_play(CommandList *l, ID2D1DeviceContext3 *dc, const Mat base[2])
 {
-    auto *p = new Player(dc, base);
+    auto *p = new (std::nothrow) Player(dc, base);
+    if (!p) return E_OUTOFMEMORY;
     HRESULT hr = stream_internal(l, p);
     p->Release();
     return hr;
@@ -826,7 +828,8 @@ struct Measure final : SinkT<Measure> {
 HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out)
 {
     const Mat base[2] = { world, mul(Mat{ 96 / dpix, 0, 0, 96 / dpiy, 0, 0 }, world) };
-    auto *p = new Measure(base, dpix, dpiy, l->dev->factory);
+    auto *p = new (std::nothrow) Measure(base, dpix, dpiy, l->dev->factory);
+    if (!p) return E_OUTOFMEMORY;
     HRESULT hr = stream_internal(l, p);
     if (SUCCEEDED(hr)) *out = p->acc.left < p->acc.right ? p->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
     p->Release();

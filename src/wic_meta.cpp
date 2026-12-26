@@ -1913,25 +1913,43 @@ static tt::IUnknown *make_nested_query_writer(IWICMetadataReader_ *r, const std:
 
 IWICMetadataReader_ *wic_meta_reader(const GUID &fmt, std::vector<wic_item> items)
 {
-    MetaReader *r = new MetaReader();
+    MetaReader *r = new (std::nothrow) MetaReader();
+    if (!r) {
+        for (auto &i : items) { wic_pv_clear(&i.schema); wic_pv_clear(&i.id); wic_pv_clear(&i.value); }
+        return nullptr;
+    }
     r->fmt = fmt; r->items = std::move(items);
     if (const GUID *c = find_reader_clsid(fmt)) { r->clsid = *c; r->has_clsid = true; }
     return r;
 }
 IWICMetadataQueryReader_ *wic_query_reader(const GUID &container, std::vector<IWICMetadataReader_ *> blocks)
 {
-    QueryReader *q = new QueryReader();
+    QueryReader *q = new (std::nothrow) QueryReader();
+    if (!q) {
+        for (auto *m : blocks) if (m) m->Release();
+        return nullptr;
+    }
     q->container = container; q->blocks = std::move(blocks);
     q->publish();
     return q;
 }
 IWICMetadataBlockReader_ *wic_block_reader(tt::IUnknown *owner, const GUID &container, std::vector<IWICMetadataReader_ *> blocks)
 {
-    BlockReader *b = new BlockReader();
+    BlockReader *b = new (std::nothrow) BlockReader();
+    if (!b) {
+        for (auto *m : blocks) if (m) m->Release();
+        return nullptr;
+    }
     owner->AddRef(); b->owner = owner; b->container = container; b->blocks = std::move(blocks);
     return b;
 }
-IWICMetadataQueryWriter_ *wic_query_writer(const GUID &container) { QueryWriter *w = new QueryWriter(); w->container = container; w->publish(); return w; }
+IWICMetadataQueryWriter_ *wic_query_writer(const GUID &container)
+{
+    QueryWriter *w = new (std::nothrow) QueryWriter();
+    if (!w) return nullptr;
+    w->container = container; w->publish();
+    return w;
+}
 bool wic_query_writer_items(IWICMetadataQueryWriter_ *w, std::vector<std::pair<std::u16string, PROPVARIANT>> &out)
 {
     out.clear();
@@ -1982,7 +2000,8 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
                 budget.items_left--;
                 uint32_t sub_off = g32(d, le);
                 IWICMetadataReader_ *sub_r = parse_ifd(t, n, sub_off, le, sub, depth + 1, budget, src_stream, opts);
-                if (sub_r && src_stream && !(opts & 0x00000004u)) {
+                if (!sub_r) continue;
+                if (src_stream && !(opts & 0x00000004u)) {
                     IWICStream_ *sub_stm = nullptr;
                     if (SUCCEEDED(wic_create_stream(&sub_stm)) && sub_stm) {
                         if (SUCCEEDED(sub_stm->InitializeFromIStream(src_stream))) {
@@ -2408,9 +2427,9 @@ HRESULT wic_create_metadata_handler_info(const GUID &clsid, IWICComponentInfo_ *
     *out = nullptr;
     for (const auto &h : meta_handlers) {
         if (*h.clsid == clsid) {
-            if (h.writer) *out = new MetadataWriterInfo(&h);
-            else *out = new MetadataReaderInfo(&h);
-            return S_OK;
+            if (h.writer) *out = new (std::nothrow) MetadataWriterInfo(&h);
+            else *out = new (std::nothrow) MetadataReaderInfo(&h);
+            return *out ? S_OK : E_OUTOFMEMORY;
         }
     }
     return WINCODEC_ERR_COMPONENTNOTFOUND;

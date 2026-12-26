@@ -14072,3 +14072,15 @@ src/iocp.cpp                         ^test_h14e_tpiocp_1440\b
 src/sync.cpp                         ^test_h14e_tpiocp_1440\b
 src/comm.cpp                         ^test_h14e_tpiocp_1440\b
 tests/test_h14e_tpiocp_1440.c        ^test_h14e_tpiocp_1440\b
+# test_h14_oomgfx_1440: SIB-OOM-7/8 & guest-probe/NX hardening in WIC & Direct2D
+src/wic.cpp                          ^test_h14_oomgfx_1440\b
+src/wic_codecs.cpp                   ^test_h14_oomgfx_1440\b
+src/wic_formats.cpp                  ^test_h14_oomgfx_1440\b
+src/wic_meta.cpp                     ^test_h14_oomgfx_1440\b
+src/wic_proxy.cpp                    ^test_h14_oomgfx_1440\b
+src/d2d1.cpp                         ^test_h14_oomgfx_1440\b
+src/d2d1_effect.cpp                  ^test_h14_oomgfx_1440\b
+src/d2d1_geom.cpp                    ^test_h14_oomgfx_1440\b
+src/d2d1_list.cpp                    ^test_h14_oomgfx_1440\b
+src/d2d1_target.cpp                  ^test_h14_oomgfx_1440\b
+tests/test_h14_oomgfx_1440.c         ^test_h14_oomgfx_1440\b
