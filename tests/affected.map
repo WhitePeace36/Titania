@@ -15752,3 +15752,9 @@ src/process_env.cpp                  ^test_h17_aecore_1440\b
 tests/test_h17_aecore_1440.c         ^test_h17_aecore_1440\b
 src/kernel32_more.cpp                ^test_open_sibs_1440\b
 tests/test_open_sibs_1440.c          ^test_open_sibs_1440\b
+# test_h16_hdrs_1440: Hunt-16 Shared Headers (SIB-H16CB2-19, SIB-H16CB-4, SIB-H16CB-32, SIB-H16IO-13)
+tests/test_h16_hdrs_1440.c           ^test_h16_hdrs_1440\b
+src/xaudio2_internal.h               ^test_h16_hdrs_1440\b
+src/d2d1_internal.h                  ^test_h16_hdrs_1440\b
+src/util/disp_table.h                ^test_h16_hdrs_1440\b
+src/mf_ext.h                         ^test_h16_hdrs_1440\b

@@ -6,6 +6,12 @@
  */
 #pragma once
 #include "mf_attr.h"
+#include "util/com_box.h"
+#include "util/guest_copy.h"
+#include "util/io_threads.h"
+#include "util/unwind_undo.h"
+
+extern bool tt_process_only_exiter(void);
 
 /* propsys.h layout; Titania calls it on application stores (CopyPropertyStore, encoder configs) */
 struct IPropertyStore_mfx : tt::IUnknown {
@@ -49,10 +55,13 @@ template <class T> struct ObjRef {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             T *p = ptr;
             delete this;
-            if (p) p->Release();
+            tt::com_release_safe(p);
         }
     }
 };
+
+/* Non-COMDAT out-of-line poke helper (tt_poke emits tt_peek_table relocations invalid in COMDAT). */
+[[gnu::noinline, gnu::used]] static bool mfx_poke_ptr(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof val); }
 
 /* an IMFActivate whose object Derived::create makes on first activation (serialized with a condvar,
  * strictly outside obj_lock_, and held in ObjRef so guest AddRef never runs under obj_lock_) */
@@ -62,10 +71,23 @@ protected:
     pthread_cond_t obj_cond_ = PTHREAD_COND_INITIALIZER;
     ObjRef<tt::IUnknown> *object_ = nullptr;
     bool creating_ = false;
+    pid_t creating_tid_ = 0;
+    void wait_creating_locked()
+    {
+        while (creating_ && !tt_process_only_exiter()) {
+            if (creating_tid_ && tt_thread_tid_stopped(creating_tid_, false)) {
+                creating_ = false;
+                creating_tid_ = 0;
+                pthread_cond_broadcast(&obj_cond_);
+                break;
+            }
+            tt_cond_wait_look(&obj_cond_, &obj_lock_);
+        }
+    }
     ObjRef<tt::IUnknown> *detach()
     {
         tt::ScopedLock l(obj_lock_);
-        while (creating_) pthread_cond_wait(&obj_cond_, &obj_lock_);
+        wait_creating_locked();
         ObjRef<tt::IUnknown> *o = object_;
         object_ = nullptr;
         return o;
@@ -80,28 +102,63 @@ protected:
         else if (o->QueryInterface(IID_IMFShutdown, (void **)&sd) >= 0 && sd) { sd->Shutdown(); sd->Release(); }
     }
 public:
-    ~ActivateBase() { if (object_) object_->drop(); pthread_cond_destroy(&obj_cond_); pthread_mutex_destroy(&obj_lock_); }
+    ~ActivateBase()
+    {
+        ObjRef<tt::IUnknown> *o = object_;
+        object_ = nullptr;
+        pthread_cond_destroy(&obj_cond_);
+        pthread_mutex_destroy(&obj_lock_);
+        if (o) o->drop();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return this->qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID iid_snap = *piid;
+        this->AddRef();
+        tt::UnwindUndo self_pin(static_cast<IMFActivate_ *>(this),
+                                [](void *p) { static_cast<IMFActivate_ *>(p)->Release(); });
+        tt::UnwindUndo create_undo(nullptr, [](void *p) {
+            if (!p) return;
+            auto *s = static_cast<ActivateBase *>(p);
+            tt::ScopedLock ul(s->obj_lock_);
+            s->creating_ = false;
+            s->creating_tid_ = 0;
+            pthread_cond_broadcast(&s->obj_cond_);
+        }, true);
         ObjRef<tt::IUnknown> *ref = nullptr;
+        bool aborted = false;
         {
             tt::ScopedLock l(obj_lock_);
-            while (creating_) pthread_cond_wait(&obj_cond_, &obj_lock_);
-            if (object_) {
+            wait_creating_locked();
+            if (creating_) {
+                aborted = true;
+            } else if (object_) {
                 ref = object_;
                 ref->grab();
             } else {
                 creating_ = true;
+                creating_tid_ = tt_current() ? tt_current()->tid : 0;
+                create_undo.held(this);
             }
+        }
+        if (aborted) {
+            self_pin.end();
+            this->Release();
+            return MF_E_SHUTDOWN;
         }
         if (!ref) {
             tt::IUnknown *raw = nullptr;
             HRESULT hr = static_cast<Derived *>(this)->create(&raw);
             if (hr >= 0 && !raw) hr = E_UNEXPECTED_;
-            ObjRef<tt::IUnknown> *made = hr >= 0 ? new ObjRef<tt::IUnknown>(raw) : nullptr;
+            ObjRef<tt::IUnknown> *made = hr >= 0 ? new (std::nothrow) ObjRef<tt::IUnknown>(raw) : nullptr;
+            if (hr >= 0 && !made) {
+                tt::com_release_safe(raw);
+                hr = E_OUTOFMEMORY;
+            }
             {
                 tt::ScopedLock l(obj_lock_);
                 if (made) {
@@ -110,19 +167,53 @@ public:
                     ref->grab();
                 }
                 creating_ = false;
+                creating_tid_ = 0;
+                create_undo.end();
                 pthread_cond_broadcast(&obj_cond_);
             }
-            if (hr < 0) return hr;
+            if (hr < 0) {
+                self_pin.end();
+                this->Release();
+                return hr;
+            }
         }
-        HRESULT hr = ref->ptr->QueryInterface(iid, out);
+        tt::UnwindUndo ref_undo(ref, [](void *p) { static_cast<ObjRef<tt::IUnknown> *>(p)->drop(); });
+        void *qi_out = nullptr;
+        HRESULT hr = E_POINTER;
+        {
+            struct QiScratch { GUID iid; void *out; };
+            tt::GuestScratch<QiScratch> gs;
+            if (!gs) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                tt::UnwindUndo gs_undo(gs.heap ? (void *)gs.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); }, true);
+                gs->iid = iid_snap;
+                gs->out = nullptr;
+                if (tt_probe_com_iface(ref->ptr, 3, true)) {
+                    tt::AppCall app;
+                    hr = ref->ptr->QueryInterface(gs->iid, &gs->out);
+                }
+                qi_out = gs->out;
+                gs_undo.end();
+            }
+        }
+        if (hr >= 0 && !mfx_poke_ptr(out, qi_out)) {
+            tt::com_release_safe(static_cast<tt::IUnknown *>(qi_out));
+            hr = E_POINTER;
+        }
+        ref_undo.end();
         ref->drop();
+        self_pin.end();
+        this->Release();
         return hr;
     }
     HRESULT WINAPI ShutdownObject() override
     {
         ObjRef<tt::IUnknown> *o = detach();
         if (!o) return S_OK;
+        tt::UnwindUndo o_undo(o, [](void *p) { static_cast<ObjRef<tt::IUnknown> *>(p)->drop(); });
         shutdown_unk(o->ptr);
+        o_undo.end();
         o->drop();
         return S_OK;
     }

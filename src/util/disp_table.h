@@ -12,6 +12,7 @@
  * Rules and error codes are ITypeInfo::Invoke's. Methods are reached through the object's first (single inheritance) vtable.
  */
 #pragma once
+#include <cstddef>
 #include <iterator>
 #include <string_view>
 #include <tuple>
@@ -19,8 +20,11 @@
 #include <utility>
 #include "oleauto.h"
 #include "ascii.h"
+#include "com_box.h"
+#include "guest_copy.h"
 #include "guest_probe.h"
 #include "oleaut_decl.h"
+#include "unwind_undo.h"
 
 namespace tt {
 
@@ -58,22 +62,51 @@ template <typename T> consteval VARTYPE disp_vt()
     else { static_assert(sizeof(T) == 8 && std::is_signed_v<T>, "a method with this argument needs a call function of its own"); return VT_I8; }
 }
 
+/* Guest-heap backing for DispArg VARIANT slots so SEH unwinds clear all loaded args without stack-ptr UnwindUndo. */
+struct DispVarBox {
+    size_t n;
+    VARIANT v[kDispMaxArgs];
+    static DispVarBox *alloc(size_t count)
+    {
+        auto *b = static_cast<DispVarBox *>(tt_heap_alloc(offsetof(DispVarBox, v) + count * sizeof(VARIANT), false));
+        if (!b) return nullptr;
+        b->n = count;
+        for (size_t i = 0; i < count; i++) tt_VariantInit(&b->v[i]);
+        return b;
+    }
+    static void clear_slots(DispVarBox *b)
+    {
+        while (b->n) {
+            VARIANT tmp = b->v[--b->n];
+            tt_VariantInit(&b->v[b->n]);
+            tt_VariantClear(&tmp);
+        }
+    }
+    static void unwind_drop(void *p)
+    {
+        auto *b = static_cast<DispVarBox *>(p);
+        if (!b) return;
+        clear_slots(b);
+        tt_heap_free(b);
+    }
+};
+
 template <typename T> struct DispArg {
-    VARIANT v;
+    VARIANT *v = nullptr;
     T val{};
-    DispArg() { tt_VariantInit(&v); }
-    ~DispArg() { tt_VariantClear(&v); }
+    DispArg() = default;
     DispArg(const DispArg &) = delete;
     DispArg &operator=(const DispArg &) = delete;
-    HRESULT load(VARIANT *src)
+    HRESULT load(VARIANT *src, VARIANT *slot)
     {
-        HRESULT hr = tt_VariantCopyInd(&v, src);
+        v = slot;
+        HRESULT hr = tt_VariantCopyInd(v, src);
         if (hr < 0) return hr;
-        const bool missing = v.vt == VT_ERROR && v.scode == DISP_E_PARAMNOTFOUND_;
-        if constexpr (disp_variant<T>) { memcpy(&val, &v, sizeof v); return S_OK; }
+        const bool missing = v->vt == VT_ERROR && v->scode == DISP_E_PARAMNOTFOUND_;
+        if constexpr (disp_variant<T>) { memcpy(&val, v, sizeof *v); return S_OK; }
         else if constexpr (disp_variant<std::remove_pointer_t<T>>) {   /* the caller's own variable when it passed one */
             if (missing) return S_OK;
-            val = reinterpret_cast<T>(&v);
+            val = reinterpret_cast<T>(v);
             if (src->vt == (VT_BYREF | VT_VARIANT)) { if (!tt_probe_write_obj(src->pvarVal)) return E_POINTER; val = reinterpret_cast<T>(src->pvarVal); }
             return S_OK;
         } else {
@@ -81,21 +114,22 @@ template <typename T> struct DispArg {
             if constexpr (std::is_pointer_v<T> && !std::is_same_v<T, BSTR>) {
                 using I = std::remove_pointer_t<T>;
                 static_assert(disp_iid<I> != nullptr, "specialise tt::disp_iid for this interface");
-                if (v.vt != VT_DISPATCH && v.vt != VT_UNKNOWN) return DISP_E_TYPEMISMATCH;
-                if (!v.punkVal) return S_OK;   /* Nothing */
-                if (!tt_probe_com_iface(v.punkVal, 3, true)) return E_POINTER;
+                if (v->vt != VT_DISPATCH && v->vt != VT_UNKNOWN) return DISP_E_TYPEMISMATCH;
+                if (!v->punkVal) return S_OK;   /* Nothing */
+                if (!tt_probe_com_iface(v->punkVal, 3, true)) return E_POINTER;
                 void *p = nullptr;
-                { AppCall app; hr = v.punkVal->QueryInterface(*disp_iid<I>, &p); }
+                { AppCall app; hr = v->punkVal->QueryInterface(*disp_iid<I>, &p); }
                 if (hr < 0 || !p) return DISP_E_TYPEMISMATCH;
-                tt_VariantClear(&v);
+                VARIANT old = *v;
                 val = static_cast<T>(p);
-                v.vt = VT_UNKNOWN;
-                v.punkVal = val;
+                v->vt = VT_UNKNOWN;
+                v->punkVal = val;
+                tt_VariantClear(&old);
                 return S_OK;
             } else {
-                if ((hr = tt_VariantChangeType(&v, &v, 0, disp_vt<T>())) < 0) return hr;
-                if constexpr (std::is_enum_v<T>) val = static_cast<T>(v.lVal);
-                else memcpy(&val, &v.llVal, sizeof val);
+                if ((hr = tt_VariantChangeType(v, v, 0, disp_vt<T>())) < 0) return hr;
+                if constexpr (std::is_enum_v<T>) val = static_cast<T>(v->lVal);
+                else memcpy(&val, &v->llVal, sizeof val);
                 return S_OK;
             }
         }
@@ -107,7 +141,7 @@ template <typename T> struct DispArg {
 /* ---- the result ---- */
 template <typename T> struct DispRet {
     std::remove_pointer_t<T> val{};
-    HRESULT load(VARIANT *) { return S_OK; }
+    HRESULT load(VARIANT *, VARIANT *) { return S_OK; }
     T get() { return &val; }
     void store(VARIANT *r, DISPID id)
     {
@@ -119,8 +153,20 @@ template <typename T> struct DispRet {
             else {
                 /* declared as IUnknown here, although a script can call it; an enumerator stays one */
                 IDispatch *d = nullptr;
-                if (val && id != DISPID_NEWENUM_ && val->QueryInterface(kDispIidDispatch, (void **)&d) >= 0 && d) { val->Release(); r->pdispVal = d; }
-                else { r->vt = VT_UNKNOWN; r->punkVal = val; }
+                if (val && id != DISPID_NEWENUM_ && tt_probe_com_iface(val, 3, true)) {
+                    UnwindUndo val_u(val, [](void *p) { com_release_safe(static_cast<IUnknown *>(p)); });
+                    HRESULT qhr;
+                    { AppCall app; qhr = val->QueryInterface(kDispIidDispatch, (void **)&d); }
+                    val_u.end();
+                    if (qhr >= 0 && d) {
+                        UnwindUndo d_u(d, [](void *p) { com_release_safe(static_cast<IDispatch *>(p)); });
+                        com_release_safe(val);
+                        d_u.end();
+                        r->pdispVal = d;
+                        return;
+                    }
+                }
+                r->vt = VT_UNKNOWN; r->punkVal = val;
             }
         } else if constexpr (sizeof(V) == 8 && std::is_integral_v<V> && std::is_signed_v<V>) {   /* an ADO LONG_PTR (long on LP64, long long on LLP64): VBScript has no 64-bit integer */
             if (val == (LONG)val) { r->vt = VT_I4; r->lVal = (LONG)val; } else { r->vt = VT_I8; r->llVal = val; }
@@ -146,12 +192,25 @@ HRESULT disp_run(HRESULT (WINAPI C::*fn)(A...), [[maybe_unused]] std::index_sequ
 {
     constexpr size_t in = sizeof...(A) - (disp_has_ret<Ret, A...>() ? 1 : 0);
     [[maybe_unused]] std::tuple<std::conditional_t<(I < in), DispArg<A>, DispRet<A>>...> s;
-    HRESULT hr = S_OK;
-    ((void)(hr >= 0 && (hr = std::get<I>(s).load(I < in ? args[I] : nullptr)) < 0 && (*bad = I)), ...);
-    if (hr < 0) return hr;
-    hr = (static_cast<C *>(self)->*fn)(std::get<I>(s).get()...);
-    (std::get<I>(s).store(res, id), ...);
-    return hr;
+    if constexpr (in == 0) {
+        HRESULT hr = (static_cast<C *>(self)->*fn)(std::get<I>(s).get()...);
+        (std::get<I>(s).store(res, id), ...);
+        return hr;
+    } else {
+        DispVarBox *box = DispVarBox::alloc(in);
+        if (!box) return E_OUTOFMEMORY;
+        UnwindUndo box_undo(box, DispVarBox::unwind_drop);
+        HRESULT hr = S_OK;
+        ((void)(hr >= 0 && (hr = std::get<I>(s).load(I < in ? args[I] : nullptr, I < in ? &box->v[I] : nullptr)) < 0 && (*bad = I)), ...);
+        if (hr >= 0) {
+            hr = (static_cast<C *>(self)->*fn)(std::get<I>(s).get()...);
+            (std::get<I>(s).store(res, id), ...);
+        }
+        DispVarBox::clear_slots(box);
+        box_undo.end();
+        tt_heap_free(box);
+        return hr;
+    }
 }
 template <bool Ret, class C, typename... A> consteval size_t disp_nargs(HRESULT (WINAPI C::*)(A...)) { return sizeof...(A) - (disp_has_ret<Ret, A...>() ? 1 : 0); }
 template <bool Ret, class C, typename... A>
@@ -227,6 +286,9 @@ inline HRESULT disp_get_ids(const DispTable &t, WCHAR **names, UINT n, DISPID *i
     return hr;
 }
 
+/* Non-COMDAT out-of-line poke helper (tt_poke_copy emits tt_peek_table relocations invalid in COMDAT). */
+[[gnu::noinline, gnu::used]] static bool disp_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
+
 inline HRESULT disp_invoke(const DispTable &t, void *self, DISPID id, LCID lcid, WORD flags, DISPPARAMS *params,
                            VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
@@ -251,8 +313,14 @@ inline HRESULT disp_invoke(const DispTable &t, void *self, DISPID id, LCID lcid,
         /* list(3): the property's object is asked for its default member with these arguments */
         HRESULT hr = f->call(self, src, &r, id, &bad);
         IDispatch *d = hr >= 0 && r.vt == VT_DISPATCH ? r.pdispVal : nullptr;
-        if (d) { AppCall app; hr = d->Invoke(0, GUID{}, lcid, flags, params, res, ei, argerr); }
-        else if (hr >= 0) hr = DISP_E_NOTACOLLECTION_;
+        if (d) {
+            r.vt = VT_EMPTY;
+            r.pdispVal = nullptr;
+            UnwindUndo d_undo(d, [](void *p) { com_release_safe(static_cast<IDispatch *>(p)); });
+            { AppCall app; hr = d->Invoke(0, GUID{}, lcid, flags, params, res, ei, argerr); }
+            d_undo.end();
+            com_release_safe(d);
+        } else if (hr >= 0) hr = DISP_E_NOTACOLLECTION_;
         tt_VariantClear(&r);
         return hr;
     }
@@ -283,16 +351,17 @@ inline HRESULT disp_invoke(const DispTable &t, void *self, DISPID id, LCID lcid,
     }
     HRESULT hr = f->call(self, src, &r, id, &bad);
     if (hr < 0 && bad < f->nargs) {
-        if (argerr && src[bad] != &def[bad]) *argerr = (UINT)(src[bad] - dp.rgvarg);
+        if (argerr && src[bad] != &def[bad]) { UINT ae = (UINT)(src[bad] - dp.rgvarg); disp_poke_copy(argerr, &ae, sizeof ae); }
         return hr;
     }
     if (hr < 0 && !t.raw) {
         tt_VariantClear(&r);
-        if (ei) ei->scode = hr;
+        if (ei) disp_poke_copy(&ei->scode, &hr, sizeof hr);
         hr = DISP_E_EXCEPTION_;
     }
-    if (res) *res = r;   /* only now: it can be one of the arguments */
-    else tt_VariantClear(&r);
+    if (res) {
+        if (!disp_poke_copy(res, &r, sizeof r)) { tt_VariantClear(&r); return E_POINTER; }
+    } else tt_VariantClear(&r);
     return hr < 0 ? hr : S_OK;
 }
 

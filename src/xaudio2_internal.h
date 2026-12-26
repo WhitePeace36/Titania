@@ -918,20 +918,27 @@ public:
                 params->pin();
                 const BYTE *data = p.size <= sizeof p.bbuf ? p.bbuf : p.bbig.data();
                 UINT32 sz = p.size;
-                if (lock.depth == 1) {
-                    callout([&]() {
-                        FxParamsPin pin(params);
+                /* Stage in guest heap so guest IXAPOParameters::SetParameters never receives host heap pointers. */
+                auto invoke = [&](bool allow_appcall) {
+                    FxParamsPin pin(params, allow_appcall);
+                    void *gbuf = tt_heap_alloc(sz ? sz : 1u, sz == 0);
+                    if (!gbuf) return;
+                    if (sz) memcpy(gbuf, data, sz);
+                    tt::UnwindUndo gbuf_undo(gbuf, [](void *q) { tt_heap_free(q); }, true);
+                    {
                         tt_program_call prog;
-                        tt::AppCall app;
-                        params->p->SetParameters(data, sz);
-                    });
-                } else {
-                    /* Engine::lock is held recursively: keep tt_nosuspend non-zero (allow_appcall=false),
-                     * while still pinning params against SEH unwind leaks and marking program execution. */
-                    FxParamsPin pin(params, false);
-                    tt_program_call prog;
-                    params->p->SetParameters(data, sz);
-                }
+                        if (allow_appcall) {
+                            tt::AppCall app;
+                            params->p->SetParameters(gbuf, sz);
+                        } else {
+                            params->p->SetParameters(gbuf, sz);
+                        }
+                    }
+                    gbuf_undo.end();
+                    tt_heap_free(gbuf);
+                };
+                if (lock.depth == 1) callout([&]() { invoke(true); });
+                else invoke(false);
             }
             break;
         case OP_FILTER: v->filt = p.filt; break;

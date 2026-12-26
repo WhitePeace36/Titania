@@ -14,7 +14,9 @@
 #include <pthread.h>
 #include "util/com_box.h"
 #include "util/fnv1a.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/unwind_undo.h"
 
 
 namespace d2d {
@@ -1498,6 +1500,9 @@ struct Layer final : Com<Layer, ID2D1Layer> {
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
     D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *r) override { *r = size; return r; }
 };
+/* Non-COMDAT out-of-line poke helper (tt_poke emits tt_peek_table relocations invalid in COMDAT). */
+[[gnu::noinline, gnu::used]] static bool d2d_poke_ptr(void *dst, void *val) { return tt_poke_copy(dst, &val, sizeof val); }
+
 struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
     Factory *factory;
     D2D1_DRAWING_STATE_DESCRIPTION1 d = { 0, 0, 0, 0, IDENTITY, 0, 0 };
@@ -1532,18 +1537,39 @@ struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
     }
     void WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) override
     {
-        auto next = p ? tt::ComBox<IDWriteRenderingParams>::retain(p) : tt::ComBox<IDWriteRenderingParams>{};
+        AddRef();
+        tt::UnwindUndo self_pin(static_cast<ID2D1DrawingStateBlock1 *>(this),
+                                [](void *u) { static_cast<ID2D1DrawingStateBlock1 *>(u)->Release(); });
+        tt::ComBox<IDWriteRenderingParams> next =
+            p ? tt::ComBox<IDWriteRenderingParams>::retain(p) : tt::ComBox<IDWriteRenderingParams>{};
         tt::ComBox<IDWriteRenderingParams> old;
         { FLock l(factory); old = std::move(params); params = std::move(next); }
+        old.reset();
+        self_pin.end();
+        Release();
     }
     void WINAPI GetTextRenderingParams(IDWriteRenderingParams **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof *p)) return;
-        tt::ComBox<IDWriteRenderingParams> cur;
-        { FLock l(factory); cur = params; }
-        IDWriteRenderingParams *raw = cur.get();
-        if (raw) tt::com_addref_safe(raw);
-        *p = raw;
+        tt::ComBox<IDWriteRenderingParams> *box = nullptr;
+        {
+            FLock l(factory);
+            if (params) box = new (std::nothrow) tt::ComBox<IDWriteRenderingParams>(params);
+        }
+        if (!box) { d2d_poke_ptr(p, nullptr); return; }
+        tt::UnwindUndo box_undo(box, [](void *b) {
+            auto *cb = static_cast<tt::ComBox<IDWriteRenderingParams> *>(b);
+            tt::ComBox<IDWriteRenderingParams> tmp(std::move(*cb));
+            delete cb;
+            tmp.reset();
+        });
+        IDWriteRenderingParams *raw = box->get();
+        if (raw && !tt::com_addref_safe(raw)) raw = nullptr;
+        if (!d2d_poke_ptr(p, raw) && raw) tt::com_release_safe(raw);
+        box_undo.end();
+        tt::ComBox<IDWriteRenderingParams> tmp(std::move(*box));
+        delete box;
+        tmp.reset();
     }
     void WINAPI GetDescription1(D2D1_DRAWING_STATE_DESCRIPTION1 *o) override
     {
