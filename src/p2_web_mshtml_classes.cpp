@@ -930,7 +930,7 @@ struct IOleClientSite_l : tt::IUnknown {
 struct MonProtSink final : IInternetProtocolSink_m {
     LONG refs_ = 1;
     IInternetProtocolEx_m *proto_ = nullptr;
-    std::string body_;
+    tt::TryBuf body_;
     std::u16string extra_headers_;
     DWORD http_status_ = 0;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1091,10 +1091,13 @@ struct MonProtSink final : IInternetProtocolSink_m {
         }
         pthread_mutex_unlock(&mu_);
         if (!p) { delete rg; return S_OK; }
+        bool oom = false;
         if (probe_com_obj(p, 14)) {
             struct MonReadScratch { ULONG got; char buf[65536]; };
             auto *sc = static_cast<MonReadScratch *>(tt_heap_alloc(sizeof(MonReadScratch), false));
-            if (sc) {
+            if (!sc) {
+                oom = true;
+            } else {
                 tt::UnwindUndo sc_u(sc, tt_heap_free, false);
                 for (;;) {
                     sc->got = 0;
@@ -1104,8 +1107,9 @@ struct MonProtSink final : IInternetProtocolSink_m {
                     if (got > sizeof(sc->buf)) got = sizeof(sc->buf);
                     if (got > 0) {
                         pthread_mutex_lock(&mu_);
-                        body_.append(sc->buf, got);
+                        if (!body_.append(sc->buf, got)) oom = true;
                         pthread_mutex_unlock(&mu_);
+                        if (oom) break;
                     }
                     if (rhr != S_OK || got == 0) break;
                 }
@@ -1121,7 +1125,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         delete rg;
         rel_u.end();
         Release();
-        return S_OK;
+        return oom ? E_OUTOFMEMORY : S_OK;
     }
     HRESULT WINAPI ReportResult(HRESULT, DWORD, const WCHAR *) override
     {
@@ -2056,7 +2060,8 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 if (hr == S_FALSE) break;
             }
             refs.undo(sc);
-            std::u16string html = tt_mshtml::tt_mshtml_decode_html(std::string((const char *)raw->data(), raw->size()));
+            std::u16string html = tt_mshtml::tt_mshtml_decode_html(
+                raw->size() ? std::string((const char *)raw->data(), raw->size()) : std::string());
             refs.undo(raw);
             o_->ensure_about_blank_moniker();
             o_->ingest_html(html, false);
@@ -2257,8 +2262,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     { tt::AppCall app; pex->Terminate(0); }
                                     sink->detach_proto();
                                     pthread_mutex_lock(&sink->mu_);
-                                    if (!sink->body_.empty()) {
-                                        rendered_utf8 = std::move(sink->body_);
+                                    if (sink->body_.size()) {
+                                        rendered_utf8.assign(sink->body_.data(), sink->body_.size());
+                                        sink->body_ = tt::TryBuf{};
                                         loaded_xmlview = true;
                                     }
                                     pthread_mutex_unlock(&sink->mu_);
@@ -3750,7 +3756,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     { tt::AppCall app; pex->Terminate(0); }
                                     sink->detach_proto();
                                     pthread_mutex_lock(&sink->mu_);
-                                    if (!sink->body_.empty()) {
+                                    if (sink->body_.size()) {
                                         out_text = utf8_to_u16(reinterpret_cast<const uint8_t *>(sink->body_.data()), sink->body_.size());
                                         ok = true;
                                     }
@@ -7860,7 +7866,7 @@ public:
 class HtmlLoadOptionsObj final : public IHtmlLoadOptions_m {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::unordered_map<DWORD, std::vector<uint8_t>> opts_;
+    std::unordered_map<DWORD, std::shared_ptr<tt::TryBuf>> opts_;
 
 public:
     HtmlLoadOptionsObj() = default;
@@ -7888,17 +7894,16 @@ public:
     {
         if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(ULONG))) return E_INVALIDARG;
         ULONG cap = *pcbBuf;
+        std::shared_ptr<tt::TryBuf> val;
         pthread_mutex_lock(&mu_);
         auto it = opts_.find(dwOption);
-        if (it == opts_.end()) {
-            pthread_mutex_unlock(&mu_);
+        if (it != opts_.end()) val = it->second;
+        pthread_mutex_unlock(&mu_);
+        if (!val) {
             *pcbBuf = 0;
             return S_OK;
         }
-        std::vector<uint8_t> copy = it->second;
-        pthread_mutex_unlock(&mu_);
-
-        ULONG sz = (ULONG)copy.size();
+        ULONG sz = (ULONG)val->size();
         if (sz == 0) {
             *pcbBuf = 0;
             return S_OK;
@@ -7908,22 +7913,24 @@ public:
             return E_FAIL; /* Matches Wine/Windows IOptionArray::QueryOption */
         }
         if (!pBuffer || !tt_mem_writable(pBuffer, sz)) return E_POINTER;
-        memcpy(pBuffer, copy.data(), sz);
+        memcpy(pBuffer, val->data(), sz);
         *pcbBuf = sz;
         return S_OK;
     }
 
     HRESULT WINAPI SetOption(DWORD dwOption, void *pBuffer, ULONG cbBuf) override
     {
-        tt::TryBuf snap;
+        auto *tb = new (std::nothrow) tt::TryBuf();
+        if (!tb) return E_OUTOFMEMORY;
+        std::shared_ptr<tt::TryBuf> sp(tb);
         if (cbBuf > 0) {
             if (!pBuffer || !tt_mem_readable(pBuffer, cbBuf)) return E_INVALIDARG;
-            if (!snap.append(pBuffer, cbBuf)) return E_OUTOFMEMORY;
+            if (!sp->append(pBuffer, cbBuf)) return E_OUTOFMEMORY;
         }
-        std::vector<uint8_t> data;
-        if (cbBuf > 0) data.assign(snap.data(), snap.data() + snap.size());
+        std::shared_ptr<tt::TryBuf> old;
         pthread_mutex_lock(&mu_);
-        opts_[dwOption] = std::move(data);
+        old = std::move(opts_[dwOption]);
+        opts_[dwOption] = std::move(sp);
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }

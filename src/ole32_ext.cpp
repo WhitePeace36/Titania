@@ -1022,8 +1022,24 @@ public:
             return E_OUTOFMEMORY;
         tt::CallRefs refs;
         refs.hold(stm);
+        auto release_mdata = [](void *p) {
+            IStream *s = static_cast<IStream *>(p);
+            s->Seek(0, 0, nullptr);
+            api<HRESULT (WINAPI *)(IStream *)>("ole32", "CoReleaseMarshalData")(s);
+        };
+        struct MarshalGuard {
+            IStream *s = nullptr;
+            void (*fn)(void *) = nullptr;
+            tt::UnwindUndo u;
+            __attribute__((always_inline)) MarshalGuard(void (*f)(void *)) : fn(f), u(nullptr, f) {}
+            __attribute__((always_inline)) void arm(IStream *stm) { s = stm; u.held(stm); }
+            __attribute__((always_inline)) void disarm() { u.end(); s = nullptr; }
+            __attribute__((always_inline)) ~MarshalGuard() { u.end(); if (s && fn) fn(s); }
+        };
+        MarshalGuard mg(release_mdata);
         HRESULT hr = Save(stm, FALSE);
         if (hr < 0) return hr;
+        mg.arm(stm);
         STATSTG st = {};
         stm->Stat(&st, STATFLAG_NONAME);
         if (st.cbSize > (uint64_t)SIZE_MAX) return E_OUTOFMEMORY;
@@ -1046,7 +1062,6 @@ public:
             free(buf);
             if (!ok) return E_OUTOFMEMORY;
         }
-        refs.undo(stm);
         std::string disp = "objref:" + b64_encode((const uint8_t *)raw.data(), raw.size()) + ":";
         WCHAR *res = co_dup_utf8(disp.c_str());
         if (!res) return E_OUTOFMEMORY;
@@ -1054,6 +1069,7 @@ public:
             co_free(res);
             return E_POINTER;
         }
+        mg.disarm();
         return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *, IMoniker *, WCHAR *, ULONG *, IMoniker **out) override
@@ -1526,7 +1542,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             if (hr < 0 || got > kChunk) { ok = false; break; }
             if (!got) break;
             if (!buf->append(chunk, got)) { ok = false; break; }
-            if (got < kChunk) break;
+            if (hr == S_FALSE) break;
         }
         chunk_u.end();
         tt_heap_free(chunk);
@@ -2211,18 +2227,25 @@ public:
         if (!d || !tt_probe_com_iface(d, 4, true)) return E_INVALIDARG;
         InnerSelfPin pin(this);
         struct SnapSlot { DWORD conn; FORMATETC_ fmt; DWORD advf; bool has_data; };
-        std::vector<SnapSlot> snap;
+        struct UpdateWork {
+            std::vector<SnapSlot> snap;
+            std::vector<MedBox *> drops;
+            ~UpdateWork() { for (auto *dm : drops) dm->release(); }
+        };
+        auto *uw = new (std::nothrow) UpdateWork();
+        if (!uw) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        refs.hold(uw, [](void *p) { delete static_cast<UpdateWork *>(p); });
         {
             tt::ScopedLock l(lock_);
-            for (const auto &s : slots_) snap.push_back({ s.conn, s.fmt, s.advf, s.box != nullptr });
+            for (const auto &s : slots_) uw->snap.push_back({ s.conn, s.fmt, s.advf, s.box != nullptr });
         }
-        if (snap.empty()) return S_OK;
+        if (uw->snap.empty()) return S_OK;
         /* UPDFCACHE flags: NODATACACHE=0x1, ONSAVECACHE=0x2, ONSTOPCACHE=0x4, NORMALCACHE=0x8, IFBLANK=0x10, ONLYIFBLANK=0x80000000 */
         bool any = false;
         bool had_nonblank_kept = false;
         DWORD changed_aspects = 0;
-        std::vector<MedBox *> drops;
-        for (auto &it : snap) {
+        for (auto &it : uw->snap) {
             bool is_nodata = (it.advf & 0x1u /* ADVF_NODATA */) != 0;
             bool is_all = (grfUpdf & 0x7FFFFFFEu) == 0x7FFFFFFEu;
             bool is_ifblank = (grfUpdf & 0x80000000u) != 0 || ((grfUpdf & 0x10u) != 0 && !is_all);
@@ -2308,7 +2331,7 @@ public:
                 MedBox *nb = new (std::nothrow) MedBox{ 1, m };
                 if (!nb) {
                     release_med_full(m);
-                    for (auto *dm : drops) dm->release();
+                    refs.undo(uw);
                     if (changed_aspects) notify_view(changed_aspects);
                     return E_OUTOFMEMORY;
                 }
@@ -2321,7 +2344,7 @@ public:
                                 s.fmt.cfFormat = got_cf;
                                 s.fmt.tymed = got_tymed;
                             }
-                            if (s.box) drops.push_back(s.box);
+                            if (s.box) uw->drops.push_back(s.box);
                             s.box = nb;
                             if (ext.cx || ext.cy) s.extent = ext;
                             dirty_ = true;
@@ -2332,10 +2355,10 @@ public:
                         }
                     }
                 }
-                if (!placed) drops.push_back(nb);
+                if (!placed) uw->drops.push_back(nb);
             }
         }
-        for (auto *dm : drops) dm->release();
+        refs.undo(uw);
         if (changed_aspects) notify_view(changed_aspects);
         return (any || had_nonblank_kept) ? S_OK : CACHE_E_NOCACHE_UPDATED_;
     }
@@ -2797,20 +2820,28 @@ public:
         if (!stg || !tt_probe_com_iface(stg, 13, true)) return E_INVALIDARG;
         InnerSelfPin pin(this);
         struct SaveItem { DWORD conn; FORMATETC_ fmt; DWORD advf; SIZE_ extent; MedBox *box; };
-        std::vector<SaveItem> items;
+        struct SaveWork {
+            std::vector<SaveItem> items;
+            tt::TryBuf payload;
+            ~SaveWork() { for (auto &it : items) if (it.box) it.box->release(); }
+        };
+        auto *sw = new (std::nothrow) SaveWork();
+        if (!sw) return E_OUTOFMEMORY;
+        tt::CallRefs refs;
+        refs.hold(sw, [](void *p) { delete static_cast<SaveWork *>(p); });
         GUID cur_clsid;
         {
             tt::ScopedLock l(lock_);
             cur_clsid = clsid_;
             for (const auto &s : slots_) {
                 if (s.box) s.box->add_ref();
-                items.push_back({ s.conn, s.fmt, s.advf, s.extent, s.box });
+                sw->items.push_back({ s.conn, s.fmt, s.advf, s.extent, s.box });
             }
         }
         WORD scf = 0; DWORD stym = 0;
         bool is_static = static_picture_fmt(cur_clsid, &scf, &stym);
         bool has_pres = false;
-        for (const auto &it : items) if (!(is_static && it.conn == 1 && it.fmt.dwAspect == 1)) { has_pres = true; break; }
+        for (const auto &it : sw->items) if (!(is_static && it.conn == 1 && it.fmt.dwAspect == 1)) { has_pres = true; break; }
         if (has_pres) {
             /* Win11 probes "\1Ole" and cleans up existing "\2OlePresNNN" streams before saving */
             static const WCHAR ole1_nm[] = { 1, 'O', 'l', 'e', 0 };
@@ -2822,7 +2853,7 @@ public:
                 g_u.end();
                 tt_heap_free(g_ole1);
             }
-            if (ohr >= 0 && ole_s && tt_probe_com_iface(ole_s, 3, true)) { tt::AppCall app; ole_s->Release(); }
+            if (ohr >= 0 && ole_s) tt::com_release_safe(ole_s);
             for (unsigned d = 0; d < 100; d++) {
                 char num[16];
                 int nlen = snprintf(num, sizeof num, "%03u", d);
@@ -2835,7 +2866,8 @@ public:
             }
         }
         unsigned idx = 0;
-        for (auto &it : items) {
+        for (auto &it : sw->items) {
+            sw->payload = tt::TryBuf();
             if (is_static && it.conn == 1 && it.fmt.dwAspect == 1) {
                 static const WCHAR wcontents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
                 IStream *stm = nullptr;
@@ -2847,21 +2879,22 @@ public:
                     tt_heap_free(g_cont);
                 }
                 if (chr >= 0 && stm) {
-                    tt::TryBuf payload;
+                    refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                     SIZE_ ext = it.extent;
                     bool wrote_contents = false;
-                    if (it.box && extract_med_bytes(it.box->med, payload, ext) && payload.size()) {
-                        if (scf == 8 /* CF_DIB */ && payload.size() >= sizeof(BITMAPINFOHEADER_dc)) {
+                    if (it.box && extract_med_bytes(it.box->med, sw->payload, ext) && sw->payload.size()) {
+                        if (scf == 8 /* CF_DIB */ && sw->payload.size() >= sizeof(BITMAPINFOHEADER_dc) &&
+                            sw->payload.size() <= (size_t)(UINT32_MAX - 14u)) {
                             BITMAPINFOHEADER_dc bih;
-                            memcpy(&bih, payload.data(), sizeof bih);
+                            memcpy(&bih, sw->payload.data(), sizeof bih);
                             uint32_t ncol = bih.biClrUsed ? bih.biClrUsed : (bih.biBitCount <= 8 ? (1u << bih.biBitCount) : 0u);
                             uint32_t off_bits = 14u + bih.biSize + ncol * 4u + ((bih.biCompression == 3 && bih.biSize == 40) ? 12u : 0u);
-                            uint32_t file_sz = (uint32_t)(14u + payload.size());
+                            uint32_t file_sz = (uint32_t)(14u + sw->payload.size());
                             uint8_t bfh[14] = { 'B', 'M' };
                             memcpy(bfh + 2, &file_sz, 4);
                             memcpy(bfh + 10, &off_bits, 4);
                             wrote_contents = write_stream_all(stm, bfh, sizeof bfh) &&
-                                             write_stream_all(stm, payload.data(), payload.size());
+                                             write_stream_all(stm, sw->payload.data(), sw->payload.size());
                         } else if (scf == 3 /* CF_METAFILEPICT */) {
                             int16_t right = (int16_t)((int64_t)ext.cx * 576 / 2540);
                             int16_t bottom = (int16_t)((int64_t)ext.cy * 576 / 2540);
@@ -2876,12 +2909,12 @@ public:
                             for (int wi = 0; wi < 10; wi++) { uint16_t wv; memcpy(&wv, apm + wi * 2, 2); csum ^= wv; }
                             memcpy(apm + 20, &csum, 2);
                             wrote_contents = write_stream_all(stm, apm, sizeof apm) &&
-                                             write_stream_all(stm, payload.data(), payload.size());
-                        } else if (scf == 14 /* CF_ENHMETAFILE */ && payload.size() >= 108) {
+                                             write_stream_all(stm, sw->payload.data(), sw->payload.size());
+                        } else if (scf == 14 /* CF_ENHMETAFILE */ && sw->payload.size() >= 108) {
                             uint32_t ehsz = 108u;
                             wrote_contents = write_stream_all(stm, &ehsz, 4) &&
-                                             write_stream_all(stm, payload.data(), 108) &&
-                                             write_stream_all(stm, payload.data(), payload.size());
+                                             write_stream_all(stm, sw->payload.data(), 108) &&
+                                             write_stream_all(stm, sw->payload.data(), sw->payload.size());
                         }
                     }
                     if (wrote_contents) {
@@ -2890,12 +2923,11 @@ public:
                             for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name = u"CONTENTS"; s.is_contents = true; break; }
                         }
                     }
-                    if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
+                    refs.undo(stm);
                 }
-                if (it.box) it.box->release();
+                if (it.box) { it.box->release(); it.box = nullptr; }
                 continue;
             }
-            tt::TryBuf payload;
             SIZE_ ext = it.extent;
             if (it.box) {
                 if (it.fmt.cfFormat == 14 /* CF_ENHMETAFILE */ && it.box->med.tymed == 64 && it.box->med.u.hEnhMetaFile) {
@@ -2905,13 +2937,13 @@ public:
                     if (sz) {
                         uint8_t *tmp = (uint8_t *)malloc(sz);
                         if (tmp) {
-                            if (get_wmf(it.box->med.u.hEnhMetaFile, sz, tmp, 8, hdc) == sz) payload.append(tmp, sz);
+                            if (get_wmf(it.box->med.u.hEnhMetaFile, sz, tmp, 8, hdc) == sz) sw->payload.append(tmp, sz);
                             free(tmp);
                         }
                     }
                     if (hdc) api<int (WINAPI *)(HWND, HDC)>("user32", "ReleaseDC")(nullptr, hdc);
                 } else {
-                    extract_med_bytes(it.box->med, payload, ext);
+                    extract_med_bytes(it.box->med, sw->payload, ext);
                 }
             }
             char num[16];
@@ -2922,7 +2954,7 @@ public:
             IStream *probe = nullptr;
             HRESULT phr = E_FAIL;
             { tt::AppCall app; phr = stg->OpenStream(name, nullptr, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, &probe); }
-            if (phr >= 0 && probe && tt_probe_com_iface(probe, 3, true)) { tt::AppCall app; probe->Release(); }
+            if (phr >= 0 && probe) tt::com_release_safe(probe);
             IStream *stm = nullptr;
             HRESULT chr = E_FAIL;
             { tt::AppCall app; chr = stg->CreateStream(name, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &stm); }
@@ -2931,19 +2963,20 @@ public:
                 chr = stg->CreateStream(name, 0x1012, 0, 0, &stm);
             }
             if (chr >= 0 && stm) {
+                refs.hold(stm, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
                 bool wrote = false;
                 if (it.fmt.cfFormat == 0) {
                     uint32_t hdr[5] = { 0u, 4u, it.fmt.dwAspect, (uint32_t)it.fmt.lindex, it.advf };
                     wrote = write_stream_all(stm, hdr, sizeof hdr);
-                } else {
+                } else if (sw->payload.size() <= (size_t)UINT32_MAX) {
                     uint32_t hdr[10] = {
                         0xFFFFFFFFu, (uint32_t)it.fmt.cfFormat,
                         4u,
                         it.fmt.dwAspect, (uint32_t)it.fmt.lindex, it.advf, 0u,
-                        (uint32_t)ext.cx, (uint32_t)ext.cy, (uint32_t)payload.size()
+                        (uint32_t)ext.cx, (uint32_t)ext.cy, (uint32_t)sw->payload.size()
                     };
                     wrote = write_stream_all(stm, hdr, sizeof hdr) &&
-                            (!payload.size() || write_stream_all(stm, payload.data(), payload.size()));
+                            (!sw->payload.size() || write_stream_all(stm, sw->payload.data(), sw->payload.size()));
                 }
                 if (wrote) {
                     tt::ScopedLock l(lock_);
@@ -2951,10 +2984,10 @@ public:
                         for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name.assign((const char16_t *)name); s.is_contents = false; break; }
                     }
                 }
-                if (tt_probe_com_iface(stm, 3, true)) { tt::AppCall app; stm->Release(); }
+                refs.undo(stm);
                 idx++;
             }
-            if (it.box) it.box->release();
+            if (it.box) { it.box->release(); it.box = nullptr; }
         }
         if (fSameAsLoad) {
             tt::ScopedLock l(lock_);
@@ -4875,7 +4908,14 @@ static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAM(IStorage *stg, OLESTREAM_
             if (tt_probe_com_iface(nat, 13, true)) {
                 STATSTG st = {};
                 { tt::AppCall app; nat->Stat(&st, STATFLAG_NONAME); }
-                uint64_t left = (st.cbSize <= 0xFFFFFFFFull) ? st.cbSize : 0;
+                if (st.cbSize > 0xFFFFFFFFull) {
+                    nat_u.end();
+                    { tt::AppCall app; nat->Release(); }
+                    pay_u.end();
+                    delete payload;
+                    return (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */;
+                }
+                uint64_t left = st.cbSize;
                 constexpr size_t kChunk = 65536u;
                 uint8_t *chunk = (uint8_t *)tt_heap_alloc(kChunk, false);
                 if (!chunk) {

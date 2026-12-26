@@ -522,7 +522,7 @@ static void test_h13r18_p2_inst_caps_toctou(void)
     CHECK(pSigBuf && pCreateAsm, "p2_inst_ext exports");
     if (!pSigBuf || !pCreateAsm) return;
 
-    /* 18a: GetFilePatchSignatureByBuffer caps fsize > 256 MiB without OOM/abort */
+    /* 18a: GetFilePatchSignatureByBuffer streams fsize > 256 MiB without artificial cap or OOM/abort (SIB-FCAP-11) */
     ULONG big_sz = 260u * 1024u * 1024u;
     BYTE *big_buf = (BYTE *)VirtualAlloc(NULL, big_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(big_buf != NULL, "VirtualAlloc 260 MiB");
@@ -531,7 +531,7 @@ static void test_h13r18_p2_inst_caps_toctou(void)
         SetLastError(0);
         BOOL ok = pSigBuf(big_buf, big_sz, 0, NULL, 0, NULL, 0, NULL, sizeof(out), out);
         DWORD le = GetLastError();
-        CHECK(!ok && le == ERROR_NOT_ENOUGH_MEMORY, "GetFilePatchSignatureByBuffer 260MiB ok=%d le=%lu", ok, (unsigned long)le);
+        CHECK(ok && le == 0 && strlen(out) == 32, "GetFilePatchSignatureByBuffer 260MiB ok=%d le=%lu sig=%s", ok, (unsigned long)le, out);
         VirtualFree(big_buf, 0, MEM_RELEASE);
     }
 

@@ -4804,25 +4804,34 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         *out_buf = nullptr;
         *out_sz = 0;
         if (total_sz < 16u) return CLDB_E_FILE_CORRUPT_;
+        bool io_err = false;
+        auto safe_read = [&](uint64_t off, void *dst, size_t n) -> bool {
+            if (!read_at(off, dst, n)) { io_err = true; return false; }
+            return true;
+        };
         uint8_t magic[4] = {};
-        if (!read_at(0u, magic, 4u)) return read_err;
+        if (!safe_read(0u, magic, 4u)) return read_err;
         uint64_t md_off = 0, md_sz = total_sz;
         if (tt_rd32_le(magic) != 0x424A5342u) {
             uint32_t cor_rva = 0, cor_sz = 0, lfanew = 0;
             uint16_t nsec = 0, opt_sz = 0;
-            if (!tt_pe_read_dir_at(total_sz, read_at, 14u, &cor_rva, &cor_sz, &lfanew, &nsec, &opt_sz) ||
-                !cor_rva || cor_sz < 16u)
-                return CLDB_E_FILE_CORRUPT_;
+            if (!tt_pe_read_dir_at(total_sz, safe_read, 14u, &cor_rva, &cor_sz, &lfanew, &nsec, &opt_sz))
+                return io_err ? read_err : CLDB_E_FILE_CORRUPT_;
+            if (!cor_rva || cor_sz < 16u) return CLDB_E_FILE_CORRUPT_;
             uint8_t sohdr_raw[4] = {};
             uint64_t opt_off = (uint64_t)lfanew + 24u;
-            uint32_t size_of_headers = (opt_sz >= 64u && read_at(opt_off + 60u, sohdr_raw, 4u)) ? tt_rd32_le(sohdr_raw) : 0u;
+            uint32_t size_of_headers = 0u;
+            if (opt_sz >= 64u) {
+                if (!safe_read(opt_off + 60u, sohdr_raw, 4u)) return read_err;
+                size_of_headers = tt_rd32_le(sohdr_raw);
+            }
             uint64_t sec_off = opt_off + (uint64_t)opt_sz;
             uint64_t sec_bytes = (uint64_t)nsec * 40u;
             if (sec_off > total_sz || sec_bytes > total_sz - sec_off) return CLDB_E_FILE_CORRUPT_;
             std::unique_ptr<uint8_t, decltype(&free)> sec_tbl(sec_bytes ? (uint8_t *)malloc((size_t)sec_bytes) : nullptr, free);
             if (sec_bytes > 0) {
                 if (!sec_tbl) return E_OUTOFMEMORY;
-                if (!read_at(sec_off, sec_tbl.get(), (size_t)sec_bytes)) return read_err;
+                if (!safe_read(sec_off, sec_tbl.get(), (size_t)sec_bytes)) return read_err;
             }
             auto rva_to_off = [&](uint32_t rva, uint32_t need, uint64_t *foff_out) -> bool {
                 if (rva < size_of_headers) {
@@ -4853,11 +4862,14 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
             uint64_t cor_off = 0;
             if (!rva_to_off(cor_rva, 16u, &cor_off)) return CLDB_E_FILE_CORRUPT_;
             uint8_t clr[16] = {};
-            if (!read_at(cor_off, clr, sizeof(clr))) return read_err;
+            if (!safe_read(cor_off, clr, sizeof(clr))) return read_err;
             uint32_t meta_rva = tt_rd32_le(clr + 8u);
             uint32_t meta_sz  = tt_rd32_le(clr + 12u);
             if (!meta_rva || meta_sz < 16u) return CLDB_E_FILE_CORRUPT_;
             if (!rva_to_off(meta_rva, meta_sz, &md_off)) return CLDB_E_FILE_CORRUPT_;
+            uint8_t md_magic[4] = {};
+            if (!safe_read(md_off, md_magic, 4u)) return read_err;
+            if (tt_rd32_le(md_magic) != 0x424A5342u) return CLDB_E_FILE_CORRUPT_;
             md_sz = meta_sz;
         }
         if (md_sz < 16u || md_sz > (uint64_t)SIZE_MAX) return E_OUTOFMEMORY;
@@ -4867,7 +4879,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         while (done < (size_t)md_sz) {
             size_t chunk = (size_t)md_sz - done;
             if (chunk > 65536u) chunk = 65536u;
-            if (!read_at(md_off + (uint64_t)done, buf + done, chunk)) {
+            if (!safe_read(md_off + (uint64_t)done, buf + done, chunk)) {
                 free(buf);
                 return read_err;
             }

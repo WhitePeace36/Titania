@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_fail = 0;
 
@@ -96,6 +97,7 @@ typedef struct {
     LONG refs;
     IMoniker *release_mk;
     void *protect_page;
+    int release_mdata_called;
 } MarshalDropObj;
 
 static HRESULT STDMETHODCALLTYPE md_qi(IMarshal *This, REFIID riid, void **ppv)
@@ -112,10 +114,12 @@ static HRESULT STDMETHODCALLTYPE md_qi(IMarshal *This, REFIID riid, void **ppv)
 }
 static ULONG STDMETHODCALLTYPE md_addref(IMarshal *This) { return (ULONG)InterlockedIncrement(&((MarshalDropObj *)This)->refs); }
 static ULONG STDMETHODCALLTYPE md_release(IMarshal *This) { return (ULONG)InterlockedDecrement(&((MarshalDropObj *)This)->refs); }
+static const GUID CLSID_P132_MDO = { 0x77132001, 0x1440, 0x4444, { 0x99,0x01,0x02,0x03,0x04,0x05,0x06,0x07 } };
+
 static HRESULT STDMETHODCALLTYPE md_get_unmarshal_cls(IMarshal *This, REFIID r, void *pv, DWORD dw, void *pv2, DWORD mf, CLSID *pc)
 {
     (void)This; (void)r; (void)pv; (void)dw; (void)pv2; (void)mf;
-    if (pc) memset(pc, 0, sizeof(*pc));
+    if (pc) *pc = CLSID_P132_MDO;
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE md_get_size_max(IMarshal *This, REFIID r, void *pv, DWORD dw, void *pv2, DWORD mf, DWORD *ps)
@@ -144,7 +148,12 @@ static HRESULT STDMETHODCALLTYPE md_marshal_iface(IMarshal *This, IStream *pstm,
 }
 static HRESULT STDMETHODCALLTYPE md_unmarshal_iface(IMarshal *This, IStream *pstm, REFIID r, void **ppv)
 { (void)This; (void)pstm; (void)r; if (ppv) *ppv = NULL; return E_NOTIMPL; }
-static HRESULT STDMETHODCALLTYPE md_release_data(IMarshal *This, IStream *pstm) { (void)This; (void)pstm; return S_OK; }
+static HRESULT STDMETHODCALLTYPE md_release_data(IMarshal *This, IStream *pstm)
+{
+    (void)pstm;
+    ((MarshalDropObj *)This)->release_mdata_called++;
+    return S_OK;
+}
 static HRESULT STDMETHODCALLTYPE md_disconnect(IMarshal *This, DWORD dw) { (void)This; (void)dw; return S_OK; }
 
 static IMarshalVtbl g_md_vtbl = {
@@ -211,6 +220,28 @@ static IMonikerVtbl g_dr_vtbl = {
     dr_isrun, dr_gettime, dr_inverse, dr_common, dr_relpath, dr_getdisp, dr_parsedisp, dr_issys
 };
 
+typedef struct { IClassFactoryVtbl *lpVtbl; LONG refs; IUnknown *target; } MdoCF;
+static HRESULT STDMETHODCALLTYPE mcf_qi(IClassFactory *T, REFIID r, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IClassFactory)) {
+        InterlockedIncrement(&((MdoCF *)T)->refs);
+        *ppv = T;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE mcf_ar(IClassFactory *T) { return (ULONG)InterlockedIncrement(&((MdoCF *)T)->refs); }
+static ULONG STDMETHODCALLTYPE mcf_rl(IClassFactory *T) { return (ULONG)InterlockedDecrement(&((MdoCF *)T)->refs); }
+static HRESULT STDMETHODCALLTYPE mcf_create(IClassFactory *T, IUnknown *outer, REFIID r, void **ppv)
+{
+    if (outer) return CLASS_E_NOAGGREGATION;
+    return IUnknown_QueryInterface(((MdoCF *)T)->target, r, ppv);
+}
+static HRESULT STDMETHODCALLTYPE mcf_lock(IClassFactory *T, BOOL f) { (void)T;(void)f; return S_OK; }
+static IClassFactoryVtbl g_mdo_cf_vtbl = { mcf_qi, mcf_ar, mcf_rl, mcf_create, mcf_lock };
+
 static void test_h17g3_objref_moniker(void)
 {
     typedef HRESULT (WINAPI *comk_t)(IUnknown *, IMoniker **);
@@ -271,7 +302,11 @@ static void test_h17g3_objref_moniker(void)
         void *out_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         CHECK(out_page != NULL, "VirtualAlloc out_page");
         if (out_page) {
-            MarshalDropObj mdo = { &g_md_vtbl, 1, NULL, NULL };
+            MarshalDropObj mdo = { &g_md_vtbl, 1, NULL, NULL, 0 };
+            /* Register factory so CoReleaseMarshalData resolves CLSID_P132_MDO */
+            DWORD reg_cookie = 0;
+            MdoCF mcf = { &g_mdo_cf_vtbl, 1, (IUnknown *)&mdo };
+            CoRegisterClassObject(&CLSID_P132_MDO, (IUnknown *)&mcf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &reg_cookie);
             IMoniker *mk = NULL;
             HRESULT hr = pCreateObjref((IUnknown *)&mdo, &mk);
             CHECK(hr == S_OK && mk != NULL, "CreateObjrefMoniker for GetDisplayName");
@@ -280,8 +315,10 @@ static void test_h17g3_objref_moniker(void)
                 mdo.protect_page = out_page;
                 hr = IMoniker_GetDisplayName(mk, NULL, NULL, (LPOLESTR *)out_page);
                 CHECK(hr == E_POINTER, "GetDisplayName SelfPin + unwritable out hr=0x%08lx", (unsigned long)hr);
+                CHECK(mdo.release_mdata_called >= 1, "GetDisplayName released marshal data on tt_poke failure (called=%d)", mdo.release_mdata_called);
                 CHECK(mdo.refs == 1, "GetDisplayName refs clean=%ld", (long)mdo.refs);
             }
+            if (reg_cookie) CoRevokeClassObject(reg_cookie);
             VirtualFree(out_page, 0, MEM_RELEASE);
         }
     }
@@ -1246,6 +1283,456 @@ static void test_hr_save_attach_17m(void)
     CHECK(mb.refs == 1 && g_attach_17m.refs == 1, "HrSaveAttachToFile refs clean mb=%ld stm=%ld", (long)mb.refs, (long)g_attach_17m.refs);
 }
 
+/* ============================================================================
+ * 7. R1 Review Regression Pins (#2-#7):
+ *    - #2 DataCache::read_stream_all chunked IStream::Read (<64 KiB, S_OK)
+ *    - #3 DataCache::Save & UpdateCache SEH unwind (zero stm / MedBox leaks)
+ *    - #4 OleConvertIStorageToOLESTREAM >4 GiB \1Ole10Native fails cleanly
+ *    - #6 OpenScopeOnMemory E_POINTER on unreadable PE tail + non-BSJB huge meta_sz
+ *    - #7 IHtmlLoadOptions::SetOption >1 MiB fallible TryBuf round-trip
+ * ============================================================================ */
+
+struct p132_seh_node { volatile DWORD code; };
+#define P132_SEH_CODE 0xE0132440u
+
+#ifdef __x86_64__
+int p132_seh_call(void (*fn)(void *), void *arg, struct p132_seh_node *n);
+extern char p132_seh_land[];
+__asm__(
+    ".text\n"
+    ".globl p132_seh_call\n"
+    ".def p132_seh_call; .scl 2; .type 32; .endef\n"
+    ".seh_proc p132_seh_call\n"
+    "p132_seh_call:\n"
+    "\tsubq $56, %rsp\n"
+    "\t.seh_stackalloc 56\n"
+    "\t.seh_endprologue\n"
+    "\t.seh_handler p132_seh_handler, @except, @unwind\n"
+    "\tmovq %r8, 32(%rsp)\n"
+    "\tmovq %rcx, %rax\n"
+    "\tmovq %rdx, %rcx\n"
+    "\tcall *%rax\n"
+    "\txorl %eax, %eax\n"
+    ".globl p132_seh_land\n"
+    "p132_seh_land:\n"
+    "\taddq $56, %rsp\n"
+    "\tretq\n"
+    ".seh_endproc\n");
+
+__attribute__((used))
+EXCEPTION_DISPOSITION p132_seh_handler(EXCEPTION_RECORD *r, void *frame, CONTEXT *c, DISPATCHER_CONTEXT *d)
+{
+    struct p132_seh_node *n = *(struct p132_seh_node **)((char *)frame + 32);
+    if (r->ExceptionFlags & 0x66) return ExceptionContinueSearch;
+    n->code = r->ExceptionCode;
+    RtlUnwindEx(frame, p132_seh_land, r, (void *)1, c, d->HistoryTable);
+    return ExceptionContinueSearch;
+}
+#else
+struct p132_seh_frame32 {
+    struct p132_seh_frame32 *prev;
+    void *handler;
+    struct p132_seh_node *n;
+    jmp_buf jb;
+};
+static EXCEPTION_DISPOSITION __cdecl p132_seh_handler(EXCEPTION_RECORD *r, struct p132_seh_frame32 *f, CONTEXT *c, void *d)
+{
+    (void)c; (void)d;
+    if (r->ExceptionFlags & 6) return ExceptionContinueSearch;
+    f->n->code = r->ExceptionCode;
+    RtlUnwind(f, NULL, r, 0);
+    longjmp(f->jb, 1);
+}
+static __attribute__((noinline)) int p132_seh_call(void (*fn)(void *), void *arg, struct p132_seh_node *n)
+{
+    volatile int caught = 0;
+    volatile struct p132_seh_frame32 f;
+    f.prev = (struct p132_seh_frame32 *)(uintptr_t)__readfsdword(0);
+    f.handler = (void *)p132_seh_handler;
+    f.n = n;
+    __writefsdword(0, (DWORD)(uintptr_t)&f);
+    if (!setjmp(*(jmp_buf *)&f.jb)) fn(arg);
+    else caught = 1;
+    __writefsdword(0, (DWORD)(uintptr_t)f.prev);
+    return caught;
+}
+#endif
+
+/* Chunked IStream (returns <=16 bytes per S_OK read) + optional SEH on Write */
+typedef struct {
+    IStreamVtbl *lpVtbl;
+    LONG refs;
+    const BYTE *data;
+    size_t size;
+    size_t pos;
+    int throw_on_write;
+    ULONGLONG fake_stat_sz;
+} ChunkSehStream;
+
+static HRESULT STDMETHODCALLTYPE css_qi(IStream *T, REFIID r, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_ISequentialStream) || IsEqualIID(r, &IID_IStream)) {
+        InterlockedIncrement(&((ChunkSehStream *)T)->refs);
+        *ppv = T;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE css_ar(IStream *T) { return (ULONG)InterlockedIncrement(&((ChunkSehStream *)T)->refs); }
+static ULONG STDMETHODCALLTYPE css_rl(IStream *T) { return (ULONG)InterlockedDecrement(&((ChunkSehStream *)T)->refs); }
+static HRESULT STDMETHODCALLTYPE css_read(IStream *T, void *pv, ULONG cb, ULONG *got)
+{
+    ChunkSehStream *self = (ChunkSehStream *)T;
+    if (got) *got = 0;
+    if (self->pos >= self->size) return S_FALSE;
+    size_t rem = self->size - self->pos;
+    ULONG take = cb < 16u ? cb : 16u;
+    if (take > rem) take = (ULONG)rem;
+    memcpy(pv, self->data + self->pos, take);
+    self->pos += take;
+    if (got) *got = take;
+    return S_OK; /* Deliberately return S_OK with <cb bytes to test chunked reading! */
+}
+static HRESULT STDMETHODCALLTYPE css_write(IStream *T, const void *pv, ULONG cb, ULONG *put)
+{
+    ChunkSehStream *self = (ChunkSehStream *)T;
+    (void)pv;
+    if (self->throw_on_write) RaiseException(P132_SEH_CODE, 0, 0, NULL);
+    if (put) *put = cb;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE css_stat(IStream *T, STATSTG *ps, DWORD f)
+{
+    ChunkSehStream *self = (ChunkSehStream *)T;
+    (void)f;
+    if (!ps) return E_POINTER;
+    memset(ps, 0, sizeof(*ps));
+    ps->type = STGTY_STREAM;
+    ps->cbSize.QuadPart = self->fake_stat_sz ? self->fake_stat_sz : (ULONGLONG)self->size;
+    return S_OK;
+}
+static IStreamVtbl g_css_vtbl = {
+    css_qi, css_ar, css_rl, css_read, css_write, bcs_seek,
+    bcs_setsize, bcs_copyto, bcs_commit, bcs_revert, bcs_lock, bcs_unlock, css_stat, bcs_clone
+};
+
+typedef struct {
+    IStorageVtbl *lpVtbl;
+    LONG refs;
+    ChunkSehStream *stm;
+    GuardEnumStg *en;
+} R1Stg;
+
+static HRESULT STDMETHODCALLTYPE r1s_qi(IStorage *T, REFIID r, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IStorage)) {
+        InterlockedIncrement(&((R1Stg *)T)->refs);
+        *ppv = T;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE r1s_ar(IStorage *T) { return (ULONG)InterlockedIncrement(&((R1Stg *)T)->refs); }
+static ULONG STDMETHODCALLTYPE r1s_rl(IStorage *T) { return (ULONG)InterlockedDecrement(&((R1Stg *)T)->refs); }
+static HRESULT STDMETHODCALLTYPE r1s_cstm(IStorage *T, const OLECHAR *n, DWORD m, DWORD r1, DWORD r2, IStream **o)
+{
+    R1Stg *self = (R1Stg *)T;
+    (void)n;(void)m;(void)r1;(void)r2;
+    if (!o || !self->stm) return E_NOTIMPL;
+    InterlockedIncrement(&self->stm->refs);
+    *o = (IStream *)self->stm;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE r1s_ostm(IStorage *T, const OLECHAR *n, void *r1, DWORD m, DWORD r2, IStream **o)
+{
+    R1Stg *self = (R1Stg *)T;
+    (void)r1;(void)m;(void)r2;
+    if (!o || !self->stm) return STG_E_FILENOTFOUND;
+    if (n && (n[0] == 2 || n[0] == 1)) {
+        self->stm->pos = 0;
+        InterlockedIncrement(&self->stm->refs);
+        *o = (IStream *)self->stm;
+        return S_OK;
+    }
+    return STG_E_FILENOTFOUND;
+}
+static HRESULT STDMETHODCALLTYPE r1s_enum(IStorage *T, DWORD r1, void *r2, DWORD r3, IEnumSTATSTG **pp)
+{
+    R1Stg *self = (R1Stg *)T;
+    (void)r1;(void)r2;(void)r3;
+    if (!pp || !self->en) return E_NOTIMPL;
+    InterlockedIncrement(&self->en->refs);
+    *pp = (IEnumSTATSTG *)self->en;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE r1s_stat(IStorage *T, STATSTG *ps, DWORD f)
+{
+    (void)T; (void)f;
+    if (ps) memset(ps, 0, sizeof(*ps));
+    return S_OK;
+}
+static IStorageVtbl g_r1s_vtbl = {
+    r1s_qi, r1s_ar, r1s_rl, r1s_cstm, r1s_ostm, ds_cstg, ds_ostg, ds_copyto, ds_move,
+    ds_commit, ds_revert, r1s_enum, ds_destroy, ds_rename, ds_settimes, ds_setcls, ds_setstate, r1s_stat
+};
+
+typedef struct { IPersistStorage *ps; IStorage *stg; } SaveSehArg;
+static void call_ps_save(void *arg)
+{
+    SaveSehArg *a = (SaveSehArg *)arg;
+    IPersistStorage_Save(a->ps, a->stg, FALSE);
+}
+
+typedef struct {
+    IDataObjectVtbl *lpVtbl;
+    LONG refs;
+    int call_no;
+} ThrowDataObj;
+
+static HRESULT STDMETHODCALLTYPE tdo_qi(IDataObject *T, REFIID r, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDataObject)) {
+        InterlockedIncrement(&((ThrowDataObj *)T)->refs);
+        *ppv = T;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE tdo_ar(IDataObject *T) { return (ULONG)InterlockedIncrement(&((ThrowDataObj *)T)->refs); }
+static ULONG STDMETHODCALLTYPE tdo_rl(IDataObject *T) { return (ULONG)InterlockedDecrement(&((ThrowDataObj *)T)->refs); }
+static HRESULT STDMETHODCALLTYPE tdo_getdata(IDataObject *T, FORMATETC *f, STGMEDIUM *m)
+{
+    ThrowDataObj *self = (ThrowDataObj *)T;
+    (void)f;
+    self->call_no++;
+    if (self->call_no == 1) {
+        HGLOBAL hg = GlobalAlloc(GHND, 16);
+        m->tymed = TYMED_HGLOBAL;
+        m->hGlobal = hg;
+        m->pUnkForRelease = NULL;
+        return S_OK;
+    }
+    RaiseException(P132_SEH_CODE, 0, 0, NULL);
+    return E_FAIL;
+}
+static IDataObjectVtbl g_tdo_vtbl = {
+    tdo_qi, tdo_ar, tdo_rl, tdo_getdata, bcdo_getdatahere, bcdo_qgd,
+    bcdo_canon, bcdo_setdata, bcdo_enum, bcdo_dadv, bcdo_dunadv, bcdo_edadv
+};
+
+typedef struct { IOleCache2 *cache; IDataObject *dobj; } UpdSehArg;
+static void call_update_cache(void *arg)
+{
+    UpdSehArg *a = (UpdSehArg *)arg;
+    IOleCache2_UpdateCache(a->cache, a->dobj, UPDFCACHE_ALL, NULL);
+}
+
+static DWORD WINAPI dummy_olestm_put(void *s, const void *b, DWORD n) { (void)s; (void)b; return n; }
+
+static void test_r1_review_pins(void)
+{
+    /* Pin #2: DataCache::Load chunked IStream::Read (<64 KiB S_OK chunks) */
+    {
+        BYTE pres[40 + 128];
+        memset(pres, 0, sizeof(pres));
+        uint32_t hdr[10] = { 0xFFFFFFFFu, CF_TEXT, 4u, DVASPECT_CONTENT, (uint32_t)-1, 0u, 0u, 100u, 100u, 128u };
+        memcpy(pres, hdr, 40);
+        for (int i = 0; i < 128; i++) pres[40 + i] = (BYTE)('A' + (i % 26));
+        WCHAR pres_name[16] = { 2, 'O', 'l', 'e', 'P', 'r', 'e', 's', '0', '0', '0', 0 };
+        WCHAR *co_nm = (WCHAR *)CoTaskMemAlloc(sizeof(pres_name));
+        memcpy(co_nm, pres_name, sizeof(pres_name));
+        ChunkSehStream cstm = { &g_css_vtbl, 1, pres, sizeof(pres), 0, 0, 0 };
+        GuardEnumStg en = { &g_ge_vtbl, 1, 0, co_nm };
+        R1Stg stg = { &g_r1s_vtbl, 1, &cstm, &en };
+
+        IPersistStorage *ps = NULL;
+        CHECK(CreateDataCache(NULL, &CLSID_NULL, &IID_IPersistStorage, (void **)&ps) == S_OK && ps, "R1#2 CreateDataCache");
+        if (ps) {
+            CHECK(IPersistStorage_Load(ps, (IStorage *)&stg) == S_OK, "R1#2 Load chunked pres");
+            IDataObject *dobj = NULL;
+            CHECK(IPersistStorage_QueryInterface(ps, &IID_IDataObject, (void **)&dobj) == S_OK && dobj, "R1#2 QI IDataObject");
+            if (dobj) {
+                FORMATETC f = { CF_TEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+                STGMEDIUM m; memset(&m, 0, sizeof(m));
+                HRESULT hr = IDataObject_GetData(dobj, &f, &m);
+                CHECK(hr == S_OK && m.tymed == TYMED_HGLOBAL && m.hGlobal && GlobalSize(m.hGlobal) >= 128,
+                      "R1#2 chunked GetData hr=0x%08lx sz=%lu", (unsigned long)hr, m.hGlobal ? (unsigned long)GlobalSize(m.hGlobal) : 0ul);
+                if (hr == S_OK && m.hGlobal) {
+                    BYTE *p = (BYTE *)GlobalLock(m.hGlobal);
+                    CHECK(p && p[0] == 'A' && p[127] == (BYTE)('A' + (127 % 26)), "R1#2 full 128B chunked payload intact");
+                    if (p) GlobalUnlock(m.hGlobal);
+                    ReleaseStgMedium(&m);
+                }
+                IDataObject_Release(dobj);
+            }
+            IPersistStorage_Release(ps);
+            CHECK(cstm.refs == 1 && stg.refs == 1, "R1#2 refs clean stm=%ld stg=%ld", (long)cstm.refs, (long)stg.refs);
+        }
+    }
+
+    /* Pin #3: DataCache::Save & UpdateCache SEH unwind clean up stm and MedBox refs */
+    {
+        IOleCache2 *cache = NULL;
+        CHECK(CreateDataCache(NULL, &CLSID_NULL, &IID_IOleCache2, (void **)&cache) == S_OK && cache, "R1#3 CreateDataCache");
+        if (cache) {
+            FORMATETC f1 = { CF_TEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            FORMATETC f2 = { CF_UNICODETEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            DWORD c1 = 0, c2 = 0;
+            CHECK(SUCCEEDED(IOleCache2_Cache(cache, &f1, 0, &c1)), "R1#3 Cache f1");
+            CHECK(SUCCEEDED(IOleCache2_Cache(cache, &f2, 0, &c2)), "R1#3 Cache f2");
+
+            ObjrefTestUnk rel_unk = { &g_ot_unk_vtbl, 1, NULL, 0, 0 };
+            HGLOBAL hg = GlobalAlloc(GHND, 16);
+            STGMEDIUM m; memset(&m, 0, sizeof(m));
+            m.tymed = TYMED_HGLOBAL; m.hGlobal = hg; m.pUnkForRelease = (IUnknown *)&rel_unk;
+            InterlockedIncrement(&rel_unk.refs); /* ownership transferred to cache */
+            CHECK(IOleCache2_SetData(cache, &f1, &m, TRUE) == S_OK, "R1#3 SetData f1");
+
+            /* Save throws SEH during stm->Write -> stm and MedBox must be released */
+            IPersistStorage *ps = NULL;
+            if (IOleCache2_QueryInterface(cache, &IID_IPersistStorage, (void **)&ps) == S_OK && ps) {
+                ChunkSehStream wstm = { &g_css_vtbl, 1, NULL, 0, 0, 1, 0 };
+                R1Stg sstg = { &g_r1s_vtbl, 1, &wstm, NULL };
+                SaveSehArg sa = { ps, (IStorage *)&sstg };
+                struct p132_seh_node sn = { 0 };
+                int caught = p132_seh_call(call_ps_save, &sa, &sn);
+                CHECK(caught && sn.code == P132_SEH_CODE, "R1#3 Save SEH caught=%d code=0x%08lx", caught, (unsigned long)sn.code);
+                CHECK(wstm.refs == 1, "R1#3 Save SEH released stm (refs=%ld)", (long)wstm.refs);
+                IPersistStorage_Release(ps);
+            }
+
+            /* UpdateCache replaces f1 (pushing old MedBox to drops) then throws SEH on f2 -> drops released! */
+            ThrowDataObj tdo = { &g_tdo_vtbl, 1, 0 };
+            UpdSehArg ua = { cache, (IDataObject *)&tdo };
+            struct p132_seh_node sn2 = { 0 };
+            int caught2 = p132_seh_call(call_update_cache, &ua, &sn2);
+            CHECK(caught2 && sn2.code == P132_SEH_CODE, "R1#3 UpdateCache SEH caught=%d code=0x%08lx", caught2, (unsigned long)sn2.code);
+            CHECK(rel_unk.refs == 1, "R1#3 UpdateCache SEH released old MedBox pUnkForRelease (refs=%ld)", (long)rel_unk.refs);
+
+            IOleCache2_Release(cache);
+            GlobalFree(hg);
+        }
+    }
+
+    /* Pin #4: OleConvertIStorageToOLESTREAM >4 GiB \1Ole10Native returns STG_E_MEDIUMFULL */
+    {
+        struct { DWORD (WINAPI *Get)(void *, void *, DWORD); DWORD (WINAPI *Put)(void *, const void *, DWORD); } vtbl = { NULL, dummy_olestm_put };
+        struct { void *lpstbl; } os = { &vtbl };
+        ChunkSehStream huge_nat = { &g_css_vtbl, 1, NULL, 0, 0, 0, 5ULL * 1024ULL * 1024ULL * 1024ULL };
+        R1Stg stg = { &g_r1s_vtbl, 1, &huge_nat, NULL };
+        HRESULT hr = OleConvertIStorageToOLESTREAM((IStorage *)&stg, (OLESTREAM *)&os);
+        CHECK(hr == STG_E_MEDIUMFULL, "R1#4 OleConvertIStorageToOLESTREAM(>4GiB) hr=0x%08lx", (unsigned long)hr);
+        CHECK(huge_nat.refs == 1, "R1#4 huge_nat released refs=%ld", (long)huge_nat.refs);
+    }
+
+    /* Pin #6: OpenScopeOnMemory E_POINTER on unreadable PE tail + non-BSJB huge meta_sz */
+    {
+        HMODULE hrm = LoadLibraryA("rometadata.dll");
+        typedef HRESULT (WINAPI *mdgd_t)(REFCLSID, REFIID, void **);
+        mdgd_t mdgd = hrm ? (mdgd_t)GetProcAddress(hrm, "MetaDataGetDispenser") : NULL;
+        static const GUID CLSID_CMD = { 0xE5CB7A31, 0x7512, 0x11D2, { 0x89,0xCE,0x00,0x80,0xC7,0x92,0xE5,0xD8 } };
+        static const GUID IID_MDDEx = { 0x31BCFCE2, 0xDAFB, 0x11D2, { 0x9F,0x81,0x00,0xC0,0x4F,0x79,0xA0,0xA3 } };
+        static const GUID IID_MDImp = { 0x7DAC8207, 0xD3AE, 0x4C75, { 0x9B,0x67,0x92,0x80,0x1A,0x49,0x7D,0x44 } };
+        typedef struct {
+            HRESULT (STDMETHODCALLTYPE *QueryInterface)(void *, REFIID, void **);
+            ULONG   (STDMETHODCALLTYPE *AddRef)(void *);
+            ULONG   (STDMETHODCALLTYPE *Release)(void *);
+            HRESULT (STDMETHODCALLTYPE *DefineScope)(void *, REFCLSID, DWORD, REFIID, IUnknown **);
+            HRESULT (STDMETHODCALLTYPE *OpenScope)(void *, const WCHAR *, DWORD, REFIID, IUnknown **);
+            HRESULT (STDMETHODCALLTYPE *OpenScopeOnMemory)(void *, const void *, ULONG, DWORD, REFIID, IUnknown **);
+        } IMDDVtbl;
+        IUnknown *disp = NULL;
+        if (mdgd && mdgd(&CLSID_CMD, &IID_MDDEx, (void **)&disp) == S_OK && disp) {
+            IMDDVtbl *dv = *(IMDDVtbl **)disp;
+            BYTE *two = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (two) {
+                memset(two, 0, 4096);
+                two[0] = 'M'; two[1] = 'Z';
+                uint32_t lf = 0x1000u; memcpy(two + 0x3C, &lf, 4);
+                DWORD oldp = 0;
+                VirtualProtect(two + 4096, 4096, PAGE_NOACCESS, &oldp);
+                IUnknown *imp = NULL;
+                HRESULT hr = dv->OpenScopeOnMemory(disp, two, 8192, 0, &IID_MDImp, &imp);
+                CHECK(hr == E_POINTER && imp == NULL, "R1#6 OpenScopeOnMemory unreadable PE tail hr=0x%08lx", (unsigned long)hr);
+                VirtualFree(two, 0, MEM_RELEASE);
+            }
+            /* Non-BSJB huge meta_sz in a sparse PE -> immediate CLDB_E_FILE_CORRUPT (no 2 GiB malloc) */
+            WCHAR tdir[MAX_PATH], bad_pe[MAX_PATH];
+            GetTempPathW(MAX_PATH, tdir);
+            swprintf(bad_pe, MAX_PATH, L"%sp132_badmd_%lu.dll", tdir, (unsigned long)GetCurrentProcessId());
+            BYTE pe_hdr[512]; memset(pe_hdr, 0, sizeof(pe_hdr));
+            pe_hdr[0] = 'M'; pe_hdr[1] = 'Z';
+            uint32_t lfanew = 0x80; memcpy(pe_hdr + 0x3C, &lfanew, 4);
+            memcpy(pe_hdr + 0x80, "PE\0\0", 4);
+            uint16_t mach = 0x014C, nsec = 1, opt_sz = 224, magic = 0x010B;
+            memcpy(pe_hdr + 0x84, &mach, 2); memcpy(pe_hdr + 0x86, &nsec, 2);
+            memcpy(pe_hdr + 0x94, &opt_sz, 2); memcpy(pe_hdr + 0x98, &magic, 2);
+            uint32_t sohdr = 0x200, ndirs = 16, clr_rva = 0x2000u, clr_sz = 72u;
+            memcpy(pe_hdr + 0x98 + 60, &sohdr, 4); memcpy(pe_hdr + 0x98 + 92, &ndirs, 4);
+            memcpy(pe_hdr + 0x98 + 96 + 14 * 8, &clr_rva, 4); memcpy(pe_hdr + 0x98 + 96 + 14 * 8 + 4, &clr_sz, 4);
+            uint32_t s_va = 0x2000u, s_raw = 0x200u, s_sz = 0x7F000000u;
+            BYTE *sh = pe_hdr + 0x98 + 224;
+            memcpy(sh, ".text\0\0\0", 8);
+            memcpy(sh + 8, &s_sz, 4); memcpy(sh + 12, &s_va, 4);
+            memcpy(sh + 16, &s_sz, 4); memcpy(sh + 20, &s_raw, 4);
+            BYTE clr[256]; memset(clr, 0, sizeof(clr));
+            uint32_t cb_clr = 72, md_rva = 0x2080u, md_sz = 0x7E000000u;
+            memcpy(clr, &cb_clr, 4); memcpy(clr + 8, &md_rva, 4); memcpy(clr + 12, &md_sz, 4);
+            memcpy(clr + 0x80, "NOPE", 4);
+            HANDLE hf = CreateFileW(bad_pe, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD wr = 0;
+                WriteFile(hf, pe_hdr, sizeof(pe_hdr), &wr, NULL);
+                WriteFile(hf, clr, sizeof(clr), &wr, NULL);
+                LARGE_INTEGER eof; eof.QuadPart = 0x7F001000LL;
+                SetFilePointerEx(hf, eof, NULL, FILE_BEGIN);
+                SetEndOfFile(hf);
+                CloseHandle(hf);
+                IUnknown *imp = NULL;
+                HRESULT hr = dv->OpenScope(disp, bad_pe, 0, &IID_MDImp, &imp);
+                CHECK(hr == (HRESULT)0x8013110Eu && imp == NULL, "R1#6 non-BSJB huge meta_sz hr=0x%08lx", (unsigned long)hr);
+            }
+            delete_temp_file_w(bad_pe);
+            IUnknown_Release(disp);
+        }
+    }
+
+    /* Pin #7: IHtmlLoadOptions::SetOption > 1 MiB (2 MiB fallible TryBuf round-trip) */
+    {
+        static const GUID kCLSID_HTMLLoadOptions = { 0x18845040, 0x0FA5, 0x11D1, { 0xBA,0x19,0x00,0xC0,0x4F,0xD9,0x12,0xD0 } };
+        static const GUID kIID_IHtmlLoadOptions  = { 0xA71A0808, 0x0F88, 0x11D1, { 0xBA,0x19,0x00,0xC0,0x4F,0xD9,0x12,0xD0 } };
+        IUnknown *lo = NULL;
+        HRESULT hr = CoCreateInstance(&kCLSID_HTMLLoadOptions, NULL, CLSCTX_INPROC_SERVER, &kIID_IHtmlLoadOptions, (void **)&lo);
+        CHECK(hr == S_OK && lo != NULL, "R1#7 CoCreateInstance HTMLLoadOptions hr=0x%08lx", (unsigned long)hr);
+        if (lo) {
+            typedef HRESULT (STDMETHODCALLTYPE *qopt_t)(void *, DWORD, void *, ULONG *);
+            typedef HRESULT (STDMETHODCALLTYPE *sopt_t)(void *, DWORD, void *, ULONG);
+            void **vt = *(void ***)lo;
+            const ULONG sz = 2u * 1024u * 1024u;
+            BYTE *src = (BYTE *)VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            BYTE *dst = (BYTE *)VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (src && dst) {
+                src[0] = 0x3C; src[sz - 1] = 0xC3;
+                hr = ((sopt_t)vt[4])(lo, 99u, src, sz);
+                CHECK(hr == S_OK, "R1#7 SetOption(2MiB) hr=0x%08lx", (unsigned long)hr);
+                ULONG got = sz;
+                hr = ((qopt_t)vt[3])(lo, 99u, dst, &got);
+                CHECK(hr == S_OK && got == sz && dst[0] == 0x3C && dst[sz - 1] == 0xC3,
+                      "R1#7 QueryOption(2MiB) hr=0x%08lx got=%lu", (unsigned long)hr, (unsigned long)got);
+            }
+            if (src) VirtualFree(src, 0, MEM_RELEASE);
+            if (dst) VirtualFree(dst, 0, MEM_RELEASE);
+            IUnknown_Release(lo);
+        }
+    }
+}
+
 int main(void)
 {
     HRESULT hr = OleInitialize(NULL);
@@ -1258,6 +1745,7 @@ int main(void)
     test_sib_fcap8_openscope();
     test_h17h9_mshtml_and_attach();
     test_hr_save_attach_17m();
+    test_r1_review_pins();
 
     OleUninitialize();
     if (g_fail) {
