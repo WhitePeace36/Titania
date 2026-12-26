@@ -204,13 +204,16 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
         /* the program's stream from its start up to its size (Stat), never a Read at its end (the Guild Wars 2 crash
          * class: bug, 4 KiB reads until one returned nothing); without a size, until a Read returns nothing. As Wine,
          * the program's position is put back; a stream that cannot seek is read from where it is to its size */
-        constexpr size_t MAX_CLIP_STREAM = 64u << 20;
         IStream_ *s = (IStream_ *)m.h;
         if (!tt_probe_com_slots(s, { 3 })) break;
         auto *buf = new (std::nothrow) tt::TryBuf();
         if (!buf) break;
         tt::UnwindUndo buf_u(buf, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, false);
-        uint8_t tmp[4096]; ULONG got = 0;
+        constexpr size_t kChunk = 65536u;
+        uint8_t *tmp = (uint8_t *)tt_heap_alloc(kChunk, false);
+        if (!tmp) { buf_u.end(); delete buf; break; }
+        tt::UnwindUndo tmp_u(tmp, tt_heap_free, false);
+        ULONG got = 0;
         STATSTG_ st = {};
         uint64_t left = ~0ull;
         if (tt_probe_com_slots(s, { 12 })) {
@@ -227,16 +230,18 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
         }
         bool ok = true;
         while (left) {
-            ULONG want = left < sizeof tmp ? (ULONG)left : (ULONG)sizeof tmp;
+            ULONG want = left < kChunk ? (ULONG)left : (ULONG)kChunk;
             got = 0;
             HRESULT rhr;
             { tt::AppCall app; rhr = s->Read(tmp, want, &got); }
             if (rhr < 0 || !got) break;
             if (got > want) got = want;
-            if (got > MAX_CLIP_STREAM - buf->size() || !buf->append(tmp, got)) { ok = false; break; }
+            if (!buf->append(tmp, got)) { ok = false; break; }
             if (left != ~0ull) left -= got;
         }
         if (have_old) { tt::AppCall app; s->Seek((int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr); }
+        tmp_u.end();
+        tt_heap_free(tmp);
         if (ok) {
             h = tt_GlobalAlloc(0x0042, buf->size() ? buf->size() : 1);
             if (h) {

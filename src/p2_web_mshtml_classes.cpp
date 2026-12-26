@@ -31,6 +31,7 @@
 #include "util/io_threads.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/peek_len.h"
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -125,9 +126,6 @@ constexpr ULONG IMGLOAD_COMPLETE_m  = 0x01000000u;
 constexpr ULONG IMGBITS_TOTAL_m     = 0x08000000u;
 
 constexpr size_t MAX_WEB_CHARS = 0x10000;   /* 64 Ki WCHARs */
-constexpr size_t MAX_OPT_BYTES = 0x100000;  /* 1 MiB */
-constexpr size_t MAX_DOC_BYTES = 0x400000;  /* 4 MiB */
-constexpr size_t MAX_DOC_CHARS = MAX_DOC_BYTES / 2;   /* one document.write */
 
 inline bool ok_hr(HRESULT hr) { return hr >= 0; }
 inline bool err_hr(HRESULT hr) { return hr < 0; }
@@ -1066,7 +1064,6 @@ struct MonProtSink final : IInternetProtocolSink_m {
     HRESULT WINAPI ReportProgress(ULONG, const WCHAR *) override { return S_OK; }
     HRESULT WINAPI ReportData(DWORD, ULONG, ULONG) override
     {
-        static constexpr size_t kMaxMonBody = 16u * 1024u * 1024u;
         struct ReadGuard { MonProtSink *sink; pid_t tid; };
         auto *rg = new (std::nothrow) ReadGuard{ this, tt_current()->tid };
         if (!rg) return E_OUTOFMEMORY;
@@ -1095,21 +1092,25 @@ struct MonProtSink final : IInternetProtocolSink_m {
         pthread_mutex_unlock(&mu_);
         if (!p) { delete rg; return S_OK; }
         if (probe_com_obj(p, 14)) {
-            char buf[4096];
-            for (int i = 0; i < 256; i++) {
-                ULONG got = 0;
-                HRESULT rhr;
-                { tt::AppCall app; rhr = p->Read(buf, sizeof(buf), &got); }
-                if (got > sizeof(buf)) got = sizeof(buf);
-                if (got > 0) {
-                    pthread_mutex_lock(&mu_);
-                    if (body_.size() < kMaxMonBody) {
-                        size_t take = std::min<size_t>(got, kMaxMonBody - body_.size());
-                        body_.append(buf, take);
+            struct MonReadScratch { ULONG got; char buf[65536]; };
+            auto *sc = static_cast<MonReadScratch *>(tt_heap_alloc(sizeof(MonReadScratch), false));
+            if (sc) {
+                tt::UnwindUndo sc_u(sc, tt_heap_free, false);
+                for (;;) {
+                    sc->got = 0;
+                    HRESULT rhr;
+                    { tt::AppCall app; rhr = p->Read(sc->buf, sizeof(sc->buf), &sc->got); }
+                    ULONG got = sc->got;
+                    if (got > sizeof(sc->buf)) got = sizeof(sc->buf);
+                    if (got > 0) {
+                        pthread_mutex_lock(&mu_);
+                        body_.append(sc->buf, got);
+                        pthread_mutex_unlock(&mu_);
                     }
-                    pthread_mutex_unlock(&mu_);
+                    if (rhr != S_OK || got == 0) break;
                 }
-                if (rhr != S_OK || got == 0) break;
+                sc_u.end();
+                tt_heap_free(sc);
             }
         }
         pthread_mutex_lock(&mu_);
@@ -1466,10 +1467,27 @@ struct IHTMLPopup_m : IDispatch {
 
 /* ================================================================== HTML parsing helpers */
 
-/* a string of document.write; one over the limit is cut there */
+/* a string of document.write (unbounded; fault-safe) */
 static bool read_written(BSTR b, std::u16string &out)
 {
-    return read_wstr((const WCHAR *)b, out, MAX_DOC_CHARS) || tt_read_guest_wstr_n((const WCHAR *)b, MAX_DOC_CHARS, out, MAX_DOC_CHARS);
+    out.clear();
+    if (!b) return false;
+    size_t len = 0;
+    if (!tt_peek_len((const WCHAR *)b, &len)) return false;
+    if (!len) return true;
+    size_t bytes = 0;
+    if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
+    tt::TryBuf tmp;
+    size_t off = 0;
+    WCHAR chunk[4096];
+    while (off < len) {
+        size_t take = std::min<size_t>(len - off, 4096u);
+        if (!tt_peek_copy(chunk, (const WCHAR *)b + off, take * sizeof(WCHAR))) return false;
+        if (!tmp.append(chunk, take * sizeof(WCHAR))) return false;
+        off += take;
+    }
+    out.assign((const char16_t *)tmp.data(), len);
+    return true;
 }
 
 static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
@@ -1481,7 +1499,6 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
     ULONG count = snap.rgsabound[0].cElements;
     if (count == 0) return S_OK;
     if (!snap.pvData) return E_INVALIDARG;
-    if (count > 4096) count = 4096;
     size_t total_bytes = 0;
     if (!tt::checked_mul((size_t)count, (size_t)snap.cbElements, &total_bytes)) return E_INVALIDARG;
     if (!tt_mem_readable(snap.pvData, total_bytes)) return E_POINTER;
@@ -1492,7 +1509,7 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
                          (((snap.fFeatures & FADF_BSTR) != 0) || (snap.cbElements == sizeof(BSTR)));
     if (!is_variant && !is_bstr) return E_INVALIDARG;
 
-    for (ULONG i = 0; i < count && accum.size() < MAX_DOC_CHARS; i++) {
+    for (ULONG i = 0; i < count; i++) {
         if (is_variant) {
             VARIANT v;
             memcpy(&v, (const uint8_t *)snap.pvData + (size_t)i * snap.cbElements, sizeof(VARIANT));
@@ -1679,7 +1696,7 @@ static bool load_res_url_bytes(const std::u16string &url, std::vector<uint8_t> &
         DWORD sz = sr(hm, hrsrc);
         HANDLE hmem = lr(hm, hrsrc);
         void *ptr = hmem ? lkr(hmem) : nullptr;
-        if (ptr && sz > 0 && sz <= MAX_DOC_BYTES) {
+        if (ptr && sz > 0) {
             out.assign((const uint8_t *)ptr, (const uint8_t *)ptr + sz);
             ok = true;
         }
@@ -2018,21 +2035,29 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
             UnwindHostPinM pin(&o_->host_bridge_);
-            std::vector<uint8_t> raw;
-            uint8_t chunk[4096];
-            while (raw.size() < MAX_DOC_BYTES) {
-                ULONG got = 0;
+            struct LoadScratch { ULONG got; uint8_t chunk[65536]; };
+            tt::CallRefs refs;
+            auto *raw = new (std::nothrow) tt::TryBuf();
+            if (!raw) return E_OUTOFMEMORY;
+            refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+            auto *sc = static_cast<LoadScratch *>(tt_heap_alloc(sizeof(LoadScratch), false));
+            if (!sc) return E_OUTOFMEMORY;
+            refs.hold(sc, tt_heap_free);
+            for (;;) {
+                ULONG want = raw->size() == 0 ? 4096u : (ULONG)sizeof(sc->chunk);
+                sc->got = 0;
                 HRESULT hr;
-                { tt::AppCall app; hr = pStm->Read(chunk, sizeof chunk, &got); }
+                { tt::AppCall app; hr = pStm->Read(sc->chunk, want, &sc->got); }
                 if (err_hr(hr)) return hr;
+                ULONG got = sc->got;
                 if (got == 0) break;
-                if (got > sizeof chunk) return E_FAIL;
-                size_t remain = MAX_DOC_BYTES - raw.size();
-                size_t take = (got < remain) ? (size_t)got : remain;
-                raw.insert(raw.end(), chunk, chunk + take);
+                if (got > want) return E_FAIL;
+                if (!raw->append(sc->chunk, got)) return E_OUTOFMEMORY;
                 if (hr == S_FALSE) break;
             }
-            std::u16string html = tt_mshtml::tt_mshtml_decode_html(std::string((const char *)raw.data(), raw.size()));
+            refs.undo(sc);
+            std::u16string html = tt_mshtml::tt_mshtml_decode_html(std::string((const char *)raw->data(), raw->size()));
+            refs.undo(raw);
             o_->ensure_about_blank_moniker();
             o_->ingest_html(html, false);
             pthread_mutex_lock(&o_->mu_);
@@ -2621,8 +2646,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             HRESULT hr;
             { tt::AppCall app; hr = pElem->get_tagName(&tag); }
             if (err_hr(hr)) return hr;
-            hr = GetTagIDForName(tag, ptagId);
+            DWORD tag_id = 0;
+            hr = GetTagIDForName(tag, &tag_id);
             if (tag) tt_SysFreeString(tag);
+            if (!tt_poke(ptagId, tag_id)) return E_POINTER;
             return hr;
         }
         struct TagEntry { const char16_t *name; DWORD id; };
@@ -2641,17 +2668,15 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI GetTagIDForName(BSTR bstrName, DWORD *ptagId) override
         {
-            if (!ptagId || !tt_mem_writable(ptagId, sizeof(DWORD))) return E_POINTER;
-            *ptagId = 0; /* TAGID_NULL */
+            if (!ptagId || !tt_poke(ptagId, (DWORD)0 /* TAGID_NULL */)) return E_POINTER;
             std::u16string nm;
             if (!bstrName || !read_wstr((const WCHAR *)bstrName, nm)) return E_INVALIDARG;
             size_t n = 0;
             const TagEntry *tags = tag_table(&n);
             for (size_t i = 0; i < n; i++) {
-                if (eq_ascii_ci(nm, tags[i].name)) { *ptagId = tags[i].id; return S_OK; }
+                if (eq_ascii_ci(nm, tags[i].name)) return tt_poke(ptagId, tags[i].id) ? S_OK : E_POINTER;
             }
-            *ptagId = 1; /* TAGID_UNKNOWN */
-            return S_OK;
+            return tt_poke(ptagId, (DWORD)1 /* TAGID_UNKNOWN */) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetNameForTagID(DWORD tagId, BSTR *pbstrName) override
         {
@@ -2729,18 +2754,40 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             if (pStream) {
                 if (!tt_probe_com_slots(pStream, {3})) return E_INVALIDARG;
-                uint32_t len = 0;
-                ULONG cb = 0;
+                struct HistReadScratch { uint32_t len; ULONG cb; uint8_t buf[65536]; };
+                tt::CallRefs refs;
+                auto *sc = static_cast<HistReadScratch *>(tt_heap_alloc(sizeof(HistReadScratch), true));
+                if (!sc) return E_OUTOFMEMORY;
+                refs.hold(sc, tt_heap_free);
                 HRESULT hr;
-                { tt::AppCall app; hr = pStream->Read(&len, sizeof(len), &cb); }
-                if (ok_hr(hr) && cb == sizeof(len) && len > 0 && len <= 16384) {
-                    std::u16string u(len, u'\0');
-                    ULONG cb2 = 0;
-                    { tt::AppCall app; hr = pStream->Read(&u[0], len * 2, &cb2); }
-                    if (ok_hr(hr) && cb2 == len * 2) {
+                { tt::AppCall app; hr = pStream->Read(&sc->len, sizeof(sc->len), &sc->cb); }
+                uint32_t len = sc->len;
+                size_t want_bytes = 0;
+                if (ok_hr(hr) && sc->cb == sizeof(sc->len) && len > 0 &&
+                    tt::checked_mul((size_t)len, sizeof(WCHAR), &want_bytes)) {
+                    auto *raw = new (std::nothrow) tt::TryBuf();
+                    if (!raw) return E_OUTOFMEMORY;
+                    refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+                    size_t left = want_bytes;
+                    bool read_ok = true;
+                    while (left > 0) {
+                        ULONG chunk = left > sizeof(sc->buf) ? (ULONG)sizeof(sc->buf) : (ULONG)left;
+                        sc->cb = 0;
+                        { tt::AppCall app; hr = pStream->Read(sc->buf, chunk, &sc->cb); }
+                        ULONG got = sc->cb;
+                        if (err_hr(hr) || got == 0 || got > chunk || !raw->append(sc->buf, got)) {
+                            read_ok = false;
+                            break;
+                        }
+                        left -= got;
+                    }
+                    if (read_ok && raw->size() == want_bytes) {
+                        std::u16string u((const char16_t *)raw->data(), len);
                         pthread_mutex_lock(&o_->mu_); o_->url_ = std::move(u); pthread_mutex_unlock(&o_->mu_);
                     }
+                    refs.undo(raw);
                 }
+                refs.undo(sc);
             }
             if (o_->doc_ext_) {
                 o_->doc_ext_->post_set_title();
@@ -2755,16 +2802,27 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (pStream) {
                 if (!tt_probe_com_slots(pStream, {4})) return E_INVALIDARG;
                 pthread_mutex_lock(&o_->mu_); std::u16string u = o_->url_; pthread_mutex_unlock(&o_->mu_);
-                uint32_t len = (uint32_t)std::min<size_t>(u.size(), 16384);
+                uint32_t len = (uint32_t)std::min<size_t>(u.size(), UINT32_MAX / sizeof(WCHAR));
+                struct HistWriteScratch { uint32_t len; ULONG cb; uint8_t buf[65536]; };
                 tt::CallRefs refs;
-                void *glen = stage_guest_bytes_m(refs, &len, sizeof(len));
-                if (!glen) return E_OUTOFMEMORY;
-                ULONG cb = 0;
-                { tt::AppCall app; pStream->Write(glen, sizeof(len), &cb); }
-                if (len > 0) {
-                    void *gstr = stage_guest_bytes_m(refs, u.data(), len * 2);
-                    if (!gstr) return E_OUTOFMEMORY;
-                    { tt::AppCall app; pStream->Write(gstr, len * 2, &cb); }
+                auto *sc = static_cast<HistWriteScratch *>(tt_heap_alloc(sizeof(HistWriteScratch), true));
+                if (!sc) return E_OUTOFMEMORY;
+                refs.hold(sc, tt_heap_free);
+                sc->len = len;
+                HRESULT hr = S_OK;
+                { tt::AppCall app; hr = pStream->Write(&sc->len, sizeof(sc->len), &sc->cb); }
+                if (ok_hr(hr) && len > 0) {
+                    const uint8_t *p = reinterpret_cast<const uint8_t *>(u.data());
+                    size_t left = (size_t)len * sizeof(WCHAR);
+                    while (left > 0) {
+                        ULONG chunk = left > sizeof(sc->buf) ? (ULONG)sizeof(sc->buf) : (ULONG)left;
+                        memcpy(sc->buf, p, chunk);
+                        sc->cb = 0;
+                        { tt::AppCall app; hr = pStream->Write(sc->buf, chunk, &sc->cb); }
+                        if (err_hr(hr) || sc->cb != chunk) break;
+                        p += chunk;
+                        left -= chunk;
+                    }
                 }
             }
             return S_OK;
@@ -4443,15 +4501,15 @@ public:
         if (is_method) {
             if (id == 9 || id == 10) {
                 if (p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs > 0 && p->rgvarg) {
-                    UINT cnt = (p->cArgs > 4096) ? 4096 : p->cArgs;
+                    UINT cnt = p->cArgs;
                     size_t bytes = 0;
                     if (tt::checked_mul((size_t)cnt, sizeof(VARIANT), &bytes) && tt_mem_readable(p->rgvarg, bytes)) {
                         std::u16string txt;
-                        for (UINT i = cnt; i > 0 && txt.size() < MAX_WEB_CHARS; i--) {
+                        for (UINT i = cnt; i > 0; i--) {
                             BSTR b = nullptr;
                             if (extract_variant_bstr(p->rgvarg[i - 1], &b) && b) {
                                 std::u16string s;
-                                if (read_wstr((const WCHAR *)b, s)) txt += s;
+                                if (read_written(b, s)) txt += s;
                             }
                         }
                         if (id == 10) txt += u"\r\n";
@@ -7857,12 +7915,13 @@ public:
 
     HRESULT WINAPI SetOption(DWORD dwOption, void *pBuffer, ULONG cbBuf) override
     {
-        if (cbBuf > MAX_OPT_BYTES) return E_OUTOFMEMORY;
-        std::vector<uint8_t> data;
+        tt::TryBuf snap;
         if (cbBuf > 0) {
             if (!pBuffer || !tt_mem_readable(pBuffer, cbBuf)) return E_INVALIDARG;
-            data.assign((const uint8_t *)pBuffer, (const uint8_t *)pBuffer + cbBuf);
+            if (!snap.append(pBuffer, cbBuf)) return E_OUTOFMEMORY;
         }
+        std::vector<uint8_t> data;
+        if (cbBuf > 0) data.assign(snap.data(), snap.data() + snap.size());
         pthread_mutex_lock(&mu_);
         opts_[dwOption] = std::move(data);
         pthread_mutex_unlock(&mu_);

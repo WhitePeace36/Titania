@@ -20,7 +20,9 @@
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/endian.h"
+#include "util/fd_io.h"
 #include "util/pe_view.h"
+#include "util/try_alloc.h"
 #include "winrt.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -2907,7 +2909,6 @@ constexpr HRESULT CLDB_S_TRUNCATION_       = (HRESULT)0x00131106;
 constexpr HRESULT CLDB_E_NO_DATA_          = (HRESULT)0x8013110B;
 constexpr HRESULT CLDB_E_FILE_CORRUPT_     = (HRESULT)0x8013110E;
 constexpr HRESULT CLDB_E_RECORD_NOTFOUND_  = (HRESULT)0x80131130;
-constexpr size_t  ROMD_MAX_SCOPE_BYTES     = 64u << 20;
 
 /* ECMA-335 II.22 metadata tables & streams parser (strictly bounds-checked) */
 namespace romd_ecma {
@@ -4795,6 +4796,88 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         return out;
     }
 
+    /* Extract only the ECMA-335 BSJB metadata slice from either a raw BSJB or a PE/WinMD of any size. */
+    template <class ReadAtFn>
+    static HRESULT extract_scope_bsjb(uint64_t total_sz, ReadAtFn &&read_at, uint8_t **out_buf, size_t *out_sz,
+                                      HRESULT read_err = CLDB_E_FILE_CORRUPT_)
+    {
+        *out_buf = nullptr;
+        *out_sz = 0;
+        if (total_sz < 16u) return CLDB_E_FILE_CORRUPT_;
+        uint8_t magic[4] = {};
+        if (!read_at(0u, magic, 4u)) return read_err;
+        uint64_t md_off = 0, md_sz = total_sz;
+        if (tt_rd32_le(magic) != 0x424A5342u) {
+            uint32_t cor_rva = 0, cor_sz = 0, lfanew = 0;
+            uint16_t nsec = 0, opt_sz = 0;
+            if (!tt_pe_read_dir_at(total_sz, read_at, 14u, &cor_rva, &cor_sz, &lfanew, &nsec, &opt_sz) ||
+                !cor_rva || cor_sz < 16u)
+                return CLDB_E_FILE_CORRUPT_;
+            uint8_t sohdr_raw[4] = {};
+            uint64_t opt_off = (uint64_t)lfanew + 24u;
+            uint32_t size_of_headers = (opt_sz >= 64u && read_at(opt_off + 60u, sohdr_raw, 4u)) ? tt_rd32_le(sohdr_raw) : 0u;
+            uint64_t sec_off = opt_off + (uint64_t)opt_sz;
+            uint64_t sec_bytes = (uint64_t)nsec * 40u;
+            if (sec_off > total_sz || sec_bytes > total_sz - sec_off) return CLDB_E_FILE_CORRUPT_;
+            std::unique_ptr<uint8_t, decltype(&free)> sec_tbl(sec_bytes ? (uint8_t *)malloc((size_t)sec_bytes) : nullptr, free);
+            if (sec_bytes > 0) {
+                if (!sec_tbl) return E_OUTOFMEMORY;
+                if (!read_at(sec_off, sec_tbl.get(), (size_t)sec_bytes)) return read_err;
+            }
+            auto rva_to_off = [&](uint32_t rva, uint32_t need, uint64_t *foff_out) -> bool {
+                if (rva < size_of_headers) {
+                    if ((uint64_t)rva <= total_sz && (uint64_t)need <= total_sz - rva) {
+                        *foff_out = (uint64_t)rva;
+                        return true;
+                    }
+                    return false;
+                }
+                for (uint16_t i = 0; i < nsec; i++) {
+                    const uint8_t *sh = sec_tbl.get() + (size_t)i * 40u;
+                    uint32_t vsize   = tt_pe_rd32(sh + 8u);
+                    uint32_t va      = tt_pe_rd32(sh + 12u);
+                    uint32_t raw_sz  = tt_pe_rd32(sh + 16u);
+                    uint32_t raw_ptr = tt_pe_rd32(sh + 20u);
+                    uint32_t span    = vsize > raw_sz ? vsize : raw_sz;
+                    if (rva >= va && (rva - va) < span) {
+                        uint32_t delta = rva - va;
+                        if (delta >= raw_sz || need > raw_sz - delta) return false;
+                        uint64_t foff = (uint64_t)raw_ptr + (uint64_t)delta;
+                        if (foff > total_sz || (uint64_t)need > total_sz - foff) return false;
+                        *foff_out = foff;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            uint64_t cor_off = 0;
+            if (!rva_to_off(cor_rva, 16u, &cor_off)) return CLDB_E_FILE_CORRUPT_;
+            uint8_t clr[16] = {};
+            if (!read_at(cor_off, clr, sizeof(clr))) return read_err;
+            uint32_t meta_rva = tt_rd32_le(clr + 8u);
+            uint32_t meta_sz  = tt_rd32_le(clr + 12u);
+            if (!meta_rva || meta_sz < 16u) return CLDB_E_FILE_CORRUPT_;
+            if (!rva_to_off(meta_rva, meta_sz, &md_off)) return CLDB_E_FILE_CORRUPT_;
+            md_sz = meta_sz;
+        }
+        if (md_sz < 16u || md_sz > (uint64_t)SIZE_MAX) return E_OUTOFMEMORY;
+        uint8_t *buf = (uint8_t *)malloc((size_t)md_sz);
+        if (!buf) return E_OUTOFMEMORY;
+        size_t done = 0;
+        while (done < (size_t)md_sz) {
+            size_t chunk = (size_t)md_sz - done;
+            if (chunk > 65536u) chunk = 65536u;
+            if (!read_at(md_off + (uint64_t)done, buf + done, chunk)) {
+                free(buf);
+                return read_err;
+            }
+            done += chunk;
+        }
+        *out_buf = buf;
+        *out_sz = (size_t)md_sz;
+        return S_OK;
+    }
+
     HRESULT WINAPI OpenScope(const WCHAR *szScope, DWORD, const GUID &riid, tt::IUnknown **ppIUnk) override
     {
         if (!ppIUnk || !tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return E_INVALIDARG;
@@ -4814,21 +4897,16 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         free(up);
         if (fd >= 0) {
             struct stat st;
-            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > ROMD_MAX_SCOPE_BYTES) {
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
                 close(fd);
                 return CLDB_E_FILE_CORRUPT_;
             }
-            size_t sz = (size_t)st.st_size;
-            buf = (uint8_t *)malloc(sz);
-            if (!buf) { close(fd); return E_OUTOFMEMORY; }
-            while (rd < sz) {
-                ssize_t r = read(fd, buf + rd, sz - rd);
-                if (r < 0 && errno == EINTR) continue;
-                if (r <= 0) break;
-                rd += (size_t)r;
-            }
+            HRESULT ehr = extract_scope_bsjb(
+                (uint64_t)st.st_size,
+                [fd](uint64_t off, void *dst, size_t n) -> bool { return tt_pread_all(fd, dst, n, off); },
+                &buf, &rd, CLDB_E_FILE_CORRUPT_);
             close(fd);
-            if (rd == 0) { free(buf); return CLDB_E_FILE_CORRUPT_; }
+            if (ehr < 0) return ehr;
         } else if (is_system_foundation_winmd(scope_snap.c_str())) {
             buf = build_windows_foundation_winmd(&rd);
             if (!buf) return E_OUTOFMEMORY;
@@ -4851,16 +4929,22 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         *ppIUnk = nullptr;
         if (!pData) return E_FAIL;
         if (!cbData) return CLDB_E_NO_DATA_;
-        if ((size_t)cbData > ROMD_MAX_SCOPE_BYTES) return CLDB_E_FILE_CORRUPT_;
-        if (!tt_mem_readable(pData, (size_t)cbData)) return E_POINTER;
-        uint8_t *buf = (uint8_t *)malloc((size_t)cbData);
-        if (!buf) return E_OUTOFMEMORY;
-        memcpy(buf, pData, (size_t)cbData);
+        const uint8_t *base = (const uint8_t *)pData;
+        uint8_t *buf = nullptr;
+        size_t rd = 0;
+        HRESULT ehr = extract_scope_bsjb(
+            (uint64_t)cbData,
+            [base, cbData](uint64_t off, void *dst, size_t n) -> bool {
+                if (off > (uint64_t)cbData || n > (uint64_t)cbData - off) return false;
+                return tt_peek_copy(dst, base + (size_t)off, n);
+            },
+            &buf, &rd, E_POINTER);
+        if (ehr < 0) return ehr;
         MetaDataImportImpl *m = new (std::nothrow) MetaDataImportImpl();
         if (!m) { free(buf); return E_OUTOFMEMORY; }
         m->image = buf;
-        m->image_size = (size_t)cbData;
-        if (!m->meta.parse(buf, (size_t)cbData)) { m->Release(); return CLDB_E_FILE_CORRUPT_; }
+        m->image_size = rd;
+        if (!m->meta.parse(buf, rd)) { m->Release(); return CLDB_E_FILE_CORRUPT_; }
         HRESULT hr = m->QueryInterface(riid, (void **)ppIUnk);
         m->Release();
         return hr;

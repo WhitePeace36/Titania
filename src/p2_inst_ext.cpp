@@ -28,6 +28,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/com_slots.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "com.h"
 #include "util/k32_alloc.h"
@@ -341,61 +342,77 @@ u16str lower_u16(const u16str &s)
     return o;
 }
 
-bool read_all_unix(const std::string &path, std::vector<uint8_t> &out, size_t max_bytes = 256u * 1024u * 1024u, DWORD *out_err = nullptr)
+bool read_all_unix(const std::string &path, tt::TryBuf &out, DWORD *out_err = nullptr)
 {
-    out.clear();
+    out = tt::TryBuf();
     if (path.empty()) { if (out_err) *out_err = 3 /* ERROR_PATH_NOT_FOUND */; return false; }
     int fd;
     do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     if (fd < 0) { if (out_err) *out_err = ::tt_path_error(path.c_str(), errno); return false; }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         if (out_err) *out_err = ERROR_ACCESS_DENIED;
         close(fd);
         return false;
     }
-    out.resize((size_t)st.st_size);
-    size_t got = 0;
-    while (got < out.size()) {
-        ssize_t n;
-        do { n = read(fd, out.data() + got, out.size() - got); } while (n < 0 && errno == EINTR);
-        if (n < 0) { close(fd); out.clear(); return false; }
-        if (n == 0) break;
-        got += (size_t)n;
+    if ((uint64_t)st.st_size > (uint64_t)UINT32_MAX || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+        if (out_err) *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        close(fd);
+        return false;
     }
-    out.resize(got);
+    constexpr size_t kChunk = 65536u;
+    std::unique_ptr<uint8_t, decltype(&free)> chunk((uint8_t *)malloc(kChunk), free);
+    if (!chunk) {
+        if (out_err) *out_err = ERROR_NOT_ENOUGH_MEMORY;
+        close(fd);
+        return false;
+    }
+    for (;;) {
+        ssize_t n = tt_read_some_fd(fd, chunk.get(), kChunk);
+        if (n < 0) {
+            if (out_err) *out_err = ERROR_ACCESS_DENIED;
+            close(fd);
+            out = tt::TryBuf();
+            return false;
+        }
+        if (n == 0) break;
+        if ((uint64_t)out.size() + (uint64_t)n > (uint64_t)UINT32_MAX || !out.append(chunk.get(), (size_t)n)) {
+            if (out_err) *out_err = ERROR_NOT_ENOUGH_MEMORY;
+            close(fd);
+            out = tt::TryBuf();
+            return false;
+        }
+    }
     close(fd);
     return true;
 }
 
-bool read_all_win_handle(HANDLE h, std::vector<uint8_t> &out, size_t max_bytes = 256u * 1024u * 1024u)
+bool read_all_win_handle(HANDLE h, tt::TryBuf &out)
 {
-    out.clear();
+    out = tt::TryBuf();
     if (!h || h == (HANDLE)(intptr_t)-1) return false;
     typedef BOOL (WINAPI *gfs_t)(HANDLE, int64_t *);
-    typedef DWORD (WINAPI *sfp_t)(HANDLE, LONG, LONG *, DWORD);
+    typedef BOOL (WINAPI *sfpe_t)(HANDLE, int64_t, int64_t *, DWORD);
     typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
     auto pSize = lookup_api<gfs_t>("kernel32", "GetFileSizeEx");
-    auto pSeek = lookup_api<sfp_t>("kernel32", "SetFilePointer");
+    auto pSeek = lookup_api<sfpe_t>("kernel32", "SetFilePointerEx");
     auto pRead = lookup_api<rf_t>("kernel32", "ReadFile");
     if (!pSize || !pSeek || !pRead) return false;
     int64_t fsz = 0;
-    if (!pSize(h, &fsz) || fsz < 0 || (uint64_t)fsz > max_bytes) return false;
-    LONG hi = 0;
-    if (pSeek(h, 0, &hi, 0 /* FILE_BEGIN */) == 0xFFFFFFFFu && tt_get_last_error() != 0)
+    if (!pSize(h, &fsz) || fsz < 0 || (uint64_t)fsz > (uint64_t)UINT32_MAX || (uint64_t)fsz > (uint64_t)SIZE_MAX)
         return false;
-    out.resize((size_t)fsz);
-    size_t got = 0;
-    while (got < out.size()) {
-        DWORD chunk = (DWORD)std::min<size_t>(out.size() - got, 1024u * 1024u);
+    if (!pSeek(h, 0, nullptr, 0 /* FILE_BEGIN */)) return false;
+    constexpr size_t kChunk = 65536u;
+    std::unique_ptr<uint8_t, decltype(&free)> chunk((uint8_t *)malloc(kChunk), free);
+    if (!chunk) return false;
+    while (out.size() < (size_t)fsz) {
+        DWORD want = (DWORD)std::min<size_t>((size_t)fsz - out.size(), kChunk);
         DWORD rd = 0;
-        if (!pRead(h, out.data() + got, chunk, &rd, nullptr)) { out.clear(); return false; }
+        if (!pRead(h, chunk.get(), want, &rd, nullptr)) { out = tt::TryBuf(); return false; }
         if (rd == 0) break;
-        got += rd;
+        if (!out.append(chunk.get(), rd)) { out = tt::TryBuf(); return false; }
     }
-    out.resize(got);
-    hi = 0;
-    pSeek(h, 0, &hi, 0 /* FILE_BEGIN */);
+    pSeek(h, 0, nullptr, 0 /* FILE_BEGIN */);
     return true;
 }
 
@@ -4118,7 +4135,7 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     uint64_t patched_size = rd.uvli();
     uint32_t patched_crc = rd.u32();
     uint8_t input_count = rd.u8();
-    if (rd.err || patched_size > 256ull * 1024ull * 1024ull)
+    if (rd.err || patched_size > (uint64_t)UINT32_MAX || patched_size > (uint64_t)SIZE_MAX)
         return rd.err ? rd.err : ERR_PATCH_CORRUPT_;
 
     struct InputSpec {
@@ -4169,12 +4186,11 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
     Pa19DecodeWork *work = nullptr;
     {
         std::vector<InputSpec> inputs(input_count);
-        constexpr uint64_t MAX_PA19_FILE_SZ = 256ull * 1024ull * 1024ull;
         for (uint8_t i = 0; i < input_count; i++) {
             int64_t delta = rd.svli();
             int64_t osz = 0;
             if (rd.err || __builtin_add_overflow((int64_t)patched_size, delta, &osz) ||
-                osz < 0 || (uint64_t)osz > MAX_PA19_FILE_SZ)
+                osz < 0 || (uint64_t)osz > (uint64_t)UINT32_MAX || (uint64_t)osz > (uint64_t)SIZE_MAX)
                 return ERR_PATCH_CORRUPT_;
             inputs[i].old_sz = (size_t)osz;
             inputs[i].old_crc = rd.u32();
@@ -4342,7 +4358,7 @@ static DWORD patch_target_error(const u16str &new_w, const u16str *old_w)
 struct Pa19FileWork {
     u16str patch_w, old_w, new_w;
     bool has_old = false, has_new = false;
-    std::vector<uint8_t> patch_data, old_data;
+    tt::TryBuf patch_data, old_data;
 };
 
 static BOOL apply_pa19_files_work(Pa19FileWork *fw, ULONG apply_flags,
@@ -4359,11 +4375,11 @@ static BOOL apply_pa19_files_work(Pa19FileWork *fw, ULONG apply_flags,
     const u16str *old_w = fw->has_old ? &fw->old_w : nullptr;
     const u16str *new_w = fw->has_new ? &fw->new_w : nullptr;
     DWORD open_err = 3 /* ERROR_PATH_NOT_FOUND */;
-    if (patch_w.empty() || !read_all_unix(win_to_unix_u16(patch_w), fw->patch_data, 256u * 1024u * 1024u, &open_err))
+    if (patch_w.empty() || !read_all_unix(win_to_unix_u16(patch_w), fw->patch_data, &open_err))
         return finish(FALSE, open_err);
     if (old_w && !old_w->empty()) {
         open_err = 3 /* ERROR_PATH_NOT_FOUND */;
-        if (!read_all_unix(win_to_unix_u16(*old_w), fw->old_data, 256u * 1024u * 1024u, &open_err))
+        if (!read_all_unix(win_to_unix_u16(*old_w), fw->old_data, &open_err))
             return finish(FALSE, open_err);
     }
     const bool writes = !test_only && new_w && !new_w->empty();
@@ -4374,9 +4390,9 @@ static BOOL apply_pa19_files_work(Pa19FileWork *fw, ULONG apply_flags,
         return finish(FALSE, e);
     uint8_t *out_ptr = nullptr;
     ULONG out_sz = 0;
-    DWORD err = writes && fw->patch_data.empty() ? 487 /* ERROR_INVALID_ADDRESS (as recorded) */ :
-                apply_pa19_buffers(fw->patch_data.data(), (ULONG)fw->patch_data.size(),
-                                   fw->old_data.empty() ? nullptr : fw->old_data.data(), (ULONG)fw->old_data.size(),
+    DWORD err = writes && fw->patch_data.size() == 0 ? 487 /* ERROR_INVALID_ADDRESS (as recorded) */ :
+                apply_pa19_buffers((const uint8_t *)fw->patch_data.data(), (ULONG)fw->patch_data.size(),
+                                   fw->old_data.size() == 0 ? nullptr : (const uint8_t *)fw->old_data.data(), (ULONG)fw->old_data.size(),
                                    test_only ? nullptr : &out_ptr, 0, &out_sz, nullptr,
                                    apply_flags, cb, cb_ctx, test_only);
     if (err != ERROR_SUCCESS) {
@@ -4409,7 +4425,7 @@ static BOOL apply_pa19_files_work(Pa19FileWork *fw, ULONG apply_flags,
 static BOOL apply_pa19_handles(HANDLE h_patch, HANDLE h_old, HANDLE h_new,
                                ULONG apply_flags, patch_progress_cb_t cb, void *cb_ctx, bool test_only)
 {
-    struct HandleBufs { std::vector<uint8_t> patch_data, old_data; };
+    struct HandleBufs { tt::TryBuf patch_data, old_data; };
     HandleBufs *hb = new (std::nothrow) HandleBufs();
     if (!hb) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt::UnwindUndo undo(hb, [](void *p) { delete static_cast<HandleBufs *>(p); }, true);
@@ -4427,8 +4443,8 @@ static BOOL apply_pa19_handles(HANDLE h_patch, HANDLE h_old, HANDLE h_new,
     }
     uint8_t *out_ptr = nullptr;
     ULONG out_sz = 0;
-    DWORD err = apply_pa19_buffers(hb->patch_data.data(), (ULONG)hb->patch_data.size(),
-                                   hb->old_data.empty() ? nullptr : hb->old_data.data(), (ULONG)hb->old_data.size(),
+    DWORD err = apply_pa19_buffers((const uint8_t *)hb->patch_data.data(), (ULONG)hb->patch_data.size(),
+                                   hb->old_data.size() == 0 ? nullptr : (const uint8_t *)hb->old_data.data(), (ULONG)hb->old_data.size(),
                                    test_only ? nullptr : &out_ptr, 0, &out_sz, nullptr,
                                    apply_flags, cb, cb_ctx, test_only);
     if (err != ERROR_SUCCESS)
@@ -4531,29 +4547,113 @@ static int normalize_buffer_impl(uint8_t *buf, ULONG fsize, ULONG flags, const P
     return modified ? 2 : 1;
 }
 
-static bool compute_patch_sig_hex(const uint8_t *raw_buf, ULONG fsize, ULONG flags, const PATCH_OPTION_DATA_ *opts,
-                                  ULONG ignore_cnt, const PATCH_IGNORE_RANGE_ *ignores,
-                                  ULONG retain_cnt, const PATCH_RETAIN_RANGE_ *retains,
-                                  std::string &hex_out, DWORD &out_err)
+template <class ReadAtFn>
+static bool compute_patch_sig_stream(uint64_t fsize, ReadAtFn &&read_at, ULONG flags, const PATCH_OPTION_DATA_ *opts,
+                                     ULONG ignore_cnt, const PATCH_IGNORE_RANGE_ *ignores,
+                                     ULONG retain_cnt, const PATCH_RETAIN_RANGE_ *retains,
+                                     std::string &hex_out, DWORD &out_err)
 {
+    (void)opts;
     hex_out.clear();
     out_err = 0;
-    constexpr ULONG kMaxPatchSigBytes = 256u * 1024u * 1024u;
-    if (fsize > kMaxPatchSigBytes) { out_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-    std::unique_ptr<uint8_t, decltype(&free)> work(fsize ? (uint8_t *)malloc(fsize) : nullptr, free);
-    if (fsize && !work) { out_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
-    if (fsize > 0) memcpy(work.get(), raw_buf, fsize);
-    normalize_buffer_impl(work.get(), fsize, flags, opts, 0, 0,
-                          ignore_cnt, ignores, retain_cnt, retains, out_err);
-    if (out_err) return false;
+    if (ignore_cnt > 0) {
+        size_t ib = 0;
+        if (!ignores || !tt::checked_mul((size_t)ignore_cnt, sizeof(PATCH_IGNORE_RANGE_), &ib) || !tt_mem_readable(ignores, ib)) {
+            out_err = 0xC0000005u;
+            return false;
+        }
+    }
+    if (retain_cnt > 0) {
+        size_t rb = 0;
+        if (!retains || !tt::checked_mul((size_t)retain_cnt, sizeof(PATCH_RETAIN_RANGE_), &rb) || !tt_mem_readable(retains, rb)) {
+            out_err = 0xC0000005u;
+            return false;
+        }
+    }
+
+    struct ZeroRange { uint64_t off, end; };
+    std::vector<ZeroRange> zeros;
+    zeros.reserve((size_t)ignore_cnt + 3u);
+    for (ULONG i = 0; i < ignore_cnt; i++) {
+        PATCH_IGNORE_RANGE_ r{};
+        memcpy(&r, ignores + i, sizeof(r));
+        if ((uint64_t)r.OffsetInOldFile >= fsize || r.LengthInBytes == 0) continue;
+        uint64_t lim = std::min<uint64_t>(r.LengthInBytes, fsize - (uint64_t)r.OffsetInOldFile);
+        zeros.push_back({ (uint64_t)r.OffsetInOldFile, (uint64_t)r.OffsetInOldFile + lim });
+    }
+
+    /* Targeted PE header probe for streaming normalization (timestamp, checksum, bound import dir). */
+    if (fsize >= 0x40u) {
+        uint8_t dos[0x40] = {};
+        if (!read_at(0u, dos, sizeof(dos))) { out_err = ERROR_GEN_FAILURE_; return false; }
+        if (dos[0] == 'M' && dos[1] == 'Z') {
+            uint32_t lfanew = 0;
+            memcpy(&lfanew, dos + 0x3C, 4);
+            if (lfanew >= 0x40u && (uint64_t)lfanew <= fsize - 24u) {
+                uint8_t coff[24] = {};
+                if (!read_at((uint64_t)lfanew, coff, sizeof(coff))) { out_err = ERROR_GEN_FAILURE_; return false; }
+                if (memcmp(coff, "PE\0\0", 4) == 0) {
+                    uint16_t opt_sz = 0;
+                    memcpy(&opt_sz, coff + 20, 2);
+                    uint64_t opt_off = (uint64_t)lfanew + 24u;
+                    if (opt_sz >= 68u && opt_off <= fsize && (uint64_t)opt_sz <= fsize - opt_off) {
+                        uint8_t opt[208] = {};
+                        size_t opt_read = std::min<size_t>(opt_sz, sizeof(opt));
+                        if (!read_at(opt_off, opt, opt_read)) { out_err = ERROR_GEN_FAILURE_; return false; }
+                        uint16_t magic = 0;
+                        memcpy(&magic, opt, 2);
+                        if (magic == 0x10B || magic == 0x20B) {
+                            if (!(flags & PATCH_OPT_NO_TIMESTAMP_))
+                                zeros.push_back({ (uint64_t)lfanew + 8u, (uint64_t)lfanew + 12u });
+                            if (!(flags & PATCH_OPT_NO_CHECKSUM_))
+                                zeros.push_back({ opt_off + 64u, opt_off + 68u });
+                            if (!(flags & PATCH_OPT_NO_BINDFIX_)) {
+                                size_t nrva_rel = (magic == 0x20B ? 108u : 92u);
+                                size_t min_opt  = (magic == 0x20B ? 208u : 192u);
+                                if (opt_sz >= min_opt) {
+                                    uint32_t num_rva = 0;
+                                    memcpy(&num_rva, opt + nrva_rel, 4);
+                                    if (num_rva > 11u) {
+                                        uint64_t dd_off = opt_off + (magic == 0x20B ? 112u : 96u) + 11u * 8u;
+                                        zeros.push_back({ dd_off, dd_off + 8u });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    constexpr size_t kChunk = 65536u;
+    std::unique_ptr<uint8_t, decltype(&free)> chunk((uint8_t *)malloc(kChunk), free);
+    if (!chunk) { out_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
 
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     if (!ctx) { out_err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+    bool ok = (EVP_DigestInit_ex(ctx, EVP_md5(), nullptr) == 1);
+    uint64_t pos = 0;
+    while (ok && pos < fsize) {
+        size_t want = (fsize - pos) < kChunk ? (size_t)(fsize - pos) : kChunk;
+        if (!read_at(pos, chunk.get(), want)) {
+            EVP_MD_CTX_free(ctx);
+            out_err = ERROR_GEN_FAILURE_;
+            return false;
+        }
+        uint64_t cend = pos + (uint64_t)want;
+        for (const auto &zr : zeros) {
+            if (zr.end <= pos || zr.off >= cend) continue;
+            uint64_t s = zr.off > pos ? zr.off : pos;
+            uint64_t e = zr.end < cend ? zr.end : cend;
+            memset(chunk.get() + (size_t)(s - pos), 0, (size_t)(e - s));
+        }
+        ok = (EVP_DigestUpdate(ctx, chunk.get(), want) == 1);
+        pos = cend;
+    }
     unsigned char md[16] = {};
     unsigned int mdlen = 0;
-    bool ok = EVP_DigestInit_ex(ctx, EVP_md5(), nullptr) == 1 &&
-              (!fsize || EVP_DigestUpdate(ctx, work.get(), fsize) == 1) &&
-              EVP_DigestFinal_ex(ctx, md, &mdlen) == 1;
+    if (ok) ok = (EVP_DigestFinal_ex(ctx, md, &mdlen) == 1);
     EVP_MD_CTX_free(ctx);
     if (!ok || mdlen != 16) { out_err = ERROR_GEN_FAILURE_; return false; }
 
@@ -4561,6 +4661,21 @@ static bool compute_patch_sig_hex(const uint8_t *raw_buf, ULONG fsize, ULONG fla
     for (int i = 0; i < 16; i++) snprintf(buf + i * 2, 3, "%02x", md[i]);
     hex_out.assign(buf, 32);
     return true;
+}
+
+static bool compute_patch_sig_hex(const uint8_t *raw_buf, ULONG fsize, ULONG flags, const PATCH_OPTION_DATA_ *opts,
+                                  ULONG ignore_cnt, const PATCH_IGNORE_RANGE_ *ignores,
+                                  ULONG retain_cnt, const PATCH_RETAIN_RANGE_ *retains,
+                                  std::string &hex_out, DWORD &out_err)
+{
+    return compute_patch_sig_stream(
+        (uint64_t)fsize,
+        [raw_buf, fsize](uint64_t off, void *dst, size_t n) -> bool {
+            if (n == 0) return true;
+            if (!raw_buf || off > (uint64_t)fsize || n > (uint64_t)fsize - off) return false;
+            return tt_peek_copy(dst, raw_buf + (size_t)off, n);
+        },
+        flags, opts, ignore_cnt, ignores, retain_cnt, retains, hex_out, out_err);
 }
 
 static Pa19FileWork *make_pa19_file_work_a(const char *patch, const char *old_f, const char *new_f, bool need_new)
@@ -4696,13 +4811,82 @@ static WINAPI BOOL tt_GetFilePatchSignatureByHandle(HANDLE h, ULONG flags, void 
                                                     ULONG ret_cnt, PATCH_RETAIN_RANGE_ *rets,
                                                     ULONG bufsize, char *out_buf)
 {
-    std::vector<uint8_t> data;
-    if (!read_all_win_handle(h, data)) {
+    if (!h || h == (HANDLE)(intptr_t)-1) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    return tt_GetFilePatchSignatureByBuffer(data.empty() ? nullptr : data.data(), (ULONG)data.size(),
-                                            flags, opts, ig_cnt, igs, ret_cnt, rets, bufsize, out_buf);
+    typedef BOOL (WINAPI *gfs_t)(HANDLE, int64_t *);
+    typedef BOOL (WINAPI *sfpe_t)(HANDLE, int64_t, int64_t *, DWORD);
+    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
+    auto pSize = lookup_api<gfs_t>("kernel32", "GetFileSizeEx");
+    auto pSeek = lookup_api<sfpe_t>("kernel32", "SetFilePointerEx");
+    auto pRead = lookup_api<rf_t>("kernel32", "ReadFile");
+    int64_t fsz = 0, orig_pos = 0;
+    if (!pSize || !pSeek || !pRead || !pSize(h, &fsz) || fsz < 0 || !pSeek(h, 0, &orig_pos, 1 /* FILE_CURRENT */)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (bufsize < 33) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!out_buf || !tt_mem_writable(out_buf, 33)) {
+        tt_set_last_error(0xC0000005u /* STATUS_ACCESS_VIOLATION */);
+        return FALSE;
+    }
+    int64_t cur_pos = orig_pos;
+    std::string hex;
+    DWORD err = 0;
+    bool ok = compute_patch_sig_stream(
+        (uint64_t)fsz,
+        [&](uint64_t off, void *dst, size_t n) -> bool {
+            if (n == 0) return true;
+            if ((int64_t)off != cur_pos) {
+                if (!pSeek(h, (int64_t)off, nullptr, 0 /* FILE_BEGIN */)) return false;
+                cur_pos = (int64_t)off;
+            }
+            uint8_t *p = (uint8_t *)dst;
+            size_t done = 0;
+            while (done < n) {
+                DWORD want = (DWORD)std::min<size_t>(n - done, 65536u);
+                DWORD rd = 0;
+                if (!pRead(h, p + done, want, &rd, nullptr) || rd == 0) return false;
+                done += rd;
+                cur_pos += (int64_t)rd;
+            }
+            return true;
+        },
+        flags, (const PATCH_OPTION_DATA_ *)opts, ig_cnt, igs, ret_cnt, rets, hex, err);
+    pSeek(h, 0, nullptr, 0 /* FILE_BEGIN */);
+    if (!ok) {
+        tt_set_last_error(err ? err : ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    memcpy(out_buf, hex.c_str(), 33);
+    tt_set_last_error(0);
+    return TRUE;
+}
+
+static bool compute_patch_sig_unix_file(const std::string &path, ULONG flags, void *opts,
+                                        ULONG ig_cnt, PATCH_IGNORE_RANGE_ *igs,
+                                        ULONG ret_cnt, PATCH_RETAIN_RANGE_ *rets,
+                                        std::string &hex, DWORD &err)
+{
+    err = 3 /* ERROR_PATH_NOT_FOUND */;
+    if (path.empty()) return false;
+    struct stat st{};
+    int fd = tt_open_regular_ro(path.c_str(), &st, /*nofollow=*/true);
+    if (fd < 0 || st.st_size < 0) {
+        if (fd >= 0) close(fd);
+        err = 3 /* ERROR_PATH_NOT_FOUND */;
+        return false;
+    }
+    bool ok = compute_patch_sig_stream(
+        (uint64_t)st.st_size,
+        [fd](uint64_t off, void *dst, size_t n) -> bool { return tt_pread_all(fd, dst, n, off); },
+        flags, (const PATCH_OPTION_DATA_ *)opts, ig_cnt, igs, ret_cnt, rets, hex, err);
+    close(fd);
+    return ok;
 }
 
 static WINAPI BOOL tt_GetFilePatchSignatureA(const char *file, ULONG flags, void *opts,
@@ -4711,14 +4895,18 @@ static WINAPI BOOL tt_GetFilePatchSignatureA(const char *file, ULONG flags, void
                                              ULONG bufsize, char *out_buf)
 {
     std::string fa;
-    if (!file || !probe_astr(file, fa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    std::vector<uint8_t> data;
-    if (fa.empty() || !read_all_unix(win_to_unix_u16(ansi_to_u16(fa)), data)) {
-        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
+    if (!file || !probe_astr(file, fa) || fa.empty()) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
+    if (bufsize < 33) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!out_buf || !tt_mem_writable(out_buf, 33)) { tt_set_last_error(0xC0000005u); return FALSE; }
+    std::string hex;
+    DWORD err = 0;
+    if (!compute_patch_sig_unix_file(win_to_unix_u16(ansi_to_u16(fa)), flags, opts, ig_cnt, igs, ret_cnt, rets, hex, err)) {
+        tt_set_last_error(err);
         return FALSE;
     }
-    return tt_GetFilePatchSignatureByBuffer(data.empty() ? nullptr : data.data(), (ULONG)data.size(),
-                                            flags, opts, ig_cnt, igs, ret_cnt, rets, bufsize, out_buf);
+    memcpy(out_buf, hex.c_str(), 33);
+    tt_set_last_error(0);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_GetFilePatchSignatureW(const WCHAR *file, ULONG flags, void *opts,
@@ -4727,19 +4915,17 @@ static WINAPI BOOL tt_GetFilePatchSignatureW(const WCHAR *file, ULONG flags, voi
                                              ULONG bufsize, WCHAR *out_buf)
 {
     u16str fw;
-    if (!file || !probe_wstr(file, fw)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
-    std::vector<uint8_t> data;
-    if (fw.empty() || !read_all_unix(win_to_unix_u16(fw), data)) {
-        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
-        return FALSE;
-    }
+    if (!file || !probe_wstr(file, fw) || fw.empty()) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
     if (bufsize < 33 * sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!out_buf || !tt_mem_writable(out_buf, 33 * sizeof(WCHAR))) { tt_set_last_error(0xC0000005u); return FALSE; }
-    char sig_a[36] = {};
-    if (!tt_GetFilePatchSignatureByBuffer(data.empty() ? nullptr : data.data(), (ULONG)data.size(),
-                                          flags, opts, ig_cnt, igs, ret_cnt, rets, sizeof(sig_a), sig_a))
+    std::string hex;
+    DWORD err = 0;
+    if (!compute_patch_sig_unix_file(win_to_unix_u16(fw), flags, opts, ig_cnt, igs, ret_cnt, rets, hex, err)) {
+        tt_set_last_error(err);
         return FALSE;
-    for (int i = 0; i <= 32; i++) out_buf[i] = (WCHAR)(unsigned char)sig_a[i];
+    }
+    for (int i = 0; i <= 32; i++) out_buf[i] = (WCHAR)(unsigned char)hex[(size_t)i];
+    tt_set_last_error(0);
     return TRUE;
 }
 

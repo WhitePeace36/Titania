@@ -6296,9 +6296,31 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
 {
     if (!tt_probe_out_ptr((void **)ppszFileName)) return E_POINTER;
     if (!w4_com_slots_ok(pMsg, {16})) return E_INVALIDARG;
+    typedef DWORD (WINAPI *gtp_t)(DWORD, LPWSTR);
+    typedef HANDLE (WINAPI *cfw_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    typedef BOOL (WINAPI *dfw_t)(LPCWSTR);
+    typedef BOOL (WINAPI *mfe_t)(LPCWSTR, LPCWSTR, DWORD);
+    auto gtp = w4_api<gtp_t>("kernel32", "GetTempPathW");
+    auto cfw = w4_api<cfw_t>("kernel32", "CreateFileW");
+    auto wf = w4_api<wf_t>("kernel32", "WriteFile");
+    auto ch = w4_api<ch_t>("kernel32", "CloseHandle");
+    auto dfw = w4_api<dfw_t>("kernel32", "DeleteFileW");
+    auto mfe = w4_api<mfe_t>("kernel32", "MoveFileExW");
+    if (!gtp || !cfw || !wf || !ch || !dfw || !mfe) return E_FAIL;
+
     struct SaveAttachState {
         std::u16string fname = u"attachment.dat";
-        std::vector<BYTE> data;
+        std::u16string tmp_path;
+        HANDLE hf = INVALID_HANDLE_VALUE;
+        ch_t close_fn = nullptr;
+        dfw_t del_fn = nullptr;
+        ~SaveAttachState()
+        {
+            if (hf && hf != INVALID_HANDLE_VALUE && close_fn) close_fn(hf);
+            if (!tmp_path.empty() && del_fn) del_fn((LPCWSTR)tmp_path.c_str());
+        }
     };
     struct SaveAttachScratch {
         GUID iid;
@@ -6306,12 +6328,47 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
         LPSTR disp;
         IStream_w4 *stm;
         ULONG got;
-        BYTE buf[4096];
+        BYTE buf[65536];
     };
+    std::u16string tmp_dir;
+    {
+        std::vector<WCHAR> tmpdir(260, 0);
+        DWORD tn = gtp((DWORD)tmpdir.size(), tmpdir.data());
+        if (tn >= tmpdir.size()) {
+            tmpdir.assign((size_t)tn + 1, 0);
+            tn = gtp((DWORD)tmpdir.size(), tmpdir.data());
+        }
+        if (tn > 0 && tn < tmpdir.size()) {
+            tmp_dir.assign((const char16_t *)tmpdir.data(), tn);
+            if (tmp_dir.back() != u'\\' && tmp_dir.back() != u'/') tmp_dir.push_back(u'\\');
+        }
+    }
+    if (tmp_dir.empty()) return E_FAIL;
+
     tt::CallRefs refs;
     auto *st = new (std::nothrow) SaveAttachState();
     if (!st) return E_OUTOFMEMORY;
+    st->close_fn = ch;
+    st->del_fn = dfw;
     refs.hold(st, [](void *p) { delete static_cast<SaveAttachState *>(p); });
+
+    static unsigned long g_attach_tmp_seq = 0;
+    auto open_tmp = [&]() -> HRESULT {
+        if (st->hf != INVALID_HANDLE_VALUE) return S_OK;
+        unsigned long seq = __atomic_add_fetch(&g_attach_tmp_seq, 1u, __ATOMIC_RELAXED);
+        char suf[64];
+        snprintf(suf, sizeof suf, ".tt_att_%u_%lu.tmp", (unsigned)getpid(), seq);
+        st->tmp_path = tmp_dir + tt_acp_to_u16(suf, strlen(suf));
+        HANDLE h = cfw((LPCWSTR)st->tmp_path.c_str(), 0x40000000u, 0, nullptr, 2u, 0x80u, nullptr);
+        if (!h || h == INVALID_HANDLE_VALUE) {
+            st->tmp_path.clear();
+            DWORD err = tt_get_last_error();
+            return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
+        }
+        st->hf = h;
+        return S_OK;
+    };
+
     if (hAttach) {
         auto *gs = static_cast<SaveAttachScratch *>(tt_heap_alloc(sizeof(SaveAttachScratch), true));
         if (!gs) return E_OUTOFMEMORY;
@@ -6346,6 +6403,8 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
                     IStream_w4 *stm = gs->stm;
                     w4_hold_com(refs, stm);
                     if (w4_com_slots_ok(stm, {3})) {
+                        HRESULT ohr = open_tmp();
+                        if (FAILED(ohr)) return ohr;
                         for (;;) {
                             gs->got = 0;
                             HRESULT hr = E_FAIL;
@@ -6353,9 +6412,14 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
                             if (FAILED(hr)) return hr;
                             ULONG got = gs->got;
                             if (got > sizeof(gs->buf)) got = sizeof(gs->buf);
-                            if (got > 0) {
-                                if (st->data.size() + got > (16u << 20)) return (HRESULT)0x80030070u;
-                                st->data.insert(st->data.end(), gs->buf, gs->buf + got);
+                            ULONG off = 0;
+                            while (off < got) {
+                                DWORD wr = 0;
+                                if (!wf(st->hf, gs->buf + off, got - off, &wr, nullptr) || wr == 0) {
+                                    DWORD err = tt_get_last_error();
+                                    return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
+                                }
+                                off += wr;
                             }
                             if (got == 0) break;
                         }
@@ -6367,48 +6431,18 @@ static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hA
         }
         refs.undo(gs);
     }
-    typedef DWORD (WINAPI *gtp_t)(DWORD, LPWSTR);
-    auto gtp = w4_api<gtp_t>("kernel32", "GetTempPathW");
-    std::u16string full;
-    if (gtp) {
-        std::vector<WCHAR> tmpdir(260, 0);
-        DWORD tn = gtp((DWORD)tmpdir.size(), tmpdir.data());
-        if (tn >= tmpdir.size()) {
-            tmpdir.assign((size_t)tn + 1, 0);
-            tn = gtp((DWORD)tmpdir.size(), tmpdir.data());
-        }
-        if (tn > 0 && tn < tmpdir.size()) {
-            full.assign((const char16_t *)tmpdir.data(), tn);
-            if (full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
-        }
+    if (st->hf == INVALID_HANDLE_VALUE) {
+        HRESULT ohr = open_tmp();
+        if (FAILED(ohr)) return ohr;
     }
-    if (full.empty()) return E_FAIL;
-    full += st->fname;
-    typedef HANDLE (WINAPI *cfw_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto cfw = w4_api<cfw_t>("kernel32", "CreateFileW");
-    auto wf = w4_api<wf_t>("kernel32", "WriteFile");
-    auto ch = w4_api<ch_t>("kernel32", "CloseHandle");
-    if (!cfw || !wf || !ch) return E_FAIL;
-    HANDLE hf = cfw((LPCWSTR)full.c_str(), 0x40000000u, 0, nullptr, 2u, 0x80u, nullptr);
-    if (!hf || hf == INVALID_HANDLE_VALUE) {
+    ch(st->hf);
+    st->hf = INVALID_HANDLE_VALUE;
+    std::u16string full = tmp_dir + st->fname;
+    if (!mfe((LPCWSTR)st->tmp_path.c_str(), (LPCWSTR)full.c_str(), 1u /* MOVEFILE_REPLACE_EXISTING */)) {
         DWORD err = tt_get_last_error();
         return err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
     }
-    size_t off = 0;
-    HRESULT whr = S_OK;
-    while (off < st->data.size()) {
-        DWORD wr = 0;
-        if (!wf(hf, st->data.data() + off, (DWORD)(st->data.size() - off), &wr, nullptr) || wr == 0) {
-            DWORD err = tt_get_last_error();
-            whr = err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : E_FAIL;
-            break;
-        }
-        off += wr;
-    }
-    ch(hf);
-    if (FAILED(whr)) return whr;
+    st->tmp_path.clear();
     LPWSTR out_name = w4_co_strdup_w(full);
     if (!out_name) return E_OUTOFMEMORY;
     if (!tt_poke(ppszFileName, out_name)) {

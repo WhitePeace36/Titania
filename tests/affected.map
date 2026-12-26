@@ -16065,3 +16065,11 @@ src/registry.cpp                     ^test_p132_fcapp_1440\b
 src/win32u_ext.cpp                   ^test_p132_fcapp_1440\b
 src/kernel32_ext.cpp                 ^test_p132_fcapp_1440\b
 tests/test_p132_fcapp_1440.c         ^test_p132_fcapp_1440\b
+# test_p132_oleinst_1440: Push 132 OLE/Installers/Metadata/MSHTML (H17G-3/4, H17H-9, SIB-ALIM-14/17, SIB-FCAP-8/11)
+src/ole32_ext.cpp                    ^test_p132_oleinst_1440\b
+src/oleclip.cpp                      ^test_p132_oleinst_1440\b
+src/p2_inst_ext.cpp                  ^test_p132_oleinst_1440\b
+src/p3_com_sat.cpp                   ^test_p132_oleinst_1440\b
+src/p2_web_mshtml_classes.cpp        ^test_p132_oleinst_1440\b
+src/p4_tail_w4.cpp                   ^test_p132_oleinst_1440\b
+tests/test_p132_oleinst_1440.c       ^test_p132_oleinst_1440\b
