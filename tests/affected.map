@@ -15899,3 +15899,12 @@ src/uiautomation.cpp                 ^test_p128_webui_1440\b
 src/shcore_ext.cpp                   ^test_p128_webui_1440\b
 src/services.cpp                     ^test_p128_webui_1440\b
 tests/test_p128_webui_1440.c         ^test_p128_webui_1440\b
+# test_p128_rodsat_1440: Hunt-16 H16S-HOST-RODATA-TO-GUEST & siblings across 7 satellite files
+src/d2d1.cpp                         ^test_p128_rodsat_1440\b
+src/d3dcompiler.cpp                  ^test_p128_rodsat_1440\b
+src/richedit.cpp                     ^test_p128_rodsat_1440\b
+src/t2embed.cpp                      ^test_p128_rodsat_1440\b
+src/p123_com_classes.cpp             ^test_p128_rodsat_1440\b
+src/p4_com_classes.cpp               ^test_p128_rodsat_1440\b
+src/avifil32.cpp                     ^test_p128_rodsat_1440\b
+tests/test_p128_rodsat_1440.c        ^test_p128_rodsat_1440\b

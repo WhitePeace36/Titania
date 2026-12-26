@@ -26,6 +26,7 @@
  */
 #include "d2d1_effect.h"
 #include "util/call_refs.h"
+#include "util/guest_copy.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include <unordered_map>
@@ -664,14 +665,21 @@ bool live_pin_or_qi_raw(tt::IUnknown *u, const GUID &public_iid, ObjKind kind, L
     /* Standard COM delegating-wrapper fallback via public IID + intrusive TLS provenance stack. */
     if (!u || !tt_probe_com_iface(u, 3, true)) return false;
     QiScope scope{ nullptr, nullptr, nullptr, 0 };
+    struct QiBuf { GUID iid; void *raw; };
+    auto *qb = (QiBuf *)tt_heap_alloc(sizeof(QiBuf), true);
+    if (!qb) return false;
+    qb->iid = public_iid;
     void *raw = nullptr;
     HRESULT qhr;
     {
+        tt::UnwindUndo qb_undo(qb, tt_heap_free);
         tt::UnwindUndo on_unwind([&] { return (void *)(scope.prev = t_qi_top); }, [](void *p) { t_qi_top = (QiScope *)p; });
         t_qi_top = &scope;
         tt::AppCall ac;
-        qhr = u->QueryInterface(public_iid, &raw);
+        qhr = u->QueryInterface(qb->iid, &qb->raw);
     }
+    raw = qb->raw;
+    tt_heap_free(qb);
     t_qi_top = scope.prev;
     if (FAILED(qhr) || !raw) return false;
     if (raw == scope.token) {
@@ -709,14 +717,21 @@ ID2D1Image *image_retain_or_qi(ID2D1Image *img)
     if (live_pin_image_direct(img)) return img;
     if (t_flock_factory || !tt_probe_com_iface(img, 3, true)) return nullptr;
     QiScope scope{ nullptr, nullptr, nullptr, 0 };
+    struct QiBuf { GUID iid; void *raw; };
+    auto *qb = (QiBuf *)tt_heap_alloc(sizeof(QiBuf), true);
+    if (!qb) return nullptr;
+    qb->iid = IID_ID2D1Image;
     void *raw = nullptr;
     HRESULT qhr;
     {
+        tt::UnwindUndo qb_undo(qb, tt_heap_free);
         tt::UnwindUndo on_unwind([&] { return (void *)(scope.prev = t_qi_top); }, [](void *p) { t_qi_top = (QiScope *)p; });
         t_qi_top = &scope;
         tt::AppCall ac;
-        qhr = img->QueryInterface(IID_ID2D1Image, &raw);
+        qhr = img->QueryInterface(qb->iid, &qb->raw);
     }
+    raw = qb->raw;
+    tt_heap_free(qb);
     t_qi_top = scope.prev;
     if (FAILED(qhr) || !raw) return nullptr;
     if (raw == scope.token && is_image(static_cast<ID2D1Image *>(raw)))
@@ -760,7 +775,10 @@ static HRESULT color_context_adopt(Factory *f, UINT32 space, std::unique_ptr<BYT
     auto *c = new (std::nothrow) ColorContext(f, space, std::move(p), n);
     if (!c) return E_OUTOFMEMORY;
     c->publish();
-    *out = c;
+    if (!tt_poke(out, static_cast<ID2D1ColorContext *>(c))) {
+        c->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out)
@@ -794,7 +812,10 @@ HRESULT color_context_from_dxgi(Factory *f, UINT32 space, ID2D1ColorContext1 **o
     c->type = D2D1_COLOR_CONTEXT_TYPE_DXGI;
     c->dxgi = space;
     c->publish();
-    *out = c;
+    if (!tt_poke(out, static_cast<ID2D1ColorContext1 *>(c))) {
+        c->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2D1ColorContext1 **out)
@@ -810,7 +831,10 @@ HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2
     c->type = D2D1_COLOR_CONTEXT_TYPE_SIMPLE;
     c->simple = sp;
     c->publish();
-    *out = c;
+    if (!tt_poke(out, static_cast<ID2D1ColorContext1 *>(c))) {
+        c->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext **out)
@@ -849,26 +873,41 @@ HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorCon
     tt::UnwindUndo f_undo(f, [](void *x) { ((Factory *)x)->Release(); });
     f->AddRef();
     struct FPinEnd { Factory *f; tt::UnwindUndo &u; ~FPinEnd() { u.end(); f->Release(); } } f_end{ f, f_undo };
-    DWORD type = 0;
+    struct WicCCBuf { DWORD type; UINT n; UINT got; UINT exif; };
+    auto *wb = (WicCCBuf *)tt_heap_alloc(sizeof(WicCCBuf), true);
+    if (!wb) return E_OUTOFMEMORY;
+    tt::UnwindUndo wb_undo(wb, tt_heap_free);
     HRESULT hr;
-    { tt::AppCall ac; hr = wic->GetType(&type); }
-    if (FAILED(hr)) return hr;
-    if (type == 1 /* WICColorContextProfile */) {
-        UINT n = 0, got = 0;
-        { tt::AppCall ac; hr = wic->GetProfileBytes(0, nullptr, &n); }
-        if (FAILED(hr)) return hr;
-        if (n < 128 || n > (256u << 20)) return E_INVALIDARG;
+    { tt::AppCall ac; hr = wic->GetType(&wb->type); }
+    if (FAILED(hr)) { wb_undo.end(); tt_heap_free(wb); return hr; }
+    if (wb->type == 1 /* WICColorContextProfile */) {
+        { tt::AppCall ac; hr = wic->GetProfileBytes(0, nullptr, &wb->n); }
+        UINT n = wb->n;
+        if (FAILED(hr)) { wb_undo.end(); tt_heap_free(wb); return hr; }
+        if (n < 128 || n > (256u << 20)) { wb_undo.end(); tt_heap_free(wb); return E_INVALIDARG; }
+        BYTE *gbuf = (BYTE *)tt_heap_alloc(n, false);
+        if (!gbuf) { wb_undo.end(); tt_heap_free(wb); return E_OUTOFMEMORY; }
+        {
+            tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free);
+            tt::AppCall ac;
+            hr = wic->GetProfileBytes(n, gbuf, &wb->got);
+        }
+        UINT got = wb->got;
+        wb_undo.end();
+        tt_heap_free(wb);
+        if (FAILED(hr)) { tt_heap_free(gbuf); return hr; }
         std::unique_ptr<BYTE[]> p(new (std::nothrow) BYTE[n]);
-        if (!p) return E_OUTOFMEMORY;
-        tt::UnwindUndo p_undo(p.get(), [](void *x) { delete[] (BYTE *)x; });
-        { tt::AppCall ac; hr = wic->GetProfileBytes(n, p.get(), &got); }
-        p_undo.end();
-        if (FAILED(hr)) return hr;
-        return color_context_adopt(f, D2D1_COLOR_SPACE_CUSTOM, std::move(p), std::min(n, got), out);
+        if (!p) { tt_heap_free(gbuf); return E_OUTOFMEMORY; }
+        UINT copy_n = std::min(n, got);
+        memcpy(p.get(), gbuf, copy_n);
+        tt_heap_free(gbuf);
+        return color_context_adopt(f, D2D1_COLOR_SPACE_CUSTOM, std::move(p), copy_n, out);
     }
-    UINT exif = 0;
-    if (type != 2 /* WICColorContextExifColorSpace */) return E_INVALIDARG;
-    { tt::AppCall ac; hr = wic->GetExifColorSpace(&exif); }
+    if (wb->type != 2 /* WICColorContextExifColorSpace */) { wb_undo.end(); tt_heap_free(wb); return E_INVALIDARG; }
+    { tt::AppCall ac; hr = wic->GetExifColorSpace(&wb->exif); }
+    UINT exif = wb->exif;
+    wb_undo.end();
+    tt_heap_free(wb);
     if (FAILED(hr)) return hr;
     if (exif == 1) return color_context_adopt(f, D2D1_COLOR_SPACE_SRGB, {}, 0, out);
     TT_FIXME("d2d1: no colour context for EXIF colour space %u\n", exif);   /* 2, Adobe RGB, needs a profile of it */
@@ -1196,11 +1235,28 @@ struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<ID2D1GdiMetafile1 *>(this));
+        struct SinkQiBuf { GUID iid; ID2D1GdiMetafileSink1 *sink1; };
+        auto *sq = (SinkQiBuf *)tt_heap_alloc(sizeof(SinkQiBuf), true);
+        if (!sq) return E_OUTOFMEMORY;
+        refs.hold(sq, [](void *p) { tt_heap_free(p); });
+        sq->iid = IID_ID2D1GdiMetafileSink1;
+        DWORD max_pay = 0;
+        for (const Rec &rec : recs) {
+            DWORD psz = rec.size > 8 ? rec.size - 8 : 0;
+            if (psz > max_pay) max_pay = psz;
+        }
+        BYTE *g_pay = nullptr;
+        if (max_pay > 0) {
+            g_pay = (BYTE *)tt_heap_alloc(max_pay, false);
+            if (!g_pay) return E_OUTOFMEMORY;
+            refs.hold(g_pay, [](void *p) { tt_heap_free(p); });
+        }
         HRESULT hr = S_OK;
         {
             tt::AppCall ac;
             ID2D1GdiMetafileSink1 *sink1 = nullptr;
-            if (SUCCEEDED(sink->QueryInterface(IID_ID2D1GdiMetafileSink1, (void **)&sink1)) && sink1) {
+            if (SUCCEEDED(sink->QueryInterface(sq->iid, (void **)&sq->sink1)) && sq->sink1) {
+                sink1 = sq->sink1;
                 if (!tt_probe_com_iface(sink1, 5, true)) {
                     if (tt_probe_com_iface(sink1, 3, true)) sink1->Release();
                     return E_INVALIDARG;
@@ -1211,7 +1267,11 @@ struct GdiMetafile final : Com<GdiMetafile, ID2D1GdiMetafile1> {
             }
             for (const Rec &rec : recs) {
                 DWORD payload_sz = rec.size > 8 ? rec.size - 8 : 0;
-                const void *payload = payload_sz ? (const void *)(data.data() + rec.off + 8) : nullptr;
+                const void *payload = nullptr;
+                if (payload_sz) {
+                    memcpy(g_pay, data.data() + rec.off + 8, payload_sz);
+                    payload = g_pay;
+                }
                 hr = sink1 ? sink1->ProcessRecord1(rec.type, payload, payload_sz, 0)
                            : sink->ProcessRecord(rec.type, payload, payload_sz);
                 if (FAILED(hr)) break;
@@ -1253,27 +1313,39 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
         if (!raw_heap) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         refs.hold(raw_heap, [](void *p) { delete (FallibleVec<BYTE> *)p; });
+        struct MfReadBuf {
+            BYTE chunk[4096];
+            GUID iid_seq;
+            GUID iid_stm;
+            D2DStream_ *s;
+            ULONG got;
+        };
+        auto *rb = (MfReadBuf *)tt_heap_alloc(sizeof(MfReadBuf), true);
+        if (!rb) return E_OUTOFMEMORY;
+        refs.hold(rb, [](void *p) { tt_heap_free(p); });
+        rb->iid_seq = IID_ISequentialStream_;
+        rb->iid_stm = IID_IStream_;
         {
             tt::AppCall ac;
             D2DStream_ *s = nullptr;
-            if (FAILED(stream->QueryInterface(IID_ISequentialStream_, (void **)&s)) || !s) {
-                s = nullptr;
-                if (FAILED(stream->QueryInterface(IID_IStream_, (void **)&s)) || !s) return E_INVALIDARG;
+            if (FAILED(stream->QueryInterface(rb->iid_seq, (void **)&rb->s)) || !rb->s) {
+                rb->s = nullptr;
+                if (FAILED(stream->QueryInterface(rb->iid_stm, (void **)&rb->s)) || !rb->s) return E_INVALIDARG;
             }
+            s = rb->s;
             if (!tt_probe_com_iface(s, 5, true)) {
                 if (tt_probe_com_iface(s, 3, true)) s->Release();
                 return E_INVALIDARG;
             }
             refs.hold(s, [](void *p) { if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((D2DStream_ *)p)->Release(); } });
-            BYTE chunk[4096];
             for (;;) {
                 if (raw_heap->size() >= (64u << 20)) { read_hr = E_OUTOFMEMORY; break; }
-                ULONG got = 0;
-                read_hr = s->Read(chunk, (ULONG)sizeof(chunk), &got);
+                rb->got = 0;
+                read_hr = s->Read(rb->chunk, (ULONG)sizeof(rb->chunk), &rb->got);
                 if (FAILED(read_hr)) break;
-                if (got > sizeof(chunk)) { read_hr = E_FAIL; break; }
-                if (got && (raw_heap->size() > (64u << 20) - got || !raw_heap->append(chunk, got))) { read_hr = E_OUTOFMEMORY; break; }
-                if (!got) break;
+                if (rb->got > sizeof(rb->chunk)) { read_hr = E_FAIL; break; }
+                if (rb->got && (raw_heap->size() > (64u << 20) - rb->got || !raw_heap->append(rb->chunk, rb->got))) { read_hr = E_OUTOFMEMORY; break; }
+                if (!rb->got) break;
             }
         }
         raw = std::move(*raw_heap);
@@ -1317,7 +1389,10 @@ HRESULT WINAPI Factory::CreateGdiMetafile(tt::IUnknown *stream, tt::IUnknown **o
     auto *mf = new (std::nothrow) GdiMetafile(this, std::move(raw), std::move(recs), b, dx, dy);
     if (!mf) return E_OUTOFMEMORY;
     mf->publish();
-    *out = mf;
+    if (!tt_poke(out, static_cast<tt::IUnknown *>(mf))) {
+        mf->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT gdi_metafile_check(tt::IUnknown *mf, Factory *f, D2D1_RECT_F *bounds)

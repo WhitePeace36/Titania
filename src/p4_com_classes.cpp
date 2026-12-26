@@ -33,6 +33,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/io_threads.h"
 #include "util/locked_copy.h"
 #include "util/guid.h"
 #include "util/live_com.h"
@@ -5380,21 +5381,23 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
 
     ULONG_PTR ensure_bm_acc()
     {
+        SelfPin pin(this);
         pthread_mutex_lock(&mu_);
         ULONG_PTR a = bm_acc_;
         ComBox<IUnknown> in = inner_;
         pthread_mutex_unlock(&mu_);
-        if (a || !in || !in->ptr) return a;
-        a = oledb_create_bm_accessor(in->ptr);
+        ComBoxPin<IUnknown> in_pin(std::move(in));
+        if (a || !in_pin) return a;
+        a = oledb_create_bm_accessor(in_pin.ptr());
         if (!a) return 0;
         ULONG_PTR drop = 0;
         pthread_mutex_lock(&mu_);
         if (!bm_acc_) bm_acc_ = a;
         else { drop = a; a = bm_acc_; }
         pthread_mutex_unlock(&mu_);
-        if (drop && in && in->ptr) {
+        if (drop && in_pin) {
             tt::CallRefs refs;
-            if (IAccessor_ *ia = qi_guest<IAccessor_>(in->ptr, IID_IAccessor_, {6})) {
+            if (IAccessor_ *ia = qi_guest<IAccessor_>(in_pin.ptr(), IID_IAccessor_, {6})) {
                 hold_com_safe(refs, ia);
                 { tt::AppCall app; ia->ReleaseAccessor(drop, nullptr); }
             }
@@ -6294,7 +6297,8 @@ class ADORecordsetObj final : public _Recordset_ {
         bool nfind = has_native_find_;
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
-        if (!raw || !raw->ptr) return E_FAIL;
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
+        if (!raw_pin) return E_FAIL;
         if (!fetched) {
             tt::CallRefs refs;
             ULONG_PTR got = 0;
@@ -6302,13 +6306,13 @@ class ADORecordsetObj final : public _Recordset_ {
             ULONG_PTR *ph = &hslot;
             HRESULT hr = E_FAIL;
             if (exact) {
-                if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
+                if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw_pin.ptr(), IID_IRowsetLocate_, {9})) {
                     hold_com_safe(refs, loc);
                     BYTE first_bm = 1 /* DBBMK_FIRST */;
                     { tt::AppCall app; hr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph); }
                 }
             } else {
-                if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {5})) {
+                if (IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, {5})) {
                     hold_com_safe(refs, rs);
                     { tt::AppCall app; hr = rs->GetNextRows(ch, 0, 1, &got, &ph); }
                 }
@@ -6333,7 +6337,7 @@ class ADORecordsetObj final : public _Recordset_ {
             }
             pthread_mutex_unlock(&mu_);
         }
-        raw_out = std::move(raw);
+        raw_out = raw_pin.take();
         if (hrow_out) *hrow_out = hrow;
         if (exact_out) *exact_out = exact;
         if (nfind_out) *nfind_out = nfind;
@@ -6372,7 +6376,7 @@ class ADORecordsetObj final : public _Recordset_ {
             if (IRowsetInfo_ *ri = qi_guest<IRowsetInfo_>(raw, IID_IRowsetInfo_, {3})) {
                 tt::CallRefs refs;
                 hold_com_safe(refs, ri);
-                static DWORD kRowsetPropIds[17] = {
+                static const DWORD kRowsetPropIds[17] = {
                     0x0058 /* OTHERUPDATEDELETE */, 0x0057 /* OTHERINSERT */, 0x0013 /* CANHOLDROWS */,
                     0x0015 /* CANSCROLLBACKWARDS */, 0x0075 /* UPDATABILITY */, 0x0082 /* IRowsetLocate */,
                     0x0085 /* IRowsetScroll */, 0x0086 /* IRowsetUpdate */, 0x0084 /* IRowsetResynch */,
@@ -6380,18 +6384,29 @@ class ADORecordsetObj final : public _Recordset_ {
                     0x00f9 /* IRowsetRefresh */, 0x00ec /* LOCKMODE */, 0x009f /* IRowsetIndex */,
                     0x0117 /* IRowsetCurrentIndex */, 0x0066 /* REMOVEDELETED */
                 };
-                static DWORD kProvPropIds[1] = { 7 /* KAGPROP_CONCURRENCY */ };
-                DBPROPIDSET_ idsets[2] = {};
-                idsets[0].rgPropertyIDs = kRowsetPropIds;
-                idsets[0].cPropertyIDs = 17;
-                idsets[0].guidPropertySet = DBPROPSET_ROWSET_;
-                idsets[1].rgPropertyIDs = kProvPropIds;
-                idsets[1].cPropertyIDs = 1;
-                idsets[1].guidPropertySet = DBPROPSET_PROVIDERROWSET_;
-                ULONG nsets = 0;
-                DBPROPSET_ *sets = nullptr;
+                static const DWORD kProvPropIds[1] = { 7 /* KAGPROP_CONCURRENCY */ };
+                struct PropQueryStage {
+                    DBPROPIDSET_ idsets[2];
+                    DWORD rowset_ids[17];
+                    DWORD prov_ids[1];
+                    ULONG nsets;
+                    DBPROPSET_ *sets;
+                };
+                GuestBuf pq_g;
+                auto *pq = static_cast<PropQueryStage *>(pq_g.alloc(sizeof(PropQueryStage), true));
+                if (!pq) return E_OUTOFMEMORY;
+                memcpy(pq->rowset_ids, kRowsetPropIds, sizeof(kRowsetPropIds));
+                memcpy(pq->prov_ids, kProvPropIds, sizeof(kProvPropIds));
+                pq->idsets[0].rgPropertyIDs = pq->rowset_ids;
+                pq->idsets[0].cPropertyIDs = 17;
+                pq->idsets[0].guidPropertySet = DBPROPSET_ROWSET_;
+                pq->idsets[1].rgPropertyIDs = pq->prov_ids;
+                pq->idsets[1].cPropertyIDs = 1;
+                pq->idsets[1].guidPropertySet = DBPROPSET_PROVIDERROWSET_;
                 HRESULT phr;
-                { tt::AppCall app; phr = ri->GetProperties(2, idsets, &nsets, &sets); }
+                { tt::AppCall app; phr = ri->GetProperties(2, pq->idsets, &pq->nsets, &pq->sets); }
+                ULONG nsets = pq->nsets;
+                DBPROPSET_ *sets = pq->sets;
                 if (phr >= 0 && sets && nsets <= 1024 &&
                     (nsets == 0 || tt_mem_readable(sets, (size_t)nsets * sizeof(DBPROPSET_)))) {
                     for (ULONG i = 0; i < nsets; i++) {
@@ -6484,7 +6499,10 @@ class ADORecordsetObj final : public _Recordset_ {
             if (from_put_rowset) lock_type_ = 4; /* adLockBatchOptimistic */
         }
         pthread_mutex_unlock(&mu_);
-        cleanup_rowset_out_of_lock(old_raw, old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
+        ComBoxPin<IUnknown> old_wrap_pin(std::move(old_wrap));
+        ComBoxPin<IUnknown> old_raw_pin(std::move(old_raw));
+        ComBox<IUnknown> tmp_raw = old_raw_pin.take();
+        cleanup_rowset_out_of_lock(tmp_raw, old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
         return S_OK;
     }
     P4PersistStreamTearOff<ADORecordsetObj, &CLSID_ADORecordset_> persist_stm_{ this };
@@ -6519,6 +6537,7 @@ public:
 
     void ensure_columns_loaded()
     {
+        SelfPin pin(this);
         pthread_mutex_lock(&mu_);
         if (columns_loaded_ || !raw_rowset_ || !raw_rowset_->ptr) {
             pthread_mutex_unlock(&mu_);
@@ -6527,7 +6546,8 @@ public:
         columns_loaded_ = true;
         ComBox<IUnknown> raw = raw_rowset_;
         pthread_mutex_unlock(&mu_);
-        load_columns_from_raw(raw->ptr);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
+        load_columns_from_raw(raw_pin.ptr());
     }
 
     HRESULT field_get_value(ADOFieldObj *f, VARIANT *v)
@@ -6555,12 +6575,13 @@ public:
         ULONG_PTR hrow = 0;
         bool exact = false, nfind = false;
         HRESULT hr = ensure_current_row(raw, &hrow, &exact, &nfind);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
         if (hr < 0) return hr;
         ULONG_PTR ord = f->col_ordinal();
-        ULONG_PTR acc = get_or_create_read_acc(raw->ptr, ord, nfind);
+        ULONG_PTR acc = get_or_create_read_acc(raw_pin.ptr(), ord, nfind);
         if (!acc) return E_FAIL;
         tt::CallRefs refs;
-        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {4});
+        IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, {4});
         if (!rs) return E_NOINTERFACE;
         hold_com_safe(refs, rs);
         VarRowBuf_ vbuf{};
@@ -6580,6 +6601,8 @@ public:
 
     HRESULT field_put_value(ADOFieldObj *f, VARIANT v)
     {
+        SelfPin pin(this);
+        SelfPin f_pin(f);
         pthread_mutex_lock(&mu_);
         bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
         LONG st = state_;
@@ -6620,12 +6643,13 @@ public:
         ULONG_PTR hrow = 0;
         bool exact = false, nfind = false;
         HRESULT hr = ensure_current_row(raw, &hrow, &exact, &nfind);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
         if (hr < 0) return hr;
         ULONG_PTR ord = f->col_ordinal();
-        ULONG_PTR acc = get_or_create_write_acc(raw->ptr, ord);
+        ULONG_PTR acc = get_or_create_write_acc(raw_pin.ptr(), ord);
         if (!acc) return E_FAIL;
         tt::CallRefs refs;
-        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw->ptr, IID_IRowsetUpdate_, {4});
+        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw_pin.ptr(), IID_IRowsetUpdate_, {4});
         if (!upd) return E_NOINTERFACE;
         hold_com_safe(refs, upd);
         { tt::AppCall app; hr = upd->SetData(hrow, acc, &v); }
@@ -6716,6 +6740,7 @@ public:
     }
     HRESULT WINAPI get_Bookmark(VARIANT *bm) override
     {
+        SelfPin pin(this);
         if (!bm || !tt_mem_writable(bm, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(bm);
         pthread_mutex_lock(&mu_);
@@ -6728,6 +6753,7 @@ public:
         ADO_LONGPTR_ pos = row_pos_idx_;
         ADO_LONGPTR_ cnt = row_count_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
         if (!has_raw) {
             if (pos < 0 || pos >= cnt) return AD_ERR_NOCURRENTREC_;
             bm->vt = VT_I4;
@@ -6737,13 +6763,14 @@ public:
         if (!exact) return AD_ERR_FEATURENOTAVAIL_;
         if (!hrow || !bm_acc) return AD_ERR_NOCURRENTREC_;
         int32_t bmv = 0;
-        if (!read_row_bm(raw->ptr, hrow, bm_acc, &bmv)) return E_FAIL;
+        if (!read_row_bm(raw_pin.ptr(), hrow, bm_acc, &bmv)) return E_FAIL;
         pthread_mutex_lock(&mu_);
         cur_bm_ = bmv;
         pthread_mutex_unlock(&mu_);
-        bm->vt = VT_R8;
-        bm->dblVal = (double)bmv;
-        return S_OK;
+        VARIANT out_v; tt_VariantInit(&out_v);
+        out_v.vt = VT_R8;
+        out_v.dblVal = (double)bmv;
+        return tt_poke_copy(bm, &out_v, sizeof(out_v)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_Bookmark(VARIANT bm) override
     {
@@ -6758,18 +6785,21 @@ public:
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
         SelfPin pin(this);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
         if (bm.vt == VT_EMPTY || bm.vt == VT_NULL) return AD_ERR_INVALIDARG_;
         if (!has_raw) return S_OK;
         if (!exact) return AD_ERR_FEATURENOTAVAIL_;
         VARIANT owned_bm;
         if (safe_copy_variant_ind(&bm, &owned_bm) < 0) return AD_ERR_INVALIDARG_;
+        VarBoxPin owned_pin(adopt_var(owned_bm));
+        if (!owned_pin) return E_OUTOFMEMORY;
         VARIANT iv; tt_VariantInit(&iv);
-        HRESULT vhr = tt_VariantChangeType(&iv, &owned_bm, 0, VT_I4);
-        tt_VariantClear(&owned_bm);
+        HRESULT vhr = tt_VariantChangeType(&iv, &owned_pin->v, 0, VT_I4);
+        owned_pin.set({});
         if (vhr < 0) return AD_ERR_INVALIDARG_;
         int32_t want_bm = iv.lVal;
         tt::CallRefs refs;
-        IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9});
+        IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw_pin.ptr(), IID_IRowsetLocate_, {9});
         if (!loc) return E_NOINTERFACE;
         hold_com_safe(refs, loc);
         if (had_hr && old_hr) {
@@ -6788,9 +6818,9 @@ public:
             pthread_mutex_unlock(&mu_);
             return hr < 0 ? hr : AD_ERR_NOCURRENTREC_;
         }
-        RawHrowHold *hh = hold_raw_hrow(refs, raw->ptr, got_hr);
+        RawHrowHold *hh = hold_raw_hrow(refs, raw_pin.ptr(), got_hr);
         int32_t new_bm = want_bm;
-        if (bm_acc) read_row_bm(raw->ptr, got_hr, bm_acc, &new_bm);
+        if (bm_acc) read_row_bm(raw_pin.ptr(), got_hr, bm_acc, &new_bm);
         if (hh) hh->hrow = 0;
         pthread_mutex_lock(&mu_);
         cur_hrow_ = got_hr;
@@ -6848,10 +6878,11 @@ public:
         ULONG_PTR ch = filter_chapter_;
         ADO_LONGPTR_ cnt = row_count_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
         if (!has_raw) { *c = cnt; return S_OK; }
         if (!exact) { *c = -1; return S_OK; }
         tt::CallRefs refs;
-        if (IRowsetExactScroll_ *es = qi_guest<IRowsetExactScroll_>(raw->ptr, IID_IRowsetExactScroll_, {14})) {
+        if (IRowsetExactScroll_ *es = qi_guest<IRowsetExactScroll_>(raw_pin.ptr(), IID_IRowsetExactScroll_, {14})) {
             hold_com_safe(refs, es);
             ULONG_PTR total = 0;
             HRESULT hr;
@@ -6911,12 +6942,13 @@ public:
             return S_OK;
         }
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
 
         tt::CallRefs refs;
-        IAccessor_ *ia = qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {3, 4, 6});
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw_pin.ptr(), IID_IAccessor_, {3, 4, 6});
         if (!ia) return E_NOINTERFACE;
         hold_com_safe(refs, ia);
-        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw->ptr, IID_IRowsetUpdate_, {5});
+        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw_pin.ptr(), IID_IRowsetUpdate_, {5});
         if (!upd) return E_NOINTERFACE;
         hold_com_safe(refs, upd);
         ULONG_PTR hacc = 0;
@@ -6934,16 +6966,16 @@ public:
             if (ah) ah->refs_to_drop = 0;
             { tt::AppCall app; ia->ReleaseAccessor(hacc, &rc); }
             if (hr >= 0) {
-                RawHrowHold *hh = hold_raw_hrow(refs, raw->ptr, new_hrow);
+                RawHrowHold *hh = hold_raw_hrow(refs, raw_pin.ptr(), new_hrow);
                 if (had_hr && old_hr) {
-                    if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {6})) {
+                    if (IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, {6})) {
                         hold_com_safe(refs, rs);
                         { tt::AppCall app; rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr); }
                         refs.undo(rs);
                     }
                 }
                 int32_t new_bm = 0;
-                if (exact && bm_acc) read_row_bm(raw->ptr, new_hrow, bm_acc, &new_bm);
+                if (exact && bm_acc) read_row_bm(raw_pin.ptr(), new_hrow, bm_acc, &new_bm);
                 if (hh) hh->hrow = 0;
                 pthread_mutex_lock(&mu_);
                 cur_hrow_ = new_hrow;
@@ -6968,11 +7000,12 @@ public:
         bool had_row = has_cur_row_;
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
         if (!has_raw) return S_OK;
         if (!had_row || !hrow) return AD_ERR_NOCURRENTREC_;
 
         tt::CallRefs refs;
-        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw->ptr, IID_IRowsetUpdate_, {8, 9});
+        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw_pin.ptr(), IID_IRowsetUpdate_, {8, 9});
         if (!upd) return E_NOINTERFACE;
         hold_com_safe(refs, upd);
         DWORD rstatus = 0;
@@ -6986,7 +7019,7 @@ public:
         if (ust) tt_CoTaskMemFree(ust);
         refs.undo(upd);
 
-        if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {3, 6})) {
+        if (IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, {3, 6})) {
             hold_com_safe(refs, rs);
             release_old_row_with_addref(rs, hrow);
             refs.undo(rs);
@@ -7024,8 +7057,12 @@ public:
         cur_hrow_ = 0; has_cur_row_ = false; filter_chapter_ = 0; bm_acc_ = 0;
         columns_loaded_ = false; row_fetched_once_ = false; supports_mask_ = 0;
         pthread_mutex_unlock(&mu_);
-        if (flds && flds->ptr) flds->ptr->clear();
-        cleanup_rowset_out_of_lock(old_raw, old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
+        ComBoxPin<ADOFieldsObj> flds_pin(std::move(flds));
+        ComBoxPin<IUnknown> old_wrap_pin(std::move(old_wrap));
+        ComBoxPin<IUnknown> old_raw_pin(std::move(old_raw));
+        if (flds_pin) flds_pin.ptr()->clear();
+        ComBox<IUnknown> tmp_raw = old_raw_pin.take();
+        cleanup_rowset_out_of_lock(tmp_raw, old_hrow, old_had_hrow, old_ch, old_bm, old_r, old_w, old_seek);
         return S_OK;
     }
     HRESULT WINAPI Delete(LONG) override { return S_OK; }
@@ -7063,9 +7100,10 @@ public:
         ULONG_PTR bm_acc = bm_acc_;
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
 
         tt::CallRefs refs;
-        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6});
+        IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6});
         if (!rs) return E_NOINTERFACE;
         hold_com_safe(refs, rs);
         if (had_hr && old_hr && !was_eof) {
@@ -7075,7 +7113,7 @@ public:
         ULONG_PTR *ph = &hslot;
         HRESULT hr = E_FAIL;
         if (exact) {
-            if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
+            if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw_pin.ptr(), IID_IRowsetLocate_, {9})) {
                 hold_com_safe(refs, loc);
                 int32_t use_bm = bm ? bm : 1;
                 { tt::AppCall app; hr = loc->GetRowsAt(0, ch, sizeof(use_bm), (const BYTE *)&use_bm, 1, 1, &got, &ph); }
@@ -7088,9 +7126,9 @@ public:
         if (was_eof) return AD_ERR_NOCURRENTREC_;
         ULONG_PTR got_hr = 0;
         if (hr >= 0 && got > 0 && read_hrow_out(ph, &got_hr)) {
-            RawHrowHold *hh = hold_raw_hrow(refs, raw->ptr, got_hr);
+            RawHrowHold *hh = hold_raw_hrow(refs, raw_pin.ptr(), got_hr);
             int32_t new_bm = bm + 1;
-            if (exact && bm_acc) read_row_bm(raw->ptr, got_hr, bm_acc, &new_bm);
+            if (exact && bm_acc) read_row_bm(raw_pin.ptr(), got_hr, bm_acc, &new_bm);
             if (hh) hh->hrow = 0;
             pthread_mutex_lock(&mu_);
             cur_hrow_ = got_hr;
@@ -7129,9 +7167,10 @@ public:
         ULONG_PTR bm_acc = bm_acc_;
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
 
         tt::CallRefs refs;
-        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6});
+        IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{3, 5, 6});
         if (!rs) return E_NOINTERFACE;
         hold_com_safe(refs, rs);
         if (had_hr && old_hr) {
@@ -7141,7 +7180,7 @@ public:
         ULONG_PTR *ph = &hslot;
         HRESULT hr = E_FAIL;
         if (exact) {
-            if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
+            if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw_pin.ptr(), IID_IRowsetLocate_, {9})) {
                 hold_com_safe(refs, loc);
                 int32_t use_bm = bm ? bm : 1;
                 { tt::AppCall app; hr = loc->GetRowsAt(0, ch, sizeof(use_bm), (const BYTE *)&use_bm, -1, -1, &got, &ph); }
@@ -7153,9 +7192,9 @@ public:
         refs.undo(rs);
         ULONG_PTR got_hr = 0;
         if (hr >= 0 && got > 0 && read_hrow_out(ph, &got_hr)) {
-            RawHrowHold *hh = hold_raw_hrow(refs, raw->ptr, got_hr);
+            RawHrowHold *hh = hold_raw_hrow(refs, raw_pin.ptr(), got_hr);
             int32_t new_bm = bm > 1 ? bm - 1 : 1;
-            if (exact && bm_acc) read_row_bm(raw->ptr, got_hr, bm_acc, &new_bm);
+            if (exact && bm_acc) read_row_bm(raw_pin.ptr(), got_hr, bm_acc, &new_bm);
             if (hh) hh->hrow = 0;
             pthread_mutex_lock(&mu_);
             cur_hrow_ = got_hr;
@@ -7192,9 +7231,10 @@ public:
         ULONG_PTR bm_acc = bm_acc_;
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
 
         tt::CallRefs refs;
-        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{5, 6, 7});
+        IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, exact ? std::initializer_list<size_t>{3, 6} : std::initializer_list<size_t>{5, 6, 7});
         if (!rs) return E_NOINTERFACE;
         hold_com_safe(refs, rs);
         if (had_hr && old_hr) {
@@ -7208,7 +7248,7 @@ public:
         ULONG_PTR *ph = &hslot;
         HRESULT hr = E_FAIL;
         if (exact) {
-            if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
+            if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw_pin.ptr(), IID_IRowsetLocate_, {9})) {
                 hold_com_safe(refs, loc);
                 BYTE first_bm = 1 /* DBBMK_FIRST */;
                 { tt::AppCall app; hr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph); }
@@ -7220,9 +7260,9 @@ public:
         refs.undo(rs);
         ULONG_PTR got_hr = 0;
         if (hr >= 0 && got > 0 && read_hrow_out(ph, &got_hr)) {
-            RawHrowHold *hh = hold_raw_hrow(refs, raw->ptr, got_hr);
+            RawHrowHold *hh = hold_raw_hrow(refs, raw_pin.ptr(), got_hr);
             int32_t new_bm = 1;
-            if (exact && bm_acc) read_row_bm(raw->ptr, got_hr, bm_acc, &new_bm);
+            if (exact && bm_acc) read_row_bm(raw_pin.ptr(), got_hr, bm_acc, &new_bm);
             if (hh) hh->hrow = 0;
             pthread_mutex_lock(&mu_);
             cur_hrow_ = got_hr;
@@ -7262,26 +7302,37 @@ public:
         VarBox sv = source_;
         ComBox<ADOFieldsObj> flds = fields_;
         pthread_mutex_unlock(&mu_);
+        VarBoxPin ac_pin(std::move(ac));
+        VarBoxPin sv_pin(std::move(sv));
+        ComBoxPin<ADOFieldsObj> flds_pin(std::move(flds));
 
-        std::u16string tbl;
-        if (src.vt == VT_BSTR && src.bstrVal) safe_read_wstr(src.bstrVal, &tbl, true);
-        else if (sv && sv->v.vt == VT_BSTR && sv->v.bstrVal) safe_read_wstr(sv->v.bstrVal, &tbl, true);
+        GuestBuf tbl_g;
+        WCHAR *tbl_w = nullptr;
+        {
+            std::u16string tbl;
+            if (src.vt == VT_BSTR && src.bstrVal) safe_read_wstr(src.bstrVal, &tbl, true);
+            else if (sv_pin && sv_pin->v.vt == VT_BSTR && sv_pin->v.bstrVal) safe_read_wstr(sv_pin->v.bstrVal, &tbl, true);
+            if (!tbl.empty()) {
+                tbl_w = tbl_g.alloc_wstr(tbl);
+                if (!tbl_w) return E_OUTOFMEMORY;
+            }
+        }
 
         IUnknown *conn_unk = nullptr;
         bool has_conn_str = false;
         if (conn_var.vt == VT_UNKNOWN && conn_var.punkVal) conn_unk = conn_var.punkVal;
         else if (conn_var.vt == VT_DISPATCH && conn_var.pdispVal) conn_unk = conn_var.pdispVal;
         else if (conn_var.vt == VT_BSTR && conn_var.bstrVal) has_conn_str = true;
-        else if (ac && ac->v.vt == VT_UNKNOWN && ac->v.punkVal) conn_unk = ac->v.punkVal;
-        else if (ac && ac->v.vt == VT_DISPATCH && ac->v.pdispVal) conn_unk = ac->v.pdispVal;
-        else if (ac && ac->v.vt == VT_BSTR && ac->v.bstrVal) has_conn_str = true;
+        else if (ac_pin && ac_pin->v.vt == VT_UNKNOWN && ac_pin->v.punkVal) conn_unk = ac_pin->v.punkVal;
+        else if (ac_pin && ac_pin->v.vt == VT_DISPATCH && ac_pin->v.pdispVal) conn_unk = ac_pin->v.pdispVal;
+        else if (ac_pin && ac_pin->v.vt == VT_BSTR && ac_pin->v.bstrVal) has_conn_str = true;
         if (conn_unk && !tt_probe_com_slots(conn_unk, {})) return E_INVALIDARG;
 
         LONG nfields = 0;
-        if (flds && flds->ptr) flds->ptr->get_Count(&nfields);
+        if (flds_pin) flds_pin.ptr()->get_Count(&nfields);
         if (!conn_unk && !has_conn_str && nfields == 0) return AD_ERR_INVALIDCONN_;
 
-        if (conn_unk && !tbl.empty()) {
+        if (conn_unk && tbl_w) {
             tt::CallRefs refs;
             if (ADOConnectionConstruction15_ *cc = qi_guest<ADOConnectionConstruction15_>(conn_unk, IID_ADOConnectionConstruction15_, {4})) {
                 hold_com_safe(refs, cc);
@@ -7294,9 +7345,6 @@ public:
                         tt::com_release_safe(cmd_cre);
                     if (IOpenRowset_ *orst = qi_guest<IOpenRowset_>(sess, IID_IOpenRowset_, {3})) {
                         hold_com_safe(refs, orst);
-                        GuestBuf tbl_g;
-                        WCHAR *tbl_w = tbl_g.alloc_wstr(tbl);
-                        if (!tbl_w) return E_OUTOFMEMORY;
                         DBID_ table_id{};
                         table_id.eKind = 2 /* DBKIND_NAME */;
                         table_id.uName.pwszName = tbl_w;
@@ -7394,6 +7442,7 @@ public:
     HRESULT WINAPI _xResync(LONG) override { return S_OK; }
     HRESULT WINAPI Update(VARIANT fields_arg, VARIANT val_arg) override
     {
+        SelfPin pin(this);
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
         bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
@@ -7402,29 +7451,31 @@ public:
         bool had_row = has_cur_row_;
         ComBox<ADOFieldsObj> flds = fields_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
+        ComBoxPin<ADOFieldsObj> flds_pin(std::move(flds));
         if (!has_raw) return S_OK;
         if (!had_row || !hrow) return AD_ERR_NOCURRENTREC_;
         if (fields_arg.vt == VT_ERROR || fields_arg.vt == VT_EMPTY) return S_OK;
 
         ULONG_PTR ord = 0;
-        if (flds && flds->ptr) {
+        if (flds_pin) {
             if (fields_arg.vt == VT_BSTR && fields_arg.bstrVal) {
                 std::u16string nm;
                 if (!safe_read_wstr(fields_arg.bstrVal, &nm, true)) return E_INVALIDARG;
-                if (!flds->ptr->find_field(nm, &ord, nullptr)) return AD_ERR_ITEMNOTFOUND_;
+                if (!flds_pin.ptr()->find_field(nm, &ord, nullptr)) return AD_ERR_ITEMNOTFOUND_;
             } else {
                 LONG idx = 0;
-                if (!ado_variant_to_index(&fields_arg, &idx) || idx < 0 || !flds->ptr->get_field_by_index((size_t)idx, &ord))
+                if (!ado_variant_to_index(&fields_arg, &idx) || idx < 0 || !flds_pin.ptr()->get_field_by_index((size_t)idx, &ord))
                     return AD_ERR_ITEMNOTFOUND_;
             }
         }
         if (!ord) return AD_ERR_ITEMNOTFOUND_;
 
         tt::CallRefs refs;
-        IAccessor_ *ia = qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {3, 4, 6});
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw_pin.ptr(), IID_IAccessor_, {3, 4, 6});
         if (!ia) return E_NOINTERFACE;
         hold_com_safe(refs, ia);
-        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw->ptr, IID_IRowsetUpdate_, {4});
+        IRowsetUpdate_ *upd = qi_guest<IRowsetUpdate_>(raw_pin.ptr(), IID_IRowsetUpdate_, {4});
         if (!upd) return E_NOINTERFACE;
         hold_com_safe(refs, upd);
         DBBINDING_ b{};
@@ -7725,31 +7776,37 @@ public:
         int32_t bm = cur_bm_;
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
+        ComBoxPin<ADOFieldsObj> flds_pin(std::move(flds));
         if (!has_raw) return S_OK;
 
         /* Win11 msado15 reads current bookmark on exact-scroll rowsets before validating criteria */
         if (exact && had_hr && hrow && bm_acc) {
-            read_row_bm(raw->ptr, hrow, bm_acc, &bm);
+            read_row_bm(raw_pin.ptr(), hrow, bm_acc, &bm);
         }
-        std::u16string crit, col, val;
-        DWORD op = 0;
-        if (!criteria || !safe_read_wstr(criteria, &crit, true) || !ado_parse_criteria(crit, &col, &op, &val))
-            return AD_ERR_INVALIDARG_;
-
         ULONG_PTR ord = 0;
-        if (!flds || !flds->ptr || !flds->ptr->find_field(col, &ord, nullptr))
-            return AD_ERR_ITEMNOTFOUND_;
+        DWORD op = 0;
+        BSTR fb = nullptr;
+        {
+            std::u16string crit, col, val;
+            if (!criteria || !safe_read_wstr(criteria, &crit, true) || !ado_parse_criteria(crit, &col, &op, &val))
+                return AD_ERR_INVALIDARG_;
+            if (!flds_pin || !flds_pin.ptr()->find_field(col, &ord, nullptr))
+                return AD_ERR_ITEMNOTFOUND_;
+            fb = alloc_bstr(val);
+        }
 
-        ULONG_PTR wacc = get_or_create_write_acc(raw->ptr, ord);
-        if (!wacc) return E_FAIL;
         tt::CallRefs refs;
-        IAccessor_ *ia = qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {3, 6});
+        if (fb) refs.hold(fb, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
+        ULONG_PTR wacc = get_or_create_write_acc(raw_pin.ptr(), ord);
+        if (!wacc) return E_FAIL;
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw_pin.ptr(), IID_IAccessor_, {3, 6});
         if (!ia) return E_NOINTERFACE;
         hold_com_safe(refs, ia);
-        IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {3, 6});
+        IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, {3, 6});
         if (!rs) return E_NOINTERFACE;
         hold_com_safe(refs, rs);
-        IRowsetFind_ *rf = qi_guest<IRowsetFind_>(raw->ptr, IID_IRowsetFind_, {3});
+        IRowsetFind_ *rf = qi_guest<IRowsetFind_>(raw_pin.ptr(), IID_IRowsetFind_, {3});
         if (!rf) return E_NOINTERFACE;
         hold_com_safe(refs, rf);
 
@@ -7759,8 +7816,6 @@ public:
         if (had_hr && hrow) {
             release_old_row_with_addref(rs, hrow);
         }
-        BSTR fb = alloc_bstr(val);
-        if (fb) refs.hold(fb, [](void *p) { tt_SysFreeString(static_cast<BSTR>(p)); });
         VARIANT fv; tt_VariantInit(&fv);
         fv.vt = VT_BSTR; fv.bstrVal = fb;
         ULONG_PTR got = 0, hslot = 0;
@@ -7775,9 +7830,9 @@ public:
         if (fb) refs.undo(fb);
         ULONG_PTR got_hr = 0;
         if (hr >= 0 && got > 0 && read_hrow_out(ph, &got_hr)) {
-            RawHrowHold *hh = hold_raw_hrow(refs, raw->ptr, got_hr);
+            RawHrowHold *hh = hold_raw_hrow(refs, raw_pin.ptr(), got_hr);
             int32_t new_bm = bm;
-            if (exact && bm_acc) read_row_bm(raw->ptr, got_hr, bm_acc, &new_bm);
+            if (exact && bm_acc) read_row_bm(raw_pin.ptr(), got_hr, bm_acc, &new_bm);
             if (hh) hh->hrow = 0;
             pthread_mutex_lock(&mu_);
             cur_hrow_ = got_hr;
@@ -7867,10 +7922,12 @@ public:
         bool had_hr = has_cur_row_;
         ULONG_PTR ch = filter_chapter_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
+        ComBoxPin<ADOFieldsObj> flds_pin(std::move(flds));
         if (!has_raw) return S_OK;
 
         tt::CallRefs refs;
-        IRowsetCurrentIndex_ *ci = qi_guest<IRowsetCurrentIndex_>(raw->ptr, IID_IRowsetCurrentIndex_, {3, 4});
+        IRowsetCurrentIndex_ *ci = qi_guest<IRowsetCurrentIndex_>(raw_pin.ptr(), IID_IRowsetCurrentIndex_, {3, 4});
         if (!ci) return E_NOINTERFACE;
         hold_com_safe(refs, ci);
         ULONG_PTR nkeys = 0;
@@ -7894,8 +7951,8 @@ public:
                         memcpy(&cid, desc.pColumnID, sizeof(cid));
                         if (i == 0 && cid.eKind == 2 /* DBKIND_NAME */ && cid.uName.pwszName) {
                             std::u16string col;
-                            if (safe_read_wstr(cid.uName.pwszName, &col, true) && flds && flds->ptr)
-                                flds->ptr->find_field(col, &ord, nullptr);
+                            if (safe_read_wstr(cid.uName.pwszName, &col, true) && flds_pin)
+                                flds_pin.ptr()->find_field(col, &ord, nullptr);
                         }
                         if (cid.eKind == 2 && cid.uName.pwszName)
                             tt_CoTaskMemFree(cid.uName.pwszName);
@@ -7919,7 +7976,7 @@ public:
         }
         if (hr < 0) return hr;
 
-        IAccessor_ *ia = qi_guest<IAccessor_>(raw->ptr, IID_IAccessor_, {4});
+        IAccessor_ *ia = qi_guest<IAccessor_>(raw_pin.ptr(), IID_IAccessor_, {4});
         if (!ia) return E_NOINTERFACE;
         hold_com_safe(refs, ia);
         DBBINDING_ b{};
@@ -7938,13 +7995,13 @@ public:
         old_seek = seek_acc_;
         seek_acc_ = hacc;
         pthread_mutex_unlock(&mu_);
-        if (old_seek) release_one_accessor(raw->ptr, old_seek);
+        if (old_seek) release_one_accessor(raw_pin.ptr(), old_seek);
 
         { tt::AppCall app; hr = ci->Seek(hacc, 1, &key_vals, (DWORD)seek_opt); }
         refs.undo(ci);
         if (hr < 0) return hr;
 
-        if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {3, 5, 6})) {
+        if (IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, {3, 5, 6})) {
             hold_com_safe(refs, rs);
             if (had_hr && old_hr) {
                 release_old_row_with_addref(rs, old_hr);
@@ -7959,9 +8016,9 @@ public:
             refs.undo(rs);
             ULONG_PTR got_hr = 0;
             if (ghr >= 0 && got > 0 && read_hrow_out(ph, &got_hr)) {
-                RawHrowHold *hh = hold_raw_hrow(refs, raw->ptr, got_hr);
+                RawHrowHold *hh = hold_raw_hrow(refs, raw_pin.ptr(), got_hr);
                 int32_t new_bm = 1;
-                if (exact && bm_acc) read_row_bm(raw->ptr, got_hr, bm_acc, &new_bm);
+                if (exact && bm_acc) read_row_bm(raw_pin.ptr(), got_hr, bm_acc, &new_bm);
                 if (hh) hh->hrow = 0;
                 pthread_mutex_lock(&mu_);
                 cur_hrow_ = got_hr;
@@ -7983,26 +8040,33 @@ public:
     HRESULT WINAPI put_Index(BSTR s) override
     {
         SelfPin pin(this);
-        std::u16string u;
-        if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        index_ = u;
-        bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
-        ComBox<IUnknown> raw = raw_rowset_;
-        bool exact = exact_scroll_;
-        ULONG_PTR bm_acc = bm_acc_;
-        ULONG_PTR ch = filter_chapter_;
-        ULONG_PTR old_hr = cur_hrow_;
-        bool had_hr = has_cur_row_;
-        pthread_mutex_unlock(&mu_);
-        if (!has_raw) return S_OK;
+        GuestBuf idx_g;
+        WCHAR *idx_w = nullptr;
+        bool has_raw = false, exact = false, had_hr = false;
+        ULONG_PTR bm_acc = 0, ch = 0, old_hr = 0;
+        ComBox<IUnknown> raw;
+        {
+            std::u16string u;
+            if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_);
+            index_ = u;
+            has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
+            raw = raw_rowset_;
+            exact = exact_scroll_;
+            bm_acc = bm_acc_;
+            ch = filter_chapter_;
+            old_hr = cur_hrow_;
+            had_hr = has_cur_row_;
+            pthread_mutex_unlock(&mu_);
+            if (!has_raw) return S_OK;
+            idx_w = idx_g.alloc_wstr(u);
+        }
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
+        if (!idx_w) return E_OUTOFMEMORY;
 
         tt::CallRefs refs;
-        if (IRowsetCurrentIndex_ *ci = qi_guest<IRowsetCurrentIndex_>(raw->ptr, IID_IRowsetCurrentIndex_, {7})) {
+        if (IRowsetCurrentIndex_ *ci = qi_guest<IRowsetCurrentIndex_>(raw_pin.ptr(), IID_IRowsetCurrentIndex_, {7})) {
             hold_com_safe(refs, ci);
-            GuestBuf idx_g;
-            WCHAR *idx_w = idx_g.alloc_wstr(u);
-            if (!idx_w) return E_OUTOFMEMORY;
             DBID_ id{};
             id.eKind = 2 /* DBKIND_NAME */;
             id.uName.pwszName = idx_w;
@@ -8011,7 +8075,7 @@ public:
             refs.undo(ci);
             if (hr < 0) return hr;
             if (had_hr && old_hr) {
-                if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {6})) {
+                if (IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, {6})) {
                     hold_com_safe(refs, rs);
                     { tt::AppCall app; rs->ReleaseRows(1, &old_hr, nullptr, nullptr, nullptr); }
                     refs.undo(rs);
@@ -8021,14 +8085,14 @@ public:
             ULONG_PTR *ph = &hslot;
             HRESULT fhr = E_FAIL;
             if (exact) {
-                if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw->ptr, IID_IRowsetLocate_, {9})) {
+                if (IRowsetLocate_ *loc = qi_guest<IRowsetLocate_>(raw_pin.ptr(), IID_IRowsetLocate_, {9})) {
                     hold_com_safe(refs, loc);
                     BYTE first_bm = 1;
                     { tt::AppCall app; fhr = loc->GetRowsAt(0, ch, 1, &first_bm, 0, 1, &got, &ph); }
                     refs.undo(loc);
                 }
             } else {
-                if (IRowset_ *rs = qi_guest<IRowset_>(raw->ptr, IID_IRowset_, {5, 7})) {
+                if (IRowset_ *rs = qi_guest<IRowset_>(raw_pin.ptr(), IID_IRowset_, {5, 7})) {
                     hold_com_safe(refs, rs);
                     { tt::AppCall app; rs->RestartPosition(ch); fhr = rs->GetNextRows(ch, 0, 1, &got, &ph); }
                     refs.undo(rs);
@@ -8036,9 +8100,9 @@ public:
             }
             ULONG_PTR got_hr = 0;
             if (fhr >= 0 && got > 0 && read_hrow_out(ph, &got_hr)) {
-                RawHrowHold *hh = hold_raw_hrow(refs, raw->ptr, got_hr);
+                RawHrowHold *hh = hold_raw_hrow(refs, raw_pin.ptr(), got_hr);
                 int32_t new_bm = 1;
-                if (exact && bm_acc) read_row_bm(raw->ptr, got_hr, bm_acc, &new_bm);
+                if (exact && bm_acc) read_row_bm(raw_pin.ptr(), got_hr, bm_acc, &new_bm);
                 if (hh) hh->hrow = 0;
                 pthread_mutex_lock(&mu_);
                 cur_hrow_ = got_hr;
@@ -8065,11 +8129,11 @@ public:
         pthread_mutex_lock(&mu_);
         bool has_raw = (raw_rowset_ && raw_rowset_->ptr != nullptr);
         ComBox<IUnknown> raw = raw_rowset_;
-        std::u16string u = index_;
         pthread_mutex_unlock(&mu_);
+        ComBoxPin<IUnknown> raw_pin(std::move(raw));
         if (has_raw) {
             tt::CallRefs refs;
-            if (IRowsetCurrentIndex_ *ci = qi_guest<IRowsetCurrentIndex_>(raw->ptr, IID_IRowsetCurrentIndex_, {6})) {
+            if (IRowsetCurrentIndex_ *ci = qi_guest<IRowsetCurrentIndex_>(raw_pin.ptr(), IID_IRowsetCurrentIndex_, {6})) {
                 hold_com_safe(refs, ci);
                 DBID_ *id = nullptr;
                 HRESULT hr;
@@ -8089,6 +8153,9 @@ public:
                 }
             }
         }
+        pthread_mutex_lock(&mu_);
+        std::u16string u = index_;
+        pthread_mutex_unlock(&mu_);
         return copy_bstr_out(u, s);
     }
     HRESULT WINAPI Save(VARIANT, LONG) override { return S_OK; }
@@ -15194,27 +15261,27 @@ static bool sp_match_one_clause(ISpDataKey_ *attrs, const std::u16string &clause
     size_t neq = clause.find(u"!=");
     size_t eq  = clause.find(u'=');
     bool is_neg = (neq != std::u16string::npos && (eq == std::u16string::npos || neq < eq));
-    std::u16string key, want;
-    bool has_val = false;
-    if (is_neg) {
-        key = sp_trim(clause.substr(0, neq));
-        want = sp_trim(clause.substr(neq + 2));
-        has_val = true;
-    } else if (eq != std::u16string::npos) {
-        key = sp_trim(clause.substr(0, eq));
-        want = sp_trim(clause.substr(eq + 1));
-        has_val = true;
-    } else {
-        key = sp_trim(clause);
+    bool has_val = is_neg || eq != std::u16string::npos;
+    GuestBuf key_g, raw_g;
+    WCHAR *key_w = nullptr;
+    {
+        std::u16string key;
+        if (is_neg) key = sp_trim(clause.substr(0, neq));
+        else if (eq != std::u16string::npos) key = sp_trim(clause.substr(0, eq));
+        else key = sp_trim(clause);
+        if (key.empty()) return true;
+        if (attrs) {
+            key_w = key_g.alloc_wstr(key);
+            if (!key_w) return false;
+        }
     }
-    if (key.empty()) return true;
     WCHAR *raw = nullptr;
     HRESULT hr = SPERR_NOT_FOUND_;
     if (attrs) {
-        GuestBuf key_g;
-        WCHAR *key_w = key_g.alloc_wstr(key);
-        if (!key_w) return false;
-        { tt::AppCall app; hr = attrs->GetStringValue(key_w, &raw); }
+        auto **raw_p = static_cast<WCHAR **>(raw_g.alloc(sizeof(WCHAR *), true));
+        if (!raw_p) return false;
+        { tt::AppCall app; hr = attrs->GetStringValue(key_w, raw_p); }
+        raw = *raw_p;
     }
     if (hr < 0 || !raw) {
         return is_neg;
@@ -15223,6 +15290,7 @@ static bool sp_match_one_clause(ISpDataKey_ *attrs, const std::u16string &clause
     safe_read_wstr(raw, &actual, true);
     tt_CoTaskMemFree(raw);
     if (!has_val) return true;
+    std::u16string want = is_neg ? sp_trim(clause.substr(neq + 2)) : sp_trim(clause.substr(eq + 1));
     auto vals = sp_split_semi(actual);
     bool found = false;
     if (vals.empty() && want.empty()) found = true;
@@ -15231,52 +15299,62 @@ static bool sp_match_one_clause(ISpDataKey_ *attrs, const std::u16string &clause
     }
     return is_neg ? !found : found;
 }
+static ISpDataKey_ *sp_open_attrs_guest(ISpObjectToken_ *tok)
+{
+    if (!tt_probe_com_slots(tok, {9})) return nullptr;
+    static const WCHAR kAttrs[] = { 'A','t','t','r','i','b','u','t','e','s',0 };
+    struct AttrOpenStage {
+        WCHAR name[12];
+        ISpDataKey_ *attrs;
+    };
+    GuestBuf gb;
+    auto *st = static_cast<AttrOpenStage *>(gb.alloc(sizeof(AttrOpenStage), true));
+    if (!st) return nullptr;
+    memcpy(st->name, kAttrs, sizeof(kAttrs));
+    HRESULT ohr = E_FAIL;
+    { tt::AppCall app; ohr = tok->OpenKey(st->name, &st->attrs); }
+    ISpDataKey_ *attrs = (ohr >= 0) ? st->attrs : nullptr;
+    if (attrs && !tt_probe_com_slots(attrs, {6})) {
+        tt::com_release_safe(attrs);
+        attrs = nullptr;
+    }
+    return attrs;
+}
 static bool sp_token_matches_attribs(ISpObjectToken_ *tok, const std::u16string &attribs)
 {
-    auto clauses = sp_split_semi(attribs);
-    if (clauses.empty()) return true;
-    ISpDataKey_ *attrs = nullptr;
-    static const WCHAR kAttrs[] = { 'A','t','t','r','i','b','u','t','e','s',0 };
-    if (tt_probe_com_slots(tok, {9})) {
-        HRESULT ohr;
-        { tt::AppCall app; ohr = tok->OpenKey(kAttrs, &attrs); }
-        if (ohr < 0) attrs = nullptr;
-        else if (attrs && !tt_probe_com_slots(attrs, {6})) {
-            tt::com_release_safe(attrs);
-            attrs = nullptr;
-        }
-    }
+    auto *clauses = new (std::nothrow) std::vector<std::u16string>(sp_split_semi(attribs));
+    if (!clauses) return false;
+    if (clauses->empty()) { delete clauses; return true; }
+    tt::UnwindUndo cl_undo(clauses, [](void *p) { delete static_cast<std::vector<std::u16string> *>(p); });
+    ISpDataKey_ *attrs = sp_open_attrs_guest(tok);
     tt::UnwindUndo attrs_undo(attrs, [](void *p) { if (p) tt::com_release_safe(static_cast<ISpDataKey_ *>(p)); });
     bool ok = true;
-    for (const auto &c : clauses) {
+    for (const auto &c : *clauses) {
         if (!sp_match_one_clause(attrs, c)) { ok = false; break; }
     }
     attrs_undo.end();
     tt::com_release_safe(attrs);
+    cl_undo.end();
+    delete clauses;
     return ok;
 }
 static std::vector<uint8_t> sp_token_opt_score(ISpObjectToken_ *tok, const std::vector<std::u16string> &clauses)
 {
-    std::vector<uint8_t> score(clauses.size(), 0);
-    if (clauses.empty()) return score;
-    ISpDataKey_ *attrs = nullptr;
-    static const WCHAR kAttrs[] = { 'A','t','t','r','i','b','u','t','e','s',0 };
-    if (tt_probe_com_slots(tok, {9})) {
-        HRESULT ohr;
-        { tt::AppCall app; ohr = tok->OpenKey(kAttrs, &attrs); }
-        if (ohr < 0) attrs = nullptr;
-        else if (attrs && !tt_probe_com_slots(attrs, {6})) {
-            tt::com_release_safe(attrs);
-            attrs = nullptr;
-        }
-    }
+    if (clauses.empty()) return {};
+    auto *score = new (std::nothrow) std::vector<uint8_t>(clauses.size(), 0);
+    if (!score) return {};
+    tt::UnwindUndo sc_undo(score, [](void *p) { delete static_cast<std::vector<uint8_t> *>(p); });
+    ISpDataKey_ *attrs = sp_open_attrs_guest(tok);
     tt::UnwindUndo attrs_undo(attrs, [](void *p) { if (p) tt::com_release_safe(static_cast<ISpDataKey_ *>(p)); });
     for (size_t i = 0; i < clauses.size(); i++) {
-        score[i] = sp_match_one_clause(attrs, clauses[i]) ? 1 : 0;
+        (*score)[i] = sp_match_one_clause(attrs, clauses[i]) ? 1 : 0;
     }
     attrs_undo.end();
     tt::com_release_safe(attrs);
-    return score;
+    sc_undo.end();
+    std::vector<uint8_t> out = std::move(*score);
+    delete score;
+    return out;
 }
 
 /* Shared in-memory SpDataKey node (used only for synthetic fallback voices) */
@@ -17537,8 +17615,8 @@ public:
             pos_ += got;
         }
         pthread_mutex_unlock(&mu_);
-        if (got > 0) memcpy(pv, tmp.data(), got);
-        if (pcbRead) *pcbRead = got;
+        if (got > 0 && !tt_poke_copy(pv, tmp.data(), got)) return STG_E_INVALIDPOINTER_;
+        if (pcbRead && !tt_poke(pcbRead, got)) return STG_E_INVALIDPOINTER_;
         return (got == cb) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
@@ -17569,7 +17647,7 @@ public:
         if (cb > 0) memcpy(data_.data() + pos_, tmp.data(), cb);
         pos_ = end_pos;
         pthread_mutex_unlock(&mu_);
-        if (pcbWritten) *pcbWritten = cb;
+        if (pcbWritten && !tt_poke(pcbWritten, cb)) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI Seek(LONGLONG move, DWORD origin, ULONGLONG *new_pos) override
@@ -17599,7 +17677,8 @@ public:
         }
         pos_ = (size_t)target;
         pthread_mutex_unlock(&mu_);
-        if (new_pos) *new_pos = (ULONGLONG)target;
+        ULONGLONG out_pos = (ULONGLONG)target;
+        if (new_pos && !tt_poke_copy(new_pos, &out_pos, sizeof(out_pos))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI SetSize(ULONGLONG sz) override
@@ -17745,9 +17824,10 @@ public:
         if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
         sz = data_.size();
         pthread_mutex_unlock(&mu_);
-        memset(st, 0, sizeof(*st));
-        st->type = 2; /* STGTY_STREAM */
-        st->cbSize = sz;
+        STATSTG_ out_st{};
+        out_st.type = 2; /* STGTY_STREAM */
+        out_st.cbSize = sz;
+        if (!tt_poke_copy(st, &out_st, sizeof(out_st))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream_ **pp) override
@@ -18878,7 +18958,7 @@ class SpVoiceObj final : public ISpVoice_ {
             if (tt_process_only_exiter())
                 return false;
             if (spawning_ || joining_) {
-                pthread_cond_wait(&cv_, &mu_);
+                tt_cond_wait_look(&cv_, &mu_);
                 continue;
             }
             if (worker_) {
@@ -18912,7 +18992,7 @@ class SpVoiceObj final : public ISpVoice_ {
                 continue;
             }
             if (speaking_) {
-                pthread_cond_wait(&cv_, &mu_);
+                tt_cond_wait_look(&cv_, &mu_);
                 continue;
             }
             return true;
@@ -18923,17 +19003,16 @@ class SpVoiceObj final : public ISpVoice_ {
     {
         static constexpr DWORD SPF_NLP_MASK_ = 1u << 6;
         HRESULT hr = S_OK;
-        ComBox<ISpTTSEngine_> eng_box = job->eng;
-        if ((!eng_box || !eng_box->ptr) && job->tok && job->tok->ptr) {
+        ComBoxPin<ISpTTSEngine_> eng_pin(job->eng);
+        if (!eng_pin && job->tok && job->tok->ptr) {
             ComBoxPin tok_pin(job->tok);
             ISpTTSEngine_ *raw = nullptr;
             HRESULT chr;
             { tt::AppCall app; chr = tok_pin.ptr()->CreateInstance(nullptr, 0x17u, IID_ISpTTSEngine_, (void **)&raw); }
             if (chr >= 0 && raw && tt_probe_com_iface(raw, 5, true))
-                eng_box = adopt_com(raw);
+                eng_pin.set(adopt_com(raw));
             else if (raw && tt_probe_com_iface(raw, 3, true)) { tt::AppCall app; raw->Release(); }
         }
-        ComBoxPin eng_pin(std::move(eng_box));
         if (eng_pin) {
             ISpTTSEngine_ *eng = eng_pin.ptr();
             {

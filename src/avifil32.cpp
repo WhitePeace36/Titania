@@ -5894,12 +5894,29 @@ static LONG WINAPI tt_AVIStreamTimeToSample(IAVIStream_ *pavi, LONG lTime)
     return sample > (uint64_t)INT32_MAX ? INT32_MAX : (LONG)sample;
 }
 
+static HRESULT avi_qi_guest(IAVIStream_ *pavi, const GUID &iid, void **out)
+{
+    *out = nullptr;
+    struct QiStage { GUID iid; void *res; };
+    auto *qs = (QiStage *)tt_heap_alloc(sizeof(QiStage), true);
+    if (!qs) return E_OUTOFMEMORY;
+    qs->iid = iid;
+    HRESULT qhr;
+    {
+        tt::UnwindUndo qs_undo(qs, tt_heap_free);
+        tt::AppCall app;
+        qhr = pavi->QueryInterface(qs->iid, &qs->res);
+    }
+    *out = qs->res;
+    tt_heap_free(qs);
+    return qhr;
+}
+
 static HRESULT WINAPI tt_AVIStreamBeginStreaming(IAVIStream_ *pavi, LONG lStart, LONG lEnd, LONG lRate)
 {
     if (!avi_vtable_ok(pavi, 3)) return AVIERR_BADHANDLE_;
     IAVIStreaming_ *s = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pavi->QueryInterface(IID_IAVIStreaming_, (void **)&s); }
+    HRESULT qhr = avi_qi_guest(pavi, IID_IAVIStreaming_, (void **)&s);
     if (qhr != S_OK || !s) return AVIERR_OK_;
     tt::CallRefs refs;
     refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IAVIStreaming_ *>(p)); });
@@ -5913,8 +5930,7 @@ static HRESULT WINAPI tt_AVIStreamEndStreaming(IAVIStream_ *pavi)
 {
     if (!avi_vtable_ok(pavi, 3)) return AVIERR_BADHANDLE_;
     IAVIStreaming_ *s = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pavi->QueryInterface(IID_IAVIStreaming_, (void **)&s); }
+    HRESULT qhr = avi_qi_guest(pavi, IID_IAVIStreaming_, (void **)&s);
     if (qhr != S_OK || !s) return AVIERR_OK_;
     tt::CallRefs refs;
     refs.hold(s, [](void *p) { tt::com_release_safe(static_cast<IAVIStreaming_ *>(p)); });
@@ -6166,6 +6182,10 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
     AVISTREAMINFOW_ *infos = (AVISTREAMINFOW_ *)tt_heap_alloc((size_t)nStreams * sizeof(AVISTREAMINFOW_), true);
     if (!infos) return AVIERR_MEMORY_;
     save_refs.hold(infos, [](void *p) { tt_heap_free(p); });
+    struct SaveScalars { LONG fmt_sz, got_fmt_sz, need, got_b, got_s; };
+    auto *sc = (SaveScalars *)tt_heap_alloc(sizeof(SaveScalars), true);
+    if (!sc) return AVIERR_MEMORY_;
+    save_refs.hold(sc, [](void *p) { tt_heap_free(p); });
 
     for (int i = 0; i < nStreams && hr == AVIERR_OK_; i++) {
         AVICOMPRESSOPTIONS_ opt_snap{};
@@ -6186,8 +6206,9 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
         { tt::AppCall app; hr = src_streams[i]->Info(&infos[i], sizeof(AVISTREAMINFOW_)); }
         if (hr != AVIERR_OK_) break;
 
-        LONG fmt_sz = 0;
-        { tt::AppCall app; hr = src_streams[i]->ReadFormat((LONG)infos[i].dwStart, nullptr, &fmt_sz); }
+        sc->fmt_sz = 0;
+        { tt::AppCall app; hr = src_streams[i]->ReadFormat((LONG)infos[i].dwStart, nullptr, &sc->fmt_sz); }
+        LONG fmt_sz = sc->fmt_sz;
         if (hr != AVIERR_OK_ || fmt_sz <= 0 || (size_t)fmt_sz > MAX_FORMAT_SIZE) {
             hr = AVIERR_BADFORMAT_;
             break;
@@ -6197,9 +6218,10 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
             hr = AVIERR_MEMORY_;
             break;
         }
-        tt::UnwindUndo fmt_undo(fmt, [](void *p) { tt_heap_free(p); }, true);
-        LONG got_fmt_sz = fmt_sz;
-        { tt::AppCall app; hr = src_streams[i]->ReadFormat((LONG)infos[i].dwStart, fmt, &got_fmt_sz); }
+        tt::UnwindUndo fmt_undo(fmt, [](void *p) { tt_heap_free(p); });
+        sc->got_fmt_sz = fmt_sz;
+        { tt::AppCall app; hr = src_streams[i]->ReadFormat((LONG)infos[i].dwStart, fmt, &sc->got_fmt_sz); }
+        LONG got_fmt_sz = sc->got_fmt_sz;
         if (hr != AVIERR_OK_) {
             fmt_undo.end();
             tt_heap_free(fmt);
@@ -6248,13 +6270,15 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
 
         if (si.dwSampleSize == 0) {
             for (; pos < end && hr == AVIERR_OK_; pos++, out_pos++) {
-                LONG need = 0;
-                { tt::AppCall app; hr = src_streams[i]->Read((LONG)pos, 1, nullptr, 0, &need, nullptr); }
+                sc->need = 0;
+                { tt::AppCall app; hr = src_streams[i]->Read((LONG)pos, 1, nullptr, 0, &sc->need, nullptr); }
+                LONG need = sc->need;
                 if (hr != AVIERR_OK_) break;
                 if (need < 0 || (size_t)need > MAX_CHUNK_BYTES) { hr = AVIERR_BADFORMAT_; break; }
                 if (need > 0 && !ensure_buf((size_t)need)) { hr = AVIERR_MEMORY_; break; }
-                LONG got_b = 0, got_s = 0;
-                { tt::AppCall app; hr = src_streams[i]->Read((LONG)pos, 1, need ? buf : nullptr, need, &got_b, &got_s); }
+                sc->got_b = 0; sc->got_s = 0;
+                { tt::AppCall app; hr = src_streams[i]->Read((LONG)pos, 1, need ? buf : nullptr, need, &sc->got_b, &sc->got_s); }
+                LONG got_b = sc->got_b;
                 if (hr != AVIERR_OK_) break;
                 if (got_b < 0 || got_b > need) { hr = AVIERR_INTERNAL_; break; }
                 LONG kpos;
@@ -6275,8 +6299,9 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
                 uint64_t need = (uint64_t)take * (uint64_t)si.dwSampleSize;
                 if (need > MAX_CHUNK_BYTES) { hr = AVIERR_MEMORY_; break; }
                 if (!ensure_buf((size_t)need)) { hr = AVIERR_MEMORY_; break; }
-                LONG got_b = 0, got_s = 0;
-                { tt::AppCall app; hr = src_streams[i]->Read((LONG)pos, (LONG)take, buf, (LONG)need, &got_b, &got_s); }
+                sc->got_b = 0; sc->got_s = 0;
+                { tt::AppCall app; hr = src_streams[i]->Read((LONG)pos, (LONG)take, buf, (LONG)need, &sc->got_b, &sc->got_s); }
+                LONG got_b = sc->got_b, got_s = sc->got_s;
                 if (hr != AVIERR_OK_ || got_s <= 0) break;
                 if (got_b < 0 || (uint64_t)got_b > need || got_s > take) { hr = AVIERR_INTERNAL_; break; }
                 hr = dst_streams[i]->Write((LONG)out_pos, got_s, buf, got_b, AVIIF_KEYFRAME_, nullptr, nullptr);
@@ -6416,8 +6441,7 @@ static HRESULT WINAPI tt_EditStreamClone(IAVIStream_ *pavi, IAVIStream_ **ppResu
     if (!avi_vtable_ok(pavi, 3)) return AVIERR_BADHANDLE_;
     if (!ppResult) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed); }
+    HRESULT qhr = avi_qi_guest(pavi, IID_IAVIEditStream_, (void **)&ed);
     if (qhr != S_OK || !ed) return AVIERR_UNSUPPORTED_;
     tt::CallRefs refs;
     refs.hold(ed, release_edit_iface);
@@ -6432,8 +6456,7 @@ static HRESULT WINAPI tt_EditStreamCopy(IAVIStream_ *pavi, LONG *plStart, LONG *
     if (!avi_vtable_ok(pavi, 3)) return AVIERR_BADHANDLE_;
     if (!plStart || !plLength || !ppResult) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed); }
+    HRESULT qhr = avi_qi_guest(pavi, IID_IAVIEditStream_, (void **)&ed);
     if (qhr != S_OK || !ed) return AVIERR_UNSUPPORTED_;
     tt::CallRefs refs;
     refs.hold(ed, release_edit_iface);
@@ -6448,8 +6471,7 @@ static HRESULT WINAPI tt_EditStreamCut(IAVIStream_ *pavi, LONG *plStart, LONG *p
     if (!avi_vtable_ok(pavi, 3)) return AVIERR_BADHANDLE_;
     if (!plStart || !plLength) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed); }
+    HRESULT qhr = avi_qi_guest(pavi, IID_IAVIEditStream_, (void **)&ed);
     if (qhr != S_OK || !ed) return AVIERR_UNSUPPORTED_;
     tt::CallRefs refs;
     refs.hold(ed, release_edit_iface);
@@ -6465,8 +6487,7 @@ static HRESULT WINAPI tt_EditStreamPaste(IAVIStream_ *pavi, LONG *plPos, LONG *p
     if (pstream && !avi_vtable_ok(pstream, 9)) return AVIERR_BADHANDLE_;
     if (!plPos) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed); }
+    HRESULT qhr = avi_qi_guest(pavi, IID_IAVIEditStream_, (void **)&ed);
     if (qhr != S_OK || !ed) return AVIERR_UNSUPPORTED_;
     tt::CallRefs refs;
     refs.hold(ed, release_edit_iface);
@@ -6482,8 +6503,7 @@ static HRESULT WINAPI tt_EditStreamSetInfoW(IAVIStream_ *pavi, AVISTREAMINFOW_ *
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOW_)) return AVIERR_BADSIZE_;
     if (!lpInfo || !tt_mem_readable(lpInfo, sizeof(*lpInfo))) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed); }
+    HRESULT qhr = avi_qi_guest(pavi, IID_IAVIEditStream_, (void **)&ed);
     if (qhr == S_OK && ed) {
         tt::CallRefs refs;
         refs.hold(ed, release_edit_iface);

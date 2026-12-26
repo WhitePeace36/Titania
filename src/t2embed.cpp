@@ -348,17 +348,25 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     read_embed_proc_t reader = (read_embed_proc_t)lpfnReadFromStream;
     auto *raw = new (std::nothrow) tt::TryBuf();
     if (!raw) return T2_E_NOFREEMEMORY;
-    tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
-    auto free_raw = [&]() { raw_undo.end(); delete raw; raw = nullptr; };
-    uint8_t chunk[8192];
+    tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+    uint8_t *chunk = (uint8_t *)tt_heap_alloc(8192, false);
+    if (!chunk) { raw_undo.end(); delete raw; return T2_E_NOFREEMEMORY; }
+    tt::UnwindUndo chunk_undo(chunk, tt_heap_free);
+    auto free_raw = [&]() {
+        if (chunk) { chunk_undo.end(); tt_heap_free(chunk); chunk = nullptr; }
+        raw_undo.end(); delete raw; raw = nullptr;
+    };
     constexpr size_t MAX_FONT_BYTES = 32u * 1024u * 1024u;
     for (;;) {
         ULONG got = 0;
-        { tt::AppCall ac; got = reader(lpvReadStream, chunk, sizeof chunk); }
+        { tt::AppCall ac; got = reader(lpvReadStream, chunk, 8192); }
         if (got == 0) break;
-        if (got > sizeof chunk || got > MAX_FONT_BYTES - raw->size()) { free_raw(); return T2_E_READFROMSTREAMFAILED; }
+        if (got > 8192 || got > MAX_FONT_BYTES - raw->size()) { free_raw(); return T2_E_READFROMSTREAMFAILED; }
         if (!raw->append(chunk, got)) { free_raw(); return T2_E_NOFREEMEMORY; }
     }
+    chunk_undo.end();
+    tt_heap_free(chunk);
+    chunk = nullptr;
     if (raw->size() < 12) { free_raw(); return T2_E_NOTATRUETYPEFONT; }
 
     const uint8_t *sfnt = nullptr;
@@ -461,24 +469,30 @@ static WINAPI LONG tt_TTEmbedFont(HDC hdc, ULONG ulFlags, ULONG ulCharSet, ULONG
     if (!GetFontData_) return T2_E_ERRORACCESSINGFONTDATA;
     DWORD sz = GetFontData_(hdc, 0, 0, nullptr, 0);
     if (sz == 0xFFFFFFFFu || sz < 12 || sz > 32u * 1024u * 1024u) return T2_E_NOTATRUETYPEFONT;
-    uint8_t *buf = (uint8_t *)malloc(sz);
+    uint8_t *buf = (uint8_t *)tt_heap_alloc(sz, false);
     if (!buf) return T2_E_NOFREEMEMORY;
     DWORD got = GetFontData_(hdc, 0, 0, buf, sz);
-    if (got == 0xFFFFFFFFu || got < 12) { free(buf); return T2_E_ERRORACCESSINGFONTDATA; }
+    if (got == 0xFFFFFFFFu || got < 12) { tt_heap_free(buf); return T2_E_ERRORACCESSINGFONTDATA; }
 
-    tt::UnwindUndo buf_undo(buf, free, true);
+    uint8_t *stage = (uint8_t *)tt_heap_alloc(8192, false);
+    if (!stage) { tt_heap_free(buf); return T2_E_NOFREEMEMORY; }
+    tt::UnwindUndo buf_undo(buf, tt_heap_free);
+    tt::UnwindUndo stage_undo(stage, tt_heap_free);
     write_embed_proc_t writer = (write_embed_proc_t)lpfnWriteToStream;
     size_t off = 0;
     LONG ret = T2_E_NONE;
     while (off < got) {
         ULONG chunk = (ULONG)((got - off) > 8192 ? 8192 : (got - off));
+        memcpy(stage, buf + off, chunk);
         ULONG w = 0;
-        { tt::AppCall ac; w = writer(lpvWriteStream, buf + off, chunk); }
+        { tt::AppCall ac; w = writer(lpvWriteStream, stage, chunk); }
         if (w == 0 || w > chunk) { ret = T2_E_WRITETOSTREAMFAILED; break; }
         off += w;
     }
+    stage_undo.end();
+    tt_heap_free(stage);
     buf_undo.end();
-    free(buf);
+    tt_heap_free(buf);
     return ret;
 }
 
@@ -500,19 +514,29 @@ static WINAPI LONG tt_TTEmbedFontFromFileA(HDC hdc, LPCSTR szFontFileName, USHOR
 {
     (void)hdc; (void)ulFlags; (void)ulCharSet; (void)pusCharCodeSet; (void)usCharCodeCount; (void)usLanguage; (void)pTTEmbedInfo;
     NTSTATUS st = 0;
-    std::string fname;
-    if (!tt_probe_copy_astr(szFontFileName, fname, 32768) || fname.empty()) return T2_E_INVALIDPARAM;
-    if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
-    if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
-    if (!t2_code_ptr_ok(lpfnWriteToStream)) return T2_E_WRITETOSTREAMFAILED;
+    HANDLE hf = nullptr;
+    {
+        std::string fname;
+        if (!tt_probe_copy_astr(szFontFileName, fname, 32768) || fname.empty()) return T2_E_INVALIDPARAM;
+        if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
+        if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
+        if (!t2_code_ptr_ok(lpfnWriteToStream)) return T2_E_WRITETOSTREAMFAILED;
 
-    UI("kernel32", CreateFileA, HANDLE (WINAPI *)(LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+        UI("kernel32", CreateFileA, HANDLE (WINAPI *)(LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+        if (!CreateFileA_) return T2_E_ERRORACCESSINGFONTDATA;
+        char *gfname = (char *)tt_heap_alloc(fname.size() + 1, false);
+        if (!gfname) return T2_E_NOFREEMEMORY;
+        memcpy(gfname, fname.c_str(), fname.size() + 1);
+        hf = CreateFileA_(gfname, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+        tt_heap_free(gfname);
+    }
     UI("kernel32", GetFileSize, DWORD (WINAPI *)(HANDLE, DWORD *));
     UI("kernel32", ReadFile, BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *));
     UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
-    if (!CreateFileA_ || !GetFileSize_ || !ReadFile_ || !CloseHandle_) return T2_E_ERRORACCESSINGFONTDATA;
-
-    HANDLE hf = CreateFileA_(fname.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (!GetFileSize_ || !ReadFile_ || !CloseHandle_) {
+        if (hf && hf != (HANDLE)(LONG_PTR)-1 && CloseHandle_) CloseHandle_(hf);
+        return T2_E_ERRORACCESSINGFONTDATA;
+    }
     if (!hf || hf == (HANDLE)(LONG_PTR)-1) return T2_E_ERRORACCESSINGFONTDATA;
     DWORD hi = 0;
     DWORD fsz = GetFileSize_(hf, &hi);
@@ -520,44 +544,61 @@ static WINAPI LONG tt_TTEmbedFontFromFileA(HDC hdc, LPCSTR szFontFileName, USHOR
         CloseHandle_(hf);
         return T2_E_NOTATRUETYPEFONT;
     }
-    uint8_t *buf = (uint8_t *)malloc(fsz);
+    uint8_t *buf = (uint8_t *)tt_heap_alloc(fsz, false);
     if (!buf) { CloseHandle_(hf); return T2_E_NOFREEMEMORY; }
     DWORD rd = 0;
     BOOL ok = ReadFile_(hf, buf, fsz, &rd, nullptr);
     CloseHandle_(hf);
-    if (!ok || rd < 12) { free(buf); return T2_E_ERRORACCESSINGFONTDATA; }
-    if (!is_valid_sfnt(buf, rd)) { free(buf); return T2_E_NOTATRUETYPEFONT; }
+    if (!ok || rd < 12) { tt_heap_free(buf); return T2_E_ERRORACCESSINGFONTDATA; }
+    if (!is_valid_sfnt(buf, rd)) { tt_heap_free(buf); return T2_E_NOTATRUETYPEFONT; }
 
     uint8_t *out_buf = buf;
     size_t out_len = rd;
+    bool out_is_malloc = false;
     if (be32(buf) == 0x74746366u) {
         uint8_t *face = nullptr;
         size_t face_len = 0;
         bool extracted = extract_ttc_face(buf, rd, usTTCIndex, &face, &face_len);
-        free(buf);
+        tt_heap_free(buf);
         if (!extracted) return T2_E_NOTATRUETYPEFONT;
         out_buf = face;
         out_len = face_len;
+        out_is_malloc = true;
     }
 
     ULONG perm = sfnt_embed_type(out_buf, out_len);
     *pulPrivStatus = perm;
     *pulStatus = 0;
-    if (perm == EMBED_NOEMBEDDING_) { free(out_buf); return T2_E_PERMISSIONSINVALID; }
+    if (perm == EMBED_NOEMBEDDING_) {
+        if (out_is_malloc) free(out_buf);
+        else tt_heap_free(out_buf);
+        return T2_E_PERMISSIONSINVALID;
+    }
 
-    tt::UnwindUndo out_undo(out_buf, free, true);
+    uint8_t *stage = (uint8_t *)tt_heap_alloc(8192, false);
+    if (!stage) {
+        if (out_is_malloc) free(out_buf);
+        else tt_heap_free(out_buf);
+        return T2_E_NOFREEMEMORY;
+    }
+    tt::UnwindUndo out_undo(out_buf, out_is_malloc ? free : tt_heap_free);
+    tt::UnwindUndo stage_undo(stage, tt_heap_free);
     write_embed_proc_t writer = (write_embed_proc_t)lpfnWriteToStream;
     size_t off = 0;
     LONG ret = T2_E_NONE;
     while (off < out_len) {
         ULONG chunk = (ULONG)((out_len - off) > 8192 ? 8192 : (out_len - off));
+        memcpy(stage, out_buf + off, chunk);
         ULONG w = 0;
-        { tt::AppCall ac; w = writer(lpvWriteStream, (void *)(out_buf + off), chunk); }
+        { tt::AppCall ac; w = writer(lpvWriteStream, stage, chunk); }
         if (w == 0 || w > chunk) { ret = T2_E_WRITETOSTREAMFAILED; break; }
         off += w;
     }
+    stage_undo.end();
+    tt_heap_free(stage);
     out_undo.end();
-    free(out_buf);
+    if (out_is_malloc) free(out_buf);
+    else tt_heap_free(out_buf);
     return ret;
 }
 
@@ -599,17 +640,25 @@ static WINAPI LONG tt_TTGetEmbeddedFontInfo(ULONG ulFlags, ULONG *pulPrivStatus,
     read_embed_proc_t reader = (read_embed_proc_t)lpfnReadFromStream;
     auto *raw = new (std::nothrow) tt::TryBuf();
     if (!raw) return T2_E_NOFREEMEMORY;
-    tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); }, true);
-    auto free_raw = [&]() { raw_undo.end(); delete raw; raw = nullptr; };
-    uint8_t chunk[8192];
+    tt::UnwindUndo raw_undo(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+    uint8_t *chunk = (uint8_t *)tt_heap_alloc(8192, false);
+    if (!chunk) { raw_undo.end(); delete raw; return T2_E_NOFREEMEMORY; }
+    tt::UnwindUndo chunk_undo(chunk, tt_heap_free);
+    auto free_raw = [&]() {
+        if (chunk) { chunk_undo.end(); tt_heap_free(chunk); chunk = nullptr; }
+        raw_undo.end(); delete raw; raw = nullptr;
+    };
     constexpr size_t MAX_FONT_BYTES = 32u * 1024u * 1024u;
     for (;;) {
         ULONG got = 0;
-        { tt::AppCall ac; got = reader(lpvReadStream, chunk, sizeof chunk); }
+        { tt::AppCall ac; got = reader(lpvReadStream, chunk, 8192); }
         if (got == 0) break;
-        if (got > sizeof chunk || got > MAX_FONT_BYTES - raw->size()) { free_raw(); return T2_E_READFROMSTREAMFAILED; }
+        if (got > 8192 || got > MAX_FONT_BYTES - raw->size()) { free_raw(); return T2_E_READFROMSTREAMFAILED; }
         if (!raw->append(chunk, got)) { free_raw(); return T2_E_NOFREEMEMORY; }
     }
+    chunk_undo.end();
+    tt_heap_free(chunk);
+    chunk = nullptr;
     if (raw->size() < 12) { free_raw(); return T2_E_NOTATRUETYPEFONT; }
 
     const uint8_t *sfnt = nullptr;
@@ -706,7 +755,7 @@ static CDECL ULONG tt_CreateFontPackage(const unsigned char *src, const ULONG sr
         pkg_len = ex_len;
     }
 
-    tt::UnwindUndo ex_undo(extracted, free, true);
+    tt::UnwindUndo ex_undo(extracted, free);
     cfp_alloc_t allocfn = (cfp_alloc_t)allocproc_p;
     unsigned char *out = nullptr;
     { tt::AppCall ac; out = (unsigned char *)allocfn(pkg_len); }

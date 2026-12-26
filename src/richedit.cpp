@@ -2029,24 +2029,37 @@ static constexpr size_t MAX_STREAM_IN_BYTES = 64u * 1024u * 1024u;
 bool stream_read(EDITSTREAM_ *es, DWORD (WINAPI *cb)(DWORD_PTR, BYTE *, LONG, LONG *), DWORD_PTR cookie,
                  tt::TryBuf *out, size_t *utf8_stream_bytes = nullptr, DWORD *err_out = nullptr)
 {
-    BYTE chunk[4096];
+    struct ReStreamInStage {
+        BYTE chunk[4096];
+        LONG got;
+    };
+    auto *st = (ReStreamInStage *)tt_heap_alloc(sizeof(ReStreamInStage), false);
+    if (!st) {
+        tt_poke(&es->error, (DWORD)E_OUTOFMEMORY);
+        if (err_out) *err_out = (DWORD)E_OUTOFMEMORY;
+        return false;
+    }
+    tt::UnwindUndo st_undo(st, tt_heap_free);
     bool first_chunk = true, is_utf8_bom = false;
     size_t carry = 0, counted = 0;
     for (;;) {
-        LONG got = 0;
+        st->got = 0;
         DWORD r;
-        { tt::AppCall app; r = cb(cookie, chunk, (LONG)sizeof(chunk), &got); }
+        { tt::AppCall app; r = cb(cookie, st->chunk, (LONG)sizeof(st->chunk), &st->got); }
         if (r) { tt_poke(&es->error, r); if (err_out) *err_out = r; break; }
+        LONG got = st->got;
         if (got <= 0) break;
-        size_t n = (size_t)std::min<LONG>(got, (LONG)sizeof(chunk));
+        size_t n = (size_t)std::min<LONG>(got, (LONG)sizeof(st->chunk));
         if (n > MAX_STREAM_IN_BYTES - out->size()) {
+            st_undo.end();
+            tt_heap_free(st);
             tt_poke(&es->error, (DWORD)E_OUTOFMEMORY);
             if (err_out) *err_out = (DWORD)E_OUTOFMEMORY;
             return false;
         }
         if (first_chunk) {
             first_chunk = false;
-            is_utf8_bom = (n >= 3 && chunk[0] == 0xEF && chunk[1] == 0xBB && chunk[2] == 0xBF);
+            is_utf8_bom = (n >= 3 && st->chunk[0] == 0xEF && st->chunk[1] == 0xBB && st->chunk[2] == 0xBF);
         }
         if (is_utf8_bom) {
             /* compute trailing incomplete UTF-8 sequence carried across this chunk boundary */
@@ -2054,23 +2067,27 @@ bool stream_read(EDITSTREAM_ *es, DWORD (WINAPI *cb)(DWORD_PTR, BYTE *, LONG, LO
             size_t start = (!out->size() && n >= 3) ? 3 : 0;
             size_t i = start;
             if (carry) {
-                while (i < n && (chunk[i] & 0xC0) == 0x80 && carry > 0) { i++; carry--; }
+                while (i < n && (st->chunk[i] & 0xC0) == 0x80 && carry > 0) { i++; carry--; }
                 if (i < n) carry = 0;
             }
             while (i < n) {
-                unsigned char b = chunk[i];
+                unsigned char b = st->chunk[i];
                 size_t need = (b < 0xC0) ? 1 : (b < 0xE0) ? 2 : (b < 0xF0) ? 3 : 4;
                 if (i + need > n) { tail = n - i; carry = need - tail; break; }
                 i += need;
             }
             counted += n - tail;
         }
-        if (!out->append(chunk, n)) {
+        if (!out->append(st->chunk, n)) {
+            st_undo.end();
+            tt_heap_free(st);
             tt_poke(&es->error, (DWORD)E_OUTOFMEMORY);
             if (err_out) *err_out = (DWORD)E_OUTOFMEMORY;
             return false;
         }
     }
+    st_undo.end();
+    tt_heap_free(st);
     if (utf8_stream_bytes) *utf8_stream_bytes = is_utf8_bom ? counted : out->size();
     return true;
 }
@@ -2145,19 +2162,31 @@ LRESULT stream_out(re *e, WPARAM fmt, EDITSTREAM_ *es)
         if (fmt & SF_UNICODE) out->assign((const char *)s.data(), s.size() * 2);
         else *out = cp_encode(tt_cp_resolve((fmt & SF_USECODEPAGE) ? (unsigned)((fmt >> 16) & 0xFFFFu) : 0), s);
     }
+    struct ReStreamOutStage {
+        BYTE chunk[4096];
+        LONG done;
+    };
+    auto *st = (ReStreamOutStage *)tt_heap_alloc(sizeof(ReStreamOutStage), false);
+    if (!st) { tt_poke(&es->error, (DWORD)E_OUTOFMEMORY); return 0; }
     tt::UnwindUndo out_undo(out.get(), [](void *p) { delete (std::string *)p; }, true);
+    tt::UnwindUndo st_undo(st, tt_heap_free);
     LRESULT written = 0;
     size_t pos = 0;
     while (pos < out->size()) {
-        LONG chunk = (LONG)std::min<size_t>(4096, out->size() - pos), done = chunk;
+        LONG chunk = (LONG)std::min<size_t>(sizeof(st->chunk), out->size() - pos);
+        memcpy(st->chunk, &(*out)[pos], (size_t)chunk);
+        st->done = chunk;
         DWORD r;
-        { tt::AppCall app; r = snap.callback(snap.cookie, (BYTE *)&(*out)[pos], chunk, &done); }
+        { tt::AppCall app; r = snap.callback(snap.cookie, st->chunk, chunk, &st->done); }
         if (r) { tt_poke(&es->error, r); break; }
+        LONG done = st->done;
         if (done > chunk) done = chunk;
         if (done < chunk) { if (done <= 0) tt_poke(&es->error, (DWORD)-1); break; }   /* a short write ends the stream */
         written += done;
         pos += (size_t)done;
     }
+    st_undo.end();
+    tt_heap_free(st);
     return written;
 }
 
@@ -2360,7 +2389,7 @@ int word_left(re *e, int p)
         e->d.para_of(p > 0 ? p - 1 : 0, &ps, &pe);
         int plen = pe - ps;
         if (plen > 0) {
-            WCHAR *buf = (WCHAR *)malloc(((size_t)plen + 1) * sizeof(WCHAR));
+            WCHAR *buf = (WCHAR *)tt_heap_alloc(((size_t)plen + 1) * sizeof(WCHAR), false);
             if (buf) {
                 memcpy(buf, e->d.text.data() + ps, (size_t)plen * sizeof(WCHAR));
                 buf[plen] = 0;
@@ -2368,11 +2397,11 @@ int word_left(re *e, int p)
                 int cb = (int)std::min<size_t>((size_t)plen * sizeof(WCHAR), (size_t)0x7FFFFFFE);
                 LONG r;
                 {
-                    tt::UnwindUndo buf_undo(buf, free, true);
+                    tt::UnwindUndo buf_undo(buf, tt_heap_free);
                     tt::AppCall app;
                     r = fn(buf, rel, cb, 4 /* WB_MOVEWORDLEFT */);
                 }
-                free(buf);
+                tt_heap_free(buf);
                 if (e->dead) return 0;
                 return (int)std::clamp<int64_t>((int64_t)ps + (int64_t)r, 0, (int64_t)len(e));
             }
@@ -2394,7 +2423,7 @@ int word_right(re *e, int p)
         e->d.para_of(p, &ps, &pe);
         int plen = pe - ps;
         if (plen > 0) {
-            WCHAR *buf = (WCHAR *)malloc(((size_t)plen + 1) * sizeof(WCHAR));
+            WCHAR *buf = (WCHAR *)tt_heap_alloc(((size_t)plen + 1) * sizeof(WCHAR), false);
             if (buf) {
                 memcpy(buf, e->d.text.data() + ps, (size_t)plen * sizeof(WCHAR));
                 buf[plen] = 0;
@@ -2402,11 +2431,11 @@ int word_right(re *e, int p)
                 int cb = (int)std::min<size_t>((size_t)plen * sizeof(WCHAR), (size_t)0x7FFFFFFE);
                 LONG r;
                 {
-                    tt::UnwindUndo buf_undo(buf, free, true);
+                    tt::UnwindUndo buf_undo(buf, tt_heap_free);
                     tt::AppCall app;
                     r = fn(buf, rel, cb, 5 /* WB_MOVEWORDRIGHT */);
                 }
-                free(buf);
+                tt_heap_free(buf);
                 if (e->dead) return 0;
                 return (int)std::clamp<int64_t>((int64_t)ps + (int64_t)r, 0, (int64_t)len(e));
             }
@@ -5222,11 +5251,17 @@ struct TomTypeInfo final : tt::Com<TomTypeInfo, tt_tom::ITypeInfo_> {
     {
         if (!inst || !tt_probe_com_iface(inst, 7, true)) return E_INVALIDARG;
         auto *disp = static_cast<tt_tom::IDispatch_ *>(inst);
-        static const GUID kNull{};
+        auto *gk = (GUID *)tt_heap_alloc(sizeof(GUID), true);
+        if (!gk) return E_OUTOFMEMORY;
         AddRef();
         tt::UnwindUndo self_undo(this, [](void *p) { static_cast<TomTypeInfo *>(p)->Release(); });
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = disp->Invoke(memid, kNull, 0, flags, dp, res, ei, argerr); }
+        {
+            tt::UnwindUndo gk_undo(gk, tt_heap_free);
+            tt::AppCall app;
+            hr = disp->Invoke(memid, *gk, 0, flags, dp, res, ei, argerr);
+        }
+        tt_heap_free(gk);
         self_undo.end();
         Release();
         return hr;
@@ -8122,19 +8157,38 @@ HRESULT WINAPI ole_ImportDataObject(re_IRichEditOle *iface, void *lpdataobj, WOR
             delete u;
         }
     };
+    struct ReGetDataStage {
+        tt_tom::FORMATETC_ fe;
+        tt_tom::STGMEDIUM_ stg;
+    };
     WORD try_cf[3] = { cf ? cf : (WORD)cfr, cf ? (WORD)0 : (WORD)13, cf ? (WORD)0 : (WORD)1 };
     for (WORD fmt_id : try_cf) {
         if (!fmt_id) continue;
-        tt_tom::FORMATETC_ fe = { fmt_id, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ };
-        auto *su = new (std::nothrow) StgUndo{ {}, false };
-        if (!su) return E_OUTOFMEMORY;
+        auto *gd = (ReGetDataStage *)tt_heap_alloc(sizeof(ReGetDataStage), true);
+        if (!gd) return E_OUTOFMEMORY;
+        gd->fe = { fmt_id, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ };
         HRESULT hr;
-        { tt::AppCall app; hr = dobj->GetData(&fe, &su->stg); }
+        {
+            tt::UnwindUndo gd_undo(gd, tt_heap_free);
+            tt::AppCall app;
+            hr = dobj->GetData(&gd->fe, &gd->stg);
+        }
+        tt_tom::STGMEDIUM_ got_stg = gd->stg;
+        tt_heap_free(gd);
         e = iface->ed;
         if (hr < 0) {
-            delete su;
             if (!e || e->dead) return E_CO_RELEASED;
             continue;
+        }
+        auto *su = new (std::nothrow) StgUndo{ got_stg, false };
+        if (!su) {
+            StgUndo tmp{ got_stg, false };
+            if (tmp.stg.pUnkForRelease && tt_probe_com_iface(tmp.stg.pUnkForRelease, 3, true)) {
+                tt::AppCall app; tmp.stg.pUnkForRelease->Release();
+            } else if (tmp.stg.tymed == 1 && tmp.stg.h) {
+                tt_GlobalFree(tmp.stg.h);
+            }
+            return E_OUTOFMEMORY;
         }
         tt::UnwindUndo stg_undo(su, StgUndo::cleanup);
         bool dead = !e || e->dead;

@@ -295,46 +295,55 @@ static HRESULT read_stream_capped(IUnknown *pStm, std::string *out, size_t max_b
 {
     out->clear();
     if (!tt_probe_com_iface(pStm, 3, true)) return E_INVALIDARG;
-    ISequentialStream_ *ss = nullptr;
+    constexpr size_t kChunk = 16384;
+    struct ReadStage {
+        uint8_t chunk[kChunk];
+        GUID iid_seq;
+        GUID iid_stm;
+        ISequentialStream_ *ss;
+        ULONG got;
+    };
+    auto *rs = (ReadStage *)tt_heap_alloc(sizeof(ReadStage), true);
+    if (!rs) return E_OUTOFMEMORY;
+    tt::UnwindUndo rs_undo(rs, tt_heap_free);
+    rs->iid_seq = IID_ISequentialStream_;
+    rs->iid_stm = IID_IStream_;
     HRESULT hr = E_NOINTERFACE;
     {
         tt::AppCall app;
-        hr = pStm->QueryInterface(IID_ISequentialStream_, (void **)&ss);
-        if (hr < 0 || !ss) hr = pStm->QueryInterface(IID_IStream_, (void **)&ss);
+        hr = pStm->QueryInterface(rs->iid_seq, (void **)&rs->ss);
+        if (hr < 0 || !rs->ss) hr = pStm->QueryInterface(rs->iid_stm, (void **)&rs->ss);
     }
-    if (hr < 0 || !ss) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(ss, 5, true)) { tt::com_release_safe(ss); return E_INVALIDARG; }
+    ISequentialStream_ *ss = rs->ss;
+    if (hr < 0 || !ss) { rs_undo.end(); tt_heap_free(rs); return hr < 0 ? hr : E_NOINTERFACE; }
+    if (!tt_probe_com_iface(ss, 5, true)) { rs_undo.end(); tt_heap_free(rs); tt::com_release_safe(ss); return E_INVALIDARG; }
     tt::UnwindUndo ss_undo(static_cast<void *>(ss), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
 
-    constexpr size_t kChunk = 16384;
-    uint8_t *chunk = (uint8_t *)tt_heap_alloc(kChunk, false);
-    if (!chunk) { ss_undo.end(); tt::com_release_safe(ss); return E_OUTOFMEMORY; }
-    tt::UnwindUndo chunk_undo(chunk, tt_heap_free);
-
     for (;;) {
-        ULONG got = 0;
-        { tt::AppCall app; hr = ss->Read(chunk, (ULONG)kChunk, &got); }
+        rs->got = 0;
+        { tt::AppCall app; hr = ss->Read(rs->chunk, (ULONG)kChunk, &rs->got); }
         if (hr < 0) {
-            chunk_undo.end(); tt_heap_free(chunk);
             ss_undo.end(); tt::com_release_safe(ss);
+            rs_undo.end(); tt_heap_free(rs);
             out->clear();
             return hr;
         }
+        ULONG got = rs->got;
         if (got > (ULONG)kChunk) got = (ULONG)kChunk;
         if (got == 0) break;
         if (got > max_bytes || out->size() > max_bytes - got) {
-            chunk_undo.end(); tt_heap_free(chunk);
             ss_undo.end(); tt::com_release_safe(ss);
+            rs_undo.end(); tt_heap_free(rs);
             out->clear();
             return E_OUTOFMEMORY;
         }
-        out->append((const char *)chunk, got);
+        out->append((const char *)rs->chunk, got);
         if (hr == S_FALSE) break;
     }
-    chunk_undo.end();
-    tt_heap_free(chunk);
     ss_undo.end();
     tt::com_release_safe(ss);
+    rs_undo.end();
+    tt_heap_free(rs);
     return S_OK;
 }
 
@@ -829,8 +838,16 @@ public:
         if (!pvInstance) return E_INVALIDARG;
         if (!tt_probe_com_iface(static_cast<IUnknown *>(pvInstance), 7, true)) return E_INVALIDARG;
         auto *disp = static_cast<IDispatch *>(pvInstance);
+        auto *giid = (GUID *)tt_heap_alloc(sizeof(GUID), true);
+        if (!giid) return E_OUTOFMEMORY;
+        *giid = CLSID_NULL_;
         HRESULT hr = E_FAIL;
-        { tt::AppCall app; hr = disp->Invoke(memid, CLSID_NULL_, 0, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr); }
+        {
+            tt::UnwindUndo giid_undo(giid, tt_heap_free);
+            tt::AppCall app;
+            hr = disp->Invoke(memid, *giid, 0, wFlags, pDispParams, pVarResult, pExcepInfo, puArgErr);
+        }
+        tt_heap_free(giid);
         return hr;
     }
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelpCtx, BSTR *pHelpFile) override
@@ -9009,27 +9026,50 @@ class PackageObj final : public IOleObject_ {
             if (!tt_probe_com_iface(pStg, 5, true)) return E_INVALIDARG;
             SelfPin pin(owner_);
             auto *stg = reinterpret_cast<IStorage_Pkg_ *>(pStg);
-            void *stm_raw = nullptr;
             static const WCHAR kStreamName[] = { 1, 'O','l','e','1','0','N','a','t','i','v','e', 0 };
+            struct PkgOpenStage {
+                WCHAR name[16];
+                void *stm_raw;
+            };
+            auto *os = (PkgOpenStage *)tt_heap_alloc(sizeof(PkgOpenStage), true);
+            if (!os) return E_OUTOFMEMORY;
+            memcpy(os->name, kStreamName, sizeof(kStreamName));
             HRESULT hr = E_FAIL;
-            { tt::AppCall app; hr = stg->OpenStream(kStreamName, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm_raw); }
+            {
+                tt::UnwindUndo os_undo(os, tt_heap_free);
+                tt::AppCall app;
+                hr = stg->OpenStream(os->name, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &os->stm_raw);
+            }
+            void *stm_raw = os->stm_raw;
+            tt_heap_free(os);
             if (hr < 0 || !stm_raw) return S_OK;
             if (!tt_probe_com_iface(stm_raw, 5, true)) { tt::com_release_safe(reinterpret_cast<IUnknown *>(stm_raw)); return E_INVALIDARG; }
             auto *stm = reinterpret_cast<ISequentialStream_ *>(stm_raw);
             tt::UnwindUndo stm_undo(static_cast<void *>(stm), [](void *p) { tt::com_release_safe(static_cast<ISequentialStream_ *>(p)); });
-            std::vector<uint8_t> buf;
-            uint8_t chunk[4096];
+            struct PkgReadStage {
+                uint8_t chunk[4096];
+                ULONG got;
+            };
+            auto *rs = (PkgReadStage *)tt_heap_alloc(sizeof(PkgReadStage), true);
+            if (!rs) { stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
+            tt::UnwindUndo rs_undo(rs, tt_heap_free);
+            UnwindBox<std::vector<uint8_t>> buf_box(new (std::nothrow) std::vector<uint8_t>());
+            if (!buf_box) { rs_undo.end(); tt_heap_free(rs); stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
+            std::vector<uint8_t> &buf = *buf_box;
             constexpr size_t kMaxPkg = 16u * 1024u * 1024u;
             for (;;) {
-                ULONG got = 0;
-                { tt::AppCall app; hr = stm->Read(chunk, (ULONG)sizeof(chunk), &got); }
-                if (hr < 0) { stm_undo.end(); tt::com_release_safe(stm); return hr; }
-                if (got > (ULONG)sizeof(chunk)) got = (ULONG)sizeof(chunk);
+                rs->got = 0;
+                { tt::AppCall app; hr = stm->Read(rs->chunk, (ULONG)sizeof(rs->chunk), &rs->got); }
+                if (hr < 0) { rs_undo.end(); tt_heap_free(rs); stm_undo.end(); tt::com_release_safe(stm); return hr; }
+                ULONG got = rs->got;
+                if (got > (ULONG)sizeof(rs->chunk)) got = (ULONG)sizeof(rs->chunk);
                 if (got == 0) break;
-                if (got > kMaxPkg - buf.size()) { stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
-                buf.insert(buf.end(), chunk, chunk + got);
+                if (got > kMaxPkg - buf.size()) { rs_undo.end(); tt_heap_free(rs); stm_undo.end(); tt::com_release_safe(stm); return E_OUTOFMEMORY; }
+                buf.insert(buf.end(), rs->chunk, rs->chunk + got);
                 if (hr == S_FALSE) break;
             }
+            rs_undo.end();
+            tt_heap_free(rs);
             stm_undo.end();
             tt::com_release_safe(stm);
 
