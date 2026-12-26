@@ -27,7 +27,7 @@ static inline bool tt_probe_com_slots(const void *obj, std::initializer_list<siz
         return tt_code_callable(fn);
     };
     if (check_iunk && (!check(0) || !check(1) || !check(2))) return false;
-    for (size_t s : slots) if (!check(s)) return false;
+    for (size_t s : slots) if (!(check_iunk && s <= 2) && !check(s)) return false;
     return true;
 }
 

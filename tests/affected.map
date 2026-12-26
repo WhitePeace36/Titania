@@ -15204,3 +15204,10 @@ src/gdi_region.cpp                   ^test_h16b_gfx_1440\b
 src/gdi_draw.cpp                     ^test_h16b_gfx_1440\b
 src/user32_hooks.cpp                 ^test_h16b_gfx_1440\b
 tests/test_h16b_gfx_1440.c           ^test_h16b_gfx_1440\b
+# test_com_fast_1440: tt_vm_code_executable fast path, com_slots dedup, Stream::membuf 128B small_buf
+src/kernel32_vm.cpp                  ^test_com_fast_1440\b
+src/loader.cpp                       ^test_com_fast_1440\b
+src/util/code_ptr.h                  ^(test_com_fast_1440|test_com_proxies_1440)\b
+src/util/com_slots.h                 ^(test_com_fast_1440|test_com_proxies_1440)\b
+src/shlwapi.cpp                      ^(test_com_fast_1440|test_com_proxies_1440|shlwapi)\b
+tests/test_com_fast_1440.c           ^test_com_fast_1440\b

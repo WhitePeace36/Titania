@@ -1082,7 +1082,7 @@ static bool code_is_host_exec(const void *p)
 }
 bool tt_code_callable(const void *p)
 {
-    return p && (tt_code_is_titania(p) || tt_code_executable(p) || code_is_host_exec(p));
+    return p && (tt_code_is_titania(p) || tt_vm_code_executable(p) || code_is_host_exec(p));
 }
 static bool addr_in_titania(const void *p)
 {

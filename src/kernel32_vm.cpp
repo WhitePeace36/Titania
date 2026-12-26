@@ -7883,6 +7883,31 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 {
     return virtual_query_impl(addr, mbi_, len, err, nullptr);
 }
+[[gnu::noinline]] static bool vm_code_executable_slow(const void *p)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD err = 0;
+    return virtual_query_impl(p, &mbi, sizeof(mbi), &err, nullptr) >= sizeof(mbi) &&
+           mbi.State == MEM_COMMIT && (mbi.Protect & 0xF0u) != 0 && !(mbi.Protect & 0x100u);
+}
+bool tt_vm_code_executable(const void *p)
+{
+    if (!p) return false;
+    const uintptr_t page = (uintptr_t)p & ~(uintptr_t)0xFFF;
+    const uint64_t g0 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(g0 & 1) && !vm_vq_cache.busy, 1)) {
+        vm_vq_cache.busy = true;
+        __atomic_signal_fence(__ATOMIC_ACQ_REL);
+        const bool hit = vm_vq_cache.gen == g0 && page >= vm_vq_cache.lo && page < vm_vq_cache.hi;
+        const DWORD state = vm_vq_cache.state;
+        const DWORD prot = vm_vq_cache.prot;
+        __atomic_signal_fence(__ATOMIC_RELEASE);
+        vm_vq_cache.busy = false;
+        if (__builtin_expect(hit, 1))
+            return state == MEM_COMMIT && (prot & 0xF0u) != 0 && !(prot & 0x100u);
+    }
+    return vm_code_executable_slow(p);
+}
 /* Batched sequential VirtualQuery for cross-process TT_VM_QUERY (ANTI-13): fills up to max_n consecutive
  * vm_gen-tracked regions starting at addr, tagged with a consistent vm_gen snapshot (0 if entry 0 is not
  * vm_gen-tracked, e.g. SEC_RESERVE rview or query_maps, or if vm_gen changed mid-walk). */

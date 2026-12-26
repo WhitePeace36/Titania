@@ -535,9 +535,13 @@ struct Stream final : IStream_ {
     struct membuf {
         LONG refs = 1;
         pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;      /* guards buf/size/cap/hg/hsize across cloned streams */
-        BYTE *buf = NULL; size_t size = 0, cap = 0;         /* private buffer (also a small HGLOBAL stream's until GetHGlobalFromStream) */
+        BYTE small_buf[128];
+        BYTE *buf = small_buf; size_t size = 0, cap = sizeof(small_buf);   /* private buffer (inline <= 128B; also a small HGLOBAL stream's until GetHGlobalFromStream) */
         void *hg = NULL; size_t hsize = 0; bool hg_delete = false; bool is_hglobal = false;   /* or the HGLOBAL and the stream size on it */
         HANDLE reg = NULL; std::u16string regval; bool reg_write = false;   /* SHOpenRegStream2: the value it came from */
+        membuf() = default;
+        membuf(const membuf &) = delete;
+        membuf &operator=(const membuf &) = delete;
         ~membuf()
         {
             if (reg) {
@@ -548,7 +552,7 @@ struct Stream final : IStream_ {
                 }
                 SHL_API("advapi32", RegCloseKey, LONG, HANDLE)(reg);
             }
-            free(buf);
+            if (buf && buf != small_buf) free(buf);
             pthread_mutex_destroy(&m);
         }
         size_t len() const { return hg ? hsize : size; }
@@ -567,7 +571,8 @@ struct Stream final : IStream_ {
                 memcpy(p, buf, size);
                 tt_global_unlock(h);
             }
-            free(buf); buf = NULL; cap = 0;
+            if (buf && buf != small_buf) free(buf);
+            buf = NULL; cap = 0;
             hg = h; hsize = size; size = 0;
             return hg;
         }
@@ -599,10 +604,19 @@ struct Stream final : IStream_ {
             if (!hg) {
                 if (n > cap) {
                     /* (bug: std::vector::resize aborted the process when the allocation failed) */
-                    size_t want = cap + cap / 2 > n ? cap + cap / 2 : (size_t)n;
-                    BYTE *q = (BYTE *)realloc(buf, want);
-                    if (!q) { want = (size_t)n; q = (BYTE *)realloc(buf, want); }
-                    if (!q) return false;
+                    size_t grow = cap <= ((size_t)PTRDIFF_MAX - 64) - cap / 2 ? cap + cap / 2 : (size_t)n;
+                    size_t want = grow > (size_t)n ? grow : (size_t)n;
+                    BYTE *q = nullptr;
+                    if (buf == small_buf) {
+                        q = (BYTE *)malloc(want);
+                        if (!q) { want = (size_t)n; q = (BYTE *)malloc(want); }
+                        if (!q) return false;
+                        if (size) memcpy(q, small_buf, size);
+                    } else {
+                        q = (BYTE *)realloc(buf, want);
+                        if (!q) { want = (size_t)n; q = (BYTE *)realloc(buf, want); }
+                        if (!q) return false;
+                    }
                     buf = q; cap = want;
                 }
                 if (n > size) memset(buf + size, 0, (size_t)n - size);
