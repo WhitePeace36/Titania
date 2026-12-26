@@ -13987,3 +13987,6 @@ src/gdi_draw.cpp                     ^test_h14b_gdi_1440\b
 src/gdi_misc.cpp                     ^test_h14b_gdi_1440\b
 src/gdi_text.cpp                     ^test_h14b_gdi_1440\b
 tests/test_h14b_gdi_1440.c           ^test_h14b_gdi_1440\b
+# test_h14b_ddraw_1440: Hunt-14 P1B DirectDraw (H14B-4, H14B-9, H14B-10, H14B-30, H14B-38, d3dim ScopedLock)
+src/ddraw.cpp                        ^test_h14b_ddraw_1440\b
+tests/test_h14b_ddraw_1440.c         ^test_h14b_ddraw_1440\b

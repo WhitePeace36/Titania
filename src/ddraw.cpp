@@ -35,6 +35,7 @@
 #include "util/mem_block.h"
 #define TT_NOSP __attribute__((no_stack_protector))
 #include "util/com_slots.h"
+#include "util/code_ptr.h"
 #include "util/take_msg.h"
 #include "module_lookup.h"
 #include "com.h"
@@ -494,7 +495,6 @@ struct W32 {
     DWORD (WINAPI *WaitForSingleObject)(HANDLE, DWORD);
     BOOL (WINAPI *CloseHandle)(HANDLE);
     void *(WINAPI *VirtualAlloc)(void *, SIZE_T, DWORD, DWORD);
-    SIZE_T (WINAPI *VirtualQuery)(const void *, void *, SIZE_T);
 };
 W32 w32;
 void w32_load()
@@ -514,7 +514,7 @@ void w32_load()
     G(CreateDIBSection); G(D3DKMTCreateDCFromMemory); G(D3DKMTDestroyDCFromMemory);
     G(CreateCompatibleDC); G(SelectObject); G(DeleteDC); G(DeleteObject); G(SetDIBColorTable); G(BitBlt);
     G(GdiEntry13);
-    K(CreateThread); K(CreateEventW); K(SetEvent); K(WaitForSingleObject); K(CloseHandle); K(VirtualAlloc); K(VirtualQuery); K(GetCurrentThreadId);
+    K(CreateThread); K(CreateEventW); K(SetEvent); K(WaitForSingleObject); K(CloseHandle); K(VirtualAlloc); K(GetCurrentThreadId);
 #undef U
 #undef G
 #undef K
@@ -554,11 +554,7 @@ void patch_rw_vtbl(void *obj, size_t nslots)
 
 bool dd_code_ptr_ok(const void *p)
 {
-    if (!p) return false;
-    w32_load();
-    struct { void *base, *alloc_base; DWORD alloc_prot; SIZE_T size; DWORD state, prot, type; } mbi{};
-    if (!w32.VirtualQuery || !w32.VirtualQuery(p, &mbi, sizeof mbi)) return false;
-    return mbi.state == 0x1000 /* MEM_COMMIT */ && (mbi.prot & 0xF0 /* PAGE_EXECUTE* */) != 0 && !(mbi.prot & 0x101 /* PAGE_NOACCESS|PAGE_GUARD */);
+    return tt_code_callable(p);
 }
 
 static inline __attribute__((always_inline)) bool dd_readable(const void *p, size_t n)
@@ -1365,11 +1361,13 @@ std::vector<Mode> mode_list()
     DWORD nw = native_w(), nh = native_h();
     static const Mode low[] = { { 320, 200 }, { 320, 240 }, { 400, 300 }, { 512, 384 }, { 640, 400 }, { 640, 480 }, { 800, 600 } };
     for (const Mode &m : low) if (m.w <= nw && m.h <= nh) v.push_back(m);
-    DEVMODEW_ dm;
-    for (DWORD i = 0; i < 64; i++) {
-        memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
-        if (!w32.EnumDisplaySettingsW(nullptr, i, &dm)) break;
-        v.push_back({ dm.dmPelsWidth, dm.dmPelsHeight });
+    tt::GuestScratch<DEVMODEW_> dm;
+    if (dm && w32.EnumDisplaySettingsW) {
+        for (DWORD i = 0; i < 64; i++) {
+            memset(dm.get(), 0, sizeof(DEVMODEW_)); dm->dmSize = sizeof(DEVMODEW_);
+            if (!w32.EnumDisplaySettingsW(nullptr, i, dm.get())) break;
+            v.push_back({ dm->dmPelsWidth, dm->dmPelsHeight });
+        }
     }
     v.push_back({ nw, nh });
     std::sort(v.begin(), v.end(), [](const Mode &a, const Mode &b) { return a.w != b.w ? a.w < b.w : a.h < b.h; });
@@ -1403,28 +1401,45 @@ void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
     w32_load();
     sync_display_mode_locked();
     if (g_mode.set) { *w = g_mode.w; *h = g_mode.h; *bpp = g_mode.bpp; return; }
-    DEVMODEW_ dm = {};
-    dm.dmSize = sizeof dm;
-    if (w32.EnumDisplaySettingsW && w32.EnumDisplaySettingsW(nullptr, (DWORD)-1 /* ENUM_CURRENT_SETTINGS */, &dm) && dm.dmPelsWidth && dm.dmPelsHeight) {
-        *w = dm.dmPelsWidth; *h = dm.dmPelsHeight; *bpp = dm.dmBitsPerPel ? dm.dmBitsPerPel : 32;
-        return;
+    tt::GuestScratch<DEVMODEW_> dm;
+    if (dm && w32.EnumDisplaySettingsW) {
+        dm->dmSize = sizeof(DEVMODEW_);
+        if (w32.EnumDisplaySettingsW(nullptr, (DWORD)-1 /* ENUM_CURRENT_SETTINGS */, dm.get()) && dm->dmPelsWidth && dm->dmPelsHeight) {
+            *w = dm->dmPelsWidth; *h = dm->dmPelsHeight; *bpp = dm->dmBitsPerPel ? dm->dmBitsPerPel : 32;
+            return;
+        }
     }
     *w = (DWORD)w32.GetSystemMetrics(0 /* SM_CXSCREEN */); *h = (DWORD)w32.GetSystemMetrics(1 /* SM_CYSCREEN */);
     *bpp = 32;
 }
+static void apply_mode_undo_cb(void *p)
+{
+    if (!p) return;
+    Guard g;
+    if (g_applying_mode > 0) g_applying_mode--;
+}
 bool apply_mode(DWORD w, DWORD h, DWORD bpp)   /* user32's emulation (0 width: the native mode); call OUTSIDE g_lock */
 {
-    DEVMODEW_ dm = {};
-    dm.dmSize = sizeof dm;
-    dm.dmFields = 0x40000 | 0x80000 | 0x100000;   /* DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT */
-    dm.dmPelsWidth = w; dm.dmPelsHeight = h; dm.dmBitsPerPel = bpp;
-    { Guard g; g_applying_mode++; }
-    bool ok = w32.ChangeDisplaySettingsExW(nullptr, w ? &dm : nullptr, nullptr, w ? 4 /* CDS_FULLSCREEN */ : 0, nullptr) == 0;
+    tt::GuestScratch<DEVMODEW_> dm;
+    if (w) {
+        if (!dm) return false;
+        dm->dmSize = sizeof(DEVMODEW_);
+        dm->dmFields = 0x40000 | 0x80000 | 0x100000;   /* DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT */
+        dm->dmPelsWidth = w; dm->dmPelsHeight = h; dm->dmBitsPerPel = bpp;
+    }
+    tt::UnwindUndo mode_undo((void *)nullptr, apply_mode_undo_cb);
+    {
+        Guard g;
+        g_applying_mode++;
+        mode_undo.held((void *)1);
+    }
+    bool ok = w32.ChangeDisplaySettingsExW(nullptr, w ? dm.get() : nullptr, nullptr, w ? 4 /* CDS_FULLSCREEN */ : 0, nullptr) == 0;
     {
         ULONG u = (ok && w32.GdiEntry13) ? w32.GdiEntry13() : 0;
         Guard g;
         if (ok && u) g_disp_uniq = u;
-        g_applying_mode--;
+        if (g_applying_mode > 0) g_applying_mode--;
+        mode_undo.end();
     }
     return ok;
 }
@@ -1917,7 +1932,10 @@ struct WinOp {
                     if (SubclassEntry *e = find_subclass_locked(h)) e->timer_on = true;
                 }
             }
-            if (clip_set && w32.ClipCursor) w32.ClipCursor(&r);
+            if (clip_set && w32.ClipCursor) {
+                tt::GuestScratch<RECT> cr;
+                if (cr) { *cr.get() = r; w32.ClipCursor(cr.get()); }
+            }
         } else if (kind == UNCOVER) {
             if (clip_clear && w32.ClipCursor) w32.ClipCursor(nullptr);
             if (h && w32.IsWindow && w32.IsWindow(h)) {
@@ -1932,7 +1950,10 @@ struct WinOp {
             if (!no_win_changes && w32.SetWindowPos)
                 w32.SetWindowPos(h, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
                                  SWP_NOZORDER_ | SWP_NOACTIVATE_);
-            if (clip_set && w32.ClipCursor) w32.ClipCursor(&r);
+            if (clip_set && w32.ClipCursor) {
+                tt::GuestScratch<RECT> cr;
+                if (cr) { *cr.get() = r; w32.ClipCursor(cr.get()); }
+            }
         }
         if (send_disp && h)
             deliver_or_drain_display_change(h, true, disp_w, disp_h, disp_bpp);
@@ -2258,14 +2279,31 @@ void dd_internal_release(DirectDraw *d)
     }
     if (dev_dc && w32.ReleaseDC) w32.ReleaseDC(nullptr, dev_dc);
 }
+static void dd_internal_release_cb(void *p) { if (p) dd_internal_release(static_cast<DirectDraw *>(p)); }
+static void dd_destroy_hwnd_cb(void *p) { if (p && !tt_unwind_ending && w32.DestroyWindow) w32.DestroyWindow((HWND)p); }
+static void dd_release_dc_cb(void *p) { if (p && !tt_unwind_ending && w32.ReleaseDC) w32.ReleaseDC(nullptr, (HDC)p); }
 struct DdPin {
     DirectDraw *d;
-    explicit DdPin(DirectDraw *x) : d(x) { dd_internal_addref(d); }
-    ~DdPin() { dd_internal_release(d); }
+    tt::UnwindUndo undo;
+    __attribute__((always_inline)) explicit DdPin(DirectDraw *x) : d(x), undo((void *)nullptr, dd_internal_release_cb)
+    {
+        dd_internal_addref(d);
+        undo.held(d);
+    }
+    __attribute__((always_inline)) ~DdPin()
+    {
+        undo.end();
+        dd_internal_release(d);
+    }
+    DdPin(const DdPin &) = delete;
+    DdPin &operator=(const DdPin &) = delete;
 };
 /* the application released its last reference: as Windows, the display mode and the window come back */
 void WINAPI __attribute__((noinline, cold)) dd_last_release(DirectDraw *d)
 {
+    tt::UnwindUndo rel_undo(d, dd_internal_release_cb);
+    tt::UnwindUndo dc_undo((void *)nullptr, dd_release_dc_cb);
+    tt::UnwindUndo dev_undo((void *)nullptr, dd_destroy_hwnd_cb);
     WinOps ops;
     HWND dev_h = nullptr;
     HDC dev_dc = nullptr;
@@ -2280,6 +2318,8 @@ void WINAPI __attribute__((noinline, cold)) dd_last_release(DirectDraw *d)
             for (auto &e : g_subclasses) if (e.dd == d) e.active = false;
             dev_h = d->device_hwnd; d->device_hwnd = nullptr;
             dev_dc = d->device_dc; d->device_dc = nullptr;
+            if (dev_dc) dc_undo.held((void *)dev_dc);
+            if (dev_h) dev_undo.held((void *)dev_h);
             d->focus_hwnd = nullptr;
             if (g_exclusive == d) g_exclusive = nullptr;
             d->coop = 0;
@@ -2292,9 +2332,12 @@ void WINAPI __attribute__((noinline, cold)) dd_last_release(DirectDraw *d)
             if (__atomic_load_n(&d->refs, __ATOMIC_ACQUIRE) <= 0)
                 subclass_scrub_dd_locked(d);
         }
+        dc_undo.end();
         if (dev_dc && w32.ReleaseDC) w32.ReleaseDC(nullptr, dev_dc);
+        dev_undo.end();
         if (dev_h && w32.DestroyWindow) w32.DestroyWindow(dev_h);
     }
+    rel_undo.end();
     dd_internal_release(d);
 }
 static inline LONG *dd_ref_ptr(DirectDraw *d, int ver)
@@ -4160,12 +4203,13 @@ HRESULT SurfIface::GetPrivateData(const GUID &tag, void *buf, DWORD *size)
             break;
         }
     }
-    if (hr == DDERR_MOREDATA) { *size = need; return DDERR_MOREDATA; }
+    if (hr == DDERR_MOREDATA) { tt_poke(size, need); return DDERR_MOREDATA; }
     if (hr != DD_OK) return hr;
     if (need && !tt_mem_writable(buf, need)) return DDERR_INVALIDPARAMS;
-    *size = need;
-    if (is_unk) *(void **)buf = unk_out;
-    else if (need) memcpy(buf, tmp.data(), need);
+    /* Win11 26100 parity: IDirectDrawSurface7::GetPrivateData does not AddRef IUnknown. */
+    if (!tt_poke(size, need)) return DDERR_INVALIDPARAMS;
+    if (is_unk) { if (!tt_poke(static_cast<void **>(buf), unk_out)) return DDERR_INVALIDPARAMS; }
+    else if (need && !tt_poke_copy(buf, tmp.data(), need)) return DDERR_INVALIDPARAMS;
     return DD_OK;
 }
 HRESULT SurfIface::FreePrivateData(const GUID &tag)
@@ -4804,6 +4848,10 @@ public:
         RECT chunk[kChunk];
         HRESULT hr = DD_OK;
         DWORD total = count ? count : 1u;
+        PresentJob pj;
+        RECT damage{};
+        bool cleared_target = false;
+        bool damage_done = false;
         for (DWORD off = 0; off < total && hr == DD_OK; ) {
             DWORD n = 1;
             if (count) {
@@ -4828,9 +4876,18 @@ public:
                         RECT full = full_rect(t);
                         RECT bound = rect_and(full, vp_rc);
                         DWORD px = pack_argb_to_fmt(color, t->fmt);
+                        bool chunk_t = false;
                         for (DWORD i = 0; i < n; i++) {
                             RECT cl = rect_and(chunk[i], bound);
-                            if (!rect_empty(cl) && !fill(t, cl, px)) { hr = DDERR_INVALIDPARAMS; break; }
+                            if (!rect_empty(cl)) {
+                                if (!fill(t, cl, px)) { hr = DDERR_INVALIDPARAMS; break; }
+                                damage = rect_or(damage, cl);
+                                chunk_t = true;
+                            }
+                        }
+                        if (chunk_t) {
+                            t->uniq++;
+                            cleared_target = true;
                         }
                     }
                     if (hr == DD_OK && (flags & (2u | 4u)) && zbuf && zbuf->st && zbuf->st->bits) {
@@ -4854,15 +4911,29 @@ public:
                             val |= (stencil << sh) & smask;
                             keep &= ~smask;
                         }
+                        bool chunk_z = false;
                         for (DWORD i = 0; i < n; i++) {
                             RECT cl = rect_and(chunk[i], bound);
-                            if (!rect_empty(cl) && !fill(zbuf, cl, val, keep)) { hr = DDERR_INVALIDPARAMS; break; }
+                            if (!rect_empty(cl)) {
+                                if (!fill(zbuf, cl, val, keep)) { hr = DDERR_INVALIDPARAMS; break; }
+                                chunk_z = true;
+                            }
                         }
+                        if (chunk_z) zbuf->uniq++;
                     }
+                }
+                if (cleared_target && (off + n >= total || hr != DD_OK)) {
+                    pj = primary_damage(t, damage);
+                    damage_done = true;
                 }
             }
             off += n;
         }
+        if (cleared_target && !damage_done) {
+            Guard g;
+            pj = primary_damage(t, damage);
+        }
+        pj.run();
         surf_release(t);
         return hr;
     }
@@ -6199,10 +6270,25 @@ template <class B> HRESULT DDImpl<B>::FlipToGDISurface()
     PresentJob pj;
     {
         Guard g;
-        if (!d->primary) return DDERR_NOTFOUND;
-        if (!(d->primary->desc.caps.dwCaps & DDSCAPS_FLIP)) return DDERR_NOTFLIPPABLE;
-        if (d->gdi_surface && d->gdi_surface != d->primary && !d->primary->chain.empty()) {
-            std::vector<Surface *> &ch = d->primary->chain;
+        Surface *p = d->primary;
+        if (!p) return DDERR_NOTFOUND;
+        if (!(p->desc.caps.dwCaps & DDSCAPS_FLIP)) return DDERR_NOTFLIPPABLE;
+        std::vector<Surface *> manual_ch;
+        std::vector<Surface *> *chp = nullptr;
+        if (!p->chain.empty()) {
+            chp = &p->chain;
+        } else if (p->desc.caps.dwCaps & DDSCAPS_FRONTBUFFER) {
+            collect_manual_flip_chain(p, manual_ch);
+            if (manual_ch.size() >= 2) chp = &manual_ch;
+        }
+        if (!chp) return DDERR_NOTFLIPPABLE;
+        std::vector<Surface *> &ch = *chp;
+        if (p->lost) return DDERR_SURFACELOST;
+        for (Surface *c : ch) {
+            if (c->lost) return DDERR_SURFACELOST;
+            if (busy(c)) return DDERR_SURFACEBUSY;
+        }
+        if (d->gdi_surface && d->gdi_surface != p) {
             auto it = std::find(ch.begin(), ch.end(), d->gdi_surface);
             if (it != ch.end()) {
                 size_t shift = (size_t)(it - ch.begin());
@@ -6210,9 +6296,9 @@ template <class B> HRESULT DDImpl<B>::FlipToGDISurface()
                 for (size_t i = 0; i < ch.size(); i++) orig[i] = ch[i]->st;
                 for (size_t i = 0; i < ch.size(); i++) { ch[i]->st = orig[(i + shift) % ch.size()]; ch[i]->uniq++; }
             }
-            d->gdi_surface = d->primary;
+            d->gdi_surface = p;
         }
-        pj = prepare_present(d, full_rect(d->primary));
+        pj = prepare_present(d, full_rect(p));
     }
     pj.run();
     return DD_OK;
@@ -6401,6 +6487,12 @@ static HWND create_device_window()
     w32.RegisterClassW(&wc);
     return w32.CreateWindowExW(0, cls, cls, 0x80000000u /* WS_POPUP */, 0, 0, 100, 100, nullptr, nullptr, nullptr, nullptr);
 }
+static void clear_in_set_coop_cb(void *p)
+{
+    if (!p) return;
+    Guard g;
+    static_cast<DirectDraw *>(p)->in_set_coop = false;
+}
 template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
 {
     DdPin pin(d);
@@ -6428,6 +6520,7 @@ template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
         return init ? DDERR_NOHWND : DDERR_NOTINITIALIZED;
     }
     HRESULT hr = set_coop(h, flags, ops, need_dev);
+    tt::UnwindUndo dev_undo((void *)nullptr, dd_destroy_hwnd_cb);
     if (need_dev) {
         HWND dev = create_device_window();
         Guard g;
@@ -6446,21 +6539,28 @@ template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
             g_exclusive = d;
             ops.add(cover_screen(d, false));
         }
+        if (destroy_dev) dev_undo.held((void *)destroy_dev);
     } else if (hr >= 0 && !(flags & (DDSCL_EXCLUSIVE | DDSCL_SETFOCUSWINDOW))) {
         Guard g;
         destroy_dev = d->device_hwnd; d->device_hwnd = nullptr;
         d->focus_hwnd = nullptr;
+        if (destroy_dev) dev_undo.held((void *)destroy_dev);
     }
+    tt::UnwindUndo coop_undo((void *)nullptr, clear_in_set_coop_cb);
     bool outer_excl = false;
     if (hr == DD_OK && (flags & DDSCL_EXCLUSIVE)) {
         Guard g;
         outer_excl = !d->in_set_coop;
-        if (outer_excl) d->in_set_coop = true;
+        if (outer_excl) {
+            d->in_set_coop = true;
+            coop_undo.held(d);
+        }
     }
     ops.run();
     if (outer_excl) {
         Guard g;
         d->in_set_coop = false;
+        coop_undo.end();
         if (__atomic_load_n(&d->refs, __ATOMIC_ACQUIRE) > 0 && !(d->coop & DDSCL_EXCLUSIVE) &&
             (!g_exclusive || g_exclusive == d)) {
             d->hwnd = need_dev && d->device_hwnd ? d->device_hwnd : h;
@@ -6468,6 +6568,7 @@ template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
             g_exclusive = d;
         }
     }
+    dev_undo.end();
     if (destroy_dev && w32.DestroyWindow) w32.DestroyWindow(destroy_dev);
     return hr;
 }
@@ -6995,9 +7096,10 @@ static HRESULT WINAPI tt_D3DMalloc(void **p_return, size_t size)
     size_t alloc_sz = size ? size : 1;
     void *p = calloc(1, alloc_sz);
     if (!p) return DDERR_OUTOFMEMORY;
-    pthread_mutex_lock(&g_d3dim_alloc_mu);
-    g_d3dim_allocs[p] = alloc_sz;
-    pthread_mutex_unlock(&g_d3dim_alloc_mu);
+    {
+        tt::ScopedLock l(g_d3dim_alloc_mu);
+        g_d3dim_allocs[p] = alloc_sz;
+    }
     *p_return = p;
     return DD_OK;
 }
@@ -7006,9 +7108,10 @@ static void WINAPI tt_D3DFree(void *p)
 {
     if (!p) return;
     bool owned = false;
-    pthread_mutex_lock(&g_d3dim_alloc_mu);
-    owned = g_d3dim_allocs.erase(p) > 0;
-    pthread_mutex_unlock(&g_d3dim_alloc_mu);
+    {
+        tt::ScopedLock l(g_d3dim_alloc_mu);
+        owned = g_d3dim_allocs.erase(p) > 0;
+    }
     if (owned) free(p);
 }
 
@@ -7022,22 +7125,18 @@ static HRESULT WINAPI tt_D3DRealloc(void **p_return, size_t size)
         *p_return = nullptr;
         return DD_OK;
     }
-    pthread_mutex_lock(&g_d3dim_alloc_mu);
-    auto it = g_d3dim_allocs.find(old_p);
-    if (it == g_d3dim_allocs.end()) {
-        pthread_mutex_unlock(&g_d3dim_alloc_mu);
-        return DDERR_INVALIDPARAMS;
+    void *np = nullptr;
+    {
+        tt::ScopedLock l(g_d3dim_alloc_mu);
+        auto it = g_d3dim_allocs.find(old_p);
+        if (it == g_d3dim_allocs.end()) return DDERR_INVALIDPARAMS;
+        size_t old_sz = it->second;
+        np = realloc(old_p, size);
+        if (!np) return DDERR_OUTOFMEMORY;
+        if (size > old_sz) memset((BYTE *)np + old_sz, 0, size - old_sz);
+        g_d3dim_allocs.erase(it);
+        g_d3dim_allocs[np] = size;
     }
-    size_t old_sz = it->second;
-    void *np = realloc(old_p, size);
-    if (!np) {
-        pthread_mutex_unlock(&g_d3dim_alloc_mu);
-        return DDERR_OUTOFMEMORY;
-    }
-    if (size > old_sz) memset((BYTE *)np + old_sz, 0, size - old_sz);
-    g_d3dim_allocs.erase(it);
-    g_d3dim_allocs[np] = size;
-    pthread_mutex_unlock(&g_d3dim_alloc_mu);
     *p_return = np;
     return DD_OK;
 }
