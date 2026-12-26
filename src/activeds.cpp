@@ -735,7 +735,7 @@ static HRESULT single_ads_to_variant(const ADSVALUE_ &av, VARIANT_ &v)
     case ADSTYPE_NUMERIC_STRING_:
     case ADSTYPE_OBJECT_CLASS_: {
         size_t slen = 0;
-        if (av.strVal && !tt_safe_cwcsnlen(av.strVal, 1048576, &slen)) return E_ADS_BAD_PARAMETER;
+        if (av.strVal && !tt_safe_cwcsnlen(av.strVal, (size_t)(UINT32_MAX / sizeof(WCHAR)), &slen)) return E_ADS_BAD_PARAMETER;
         v.vt = VT_BSTR;
         v.bstrVal = av.strVal ? tt_SysAllocString(av.strVal) : tt_SysAllocString((const WCHAR *)u"");
         return v.bstrVal ? S_OK : E_OUTOFMEMORY;
@@ -813,7 +813,7 @@ static WINAPI HRESULT tt_PropVariantToAdsType(VARIANT_ *vars, DWORD count, ADSVA
         switch (v.vt) {
         case VT_BSTR: {
             size_t blen = 0;
-            if (v.bstrVal && !tt_safe_cwcsnlen(v.bstrVal, 1048576, &blen)) {
+            if (v.bstrVal && !tt_safe_cwcsnlen(v.bstrVal, (size_t)(UINT32_MAX / sizeof(WCHAR)), &blen)) {
                 tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER;
             }
             arr[i].dwType = ADSTYPE_CASE_IGNORE_STRING_;
@@ -1023,7 +1023,7 @@ static WINAPI HRESULT tt_ADsBuildVarArrayStr(WCHAR **strs, DWORD count, VARIANT_
         if (!tt_mem_readable(&strs[i], sizeof(WCHAR *))) return E_ADS_BAD_PARAMETER;
         WCHAR *s = strs[i];
         size_t slen = 0;
-        if (s && !tt_safe_cwcsnlen(s, 1048576, &slen)) return E_ADS_BAD_PARAMETER;
+        if (s && !tt_safe_cwcsnlen(s, (size_t)(UINT32_MAX / sizeof(WCHAR)), &slen)) return E_ADS_BAD_PARAMETER;
         v.vt = VT_BSTR;
         v.bstrVal = tt_SysAllocString(s);
         return v.bstrVal || !s ? S_OK : E_OUTOFMEMORY;

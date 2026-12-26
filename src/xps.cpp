@@ -709,13 +709,15 @@ struct SeekableBufferStream final : tt::Com<SeekableBufferStream, IStream_> {
         *ppstm = nullptr;
         auto *c = new (std::nothrow) SeekableBufferStream();
         if (!c) return E_OUTOFMEMORY;
+        bool ok = false;
         {
             tt::ScopedLock g(mu_);
-            if (!c->data_.copy_from(data_)) {
-                c->Release();
-                return E_OUTOFMEMORY;
-            }
-            c->pos_ = pos_;
+            ok = c->data_.copy_from(data_);
+            if (ok) c->pos_ = pos_;
+        }
+        if (!ok) {
+            c->Release();
+            return E_OUTOFMEMORY;
         }
         *ppstm = static_cast<IStream_ *>(c);
         return S_OK;

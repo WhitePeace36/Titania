@@ -581,9 +581,17 @@ static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pst
         HRESULT cb_hr;
         { tt::AppCall app; cb_hr = pfn(&info, pstream, inst); }
         if (cb_hr == S_OK) {
-            if (count == d->max && !dpa_reserve(d, count + 1)) {
-                res = E_OUTOFMEMORY;
-                break;
+            if (count == d->max) {
+                int want = count + 1;
+                if (d->max > 0) {
+                    int dbl = d->max <= INT_MAX / 2 ? d->max * 2 : INT_MAX;
+                    if (dbl > want) want = dbl;
+                }
+                if ((DWORD)want > hdr.dwItems) want = (int)hdr.dwItems;
+                if (!dpa_reserve(d, want) && (want == count + 1 || !dpa_reserve(d, count + 1))) {
+                    res = E_OUTOFMEMORY;
+                    break;
+                }
             }
             d->ptrs[count++] = info.pvItem;
             d->count = count;

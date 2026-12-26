@@ -437,8 +437,8 @@ static void test_huge_sizes(void)
         if (pImcc) {
             HANDLE h = pImcc(0xFFFFFFFFu);
 #if defined(_WIN64)
-            if (h && pImccF) pImccF(h);
-            check(1, "ImmCreateIMCC(0xFFFFFFFF) safe on x64");
+            if (h) check(pImccF && pImccF(h) == NULL, "ImmDestroyIMCC(0xFFFFFFFF)");
+            else check(GetLastError() == ERROR_NOT_ENOUGH_MEMORY, "ImmCreateIMCC(0xFFFFFFFF) OOM");
 #else
             check(h == NULL, "ImmCreateIMCC(0xFFFFFFFF)");
 #endif
@@ -473,8 +473,9 @@ static void test_huge_sizes(void)
         if (pNba) {
             DWORD r = pNba(0xFFFFFFFFu, &p);
 #if defined(_WIN64)
-            if (r == 0 && p && pNbf) pNbf(p);
-            check(1, "NetApiBufferAllocate(0xFFFFFFFF) safe on x64");
+            check((r == 0 && p != NULL) || (r == ERROR_NOT_ENOUGH_MEMORY && p == NULL),
+                  "NetApiBufferAllocate(0xFFFFFFFF) x64");
+            if (r == 0 && p && pNbf) check(pNbf(p) == 0, "NetApiBufferFree(0xFFFFFFFF)");
 #else
             check(r != 0, "NetApiBufferAllocate(0xFFFFFFFF)");
 #endif

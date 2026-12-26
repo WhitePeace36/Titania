@@ -30,6 +30,7 @@
 #include "util/win_id.h"
 #include "xwindow.h"
 #include <atomic>
+#include <climits>
 #include <list>
 #include <string>
 #include <unordered_map>
@@ -391,10 +392,57 @@ HWND ic_hwnd_of(imc *c)
     return (c->ic.hWnd && tt_window_get(c->ic.hWnd)) ? c->ic.hWnd : nullptr;
 }
 bool active_ime_is_unicode(void *hkl = nullptr);
-BOOL notify_active_ime(void *himc, DWORD action, DWORD index, DWORD value);
+bool notify_active_ime(void *himc, DWORD action, DWORD index, DWORD value, BOOL *out = nullptr);
 void update_ui_himc_locked(DWORD tid, void *himc);
 void sync_ui_himc(DWORD tid);
 void sync_ime_ui_window(DWORD tid, void *hkl);
+
+bool try_to_acp(const WCHAR *src, size_t wlen, tt::TryBuf *out)
+{
+    *out = tt::TryBuf();
+    if (!src || !wlen) return true;
+    typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    w2m_t w2m = api<w2m_t>("kernel32", "WideCharToMultiByte");
+    if (!w2m) return false;
+    size_t off = 0;
+    while (off < wlen) {
+        size_t chunk = wlen - off;
+        if (chunk > (1u << 24)) {
+            chunk = (1u << 24);
+            WCHAR last = 0;
+            memcpy(&last, src + off + chunk - 1, sizeof(WCHAR));
+            if (last >= 0xD800u && last <= 0xDBFFu) chunk--;
+        }
+        int n = w2m(0 /* CP_ACP */, 0, src + off, (int)chunk, nullptr, 0, nullptr, nullptr);
+        if (n < 0) return false;
+        if (n > 0) {
+            tt::Malloc<char> tmp((char *)malloc((size_t)n));
+            if (!tmp) return false;
+            int w = w2m(0, 0, src + off, (int)chunk, tmp.get(), n, nullptr, nullptr);
+            if (w <= 0 || !out->append(tmp.get(), (size_t)w)) return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+bool try_from_acp(const char *src, size_t len, tt::TryBuf *out)
+{
+    *out = tt::TryBuf();
+    if (!src || !len) return true;
+    if (len > (size_t)INT_MAX) return false;
+    typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    m2w_t m2w = api<m2w_t>("kernel32", "MultiByteToWideChar");
+    if (!m2w) return false;
+    int n = m2w(0, 0, src, (int)len, nullptr, 0);
+    if (n <= 0) return n == 0;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes)) return false;
+    tt::Malloc<WCHAR> tmp((WCHAR *)malloc(bytes));
+    if (!tmp) return false;
+    int w = m2w(0, 0, src, (int)len, tmp.get(), n);
+    if (w <= 0) return false;
+    return out->append(tmp.get(), (size_t)w * sizeof(WCHAR));
+}
 
 std::string to_acp(const std::u16string &s)
 {
@@ -1267,8 +1315,9 @@ static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC);
 static WINAPI DWORD tt_ImmGetIMCCSize(HANDLE hIMCC);
 static WINAPI HANDLE tt_ImmReSizeIMCC(HANDLE hIMCC, DWORD sz);
 
-static bool read_comp_imcc(imc *c, DWORD index, bool ansi, std::string &out_bytes, LONG *scalar_out)
+static bool read_comp_imcc(imc *c, DWORD index, bool ansi, tt::TryBuf &out_bytes, LONG *scalar_out)
 {
+    out_bytes = tt::TryBuf();
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(imm_lock);
@@ -1278,7 +1327,7 @@ static bool read_comp_imcc(imc *c, DWORD index, bool ansi, std::string &out_byte
     void *p = tt_ImmLockIMCC(h);
     if (!p) return false;
     DWORD sz = tt_ImmGetIMCCSize(h);
-    if (sz < sizeof(COMPOSITIONSTRING_IMM_) || sz > (16u << 20) || !tt_mem_readable(p, sz)) { tt_ImmUnlockIMCC(h); return false; }
+    if (sz < sizeof(COMPOSITIONSTRING_IMM_) || !tt_mem_readable(p, sz)) { tt_ImmUnlockIMCC(h); return false; }
     uint8_t *raw_buf = (uint8_t *)malloc(sz);
     if (!raw_buf) { tt_ImmUnlockIMCC(h); return false; }
     bool copied = tt_peek_copy(raw_buf, p, sz);
@@ -1298,29 +1347,24 @@ static bool read_comp_imcc(imc *c, DWORD index, bool ansi, std::string &out_byte
                        cs.dwCompClauseLen + cs.dwResultReadClauseLen + cs.dwResultClauseLen + cs.dwPrivateSize;
     bool src_wide = str_chars ? ((uint64_t)cs.dwSize >= sizeof(COMPOSITIONSTRING_IMM_) + non_str + str_chars * 2u) : true;
     auto copy_raw = [&](DWORD off, DWORD len) -> bool {
-        if (!len) { out_bytes.clear(); return true; }
+        if (!len) { out_bytes = tt::TryBuf(); return true; }
         if ((uint64_t)off + len > raw.size()) return false;
-        out_bytes.assign((const char *)raw.data() + off, len);
-        return true;
+        return out_bytes.append(raw.data() + off, len);
     };
     auto copy_str = [&](DWORD off, DWORD chars) -> bool {
-        if (!chars) { out_bytes.clear(); return true; }
+        if (!chars) { out_bytes = tt::TryBuf(); return true; }
         uint64_t blen = (uint64_t)chars * (src_wide ? 2u : 1u);
         if ((uint64_t)off + blen > raw.size()) return false;
-        if (src_wide && !ansi) {
-            out_bytes.assign((const char *)raw.data() + off, (size_t)blen);
-        } else if (!src_wide && ansi) {
-            out_bytes.assign((const char *)raw.data() + off, (size_t)blen);
+        if (src_wide == !ansi) {
+            return out_bytes.append(raw.data() + off, (size_t)blen);
         } else if (src_wide && ansi) {
-            std::u16string w(chars, 0);
-            memcpy(w.data(), raw.data() + off, (size_t)blen);
-            out_bytes = to_acp(w);
+            tt::Malloc<WCHAR> w((WCHAR *)malloc((size_t)blen));
+            if (!w) return false;
+            memcpy(w.get(), raw.data() + off, (size_t)blen);
+            return try_to_acp(w.get(), chars, &out_bytes);
         } else {
-            std::string a((const char *)raw.data() + off, (size_t)blen);
-            std::u16string w = from_acp(a.data(), a.size());
-            out_bytes.assign((const char *)w.data(), w.size() * 2);
+            return try_from_acp((const char *)raw.data() + off, (size_t)blen, &out_bytes);
         }
-        return true;
     };
     switch (index) {
     case GCS_COMPREADSTR:    return copy_str(cs.dwCompReadStrOffset, cs.dwCompReadStrLen);
@@ -1352,16 +1396,17 @@ static LONG get_comp(void *himc, DWORD index, void *buf, DWORD len, bool ansi)
         comp = c->comp; result = c->result;
         cursor = c->cursor; target_begin = c->target_begin; target_end = c->target_end; delta = c->delta;
     }
-    std::string bytes;
+    tt::TryBuf imcc_bytes;
     LONG imcc_scalar = 0;
-    if (comp.empty() && result.empty() && read_comp_imcc(c.get(), index, ansi, bytes, &imcc_scalar)) {
+    if (comp.empty() && result.empty() && read_comp_imcc(c.get(), index, ansi, imcc_bytes, &imcc_scalar)) {
         if (index == GCS_CURSORPOS || index == GCS_DELTASTART) return imcc_scalar;
-        if (!buf || !len) return (LONG)bytes.size();
-        size_t n = bytes.size() < len ? bytes.size() : len;
+        if (!buf || !len) return (LONG)imcc_bytes.size();
+        size_t n = imcc_bytes.size() < len ? imcc_bytes.size() : len;
         if (n && !tt_mem_writable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return IMM_ERROR_GENERAL; }
-        if (n) memcpy(buf, bytes.data(), n);
+        if (n) memcpy(buf, imcc_bytes.data(), n);
         return (LONG)n;
     }
+    std::string bytes;
     switch (index) {
     case GCS_COMPSTR: case GCS_COMPREADSTR:
         bytes = ansi ? to_acp(comp) : std::string((const char *)comp.data(), comp.size() * 2); break;
@@ -1414,12 +1459,40 @@ static BOOL set_comp(void *himc, DWORD index, const void *comp, DWORD clen, cons
     std::u16string s;
     if (comp && clen) {
         if (!tt_mem_readable(comp, clen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        s = ansi ? from_acp((const char *)comp, (int)clen) : std::u16string((const char16_t *)comp, clen / 2);
+        tt::Malloc<BYTE> raw((BYTE *)malloc(clen));
+        if (!raw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tt_peek_copy(raw.get(), comp, clen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt::TryBuf wide;
+        const char16_t *wp = nullptr;
+        size_t wlen = 0;
+        if (ansi) {
+            if (!try_from_acp((const char *)raw.get(), clen, &wide)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            wp = (const char16_t *)wide.data();
+            wlen = wide.size() / sizeof(char16_t);
+        } else {
+            wp = (const char16_t *)raw.get();
+            wlen = clen / sizeof(char16_t);
+        }
+        while (wlen > 0 && wp[wlen - 1] == 0) wlen--;
+        if (wlen > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (wlen) {
+            size_t need = 0;
+            if (!tt::checked_mul(wlen + 1, sizeof(char16_t), &need)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            void *probe = malloc(need);
+            if (!probe) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            free(probe);
+            s.assign(wp, wlen);
+        }
     }
-    while (!s.empty() && !s.back()) s.pop_back();
     {
         tt::ScopedLock l(imm_lock);
-        c->comp = s; c->app_comp = !s.empty(); c->cursor = (int)s.size(); c->target_begin = c->target_end = -1; c->delta = 0;
+        c->comp = std::move(s); c->app_comp = !c->comp.empty(); c->cursor = (int)c->comp.size(); c->target_begin = c->target_end = -1; c->delta = 0;
     }
     __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
     composition_changed(owner_of(c.get()), c.get(), false);
@@ -1434,8 +1507,8 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
     imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
     imc_unwind_guard c_guard(c);
-    BOOL dr = notify_active_ime(himc, action, index, value);
-    if (dr != -1) return dr;
+    BOOL dr = FALSE;
+    if (notify_active_ime(himc, action, index, value, &dr)) return dr;
     if (action != NI_COMPOSITIONSTR) return action == 0x10 /* NI_OPENCANDIDATE */ || action == 0x11 || action == 0x12 || action == 0x13 ? TRUE : FALSE;
     HWND h = owner_of(c.get());
     bool had_result = false;
@@ -1612,18 +1685,23 @@ static bool build_cand_list(const tt::TryBuf &raw, DWORD index, bool want_wide,
         DWORD dst_off = (DWORD)out->size();
         memcpy(const_cast<char *>(out->data()) + sizeof(CANDIDATELIST_HDR_) + (size_t)i * sizeof(DWORD), &dst_off, sizeof(DWORD));
         if (src_wide) {
-            std::u16string ws;
+            tt::TryBuf as;
             if (src_off < cl.dwSize) {
                 size_t max_chars = (cl.dwSize - src_off) / sizeof(char16_t);
                 const uint8_t *sp = base + src_off;
-                for (size_t j = 0; j < max_chars; ++j) {
-                    char16_t ch = 0;
-                    memcpy(&ch, sp + j * 2, 2);
+                size_t wlen = 0;
+                for (; wlen < max_chars; ++wlen) {
+                    WCHAR ch = 0;
+                    memcpy(&ch, sp + wlen * sizeof(WCHAR), sizeof(WCHAR));
                     if (ch == 0) break;
-                    ws.push_back(ch);
+                }
+                if (wlen) {
+                    tt::Malloc<WCHAR> ws((WCHAR *)malloc(wlen * sizeof(WCHAR)));
+                    if (!ws) { *out = tt::TryBuf(); return false; }
+                    memcpy(ws.get(), sp, wlen * sizeof(WCHAR));
+                    if (!try_to_acp(ws.get(), wlen, &as)) { *out = tt::TryBuf(); return false; }
                 }
             }
-            std::string as = ws.empty() ? std::string() : to_acp(ws);
             size_t add = 0;
             if (!tt::checked_add(as.size(), (size_t)1, &add) || add > (size_t)UINT32_MAX - out->size()) {
                 *out = tt::TryBuf();
@@ -1635,21 +1713,22 @@ static bool build_cand_list(const tt::TryBuf &raw, DWORD index, bool want_wide,
                 return false;
             }
         } else {
-            std::string as;
+            tt::TryBuf ws;
             if (src_off < cl.dwSize) {
                 size_t max_chars = cl.dwSize - src_off;
                 size_t slen = strnlen((const char *)(base + src_off), max_chars);
-                as.assign((const char *)(base + src_off), slen);
+                if (slen && !try_from_acp((const char *)(base + src_off), slen, &ws)) {
+                    *out = tt::TryBuf();
+                    return false;
+                }
             }
-            std::u16string ws = as.empty() ? std::u16string() : from_acp(as.data(), (int)as.size());
-            size_t wb = 0, add = 0;
-            if (!tt::checked_mul(ws.size(), sizeof(char16_t), &wb) ||
-                !tt::checked_add(wb, (size_t)2, &add) || add > (size_t)UINT32_MAX - out->size()) {
+            size_t add = 0;
+            if (!tt::checked_add(ws.size(), (size_t)2, &add) || add > (size_t)UINT32_MAX - out->size()) {
                 *out = tt::TryBuf();
                 return false;
             }
             static const uint8_t z2[2] = { 0, 0 };
-            if ((wb && !out->append(ws.data(), wb)) || !out->append(z2, 2)) {
+            if ((ws.size() && !out->append(ws.data(), ws.size())) || !out->append(z2, 2)) {
                 *out = tt::TryBuf();
                 return false;
             }
@@ -2013,15 +2092,19 @@ bool active_ime_is_unicode(void *hkl)
     return true;
 }
 
-BOOL notify_active_ime(void *himc, DWORD action, DWORD index, DWORD value)
+bool notify_active_ime(void *himc, DWORD action, DWORD index, DWORD value, BOOL *out)
 {
     void *hkl = tt_user_thread_hkl();
     ime_mod_guard g;
-    if (!g.acquire(hkl)) return -1;
+    if (!g.acquire(hkl)) return false;
     auto fn = (BOOL (WINAPI *)(void *, DWORD, DWORD, DWORD))g.proc("NotifyIME");
-    if (!fn) return FALSE;
-    tt::AppCall ac;
-    return fn(himc, action, index, value);
+    BOOL r = FALSE;
+    if (fn) {
+        tt::AppCall ac;
+        r = fn(himc, action, index, value);
+    }
+    if (out) *out = r;
+    return true;
 }
 
 /* the input context the thread's IME user interface window works on; then sync_ui_himc(tid) without imm_lock */
@@ -2171,31 +2254,51 @@ static BOOL call_ime_set_comp(void *himc, DWORD index, const void *comp, DWORD c
         DWORD gclen = 0, grlen = 0;
         void *blk = nullptr;
         if (caller_u && !ime_u) {
-            std::string ca, ra;
+            tt::TryBuf ca, ra;
             if (comp && clen) {
                 if (!tt_mem_readable(comp, clen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-                ca = to_acp(std::u16string((const char16_t *)comp, clen / 2));
+                tt::Malloc<WCHAR> cw((WCHAR *)malloc(clen));
+                if (!cw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!tt_peek_copy(cw.get(), comp, clen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+                if (!try_to_acp(cw.get(), clen / sizeof(WCHAR), &ca) || ca.size() > UINT32_MAX) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                }
             }
             if (read && rlen) {
                 if (!tt_mem_readable(read, rlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-                ra = to_acp(std::u16string((const char16_t *)read, rlen / 2));
+                tt::Malloc<WCHAR> rw((WCHAR *)malloc(rlen));
+                if (!rw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!tt_peek_copy(rw.get(), read, rlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+                if (!try_to_acp(rw.get(), rlen / sizeof(WCHAR), &ra) || ra.size() > UINT32_MAX) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                }
             }
             gclen = (DWORD)ca.size();
             grlen = (DWORD)ra.size();
             blk = stage_guest_pair(comp != nullptr, ca.data(), ca.size(), 1, read != nullptr, ra.data(), ra.size(), 1, &gc, &gr);
         } else {
-            std::u16string cw, rw;
+            tt::TryBuf cw, rw;
             if (comp && clen) {
                 if (!tt_mem_readable(comp, clen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-                cw = from_acp((const char *)comp, (int)clen);
+                tt::Malloc<char> ca((char *)malloc(clen));
+                if (!ca) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!tt_peek_copy(ca.get(), comp, clen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+                if (!try_from_acp(ca.get(), clen, &cw) || cw.size() > UINT32_MAX) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                }
             }
             if (read && rlen) {
                 if (!tt_mem_readable(read, rlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-                rw = from_acp((const char *)read, (int)rlen);
+                tt::Malloc<char> ra((char *)malloc(rlen));
+                if (!ra) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                if (!tt_peek_copy(ra.get(), read, rlen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+                if (!try_from_acp(ra.get(), rlen, &rw) || rw.size() > UINT32_MAX) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                }
             }
-            gclen = (DWORD)(cw.size() * 2);
-            grlen = (DWORD)(rw.size() * 2);
-            blk = stage_guest_pair(comp != nullptr, cw.data(), cw.size() * 2, 2, read != nullptr, rw.data(), rw.size() * 2, 2, &gc, &gr);
+            gclen = (DWORD)cw.size();
+            grlen = (DWORD)rw.size();
+            blk = stage_guest_pair(comp != nullptr, cw.data(), cw.size(), 2, read != nullptr, rw.data(), rw.size(), 2, &gc, &gr);
         }
         if ((comp || read) && !blk) return FALSE;
         tt::UnwindUndo u_blk(blk, tt_heap_free);

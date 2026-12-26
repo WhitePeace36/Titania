@@ -84,7 +84,7 @@ BOOL WINAPI alim_NotifyIME(HIMC himc, DWORD action, DWORD index, DWORD value)
 {
     (void)himc; (void)action; (void)index; (void)value;
     InterlockedIncrement(&g_notify_calls);
-    return g_notify_ret ? TRUE : FALSE;
+    return (BOOL)g_notify_ret;
 }
 
 /* =========================================================================
@@ -147,6 +147,34 @@ static void test_activeds(void)
     WCHAR *enc = (WCHAR *)(uintptr_t)0x1;
     HRESULT ehr = pEncode(b4, 0x2AAAAAABu, &enc);
     CHECK(FAILED(ehr), "ADsEncodeBinaryData(overflow len) must fail hr=0x%lx", (unsigned long)ehr);
+
+    /* R1 #6: PropVariantToAdsType with >1M-WCHAR VT_BSTR */
+    HRESULT (WINAPI *pPvToAds)(VARIANT *, DWORD, void **, DWORD *) = (void *)GetProcAddress(m, "PropVariantToAdsType");
+    void (WINAPI *pAdsFreeVals)(void *, DWORD) = (void *)GetProcAddress(m, "AdsFreeAdsValues");
+    CHECK(pPvToAds && pAdsFreeVals, "PropVariantToAdsType exports");
+    if (pPvToAds && pAdsFreeVals) {
+        const UINT big_cch = (1024u * 1024u) + 128u;
+        BSTR bs = SysAllocStringLen(NULL, big_cch);
+        CHECK(bs != NULL, "SysAllocStringLen(>1M WCHARs)");
+        if (bs) {
+            for (UINT i = 0; i < big_cch; i++) bs[i] = L'Z';
+            bs[big_cch] = 0;
+            VARIANT v;
+            VariantInit(&v);
+            v.vt = VT_BSTR;
+            v.bstrVal = bs;
+            void *vals = NULL;
+            DWORD vcnt = 0;
+            HRESULT hr = pPvToAds(&v, 1, &vals, &vcnt);
+            CHECK(hr == S_OK && vals != NULL && vcnt == 1,
+                  "R1 #6 PropVariantToAdsType(>1M BSTR) hr=0x%lx cnt=%lu", (unsigned long)hr, (unsigned long)vcnt);
+            if (vals) {
+                pAdsFreeVals(vals, vcnt);
+                pFree(vals);
+            }
+            SysFreeString(bs);
+        }
+    }
 
     FreeLibrary(m);
 }
@@ -225,6 +253,15 @@ static HRESULT WINAPI dpa_load_eof_cb(T_DPASTREAMINFO *info, void *stm, void *in
     (void)info; (void)stm; (void)inst;
     g_dpa_load_calls++;
     return E_FAIL;
+}
+
+static int g_dpa_load_ok_calls = 0;
+static HRESULT WINAPI dpa_load_ok_cb(T_DPASTREAMINFO *info, void *stm, void *inst)
+{
+    (void)stm; (void)inst;
+    g_dpa_load_ok_calls++;
+    info->pvItem = (void *)(uintptr_t)(info->iPos + 1);
+    return S_OK;
 }
 
 typedef struct {
@@ -332,6 +369,27 @@ static void test_dpa(void)
         if (loaded && loaded != (void *)(uintptr_t)0x1) pDestroy(loaded);
     }
 
+    /* R1 #3: DPA_LoadStream 20,000-item geometric growth (O(N), not O(N^2)) */
+    {
+        MiniStream ms;
+        memset(&ms, 0, sizeof ms);
+        ms.lpVtbl = &g_ms_vtbl;
+        T_DPA_HDR hdr = { sizeof(hdr), 1, 20000u };
+        memcpy(ms.buf, &hdr, sizeof hdr);
+        ms.len = sizeof hdr;
+        void *loaded = NULL;
+        g_dpa_load_ok_calls = 0;
+        HRESULT hr = pLoad(&loaded, dpa_load_ok_cb, &ms, NULL);
+        CHECK(hr == S_OK && loaded != NULL && g_dpa_load_ok_calls == 20000,
+              "R1 #3 DPA_LoadStream(20000) hr=0x%lx calls=%d", (unsigned long)hr, g_dpa_load_ok_calls);
+        if (loaded) {
+            CHECK(pGet(loaded, 0) == (void *)(uintptr_t)1 &&
+                  pGet(loaded, 19999) == (void *)(uintptr_t)20000,
+                  "R1 #3 DPA_LoadStream(20000) first+last item");
+            pDestroy(loaded);
+        }
+    }
+
     FreeLibrary(m);
 }
 
@@ -358,10 +416,70 @@ static void test_imm(void)
         }
     }
 
-    /* Sibling cap in ImmSetCompositionStringW: > 1 MiB composition string */
+    /* R1 #1 & #2: hCompStr IMCC > 16 MiB (read_comp_imcc) + ImmSetCompositionStringW/A > 1 MiB */
     HIMC himc = ImmCreateContext();
     CHECK(himc != NULL, "ImmCreateContext");
     if (himc) {
+        typedef struct {
+            HWND hWnd; BOOL fOpen; POINT ptStatusWndPos; POINT ptSoftKbdPos;
+            DWORD fdwConversion; DWORD fdwSentence; BYTE lfFont[92];
+            COMPOSITIONFORM cfCompForm; CANDIDATEFORM cfCandForm[4];
+            HIMCC hCompStr; HIMCC hCandInfo; HIMCC hGuideLine; HIMCC hPrivate;
+            DWORD dwNumMsgBuf; HIMCC hMsgBuf; DWORD fdwInit; DWORD dwReserve[3];
+        } T_INPUTCONTEXT;
+        typedef struct {
+            DWORD dwSize, dwCompReadAttrLen, dwCompReadAttrOffset, dwCompReadClauseLen, dwCompReadClauseOffset;
+            DWORD dwCompReadStrLen, dwCompReadStrOffset, dwCompAttrLen, dwCompAttrOffset, dwCompClauseLen;
+            DWORD dwCompClauseOffset, dwCompStrLen, dwCompStrOffset, dwCursorPos, dwDeltaStart;
+            DWORD dwResultReadClauseLen, dwResultReadClauseOffset, dwResultReadStrLen, dwResultReadStrOffset;
+            DWORD dwResultClauseLen, dwResultClauseOffset, dwResultStrLen, dwResultStrOffset;
+            DWORD dwPrivateSize, dwPrivateOffset;
+        } T_COMPOSITIONSTRING;
+        void *(WINAPI *pLockIMC)(HIMC) = (void *)GetProcAddress(m, "ImmLockIMC");
+        BOOL  (WINAPI *pUnlockIMC)(HIMC) = (void *)GetProcAddress(m, "ImmUnlockIMC");
+        void *(WINAPI *pLockIMCC)(HIMCC) = (void *)GetProcAddress(m, "ImmLockIMCC");
+        BOOL  (WINAPI *pUnlockIMCC)(HIMCC) = (void *)GetProcAddress(m, "ImmUnlockIMCC");
+        if (pCreateIMCC && pDestroyIMCC && pLockIMC && pUnlockIMC && pLockIMCC && pUnlockIMCC) {
+            HWND w = CreateWindowA("STATIC", "", 0, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
+            CHECK(w != NULL, "R1 #1 dummy HWND for ImmLockIMC");
+            const DWORD over16 = (16u << 20) + 4096u;
+            HIMCC big_cs = (HIMCC)pCreateIMCC(over16);
+            CHECK(big_cs != NULL, "R1 #1 ImmCreateIMCC(>16 MiB) for hCompStr");
+            if (big_cs) {
+                BYTE *csbuf = (BYTE *)pLockIMCC(big_cs);
+                if (csbuf) {
+                    T_COMPOSITIONSTRING cs;
+                    memset(&cs, 0, sizeof cs);
+                    cs.dwSize = over16;
+                    cs.dwCompStrLen = 4;
+                    cs.dwCompStrOffset = sizeof(T_COMPOSITIONSTRING);
+                    memcpy(csbuf, &cs, sizeof cs);
+                    memcpy(csbuf + sizeof(T_COMPOSITIONSTRING), L"TEST", 4 * sizeof(WCHAR));
+                    pUnlockIMCC(big_cs);
+                }
+                T_INPUTCONTEXT *ic = (T_INPUTCONTEXT *)pLockIMC(himc);
+                CHECK(ic != NULL, "R1 #1 ImmLockIMC");
+                HIMCC old_cs = NULL;
+                if (ic) {
+                    old_cs = ic->hCompStr;
+                    ic->hCompStr = big_cs;
+                    pUnlockIMC(himc);
+                }
+                WCHAR wout[8] = { 0 };
+                LONG wn = ImmGetCompositionStringW(himc, GCS_COMPSTR, wout, sizeof wout);
+                CHECK(wn == 8 && memcmp(wout, L"TEST", 8) == 0,
+                      "R1 #1 ImmGetCompositionStringW(hCompStr >16 MiB) wn=%ld", (long)wn);
+                char aout[8] = { 0 };
+                LONG an = ImmGetCompositionStringA(himc, GCS_COMPSTR, aout, sizeof aout);
+                CHECK(an == 4 && memcmp(aout, "TEST", 4) == 0,
+                      "R1 #1 ImmGetCompositionStringA(hCompStr >16 MiB) an=%ld", (long)an);
+                ic = (T_INPUTCONTEXT *)pLockIMC(himc);
+                if (ic) { ic->hCompStr = old_cs; pUnlockIMC(himc); }
+                pDestroyIMCC(big_cs);
+            }
+            if (w) DestroyWindow(w);
+        }
+
         const DWORD over1m = (1u << 20) + 4096u;
         WCHAR *comp = (WCHAR *)VirtualAlloc(NULL, over1m, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         CHECK(comp != NULL, "VirtualAlloc >1 MiB comp");
@@ -369,10 +487,13 @@ static void test_imm(void)
             for (DWORD i = 0; i < over1m / sizeof(WCHAR); i++) comp[i] = L'X';
             BOOL ok = ImmSetCompositionStringW(himc, SCS_SETSTR, comp, over1m, NULL, 0);
             CHECK(ok == TRUE, "ImmSetCompositionStringW(>1 MiB) failed gle=%lu", GetLastError());
+            memset(comp, 'A', over1m);
+            BOOL oka = ImmSetCompositionStringA(himc, SCS_SETSTR, comp, over1m, NULL, 0);
+            CHECK(oka == TRUE, "R1 #2 ImmSetCompositionStringA(>1 MiB) failed gle=%lu", GetLastError());
             VirtualFree(comp, 0, MEM_RELEASE);
         }
 
-        /* H17D-5: ImmNotifyIME must propagate FALSE from installed IME's NotifyIME */
+        /* H17D-5 + R1 #5: ImmNotifyIME must propagate FALSE, TRUE, and (BOOL)-1 from installed IME's NotifyIME */
         WCHAR self_path[MAX_PATH] = { 0 };
         DWORD n = GetModuleFileNameW(NULL, self_path, MAX_PATH);
         CHECK(n > 0 && n < MAX_PATH, "GetModuleFileNameW");
@@ -392,6 +513,10 @@ static void test_imm(void)
                 BOOL r1 = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
                 CHECK(r1 == TRUE && g_notify_calls == 2,
                       "H17D-5 ImmNotifyIME must propagate TRUE (r1=%d calls=%ld)", r1, (long)g_notify_calls);
+                g_notify_ret = -1;
+                BOOL rm1 = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+                CHECK(rm1 == (BOOL)-1 && g_notify_calls == 3,
+                      "R1 #5 ImmNotifyIME must propagate (BOOL)-1 without fallback (rm1=%d calls=%ld)", rm1, (long)g_notify_calls);
                 ActivateKeyboardLayout(orig_hkl, 0);
                 UnloadKeyboardLayout(ime_hkl);
             }
