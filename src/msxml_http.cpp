@@ -1345,6 +1345,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : (HRESULT)0x8000000A;   /* E_PENDING */
             if (!b.append(body.data(), body.size())) return E_OUTOFMEMORY;
         }
+        if (b.size() > (size_t)UINT32_MAX) return E_OUTOFMEMORY;
         typedef SAFEARRAY *(WINAPI *vec_fn)(VARTYPE, LONG, ULONG);
         static void *vec_slot_; vec_fn const vec = (vec_fn)tt_cached_builtin(&vec_slot_, "oleaut32", "SafeArrayCreateVector");
         SAFEARRAY *sa = vec ? vec(VT_UI1, 0, (ULONG)b.size()) : NULL;

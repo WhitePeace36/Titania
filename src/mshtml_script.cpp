@@ -1068,12 +1068,20 @@ public:
         DWORD flags            = is_script_tag ? (kScriptTextIsVisible | kScriptTextHostManagesSource)
                                                : kScriptTextIsVisible;
 
+        size_t code_bytes = 0;
+        if (!tt::checked_mul(code.size() + 1, sizeof(WCHAR), &code_bytes)) return E_OUTOFMEMORY;
+        WCHAR *g_code = static_cast<WCHAR *>(tt_heap_alloc(code_bytes, false));
+        if (!g_code) return E_OUTOFMEMORY;
+        tt::UnwindUndo code_u(g_code, tt_heap_free);
+        memcpy(g_code, code.c_str(), code_bytes);
+
         {
             tt::AppCall app;
             hr = eng->parse->ParseScriptText(
-                reinterpret_cast<const WCHAR *>(code.c_str()),
-                item_name, nullptr, delim, 0, 0, flags, &local_res, &ei);
+                g_code, item_name, nullptr, delim, 0, 0, flags, &local_res, &ei);
         }
+        code_u.end();
+        tt_heap_free(g_code);
 
         if (ret && tt_mem_writable(ret, sizeof(VARIANT))) {
             if (hr >= 0) {
@@ -1104,17 +1112,45 @@ public:
 
         WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
         WCHAR kQuote[]  = { '"',0 };
-        const WCHAR *fp = formal_params.empty() ? nullptr : reinterpret_cast<const WCHAR *>(formal_params.c_str());
+
+        size_t code_bytes = 0;
+        if (!tt::checked_mul(code.size() + 1, sizeof(WCHAR), &code_bytes)) return E_OUTOFMEMORY;
+        WCHAR *g_code = static_cast<WCHAR *>(tt_heap_alloc(code_bytes, false));
+        if (!g_code) return E_OUTOFMEMORY;
+        tt::UnwindUndo code_u(g_code, tt_heap_free);
+        memcpy(g_code, code.c_str(), code_bytes);
+
+        WCHAR *g_fp = nullptr;
+        tt::UnwindUndo fp_u(nullptr, tt_heap_free);
+        if (!formal_params.empty()) {
+            size_t fp_bytes = 0;
+            if (!tt::checked_mul(formal_params.size() + 1, sizeof(WCHAR), &fp_bytes)) {
+                code_u.end();
+                tt_heap_free(g_code);
+                return E_OUTOFMEMORY;
+            }
+            g_fp = static_cast<WCHAR *>(tt_heap_alloc(fp_bytes, false));
+            if (!g_fp) {
+                code_u.end();
+                tt_heap_free(g_code);
+                return E_OUTOFMEMORY;
+            }
+            fp_u.held(g_fp);
+            memcpy(g_fp, formal_params.c_str(), fp_bytes);
+        }
 
         IDispatch *disp = nullptr;
         {
             tt::AppCall app;
             hr = eng->parse_proc->ParseProcedureText(
-                reinterpret_cast<const WCHAR *>(code.c_str()),
-                fp, nullptr, kWindow, nullptr, kQuote, 0, 0,
+                g_code, g_fp, nullptr, kWindow, nullptr, kQuote, 0, 0,
                 kScriptTextIsVisible | 0x00000100u /* SCRIPTPROC_IMPLICIT_THIS */ | 0x00000200u /* SCRIPTPROC_IMPLICIT_PARENTS */,
                 &disp);
         }
+        fp_u.end();
+        if (g_fp) tt_heap_free(g_fp);
+        code_u.end();
+        tt_heap_free(g_code);
         if (hr < 0 || !disp) {
             safe_release_com(disp);
             return (hr < 0) ? hr : E_FAIL;

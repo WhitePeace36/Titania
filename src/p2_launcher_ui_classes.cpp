@@ -8337,7 +8337,8 @@ public:
         fetched.reserve(cnt);
         for (UINT i = 0; i < cnt; i++) {
             tt::IUnknown *u = nullptr;
-            { tt::AppCall app; hr = poaSource->GetAt(i, IID_IUnknown, (void **)&u); }
+            GUID g_unk = IID_IUnknown;
+            { tt::AppCall app; hr = poaSource->GetAt(i, g_unk, (void **)&u); }
             if (hr < 0) return hr;
             if (u) {
                 if (!guest_com_ok(u, 3)) return E_POINTER;
@@ -10101,7 +10102,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             if (guest_com_ok(sp, 4)) {
                 ICommDlgBrowser3_p2 *cdb3 = nullptr;
                 HRESULT qhr1;
-                { tt::AppCall app; qhr1 = sp->QueryService(kIID_CDB, kIID_CDB3, (void **)&cdb3); }
+                { GUID g_cdb = kIID_CDB, g_cdb3 = kIID_CDB3; tt::AppCall app; qhr1 = sp->QueryService(g_cdb, g_cdb3, (void **)&cdb3); }
                 if (qhr1 == S_OK && cdb3) {
                     GuestRef cdb3_g(cdb3);
                     if (guest_com_ok(cdb3, 12)) {
@@ -10116,7 +10117,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
                 }
                 IExplorerPaneVisibility_p2 *epv = nullptr;
                 HRESULT qhr2;
-                { tt::AppCall app; qhr2 = sp->QueryService(kIID_EPV, kIID_EPV, (void **)&epv); }
+                { GUID g_epv = kIID_EPV; tt::AppCall app; qhr2 = sp->QueryService(g_epv, g_epv, (void **)&epv); }
                 if (qhr2 == S_OK && epv) {
                     GuestRef epv_g(epv);
                     static const GUID kPanes[] = {
@@ -10129,7 +10130,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
                     };
                     if (guest_com_ok(epv, 4)) {
                         tt::AppCall app;
-                        for (const auto &pg : kPanes) {
+                        for (GUID pg : kPanes) {
                             DWORD st = 0;
                             epv->GetPaneState(pg, &st);
                         }
@@ -10177,7 +10178,7 @@ private:
         pthread_mutex_unlock(&mu_);
         IShellView_p2 *sv = nullptr;
         HRESULT hr;
-        { tt::AppCall app; hr = sf->CreateViewObject(hw, IID_IShellView_p2, (void **)&sv); }
+        { GUID g_sv = IID_IShellView_p2; tt::AppCall app; hr = sf->CreateViewObject(hw, g_sv, (void **)&sv); }
         if (hr < 0 || !sv) return hr < 0 ? hr : E_FAIL;
         GuestRef sv_g(sv);
         if (!guest_com_ok(sv, 11)) return E_FAIL;
@@ -11011,7 +11012,7 @@ class FileOperationImpl final : public IFileOperation_ {
                         for (UINT i = 0; i < cnt && i < 65536u; i++) {
                             IShellItem_ *it = nullptr;
                             HRESULT ihr;
-                            { tt::AppCall app; ihr = oa->GetAt(i, IID_IShellItem_, (void **)&it); }
+                            { GUID g_si = IID_IShellItem_; tt::AppCall app; ihr = oa->GetAt(i, g_si, (void **)&it); }
                             if (ihr == S_OK && it) {
                                 refs.hold(it, guest_release_cb);
                                 out.push_back(it);
@@ -12893,13 +12894,12 @@ public:
         auto *unk = static_cast<tt::IUnknown *>(pvInstance);
         if (!guest_com_ok(unk, 3)) return E_INVALIDARG;
         IDispatch *disp = nullptr;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(IID_IDispatch_, (void **)&disp); }
+        HRESULT qhr = guest_qi(unk, IID_IDispatch_, (void **)&disp);
         if (qhr < 0 || !disp) return DISP_E_MEMBERNOTFOUND;
         GuestRef disp_g(disp);
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         if (guest_com_ok(disp, 7)) {
-            static constexpr GUID kIID_Null = {};
+            GUID kIID_Null = {};
             tt::AppCall app;
             hr = disp->Invoke(memid, kIID_Null, 0, wFlags, (DISPPARAMS *)pDispParams, pVarResult, (EXCEPINFO *)pExcepInfo, puArgErr);
         }
@@ -14082,8 +14082,7 @@ public:
             if (!tt_read_guest_wstr(v->bstrVal, src)) return E_INVALIDARG;
         } else if (v->vt == 9 /* VT_DISPATCH */ && v->pdispVal && guest_com_ok(v->pdispVal, 3)) {
             FolderItem_p2 *fi = nullptr;
-            HRESULT qhr = E_NOINTERFACE;
-            { tt::AppCall app; qhr = v->pdispVal->QueryInterface(IID_FolderItem_p2, (void **)&fi); }
+            HRESULT qhr = guest_qi(v->pdispVal, IID_FolderItem_p2, (void **)&fi);
             if (qhr >= 0 && fi) {
                 BSTR bs = nullptr;
                 BstrGuard bs_g;

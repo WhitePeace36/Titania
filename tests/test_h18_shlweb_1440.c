@@ -416,6 +416,67 @@ static void test_p4_satellites(void)
         }
     }
 
+    /* T2b2 (R1 #2a): SaveToFile to a non-existent path must NOT leave a partial file on SEH/error */
+    {
+        char path3[MAX_PATH];
+        snprintf(path3, sizeof(path3), "%sh18_mime_new_seh.bin", tmp_dir);
+        DeleteFileA(path3);
+        MimeBodyObj *b3 = NULL;
+        hr = CoCreateInstance(&kCLSID_MimeBody, NULL, CLSCTX_INPROC_SERVER, &kIID_IMimeBody, (void **)&b3);
+        CHECK(SUCCEEDED(hr) && b3, "CoCreateInstance IMimeBody #3");
+        if (b3) {
+            MimeMockStm stm3 = { &g_mms_vtbl, 1, 160u * 1024u, 0, 0, 0, NULL, -1, 1, 0 };
+            hr = b3->v->SetData(b3, 4, "application", "octet-stream", &IID_IStream, &stm3);
+            CHECK(SUCCEEDED(hr), "SetData #3");
+            struct mime_seh_arg arg = { b3, path3 };
+            struct seh_node sn = { 0 };
+            int caught = h18_seh_call(call_mime_save, &arg, &sn);
+            CHECK(caught == 1 && sn.code == H18_SEH_CODE, "SaveToFile new-file SEH caught=%d", caught);
+            b3->v->Release(b3);
+            CHECK(stm3.refs == 1, "SaveToFile new-file SEH ref leak: refs=%ld", (long)stm3.refs);
+            CHECK(GetFileAttributesA(path3) == INVALID_FILE_ATTRIBUTES,
+                  "R1 #2a SaveToFile leaked newly created file on SEH unwind");
+            DeleteFileA(path3);
+        }
+    }
+
+    /* T2b3 (R1 #2b): SaveToFile over a FILE_ATTRIBUTE_READONLY target must fail and preserve content */
+    {
+        char path4[MAX_PATH];
+        snprintf(path4, sizeof(path4), "%sh18_mime_ro.bin", tmp_dir);
+        SetFileAttributesA(path4, FILE_ATTRIBUTE_NORMAL);
+        DeleteFileA(path4);
+        HANDLE hf = CreateFileA(path4, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(hf, "READONLY_CONTENT", 16, &w, NULL);
+            CloseHandle(hf);
+        }
+        SetFileAttributesA(path4, FILE_ATTRIBUTE_READONLY);
+        MimeBodyObj *b4 = NULL;
+        hr = CoCreateInstance(&kCLSID_MimeBody, NULL, CLSCTX_INPROC_SERVER, &kIID_IMimeBody, (void **)&b4);
+        CHECK(SUCCEEDED(hr) && b4, "CoCreateInstance IMimeBody #4");
+        if (b4) {
+            MimeMockStm stm4 = { &g_mms_vtbl, 1, 1024u, 0, 0, 0, NULL, -1, 0, 0 };
+            hr = b4->v->SetData(b4, 4, "application", "octet-stream", &IID_IStream, &stm4);
+            CHECK(SUCCEEDED(hr), "SetData #4");
+            hr = b4->v->SaveToFile(b4, 4, path4);
+            CHECK(hr == (HRESULT)0x80070005u, "R1 #2b SaveToFile(READONLY) expected E_ACCESSDENIED got %#lx", (unsigned long)hr);
+            b4->v->Release(b4);
+        }
+        HANDLE hchk = CreateFileA(path4, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (hchk != INVALID_HANDLE_VALUE) {
+            char buf[32] = { 0 };
+            DWORD got = 0;
+            ReadFile(hchk, buf, sizeof(buf) - 1, &got, NULL);
+            CloseHandle(hchk);
+            CHECK(got == 16 && memcmp(buf, "READONLY_CONTENT", 16) == 0,
+                  "R1 #2b SaveToFile(READONLY) clobbered file");
+        }
+        SetFileAttributesA(path4, FILE_ATTRIBUTE_NORMAL);
+        DeleteFileA(path4);
+    }
+
     /* T2c: VirtualStream::Seek past old 64 MiB MAX_SAT_STREAM_BYTES cap */
     HMODULE hic = LoadLibraryA("inetcomm.dll");
     typedef HRESULT (WINAPI *vstm_t)(IStream **);
@@ -470,6 +531,8 @@ typedef struct {
     int bad_name_ptr;
     int disp_qi_calls;
     int bad_disp_qi_iid;
+    int parse_calls;
+    int bad_parse_ptrs;
 } H18ScriptEng;
 
 static H18ScriptEng g_h18_eng;
@@ -525,7 +588,19 @@ static HRESULT WINAPI h18s_parse_text(void *s, LPCOLESTR code, LPCOLESTR item, I
                                       LPCOLESTR delim, DWORD_PTR sc, ULONG sl, DWORD flags,
                                       VARIANT *res, EXCEPINFO *ei)
 {
-    (void)s; (void)code; (void)item; (void)ctx; (void)delim; (void)sc; (void)sl; (void)flags; (void)ei;
+    (void)s; (void)ctx; (void)sc; (void)sl; (void)flags; (void)ei;
+    g_h18_eng.parse_calls++;
+    if (!code) g_h18_eng.bad_parse_ptrs++;
+    else {
+        /* code must live in guest heap (VirtualQuery succeeds & < 0x80000000 on i386) */
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(code, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) g_h18_eng.bad_parse_ptrs++;
+#ifndef __x86_64__
+        if ((uintptr_t)code >= 0x80000000u) g_h18_eng.bad_parse_ptrs++;
+#endif
+    }
+    if (item && !is_on_guest_stack(item)) g_h18_eng.bad_parse_ptrs++;
+    if (delim && !is_on_guest_stack(delim)) g_h18_eng.bad_parse_ptrs++;
     if (res) { VariantInit(res); res->vt = VT_I4; res->lVal = 42; }
     return S_OK;
 }
@@ -676,6 +751,8 @@ static void test_mshtml_script(void)
           "H18F-9 mshtml_script .rodata kWindow (calls=%d bad=%d)", g_h18_eng.name_calls, g_h18_eng.bad_name_ptr);
     CHECK(g_h18_eng.disp_qi_calls >= 1 && g_h18_eng.bad_disp_qi_iid == 0,
           "H18F-9 mshtml_script .rodata IID_IDispatchEx (calls=%d bad=%d)", g_h18_eng.disp_qi_calls, g_h18_eng.bad_disp_qi_iid);
+    CHECK(g_h18_eng.parse_calls >= 1 && g_h18_eng.bad_parse_ptrs == 0,
+          "R1 #5 mshtml_script ParseScriptText host-heap code/delim ptr (calls=%d bad=%d)", g_h18_eng.parse_calls, g_h18_eng.bad_parse_ptrs);
 }
 
 /* =========================================================================

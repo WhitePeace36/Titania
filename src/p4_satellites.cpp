@@ -33,6 +33,7 @@
 #include "util/peek_len.h"
 #include "util/save_beside.h"
 #include "util/try_alloc.h"
+#include <string_view>
 #include "wmi_internal.h"
 #include "util/sized_read.h"
 #include "util/call_refs.h"
@@ -2404,7 +2405,8 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         auto *vs = new (std::nothrow) VirtualStreamImpl();
         if (!vs) return E_OUTOFMEMORY;
-        if (!src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) {
+        if ((!src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) ||
+            (cur_enc != 1 /* IET_BASE64 */ && cur_enc != 3 /* IET_QP */ && ietEncoding != 1 /* IET_BASE64 */)) {
             if (!vs->buf_.copy_bytes(raw->data(), raw->size())) { vs->Release(); return E_OUTOFMEMORY; }
         } else {
             const uint8_t *rp = reinterpret_cast<const uint8_t *>(raw->data());
@@ -2533,6 +2535,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             std::string beside;
             int lfd = -1;
             HANDLE hf = INVALID_HANDLE_VALUE;
+            bool existed = false;
             bool committed = false;
             ~MimeSaveCtx() {
                 if (lfd >= 0) close(lfd);
@@ -2541,6 +2544,12 @@ struct MimeBodyImpl final : IMimeBody_sat {
                     static void *s_close;
                     auto pClose = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
                     if (pClose) pClose(hf);
+                    if (!committed && !existed && !path.empty()) {
+                        static void *s_del;
+                        auto pDel = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_del, "kernel32", "DeleteFileW");
+                        tt::U16 wp(path.c_str());
+                        if (pDel && wp.c_str()) pDel(wp.c_str());
+                    }
                 }
             }
         };
@@ -2565,25 +2574,34 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!buf) return E_OUTOFMEMORY;
         refs.hold(buf, tt_heap_free);
 
-        if (char *up = tt_win_to_unix(ctx->path.c_str())) {
-            ctx->local_unix = up;
-            free(up);
-            if (DWORD se = tt_save_share_check(ctx->local_unix.c_str()))
-                return (HRESULT)(0x80070000u | (se & 0xFFFFu));
-            ctx->lfd = tt_save_beside(ctx->local_unix, ctx->beside);
+        static void *s_gfa;
+        auto pGfa = (DWORD (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_gfa, "kernel32", "GetFileAttributesW");
+        tt::U16 wp(ctx->path.c_str());
+        if (!wp.c_str()) return E_OUTOFMEMORY;
+        DWORD existing_attrs = pGfa ? pGfa(wp.c_str()) : 0xFFFFFFFFu;
+        bool may_beside = (existing_attrs != 0xFFFFFFFFu) &&
+                          !(existing_attrs & (0x1u /* READONLY */ | 0x2u /* HIDDEN */ | 0x4u /* SYSTEM */ | 0x10u /* DIRECTORY */));
+        if (may_beside) {
+            if (char *up = tt_win_to_unix(ctx->path.c_str())) {
+                ctx->local_unix = up;
+                free(up);
+                if (DWORD se = tt_save_share_check(ctx->local_unix.c_str()))
+                    return (HRESULT)(0x80070000u | (se & 0xFFFFu));
+                ctx->lfd = tt_save_beside(ctx->local_unix, ctx->beside);
+            }
         }
         if (ctx->lfd < 0) {
             static void *s_open;
             auto pOpen = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))
                 tt_cached_builtin(&s_open, "kernel32", "CreateFileW");
-            tt::U16 wp(ctx->path.c_str());
-            if (!pOpen || !wp.c_str()) return E_OUTOFMEMORY;
+            if (!pOpen) return E_OUTOFMEMORY;
             ctx->hf = pOpen(wp.c_str(), 0x40000000u /* GENERIC_WRITE */, 7, nullptr,
                             4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
             if (ctx->hf == INVALID_HANDLE_VALUE) {
                 DWORD e = tt_get_last_error();
                 return (HRESULT)(0x80070000u | (e & 0xFFFFu));
             }
+            ctx->existed = (tt_get_last_error() == 183u /* ERROR_ALREADY_EXISTS */);
         }
 
         for (;;) {
@@ -2624,6 +2642,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (!ce && pType && pType(ctx->hf) == 1 /* FILE_TYPE_DISK */ && pEof && !pEof(ctx->hf))
                 ce = tt_get_last_error();
             if (ce) return (HRESULT)(0x80070000u | (ce & 0xFFFFu));
+            ctx->committed = true;
         }
         return S_OK;
     }
@@ -3341,7 +3360,7 @@ struct IMimeMessage_sat : IMimeMessageTree_sat {
 struct MimeMessageImpl final : IMimeMessage_sat {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint8_t> raw_;
+    tt::TryBuf raw_;
     struct BodyHold {
         MimeBodyImpl *p = nullptr;
         BodyHold() = default;
@@ -3379,7 +3398,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         for (const auto &b : bodies_) if (b && b->handle_ == h) return b;
         return nullptr;
     }
-    static size_t find_hdr_end(const std::string &s, size_t start, size_t end, size_t *body_start) {
+    static size_t find_hdr_end(std::string_view s, size_t start, size_t end, size_t *body_start) {
         for (size_t i = start; i < end; i++) {
             if (i + 3 < end && s[i] == '\r' && s[i + 1] == '\n' && s[i + 2] == '\r' && s[i + 3] == '\n') {
                 *body_start = i + 4; return i + 2;
@@ -3390,18 +3409,18 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         }
         *body_start = end; return end;
     }
-    void parse_message_bodies(const std::vector<uint8_t> &raw, std::vector<BodyHold> &out) {
-        std::string text((const char *)raw.data(), raw.size());
+    void parse_message_bodies(const uint8_t *raw, size_t raw_len, std::vector<BodyHold> &out) {
+        std::string_view text(reinterpret_cast<const char *>(raw), raw_len);
         size_t bstart = 0;
         size_t hend = find_hdr_end(text, 0, text.size(), &bstart);
         auto *root = new (std::nothrow) MimeBodyImpl();
         if (!root) return;
         root->handle_ = (HANDLE)(uintptr_t)1;
-        root->parse_headers_locked(text.substr(0, hend));
+        root->parse_headers_locked(std::string(text.substr(0, hend)));
         root->offsets_ = { 0, 0, (DWORD)bstart, (DWORD)text.size() };
         root->has_offsets_ = true;
-        if (bstart < text.size()) {
-            root->data_.assign(raw.begin() + (ptrdiff_t)bstart, raw.end());
+        if (bstart < raw_len) {
+            root->data_.assign(raw + bstart, raw + raw_len);
             root->has_data_ = true;
         }
         std::string boundary = root->find_boundary_locked();
@@ -3409,14 +3428,14 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (boundary.empty()) return;
         std::string delim = "--" + boundary;
         size_t pos = text.find(delim, bstart);
-        while (pos != std::string::npos) {
+        while (pos != std::string_view::npos) {
             size_t after = pos + delim.size();
             if (after + 1 < text.size() && text[after] == '-' && text[after + 1] == '-') break;
             size_t hdr_start = after;
             if (hdr_start < text.size() && text[hdr_start] == '\r') hdr_start++;
             if (hdr_start < text.size() && text[hdr_start] == '\n') hdr_start++;
             size_t next = text.find(delim, hdr_start);
-            size_t part_end = (next == std::string::npos) ? text.size() : next;
+            size_t part_end = (next == std::string_view::npos) ? text.size() : next;
             size_t body_end = part_end;
             /* never strip into the opening delimiter's line ending (empty part) */
             if (body_end >= hdr_start + 2 && text[body_end - 2] == '\r' && text[body_end - 1] == '\n') body_end -= 2;
@@ -3427,11 +3446,11 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             if (!child) break;
             child->handle_ = (HANDLE)(uintptr_t)(out.size() + 1);
             child->is_attachment_ = (out.size() > 1);
-            child->parse_headers_locked(text.substr(hdr_start, phend - hdr_start));
+            child->parse_headers_locked(std::string(text.substr(hdr_start, phend - hdr_start)));
             child->offsets_ = { (DWORD)pos, (DWORD)hdr_start, (DWORD)pbstart, (DWORD)body_end };
             child->has_offsets_ = true;
             if (pbstart < body_end) {
-                child->data_.assign(raw.begin() + (ptrdiff_t)pbstart, raw.begin() + (ptrdiff_t)body_end);
+                child->data_.assign(raw + pbstart, raw + body_end);
                 child->has_data_ = true;
             }
             out.push_back(adopt_body(child));
@@ -3478,15 +3497,10 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             if (got > 0 && !loaded->append(buf, got)) return E_OUTOFMEMORY;
             if (got == 0) break;
         }
-        std::vector<uint8_t> raw_vec;
-        if (loaded->size()) {
-            const uint8_t *lp = reinterpret_cast<const uint8_t *>(loaded->data());
-            raw_vec.assign(lp, lp + loaded->size());
-        }
         std::vector<BodyHold> parsed, old_bodies;
-        parse_message_bodies(raw_vec, parsed);
+        parse_message_bodies(reinterpret_cast<const uint8_t *>(loaded->data()), loaded->size(), parsed);
         pthread_mutex_lock(&mu_);
-        raw_ = std::move(raw_vec);
+        raw_ = std::move(*loaded);
         old_bodies.swap(bodies_);
         bodies_ = std::move(parsed);
         dirty_ = false;
@@ -3497,21 +3511,32 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI Save(IStream_sat *pStm, BOOL fClearDirty) override {
         if (!sat_stream_vtable_ok(pStm, 4)) return E_INVALIDARG;
         tt::CallRefs refs; AddRef(); refs.hold(this);
-        void *gbuf = nullptr;
-        size_t sz = 0;
+        auto *snap = new (std::nothrow) tt::TryBuf();
+        if (!snap) return E_OUTOFMEMORY;
+        refs.hold(snap, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         {
-            pthread_mutex_lock(&mu_); std::vector<uint8_t> snap = raw_; pthread_mutex_unlock(&mu_);
-            sz = snap.size();
-            if (sz > 0) {
-                gbuf = tt_heap_alloc(sz, false);
-                if (!gbuf) return E_OUTOFMEMORY;
-                memcpy(gbuf, snap.data(), sz);
-                refs.hold(gbuf, tt_heap_free);
+            pthread_mutex_lock(&mu_);
+            bool ok = snap->append(raw_.data(), raw_.size());
+            pthread_mutex_unlock(&mu_);
+            if (!ok) return E_OUTOFMEMORY;
+        }
+        HRESULT hr = S_OK;
+        if (snap->size() > 0) {
+            static constexpr ULONG kChunk = 65536;
+            auto *gbuf = static_cast<uint8_t *>(tt_heap_alloc(kChunk, false));
+            if (!gbuf) return E_OUTOFMEMORY;
+            refs.hold(gbuf, tt_heap_free);
+            size_t off = 0;
+            while (off < snap->size()) {
+                ULONG step = (ULONG)std::min<size_t>(snap->size() - off, kChunk);
+                memcpy(gbuf, snap->data() + off, step);
+                ULONG wr = 0;
+                { tt::AppCall app; hr = pStm->Write(gbuf, step, &wr); }
+                if (FAILED(hr)) break;
+                if (wr == 0) { hr = E_FAIL; break; }
+                off += wr;
             }
         }
-        ULONG wr = 0;
-        HRESULT hr = S_OK;
-        if (sz > 0) { tt::AppCall app; hr = pStm->Write(gbuf, (ULONG)sz, &wr); }
         if (SUCCEEDED(hr) && fClearDirty) { pthread_mutex_lock(&mu_); dirty_ = false; pthread_mutex_unlock(&mu_); }
         return hr;
     }
@@ -3527,7 +3552,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (root) root->handle_ = (HANDLE)(uintptr_t)1;
         BodyHold rh = adopt_body(root);
         pthread_mutex_lock(&mu_);
-        raw_.clear();
+        raw_ = tt::TryBuf();
         old_bodies.swap(bodies_);
         if (rh) bodies_.push_back(std::move(rh));
         dirty_ = false;
@@ -4387,16 +4412,11 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
             }
             delete[] tmp;
             pCloseHandle(hf);
-            std::vector<uint8_t> raw;
-            if (raw_buf.size()) {
-                const uint8_t *rp = reinterpret_cast<const uint8_t *>(raw_buf.data());
-                raw.assign(rp, rp + raw_buf.size());
-            }
 
             std::vector<MimeMessageImpl::BodyHold> bodies;
             {
                 MimeMessageImpl parser;
-                parser.parse_message_bodies(raw, bodies);
+                parser.parse_message_bodies(reinterpret_cast<const uint8_t *>(raw_buf.data()), raw_buf.size(), bodies);
             }
             MimeMessageImpl::BodyHold target;
             if (part_url.empty()) {
