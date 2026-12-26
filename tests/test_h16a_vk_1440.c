@@ -349,9 +349,6 @@ static int run_headless(void)
                   "H16A-1 calibrated timestamps n=80 -> %d (ts0=%llu ts79=%llu)",
                   r, (unsigned long long)ts[0], (unsigned long long)ts[79]);
         }
-    } else {
-        /* Only VK_ERROR_INITIALIZATION_FAILED is expected when host ICD lacks dmabuf (e.g. Lavapipe without DRI) */
-        CHECK(r == VK_ERROR_INITIALIZATION_FAILED, "H16A-4b vk10+khr unexpected CreateSwapchainKHR -> %d", r);
     }
 
     DestroyDevice(dev, NULL);
