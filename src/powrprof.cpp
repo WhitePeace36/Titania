@@ -989,28 +989,42 @@ static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
     if (!lpfn || !tt_code_callable((const void *)lpfn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     struct EnumSchemesBox {
         std::vector<LegacyScheme> snapshot;
-        std::vector<WCHAR> name, desc;
+        void *gbuf = nullptr;
+        ~EnumSchemesBox() { if (gbuf) tt_heap_free(gbuf); }
     };
     auto *box = new (std::nothrow) EnumSchemesBox();
     if (!box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     struct BoxGuard { EnumSchemesBox *p; ~BoxGuard() { delete p; } } guard{ box };
-    tt::UnwindUndo undo(box, [](void *p) { delete (EnumSchemesBox *)p; });
+    tt::UnwindUndo undo(box, [](void *p) { delete (EnumSchemesBox *)p; }, true);
     {
         tt::ScopedLock lk(g_pwr_lock);
         init_power_state_locked();
         for (const auto &kv : g_legacy_schemes) box->snapshot.push_back(kv.second);
     }
     for (auto &s : box->snapshot) {
-        box->name.assign(s.name.begin(), s.name.end()); box->name.push_back(0);
-        box->desc.assign(s.desc.begin(), s.desc.end()); box->desc.push_back(0);
-        POWER_POLICY_ pol = s.policy;
+        size_t nbytes = (s.name.size() + 1) * sizeof(WCHAR);
+        size_t dbytes = (s.desc.size() + 1) * sizeof(WCHAR);
+        size_t name_off = (sizeof(POWER_POLICY_) + 15u) & ~(size_t)15u;
+        size_t desc_off = name_off + ((nbytes + 15u) & ~(size_t)15u);
+        BYTE *gb = (BYTE *)tt_heap_alloc(desc_off + dbytes, true);
+        if (!gb) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        box->gbuf = gb;
+        auto *gpol = (POWER_POLICY_ *)gb;
+        auto *gname = (WCHAR *)(gb + name_off);
+        auto *gdesc = (WCHAR *)(gb + desc_off);
+        *gpol = s.policy;
+        if (!s.name.empty()) memcpy(gname, s.name.data(), s.name.size() * sizeof(WCHAR));
+        gname[s.name.size()] = 0;
+        if (!s.desc.empty()) memcpy(gdesc, s.desc.data(), s.desc.size() * sizeof(WCHAR));
+        gdesc[s.desc.size()] = 0;
         BOOLEAN cont;
         if (!tt_code_callable((const void *)lpfn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         {
             tt::AppCall app;
-            cont = lpfn(s.id, (DWORD)(box->name.size() * sizeof(WCHAR)), box->name.data(),
-                        (DWORD)(box->desc.size() * sizeof(WCHAR)), box->desc.data(), &pol, lParam);
+            cont = lpfn(s.id, (DWORD)nbytes, gname, (DWORD)dbytes, gdesc, gpol, lParam);
         }
+        box->gbuf = nullptr;
+        tt_heap_free(gb);
         if (!cont) break;
     }
     return TRUE;

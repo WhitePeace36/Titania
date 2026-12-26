@@ -1291,39 +1291,26 @@ struct TreeAnsiProgressCtx {
 static WINAPI void tree_ansi_progress_thunk(WCHAR *obj_name, DWORD status, int *invoke_setting, void *args, BOOL sec_set)
 {
     auto *ctx = static_cast<TreeAnsiProgressCtx *>(args);
-    char stack_buf[512];
-    char *p = nullptr;
     char *heap_buf = nullptr;
     if (obj_name) {
         size_t wlen = 0;
         while (obj_name[wlen]) wlen++;
         int need = (wlen > 0 && wlen <= (size_t)INT_MAX) ? tt_utf16_to_acp(obj_name, (int)wlen, nullptr, 0) : 0;
         if (need < 0) need = 0;
-        if ((size_t)need < sizeof(stack_buf)) {
-            if (need > 0) tt_utf16_to_acp(obj_name, (int)wlen, stack_buf, need);
-            stack_buf[need] = '\0';
-            p = stack_buf;
-        } else {
-            tt_nosuspend_enter();
-            heap_buf = (char *)malloc((size_t)need + 1);
-            if (heap_buf) {
-                int got = tt_utf16_to_acp(obj_name, (int)wlen, heap_buf, need);
-                heap_buf[got > 0 ? got : 0] = '\0';
-                p = heap_buf;
-            }
-            tt_nosuspend_leave();
+        heap_buf = (char *)tt_heap_alloc((size_t)need + 1, false);
+        if (heap_buf) {
+            int got = need > 0 ? tt_utf16_to_acp(obj_name, (int)wlen, heap_buf, need) : 0;
+            heap_buf[got > 0 ? got : 0] = '\0';
         }
     }
     if (heap_buf) {
-        tt::UnwindUndo buf_undo(heap_buf, free, true);
-        { tt::AppCall app; ctx->cb(p, status, invoke_setting, ctx->args, sec_set); }
+        tt::UnwindUndo buf_undo(heap_buf, tt_heap_free, true);
+        { tt::AppCall app; ctx->cb(heap_buf, status, invoke_setting, ctx->args, sec_set); }
         buf_undo.end();
-        tt_nosuspend_enter();
-        free(heap_buf);
-        tt_nosuspend_leave();
+        tt_heap_free(heap_buf);
     } else {
         tt::AppCall app;
-        ctx->cb(p, status, invoke_setting, ctx->args, sec_set);
+        ctx->cb(nullptr, status, invoke_setting, ctx->args, sec_set);
     }
 }
 

@@ -11,6 +11,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/read_once.h"
+#include "util/unwind_undo.h"
 #include "util/win_id.h"
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -1349,21 +1350,35 @@ rw_override_res apply_active_rw_override(uint32_t mod, UINT table, const void *k
 
 void notify_nsi_callbacks(uint32_t mod, UINT table, const std::vector<BYTE> &key_bytes, DWORD notif_type)
 {
-    std::vector<std::pair<void *, void *>> cbs;
+    struct NotifSnap {
+        std::vector<std::pair<void *, void *>> cbs;
+        void *gkey = nullptr;
+        ~NotifSnap() { if (gkey) tt_heap_free(gkey); }
+    };
+    auto *snap = new (std::nothrow) NotifSnap();
+    if (!snap) return;
     {
         tt::ScopedLock l(g_nsi_notif_lock);
         for (const nsi_cb_reg &r : g_nsi_notifs) {
             if (r.mod == mod && r.table == table)
-                cbs.push_back({ r.callback, r.context });
+                snap->cbs.push_back({ r.callback, r.context });
         }
     }
-    void *kp = key_bytes.empty() ? nullptr : (void *)key_bytes.data();
-    for (const auto &p : cbs) {
+    if (snap->cbs.empty()) { delete snap; return; }
+    if (!key_bytes.empty()) {
+        snap->gkey = tt_heap_alloc(key_bytes.size(), false);
+        if (!snap->gkey) { delete snap; return; }
+    }
+    tt::UnwindUndo snap_undo(snap, [](void *p) { delete (NotifSnap *)p; }, true);
+    for (const auto &p : snap->cbs) {
         if (!tt_code_callable(p.first)) continue;
+        if (snap->gkey) memcpy(snap->gkey, key_bytes.data(), key_bytes.size());
         NSI_CHANGE_CB fn = (NSI_CHANGE_CB)p.first;
         tt::AppCall app;
-        fn(p.second, kp, nullptr, notif_type);
+        fn(p.second, snap->gkey, nullptr, notif_type);
     }
+    snap_undo.end();
+    delete snap;
 }
 
 std::vector<BYTE> default_security_descriptor()

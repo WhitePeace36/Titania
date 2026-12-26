@@ -15684,3 +15684,15 @@ src/imm.cpp                          ^test_h16_rodui_1440\b
 src/prntvpt.cpp                      ^test_h16_rodui_1440\b
 src/xps.cpp                          ^test_h16_rodui_1440\b
 src/ui_satellites.cpp                ^test_h16_rodui_1440\b
+# test_h16_rodsec_1440: SIB-H16CB2-21 H16S-HOST-RODATA-TO-GUEST (10 files)
+tests/test_h16_rodsec_1440.c         ^test_h16_rodsec_1440\b
+src/crypt32.cpp                      ^test_h16_rodsec_1440\b
+src/crypt_message.cpp                ^test_h16_rodsec_1440\b
+src/cryptxml.cpp                     ^test_h16_rodsec_1440\b
+src/wintrust_cat.cpp                 ^test_h16_rodsec_1440\b
+src/advapi32_ext.cpp                 ^test_h16_rodsec_1440\b
+src/advapi32_sec_audit_ext.cpp       ^test_h16_rodsec_1440\b
+src/setupapi_inf.cpp                 ^test_h16_rodsec_1440\b
+src/advpack.cpp                      ^test_h16_rodsec_1440\b
+src/powrprof.cpp                     ^test_h16_rodsec_1440\b
+src/nsi.cpp                          ^test_h16_rodsec_1440\b

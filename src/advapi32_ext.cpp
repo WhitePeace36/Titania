@@ -1623,8 +1623,19 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
      * the change and status 5, what is in it is left alone, and that is no error of the whole call. */
     auto call = [&](const std::u16string &cur, DWORD status, BOOL set) {
         if (!progress || !(setting == 2 /* ProgressInvokeEveryObject */ || (setting == 3 /* ProgressInvokeOnError */ && status))) return 0;
-        int next = setting;
-        { tt::AppCall app; progress((WCHAR *)cur.c_str(), status, &next, args, set); }
+        size_t wbytes = (cur.size() + 1) * sizeof(WCHAR);
+        size_t next_off = (wbytes + 15u) & ~(size_t)15u;
+        BYTE *gbuf = (BYTE *)tt_heap_alloc(next_off + sizeof(int), false);
+        if (!gbuf) { if (!first_err) first_err = ERR_NOT_ENOUGH_MEMORY_; return -1; }
+        WCHAR *gname = (WCHAR *)gbuf;
+        int *gnext = (int *)(gbuf + next_off);
+        memcpy(gname, cur.c_str(), wbytes);
+        *gnext = setting;
+        tt::UnwindUndo gbuf_undo(gbuf, tt_heap_free, true);
+        { tt::AppCall app; progress(gname, status, gnext, args, set); }
+        int next = *gnext;
+        gbuf_undo.end();
+        tt_heap_free(gbuf);
         if (next != 4 /* ProgressCancelOperation */ && next != 5 /* ProgressRetryOperation */) setting = next;
         return next;
     };
@@ -1675,11 +1686,15 @@ static DWORD tree_apply_security(WCHAR *root_name, int obj_type, DWORD info,
         if (o.next < o.in.size()) {
             const bool first = !o.next;
             std::u16string cur = std::move(o.in[o.next++]);
-            if (!first && call(cur, 0, FALSE) == 4) return first_err;
+            if (!first) {
+                int cn = call(cur, 0, FALSE);
+                if (cn < 0 || cn == 4) return first_err;
+            }
             enter(std::move(cur));   /* (o is no longer valid) */
             continue;
         }
         int next = call(o.name, o.err ? o.err : o.list_err, o.err == 0);
+        if (next < 0) return first_err;
         if (next == 4) return o.err;
         if (next == 5) o.err = apply_one(o.name, path.size() == 1);
         if (o.err && !first_err && !(path.size() > 1 && vanished(o.err))) first_err = o.err;

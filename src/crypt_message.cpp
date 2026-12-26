@@ -73,12 +73,12 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
     if (index >= count) return fail(E_NO_SIGNER_);
     DWORD l = 0;
     if (!param(h, 7 /* CMSG_SIGNER_CERT_INFO_PARAM */, index, nullptr, &l)) return FALSE;
-    BYTE *ci = (BYTE *)malloc(l ? l : 1);
+    BYTE *ci = (BYTE *)tt_heap_alloc(l ? l : 1, true);
     if (!ci) return fail(0x8007000Eu /* E_OUTOFMEMORY */);
-    tt::UnwindUndo ci_undo(ci, free, true);
-    if (!param(h, 7, index, ci, &l)) { ci_undo.end(); free(ci); return FALSE; }
+    tt::UnwindUndo ci_undo(ci, tt_heap_free, true);
+    if (!param(h, 7, index, ci, &l)) { ci_undo.end(); tt_heap_free(ci); return FALSE; }
     void *store = api<open_store_t>("CertOpenStore")((const char *)1 /* CERT_STORE_PROV_MSG */, para->dwMsgAndCertEncodingType, para->hCryptProv, 0, h);
-    if (!store) { ci_undo.end(); free(ci); return FALSE; }
+    if (!store) { ci_undo.end(); tt_heap_free(ci); return FALSE; }
     tt::UnwindUndo store_undo(store, [](void *s) { api<close_store_t>("CertCloseStore")(s, 0); });
     const CERT_CONTEXT *c = nullptr;
     if (para->pfnGetSignerCertificate) {
@@ -86,7 +86,7 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
             store_undo.end();
             api<close_store_t>("CertCloseStore")(store, 0);
             ci_undo.end();
-            free(ci);
+            tt_heap_free(ci);
             return fail(E_INVALIDARG_);
         }
         tt::AppCall app;
@@ -97,7 +97,7 @@ BOOL verify_signer(const VERIFY_MESSAGE_PARA_ *para, DWORD index, void *h, const
     store_undo.end();
     api<close_store_t>("CertCloseStore")(store, 0);
     ci_undo.end();
-    free(ci);
+    tt_heap_free(ci);
     if (!c) return fail(E_NOT_FOUND_);
     /* signer index itself (bug: CMSG_CTRL_VERIFY_SIGNATURE took the first signer of that certificate) */
     struct { DWORD cbSize; ULONG_PTR hCryptProv; DWORD dwSignerIndex, dwSignerType; void *pvSigner; } ve = { sizeof ve, para->hCryptProv, index, 2 /* CMSG_VERIFY_SIGNER_CERT */, (void *)c };

@@ -1899,16 +1899,77 @@ static CRYPT_XML_TRANSFORM_INFO_ kTransformInfos[] = {
     { sizeof(CRYPT_XML_TRANSFORM_INFO_), (const WCHAR *)u"http://www.w3.org/2000/09/xmldsig#base64",                      4096, CRYPT_XML_TRANSFORM_ON_STREAM_,  nullptr },
 };
 
-static CRYPT_XML_TRANSFORM_INFO_ *kTransformPtrs[] = {
-    &kTransformInfos[0], &kTransformInfos[1], &kTransformInfos[2], &kTransformInfos[3],
-    &kTransformInfos[4], &kTransformInfos[5], &kTransformInfos[6], &kTransformInfos[7],
-};
+static pthread_mutex_t g_static_guest_lock = PTHREAD_MUTEX_INITIALIZER;
+static CRYPT_XML_ALGORITHM_INFO_ *g_guest_alg_tbl = nullptr;
+static CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ *g_guest_xform_cfg = nullptr;
 
-static CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ kDefaultTransformsConfig = {
-    sizeof(CRYPT_XML_TRANSFORM_CHAIN_CONFIG_),
-    (ULONG)(sizeof(kTransformPtrs) / sizeof(kTransformPtrs[0])),
-    kTransformPtrs,
-};
+static const CRYPT_XML_ALGORITHM_INFO_ *guest_alg_info_table()
+{
+    if (auto *p = __atomic_load_n(&g_guest_alg_tbl, __ATOMIC_ACQUIRE)) return p;
+    tt::ScopedLock lk(g_static_guest_lock);
+    if (g_guest_alg_tbl) return g_guest_alg_tbl;
+    constexpr size_t count = sizeof(kAlgorithmInfoTable) / sizeof(kAlgorithmInfoTable[0]);
+    auto wbytes = [](const WCHAR *s) -> size_t { return s ? (tt_wcslen(s) + 1) * sizeof(WCHAR) : 0; };
+    size_t total = (count * sizeof(CRYPT_XML_ALGORITHM_INFO_) + 15u) & ~(size_t)15u;
+    for (size_t i = 0; i < count; i++) {
+        total += wbytes(kAlgorithmInfoTable[i].wszAlgorithmURI) + wbytes(kAlgorithmInfoTable[i].wszName) +
+                 wbytes(kAlgorithmInfoTable[i].wszCNGAlgid) + wbytes(kAlgorithmInfoTable[i].wszCNGExtraAlgid);
+    }
+    BYTE *mem = (BYTE *)tt_heap_alloc(total, true);
+    if (!mem) return nullptr;
+    auto *tbl = (CRYPT_XML_ALGORITHM_INFO_ *)mem;
+    BYTE *cur = mem + ((count * sizeof(CRYPT_XML_ALGORITHM_INFO_) + 15u) & ~(size_t)15u);
+    auto dupw = [&](const WCHAR *s) -> const WCHAR * {
+        if (!s) return nullptr;
+        size_t nb = (tt_wcslen(s) + 1) * sizeof(WCHAR);
+        memcpy(cur, s, nb);
+        const WCHAR *res = (const WCHAR *)cur;
+        cur += nb;
+        return res;
+    };
+    for (size_t i = 0; i < count; i++) {
+        tbl[i] = kAlgorithmInfoTable[i];
+        tbl[i].wszAlgorithmURI  = dupw(kAlgorithmInfoTable[i].wszAlgorithmURI);
+        tbl[i].wszName          = dupw(kAlgorithmInfoTable[i].wszName);
+        tbl[i].wszCNGAlgid      = dupw(kAlgorithmInfoTable[i].wszCNGAlgid);
+        tbl[i].wszCNGExtraAlgid = dupw(kAlgorithmInfoTable[i].wszCNGExtraAlgid);
+    }
+    __atomic_store_n(&g_guest_alg_tbl, tbl, __ATOMIC_RELEASE);
+    return tbl;
+}
+
+static const CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ *guest_transforms_config()
+{
+    if (auto *p = __atomic_load_n(&g_guest_xform_cfg, __ATOMIC_ACQUIRE)) return p;
+    tt::ScopedLock lk(g_static_guest_lock);
+    if (g_guest_xform_cfg) return g_guest_xform_cfg;
+    constexpr size_t count = sizeof(kTransformInfos) / sizeof(kTransformInfos[0]);
+    size_t cfg_sz  = (sizeof(CRYPT_XML_TRANSFORM_CHAIN_CONFIG_) + 15u) & ~(size_t)15u;
+    size_t ptrs_sz = (count * sizeof(CRYPT_XML_TRANSFORM_INFO_ *) + 15u) & ~(size_t)15u;
+    size_t arr_sz  = (count * sizeof(CRYPT_XML_TRANSFORM_INFO_) + 15u) & ~(size_t)15u;
+    size_t total   = cfg_sz + ptrs_sz + arr_sz;
+    for (size_t i = 0; i < count; i++)
+        total += (tt_wcslen(kTransformInfos[i].wszAlgorithm) + 1) * sizeof(WCHAR);
+    BYTE *mem = (BYTE *)tt_heap_alloc(total, true);
+    if (!mem) return nullptr;
+    auto *cfg  = (CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ *)mem;
+    auto **ptrs = (CRYPT_XML_TRANSFORM_INFO_ **)(mem + cfg_sz);
+    auto *arr  = (CRYPT_XML_TRANSFORM_INFO_ *)(mem + cfg_sz + ptrs_sz);
+    BYTE *cur  = mem + cfg_sz + ptrs_sz + arr_sz;
+    for (size_t i = 0; i < count; i++) {
+        arr[i] = kTransformInfos[i];
+        size_t nb = (tt_wcslen(kTransformInfos[i].wszAlgorithm) + 1) * sizeof(WCHAR);
+        memcpy(cur, kTransformInfos[i].wszAlgorithm, nb);
+        arr[i].wszAlgorithm = (const WCHAR *)cur;
+        cur += nb;
+        ptrs[i] = &arr[i];
+    }
+    cfg->cbSize = sizeof(CRYPT_XML_TRANSFORM_CHAIN_CONFIG_);
+    cfg->cTransformInfo = (ULONG)count;
+    cfg->rgpTransformInfo = ptrs;
+    __atomic_store_n(&g_guest_xform_cfg, cfg, __ATOMIC_RELEASE);
+    return cfg;
+}
 
 /* ---- NCrypt / CAPI Signing Bridge for CryptXmlSign ---- */
 
@@ -2459,7 +2520,9 @@ static WINAPI HRESULT tt_CryptXmlGetTransforms(const CRYPT_XML_TRANSFORM_CHAIN_C
     if (!ppConfig) return HR_E_INVALIDARG;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(ppConfig, sizeof(*ppConfig), &pst)) return HR_E_INVALIDARG;
-    *ppConfig = &kDefaultTransformsConfig;
+    const CRYPT_XML_TRANSFORM_CHAIN_CONFIG_ *cfg = guest_transforms_config();
+    if (!cfg) return HR_E_OUTOFMEMORY;
+    *ppConfig = cfg;
     return HR_S_OK;
 }
 
@@ -2468,11 +2531,13 @@ static WINAPI HRESULT tt_CryptXmlEnumAlgorithmInfo(DWORD dwGroupId, DWORD dwFlag
 {
     (void)dwFlags;
     if (!pfnEnumAlgInfo || !tt_code_callable((const void *)pfnEnumAlgInfo)) return HR_E_INVALIDARG;
+    const CRYPT_XML_ALGORITHM_INFO_ *tbl = guest_alg_info_table();
+    if (!tbl) return HR_E_OUTOFMEMORY;
     size_t count = sizeof(kAlgorithmInfoTable) / sizeof(kAlgorithmInfoTable[0]);
     for (size_t i = 0; i < count; i++) {
-        if (dwGroupId != 0 && kAlgorithmInfoTable[i].dwGroupId != dwGroupId) continue;
+        if (dwGroupId != 0 && tbl[i].dwGroupId != dwGroupId) continue;
         BOOL cont = FALSE;
-        { tt::AppCall app; cont = pfnEnumAlgInfo(&kAlgorithmInfoTable[i], pvArg); }
+        { tt::AppCall app; cont = pfnEnumAlgInfo(&tbl[i], pvArg); }
         if (!cont) break;
     }
     return HR_S_OK;
@@ -2485,10 +2550,12 @@ static WINAPI const CRYPT_XML_ALGORITHM_INFO_ *tt_CryptXmlFindAlgorithmInfo(DWOR
     if (!pvFindBy) return nullptr;
     size_t slen = 0;
     if (!tt_safe_wcsnlen((const WCHAR *)pvFindBy, 512, &slen) || slen >= 512) return nullptr;
+    const CRYPT_XML_ALGORITHM_INFO_ *tbl = guest_alg_info_table();
+    if (!tbl) return nullptr;
     const WCHAR *needle = (const WCHAR *)pvFindBy;
     size_t count = sizeof(kAlgorithmInfoTable) / sizeof(kAlgorithmInfoTable[0]);
     for (size_t i = 0; i < count; i++) {
-        const auto &a = kAlgorithmInfoTable[i];
+        const auto &a = tbl[i];
         if (dwGroupId != 0 && a.dwGroupId != dwGroupId) continue;
         const WCHAR *field = nullptr;
         if (dwFindByType == CRYPT_XML_FIND_BY_URI_) field = a.wszAlgorithmURI;
@@ -2884,19 +2951,22 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
     tt::UnwindUndo ctx_undo(ctx, [](void *p) { EVP_MD_CTX_free((EVP_MD_CTX *)p); }, true);
 
     ULONG chunk_sz = dp.cbBufferSize ? std::min<ULONG>(dp.cbBufferSize, 65536u) : 4096u;
-    BYTE *buf = (BYTE *)malloc(chunk_sz);
+    size_t got_off = ((size_t)chunk_sz + 15u) & ~(size_t)15u;
+    BYTE *buf = (BYTE *)tt_heap_alloc(got_off + sizeof(ULONG), true);
     if (!buf) {
         ctx_undo.end();
         EVP_MD_CTX_free(ctx);
         return HR_E_OUTOFMEMORY;
     }
-    tt::UnwindUndo buf_undo(buf, free, true);
+    tt::UnwindUndo buf_undo(buf, tt_heap_free, true);
+    ULONG *got_p = (ULONG *)(buf + got_off);
 
     size_t total_read = 0;
     HRESULT read_hr = HR_S_OK;
     for (;;) {
-        ULONG got = 0;
-        { tt::AppCall app; read_hr = dp.pfnRead(dp.pvCallbackState, buf, chunk_sz, &got); }
+        *got_p = 0;
+        { tt::AppCall app; read_hr = dp.pfnRead(dp.pvCallbackState, buf, chunk_sz, got_p); }
+        ULONG got = *got_p;
         if (read_hr < 0) break;
         if (got > chunk_sz) { read_hr = HR_E_INVALIDARG; break; }
         if (got > 0) {
@@ -2913,7 +2983,7 @@ static WINAPI HRESULT tt_CryptXmlDigestReference(HCRYPTXML_ hReference, DWORD dw
         if (read_hr == HR_S_FALSE || got == 0) { read_hr = HR_S_OK; break; }
     }
     buf_undo.end();
-    free(buf);
+    tt_heap_free(buf);
     if (dp.pfnClose) { tt::AppCall app; dp.pfnClose(dp.pvCallbackState); }
 
     if (read_hr < 0) {
@@ -3320,17 +3390,17 @@ static WINAPI HRESULT tt_CryptXmlEncode(HCRYPTXML_ hCryptXml, CRYPT_XML_CHARSET_
             return HR_CRYPT_XML_E_ENCODING;
         }
         out_len = (ULONG)out.size();
-        out_buf = (BYTE *)malloc(out_len ? out_len : 1);
+        out_buf = (BYTE *)tt_heap_alloc(out_len ? out_len : 1, true);
         if (!out_buf) return HR_E_OUTOFMEMORY;
         if (out_len) memcpy(out_buf, out.data(), out_len);
     }
 
     /* Invoke guest write callback with NO locks and NO C++ containers live on the stack */
-    tt::UnwindUndo out_undo(out_buf, free, true);
+    tt::UnwindUndo out_undo(out_buf, tt_heap_free, true);
     HRESULT hr;
     { tt::AppCall app; hr = pfnWrite(pvCallbackState, out_buf, out_len); }
     out_undo.end();
-    free(out_buf);
+    tt_heap_free(out_buf);
     return hr;
 }
 

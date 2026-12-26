@@ -2804,7 +2804,12 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
     if (!cb) return fail(ERROR_FILE_NOT_FOUND);
     if (!tt_code_callable((const void *)cb)) return fail(ERROR_INVALID_PARAMETER);
     if (!loc || loc > LOC_LM_ENT) return fail(flags ? (DWORD)ERROR_FILE_NOT_FOUND : (DWORD)E_INVALIDARG_);
-    struct EnumSysState { std::vector<std::vector<WCHAR>> wnames; };
+    struct CertSysStoreInfo { DWORD cbSize; const WCHAR *pwszLocalizedName; };
+    struct EnumSysState {
+        BYTE *gbuf = nullptr;
+        std::vector<size_t> offs;
+        ~EnumSysState() { if (gbuf) tt_heap_free(gbuf); }
+    };
     auto *st = new (std::nothrow) EnumSysState();
     if (!st) return fail(ERROR_NOT_ENOUGH_MEMORY);
     {
@@ -2819,14 +2824,28 @@ static WINAPI BOOL tt_CertEnumSystemStore(DWORD flags, void *para, void *arg, en
             std::string s = w2u((const WCHAR *)n.c_str()), c = canon_name(s);
             if (std::find(names.begin(), names.end(), c) == names.end()) names.push_back(s);
         }
-        st->wnames.reserve(names.size());
-        for (auto &n : names) st->wnames.push_back(u2w(n));
+        std::vector<std::vector<WCHAR>> tmp;
+        tmp.reserve(names.size());
+        st->offs.reserve(names.size());
+        size_t total = (sizeof(CertSysStoreInfo) + 15u) & ~(size_t)15u;
+        for (auto &n : names) {
+            tmp.push_back(u2w(n));
+            st->offs.push_back(total);
+            total += tmp.back().size() * sizeof(WCHAR);
+        }
+        st->gbuf = (BYTE *)tt_heap_alloc(total, true);
+        if (!st->gbuf) { delete st; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        for (size_t i = 0; i < tmp.size(); i++)
+            memcpy(st->gbuf + st->offs[i], tmp[i].data(), tmp[i].size() * sizeof(WCHAR));
     }
     tt::UnwindUndo st_undo(st, [](void *p) { delete (EnumSysState *)p; }, true);
-    struct { DWORD cbSize; const WCHAR *pwszLocalizedName; } info = { sizeof info, nullptr };
-    for (size_t i = 0; i < st->wnames.size(); i++) {
+    auto *info = (CertSysStoreInfo *)st->gbuf;
+    for (size_t i = 0; i < st->offs.size(); i++) {
+        info->cbSize = sizeof(*info);
+        info->pwszLocalizedName = nullptr;
+        const WCHAR *wname = (const WCHAR *)(st->gbuf + st->offs[i]);
         BOOL cont;
-        { tt::AppCall app; cont = cb(st->wnames[i].data(), flags & 0x00FF0000, &info, nullptr, arg); }
+        { tt::AppCall app; cont = cb(wname, flags & 0x00FF0000, info, nullptr, arg); }
         if (!cont) { st_undo.end(); delete st; return FALSE; }
     }
     st_undo.end();

@@ -2205,74 +2205,149 @@ done:
 WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
 {
     WtoA *w = (WtoA *)arg;
+    auto pack = [](size_t head_sz, size_t extra_sz, std::initializer_list<const WCHAR *> ws, char *out[5]) -> BYTE * {
+        std::string tmp[5];
+        size_t i = 0;
+        size_t h_al = (head_sz + 15u) & ~(size_t)15u;
+        size_t e_al = (extra_sz + 15u) & ~(size_t)15u;
+        size_t total = h_al + e_al;
+        for (const WCHAR *s : ws) {
+            if (s) {
+                tmp[i] = u16_to_ansi(wz(s));
+                total += tmp[i].size() + 1;
+            }
+            i++;
+        }
+        BYTE *gb = (BYTE *)tt_heap_alloc(total ? total : 1, true);
+        if (!gb) { set_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        char *cur = (char *)(gb + h_al + e_al);
+        i = 0;
+        for (const WCHAR *s : ws) {
+            if (s) {
+                size_t len = tmp[i].size() + 1;
+                memcpy(cur, tmp[i].c_str(), len);
+                out[i] = cur;
+                cur += len;
+            } else {
+                out[i] = nullptr;
+            }
+            i++;
+        }
+        return gb;
+    };
+    auto copy_np_back = [](char *np, UINT_PTR dst_p2) {
+        if (!dst_p2) return;
+        np[MAX_PATH_ - 1] = 0;
+        ustr x = from_a(np);
+        if (x.size() < MAX_PATH_) memcpy((WCHAR *)dst_p2, x.c_str(), (x.size() + 1) * 2);
+    };
     switch (n) {
     case SPFILENOTIFY_STARTDELETE: case SPFILENOTIFY_ENDDELETE: case SPFILENOTIFY_DELETEERROR:
     case SPFILENOTIFY_STARTRENAME: case SPFILENOTIFY_ENDRENAME: case SPFILENOTIFY_RENAMEERROR:
     case SPFILENOTIFY_STARTCOPY: case SPFILENOTIFY_ENDCOPY: case SPFILENOTIFY_COPYERROR:
     case SPFILENOTIFY_FILEEXTRACTED: case SPFILENOTIFY_QUEUESCAN_EX: {
         const FILEPATHS_W *pw = (const FILEPATHS_W *)p1;
-        std::string s = pw->Source ? u16_to_ansi(wz(pw->Source)) : "", t = pw->Target ? u16_to_ansi(wz(pw->Target)) : "";
-        FILEPATHS_A pa = { pw->Target ? t.c_str() : nullptr, pw->Source ? s.c_str() : nullptr, pw->Win32Error, pw->Flags };
-        char np[MAX_PATH_] = "";
-        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)&pa, n == SPFILENOTIFY_COPYERROR ? (UINT_PTR)np : p2);
-        if (n == SPFILENOTIFY_COPYERROR && p2) { ustr x = from_a(np); if (x.size() < MAX_PATH_) memcpy((WCHAR *)p2, x.c_str(), (x.size() + 1) * 2); }
+        char *ptrs[5] = {};
+        size_t extra = (n == SPFILENOTIFY_COPYERROR) ? MAX_PATH_ : 0;
+        BYTE *gb = pack(sizeof(FILEPATHS_A), extra, { pw->Target, pw->Source }, ptrs);
+        if (!gb) return FILEOP_ABORT;
+        auto *pa = (FILEPATHS_A *)gb;
+        *pa = { ptrs[0], ptrs[1], pw->Win32Error, pw->Flags };
+        char *np = extra ? (char *)(gb + ((sizeof(FILEPATHS_A) + 15u) & ~(size_t)15u)) : nullptr;
+        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)pa, np ? (UINT_PTR)np : p2);
+        if (np) copy_np_back(np, p2);
+        gb_undo.end();
+        tt_heap_free(gb);
         return r;
     }
     case SPFILENOTIFY_QUEUESCAN: {
-        std::string t = p1 ? u16_to_ansi(wz((const WCHAR *)p1)) : "";
-        return call_file_cb(w->cb, w->ctx, n, p1 ? (UINT_PTR)t.c_str() : 0, p2);
+        if (!p1) return call_file_cb(w->cb, w->ctx, n, 0, p2);
+        char *ptrs[5] = {};
+        BYTE *gb = pack(0, 0, { (const WCHAR *)p1 }, ptrs);
+        if (!gb) return FILEOP_ABORT;
+        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)ptrs[0], p2);
+        gb_undo.end();
+        tt_heap_free(gb);
+        return r;
     }
     case SPFILENOTIFY_QUEUESCAN_SIGNERINFO: {
         const FILEPATHS_SIGNERINFO_W_ *sw = (const FILEPATHS_SIGNERINFO_W_ *)p1;
-        std::string s = sw->Source ? u16_to_ansi(wz(sw->Source)) : "", t = sw->Target ? u16_to_ansi(wz(sw->Target)) : "";
-        std::string ds = sw->DigitalSigner ? u16_to_ansi(wz(sw->DigitalSigner)) : "";
-        std::string vr = sw->Version ? u16_to_ansi(wz(sw->Version)) : "";
-        std::string cf = sw->CatalogFile ? u16_to_ansi(wz(sw->CatalogFile)) : "";
-        FILEPATHS_SIGNERINFO_A_ sa = {
-            sw->Target ? t.c_str() : nullptr, sw->Source ? s.c_str() : nullptr,
-            sw->Win32Error, sw->Flags,
-            sw->DigitalSigner ? ds.c_str() : nullptr, sw->Version ? vr.c_str() : nullptr,
-            sw->CatalogFile ? cf.c_str() : nullptr
-        };
-        return call_file_cb(w->cb, w->ctx, n, (UINT_PTR)&sa, p2);
+        char *ptrs[5] = {};
+        BYTE *gb = pack(sizeof(FILEPATHS_SIGNERINFO_A_), 0,
+                        { sw->Target, sw->Source, sw->DigitalSigner, sw->Version, sw->CatalogFile }, ptrs);
+        if (!gb) return FILEOP_ABORT;
+        auto *sa = (FILEPATHS_SIGNERINFO_A_ *)gb;
+        *sa = { ptrs[0], ptrs[1], sw->Win32Error, sw->Flags, ptrs[2], ptrs[3], ptrs[4] };
+        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)sa, p2);
+        gb_undo.end();
+        tt_heap_free(gb);
+        return r;
     }
     case SPFILENOTIFY_NEEDMEDIA: {
         const SOURCE_MEDIA_W *mw = (const SOURCE_MEDIA_W *)p1;
-        std::string t = mw->Tagfile ? u16_to_ansi(wz(mw->Tagfile)) : "", d = mw->Description ? u16_to_ansi(wz(mw->Description)) : "",
-                    sp = u16_to_ansi(wz(mw->SourcePath)), sf = u16_to_ansi(wz(mw->SourceFile));
-        SOURCE_MEDIA_A ma = { nullptr, mw->Tagfile ? t.c_str() : nullptr, mw->Description ? d.c_str() : nullptr, sp.c_str(), sf.c_str(), mw->Flags };
-        char np[MAX_PATH_] = "";
-        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)&ma, (UINT_PTR)np);
-        if (p2) { ustr x = from_a(np); if (x.size() < MAX_PATH_) memcpy((WCHAR *)p2, x.c_str(), (x.size() + 1) * 2); }
+        char *ptrs[5] = {};
+        BYTE *gb = pack(sizeof(SOURCE_MEDIA_A), MAX_PATH_,
+                        { mw->Tagfile, mw->Description, mw->SourcePath, mw->SourceFile }, ptrs);
+        if (!gb) return FILEOP_ABORT;
+        auto *ma = (SOURCE_MEDIA_A *)gb;
+        *ma = { nullptr, ptrs[0], ptrs[1], ptrs[2], ptrs[3], mw->Flags };
+        char *np = (char *)(gb + ((sizeof(SOURCE_MEDIA_A) + 15u) & ~(size_t)15u));
+        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)ma, (UINT_PTR)np);
+        copy_np_back(np, p2);
+        gb_undo.end();
+        tt_heap_free(gb);
         return r;
     }
     case SPFILENOTIFY_CABINETINFO: case SPFILENOTIFY_NEEDNEWCABINET: {
         const CABINET_INFO_W *cw = (const CABINET_INFO_W *)p1;
-        std::string a = u16_to_ansi(wz(cw->CabinetPath)), b = u16_to_ansi(wz(cw->CabinetFile)), c = u16_to_ansi(wz(cw->DiskName));
-        CABINET_INFO_A ca = { a.c_str(), b.c_str(), c.c_str(), cw->SetId, cw->CabinetNumber };
-        char np[MAX_PATH_] = "";
-        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)&ca, n == SPFILENOTIFY_NEEDNEWCABINET ? (UINT_PTR)np : p2);
-        if (n == SPFILENOTIFY_NEEDNEWCABINET && p2) { ustr x = from_a(np); if (x.size() < MAX_PATH_) memcpy((WCHAR *)p2, x.c_str(), (x.size() + 1) * 2); }
+        char *ptrs[5] = {};
+        size_t extra = (n == SPFILENOTIFY_NEEDNEWCABINET) ? MAX_PATH_ : 0;
+        BYTE *gb = pack(sizeof(CABINET_INFO_A), extra,
+                        { cw->CabinetPath, cw->CabinetFile, cw->DiskName }, ptrs);
+        if (!gb) return FILEOP_ABORT;
+        auto *ca = (CABINET_INFO_A *)gb;
+        *ca = { ptrs[0], ptrs[1], ptrs[2], cw->SetId, cw->CabinetNumber };
+        char *np = extra ? (char *)(gb + ((sizeof(CABINET_INFO_A) + 15u) & ~(size_t)15u)) : nullptr;
+        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)ca, np ? (UINT_PTR)np : p2);
+        if (np) copy_np_back(np, p2);
+        gb_undo.end();
+        tt_heap_free(gb);
         return r;
     }
     case SPFILENOTIFY_FILEINCABINET: {
         FILE_IN_CABINET_INFO_W *fw = (FILE_IN_CABINET_INFO_W *)p1;
-        std::string nm = u16_to_ansi(wz(fw->NameInCabinet)), cab = p2 ? u16_to_ansi(wz((const WCHAR *)p2)) : "";
-        FILE_IN_CABINET_INFO_A fa = {};
-        fa.NameInCabinet = nm.c_str(); fa.FileSize = fw->FileSize; fa.Win32Error = fw->Win32Error;
-        fa.DosDate = fw->DosDate; fa.DosTime = fw->DosTime; fa.DosAttribs = fw->DosAttribs;
-        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)&fa, p2 ? (UINT_PTR)cab.c_str() : 0);
-        fw->Win32Error = fa.Win32Error;
-        fa.FullTargetName[MAX_PATH_ - 1] = 0;
-        ustr x = from_a(fa.FullTargetName);
-        if (x.size() < MAX_PATH_) memcpy(fw->FullTargetName, x.c_str(), (x.size() + 1) * 2);
+        char *ptrs[5] = {};
+        BYTE *gb = pack(sizeof(FILE_IN_CABINET_INFO_A), 0,
+                        { fw->NameInCabinet, (const WCHAR *)p2 }, ptrs);
+        if (!gb) return FILEOP_ABORT;
+        auto *fa = (FILE_IN_CABINET_INFO_A *)gb;
+        fa->NameInCabinet = ptrs[0]; fa->FileSize = fw->FileSize; fa->Win32Error = fw->Win32Error;
+        fa->DosDate = fw->DosDate; fa->DosTime = fw->DosTime; fa->DosAttribs = fw->DosAttribs;
+        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)fa, ptrs[1] ? (UINT_PTR)ptrs[1] : 0);
+        fw->Win32Error = fa->Win32Error;
+        copy_np_back(fa->FullTargetName, (UINT_PTR)fw->FullTargetName);
+        gb_undo.end();
+        tt_heap_free(gb);
         return r;
     }
     case SPFILENOTIFY_STARTREGISTRATION: case SPFILENOTIFY_ENDREGISTRATION: {
         const SP_REGISTER_CONTROL_STATUSW *sw = (const SP_REGISTER_CONTROL_STATUSW *)p1;
-        std::string f = u16_to_ansi(wz(sw->FileName));
-        SP_REGISTER_CONTROL_STATUSA sa = { sizeof sa, f.c_str(), sw->Win32Error, sw->FailureCode };
-        return call_file_cb(w->cb, w->ctx, n, (UINT_PTR)&sa, p2);
+        char *ptrs[5] = {};
+        BYTE *gb = pack(sizeof(SP_REGISTER_CONTROL_STATUSA), 0, { sw->FileName }, ptrs);
+        if (!gb) return FILEOP_ABORT;
+        auto *sa = (SP_REGISTER_CONTROL_STATUSA *)gb;
+        *sa = { sizeof *sa, ptrs[0], sw->Win32Error, sw->FailureCode };
+        tt::UnwindUndo gb_undo(gb, tt_heap_free, true);
+        UINT r = call_file_cb(w->cb, w->ctx, n, (UINT_PTR)sa, p2);
+        gb_undo.end();
+        tt_heap_free(gb);
+        return r;
     }
     }
     return call_file_cb(w->cb, w->ctx, n, p1, p2);
@@ -2629,36 +2704,58 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
         file = join(join(dir, sub), wz(b));
         tt_SetupGetIntField(&c, 4, &flags);
         if (tt_SetupGetStringFieldW(&c, 6, b, MAX_PATH_, nullptr)) args = wz(b);
-        SP_REGISTER_CONTROL_STATUSW st = { sizeof st, wc(file), 0, 0 };
-        if (cb && call_file_cb(cb, ctx, SPFILENOTIFY_STARTREGISTRATION, (UINT_PTR)&st, unreg) == FILEOP_SKIP) continue;
-        HANDLE m = k32<ll_t>("LoadLibraryExW")(wc(file), nullptr, 0x8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
-        if (!m) { st.Win32Error = last_error(); st.FailureCode = 1 /* SPREG_LOADLIBRARY */; }
+        size_t reg_off = (sizeof(SP_REGISTER_CONTROL_STATUSW) + 15u) & ~(size_t)15u;
+        size_t fbytes = (file.size() + 1) * sizeof(WCHAR);
+        BYTE *reg_buf = (BYTE *)tt_heap_alloc(reg_off + fbytes, false);
+        if (!reg_buf) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        auto *st = (SP_REGISTER_CONTROL_STATUSW *)reg_buf;
+        WCHAR *gfile = (WCHAR *)(reg_buf + reg_off);
+        memcpy(gfile, wc(file), fbytes);
+        *st = { sizeof *st, gfile, 0, 0 };
+        tt::UnwindUndo reg_undo(reg_buf, tt_heap_free, true);
+        if (cb && call_file_cb(cb, ctx, SPFILENOTIFY_STARTREGISTRATION, (UINT_PTR)st, unreg) == FILEOP_SKIP) {
+            reg_undo.end(); tt_heap_free(reg_buf); continue;
+        }
+        HANDLE m = k32<ll_t>("LoadLibraryExW")(gfile, nullptr, 0x8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
+        if (!m) { st->Win32Error = last_error(); st->FailureCode = 1 /* SPREG_LOADLIBRARY */; }
         else {
             refs.hold(m, [](void *p) { k32<fl_t>("FreeLibrary")((HANDLE)p); });
             if (flags & 1) {
                 typedef LONG (WINAPI *reg_t)(void);
                 reg_t fn = (reg_t)k32<gpa_t>("GetProcAddress")(m, unreg ? "DllUnregisterServer" : "DllRegisterServer");
-                if (!fn || !tt_code_callable((const void *)fn)) { st.FailureCode = 2 /* SPREG_GETPROCADDR */; st.Win32Error = fn ? 127u /* ERROR_PROC_NOT_FOUND */ : last_error(); }
+                if (!fn || !tt_code_callable((const void *)fn)) { st->FailureCode = 2 /* SPREG_GETPROCADDR */; st->Win32Error = fn ? 127u /* ERROR_PROC_NOT_FOUND */ : last_error(); }
                 else {
                     LONG hr;
                     { tt::AppCall app; hr = fn(); }
-                    if (hr) { st.FailureCode = 3 /* SPREG_REGSVR */; st.Win32Error = (DWORD)hr; }
+                    if (hr) { st->FailureCode = 3 /* SPREG_REGSVR */; st->Win32Error = (DWORD)hr; }
                 }
             }
-            if ((flags & 2) && !st.FailureCode) {
+            if ((flags & 2) && !st->FailureCode) {
                 typedef LONG (WINAPI *inst_t)(BOOL, const WCHAR *);
                 inst_t fn = (inst_t)k32<gpa_t>("GetProcAddress")(m, "DllInstall");
-                if (!fn || !tt_code_callable((const void *)fn)) { st.FailureCode = 2; st.Win32Error = fn ? 127u /* ERROR_PROC_NOT_FOUND */ : last_error(); }
+                if (!fn || !tt_code_callable((const void *)fn)) { st->FailureCode = 2; st->Win32Error = fn ? 127u /* ERROR_PROC_NOT_FOUND */ : last_error(); }
                 else {
-                    LONG hr;
-                    { tt::AppCall app; hr = fn(!unreg, wc(args)); }
-                    if (hr) { st.FailureCode = 4 /* SPREG_DLLINSTALL */; st.Win32Error = (DWORD)hr; }
+                    size_t abytes = (args.size() + 1) * sizeof(WCHAR);
+                    WCHAR *gargs = (WCHAR *)tt_heap_alloc(abytes, false);
+                    if (!gargs) { st->FailureCode = 4 /* SPREG_DLLINSTALL */; st->Win32Error = (DWORD)0x8007000Eu; }
+                    else {
+                        memcpy(gargs, wc(args), abytes);
+                        tt::UnwindUndo args_undo(gargs, tt_heap_free, true);
+                        LONG hr;
+                        { tt::AppCall app; hr = fn(!unreg, gargs); }
+                        args_undo.end();
+                        tt_heap_free(gargs);
+                        if (hr) { st->FailureCode = 4 /* SPREG_DLLINSTALL */; st->Win32Error = (DWORD)hr; }
+                    }
                 }
             }
             refs.undo(m);
         }
-        if (st.FailureCode) tt_log("setupapi: %sregistering %s failed (code %u, error 0x%x)\n", unreg ? "un" : "", u8(file).c_str(), st.FailureCode, st.Win32Error);
-        if (cb && call_file_cb(cb, ctx, SPFILENOTIFY_ENDREGISTRATION, (UINT_PTR)&st, unreg) == FILEOP_ABORT) { set_error(ERR_CANCELLED); return FALSE; }
+        if (st->FailureCode) tt_log("setupapi: %sregistering %s failed (code %u, error 0x%x)\n", unreg ? "un" : "", u8(file).c_str(), st->FailureCode, st->Win32Error);
+        BOOL abort = cb && call_file_cb(cb, ctx, SPFILENOTIFY_ENDREGISTRATION, (UINT_PTR)st, unreg) == FILEOP_ABORT;
+        reg_undo.end();
+        tt_heap_free(reg_buf);
+        if (abort) { set_error(ERR_CANCELLED); return FALSE; }
     } while (tt_SetupFindNextLine(&c, &c));
     return TRUE;
 }
@@ -7661,25 +7758,49 @@ static std::vector<ustr> collect_driver_store_infs()
 WINAPI LONG tt_DriverStoreEnumDriverPackageW(BOOL (WINAPI *callback)(const WCHAR *, void *), void *ctx)
 {
     if (!tt_code_callable((const void *)callback)) return HR_E_INVALIDARG;
-    std::vector<ustr> infs_found = collect_driver_store_infs();
-    for (const ustr &p : infs_found) {
+    auto *infs = new (std::nothrow) std::vector<ustr>(collect_driver_store_infs());
+    if (!infs) return (LONG)0x8007000Eu;
+    tt::UnwindUndo infs_undo(infs, [](void *v) { delete (std::vector<ustr> *)v; }, true);
+    for (const ustr &p : *infs) {
+        size_t nb = (p.size() + 1) * sizeof(WCHAR);
+        WCHAR *gp = (WCHAR *)tt_heap_alloc(nb, false);
+        if (!gp) { infs_undo.end(); delete infs; return (LONG)0x8007000Eu; }
+        memcpy(gp, wc(p), nb);
+        tt::UnwindUndo gp_undo(gp, tt_heap_free, true);
         BOOL cont = FALSE;
-        { tt::AppCall app; cont = callback(wc(p), ctx); }
+        { tt::AppCall app; cont = callback(gp, ctx); }
+        gp_undo.end();
+        tt_heap_free(gp);
         if (!cont) break;
     }
+    infs_undo.end();
+    delete infs;
     return 0;
 }
 
 WINAPI LONG tt_DriverStoreEnumDriverPackageA(BOOL (WINAPI *callback)(const char *, void *), void *ctx)
 {
     if (!tt_code_callable((const void *)callback)) return HR_E_INVALIDARG;
-    std::vector<ustr> infs_found = collect_driver_store_infs();
-    for (const ustr &p : infs_found) {
-        std::string a = u16_to_ansi(p);
+    auto *infs = new (std::nothrow) std::vector<ustr>(collect_driver_store_infs());
+    if (!infs) return (LONG)0x8007000Eu;
+    tt::UnwindUndo infs_undo(infs, [](void *v) { delete (std::vector<ustr> *)v; }, true);
+    for (const ustr &p : *infs) {
+        char *ga = nullptr;
+        {
+            std::string a = u16_to_ansi(p);
+            ga = (char *)tt_heap_alloc(a.size() + 1, false);
+            if (ga) memcpy(ga, a.c_str(), a.size() + 1);
+        }
+        if (!ga) { infs_undo.end(); delete infs; return (LONG)0x8007000Eu; }
+        tt::UnwindUndo ga_undo(ga, tt_heap_free, true);
         BOOL cont = FALSE;
-        { tt::AppCall app; cont = callback(a.c_str(), ctx); }
+        { tt::AppCall app; cont = callback(ga, ctx); }
+        ga_undo.end();
+        tt_heap_free(ga);
         if (!cont) break;
     }
+    infs_undo.end();
+    delete infs;
     return 0;
 }
 
@@ -8030,10 +8151,11 @@ WINAPI BOOL tt_StringTableEnum(void *h, void *extra_buf, DWORD extra_buf_size,
         return FALSE;
     }
     struct SnapEntry { uint32_t id; ustr str; std::vector<BYTE> extra; };
-    std::vector<SnapEntry> snap;
+    auto *snap = new (std::nothrow) std::vector<SnapEntry>();
+    if (!snap) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     {
         tt::ScopedLock l(g_st_lock);
-        if (!g_st_tables.count(t) || !t->data) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+        if (!g_st_tables.count(t) || !t->data) { delete snap; set_error(ERR_INVALID_HANDLE); return FALSE; }
         uint32_t off = ST_HEADER_BYTES;
         while (off < t->nextoffset) {
             size_t wlen = 0;
@@ -8046,13 +8168,14 @@ WINAPI BOOL tt_StringTableEnum(void *h, void *extra_buf, DWORD extra_buf_size,
                 const BYTE *ex = (const BYTE *)(t->data + off + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR));
                 e.extra.assign(ex, ex + t->max_extra_size);
             }
-            snap.push_back(std::move(e));
+            snap->push_back(std::move(e));
             uint32_t rec = (uint32_t)(sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR) + t->max_extra_size);
             if (rec == 0 || off > t->nextoffset - rec) break;
             off += rec;
         }
     }
-    for (const auto &e : snap) {
+    tt::UnwindUndo snap_undo(snap, [](void *v) { delete (std::vector<SnapEntry> *)v; }, true);
+    for (const auto &e : *snap) {
         DWORD copy_sz = 0;
         void *ex_ptr = nullptr;
         if (extra_buf && extra_buf_size > 0 && !e.extra.empty()) {
@@ -8060,10 +8183,19 @@ WINAPI BOOL tt_StringTableEnum(void *h, void *extra_buf, DWORD extra_buf_size,
             memcpy(extra_buf, e.extra.data(), copy_sz);
             ex_ptr = extra_buf;
         }
+        size_t nb = (e.str.size() + 1) * sizeof(WCHAR);
+        WCHAR *gs = (WCHAR *)tt_heap_alloc(nb, false);
+        if (!gs) { snap_undo.end(); delete snap; set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        memcpy(gs, wc(e.str), nb);
+        tt::UnwindUndo gs_undo(gs, tt_heap_free, true);
         BOOL cont = FALSE;
-        { tt::AppCall app; cont = cb(h, e.id, wc(e.str), ex_ptr, copy_sz, lparam); }
+        { tt::AppCall app; cont = cb(h, e.id, gs, ex_ptr, copy_sz, lparam); }
+        gs_undo.end();
+        tt_heap_free(gs);
         if (!cont) break;
     }
+    snap_undo.end();
+    delete snap;
     return TRUE;
 }
 

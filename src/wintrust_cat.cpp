@@ -353,16 +353,16 @@ void invoke_cdf_error(PFN_CDF_PARSE_ERROR_CALLBACK_ cb, DWORD area, DWORD code, 
     if (!cb || !tt_code_callable((const void *)cb)) return;
     std::vector<WCHAR> wtmp = u2w(line);
     size_t nbytes = wtmp.size() * sizeof(WCHAR);
-    WCHAR *wbuf = (WCHAR *)malloc(nbytes ? nbytes : sizeof(WCHAR));
+    WCHAR *wbuf = (WCHAR *)tt_heap_alloc(nbytes ? nbytes : sizeof(WCHAR), false);
     if (!wbuf) return;
     if (nbytes) memcpy(wbuf, wtmp.data(), nbytes);
     else wbuf[0] = 0;
     wtmp.clear();
     wtmp.shrink_to_fit();
-    tt::UnwindUndo w_undo(wbuf, free, true);
+    tt::UnwindUndo w_undo(wbuf, tt_heap_free, true);
     { tt::AppCall app; cb(area, code, wbuf); }
     w_undo.end();
-    free(wbuf);
+    tt_heap_free(wbuf);
 }
 
 bool cdf_parse_u32(const std::string &s, DWORD &out)

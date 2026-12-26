@@ -1475,7 +1475,21 @@ LONG do_ocx_reg(HANDLE hmod, bool do_reg, const ustr &flags, const ustr &param)
     if (hr >= 0 && call_inst) {
         inst_fn_t fn = (inst_fn_t)get_proc(hmod, "DllInstall");
         if (!fn || !tt_code_callable((const void *)fn)) hr = HR_E_FAIL;
-        else { tt::AppCall app; hr = fn(do_reg ? TRUE : FALSE, param.empty() ? nullptr : wc(param)); }
+        else if (param.empty()) {
+            tt::AppCall app;
+            hr = fn(do_reg ? TRUE : FALSE, nullptr);
+        } else {
+            size_t nbytes = (param.size() + 1) * sizeof(WCHAR);
+            WCHAR *gparam = (WCHAR *)tt_heap_alloc(nbytes, false);
+            if (!gparam) hr = (LONG)0x8007000Eu /* E_OUTOFMEMORY */;
+            else {
+                memcpy(gparam, wc(param), nbytes);
+                tt::UnwindUndo p_undo(gparam, tt_heap_free, true);
+                { tt::AppCall app; hr = fn(do_reg ? TRUE : FALSE, gparam); }
+                p_undo.end();
+                tt_heap_free(gparam);
+            }
+        }
     }
     ole_undo.end();
     return hr;
