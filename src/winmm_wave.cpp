@@ -26,6 +26,7 @@
 #include "util/audio_keep.h"
 #include "util/known_wait.h"
 #include "util/com_alloc.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_raise.h"
@@ -315,7 +316,11 @@ void fire_cb(const CbInfo &c, UINT msg, DWORD_PTR p1)
 {
     switch (c.type) {
     case CALLBACK_FUNCTION:
-        if (c.cb) { tt_program_call prog; ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))c.cb)(c.h, msg, c.inst, p1, 0); }
+        if (c.cb && tt_code_callable((const void *)c.cb)) {
+            tt_program_call prog;
+            tt::AppCall app;
+            ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))c.cb)(c.h, msg, c.inst, p1, 0);
+        }
         break;
     case CALLBACK_WINDOW: u32_post_msg((HANDLE)c.cb, msg, (WPARAM)c.h, (LPARAM)p1); break;
     case CALLBACK_THREAD: u32_post_thread_msg((DWORD)c.cb, msg, (WPARAM)c.h, (LPARAM)p1); break;
@@ -1099,7 +1104,7 @@ MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
     case DRVM_MAPPER_PREFERRED_GET:
     case DRVM_MAPPER_CONSOLEVOICECOM_GET: {
         if (dev != WAVE_MAPPER) return MMSYSERR_NOTSUPPORTED;
-        if (!a || !b) return MMSYSERR_INVALPARAM;
+        if (!a || !b || !tt_mem_writable((void *)a, sizeof(DWORD)) || !tt_mem_writable((void *)b, sizeof(DWORD))) return MMSYSERR_INVALPARAM;
         UINT n = num_devs(flow);
         *(DWORD *)a = n ? default_id(flow) : 0xFFFFFFFF;
         *(DWORD *)b = 0;
@@ -1109,6 +1114,8 @@ MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
     case DRV_QUERYDEVICEINTERFACE: case DRV_QUERYDEVICEINTERFACESIZE:
     case DRV_QUERYFUNCTIONINSTANCEID: case DRV_QUERYFUNCTIONINSTANCEIDSIZE: {
         if (!a) return MMSYSERR_INVALPARAM;
+        bool want_size = m == DRV_QUERYDEVICEINTERFACESIZE || m == DRV_QUERYFUNCTIONINSTANCEIDSIZE;
+        if (want_size && !tt_mem_writable((void *)a, sizeof(ULONG))) return MMSYSERR_INVALPARAM;
         IMMDevice_ *d = get_dev(flow, dev);
         WCHAR *id = nullptr;
         if (!d || d->GetId(&id) != S_OK || !id) { if (d) d->Release(); return MMSYSERR_NODRIVER; }
@@ -1120,8 +1127,8 @@ MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
         tt_CoTaskMemFree(id);
         if (iface) s += flow == eRender_ ? u"#{e6327cad-dcec-4949-ae8a-991e976a79d2}" : u"#{2eef81be-33fa-4800-9670-1cd474972c3f}";
         ULONG need = (ULONG)((s.size() + 1) * sizeof(WCHAR));
-        if (m == DRV_QUERYDEVICEINTERFACESIZE || m == DRV_QUERYFUNCTIONINSTANCEIDSIZE) { *(ULONG *)a = need; return MMSYSERR_NOERROR; }
-        if (b < need) return MMSYSERR_INVALPARAM;
+        if (want_size) { *(ULONG *)a = need; return MMSYSERR_NOERROR; }
+        if (b < need || !tt_mem_writable((void *)a, need)) return MMSYSERR_INVALPARAM;
         memcpy((void *)a, s.c_str(), need);
         return MMSYSERR_NOERROR;
     }
@@ -1194,6 +1201,7 @@ void in_complete(WAVEHDR_ *h, std::vector<WAVEHDR_ *> &done)
  * on Windows, but still counts for the position */
 void in_pump(wave_in *w, std::vector<WAVEHDR_ *> &done)
 {
+    if (!w->started) return;
     for (;;) {
         UINT32 next = 0;
         HRESULT hr = w->capture->GetNextPacketSize(&next);
@@ -1282,6 +1290,7 @@ DWORD WINAPI in_worker(void *arg)
         k32_wait_single(w->event, w->keep.active() ? 20 : rests ? 0xFFFFFFFF : 100);   /* the stream gives an event for each packet */
         bool lost;
         {
+            tt::ScopedLock cl_guard(w->ctrl_lock);
             tt::ScopedLock l(w->lock);
             if (w->quit) break;
             in_pump(w, done);

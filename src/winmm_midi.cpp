@@ -1190,12 +1190,6 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
         o->closing = true;
         o->users.wait_out(&handles_idle, &g.lock);
     }
-    {
-        tt::ScopedLock lk(g_midi_conn_lock);
-        g_midi_conns.erase(std::remove_if(g_midi_conns.begin(), g_midi_conns.end(),
-                                          [h](const std::pair<HANDLE, HANDLE> &p) { return p.first == h || p.second == h; }),
-                           g_midi_conns.end());
-    }
     if (o->strm) {   /* lock order: a stream's lock before g.lock (the player sends events holding it) */
         if (is_stream) {
             stream_stop(o->strm);
@@ -1211,6 +1205,12 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
                 return MIDIERR_STILLPLAYING;
             }
         }
+    }
+    {
+        tt::ScopedLock lk(g_midi_conn_lock);
+        g_midi_conns.erase(std::remove_if(g_midi_conns.begin(), g_midi_conns.end(),
+                                          [h](const std::pair<HANDLE, HANDLE> &p) { return p.first == h || p.second == h; }),
+                           g_midi_conns.end());
     }
     {
         tt::ScopedLock l(g.lock);
@@ -2010,33 +2010,27 @@ static WINAPI MMRESULT tt_midiInUnprepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT si
 }
 static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
-    if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
-    DWORD flags = hdr->dwFlags;
-    DWORD buflen = hdr->dwBufferLength;
-    DWORD prev_rec = hdr->dwBytesRecorded;
-    char *lp = hdr->lpData;
-    asm volatile("" : "+r"(flags), "+r"(buflen), "+r"(lp));
-    if (!(flags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
-    if (flags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
-    if (buflen > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
-    if (buflen && (!lp || !tt_mem_writable(lp, buflen))) return MMSYSERR_INVALPARAM;
+    MIDIHDR_ c;
+    if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN) || !tt_peek_copy(&c, hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
+    if (!(c.dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
+    if (c.dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+    if (c.dwBufferLength > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
+    if (c.dwBufferLength && (!c.lpData || !tt_mem_writable(c.lpData, c.dwBufferLength))) return MMSYSERR_INVALPARAM;
     MidiInUse u(h);
     MidiIn *m = u.get();
     if (!m) return MMSYSERR_INVALHANDLE;
-    /* Update guest header completely off-lock (rollback if close raced or duplicate) */
-    hdr->dwFlags = (flags & ~MHDR_DONE) | MHDR_INQUEUE;
-    hdr->dwBytesRecorded = 0;
-    MMRESULT err = MMSYSERR_NOERROR;
     {
         tt::ScopedLock l(in_lock);
-        if (m->closing) err = MMSYSERR_INVALHANDLE;
-        else if (std::find(m->queued.begin(), m->queued.end(), hdr) != m->queued.end()) err = MIDIERR_STILLPLAYING;
-        else m->queued.push_back(hdr);
-    }
-    if (err) {
-        hdr->dwFlags = flags;
-        hdr->dwBytesRecorded = prev_rec;
-        return err;
+        if (m->closing) return MMSYSERR_INVALHANDLE;
+        if (std::find(m->queued.begin(), m->queued.end(), hdr) != m->queued.end()) return MIDIERR_STILLPLAYING;
+        uint32_t f;
+        if (!tt_peek_u32(&hdr->dwFlags, &f)) return MMSYSERR_INVALPARAM;
+        if (!(f & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
+        if (f & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+        if (!tt_poke(&hdr->dwBytesRecorded, (DWORD)0) ||
+            !tt_poke(&hdr->dwFlags, (DWORD)((f & ~MHDR_DONE) | MHDR_INQUEUE)))
+            return MMSYSERR_INVALPARAM;
+        m->queued.push_back(hdr);
     }
     return MMSYSERR_NOERROR;
 }
@@ -2064,6 +2058,10 @@ static WINAPI MMRESULT tt_midiStreamOpen(HANDLE *out, UINT *id, DWORD n, DWORD_P
     if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
     *out = nullptr;
     if (!id || n != 1 || !tt_mem_readable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
+    DWORD type = flags & CALLBACK_TYPEMASK;
+    if (flags & ~CALLBACK_TYPEMASK) return MMSYSERR_INVALFLAG;
+    if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
+        return MMSYSERR_INVALFLAG;
     if (*id >= num_out_devs() && *id != MIDI_MAPPER) return MMSYSERR_BADDEVICEID;
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
     return open_handle(out, *id, cb, inst, flags, true);

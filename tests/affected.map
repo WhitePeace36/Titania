@@ -13990,3 +13990,9 @@ tests/test_h14b_gdi_1440.c           ^test_h14b_gdi_1440\b
 # test_h14b_ddraw_1440: Hunt-14 P1B DirectDraw (H14B-4, H14B-9, H14B-10, H14B-30, H14B-38, d3dim ScopedLock)
 src/ddraw.cpp                        ^test_h14b_ddraw_1440\b
 tests/test_h14b_ddraw_1440.c         ^test_h14b_ddraw_1440\b
+# test_h14c_winmm_1440: Hunt-14 P2A winmm_* wave/mci/driver/midi fixes (H14C-1/2/8/14/16/18/20)
+src/winmm_wave.cpp                   ^test_h14c_winmm_1440\b
+src/winmm_mci.cpp                    ^test_h14c_winmm_1440\b
+src/winmm_driver.cpp                 ^test_h14c_winmm_1440\b
+src/winmm_midi.cpp                   ^test_h14c_winmm_1440\b
+tests/test_h14c_winmm_1440.c         ^test_h14c_winmm_1440\b

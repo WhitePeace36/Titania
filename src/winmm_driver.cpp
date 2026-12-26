@@ -214,7 +214,11 @@ static WINAPI BOOL tt_DriverCallback(DWORD_PTR cb, DWORD flags, HANDLE dev, DWOR
         return api<BOOL (WINAPI *)(DWORD, UINT, UINT_PTR, LONG_PTR)>("user32", "PostThreadMessageW")((DWORD)cb, msg, (UINT_PTR)dev, (LONG_PTR)p1);
     case DCB_FUNCTION:
         if (!cb) return TRUE;   /* nothing to call */
-        ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))cb)(dev, msg, user, p1, p2);
+        if (!tt_code_callable((const void *)cb)) return FALSE;
+        {
+            tt::AppCall app;
+            ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))cb)(dev, msg, user, p1, p2);
+        }
         return TRUE;
     case DCB_EVENT: return K32(BOOL (WINAPI *)(HANDLE), "SetEvent")((HANDLE)cb);
     default: return FALSE;
