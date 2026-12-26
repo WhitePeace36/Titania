@@ -1322,8 +1322,13 @@ public:
             undo_ch.end();
             drop_children(children);
             if (!en) return E_OUTOFMEMORY;
-            HRESULT hr = en->QueryInterface(griid, ppv);
+            void *out_en = nullptr;
+            HRESULT hr = en->QueryInterface(griid, &out_en);
             en->Release();
+            if (hr >= 0 && (!tt_shell::can_write(ppv, sizeof(*ppv)) || !tt_poke_copy(ppv, &out_en, sizeof(out_en)))) {
+                tt::com_release_safe(static_cast<tt::IUnknown *>(out_en));
+                return E_POINTER;
+            }
             return hr;
         }
         if (gbhid == BHID_AssociationArray_s32) {
@@ -2636,17 +2641,17 @@ static WINAPI HRESULT tt_SHGetNameFromIDList(const void *pidl, DWORD sigdnName, 
     }
     tt::com_release_safe(parent);
     if (hr < 0) return hr;
+    WCHAR *name = nullptr;
     auto s2s = TT_BUILTIN_FN("shlwapi", StrRetToStrW, HRESULT, STRRET_s32 *, const void *, WCHAR **);
-    if (s2s) return s2s(&sr, child, ppszName);
-    if (sr.uType == 0 && sr.pOleStr) {
-        WCHAR *s = sr.pOleStr;
-        if (!tt_shell::can_write(ppszName, sizeof(*ppszName)) || !tt_poke_copy(ppszName, &s, sizeof(s))) {
-            sh_free_mem(s);
-            return E_POINTER;
-        }
-        return S_OK;
+    if (s2s) hr = s2s(&sr, child, &name);
+    else if (sr.uType == 0 && sr.pOleStr) { name = sr.pOleStr; hr = S_OK; }
+    else hr = E_FAIL;
+    if (hr < 0 || !name) return hr < 0 ? hr : E_FAIL;
+    if (!tt_shell::can_write(ppszName, sizeof(*ppszName)) || !tt_poke_copy(ppszName, &name, sizeof(name))) {
+        sh_free_mem(name);
+        return E_POINTER;
     }
-    return E_FAIL;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_SHGetRealIDL(IShellFolder_s32 *psf, const void *pidlSimple, void **ppidlReal)
@@ -2707,36 +2712,39 @@ static WINAPI HRESULT tt_SHGetDataFromIDListW(IShellFolder_s32 *psf, const void 
         if (full.size() < 2 || full[0] == u':' || (full[1] != u':' && full[0] != u'\\')) return E_INVALIDARG;
         /* Drive roots are not valid for SHGDFIL_FINDDATA */
         if (full.size() <= 3 && full.size() >= 2 && full[1] == u':') return E_INVALIDARG;
-        auto *fd = (WIN32_FIND_DATAW_s32 *)pv;
-        memset(fd, 0, sizeof(*fd));
+        WIN32_FIND_DATAW_s32 fd = {};
+        bool found = false;
         auto fff = TT_BUILTIN_FN("kernel32", FindFirstFileW, HANDLE, const WCHAR *, WIN32_FIND_DATAW_s32 *);
         auto fc  = TT_BUILTIN_FN("kernel32", FindClose, BOOL, HANDLE);
         if (fff && fc) {
-            HANDLE h = fff(full.c_str(), fd);
+            HANDLE h = fff(full.c_str(), &fd);
             if (h != (HANDLE)(intptr_t)-1) {
                 fc(h);
-                return S_OK;
+                found = true;
             }
         }
-        wstr base = base_of_path(full);
-        size_t n = base.size() < 259 ? base.size() : 259;
-        memcpy(fd->cFileName, base.c_str(), n * sizeof(WCHAR));
-        fd->cFileName[n] = 0;
+        if (!found) {
+            wstr base = base_of_path(full);
+            size_t n = base.size() < 259 ? base.size() : 259;
+            memcpy(fd.cFileName, base.c_str(), n * sizeof(WCHAR));
+            fd.cFileName[n] = 0;
+        }
+        if (!tt_shell::can_write(pv, sizeof(fd)) || !tt_poke_copy(pv, &fd, sizeof(fd))) return E_POINTER;
         return S_OK;
     }
     if (nFormat == 3 /* SHGDFIL_DESCRIPTIONID */) {
         if ((size_t)cb < sizeof(SHDESCRIPTIONID_s32)) return E_INVALIDARG;
-        auto *did = (SHDESCRIPTIONID_s32 *)pv;
-        memset(did, 0, sizeof(*did));
+        SHDESCRIPTIONID_s32 did = {};
         DWORD fa = get_file_attrs_w(full);
         if (is_desktop_pidl(pidl)) {
-            did->dwDescriptionId = 1 /* SHDID_ROOT_REGITEM */;
-            did->clsid = CLSID_ShellDesktop_s32;
+            did.dwDescriptionId = 1 /* SHDID_ROOT_REGITEM */;
+            did.clsid = CLSID_ShellDesktop_s32;
         } else if (fa != 0xFFFFFFFFu && (fa & 0x10)) {
-            did->dwDescriptionId = 3 /* SHDID_FS_DIRECTORY */;
+            did.dwDescriptionId = 3 /* SHDID_FS_DIRECTORY */;
         } else {
-            did->dwDescriptionId = 2 /* SHDID_FS_FILE */;
+            did.dwDescriptionId = 2 /* SHDID_FS_FILE */;
         }
+        if (!tt_shell::can_write(pv, sizeof(did)) || !tt_poke_copy(pv, &did, sizeof(did))) return E_POINTER;
         return S_OK;
     }
     return E_INVALIDARG;
@@ -2750,21 +2758,21 @@ static WINAPI HRESULT tt_SHGetDataFromIDListA(IShellFolder_s32 *psf, const void 
         WIN32_FIND_DATAW_s32 fdw = {};
         HRESULT hr = tt_SHGetDataFromIDListW(psf, pidl, nFormat, &fdw, (int)sizeof(fdw));
         if (hr < 0) return hr;
-        auto *fda = (WIN32_FIND_DATAA_s32 *)pv;
-        memset(fda, 0, sizeof(*fda));
-        fda->dwFileAttributes = fdw.dwFileAttributes;
-        fda->ftCreationTime = fdw.ftCreationTime;
-        fda->ftLastAccessTime = fdw.ftLastAccessTime;
-        fda->ftLastWriteTime = fdw.ftLastWriteTime;
-        fda->nFileSizeHigh = fdw.nFileSizeHigh;
-        fda->nFileSizeLow = fdw.nFileSizeLow;
-        fda->dwReserved0 = fdw.dwReserved0;
-        fda->dwReserved1 = fdw.dwReserved1;
+        WIN32_FIND_DATAA_s32 fda = {};
+        fda.dwFileAttributes = fdw.dwFileAttributes;
+        fda.ftCreationTime = fdw.ftCreationTime;
+        fda.ftLastAccessTime = fdw.ftLastAccessTime;
+        fda.ftLastWriteTime = fdw.ftLastWriteTime;
+        fda.nFileSizeHigh = fdw.nFileSizeHigh;
+        fda.nFileSizeLow = fdw.nFileSizeLow;
+        fda.dwReserved0 = fdw.dwReserved0;
+        fda.dwReserved1 = fdw.dwReserved1;
         auto wc2mb = TT_BUILTIN_FN("kernel32", WideCharToMultiByte, int, UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
         if (wc2mb) {
-            wc2mb(0, 0, fdw.cFileName, -1, fda->cFileName, sizeof(fda->cFileName), nullptr, nullptr);
-            wc2mb(0, 0, fdw.cAlternateFileName, -1, fda->cAlternateFileName, sizeof(fda->cAlternateFileName), nullptr, nullptr);
+            wc2mb(0, 0, fdw.cFileName, -1, fda.cFileName, sizeof(fda.cFileName), nullptr, nullptr);
+            wc2mb(0, 0, fdw.cAlternateFileName, -1, fda.cAlternateFileName, sizeof(fda.cAlternateFileName), nullptr, nullptr);
         }
+        if (!tt_shell::can_write(pv, sizeof(fda)) || !tt_poke_copy(pv, &fda, sizeof(fda))) return E_POINTER;
         return S_OK;
     }
     return tt_SHGetDataFromIDListW(psf, pidl, nFormat, pv, cb);

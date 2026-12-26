@@ -133,6 +133,7 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
         tt::com_release_safe(dev);
         dev = d1;
     }
+    tt::IUnknown *sc_obj = nullptr;
     if (SUCCEEDED(hr) && sc_desc && sc) {
         UINT sc_fmt = 0;
         if (user_readable((const BYTE *)sc_desc + 16, 4)) memcpy(&sc_fmt, (const BYTE *)sc_desc + 16, 4);
@@ -142,15 +143,31 @@ static HRESULT create(IDXGIObject *adapter, UINT type, UINT flags, UINT level, U
             hr = E_FAIL;
         } else {
             tt::AppCall app;
-            hr = factory->CreateSwapChain(dev, sc_desc, sc);
+            hr = factory->CreateSwapChain(dev, sc_desc, &sc_obj);
         }
-        if (FAILED(hr)) { tt::com_release_safe(dev); dev = nullptr; }
+        if (FAILED(hr)) {
+            if (sc_obj) { tt::com_release_safe(sc_obj); sc_obj = nullptr; }
+            tt::com_release_safe(dev);
+            dev = nullptr;
+        }
     }
     tt::com_release_safe(adapter);
     tt::com_release_safe(factory);
     if (SUCCEEDED(hr)) {
+        if (sc_desc && sc) {
+            if (!user_writable(sc, sizeof(*sc)) || !tt_poke_copy(sc, &sc_obj, sizeof(sc_obj))) {
+                if (sc_obj) tt::com_release_safe(sc_obj);
+                tt::com_release_safe(dev);
+                return E_INVALIDARG;
+            }
+        }
         if (out) {
             if (!user_writable(out, sizeof(*out)) || !tt_poke_copy(out, &dev, sizeof(dev))) {
+                if (sc_desc && sc) {
+                    tt::IUnknown *nullp = nullptr;
+                    if (user_writable(sc, sizeof(*sc))) (void)tt_poke_copy(sc, &nullp, sizeof(nullp));
+                    if (sc_obj) tt::com_release_safe(sc_obj);
+                }
                 tt::com_release_safe(dev);
                 return E_INVALIDARG;
             }

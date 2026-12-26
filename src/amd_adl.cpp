@@ -222,10 +222,14 @@ static const tt_gpu &gpu_of(ADLContextImpl *c, int adapter)
 }
 static bool valid_adapter(ADLContextImpl *c, int i) { return i >= 0 && (size_t)i < c->adapters.size(); }
 
-static void unlink_ctx_locked(ADLContextImpl *c)
+static bool unlink_ctx_locked(ADLContextImpl *c)
 {
-    for (ADLContextImpl **p = &adl_contexts; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; }
+    bool removed = false;
+    for (ADLContextImpl **p = &adl_contexts; *p; p = &(*p)->next) {
+        if (*p == c) { *p = c->next; removed = true; break; }
+    }
     if (adl_default == c) adl_default = nullptr;
+    return removed;
 }
 /* ---- control */
 static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connected, void **out)
@@ -244,8 +248,7 @@ static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connec
         ADLContextImpl *doomed = nullptr;
         {
             tt::ScopedLock l(adl_lock);
-            unlink_ctx_locked(c);
-            if (--c->refs == 0) doomed = c;
+            if (unlink_ctx_locked(c) && --c->refs == 0) doomed = c;
         }
         delete doomed;
         return ADL_ERR_INVALID_PARAM;

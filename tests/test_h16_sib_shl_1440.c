@@ -441,6 +441,110 @@ static const GUID kIID_ITransferAdviseSink = { 0xd594d0d8, 0x8da7, 0x457b, { 0xb
 static const GUID kIID_IShellItem = { 0x43826d1e, 0xe718, 0x42ee, { 0xbc,0x55,0xa1,0xe2,0x61,0xc3,0x7b,0xfe } };
 static const GUID kIID_IShellFolder = { 0x000214e6, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID kIID_IParentAndItem = { 0xb3a4b685, 0xb685, 0x4805, { 0x99,0xd9,0x5d,0xea,0xd2,0x87,0x32,0x36 } };
+static const GUID kBHID_EnumItems = { 0x94f60519, 0x2850, 0x4924, { 0xaa,0x5a,0xd1,0x5e,0x84,0x86,0x80,0x39 } };
+static const GUID kIID_IEnumShellItems = { 0x70629033, 0xe363, 0x4a28, { 0xa5,0x67,0x0d,0xb7,0x80,0x06,0xe6,0xd7 } };
+static const GUID kIID_IPersistFolder = { 0x000214ea, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID kCLSID_TestNsExt = { 0x16441644, 0x2233, 0x4455, { 0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0x01 } };
+
+typedef struct {
+    UINT uType;
+    union {
+        WCHAR *pOleStr;
+        UINT uOffset;
+        char cStr[260];
+    } u;
+} STRRET_t;
+
+typedef struct MockNsFolder {
+    const void *lpVtbl;
+    const void *lpPersistVtbl;
+    volatile LONG refs;
+    void *page_to_protect;
+    int protect_on_enum;
+    int protect_on_gdn;
+    const WCHAR *gdn_text;
+} MockNsFolder;
+
+static MockNsFolder *mnsf_from_pf(void *p)
+{
+    return (MockNsFolder *)((char *)p - offsetof(MockNsFolder, lpPersistVtbl));
+}
+static HRESULT WINAPI mnsf_qi(MockNsFolder *s, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &kIID_IShellFolder)) {
+        InterlockedIncrement(&s->refs);
+        *out = s;
+        return S_OK;
+    }
+    if (IsEqualGUID(riid, &kIID_IPersistFolder)) {
+        InterlockedIncrement(&s->refs);
+        *out = &s->lpPersistVtbl;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mnsf_addref(MockNsFolder *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI mnsf_release(MockNsFolder *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static HRESULT WINAPI mnsf_stub(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI mnsf_enum(MockNsFolder *s, HWND hwnd, DWORD flags, void **ppenum)
+{
+    (void)hwnd; (void)flags;
+    if (ppenum) *ppenum = NULL;
+    if (s->protect_on_enum && s->page_to_protect) protect_noaccess(s->page_to_protect);
+    return E_NOTIMPL;
+}
+static HRESULT WINAPI mnsf_gdn(MockNsFolder *s, const void *pidl, DWORD flags, STRRET_t *sr)
+{
+    (void)pidl; (void)flags;
+    if (s->protect_on_gdn && s->page_to_protect) protect_noaccess(s->page_to_protect);
+    const WCHAR *txt = s->gdn_text ? s->gdn_text : L"C:\\h16_test.txt";
+    size_t len = wcslen(txt) + 1;
+    WCHAR *dup = (WCHAR *)CoTaskMemAlloc(len * sizeof(WCHAR));
+    if (!dup) return E_OUTOFMEMORY;
+    memcpy(dup, txt, len * sizeof(WCHAR));
+    sr->uType = 0 /* STRRET_WSTR */;
+    sr->u.pOleStr = dup;
+    return S_OK;
+}
+static HRESULT WINAPI mnsf_pf_qi(void *p, REFIID r, void **o) { return mnsf_qi(mnsf_from_pf(p), r, o); }
+static ULONG WINAPI mnsf_pf_addref(void *p) { return mnsf_addref(mnsf_from_pf(p)); }
+static ULONG WINAPI mnsf_pf_release(void *p) { return mnsf_release(mnsf_from_pf(p)); }
+static HRESULT WINAPI mnsf_pf_clsid(void *p, CLSID *c) { (void)p; *c = kCLSID_TestNsExt; return S_OK; }
+static HRESULT WINAPI mnsf_pf_init(void *p, const void *pidl) { (void)p; (void)pidl; return S_OK; }
+
+static const void *kMockNsFolderVtbl[13] = {
+    mnsf_qi, mnsf_addref, mnsf_release,
+    mnsf_stub, mnsf_enum, mnsf_stub, mnsf_stub, mnsf_stub, mnsf_stub, mnsf_stub, mnsf_stub, mnsf_gdn, mnsf_stub
+};
+static const void *kMockNsPersistVtbl[5] = {
+    mnsf_pf_qi, mnsf_pf_addref, mnsf_pf_release, mnsf_pf_clsid, mnsf_pf_init
+};
+
+typedef struct MockNsCF {
+    const void *lpVtbl;
+    volatile LONG refs;
+    MockNsFolder *target;
+} MockNsCF;
+static HRESULT WINAPI mncf_qi(MockNsCF *s, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    *o = NULL;
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_IClassFactory)) {
+        InterlockedIncrement(&s->refs); *o = s; return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mncf_addref(MockNsCF *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI mncf_release(MockNsCF *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static HRESULT WINAPI mncf_create(MockNsCF *s, IUnknown *outer, REFIID r, void **o)
+{
+    if (outer) return CLASS_E_NOAGGREGATION;
+    return mnsf_qi(s->target, r, o);
+}
+static HRESULT WINAPI mncf_lock(MockNsCF *s, BOOL f) { (void)s; (void)f; return S_OK; }
+static const void *kMockNsCFVtbl[5] = { mncf_qi, mncf_addref, mncf_release, mncf_create, mncf_lock };
 
 typedef struct MockShellItem {
     const void *lpVtbl;
@@ -665,6 +769,82 @@ static void test_shell32_pidl_postio(HMODULE sh32)
             hr = fnGetIdl((IUnknown *)&pai, (void **)page);
             CHECK(hr == E_POINTER, "SIB-H16IO-22 SHGetIDListFromObject(IParentAndItem) NOACCESS hr=0x%08lx", (unsigned long)hr);
             CHECK(pai.refs == 1, "SHGetIDListFromObject pai refs=%ld", (long)pai.refs);
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+
+    /* 4e: SHGetDataFromIDListW (FINDDATA + DESCRIPTIONID) & SHGetDataFromIDListA post-AppCall NOACCESS */
+    {
+        typedef HRESULT (WINAPI *pSHGetDataFromIDList)(void *, const void *, int, void *, int);
+        pSHGetDataFromIDList fnDataW = (pSHGetDataFromIDList)GetProcAddress(sh32, "SHGetDataFromIDListW");
+        pSHGetDataFromIDList fnDataA = (pSHGetDataFromIDList)GetProcAddress(sh32, "SHGetDataFromIDListA");
+        CHECK(fnDataW && fnDataA, "SHGetDataFromIDListW/A exports");
+        if (fnDataW && fnDataA) {
+            void *page = alloc_page();
+            if (page) {
+                BYTE item_pidl[10];
+                memset(item_pidl, 0, sizeof(item_pidl));
+                *(WORD *)item_pidl = 8; item_pidl[2] = 0x32; item_pidl[3] = 'x';
+                MockNsFolder nsf = { kMockNsFolderVtbl, kMockNsPersistVtbl, 1, page, 0, 1, L"C:\\h16_test.txt" };
+                hr = fnDataW(&nsf, item_pidl, 1 /* SHGDFIL_FINDDATA */, page, (int)sizeof(WIN32_FIND_DATAW));
+                CHECK(hr == E_POINTER, "SHGetDataFromIDListW(FINDDATA) NOACCESS hr=0x%08lx", (unsigned long)hr);
+                protect_rw(page);
+                hr = fnDataW(&nsf, item_pidl, 3 /* SHGDFIL_DESCRIPTIONID */, page, 32);
+                CHECK(hr == E_POINTER, "SHGetDataFromIDListW(DESCRIPTIONID) NOACCESS hr=0x%08lx", (unsigned long)hr);
+                protect_rw(page);
+                hr = fnDataA(&nsf, item_pidl, 1 /* SHGDFIL_FINDDATA */, page, (int)sizeof(WIN32_FIND_DATAA));
+                CHECK(hr == E_POINTER, "SHGetDataFromIDListA(FINDDATA) NOACCESS hr=0x%08lx", (unsigned long)hr);
+                VirtualFree(page, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    /* 4f: SHGetNameFromIDList (live shlwapi StrRetToStrW path) & BindToHandler(BHID_EnumItems) */
+    {
+        typedef HRESULT (WINAPI *pSHGetNameFromIDList)(const void *, DWORD, WCHAR **);
+        pSHGetNameFromIDList fnGetName = (pSHGetNameFromIDList)GetProcAddress(sh32, "SHGetNameFromIDList");
+        CHECK(fnGetName != NULL, "SHGetNameFromIDList export");
+        void *page = alloc_page();
+        if (fnGetName && page) {
+            MockNsFolder nsf = { kMockNsFolderVtbl, kMockNsPersistVtbl, 1, page, 0, 1, L"TestNsChild" };
+            MockNsCF cf = { kMockNsCFVtbl, 1, &nsf };
+            DWORD reg_cookie = 0;
+            HRESULT chr = CoRegisterClassObject(&kCLSID_TestNsExt, (IUnknown *)&cf,
+                                                CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &reg_cookie);
+            CHECK(SUCCEEDED(chr), "CoRegisterClassObject TestNsExt hr=0x%08lx", (unsigned long)chr);
+            if (SUCCEEDED(chr)) {
+                /* 2-item PIDL: [20B regitem {0x1f, 0x50, CLSID}] + [6B child] + [2B term] */
+                BYTE ns_child[28];
+                memset(ns_child, 0, sizeof(ns_child));
+                *(WORD *)(ns_child + 0) = 20;
+                ns_child[2] = 0x1f; ns_child[3] = 0x50;
+                memcpy(ns_child + 4, &kCLSID_TestNsExt, 16);
+                *(WORD *)(ns_child + 20) = 6;
+                ns_child[22] = 0x32; ns_child[23] = 'c';
+                hr = fnGetName(ns_child, 0 /* SIGDN_NORMALDISPLAY */, (WCHAR **)page);
+                CHECK(hr == E_POINTER, "SIB-H16IO-22 SHGetNameFromIDList NOACCESS hr=0x%08lx", (unsigned long)hr);
+
+                /* 1-item PIDL for BindToHandler(BHID_EnumItems) */
+                protect_rw(page);
+                BYTE ns_root[22];
+                memset(ns_root, 0, sizeof(ns_root));
+                *(WORD *)(ns_root + 0) = 20;
+                ns_root[2] = 0x1f; ns_root[3] = 0x50;
+                memcpy(ns_root + 4, &kCLSID_TestNsExt, 16);
+                IUnknown *ns_item = NULL;
+                hr = fnCreateItem(ns_root, &kIID_IShellItem, (void **)&ns_item);
+                CHECK(SUCCEEDED(hr) && ns_item != NULL, "SHCreateItemFromIDList(ns_root) hr=0x%08lx", (unsigned long)hr);
+                if (SUCCEEDED(hr) && ns_item) {
+                    typedef HRESULT (WINAPI *pBindToHandler)(void *, void *, REFGUID, REFIID, void **);
+                    void **ivt = *(void ***)ns_item;
+                    nsf.protect_on_gdn = 0;
+                    nsf.protect_on_enum = 1;
+                    hr = ((pBindToHandler)ivt[3])(ns_item, NULL, &kBHID_EnumItems, &kIID_IEnumShellItems, (void **)page);
+                    CHECK(hr == E_POINTER, "SIB-H16IO-22 BindToHandler(BHID_EnumItems) NOACCESS hr=0x%08lx", (unsigned long)hr);
+                    IUnknown_Release(ns_item);
+                }
+                CoRevokeClassObject(reg_cookie);
+            }
             VirtualFree(page, 0, MEM_RELEASE);
         }
     }
@@ -971,21 +1151,29 @@ static void test_amd_adl(void)
     int r = fnCreate(adl_test_alloc, 1, &ctx);
     CHECK(r == 0 && ctx != NULL, "ADL2_Main_Control_Create r=%d", r);
     if (r == 0 && ctx) {
-        int n1 = 0, n2 = 0;
+        int n_info = 0, n_map = 0, n_tgt = 0, n_modes = 0;
         void *p1 = NULL, *p2 = NULL;
-        CHECK(fnInfo(ctx, -1, &n1, &p1, 0) == 0, "ADL2_Display_DisplayInfo_Get");
+        CHECK(fnInfo(ctx, -1, &n_info, &p1, 0) == 0, "ADL2_Display_DisplayInfo_Get");
         free(p1); p1 = NULL;
-        CHECK(fnMap(ctx, -1, &n1, &p1, &n2, &p2, 0) == 0, "ADL2_Display_DisplayMapConfig_Get");
+        CHECK(fnMap(ctx, -1, &n_map, &p1, &n_tgt, &p2, 0) == 0, "ADL2_Display_DisplayMapConfig_Get");
         free(p1); free(p2); p1 = p2 = NULL;
-        CHECK(fnModes(ctx, -1, -1, &n1, &p1) == 0, "ADL2_Display_Modes_Get");
+        CHECK(fnModes(ctx, -1, -1, &n_modes, &p1) == 0, "ADL2_Display_Modes_Get");
         free(p1);
+        CHECK(n_map == n_info && n_tgt == n_info && n_modes == n_info,
+              "ADL2 display counts consistent info=%d map=%d tgt=%d modes=%d", n_info, n_map, n_tgt, n_modes);
 
-        /* Exercise SEH unwind path if adapters with displays exist */
+        /* Exercise SEH unwind path across all 3 Display_* functions when AMD adapters with displays exist */
         g_adl_throw = 1;
         for (int w = 0; w < 3; w++) {
             AdlSehArg arg = { ctx, fnInfo, fnMap, fnModes, w };
             struct seh_node sn = { H16_EXC, 0 };
-            seh_call(call_adl_seh, &arg, &sn);
+            int caught = seh_call(call_adl_seh, &arg, &sn);
+            if (n_info > 0) {
+                CHECK(caught == 1 && sn.code == H16_EXC,
+                      "H16O-13 ADL2 Display SEH w=%d caught=%d code=0x%08lx", w, caught, (unsigned long)sn.code);
+            } else {
+                CHECK(caught == 0, "H16O-13 ADL2 Display w=%d no-adapter caught=%d", w, caught);
+            }
         }
         g_adl_throw = 0;
 
