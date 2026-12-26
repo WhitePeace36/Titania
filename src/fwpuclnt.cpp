@@ -37,7 +37,6 @@ using UINT16 = uint16_t;
 using INT8   = int8_t;
 using INT16  = int16_t;
 using INT32  = int32_t;
-using INT64  = int64_t;
 
 namespace {
 
@@ -244,7 +243,7 @@ struct FWP_VALUE0_W {
         INT8 int8;
         INT16 int16;
         INT32 int32;
-        INT64 *int64;
+        LONGLONG *int64;
         float float32;
         double *double64;
         FWP_BYTE_ARRAY16_W *byteArray16;
@@ -276,7 +275,7 @@ struct FWP_CONDITION_VALUE0_W {
         INT8 int8;
         INT16 int16;
         INT32 int32;
-        INT64 *int64;
+        LONGLONG *int64;
         float float32;
         double *double64;
         FWP_BYTE_ARRAY16_W *byteArray16;

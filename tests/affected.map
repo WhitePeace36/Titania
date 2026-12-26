@@ -15443,3 +15443,10 @@ src/util/gdeflate.h       ^(test_h16_frames_1440|test_p6c_dstorage_1440)\b
 src/mscms.cpp             ^test_h16_frames_1440\b
 src/redist.cpp            ^test_h16_frames_1440\b
 src/services.cpp          ^test_h16_frames_1440\b
+# test_h16_abi_str_1440: Hunt-16 Siblings (SIB-H16STR-1, SIB-H16SP-15, SIB-H16-ABI-1..3)
+tests/test_h16_abi_str_1440.c ^test_h16_abi_str_1440\b
+src/msctf.cpp                 ^(test_h16_abi_str_1440|msctf_scard)\b
+src/proclist.cpp              ^test_h16_abi_str_1440\b
+src/directml.cpp              ^test_h16_abi_str_1440\b
+src/fwpuclnt.cpp              ^test_h16_abi_str_1440\b
+src/user32_display.cpp        ^(test_h16_abi_str_1440|display)\b

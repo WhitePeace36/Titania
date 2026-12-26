@@ -5069,6 +5069,7 @@ static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pPro
         wire_guard.end();
     }
     if (rhr < 0) { free(wire); return rhr; }
+    if (got > hdr.cb) { free(wire); return E_FAIL; }
     if (got < 2) { free(wire); return S_OK; }
 
     VARIANT val; tt_VariantInit(&val);

@@ -845,7 +845,7 @@ struct DC_PATH {
     UINT flags;
 };
 struct DC_SIGNAL {
-    uint64_t pixelRate;
+    UINT64 pixelRate;
     DC_RATIONAL hSyncFreq, vSyncFreq;
     UINT activeW, activeH, totalW, totalH;
     UINT videoStandard, scanLineOrdering;
@@ -860,7 +860,8 @@ struct DC_MODE {
         UINT raw[12];
     } u;
 };
-static_assert(sizeof(DC_PATH) == 72 && sizeof(DC_SIGNAL) == 48 && sizeof(DC_MODE) == 64, "wingdi.h DISPLAYCONFIG layouts");
+static_assert(sizeof(DC_PATH) == 72 && sizeof(DC_SIGNAL) == 48 && sizeof(DC_MODE) == 64 &&
+              alignof(DC_SIGNAL) == 8 && alignof(DC_MODE) == 8, "wingdi.h DISPLAYCONFIG layouts");
 struct DC_HEADER { UINT type, size; DC_LUID adapterId; UINT id; };
 enum { QDC_ALL_PATHS = 1, QDC_ONLY_ACTIVE_PATHS = 2, QDC_DATABASE_CURRENT = 4, QDC_VIRTUAL_MODE_AWARE = 0x10 };
 
@@ -1240,11 +1241,15 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     }
     case 3: {   /* GET_TARGET_PREFERRED_MODE */
         /* the mode's 64-bit pixel rate aligns it to 8 (offset 32 from the header) on Win32 as well */
-        struct P { UINT width, height, pad; DC_SIGNAL mode; } __attribute__((packed)) *p = (P *)body;
+        struct P { DC_HEADER hdr; UINT width, height; DC_SIGNAL mode; };
+        static_assert(sizeof(P) == 80 && offsetof(P, width) == 20 && offsetof(P, height) == 24 && offsetof(P, mode) == 32);
         tt_monitor *m = tt_wl_monitor((int)hdr.id);
         int w = dm.pref_w ? dm.pref_w : m->native_w, hh = dm.pref_h ? dm.pref_h : m->native_h;
-        p->width = (UINT)w; p->height = (UINT)hh;
-        p->mode = signal_of((int)hdr.id, w, hh);
+        P out;
+        memset(&out, 0, sizeof out);
+        out.width = (UINT)w; out.height = (UINT)hh;
+        out.mode = signal_of((int)hdr.id, w, hh);
+        memcpy(body, (const uint8_t *)&out + sizeof(DC_HEADER), sizeof(P) - sizeof(DC_HEADER));
         return 0;
     }
     case 4: {   /* GET_ADAPTER_NAME: Win11 emits GUID_DISPLAY_DEVICE_ARRIVAL ({1ca05180-...}) */

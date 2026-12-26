@@ -21,6 +21,7 @@
 #include "util/host_clock.h"
 #include "util/proc_id.h"
 #include "util/runtime_exe.h"
+#include "util/try_shared.h"
 #include "util/win_id.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -544,7 +545,8 @@ page_ref map_page(DWORD pid, uint64_t start, int *err = nullptr)
     const int se = errno;
     close(fd);
     if (m == MAP_FAILED) { if (err) *err = se; return nullptr; }
-    page_ref p((tt_proc_page *)m, [](tt_proc_page *x) { munmap(x, sizeof *x); });
+    page_ref p = tt::try_wrap_shared<tt_proc_page>((tt_proc_page *)m, [](tt_proc_page *x) { munmap(x, sizeof *x); });
+    if (!p) { if (err) *err = ENOMEM; return nullptr; }
     return __atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) == PAGE_MAGIC ? p : nullptr;
 }
 /* (members_lock held) the running process pid when it is kept */

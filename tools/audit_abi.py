@@ -388,6 +388,8 @@ class StructAlignFinding:
     byte_size: int
     explicit_pack: str  # '' if not packed, else e.g. '#pragma pack(1)' or '__attribute__((packed))'
     issues: list  # list of strings describing misaligned 64-bit members / trailing pad
+    abi_reachable: bool = False
+    tag: str = 'struct'
 
 
 def parse_debug_line_tables(binary: str):
@@ -487,10 +489,10 @@ def _detect_source_pack_map(src_dir: str, inc_dir: str):
     """Build {rel_path: [(line_no, pack_state), ...]} for #pragma pack and __attribute__((packed))."""
     pack_by_file = {}
     all_files = (
-        glob.glob(os.path.join(src_dir, '*.cpp'))
-        + glob.glob(os.path.join(src_dir, '*.h'))
-        + glob.glob(os.path.join(src_dir, '*.c'))
-        + glob.glob(os.path.join(inc_dir, '*.h'))
+        glob.glob(os.path.join(src_dir, '**', '*.cpp'), recursive=True)
+        + glob.glob(os.path.join(src_dir, '**', '*.h'), recursive=True)
+        + glob.glob(os.path.join(src_dir, '**', '*.c'), recursive=True)
+        + glob.glob(os.path.join(inc_dir, '**', '*.h'), recursive=True)
     )
     root = os.path.abspath(os.path.join(src_dir, '..'))
     pragma_re = re.compile(r'^\s*#\s*pragma\s+pack\s*\(([^)]*)\)')
@@ -537,12 +539,16 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
 
     subprogs = {}  # low_pc -> DwarfSubprog
     struct_findings = {}  # (rel_file, decl_line, name) -> StructAlignFinding
+    structs_inspected_keys = set()
+    total_cus = 0
+    g1_cus = 0
 
     # Per-CU state
     cu_dies = {}  # die_off (int) -> dict
     cu_children = defaultdict(list)  # parent_off -> [child_off, ...]
     cu_stmt_list = None
     cu_name = ''
+    cu_producer = ''
     stack = []  # [(depth, die_off)]
 
     def rel_path(p: str):
@@ -559,8 +565,12 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
         return p
 
     def flush_cu():
+        nonlocal total_cus, g1_cus
         if not cu_dies:
             return
+        total_cus += 1
+        if cu_producer and re.search(r'(?:^|\s)-g1(?:\s|$)', cu_producer):
+            g1_cus += 1
         ftab = file_tables.get(cu_stmt_list, {}) if cu_stmt_list is not None else {}
 
         # Memoized type resolution within this CU
@@ -620,11 +630,14 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
                 sz = d.get('byte_size', 0)
                 # Guard against recursive type refs
                 type_cache[tid] = (sz, True, False, False, d.get('name', 'struct'))
-                # Check if any member needs 8-byte alignment on Windows i386
+                # Check if any member or inherited base needs 8-byte alignment on Windows i386
                 win8 = False
                 for ch_id in cu_children.get(tid, ()):
                     ch = cu_dies.get(ch_id)
-                    if ch and ch['tag'] == 'DW_TAG_member' and (tag == 'DW_TAG_union_type' or 'loc' in ch):
+                    if not ch:
+                        continue
+                    if (ch['tag'] == 'DW_TAG_member' and (tag == 'DW_TAG_union_type' or 'loc' in ch)) \
+                            or ch['tag'] == 'DW_TAG_inheritance':
                         mt = resolve_type(ch.get('type'), depth + 1)
                         if mt[3]:
                             win8 = True
@@ -705,16 +718,114 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
             if prev is None or (len(sp.param_sizes) >= len(prev.param_sizes)):
                 subprogs[low_pc] = sp
 
-        # 2. Inspect non-packed structs in src/ and include/ for 64-bit i386 alignment gaps
+        # 2. Inspect non-packed structs/unions in src/ and include/ for 64-bit i386 alignment gaps
         if check_structs:
-            # Map struct DIE -> typedef name for `typedef struct { ... } Foo;`
+            # Build guest-API & pure-virtual COM/WinRT interface type reachability set
+            reach_queue = []
+            for die_id, d in cu_dies.items():
+                if d['tag'] == 'DW_TAG_subprogram':
+                    low_pc = d.get('low_pc')
+                    if low_pc is not None and low_pc in target_addrs:
+                        orig = d
+                        seen_o = {die_id}
+                        while 'abstract_origin' in orig or 'specification' in orig:
+                            ref = orig.get('abstract_origin') or orig.get('specification')
+                            if ref in seen_o or ref not in cu_dies:
+                                break
+                            seen_o.add(ref)
+                            orig = cu_dies[ref]
+                        for r_id in (die_id, orig['off']):
+                            rd = cu_dies[r_id]
+                            if 'type' in rd:
+                                reach_queue.append(rd['type'])
+                            for cid in cu_children.get(r_id, ()):
+                                cd = cu_dies.get(cid)
+                                if cd and cd['tag'] == 'DW_TAG_formal_parameter' and not cd.get('artificial'):
+                                    ptid = cd.get('type')
+                                    if ptid is None and 'abstract_origin' in cd:
+                                        ao = cu_dies.get(cd['abstract_origin'])
+                                        if ao:
+                                            ptid = ao.get('type')
+                                    if ptid is not None:
+                                        reach_queue.append(ptid)
+                elif d['tag'] in ('DW_TAG_structure_type', 'DW_TAG_class_type') and not d.get('declaration'):
+                    df_idx = d.get('decl_file')
+                    if df_idx is None:
+                        continue
+                    dfile = rel_path(ftab.get(df_idx, ''))
+                    if not (dfile.startswith('src/') or dfile.startswith('include/')):
+                        continue
+                    has_real_member = False
+                    virt_methods = []
+                    for cid in cu_children.get(die_id, ()):
+                        cd = cu_dies.get(cid)
+                        if not cd:
+                            continue
+                        if cd['tag'] == 'DW_TAG_member' and 'loc' in cd and not cd.get('artificial'):
+                            has_real_member = True
+                            break
+                        if cd['tag'] == 'DW_TAG_subprogram' and cd.get('virtuality', 0) > 0 and not cd.get('artificial'):
+                            virt_methods.append(cid)
+                    if not has_real_member and virt_methods:
+                        for mid in virt_methods:
+                            md = cu_dies[mid]
+                            if 'type' in md:
+                                reach_queue.append(md['type'])
+                            for pcid in cu_children.get(mid, ()):
+                                pcd = cu_dies.get(pcid)
+                                if pcd and pcd['tag'] == 'DW_TAG_formal_parameter' and not pcd.get('artificial'):
+                                    if 'type' in pcd:
+                                        reach_queue.append(pcd['type'])
+
+            name_to_def_dies = defaultdict(list)
+            for die_id, d in cu_dies.items():
+                if d['tag'] in ('DW_TAG_structure_type', 'DW_TAG_union_type', 'DW_TAG_class_type') \
+                        and not d.get('declaration') and 'byte_size' in d and d.get('name'):
+                    name_to_def_dies[d['name']].append(die_id)
+
+            abi_reachable_dies = set()
+            while reach_queue:
+                tid = reach_queue.pop()
+                if tid is None or tid in abi_reachable_dies:
+                    continue
+                td = cu_dies.get(tid)
+                if not td:
+                    continue
+                abi_reachable_dies.add(tid)
+                ttag = td['tag']
+                if ttag in ('DW_TAG_pointer_type', 'DW_TAG_reference_type', 'DW_TAG_rvalue_reference_type',
+                            'DW_TAG_typedef', 'DW_TAG_const_type', 'DW_TAG_volatile_type',
+                            'DW_TAG_restrict_type', 'DW_TAG_atomic_type', 'DW_TAG_array_type'):
+                    if 'type' in td:
+                        reach_queue.append(td['type'])
+                elif ttag == 'DW_TAG_subroutine_type':
+                    if 'type' in td:
+                        reach_queue.append(td['type'])
+                    for cid in cu_children.get(tid, ()):
+                        cd = cu_dies.get(cid)
+                        if cd and cd['tag'] == 'DW_TAG_formal_parameter' and 'type' in cd:
+                            reach_queue.append(cd['type'])
+                elif ttag in ('DW_TAG_structure_type', 'DW_TAG_union_type', 'DW_TAG_class_type'):
+                    if td.get('declaration') and td.get('name'):
+                        reach_queue.extend(name_to_def_dies.get(td['name'], ()))
+                    else:
+                        for cid in cu_children.get(tid, ()):
+                            cd = cu_dies.get(cid)
+                            if not cd:
+                                continue
+                            if (cd['tag'] == 'DW_TAG_member' and (ttag == 'DW_TAG_union_type' or 'loc' in cd) and not cd.get('artificial')) \
+                                    or cd['tag'] == 'DW_TAG_inheritance':
+                                if 'type' in cd:
+                                    reach_queue.append(cd['type'])
+
+            # Map struct/union DIE -> typedef name for `typedef struct/union { ... } Foo;`
             typedef_names = {}
             for die_id, d in cu_dies.items():
                 if d['tag'] == 'DW_TAG_typedef' and 'type' in d and d.get('name'):
                     typedef_names.setdefault(d['type'], d['name'])
 
             for die_id, d in cu_dies.items():
-                if d['tag'] != 'DW_TAG_structure_type':
+                if d['tag'] not in ('DW_TAG_structure_type', 'DW_TAG_union_type', 'DW_TAG_class_type'):
                     continue
                 if d.get('declaration') or 'byte_size' not in d:
                     continue
@@ -732,17 +843,27 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
                 if 'lambda' in sname:
                     continue
                 dline = d.get('decl_line', 0)
+                is_union = (d['tag'] == 'DW_TAG_union_type')
                 key = (dfile, dline, sname)
+                structs_inspected_keys.add(key)
+                is_reachable = (die_id in abi_reachable_dies)
                 if key in struct_findings:
+                    if is_reachable:
+                        struct_findings[key].abi_reachable = True
                     continue
 
                 sz = d['byte_size']
                 members = []
+                bases = []
                 for cid in cu_children.get(die_id, ()):
                     cd = cu_dies.get(cid)
-                    if cd and cd['tag'] == 'DW_TAG_member' and 'loc' in cd:
+                    if not cd:
+                        continue
+                    if cd['tag'] == 'DW_TAG_member' and (is_union or 'loc' in cd):
                         members.append(cd)
-                if not members:
+                    elif cd['tag'] == 'DW_TAG_inheritance':
+                        bases.append(cd)
+                if not members and not bases:
                     continue
 
                 # Check if explicitly packed in source (pragma pack or __attribute__((packed)))
@@ -779,7 +900,7 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
 
                 # Also detect implicit packing (e.g. a 4-byte field at non-4-byte offset or 2-byte field at odd offset)
                 is_tightly_packed = bool(pack_state)
-                if not is_tightly_packed:
+                if not is_tightly_packed and not is_union:
                     for m in members:
                         msz, magg, _, _, _ = resolve_type(m.get('type'))
                         loc = m['loc']
@@ -793,12 +914,20 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
 
                 issues = []
                 has_win8_member = False
+                for b in bases:
+                    bsz, _, _, bwin8, btype = resolve_type(b.get('type'))
+                    if not bwin8:
+                        continue
+                    has_win8_member = True
+                    bloc = b.get('loc', 0)
+                    if bloc % 8 != 0:
+                        issues.append(f"base '{btype}' (size={bsz}) at offset {bloc} (mod 8 = {bloc % 8})")
                 for m in members:
                     msz, magg, mfp, mwin8, mtype = resolve_type(m.get('type'))
                     if not mwin8:
                         continue
                     has_win8_member = True
-                    loc = m['loc']
+                    loc = 0 if is_union else m['loc']
                     if loc % 8 != 0:
                         issues.append(f"member '{m.get('name', '?')}' ({mtype}, size={msz}) at offset {loc} (mod 8 = {loc % 8})")
                 if has_win8_member and (sz % 8 != 0):
@@ -808,6 +937,8 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
                     struct_findings[key] = StructAlignFinding(
                         name=sname, decl_file=dfile, decl_line=dline,
                         byte_size=sz, explicit_pack=pack_state, issues=issues,
+                        abi_reachable=is_reachable,
+                        tag=('union' if is_union else 'struct'),
                     )
 
     env = dict(os.environ, LC_ALL='C')
@@ -821,6 +952,7 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
                 cu_children.clear()
                 cu_stmt_list = None
                 cu_name = ''
+                cu_producer = ''
                 stack.clear()
                 cur_die = None
                 continue
@@ -850,6 +982,8 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
                     cu_name = _strip_dwarf_str(val)
                 elif attr == 'DW_AT_stmt_list':
                     cu_stmt_list = _parse_int(val)
+                elif attr == 'DW_AT_producer':
+                    cu_producer = _strip_dwarf_str(val)
                 continue
             if attr == 'DW_AT_name':
                 cur_die['name'] = _strip_dwarf_str(val)
@@ -895,6 +1029,10 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
                 cur_die['declaration'] = True
             elif attr == 'DW_AT_artificial':
                 cur_die['artificial'] = True
+            elif attr == 'DW_AT_virtuality':
+                v = _parse_int(val)
+                if v is not None:
+                    cur_die['virtuality'] = v
             elif attr == 'DW_AT_upper_bound':
                 v = _parse_int(val)
                 if v is not None:
@@ -904,7 +1042,82 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
                 if v is not None:
                     cur_die['count'] = v
     flush_cu()
-    return subprogs, sorted(struct_findings.values(), key=lambda x: (x.decl_file, x.decl_line, x.name))
+    dwarf_stats = {
+        'structs_inspected': len(structs_inspected_keys),
+        'total_cus': total_cus,
+        'g1_cus': g1_cus,
+    }
+    return subprogs, sorted(struct_findings.values(), key=lambda x: (x.decl_file, x.decl_line, x.name)), dwarf_stats
+
+
+# ---------------------------------------------------------------------------
+# Part B3 supplement: local shadows of titania.h's 8-byte-aligned Win64 types
+# ---------------------------------------------------------------------------
+
+_ALIGNED_WIN64_TYPES = {'LONGLONG', 'ULONGLONG', 'DWORD64', 'ULONG64', 'UINT64', 'INT64', 'DOUBLE'}
+_ALIGNED_WIN64_ALT = '|'.join(sorted(_ALIGNED_WIN64_TYPES))
+_USING_SHADOW_RE = re.compile(rf'\busing\s+({_ALIGNED_WIN64_ALT})\s*=\s*([^;]+);')
+_TYPEDEF_STMT_RE = re.compile(r'\btypedef\s+([^;{}]+);')
+_ATTR_ALIGN8_RE = re.compile(r'__attribute__\s*\(\([^)]*\baligned\s*\(\s*8\s*\)[^)]*\)\)')
+_ATTR_ANY_RE = re.compile(r'__attribute__\s*\(\([^)]*\)\)')
+
+
+def audit_typedef_shadows(src_dir: str, inc_dir: str):
+    """Flag local typedef/using declarations redefining titania.h's 8B-aligned 64-bit types without aligned(8)."""
+    root = os.path.abspath(os.path.join(src_dir, '..'))
+    all_files = sorted(
+        glob.glob(os.path.join(src_dir, '**', '*.cpp'), recursive=True)
+        + glob.glob(os.path.join(src_dir, '**', '*.h'), recursive=True)
+        + glob.glob(os.path.join(src_dir, '**', '*.c'), recursive=True)
+        + glob.glob(os.path.join(inc_dir, '**', '*.h'), recursive=True)
+    )
+    findings = []
+    for path in all_files:
+        rel = os.path.relpath(os.path.abspath(path), root)
+        if rel == 'include/titania.h' or rel.endswith('.inc') or 'authroot_' in rel:
+            continue
+        raw = open(path, encoding='utf-8', errors='replace').read()
+        lines = _strip_c_comments(raw).splitlines()
+        for lineno, line in enumerate(lines, 1):
+            for m in _USING_SHADOW_RE.finditer(line):
+                name, rhs = m.group(1), m.group(2).strip()
+                rhs_clean = rhs.lstrip(':').strip()
+                if rhs_clean not in _ALIGNED_WIN64_TYPES and not re.search(r'aligned\s*\(\s*8\s*\)', m.group(0)):
+                    findings.append(f'{rel}:{lineno}: local `using {name} = {rhs};` shadows 8B-aligned titania.h type')
+            for m in _TYPEDEF_STMT_RE.finditer(line):
+                norm = _ATTR_ALIGN8_RE.sub(' __TT_ALIGN8__ ', m.group(1))
+                norm = _ATTR_ANY_RE.sub(' ', norm)
+                if '(' in norm or ')' in norm:
+                    continue
+                parts = [p.strip() for p in norm.split(',') if p.strip()]
+                if not parts:
+                    continue
+                first_toks = parts[0].split()
+                first_plain = [t for t in first_toks if t != '__TT_ALIGN8__']
+                if len(first_plain) < 2:
+                    continue
+                base_toks = first_plain[:-1]
+                if any(tok in base_toks for tok in ('struct', 'union', 'enum')):
+                    continue
+                base_str = ' '.join(base_toks)
+                if base_str.lstrip(':').strip() in _ALIGNED_WIN64_TYPES:
+                    continue
+                first_decl = first_plain[-1]
+                # Check if aligned(8) applies to the base specifier before the first declarator
+                first_decl_idx = len(first_toks) - 1 - first_toks[::-1].index(first_decl)
+                base_aligned = '__TT_ALIGN8__' in first_toks[:first_decl_idx]
+                decls = [(first_decl, base_aligned or ('__TT_ALIGN8__' in first_toks[first_decl_idx + 1:]))]
+                for part in parts[1:]:
+                    ptoks = part.split()
+                    pplain = [t for t in ptoks if t != '__TT_ALIGN8__']
+                    if pplain:
+                        decls.append((pplain[0], base_aligned or ('__TT_ALIGN8__' in ptoks)))
+                for decl, is_aligned in decls:
+                    if decl.startswith('*') or decl.endswith(']'):
+                        continue
+                    if decl in _ALIGNED_WIN64_TYPES and not is_aligned:
+                        findings.append(f'{rel}:{lineno}: local `typedef {base_str} {decl};` shadows 8B-aligned titania.h type')
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -1643,15 +1856,19 @@ def main():
     ap.add_argument('--check-arity', action='store_true', help='Run Part A: i386 stdcall/cdecl/arity audit')
     ap.add_argument('--check-windows-pops', action='store_true', help="Run Part C: stack bytes against Windows 11's own code")
     ap.add_argument('--check-align', action='store_true', help='Run Part B1/B3: asm alignment & i386 struct alignment')
+    ap.add_argument('--check-struct-align', action='store_true',
+                    help='Run Part B3 only: DWARF guest-API/COM struct/union alignment & aligned-typedef shadow audit')
     ap.add_argument('--check-packed-warnings', action='store_true',
                     help='Run Part B2: compile check with -Waddress-of-packed-member -Wpacked-not-aligned')
     ap.add_argument('--jobs', type=int, default=2, help='Parallel jobs for --check-packed-warnings')
     ap.add_argument('--report', default='', help='Optional output file path for full audit report')
     args = ap.parse_args()
 
-    run_all = not (args.check_arity or args.check_align or args.check_packed_warnings or args.check_windows_pops)
+    run_all = not (args.check_arity or args.check_align or args.check_struct_align
+                   or args.check_packed_warnings or args.check_windows_pops)
     do_arity = run_all or args.check_arity
-    do_align = run_all or args.check_align
+    do_asm_align = run_all or args.check_align
+    do_struct_align = run_all or args.check_align or args.check_struct_align
     do_windows = run_all or args.check_windows_pops
     do_packed = run_all or args.check_packed_warnings
 
@@ -1665,21 +1882,28 @@ def main():
     exports = []
     dwarf_subprogs = {}
     struct_findings = []
+    dwarf_stats = {'structs_inspected': 0, 'total_cus': 0, 'g1_cus': 0}
 
-    if do_arity or do_align or do_windows:
+    if do_arity or do_struct_align or do_windows:
         if os.path.isfile(args.binary):
+            with open(args.binary, 'rb') as bf:
+                e_ident = bf.read(6)
+            if len(e_ident) >= 6 and e_ident[:4] == b'\x7fELF' and e_ident[4] == 2:
+                sys.exit(f'error: {args.binary} is ELF64; i386 ABI/alignment audit requires an i386 (ELF32) binary compiled with -g')
             elf = Elf32(args.binary)
             exports, tables_read, src_tt_count, dyn_tables = extract_exports_elf32(elf, args.src)
             target_addrs = {e.fn_va for e in exports}
             emit(f'[ELF32] {args.binary}: {len(exports)} exports from {tables_read} static tables '
                  f'(src TT_EXPORTS count: {src_tt_count}; dynamic/empty tables: {dyn_tables})')
-            if do_arity or do_align:
-                dwarf_subprogs, struct_findings = parse_dwarf(
-                    args.binary, target_addrs, args.src, args.include, check_structs=do_align
+            if do_arity or do_struct_align:
+                dwarf_subprogs, struct_findings, dwarf_stats = parse_dwarf(
+                    args.binary, target_addrs, args.src, args.include, check_structs=do_struct_align
                 )
                 emit(f'[DWARF] resolved {len(dwarf_subprogs)}/{len(target_addrs)} unique export functions'
-                     + (f'; {len(struct_findings)} i386 64-bit struct alignment candidates' if do_align else ''))
-        elif do_arity or do_windows:
+                     + (f'; inspected {dwarf_stats["structs_inspected"]} structs/unions across '
+                        f'{dwarf_stats["total_cus"]} CUs ({dwarf_stats["g1_cus"]} -g1); '
+                        f'{len(struct_findings)} 64-bit alignment candidates' if do_struct_align else ''))
+        elif do_arity or do_windows or do_struct_align:
             sys.exit(f'error: {args.binary} not found; build with `nice -n 12 make -j2 ARCH=i386 runtime`')
 
     disasm = scan_disasm_i386(args.binary) if do_arity or do_windows else {}
@@ -1751,7 +1975,7 @@ def main():
             if mm_bad:
                 any_issue = True
 
-    if do_align:
+    if do_asm_align:
         emit()
         emit('=' * 78)
         emit('PART B1: ASSEMBLY STACK ALIGNMENT & ALIGNED SIMD/FPU AUDIT')
@@ -1763,15 +1987,32 @@ def main():
         if asm_findings:
             any_issue = True
 
+    if do_struct_align:
         emit()
         emit('=' * 78)
-        emit('PART B3: i386 64-BIT STRUCT ABI ALIGNMENT AUDIT (DWARF)')
+        emit('PART B3: i386 64-BIT STRUCT/UNION ABI ALIGNMENT & TYPEDEF-SHADOW AUDIT')
         emit('=' * 78)
-        emit(f'Total structs with 4-byte-aligned 64-bit fields / trailing pad on i386: {len(struct_findings)}')
-        for sf in struct_findings:
-            emit(f'  {sf.decl_file}:{sf.decl_line} struct {sf.name} (sizeof={sf.byte_size}):')
+        if dwarf_stats['structs_inspected'] == 0:
+            emit('  ERROR: 0 structs/unions inspected in src/include (binary stripped or built with -g1; rebuild with -g!)')
+            any_issue = True
+        elif dwarf_stats['g1_cus'] > 0:
+            emit(f'  WARNING: {dwarf_stats["g1_cus"]}/{dwarf_stats["total_cus"]} CUs compiled with -g1 (partial DWARF type coverage)')
+        abi_findings = [sf for sf in struct_findings if sf.abi_reachable]
+        internal_findings = [sf for sf in struct_findings if not sf.abi_reachable]
+        emit(f'Guest-API / COM-reachable misaligned structs/unions: {len(abi_findings)} '
+             f'(host-internal informational: {len(internal_findings)})')
+        for sf in abi_findings:
+            emit(f'  ABI_ALIGN {sf.decl_file}:{sf.decl_line} {sf.tag} {sf.name} (sizeof={sf.byte_size}):')
             for iss in sf.issues:
                 emit(f'    - {iss}')
+        if abi_findings:
+            any_issue = True
+        shadow_findings = audit_typedef_shadows(args.src, args.include)
+        emit(f'Local shadows of 8B-aligned Win64 typedefs: {len(shadow_findings)}')
+        for it in shadow_findings:
+            emit(f'  TYPEDEF_SHADOW {it}')
+        if shadow_findings:
+            any_issue = True
 
     if do_packed:
         emit()
