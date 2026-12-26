@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
+#include <oleauto.h>
 #include <shlobj.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -513,6 +514,137 @@ static void test_ntdll_last_error_and_allocs(void)
     }
 }
 
+/* ---- 11. R1 #3: AviMux IPropertyBag DsRefPtr<OwnedVar> re-entrant Release on overwrite ---- */
+
+static const GUID CLSID_AviDest_t =
+    { 0xe2510970, 0xf137, 0x11ce, { 0x8b,0x67, 0x00,0xaa,0x00,0xa3,0xf1,0xa6 } };
+static const GUID IID_IBaseFilter_t =
+    { 0x56a86895, 0x0ad4, 0x11ce, { 0xb0,0x3a, 0x00,0x20,0xaf,0x0b,0xa7,0x70 } };
+static const GUID IID_IPropertyBag_t =
+    { 0x55272a00, 0x42cb, 0x11ce, { 0x81,0x35, 0x00,0xaa,0x00,0x4b,0xb8,0x51 } };
+
+typedef struct IPropBag_t IPropBag_t;
+typedef struct {
+    HRESULT (WINAPI *QI)(IPropBag_t *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(IPropBag_t *);
+    ULONG   (WINAPI *Release)(IPropBag_t *);
+    HRESULT (WINAPI *Read)(IPropBag_t *, const WCHAR *, VARIANT *, IUnknown *);
+    HRESULT (WINAPI *Write)(IPropBag_t *, const WCHAR *, VARIANT *);
+} IPropBagVtbl_t;
+struct IPropBag_t { const IPropBagVtbl_t *lpVtbl; };
+
+typedef struct IEnumPins_t IEnumPins_t;
+typedef struct {
+    HRESULT (WINAPI *QI)(IEnumPins_t *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(IEnumPins_t *);
+    ULONG   (WINAPI *Release)(IEnumPins_t *);
+    HRESULT (WINAPI *Next)(IEnumPins_t *, ULONG, IUnknown **, ULONG *);
+} IEnumPinsVtbl_t;
+struct IEnumPins_t { const IEnumPinsVtbl_t *lpVtbl; };
+
+typedef struct IBaseFilter_t IBaseFilter_t;
+typedef struct {
+    HRESULT (WINAPI *QI)(IBaseFilter_t *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(IBaseFilter_t *);
+    ULONG   (WINAPI *Release)(IBaseFilter_t *);
+    HRESULT (WINAPI *GetClassID)(IBaseFilter_t *, GUID *);
+    HRESULT (WINAPI *Stop)(IBaseFilter_t *);
+    HRESULT (WINAPI *Pause)(IBaseFilter_t *);
+    HRESULT (WINAPI *Run)(IBaseFilter_t *, LONGLONG);
+    HRESULT (WINAPI *GetState)(IBaseFilter_t *, DWORD, DWORD *);
+    HRESULT (WINAPI *SetSyncSource)(IBaseFilter_t *, void *);
+    HRESULT (WINAPI *GetSyncSource)(IBaseFilter_t *, void **);
+    HRESULT (WINAPI *EnumPins)(IBaseFilter_t *, IEnumPins_t **);
+} IBaseFilterVtbl_t;
+struct IBaseFilter_t { const IBaseFilterVtbl_t *lpVtbl; };
+
+typedef struct ReentUnk_ ReentUnk_;
+typedef struct {
+    HRESULT (WINAPI *QI)(ReentUnk_ *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(ReentUnk_ *);
+    ULONG   (WINAPI *Release)(ReentUnk_ *);
+} ReentUnkVtbl_;
+struct ReentUnk_ {
+    const ReentUnkVtbl_ *lpVtbl;
+    LONG refs;
+    IPropBag_t *bag;
+    LONG released;
+    LONG reent_ok;
+};
+
+static HRESULT WINAPI ru_qi(ReentUnk_ *s, REFIID riid, void **ppv)
+{
+    (void)riid;
+    InterlockedIncrement(&s->refs);
+    *ppv = s;
+    return S_OK;
+}
+static ULONG WINAPI ru_addref(ReentUnk_ *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI ru_release(ReentUnk_ *s)
+{
+    LONG r = InterlockedDecrement(&s->refs);
+    if (r == 1 && s->bag) {
+        InterlockedIncrement(&s->released);
+        VARIANT rv;
+        VariantInit(&rv);
+        if (SUCCEEDED(s->bag->lpVtbl->Read(s->bag, L"ReentKey", &rv, NULL)) && rv.vt == VT_I4 && rv.lVal == 42)
+            InterlockedIncrement(&s->reent_ok);
+        VariantClear(&rv);
+    }
+    return (ULONG)r;
+}
+static const ReentUnkVtbl_ g_ru_vtbl = { ru_qi, ru_addref, ru_release };
+
+static void test_avimux_propbag_reentrant_release(void)
+{
+    IBaseFilter_t *flt = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_AviDest_t, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter_t, (void **)&flt);
+    CHECK(SUCCEEDED(hr) && flt != NULL, "CoCreateInstance(CLSID_AviDest) hr=0x%08lx", (unsigned long)hr);
+    if (FAILED(hr) || !flt) return;
+
+    IEnumPins_t *ep = NULL;
+    hr = flt->lpVtbl->EnumPins(flt, &ep);
+    CHECK(SUCCEEDED(hr) && ep != NULL, "AviDest::EnumPins hr=0x%08lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && ep) {
+        IPropBag_t *bag = NULL;
+        IUnknown *pin = NULL;
+        ULONG got = 0;
+        while (ep->lpVtbl->Next(ep, 1, &pin, &got) == S_OK && got == 1 && pin) {
+            if (!bag && SUCCEEDED(pin->lpVtbl->QueryInterface(pin, &IID_IPropertyBag_t, (void **)&bag))) {
+                pin->lpVtbl->Release(pin);
+                break;
+            }
+            pin->lpVtbl->Release(pin);
+        }
+        CHECK(bag != NULL, "AviDest input pin exposes IPropertyBag");
+        if (bag) {
+            ReentUnk_ obj = { &g_ru_vtbl, 1, bag, 0, 0 };
+            VARIANT v1, v2, vr;
+            VariantInit(&v1); v1.vt = VT_UNKNOWN; v1.punkVal = (IUnknown *)&obj;
+            hr = bag->lpVtbl->Write(bag, L"ReentKey", &v1);
+            CHECK(SUCCEEDED(hr), "IPropertyBag::Write(VT_UNKNOWN) hr=0x%08lx", (unsigned long)hr);
+            CHECK(obj.refs == 2, "IPropertyBag::Write AddRef'd obj (refs=%ld)", (long)obj.refs);
+
+            VariantInit(&v2); v2.vt = VT_I4; v2.lVal = 42;
+            hr = bag->lpVtbl->Write(bag, L"ReentKey", &v2);
+            CHECK(SUCCEEDED(hr), "IPropertyBag::Write overwrite hr=0x%08lx", (unsigned long)hr);
+            CHECK(obj.released == 1 && obj.reent_ok == 1 && obj.refs == 1,
+                  "DsRefPtr<OwnedVar> re-entrant Release clean (rel=%ld reent=%ld refs=%ld)",
+                  (long)obj.released, (long)obj.reent_ok, (long)obj.refs);
+
+            VariantInit(&vr);
+            hr = bag->lpVtbl->Read(bag, L"ReentKey", &vr, NULL);
+            CHECK(SUCCEEDED(hr) && vr.vt == VT_I4 && vr.lVal == 42,
+                  "IPropertyBag::Read after overwrite hr=0x%08lx vt=%u val=%ld",
+                  (unsigned long)hr, (unsigned)vr.vt, (long)vr.lVal);
+            VariantClear(&vr);
+            bag->lpVtbl->Release(bag);
+        }
+        ep->lpVtbl->Release(ep);
+    }
+    flt->lpVtbl->Release(flt);
+}
+
 int main(void)
 {
     OleInitialize(NULL);
@@ -535,6 +667,7 @@ int main(void)
     }
     test_wgc_create_for_monitor();
     test_ntdll_last_error_and_allocs();
+    test_avimux_propbag_reentrant_release();
 
     if (g_main_hwnd) DestroyWindow(g_main_hwnd);
     OleUninitialize();

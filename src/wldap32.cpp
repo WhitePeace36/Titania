@@ -1020,9 +1020,9 @@ static void session_release_locked(LdapSession *s)
     pthread_cond_broadcast(&s->cond);
 }
 
-static void session_destroy_final(LdapSession *s)
+static void session_destroy_final(LdapSession *s, bool flush_tls = true)
 {
-    session_close_transport_locked(s);
+    session_close_transport_locked(s, flush_tls);
     free(s->pub.ld_host);
     free(s->pub.ld_matched);
     free(s->pub.ld_error);
@@ -1060,7 +1060,13 @@ struct UnwindSessionRef {
     SessionRef s;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) explicit UnwindSessionRef(SessionRef &&r)
-        : s(std::move(r)), undo(s.get(), [](void *p) { if (p) SessionRef((LdapSession *)p); }, true) {}
+        : s(std::move(r)), undo(s.get(), [](void *p) {
+            if (p) {
+                auto *ls = (LdapSession *)p;
+                if (ls->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    session_destroy_final(ls, /*flush_tls=*/false);
+            }
+        }, true) {}
     __attribute__((always_inline)) ~UnwindSessionRef()
     {
         if (s) {

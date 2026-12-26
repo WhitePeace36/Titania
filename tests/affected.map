@@ -14629,6 +14629,7 @@ src/util/winrt_storage.h             ^test_h14_sib_rem_1440\b
 src/ntdll_proc_rtl.cpp               ^test_h14_sib_rem_1440\b
 src/ntdll.cpp                        ^test_h14_sib_rem_1440\b
 src/ntdll_sec_syscalls.cpp           ^test_h14_sib_rem_1440\b
+src/dshow.h                          ^test_h14_sib_rem_1440\b
 src/dshow_classes.cpp                ^test_h14_sib_rem_1440\b
 src/dshow_source.cpp                 ^test_h14_sib_rem_1440\b
 src/mfplay.cpp                       ^test_h14_sib_rem_1440\b

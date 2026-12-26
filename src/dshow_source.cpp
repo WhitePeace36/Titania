@@ -1000,7 +1000,7 @@ public:
             if (s->stop_pending_) {
                 s->state_ = State_Stopped;
                 s->stop_pending_ = false;
-                s->cond_broadcast();
+                s->cond_broadcast_plain();
             }
         }
         tt_mutex_unlock_plain(&s->lock_);
@@ -1011,7 +1011,7 @@ public:
         if (!s) return;
         tt_mutex_lock_plain(&s->lock_);
         s->stop_pending_ = false;
-        s->cond_broadcast();
+        s->cond_broadcast_plain();
         tt_mutex_unlock_plain(&s->lock_);
     }
     /* noinline: keep Stop()'s pending_undo and stop_streaming()'s undo in distinct i386 fs:0 frames */

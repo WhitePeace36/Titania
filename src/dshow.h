@@ -777,6 +777,13 @@ public:
         pthread_cond_broadcast(&cond_cv_);
         pthread_mutex_unlock(&cond_mu_);
     }
+    void cond_broadcast_plain()
+    {
+        tt_mutex_lock_plain(&cond_mu_);
+        cond_gen_++;
+        pthread_cond_broadcast(&cond_cv_);
+        tt_mutex_unlock_plain(&cond_mu_);
+    }
     /* lock_ held (any recursion depth >= 1): unwinds lock_ completely while waiting on non-recursive cond_mu_ */
     void cond_wait_until(const struct timespec *until)
     {

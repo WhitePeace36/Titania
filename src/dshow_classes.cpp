@@ -3331,15 +3331,23 @@ struct DsRefPtr {
     ~DsRefPtr() { reset(); }
     DsRefPtr &operator=(const DsRefPtr &o) noexcept
     {
-        if (this != &o) { reset(); p = o.p; if (p) __atomic_add_fetch(&p->refs_, 1, __ATOMIC_RELAXED); }
+        if (p != o.p) {
+            T *np = o.p;
+            if (np) __atomic_add_fetch(&np->refs_, 1, __ATOMIC_RELAXED);
+            reset(np);
+        }
         return *this;
     }
     DsRefPtr &operator=(DsRefPtr &&o) noexcept
     {
-        if (this != &o) { reset(); p = o.p; o.p = nullptr; }
+        if (this != &o) {
+            T *np = o.p;
+            o.p = nullptr;
+            reset(np);
+        }
         return *this;
     }
-    void reset(T *raw = nullptr)
+    void reset(T *raw = nullptr) noexcept
     {
         T *old = p;
         p = raw;
@@ -7076,7 +7084,7 @@ public:
         auto *sf = static_cast<PullSplitterFilter *>(p);
         tt_mutex_lock_plain(&sf->lock_);
         sf->stopping_ = false;
-        sf->cond_broadcast();
+        sf->cond_broadcast_plain();
         tt_mutex_unlock_plain(&sf->lock_);
     }
     HRESULT WINAPI Stop() override
