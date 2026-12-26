@@ -5809,9 +5809,11 @@ static WINAPI HRESULT tt_OpenTnefStreamEx(LPVOID lpvSupport, void *lpStream, LPS
     *lppTNEF = nullptr;
     if (!tt_probe_com_iface(lpStream, 6, true)) return MAPI_E_INVALID_PARAMETER;
     if (lpMessage && !tt_probe_com_iface(lpMessage, 14, true)) return MAPI_E_INVALID_PARAMETER;
-    auto *sbox_p = new (std::nothrow) tt::ComBox<IStream_>(tt::ComBox<IStream_>::retain((IStream_ *)lpStream));
-    if (!sbox_p || !*sbox_p) { delete sbox_p; return MAPI_E_INVALID_PARAMETER; }
+    auto *sbox_p = new (std::nothrow) tt::ComBox<IStream_>();
+    if (!sbox_p) return MAPI_E_NOT_ENOUGH_MEMORY;
     tt::UnwindUndo sbox_undo(sbox_p, [](void *p) { delete static_cast<tt::ComBox<IStream_> *>(p); });
+    *sbox_p = tt::ComBox<IStream_>::retain((IStream_ *)lpStream);
+    if (!*sbox_p) { sbox_undo.end(); delete sbox_p; return MAPI_E_INVALID_PARAMETER; }
     tt::ComBox<IMAPIProp_> mbox;
     if (lpMessage) {
         mbox = tt::ComBox<IMAPIProp_>::retain((IMAPIProp_ *)lpMessage);

@@ -944,10 +944,15 @@ typedef struct MockStream {
     void *protect_on_read;
     uintptr_t max_write_ptr;
     int write_calls;
+    int longjmp_on_addref;
 } MockStream;
 
 static HRESULT WINAPI ms_qi(void *s, REFIID r, void **p) { (void)s; (void)r; if (p) *p = NULL; return E_NOINTERFACE; }
-static ULONG WINAPI ms_ar(void *s) { return (ULONG)InterlockedIncrement(&((MockStream *)s)->refs); }
+static ULONG WINAPI ms_ar(void *s) {
+    MockStream *m = (MockStream *)s;
+    if (m->longjmp_on_addref) { m->longjmp_on_addref = 0; longjmp(g_jb, 1); }
+    return (ULONG)InterlockedIncrement(&m->refs);
+}
 static ULONG WINAPI ms_rl(void *s) { return (ULONG)InterlockedDecrement(&((MockStream *)s)->refs); }
 static HRESULT WINAPI ms_read(void *s, void *pv, ULONG cb, ULONG *pcb) {
     MockStream *m = (MockStream *)s;
@@ -1043,7 +1048,7 @@ static void test_h16m7_10_mapi32(void)
     /* 3. OpenTnefStreamEx: post-AppCall PAGE_NOACCESS *lppTNEF + sbox SEH unwind leak */
     {
         void *page = alloc_rw_page();
-        MockStream stm = { &g_ms_vtbl, 1, 0, NULL, 0, 0 };
+        MockStream stm = { &g_ms_vtbl, 1, 0, NULL, 0, 0, 0 };
         MockMapiMsg msg = { &g_mmsg_vtbl, 1, NULL, page, 0 };
         HRESULT hr = pOpenTnef(NULL, &stm, (LPSTR)"winmail.dat", 0, &msg, 1, NULL, (void **)page);
         CHECK(hr == (HRESULT)0x80070057u /* MAPI_E_INVALID_PARAMETER */,
@@ -1053,9 +1058,18 @@ static void test_h16m7_10_mapi32(void)
               (long)stm.refs, (long)msg.refs);
         free_page(page);
 
+        /* longjmp unwind inside retain(lpStream) must NOT leak sbox_p */
+        stm.longjmp_on_addref = 1;
+        void *tnef = NULL;
+        if (setjmp(g_jb) == 0) {
+            pOpenTnef(NULL, &stm, (LPSTR)"winmail.dat", 0, &msg, 1, NULL, &tnef);
+            CHECK(0, "H16M-7: OpenTnefStreamEx lpStream longjmp did not unwind");
+        }
+        CHECK(stm.refs == 1 && msg.refs == 1,
+              "H16M-7: OpenTnefStreamEx lpStream unwind refs=%ld/%ld (expected 1/1)", (long)stm.refs, (long)msg.refs);
+
         /* longjmp unwind inside retain(lpMessage) must NOT leak sbox (stm.refs == 1) */
         msg.longjmp_on_addref = 1;
-        void *tnef = NULL;
         if (setjmp(g_jb) == 0) {
             pOpenTnef(NULL, &stm, (LPSTR)"winmail.dat", 0, &msg, 1, NULL, &tnef);
             CHECK(0, "H16M-7: OpenTnefStreamEx longjmp did not unwind");
@@ -1066,7 +1080,7 @@ static void test_h16m7_10_mapi32(void)
     /* 4. GetTnefStreamCodepage post-AppCall PAGE_NOACCESS *lpulCodepage */
     {
         void *page = alloc_rw_page();
-        MockStream stm = { &g_ms_vtbl, 1, 0, page, 0, 0 };
+        MockStream stm = { &g_ms_vtbl, 1, 0, page, 0, 0, 0 };
         ULONG sub = 0;
         HRESULT hr = pGetTnefCp(&stm, (ULONG *)page, &sub);
         CHECK(hr == (HRESULT)0x80070057u /* MAPI_E_INVALID_PARAMETER */,
@@ -1076,7 +1090,7 @@ static void test_h16m7_10_mapi32(void)
 
     /* 5. H16M-10: WrapCompressedRTFStream(MAPI_MODIFY) flush_rtf_ctx guest-addressable Write buffer (< 2 GiB on i386) */
     {
-        MockStream back = { &g_ms_vtbl, 1, 0, NULL, 0, 0 };
+        MockStream back = { &g_ms_vtbl, 1, 0, NULL, 0, 0, 0 };
         IStream *uncomp = NULL;
         HRESULT hr = pWrapRtf(&back, 0x00000001u /* MAPI_MODIFY */, (void **)&uncomp);
         CHECK(hr == S_OK && uncomp != NULL, "H16M-10: WrapCompressedRTFStream(MAPI_MODIFY) hr=0x%08lx", (unsigned long)hr);
